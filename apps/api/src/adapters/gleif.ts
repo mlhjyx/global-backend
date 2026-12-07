@@ -33,7 +33,10 @@ async function gleifFetch(url: string, timeoutMs = 25_000, beforeRequest?: () =>
     try {
       const res = await fetch(url, { headers: { Accept: ACCEPT }, signal: AbortSignal.timeout(timeoutMs),
       });
-      if (res.status === 429 || res.status >= 500) {
+      if (res.status === 401 || res.status === 403 || res.status === 429) {
+        return res; // 401/403/429 不重试，交由调用方立即抛带 status 的错以触发域名熔断
+      }
+      if (res.status >= 500) {
         if (attempt === MAX_RETRIES) return res; // 用尽后把响应交回，由调用方抛错
         const retryAfter = Number(res.headers.get('retry-after'));
         await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
@@ -127,7 +130,12 @@ export async function searchLeiRecords(params: {
   qs.set('page[size]', String(Math.min(limit, 50)));
 
   const res = await gleifFetch(`${BASE}/lei-records?${qs.toString()}`, 25_000, beforeRequest);
-  if (!res.ok) throw new Error(`gleif ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`gleif ${res.status}: ${(await res.text()).slice(0, 200)}`),
+      { status: res.status },
+    );
+  }
   const json = (await res.json()) as { data?: JsonApiEntity[] };
   return (json.data ?? []).map(mapGleifRecord).filter((r): r is GleifRecord => r !== null);
 }
@@ -145,7 +153,12 @@ export async function getUltimateParent(lei: string, beforeRequest?: () => Promi
 async function fetchParent(url: string, beforeRequest?: () => Promise<void>): Promise<GleifParent | null> {
   const res = await gleifFetch(url, 25_000, beforeRequest);
   if (res.status === 404) return null; // 未申报母公司（例外原因或本就无母公司）
-  if (!res.ok) throw new Error(`gleif parent ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`gleif parent ${res.status}: ${(await res.text()).slice(0, 160)}`),
+      { status: res.status },
+    );
+  }
   const json = (await res.json()) as { data?: JsonApiEntity };
   const rec = json.data ? mapGleifRecord(json.data) : null;
   if (!rec) return null;

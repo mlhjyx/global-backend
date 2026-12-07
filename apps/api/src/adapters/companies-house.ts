@@ -21,6 +21,7 @@ import { normalizeCountryValue } from '../discovery/company-normalization';
 import {
   isSafeBusinessText,
   isSafeIsoDate,
+  isSafePostalCode,
   normalizeSingleLineText,
 } from '../discovery/raw-source-field-contract';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
@@ -188,6 +189,11 @@ export interface ChCompanyProfile extends ChCompanyHit {
   lastAccountsType?: string;
   accountsNextDue?: string;
   accountsOverdue: boolean;
+  registeredAddress?: string;
+  registeredAddressLine1?: string;
+  registeredAddressLine2?: string;
+  registeredPostalCode?: string;
+  registeredCity?: string;
 }
 
 export function isCompaniesHouseCompanyNumber(value: string): boolean {
@@ -263,6 +269,55 @@ export async function readSignificantControl(number: string, deps?: CompaniesHou
   return summary;
 }
 
+function mapRegisteredOfficeAddress(raw: unknown): {
+  registeredAddress?: string;
+  registeredAddressLine1?: string;
+  registeredAddressLine2?: string;
+  registeredPostalCode?: string;
+  registeredCity?: string;
+} {
+  const addr = asObject(raw);
+  const premises = normalizeSingleLineText(addr.premises);
+  const line1Raw = normalizeSingleLineText(addr.address_line_1);
+  const combinedLine1 =
+    premises && line1Raw && !line1Raw.toLowerCase().startsWith(premises.toLowerCase())
+      ? `${premises}, ${line1Raw}`
+      : (line1Raw ?? premises);
+  const registeredAddressLine1 =
+    combinedLine1 && isSafeBusinessText(combinedLine1, 200, 600) ? combinedLine1 : undefined;
+  const line2Raw = normalizeSingleLineText(addr.address_line_2);
+  const registeredAddressLine2 =
+    line2Raw && isSafeBusinessText(line2Raw, 200, 600) ? line2Raw : undefined;
+  const localityRaw = normalizeSingleLineText(addr.locality);
+  const registeredCity =
+    localityRaw && isSafeBusinessText(localityRaw, 120, 360) ? localityRaw : undefined;
+  const regionRaw = normalizeSingleLineText(addr.region);
+  const postalRaw = normalizeSingleLineText(addr.postal_code);
+  const registeredPostalCode =
+    postalRaw && isSafePostalCode(postalRaw) ? postalRaw : undefined;
+  const countryRaw = normalizeSingleLineText(addr.country);
+  const formattedParts = [
+    registeredAddressLine1,
+    registeredAddressLine2,
+    registeredCity,
+    regionRaw && isSafeBusinessText(regionRaw, 120, 360) ? regionRaw : undefined,
+    registeredPostalCode,
+    countryRaw && isSafeBusinessText(countryRaw, 120, 360) ? countryRaw : undefined,
+  ].filter((part): part is string => Boolean(part));
+  const formattedCandidate = normalizeSingleLineText(formattedParts.join(', '));
+  const registeredAddress =
+    formattedCandidate && isSafeBusinessText(formattedCandidate, 300, 900)
+      ? formattedCandidate
+      : undefined;
+  return {
+    ...(registeredAddress ? { registeredAddress } : {}),
+    ...(registeredAddressLine1 ? { registeredAddressLine1 } : {}),
+    ...(registeredAddressLine2 ? { registeredAddressLine2 } : {}),
+    ...(registeredPostalCode ? { registeredPostalCode } : {}),
+    ...(registeredCity ? { registeredCity } : {}),
+  };
+}
+
 export function mapCompanyProfile(
   raw: Record<string, unknown>,
   number: string,
@@ -272,11 +327,12 @@ export function mapCompanyProfile(
   if (!hit || hit.companyNumber !== number) return null;
   const accounts = asObject(raw.accounts);
   const last = asObject(accounts.last_accounts);
-  const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(v) ? v : undefined;
+  const date = (v: unknown) => typeof v === 'string' && isSafeIsoDate(v) ? v : undefined;
   const sicCodes = Array.isArray(raw.sic_codes) ? raw.sic_codes.filter((v): v is string =>
     typeof v === 'string' && /^\d{5}$/u.test(v)).slice(0, 5) : [];
   // A partial/malformed list cannot support excluding a candidate.
   const completeSic = Array.isArray(raw.sic_codes) && raw.sic_codes.length === sicCodes.length;
+  const addressFields = mapRegisteredOfficeAddress(raw.registered_office_address);
   return {
     ...hit,
     sicCodes: boundedRegistryDiscovery && !completeSic ? [] : sicCodes,
@@ -290,6 +346,7 @@ export function mapCompanyProfile(
     accountsNextDue: date(accounts.next_due),
     lastAccountsType: typeof last.type === 'string' && /^[a-z][a-z-]{0,48}$/u.test(last.type) ? last.type : undefined,
     accountsOverdue: accounts.overdue === true || asObject(accounts.next_accounts).overdue === true,
+    ...addressFields,
   };
 }
 

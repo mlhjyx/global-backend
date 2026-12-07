@@ -1,14 +1,49 @@
+import { createHash } from 'node:crypto';
 import { STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import type { Prisma } from '@prisma/client';
-import { COMPANIES_HOUSE_ATTRIBUTION, type ChCompanyProfile } from '../../adapters/companies-house';
+import {
+  CH_COMPANY_SEARCH_URL,
+  COMPANIES_HOUSE_ATTRIBUTION,
+  COMPANIES_HOUSE_LICENSE,
+  type ChCompanyProfile,
+} from '../../adapters/companies-house';
+import {
+  INPI_RNE_LICENSE,
+  type FrCompanyHit,
+} from '../../adapters/inpi-rne';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
+import type { CompanyAttributesPatch, ProviderCompanyRecord } from '../provider-contract';
 import { companyIdentity, normalizeCompanyName } from '../identity';
-import { companyMayUseExternalProcessing, loadMaterializableCompanyState } from '../company-suppression-gate';
+import {
+  companyMayUseExternalProcessing,
+  loadCompanyForSuppressionSafeWrite,
+  loadMaterializableCompanyState,
+} from '../company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt, touchCanonicalCompanyLastSeenAt } from '../company-freshness';
-import { canonicalCompanyAttributesEqual, sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
-import { normalizeCountryValue } from '../company-normalization';
+import {
+  canonicalCompanyAttributesEqual,
+  mergeCanonicalCompanyAttributes,
+  sanitizeCanonicalCompanyAttributes,
+} from '../canonical-company-attributes';
+import {
+  normalizeCountryValue,
+  planCompanyNormalization,
+} from '../company-normalization';
+import {
+  isSafeBusinessText,
+  isSafeEmployeeBand,
+  isSafeFoundedYear,
+  isSafeIsoDate,
+  isSafePostalCode,
+  isSafeRegistrationNumber,
+  normalizeSingleLineText,
+} from '../raw-source-field-contract';
+import {
+  collectAttributeMergeConflicts,
+  persistCompanyFieldEvidenceDrafts,
+} from './promote-objective-profile';
 import { companyRegistration, inactiveRegisteredCompany, inactiveRegistryStatus, websiteIdentityConflicts } from './qualification-evidence';
 import type { WebsiteIdentity } from './website-registration';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
@@ -41,11 +76,318 @@ export function profileRegistryAttributes(p: ChCompanyProfile, now = Date.now())
     company_status: p.companyStatus,
     sic_codes: p.sicCodes,
     ...(p.previousNames.length ? { previous_names: p.previousNames } : {}),
-    incorporation_date: p.incorporationDate,
-    last_accounts_type: p.lastAccountsType,
-    accounts_next_due: p.accountsNextDue,
+    ...(p.incorporationDate ? { incorporation_date: p.incorporationDate } : {}),
+    ...(p.lastAccountsType ? { last_accounts_type: p.lastAccountsType } : {}),
+    ...(p.accountsNextDue ? { accounts_next_due: p.accountsNextDue } : {}),
     long_overdue_accounts: overdue,
+    ...(p.registeredAddress ? { registered_address: p.registeredAddress } : {}),
     attribution: COMPANIES_HOUSE_ATTRIBUTION,
+  };
+}
+
+const CH_FIND_COMPANY_BASE = 'https://find-and-update.company-information.service.gov.uk/company/';
+const INPI_SEARCH_PROVENANCE_URL = 'https://recherche-entreprises.api.gouv.fr/search';
+const INPI_ANNUAIRE_BASE = 'https://annuaire-entreprises.data.gouv.fr/entreprise/';
+
+function parseFoundedYearFromIsoDate(isoDate?: string): number | undefined {
+  if (!isoDate || !isSafeIsoDate(isoDate)) return undefined;
+  const year = Number(isoDate.slice(0, 4));
+  return isSafeFoundedYear(year) ? year : undefined;
+}
+
+/**
+ * Maps a Companies House profile into a tier-4 canonical attribute patch (ch_registry + top-level
+ * registration_number / founded_year / registered address parts / aliases).
+ */
+export function chProfileToCanonicalPatch(p: ChCompanyProfile, now = Date.now()): CompanyAttributesPatch {
+  const ch = profileRegistryAttributes(p, now);
+  const foundedYear = parseFoundedYearFromIsoDate(p.incorporationDate);
+  const attributes: Record<string, unknown> = {
+    ch_registry: ch,
+    ...(isSafeRegistrationNumber(p.companyNumber) ? { registration_number: p.companyNumber } : {}),
+    ...(foundedYear !== undefined ? { founded_year: foundedYear } : {}),
+    ...(p.registeredAddressLine1 && isSafeBusinessText(p.registeredAddressLine1, 200, 600)
+      ? { address_line_1: p.registeredAddressLine1 }
+      : {}),
+    ...(p.registeredAddressLine2 && isSafeBusinessText(p.registeredAddressLine2, 200, 600)
+      ? { address_line_2: p.registeredAddressLine2 }
+      : {}),
+    ...(p.registeredPostalCode && isSafePostalCode(p.registeredPostalCode)
+      ? { postal_code: p.registeredPostalCode }
+      : {}),
+    ...(p.registeredCity && isSafeBusinessText(p.registeredCity, 120, 360)
+      ? { city: p.registeredCity }
+      : {}),
+    ...(p.previousNames.length > 0 ? { aliases: p.previousNames } : {}),
+  };
+  return {
+    sourceKey: 'companies_house_registry',
+    attributes,
+    country: 'GB',
+    sourceUrl: `${CH_FIND_COMPANY_BASE}${encodeURIComponent(p.companyNumber)}`,
+    license: COMPANIES_HOUSE_LICENSE,
+  };
+}
+
+/**
+ * Maps a Companies House profile into a governed F1 `companies_house_registry` raw record
+ * aligned 1:1 with `raw-source-provider-schema.ts` and SQL `raw_source_provider_payload_valid_v2`.
+ */
+export function chProfileToRawRecord(
+  p: ChCompanyProfile,
+  nowIso = new Date().toISOString(),
+): ProviderCompanyRecord | null {
+  const name = normalizeSingleLineText(p.title);
+  const companyNumber = p.companyNumber.trim().toUpperCase();
+  if (!name || !/^[A-Z0-9]{1,12}$/u.test(companyNumber)) return null;
+  const ch = profileRegistryAttributes(p, Date.parse(nowIso) || Date.now());
+  const chForRaw: Record<string, unknown> = {
+    company_number: companyNumber,
+    ...(ch.company_status ? { company_status: ch.company_status } : {}),
+    ...(ch.sic_codes.length > 0 ? { sic_codes: ch.sic_codes } : {}),
+    ...(ch.previous_names && ch.previous_names.length > 0 ? { previous_names: ch.previous_names } : {}),
+    ...(ch.incorporation_date ? { incorporation_date: ch.incorporation_date } : {}),
+    ...(ch.last_accounts_type ? { last_accounts_type: ch.last_accounts_type } : {}),
+    ...(ch.accounts_next_due ? { accounts_next_due: ch.accounts_next_due } : {}),
+    long_overdue_accounts: ch.long_overdue_accounts,
+    ...(ch.registered_address ? { registered_address: ch.registered_address } : {}),
+    attribution: COMPANIES_HOUSE_ATTRIBUTION,
+  };
+  return {
+    externalId: `companies_house_registry:${companyNumber}`,
+    name,
+    country: 'GB',
+    identifier: { scheme: 'ch-company-number', value: companyNumber },
+    license: COMPANIES_HOUSE_LICENSE,
+    attributes: { ch_registry: chForRaw },
+    provenance: {
+      sourceUrl: CH_COMPANY_SEARCH_URL,
+      fetchedAt: nowIso,
+      contentHash: createHash('sha256')
+        .update(JSON.stringify(['companies_house_registry', companyNumber, name, chForRaw]))
+        .digest('hex'),
+      parserVersion: 'companies_house_registry/v2',
+    },
+  };
+}
+
+/**
+ * Maps an INPI RNE / API Recherche d'entreprises company hit into a tier-4 canonical attribute patch.
+ * French NAF codes are persisted in `attributes.registry.sic_codes` to match F1's closed SQL/TS schema.
+ */
+export function inpiHitToCanonicalPatch(hit: FrCompanyHit): CompanyAttributesPatch {
+  const siren = hit.siren.trim();
+  const foundedYear = parseFoundedYearFromIsoDate(hit.dateCreation);
+  const status =
+    hit.etatAdministratif === 'A'
+      ? 'active'
+      : hit.etatAdministratif === 'C'
+        ? 'ceased'
+        : normalizeSingleLineText(hit.etatAdministratif);
+  const registryMeta: Record<string, unknown> = {
+    jurisdiction: 'FR',
+    ...(isSafeRegistrationNumber(siren) ? { reg_number: siren } : {}),
+    ...(status && isSafeBusinessText(status, 80, 240) ? { status } : {}),
+    ...(hit.dateCreation && isSafeIsoDate(hit.dateCreation)
+      ? { incorporation_date: hit.dateCreation }
+      : {}),
+    ...(hit.nafCode && /^[A-Za-z0-9.-]{2,16}$/u.test(hit.nafCode)
+      ? { sic_codes: [hit.nafCode] }
+      : {}),
+    ...(hit.natureJuridique && isSafeBusinessText(hit.natureJuridique, 120, 360)
+      ? { legal_form: hit.natureJuridique }
+      : {}),
+    ...(hit.registeredAddress && isSafeBusinessText(hit.registeredAddress, 300, 900)
+      ? { registered_address: hit.registeredAddress }
+      : {}),
+  };
+  const attributes: Record<string, unknown> = {
+    ...(Object.keys(registryMeta).length > 0 ? { registry: registryMeta } : {}),
+    ...(isSafeRegistrationNumber(siren) ? { registration_number: siren } : {}),
+    ...(foundedYear !== undefined ? { founded_year: foundedYear } : {}),
+    ...(hit.trancheEffectif && isSafeEmployeeBand(hit.trancheEffectif)
+      ? { employee_band: hit.trancheEffectif }
+      : {}),
+    ...(hit.categorieEntreprise && isSafeBusinessText(hit.categorieEntreprise, 40, 120)
+      ? { size_tier: hit.categorieEntreprise }
+      : {}),
+    ...(hit.addressLine1 && isSafeBusinessText(hit.addressLine1, 200, 600)
+      ? { address_line_1: hit.addressLine1 }
+      : {}),
+    ...(hit.postalCode && isSafePostalCode(hit.postalCode) ? { postal_code: hit.postalCode } : {}),
+    ...(hit.city && isSafeBusinessText(hit.city, 120, 360) ? { city: hit.city } : {}),
+  };
+  return {
+    sourceKey: 'registry',
+    attributes,
+    country: 'FR',
+    sourceUrl: `${INPI_ANNUAIRE_BASE}${encodeURIComponent(siren)}`,
+    license: INPI_RNE_LICENSE,
+  };
+}
+
+/**
+ * Maps an INPI RNE company hit into a governed F1 `registry` raw record aligned 1:1 with
+ * `raw-source-provider-schema.ts` and SQL `raw_source_provider_payload_valid_v2`.
+ */
+export function inpiHitToRawRecord(
+  hit: FrCompanyHit,
+  nowIso = new Date().toISOString(),
+): ProviderCompanyRecord | null {
+  const name = normalizeSingleLineText(hit.name);
+  const siren = hit.siren.trim();
+  const sirenToken = siren.replace(/[^A-Za-z0-9]/gu, '');
+  if (!name || !sirenToken) return null;
+  const patch = inpiHitToCanonicalPatch(hit);
+  return {
+    // Prefix digits with `fr` so generic `registry` externalId validation never flags 9-digit SIREN as a phone run.
+    externalId: `inpi_rne:fr${sirenToken}`,
+    name,
+    country: 'FR',
+    ...(isSafeRegistrationNumber(siren)
+      ? { identifier: { scheme: 'registry-id:fr', value: siren } }
+      : {}),
+    // `raw_source_record` closed license whitelist for providerKey='registry' is public|licensed|byo;
+    // Licence-Ouverte-2.0 attribution is persisted on `field_evidence.license`.
+    license: 'public',
+    attributes: patch.attributes,
+    provenance: {
+      sourceUrl: INPI_SEARCH_PROVENANCE_URL,
+      fetchedAt: nowIso,
+      contentHash: createHash('sha256')
+        .update(JSON.stringify(['registry', 'inpi_rne', siren, name, patch.attributes]))
+        .digest('hex'),
+      parserVersion: 'inpi_rne/v2',
+    },
+  };
+}
+
+/**
+ * Merges a registry/official `CompanyAttributesPatch` onto `canonical_company` inside an
+ * existing `withWorkspace` transaction, enforcing suppression gates, F1 4-tier authority merge,
+ * deterministic ISIC/NACE industry normalization from SIC/NAF codes, and conflict `field_evidence`.
+ */
+export async function applyCompanyAttributesPatchInTx(
+  tx: Prisma.TransactionClient,
+  args: {
+    readonly workspaceId: string;
+    readonly companyId: string;
+    readonly patch: CompanyAttributesPatch;
+    readonly now?: Date;
+  },
+): Promise<{ readonly updated: boolean; readonly promotedFields: readonly string[] }> {
+  const current = await loadCompanyForSuppressionSafeWrite(tx, args.workspaceId, args.companyId);
+  if (!current) return { updated: false, promotedFields: [] };
+
+  const priorAttrs = sanitizeCanonicalCompanyAttributes(current.attributes);
+  let mergedAttrs = mergeCanonicalCompanyAttributes(priorAttrs, args.patch.attributes, {
+    sourceKey: args.patch.sourceKey,
+  });
+
+  const conflictEvidence = collectAttributeMergeConflicts(
+    priorAttrs,
+    args.patch.attributes,
+    mergedAttrs,
+    { sourceKey: args.patch.sourceKey },
+  );
+
+  const normPlan = planCompanyNormalization({
+    country: current.country ?? args.patch.country ?? null,
+    industry: current.industry,
+    attributes: mergedAttrs,
+  });
+
+  const nextIndustry = !current.industry?.trim() ? normPlan.industry?.to : undefined;
+  let industryNorm:
+    | {
+        isic_code: string;
+        isic_name: string;
+        nace_prefixes: string[];
+        matched_terms: string[];
+        sources: string[];
+      }
+    | undefined;
+  if (normPlan.industry?.inference) {
+    industryNorm = {
+      isic_code: normPlan.industry.inference.isicCode,
+      isic_name: normPlan.industry.inference.isicName,
+      nace_prefixes: [...normPlan.industry.inference.nacePrefixes],
+      matched_terms: [...normPlan.industry.inference.matchedTerms],
+      sources: [...normPlan.industry.inference.sources],
+    };
+  } else if (!mergedAttrs.industry_normalization) {
+    const inferenceOnly = planCompanyNormalization({
+      country: current.country ?? args.patch.country ?? null,
+      industry: null,
+      attributes: mergedAttrs,
+    });
+    if (inferenceOnly.industry?.inference) {
+      industryNorm = {
+        isic_code: inferenceOnly.industry.inference.isicCode,
+        isic_name: inferenceOnly.industry.inference.isicName,
+        nace_prefixes: [...inferenceOnly.industry.inference.nacePrefixes],
+        matched_terms: [...inferenceOnly.industry.inference.matchedTerms],
+        sources: [...inferenceOnly.industry.inference.sources],
+      };
+    }
+  }
+  if (industryNorm) {
+    mergedAttrs = mergeCanonicalCompanyAttributes(
+      mergedAttrs,
+      { industry_normalization: industryNorm },
+      { sourceKey: args.patch.sourceKey },
+    );
+  }
+
+  const normalizedPatchCountry = args.patch.country ? normalizeCountryValue(args.patch.country) : undefined;
+  const nextCountry = !current.country?.trim()
+    ? (normalizedPatchCountry ?? normPlan.country?.to)
+    : undefined;
+
+  const attrsChanged = !canonicalCompanyAttributesEqual(current.attributes, mergedAttrs);
+  const now = args.now ?? new Date();
+  const promotedFields: string[] = [];
+  if (nextIndustry) promotedFields.push('industry');
+  if (nextCountry) promotedFields.push('country');
+  for (const key of Object.keys(mergedAttrs)) {
+    if (!canonicalCompanyAttributesEqual(priorAttrs[key], mergedAttrs[key])) {
+      promotedFields.push(`attributes.${key}`);
+    }
+  }
+
+  if (attrsChanged || nextIndustry || nextCountry) {
+    const updated = await tx.canonicalCompany.updateMany({
+      where: { id: current.id, status: { not: 'SUPPRESSED' } },
+      data: {
+        ...(attrsChanged ? { attributes: mergedAttrs as Prisma.InputJsonObject } : {}),
+        ...(nextIndustry ? { industry: nextIndustry } : {}),
+        ...(nextCountry ? { country: nextCountry } : {}),
+        version: { increment: 1 },
+      },
+    });
+    if (updated.count !== 1) return { updated: false, promotedFields: [] };
+    await touchCanonicalCompanyLastCheckedAt(tx, {
+      workspaceId: args.workspaceId,
+      companyId: current.id,
+      checkedAt: now,
+    });
+  }
+
+  if (conflictEvidence.length > 0) {
+    await persistCompanyFieldEvidenceDrafts(tx, {
+      workspaceId: args.workspaceId,
+      companyId: current.id,
+      providerKey: args.patch.sourceKey,
+      sourceUrl: args.patch.sourceUrl,
+      fetchedAt: now,
+      license: args.patch.license,
+      drafts: conflictEvidence,
+    });
+  }
+
+  return {
+    updated: attrsChanged || Boolean(nextIndustry) || Boolean(nextCountry),
+    promotedFields,
   };
 }
 
@@ -150,12 +492,16 @@ export async function reconcileWebsiteRegistry(input: {
     const dedupeKey = rebinding ? companyIdentity({ name: profile.title, identifier: { scheme: 'ch-company-number', value: number } }).dedupeKey : previous.dedupeKey;
     const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });
     if (!state.allowed) return { outcome: 'conflict' };
+    const chPatch = chProfileToCanonicalPatch(profile);
     const mergedAliases = mergeAliases(state.prior?.attributes, profile.previousNames);
-    const attributes = sanitizeCanonicalCompanyAttributes({
-      ...state.prior?.attributes,
-      ...(mergedAliases ? { aliases: mergedAliases } : {}),
-      ch_registry: ch,
-    }) as Prisma.InputJsonObject;
+    const attributes = mergeCanonicalCompanyAttributes(
+      state.prior?.attributes,
+      {
+        ...chPatch.attributes,
+        ...(mergedAliases ? { aliases: mergedAliases } : {}),
+      },
+      { sourceKey: chPatch.sourceKey },
+    ) as Prisma.InputJsonObject;
     const checkedAt = new Date();
     if (inactive) {
       await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });

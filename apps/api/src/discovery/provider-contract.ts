@@ -286,6 +286,14 @@ export interface DiscoveryResult {
   rateLimitDeferrals?: RateLimitDeferrals;
 }
 
+export interface CompanyAttributesPatch {
+  readonly sourceKey: string;
+  readonly attributes: Record<string, unknown>;
+  readonly country?: string;
+  readonly sourceUrl?: string;
+  readonly license?: string;
+}
+
 export interface ContactDiscoveryResult {
   contacts: ProviderContactRecord[];
   /**
@@ -303,6 +311,11 @@ export interface ContactDiscoveryResult {
    *（A4 的写入器与分级纪律）；personal 邮箱由装配层保证不会出现在这里。
    */
   companyChannels?: import('./company-contact-channel').CompanyChannelInput[];
+  /**
+   * 工商注册/权威身份源在发现联系人时同步拿到的公司登记事实（如 Companies House 的 SIC/成立日/注册地址，
+   * INPI 的 NAF/成立日/人数档位/地址）。由 contact-discovery-core 在同一事务内按 F1 4 级权威合并落库。
+   */
+  companyAttributesPatch?: CompanyAttributesPatch;
 }
 
 /** 联系人发现的卖方上下文（用于买家角色分类；可选，缺省则通用分类）。 */
@@ -370,6 +383,8 @@ export interface ContactDiscoveryAdapter {
       name: string;
       domain?: string;
       country?: string;
+      postalCode?: string;
+      city?: string;
     },
     ctx: ExecutionContext,
     sellerCtx?: ContactDiscoveryContext,

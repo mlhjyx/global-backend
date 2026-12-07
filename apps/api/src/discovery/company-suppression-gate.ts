@@ -252,12 +252,23 @@ export async function loadCompanyForSuppressionSafeWrite(
   name: string;
   domain: string | null;
   country: string | null;
+  industry: string | null;
+  employeeCount: number | null;
   attributes: Record<string, unknown>;
 } | null> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   const company = await tx.canonicalCompany.findUnique({
     where: { id: companyId },
-    select: { id: true, name: true, domain: true, country: true, status: true, attributes: true },
+    select: {
+      id: true,
+      name: true,
+      domain: true,
+      country: true,
+      industry: true,
+      employeeCount: true,
+      status: true,
+      attributes: true,
+    },
   });
   if (!company) return null;
 
@@ -288,6 +299,8 @@ export async function loadCompanyForSuppressionSafeWrite(
     name: company.name,
     domain: company.domain ?? null,
     country: company.country ?? null,
+    industry: company.industry ?? null,
+    employeeCount: company.employeeCount ?? null,
   };
   if (!mailboxSuppressed) return { ...base, attributes };
   const { contact_email: _removedMailbox, ...safeAttributes } = attributes;

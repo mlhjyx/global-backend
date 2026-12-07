@@ -30,6 +30,7 @@ import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import {
   buildFitV3RubricBlock,
+  evaluateDefaultChinesePeerExclusion,
   FIT_V3_RUBRIC_VERSION,
   hasPeerDomainExclusion,
   judgeCompanyFitV3,
@@ -552,12 +553,31 @@ export async function runMicroBatchStreamingFit(
     const candidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
     const factHash = fitCacheFactHash(candidate);
     const entityKey = candidate.profile.entityId || candidate.profile.domain || candidate.companyId;
-    if (hasPeerDomainExclusion(input.icp, candidate.profile.domain)) {
+    const isPeerDomain = hasPeerDomainExclusion(input.icp, candidate.profile.domain);
+    const cnVerdict = isPeerDomain
+      ? { excluded: false, reason: null }
+      : evaluateDefaultChinesePeerExclusion(input.icp, {
+          country: candidate.rawEvidence?.country ?? candidate.profile.country,
+          domain: candidate.profile.domain,
+          phones: candidate.profile.switchboardPhones,
+        });
+    if (isPeerDomain || cnVerdict.excluded) {
       ruleVetoHits += 1;
+      const baseVeto = peerExclusionVetoResult();
+      const vetoResult = isPeerDomain
+        ? baseVeto
+        : {
+            ...baseVeto,
+            fitReasons: {
+              ...baseVeto.fitReasons,
+              role: `fail: default Chinese peer filter hit (${cnVerdict.reason ?? 'cn'})`,
+              reasons: [`命中默认中国同行过滤规则（${cnVerdict.reason ?? 'cn'}），已排除`],
+            },
+          };
       resolvedByIndex[i] = {
         companyId: candidate.companyId,
         domain: candidate.profile.domain,
-        result: peerExclusionVetoResult(),
+        result: vetoResult,
         source: 'rule_veto',
         escalated: false,
         icpVersionHash,

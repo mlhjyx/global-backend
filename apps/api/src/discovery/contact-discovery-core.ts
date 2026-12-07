@@ -63,11 +63,13 @@ import { persistDiscoveredContacts } from './contact-persist';
 import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import {
+  type CompanyAttributesPatch,
   ContactDiscoveryContext,
   type EmailVerificationAdapter,
   LawfulBasis,
   ProviderContactRecord,
 } from './provider-contract';
+import { applyCompanyAttributesPatchInTx } from './streaming/registry-binding';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
 import { annotateContactsWithSuppression } from './company-channels';
@@ -230,6 +232,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   contacts: ProviderContactRecord[];
   additionalContactBatches?: ProviderContactRecord[][];
   companyChannels?: CompanyChannelInput[];
+  companyAttributesPatch?: CompanyAttributesPatch;
   suppressedEmails: Set<string>;
   lawfulBasis: LawfulBasis;
 }) {
@@ -359,6 +362,19 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         });
       }
     }
+  }
+  // 工商/权威注册源（Companies House / INPI RNE）同步带回的公司登记事实，在同一事务内按 F1 4 级权威合并落库。
+  if (
+    input.companyAttributesPatch &&
+    res.suppressed !== true &&
+    typeof (tx as { canonicalCompany?: { findUnique?: unknown; updateMany?: unknown } }).canonicalCompany?.findUnique === 'function' &&
+    typeof (tx as { canonicalCompany?: { updateMany?: unknown } }).canonicalCompany?.updateMany === 'function'
+  ) {
+    await applyCompanyAttributesPatchInTx(tx, {
+      workspaceId: input.workspaceId,
+      companyId: input.company.id,
+      patch: input.companyAttributesPatch,
+    });
   }
   return res;
 }
@@ -656,7 +672,18 @@ async function discoverCompanyContacts(
             domain: loaded.company.domain ?? undefined,
             country: loaded.company.country ?? undefined,
             ...(adapter.key === 'companies_house'
-              ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
+              ? {
+                  verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined,
+                  postalCode:
+                    typeof (loaded.company.attributes as Record<string, unknown> | null)?.postal_code === 'string'
+                      ? ((loaded.company.attributes as Record<string, unknown>).postal_code as string)
+                      : undefined,
+                  city:
+                    typeof (loaded.company.attributes as Record<string, unknown> | null)?.city === 'string'
+                      ? ((loaded.company.attributes as Record<string, unknown>).city as string)
+                      : undefined,
+                }
+              : {}),
             ...(adapter.key === 'openfda'
               ? { fdaRegistrationNumber: nestedAttributeString(loaded.company.attributes, 'fda', 'registration_number') } : {}),
             ...(adapter.key === 'ted'
@@ -683,7 +710,12 @@ async function discoverCompanyContacts(
         const totalContacts =
           result.contacts.length + extraBatches.reduce((sum, batch) => sum + batch.length, 0);
         resultCount = totalContacts;
-        hasResults = Boolean(resultCount || result.companyChannels?.length || result.directoryEvidence?.length);
+        hasResults = Boolean(
+          resultCount ||
+            result.companyChannels?.length ||
+            result.directoryEvidence?.length ||
+            result.companyAttributesPatch,
+        );
         return {
           ...result,
           ...(extraBatches.length ? { additionalContactBatches: extraBatches } : {}),
@@ -888,6 +920,7 @@ async function discoverCompanyContacts(
           contacts: pa.contacts,
           additionalContactBatches: pa.additionalContactBatches,
           companyChannels: pa.companyChannels,
+          companyAttributesPatch: pa.companyAttributesPatch,
           suppressedEmails: loaded.suppressedEmails,
           lawfulBasis: input.lawfulBasis,
         });

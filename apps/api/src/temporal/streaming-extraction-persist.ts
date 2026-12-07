@@ -2,11 +2,13 @@ import { sanitizeStreamingExtractionNamespace } from '../discovery/streaming/sto
 import { canonicalCompanyAttributesEqual } from '../discovery/canonical-company-attributes';
 import { projectDeliveryProfile, projectSharedWebsiteFact, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { createHash } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import {
   companyContactObservation,
   persistCompanyContactPoints,
 } from '../discovery/company-contact-points';
+import { upsertCompanyContactChannels } from '../discovery/company-contact-channel';
+import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
 import { loadCompanyForSuppressionSafeWrite } from '../discovery/company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
@@ -17,6 +19,11 @@ import {
   type CompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
+import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
+import {
+  buildPromotedStreamingCompanyPatch,
+  persistCompanyFieldEvidenceDrafts,
+} from '../discovery/streaming/promote-objective-profile';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -114,7 +121,11 @@ export async function persistStreamingExtractionFacts(
   companyId: string,
   extraction: StreamingCompanyExtraction,
   companyOverview?: CompanyWebsiteOverview,
-  delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
+  delivery?: {
+    shared?: SharedWebsiteFact;
+    fresh?: DeliveryProfile;
+    objectiveProfile?: ObjectiveCompanyProfile | null;
+  },
 ): Promise<void> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   await tx.$queryRaw`
@@ -130,8 +141,14 @@ export async function persistStreamingExtractionFacts(
   // The profile and its evidence share a source and a timestamp. A crawl without
   // a newer profile may update crawl observations only.
   const observedAt = extraction.overviewPage?.fetchedAt ?? delivery?.fresh?.observedAt;
+  const promoted = buildPromotedStreamingCompanyPatch({
+    currentCompany: company,
+    extraction,
+    objectiveProfile: delivery?.objectiveProfile ?? null,
+    deliveryProfile: delivery?.fresh ?? null,
+  });
   const nextAttrs: Record<string, unknown> = {
-    ...currentAttrs,
+    ...promoted.attributes,
     streaming_extraction: sanitizeStreamingExtractionNamespace({
       ...priorStream,
       extractedAt: observedAt ?? priorStream.extractedAt ?? new Date().toISOString(),
@@ -162,10 +179,20 @@ export async function persistStreamingExtractionFacts(
       ? candidateOverview
       : undefined;
   if (nextOverview) nextAttrs.company_website_overview = nextOverview;
-  if (!canonicalCompanyAttributesEqual(currentAttrs, nextAttrs)) {
+  const attrsChanged = !canonicalCompanyAttributesEqual(currentAttrs, nextAttrs);
+  const topLevelUpdate: Prisma.CanonicalCompanyUpdateManyMutationInput = {
+    ...(promoted.industry ? { industry: promoted.industry } : {}),
+    ...(promoted.employeeCount !== undefined ? { employeeCount: promoted.employeeCount } : {}),
+    ...(promoted.country ? { country: promoted.country } : {}),
+  };
+  if (attrsChanged || Object.keys(topLevelUpdate).length > 0) {
     const updated = await tx.canonicalCompany.updateMany({
       where: { id: companyId, status: { not: 'SUPPRESSED' } },
-      data: { attributes: nextAttrs as Prisma.InputJsonValue, version: { increment: 1 } },
+      data: {
+        ...topLevelUpdate,
+        ...(attrsChanged ? { attributes: nextAttrs as Prisma.InputJsonValue } : {}),
+        version: { increment: 1 },
+      },
     });
     if (updated.count !== 1) return;
   }
@@ -173,7 +200,59 @@ export async function persistStreamingExtractionFacts(
   const checkedAt =
     parsedObservedAt && !Number.isNaN(parsedObservedAt.getTime()) ? parsedObservedAt : new Date();
   await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId, companyId, checkedAt });
+  if (promoted.conflictEvidence.length > 0) {
+    await persistCompanyFieldEvidenceDrafts(tx, {
+      workspaceId,
+      companyId,
+      providerKey: 'streaming_website',
+      sourceUrl: extraction.impressum?.sourceUrl ?? extraction.homepageUrl,
+      fetchedAt: checkedAt,
+      license: 'public',
+      drafts: promoted.conflictEvidence,
+    });
+  }
   if (delivery?.fresh) await projectDeliveryProfile(tx, workspaceId, { ...company, attributes: nextAttrs }, delivery.fresh);
+  if (promoted.companyChannels.length > 0) {
+    const domainSuppressions = await tx.suppressionRecord.findMany({
+      where: { type: 'domain', revokedAt: null },
+      select: { type: true, value: true },
+    });
+    const allowedChannels = promoted.companyChannels.filter(
+      (ch) => ch.channel !== 'email' || !emailDomainMatchesSuppression(domainSuppressions, ch.value),
+    );
+    if (allowedChannels.length > 0) {
+      // Isolate company-channel writes behind a SAVEPOINT (F1 pattern) so an unexpected
+      // channel validation/constraint error can never roll back promoted company facts.
+      const hasSavepoint = typeof tx.$executeRaw === 'function';
+      if (hasSavepoint) {
+        await tx.$executeRaw(Prisma.sql`SAVEPOINT streaming_company_channels`);
+      }
+      try {
+        await upsertCompanyContactChannels(tx, {
+          workspaceId,
+          companyId,
+          channels: allowedChannels,
+          seenAt: checkedAt,
+        });
+        if (hasSavepoint) {
+          await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_company_channels`);
+        }
+      } catch (error) {
+        if (hasSavepoint) {
+          await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT streaming_company_channels`);
+          await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_company_channels`);
+        }
+        console.warn(
+          '[streaming-extraction-persist] company_contact_channel write skipped after error',
+          JSON.stringify({
+            companyId,
+            channelCount: allowedChannels.length,
+            errorName: error instanceof Error ? error.name : 'unknown',
+          }),
+        );
+      }
+    }
+  }
   if (nextOverview) {
     await tx.fieldEvidence.create({
       data: {
@@ -197,10 +276,12 @@ export async function persistStreamingExtractionFacts(
 
   const linkedin = extraction.channels.socialLinks.find(isLinkedinCompanyUrl) ?? null;
   const xAccount = extraction.channels.socialLinks.find(isXAccountUrl) ?? null;
+  const supplierPage =
+    delivery?.objectiveProfile?.supplierPortalUrl ?? delivery?.fresh?.supplierPortalUrl ?? null;
   const observation = companyContactObservation({
     contactPage: extraction.channels.contactPageUrl,
     impressumPage: extraction.channels.impressumUrl,
-    supplierPage: null,
+    supplierPage,
     linkedinCompanyPage: linkedin,
     xCompanyAccount: xAccount,
     linksChecked: extraction.pagesFetched.length > 0,

@@ -18,7 +18,7 @@ import type {
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import { ToolDurableResultProjectionError } from '../../tools/tool-broker';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
-import type { ChCompanyHit } from '../../adapters/companies-house';
+import type { ChCompanyHit, ChCompanyProfile } from '../../adapters/companies-house';
 import {
   CH_COMPANY_SEARCH_URL, COMPANIES_HOUSE_ATTRIBUTION, COMPANIES_HOUSE_LICENSE, isCompaniesHouseCompanyNumber,
 } from '../../adapters/companies-house';
@@ -53,6 +53,7 @@ type ProfileAssessment = {
   status: RegistryProfileStatus;
   sicCodes: readonly string[];
   previousNames?: readonly string[];
+  profile?: ChCompanyProfile;
 };
 
 /**
@@ -232,11 +233,11 @@ export class CompaniesHouseRegistryDiscoveryProvider implements CompanyDiscovery
     for (const [index, candidate] of candidates.entries()) {
       const assessment = profiles[index]!;
       const record = assessment.status === 'REGISTRY_SIC_IRRELEVANT' ? null
-        : mapCompanyHitToRecord(candidate.company, now, assessment.sicCodes, assessment.previousNames);
+        : mapCompanyHitToRecord(candidate.company, now, assessment.sicCodes, assessment.previousNames, assessment.profile);
       if (opts?.captureProviderResults) items.push({
         requestOrdinal: candidate.requestOrdinal, requestRank: candidate.requestRank,
         name: candidate.company.title, country: GB,
-        registryProfile: { companyNumber: candidate.companyNumber, ...assessment },
+        registryProfile: { companyNumber: candidate.companyNumber, status: assessment.status, sicCodes: assessment.sicCodes },
         ...(record ? { recordIndex: records.length } : {}),
         ...(assessment.status === 'REGISTRY_SIC_IRRELEVANT' ? { ruleCode: assessment.status } : {}),
       });
@@ -301,9 +302,9 @@ async function assessRegistryCompany(
     if (profile?.companyNumber !== companyNumber) return { status: 'REGISTRY_PROFILE_FAILED', sicCodes: [] };
     const sicCodes = [...new Set(profile.sicCodes)].sort();
     const previousNames = profile.previousNames.length ? profile.previousNames : undefined;
-    if (!sicCodes.length) return { status: 'REGISTRY_SIC_MISSING', sicCodes, ...(previousNames ? { previousNames } : {}) };
-    if (new Set(sicCodes.map((code) => code.slice(0, 2))).size > 1) return { status: 'REGISTRY_SIC_MIXED', sicCodes, ...(previousNames ? { previousNames } : {}) };
-    return { status: hasUnrelatedRegistrySic(sicCodes) ? 'REGISTRY_SIC_IRRELEVANT' : 'REGISTRY_SIC_KEPT', sicCodes, ...(previousNames ? { previousNames } : {}) };
+    if (!sicCodes.length) return { status: 'REGISTRY_SIC_MISSING', sicCodes, ...(previousNames ? { previousNames } : {}), profile };
+    if (new Set(sicCodes.map((code) => code.slice(0, 2))).size > 1) return { status: 'REGISTRY_SIC_MIXED', sicCodes, ...(previousNames ? { previousNames } : {}), profile };
+    return { status: hasUnrelatedRegistrySic(sicCodes) ? 'REGISTRY_SIC_IRRELEVANT' : 'REGISTRY_SIC_KEPT', sicCodes, ...(previousNames ? { previousNames } : {}), profile };
   } catch (error) {
     ctx.signal?.throwIfAborted();
     if (isExecutionControlError(error) || isDiscoveryCompanyLineageInvalid(error)) throw error;
@@ -321,12 +322,24 @@ export function mapCompanyHitToRecord(
   now: string,
   sicCodes: readonly string[] = [],
   previousNames: readonly string[] = [],
+  profile?: ChCompanyProfile,
 ): ProviderCompanyRecord | null {
   const name = company.title.trim();
   const companyNumber = company.companyNumber.trim().toUpperCase();
   if (!name || !companyNumber) return null;
   const status = company.companyStatus?.trim() || undefined;
   if (inactiveRegistryStatus(status)) return null;
+  const overdue =
+    profile?.accountsOverdue &&
+    !!profile.accountsNextDue &&
+    (Date.parse(now) || Date.now()) - Date.parse(profile.accountsNextDue) >= 365 * 86_400_000;
+  const hasExtendedProfile = Boolean(
+    sicCodes.length ||
+      profile?.incorporationDate ||
+      profile?.registeredAddress ||
+      profile?.lastAccountsType ||
+      profile?.accountsNextDue,
+  );
   return {
     externalId: `companies_house_registry:${companyNumber}`,
     name,
@@ -343,6 +356,11 @@ export function mapCompanyHitToRecord(
         ...(status ? { company_status: status } : {}),
         ...(sicCodes.length ? { sic_codes: sicCodes } : {}),
         ...(previousNames.length ? { previous_names: previousNames } : {}),
+        ...(profile?.incorporationDate ? { incorporation_date: profile.incorporationDate } : {}),
+        ...(profile?.lastAccountsType ? { last_accounts_type: profile.lastAccountsType } : {}),
+        ...(profile?.accountsNextDue ? { accounts_next_due: profile.accountsNextDue } : {}),
+        ...(profile ? { long_overdue_accounts: Boolean(overdue) } : {}),
+        ...(profile?.registeredAddress ? { registered_address: profile.registeredAddress } : {}),
         attribution: COMPANIES_HOUSE_ATTRIBUTION,
       },
     },
@@ -352,9 +370,19 @@ export function mapCompanyHitToRecord(
       fetchedAt: now,
       contentHash: createHash('sha256')
         .update(`companies_house_registry:${companyNumber}:${name}`)
-        .update(sicCodes.length ? JSON.stringify([status, sicCodes]) : '')
+        .update(
+          hasExtendedProfile
+            ? JSON.stringify([
+                status,
+                sicCodes,
+                profile?.incorporationDate,
+                profile?.registeredAddress,
+                profile?.lastAccountsType,
+              ])
+            : '',
+        )
         .digest('hex'),
-      parserVersion: sicCodes.length ? 'companies_house_registry/v2' : PARSER_VERSION,
+      parserVersion: hasExtendedProfile ? 'companies_house_registry/v2' : PARSER_VERSION,
     },
   };
 }
