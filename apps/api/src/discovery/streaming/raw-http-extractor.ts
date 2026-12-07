@@ -47,6 +47,7 @@ import {
 } from './raw-html-parser';
 import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import { hasConflictingRegisterNumbers, parseImpressum } from '../website-profile/impressum';
 import type { BuyerWebsitePage } from './buyer-qualification';
 import type { CrawlSingleflight } from './crawl-singleflight';
 import {
@@ -75,6 +76,7 @@ export interface StreamingExtractionChannels {
   readonly roleEmails: readonly string[];
   readonly otherEmails: readonly string[];
   readonly phones: readonly string[];
+  readonly faxes?: readonly string[];
   readonly socialLinks: readonly string[];
   readonly hasInquiryForm: boolean;
   readonly contactFormUrl: string | null;
@@ -82,6 +84,15 @@ export interface StreamingExtractionChannels {
   readonly impressumUrl: string | null;
   readonly statutoryDisclosureUrl?: string | null;
   readonly careersPageUrl: string | null;
+}
+
+export interface StreamingImpressumFacts {
+  readonly legalName: string | null;
+  readonly registerKey: string | null;
+  readonly registerNumber: string | null;
+  readonly vatId: string | null;
+  readonly registeredAddress: string | null;
+  readonly sourceUrl: string | null;
 }
 
 export interface StreamingCompanyExtraction {
@@ -97,6 +108,7 @@ export interface StreamingCompanyExtraction {
   readonly visibleText: string;
   readonly pageEvidence?: PageEvidence;
   readonly websiteIdentity?: WebsiteIdentity;
+  readonly impressum?: StreamingImpressumFacts | null;
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
   readonly salesPage?: CompanyOverviewPage;
@@ -616,6 +628,115 @@ function mergeUnique(a: readonly string[], b: readonly string[], cap = 20): stri
   return out;
 }
 
+function mergeJsonLdFacts(left: JsonLdFacts, right: JsonLdFacts): JsonLdFacts {
+  const addresses = [...(left.addresses ?? []), ...(right.addresses ?? [])];
+  const dedupAddresses: NonNullable<JsonLdFacts['addresses']>[number][] = [];
+  const seen = new Set<string>();
+  for (const addr of addresses) {
+    const key = JSON.stringify(addr).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedupAddresses.push(addr);
+    if (dedupAddresses.length >= 3) break;
+  }
+  const foundingYear = left.foundingYear ?? right.foundingYear ?? null;
+  const employeeCount = left.employeeCount ?? right.employeeCount ?? null;
+  const employeeBand = left.employeeBand ?? right.employeeBand ?? null;
+  return {
+    organizationNames: mergeUnique(left.organizationNames, right.organizationNames, 10),
+    descriptions: mergeUnique(left.descriptions, right.descriptions, 5),
+    emails: mergeUnique(left.emails, right.emails, 15),
+    phones: mergeUnique(left.phones, right.phones, 10),
+    ...((left.faxes?.length || right.faxes?.length)
+      ? { faxes: mergeUnique(left.faxes ?? [], right.faxes ?? [], 5) }
+      : {}),
+    socialLinks: mergeUnique(left.socialLinks, right.socialLinks, 10),
+    products: mergeUnique(left.products, right.products, 20),
+    jobPostings: [...left.jobPostings, ...right.jobPostings].slice(0, 10),
+    ...(foundingYear !== null ? { foundingYear } : {}),
+    ...(employeeCount !== null ? { employeeCount } : {}),
+    ...(employeeBand !== null ? { employeeBand } : {}),
+    ...(dedupAddresses.length > 0 ? { addresses: dedupAddresses } : {}),
+  };
+}
+
+function extractSafeImpressumFacts(
+  pages: readonly { url: string; html: string }[],
+): StreamingImpressumFacts | null {
+  let legalName: string | null = null;
+  let registerKey: string | null = null;
+  let registerNumber: string | null = null;
+  let vatId: string | null = null;
+  let registeredAddress: string | null = null;
+  let sourceUrl: string | null = null;
+
+  for (const page of pages) {
+    const multilineText = extractSalesPageText(page.html) || websiteLegalText(page.html);
+    if (!multilineText) continue;
+    const conflicting = hasConflictingRegisterNumbers(multilineText);
+    const parsed = parseImpressum(multilineText);
+    if (!parsed.legalName && !parsed.vatId && !parsed.register && !parsed.registeredAddress) {
+      // Footer/disclosure text stripped by extractSalesPageText may still carry legal lines.
+      const fallback = parseImpressum(websiteLegalText(page.html));
+      if (!fallback.legalName && !fallback.vatId && !fallback.register && !fallback.registeredAddress) {
+        continue;
+      }
+      if (!legalName && fallback.legalName) {
+        legalName = fallback.legalName;
+        sourceUrl ??= page.url;
+      }
+      if (!conflicting && !registerKey && fallback.register?.key) {
+        registerKey = fallback.register.key;
+        sourceUrl ??= page.url;
+      }
+      if (!conflicting && !registerNumber && fallback.register) {
+        registerNumber = `${fallback.register.type} ${fallback.register.number}`.trim();
+        sourceUrl ??= page.url;
+      }
+      if (!vatId && fallback.vatId) {
+        vatId = fallback.vatId;
+        sourceUrl ??= page.url;
+      }
+      if (!registeredAddress && fallback.registeredAddress) {
+        registeredAddress = fallback.registeredAddress;
+        sourceUrl ??= page.url;
+      }
+      continue;
+    }
+    if (!legalName && parsed.legalName) {
+      legalName = parsed.legalName;
+      sourceUrl ??= page.url;
+    }
+    if (!conflicting && !registerKey && parsed.register?.key) {
+      registerKey = parsed.register.key;
+      sourceUrl ??= page.url;
+    }
+    if (!conflicting && !registerNumber && parsed.register) {
+      registerNumber = `${parsed.register.type} ${parsed.register.number}`.trim();
+      sourceUrl ??= page.url;
+    }
+    if (!vatId && parsed.vatId) {
+      vatId = parsed.vatId;
+      sourceUrl ??= page.url;
+    }
+    if (!registeredAddress && parsed.registeredAddress) {
+      registeredAddress = parsed.registeredAddress;
+      sourceUrl ??= page.url;
+    }
+  }
+  if (!legalName && !registerKey && !registerNumber && !vatId && !registeredAddress) {
+    return null;
+  }
+  return {
+    legalName,
+    registerKey,
+    registerNumber,
+    vatId,
+    registeredAddress,
+    sourceUrl,
+  };
+}
+
 function mergeUniqueDirectors(
   existing: readonly StatutoryDirector[],
   incoming: readonly StatutoryDirector[],
@@ -794,6 +915,10 @@ async function extractCompanyWebsiteStreamingDirect(
   collectEvidence(home, true);
 
   const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
+  const impressumCandidates: Array<{ url: string; html: string }> = [];
+  if (isCompanyWebsitePageUrl(home.finalUrl, input.domain)) {
+    impressumCandidates.push({ url: home.finalUrl, html: home.html });
+  }
   const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
   const keepBuyerPage = (page: PageFetchOutcome, legalText: string, isHome = false) => {
     if (page.method !== 'raw_http' || !page.fetchedAt || !companyWebsiteSource(page.finalUrl, input.domain)) return;
@@ -814,6 +939,7 @@ async function extractCompanyWebsiteStreamingDirect(
   let roleEmails = [...homeChannels.roleEmails];
   let otherEmails = [...homeChannels.otherEmails];
   let phones = [...homeChannels.phones];
+  let faxes = [...(homeChannels.faxes ?? [])];
   let socialLinks = [...homeChannels.socialLinks];
   let hasInquiryForm = homeChannels.hasInquiryForm;
   let contactFormUrl = homeChannels.hasInquiryForm ? home.finalUrl : null;
@@ -865,6 +991,11 @@ async function extractCompanyWebsiteStreamingDirect(
       const contactText = extractVisibleBodyText(contact.html);
       const legalText = websiteLegalText(contact.html);
       identityPages.push(legalText);
+      if (isStatutoryDisclosurePageUrl(contact.finalUrl)) {
+        impressumCandidates.unshift({ url: contact.finalUrl, html: contact.html });
+      } else {
+        impressumCandidates.push({ url: contact.finalUrl, html: contact.html });
+      }
       keepBuyerPage(contact, legalText);
       collectEvidence(contact);
       if (contactText) {
@@ -872,18 +1003,11 @@ async function extractCompanyWebsiteStreamingDirect(
       }
       const contactJsonLd = extractJsonLdFacts(contact.html);
       const contactParsed = extractHtmlChannelsAndLinks(contact.html, contact.finalUrl, input.domain);
-      mergedJsonLd = {
-        organizationNames: mergeUnique(homeJsonLd.organizationNames, contactJsonLd.organizationNames, 10),
-        descriptions: mergeUnique(homeJsonLd.descriptions, contactJsonLd.descriptions, 5),
-        emails: mergeUnique(homeJsonLd.emails, contactJsonLd.emails, 15),
-        phones: mergeUnique(homeJsonLd.phones, contactJsonLd.phones, 10),
-        socialLinks: mergeUnique(homeJsonLd.socialLinks, contactJsonLd.socialLinks, 10),
-        products: mergeUnique(homeJsonLd.products, contactJsonLd.products, 20),
-        jobPostings: [...homeJsonLd.jobPostings, ...contactJsonLd.jobPostings].slice(0, 10),
-      };
+      mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, contactJsonLd);
       roleEmails = mergeUnique(roleEmails, contactParsed.roleEmails, 15);
       otherEmails = mergeUnique(otherEmails, contactParsed.otherEmails, 15);
       phones = mergeUnique(phones, contactParsed.phones, 15);
+      faxes = mergeUnique(faxes, contactParsed.faxes ?? [], 5);
       socialLinks = mergeUnique(socialLinks, contactParsed.socialLinks, 15);
       if (contactParsed.hasInquiryForm && !hasInquiryForm) {
         hasInquiryForm = true;
@@ -907,8 +1031,10 @@ async function extractCompanyWebsiteStreamingDirect(
       pagesFetched.push(statutory.finalUrl);
       const legalText = websiteLegalText(statutory.html);
       identityPages.push(legalText);
+      impressumCandidates.unshift({ url: statutory.finalUrl, html: statutory.html });
       keepBuyerPage(statutory, legalText);
       collectEvidence(statutory);
+      mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, extractJsonLdFacts(statutory.html));
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -921,6 +1047,7 @@ async function extractCompanyWebsiteStreamingDirect(
       roleEmails = mergeUnique(roleEmails, statutoryParsed.roleEmails, 15);
       otherEmails = mergeUnique(otherEmails, statutoryParsed.otherEmails, 15);
       phones = mergeUnique(phones, statutoryParsed.phones, 15);
+      faxes = mergeUnique(faxes, statutoryParsed.faxes ?? [], 5);
       socialLinks = mergeUnique(socialLinks, statutoryParsed.socialLinks, 15);
     }
   }
@@ -952,6 +1079,7 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   }
 
+  const impressum = extractSafeImpressumFacts(impressumCandidates);
   domainHealth.addYield(input.domain, {
     companies: 1,
     contacts: statutoryDirectors.length,
@@ -969,6 +1097,7 @@ async function extractCompanyWebsiteStreamingDirect(
     visibleText: combinedText,
     ...(useEvidence ? { pageEvidence } : {}),
     websiteIdentity: identity,
+    ...(impressum ? { impressum } : {}),
     ...(buyerPages.length ? { buyerPages } : {}),
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
@@ -991,6 +1120,7 @@ async function extractCompanyWebsiteStreamingDirect(
       roleEmails,
       otherEmails,
       phones,
+      ...(faxes.length > 0 ? { faxes } : {}),
       socialLinks,
       hasInquiryForm,
       contactFormUrl,

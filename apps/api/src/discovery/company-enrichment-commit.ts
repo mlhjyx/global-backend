@@ -4,9 +4,23 @@ import type { EnrichmentResult } from './provider-contract';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from './company-freshness';
 import {
+  mergeCanonicalCompanyAttributes,
   sanitizeCanonicalCompanyAttributes,
   sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
+import { planCompanyNormalization } from './company-normalization';
+import {
+  isSafeBusinessText,
+  isSafeFoundedYear,
+  isSafePostalCode,
+  isSafeVatId,
+  normalizeSingleLineText,
+} from './raw-source-field-contract';
+import {
+  collectAttributeMergeConflicts,
+  persistCompanyFieldEvidenceDrafts,
+  type CompanyFieldEvidenceDraft,
+} from './streaming/promote-objective-profile';
 import { loadCompanyPhoneChannels, resolveCompanyJurisdiction } from './jurisdiction-resolver';
 
 export interface CompanyEnrichmentHit {
@@ -62,6 +76,56 @@ export function enrichmentHitSurvivesGovernance(hit: CompanyEnrichmentHit, signa
   return governHit(hit, signalTimestamp, {}) !== undefined;
 }
 
+function promotedAttributesFromEnrichmentHit(
+  key: string,
+  evidence: Record<string, unknown>,
+): Record<string, unknown> {
+  if (key === 'gleif' || key === 'vies') {
+    const vatId =
+      key === 'vies' && typeof evidence.vat_id === 'string' && isSafeVatId(evidence.vat_id)
+        ? evidence.vat_id
+        : undefined;
+    const street =
+      typeof evidence.registered_street === 'string' && isSafeBusinessText(evidence.registered_street, 200, 600)
+        ? evidence.registered_street
+        : undefined;
+    const postal =
+      typeof evidence.registered_postal_code === 'string' && isSafePostalCode(evidence.registered_postal_code)
+        ? evidence.registered_postal_code
+        : undefined;
+    const city =
+      typeof evidence.registered_city === 'string' && isSafeBusinessText(evidence.registered_city, 120, 360)
+        ? evidence.registered_city
+        : undefined;
+    return {
+      ...(vatId ? { vat_id: vatId } : {}),
+      ...(street ? { address_line_1: street } : {}),
+      ...(postal ? { postal_code: postal } : {}),
+      ...(city ? { city } : {}),
+    };
+  }
+  if (key === 'wikidata') {
+    const foundedYear =
+      typeof evidence.inception_year === 'number' && isSafeFoundedYear(evidence.inception_year)
+        ? evidence.inception_year
+        : undefined;
+    const employees =
+      typeof evidence.employees === 'number' &&
+      Number.isSafeInteger(evidence.employees) &&
+      evidence.employees >= 1 &&
+      evidence.employees <= 10_000_000
+        ? evidence.employees
+        : undefined;
+    const products = Array.isArray(evidence.products) ? evidence.products : undefined;
+    return {
+      ...(products ? { products } : {}),
+      ...(foundedYear !== undefined ? { founded_year: foundedYear } : {}),
+      ...(employees !== undefined ? { employees } : {}),
+    };
+  }
+  return {};
+}
+
 /**
  * Final transaction boundary for forward/backlog enrichment and signal activities.
  * It intentionally accepts no pre-wire attributes snapshot. `namespaceMarkers`
@@ -85,12 +149,74 @@ export async function commitCompanyEnrichmentResults(
   if (!current) return false;
   if (args.expectedDomain !== undefined && current.domain !== args.expectedDomain) return false;
 
-  const merged: Record<string, unknown> = { ...current.attributes };
+  let merged: Record<string, unknown> = { ...current.attributes };
   const governedHits: CompanyEnrichmentHit[] = [];
+  const conflictBatches: Array<{
+    providerKey: string;
+    sourceUrl?: string;
+    drafts: CompanyFieldEvidenceDraft[];
+  }> = [];
+  let backfilledEmployeeCount: number | undefined;
+  let wikidataIndustryFallback: string | undefined;
+
   for (const hit of args.hits) {
     const governed = governHit(hit, args.signalTimestamp, markers);
     if (governed === undefined) continue;
-    merged[hit.key] = governed.namespace;
+    const promoted = promotedAttributesFromEnrichmentHit(hit.key, governed.evidence);
+    const priorBeforeHit = merged;
+    if (Object.keys(promoted).length > 0) {
+      merged = mergeCanonicalCompanyAttributes(
+        priorBeforeHit,
+        { ...promoted, [hit.key]: governed.namespace },
+        { sourceKey: hit.key },
+      );
+      const conflicts = collectAttributeMergeConflicts(
+        priorBeforeHit,
+        promoted,
+        merged,
+        { sourceKey: hit.key },
+      );
+      if (conflicts.length > 0) {
+        conflictBatches.push({
+          providerKey: hit.key,
+          sourceUrl: hit.result.provenance?.sourceUrl,
+          drafts: conflicts,
+        });
+      }
+    } else {
+      merged[hit.key] = governed.namespace;
+    }
+
+    if (hit.key === 'wikidata') {
+      const emp = governed.evidence.employees;
+      if (typeof emp === 'number' && Number.isSafeInteger(emp) && emp >= 1 && emp <= 10_000_000) {
+        // Respect 4-tier authority: only backfill top-level employeeCount if wikidata's tier-2
+        // `employees` survived the merge (not blocked by a higher-tier registry scale field).
+        const wikidataEmpSurvived = merged.employees === emp;
+        if (current.employeeCount == null && backfilledEmployeeCount === undefined && wikidataEmpSurvived) {
+          backfilledEmployeeCount = emp;
+        } else if (
+          (current.employeeCount != null && current.employeeCount !== emp) ||
+          !wikidataEmpSurvived
+        ) {
+          const governedEmp = sanitizeStoredCompanyFieldEvidence('employee_count', emp);
+          if (governedEmp !== undefined) {
+            conflictBatches.push({
+              providerKey: hit.key,
+              sourceUrl: hit.result.provenance?.sourceUrl,
+              drafts: [{ field: 'employee_count', value: governedEmp }],
+            });
+          }
+        }
+      }
+      if (!wikidataIndustryFallback && Array.isArray(governed.evidence.industries)) {
+        const firstInd = governed.evidence.industries
+          .map((item) => normalizeSingleLineText(item))
+          .find((item): item is string => Boolean(item && isSafeBusinessText(item, 120, 480)));
+        if (firstInd) wikidataIndustryFallback = firstInd;
+      }
+    }
+
     governedHits.push({
       ...hit,
       result: {
@@ -100,6 +226,32 @@ export async function commitCompanyEnrichmentResults(
     });
   }
   if (governedHits.length === 0) return false;
+
+  const normPlan = planCompanyNormalization({
+    country: current.country,
+    industry: current.industry,
+    attributes: merged,
+  });
+  const backfilledIndustry = !current.industry?.trim()
+    ? (normPlan.industry?.to ?? wikidataIndustryFallback)
+    : undefined;
+  if (normPlan.industry?.inference) {
+    const highestHitKey = governedHits[0]?.key ?? 'wikidata';
+    merged = mergeCanonicalCompanyAttributes(
+      merged,
+      {
+        industry_normalization: {
+          isic_code: normPlan.industry.inference.isicCode,
+          isic_name: normPlan.industry.inference.isicName,
+          nace_prefixes: [...normPlan.industry.inference.nacePrefixes],
+          matched_terms: [...normPlan.industry.inference.matchedTerms],
+          sources: [...normPlan.industry.inference.sources],
+        },
+      },
+      { sourceKey: highestHitKey },
+    );
+  }
+
   const phoneChannels = current.country ? [] : await loadCompanyPhoneChannels(tx, current.id);
   const backfilledCountry = current.country
     ? null
@@ -115,6 +267,8 @@ export async function commitCompanyEnrichmentResults(
     data: {
       attributes: merged as Prisma.InputJsonValue,
       ...(backfilledCountry ? { country: backfilledCountry.iso } : {}),
+      ...(backfilledIndustry ? { industry: backfilledIndustry } : {}),
+      ...(backfilledEmployeeCount !== undefined ? { employeeCount: backfilledEmployeeCount } : {}),
       ...(args.status ? { status: args.status } : {}),
       version: { increment: 1 },
     },
@@ -125,6 +279,19 @@ export async function commitCompanyEnrichmentResults(
     companyId: current.id,
     checkedAt: args.signalTimestamp ?? new Date(),
   });
+
+  const conflictTime = args.signalTimestamp ?? new Date();
+  for (const batch of conflictBatches) {
+    await persistCompanyFieldEvidenceDrafts(tx, {
+      workspaceId: args.workspaceId,
+      companyId: current.id,
+      providerKey: batch.providerKey,
+      sourceUrl: batch.sourceUrl,
+      fetchedAt: conflictTime,
+      license: 'public',
+      drafts: batch.drafts,
+    });
+  }
 
   if (backfilledCountry) {
     await tx.fieldEvidence.create({

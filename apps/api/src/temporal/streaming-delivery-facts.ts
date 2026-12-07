@@ -21,12 +21,34 @@ export interface DeliveryProfile {
   ownManufacturing?: boolean | null;
   partnerBrands: readonly string[];
   mainProducts: readonly string[];
+  industry?: string | null;
+  certifications?: readonly string[];
+  applicationSegments?: readonly string[];
+  endMarkets?: readonly string[];
+  summary?: string | null;
+  employeeBand?: string | null;
+  supplierPortalUrl?: string | null;
 }
 
 const fromWebsite = (kind: string | undefined) => kind === 'public_web' || kind === 'public_web_streaming';
 
 export function freshDeliveryProfile(profile: ObjectiveCompanyProfile, homepageUrl: string, observedAt: string): DeliveryProfile {
-  return { homepageUrl, observedAt, tradeRole: profile.tradeRole, tradeRoleConfidence: profile.tradeRoleConfidence, ownManufacturing: profile.ownManufacturing, partnerBrands: profile.partnerBrands, mainProducts: profile.productTags };
+  return {
+    homepageUrl,
+    observedAt,
+    tradeRole: profile.tradeRole,
+    tradeRoleConfidence: profile.tradeRoleConfidence,
+    ownManufacturing: profile.ownManufacturing,
+    partnerBrands: profile.partnerBrands,
+    mainProducts: profile.productTags,
+    industry: profile.industry ?? null,
+    certifications: profile.certifications,
+    applicationSegments: profile.applicationSegments ?? [],
+    endMarkets: profile.endMarkets ?? [],
+    summary: profile.summary,
+    employeeBand: profile.employeeBand ?? null,
+    supplierPortalUrl: profile.supplierPortalUrl,
+  };
 }
 
 /** Caller holds the company row and workspace suppression locks. No direct cross-tenant reads. */

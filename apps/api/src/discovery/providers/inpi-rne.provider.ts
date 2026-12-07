@@ -12,6 +12,7 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import { MAX_CONTACTS_PER_DISCOVERY_ADAPTER } from '../execution-envelope';
 import { pickBestByName } from '../name-match';
 import { normalizePersonName } from '../person-name';
+import { inpiHitToCanonicalPatch } from '../streaming/registry-binding';
 
 const ANNUAIRE_BASE = 'https://annuaire-entreprises.data.gouv.fr/entreprise/';
 // 🔴 公司对齐门（比公司发现门 0.72 更严）：贴错公司 = 把 A 公司负责人挂到 B 公司，危害大。
@@ -135,8 +136,9 @@ export class InpiRneContactProvider implements ContactDiscoveryAdapter {
         contacts.push({ ...record, observationRef: JSON.stringify([location, ordinal]) });
         if (contacts.length >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
       }
+      const companyAttributesPatch = inpiHitToCanonicalPatch(best.item);
       this.log(`✓ ${company.name} → ${best.item.siren} (${best.score.toFixed(2)}): ${contacts.length} dirigeants`);
-      return { contacts, costCents: 0 };
+      return { contacts, costCents: 0, companyAttributesPatch };
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
       // fail-safe：单源失败/闸门拒绝不阻断其余源（AGENTS.md §5）；拒绝原因已入 Broker DENIED trace。

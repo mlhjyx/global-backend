@@ -897,7 +897,7 @@ export const inpiRneSearchTool: Tool<InpiRneInput, InpiRneOutput> = {
   category: "structured_source",
   sourceClass: "company_registry",
   cost: { unit: "call", estimatedCents: 0, external: true },
-  rateLimit: { rps: 2, concurrency: 2 },
+  rateLimit: { rps: 1, concurrency: 1 },
   // personalData:true —— dirigeants 是具名负责人（GDPR）；数据最小化（无 DOB/国籍/住址）在 adapter 层强制。
   compliance: {
     sourcePolicy: "required",

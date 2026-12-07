@@ -31,14 +31,14 @@ export const DOMAIN_ACK_PRODUCT_CONSUMER_BINDINGS = Object.freeze([
   { producerId: 'contact_email.verify.emailable', consumer: 'EnrichmentDomainCommitter.commitContact', domainAggregateType: 'ContactEnrichmentExecution', identity: 'execution-contact-and-original-operation', resultStrategy: 'typed_projection', resultSchema: 'contact-email-verify-emailable/v1' },
   { producerId: 'contact_email.verify.zerobounce', consumer: 'EnrichmentDomainCommitter.commitContact', domainAggregateType: 'ContactEnrichmentExecution', identity: 'execution-contact-and-original-operation', resultStrategy: 'typed_projection', resultSchema: 'contact-email-verify-zerobounce/v1' },
   { producerId: 'market.candidates.generate', consumer: 'MarketCandidateGenerationService.apply', domainAggregateType: 'MarketCandidateGeneration', identity: 'generation-id-and-terminal-consumption-version', resultStrategy: 'typed_projection', resultSchema: 'market-candidates-generation/v1' },
-  { producerId: 'companies_house.search', consumer: 'CompanyRegistryDiscoveryProvider', domainAggregateType: 'CanonicalCompany', identity: 'company-registry-number', resultStrategy: 'typed_projection', resultSchema: 'companies-house-search/v2' },
+  { producerId: 'companies_house.search', consumer: 'CompanyRegistryDiscoveryProvider', domainAggregateType: 'CanonicalCompany', identity: 'company-registry-number', resultStrategy: 'typed_projection', resultSchema: 'companies-house-search/v3' },
   { producerId: 'crawl4ai.fetch', consumer: 'WebCrawlKnowledgeSource', domainAggregateType: 'KnowledgeSource', identity: 'source-url-and-content-hash', resultStrategy: 'artifact_reference', resultSchema: 'crawl4ai-fetch/v1' },
   { producerId: 'crawl4ai.render', consumer: 'RenderedPageCapture', domainAggregateType: 'KnowledgeSource', identity: 'source-url-and-render-hash', resultStrategy: 'artifact_reference', resultSchema: 'crawl4ai-render/v1' },
   { producerId: 'gleif.fetch', consumer: 'LegalEntityEnrichment', domainAggregateType: 'CanonicalCompany', identity: 'lei', resultStrategy: 'typed_projection', resultSchema: 'gleif-fetch/v2' },
   { producerId: 'vies.check', consumer: 'VatRegistryEnrichment', domainAggregateType: 'CanonicalCompany', identity: 'eu-vat-id', resultStrategy: 'typed_projection', resultSchema: 'vies-check/v2' },
   { producerId: 'google_patents.search', consumer: 'PatentCacheBrokerScanner', domainAggregateType: 'PatentEvidence', identity: 'publicationNumber', resultStrategy: 'typed_projection', resultSchema: 'google-patents-search/v1' },
   { producerId: 'http.get', consumer: 'GenericHttpArtifactConsumer', domainAggregateType: 'ExternalArtifact', identity: 'url-and-content-hash', resultStrategy: 'artifact_reference', resultSchema: 'http-get/v1' },
-  { producerId: 'inpi_rne.search', consumer: 'CompanyRegistryDiscoveryProvider', domainAggregateType: 'CanonicalCompany', identity: 'siren-or-siret', resultStrategy: 'typed_projection', resultSchema: 'inpi-rne-search/v1' },
+  { producerId: 'inpi_rne.search', consumer: 'CompanyRegistryDiscoveryProvider', domainAggregateType: 'CanonicalCompany', identity: 'siren-or-siret', resultStrategy: 'typed_projection', resultSchema: 'inpi-rne-search/v2' },
   { producerId: 'mapyourshow.fetch', consumer: 'TradeFairDiscoveryProvider', domainAggregateType: 'CanonicalCompany', identity: 'show-exhibitor-id', resultStrategy: 'typed_projection', resultSchema: 'mapyourshow-fetch/v1' },
   { producerId: 'openfda.search', consumer: 'OpenFdaDiscoveryProvider', domainAggregateType: 'ProductRegistrationEvidence', identity: 'registration-or-k-number', resultStrategy: 'typed_projection', resultSchema: 'openfda-search/v1' },
   // 获客 vNext W4：OpenCorporates 注册库（公司注册号 → CanonicalCompany 的产品侧绑定；
@@ -97,7 +97,7 @@ const DISCOVERY_GOVERNED_COMPANY_ACK_BINDINGS = Object.freeze([
   { producerId: 'opencorporates.search', consumer: 'OpenCorporatesDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'opencorporates-search/v1' },
   // 获客 vNext W4 第二源：Companies House 公司注册发现（与联系人向 companies_house.search 的
   // 产品侧绑定（CanonicalCompany）并存：发现 run 内的公司回执走本 RawSourceRecord 分区）。
-  { producerId: 'companies_house.search', consumer: 'CompaniesHouseRegistryDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'companies-house-search/v2' },
+  { producerId: 'companies_house.search', consumer: 'CompaniesHouseRegistryDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'companies-house-search/v3' },
   // A 方案（local_query）：回执由 registry 适配器确定性构造（无物理调用，成本 0）。
   { producerId: 'registry.query', consumer: 'RegistryFrameDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'registry-query/v1' },
   // Batch 1.4-B（local_query）：本地已审渠道库 `source_channel_record` 零出网回执。

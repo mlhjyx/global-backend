@@ -60,6 +60,8 @@ export interface CorroborationCoreArgs {
   runId?: string;
   icpId?: string;
   correlationId?: string;
+  /** Optional provider keys allowed to re-run even when already present in the current evidence bundle. */
+  forceRefreshProviders?: readonly string[] | ReadonlySet<string>;
   skipProvider?: (key: string) => Promise<boolean>;
   onObserved?: (
     tx: Prisma.TransactionClient,
@@ -109,16 +111,21 @@ function readWebsiteProfileIdentity(attributes: unknown): {
   if (!attributes || typeof attributes !== "object" || Array.isArray(attributes)) {
     return {};
   }
-  const profile = (attributes as Record<string, unknown>).website_profile;
-  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
-    return {};
-  }
-  const record = profile as Record<string, unknown>;
+  const attrs = attributes as Record<string, unknown>;
+  const profile = attrs.website_profile;
+  const record =
+    profile && typeof profile === "object" && !Array.isArray(profile)
+      ? (profile as Record<string, unknown>)
+      : null;
+  const vatCandidate =
+    typeof record?.vat_id === "string" && record.vat_id.trim()
+      ? record.vat_id.trim()
+      : typeof attrs.vat_id === "string" && attrs.vat_id.trim()
+        ? attrs.vat_id.trim()
+        : undefined;
   return {
-    ...(typeof record.vat_id === "string" && record.vat_id.trim()
-      ? { vatId: record.vat_id.trim() }
-      : {}),
-    ...(typeof record.legal_name === "string" && record.legal_name.trim()
+    ...(vatCandidate ? { vatId: vatCandidate } : {}),
+    ...(typeof record?.legal_name === "string" && record.legal_name.trim()
       ? { legalName: record.legal_name.trim() }
       : {}),
   };
@@ -225,11 +232,15 @@ export async function corroborateCompanyWithProviders(
       attributes: scopeIndependentEnrichment(company),
     }).entries.map((entry) => entry.source_key),
   );
+  const forceRefresh =
+    args.forceRefreshProviders instanceof Set
+      ? args.forceRefreshProviders
+      : new Set(args.forceRefreshProviders ?? []);
   const outcomes: CorroborationOutcome[] = [];
   for (const provider of providers) {
     // New manufacturer-network probes are handled by Discovery v3. The
     // historical v2 probe and writer require the retired execution ledger.
-    if (!SOURCES.has(provider.key) || present.has(provider.key)) continue;
+    if (!SOURCES.has(provider.key) || (present.has(provider.key) && !forceRefresh.has(provider.key))) continue;
     if (args.skipProvider && (await args.skipProvider(provider.key))) {
       continue;
     }

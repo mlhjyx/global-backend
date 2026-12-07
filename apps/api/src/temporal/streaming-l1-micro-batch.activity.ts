@@ -47,6 +47,7 @@ import {
   type MicroBatchFitCandidate, type MicroBatchFitCandidateResult,
 } from '../discovery/streaming/micro-batch-fit';
 import { extractObjectiveCompanyProfile, type ObjectiveExtractionOutcome } from '../discovery/streaming/objective-company-extractor';
+import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
 import type { SharedFactsStreamingHook } from '../discovery/streaming/shared-facts-hook';
 import {
@@ -303,7 +304,11 @@ export interface MicroBatchActivityDeps {
     companyId: string,
     extraction: StreamingCompanyExtraction,
     companyOverview?: CompanyWebsiteOverview,
-    delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
+    delivery?: {
+      shared?: SharedWebsiteFact;
+      fresh?: DeliveryProfile;
+      objectiveProfile?: ObjectiveCompanyProfile | null;
+    },
   ) => Promise<void>;
   readonly cancellation?: AbortSignal;
   readonly throwIfCancelled: () => void;
@@ -658,6 +663,7 @@ export async function processStreamingL1MicroBatchHelper(
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
           shared: prep.sharedWebsiteFact,
           fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
+          objectiveProfile: !prep.sharedFactHit ? prep.candidate.profile : undefined,
         });
       }
       const claim = await tx.discoveryCompanyJob.updateMany({
@@ -859,9 +865,24 @@ export async function processStreamingL1MicroBatchHelper(
     admission.throwIfAborted();
   } };
   let writeChain = Promise.resolve();
-  const writeErrors: unknown[] = [];
-  const scheduleWrite = (write: () => Promise<void>) => {
-    writeChain = writeChain.then(write).catch((error: unknown) => { stopOnControlError(error); writeErrors.push(error); });
+  const controlWriteErrors: unknown[] = [];
+  const scheduleWrite = (companyId: string, write: () => Promise<void>) => {
+    writeChain = writeChain.then(write).catch(async (error: unknown) => {
+      if (isExecutionControlError(error)) {
+        stopOnControlError(error);
+        controlWriteErrors.push(error);
+        return;
+      }
+      failedCount += 1;
+      console.warn('[streaming-l1] isolated per-company writeback error', {
+        companyId,
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+      await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+        where: { runId: args.runId, canonicalCompanyId: companyId, verdictDeep: null },
+        data: { stage: 'failed', lastErrorCode: 'L1_WRITEBACK_FAILED', finishedAt: new Date() },
+      })).catch(() => undefined);
+    });
   };
   const icp = loaded.icp;
   const distributorIcp = targetsDistributors(icp);
@@ -960,14 +981,14 @@ export async function processStreamingL1MicroBatchHelper(
           onTiming: (_id, stage, ms) => { stages.ms[stage] += Math.round(ms); },
           onCompanyResolved: result => {
             const writeQueuedAt = performance.now();
-            scheduleWrite(() => {
+            scheduleWrite(prep.company.id, () => {
               stages.ms.writebackQueue += Math.round(performance.now() - writeQueuedAt);
               return commitCompany(result, prep);
             });
           },
           onCompanyFailed: (id, timedOut) => {
             if (timedOut) recordAcquisitionDeadline('l1_fit');
-            scheduleWrite(async () => {
+            scheduleWrite(id, async () => {
               const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
               await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
                 where: { runId: args.runId, canonicalCompanyId: id, verdictDeep: null },
@@ -1037,7 +1058,7 @@ export async function processStreamingL1MicroBatchHelper(
   deps.throwIfCancelled();
   stopSending.signal.throwIfAborted();
   for (const entry of settled) if (entry.status === 'rejected') throw entry.reason;
-  if (writeErrors.length) throw writeErrors[0];
+  if (controlWriteErrors.length) throw controlWriteErrors[0];
 
   await drainPendingSharedFactsWritebacks(pendingWritebacks, writebackDrainTimeoutMs);
   for (const prep of prepared) {

@@ -50,6 +50,8 @@ const RETAINED_TOP_LEVEL_KEYS = new Set([
   "digital_footprint",
   // S6 ⑧：名录会员卡片上的完整公司地址（结构化 + 原文），走专用地址契约，不进通用联系方式清洗。
   "directory_address",
+  // 负责人决定「传真只展示」：传真号码仅存于展示属性，不写入 company_contact_channel 或 raw_source_record。
+  "display_fax_numbers",
   "distributor_candidate",
   "employee_band",
   "employees",
@@ -650,12 +652,30 @@ function sanitizeSpecialPath(
   if (matchesPropertyPath(path, "website_profile", "project_evidence")) {
     return { value: readProjectPageEvidence(value) };
   }
-  if (matchesPropertyPath(path, "vies", "request_date")) {
+  if (
+    matchesPropertyPath(path, "vies", "request_date") ||
+    matchesPropertyPath(path, "registry", "incorporation_date")
+  ) {
     return {
       value: typeof value === "string" && ISO_DATE_VALUE.test(value) ? value : undefined,
     };
   }
   const joinedPath = path.join(".");
+  if (joinedPath === "display_fax_numbers") {
+    return {
+      value: Array.isArray(value)
+        ? dedupeCappedStrings(
+            value,
+            (item): item is string =>
+              typeof item === "string" &&
+              /^\+?[0-9()/ -]{5,32}$/u.test(item.trim()) &&
+              item.replace(/\D/gu, "").length >= 7 &&
+              item.replace(/\D/gu, "").length <= 15,
+            5,
+          )
+        : undefined,
+    };
+  }
   if (joinedPath === "description") {
     return { value: isSafeBusinessText(value, 1_500, 4_096) ? value : undefined };
   }
@@ -1116,15 +1136,27 @@ const MAX_DESCRIPTIONS_BY_SOURCE = 8;
  * Registry (4) > Regulatory/Tender (3) > Directory/Trade Fair/Catalog (2) > Public Web/Model Search (1).
  * Higher tier replaces lower; equal or lower tier only backfills missing values.
  */
-const AUTHORITY_MERGED_OFFICIAL_FIELDS = [
+const AUTHORITY_MERGED_SCALAR_FIELDS = [
   "vat_id",
   "registration_number",
+  "founded_year",
+  "website_url",
+  "employee_band",
+  "employees",
+  "size_tier",
+  "industry_normalization",
+] as const;
+
+const AUTHORITY_ADDRESS_GROUP_FIELDS = [
   "address_line_1",
   "address_line_2",
   "postal_code",
   "city",
-  "founded_year",
-  "website_url",
+] as const;
+
+const AUTHORITY_MERGED_OFFICIAL_FIELDS = [
+  ...AUTHORITY_MERGED_SCALAR_FIELDS,
+  ...AUTHORITY_ADDRESS_GROUP_FIELDS,
 ] as const;
 
 const TIER_TRACKED_FIELDS: ReadonlySet<string> = new Set<string>([
@@ -1135,11 +1167,13 @@ const TIER_TRACKED_FIELDS: ReadonlySet<string> = new Set<string>([
 const SOURCE_AUTHORITY_TIERS: Readonly<Record<string, number>> = Object.freeze({
   registry: 4,
   companies_house_registry: 4,
+  companies_house: 4,
   ch_registry: 4,
   opencorporates: 4,
   vies: 4,
   gleif: 4,
   inpi: 4,
+  inpi_rne: 4,
   openfda: 3,
   ted: 3,
   samgov: 3,
@@ -1300,8 +1334,8 @@ export function mergeCanonicalCompanyAttributes(
     ...safeNext,
   };
 
-  // Source-authority merge for official identity/address attributes (Must-fix 2).
-  for (const field of AUTHORITY_MERGED_OFFICIAL_FIELDS) {
+  // Source-authority merge for scalar official/scale/industry attributes (Must-fix 2 + M2).
+  for (const field of AUTHORITY_MERGED_SCALAR_FIELDS) {
     const priorVal = safePrior[field];
     const nextVal = safeNext[field];
     if (priorVal !== undefined && nextVal !== undefined) {
@@ -1319,6 +1353,75 @@ export function mergeCanonicalCompanyAttributes(
     } else if (priorVal !== undefined) {
       merged[field] = priorVal;
       mergedTiers[field] = priorTiers[field] ?? priorDefaultTier;
+    }
+  }
+
+  // Also protect `employees` / `employee_band` / `size_tier` as a coherent scale family:
+  // if a higher-tier source already supplied `employee_band` or `size_tier`, a lower-tier
+  // source must not inject a conflicting `employees` count (and vice versa).
+  const priorScaleMaxTier = Math.max(
+    0,
+    ...(["employee_band", "employees", "size_tier"] as const)
+      .filter((f) => safePrior[f] !== undefined)
+      .map((f) => priorTiers[f] ?? priorDefaultTier),
+  );
+  if (priorScaleMaxTier > 0 && nextTier < priorScaleMaxTier) {
+    for (const f of ["employee_band", "employees", "size_tier"] as const) {
+      if (safePrior[f] !== undefined) {
+        merged[f] = safePrior[f];
+        mergedTiers[f] = priorTiers[f] ?? priorDefaultTier;
+      } else {
+        delete merged[f];
+        delete mergedTiers[f];
+      }
+    }
+  }
+
+  // Atomic address group (`address_line_1`, `address_line_2`, `postal_code`, `city`):
+  // compare authority tier for the whole group so a lower-tier source can never mix
+  // e.g. a Berlin street/postal_code into a higher-tier Stuttgart city.
+  const priorHasAddress = AUTHORITY_ADDRESS_GROUP_FIELDS.some((f) => safePrior[f] !== undefined);
+  const nextHasAddress = AUTHORITY_ADDRESS_GROUP_FIELDS.some((f) => safeNext[f] !== undefined);
+  if (priorHasAddress && nextHasAddress) {
+    const priorAddrTier = Math.max(
+      ...AUTHORITY_ADDRESS_GROUP_FIELDS
+        .filter((f) => safePrior[f] !== undefined)
+        .map((f) => priorTiers[f] ?? priorDefaultTier),
+    );
+    if (nextTier > priorAddrTier) {
+      for (const f of AUTHORITY_ADDRESS_GROUP_FIELDS) {
+        if (safeNext[f] !== undefined) {
+          merged[f] = safeNext[f];
+          mergedTiers[f] = nextTier;
+        } else {
+          delete merged[f];
+          delete mergedTiers[f];
+        }
+      }
+    } else {
+      for (const f of AUTHORITY_ADDRESS_GROUP_FIELDS) {
+        if (safePrior[f] !== undefined) {
+          merged[f] = safePrior[f];
+          mergedTiers[f] = priorTiers[f] ?? priorDefaultTier;
+        } else {
+          delete merged[f];
+          delete mergedTiers[f];
+        }
+      }
+    }
+  } else if (nextHasAddress) {
+    for (const f of AUTHORITY_ADDRESS_GROUP_FIELDS) {
+      if (safeNext[f] !== undefined) {
+        merged[f] = safeNext[f];
+        mergedTiers[f] = nextTier;
+      }
+    }
+  } else if (priorHasAddress) {
+    for (const f of AUTHORITY_ADDRESS_GROUP_FIELDS) {
+      if (safePrior[f] !== undefined) {
+        merged[f] = safePrior[f];
+        mergedTiers[f] = priorTiers[f] ?? priorDefaultTier;
+      }
     }
   }
 

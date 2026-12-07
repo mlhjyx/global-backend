@@ -54,8 +54,36 @@ const KNOWN_ISO2: ReadonlySet<string> = new Set([
   'SE', 'DK', 'FI', 'NO', 'BE', 'LU', 'CZ', 'SK', 'HU', 'RO', 'BG', 'GR', 'PT', 'IE',
   'CY', 'MT', 'EE', 'LV', 'LT', 'SI', 'HR', 'RS', 'TR', 'UA', 'CA', 'MX', 'BR', 'AU', 'NZ', 'KR',
   'SG', 'IL', 'AE', 'SA', 'ZA', 'EG', 'MA', 'TN', 'VN', 'TH', 'MY', 'ID', 'PH', 'PK',
-  'BD', 'LK', 'TW', 'HK', 'AR', 'CL', 'CO', 'PE',
+  'BD', 'LK', 'TW', 'HK', 'MO', 'AR', 'CL', 'CO', 'PE',
 ]);
+
+const EXPLICIT_COUNTRY_TEXT_MAP: Readonly<Record<string, string>> = Object.freeze({
+  'hong kong': 'HK',
+  'hong kong, china': 'HK',
+  'hong kong sar': 'HK',
+  'hong kong sar, china': 'HK',
+  hongkong: 'HK',
+  '中国香港': 'HK',
+  '香港': 'HK',
+  taiwan: 'TW',
+  'taiwan, province of china': 'TW',
+  'taiwan, china': 'TW',
+  'republic of china': 'TW',
+  '台湾': 'TW',
+  '中国台湾': 'TW',
+  macao: 'MO',
+  macau: 'MO',
+  'macao, china': 'MO',
+  'macau, china': 'MO',
+  '中国澳门': 'MO',
+  '澳门': 'MO',
+  prc: 'CN',
+  'p.r.c.': 'CN',
+  'p.r. china': 'CN',
+  "people's republic of china": 'CN',
+  'mainland china': 'CN',
+  '中国大陆': 'CN',
+});
 
 /**
  * VAT 号前缀 → ISO alpha-2。只收「前缀即国家」的体系（DE/AT/CH/FR/IT/NL/PL/ES/GB/CN…）；
@@ -111,7 +139,10 @@ export function normalizeCountryValue(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const mapped = lookupCountryIso(trimmed) ?? lookupCountryIso(trimmed.toLowerCase());
+  const lower = trimmed.toLowerCase();
+  const explicit = EXPLICIT_COUNTRY_TEXT_MAP[lower];
+  if (explicit) return explicit;
+  const mapped = lookupCountryIso(trimmed) ?? lookupCountryIso(lower);
   if (mapped) return mapped;
   if (/^[A-Za-z]{2}$/u.test(trimmed)) {
     const code = trimmed.toUpperCase();
@@ -219,19 +250,21 @@ export function inferIndustryFromAttributes(
   const bySource: Array<[string, string[]]> = [
     ['keywords', stringArray(root.keywords)],
     ['products', stringArray(root.products)],
+    ['streaming_extraction', stringArray(jsonObject(root.streaming_extraction)?.mainProducts)],
     ['website_profile', stringArray(jsonObject(root.website_profile)?.evidence)],
   ];
   const matches = new Map<
     string,
     { match: IsicNodeMatch; sources: Set<string>; weight: number; weightedSources: Set<string> }
   >();
-  // 受控词（keywords/products）命中权重 2，自由证据句（website_profile.evidence）权重 1：
+  // 受控词（keywords/products/streaming_extraction.mainProducts）命中权重 2，自由证据句（website_profile.evidence）权重 1：
   // 官网整句常顺带提到材质/配件词（如「不锈钢」），加权后不会盖过受控词的直接证据。
   // 落库口径：受控词存原词；自由证据句**只存命中的词表别名**（`alias:pump`）——证据句可能
   // 含人名/联系方式（PII），整句绝不进入 attributes 与报告。
   const absorb = (nodeMatches: IsicNodeMatch[], source: string): void => {
     if (nodeMatches.length === 0) return;
-    const controlled = source === 'keywords' || source === 'products';
+    const controlled =
+      source === 'keywords' || source === 'products' || source === 'streaming_extraction';
     const perTermWeight = controlled ? 2 : 1;
     for (const nodeMatch of nodeMatches) {
       const current = matches.get(nodeMatch.code) ?? {
@@ -265,6 +298,53 @@ export function inferIndustryFromAttributes(
   };
   for (const [source, terms] of bySource) {
     absorb(matchIsicNodesForTerms(terms), source);
+  }
+  // 官方工商行业码（UK Companies House 5 位 SIC / 法国 INPI NAF 等）→ NACE Rev.2 前缀锚。
+  const registryCodes: Array<{ source: string; raw: string; naceDigits: string }> = [];
+  for (const code of stringArray(jsonObject(root.ch_registry)?.sic_codes)) {
+    const digits = code.replace(/\D/gu, '');
+    if (digits.length >= 4) registryCodes.push({ source: 'ch_registry', raw: code, naceDigits: digits.slice(0, 4) });
+  }
+  for (const code of stringArray(jsonObject(root.registry)?.sic_codes)) {
+    const digits = code.replace(/\D/gu, '');
+    if (digits.length >= 2) registryCodes.push({ source: 'registry', raw: code, naceDigits: digits.slice(0, 4) });
+  }
+  if (registryCodes.length > 0) {
+    for (const entry of registryCodes) {
+      let bestNode: IsicNode | null = null;
+      let bestAnchorLen = 0;
+      for (const node of ISIC_SEED as readonly IsicNode[]) {
+        const anchors = node.crosswalks?.nace ?? [];
+        for (const anchor of anchors) {
+          const anchorDigits = anchor.replace(/\D/gu, '');
+          if (!anchorDigits) continue;
+          if (entry.naceDigits.startsWith(anchorDigits) && anchorDigits.length > bestAnchorLen) {
+            bestNode = node;
+            bestAnchorLen = anchorDigits.length;
+          }
+        }
+      }
+      if (!bestNode) continue;
+      const current = matches.get(bestNode.code) ?? {
+        match: {
+          code: bestNode.code,
+          en: bestNode.en,
+          nacePrefixes: [...(bestNode.crosswalks?.nace ?? [])],
+          matchedTerms: [],
+          matchedAliases: [],
+        },
+        sources: new Set<string>(),
+        weight: 0,
+        weightedSources: new Set<string>(),
+      };
+      const term = `nace:${entry.raw}`;
+      if (!current.match.matchedTerms.includes(term)) {
+        current.match.matchedTerms.push(term);
+        current.weight += 3;
+      }
+      current.sources.add(entry.source);
+      matches.set(bestNode.code, current);
+    }
   }
   // TED CPV：反向查 ISIC crosswalks.cpv 前缀锚。
   const cpvCodes = stringArray(jsonObject(root.ted)?.cpv);
@@ -391,4 +471,132 @@ export function planCompanyNormalization(
     if (inference) plan.industry = { from: null, to: inference.isicName, inference };
   }
   return plan;
+}
+
+export type ChinesePeerFilterReason =
+  | 'country_cn'
+  | 'cn_registration'
+  | 'domain_cn_with_cn_address';
+
+export interface ChinesePeerCandidateInput {
+  readonly country?: string | null;
+  readonly domain?: string | null;
+  readonly attributes?: unknown;
+  readonly phones?: readonly string[];
+  /** Optional explicit target countries for the workspace/ICP; when containing 'CN', skip filtering. */
+  readonly workspaceTargetCountries?: readonly string[];
+  /** Optional raw target market labels (e.g. "Greater China", "中国") for target market check. */
+  readonly targetMarketLabels?: readonly string[];
+}
+
+export interface ChinesePeerCandidateVerdict {
+  readonly isChinesePeer: boolean;
+  readonly reason: ChinesePeerFilterReason | null;
+}
+
+/** 18-character Mainland China Unified Social Credit Code (企业 91/92/93...). */
+const CN_USCC_RE = /^9[123]\d{6}[0-9A-HJ-NPQRTUWXY]{10}$/u;
+const CN_ICP_FILING_RE =
+  /[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]\s*ICP\s*备/iu;
+const GREATER_CHINA_MARKET_RE = /\bgreater\s+china\b|大中华|中国大陆/iu;
+const NON_MAINLAND_CN_REGION_RE = /\b(?:hong\s*kong|taiwan|macao|macau)\b|香港|台湾|澳门/iu;
+const MAINLAND_CN_ADDRESS_RE =
+  /\b(?:china|p\.?\s*r\.?\s*china|prc|beijing|shanghai|shenzhen|guangzhou|dongguan|foshan|ningbo|hangzhou|wenzhou|suzhou|wuxi|nanjing|changzhou|kunshan|qingdao|jinan|yantai|tianjin|chongqing|chengdu|wuhan|changsha|zhengzhou|xi'?an|xiamen|fuzhou|quanzhou|hefei|dalian|shenyang|harbin|zhejiang|jiangsu|guangdong|shandong|fujian|hebei|henan|hubei|hunan|sichuan|anhui|liaoning|shaanxi)\b|中国(?!香港|台湾|澳门)|北京|上海|深圳|广州|东莞|佛山|宁波|杭州|温州|苏州|无锡|南京|青岛|天津|重庆|成都|武汉|厦门|福州|浙江|江苏|广东|山东|福建/iu;
+
+function extractStringValuesForCnCheck(attributes: unknown): {
+  registrationTokens: string[];
+  addressStrings: string[];
+} {
+  const attrs = jsonObject(attributes);
+  if (!attrs) return { registrationTokens: [], addressStrings: [] };
+  const wp = jsonObject(attrs.website_profile);
+  const reg = jsonObject(attrs.registry);
+  const gleif = jsonObject(attrs.gleif);
+  const dirAddr = jsonObject(attrs.directory_address);
+
+  const registrationTokens = [
+    attrs.registration_number,
+    attrs.vat_id,
+    wp?.register_number,
+    wp?.vat_id,
+    reg?.registration_number,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length >= 4);
+
+  const addressStrings = [
+    attrs.city,
+    attrs.address_line_1,
+    attrs.address_line_2,
+    attrs.listing_location,
+    wp?.registered_address,
+    reg?.headquarters_address,
+    gleif?.registered_country,
+    gleif?.registered_city,
+    dirAddr?.raw,
+    dirAddr?.city,
+    dirAddr?.country,
+    dirAddr?.region,
+  ].filter((v): v is string => typeof v === 'string' && v.trim().length >= 2);
+
+  return { registrationTokens, addressStrings };
+}
+
+function hasMainlandChinaAddressEvidence(addressStrings: readonly string[]): boolean {
+  for (const text of addressStrings) {
+    if (NON_MAINLAND_CN_REGION_RE.test(text)) continue;
+    if (MAINLAND_CN_ADDRESS_RE.test(text)) return true;
+  }
+  return false;
+}
+
+/**
+ * 唯一共享的默认中国同行判定（负责人 2026-12-08 决定；#1345 与 #1346 共用，宁可不滤也不误杀海外买家）：
+ *  1) 工作空间/ICP 目标市场包含 CN（含 China / 中国 / PRC / Greater China）→ 一律不过滤；
+ *  2) 公司国家已确定且不是 CN（含 US/DE/GB/MX/HK/TW/MO 等）→ 一律不过滤，即使有中国办事处电话或 .com.cn 子站；
+ *  3) 公司国家已确定且为 CN → 过滤（`country_cn`）；
+ *  4) 公司国家未知时，仅强信号才过滤：
+ *     - 中国大陆统一社会信用代码（18 位 91/92/93 开头）或 ICP 备案号（`cn_registration`）；
+ *     - `.cn` 主域且具备明确中国大陆地址证据（`domain_cn_with_cn_address`）。
+ */
+export function isChinesePeerCompanyCandidate(
+  input: ChinesePeerCandidateInput,
+): ChinesePeerCandidateVerdict {
+  const targetCandidates = [
+    ...(input.workspaceTargetCountries ?? []),
+    ...(input.targetMarketLabels ?? []),
+  ];
+  for (const rawTarget of targetCandidates) {
+    if (typeof rawTarget !== 'string') continue;
+    if (normalizeCountryValue(rawTarget) === 'CN' || GREATER_CHINA_MARKET_RE.test(rawTarget)) {
+      return { isChinesePeer: false, reason: null };
+    }
+  }
+
+  const normalizedCountry = normalizeCountryValue(input.country);
+  if (normalizedCountry === 'CN') {
+    return { isChinesePeer: true, reason: 'country_cn' };
+  }
+  if (normalizedCountry !== null) {
+    return { isChinesePeer: false, reason: null };
+  }
+
+  const { registrationTokens, addressStrings } = extractStringValuesForCnCheck(input.attributes);
+  for (const token of registrationTokens) {
+    const compact = token.replace(/[\s.-]/gu, '').toUpperCase();
+    if (CN_USCC_RE.test(compact) || CN_ICP_FILING_RE.test(token)) {
+      return { isChinesePeer: true, reason: 'cn_registration' };
+    }
+  }
+
+  const cleanDomain = (input.domain ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//u, '')
+    .replace(/\/.*$/u, '')
+    .replace(/\.+$/u, '');
+  const isCnDomain = Boolean(cleanDomain && (cleanDomain === 'cn' || cleanDomain.endsWith('.cn')));
+  if (isCnDomain && hasMainlandChinaAddressEvidence(addressStrings)) {
+    return { isChinesePeer: true, reason: 'domain_cn_with_cn_address' };
+  }
+
+  return { isChinesePeer: false, reason: null };
 }

@@ -333,7 +333,11 @@ export function resolveBlockSignalFromError(error: unknown): SourceDomainBlockSi
     if (maybeStatus === 429) return 'http_429';
   }
   const message = error instanceof Error ? error.message : String(error ?? '');
-  const httpMatch = /(?:algolia|http|status|public_page)[_\s:-]+(401|403|429)\b/iu.exec(message);
+  if (/\bWIKIDATA_RATE_LIMITED(?:_COOLDOWN)?\b/u.test(message)) return 'http_429';
+  const httpMatch =
+    /(?:algolia|http|status|public_page|inpi-rne|gleif(?:\s+parent)?|wikidata(?:\s+(?:search|getentities|sparql))?|companies[_ -]house|vies|ted|openfda)[_\s:-]+(401|403|429)\b/iu.exec(
+      message,
+    );
   if (httpMatch) {
     if (httpMatch[1] === '401') return 'http_401';
     if (httpMatch[1] === '403') return 'http_403';
