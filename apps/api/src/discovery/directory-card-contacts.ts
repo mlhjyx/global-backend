@@ -6,6 +6,7 @@ import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifie
 import { readDirectoryAddress, type DirectoryAddress } from './directory-address-contract';
 import {
   classifyDirectoryLabel,
+  getDirectoryTableHeaderCells,
   isMultilingualFaxLabel,
   splitInlineMultilingualFields,
 } from './directory-multilingual-labels';
@@ -446,17 +447,18 @@ const COMMON_GIVEN_NAMES = new Set([
   'hubert', 'ilona', 'ina', 'ines', 'ingo', 'ingrid', 'jaap', 'jakob', 'jan', 'jana', 'janine',
   'jens', 'jeroen', 'joachim', 'jochen', 'johann', 'johanna', 'johannes', 'jonas', 'joost',
   'jorg', 'joerg', 'joris', 'josef', 'jürgen', 'jurgen', 'juergen', 'kai', 'karin', 'karina',
-  'karla', 'karsten', 'katharina', 'kathrin', 'katja', 'katrin', 'kees', 'kerstin', 'kirsten',
+  'karla', 'karsten', 'kasper', 'katharina', 'kathrin', 'katja', 'katrin', 'kees', 'kerstin', 'kirsten',
   'klara', 'klaus', 'koen', 'konrad', 'kristina', 'kurt', 'lars', 'lea', 'lena', 'lothar',
   'ludwig', 'lukas', 'maarten', 'manfred', 'manuel', 'manuela', 'marc', 'marcel', 'marco',
   'mareike', 'maren', 'margit', 'marina', 'mario', 'marita', 'marius', 'markus', 'marlene',
   'marta', 'martha', 'martijn', 'martina', 'mathias', 'matthias', 'maximilian', 'meike',
-  'meinolf', 'michaela', 'michiel', 'monika', 'moritz', 'nadine', 'nico', 'nicolas', 'niels',
-  'nils', 'nina', 'norbert', 'olaf', 'oskar', 'otto', 'pascal', 'petra', 'philipp', 'pia',
-  'piet', 'pieter', 'rainer', 'regina', 'reinhard', 'reiner', 'remco', 'renate', 'rene',
+  'meinolf', 'mette', 'michaela', 'michiel', 'mikkel', 'monika', 'moritz', 'morten', 'nadine', 'nico', 'nicolas', 'niels',
+  'nils', 'nina', 'norbert', 'olaf', 'oskar', 'otto', 'pascal', 'pernille', 'petra', 'philipp', 'pia',
+  'piet', 'pieter', 'rainer', 'rasmus', 'regina', 'reinhard', 'reiner', 'remco', 'renate', 'rene',
   'roel', 'rolf', 'roman', 'rudiger', 'ruediger', 'ruud', 'sabine', 'sabrina', 'sander',
-  'sascha', 'siegfried', 'silke', 'silvia', 'simone', 'sjoerd', 'sofia', 'sonja', 'stefan',
-  'stefanie', 'steffen', 'stephan', 'susanne', 'sven', 'svenja', 'sybille', 'tanja', 'tatjana',
+  'sascha', 'siegfried', 'silke', 'silvia', 'simone', 'sjoerd', 'sofia', 'sofie', 'sonja', 'soren', 'soeren', 'stefan',
+  'stefanie', 'steffen', 'stephan', 'stine', 'susanne', 'sven', 'svenja', 'sybille', 'tanja', 'tatjana',
+  'camilla', 'freja', 'ida',
   'thijs', 'thorsten', 'timo', 'tobias', 'torsten', 'udo', 'ulrich', 'ulrike', 'ursula', 'uta',
   'ute', 'verena', 'veronika', 'volker', 'waltraud', 'werner', 'wiebke', 'wilhelm', 'willem',
   'willi', 'willy', 'wim', 'winfried', 'wolfgang', 'wouter',
@@ -740,8 +742,8 @@ export function extractSecretariatContactExclusions(
   for (const el of elements) {
     const tag = el.localName;
     const isChrome =
-      tag === 'footer' ||
-      tag === 'header' ||
+      (tag === 'footer' && !el.closest('article')) ||
+      (tag === 'header' && !el.closest('article')) ||
       el.getAttribute('role') === 'contentinfo' ||
       el.classList.contains('site-footer') ||
       el.classList.contains('site-header');
@@ -892,7 +894,7 @@ function parseSinglePhoneCandidate(
     // ignore malformed URI sequence
   }
   // Strip leading phone label if present
-  text = text.replace(/^(?:phone|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?|gsm|cep|mobil(?:e)?|fone)(?:\s*[:.\-–—]\s*|\s*)/iu, '').trim();
+  text = text.replace(/^(?:phone|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?|tlf\.?|tfn\.?|puh\.?|puhelin|gsm|cep|mobil(?:e)?|fone|電話(?:番号)?)(?:\s*[:：.\-–—]\s*|\s*)/iu, '').trim();
   // Cut off if Fax or Email starts on the same line (including glued digit+Label forms such as "1234567Fax:")
   text = text.split(/(?:\b|(?<=\d))(?:fax|telefax|faks|e-?mail|e-?posta|web(?:site)?)\b/iu)[0]!.trim();
   if (text.length > 160) return undefined;
@@ -1425,15 +1427,15 @@ function tokenIsPartOfCompanyName(token: string, companyForms: readonly string[]
   return false;
 }
 
-const V4_HONORIFIC_AND_SUFFIX_TOKENS = new Set([
+const V5_HONORIFIC_AND_SUFFIX_TOKENS = new Set([
   'mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'jr', 'sr', 'ii', 'iii', 'iv',
   'phd', 'mba', 'dipl', 'ing',
 ]);
 
-function foldV4Ascii(raw: string): string {
+function foldV5Ascii(raw: string): string {
   return raw
-    .replace(/ı/gu, 'i')
     .replace(/İ/gu, 'i')
+    .replace(/ı/gu, 'i')
     .replace(/ß/gu, 'ss')
     .replace(/ẞ/gu, 'ss')
     .replace(/ø/gu, 'o')
@@ -1458,16 +1460,21 @@ function foldV4Ascii(raw: string): string {
     .replace(/[\u0300-\u036f]/gu, '');
 }
 
-function companyWordsForV4(companyName: string): Set<string> {
+function companyWordsForV5(companyName: string): Set<string> {
   const words = new Set<string>();
-  const folded = foldV4Ascii(companyName.replace(/–/gu, '-').replace(/’/gu, "'"));
+  const folded = foldV5Ascii(companyName.replace(/–/gu, '-').replace(/’/gu, "'"));
   for (const w of folded.split(/[^a-z0-9]+/u)) {
     if (w) words.add(w);
+  }
+  if (folded.includes("'")) {
+    for (const w of folded.replace(/'/gu, '').split(/[^a-z0-9]+/u)) {
+      if (w) words.add(w);
+    }
   }
   return words;
 }
 
-function parseV4NameTokens(fullName: string): Array<{ raw: string; folded: string }> {
+function parseV5NameTokens(fullName: string): Array<{ raw: string; folded: string }> {
   const cleaned = fullName
     .replace(/\([^)]*\)/gu, ' ')
     .replace(/–/gu, '-')
@@ -1477,11 +1484,11 @@ function parseV4NameTokens(fullName: string): Array<{ raw: string; folded: strin
   for (const rawPart of cleaned.split(/[\s,]+/u)) {
     const part = rawPart.replace(/^[.'"]+|[.'"]+$/gu, '');
     if (!part) continue;
-    const subParts = part.split('-').map((x) => foldV4Ascii(x.replace(/^\.+|\.+$/gu, ''))).filter(Boolean);
-    if (subParts.length > 0 && subParts.every((x) => V4_HONORIFIC_AND_SUFFIX_TOKENS.has(x))) {
+    const subParts = part.split('-').map((x) => foldV5Ascii(x.replace(/^\.+|\.+$/gu, ''))).filter(Boolean);
+    if (subParts.length > 0 && subParts.every((x) => V5_HONORIFIC_AND_SUFFIX_TOKENS.has(x))) {
       continue;
     }
-    const folded = foldV4Ascii(part).replace(/[^a-z]/gu, '');
+    const folded = foldV5Ascii(part).replace(/[^a-z]/gu, '');
     if (!folded) continue;
     tokens.push({ raw: part, folded });
   }
@@ -1489,64 +1496,82 @@ function parseV4NameTokens(fullName: string): Array<{ raw: string; folded: strin
 }
 
 /**
- * v4 single-person email attribution rule (applies ONLY when a card has exactly one named contact):
- * - Reject any local-part containing digits or non-letter/separator characters.
- * - Fold lowercase + strip diacritics (ı→i, ß→ss, ø→o, æ→ae, å→a, ł→l, etc.) + drop '.', '_', '-'.
- * - Accept exact equality to: firstInitial + surname | surname + firstInitial | firstInitial + middleInitials + surname.
- * - Surname must have >= 3 letters after joining and must not be a word in the company name.
- * - Compound surnames accept: all surname words joined, first surname word, or last word.
+ * v5 email attribution rule (applies to any card when EXACTLY ONE named contact matches,
+ * after the v3 whole-word rule takes priority):
+ * - Reject role/recruitment mailboxes and any local-part containing digits or non-letter/separator characters.
+ * - Fold lowercase + diacritics (ı→i, ß→ss, ø→o, æ→ae, å→a, ł→l, ğ→g, ş→s, ç→c, then NFD) + drop '.', '_', '-'.
+ * - Extract given name G (first word), middle initial(s) M, and surname S (default last word;
+ *   compound surnames accept: all surname words joined, first surname word, or last word).
+ * - Accept exact equality to: G[0]+S, S+G[0], G[0]+M+S, G+S, S+G, G+S[0].
+ * - Constraints: S >= 3 letters and not a word in companyName; for forms using full G
+ *   (G+S, S+G, G+S[0]), G >= 3 letters and not a word in companyName.
  */
-export function emailMatchesSinglePersonV4(email: string, fullName: string, companyName: string): boolean {
+export function emailMatchesPersonV5(email: string, fullName: string, companyName: string): boolean {
   if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return false;
   const atIdx = email.indexOf('@');
   if (atIdx <= 0) return false;
   const localRaw = email.slice(0, atIdx);
   if (/\d/u.test(localRaw)) return false;
-  const localFolded = foldV4Ascii(localRaw);
+  const localFolded = foldV5Ascii(localRaw);
   if (!localFolded || !/^[a-z._-]+$/u.test(localFolded)) return false;
   const lpNorm = localFolded.replace(/[._-]+/gu, '');
   if (!lpNorm) return false;
 
-  const tokens = parseV4NameTokens(fullName);
+  const tokens = parseV5NameTokens(fullName);
   if (tokens.length < 2) return false;
 
-  const companyWords = companyWordsForV4(companyName);
+  const companyWords = companyWordsForV5(companyName);
+  const givenFull = tokens[0]!.folded;
+  const firstInit = givenFull[0]!;
+  const fullGivenValid = givenFull.length >= 3 && !companyWords.has(givenFull);
+
   for (let splitIdx = 1; splitIdx < tokens.length; splitIdx += 1) {
     const givenTokens = tokens.slice(0, splitIdx);
     const surTokens = tokens.slice(splitIdx);
-    const surnames: string[] = [surTokens.map((t) => t.folded).join('')];
+    // A single-letter middle initial (e.g. "A." in "John A. Smith") never starts a compound surname.
+    if (surTokens.length > 1 && surTokens[0]!.folded.length === 1) continue;
+
+    const surnameSet = new Set<string>([surTokens.map((t) => t.folded).join('')]);
     if (surTokens.length > 1) {
-      surnames.push(surTokens[0]!.folded, surTokens[surTokens.length - 1]!.folded);
-    } else if (surTokens[0]!.raw.includes('-')) {
-      const hyParts = surTokens[0]!.raw
+      surnameSet.add(surTokens[0]!.folded);
+      surnameSet.add(surTokens[surTokens.length - 1]!.folded);
+    }
+    const lastSurRaw = surTokens[surTokens.length - 1]!.raw;
+    if (lastSurRaw.includes('-')) {
+      const hyParts = lastSurRaw
         .split('-')
-        .map((p) => foldV4Ascii(p).replace(/[^a-z]/gu, ''))
+        .map((p) => foldV5Ascii(p).replace(/[^a-z]/gu, ''))
         .filter(Boolean);
       if (hyParts.length >= 2) {
-        surnames.push(hyParts[0]!, hyParts[hyParts.length - 1]!);
+        surnameSet.add(hyParts[0]!);
+        surnameSet.add(hyParts[hyParts.length - 1]!);
       }
     }
-    const firstInit = givenTokens[0]!.folded[0]!;
     const midInits = givenTokens.slice(1).map((t) => t.folded[0]!).join('');
-    for (const sur of surnames) {
+    for (const sur of surnameSet) {
       if (sur.length < 3 || companyWords.has(sur)) continue;
       if (lpNorm === firstInit + sur || lpNorm === sur + firstInit) return true;
       if (midInits && lpNorm === firstInit + midInits + sur) return true;
+      if (fullGivenValid) {
+        if (lpNorm === givenFull + sur || lpNorm === sur + givenFull || lpNorm === givenFull + sur[0]!) {
+          return true;
+        }
+      }
     }
   }
   return false;
 }
 
 /**
- * Rule 4: An email belongs to an explicit person ONLY when its local-part segments match
- * that person's whole given/surname words (or structured initial+word / word+word compositions)
+ * Rule 4 (v3 whole-word): An email belongs to an explicit person ONLY when its local-part segments
+ * match that person's whole given/surname words (with optional compositions when allowCompositions=true)
  * with at least one >= 3-letter word not in the company name, and never by arbitrary substring.
  */
 function emailMatchesPerson(
   email: string,
   fullName: string,
   companyForms: readonly string[],
-  allowInitialCompositions = true,
+  allowCompositions = false,
 ): boolean {
   if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return false;
   const localRaw = email.toLowerCase().split('@')[0]!.split('+')[0]!;
@@ -1605,55 +1630,57 @@ function emailMatchesPerson(
     }
   }
 
-  // Structured initial + word, word + initial, and 2-word compositions
-  for (let i = 0; i < n; i += 1) {
-    for (let j = 0; j < n; j += 1) {
-      if (i === j) continue;
-      if (allowInitialCompositions && partQualifies[j]) {
-        for (const init of partInitials[i]!) {
-          for (const w of partWords[j]!) {
-            if (w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms)) {
-              validQualifyingSegments.add(init + w);
-              validQualifyingSegments.add(w + init);
+  // Structured initial + word, word + initial, and multi-word compositions (only when allowCompositions=true)
+  if (allowCompositions) {
+    for (let i = 0; i < n; i += 1) {
+      for (let j = 0; j < n; j += 1) {
+        if (i === j) continue;
+        if (partQualifies[j]) {
+          for (const init of partInitials[i]!) {
+            for (const w of partWords[j]!) {
+              if (w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms)) {
+                validQualifyingSegments.add(init + w);
+                validQualifyingSegments.add(w + init);
+              }
             }
           }
         }
-      }
-      if (partQualifies[i] || partQualifies[j]) {
-        for (const w1 of partWords[i]!) {
-          for (const w2 of partWords[j]!) {
-            validQualifyingSegments.add(w1 + w2);
+        if (partQualifies[i] || partQualifies[j]) {
+          for (const w1 of partWords[i]!) {
+            for (const w2 of partWords[j]!) {
+              validQualifyingSegments.add(w1 + w2);
+            }
+          }
+        }
+        for (const i1 of partInitials[i]!) {
+          for (const i2 of partInitials[j]!) {
+            allowedCompanionSegments.add(i1 + i2);
           }
         }
       }
-      for (const i1 of partInitials[i]!) {
-        for (const i2 of partInitials[j]!) {
-          allowedCompanionSegments.add(i1 + i2);
-        }
-      }
     }
-  }
 
-  // 3-part ordered compositions (i0+i1+w2 and w0+w1+w2)
-  if (n >= 3) {
-    for (let k = 2; k < n; k += 1) {
-      if (allowInitialCompositions && partQualifies[k]) {
-        for (const i0 of partInitials[0]!) {
-          for (const i1 of partInitials[1]!) {
-            for (const w2 of partWords[k]!) {
-              if (w2.length >= 3 && !tokenIsPartOfCompanyName(w2, companyForms)) {
-                validQualifyingSegments.add(i0 + i1 + w2);
+    // 3-part ordered compositions (i0+i1+w2 and w0+w1+w2)
+    if (n >= 3) {
+      for (let k = 2; k < n; k += 1) {
+        if (partQualifies[k]) {
+          for (const i0 of partInitials[0]!) {
+            for (const i1 of partInitials[1]!) {
+              for (const w2 of partWords[k]!) {
+                if (w2.length >= 3 && !tokenIsPartOfCompanyName(w2, companyForms)) {
+                  validQualifyingSegments.add(i0 + i1 + w2);
+                }
               }
             }
           }
         }
       }
-    }
-    if (partQualifies[0] || partQualifies[1] || partQualifies[2]) {
-      for (const w0 of partWords[0]!) {
-        for (const w1 of partWords[1]!) {
-          for (const w2 of partWords[2]!) {
-            validQualifyingSegments.add(w0 + w1 + w2);
+      if (partQualifies[0] || partQualifies[1] || partQualifies[2]) {
+        for (const w0 of partWords[0]!) {
+          for (const w1 of partWords[1]!) {
+            for (const w2 of partWords[2]!) {
+              validQualifyingSegments.add(w0 + w1 + w2);
+            }
           }
         }
       }
@@ -1682,7 +1709,7 @@ function emailMatchesPerson(
       const isCompanion = [...segForms].some((sf) => allowedCompanionSegments.has(sf) || NON_NAME_EMAIL_WORDS.has(sf));
       if (!isCompanion) return false;
     } else {
-      const isInit = allowInitialCompositions && [...segForms].some((sf) => allowedCompanionSegments.has(sf));
+      const isInit = allowCompositions && [...segForms].some((sf) => allowedCompanionSegments.has(sf));
       if (!isInit) return false;
     }
   }
@@ -1965,11 +1992,16 @@ function hasGivenNameOrEmailMatch(
   fullName: string,
   personalEmails: readonly string[],
   companyForms: readonly string[],
+  companyName: string,
 ): boolean {
   const firstWord = stripHonorifics(fullName).split(/\s+/u)[0] ?? '';
   const firstFolded = foldRoleToken(firstWord).split('-')[0]!.replace(/[^a-z]/gu, '');
   if (COMMON_GIVEN_NAMES.has(firstFolded)) return true;
-  return personalEmails.some((e) => emailMatchesPerson(e, fullName, companyForms));
+  return personalEmails.some(
+    (e) =>
+      emailMatchesPerson(e, fullName, companyForms, false) ||
+      emailMatchesPersonV5(e, fullName, companyName),
+  );
 }
 
 function isPrecededByQuoteOrForeignIntro(lines: readonly string[], idx: number): boolean {
@@ -2026,7 +2058,7 @@ function extractUnlabeledContactsFromLineList(
         }
       } else if (right && isPlausibleRolePhrase(right, companyName) && !roleMentionsForeignEntity(right, companyName)) {
         const person = cleanUnlabeledPersonName(left, companyName, false);
-        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms, companyName)) {
           const title = cleanPersonTitle(right, person.fullName, companyName);
           addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
           consumed.add(i);
@@ -2043,7 +2075,7 @@ function extractUnlabeledContactsFromLineList(
         const inside = line.slice(openIdx + 1, -1).trim();
         if (isPlausibleRolePhrase(inside, companyName) && !roleMentionsForeignEntity(inside, companyName)) {
           const person = cleanUnlabeledPersonName(left, companyName, false);
-          if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+          if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms, companyName)) {
             const title = cleanPersonTitle(inside, person.fullName, companyName);
             addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
             consumed.add(i);
@@ -2059,7 +2091,7 @@ function extractUnlabeledContactsFromLineList(
       const [p0, p1] = sepParts as [string, string];
       if (isPlausibleRolePhrase(p1, companyName) && !roleMentionsForeignEntity(p1, companyName)) {
         const person = cleanUnlabeledPersonName(p0, companyName, false);
-        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms, companyName)) {
           const title = cleanPersonTitle(p1, person.fullName, companyName);
           addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
           consumed.add(i);
@@ -2068,7 +2100,7 @@ function extractUnlabeledContactsFromLineList(
       }
       if (isPlausibleRolePhrase(p0, companyName) && !roleMentionsForeignEntity(p0, companyName)) {
         const persons = splitMultiPersonSlot(p1, p0, companyName, false, cleanUnlabeledPersonName).filter((p) =>
-          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms),
+          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms, companyName),
         );
         if (persons.length > 0) {
           addPersons(persons, container);
@@ -2085,7 +2117,7 @@ function extractUnlabeledContactsFromLineList(
       const right = line.slice(commaIdx + 1).trim();
       if (isPlausibleRolePhrase(right, companyName) && !roleMentionsForeignEntity(right, companyName)) {
         const person = cleanUnlabeledPersonName(left, companyName, false);
-        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms, companyName)) {
           const title = cleanPersonTitle(right, person.fullName, companyName);
           addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
           consumed.add(i);
@@ -2109,7 +2141,7 @@ function extractUnlabeledContactsFromLineList(
     if (
       nameCandidate &&
       !consumed.has(i + 1) &&
-      hasGivenNameOrEmailMatch(nameCandidate.fullName, personalEmails, companyForms)
+      hasGivenNameOrEmailMatch(nameCandidate.fullName, personalEmails, companyForms, companyName)
     ) {
       const next1 = lines[i + 1]!;
       if (next1 !== QUOTE_BOUNDARY_SENTINEL && next1.length >= 2 && next1.length <= 80 && !/@|https?:\/\/|www\./iu.test(next1) && !LINE_NOISE_OR_CHANNEL_RE.test(next1)) {
@@ -2155,7 +2187,7 @@ function extractUnlabeledContactsFromLineList(
       const next = lines[i + 1]!;
       if (next !== QUOTE_BOUNDARY_SENTINEL && next.length >= 4 && next.length <= 120 && !/@|https?:\/\/|www\./iu.test(next) && !LINE_NOISE_OR_CHANNEL_RE.test(next) && !isPlausibleRolePhrase(next, companyName)) {
         const persons = splitMultiPersonSlot(next, cur, companyName, false, cleanUnlabeledPersonName).filter((p) =>
-          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms),
+          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms, companyName),
         );
         if (persons.length > 0) {
           addPersons(persons, container);
@@ -2173,15 +2205,12 @@ function getTableHeaders(node: Element, cache?: WeakMap<Element, readonly string
   if (!table) return [];
   const cached = cache?.get(table);
   if (cached) return cached;
-  const thead = table.querySelector('thead');
-  const headerEls = thead
-    ? [...thead.querySelectorAll('tr:first-child > th, tr:first-child > td')].filter((h) => h.localName === 'th')
-    : [...table.querySelectorAll('tr:first-child > th')];
+  const headerEls = getDirectoryTableHeaderCells(table);
   if (headerEls.some((h) => Number(h.getAttribute('colspan') || 1) > 1)) {
     cache?.set(table, []);
     return [];
   }
-  const headers = headerEls.map((h) => foldLabelForMatch((h.textContent ?? '').replace(/\s+/gu, ' ').trim()));
+  const headers = headerEls.map((h) => foldLabelForMatch((h.textContent ?? '').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '').replace(/\s+/gu, ' ').trim()));
   cache?.set(table, headers);
   return headers;
 }
@@ -2720,7 +2749,7 @@ export function extractDirectoryCardContacts(
           if (!a || !b) continue;
           if (isPlausibleRolePhrase(b, companyName) && !roleMentionsForeignEntity(b, companyName)) {
             const persons = splitMultiPersonSlot(a, b, companyName, false, cleanUnlabeledPersonName).filter((p) =>
-              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms),
+              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms, companyName),
             );
             if (persons.length > 0) {
               addPersons(persons, rowCells[i]);
@@ -2730,7 +2759,7 @@ export function extractDirectoryCardContacts(
           }
           if (isPlausibleRolePhrase(a, companyName) && !roleMentionsForeignEntity(a, companyName)) {
             const persons = splitMultiPersonSlot(b, a, companyName, false, cleanUnlabeledPersonName).filter((p) =>
-              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms),
+              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms, companyName),
             );
             if (persons.length > 0) {
               addPersons(persons, rowCells[i + 1]);
@@ -2969,8 +2998,8 @@ export function extractDirectoryCardContacts(
           person &&
           cardPersonalEmails.some(
             (e) =>
-              emailMatchesPerson(e, person.fullName, companyForms) ||
-              emailMatchesSinglePersonV4(e, person.fullName, companyName),
+              emailMatchesPerson(e, person.fullName, companyForms, false) ||
+              emailMatchesPersonV5(e, person.fullName, companyName),
           )
         ) {
           addPersons([person], node);
@@ -3019,18 +3048,37 @@ export function extractDirectoryCardContacts(
   const pendingEmailContacts: DirectoryCardContact[] = [];
 
   for (const email of emails) {
-    const matchingContacts = explicitContacts.length === 1
-      ? explicitContacts.filter(
-          (c) =>
-            emailMatchesPerson(email, c.fullName, companyForms, false) ||
-            emailMatchesSinglePersonV4(email, c.fullName, companyName),
-        )
-      : explicitContacts.filter((c) => emailMatchesPerson(email, c.fullName, companyForms, true));
-    if (matchingContacts.length === 1 && !matchingContacts[0]!.email) {
-      matchingContacts[0]!.email = email;
+    // v3 whole-word rule takes priority over v5
+    const v3Matches = explicitContacts.filter((c) =>
+      emailMatchesPerson(email, c.fullName, companyForms, false),
+    );
+    if (v3Matches.length === 1) {
+      if (!v3Matches[0]!.email) {
+        v3Matches[0]!.email = email;
+        continue;
+      }
+      channels.push({ channel: 'email', value: email });
       continue;
     }
-    if (matchingContacts.length === 0) {
+    if (v3Matches.length >= 2) {
+      channels.push({ channel: 'email', value: email });
+      continue;
+    }
+
+    // v5 rule: attribute iff EXACTLY ONE named contact on the card matches (single- or multi-person cards)
+    const v5Matches = explicitContacts.filter((c) =>
+      emailMatchesPersonV5(email, c.fullName, companyName),
+    );
+    if (v5Matches.length === 1) {
+      if (!v5Matches[0]!.email) {
+        v5Matches[0]!.email = email;
+        continue;
+      }
+      channels.push({ channel: 'email', value: email });
+      continue;
+    }
+
+    if (v5Matches.length === 0) {
       const inferredName = inferNameFromPersonalEmail(email);
       if (inferredName) {
         pendingEmailContacts.push({

@@ -1,8 +1,11 @@
+import { isDirectoryTableHeaderRow } from './directory-multilingual-labels';
+
 const CONTAINERS = new Set('ul ol li div main section article aside table tbody body dl figure tr'.split(' '));
 const ITEMS = new Set('li article div section tr td figure dt a'.split(' '));
 const ENHANCED_ITEMS = new Set('li article div section tr td figure dt a address p'.split(' '));
 const EXCLUDED = 'header,footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.sponsors,.sponsor,.social-links,template,noscript';
-const EXCLUDED_NO_SPONSOR = 'header,footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.social-links,template,noscript';
+const ENHANCED_EXCLUDED = 'footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.sponsors,.sponsor,.social-links,template,noscript';
+const ENHANCED_EXCLUDED_NO_SPONSOR = 'footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.social-links,template,noscript';
 // Side regions, unless they explicitly hold member cards.
 const SIDE_REGIONS = 'aside,[role="complementary"]';
 const SEMANTIC_MEMBER = '.member-card,.directory-member,[data-member-id]';
@@ -169,7 +172,16 @@ export interface DirectoryContentScope {
 
 export function directoryContentScope(document: Document, enhanced = false): DirectoryContentScope {
   const elements = [...document.querySelectorAll('*')];
-  const excluded = new Set(document.querySelectorAll(EXCLUDED));
+  const excluded = new Set(document.querySelectorAll(enhanced ? ENHANCED_EXCLUDED : EXCLUDED));
+  if (enhanced) {
+    // Per HTML-AAM, a <header> inside <article> is an article header (e.g. entry-header), not a site banner,
+    // unless it carries role="banner", a site-header class, or navigation landmarks.
+    for (const h of document.querySelectorAll('header')) {
+      if (!h.closest('article') || h.querySelector('nav,[role="navigation"]')) {
+        excluded.add(h);
+      }
+    }
+  }
   for (const side of document.querySelectorAll(SIDE_REGIONS)) {
     if (!side.querySelector(SEMANTIC_MEMBER)) excluded.add(side);
   }
@@ -199,7 +211,12 @@ export function directoryContentScope(document: Document, enhanced = false): Dir
   // ONLY used if the primary pass finds 0 cards at all.
   const hasSponsorNodes = document.querySelector('.sponsor,.sponsors') !== null;
   if (!hasSponsorNodes) return { elements, excluded, dialogs };
-  const sponsorFallbackExcluded = new Set(document.querySelectorAll(EXCLUDED_NO_SPONSOR));
+  const sponsorFallbackExcluded = new Set(document.querySelectorAll(ENHANCED_EXCLUDED_NO_SPONSOR));
+  for (const h of document.querySelectorAll('header')) {
+    if (!h.closest('article') || h.querySelector('nav,[role="navigation"]')) {
+      sponsorFallbackExcluded.add(h);
+    }
+  }
   for (const side of document.querySelectorAll(SIDE_REGIONS)) {
     if (!side.querySelector(SEMANTIC_MEMBER)) sponsorFallbackExcluded.add(side);
   }
@@ -306,7 +323,7 @@ function runMemberNodeSelection(
     for (const node of parentChildren) {
       if (node.localName === 'tr') {
         if (!node.querySelector('td') && node.querySelector('th')) continue;
-        if (enhanced && isLetterBannerRow(node)) continue;
+        if (enhanced && (isLetterBannerRow(node) || isDirectoryTableHeaderRow(node))) continue;
       }
       if (enhanced && (node.localName === 'p' || node.localName === 'section' || node.localName === 'div') && isEmptySpacerNode(node)) {
         continue;
@@ -387,6 +404,21 @@ function runMemberNodeSelection(
 
   let viable = [...families.values()].filter(f => f.score > 0);
 
+  if (enhanced && viable.length > 0) {
+    // Reject repeated UI CTA/button families whose items almost all share the same 1-2 button labels
+    // (e.g. 20+ cards each containing two identical action buttons such as "View products" / "Website").
+    viable = viable.filter(f => {
+      const namedCount = f.acceptedNodes.filter(n => getFacts(n).named).length;
+      if (namedCount < 4) return true;
+      const uniqueNames = new Set(
+        f.acceptedNodes.map(n => getFacts(n).nameKey).filter((k): k is string => Boolean(k)),
+      ).size;
+      if (uniqueNames <= 2) return false;
+      if (namedCount >= 6 && uniqueNames / namedCount < 0.35) return false;
+      return true;
+    });
+  }
+
   if (enhanced && viable.length > 1) {
     // Prefer complete outer card containers over their inner sub-blocks (e.g. a card's 2-column
     // logo+details row or 4-8 inner widgets), as long as the outer container itself is a valid
@@ -462,8 +494,25 @@ function runMemberNodeSelection(
   const bestItems = new Set<Element>();
   const acceptedShapes = new Set<string>();
   for (const group of best?.accepted ?? []) {
+    const groupDetailRatio = enhanced
+      ? group.filter(n => {
+          const f = getFacts(n);
+          return f.linked || f.hasBusinessDetail;
+        }).length / Math.max(1, group.length)
+      : 0;
+    const detailedNodes = enhanced
+      ? group.filter(n => {
+          const f = getFacts(n);
+          return f.linked || f.hasBusinessDetail;
+        })
+      : [];
+    const groupChildCounts = enhanced ? new Set((detailedNodes.length > 0 ? detailedNodes : group).map(n => n.children.length)) : undefined;
     group.forEach(n => {
-      if (enhanced && getFacts(n).isFilterLike) return;
+      if (enhanced) {
+        const f = getFacts(n);
+        if (f.isFilterLike) return;
+        if (groupDetailRatio >= 0.8 && !f.linked && !f.hasBusinessDetail && Boolean(n.querySelector('hr'))) return;
+      }
       winners.add(n);
       bestItems.add(n);
       acceptedShapes.add(enhanced ? firstVisibleChildTag(n) : (n.firstElementChild?.localName ?? '#text'));
@@ -472,9 +521,16 @@ function runMemberNodeSelection(
     const shapes = new Set(group.map(n => enhanced ? firstVisibleChildTag(n) : n.firstElementChild?.localName));
     for (const peer of first.parentElement!.children) {
       const peerShape = enhanced ? firstVisibleChildTag(peer) : peer.firstElementChild?.localName;
+      const peerFacts = getFacts(peer);
+      const isSectionDividerPeer =
+        enhanced &&
+        groupDetailRatio >= 0.8 &&
+        !peerFacts.linked &&
+        !peerFacts.hasBusinessDetail &&
+        (Boolean(peer.querySelector('hr')) || (groupChildCounts !== undefined && !groupChildCounts.has(peer.children.length)));
       if (!winners.has(peer) && peer.localName === first.localName && shapes.has(peerShape) &&
-          !excluded.has(peer) && !(enhanced && isLetterBannerRow(peer)) &&
-          !(enhanced && getFacts(peer).isFilterLike) && getFacts(peer).named) {
+          !excluded.has(peer) && !(enhanced && (isLetterBannerRow(peer) || isDirectoryTableHeaderRow(peer))) &&
+          !(enhanced && peerFacts.isFilterLike) && !isSectionDividerPeer && peerFacts.named) {
         winners.add(peer);
         bestItems.add(peer);
       }
@@ -555,6 +611,7 @@ function runMemberNodeSelection(
   }
 
   let associatedPanels: Map<Element, Element[]> | undefined;
+  const droppedHrSiblings = new Set<Element>();
   if (enhanced && winners.size > 0) {
     // 1) Merge hidden sibling popup panels back into their triggering visible card so they never double-count.
     const panels = new Map<Element, Element[]>();
@@ -644,6 +701,52 @@ function runMemberNodeSelection(
       }
     }
 
+    // 4) Inside a single card shell separated by a direct <hr>, drop an unlinked/undetailed sibling
+    // (e.g. a bilingual secondary block below <hr>) when another same-tag sibling in the same
+    // small wrapper already carries a website link or structured business details.
+    const hrSiblingDrop: Element[] = [];
+    const hrParentsChecked = new Map<Element, boolean>();
+    const hasSmallHrShell = (parent: Element): boolean => {
+      const cached = hrParentsChecked.get(parent);
+      if (cached !== undefined) return cached;
+      let count = 0;
+      let hasHr = false;
+      for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+        count += 1;
+        if (count > 5) {
+          hrParentsChecked.set(parent, false);
+          return false;
+        }
+        if (c.localName === 'hr') hasHr = true;
+      }
+      const ok = count >= 3 && hasHr;
+      hrParentsChecked.set(parent, ok);
+      return ok;
+    };
+    for (const node of winners) {
+      const parent = node.parentElement;
+      if (!parent || !hasSmallHrShell(parent)) continue;
+      const f = getFacts(node);
+      if (f.linked || f.hasBusinessDetail) continue;
+      let hasDetailedSameTagSibling = false;
+      for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
+        if (child !== node && child.localName === node.localName && winners.has(child)) {
+          const cf = getFacts(child);
+          if (cf.linked || cf.hasBusinessDetail) {
+            hasDetailedSameTagSibling = true;
+            break;
+          }
+        }
+      }
+      if (hasDetailedSameTagSibling) {
+        hrSiblingDrop.push(node);
+      }
+    }
+    for (const drop of hrSiblingDrop) {
+      winners.delete(drop);
+      droppedHrSiblings.add(drop);
+    }
+
     if (panels.size > 0) associatedPanels = panels;
   }
 
@@ -659,7 +762,9 @@ function runMemberNodeSelection(
   const nodes = elements.filter(n => winners.has(n) && (!parents.has(n) || n.localName === 'li'));
   // Named items of other lists that are neither the members, their wrappers, nor inside a member.
   const insideWinner = (node: Element) => {
-    for (let p: Element | null = node; p; p = p.parentElement) if (winners.has(p)) return true;
+    for (let p: Element | null = node; p; p = p.parentElement) {
+      if (winners.has(p) || droppedHrSiblings.has(p)) return true;
+    }
     return false;
   };
   const stray = [...families.values()]
