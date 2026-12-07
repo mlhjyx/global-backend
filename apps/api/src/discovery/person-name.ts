@@ -142,7 +142,8 @@ function stripIdentityTitlesLegacy(tokens: string[]): string[] {
  * 两种都常见于真实公司邮箱，故都作为候选。
  */
 export function transliterateVariants(raw: string): string[] {
-  const lower = raw.toLowerCase().trim();
+  // 土耳其语无点 ı (U+0131) 经 NFD 无法拆出 ASCII i，先显式折叠；ğ/ş/ç/å 经 NFD 已可去音标。
+  const lower = raw.toLowerCase().trim().replace(/ı/g, 'i');
   if (!lower) return [];
   const stripMarks = (s: string): string => s.normalize('NFD').replace(/[̀-ͯ]/g, '');
   // 变体 1：德语标准替换（ä→ae…）后仍 NFD 去残留音标（é→e），避免未覆盖重音被 clean 直接删成错串

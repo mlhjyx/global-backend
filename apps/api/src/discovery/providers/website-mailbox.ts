@@ -1,17 +1,75 @@
 import { Resolver } from 'node:dns/promises';
+import { parseHTML } from 'linkedom';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
+import { decodeHtmlEntities, stripHtml } from '../../adapters/html-visible-text';
 import { applyLearnedPattern, inferEmailPattern, type KnownEmailSample } from '../email-format-learning';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import {
+  buildDomDeobfuscationContext,
   decodeObfuscatedEmails,
   extractCfEmails,
   extractDeobfuscatedEmailsFromHtml,
+  restoreCfEmailsInDocument,
+  restoreCssAndDomEmailsInContainer,
 } from '../email-deobfuscation';
+import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent } from '../email-deobfuscation-primitives';
 import { contactImageOcrEnabled } from '../contact-image-ocr/config';
 import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import { canonicalizeSuppressionValue } from '../suppression-value';
+
+const MAX_DOM_VISIBLE_TEXT_CHARS = 1_000_000;
+const DOM_EXPLICIT_OBF_HINT_RE =
+  /(?:bidi-override|<bdo\b|__eae_r13|__eae_cssd|\bspamspan\b|data-user\s*=|data-domain\s*=|data-local\s*=|data-mail-user\s*=|data-email-user\s*=|data-email\s*=|data-mail\s*=|data-mailto\s*=)/iu;
+const DOM_STYLE_PSEUDO_HINT_RE =
+  /::?(?:before|after)[^{]{0,200}\{[^}]{0,400}content\s*:\s*[^;]{0,200}(?:attr\(|@|\\0*40)/iu;
+const DOM_HIDDEN_NEAR_AT_RE =
+  /(?:(?:display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b|\bd-none\b|<!--)[^<]{0,80}(?:<\/[a-z]{1,12}>)?(?:<[a-z]{1,12}\b[^<>]{0,80}>)?[^<]{0,40}@|@[^<]{0,64}(?:<\/[a-z]{1,12}>)?<(?:span|i|b|em|strong|small|font|s|u|sup|sub|abbr|bdi|del|ins|mark|label)\b[^<>]{0,160}(?:display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b|\bd-none\b)|@[^<]{0,64}<!--)/iu;
+
+function needsDomCssRestore(html: string): boolean {
+  if (DOM_EXPLICIT_OBF_HINT_RE.test(html)) return true;
+  if (/<style\b/iu.test(html) && DOM_STYLE_PSEUDO_HINT_RE.test(html)) return true;
+  if (!html.includes('@')) return false;
+  if (DOM_HIDDEN_NEAR_AT_RE.test(html)) return true;
+  return /<style\b/iu.test(html) && /(?:display\s*:\s*none|visibility\s*:\s*hidden)/iu.test(html);
+}
+const DOM_BLOCK_TAGS = new Set([
+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'BUTTON', 'DD', 'DIV', 'DL', 'DT',
+  'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY',
+  'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL',
+]);
+
+function extractDomVisibleText(root: Node): string {
+  const parts: string[] = [];
+  let totalLen = 0;
+  const walk = (node: Node, depth: number): void => {
+    if (depth > 64 || totalLen >= MAX_DOM_VISIBLE_TEXT_CHARS) return;
+    if (node.nodeType === 3) {
+      const value = node.nodeValue;
+      if (value) {
+        parts.push(value);
+        totalLen += value.length;
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = ((node as Element).tagName ?? '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') {
+      return;
+    }
+    const isBlock = DOM_BLOCK_TAGS.has(tag);
+    if (isBlock) parts.push('\n');
+    for (const child of Array.from(node.childNodes ?? [])) {
+      walk(child, depth + 1);
+      if (totalLen >= MAX_DOM_VISIBLE_TEXT_CHARS) break;
+    }
+    parts.push(isBlock ? '\n' : ' ');
+  };
+  walk(root, 0);
+  return parts.join('');
+}
 
 export function companyEmailDomain(email: string, companyDomain: string): string | null {
   const host = canonicalizeSuppressionValue('domain', email.split('@')[1] ?? '');
@@ -25,22 +83,113 @@ export function companyEmailDomain(email: string, companyDomain: string): string
  * by companyDomain/explicit contact fields), without treating arbitrary script text as evidence.
  */
 export function websiteHtmlEmailLinks(html: string, companyDomain?: string): string[] {
-  const bounded = html.slice(0, 3_000_000);
-  return extractDeobfuscatedEmailsFromHtml(bounded, { cap: 30, domain: companyDomain }).flatMap(
+  const bounded = html.slice(0, MAX_HTML_SCAN_CHARS);
+  return extractDeobfuscatedEmailsFromHtml(bounded, {
+    cap: 30,
+    domain: companyDomain,
+    excludeJsonLdPerson: false,
+  }).flatMap(
     (value) => cleanEmail(value)?.value ?? [],
   );
+}
+
+/**
+ * Extract emails directly from raw HTML DOM (`a[href^="mailto:"]` including icon-only links,
+ * visible text emails, and text-obfuscated emails) plus the shared local deobfuscation module
+ * (`extractDeobfuscatedEmailsFromHtml` for CF, 2A JS, 4A CSS/DOM, 4B SPA JSON/JSON-LD).
+ */
+export function extractWebsiteEmailsFromHtml(
+  html: string,
+  url: string,
+  companyDomain?: string,
+  cap = 200,
+): string[] {
+  if (!html) return [];
+  const bounded = html.slice(0, MAX_HTML_SCAN_CHARS);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    if (out.length >= cap) return;
+    const cleaned = cleanEmail(raw)?.value;
+    if (!cleaned || seen.has(cleaned)) return;
+    if (companyDomain && !companyEmailDomain(cleaned, companyDomain)) return;
+    seen.add(cleaned);
+    out.push(cleaned);
+  };
+
+  for (const email of extractDeobfuscatedEmailsFromHtml(bounded, {
+    cap: Math.max(cap, 200),
+    domain: companyDomain,
+    excludeJsonLdPerson: false,
+  })) {
+    push(email);
+  }
+
+  try {
+    const { document } = parseHTML(bounded);
+    const doc = document as unknown as Document;
+    restoreCfEmailsInDocument(doc);
+    const root = doc.body ?? doc.documentElement;
+    if (root && needsDomCssRestore(bounded)) {
+      const ctx = buildDomDeobfuscationContext(doc);
+      for (const email of restoreCssAndDomEmailsInContainer(root, ctx)) {
+        push(email);
+      }
+    }
+    for (const anchor of Array.from(doc.querySelectorAll('a[href]'))) {
+      if (out.length >= cap) break;
+      if (anchor.closest('script,style,template,noscript')) continue;
+      const decodedHref = decodeHtmlEntities(anchor.getAttribute('href') ?? '').trim();
+      if (/^mailto:\s*/iu.test(decodedHref)) {
+        const body = decodedHref.replace(/^mailto:\s*/iu, '').split(/[?#]/u, 1)[0] ?? '';
+        for (const part of body.split(/[,;]/u)) {
+          push(safeDecodeURIComponent(part));
+        }
+      } else if (decodedHref.includes('@') && !/[:/\\?#\s]/u.test(decodedHref)) {
+        // 部分中小企业官网会漏写 mailto: 前缀直接写成 <a href="name@company.com">
+        push(safeDecodeURIComponent(decodedHref));
+      }
+    }
+    if (root && out.length < cap) {
+      const visibleText = extractDomVisibleText(root);
+      for (const contact of extractPublicContacts([{ url, text: visibleText }], Math.max(cap, 200))) {
+        if (contact.type === 'email') push(contact.value);
+      }
+      for (const email of decodeObfuscatedEmails(visibleText, Math.max(cap, 200))) {
+        push(email);
+      }
+    }
+  } catch {
+    const visibleText = stripHtml(bounded);
+    for (const contact of extractPublicContacts([{ url, text: visibleText }], Math.max(cap, 200))) {
+      if (contact.type === 'email') push(contact.value);
+    }
+    for (const email of decodeObfuscatedEmails(visibleText, Math.max(cap, 200))) {
+      push(email);
+    }
+  }
+
+  return out;
 }
 
 export function collectWebsitePersonalEmails(
   companyDomain: string, url: string, text: string, html?: string,
 ): string[] {
   if (!isCompanyWebsitePageUrl(url, companyDomain)) return [];
-  const visible = extractPublicContacts([{ url, text }], 80)
-    .filter((contact) => contact.type === 'email').map((contact) => contact.value);
-  const linked = html ? websiteHtmlEmailLinks(html, companyDomain) : [];
+  const htmlCandidates = html ? extractWebsiteEmailsFromHtml(html, url, companyDomain) : [];
   const svgEmails =
     html && contactImageOcrEnabled() ? extractInlineSvgContactsFromHtml(html, url).emails : [];
-  return [...new Set([...visible, ...linked, ...svgEmails, ...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)])].flatMap((value) => {
+  // 有原始 HTML 时优先从 HTML DOM 与共用反混淆模块提取；markdown/纯文本仅作兜底
+  // （避免当调用方把原始 HTML 同时作为 text 传入时把 <script>/属性当作正文正则扫描）。
+  const includeTextFallback = Boolean(text) && (!html || text !== html);
+  const textVisible = includeTextFallback
+    ? extractPublicContacts([{ url, text }], 80)
+        .filter((contact) => contact.type === 'email').map((contact) => contact.value)
+    : [];
+  const textDeobf = includeTextFallback
+    ? [...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)]
+    : [];
+  return [...new Set([...htmlCandidates, ...svgEmails, ...textVisible, ...textDeobf])].flatMap((value) => {
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];

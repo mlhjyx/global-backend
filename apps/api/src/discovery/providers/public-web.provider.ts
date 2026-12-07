@@ -705,7 +705,10 @@ export class PublicWebDiscoveryProvider
       }
     }
     const missing = new Set<string>();
+    const attemptedOfficial = new Set<string>();
+    const officialByUrl = new Map<string, ReturnType<typeof officialContactPage>>();
     const readOfficial = async (url: string) => {
+      attemptedOfficial.add(url);
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
           { url, respectRobots: true }, { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] });
@@ -713,6 +716,8 @@ export class PublicWebDiscoveryProvider
         if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
+          officialByUrl.set(url, page);
+          officialByUrl.set(page.url, page);
           for (const link of page.links) observedLinks.add(link);
           return page;
         }
@@ -773,11 +778,12 @@ export class PublicWebDiscoveryProvider
         if (ctx.signal && hasPublishedContact && !known.has(candidate.url)) continue;
         try {
           const rendered = await render(candidate.url);
-          if (rendered.data.robotsBlocked || isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
+          if (rendered.data.robotsBlocked) continue;
+          if (isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
           }
           const renderedHtml = rendered.data.html;
-          let html = renderedHtml.slice(0, 300_000);
+          let html = renderedHtml.slice(0, 3_000_000);
           let text = stripHtml(renderedHtml).slice(0, 40_000);
           let usedUrl = candidate.url;
           // 渲染文本过小（JS/同意墙页面）→ 再试 markdown 端点取更长文本；HTML 面仍用渲染结果。
@@ -801,7 +807,7 @@ export class PublicWebDiscoveryProvider
                 const altText = stripHtml(alt.data.html).slice(0, 40_000);
                 if (altText.length > text.length) {
                   text = altText;
-                  html = alt.data.html.slice(0, 300_000);
+                  html = alt.data.html.slice(0, 3_000_000);
                   usedUrl = toggled;
                 }
               }
@@ -816,9 +822,34 @@ export class PublicWebDiscoveryProvider
           if (error instanceof ToolPolicyDenied) continue;
           try {
             const p = await crawl(candidate.url);
+            const fallbackUrl =
+              p.data.url && isCompanyWebsitePageUrl(p.data.url, company.domain!)
+                ? p.data.url
+                : candidate.url;
             const text = p.data.text.slice(0, 40_000);
-            pages.push({ url: candidate.url, text });
-            channelPages.push({ url: candidate.url, kind: candidate.kind, text });
+            let fallbackOfficial =
+              officialByUrl.get(fallbackUrl) ?? officialByUrl.get(candidate.url) ?? null;
+            if (!fallbackOfficial && !attemptedOfficial.has(fallbackUrl) && !missing.has(fallbackUrl)) {
+              fallbackOfficial = await readOfficial(fallbackUrl);
+            }
+            if (!fallbackOfficial) {
+              const toggled = fallbackUrl.endsWith('/')
+                ? fallbackUrl.replace(/\/+$/u, '')
+                : `${fallbackUrl}/`;
+              if (toggled !== fallbackUrl && !missing.has(toggled)) {
+                fallbackOfficial =
+                  officialByUrl.get(toggled) ??
+                  (!attemptedOfficial.has(toggled) ? await readOfficial(toggled) : null);
+              }
+            }
+            if (fallbackOfficial) {
+              const mergedText = text.length > fallbackOfficial.text.length ? text : fallbackOfficial.text;
+              pages.push({ ...fallbackOfficial, text: mergedText });
+              channelPages.push({ ...fallbackOfficial, kind: candidate.kind, text: mergedText });
+            } else {
+              pages.push({ url: fallbackUrl, text });
+              channelPages.push({ url: fallbackUrl, kind: candidate.kind, text });
+            }
           } catch (fallbackError) {
             if (isExecutionControlError(fallbackError)) throw fallbackError;
             // 单页失败可容忍
