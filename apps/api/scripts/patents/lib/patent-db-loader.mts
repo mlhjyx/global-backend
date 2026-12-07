@@ -4040,6 +4040,7 @@ export async function loadSnapshotsIntoDatabase(
   const activeSyncId = syncRunId!;
   const dictIdCache = new Map<string, number>();
   const dictKnownNaturalPersonIds = new Set<number>();
+  const dictKnownUniversityIds = new Set<number>();
 
   let publicationsLoaded = 0;
   let publicationAssigneesLoaded = 0;
@@ -4218,6 +4219,7 @@ export async function loadSnapshotsIntoDatabase(
       }
     >();
     const pendingDictNaturalPersonUpgradeIds = new Set<number>();
+    const pendingDictUniversityUpgradeIds = new Set<number>();
     // 当前批次引用的字典键本地映射（不受 dictIdCache 容量淘汰影响，保证同一批内引用的键 100% 可解析）
     const batchResolvedDictIds = new Map<string, number>();
 
@@ -4483,6 +4485,7 @@ export async function loadSnapshotsIntoDatabase(
       const invUpsertBatch = pendingInvUpsert;
       const batchDictIds = new Map(batchResolvedDictIds);
       const npUpgradeIds = [...pendingDictNaturalPersonUpgradeIds];
+      const univUpgradeIds = [...pendingDictUniversityUpgradeIds];
       const dictBatch = [...pendingDictSpecByKey.entries()].map(([dictKey, v]) => ({
         dictKey,
         name_norm: v.name_norm,
@@ -4507,6 +4510,7 @@ export async function loadSnapshotsIntoDatabase(
       batchSeenPubs.clear();
       pendingDictSpecByKey.clear();
       pendingDictNaturalPersonUpgradeIds.clear();
+      pendingDictUniversityUpgradeIds.clear();
       batchResolvedDictIds.clear();
 
       await runAsPatentImportWriter(db, async (tx) => {
@@ -4523,6 +4527,7 @@ export async function loadSnapshotsIntoDatabase(
                 name_norm: string;
                 resolved_country: string;
                 is_natural_person: boolean;
+                entity_kind: PatentEntityKind;
               }>
             >(Prisma.sql`
               INSERT INTO patent.assignee_dict (
@@ -4555,7 +4560,7 @@ export async function loadSnapshotsIntoDatabase(
                 is_shell_candidate boolean,
                 raw_name_variants text[]
               )
-              RETURNING id, name_norm, resolved_country, is_natural_person
+              RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind
             `);
             for (const row of insertedDicts) {
               const dk = `${row.name_norm}::${row.resolved_country}`;
@@ -4563,6 +4568,8 @@ export async function loadSnapshotsIntoDatabase(
               batchDictIds.set(dk, numId);
               if (row.is_natural_person) {
                 dictKnownNaturalPersonIds.add(numId);
+              } else if (row.entity_kind === 'university_institute') {
+                dictKnownUniversityIds.add(numId);
               }
               if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
                 dictCacheEvictions += 1;
@@ -4578,6 +4585,7 @@ export async function loadSnapshotsIntoDatabase(
                 name_norm: string;
                 resolved_country: string;
                 is_natural_person: boolean;
+                entity_kind: PatentEntityKind;
                 was_conflict: boolean;
               }>
             >(Prisma.sql`
@@ -4624,7 +4632,7 @@ export async function loadSnapshotsIntoDatabase(
                   ELSE patent.assignee_dict.is_shell_candidate
                 END,
                 updated_at = CURRENT_TIMESTAMP
-              RETURNING id, name_norm, resolved_country, is_natural_person, (xmax <> 0) AS was_conflict
+              RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind, (xmax <> 0) AS was_conflict
             `);
             for (const row of upsertedDicts) {
               if (row.was_conflict) {
@@ -4635,6 +4643,8 @@ export async function loadSnapshotsIntoDatabase(
               batchDictIds.set(dk, numId);
               if (row.is_natural_person) {
                 dictKnownNaturalPersonIds.add(numId);
+              } else if (row.entity_kind === 'university_institute') {
+                dictKnownUniversityIds.add(numId);
               }
               if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
                 dictCacheEvictions += 1;
@@ -4658,6 +4668,21 @@ export async function loadSnapshotsIntoDatabase(
           `);
           for (const id of npUpgradeIds) {
             dictKnownNaturalPersonIds.add(id);
+          }
+        }
+
+        if (univUpgradeIds.length > 0) {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.assignee_dict
+            SET entity_kind = 'university_institute',
+                is_shell_candidate = false,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(${univUpgradeIds}::bigint[])
+              AND is_natural_person = false
+              AND entity_kind <> 'university_institute'
+          `);
+          for (const id of univUpgradeIds) {
+            dictKnownUniversityIds.add(id);
           }
         }
 
@@ -4878,9 +4903,15 @@ export async function loadSnapshotsIntoDatabase(
           if (missingPairs.size > 0) {
             const missingPayload = JSON.stringify([...missingPairs.values()]);
             const fetched = await tx.$queryRaw<
-              Array<{ id: bigint; name_norm: string; resolved_country: string }>
+              Array<{
+                id: bigint;
+                name_norm: string;
+                resolved_country: string;
+                is_natural_person: boolean;
+                entity_kind: PatentEntityKind;
+              }>
             >(Prisma.sql`
-              SELECT d.id, d.name_norm, d.resolved_country
+              SELECT d.id, d.name_norm, d.resolved_country, d.is_natural_person, d.entity_kind
               FROM patent.assignee_dict d
               JOIN jsonb_to_recordset(${missingPayload}::jsonb) AS q(
                 name_norm text,
@@ -4891,6 +4922,11 @@ export async function loadSnapshotsIntoDatabase(
               const dk = `${row.name_norm}::${row.resolved_country}`;
               const numId = Number(row.id);
               batchDictIds.set(dk, numId);
+              if (row.is_natural_person) {
+                dictKnownNaturalPersonIds.add(numId);
+              } else if (row.entity_kind === 'university_institute') {
+                dictKnownUniversityIds.add(numId);
+              }
               if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
                 dictCacheEvictions += 1;
               }
@@ -5217,7 +5253,8 @@ export async function loadSnapshotsIntoDatabase(
             seenSeqKeys.add(dictKey);
 
             // 若已在缓存中，立即将 ID 钉入本批本地映射，避免反复回库 upsert；
-            // 仅当缓存命中的主体此前尚未标记为自然人且本次命中自然人规则时，记入轻量级定向 UPDATE 集合。
+            // 仅当缓存命中的主体此前尚未标记为自然人或高校且本次命中对应规则时，记入轻量级定向 UPDATE 集合，
+            // 保证跨批次缓存命中与 ON CONFLICT 合并规则一致（natural_person > university_institute > corporate）。
             const cachedDictId = dictIdCache.get(dictKey);
             if (cachedDictId !== undefined && cachedDictId > 0) {
               dictCacheHits += 1;
@@ -5225,6 +5262,13 @@ export async function loadSnapshotsIntoDatabase(
               batchResolvedDictIds.set(dictKey, cachedDictId);
               if (norm.isNaturalPerson && !dictKnownNaturalPersonIds.has(cachedDictId)) {
                 pendingDictNaturalPersonUpgradeIds.add(cachedDictId);
+              } else if (
+                !norm.isNaturalPerson &&
+                loadEntityKind === 'university_institute' &&
+                !dictKnownNaturalPersonIds.has(cachedDictId) &&
+                !dictKnownUniversityIds.has(cachedDictId)
+              ) {
+                pendingDictUniversityUpgradeIds.add(cachedDictId);
               }
             } else {
               const existingPending = pendingDictSpecByKey.get(dictKey);
@@ -5653,6 +5697,7 @@ export async function loadSnapshotsIntoDatabase(
     }
     dictIdCache.clear();
     dictKnownNaturalPersonIds.clear();
+    dictKnownUniversityIds.clear();
 
     // 6. 流式装载 citation_edge（列式 UNNEST + 全量 Bloom Filter 纯 INSERT 路径 + 极少数重复边 ON CONFLICT DO NOTHING 兜底）
     const step6StartMs = Date.now();

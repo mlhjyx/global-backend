@@ -1029,6 +1029,10 @@ export interface ShellPenetrationResult {
   readonly matchedRegistryCity: string | null;
 }
 
+function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * §4.3 IP 控股壳公司三步无住址穿透：
  *  第一步：同族或共申优先权非壳制造实体反查（同 group_brand_stem + 目标买方国）；
@@ -1076,8 +1080,8 @@ export function resolveShellPenetrations(
     familyPeers.sort(
       (a, b) =>
         b.sharedCount - a.sharedCount ||
-        a.peer.nameNorm.localeCompare(b.peer.nameNorm) ||
-        a.peer.resolvedCountry.localeCompare(b.peer.resolvedCountry) ||
+        compareCodeUnit(a.peer.nameNorm, b.peer.nameNorm) ||
+        compareCodeUnit(a.peer.resolvedCountry, b.peer.resolvedCountry) ||
         a.peer.id - b.peer.id,
     );
     if (familyPeers.length > 0) {
@@ -1098,7 +1102,7 @@ export function resolveShellPenetrations(
           count: Math.max(0, Number(c.inventor_count || 0)),
         }))
         .filter((c) => TARGET_BUYER_COUNTRIES.has(c.country) && c.count > 0)
-        .sort((a, b) => b.count - a.count || a.country.localeCompare(b.country));
+        .sort((a, b) => b.count - a.count || compareCodeUnit(a.country, b.country));
 
       const total = shell.inventorCountries.reduce(
         (acc, c) => acc + Math.max(0, Number(c.inventor_count || 0)),
