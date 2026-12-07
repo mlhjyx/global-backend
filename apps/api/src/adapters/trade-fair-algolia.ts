@@ -18,6 +18,9 @@ import {
   PLATFORM_ALGOLIA_PAGES_PER_SOURCE_MAX,
   PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
 } from '../platform-authority/platform-execution-contract';
+import { normalizeCountryValue } from '../discovery/company-normalization';
+import { splitRegistrableDomain } from '../discovery/corporate-group-domains';
+import { normalizeCompanyName, normalizeDomain } from '../discovery/identity';
 import {
   decodeJsonBytes,
   readFetchResponseBodyBounded,
@@ -32,6 +35,18 @@ export interface AlgoliaFairConfig {
   locale?: string; // 默认 en-gb
 }
 
+export interface FairTechnologySector {
+  code?: string;
+  label: string;
+}
+
+export interface FairProductDetail {
+  name: string;
+  description?: string;
+  isNew?: boolean;
+  isInnovative?: boolean;
+}
+
 export interface FairExhibitor {
   externalId: string;
   companyName: string;
@@ -39,13 +54,22 @@ export interface FairExhibitor {
   email?: string;
   phone?: string;
   country?: string;
+  hall?: string;
   stand?: string;
   description?: string;
+  showObjective?: string;
+  technologySectors?: FairTechnologySector[];
+  ppsAnswers?: string[];
   products: string[];
+  productDetails?: FairProductDetail[];
+  representedBrands?: string[];
+  isNewExhibitor?: boolean;
+  productLaunch?: boolean;
+  productLaunchLabels?: string[];
   hiring?: boolean;
 }
 
-interface AlgoliaHit {
+export interface AlgoliaHit {
   objectID?: string;
   id?: string;
   companyName?: string;
@@ -56,8 +80,18 @@ interface AlgoliaHit {
   countryName?: string;
   standReference?: string;
   exhibitorDescription?: string;
-  products?: { name?: string }[];
-  exhibitorFilters?: Record<string, { lvl0?: string[] }>;
+  showObjective?: string;
+  ppsAnswers?: string[];
+  representedBrands?: string[];
+  isNew?: boolean;
+  exhibitorFeatures?: string[];
+  products?: {
+    name?: string;
+    description?: string;
+    isNew?: boolean;
+    isInnovative?: boolean;
+  }[];
+  exhibitorFilters?: Record<string, { lvl0?: string[]; lvl1?: string[] }>;
 }
 
 /**
@@ -147,26 +181,357 @@ export async function queryAlgoliaExhibitors(
   return out;
 }
 
+const MAX_DESCRIPTION_CHARS = 700;
+const MAX_SHOW_OBJECTIVE_CHARS = 350;
+const MAX_TECHNOLOGY_SECTORS = 12;
+const MAX_PPS_ANSWERS = 16;
+const MAX_PRODUCTS = 10;
+const MAX_PRODUCT_DESCRIPTION_CHARS = 300;
+const MAX_REPRESENTED_BRANDS = 20;
+const MAX_PRODUCT_LAUNCH_LABELS = 8;
+
+const EXTRA_BRAND_LEGAL_NOISE_RE =
+  /(?<!\p{L})(?:con\s+socio\s+unico|socio\s+unico|unipersonale|s\.?\s*p\.?\s*a\.?|s\.?\s*r\.?\s*l\.?|s\.?\s*a\.?\s*s\.?|s\.?\s*n\.?\s*c\.?|s\.?\s*a\.?\s*r\.?\s*l\.?|deutschland|germany|italia|italy|france|spain|espana|uk|usa|europe|europa|international|intl|global|group|gruppe|gruppo|groupe)(?!\p{L})/giu;
+
+const BRAND_STOP_TOKENS = new Set([
+  'the', 'and', 'for', 'of', 'de', 'di', 'du', 'la', 'le', 'el', 'van', 'von', 'und', 'et', 'en',
+]);
+
+function cleanText(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw
+    .replace(/\0/gu, '')
+    .normalize('NFKC')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!normalized) return undefined;
+  const sliced = Array.from(normalized).slice(0, maxChars).join('').trim();
+  return sliced ? sliced.normalize('NFC') : undefined;
+}
+
+export function extractHall(
+  features: readonly string[] | undefined,
+  stand: string | undefined,
+): string | undefined {
+  for (const feature of features ?? []) {
+    const cleaned = cleanText(feature, 40);
+    if (cleaned && /^hall\s+[a-z0-9][a-z0-9._-]{0,20}$/iu.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  if (stand) {
+    const match = /^([0-9]{1,3}|[A-Z][0-9]{0,2})-[A-Z0-9]+$/iu.exec(stand);
+    if (match?.[1]) {
+      return `Hall ${match[1].toUpperCase()}`;
+    }
+  }
+  return undefined;
+}
+
+function extractTechnologySectors(
+  filters: AlgoliaHit['exhibitorFilters'],
+): FairTechnologySector[] {
+  if (!filters || typeof filters !== 'object') return [];
+  const out: FairTechnologySector[] = [];
+  const seen = new Set<string>();
+  for (const [filterName, bucket] of Object.entries(filters)) {
+    if (!/technology\s*sectors?/iu.test(filterName)) continue;
+    const rawValues = [...(bucket?.lvl0 ?? []), ...(bucket?.lvl1 ?? [])];
+    for (const raw of rawValues) {
+      const cleaned = cleanText(raw, 200);
+      if (!cleaned) continue;
+      const coded = /^([0-9]+(?::[0-9]+)*)\s*:\s*(.+)$/u.exec(cleaned);
+      const code = coded?.[1]?.trim().slice(0, 40);
+      const label = cleanText(coded ? coded[2] : cleaned, 160);
+      if (!label) continue;
+      const dedupe = `${code ?? ''}|${label.toLowerCase()}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      out.push(code ? { code, label } : { label });
+      if (out.length >= MAX_TECHNOLOGY_SECTORS) return out;
+    }
+  }
+  return out;
+}
+
+function extractPpsAnswers(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const cleaned = cleanText(item, 160);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= MAX_PPS_ANSWERS) break;
+  }
+  return out;
+}
+
+function extractProductDetails(
+  rawProducts: AlgoliaHit['products'],
+): FairProductDetail[] {
+  if (!Array.isArray(rawProducts)) return [];
+  const byKey = new Map<string, FairProductDetail>();
+  for (const item of rawProducts) {
+    const name = cleanText(item?.name, 200);
+    if (!name) continue;
+    const description = cleanText(item?.description, MAX_PRODUCT_DESCRIPTION_CHARS);
+    const isNew = item?.isNew === true ? true : undefined;
+    const isInnovative = item?.isInnovative === true ? true : undefined;
+    const key = name.toLowerCase();
+    const existing = byKey.get(key);
+    if (existing) {
+      if (
+        description &&
+        (!existing.description || description.length > existing.description.length)
+      ) {
+        existing.description = description;
+      }
+      if (isNew) existing.isNew = true;
+      if (isInnovative) existing.isInnovative = true;
+      continue;
+    }
+    if (byKey.size >= MAX_PRODUCTS) continue;
+    byKey.set(key, {
+      name,
+      ...(description ? { description } : {}),
+      ...(isNew ? { isNew } : {}),
+      ...(isInnovative ? { isInnovative } : {}),
+    });
+  }
+  return [...byKey.values()];
+}
+
+export function splitRepresentedBrands(
+  rawBrands: readonly string[] | undefined,
+): string[] {
+  if (!Array.isArray(rawBrands)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawBrands) {
+    if (typeof entry !== 'string') continue;
+    for (const part of entry.split(/[|,;/\r\n]+/u)) {
+      const cleaned = cleanText(part.replace(/^[\s•·\-–—:;,.|/]+|[\s•·\-–—:;,.|/]+$/gu, ''), 120);
+      if (!cleaned || cleaned.length < 2) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+      if (out.length >= MAX_REPRESENTED_BRANDS) return out;
+    }
+  }
+  return out;
+}
+
+function compactBrandKey(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/\p{Mn}+/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function normalizeBrandCore(value: string): string {
+  const withoutExtra = value.replace(EXTRA_BRAND_LEGAL_NOISE_RE, ' ');
+  return normalizeCompanyName(withoutExtra);
+}
+
+function brandMeaningfulTokens(core: string): string[] {
+  return core
+    .split(/\s+/u)
+    .map((token) => compactBrandKey(token))
+    .filter((token) => token.length >= 2 && !BRAND_STOP_TOKENS.has(token));
+}
+
+function extractDomainRootLabel(domain: string | null): string {
+  if (!domain) return '';
+  const split = splitRegistrableDomain(domain);
+  if (split?.root) return split.root;
+  const parts = domain.toLowerCase().split('.').filter(Boolean);
+  return parts.length >= 2 ? parts[parts.length - 2]! : (parts[0] ?? '');
+}
+
+export interface RepresentedBrandsAnalysis {
+  readonly ownBrands: string[];
+  readonly thirdPartyBrands: string[];
+  /**
+   * 仅当排除自家品牌/子品牌后剩余不同名第三方品牌 >= 2 且展商未将自家品牌一并列为代理品牌
+   * （避免把列出自家多品牌组合的集团制造商如 Stanley Black & Decker 误判为经销商）时置 true。
+   */
+  readonly distributorCandidate: boolean;
+}
+
+/**
+ * 代理品牌与经销商候选判定（M5 裁定口径）：
+ *  - 先按 `|` / `,` / `;` / `/` 拆分；
+ *  - 与公司名或域名的词有重叠、与公司名/域名前缀相同的（含 ABB、3M 等短名）均归为自家品牌或子品牌；
+ *  - 剩余不同名第三方品牌 >= 2 且无自家品牌混入（排除集团自有品牌组合）时，标记为 `distributorCandidate`（不写正式 `trade_roles=distributor`）。
+ */
+export function analyzeRepresentedBrands(args: {
+  brands?: readonly string[];
+  companyName: string;
+  website?: string | null;
+  domain?: string | null;
+}): RepresentedBrandsAnalysis {
+  const parsed = splitRepresentedBrands(args.brands);
+  if (parsed.length === 0) {
+    return { ownBrands: [], thirdPartyBrands: [], distributorCandidate: false };
+  }
+
+  const companyFullCompact = compactBrandKey(args.companyName);
+  const companyCore = normalizeBrandCore(args.companyName);
+  const companyCoreCompact = compactBrandKey(companyCore);
+  const companyTokens = brandMeaningfulTokens(companyCore);
+  const companyTokenSet = new Set(companyTokens);
+  const companyLeadingToken = companyTokens[0] ?? '';
+
+  const normalizedDomain = normalizeDomain(args.domain ?? args.website);
+  const domainRoot = compactBrandKey(extractDomainRootLabel(normalizedDomain));
+
+  const ownBrands: string[] = [];
+  const thirdPartyBrands: string[] = [];
+  const seenThirdParty = new Set<string>();
+
+  for (const brand of parsed) {
+    const brandCore = normalizeBrandCore(brand);
+    const brandCompact = compactBrandKey(brandCore || brand);
+    if (brandCompact.length < 2) continue;
+    const brandTokens = brandMeaningfulTokens(brandCore || brand);
+    const brandLeadingToken = brandTokens[0] ?? '';
+
+    const exactOwnMatch =
+      (companyFullCompact.length >= 2 && brandCompact === companyFullCompact) ||
+      (companyCoreCompact.length >= 2 && brandCompact === companyCoreCompact) ||
+      (domainRoot.length >= 2 && brandCompact === domainRoot);
+
+    const prefixOwnMatch =
+      (companyLeadingToken.length >= 2 &&
+        (brandLeadingToken === companyLeadingToken || brandCompact.startsWith(companyLeadingToken))) ||
+      (companyCoreCompact.length >= 2 && brandCompact.startsWith(companyCoreCompact)) ||
+      (domainRoot.length >= 2 &&
+        (brandLeadingToken === domainRoot || brandCompact.startsWith(domainRoot)));
+
+    const containmentOwnMatch =
+      (domainRoot.length >= 4 &&
+        brandCompact.length >= 4 &&
+        (brandCompact.includes(domainRoot) || domainRoot.includes(brandCompact))) ||
+      (companyCoreCompact.length >= 4 &&
+        brandCompact.length >= 4 &&
+        (brandCompact.includes(companyCoreCompact) || companyCoreCompact.includes(brandCompact)));
+
+    const tokenOverlapOwnMatch = brandTokens.some(
+      (token) =>
+        companyTokenSet.has(token) ||
+        (token.length >= 4 && domainRoot.length >= 4 && domainRoot.includes(token)) ||
+        (token.length >= 4 && companyCoreCompact.length >= 4 && companyCoreCompact.includes(token)),
+    );
+
+    if (exactOwnMatch || prefixOwnMatch || containmentOwnMatch || tokenOverlapOwnMatch) {
+      ownBrands.push(brand);
+      continue;
+    }
+
+    if (!seenThirdParty.has(brandCompact)) {
+      seenThirdParty.add(brandCompact);
+      thirdPartyBrands.push(brand);
+    }
+  }
+
+  const distributorCandidate = thirdPartyBrands.length >= 2 && ownBrands.length === 0;
+  return { ownBrands, thirdPartyBrands, distributorCandidate };
+}
+
+/**
+ * 代理品牌识别：将展会返回的 representedBrands 与本公司名、本公司域名比对，
+ * 排除展商自家品牌与子品牌，仅保留第三方代理品牌。
+ */
+export function extractThirdPartyRepresentedBrands(args: {
+  brands?: readonly string[];
+  companyName: string;
+  website?: string | null;
+  domain?: string | null;
+}): string[] {
+  return analyzeRepresentedBrands(args).thirdPartyBrands;
+}
+
+function extractProductLaunchLabels(
+  filters: AlgoliaHit['exhibitorFilters'],
+): string[] {
+  if (!filters || typeof filters !== 'object') return [];
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const [filterName, bucket] of Object.entries(filters)) {
+    if (!/product\s*launch/iu.test(filterName)) continue;
+    for (const raw of [...(bucket?.lvl0 ?? []), ...(bucket?.lvl1 ?? [])]) {
+      const cleaned = cleanText(raw, 160);
+      if (!cleaned) continue;
+      const coded = /^[0-9]+(?::[0-9]+)*\s*:\s*(.+)$/u.exec(cleaned);
+      const label = cleanText(coded ? coded[1] : cleaned, 160);
+      if (!label || /^\s*(?:no|none|n\/a)\b/iu.test(label)) continue;
+      if (!/\b(?:yes|launch|new|premiere|innovation)\b/iu.test(label)) continue;
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      labels.push(label);
+      if (labels.length >= MAX_PRODUCT_LAUNCH_LABELS) return labels;
+    }
+  }
+  return labels;
+}
+
 export function mapAlgoliaExhibitor(h: AlgoliaHit): FairExhibitor | null {
-  const companyName = (h.companyName || h.exhibitorName || '').trim();
-  const objectID = h.objectID || h.id;
+  const companyName = cleanText(h.companyName || h.exhibitorName, 500) ?? '';
+  const objectID = cleanText(h.objectID || h.id, 200) ?? '';
   if (!companyName || !objectID) return null;
-  const hiring = Object.values(h.exhibitorFilters ?? {}).some((f) =>
-    (f.lvl0 ?? []).some((v) => /hiring|recruit/i.test(v)),
-  );
+  const website = cleanText(h.website, 2048);
+  const email = cleanText(h.email, 320);
+  const phone = cleanText(h.phone, 80);
+  const hiring =
+    Object.values(h.exhibitorFilters ?? {}).some((f) =>
+      [...(f.lvl0 ?? []), ...(f.lvl1 ?? [])].some((v) => /hiring|recruit/iu.test(v)),
+    ) ||
+    (h.exhibitorFeatures ?? []).some((v) => /hiring|recruit/iu.test(v));
+  const rawCountry = cleanText(h.countryName, 128);
+  const country = normalizeCountryValue(rawCountry) ?? rawCountry;
+  const stand = cleanText(h.standReference, 80);
+  const hall = extractHall(h.exhibitorFeatures, stand);
+  const description = cleanText(h.exhibitorDescription, MAX_DESCRIPTION_CHARS);
+  const showObjective = cleanText(h.showObjective, MAX_SHOW_OBJECTIVE_CHARS);
+  const technologySectors = extractTechnologySectors(h.exhibitorFilters);
+  const ppsAnswers = extractPpsAnswers(h.ppsAnswers);
+  const productDetails = extractProductDetails(h.products);
+  const products = productDetails.map((p) => p.name);
+  const representedBrands = splitRepresentedBrands(h.representedBrands);
+  const isNewExhibitor =
+    h.isNew === true ||
+    (h.exhibitorFeatures ?? []).some((f) => /^new[_ -]?exhibitor$/iu.test(f.trim()));
+  const productLaunchLabels = extractProductLaunchLabels(h.exhibitorFilters);
+  const productLaunch =
+    productLaunchLabels.length > 0 ||
+    productDetails.some((p) => p.isNew === true || p.isInnovative === true);
+
   return {
     externalId: objectID,
     companyName,
-    website: h.website || undefined,
-    email: h.email || undefined,
-    phone: h.phone || undefined,
-    country: h.countryName || undefined,
-    stand: h.standReference || undefined,
-    description: h.exhibitorDescription?.slice(0, 500) || undefined,
-    products: (h.products ?? [])
-      .map((p) => p.name)
-      .filter((n): n is string => !!n)
-      .slice(0, 12),
-    hiring: hiring || undefined,
+    ...(website ? { website } : {}),
+    ...(email ? { email } : {}),
+    ...(phone ? { phone } : {}),
+    ...(country ? { country } : {}),
+    ...(hall ? { hall } : {}),
+    ...(stand ? { stand } : {}),
+    ...(description ? { description } : {}),
+    ...(showObjective ? { showObjective } : {}),
+    ...(technologySectors.length ? { technologySectors } : {}),
+    ...(ppsAnswers.length ? { ppsAnswers } : {}),
+    products,
+    ...(productDetails.length ? { productDetails } : {}),
+    ...(representedBrands.length ? { representedBrands } : {}),
+    ...(isNewExhibitor ? { isNewExhibitor: true } : {}),
+    ...(productLaunch ? { productLaunch: true } : {}),
+    ...(productLaunchLabels.length ? { productLaunchLabels } : {}),
+    ...(hiring ? { hiring: true } : {}),
   };
 }

@@ -1,14 +1,19 @@
 /**
- * 本地平台渠道库（`source_channel_record`）确定性查询与记录映射（Batch 1.4-B）：
+ * 本地平台渠道库（`source_channel_record`）确定性查询、企业映射与匹配联系人读取（Batch 1.4-B / PR-4）：
  *
- * 从当前启用的渠道读取 APPROVED/PENDING 企业记录，再按国家与行业词过滤。
- * 个人联系人字段（contactName/email/phone）留在本表不带入公司级 Raw 记录（遵循数据最小化）。
+ * - 公司级发现查询只读取启用渠道的 APPROVED/PENDING 企业事实，保持公司 Raw 记录零 PII；
+ * - 当租户线索命中对应公司时，由 `loadChannelCatalogContactsForCompany` 按公司身份读取并解密
+ *   已加密存储的联系人字段（contactName/contactTitle/email/phone），交由
+ *   `platform-contact-projection.ts` 按本空间禁联与四态规则投影到租户联系人/渠道层。
  */
 import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { decryptChannelRecordPii } from '../channels/channel-records';
 import { hasProductTerm, productSearchAnchors, productTerms as readProductTerms, readProductIntent } from './product-intent';
 import { normalizeCompanyNameTypography } from './company-name-format';
-import { normalizeDomain } from './identity';
+import { splitRegistrableDomain } from './corporate-group-domains';
+import { companyIdentity, normalizeCompanyName, normalizeDomain } from './identity';
+import { isSharedOrNonCompanyDomain } from './shared-company-domains';
 import { isIso3166Alpha2 } from '../common/iso3166';
 import { isStableSafeHttpsUrl } from './raw-source-provider-normalizer';
 import { validateRawSourceProviderPayload } from './raw-source-provider-schema';
@@ -370,4 +375,251 @@ export async function queryChannelCatalogRecords(
     }
   }
   return records;
+}
+
+export interface ChannelCatalogContactCandidate {
+  readonly recordId: string;
+  readonly channelId: string;
+  readonly channelName: string;
+  readonly license: string | null;
+  readonly sourceUrl: string;
+  readonly observedAt: Date;
+  readonly contactName: string | null;
+  readonly contactTitle: string | null;
+  readonly email: string | null;
+  readonly phone: string | null;
+}
+
+const CHANNEL_CATALOG_CONTACT_LIMIT = 32;
+
+/**
+ * 读取命中某家租户公司的平台渠道库加密联系人（PR-4，M2 + M3 加固）：
+ *  - M2：只读取启用渠道中 `APPROVED` 且批准后内容未被改动（`contentHash === reviewedContentHash`）的记录，
+ *    `PENDING` 与已改动记录一律不投影；
+ *  - M3：公司域名命中共享/非企业域名表时直接返回空；同一可注册域在平台层对应 >=3 个不同企业实体时，
+ *    禁用按域名匹配，仅允许名称+国家精确匹配。
+ */
+export async function loadChannelCatalogContactsForCompany(
+  db: Pick<Prisma.TransactionClient, 'sourceChannelRecord'> &
+    Partial<Pick<Prisma.TransactionClient, 'sourceEntity'>>,
+  company: {
+    readonly dedupeKey: string;
+    readonly name: string;
+    readonly domain?: string | null;
+    readonly country?: string | null;
+  },
+  linkedRecordIds?: readonly string[],
+): Promise<ChannelCatalogContactCandidate[]> {
+  if (typeof db.sourceChannelRecord?.findMany !== 'function') return [];
+
+  const normalizedDomain = company.domain ? normalizeDomain(company.domain) : null;
+  // M3：共享域名（社媒/公共邮箱/电商平台/建站托管子域）一律不做平台联系人投影。
+  if (normalizedDomain && isSharedOrNonCompanyDomain(normalizedDomain)) {
+    return [];
+  }
+
+  let allowDomainMatch = Boolean(normalizedDomain);
+  if (normalizedDomain) {
+    const registrable = splitRegistrableDomain(normalizedDomain)?.registrable ?? normalizedDomain;
+    const distinctNames = new Set<string>();
+
+    const channelDomainRows = await db.sourceChannelRecord.findMany({
+      where: {
+        channel: { status: 'ENABLED' },
+        OR: [
+          { dedupeKey: `d:${normalizedDomain}` },
+          { website: { contains: registrable, mode: 'insensitive' } },
+        ],
+      },
+      select: { name: true, website: true, dedupeKey: true },
+      take: 50,
+    });
+    for (const row of channelDomainRows) {
+      const rowDomain = row.website
+        ? normalizeDomain(row.website)
+        : row.dedupeKey.startsWith('d:')
+          ? normalizeDomain(row.dedupeKey.slice(2))
+          : null;
+      const rowRegistrable = rowDomain
+        ? (splitRegistrableDomain(rowDomain)?.registrable ?? rowDomain)
+        : null;
+      if (rowRegistrable !== registrable) continue;
+      const normName = normalizeCompanyName(row.name) || row.name.trim().toLowerCase();
+      if (normName) distinctNames.add(normName);
+      if (distinctNames.size >= 3) break;
+    }
+
+    if (distinctNames.size < 3 && typeof db.sourceEntity?.findMany === 'function') {
+      const entityDomainRows = await db.sourceEntity.findMany({
+        where: {
+          entityKind: 'company',
+          withdrawnAt: null,
+          domain: { not: null },
+          OR: [
+            { domain: normalizedDomain },
+            { domain: { endsWith: `.${registrable}`, mode: 'insensitive' } },
+            { domain: { equals: registrable, mode: 'insensitive' } },
+          ],
+        },
+        select: { name: true, domain: true },
+        take: 50,
+      });
+      for (const row of entityDomainRows) {
+        const rowDomain = normalizeDomain(row.domain);
+        const rowRegistrable = rowDomain
+          ? (splitRegistrableDomain(rowDomain)?.registrable ?? rowDomain)
+          : null;
+        if (rowRegistrable !== registrable) continue;
+        const normName = normalizeCompanyName(row.name) || row.name.trim().toLowerCase();
+        if (normName) distinctNames.add(normName);
+        if (distinctNames.size >= 3) break;
+      }
+    }
+
+    if (distinctNames.size >= 3) {
+      allowDomainMatch = false;
+    }
+  }
+
+  const recordIds = [...new Set((linkedRecordIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0))];
+  const dedupeKeys = new Set<string>();
+  const nameCountryKey = companyIdentity({
+    name: company.name,
+    domain: null,
+    country: company.country ?? null,
+  }).dedupeKey;
+
+  if (allowDomainMatch) {
+    if (company.dedupeKey?.trim()) dedupeKeys.add(company.dedupeKey.trim());
+    if (normalizedDomain) dedupeKeys.add(`d:${normalizedDomain}`);
+    const computedIdentity = companyIdentity({
+      name: company.name,
+      domain: company.domain ?? null,
+      country: company.country ?? null,
+    });
+    if (computedIdentity.dedupeKey) dedupeKeys.add(computedIdentity.dedupeKey);
+  } else if (company.name?.trim() && company.country?.trim()) {
+    // 域名对应 >=3 个不同实体时，仅允许名称+国家精确匹配
+    if (nameCountryKey) dedupeKeys.add(nameCountryKey);
+  }
+
+  const normalizedCompanyName = company.name.trim().replace(/\s+/gu, ' ').toLowerCase();
+  const normalizedCountry = normalizeCountryToIso2(company.country);
+
+  const matchOr: Prisma.SourceChannelRecordWhereInput[] = [];
+  if (allowDomainMatch && recordIds.length > 0) matchOr.push({ id: { in: recordIds } });
+  if (dedupeKeys.size > 0) matchOr.push({ dedupeKey: { in: [...dedupeKeys] } });
+  if (!allowDomainMatch && normalizedCompanyName && normalizedCountry) {
+    matchOr.push({
+      name: { equals: company.name.trim(), mode: 'insensitive' },
+    });
+  }
+  if (matchOr.length === 0) return [];
+
+  const fieldsRef = (db.sourceChannelRecord as unknown as {
+    fields?: { reviewedContentHash?: unknown };
+  }).fields;
+  const approvedHashFilter: Prisma.SourceChannelRecordWhereInput =
+    fieldsRef?.reviewedContentHash !== undefined
+      ? {
+          contentHash: {
+            not: null,
+            equals: fieldsRef.reviewedContentHash as never,
+          },
+          reviewedContentHash: { not: null },
+        }
+      : {
+          contentHash: { not: null },
+          reviewedContentHash: { not: null },
+        };
+
+  const rows = await db.sourceChannelRecord.findMany({
+    where: {
+      channel: { status: 'ENABLED' },
+      reviewStatus: 'APPROVED',
+      reviewedAt: { not: null },
+      reviewedBy: { not: null },
+      ...approvedHashFilter,
+      AND: [
+        { OR: matchOr },
+        {
+          OR: [
+            { contactName: { not: null } },
+            { email: { not: null } },
+            { phone: { not: null } },
+          ],
+        },
+      ],
+    },
+    select: {
+      id: true,
+      channelId: true,
+      name: true,
+      country: true,
+      reviewStatus: true,
+      reviewedAt: true,
+      reviewedBy: true,
+      contentHash: true,
+      reviewedContentHash: true,
+      contactName: true,
+      contactTitle: true,
+      email: true,
+      phone: true,
+      sourceUrl: true,
+      lastSeenAt: true,
+      channel: { select: { name: true, license: true } },
+    },
+    orderBy: [{ lastSeenAt: 'desc' }, { id: 'asc' }],
+    take: CHANNEL_CATALOG_CONTACT_LIMIT,
+  });
+
+  const out: ChannelCatalogContactCandidate[] = [];
+  for (const row of rows) {
+    // M2 双重校验：必须是 APPROVED、有审核人/审核时间，且内容哈希与批准版本逐字一致。
+    if (
+      row.reviewStatus !== 'APPROVED' ||
+      !row.reviewedAt ||
+      !row.reviewedBy ||
+      !row.contentHash ||
+      !SHA256_HEX_RE.test(row.contentHash) ||
+      !row.reviewedContentHash ||
+      row.contentHash !== row.reviewedContentHash
+    ) {
+      continue;
+    }
+    // 当按域名匹配被禁用（>=3 实体共享域）时，二次核验名称+国家精确一致。
+    if (!allowDomainMatch) {
+      const rowName = row.name.trim().replace(/\s+/gu, ' ').toLowerCase();
+      const rowCountry = normalizeCountryToIso2(row.country);
+      if (rowName !== normalizedCompanyName || !normalizedCountry || rowCountry !== normalizedCountry) {
+        continue;
+      }
+    }
+    let decrypted: {
+      contactName: string | null;
+      contactTitle: string | null;
+      email: string | null;
+      phone: string | null;
+    };
+    try {
+      decrypted = decryptChannelRecordPii(row);
+    } catch {
+      // Fail closed on undecryptable row without blocking other valid rows or leaking ciphertext.
+      continue;
+    }
+    if (!decrypted.contactName && !decrypted.email && !decrypted.phone) continue;
+    out.push({
+      recordId: row.id,
+      channelId: row.channelId,
+      channelName: row.channel?.name ?? 'channel_catalog',
+      license: row.channel?.license ?? null,
+      sourceUrl: row.sourceUrl,
+      observedAt: row.lastSeenAt,
+      contactName: decrypted.contactName,
+      contactTitle: decrypted.contactTitle,
+      email: decrypted.email,
+      phone: decrypted.phone,
+    });
+  }
+  return out;
 }

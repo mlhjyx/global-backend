@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { MONITORED_COMPANY_PARSER_VERSION } from "./clean";
+import { normalizeCountryValue } from "../discovery/company-normalization";
 import {
   prepareRawSourceBatch,
   type PreparedRawSourceRow,
@@ -252,11 +253,12 @@ export function prepareMonitoredSourceRawBridge(args: {
       profile.license,
     ].join("\0"),
   );
+  const normalizedCountry = normalizeCountryValue(args.entity.country);
   const payload = {
     externalId: `monitored:${snapshotId}`,
     name: args.entity.name,
     ...(args.entity.domain ? { domain: args.entity.domain } : {}),
-    ...(args.entity.country ? { country: args.entity.country } : {}),
+    ...(normalizedCountry ? { country: normalizedCountry } : {}),
     attributes,
     license: profile.license,
     provenance: {

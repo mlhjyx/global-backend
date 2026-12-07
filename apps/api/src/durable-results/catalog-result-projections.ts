@@ -75,8 +75,10 @@ const PATENT_COST_FACT_KEYS = [
 const PATENT_APPLICANT_KEYS = ['name', 'country'] as const;
 const PATENT_INVENTOR_KEYS = ['name'] as const;
 const FAIR_EXHIBITOR_KEYS = [
-  'externalId', 'companyName', 'website', 'email', 'phone', 'country', 'stand',
-  'description', 'products', 'hiring',
+  'externalId', 'companyName', 'website', 'email', 'phone', 'country',
+  'hall', 'stand', 'description', 'showObjective', 'technologySectors',
+  'ppsAnswers', 'products', 'productDetails', 'representedBrands',
+  'isNewExhibitor', 'productLaunch', 'productLaunchLabels', 'hiring',
 ] as const;
 const MYS_RAW_FIELD_KEYS = [
   'exhid_l', 'exhname_t', 'exhdesc_t', 'boothsdisplay_la', 'hallid_la',
@@ -867,10 +869,30 @@ const googlePatentsDefinition = definition(
   patentsData,
 );
 
+const fairTechnologySectorKeys = ['code', 'label'] as const;
+const fairProductDetailKeys = ['name', 'description', 'isNew', 'isInnovative'] as const;
+const fairTechnologySectorSchema = objectSchema({
+  code: stringSchema(40), label: stringSchema(200),
+}, ['label']);
+const fairProductDetailSchema = objectSchema({
+  name: stringSchema(200),
+  description: stringSchema(400),
+  isNew: { type: 'boolean' },
+  isInnovative: { type: 'boolean' },
+}, ['name']);
 const fairExhibitorSchema = objectSchema({
   externalId: stringSchema(200), companyName: stringSchema(500), website: stringSchema(2048),
-  country: stringSchema(200), stand: stringSchema(200),
-  products: arraySchema(12, stringSchema(500)), hiring: { type: 'boolean' },
+  country: stringSchema(200), hall: stringSchema(80), stand: stringSchema(200),
+  description: stringSchema(1000), showObjective: stringSchema(500),
+  technologySectors: arraySchema(16, fairTechnologySectorSchema),
+  ppsAnswers: arraySchema(20, stringSchema(200)),
+  products: arraySchema(12, stringSchema(500)),
+  productDetails: arraySchema(12, fairProductDetailSchema),
+  representedBrands: arraySchema(20, stringSchema(120)),
+  isNewExhibitor: { type: 'boolean' },
+  productLaunch: { type: 'boolean' },
+  productLaunchLabels: arraySchema(8, stringSchema(200)),
+  hiring: { type: 'boolean' },
 }, ['externalId', 'companyName', 'products']);
 const fairPageKeys = ['fairSlug', 'page', 'hasNextPage'] as const;
 const fairPageSchema = objectSchema({
@@ -878,20 +900,31 @@ const fairPageSchema = objectSchema({
   page: numberSchema(0, PLATFORM_ALGOLIA_PAGES_PER_SOURCE_MAX - 1, true),
   hasNextPage: { type: 'boolean' },
 }, fairPageKeys);
-const nativeFairExhibitorKeys = ['externalId', 'companyName', 'website', 'country', 'stand', 'products'] as const;
+const nativeFairExhibitorKeys = FAIR_EXHIBITOR_KEYS.filter(
+  (key) => key !== 'email' && key !== 'phone',
+);
 function fairData(value: unknown): UnknownRecord {
   const raw = ownDataRecord(value, ['exhibitors', 'pagination'], ['exhibitors']);
   const native = hasDefinedField(raw, 'pagination');
   const exhibitors = mapArray(field(raw, 'exhibitors'), (item) => {
     const exhibitor = mapClosedRecord(
       item, native ? nativeFairExhibitorKeys : FAIR_EXHIBITOR_KEYS, ['externalId', 'companyName', 'products'],
-      { products: mapStringArray },
+      {
+        products: mapStringArray,
+        ppsAnswers: mapStringArray,
+        representedBrands: mapStringArray,
+        productLaunchLabels: mapStringArray,
+        technologySectors: (sectors) =>
+          mapArray(sectors, (sector) => mapClosedRecord(sector, fairTechnologySectorKeys, ['label'])),
+        productDetails: (details) =>
+          mapArray(details, (detail) => mapClosedRecord(detail, fairProductDetailKeys, ['name'])),
+      },
     );
     // The original wire result is still available to AcquisitionService for its
-    // guarded contact write. A replay/receipt contains company fields only.
+    // guarded contact write. A replay/receipt contains company fields only so
+    // round-1 and replay produce identical company records (M4).
     delete exhibitor.email;
     delete exhibitor.phone;
-    delete exhibitor.description;
     return exhibitor;
   });
   if (!native) return { exhibitors };
