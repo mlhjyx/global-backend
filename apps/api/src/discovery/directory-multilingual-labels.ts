@@ -2,8 +2,8 @@
  * Centralized multilingual field label vocabulary and generic key-value / table-header
  * parser for deterministic directory card extraction.
  *
- * Organized strictly by language across 17 languages:
- * en, fr, de, it, es, pt, nl, sv, da, no, fi, pl, cs, tr, ja, ko, zh.
+ * Organized strictly by language across 18 languages:
+ * en, fr, de, it, es, pt, nl, sv, da, no, fi, pl, cs, hu, tr, ja, ko, zh.
  * Fax labels are tracked explicitly so callers always exclude fax numbers.
  */
 
@@ -21,6 +21,7 @@ export type DirectoryLabelLanguage =
   | 'fi'
   | 'pl'
   | 'cs'
+  | 'hu'
   | 'tr'
   | 'ja'
   | 'ko'
@@ -46,7 +47,7 @@ export type DirectoryFieldKind =
 export type LanguageFieldLabels = Readonly<Record<DirectoryFieldKind, readonly string[]>>;
 
 export const SUPPORTED_LABEL_LANGUAGES: readonly DirectoryLabelLanguage[] = Object.freeze([
-  'en', 'fr', 'de', 'it', 'es', 'pt', 'nl', 'sv', 'da', 'no', 'fi', 'pl', 'cs', 'tr', 'ja', 'ko', 'zh',
+  'en', 'fr', 'de', 'it', 'es', 'pt', 'nl', 'sv', 'da', 'no', 'fi', 'pl', 'cs', 'hu', 'tr', 'ja', 'ko', 'zh',
 ]);
 
 export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLanguage, LanguageFieldLabels>> = Object.freeze({
@@ -108,7 +109,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
   },
   it: {
     company: ['azienda', 'società', 'ragione sociale', 'impresa', 'ditta', 'socio', 'associato', 'denominazione'],
-    website: ['sito web', 'sito internet', 'sito', 'web', 'pagina web', 'visita il sito', 'vai al sito'],
+    website: ['sito web', 'sito internet', 'sito web aziendale', 'sito aziendale', 'sito', 'web', 'pagina web', 'visita il sito', 'visita il sito web', 'vai al sito', 'vai al sito web'],
     address: ['indirizzo', 'sede', 'sede legale', 'sede operativa', 'recapito'],
     street: ['via', 'viale', 'piazza', 'corso', 'strada'],
     postalCode: ['cap', 'c.a.p.', 'codice postale'],
@@ -193,7 +194,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
   },
   da: {
     company: ['virksomhed', 'firma', 'firmanavn', 'medlem', 'navn', 'selskab'],
-    website: ['hjemmeside', 'website', 'web', 'netsted', 'besøg hjemmeside'],
+    website: ['hjemmeside', 'webside', 'website', 'web', 'netsted', 'besøg hjemmeside', 'besøg hjemmesiden', 'se hjemmeside'],
     address: ['adresse', 'postadresse', 'besøgsadresse', 'forretningsadresse'],
     street: ['gade', 'vej', 'gadenavn', 'postboks'],
     postalCode: ['postnr', 'postnr.', 'postnummer'],
@@ -227,7 +228,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
   },
   fi: {
     company: ['yritys', 'yrityksen nimi', 'jäsen', 'jäsenyritys', 'nimi', 'organisaatio'],
-    website: ['verkkosivusto', 'verkkosivut', 'kotisivu', 'kotisivut', 'nettisivut', 'www', 'web'],
+    website: ['verkkosivu', 'verkkosivusto', 'verkkosivut', 'kotisivu', 'kotisivut', 'nettisivu', 'nettisivut', 'sivusto', 'www', 'web'],
     address: ['osoite', 'käyntiosoite', 'postiosoite', 'toimipaikka'],
     street: ['katuosoite', 'katu', 'pl', 'postilokero'],
     postalCode: ['postinumero', 'postinro'],
@@ -254,7 +255,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
     phone: ['telefon', 'nr telefonu', 'numer telefonu', 'tel', 'tel.', 'kom', 'komórka', 'telefon kontaktowy'],
     fax: ['fax', 'faks', 'telefax'],
     email: ['e-mail', 'email', 'mail', 'adres e-mail', 'poczta'],
-    person: ['imię i nazwisko', 'imie i nazwisko', 'osoba kontaktowa', 'osoba do kontaktu', 'kontakt', 'przedstawiciel', 'reprezentant'],
+    person: ['imię i nazwisko', 'imie i nazwisko', 'osoba kontaktowa', 'osoba do kontaktu', 'kontakt', 'przedstawiciel', 'reprezentant', 'członek stowarzyszenia', 'czlonek stowarzyszenia', 'członek zarządu', 'czlonek zarzadu'],
     firstName: ['imię', 'imie'],
     lastName: ['nazwisko'],
     title: ['stanowisko', 'nazwa stanowiska', 'funkcja', 'tytuł', 'rola'],
@@ -262,7 +263,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
   cs: {
     company: ['firma', 'název firmy', 'společnost', 'název', 'člen', 'organizace'],
     website: ['web', 'webové stránky', 'internet', 'www', 'stránky'],
-    address: ['adresa', 'sídlo', 'korespondenční adresa', 'provozovna'],
+    address: ['adresa', 'adresa firmy', 'sídlo', 'korespondenční adresa', 'provozovna'],
     street: ['ulice', 'ul', 'ul.'],
     postalCode: ['psč', 'psc', 'poštovní směrovací číslo'],
     city: ['město', 'mesto', 'obec', 'místo'],
@@ -275,6 +276,23 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
     firstName: ['jméno', 'jmeno', 'křestní jméno'],
     lastName: ['příjmení', 'prijmeni'],
     title: ['funkce', 'pozice', 'pracovní pozice', 'titul', 'role'],
+  },
+  hu: {
+    company: ['cég', 'cégnév', 'vállalat', 'tagvállalat', 'szervezet', 'név'],
+    website: ['honlap', 'weboldal', 'web', 'website', 'internet', 'www'],
+    address: ['cím', 'székhely', 'postacím', 'telephely'],
+    street: ['utca', 'út'],
+    postalCode: ['irányítószám', 'irsz'],
+    city: ['város', 'település', 'helység'],
+    region: ['megye', 'vármegye', 'régió'],
+    country: ['ország'],
+    phone: ['telefon', 'telefonszám', 'tel', 'tel.', 'mobil'],
+    fax: ['fax', 'telefax'],
+    email: ['e-mail', 'email', 'mail'],
+    person: ['kapcsolattartó', 'kontakt', 'képviselő'],
+    firstName: ['keresztnév', 'utónév'],
+    lastName: ['vezetéknév', 'családnév'],
+    title: ['beosztás', 'pozíció', 'titulus'],
   },
   tr: {
     company: ['firma', 'firma adı', 'şirket', 'şirket adı', 'üye', 'kurum', 'unvan'],
@@ -378,6 +396,8 @@ const CONTEXT_SENSITIVE_LABELS = new Set([
   'pl', // Finnish PO box
   'ul', // Polish/Czech street abbreviation
   'hp', // Japanese homepage
+  'cim', // Hungarian address ("cím")
+  'ut', // Hungarian street ("út")
   'web', // Too short for inline colonless matching, safe with colon/header
 ]);
 
@@ -636,6 +656,9 @@ function isContextAllowed(norm: string, kind: DirectoryFieldKind, opts?: Classif
   if (norm === 'hp') {
     return lang === 'ja' || tld === 'JP';
   }
+  if (norm === 'cim' || norm === 'ut') {
+    return lang === 'hu' || tld === 'HU';
+  }
   if (norm === 'web') {
     return true;
   }
@@ -706,7 +729,25 @@ export function isMultilingualWebsiteLabel(raw: string, tableHeader = false): bo
   const norm = normalizeDirectoryLabel(raw);
   if (!norm) return false;
   if (classifyDirectoryLabel(raw, { tableHeader }) === 'website') return true;
-  return /^(?:zur\s+(?:\d+\.?\s+)?web(?:site|seite)|visitar\s+(?:o|el)\s+sit(?:e|io(?:\s+web)?)|bezoek\s+(?:de\s+)?website|voir\s+le\s+site(?:\s+(?:web|internet))?)$/u.test(norm);
+  if (tableHeader) {
+    const parts = raw
+      .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
+      .split(/[\n/,&|]+/u)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2 && parts.length <= 3 && parts.some((p) => classifyDirectoryLabel(p, { tableHeader: true }) === 'website')) {
+      return true;
+    }
+    const spaceParts = norm.split(/\s+/u).filter(Boolean);
+    if (
+      spaceParts.length === 2 &&
+      spaceParts.some((p) => classifyDirectoryLabel(p, { tableHeader: true }) === 'website') &&
+      spaceParts.every((p) => Boolean(classifyDirectoryLabel(p, { tableHeader: true })))
+    ) {
+      return true;
+    }
+  }
+  return /^(?:(?:gehe\s+)?zur\s+(?:\d+\.?\s+)?(?:web(?:site|seite)|homepage)|(?:go\s+to|visit|view|open)\s+(?:our\s+|the\s+)?(?:web\s*site|homepage|site)|(?:ver|visitar|acessar|abrir|ir\s+a(?:o|\s+la)?)\s+(?:o\s+|el\s+)?(?:sit(?:e|io(?:\s+web)?)|web|p[áa]gina(?:\s+web)?)|(?:voir|visiter|aller\s+sur|acc[ée]der\s+au)\s+(?:le\s+)?site(?:\s+(?:web|internet))?|(?:vai\s+al|visita\s+(?:il\s+)?|vedi\s+(?:il\s+)?)sito(?:\s+web)?|(?:bezoek|ga\s+naar)\s+(?:de\s+)?website|(?:g[åa]\s+till?|bes[øö]g|bes[øö]k|se)\s+(?:webb?plats(?:en)?|hemsida(?:n)?|hjemmeside(?:n)?|nettside(?:n)?)|(?:zobacz|odwied[źz]|przejd[źz]\s+do)\s+(?:stron[ęe](?:\s+(?:www|internetow[ąa]))?|witryn[ęe])|(?:siirry|katso)\s+(?:verkkosivu(?:ille|t)?|kotisivu(?:ille|t)?)|(?:p[řr]ej[íi]t\s+na|nav[šs]t[íi]vit)\s+(?:web(?:ov[ée]\s+str[áa]nky)?)|(?:ugr[áa]s\s+a\s+)?(?:weboldal(?:ra)?|honlap(?:ra)?))$/u.test(norm);
 }
 
 export function isMultilingualCompanyHeader(raw: string): boolean {
@@ -808,15 +849,35 @@ export function splitInlineMultilingualFields(
     if (rawVal.startsWith('\n')) {
       rawVal = rawVal.replace(/^\n+/u, '');
     }
-    const nlIdx = rawVal.indexOf('\n');
-    if (nlIdx >= 0) {
-      rawVal = rawVal.slice(0, nlIdx);
+    if (cur.kind === 'address') {
+      // Preserve multi-line address values (e.g. "Address:\nP.O. Box 699\nKingston, NH 03848") up to the next field label.
+      const addrLines: string[] = [];
+      for (const lineRaw of rawVal.split('\n')) {
+        const line = lineRaw
+          .replace(/^[\s\-–—]+/u, '')
+          .replace(/[\s;|•·]+$/u, '')
+          .replace(/[ \t]+/gu, ' ')
+          .trim();
+        if (!line) {
+          if (addrLines.length > 0) break;
+          continue;
+        }
+        if (addrLines.length > 0 && (line.length > 100 || /@|https?:\/\/|www\./iu.test(line))) break;
+        addrLines.push(line);
+        if (addrLines.length >= 4) break;
+      }
+      rawVal = addrLines.join('\n');
+    } else {
+      const nlIdx = rawVal.indexOf('\n');
+      if (nlIdx >= 0) {
+        rawVal = rawVal.slice(0, nlIdx);
+      }
+      rawVal = rawVal
+        .replace(/^[\s\-–—]+/u, '')
+        .replace(/[\s;|•·]+$/u, '')
+        .replace(/\s+/gu, ' ')
+        .trim();
     }
-    rawVal = rawVal
-      .replace(/^[\s\-–—]+/u, '')
-      .replace(/[\s;|•·]+$/u, '')
-      .replace(/\s+/gu, ' ')
-      .trim();
     if (!rawVal) continue;
     // Re-evaluate context-sensitive labels (e.g. CP, CEP, Ünvan, Stato, Estado) using the extracted value shape.
     let finalKind: DirectoryFieldKind | undefined = cur.kind;
@@ -835,4 +896,92 @@ export function splitInlineMultilingualFields(
     fields.push({ kind: finalKind, label: cur.label, value: rawVal });
   }
   return fields;
+}
+
+/** Check whether a table cell's text represents a known directory column header (including combined headers like "e-mail / web" or "PLZ / Ort"). */
+export function isKnownDirectoryColumnHeader(raw: string): boolean {
+  const cleaned = raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '').replace(/\s+/gu, ' ').trim();
+  if (!cleaned || cleaned.length > 48) return false;
+  if (isMultilingualCompanyHeader(cleaned) || classifyDirectoryLabel(cleaned, { tableHeader: true, allowNordicBy: true, allowRomanceCp: true })) {
+    return true;
+  }
+  const parts = raw
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
+    .split(/[\n/,&|]+/u)
+    .map((p) => p.replace(/\s+/gu, ' ').trim())
+    .filter(Boolean);
+  if (parts.length >= 2 && parts.length <= 3) {
+    return parts.every((p) =>
+      Boolean(
+        isMultilingualCompanyHeader(p) ||
+          classifyDirectoryLabel(p, { tableHeader: true, allowNordicBy: true, allowRomanceCp: true }),
+      ),
+    );
+  }
+  return false;
+}
+
+function cellHeaderText(cell: Element): string {
+  if (!cell.firstElementChild) return (cell.textContent ?? '').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '').trim();
+  const parts: string[] = [];
+  const walk = (n: Node) => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) parts.push(c.nodeValue ?? '');
+      else if (c.nodeType === 1) {
+        const el = c as Element;
+        if (el.localName === 'br' || el.localName === 'p' || el.localName === 'div') parts.push('\n');
+        walk(el);
+        if (el.localName === 'p' || el.localName === 'div') parts.push('\n');
+      }
+    }
+  };
+  walk(cell);
+  return parts.join('').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '').trim();
+}
+
+/** Detect whether a `<tr>` is a header row, including legacy HTML tables whose first row uses `<td>` cells for column headers. */
+export function isDirectoryTableHeaderRow(tr: Element): boolean {
+  if (tr.localName !== 'tr') return false;
+  const cells = [...tr.children].filter((c) => c.localName === 'td' || c.localName === 'th');
+  if (cells.length === 0) return false;
+  if (!cells.some((c) => c.localName === 'td') && cells.some((c) => c.localName === 'th')) return true;
+  // Must be the first row of its thead/tbody/table and the table must have >= 2 subsequent data rows
+  const parent = tr.parentElement;
+  if (!parent) return false;
+  const table = tr.closest('table');
+  if (!table) return false;
+  if (parent.localName === 'tbody' && table.querySelector('thead tr')) return false;
+  const siblingRows = [...parent.children].filter((c) => c.localName === 'tr');
+  if (siblingRows[0] !== tr) return false;
+  const totalTableRows = parent.localName === 'thead' ? table.querySelectorAll('tr').length : siblingRows.length;
+  if (totalTableRows < 3) return false;
+  if (cells.length < 2) return false;
+  let nonEmpty = 0;
+  let matched = 0;
+  for (const cell of cells) {
+    if (cell.querySelector('a[href]')) return false;
+    const txt = cellHeaderText(cell);
+    if (!txt) continue;
+    nonEmpty += 1;
+    if (txt.length > 48 || /@|\d{4,}/u.test(txt)) return false;
+    if (isKnownDirectoryColumnHeader(txt)) matched += 1;
+  }
+  return nonEmpty >= 2 && matched >= 2 && matched >= Math.ceil(nonEmpty * 0.5);
+}
+
+/** Return the header cells (`<th>` or `<td>`-header first row) of a directory table, or empty if none / colspan. */
+export function getDirectoryTableHeaderCells(table: Element): Element[] {
+  const thead = table.querySelector('thead');
+  const thEls = thead
+    ? [...thead.querySelectorAll('tr:first-child > th, tr:first-child > td')].filter((h) => h.localName === 'th')
+    : [...table.querySelectorAll('tr:first-child > th')];
+  if (thEls.length > 0) {
+    return thEls.some((h) => Number(h.getAttribute('colspan') || 1) > 1) ? [] : thEls;
+  }
+  const firstRow = table.querySelector('tr');
+  if (firstRow && isDirectoryTableHeaderRow(firstRow)) {
+    const cells = [...firstRow.children].filter((c) => c.localName === 'td' || c.localName === 'th');
+    return cells.some((h) => Number(h.getAttribute('colspan') || 1) > 1) ? [] : cells;
+  }
+  return [];
 }
