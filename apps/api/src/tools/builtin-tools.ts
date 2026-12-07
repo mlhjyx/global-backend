@@ -355,7 +355,9 @@ export const socialFetchTool: Tool<
         },
       );
       const text = durablePageText(response.body.toString("utf8"), maxChars);
-      return { data: { url: input.url, status: response.status, text }, costCents: 0 };
+      // S6：回传重定向后的 finalUrl（截断至 3000 字符满足 social-fetch/v1 投影），便于适配器识别 /authwall /checkpoint /login 重定向。
+      const finalUrl = (response.finalUrl || input.url).slice(0, 3000);
+      return { data: { url: finalUrl, status: response.status, text }, costCents: 0 };
     } catch (error) {
       if (error instanceof EgressBlockedError) {
         return { data: { url: input.url, status: 0, text: "" }, costCents: 0 };

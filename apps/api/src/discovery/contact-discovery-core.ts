@@ -206,21 +206,48 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   company: Pick<CanonicalCompany, 'id' | 'dedupeKey' | 'name' | 'domain' | 'country' | 'attributes'>;
   adapterKey: string;
   contacts: ProviderContactRecord[];
+  additionalContactBatches?: ProviderContactRecord[][];
   companyChannels?: CompanyChannelInput[];
   suppressedEmails: Set<string>;
   lawfulBasis: LawfulBasis;
 }) {
-  const res = await persistDiscoveredContacts(tx, {
-    workspaceId: input.workspaceId,
-    company: {
-      id: input.company.id,
-      dedupeKey: input.company.dedupeKey,
-    },
-    adapterKey: input.adapterKey,
-    contacts: enrichDeterministicContactRoles(input.contacts),
-    suppressedEmails: input.suppressedEmails,
-    lawfulBasis: input.lawfulBasis,
-  });
+  const batches: ProviderContactRecord[][] = [
+    input.contacts,
+    ...(input.additionalContactBatches ?? []).filter((b) => b.length > 0),
+  ];
+  let created = 0;
+  let merged = 0;
+  let skippedSuppressed = 0;
+  let skippedInvalid = 0;
+  let suppressed = false;
+  for (const batch of batches) {
+    const batchRes = await persistDiscoveredContacts(tx, {
+      workspaceId: input.workspaceId,
+      company: {
+        id: input.company.id,
+        dedupeKey: input.company.dedupeKey,
+      },
+      adapterKey: input.adapterKey,
+      contacts: enrichDeterministicContactRoles(batch),
+      suppressedEmails: input.suppressedEmails,
+      lawfulBasis: input.lawfulBasis,
+    });
+    created += batchRes.created;
+    merged += batchRes.merged;
+    skippedSuppressed += batchRes.skippedSuppressed;
+    skippedInvalid += batchRes.skippedInvalid;
+    if (batchRes.suppressed === true) {
+      suppressed = true;
+      break;
+    }
+  }
+  const res = {
+    created,
+    merged,
+    skippedSuppressed,
+    skippedInvalid,
+    ...(suppressed ? { suppressed: true as const } : {}),
+  };
   // A1：公司级渠道在**同一事务**内落库；仅按公司/域名级 suppression 过滤（单邮箱禁联只拦发信，不拦收录）。
   // persist 已判定公司被抑制（SUPPRESSED / companyMatchesSuppression）时整批放弃——
   // 联系人被拒而渠道照写的空窗不存在。
@@ -233,7 +260,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       'domain',
       suppressions.map((s) => s.value),
     );
-    // 防御性上限：适配器不得在单事务里无界写入（装配器自身 cap=8）。
+    // 防御性上限：适配器不得在单事务里无界写入（装配器自身默认 cap=32）。
     const boundedChannels = input.companyChannels.slice(0, 32);
     if (input.companyChannels.length > boundedChannels.length) {
       console.warn(
@@ -467,6 +494,27 @@ async function discoverCompanyContacts(
           targetRoles: extractTargetRolesFromIcp(activeIcp),
         };
       }
+      if (typeof (tx as { companyContactChannel?: { findMany?: unknown } }).companyContactChannel?.findMany === 'function') {
+        const phoneChannels = await (tx as unknown as {
+          companyContactChannel: {
+            findMany: (q: {
+              where: { workspaceId: string; companyId: string; channel: string };
+              select: { value: true };
+            }) => Promise<Array<{ value: string }>>;
+          };
+        }).companyContactChannel
+          .findMany({
+            where: { workspaceId: input.workspaceId, companyId: input.companyId, channel: 'phone' },
+            select: { value: true },
+          })
+          .catch(() => []);
+        if (phoneChannels.length > 0) {
+          sellerCtx = {
+            ...sellerCtx,
+            companyPhones: phoneChannels.map((row) => row.value),
+          };
+        }
+      }
       let imageOcrVerifyDeps: {
         suppressedDomains: Set<string>;
         smtpVerifier?: EmailVerificationAdapter;
@@ -602,9 +650,20 @@ async function discoverCompanyContacts(
           () => clock ? clock.run(discover) : discover(),
         );
         assertContactDiscoveryResultBound(result.contacts.length);
-        resultCount = result.contacts.length;
+        const extraBatches = (result.additionalContactBatches ?? []).slice(0, 7);
+        for (const batch of extraBatches) {
+          assertContactDiscoveryResultBound(batch.length);
+        }
+        const totalContacts =
+          result.contacts.length + extraBatches.reduce((sum, batch) => sum + batch.length, 0);
+        resultCount = totalContacts;
         hasResults = Boolean(resultCount || result.companyChannels?.length || result.directoryEvidence?.length);
-        return { ...result, key: adapter.key, durableReceipts };
+        return {
+          ...result,
+          ...(extraBatches.length ? { additionalContactBatches: extraBatches } : {}),
+          key: adapter.key,
+          durableReceipts,
+        };
       } catch (error) {
         outcome = 'failed';
         if (error instanceof BudgetOperationReplayError && error.origin === 'remnant') {
@@ -666,6 +725,32 @@ async function discoverCompanyContacts(
       }
     }
 
+    // S7：汇总已知公司总机/渠道电话（库内已有 + 本轮 public_web 刚抽到），剥除社媒联系人里与公司总机相同的号码。
+    const companyPhoneKeys = new Set<string>(
+      [
+        ...(loaded.sellerCtx.companyPhones ?? []),
+        ...perAdapter.flatMap((entry) =>
+          (entry.companyChannels ?? [])
+            .filter((ch) => ch.channel === 'phone')
+            .map((ch) => ch.value),
+        ),
+      ]
+        .map((phone) => phone.replace(/\D+/gu, ''))
+        .filter((digits) => digits.length >= 7),
+    );
+    if (companyPhoneKeys.size > 0) {
+      for (const entry of perAdapter) {
+        if (entry.key !== 'social_presence') continue;
+        entry.contacts = entry.contacts.map((contact) => {
+          if (!contact.phone) return contact;
+          const digits = contact.phone.replace(/\D+/gu, '');
+          if (!companyPhoneKeys.has(digits)) return contact;
+          const { phone: _dropped, ...rest } = contact;
+          return rest;
+        });
+      }
+    }
+
     const domain = loaded.company.domain;
     const directoryPages = perAdapter.flatMap(entry => entry.directoryEvidence ?? []);
     const websiteSamples: { fullName: string; email: string }[] = [];
@@ -673,7 +758,10 @@ async function discoverCompanyContacts(
     if (domain) {
       const published = perAdapter
         .filter(({ key }) => key === 'decision_maker' || key === 'public_web')
-        .flatMap(({ contacts }) => contacts)
+        .flatMap(({ contacts, additionalContactBatches }) => [
+          ...contacts,
+          ...(additionalContactBatches ?? []).flat(),
+        ])
         .filter((contact) => contact.email && contact.sourcePage &&
           isCompanyWebsitePageUrl(contact.emailSourcePage ?? contact.sourcePage, domain));
       const domains = [...new Set(published.flatMap(({ email }) => {
@@ -687,8 +775,10 @@ async function discoverCompanyContacts(
         directoryDomainHasMx = mx.includes(domain);
         adapterDiagnostics.websiteMxDomains = mx.filter(Boolean).length;
         const samples = new Map<string, { fullName: string; email: string }>();
-        const namesWithEmail = new Set(perAdapter.flatMap(({ contacts }) =>
-          contacts.filter(({ email }) => email).map(({ fullName }) => foldRoleText(fullName)),
+        const namesWithEmail = new Set(perAdapter.flatMap(({ contacts, additionalContactBatches }) =>
+          [...contacts, ...(additionalContactBatches ?? []).flat()]
+            .filter(({ email }) => email)
+            .map(({ fullName }) => foldRoleText(fullName)),
         ));
         for (const entry of perAdapter.filter(({ key }) => key === 'decision_maker')) {
           for (const contact of entry.contacts) {
@@ -739,6 +829,7 @@ async function discoverCompanyContacts(
           company: loaded.company,
           adapterKey: pa.key,
           contacts: pa.contacts,
+          additionalContactBatches: pa.additionalContactBatches,
           companyChannels: pa.companyChannels,
           suppressedEmails: loaded.suppressedEmails,
           lawfulBasis: input.lawfulBasis,
@@ -750,7 +841,7 @@ async function discoverCompanyContacts(
             data: {
               workspaceId: input.workspaceId,
               resourceType: 'provider_call',
-              quantity: pa.contacts.length,
+              quantity: pa.contacts.length + (pa.additionalContactBatches?.reduce((s, b) => s + b.length, 0) ?? 0),
               costUsd: pa.costCents / 100,
               refType: 'canonical_company',
               refId: loaded.company.id,

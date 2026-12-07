@@ -34,7 +34,7 @@ export function planContactCompletion(args: {
   homeMarkdown: string;
   /** 已抓取的 Impressum/联系页（robots 已检）。 */
   pages: ImpressumPage[];
-  /** 渠道上限（默认沿用 collectCompanyChannels 的 8）。 */
+  /** 渠道上限（默认沿用 collectCompanyChannels 的 32）。 */
   cap?: number;
 }): ContactCompletionPlan {
   const links = findContactPaths(args.homeMarkdown, args.domain);

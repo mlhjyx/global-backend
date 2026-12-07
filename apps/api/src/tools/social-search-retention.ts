@@ -6,30 +6,46 @@ export const SOCIAL_CONTEXT_MAX_CHARS = 240;
 export const SOCIAL_MAX_HIGHLIGHTS = 3;
 const MAX_RAW_CONTEXT_CHARS = 4096;
 
-const CONTACT_EMAIL =
+const ATTRIBUTION_CONTACT_EMAIL =
   /[\p{L}\p{N}._%+'-]{1,64} *(?:@|%40|\[at\]|\(at\)|\{at\}) *[\p{L}\p{N}-]{1,63}(?: *(?:\.|%2e|\[dot\]|\(dot\)|\{dot\}) *[\p{L}\p{N}-]{1,63}){1,8}/giu;
-const OBFUSCATED_CONTACT_EMAIL =
+const ATTRIBUTION_OBFUSCATED_EMAIL =
   /[\p{L}\p{N}._%+'-]{1,64} +(?:at|ät) +[\p{L}\p{N}-]{1,63}(?: +(?:dot|punkt) +[\p{L}\p{N}-]{1,63}){1,8}/giu;
-const CONTACT_PHONE =
+const ATTRIBUTION_CONTACT_PHONE =
   /(?<![\p{L}\p{N}])(?:\+ *|\()?\p{Nd}[\p{Nd} ()./‐‑‒–—-]{5,35}\p{Nd}(?: *(?:ext(?:ension)?\.?|x|#) *\p{Nd}{1,6})?(?!\p{Nd})/giu;
-const EMPLOYMENT_YEAR_RANGE = /^\(?(?:19|20)\d{2} *[-–—] *(?:19|20)\d{2}$/u;
+const ATTRIBUTION_YEAR_RANGE = /^\(?(?:19|20)\d{2} *[-–—] *(?:19|20)\d{2}$/u;
 
+/**
+ * B2（PR-3）：仅用于社媒归因评分（`scoreSocialAttribution`）前置脱敏，
+ * 还原归因模型原先校准时的「无邮箱/无电话」输入分布，避免摘要里的公司域邮箱把别家公司的同名人误翻成 ACCEPTED。
+ * 归因通过后再从 `redactSocialSearchText` 保留下来的明文摘要里提取联系方式。
+ */
+export function stripSocialContactChannels(raw: string): string {
+  return raw
+    .replace(ATTRIBUTION_CONTACT_EMAIL, '[redacted]')
+    .replace(ATTRIBUTION_OBFUSCATED_EMAIL, '[redacted]')
+    .replace(ATTRIBUTION_CONTACT_PHONE, (value) =>
+      ATTRIBUTION_YEAR_RANGE.test(value) || (value.match(/\p{Nd}/gu)?.length ?? 0) < 7
+        ? value
+        : '[redacted]',
+    );
+}
+
+/**
+ * 清洗社媒搜索结果标题/摘要/高亮（PR-3）：
+ * 保留公开的邮箱与电话供下游 `social_presence` 解析，不再把它们抹成 `[redacted]`；
+ * 仍做 HTML 剥离、NFKC/NFC 归一、不可见控制符清理与外链截断（历史回执里的 `[redacted]`
+ * 仍满足幂等重放检验）。日志与通用证据脱敏仍由 `pii-scrub.ts` / `evidence-ref.ts` 独立负责。
+ */
 function cleanSearchText(raw: string): string {
   return stripHtml(raw.replace(/&commat;/giu, '@'))
     .normalize('NFKC')
     .replace(/\p{Cf}/gu, '')
     .replace(/\s+/gu, ' ')
     .replace(/https?:\/\/[^\s<>"']+/giu, '[redacted]')
-    .replace(CONTACT_EMAIL, '[redacted]')
-    .replace(OBFUSCATED_CONTACT_EMAIL, '[redacted]')
-    .replace(CONTACT_PHONE, (value) =>
-      EMPLOYMENT_YEAR_RANGE.test(value) || (value.match(/\p{Nd}/gu)?.length ?? 0) < 7
-        ? value
-        : '[redacted]')
     .trim();
 }
 
-/** Keep professional context while removing contact channels before storage or attribution. */
+/** Normalize social search context while preserving public contact channels for downstream parsing. */
 export function redactSocialSearchText(raw: unknown, maxChars = SOCIAL_CONTEXT_MAX_CHARS): string | undefined {
   if (typeof raw !== 'string' || raw.length > MAX_RAW_CONTEXT_CHARS) return undefined;
   const bounded = durableTitle(cleanSearchText(raw), maxChars)?.trim();
