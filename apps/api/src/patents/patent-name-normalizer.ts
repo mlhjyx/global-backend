@@ -630,14 +630,18 @@ export function computePersonWordSetKey(
   return uniqueSorted.join(' ');
 }
 
+export interface AssigneeWordSetProbe {
+  readonly candExp: string | null;
+  readonly candAsc: string | null;
+}
+
 /**
- * 必修 4 第 5 点：2～3 个纯字母词、无法定后缀、无组织/高校词根的名称，若词集合与本件或同族任一发明人词集合一致（忽略顺序），判为自然人。
+ * 预计算申请人侧的无序词集合探针（纯函数，仅依赖 rawAssigneeName）：
+ * 若名称含法定后缀、组织/高校词根、非 2～3 个纯字母词或含数字/&，直接返回 null（不可能命中任何发明人词集合）。
  */
-export function matchesAnyInventorWordSet(
+export function prepareAssigneeWordSetProbe(
   rawAssigneeName: string,
-  inventorNames?: ReadonlyArray<string>,
-): boolean {
-  if (!inventorNames || inventorNames.length === 0) return false;
+): AssigneeWordSetProbe | null {
   const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(rawAssigneeName));
   const { hasLegalForm } = stripLegalForms(expandedCleaned);
   if (
@@ -646,7 +650,7 @@ export function matchesAnyInventorWordSet(
     STRONG_PUBLIC_INSTITUTE_RE.test(expandedCleaned) ||
     UNIVERSITY_INSTITUTE_RE.test(expandedCleaned)
   ) {
-    return false;
+    return null;
   }
   const assigneeWords = expandedCleaned.split(' ').filter(Boolean);
   if (
@@ -654,20 +658,40 @@ export function matchesAnyInventorWordSet(
     assigneeWords.length > 3 ||
     !assigneeWords.every((w) => /^\p{L}+$/u.test(w))
   ) {
-    return false;
+    return null;
   }
   const candExp = computePersonWordSetKey(rawAssigneeName, 'expanded');
   const candAsc = computePersonWordSetKey(rawAssigneeName, 'ascii');
-  if (!candExp && !candAsc) return false;
+  if (!candExp && !candAsc) return null;
+  return { candExp, candAsc };
+}
 
+export function matchesPreparedAssigneeWordSet(
+  probe: AssigneeWordSetProbe,
+  inventorNames?: ReadonlyArray<string>,
+): boolean {
+  if (!inventorNames || inventorNames.length === 0) return false;
   for (const inv of inventorNames) {
     if (!inv?.trim()) continue;
     const invExp = computePersonWordSetKey(inv, 'expanded');
-    if (candExp && invExp && candExp === invExp) return true;
+    if (probe.candExp && invExp && probe.candExp === invExp) return true;
     const invAsc = computePersonWordSetKey(inv, 'ascii');
-    if (candAsc && invAsc && candAsc === invAsc) return true;
+    if (probe.candAsc && invAsc && probe.candAsc === invAsc) return true;
   }
   return false;
+}
+
+/**
+ * 必修 4 第 5 点：2～3 个纯字母词、无法定后缀、无组织/高校词根的名称，若词集合与本件或同族任一发明人词集合一致（忽略顺序），判为自然人。
+ */
+export function matchesAnyInventorWordSet(
+  rawAssigneeName: string,
+  inventorNames?: ReadonlyArray<string>,
+): boolean {
+  if (!inventorNames || inventorNames.length === 0) return false;
+  const probe = prepareAssigneeWordSetProbe(rawAssigneeName);
+  if (!probe) return false;
+  return matchesPreparedAssigneeWordSet(probe, inventorNames);
 }
 
 function isCommaInvertedPersonName(rawName: string, hasLegalForm: boolean): boolean {
