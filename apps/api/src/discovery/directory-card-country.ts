@@ -5,17 +5,53 @@ import { findAssociationDirectoryByDomain } from './association-directory-catalo
 const CA_PROVINCE = /^(?:Alberta|British Columbia|Manitoba|New Brunswick|Newfoundland(?: and Labrador)?|Northwest Territories|Nova Scotia|Nunavut|Ontario|Prince Edward Island|Qu[eé]bec|Saskatchewan|Yukon)$/iu;
 
 export function directoryCardCountry(node: Element, source: string, owned: (n: Element) => boolean, addressBlock?: Element) {
-  const field = node.getAttribute('data-country') ?? node.getAttribute('data-country-name') ??
-    [...node.querySelectorAll('.member-country,[itemprop="addressCountry"]')].find(owned)?.textContent;
-  const explicit = normalizeCountryValue(field);
+  let countryFieldText = node.getAttribute('data-country') ?? node.getAttribute('data-country-name') ?? undefined;
+  const addresses: Element[] = addressBlock ? [addressBlock] : [];
+  const labelCandidates: Element[] = [];
+
+  // Single direct DOM walk replaces 3 css-select querySelectorAll calls per card (hot path on 1,500+ card pages).
+  const walk = (cur: Element) => {
+    for (let el = cur.firstElementChild; el; el = el.nextElementSibling) {
+      const tag = el.localName;
+      const cls = el.getAttribute('class') ?? '';
+      const itemProp = el.getAttribute('itemprop');
+      if (
+        countryFieldText === undefined &&
+        (itemProp === 'addressCountry' || (cls.includes('member-country') && el.classList.contains('member-country'))) &&
+        owned(el)
+      ) {
+        countryFieldText = el.textContent ?? undefined;
+      }
+      if (!addressBlock) {
+        const isAddr =
+          tag === 'address' ||
+          itemProp === 'address' ||
+          itemProp === 'postalCode' ||
+          (cls !== '' && (
+            (cls.includes('address') && (el.classList.contains('address') || el.classList.contains('member-address'))) ||
+            cls.includes('map-marker') ||
+            cls.includes('map-pin') ||
+            cls.includes('location-dot')
+          ));
+        if (isAddr && owned(el)) {
+          const isIcon = tag === 'i' || tag === 'svg' || (tag === 'span' && cls.includes('icon'));
+          addresses.push(isIcon ? (el.parentElement ?? el) : el);
+        }
+        if (tag === 'strong' || tag === 'b' || tag === 'label' || tag === 'dt') {
+          labelCandidates.push(el);
+        }
+      }
+      walk(el);
+    }
+  };
+  walk(node);
+
+  const explicit = normalizeCountryValue(countryFieldText);
   if (explicit) return { country: explicit, basis: 'country_field' };
-  const addresses = addressBlock ? [addressBlock] : [...node.querySelectorAll(
-    'address,[itemprop="address"],.address,.member-address,[itemprop="postalCode"],[class*="map-marker"],[class*="map-pin"],[class*="location-dot"]',
-  )].filter(owned).map(el => el.matches('i,svg,span[class*="icon"]') ? el.parentElement ?? el : el);
   if (!addressBlock) {
-    for (const label of node.querySelectorAll('strong,b,label,dt')) {
+    for (const label of labelCandidates) {
       if (!owned(label) || !/^(?:(?:company|registered|business)\s+)?address\s*:?$/iu.test(label.textContent?.trim() ?? '')) continue;
-      const field = label.matches('dt') ? label.nextElementSibling : label.parentElement;
+      const field = label.localName === 'dt' ? label.nextElementSibling : label.parentElement;
       if (field && field !== node && owned(field)) addresses.push(field);
     }
   }

@@ -36,6 +36,7 @@ export const DIRECTORY_WEBSITE_NOISE_DOMAINS: readonly string[] = Object.freeze(
   'squarespace.com', 'squarespace-cdn.com', 'sharepoint.com', 'paypal.com',
   'wa.me', 't.me', 'zoom.us', 'mailchimp.com', 'typeform.com',
 ]);
+const DIRECTORY_WEBSITE_NOISE_DOMAIN_SET: ReadonlySet<string> = new Set(DIRECTORY_WEBSITE_NOISE_DOMAINS);
 
 /** 常见外链追踪参数前缀/键名（解析 URL 时剥离）。 */
 const TRACKING_QUERY_RE =
@@ -89,19 +90,38 @@ const MAX_CLEAN_NAME_BYTES = 160;
 const MAX_CLEAN_NAME_WORDS = 16;
 
 function isNoiseHost(host: string): boolean {
-  return DIRECTORY_WEBSITE_NOISE_DOMAINS.some(
-    (noise) => host === noise || host.endsWith(`.${noise}`),
-  );
+  let cur = host;
+  while (cur) {
+    if (DIRECTORY_WEBSITE_NOISE_DOMAIN_SET.has(cur)) return true;
+    const dot = cur.indexOf('.');
+    if (dot < 0) break;
+    cur = cur.slice(dot + 1);
+  }
+  return false;
+}
+
+const SOURCE_OWN_DOMAINS_CACHE = new Map<string, readonly string[]>();
+
+function ownDomainsForSource(sourceDirectoryDomain: string): readonly string[] {
+  const cached = SOURCE_OWN_DOMAINS_CACHE.get(sourceDirectoryDomain);
+  if (cached) return cached;
+  const source = normalizeDomain(sourceDirectoryDomain);
+  if (!source) return [];
+  const entry = findAssociationDirectoryByDomain(source);
+  const list = entry ? [entry.domain, ...(entry.selfRelatedDomains ?? [])] : [source];
+  if (SOURCE_OWN_DOMAINS_CACHE.size >= 512) SOURCE_OWN_DOMAINS_CACHE.clear();
+  SOURCE_OWN_DOMAINS_CACHE.set(sourceDirectoryDomain, list);
+  return list;
 }
 
 function isSourceHost(host: string, sourceDirectoryDomain?: string): boolean {
-  const source = normalizeDomain(sourceDirectoryDomain);
-  if (!source) return false;
-  if (host === source || host.endsWith(`.${source}`)) return true;
-  const entry = findAssociationDirectoryByDomain(source);
-  if (!entry) return false;
-  const ownDomains = [entry.domain, ...(entry.selfRelatedDomains ?? [])];
-  return ownDomains.some((d) => host === d || host.endsWith(`.${d}`));
+  if (!sourceDirectoryDomain) return false;
+  const ownDomains = ownDomainsForSource(sourceDirectoryDomain);
+  for (let i = 0; i < ownDomains.length; i += 1) {
+    const d = ownDomains[i]!;
+    if (host === d || host.endsWith(`.${d}`)) return true;
+  }
+  return false;
 }
 
 /**
