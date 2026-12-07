@@ -1,5 +1,10 @@
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import { cachedRobotsRule } from '../adapters/robots';
+import {
+  matchedRobotsExceptionDomain,
+  registeredDomainForHost,
+  robotsExceptionDomainDelayMs,
+} from '../adapters/robots-allowlist';
 import { setTimeout as sleepUntil } from 'node:timers/promises';
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
 import { PublicHttpScope } from '../adapters/public-http-pool';
@@ -499,16 +504,26 @@ export class ToolBroker implements ExecutionBroker {
     const contactHttp = toolId === 'http.get' && ctx.taskContractId === 'contact.find_decision_makers';
     const directoryPage = toolId === 'crawl4ai.fetch' && ctx.taskContractId === 'discovery.extract_list'
       ? ctx.directoryPage : undefined;
-    const domainDelayMs = directoryPage
+    const exceptionDelayMs = domain && matchedRobotsExceptionDomain(domain)
+      ? robotsExceptionDomainDelayMs() : 0;
+    const baseDomainDelayMs = directoryPage
       ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, directoryPage.delayMs)
       : contactHttp
       ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, this.registry.get('crawl4ai.fetch')?.rateLimit.perDomainCrawlDelayMs ?? 0)
       : tool.rateLimit.perDomainCrawlDelayMs;
+    const domainDelayMs = exceptionDelayMs
+      ? Math.max(baseDomainDelayMs ?? 0, exceptionDelayMs)
+      : baseDomainDelayMs;
     const waitDomain = async (target = domain, delay = domainDelayMs): Promise<void> => {
-      if (target && delay) await observeAcquisitionCall(
+      const exceptionTarget = target ? matchedRobotsExceptionDomain(target) : null;
+      const effectiveDelay = exceptionTarget
+        ? Math.max(delay ?? 0, robotsExceptionDomainDelayMs())
+        : delay;
+      const rateLimitHost = exceptionTarget ? (registeredDomainForHost(target) ?? target) : target;
+      if (rateLimitHost && effectiveDelay) await observeAcquisitionCall(
         'queue', `${toolId}:domain`,
-        () => waitForContactSourceSlot(() => this.limiter.respectDomainDelay(target, delay, now(), ctx.signal)),
-        { signal: ctx.signal, domain: observationDomain(target) },
+        () => waitForContactSourceSlot(() => this.limiter.respectDomainDelay(rateLimitHost, effectiveDelay, now(), ctx.signal)),
+        { signal: ctx.signal, domain: observationDomain(rateLimitHost) },
       );
     };
     let cached: ToolResult<O> | undefined;
@@ -552,7 +567,12 @@ export class ToolBroker implements ExecutionBroker {
             if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
             prepaid.denied = error;
           }
-        } else if (!directoryPage) await waitDomain();
+        } else if (!directoryPage) {
+          await waitDomain();
+          if (url && governedPage && exceptionDelayMs > 0) {
+            prepaid = { url: url.href, at: 0 };
+          }
+        }
         if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
         release = await acquireSlot();
         if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');

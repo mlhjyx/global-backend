@@ -6,7 +6,7 @@ type CooldownOutcome =
   | { decision: 'denied'; reason: 'retry_after_limit' }
   | { decision: 'deferred'; reason: DeferredReason };
 type RuleDecision =
-  | { decision: 'allowed'; reason: 'rules' | 'no_rules' }
+  | { decision: 'allowed'; reason: 'rules' | 'no_rules' | 'allowlist_exception' }
   | { decision: 'denied'; reason: 'disallow' | 'access_denied' }
   | (CooldownOutcome & { retryAt: number });
 

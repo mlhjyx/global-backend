@@ -1,5 +1,6 @@
 import { PLATFORM_ROBOTS_RESPONSE_MAX_BYTES } from '../platform-authority/platform-execution-contract';
 import { requestPublicHttp } from './guarded-http';
+import { matchedRobotsExceptionDomain, recordRobotsExceptionSkip } from './robots-allowlist';
 import { resolvePublicHttpUrl } from './url-guard';
 
 export const DISCOVERY_V3_ROBOTS_TIMEOUT_MS = 10_000;
@@ -22,6 +23,13 @@ export function isAllowedByDiscoveryV3Robots(targetUrl: string, check: CheckDisc
   const { robotsUrl, path } = discoveryV3RobotsTarget(targetUrl);
   return check(targetUrl, async () => {
     const target = await resolvePublicHttpUrl(targetUrl);
+    const exceptionDomain = matchedRobotsExceptionDomain(target.url.hostname);
+    if (exceptionDomain) {
+      return async () => {
+        recordRobotsExceptionSkip(exceptionDomain);
+        return true;
+      };
+    }
     return async (signal) => {
       const response = await requestPublicHttp(robotsUrl, {
         timeoutMs: DISCOVERY_V3_ROBOTS_TIMEOUT_MS,

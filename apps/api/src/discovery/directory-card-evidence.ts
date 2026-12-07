@@ -26,6 +26,11 @@ import {
   extractDirectoryCardContacts, extractSecretariatContactExclusions, looksLikePersonCardName,
   type DirectoryCardChannel, type DirectoryCardContact,
 } from './directory-card-contacts';
+import {
+  b2bDirectoryCompaniesToListingEvidence,
+  parseB2bDirectoryDocument,
+  type B2bDirectoryCompany,
+} from './b2b-directory-parser';
 
 export const DIRECTORY_LISTING_SCHEMA = 'directory-listing/v1';
 export const DIRECTORY_LISTING_MODEL_VERIFIED_PARSER_VERSION = 'directory-listing-model-verified/v1';
@@ -63,6 +68,8 @@ export interface DirectoryCardEvidence {
     | 'detail.channel_cap_exceeded'
     | 'detail.budget_exceeded'
     | 'detail.extraction_error';
+  /** In-memory structured B2B profile (VAT, employee band, founding year, full products, trade roles); never persisted directly before F1. */
+  structuredProfile?: B2bDirectoryCompany;
 }
 
 /** DOM-only facts that decide whether this page may use cards at all. */
@@ -107,6 +114,12 @@ export interface DirectoryListingEvidence {
   complete: boolean;
   nextUrl?: string;
   coverage: DirectoryListingCoverage;
+  /** Structured B2B commercial directory source marker (Europages / WLW / CPHI). */
+  structuredB2bSource?: 'europages' | 'wlw' | 'cphi';
+  /** CPHI exhibitor shell's same-origin JSON index URL discovered from DOM `data-json-url`. */
+  cphiIndexUrl?: string;
+  /** CPHI exhibitor site id (default 46) used to construct per-company JSON detail URLs. */
+  cphiSiteId?: number;
 }
 
 export interface DirectoryCardTrace {
@@ -1129,6 +1142,10 @@ export function inspectDirectoryListing(
   const page = new URL(pageUrl);
   const sourceDomain = normalizeDomain(pageUrl) ?? '';
   const pageDigest = digest(document.documentElement?.outerHTML ?? document.toString());
+  const structuredB2b = parseB2bDirectoryDocument(document, pageUrl);
+  if (structuredB2b && (structuredB2b.companies.length > 0 || structuredB2b.cphiIndexUrl)) {
+    return b2bDirectoryCompaniesToListingEvidence(structuredB2b, pageUrl, pageDigest);
+  }
   const directory = findAssociationDirectoryByDomain(sourceDomain);
   const entryPath = directory ? new URL(directory.directoryUrl).pathname.replace(/\/$/u, '') : undefined;
   const path = page.pathname.replace(/\/$/u, '');
@@ -3122,6 +3139,9 @@ export function directoryCardPageGate(listing: DirectoryListingEvidence | undefi
   };
   if (!listing) return { page: textLength < 200 ? 'neutral' : 'fail', ...(textLength < 200 ? {} : { reason: 'not_inspected' as const }), ...counts };
   if (listing.coverage.budgetExceeded) return { page: 'fail', reason: 'inspection_budget', ...counts };
+  if (listing.structuredB2bSource && listing.complete && counts.cards > 0) {
+    return { page: 'pass', ...counts };
+  }
   if (!counts.cards) return textLength < 200 ? { page: 'neutral', ...counts } : { page: 'fail', reason: 'no_cards', ...counts };
 
   let websiteFailReason: 'no_bound_website' | 'low_coverage' | 'unselected_list' | 'segment_limit' | undefined;

@@ -70,6 +70,7 @@ import {
   type HttpFirstPage,
 } from "../adapters/http-first-fetch";
 import { isAllowedByRobots } from "../adapters/robots";
+import { findDomainCircuitBlockedError } from "../adapters/robots-allowlist";
 import { isAllowedByDiscoveryV3Robots } from "../adapters/discovery-v3-robots";
 import {
   discoverCompaniesByIndustry,
@@ -843,13 +844,21 @@ export function createCrawl4aiFetchTool(
         });
         if (gateFailure) throw gateFailure.error;
         if (result && (result.kind !== 'denied' || result.reason !== 'robots')) {
-          emitFetch({
-            status: result.kind,
-            reason: result.kind === 'page' ? 'read' : result.kind === 'cancelled' ? 'cancelled' : result.reason,
-            url: result.canonicalUrl,
-            ...('status' in result && result.status !== undefined ? { httpStatus: result.status } : {}),
-            ...('blockSignal' in result && result.blockSignal ? { blockSignal: result.blockSignal } : {}),
-          });
+          const circuitBlocked = result.kind === 'denied' ? findDomainCircuitBlockedError(result.cause) : undefined;
+          emitFetch(circuitBlocked
+            ? {
+                status: 'denied',
+                reason: 'domain_blocked',
+                domainBlockedBy: circuitBlocked.reason,
+                url: result.canonicalUrl,
+              }
+            : {
+                status: result.kind,
+                reason: result.kind === 'page' ? 'read' : result.kind === 'cancelled' ? 'cancelled' : result.reason,
+                url: result.canonicalUrl,
+                ...('status' in result && result.status !== undefined ? { httpStatus: result.status } : {}),
+                ...('blockSignal' in result && result.blockSignal ? { blockSignal: result.blockSignal } : {}),
+              });
         }
         if (pdfNotRenderable) emitFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
         ctx.signal?.throwIfAborted();
