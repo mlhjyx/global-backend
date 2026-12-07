@@ -18,7 +18,9 @@ import {
 } from './contact-quality-filter';
 import { cleanDiscoveredContactTitle, inferTitleFromPageContext } from './team-context-title';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
-import type { CrawlResult } from '../../adapters/web-crawler';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
+import { isCrawl4aiRenderEmptyHtml, type CrawlResult } from '../../adapters/web-crawler';
+import { stripHtml } from '../../adapters/html-visible-text';
 import type { HttpGetOutput } from '../../tools/source-tools';
 import { extractSameSiteLinks } from '../../adapters/site-links';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
@@ -257,16 +259,16 @@ export class DecisionMakerProvider {
                     is_target_role: roleCls.isTargetRole,
                   };
                 });
-              this.collectPeople(observations, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
+              this.collectPeople(observations, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION, disclosure.html);
             }
           }
           continue;
         }
-        const text = await this.fetchPeoplePageText(page, ctx, peopleToolCtx);
-        if (!hasPeopleText(text)) continue;
+        const fetched = await this.fetchPeoplePage(page, ctx, peopleToolCtx);
+        if (!fetched || !hasPeopleText(fetched.text)) continue;
 
-        const people = await this.extract(page.url, text, ctx, sellerContext, company);
-        this.collectPeople(observations, people, page.url, text, company);
+        const people = await this.extract(page.url, fetched.text, ctx, sellerContext, company);
+        this.collectPeople(observations, people, page.url, fetched.text, company, PARSER_VERSION, fetched.html);
       }
     } catch (error) {
       if (!isContactSourceTimeout(error, ctx.signal)) throw error;
@@ -278,7 +280,7 @@ export class DecisionMakerProvider {
     if (!ctx.signal?.aborted && observations.length === 0 && hasPeopleText(homeText)) {
       const pageText = homeText.slice(0, 30_000);
       const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
-      this.collectPeople(observations, people, selection.homeUrl, pageText, company);
+      this.collectPeople(observations, people, selection.homeUrl, pageText, company, PARSER_VERSION, selection.homeHtml ?? undefined);
     }
     this.log(
       `✓ ${company.domain}: ${observations.length} named observations (${observations.filter((p) => p.isTargetRole).length} target-role)`,
@@ -294,9 +296,10 @@ export class DecisionMakerProvider {
     text: string,
     company: { domain: string; name?: string },
     parserVersion = PARSER_VERSION,
+    html?: string,
   ): void {
     const contentHash = createHash('sha256').update(text).digest('hex');
-    const addresses = collectWebsitePersonalEmails(company.domain, sourcePage, text);
+    const addresses = collectWebsitePersonalEmails(company.domain, sourcePage, text, html);
     const claims = people.map((person) => {
       const published = person.email?.trim().toLowerCase();
       return published && addresses.includes(published)
@@ -385,25 +388,93 @@ export class DecisionMakerProvider {
     return data.text.slice(0, 30_000);
   }
 
-  private async fetchPeoplePageText(
+  private async fetchOptionalPageHtml(
+    url: string,
+    companyDomain: string,
+    ctx: ExecutionContext,
+    toolCtx: ToolContext,
+  ): Promise<string | undefined> {
+    if (!ctx.artifactSubject) return undefined;
+    try {
+      const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>(
+        'http.get',
+        { url, ...(ctx.signal ? { respectRobots: true } : {}) },
+        toolCtx,
+      );
+      if (
+        !data.ok ||
+        data.blocked ||
+        !data.text ||
+        !data.finalUrl ||
+        !isCompanyWebsitePageUrl(data.finalUrl, companyDomain) ||
+        !/<(?:html|body|head|!doctype|div|p|section|article|main|a\b)/iu.test(data.text.slice(0, 65_536))
+      ) {
+        return undefined;
+      }
+      return data.text.slice(0, 3_000_000);
+    } catch (err) {
+      if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
+      return undefined;
+    }
+  }
+
+  private async fetchPeoplePage(
     page: { url: string; guessed: boolean },
     ctx: ExecutionContext,
     toolCtx: ToolContext,
-  ): Promise<string | null> {
+  ): Promise<{ text: string; html?: string } | null> {
     if (ctx.signal && ctx.artifactSubject) {
       const cached = await this.cachedContactText(page.url, toolCtx);
-      if (hasPeopleText(cached)) return cached;
+      if (hasPeopleText(cached)) return { text: cached };
     }
-    if ((page.guessed || ctx.signal) && ctx.artifactSubject) {
+    const attemptedHttpFirst = Boolean((page.guessed || ctx.signal) && ctx.artifactSubject);
+    if (attemptedHttpFirst) {
       const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx, !page.guessed);
       if (probe.kind === 'skip_not_found') return null;
-      if (probe.kind === 'text') return probe.text;
+      if (probe.kind === 'text') return { text: probe.text, ...(probe.html ? { html: probe.html } : {}) };
+    }
+    const expectedHost = new URL(page.url).hostname;
+    if (attemptedHttpFirst) {
+      try {
+        const rendered = await withContactRenderBudget(ctx.signal, signal =>
+          this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
+            'crawl4ai.render', { url: page.url }, { ...toolCtx, signal },
+          ));
+        if (rendered.data.robotsBlocked) return null;
+        if (!isCrawl4aiRenderEmptyHtml(rendered.data.html) &&
+            isCompanyWebsitePageUrl(rendered.data.url, expectedHost)) {
+          const rawHtml = rendered.data.html.slice(0, 3_000_000);
+          const visible = stripHtmlToVisibleText(rawHtml.slice(0, 300_000)).slice(0, 30_000);
+          if (hasPeopleText(visible)) return { text: visible, html: rawHtml };
+          const plain = stripHtml(rawHtml.slice(0, 300_000)).slice(0, 30_000);
+          if (hasPeopleText(plain)) return { text: plain, html: rawHtml };
+          try {
+            const crawled = await withContactRenderBudget(ctx.signal, signal =>
+              this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
+            if (isCompanyWebsitePageUrl(crawled.data.url, expectedHost)) {
+              const crawledText = crawled.data.text.slice(0, 30_000);
+              if (hasPeopleText(crawledText)) return { text: crawledText, html: rawHtml };
+            }
+          } catch (crawlErr) {
+            if (isExecutionControlError(crawlErr)) throw crawlErr;
+          }
+          return null;
+        }
+      } catch (err) {
+        if (isExecutionControlError(err)) throw err;
+        if (err instanceof ToolPolicyDenied) return null;
+      }
     }
     try {
       const crawled = await withContactRenderBudget(ctx.signal, signal =>
         this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
-      return isCompanyWebsitePageUrl(crawled.data.url, new URL(page.url).hostname)
-        ? crawled.data.text.slice(0, 30_000) : null;
+      if (!isCompanyWebsitePageUrl(crawled.data.url, expectedHost)) return null;
+      const text = crawled.data.text.slice(0, 30_000);
+      if (!hasPeopleText(text)) return null;
+      const html = !attemptedHttpFirst || crawled.data.url !== page.url
+        ? await this.fetchOptionalPageHtml(crawled.data.url, expectedHost, ctx, toolCtx)
+        : undefined;
+      return { text, ...(html ? { html } : {}) };
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
       return null;
@@ -461,7 +532,7 @@ export class DecisionMakerProvider {
     base: string,
     ctx: ExecutionContext,
     country?: string,
-  ): Promise<{ pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null }> {
+  ): Promise<{ pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null; homeHtml: string | null }> {
     const picked: { url: string; w: number; guessed: boolean }[] = [];
     const pickedKeys = new Map<string, (typeof picked)[number]>();
     const addPicked = (url: string, w: number, guessed = false): void => {
@@ -509,9 +580,18 @@ export class DecisionMakerProvider {
       }
     }
     // 无论 markdown 给没给链接都用原始 HTML 补抽人物页锚点；裸域 TLS 证书仅覆盖 www. 时自动回退 altBase。
+    let homeHtml: string | null = null;
     if (ctx.artifactSubject) {
       const htmlFetched = rawHome === undefined ? await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx) : rawHome;
       if (htmlFetched) {
+        if (
+          htmlFetched.raw.ok &&
+          !htmlFetched.raw.blocked &&
+          htmlFetched.raw.text &&
+          /<(?:html|body|head|!doctype)\b/iu.test(htmlFetched.raw.text)
+        ) {
+          homeHtml = htmlFetched.raw.text.slice(0, 3_000_000);
+        }
         anchorBase = htmlFetched.usedBase;
         fixedHost = new URL(htmlFetched.usedBase).host;
         if (htmlFetched.raw.finalUrl) {
@@ -552,6 +632,7 @@ export class DecisionMakerProvider {
       pages: picked.slice(0, MAX_DECISION_MAKER_PAGES + 2).map((p) => ({ url: p.url, guessed: p.guessed })),
       homeUrl: homeFetched.url,
       homeText,
+      homeHtml,
     };
   }
 
