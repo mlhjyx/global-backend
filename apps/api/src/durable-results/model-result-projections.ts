@@ -19,6 +19,7 @@ export const MODEL_RESULT_TASK_IDS = Object.freeze([
   "discovery.quick_judge",
   "discovery.extract_company",
   "discovery.extract_list",
+  "discovery.extract_directory_members",
   "contact.find_decision_makers",
   "discovery.classify_trade_role",
   "discovery.web_search_candidates",
@@ -39,6 +40,7 @@ export const MODEL_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   "discovery.quick_judge": "quick-judgment/v1",
   "discovery.extract_company": "discovery-extract-company/v1",
   "discovery.extract_list": "discovery-extract-list/v1",
+  "discovery.extract_directory_members": "discovery-extract-directory-members/v1",
   "contact.find_decision_makers": "contact-decision-makers/v1",
   "discovery.classify_trade_role": "discovery-classify-trade-role/v1",
   "discovery.web_search_candidates": "discovery-web-search-candidates/v1",
@@ -988,6 +990,271 @@ const listDefinition: TypedProjectionDefinition<unknown, unknown> = {
     });
   },
 };
+const directoryMemberContactSchema = optionalObjectSchema(
+  {
+    fullName: stringSchema(200),
+    nameAnchor: stringSchema(300),
+    title: stringSchema(200),
+    titleAnchor: stringSchema(300),
+    email: stringSchema(320),
+    emailAnchor: stringSchema(300),
+    phone: stringSchema(80),
+    phoneAnchor: stringSchema(300),
+  },
+  ["fullName", "nameAnchor"],
+);
+const directoryMemberChannelSchema = objectSchema(
+  {
+    channel: stringSchema(16, { enum: ["email", "phone"] }),
+    value: stringSchema(320),
+    anchor: stringSchema(300),
+  },
+  ["channel", "value", "anchor"],
+);
+const directoryMemberAddressSchema = objectSchema(
+  {
+    raw: stringSchema(600),
+    anchor: stringSchema(600),
+  },
+  ["raw", "anchor"],
+);
+const directoryMembersDefinition: TypedProjectionDefinition<unknown, unknown> = {
+  schema: "discovery-extract-directory-members/v1",
+  jsonSchema: modelResultSchema(
+    optionalObjectSchema(
+      {
+        isDirectory: { type: "boolean" },
+        listKind: stringSchema(80, {
+          enum: [
+            "association_members",
+            "trade_fair_exhibitors",
+            "industry_directory",
+            "other",
+          ],
+        }),
+        hasNextPage: { type: "boolean" },
+        members: arraySchema(
+          64,
+          optionalObjectSchema(
+            {
+              name: stringSchema(300),
+              nameAnchor: stringSchema(360),
+              websiteUrl: stringSchema(1024),
+              websiteAnchor: stringSchema(400),
+              detailUrl: stringSchema(1024),
+              detailAnchor: stringSchema(400),
+              contacts: arraySchema(20, directoryMemberContactSchema),
+              channels: arraySchema(20, directoryMemberChannelSchema),
+              address: directoryMemberAddressSchema,
+              businessEvidence: stringSchema(300),
+            },
+            ["name", "nameAnchor"],
+          ),
+        ),
+      },
+      ["isDirectory", "members"],
+    ),
+  ),
+  project(raw) {
+    const result = readModelResult(
+      raw,
+      ["is_directory", "list_kind", "has_next_page", "members"],
+      ["is_directory", "members"],
+    );
+    return projectModelResultEnvelope(result, {
+      isDirectory: field(result.data, "is_directory"),
+      ...(hasField(result.data, "list_kind")
+        ? { listKind: field(result.data, "list_kind") }
+        : {}),
+      ...(hasField(result.data, "has_next_page")
+        ? { hasNextPage: field(result.data, "has_next_page") }
+        : {}),
+      members: denseArray(field(result.data, "members")).map((member) => {
+        const source = ownDataRecord(
+          member,
+          [
+            "name",
+            "name_anchor",
+            "website_url",
+            "website_anchor",
+            "detail_url",
+            "detail_anchor",
+            "contacts",
+            "channels",
+            "address",
+            "business_evidence",
+          ],
+          ["name", "name_anchor"],
+        );
+        return {
+          name: field(source, "name"),
+          nameAnchor: field(source, "name_anchor"),
+          ...(hasField(source, "website_url")
+            ? { websiteUrl: field(source, "website_url") }
+            : {}),
+          ...(hasField(source, "website_anchor")
+            ? { websiteAnchor: field(source, "website_anchor") }
+            : {}),
+          ...(hasField(source, "detail_url")
+            ? { detailUrl: field(source, "detail_url") }
+            : {}),
+          ...(hasField(source, "detail_anchor")
+            ? { detailAnchor: field(source, "detail_anchor") }
+            : {}),
+          ...(hasField(source, "contacts")
+            ? {
+                contacts: denseArray(field(source, "contacts")).map((contact) => {
+                  const rec = ownDataRecord(
+                    contact,
+                    [
+                      "full_name",
+                      "name_anchor",
+                      "title",
+                      "title_anchor",
+                      "email",
+                      "email_anchor",
+                      "phone",
+                      "phone_anchor",
+                    ],
+                    ["full_name", "name_anchor"],
+                  );
+                  return {
+                    fullName: field(rec, "full_name"),
+                    nameAnchor: field(rec, "name_anchor"),
+                    ...(hasField(rec, "title") ? { title: field(rec, "title") } : {}),
+                    ...(hasField(rec, "title_anchor")
+                      ? { titleAnchor: field(rec, "title_anchor") }
+                      : {}),
+                    ...(hasField(rec, "email") ? { email: field(rec, "email") } : {}),
+                    ...(hasField(rec, "email_anchor")
+                      ? { emailAnchor: field(rec, "email_anchor") }
+                      : {}),
+                    ...(hasField(rec, "phone") ? { phone: field(rec, "phone") } : {}),
+                    ...(hasField(rec, "phone_anchor")
+                      ? { phoneAnchor: field(rec, "phone_anchor") }
+                      : {}),
+                  };
+                }),
+              }
+            : {}),
+          ...(hasField(source, "channels")
+            ? {
+                channels: denseArray(field(source, "channels")).map((channel) => {
+                  const rec = ownDataRecord(
+                    channel,
+                    ["channel", "value", "anchor"],
+                    ["channel", "value", "anchor"],
+                  );
+                  return {
+                    channel: field(rec, "channel"),
+                    value: field(rec, "value"),
+                    anchor: field(rec, "anchor"),
+                  };
+                }),
+              }
+            : {}),
+          ...(hasField(source, "address")
+            ? (() => {
+                const rec = ownDataRecord(
+                  field(source, "address"),
+                  ["raw", "anchor"],
+                  ["raw", "anchor"],
+                );
+                return {
+                  address: {
+                    raw: field(rec, "raw"),
+                    anchor: field(rec, "anchor"),
+                  },
+                };
+              })()
+            : {}),
+          ...(hasField(source, "business_evidence")
+            ? { businessEvidence: field(source, "business_evidence") }
+            : {}),
+        };
+      }),
+    });
+  },
+  restore(projected) {
+    const result = projected as {
+      data: UnknownRecord & { members: readonly UnknownRecord[] };
+      provider: string;
+      model: string;
+    };
+    return restoreModelResult(result, {
+      is_directory: result.data.isDirectory,
+      ...(hasField(result.data, "listKind")
+        ? { list_kind: result.data.listKind }
+        : {}),
+      ...(hasField(result.data, "hasNextPage")
+        ? { has_next_page: result.data.hasNextPage }
+        : {}),
+      members: result.data.members.map((member) => ({
+        name: member.name,
+        name_anchor: member.nameAnchor,
+        ...(hasField(member, "websiteUrl")
+          ? { website_url: member.websiteUrl }
+          : {}),
+        ...(hasField(member, "websiteAnchor")
+          ? { website_anchor: member.websiteAnchor }
+          : {}),
+        ...(hasField(member, "detailUrl")
+          ? { detail_url: member.detailUrl }
+          : {}),
+        ...(hasField(member, "detailAnchor")
+          ? { detail_anchor: member.detailAnchor }
+          : {}),
+        ...(hasField(member, "contacts")
+          ? {
+              contacts: (member.contacts as readonly UnknownRecord[]).map(
+                (contact) => ({
+                  full_name: contact.fullName,
+                  name_anchor: contact.nameAnchor,
+                  ...(hasField(contact, "title") ? { title: contact.title } : {}),
+                  ...(hasField(contact, "titleAnchor")
+                    ? { title_anchor: contact.titleAnchor }
+                    : {}),
+                  ...(hasField(contact, "email") ? { email: contact.email } : {}),
+                  ...(hasField(contact, "emailAnchor")
+                    ? { email_anchor: contact.emailAnchor }
+                    : {}),
+                  ...(hasField(contact, "phone") ? { phone: contact.phone } : {}),
+                  ...(hasField(contact, "phoneAnchor")
+                    ? { phone_anchor: contact.phoneAnchor }
+                    : {}),
+                }),
+              ),
+            }
+          : {}),
+        ...(hasField(member, "channels")
+          ? {
+              channels: (member.channels as readonly UnknownRecord[]).map(
+                (channel) => ({
+                  channel: channel.channel,
+                  value: channel.value,
+                  anchor: channel.anchor,
+                }),
+              ),
+            }
+          : {}),
+        ...(hasField(member, "address")
+          ? (() => {
+              const addr = member.address as UnknownRecord;
+              return {
+                address: {
+                  raw: addr.raw,
+                  anchor: addr.anchor,
+                },
+              };
+            })()
+          : {}),
+        ...(hasField(member, "businessEvidence")
+          ? { business_evidence: member.businessEvidence }
+          : {}),
+      })),
+    });
+  },
+};
 const peopleDefinition: TypedProjectionDefinition<unknown, unknown> = {
   schema: "contact-decision-makers/v1",
   jsonSchema: modelResultSchema(
@@ -1552,6 +1819,7 @@ export const MODEL_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   quickJudgeDefinition,
   companyDefinition,
   listDefinition,
+  directoryMembersDefinition,
   peopleDefinition,
   tradeRoleDefinition,
   outreachDraftDefinition,

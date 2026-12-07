@@ -867,6 +867,22 @@
       }
     },
     {
+      "taskId": "discovery.extract_directory_members",
+      "callsitePath": "apps/api/src/discovery/providers/directory.provider.ts",
+      "resultStrategy": "typed_projection",
+      "resultSchema": "discovery-extract-directory-members/v1",
+      "operationIdentity": "model:discovery.extract_directory_members:<request-hash>",
+      "privacyClass": "PERSONAL_DATA",
+      "domainAck": {
+        "mode": "AUTHORITY_BOUND_ACK_REPOSITORY",
+        "consumer": "DirectoryDiscoveryProvider.extractDirectoryMembers",
+        "domainAggregateType": "CanonicalCompany",
+        "identitySource": "directory-source-and-company-name",
+        "subjectRefRequired": true,
+        "personalDataDsrCompatible": true
+      }
+    },
+    {
       "taskId": "discovery.classify_trade_role",
       "callsitePath": "apps/api/src/discovery/providers/website-profile.provider.ts",
       "resultStrategy": "typed_projection",
