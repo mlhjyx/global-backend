@@ -173,10 +173,18 @@ export class TedIntentProjectionService {
         mergeIntent(priorIntent, [event]),
       ) as IntentAttr | undefined;
       if (!intent) return false;
-      // 幂等门：既有买方且合并后 intent 实质未变（同一开放招标每日 sweep 复现）→ 不 bump version、不堆 evidence 行。
-      if (prior && priorIntent && sameIntent(priorIntent, intent)) return false;
-
       const observedAt = new Date();
+      // 幂等门：既有买方且合并后 intent 实质未变（同一开放招标每日 sweep 复现）→ 不 bump version、不堆 evidence 行，
+      // 但仍单调推进 last_seen_at 记录最新重见时间（不递增 version，不破坏幂等语义）。
+      if (prior && priorIntent && sameIntent(priorIntent, intent)) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: prior.id,
+          seenAt: observedAt,
+        });
+        return false;
+      }
+
       const saved = await tx.canonicalCompany.upsert({
         where: { workspaceId_dedupeKey: { workspaceId, dedupeKey } },
         create: {

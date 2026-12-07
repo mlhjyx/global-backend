@@ -179,15 +179,23 @@ export class SamIntentProjectionService {
         { events: samEvents },
       );
       if (samEvidence === undefined) return false;
-      // 幂等门：既有买方且合并后 intent 实质未变（同一 Sources Sought 每 sweep 复现）→ 不 bump、不堆 evidence。
-      if (prior && priorIntent && sameIntent(priorIntent, intent)) return false;
+      const observedAt = new Date();
+      // 幂等门：既有买方且合并后 intent 实质未变（同一 Sources Sought 每 sweep 复现）→ 不 bump、不堆 evidence，
+      // 但仍单调推进 last_seen_at 记录最新重见时间（不递增 version，不破坏幂等语义）。
+      if (prior && priorIntent && sameIntent(priorIntent, intent)) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: prior.id,
+          seenAt: observedAt,
+        });
+        return false;
+      }
 
       const marker = {
         government_buyer: true,
         sam_market_signal: true,
         sam_disclaimer: SAM_DISCLAIMER,
       };
-      const observedAt = new Date();
       const saved = await tx.canonicalCompany.upsert({
         where: { workspaceId_dedupeKey: { workspaceId, dedupeKey } },
         create: {

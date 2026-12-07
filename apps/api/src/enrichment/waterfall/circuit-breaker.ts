@@ -186,6 +186,17 @@ export interface CircuitBreakerStore {
   save(providerKey: string, state: CircuitState): Promise<void>;
 }
 
+/** 仅在进程内存生效的熔断存储（用于手动 CLI / 测试，不写回 `data_provider.config`）。 */
+export function createInMemoryCircuitBreakerStore(): CircuitBreakerStore {
+  const memory = new Map<string, CircuitState>();
+  return {
+    load: async (providerKey: string) => memory.get(providerKey) ?? emptyCircuitState(),
+    save: async (providerKey: string, state: CircuitState) => {
+      memory.set(providerKey, state);
+    },
+  };
+}
+
 function circuitStateFreshnessMs(state: CircuitState): number {
   const opened = state.openedAt ? Date.parse(state.openedAt) : Number.NaN;
   const started = state.windowStartedAt ? Date.parse(state.windowStartedAt) : Number.NaN;

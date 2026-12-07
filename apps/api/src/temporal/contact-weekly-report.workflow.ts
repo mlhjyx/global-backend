@@ -11,7 +11,7 @@ const { contactWeeklyReportOnce } = proxyActivities<ContactWeeklyReportActivitie
 });
 
 /**
- * P1-17：联系人工程周报（CONTACT_WEEKLY_REPORT，默认 168h，注册即 paused）。
+ * P1-17 / DC5a：联系人工程周报（由 API 内 SweepSchedulerService 按 168h 分桶调度）。
  *
  * 无供应商调用、无出网；指标口径见 enrichment/metrics/contact-metrics.ts（计划 §2.3.12）。
  * 周报正文（Markdown）随工作流结果返回——人工归档到 docs/evidence/ 由运维执行

@@ -51,6 +51,8 @@ export interface VerificationWaterfallInput {
   maxCalls?: number;
   /** 每步调用前的钩子（限流/计数）；抛错 = fail-fast 中止本次瀑布（限流器故障不静默续跑）。 */
   beforeCall?: (provider: EmailVerificationProvider) => Promise<void> | void;
+  /** 可选外部取消信号，透传给供应商 HTTP 请求。 */
+  signal?: AbortSignal;
 }
 
 export type WaterfallStopReason =
@@ -130,6 +132,7 @@ export async function runVerificationWaterfall(
       ...(input.authorizeExternalAction
         ? { authorizeExternalAction: input.authorizeExternalAction }
         : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
     });
     costMicrousd += result.costMicrousd;
     const addressLevelResolution =

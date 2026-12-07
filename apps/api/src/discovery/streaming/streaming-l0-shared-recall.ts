@@ -1,7 +1,6 @@
 import { directProductTerms, readProductIntent } from '../product-intent';
 import type { Prisma } from '@prisma/client';
 import { companyIdentity } from '../identity';
-import { touchCanonicalCompanyLastSeenAt } from '../company-freshness';
 import { lockWorkspaceSuppressionPolicy } from '../suppression-policy-lock';
 import { companyMatchesSuppression } from '../suppression-value';
 import type {
@@ -274,7 +273,8 @@ export async function materializeSharedPoolCandidatesInTx(params: {
   );
   const existingIds = new Set(baseCompanies.map((c) => c.id));
 
-  const seenAt = new Date();
+  // 共享池召回的是平台既有客观事实（可能为 warm/cold 缓存），不等同于本次在来源上重新观测到公司，
+  // 因此不推进已有行的 last_seen_at，新建行也不将 last_seen_at 写为当前时间（待真实抓取或官网投影再落实际观测时间）。
   let recalledCount = 0;
   for (const candidate of params.recalledCandidates) {
     if (baseCompanies.length >= params.maxTotalCompanies) break;
@@ -301,11 +301,6 @@ export async function materializeSharedPoolCandidatesInTx(params: {
         ) {
           continue;
         }
-        await touchCanonicalCompanyLastSeenAt(params.tx, {
-          workspaceId: params.workspaceId,
-          companyId: prior.id,
-          seenAt,
-        });
         existingDomains.add(domain);
         existingIds.add(prior.id);
         baseCompanies.push({ id: prior.id, name: prior.name, domain: prior.domain, country: prior.country });
@@ -329,7 +324,6 @@ export async function materializeSharedPoolCandidatesInTx(params: {
         country,
         dedupeKey,
         status: 'NEW',
-        lastSeenAt: seenAt,
         attributes: {
           sharedPoolRecall: true,
           sharedPoolFreshnessTier: candidate.freshnessTier,
@@ -347,11 +341,6 @@ export async function materializeSharedPoolCandidatesInTx(params: {
     ) {
       continue;
     }
-    await touchCanonicalCompanyLastSeenAt(params.tx, {
-      workspaceId: params.workspaceId,
-      companyId: upserted.id,
-      seenAt,
-    });
     existingDomains.add(domain);
     existingIds.add(upserted.id);
     baseCompanies.push({

@@ -240,9 +240,9 @@ export async function computeContactMetrics(
               AND fetched_at >= $1 AND fetched_at < $2${wsClause}`,
           ws === null ? params : [...params, ws],
         )
-        .catch((error: unknown) => {
+        .catch(async (error: unknown) => {
           if (!isRawGovernancePermissionDenied(error)) throw error;
-          return runner.query<{ hard_bounces: unknown; complaints: unknown }>(
+          const fallbackRows = await runner.query<{ hard_bounces: unknown; complaints: unknown }>(
             `SELECT count(*) FILTER (
                       WHERE detail = 'bounce_event:hard_bounce'
                          OR detail LIKE 'bounce_event:hard_bounce:%'
@@ -256,6 +256,13 @@ export async function computeContactMetrics(
                 AND created_at >= $1 AND created_at < $2${wsClause}`,
             ws === null ? params : [...params, ws],
           );
+          const row = fallbackRows[0];
+          console.warn(
+            `[contact-metrics] field_evidence 42501 on raw_source_governance_disposition, ` +
+              `fallback to contact_point_verification_event ` +
+              `(hardBounces=${int(row?.hard_bounces)}, complaints=${int(row?.complaints)})`,
+          );
+          return fallbackRows;
         }),
     ]);
 
