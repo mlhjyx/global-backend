@@ -5,10 +5,14 @@ import { PrismaService } from '../prisma/prisma.service';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { classifyContactEmail } from '../discovery/contact-classifier';
 import { encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
-import type { EmailVerificationState } from '../discovery/contact-point-verification-state';
 import {
-  DEFAULT_CATCH_ALL_SEND_POLICY,
-  catchAllSendTier,
+  confidenceForState,
+  type EmailVerificationState,
+} from '../discovery/contact-point-verification-state';
+import {
+  evaluateCatchAllEligibility,
+  resolveCatchAllSendPolicyFromEnv,
+  type CatchAllSendMode,
   type CatchAllSendTier,
 } from '../enrichment/verification/catch-all-policy';
 import {
@@ -29,17 +33,20 @@ import {
  *  - 未找到 → `found=false, state=UNKNOWN`（调用方必须 fail closed）；
  *  - 同一邮箱命中多条点时取**最强状态**（VALID > CATCH_ALL_RISKY > UNKNOWN > INVALID）——
  *    发送面对的是地址本身，任一 VALID 观测即证明地址可达；
- *  - `catchAllPolicy`：灰度策略表（P1-13）尚未落地，引擎侧一律返回 mode=OFF、
- *    allowed=false（§2.3.6.1：策略不存在 = 一律拒发），score 档位随附供 SaaS 展示。
+ *  - `catchAllPolicy`：全市场按送达风险控量（默认 `mode=LIMITED`、评分 ≥40、同收件域 1 封/天、
+ *    单信箱 5 封/天，env 可调或置 `OFF` 停发）；最终能否外发仍叠加 D3 法域同意门（如 DE/AT/CH/CA/AE/SA
+ *    无同意仍剥离 `outreach`）以及 SaaS 侧退订/禁联、收件域日限与退信熔断。
  */
 
 export const CONTACT_ELIGIBILITY_MAX_EMAILS = 50;
 
 export interface ContactEligibilityPolicy {
-  mode: 'OFF' | 'SHADOW' | 'LIMITED' | 'ON';
+  mode: CatchAllSendMode;
   minScore: number;
   allowed: boolean;
   tier: CatchAllSendTier;
+  domainDailyCap?: number;
+  mailboxDailyCap?: number;
 }
 
 export interface ContactEligibilityD3Policy {
@@ -65,7 +72,7 @@ export interface ContactEligibilityResult {
   catchAllPolicy: ContactEligibilityPolicy | null;
   /** D3 法域多通道合规策略（缺公司法域元数据时为 null）。 */
   d3Policy: ContactEligibilityD3Policy | null;
-  /** 推荐首触达通道：Catch-All 且有领英或 D3 需同意 → linkedin_first；VALID 且合规允许 → email；其余 manual_review。 */
+  /** 推荐首触达通道：D3 需同意 → linkedin_first；允许外发（VALID 或通过送达控量门槛的 CATCH_ALL_RISKY）→ email；其余有领英的 Catch-All → linkedin_first，否则 manual_review。 */
   recommendedChannel: ContactRecommendedChannel;
 }
 
@@ -188,6 +195,8 @@ export class ContactEligibilityService {
       }
     }
 
+    const catchAllConfig = resolveCatchAllSendPolicyFromEnv();
+
     return canonical.map((email) => {
       const hit = strongest.get(email);
       const state = hit?.state ?? 'UNKNOWN';
@@ -210,17 +219,31 @@ export class ContactEligibilityService {
             recommendedSequence: d3Decision.recommendedSequence,
           }
         : null;
-      const catchAllPolicy: ContactEligibilityPolicy | null =
-        state === 'CATCH_ALL_RISKY'
-          ? {
-              // P1-13 的 catch_all_send_policy 表尚未落地：策略不存在 = 一律拒发。
-              mode: 'OFF',
-              minScore: DEFAULT_CATCH_ALL_SEND_POLICY.grayMinScore,
-              allowed: false,
-              tier: catchAllSendTier(hit?.score ?? 0),
-            }
-          : null;
-      const baseActions = hit ? ALLOWED_ACTIONS[state] : [];
+      let catchAllPolicy: ContactEligibilityPolicy | null = null;
+      if (state === 'CATCH_ALL_RISKY') {
+        const effectiveScore = hit?.score ?? confidenceForState('CATCH_ALL_RISKY');
+        const evalResult = evaluateCatchAllEligibility(
+          {
+            state: 'CATCH_ALL_RISKY',
+            score: effectiveScore,
+            country: hit?.companyCountry,
+          },
+          catchAllConfig,
+        );
+        catchAllPolicy = {
+          mode: catchAllConfig.mode,
+          minScore: catchAllConfig.grayMinScore,
+          allowed: evalResult.eligible,
+          tier: evalResult.tier,
+          domainDailyCap: catchAllConfig.domainDailyCap,
+          mailboxDailyCap: catchAllConfig.mailboxDailyCap,
+        };
+      }
+      const baseActions = !hit
+        ? []
+        : state === 'CATCH_ALL_RISKY' && catchAllPolicy?.allowed
+          ? ['display', 'match', 'outreach']
+          : ALLOWED_ACTIONS[state];
       const allowedActions =
         d3Policy && !d3Policy.emailAllowedNow
           ? baseActions.filter((action) => action !== 'outreach')
@@ -228,10 +251,10 @@ export class ContactEligibilityService {
       const recommendedChannel: ContactRecommendedChannel =
         d3Policy && d3Policy.emailPolicy === 'CONSENT_REQUIRED' && !d3Policy.emailAllowedNow
           ? 'linkedin_first'
-          : state === 'CATCH_ALL_RISKY' && hit?.hasLinkedin
-            ? 'linkedin_first'
-            : state === 'VALID' && allowedActions.includes('outreach')
-              ? 'email'
+          : allowedActions.includes('outreach')
+            ? 'email'
+            : state === 'CATCH_ALL_RISKY' && hit?.hasLinkedin
+              ? 'linkedin_first'
               : 'manual_review';
       return {
         emailHash: this.emailHash(email),
