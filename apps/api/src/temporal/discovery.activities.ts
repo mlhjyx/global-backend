@@ -70,6 +70,10 @@ import {
 import { materializeRawCompanies } from '../discovery/materialize-raw-companies';
 import { materializeRunDirectoryCardDetails } from '../discovery/directory-card-detail-materialize';
 import {
+  platformContactProjectionEnabled,
+  projectRunPlatformContacts,
+} from '../discovery/platform-contact-projection';
+import {
   assertProductDiscoveryProvenance,
   isProductDiscoveryRawRecord,
 } from '../discovery/evidence-license';
@@ -1650,6 +1654,17 @@ export function createDiscoveryActivities(deps: {
           onCompanySettled: (done, total) => {
             throwIfActivityCancelled(activity, 'CANONICALIZE_DIRECTORY_DETAIL_CANCELLED');
             activity?.heartbeat({ stage: 'discovery.canonicalize.directory_card_details', done, total });
+          },
+        });
+      }
+      if (platformContactProjectionEnabled()) {
+        const activity = currentActivityContext();
+        await projectRunPlatformContacts(deps.prisma, {
+          workspaceId: args.workspaceId,
+          runId: args.runId,
+          onCompanySettled: (done, total) => {
+            throwIfActivityCancelled(activity, 'CANONICALIZE_PLATFORM_CONTACTS_CANCELLED');
+            activity?.heartbeat({ stage: 'discovery.canonicalize.platform_contacts', done, total });
           },
         });
       }

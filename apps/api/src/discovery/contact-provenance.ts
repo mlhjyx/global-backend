@@ -79,6 +79,8 @@ const KNOWN_ACTIVE_NON_SOCIAL_ADAPTERS: ReadonlySet<string> = new Set([
   'decision_maker',
   'public_web',
   'directory',
+  'trade_fair',
+  'channel_catalog',
 ]);
 
 const GENERIC_REGISTRY_TITLES: ReadonlySet<string> = new Set([
@@ -285,6 +287,9 @@ export function deriveTitleSourceMethod(input: {
     if (acq === 'page_model_verified') return 'directory_model_verified';
     return undefined;
   }
+  if (adapter === 'trade_fair' || adapter === 'channel_catalog') {
+    return 'directory_deterministic';
+  }
   return undefined;
 }
 
@@ -353,6 +358,10 @@ export function resolveContactProvenance(
         // S10：未知 parserVersion 时不盲填 page_deterministic，留空；仅有推断邮箱时标 pattern_inferred。
         acquisitionMethod =
           !candidate.email && candidate.inferredEmail ? 'pattern_inferred' : undefined;
+        break;
+      case 'trade_fair':
+      case 'channel_catalog':
+        acquisitionMethod = 'page_deterministic';
         break;
       case 'email_guess':
         acquisitionMethod = 'pattern_inferred';

@@ -461,7 +461,9 @@ export type ContactObservationSourceType =
   | 'operator'
   | 'provider'
   | 'tender'
-  | 'regulatory';
+  | 'regulatory'
+  | 'trade_fair'
+  | 'channel_catalog';
 
 const IMPRESSUM_PATH = /\/(impressum|imprint|impressum-und-datenschutz|mentions-legales|legal-notice|aviso-legal)(\/|$)/iu;
 const CONTACT_PAGE_PATH = /\/(team|people|kontakt|contact|contact-us|about-us\/team|leadership|management|ueber-uns|a-propos)(\/|$)/iu;
@@ -474,6 +476,10 @@ export function sourceTypeForContactObservation(input: {
   switch (adapterKey) {
     case 'social_presence':
       return 'social';
+    case 'trade_fair':
+      return 'trade_fair';
+    case 'channel_catalog':
+      return 'channel_catalog';
     case 'directory':
     case 'companies_house':
     case 'inpi_rne':

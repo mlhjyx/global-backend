@@ -55,6 +55,10 @@ import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
+import {
+  platformContactProjectionEnabled,
+  projectPlatformContactsForCompany,
+} from './platform-contact-projection';
 import { persistDiscoveredContacts } from './contact-persist';
 import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
@@ -831,6 +835,37 @@ async function discoverCompanyContacts(
       }
     }
 
+    let platformSkippedSuppressed = 0;
+    if (platformContactProjectionEnabled() && !suppressed) {
+      // S2：独立短事务执行平台联系人投影，失败隔离不影响主联系人发现持久化事务。
+      try {
+        const platformRes = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+          if (
+            typeof tx.$queryRaw !== 'function' ||
+            typeof tx.suppressionRecord?.findMany !== 'function'
+          ) {
+            return null;
+          }
+          return projectPlatformContactsForCompany(tx, {
+            workspaceId: input.workspaceId,
+            company: {
+              id: loaded.company.id,
+              dedupeKey: loaded.company.dedupeKey,
+              name: loaded.company.name,
+              domain: loaded.company.domain,
+              country: loaded.company.country,
+            },
+            includeSourceEntities: true,
+            includeChannelCatalog: true,
+            lawfulBasis: input.lawfulBasis,
+          });
+        });
+        if (platformRes) platformSkippedSuppressed = platformRes.contactsSuppressed;
+      } catch {
+        // Fail-safe: do not abort website/adapter contact persistence when platform projection errors.
+      }
+    }
+
     const persisted = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       // 回执按适配器分批确认（对齐 signals 阶段的 ack-split 先例，2026-10-21）：部分重试会天然
       // 出现「上一 attempt 已确认过的适配器（REPLAYED）」与「本 attempt 首次成功的适配器
@@ -838,7 +873,7 @@ async function discoverCompanyContacts(
       // （control）把整个 run 打成失败。每个适配器自己的批次要么全 APPLIED 要么全 REPLAYED。
       // 残留风险：同一适配器在同一次重试里多出全新回执（新页面/新搜索结果）仍可能混合，
       // 与 signals 阶段的现状一致，按失败关闭处理。
-      let skippedSuppressed = 0;
+      let skippedSuppressed = platformSkippedSuppressed;
       let skippedInvalid = 0;
       const persistAdapter = async (
         transaction: typeof tx,
