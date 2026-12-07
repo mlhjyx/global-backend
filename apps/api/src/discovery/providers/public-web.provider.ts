@@ -1422,7 +1422,7 @@ export function publicWebEvidencePage(domain: string, urls: readonly string[], p
  */
 function isStorableSourceUrl(url: string): boolean {
   return isStableSafeHttpsUrl(url) && !/%/u.test(url) &&
-    !/(?:^|[^a-z0-9])sk-[a-z0-9_-]{6,}/iu.test(url) && isContactFreeText(url.replace(/_/gu, ' '));
+    isContactFreeText(url.replace(/_/gu, ' '));
 }
 
 export const MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY = 200 as const;

@@ -1,4 +1,7 @@
-import { isControlledBusinessTerm, isStableSafeHttpsUrl } from './raw-source-provider-normalizer';
+import {
+  isControlledBusinessTerm,
+  normalizeProvenanceSourceUrl,
+} from './raw-source-provider-normalizer';
 
 const MAX_RAW_TERMS = 20;
 
@@ -22,18 +25,8 @@ export function keepControlledTerms(terms: readonly unknown[] | undefined): stri
   return [...kept.values()];
 }
 
-/** Persist the stable source page without pagination or tracking parameters. */
+/** Persist the canonical provenance source page URL (http/https, tracking & session params stripped, sorted query, no fragment). */
 export function stableSourcePageUrl(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== 'https:' || url.username || url.password) return undefined;
-    url.hostname = url.hostname.replace(/\.$/u, '');
-    url.search = '';
-    url.hash = '';
-    const candidate = url.toString();
-    return isStableSafeHttpsUrl(candidate) ? candidate : undefined;
-  } catch {
-    return undefined;
-  }
+  return normalizeProvenanceSourceUrl(raw) ?? undefined;
 }
