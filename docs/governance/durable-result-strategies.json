@@ -867,6 +867,24 @@
       }
     },
     {
+      "taskId": "discovery.extract_directory_members",
+      "callsitePath": "apps/api/src/ai-tasks/directory-members-extract-schema.ts (registered only; provider wiring pending PR-B3)",
+      "resultStrategy": "typed_projection",
+      "resultSchema": "discovery-extract-directory-members/v1",
+      "projectionPolicy": "VERIFIED_ONLY_FAIL_CLOSED",
+      "operationIdentity": "model:discovery.extract_directory_members:<request-hash>",
+      "privacyClass": "PERSONAL_DATA",
+      "domainAck": {
+        "mode": "AUTHORITY_BOUND_ACK_REPOSITORY",
+        "consumer": "DirectoryDiscoveryProvider.extractDirectoryMembers",
+        "domainAggregateType": "CanonicalCompany",
+        "identitySource": "directory-source-and-company-name",
+        "subjectRefRequired": true,
+        "personalDataDsrCompatible": false,
+        "personalDataDsrNote": "PR-B1 registered only (unwired); projection rejects raw unverified model output and persists verified fields plus zero-PII drop summaries only. Multi-member chunk projection DSR erasure path and runtime subject-ref enforcement must be implemented before PR-B3 production wiring."
+      }
+    },
+    {
       "taskId": "discovery.classify_trade_role",
       "callsitePath": "apps/api/src/discovery/providers/website-profile.provider.ts",
       "resultStrategy": "typed_projection",

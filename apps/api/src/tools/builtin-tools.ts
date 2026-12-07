@@ -3,7 +3,14 @@ import type { HttpFirstOptions } from '../adapters/http-first-fetch';
 import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { PublicHttpScope } from '../adapters/public-http-pool';
-import { canonicalPageUrl, evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
+import {
+  assessStaticPage,
+  canonicalPageUrl,
+  detectPageBlockSignal,
+  evidenceRenderEnabled,
+  RENDER_REASON,
+  type StaticPageBlockSignal,
+} from '../adapters/static-page-evidence';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
@@ -823,7 +830,8 @@ export function createCrawl4aiFetchTool(
             status: result.kind,
             reason: result.kind === 'page' ? 'read' : result.kind === 'cancelled' ? 'cancelled' : result.reason,
             url: result.canonicalUrl,
-            ...('status' in result ? { httpStatus: result.status } : {}),
+            ...('status' in result && result.status !== undefined ? { httpStatus: result.status } : {}),
+            ...('blockSignal' in result && result.blockSignal ? { blockSignal: result.blockSignal } : {}),
           });
         }
         if (pdfNotRenderable) directoryPage?.onFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
@@ -880,6 +888,7 @@ export function createCrawl4aiFetchTool(
         });
         return page ? httpFirstCrawlResult(input, page, false) : emptyCrawl4aiFetchResult(input.url);
       }
+      let renderedBlockSignal: StaticPageBlockSignal | undefined;
       const invokeRender = () =>
         dependencies.crawlUrl(
           renderUrl,
@@ -888,6 +897,8 @@ export function createCrawl4aiFetchTool(
           ctx.workspaceId, undefined, ctx.signal, 17_000, Boolean(directoryPage),
           ...(inspectListing ? [(html: string, finalUrl: string) => {
             if (canonicalPageUrl(finalUrl) !== canonicalPageUrl(renderUrl)) return;
+            const assessed = assessStaticPage(html, finalUrl);
+            if (assessed.blockSignal) renderedBlockSignal = assessed.blockSignal;
             extractHttpFirstPageFromHtml(html, finalUrl, { inspectDocument: inspectListing });
             if (directoryListing) directoryPage?.onListing?.(directoryListing);
           }] : []),
@@ -903,9 +914,12 @@ export function createCrawl4aiFetchTool(
         throw error;
       }
       const text = r.text.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      const observedBlockSignal =
+        renderedBlockSignal ??
+        (directoryPage ? detectPageBlockSignal(undefined, text) : undefined);
       directoryPage?.onFetch(text.trim() || hasListingCards()
-        ? { status: 'page', reason: 'rendered', url: renderUrl }
-        : { status: 'empty', reason: 'render_empty', url: renderUrl });
+        ? { status: 'page', reason: 'rendered', url: renderUrl, ...(observedBlockSignal ? { blockSignal: observedBlockSignal } : {}) }
+        : { status: 'empty', reason: 'render_empty', url: renderUrl, ...(observedBlockSignal ? { blockSignal: observedBlockSignal } : {}) });
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {
         throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
       }
