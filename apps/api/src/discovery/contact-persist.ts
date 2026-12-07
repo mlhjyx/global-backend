@@ -2,7 +2,7 @@ import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
-import { loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
+import { carriesChannel, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
@@ -55,6 +55,65 @@ import {
   titleAuthorityTier,
   type ResolvedContactProvenance,
 } from './contact-provenance';
+
+const OFFICIAL_TENDER_REGULATORY_ADAPTERS: ReadonlySet<string> = new Set(['ted', 'samgov', 'openfda']);
+
+function matchSameCompanyOfficialContact(
+  people: Awaited<ReturnType<typeof loadCompanyPeople>>,
+  input: { fullName: string; email?: string; phone?: string },
+): {
+  contactId: string;
+  matchRule: PersonResolveHit['matchRule'];
+  person: Awaited<ReturnType<typeof loadCompanyPeople>>[number];
+} | null {
+  if (input.email) {
+    const byEmail = people.filter((person) =>
+      carriesChannel(person, { type: 'email', value: input.email! }),
+    );
+    if (byEmail.length === 1) {
+      const owner = byEmail[0]!;
+      const phoneConflict = input.phone
+        ? people.some(
+            (other) =>
+              other.id !== owner.id &&
+              carriesChannel(other, { type: 'phone', value: input.phone! }),
+          )
+        : false;
+      if (!phoneConflict) {
+        return { contactId: owner.id, matchRule: 'email_exact', person: owner };
+      }
+    }
+    return null;
+  }
+  if (input.phone) {
+    const byNameAndPhone = people.filter(
+      (person) =>
+        similarNames(person.fullName, input.fullName) &&
+        carriesChannel(person, { type: 'phone', value: input.phone! }),
+    );
+    if (byNameAndPhone.length === 1) {
+      return {
+        contactId: byNameAndPhone[0]!.id,
+        matchRule: 'phone_exact',
+        person: byNameAndPhone[0]!,
+      };
+    }
+    return null;
+  }
+  const exactNorm = input.fullName.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ');
+  const byExactName = people.filter(
+    (person) =>
+      person.fullName.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ') === exactNorm,
+  );
+  if (byExactName.length === 1) {
+    return {
+      contactId: byExactName[0]!.id,
+      matchRule: 'external_id',
+      person: byExactName[0]!,
+    };
+  }
+  return null;
+}
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -410,7 +469,46 @@ export async function persistDiscoveredContacts(
       skippedInvalid += 1;
       continue;
     }
-    const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
+    // M4：招投标与监管官方源（ted / samgov / openfda）同一采购官/官方联络人跨多条公告出现时，
+    // 在同 companyId 内按规范化邮箱（或姓名+电话）收敛到已有联系人，避免每条公告新建重复人。
+    const officialMatch =
+      !candidateHit && !rosterTarget && OFFICIAL_TENDER_REGULATORY_ADAPTERS.has(args.adapterKey)
+        ? matchSameCompanyOfficialContact(people, {
+            fullName: c.fullName,
+            email,
+            phone: c.phone,
+          })
+        : null;
+    if (officialMatch) {
+      const hasAllChannels =
+        (!email || carriesChannel(officialMatch.person, { type: 'email', value: email })) &&
+        (!c.phone || carriesChannel(officialMatch.person, { type: 'phone', value: c.phone }));
+      if (hasAllChannels) {
+        const observedPoints: { type: string; value?: string }[] = [
+          { type: 'email', value: email },
+          { type: 'phone', value: c.phone },
+        ];
+        const observedAt = safeObservedAt(c.observedAt) ?? new Date();
+        for (const p of observedPoints) {
+          if (!p.value) continue;
+          await touchObservedContactPointLastSeenAt(tx, {
+            workspaceId: args.workspaceId,
+            contactId: officialMatch.contactId,
+            type: p.type,
+            value: p.value,
+            observedAt,
+          });
+        }
+        merged += 1;
+        continue;
+      }
+    }
+    const hit: PersonResolveHit | null = rosterTarget
+      ? { contactId: rosterTarget.id, matchRule: 'roster_target' }
+      : candidateHit ??
+        (officialMatch
+          ? { contactId: officialMatch.contactId, matchRule: officialMatch.matchRule }
+          : null);
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
     const sourceUrl = safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
@@ -508,6 +606,10 @@ export async function persistDiscoveredContacts(
     });
     const directoryCardMaterializeActive =
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
+    const autoScheduleEmailReverify =
+      directoryCardMaterializeActive ||
+      observationSourceType === 'tender' ||
+      observationSourceType === 'regulatory';
     for (const p of points) {
       if (!p.value) continue;
       // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录/工商等非个人主页 URL 正常写入。
@@ -534,7 +636,7 @@ export async function persistDiscoveredContacts(
                     ? 'smtp_rcpt'
                     : 'provider_reported',
               ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
-              ...(directoryCardMaterializeActive
+              ...(autoScheduleEmailReverify
                 ? { nextReverifyAt: nextReverifyAtForState('UNKNOWN', new Date()) ?? undefined }
                 : {}),
             }

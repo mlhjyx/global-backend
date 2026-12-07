@@ -459,7 +459,9 @@ export type ContactObservationSourceType =
   | 'social'
   | 'pattern_guess'
   | 'operator'
-  | 'provider';
+  | 'provider'
+  | 'tender'
+  | 'regulatory';
 
 const IMPRESSUM_PATH = /\/(impressum|imprint|impressum-und-datenschutz|mentions-legales|legal-notice|aviso-legal)(\/|$)/iu;
 const CONTACT_PAGE_PATH = /\/(team|people|kontakt|contact|contact-us|about-us\/team|leadership|management|ueber-uns|a-propos)(\/|$)/iu;
@@ -477,6 +479,11 @@ export function sourceTypeForContactObservation(input: {
     case 'inpi_rne':
     case 'google_patents':
       return 'directory';
+    case 'ted':
+    case 'samgov':
+      return 'tender';
+    case 'openfda':
+      return 'regulatory';
     case 'email_guess':
       return 'pattern_guess';
     case 'operator':

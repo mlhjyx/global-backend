@@ -14,7 +14,14 @@ import type { ImageOcrEvidenceMetadata } from './contact-image-ocr/config';
  */
 
 export type CompanyChannelKind = 'email' | 'phone' | 'form_url';
-export type CompanyChannelSourceType = 'impressum' | 'contact_page' | 'homepage' | 'directory' | 'operator';
+export type CompanyChannelSourceType =
+  | 'impressum'
+  | 'contact_page'
+  | 'homepage'
+  | 'directory'
+  | 'operator'
+  | 'tender'
+  | 'regulatory';
 
 export interface CompanyChannelInput {
   channel: CompanyChannelKind;

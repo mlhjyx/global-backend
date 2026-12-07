@@ -602,14 +602,29 @@ export const tedSearchTool: Tool<TedSearchInput, TedSearchOutput> = {
               noticeType: notice.noticeType,
               formType: notice.formType,
               cpvCodes: notice.cpvCodes.slice(0, 64),
+              ...(notice.totalValue !== undefined ? { totalValue: notice.totalValue } : {}),
+              ...(notice.totalValueCurrency ? { totalValueCurrency: notice.totalValueCurrency } : {}),
+              ...(notice.noticeTitle ? { noticeTitle: notice.noticeTitle.slice(0, 500) } : {}),
+              ...(notice.lotTitles?.length
+                ? { lotTitles: notice.lotTitles.slice(0, 16).map((t) => t.slice(0, 300)) }
+                : {}),
+              ...(notice.lotDescriptions?.length
+                ? { lotDescriptions: notice.lotDescriptions.slice(0, 8).map((d) => d.slice(0, 600)) }
+                : {}),
               buyerNames: notice.buyerNames.slice(0, 64),
               buyerCountries: notice.buyerCountries.slice(0, 64),
+              ...(notice.buyerCities?.length ? { buyerCities: notice.buyerCities.slice(0, 32) } : {}),
+              ...(notice.buyerInternetAddresses?.length
+                ? { buyerInternetAddresses: notice.buyerInternetAddresses.slice(0, 16) }
+                : {}),
+              ...(notice.buyerEmails?.length ? { buyerEmails: notice.buyerEmails.slice(0, 16) } : {}),
               winners: notice.winners.slice(0, 16).map((winner) => ({
                 name: winner.name,
                 country: winner.country,
                 identifier: winner.identifier,
                 internetAddress: winner.internetAddress,
                 city: winner.city,
+                ...(winner.size ? { size: winner.size } : {}),
               })),
             })),
           }
@@ -622,9 +637,25 @@ export const tedSearchTool: Tool<TedSearchInput, TedSearchOutput> = {
               publicationDateIso: notice.publicationDateIso,
               noticeType: notice.noticeType,
               cpvCodes: notice.cpvCodes.slice(0, 64),
+              ...(notice.totalValue !== undefined ? { totalValue: notice.totalValue } : {}),
+              ...(notice.totalValueCurrency ? { totalValueCurrency: notice.totalValueCurrency } : {}),
+              ...(notice.noticeTitle ? { noticeTitle: notice.noticeTitle.slice(0, 500) } : {}),
+              ...(notice.lotTitles?.length
+                ? { lotTitles: notice.lotTitles.slice(0, 8).map((t) => t.slice(0, 200)) }
+                : {}),
+              ...(notice.lotDescriptions?.length
+                ? { lotDescriptions: notice.lotDescriptions.slice(0, 4).map((d) => d.slice(0, 400)) }
+                : {}),
               buyerNames: notice.buyerNames.slice(0, 64),
               buyerCountries: notice.buyerCountries.slice(0, 64),
+              ...(notice.buyerCities?.length ? { buyerCities: notice.buyerCities.slice(0, 16) } : {}),
+              ...(notice.buyerInternetAddresses?.length
+                ? { buyerInternetAddresses: notice.buyerInternetAddresses.slice(0, 8) }
+                : {}),
+              ...(notice.buyerEmails?.length ? { buyerEmails: notice.buyerEmails.slice(0, 8) } : {}),
               deadlines: notice.deadlines.slice(0, 64),
+              ...(notice.deadlineIsos?.length ? { deadlineIsos: notice.deadlineIsos.slice(0, 64) } : {}),
+              ...(notice.latestDeadlineIso ? { latestDeadlineIso: notice.latestDeadlineIso } : {}),
             })),
           }
         : {}),
@@ -634,7 +665,8 @@ export const tedSearchTool: Tool<TedSearchInput, TedSearchOutput> = {
   }),
   healthCheck: async () => ({ healthy: true, detail: "ted" }),
   discoveryV3SingleWireTimeoutMs: TED_NATIVE_TIMEOUT_MS,
-  discoveryV3CompanyOnly: (input) => input.kind === "award",
+  discoveryV3CompanyOnly: (input) =>
+    input.kind === "award" && !input.params.publicationNumber,
   executeDiscoveryV3: executeTedNative,
   execute: async (input, ctx) => {
     const beforeRequest = beforeExternalRequest(ctx);
@@ -701,8 +733,18 @@ export const openFdaSearchTool: Tool<OpenFdaSearchInput, OpenFdaSearchOutput> =
                   country: record.country,
                   city: record.city,
                   stateCode: record.stateCode,
+                  ...(record.addressLine1 ? { addressLine1: record.addressLine1 } : {}),
+                  ...(record.addressLine2 ? { addressLine2: record.addressLine2 } : {}),
+                  ...(record.postalCode ? { postalCode: record.postalCode } : {}),
                   statusCode: record.statusCode,
+                  ...(record.regExpiryDateYear ? { regExpiryDateYear: record.regExpiryDateYear } : {}),
+                  ...(record.kNumber ? { kNumber: record.kNumber } : {}),
+                  ...(record.proprietaryNames?.length
+                    ? { proprietaryNames: record.proprietaryNames.slice(0, 32) }
+                    : {}),
                   establishmentTypes: record.establishmentTypes.slice(0, 64),
+                  ...(record.companyRoles?.length ? { companyRoles: record.companyRoles.slice(0, 16) } : {}),
+                  ...(record.isSpecificationDeveloper ? { isSpecificationDeveloper: true } : {}),
                   initialImporter: record.initialImporter,
                   productCodes: record.productCodes.slice(0, 64),
                   deviceFacts: record.deviceFacts,
@@ -712,6 +754,9 @@ export const openFdaSearchTool: Tool<OpenFdaSearchInput, OpenFdaSearchOutput> =
                     64,
                   ),
                   createdDate: record.createdDate,
+                  ...(record.officialCorrespondent
+                    ? { officialCorrespondent: record.officialCorrespondent }
+                    : {}),
                 })),
             }
           : {}),
@@ -1033,11 +1078,12 @@ export interface SamSearchInput {
   params: SamSearchParams;
 }
 export interface SamSearchOutput {
-  notices?: SamSourcesSought[];
+  notices: SamSourcesSought[];
 }
 
 /**
- * samgov.search —— SAM.gov Sources Sought 公开数据抽取（keyless CSV `datagov` 分区）；招标前**联邦意图**（P4）。
+ * samgov.search —— SAM.gov Contract Opportunities Sources Sought 公开数据抽取（keyless CSV `datagov`
+ * 分区）；招标前**联邦意图**（P4）。
  * required 治理：源含联系官具名字段（adapter 层已结构性剔除，不入绿库）→ personalData=true → §8.8 用途门 fail-closed
  * （未登记/SUSPENDED/用途不符即拒）。**keyless 无鉴权**（authRequired=false）。美国政府作品公共领域（署名非义务）。
  * 'intent'：Sources Sought intent 投影（US_FED_SOURCES_SOUGHT）以该用途经本工具。
@@ -1068,22 +1114,18 @@ export const samgovSearchTool: Tool<SamSearchInput, SamSearchOutput> = {
   },
   durableReplayResult: (result) => ({
     data: {
-      ...(result.data.notices
-        ? {
-            notices: result.data.notices.slice(0, 32).map((notice) => ({
-              noticeId: notice.noticeId,
-              title: notice.title,
-              department: notice.department,
-              subTier: notice.subTier,
-              office: notice.office,
-              postedDateIso: notice.postedDateIso,
-              naicsCode: notice.naicsCode,
-              responseDeadlineIso: notice.responseDeadlineIso,
-              popCountry: notice.popCountry,
-              link: notice.link,
-            })),
-          }
-        : {}),
+      notices: result.data.notices.slice(0, 32).map((notice) => ({
+        noticeId: notice.noticeId,
+        title: notice.title,
+        department: notice.department,
+        subTier: notice.subTier,
+        office: notice.office,
+        postedDateIso: notice.postedDateIso,
+        naicsCode: notice.naicsCode,
+        responseDeadlineIso: notice.responseDeadlineIso,
+        popCountry: notice.popCountry,
+        link: notice.link,
+      })),
     },
     costCents: result.costCents,
     degraded: result.degraded,
