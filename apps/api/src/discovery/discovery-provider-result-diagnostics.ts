@@ -94,7 +94,7 @@ function directoryFacts(
       ...(projectionCard ? {
         pageDigest: page.listingProjection!.pageDigest,
         cardDigest: projectionCard.digest,
-        ...(projectionCard.detailDigest && trace.method === 'deterministic' && failedClauses.length === 0
+        ...(projectionCard.detailDigest && failedClauses.length === 0
           ? { detailDigest: projectionCard.detailDigest }
           : {}),
       } : {}),

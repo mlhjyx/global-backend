@@ -28,6 +28,7 @@ import {
 } from './directory-card-contacts';
 
 export const DIRECTORY_LISTING_SCHEMA = 'directory-listing/v1';
+export const DIRECTORY_LISTING_MODEL_VERIFIED_PARSER_VERSION = 'directory-listing-model-verified/v1';
 export const DIRECTORY_LISTING_PRODUCER = 'directory.parse_cards';
 
 export function directoryCardEvidenceEnabled(): boolean {

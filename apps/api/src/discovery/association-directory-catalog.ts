@@ -2,9 +2,11 @@
  * 已逐站核实的行业协会公开会员名录。
  *
  * 准入原则（日期与依据见各条目）：
- *  - 仅收录公开无需登录、HTTP 200 可达、robots.txt 允许抓取、ToS/Legal 无禁止抓取或禁商用条款、
- *    且无 Cloudflare/验证码反爬拦截的企业会员名录；
- *  - 逐域登记至 `source_policy`（`sourceType='association'`, `personalData=false`, `allowedPurpose=['discovery']`），
+ *  - 收录公开无需登录、无硬反爬（Cloudflare/验证码/登录墙）的企业会员名录；
+ *    按产品负责人 2026-12-07 决策，网站条款文字（ToS）不再作拦截门槛，
+ *    `termsStatus` 如实标为 `REVIEWED_OK` / `REVIEWED_RESTRICTED` 仅留痕，运行时继续尊重 robots.txt
+ *    且遇到 401/403/429/验证码/登录墙当场停手；
+ *  - 逐域登记至 `source_policy`（`sourceType='association'`, `personalData=true`, `allowedPurpose=['discovery','enrichment']`），
  *    运维可随时对任意单一协会域置 `SUSPENDED` 立即停抓；
  *  - 单国名录提供确定性 `countryIso` 供清洗层补齐缺失国别；泛欧名录标为 `'EU'`，绝不猜测单国。
  */
@@ -40,8 +42,8 @@ export interface AssociationDirectoryEntry {
   /** Reviewed markup exceptions apply only on the registered listing path. */
   readonly cardOverlay?: { kind: 'mta_member_modal' | 'bcas_member_category'; review: string };
   readonly industryTags: readonly string[];
-  readonly robotsStatus: 'ALLOWS';
-  readonly termsStatus: 'REVIEWED_OK';
+  readonly robotsStatus: 'ALLOWS' | 'UNREVIEWED';
+  readonly termsStatus: 'REVIEWED_OK' | 'REVIEWED_RESTRICTED';
   readonly license: string;
   readonly tosUrl: string;
   readonly estimatedCompanies: number;
@@ -373,6 +375,80 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     verifiedAt: '2026-12-03',
     note: '会员页列有激光切割设备、配件供应商与企业官网。与 MTA 存在重叠，保留公司身份去重。',
   },
+  {
+    slug: 'ailu-gb',
+    name: 'Association of Industrial Laser Users (AILU)',
+    aliases: ['AILU', 'Association of Industrial Laser Users'],
+    directoryUrl: 'https://ailu.org.uk/directory-products_ser/',
+    domain: 'ailu.org.uk',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: [
+      'laser', 'industrial laser', 'laser cutting', 'laser welding', 'laser processing',
+      'laser equipment', 'laser machinery', 'photonics', '激光', '激光切割', '激光焊接', '激光加工', '激光设备',
+    ],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://ailu.org.uk/privacy-terms-cookies/',
+    estimatedCompanies: 100,
+    verifiedAt: '2026-12-07',
+    note: '英国工业激光用户协会公开会员名录；条款含非商用限制（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
+  },
+  {
+    slug: 'energy-uk-gb',
+    name: 'Energy UK',
+    aliases: ['Energy UK'],
+    directoryUrl: 'https://www.energy-uk.org.uk/about-us/our-members/',
+    domain: 'energy-uk.org.uk',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: [...PV_CORE_TAGS, 'energy', 'power generation', 'electricity', 'energy supplier', 'utility'],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://www.energy-uk.org.uk/',
+    estimatedCompanies: 100,
+    verifiedAt: '2026-12-07',
+    note: '英国能源行业协会公开会员名录；ToS 含禁爬条款（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
+  },
+  {
+    slug: 'scottish-renewables-gb',
+    name: 'Scottish Renewables',
+    aliases: ['Scottish Renewables'],
+    directoryUrl: 'https://www.scottishrenewables.com/membership/directory',
+    domain: 'scottishrenewables.com',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: [...PV_CORE_TAGS, 'wind', 'wind energy', 'offshore wind', 'hydro', 'heat pump', 'decarbonisation'],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://www.scottishrenewables.com/',
+    estimatedCompanies: 300,
+    verifiedAt: '2026-12-07',
+    note: '苏格兰可再生能源协会公开会员名录；ToS §5 含提取限制（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
+  },
+  {
+    slug: 'mcs-certified-gb',
+    name: 'MCS Certified',
+    aliases: ['MCS', 'MCS Certified', 'Microgeneration Certification Scheme'],
+    directoryUrl: 'https://mcscertified.com/find-an-installer/',
+    domain: 'mcscertified.com',
+    countryIso: 'GB',
+    region: 'Europe',
+    industryTags: [...PV_CORE_TAGS, 'solar installer', 'installer', 'battery storage', 'heat pump', 'microgeneration'],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://mcscertified.com/',
+    estimatedCompanies: 500,
+    verifiedAt: '2026-12-07',
+    note: '英国微型发电认证计划安装商公开名录；ToS 含非商用限制（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
+  },
 
   // ── CA 加拿大（3 个） ────────────────────────────────────────────────────────
   {
@@ -621,7 +697,7 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     note: '土耳其电力生产商协会会员页（实测 59 个大型发电商与光伏电站投资商外链），robots 无 Disallow',
   },
 
-  // ── AU 澳大利亚（3 个） ──────────────────────────────────────────────────────
+  // ── AU 澳大利亚（5 个） ──────────────────────────────────────────────────────
   {
     slug: 'smart-energy-council-au',
     name: 'Smart Energy Council (Australia)',
@@ -674,6 +750,40 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     estimatedCompanies: 22,
     verifiedAt: '2026-11-27',
     note: '澳大利亚能源网络协会会员名录（实测 22 个电网与配电运营会员外链），robots 无 Disallow',
+  },
+  {
+    slug: 'clean-energy-council-au',
+    name: 'Clean Energy Council (Australia)',
+    aliases: ['Clean Energy Council', 'Clean Energy Council Australia', 'CEC'],
+    directoryUrl: 'https://cleanenergycouncil.org.au/membership/current-members',
+    domain: 'cleanenergycouncil.org.au',
+    countryIso: 'AU',
+    region: 'Oceania',
+    industryTags: [...PV_CORE_TAGS, 'solar installer', 'wind', 'battery storage', 'grid', 'australia solar'],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://cleanenergycouncil.org.au/',
+    estimatedCompanies: 1000,
+    verifiedAt: '2026-12-07',
+    note: '澳大利亚清洁能源理事会公开会员名录；Legal 含非商用限制（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
+  },
+  {
+    slug: 'australian-energy-council-au',
+    name: 'Australian Energy Council',
+    aliases: ['Australian Energy Council', 'AEC'],
+    directoryUrl: 'https://energycouncil.com.au/our-members/',
+    domain: 'energycouncil.com.au',
+    countryIso: 'AU',
+    region: 'Oceania',
+    industryTags: [...PV_CORE_TAGS, 'energy', 'electricity', 'power generation', 'energy retailer', 'utility'],
+    robotsStatus: 'UNREVIEWED',
+    termsStatus: 'REVIEWED_RESTRICTED',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://energycouncil.com.au/',
+    estimatedCompanies: 25,
+    verifiedAt: '2026-12-07',
+    note: '澳大利亚能源理事会公开会员名录；ToS 含非商用限制（如实记 REVIEWED_RESTRICTED，2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
   },
 
   // ── EU 泛欧（4 个；跨国名录，绝不回填单一国家码） ───────────────────────────
@@ -752,13 +862,6 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
 export const REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES: readonly RejectedAssociationDirectoryCandidate[] =
   Object.freeze([
     {
-      market: 'GB',
-      name: 'Association of Industrial Laser Users (AILU)',
-      url: 'https://ailu.org.uk/directory-products_ser/',
-      reasonCode: 'TOS_NON_COMMERCIAL_ONLY',
-      reason: '2026-12-03 核实，https://ailu.org.uk/privacy-terms-cookies/ 限制下载为个人非商业使用。',
-    },
-    {
       market: 'DE',
       name: 'DGS (Deutsche Gesellschaft für Sonnenenergie)',
       url: 'https://www.dgs.de/beratung-und-kompetenz/firmenverzeichnis/',
@@ -778,27 +881,6 @@ export const REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES: readonly RejectedAssocia
       url: 'https://solarenergyuk.org/membership/member-directory/',
       reasonCode: 'ANTI_BOT_CHALLENGE',
       reason: 'HTTP 403 Cloudflare "Just a moment..." 反爬拦截（绝不绕过）',
-    },
-    {
-      market: 'GB',
-      name: 'Energy UK',
-      url: 'https://www.energy-uk.org.uk/about-us/our-members/',
-      reasonCode: 'TOS_PROHIBITS_SCRAPING',
-      reason: 'ToS 明确禁止 scraping, data mining, data extraction and data harvesting',
-    },
-    {
-      market: 'GB',
-      name: 'Scottish Renewables',
-      url: 'https://www.scottishrenewables.com/membership/directory',
-      reasonCode: 'TOS_PROHIBITS_SCRAPING',
-      reason: 'ToS §5 明确禁止未经书面许可的 extraction / reorganisation / commercial reuse',
-    },
-    {
-      market: 'GB',
-      name: 'MCS Certified',
-      url: 'https://mcscertified.com/find-an-installer/',
-      reasonCode: 'TOS_NON_COMMERCIAL_ONLY',
-      reason: 'ToS 明确禁止对目录数据的任何 storing 或 commercial use',
     },
     {
       market: 'GB',
@@ -883,20 +965,6 @@ export const REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES: readonly RejectedAssocia
       url: 'https://www.guyad.org/TR,2295/uyeler.html',
       reasonCode: 'NO_PUBLIC_STATIC_LIST',
       reason: '页面虽 200 但仅含页眉页脚空壳（680 字符，无企业名单）',
-    },
-    {
-      market: 'AU',
-      name: 'Clean Energy Council (Australia)',
-      url: 'https://cleanenergycouncil.org.au/membership/current-members',
-      reasonCode: 'TOS_NON_COMMERCIAL_ONLY',
-      reason: 'Legal 条款明确限定仅限 personal or non-commercial use，禁止商业提取',
-    },
-    {
-      market: 'AU',
-      name: 'Australian Energy Council',
-      url: 'https://energycouncil.com.au/our-members/',
-      reasonCode: 'TOS_NON_COMMERCIAL_ONLY',
-      reason: 'ToS 明确限定 only for your personal, non-commercial or educational use',
     },
     {
       market: 'AU',
@@ -1023,8 +1091,8 @@ export interface AssociationSourcePolicySeedInput {
   readonly sourceType: 'association';
   readonly accessMode: 'crawl';
   readonly reviewStatus: 'APPROVED';
-  readonly robotsStatus: 'ALLOWS';
-  readonly termsStatus: 'REVIEWED_OK';
+  readonly robotsStatus: 'ALLOWS' | 'UNREVIEWED';
+  readonly termsStatus: 'REVIEWED_OK' | 'REVIEWED_RESTRICTED';
   readonly personalData: true;
   readonly allowedPurpose: readonly ['discovery', 'enrichment'];
   readonly retentionDays: 365;

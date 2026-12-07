@@ -46,6 +46,7 @@ export const RECEIPT_FACT_MODEL_TASK_IDS = Object.freeze([
   "discovery.qualify_fit",
   "discovery.extract_company",
   "discovery.extract_list",
+  "discovery.extract_directory_members",
   "contact.find_decision_makers",
   "discovery.classify_trade_role",
 ] as const);

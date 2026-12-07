@@ -18,6 +18,7 @@ import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent } from '../email-deobfuscat
 import { contactImageOcrEnabled } from '../contact-image-ocr/config';
 import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import { canonicalizeSuppressionValue } from '../suppression-value';
+import { emailMatchesPersonV3, emailMatchesPersonV5 } from './website-personal-email';
 
 const MAX_DOM_VISIBLE_TEXT_CHARS = 1_000_000;
 const DOM_EXPLICIT_OBF_HINT_RE =
@@ -193,12 +194,36 @@ export function collectWebsitePersonalEmails(
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];
-  }).slice(0, 30);
+  }).slice(0, 100);
 }
 
-export function matchWebsiteMailbox(fullName: string, emails: readonly string[]): string | undefined {
-  const matches = emails.filter((email) => inferEmailPattern([{ fullName, email }]));
-  return matches.length === 1 ? matches[0] : undefined;
+export function matchWebsiteMailboxWithTier(
+  fullName: string,
+  emails: readonly string[],
+  companyName?: string,
+): { email: string; tier: 1 | 2 | 3 } | undefined {
+  // B3：严格分层判定，不取并集：
+  // 1) 既有 inferEmailPattern 优先，确保决策人路径原有唯一命中不因扩展规则变歧义而丢失；
+  // 2) v3 整词层优先于 v5；
+  // 3) 前两层均 0 命中时才进 v5。
+  const patternMatches = emails.filter((email) => Boolean(inferEmailPattern([{ fullName, email }])));
+  if (patternMatches.length === 1) return { email: patternMatches[0]!, tier: 1 };
+  if (patternMatches.length > 1) return undefined;
+
+  const v3Matches = emails.filter((email) => emailMatchesPersonV3(email, fullName, companyName));
+  if (v3Matches.length === 1) return { email: v3Matches[0]!, tier: 2 };
+  if (v3Matches.length > 1) return undefined;
+
+  const v5Matches = emails.filter((email) => emailMatchesPersonV5(email, fullName, companyName));
+  return v5Matches.length === 1 ? { email: v5Matches[0]!, tier: 3 } : undefined;
+}
+
+export function matchWebsiteMailbox(
+  fullName: string,
+  emails: readonly string[],
+  companyName?: string,
+): string | undefined {
+  return matchWebsiteMailboxWithTier(fullName, emails, companyName)?.email;
 }
 
 /** A single unambiguous format for this domain, inferred only from independently named sources. */

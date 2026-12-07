@@ -88,10 +88,26 @@ import { sharedSearchEngineHealth } from '../search-engine-health';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { companyProjectPageUrl } from '../website-profile/project-page-evidence';
 import {
+  MAX_CONTACTS_PER_DISCOVERY_ADAPTER,
   MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY,
   MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
   MAX_PUBLIC_WEB_DOMAINS_PER_QUERY,
 } from '../execution-envelope';
+import {
+  classifyContactBuyingRole,
+  prioritizeBuyingCommitteeContacts,
+} from '../../enrichment/buying-committee';
+import {
+  buildWebsiteAttributionIndex,
+  derivePendingNameFromPersonalEmail,
+  extractWebsitePagePeople,
+  formatUnassignedPersonalEmailName,
+  isCompanyFunctionalMailbox,
+  isPlaceholderPersonalEmail,
+  matchWebsitePersonalEmailWithIndex,
+  type WebsiteAttributionIndex,
+  type WebsitePageInput,
+} from './website-personal-email';
 import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { COUNTRY_ISO, lookupCountryIso } from '../vocab';
 import { sanitizeEvidenceUrl } from '../../common/evidence-ref';
@@ -118,6 +134,16 @@ import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
+import type { DirectoryPageFetch } from '../directory-page-receipts';
+import {
+  classifyFetchHealthOutcome,
+  classifyHttpGetHealthOutcome,
+  classifyRenderedHtmlHealthOutcome,
+  logSourceDomainHealth,
+  outcomeFromBlockSignal,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+} from '../source-domain-health';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
   buildDiscoveryCompanyResultLineage,
@@ -313,42 +339,55 @@ export class PublicWebDiscoveryProvider
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    const domainHealth = new SourceDomainHealthTracker();
 
-    // 有限并发判站，已授权的经营摘要只用于当前模型请求。
-    for (let i = 0; i < domains.length; i += JUDGE_CONCURRENCY) {
-      const batch = domains.slice(i, i + JUDGE_CONCURRENCY);
-      const settled = await Promise.allSettled(
-        batch.map((d) => this.mineDomain(d, candidates.get(d) ?? [], query, ctx)),
-      );
-      for (const [index, s] of settled.entries()) {
-        const domain = batch[index]!;
-        if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
-        if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
-        if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
-        if (s.status !== 'fulfilled') {
-          domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
-          continue;
-        }
-        const recordIndexes: number[] = [];
-        if (s.value.record) {
-          const key = s.value.record.domain ?? s.value.record.externalId;
-          if (!dedup.has(key)) {
-            recordIndexes.push(dedup.size);
-            domainOutcomes.set(domain, { recordIndex: dedup.size });
-            dedup.set(key, s.value.record);
-          } else {
-            domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_DUPLICATE_COMPANY' });
+    try {
+      // 有限并发判站，已授权的经营摘要只用于当前模型请求。
+      for (let i = 0; i < domains.length; i += JUDGE_CONCURRENCY) {
+        const batch = domains.slice(i, i + JUDGE_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          batch.map((d) => this.mineDomain(d, candidates.get(d) ?? [], query, ctx)),
+        );
+        for (const [index, s] of settled.entries()) {
+          const domain = batch[index]!;
+          if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
+          if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
+          if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
+          if (s.status !== 'fulfilled') {
+            domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
+            domainHealth.recordAttempt(domain, outcomeFromBlockSignal(resolveBlockSignalFromError(s.reason)));
+            continue;
           }
-        } else {
-          domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
-        }
-        if (s.value.collector) {
-          observations.push(s.value.collector.finish(recordIndexes));
-          extractionCalls.push(
-            s.value.failureReason === undefined ? {} : { failureReason: s.value.failureReason },
-          );
+          const recordIndexes: number[] = [];
+          if (s.value.record) {
+            const key = s.value.record.domain ?? s.value.record.externalId;
+            if (!dedup.has(key)) {
+              recordIndexes.push(dedup.size);
+              domainOutcomes.set(domain, { recordIndex: dedup.size });
+              dedup.set(key, s.value.record);
+              domainHealth.recordAttempt(
+                domain,
+                { succeeded: true, denied: false, blockSignal: 'none' },
+                { companies: 1 },
+              );
+            } else {
+              domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_DUPLICATE_COMPANY' });
+              domainHealth.recordAttempt(domain, { succeeded: true, denied: false, blockSignal: 'none' });
+            }
+          } else {
+            domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
+            domainHealth.recordAttempt(domain, outcomeFromBlockSignal(resolveBlockSignalFromError(s.value.failureReason)));
+          }
+          if (s.value.collector) {
+            observations.push(s.value.collector.finish(recordIndexes));
+            extractionCalls.push(
+              s.value.failureReason === undefined ? {} : { failureReason: s.value.failureReason },
+            );
+          }
         }
       }
+    } finally {
+      logSourceDomainHealth('public_web', domainHealth.summarize(), 'l0_discovery');
     }
     const records = [...dedup.values()];
     const lineage = buildDiscoveryCompanyResultLineage({
@@ -671,20 +710,76 @@ export class PublicWebDiscoveryProvider
     if (!company.domain) return { contacts: [], costCents: 0 };
     if (!this.deps.broker) return { contacts: [], costCents: 0 }; // fail-closed：无闸门不出网
     const base = `https://${company.domain}/`;
+    const domainHealth = new SourceDomainHealthTracker();
     const toolCtx = { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] };
-    const crawl = (url: string, contactCacheOnly?: true) => {
+    const crawl = async (url: string, contactCacheOnly?: true): Promise<{ data: CrawlResult; costCents: number }> => {
+      if (contactCacheOnly) {
+        return this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
+          'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal: ctx.signal });
+      }
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        return { data: { url, text: '' }, costCents: 0 };
+      }
+      let observedFetch: DirectoryPageFetch | undefined;
       const invoke = (signal?: AbortSignal) => this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
-        'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal });
-      return contactCacheOnly ? invoke(ctx.signal) : withContactRenderBudget(ctx.signal, invoke);
+        'crawl4ai.fetch', { url }, {
+          ...toolCtx,
+          signal,
+          onPageFetchHealth: (observed) => {
+            observedFetch = observed;
+          },
+        });
+      try {
+        const res = await withContactRenderBudget(ctx.signal, invoke);
+        domainHealth.recordAttempt(
+          company.domain!,
+          observedFetch
+            ? classifyFetchHealthOutcome(observedFetch)
+            : { succeeded: Boolean(res.data.text.trim()), denied: false, blockSignal: 'none' },
+        );
+        return res;
+      } catch (error) {
+        if (!isExecutionControlError(error) && !ctx.signal?.aborted) {
+          if (observedFetch) {
+            domainHealth.recordAttempt(company.domain!, classifyFetchHealthOutcome(observedFetch));
+          } else {
+            domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
+          }
+        }
+        throw error;
+      }
     };
-    const render = (url: string) => withContactRenderBudget(ctx.signal, signal =>
-      this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url }, { ...toolCtx, signal }));
+    const render = async (url: string) => {
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
+      }
+      try {
+        const res = await withContactRenderBudget(ctx.signal, signal =>
+          this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
+            'crawl4ai.render', { url }, { ...toolCtx, signal }));
+        const outcome = classifyRenderedHtmlHealthOutcome({
+          html: res.data.html,
+          robotsBlocked: res.data.robotsBlocked,
+          url: res.data.url || url,
+        });
+        domainHealth.recordAttempt(company.domain!, outcome);
+        if (outcome.denied && domainHealth.isDomainBlocked(company.domain!)) {
+          return { data: { url: res.data.url || url, html: '', robotsBlocked: false }, costCents: res.costCents };
+        }
+        return res;
+      } catch (error) {
+        if (!isExecutionControlError(error) && !ctx.signal?.aborted) {
+          domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
+        }
+        throw error;
+      }
+    };
     const pages: { url: string; text: string; html?: string }[] = [];
     const channelPages: ImpressumPage[] = [];
     const directoryEvidence: Array<{ url: string; text: string }> = [];
     const observedLinks = new Set<string>();
     const cached = context?.cachedPages;
+    try {
     for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
       if (ctx.signal?.aborted) break;
       const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
@@ -709,11 +804,23 @@ export class PublicWebDiscoveryProvider
     const officialByUrl = new Map<string, ReturnType<typeof officialContactPage>>();
     const readOfficial = async (url: string) => {
       attemptedOfficial.add(url);
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        missing.add(url);
+        return null;
+      }
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
           { url, respectRobots: true }, { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] });
-        if (data.blocked || data.status === 404 || data.status === 410) missing.add(url);
-        if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
+        const outcome = classifyHttpGetHealthOutcome({
+          status: data.status,
+          ok: data.ok,
+          blocked: data.blocked,
+          html: data.text,
+          url: data.finalUrl || url,
+        });
+        domainHealth.recordAttempt(company.domain!, outcome);
+        if (outcome.denied || data.blocked || data.status === 404 || data.status === 410) missing.add(url);
+        if (!outcome.denied && data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
           officialByUrl.set(url, page);
@@ -723,6 +830,7 @@ export class PublicWebDiscoveryProvider
         }
       } catch (error) {
         if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
+        domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
       }
       return null;
     };
@@ -730,8 +838,8 @@ export class PublicWebDiscoveryProvider
       const homeUrl = cached?.companyPages.find(url => isCompanyWebsitePageUrl(url, company.domain!) && new URL(url).pathname === '/') ?? base;
       const cachedHome = channelPages.find(page => page.url === homeUrl);
       let homeText = ctx.signal ? cachedHome?.text ?? '' : (await crawl(homeUrl)).data.text;
-      let homePage = await readOfficial(homeUrl);
-      if (ctx.signal && !homePage && !missing.has(homeUrl)) {
+      let homePage = domainHealth.isDomainBlocked(company.domain!) ? null : await readOfficial(homeUrl);
+      if (ctx.signal && !homePage && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
         const alt = new URL(homeUrl);
         alt.hostname = alt.hostname.startsWith('www.') ? alt.hostname.slice(4) : 'www.' + alt.hostname;
         homePage = await readOfficial(alt.href);
@@ -742,6 +850,9 @@ export class PublicWebDiscoveryProvider
         if (!homeText) homeText = homePage.text;
       }
       pages.push({ url: homeUrl, text: homeText.slice(0, 40_000) });
+      // Same-company technical floor: once the homepage is denied (401/403/429/captcha/login_wall/WAF),
+      // stop immediately and do not request contact/impressum pages or renders for this domain.
+      if (!domainHealth.isDomainBlocked(company.domain!)) {
       for (const link of extractSameSiteLinks(homeText, homeUrl)) observedLinks.add(link);
       const legal = legalPageCandidates(homePage?.url ?? homeUrl, [...observedLinks], {
         maxPages: MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
@@ -759,8 +870,9 @@ export class PublicWebDiscoveryProvider
         .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
       const needsRender: Array<Pick<(typeof candidates)[number], 'url' | 'kind'>> = [];
       for (const candidate of candidates) {
-        if (ctx.signal?.aborted) break;
+        if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
         const official = await readOfficial(candidate.url);
+        if (domainHealth.isDomainBlocked(company.domain!)) break;
         if (official) {
           pages.push(official);
           channelPages.push({ ...official, kind: candidate.kind });
@@ -768,16 +880,19 @@ export class PublicWebDiscoveryProvider
         }
         if (!missing.has(candidate.url)) needsRender.push(candidate);
       }
-      if (ctx.signal && !homeText.trim() && !missing.has(homeUrl)) needsRender.push({ url: homeUrl, kind: 'about' });
+      if (ctx.signal && !homeText.trim() && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
+        needsRender.push({ url: homeUrl, kind: 'about' });
+      }
       // Published links and verified cached paths take precedence over guessed paths.
       const known = new Set([...observedLinks, ...(cached?.companyPages ?? []), homeUrl]);
       const hasPublishedContact = channelPages.some(page => page.kind === 'contact' && page.html && hasContactForm(page.html));
       // Capture the other contact pages before waiting for an optional JS render.
       for (const candidate of needsRender) {
-        if (ctx.signal?.aborted) break;
+        if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
         if (ctx.signal && hasPublishedContact && !known.has(candidate.url)) continue;
         try {
           const rendered = await render(candidate.url);
+          if (domainHealth.isDomainBlocked(company.domain!)) break;
           if (rendered.data.robotsBlocked) continue;
           if (isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
@@ -787,7 +902,7 @@ export class PublicWebDiscoveryProvider
           let text = stripHtml(renderedHtml).slice(0, 40_000);
           let usedUrl = candidate.url;
           // 渲染文本过小（JS/同意墙页面）→ 再试 markdown 端点取更长文本；HTML 面仍用渲染结果。
-          if (text.trim().length < 300) {
+          if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
             try {
               const md = await crawl(candidate.url);
               const mdText = md.data.text.slice(0, 40_000);
@@ -797,12 +912,13 @@ export class PublicWebDiscoveryProvider
             }
           }
           // 仍过小 → 试尾斜杠变体（站点对 /impressum 回空壳、/impressum/ 才是真页面的既有案例）。
-          if (text.trim().length < 300) {
+          if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
             const toggled = candidate.url.endsWith('/')
               ? candidate.url.replace(/\/+$/u, '')
               : `${candidate.url}/`;
             try {
               const alt = await render(toggled);
+              if (domainHealth.isDomainBlocked(company.domain!)) break;
               if (!alt.data.robotsBlocked && !isCrawl4aiRenderEmptyHtml(alt.data.html)) {
                 const altText = stripHtml(alt.data.html).slice(0, 40_000);
                 if (altText.length > text.length) {
@@ -819,9 +935,10 @@ export class PublicWebDiscoveryProvider
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
           if (isExecutionControlError(error)) throw error;
-          if (error instanceof ToolPolicyDenied) continue;
+          if (error instanceof ToolPolicyDenied || domainHealth.isDomainBlocked(company.domain!)) continue;
           try {
             const p = await crawl(candidate.url);
+            if (domainHealth.isDomainBlocked(company.domain!)) break;
             const fallbackUrl =
               p.data.url && isCompanyWebsitePageUrl(p.data.url, company.domain!)
                 ? p.data.url
@@ -832,7 +949,7 @@ export class PublicWebDiscoveryProvider
             if (!fallbackOfficial && !attemptedOfficial.has(fallbackUrl) && !missing.has(fallbackUrl)) {
               fallbackOfficial = await readOfficial(fallbackUrl);
             }
-            if (!fallbackOfficial) {
+            if (!fallbackOfficial && !domainHealth.isDomainBlocked(company.domain!)) {
               const toggled = fallbackUrl.endsWith('/')
                 ? fallbackUrl.replace(/\/+$/u, '')
                 : `${fallbackUrl}/`;
@@ -856,11 +973,12 @@ export class PublicWebDiscoveryProvider
           }
         }
       }
+      }
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
     }
     for (const url of linkedCompanyPdfs([...observedLinks], company.domain)) {
-      if (ctx.signal?.aborted) break;
+      if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
       try {
         const result = await crawl(url);
         if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });
@@ -869,12 +987,14 @@ export class PublicWebDiscoveryProvider
       }
     }
 
+    const observedAt = new Date().toISOString();
     const emails = new Map<
       string,
       {
         value: string;
         sourceUrl: string;
         visibleText: string;
+        html?: string;
         ocrEvidence?: ImageOcrEvidenceMetadata;
         ocrVerification?: ImageOcrEmailVerificationRecord;
       }
@@ -883,12 +1003,17 @@ export class PublicWebDiscoveryProvider
       for (const value of collectWebsitePersonalEmails(
         company.domain, page.url, page.text, page.html,
       )) {
-        if (!emails.has(value)) emails.set(value, { value, sourceUrl: page.url, visibleText: page.text });
+        const existing = emails.get(value);
+        if (!existing) {
+          emails.set(value, { value, sourceUrl: page.url, visibleText: page.text, ...(page.html ? { html: page.html } : {}) });
+        } else if (!existing.html && page.html) {
+          existing.html = page.html;
+        }
       }
     }
 
     let ocrDiagnostics: Record<string, number> | undefined;
-    if (contactImageOcrEnabled()) {
+    if (contactImageOcrEnabled() && !domainHealth.isDomainBlocked(company.domain!)) {
       const htmlPagesForOcr = channelPages
         .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && isCompanyWebsitePageUrl(page.url, company.domain!)))
         .map((page) => {
@@ -901,8 +1026,10 @@ export class PublicWebDiscoveryProvider
           const pagePersonalEmails = collectWebsitePersonalEmails(
             company.domain!, page.url, page.text, page.html,
           );
-          const existingEmailsCount =
-            pageChannels.filter((c) => c.channel === 'email').length + pagePersonalEmails.length;
+          const existingEmailsCount = new Set([
+            ...pageChannels.filter((c) => c.channel === 'email').map((c) => c.value),
+            ...pagePersonalEmails,
+          ]).size;
           const existingPhonesCount = pageChannels.filter((c) => c.channel === 'phone').length;
           return {
             url: page.url,
@@ -940,6 +1067,7 @@ export class PublicWebDiscoveryProvider
             signal: ocrAbort.signal,
             purpose: ['discovery', 'enrichment'],
           };
+          let ocrAttrIndex: WebsiteAttributionIndex | null = null;
           let ocrResult: Awaited<ReturnType<typeof runContactImageOcrForPages>> | null = null;
           try {
             ocrResult = await runContactImageOcrForPages({
@@ -950,23 +1078,57 @@ export class PublicWebDiscoveryProvider
               pages: htmlPagesForOcr,
               signal: ocrAbort.signal,
               verifyEmail: context?.imageOcrEmailVerifier,
-              // M3：在付费验证前预检可落库性，避免下游必丢的人名邮箱（页面文本中无对应人名）消耗付费额度。
+              // S4：在付费验证前预检可落库性。非 personal 职能邮箱可经 page.ocrContacts 进公司渠道层；
+              // personal 邮箱必须能在官网对上具名人或推导/保留为有效待核个人联系人，否则不消耗付费验证额度。
               canPersistEmail: (candidateEmail, sourcePageUrl) => {
                 const cleaned = cleanEmail(candidateEmail);
-                if (!cleaned) return false;
-                if (isRecruitmentMailbox(candidateEmail)) return false;
+                if (!cleaned || isRecruitmentMailbox(candidateEmail)) return false;
+                const companyDomain = canonicalizeSuppressionValue('domain', company.domain ?? '');
+                if (!companyDomain || !onCompanyDomain(cleaned.value, companyDomain)) {
+                  return cleaned.kind !== 'personal' && isBusinessRoleMailbox(candidateEmail);
+                }
                 if (cleaned.kind !== 'personal' || isBusinessRoleMailbox(candidateEmail)) {
                   return true;
                 }
                 const sourcePage = pages.find((p) => p.url === sourcePageUrl);
-                return (
-                  buildPublicContacts(company.domain!, [
-                    {
-                      value: candidateEmail,
-                      sourceUrl: sourcePageUrl,
-                      visibleText: sourcePage?.text ?? '',
-                    },
-                  ]).length > 0
+                if (
+                  isPlaceholderPersonalEmail(cleaned.value, sourcePage?.text) ||
+                  isCompanyFunctionalMailbox(cleaned.value, companyDomain, company.name)
+                ) {
+                  return false;
+                }
+                if (!ocrAttrIndex) {
+                  const seedEmails = new Set<string>([...emails.keys(), cleaned.value]);
+                  const people = extractWebsitePagePeople(pages, seedEmails, {
+                    name: company.name,
+                    domain: companyDomain,
+                  });
+                  ocrAttrIndex = buildWebsiteAttributionIndex({
+                    people,
+                    pages,
+                    company: { name: company.name, domain: companyDomain },
+                  });
+                }
+                if (
+                  matchWebsitePersonalEmailWithIndex({
+                    email: cleaned.value,
+                    sourceUrl: sourcePageUrl,
+                    index: ocrAttrIndex,
+                    pages,
+                  })
+                ) {
+                  return true;
+                }
+                return Boolean(
+                  derivePendingNameFromPersonalEmail(cleaned.value, companyDomain, company.name, {
+                    visibleText: sourcePage?.text,
+                  }) ||
+                    formatUnassignedPersonalEmailName(
+                      cleaned.value,
+                      companyDomain,
+                      company.name,
+                      sourcePage?.text,
+                    ),
                 );
               },
               fetchImage: async (imageUrl, candidate, fetchSignal) => {
@@ -1067,6 +1229,7 @@ export class PublicWebDiscoveryProvider
                   value: emailItem.value,
                   sourceUrl: emailItem.pageUrl,
                   visibleText: sourcePage?.text ?? '',
+                  ...(sourcePage?.html ? { html: sourcePage.html } : {}),
                   ocrEvidence: emailItem.evidence,
                   ...(emailItem.verificationRecord ? { ocrVerification: emailItem.verificationRecord } : {}),
                 });
@@ -1081,20 +1244,47 @@ export class PublicWebDiscoveryProvider
       }
     }
 
-    // A1：公司级渠道（role 邮箱/总机/表单）——A4 company_contact_channel 的输入；personal 已在装配层剔除。
+    // PR-3 + S1：先装配全部官网个人联系人（超 25 人按每批 25 拆分到 additionalContactBatches 分批入库，
+    // 绝不把已对上姓名和职务的实名员工降级塞进 company_contact_channel）；
+    // 再把未被联系人层认领的同域非 personal 邮箱、职能邮箱/总机/表单收入 company_contact_channel。
+    const allContacts = buildPublicContacts(company.domain, [...emails.values()], {
+      companyName: company.name,
+      pages,
+      observedAt,
+    });
+    const claimedPersonalEmails = new Set(
+      allContacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
+    );
     const companyChannels = collectCompanyChannels({
       domain: company.domain,
       country: company.country,
       companyName: company.name,
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
+      excludeEmails: claimedPersonalEmails,
     });
+    const firstBatch = allContacts.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
+    const additionalContactBatches: ProviderContactRecord[][] = [];
+    for (
+      let offset = MAX_CONTACTS_PER_DISCOVERY_ADAPTER;
+      offset < allContacts.length;
+      offset += MAX_CONTACTS_PER_DISCOVERY_ADAPTER
+    ) {
+      additionalContactBatches.push(
+        allContacts.slice(offset, offset + MAX_CONTACTS_PER_DISCOVERY_ADAPTER),
+      );
+    }
+    domainHealth.addYield(company.domain, { contacts: allContacts.length });
     return {
       directoryEvidence,
-      contacts: buildPublicContacts(company.domain, [...emails.values()]),
+      contacts: firstBatch,
+      ...(additionalContactBatches.length ? { additionalContactBatches } : {}),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
       ...(ocrDiagnostics ? { diagnostics: ocrDiagnostics } : {}),
     };
+    } finally {
+      logSourceDomainHealth('public_web', domainHealth.summarize(), 'l2_contacts');
+    }
   }
 
   // ── 邮箱验证（语法 + MX；诚实上限 RISKY）─────────────────────────────────
@@ -1235,41 +1425,173 @@ function isStorableSourceUrl(url: string): boolean {
     !/(?:^|[^a-z0-9])sk-[a-z0-9_-]{6,}/iu.test(url) && isContactFreeText(url.replace(/_/gu, ' '));
 }
 
-/** 公开个人邮箱保留来源，职能邮箱与总机由公司渠道装配器单独处理。 */
+export const MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY = 200 as const;
+
+export interface BuildPublicContactsOptions {
+  readonly companyName?: string;
+  readonly pages?: readonly WebsitePageInput[];
+  readonly observedAt?: string;
+  /** 单公司最多产出的官网个人联系人数；默认 200（超过 25 时由 discoverContacts 按 25/批分批落库，不丢实名员工）。 */
+  readonly cap?: number;
+}
+
+/**
+ * 官网公开个人邮箱装配器（PR-3）：
+ *  - 严格限定公司域名（第三方域邮箱一律拒收）；
+ *  - 分层归属：v3 整词优先于 v5；跨页仅允许 v3 整词或 v5 的 4 种形式（G[0]+S/S+G[0]/G+S/S+G）；
+ *    G+S[0]、G[0]+M[0]+S 与字面全名兜底仅限同卡/同页；
+ *  - 对不上页面具名人的非占位/非职能个人邮箱：按 #1315 推导待核姓名（单名待核须在页面正文中出现过），
+ *    仍无法拼出常规姓名但分类为 `personal` 的保留为未归属待核个人邮箱，绝不静默丢弃也不塞进公司渠道层；
+ *  - S1：默认安全上界提升至 200，超过 25 人时由 `discoverContacts` 拆批落入 `canonical_contact`。
+ */
 export function buildPublicContacts(
   domain: string,
   emails: ReadonlyArray<
     Pick<PublicContact, 'value' | 'sourceUrl'> & {
       visibleText: string;
+      html?: string;
       ocrEvidence?: ImageOcrEvidenceMetadata;
       ocrVerification?: ImageOcrEmailVerificationRecord;
     }
   >,
+  options?: BuildPublicContactsOptions,
 ): ProviderContactRecord[] {
   const companyDomain = canonicalizeSuppressionValue('domain', domain);
   if (!companyDomain) return [];
-  return emails.flatMap((entry) => {
-    const email = cleanEmail(entry.value);
+  const cap = options?.cap ?? MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY;
+  const observedAt = options?.observedAt ?? new Date().toISOString();
+
+  // 合并全部可用页面上下文（同页 + 跨页），同一 URL 优先保留含 HTML 与更长文本的版本。
+  const pageByUrl = new Map<string, WebsitePageInput>();
+  const registerPage = (page: WebsitePageInput): void => {
+    const existing = pageByUrl.get(page.url);
+    if (!existing) {
+      pageByUrl.set(page.url, page);
+      return;
+    }
+    const mergedHtml = existing.html ?? page.html;
+    const mergedText = page.text.length > existing.text.length ? page.text : existing.text;
+    pageByUrl.set(page.url, {
+      url: page.url,
+      text: mergedText,
+      ...(mergedHtml ? { html: mergedHtml } : {}),
+    });
+  };
+  for (const page of options?.pages ?? []) registerPage(page);
+  for (const entry of emails) {
+    registerPage({
+      url: entry.sourceUrl,
+      text: entry.visibleText,
+      ...(entry.html ? { html: entry.html } : {}),
+    });
+  }
+  const mergedPages = [...pageByUrl.values()];
+
+  const validEntries: Array<{
+    email: string;
+    sourcePage: string;
+    rawSourceUrl: string;
+    visibleText: string;
+    ocrEvidence?: ImageOcrEvidenceMetadata;
+    ocrVerification?: ImageOcrEmailVerificationRecord;
+  }> = [];
+  const seenEmails = new Set<string>();
+  for (const entry of emails) {
+    const cleaned = cleanEmail(entry.value);
     const sourcePage = provenanceUrl(entry.sourceUrl);
-    if (!email || email.kind !== 'personal' || !sourcePage || !onCompanyDomain(email.value, companyDomain)) return [];
-    if (isBusinessRoleMailbox(email.value) || isRecruitmentMailbox(email.value)) return [];
-    const local = email.value.split('@')[0]!;
-    if (!/^[a-z]+[._-][a-z]+$/iu.test(local)) return [];
-    const fullName = local.split(/[._-]/u).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(' ');
-    // A mailbox cannot provide its own independent name evidence.
-    const visible = entry.visibleText.replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu, ' ').toLowerCase();
-    if (!visible.includes(fullName.toLowerCase())) return [];
-    return [{
-      observationRef: sourcePage + '#' + email.value,
-      externalId: `${companyDomain}:${email.value}`,
-      fullName,
-      email: email.value,
-      personalData: true,
+    if (!cleaned || !sourcePage || !onCompanyDomain(cleaned.value, companyDomain)) continue;
+    if (isBusinessRoleMailbox(cleaned.value) || isRecruitmentMailbox(cleaned.value)) continue;
+    if (seenEmails.has(cleaned.value)) continue;
+    seenEmails.add(cleaned.value);
+    validEntries.push({
+      email: cleaned.value,
       sourcePage,
-      ...(entry.ocrEvidence ? { emailOcrEvidence: entry.ocrEvidence } : {}),
-      ...(entry.ocrVerification ? { emailOcrVerification: entry.ocrVerification } : {}),
-    }];
-  }).slice(0, 5);
+      rawSourceUrl: entry.sourceUrl,
+      visibleText: pageByUrl.get(entry.sourceUrl)?.text ?? entry.visibleText,
+      ...(entry.ocrEvidence ? { ocrEvidence: entry.ocrEvidence } : {}),
+      ...(entry.ocrVerification ? { ocrVerification: entry.ocrVerification } : {}),
+    });
+  }
+  if (validEntries.length === 0) return [];
+
+  const companyEmailSet = new Set(validEntries.map((item) => item.email));
+  const companyInfo = { name: options?.companyName, domain: companyDomain };
+  const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo);
+  const attributionIndex = buildWebsiteAttributionIndex({
+    people,
+    pages: mergedPages,
+    company: companyInfo,
+  });
+
+  const verifiedContacts: ProviderContactRecord[] = [];
+  const pendingContacts: ProviderContactRecord[] = [];
+
+  for (const item of validEntries) {
+    const matched = matchWebsitePersonalEmailWithIndex({
+      email: item.email,
+      sourceUrl: item.rawSourceUrl,
+      index: attributionIndex,
+      pages: mergedPages,
+    });
+    if (matched) {
+      const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
+      const personSourcePage = provenanceUrl(matched.sourcePage) ?? item.sourcePage;
+      verifiedContacts.push({
+        observationRef: item.sourcePage + '#' + item.email,
+        externalId: `${companyDomain}:${item.email}`,
+        fullName: matched.fullName,
+        ...(matched.title ? { title: matched.title } : {}),
+        ...(roleCls?.department ? { department: roleCls.department } : {}),
+        ...(roleCls?.seniority ? { seniority: roleCls.seniority } : {}),
+        ...(roleCls?.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
+        ...(roleCls ? { isTargetRole: roleCls.isTargetRole } : {}),
+        email: item.email,
+        ...(matched.phone ? { phone: matched.phone } : {}),
+        personalData: true,
+        sourcePage: personSourcePage,
+        emailSourcePage: item.sourcePage,
+        observedAt,
+        ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
+        ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
+      });
+      continue;
+    }
+
+    if (
+      isPlaceholderPersonalEmail(item.email, item.visibleText) ||
+      isCompanyFunctionalMailbox(item.email, companyDomain, options?.companyName)
+    ) {
+      continue;
+    }
+    const derivedName =
+      derivePendingNameFromPersonalEmail(item.email, companyDomain, options?.companyName, {
+        visibleText: item.visibleText,
+      }) ??
+      formatUnassignedPersonalEmailName(
+        item.email,
+        companyDomain,
+        options?.companyName,
+        item.visibleText,
+      );
+    if (!derivedName) continue;
+    pendingContacts.push({
+      observationRef: item.sourcePage + '#' + item.email,
+      externalId: `${companyDomain}:${item.email}`,
+      fullName: derivedName,
+      email: item.email,
+      personalData: true,
+      identityReview: 'PENDING',
+      sourcePage: item.sourcePage,
+      emailSourcePage: item.sourcePage,
+      observedAt,
+      ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
+      ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
+    });
+  }
+
+  const orderedVerified = prioritizeBuyingCommitteeContacts(verifiedContacts, cap);
+  if (orderedVerified.length >= cap) return orderedVerified;
+  return [...orderedVerified, ...pendingContacts.slice(0, cap - orderedVerified.length)];
 }
 
 /**

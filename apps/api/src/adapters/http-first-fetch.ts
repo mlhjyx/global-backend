@@ -2,7 +2,7 @@ import { captureSellerPublicContactSection } from './seller-public-contact-chann
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { sitemapEvidenceUrl } from './sitemap-navigation';
-import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON } from './static-page-evidence';
+import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON, type StaticPageBlockSignal } from './static-page-evidence';
 import { extractPageEvidenceBlocks, formatPageEvidence, publicEvidencePageTitle, publicEvidenceSourceUrl, PAGE_EVIDENCE_PARSER_VERSION, type PageEvidence } from './page-evidence-blocks';
 import type { PublicHttpScope } from './public-http-pool';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
@@ -172,8 +172,16 @@ export interface HttpFirstOptions {
   /** Site-level evidence reads only. Exact page consumers leave this unset. */
   sitemapRoots?: readonly string[];
   onHttpOutcome?: (outcome: PageHttpOutcome) => void;
+  onHttpStatus?: (status: number) => void;
   onResponseUrl?: (url: string) => void;
-  onStaticDecision?: (decision: 'denied' | typeof RENDER_REASON, canonicalUrl: string) => void;
+  onStaticDecision?: (
+    decision: 'denied' | typeof RENDER_REASON,
+    canonicalUrl: string,
+    blockSignal?: StaticPageBlockSignal,
+    errorPage?: boolean,
+  ) => void;
+  /** Observe-only block signal hint for directory page telemetry; never blocks or drops pages. */
+  onObservedBlockSignal?: (blockSignal: StaticPageBlockSignal) => void;
   /** Evidence mode: no redirects or cached text from the normal fetch path. */
   exactUrl?: boolean;
   /** Broker policy, pacing and robots admission before every permitted redirect hop. */
@@ -414,8 +422,11 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
   const canonicalUrl = canonicalPageUrl(context.pageUrl);
   const assessment = assessStaticPage(html, canonicalUrl);
   if (assessment.decision === 'denied') {
-    options.onStaticDecision?.('denied', canonicalUrl);
+    options.onStaticDecision?.('denied', canonicalUrl, assessment.blockSignal, assessment.errorPage);
     return null;
+  }
+  if (assessment.blockSignal) {
+    options.onObservedBlockSignal?.(assessment.blockSignal);
   }
   if (options.inspectDocument || options.evidenceBlocks) {
     const { document } = parseHTML(html);
@@ -618,7 +629,10 @@ export async function fetchPageHttpFirst(
   const fetched = await fetchHtmlSafely(url, options, sendValidators);
   if (cache) recordAcquisitionCacheUse('http_first', url, fetched?.status === 304 && cached !== null);
   options.hooks?.signal?.throwIfAborted();
-  if (fetched) options.onResponseUrl?.(canonicalPageUrl(fetched.finalUrl ?? url));
+  if (fetched) {
+    options.onResponseUrl?.(canonicalPageUrl(fetched.finalUrl ?? url));
+    if (typeof fetched.status === 'number') options.onHttpStatus?.(fetched.status);
+  }
   if (fetched?.status && fetched.status !== 304 && (fetched.status < 200 || fetched.status >= 300)) {
     const status = fetched.status;
     if ([401, 403, 407, 429].includes(status)) options.onHttpOutcome?.({ kind: 'denied', reason: 'http_denied', status });
@@ -671,11 +685,11 @@ export async function fetchPageHttpFirst(
 type PageHttpOutcome =
   | { kind: 'error'; reason: 'timeout' | 'network' | 'upstream_5xx' | 'http_status'; status?: number }
   | { kind: 'empty'; reason: 'not_found' | 'unsupported_type' | 'no_evidence'; status?: number; renderReason?: typeof RENDER_REASON }
-  | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'egress_blocked' | 'redirect_scope';
-      status?: number; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
+  | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'error_page' | 'egress_blocked' | 'redirect_scope';
+      status?: number; blockSignal?: StaticPageBlockSignal; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
 
 export type AdmittedPageResult =
-  | { kind: 'page'; canonicalUrl: string; page: HttpFirstPage }
+  | { kind: 'page'; canonicalUrl: string; page: HttpFirstPage; status?: number; blockSignal?: StaticPageBlockSignal }
   | (PageHttpOutcome & { canonicalUrl: string })
   | { kind: 'denied'; reason: 'invalid_url'; canonicalUrl: null; cause?: undefined }
   | { kind: 'cancelled'; canonicalUrl: string };
@@ -688,6 +702,8 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
     return { kind: 'denied', canonicalUrl: null, reason: 'invalid_url' };
   let canonicalUrl = canonicalPageUrl(parsed.href);
   let outcome: PageHttpOutcome | undefined;
+  let httpStatus: number | undefined;
+  let blockSignal: StaticPageBlockSignal | undefined;
   const admitNext = async (next: string) => {
     const target = new URL(next);
     const publicWebsiteAlias = !parsed.port && isCompanyWebsitePageUrl(next, parsed.hostname) &&
@@ -696,6 +712,7 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
     return (options.checkRedirectAllowed ?? admit)(next);
   };
   let decision: 'denied' | typeof RENDER_REASON | undefined;
+  let staticErrorPage = false;
   try {
     options.hooks?.signal?.throwIfAborted();
     if (!await admit(canonicalUrl)) {
@@ -704,12 +721,32 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
     }
     const page = await fetchPage(canonicalUrl, { ...options, checkRedirectAllowed: admitNext,
       onHttpOutcome: value => { outcome = value; },
+      onHttpStatus: value => { httpStatus = value; },
       onResponseUrl: final => { canonicalUrl = final; },
-      onStaticDecision: (value, target) => { decision = value; canonicalUrl = target; } });
+      onObservedBlockSignal: signal => { blockSignal = signal; },
+      onStaticDecision: (value, target, signal, errorPage) => {
+        decision = value;
+        canonicalUrl = target;
+        blockSignal = signal;
+        staticErrorPage = Boolean(errorPage);
+      } });
     options.hooks?.signal?.throwIfAborted();
-    if (page) return { kind: 'page', canonicalUrl: page.canonicalUrl ?? canonicalUrl, page };
+    if (page) {
+      return {
+        kind: 'page',
+        canonicalUrl: page.canonicalUrl ?? canonicalUrl,
+        page,
+        ...(httpStatus !== undefined ? { status: httpStatus } : {}),
+        ...(blockSignal ? { blockSignal } : {}),
+      };
+    }
     if (outcome) return { ...outcome, canonicalUrl };
-    if (decision === 'denied') return { kind: 'denied', reason: 'waf', canonicalUrl };
+    if (decision === 'denied') {
+      if (staticErrorPage && !blockSignal) {
+        return { kind: 'denied', reason: 'error_page', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}) };
+      }
+      return { kind: 'denied', reason: 'waf', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}), ...(blockSignal ? { blockSignal } : {}) };
+    }
     if (decision === RENDER_REASON && options.sitemapRoots?.length && !options.exactUrl && !options.hooks?.dispatchDiscoveryV3Wire) {
       const deadline = AbortSignal.timeout(8_000);
       const hooks = { ...options.hooks, signal: options.hooks?.signal ? AbortSignal.any([options.hooks.signal, deadline]) : deadline };
@@ -728,7 +765,7 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
         if (child.kind !== 'empty') return child;
       }
     }
-    return { kind: 'empty', reason: 'no_evidence', canonicalUrl, ...(decision ? { renderReason: decision } : {}) };
+    return { kind: 'empty', reason: 'no_evidence', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}), ...(decision ? { renderReason: decision } : {}) };
   } catch (error) {
     if (options.hooks?.signal?.aborted) {
       const reason = options.hooks.signal.reason;

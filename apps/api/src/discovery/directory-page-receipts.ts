@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import type { DirectoryRobotsDecision } from '../adapters/directory-robots-policy';
 import type { DirectoryCardPageGate, DirectoryListingEvidence, DirectoryListingProjection } from './directory-card-evidence';
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
+import type { StaticPageBlockSignal } from '../adapters/static-page-evidence';
+import type { DirectoryPageHealth } from './directory-source-health';
+import type { SourceDomainHealthLedgerEntry } from './source-domain-health';
 
 export const MAX_DIRECTORY_PAGE_ATTEMPTS = 128;
 
@@ -11,13 +14,17 @@ export function directoryPageReceiptsEnabled(): boolean {
 
 type FetchReason = Extract<AdmittedPageResult, { reason: string }>['reason'] |
   'read' | 'cancelled' | 'rendered' | 'render_disabled' | 'render_empty' | 'render_failed' |
-  'pdf' | 'pdf_empty' | 'rate_limit' | 'not_dispatched' | 'broker_error' | 'artifact_subject_hold';
+  'pdf' | 'pdf_empty' | 'rate_limit' | 'not_dispatched' | 'broker_error' | 'artifact_subject_hold' |
+  'domain_blocked';
 
 export interface DirectoryPageFetch {
   status: AdmittedPageResult['kind'];
   reason: FetchReason;
   url?: string | null;
   httpStatus?: number;
+  blockSignal?: StaticPageBlockSignal;
+  /** When `reason === 'domain_blocked'`, records which prior hard block tripped the breaker without emitting a fake httpStatus/blockSignal. */
+  domainBlockedBy?: import('./source-domain-health').BreakerDomainBlockReason;
 }
 
 export interface DirectoryPageObserver {
@@ -27,6 +34,12 @@ export interface DirectoryPageObserver {
   onFetch(fetch: DirectoryPageFetch): void;
   onListing?(listing: DirectoryListingEvidence): void;
 }
+
+export type DirectoryModelVerificationSummary = {
+  rawMembers: number;
+  verifiedMembers: number;
+  droppedFields: Record<string, number>;
+};
 
 export interface DirectoryPageReceipt {
   ordinal: number;
@@ -41,6 +54,7 @@ export interface DirectoryPageReceipt {
   batchFailure?: 'before_raw_commit';
   listingProjection?: DirectoryListingProjection;
   cardRejections?: { ordinal: number; cardKey?: string; clause: string }[];
+  modelVerification?: DirectoryModelVerificationSummary;
   url: string | null;
   pageKey: string | null;
   canonicalUrl?: string | null;
@@ -52,6 +66,8 @@ export interface DirectoryPageReceipt {
   rejectedCount: number;
   selectedCount: number;
   returnedCount: number;
+  health?: DirectoryPageHealth;
+  domainHealth?: SourceDomainHealthLedgerEntry;
   outcome: 'budget' | 'cancelled' | 'policy' | 'fetch' | 'thin' | 'extraction_failed' |
     'not_directory' | 'extraction_empty' | 'filtered' | 'deduplicated_or_limited' | 'returned';
 }

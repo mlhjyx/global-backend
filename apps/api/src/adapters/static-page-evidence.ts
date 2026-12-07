@@ -1,7 +1,7 @@
 import { parseHTML } from 'linkedom';
 import { extractJsonLdFacts, extractTitle, extractVisibleBodyText } from '../discovery/streaming/raw-html-parser';
 import { hasSpaShellMarkerLinear } from '../shared-facts/cookie-consent-hygiene';
-import { isHardWafOrErrorText } from '../shared-facts/website-summary-hygiene';
+import { isHardErrorPageText, isHardWafChallengeText } from '../shared-facts/website-summary-hygiene';
 
 export function evidenceRenderEnabled(): boolean {
   return process.env.EVIDENCE_RENDER_POLICY !== 'static_only';
@@ -9,6 +9,40 @@ export function evidenceRenderEnabled(): boolean {
 
 export const RENDER_REASON = 'js_shell_missing_evidence' as const;
 export type StaticPageDecision = 'static' | 'denied' | typeof RENDER_REASON;
+export type StaticPageBlockSignal = 'captcha' | 'login_wall' | 'waf';
+
+const CAPTCHA_EXPLICIT_RE =
+  /\b(?:captcha\s+required|(?:complete|solve)\s+(?:the\s+)?captcha|bot\s+verification|verif(?:y|ying)\s+(?:that\s+)?you\s+are\s+human|confirm(?:ing)?\s+(?:that\s+)?you\s+are\s+human|are\s+you\s+a\s+robot|complete\s+the\s+security\s+check|sicherheits[üu]berpr[üu]fung)\b/iu;
+const CAPTCHA_TITLE_EXACT_RE = /^(?:captcha|bot\s+verification|human\s+verification|security\s+check)$/iu;
+const CAPTCHA_WIDGET_HTML_RE =
+  /\b(?:waf-nc-h5-mask|cf-turnstile|h-captcha|g-recaptcha|arkoselabs|geetest_captcha|captcha-delivery)\b/iu;
+const LOGIN_WALL_HEAD_RE =
+  /\b(?:login\s+required|sign\s+in\s+to\s+continue|please\s+(?:log|sign)\s+in\s+to\s+(?:view|access|continue)|members[- ]only\s+login|member\s+login\s+required)\b/iu;
+const LOGIN_WALL_THIN_RE =
+  /\b(?:ledenlogin|mitglieder[- ]?login|member\s+login|sign\s+in|log\s+in\s+to\s+your\s+account)\b/iu;
+
+export function detectPageBlockSignal(
+  title: string | null | undefined,
+  visible: string,
+  html?: string,
+): StaticPageBlockSignal | undefined {
+  const cleanTitle = (title ?? '').replace(/\s+/gu, ' ').trim();
+  const head = visible.slice(0, 600);
+  const lead = visible.slice(0, 1500);
+  const isCaptcha =
+    CAPTCHA_TITLE_EXACT_RE.test(cleanTitle) ||
+    CAPTCHA_EXPLICIT_RE.test(cleanTitle) ||
+    (visible.length < 3000 && CAPTCHA_EXPLICIT_RE.test(head)) ||
+    (visible.length < 1000 && typeof html === 'string' && CAPTCHA_WIDGET_HTML_RE.test(html.slice(0, 100_000)));
+  if (isCaptcha) return 'captcha';
+  const isLoginWall =
+    LOGIN_WALL_HEAD_RE.test(cleanTitle) ||
+    (visible.length < 3000 && LOGIN_WALL_HEAD_RE.test(visible.slice(0, 500))) ||
+    (visible.length < 1200 && (LOGIN_WALL_THIN_RE.test(cleanTitle) || LOGIN_WALL_THIN_RE.test(visible.slice(0, 300))));
+  if (isLoginWall) return 'login_wall';
+  if (isHardWafChallengeText(cleanTitle) || isHardWafChallengeText(lead)) return 'waf';
+  return undefined;
+}
 
 export function canonicalPageUrl(url: string): string {
   const parsed = new URL(url);
@@ -53,10 +87,27 @@ function hasEmptyAppMount(html: string): boolean {
 
 /** Local scalar fields only. No context resolution, Person records, or external dereferences. */
 export function assessStaticPage(html: string, url: string) {
+  const title = extractTitle(html);
   const visible = extractVisibleBodyText(html);
-  const blocked = isHardWafOrErrorText(extractTitle(html)) ||
-    isHardWafOrErrorText(visible.slice(0, 1500)) ||
-    /(?:login required|sign in to continue|captcha required)/iu.test(visible.slice(0, 500));
+  const explicitBlockMatch = /(?:(captcha required)|(login required|sign in to continue))/iu.exec(visible.slice(0, 500));
+  const hardWafChallenge =
+    isHardWafChallengeText(title) ||
+    isHardWafChallengeText(visible.slice(0, 1500)) ||
+    Boolean(explicitBlockMatch);
+  const hardErrorPage =
+    !hardWafChallenge &&
+    (isHardErrorPageText(title) || isHardErrorPageText(visible.slice(0, 1500)));
+  const blocked = hardWafChallenge || hardErrorPage;
+  // Observe-only telemetry hint for directory page receipts/health; never alters `decision`.
+  const blockSignal =
+    detectPageBlockSignal(title, visible, html) ??
+    (explicitBlockMatch?.[1]
+      ? 'captcha'
+      : explicitBlockMatch?.[2]
+        ? 'login_wall'
+        : hardWafChallenge
+          ? 'waf'
+          : undefined);
   const facts = extractJsonLdFacts(html);
   const substantive = [...facts.products, ...facts.descriptions.filter(text => text.trim().length >= 80)];
   const structured = [...facts.organizationNames, ...substantive]
@@ -66,5 +117,12 @@ export function assessStaticPage(html: string, url: string) {
     : !substantive.length && visible.length < 200 && highValuePage(url) &&
       (hasSpaShellMarkerLinear(html) || (visible.length < 50 && hasEmptyAppMount(html)))
       ? RENDER_REASON : 'static';
-  return { decision, structured, visible, substantive: substantive.length > 0 };
+  return {
+    decision,
+    ...(blockSignal ? { blockSignal } : {}),
+    ...(hardErrorPage ? { errorPage: true as const } : {}),
+    structured,
+    visible,
+    substantive: substantive.length > 0,
+  };
 }

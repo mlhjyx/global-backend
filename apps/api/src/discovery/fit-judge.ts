@@ -35,6 +35,7 @@ import type { JudgePanelMode } from './judgment/panel';
 import { recordJudgment } from './judgment/judgment-record';
 import { enforceCorroboration, judgeCorroborationMode } from './judgment/corroboration';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt } from './company-freshness';
 import {
   crossSourceEvidenceSummary,
   currentEvidenceBundle,
@@ -171,6 +172,12 @@ export async function upsertLeadFit(
       queue: judgment.verdict === 'mismatch' ? 'rejected' : 'needs_review',
     },
   }),
+  });
+  // 资格判定落库后单调推进公司核查时间（只增不退）。
+  await touchCanonicalCompanyLastCheckedAt(tx, {
+    workspaceId,
+    companyId: canonicalCompanyId,
+    checkedAt: new Date(),
   });
 }
 

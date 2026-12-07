@@ -1,3 +1,4 @@
+import { stripSocialContactChannels } from '../../tools/social-search-retention';
 import { cleanPersonName } from './contact-extraction';
 import { isCrossCompanySocialMismatch, isJunkContactCandidate } from './contact-quality-filter';
 import { extractSocialProfileTitle } from './team-context-title';
@@ -266,7 +267,8 @@ export function scoreSocialAttribution(
   input: SocialAttributionInput,
   company: SocialAttributionCompany,
 ): SocialAttributionResult {
-  const headline = (input.title ?? '').trim();
+  // B2：归因评分继续在抹除邮箱/电话后的文本上进行，保持原模型校准分布，防止摘要里的邮箱域名把同名人误翻成 ACCEPTED。
+  const headline = stripSocialContactChannels((input.title ?? '').trim()).trim();
   if (!headline) {
     return { decision: 'REJECTED', score: 0, dropReason: 'uninformative', matchedFeatures: [] };
   }
@@ -281,7 +283,9 @@ export function scoreSocialAttribution(
 
   const personNames = parsed.fullName === fullName ? [fullName] : [parsed.fullName, fullName];
   const headlineRemainder = stripNames(headline, personNames);
-  const contextParts = [input.snippet ?? '', ...(input.highlights ?? [])]
+  const redactedSnippet = input.snippet ? stripSocialContactChannels(input.snippet) : undefined;
+  const redactedHighlights = input.highlights?.map((h) => stripSocialContactChannels(h));
+  const contextParts = [redactedSnippet ?? '', ...(redactedHighlights ?? [])]
     .map((part) => part.trim())
     .filter(Boolean);
   const contextRaw = contextParts.join(' ');
@@ -313,8 +317,8 @@ export function scoreSocialAttribution(
     extractSocialProfileTitle({
       headlineSegments: parsed.segments,
       personNames,
-      snippet: input.snippet,
-      highlights: input.highlights,
+      snippet: redactedSnippet,
+      highlights: redactedHighlights,
       company,
     }) ?? parsed.title;
   const junkCandidate = isJunkContactCandidate({ fullName, title: resolvedTitle });

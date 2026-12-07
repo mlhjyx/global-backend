@@ -14,6 +14,10 @@ import { TemporalClient } from './temporal.client';
 import {
   BACKLOG_SWEEP_SCHEDULE_ID,
   BACKLOG_SWEEP_WORKFLOW,
+  CONTACT_REVERIFY_SWEEP_SCHEDULE_ID,
+  CONTACT_REVERIFY_SWEEP_WORKFLOW,
+  CONTACT_WEEKLY_REPORT_SCHEDULE_ID,
+  CONTACT_WEEKLY_REPORT_WORKFLOW,
   EXTERNAL_INTENT_SWEEP_SCHEDULE_ID,
   EXTERNAL_INTENT_SWEEP_WORKFLOW,
   RAW_RETENTION_SWEEP_SCHEDULE_ID,
@@ -44,6 +48,10 @@ export const CUSTOMER_SWEEPS: readonly SweepDefinition[] = Object.freeze([
   // B3（审计 F2）：stale-run 看门狗——租约+余量（215m）仍 RUNNING 的 run 自动收尾 FAILED。
   { scheduleId: DISCOVERY_STALE_RUN_SWEEP_SCHEDULE_ID, workflowType: DISCOVERY_STALE_RUN_SWEEP_WORKFLOW, everyEnv: 'DISCOVERY_STALE_RUN_SWEEP_EVERY', everyDefault: '10m', args: [{}], workflowExecutionTimeout: '30 minutes' },
   { scheduleId: SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID, workflowType: SELLER_DOCUMENT_PENDING_CLEANUP_WORKFLOW, everyEnv: 'SELLER_DOCUMENT_PENDING_CLEANUP_EVERY', everyDefault: '1h', args: [{}], workflowExecutionTimeout: '15 minutes' },
+  // P1-19 / DC5a：存量邮箱复核（VALID 满 90 天 + next_reverify_at 到期），遵守既有 provider 门/熔断/配额/限速/成本护栏。
+  { scheduleId: CONTACT_REVERIFY_SWEEP_SCHEDULE_ID, workflowType: CONTACT_REVERIFY_SWEEP_WORKFLOW, everyEnv: 'CONTACT_REVERIFY_SWEEP_EVERY', everyDefault: '24h', args: [{}], workflowExecutionTimeout: '45 minutes' },
+  // P1-17 / DC5a：联系人工程周报（只读聚合 + 写入 contact_metrics_snapshot，无外部调用）。
+  { scheduleId: CONTACT_WEEKLY_REPORT_SCHEDULE_ID, workflowType: CONTACT_WEEKLY_REPORT_WORKFLOW, everyEnv: 'CONTACT_WEEKLY_REPORT_EVERY', everyDefault: '168h', args: [{}], workflowExecutionTimeout: '20 minutes' },
 ]);
 
 const DURATION = /^(\d+)\s*(ms|s|m|h|d)$/i;

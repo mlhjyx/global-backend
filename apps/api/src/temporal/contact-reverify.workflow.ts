@@ -2,9 +2,12 @@ import { proxyActivities } from '@temporalio/workflow';
 import type { ContactReverifyActivities } from './contact-reverify.activities';
 
 const { contactReverifySweepOnce } = proxyActivities<ContactReverifyActivities>({
-  // 500 条 × 供应商限流（默认 2/s）≈ 4–5 分钟；20 分钟覆盖限流抖动与重试。
+  // 活动内自带 15 分钟墙钟预算（CONTACT_REVERIFY_MAX_DURATION_MS）与单飞锁，
+  // 留 5 分钟收尾余量；heartbeatTimeout 2 分钟保活并及时感知取消；
+  // maximumAttempts=1 防止付费外呼活动在超时后由 Temporal 自动重叠重试。
   startToCloseTimeout: '20 minutes',
-  retry: { maximumAttempts: 2 },
+  heartbeatTimeout: '2 minutes',
+  retry: { maximumAttempts: 1 },
 });
 
 export interface ContactReverifySweepInput {
@@ -13,12 +16,12 @@ export interface ContactReverifySweepInput {
 }
 
 /**
- * P1-19：每日存量邮箱再验证（CONTACT_REVERIFY_SWEEP，默认 24h，注册即 paused）。
+ * P1-19 / DC5a：每日存量邮箱再验证（由 API 内 SweepSchedulerService 按 24h 分桶调度）。
  *
- * 无平台预算 authority：Schedule 默认暂停、启用是运维显式决定，且活动自带三重门——
- * data_provider.millionverifier=ENABLED（kill switch）+ source_policy 已登记 +
- * MILLIONVERIFIER_API_KEY；任一不满足则零调用、返回 skipped。每日成本由
- * 批量大小和供应商调用速率仍受配置约束。
+ * 护栏：可通过 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 独立暂停；活动内执行供应商凭据 +
+ * `data_provider=ENABLED` + `source_policy` + 熔断（主验健康且可用验证器 ≥ 2）四重门，
+ * 并由单飞锁、15 分钟墙钟预算、限速与单日/单轮成本上限（`CONTACT_REVERIFY_MAX_COST_MICROUSD`，
+ * 默认 $10）约束付费外呼。
  */
 export async function contactReverifySweepWorkflow(
   input: ContactReverifySweepInput = {},

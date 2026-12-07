@@ -4649,7 +4649,7 @@
     },
     "/api/v1/outreach/contact-eligibility": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 的 catchAllPolicy 当前恒为 mode=OFF/allowed=false（灰度策略表属 P1-13，策略不存在=一律拒发）。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
         "operationId": "ContactEligibilityController_check_v1",
         "parameters": [
           {
@@ -11749,7 +11749,7 @@
     },
     "/api/v1/contact-points/{pointId}/verify": {
       "post": {
-        "description": "合规门：职能邮箱默认自动验证；人名邮箱（个人数据）需 lawfulBasis 或 allowPersonalWithoutBasis，否则 BLOCKED（不探测）。",
+        "description": "邮箱验证门：职能邮箱默认自动验证；人名邮箱（个人数据）默认允许无单条 LIA 验证（仍先拦公司级禁联，显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时返回 BLOCKED，不探测）。",
         "operationId": "DiscoveryController_verify_v1",
         "parameters": [
           {
@@ -11950,7 +11950,7 @@
     },
     "/api/v1/canonical-companies/{id}/guess-emails": {
       "post": {
-        "description": "合规门：猜出的都是人名邮箱（个人数据），需 lawfulBasis 或 allowPersonalWithoutBasis，否则一律 blocked（零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；suppression 命中不落。",
+        "description": "邮箱验证门：猜出的都是人名邮箱（个人数据），默认允许无单条 LIA 验证（显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时一律 blocked，零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；公司级禁联命中不探测、不落库。",
         "operationId": "DiscoveryController_guessEmails_v1",
         "parameters": [
           {

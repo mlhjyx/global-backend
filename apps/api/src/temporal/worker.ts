@@ -534,9 +534,14 @@ async function main(): Promise<void> {
         runtimeTelemetry: runtimeTelemetry.telemetry,
         budgetStore,
       }),
-      // P1-19：联系人邮箱再验证（contact-reverify-sweep Schedule，注册即 paused；
-      // 三重门不满足时活动零调用零成本）。broker 供 SMTP 兜底票（第二票）出网。
-      ...createContactReverifyActivities({ prisma, ownerDb: workerOpsDb, broker }),
+      // P1-19 / DC5a：联系人邮箱再验证（由 API 内 SweepSchedulerService 按 24h 调度，
+      // 可通过 CONTACT_REVERIFY_SWEEP_ENABLED=off 单独暂停；前置门与成本/熔断/单飞锁护栏在活动内执行）。
+      ...createContactReverifyActivities({
+        prisma,
+        ownerDb: workerOpsDb,
+        lockDatabaseUrl: process.env.CUSTOMER_WORKER_OPS_DATABASE_URL,
+        broker,
+      }),
       ...createContactWeeklyReportActivities({ ownerDb: workerOpsDb }),
       // ch03 执行面 3b：域名解析 / 召回审计编排（env 门默认关——DOMAIN_RESOLUTION_WORKFLOW_ENABLED /
       // RECALL_AUDIT_WORKFLOW_ENABLED 未开时活动一律 fail closed，零调用零落库；不注册任何 schedule）。

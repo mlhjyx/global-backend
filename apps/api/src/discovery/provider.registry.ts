@@ -298,8 +298,9 @@ export class DiscoveryProviderRegistry {
       update: {},
       create: { key: 'directory', class: 'industry_data', status: 'ENABLED', costPerCallCents: 0 },
     });
-    // directory 的「公开 B2B 协会/展会名录」三级兜底策略（保留键，非主机名）。
-    // 仅在无逐域策略命中、且域名不在社媒/商业数据商/付费目录黑名单时由 directory 使用；
+    // directory 的「公开 B2B 协会/展会/企业名录」三级兜底策略（保留键，非主机名）。
+    // 仅在无逐域策略命中、且域名不在社媒/竞品数据商/消费点评与招聘/零售与卖方撮合/搜索引擎封闭黑名单
+    // （DIRECTORY_FALLBACK_BLOCKED_DOMAINS，含 98 域；公开 B2B 名录与 Crunchbase/D&B/Owler 已放开）时使用；
     // 逐域策略（含 SUSPENDED）永远优先，update: {} 保证运维修改重启不回写。
     if (db.sourcePolicy) {
       await db.sourcePolicy.upsert({
@@ -312,10 +313,10 @@ export class DiscoveryProviderRegistry {
           reviewStatus: 'APPROVED',
           robotsStatus: 'UNREVIEWED',
           termsStatus: 'UNREVIEWED',
-          personalData: false,
-          allowedPurpose: ['discovery'],
+          personalData: true,
+          allowedPurpose: ['discovery', 'enrichment'],
           retentionDays: 365,
-          notes: 'directory 公开 B2B 协会/展会名录通用兜底策略（保留键，非主机名；Batch 1.5-B）。三级准入：逐域策略（含 SUSPENDED）优先 > 社媒/商业数据商/付费黄页封闭黑名单拒收 > 其余公开名录适用本策略。',
+          notes: 'directory 公开 B2B 协会/展会/企业名录通用兜底策略（保留键，非主机名；产品负责人 2026-12-07 决定默认采集公开个人联系人）。三级准入：逐域策略（含 SUSPENDED）优先 > 社媒/竞品数据商/消费点评与招聘/零售与卖方撮合/搜索引擎封闭黑名单（98 域）拒收 > 其余公开名录适用本策略。',
         },
       });
       // 已逐站核验的行业协会会员名录（DE/MY/GB/CA/BR/NL/TR/AU + EU）：
@@ -420,7 +421,7 @@ export class DiscoveryProviderRegistry {
         // ⚠️ ToS 灰偏红（trade-fair-intelligence.md §0：public key 打 Algolia 撞 RX ToS §4.5(h)）。
         // 本行把既有实践变成显性登记点：termsStatus 如实标 REVIEWED_RESTRICTED，治理裁决=SUSPENDED 即全链停抓。
         { domain: 'algolia.net', sourceType: 'trade_fair', termsStatus: 'REVIEWED_RESTRICTED', personalData: true, notes: 'RX 展会参展商（Algolia 托管搜索，public search-only key）。ToS 灰偏红——风险评估见 trade-fair-intelligence.md §0；参展商记录可内联联系人（🔴 具名隔离）。' },
-        { domain: 'mapyourshow.com', sourceType: 'trade_fair', termsStatus: 'UNREVIEWED', personalData: false, notes: 'MapYourShow 参展商 JSON（无鉴权公开端点，列表仅公司名/展位/描述）。mapyourshow.fetch 工具治理域。' },
+        { domain: 'mapyourshow.com', sourceType: 'trade_fair', termsStatus: 'UNREVIEWED', personalData: true, notes: 'MapYourShow 参展商公开目录与 JSON（产品负责人 2026-12-07 决定放开公开联系人采集；mapyourshow.fetch 工具治理域）。' },
       ];
       for (const row of requiredSourceRows) {
         await db.sourcePolicy.upsert({

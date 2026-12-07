@@ -1,16 +1,14 @@
-import { REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES } from './association-directory-catalog';
-import { TRADE_FAIRS } from './trade-fairs';
 import { normalizeDomain } from './identity';
 import { governingPolicy, type RawSourcePolicySnapshot, type RawSourceDispositionCode } from './raw-source-ingestion';
 import { sourceDomainBlocklist } from './source-policy-domain';
 import { sourcePolicyAllowsDiscovery } from './source-policy-scope';
 
-// Search results and pagination can rediscover a listing excluded from the seed catalog.
+// Owner decision 2026-12-04/12-07: keep propakasia.com suspended for quality reasons;
+// terms-only blocks on public associations and trade fairs are lifted (technical blocks
+// such as 401/403/429/captcha/WAF stop per attempt and are recorded in page health).
 const listingHostIsProhibited = sourceDomainBlocklist([
-  'propakasia.com',
-  ...REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES.filter(entry => entry.reasonCode === 'TOS_NON_COMMERCIAL_ONLY' || entry.reasonCode === 'TOS_PROHIBITS_SCRAPING').map(entry => entry.url),
-  ...TRADE_FAIRS.filter(fair => fair.discoveryReview.status === 'rejected').map(fair => fair.exhibitorUrl),
-].map(url => normalizeDomain(url)!));
+  normalizeDomain('propakasia.com')!,
+]);
 
 /** Read-only raw admission before directory crawling; never grants a source exception. */
 export function directorySourcePolicyDecision(

@@ -106,6 +106,7 @@ export async function fetchProviderJson(input: {
   fetchImpl: typeof fetch;
   timeoutMs: number;
   startedAt: number;
+  signal?: AbortSignal;
 }): Promise<ProviderJsonOutcome> {
   const latency = () => Date.now() - input.startedAt;
   if (!input.apiKey) {
@@ -118,14 +119,26 @@ export async function fetchProviderJson(input: {
       }),
     };
   }
+  if (input.signal?.aborted) {
+    throw input.signal.reason instanceof Error
+      ? input.signal.reason
+      : new DOMException('Verification aborted', 'AbortError');
+  }
+  const timeoutSignal = AbortSignal.timeout(input.timeoutMs);
+  const fetchSignal = input.signal
+    ? AbortSignal.any([timeoutSignal, input.signal])
+    : timeoutSignal;
   let response: Response;
   try {
     response = await input.fetchImpl(input.url, {
       method: 'GET',
       ...(input.headers ? { headers: input.headers } : {}),
-      signal: AbortSignal.timeout(input.timeoutMs),
+      signal: fetchSignal,
     });
   } catch (error) {
+    if (input.signal?.aborted) {
+      throw input.signal.reason instanceof Error ? input.signal.reason : error;
+    }
     const timedOut =
       error instanceof Error &&
       (error.name === 'TimeoutError' || error.name === 'AbortError');

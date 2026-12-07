@@ -753,10 +753,10 @@ export class DiscoveryController {
   @ApiOperation({
     summary: '邮箱验证（Waterfall 第7步）：状态回写 UNVERIFIED→VALID|RISKY|INVALID|BLOCKED',
     description:
-      '合规门：职能邮箱默认自动验证；人名邮箱（个人数据）需 lawfulBasis 或 allowPersonalWithoutBasis，否则 BLOCKED（不探测）。',
+      '邮箱验证门：职能邮箱默认自动验证；人名邮箱（个人数据）默认允许无单条 LIA 验证（仍先拦公司级禁联，显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时返回 BLOCKED，不探测）。',
   })
   @ApiExecutionBudgetGrant()
-  // body 可选：职能邮箱无需合规上下文即可 body-less 调用；仅人名邮箱要 lawfulBasis。
+  // body 可选：职能邮箱与默认策略下的人名邮箱均可 body-less 调用；显式关闭默认放行时人名邮箱需 lawfulBasis。
   @ApiBody({ type: VerifyContactPointDto, required: false })
   @ApiEnvelope({ type: 'object', additionalProperties: true, description: '验证结果（status + 探测细节留痕）',
   })
@@ -797,11 +797,11 @@ export class DiscoveryController {
   @ApiOperation({
     summary: '猜测缺邮箱决策人的邮箱（排列/格式学习 + SMTP RCPT 验证 → 落库）',
     description:
-      '合规门：猜出的都是人名邮箱（个人数据），需 lawfulBasis 或 allowPersonalWithoutBasis，否则一律 blocked（零探测）。' +
-      'RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；suppression 命中不落。',
+      '邮箱验证门：猜出的都是人名邮箱（个人数据），默认允许无单条 LIA 验证（显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时一律 blocked，零探测）。' +
+      'RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；公司级禁联命中不探测、不落库。',
   })
   @ApiExecutionBudgetGrant()
-  // body 可选：无 body 则全 blocked（无 lawfulBasis），诚实不探。
+  // body 可选：默认策略下允许无 body 探测人名邮箱；显式关闭默认放行且无 lawfulBasis 时全 blocked，诚实不探。
   @ApiBody({ type: GuessEmailsDto, required: false })
   @ApiEnvelope({ type: 'object', additionalProperties: true, description: '邮箱猜测结果（补全计数 + 逐决策人状态/落库态）',
   })

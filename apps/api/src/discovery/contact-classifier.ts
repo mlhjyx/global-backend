@@ -29,8 +29,9 @@ const VOCAB: Readonly<Record<Exclude<ContactEmailType, 'personal' | 'other'>, re
     role: [
       // 德语区优先
       'info', 'kontakt', 'anfrage', 'office', 'zentrale', 'post', 'mail',
-      // 英/法/西/意
+      // 英/法/西/意与常见站点入口/部门词
       'contact', 'hello', 'hi', 'enquiries', 'enquiry', 'inquiry', 'contacto', 'contatto',
+      'web', 'ufficio', 'segreteria', 'amministrazione', 'commerciale', 'clienti',
     ],
     generic_sales: [
       'vertrieb', 'sales', 'verkauf', 'commercial', 'ventas', 'ventes', 'vendite',
@@ -50,7 +51,9 @@ const VOCAB: Readonly<Record<Exclude<ContactEmailType, 'personal' | 'other'>, re
     ],
     support: [
       'support', 'service', 'hilfe', 'kundendienst', 'helpdesk', 'assistance', 'soporte',
-      'assistenza',
+      'assistenza', 'servizio', 'technik', 'versand', 'lager', 'werk', 'labor', 'chemie',
+      'planung', 'bau', 'atelier', 'usine', 'taller', 'fabbrica', 'magazzino', 'officina',
+      'logistik', 'logistica', 'produktion', 'produzione', 'fertigung', 'montage', 'werkstatt',
     ],
   });
 
@@ -65,7 +68,8 @@ const PERSON_NAME_SHAPE = /^[a-z]{1,}([._-][a-z]{1,})+$/u;
 const EMAIL_SHAPE = /^([^@\s]+)@([^@\s]+\.[^@\s]+)$/u;
 /** 与 cleanEmail 同口径的尾部归一：sales2 → sales，info-eu → info。 */
 const TRAILING_DIGITS = /[._-]?\d+$/u;
-const REGION_SUFFIX = /[._-](eu|us|de|uk|global|team)$/u;
+const REGION_SUFFIX =
+  /[._-](eu|us|de|uk|global|team|nord|sued|sud|ost|west|zentral|central|north|south|east|norte|sur|este|oeste|berlin|hamburg|muenchen|munchen|munich|frankfurt|stuttgart|koeln|koln|lyon|paris|madrid|barcelona|milano|milan|roma|rome|torino|london)$/u;
 
 export interface ContactEmailClassification {
   emailType: ContactEmailType;

@@ -39,6 +39,8 @@ export interface RecordVerificationEventInput {
   actorId: string;
   requestHash: string;
   latencyMs?: number | null;
+  /** 可选事件时间（缺省由数据库 DEFAULT now() 生成；定时批处理传入本次尝试时间以保持时钟口径一致）。 */
+  createdAt?: Date;
 }
 
 /**
@@ -109,6 +111,7 @@ export async function recordContactPointVerificationEvent(
         actorId: input.actorId,
         requestHash: input.requestHash,
         latencyMs: input.latencyMs ?? null,
+        ...(input.createdAt ? { createdAt: input.createdAt } : {}),
       },
       select: { id: true },
     });

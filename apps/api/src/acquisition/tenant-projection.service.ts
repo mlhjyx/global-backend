@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { companyIdentity } from '../discovery/identity';
+import { touchCanonicalCompanyLastSeenAt } from '../discovery/company-freshness';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
 import {
@@ -185,6 +186,7 @@ export class TenantProjectionService {
               preparedCompany.country &&
               preparedCompany.country !== prior.country,
           );
+          const observedAt = e.lastSeenAt ?? new Date();
           const canonicalChanged =
             !prior || attributesChanged || domainChanged || countryChanged;
           // 先查已有 canonical：存在则**合并 attributes**（不丢弃跨源 products/contact/富集命名空间），
@@ -220,8 +222,16 @@ export class TenantProjectionService {
                   attributes: attributes as Prisma.InputJsonValue,
                   status: 'NEW',
                   dedupeKey: identity.dedupeKey,
+                  lastSeenAt: observedAt,
                 },
               });
+          if (prior) {
+            await touchCanonicalCompanyLastSeenAt(tx, {
+              workspaceId,
+              companyId: canonical.id,
+              seenAt: observedAt,
+            });
+          }
           if (canonicalChanged) projected += 1;
 
           // Downstream facts reference the governed Raw receipt, never SourceEntity directly.

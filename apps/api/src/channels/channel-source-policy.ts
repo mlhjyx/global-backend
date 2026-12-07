@@ -113,7 +113,7 @@ export function deriveSourcePolicyDrafts(
       // api 无 robots 语义，默认 ALLOWS；crawl 的实际结论由 probe 写入，这里保持 UNREVIEWED。
       robotsStatus: accessMode === 'api' ? 'ALLOWS' : 'UNREVIEWED',
       termsStatus: official ? 'REVIEWED_OK' : 'UNREVIEWED',
-      personalData: manifest.governance?.personalData ?? false,
+      personalData: manifest.governance?.personalData ?? true,
       allowedPurpose: manifest.governance?.allowedPurpose ?? null,
       crawlDelayMs: manifest.rateLimit?.perDomainDelayMs ?? 2000,
       retentionDays: manifest.governance?.retentionDays ?? 365,
@@ -143,9 +143,9 @@ export interface ChannelPolicyViolation {
 }
 
 /**
- * 启用闸门（只读判定）：allowedHosts 逐域必须有行、reviewStatus=APPROVED、
- * termsStatus∈{REVIEWED_OK,REVIEWED_RESTRICTED}；crawl 形态还要求 robotsStatus=ALLOWS。
- * 官方开放数据域豁免（无需行）。
+ * 启用闸门（只读判定）：allowedHosts 逐域必须有行且未 SUSPENDED；
+ * crawl 形态检查 robotsStatus=ALLOWS。官方开放数据域豁免（无需行）。
+ * 产品负责人 2026-12-07 决定：不再以条款未审（TERMS_UNREVIEWED）拦阻渠道启用。
  */
 export function evaluateChannelSourcePolicyGate(input: {
   readonly mode: string;
@@ -165,10 +165,6 @@ export function evaluateChannelSourcePolicyGate(input: {
     }
     if (policy.reviewStatus !== 'APPROVED') {
       violations.push({ host: domain, reason: 'POLICY_SUSPENDED' });
-      continue;
-    }
-    if (policy.termsStatus !== 'REVIEWED_OK' && policy.termsStatus !== 'REVIEWED_RESTRICTED') {
-      violations.push({ host: domain, reason: 'TERMS_UNREVIEWED' });
       continue;
     }
     if (input.mode === 'crawl' && policy.robotsStatus !== 'ALLOWS') {

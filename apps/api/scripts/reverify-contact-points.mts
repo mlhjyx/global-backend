@@ -90,25 +90,20 @@ async function main(): Promise<void> {
         return;
       }
     }
-    if (!options.dryRun) {
-      // 单飞锁：同 provider 池 + 同周期桶只允许一个 sweep 在跑（并发双跑会对同一批点各付一次
-      // 供应商费用——事件账只去重记录，不退费）。会话级 advisory lock，进程退出自动释放。
-      const [lock] = await prisma.$queryRaw<{ locked: boolean }[]>`
-        SELECT pg_try_advisory_lock(hashtextextended(${
-          `reverify-sweep:${usable.map((p) => p.key).sort().join('+')}:${options.requestBucket}`
-        }, 0))::boolean AS locked`;
-      if (!lock?.locked) {
-        console.error('拒绝执行：已有同验证器池/同周期桶的再验证在运行（并发双跑会重复计费）');
-        process.exitCode = 2;
-        return;
-      }
-    }
+    // 单飞锁与定时活动共用（在 runReverifySweep 内通过专用单连接 pg_try_advisory_lock 持有），
+    // CLI 缺省只扫 UNKNOWN/CATCH_ALL_RISKY 且使用进程内内存熔断（不改写 data_provider.config）。
     const summary = await runReverifySweep({
       prisma,
       providers: usable,
       options,
       actorId: 'reverify-sweep:cli',
+      lockDatabaseUrl: process.env.DATABASE_URL,
     });
+    if (summary.stopReason === 'already_running') {
+      console.error('拒绝执行：已有再验证任务（定时或手动 CLI）在运行（并发双跑会重复计费）');
+      process.exitCode = 2;
+      return;
+    }
     const header = options.dryRun ? '[dry-run] ' : '';
     console.log(
       `${header}再验证完成：选中 ${summary.selected}，供应商调用 ${summary.providerCalls}，` +
