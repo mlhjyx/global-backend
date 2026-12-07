@@ -30,7 +30,11 @@ import {
   buildVerificationRequestHash,
   recordContactPointVerificationEvent,
 } from './contact-point-verification-event';
-import { setEmailPointState, upsertObservedContactPoint } from './contact-point-writer';
+import {
+  setEmailPointState,
+  touchObservedContactPointLastSeenAt,
+  upsertObservedContactPoint,
+} from './contact-point-writer';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import {
   backfillCompanyCountryFromChannels,
@@ -195,10 +199,37 @@ export async function persistDiscoveredContacts(
     const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
-    if (!hit && observation && await tx.canonicalContact.findFirst({
-      where: { workspaceId: args.workspaceId, companyId: args.company.id,
-        dedupeKey: { in: blindContactKeyCandidates(observation, scope) } }, select: { id: true },
-    })) continue;
+    const existingObserved =
+      !hit && observation
+        ? await tx.canonicalContact.findFirst({
+            where: {
+              workspaceId: args.workspaceId,
+              companyId: args.company.id,
+              dedupeKey: { in: blindContactKeyCandidates(observation, scope) },
+            },
+            select: { id: true },
+          })
+        : null;
+    if (existingObserved) {
+      const observedPoints: { type: string; value?: string }[] = [
+        { type: 'email', value: email },
+        { type: 'phone', value: c.phone },
+        { type: 'linkedin', value: c.linkedin },
+        ...registryValues.map((value) => ({ type: 'external_id', value })),
+      ];
+      const observedAt = new Date();
+      for (const p of observedPoints) {
+        if (!p.value) continue;
+        await touchObservedContactPointLastSeenAt(tx, {
+          workspaceId: args.workspaceId,
+          contactId: existingObserved.id,
+          type: p.type,
+          value: p.value,
+          observedAt,
+        });
+      }
+      continue;
+    }
     const contactId = rosterTarget ? rosterTarget.id : hit
       ? await mergeIntoContact(tx, args, c, hit)
       : await createContact(tx, args, c, email, ambiguous);

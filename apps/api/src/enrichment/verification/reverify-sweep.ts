@@ -22,7 +22,7 @@
  *
  * 日志纪律：只打印点 id 与统计，绝不打印邮箱/域明文。
  */
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import {
   decryptPii,
   PII_PURPOSE,
@@ -32,10 +32,17 @@ import {
   emailDomainOfAddress,
   legacyCatchAllFromClass,
   transitionVerificationState,
+  VALID_EMAIL_REVERIFY_DAYS,
   verifiedAtStateColumns,
   type EmailVerificationState,
   type VerificationEventVerdict,
 } from '../../discovery/contact-point-verification-state';
+import {
+  applyCircuitOutcome,
+  circuitAllowsCall,
+  PrismaCircuitBreakerStore,
+  type CircuitBreakerStore,
+} from '../waterfall/circuit-breaker';
 import type { LawfulBasis, LawfulBasisKind } from '../../discovery/provider-contract';
 import { setEmailPointState } from '../../discovery/contact-point-writer';
 import {
@@ -68,6 +75,8 @@ export interface ReverifyOptions {
   ignoreSchedule: boolean;
   /** 幂等周期桶（默认 UTC 日期 YYYY-MM-DD）。 */
   requestBucket: string;
+  /** 可选单轮成本上限（微美元）；达到后停止后续外呼，不突破计费护栏。 */
+  maxCostMicrousd?: number;
 }
 
 export interface ReverifySummary {
@@ -81,11 +90,14 @@ export interface ReverifySummary {
   costMicrousd: number;
 }
 
-/** 选点：email 点 + 四态过滤 + 排期过滤（RLS 由 owner 连接绕过——跨租户批处理是预期）。 */
+const VALID_REVERIFY_TTL_MS = VALID_EMAIL_REVERIFY_DAYS * 24 * 3_600_000;
+
+/** 选点：email 点 + 四态过滤 + 排期过滤（next_reverify_at 到期或 VALID 满 90 天；RLS 由 owner/worker_ops 绕过）。 */
 async function selectCandidates(
   prisma: PrismaClient,
   options: ReverifyOptions,
   states: EmailVerificationState[],
+  now: Date,
 ): Promise<
   Array<{
     id: string;
@@ -102,12 +114,20 @@ async function selectCandidates(
     };
   }>
 > {
+  const validCutoff = new Date(now.getTime() - VALID_REVERIFY_TTL_MS);
+  const scheduleOr: Prisma.ContactPointWhereInput[] = [{ nextReverifyAt: { lte: now } }];
+  if (states.includes('VALID')) {
+    scheduleOr.push(
+      { verificationState: 'VALID', verifiedAt: { lte: validCutoff } },
+      { verificationState: 'VALID', verifiedAt: null, validSince: { lte: validCutoff } },
+    );
+  }
   return prisma.contactPoint.findMany({
     where: {
       type: 'email',
       verificationState: { in: states },
       ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
-      ...(options.ignoreSchedule ? {} : { nextReverifyAt: { lte: new Date() } }),
+      ...(options.ignoreSchedule ? {} : { OR: scheduleOr }),
     },
     select: {
       id: true,
@@ -125,7 +145,11 @@ async function selectCandidates(
         },
       },
     },
-    orderBy: [{ nextReverifyAt: 'asc' }, { id: 'asc' }],
+    orderBy: [
+      { nextReverifyAt: { sort: 'asc', nulls: 'last' } },
+      { verifiedAt: { sort: 'asc', nulls: 'first' } },
+      { id: 'asc' },
+    ],
     take: options.limit,
   });
 }
@@ -217,6 +241,7 @@ export async function runReverifySweep(input: {
   /** 单租户硬技术成本熔断阀（默认进程级 Redis/shadow 熔断阀）。 */
   options: ReverifyOptions;
   states?: EmailVerificationState[];
+  circuits?: CircuitBreakerStore;
   now?: () => Date;
   /** 事件账 actor（CLI / Schedule 各用自己的标识；缺省 'reverify-sweep'）。 */
   actorId?: string;
@@ -224,7 +249,8 @@ export async function runReverifySweep(input: {
   const { prisma, options } = input;
   const actorId = input.actorId ?? 'reverify-sweep';
   const now = input.now ?? (() => new Date());
-  const states = input.states ?? ['UNKNOWN', 'CATCH_ALL_RISKY'];
+  const circuits = input.circuits ?? new PrismaCircuitBreakerStore(prisma);
+  const states = input.states ?? ['UNKNOWN', 'CATCH_ALL_RISKY', 'VALID'];
   const summary: ReverifySummary = {
     selected: 0,
     duplicates: 0,
@@ -236,7 +262,7 @@ export async function runReverifySweep(input: {
     costMicrousd: 0,
   };
   if (input.providers.length === 0) return summary;
-  const candidates = await selectCandidates(prisma, options, states);
+  const candidates = await selectCandidates(prisma, options, states, now());
   summary.selected = candidates.length;
   if (options.dryRun) return summary;
 
@@ -282,12 +308,33 @@ export async function runReverifySweep(input: {
     buildVerificationRequestHash(pointId, providerKey, `${value}|${options.requestBucket}`);
 
   for (const point of candidates) {
-    const candidateHashes = input.providers.map((provider) => ({
+    if (
+      options.maxCostMicrousd !== undefined &&
+      summary.costMicrousd >= options.maxCostMicrousd
+    ) {
+      break;
+    }
+    const checkNow = now();
+    const activeProviders: EmailVerificationProvider[] = [];
+    for (const provider of input.providers) {
+      const circuitState = await circuits.load(provider.key);
+      if (circuitAllowsCall(circuitState, checkNow)) {
+        activeProviders.push(provider);
+      }
+    }
+    if (activeProviders.length === 0) break;
+
+    const candidateHashes = activeProviders.map((provider) => ({
       provider,
       requestHash: requestHashFor(point.id, provider.key, point.value),
     }));
+    const activeResolver =
+      input.catchAllResolver &&
+      circuitAllowsCall(await circuits.load(input.catchAllResolver.key), checkNow)
+        ? input.catchAllResolver
+        : null;
     const resolverHash = resolveConfiguredResolverForPoint(
-      input.catchAllResolver,
+      activeResolver,
       point.id,
       point.value,
       requestHashFor,
@@ -423,6 +470,16 @@ export async function runReverifySweep(input: {
         lastCallAt = Date.now();
       },
     });
+    const circuitNow = now();
+    for (const step of outcome.steps) {
+      const prevCircuit = await circuits.load(step.providerKey);
+      const nextCircuit = applyCircuitOutcome(
+        prevCircuit,
+        step.result.error === null ? 'success' : 'failure',
+        circuitNow,
+      );
+      await circuits.save(step.providerKey, nextCircuit);
+    }
     if (outcome.steps.length === 0) continue;
     summary.providerCalls += outcome.providerCalls;
     summary.costMicrousd += outcome.costMicrousd;

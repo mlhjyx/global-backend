@@ -205,6 +205,11 @@ export function confidenceForState(state: EmailVerificationState): number {
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
+/** 邮箱验证后自动重验周期（天；负责人 2026-12-07 确认）。 */
+export const VALID_EMAIL_REVERIFY_DAYS = 90;
+/** 邮箱验证后未复验标「建议复核」门槛（天；负责人 2026-12-07 确认）。 */
+export const VALID_EMAIL_REVIEW_SUGGESTED_DAYS = 180;
+
 /**
  * 下一次重验时间：
  *  - UNKNOWN：72h 内重试（研究支持 1–2 次有界重试）；
@@ -217,7 +222,7 @@ export function nextReverifyAtForState(state: EmailVerificationState, now: Date)
       return new Date(now.getTime() + 3 * DAY_MS);
     case 'VALID':
     case 'CATCH_ALL_RISKY':
-      return new Date(now.getTime() + 90 * DAY_MS);
+      return new Date(now.getTime() + VALID_EMAIL_REVERIFY_DAYS * DAY_MS);
     case 'INVALID':
       return null;
     default:

@@ -8,6 +8,7 @@ import {
   persistCompanyContactPoints,
 } from '../discovery/company-contact-points';
 import { loadCompanyForSuppressionSafeWrite } from '../discovery/company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import {
   COMPANY_OVERVIEW_EVIDENCE_FIELD,
@@ -168,6 +169,10 @@ export async function persistStreamingExtractionFacts(
     });
     if (updated.count !== 1) return;
   }
+  const parsedObservedAt = observedAt ? new Date(observedAt) : null;
+  const checkedAt =
+    parsedObservedAt && !Number.isNaN(parsedObservedAt.getTime()) ? parsedObservedAt : new Date();
+  await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId, companyId, checkedAt });
   if (delivery?.fresh) await projectDeliveryProfile(tx, workspaceId, { ...company, attributes: nextAttrs }, delivery.fresh);
   if (nextOverview) {
     await tx.fieldEvidence.create({

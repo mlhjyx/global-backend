@@ -99,6 +99,19 @@ function int(value: unknown): number {
   return 0;
 }
 
+function isRawGovernancePermissionDenied(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  const code =
+    error && typeof error === 'object'
+      ? (error as { code?: unknown; meta?: { code?: unknown } }).meta?.code ??
+        (error as { code?: unknown }).code
+      : undefined;
+  return (
+    (code === '42501' || text.includes('42501') || /permission denied/iu.test(text)) &&
+    text.includes('raw_source_governance_disposition')
+  );
+}
+
 export async function computeContactMetrics(
   runner: ContactMetricsQueryRunner,
   input: ContactMetricsWindow & { workspaceId?: string },
@@ -214,14 +227,36 @@ export async function computeContactMetrics(
         ws === null ? params : [...params, ws],
       ),
       // 9) 发送侧绝对计数（分母在 gain-saas；引擎只报事件量）。
-      runner.query<{ hard_bounces: unknown; complaints: unknown }>(
-        `SELECT count(*) FILTER (WHERE value->>'event' = 'hard_bounce') AS hard_bounces,
-                count(*) FILTER (WHERE value->>'event' = 'complaint') AS complaints
-           FROM field_evidence
-          WHERE field = 'email.delivery' AND provider_key = 'smtp_transport'
-            AND created_at >= $1 AND created_at < $2${wsClause}`,
-        ws === null ? params : [...params, ws],
-      ),
+      // 注意：field_evidence 上存在引用 raw_source_governance_disposition 的 RESTRICTIVE RLS；
+      // 若调用主体（如 runtime_customer_worker_ops）当前未授予该表 SELECT 权限（42501），
+      // 回退读取同事务写入且已授权的 contact_point_verification_event(provider_key='smtp_transport')，
+      // 保持口径一致并避免周报快照停摆（完整授权留待下次迁移补齐）。
+      runner
+        .query<{ hard_bounces: unknown; complaints: unknown }>(
+          `SELECT count(*) FILTER (WHERE value->>'event' = 'hard_bounce') AS hard_bounces,
+                  count(*) FILTER (WHERE value->>'event' = 'complaint') AS complaints
+             FROM field_evidence
+            WHERE field = 'email.delivery' AND provider_key = 'smtp_transport'
+              AND fetched_at >= $1 AND fetched_at < $2${wsClause}`,
+          ws === null ? params : [...params, ws],
+        )
+        .catch((error: unknown) => {
+          if (!isRawGovernancePermissionDenied(error)) throw error;
+          return runner.query<{ hard_bounces: unknown; complaints: unknown }>(
+            `SELECT count(*) FILTER (
+                      WHERE detail = 'bounce_event:hard_bounce'
+                         OR detail LIKE 'bounce_event:hard_bounce:%'
+                    ) AS hard_bounces,
+                    count(*) FILTER (
+                      WHERE detail = 'bounce_event:complaint'
+                         OR detail LIKE 'bounce_event:complaint:%'
+                    ) AS complaints
+               FROM contact_point_verification_event
+              WHERE provider_key = 'smtp_transport'
+                AND created_at >= $1 AND created_at < $2${wsClause}`,
+            ws === null ? params : [...params, ws],
+          );
+        }),
     ]);
 
   const state = stateRows[0];

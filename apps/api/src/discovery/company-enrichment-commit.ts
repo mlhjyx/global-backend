@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { readProjectPageEvidence } from "./website-profile/project-page-evidence";
 import type { EnrichmentResult } from './provider-contract';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt } from './company-freshness';
 import {
   sanitizeCanonicalCompanyAttributes,
   sanitizeStoredCompanyFieldEvidence,
@@ -119,6 +120,11 @@ export async function commitCompanyEnrichmentResults(
     },
   });
   if (updated.count !== 1) return false;
+  await touchCanonicalCompanyLastCheckedAt(tx, {
+    workspaceId: args.workspaceId,
+    companyId: current.id,
+    checkedAt: args.signalTimestamp ?? new Date(),
+  });
 
   if (backfilledCountry) {
     await tx.fieldEvidence.create({

@@ -6,6 +6,7 @@ import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
 import { companyIdentity, normalizeCompanyName } from '../identity';
 import { companyMayUseExternalProcessing, loadMaterializableCompanyState } from '../company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt, touchCanonicalCompanyLastSeenAt } from '../company-freshness';
 import { canonicalCompanyAttributesEqual, sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
 import { normalizeCountryValue } from '../company-normalization';
 import { companyRegistration, inactiveRegisteredCompany, inactiveRegistryStatus, websiteIdentityConflicts } from './qualification-evidence';
@@ -134,8 +135,10 @@ export async function reconcileWebsiteRegistry(input: {
     const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });
     if (!state.allowed) return { outcome: 'conflict' };
     const attributes = sanitizeCanonicalCompanyAttributes({ ...state.prior?.attributes, ch_registry: ch }) as Prisma.InputJsonObject;
+    const checkedAt = new Date();
     if (inactive) {
       await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });
+      await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: previous.id, checkedAt });
       return { outcome: 'conflict' };
     }
     if (input.verifyProposedDomain) {
@@ -148,25 +151,33 @@ export async function reconcileWebsiteRegistry(input: {
         data: { attributes, domain: input.domain, version: { increment: 1 } },
       });
       if (!count) return { outcome: 'unverified', reason: 'company_changed' };
+      await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: previous.id, checkedAt });
       const company = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: previous.id } });
       return { outcome: 'allow', company };
     }
     if (!rebinding) {
-      if (canonicalCompanyAttributesEqual(previous.attributes, attributes)) return { outcome: 'allow', company: previous };
+      if (canonicalCompanyAttributesEqual(previous.attributes, attributes)) {
+        await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: previous.id, checkedAt });
+        return { outcome: 'allow', company: previous };
+      }
       const company = await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, version: { increment: 1 } } });
+      await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: previous.id, checkedAt });
       return { outcome: 'allow', company };
     }
     if (!input.domain || !numbers.length) return { outcome: 'conflict' };
     // The old register-keyed company owns its historical contacts, raw records and evidence.
     // Attach the website and new job to the exact register-keyed company in the same transaction.
     const target = await tx.canonicalCompany.upsert({ where: { workspaceId_dedupeKey: { workspaceId: input.workspaceId, dedupeKey } },
-      create: { workspaceId: input.workspaceId, dedupeKey, name: profile.title, country: 'GB', domain: input.domain, attributes },
+      create: { workspaceId: input.workspaceId, dedupeKey, name: profile.title, country: 'GB', domain: input.domain, attributes, lastSeenAt: checkedAt, lastCheckedAt: checkedAt },
       update: { name: profile.title, domain: input.domain, attributes, version: { increment: 1 } } });
+    await touchCanonicalCompanyLastSeenAt(tx, { workspaceId: input.workspaceId, companyId: target.id, seenAt: checkedAt });
+    await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: target.id, checkedAt });
     const oldAttributes = oldProfile ? sanitizeCanonicalCompanyAttributes({
       ...sanitizeCanonicalCompanyAttributes(previous.attributes), ch_registry: profileRegistryAttributes(oldProfile),
     }) as Prisma.InputJsonObject : undefined;
     await tx.canonicalCompany.update({ where: { id: previous.id },
       data: { domain: null, ...(oldAttributes ? { attributes: oldAttributes } : {}), version: { increment: 1 } } });
+    await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: previous.id, checkedAt });
     const claimed = await tx.discoveryCompanyJob.createMany({ data: [{ workspaceId: input.workspaceId, runId: input.runId,
       canonicalCompanyId: target.id, stage: 'profiling', startedAt: new Date() }], skipDuplicates: true });
     await tx.discoveryCompanyJob.updateMany({ where: { runId: input.runId, canonicalCompanyId: previous.id, verdictDeep: null },

@@ -10,6 +10,11 @@ import {
   resolveConfiguredVerificationProviders,
   withSmtpProbeFallback,
 } from '../enrichment/verification/provider-pool';
+import {
+  circuitAllowsCall,
+  PrismaCircuitBreakerStore,
+  type CircuitBreakerStore,
+} from '../enrichment/waterfall/circuit-breaker';
 import type { ExecutionBroker } from '../tools/tool-contract';
 
 /**
@@ -28,6 +33,10 @@ function envPositiveInt(name: string, fallback: number, min: number, max: number
   return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 }
 
+function reverifySweepEnabled(): boolean {
+  return !/^(0|false|off|no)$/i.test((process.env.CONTACT_REVERIFY_SWEEP_ENABLED ?? 'true').trim());
+}
+
 export function createContactReverifyActivities(deps: {
   /** app_user 连接，用于只读平台门控（data_provider / source_policy）；缺省回退 ownerDb 供单测/脚本兼容。 */
   prisma?: PrismaClient;
@@ -38,12 +47,20 @@ export function createContactReverifyActivities(deps: {
   providers?: EmailVerificationProvider[];
   /** 可选测试注入点；生产按 TRUELIST_API_KEY + data_provider.truelist=ENABLED + source_policy 门控解析。 */
   catchAllResolver?: EmailVerificationProvider | null;
+  /** 可选熔断存储注入点；生产基于 catalogDb 持久化并带内存镜像。 */
+  circuits?: CircuitBreakerStore;
   now?: () => Date;
 }) {
   const catalogDb = deps.prisma ?? deps.ownerDb;
+  const circuits = deps.circuits ?? new PrismaCircuitBreakerStore(catalogDb);
   return {
     async contactReverifySweepOnce(args: { limit?: number } = {}): Promise<ContactReverifySweepResult> {
+      if (!reverifySweepEnabled()) {
+        console.log('[contact-reverify] skipped: disabled_by_env');
+        return { status: 'skipped', reason: 'disabled_by_env', summary: null };
+      }
       const now = deps.now ?? (() => new Date());
+      const currentNow = now();
       const configured = (deps.providers ?? resolveConfiguredVerificationProviders()).filter(
         (provider) => provider.isConfigured(),
       );
@@ -60,15 +77,23 @@ export function createContactReverifyActivities(deps: {
         prisma: catalogDb,
         ...(deps.broker ? { broker: deps.broker } : {}),
       });
-      const usable = fallback.providers;
+      const usable: EmailVerificationProvider[] = [];
+      const circuitOpen: string[] = [];
+      for (const provider of fallback.providers) {
+        const circuitState = await circuits.load(provider.key);
+        if (circuitAllowsCall(circuitState, currentNow)) usable.push(provider);
+        else circuitOpen.push(provider.key);
+      }
       if (fallback.note) console.log(`[contact-reverify] smtp fallback skipped: ${fallback.note}`);
       if (usable.length === 0) {
         // 没有任何外部验证器凭据时如实报 provider_unconfigured（兜底票为何没上见上一行日志）；
-        // 有凭据但全被门关掉时报 provider_gate_closed。reason 词表保持稳定（调用方按等值判断）。
+        // 有凭据但全被门关掉时报 provider_gate_closed；全在熔断期报 provider_circuit_open。
         const reason =
-          configured.length === 0
-            ? 'provider_unconfigured'
-            : `provider_gate_closed(${closed.join(';')})`;
+          fallback.providers.length > 0 && circuitOpen.length > 0
+            ? `provider_circuit_open(${circuitOpen.join(',')})`
+            : configured.length === 0
+              ? 'provider_unconfigured'
+              : `provider_gate_closed(${closed.join(';')})`;
         console.log(`[contact-reverify] skipped: ${reason}`);
         return { status: 'skipped', reason, summary: null };
       }
@@ -76,14 +101,27 @@ export function createContactReverifyActivities(deps: {
         Math.max(args.limit ?? envPositiveInt('CONTACT_REVERIFY_MAX_PER_ROUND', 500, 1, 1000), 1),
         1000,
       );
-      const catchAllResolver =
+      const maxCostMicrousd = envPositiveInt(
+        'CONTACT_REVERIFY_MAX_COST_MICROUSD',
+        10_000_000,
+        100_000,
+        50_000_000,
+      );
+      const rawCatchAllResolver =
         deps.catchAllResolver !== undefined
           ? deps.catchAllResolver
           : await gateConfiguredCatchAllResolver(catalogDb);
+      const catchAllResolver =
+        rawCatchAllResolver &&
+        circuitAllowsCall(await circuits.load(rawCatchAllResolver.key), currentNow)
+          ? rawCatchAllResolver
+          : null;
       const summary = await runReverifySweep({
         prisma: deps.ownerDb,
         providers: usable,
         catchAllResolver,
+        circuits,
+        states: ['UNKNOWN', 'CATCH_ALL_RISKY', 'VALID'],
         actorId: 'contact-reverify-sweep',
         options: {
           dryRun: false,
@@ -91,7 +129,8 @@ export function createContactReverifyActivities(deps: {
           ratePerSecond: envPositiveInt('CONTACT_REVERIFY_RATE', 2, 1, 50),
           workspaceId: null,
           ignoreSchedule: false,
-          requestBucket: now().toISOString().slice(0, 10),
+          requestBucket: currentNow.toISOString().slice(0, 10),
+          maxCostMicrousd,
         },
         now,
       });

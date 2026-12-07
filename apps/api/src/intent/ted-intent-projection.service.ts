@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import type { SourceSignal } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
+import { touchCanonicalCompanyLastSeenAt } from '../discovery/company-freshness';
 import { toAlpha2 } from '../discovery/providers/ted.provider';
 import { TENDER_PUBLISHED, TENDER_STRENGTH } from '../signals/signal-mappers';
 import { mergeIntent, sameIntent, IntentAttr, IntentEvent } from './intent-projection.service';
@@ -175,6 +176,7 @@ export class TedIntentProjectionService {
       // 幂等门：既有买方且合并后 intent 实质未变（同一开放招标每日 sweep 复现）→ 不 bump version、不堆 evidence 行。
       if (prior && priorIntent && sameIntent(priorIntent, intent)) return false;
 
+      const observedAt = new Date();
       const saved = await tx.canonicalCompany.upsert({
         where: { workspaceId_dedupeKey: { workspaceId, dedupeKey } },
         create: {
@@ -183,6 +185,7 @@ export class TedIntentProjectionService {
           country: demand.country,
           dedupeKey,
           status: 'NEW',
+          lastSeenAt: observedAt,
           attributes: {
             ted_buyer: true,
             intent,
@@ -198,6 +201,13 @@ export class TedIntentProjectionService {
         },
         select: { id: true },
       });
+      if (prior) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: saved.id,
+          seenAt: observedAt,
+        });
+      }
 
       // 🟢 intent 招标事实证据（CC BY 4.0，买方=法人；不落具名联系人）
       await tx.fieldEvidence.create({

@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import type { SourceSignal } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
+import { touchCanonicalCompanyLastSeenAt } from '../discovery/company-freshness';
 import { US_FED_SOURCES_SOUGHT, SOURCES_SOUGHT_STRENGTH } from '../signals/signal-mappers';
 import { mergeIntent, sameIntent, IntentAttr, IntentEvent } from './intent-projection.service';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
@@ -186,6 +187,7 @@ export class SamIntentProjectionService {
         sam_market_signal: true,
         sam_disclaimer: SAM_DISCLAIMER,
       };
+      const observedAt = new Date();
       const saved = await tx.canonicalCompany.upsert({
         where: { workspaceId_dedupeKey: { workspaceId, dedupeKey } },
         create: {
@@ -194,6 +196,7 @@ export class SamIntentProjectionService {
           country: 'US', // 联邦机构恒美国
           dedupeKey,
           status: 'NEW',
+          lastSeenAt: observedAt,
           attributes: { ...marker, intent } as unknown as Prisma.InputJsonValue,
         },
         update: {
@@ -206,6 +209,13 @@ export class SamIntentProjectionService {
         },
         select: { id: true },
       });
+      if (prior) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: saved.id,
+          seenAt: observedAt,
+        });
+      }
 
       // 🟢 intent 事实证据（美国政府作品公共领域，署名非义务；买方=机构，不落具名联系人）。
       // 🔴 只存 **SAM 事件子集**（非合并后 intent）：company.attributes.intent 保留跨源合并结果，但本证据行
