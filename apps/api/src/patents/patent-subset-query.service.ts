@@ -9,6 +9,7 @@ import {
 import { normalizeQueryPrefixList } from './cpc-prefix-utils';
 import {
   PATENT_CC_BY_ATTRIBUTION,
+  extractCompanyPatentEvidenceInputs,
   matchCanonicalCompanyToPatentAssignees,
   validateCorporateDomain,
   type AssigneeCandidateForMatch,
@@ -17,6 +18,7 @@ import {
   type RepresentativePatentItem,
 } from './patent-company-matcher';
 import {
+  isNonCorporateAssigneeCandidate,
   normalizePatentAssignee,
   type InventorCountryCount,
   type PatentEntityKind,
@@ -674,7 +676,8 @@ export class PatentSubsetQueryService {
     const minDate =
       input.minDate && input.minDate >= 18000101 ? Math.floor(input.minDate) : 20220101;
     const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
-    const fetchLimit = limit + 1;
+    // S4：为读侧非企业复核预留缓冲条数，避免过滤后返回少于 limit 却误报 truncated=true
+    const fetchLimit = Math.min(limit + 25, 250);
     const tsQuery = buildSimpleTsQueryString(input.partKeywords ?? []);
 
     const keywordClauseMain = tsQuery
@@ -797,8 +800,16 @@ export class PatentSubsetQueryService {
           `),
       );
 
-      const truncated = rows.length > limit;
-      const visibleRows = truncated ? rows.slice(0, limit) : rows;
+      const filteredRows = rows.filter(
+        (r) =>
+          !isNonCorporateAssigneeCandidate(
+            r.name_norm,
+            r.raw_name_variants,
+            r.effective_country,
+          ).isNonCorporate,
+      );
+      const truncated = filteredRows.length > limit || (rows.length >= fetchLimit && filteredRows.length === limit);
+      const visibleRows = filteredRows.slice(0, limit);
       const upstreamPrefixes = input.upstreamCompetitorCpcPrefixes ?? [];
 
       const items: DownstreamOemCandidateItem[] = visibleRows.map((r) => {
@@ -1075,7 +1086,8 @@ export class PatentSubsetQueryService {
         ? Math.floor(input.citingMinDate)
         : 20230101;
     const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
-    const fetchLimit = limit + 1;
+    // S4：为读侧非企业复核预留缓冲条数，避免过滤后返回少于 limit 却误报 truncated=true
+    const fetchLimit = Math.min(limit + 25, 250);
     const countries = [
       ...new Set(
         (input.targetCountries ?? [])
@@ -1256,8 +1268,17 @@ export class PatentSubsetQueryService {
           `),
       );
 
-      const truncated = buyerRows.length > limit;
-      const visibleBuyers = truncated ? buyerRows.slice(0, limit) : buyerRows;
+      const filteredBuyers = buyerRows.filter(
+        (r) =>
+          !isNonCorporateAssigneeCandidate(
+            r.name_norm,
+            r.raw_name_variants,
+            r.effective_country,
+          ).isNonCorporate,
+      );
+      const truncated =
+        filteredBuyers.length > limit || (buyerRows.length >= fetchLimit && filteredBuyers.length === limit);
+      const visibleBuyers = filteredBuyers.slice(0, limit);
 
       const items: ForwardCitationBuyerItem[] = visibleBuyers.map((r) => {
         const rawDetails = Array.isArray(r.citation_details) ? r.citation_details : [];
@@ -1542,7 +1563,15 @@ export class PatentSubsetQueryService {
       };
     }
 
-    const queryNames = [company.name, ...(company.legalNames ?? [])]
+    const extractedInputs = extractCompanyPatentEvidenceInputs(company);
+    // M4：召回阶段可附带未核验别名探针供待核验提示，但 matcher 绝不给未核验别名授予 exactIdentity
+    const queryNames = [
+      ...new Set([
+        company.name,
+        ...extractedInputs.verifiedLegalNames,
+        ...extractedInputs.unverifiedAliasNames,
+      ]),
+    ]
       .map((n) => n.trim())
       .filter(Boolean);
     if (queryNames.length === 0) {
@@ -1571,8 +1600,20 @@ export class PatentSubsetQueryService {
       ),
     ];
     const stems = [...new Set(normalizedList.map((n) => n.groupBrandStem))];
-    const primaryProbe = normalizedList[0]!.nameNorm;
-    const allowTrgm = primaryProbe.length >= MIN_TRGM_PROBE_LENGTH;
+    // 候选召回同时使用去掉法定后缀后的归一名（nameNorm）、去地域/控股词干（groupBrandStem）与变音折叠名（nameNormAsciiFold），
+    // 避免带长后缀原名（如 `Azbil Corporation`）在 trigram Top-N 中被含 `corporation` 的噪音行挤占。
+    const trgmProbes = [
+      ...new Set(
+        normalizedList.flatMap((n) => [
+          n.nameNorm,
+          n.groupBrandStem,
+          ...(n.nameNormAsciiFold ? [n.nameNormAsciiFold] : []),
+        ]),
+      ),
+    ]
+      .filter((probe) => probe.length >= MIN_TRGM_PROBE_LENGTH)
+      .slice(0, 4);
+    const allowTrgm = trgmProbes.length > 0;
     const fetchLimit = MAX_CANDIDATE_MATCH_FETCH + 1;
 
     // S6：同国与无国别 EP/WO 候选在各档优先保留，防止大量异国同名行挤出本国真实候选或同国次佳
@@ -1581,21 +1622,31 @@ export class PatentSubsetQueryService {
       : Prisma.sql`0`;
 
     const fuzzyBranchSql = allowTrgm
-      ? Prisma.sql`
-          UNION ALL
-          SELECT id, match_tier, country_rank, total_pub_count
-          FROM (
-            SELECT
-              d.id,
-              2 AS match_tier,
-              ${countryRankSql} AS country_rank,
-              d.total_pub_count
-            FROM patent.assignee_dict d
-            WHERE d.name_norm % ${primaryProbe}
-            ORDER BY public.similarity(d.name_norm, ${primaryProbe}) DESC, country_rank ASC, d.total_pub_count DESC, d.id ASC
-            LIMIT ${fetchLimit}
-          ) trgm_top
-        `
+      ? Prisma.join(
+          trgmProbes.map(
+            (probe) => Prisma.sql`
+              UNION ALL
+              SELECT id, match_tier, country_rank, total_pub_count
+              FROM (
+                SELECT
+                  d.id,
+                  2 AS match_tier,
+                  ${countryRankSql} AS country_rank,
+                  d.total_pub_count
+                FROM patent.assignee_dict d
+                WHERE d.name_norm % ${probe}
+                ORDER BY
+                  CASE WHEN public.similarity(d.name_norm, ${probe}) >= 0.85 THEN 0 ELSE 1 END ASC,
+                  country_rank ASC,
+                  public.similarity(d.name_norm, ${probe}) DESC,
+                  d.total_pub_count DESC,
+                  d.id ASC
+                LIMIT ${fetchLimit}
+              ) trgm_top
+            `,
+          ),
+          '\n',
+        )
       : Prisma.empty;
 
     const researchFieldsSql = state.researchTableExists
