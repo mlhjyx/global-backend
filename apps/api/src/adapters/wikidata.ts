@@ -15,7 +15,9 @@ const USER_AGENT = process.env.WIKIDATA_UA ?? 'GlobalDiscoveryBot/1.0 (+https://
 let apiRetryAt = 0;
 
 function assertApiNotCoolingDown(): void {
-  if (Date.now() < apiRetryAt) throw new Error('WIKIDATA_RATE_LIMITED_COOLDOWN');
+  if (Date.now() < apiRetryAt) {
+    throw Object.assign(new Error('WIKIDATA_RATE_LIMITED_COOLDOWN'), { status: 429 });
+  }
 }
 
 /** Do not retry a failed operation. Other new API requests respect the server's pause. */
@@ -27,7 +29,7 @@ function observeApiRateLimit(response: Response): void {
   const until = seconds !== undefined ? Date.now() + seconds * 1_000 : dated;
   apiRetryAt = Math.max(apiRetryAt, Date.now() + 5_000, Number.isSafeInteger(until) && Math.abs(until) <= 8.64e15 ? until : 0);
   void response.body?.cancel().catch(() => undefined);
-  throw new Error('WIKIDATA_RATE_LIMITED');
+  throw Object.assign(new Error('WIKIDATA_RATE_LIMITED'), { status: 429 });
 }
 
 export interface WikidataCompany {
@@ -205,7 +207,12 @@ export async function wikidataSearchEntity(
     signal: AbortSignal.timeout(20_000),
   });
   observeApiRateLimit(res);
-  if (!res.ok) throw new Error(`wikidata search ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`wikidata search ${res.status}: ${(await res.text()).slice(0, 160)}`),
+      { status: res.status },
+    );
+  }
   const json = (await res.json()) as {
     search?: { id: string; label?: string; description?: string }[];
   };
@@ -245,7 +252,12 @@ export async function wikidataGetEntities(
     signal: AbortSignal.timeout(25_000),
   });
   observeApiRateLimit(res);
-  if (!res.ok) throw new Error(`wikidata getentities ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`wikidata getentities ${res.status}: ${(await res.text()).slice(0, 160)}`),
+      { status: res.status },
+    );
+  }
   const json = (await res.json()) as { entities?: Record<string, RawEntity> };
   return json.entities ?? {};
 }

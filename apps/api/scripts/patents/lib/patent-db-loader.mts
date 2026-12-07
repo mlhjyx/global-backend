@@ -21,7 +21,7 @@ import {
 import {
   SHELL_JURISDICTIONS_HOLDING,
   SHELL_JURISDICTIONS_STRICT,
-  TARGET_BUYER_COUNTRIES,
+  computeGroupBrandAcronym,
   evaluateFullTableShellStatus,
   harmonizePersonPatentName,
   matchesPreparedAssigneeWordSet,
@@ -78,7 +78,10 @@ const STEP8_MAX_CHUNKS = 64;
 const STEP8D_EVAL_PAGE_SIZE = 20_000;
 const STEP8D_UPDATE_CHUNK_SIZE = 20_000;
 const STEP8D_SHELL_NAME_PREFILTER_REGEX =
-  '(^|[[:space:]])(ip[[:space:]]+holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?[[:space:]]+holdings?|patent|licensing|royalty|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*)([[:space:]]|$)';
+  '(^|[[:space:]])(ip|holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?|licensing|licen[cs]es?|royalt(y|ies)|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*|netherlands|nederland|holland|switzerland|schweiz|suisse|luxembourg|luxemburg|ireland)([[:space:]]|$)';
+// M2：Step 8d 确定性重算院所/高校标记的宽预筛正则（覆盖全部潜在院所行，配合 entity_kind = 'university_institute' 保证可升可降、与写入顺序无关）
+const STEP8D_UNIV_NAME_PREFILTER_REGEX =
+  '(univ|universidad|uniwersytet|univerzit|egyetem|yliopisto|korkeakoul|hoegskol|hogskol|hoeyskol|hoejskol|hochschul|politecn|polytechn|politechn|institu|istitut|instytut|centre|center|centro|zentrum|academ|akadem|fraunhofer|max[[:space:]]+planck|helmholtz|cnrs|inria|inserm|inrae|csic|epfl|ecole|riken|aist|kaist|postech|csiro|hospital|hopital|hopitaux|klinikum|stichting|foundation|stiftung|ministry|ministere|ministerio|ministerium|bundesanstalt|graduate[[:space:]]+school|medical[[:space:]]+school|school[[:space:]]+of|college|daigaku|kenkyu|gakuen|gakuin|daehak|yeongu|daxue|yanjiu|大学|大學|学園|學園|研究所|研究院|研究机构|研究機構|科学院|科學院|工程院|산학협력단|대학|연구|과학)';
 const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
 const PROGRESS_LOG_MIN_INTERVAL_MS = 15_000;
 const DEFAULT_PROGRESS_LOG_EVERY_BATCHES = 20;
@@ -2198,7 +2201,14 @@ export async function findNaturalPersonCandidatesToPromote(
         WHERE d.has_legal_form = false
           AND d.entity_kind = 'corporate'
           AND d.name_norm !~ '[0-9]'
-          AND array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 3
+          AND (
+            array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 6
+            OR (
+              array_length(string_to_array(d.name_norm, ' '), 1) = 1
+              AND char_length(d.name_norm) BETWEEN 2 AND 5
+              AND d.name_norm ~ '[^\\x00-\\x7F]'
+            )
+          )
         ORDER BY d.id ASC
       `),
     txOpts,
@@ -3195,6 +3205,7 @@ export async function runStep8AssigneeDictAggregation(
     ];
     const upgradeShellIds: bigint[] = [];
     const downgradeShellIds: bigint[] = [];
+    const upgradeUnivFromShellScanIds: bigint[] = [];
 
     let lastEvalId = 0n;
     while (true) {
@@ -3207,6 +3218,8 @@ export async function runStep8AssigneeDictAggregation(
               name_norm: string;
               raw_name_variants: string[];
               resolved_country: string;
+              has_legal_form: boolean;
+              legal_form_code: string | null;
               entity_kind: PatentEntityKind;
               is_shell_candidate: boolean;
               inventor_countries: unknown;
@@ -3217,17 +3230,22 @@ export async function runStep8AssigneeDictAggregation(
               d.name_norm,
               d.raw_name_variants,
               d.resolved_country,
+              d.has_legal_form,
+              d.legal_form_code,
               d.entity_kind,
               d.is_shell_candidate,
               d.inventor_countries
             FROM patent.assignee_dict d
             WHERE d.id > ${lastEvalId}
-              AND d.entity_kind IN ('corporate', 'ip_holding_shell')
+              AND d.is_natural_person = false
+              AND d.entity_kind <> 'natural_person'
               AND (
-                d.entity_kind = 'ip_holding_shell'
+                d.entity_kind IN ('ip_holding_shell', 'university_institute')
                 OR d.is_shell_candidate = true
                 OR d.resolved_country = ANY(${allShellJurisdictions}::text[])
+                OR d.legal_form_code = 's.a r.l.'
                 OR d.name_norm ~ ${STEP8D_SHELL_NAME_PREFILTER_REGEX}
+                OR d.name_norm ~ ${STEP8D_UNIV_NAME_PREFILTER_REGEX}
               )
             ORDER BY d.id ASC
             LIMIT ${STEP8D_EVAL_PAGE_SIZE}
@@ -3245,10 +3263,16 @@ export async function runStep8AssigneeDictAggregation(
           nameNorm: row.name_norm,
           rawNameVariants: Array.isArray(row.raw_name_variants) ? row.raw_name_variants : [],
           resolvedCountry: row.resolved_country,
+          hasLegalForm: row.has_legal_form,
+          legalFormCode: row.legal_form_code,
           entityKind: row.entity_kind,
           inventorCountries: invArr,
         });
-        if (evaluated.isShellCandidate) {
+        if (evaluated.entityKind === 'university_institute') {
+          if (row.entity_kind !== 'university_institute' || row.is_shell_candidate) {
+            upgradeUnivFromShellScanIds.push(row.id);
+          }
+        } else if (evaluated.isShellCandidate) {
           if (row.entity_kind !== 'ip_holding_shell' || !row.is_shell_candidate) {
             upgradeShellIds.push(row.id);
           }
@@ -3263,6 +3287,18 @@ export async function runStep8AssigneeDictAggregation(
     await runAsPatentImportWriter(
       db,
       async (tx) => {
+        for (let i = 0; i < upgradeUnivFromShellScanIds.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
+          const slice = upgradeUnivFromShellScanIds.slice(i, i + STEP8D_UPDATE_CHUNK_SIZE);
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.assignee_dict
+            SET is_shell_candidate = false,
+                entity_kind = 'university_institute',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(${slice}::bigint[])
+              AND is_natural_person = false
+              AND entity_kind <> 'natural_person'
+          `);
+        }
         await tx.$executeRaw(Prisma.sql`
           UPDATE patent.assignee_dict
           SET is_shell_candidate = false,
@@ -3278,7 +3314,8 @@ export async function runStep8AssigneeDictAggregation(
                 entity_kind = 'ip_holding_shell',
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ANY(${slice}::bigint[])
-              AND entity_kind IN ('corporate', 'ip_holding_shell')
+              AND is_natural_person = false
+              AND entity_kind <> 'natural_person'
           `);
         }
         for (let i = 0; i < downgradeShellIds.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
@@ -3289,7 +3326,8 @@ export async function runStep8AssigneeDictAggregation(
                 entity_kind = 'corporate',
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ANY(${slice}::bigint[])
-              AND entity_kind IN ('corporate', 'ip_holding_shell')
+              AND is_natural_person = false
+              AND entity_kind <> 'natural_person'
           `);
         }
         const cleared = await tx.$executeRaw(Prisma.sql`
@@ -3332,9 +3370,9 @@ export async function runStep8AssigneeDictAggregation(
     );
     substepDurationsMs.step8_shell_classify = Date.now() - t8dClassify0;
 
-    // 8d-2. 基于全表确定性壳集合执行三步壳穿透（限定壳 × 同商号目标买方国非壳同伴的共享同族/共申，零随机截断）
+    // 8d-2. 基于全表确定性壳集合执行穿透（同族/共申企业 + 强区分度同实体池化与严格 §4.3 发明人多数 + 同族/共申关联壳发明人证据继承 + 工商主档城市补齐）
     const t8dPen0 = Date.now();
-    const targetBuyerCountryList = [...TARGET_BUYER_COUNTRIES];
+    const strictOffshoreList = [...SHELL_JURISDICTIONS_STRICT];
     const shellAndPeerRows = await runAsPatentImportWriter(
       db,
       async (tx) =>
@@ -3346,6 +3384,8 @@ export async function runStep8AssigneeDictAggregation(
             resolved_country: string;
             entity_kind: PatentEntityKind;
             is_shell_candidate: boolean;
+            raw_name_variants: string[];
+            total_pub_count: number;
             inventor_countries: unknown;
           }>
         >(Prisma.sql`
@@ -3361,13 +3401,18 @@ export async function runStep8AssigneeDictAggregation(
             d.resolved_country,
             d.entity_kind,
             d.is_shell_candidate,
+            d.raw_name_variants,
+            d.total_pub_count,
             d.inventor_countries
           FROM patent.assignee_dict d
           WHERE d.entity_kind = 'ip_holding_shell'
              OR d.is_shell_candidate = true
              OR (
                d.entity_kind = 'corporate'
-               AND d.resolved_country = ANY(${targetBuyerCountryList}::text[])
+               AND d.is_shell_candidate = false
+               AND d.resolved_country ~ '^[A-Z]{2}$'
+               AND d.resolved_country NOT IN ('EP', 'WO')
+               AND NOT (d.resolved_country = ANY(${strictOffshoreList}::text[]))
                AND d.group_brand_stem IN (SELECT group_brand_stem FROM shell_stems)
              )
           ORDER BY d.name_norm ASC, d.resolved_country ASC, d.id ASC
@@ -3385,21 +3430,25 @@ export async function runStep8AssigneeDictAggregation(
       (r) =>
         r.entity_kind === 'corporate' &&
         !r.is_shell_candidate &&
-        TARGET_BUYER_COUNTRIES.has(r.resolved_country),
+        /^[A-Z]{2}$/u.test(r.resolved_country) &&
+        r.resolved_country !== 'EP' &&
+        r.resolved_country !== 'WO' &&
+        !SHELL_JURISDICTIONS_STRICT.has(r.resolved_country),
     );
 
     if (shellRowsOnly.length > 0) {
       const familiesById = new Map<number, Set<string>>();
       const coAssigneesById = new Map<number, Set<number>>();
 
-      if (peerRowsOnly.length > 0) {
+      {
         const { sharedFamilyRows, coAssigneeRows } = await runAsPatentImportWriter(
           db,
           async (tx) => {
             await tx.$executeRaw(Prisma.sql`
               CREATE TEMP TABLE tmp_8d_shells (
                 id BIGINT PRIMARY KEY,
-                stem TEXT NOT NULL
+                stem TEXT NOT NULL,
+                acronym TEXT
               ) ON COMMIT DROP
             `);
             await tx.$executeRaw(Prisma.sql`
@@ -3413,10 +3462,11 @@ export async function runStep8AssigneeDictAggregation(
               const slice = shellRowsOnly.slice(i, i + STEP8D_UPDATE_CHUNK_SIZE);
               const ids = slice.map((r) => r.id);
               const stems = slice.map((r) => r.group_brand_stem);
+              const acronyms = slice.map((r) => computeGroupBrandAcronym(r.group_brand_stem) ?? '');
               await tx.$executeRaw(Prisma.sql`
-                INSERT INTO tmp_8d_shells (id, stem)
-                SELECT u.id, u.stem
-                FROM UNNEST(${ids}::bigint[], ${stems}::text[]) AS u(id, stem)
+                INSERT INTO tmp_8d_shells (id, stem, acronym)
+                SELECT u.id, u.stem, NULLIF(u.acronym, '')
+                FROM UNNEST(${ids}::bigint[], ${stems}::text[], ${acronyms}::text[]) AS u(id, stem, acronym)
               `);
             }
             for (let i = 0; i < peerRowsOnly.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
@@ -3437,6 +3487,7 @@ export async function runStep8AssigneeDictAggregation(
               SELECT DISTINCT
                 s.id AS shell_id,
                 s.stem,
+                s.acronym,
                 pa.publication_number
               FROM tmp_8d_shells s
               JOIN patent.publication_assignee pa ON pa.assignee_dict_id = s.id
@@ -3460,6 +3511,7 @@ export async function runStep8AssigneeDictAggregation(
               SELECT DISTINCT
                 sp.shell_id,
                 sp.stem,
+                sp.acronym,
                 p.family_id
               FROM tmp_8d_shell_pubs sp
               JOIN patent.publication p ON p.publication_number = sp.publication_number
@@ -3519,29 +3571,51 @@ export async function runStep8AssigneeDictAggregation(
                     set_config('enable_mergejoin', 'off', true)
                 `);
               }
-              sharedFamRows = await tx.$queryRaw<
+              const corpFamRows =
+                peerRowsOnly.length > 0
+                  ? await tx.$queryRaw<
+                      Array<{ shell_id: bigint; peer_id: bigint; family_id: string }>
+                    >(Prisma.sql`
+                      WITH peer_fams AS (
+                        SELECT DISTINCT
+                          pr.id AS peer_id,
+                          pr.stem,
+                          fp.family_id
+                        FROM tmp_8d_fam_pubs fp
+                        JOIN patent.publication_assignee pa2 ON pa2.publication_number = fp.publication_number
+                        JOIN tmp_8d_peers pr ON pr.id = pa2.assignee_dict_id
+                      )
+                      SELECT DISTINCT
+                        sf.shell_id,
+                        pf.peer_id,
+                        sf.family_id
+                      FROM tmp_8d_shell_fams sf
+                      JOIN peer_fams pf
+                        ON pf.family_id = sf.family_id
+                       AND pf.stem = sf.stem
+                      WHERE pf.peer_id <> sf.shell_id
+                      ORDER BY sf.shell_id ASC, pf.peer_id ASC, sf.family_id ASC
+                    `)
+                  : [];
+              const shellShellFamRows = await tx.$queryRaw<
                 Array<{ shell_id: bigint; peer_id: bigint; family_id: string }>
               >(Prisma.sql`
-                WITH peer_fams AS (
-                  SELECT DISTINCT
-                    pr.id AS peer_id,
-                    pr.stem,
-                    fp.family_id
-                  FROM tmp_8d_fam_pubs fp
-                  JOIN patent.publication_assignee pa2 ON pa2.publication_number = fp.publication_number
-                  JOIN tmp_8d_peers pr ON pr.id = pa2.assignee_dict_id
-                )
                 SELECT DISTINCT
-                  sf.shell_id,
-                  pf.peer_id,
-                  sf.family_id
-                FROM tmp_8d_shell_fams sf
-                JOIN peer_fams pf
-                  ON pf.family_id = sf.family_id
-                 AND pf.stem = sf.stem
-                WHERE pf.peer_id <> sf.shell_id
-                ORDER BY sf.shell_id ASC, pf.peer_id ASC, sf.family_id ASC
+                  sf1.shell_id,
+                  sf2.shell_id AS peer_id,
+                  sf1.family_id
+                FROM tmp_8d_shell_fams sf1
+                JOIN tmp_8d_shell_fams sf2
+                  ON sf2.family_id = sf1.family_id
+                 AND sf2.shell_id <> sf1.shell_id
+                 AND (
+                   sf2.stem = sf1.stem
+                   OR (sf1.acronym IS NOT NULL AND sf2.stem = sf1.acronym)
+                   OR (sf2.acronym IS NOT NULL AND sf1.stem = sf2.acronym)
+                 )
+                ORDER BY sf1.shell_id ASC, sf2.shell_id ASC, sf1.family_id ASC
               `);
+              sharedFamRows = [...corpFamRows, ...shellShellFamRows];
               await tx.$executeRaw(Prisma.sql`
                 SELECT
                   set_config('enable_nestloop', 'on', true),
@@ -3556,21 +3630,42 @@ export async function runStep8AssigneeDictAggregation(
                   set_config('enable_mergejoin', 'off', true)
               `);
             }
-            const coRows = await tx.$queryRaw<Array<{ shell_id: bigint; peer_id: bigint }>>(
+            const corpCoRows =
+              peerRowsOnly.length > 0
+                ? await tx.$queryRaw<Array<{ shell_id: bigint; peer_id: bigint }>>(
+                    Prisma.sql`
+                      SELECT DISTINCT
+                        sp.shell_id,
+                        pr.id AS peer_id
+                      FROM tmp_8d_shell_pubs sp
+                      JOIN patent.publication_assignee pa2
+                        ON pa2.publication_number = sp.publication_number
+                       AND pa2.assignee_dict_id <> sp.shell_id
+                      JOIN tmp_8d_peers pr
+                        ON pr.id = pa2.assignee_dict_id
+                       AND pr.stem = sp.stem
+                      ORDER BY sp.shell_id ASC, pr.id ASC
+                    `,
+                  )
+                : [];
+            const shellCoRows = await tx.$queryRaw<Array<{ shell_id: bigint; peer_id: bigint }>>(
               Prisma.sql`
                 SELECT DISTINCT
-                  sp.shell_id,
-                  pr.id AS peer_id
-                FROM tmp_8d_shell_pubs sp
-                JOIN patent.publication_assignee pa2
-                  ON pa2.publication_number = sp.publication_number
-                 AND pa2.assignee_dict_id <> sp.shell_id
-                JOIN tmp_8d_peers pr
-                  ON pr.id = pa2.assignee_dict_id
-                 AND pr.stem = sp.stem
-                ORDER BY sp.shell_id ASC, pr.id ASC
+                  sp1.shell_id,
+                  sp2.shell_id AS peer_id
+                FROM tmp_8d_shell_pubs sp1
+                JOIN tmp_8d_shell_pubs sp2
+                  ON sp2.publication_number = sp1.publication_number
+                 AND sp2.shell_id <> sp1.shell_id
+                 AND (
+                   sp2.stem = sp1.stem
+                   OR (sp1.acronym IS NOT NULL AND sp2.stem = sp1.acronym)
+                   OR (sp2.acronym IS NOT NULL AND sp1.stem = sp2.acronym)
+                 )
+                ORDER BY sp1.shell_id ASC, sp2.shell_id ASC
               `,
             );
+            const coRows = [...corpCoRows, ...shellCoRows];
             await tx.$executeRaw(Prisma.sql`
               SELECT
                 set_config('enable_nestloop', 'on', true),
@@ -3679,10 +3774,15 @@ export async function runStep8AssigneeDictAggregation(
           familyIds: familiesById.get(id) ?? new Set(),
           coAssigneeIds: coAssigneesById.get(id) ?? new Set(),
           inventorCountries: invArr,
+          rawNameVariants: Array.isArray(r.raw_name_variants) ? r.raw_name_variants : [],
+          totalPubCount: Number(r.total_pub_count ?? 0),
         };
       });
 
-      const penetrations = resolveShellPenetrations(shellInputs, registryCandidates);
+      const penetrations = resolveShellPenetrations(
+        shellInputs,
+        registryCandidates,
+      );
       const penEntries = [...penetrations.values()];
       for (const pen of penEntries) {
         if (pen.shellUnresolved) shellsUnresolved += 1;
@@ -4620,15 +4720,23 @@ export async function loadSnapshotsIntoDatabase(
                 raw_name_variants text[]
               )
               ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
+                has_legal_form = (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form),
+                legal_form_code = COALESCE(patent.assignee_dict.legal_form_code, EXCLUDED.legal_form_code),
                 entity_kind = CASE
                   WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN 'natural_person'
+                  WHEN (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form) THEN
+                    CASE
+                      WHEN patent.assignee_dict.entity_kind = 'university_institute' THEN 'corporate'
+                      ELSE patent.assignee_dict.entity_kind
+                    END
                   WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN 'university_institute'
                   ELSE patent.assignee_dict.entity_kind
                 END,
                 is_natural_person = (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person),
                 is_shell_candidate = CASE
                   WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN false
-                  WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN false
+                  WHEN NOT (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form)
+                    AND (patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute') THEN false
                   ELSE patent.assignee_dict.is_shell_candidate
                 END,
                 updated_at = CURRENT_TIMESTAMP
@@ -4679,6 +4787,7 @@ export async function loadSnapshotsIntoDatabase(
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ANY(${univUpgradeIds}::bigint[])
               AND is_natural_person = false
+              AND has_legal_form = false
               AND entity_kind <> 'university_institute'
           `);
           for (const id of univUpgradeIds) {
@@ -5277,16 +5386,25 @@ export async function loadSnapshotsIntoDatabase(
                 if (existingPending.raw_name_variants.size < 16) {
                   existingPending.raw_name_variants.add(entry.rawName);
                 }
+                if (norm.hasLegalForm) {
+                  existingPending.has_legal_form = true;
+                  if (!existingPending.legal_form_code && norm.legalFormCode) {
+                    existingPending.legal_form_code = norm.legalFormCode;
+                  }
+                }
                 if (norm.isNaturalPerson && !existingPending.is_natural_person) {
                   existingPending.is_natural_person = true;
                   existingPending.entity_kind = 'natural_person';
                   existingPending.is_shell_candidate = false;
-                } else if (
-                  !existingPending.is_natural_person &&
-                  loadEntityKind === 'university_institute'
-                ) {
-                  existingPending.entity_kind = 'university_institute';
-                  existingPending.is_shell_candidate = false;
+                } else if (!existingPending.is_natural_person) {
+                  if (existingPending.has_legal_form) {
+                    if (existingPending.entity_kind === 'university_institute') {
+                      existingPending.entity_kind = 'corporate';
+                    }
+                  } else if (loadEntityKind === 'university_institute') {
+                    existingPending.entity_kind = 'university_institute';
+                    existingPending.is_shell_candidate = false;
+                  }
                 }
               } else {
                 dictCacheMisses += 1;

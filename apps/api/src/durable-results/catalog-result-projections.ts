@@ -40,8 +40,8 @@ export const CATALOG_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   'osm.overpass': 'osm-overpass/v1',
   'wikidata.entity': 'wikidata-entity/v1',
   'gleif.fetch': 'gleif-fetch/v2',
-  'companies_house.search': 'companies-house-search/v2',
-  'inpi_rne.search': 'inpi-rne-search/v1',
+  'companies_house.search': 'companies-house-search/v3',
+  'inpi_rne.search': 'inpi-rne-search/v2',
   'google_patents.search': platformExecutionToolContract('google_patents.search').resultSchema,
   'tradefair.algolia': platformExecutionToolContract('tradefair.algolia').resultSchema,
   'mapyourshow.fetch': platformExecutionToolContract('mapyourshow.fetch').resultSchema,
@@ -76,9 +76,23 @@ const GLEIF_RECORD_KEYS_V2 = [
 ] as const;
 const GLEIF_PARENT_KEYS = ['lei', 'legalName', 'country'] as const;
 const CH_COMPANY_KEYS = ['companyNumber', 'title', 'companyStatus'] as const;
+const CH_PROFILE_KEYS_V1 = [
+  ...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
+  'lastAccountsType', 'accountsNextDue', 'accountsOverdue',
+] as const;
+const CH_PROFILE_KEYS_V3 = [
+  ...CH_PROFILE_KEYS_V1,
+  'registeredAddress', 'registeredAddressLine1', 'registeredAddressLine2',
+  'registeredPostalCode', 'registeredCity',
+] as const;
 const CH_OFFICER_KEYS_V1 = ['name', 'officerRole', 'resignedOn', 'officerId'] as const;
 const CH_OFFICER_KEYS_V2 = ['name', 'officerRole', 'resignedOn', 'officerId', 'occupation', 'appointedOn'] as const;
-const INPI_COMPANY_KEYS = ['siren', 'name', 'etatAdministratif', 'dirigeants'] as const;
+const INPI_COMPANY_KEYS_V1 = ['siren', 'name', 'etatAdministratif', 'dirigeants'] as const;
+const INPI_COMPANY_KEYS_V2 = [
+  ...INPI_COMPANY_KEYS_V1,
+  'nafCode', 'dateCreation', 'trancheEffectif', 'categorieEntreprise',
+  'natureJuridique', 'registeredAddress', 'addressLine1', 'postalCode', 'city',
+] as const;
 const INPI_DIRIGEANT_KEYS = ['nom', 'prenoms', 'qualite'] as const;
 const PATENT_KEYS = ['publicationNumber', 'applicants', 'inventors'] as const;
 const PATENT_COST_FACT_KEYS = [
@@ -760,10 +774,12 @@ const chOfficerSchemaV2 = objectSchema({
   resignedOn: stringSchema(80), officerId: stringSchema(160),
   occupation: stringSchema(120), appointedOn: stringSchema(10),
 }, ['name', 'officerRole']);
-const makeCompaniesHouseData = (officerKeys: readonly string[]) => (value: unknown) => mapClosedRecord(
+const makeCompaniesHouseData = (
+  officerKeys: readonly string[],
+  profileKeys: readonly string[] = CH_PROFILE_KEYS_V1,
+) => (value: unknown) => mapClosedRecord(
   value, ['companies', 'officers', 'profile', 'corporateControllers', 'foreignSignificantControl'], [], {
-    profile: (item) => mapClosedRecord(item, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
-      'lastAccountsType', 'accountsNextDue', 'accountsOverdue'], [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
+    profile: (item) => mapClosedRecord(item, profileKeys, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
       { sicCodes: mapStringArray, previousNames: mapStringArray }),
     companies: (items) => mapArray(items, (item) => (
       mapClosedRecord(item, CH_COMPANY_KEYS, ['companyNumber', 'title', 'companyStatus'])
@@ -780,6 +796,17 @@ const companiesHouseBaseProfileSchema = objectSchema({
   incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
   accountsOverdue: { type: 'boolean' },
 }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']);
+const companiesHouseProfileSchemaV3 = objectSchema({
+  companyNumber: stringSchema(8), title: stringSchema(500), companyStatus: stringSchema(80),
+  sicCodes: arraySchema(5, stringSchema(5)), previousNames: arraySchema(10, stringSchema(160)),
+  incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
+  accountsOverdue: { type: 'boolean' },
+  registeredAddress: stringSchema(300),
+  registeredAddressLine1: stringSchema(200),
+  registeredAddressLine2: stringSchema(200),
+  registeredPostalCode: stringSchema(24),
+  registeredCity: stringSchema(120),
+}, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']);
 const companiesHouseDefinitionV1 = definition(
   'companies-house-search/v1',
   objectSchema({
@@ -788,9 +815,9 @@ const companiesHouseDefinitionV1 = definition(
     corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
     foreignSignificantControl: { type: 'boolean', const: true },
   }, []),
-  makeCompaniesHouseData(CH_OFFICER_KEYS_V1),
+  makeCompaniesHouseData(CH_OFFICER_KEYS_V1, CH_PROFILE_KEYS_V1),
 );
-const companiesHouseDefinition = definition(
+const companiesHouseDefinitionV2 = definition(
   'companies-house-search/v2',
   objectSchema({
     profile: companiesHouseBaseProfileSchema,
@@ -798,15 +825,38 @@ const companiesHouseDefinition = definition(
     corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
     foreignSignificantControl: { type: 'boolean', const: true },
   }, []),
-  makeCompaniesHouseData(CH_OFFICER_KEYS_V2),
+  makeCompaniesHouseData(CH_OFFICER_KEYS_V2, CH_PROFILE_KEYS_V1),
+);
+const companiesHouseDefinition = definition(
+  'companies-house-search/v3',
+  objectSchema({
+    profile: companiesHouseProfileSchemaV3,
+    companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchemaV2),
+    corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
+    foreignSignificantControl: { type: 'boolean', const: true },
+  }, []),
+  makeCompaniesHouseData(CH_OFFICER_KEYS_V2, CH_PROFILE_KEYS_V3),
 );
 
 const dirigeantSchema = objectSchema({
   nom: stringSchema(500), prenoms: stringSchema(500), qualite: stringSchema(200),
 }, ['nom', 'qualite']);
-const inpiCompanySchema = objectSchema({
+const inpiCompanySchemaV1 = objectSchema({
   siren: stringSchema(32), name: stringSchema(500), etatAdministratif: stringSchema(16),
   dirigeants: arraySchema(25, dirigeantSchema),
+}, ['siren', 'name', 'etatAdministratif', 'dirigeants']);
+const inpiCompanySchemaV2 = objectSchema({
+  siren: stringSchema(32), name: stringSchema(500), etatAdministratif: stringSchema(16),
+  dirigeants: arraySchema(25, dirigeantSchema),
+  nafCode: stringSchema(16),
+  dateCreation: stringSchema(10),
+  trancheEffectif: stringSchema(40),
+  categorieEntreprise: stringSchema(40),
+  natureJuridique: stringSchema(120),
+  registeredAddress: stringSchema(300),
+  addressLine1: stringSchema(200),
+  postalCode: stringSchema(24),
+  city: stringSchema(120),
 }, ['siren', 'name', 'etatAdministratif', 'dirigeants']);
 function projectInpiDirigeants(value: unknown): unknown[] {
   const entries = mapArray(value, (entry) => (
@@ -825,17 +875,22 @@ function projectInpiDirigeants(value: unknown): unknown[] {
   }
   return selected;
 }
-const inpiData = (value: unknown) => mapClosedRecord(value, ['companies'], [], {
+const makeInpiData = (companyKeys: readonly string[]) => (value: unknown) => mapClosedRecord(value, ['companies'], [], {
   companies: (items) => mapArray(items, (item) => mapClosedRecord(
-    item, INPI_COMPANY_KEYS, ['siren', 'name', 'etatAdministratif', 'dirigeants'], {
+    item, companyKeys, ['siren', 'name', 'etatAdministratif', 'dirigeants'], {
       dirigeants: projectInpiDirigeants,
     },
   )),
 });
-const inpiDefinition = definition(
+const inpiDefinitionV1 = definition(
   'inpi-rne-search/v1',
-  objectSchema({ companies: arraySchema(10, inpiCompanySchema) }, []),
-  inpiData,
+  objectSchema({ companies: arraySchema(10, inpiCompanySchemaV1) }, []),
+  makeInpiData(INPI_COMPANY_KEYS_V1),
+);
+const inpiDefinition = definition(
+  'inpi-rne-search/v2',
+  objectSchema({ companies: arraySchema(10, inpiCompanySchemaV2) }, []),
+  makeInpiData(INPI_COMPANY_KEYS_V2),
 );
 
 const patentApplicantSchema = objectSchema({
@@ -1055,8 +1110,8 @@ const googlePlacesDiscoverDefinition = definition('google-places-discover/v1',
 export const CATALOG_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   searxDefinition, socialSearchDefinition, socialFetchDefinition, wikidataSparqlDefinition,
   osmDefinition, wikidataEntityDefinition, gleifDefinitionV1, gleifDefinition,
-  companiesHouseDefinitionV1, companiesHouseDefinition,
-  inpiDefinition, googlePatentsDefinition, tradeFairDefinition, mapYourShowDefinition,
+  companiesHouseDefinitionV1, companiesHouseDefinitionV2, companiesHouseDefinition,
+  inpiDefinitionV1, inpiDefinition, googlePatentsDefinition, tradeFairDefinition, mapYourShowDefinition,
   deepseekSearchDefinition, deepseekFetchDefinition,
   searchResultDefinition('serper-search/v1'), searchResultDefinition('brave-search/v1'),
   searchResultDefinition('exa-search/v1'), googlePlacesSearchDefinition, googlePlacesDiscoverDefinition,

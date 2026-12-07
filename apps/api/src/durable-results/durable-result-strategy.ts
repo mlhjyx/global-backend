@@ -46,8 +46,10 @@ const typedProjectionSchemaValues = [
   "vies-check/v2",
   "companies-house-search/v1",
   "companies-house-search/v2",
+  "companies-house-search/v3",
   "opencorporates-search/v1",
   "inpi-rne-search/v1",
+  "inpi-rne-search/v2",
   "google-patents-search/v1",
   "tradefair-algolia/v1",
   "mapyourshow-fetch/v1",
@@ -96,6 +98,15 @@ const COMPATIBLE_PROJECTION_SCHEMAS: Readonly<
   "companies-house-search/v2": Object.freeze([
     "companies-house-search/v2",
     "companies-house-search/v1",
+  ]),
+  "companies-house-search/v3": Object.freeze([
+    "companies-house-search/v3",
+    "companies-house-search/v2",
+    "companies-house-search/v1",
+  ]),
+  "inpi-rne-search/v2": Object.freeze([
+    "inpi-rne-search/v2",
+    "inpi-rne-search/v1",
   ]),
 });
 

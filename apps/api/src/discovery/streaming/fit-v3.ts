@@ -27,6 +27,8 @@ import {
 } from './buyer-qualification';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { tenantSalesStatements, type FitCitation } from './fit-evidence';
+import { isChinesePeerCompanyCandidate } from '../company-normalization';
+import { targetCountryCodes } from './qualification-evidence';
 
 export const FIT_V3_RUBRIC_VERSION = 'fit-v3' as const;
 
@@ -653,6 +655,65 @@ export function hasPeerDomainExclusion(icp: FitV3IcpContext, companyDomain: stri
   return excludedDomains.some((d) => normalized === d || normalized.endsWith(`.${d}`));
 }
 
+function extractRawTargetMarketLabels(markets: unknown): string[] {
+  if (!Array.isArray(markets)) return [];
+  const out: string[] = [];
+  for (const item of markets) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim());
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      for (const k of ['code', 'iso', 'country', 'name', 'label']) {
+        if (typeof rec[k] === 'string' && rec[k].trim()) out.push(rec[k].trim());
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Default Chinese peer exclusion (product owner 2026-12-08 decision):
+ * uses the single shared `isChinesePeerCompanyCandidate` rule and returns the exclusion verdict
+ * (including reason code) unless the ICP targets CN / Greater China or sets
+ * `peer_exclusions.include_chinese_peers=true`.
+ */
+export function evaluateDefaultChinesePeerExclusion(
+  icp: FitV3IcpContext,
+  company: {
+    readonly country?: string | null;
+    readonly domain?: string | null;
+    readonly attributes?: unknown;
+    readonly phones?: readonly string[];
+  },
+): { readonly excluded: boolean; readonly reason: string | null } {
+  const attrs = asRecord(icp.companyAttributes);
+  const peer = asRecord(attrs.peer_exclusions);
+  if (peer.include_chinese_peers === true) return { excluded: false, reason: null };
+  const targetCodes = targetCountryCodes(icp.targetMarkets);
+  const targetLabels = extractRawTargetMarketLabels(icp.targetMarkets);
+  const verdict = isChinesePeerCompanyCandidate({
+    country: company.country,
+    domain: company.domain,
+    attributes: company.attributes,
+    phones: company.phones,
+    workspaceTargetCountries: targetCodes,
+    targetMarketLabels: targetLabels,
+  });
+  return { excluded: verdict.isChinesePeer, reason: verdict.reason };
+}
+
+export function hasDefaultChinesePeerExclusion(
+  icp: FitV3IcpContext,
+  company: {
+    readonly country?: string | null;
+    readonly domain?: string | null;
+    readonly attributes?: unknown;
+    readonly phones?: readonly string[];
+  },
+): boolean {
+  return evaluateDefaultChinesePeerExclusion(icp, company).excluded;
+}
+
 export async function judgeCompanyFitV3(args: {
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
@@ -673,17 +734,30 @@ export async function judgeCompanyFitV3(args: {
     readonly installationReview?: { readonly ownBrandEvidence: boolean };
   };
 }): Promise<FitV3Result> {
-  if (hasPeerDomainExclusion(args.icp, args.company.domain)) {
+  const isPeerDomain = hasPeerDomainExclusion(args.icp, args.company.domain);
+  const cnExclusion = isPeerDomain
+    ? { excluded: false, reason: null }
+    : evaluateDefaultChinesePeerExclusion(args.icp, {
+        country: args.company.country,
+        domain: args.company.domain,
+      });
+  if (isPeerDomain || cnExclusion.excluded) {
     return {
       rubricVersion: FIT_V3_RUBRIC_VERSION,
       verdict: 'mismatch',
       score: 0,
       fitReasons: {
-        material: 'not_applicable: excluded peer domain',
-        role: 'fail: peer_exclusions.excluded_domains hit',
+        material: 'not_applicable: excluded peer company',
+        role: isPeerDomain
+          ? 'fail: peer_exclusions.excluded_domains hit'
+          : `fail: default Chinese peer filter hit (${cnExclusion.reason ?? 'cn'})`,
         process: 'not_applicable',
-        business_model: 'fail: excluded peer domain',
-        reasons: ['命中 ICP peer_exclusions 排除域名，已一票否决'],
+        business_model: 'fail: excluded peer company',
+        reasons: [
+          isPeerDomain
+            ? '命中 ICP peer_exclusions 排除域名，已一票否决'
+            : `命中默认中国同行过滤规则（${cnExclusion.reason ?? 'cn'}），已排除`,
+        ],
       },
     };
   }

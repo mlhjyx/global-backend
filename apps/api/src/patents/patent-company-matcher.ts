@@ -27,6 +27,7 @@
 
 import { parse as parseDomain } from 'tldts';
 import { normalizeDomain } from '../discovery/identity';
+import type { ReviewedManufacturerLegalName } from '../discovery/manufacturer-network-identity';
 import { trigramDice } from '../registry/merge';
 import {
   CPC_DEFINITION_SOURCE_METADATA,
@@ -42,6 +43,7 @@ import {
 } from './ipc-nace-concordance.generated';
 import {
   expandMultiLangChars,
+  isNonCorporateAssigneeCandidate,
   normalizePatentAssignee,
   type PatentEntityKind,
   type ShellPenetrationMethod,
@@ -69,7 +71,10 @@ export type PatentCompanyMatchStatus =
 
 export interface CandidateCompanyForPatentMatch {
   readonly name: string;
+  /** 经官方/平台核验的法定名（如 company_legal_link） */
   readonly legalNames?: ReadonlyArray<string>;
+  /** 经 loadReviewedManufacturerLegalNames 核验通过的法定名证据列表（M4：可参与精确一致） */
+  readonly reviewedLegalNames?: ReadonlyArray<ReviewedManufacturerLegalName>;
   readonly country?: string | null;
   readonly domain?: string | null;
   readonly industry?: string | null;
@@ -78,6 +83,280 @@ export interface CandidateCompanyForPatentMatch {
   /** 多行业码场景下的官方行业分类码数组 */
   readonly industryCodes?: ReadonlyArray<string>;
   readonly productKeywords?: ReadonlyArray<string>;
+  /** F1 产品级字段（字段名与 canonical-company-attributes.ts 对齐，仅产品名用于路径 ② 整词重合核验） */
+  readonly products?: ReadonlyArray<string>;
+  readonly keywords?: ReadonlyArray<string>;
+  readonly businessText?: string | null;
+  readonly description?: string | null;
+  readonly descriptionsBySource?: Readonly<Record<string, string>> | null;
+  readonly certifications?: ReadonlyArray<string>;
+  readonly servedIndustries?: ReadonlyArray<string>;
+  readonly productDetails?: ReadonlyArray<{
+    readonly name?: string | null;
+    readonly description?: string | null;
+  }>;
+  readonly fairCategories?: ReadonlyArray<{
+    readonly code?: string | null;
+    readonly label?: string | null;
+  }>;
+  /** 可选直接传入 canonical_company.attributes 原始 JSON 对象，抽取工商行业码（路径 ①）与产品级字段（路径 ②） */
+  readonly attributes?: Readonly<Record<string, unknown>> | null;
+}
+
+export interface ExtractedCompanyPatentEvidenceInputs {
+  readonly officialIndustryCodes: string[];
+  readonly directEvidenceTexts: string[];
+  readonly conflictTexts: string[];
+  readonly verifiedLegalNames: string[];
+  readonly unverifiedAliasNames: string[];
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function pushNonEmptyString(target: string[], value: unknown): void {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 0) target.push(trimmed);
+  }
+}
+
+function pushStringList(target: string[], value: unknown): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    pushNonEmptyString(target, item);
+  }
+}
+
+function pushIndustryCodeValues(target: string[], value: unknown): void {
+  if (typeof value === 'string') {
+    pushNonEmptyString(target, value);
+    return;
+  }
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (typeof item === 'string') {
+      pushNonEmptyString(target, item);
+    } else {
+      const obj = asPlainRecord(item);
+      if (obj) {
+        pushNonEmptyString(target, obj.code ?? obj.industry_code ?? obj.uid);
+      }
+    }
+  }
+}
+
+const NACE_FAMILY_VERSION_RE =
+  /^(?:nace|naf|ape|wz|ateco|sbi|cnae|uk-?sic|sic-?2007|br-?cnae)/iu;
+const ISIC_VERSION_RE = /^isic(?:[-:\s_.]*rev\.?\s*4|[-:\s_.]*4)?$/iu;
+const NACE_FAMILY_REGISTRY_SCHEMES = new Set<string>([
+  'fr-siren',
+  'fr-siret',
+  'fr-inpi',
+  'de-hr',
+  'de-hra',
+  'de-hrb',
+  'uk-ch',
+  'gb-ch',
+  'it-ri',
+  'nl-kvk',
+  'es-rm',
+  'be-kbo',
+  'pl-krs',
+  'se-bolagsverket',
+  'at-fb',
+  'ch-zefix',
+]);
+const EXPLICIT_OFFICIAL_CODE_PREFIX_RE =
+  /^(?:nace|naf|ape|isic|uk-?sic|sic|wz|ateco|sbi|cnae)[-:\s_.]/iu;
+
+function pushRegistryNaceWithVersion(
+  target: string[],
+  rawNace: unknown,
+  rawVersion: unknown,
+  rawScheme: unknown,
+): void {
+  const pushOne = (codeStr: string): void => {
+    const trimmed = codeStr.trim();
+    if (!trimmed) return;
+    const version =
+      typeof rawVersion === 'string' ? rawVersion.trim().replace(/[\s_]+/gu, '-') : '';
+    if (version.length > 0) {
+      if (ISIC_VERSION_RE.test(version)) {
+        const cleaned = trimmed.replace(/^isic[-:\s_.]*/iu, '');
+        if (cleaned) target.push(`ISIC:${cleaned}`);
+        return;
+      }
+      if (NACE_FAMILY_VERSION_RE.test(version)) {
+        target.push(trimmed);
+        return;
+      }
+      // 不认识的码制（如 AU-ABN-KW、NAICS 等）一律不混入 NACE 对照表
+      return;
+    }
+    const scheme = typeof rawScheme === 'string' ? rawScheme.trim().toLowerCase() : '';
+    if (
+      NACE_FAMILY_REGISTRY_SCHEMES.has(scheme) ||
+      EXPLICIT_OFFICIAL_CODE_PREFIX_RE.test(trimmed)
+    ) {
+      target.push(trimmed);
+    }
+  };
+
+  if (typeof rawNace === 'string') {
+    pushOne(rawNace);
+  } else if (Array.isArray(rawNace)) {
+    for (const item of rawNace) {
+      if (typeof item === 'string') pushOne(item);
+    }
+  }
+}
+
+/**
+ * 从候选公司及 F1 `canonical_company.attributes` 中统一抽取专利匹配所需证据输入：
+ *  - `officialIndustryCodes`（仅路径 ① 官方 IPC–NACE 对照，M6）：读取显式行业码、UK Companies House `ch_registry.sic_codes`、
+ *    本地工商主档 `registry.nace`（按 `registry.naceVersion` 核验码制，不认识的码制不用）及 INPI / 存量重抓 PR-1 落库字段
+ *    `registry.{naf_code,naf_codes,activite_principale,sic_codes,nace_code,nace_codes,wz_code,wz_codes}` 与
+ *    `evidence_bundle.sources.{companies_house,inpi_rne}`；严禁混入自由文本推断的 `industry_normalization`；
+ *  - `directEvidenceTexts`（仅路径 ② 代表专利标题/摘要直接整词重合，B1）：严格限定为产品级字段（`productKeywords`、`products`、
+ *    `product_details[].name`、`wikidata.products`、`digital_footprint.structured_products[].name`）；
+ *    `description`、`business_text`、`descriptions_by_source`、`company_website_overview`、`website_profile.evidence`、
+ *    `certifications`、`served_industries`、`fair_categories`、`wikidata.industries` 一律不计入强证据；
+ *  - `verifiedLegalNames`（M4）：仅接受调用方已核验的 `legalNames` 与 `reviewedLegalNames`（经 `loadReviewedManufacturerLegalNames`）；
+ *  - `unverifiedAliasNames`（M4）：原始 `attributes.{website_profile,gleif,vies}.legal_name` 仅作普通别名，绝不授予 `exactIdentity`。
+ */
+export function extractCompanyPatentEvidenceInputs(
+  company: CandidateCompanyForPatentMatch,
+): ExtractedCompanyPatentEvidenceInputs {
+  const officialCodesRaw: string[] = [];
+  const directTextsRaw: string[] = [];
+  const conflictTextsRaw: string[] = [];
+  const verifiedLegalNamesRaw: string[] = [];
+  const unverifiedAliasNamesRaw: string[] = [];
+
+  pushNonEmptyString(officialCodesRaw, company.industryCode);
+  pushStringList(officialCodesRaw, company.industryCodes);
+
+  // B1：路径 ② 仅认产品级字段（productKeywords / products / product_details[].name）
+  pushStringList(directTextsRaw, company.productKeywords);
+  pushStringList(directTextsRaw, company.products);
+  for (const pd of company.productDetails ?? []) {
+    pushNonEmptyString(directTextsRaw, pd?.name);
+  }
+
+  pushNonEmptyString(conflictTextsRaw, company.industry);
+  pushStringList(conflictTextsRaw, company.productKeywords);
+  pushStringList(conflictTextsRaw, company.products);
+
+  // M4：仅调用方已核验的法定名可参与精确一致
+  pushStringList(verifiedLegalNamesRaw, company.legalNames);
+  for (const reviewed of company.reviewedLegalNames ?? []) {
+    pushNonEmptyString(verifiedLegalNamesRaw, reviewed?.value);
+  }
+
+  const attrs = asPlainRecord(company.attributes);
+  if (attrs) {
+    // M6 路径 ①：官方工商来源行业码
+    const chRegistry = asPlainRecord(attrs.ch_registry);
+    if (chRegistry) {
+      pushIndustryCodeValues(officialCodesRaw, chRegistry.sic_codes);
+    }
+    const registry = asPlainRecord(attrs.registry);
+    if (registry) {
+      // 仓内真实写入字段（registry/query.ts:321-322）：registry.nace + registry.naceVersion
+      pushRegistryNaceWithVersion(
+        officialCodesRaw,
+        registry.nace,
+        registry.naceVersion ?? registry.nace_version,
+        registry.scheme,
+      );
+      // 兼容存量重抓 PR-1 落库的 INPI NAF / SIC / NACE / WZ 命名
+      pushIndustryCodeValues(officialCodesRaw, registry.naf_code);
+      pushIndustryCodeValues(officialCodesRaw, registry.naf_codes);
+      pushIndustryCodeValues(officialCodesRaw, registry.activite_principale);
+      pushIndustryCodeValues(officialCodesRaw, registry.sic_codes);
+      pushIndustryCodeValues(officialCodesRaw, registry.nace_code);
+      pushIndustryCodeValues(officialCodesRaw, registry.nace_codes);
+      pushIndustryCodeValues(officialCodesRaw, registry.wz_code);
+      pushIndustryCodeValues(officialCodesRaw, registry.wz_codes);
+    }
+    const evidenceBundle = asPlainRecord(attrs.evidence_bundle);
+    const bundleSources = asPlainRecord(evidenceBundle?.sources);
+    if (bundleSources) {
+      const chFacts = asPlainRecord(asPlainRecord(bundleSources.companies_house)?.facts);
+      if (chFacts) {
+        pushIndustryCodeValues(officialCodesRaw, chFacts.sic_codes);
+      }
+      const inpiFacts = asPlainRecord(asPlainRecord(bundleSources.inpi_rne)?.facts);
+      if (inpiFacts) {
+        pushIndustryCodeValues(officialCodesRaw, inpiFacts.naf_code);
+        pushIndustryCodeValues(officialCodesRaw, inpiFacts.activite_principale);
+      }
+    }
+
+    // B1 路径 ②：仅取 F1 产品级字段（products / product_keywords / product_details[].name / wikidata.products / structured_products[].name）
+    pushStringList(directTextsRaw, attrs.product_keywords);
+    pushStringList(directTextsRaw, attrs.products);
+    pushStringList(conflictTextsRaw, attrs.products);
+
+    if (Array.isArray(attrs.product_details)) {
+      for (const item of attrs.product_details) {
+        const obj = asPlainRecord(item);
+        if (!obj) continue;
+        pushNonEmptyString(directTextsRaw, obj.name);
+      }
+    }
+
+    const wikidata = asPlainRecord(attrs.wikidata);
+    if (wikidata) {
+      pushStringList(directTextsRaw, wikidata.products);
+    }
+    const digitalFootprint = asPlainRecord(attrs.digital_footprint);
+    if (digitalFootprint && Array.isArray(digitalFootprint.structured_products)) {
+      for (const item of digitalFootprint.structured_products) {
+        if (typeof item === 'string') {
+          pushNonEmptyString(directTextsRaw, item);
+        } else {
+          const obj = asPlainRecord(item);
+          if (obj) {
+            pushNonEmptyString(directTextsRaw, obj.name);
+          }
+        }
+      }
+    }
+
+    // M4：attributes 中未经 FieldEvidence 核验的 legal_name 仅作为普通别名，绝不授予 exactIdentity
+    const websiteProfile = asPlainRecord(attrs.website_profile);
+    if (websiteProfile) {
+      pushNonEmptyString(unverifiedAliasNamesRaw, websiteProfile.legal_name);
+    }
+    const gleif = asPlainRecord(attrs.gleif);
+    if (gleif) {
+      pushNonEmptyString(unverifiedAliasNamesRaw, gleif.legal_name);
+    }
+    const vies = asPlainRecord(attrs.vies);
+    if (vies) {
+      pushNonEmptyString(unverifiedAliasNamesRaw, vies.legal_name);
+    }
+  }
+
+  const verifiedSet = new Set(
+    [company.name, ...verifiedLegalNamesRaw].map((s) => s.trim().toLowerCase()).filter(Boolean),
+  );
+  const unverifiedAliasNames = [...new Set(unverifiedAliasNamesRaw)].filter(
+    (s) => !verifiedSet.has(s.trim().toLowerCase()),
+  );
+
+  return {
+    officialIndustryCodes: [...new Set(officialCodesRaw)],
+    directEvidenceTexts: [...new Set(directTextsRaw)],
+    conflictTexts: [...new Set(conflictTextsRaw)],
+    verifiedLegalNames: [...new Set(verifiedLegalNamesRaw)],
+    unverifiedAliasNames,
+  };
 }
 
 export interface RepresentativePatentItem {
@@ -558,6 +837,533 @@ const GENERIC_TECH_STOPWORDS = new Set<string>([
   'anlagen',
   'geraet',
   'geraete',
+  // 长文本描述（description / business_text）与专利摘要的通用功能词、商业套话及专利模板词，防跨行业误撞
+  'from',
+  'with',
+  'that',
+  'this',
+  'which',
+  'where',
+  'when',
+  'while',
+  'into',
+  'onto',
+  'over',
+  'under',
+  'through',
+  'between',
+  'among',
+  'about',
+  'after',
+  'before',
+  'during',
+  'without',
+  'within',
+  'across',
+  'along',
+  'around',
+  'against',
+  'toward',
+  'towards',
+  'upon',
+  'above',
+  'below',
+  'their',
+  'there',
+  'these',
+  'those',
+  'they',
+  'them',
+  'then',
+  'than',
+  'have',
+  'been',
+  'being',
+  'were',
+  'will',
+  'would',
+  'could',
+  'should',
+  'must',
+  'shall',
+  'does',
+  'done',
+  'also',
+  'only',
+  'just',
+  'very',
+  'well',
+  'more',
+  'most',
+  'much',
+  'many',
+  'some',
+  'such',
+  'same',
+  'other',
+  'each',
+  'both',
+  'every',
+  'either',
+  'neither',
+  'here',
+  'what',
+  'whose',
+  'whom',
+  'your',
+  'ours',
+  'itself',
+  'themselves',
+  'provide',
+  'provides',
+  'providing',
+  'provided',
+  'include',
+  'includes',
+  'including',
+  'included',
+  'comprise',
+  'comprises',
+  'comprising',
+  'comprised',
+  'contain',
+  'contains',
+  'containing',
+  'contained',
+  'enable',
+  'enables',
+  'enabling',
+  'enabled',
+  'allow',
+  'allows',
+  'allowing',
+  'allowed',
+  'ensure',
+  'ensures',
+  'ensuring',
+  'ensured',
+  'reduce',
+  'reduces',
+  'reducing',
+  'reduced',
+  'improve',
+  'improves',
+  'improving',
+  'improved',
+  'increase',
+  'increases',
+  'increasing',
+  'increased',
+  'offer',
+  'offers',
+  'offering',
+  'offered',
+  'deliver',
+  'delivers',
+  'delivering',
+  'delivered',
+  'create',
+  'creates',
+  'creating',
+  'created',
+  'build',
+  'building',
+  'built',
+  'make',
+  'makes',
+  'making',
+  'made',
+  'used',
+  'using',
+  'uses',
+  'utilize',
+  'utilizes',
+  'utilizing',
+  'utilized',
+  'based',
+  'designed',
+  'developed',
+  'configured',
+  'adapted',
+  'connected',
+  'coupled',
+  'mounted',
+  'positioned',
+  'arranged',
+  'located',
+  'disposed',
+  'formed',
+  'defined',
+  'selected',
+  'determined',
+  'controlled',
+  'operated',
+  'applied',
+  'associated',
+  'combined',
+  'integrated',
+  'supported',
+  'support',
+  'supports',
+  'supporting',
+  'require',
+  'requires',
+  'requiring',
+  'required',
+  'produce',
+  'produces',
+  'producing',
+  'produced',
+  'receive',
+  'receives',
+  'receiving',
+  'received',
+  'supplying',
+  'supplied',
+  'high',
+  'higher',
+  'highest',
+  'large',
+  'larger',
+  'largest',
+  'small',
+  'smaller',
+  'smallest',
+  'wide',
+  'wider',
+  'long',
+  'longer',
+  'short',
+  'shorter',
+  'fast',
+  'faster',
+  'rapid',
+  'easy',
+  'simple',
+  'full',
+  'best',
+  'better',
+  'great',
+  'main',
+  'major',
+  'primary',
+  'secondary',
+  'first',
+  'second',
+  'third',
+  'least',
+  'single',
+  'multiple',
+  'several',
+  'various',
+  'different',
+  'specific',
+  'certain',
+  'particular',
+  'possible',
+  'available',
+  'suitable',
+  'effective',
+  'efficient',
+  'reliable',
+  'flexible',
+  'durable',
+  'compact',
+  'modular',
+  'portable',
+  'stable',
+  'safe',
+  'clean',
+  'modern',
+  'leading',
+  'local',
+  'broad',
+  'strong',
+  'lower',
+  'upper',
+  'inner',
+  'outer',
+  'front',
+  'rear',
+  'side',
+  'base',
+  'body',
+  'head',
+  'face',
+  'edge',
+  'wall',
+  'surface',
+  'layer',
+  'region',
+  'zone',
+  'area',
+  'space',
+  'field',
+  'level',
+  'rate',
+  'step',
+  'stage',
+  'phase',
+  'mode',
+  'type',
+  'kind',
+  'size',
+  'shape',
+  'range',
+  'ratio',
+  'value',
+  'number',
+  'amount',
+  'degree',
+  'time',
+  'period',
+  'cycle',
+  'speed',
+  'load',
+  'force',
+  'output',
+  'input',
+  'result',
+  'effect',
+  'cost',
+  'price',
+  'need',
+  'demand',
+  'market',
+  'customer',
+  'client',
+  'user',
+  'company',
+  'world',
+  'worldwide',
+  'year',
+  'since',
+  'history',
+  'experience',
+  'expertise',
+  'team',
+  'staff',
+  'people',
+  'partner',
+  'brand',
+  'portfolio',
+  'capability',
+  'requirement',
+  'specification',
+  'feature',
+  'benefit',
+  'advantage',
+  'performance',
+  'efficiency',
+  'reliability',
+  'accuracy',
+  'precision',
+  'flexibility',
+  'sustainability',
+  'safety',
+  'stability',
+  'durability',
+  'environment',
+  'environmental',
+  'protection',
+  'condition',
+  'state',
+  'status',
+  'position',
+  'direction',
+  'distance',
+  'height',
+  'width',
+  'length',
+  'depth',
+  'weight',
+  'mass',
+  'volume',
+  'capacity',
+  'density',
+  'portion',
+  'section',
+  'segment',
+  'member',
+  'piece',
+  'item',
+  'object',
+  'target',
+  'source',
+  'plurality',
+  'thereof',
+  'wherein',
+  'thereby',
+  'herein',
+  'according',
+  'present',
+  'invention',
+  'disclosure',
+  'embodiment',
+  'example',
+  'aspect',
+  'described',
+  'shown',
+  'illustrate',
+  'relates',
+  'relating',
+  'concerning',
+  'respect',
+  'order',
+  'manner',
+  'case',
+  'point',
+  'further',
+  'additional',
+  'furthermore',
+  'moreover',
+  'however',
+  'therefore',
+  'thus',
+  'hence',
+  'headquartered',
+  'founded',
+  'established',
+  'specialized',
+  'specializes',
+  'specializing',
+  'dedicated',
+  'focused',
+  'known',
+  'certified',
+  'certification',
+  'europe',
+  'european',
+  'america',
+  'american',
+  'asia',
+  'germany',
+  'german',
+  'france',
+  'french',
+  'italy',
+  'italian',
+  'spain',
+  'spanish',
+  'japan',
+  'japanese',
+  'british',
+  'dutch',
+  'swiss',
+  'china',
+  'chinese',
+  'country',
+  'business',
+  'enterprise',
+  'corporation',
+  'limited',
+  'commercial',
+  'sector',
+  // 德法意西常用虚词与描述高频词
+  'oder',
+  'aber',
+  'auch',
+  'fuer',
+  'ueber',
+  'unter',
+  'durch',
+  'nach',
+  'beim',
+  'sowie',
+  'wird',
+  'werden',
+  'sind',
+  'sein',
+  'haben',
+  'kann',
+  'koennen',
+  'eine',
+  'einer',
+  'eines',
+  'einem',
+  'einen',
+  'dass',
+  'diese',
+  'dieser',
+  'dieses',
+  'diesem',
+  'diesen',
+  'welche',
+  'welcher',
+  'welches',
+  'sich',
+  'nicht',
+  'mehr',
+  'sehr',
+  'immer',
+  'alle',
+  'aller',
+  'alles',
+  'avec',
+  'pour',
+  'dans',
+  'sans',
+  'sous',
+  'entre',
+  'comme',
+  'plus',
+  'sont',
+  'etre',
+  'avoir',
+  'peut',
+  'cette',
+  'tout',
+  'tous',
+  'toutes',
+  'leur',
+  'leurs',
+  'mais',
+  'aussi',
+  'notre',
+  'votre',
+  'nous',
+  'vous',
+  'elle',
+  'elles',
+  'dont',
+  'selon',
+  'permet',
+  'permettant',
+  'comprenant',
+  'dalla',
+  'della',
+  'delle',
+  'degli',
+  'nella',
+  'nelle',
+  'sulla',
+  'sono',
+  'come',
+  'anche',
+  'tutti',
+  'tutte',
+  'questo',
+  'questa',
+  'questi',
+  'queste',
+  'attraverso',
+  'mediante',
+  'para',
+  'como',
+  'sobre',
+  'desde',
+  'hasta',
+  'donde',
+  'cuando',
+  'todos',
+  'todas',
+  'este',
+  'esta',
+  'estos',
+  'estas',
+  'tiene',
+  'puede',
+  'traves',
 ]);
 
 // M2：常见纯通用商业/行业公司名词表（公司名所有词均落入此表或停用词/地理词时，封顶 PENDING 防同名小企业误并）
@@ -883,13 +1689,14 @@ export function computePatentNameSimilarity(
  * 返回每个宏观部类命中的专属单部类词干集合；仅当某一公司部类累积 >= 2 个不同专属词干（或命中官方中文领域词）
  * 且所有命中部类与专利部类完全零交集时，才判 `REJECTED_TECH_MISMATCH`。
  */
-function inferExclusiveCompanyConflictSectors(company: CandidateCompanyForPatentMatch): {
+function inferExclusiveCompanyConflictSectors(
+  company: CandidateCompanyForPatentMatch,
+  extracted: ExtractedCompanyPatentEvidenceInputs,
+): {
   readonly strongConflictSectors: Set<string>;
   readonly allExclusiveSectors: Set<string>;
 } {
-  const combined = [company.industry ?? '', ...(company.productKeywords ?? [])]
-    .join(' ')
-    .trim();
+  const combined = extracted.conflictTexts.join(' ').trim();
   const strongConflictSectors = new Set<string>();
   const allExclusiveSectors = new Set<string>();
   if (!combined) {
@@ -943,7 +1750,7 @@ function inferExclusiveCompanyConflictSectors(company: CandidateCompanyForPatent
 const SPLIT_IPC_SUBCLASSES = new Set(['A61K', 'A23L', 'B65F', 'E01F', 'B01D']);
 
 function evaluateOfficialIpcNaceAlignment(
-  company: CandidateCompanyForPatentMatch,
+  extracted: ExtractedCompanyPatentEvidenceInputs,
   candidate: AssigneeCandidateForMatch,
 ): {
   readonly hasOfficialCodes: boolean;
@@ -953,12 +1760,7 @@ function evaluateOfficialIpcNaceAlignment(
   readonly explicitConflict: boolean;
   readonly matchedLabels: string[];
 } {
-  const rawCodes = [
-    ...(company.industryCode ? [company.industryCode] : []),
-    ...(company.industryCodes ?? []),
-  ]
-    .map((c) => c.trim())
-    .filter(Boolean);
+  const rawCodes = extracted.officialIndustryCodes;
 
   if (rawCodes.length === 0) {
     return {
@@ -1159,6 +1961,8 @@ function tokenizeNonStopwordTerms(text: string): Set<string> {
   const rawTokens = folded.split(/[^a-z0-9\p{L}\p{N}]+/gu).filter(Boolean);
   const out = new Set<string>();
   for (const tok of rawTokens) {
+    // 剔除纯数字（如年份 2024、标准编号 9001、压力参数 1000），避免与专利摘要中的数值偶然碰撞
+    if (/^\d+$/u.test(tok)) continue;
     const isCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
       tok,
     );
@@ -1175,8 +1979,10 @@ function tokenizeNonStopwordTerms(text: string): Set<string> {
 
 /**
  * 整词级专业关键词重叠检测（B1 强证据路径 ②）：
- * 检查公司 `productKeywords` 与代表专利标题及摘要（`title` + `abstractSnippet`）的直接整词重合，
- * 剔除全部通用工程/商业停用词，要求至少命中 2 个独立非停用实词（绝不凭单个通用词或子串放行）。
+ * 检查公司 `productKeywords` 及 F1 业务/产品属性（`products`、`keywords`、`business_text`、`description`、
+ * `certifications`、`served_industries`、`product_details`、`fair_categories` 等）与代表专利标题及摘要
+ * （`title` + `abstractSnippet`）的直接整词重合，剔除全部通用工程/商业/功能停用词与纯数字，
+ * 要求至少命中 2 个独立非停用实词（绝不凭单个通用词、子串或自由文本 CPC 词干放行）。
  */
 export function hasDirectKeywordOverlap(
   company: CandidateCompanyForPatentMatch,
@@ -1188,13 +1994,15 @@ export function hasDirectKeywordOverlap(
 function findDirectKeywordOverlapTerms(
   company: CandidateCompanyForPatentMatch,
   candidate: AssigneeCandidateForMatch,
+  extracted?: ExtractedCompanyPatentEvidenceInputs,
 ): string[] {
   const repPatents = candidate.representativePatents ?? [];
   if (repPatents.length === 0) return [];
 
+  const inputs = extracted ?? extractCompanyPatentEvidenceInputs(company);
   const companyTermSet = new Set<string>();
-  for (const kwPhrase of company.productKeywords ?? []) {
-    for (const term of tokenizeNonStopwordTerms(kwPhrase)) {
+  for (const text of inputs.directEvidenceTexts) {
+    for (const term of tokenizeNonStopwordTerms(text)) {
       companyTermSet.add(term);
     }
   }
@@ -1386,7 +2194,8 @@ export function matchCanonicalCompanyToPatentAssignees(
     };
   }
 
-  const queryNames = [company.name, ...(company.legalNames ?? [])]
+  const extractedInputs = extractCompanyPatentEvidenceInputs(company);
+  const queryNames = [...new Set([company.name, ...extractedInputs.verifiedLegalNames])]
     .map((n) => n.trim())
     .filter(Boolean);
   const normalizedQueries = queryNames.map((q) => ({
@@ -1394,14 +2203,29 @@ export function matchCanonicalCompanyToPatentAssignees(
     hasDiacritic: hasDiacriticOrUmlaut(q),
     norm: normalizePatentAssignee(q, { countryCode: resolvedCompanyCountry }),
   }));
+  const normalizedUnverifiedAliases = extractedInputs.unverifiedAliasNames
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .map((q) => ({
+      raw: q,
+      hasDiacritic: hasDiacriticOrUmlaut(q),
+      norm: normalizePatentAssignee(q, { countryCode: resolvedCompanyCountry }),
+    }));
 
   let nonCorporateHits = 0;
   const eligibleCorporates: AssigneeCandidateForMatch[] = [];
   for (const cand of candidates) {
+    const readSideNonCorp = isNonCorporateAssigneeCandidate(
+      cand.nameNorm,
+      cand.rawNameVariants,
+      cand.resolvedCountry,
+      cand.rawNameVariants.length === 0 ? cand.hasLegalForm : undefined,
+    );
     if (
       cand.isNaturalPerson ||
       cand.entityKind === 'natural_person' ||
-      cand.entityKind === 'university_institute'
+      cand.entityKind === 'university_institute' ||
+      readSideNonCorp.isNonCorporate
     ) {
       nonCorporateHits += 1;
       continue;
@@ -1492,6 +2316,24 @@ export function matchCanonicalCompanyToPatentAssignees(
           bestScore = cappedScore;
           matchedViaAliasOnly = true;
         }
+      }
+    }
+
+    // M4：attributes 中未经 FieldEvidence 核验的 legal_name 仅当普通别名（不授予 exactIdentity，封顶 PENDING）
+    for (const uEntry of normalizedUnverifiedAliases) {
+      const u = uEntry.norm;
+      const uAscii = u.nameNormAsciiFold ?? u.nameNorm;
+      const aliasEval = evaluatePatentNameMatch(
+        u.nameNorm,
+        uAscii,
+        cand.nameNorm,
+        candAscii,
+        { allowAsciiExact: uEntry.hasDiacritic || candHasDiacritic },
+      );
+      const cappedScore = Math.min(aliasEval.score, 0.95);
+      if (!exactIdentity && cappedScore > bestScore) {
+        bestScore = cappedScore;
+        matchedViaAliasOnly = true;
       }
     }
 
@@ -1643,26 +2485,42 @@ export function matchCanonicalCompanyToPatentAssignees(
   }
 
   // 3. 要素三：官方 IPC–NACE 对照、代表专利标题/摘要整词重合、以及仅用于明确冲突的专属词干检测（B1）
-  const officialAlignment = evaluateOfficialIpcNaceAlignment(company, best.cand);
-  const directKwTerms = findDirectKeywordOverlapTerms(company, best.cand);
+  const officialAlignment = evaluateOfficialIpcNaceAlignment(extractedInputs, best.cand);
+  const directKwTerms = findDirectKeywordOverlapTerms(company, best.cand, extractedInputs);
   const directKwHit = directKwTerms.length >= 2;
   const { allPresentSectors } = inferAssigneeSectorProfile(best.cand);
   const { strongConflictSectors, allExclusiveSectors } =
-    inferExclusiveCompanyConflictSectors(company);
+    inferExclusiveCompanyConflictSectors(company, extractedInputs);
 
-  // 明确冲突检测 ①：官方行业码经 IPC–NACE 对照与专利主分类零重合（或纯非专利消费/金融/人力服务业），直接判冲突
-  if (officialAlignment.explicitConflict && !directKwHit) {
+  // 明确冲突检测 ①（B1）：官方行业码经 IPC–NACE 对照与专利主分类零重合（或纯非专利消费/金融/人力服务业）；
+  // 路径 ① 判了明确冲突时，路径 ② 绝不可将其翻成 MATCHED_AUTO：无产品重合判 REJECTED_TECH_MISMATCH，有重合也最多封顶 PENDING_DOMAIN_TECH_VERIFY。
+  if (officialAlignment.explicitConflict) {
+    if (!directKwHit) {
+      return {
+        status: 'REJECTED_TECH_MISMATCH',
+        matchedAssigneeId: null,
+        matchedApplicantName: null,
+        nameScore: best.score,
+        margin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: best.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `官方行业码（${officialAlignment.recognizedNaceCodes.join(',')}）经 IPC–NACE 对照表与专利主分类零交集`,
+        evidenceSource: null,
+      };
+    }
     return {
-      status: 'REJECTED_TECH_MISMATCH',
-      matchedAssigneeId: null,
-      matchedApplicantName: null,
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
       nameScore: best.score,
       margin,
       resolvedCompanyCountry,
       matchedAssigneeCountries: best.candCountries,
-      techOverlapDomains: [],
+      techOverlapDomains: directKwTerms.map((t) => `KW:${t}`),
       nonCorporateCandidateCount: nonCorporateHits,
-      reason: `官方行业码（${officialAlignment.recognizedNaceCodes.join(',')}）经 IPC–NACE 对照表与专利主分类零交集`,
+      reason: `官方行业码（${officialAlignment.recognizedNaceCodes.join(',')}）与专利主分类明确冲突，产品词重合不可推翻官方码冲突，封顶待核验`,
       evidenceSource: null,
     };
   }
@@ -1749,7 +2607,7 @@ export function matchCanonicalCompanyToPatentAssignees(
       techOverlapDomains: techEvidenceLabels,
       nonCorporateCandidateCount: nonCorporateHits,
       reason: best.matchedViaAliasOnly
-        ? '仅命中专利原始名括号别名，无法排除集团母子公司关系，封顶待核验'
+        ? '仅命中未经核验的法定名或专利原始名括号别名，无法排除代理品牌或母子公司关系，封顶待核验'
         : '公司名与专利主体仅子集、乱序或非变音 ASCII 折叠相近，封顶待核验防跨实体误并',
       evidenceSource: null,
     };

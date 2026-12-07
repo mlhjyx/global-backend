@@ -1,4 +1,4 @@
-import { profileRegistryAttributes } from '../streaming/registry-binding';
+import { chProfileToCanonicalPatch, profileRegistryAttributes } from '../streaming/registry-binding';
 import { inactiveRegisteredCompany } from '../streaming/qualification-evidence';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
@@ -101,7 +101,14 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
   }
 
   async discoverContacts(
-    company: { name: string; domain?: string; country?: string; verifiedUkNumber?: string },
+    company: {
+      name: string;
+      domain?: string;
+      country?: string;
+      verifiedUkNumber?: string;
+      postalCode?: string;
+      city?: string;
+    },
     ctx: ExecutionContext,
     _sellerCtx?: ContactDiscoveryContext,
   ): Promise<ContactDiscoveryResult> {
@@ -119,6 +126,7 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
     try {
       // 1) 公司对齐：搜名 → 只留 active → 高置信 + margin（歧义/低置信即弃，绝不挂错公司）。
       let matched: ChCompanyHit;
+      let matchScore = 1;
       if (company.verifiedUkNumber) {
         matched = { companyNumber: company.verifiedUkNumber, companyStatus: 'active', title: company.name };
       } else {
@@ -134,6 +142,7 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
         }
 
         matched = best.item;
+        matchScore = best.score;
       }
 
       const checked = await this.deps.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
@@ -159,10 +168,49 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
           const record = toContactRecord(officer, matched);
           return officer.officerId ? record : { ...record, observationRef: JSON.stringify([record.observationRef,index]) };
         });
+
+      // M3: Before emitting tier-4 `ch_registry` attributes from the contact-discovery path,
+      // require either verifiedUkNumber, corroborated UK postal code/city, or exact normalized
+      // name (score >= 0.98) with no conflicting known postal code/city (and matching domain stem if present).
+      const normPostal = (raw?: string) => raw?.replace(/\s+/gu, '').toUpperCase() ?? '';
+      const companyPostal = normPostal(company.postalCode);
+      const profilePostal = normPostal(profile.registeredPostalCode);
+      const postalMatches = Boolean(companyPostal && profilePostal && (
+        companyPostal === profilePostal ||
+        companyPostal.slice(0, 3) === profilePostal.slice(0, 3)
+      ));
+      const postalConflicts = Boolean(companyPostal && profilePostal && !postalMatches);
+      const companyCity = company.city?.trim().toLowerCase() ?? '';
+      const profileCity = profile.registeredCity?.trim().toLowerCase() ?? '';
+      const cityMatches = Boolean(companyCity && profileCity && companyCity === profileCity);
+      const cityConflicts = Boolean(companyCity && profileCity && !cityMatches);
+      const domainStem = (company.domain ?? '')
+        .toLowerCase()
+        .replace(/^www\./u, '')
+        .split('.')[0]
+        ?.replace(/[^a-z0-9]/gu, '') ?? '';
+      const profileNameCompact = profile.title.toLowerCase().replace(/[^a-z0-9]/gu, '');
+      const domainCorroborates =
+        domainStem.length >= 4 &&
+        (profileNameCompact.includes(domainStem) || domainStem.includes(profileNameCompact.slice(0, 6)));
+
+      const tier4Corroborated = Boolean(
+        company.verifiedUkNumber ||
+        postalMatches ||
+        cityMatches ||
+        (!postalConflicts && !cityConflicts && matchScore >= 0.98 && (domainCorroborates || !company.domain)),
+      );
+      const companyAttributesPatch = tier4Corroborated
+        ? chProfileToCanonicalPatch(profile)
+        : undefined;
       this.log(
         `✓ ${company.name} → ${matched.companyNumber}: ${contacts.length} active directors`,
       );
-      return { contacts, costCents: 0 };
+      return {
+        contacts,
+        costCents: 0,
+        ...(companyAttributesPatch ? { companyAttributesPatch } : {}),
+      };
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
       // fail-safe：单源失败/闸门拒绝不阻断其余源（AGENTS.md §5）；拒绝原因已入 Broker DENIED trace。

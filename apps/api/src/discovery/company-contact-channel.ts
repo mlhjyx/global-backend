@@ -53,8 +53,10 @@ export interface UpsertCompanyChannelsArgs {
   seenAt?: Date;
 }
 
-const EMAIL_SHAPE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u;
-const PHONE_SHAPE = /^\+?[0-9()/ -]{5,32}$/u;
+export const COMPANY_CHANNEL_EMAIL_SHAPE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u;
+export const COMPANY_CHANNEL_PHONE_SHAPE = /^\+?[0-9()/ -]{5,32}$/u;
+const EMAIL_SHAPE = COMPANY_CHANNEL_EMAIL_SHAPE;
+const PHONE_SHAPE = COMPANY_CHANNEL_PHONE_SHAPE;
 
 /** 与 DB CHECK 同源（先 trim 再判）：https、无空白、长度 8–2048。归一后的值同时用于校验与写入。 */
 function normalizeSourceUrl(raw: string): string | undefined {
