@@ -293,6 +293,31 @@
       "cacheable": true,
       "registeredOnly": false
     },
+    "discovery.extract_directory_members": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "4dfd8435b8bcb987d2f512b0f87e8faea53bd4953440932d95a440d9719fb1e0",
+      "promptSources": [
+        "apps/api/src/ai-tasks/directory-members-extract-schema.ts#DIRECTORY_MEMBERS_EXTRACT_DESCRIPTION",
+        "apps/api/src/ai-tasks/directory-members-extract-schema.ts#DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA",
+        "apps/api/src/ai-tasks/directory-members-extract-schema.ts#DIRECTORY_MEMBERS_EXTRACT_SYSTEM_PROMPT",
+        "apps/api/src/ai-tasks/directory-members-extract-schema.ts#buildDirectoryMembersExtractionPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": "low",
+      "timeoutMs": 90000,
+      "primaryAttemptTimeoutMs": 22000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": true
+    },
     "taxonomy.normalize": {
       "promptVersion": "prompt-v1",
       "promptTemplateHash": "54f9f9f9b77b1dea66ab09c5af36f28077af7f3944e0e319f42c71dd8f14035b",
@@ -1642,6 +1667,35 @@
         "apps/api/src/discovery/model-web-search/model-web-search.ts#marketWebSearchTools"
       ],
       "promptTemplateHash": "2d5e5ebb3f6cb1cd8b7ba6bd077e8e1ed44ed412334fe13c689e685aa8a70616"
+    },
+    {
+      "id": 45,
+      "taskId": "discovery.extract_directory_members",
+      "name": "discovery.extract_directory_members（名录会员明细模型兜底，仅登记未接线）",
+      "code": "apps/api/src/ai-tasks/directory-members-extract-schema.ts",
+      "purpose": "S6 ⑧ 方案 B：对规则门控未接住的名录页面保真文本分块逐字抽取会员官网、详情页、具名联系人、企业渠道与原始地址及对应原文锚点，交逐字区间校验器复核",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": "low",
+      "timeoutMs": 90000,
+      "primaryAttemptTimeoutMs": 22000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "具名联系人",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "候选主模型为 gpt-6.2-sol 与 claude-sonnet-5-5（按环境变量可配置，最终选型待 PR-B3 录制对比确定）；PR-B1 仅登记契约与提示词，未接入 provider，不发起模型调用。",
+      "cacheNotes": "个人数据类任务固定关闭结果缓存（cacheable=false），防止明文个人信息落入 llm_extraction_cache。"
     }
   ]
 }
