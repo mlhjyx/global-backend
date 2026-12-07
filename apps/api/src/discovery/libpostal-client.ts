@@ -8,6 +8,8 @@ export interface LibpostalComponent {
 export interface LibpostalParseOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** True when timeoutMs was shortened by remaining page budget (should not trip global circuit breaker). */
+  budgetTruncated?: boolean;
 }
 
 export type LibpostalParseFn = (
@@ -64,6 +66,8 @@ function clampInt(raw: string | undefined, fallback: number, min: number, max: n
 export function resolveDirectoryAddressLibpostalMode(
   env: NodeJS.ProcessEnv = process.env,
 ): DirectoryAddressLibpostalMode {
+  // Never run libpostal when LIBPOSTAL_URL is unset, preventing unintended fallback DNS lookups.
+  if (!env.LIBPOSTAL_URL?.trim()) return 'off';
   const rawMode = env.DIRECTORY_ADDRESS_LIBPOSTAL_MODE?.trim().toLowerCase();
   if (rawMode) {
     if (rawMode === 'off' || rawMode === '0' || rawMode === 'false' || rawMode === 'none') return 'off';
@@ -73,12 +77,32 @@ export function resolveDirectoryAddressLibpostalMode(
     }
     return 'off';
   }
-  return env.LIBPOSTAL_URL?.trim() ? 'hybrid' : 'off';
+  return 'hybrid';
 }
 
 export function resolveLibpostalBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env.LIBPOSTAL_URL?.trim() || DEFAULT_LIBPOSTAL_URL;
+  const raw = env.LIBPOSTAL_URL?.trim();
+  if (!raw) return null;
   return normalizeLibpostalBaseUrl(raw);
+}
+
+function isAllowedLibpostalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  if (!lower) return false;
+  if (lower === 'localhost' || lower === '::1' || lower === 'libpostal') return true;
+  if (/^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u.test(lower)) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(lower);
+  if (ipv4) {
+    const [a, b, c, d] = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  return false;
 }
 
 export function resolveLibpostalTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -96,6 +120,7 @@ export function normalizeLibpostalBaseUrl(raw: string): string | null {
   if (!parsed) return null;
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (!parsed.hostname || parsed.username || parsed.password) return null;
+  if (!isAllowedLibpostalHostname(parsed.hostname)) return null;
   const normalizedPath = parsed.pathname.replace(/\/+$/u, '');
   return `${parsed.origin}${normalizedPath}`;
 }
@@ -254,6 +279,7 @@ export class LibpostalClient {
       MAX_TIMEOUT_MS,
       Math.max(MIN_TIMEOUT_MS, Math.trunc(options.timeoutMs ?? this.timeoutMs)),
     );
+    const deadlineAt = Date.now() + requestTimeoutMs;
     const url = `${this.normalizedBaseUrl}/parse?address=${encodeURIComponent(query)}`;
     this.totalRequests += 1;
 
@@ -270,6 +296,12 @@ export class LibpostalClient {
         this.recordFailure();
         return null;
       }
+      const contentTypeHeader = (response.headers.get('content-type') ?? '').toLowerCase();
+      if (!contentTypeHeader.includes('application/json') && !contentTypeHeader.includes('+json')) {
+        await response.body?.cancel().catch(() => undefined);
+        this.recordFailure();
+        return null;
+      }
       const contentLengthHeader = response.headers.get('content-length');
       if (contentLengthHeader) {
         const declared = Number.parseInt(contentLengthHeader, 10);
@@ -279,7 +311,68 @@ export class LibpostalClient {
           return null;
         }
       }
-      const text = await response.text();
+
+      // Stream body with hard cumulative byte ceiling (64 KiB) and wall-clock deadline even for chunked/no-Content-Length responses.
+      const reader = response.body?.getReader();
+      if (!reader) {
+        this.recordFailure();
+        return null;
+      }
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      let timedOut = false;
+      let oversize = false;
+      let callerAborted = false;
+      try {
+        while (true) {
+          if (options.signal?.aborted) {
+            callerAborted = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 0) {
+            timedOut = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const readOutcome = await Promise.race([
+            reader.read(),
+            new Promise<'timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('timeout'), remainingMs);
+            }),
+          ]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (readOutcome === 'timeout') {
+            timedOut = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          if (readOutcome.done) break;
+          const chunk = readOutcome.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            oversize = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (callerAborted) return null;
+      if (oversize) {
+        this.recordFailure();
+        return null;
+      }
+      if (timedOut) {
+        if (!options.budgetTruncated) this.recordFailure();
+        return null;
+      }
+      const text = Buffer.concat(chunks, totalBytes).toString('utf8');
       const components = parseComponentsPayload(text);
       if (!components) {
         this.recordFailure();
@@ -288,8 +381,10 @@ export class LibpostalClient {
       this.recordSuccess();
       this.writeCache(query, components);
       return components;
-    } catch {
-      if (!options.signal?.aborted) {
+    } catch (err) {
+      const isAbortOrTimeout =
+        err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+      if (!options.signal?.aborted && !(options.budgetTruncated && isAbortOrTimeout)) {
         this.recordFailure();
       }
       return null;

@@ -233,10 +233,10 @@ const CITY_STATE_COUNTRIES = new Set(['SG', 'LU', 'MC', 'SM', 'VA', 'AD', 'HK', 
 /** Royal Mail BS7666 strict full UK postcode (enforces sub-district letter on EC1-4 and WC1-2). */
 const UK_FULL_POSTCODE_RE =
   /(?:^|[\s,;(])((?:GIR\s*0AA|(?:(?:[A-PR-UWYZ]\d\d?|[A-PR-UWYZ][A-HK-Y]\d\d?|[A-PR-UWYZ]\d[A-HJKPSTUW]|[A-PR-UWYZ][A-HK-Y]\d[ABEHMNPRVWXY]))\s*\d[ABD-HJLNP-UW-Z]{2}))(?=$|[\s,;).])/iu;
-const UK_EC_WC_INVALID_RE = /^(?:EC[1-4]|WC[12])\s+\d[A-Z]{2}$/iu;
+const UK_EC_WC_INVALID_RE = /^(?:EC(?:[1-4]|[5-9][A-Z]?|[1-9]\d)|WC(?:[12]|[3-9][A-Z]?|[1-9]\d))\s+\d[A-Z]{2}$/iu;
 /** Malformed or outward-only UK postcode tokens at the tail of a UK address so invalid postcodes are stripped rather than emitted. */
 const UK_DIRTY_POSTCODE_TAIL_RE =
-  /^(?:[A-Z]{1,2}\s*\d[A-Z]{2}|[A-Z]\d{3}\s*\d[A-Z]{2}|(?:EC[1-4]|WC[12])\s*\d[A-Z]{2}|[A-PR-UWYZ][A-HK-Y]?\d[A-Z\d]?)$/iu;
+  /^(?:[A-Z]{1,2}\s*\d[A-Z]{2}|[A-Z]\d{3}\s*\d[A-Z]{2}|(?:EC(?:[1-4]|[5-9][A-Z]?|[1-9]\d)|WC(?:[12]|[3-9][A-Z]?|[1-9]\d))\s*\d[A-Z]{2}|[A-PR-UWYZ][A-HK-Y]?\d[A-Z\d]?)$/iu;
 
 const IE_EIRCODE_RE = /\b([AC-FHKNPRTV-Y]\d{2}|D6W)\s*([0-9AC-FHKNPRTV-Y]{4})\b/iu;
 const CA_POSTCODE_RE = /\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTVWXYZ])\s?(\d[ABCEGHJ-NPRSTVWXYZ]\d)\b/iu;
@@ -318,7 +318,46 @@ const DIGIT5_POSTCODE_COUNTRIES = new Set([
 const DIGIT4_POSTCODE_COUNTRIES = new Set([
   'AT', 'CH', 'BE', 'DK', 'NO', 'LU', 'HU', 'SI', 'AU', 'NZ', 'ZA', 'BG', 'CY',
 ]);
+const NON_LEADING_ZERO_DIGIT4_COUNTRIES = new Set([
+  'AT', 'CH', 'BE', 'DK', 'LU', 'HU', 'SI', 'NZ', 'BG', 'CY',
+]);
 const SPACED5_POSTCODE_COUNTRIES = new Set(['SE', 'CZ', 'SK', 'GR']);
+
+/** Two-letter US/CA/AU/BR state & province codes that collide with ISO-2 country codes (e.g. IL, DE, CA, NL, ES, MA, CO, IN, TN, PE, SA). */
+const AMBIGUOUS_STATE_ABBR_SET = new Set<string>([
+  ...US_STATES,
+  ...[...CA_PROVINCES.values()],
+  ...AU_STATES,
+  ...BR_STATES,
+]);
+
+/** Unambiguous European capitals/major cities used ONLY to reject conflicting weak directory/TLD/phone context hints. */
+const UNAMBIGUOUS_EUROPEAN_CITY_COUNTRY: ReadonlyMap<string, string> = new Map([
+  ['oslo', 'NO'], ['bergen', 'NO'], ['trondheim', 'NO'], ['stavanger', 'NO'],
+  ['kobenhavn', 'DK'], ['københavn', 'DK'], ['copenhagen', 'DK'], ['aarhus', 'DK'], ['århus', 'DK'], ['odense', 'DK'], ['aalborg', 'DK'],
+  ['zurich', 'CH'], ['zürich', 'CH'], ['geneve', 'CH'], ['genève', 'CH'], ['basel', 'CH'], ['lausanne', 'CH'], ['zug', 'CH'], ['winterthur', 'CH'], ['luzern', 'CH'],
+  ['wien', 'AT'], ['graz', 'AT'], ['linz', 'AT'], ['salzburg', 'AT'], ['innsbruck', 'AT'],
+  ['bruxelles', 'BE'], ['brussel', 'BE'], ['antwerpen', 'BE'],
+  ['stockholm', 'SE'], ['goteborg', 'SE'], ['göteborg', 'SE'], ['malmo', 'SE'], ['malmö', 'SE'],
+  ['helsinki', 'FI'], ['munchen', 'DE'], ['münchen', 'DE'],
+]);
+
+function hasConflictingEuropeanCity(segments: readonly string[], candidateCountry: string): boolean {
+  for (const seg of segments) {
+    const cleaned = seg
+      .replace(/^(?:[A-Z]{1,2}-)?\d{4,5}\s+/u, '')
+      .replace(/\s+\d{4,5}$/u, '')
+      .trim()
+      .toLowerCase();
+    if (!cleaned) continue;
+    const direct = UNAMBIGUOUS_EUROPEAN_CITY_COUNTRY.get(cleaned);
+    if (direct && direct !== candidateCountry) return true;
+    const folded = foldTurkish(cleaned).replace(/[^a-z]+/gu, ' ').trim();
+    const foldedHit = UNAMBIGUOUS_EUROPEAN_CITY_COUNTRY.get(folded);
+    if (foldedHit && foldedHit !== candidateCountry) return true;
+  }
+  return false;
+}
 
 const LEADING_ADDRESS_LABEL_RE =
   /^(?:(?:(?:head|registered|main|corporate|branch|business|company|postal|mailing|factory|plant|works|central|uk|us|eu|production|manufacturing|street|office)\s+){0,3}(?:address|office|headquarters|hq|site|plant|location|premises|anschrift|hausanschrift|postanschrift|firmensitz|hauptsitz|hauptverwaltung|zentrale|stammhaus|kontaktdaten|kontakt|contact\s+details|coordonn[ée]es|standort(?:\s+[\p{L}\p{N}.'’-]{1,24})?|werk(?:\s+[\p{L}\p{N}.'’-]{1,20})?|(?:zweig)?niederlassung(?:\s+[\p{L}.'’-]{1,24})?|betriebsstätte(?:\s+[\p{L}.'’-]{1,24})?|adresse|si[èe]ge(?:\s+social)?|endere[cç]o|morada|sede(?:\s+legale|\s+operativa)?|adres(?:i)?|açık\s+adres|merkez(?:\s+ofis|\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?|iletişim\s+adresi|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]+\s*)/iu;
@@ -798,10 +837,15 @@ function splitStreetAndNumber(
 
   // Continental / BR post-positioned number ("Hauptstraße 12a", "Av. Central, 1000", "Straße 8 + 13", "Weg 10 - 12")
   if (country && ['DE', 'NL', 'BE', 'AT', 'CH', 'IT', 'ES', 'PT', 'BR', 'PL', 'SE', 'NO', 'DK', 'FI', 'TR', 'CZ', 'SK', 'HU', 'SI'].includes(country)) {
-    if (clauses.length === 2 && /^\d+[A-Za-z]?(?:[/-]\d+[A-Za-z]?)?$/u.test(clauses[1]!) && /\p{L}/u.test(clauses[0]!)) {
+    if (
+      clauses.length === 2 &&
+      /^[1-9]\d{0,4}[A-Za-z]?(?:[/-][1-9]\d{0,3}[A-Za-z]?)?$/u.test(clauses[1]!) &&
+      /\p{L}/u.test(clauses[0]!) &&
+      !/\s\d{1,5}[A-Za-z]?$/u.test(clauses[0]!)
+    ) {
       return { street: cleaned, streetNumber: clauses[1]! };
     }
-    const postMatch = /^([\p{L}][\p{L}\p{N}\s.'’-]{2,80}[^\s])\s+(\d{1,5}(?:\s?[A-Za-z])?(?:\s{0,2}[-–—/+&]\s{0,2}\d{1,4}[A-Za-z]?)?)$/u.exec(lastClause);
+    const postMatch = /^([\p{L}][\p{L}\p{N}\s.'’-]{2,80}[^\s])\s+([1-9]\d{0,4}(?:\s?[A-Za-z])?(?:\s{0,2}[-–—/+&]\s{0,2}[1-9]\d{0,3}[A-Za-z]?)?)$/u.exec(lastClause);
     if (postMatch && !/\b(?:phase|stage|zone|halle|block|blok|kat)\b$/iu.test(postMatch[1]!.trim())) {
       return { street: cleaned, streetNumber: postMatch[2]! };
     }
@@ -1419,11 +1463,42 @@ export function parseDirectoryCardAddress(
   if (!country && segments.length > 0) {
     const lastSeg = segments[segments.length - 1]!;
     const directTail = explicitCountryCode(lastSeg);
-    if (directTail && (lastSeg.length > 2 || ['GB', 'UK', 'US', 'DE', 'FR', 'IT', 'ES', 'NL', 'BE', 'AT', 'CH', 'TR', 'CA', 'AU', 'BR', 'IE', 'SG', 'TW'].includes(lastSeg.toUpperCase()))) {
-      // Avoid confusing US/AU/CA/BR 2-letter state codes when preceded by comma on a domestic address without country
+    const tailUpper = lastSeg.toUpperCase();
+    const isAmbiguousTwoLetterState = lastSeg.length === 2 && AMBIGUOUS_STATE_ABBR_SET.has(tailUpper);
+    const isGeorgiaAmbiguous = lastSeg.toLowerCase() === 'georgia';
+    const hasTailCountryCorroboration = (cc: string): boolean => {
+      if (options.phoneCountryHint === cc || options.catalogSingleCountry === cc || options.pageTldCountryHint === cc) {
+        return true;
+      }
+      if (DIGIT5_POSTCODE_COUNTRIES.has(cc)) {
+        return segments.slice(0, -1).some((s) => /(?:^|\s)(?:[A-Z]{1,2}-)?\d{5}(?:\s+\p{L}|$)/u.test(s));
+      }
+      if (['IN', 'CN', 'SG', 'RU'].includes(cc)) {
+        return segments.slice(0, -1).some((s) => /\b\d{6}\b/u.test(s));
+      }
+      if (DIGIT4_POSTCODE_COUNTRIES.has(cc) || cc === 'GE') {
+        return segments.slice(0, -1).some((s) => /(?:^|\s)(?:[A-Z]{1,2}-)?\d{4}(?:\s+\p{L}|$)/u.test(s));
+      }
+      if (cc === 'NL') return Boolean(matchDutchPostcode(raw));
+      if (cc === 'CA') return Boolean(caPostcode);
+      if (cc === 'BR') return Boolean(brPostcode);
+      if (cc === 'GB') return Boolean(ukPostcode);
+      if (cc === 'IE') return Boolean(iePostcode);
+      return false;
+    };
+    if (
+      directTail &&
+      !isGeorgiaAmbiguous &&
+      (lastSeg.length > 2 ||
+        (!isAmbiguousTwoLetterState &&
+          ['GB', 'UK', 'US', 'FR', 'IT', 'BE', 'AT', 'CH', 'TR', 'AU', 'BR', 'IE', 'SG', 'TW'].includes(tailUpper)) ||
+        (isAmbiguousTwoLetterState && hasTailCountryCorroboration(directTail)))
+    ) {
       if (lastSeg.length > 2 || segments.length >= 2) {
         country = directTail;
       }
+    } else if (directTail && isGeorgiaAmbiguous && hasTailCountryCorroboration('GE')) {
+      country = 'GE';
     }
     if (!country) {
       const dashTail = /[-–—/]\s*([\p{L}\s]{3,24})$/u.exec(lastSeg);
@@ -1545,6 +1620,7 @@ export function parseDirectoryCardAddress(
     hasFrInlinePostcode ||
     segments.some((s) => /^(?:[A-Z]{1,2}-)?\d{5}(?:\s+\p{L}|$)/u.test(s) || /\s[-–—]\s(?:[A-Z]{1,2}-)?\d{5}$/u.test(s));
   const hasDigit4Postcode = !hasDigit5Postcode && segments.some((s) => /^(?:[A-Z]{1,2}-)?[1-9]\d{3}\s+\p{Lu}/u.test(s) || /\b[1-9]\d{3}$/u.test(s));
+  const hasLeadingZeroDigit4Postcode = !hasDigit5Postcode && segments.some((s) => /^(?:[A-Z]{1,2}-)?0\d{3}\s+\p{Lu}/u.test(s) || /\b0\d{3}$/u.test(s));
   const hasSpaced5Postcode = !hasDigit5Postcode && SPACED_5_POSTCODE_RE.test(raw);
   const hasPlPostcode = !hasDigit5Postcode && PL_POSTCODE_RE.test(raw);
   const hasPtPostcode = !hasDigit5Postcode && PT_POSTCODE_RE.test(raw);
@@ -1570,6 +1646,7 @@ export function parseDirectoryCardAddress(
 
   const isCountryCompatibleWithPostcode = (cc: string): boolean => {
     if (hasDigit5Postcode) return DIGIT5_POSTCODE_COUNTRIES.has(cc);
+    if (hasLeadingZeroDigit4Postcode) return cc === 'NO' || cc === 'AU' || cc === 'ZA';
     if (hasDigit4Postcode) return DIGIT4_POSTCODE_COUNTRIES.has(cc);
     if (hasSpaced5Postcode) return SPACED5_POSTCODE_COUNTRIES.has(cc);
     if (hasPlPostcode) return cc === 'PL';
@@ -1577,11 +1654,21 @@ export function parseDirectoryCardAddress(
     return true;
   };
 
-  // Phone country hint or reviewed single-country catalog (checked against conflicting postcode formats)
-  if (!country && options.phoneCountryHint && isCountryCompatibleWithPostcode(options.phoneCountryHint)) {
+  // Phone country hint or reviewed single-country catalog (checked against conflicting postcode formats and unambiguous European cities)
+  if (
+    !country &&
+    options.phoneCountryHint &&
+    isCountryCompatibleWithPostcode(options.phoneCountryHint) &&
+    !hasConflictingEuropeanCity(segments, options.phoneCountryHint)
+  ) {
     country = options.phoneCountryHint;
   }
-  if (!country && options.catalogSingleCountry && isCountryCompatibleWithPostcode(options.catalogSingleCountry)) {
+  if (
+    !country &&
+    options.catalogSingleCountry &&
+    isCountryCompatibleWithPostcode(options.catalogSingleCountry) &&
+    !hasConflictingEuropeanCity(segments, options.catalogSingleCountry)
+  ) {
     country = options.catalogSingleCountry;
   }
 
@@ -1598,8 +1685,15 @@ export function parseDirectoryCardAddress(
   }
 
   // Page ccTLD fallback ONLY when corroborated by a compatible postal code format in the address
-  const hasAnyNumericPostcode = hasDigit5Postcode || hasDigit4Postcode || hasSpaced5Postcode || hasPlPostcode || hasPtPostcode;
-  if (!country && options.pageTldCountryHint && hasAnyNumericPostcode && isCountryCompatibleWithPostcode(options.pageTldCountryHint)) {
+  const hasAnyNumericPostcode =
+    hasDigit5Postcode || hasDigit4Postcode || hasLeadingZeroDigit4Postcode || hasSpaced5Postcode || hasPlPostcode || hasPtPostcode;
+  if (
+    !country &&
+    options.pageTldCountryHint &&
+    hasAnyNumericPostcode &&
+    isCountryCompatibleWithPostcode(options.pageTldCountryHint) &&
+    !hasConflictingEuropeanCity(segments, options.pageTldCountryHint)
+  ) {
     country = options.pageTldCountryHint;
   }
 
@@ -1619,12 +1713,12 @@ export function parseDirectoryCardAddress(
     else if (langLower.startsWith('sv')) langCountry = hasSpaced5Postcode || hasDigit5Postcode ? 'SE' : undefined;
     else if (langLower.startsWith('fi')) langCountry = hasDigit5Postcode ? 'FI' : undefined;
     else if (langLower.startsWith('da')) langCountry = hasDigit4Postcode ? 'DK' : undefined;
-    else if (langLower.startsWith('nb') || langLower.startsWith('nn') || langLower === 'no') langCountry = hasDigit4Postcode ? 'NO' : undefined;
+    else if (langLower.startsWith('nb') || langLower.startsWith('nn') || langLower === 'no') langCountry = (hasDigit4Postcode || hasLeadingZeroDigit4Postcode) ? 'NO' : undefined;
     else if (langLower.startsWith('cs')) langCountry = hasSpaced5Postcode ? 'CZ' : undefined;
     else if (langLower.startsWith('sk')) langCountry = hasSpaced5Postcode ? 'SK' : undefined;
     else if (langLower.startsWith('hu')) langCountry = hasDigit4Postcode ? 'HU' : undefined;
     else if (langLower.startsWith('sl')) langCountry = hasDigit4Postcode ? 'SI' : undefined;
-    if (langCountry && isCountryCompatibleWithPostcode(langCountry)) {
+    if (langCountry && isCountryCompatibleWithPostcode(langCountry) && !hasConflictingEuropeanCity(segments, langCountry)) {
       country = langCountry;
     }
   }
@@ -3291,7 +3385,10 @@ export const DIRECTORY_ADDRESS_HELPERS = {
   STANDALONE_GERMAN_OT_SEGMENT_RE,
   DIGIT5_POSTCODE_COUNTRIES,
   DIGIT4_POSTCODE_COUNTRIES,
+  NON_LEADING_ZERO_DIGIT4_COUNTRIES,
   SPACED5_POSTCODE_COUNTRIES,
+  AMBIGUOUS_STATE_ABBR_SET,
+  hasConflictingEuropeanCity,
   foldTurkish,
   lookupTurkishProvince,
   explicitCountryCode,

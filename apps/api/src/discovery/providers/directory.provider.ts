@@ -1272,11 +1272,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         const cardOrdinals = new Map(segment.cards.map((card, index) => [card.key, firstOrdinal + index]));
         const deterministicListing = segment.complete ? segment : undefined;
         if (deterministicListing && libpostalMode !== 'off' && Date.now() < libpostalPageDeadlineMs) {
-          await refineDirectoryListingAddressesWithLibpostal(deterministicListing, {
-            mode: libpostalMode,
-            signal: window.signal,
-            deadlineMs: libpostalPageDeadlineMs,
-          });
+          try {
+            await refineDirectoryListingAddressesWithLibpostal(deterministicListing, {
+              mode: libpostalMode,
+              signal: window.signal,
+              deadlineMs: libpostalPageDeadlineMs,
+            });
+          } catch {
+            // Never let optional libpostal refinement fail the page; keep synchronous rule output intact.
+          }
         }
         receipt.outcome = 'extraction_failed';
         const stablePage = stableSourcePageUrl(admittedPageUrl);

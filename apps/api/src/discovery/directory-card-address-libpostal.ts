@@ -63,6 +63,20 @@ const POSTCODE_CANDIDATE_HINT_RE =
 
 const MAX_DYNAMIC_TOKEN_LEN = 80;
 const LIBPOSTAL_CONCURRENCY = 4;
+/** Non-Latin scripts (CJK / Arabic / Hebrew / Thai / Devanagari) bypass libpostal and degrade directly to the rule parser. */
+const NON_LATIN_SCRIPT_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Thai}\p{Script=Devanagari}]/u;
+const INVALID_LOCATION_PUNCT_RE = /[,，،;]/u;
+const ROOM_OR_UNIT_BEFORE_4DIGIT_RE = /\b(?:room|rm\.?|suite|ste\.?|unit|apt\.?|apartment|floor|fl\.?|box|no\.?|#)\s+\d{4}\b/iu;
+
+function isCleanLocationToken(value: string | undefined): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_DYNAMIC_TOKEN_LEN) return false;
+  if (!/\p{L}/u.test(trimmed)) return false;
+  if (INVALID_LOCATION_PUNCT_RE.test(trimmed)) return false;
+  return true;
+}
 
 function foldLatin(value: string): string {
   return H.foldTurkish(value)
@@ -78,26 +92,43 @@ function escapeRegex(value: string): string {
 }
 
 function lookupSpanishProvince(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
+  if (!raw || /\d/u.test(raw)) return undefined;
   const cleaned = foldLatin(raw).replace(/[^a-z\s]/gu, ' ').replace(/\s+/gu, ' ').trim();
   return SPANISH_PROVINCES.get(cleaned);
 }
 
-/** Match a libpostal lowercase value back to its original casing/diacritics inside `rawNorm` in linear time. */
-function extractOriginalCaseMatch(rawNorm: string, lpValue: string): string {
+/**
+ * Match a libpostal lowercase value back to its original casing/diacritics inside `rawNorm` in linear time.
+ * Returns `undefined` when the value does not actually appear in `rawNorm` or contains invalid punctuation.
+ */
+function extractOriginalCaseMatch(rawNorm: string, lpValue: string): string | undefined {
   const cleaned = lpValue.trim();
-  if (!cleaned || cleaned.length > MAX_DYNAMIC_TOKEN_LEN) return cleaned;
+  if (!isCleanLocationToken(cleaned)) return undefined;
   const tokens = cleaned.split(/\s+/u).filter(Boolean);
-  if (tokens.length === 0 || tokens.length > 8) return cleaned;
+  if (tokens.length === 0 || tokens.length > 8) return undefined;
   const pattern = tokens.map((t) => escapeRegex(t)).join('[\\s\\-\'’./]+');
   const direct = new RegExp(`(?<![\\p{L}\\p{N}])(${pattern})(?![\\p{L}\\p{N}])`, 'iu').exec(rawNorm);
-  if (direct?.[1]) return direct[1].trim();
+  if (direct?.[1]) {
+    const hit = direct[1].trim();
+    if (isCleanLocationToken(hit)) return hit;
+  }
   const target = foldLatin(cleaned);
+  if (!target) return undefined;
   for (const part of rawNorm.split(/[\n,;|]+/u)) {
     const trimmed = part.trim();
-    if (trimmed && foldLatin(trimmed) === target) return trimmed;
+    if (trimmed && foldLatin(trimmed) === target && isCleanLocationToken(trimmed)) return trimmed;
   }
-  return cleaned;
+  const targetWords = target.split(' ').filter(Boolean);
+  if (targetWords.length > 0 && targetWords.length <= 6) {
+    for (const part of rawNorm.split(/[\n,;|]+/u)) {
+      const origWords = part.trim().split(/\s+/u).filter(Boolean);
+      for (let i = 0; i <= origWords.length - targetWords.length; i += 1) {
+        const slice = origWords.slice(i, i + targetWords.length).join(' ');
+        if (foldLatin(slice) === target && isCleanLocationToken(slice)) return slice;
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Linear-time split on trailing `" - <country>"` / `" — <country>"` without backtracking quantifiers. */
@@ -214,11 +245,13 @@ interface PreMatchedPostcodes {
   pt?: string;
   jp?: string;
   spaced5?: string;
+  hasDigit6: boolean;
   hasDigit5: boolean;
   hasDigit4: boolean;
+  hasLeadingZeroDigit4: boolean;
 }
 
-function isCountryCompatibleWithShape(cc: string, pre: PreMatchedPostcodes): boolean {
+function isCountryCompatibleWithShape(cc: string, pre: PreMatchedPostcodes, strictNumeric = true): boolean {
   if (pre.uk) return cc === 'GB';
   if (pre.ca) return cc === 'CA';
   if (pre.ie) return cc === 'IE';
@@ -227,7 +260,10 @@ function isCountryCompatibleWithShape(cc: string, pre: PreMatchedPostcodes): boo
   if (pre.pt) return cc === 'PT';
   if (pre.jp) return cc === 'JP';
   if (pre.spaced5) return H.SPACED5_POSTCODE_COUNTRIES.has(cc);
+  if (!strictNumeric) return true;
+  if (pre.hasDigit6) return SIX_DIGIT_POSTCODE_COUNTRIES.has(cc);
   if (pre.hasDigit5) return H.DIGIT5_POSTCODE_COUNTRIES.has(cc) || STRICT_FIVE_DIGIT_POSTCODE_COUNTRIES.has(cc);
+  if (pre.hasLeadingZeroDigit4) return FOUR_DIGIT_ZERO_OK_COUNTRIES.has(cc);
   if (pre.hasDigit4) {
     return (
       H.DIGIT4_POSTCODE_COUNTRIES.has(cc) ||
@@ -238,27 +274,66 @@ function isCountryCompatibleWithShape(cc: string, pre: PreMatchedPostcodes): boo
   return true;
 }
 
+/** True only when the address already contains a direct national postcode matching `cc` (used to corroborate ambiguous 2-letter tail tokens). */
+function hasDirectPostcodeForCountry(
+  cc: string,
+  pre: PreMatchedPostcodes,
+  usStateZip: UsStateZipMatch | undefined,
+): boolean {
+  if (cc === 'GB') return Boolean(pre.uk);
+  if (cc === 'CA') return Boolean(pre.ca);
+  if (cc === 'IE') return Boolean(pre.ie);
+  if (cc === 'BR') return Boolean(pre.br);
+  if (cc === 'NL') return Boolean(pre.nl);
+  if (cc === 'PL') return Boolean(pre.pl);
+  if (cc === 'PT') return Boolean(pre.pt);
+  if (cc === 'JP') return Boolean(pre.jp);
+  if (cc === 'US') return Boolean(usStateZip);
+  if (H.SPACED5_POSTCODE_COUNTRIES.has(cc)) return Boolean(pre.spaced5);
+  if (SIX_DIGIT_POSTCODE_COUNTRIES.has(cc)) return pre.hasDigit6;
+  if (H.DIGIT5_POSTCODE_COUNTRIES.has(cc) || STRICT_FIVE_DIGIT_POSTCODE_COUNTRIES.has(cc)) return pre.hasDigit5;
+  if (FOUR_DIGIT_ZERO_OK_COUNTRIES.has(cc)) return pre.hasDigit4 || pre.hasLeadingZeroDigit4;
+  if (H.DIGIT4_POSTCODE_COUNTRIES.has(cc) || FOUR_DIGIT_NONZERO_COUNTRIES.has(cc)) return pre.hasDigit4;
+  return false;
+}
+
+function hasStrongCountryHint(code: string, options: ParseDirectoryCardAddressOptions): boolean {
+  return (
+    options.phoneCountryHint === code ||
+    options.catalogSingleCountry === code ||
+    options.pageTldCountryHint === code
+  );
+}
+
 /**
  * Deterministic evidence check before trusting a libpostal `country` label:
- * rejects bare 2-letter state abbreviations and country words buried inside street names.
+ * rejects bare 2-letter state abbreviations, ambiguous "Georgia", and country words buried inside street names.
  */
 function corroboratesLibpostalCountry(
   lpCountryValue: string,
   rawSegments: readonly string[],
   usStateZip: UsStateZipMatch | undefined,
   pre: PreMatchedPostcodes,
+  lpStatesLower: ReadonlySet<string>,
+  options: ParseDirectoryCardAddressOptions,
 ): string | undefined {
   const cleaned = lpCountryValue.replace(/^[/\-–—\s.]+|[/\-–—\s.]+$/gu, '').trim();
   if (!cleaned || cleaned.length > 48) return undefined;
   const code = H.explicitCountryCode(cleaned);
   if (!code) return undefined;
 
-  // Guard 1: Never treat 2-letter US/CA/AU/BR state tokens as country codes when state context exists
+  // Guard 1: Never treat 2-letter US/CA/AU/BR state abbreviations or libpostal-labeled states as country codes
+  // without a matching national postcode or matching context hint.
   if (cleaned.length === 2) {
     const upper = cleaned.toUpperCase();
-    if (usStateZip && H.US_STATES.has(upper)) return undefined;
-    if (pre.ca && H.CA_PROVINCES.has(cleaned.toLowerCase())) return undefined;
-    if (pre.br && H.BR_STATES.has(upper)) return undefined;
+    const isAmbiguousState = H.AMBIGUOUS_STATE_ABBR_SET.has(upper) || lpStatesLower.has(cleaned.toLowerCase());
+    if (isAmbiguousState && !hasDirectPostcodeForCountry(code, pre, usStateZip) && !hasStrongCountryHint(code, options)) {
+      return undefined;
+    }
+  }
+  // Guard 1b: Bare "Georgia" without 4-digit Georgian postcode or GE context is ambiguous with US state Georgia
+  if (cleaned.toLowerCase() === 'georgia' && !pre.hasDigit4 && !hasStrongCountryHint('GE', options)) {
+    return undefined;
   }
 
   // Guard 2: Country word must appear at a real tail/standalone boundary in `rawSegments` (never inside a street name!)
@@ -288,8 +363,9 @@ function corroboratesLibpostalCountry(
   }
   if (!boundaryMatched) return undefined;
 
-  // Guard 3: Must not contradict an unambiguous national postcode shape in the same address
-  if (!isCountryCompatibleWithShape(code, pre)) return undefined;
+  // Guard 3: Must not contradict an unambiguous national postcode shape in the same address.
+  // Explicit >2-char full country names tolerate malformed numeric postcodes (e.g. "123456 Berlin, Germany").
+  if (!isCountryCompatibleWithShape(code, pre, cleaned.length <= 2)) return undefined;
   return code;
 }
 
@@ -508,6 +584,8 @@ export function parseAddressWithLibpostalComponents(
   const raw = H.cleanRawAddressText(rawInput, options.companyName, options.companyNorm);
   if (!raw) return undefined;
   if (H.PROSE_DESCRIPTION_RE.test(raw)) return undefined;
+  // Non-Latin scripts (CJK / Arabic / Hebrew / Thai / Devanagari) bypass libpostal and degrade directly to the rule parser
+  if (NON_LATIN_SCRIPT_RE.test(raw)) return undefined;
 
   let cachedCompanyNorm = options.companyNorm;
   const getCompanyNorm = () => (cachedCompanyNorm ??= options.companyName ? normalizeCompanyName(options.companyName) : '');
@@ -522,7 +600,12 @@ export function parseAddressWithLibpostalComponents(
   if (rawSegments.length === 0) return undefined;
 
   // === Step 1: Pre-detect unambiguous national postcode shapes ===
-  const pre: PreMatchedPostcodes = { hasDigit5: false, hasDigit4: false };
+  const pre: PreMatchedPostcodes = {
+    hasDigit6: false,
+    hasDigit5: false,
+    hasDigit4: false,
+    hasLeadingZeroDigit4: false,
+  };
 
   const ukM = H.UK_FULL_POSTCODE_RE.exec(rawNorm);
   if (ukM) {
@@ -559,15 +642,28 @@ export function parseAddressWithLibpostalComponents(
   const hasFrSpaced5 =
     H.FR_STREET_MARKER_RE.test(rawNorm) &&
     rawSegments.some((s) => /(?:^|[\s\-–—])(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\s\d{3}(?:\s+\p{L}|$)/u.test(s));
-  pre.hasDigit5 =
+  pre.hasDigit6 =
     !pre.uk && !pre.ca && !pre.ie && !pre.br && !pre.pl && !pre.pt && !pre.jp && !pre.spaced5 &&
+    (rawSegments.some((s) => /(?:^|[\s\-–—])\d{6}(?:\s+\p{L}|$)/u.test(s)) ||
+      components.some((c) => c.label === 'postcode' && /^\d{6}$/u.test(c.value.trim())));
+  pre.hasDigit5 =
+    !pre.hasDigit6 && !pre.uk && !pre.ca && !pre.ie && !pre.br && !pre.pl && !pre.pt && !pre.jp && !pre.spaced5 &&
     (hasFrSpaced5 ||
       rawSegments.some((s) => /(?:^|[\s\-–—])(?:[A-Z]{1,2}-)?\d{5}(?:\s+\p{L}|$)/u.test(s)) ||
       components.some((c) => c.label === 'postcode' && FIVE_DIGIT_PREFIX_RE.test(c.value)));
+  const digit4EligibleSegments = rawSegments.filter((s) => !ROOM_OR_UNIT_BEFORE_4DIGIT_RE.test(s));
+  pre.hasLeadingZeroDigit4 =
+    !pre.hasDigit6 && !pre.hasDigit5 && !pre.uk && !pre.ca && !pre.ie && !pre.br && !pre.pl && !pre.pt && !pre.jp && !pre.spaced5 &&
+    (digit4EligibleSegments.some((s) => /(?:^|[\s\-–—])(?:[A-Z]{1,2}-)?0\d{3}(?:\s+\p{L}|$)/u.test(s)) ||
+      components.some((c) => c.label === 'postcode' && /^(?:[A-Z]{1,2}-)?0\d{3}$/iu.test(c.value.trim())));
   pre.hasDigit4 =
-    !pre.hasDigit5 && !pre.uk && !pre.ca && !pre.ie && !pre.br && !pre.pl && !pre.pt && !pre.jp && !pre.spaced5 &&
-    (rawSegments.some((s) => /(?:^|[\s\-–—])(?:[A-Z]{1,2}-)?\d{4}(?:\s+\p{L}|$)/u.test(s)) ||
-      components.some((c) => c.label === 'postcode' && FOUR_DIGIT_PREFIX_RE.test(c.value)));
+    !pre.hasDigit6 && !pre.hasDigit5 && !pre.hasLeadingZeroDigit4 && !pre.uk && !pre.ca && !pre.ie && !pre.br && !pre.pl && !pre.pt && !pre.jp && !pre.spaced5 &&
+    (digit4EligibleSegments.some((s) => /(?:^|[\s\-–—])(?:[A-Z]{1,2}-)?[1-9]\d{3}(?:\s+\p{L}|$)/u.test(s)) ||
+      components.some((c) => c.label === 'postcode' && /^(?:[A-Z]{1,2}-)?[1-9]\d{3}$/iu.test(c.value.trim())));
+
+  const lpStatesLower = new Set(
+    components.filter((c) => c.label === 'state').map((c) => c.value.trim().toLowerCase()),
+  );
 
   // === Step 2: Deterministic Evidence-Only Country Resolution ===
   let country = H.explicitCountryCode(options.explicitCountry);
@@ -586,7 +682,7 @@ export function parseAddressWithLibpostalComponents(
   if (!country) {
     for (const c of components) {
       if (c.label !== 'country') continue;
-      const corroborated = corroboratesLibpostalCountry(c.value, rawSegments, usStateZip, pre);
+      const corroborated = corroboratesLibpostalCountry(c.value, rawSegments, usStateZip, pre, lpStatesLower, options);
       if (corroborated) {
         country = corroborated;
         break;
@@ -597,9 +693,19 @@ export function parseAddressWithLibpostalComponents(
   // Trailing explicit country segment / dash tail
   if (!country && rawSegments.length > 0) {
     const lastSeg = rawSegments[rawSegments.length - 1]!;
-    if (!(lastSeg.length === 2 && usStateZip)) {
-      const direct = H.explicitCountryCode(lastSeg);
-      if (direct && (lastSeg.length > 2 || rawSegments.length >= 2) && isCountryCompatibleWithShape(direct, pre)) {
+    const lastUpper = lastSeg.toUpperCase();
+    const lastIsAmbiguousState =
+      lastSeg.length === 2 &&
+      (H.AMBIGUOUS_STATE_ABBR_SET.has(lastUpper) || lpStatesLower.has(lastSeg.toLowerCase()));
+    const direct = H.explicitCountryCode(lastSeg);
+    if (direct && (lastSeg.length > 2 || rawSegments.length >= 2)) {
+      const stateBlocked =
+        lastIsAmbiguousState &&
+        !hasDirectPostcodeForCountry(direct, pre, usStateZip) &&
+        !hasStrongCountryHint(direct, options);
+      const georgiaBlocked =
+        lastSeg.toLowerCase() === 'georgia' && !pre.hasDigit4 && !hasStrongCountryHint('GE', options);
+      if (!stateBlocked && !georgiaBlocked && isCountryCompatibleWithShape(direct, pre, lastSeg.length <= 2)) {
         country = direct;
       }
     }
@@ -609,7 +715,15 @@ export function parseAddressWithLibpostalComponents(
         if (idx > 0) {
           const right = lastSeg.slice(idx + sep.length).trim();
           const code = H.explicitCountryCode(right);
-          if (code && isCountryCompatibleWithShape(code, pre)) {
+          const rightAmbiguousState =
+            right.length === 2 &&
+            (H.AMBIGUOUS_STATE_ABBR_SET.has(right.toUpperCase()) || lpStatesLower.has(right.toLowerCase()));
+          if (
+            code &&
+            !(rightAmbiguousState && !hasDirectPostcodeForCountry(code, pre, usStateZip) && !hasStrongCountryHint(code, options)) &&
+            !(right.toLowerCase() === 'georgia' && !pre.hasDigit4 && !hasStrongCountryHint('GE', options)) &&
+            isCountryCompatibleWithShape(code, pre, right.length <= 2)
+          ) {
             country = code;
             break;
           }
@@ -623,26 +737,24 @@ export function parseAddressWithLibpostalComponents(
 
   if (!country && usStateZip) country = 'US';
 
-  // Canadian province / Australian state+postcode
+  // Canadian province / Australian state ONLY with matching national postcode or country context (never bare state alone)
   if (!country) {
-    const caContext =
-      options.phoneCountryHint === 'CA' || options.catalogSingleCountry === 'CA' || options.pageTldCountryHint === 'CA';
+    const caContext = hasStrongCountryHint('CA', options);
+    const auContext = hasStrongCountryHint('AU', options);
+    const hasAuDigit4 = pre.hasDigit4 || pre.hasLeadingZeroDigit4;
     for (const seg of rawSegments.slice(-2)) {
       const lower = seg.toLowerCase().replace(/\.+$/u, '');
-      if (CA_PROVINCE_FULL_NAMES.has(lower) || (caContext && H.CA_PROVINCES.has(lower))) {
+      if (caContext && (CA_PROVINCE_FULL_NAMES.has(lower) || H.CA_PROVINCES.has(lower))) {
         country = 'CA';
         break;
       }
-      if (H.AU_STATE_NAMES.has(lower) || /\b(?:NSW|VIC|QLD|WA|SA|TAS|ACT|NT)\s+\d{4}\b/u.test(seg)) {
+      if (
+        /\b(?:NSW|VIC|QLD|WA|SA|TAS|ACT|NT)\s+\d{4}\b/u.test(seg) ||
+        (H.AU_STATE_NAMES.has(lower) && (hasAuDigit4 || auContext))
+      ) {
         country = 'AU';
         break;
       }
-    }
-    if (!country && components.some((c) => c.label === 'state' && CA_PROVINCE_FULL_NAMES.has(c.value.toLowerCase()))) {
-      country = 'CA';
-    }
-    if (!country && components.some((c) => c.label === 'state' && H.AU_STATE_NAMES.has(c.value.toLowerCase())) && pre.hasDigit4) {
-      country = 'AU';
     }
   }
 
@@ -731,11 +843,21 @@ export function parseAddressWithLibpostalComponents(
     }
   }
 
-  // Context hints guarded by postcode-shape compatibility
-  if (!country && options.phoneCountryHint && isCountryCompatibleWithShape(options.phoneCountryHint, pre)) {
+  // Context hints guarded by postcode-shape compatibility and unambiguous European city checks
+  if (
+    !country &&
+    options.phoneCountryHint &&
+    isCountryCompatibleWithShape(options.phoneCountryHint, pre) &&
+    !H.hasConflictingEuropeanCity(rawSegments, options.phoneCountryHint)
+  ) {
     country = options.phoneCountryHint;
   }
-  if (!country && options.catalogSingleCountry && isCountryCompatibleWithShape(options.catalogSingleCountry, pre)) {
+  if (
+    !country &&
+    options.catalogSingleCountry &&
+    isCountryCompatibleWithShape(options.catalogSingleCountry, pre) &&
+    !H.hasConflictingEuropeanCity(rawSegments, options.catalogSingleCountry)
+  ) {
     country = options.catalogSingleCountry;
   }
   if (!country && options.companyName) {
@@ -744,12 +866,19 @@ export function parseAddressWithLibpostalComponents(
       else if (/\b(?:sarl|sas|sasu|eurl|s\.a\.s\.?|s\.a\.r\.l\.?)\b/iu.test(options.companyName)) country = 'FR';
       else if (/\b(?:s\.?r\.?l\.?|s\.?p\.?a\.?|s\.?n\.?c\.?)\b/iu.test(options.companyName)) country = 'IT';
       else if (/\b(?:s\.?l\.?u?\.?)\b/iu.test(options.companyName)) country = 'ES';
-    } else if (pre.hasDigit4 && /\bpty\.?\s*ltd\.?\b/iu.test(options.companyName)) {
+    } else if ((pre.hasDigit4 || pre.hasLeadingZeroDigit4) && /\bpty\.?\s*ltd\.?\b/iu.test(options.companyName)) {
       country = 'AU';
     }
   }
-  const hasAnyNumericPc = pre.hasDigit5 || pre.hasDigit4 || Boolean(pre.spaced5 || pre.pl || pre.pt);
-  if (!country && options.pageTldCountryHint && hasAnyNumericPc && isCountryCompatibleWithShape(options.pageTldCountryHint, pre)) {
+  const hasAnyNumericPc =
+    pre.hasDigit6 || pre.hasDigit5 || pre.hasDigit4 || pre.hasLeadingZeroDigit4 || Boolean(pre.spaced5 || pre.pl || pre.pt);
+  if (
+    !country &&
+    options.pageTldCountryHint &&
+    hasAnyNumericPc &&
+    isCountryCompatibleWithShape(options.pageTldCountryHint, pre) &&
+    !H.hasConflictingEuropeanCity(rawSegments, options.pageTldCountryHint)
+  ) {
     country = options.pageTldCountryHint;
   }
   if (!country && options.pageLangHint && hasAnyNumericPc) {
@@ -767,12 +896,16 @@ export function parseAddressWithLibpostalComponents(
     else if (langLower.startsWith('sv')) langCountry = pre.spaced5 || pre.hasDigit5 ? 'SE' : undefined;
     else if (langLower.startsWith('fi')) langCountry = pre.hasDigit5 ? 'FI' : undefined;
     else if (langLower.startsWith('da')) langCountry = pre.hasDigit4 ? 'DK' : undefined;
-    else if (langLower.startsWith('nb') || langLower.startsWith('nn') || langLower === 'no') langCountry = pre.hasDigit4 ? 'NO' : undefined;
+    else if (langLower.startsWith('nb') || langLower.startsWith('nn') || langLower === 'no') {
+      langCountry = (pre.hasDigit4 || pre.hasLeadingZeroDigit4) ? 'NO' : undefined;
+    }
     else if (langLower.startsWith('cs')) langCountry = pre.spaced5 ? 'CZ' : undefined;
     else if (langLower.startsWith('sk')) langCountry = pre.spaced5 ? 'SK' : undefined;
     else if (langLower.startsWith('hu')) langCountry = pre.hasDigit4 ? 'HU' : undefined;
     else if (langLower.startsWith('sl')) langCountry = pre.hasDigit4 ? 'SI' : undefined;
-    if (langCountry && isCountryCompatibleWithShape(langCountry, pre)) country = langCountry;
+    if (langCountry && isCountryCompatibleWithShape(langCountry, pre) && !H.hasConflictingEuropeanCity(rawSegments, langCountry)) {
+      country = langCountry;
+    }
   }
 
   // Re-evaluate NL postcode if country became NL via hint
@@ -946,7 +1079,7 @@ export function parseAddressWithLibpostalComponents(
       const sdCounty = lpStateDistricts.find((s) => H.isUkCounty(s));
       if (sdCounty) {
         region = extractOriginalCaseMatch(rawNorm, sdCounty);
-        if (work.length === 1) {
+        if (region && work.length === 1) {
           const stripped = stripTrailingTokenLinear(work[0]!, region);
           if (stripped !== undefined) work = stripped ? [stripped] : [];
         }
@@ -1015,7 +1148,7 @@ export function parseAddressWithLibpostalComponents(
       const cand = lpCities[lpCities.length - 1]!;
       if (!H.UK_STREET_OR_ESTATE_RE.test(cand)) {
         city = extractOriginalCaseMatch(rawNorm, cand);
-        if (work.length > 0) {
+        if (city && work.length > 0) {
           const stripped = stripTrailingTokenLinear(work[work.length - 1]!, city);
           if (stripped !== undefined) {
             if (stripped) work[work.length - 1] = stripped;
@@ -1041,7 +1174,8 @@ export function parseAddressWithLibpostalComponents(
     }
     if (!city && (lpCities.length > 0 || lpCityDistricts.length > 0)) {
       const lpC = lpCities.at(-1) ?? lpCityDistricts.at(-1)!;
-      city = H.stripGermanOrtsteilFromCity(extractOriginalCaseMatch(rawNorm, lpC), 'DE');
+      const matchedDeCity = extractOriginalCaseMatch(rawNorm, lpC);
+      city = matchedDeCity ? H.stripGermanOrtsteilFromCity(matchedDeCity, 'DE') : undefined;
       if (work.length > 0 && city) {
         if (foldLatin(work[work.length - 1]!) === foldLatin(city)) {
           work.pop();
@@ -1069,9 +1203,8 @@ export function parseAddressWithLibpostalComponents(
       }
     }
     if (!city && lpCities.length > 0) {
-      const c = extractOriginalCaseMatch(rawNorm, lpCities[lpCities.length - 1]!)
-        .replace(/\s+cedex(?:\s+\d+)?$/iu, '')
-        .trim();
+      const matchedFrCity = extractOriginalCaseMatch(rawNorm, lpCities[lpCities.length - 1]!);
+      const c = matchedFrCity?.replace(/\s+cedex(?:\s+\d+)?$/iu, '').trim();
       city = c || undefined;
       if (work.length > 0 && city) {
         const stripped = stripTrailingTokenLinear(work[work.length - 1]!, city);
@@ -1097,7 +1230,7 @@ export function parseAddressWithLibpostalComponents(
       city = work.pop();
     } else if (!city && lpCities.length > 0) {
       city = extractOriginalCaseMatch(rawNorm, lpCities[lpCities.length - 1]!);
-      if (work.length > 0) {
+      if (city && work.length > 0) {
         const stripped = stripTrailingTokenLinear(work[work.length - 1]!, city);
         if (stripped !== undefined) {
           if (stripped) work[work.length - 1] = stripped;
@@ -1296,7 +1429,7 @@ export function parseAddressWithLibpostalComponents(
     } else if (!city && lpCities.length > 0) {
       const cand = lpCities.find((c) => !lookupSpanishProvince(c)) ?? lpCities[lpCities.length - 1]!;
       city = extractOriginalCaseMatch(rawNorm, cand);
-      if (work.length > 0 && foldLatin(work[work.length - 1]!) === foldLatin(city)) work.pop();
+      if (city && work.length > 0 && foldLatin(work[work.length - 1]!) === foldLatin(city)) work.pop();
     }
     if (work.length > 0 && postalCode) {
       const last = work[work.length - 1]!;
@@ -1364,10 +1497,13 @@ export function parseAddressWithLibpostalComponents(
     // Generic international (IT, CH, AT, BE, PL, PT, SE, NO, DK, FI, CZ, SK, HU, SI, MX, JP, KR, IN, SG, TW, ZA, ...)
     if (country === 'SG') {
       city = 'Singapore';
-    } else if (lpCities.length > 0) {
-      city = extractOriginalCaseMatch(rawNorm, lpCities[lpCities.length - 1]!);
-    } else if (lpCityDistricts.length > 0) {
-      city = extractOriginalCaseMatch(rawNorm, lpCityDistricts[lpCityDistricts.length - 1]!);
+    } else {
+      for (let i = lpCities.length - 1; i >= 0 && !city; i -= 1) {
+        city = extractOriginalCaseMatch(rawNorm, lpCities[i]!);
+      }
+      for (let i = lpCityDistricts.length - 1; i >= 0 && !city; i -= 1) {
+        city = extractOriginalCaseMatch(rawNorm, lpCityDistricts[i]!);
+      }
     }
     const lpReg = lpStateDistricts.at(-1) ?? lpStates.at(-1);
     if (lpReg && lpReg.length <= MAX_DYNAMIC_TOKEN_LEN) {
@@ -1413,26 +1549,57 @@ export function parseAddressWithLibpostalComponents(
     }
   }
 
-  // When a malformed postcode was rejected by strict validation (postalCode === undefined), strip the rejected token
-  // from trailing segments so malformed postcodes never pollute `street`.
+  // When a malformed postcode was rejected by strict validation (postalCode === undefined), strip ONLY clearly
+  // postcode-shaped tokens (never 1-4 digit house numbers like "Avenida Brasil 1500") so rejected postcodes
+  // do not pollute `street`, `streetNumber`, or `region`.
   if (!postalCode && lpPostcodes.length > 0 && work.length > 0) {
     for (const badPc of lpPostcodes) {
-      if (badPc.length < 3 || badPc.length > MAX_DYNAMIC_TOKEN_LEN) continue;
+      const badTrim = badPc.trim();
+      if (badTrim.length < 3 || badTrim.length > MAX_DYNAMIC_TOKEN_LEN) continue;
+      const isPostcodeShaped =
+        /\d{5,}/u.test(badTrim) ||
+        /^0\d{3}$/u.test(badTrim) ||
+        /^\d{1,5}-\d{2,4}$/u.test(badTrim) ||
+        /(?:[A-Z]\d|\d[A-Z])/iu.test(badTrim);
       for (let i = work.length - 1; i >= 0; i -= 1) {
-        const split = stripPostcodeSegment(work[i]!, badPc, true);
+        const seg = work[i]!;
+        const isStandaloneSeg = seg.trim().toLowerCase() === badTrim.toLowerCase();
+        if (!isPostcodeShaped && !isStandaloneSeg) continue;
+        const split = stripPostcodeSegment(seg, badTrim, true);
         if (split) {
           const joined = [split.before, split.after].filter(Boolean).join(' ').trim();
-          if (joined) work[i] = joined;
-          else work.splice(i, 1);
+          if (!joined || (city && foldLatin(joined) === foldLatin(city))) {
+            work.splice(i, 1);
+          } else {
+            work[i] = joined;
+          }
           break;
         }
       }
     }
   }
 
+  // Strip standalone malformed postcode residue at tail of `work` when an earlier street segment exists
+  // (e.g. libpostal labeled "1-234" or "123456" as `house_number` instead of `postcode`).
+  if (!postalCode) {
+    while (
+      work.length >= 2 &&
+      /\p{L}/u.test(work[0]!) &&
+      /^(?:(?:[A-Z]{1,2}-)?\d{5,}|0\d{3}(?:\s?[A-Z]{2})?|\d{1,2}-\d{3}|\d{4}-\d{1,2}|\d{5}-\d{1,2}|[A-Z]{1,2}\d[A-Z\d]?\s+\d[A-Z]{2}|[A-Z]\d[A-Z]\s?\d[A-Z]\d)$/iu.test(
+        work[work.length - 1]!,
+      )
+    ) {
+      work.pop();
+    }
+  }
+
   // Fallback to DOM-extracted structured hints if libpostal missed them
   city ??= options.fallbackCity?.trim() || undefined;
   region ??= options.fallbackRegion?.trim() || undefined;
+
+  // Sanitize city & region against punctuation-only values, comma-containing artifacts, or postcode prefixes
+  if (city && !isCleanLocationToken(city)) city = undefined;
+  if (region && (!isCleanLocationToken(region) || /^\d{4,6}\b/u.test(region))) region = undefined;
 
   // Guard: never let a bare country name sit in `city` for non-city-state countries
   if (city) {
@@ -1487,6 +1654,8 @@ export function isLowConfidenceRuleAddress(
 ): boolean {
   const cleanedRaw = rawCandidate.trim();
   if (cleanedRaw.length < 6 || !/\p{L}/u.test(cleanedRaw)) return false;
+  // Non-Latin scripts bypass libpostal and stay on the rule parser
+  if (NON_LATIN_SCRIPT_RE.test(cleanedRaw)) return false;
 
   // 1) Rule parser failed completely on a plausible candidate
   if (!ruleAddr) {
@@ -1583,7 +1752,28 @@ export function selectBestHybridAddress(
   }
 
   const countryConflict = hasRuleCountryContextConflict(ruleAddr, options);
-  const finalCountry = countryConflict && lpAddr.country ? lpAddr.country : (ruleAddr.country ?? lpAddr.country);
+  let finalCountry = countryConflict && lpAddr.country ? lpAddr.country : (ruleAddr.country ?? lpAddr.country);
+  const finalRegion = ruleAddr.region ?? lpAddr.region;
+
+  // Defense-in-depth: never let a 2-letter state/province abbreviation double as `country` without postcode/hint/full-name evidence
+  if (
+    finalCountry &&
+    finalRegion &&
+    finalRegion.length === 2 &&
+    finalRegion.toUpperCase() === finalCountry &&
+    H.AMBIGUOUS_STATE_ABBR_SET.has(finalCountry) &&
+    !hasStrongCountryHint(finalCountry, options) &&
+    !ruleAddr.postalCode &&
+    !lpAddr.postalCode
+  ) {
+    const hasFullCountryInRaw = ruleAddr.raw
+      .split(/[\n,;|\-–—/]+/u)
+      .some((seg) => seg.trim().length > 2 && H.explicitCountryCode(seg.trim()) === finalCountry);
+    if (!hasFullCountryInRaw) {
+      finalCountry = undefined;
+    }
+  }
+
   // Keep rule postcode ONLY if it passes strict validation for finalCountry; otherwise prefer validated libpostal postcode (or blank!)
   const rulePostalValid = Boolean(
     ruleAddr.postalCode && (!finalCountry || isValidPostcodeForCountry(finalCountry, ruleAddr.postalCode)),
@@ -1596,8 +1786,6 @@ export function selectBestHybridAddress(
   const rescuedCity = (!ruleAddr.city || ruleCityBroken) && lpCityClean;
   const finalCity = rescuedCity ? lpAddr.city : ruleAddr.city;
 
-  const finalRegion = ruleAddr.region ?? lpAddr.region;
-
   const droppedBadPostal = Boolean(ruleAddr.postalCode && !rulePostalValid);
   const rescuedPostal = !ruleAddr.postalCode && Boolean(finalPostalCode);
   const ruleStreetDirty =
@@ -1608,7 +1796,18 @@ export function selectBestHybridAddress(
   let finalStreet = ruleAddr.street;
   let finalStreetNumber = ruleAddr.streetNumber;
   if ((!ruleAddr.street || ruleStreetDirty || rescuedCity || rescuedPostal || droppedBadPostal) && lpAddr.street) {
-    if (!ruleAddr.street || ruleStreetDirty || droppedBadPostal || lpAddr.street.length <= ruleAddr.street.length) {
+    const lpDropsHouseNumber =
+      Boolean(ruleAddr.street) &&
+      !ruleStreetDirty &&
+      !droppedBadPostal &&
+      !/\d/u.test(lpAddr.street) &&
+      lpAddr.street.length < ruleAddr.street!.length &&
+      [...(ruleAddr.street!.matchAll(/(?<!-)\b[1-9]\d{0,3}\b(?!-)/gu))].some((m) => {
+        const num = m[0];
+        if (num === finalPostalCode || num === ruleAddr.postalCode) return false;
+        return !new RegExp(`\\b${num}\\b`, 'u').test(lpAddr.street!);
+      });
+    if (!lpDropsHouseNumber && (!ruleAddr.street || ruleStreetDirty || droppedBadPostal || lpAddr.street.length <= ruleAddr.street.length)) {
       finalStreet = lpAddr.street;
       finalStreetNumber = lpAddr.streetNumber ?? ruleAddr.streetNumber;
     }
@@ -1729,10 +1928,13 @@ export async function refineDirectoryListingAddressesWithLibpostal(
         continue;
       }
 
+      const configuredTimeoutMs = resolveLibpostalTimeoutMs();
+      const effectiveTimeoutMs = Math.min(remainingMs, configuredTimeoutMs);
       invoked += 1;
       const components = await parseFn!(query, {
         signal: options.signal,
-        timeoutMs: Math.min(remainingMs, resolveLibpostalTimeoutMs()),
+        timeoutMs: effectiveTimeoutMs,
+        budgetTruncated: remainingMs < configuredTimeoutMs,
       });
       if (!components || components.length === 0) {
         failedOrTimedOut += 1;
