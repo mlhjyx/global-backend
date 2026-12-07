@@ -44,7 +44,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | S2-① 搜索市场与判站摘要（PR #1298） | `discovery.web_search_candidates` 探索轮带市场时用 `prompt-v2`，`discovery.extract_company` 真实首个请求带临时摘要时用 `prompt-v2`。默认仍用 `prompt-v1`。 | 沿用主线模型、档位及路由 | 固定 60 题的隔离回放比较请求。关闭相应开关恢复默认版本。 |
 | S2-④ 网页证据块和建档首稿 | 企业事实提取、快判、深判及建档三项任务登记为 `prompt-v2`。关闭时新命令使用原提示词内容、版本和模型结果缓存键，已开始的建档沿用命令选定的版本。 | 沿用主线模型、档位及路由 | 使用冻结网页离线回放，生产启用依据四类证据与完整模型输入验收。清除 `EVIDENCE_BLOCKS_VERSION` 回退。 |
 | S6-B2 名录卡片 | 启用 `DIRECTORY_CARD_EVIDENCE_ENABLED=1` 时，先只读 DOM 判定整条查询：每页名录正文的外站域名至少 90% 落在识别出的卡里、且有卡绑定官网，才按段提交成员文本及经检查的同卡官网链接，结构完整的段不调模型；任一页不满足时，整条查询沿用关闭开关时的整页输入。 | 使用现有 `prompt-v1` 模板与路由 | 固定名录页离线回放。关闭开关恢复整页输入。 |
-| S6-⑧ 方案 B 基础件（PR-B1） | 新登记 `discovery.extract_directory_members`（`prompt-v1`，投影 `discovery-extract-directory-members/v1`，`PERSONAL_DATA`，`cacheable: false`），并落地 DOM 保真文本与逐字区间校验器；当前仅登记，未接入 `directory.provider.ts`。 | 推理档可配置路由（候选 `gpt-6.2-sol` / `claude-sonnet-5-5`，待 PR-B3 录制对比定型），显式 `reasoningEffort: 'low'` | 离线对抗验证与 62 页真值模拟校验，未发起真实模型调用。未接线状态下回退只需撤销本 PR。 |
+| S6-⑧ 方案 B 基础件（PR-B1） | 新登记 `discovery.extract_directory_members`（`prompt-v1`，投影 `discovery-extract-directory-members/v1`，`PERSONAL_DATA`，`cacheable: false`），投影仅接收逐字校验通过的成员结果与无明文丢弃摘要（对未校验原始输出 fail-closed）；当前仅登记，未接入 `directory.provider.ts`，多分块投影的 DSR 擦除与主体绑定强制检查列为 PR-B3 接线前置条件。 | 推理档可配置路由（候选 `gpt-6.2-sol` / `claude-sonnet-5-5`，PR-B3 录制对比后显式定型主选模型，不依赖默认 `deepseek-flash`），显式 `reasoningEffort: 'low'` | 离线对抗验证（含审查回归与 ReDoS）及 `devset-v5` 62 页真值模拟校验，未发起真实模型调用。未接线状态下回退只需撤销本 PR。 |
 
 ## 数据去向索引
 

@@ -75,6 +75,8 @@ export type DirectoryHeadingSentinelSource =
   | 'heading_tag'
   | 'name_class'
   | 'table_first_cell'
+  | 'strong_only_line'
+  | 'card_start'
   | 'legal_suffix_line';
 
 export interface DirectoryHeadingSentinel {
@@ -89,6 +91,18 @@ export interface DirectoryHeadingSentinel {
   readonly source: DirectoryHeadingSentinelSource;
   /** HTML heading level (`1..6`) when `source === 'heading_tag'`. */
   readonly headingLevel?: number;
+  /** 1-based DOM repeating-card container ID when this line sits inside a detected card. */
+  readonly cardId?: number;
+  /** Raw-text inclusive start offset of the enclosing DOM card container. */
+  readonly cardStart?: number;
+  /** Raw-text exclusive end offset of the enclosing DOM card container. */
+  readonly cardEnd?: number;
+}
+
+export interface DirectoryVerbatimCardSpan {
+  readonly cardId: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
 }
 
 export interface DirectoryVerbatimChunk {
@@ -123,6 +137,7 @@ export interface DirectoryVerbatimPageResult {
   readonly chunks: readonly DirectoryVerbatimChunk[];
   readonly chunksTruncated: boolean;
   readonly headingSentinels: readonly DirectoryHeadingSentinel[];
+  readonly cardSpans: readonly DirectoryVerbatimCardSpan[];
   readonly secretariat: DirectoryVerbatimSecretariat;
   readonly deobfuscatedEmailCount: number;
   readonly stats: {
@@ -283,15 +298,402 @@ function phoneDigitsForExclusion(raw: string): string[] {
   if (digits.length < 7 || digits.length > 16) return [];
   const out = new Set<string>([digits]);
   if (digits.startsWith('00') && digits.length >= 9) out.add(digits.slice(2));
+  if (digits.startsWith('0')) {
+    const noTrunk = digits.replace(/^0+/u, '');
+    if (noTrunk.length >= 8) out.add(noTrunk);
+  }
   if (digits.length >= 9) out.add(digits.slice(-9));
-  if (digits.length >= 8) out.add(digits.slice(-8));
   return [...out];
 }
 
-function isInsideProtectedContainer(el: Element): boolean {
+const VOLATILE_CLASS_TOKEN_RE =
+  /^(?:odd|even|first|last|alt|active|selected|open|closed|expanded|collapsed|highlighted|featured|even-row|odd-row|zebra|(?:post|item|listing|member|card|row|entry|node|id|col|wpbdp-listing|et_pb_[a-z_]+)[-_]?\d+|[a-z_-]+[-_]\d+|\d+)$/iu;
+
+function normalizeCardClassSignature(el: Element): string {
+  const raw = (el.getAttribute('class') ?? '').trim();
+  if (!raw) return '';
+  const tokens = raw
+    .split(/\s+/u)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length > 0 && !VOLATILE_CLASS_TOKEN_RE.test(t));
+  if (tokens.length === 0) return '';
+  tokens.sort();
+  return tokens.join(' ');
+}
+
+const CARD_SUBSECTION_TITLE_RE =
+  /^(?:contact(?:s|\s+(?:us|info(?:rmation)?|details?|person|data))?|key\s+contacts?|address(?:es)?|location(?:s)?|about(?:\s+us)?|overview|profile|description|summary|products?(?:\s*(?:&|and|\/)\s*services?)?|services?|activities|categories|sectors?|industries(?:\s+served)?|markets?|capabilities|brochures?|videos?|downloads?|certifications?|details?|information|links?|website|social(?:\s+(?:media|links?))?|kontakt(?:daten)?|anschrift|adresse|standorte?|produkte|leistungen|coordonn[ée]es|si[èe]ge\s+social|contatti|indirizzo|direcci[óo]n|contacto|endere[çc]o|ileti[şs]im|adres|dane\s+kontaktowe|会社概要|連絡先|所在地)\s*:?$/iu;
+
+interface DomCardScanInfo {
+  readonly hasHeadingTag: boolean;
+  readonly hasNonSubsectionHeading: boolean;
+  readonly hasNameClass: boolean;
+  readonly hasStrongTitle: boolean;
+  readonly hasContactOrLink: boolean;
+  readonly hasTableDataRows: boolean;
+  readonly headingTagCount: number;
+  readonly strongTitleCount: number;
+  readonly textLen: number;
+  readonly innerStrongCardGroup: boolean;
+  readonly innerHeadingCardGroup: boolean;
+}
+
+const CARD_CANDIDATE_TAGS = new Set(['div', 'section', 'article', 'li', 'dd']);
+const MAX_SINGLE_CARD_TEXT_CHARS = 6_000;
+const MAX_SINGLE_CARD_HEADING_TAGS = 5;
+const MAX_SINGLE_CARD_STRONG_TITLES = 9;
+
+/**
+ * Identify DOM repeating member-card containers in O(N) time (bounded by `maxDomNodes`)
+ * so both chrome-removal protection (S-3) and verifier span bounds (B-2) share the exact
+ * same structural card boundaries.
+ */
+function identifyCardContainers(
+  body: Element,
+  pageUrl: string,
+  sourceDirectoryDomain: string,
+  maxDomNodes: number,
+  maxDepth: number,
+): {
+  readonly cardElementIds: Map<Element, number>;
+  readonly protectedByCard: Set<Element>;
+} {
+  const cardElementIds = new Map<Element, number>();
+  const protectedByCard = new Set<Element>();
+  const infoMap = new Map<Element, DomCardScanInfo>();
+  let visited = 0;
+
+  const isCookieOverlay = (el: Element): boolean => {
+    const ident = `${el.getAttribute('id') ?? ''} ${el.getAttribute('class') ?? ''}`;
+    if (!COOKIE_OVERLAY_RE.test(ident)) return false;
+    return (el.textContent ?? '').length <= MAX_COOKIE_OVERLAY_CHARS && !el.querySelector('main,article');
+  };
+
+  const scan = (el: Element, depth: number): DomCardScanInfo => {
+    visited += 1;
+    const tag = el.localName;
+    if (SKIP_TAGS.has(tag) || depth > maxDepth || visited > maxDomNodes || isCookieOverlay(el)) {
+      const empty: DomCardScanInfo = {
+        hasHeadingTag: false,
+        hasNonSubsectionHeading: false,
+        hasNameClass: false,
+        hasStrongTitle: false,
+        hasContactOrLink: false,
+        hasTableDataRows: false,
+        headingTagCount: 0,
+        strongTitleCount: 0,
+        textLen: 0,
+        innerStrongCardGroup: false,
+        innerHeadingCardGroup: false,
+      };
+      infoMap.set(el, empty);
+      return empty;
+    }
+
+    const selfIsHeading = HEADING_TAGS.has(tag);
+    let hasHeadingTag = selfIsHeading;
+    let hasNonSubsectionHeading = false;
+    let headingTagCount = selfIsHeading ? 1 : 0;
+    if (selfIsHeading) {
+      const hRaw = (el.textContent ?? '').trim();
+      if (
+        hRaw.length >= 2 &&
+        !CARD_SUBSECTION_TITLE_RE.test(hRaw) &&
+        !classifyDirectoryLabel(hRaw)
+      ) {
+        hasNonSubsectionHeading = true;
+      }
+    }
+    let hasNameClass = !hasHeadingTag && hasNameClassHint(el);
+    let hasStrongTitle = false;
+    let strongTitleCount = 0;
+    let hasContactOrLink = false;
+    let hasTableDataRows = false;
+    let textLen = 0;
+    let innerStrongCardGroup = false;
+    let innerHeadingCardGroup = false;
+
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') ?? '').trim();
+      if (href && !href.startsWith('#') && !/^javascript:/iu.test(href)) {
+        hasContactOrLink = true;
+      }
+    }
+
+    if (tag === 'table') {
+      const rows = el.querySelectorAll('tr');
+      if (rows.length >= 3) {
+        // Distinguish real multi-member tables from small 2-column key-value property tables
+        let labelFirstCellRows = 0;
+        let checkedRows = 0;
+        for (let r = 0; r < rows.length && r < 12; r += 1) {
+          const cells = Array.from(rows[r]!.children).filter(
+            (c) => c.localName === 'td' || c.localName === 'th',
+          );
+          if (cells.length === 0) continue;
+          checkedRows += 1;
+          const firstTxt = (cells[0]!.textContent ?? '').trim();
+          if (
+            cells.length <= 2 &&
+            firstTxt.length > 0 &&
+            (firstTxt.endsWith(':') || Boolean(classifyDirectoryLabel(firstTxt, { tableHeader: true })))
+          ) {
+            labelFirstCellRows += 1;
+          }
+        }
+        if (checkedRows >= 3 && labelFirstCellRows < checkedRows * 0.5) {
+          hasTableDataRows = true;
+        }
+      }
+    }
+
+    for (const child of el.childNodes) {
+      if (child.nodeType === 3) {
+        const t = (child.nodeValue ?? '').trim();
+        if (t.length > 0) {
+          textLen += t.length;
+          if (t.includes('@')) hasContactOrLink = true;
+        }
+      }
+    }
+
+    const childElems: Element[] = [];
+    for (const child of el.children) {
+      if (visited > maxDomNodes) break;
+      childElems.push(child);
+      const ci = scan(child, depth + 1);
+      if (ci.hasHeadingTag) hasHeadingTag = true;
+      if (ci.hasNonSubsectionHeading) hasNonSubsectionHeading = true;
+      if (ci.hasNameClass) hasNameClass = true;
+      if (ci.hasStrongTitle) hasStrongTitle = true;
+      if (ci.hasContactOrLink) hasContactOrLink = true;
+      if (ci.hasTableDataRows) hasTableDataRows = true;
+      if (ci.innerStrongCardGroup) innerStrongCardGroup = true;
+      if (ci.innerHeadingCardGroup) innerHeadingCardGroup = true;
+      headingTagCount += ci.headingTagCount;
+      strongTitleCount += ci.strongTitleCount;
+      textLen += ci.textLen;
+    }
+
+    if ((tag === 'strong' || tag === 'b') && textLen >= 2 && textLen <= 120) {
+      const raw = (el.textContent ?? '').trim();
+      if (
+        raw.length >= 2 &&
+        raw.length <= 120 &&
+        /\p{L}/u.test(raw) &&
+        !raw.endsWith(':') &&
+        !CARD_SUBSECTION_TITLE_RE.test(raw) &&
+        !classifyDirectoryLabel(raw)
+      ) {
+        hasStrongTitle = true;
+        strongTitleCount += 1;
+      }
+    }
+
+    // Check if direct children form a repeating card group (only small card-sized elements)
+    const groups = new Map<string, Element[]>();
+    for (const c of childElems) {
+      const cTag = c.localName;
+      if (!CARD_CANDIDATE_TAGS.has(cTag)) continue;
+      if (cTag === 'nav' || cTag === 'header' || cTag === 'footer') continue;
+      const clsSig = normalizeCardClassSignature(c);
+      const key = `${cTag}|${clsSig}`;
+      let arr = groups.get(key);
+      if (!arr) {
+        arr = [];
+        groups.set(key, arr);
+      }
+      arr.push(c);
+    }
+
+    for (const [key, group] of groups.entries()) {
+      if (group.length < 2) continue;
+      const [gTag, gCls] = key.split('|') as [string, string];
+      let withNonSubHeading = 0;
+      let withAnyTitle = 0;
+      let withContact = 0;
+      let oversizedCount = 0;
+      let totalChars = 0;
+      for (const item of group) {
+        const ii = infoMap.get(item);
+        if (!ii) continue;
+        if (
+          ii.textLen > MAX_SINGLE_CARD_TEXT_CHARS ||
+          ii.headingTagCount > MAX_SINGLE_CARD_HEADING_TAGS ||
+          ii.strongTitleCount > MAX_SINGLE_CARD_STRONG_TITLES
+        ) {
+          oversizedCount += 1;
+        }
+        if (ii.hasNonSubsectionHeading || ii.hasNameClass) withNonSubHeading += 1;
+        if (ii.hasNonSubsectionHeading || ii.hasNameClass || ii.hasStrongTitle) withAnyTitle += 1;
+        if (ii.hasContactOrLink) withContact += 1;
+        totalChars += ii.textLen;
+      }
+      if (oversizedCount > 0) continue;
+      const threshold = Math.max(2, Math.ceil(group.length * 0.6));
+      const avgChars = totalChars / group.length;
+      if (withNonSubHeading >= threshold && avgChars >= 8) {
+        innerHeadingCardGroup = true;
+      }
+      const isStrongGroup =
+        (gTag === 'article' || gTag === 'li' || gCls.length > 0 || withContact >= threshold) &&
+        withAnyTitle >= threshold &&
+        avgChars >= 12;
+      if (isStrongGroup) {
+        innerStrongCardGroup = true;
+      }
+    }
+
+    const info: DomCardScanInfo = {
+      hasHeadingTag,
+      hasNonSubsectionHeading,
+      hasNameClass,
+      hasStrongTitle,
+      hasContactOrLink,
+      hasTableDataRows,
+      headingTagCount,
+      strongTitleCount,
+      textLen,
+      innerStrongCardGroup,
+      innerHeadingCardGroup,
+    };
+    infoMap.set(el, info);
+    return info;
+  };
+
+  scan(body, 0);
+
+  let nextCardId = 1;
+  const assignCards = (el: Element, depth: number) => {
+    if (depth > maxDepth || SKIP_TAGS.has(el.localName)) return;
+    if (el.localName === 'nav') return;
+
+    const groups = new Map<string, Element[]>();
+    for (const c of el.children) {
+      const cTag = c.localName;
+      if (!CARD_CANDIDATE_TAGS.has(cTag)) continue;
+      const clsSig = normalizeCardClassSignature(c);
+      const key = `${cTag}|${clsSig}`;
+      let arr = groups.get(key);
+      if (!arr) {
+        arr = [];
+        groups.set(key, arr);
+      }
+      arr.push(c);
+    }
+
+    const assignedChildren = new Set<Element>();
+    for (const [key, group] of groups.entries()) {
+      if (group.length < 2) continue;
+      const [gTag, gCls] = key.split('|') as [string, string];
+      let withNonSubHeading = 0;
+      let withAnyTitle = 0;
+      let withContact = 0;
+      let withInnerHeadingCards = 0;
+      let withTableCards = 0;
+      let oversizedCount = 0;
+      let totalChars = 0;
+
+      for (const item of group) {
+        const ii = infoMap.get(item);
+        if (!ii) continue;
+        if (
+          ii.textLen > MAX_SINGLE_CARD_TEXT_CHARS ||
+          ii.headingTagCount > MAX_SINGLE_CARD_HEADING_TAGS ||
+          ii.strongTitleCount > MAX_SINGLE_CARD_STRONG_TITLES
+        ) {
+          oversizedCount += 1;
+        }
+        if (ii.hasNonSubsectionHeading || ii.hasNameClass) withNonSubHeading += 1;
+        if (ii.hasNonSubsectionHeading || ii.hasNameClass || ii.hasStrongTitle) withAnyTitle += 1;
+        if (ii.hasContactOrLink) withContact += 1;
+        if (ii.innerHeadingCardGroup) withInnerHeadingCards += 1;
+        if (ii.hasTableDataRows) withTableCards += 1;
+        totalChars += ii.textLen;
+      }
+
+      // Never treat giant page sections or multi-member containers as single cards
+      if (oversizedCount > 0 || withTableCards > 0) continue;
+
+      const threshold = Math.max(2, Math.ceil(group.length * 0.6));
+      const avgChars = totalChars / group.length;
+      if (avgChars < 8) continue;
+
+      // Reject skewed 2-block page wrappers (e.g. tiny hero title + entire directory div)
+      if (group.length === 2) {
+        const len0 = infoMap.get(group[0]!)?.textLen ?? 0;
+        const len1 = infoMap.get(group[1]!)?.textLen ?? 0;
+        const maxLen = Math.max(len0, len1);
+        const minLen = Math.max(1, Math.min(len0, len1));
+        if (maxLen >= 1_500 && maxLen / minLen >= 8) continue;
+      }
+
+      // If siblings are outer section/row wrappers that contain inner repeating heading cards,
+      // delegate down instead of marking the outer wrapper as one card.
+      if (withInnerHeadingCards >= Math.ceil(group.length * 0.5)) {
+        continue;
+      }
+
+      // A single member card never hosts >= 4 distinct external website domains
+      let hasMultiDomainDirectoryContainer = false;
+      for (const item of group) {
+        if (countDistinctExternalDomains(item, pageUrl, sourceDirectoryDomain, 4) >= 4) {
+          hasMultiDomainDirectoryContainer = true;
+          break;
+        }
+      }
+      if (hasMultiDomainDirectoryContainer) continue;
+
+      // Require non-subsection title signal (`<li>` contact lists with only links and no titles are NOT separate cards)
+      const qualifies =
+        withNonSubHeading >= threshold ||
+        (gTag === 'article' && avgChars >= 15) ||
+        (gTag === 'li' && withAnyTitle >= threshold && avgChars >= 12) ||
+        ((gTag === 'div' || gTag === 'section' || gTag === 'dd') &&
+          withAnyTitle >= threshold &&
+          avgChars >= 12 &&
+          (gCls.length > 0 || withContact >= threshold));
+
+      if (!qualifies) continue;
+
+      // Also avoid marking outer container if its children have an inner strong card group AND
+      // this container itself has no direct heading outside that inner group.
+      const delegatesDown = group.every((item) => {
+        const ii = infoMap.get(item);
+        if (!ii || !ii.innerStrongCardGroup) return false;
+        return !ii.hasNonSubsectionHeading && !ii.hasNameClass;
+      });
+      if (delegatesDown) continue;
+
+      for (const item of group) {
+        cardElementIds.set(item, nextCardId);
+        nextCardId += 1;
+        assignedChildren.add(item);
+        // Protect descendant elements (e.g. card-level <footer> / <header>) from site-chrome stripping
+        protectedByCard.add(item);
+        for (const desc of item.querySelectorAll('header, footer, [role="banner"], [role="contentinfo"]')) {
+          protectedByCard.add(desc);
+        }
+      }
+    }
+
+    for (const c of el.children) {
+      if (!assignedChildren.has(c)) {
+        assignCards(c, depth + 1);
+      }
+    }
+  };
+
+  assignCards(body, 0);
+  return { cardElementIds, protectedByCard };
+}
+
+function isInsideProtectedContainer(el: Element, protectedByCard?: ReadonlySet<Element>): boolean {
+  if (protectedByCard?.has(el)) return true;
   let parent = el.parentElement;
   let depth = 0;
   while (parent && depth < 40) {
+    if (protectedByCard?.has(parent)) return true;
     const tag = parent.localName;
     if (
       tag === 'article' ||
@@ -348,6 +750,7 @@ function collectRemovableChromeElements(
   body: Element,
   pageUrl: string,
   sourceDirectoryDomain: string,
+  protectedByCard: ReadonlySet<Element>,
 ): {
   readonly removedSet: Set<Element>;
   readonly secretariatElements: Element[];
@@ -369,22 +772,22 @@ function collectRemovableChromeElements(
 
   if (headers.length > 0 && headers.length < 3) {
     for (const el of headers) {
-      if (!isInsideProtectedContainer(el)) maybeAddSecretariat(el);
+      if (!isInsideProtectedContainer(el, protectedByCard)) maybeAddSecretariat(el);
     }
   }
   if (footers.length > 0 && footers.length < 3) {
     for (const el of footers) {
-      if (!isInsideProtectedContainer(el)) maybeAddSecretariat(el);
+      if (!isInsideProtectedContainer(el, protectedByCard)) maybeAddSecretariat(el);
     }
   }
   if (banners.length > 0 && banners.length < 3) {
     for (const el of banners) {
-      if (!isInsideProtectedContainer(el)) maybeAddSecretariat(el);
+      if (!isInsideProtectedContainer(el, protectedByCard)) maybeAddSecretariat(el);
     }
   }
   if (contentinfos.length > 0 && contentinfos.length < 3) {
     for (const el of contentinfos) {
-      if (!isInsideProtectedContainer(el)) maybeAddSecretariat(el);
+      if (!isInsideProtectedContainer(el, protectedByCard)) maybeAddSecretariat(el);
     }
   }
 
@@ -397,7 +800,7 @@ function collectRemovableChromeElements(
   const chromeWrappers: Element[] = [];
   for (let i = 0; i < classCandidates.length && i < 2000; i += 1) {
     const el = classCandidates[i]!;
-    if (removedSet.has(el) || isInsideProtectedContainer(el)) continue;
+    if (removedSet.has(el) || isInsideProtectedContainer(el, protectedByCard)) continue;
     const ident = `${el.getAttribute('id') ?? ''} ${el.getAttribute('class') ?? ''}`;
     if (COOKIE_OVERLAY_RE.test(ident)) {
       const txtLen = (el.textContent ?? '').length;
@@ -420,6 +823,7 @@ function collectRemovableChromeElements(
   // Navigation blocks (`<nav>` / `[role="navigation"]`)
   for (const el of navs) {
     if (removedSet.has(el)) continue;
+    if (protectedByCard.has(el)) continue;
     // Allow keeping nav only if it somehow wraps a large member list
     if (countDistinctExternalDomains(el, pageUrl, sourceDirectoryDomain, 5) >= 5) continue;
     if (el.querySelector('main')) continue;
@@ -712,6 +1116,25 @@ interface BuiltLine {
   readonly headingText?: string;
   readonly isUnitBoundary: boolean;
   readonly tableHeader?: string;
+  readonly cardId?: number;
+}
+
+function isStrongOnlyTitleLine(rawLine: string): string | undefined {
+  if (!rawLine || rawLine.length > 240) return undefined;
+  if (rawLine.includes('@') || rawLine.includes('mailto:') || rawLine.includes('tel:')) return undefined;
+  const cleaned = rawLine.replace(/\s*<https?:\/\/[^>\s]+>\s*$/u, '').trim();
+  if (cleaned.length < 2 || cleaned.length > 120) return undefined;
+  if (!/\p{L}/u.test(cleaned)) return undefined;
+  if (cleaned.endsWith(':') || cleaned.includes('|')) return undefined;
+  if (/\d{7,}/u.test(cleaned)) return undefined;
+  if (classifyDirectoryLabel(cleaned)) return undefined;
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0 && colonIdx <= 28) {
+    const prefix = cleaned.slice(0, colonIdx).trim();
+    if (classifyDirectoryLabel(prefix)) return undefined;
+  }
+  if (ADDRESS_LINE_POSTCODE_RE.test(cleaned)) return undefined;
+  return cleaned;
 }
 
 class VerbatimLineBuilder {
@@ -721,6 +1144,11 @@ class VerbatimLineBuilder {
   private currentHeadingLevel: number | undefined;
   private currentUnitBoundary = false;
   private currentTableHeader: string | undefined;
+  private currentCardId: number | undefined;
+  private strongDepth = 0;
+  private currentLineHasStrongText = false;
+  private currentLineHasNonStrongText = false;
+  private nextAutoCardId: number;
   private charCount = 0;
   private nodesVisited = 0;
   private inlineDeobfCount = 0;
@@ -732,7 +1160,17 @@ class VerbatimLineBuilder {
     private readonly maxDomNodes: number,
     private readonly maxDepth: number,
     private readonly removedSet: ReadonlySet<Element>,
-  ) {}
+    private readonly cardElementIds: ReadonlyMap<Element, number> = new Map(),
+    startAutoCardId = 1,
+  ) {
+    this.nextAutoCardId = startAutoCardId;
+  }
+
+  private allocCardId(): number {
+    const id = this.nextAutoCardId;
+    this.nextAutoCardId += 1;
+    return id;
+  }
 
   get truncated(): boolean {
     return this.isTruncated;
@@ -753,6 +1191,13 @@ class VerbatimLineBuilder {
   private pushText(text: string): void {
     if (!text || this.isTruncated) return;
     this.currentParts.push(text);
+    if (text.trim().length > 0) {
+      if (this.strongDepth > 0) {
+        this.currentLineHasStrongText = true;
+      } else {
+        this.currentLineHasNonStrongText = true;
+      }
+    }
   }
 
   private markHeading(source: DirectoryHeadingSentinelSource, level?: number): void {
@@ -763,6 +1208,9 @@ class VerbatimLineBuilder {
   }
 
   flushLine(overrideHeadingSource?: DirectoryHeadingSentinelSource, overrideHeadingText?: string): void {
+    const isStrongOnly = this.currentLineHasStrongText && !this.currentLineHasNonStrongText;
+    this.currentLineHasStrongText = false;
+    this.currentLineHasNonStrongText = false;
     if (this.currentParts.length === 0) {
       this.currentHeadingSource = undefined;
       this.currentHeadingLevel = undefined;
@@ -798,8 +1246,19 @@ class VerbatimLineBuilder {
     const endOffset = startOffset + line.length;
     this.charCount = endOffset;
 
+    const strongTitle = !headingSource && isStrongOnly ? isStrongOnlyTitleLine(line) : undefined;
     const effectiveHeadingSource =
-      headingSource ?? (isStandaloneLegalSuffixLine(line) ? 'legal_suffix_line' : undefined);
+      headingSource ??
+      (strongTitle
+        ? 'strong_only_line'
+        : isStandaloneLegalSuffixLine(line)
+          ? 'legal_suffix_line'
+          : undefined);
+
+    const cleanedHeadingLine = line
+      .replace(/\s*<(?:https?:\/\/|mailto:|tel:)[^>\s]+>\s*/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim();
 
     this.lines.push({
       text: line,
@@ -807,9 +1266,16 @@ class VerbatimLineBuilder {
       endOffset,
       headingSource: effectiveHeadingSource,
       headingLevel: effectiveHeadingSource === 'heading_tag' ? headingLevel : undefined,
-      headingText: overrideHeadingText ?? (effectiveHeadingSource ? line : undefined),
+      headingText:
+        overrideHeadingText ??
+        (effectiveHeadingSource === 'strong_only_line'
+          ? strongTitle
+          : effectiveHeadingSource
+            ? (cleanedHeadingLine || line)
+            : undefined),
       isUnitBoundary: this.currentUnitBoundary,
       tableHeader: this.currentTableHeader,
+      ...(this.currentCardId !== undefined ? { cardId: this.currentCardId } : {}),
     });
     this.currentUnitBoundary = false;
   }
@@ -898,10 +1364,39 @@ class VerbatimLineBuilder {
     return false;
   }
 
+  private isKeyValueAttributeTable(table: Element): boolean {
+    const rows = Array.from(table.querySelectorAll('tr')).slice(0, 16);
+    if (rows.length === 0) return false;
+    let kvRows = 0;
+    let checked = 0;
+    for (const row of rows) {
+      const cells = Array.from(row.children).filter(
+        (c) => c.localName === 'td' || c.localName === 'th',
+      );
+      if (cells.length === 0) continue;
+      checked += 1;
+      if (cells.length === 2) {
+        const firstTxt = (cells[0]!.textContent ?? '').trim();
+        if (
+          firstTxt.length > 0 &&
+          firstTxt.length <= 48 &&
+          (firstTxt.endsWith(':') ||
+            Boolean(classifyDirectoryLabel(firstTxt, { tableHeader: true })) ||
+            Boolean(classifyDirectoryLabel(firstTxt)))
+        ) {
+          kvRows += 1;
+        }
+      }
+    }
+    return checked > 0 && kvRows >= Math.ceil(checked * 0.5);
+  }
+
   private walkTable(table: Element, depth: number): void {
     this.flushLine();
     const prevTableHeader = this.currentTableHeader;
+    const isKeyValueTable = this.isKeyValueAttributeTable(table);
     let tableHeaderLine: string | undefined;
+    let tableHeaderColCount: number | undefined;
 
     const visitTableNode = (node: Element, d: number) => {
       if (d > this.maxDepth || this.budgetExceeded()) return;
@@ -926,29 +1421,43 @@ class VerbatimLineBuilder {
         if (cells.length === 0) continue;
 
         if (this.isLayoutTableRow(cells)) {
+          const prevCardId = this.currentCardId;
+          const cellsAreIndividualCards =
+            cells.length >= 2 &&
+            cells.every(
+              (c) =>
+                !c.querySelector('table') &&
+                c.querySelectorAll('h1,h2,h3,h4,h5,h6').length <= 1,
+            );
           for (const cell of cells) {
             if (this.budgetExceeded()) return;
             this.currentUnitBoundary = true;
+            if (prevCardId === undefined && !isKeyValueTable && cellsAreIndividualCards) {
+              this.currentCardId = this.allocCardId();
+            }
             this.walkChildren(cell, d + 2);
             this.flushLine();
           }
+          this.currentCardId = prevCardId;
           continue;
         }
 
         const isHeaderRow =
-          node.localName === 'thead' ||
-          (cells.length > 0 && cells.every((c) => c.localName === 'th'));
+          !isKeyValueTable &&
+          (node.localName === 'thead' ||
+            (cells.length > 0 && cells.every((c) => c.localName === 'th')));
 
         const cellLineLists = cells.map((cell) => this.serializeCellLines(cell, d + 1));
         const nonEmptyCells = cellLineLists.filter((list) => list.length > 0);
         if (nonEmptyCells.length === 0) continue;
 
         const allSingleLine = nonEmptyCells.every((list) => list.length === 1);
-        this.currentUnitBoundary = true;
+        this.currentUnitBoundary = !isKeyValueTable;
 
         if (isHeaderRow) {
-          const headerText = nonEmptyCells.map((list) => list.join(' ')).join(' | ');
+          const headerText = cellLineLists.map((list) => list.join(' ').trim()).join(' | ');
           tableHeaderLine = headerText;
+          tableHeaderColCount = cells.length;
           this.currentTableHeader = tableHeaderLine;
           this.pushText(headerText);
           this.flushLine();
@@ -956,8 +1465,13 @@ class VerbatimLineBuilder {
         }
 
         this.currentTableHeader = tableHeaderLine;
+        const prevCardId = this.currentCardId;
+        if (prevCardId === undefined && !isKeyValueTable) {
+          this.currentCardId = this.allocCardId();
+        }
         const firstCellRaw = nonEmptyCells[0]![0]!;
         const firstCellIsHeading =
+          !isKeyValueTable &&
           nonEmptyCells.length >= 2 &&
           firstCellRaw.length >= 2 &&
           firstCellRaw.length <= 160 &&
@@ -966,7 +1480,11 @@ class VerbatimLineBuilder {
           !URL_OR_EMAIL_HINT_RE.test(firstCellRaw);
 
         if (allSingleLine) {
-          const rowLine = nonEmptyCells.map((list) => list[0]!).join(' | ');
+          const preserveColumnSlots =
+            tableHeaderColCount !== undefined && cells.length === tableHeaderColCount;
+          const rowLine = preserveColumnSlots
+            ? cellLineLists.map((list) => (list[0] ?? '').trim()).join(' | ')
+            : nonEmptyCells.map((list) => list[0]!).join(' | ');
           this.pushText(rowLine);
           this.flushLine(
             firstCellIsHeading ? 'table_first_cell' : undefined,
@@ -992,6 +1510,7 @@ class VerbatimLineBuilder {
             }
           }
         }
+        this.currentCardId = prevCardId;
       }
     };
 
@@ -1060,12 +1579,19 @@ class VerbatimLineBuilder {
     const isBlock = BLOCK_TAGS.has(tag);
     const isHeading = HEADING_TAGS.has(tag);
     const isNameClass = !isHeading && hasNameClassHint(el);
+    const isStrong = tag === 'strong' || tag === 'b';
+    const assignedCardId = this.currentCardId === undefined ? this.cardElementIds.get(el) : undefined;
 
-    if (isBlock) {
+    if (isBlock || assignedCardId !== undefined) {
       this.flushLine();
-      if (UNIT_BOUNDARY_TAGS.has(tag)) {
+      if (UNIT_BOUNDARY_TAGS.has(tag) || assignedCardId !== undefined) {
         this.currentUnitBoundary = true;
       }
+    }
+
+    const prevCardId = this.currentCardId;
+    if (assignedCardId !== undefined) {
+      this.currentCardId = assignedCardId;
     }
 
     if (isHeading) {
@@ -1075,10 +1601,15 @@ class VerbatimLineBuilder {
       this.markHeading('name_class');
     }
 
+    if (isStrong) this.strongDepth += 1;
     this.walkChildren(el, depth + 1);
+    if (isStrong) this.strongDepth -= 1;
 
-    if (isBlock) {
+    if (isBlock || assignedCardId !== undefined) {
       this.flushLine();
+    }
+    if (assignedCardId !== undefined) {
+      this.currentCardId = prevCardId;
     }
   }
 
@@ -1138,22 +1669,79 @@ class VerbatimLineBuilder {
   }
 }
 
-function buildHeadingSentinels(lines: readonly BuiltLine[]): DirectoryHeadingSentinel[] {
-  const sentinels: DirectoryHeadingSentinel[] = [];
-  for (const line of lines) {
-    if (!line.headingSource) continue;
-    const text = (line.headingText ?? line.text).trim();
-    if (!text) continue;
-    sentinels.push({
-      lineStart: line.startOffset,
-      lineEnd: line.endOffset,
-      text,
-      nameKey: directoryNameKey(text),
-      source: line.headingSource,
-      ...(line.headingLevel !== undefined ? { headingLevel: line.headingLevel } : {}),
-    });
+function buildCardSpansAndSentinels(lines: readonly BuiltLine[]): {
+  readonly cardSpans: readonly DirectoryVerbatimCardSpan[];
+  readonly headingSentinels: readonly DirectoryHeadingSentinel[];
+} {
+  const cardBounds = new Map<number, { startOffset: number; endOffset: number; firstLineIdx: number }>();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.cardId === undefined) continue;
+    const existing = cardBounds.get(line.cardId);
+    if (!existing) {
+      cardBounds.set(line.cardId, {
+        startOffset: line.startOffset,
+        endOffset: line.endOffset,
+        firstLineIdx: i,
+      });
+    } else {
+      existing.endOffset = Math.max(existing.endOffset, line.endOffset);
+    }
   }
-  return sentinels;
+
+  const cardSpans: DirectoryVerbatimCardSpan[] = [...cardBounds.entries()]
+    .map(([cardId, b]) => ({
+      cardId,
+      startOffset: b.startOffset,
+      endOffset: b.endOffset,
+    }))
+    .sort((a, b) => a.startOffset - b.startOffset);
+
+  const sentinels: DirectoryHeadingSentinel[] = [];
+  const emittedCardStarts = new Set<number>();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const cardInfo = line.cardId !== undefined ? cardBounds.get(line.cardId) : undefined;
+    const isCardFirstLine = cardInfo !== undefined && cardInfo.firstLineIdx === i;
+
+    if (line.headingSource) {
+      const text = (line.headingText ?? line.text).trim();
+      if (!text) continue;
+      if (isCardFirstLine && line.cardId !== undefined) emittedCardStarts.add(line.cardId);
+      sentinels.push({
+        lineStart: line.startOffset,
+        lineEnd: line.endOffset,
+        text,
+        nameKey: directoryNameKey(text),
+        source: line.headingSource,
+        ...(line.headingLevel !== undefined ? { headingLevel: line.headingLevel } : {}),
+        ...(cardInfo && line.cardId !== undefined
+          ? {
+              cardId: line.cardId,
+              cardStart: cardInfo.startOffset,
+              cardEnd: cardInfo.endOffset,
+            }
+          : {}),
+      });
+    } else if (isCardFirstLine && line.cardId !== undefined && !emittedCardStarts.has(line.cardId)) {
+      const text = line.text.trim();
+      if (!text) continue;
+      emittedCardStarts.add(line.cardId);
+      sentinels.push({
+        lineStart: line.startOffset,
+        lineEnd: line.endOffset,
+        text,
+        nameKey: directoryNameKey(text),
+        source: 'card_start',
+        cardId: line.cardId,
+        cardStart: cardInfo.startOffset,
+        cardEnd: cardInfo.endOffset,
+      });
+    }
+  }
+
+  return { cardSpans, headingSentinels: sentinels };
 }
 
 function splitLinesIntoChunks(
@@ -1251,6 +1839,14 @@ function splitLinesIntoChunks(
     const chunkSentinels: DirectoryHeadingSentinel[] = [];
     for (const sentinel of allSentinels) {
       if (sentinel.lineStart >= bodyStartOffset && sentinel.lineEnd <= bodyEndOffset) {
+        const mappedCardStart =
+          sentinel.cardStart !== undefined
+            ? Math.max(prefixLen, sentinel.cardStart - bodyStartOffset + prefixLen)
+            : undefined;
+        const mappedCardEnd =
+          sentinel.cardEnd !== undefined
+            ? Math.min(chunkText.length, sentinel.cardEnd - bodyStartOffset + prefixLen)
+            : undefined;
         chunkSentinels.push({
           lineStart: sentinel.lineStart - bodyStartOffset + prefixLen,
           lineEnd: sentinel.lineEnd - bodyStartOffset + prefixLen,
@@ -1258,6 +1854,16 @@ function splitLinesIntoChunks(
           nameKey: sentinel.nameKey,
           source: sentinel.source,
           ...(sentinel.headingLevel !== undefined ? { headingLevel: sentinel.headingLevel } : {}),
+          ...(sentinel.cardId !== undefined &&
+          mappedCardStart !== undefined &&
+          mappedCardEnd !== undefined &&
+          mappedCardEnd > mappedCardStart
+            ? {
+                cardId: sentinel.cardId,
+                cardStart: mappedCardStart,
+                cardEnd: mappedCardEnd,
+              }
+            : {}),
         });
       }
     }
@@ -1360,6 +1966,10 @@ export function extractDirectoryVerbatimTextFromDocument(
     });
   }
 
+  const cfBeforeCount = workDoc.querySelectorAll(
+    '[data-cfemail], a[href*="/cdn-cgi/l/email-protection#"]',
+  ).length;
+
   let restoredEmails: readonly string[];
   try {
     // Run shared local email deobfuscation in-place (rawHtml: '' avoids page-tail dump
@@ -1371,6 +1981,11 @@ export function extractDirectoryVerbatimTextFromDocument(
       delete (workDoc as unknown as { body?: unknown }).body;
     }
   }
+
+  const cfAfterCount = workDoc.querySelectorAll(
+    '[data-cfemail], a[href*="/cdn-cgi/l/email-protection#"]',
+  ).length;
+  const cfRestoredCount = Math.max(0, cfBeforeCount - cfAfterCount);
 
   const body = resolvedBody ?? workDoc.body ?? workDoc.documentElement;
   if (!body) {
@@ -1401,8 +2016,9 @@ export function extractDirectoryVerbatimTextFromDocument(
       ],
       chunksTruncated: false,
       headingSentinels: [],
+      cardSpans: [],
       secretariat: emptySecretariat,
-      deobfuscatedEmailCount: restoredEmails.length,
+      deobfuscatedEmailCount: Math.max(restoredEmails.length, cfRestoredCount),
       stats: {
         rawDomNodesVisited: 0,
         removedTopLevelChromeCount: 0,
@@ -1412,11 +2028,22 @@ export function extractDirectoryVerbatimTextFromDocument(
     };
   }
 
+  // First detect repeating DOM member-card containers so card-level <header>/<footer> elements
+  // are protected from top-level chrome stripping (S-3) and verifier receives hard card bounds (B-2).
+  const { cardElementIds, protectedByCard } = identifyCardContainers(
+    body,
+    options.pageUrl,
+    sourceDirectoryDomain,
+    maxDomNodes,
+    maxDepth,
+  );
+
   // Identify top-level non-repeating chrome and extract secretariat fingerprints before stripping.
   const { removedSet, secretariatElements } = collectRemovableChromeElements(
     body,
     options.pageUrl,
     sourceDirectoryDomain,
+    protectedByCard,
   );
   const secretariat = buildSecretariatExclusions(
     secretariatElements,
@@ -1432,12 +2059,14 @@ export function extractDirectoryVerbatimTextFromDocument(
     maxDomNodes,
     maxDepth,
     removedSet,
+    cardElementIds,
+    cardElementIds.size + 1,
   );
   builder.walkChildren(body, 0);
   builder.flushLine();
 
   const text = builder.lines.map((l) => l.text).join('\n');
-  const headingSentinels = buildHeadingSentinels(builder.lines);
+  const { cardSpans, headingSentinels } = buildCardSpansAndSentinels(builder.lines);
   const { chunks, chunksTruncated } = splitLinesIntoChunks(
     builder.lines,
     headingSentinels,
@@ -1458,8 +2087,10 @@ export function extractDirectoryVerbatimTextFromDocument(
     chunks,
     chunksTruncated,
     headingSentinels,
+    cardSpans,
     secretariat,
-    deobfuscatedEmailCount: restoredEmails.length + builder.inlineDeobfuscatedCount,
+    deobfuscatedEmailCount:
+      Math.max(restoredEmails.length, cfRestoredCount) + builder.inlineDeobfuscatedCount,
     stats: {
       rawDomNodesVisited: builder.rawDomNodesVisited,
       removedTopLevelChromeCount: removedSet.size,

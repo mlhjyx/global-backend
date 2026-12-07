@@ -21,7 +21,9 @@ import { parse as parseDomain } from 'tldts';
 import { decodeHtmlEntities } from '../adapters/html-visible-text';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
 import { normalizeCountryValue } from './company-normalization';
+import type { ModelResult } from '../model-gateway/types';
 import type {
+  DirectoryMembersListKind,
   RawDirectoryModelMember,
   RawDirectoryModelResponse,
 } from '../ai-tasks/directory-members-extract-schema';
@@ -53,6 +55,8 @@ import {
 import {
   isStandaloneLegalSuffixLine,
   type DirectoryHeadingSentinel,
+  type DirectoryHeadingSentinelSource,
+  type DirectoryVerbatimCardSpan,
   type DirectoryVerbatimSecretariat,
 } from './directory-verbatim-text';
 import {
@@ -110,11 +114,19 @@ export interface VerifyDirectoryModelMembersOptions {
   readonly pageUrl: string;
   readonly verbatimText: string;
   readonly headingSentinels?: readonly DirectoryHeadingSentinel[];
+  readonly cardSpans?: readonly DirectoryVerbatimCardSpan[];
   readonly secretariat?: Partial<DirectoryVerbatimSecretariat>;
   readonly catalogSingleCountry?: string;
   readonly pageLangHint?: string;
   readonly pageTldCountryHint?: string;
 }
+
+export type DirectoryMemberTruncationSentinel =
+  | 'card_boundary'
+  | 'heading'
+  | 'external_domain'
+  | 'pagination'
+  | 'rejected_member';
 
 export interface VerifiedDirectoryModelMember {
   readonly ordinal: number;
@@ -133,7 +145,7 @@ export interface VerifiedDirectoryModelMember {
   readonly foldSpanStart: number;
   readonly foldSpanEnd: number;
   readonly phoneCountryHint?: string;
-  readonly truncatedBySentinel?: 'heading' | 'external_domain' | 'pagination';
+  readonly truncatedBySentinel?: DirectoryMemberTruncationSentinel;
 }
 
 export interface VerifyDirectoryModelMembersResult {
@@ -142,12 +154,43 @@ export interface VerifyDirectoryModelMembersResult {
   readonly cardRejections: readonly { readonly ordinal: number; readonly clause: string }[];
 }
 
+export interface VerifiedDirectoryMembersProjectionData {
+  readonly verification_status: 'verified';
+  readonly is_directory: boolean;
+  readonly list_kind?: DirectoryMembersListKind;
+  readonly has_next_page?: boolean;
+  readonly members: readonly {
+    readonly ordinal: number;
+    readonly name: string;
+    readonly website_url?: string;
+    readonly website_domain?: string;
+    readonly detail_url?: string;
+    readonly contacts: readonly DirectoryCardContact[];
+    readonly channels: readonly DirectoryCardChannel[];
+    readonly address?: DirectoryAddress;
+    readonly business_evidence?: string;
+    readonly raw_span_start: number;
+    readonly raw_span_end: number;
+    readonly phone_country_hint?: string;
+    readonly truncated_by_sentinel?: DirectoryMemberTruncationSentinel;
+  }[];
+  readonly summary: {
+    readonly raw_members: number;
+    readonly verified_members: number;
+    readonly dropped_fields: readonly { readonly reason: string; readonly count: number }[];
+  };
+  readonly card_rejections: readonly { readonly ordinal: number; readonly clause: string }[];
+}
+
 const COMBINING_MARK_RE = /\p{M}/u;
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const EMAIL_LEFT_CHAR_RE = /[\p{Script=Latin}\p{M}\p{N}._%+-]/u;
 const EMAIL_RIGHT_CHAR_RE = /[\p{Script=Latin}\p{M}\p{N}-]/u;
+const EMAIL_DOMAIN_CONT_RE = /[\p{Script=Latin}\p{N}]/u;
 const DOMAIN_CHAR_RE = /[a-z0-9.-]/u;
+const URL_CONT_CHAR_RE = /[a-z0-9\-._~%/?#=&+]/u;
+const URL_LEFT_CHAR_RE = /[a-z0-9\-._~%]/u;
 
 const NAMED_ENTITY_FAST_RE = /^&(?:#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,12});$/iu;
 
@@ -165,8 +208,113 @@ const CARD_SUBSECTION_HEADING_RE = new RegExp(
   'iu',
 );
 
-const PAGINATION_LINE_RE =
-  /^(?:(?:page|seite|p[áa]gina|strona|sivu|sida|side)\s+\d+\s*(?:of|\/|von|de|z)\s*\d+|(?:[«‹<]+\s*)?(?:prev(?:ious)?|zur[üu]ck|pr[ée]c[ée]dent|anterior)\b.*\b(?:next|weiter|suivant|siguiente)(?:\s*[»›>]+)?|(?:[«‹]\s*)?1\s*[|·•,/ ]+\s*2(?:\s*[|·•,/ ]+\s*(?:3|…|\.\.\.|next|weiter|suivant|siguiente|[»›]))+[\s\d|·•,/…»›]*)$/iu;
+const PAGINATION_PAGE_OF_RE =
+  /^(?:page|seite|p[áa]gina|strona|sivu|sida|side)\s+\d{1,5}\s*(?:of|\/|von|de|z)\s*\d{1,5}$/iu;
+
+const PAGINATION_PREV_WORDS = new Set([
+  'prev', 'previous', 'zurück', 'zuruck', 'précédent', 'precedent', 'anterior', 'vorige', 'poprzednia',
+]);
+const PAGINATION_NEXT_WORDS = new Set([
+  'next', 'weiter', 'suivant', 'siguiente', 'volgende', 'następna', 'nastepna',
+]);
+const PAGINATION_AUX_WORDS = new Set([
+  'page', 'seite', 'página', 'pagina', 'strona', 'sivu', 'sida', 'side',
+  'first', 'last', 'end', 'ende', 'start', 'anfang', 'of', 'von', 'de', 'z',
+]);
+
+function isPaginationSepChar(code: number): boolean {
+  return (
+    code === 0x20 || // space
+    code === 0x09 || // tab
+    code === 0x7c || // |
+    code === 0x00b7 || // ·
+    code === 0x2022 || // •
+    code === 0x2c || // ,
+    code === 0x2f || // /
+    code === 0x00ab || // «
+    code === 0x2039 || // ‹
+    code === 0x00bb || // »
+    code === 0x203a || // ›
+    code === 0x3c || // <
+    code === 0x3e // >
+  );
+}
+
+/**
+ * Strictly O(L) pagination-line detector (zero nested quantifiers, immune to ReDoS).
+ */
+export function isPaginationLine(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (trimmed.length < 3 || trimmed.length > 200) return false;
+  if (trimmed.includes('@') || trimmed.includes('http://') || trimmed.includes('https://')) {
+    return false;
+  }
+  if (PAGINATION_PAGE_OF_RE.test(trimmed)) return true;
+
+  // Linear single-pass tokenizer splitting on pagination separators
+  const tokens: string[] = [];
+  let tokStart = -1;
+  for (let i = 0; i <= trimmed.length; i += 1) {
+    const isSep = i === trimmed.length || isPaginationSepChar(trimmed.charCodeAt(i));
+    if (isSep) {
+      if (tokStart >= 0) {
+        tokens.push(trimmed.slice(tokStart, i).toLowerCase());
+        tokStart = -1;
+        if (tokens.length > 36) return false;
+      }
+    } else if (tokStart < 0) {
+      tokStart = i;
+    }
+  }
+
+  if (tokens.length < 2) return false;
+
+  // Pattern A: Prev ... Next navigation bar
+  let prevIdx = -1;
+  let nextIdx = -1;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]!;
+    if (prevIdx < 0 && PAGINATION_PREV_WORDS.has(t)) prevIdx = i;
+    if (PAGINATION_NEXT_WORDS.has(t)) nextIdx = i;
+  }
+  if (prevIdx >= 0 && nextIdx > prevIdx && tokens.length <= 20) {
+    const allNavTokens = tokens.every(
+      (t) =>
+        PAGINATION_PREV_WORDS.has(t) ||
+        PAGINATION_NEXT_WORDS.has(t) ||
+        PAGINATION_AUX_WORDS.has(t) ||
+        t === '…' ||
+        t === '...' ||
+        t === '-' ||
+        /^\d{1,4}$/u.test(t),
+    );
+    if (allNavTokens) return true;
+  }
+
+  // Pattern B: Numeric pagination sequence starting with `1`, `2`, then `3` / `…` / `...` / next word
+  if (tokens.length >= 3 && tokens[0] === '1' && tokens[1] === '2') {
+    const third = tokens[2]!;
+    const validThird =
+      third === '3' ||
+      third === '…' ||
+      third === '...' ||
+      PAGINATION_NEXT_WORDS.has(third);
+    if (validThird) {
+      const allPageTokens = tokens.every(
+        (t) =>
+          /^\d{1,4}$/u.test(t) ||
+          t === '…' ||
+          t === '...' ||
+          PAGINATION_PREV_WORDS.has(t) ||
+          PAGINATION_NEXT_WORDS.has(t) ||
+          PAGINATION_AUX_WORDS.has(t),
+      );
+      if (allPageTokens) return true;
+    }
+  }
+
+  return false;
+}
 
 const CORPORATE_LEGAL_STOPWORDS = new Set([
   'gmbh', 'mbh', 'ag', 'kg', 'ohg', 'ug', 'kgaa', 'ev', 'ek',
@@ -174,7 +322,6 @@ const CORPORATE_LEGAL_STOPWORDS = new Set([
   'sa', 'sl', 'slu', 'sau', 'srl', 'spa', 'sas', 'sasu', 'sarl', 'eurl', 'snc', 'bv', 'nv', 'vof', 'cv',
   'sp', 'zoo', 'sro', 'as', 'aps', 'oy', 'oyj', 'ab', 'hb', 'kb', 'asa', 'kft', 'zrt', 'bt', 'doo', 'dd',
   'ltda', 'eireli', 'sti', 'san', 'tic', 'sdn', 'bhd',
-  'group', 'grupo', 'holding', 'holdings', 'international', 'global', 'the', 'and', 'und', 'et', 'de', 'di', 'van', 'von',
 ]);
 
 const PERSON_HONORIFIC_PREFIX_RE =
@@ -219,7 +366,8 @@ const DIAL_CODE_COUNTRY: ReadonlyArray<readonly [string, string]> = [
 const ADDRESS_CONTACT_NOISE_RE =
   /@|https?:\/\/|\bwww\.[a-z0-9-]+\.[a-z]{2,}\b|mailto:|tel:|(?:^|[\s|;,])(?:e-?mail|fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|tel\.?(?:ephone|efon)?|phone|telefon|t[ée]l\.?|tlf\.?|puh\.?|传真|电话|ファックス)\s*[:：]/iu;
 
-const PHONE_TAIL_FAX_RE = /^[ \t]{0,6}(?:\(?\s*(?:fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|ファックス|팩스|传真)\s*\)?)(?=$|[\s,;|./-])/iu;
+const PHONE_TAIL_FAX_RE =
+  /^[ \t]{0,6}(?:\(?\s*(?:fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|ファックス|팩스|传真)\s*\)?(?=$|[\s,;|./-])|\(\s*f\s*\)|f(?=$|[ \t]*(?:[,;|]|$)))/iu;
 
 // Label scan regex for closest-label disambiguation inside 40-char window (strictly bounded, O(W))
 const WINDOW_LABEL_RE = new RegExp(
@@ -232,8 +380,8 @@ const WINDOW_LABEL_RE = new RegExp(
     String.raw`|ust\.?-?id\.?(?:nr\.?)?|steuernr\.?|steuernummer|partita\s+iva|p\.?\s*iva|codice\s+fiscale|c\.f\.|org\.?\s*nr\.?|y-tunnus|reg\.?\s*no\.?|company\s+no\.?|business\s+id|tax\s+id|vat(?:\s*(?:id|no\.?|number))?|hrb|hra|nip|regon|krs|cnpj|cpf|siret|siren|tva|cif|nif|i[čc]o|di[čc]|cvr|kvk|uid|btw|mva|duns|iban|bic|abn|acn|ein` +
     // Phone labels (17 languages)
     String.raw`|telephone|telefonnummer|telefon|t[ée]l[ée]phone|tel[ée]fono|telefone|telefoon|puhelinnumero|puhelin|switchboard|direct\s+dial|direct|toll[\s-]?free|phone(?:\s*(?:no\.?|number))?|mobile|mobil|cell(?:ular)?|santral|zentrale|standard|gsm|cep|fone|t[ée]l\.?|tel\.?|tlf\.?|tfn\.?|puh\.?|電話|전화|电话|手机|总机` +
-    // Single-letter shorthand labels (require punctuation like "F:" / "T:" / "F." / "T.")
-    String.raw`|[ftpm](?=\s*[:.])` +
+    // Single-letter shorthand labels ("F:", "T.", or "F +49 ..." / "T 07121 ..." right before a phone)
+    String.raw`|[ftpm](?=\s*(?:[:.]|$)|\s+[+(]?\d)` +
     String.raw`)(?![\p{L}\p{N}])`,
   'giu',
 );
@@ -629,7 +777,14 @@ function findEmailInSpan(
     if (found < 0 || found + normalizedEmail.length > spanEnd) return null;
     const end = found + normalizedEmail.length;
     const leftOk = found === 0 || !EMAIL_LEFT_CHAR_RE.test(foldText[found - 1]!);
-    const rightOk = end >= foldText.length || !EMAIL_RIGHT_CHAR_RE.test(foldText[end]!);
+    const nextChar = end < foldText.length ? foldText[end]! : '';
+    const nextNextChar = end + 1 < foldText.length ? foldText[end + 1]! : '';
+    // M-1: reject truncated multi-label TLDs (`info@x.co` inside `info@x.co.uk`),
+    // while still allowing a trailing sentence period (`info@x.de.`).
+    const domainContinuesAfterDot =
+      nextChar === '.' && nextNextChar !== '' && EMAIL_DOMAIN_CONT_RE.test(nextNextChar);
+    const rightOk =
+      !nextChar || (!EMAIL_RIGHT_CHAR_RE.test(nextChar) && !domainContinuesAfterDot);
     if (leftOk && rightOk) {
       return { start: found, end };
     }
@@ -644,23 +799,49 @@ function significantEntityTokens(nameKey: string): string[] {
     .filter((tok) => tok.length >= 2 && !CORPORATE_LEGAL_STOPWORDS.has(tok));
 }
 
+function stripTrailingParenAnnotation(text: string): string {
+  return text.replace(/\s*\([^()]{1,40}\)\s*$/u, '').trim();
+}
+
+function stripExpandedAnchorTags(text: string): string {
+  return text.replace(/\s*<(?:https?:\/\/|mailto:|tel:)[^>\s]+>\s*/gu, ' ').replace(/\s+/gu, ' ').trim();
+}
+
+/**
+ * B-2c: Strict same-entity heading check. Returns `false` (different entity) whenever
+ * either name key or core tokens are empty, or when either heading adds distinct non-legal
+ * tokens (e.g. `Brandt Hydraulik` vs `Brandt Hydraulik Service GmbH` -> DIFFERENT entity).
+ */
 function isSameEntityHeading(candidateHeading: string, memberName: string): boolean {
-  const candKey = directoryNameKey(candidateHeading);
-  const memberKey = directoryNameKey(memberName);
-  if (!candKey || !memberKey) return true;
+  const candClean = stripTrailingParenAnnotation(stripExpandedAnchorTags(candidateHeading));
+  const memberClean = stripTrailingParenAnnotation(stripExpandedAnchorTags(memberName));
+  const candKey = directoryNameKey(candClean);
+  const memberKey = directoryNameKey(memberClean);
+  if (!candKey || !memberKey) return false;
   if (candKey === memberKey) return true;
-  if (candKey.includes(memberKey) || memberKey.includes(candKey)) {
-    const shorter = Math.min(candKey.length, memberKey.length);
-    const longer = Math.max(candKey.length, memberKey.length);
-    if (shorter >= 4 && shorter / longer >= 0.45) return true;
-  }
+
   const candTokens = significantEntityTokens(candKey);
   const memberTokens = significantEntityTokens(memberKey);
-  if (candTokens.length === 0 || memberTokens.length === 0) return true;
-  const candSet = new Set(candTokens);
-  const memberSet = new Set(memberTokens);
-  if (candTokens.every((t) => memberSet.has(t)) || memberTokens.every((t) => candSet.has(t))) {
-    return true;
+  if (candTokens.length === 0 || memberTokens.length === 0) return false;
+  if (candTokens.length !== memberTokens.length) return false;
+  for (let i = 0; i < candTokens.length; i += 1) {
+    if (candTokens[i] !== memberTokens[i]) return false;
+  }
+  return true;
+}
+
+function isSameEntityPlusFieldLabelLine(candidateHeading: string, memberName: string): boolean {
+  const candFold = normalizeInlineText(stripExpandedAnchorTags(candidateHeading));
+  const memberFold = normalizeInlineText(stripExpandedAnchorTags(memberName));
+  if (!candFold || !memberFold || !candFold.startsWith(memberFold)) return false;
+  const rest = candFold.slice(memberFold.length).trim();
+  if (!rest) return true;
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx > 0 && colonIdx <= 28) {
+    const label = rest.slice(0, colonIdx).trim();
+    if (classifyDirectoryLabel(label) || /^(?:contact|kontakt|ansprechpartner|referente|tel|phone|email|e-mail|address|web)$/iu.test(label)) {
+      return true;
+    }
   }
   return false;
 }
@@ -844,9 +1025,144 @@ function phoneDigitsForMatching(raw: string): { hasPlus: boolean; digits: string
 function phoneSecretariatKeys(digits: string): string[] {
   const keys = new Set<string>([digits]);
   if (digits.startsWith('00') && digits.length >= 9) keys.add(digits.slice(2));
+  if (digits.startsWith('0')) {
+    const noTrunk = digits.replace(/^0+/u, '');
+    if (noTrunk.length >= 8) keys.add(noTrunk);
+  }
   if (digits.length >= 9) keys.add(digits.slice(-9));
-  if (digits.length >= 8) keys.add(digits.slice(-8));
   return [...keys];
+}
+
+/**
+ * S-2: Reject phone hits whose raw source characters include non-ASCII, non-fullwidth
+ * NFKC-compatible digit glyphs (e.g. circled numbers `①②③④⑤⑥⑦`, superscripts `¹²³`).
+ */
+function rawSliceHasDisallowedCompatDigits(rawSlice: string): boolean {
+  for (let i = 0; i < rawSlice.length; i += 1) {
+    const code = rawSlice.charCodeAt(i);
+    if (code <= 0x7f) continue; // ASCII
+    if (code >= 0xff10 && code <= 0xff19) continue; // fullwidth digits ０-９
+    if (
+      code === 0xff0b || // ＋
+      code === 0xff0d || // －
+      code === 0xff08 || // （
+      code === 0xff09 || // ）
+      code === 0xff0e || // ．
+      code === 0xff0f || // ／
+      isHorizontalBlank(code) ||
+      isDashLike(code) ||
+      isZeroWidthOrSoftHyphen(code)
+    ) {
+      continue;
+    }
+    const ch = rawSlice[i]!;
+    if (/[0-9]/u.test(ch.normalize('NFKC'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * M-3: Precompute pipe-delimited table header columns for each table data line in O(N).
+ */
+function buildLineTableHeaders(map: NormalizedTextWithOffsets): Map<number, readonly string[]> {
+  const out = new Map<number, readonly string[]>();
+  let activeHeader: readonly string[] | undefined;
+
+  for (let lIdx = 0; lIdx < map.lineStarts.length; lIdx += 1) {
+    const lStart = map.lineStarts[lIdx]!;
+    const lEnd = map.lineEnds[lIdx]!;
+    const line = map.fold.slice(lStart, lEnd);
+    if (!line.includes('|')) {
+      activeHeader = undefined;
+      continue;
+    }
+    const cols = line.split('|').map((c) => c.trim());
+    if (cols.length < 2) {
+      activeHeader = undefined;
+      continue;
+    }
+    const hasDataNoise = cols.some(
+      (c) =>
+        c.includes('@') ||
+        c.includes('http://') ||
+        c.includes('https://') ||
+        /\d{7,}/u.test(c),
+    );
+    let labelCols = 0;
+    if (!hasDataNoise) {
+      for (const col of cols) {
+        if (!col || col.length > 48) continue;
+        if (
+          classifyDirectoryLabel(col, { tableHeader: true }) ||
+          classifyClosestLabelInWindow(col) !== 'none'
+        ) {
+          labelCols += 1;
+        }
+      }
+    }
+    if (!hasDataNoise && labelCols >= 2) {
+      activeHeader = cols;
+      continue;
+    }
+    if (activeHeader) {
+      out.set(lIdx, activeHeader);
+    }
+  }
+
+  return out;
+}
+
+function classifyTableColumnHeader(headerCell: string): 'phone' | 'fax' | 'tax' | 'none' {
+  const trimmed = headerCell.trim();
+  if (!trimmed) return 'none';
+  const fromWindow = classifyClosestLabelInWindow(trimmed);
+  if (fromWindow !== 'none') return fromWindow;
+  const dirLabel = classifyDirectoryLabel(trimmed, { tableHeader: true });
+  if (dirLabel === 'fax') return 'fax';
+  if (dirLabel === 'phone') return 'phone';
+  return 'none';
+}
+
+function countFollowingPhoneRunDigits(fold: string, start: number, limit: number): number {
+  let digits = 0;
+  let pos = start;
+  const maxPos = Math.min(limit, start + 24);
+  while (pos < maxPos) {
+    const c = fold.charCodeAt(pos);
+    if (isAsciiDigit(c)) {
+      digits += 1;
+      pos += 1;
+      continue;
+    }
+    if (isPhoneSepChar(c)) {
+      pos += 1;
+      continue;
+    }
+    break;
+  }
+  return digits;
+}
+
+function countPrecedingPhoneRunDigits(fold: string, endInclusive: number, floor: number): number {
+  let digits = 0;
+  let pos = endInclusive;
+  const minPos = Math.max(floor, endInclusive - 24);
+  while (pos >= minPos) {
+    const c = fold.charCodeAt(pos);
+    if (isAsciiDigit(c)) {
+      digits += 1;
+      pos -= 1;
+      continue;
+    }
+    if (isPhoneSepChar(c)) {
+      pos -= 1;
+      continue;
+    }
+    break;
+  }
+  return digits;
 }
 
 function detectDialCodeCountry(normalizedPhone: string): string | undefined {
@@ -905,13 +1221,15 @@ interface PhoneSpanHit {
 /**
  * Linear scan inside `fold[spanStart..spanEnd)` for every contiguous phone span (<= 36 chars)
  * whose leading `+` and digit sequence matches the candidate phone (with safe handling for
- * European trunk `(0)` after `+CC`), returning label context for each hit.
+ * European trunk `(0)` after `+CC`), enforcing full number boundaries (M-4), raw compat-digit
+ * rejection (S-2), and table-column / inline fax & tax rejection (M-3).
  */
 function findPhoneSpansInRange(
   map: NormalizedTextWithOffsets,
   spanStart: number,
   spanEnd: number,
   target: { readonly hasPlus: boolean; readonly digits: string },
+  lineTableHeaders?: ReadonlyMap<number, readonly string[]>,
 ): PhoneSpanHit[] {
   const fold = map.fold;
   const hits: PhoneSpanHit[] = [];
@@ -965,23 +1283,100 @@ function findPhoneSpansInRange(
     }
 
     if (dIdx !== targetLen || lastDigitEnd < 0) continue;
-    // Reject if immediately followed by another digit (prevents prefix match of a longer number)
-    if (lastDigitEnd < spanEnd && isAsciiDigit(fold.charCodeAt(lastDigitEnd))) continue;
-    // If candidate did NOT have '+', reject if preceded by a digit or a `+<CC> ` international prefix
+
+    // S-2: Verify raw characters for this hit do not come from circled/superscript NFKC digits
+    const rawHitStart = map.foldToRawStart[i] ?? 0;
+    const rawHitEnd = map.foldToRawEnd[lastDigitEnd - 1] ?? rawHitStart;
+    if (rawSliceHasDisallowedCompatDigits(map.raw.slice(rawHitStart, rawHitEnd))) {
+      continue;
+    }
+
     const lineIdx = lineIndexAt(map, i);
     const curLineStart = map.lineStarts[lineIdx]!;
     const curLineEnd = map.lineEnds[lineIdx]!;
-    if (!target.hasPlus && i > curLineStart) {
-      if (isAsciiDigit(fold.charCodeAt(i - 1))) continue;
-      const prePrefix = fold.slice(Math.max(curLineStart, i - 6), i);
-      if (/\+\d{1,3}[\s().\-/]+$/u.test(prePrefix)) continue;
+
+    // M-4 (Right boundary): reject if immediately followed by a digit OR separated only by
+    // phone separators from continuing digits of the same phone number.
+    if (lastDigitEnd < curLineEnd && isAsciiDigit(fold.charCodeAt(lastDigitEnd))) continue;
+    {
+      let r = lastDigitEnd;
+      let sepCount = 0;
+      let sawSlashSep = false;
+      while (r < curLineEnd && sepCount < 3 && isPhoneSepChar(fold.charCodeAt(r))) {
+        if (fold.charCodeAt(r) === 0x2f /* '/' */) sawSlashSep = true;
+        r += 1;
+        sepCount += 1;
+      }
+      if (r < curLineEnd && isAsciiDigit(fold.charCodeAt(r))) {
+        const trailingDigits = countFollowingPhoneRunDigits(fold, r, curLineEnd);
+        const sepSlice = fold.slice(lastDigitEnd, r);
+        const isDistinctSecondPhone =
+          (sawSlashSep && sepSlice.includes(' ') && trailingDigits >= 7) ||
+          (sepSlice === ' ' && targetLen >= 9 && trailingDigits >= 9 && targetLen + trailingDigits > 15);
+        if (!isDistinctSecondPhone) continue;
+      }
     }
 
-    // Inspect left label window (same line, or previous line if number starts right after line break)
-    const windowStart = Math.max(curLineStart, i - PHONE_LABEL_WINDOW_CHARS);
+    // M-4 (Left boundary): reject if preceded by a digit or by phone separators + digits/`+`
+    // belonging to the start of a longer phone number (e.g. `30 8812 3456` inside `+49 30 8812 3456`).
+    if (i > curLineStart) {
+      if (isAsciiDigit(fold.charCodeAt(i - 1))) continue;
+      if (!target.hasPlus) {
+        let l = i - 1;
+        let sepCount = 0;
+        let sawSlashSep = false;
+        while (l >= curLineStart && sepCount < 3 && isPhoneSepChar(fold.charCodeAt(l))) {
+          if (fold.charCodeAt(l) === 0x2f /* '/' */) sawSlashSep = true;
+          l -= 1;
+          sepCount += 1;
+        }
+        if (l >= curLineStart) {
+          const leftCode = fold.charCodeAt(l);
+          if (leftCode === 0x2b /* '+' */) continue;
+          if (isAsciiDigit(leftCode)) {
+            const sepSlice = fold.slice(l + 1, i);
+            const preDigits = countPrecedingPhoneRunDigits(fold, l, curLineStart);
+            const preChunk = fold.slice(Math.max(curLineStart, l - 5), l + 1);
+            const precededByIntlPrefix = /\+\d{1,3}$/u.test(preChunk);
+            const isDistinctFirstPhone =
+              !precededByIntlPrefix &&
+              ((sawSlashSep && sepSlice.includes(' ') && preDigits >= 7) ||
+                (sepSlice === ' ' && targetLen >= 9 && preDigits >= 9 && targetLen + preDigits > 15));
+            if (!isDistinctFirstPhone) continue;
+          }
+        }
+      }
+    }
+
+    // Determine pipe-delimited cell bounds when on a table row so labels do not bleed across columns
+    const headerCols = lineTableHeaders?.get(lineIdx);
+    let cellStart = curLineStart;
+    let cellEnd = curLineEnd;
+    let tableColLabel: 'phone' | 'fax' | 'tax' | 'none' = 'none';
+    if (headerCols) {
+      const lineBefore = fold.slice(curLineStart, i);
+      const lastPipeBefore = lineBefore.lastIndexOf('|');
+      if (lastPipeBefore >= 0) {
+        cellStart = curLineStart + lastPipeBefore + 1;
+      }
+      const nextPipeAfter = fold.indexOf('|', lastDigitEnd);
+      if (nextPipeAfter >= 0 && nextPipeAfter < curLineEnd) {
+        cellEnd = nextPipeAfter;
+      }
+      let colIdx = 0;
+      for (let k = curLineStart; k < i; k += 1) {
+        if (fold[k] === '|') colIdx += 1;
+      }
+      if (colIdx < headerCols.length) {
+        tableColLabel = classifyTableColumnHeader(headerCols[colIdx]!);
+      }
+    }
+
+    // Inspect left label window (clamped to current table cell when in a table row)
+    const windowStart = Math.max(cellStart, i - PHONE_LABEL_WINDOW_CHARS);
     let leftWindow = fold.slice(windowStart, i);
 
-    if (leftWindow.replace(/[^a-z0-9\p{L}]+/gu, '').length === 0 && lineIdx > 0) {
+    if (!headerCols && leftWindow.replace(/[^a-z0-9\p{L}]+/gu, '').length === 0 && lineIdx > 0) {
       const prevLineStart = map.lineStarts[lineIdx - 1]!;
       const prevLineEnd = map.lineEnds[lineIdx - 1]!;
       if (prevLineStart >= spanStart) {
@@ -991,8 +1386,11 @@ function findPhoneSpansInRange(
     }
 
     let labelKind = classifyClosestLabelInWindow(leftWindow);
+    if (labelKind === 'none' && tableColLabel !== 'none') {
+      labelKind = tableColLabel;
+    }
     if (labelKind !== 'fax') {
-      const rightTail = fold.slice(lastDigitEnd, Math.min(curLineEnd, lastDigitEnd + 16));
+      const rightTail = fold.slice(lastDigitEnd, Math.min(cellEnd, lastDigitEnd + 16));
       if (PHONE_TAIL_FAX_RE.test(rightTail)) {
         labelKind = 'fax';
       }
@@ -1105,6 +1503,115 @@ function isSecretariatPhone(digits: string, secretariatPhoneDigits: ReadonlySet<
   return phoneSecretariatKeys(digits).some((k) => secretariatPhoneDigits.has(k));
 }
 
+/**
+ * M-2: Scan `text` for complete hostname tokens (`[a-z0-9.-]`) matching `hostWithoutWww`
+ * or `www.<hostWithoutWww>`, strictly distinguishing independent website tokens from
+ * `@host` or subdomain `@mail.host` email-only occurrences.
+ */
+function scanHostTokenOccurrences(
+  text: string,
+  hostWithoutWww: string,
+  nonRootPath: string,
+): {
+  readonly sawIndependentHost: boolean;
+  readonly sawEmailOnly: boolean;
+  readonly matchedPath: boolean;
+} {
+  let sawIndependentHost = false;
+  let sawEmailOnly = false;
+  let matchedPath = false;
+  let pos = 0;
+
+  while (pos <= text.length - hostWithoutWww.length) {
+    const idx = text.indexOf(hostWithoutWww, pos);
+    if (idx < 0) break;
+
+    let tokStart = idx;
+    while (tokStart > 0 && DOMAIN_CHAR_RE.test(text[tokStart - 1]!)) tokStart -= 1;
+    let tokEnd = idx + hostWithoutWww.length;
+    while (tokEnd < text.length && DOMAIN_CHAR_RE.test(text[tokEnd]!)) tokEnd += 1;
+    // Allow sentence-ending period immediately after hostname (`Visit example.de.`)
+    let cleanTokEnd = tokEnd;
+    while (cleanTokEnd > idx + hostWithoutWww.length && text[cleanTokEnd - 1] === '.') {
+      cleanTokEnd -= 1;
+    }
+
+    const fullToken = text.slice(tokStart, cleanTokEnd);
+    const charBeforeToken = tokStart > 0 ? text[tokStart - 1]! : '';
+
+    const precededByEmail =
+      charBeforeToken === '@' ||
+      (() => {
+        const leftCtx = text.slice(Math.max(0, tokStart - 64), tokStart);
+        const mailtoIdx = leftCtx.lastIndexOf('mailto:');
+        if (mailtoIdx < 0) return false;
+        const between = leftCtx.slice(mailtoIdx);
+        return !/[\s<>|;,]/u.test(between);
+      })();
+
+    const isExactHostOrWww =
+      fullToken === hostWithoutWww || fullToken === `www.${hostWithoutWww}`;
+    const isSubdomainOfHost = fullToken.endsWith(`.${hostWithoutWww}`);
+
+    if (precededByEmail && (isExactHostOrWww || isSubdomainOfHost)) {
+      sawEmailOnly = true;
+    } else if (isExactHostOrWww) {
+      sawIndependentHost = true;
+      if (!nonRootPath) {
+        matchedPath = true;
+      } else {
+        const afterHost = text.slice(
+          cleanTokEnd,
+          Math.min(text.length, cleanTokEnd + nonRootPath.length + 16),
+        );
+        if (afterHost.startsWith(nonRootPath)) {
+          let afterEnd = nonRootPath.length;
+          if (afterHost[afterEnd] === '/') afterEnd += 1;
+          const nextCh = afterHost[afterEnd] ?? '';
+          if (!nextCh || !URL_CONT_CHAR_RE.test(nextCh)) {
+            matchedPath = true;
+          }
+        }
+      }
+    }
+
+    pos = Math.max(idx + 1, tokEnd);
+  }
+
+  return { sawIndependentHost, sawEmailOnly, matchedPath };
+}
+
+function findUrlOrPathInSpan(
+  haystack: string,
+  spanStart: number,
+  spanEnd: number,
+  needle: string,
+): TextMatch | null {
+  if (!needle || spanStart >= spanEnd || needle.length > spanEnd - spanStart) return null;
+  const trimmedNeedle = needle.length > 1 && needle.endsWith('/') ? needle.slice(0, -1) : needle;
+  let pos = spanStart;
+  while (pos <= spanEnd - trimmedNeedle.length) {
+    const found = haystack.indexOf(trimmedNeedle, pos);
+    if (found < 0 || found + trimmedNeedle.length > spanEnd) return null;
+    const leftChar = found > 0 ? haystack[found - 1]! : '';
+    const leftOk = !leftChar || !URL_LEFT_CHAR_RE.test(leftChar);
+    let end = found + trimmedNeedle.length;
+    if (end < spanEnd && haystack[end] === '/') {
+      end += 1;
+    }
+    const nextChar = end < haystack.length ? haystack[end]! : '';
+    const nextNextChar = end + 1 < haystack.length ? haystack[end + 1]! : '';
+    const trailingSentenceDot =
+      nextChar === '.' && (!nextNextChar || !URL_CONT_CHAR_RE.test(nextNextChar));
+    const rightOk = !nextChar || trailingSentenceDot || !URL_CONT_CHAR_RE.test(nextChar);
+    if (leftOk && rightOk) {
+      return { start: found, end };
+    }
+    pos = found + 1;
+  }
+  return null;
+}
+
 function verifyWebsiteUrlInSpan(
   map: NormalizedTextWithOffsets,
   spanStart: number,
@@ -1145,82 +1652,22 @@ function verifyWebsiteUrlInSpan(
 
   const hostWithoutWww = parsed.hostname.toLowerCase().replace(/^www\./u, '');
   const spanSlice = map.flatFold.slice(spanStart, spanEnd);
-
-  // Locate every occurrence of `hostWithoutWww` inside the member's span and distinguish
-  // independent website mentions from email-only `@domain` occurrences.
-  let sawEmailOnly = false;
-  let sawIndependentHost = false;
-  let matchedPath = false;
   const nonRootPath =
     parsed.pathname && parsed.pathname !== '/'
       ? parsed.pathname.toLowerCase().replace(/\/+$/u, '')
       : '';
 
-  let pos = 0;
-  while (pos <= spanSlice.length - hostWithoutWww.length) {
-    const idx = spanSlice.indexOf(hostWithoutWww, pos);
-    if (idx < 0) break;
-    const end = idx + hostWithoutWww.length;
-    const prevChar = idx > 0 ? spanSlice[idx - 1]! : '';
-    const nextChar = end < spanSlice.length ? spanSlice[end]! : '';
+  const spanScan = scanHostTokenOccurrences(spanSlice, hostWithoutWww, nonRootPath);
+  const anchorScan = scanHostTokenOccurrences(anchorFold, hostWithoutWww, '');
 
-    // Check left/right host boundaries (allowing leading `www.` or `//` or space/delimiter)
-    const leftIsWww = idx >= 4 && spanSlice.slice(idx - 4, idx) === 'www.';
-    const charBeforeHostOrWww = leftIsWww
-      ? idx >= 5
-        ? spanSlice[idx - 5]!
-        : ''
-      : prevChar;
-
-    const rightOk = !nextChar || !DOMAIN_CHAR_RE.test(nextChar);
-    const leftBoundaryOk =
-      !charBeforeHostOrWww ||
-      charBeforeHostOrWww === '@' ||
-      !/[a-z0-9-]/u.test(charBeforeHostOrWww);
-
-    if (rightOk && leftBoundaryOk) {
-      if (charBeforeHostOrWww === '@') {
-        sawEmailOnly = true;
-      } else {
-        // Also ensure not immediately after `mailto:...@`
-        sawIndependentHost = true;
-        if (!nonRootPath) {
-          matchedPath = true;
-        } else {
-          const afterHost = spanSlice.slice(end, Math.min(spanSlice.length, end + nonRootPath.length + 16));
-          if (afterHost.startsWith(nonRootPath)) {
-            matchedPath = true;
-          }
-        }
-      }
-    }
-    pos = idx + 1;
-  }
-
-  // Also require the anchor itself to contain the independent host (not just `@host`)
-  const anchorHostIdx = anchorFold.indexOf(hostWithoutWww);
-  const anchorHasIndependentHost = (() => {
-    let p = anchorHostIdx;
-    while (p >= 0) {
-      const leftWww = p >= 4 && anchorFold.slice(p - 4, p) === 'www.';
-      const chBefore = leftWww ? (p >= 5 ? anchorFold[p - 5]! : '') : p > 0 ? anchorFold[p - 1]! : '';
-      const chAfter = p + hostWithoutWww.length < anchorFold.length ? anchorFold[p + hostWithoutWww.length]! : '';
-      if (chBefore !== '@' && (!chBefore || !/[a-z0-9-]/u.test(chBefore)) && (!chAfter || !DOMAIN_CHAR_RE.test(chAfter))) {
-        return true;
-      }
-      p = anchorFold.indexOf(hostWithoutWww, p + 1);
-    }
-    return false;
-  })();
-
-  if (!sawIndependentHost || !anchorHasIndependentHost) {
-    if (sawEmailOnly || anchorFold.includes(`@${hostWithoutWww}`)) {
+  if (!spanScan.sawIndependentHost || !anchorScan.sawIndependentHost) {
+    if (spanScan.sawEmailOnly || anchorScan.sawEmailOnly) {
       return { dropReason: 'website.from_email_only' };
     }
     return { dropReason: 'website.out_of_span' };
   }
 
-  if (nonRootPath && !matchedPath) {
+  if (nonRootPath && !spanScan.matchedPath) {
     return { dropReason: 'website.path_not_verbatim' };
   }
 
@@ -1250,12 +1697,15 @@ function verifyDetailUrlInSpan(
   const urlFold = normalizeInlineText(validated);
   const pathFold = parsed ? normalizeInlineText(`${parsed.pathname}${parsed.search}`) : '';
 
+  // M-5: Strict right URL boundary in both member span and anchor (no truncated prefix matches)
   const inSpan =
-    Boolean(findInSpan(map.flatFold, spanStart, spanEnd, urlFold, false)) ||
-    (pathFold.length >= 2 && Boolean(findInSpan(map.flatFold, spanStart, spanEnd, pathFold, false)));
+    Boolean(findUrlOrPathInSpan(map.flatFold, spanStart, spanEnd, urlFold)) ||
+    (pathFold.length >= 2 &&
+      Boolean(findUrlOrPathInSpan(map.flatFold, spanStart, spanEnd, pathFold)));
   const inAnchor =
-    anchorFold.includes(urlFold) ||
-    (pathFold.length >= 2 && anchorFold.includes(pathFold));
+    Boolean(findUrlOrPathInSpan(anchorFold, 0, anchorFold.length, urlFold)) ||
+    (pathFold.length >= 2 &&
+      Boolean(findUrlOrPathInSpan(anchorFold, 0, anchorFold.length, pathFold)));
 
   if (!inSpan || !inAnchor) {
     return { dropReason: 'detail_url.out_of_span' };
@@ -1271,7 +1721,7 @@ function verifyEmailInSpan(
   rawAnchor: string | undefined,
   secretariatDomains: ReadonlySet<string>,
   secretariatEmails: ReadonlySet<string>,
-): { email?: string; dropReason?: string } {
+): { email?: string; match?: TextMatch; dropReason?: string } {
   const anchorFold = normalizeInlineText(rawAnchor ?? '');
   if (!anchorFold) return { dropReason: 'email.missing_anchor' };
   if (!findInSpan(map.flatFold, spanStart, spanEnd, anchorFold, false)) {
@@ -1299,13 +1749,14 @@ function verifyEmailInSpan(
   }
 
   // Require exact email verbatim in both member span and anchor with strict boundaries
-  if (!findEmailInSpan(map.flatFold, spanStart, spanEnd, normalized)) {
+  const match = findEmailInSpan(map.flatFold, spanStart, spanEnd, normalized);
+  if (!match) {
     return { dropReason: 'email.out_of_span' };
   }
   if (!findEmailInSpan(anchorFold, 0, anchorFold.length, normalized)) {
     return { dropReason: 'email.anchor_out_of_span' };
   }
-  return { email: normalized };
+  return { email: normalized, match };
 }
 
 function verifyPhoneInSpan(
@@ -1315,7 +1766,14 @@ function verifyPhoneInSpan(
   rawPhone: string,
   rawAnchor: string | undefined,
   secretariatPhoneDigits: ReadonlySet<string>,
-): { phone?: string; digits?: string; countryHint?: string; dropReason?: string } {
+  lineTableHeaders?: ReadonlyMap<number, readonly string[]>,
+): {
+  phone?: string;
+  digits?: string;
+  countryHint?: string;
+  cleanHits?: readonly PhoneSpanHit[];
+  dropReason?: string;
+} {
   const anchorFold = normalizeInlineText(rawAnchor ?? '');
   if (!anchorFold) return { dropReason: 'phone.missing_anchor' };
   if (!findInSpan(map.flatFold, spanStart, spanEnd, anchorFold, false)) {
@@ -1340,13 +1798,13 @@ function verifyPhoneInSpan(
     return { dropReason: 'phone.tax_or_id_label' };
   }
 
-  // Locate contiguous number span in member range and inspect 40-char preceding label window
-  const hits = findPhoneSpansInRange(map, spanStart, spanEnd, target);
+  // Locate contiguous number span in member range and inspect table column + 40-char label window
+  const hits = findPhoneSpansInRange(map, spanStart, spanEnd, target, lineTableHeaders);
   if (hits.length === 0) {
     return { dropReason: 'phone.out_of_span' };
   }
-  const cleanHit = hits.find((h) => h.labelKind !== 'fax' && h.labelKind !== 'tax');
-  if (!cleanHit) {
+  const cleanHits = hits.filter((h) => h.labelKind !== 'fax' && h.labelKind !== 'tax');
+  if (cleanHits.length === 0) {
     const anyFax = hits.some((h) => h.labelKind === 'fax');
     return { dropReason: anyFax ? 'phone.fax_label' : 'phone.tax_or_id_label' };
   }
@@ -1362,7 +1820,176 @@ function verifyPhoneInSpan(
     phone: cleanedPhone,
     digits: target.digits,
     countryHint: detectDialCodeCountry(cleanedPhone),
+    cleanHits,
   };
+}
+
+// ---------- M-6: v5 Email-to-Person Attribution & Multi-Contact Sub-Span Isolation ----------
+
+const V5_SPECIAL_CHAR_MAP: Readonly<Record<string, string>> = Object.freeze({
+  ı: 'i', İ: 'i', ß: 'ss', ẞ: 'ss', ø: 'o', Ø: 'o', æ: 'ae', Æ: 'ae',
+  å: 'a', Å: 'a', ł: 'l', Ł: 'l', ğ: 'g', Ğ: 'g', ş: 's', Ş: 's', ç: 'c', Ç: 'c',
+});
+
+const V5_HONORIFIC_TOKENS = new Set([
+  'mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'jr', 'sr', 'ii', 'iii', 'iv',
+  'phd', 'mba', 'dipl', 'ing', 'herr', 'frau', 'mme', 'mlle',
+]);
+
+function v5FoldAscii(text: string): string {
+  let mapped = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    mapped += V5_SPECIAL_CHAR_MAP[ch] ?? ch;
+  }
+  const lowered = mapped.toLowerCase();
+  let remapped = '';
+  for (let i = 0; i < lowered.length; i += 1) {
+    const ch = lowered[i]!;
+    remapped += V5_SPECIAL_CHAR_MAP[ch] ?? ch;
+  }
+  return remapped.normalize('NFD').replace(/\p{Mn}/gu, '');
+}
+
+function v5NormalizeEmailLocalPart(email: string): string | null {
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 0) return null;
+  const folded = v5FoldAscii(email.slice(0, atIdx));
+  const stripped = folded.replace(/[._-]/gu, '');
+  if (!stripped || !/^[a-z]+$/u.test(stripped)) return null;
+  return stripped;
+}
+
+function v5CompanyWordSet(companyName: string): Set<string> {
+  const words = new Set<string>();
+  const folded = v5FoldAscii(companyName.replace(/–/gu, '-').replace(/’/gu, "'"));
+  for (const w of folded.split(/[^a-z0-9]+/u)) {
+    if (w) words.add(w);
+  }
+  return words;
+}
+
+function v5ParsePersonTokens(fullName: string): Array<readonly [string, string]> {
+  const cleaned = fullName
+    .replace(/\([^()]{0,60}\)/gu, ' ')
+    .replace(/–/gu, '-')
+    .replace(/’/gu, "'");
+  const tokens: Array<readonly [string, string]> = [];
+  for (const rawPart of cleaned.trim().split(/[\s,]+/u)) {
+    const part = rawPart.replace(/^[.'"]+|[.'"]+$/gu, '');
+    if (!part) continue;
+    const subParts = part
+      .split('-')
+      .map((x) => v5FoldAscii(x.replace(/^\.+|\.+$/gu, '')))
+      .filter(Boolean);
+    if (subParts.length > 0 && subParts.every((x) => V5_HONORIFIC_TOKENS.has(x))) {
+      continue;
+    }
+    const folded = v5FoldAscii(part).replace(/[^a-z]/gu, '');
+    if (!folded) continue;
+    tokens.push([part, folded]);
+  }
+  return tokens;
+}
+
+/**
+ * Exact 6-form v5 email-to-person attribution check (matching `devset-v5` policy):
+ * forms 1..6 (`G0+S`, `S+G0`, `G0+M+S`, `G+S`, `S+G`, `G+S0`), requiring `S.length >= 3`
+ * not in company words, `G.length >= 3` not in company words for full-G forms, and no digits.
+ */
+function matchV5EmailToPerson(
+  email: string,
+  fullName: string,
+  companyWords: ReadonlySet<string>,
+): number | null {
+  const lpNorm = v5NormalizeEmailLocalPart(email);
+  if (!lpNorm) return null;
+  const tokens = v5ParsePersonTokens(fullName);
+  if (tokens.length < 2) return null;
+
+  const g = tokens[0]![1];
+  const candidates: Array<readonly [number, string]> = [];
+
+  for (let splitIdx = 1; splitIdx < tokens.length; splitIdx += 1) {
+    const midTokens = tokens.slice(1, splitIdx);
+    const surTokens = tokens.slice(splitIdx);
+
+    const surnames: string[] = [surTokens.map((t) => t[1]).join('')];
+    if (surTokens.length > 1) {
+      surnames.push(surTokens[0]![1]);
+      surnames.push(surTokens[surTokens.length - 1]![1]);
+    } else if (surTokens[0]![0].includes('-')) {
+      const hyParts = surTokens[0]![0]
+        .split('-')
+        .map((p) => v5FoldAscii(p).replace(/[^a-z]/gu, ''))
+        .filter(Boolean);
+      if (hyParts.length >= 2) {
+        surnames.push(hyParts[0]!);
+        surnames.push(hyParts[hyParts.length - 1]!);
+      }
+    }
+
+    const mInits = midTokens.map((t) => t[1][0]!).join('');
+
+    for (const sur of surnames) {
+      if (sur.length < 3 || companyWords.has(sur)) continue;
+      candidates.push([1, `${g[0]}${sur}`]);
+      candidates.push([2, `${sur}${g[0]}`]);
+      if (mInits) candidates.push([3, `${g[0]}${mInits}${sur}`]);
+      if (g.length >= 3 && !companyWords.has(g)) {
+        candidates.push([4, `${g}${sur}`]);
+        candidates.push([5, `${sur}${g}`]);
+        candidates.push([6, `${g}${sur[0]}`]);
+      }
+    }
+  }
+
+  for (let formNo = 1; formNo <= 6; formNo += 1) {
+    for (const [candForm, pattern] of candidates) {
+      if (candForm === formNo && lpNorm === pattern) return formNo;
+    }
+  }
+  return null;
+}
+
+const PERSON_LINE_ROLE_OR_HONORIFIC_RE =
+  /(?:^|[\s,;|(/])(?:gesch[äa]ftsf[üu]hrer(?:in)?|gesch[äa]ftsleitung|vertrieb|einkauf|direktor(?:in)?|vorstand|prokurist(?:in)?|inhaber(?:in)?|director|manager|managing|president|pr[ée]sident|secr[ée]taire|ceo|cfo|cto|coo|vp|owner|partner|sales|marketing|export|ansprechpartner|referente|interlocuteur|herr|frau|mr\.?|mrs\.?|ms\.?|dr\.?|prof\.?|mme\.?)(?=$|[\s,;|)/:.])/iu;
+
+const PERSON_LINE_CONTACT_PREFIX_RE =
+  /^(?:contact(?:\s+person)?|ansprechpartner(?:in)?|kontaktperson|referente|contacto|interlocuteur|representante)\s*[:：]\s*/iu;
+
+const NON_NAME_COLON_PREFIX_RE = /^([^|<>;:]{2,40}):\s+/u;
+
+function detectCorroboratedPersonOnLine(
+  lineNorm: string,
+  companyName: string,
+  otherContactHasInlineChannel: boolean,
+): string | undefined {
+  const trimmed = lineNorm.trim();
+  if (trimmed.length < 4 || trimmed.length > 260) return undefined;
+  const hasContactPrefix = PERSON_LINE_CONTACT_PREFIX_RE.test(trimmed);
+  const withoutPrefix = hasContactPrefix
+    ? trimmed.replace(PERSON_LINE_CONTACT_PREFIX_RE, '').trim()
+    : trimmed;
+
+  // Take leading segment before `,`, ` - `, ` | `, `(`, `;`
+  const segMatch = /^([^,|;(\n]{3,80}?)(?:\s+-\s+|[,|;(]|$)/u.exec(withoutPrefix);
+  const seg = (segMatch?.[1] ?? withoutPrefix).trim();
+  if (!seg || seg.length < 4 || seg.length > 80) return undefined;
+  if (/\d/u.test(seg) || seg.includes('@') || seg.includes(':')) return undefined;
+  if (normalizeCountryValue(seg)) return undefined;
+
+  const valid = isValidVerifiedPersonName(seg, companyName);
+  if (!valid) return undefined;
+
+  const hasCorroboration =
+    hasContactPrefix ||
+    otherContactHasInlineChannel ||
+    trimmed.includes('@') ||
+    /\+?\d[\d ()\-./]{6,20}\d/u.test(trimmed) ||
+    PERSON_LINE_ROLE_OR_HONORIFIC_RE.test(trimmed);
+
+  return hasCorroboration ? valid : undefined;
 }
 
 function verifyAddressInSpan(
@@ -1505,22 +2132,81 @@ export function verifyDirectoryModelMembers(
     options.secretariat?.addressFingerprints ?? [],
   );
 
+  // Precompute pipe-delimited table header columns (M-3)
+  const lineTableHeaders = buildLineTableHeaders(map);
+
+  // Build sorted DOM repeating-card container bounds (B-2) from `cardSpans` and/or `headingSentinels`
+  interface FoldCardBound {
+    readonly cardId: number;
+    foldStart: number;
+    foldEnd: number;
+  }
+  const cardBoundsById = new Map<number, FoldCardBound>();
+  const registerRawCardBound = (cardId: number, rawStart: number, rawEnd: number) => {
+    const clampedStart = Math.max(0, Math.min(rawStart, map.raw.length));
+    const clampedEnd = Math.max(clampedStart, Math.min(rawEnd, map.raw.length));
+    const fStart = map.rawToFold[clampedStart] ?? 0;
+    const fEnd = map.rawToFold[clampedEnd] ?? map.fold.length;
+    if (fEnd <= fStart) return;
+    const existing = cardBoundsById.get(cardId);
+    if (!existing) {
+      cardBoundsById.set(cardId, { cardId, foldStart: fStart, foldEnd: fEnd });
+    } else {
+      existing.foldStart = Math.min(existing.foldStart, fStart);
+      existing.foldEnd = Math.max(existing.foldEnd, fEnd);
+    }
+  };
+  for (const cs of options.cardSpans ?? []) {
+    registerRawCardBound(cs.cardId, cs.startOffset, cs.endOffset);
+  }
+  for (const sentinel of options.headingSentinels ?? []) {
+    if (
+      sentinel.cardId !== undefined &&
+      sentinel.cardStart !== undefined &&
+      sentinel.cardEnd !== undefined
+    ) {
+      registerRawCardBound(sentinel.cardId, sentinel.cardStart, sentinel.cardEnd);
+    }
+  }
+  const cardBounds = [...cardBoundsById.values()].sort((a, b) => a.foldStart - b.foldStart);
+
+  const findCardContaining = (foldPos: number): FoldCardBound | undefined => {
+    let lo = 0;
+    let hi = cardBounds.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const card = cardBounds[mid]!;
+      if (foldPos < card.foldStart) {
+        hi = mid - 1;
+      } else if (foldPos >= card.foldEnd) {
+        lo = mid + 1;
+      } else {
+        return card;
+      }
+    }
+    return undefined;
+  };
+
   // Map DOM heading sentinels + text-derived legal-suffix lines to 0-based line indices in `map`
   interface HeadingLineInfo {
     readonly text: string;
-    readonly source: 'heading_tag' | 'name_class' | 'table_first_cell' | 'legal_suffix_line';
+    readonly source: DirectoryHeadingSentinelSource;
     readonly headingLevel?: number;
+    readonly cardId?: number;
   }
   const headingLineMeta = new Map<number, HeadingLineInfo>();
   for (const sentinel of options.headingSentinels ?? []) {
     if (sentinel.lineStart < 0 || sentinel.lineStart > map.raw.length) continue;
     const foldPos = map.rawToFold[sentinel.lineStart]!;
     const lIdx = lineIndexAt(map, Math.min(foldPos, Math.max(0, map.fold.length - 1)));
-    if (!headingLineMeta.has(lIdx)) {
+    const existing = headingLineMeta.get(lIdx);
+    // Prefer richer heading source over plain `card_start`
+    if (!existing || (existing.source === 'card_start' && sentinel.source !== 'card_start')) {
       headingLineMeta.set(lIdx, {
         text: sentinel.text,
         source: sentinel.source,
         headingLevel: sentinel.headingLevel,
+        cardId: sentinel.cardId,
       });
     }
   }
@@ -1538,15 +2224,34 @@ export function verifyDirectoryModelMembers(
     );
     const candidateLine = lineNorm || map.raw.slice(rawLineStart, rawLineEnd);
     if (isStandaloneLegalSuffixLine(candidateLine)) {
+      const card = findCardContaining(map.lineStarts[lIdx]!);
       headingLineMeta.set(lIdx, {
         text: candidateLine,
         source: 'legal_suffix_line',
+        cardId: card?.cardId,
       });
     }
   }
   const headingLineSet = new Set<number>(headingLineMeta.keys());
 
-  // Pass 1: Monotonic name anchoring (`H_0 < H_1 < ... < H_{k-1}`)
+  const hasNonNameColonPrefix = (lIdx: number, matchStart: number): boolean => {
+    const lineStart = map.lineStarts[lIdx]!;
+    const before = map.fold.slice(lineStart, matchStart).trim();
+    if (!before) return false;
+    const colonMatch = NON_NAME_COLON_PREFIX_RE.exec(`${before} `);
+    if (!colonMatch) return false;
+    const label = colonMatch[1]!.trim();
+    const classified = classifyDirectoryLabel(label);
+    if (classified === 'company') return false;
+    if (/^(?:company|firma|name|member|mitglied|unternehmen|soci[ée]t[ée]|empresa|azienda|bedrijfsnaam)$/iu.test(label)) {
+      return false;
+    }
+    return true;
+  };
+
+  // Pass 1: Monotonic name anchoring (`H_0 < H_1 < ... < H_{k-1}`), preferring true title/card
+  // positions over inline mentions inside another member's card (B-2d / N1) and recording
+  // rejected candidates between adjacent anchored members so their spans cannot merge (B-2e / S5).
   interface AnchoredMember {
     readonly rawOrdinal: number;
     readonly candidate: RawDirectoryModelMember;
@@ -1554,10 +2259,23 @@ export function verifyDirectoryModelMembers(
     readonly nameStart: number;
     readonly nameEnd: number;
     readonly lineIdx: number;
+    readonly card?: FoldCardBound;
     multiCompanyLine: boolean;
   }
 
   const anchored: AnchoredMember[] = [];
+  const rejectedAfterAnchored = new Map<number, RawDirectoryModelMember[]>();
+  const recordRejectedBetween = (cand: RawDirectoryModelMember) => {
+    const prevIdx = anchored.length - 1;
+    if (prevIdx < 0) return;
+    let list = rejectedAfterAnchored.get(prevIdx);
+    if (!list) {
+      list = [];
+      rejectedAfterAnchored.set(prevIdx, list);
+    }
+    list.push(cand);
+  };
+
   let cursor = 0;
 
   for (let i = 0; i < rawMembers.length; i += 1) {
@@ -1573,6 +2291,7 @@ export function verifyDirectoryModelMembers(
       })
     ) {
       cardRejections.push({ ordinal: i + 1, clause: 'model.noise_entry' });
+      recordRejectedBetween(candidate);
       continue;
     }
 
@@ -1582,6 +2301,7 @@ export function verifyDirectoryModelMembers(
 
     if (!nameFold || !anchorFold) {
       cardRejections.push({ ordinal: i + 1, clause: 'model.name_not_verbatim' });
+      recordRejectedBetween(candidate);
       continue;
     }
 
@@ -1594,18 +2314,26 @@ export function verifyDirectoryModelMembers(
 
     if (!activeNameFold) {
       cardRejections.push({ ordinal: i + 1, clause: 'model.name_not_verbatim' });
+      recordRejectedBetween(candidate);
       continue;
     }
 
     const nameInAnchor = findInSpan(anchorFold, 0, anchorFold.length, activeNameFold, true)!;
+    const prevAnchored = anchored.length > 0 ? anchored[anchored.length - 1] : undefined;
 
-    // Locate `anchorFold` in `flatFold[cursor..]` ensuring word boundaries on `name` inside `flatFold`.
-    // If an earlier occurrence is a partial heading match (e.g. `<img alt="Logo of Acme GmbH">`
-    // immediately above the actual heading `Acme GmbH`), continue scanning forward for the full match.
-    let matchedName: TextMatch | null = null;
+    interface CandidateAnchorHit {
+      readonly match: TextMatch;
+      readonly lineIdx: number;
+      readonly card?: FoldCardBound;
+      readonly insidePrevCard: boolean;
+      readonly hasColonPrefix: boolean;
+      readonly isHeadingLine: boolean;
+    }
+
+    const candidateHits: CandidateAnchorHit[] = [];
     let sawPartialMatch = false;
     let searchPos = cursor;
-    while (searchPos <= map.flatFold.length - anchorFold.length) {
+    while (searchPos <= map.flatFold.length - anchorFold.length && candidateHits.length < 16) {
       const aMatch = findInSpan(map.flatFold, searchPos, map.flatFold.length, anchorFold, false);
       if (!aMatch) break;
       const nStart = aMatch.start + nameInAnchor.start;
@@ -1620,31 +2348,79 @@ export function verifyDirectoryModelMembers(
           searchPos = aMatch.start + 1;
           continue;
         }
-        matchedName = candidateMatch;
-        break;
+        const lIdx = lineIndexAt(map, nStart);
+        const card = findCardContaining(nStart);
+        const insidePrevCard = Boolean(
+          prevAnchored?.card &&
+            nStart < prevAnchored.card.foldEnd &&
+            lIdx !== prevAnchored.lineIdx,
+        );
+        const hasColonPrefix = hasNonNameColonPrefix(lIdx, nStart);
+        const headingInfoForLine = headingLineMeta.get(lIdx);
+        const isHeadingLine =
+          headingInfoForLine !== undefined && headingInfoForLine.source !== 'card_start';
+        candidateHits.push({
+          match: candidateMatch,
+          lineIdx: lIdx,
+          card,
+          insidePrevCard,
+          hasColonPrefix,
+          isHeadingLine,
+        });
+        // Fast path: if the very first match is already a clean title position, stop immediately
+        if (!insidePrevCard && !hasColonPrefix && (isHeadingLine || headingLineMeta.size === 0)) {
+          break;
+        }
       }
       searchPos = aMatch.start + 1;
     }
 
-    if (!matchedName) {
+    // Select best anchor hit without skipping past the next member's only match
+    let chosen: CandidateAnchorHit | undefined;
+    if (candidateHits.length > 0) {
+      const eligible = candidateHits.filter((h) => !h.insidePrevCard);
+      const strongTitle = eligible.find((h) => !h.hasColonPrefix && h.isHeadingLine);
+      const cleanNonTitle = eligible.find((h) => !h.hasColonPrefix);
+      const preferred = strongTitle ?? cleanNonTitle ?? eligible[0];
+
+      if (preferred && preferred !== candidateHits[0]) {
+        // Ensure jumping forward to `preferred` does not starve the next raw member
+        const nextRaw = i + 1 < rawMembers.length ? rawMembers[i + 1] : undefined;
+        const nextAnchorFold = nextRaw ? normalizeInlineText(nextRaw.name_anchor ?? '') : '';
+        const nextStillExistsAfter =
+          !nextAnchorFold ||
+          Boolean(findInSpan(map.flatFold, preferred.match.end, map.flatFold.length, nextAnchorFold, false));
+        chosen = nextStillExistsAfter ? preferred : eligible[0];
+      } else {
+        chosen = preferred;
+      }
+    }
+
+    if (!chosen) {
+      const allInsidePrevCard = candidateHits.length > 0 && candidateHits.every((h) => h.insidePrevCard);
       cardRejections.push({
         ordinal: i + 1,
-        clause: sawPartialMatch ? 'model.name_partial_match' : 'model.name_not_verbatim',
+        clause: allInsidePrevCard
+          ? 'model.name_inside_other_card'
+          : sawPartialMatch
+            ? 'model.name_partial_match'
+            : 'model.name_not_verbatim',
       });
+      recordRejectedBetween(candidate);
       continue;
     }
 
-    const lineIdx = lineIndexAt(map, matchedName.start);
     anchored.push({
       rawOrdinal: i + 1,
       candidate,
       cleanedName,
-      nameStart: matchedName.start,
-      nameEnd: matchedName.end,
-      lineIdx,
+      nameStart: chosen.match.start,
+      nameEnd: chosen.match.end,
+      lineIdx: chosen.lineIdx,
+      card: chosen.card,
       multiCompanyLine: false,
     });
-    cursor = matchedName.end;
+    cursor = chosen.match.end;
   }
 
   // Flag consecutive members sharing the exact same line (`model.multi_company_line`)
@@ -1655,8 +2431,9 @@ export function verifyDirectoryModelMembers(
     }
   }
 
-  // Pass 2: Compute disjoint member spans `[ownLine_i, E_i)` with heading & external-domain sentinels,
-  // then verify every field strictly inside its own member span.
+  // Pass 2: Compute disjoint member spans `[ownLine_i, E_i)` bounded primarily by DOM card
+  // container boundaries plus heading, external-domain, rejected-member, and pagination sentinels;
+  // then verify every field strictly inside its own member span (and contact sub-span for M-6).
   interface MutableVerifiedMember {
     ordinal: number;
     name: string;
@@ -1672,7 +2449,7 @@ export function verifyDirectoryModelMembers(
     foldSpanStart: number;
     foldSpanEnd: number;
     phoneCountryHint?: string;
-    truncatedBySentinel?: 'heading' | 'external_domain' | 'pagination';
+    truncatedBySentinel?: DirectoryMemberTruncationSentinel;
   }
 
   const verifiedList: MutableVerifiedMember[] = [];
@@ -1709,17 +2486,103 @@ export function verifyDirectoryModelMembers(
         : Math.min(map.fold.length, item.nameStart + MAX_LAST_MEMBER_SPAN_CHARS);
 
     let spanEnd = Math.max(map.lineEnds[item.lineIdx]!, nextLineStart);
-    let truncatedBySentinel: 'heading' | 'external_domain' | 'pagination' | undefined;
+    let truncatedBySentinel: DirectoryMemberTruncationSentinel | undefined;
 
-    // Optional logo prefix band (<= 2 lines, <= 200 chars, strictly after prevMemberEnd,
-    // pure link/alt text, zero contacts or other headings) — ONLY for website_url / detail_url.
+    // B-2 Primary Hard Bound: clamp member span to its enclosing DOM repeating-card container
+    // (or before the next card container when this member sits outside a card wrapper).
+    // Supports paired summary-card + modal-detail-card layouts (e.g. `gensed-tr` where card A
+    // is a contact-less `<h3>` summary card immediately followed by card B `<h2>` modal with the
+    // exact same entity name), without loosening N2 same-level duplicate branches.
+    const ownCard = item.card;
+    let effectiveOwnCardEnd = ownCard?.foldEnd;
+    let pairedModalCardId: number | undefined;
+    if (ownCard && effectiveOwnCardEnd !== undefined) {
+      const ownCardSlice = map.fold.slice(ownCard.foldStart, ownCard.foldEnd);
+      const ownCardHasContact = /@|mailto:|tel:|\d{7,}/u.test(ownCardSlice);
+      if (!ownCardHasContact) {
+        const ownCardIdx = cardBounds.findIndex((cb) => cb.cardId === ownCard.cardId);
+        const nextCard = ownCardIdx >= 0 ? cardBounds[ownCardIdx + 1] : undefined;
+        if (nextCard && nextCard.foldStart < nextLineStart) {
+          const nextStartLine = lineIndexAt(map, nextCard.foldStart);
+          const nextEndLine = lineIndexAt(map, Math.max(nextCard.foldStart, nextCard.foldEnd - 1));
+          const ownLevel = headingLineMeta.get(item.lineIdx)?.headingLevel;
+          for (let nl = nextStartLine; nl <= Math.min(nextEndLine, nextStartLine + 2); nl += 1) {
+            const nh = headingLineMeta.get(nl);
+            if (
+              nh &&
+              nh.source === 'heading_tag' &&
+              nh.headingLevel !== ownLevel &&
+              isSameEntityHeading(nh.text, item.cleanedName)
+            ) {
+              effectiveOwnCardEnd = nextCard.foldEnd;
+              pairedModalCardId = nextCard.cardId;
+              break;
+            }
+          }
+        }
+      }
+      const cardCap = Math.max(map.lineEnds[item.lineIdx]!, effectiveOwnCardEnd);
+      if (cardCap < spanEnd) {
+        spanEnd = cardCap;
+        truncatedBySentinel = 'card_boundary';
+      }
+    } else if (cardBounds.length > 0) {
+      for (const card of cardBounds) {
+        if (card.foldStart > ownLineStart && card.foldStart < spanEnd) {
+          spanEnd = card.foldStart;
+          truncatedBySentinel = 'card_boundary';
+          break;
+        }
+      }
+    }
+
+    // B-2e Voided Barrier: if any candidate member between `anchored[i]` and `anchored[i+1]`
+    // was rejected (e.g. rewritten name in S5), ensure its span cannot merge into `anchored[i]`.
+    const rejectedList = rejectedAfterAnchored.get(i);
+    if (rejectedList && rejectedList.length > 0 && !ownCard) {
+      const searchStart = Math.min(spanEnd, map.lineEnds[item.lineIdx]! + 1);
+      for (const rej of rejectedList) {
+        const rejAnchors: string[] = [];
+        if (typeof rej.website_anchor === 'string') rejAnchors.push(rej.website_anchor);
+        if (typeof rej.detail_anchor === 'string') rejAnchors.push(rej.detail_anchor);
+        if (rej.address?.anchor) rejAnchors.push(rej.address.anchor);
+        for (const ch of Array.isArray(rej.channels) ? rej.channels : []) {
+          if (typeof ch.anchor === 'string') rejAnchors.push(ch.anchor);
+        }
+        for (const ct of Array.isArray(rej.contacts) ? rej.contacts : []) {
+          if (typeof ct.name_anchor === 'string') rejAnchors.push(ct.name_anchor);
+          if (typeof ct.email_anchor === 'string') rejAnchors.push(ct.email_anchor);
+          if (typeof ct.phone_anchor === 'string') rejAnchors.push(ct.phone_anchor);
+        }
+        let earliestRejStart = spanEnd;
+        for (const rawAnc of rejAnchors) {
+          const ancFold = normalizeInlineText(rawAnc);
+          if (ancFold.length < 5) continue;
+          const m = findInSpan(map.flatFold, searchStart, spanEnd, ancFold, false);
+          if (m) {
+            const rejLineIdx = lineIndexAt(map, m.start);
+            if (rejLineIdx > item.lineIdx) {
+              earliestRejStart = Math.min(earliestRejStart, map.lineStarts[rejLineIdx]!);
+            }
+          }
+        }
+        if (earliestRejStart < spanEnd) {
+          spanEnd = earliestRejStart;
+          truncatedBySentinel = 'rejected_member';
+        }
+      }
+    }
+
+    // Optional logo prefix band (<= 2 lines, <= 200 chars, strictly after prevMemberEnd and
+    // inside ownCard when present) — ONLY for website_url / detail_url.
+    const prefixFloor = ownCard ? Math.max(prevMemberEnd, ownCard.foldStart) : prevMemberEnd;
     let urlSpanStart = ownLineStart;
     for (let step = 1; step <= MAX_LOGO_PREFIX_LINES; step += 1) {
       const pIdx = item.lineIdx - step;
       if (pIdx < 0) break;
       const pStart = map.lineStarts[pIdx]!;
       const pEnd = map.lineEnds[pIdx]!;
-      if (pStart < prevMemberEnd) break;
+      if (pStart < prefixFloor) break;
       if (ownLineStart - pStart > MAX_LOGO_PREFIX_CHARS) break;
       const pText = map.fold.slice(pStart, pEnd);
       const hasUrl = pText.includes('http://') || pText.includes('https://');
@@ -1731,6 +2594,7 @@ export function verifyDirectoryModelMembers(
       const headingInfo = headingLineMeta.get(pIdx);
       const isOtherHeading =
         headingInfo !== undefined &&
+        headingInfo.source !== 'card_start' &&
         !CARD_SUBSECTION_HEADING_RE.test(headingInfo.text.trim()) &&
         !classifyDirectoryLabel(headingInfo.text) &&
         !isSameEntityHeading(headingInfo.text, item.cleanedName);
@@ -1741,8 +2605,9 @@ export function verifyDirectoryModelMembers(
       }
     }
 
-    // Collect initial external domain ONLY from own heading line (never from preceding logo
-    // prefix band, which can hold a partner/filter link or previous card's link on un-gated pages).
+    // Collect initial external domain ONLY from own heading line
+    const c = item.candidate;
+    const candidateHasWebsiteClaim = typeof c.website_url === 'string' && c.website_url.trim().length > 0;
     let firstExternalDomain: string | undefined;
     let firstExternalDomainLine = -1;
     const ownDomains = extractIndependentExternalDomainsFromLine(
@@ -1755,32 +2620,59 @@ export function verifyDirectoryModelMembers(
       firstExternalDomainLine = item.lineIdx;
     }
 
-    // Scan lines strictly after `item.lineIdx` up to `spanEnd` for:
-    // 1. Pagination chrome
-    // 2. Sentinel 1: Another entity's heading / corporate-suffix title line
+    // Scan lines strictly after `nameEndLineIdx` (so a multi-line company name is never
+    // truncated by its own second line) up to `spanEnd` for:
+    // 1. Pagination chrome (linear O(L) tokenizer — B-1)
+    // 2. Sentinel 1: Different-entity heading / strong_only_line / card_start / duplicate same-name heading (B-2, S-1)
     // 3. Sentinel 2: Second independent external website domain
+    const ownHeadingMeta = headingLineMeta.get(item.lineIdx);
+    const ownHeadingLevel = ownHeadingMeta?.headingLevel;
+    const ownHeadingSource = ownHeadingMeta?.source;
+    const nameEndLineIdx = lineIndexAt(map, Math.max(item.nameStart, item.nameEnd - 1));
+
     const endLineIdx =
-      spanEnd > 0 ? lineIndexAt(map, Math.min(spanEnd - 1, map.fold.length - 1)) : item.lineIdx;
-    for (let lIdx = item.lineIdx + 1; lIdx <= endLineIdx; lIdx += 1) {
+      spanEnd > 0 ? lineIndexAt(map, Math.min(spanEnd - 1, map.fold.length - 1)) : nameEndLineIdx;
+    for (let lIdx = nameEndLineIdx + 1; lIdx <= endLineIdx; lIdx += 1) {
       const lStart = map.lineStarts[lIdx]!;
       const lEnd = map.lineEnds[lIdx]!;
       if (lStart >= spanEnd) break;
       const lineFold = map.fold.slice(lStart, lEnd);
 
-      // Pagination sentinel
-      if (PAGINATION_LINE_RE.test(lineFold.trim())) {
+      // Pagination sentinel (linear tokenizer, zero ReDoS)
+      if (isPaginationLine(lineFold)) {
         spanEnd = Math.min(spanEnd, lStart);
         truncatedBySentinel = 'pagination';
         break;
       }
 
-      // Sentinel 1: Different-entity DOM heading or corporate-suffix title line
-      const ownHeadingLevel = headingLineMeta.get(item.lineIdx)?.headingLevel;
+      // Sentinel 1: Different-entity DOM heading, strong-only title line, card boundary,
+      // corporate-suffix title line, or repeated same-name heading after detail lines (S-1)
       const headingInfo = headingLineMeta.get(lIdx);
       if (headingInfo !== undefined) {
+        const isOwnOrPairedCard =
+          ownCard !== undefined &&
+          headingInfo.cardId !== undefined &&
+          (headingInfo.cardId === ownCard.cardId || headingInfo.cardId === pairedModalCardId);
+
+        if (
+          headingInfo.cardId !== undefined &&
+          ownCard !== undefined &&
+          !isOwnOrPairedCard
+        ) {
+          spanEnd = Math.min(spanEnd, lStart);
+          truncatedBySentinel = 'card_boundary';
+          break;
+        }
+        if (headingInfo.source === 'card_start' && !isOwnOrPairedCard) {
+          spanEnd = Math.min(spanEnd, lStart);
+          truncatedBySentinel = 'card_boundary';
+          break;
+        }
+        if (headingInfo.source === 'card_start' && isOwnOrPairedCard) {
+          continue;
+        }
+
         const trimmedHeading = headingInfo.text.trim();
-        // A strictly deeper heading tag (e.g. `<h3>`/`<h4>`/`<h5>` inside an `<h2>` member card)
-        // is an internal card sub-section unless it explicitly carries a corporate legal suffix.
         const isDeeperSubheading =
           headingInfo.source === 'heading_tag' &&
           ownHeadingLevel !== undefined &&
@@ -1790,13 +2682,42 @@ export function verifyDirectoryModelMembers(
         const isGeoSubtitle =
           headingInfo.source === 'heading_tag' &&
           isGeographicLocationHeading(trimmedHeading);
+        // Inside the SAME DOM card container of a heading_tag / name_class card, a bold sub-line,
+        // secondary `name_class` field line, or plain-text legal-entity subtitle (`LEGO` -> `LEGO Polska Sp. z o.o.`)
+        // does not split the card.
+        const isSubElementInsideSameCard =
+          isOwnOrPairedCard &&
+          (headingInfo.source === 'legal_suffix_line' ||
+            ((headingInfo.source === 'strong_only_line' || headingInfo.source === 'name_class') &&
+              ownHeadingSource !== 'strong_only_line'));
+        const sameEntity =
+          isSameEntityHeading(trimmedHeading, item.cleanedName) ||
+          (headingInfo.source === 'name_class' &&
+            isSameEntityPlusFieldLabelLine(trimmedHeading, item.cleanedName));
+        // S-1: A second identical same-level heading after intervening detail lines starts a new branch card
+        const isDuplicateBranchHeading =
+          sameEntity &&
+          !isOwnOrPairedCard &&
+          lIdx > nameEndLineIdx + 1 &&
+          ownHeadingSource !== undefined &&
+          headingInfo.source === ownHeadingSource &&
+          (headingInfo.source !== 'heading_tag' || headingInfo.headingLevel === ownHeadingLevel);
+
+        if (isDuplicateBranchHeading) {
+          spanEnd = Math.min(spanEnd, lStart);
+          truncatedBySentinel = 'heading';
+          break;
+        }
+
         if (
           !isDeeperSubheading &&
           !isGeoSubtitle &&
+          !isSubElementInsideSameCard &&
           trimmedHeading.length >= 2 &&
+          /\p{L}/u.test(trimmedHeading) &&
           !CARD_SUBSECTION_HEADING_RE.test(trimmedHeading) &&
           !classifyDirectoryLabel(trimmedHeading) &&
-          !isSameEntityHeading(trimmedHeading, item.cleanedName)
+          !sameEntity
         ) {
           spanEnd = Math.min(spanEnd, lStart);
           truncatedBySentinel = 'heading';
@@ -1818,10 +2739,7 @@ export function verifyDirectoryModelMembers(
           const secondDomain = lineDomains.find((d) => d !== firstExternalDomain);
           if (secondDomain && lIdx > firstExternalDomainLine) {
             let cutStart = lStart;
-            // If an immediately preceding line (within 3 lines after firstExternalDomainLine)
-            // already introduced `secondDomain` (e.g. email `@secondDomain` above `https://secondDomain`),
-            // pull the cut back to that line to stop cross-member email bleed too.
-            const lookbackFloor = Math.max(item.lineIdx + 1, firstExternalDomainLine + 1, lIdx - 3);
+            const lookbackFloor = Math.max(nameEndLineIdx + 1, firstExternalDomainLine + 1, lIdx - 3);
             for (let bIdx = lIdx - 1; bIdx >= lookbackFloor; bIdx -= 1) {
               const bStart = map.lineStarts[bIdx]!;
               const bEnd = map.lineEnds[bIdx]!;
@@ -1840,17 +2758,15 @@ export function verifyDirectoryModelMembers(
       }
     }
 
-    const c = item.candidate;
-
     // 1. Website URL
     let websiteUrl: string | undefined;
     let websiteDomain: string | undefined;
-    if (typeof c.website_url === 'string' && c.website_url.trim()) {
+    if (candidateHasWebsiteClaim) {
       const res = verifyWebsiteUrlInSpan(
         map,
         urlSpanStart,
         spanEnd,
-        c.website_url,
+        c.website_url!,
         c.website_anchor,
         sourceDirectoryDomain,
         secretariatDomains,
@@ -1878,7 +2794,8 @@ export function verifyDirectoryModelMembers(
       else if (res.dropReason) recordDrop(res.dropReason);
     }
 
-    // 3. Contacts & Channels (strictly inside `[ownLineStart, spanEnd)`)
+    // 3. Contacts & Channels (strictly inside `[ownLineStart, spanEnd)`, plus M-6 multi-contact
+    // person sub-span isolation and v5 email-to-person attribution/conflict guard)
     const contacts: DirectoryCardContact[] = [];
     const channels: DirectoryCardChannel[] = [];
     const seenChannelKeys = new Set<string>();
@@ -1895,34 +2812,176 @@ export function verifyDirectoryModelMembers(
       channels.push({ channel, value });
     };
 
-    for (const contact of Array.isArray(c.contacts) ? c.contacts.slice(0, 20) : []) {
+    const rawContacts = Array.isArray(c.contacts) ? c.contacts.slice(0, 20) : [];
+    interface PreVerifiedContact {
+      readonly raw: (typeof rawContacts)[number];
+      readonly verifiedName?: string;
+      readonly nameStart?: number;
+      readonly nameEnd?: number;
+      readonly nameLineIdx?: number;
+    }
+
+    const preContacts: PreVerifiedContact[] = [];
+    const claimedPersonLines = new Set<number>();
+    const claimedPersonNormNames = new Set<string>();
+    let anyCandidateContactHasInlineChannel = false;
+
+    for (const contact of rawContacts) {
       const rawFullName = typeof contact.full_name === 'string' ? contact.full_name.trim() : '';
       const nameAnchorFold = normalizeInlineText(contact.name_anchor ?? '');
 
       let verifiedName: string | undefined;
+      let nameStart: number | undefined;
+      let nameEnd: number | undefined;
+      let nameLineIdx: number | undefined;
+
       if (!nameAnchorFold) {
         recordDrop('contact.name_missing_anchor');
-      } else if (!findInSpan(map.flatFold, ownLineStart, spanEnd, nameAnchorFold, false)) {
-        recordDrop('contact.name_out_of_span');
       } else {
-        const nameFold = normalizeInlineText(rawFullName);
-        const nameInSpan =
-          nameFold.length > 0 &&
-          Boolean(findInSpan(map.flatFold, ownLineStart, spanEnd, nameFold, true)) &&
-          Boolean(findInSpan(nameAnchorFold, 0, nameAnchorFold.length, nameFold, true));
-        if (!nameInSpan) {
+        const anchorHit = findInSpan(map.flatFold, ownLineStart, spanEnd, nameAnchorFold, false);
+        if (!anchorHit) {
           recordDrop('contact.name_out_of_span');
         } else {
-          const validPerson = isValidVerifiedPersonName(rawFullName, item.cleanedName);
-          if (!validPerson) {
-            recordDrop('contact.invalid_person_name');
+          const nameFold = normalizeInlineText(rawFullName);
+          const nameInAnchorHit =
+            nameFold.length > 0
+              ? findInSpan(nameAnchorFold, 0, nameAnchorFold.length, nameFold, true)
+              : null;
+          const nameSpanHit =
+            nameInAnchorHit
+              ? findInSpan(map.flatFold, anchorHit.start, anchorHit.end, nameFold, true) ??
+                findInSpan(map.flatFold, ownLineStart, spanEnd, nameFold, true)
+              : null;
+          if (!nameSpanHit) {
+            recordDrop('contact.name_out_of_span');
           } else {
-            verifiedName = validPerson;
+            const validPerson = isValidVerifiedPersonName(rawFullName, item.cleanedName);
+            if (!validPerson) {
+              recordDrop('contact.invalid_person_name');
+            } else {
+              verifiedName = validPerson;
+              nameStart = nameSpanHit.start;
+              nameEnd = nameSpanHit.end;
+              nameLineIdx = lineIndexAt(map, nameStart);
+              claimedPersonLines.add(nameLineIdx);
+              claimedPersonNormNames.add(normalizeInlineText(validPerson));
+              const ownPersonLineText = map.fold.slice(
+                map.lineStarts[nameLineIdx]!,
+                map.lineEnds[nameLineIdx]!,
+              );
+              if (
+                ownPersonLineText.includes('@') ||
+                /\+?\d[\d ()\-./]{6,20}\d/u.test(ownPersonLineText)
+              ) {
+                anyCandidateContactHasInlineChannel = true;
+              }
+            }
           }
         }
       }
 
-      // Independently verify contact's email & phone even if person name fails (demote valid ones to channels)
+      preContacts.push({
+        raw: contact,
+        verifiedName,
+        nameStart,
+        nameEnd,
+        nameLineIdx,
+      });
+    }
+
+    // Assemble all people on this card (verified candidate contacts + un-extracted corroborated
+    // person lines inside `[ownLineStart, spanEnd)` so C1 is blocked even if model omits person 2)
+    interface CardPersonAnchor {
+      readonly fullName: string;
+      readonly normName: string;
+      readonly start: number;
+      readonly lineIdx: number;
+    }
+
+    const allPeopleOnCard: CardPersonAnchor[] = [];
+    for (const pc of preContacts) {
+      if (pc.verifiedName && pc.nameStart !== undefined && pc.nameLineIdx !== undefined) {
+        allPeopleOnCard.push({
+          fullName: pc.verifiedName,
+          normName: normalizeInlineText(pc.verifiedName),
+          start: pc.nameStart,
+          lineIdx: pc.nameLineIdx,
+        });
+      }
+    }
+
+    if (allPeopleOnCard.length > 0) {
+      const scanEndLineIdx =
+        spanEnd > 0 ? lineIndexAt(map, Math.min(spanEnd - 1, map.fold.length - 1)) : item.lineIdx;
+      for (let lIdx = item.lineIdx + 1; lIdx <= scanEndLineIdx; lIdx += 1) {
+        if (claimedPersonLines.has(lIdx)) continue;
+        const lStart = map.lineStarts[lIdx]!;
+        const lEnd = map.lineEnds[lIdx]!;
+        if (lStart >= spanEnd) break;
+        const lineNorm = map.norm.slice(
+          map.foldToNorm[lStart] ?? 0,
+          lEnd > lStart ? (map.foldToNorm[lEnd - 1]! + 1) : 0,
+        );
+        const detected = detectCorroboratedPersonOnLine(
+          lineNorm,
+          item.cleanedName,
+          anyCandidateContactHasInlineChannel,
+        );
+        if (!detected) continue;
+        const detNorm = normalizeInlineText(detected);
+        if (claimedPersonNormNames.has(detNorm)) continue;
+        claimedPersonNormNames.add(detNorm);
+        allPeopleOnCard.push({
+          fullName: detected,
+          normName: detNorm,
+          start: lStart,
+          lineIdx: lIdx,
+        });
+      }
+    }
+
+    allPeopleOnCard.sort((a, b) => a.start - b.start);
+    const distinctPersonNames = new Set(allPeopleOnCard.map((p) => p.normName));
+    const isMultiPersonCard = distinctPersonNames.size >= 2;
+    const v5CompanyWords = isMultiPersonCard ? v5CompanyWordSet(item.cleanedName) : undefined;
+
+    const personSubSpanFor = (
+      pc: PreVerifiedContact,
+    ): { readonly start: number; readonly end: number } => {
+      if (!isMultiPersonCard || !pc.verifiedName || pc.nameStart === undefined || pc.nameLineIdx === undefined) {
+        return { start: ownLineStart, end: spanEnd };
+      }
+      const selfNorm = normalizeInlineText(pc.verifiedName);
+      let prevOther: CardPersonAnchor | undefined;
+      let nextOther: CardPersonAnchor | undefined;
+      for (const p of allPeopleOnCard) {
+        if (p.normName === selfNorm) continue;
+        if (p.start < pc.nameStart) {
+          prevOther = p;
+        } else if (p.start > pc.nameStart && !nextOther) {
+          nextOther = p;
+        }
+      }
+      const subStart = prevOther
+        ? prevOther.lineIdx === pc.nameLineIdx
+          ? pc.nameStart
+          : map.lineStarts[pc.nameLineIdx]!
+        : ownLineStart;
+      const subEnd = nextOther
+        ? nextOther.lineIdx === pc.nameLineIdx
+          ? nextOther.start
+          : map.lineStarts[nextOther.lineIdx]!
+        : spanEnd;
+      return { start: subStart, end: Math.max(subStart, subEnd) };
+    };
+
+    for (const pc of preContacts) {
+      const contact = pc.raw;
+      const verifiedName = pc.verifiedName;
+      const subSpan = personSubSpanFor(pc);
+
+      // Independently verify contact's email & phone inside the member card first;
+      // then enforce M-6 person sub-span + v5 attribution on multi-person cards.
       let verifiedEmail: string | undefined;
       if (typeof contact.email === 'string' && contact.email.trim()) {
         const res = verifyEmailInSpan(
@@ -1934,8 +2993,34 @@ export function verifyDirectoryModelMembers(
           secretariatDomains,
           secretariatEmails,
         );
-        if (res.email) verifiedEmail = res.email;
-        else if (res.dropReason) recordDrop(res.dropReason);
+        if (res.email) {
+          if (verifiedName && isMultiPersonCard && v5CompanyWords) {
+            const selfNorm = normalizeInlineText(verifiedName);
+            const matchesSelfV5 =
+              matchV5EmailToPerson(res.email, verifiedName, v5CompanyWords) !== null;
+            const matchesOtherV5 = allPeopleOnCard.some(
+              (other) =>
+                other.normName !== selfNorm &&
+                matchV5EmailToPerson(res.email!, other.fullName, v5CompanyWords) !== null,
+            );
+            const inPersonSubSpan =
+              findEmailInSpan(map.flatFold, subSpan.start, subSpan.end, res.email) !== null;
+
+            if (matchesOtherV5 && !matchesSelfV5) {
+              recordDrop('contact.email_out_of_person_span');
+              addChannel('email', res.email);
+            } else if (inPersonSubSpan || (matchesSelfV5 && !matchesOtherV5)) {
+              verifiedEmail = res.email;
+            } else {
+              recordDrop('contact.email_out_of_person_span');
+              addChannel('email', res.email);
+            }
+          } else {
+            verifiedEmail = res.email;
+          }
+        } else if (res.dropReason) {
+          recordDrop(res.dropReason);
+        }
       }
 
       let verifiedPhone: string | undefined;
@@ -1947,10 +3032,23 @@ export function verifyDirectoryModelMembers(
           contact.phone,
           contact.phone_anchor,
           secretariatPhoneDigits,
+          lineTableHeaders,
         );
         if (res.phone) {
-          verifiedPhone = res.phone;
           phoneCountryHint ??= res.countryHint;
+          if (verifiedName && isMultiPersonCard) {
+            const hitInSubSpan = (res.cleanHits ?? []).some(
+              (h) => h.start >= subSpan.start && h.end <= subSpan.end,
+            );
+            if (hitInSubSpan) {
+              verifiedPhone = res.phone;
+            } else {
+              recordDrop('contact.phone_out_of_person_span');
+              addChannel('phone', res.phone);
+            }
+          } else {
+            verifiedPhone = res.phone;
+          }
         } else if (res.dropReason) {
           recordDrop(res.dropReason);
         }
@@ -2015,6 +3113,7 @@ export function verifyDirectoryModelMembers(
           ch.value,
           ch.anchor,
           secretariatPhoneDigits,
+          lineTableHeaders,
         );
         if (res.phone) {
           addChannel('phone', res.phone);
@@ -2173,5 +3272,74 @@ export function verifyDirectoryModelMembers(
       droppedFields,
     },
     cardRejections,
+  };
+}
+
+/**
+ * S-6: Verify a raw `discovery.extract_directory_members` model result and convert it into a
+ * verified-only payload for `discovery-extract-directory-members/v1` durable projection.
+ * Dropped, cross-bound, and unverified raw anchor text are NEVER included in the output.
+ */
+export function buildVerifiedDirectoryMembersModelResult(
+  rawResult: ModelResult<RawDirectoryModelResponse>,
+  verifyOptions: VerifyDirectoryModelMembersOptions,
+): {
+  readonly modelResult: ModelResult<VerifiedDirectoryMembersProjectionData>;
+  readonly verification: VerifyDirectoryModelMembersResult;
+} {
+  const verification = verifyDirectoryModelMembers(rawResult.data, verifyOptions);
+  const droppedEntries = Object.entries(verification.summary.droppedFields)
+    .filter(([reason, count]) => REASON_CODE_RE.test(reason) && Number.isInteger(count) && count > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(0, 64)
+    .map(([reason, count]) => ({ reason, count }));
+
+  const data: VerifiedDirectoryMembersProjectionData = {
+    verification_status: 'verified',
+    is_directory: Boolean(rawResult.data?.is_directory),
+    ...(rawResult.data?.list_kind ? { list_kind: rawResult.data.list_kind } : {}),
+    ...(typeof rawResult.data?.has_next_page === 'boolean'
+      ? { has_next_page: rawResult.data.has_next_page }
+      : {}),
+    members: verification.members.slice(0, 64).map((m) => ({
+      ordinal: m.ordinal,
+      name: m.name,
+      ...(m.websiteUrl ? { website_url: m.websiteUrl } : {}),
+      ...(m.websiteDomain ? { website_domain: m.websiteDomain } : {}),
+      ...(m.detailUrl ? { detail_url: m.detailUrl } : {}),
+      contacts: m.contacts.slice(0, 20).map((ct) => ({
+        fullName: ct.fullName,
+        ...(ct.title ? { title: ct.title } : {}),
+        ...(ct.email ? { email: ct.email } : {}),
+        ...(ct.phone ? { phone: ct.phone } : {}),
+      })),
+      channels: m.channels.slice(0, 20).map((ch) => ({
+        channel: ch.channel,
+        value: ch.value,
+      })),
+      ...(m.address ? { address: m.address } : {}),
+      ...(m.businessEvidence ? { business_evidence: m.businessEvidence } : {}),
+      raw_span_start: m.rawSpanStart,
+      raw_span_end: m.rawSpanEnd,
+      ...(m.phoneCountryHint ? { phone_country_hint: m.phoneCountryHint } : {}),
+      ...(m.truncatedBySentinel ? { truncated_by_sentinel: m.truncatedBySentinel } : {}),
+    })),
+    summary: {
+      raw_members: verification.summary.rawMembers,
+      verified_members: verification.summary.verifiedMembers,
+      dropped_fields: droppedEntries,
+    },
+    card_rejections: verification.cardRejections.slice(0, 256).map((r) => ({
+      ordinal: r.ordinal,
+      clause: r.clause,
+    })),
+  };
+
+  return {
+    modelResult: {
+      ...rawResult,
+      data,
+    },
+    verification,
   };
 }
