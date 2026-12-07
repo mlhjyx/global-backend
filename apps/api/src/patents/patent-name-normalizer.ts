@@ -648,7 +648,7 @@ export interface InventorWordSetKeyEntry {
 
 /**
  * 预计算申请人侧的无序词集合探针（纯函数，仅依赖 rawAssigneeName）：
- * 若名称含法定后缀、组织/高校词根、非 2～3 个纯字母词或含数字/&，直接返回 null（不可能命中任何发明人词集合）。
+ * 若名称含法定后缀、组织/高校词根、非 2～4 个纯字母词（含墨西哥/西班牙常见 4 词双姓人名）或含数字/&，直接返回 null（不可能命中任何发明人词集合）。
  */
 export function prepareAssigneeWordSetProbe(
   rawAssigneeName: string,
@@ -666,7 +666,7 @@ export function prepareAssigneeWordSetProbe(
   const assigneeWords = expandedCleaned.split(' ').filter(Boolean);
   if (
     assigneeWords.length < 2 ||
-    assigneeWords.length > 3 ||
+    assigneeWords.length > 4 ||
     !assigneeWords.every((w) => /^\p{L}+$/u.test(w))
   ) {
     return null;
@@ -912,13 +912,13 @@ export function normalizePatentAssignee(
         aliasNorms.some((a) => UNIVERSITY_INSTITUTE_RE.test(a))));
 
   const bareWordTokens = expandedCleaned.split(' ').filter(Boolean);
-  const isTwoOrThreeWordBareName =
+  const isTwoToFourWordBareName =
     bareWordTokens.length >= 2 &&
-    bareWordTokens.length <= 3 &&
+    bareWordTokens.length <= 4 &&
     bareWordTokens.every((w) => /^\p{L}+$/u.test(w));
 
   const matchedInventorWordSet =
-    isTwoOrThreeWordBareName &&
+    isTwoToFourWordBareName &&
     matchesAnyInventorWordSet(primaryRaw, options.inventorNames);
 
   const isNaturalPerson =
