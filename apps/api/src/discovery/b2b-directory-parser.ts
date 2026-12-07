@@ -185,17 +185,29 @@ function stripHtmlCommentsAndTagsLinear(raw: string): string {
   return parts.join('');
 }
 
+const BASIC_HTML_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  nbsp: ' ',
+  amp: '&',
+  quot: '"',
+  '#39': "'",
+  apos: "'",
+  lt: '<',
+  gt: '>',
+});
+
+// 单次扫描替换：`&amp;lt;` 只解一层得到 `&lt;`，不会被二次解成 `<`（CodeQL js/double-escaping）。
+function decodeBasicHtmlEntitiesOnce(input: string): string {
+  return input.replace(
+    /&(nbsp|amp|quot|#39|apos|lt|gt);/giu,
+    (match, name: string) => BASIC_HTML_ENTITIES[name.toLowerCase()] ?? match,
+  );
+}
+
 function cleanText(raw: unknown, maxLen = 300): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const stripped = stripHtmlCommentsAndTagsLinear(raw);
   const bounded = stripped.length > maxLen * 8 ? stripped.slice(0, maxLen * 8) : stripped;
-  const cleaned = bounded
-    .replace(/&nbsp;/giu, ' ')
-    .replace(/&amp;/giu, '&')
-    .replace(/&quot;/giu, '"')
-    .replace(/&#39;|&apos;/giu, "'")
-    .replace(/&lt;/giu, '<')
-    .replace(/&gt;/giu, '>')
+  const cleaned = decodeBasicHtmlEntitiesOnce(bounded)
     .normalize('NFKC')
     .replace(/\p{Cc}/gu, ' ')
     .replace(/\s+/gu, ' ')
