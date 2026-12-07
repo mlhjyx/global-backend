@@ -611,6 +611,7 @@ function runMemberNodeSelection(
   }
 
   let associatedPanels: Map<Element, Element[]> | undefined;
+  const droppedHrSiblings = new Set<Element>();
   if (enhanced && winners.size > 0) {
     // 1) Merge hidden sibling popup panels back into their triggering visible card so they never double-count.
     const panels = new Map<Element, Element[]>();
@@ -700,6 +701,52 @@ function runMemberNodeSelection(
       }
     }
 
+    // 4) Inside a single card shell separated by a direct <hr>, drop an unlinked/undetailed sibling
+    // (e.g. a bilingual secondary block below <hr>) when another same-tag sibling in the same
+    // small wrapper already carries a website link or structured business details.
+    const hrSiblingDrop: Element[] = [];
+    const hrParentsChecked = new Map<Element, boolean>();
+    const hasSmallHrShell = (parent: Element): boolean => {
+      const cached = hrParentsChecked.get(parent);
+      if (cached !== undefined) return cached;
+      let count = 0;
+      let hasHr = false;
+      for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+        count += 1;
+        if (count > 5) {
+          hrParentsChecked.set(parent, false);
+          return false;
+        }
+        if (c.localName === 'hr') hasHr = true;
+      }
+      const ok = count >= 3 && hasHr;
+      hrParentsChecked.set(parent, ok);
+      return ok;
+    };
+    for (const node of winners) {
+      const parent = node.parentElement;
+      if (!parent || !hasSmallHrShell(parent)) continue;
+      const f = getFacts(node);
+      if (f.linked || f.hasBusinessDetail) continue;
+      let hasDetailedSameTagSibling = false;
+      for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
+        if (child !== node && child.localName === node.localName && winners.has(child)) {
+          const cf = getFacts(child);
+          if (cf.linked || cf.hasBusinessDetail) {
+            hasDetailedSameTagSibling = true;
+            break;
+          }
+        }
+      }
+      if (hasDetailedSameTagSibling) {
+        hrSiblingDrop.push(node);
+      }
+    }
+    for (const drop of hrSiblingDrop) {
+      winners.delete(drop);
+      droppedHrSiblings.add(drop);
+    }
+
     if (panels.size > 0) associatedPanels = panels;
   }
 
@@ -715,7 +762,9 @@ function runMemberNodeSelection(
   const nodes = elements.filter(n => winners.has(n) && (!parents.has(n) || n.localName === 'li'));
   // Named items of other lists that are neither the members, their wrappers, nor inside a member.
   const insideWinner = (node: Element) => {
-    for (let p: Element | null = node; p; p = p.parentElement) if (winners.has(p)) return true;
+    for (let p: Element | null = node; p; p = p.parentElement) {
+      if (winners.has(p) || droppedHrSiblings.has(p)) return true;
+    }
     return false;
   };
   const stray = [...families.values()]

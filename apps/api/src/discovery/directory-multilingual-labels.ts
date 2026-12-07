@@ -1,3 +1,5 @@
+import { normalizeCountryValue } from './company-normalization';
+
 /**
  * Centralized multilingual field label vocabulary and generic key-value / table-header
  * parser for deterministic directory card extraction.
@@ -413,11 +415,26 @@ export function normalizeDirectoryLabel(raw: string): string {
   if (s.startsWith('[') && s.endsWith(']') && s.length > 2) {
     s = s.slice(1, -1).trim();
   }
-  s = s
-    .replace(/[:：\-\s.]+$/u, '')
-    .replace(/^[:：\-\s]+/u, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
+  // Linear O(n) trim of leading/trailing label punctuation (avoids quadratic backtracking on long dash/space runs)
+  let trimStart = 0;
+  let trimEnd = s.length;
+  while (trimStart < trimEnd) {
+    const ch = s[trimStart]!;
+    if (ch === ':' || ch === '：' || ch === '-' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      trimStart += 1;
+    } else {
+      break;
+    }
+  }
+  while (trimEnd > trimStart) {
+    const ch = s[trimEnd - 1]!;
+    if (ch === ':' || ch === '：' || ch === '-' || ch === '.' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      trimEnd -= 1;
+    } else {
+      break;
+    }
+  }
+  s = s.slice(trimStart, trimEnd).replace(/\s+/gu, ' ').trim();
   if (!s) return '';
   return s
     .replace(/İ/gu, 'i')
@@ -773,6 +790,32 @@ export interface InlineFieldSplitOptions {
   readonly pageTldCountryHint?: string;
 }
 
+const INLINE_ADDR_UNAMBIGUOUS_POSTAL_RE =
+  /(?:(?:^|,\s*)[\p{L}][\p{L}\s.'-]{1,40},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?(?:\s*,?\s*(?:USA?|United\s+States))?$|\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTVWXYZ]\s?\d[ABCEGHJ-NPRSTVWXYZ]\d\b|\b(?:GIR\s*0AA|(?:[A-PR-UWYZ]\d\d?|[A-PR-UWYZ][A-HK-Y]\d\d?|[A-PR-UWYZ]\d[A-HJKPSTUW]|[A-PR-UWYZ][A-HK-Y]\d[ABEHMNPRVWXY])\s*\d[ABD-HJLNP-UW-Z]{2})\b|(?:^|,\s*)[\p{L}][\p{L}\s.'-]{1,40},?\s+(?:NSW|VIC|QLD|SA|WA|TAS|ACT|NT)\s+\d{4}(?:\s*,?\s*Australia)?$|^(?:(?:[A-Z]{1,2}-(?:\d{4,5})|[1-9]\d{3}\s?[A-Z]{2}|\d{2}-\d{3}|\d{4}-\d{3}|\d{3}\s\d{2})\s+\p{Lu}[\p{L}\s.'’()-]{1,45})$)/u;
+const INLINE_ADDR_BARE_EU_POSTAL_RE = /^\d{4,5}\s+\p{Lu}[\p{L}\s.'’()-]{1,45}$/u;
+const INLINE_ADDR_EN_STREET_LINE_RE =
+  /(?:^\d{4,5}\s+(?:N|S|E|W|NE|NW|SE|SW)\.?\s+|\b(?:st\.?|street|rd\.?|road|ave\.?|avenue|dr\.?|drive|ct\.?|court|blvd\.?|boulevard|ln\.?|lane|way|pkwy\.?|parkway|pl\.?|place|cir\.?|circle|hwy\.?|highway|trl\.?|trail|ter\.?|terrace|loop|ste\.?|suite|unit|bldg\.?|floor|box)\b)/iu;
+
+function isInlineAddressTerminalPostalLine(line: string): boolean {
+  if (INLINE_ADDR_UNAMBIGUOUS_POSTAL_RE.test(line)) return true;
+  if (INLINE_ADDR_BARE_EU_POSTAL_RE.test(line) && !INLINE_ADDR_EN_STREET_LINE_RE.test(line)) return true;
+  return false;
+}
+
+function isStandaloneAddressCountryLine(line: string): boolean {
+  if (!line || line.length > 32 || /\d|:/u.test(line)) return false;
+  if (/^(?:usa|u\.?s\.?a\.?|united\s+states(?:\s+of\s+america)?|u\.?k\.?|united\s+kingdom|great\s+britain|ireland|netherlands|the\s+netherlands|t[üu]rkiye|turkey)$/iu.test(line)) {
+    return true;
+  }
+  return Boolean(normalizeCountryValue(line));
+}
+
+function isInlineAddressNonAddressLine(line: string): boolean {
+  if (/^\+?\(?[\d\s().-]{7,}$/u.test(line)) return true;
+  if (/^[A-Za-z][A-Za-z\s]{1,20}:\s+\S/u.test(line)) return true;
+  return false;
+}
+
 /**
  * Split a line or compact text block containing one or more multilingual "Label: Value" pairs,
  * including both whitespace/separator-delimited pairs and adjacent DOM concatenations such as
@@ -850,8 +893,10 @@ export function splitInlineMultilingualFields(
       rawVal = rawVal.replace(/^\n+/u, '');
     }
     if (cur.kind === 'address') {
-      // Preserve multi-line address values (e.g. "Address:\nP.O. Box 699\nKingston, NH 03848") up to the next field label.
+      // Preserve multi-line address values (e.g. "Address:\nP.O. Box 699\nKingston, NH 03848") up to the next field label,
+      // stopping cleanly after a terminal postal-code line unless followed by a standalone country name.
       const addrLines: string[] = [];
+      let seenTerminalPostal = false;
       for (const lineRaw of rawVal.split('\n')) {
         const line = lineRaw
           .replace(/^[\s\-–—]+/u, '')
@@ -862,8 +907,19 @@ export function splitInlineMultilingualFields(
           if (addrLines.length > 0) break;
           continue;
         }
-        if (addrLines.length > 0 && (line.length > 100 || /@|https?:\/\/|www\./iu.test(line))) break;
+        if (addrLines.length > 0 && (line.length > 100 || /@|https?:\/\/|www\./iu.test(line) || isInlineAddressNonAddressLine(line))) {
+          break;
+        }
+        if (seenTerminalPostal) {
+          if (isStandaloneAddressCountryLine(line)) {
+            addrLines.push(line);
+          }
+          break;
+        }
         addrLines.push(line);
+        if (isInlineAddressTerminalPostalLine(line)) {
+          seenTerminalPostal = true;
+        }
         if (addrLines.length >= 4) break;
       }
       rawVal = addrLines.join('\n');

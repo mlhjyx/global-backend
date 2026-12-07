@@ -82,6 +82,14 @@ const UUID =
 const DOMAIN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const STRUCTURED_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+&'(),/#:-]*$/u;
+const STRUCTURED_TOKEN_WITH_CJK_DOT = /^[\p{L}\p{N}][\p{L}\p{N} ._+&'(),/#:・-]*$/u;
+
+function directoryEnhancedKatakanaDotAllowed(): boolean {
+  return (
+    process.env.DIRECTORY_CARD_EVIDENCE_ENABLED === "1" &&
+    process.env.DIRECTORY_MEMBER_CONTACT_ADDRESS_ENABLED === "1"
+  );
+}
 const CODE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/u;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 
@@ -239,13 +247,17 @@ function tokenArray(
   );
 }
 
-export function validCompanyName(value: unknown): value is string {
+export function validCompanyName(
+  value: unknown,
+  allowKatakanaDot = directoryEnhancedKatakanaDotAllowed(),
+): value is string {
   if (typeof value !== "string") return false;
   const normalized = value.normalize("NFKC").trim();
+  const tokenRe = allowKatakanaDot ? STRUCTURED_TOKEN_WITH_CJK_DOT : STRUCTURED_TOKEN;
   return (
     normalized === value &&
     Buffer.byteLength(value, "utf8") <= 160 &&
-    STRUCTURED_TOKEN.test(value) &&
+    tokenRe.test(value) &&
     value.split(/\s+/u).length <= 16 &&
     isProviderCompanyName(value)
   );
