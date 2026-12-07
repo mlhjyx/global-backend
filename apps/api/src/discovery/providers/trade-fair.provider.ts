@@ -1,8 +1,14 @@
 import { structuredToken } from '../raw-source-provider-schema';
 import { normalizeCompanyNameTypography } from '../company-name-format';
+import { normalizeCountryValue } from '../company-normalization';
 import { productTopics, readProductIntent } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
 import { keepControlledTerms, stableSourcePageUrl } from '../source-payload-mapping';
+import { isSharedOrNonCompanyDomain } from '../shared-company-domains';
+import {
+  classifyPlatformContactsForCompany,
+  type ClassifiedPlatformContacts,
+} from '../platform-contact-projection';
 import { createHash } from 'node:crypto';
 import {
   CompanyDiscoveryAdapter,
@@ -13,7 +19,11 @@ import {
   ProviderCompanyRecord,
   SourceClass,
 } from '../provider-contract';
-import type { FairExhibitor } from '../../adapters/trade-fair-algolia';
+import {
+  analyzeRepresentedBrands,
+  extractHall,
+  type FairExhibitor,
+} from '../../adapters/trade-fair-algolia';
 import { ALGOLIA_NATIVE_MAX_PAGES, ALGOLIA_NATIVE_MAX_PAGE_SIZE } from '../../adapters/trade-fair-algolia-native';
 import type { TradeFairAlgoliaInput, TradeFairAlgoliaOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
@@ -38,6 +48,8 @@ import {
 
 const PARSER_VERSION = 'trade_fair/v1';
 const PER_FAIR_LIMIT = 400; // 单展会拉取上限（护栏；尊重 Algolia 限流）
+// 单页 25 条保证附带简介/展品说明后仍远低于 120 KiB durable receipt 字节上限。
+const NATIVE_PAGE_TARGET_SIZE = 25;
 
 /**
  * 展会参展商发现 Provider（PRD 7.4.11；逐站/逐平台模板）。按 ICP 行业词选相关展会
@@ -187,9 +199,10 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     signal: AbortSignal;
   }): Promise<DiscoveryResult> {
     const { broker, toolCtx, fairs, perFair, blocked, sourceClass, signal } = args;
-    const maxPages = Math.min(ALGOLIA_NATIVE_MAX_PAGES, Math.ceil(perFair / ALGOLIA_NATIVE_MAX_PAGE_SIZE));
-    // A consistent page size keeps offsets stable and bounds the total requested hits.
-    const limit = Math.floor(perFair / maxPages);
+    const pageCap = Math.min(ALGOLIA_NATIVE_MAX_PAGE_SIZE, NATIVE_PAGE_TARGET_SIZE);
+    const maxPages = Math.min(ALGOLIA_NATIVE_MAX_PAGES, Math.ceil(perFair / pageCap));
+    // A consistent page size keeps offsets stable and bounds durable receipt bytes.
+    const limit = Math.min(pageCap, Math.max(1, Math.floor(perFair / maxPages)));
     const ctx: ToolContext = { ...toolCtx, onDurableReceipt: undefined, purpose: 'discovery' };
     const dedup = new Map<string, ProviderCompanyRecord>();
     const domainHealth = new SourceDomainHealthTracker();
@@ -310,30 +323,97 @@ function invokeAlgolia(broker: ExecutionBroker, ctx: ToolContext, input: TradeFa
   return broker.invoke<TradeFairAlgoliaInput, TradeFairAlgoliaOutput>('tradefair.algolia', input, ctx);
 }
 
+/**
+ * 展会扩展属性输出开关（默认关闭；显式设 `1`/`true`/`on`/`yes` 时开启，
+ * 确保在 F1 放开通用清洗层闭集前，不设环境变量时与 main 一致 5/5 通过 Raw 闸门）。
+ */
+export function tradeFairExtendedAttributesEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.TRADE_FAIR_EXTENDED_ATTRIBUTES_ENABLED?.trim().toLowerCase();
+  if (!raw) return false;
+  return ['1', 'true', 'on', 'yes'].includes(raw);
+}
+
 export function mapTradeFairExhibitorToRecord(args: {
   fair: Pick<TradeFairTemplate, 'slug' | 'name' | 'exhibitorUrl'>;
   exhibitor: FairExhibitor;
   sourceClass: SourceClass;
   fetchedAt: string;
+  extendedAttributes?: boolean;
 }): ProviderCompanyRecord {
   const { fair, exhibitor } = args;
+  const extended = args.extendedAttributes ?? tradeFairExtendedAttributesEnabled();
   const sourceId = `${fair.slug}:${exhibitor.externalId}`;
   const contentHash = createHash('sha256').update(sourceId).digest('hex');
-  const country = exhibitor.country?.trim().toUpperCase();
-  const products = keepControlledTerms(exhibitor.products);
+  const country = normalizeCountryValue(exhibitor.country);
+  const rawDomain = normalizeDomain(exhibitor.website) ?? undefined;
+  // M3：社媒、公共邮箱、电商/B2B 平台与建站托管子域绝不作为公司独立域名落库。
+  const domain = rawDomain && !isSharedOrNonCompanyDomain(rawDomain) ? rawDomain : undefined;
+  const companyName = normalizeCompanyNameTypography(exhibitor.companyName);
   const stand = exhibitor.stand?.normalize('NFKC').trim();
+  const hallRaw = exhibitor.hall?.normalize('NFKC').trim() ?? extractHall(undefined, stand);
+  const hall = hallRaw && structuredToken(hallRaw, 40) ? hallRaw : undefined;
+  const controlledProducts = keepControlledTerms(exhibitor.products);
+  const fullProducts = [...new Set(
+    (exhibitor.products ?? [])
+      .map((item) => item.normalize('NFKC').replace(/\s+/gu, ' ').trim())
+      .filter((item) => item.length > 0),
+  )].slice(0, 12);
+
+  const baseAttributes: Record<string, unknown> = {
+    ...(extended
+      ? fullProducts.length ? { products: fullProducts } : {}
+      : controlledProducts.length ? { products: controlledProducts } : {}),
+    ...(structuredToken(stand, 40) ? { stand } : {}),
+    ...(hall ? { hall } : {}),
+    hiring_signal: exhibitor.hiring ?? false,
+    source_fair: fair.slug,
+    source_class: args.sourceClass,
+  };
+
+  if (extended) {
+    const brandAnalysis = analyzeRepresentedBrands({
+      brands: exhibitor.representedBrands,
+      companyName: exhibitor.companyName,
+      website: exhibitor.website,
+      domain,
+    });
+    const fairSignals: Record<string, unknown> = {
+      ...(exhibitor.isNewExhibitor ? { is_new_exhibitor: true } : {}),
+      ...(exhibitor.productLaunch ? { product_launch: true } : {}),
+      ...(exhibitor.productLaunchLabels?.length
+        ? { product_launch_labels: exhibitor.productLaunchLabels }
+        : {}),
+    };
+
+    if (exhibitor.description) baseAttributes.description = exhibitor.description;
+    if (exhibitor.showObjective) baseAttributes.show_objective = exhibitor.showObjective;
+    if (exhibitor.technologySectors?.length) {
+      baseAttributes.fair_categories = exhibitor.technologySectors;
+    }
+    if (exhibitor.ppsAnswers?.length) baseAttributes.pps_answers = exhibitor.ppsAnswers;
+    if (exhibitor.productDetails?.length) {
+      baseAttributes.product_details = exhibitor.productDetails;
+    }
+    if (brandAnalysis.thirdPartyBrands.length) {
+      baseAttributes.represented_brands = brandAnalysis.thirdPartyBrands;
+    }
+    // M5：不直接写正式 trade_roles=distributor，仅在排除自家后剩余异名第三方品牌 >= 2 且无自家混入时标候选信号。
+    if (brandAnalysis.distributorCandidate) {
+      baseAttributes.distributor_candidate = true;
+    }
+    if (Object.keys(fairSignals).length > 0) {
+      baseAttributes.fair_signals = fairSignals;
+    }
+  }
+
   return {
     externalId: validGenericExternalId(sourceId) ? sourceId : `${fair.slug}:h${contentHash}`,
-    name: normalizeCompanyNameTypography(exhibitor.companyName),
-    domain: normalizeDomain(exhibitor.website) ?? undefined,
-    ...(country && /^[A-Z]{2}$/u.test(country) ? { country } : {}),
-    attributes: {
-      ...(products.length ? { products } : {}),
-      ...(structuredToken(stand, 40) ? { stand } : {}),
-      hiring_signal: exhibitor.hiring ?? false,
-      source_fair: fair.slug,
-      source_class: args.sourceClass,
-    },
+    name: companyName,
+    domain,
+    ...(country ? { country } : {}),
+    attributes: baseAttributes,
     provenance: {
       sourceUrl: stableSourcePageUrl(fair.exhibitorUrl) ?? fair.exhibitorUrl,
       fetchedAt: args.fetchedAt,
@@ -341,4 +421,41 @@ export function mapTradeFairExhibitorToRecord(args: {
       parserVersion: PARSER_VERSION,
     },
   };
+}
+
+/**
+ * 将展会参展商的公开联系方式按公司渠道（职能邮箱/总机）与个人联系人（可识别为个人的邮箱）分流。
+ */
+export function classifyTradeFairExhibitorContacts(args: {
+  fair: Pick<TradeFairTemplate, 'slug' | 'exhibitorUrl'>;
+  exhibitor: FairExhibitor;
+  observedAt?: string;
+  suppressedDomains?: ReadonlySet<string>;
+  suppressedEmails?: ReadonlySet<string>;
+  suppressedPhones?: ReadonlySet<string>;
+}): ClassifiedPlatformContacts {
+  const rawDomain = normalizeDomain(args.exhibitor.website) ?? undefined;
+  const domain = rawDomain && !isSharedOrNonCompanyDomain(rawDomain) ? rawDomain : undefined;
+  const sourceUrl = stableSourcePageUrl(args.fair.exhibitorUrl) ?? args.fair.exhibitorUrl;
+  return classifyPlatformContactsForCompany({
+    company: {
+      name: normalizeCompanyNameTypography(args.exhibitor.companyName),
+      domain,
+    },
+    items: [
+      {
+        sourceType: 'trade_fair',
+        observationSeed: `${args.fair.slug}:${args.exhibitor.externalId}`,
+        sourceUrl,
+        observedAt: args.observedAt,
+        license: 'SOURCE_SPECIFIC_RESTRICTED',
+        email: args.exhibitor.email,
+        phone: args.exhibitor.phone,
+        phoneRole: 'switchboard',
+      },
+    ],
+    suppressedDomains: args.suppressedDomains,
+    suppressedEmails: args.suppressedEmails,
+    suppressedPhones: args.suppressedPhones,
+  });
 }

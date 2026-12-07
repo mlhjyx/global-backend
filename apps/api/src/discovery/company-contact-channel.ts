@@ -21,7 +21,9 @@ export type CompanyChannelSourceType =
   | 'directory'
   | 'operator'
   | 'tender'
-  | 'regulatory';
+  | 'regulatory'
+  | 'trade_fair'
+  | 'channel_catalog';
 
 export interface CompanyChannelInput {
   channel: CompanyChannelKind;

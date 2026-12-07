@@ -37,8 +37,8 @@ export function protectSourceContact(
   const material = JSON.stringify({
     email,
     phone,
-    name: nameKeys.length ? contact.name : null,
-    title: domain ? contact.title || null : null,
+    name: contact.name?.trim() || null,
+    title: contact.title?.trim() || null,
   });
   return protectSourceContactMaterial(entityId, material, erasureKeys);
 }

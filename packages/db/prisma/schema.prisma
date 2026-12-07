@@ -2459,7 +2459,7 @@ model ContactPoint {
   createdAt               DateTime  @default(now()) @map("created_at")
   // A4（2026-11-08）：分类/来源/合规/验证元数据（见迁移 20261108160000）。
   emailType               String?   @map("email_type") // role | generic_sales | procurement | management | finance | support | personal | other
-  sourceType              String    @map("source_type") // impressum | contact_page | homepage | directory | social | pattern_guess | operator | provider | legacy_unclassified | tender | regulatory
+  sourceType              String    @map("source_type") // impressum | contact_page | homepage | directory | social | pattern_guess | operator | provider | legacy_unclassified | tender | regulatory | trade_fair | channel_catalog
   sourceUrl               String?   @map("source_url")
   robotsStatus            String?   @map("robots_status") // allowed | disallowed | unknown
   tosStatus               String?   @map("tos_status") // allowed | restricted | unknown
@@ -2607,7 +2607,7 @@ model CompanyContactChannel {
   emailType          String?  @map("email_type") // 仅 email：role | generic_sales | procurement | management | finance | support | other
   status             String   @default("UNVERIFIED") // UNVERIFIED | VALID | RISKY | INVALID
   dataClass          String   @map("data_class") // email=amber；phone/form_url=green
-  sourceType         String   @map("source_type") // impressum | contact_page | homepage | directory | operator | tender | regulatory
+  sourceType         String   @map("source_type") // impressum | contact_page | homepage | directory | operator | tender | regulatory | trade_fair | channel_catalog
   sourceUrl          String?  @map("source_url")
   robotsStatus       String?  @map("robots_status")
   tosStatus          String?  @map("tos_status")

@@ -453,7 +453,9 @@ export async function persistDiscoveredContacts(
       registryValues,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
         ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
-          (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled()))),
+          (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled())) ||
+          args.adapterKey === 'trade_fair' ||
+          args.adapterKey === 'channel_catalog'),
     });
     // A pattern derived for a known roster row is enrichment of that row. It
     // is not a new observation of a person. Recheck the target inside the lock.
@@ -606,10 +608,13 @@ export async function persistDiscoveredContacts(
     });
     const directoryCardMaterializeActive =
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
+    // 招投标/监管（F3）与展会/渠道库（F2）来源的新邮箱与名录卡片一样，入库即按 UNKNOWN 排期复验。
     const autoScheduleEmailReverify =
       directoryCardMaterializeActive ||
       observationSourceType === 'tender' ||
-      observationSourceType === 'regulatory';
+      observationSourceType === 'regulatory' ||
+      args.adapterKey === 'trade_fair' ||
+      args.adapterKey === 'channel_catalog';
     for (const p of points) {
       if (!p.value) continue;
       // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录/工商等非个人主页 URL 正常写入。

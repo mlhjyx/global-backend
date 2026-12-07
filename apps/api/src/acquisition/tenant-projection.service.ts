@@ -11,9 +11,14 @@ import {
   sanitizeStoredCompanyFieldEvidence,
 } from '../discovery/canonical-company-attributes';
 import {
+  monitoredSourceUrl,
   persistMonitoredSourceRawBridge,
   prepareMonitoredSourceRawBridge,
 } from './monitored-source-raw-bridge';
+import {
+  platformContactProjectionEnabled,
+  projectPlatformContactsForCompany,
+} from '../discovery/platform-contact-projection';
 
 const CHUNK = 100;
 
@@ -24,6 +29,9 @@ export interface ProjectResult {
   projected: number;
   suppressed: number;
   personalContactsWithheld: number;
+  contactsProjected?: number;
+  channelsProjected?: number;
+  contactsSuppressed?: number;
   status: 'DONE' | 'SKIPPED';
   reason?: string;
 }
@@ -35,8 +43,9 @@ export interface ProjectResult {
  * 复用 discovery 的确定性身份解析（companyIdentity：域名 > 名称+国家）→ 跨源自动去重
  * （同一家公司来自两个展会 = 一条 canonical），并写 identity_link + field_evidence 留痕。
  *
- * 🔴 合规红线：**只投经过 Raw v2 closed-schema 验证的公司事实**。
- * source_entity 中所有邮箱（具名或职能）都与公司 Raw/Canonical 投影分离；联系人路径需独立授权。
+ * 联系人投影（PR-4）：公司主体仍经 Raw v2 closed-schema 验证落库；当租户命中该公司且开关开启时，
+ * 经租户围栏 RPC（`read_workspace_source_entity_contacts_v1`）读取对应 `source_entity_contact`，
+ * 按本空间禁联、四态与去重规则投影到租户 `company_contact_channel` 与 `canonical_contact`/`contact_point`。
  */
 export class TenantProjectionService {
   constructor(private readonly deps: { prisma: PrismaService }) {}
@@ -93,7 +102,12 @@ export class TenantProjectionService {
     const fetchById = new Map(fetches.map((fetch) => [fetch.id, fetch]));
 
     let projected = 0,
-      suppressed = 0;
+      suppressed = 0,
+      contactsProjected = 0,
+      channelsProjected = 0,
+      contactsSuppressed = 0;
+    const contactProjectionActive = platformContactProjectionEnabled();
+    const fallbackSourceUrl = monitoredSourceUrl(source);
 
     for (let i = 0; i < entities.length; i += CHUNK) {
       const chunk = entities.slice(i, i + CHUNK);
@@ -159,7 +173,28 @@ export class TenantProjectionService {
             : null;
           // Suppression admission remains first. Existing-link precedence then
           // prevents an old Raw payload from merging over current Canonical.
-          if (existingLink) continue;
+          if (existingLink) {
+            if (contactProjectionActive && prior) {
+              const contactRes = await projectPlatformContactsForCompany(tx, {
+                workspaceId,
+                company: {
+                  id: prior.id,
+                  dedupeKey: identity.dedupeKey,
+                  name: preparedCompany.name,
+                  domain: prior.domain ?? preparedCompany.domain ?? null,
+                  country: prior.country ?? preparedCompany.country ?? null,
+                },
+                includeSourceEntities: true,
+                includeChannelCatalog: false,
+                sourceEntityIds: [e.id],
+                fallbackSourceUrl,
+              });
+              contactsProjected += contactRes.contactsCreated + contactRes.contactsMerged;
+              channelsProjected += contactRes.channelsWritten;
+              contactsSuppressed += contactRes.contactsSuppressed;
+            }
+            continue;
+          }
 
           const attributes = sanitizeCanonicalCompanyAttributes(
             preparedCompany.attributes,
@@ -256,19 +291,38 @@ export class TenantProjectionService {
             if (value == null) continue;
             const governedValue = sanitizeStoredCompanyFieldEvidence(field, value);
             if (governedValue === undefined) continue;
-            await tx.fieldEvidence.create({
-              data: {
-                workspaceId,
-                entityType: 'company',
-                entityId: canonical.id,
-                field,
-                value: governedValue as Prisma.InputJsonValue,
-                providerKey: preparedRaw.identityProviderKey,
-                rawRecordId: raw.id,
-                license: preparedRaw.license,
-                allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+              await tx.fieldEvidence.create({
+                data: {
+                  workspaceId,
+                  entityType: 'company',
+                  entityId: canonical.id,
+                  field,
+                  value: governedValue as Prisma.InputJsonValue,
+                  providerKey: preparedRaw.identityProviderKey,
+                  rawRecordId: raw.id,
+                  license: preparedRaw.license,
+                  allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+                },
+              });
+          }
+          if (contactProjectionActive) {
+            const contactRes = await projectPlatformContactsForCompany(tx, {
+              workspaceId,
+              company: {
+                id: canonical.id,
+                dedupeKey: identity.dedupeKey,
+                name: preparedCompany.name,
+                domain: preparedCompany.domain ?? prior?.domain ?? null,
+                country: preparedCompany.country ?? prior?.country ?? null,
               },
+              includeSourceEntities: true,
+              includeChannelCatalog: false,
+              sourceEntityIds: [e.id],
+              fallbackSourceUrl,
             });
+            contactsProjected += contactRes.contactsCreated + contactRes.contactsMerged;
+            channelsProjected += contactRes.channelsWritten;
+            contactsSuppressed += contactRes.contactsSuppressed;
           }
         }
       });
@@ -280,7 +334,10 @@ export class TenantProjectionService {
       entities: entities.length,
       projected,
       suppressed,
-      personalContactsWithheld: 0,
+      personalContactsWithheld: contactsSuppressed,
+      ...(contactProjectionActive
+        ? { contactsProjected, channelsProjected, contactsSuppressed }
+        : {}),
       status: 'DONE',
     };
   }
