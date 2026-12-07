@@ -4,6 +4,7 @@ import type { DirectoryCardPageGate, DirectoryListingEvidence, DirectoryListingP
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
 import type { StaticPageBlockSignal } from '../adapters/static-page-evidence';
 import type { DirectoryPageHealth } from './directory-source-health';
+import type { SourceDomainHealthLedgerEntry } from './source-domain-health';
 
 export const MAX_DIRECTORY_PAGE_ATTEMPTS = 128;
 
@@ -13,7 +14,8 @@ export function directoryPageReceiptsEnabled(): boolean {
 
 type FetchReason = Extract<AdmittedPageResult, { reason: string }>['reason'] |
   'read' | 'cancelled' | 'rendered' | 'render_disabled' | 'render_empty' | 'render_failed' |
-  'pdf' | 'pdf_empty' | 'rate_limit' | 'not_dispatched' | 'broker_error' | 'artifact_subject_hold';
+  'pdf' | 'pdf_empty' | 'rate_limit' | 'not_dispatched' | 'broker_error' | 'artifact_subject_hold' |
+  'domain_blocked';
 
 export interface DirectoryPageFetch {
   status: AdmittedPageResult['kind'];
@@ -63,6 +65,7 @@ export interface DirectoryPageReceipt {
   selectedCount: number;
   returnedCount: number;
   health?: DirectoryPageHealth;
+  domainHealth?: SourceDomainHealthLedgerEntry;
   outcome: 'budget' | 'cancelled' | 'policy' | 'fetch' | 'thin' | 'extraction_failed' |
     'not_directory' | 'extraction_empty' | 'filtered' | 'deduplicated_or_limited' | 'returned';
 }

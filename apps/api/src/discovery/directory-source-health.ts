@@ -1,6 +1,24 @@
 import { classifyContactEmail } from './contact-classifier';
 import type { DirectoryPageReceipt } from './directory-page-receipts';
 
+export {
+  aggregateDirectoryReceiptHealth,
+  classifyFetchHealthOutcome,
+  classifyHttpGetHealthOutcome,
+  classifyRenderedHtmlHealthOutcome,
+  formatSourceDomainHealthLog,
+  isBreakerDomainBlockSignal,
+  logSourceDomainHealth,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+  type BreakerDomainBlockReason,
+  type HardDomainBlockReason,
+  type SourceDomainAttemptOutcome,
+  type SourceDomainBlockCounts,
+  type SourceDomainBlockSignal,
+  type SourceDomainHealthLedgerEntry,
+} from './source-domain-health';
+
 export type DirectoryBlockSignal =
   | 'none'
   | 'http_401'

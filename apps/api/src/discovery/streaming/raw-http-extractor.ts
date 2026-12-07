@@ -44,6 +44,11 @@ import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
 import type { BuyerWebsitePage } from './buyer-qualification';
 import type { CrawlSingleflight } from './crawl-singleflight';
+import {
+  logSourceDomainHealth,
+  SourceDomainHealthTracker,
+  type SourceDomainBlockSignal,
+} from '../source-domain-health';
 
 export {
   extractHtmlChannelsAndLinks,
@@ -127,6 +132,7 @@ interface PageFetchOutcome {
   readonly pdfSkipped: boolean;
   readonly robotsBlocked: boolean;
   readonly failureReason: string | null;
+  readonly blockSignal?: SourceDomainBlockSignal;
 }
 
 function shouldRethrowBrokerError(error: unknown): boolean {
@@ -319,6 +325,12 @@ async function fetchSinglePageHtml(
 
   const raw = await invokeRawHttpWithWwwRetry(input, targetUrl, tag);
   if (raw.output?.blocked || [401, 403, 429].includes(raw.output?.status ?? 0) || raw.failureReason === 'TOOL_POLICY_DENIED') {
+    const blockSignal: SourceDomainBlockSignal =
+      raw.output?.status === 401 ? 'http_401'
+        : raw.output?.status === 403 ? 'http_403'
+          : raw.output?.status === 429 ? 'http_429'
+            : raw.output?.blocked === 'robots_disallowed' ? 'robots'
+              : 'none';
     return {
       html: '',
       finalUrl: raw.finalUrl,
@@ -328,6 +340,7 @@ async function fetchSinglePageHtml(
       pdfSkipped: false,
       robotsBlocked: false,
       failureReason: raw.output?.blocked ?? raw.failureReason ?? 'HTTP_ACCESS_DENIED',
+      blockSignal,
     };
   }
 
@@ -386,6 +399,7 @@ async function fetchSinglePageHtml(
       pdfSkipped: false,
       robotsBlocked: false,
       failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
+      ...(rawIsWafStub ? { blockSignal: assessment.blockSignal ?? 'waf' } : {}),
     };
   }
 
@@ -406,6 +420,7 @@ async function fetchSinglePageHtml(
       pdfSkipped: false,
       robotsBlocked: rendered.kind === 'robots_blocked',
       failureReason: rendered.kind === 'robots_blocked' ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED',
+      blockSignal: rendered.kind === 'robots_blocked' ? 'robots' : 'waf',
     };
   }
   if (rendered.kind === 'ok') {
@@ -646,6 +661,18 @@ async function extractCompanyWebsiteStreamingDirect(
   const passiveDnsFn = input.inspectPassiveDns ?? inspectPassiveDns;
 
   const startedAt = performance.now();
+  const domainHealth = new SourceDomainHealthTracker();
+  const recordPageOutcome = (targetUrl: string, page: PageFetchOutcome | null) => {
+    if (!page || page.pdfSkipped) return;
+    const signal: SourceDomainBlockSignal =
+      page.blockSignal ?? (page.robotsBlocked ? 'robots' : 'none');
+    domainHealth.recordAttempt(targetUrl, {
+      succeeded: Boolean(page.html),
+      denied: signal !== 'none',
+      blockSignal: signal,
+    });
+  };
+  try {
   const [home, passiveDns] = await Promise.all([
     fetchHomepage(scopedInput, initialUrl),
     isPdfDocumentUrl(initialUrl)
@@ -656,6 +683,7 @@ async function extractCompanyWebsiteStreamingDirect(
           authorizeExternalAction: input.authorizeExternalAction,
         }).catch(() => null),
   ]);
+  recordPageOutcome(home.finalUrl || initialUrl, home);
   if (!home.html) {
     return {
       domain: input.domain,
@@ -750,12 +778,14 @@ async function extractCompanyWebsiteStreamingDirect(
 
   // A deadline on an optional page must preserve the verified homepage for the fit step.
   const optionalPage = async (url: string, tag: string, render: boolean) => {
-    if (input.signal?.aborted) return null;
+    if (input.signal?.aborted || domainHealth.isDomainBlocked(url)) return null;
     try {
       const remaining = 54_000 - (performance.now() - startedAt);
       if (remaining < 100) return null;
-      return await withFetchDeadline(input.signal, Math.min(6_000, remaining), (signal) =>
+      const page = await withFetchDeadline(input.signal, Math.min(6_000, remaining), (signal) =>
         fetchSinglePageHtml({ ...scopedInput, signal }, url, tag, render));
+      recordPageOutcome(page.finalUrl || url, page);
+      return page;
     } catch (error) {
       if (error instanceof WebsiteDeadline || (input.signal?.aborted && !shouldRethrowBrokerError(error))) return null;
       throw error;
@@ -877,6 +907,10 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   }
 
+  domainHealth.addYield(input.domain, {
+    companies: 1,
+    contacts: statutoryDirectors.length,
+  });
   return {
     domain: input.domain,
     homepageUrl: home.finalUrl,
@@ -925,4 +959,7 @@ async function extractCompanyWebsiteStreamingDirect(
     statutoryDirectors,
     passiveDns,
   };
+  } finally {
+    logSourceDomainHealth('public_web', domainHealth.summarize(), 'l1_streaming');
+  }
 }

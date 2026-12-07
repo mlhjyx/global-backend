@@ -24,9 +24,11 @@ export const TRADE_FAIRS: TradeFairTemplate[] = [
     slug: 'euroblech-2026',
     name: 'EuroBLECH 2026 (International Sheet Metal Working Technology Exhibition)',
     platform: 'rx_algolia',
+    // 2026-12-07 负责人决策：网站条款文字（RX WebsiteTC）不再作为抓取拦截门槛；
+    // 遇 401/403/429 等技术拦截时单次停手并记入健康留痕。
     discoveryReview: {
-      status: 'rejected',
-      reviewedAt: '2026-12-03',
+      status: 'approved',
+      reviewedAt: '2026-12-07',
       termsUrl: 'https://legal.rxglobal.com/en-gb/WebsiteTC.html',
     },
     exhibitorUrl: 'https://www.euroblech.com/en-gb/exhibitor-directory.html',

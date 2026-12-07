@@ -134,6 +134,15 @@ import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
+import type { DirectoryPageFetch } from '../directory-page-receipts';
+import {
+  classifyFetchHealthOutcome,
+  classifyHttpGetHealthOutcome,
+  classifyRenderedHtmlHealthOutcome,
+  logSourceDomainHealth,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+} from '../source-domain-health';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
   buildDiscoveryCompanyResultLineage,
@@ -329,42 +338,65 @@ export class PublicWebDiscoveryProvider
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    const domainHealth = new SourceDomainHealthTracker();
 
-    // 有限并发判站，已授权的经营摘要只用于当前模型请求。
-    for (let i = 0; i < domains.length; i += JUDGE_CONCURRENCY) {
-      const batch = domains.slice(i, i + JUDGE_CONCURRENCY);
-      const settled = await Promise.allSettled(
-        batch.map((d) => this.mineDomain(d, candidates.get(d) ?? [], query, ctx)),
-      );
-      for (const [index, s] of settled.entries()) {
-        const domain = batch[index]!;
-        if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
-        if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
-        if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
-        if (s.status !== 'fulfilled') {
-          domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
-          continue;
-        }
-        const recordIndexes: number[] = [];
-        if (s.value.record) {
-          const key = s.value.record.domain ?? s.value.record.externalId;
-          if (!dedup.has(key)) {
-            recordIndexes.push(dedup.size);
-            domainOutcomes.set(domain, { recordIndex: dedup.size });
-            dedup.set(key, s.value.record);
-          } else {
-            domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_DUPLICATE_COMPANY' });
+    try {
+      // 有限并发判站，已授权的经营摘要只用于当前模型请求。
+      for (let i = 0; i < domains.length; i += JUDGE_CONCURRENCY) {
+        const batch = domains.slice(i, i + JUDGE_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          batch.map((d) => this.mineDomain(d, candidates.get(d) ?? [], query, ctx)),
+        );
+        for (const [index, s] of settled.entries()) {
+          const domain = batch[index]!;
+          if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
+          if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
+          if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
+          if (s.status !== 'fulfilled') {
+            domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
+            const signal = resolveBlockSignalFromError(s.reason);
+            domainHealth.recordAttempt(domain, {
+              succeeded: false,
+              denied: signal !== 'none',
+              blockSignal: signal,
+            });
+            continue;
           }
-        } else {
-          domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
-        }
-        if (s.value.collector) {
-          observations.push(s.value.collector.finish(recordIndexes));
-          extractionCalls.push(
-            s.value.failureReason === undefined ? {} : { failureReason: s.value.failureReason },
-          );
+          const recordIndexes: number[] = [];
+          if (s.value.record) {
+            const key = s.value.record.domain ?? s.value.record.externalId;
+            if (!dedup.has(key)) {
+              recordIndexes.push(dedup.size);
+              domainOutcomes.set(domain, { recordIndex: dedup.size });
+              dedup.set(key, s.value.record);
+              domainHealth.recordAttempt(
+                domain,
+                { succeeded: true, denied: false, blockSignal: 'none' },
+                { companies: 1 },
+              );
+            } else {
+              domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_DUPLICATE_COMPANY' });
+              domainHealth.recordAttempt(domain, { succeeded: true, denied: false, blockSignal: 'none' });
+            }
+          } else {
+            domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
+            const signal = resolveBlockSignalFromError(s.value.failureReason);
+            domainHealth.recordAttempt(domain, {
+              succeeded: false,
+              denied: signal !== 'none',
+              blockSignal: signal,
+            });
+          }
+          if (s.value.collector) {
+            observations.push(s.value.collector.finish(recordIndexes));
+            extractionCalls.push(
+              s.value.failureReason === undefined ? {} : { failureReason: s.value.failureReason },
+            );
+          }
         }
       }
+    } finally {
+      logSourceDomainHealth('public_web', domainHealth.summarize(), 'l0_discovery');
     }
     const records = [...dedup.values()];
     const lineage = buildDiscoveryCompanyResultLineage({
@@ -687,20 +719,86 @@ export class PublicWebDiscoveryProvider
     if (!company.domain) return { contacts: [], costCents: 0 };
     if (!this.deps.broker) return { contacts: [], costCents: 0 }; // fail-closed：无闸门不出网
     const base = `https://${company.domain}/`;
+    const domainHealth = new SourceDomainHealthTracker();
     const toolCtx = { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] };
-    const crawl = (url: string, contactCacheOnly?: true) => {
+    const crawl = async (url: string, contactCacheOnly?: true): Promise<{ data: CrawlResult; costCents: number }> => {
+      if (contactCacheOnly) {
+        return this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
+          'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal: ctx.signal });
+      }
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        return { data: { url, text: '' }, costCents: 0 };
+      }
+      let observedFetch: DirectoryPageFetch | undefined;
       const invoke = (signal?: AbortSignal) => this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
-        'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal });
-      return contactCacheOnly ? invoke(ctx.signal) : withContactRenderBudget(ctx.signal, invoke);
+        'crawl4ai.fetch', { url }, {
+          ...toolCtx,
+          signal,
+          onPageFetchHealth: (observed) => {
+            observedFetch = observed;
+          },
+        });
+      try {
+        const res = await withContactRenderBudget(ctx.signal, invoke);
+        domainHealth.recordAttempt(
+          company.domain!,
+          observedFetch
+            ? classifyFetchHealthOutcome(observedFetch)
+            : { succeeded: Boolean(res.data.text.trim()), denied: false, blockSignal: 'none' },
+        );
+        return res;
+      } catch (error) {
+        if (!isExecutionControlError(error) && !ctx.signal?.aborted) {
+          if (observedFetch) {
+            domainHealth.recordAttempt(company.domain!, classifyFetchHealthOutcome(observedFetch));
+          } else {
+            const signal = resolveBlockSignalFromError(error);
+            domainHealth.recordAttempt(company.domain!, {
+              succeeded: false,
+              denied: signal !== 'none',
+              blockSignal: signal,
+            });
+          }
+        }
+        throw error;
+      }
     };
-    const render = (url: string) => withContactRenderBudget(ctx.signal, signal =>
-      this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url }, { ...toolCtx, signal }));
+    const render = async (url: string) => {
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
+      }
+      try {
+        const res = await withContactRenderBudget(ctx.signal, signal =>
+          this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
+            'crawl4ai.render', { url }, { ...toolCtx, signal }));
+        const outcome = classifyRenderedHtmlHealthOutcome({
+          html: res.data.html,
+          robotsBlocked: res.data.robotsBlocked,
+          url: res.data.url || url,
+        });
+        domainHealth.recordAttempt(company.domain!, outcome);
+        if (outcome.denied && domainHealth.isDomainBlocked(company.domain!)) {
+          return { data: { url: res.data.url || url, html: '', robotsBlocked: false }, costCents: res.costCents };
+        }
+        return res;
+      } catch (error) {
+        if (!isExecutionControlError(error) && !ctx.signal?.aborted) {
+          const signal = resolveBlockSignalFromError(error);
+          domainHealth.recordAttempt(company.domain!, {
+            succeeded: false,
+            denied: signal !== 'none',
+            blockSignal: signal,
+          });
+        }
+        throw error;
+      }
+    };
     const pages: { url: string; text: string; html?: string }[] = [];
     const channelPages: ImpressumPage[] = [];
     const directoryEvidence: Array<{ url: string; text: string }> = [];
     const observedLinks = new Set<string>();
     const cached = context?.cachedPages;
+    try {
     for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
       if (ctx.signal?.aborted) break;
       const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
@@ -725,11 +823,23 @@ export class PublicWebDiscoveryProvider
     const officialByUrl = new Map<string, ReturnType<typeof officialContactPage>>();
     const readOfficial = async (url: string) => {
       attemptedOfficial.add(url);
+      if (domainHealth.isDomainBlocked(company.domain!)) {
+        missing.add(url);
+        return null;
+      }
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
           { url, respectRobots: true }, { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] });
-        if (data.blocked || data.status === 404 || data.status === 410) missing.add(url);
-        if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
+        const outcome = classifyHttpGetHealthOutcome({
+          status: data.status,
+          ok: data.ok,
+          blocked: data.blocked,
+          html: data.text,
+          url: data.finalUrl || url,
+        });
+        domainHealth.recordAttempt(company.domain!, outcome);
+        if (outcome.denied || data.blocked || data.status === 404 || data.status === 410) missing.add(url);
+        if (!outcome.denied && data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
           officialByUrl.set(url, page);
@@ -739,6 +849,12 @@ export class PublicWebDiscoveryProvider
         }
       } catch (error) {
         if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
+        const signal = resolveBlockSignalFromError(error);
+        domainHealth.recordAttempt(company.domain!, {
+          succeeded: false,
+          denied: signal !== 'none',
+          blockSignal: signal,
+        });
       }
       return null;
     };
@@ -746,8 +862,8 @@ export class PublicWebDiscoveryProvider
       const homeUrl = cached?.companyPages.find(url => isCompanyWebsitePageUrl(url, company.domain!) && new URL(url).pathname === '/') ?? base;
       const cachedHome = channelPages.find(page => page.url === homeUrl);
       let homeText = ctx.signal ? cachedHome?.text ?? '' : (await crawl(homeUrl)).data.text;
-      let homePage = await readOfficial(homeUrl);
-      if (ctx.signal && !homePage && !missing.has(homeUrl)) {
+      let homePage = domainHealth.isDomainBlocked(company.domain!) ? null : await readOfficial(homeUrl);
+      if (ctx.signal && !homePage && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
         const alt = new URL(homeUrl);
         alt.hostname = alt.hostname.startsWith('www.') ? alt.hostname.slice(4) : 'www.' + alt.hostname;
         homePage = await readOfficial(alt.href);
@@ -758,6 +874,9 @@ export class PublicWebDiscoveryProvider
         if (!homeText) homeText = homePage.text;
       }
       pages.push({ url: homeUrl, text: homeText.slice(0, 40_000) });
+      // Same-company technical floor: once the homepage is denied (401/403/429/captcha/login_wall/WAF),
+      // stop immediately and do not request contact/impressum pages or renders for this domain.
+      if (!domainHealth.isDomainBlocked(company.domain!)) {
       for (const link of extractSameSiteLinks(homeText, homeUrl)) observedLinks.add(link);
       const legal = legalPageCandidates(homePage?.url ?? homeUrl, [...observedLinks], {
         maxPages: MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
@@ -775,8 +894,9 @@ export class PublicWebDiscoveryProvider
         .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
       const needsRender: Array<Pick<(typeof candidates)[number], 'url' | 'kind'>> = [];
       for (const candidate of candidates) {
-        if (ctx.signal?.aborted) break;
+        if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
         const official = await readOfficial(candidate.url);
+        if (domainHealth.isDomainBlocked(company.domain!)) break;
         if (official) {
           pages.push(official);
           channelPages.push({ ...official, kind: candidate.kind });
@@ -784,16 +904,19 @@ export class PublicWebDiscoveryProvider
         }
         if (!missing.has(candidate.url)) needsRender.push(candidate);
       }
-      if (ctx.signal && !homeText.trim() && !missing.has(homeUrl)) needsRender.push({ url: homeUrl, kind: 'about' });
+      if (ctx.signal && !homeText.trim() && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
+        needsRender.push({ url: homeUrl, kind: 'about' });
+      }
       // Published links and verified cached paths take precedence over guessed paths.
       const known = new Set([...observedLinks, ...(cached?.companyPages ?? []), homeUrl]);
       const hasPublishedContact = channelPages.some(page => page.kind === 'contact' && page.html && hasContactForm(page.html));
       // Capture the other contact pages before waiting for an optional JS render.
       for (const candidate of needsRender) {
-        if (ctx.signal?.aborted) break;
+        if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
         if (ctx.signal && hasPublishedContact && !known.has(candidate.url)) continue;
         try {
           const rendered = await render(candidate.url);
+          if (domainHealth.isDomainBlocked(company.domain!)) break;
           if (rendered.data.robotsBlocked) continue;
           if (isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
@@ -803,7 +926,7 @@ export class PublicWebDiscoveryProvider
           let text = stripHtml(renderedHtml).slice(0, 40_000);
           let usedUrl = candidate.url;
           // 渲染文本过小（JS/同意墙页面）→ 再试 markdown 端点取更长文本；HTML 面仍用渲染结果。
-          if (text.trim().length < 300) {
+          if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
             try {
               const md = await crawl(candidate.url);
               const mdText = md.data.text.slice(0, 40_000);
@@ -813,12 +936,13 @@ export class PublicWebDiscoveryProvider
             }
           }
           // 仍过小 → 试尾斜杠变体（站点对 /impressum 回空壳、/impressum/ 才是真页面的既有案例）。
-          if (text.trim().length < 300) {
+          if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
             const toggled = candidate.url.endsWith('/')
               ? candidate.url.replace(/\/+$/u, '')
               : `${candidate.url}/`;
             try {
               const alt = await render(toggled);
+              if (domainHealth.isDomainBlocked(company.domain!)) break;
               if (!alt.data.robotsBlocked && !isCrawl4aiRenderEmptyHtml(alt.data.html)) {
                 const altText = stripHtml(alt.data.html).slice(0, 40_000);
                 if (altText.length > text.length) {
@@ -835,9 +959,10 @@ export class PublicWebDiscoveryProvider
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
           if (isExecutionControlError(error)) throw error;
-          if (error instanceof ToolPolicyDenied) continue;
+          if (error instanceof ToolPolicyDenied || domainHealth.isDomainBlocked(company.domain!)) continue;
           try {
             const p = await crawl(candidate.url);
+            if (domainHealth.isDomainBlocked(company.domain!)) break;
             const fallbackUrl =
               p.data.url && isCompanyWebsitePageUrl(p.data.url, company.domain!)
                 ? p.data.url
@@ -848,7 +973,7 @@ export class PublicWebDiscoveryProvider
             if (!fallbackOfficial && !attemptedOfficial.has(fallbackUrl) && !missing.has(fallbackUrl)) {
               fallbackOfficial = await readOfficial(fallbackUrl);
             }
-            if (!fallbackOfficial) {
+            if (!fallbackOfficial && !domainHealth.isDomainBlocked(company.domain!)) {
               const toggled = fallbackUrl.endsWith('/')
                 ? fallbackUrl.replace(/\/+$/u, '')
                 : `${fallbackUrl}/`;
@@ -872,11 +997,12 @@ export class PublicWebDiscoveryProvider
           }
         }
       }
+      }
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
     }
     for (const url of linkedCompanyPdfs([...observedLinks], company.domain)) {
-      if (ctx.signal?.aborted) break;
+      if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
       try {
         const result = await crawl(url);
         if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });
@@ -911,7 +1037,7 @@ export class PublicWebDiscoveryProvider
     }
 
     let ocrDiagnostics: Record<string, number> | undefined;
-    if (contactImageOcrEnabled()) {
+    if (contactImageOcrEnabled() && !domainHealth.isDomainBlocked(company.domain!)) {
       const htmlPagesForOcr = channelPages
         .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && isCompanyWebsitePageUrl(page.url, company.domain!)))
         .map((page) => {
@@ -1171,6 +1297,7 @@ export class PublicWebDiscoveryProvider
         allContacts.slice(offset, offset + MAX_CONTACTS_PER_DISCOVERY_ADAPTER),
       );
     }
+    domainHealth.addYield(company.domain, { contacts: allContacts.length });
     return {
       directoryEvidence,
       contacts: firstBatch,
@@ -1179,6 +1306,9 @@ export class PublicWebDiscoveryProvider
       ...(companyChannels.length ? { companyChannels } : {}),
       ...(ocrDiagnostics ? { diagnostics: ocrDiagnostics } : {}),
     };
+    } finally {
+      logSourceDomainHealth('public_web', domainHealth.summarize(), 'l2_contacts');
+    }
   }
 
   // ── 邮箱验证（语法 + MX；诚实上限 RISKY）─────────────────────────────────

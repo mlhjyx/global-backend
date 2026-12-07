@@ -5,12 +5,12 @@
  *  - 新增 4 个光伏/储能旗舰展（Intersolar Europe / KEY Energy Rimini / RE+ / Intersolar South America），
  *    支撑 Gate 1 试点（琏升科技 HJT 电池与组件）及全球新能源获客。
  *
- * 合规审核门禁（2026-11-27 逐站实测）：
- *  - 通用抽取为主（`crawl4ai.fetch` 渲染 + 翻页 + `discovery.extract_list` 模型抽取，PDF 走 Docling）；
- *  - robots 允许（`robotsPolicy === 'A'`）+ 明确 `license` / `tosUrl` + 有效 `https` 展商网址即 `enabled`；
- *  - robots 禁止、ToS 明确禁止抓取、或 WAF/CAPTCHA 阻断的站点标 `blocked`（绝不绕过反爬/验证码，
- *    仅保留 L0 搜索引擎公开参展索引召回）；
- *  - 仅采集公开公司事实（公司名/官网/国家/行业），不采集个人数据。
+ * 直抓准入门禁（2026-12-07 口径更新）：
+ *  - 通用抽取为主（`crawl4ai.fetch` 渲染 + 翻页 + 名录抽取，PDF 走 Docling）；
+ *  - `status === 'enabled'`、非明确 robots 禁抓（`robotsPolicy !== 'B'`）且有效 `https` 展商网址即可直抓；
+ *    网站条款文字（ToS）不再作拦截门槛，运行时继续尊重 robots.txt，遇 401/403/429/验证码/登录墙即停；
+ *  - robots 明确禁止或 WAF/CAPTCHA 阻断的站点仍标 `blocked`（绝不绕过反爬/验证码，
+ *    仅保留 L0 搜索引擎公开参展索引召回）。
  */
 
 export interface TradeFairCatalogEntry {
@@ -34,25 +34,21 @@ export interface TradeFairCatalogEntry {
 }
 
 /**
- * 判断展会目录是否满足合规直抓门禁（robots A + 明确 license/tosUrl + 有效 https 展商网址 + enabled）。
+ * 判断展会目录是否满足直抓门禁（enabled + 非 robots 明确禁抓 + 有效 https 展商网址）。
+ * 2026-12-07 负责人决策：条款文字（license/tosUrl）不再作为拦截条件；robots.txt 运行时照常生效；
  * 专用 CSS 选择器或平台级适配器（如 RX Algolia）仅作可选提速优化，不再是启用硬门禁。
  */
 export function isTradeFairDirectlyCrawlable(fair: TradeFairCatalogEntry): boolean {
-  if (fair.status !== 'enabled' || fair.robotsPolicy !== 'A') return false;
-  if (!fair.license?.trim() || !fair.tosUrl?.trim()) return false;
+  if (fair.status !== 'enabled' || fair.robotsPolicy === 'B') return false;
   try {
     const exhibitor = new URL(fair.exhibitorUrl);
-    const tos = new URL(fair.tosUrl);
-    if (
-      exhibitor.protocol !== 'https:' ||
-      !exhibitor.hostname ||
-      exhibitor.username ||
-      exhibitor.password ||
-      exhibitor.hash
-    ) {
-      return false;
-    }
-    return tos.protocol === 'https:' && Boolean(tos.hostname);
+    return (
+      exhibitor.protocol === 'https:' &&
+      Boolean(exhibitor.hostname) &&
+      !exhibitor.username &&
+      !exhibitor.password &&
+      !exhibitor.hash
+    );
   } catch {
     return false;
   }
@@ -304,11 +300,11 @@ export const TRADE_FAIR_CATALOG: readonly TradeFairCatalogEntry[] = Object.freez
     industry: '电子/PCB/SMT',
     organizer: 'RX Japan',
     topics: ['electronics', 'pcb', 'smt', 'semiconductor', 'ems', '电子制造'],
-    status: 'blocked',
+    status: 'enabled',
     tosUrl: 'https://legal.rxglobal.com/en-gb/WebsiteTC.html',
     platform: 'rx-japan',
     estimatedExhibitors: 1709,
-    note: 'RX Global WebsiteTC §8 明确禁止爬虫/自动抓取与系统性目录采集（实测 1709 家但不违规直抓，仅保留 L0 搜索引擎公开索引）',
+    note: 'RX Japan 公开参展商列表（实测 1709 家）；RX Global WebsiteTC §8 含禁爬条款（2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
   },
   {
     slug: 'pharmapack-europe-2026',
@@ -353,11 +349,11 @@ export const TRADE_FAIR_CATALOG: readonly TradeFairCatalogEntry[] = Object.freez
     industry: '塑料/高功能材料',
     organizer: 'RX Japan',
     topics: ['plastics', 'functional materials', 'composite', 'polymer', '高功能材料'],
-    status: 'blocked',
+    status: 'enabled',
     tosUrl: 'https://legal.rxglobal.com/en-gb/WebsiteTC.html',
     platform: 'rx-japan',
     estimatedExhibitors: 382,
-    note: 'RX Global WebsiteTC §8 明确禁止爬虫/自动抓取与系统性目录采集（实测 382 家但不违规直抓，仅保留 L0 搜索引擎公开索引）',
+    note: 'RX Japan 公开参展商列表（实测 382 家）；RX Global WebsiteTC §8 含禁爬条款（2026-12-07 决策不作拦截依据）；robots 未预审，运行时以 robots.txt 为准',
   },
   {
     slug: 'sicur-madrid',

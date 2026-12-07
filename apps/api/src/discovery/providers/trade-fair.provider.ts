@@ -27,6 +27,12 @@ import {
   isDiscoveryCompanyLineageInvalid,
   type DiscoveryCompanyReceiptObservation,
 } from '../company-discovery-lineage';
+import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import {
+  logSourceDomainHealth,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+} from '../source-domain-health';
 
 const PARSER_VERSION = 'trade_fair/v1';
 const PER_FAIR_LIMIT = 400; // 单展会拉取上限（护栏；尊重 Algolia 限流）
@@ -100,45 +106,65 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     if (native) return this.pullFairsNative({ broker, toolCtx, fairs, perFair, blocked, sourceClass: query.sourceClass, signal: native.signal });
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
+    const domainHealth = new SourceDomainHealthTracker();
 
-    for (const fair of fairs) {
-      const collector = createDiscoveryCompanyReceiptCollector({
-        providerKey: 'trade_fair',
-        producerId: 'tradefair.algolia',
-        parentOnDurableReceipt: ctx.onDurableReceipt,
-      });
-      collector.markExpectedInvocation();
-      let records: ProviderCompanyRecord[];
-      try {
-        records = await this.pullFair(
-          broker,
-          { ...toolCtx, onDurableReceipt: collector.onDurableReceipt },
-          fair,
-          perFair,
-          query.sourceClass,
+    try {
+      for (const fair of fairs) {
+        if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) {
+          this.log(`skip ${fair.slug}: domain blocked in current query`);
+          continue;
+        }
+        const collector = createDiscoveryCompanyReceiptCollector({
+          providerKey: 'trade_fair',
+          producerId: 'tradefair.algolia',
+          parentOnDurableReceipt: ctx.onDurableReceipt,
+        });
+        collector.markExpectedInvocation();
+        let pulled: { records: ProviderCompanyRecord[]; contactsCount: number };
+        try {
+          pulled = await this.pullFair(
+            broker,
+            { ...toolCtx, onDurableReceipt: collector.onDurableReceipt },
+            fair,
+            perFair,
+            query.sourceClass,
+          );
+        } catch (err) {
+          if (
+            collector.isForwardingFailure(err) ||
+            isDiscoveryCompanyLineageInvalid(err)
+          ) {
+            throw err;
+          }
+          const signal = resolveBlockSignalFromError(err);
+          domainHealth.recordAttempt(fair.exhibitorUrl, {
+            succeeded: false,
+            denied: signal !== 'none',
+            blockSignal: signal,
+          });
+          observations.push(collector.finish([]));
+          this.log(`skip ${fair.slug}: ${String(err).slice(0, 100)}`);
+          continue; // 单展会失败/闸门拒绝不影响其余（如 key 换届失效、SUSPENDED）
+        }
+        const recordIndexes: number[] = [];
+        for (const rec of pulled.records) {
+          if (rec.domain && blocked.has(rec.domain)) continue;
+          const key = rec.domain ?? rec.externalId;
+          if (!dedup.has(key)) {
+            recordIndexes.push(dedup.size);
+            dedup.set(key, rec);
+          }
+        }
+        domainHealth.recordAttempt(
+          fair.exhibitorUrl,
+          { succeeded: true, denied: false, blockSignal: 'none' },
+          { companies: recordIndexes.length, contacts: pulled.contactsCount },
         );
-      } catch (err) {
-        if (
-          collector.isForwardingFailure(err) ||
-          isDiscoveryCompanyLineageInvalid(err)
-        ) {
-          throw err;
-        }
-        observations.push(collector.finish([]));
-        this.log(`skip ${fair.slug}: ${String(err).slice(0, 100)}`);
-        continue; // 单展会失败/闸门拒绝不影响其余（如 key 换届失效、SUSPENDED）
+        observations.push(collector.finish(recordIndexes));
+        this.log(`✓ ${fair.slug}: ${pulled.records.length} exhibitors`);
       }
-      const recordIndexes: number[] = [];
-      for (const rec of records) {
-        if (rec.domain && blocked.has(rec.domain)) continue;
-        const key = rec.domain ?? rec.externalId;
-        if (!dedup.has(key)) {
-          recordIndexes.push(dedup.size);
-          dedup.set(key, rec);
-        }
-      }
-      observations.push(collector.finish(recordIndexes));
-      this.log(`✓ ${fair.slug}: ${records.length} exhibitors`);
+    } finally {
+      logSourceDomainHealth('trade_fair', domainHealth.summarize());
     }
     const records = [...dedup.values()];
     const lineage = buildDiscoveryCompanyResultLineage({
@@ -168,22 +194,53 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     const limit = Math.floor(perFair / maxPages);
     const ctx: ToolContext = { ...toolCtx, onDurableReceipt: undefined, purpose: 'discovery' };
     const dedup = new Map<string, ProviderCompanyRecord>();
-    for (const fair of fairs) {
-      for (let page = 0; page < maxPages; page++) {
-        signal.throwIfAborted();
-        const { data } = await invokeAlgolia(broker, ctx, { fairSlug: fair.slug, page, limit });
-        if (data.pagination?.fairSlug !== fair.slug || data.pagination.page !== page) {
-          throw new Error('DISCOVERY_V3_ALGOLIA_PAGE_BINDING_MISMATCH');
+    const domainHealth = new SourceDomainHealthTracker();
+    try {
+      for (const fair of fairs) {
+        if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) continue;
+        for (let page = 0; page < maxPages; page++) {
+          signal.throwIfAborted();
+          if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) break;
+          let data: TradeFairAlgoliaOutput;
+          try {
+            ({ data } = await invokeAlgolia(broker, ctx, { fairSlug: fair.slug, page, limit }));
+          } catch (err) {
+            if (signal.aborted || isExecutionControlError(err)) throw err;
+            const blockSignal = resolveBlockSignalFromError(err);
+            domainHealth.recordAttempt(fair.exhibitorUrl, {
+              succeeded: false,
+              denied: blockSignal !== 'none',
+              blockSignal,
+            });
+            if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) break;
+            throw err;
+          }
+          if (data.pagination?.fairSlug !== fair.slug || data.pagination.page !== page) {
+            throw new Error('DISCOVERY_V3_ALGOLIA_PAGE_BINDING_MISMATCH');
+          }
+          const fetchedAt = new Date().toISOString();
+          let addedCompanies = 0;
+          let contactsCount = 0;
+          for (const exhibitor of data.exhibitors) {
+            if (exhibitor.email || exhibitor.phone) contactsCount += 1;
+            const record = mapTradeFairExhibitorToRecord({ fair, exhibitor, sourceClass, fetchedAt });
+            if (record.domain && blocked.has(record.domain)) continue;
+            const key = record.domain ?? record.externalId;
+            if (!dedup.has(key)) {
+              dedup.set(key, record);
+              addedCompanies += 1;
+            }
+          }
+          domainHealth.recordAttempt(
+            fair.exhibitorUrl,
+            { succeeded: true, denied: false, blockSignal: 'none' },
+            { companies: addedCompanies, contacts: contactsCount },
+          );
+          if (!data.pagination.hasNextPage) break;
         }
-        const fetchedAt = new Date().toISOString();
-        for (const exhibitor of data.exhibitors) {
-          const record = mapTradeFairExhibitorToRecord({ fair, exhibitor, sourceClass, fetchedAt });
-          if (record.domain && blocked.has(record.domain)) continue;
-          const key = record.domain ?? record.externalId;
-          if (!dedup.has(key)) dedup.set(key, record);
-        }
-        if (!data.pagination.hasNextPage) break;
       }
+    } finally {
+      logSourceDomainHealth('trade_fair', domainHealth.summarize(), 'native');
     }
     return { records: [...dedup.values()], costCents: 0 };
   }
@@ -194,18 +251,21 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     fair: TradeFairTemplate,
     limit: number,
     sourceClass: SourceClass,
-  ): Promise<ProviderCompanyRecord[]> {
+  ): Promise<{ records: ProviderCompanyRecord[]; contactsCount: number }> {
     const res = await invokeAlgolia(broker, toolCtx, { cfg: fair.algolia, limit });
     const exhibitors = res.data.exhibitors ?? [];
     const now = new Date().toISOString();
-    return exhibitors.map((exhibitor) =>
-      mapTradeFairExhibitorToRecord({
+    let contactsCount = 0;
+    const records = exhibitors.map((exhibitor) => {
+      if (exhibitor.email || exhibitor.phone) contactsCount += 1;
+      return mapTradeFairExhibitorToRecord({
         fair,
         exhibitor,
         sourceClass,
         fetchedAt: now,
-      }),
-    );
+      });
+    });
+    return { records, contactsCount };
   }
 }
 

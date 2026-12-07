@@ -701,9 +701,14 @@ export function createCrawl4aiFetchTool(
       const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
       let sitemapRoots: readonly string[] = [];
       const directoryPage = ctx.taskContractId === 'discovery.extract_list' ? ctx.directoryPage : undefined;
+      const onPageFetchHealth = ctx.onPageFetchHealth;
+      const emitFetch = (observed: import('../discovery/directory-page-receipts').DirectoryPageFetch) => {
+        directoryPage?.onFetch(observed);
+        onPageFetchHealth?.(observed);
+      };
       const checkRobots = async (url: string, pdfRedirect = false) => {
         if (directoryPage && (!directoryPage.admit(url) || (pdfRedirect && !ctx.admitPageNavigation))) {
-          directoryPage.onFetch({ status: 'denied', reason: url === input.url ? 'policy' : 'redirect_scope', url: input.url });
+          emitFetch({ status: 'denied', reason: url === input.url ? 'policy' : 'redirect_scope', url: input.url });
           return false;
         }
         if (directoryPage && pdfRedirect) await ctx.admitPageNavigation!(url);
@@ -728,10 +733,14 @@ export function createCrawl4aiFetchTool(
             },
           } : {}),
         });
-        if (directoryPage && !allowed) {
-          directoryPage.onFetch(allowedByRules
-            ? { status: 'error', reason: 'rate_limit', url }
-            : { status: 'denied', reason: 'robots', url });
+        if (!allowed) {
+          if (directoryPage) {
+            emitFetch(allowedByRules
+              ? { status: 'error', reason: 'rate_limit', url }
+              : { status: 'denied', reason: 'robots', url });
+          } else {
+            onPageFetchHealth?.({ status: 'denied', reason: 'robots', url });
+          }
         }
         return allowed;
       };
@@ -826,7 +835,7 @@ export function createCrawl4aiFetchTool(
         });
         if (gateFailure) throw gateFailure.error;
         if (result && (result.kind !== 'denied' || result.reason !== 'robots')) {
-          directoryPage?.onFetch({
+          emitFetch({
             status: result.kind,
             reason: result.kind === 'page' ? 'read' : result.kind === 'cancelled' ? 'cancelled' : result.reason,
             url: result.canonicalUrl,
@@ -834,7 +843,7 @@ export function createCrawl4aiFetchTool(
             ...('blockSignal' in result && result.blockSignal ? { blockSignal: result.blockSignal } : {}),
           });
         }
-        if (pdfNotRenderable) directoryPage?.onFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
+        if (pdfNotRenderable) emitFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
         ctx.signal?.throwIfAborted();
         if (result?.kind === 'denied' && result.cause) throw result.cause;
         if (input.sellerEvidence === 1 && result?.kind === 'denied') {
@@ -854,7 +863,7 @@ export function createCrawl4aiFetchTool(
       // Exact provenance must never fall back to the renderer (or a cached redirect).
       if (exact) return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
       if (!evidenceRenderEnabled()) {
-        directoryPage?.onFetch({ status: 'empty', reason: 'render_disabled', url: renderUrl });
+        emitFetch({ status: 'empty', reason: 'render_disabled', url: renderUrl });
         return emptyCrawl4aiFetchResult(input.url);
       }
       await ctx.admitPageNavigation?.(renderUrl);
@@ -907,7 +916,7 @@ export function createCrawl4aiFetchTool(
       try {
         r = await invokeRender();
       } catch (error) {
-        directoryPage?.onFetch({ status: 'error', reason: 'render_failed', url: renderUrl });
+        emitFetch({ status: 'error', reason: 'render_failed', url: renderUrl });
         if (isDegradableWorkspaceCrawlTimeout(error, ctx)) {
           return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
         }
@@ -916,8 +925,8 @@ export function createCrawl4aiFetchTool(
       const text = r.text.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       const observedBlockSignal =
         renderedBlockSignal ??
-        (directoryPage ? detectPageBlockSignal(undefined, text) : undefined);
-      directoryPage?.onFetch(text.trim() || hasListingCards()
+        ((directoryPage || onPageFetchHealth) ? detectPageBlockSignal(undefined, text) : undefined);
+      emitFetch(text.trim() || hasListingCards()
         ? { status: 'page', reason: 'rendered', url: renderUrl, ...(observedBlockSignal ? { blockSignal: observedBlockSignal } : {}) }
         : { status: 'empty', reason: 'render_empty', url: renderUrl, ...(observedBlockSignal ? { blockSignal: observedBlockSignal } : {}) });
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {

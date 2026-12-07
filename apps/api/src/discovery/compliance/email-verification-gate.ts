@@ -2,15 +2,14 @@ import { cleanEmail } from '../../acquisition/clean';
 import { EmailVerifyContext, LawfulBasis, LawfulBasisKind } from '../provider-contract';
 
 /**
- * 邮箱验证的**合法性基础门**（GDPR Art.6 / Art.14，见 docs/product-scope.md 的个人数据隔离规则）。
+ * 邮箱验证门（按产品负责人 2026-12-07 口径更新）：
  *
- * 核心：对具体邮箱做 SMTP RCPT 存在性探测 = 处理该地址的可识别性 → 对**人名邮箱**（personalData）即处理个人数据。
- *  - 🟢 **职能邮箱**（info@ / sales@ …，`kind='role'`）非个人数据（Recital 14）→ 默认自动探测。
- *  - 🔴 **人名邮箱**（max.mustermann@ …，`kind='personal'`）→ 默认**不探测**；仅当
- *      ① 显式给出合法性基础 `lawfulBasis`（LIA / 同意 / 合同），或
- *      ② 显式开关 `allowPersonalWithoutBasis`（仍留痕）
- *    才放行。
- *  - 禁联名单（suppression）命中 → 一律不探测（对外动作第一道检查）。
+ *  - 禁联名单（`suppression_list` 与本空间禁联）命中 → 一律最先拦截（不探测、不计费）。
+ *  - 职能邮箱（`kind='role'`）→ 默认自动探测。
+ *  - 人名邮箱（`kind='personal'`）→ 默认允许验证（无单条 LIA 亦放行并合成 `legitimate_interest` 依据留痕）；
+ *    仅当显式配置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no` 或调用方传
+ *    `ctx.allowPersonalWithoutBasis = false` 且无有效 `lawfulBasis` 时拦截。
+ *  - 验证费用上限、每地址/每公司调用帽与供应商熔断均保持不变。
  *
  * 本模块是**纯逻辑、不触网、不读环境**（env 解析在 {@link resolveEmailVerificationPolicy}），供验证器与服务共用、可单测。
  */
@@ -23,7 +22,7 @@ export const LAWFUL_BASIS_KINDS: readonly LawfulBasisKind[] = [
 ];
 
 export interface EmailVerificationPolicy {
-  /** 无 lawfulBasis 时是否允许探测人名邮箱（默认 false）。生产应保持 false，靠逐次显式 basis 放行。 */
+  /** 无 lawfulBasis 时是否允许探测人名邮箱（默认 true；显式设 false|0|no 关闭）。 */
   allowPersonalWithoutBasis: boolean;
 }
 
@@ -58,11 +57,14 @@ export function stampLawfulBasis(basis: LawfulBasis, recordedBy: string, recorde
 }
 
 /**
- * 从 env + 每次调用的显式开关解析策略。env `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=true` 为全局兜底开关，
- * ctx.allowPersonalWithoutBasis 优先（逐次覆盖）。**默认 false**（保守：人名邮箱需显式 basis）。
+ * 从 env + 每次调用的显式开关解析策略。
+ * 默认允许无单条 LIA 验证人名邮箱（2026-12-07 负责人决策：不设合规卡点，仍遵守禁联与费用熔断）；
+ * 仅当显式设置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no` 时关闭。
+ * `ctx.allowPersonalWithoutBasis` 优先（逐次覆盖）。
  */
 export function resolveEmailVerificationPolicy(ctx?: EmailVerifyContext): EmailVerificationPolicy {
-  const envDefault = /^(1|true|yes)$/i.test(process.env.EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS ?? '');
+  const raw = (process.env.EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS ?? '').trim();
+  const envDefault = !/^(0|false|no)$/iu.test(raw);
   return { allowPersonalWithoutBasis: ctx?.allowPersonalWithoutBasis ?? envDefault };
 }
 
