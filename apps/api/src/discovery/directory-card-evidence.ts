@@ -11,7 +11,11 @@ import { isContactFreeText } from './raw-source-provider-normalizer';
 import { normalizeDomain } from './identity';
 import { cleanDirectoryCardName, directoryCardWebsiteHost, isDirectoryCardNoiseEntry, normalizeDirectoryCardWebsiteDomain } from './directory-record-cleaner';
 import type { DirectoryAddress } from './directory-address-contract';
-import { extractDirectoryCardAddress, extractSecretariatAddressFingerprints } from './directory-card-address';
+import {
+  extractDirectoryCardAddressWithContext,
+  extractSecretariatAddressFingerprints,
+  type ParseDirectoryCardAddressOptions,
+} from './directory-card-address';
 import {
   extractDirectoryCardContacts, extractSecretariatContactExclusions,
   type DirectoryCardChannel, type DirectoryCardContact,
@@ -84,6 +88,20 @@ export interface DirectoryCardTrace {
   readonly pageOrdinal: number;
   readonly method: 'deterministic' | 'model';
   readonly card?: DirectoryCardEvidence;
+}
+
+export interface DirectoryCardAddressRefinementContext {
+  readonly rawCandidate: string;
+  readonly parseOptions: ParseDirectoryCardAddressOptions;
+  readonly secretariatFingerprints?: ReadonlySet<string>;
+}
+
+const cardAddressRefinementContexts = new WeakMap<DirectoryCardEvidence, DirectoryCardAddressRefinementContext>();
+
+export function getDirectoryCardAddressRefinementContext(
+  card: DirectoryCardEvidence,
+): DirectoryCardAddressRefinementContext | undefined {
+  return cardAddressRefinementContexts.get(card);
 }
 
 const NAME_MARKER = '[itemprop="name"],.company-name,.member-name,.member-title,.entry-title,.card-title';
@@ -1069,7 +1087,7 @@ export function inspectDirectoryListing(
           checkBudget: checkCardBudget,
         });
         checkCardBudget();
-        const extractedAddress = extractDirectoryCardAddress({
+        const extractedAddressResult = extractDirectoryCardAddressWithContext({
           node: target.node,
           pageUrl,
           owned: isSameMember,
@@ -1083,7 +1101,14 @@ export function inspectDirectoryListing(
           checkBudget: checkCardBudget,
         });
         if (extractedContacts.detailUrl) target.card.detailUrl = extractedContacts.detailUrl;
-        if (extractedAddress) target.card.address = extractedAddress;
+        if (extractedAddressResult.address) target.card.address = extractedAddressResult.address;
+        if (extractedAddressResult.rawCandidate && extractedAddressResult.parseOptions) {
+          cardAddressRefinementContexts.set(target.card, {
+            rawCandidate: extractedAddressResult.rawCandidate,
+            parseOptions: extractedAddressResult.parseOptions,
+            secretariatFingerprints: secretariatAddresses,
+          });
+        }
         if (extractedContacts.contacts.length) target.card.contacts = extractedContacts.contacts;
         if (extractedContacts.channels.length) target.card.channels = extractedContacts.channels;
         if (extractedContacts.rejection) target.card.detailRejection = extractedContacts.rejection;

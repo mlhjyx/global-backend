@@ -207,6 +207,42 @@ services:
       - SEARXNG_BASE_URL=http://localhost:8081/
       - GRANIAN_BLOCKING_THREADS=12
 
+  # Self-hosted libpostal address parser (optional, directory card addresses only).
+  # Model (~1.96 GiB RSS, OSM/OpenAddresses-trained CRF) is baked into the image and
+  # loaded read-only; no host ports are published by default (bound to Compose network).
+  # Note: wof-libpostal-server makes no outbound calls itself, though Compose's default
+  # bridge network is not network-isolated unless restricted in host deployment.
+  # Logging is disabled (`driver: none`) because wof-libpostal-server prints every raw
+  # query address in plaintext to stdout/stderr.
+  # Opt-in via `--profile libpostal`. Recommended host override in infra.local.yaml:
+  #   ports: ["127.0.0.1:4400:4400"]  # when API/Worker run in network_mode: host
+  #   mem_limit: 2560m                # or 3072m when memory allows
+  #   logging: { driver: "none" }     # do NOT apply x-default-logging to this service
+  libpostal:
+    profiles: ["libpostal"]
+    image: pelias/libpostal-service@sha256:72beeef72e968a7865ad7538854d900de7aa9cf27f3de899f29c00cd4a4d96fe
+    container_name: global-libpostal
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /data:ro,size=1m
+    logging:
+      driver: "none"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:4400/parse?address=1 >/dev/null || exit 1",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
 volumes:
   pgdata:
   redisdata:
