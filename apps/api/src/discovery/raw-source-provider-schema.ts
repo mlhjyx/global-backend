@@ -1,12 +1,14 @@
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { validExternalId, validGenericExternalId } from "./raw-source-external-id";
 import {
+  isCanonicalProvenanceSourceUrl,
   isContactFreeText,
   isCompanySourceHost,
   isProviderCompanyName,
   isSecretFreeText,
   isStableSafeHttpsUrl,
   normalizeRawSourceProviderPayload,
+  RELAXED_PROVENANCE_PAGE_PROVIDERS,
 } from "./raw-source-provider-normalizer";
 
 type JsonRecord = Record<string, unknown>;
@@ -288,7 +290,7 @@ function validIsoDate(value: unknown): value is string {
   );
 }
 
-function validProvenance(value: unknown): boolean {
+function validProvenance(providerKey: string, value: unknown): boolean {
   const input = record(value);
   return Boolean(
     input &&
@@ -298,7 +300,9 @@ function validProvenance(value: unknown): boolean {
       "parserVersion",
       "sourceUrl",
     ]) &&
-    isStableSafeHttpsUrl(input.sourceUrl) &&
+    (RELAXED_PROVENANCE_PAGE_PROVIDERS.has(providerKey)
+      ? isCanonicalProvenanceSourceUrl(input.sourceUrl)
+      : isStableSafeHttpsUrl(input.sourceUrl)) &&
     validIsoInstant(input.fetchedAt) &&
     typeof input.contentHash === "string" &&
     SHA256.test(input.contentHash) &&
@@ -394,7 +398,7 @@ function validDirectoryAttributes(value: JsonRecord): boolean {
       "source_kind",
     ]) &&
     (value.detail_url === undefined ||
-      isStableSafeHttpsUrl(value.detail_url)) &&
+      isCanonicalProvenanceSourceUrl(value.detail_url)) &&
     validDomain(value.source_directory) &&
     value.source_kind === "directory" &&
     value.source_class === "industry_data"
@@ -1033,7 +1037,7 @@ export function validateRawSourceProviderPayload(
     ["attributes", validAttributes(providerKey, governed.attributes)],
     ["bindings", validProviderBindings(providerKey, governed, diagnose ? clause => bindingFailures.push(clause) : undefined)],
     ["identifier", validIdentifier(providerKey, governed.identifier)],
-    ["provenance", validProvenance(governed.provenance)],
+    ["provenance", validProvenance(providerKey, governed.provenance)],
     ["license", governed.license === undefined ||
       (typeof governed.license === "string" && LICENSES_BY_PROVIDER[providerKey]?.has(governed.license) === true) ||
       (["wikidata", "openstreetmap", "ted", "openfda", "model_web_search"].includes(providerKey) && governed.license === undefined)],

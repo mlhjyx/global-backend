@@ -1,5 +1,6 @@
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { createHash } from "node:crypto";
+import { FROZEN_ICANN_TLD_SET } from "./icann-tlds";
 
 export type RawJsonRecord = Record<string, unknown>;
 
@@ -139,8 +140,127 @@ const DOMAIN =
 const EXTERNAL_ID = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,255}$/u;
 const CODE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/u;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
-const PII_OR_SECRET =
-  /(?:[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\b(?:bearer|basic auth|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|password|passwd|private[_ -]?key|first[_ -]?name|last[_ -]?name|full[_ -]?name|contact[_ -]?name|personal data|jane doe|john doe|john smith)\b|\bsk-[a-z0-9_-]{6,})/iu;
+const PII_EMAIL = /[\p{L}\p{Nd}._%+-]+@[\p{L}\p{Nd}.-]+\.\p{L}{2,}/u;
+const PII_SECRET_WORD =
+  /(?:^|[^\p{L}\p{Nd}])(?:bearer|basic auth|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|password|passwd|private[_ -]?key|first[_ -]?name|last[_ -]?name|full[_ -]?name|contact[_ -]?name|personal data|jane doe|john doe|john smith|alice van smith)(?:$|[^\p{L}\p{Nd}])/u;
+const SK_CANDIDATE = /[sS][kK]-[A-Za-z0-9_-]{6,}/gu;
+const SK_BOUNDARY_ALNUM = /[\p{L}\p{Nd}]/u;
+const SK_DOMAIN_TOKEN = /^sk-[a-z0-9-]{6,60}$/u;
+const SK_KNOWN_KEY_PREFIX =
+  /^sk-(?:proj|svcacct|ant|live|test|admin|org|sess|none|or-v1)-/u;
+const HOST_PREFIX_CHARS_BEFORE_SK = /([A-Za-z0-9.-]*)$/u;
+const HOST_SUFFIX_LABELS_AFTER_SK = /^((?:\.[A-Za-z0-9-]+)+)/u;
+const MAX_PROVENANCE_URL_LENGTH = 2_048;
+const MAX_PROVENANCE_URL_INPUT_LENGTH = 4_096;
+
+/**
+ * 抓取来源页 provider 显式白名单（与 SQL raw_source_provider_source_url_valid_v1 保持一致）：
+ * 仅这 5 类允许 http 与清洗排序后的查询串；其余固定 API、model_web_search 及未来新增 provider
+ * 默认走严格 isStableSafeHttpsUrl（fail-closed）。
+ */
+export const RELAXED_PROVENANCE_PAGE_PROVIDERS: ReadonlySet<string> = new Set([
+  "directory",
+  "trade_fair",
+  "channel_catalog",
+  "public_web",
+  "registry",
+]);
+
+const STRIPPED_TRACKING_QUERY_KEYS: ReadonlySet<string> = new Set([
+  "fbclid",
+  "gclid",
+  "gbraid",
+  "wbraid",
+  "dclid",
+  "msclkid",
+  "twclid",
+  "li_fat_id",
+  "ttclid",
+  "yclid",
+  "igshid",
+  "wickedid",
+  "srsltid",
+  "gad_source",
+  "gad_campaignid",
+  "mc_cid",
+  "mc_eid",
+  "mkt_tok",
+  "_hsenc",
+  "_hsmi",
+  "hsctatracking",
+  "vero_id",
+  "oly_anon_id",
+  "oly_enc_id",
+  "rb_clickid",
+  "s_cid",
+  "sc_cid",
+  "icid",
+  "ncid",
+  "_ga",
+  "_gl",
+  "_gid",
+  "_gac",
+  "_ke",
+  "ref_src",
+  "ref_url",
+  "spm",
+  "from_spmid",
+]);
+
+const STRIPPED_EXACT_QUERY_KEYS: ReadonlySet<string> = new Set([
+  ...STRIPPED_TRACKING_QUERY_KEYS,
+  "jsessionid",
+  "phpsessid",
+  "aspsessionid",
+  "oscsid",
+  "zenid",
+  "sesskey",
+  "_wpnonce",
+  "cfid",
+  "cftoken",
+  "sid",
+  "sessid",
+  "sess",
+  "s_id",
+  "connect.sid",
+  "laravel_session",
+  "wp_session",
+  "__session",
+  "token",
+  "jwt",
+  "nonce",
+  "ticket",
+  "sig",
+  "signature",
+  "hmac",
+  "apikey",
+  "secret",
+  "passwd",
+  "password",
+  "passwort",
+  "pass",
+  "pwd",
+  "bearer",
+  "cookie",
+]);
+
+const STRIPPED_QUERY_KEY_PREFIX =
+  /^(?:utm_|hsa_|pk_|mtm_|matomo_|__cf_chl_|oauth|sso[_-])/u;
+
+const STRIPPED_QUERY_KEY_SUBSTRING =
+  /(?:sess|sid|token|nonce|signature|sig|auth|secret|password|passwd|passwort|api[_-]?key|access[_-]?key|x-amz-|x-goog-|csrf|xsrf|credential|jwt|cookie|viewstate|eventvalidation)/u;
+
+const STRIPPED_QUERY_KEY_BOUNDED =
+  /(?:^|[_.-])(?:pass|pwd|bearer|hmac|ticket|s_id|cfid|cftoken|zenid|oscsid|wpnonce)(?:$|[_.-])/u;
+
+const SESSION_FRAGMENT_RE =
+  /;(?:jsessionid|phpsessid|aspsessionid[a-z0-9]*|oscsid|zenid|cfid|cftoken|sess(?:ion)?(?:id|key)?|sid|token|auth(?:[_-]?token)?|nonce|csrf(?:[_-]?token)?|xsrf(?:[_-]?token)?|jwt|sig(?:nature)?)=/u;
+
+const PATH_SESSION_STRIP_RE =
+  /;(?:jsessionid|phpsessid|aspsessionid[a-z0-9]*|oscsid|zenid|cfid|cftoken|sess(?:ion)?(?:id|key)?|sid|token|auth(?:[_-]?token)?|nonce|csrf(?:[_-]?token)?|xsrf(?:[_-]?token)?|jwt|sig(?:nature)?)=[^/;]*/gu;
+
+const VALUE_SESSION_STRIP_RE =
+  /;(?:jsessionid|phpsessid|aspsessionid[a-z0-9]*|oscsid|zenid|cfid|cftoken|sess(?:ion)?(?:id|key)?|sid|token|auth(?:[_-]?token)?|nonce|csrf(?:[_-]?token)?|xsrf(?:[_-]?token)?|jwt|sig(?:nature)?)=[^;]*/gu;
 const CONTACT_LIKE_PHONE =
   /(?:^|[^\p{L}\p{Nd}])(?:\+?\p{Nd}[\s().-]*){7,}(?:$|[^\p{L}\p{Nd}])/u;
 const CONTROLLED_BUSINESS_TOKENS = new Set([
@@ -266,8 +386,89 @@ function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function prevCodePointChar(value: string, index: number): string {
+  const prevUnit = value.charCodeAt(index - 1);
+  if (prevUnit >= 0xdc00 && prevUnit <= 0xdfff && index >= 2) {
+    const lead = value.charCodeAt(index - 2);
+    if (lead >= 0xd800 && lead <= 0xdbff) {
+      return value.slice(index - 2, index);
+    }
+  }
+  return value[index - 1]!;
+}
+
+function isSkDomainHostnameOccurrence(
+  value: string,
+  token: string,
+  index: number,
+): boolean {
+  if (
+    !SK_DOMAIN_TOKEN.test(token) ||
+    token.endsWith("-") ||
+    SK_KNOWN_KEY_PREFIX.test(token)
+  ) {
+    return false;
+  }
+  const rest = token.slice(3);
+  if (
+    (rest.length >= 24 && !rest.includes("-")) ||
+    rest
+      .split("-")
+      .some((segment) => segment.length >= 16 && /[0-9]/u.test(segment))
+  ) {
+    return false;
+  }
+  const before = value.slice(Math.max(0, index - 255), index);
+  const after = value.slice(index + token.length, index + token.length + 255);
+  const suffixMatch = HOST_SUFFIX_LABELS_AFTER_SK.exec(after);
+  if (!suffixMatch) return false;
+  const right = suffixMatch[1]!;
+  if (/[A-Z]/u.test(right) || after[right.length] === "_") return false;
+
+  const prefixMatch = HOST_PREFIX_CHARS_BEFORE_SK.exec(before);
+  const left = prefixMatch ? prefixMatch[1]! : "";
+  if (/[A-Z]/u.test(left)) return false;
+  const charBeforeLeft =
+    before.length > left.length ? before[before.length - left.length - 1] : "";
+  if (charBeforeLeft === "_") return false;
+
+  const candidateHost = `${left}${token}${right}`;
+  if (
+    !validDomain(candidateHost) ||
+    /\.(?:[0-9]+|0x[0-9a-f]*)$/u.test(candidateHost)
+  ) {
+    return false;
+  }
+  const lastDot = candidateHost.lastIndexOf(".");
+  if (lastDot === -1) return false;
+  const tld = candidateHost.slice(lastDot + 1);
+  return FROZEN_ICANN_TLD_SET.has(tld);
+}
+
+export function hasSkSecretToken(value: string): boolean {
+  SK_CANDIDATE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SK_CANDIDATE.exec(value)) !== null) {
+    const start = match.index;
+    if (start > 0 && SK_BOUNDARY_ALNUM.test(prevCodePointChar(value, start))) {
+      SK_CANDIDATE.lastIndex = start + 1;
+      continue;
+    }
+    if (!isSkDomainHostnameOccurrence(value, match[0], start)) {
+      return true;
+    }
+    SK_CANDIDATE.lastIndex = start + 1;
+  }
+  return false;
+}
+
 export function isSecretFreeText(value: unknown): value is string {
-  return typeof value === "string" && !PII_OR_SECRET.test(value);
+  return (
+    typeof value === "string" &&
+    !(value.includes("@") && PII_EMAIL.test(value)) &&
+    !PII_SECRET_WORD.test(asciiLower(value)) &&
+    !hasSkSecretToken(value)
+  );
 }
 export function isProviderCompanyName(value: unknown): value is string {
   return (
@@ -303,10 +504,52 @@ function controlledTerms(value: unknown): string[] | null {
     : null;
 }
 
-function stableDecodedPath(pathname: string): string | null {
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/gu, (ch) => ch.toLowerCase());
+}
+
+function stripTrailingQueryBrackets(asciiLowerKey: string): string {
+  return asciiLowerKey.replace(/(?:\[[^\]]*\])+$/u, "");
+}
+
+function stripAsciiPatternUntilStable(
+  input: string,
+  globalPattern: RegExp,
+): string {
+  let current = input;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const lower = asciiLower(current);
+    globalPattern.lastIndex = 0;
+    let next = "";
+    let lastEnd = 0;
+    let matched = false;
+    let match: RegExpExecArray | null;
+    while ((match = globalPattern.exec(lower)) !== null) {
+      matched = true;
+      next += current.slice(lastEnd, match.index);
+      lastEnd = match.index + match[0].length;
+    }
+    if (!matched) return current;
+    next += current.slice(lastEnd);
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+function stableDecodedPath(
+  pathname: string,
+  rejectSessionFragment = false,
+): string | null {
   let current = pathname;
   for (let pass = 0; pass < 6; pass += 1) {
-    if (!isContactFreeText(current)) return null;
+    if (
+      /\p{Cc}/u.test(current) ||
+      (rejectSessionFragment && SESSION_FRAGMENT_RE.test(asciiLower(current))) ||
+      !isContactFreeText(current)
+    ) {
+      return null;
+    }
     let decoded: string;
     try {
       decoded = decodeURIComponent(current);
@@ -317,6 +560,155 @@ function stableDecodedPath(pathname: string): string | null {
     current = decoded;
   }
   return null;
+}
+
+function codepointCompare(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
+function isStrippedProvenanceQueryKey(key: string): boolean {
+  const lower = asciiLower(key);
+  const base = stripTrailingQueryBrackets(lower);
+  return (
+    STRIPPED_EXACT_QUERY_KEYS.has(base) ||
+    STRIPPED_QUERY_KEY_PREFIX.test(base) ||
+    STRIPPED_QUERY_KEY_SUBSTRING.test(lower) ||
+    STRIPPED_QUERY_KEY_BOUNDED.test(base)
+  );
+}
+
+type QueryComponentVerdict = "ok" | "drop_contact" | "reject";
+
+function inspectQueryComponent(component: string): QueryComponentVerdict {
+  if (
+    component.includes("%") ||
+    /\p{Cc}/u.test(component) ||
+    !isSecretFreeText(component)
+  ) {
+    return "reject";
+  }
+  if (CONTACT_LIKE_PHONE.test(component)) {
+    return "drop_contact";
+  }
+  return "ok";
+}
+
+/**
+ * 清洗并校验抓取来源页 provenance URL（名录页、列表页、详情页）：
+ * - 允许 http（端口为空或 80）与 https（端口为空或 443），默认端口归一省略；
+ * - 拒绝用户名、密码及 authority 中的 '@'；
+ * - 域名必须合法且不为数字/十六进制 IPv4 字面量；
+ * - 剥离路径段会话参数（如 ;jsessionid=...）与片段（#...），并拒绝解码后含控制字符或会话片段的路径；
+ * - 查询串按 ASCII 小写规则剥离跟踪类与会话/鉴权类参数（含末尾 [...] 数组括号与值内 ;jsessionid=/;token= 片段），
+ *   对仅触发长数字/电话形态的参数按参数剔除，保留其余合法参数；
+ * - 剩余参数按 (key, value) Unicode 码点序稳定排序；
+ * - 若带查询串的结果超过 2048 字节或仍触发电话形态，退回剥离整个查询串只保留洁净路径；
+ *   含邮箱、密钥、敏感词、控制字符或 %25 双重编码的输入一律直接拒收。
+ * 返回值即落库值，满足幂等性（normalize(normalize(u)) === normalize(u)）。
+ */
+export function normalizeProvenanceSourceUrl(value: unknown): string | null {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_PROVENANCE_URL_INPUT_LENGTH ||
+    /[\s\p{Cc}]/u.test(value) ||
+    /^https?:\/\/[^/?#]*@/iu.test(value)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username !== "" || parsed.password !== "") return null;
+  if (
+    (parsed.protocol === "http:" && parsed.port !== "" && parsed.port !== "80") ||
+    (parsed.protocol === "https:" && parsed.port !== "" && parsed.port !== "443")
+  ) {
+    return null;
+  }
+  const host = parsed.hostname.replace(/\.$/u, "").toLowerCase();
+  if (
+    !validDomain(host) ||
+    /\.(?:[0-9]+|0x[0-9a-f]*)$/u.test(host) ||
+    !isContactFreeText(host)
+  ) {
+    return null;
+  }
+  parsed.hostname = host;
+  parsed.port = "";
+  parsed.hash = "";
+
+  const cleanedPath = stripAsciiPatternUntilStable(
+    parsed.pathname,
+    PATH_SESSION_STRIP_RE,
+  );
+  if (SESSION_FRAGMENT_RE.test(asciiLower(cleanedPath))) return null;
+  parsed.pathname = cleanedPath;
+  if (stableDecodedPath(parsed.pathname, true) === null) return null;
+
+  const keptParams: Array<[string, string]> = [];
+  for (const [key, val] of parsed.searchParams.entries()) {
+    if (isStrippedProvenanceQueryKey(key)) continue;
+    const cleanedVal = stripAsciiPatternUntilStable(val, VALUE_SESSION_STRIP_RE);
+    if (SESSION_FRAGMENT_RE.test(asciiLower(cleanedVal))) return null;
+    const keyVerdict = inspectQueryComponent(key);
+    const valVerdict = inspectQueryComponent(cleanedVal);
+    if (keyVerdict === "reject" || valVerdict === "reject") {
+      return null;
+    }
+    if (keyVerdict === "drop_contact" || valVerdict === "drop_contact") {
+      continue;
+    }
+    keptParams.push([key, cleanedVal]);
+  }
+  keptParams.sort(
+    ([leftKey, leftVal], [rightKey, rightVal]) =>
+      codepointCompare(leftKey, rightKey) || codepointCompare(leftVal, rightVal),
+  );
+  if (keptParams.length === 0) {
+    parsed.search = "";
+  } else {
+    const sorted = new URLSearchParams();
+    for (const [key, val] of keptParams) {
+      sorted.append(key, val);
+    }
+    parsed.search = sorted.toString();
+  }
+
+  const checkAssembled = (
+    urlObj: URL,
+  ): { url: string; status: "ok" | "fallback" | "reject" } => {
+    const out = urlObj.toString();
+    if (/%25/iu.test(out) || !isSecretFreeText(out)) {
+      return { url: out, status: "reject" };
+    }
+    if (
+      out.length > MAX_PROVENANCE_URL_LENGTH ||
+      Buffer.byteLength(out, "utf8") > MAX_PROVENANCE_URL_LENGTH ||
+      CONTACT_LIKE_PHONE.test(out)
+    ) {
+      return { url: out, status: "fallback" };
+    }
+    return { url: out, status: "ok" };
+  };
+
+  let checked = checkAssembled(parsed);
+  if (checked.status === "reject") return null;
+  if (checked.status === "fallback") {
+    if (parsed.search === "") return null;
+    parsed.search = "";
+    checked = checkAssembled(parsed);
+    if (checked.status !== "ok") return null;
+  }
+  return checked.url;
+}
+
+export function isCanonicalProvenanceSourceUrl(value: unknown): value is string {
+  return typeof value === "string" && normalizeProvenanceSourceUrl(value) === value;
 }
 
 export function isStableSafeHttpsUrl(value: unknown): value is string {
@@ -457,7 +849,14 @@ function normalizeProvenance(
       return null;
     }
   }
-  if (!isStableSafeHttpsUrl(sourceUrl)) {
+  if (RELAXED_PROVENANCE_PAGE_PROVIDERS.has(providerKey)) {
+    const normalizedSourceUrl = normalizeProvenanceSourceUrl(sourceUrl);
+    if (!normalizedSourceUrl) {
+      reject?.("provenance.sourceUrl");
+      return null;
+    }
+    sourceUrl = normalizedSourceUrl;
+  } else if (!isStableSafeHttpsUrl(sourceUrl)) {
     reject?.("provenance.sourceUrl");
     return null;
   }
@@ -603,11 +1002,15 @@ function normalizeAttributes(
     };
   }
   if (providerKey === "directory") {
+    const normalizedDetailUrl =
+      input.detail_url == null
+        ? undefined
+        : normalizeProvenanceSourceUrl(input.detail_url);
     const checks = [
       [keysWithin(input, ["detail_url", "listing_location", "source_class", "source_directory", "source_kind"]), "attributes.keys"],
       [validDomain(input.source_directory), "attributes.source_directory"],
       [input.source_class === "industry_data", "attributes.source_class"],
-      [input.detail_url == null || isStableSafeHttpsUrl(input.detail_url), "attributes.detail_url"],
+      [input.detail_url == null || normalizedDetailUrl !== null, "attributes.detail_url"],
     ] as const;
     const failed = checks.filter(([passed]) => !passed);
     if (failed.length) {
@@ -617,8 +1020,8 @@ function normalizeAttributes(
     return {
       source_kind: "directory",
       source_directory: input.source_directory,
-      ...(typeof input.detail_url === "string"
-        ? { detail_url: input.detail_url }
+      ...(typeof normalizedDetailUrl === "string"
+        ? { detail_url: normalizedDetailUrl }
         : {}),
       source_class: input.source_class,
     };
