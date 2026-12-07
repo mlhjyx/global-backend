@@ -1545,9 +1545,12 @@ export function normalizeOfficialIndustryCode(rawCode: string): NormalizedIndust
     return { raw: rawCode, scheme: 'isic4', naceKeys: [div], division: div };
   }
 
-  // 2. NACE Rev.2 / 2.1、NAF Rev.2、UK SIC 2007、德国 WZ 2008（允许前缀 NACE/NAF/SIC/WZ 及段字母 C）
-  const strippedPrefix = trimmed.replace(/^(?:nace|naf|uk-?sic|sic|wz)[-:\s_.]*/iu, '');
-  const naceMatch = /^[A-U]?(\d{2})(?:\.(\d)(?:(\d)(?:\.\d)?)?|(\d)(\d)?(\d)?)?[A-Z]?$/iu.exec(
+  // 2. NACE Rev.2 / 2.1、NAF Rev.2 / APE、UK SIC 2007、德国 WZ 2008、意 ATECO / 荷 SBI / 西 CNAE（允许前缀及段字母 C）
+  const strippedPrefix = trimmed.replace(
+    /^(?:nace|naf|ape|uk-?sic|sic|wz|ateco|sbi|cnae)[-:\s_.]*/iu,
+    '',
+  );
+  const naceMatch = /^[A-U]?(\d{2})(?:\.(\d)(?:(\d)(?:\.\d{1,2})?)?|(\d)(\d)?(\d)?)?\s*[A-Z]?$/iu.exec(
     strippedPrefix,
   );
   if (!naceMatch) {
