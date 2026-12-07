@@ -5,8 +5,32 @@ import {
   piiKeyConfigured,
 } from '../compliance/pii-crypto';
 import { projectLegacyStatus, type EmailVerificationState } from './contact-point-verification-state';
+import { safeNonSocialSourceUrl } from './contact-provenance';
 
 const PII_POINT_TYPES = new Set(['email', 'phone', 'linkedin']);
+
+function safePointSourceUrl(type: string, raw: string | undefined): string | undefined {
+  if (type === 'linkedin') return undefined;
+  return safeNonSocialSourceUrl(raw);
+}
+
+/**
+ * 仅补空 `contact_point.source_url`：绝不覆盖已有非空来源 URL、绝不触碰四态/分类列、
+ * 绝不把领英/Xing 个人主页 URL 明文写入 `source_url`。
+ */
+async function backfillContactPointSourceUrl(
+  tx: Prisma.TransactionClient,
+  pointId: string,
+  sourceUrl: string | undefined,
+  currentSourceUrl?: string | null,
+): Promise<void> {
+  if (!sourceUrl || currentSourceUrl) return;
+  if (typeof tx.contactPoint.updateMany !== 'function') return;
+  await tx.contactPoint.updateMany({
+    where: { id: pointId, sourceUrl: null },
+    data: { sourceUrl },
+  });
+}
 
 function resolveObservedAt(observedAt?: Date): Date {
   return observedAt instanceof Date && !Number.isNaN(observedAt.getTime())
@@ -85,15 +109,16 @@ export interface ObservedContactPointInput {
 
 /**
  * 观察型写入（发现链路）：按 (contactId, type, value) 幂等 upsert；重复观测**不覆盖**
- * 既有来源、分类与四态列，仅单调推进 `last_seen_at`。新建时四态列走 DB 默认（UNKNOWN、
- * confidence NULL、next_reverify_at NULL）——发现阶段不做验证断言；仅当调用方显式传入
- * `nextReverifyAt` 时落初始排期。
+ * 既有来源、分类与四态列，仅单调推进 `last_seen_at` 并补空 `source_url`（领英及社媒个人主页 URL 永不写明文）。
+ * 新建时四态列走 DB 默认（UNKNOWN、confidence NULL、next_reverify_at NULL）——发现阶段不做验证断言；
+ * 仅当调用方显式传入 `nextReverifyAt` 时落初始排期。
  */
 export async function upsertObservedContactPoint(
   tx: Prisma.TransactionClient,
   input: ObservedContactPointInput,
 ): Promise<void> {
   const seenAt = resolveObservedAt(input.observedAt);
+  const safeUrl = safePointSourceUrl(input.type, input.sourceUrl);
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   if (candidates && typeof tx.contactPoint.findFirst === 'function') {
     const existing = await tx.contactPoint.findFirst({
@@ -103,10 +128,11 @@ export async function upsertObservedContactPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, lastSeenAt: true },
+      select: { id: true, lastSeenAt: true, sourceUrl: true },
     });
     if (existing) {
       await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
+      await backfillContactPointSourceUrl(tx, existing.id, safeUrl, existing.sourceUrl);
       return;
     }
   }
@@ -126,18 +152,19 @@ export async function upsertObservedContactPoint(
       ...(input.emailType ? { emailType: input.emailType } : {}),
       ...(input.verificationMethod ? { verificationMethod: input.verificationMethod } : {}),
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
-      ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
+      ...(safeUrl ? { sourceUrl: safeUrl } : {}),
     },
-    select: { id: true, lastSeenAt: true },
+    select: { id: true, lastSeenAt: true, sourceUrl: true },
   });
   if (row?.id) {
     await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
+    await backfillContactPointSourceUrl(tx, row.id, safeUrl, row.sourceUrl);
   }
 }
 
 /**
- * 同一联系人观测命中既有 `dedupe_key` 短路时使用：不新建行、不改来源/分类/四态，
- * 仅对已存在的匹配联系点单调推进 `last_seen_at`。
+ * 同一联系人观测命中既有 `dedupe_key` 短路时使用：不新建行、不改既有来源/分类/四态，
+ * 仅对已存在的匹配联系点单调推进 `last_seen_at` 并按需补空 `source_url`（排除领英/社媒个人主页）。
  */
 export async function touchObservedContactPointLastSeenAt(
   tx: Prisma.TransactionClient,
@@ -147,10 +174,12 @@ export async function touchObservedContactPointLastSeenAt(
     type: string;
     value: string;
     observedAt?: Date;
+    sourceUrl?: string;
   },
 ): Promise<void> {
   if (typeof tx.contactPoint.findFirst !== 'function') return;
   const seenAt = resolveObservedAt(input.observedAt);
+  const safeUrl = safePointSourceUrl(input.type, input.sourceUrl);
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   const existing = await tx.contactPoint.findFirst({
     where: {
@@ -159,10 +188,11 @@ export async function touchObservedContactPointLastSeenAt(
       value: candidates ? { in: candidates } : input.value,
     },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, lastSeenAt: true },
+    select: { id: true, lastSeenAt: true, sourceUrl: true },
   });
   if (existing) {
     await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
+    await backfillContactPointSourceUrl(tx, existing.id, safeUrl, existing.sourceUrl);
   }
 }
 

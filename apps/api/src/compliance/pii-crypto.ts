@@ -49,6 +49,7 @@ export const PII_PURPOSE = Object.freeze({
   SOURCE_CHANNEL_EMAIL: 'SourceChannelRecord.email',
   SOURCE_CHANNEL_PHONE: 'SourceChannelRecord.phone',
   CONTACT_DEDUPE_KEY: 'CanonicalContact.dedupeKey',
+  PERSON_CLUSTER_KEY: 'CanonicalContact.personClusterKey',
   DOMAIN_BLIND_KEY: 'ContactPoint.domainBlindKey',
   PATENT_INVENTOR_KEY: 'PatentInventorCache.inventorNameKey',
   SOURCE_ENTITY_CONTACT: 'SourceEntity.contact',

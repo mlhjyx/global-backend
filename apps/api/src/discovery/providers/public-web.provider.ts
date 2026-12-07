@@ -1551,6 +1551,12 @@ export function buildPublicContacts(
         sourcePage: personSourcePage,
         emailSourcePage: item.sourcePage,
         observedAt,
+        acquisitionMethod: item.ocrEvidence ? 'image_ocr_verified' : 'page_deterministic',
+        identityConfidence: item.ocrEvidence ? 85 : 90,
+        roleStatus: matched.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
+        ...(item.ocrEvidence?.freshness_date
+          ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
+          : {}),
         ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
         ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
       });
@@ -1584,6 +1590,12 @@ export function buildPublicContacts(
       sourcePage: item.sourcePage,
       emailSourcePage: item.sourcePage,
       observedAt,
+      acquisitionMethod: 'email_derived_pending',
+      identityConfidence: 40,
+      roleStatus: 'UNKNOWN_NEEDS_ENRICH',
+      ...(item.ocrEvidence?.freshness_date
+        ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
+        : {}),
       ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
       ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
     });
