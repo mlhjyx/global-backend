@@ -1,0 +1,1875 @@
+/**
+ * P0 三要素公司匹配器与判定技术证据包构造器（纯函数，对接 canonical_company 与 evidence-bundle.ts）。
+ *
+ * 对标《P0 专利本地子集与名称归一技术规格》§4.4、§4.5、§6.2 第 5 项及 #1328 独立审查裁定：
+ *  1. 要素一（名称与主体性质严格门）：
+ *     - 自动剔除高校科研院所与已识别自然人主体；
+ *     - 控股壳（`ip_holding_shell`）一律封顶 `PENDING_DOMAIN_TECH_VERIFY`，仅当存在真实的同族运营实体链接
+ *       （`operatingAssigneeDictId` 且 `shellPenetrationMethod = 'family_co_assignee'`）且该运营实体自身独立通过三要素时，
+ *       才将自动匹配归属到该运营实体；次佳候选排除只认真实 `operatingAssigneeDictId` 链接（以及无国别 EP/WO 同名企业变体）；
+ *     - 括号别名命中（如子公司原始名含母集团简称 `VOITH PAPER GMBH & CO KG (VOITH)`）一律封顶 `PENDING_DOMAIN_TECH_VERIFY`；
+ *     - 2～4 词无商业后缀、无组织词的疑似个人裸名（覆盖墨西哥/西班牙常见 4 词双姓人名）、全由通用商业/行业词组成的名称、
+ *       以及 2 个字母以内的拉丁短商号，一律封顶 `PENDING_DOMAIN_TECH_VERIFY`；
+ *     - ASCII 折叠（`ae/oe/ue -> a/o/u`）仅在任一侧原文含变音/重音符时允许视作精确一致，防 `Fuel Tech` 与 `Ful Tech` 误并；
+ *     - 当本地专利字典构建时间早于 #1334（2026-12-07T09:58:23Z）时，含日文假名或韩文谚文的候选一律封顶 `PENDING_DOMAIN_TECH_VERIFY`。
+ *  2. 要素二（国家/地区双向已知且一致）：
+ *     - 规范化 `UK -> GB`、`EL -> GR`；`secondaryOperatingCountry` 仅用于展示，绝不参与国别一致判定；
+ *     - 双方均有两位国家码但无交集时判 `REJECTED_COUNTRY_CONFLICT`；任一侧缺失明确国别一律封顶 `PENDING_DOMAIN_TECH_VERIFY`。
+ *  3. 要素三（官网域名有效 + 强技术证据二选一）：
+ *     - 自动匹配（`MATCHED_AUTO`）必须具备以下两项强证据之一：
+ *       ① 官方行业代码（NACE Rev.2/2.1、ISIC Rev.4、UK SIC、NAF、WZ）经本地固化官方 IPC–NACE 对照表
+ *          （ECOOM / KU Leuven & Fraunhofer ISI, DOI 10.5281/zenodo.22937267, CC BY 4.0）映射后，
+ *          命中候选占比 >= 30% 的主导 CPC/IPC 主分类；
+ *       ② 公司产品关键词与代表专利的标题或摘要存在直接整词重合（至少 2 个独立非停用实词）。
+ *     - 原有的自由文本 CPC 宏观部类词干映射**仅用于判断明确跨行业冲突**（要求单一部类专属词干 >= 2 个且零交集），
+ *       绝不再用于放行 `MATCHED_AUTO`。
+ */
+
+import { parse as parseDomain } from 'tldts';
+import { normalizeDomain } from '../discovery/identity';
+import { trigramDice } from '../registry/merge';
+import {
+  CPC_DEFINITION_SOURCE_METADATA,
+  CPC_OFFICIAL_MACRO_SECTOR_RECORDS,
+  describeCpcCodesWithOfficialTitles,
+  lookupOfficialCpcTitle,
+  stemCpcEnglishToken,
+  type CpcClassificationLabel,
+} from './cpc-official-catalog.generated';
+import {
+  lookupOfficialIpcPrefixesForIndustryCodes,
+  matchesOfficialIpcPrefixSet,
+} from './ipc-nace-concordance.generated';
+import {
+  expandMultiLangChars,
+  normalizePatentAssignee,
+  type PatentEntityKind,
+  type ShellPenetrationMethod,
+} from './patent-name-normalizer';
+
+export const PATENT_CC_BY_ATTRIBUTION =
+  '"Google Patents Public Data" by IFI CLAIMS Patent Services and Google, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); filtered and normalized';
+
+/**
+ * 专利主分类在某一官方行业映射或宏观 CPC 技术域达到自动匹配资格的最低占比阈值（30%）。
+ */
+export const MIN_DOMINANT_CPC_DOMAIN_SHARE = 0.3;
+
+export type PatentCompanyMatchStatus =
+  | 'MATCHED_AUTO'
+  | 'PENDING_DOMAIN_TECH_VERIFY'
+  | 'SKIPPED_SUBSET_UNAVAILABLE'
+  | 'REJECTED_INVALID_DOMAIN'
+  | 'REJECTED_NO_CANDIDATE'
+  | 'REJECTED_NON_CORPORATE_ASSIGNEE'
+  | 'REJECTED_LOW_NAME_SIMILARITY'
+  | 'REJECTED_AMBIGUOUS_MARGIN'
+  | 'REJECTED_COUNTRY_CONFLICT'
+  | 'REJECTED_TECH_MISMATCH';
+
+export interface CandidateCompanyForPatentMatch {
+  readonly name: string;
+  readonly legalNames?: ReadonlyArray<string>;
+  readonly country?: string | null;
+  readonly domain?: string | null;
+  readonly industry?: string | null;
+  /** 官方行业分类码（如 NACE `28.93`、`isic-2813`、UK SIC `28130`、NAF `28.13Z`） */
+  readonly industryCode?: string | null;
+  /** 多行业码场景下的官方行业分类码数组 */
+  readonly industryCodes?: ReadonlyArray<string>;
+  readonly productKeywords?: ReadonlyArray<string>;
+}
+
+export interface RepresentativePatentItem {
+  readonly publicationNumber: string;
+  readonly title: string | null;
+  readonly abstractSnippet?: string | null;
+  readonly filingDate: number | null;
+  readonly publicationDate: number | null;
+  readonly googlePatentsUrl: string;
+  readonly primaryCpc?: string | null;
+  readonly primaryCpcSubclassTitle?: string | null;
+  readonly entityStatus?: string | null;
+  readonly pctNumber?: string | null;
+  readonly researchTopTerms?: ReadonlyArray<string>;
+  readonly researchSimilarPubNumbers?: ReadonlyArray<string>;
+}
+
+export interface AssigneeCandidateForMatch {
+  readonly id: number;
+  readonly nameNorm: string;
+  readonly nameNormAsciiFold: string | null;
+  readonly groupBrandStem: string;
+  readonly resolvedCountry: string;
+  readonly hasLegalForm?: boolean;
+  readonly entityKind: PatentEntityKind;
+  readonly isNaturalPerson: boolean;
+  readonly rawNameVariants: ReadonlyArray<string>;
+  readonly inferredOperatingCountry: string | null;
+  readonly secondaryOperatingCountry: string | null;
+  readonly operatingAssigneeDictId: number | null;
+  readonly shellPenetrationMethod?: ShellPenetrationMethod | null;
+  readonly shellUnresolved: boolean;
+  readonly totalPubCount: number;
+  readonly familyCount: number;
+  readonly recentPubCount: number;
+  readonly latestFilingDate: number | null;
+  readonly topCpcCodes: ReadonlyArray<string>;
+  readonly topIpcCodes: ReadonlyArray<string>;
+  readonly primaryCpcPrefixCounts?: Readonly<Record<string, number>>;
+  readonly representativePatents?: ReadonlyArray<RepresentativePatentItem>;
+}
+
+export interface PatentMatchOptions {
+  /**
+   * 字典构建时间早于 #1334（2026-12-07T09:58:23Z）时为 true：
+   * 名称含日文假名或韩文谚文的候选一律封顶 PENDING_DOMAIN_TECH_VERIFY，字典全量重建后自动解除。
+   */
+  readonly legacyKanaHangulDict?: boolean;
+  /**
+   * 候选检索结果因条数上限被截断时为 true：封顶 PENDING_DOMAIN_TECH_VERIFY 防止漏看次佳候选导致 margin 虚高。
+   */
+  readonly candidatesTruncated?: boolean;
+}
+
+export interface GooglePatentsEvidenceSourcePayload {
+  readonly source_page: string;
+  readonly _ts: string;
+  readonly match_confidence: number;
+  readonly applicant_name: string;
+  readonly patent_count: number;
+  readonly family_count: number;
+  readonly recent_patent_count: number;
+  readonly cpc_codes: string[];
+  readonly cpc_subclass_labels: CpcClassificationLabel[];
+  readonly ipc_codes: string[];
+  readonly latest_filing_year: number | null;
+  readonly representative_patents: RepresentativePatentItem[];
+  readonly attribution: string;
+}
+
+export interface PatentCompanyMatchOutcome {
+  readonly status: PatentCompanyMatchStatus;
+  readonly matchedAssigneeId: number | null;
+  readonly matchedApplicantName: string | null;
+  readonly nameScore: number;
+  readonly margin: number;
+  readonly resolvedCompanyCountry: string | null;
+  readonly matchedAssigneeCountries: string[];
+  readonly techOverlapDomains: string[];
+  readonly nonCorporateCandidateCount: number;
+  readonly reason: string;
+  readonly evidenceSource: GooglePatentsEvidenceSourcePayload | null;
+}
+
+const NON_CORPORATE_DOMAIN_HOSTS = new Set<string>([
+  'linkedin.com',
+  'facebook.com',
+  'instagram.com',
+  'twitter.com',
+  'x.com',
+  'youtube.com',
+  'tiktok.com',
+  'wikipedia.org',
+  'wikidata.org',
+  'bloomberg.com',
+  'dnb.com',
+  'zoominfo.com',
+  'crunchbase.com',
+  'kompass.com',
+  'europages.com',
+  'europages.de',
+  'europages.fr',
+  'europages.it',
+  'wlw.de',
+  'gelbeseiten.de',
+  'pagesjaunes.fr',
+  'paginegialle.it',
+  'yell.com',
+  'alibaba.com',
+  'made-in-china.com',
+  'globalsources.com',
+  'amazon.com',
+  'amazon.de',
+  'amazon.co.uk',
+  'ebay.com',
+  'ebay.de',
+  'sedoparking.com',
+  'hugedomains.com',
+  'afternic.com',
+  'dan.com',
+  'bodis.com',
+  'parkingcrew.net',
+  // 免费建站/博客/托管域（S12）
+  'wixsite.com',
+  'blogspot.com',
+  'github.io',
+  'wordpress.com',
+  'squarespace.com',
+  'weebly.com',
+  'webflow.io',
+  'netlify.app',
+  'vercel.app',
+  'pages.dev',
+  'jimdofree.com',
+  'strikingly.com',
+  'myshopify.com',
+  'godaddysites.com',
+  'carrd.co',
+  'tumblr.com',
+  'medium.com',
+]);
+
+const FREE_HOSTING_SUBDOMAIN_PREFIXES = ['sites.google.com'];
+
+const NATIONAL_CCTLD_TO_COUNTRY: Readonly<Record<string, string>> = {
+  de: 'DE',
+  fr: 'FR',
+  it: 'IT',
+  nl: 'NL',
+  es: 'ES',
+  ch: 'CH',
+  at: 'AT',
+  be: 'BE',
+  se: 'SE',
+  pl: 'PL',
+  ca: 'CA',
+  jp: 'JP',
+  mx: 'MX',
+  uk: 'GB',
+  lu: 'LU',
+  ie: 'IE',
+  dk: 'DK',
+  fi: 'FI',
+  no: 'NO',
+  pt: 'PT',
+  cz: 'CZ',
+  sk: 'SK',
+  hu: 'HU',
+  ro: 'RO',
+  bg: 'BG',
+  gr: 'GR',
+  hr: 'HR',
+  si: 'SI',
+  lt: 'LT',
+  lv: 'LV',
+  ee: 'EE',
+  au: 'AU',
+  nz: 'NZ',
+  tr: 'TR',
+  br: 'BR',
+  my: 'MY',
+  cn: 'CN',
+  in: 'IN',
+  kr: 'KR',
+  sg: 'SG',
+  il: 'IL',
+  za: 'ZA',
+  ar: 'AR',
+  cl: 'CL',
+};
+
+const COUNTRY_CODE_ALIASES: Readonly<Record<string, string>> = {
+  UK: 'GB',
+  EL: 'GR',
+};
+
+function normalizeIsoCountryCode(raw?: string | null): string | null {
+  const upper = (raw ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(upper)) return null;
+  if (upper === 'EP' || upper === 'WO') return null;
+  return COUNTRY_CODE_ALIASES[upper] ?? upper;
+}
+
+// 仅保留纯国家/洲际地理修饰尾词（且命中时只作 0.92 候选提示，封顶 PENDING_DOMAIN_TECH_VERIFY）
+const PURE_GEO_TAIL_TOKENS = new Set<string>([
+  'deutschland',
+  'germany',
+  'europe',
+  'uk',
+  'italia',
+  'italy',
+  'france',
+  'espana',
+  'spain',
+  'nederland',
+  'netherlands',
+  'schweiz',
+  'switzerland',
+  'oesterreich',
+  'austria',
+  'belgium',
+  'belgique',
+  'sverige',
+  'sweden',
+  'polska',
+  'poland',
+  'mexico',
+  'usa',
+  'canada',
+  'japan',
+]);
+
+// 专利标题与企业泛化介绍中的通用工程/商业停用词，严禁凭这些词判定产品技术相关性或触发跨界误撞
+const GENERIC_TECH_STOPWORDS = new Set<string>([
+  'system',
+  'systems',
+  'systeme',
+  'device',
+  'devices',
+  'method',
+  'methods',
+  'apparatus',
+  'machine',
+  'machines',
+  'machin',
+  'equipment',
+  'equip',
+  'unit',
+  'units',
+  'control',
+  'controller',
+  'controllers',
+  'controll',
+  'module',
+  'modules',
+  'assembly',
+  'assemblies',
+  'process',
+  'processes',
+  'processing',
+  'industrial',
+  'industry',
+  'industries',
+  'automatic',
+  'automated',
+  'automation',
+  'automat',
+  'smart',
+  'digital',
+  'electronic',
+  'electronics',
+  'electric',
+  'electrical',
+  'electr',
+  'mechanical',
+  'component',
+  'components',
+  'product',
+  'products',
+  'solution',
+  'solutions',
+  'technology',
+  'technologies',
+  'techn',
+  'technik',
+  'material',
+  'materials',
+  'element',
+  'elements',
+  'structure',
+  'structures',
+  'mechanism',
+  'instrument',
+  'instruments',
+  'arrangement',
+  'manufacturing',
+  'manufacture',
+  'manufactur',
+  'manufacturer',
+  'manufacturers',
+  'machinery',
+  'production',
+  'application',
+  'applications',
+  'service',
+  'services',
+  'sensor',
+  'sensors',
+  'sens',
+  'tool',
+  'tools',
+  'part',
+  'parts',
+  'supply',
+  'supplies',
+  'international',
+  'global',
+  'group',
+  'basic',
+  'related',
+  'relat',
+  'repair',
+  'development',
+  'develop',
+  'distribution',
+  'distribut',
+  'management',
+  'manage',
+  'operation',
+  'operations',
+  'operat',
+  'performing',
+  'perform',
+  'treating',
+  'treat',
+  'quality',
+  'custom',
+  'standard',
+  'standards',
+  'complete',
+  'complet',
+  'universal',
+  'means',
+  'mean',
+  'goods',
+  'good',
+  'advanced',
+  'advanc',
+  // #1328 审查实测确认的 NACE/行业描述高频噪声词与误撞词干
+  'producer',
+  'producers',
+  'produc',
+  'office',
+  'offices',
+  'offic',
+  'interior',
+  'interiors',
+  'interi',
+  'mobile',
+  'mobil',
+  'program',
+  'programming',
+  'programmable',
+  'programm',
+  'programmabl',
+  'record',
+  'recorded',
+  'recording',
+  'reproduction',
+  'reproduct',
+  'employment',
+  'employ',
+  'pension',
+  'pensions',
+  'pens',
+  'road',
+  'roads',
+  'construction',
+  'construct',
+  'drive',
+  'drives',
+  'driving',
+  'driv',
+  'bearing',
+  'bearings',
+  'bear',
+  'semi',
+  'fabricate',
+  'fabricated',
+  'fabrication',
+  'fabricat',
+  'preserve',
+  'preserving',
+  'preservation',
+  'preserv',
+  'restaurant',
+  'restaurants',
+  'panel',
+  'panels',
+  'line',
+  'lines',
+  'solar',
+  'shoe',
+  'shoes',
+  'design',
+  'retail',
+  'wholesale',
+  'trading',
+  'agency',
+  'advisory',
+  'consultancy',
+  'consulting',
+  'staffing',
+  'temporary',
+  'freight',
+  'transport',
+  'forwarding',
+  'storage',
+  'warehousing',
+  'brokerage',
+  'financial',
+  'general',
+  'purpose',
+  'special',
+  'residential',
+  'building',
+  'buildings',
+  'activity',
+  'activities',
+  'media',
+  'technical',
+  'preparation',
+  'preparations',
+  'preparat',
+  'accessory',
+  'accessories',
+  'accessori',
+  'trailer',
+  'trailers',
+  'installation',
+  'install',
+  'maintenance',
+  'mainten',
+  'power',
+  'energy',
+  'data',
+  'information',
+  'work',
+  'working',
+  'handling',
+  'handl',
+  'cutting',
+  'cutt',
+  'forming',
+  'form',
+  'shaping',
+  'shap',
+  'testing',
+  'test',
+  'measuring',
+  'measur',
+  'light',
+  'heat',
+  'water',
+  'fluid',
+  'metal',
+  'metals',
+  'plastic',
+  'plastics',
+  'rubber',
+  'wood',
+  'paper',
+  'glass',
+  'stone',
+  'vorrichtung',
+  'verfahren',
+  'anlage',
+  'anlagen',
+  'geraet',
+  'geraete',
+]);
+
+// M2：常见纯通用商业/行业公司名词表（公司名所有词均落入此表或停用词/地理词时，封顶 PENDING 防同名小企业误并）
+const GENERIC_COMPANY_NAME_TOKENS = new Set<string>([
+  ...GENERIC_TECH_STOPWORDS,
+  ...PURE_GEO_TAIL_TOKENS,
+  'precision',
+  'engineering',
+  'engineer',
+  'engineers',
+  'tech',
+  'national',
+  'european',
+  'united',
+  'modern',
+  'commercial',
+  'business',
+  'enterprise',
+  'enterprises',
+  'holding',
+  'holdings',
+  'capital',
+  'partner',
+  'partners',
+  'associate',
+  'associates',
+  'venture',
+  'ventures',
+  'research',
+  'works',
+  'factory',
+  'tooling',
+  'dynamics',
+  'mechanics',
+  'optics',
+  'robotics',
+  'hydraulics',
+  'pneumatics',
+  'thermal',
+  'automotive',
+  'aerospace',
+  'furniture',
+  'textile',
+  'textiles',
+  'food',
+  'foods',
+  'beverage',
+  'beverages',
+  'packaging',
+  'printing',
+  'software',
+  'network',
+  'networks',
+  'communication',
+  'communications',
+  'telecom',
+  'security',
+  'safety',
+  'environmental',
+  'green',
+  'clean',
+  'medical',
+  'pharma',
+  'chemical',
+  'chemicals',
+  'logistics',
+  'trade',
+  'euro',
+  'nord',
+  'sued',
+  'ost',
+  'west',
+  'north',
+  'south',
+  'east',
+  'central',
+  'pacific',
+  'atlantic',
+  'american',
+  'british',
+  'german',
+  'french',
+  'italian',
+  'dutch',
+  'swiss',
+  'spanish',
+  'pro',
+  'plus',
+  'prime',
+  'first',
+  'best',
+  'top',
+  'new',
+  'direct',
+  'express',
+  'total',
+  'integrated',
+  'innovative',
+  'innovation',
+  'innovations',
+  'creative',
+  'concept',
+  'concepts',
+  'project',
+  'projects',
+  'supply',
+  'sales',
+  'marketing',
+  'digital',
+  'online',
+  'cloud',
+  'it',
+]);
+
+// 西语/欧陆常见人名连接介词（不计入独立姓名实词，用于识别 4 词及以上双姓自然人）
+const PERSON_NAME_PARTICLES = new Set<string>([
+  'de',
+  'del',
+  'la',
+  'las',
+  'los',
+  'y',
+  'da',
+  'do',
+  'dos',
+  'das',
+  'van',
+  'von',
+  'der',
+  'den',
+  'di',
+  'du',
+]);
+
+const KANA_OR_HANGUL_RE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const HAS_UMLAUT_OR_DIACRITIC_RE = /[äöüßÄÖÜæøåÆØÅ]|[\u0300-\u036f]/u;
+
+function hasDiacriticOrUmlaut(raw: string): boolean {
+  return (
+    /[äöüßÄÖÜæøåÆØÅ]/u.test(raw) ||
+    HAS_UMLAUT_OR_DIACRITIC_RE.test(raw.normalize('NFD'))
+  );
+}
+
+export interface CpcMacroSectorDefinition {
+  readonly id: string;
+  readonly sectionSymbol: string;
+  readonly officialCpcSource: string;
+  readonly cpcPrefixes: ReadonlyArray<string>;
+  readonly stemSet: ReadonlySet<string>;
+  readonly bigramSet: ReadonlySet<string>;
+  readonly zhTerms: ReadonlyArray<string>;
+}
+
+/**
+ * 基于 BigQuery `patents-public-data.cpc.definition` 官方定义快照（`lastModifiedTime = 2026-06-01T21:25:12.711Z`，
+ * 254,274 行，本地快照 SHA-256 `38e67da4eb7b4f631250663f32e276b846ab69e10802be89fda9d5a14b53684c`）
+ * 按 level=2 部、level=4 大类、level=5 小类层级自动生成的 22 个官方宏观技术部类。
+ * 注意：该映射表仅用于跨行业明确冲突检测（`REJECTED_TECH_MISMATCH`），不再用于放行 `MATCHED_AUTO`。
+ */
+export const CPC_OFFICIAL_MACRO_SECTORS: ReadonlyArray<CpcMacroSectorDefinition> =
+  CPC_OFFICIAL_MACRO_SECTOR_RECORDS.map((rec) => ({
+    id: rec.id,
+    sectionSymbol: rec.sectionSymbol,
+    officialCpcSource: `${CPC_DEFINITION_SOURCE_METADATA.sourceTable} (${CPC_DEFINITION_SOURCE_METADATA.sourceLastModifiedIso}, sha256=${CPC_DEFINITION_SOURCE_METADATA.snapshotSha256.slice(0, 12)}): ${rec.officialSubsectionHeading}`,
+    cpcPrefixes: [...rec.subclassSymbols, ...rec.classSymbols],
+    stemSet: new Set(rec.officialTitleStems),
+    bigramSet: new Set(rec.officialTitleBigrams),
+    zhTerms: rec.officialHeadingZhTerms,
+  }));
+
+// 仅保留在 22 个宏观部类中**唯一归属某 1 个部类**且非通用停用词的专属词干，防止多义/跨部类词干触发误拒
+const EXCLUSIVE_SECTOR_STEM_TO_SECTOR: ReadonlyMap<string, string> = (() => {
+  const stemToSectors = new Map<string, string[]>();
+  for (const sector of CPC_OFFICIAL_MACRO_SECTORS) {
+    for (const st of sector.stemSet) {
+      if (st.length < 4 || GENERIC_TECH_STOPWORDS.has(st)) continue;
+      const arr = stemToSectors.get(st) ?? [];
+      arr.push(sector.id);
+      stemToSectors.set(st, arr);
+    }
+  }
+  const unique = new Map<string, string>();
+  for (const [st, sectors] of stemToSectors.entries()) {
+    if (sectors.length === 1) {
+      unique.set(st, sectors[0]!);
+    }
+  }
+  return unique;
+})();
+
+// 预编译前缀长度倒序索引：4 位官方小类优先命中，其次回退 3 位官方大类（兼容如 H01L 历史编码归入 H01）
+const SORTED_CPC_PREFIX_BINDINGS: ReadonlyArray<{
+  readonly prefix: string;
+  readonly sectorId: string;
+}> = CPC_OFFICIAL_MACRO_SECTORS.flatMap((sector) =>
+  sector.cpcPrefixes.map((prefix) => ({
+    prefix: prefix.toUpperCase(),
+    sectorId: sector.id,
+  })),
+).sort((a, b) => b.prefix.length - a.prefix.length);
+
+export function mapCpcCodeToOfficialSector(rawCode: string): string | null {
+  const clean = rawCode.replace(/\s+/gu, '').toUpperCase();
+  if (!clean || clean.startsWith('Y')) return null;
+  for (const item of SORTED_CPC_PREFIX_BINDINGS) {
+    if (clean.startsWith(item.prefix)) {
+      return item.sectorId;
+    }
+  }
+  return null;
+}
+
+export function validateCorporateDomain(rawDomain?: string | null): {
+  valid: boolean;
+  normalizedDomain: string | null;
+  inferredCountry: string | null;
+} {
+  const normalized = normalizeDomain(rawDomain);
+  if (!normalized) {
+    return { valid: false, normalizedDomain: null, inferredCountry: null };
+  }
+  const lowerHost = normalized.toLowerCase();
+  if (
+    FREE_HOSTING_SUBDOMAIN_PREFIXES.some(
+      (h) => lowerHost === h || lowerHost.endsWith(`.${h}`),
+    )
+  ) {
+    return { valid: false, normalizedDomain: normalized, inferredCountry: null };
+  }
+  const parsed = parseDomain(normalized);
+  if (
+    !parsed.domain ||
+    !parsed.isIcann ||
+    parsed.isIp ||
+    NON_CORPORATE_DOMAIN_HOSTS.has(parsed.domain.toLowerCase())
+  ) {
+    return { valid: false, normalizedDomain: normalized, inferredCountry: null };
+  }
+
+  const suffixParts = (parsed.publicSuffix ?? '').toLowerCase().split('.').filter(Boolean);
+  const lastTld = suffixParts[suffixParts.length - 1] ?? '';
+  const inferredCountry = NATIONAL_CCTLD_TO_COUNTRY[lastTld] ?? null;
+
+  return {
+    valid: true,
+    normalizedDomain: parsed.domain.toLowerCase(),
+    inferredCountry,
+  };
+}
+
+export function evaluatePatentNameMatch(
+  companyNorm: string,
+  companyAscii: string,
+  assigneeNorm: string,
+  assigneeAscii: string,
+  options?: { readonly allowAsciiExact?: boolean },
+): { score: number; exactIdentity: boolean } {
+  if (!companyNorm || !assigneeNorm) return { score: 0, exactIdentity: false };
+  if (companyNorm === assigneeNorm) return { score: 1.0, exactIdentity: true };
+  if (companyAscii && assigneeAscii && companyAscii === assigneeAscii) {
+    // S2：仅当任一侧原文确含德/北欧/拉丁变音符时才将 ASCII 折叠视为精确一致；纯 ASCII 词（如 Fuel vs Ful）封顶 PENDING
+    const allowAsciiExact = options?.allowAsciiExact ?? true;
+    return allowAsciiExact
+      ? { score: 0.97, exactIdentity: true }
+      : { score: 0.91, exactIdentity: false };
+  }
+
+  const qTokens = companyNorm.split(' ').filter(Boolean);
+  const cTokens = assigneeNorm.split(' ').filter(Boolean);
+  if (qTokens.length === 0 || cTokens.length === 0) {
+    return { score: 0, exactIdentity: false };
+  }
+
+  const qSet = new Set(qTokens);
+  const cSet = new Set(cTokens);
+  const inter = [...qSet].filter((t) => cSet.has(t)).length;
+  const union = qSet.size + cSet.size - inter;
+  const jaccard = union > 0 ? inter / union : 0;
+
+  // 词集合完全相同但词序不同（如反序个人姓名 `mueller hans` 对 `hans mueller`），给 0.91 但标记 exactIdentity=false
+  if (qSet.size === cSet.size && inter === qSet.size) {
+    return { score: 0.91, exactIdentity: false };
+  }
+
+  // 仅当差异词全属纯国家/地区地理尾词（如 Krones Deutschland 对 Krones）时给 0.92 候选分，且 exactIdentity=false（封顶 PENDING）
+  let subsetScore = 0;
+  if (inter === qSet.size && cSet.size > qSet.size && qTokens[0] === cTokens[0]) {
+    const extraTokens = cTokens.filter((t) => !qSet.has(t));
+    const onlyPureGeo = extraTokens.every((t) => PURE_GEO_TAIL_TOKENS.has(t));
+    subsetScore = onlyPureGeo
+      ? Math.max(0.92 - (extraTokens.length - 1) * 0.04, jaccard)
+      : Math.max(0.8 - extraTokens.length * 0.08, jaccard);
+  } else if (inter === cSet.size && qSet.size > cSet.size && qTokens[0] === cTokens[0]) {
+    const extraTokens = qTokens.filter((t) => !cSet.has(t));
+    const onlyPureGeo = extraTokens.every((t) => PURE_GEO_TAIL_TOKENS.has(t));
+    subsetScore = onlyPureGeo
+      ? Math.max(0.92 - (extraTokens.length - 1) * 0.04, jaccard)
+      : Math.max(0.8 - extraTokens.length * 0.08, jaccard);
+  }
+
+  const dice = trigramDice(companyAscii || companyNorm, assigneeAscii || assigneeNorm);
+  if (inter === 0) {
+    return { score: dice >= 0.93 ? 0.91 : dice * 0.75, exactIdentity: false };
+  }
+  return {
+    score: Math.max(jaccard, subsetScore, (jaccard + dice) / 2),
+    exactIdentity: false,
+  };
+}
+
+export function computePatentNameSimilarity(
+  companyNorm: string,
+  companyAscii: string,
+  assigneeNorm: string,
+  assigneeAscii: string,
+): number {
+  return evaluatePatentNameMatch(companyNorm, companyAscii, assigneeNorm, assigneeAscii).score;
+}
+
+/**
+ * 仅用于「明确跨行业冲突」检测（B1 裁定：绝不用于放行 MATCHED_AUTO）：
+ * 返回每个宏观部类命中的专属单部类词干集合；仅当某一公司部类累积 >= 2 个不同专属词干（或命中官方中文领域词）
+ * 且所有命中部类与专利部类完全零交集时，才判 `REJECTED_TECH_MISMATCH`。
+ */
+function inferExclusiveCompanyConflictSectors(company: CandidateCompanyForPatentMatch): {
+  readonly strongConflictSectors: Set<string>;
+  readonly allExclusiveSectors: Set<string>;
+} {
+  const combined = [company.industry ?? '', ...(company.productKeywords ?? [])]
+    .join(' ')
+    .trim();
+  const strongConflictSectors = new Set<string>();
+  const allExclusiveSectors = new Set<string>();
+  if (!combined) {
+    return { strongConflictSectors, allExclusiveSectors };
+  }
+
+  const folded = expandMultiLangChars(combined);
+  const asciiWords = folded
+    .toLowerCase()
+    .split(/[^a-z]+/u)
+    .filter((w) => w.length >= 4 && !GENERIC_TECH_STOPWORDS.has(w));
+
+  const stemsBySector = new Map<string, Set<string>>();
+  for (const w of asciiWords) {
+    const st = stemCpcEnglishToken(w);
+    if (st.length < 4 || GENERIC_TECH_STOPWORDS.has(st)) continue;
+    const sec = EXCLUSIVE_SECTOR_STEM_TO_SECTOR.get(st);
+    if (sec) {
+      let set = stemsBySector.get(sec);
+      if (!set) {
+        set = new Set<string>();
+        stemsBySector.set(sec, set);
+      }
+      set.add(st);
+      allExclusiveSectors.add(sec);
+    }
+  }
+
+  for (const [sec, stems] of stemsBySector.entries()) {
+    if (stems.size >= 2) {
+      strongConflictSectors.add(sec);
+    }
+  }
+
+  for (const sector of CPC_OFFICIAL_MACRO_SECTORS) {
+    for (const zh of sector.zhTerms) {
+      if (combined.includes(zh)) {
+        allExclusiveSectors.add(sector.id);
+        strongConflictSectors.add(sector.id);
+        break;
+      }
+    }
+  }
+
+  return { strongConflictSectors, allExclusiveSectors };
+}
+
+/**
+ * 依据本地固化官方 IPC–NACE 对照表评估公司行业码与专利主体主分类的一致性（B1 强证据路径 ①）。
+ */
+const SPLIT_IPC_SUBCLASSES = new Set(['A61K', 'A23L', 'B65F', 'E01F', 'B01D']);
+
+function evaluateOfficialIpcNaceAlignment(
+  company: CandidateCompanyForPatentMatch,
+  candidate: AssigneeCandidateForMatch,
+): {
+  readonly hasOfficialCodes: boolean;
+  readonly recognizedNaceCodes: string[];
+  readonly dominantShare: number;
+  readonly verified: boolean;
+  readonly explicitConflict: boolean;
+  readonly matchedLabels: string[];
+} {
+  const rawCodes = [
+    ...(company.industryCode ? [company.industryCode] : []),
+    ...(company.industryCodes ?? []),
+  ]
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  if (rawCodes.length === 0) {
+    return {
+      hasOfficialCodes: false,
+      recognizedNaceCodes: [],
+      dominantShare: 0,
+      verified: false,
+      explicitConflict: false,
+      matchedLabels: [],
+    };
+  }
+
+  const { recognizedCodes, ipcPrefixes, nonPatentingServiceOnly } =
+    lookupOfficialIpcPrefixesForIndustryCodes(rawCodes);
+
+  if (recognizedCodes.length === 0) {
+    return {
+      hasOfficialCodes: false,
+      recognizedNaceCodes: [],
+      dominantShare: 0,
+      verified: false,
+      explicitConflict: false,
+      matchedLabels: [],
+    };
+  }
+
+  const fullCodes =
+    candidate.topCpcCodes.length > 0 ? candidate.topCpcCodes : candidate.topIpcCodes;
+
+  let totalWeight = 0;
+  let matchedWeight = 0;
+  const matchedSet = new Set<string>();
+
+  const prefixMap = candidate.primaryCpcPrefixCounts;
+  if (prefixMap && Object.keys(prefixMap).length > 0) {
+    for (const [pref, rawCnt] of Object.entries(prefixMap)) {
+      const cnt = Number(rawCnt ?? 0);
+      if (!Number.isFinite(cnt) || cnt <= 0) continue;
+      if (pref.length === 4 && /^[A-H][0-9]{2}[A-Z]$/u.test(pref)) {
+        totalWeight += cnt;
+        if (SPLIT_IPC_SUBCLASSES.has(pref)) {
+          const matchingFull = fullCodes.filter((c) =>
+            c.replace(/\s+/gu, '').toUpperCase().startsWith(pref),
+          );
+          if (matchingFull.length > 0) {
+            const hits = matchingFull.filter((c) =>
+              matchesOfficialIpcPrefixSet(c, ipcPrefixes),
+            );
+            if (hits.length > 0) {
+              matchedWeight += cnt * (hits.length / matchingFull.length);
+              matchedSet.add(pref);
+            }
+            continue;
+          }
+        }
+        if (matchesOfficialIpcPrefixSet(pref, ipcPrefixes)) {
+          matchedWeight += cnt;
+          matchedSet.add(pref);
+        }
+      }
+    }
+  }
+
+  if (totalWeight === 0) {
+    for (const code of fullCodes) {
+      const clean = code.replace(/\s+/gu, '').toUpperCase();
+      if (clean.length < 4 || clean.startsWith('Y')) continue;
+      totalWeight += 1;
+      if (matchesOfficialIpcPrefixSet(clean, ipcPrefixes)) {
+        matchedWeight += 1;
+        matchedSet.add(clean.slice(0, 4));
+      }
+    }
+  }
+
+  if (totalWeight === 0) {
+    return {
+      hasOfficialCodes: true,
+      recognizedNaceCodes: recognizedCodes,
+      dominantShare: 0,
+      verified: false,
+      explicitConflict: false,
+      matchedLabels: [],
+    };
+  }
+
+  if (nonPatentingServiceOnly) {
+    return {
+      hasOfficialCodes: true,
+      recognizedNaceCodes: recognizedCodes,
+      dominantShare: 0,
+      verified: false,
+      explicitConflict: true,
+      matchedLabels: [],
+    };
+  }
+
+  const dominantShare = matchedWeight / totalWeight;
+  const verified = ipcPrefixes.size > 0 && dominantShare >= MIN_DOMINANT_CPC_DOMAIN_SHARE;
+  const explicitConflict = ipcPrefixes.size > 0 && matchedWeight === 0;
+  const matchedLabels = [...matchedSet]
+    .sort()
+    .map((sub) => `IPC_NACE:${recognizedCodes[0]}:${sub}`);
+
+  return {
+    hasOfficialCodes: true,
+    recognizedNaceCodes: recognizedCodes,
+    dominantShare,
+    verified,
+    explicitConflict,
+    matchedLabels,
+  };
+}
+
+/**
+ * 计算专利申请人的宏观技术域分布（用于冲突核对）。
+ */
+function inferAssigneeSectorProfile(candidate: AssigneeCandidateForMatch): {
+  dominantSectors: Set<string>;
+  allPresentSectors: Set<string>;
+} {
+  const sectorWeights = new Map<string, number>();
+  let totalWeight = 0;
+
+  const prefixMap = candidate.primaryCpcPrefixCounts;
+  if (prefixMap && Object.keys(prefixMap).length > 0) {
+    let usedSubclass = false;
+    for (const [pref, rawCnt] of Object.entries(prefixMap)) {
+      const cnt = Number(rawCnt ?? 0);
+      if (!Number.isFinite(cnt) || cnt <= 0) continue;
+      if (pref.length === 4 && /^[A-HY][0-9]{2}[A-Z]$/u.test(pref)) {
+        const sectorId = mapCpcCodeToOfficialSector(pref);
+        if (sectorId) {
+          sectorWeights.set(sectorId, (sectorWeights.get(sectorId) ?? 0) + cnt);
+          totalWeight += cnt;
+          usedSubclass = true;
+        }
+      }
+    }
+    if (!usedSubclass) {
+      for (const [pref, rawCnt] of Object.entries(prefixMap)) {
+        const cnt = Number(rawCnt ?? 0);
+        if (!Number.isFinite(cnt) || cnt <= 0 || pref.length !== 3) continue;
+        const sectorId = mapCpcCodeToOfficialSector(pref);
+        if (sectorId) {
+          sectorWeights.set(sectorId, (sectorWeights.get(sectorId) ?? 0) + cnt);
+          totalWeight += cnt;
+        }
+      }
+    }
+  }
+
+  if (totalWeight === 0) {
+    const sourceCodes =
+      candidate.topCpcCodes.length > 0 ? candidate.topCpcCodes : candidate.topIpcCodes;
+    for (const code of sourceCodes) {
+      const sectorId = mapCpcCodeToOfficialSector(code);
+      if (sectorId) {
+        sectorWeights.set(sectorId, (sectorWeights.get(sectorId) ?? 0) + 1);
+        totalWeight += 1;
+      }
+    }
+  }
+
+  const dominantSectors = new Set<string>();
+  const allPresentSectors = new Set<string>();
+
+  if (totalWeight > 0) {
+    for (const [sectorId, w] of sectorWeights.entries()) {
+      const share = w / totalWeight;
+      allPresentSectors.add(sectorId);
+      if (share >= MIN_DOMINANT_CPC_DOMAIN_SHARE) {
+        dominantSectors.add(sectorId);
+      }
+    }
+  }
+
+  return { dominantSectors, allPresentSectors };
+}
+
+/** 轻量英文规则复数归并（仅去常规复数尾缀，不做激进词干截断，避免 `pension -> pens` 之类噪声） */
+function normalizeContentLemma(token: string): string {
+  if (!/^[a-z]+$/u.test(token) || token.length < 5) return token;
+  if (token.endsWith('ies') && token.length >= 6) {
+    return `${token.slice(0, -3)}y`;
+  }
+  if (/(?:ches|shes|xes|zes|sses)$/u.test(token) && token.length >= 6) {
+    return token.slice(0, -2);
+  }
+  if (token.endsWith('s') && !/(?:ss|us|is|os)$/u.test(token)) {
+    return token.slice(0, -1);
+  }
+  return token;
+}
+
+function tokenizeNonStopwordTerms(text: string): Set<string> {
+  const folded = expandMultiLangChars(text);
+  const rawTokens = folded.split(/[^a-z0-9\p{L}\p{N}]+/gu).filter(Boolean);
+  const out = new Set<string>();
+  for (const tok of rawTokens) {
+    const isCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+      tok,
+    );
+    if ((isCjk && tok.length >= 2) || (!isCjk && tok.length >= 4)) {
+      if (GENERIC_TECH_STOPWORDS.has(tok)) continue;
+      const lemma = isCjk ? tok : normalizeContentLemma(tok);
+      if (!GENERIC_TECH_STOPWORDS.has(lemma)) {
+        out.add(lemma);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 整词级专业关键词重叠检测（B1 强证据路径 ②）：
+ * 检查公司 `productKeywords` 与代表专利标题及摘要（`title` + `abstractSnippet`）的直接整词重合，
+ * 剔除全部通用工程/商业停用词，要求至少命中 2 个独立非停用实词（绝不凭单个通用词或子串放行）。
+ */
+export function hasDirectKeywordOverlap(
+  company: CandidateCompanyForPatentMatch,
+  candidate: AssigneeCandidateForMatch,
+): boolean {
+  return findDirectKeywordOverlapTerms(company, candidate).length >= 2;
+}
+
+function findDirectKeywordOverlapTerms(
+  company: CandidateCompanyForPatentMatch,
+  candidate: AssigneeCandidateForMatch,
+): string[] {
+  const repPatents = candidate.representativePatents ?? [];
+  if (repPatents.length === 0) return [];
+
+  const companyTermSet = new Set<string>();
+  for (const kwPhrase of company.productKeywords ?? []) {
+    for (const term of tokenizeNonStopwordTerms(kwPhrase)) {
+      companyTermSet.add(term);
+    }
+  }
+  if (companyTermSet.size < 2) return [];
+
+  const matchedAcrossPatents = new Set<string>();
+  for (const pat of repPatents) {
+    const combinedText = `${pat.title ?? ''} ${pat.abstractSnippet ?? ''}`.trim();
+    if (!combinedText) continue;
+    const patTermSet = tokenizeNonStopwordTerms(combinedText);
+    for (const term of companyTermSet) {
+      if (patTermSet.has(term)) {
+        matchedAcrossPatents.add(term);
+      }
+    }
+  }
+
+  return [...matchedAcrossPatents].sort();
+}
+
+/**
+ * M3：识别无法定后缀、无组织词的 2～4 词纯字母疑似个人裸名候选（覆盖墨西哥/西班牙常见 4 词双姓人名），
+ * 即使尚未匹配上本件发明人，也不允许自动升为 MATCHED_AUTO。
+ */
+function isUncertainBarePersonLikeCandidate(candidate: AssigneeCandidateForMatch): boolean {
+  if (candidate.hasLegalForm === true) return false;
+  const rawSample = candidate.rawNameVariants[0] ?? candidate.nameNorm;
+  const probe = normalizePatentAssignee(rawSample, {
+    countryCode: candidate.resolvedCountry,
+  });
+  if (probe.hasLegalForm || probe.entityKind !== 'corporate') {
+    return probe.entityKind === 'natural_person';
+  }
+  const tokens = probe.nameNorm.split(' ').filter(Boolean);
+  if (tokens.length === 0 || !tokens.every((t) => /^\p{L}+$/u.test(t))) return false;
+  const contentTokens = tokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
+  if (
+    tokens.length < 2 ||
+    tokens.length > 6 ||
+    contentTokens.length < 2 ||
+    contentTokens.length > 4
+  ) {
+    return false;
+  }
+  // 若以人名假定（isSelfAssigned: true）重测即变为 natural_person，说明缺少任何企业/行业组织词后缀
+  const asIfSelf = normalizePatentAssignee(rawSample, {
+    countryCode: candidate.resolvedCountry,
+    isSelfAssigned: true,
+  });
+  return asIfSelf.isNaturalPerson;
+}
+
+/** M2：名称全部由通用商业/行业词组成（如 Precision Engineering Ltd），封顶 PENDING。 */
+function isGenericDescriptiveCompanyName(nameNorm: string): boolean {
+  const tokens = nameNorm.split(' ').filter(Boolean);
+  if (tokens.length === 0) return false;
+  return tokens.every((t) => GENERIC_COMPANY_NAME_TOKENS.has(t));
+}
+
+/** M2：2 个字母/数字以内的拉丁短商号（如 KW GmbH、ZF AG），同国重名概率极高，封顶 PENDING。 */
+function isShortLatinTradeName(nameNorm: string): boolean {
+  const compact = nameNorm.replace(/\s+/gu, '');
+  return /^[a-z0-9]{1,2}$/u.test(compact);
+}
+
+function hasKanaOrHangul(
+  company: CandidateCompanyForPatentMatch,
+  candidate: AssigneeCandidateForMatch,
+): boolean {
+  if (KANA_OR_HANGUL_RE.test(company.name)) return true;
+  if ((company.legalNames ?? []).some((n) => KANA_OR_HANGUL_RE.test(n))) return true;
+  if (KANA_OR_HANGUL_RE.test(candidate.nameNorm)) return true;
+  if (candidate.rawNameVariants.some((v) => KANA_OR_HANGUL_RE.test(v))) return true;
+  return false;
+}
+
+/**
+ * B2：`secondaryOperatingCountry` 仅用于展示，绝不参与国别一致判定。
+ */
+function effectiveCountriesOfAssignee(candidate: AssigneeCandidateForMatch): string[] {
+  const set = new Set<string>();
+  for (const c of [candidate.inferredOperatingCountry, candidate.resolvedCountry]) {
+    const norm = normalizeIsoCountryCode(c);
+    if (norm) set.add(norm);
+  }
+  return [...set];
+}
+
+function sharesRealOperatingEntityLink(
+  a: AssigneeCandidateForMatch,
+  b: AssigneeCandidateForMatch,
+): boolean {
+  if (a.operatingAssigneeDictId !== null && a.operatingAssigneeDictId === b.id) {
+    return true;
+  }
+  if (b.operatingAssigneeDictId !== null && b.operatingAssigneeDictId === a.id) {
+    return true;
+  }
+  if (
+    a.operatingAssigneeDictId !== null &&
+    b.operatingAssigneeDictId !== null &&
+    a.operatingAssigneeDictId === b.operatingAssigneeDictId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function buildGooglePatentsEvidencePayload(
+  candidate: AssigneeCandidateForMatch,
+  confidence: number,
+  capturedAtIso: string = new Date().toISOString(),
+): GooglePatentsEvidenceSourcePayload {
+  const repPatents = (candidate.representativePatents ?? []).slice(0, 5).map((item) => {
+    const primaryCpc = item.primaryCpc ?? null;
+    const primaryCpcSubclassTitle =
+      item.primaryCpcSubclassTitle !== undefined
+        ? item.primaryCpcSubclassTitle
+        : primaryCpc
+          ? (lookupOfficialCpcTitle(primaryCpc)?.titleFull ?? null)
+          : null;
+    return {
+      ...item,
+      ...(primaryCpc !== null ? { primaryCpc, primaryCpcSubclassTitle } : {}),
+    };
+  });
+  const latestFilingYear =
+    candidate.latestFilingDate && candidate.latestFilingDate >= 18000101
+      ? Math.floor(candidate.latestFilingDate / 10000)
+      : null;
+  const cpcCodes = [...candidate.topCpcCodes].slice(0, 12);
+
+  return {
+    source_page: repPatents[0]?.googlePatentsUrl ?? 'https://patents.google.com/',
+    _ts: capturedAtIso,
+    match_confidence: Number(confidence.toFixed(4)),
+    applicant_name: candidate.rawNameVariants[0] ?? candidate.nameNorm,
+    patent_count: candidate.totalPubCount,
+    family_count: candidate.familyCount,
+    recent_patent_count: candidate.recentPubCount,
+    cpc_codes: cpcCodes,
+    cpc_subclass_labels: describeCpcCodesWithOfficialTitles(cpcCodes, 12),
+    ipc_codes: [...candidate.topIpcCodes].slice(0, 12),
+    latest_filing_year: latestFilingYear,
+    representative_patents: repPatents,
+    attribution: PATENT_CC_BY_ATTRIBUTION,
+  };
+}
+
+export function matchCanonicalCompanyToPatentAssignees(
+  company: CandidateCompanyForPatentMatch,
+  candidates: ReadonlyArray<AssigneeCandidateForMatch>,
+  options: PatentMatchOptions = {},
+): PatentCompanyMatchOutcome {
+  // 1. 校验官网域名有效性（要素三前置门）
+  const domainCheck = validateCorporateDomain(company.domain);
+  const explicitCountry = normalizeIsoCountryCode(company.country);
+  const resolvedCompanyCountry = explicitCountry ?? domainCheck.inferredCountry;
+
+  if (!domainCheck.valid) {
+    return {
+      status: 'REJECTED_INVALID_DOMAIN',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: 0,
+      margin: 0,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: [],
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: 0,
+      reason: '候选公司缺少有效企业官网域名（或命中社媒/黄页/免费建站/停泊域）',
+      evidenceSource: null,
+    };
+  }
+
+  if (candidates.length === 0) {
+    return {
+      status: 'REJECTED_NO_CANDIDATE',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: 0,
+      margin: 0,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: [],
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: 0,
+      reason: '本地专利字典无名称相近候选',
+      evidenceSource: null,
+    };
+  }
+
+  const queryNames = [company.name, ...(company.legalNames ?? [])]
+    .map((n) => n.trim())
+    .filter(Boolean);
+  const normalizedQueries = queryNames.map((q) => ({
+    raw: q,
+    hasDiacritic: hasDiacriticOrUmlaut(q),
+    norm: normalizePatentAssignee(q, { countryCode: resolvedCompanyCountry }),
+  }));
+
+  let nonCorporateHits = 0;
+  const eligibleCorporates: AssigneeCandidateForMatch[] = [];
+  for (const cand of candidates) {
+    if (
+      cand.isNaturalPerson ||
+      cand.entityKind === 'natural_person' ||
+      cand.entityKind === 'university_institute'
+    ) {
+      nonCorporateHits += 1;
+      continue;
+    }
+    if (cand.entityKind === 'ip_holding_shell' && cand.shellUnresolved) {
+      continue;
+    }
+    eligibleCorporates.push(cand);
+  }
+
+  if (eligibleCorporates.length === 0) {
+    return {
+      status:
+        nonCorporateHits > 0
+          ? 'REJECTED_NON_CORPORATE_ASSIGNEE'
+          : 'REJECTED_NO_CANDIDATE',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: 0,
+      margin: 0,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: [],
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason:
+        nonCorporateHits > 0
+          ? '同名候选均为高校科研院所或自然人申请人，非企业采购主体'
+          : '候选仅为无法解析运营国的纯控股空壳',
+      evidenceSource: null,
+    };
+  }
+
+  // 2. 计算每个候选的最佳名称分、精确一致标记与国别状态
+  const scoredAll = eligibleCorporates.map((cand) => {
+    let bestScore = 0;
+    let exactIdentity = false;
+    let matchedViaAliasOnly = false;
+    const candAscii = cand.nameNormAsciiFold ?? cand.nameNorm;
+    const candHasDiacritic = cand.rawNameVariants.some((v) => hasDiacriticOrUmlaut(v));
+
+    // 提取专利候选原始变体中的括号别名（M1：别名命中只作候选提示，绝不授予 exactIdentity）
+    const candAliases = new Set<string>();
+    for (const rawVar of cand.rawNameVariants.slice(0, 4)) {
+      const parsedVar = normalizePatentAssignee(rawVar, {
+        countryCode: cand.resolvedCountry,
+      });
+      for (const a of parsedVar.aliasNorms) candAliases.add(a);
+    }
+
+    for (const qEntry of normalizedQueries) {
+      const q = qEntry.norm;
+      const qAscii = q.nameNormAsciiFold ?? q.nameNorm;
+      const primaryEval = evaluatePatentNameMatch(
+        q.nameNorm,
+        qAscii,
+        cand.nameNorm,
+        candAscii,
+        { allowAsciiExact: qEntry.hasDiacritic || candHasDiacritic },
+      );
+      if (
+        primaryEval.score > bestScore ||
+        (primaryEval.score === bestScore && primaryEval.exactIdentity)
+      ) {
+        bestScore = primaryEval.score;
+        if (primaryEval.exactIdentity) {
+          exactIdentity = true;
+          matchedViaAliasOnly = false;
+        }
+      }
+
+      // M1：括号别名命中只能进入待核验，绝不升格为精确一致
+      if (candAliases.has(q.nameNorm)) {
+        if (!exactIdentity && 0.95 > bestScore) {
+          bestScore = 0.95;
+          matchedViaAliasOnly = true;
+        } else if (!exactIdentity) {
+          bestScore = Math.max(bestScore, 0.95);
+          matchedViaAliasOnly = true;
+        }
+      }
+
+      for (const alias of q.aliasNorms) {
+        const aliasEval = evaluatePatentNameMatch(alias, alias, cand.nameNorm, candAscii, {
+          allowAsciiExact: qEntry.hasDiacritic || candHasDiacritic,
+        });
+        const cappedScore = Math.min(aliasEval.score, 0.95);
+        if (!exactIdentity && cappedScore > bestScore) {
+          bestScore = cappedScore;
+          matchedViaAliasOnly = true;
+        }
+      }
+    }
+
+    const candCountries = effectiveCountriesOfAssignee(cand);
+    const countryConflict =
+      resolvedCompanyCountry !== null &&
+      candCountries.length > 0 &&
+      !candCountries.includes(resolvedCompanyCountry);
+    const countryVerified =
+      resolvedCompanyCountry !== null &&
+      candCountries.length > 0 &&
+      candCountries.includes(resolvedCompanyCountry);
+
+    return {
+      cand,
+      score: bestScore,
+      exactIdentity,
+      matchedViaAliasOnly,
+      candCountries,
+      countryConflict,
+      countryVerified,
+      isShell: cand.entityKind === 'ip_holding_shell',
+    };
+  });
+
+  // 同分同验证状态下，实体制造法人优先于控股壳（B2），再按专利总量降序
+  scoredAll.sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(b.exactIdentity) - Number(a.exactIdentity) ||
+      Number(b.countryVerified) - Number(a.countryVerified) ||
+      Number(a.isShell) - Number(b.isShell) ||
+      b.cand.totalPubCount - a.cand.totalPubCount,
+  );
+
+  const nonConflicting = scoredAll.filter((s) => !s.countryConflict);
+  if (nonConflicting.length === 0) {
+    const topConflict = scoredAll[0]!;
+    return {
+      status:
+        topConflict.score >= 0.85
+          ? 'REJECTED_COUNTRY_CONFLICT'
+          : 'REJECTED_LOW_NAME_SIMILARITY',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: topConflict.score,
+      margin: 0,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: topConflict.candCountries,
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason:
+        topConflict.score >= 0.85
+          ? `同名企业国别冲突：公司国别=${resolvedCompanyCountry}，专利主体国别=${topConflict.candCountries.join(',')}`
+          : '名称相似度低于 0.90 门槛',
+      evidenceSource: null,
+    };
+  }
+
+  let best = nonConflicting[0]!;
+
+  // B2：若最优候选为控股壳，但存在经 family_co_assignee 真实链接的同族运营法人且独立达标，则切换到该运营实体
+  if (
+    best.isShell &&
+    best.cand.operatingAssigneeDictId !== null &&
+    (best.cand.shellPenetrationMethod === undefined ||
+      best.cand.shellPenetrationMethod === 'family_co_assignee')
+  ) {
+    const linkedOperating = nonConflicting.find(
+      (s) => !s.isShell && s.cand.id === best.cand.operatingAssigneeDictId,
+    );
+    if (
+      linkedOperating &&
+      linkedOperating.score >= 0.9 &&
+      linkedOperating.exactIdentity &&
+      linkedOperating.countryVerified
+    ) {
+      best = linkedOperating;
+    }
+  }
+
+  if (best.score < 0.9) {
+    return {
+      status: 'REJECTED_LOW_NAME_SIMILARITY',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: best.score,
+      margin: 0,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: `最佳名称相似度 ${best.score.toFixed(3)} < 0.90`,
+      evidenceSource: null,
+    };
+  }
+
+  // B2 + S4：次佳候选排除只认真实 operatingAssigneeDictId 链接（或无国别 EP/WO 同名企业变体），不再认普通「同名」
+  const bestRunnerUp = nonConflicting.find((other) => {
+    if (other.cand.id === best.cand.id) return false;
+    if (sharesRealOperatingEntityLink(best.cand, other.cand)) {
+      return false;
+    }
+    // S4：无国别 EP/WO 原文企业行（candCountries 为空）与已验国别的同名企业法人视为同一主体变体
+    if (
+      !best.isShell &&
+      !other.isShell &&
+      best.countryVerified &&
+      other.candCountries.length === 0 &&
+      other.cand.nameNorm === best.cand.nameNorm
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const margin = best.score - (bestRunnerUp?.score ?? 0);
+
+  if (margin < 0.1) {
+    // 若竞争次佳候选是未链接同族运营实体的控股壳（如 DUP-01：同国实体法人 + 同名未链接控股壳），
+    // 不直接判死，封顶 PENDING_DOMAIN_TECH_VERIFY 并保留实体法人候选供人工/网页核验；其余双实体冲突仍判 REJECTED_AMBIGUOUS_MARGIN。
+    if (!best.isShell && bestRunnerUp?.isShell) {
+      return {
+        status: 'PENDING_DOMAIN_TECH_VERIFY',
+        matchedAssigneeId: best.cand.id,
+        matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+        nameScore: best.score,
+        margin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: best.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `存在未链接同族运营实体的同名控股壳（${bestRunnerUp.cand.rawNameVariants[0] ?? bestRunnerUp.cand.nameNorm}），margin=${margin.toFixed(3)} < 0.10，保留待核验`,
+        evidenceSource: null,
+      };
+    }
+    return {
+      status: 'REJECTED_AMBIGUOUS_MARGIN',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: `存在相近同名异企（${bestRunnerUp?.cand.nameNorm ?? 'unknown'}），margin=${margin.toFixed(3)} < 0.10`,
+      evidenceSource: null,
+    };
+  }
+
+  // 3. 要素三：官方 IPC–NACE 对照、代表专利标题/摘要整词重合、以及仅用于明确冲突的专属词干检测（B1）
+  const officialAlignment = evaluateOfficialIpcNaceAlignment(company, best.cand);
+  const directKwTerms = findDirectKeywordOverlapTerms(company, best.cand);
+  const directKwHit = directKwTerms.length >= 2;
+  const { allPresentSectors } = inferAssigneeSectorProfile(best.cand);
+  const { strongConflictSectors, allExclusiveSectors } =
+    inferExclusiveCompanyConflictSectors(company);
+
+  // 明确冲突检测 ①：官方行业码经 IPC–NACE 对照与专利主分类零重合（或纯非专利消费/金融/人力服务业），直接判冲突
+  if (officialAlignment.explicitConflict && !directKwHit) {
+    return {
+      status: 'REJECTED_TECH_MISMATCH',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: `官方行业码（${officialAlignment.recognizedNaceCodes.join(',')}）经 IPC–NACE 对照表与专利主分类零交集`,
+      evidenceSource: null,
+    };
+  }
+
+  // 明确冲突检测 ②：未提供官方行业码且未直接命中专利标题/摘要时，仅在公司侧单一专属部类命中 >= 2 个不同词干且全部命中与专利部类零交集时判冲突
+  if (
+    !officialAlignment.hasOfficialCodes &&
+    !directKwHit &&
+    strongConflictSectors.size > 0 &&
+    allPresentSectors.size > 0 &&
+    [...allExclusiveSectors].every((sec) => !allPresentSectors.has(sec))
+  ) {
+    return {
+      status: 'REJECTED_TECH_MISMATCH',
+      matchedAssigneeId: null,
+      matchedApplicantName: null,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: [],
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: `主营行业专属技术域（${[...strongConflictSectors].join(',')}）与专利技术部类（${[...allPresentSectors].join(',')}）明确冲突`,
+      evidenceSource: null,
+    };
+  }
+
+  const techEvidenceLabels = [
+    ...officialAlignment.matchedLabels,
+    ...(directKwHit ? directKwTerms.map((t) => `KW:${t}`) : []),
+  ];
+
+  // 4. 核验升级为 MATCHED_AUTO 的全部严格前提（缺任一即封顶 PENDING_DOMAIN_TECH_VERIFY）：
+  //    ① 候选非控股壳（B2：无经验证同族运营实体链接的控股壳一律待核验）；
+  //    ② 国别双向明确且一致（countryVerified === true，且不含第二运营国）；
+  //    ③ 名称精确一致（exactIdentity === true，括号别名/子集/乱序/纯 ASCII 误折叠一律封顶 PENDING）；
+  //    ④ 非疑似 2～4 词自然人裸名（M3）、非纯通用词公司名（M2）、非 <= 2 字母短商号（M2）；
+  //    ⑤ 候选列表未因上限截断（S6）、且若字典构建早于 #1334 则不含日文假名/韩文谚文；
+  //    ⑥ B1 强技术证据二选一：官方 IPC–NACE 对照占比 >= 30%，或产品关键词与代表专利标题/摘要直接重合（>= 2 个独立实词）。
+  if (best.isShell) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '专利候选为 IP 控股壳公司，缺少独立通过三要素的同族运营实体链接，封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  if (!best.countryVerified) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason:
+        resolvedCompanyCountry === null
+          ? '公司缺少明确两位国家码（通用域名不可推断国别），封顶待核验'
+          : '专利候选缺少明确两位国家码（如 EP/WO 扉页原文），封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  if (!best.exactIdentity) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: best.matchedViaAliasOnly
+        ? '仅命中专利原始名括号别名，无法排除集团母子公司关系，封顶待核验'
+        : '公司名与专利主体仅子集、乱序或非变音 ASCII 折叠相近，封顶待核验防跨实体误并',
+      evidenceSource: null,
+    };
+  }
+
+  if (isUncertainBarePersonLikeCandidate(best.cand)) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '专利申请人系无商业后缀与组织词的 2～4 词裸名，无法排除同名自然人，封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  if (isGenericDescriptiveCompanyName(best.cand.nameNorm)) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '公司名称全由通用商业/行业词组成，同国重名风险高，封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  if (isShortLatinTradeName(best.cand.nameNorm)) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '商号不超过 2 个拉丁字符，同国重名概率高，封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  if (options.legacyKanaHangulDict && hasKanaOrHangul(company, best.cand)) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason:
+        '本地专利字典构建版本早于 #1334（2026-12-07T09:58:23Z），含日文假名或韩文谚文的候选暂封顶待核验，全量重建后自动解除',
+      evidenceSource: null,
+    };
+  }
+
+  if (options.candidatesTruncated) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '候选检索池达到条数上限并被截断，无法排除池外同名异企，封顶待核验',
+      evidenceSource: null,
+    };
+  }
+
+  const techAutoVerified = officialAlignment.verified || directKwHit;
+
+  if (!techAutoVerified) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason:
+        '缺少强技术证据（官方行业码经 IPC–NACE 对照占比 >= 30%，或产品关键词与代表专利标题/摘要直接重合 >= 2 实词），保留待核验',
+      evidenceSource: null,
+    };
+  }
+
+  const evidenceSummary = officialAlignment.verified
+    ? `官方 IPC–NACE 对照核验通过（占比 ${(officialAlignment.dominantShare * 100).toFixed(1)}%）`
+    : `产品关键词与代表专利标题/摘要直接重合（${directKwTerms.slice(0, 5).join(', ')}）`;
+
+  return {
+    status: 'MATCHED_AUTO',
+    matchedAssigneeId: best.cand.id,
+    matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+    nameScore: best.score,
+    margin,
+    resolvedCompanyCountry,
+    matchedAssigneeCountries: best.candCountries,
+    techOverlapDomains: techEvidenceLabels,
+    nonCorporateCandidateCount: nonCorporateHits,
+    reason: `名称精确一致、国别双向一致、官网域名有效且${evidenceSummary}`,
+    evidenceSource: buildGooglePatentsEvidencePayload(best.cand, best.score),
+  };
+}
