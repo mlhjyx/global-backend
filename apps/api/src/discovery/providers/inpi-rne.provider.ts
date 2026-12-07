@@ -42,7 +42,7 @@ export function isFrCompany(country?: string, domain?: string): boolean {
 const EXEC_QUALITE = /g[ée]rant|pr[ée]sident|directeur|directrice|administrat(?:eur|rice)|directoire|associ[ée] ind[ée]finiment responsable/i;
 export function classifyRole(qualite: string): { buyingRole: string; seniority?: string;
 } {
-  if (EXEC_QUALITE.test(qualite)) return { buyingRole: 'economic_buyer', seniority: 'executive' };
+  if (EXEC_QUALITE.test(qualite)) return { buyingRole: 'economic_buyer', seniority: 'c_level' };
   return { buyingRole: 'decision_maker' };
 }
 
@@ -69,6 +69,9 @@ export function toContactRecord(d: FrDirigeant, company: FrCompanyHit): Provider
     isTargetRole: false, // 🟡 保守：结构化数据不足以断言匹配卖方 ICP 具体买家画像，不夸大
     personalData: true, // 🔴 具名个人 → persist 写 person.profile 证据（lawful-basis 门前置）
     sourcePage: `${ANNUAIRE_BASE}${company.siren}`,
+    acquisitionMethod: 'official_registry',
+    identityConfidence: 90,
+    roleStatus: d.qualite?.trim() ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
     license: INPI_RNE_LICENSE, // Licence Ouverte 2.0 署名义务（写入 field_evidence.license，非硬编码 licensed）
     // 无 externalIds —— 法国无 person id，走待办 2 归一名合并（同 EPO，非 Tier 0，见 design §3）
   };

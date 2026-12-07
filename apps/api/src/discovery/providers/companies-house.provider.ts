@@ -63,6 +63,9 @@ export function toContactRecord(officer: ChOfficer, company: ChCompanyHit): Prov
     isTargetRole: false, // 🟡 保守：CH 结构化数据不足以断言匹配卖方 ICP 具体买家画像，不夸大
     personalData: true, // 🔴 具名个人 → persist 写 person.profile 证据（lawful-basis 门前置）
     sourcePage: `${CH_FIND_BASE}${company.companyNumber}`,
+    acquisitionMethod: 'official_registry',
+    identityConfidence: 90,
+    roleStatus: 'CONFIRMED',
     license: COMPANIES_HOUSE_LICENSE, // OGL v3.0 署名义务（写入 field_evidence.license，非硬编码 licensed）
     externalIds,
   };

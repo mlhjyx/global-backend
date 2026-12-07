@@ -161,6 +161,7 @@ export interface DecisionMakerContact {
   contentHash: string;
   observationRef?: string;
   parserVersion: string;
+  roleStatus?: 'CONFIRMED' | 'CONTEXT_INFERRED' | 'UNKNOWN_NEEDS_ENRICH';
 }
 
 type ExtractedPeople = { people?: ExtractedPerson[] };
@@ -352,6 +353,12 @@ export class DecisionMakerProvider {
         rawTitle && deterministicRole.track === 'other' && looksLikeOrganizationName(rawTitle)
           ? undefined
           : rawTitle;
+      const roleStatus: 'CONFIRMED' | 'CONTEXT_INFERRED' | 'UNKNOWN_NEEDS_ENRICH' =
+        !cleanedTitle
+          ? 'UNKNOWN_NEEDS_ENRICH'
+          : explicitTitle
+            ? 'CONFIRMED'
+            : 'CONTEXT_INFERRED';
       const effectiveTargetRole = Boolean(p.is_target_role) || deterministicRole.isTargetRole;
       const effectiveBuyingRole = p.buying_role || deterministicRole.buyingRole;
       const effectiveSeniority = p.seniority || deterministicRole.seniority;
@@ -371,6 +378,7 @@ export class DecisionMakerProvider {
         contentHash,
         observationRef: JSON.stringify([sourcePage, contentHash, parserVersion, index]),
         parserVersion,
+        roleStatus,
       });
     }
   }
@@ -663,6 +671,12 @@ export class DecisionMakerProvider {
       isTargetRole: p.isTargetRole,
       personalData: p.personalData,
       sourcePage: p.sourcePage,
+      acquisitionMethod:
+        p.parserVersion === STATUTORY_PARSER_VERSION
+          ? 'page_deterministic'
+          : 'page_model_verified',
+      identityConfidence: 90,
+      roleStatus: p.roleStatus ?? (p.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH'),
     }));
   }
 

@@ -1,5 +1,6 @@
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
+import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
@@ -41,6 +42,19 @@ import {
   resolveCompanyJurisdiction,
 } from './jurisdiction-resolver';
 import { CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD } from './contact-image-ocr/config';
+import { IDENTITY_REVIEW_FIELD } from './contact-name-review';
+import {
+  computePersonClusterKey,
+  decideTitleUpdate,
+  normalizeTitleForComparison,
+  PERSON_TITLE_HISTORY_FIELD,
+  resolveContactProvenance,
+  safeNonSocialSourceUrl,
+  safeObservedAt,
+  safeSourceUrl,
+  titleAuthorityTier,
+  type ResolvedContactProvenance,
+} from './contact-provenance';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -48,50 +62,216 @@ function emailDataClass(email: string): 'amber' | 'red' {
 }
 
 /**
- * A4：contact_point.source_url 的 DB 形状（https、无空白、8–2048 字符）。不合规的来源页
- *（如 https 站点里绝对化的 http 链接经 provider 原样透传）降级为 NULL——一条坏 URL 若直写会
- * 违反 CHECK，把整家公司联系人落库的 withWorkspace 事务一起回滚。
+ * S5（#1327 裁定）：领英联系点与社媒个人主页 URL 绝不以明文落入 `source_url` / `primary_source_url`；
+ * 官网、名录与官方工商等非个人主页 URL 对 email / phone / external_id 统一写入。
  */
-function safeSourceUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  const value = raw.trim();
-  if (value.length < 8 || value.length > 2048) return undefined;
-  if (!value.startsWith('https://') || /\s/u.test(value)) return undefined;
-  return value;
+function pointSourceUrlFor(
+  type: string,
+  c: Pick<ProviderContactRecord, 'sourcePage' | 'emailSourcePage'>,
+): string | undefined {
+  if (type === 'linkedin') return undefined;
+  if (type === 'email') return safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
+  if (type === 'phone' || type === 'external_id') {
+    return safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
+  }
+  return undefined;
 }
 
-function safeObservedAt(raw: string | undefined): Date | undefined {
-  if (!raw) return undefined;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? new Date(ms) : undefined;
+/** 是否存在人工（provider_key='operator'）核实过的身份/职位结论；存在时自动发现不得覆盖角色与归属列。 */
+async function hasOperatorContactLock(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  contactId: string,
+): Promise<boolean> {
+  const delegate = (tx as { fieldEvidence?: { findFirst?: unknown } }).fieldEvidence;
+  if (typeof delegate?.findFirst !== 'function') return false;
+  const hit = await tx.fieldEvidence.findFirst({
+    where: {
+      workspaceId,
+      entityType: 'contact',
+      entityId: contactId,
+      providerKey: 'operator',
+      field: {
+        in: ['person.profile', 'person.title', PERSON_TITLE_HISTORY_FIELD, IDENTITY_REVIEW_FIELD],
+      },
+    },
+    select: { id: true },
+  });
+  return hit !== null;
 }
 
 /**
- * S5：联系人级 DSR 擦除已在 #1316 退役（deletion.activities.ts 仅保留 seller_document 清理），
- * 为避免领英/Xing 个人主页 URL 明文多份散落到 `contact_point.source_url` 与 `field_evidence.source_url`，
- * 社媒个人主页 URL 仅加密保存在 `contact_point.value` / `field_evidence.value` 中，不写明文 `sourceUrl` 列。
+ * 原子单调推进 `canonical_contact` 的时间水位（并发安全，永不回退，且恒满足 `first_seen_at <= last_seen_at`）。
+ * `title_last_seen_at` 仅在调用方确认「职位未变且当前职位非空」时推进。
  */
-function isSocialPersonalProfileUrl(raw: string | undefined): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    const host = parsed.hostname.toLowerCase();
-    const path = parsed.pathname.toLowerCase();
-    if ((host === 'linkedin.com' || host.endsWith('.linkedin.com')) && (path.startsWith('/in/') || path.startsWith('/pub/'))) {
-      return true;
-    }
-    if ((host === 'xing.com' || host.endsWith('.xing.com')) && path.startsWith('/profile/')) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
+async function advanceCanonicalContactTimestamps(
+  tx: Prisma.TransactionClient,
+  args: {
+    workspaceId: string;
+    contactId: string;
+    observedAt: Date;
+    advanceTitleLastSeenAt: boolean;
+    sourcePublishedAt?: Date;
+  },
+): Promise<void> {
+  if (typeof tx.$executeRaw === 'function') {
+    await tx.$executeRaw`
+      UPDATE canonical_contact
+      SET first_seen_at = LEAST(
+            COALESCE(first_seen_at, created_at AT TIME ZONE 'UTC', ${args.observedAt}::timestamptz),
+            ${args.observedAt}::timestamptz
+          ),
+          last_seen_at = GREATEST(
+            COALESCE(last_seen_at, first_seen_at, created_at AT TIME ZONE 'UTC', ${args.observedAt}::timestamptz),
+            ${args.observedAt}::timestamptz
+          ),
+          title_last_seen_at = CASE
+            WHEN ${args.advanceTitleLastSeenAt}::boolean AND title IS NOT NULL
+            THEN GREATEST(
+              COALESCE(title_last_seen_at, ${args.observedAt}::timestamptz),
+              ${args.observedAt}::timestamptz
+            )
+            ELSE title_last_seen_at
+          END,
+          source_published_at = CASE
+            WHEN ${args.sourcePublishedAt ?? null}::timestamptz IS NOT NULL
+            THEN GREATEST(
+              COALESCE(source_published_at, ${args.sourcePublishedAt ?? null}::timestamptz),
+              ${args.sourcePublishedAt ?? null}::timestamptz
+            )
+            ELSE source_published_at
+          END
+      WHERE id = ${args.contactId}::uuid
+        AND workspace_id = ${args.workspaceId}::uuid
+    `;
+    return;
+  }
+  if (typeof tx.canonicalContact.updateMany !== 'function') return;
+  await tx.canonicalContact.updateMany({
+    where: {
+      id: args.contactId,
+      workspaceId: args.workspaceId,
+      OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: args.observedAt } }],
+    },
+    data: { lastSeenAt: args.observedAt },
+  });
+  await tx.canonicalContact.updateMany({
+    where: {
+      id: args.contactId,
+      workspaceId: args.workspaceId,
+      firstSeenAt: null,
+    },
+    data: { firstSeenAt: args.observedAt },
+  });
+  if (args.advanceTitleLastSeenAt) {
+    await tx.canonicalContact.updateMany({
+      where: {
+        id: args.contactId,
+        workspaceId: args.workspaceId,
+        title: { not: null },
+        OR: [{ titleLastSeenAt: null }, { titleLastSeenAt: { lt: args.observedAt } }],
+      },
+      data: { titleLastSeenAt: args.observedAt },
+    });
+  }
+  if (args.sourcePublishedAt) {
+    await tx.canonicalContact.updateMany({
+      where: {
+        id: args.contactId,
+        workspaceId: args.workspaceId,
+        OR: [{ sourcePublishedAt: null }, { sourcePublishedAt: { lt: args.sourcePublishedAt } }],
+      },
+      data: { sourcePublishedAt: args.sourcePublishedAt },
+    });
   }
 }
 
-function safeNonSocialSourceUrl(raw: string | undefined): string | undefined {
-  const safe = safeSourceUrl(raw);
-  return safe && !isSocialPersonalProfileUrl(safe) ? safe : undefined;
+/**
+ * 同观测重见（`existingObserved` 短路）或名录花名册补邮（`rosterTarget`）时调用：
+ * 单调推进 `last_seen_at`，仅在当前职位未变时单调推进 `title_last_seen_at`，并原子补空缺失元数据
+ * （绝不覆盖既有非空值或人工核实结论）。
+ */
+async function touchContactOnReobservation(
+  tx: Prisma.TransactionClient,
+  args: {
+    workspaceId: string;
+    contactId: string;
+    candidate: ProviderContactRecord;
+    observedAt: Date;
+    profileSourceUrl?: string;
+    provenance: ResolvedContactProvenance;
+    clusterKey?: string;
+  },
+): Promise<void> {
+  const existing =
+    typeof tx.canonicalContact.findUnique === 'function'
+      ? await tx.canonicalContact.findUnique({
+          where: { id: args.contactId },
+          select: { title: true, roleStatus: true },
+        })
+      : null;
+  const incomingTitleKey = normalizeTitleForComparison(args.candidate.title);
+  const existingTitleKey = normalizeTitleForComparison(existing?.title);
+  const sameTitle = Boolean(incomingTitleKey && existingTitleKey && incomingTitleKey === existingTitleKey);
+
+  await advanceCanonicalContactTimestamps(tx, {
+    workspaceId: args.workspaceId,
+    contactId: args.contactId,
+    observedAt: args.observedAt,
+    advanceTitleLastSeenAt: sameTitle,
+    sourcePublishedAt: args.provenance.sourcePublishedAt,
+  });
+
+  const operatorLocked = await hasOperatorContactLock(tx, args.workspaceId, args.contactId);
+  if (typeof tx.$executeRaw === 'function') {
+    const p = args.provenance;
+    const acq = operatorLocked ? null : (p.acquisitionMethod ?? null);
+    const conf = operatorLocked ? null : (p.identityConfidence ?? null);
+    const aff = operatorLocked ? null : (p.affiliationStatus ?? null);
+    // S4：仅在当前行职位与本次观测一致，或两者均无职位时，才用本次观测补空职位相关列，
+    // 防止重见旧观测把不同职位的 role_status / buying_role / title_source_method 错写进当前职位。
+    const canBackfillRoleFields = !operatorLocked && (sameTitle || (!existingTitleKey && !incomingTitleKey));
+    const canBackfillTitleMethod =
+      canBackfillRoleFields &&
+      sameTitle &&
+      Boolean(p.titleSourceMethod) &&
+      titleAuthorityTier({
+        title: args.candidate.title,
+        titleSourceMethod: p.titleSourceMethod,
+        roleStatus: p.roleStatus,
+      }) >=
+        titleAuthorityTier({
+          title: existing?.title,
+          titleSourceMethod: null,
+          roleStatus: existing?.roleStatus,
+        });
+    const titleSourceMethod = canBackfillTitleMethod ? (p.titleSourceMethod ?? null) : null;
+    const roleStatus = canBackfillRoleFields ? (p.roleStatus ?? null) : null;
+    const buyingRole = canBackfillRoleFields && sameTitle ? (p.buyingRole ?? null) : null;
+    await tx.$executeRaw`
+      UPDATE canonical_contact
+      SET primary_source_url = COALESCE(primary_source_url, ${args.profileSourceUrl ?? null}::text),
+          person_cluster_key = COALESCE(person_cluster_key, ${args.clusterKey ?? null}::text),
+          acquisition_method = COALESCE(acquisition_method, ${acq}::varchar),
+          title_source_method = COALESCE(title_source_method, ${titleSourceMethod}::varchar),
+          identity_confidence = COALESCE(identity_confidence, ${conf}::smallint),
+          affiliation_status = COALESCE(affiliation_status, ${aff}::varchar),
+          role_status = COALESCE(role_status, ${roleStatus}::varchar),
+          buying_role = COALESCE(buying_role, ${buyingRole}::varchar)
+      WHERE id = ${args.contactId}::uuid
+        AND workspace_id = ${args.workspaceId}::uuid
+        AND (
+          (primary_source_url IS NULL AND ${args.profileSourceUrl ?? null}::text IS NOT NULL)
+          OR (person_cluster_key IS NULL AND ${args.clusterKey ?? null}::text IS NOT NULL)
+          OR (acquisition_method IS NULL AND ${acq}::varchar IS NOT NULL)
+          OR (title_source_method IS NULL AND ${titleSourceMethod}::varchar IS NOT NULL)
+          OR (identity_confidence IS NULL AND ${conf}::smallint IS NOT NULL)
+          OR (affiliation_status IS NULL AND ${aff}::varchar IS NOT NULL)
+          OR (role_status IS NULL AND ${roleStatus}::varchar IS NOT NULL)
+          OR (buying_role IS NULL AND ${buyingRole}::varchar IS NOT NULL)
+        )
+    `;
+  }
 }
 
 export interface PersistDiscoveredContactsArgs {
@@ -233,6 +413,17 @@ export async function persistDiscoveredContacts(
     const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
+    const sourceUrl = safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
+    const profileSourceUrl = safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
+    const observedAtDate = safeObservedAt(c.observedAt);
+    const observedAt = observedAtDate ?? new Date();
+    const observedAtIso = observedAt.toISOString();
+    const provenance = resolveContactProvenance(args.adapterKey, c, observedAt);
+    const clusterKey = computePersonClusterKey({
+      workspaceId: args.workspaceId,
+      registryValues,
+      linkedin: c.linkedin,
+    });
     const existingObserved =
       !hit && observation
         ? await tx.canonicalContact.findFirst({
@@ -245,28 +436,59 @@ export async function persistDiscoveredContacts(
           })
         : null;
     if (existingObserved) {
+      await touchContactOnReobservation(tx, {
+        workspaceId: args.workspaceId,
+        contactId: existingObserved.id,
+        candidate: c,
+        observedAt,
+        profileSourceUrl,
+        provenance,
+        clusterKey,
+      });
       const observedPoints: { type: string; value?: string }[] = [
         { type: 'email', value: email },
         { type: 'phone', value: c.phone },
         { type: 'linkedin', value: c.linkedin },
         ...registryValues.map((value) => ({ type: 'external_id', value })),
       ];
-      const observedAt = new Date();
       for (const p of observedPoints) {
         if (!p.value) continue;
+        const pointSourceUrl = pointSourceUrlFor(p.type, c);
         await touchObservedContactPointLastSeenAt(tx, {
           workspaceId: args.workspaceId,
           contactId: existingObserved.id,
           type: p.type,
           value: p.value,
           observedAt,
+          ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
         });
       }
       continue;
     }
-    const contactId = rosterTarget ? rosterTarget.id : hit
-      ? await mergeIntoContact(tx, args, c, hit)
-      : await createContact(tx, args, c, email, ambiguous);
+    const contactId = rosterTarget
+      ? (await touchContactOnReobservation(tx, {
+          workspaceId: args.workspaceId,
+          contactId: rosterTarget.id,
+          candidate: c,
+          observedAt,
+          profileSourceUrl,
+          provenance,
+          clusterKey,
+        }),
+        rosterTarget.id)
+      : hit
+        ? await mergeIntoContact(tx, args, c, hit, {
+            observedAt,
+            profileSourceUrl,
+            provenance,
+            clusterKey,
+          })
+        : await createContact(tx, args, c, email, ambiguous, {
+            observedAt,
+            profileSourceUrl,
+            provenance,
+            clusterKey,
+          });
 
     // 身份源须声明署名义务许可（CH=OGL-UK-3.0…）；未声明的正式源回退 licensed。
     const evidenceLicense = resolveEvidenceLicense(c.license, args.adapterKey);
@@ -278,10 +500,6 @@ export async function persistDiscoveredContacts(
       // 写上后，下次同源/跨源同人经 Tier 0 精确并（不再靠人名模糊）。
       ...registryValues.map(value => ({ type: 'external_id', value })),
     ];
-    const sourceUrl = safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
-    const profileSourceUrl = safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
-    const observedAtDate = safeObservedAt(c.observedAt);
-    const observedAtIso = (observedAtDate ?? new Date()).toISOString();
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
     // 20261109120000 起 NOT NULL，所有 point 类型都必须携带。
     const observationSourceType = sourceTypeForContactObservation({
@@ -292,16 +510,9 @@ export async function persistDiscoveredContacts(
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
     for (const p of points) {
       if (!p.value) continue;
-      // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录等非个人主页 URL 正常写入。
-      const pointSourceUrl =
-        p.type === 'linkedin'
-          ? undefined
-          : p.type === 'email'
-            ? safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage)
-            : p.type === 'phone'
-              ? safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage)
-              : undefined;
-      // P1-02：contact_point 的唯一写入器（首见优先；重复观测不覆盖既有分类）。
+      // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录/工商等非个人主页 URL 正常写入。
+      const pointSourceUrl = pointSourceUrlFor(p.type, c);
+      // P1-02：contact_point 的唯一写入器（首见优先；重复观测仅单调推进 last_seen_at 并补空 source_url，绝不覆盖四态）。
       await upsertObservedContactPoint(tx, {
         workspaceId: args.workspaceId,
         contactId,
@@ -310,6 +521,7 @@ export async function persistDiscoveredContacts(
         sourceType: p.type === 'email' && c.emailSourcePage
           ? sourceTypeForContactObservation({ adapterKey: args.adapterKey, sourcePage: c.emailSourcePage })
           : observationSourceType,
+        observedAt,
         ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
         ...(p.type === 'email'
           ? {
@@ -507,6 +719,7 @@ export async function persistDiscoveredContacts(
         type: 'email',
         value: inferred,
         sourceType: 'pattern_guess',
+        observedAt,
         emailType: c.expectedContactId && args.adapterKey === 'directory'
           ? 'personal' : classifyContactEmail(inferred).emailType,
         verificationMethod: 'pattern_guess',
@@ -559,6 +772,13 @@ function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactR
       c.department, c.seniority, c.externalIds, c.emailSourcePage, c.buyingRole, c.isTargetRole, c.personalData]);
 }
 
+interface ContactWriteProvenanceContext {
+  readonly observedAt: Date;
+  readonly profileSourceUrl?: string;
+  readonly provenance: ResolvedContactProvenance;
+  readonly clusterKey?: string;
+}
+
 /** A fresh observation never upserts into a declined person's name or mailbox key. */
 async function createContact(
   tx: Prisma.TransactionClient,
@@ -566,15 +786,33 @@ async function createContact(
   c: ProviderContactRecord,
   email: string | undefined,
   ambiguous: boolean,
+  meta: ContactWriteProvenanceContext,
 ): Promise<string> {
   const dedupeKey = blindContactKey(observationKey(args, c, email), {
     workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
   });
+  const hasTitle = Boolean(c.title?.trim());
   const contact = await tx.canonicalContact.create({
     data: {
-      workspaceId: args.workspaceId, companyId: args.company.id, fullName: c.fullName,
-      title: c.title, seniority: c.seniority, department: c.department,
+      workspaceId: args.workspaceId,
+      companyId: args.company.id,
+      fullName: c.fullName,
+      title: c.title,
+      seniority: c.seniority,
+      department: c.department,
       dedupeKey,
+      primarySourceUrl: meta.profileSourceUrl ?? null,
+      firstSeenAt: meta.observedAt,
+      lastSeenAt: meta.observedAt,
+      titleLastSeenAt: hasTitle ? meta.observedAt : null,
+      titleSourceMethod: hasTitle ? (meta.provenance.titleSourceMethod ?? null) : null,
+      sourcePublishedAt: meta.provenance.sourcePublishedAt ?? null,
+      acquisitionMethod: meta.provenance.acquisitionMethod ?? null,
+      identityConfidence: meta.provenance.identityConfidence ?? null,
+      affiliationStatus: meta.provenance.affiliationStatus ?? null,
+      roleStatus: meta.provenance.roleStatus ?? null,
+      buyingRole: meta.provenance.buyingRole ?? null,
+      personClusterKey: meta.clusterKey ?? null,
     },
     select: { id: true },
   });
@@ -595,29 +833,156 @@ async function createContact(
 }
 
 /**
- * 并入路径（resolve 命中）：不新建，把新信息挂到既有联系人。
- * title/seniority/department **有则补空、绝不覆盖已有非空**（immutable 更新语义）；
- * 写一条 identity.merge 证据（可审计、可回溯误并，照 identity_link.match_rule 先例，零迁移）。
+ * 并入路径（resolve 命中）：不新建，把新观测并入既有联系人。
+ *  - 单调推进 `last_seen_at`；仅当职位未变时单调推进 `title_last_seen_at`；
+ *  - 职位变化/冲突时按「权威度 × 新鲜度」裁决并处理 `role_status`，旧职位（及未采纳的新职位）一律写 `field_evidence('person.title_history')` 留痕；
+ *  - 人工核实锁定（`field_evidence.provider_key = 'operator'`）与既有高置信归属状态（`FORMER_SUSPECTED`/`CONCURRENT`）不被自动覆盖；
+ *  - 写一条 `identity.merge` 证据（可审计、可回溯误并）。
  */
 async function mergeIntoContact(
   tx: Prisma.TransactionClient,
   args: PersistDiscoveredContactsArgs,
   c: ProviderContactRecord,
   hit: PersonResolveHit,
+  meta: ContactWriteProvenanceContext,
 ): Promise<string> {
   const contactId = hit.contactId;
   const existing = await tx.canonicalContact.findUnique({
     where: { id: contactId },
-    select: { title: true, seniority: true, department: true },
+    select: {
+      title: true,
+      seniority: true,
+      department: true,
+      primarySourceUrl: true,
+      firstSeenAt: true,
+      lastSeenAt: true,
+      titleLastSeenAt: true,
+      titleSourceMethod: true,
+      sourcePublishedAt: true,
+      acquisitionMethod: true,
+      identityConfidence: true,
+      affiliationStatus: true,
+      roleStatus: true,
+      buyingRole: true,
+      personClusterKey: true,
+      createdAt: true,
+    },
   });
-  const patch: Prisma.CanonicalContactUpdateInput = {};
-  const existingTitle = cleanDiscoveredContactTitle(existing?.title, c.fullName);
-  if (existing?.title && existingTitle !== existing.title) patch.title = existingTitle ?? c.title ?? null;
-  else if (c.title && !existing?.title) patch.title = c.title;
-  if (c.seniority && !existing?.seniority) patch.seniority = c.seniority;
-  if (c.department && !existing?.department) patch.department = c.department;
-  if (Object.keys(patch).length > 0) {
-    await tx.canonicalContact.update({ where: { id: contactId }, data: patch });
+  const evidenceLicense = resolveEvidenceLicense(c.license, args.adapterKey);
+  if (existing) {
+    const operatorLocked = await hasOperatorContactLock(tx, args.workspaceId, contactId);
+    const titleDecision = decideTitleUpdate({
+      existing,
+      incoming: {
+        fullName: c.fullName,
+        title: c.title,
+        titleSourceMethod: meta.provenance.titleSourceMethod,
+        roleStatus: meta.provenance.roleStatus,
+        acquisitionMethod: meta.provenance.acquisitionMethod,
+        adapterKey: args.adapterKey,
+      },
+      observedAt: meta.observedAt,
+      operatorLocked,
+    });
+
+    if (titleDecision.historyEvidence) {
+      await tx.fieldEvidence.create({
+        data: {
+          workspaceId: args.workspaceId,
+          entityType: 'contact',
+          entityId: contactId,
+          field: PERSON_TITLE_HISTORY_FIELD,
+          value: titleDecision.historyEvidence as unknown as Prisma.InputJsonValue,
+          providerKey: args.adapterKey,
+          license: evidenceLicense,
+          ...(meta.profileSourceUrl ? { sourceUrl: meta.profileSourceUrl } : {}),
+          fetchedAt: meta.observedAt,
+          allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+          dataClass: 'red',
+        },
+      });
+    }
+
+    const patch: Prisma.CanonicalContactUpdateInput = {};
+    if (titleDecision.nextTitle !== undefined) {
+      patch.title = titleDecision.nextTitle;
+    }
+    if (titleDecision.nextTitleSourceMethod !== undefined) {
+      patch.titleSourceMethod = titleDecision.nextTitleSourceMethod;
+    }
+    if (titleDecision.nextRoleStatus !== undefined) {
+      patch.roleStatus = titleDecision.nextRoleStatus;
+    }
+    if (titleDecision.setTitleLastSeenAt) {
+      patch.titleLastSeenAt = titleDecision.setTitleLastSeenAt;
+    }
+    if (!operatorLocked) {
+      if (titleDecision.shouldRefreshRoleDimensions) {
+        const roleCls = c.title ? classifyContactBuyingRole(c.title) : undefined;
+        const nextSeniority = c.seniority ?? roleCls?.seniority;
+        const nextDepartment = c.department ?? roleCls?.department;
+        if (nextSeniority) patch.seniority = nextSeniority;
+        if (nextDepartment) patch.department = nextDepartment;
+        if (meta.provenance.buyingRole) patch.buyingRole = meta.provenance.buyingRole;
+      } else {
+        if (c.seniority && !existing.seniority) patch.seniority = c.seniority;
+        if (c.department && !existing.department) patch.department = c.department;
+        if (meta.provenance.buyingRole && !existing.buyingRole) {
+          patch.buyingRole = meta.provenance.buyingRole;
+        }
+      }
+      if (
+        meta.provenance.acquisitionMethod &&
+        (!existing.acquisitionMethod ||
+          (existing.acquisitionMethod === 'email_derived_pending' &&
+            meta.provenance.acquisitionMethod !== 'email_derived_pending'))
+      ) {
+        patch.acquisitionMethod = meta.provenance.acquisitionMethod;
+      }
+      if (meta.provenance.identityConfidence !== undefined) {
+        const isRegistryWebsiteCorroborated =
+          (existing.acquisitionMethod === 'official_registry' &&
+            (args.adapterKey === 'decision_maker' || args.adapterKey === 'public_web')) ||
+          ((existing.acquisitionMethod === 'page_deterministic' ||
+            existing.acquisitionMethod === 'page_model_verified') &&
+            (args.adapterKey === 'companies_house' || args.adapterKey === 'inpi_rne'));
+        const candidateConfidence = isRegistryWebsiteCorroborated
+          ? Math.max(meta.provenance.identityConfidence, 95)
+          : meta.provenance.identityConfidence;
+        if (
+          existing.identityConfidence === null ||
+          candidateConfidence > existing.identityConfidence
+        ) {
+          patch.identityConfidence = candidateConfidence;
+        }
+      }
+      if (
+        meta.provenance.affiliationStatus &&
+        existing.affiliationStatus !== 'FORMER_SUSPECTED' &&
+        existing.affiliationStatus !== 'CONCURRENT' &&
+        (existing.affiliationStatus === null ||
+          (existing.affiliationStatus === 'PENDING_VERIFY' &&
+            meta.provenance.affiliationStatus === 'CURRENT'))
+      ) {
+        patch.affiliationStatus = meta.provenance.affiliationStatus;
+      }
+    }
+    if (!existing.primarySourceUrl && meta.profileSourceUrl) {
+      patch.primarySourceUrl = meta.profileSourceUrl;
+    }
+    if (!existing.personClusterKey && meta.clusterKey) {
+      patch.personClusterKey = meta.clusterKey;
+    }
+    if (Object.keys(patch).length > 0) {
+      await tx.canonicalContact.update({ where: { id: contactId }, data: patch });
+    }
+    await advanceCanonicalContactTimestamps(tx, {
+      workspaceId: args.workspaceId,
+      contactId,
+      observedAt: meta.observedAt,
+      advanceTitleLastSeenAt: titleDecision.advanceTitleLastSeenAt,
+      sourcePublishedAt: meta.provenance.sourcePublishedAt,
+    });
   }
   await tx.fieldEvidence.create({
     data: {
@@ -630,7 +995,9 @@ async function mergeIntoContact(
         matched_from: args.adapterKey,
       } as unknown as Prisma.InputJsonValue,
       providerKey: args.adapterKey,
-      license: resolveEvidenceLicense(c.license, args.adapterKey),
+      license: evidenceLicense,
+      ...(meta.profileSourceUrl ? { sourceUrl: meta.profileSourceUrl } : {}),
+      fetchedAt: meta.observedAt,
       allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
     },
   });

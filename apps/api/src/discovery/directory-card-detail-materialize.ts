@@ -488,6 +488,8 @@ export async function materializeCompanyDirectoryCardDetails(
       id: true,
       providerKey: true,
       sourceUrl: true,
+      parserVersion: true,
+      fetchedAt: true,
       payload: true,
       ingestStatus: true,
       ingestVersion: true,
@@ -756,6 +758,24 @@ export async function materializeCompanyDirectoryCardDetails(
           ...(canonicalEmail && evidenceSourceUrl
             ? { emailSourcePage: evidenceSourceUrl }
             : {}),
+          ...(raw.fetchedAt ? { observedAt: raw.fetchedAt.toISOString() } : {}),
+          acquisitionMethod:
+            contact.identityReview === 'PENDING'
+              ? 'email_derived_pending'
+              : raw.parserVersion === 'directory-listing-model-verified/v1'
+                ? 'page_model_verified'
+                : raw.parserVersion === 'directory-listing/v1'
+                  ? 'page_deterministic'
+                  : undefined,
+          identityConfidence:
+            contact.identityReview === 'PENDING'
+              ? 40
+              : raw.parserVersion === 'directory-listing-model-verified/v1'
+                ? 82
+                : raw.parserVersion === 'directory-listing/v1'
+                  ? 88
+                  : undefined,
+          roleStatus: contact.title?.trim() ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
           personalData: true,
           license: evidenceLicense,
           ...(contact.identityReview === 'PENDING'
