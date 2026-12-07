@@ -49,7 +49,11 @@ interface RegistrySearchCandidate {
   requestOrdinal: number;
   requestRank: number;
 }
-type ProfileAssessment = { status: RegistryProfileStatus; sicCodes: readonly string[] };
+type ProfileAssessment = {
+  status: RegistryProfileStatus;
+  sicCodes: readonly string[];
+  previousNames?: readonly string[];
+};
 
 /**
  * Companies House 公司注册发现 Provider（获客 vNext W4 · P0 第二源；company_registry 类）。
@@ -228,7 +232,7 @@ export class CompaniesHouseRegistryDiscoveryProvider implements CompanyDiscovery
     for (const [index, candidate] of candidates.entries()) {
       const assessment = profiles[index]!;
       const record = assessment.status === 'REGISTRY_SIC_IRRELEVANT' ? null
-        : mapCompanyHitToRecord(candidate.company, now, assessment.sicCodes);
+        : mapCompanyHitToRecord(candidate.company, now, assessment.sicCodes, assessment.previousNames);
       if (opts?.captureProviderResults) items.push({
         requestOrdinal: candidate.requestOrdinal, requestRank: candidate.requestRank,
         name: candidate.company.title, country: GB,
@@ -296,9 +300,10 @@ async function assessRegistryCompany(
     const profile = result.data.profile;
     if (profile?.companyNumber !== companyNumber) return { status: 'REGISTRY_PROFILE_FAILED', sicCodes: [] };
     const sicCodes = [...new Set(profile.sicCodes)].sort();
-    if (!sicCodes.length) return { status: 'REGISTRY_SIC_MISSING', sicCodes };
-    if (new Set(sicCodes.map((code) => code.slice(0, 2))).size > 1) return { status: 'REGISTRY_SIC_MIXED', sicCodes };
-    return { status: hasUnrelatedRegistrySic(sicCodes) ? 'REGISTRY_SIC_IRRELEVANT' : 'REGISTRY_SIC_KEPT', sicCodes };
+    const previousNames = profile.previousNames.length ? profile.previousNames : undefined;
+    if (!sicCodes.length) return { status: 'REGISTRY_SIC_MISSING', sicCodes, ...(previousNames ? { previousNames } : {}) };
+    if (new Set(sicCodes.map((code) => code.slice(0, 2))).size > 1) return { status: 'REGISTRY_SIC_MIXED', sicCodes, ...(previousNames ? { previousNames } : {}) };
+    return { status: hasUnrelatedRegistrySic(sicCodes) ? 'REGISTRY_SIC_IRRELEVANT' : 'REGISTRY_SIC_KEPT', sicCodes, ...(previousNames ? { previousNames } : {}) };
   } catch (error) {
     ctx.signal?.throwIfAborted();
     if (isExecutionControlError(error) || isDiscoveryCompanyLineageInvalid(error)) throw error;
@@ -315,6 +320,7 @@ export function mapCompanyHitToRecord(
   company: ChCompanyHit,
   now: string,
   sicCodes: readonly string[] = [],
+  previousNames: readonly string[] = [],
 ): ProviderCompanyRecord | null {
   const name = company.title.trim();
   const companyNumber = company.companyNumber.trim().toUpperCase();
@@ -336,6 +342,7 @@ export function mapCompanyHitToRecord(
         company_number: companyNumber,
         ...(status ? { company_status: status } : {}),
         ...(sicCodes.length ? { sic_codes: sicCodes } : {}),
+        ...(previousNames.length ? { previous_names: previousNames } : {}),
         attribution: COMPANIES_HOUSE_ATTRIBUTION,
       },
     },

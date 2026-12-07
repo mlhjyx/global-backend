@@ -29,7 +29,8 @@ export type RawSourceDispositionCode =
   | "SOURCE_POLICY_SUSPENDED"
   | "PAYLOAD_TOO_LARGE"
   | "BATCH_LIMIT_EXCEEDED"
-  | "PROCESSING_KEY_DRIFT";
+  | "PROCESSING_KEY_DRIFT"
+  | "RAW_SQL_VALIDATION_REJECTED";
 
 export interface RawSourceIngestLimits {
   maxRecordBytes: number;
@@ -565,7 +566,38 @@ export function directoryRejectionClauses(code: RawSourceDispositionCode): reado
     case "UNKNOWN_PAYLOAD_FIELD": return ["payload.keys"];
     case "UNGOVERNED_PROVIDER_PAYLOAD": return ["provider.allowed"];
     case "PROVIDER_PAYLOAD_SCHEMA_INVALID": return ["payload.schema"];
+    case "RAW_SQL_VALIDATION_REJECTED": return ["payload.sql_validation"];
   }
+}
+
+/**
+ * Deterministic REJECTED receipt built when PostgreSQL's independent payload validator
+ * rejects a single ACCEPTED row after SAVEPOINT rollback (Blocker 2a).
+ * Keyed solely on the original payload hash/bytes so Temporal retries remain idempotent.
+ */
+export function buildSqlRejectedFallbackRow(
+  candidate: PreparedRawSourceRow,
+): PreparedRawSourceRow {
+  const rejectedPayload = minimalReceipt(
+    "REJECTED",
+    "RAW_SQL_VALIDATION_REJECTED",
+    candidate.payloadHash,
+    candidate.payloadBytes,
+  );
+  const payloadHash = rawPayloadHash(rejectedPayload);
+  return {
+    ...candidate,
+    externalId: null,
+    ingestKey: ingestKeyFor(rejectedPayload, payloadHash),
+    ingestStatus: "REJECTED",
+    dispositionCode: "RAW_SQL_VALIDATION_REJECTED",
+    ...(candidate.failedClauses
+      ? { failedClauses: directoryRejectionClauses("RAW_SQL_VALIDATION_REJECTED") }
+      : {}),
+    payload: rejectedPayload,
+    payloadHash,
+    payloadBytes: Buffer.byteLength(canonicalJson(rejectedPayload), "utf8"),
+  };
 }
 
 export function prepareRawSourceBatch(args: {

@@ -61,6 +61,17 @@ export class GleifEnrichmentProvider implements CompanyEnrichmentAdapter {
       rec.hasUltimateParent ? fetchParentViaBroker(broker, 'ultimateParent', rec.lei, toolCtx) : Promise.resolve(null),
     ]);
 
+    const hq = rec.headquartersAddress
+      ? prune({
+          street: rec.headquartersAddress.street,
+          city: rec.headquartersAddress.city,
+          region: rec.headquartersAddress.region,
+          postal_code: rec.headquartersAddress.postalCode,
+          country: rec.headquartersAddress.country,
+          formatted: rec.headquartersAddress.formatted,
+        })
+      : undefined;
+
     const attributes: Record<string, unknown> = {
       lei: rec.lei,
       legal_name: rec.legalName,
@@ -70,6 +81,11 @@ export class GleifEnrichmentProvider implements CompanyEnrichmentAdapter {
       registration_status: rec.registrationStatus,
       registered_country: rec.country,
       registered_city: rec.city,
+      registered_region: rec.region,
+      registered_street: rec.street,
+      registered_postal_code: rec.postalCode,
+      registered_address: rec.legalAddress,
+      headquarters_address: hq && Object.keys(hq).length > 0 ? hq : undefined,
       match_confidence: Number(best.score.toFixed(2)),
     };
     if (direct) {

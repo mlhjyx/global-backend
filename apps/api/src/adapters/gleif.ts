@@ -11,6 +11,13 @@
  * 官方限流约束宽松，本客户端逐条请求、带超时、404 视为「未申报」优雅降级。
  */
 
+import {
+  isSafeBusinessText,
+  isSafePostalCode,
+  normalizeProseText,
+  normalizeSingleLineText,
+} from '../discovery/raw-source-field-contract';
+
 const BASE = process.env.GLEIF_API_URL ?? 'https://api.gleif.org/api/v1';
 const ACCEPT = 'application/vnd.api+json';
 const MAX_RETRIES = 2; // 瞬时抖动/限流下不静默丢富集
@@ -49,6 +56,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export interface GleifAddress {
+  street?: string;
+  city?: string;
+  region?: string;
+  postalCode?: string;
+  country?: string;
+  formatted?: string;
+}
+
 export interface GleifRecord {
   lei: string;
   legalName: string;
@@ -57,6 +73,11 @@ export interface GleifRecord {
   registrationStatus?: string; // ISSUED / LAPSED / RETIRED ...
   country?: string;
   city?: string;
+  region?: string;
+  street?: string;
+  postalCode?: string;
+  legalAddress?: string;
+  headquartersAddress?: GleifAddress;
   /** 该记录声明了直接/最终母公司关系（细节需再取 direct-parent 端点） */
   hasDirectParent?: boolean;
   hasUltimateParent?: boolean;
@@ -68,14 +89,23 @@ export interface GleifParent {
   country?: string;
 }
 
-interface JsonApiEntity {
+interface JsonApiAddress {
+  addressLines?: unknown;
+  city?: unknown;
+  region?: unknown;
+  country?: unknown;
+  postalCode?: unknown;
+}
+
+export interface JsonApiEntity {
   attributes?: {
     lei?: string;
     entity?: {
       legalName?: { name?: string };
       legalForm?: { id?: string; other?: string | null };
       status?: string;
-      legalAddress?: { city?: string; country?: string };
+      legalAddress?: JsonApiAddress;
+      headquartersAddress?: JsonApiAddress;
     };
     registration?: { status?: string };
   };
@@ -99,7 +129,7 @@ export async function searchLeiRecords(params: {
   const res = await gleifFetch(`${BASE}/lei-records?${qs.toString()}`, 25_000, beforeRequest);
   if (!res.ok) throw new Error(`gleif ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const json = (await res.json()) as { data?: JsonApiEntity[] };
-  return (json.data ?? []).map(mapRecord).filter((r): r is GleifRecord => r !== null);
+  return (json.data ?? []).map(mapGleifRecord).filter((r): r is GleifRecord => r !== null);
 }
 
 /** 取直接母公司（无申报或隐私例外 → 404 → 返回 null，属正常）。 */
@@ -117,25 +147,84 @@ async function fetchParent(url: string, beforeRequest?: () => Promise<void>): Pr
   if (res.status === 404) return null; // 未申报母公司（例外原因或本就无母公司）
   if (!res.ok) throw new Error(`gleif parent ${res.status}: ${(await res.text()).slice(0, 160)}`);
   const json = (await res.json()) as { data?: JsonApiEntity };
-  const rec = json.data ? mapRecord(json.data) : null;
+  const rec = json.data ? mapGleifRecord(json.data) : null;
   if (!rec) return null;
   return { lei: rec.lei, legalName: rec.legalName, country: rec.country };
 }
 
-function mapRecord(e: JsonApiEntity): GleifRecord | null {
+function extractGleifAddress(raw?: JsonApiAddress): GleifAddress | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const lines = Array.isArray(raw.addressLines)
+    ? raw.addressLines
+        .filter((item): item is string => typeof item === 'string')
+        .map((line) => line.replace(/\s+/gu, ' ').trim())
+        .filter(Boolean)
+    : [];
+  const rawStreet = lines.length ? normalizeProseText(lines.join(', ')) : null;
+  const street = rawStreet && isSafeBusinessText(rawStreet, 200, 600) ? rawStreet : undefined;
+
+  const rawCity = normalizeSingleLineText(raw.city);
+  const city = rawCity && isSafeBusinessText(rawCity, 120, 360) ? rawCity : undefined;
+
+  const rawRegion = normalizeSingleLineText(raw.region);
+  const region = rawRegion && isSafeBusinessText(rawRegion, 64, 160) ? rawRegion : undefined;
+
+  const rawPostal = normalizeSingleLineText(raw.postalCode);
+  const postalCode = rawPostal && isSafePostalCode(rawPostal) ? rawPostal : undefined;
+
+  const rawCountry = typeof raw.country === 'string' ? raw.country.trim().toUpperCase() : undefined;
+  const country = rawCountry && /^[A-Z]{2}$/u.test(rawCountry) ? rawCountry : undefined;
+
+  const formattedParts = [
+    street,
+    [postalCode, city].filter(Boolean).join(' '),
+    region,
+    country,
+  ].filter(Boolean);
+  const rawFormatted = formattedParts.length ? normalizeProseText(formattedParts.join(', ')) : null;
+  const formatted =
+    rawFormatted && isSafeBusinessText(rawFormatted, 300, 900) ? rawFormatted : undefined;
+
+  if (!street && !city && !region && !postalCode && !country && !formatted) return undefined;
+  return {
+    ...(street ? { street } : {}),
+    ...(city ? { city } : {}),
+    ...(region ? { region } : {}),
+    ...(postalCode ? { postalCode } : {}),
+    ...(country ? { country } : {}),
+    ...(formatted ? { formatted } : {}),
+  };
+}
+
+export function mapGleifRecord(e: JsonApiEntity): GleifRecord | null {
   const lei = e.attributes?.lei;
   const legalName = e.attributes?.entity?.legalName?.name;
   if (!lei || !legalName) return null;
   const ent = e.attributes!.entity!;
   const rels = e.relationships ?? {};
+  const legal = extractGleifAddress(ent.legalAddress);
+  const headquarters = extractGleifAddress(ent.headquartersAddress);
+  const country =
+    legal?.country ??
+    (typeof ent.legalAddress?.country === 'string'
+      ? ent.legalAddress.country.trim().toUpperCase() || undefined
+      : undefined);
+  const city =
+    legal?.city ??
+    (typeof ent.legalAddress?.city === 'string' ? ent.legalAddress.city.trim() || undefined : undefined);
   return {
     lei,
     legalName,
     legalFormId: ent.legalForm?.id ?? undefined,
     entityStatus: ent.status,
     registrationStatus: e.attributes?.registration?.status,
-    country: ent.legalAddress?.country,
-    city: ent.legalAddress?.city,
+    ...(country ? { country } : {}),
+    ...(city ? { city } : {}),
+    ...(legal?.region ? { region: legal.region } : {}),
+    ...(legal?.street ? { street: legal.street } : {}),
+    ...(legal?.postalCode ? { postalCode: legal.postalCode } : {}),
+    ...(legal?.formatted ? { legalAddress: legal.formatted } : {}),
+    ...(headquarters ? { headquartersAddress: headquarters } : {}),
     hasDirectParent: !!rels['direct-parent']?.links?.['relationship-record'],
     hasUltimateParent: !!rels['ultimate-parent']?.links?.['relationship-record'],
   };

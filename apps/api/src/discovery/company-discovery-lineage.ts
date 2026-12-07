@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import { DIRECTORY_LISTING_PRODUCER, DIRECTORY_LISTING_SCHEMA, type DirectoryListingProjection } from './directory-card-evidence';
+import { acceptedProjectionSchemasFor } from '../durable-results/durable-result-strategy';
 import {
   parseDurableExecutionReceipt,
   type DurableExecutionReceipt,
@@ -124,10 +125,10 @@ const PROVIDER_RECEIPT_CONTRACT = Object.freeze({
     resultSchema: 'opencorporates-search/v1',
   }),
   // 获客 vNext W4 第二源：Companies House 公司注册发现（复用既有工具 companies_house.search，
-  // 其 durable 投影为 catalog 侧 companies-house-search/v1）。
+  // 其 durable 投影为 catalog 侧 companies-house-search/v2，兼容回放历史 v1）。
   companies_house_registry: Object.freeze({
     producerId: 'companies_house.search',
-    resultSchema: 'companies-house-search/v1',
+    resultSchema: 'companies-house-search/v2',
   }),
   // A 方案（local_query 变体）：零出网本地注册库枚举，回执由 registry/local-query-receipt.ts
   // 确定性构造（producer 闭锁，仅此 provider 允许）。
@@ -300,7 +301,7 @@ function parseSupportedReceipt(
   const contract = PROVIDER_RECEIPT_CONTRACT[provider];
   if (
     receipt.resultStrategy !== 'typed_projection' ||
-    receipt.resultSchema !== contract.resultSchema
+    !acceptedProjectionSchemasFor(contract.resultSchema).includes(receipt.resultSchema)
   ) {
     invalid();
   }

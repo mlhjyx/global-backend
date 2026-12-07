@@ -41,8 +41,11 @@ const typedProjectionSchemaValues = [
   "osm-overpass/v1",
   "wikidata-entity/v1",
   "gleif-fetch/v1",
+  "gleif-fetch/v2",
   "vies-check/v1",
+  "vies-check/v2",
   "companies-house-search/v1",
+  "companies-house-search/v2",
   "opencorporates-search/v1",
   "inpi-rne-search/v1",
   "google-patents-search/v1",
@@ -78,6 +81,28 @@ export function isTypedProjectionSchema(
   value: unknown,
 ): value is TypedProjectionSchema {
   return typeof value === "string" && TYPED_PROJECTION_SCHEMA_SET.has(value);
+}
+
+/**
+ * Versioned schema compatibility map for durable projection replay and receipt reads:
+ * when a schema bumps v1 -> v2, new writes emit v2 while readers/replayers continue
+ * accepting historical v1 envelopes and receipts without digest drift.
+ */
+const COMPATIBLE_PROJECTION_SCHEMAS: Readonly<
+  Record<string, readonly string[]>
+> = Object.freeze({
+  "gleif-fetch/v2": Object.freeze(["gleif-fetch/v2", "gleif-fetch/v1"]),
+  "vies-check/v2": Object.freeze(["vies-check/v2", "vies-check/v1"]),
+  "companies-house-search/v2": Object.freeze([
+    "companies-house-search/v2",
+    "companies-house-search/v1",
+  ]),
+});
+
+export function acceptedProjectionSchemasFor(
+  schema: string,
+): readonly string[] {
+  return COMPATIBLE_PROJECTION_SCHEMAS[schema] ?? Object.freeze([schema]);
 }
 
 const artifactPrivacyClassValues = [

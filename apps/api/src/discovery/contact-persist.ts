@@ -788,6 +788,8 @@ export async function persistDiscoveredContacts(
             personal_data: true,
             buying_role: c.buyingRole ?? null,
             is_target_role: c.isTargetRole ?? null,
+            ...(c.occupation ? { occupation: c.occupation } : {}),
+            ...(c.appointedOn ? { appointed_on: c.appointedOn } : {}),
             source_page: c.sourcePage ?? null,
             email_source_page: c.emailSourcePage ?? null,
             observed_at: observedAtIso,

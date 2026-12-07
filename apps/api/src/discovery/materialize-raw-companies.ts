@@ -141,6 +141,7 @@ export async function materializeRawCompanies(
     const canonicalAttributes = mergeCanonicalCompanyAttributes(
       prior?.attributes,
       currentAttributes,
+      { sourceKey: raw.providerKey },
     );
     const attributesChanged = prior
       ? materialization.attributesRequireRepair ||
@@ -154,13 +155,28 @@ export async function materializeRawCompanies(
         typeof rec.region === 'string' &&
         rec.region !== prior.region,
     );
-    // 后到的源只补缺，不覆盖已有国别
+    // 后到的源只补缺，不覆盖已有国别/行业/规模/营收
     const countryBackfilled = Boolean(
       prior && !prior.country && typeof resolvedCountry === 'string',
     );
+    const industryBackfilled = Boolean(
+      prior && !prior.industry && typeof rec.industry === 'string',
+    );
+    const employeeCountBackfilled = Boolean(
+      prior && prior.employeeCount == null && typeof rec.employeeCount === 'number',
+    );
+    const revenueUsdBackfilled = Boolean(
+      prior && prior.revenueUsd == null && typeof rec.revenueUsd === 'number',
+    );
     const observedAt = raw.fetchedAt ?? raw.createdAt ?? new Date();
     const canonicalChanged =
-      !prior || attributesChanged || regionChanged || countryBackfilled;
+      !prior ||
+      attributesChanged ||
+      regionChanged ||
+      countryBackfilled ||
+      industryBackfilled ||
+      employeeCountBackfilled ||
+      revenueUsdBackfilled;
     const canonical = canonicalChanged
       ? await tx.canonicalCompany.upsert({
           where: {
@@ -172,6 +188,9 @@ export async function materializeRawCompanies(
           update: {
             // 后到的源只补缺，不覆盖已有值（冲突留在 field_evidence 里可见）
             ...(countryBackfilled ? { country: { set: resolvedCountry } } : {}),
+            ...(industryBackfilled ? { industry: { set: rec.industry } } : {}),
+            ...(employeeCountBackfilled ? { employeeCount: { set: rec.employeeCount } } : {}),
+            ...(revenueUsdBackfilled ? { revenueUsd: { set: rec.revenueUsd } } : {}),
             ...(regionChanged ? { region: { set: rec.region } } : {}),
             ...(attributesChanged
               ? {

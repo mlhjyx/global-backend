@@ -12,6 +12,10 @@ import { observationDomain, observeAcquisitionCall } from '../runtime/acquisitio
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
+import {
+  acceptedProjectionSchemasFor,
+  type TypedProjectionSchema,
+} from "../durable-results/durable-result-strategy";
 import { registerContactEmailVerificationProjections } from "../durable-results/contact-email-verification-projections";
 import { assertCandidateToolExecutionAllowed } from "../runtime/development-candidate";
 import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
@@ -989,12 +993,16 @@ export class ToolBroker implements ExecutionBroker {
       !projection ||
       projection.kind !== "tool" ||
       tool.durableResultStrategy.kind === "no_physical_call" ||
-      projection.schema !== tool.durableResultStrategy.schema ||
       !projection.data ||
       typeof projection.data !== "object" ||
       Array.isArray(projection.data)
     )
       return null;
+    const allowedSchemas =
+      tool.durableResultStrategy.kind === "typed_projection"
+        ? acceptedProjectionSchemasFor(tool.durableResultStrategy.schema)
+        : [tool.durableResultStrategy.schema];
+    if (!allowedSchemas.includes(projection.schema)) return null;
     const restored =
       tool.durableResultStrategy.kind === "typed_projection"
         ? this.projectionRegistry.restore(projection.data)
@@ -1004,22 +1012,30 @@ export class ToolBroker implements ExecutionBroker {
         ? (restored as ToolResult<O>)
         : (tool.durableReplayResult?.(restored as ToolResult<O>) ?? null);
     if (!replay) return null;
-    const verified = this.projectToolDurableResult(tool, replay);
+    const verified = this.projectToolDurableResult(
+      tool,
+      replay,
+      tool.durableResultStrategy.kind === "typed_projection"
+        ? (projection.schema as TypedProjectionSchema)
+        : undefined,
+    );
     return verified.digest === projection.digest ? replay : null;
   }
 
   private projectToolDurableResult<I, O>(
     tool: Tool<I, O>,
     result: ToolResult<O>,
+    schemaOverride?: TypedProjectionSchema,
   ): GenericOperationProjection {
     if (tool.durableResultStrategy.kind === "typed_projection") {
+      const schema = schemaOverride ?? tool.durableResultStrategy.schema;
       return projectGenericOperationResult({
         kind: "tool",
-        schema: tool.durableResultStrategy.schema,
+        schema,
         data: JSON.parse(
           JSON.stringify(
             this.projectionRegistry.project(
-              tool.durableResultStrategy.schema,
+              schema,
               result,
             ),
           ),

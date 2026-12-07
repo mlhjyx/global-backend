@@ -3,7 +3,7 @@ import { isValidEuVat } from '../discovery/website-profile/eu-vat';
 import type { TypedProjectionDefinition } from './typed-projection.types';
 
 const RESULT_KEYS = ['data', 'costCents', 'degraded'] as const;
-const VIES_DATA_KEYS = [
+const VIES_DATA_KEYS_V1 = [
   'status',
   'countryCode',
   'isoCountry',
@@ -11,6 +11,20 @@ const VIES_DATA_KEYS = [
   'vatId',
   'requestDate',
   'legalName',
+  'registeredCity',
+  'nameRedacted',
+] as const;
+const VIES_DATA_KEYS_V2 = [
+  'status',
+  'countryCode',
+  'isoCountry',
+  'vatNumber',
+  'vatId',
+  'requestDate',
+  'legalName',
+  'registeredAddress',
+  'registeredStreet',
+  'registeredPostalCode',
   'registeredCity',
   'nameRedacted',
 ] as const;
@@ -52,30 +66,34 @@ function ownClosedRecord(
   return value as Record<string, unknown>;
 }
 
-function projectViesData(value: unknown): Record<string, unknown> {
-  const data = ownClosedRecord(value, VIES_DATA_KEYS, VIES_REQUIRED_KEYS);
-  const vatId = Object.getOwnPropertyDescriptor(data, 'vatId')?.value;
-  if (typeof vatId !== 'string' || !isValidEuVat(vatId)) {
-    projectionInvalid();
-  }
-  const out: Record<string, unknown> = {};
-  for (const key of VIES_DATA_KEYS) {
-    const desc = Object.getOwnPropertyDescriptor(data, key);
-    if (desc && desc.value !== undefined) {
-      out[key] = desc.value;
+function makeProjectViesToolResult(
+  dataKeys: readonly string[],
+): (raw: unknown) => Record<string, unknown> {
+  return (raw: unknown): Record<string, unknown> => {
+    const source = ownClosedRecord(raw, RESULT_KEYS, ['data', 'costCents']);
+    const costCents = Object.getOwnPropertyDescriptor(source, 'costCents')?.value;
+    const degradedDesc = Object.getOwnPropertyDescriptor(source, 'degraded');
+    const data = ownClosedRecord(
+      Object.getOwnPropertyDescriptor(source, 'data')?.value,
+      dataKeys,
+      VIES_REQUIRED_KEYS,
+    );
+    const vatId = Object.getOwnPropertyDescriptor(data, 'vatId')?.value;
+    if (typeof vatId !== 'string' || !isValidEuVat(vatId)) {
+      projectionInvalid();
     }
-  }
-  return out;
-}
-
-function projectViesToolResult(raw: unknown): Record<string, unknown> {
-  const source = ownClosedRecord(raw, RESULT_KEYS, ['data', 'costCents']);
-  const costCents = Object.getOwnPropertyDescriptor(source, 'costCents')?.value;
-  const degradedDesc = Object.getOwnPropertyDescriptor(source, 'degraded');
-  return {
-    data: projectViesData(Object.getOwnPropertyDescriptor(source, 'data')?.value),
-    costCents,
-    ...(degradedDesc && degradedDesc.value !== undefined ? { degraded: degradedDesc.value } : {}),
+    const out: Record<string, unknown> = {};
+    for (const key of dataKeys) {
+      const desc = Object.getOwnPropertyDescriptor(data, key);
+      if (desc && desc.value !== undefined) {
+        out[key] = desc.value;
+      }
+    }
+    return {
+      data: out,
+      costCents,
+      ...(degradedDesc && degradedDesc.value !== undefined ? { degraded: degradedDesc.value } : {}),
+    };
   };
 }
 
@@ -88,8 +106,11 @@ function deepFreeze<T>(value: T, seen = new Set<object>()): T {
   return Object.freeze(value);
 }
 
-/** Closed, address-free typed projection for `vies.check` (`vies-check/v1`). */
-export const viesCheckResultProjection: TypedProjectionDefinition<unknown, unknown> = deepFreeze({
+const projectViesV1 = makeProjectViesToolResult(VIES_DATA_KEYS_V1);
+const projectViesV2 = makeProjectViesToolResult(VIES_DATA_KEYS_V2);
+
+/** Legacy pre-F1 typed projection for `vies.check` (`vies-check/v1`, retained for replay compatibility). */
+export const viesCheckResultProjectionV1: TypedProjectionDefinition<unknown, unknown> = deepFreeze({
   schema: 'vies-check/v1',
   jsonSchema: {
     type: 'object',
@@ -116,6 +137,41 @@ export const viesCheckResultProjection: TypedProjectionDefinition<unknown, unkno
       degraded: { type: 'boolean' },
     },
   },
-  project: projectViesToolResult,
-  restore: projectViesToolResult,
+  project: projectViesV1,
+  restore: projectViesV1,
+});
+
+/** Closed typed projection for `vies.check` (`vies-check/v2`, includes registered company address). */
+export const viesCheckResultProjection: TypedProjectionDefinition<unknown, unknown> = deepFreeze({
+  schema: 'vies-check/v2',
+  jsonSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['data', 'costCents'],
+    properties: {
+      data: {
+        type: 'object',
+        additionalProperties: false,
+        required: [...VIES_REQUIRED_KEYS],
+        properties: {
+          status: { type: 'string', maxLength: 16, enum: ['VALID', 'INVALID'] },
+          countryCode: { type: 'string', maxLength: 2 },
+          isoCountry: { type: 'string', maxLength: 2 },
+          vatNumber: { type: 'string', maxLength: 14 },
+          vatId: { type: 'string', maxLength: 16 },
+          requestDate: { type: 'string', maxLength: 32 },
+          legalName: { type: 'string', maxLength: 300 },
+          registeredAddress: { type: 'string', maxLength: 300 },
+          registeredStreet: { type: 'string', maxLength: 200 },
+          registeredPostalCode: { type: 'string', maxLength: 24 },
+          registeredCity: { type: 'string', maxLength: 120 },
+          nameRedacted: { type: 'boolean' },
+        },
+      },
+      costCents: { type: 'integer', minimum: 0, maximum: 1_000_000_000 },
+      degraded: { type: 'boolean' },
+    },
+  },
+  project: projectViesV2,
+  restore: projectViesV2,
 });

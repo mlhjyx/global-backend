@@ -243,8 +243,10 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
   }
 }
 
-/** raw-source 契约的数组上限（tokenArray/容器守卫均 20）：去重后截断。 */
+/** raw-source 契约的数组上限：去重后截断。 */
 const TED_ARRAY_CAP = 20;
+const TED_RELATIONSHIPS_MAX = 50;
+const TED_RELATIONSHIPS_MAX_BUYERS_WHEN_TRUNCATED = 10;
 /** TED 名称里的排版标点换成 ASCII 等价（STRUCTURED_TOKEN 不收 ’ – —）。 */
 const TED_NAME_PUNCTUATION: ReadonlyArray<readonly [RegExp, string]> = [
   [/[’‘“”"]/gu, "'"],
@@ -280,6 +282,46 @@ function dedupeCapped(values: readonly string[] | undefined): string[] | undefin
   return out.length ? out : undefined;
 }
 
+function buildCappedTedRelationships(
+  buyers: ReadonlyArray<Record<string, unknown>>,
+  winners: ReadonlyArray<Record<string, unknown>>,
+  selfRelation: Record<string, unknown>,
+): { relationships: Array<Record<string, unknown>>; truncated: boolean } {
+  const total = buyers.length + winners.length;
+  if (total <= TED_RELATIONSHIPS_MAX) {
+    return { relationships: [...buyers, ...winners], truncated: false };
+  }
+  const keptBuyers = buyers.slice(
+    0,
+    Math.min(buyers.length, TED_RELATIONSHIPS_MAX_BUYERS_WHEN_TRUNCATED),
+  );
+  const winnerSlots = Math.max(0, TED_RELATIONSHIPS_MAX - keptBuyers.length);
+  const selfKey = JSON.stringify(selfRelation);
+  const keptWinners: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  if (winnerSlots > 0) {
+    keptWinners.push(selfRelation);
+    seen.add(selfKey);
+  }
+  for (const rel of winners) {
+    if (keptWinners.length >= winnerSlots) break;
+    const key = JSON.stringify(rel);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    keptWinners.push(rel);
+  }
+  const combined = [...keptBuyers, ...keptWinners];
+  if (combined.length < TED_RELATIONSHIPS_MAX && buyers.length > keptBuyers.length) {
+    combined.push(
+      ...buyers.slice(
+        keptBuyers.length,
+        keptBuyers.length + (TED_RELATIONSHIPS_MAX - combined.length),
+      ),
+    );
+  }
+  return { relationships: combined, truncated: true };
+}
+
 /**
  * 一条中标公告 → 每个商业中标方一条 ProviderCompanyRecord。
  * 新增的 8 个扩展属性键受 `TENDER_REGULATORY_EXTENDED_ATTRIBUTES_ENABLED` 开关保护（默认关），
@@ -292,6 +334,7 @@ export function mapNoticeToRecords(
 ): ProviderCompanyRecord[] {
   const includeExtended = opts?.extendedAttributes ?? tenderRegulatoryExtendedAttributesEnabled();
   const cpv = dedupeCapped(notice.cpvCodes);
+  const buyerNames = dedupeCapped(notice.buyerNames);
   const buyerCountries = dedupeCapped(notice.buyerCountries);
   const buyerCities = includeExtended ? dedupeCapped(notice.buyerCities) : undefined;
   const buyerInternetAddresses = includeExtended ? dedupeCapped(notice.buyerInternetAddresses) : undefined;
@@ -326,6 +369,19 @@ export function mapNoticeToRecords(
       cpvCodes: notice.cpvCodes,
       noticeType: notice.noticeType,
     });
+    const idValue = tedIdentifier(w.identifier);
+    const country = toAlpha2(w.country);
+    const selfRelation = prune({
+      role: 'winner',
+      name: normalizedName,
+      country,
+      identifier: idValue,
+    });
+    const relBundle = buildCappedTedRelationships(
+      buyerRelationships,
+      winnerRelationships,
+      selfRelation,
+    );
     const ted = prune({
       publication_number: notice.publicationNumber,
       publication_date: notice.publicationDate,
@@ -343,17 +399,16 @@ export function mapNoticeToRecords(
             winner_size: w.size,
           }
         : {}),
-      buyer_names: notice.buyerNames.length ? notice.buyerNames : undefined,
+      buyer_names: buyerNames,
       buyer_countries: buyerCountries,
-      winner_identifier: tedIdentifier(w.identifier),
+      winner_identifier: idValue,
       winner_city: w.city,
       self_role: roleClassification.tedSelfRole,
-      relationships: [...buyerRelationships, ...winnerRelationships],
+      relationships: relBundle.relationships.length ? relBundle.relationships : undefined,
+      ...(relBundle.truncated ? { relationships_truncated: true } : {}),
       license: 'CC-BY-4.0',
       attribution: TED_ATTRIBUTION,
     });
-    const idValue = tedIdentifier(w.identifier);
-    const country = toAlpha2(w.country);
     records.push({
       externalId: `ted:${notice.publicationNumber ?? 'na'}:${i}`,
       name: normalizedName,

@@ -1450,33 +1450,35 @@ export function createDiscoveryActivities(deps: {
                 costCents: 0,
               },
             );
+            const effectiveStatus = receipt.ingestStatus;
+            const effectiveDisposition = receipt.dispositionCode ?? row.dispositionCode;
             rawIdsByIngestKey.set(row.ingestKey, receipt.id);
-            rawStatusByIngestKey.set(row.ingestKey, row.ingestStatus);
-            if (row.ingestStatus === 'ACCEPTED') {
+            rawStatusByIngestKey.set(row.ingestKey, effectiveStatus);
+            if (effectiveStatus === 'ACCEPTED') {
               acceptedDispositionIndexes.add(rowIndex);
             }
             dispositions.push({
               rawRecordId: receipt.id,
               rawInserted: receipt.inserted,
-              ...(captureDirectoryPages && key === 'directory' ? { ingestStatus: row.ingestStatus } : {}),
-              ...(directoryDiagnostics && row.dispositionCode ? {
-                failedClauses: row.dispositionCode === 'PROCESSING_KEY_DRIFT'
-                  ? directoryRejectionClauses(row.dispositionCode)
-                  : row.failedClauses ?? directoryRejectionClauses(row.dispositionCode),
+              ...(captureDirectoryPages && key === 'directory' ? { ingestStatus: effectiveStatus } : {}),
+              ...(directoryDiagnostics && effectiveDisposition ? {
+                failedClauses: effectiveDisposition === 'PROCESSING_KEY_DRIFT' || effectiveDisposition === 'RAW_SQL_VALIDATION_REJECTED'
+                  ? directoryRejectionClauses(effectiveDisposition)
+                  : row.failedClauses ?? directoryRejectionClauses(effectiveDisposition),
               } : {}),
-              ruleCode: row.dispositionCode ?? (receipt.inserted ? null : 'RAW_DUPLICATE'),
+              ruleCode: effectiveDisposition ?? (receipt.inserted ? null : 'RAW_DUPLICATE'),
               expiresAt: row.expiresAt,
             });
-            acceptedRawRecordIds.push(receipt.inserted && row.ingestStatus === 'ACCEPTED' ? receipt.id : null);
+            acceptedRawRecordIds.push(receipt.inserted && effectiveStatus === 'ACCEPTED' ? receipt.id : null);
             if (!receipt.inserted) {
               duplicateCount += 1;
               continue;
             }
-            if (row.ingestStatus === 'ACCEPTED') {
+            if (effectiveStatus === 'ACCEPTED') {
               acceptedCount += 1;
-            } else if (row.ingestStatus === 'QUARANTINED') {
+            } else if (effectiveStatus === 'QUARANTINED') {
               quarantinedCount += 1;
-            } else if (row.ingestStatus === 'REJECTED') {
+            } else if (effectiveStatus === 'REJECTED') {
               rejectedCount += 1;
             }
           }

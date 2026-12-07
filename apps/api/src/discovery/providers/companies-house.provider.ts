@@ -48,7 +48,16 @@ function titleCase(s: string): string {
   return s.toLowerCase().replace(/(^|[\s'’.-])(\p{L})/gu, (_m, sep: string, ch: string) => sep + ch.toUpperCase());
 }
 
-/** 一个 active director → ProviderContactRecord（🔴 具名个人 + OGL 署名 + officer_id Tier 0 键）。 */
+function directorTitleFromOccupation(occupation?: string): string {
+  const cleaned = occupation?.trim();
+  if (!cleaned) return 'Director';
+  const normalized = cleaned === cleaned.toUpperCase() ? titleCase(cleaned) : cleaned;
+  if (/^director$/iu.test(normalized)) return 'Director';
+  if (/\bdirector\b/iu.test(normalized)) return normalized;
+  return `Director (${normalized})`;
+}
+
+/** 一个 active director → ProviderContactRecord（🔴 具名个人 + OGL 署名 + officer_id Tier 0 键 + occupation/appointed_on）。 */
 export function toContactRecord(officer: ChOfficer, company: ChCompanyHit): ProviderContactRecord {
   const fullName = toReadableName(officer.name);
   const externalIds = officer.officerId ? [{ scheme: OFFICER_SCHEME, value: officer.officerId }] : undefined;
@@ -57,7 +66,9 @@ export function toContactRecord(officer: ChOfficer, company: ChCompanyHit): Prov
     observationRef: JSON.stringify([company.companyNumber, idKey, officer.name]),
     externalId: `companies_house:${company.companyNumber}:${idKey}`,
     fullName,
-    title: 'Director',
+    title: directorTitleFromOccupation(officer.occupation),
+    ...(officer.occupation ? { occupation: officer.occupation } : {}),
+    ...(officer.appointedOn ? { appointedOn: officer.appointedOn } : {}),
     seniority: 'director', // 董事会级——对齐 scoring Role 维（title+seniority 命中委员会角色关键词）
     buyingRole: 'economic_buyer', // 董事掌预算 = 经济买家（买家委员会口径）
     isTargetRole: false, // 🟡 保守：CH 结构化数据不足以断言匹配卖方 ICP 具体买家画像，不夸大

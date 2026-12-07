@@ -154,6 +154,10 @@ export interface ProviderContactRecord {
   externalId: string;
   fullName: string;
   title?: string;
+  /** 官方注册处返回的职业/职务原文（如 Companies House officer occupation）。 */
+  occupation?: string;
+  /** 官方注册处返回的任职日期（YYYY-MM-DD，如 Companies House officer appointed_on）。 */
+  appointedOn?: string;
   seniority?: string;
   department?: string;
   email?: string;

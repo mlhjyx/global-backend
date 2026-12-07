@@ -321,8 +321,8 @@ async function* findChannelMatches(
       }
       // Legacy rows can use an inferred hash, while v3 only uses the approved bytes.
       if (!row.contentHash || !SHA256_HEX_RE.test(row.contentHash)) continue;
-      const { industry: _industry, ...company } = mapped;
-      if (validateRawSourceProviderPayload('channel_catalog', company).ok) yield company;
+      const validated = validateRawSourceProviderPayload('channel_catalog', mapped);
+      if (validated.ok) yield validated.value as unknown as ProviderCompanyRecord;
     }
     if (page.length < CHANNEL_ROW_PAGE_SIZE) return;
     after = page[page.length - 1]!.dedupeKey;
