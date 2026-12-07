@@ -1,0 +1,1881 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  describeCpcCodesWithOfficialTitles,
+  lookupOfficialCpcTitle,
+  type CpcClassificationLabel,
+} from './cpc-official-catalog.generated';
+import { normalizeQueryPrefixList } from './cpc-prefix-utils';
+import {
+  PATENT_CC_BY_ATTRIBUTION,
+  matchCanonicalCompanyToPatentAssignees,
+  validateCorporateDomain,
+  type AssigneeCandidateForMatch,
+  type CandidateCompanyForPatentMatch,
+  type PatentCompanyMatchOutcome,
+  type RepresentativePatentItem,
+} from './patent-company-matcher';
+import {
+  normalizePatentAssignee,
+  type InventorCountryCount,
+  type PatentEntityKind,
+  type ShellPenetrationMethod,
+} from './patent-name-normalizer';
+
+export type PatentSubsetAvailability =
+  | 'ready'
+  | 'rebuilding'
+  | 'truncated_after_crash'
+  | 'empty_uninitialized'
+  | 'degraded_query_error';
+
+/**
+ * PR #1334（commit 10e3f4a48021d5b661421f7465707b6889ae4a7f，合入时间 2026-12-07T09:58:23Z / 17:58:23+08:00）
+ * 修复了 `patent-name-normalizer.ts` 中日文假名浊音符与韩文音节的 NFD 归一化行为。
+ * 若当前有效 `data_generation` 对应的 `patent.sync_run` 启动时间早于本截点，说明字典键仍按旧规则计算，
+ * 读侧自动启用假名/韩文候选封顶待核验保护；当生产库按新代码完成全量重建后，`started_at >= 本截点`，保护自动失效。
+ */
+export const NORMALIZER_KANA_HANGUL_FIX_CUTOFF_ISO = '2026-12-07T09:58:23Z';
+const NORMALIZER_KANA_HANGUL_FIX_CUTOFF_DATE = new Date(NORMALIZER_KANA_HANGUL_FIX_CUTOFF_ISO);
+
+/**
+ * M6：按能力分档的只读语句超时（`SET LOCAL statement_timeout`）与 Prisma 交互事务超时上限。
+ * - 能力 4 / 能力 5：秒级上限（5s / 10s），既覆盖机械盘冷读 1–4s 波动（修复 Prisma 默认 5s 交互事务提前断开），又防止长时间占连接；
+ * - 能力 1 / 能力 2 / 能力 3：25–30s 硬上限，超时一律捕获并降级返回，绝不卡死连接池。
+ */
+export interface PatentQueryTimeoutSpec {
+  readonly statementMs: number;
+  readonly txTimeoutMs: number;
+  readonly maxWaitMs: number;
+}
+
+export const PATENT_QUERY_TIMEOUTS_MS: Readonly<{
+  readonly availability: PatentQueryTimeoutSpec;
+  readonly downstreamRecall: PatentQueryTimeoutSpec;
+  readonly benchmarkBrandPool: PatentQueryTimeoutSpec;
+  readonly forwardCitationBuyers: PatentQueryTimeoutSpec;
+  readonly assigneePenetration: PatentQueryTimeoutSpec;
+  readonly companyMatch: PatentQueryTimeoutSpec;
+}> = {
+  availability: { statementMs: 3_000, txTimeoutMs: 5_000, maxWaitMs: 3_000 },
+  downstreamRecall: { statementMs: 30_000, txTimeoutMs: 35_000, maxWaitMs: 5_000 },
+  benchmarkBrandPool: { statementMs: 25_000, txTimeoutMs: 30_000, maxWaitMs: 5_000 },
+  forwardCitationBuyers: { statementMs: 30_000, txTimeoutMs: 35_000, maxWaitMs: 5_000 },
+  assigneePenetration: { statementMs: 5_000, txTimeoutMs: 8_000, maxWaitMs: 5_000 },
+  companyMatch: { statementMs: 10_000, txTimeoutMs: 13_000, maxWaitMs: 5_000 },
+};
+
+export interface PatentSubsetAvailabilitySnapshot {
+  readonly availability: PatentSubsetAvailability;
+  readonly staleRebuildAlert: boolean;
+  readonly researchReady: boolean;
+  /** `#1311` 扩展表 `patent.publication_research` 是否存在；缺失时不阻断主子集可用性（S7） */
+  readonly researchTableExists: boolean;
+  /** 当前有效 `data_generation` 对应 `sync_run` 的构建启动时间（UTC ISO）；未就绪时为 null */
+  readonly dictionaryBuiltAtIso: string | null;
+  /** 字典构建版本是否早于 #1334（2026-12-07T09:58:23Z）；全量重建后自动变为 false */
+  readonly legacyKanaHangulDict: boolean;
+  readonly checkedAtIso: string;
+}
+
+export interface DownstreamOemRecallInput {
+  readonly targetCountries: ReadonlyArray<string>;
+  readonly downstreamCpcPrefixes: ReadonlyArray<string>;
+  readonly partKeywords?: ReadonlyArray<string>;
+  readonly upstreamCompetitorCpcPrefixes?: ReadonlyArray<string>;
+  readonly minDate?: number;
+  readonly limit?: number;
+  /** 可选收紧单次查询语句超时（毫秒，不能超过默认上限 30_000ms） */
+  readonly statementTimeoutMs?: number;
+}
+
+export interface DownstreamOemCandidateItem {
+  readonly assigneeDictId: number;
+  readonly assigneeName: string;
+  readonly nameNorm: string;
+  readonly effectiveCountry: string;
+  readonly entityKind: PatentEntityKind;
+  readonly matchedPatentCount: number;
+  readonly matchedFamilyCount: number;
+  readonly a1Ratio: number;
+  readonly upstreamPrimaryRatio: number;
+  readonly topCpcCodes: string[];
+  readonly topCpcSubclasses: CpcClassificationLabel[];
+  readonly representativePublicationsTruncated: boolean;
+  readonly representativePublications: Array<{
+    readonly publicationNumber: string;
+    readonly title: string | null;
+    readonly filingDate: number | null;
+    readonly publicationDate: number | null;
+    readonly googlePatentsUrl: string;
+    readonly primaryCpc: string | null;
+    readonly primaryCpcSubclassTitle: string | null;
+    readonly entityStatus: string | null;
+    readonly pctNumber: string | null;
+    readonly researchTopTerms: string[];
+    readonly researchSimilarPubNumbers: string[];
+  }>;
+}
+
+export interface BenchmarkBrandPoolInput {
+  readonly brandNames: ReadonlyArray<string>;
+  readonly brandCountries?: ReadonlyArray<string>;
+  readonly cpcPrefixes?: ReadonlyArray<string>;
+  readonly limitPublications?: number;
+  /** 可选收紧单次查询语句超时（毫秒，不能超过默认上限 25_000ms） */
+  readonly statementTimeoutMs?: number;
+}
+
+export interface BenchmarkBrandPoolResult {
+  readonly availability: PatentSubsetAvailability;
+  readonly truncated: boolean;
+  readonly assigneeDictIds: number[];
+  readonly matchedAssignees: Array<{
+    readonly id: number;
+    readonly nameNorm: string;
+    readonly resolvedCountry: string;
+    readonly rawName: string;
+  }>;
+  readonly publicationNumbers: string[];
+  readonly familyIds: string[];
+}
+
+export interface ForwardCitationBuyerInput {
+  readonly citedPublicationNumbers: ReadonlyArray<string>;
+  readonly citingMinDate?: number;
+  readonly targetCountries?: ReadonlyArray<string>;
+  readonly excludeAssigneeDictIds?: ReadonlyArray<number>;
+  readonly limit?: number;
+  /** 可选收紧单次查询语句超时（毫秒，不能超过默认上限 30_000ms） */
+  readonly statementTimeoutMs?: number;
+}
+
+export interface CitationPairDetail {
+  readonly citingPub: string;
+  readonly citedPub: string;
+  readonly citationOrigin: 'applicant' | 'examiner' | 'unknown';
+  readonly rawCategory: string;
+  readonly rawType: string;
+  readonly citingTitle: string | null;
+  readonly citingPublicationDate: number | null;
+  readonly citingPrimaryCpc: string | null;
+  readonly citingCpcSubclassTitle: string | null;
+  readonly citingEntityStatus: string | null;
+  readonly citingPctNumber: string | null;
+  readonly citingResearchTopTerms: string[];
+}
+
+export interface ForwardCitationBuyerItem {
+  readonly assigneeDictId: number;
+  readonly assigneeName: string;
+  readonly nameNorm: string;
+  readonly effectiveCountry: string;
+  readonly entityKind: PatentEntityKind;
+  readonly applicantCitationCount: number;
+  readonly examinerCitationCount: number;
+  readonly unknownCitationCount: number;
+  readonly citationsTruncated: boolean;
+  readonly citations: CitationPairDetail[];
+}
+
+export interface AssigneePenetrationLookupInput {
+  readonly assigneeDictId?: number;
+  readonly assigneeName?: string;
+  readonly country?: string;
+  /** 可选收紧单次查询语句超时（毫秒，不能超过默认上限 5_000ms） */
+  readonly statementTimeoutMs?: number;
+}
+
+export interface CompanyPatentMatchQueryOptions {
+  /** 可选收紧单次查询语句超时（毫秒，不能超过默认上限 10_000ms） */
+  readonly statementTimeoutMs?: number;
+}
+
+export interface AssigneePenetrationDetail {
+  readonly id: number;
+  readonly nameNorm: string;
+  readonly resolvedCountry: string;
+  readonly entityKind: PatentEntityKind;
+  readonly isNaturalPerson: boolean;
+  readonly legalFormCode: string | null;
+  readonly rawNameVariants: string[];
+  readonly topCpcCodes: string[];
+  readonly topCpcSubclasses: CpcClassificationLabel[];
+  readonly isShellCandidate: boolean;
+  readonly shellUnresolved: boolean;
+  readonly shellPenetrationMethod: ShellPenetrationMethod | null;
+  readonly inferredOperatingCountry: string | null;
+  readonly secondaryOperatingCountry: string | null;
+  readonly operatingAssignee: {
+    readonly id: number;
+    readonly nameNorm: string;
+    readonly resolvedCountry: string;
+    readonly rawName: string;
+  } | null;
+  readonly coAssignees: Array<{
+    readonly id: number;
+    readonly nameNorm: string;
+    readonly resolvedCountry: string;
+    readonly rawName: string;
+  }>;
+  readonly inventorCountries: InventorCountryCount[];
+  readonly matchedRegistry: {
+    readonly jurisdiction: string | null;
+    readonly entityName: string | null;
+    readonly city: string | null;
+  } | null;
+}
+
+const AVAILABILITY_TTL_MS = 5_000;
+const ALERT_COOLDOWN_MS = 60_000;
+const MAX_CANDIDATE_MATCH_FETCH = 40;
+const MAX_REP_PATENTS_PER_CANDIDATE = 5;
+const MAX_CITATIONS_PER_BUYER = 20;
+const MIN_TRGM_PROBE_LENGTH = 3;
+const MIN_STATEMENT_TIMEOUT_MS = 50;
+
+const COUNTRY_ALIASES: Readonly<Record<string, string>> = {
+  UK: 'GB',
+  EL: 'GR',
+};
+
+function normalizeQueryCountryCode(raw?: string | null): string | null {
+  const upper = (raw ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(upper)) return null;
+  return COUNTRY_ALIASES[upper] ?? upper;
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
+
+function toGooglePatentsUrl(publicationNumber: string): string {
+  const clean = publicationNumber.replace(/[^A-Za-z0-9]/gu, '');
+  return `https://patents.google.com/patent/${encodeURIComponent(clean)}`;
+}
+
+function isMissingSchemaOrTableError(err: unknown): boolean {
+  const metaCode = (err as { meta?: { code?: string }; code?: string })?.meta?.code;
+  const topCode = (err as { code?: string })?.code;
+  const msg = String((err as { message?: string })?.message ?? err);
+  return (
+    metaCode === '42P01' ||
+    metaCode === '3F000' ||
+    topCode === '42P01' ||
+    topCode === '3F000' ||
+    /relation "patent\.[^"]+" does not exist/iu.test(msg) ||
+    /schema "patent" does not exist/iu.test(msg)
+  );
+}
+
+function isStatementTimeoutError(err: unknown): boolean {
+  const metaCode = (err as { meta?: { code?: string }; code?: string })?.meta?.code;
+  const topCode = (err as { code?: string })?.code;
+  const msg = String((err as { message?: string })?.message ?? err);
+  return (
+    metaCode === '57014' ||
+    topCode === '57014' ||
+    topCode === 'P2028' ||
+    /canceling statement due to statement timeout/iu.test(msg) ||
+    /transaction already closed/iu.test(msg) ||
+    /expired transaction/iu.test(msg)
+  );
+}
+
+function buildSimpleTsQueryString(keywords: ReadonlyArray<string>): string | null {
+  const sanitizedGroups: string[] = [];
+  for (const phrase of keywords) {
+    const words = phrase
+      .normalize('NFKC')
+      .toLowerCase()
+      .split(/[^a-z0-9\p{L}\p{N}]+/gu)
+      .filter((w) => w.length >= 2);
+    if (words.length > 0) {
+      sanitizedGroups.push(words.length === 1 ? words[0]! : `(${words.join(' & ')})`);
+    }
+  }
+  return sanitizedGroups.length > 0 ? sanitizedGroups.join(' | ') : null;
+}
+
+/**
+ * S10：按前缀层级去重（若祖先前缀如 `H02K` 已在列表内，自动剔除其子前缀如 `H02K1`），防止重复累加高估上游同行占比。
+ */
+function deduplicateHierarchicalPrefixes(prefixes: ReadonlyArray<string>): string[] {
+  const sorted = [...new Set(prefixes)].sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const kept: string[] = [];
+  for (const p of sorted) {
+    if (!kept.some((ancestor) => p.startsWith(ancestor))) {
+      kept.push(p);
+    }
+  }
+  return kept;
+}
+
+function computeUpstreamPrimaryRatio(
+  primaryPrefixCountsJson: unknown,
+  totalPubCount: number,
+  upstreamPrefixes: ReadonlyArray<string>,
+): number {
+  if (!totalPubCount || totalPubCount <= 0 || upstreamPrefixes.length === 0) return 0;
+  if (!primaryPrefixCountsJson || typeof primaryPrefixCountsJson !== 'object') return 0;
+  const map = primaryPrefixCountsJson as Record<string, unknown>;
+  let maxHit = 0;
+  let sumDisjoint = 0;
+  const normPrefixes = deduplicateHierarchicalPrefixes(normalizeQueryPrefixList(upstreamPrefixes));
+  for (const p of normPrefixes) {
+    const val = Number(map[p] ?? 0);
+    if (Number.isFinite(val) && val > 0) {
+      if (val > maxHit) maxHit = val;
+      sumDisjoint += val;
+    }
+  }
+  const boundedHits = Math.min(totalPubCount, Math.max(maxHit, sumDisjoint));
+  return Number((boundedHits / totalPubCount).toFixed(4));
+}
+
+function resolveEffectiveStatementTimeoutMs(
+  spec: PatentQueryTimeoutSpec,
+  overrideMs?: number,
+): number {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return Math.max(MIN_STATEMENT_TIMEOUT_MS, Math.min(spec.statementMs, Math.floor(overrideMs)));
+  }
+  return spec.statementMs;
+}
+
+/**
+ * P0 专利本地子集只读查询服务（严格绑定主 `PrismaService` 即 `app_user` 连接，100% 参数化 `Prisma.sql`）。
+ *
+ * 调用约定（M6）：
+ *  - 本服务全部查询方法仅供 Temporal activity 等后台异步路径调用，禁止接入在线 HTTP 请求同步链路；
+ *  - 全部查询均在显式只读事务中执行（`SET LOCAL TRANSACTION READ ONLY` + 分档 `SET LOCAL statement_timeout`
+ *    + 匹配的 Prisma 交互事务超时上限），事务提交或回滚后连接状态自动复原，不污染连接池；
+ *  - 超时或异常一律捕获并平稳降级（`degraded_query_error` / `SKIPPED_SUBSET_UNAVAILABLE`），绝不向外抛错或长期占用连接。
+ */
+@Injectable()
+export class PatentSubsetQueryService {
+  private readonly logger = new Logger(PatentSubsetQueryService.name);
+  private cachedAvailability: {
+    expiresAt: number;
+    snapshot: PatentSubsetAvailabilitySnapshot;
+  } | null = null;
+  private lastTruncatedAlertAt = 0;
+  private lastStaleAlertAt = 0;
+  private lastDegradedErrorAlertAt = 0;
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  clearAvailabilityCache(): void {
+    this.cachedAvailability = null;
+  }
+
+  private logRateLimitedQueryError(opName: string, err: unknown): void {
+    const now = Date.now();
+    if (now - this.lastDegradedErrorAlertAt >= ALERT_COOLDOWN_MS) {
+      this.lastDegradedErrorAlertAt = now;
+      const timedOut = isStatementTimeoutError(err);
+      const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      this.logger.warn(
+        `${timedOut ? 'PATENT_SUBSET_QUERY_TIMEOUT' : 'PATENT_SUBSET_QUERY_DEGRADED'}: operation=${opName} failed safely and degraded without blocking caller; timedOut=${timedOut}; reason=${errMsg}`,
+      );
+    }
+  }
+
+  private async runReadOnlyTx<T>(
+    spec: PatentQueryTimeoutSpec,
+    overrideStatementMs: number | undefined,
+    fn: (tx: Prisma.TransactionClient) => Promise<T>,
+    extraLocalSetup?: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<T> {
+    if (typeof this.prisma.$transaction !== 'function') {
+      return fn(this.prisma as unknown as Prisma.TransactionClient);
+    }
+    const statementMs = resolveEffectiveStatementTimeoutMs(spec, overrideStatementMs);
+    const txTimeoutMs = Math.max(spec.txTimeoutMs, statementMs + 3_000);
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`SET LOCAL TRANSACTION READ ONLY`);
+        await tx.$queryRaw(
+          Prisma.sql`SELECT set_config('statement_timeout', ${`${statementMs}ms`}, true)`,
+        );
+        if (extraLocalSetup) {
+          await extraLocalSetup(tx);
+        }
+        return fn(tx);
+      },
+      {
+        maxWait: spec.maxWaitMs,
+        timeout: txTimeoutMs,
+      },
+    );
+  }
+
+  async checkAvailability(options?: {
+    bypassCache?: boolean;
+    statementTimeoutMs?: number;
+  }): Promise<PatentSubsetAvailabilitySnapshot> {
+    const now = Date.now();
+    if (
+      !options?.bypassCache &&
+      this.cachedAvailability &&
+      this.cachedAvailability.expiresAt > now
+    ) {
+      return this.cachedAvailability.snapshot;
+    }
+
+    try {
+      const result = await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.availability,
+        options?.statementTimeoutMs,
+        async (tx) => {
+          // 主状态查询不直接引用 patent.publication_research，改用 to_regclass 探测（S7：未应用 #1311 迁移时不拖垮主子集）
+          const rows = await tx.$queryRaw<
+            Array<{
+              state: string;
+              stale_alert: boolean;
+              research_table_exists?: boolean;
+              research_sync_blocking?: boolean;
+              dict_built_at?: Date | string | null;
+              legacy_kana_hangul_dict?: boolean;
+            }>
+          >(Prisma.sql`
+            WITH latest_ready_run AS (
+              SELECT id, started_at, finished_at
+              FROM patent.sync_run
+              WHERE status = 'SUCCEEDED' AND data_ready = true
+              ORDER BY finished_at DESC NULLS LAST, started_at DESC
+              LIMIT 1
+            ),
+            active_fresh_rebuild AS (
+              SELECT id
+              FROM patent.sync_run
+              WHERE status IN ('RUNNING', 'REBUILDING')
+                AND clears_unlogged_data = true
+                AND heartbeat_at >= clock_timestamp() - interval '30 minutes'
+              ORDER BY started_at DESC
+              LIMIT 1
+            ),
+            latest_research_sync AS (
+              SELECT status
+              FROM patent.sync_run
+              WHERE job_kind = 'RESEARCH_SYNC'
+              ORDER BY started_at DESC
+              LIMIT 1
+            ),
+            valid_sentinel AS (
+              SELECT
+                g.sync_run_id,
+                g.published_at,
+                r.finished_at AS ready_finished_at,
+                r.started_at AS ready_started_at
+              FROM patent.data_generation g
+              JOIN latest_ready_run r ON r.id = g.sync_run_id
+              WHERE g.singleton = true
+            ),
+            all_unlogged_data_nonempty AS (
+              SELECT (
+                EXISTS (SELECT 1 FROM patent.publication LIMIT 1)
+                AND EXISTS (SELECT 1 FROM patent.publication_assignee LIMIT 1)
+                AND EXISTS (SELECT 1 FROM patent.publication_inventor LIMIT 1)
+                AND EXISTS (SELECT 1 FROM patent.assignee_dict LIMIT 1)
+                AND EXISTS (SELECT 1 FROM patent.citation_edge LIMIT 1)
+                AND EXISTS (SELECT 1 FROM patent.benchmark_anchor LIMIT 1)
+              ) AS ok
+            ),
+            is_currently_ready AS (
+              SELECT (
+                NOT EXISTS (SELECT 1 FROM active_fresh_rebuild)
+                AND EXISTS (SELECT 1 FROM valid_sentinel)
+                AND (SELECT ok FROM all_unlogged_data_nonempty)
+              ) AS ready_ok
+            ),
+            stale_active_run AS (
+              SELECT s.id
+              FROM patent.sync_run s
+              WHERE s.status IN ('RUNNING', 'REBUILDING')
+                AND s.heartbeat_at < clock_timestamp() - interval '30 minutes'
+                AND (
+                  NOT (SELECT ready_ok FROM is_currently_ready)
+                  OR s.started_at > (
+                    SELECT COALESCE(vs.published_at, vs.ready_finished_at, vs.ready_started_at)
+                    FROM valid_sentinel vs
+                    LIMIT 1
+                  )
+                )
+              ORDER BY s.started_at DESC
+              LIMIT 1
+            ),
+            prior_history AS (
+              SELECT 1 AS has_prior
+              FROM patent.sync_run
+              WHERE data_ready = true OR clears_unlogged_data = true
+              LIMIT 1
+            )
+            SELECT
+              CASE
+                WHEN EXISTS (SELECT 1 FROM active_fresh_rebuild) THEN 'rebuilding'
+                WHEN (SELECT ready_ok FROM is_currently_ready) THEN 'ready'
+                WHEN EXISTS (SELECT 1 FROM prior_history) THEN 'truncated_after_crash'
+                ELSE 'empty_uninitialized'
+              END AS state,
+              EXISTS (SELECT 1 FROM stale_active_run) AS stale_alert,
+              (to_regclass('patent.publication_research') IS NOT NULL) AS research_table_exists,
+              EXISTS (
+                SELECT 1
+                FROM latest_research_sync lrs
+                WHERE lrs.status <> 'SUCCEEDED'
+              ) AS research_sync_blocking,
+              (
+                SELECT COALESCE(vs.ready_started_at, vs.ready_finished_at, vs.published_at)
+                FROM valid_sentinel vs
+                LIMIT 1
+              ) AS dict_built_at,
+              COALESCE(
+                (
+                  SELECT COALESCE(vs.ready_started_at, vs.ready_finished_at, vs.published_at)
+                    < ${NORMALIZER_KANA_HANGUL_FIX_CUTOFF_DATE}
+                  FROM valid_sentinel vs
+                  LIMIT 1
+                ),
+                false
+              ) AS legacy_kana_hangul_dict
+          `);
+
+          const row = rows[0];
+          const rawState = row?.state;
+          const availability: PatentSubsetAvailability =
+            rawState === 'ready' ||
+            rawState === 'rebuilding' ||
+            rawState === 'truncated_after_crash'
+              ? rawState
+              : 'empty_uninitialized';
+          const researchTableExists = row?.research_table_exists === true;
+          const researchSyncBlocking = row?.research_sync_blocking === true;
+
+          let researchHasRows = false;
+          if (availability === 'ready' && researchTableExists && !researchSyncBlocking) {
+            const resRows = await tx.$queryRaw<Array<{ has_rows: boolean }>>(Prisma.sql`
+              SELECT EXISTS (SELECT 1 FROM patent.publication_research LIMIT 1) AS has_rows
+            `);
+            researchHasRows = resRows[0]?.has_rows === true;
+          }
+
+          const rawBuiltAt = row?.dict_built_at ?? null;
+          const dictionaryBuiltAtIso =
+            rawBuiltAt instanceof Date
+              ? rawBuiltAt.toISOString()
+              : typeof rawBuiltAt === 'string' && rawBuiltAt
+                ? new Date(rawBuiltAt).toISOString()
+                : null;
+
+          return {
+            availability,
+            staleRebuildAlert: row?.stale_alert === true,
+            researchTableExists,
+            researchReady: availability === 'ready' && researchHasRows,
+            dictionaryBuiltAtIso,
+            legacyKanaHangulDict: availability === 'ready' && row?.legacy_kana_hangul_dict === true,
+          };
+        },
+      );
+
+      if (result.staleRebuildAlert && now - this.lastStaleAlertAt >= ALERT_COOLDOWN_MS) {
+        this.lastStaleAlertAt = now;
+        this.logger.warn(
+          'PATENT_SUBSET_REBUILD_STALE: active patent.sync_run newer than sentinel exceeded 30m heartbeat threshold',
+        );
+      }
+      if (
+        result.availability === 'truncated_after_crash' &&
+        now - this.lastTruncatedAlertAt >= ALERT_COOLDOWN_MS
+      ) {
+        this.lastTruncatedAlertAt = now;
+        this.logger.warn(
+          'PATENT_SUBSET_TRUNCATED_AFTER_CRASH: UNLOGGED patent tables or sentinel missing while sync_run history exists; run rebuild-patent-subset.mts',
+        );
+      }
+
+      const snapshot: PatentSubsetAvailabilitySnapshot = {
+        ...result,
+        checkedAtIso: new Date(now).toISOString(),
+      };
+      this.cachedAvailability = {
+        expiresAt: now + AVAILABILITY_TTL_MS,
+        snapshot,
+      };
+      return snapshot;
+    } catch (err) {
+      if (isMissingSchemaOrTableError(err)) {
+        this.logger.warn(
+          'PATENT_SUBSET_SCHEMA_MISSING: patent schema/table absent; degrading to empty_uninitialized',
+        );
+        const snapshot: PatentSubsetAvailabilitySnapshot = {
+          availability: 'empty_uninitialized',
+          staleRebuildAlert: false,
+          researchReady: false,
+          researchTableExists: false,
+          dictionaryBuiltAtIso: null,
+          legacyKanaHangulDict: false,
+          checkedAtIso: new Date(now).toISOString(),
+        };
+        this.cachedAvailability = {
+          expiresAt: now + AVAILABILITY_TTL_MS,
+          snapshot,
+        };
+        return snapshot;
+      }
+
+      this.logRateLimitedQueryError('checkAvailability', err);
+      const snapshot: PatentSubsetAvailabilitySnapshot = {
+        availability: 'degraded_query_error',
+        staleRebuildAlert: false,
+        researchReady: false,
+        researchTableExists: false,
+        dictionaryBuiltAtIso: null,
+        legacyKanaHangulDict: false,
+        checkedAtIso: new Date(now).toISOString(),
+      };
+      this.cachedAvailability = {
+        expiresAt: now + AVAILABILITY_TTL_MS,
+        snapshot,
+      };
+      return snapshot;
+    }
+  }
+
+  /**
+   * §6.2 能力 1：下游整机分类 + 零件关键词召回（先按国别/主体性质过滤，聚合排序 LIMIT 后再 LATERAL 按申请日/公开日取前 5 件代表专利）。
+   * 调用约定：仅限 Temporal activity 等异步路径调用；默认语句超时 30s，超时平稳降级。
+   */
+  async recallDownstreamOemCandidates(input: DownstreamOemRecallInput): Promise<{
+    readonly availability: PatentSubsetAvailability;
+    readonly truncated: boolean;
+    readonly items: DownstreamOemCandidateItem[];
+  }> {
+    const state = await this.checkAvailability();
+    if (state.availability !== 'ready') {
+      return { availability: state.availability, truncated: false, items: [] };
+    }
+
+    const countries = [
+      ...new Set(
+        input.targetCountries
+          .map((c) => normalizeQueryCountryCode(c))
+          .filter((c): c is string => Boolean(c)),
+      ),
+    ];
+    const downstreamPrefixes = normalizeQueryPrefixList(input.downstreamCpcPrefixes);
+    if (countries.length === 0 || downstreamPrefixes.length === 0) {
+      return { availability: 'ready', truncated: false, items: [] };
+    }
+
+    const minDate =
+      input.minDate && input.minDate >= 18000101 ? Math.floor(input.minDate) : 20220101;
+    const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
+    const fetchLimit = limit + 1;
+    const tsQuery = buildSimpleTsQueryString(input.partKeywords ?? []);
+
+    const keywordClauseMain = tsQuery
+      ? Prisma.sql`AND to_tsvector('simple'::regconfig, coalesce(p.title_text, '') || ' ' || coalesce(p.title_original_text, '') || ' ' || coalesce(p.abstract_snippet, '')) @@ to_tsquery('simple'::regconfig, ${tsQuery})`
+      : Prisma.empty;
+    const keywordClauseLateral = tsQuery
+      ? Prisma.sql`AND to_tsvector('simple'::regconfig, coalesce(p2.title_text, '') || ' ' || coalesce(p2.title_original_text, '') || ' ' || coalesce(p2.abstract_snippet, '')) @@ to_tsquery('simple'::regconfig, ${tsQuery})`
+      : Prisma.empty;
+
+    const researchFieldsSql = state.researchTableExists
+      ? Prisma.sql`
+          'research_top_terms', COALESCE(pr2.top_terms, '{}'::text[]),
+          'research_similar_pubs', COALESCE(pr2.similar_pub_numbers, '{}'::text[])
+        `
+      : Prisma.sql`
+          'research_top_terms', '{}'::text[],
+          'research_similar_pubs', '{}'::text[]
+        `;
+    const researchJoinSql = state.researchTableExists
+      ? Prisma.sql`
+          LEFT JOIN patent.publication_research pr2
+            ON pr2.publication_number = sub.publication_number
+        `
+      : Prisma.empty;
+
+    try {
+      const rows = await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.downstreamRecall,
+        input.statementTimeoutMs,
+        (tx) =>
+          tx.$queryRaw<
+            Array<{
+              assignee_id: bigint;
+              name_norm: string;
+              raw_name_variants: string[];
+              effective_country: string;
+              entity_kind: PatentEntityKind;
+              total_pub_count: number;
+              a1_pub_count: number;
+              top_cpc_codes: string[];
+              primary_cpc_prefix_counts: unknown;
+              matched_pub_count: number;
+              matched_family_count: number;
+              rep_pubs: unknown;
+            }>
+          >(Prisma.sql`
+            WITH top_candidates AS (
+              SELECT
+                pa.assignee_dict_id AS assignee_id,
+                d.recent_pub_count,
+                COUNT(DISTINCT p.publication_number)::int AS matched_pub_count,
+                COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), p.publication_number))::int AS matched_family_count
+              FROM patent.publication p
+              JOIN patent.publication_assignee pa
+                ON pa.publication_number = p.publication_number
+              JOIN patent.assignee_dict d
+                ON d.id = pa.assignee_dict_id
+              WHERE (p.filing_date >= ${minDate} OR (p.filing_date IS NULL AND p.publication_date >= ${minDate}))
+                AND (pa.filing_date >= ${minDate} OR (pa.filing_date IS NULL AND pa.publication_date >= ${minDate}))
+                AND (p.cpc_prefixes && ${downstreamPrefixes}::text[] OR p.ipc_prefixes && ${downstreamPrefixes}::text[])
+                ${keywordClauseMain}
+                AND COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) = ANY(${countries}::text[])
+                AND d.entity_kind IN ('corporate', 'ip_holding_shell')
+                AND d.is_natural_person = false
+                AND d.shell_unresolved = false
+              GROUP BY pa.assignee_dict_id, d.recent_pub_count
+              ORDER BY matched_family_count DESC, matched_pub_count DESC, d.recent_pub_count DESC, pa.assignee_dict_id ASC
+              LIMIT ${fetchLimit}
+            )
+            SELECT
+              d.id AS assignee_id,
+              d.name_norm,
+              d.raw_name_variants,
+              COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
+              d.entity_kind,
+              d.total_pub_count,
+              d.a1_pub_count,
+              d.top_cpc_codes,
+              d.primary_cpc_prefix_counts,
+              tc.matched_pub_count,
+              tc.matched_family_count,
+              COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
+            FROM top_candidates tc
+            JOIN patent.assignee_dict d ON d.id = tc.assignee_id
+            LEFT JOIN LATERAL (
+              SELECT jsonb_agg(
+                jsonb_build_object(
+                  'publication_number', sub.publication_number,
+                  'title_text', sub.title_text,
+                  'filing_date', sub.filing_date,
+                  'publication_date', sub.publication_date,
+                  'primary_cpc', sub.primary_cpc,
+                  'entity_status', sub.entity_status,
+                  'pct_number', sub.pct_number,
+                  ${researchFieldsSql}
+                )
+                ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
+              ) AS rep_pubs
+              FROM (
+                SELECT
+                  p2.publication_number,
+                  p2.title_text,
+                  pa2.filing_date,
+                  pa2.publication_date,
+                  COALESCE(p2.primary_cpc_codes[1], p2.cpc_codes[1]) AS primary_cpc,
+                  p2.entity_status,
+                  p2.pct_number
+                FROM patent.publication_assignee pa2
+                JOIN patent.publication p2 ON p2.publication_number = pa2.publication_number
+                WHERE pa2.assignee_dict_id = tc.assignee_id
+                  AND (pa2.filing_date >= ${minDate} OR (pa2.filing_date IS NULL AND pa2.publication_date >= ${minDate}))
+                  AND (p2.cpc_prefixes && ${downstreamPrefixes}::text[] OR p2.ipc_prefixes && ${downstreamPrefixes}::text[])
+                  ${keywordClauseLateral}
+                ORDER BY pa2.filing_date DESC NULLS LAST, pa2.publication_date DESC NULLS LAST
+                LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
+              ) sub
+              ${researchJoinSql}
+            ) reps ON true
+            ORDER BY tc.matched_family_count DESC, tc.matched_pub_count DESC, tc.recent_pub_count DESC, tc.assignee_id ASC
+          `),
+      );
+
+      const truncated = rows.length > limit;
+      const visibleRows = truncated ? rows.slice(0, limit) : rows;
+      const upstreamPrefixes = input.upstreamCompetitorCpcPrefixes ?? [];
+
+      const items: DownstreamOemCandidateItem[] = visibleRows.map((r) => {
+        const repsAll = Array.isArray(r.rep_pubs) ? r.rep_pubs : [];
+        const repsTruncated = repsAll.length > MAX_REP_PATENTS_PER_CANDIDATE;
+        const repsSliced = repsAll.slice(0, MAX_REP_PATENTS_PER_CANDIDATE);
+        const representativePublications = repsSliced.map(
+          (item: Record<string, unknown>) => {
+            const pubNo = String(item.publication_number ?? '');
+            const primaryCpc =
+              typeof item.primary_cpc === 'string' && item.primary_cpc
+                ? item.primary_cpc
+                : null;
+            return {
+              publicationNumber: pubNo,
+              title: typeof item.title_text === 'string' ? item.title_text : null,
+              filingDate: typeof item.filing_date === 'number' ? item.filing_date : null,
+              publicationDate:
+                typeof item.publication_date === 'number' ? item.publication_date : null,
+              googlePatentsUrl: toGooglePatentsUrl(pubNo),
+              primaryCpc,
+              primaryCpcSubclassTitle: primaryCpc
+                ? (lookupOfficialCpcTitle(primaryCpc)?.titleFull ?? null)
+                : null,
+              entityStatus:
+                typeof item.entity_status === 'string' && item.entity_status
+                  ? item.entity_status
+                  : null,
+              pctNumber:
+                typeof item.pct_number === 'string' && item.pct_number
+                  ? item.pct_number
+                  : null,
+              researchTopTerms: toStringArray(item.research_top_terms),
+              researchSimilarPubNumbers: toStringArray(item.research_similar_pubs),
+            };
+          },
+        );
+
+        const a1Ratio =
+          r.total_pub_count > 0
+            ? Number(Math.min(1, r.a1_pub_count / r.total_pub_count).toFixed(4))
+            : 0;
+        const topCpcCodes = (r.top_cpc_codes ?? []).slice(0, 12);
+
+        return {
+          assigneeDictId: Number(r.assignee_id),
+          assigneeName: r.raw_name_variants[0] ?? r.name_norm,
+          nameNorm: r.name_norm,
+          effectiveCountry: r.effective_country,
+          entityKind: r.entity_kind,
+          matchedPatentCount: r.matched_pub_count,
+          matchedFamilyCount: r.matched_family_count,
+          a1Ratio,
+          upstreamPrimaryRatio: computeUpstreamPrimaryRatio(
+            r.primary_cpc_prefix_counts,
+            r.total_pub_count,
+            upstreamPrefixes,
+          ),
+          topCpcCodes,
+          topCpcSubclasses: describeCpcCodesWithOfficialTitles(topCpcCodes, 8),
+          representativePublicationsTruncated: repsTruncated,
+          representativePublications,
+        };
+      });
+
+      return { availability: 'ready', truncated, items };
+    } catch (err) {
+      this.logRateLimitedQueryError('recallDownstreamOemCandidates', err);
+      return { availability: 'degraded_query_error', truncated: false, items: [] };
+    }
+  }
+
+  /**
+   * §6.2 能力 2：标杆零部件品牌专利池定位（联合近 5 年主表与 2017–2021 benchmark_anchor）。
+   * 调用约定：仅限 Temporal activity 等异步路径调用；默认语句超时 25s，超时平稳降级。
+   */
+  async locateBenchmarkBrandPool(
+    input: BenchmarkBrandPoolInput,
+  ): Promise<BenchmarkBrandPoolResult> {
+    const state = await this.checkAvailability();
+    if (state.availability !== 'ready') {
+      return {
+        availability: state.availability,
+        truncated: false,
+        assigneeDictIds: [],
+        matchedAssignees: [],
+        publicationNumbers: [],
+        familyIds: [],
+      };
+    }
+
+    const normalizedBrands = input.brandNames
+      .map((b) => b.trim())
+      .filter(Boolean)
+      .map((b) => normalizePatentAssignee(b));
+    if (normalizedBrands.length === 0) {
+      return {
+        availability: 'ready',
+        truncated: false,
+        assigneeDictIds: [],
+        matchedAssignees: [],
+        publicationNumbers: [],
+        familyIds: [],
+      };
+    }
+
+    const norms = [
+      ...new Set(
+        normalizedBrands.flatMap((b) => [
+          b.nameNorm,
+          ...(b.nameNormAsciiFold ? [b.nameNormAsciiFold] : []),
+          ...b.aliasNorms,
+        ]),
+      ),
+    ];
+    const stems = [...new Set(normalizedBrands.map((b) => b.groupBrandStem))];
+    const countries = [
+      ...new Set(
+        (input.brandCountries ?? [])
+          .map((c) => normalizeQueryCountryCode(c))
+          .filter((c): c is string => Boolean(c)),
+      ),
+    ];
+
+    const countryFilter =
+      countries.length > 0
+        ? Prisma.sql`AND (d.resolved_country = ANY(${countries}::text[]) OR d.inferred_operating_country = ANY(${countries}::text[]))`
+        : Prisma.empty;
+    const cpcPrefixes = normalizeQueryPrefixList(input.cpcPrefixes ?? []);
+    const maxPubs = Math.min(
+      Math.max(Math.floor(input.limitPublications ?? 5_000), 1),
+      25_000,
+    );
+
+    try {
+      return await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.benchmarkBrandPool,
+        input.statementTimeoutMs,
+        async (tx) => {
+          const assigneeRows = await tx.$queryRaw<
+            Array<{
+              id: bigint;
+              name_norm: string;
+              resolved_country: string;
+              raw_name_variants: string[];
+            }>
+          >(Prisma.sql`
+            SELECT d.id, d.name_norm, d.resolved_country, d.raw_name_variants
+            FROM patent.assignee_dict d
+            WHERE d.is_natural_person = false
+              AND d.entity_kind IN ('corporate', 'ip_holding_shell')
+              AND (
+                d.name_norm = ANY(${norms}::text[])
+                OR d.name_norm_ascii_fold = ANY(${norms}::text[])
+                OR d.group_brand_stem = ANY(${stems}::text[])
+              )
+              ${countryFilter}
+            ORDER BY
+              CASE WHEN d.name_norm = ANY(${norms}::text[]) OR d.name_norm_ascii_fold = ANY(${norms}::text[]) THEN 0 ELSE 1 END ASC,
+              d.total_pub_count DESC,
+              d.id ASC
+            LIMIT 101
+          `);
+
+          let truncated = assigneeRows.length > 100;
+          const visibleAssignees = truncated ? assigneeRows.slice(0, 100) : assigneeRows;
+          const assigneeIds = visibleAssignees.map((r) => Number(r.id));
+          const assigneeBigInts = visibleAssignees.map((r) => r.id);
+
+          const pubSet = new Set<string>();
+          const famSet = new Set<string>();
+
+          if (assigneeBigInts.length > 0) {
+            const cpcPubFilter =
+              cpcPrefixes.length > 0
+                ? Prisma.sql`AND (p.cpc_prefixes && ${cpcPrefixes}::text[] OR p.ipc_prefixes && ${cpcPrefixes}::text[])`
+                : Prisma.empty;
+
+            const mainPubs = await tx.$queryRaw<
+              Array<{ publication_number: string; family_id: string | null }>
+            >(Prisma.sql`
+              SELECT DISTINCT p.publication_number, p.family_id
+              FROM patent.publication_assignee pa
+              JOIN patent.publication p ON p.publication_number = pa.publication_number
+              WHERE pa.assignee_dict_id = ANY(${assigneeBigInts}::bigint[])
+                ${cpcPubFilter}
+              ORDER BY p.publication_number DESC
+              LIMIT ${maxPubs + 1}
+            `);
+            if (mainPubs.length > maxPubs) truncated = true;
+            for (const row of mainPubs.slice(0, maxPubs)) {
+              pubSet.add(row.publication_number);
+              if (row.family_id) famSet.add(row.family_id);
+            }
+          }
+
+          const cpcAnchorFilter =
+            cpcPrefixes.length > 0
+              ? Prisma.sql`AND ba.cpc_prefixes && ${cpcPrefixes}::text[]`
+              : Prisma.empty;
+
+          const anchorClause =
+            assigneeBigInts.length > 0
+              ? Prisma.sql`(ba.assignee_norms && ${norms}::text[] OR ba.assignee_dict_ids && ${assigneeBigInts}::bigint[])`
+              : Prisma.sql`(ba.assignee_norms && ${norms}::text[])`;
+
+          const anchorPubs = await tx.$queryRaw<
+            Array<{ publication_number: string; family_id: string | null }>
+          >(Prisma.sql`
+            SELECT ba.publication_number, ba.family_id
+            FROM patent.benchmark_anchor ba
+            WHERE ${anchorClause}
+              ${cpcAnchorFilter}
+            ORDER BY ba.publication_number DESC
+            LIMIT ${maxPubs + 1}
+          `);
+          if (anchorPubs.length > maxPubs) truncated = true;
+          for (const row of anchorPubs.slice(0, maxPubs)) {
+            pubSet.add(row.publication_number);
+            if (row.family_id) famSet.add(row.family_id);
+          }
+
+          return {
+            availability: 'ready',
+            truncated,
+            assigneeDictIds: assigneeIds,
+            matchedAssignees: visibleAssignees.map((r) => ({
+              id: Number(r.id),
+              nameNorm: r.name_norm,
+              resolvedCountry: r.resolved_country,
+              rawName: r.raw_name_variants[0] ?? r.name_norm,
+            })),
+            publicationNumbers: [...pubSet],
+            familyIds: [...famSet],
+          };
+        },
+      );
+    } catch (err) {
+      this.logRateLimitedQueryError('locateBenchmarkBrandPool', err);
+      return {
+        availability: 'degraded_query_error',
+        truncated: false,
+        assigneeDictIds: [],
+        matchedAssignees: [],
+        publicationNumbers: [],
+        familyIds: [],
+      };
+    }
+  }
+
+  /**
+   * §6.2 能力 3：前向引证反查与引证来源分列计数。
+   * 调用约定：仅限 Temporal activity 等异步路径调用；默认语句超时 30s，超时平稳降级。
+   */
+  async findForwardCitationBuyers(input: ForwardCitationBuyerInput): Promise<{
+    readonly availability: PatentSubsetAvailability;
+    readonly truncated: boolean;
+    readonly items: ForwardCitationBuyerItem[];
+  }> {
+    const state = await this.checkAvailability();
+    if (state.availability !== 'ready') {
+      return { availability: state.availability, truncated: false, items: [] };
+    }
+
+    const citedPubs = input.citedPublicationNumbers
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (citedPubs.length === 0) {
+      return { availability: 'ready', truncated: false, items: [] };
+    }
+
+    const minDate =
+      input.citingMinDate && input.citingMinDate >= 18000101
+        ? Math.floor(input.citingMinDate)
+        : 20230101;
+    const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
+    const fetchLimit = limit + 1;
+    const countries = [
+      ...new Set(
+        (input.targetCountries ?? [])
+          .map((c) => normalizeQueryCountryCode(c))
+          .filter((c): c is string => Boolean(c)),
+      ),
+    ];
+
+    try {
+      // S9：过滤非法/非整数 ID 并在 try 内转换 BigInt，严禁向调用方抛 RangeError
+      const excludeIds = (input.excludeAssigneeDictIds ?? [])
+        .filter((id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+        .map((id) => BigInt(id));
+
+      const countryClause =
+        countries.length > 0
+          ? Prisma.sql`AND COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) = ANY(${countries}::text[])`
+          : Prisma.empty;
+      const excludeClause =
+        excludeIds.length > 0
+          ? Prisma.sql`AND NOT (d.id = ANY(${excludeIds}::bigint[]))`
+          : Prisma.empty;
+
+      const citingResearchFieldSql = state.researchTableExists
+        ? Prisma.sql`'citingResearchTopTerms', COALESCE(pr.top_terms, '{}'::text[])`
+        : Prisma.sql`'citingResearchTopTerms', '{}'::text[]`;
+      const citingResearchJoinSql = state.researchTableExists
+        ? Prisma.sql`
+            LEFT JOIN patent.publication_research pr
+              ON pr.publication_number = ranked.citing_publication_number
+          `
+        : Prisma.empty;
+
+      const buyerRows = await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.forwardCitationBuyers,
+        input.statementTimeoutMs,
+        (tx) =>
+          tx.$queryRaw<
+            Array<{
+              assignee_id: bigint;
+              name_norm: string;
+              raw_name_variants: string[];
+              effective_country: string;
+              entity_kind: PatentEntityKind;
+              applicant_cnt: number;
+              examiner_cnt: number;
+              unknown_cnt: number;
+              citation_details: unknown;
+            }>
+          >(Prisma.sql`
+            WITH cited_targets AS (
+              SELECT DISTINCT pub_no
+              FROM unnest(${citedPubs}::text[]) AS t(pub_no)
+            ),
+            raw_edges AS MATERIALIZED (
+              SELECT
+                ce.citing_publication_number,
+                ce.cited_publication_number,
+                ce.citation_origin,
+                ce.citing_publication_date
+              FROM cited_targets ct
+              JOIN patent.citation_edge ce
+                ON ce.cited_publication_number = ct.pub_no
+               AND ce.citing_publication_date >= ${minDate}
+            ),
+            distinct_citing AS (
+              SELECT DISTINCT citing_publication_number
+              FROM raw_edges
+            ),
+            eligible_citing_assignees AS (
+              SELECT dc.citing_publication_number, pa.assignee_dict_id
+              FROM distinct_citing dc
+              JOIN LATERAL (
+                SELECT pa_inner.assignee_dict_id
+                FROM patent.publication_assignee pa_inner
+                WHERE pa_inner.publication_number = dc.citing_publication_number
+                ORDER BY pa_inner.assignee_seq ASC
+                LIMIT 500
+              ) pa ON true
+              JOIN LATERAL (
+                SELECT d.id
+                FROM patent.assignee_dict d
+                WHERE d.id = pa.assignee_dict_id
+                  AND d.entity_kind IN ('corporate', 'ip_holding_shell')
+                  AND d.is_natural_person = false
+                  AND d.shell_unresolved = false
+                  ${countryClause}
+                  ${excludeClause}
+                LIMIT 1
+              ) d_match ON true
+            ),
+            matched_edges AS (
+              SELECT DISTINCT ON (eca.assignee_dict_id, re.citing_publication_number, re.cited_publication_number)
+                eca.assignee_dict_id,
+                re.citing_publication_number,
+                re.cited_publication_number,
+                re.citation_origin,
+                re.citing_publication_date
+              FROM raw_edges re
+              JOIN eligible_citing_assignees eca
+                ON eca.citing_publication_number = re.citing_publication_number
+              ORDER BY eca.assignee_dict_id, re.citing_publication_number, re.cited_publication_number
+            ),
+            buyer_counts AS (
+              SELECT
+                me.assignee_dict_id,
+                COUNT(*) FILTER (WHERE me.citation_origin = 'applicant')::int AS applicant_cnt,
+                COUNT(*) FILTER (WHERE me.citation_origin = 'examiner')::int AS examiner_cnt,
+                COUNT(*) FILTER (WHERE me.citation_origin NOT IN ('applicant', 'examiner'))::int AS unknown_cnt
+              FROM matched_edges me
+              GROUP BY me.assignee_dict_id
+              ORDER BY applicant_cnt DESC, examiner_cnt DESC, unknown_cnt DESC, me.assignee_dict_id ASC
+              LIMIT ${fetchLimit}
+            ),
+            top_edge_details AS (
+              SELECT
+                ranked.assignee_dict_id,
+                jsonb_agg(
+                  jsonb_build_object(
+                    'citingPub', ranked.citing_publication_number,
+                    'citedPub', ranked.cited_publication_number,
+                    'citationOrigin', ranked.citation_origin,
+                    'rawCategory', COALESCE(ce_meta.raw_category, ''),
+                    'rawType', COALESCE(ce_meta.raw_type, ''),
+                    'citingTitle', p.title_text,
+                    'citingPublicationDate', ranked.citing_publication_date,
+                    'citingPrimaryCpc', COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]),
+                    'citingEntityStatus', p.entity_status,
+                    'citingPctNumber', p.pct_number,
+                    ${citingResearchFieldSql}
+                  )
+                  ORDER BY
+                    ranked.origin_rank ASC,
+                    ranked.citing_publication_date DESC NULLS LAST,
+                    ranked.citing_publication_number DESC
+                ) AS citation_details
+              FROM (
+                SELECT
+                  me.assignee_dict_id,
+                  me.citing_publication_number,
+                  me.cited_publication_number,
+                  me.citation_origin,
+                  me.citing_publication_date,
+                  CASE me.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END AS origin_rank,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY me.assignee_dict_id
+                    ORDER BY
+                      CASE me.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END ASC,
+                      me.citing_publication_date DESC NULLS LAST,
+                      me.citing_publication_number DESC
+                  ) AS rn
+                FROM matched_edges me
+                JOIN buyer_counts bc ON bc.assignee_dict_id = me.assignee_dict_id
+              ) ranked
+              LEFT JOIN patent.citation_edge ce_meta
+                ON ce_meta.citing_publication_number = ranked.citing_publication_number
+               AND ce_meta.cited_publication_number = ranked.cited_publication_number
+              LEFT JOIN patent.publication p
+                ON p.publication_number = ranked.citing_publication_number
+              ${citingResearchJoinSql}
+              WHERE ranked.rn <= ${MAX_CITATIONS_PER_BUYER + 1}
+              GROUP BY ranked.assignee_dict_id
+            )
+            SELECT
+              d.id AS assignee_id,
+              d.name_norm,
+              d.raw_name_variants,
+              COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
+              d.entity_kind,
+              bc.applicant_cnt,
+              bc.examiner_cnt,
+              bc.unknown_cnt,
+              COALESCE(ted.citation_details, '[]'::jsonb) AS citation_details
+            FROM buyer_counts bc
+            JOIN patent.assignee_dict d ON d.id = bc.assignee_dict_id
+            LEFT JOIN top_edge_details ted ON ted.assignee_dict_id = bc.assignee_dict_id
+            ORDER BY bc.applicant_cnt DESC, bc.examiner_cnt DESC, bc.unknown_cnt DESC, d.id ASC
+          `),
+      );
+
+      const truncated = buyerRows.length > limit;
+      const visibleBuyers = truncated ? buyerRows.slice(0, limit) : buyerRows;
+
+      const items: ForwardCitationBuyerItem[] = visibleBuyers.map((r) => {
+        const rawDetails = Array.isArray(r.citation_details) ? r.citation_details : [];
+        const citationsTruncated = rawDetails.length > MAX_CITATIONS_PER_BUYER;
+        const citations: CitationPairDetail[] = rawDetails
+          .slice(0, MAX_CITATIONS_PER_BUYER)
+          .map((d: Record<string, unknown>) => {
+            const citingPrimaryCpc =
+              typeof d.citingPrimaryCpc === 'string' && d.citingPrimaryCpc
+                ? d.citingPrimaryCpc
+                : null;
+            return {
+              citingPub: String(d.citingPub ?? ''),
+              citedPub: String(d.citedPub ?? ''),
+              citationOrigin:
+                d.citationOrigin === 'applicant' || d.citationOrigin === 'examiner'
+                  ? d.citationOrigin
+                  : 'unknown',
+              rawCategory: String(d.rawCategory ?? ''),
+              rawType: String(d.rawType ?? ''),
+              citingTitle: typeof d.citingTitle === 'string' ? d.citingTitle : null,
+              citingPublicationDate:
+                typeof d.citingPublicationDate === 'number'
+                  ? d.citingPublicationDate
+                  : null,
+              citingPrimaryCpc,
+              citingCpcSubclassTitle: citingPrimaryCpc
+                ? (lookupOfficialCpcTitle(citingPrimaryCpc)?.titleFull ?? null)
+                : null,
+              citingEntityStatus:
+                typeof d.citingEntityStatus === 'string' && d.citingEntityStatus
+                  ? d.citingEntityStatus
+                  : null,
+              citingPctNumber:
+                typeof d.citingPctNumber === 'string' && d.citingPctNumber
+                  ? d.citingPctNumber
+                  : null,
+              citingResearchTopTerms: toStringArray(d.citingResearchTopTerms),
+            };
+          });
+
+        return {
+          assigneeDictId: Number(r.assignee_id),
+          assigneeName: r.raw_name_variants[0] ?? r.name_norm,
+          nameNorm: r.name_norm,
+          effectiveCountry: r.effective_country ?? '',
+          entityKind: r.entity_kind,
+          applicantCitationCount: r.applicant_cnt,
+          examinerCitationCount: r.examiner_cnt,
+          unknownCitationCount: r.unknown_cnt,
+          citationsTruncated,
+          citations,
+        };
+      });
+
+      return { availability: 'ready', truncated, items };
+    } catch (err) {
+      this.logRateLimitedQueryError('findForwardCitationBuyers', err);
+      return { availability: 'degraded_query_error', truncated: false, items: [] };
+    }
+  }
+
+  /**
+   * §6.2 能力 4：申请人主体性质与控股壳公司穿透详情。
+   * 调用约定：仅限后台异步路径调用；默认语句超时 5s，超时平稳降级。
+   */
+  async getAssigneePenetrationDetail(
+    input: AssigneePenetrationLookupInput,
+  ): Promise<{
+    readonly availability: PatentSubsetAvailability;
+    readonly detail: AssigneePenetrationDetail | null;
+  }> {
+    const state = await this.checkAvailability();
+    if (state.availability !== 'ready') {
+      return { availability: state.availability, detail: null };
+    }
+
+    let whereClause: Prisma.Sql | null = null;
+    if (typeof input.assigneeDictId === 'number' && Number.isSafeInteger(input.assigneeDictId)) {
+      whereClause = Prisma.sql`d.id = ${BigInt(input.assigneeDictId)}`;
+    } else if (input.assigneeName?.trim()) {
+      const normalizedCountry = normalizeQueryCountryCode(input.country);
+      const norm = normalizePatentAssignee(input.assigneeName, {
+        countryCode: normalizedCountry ?? input.country,
+      });
+      const lookupKeys = [
+        ...new Set([
+          norm.nameNorm,
+          ...(norm.nameNormAsciiFold ? [norm.nameNormAsciiFold] : []),
+        ]),
+      ];
+      if (norm.resolvedCountry) {
+        whereClause = Prisma.sql`(
+          (d.name_norm = ANY(${lookupKeys}::text[]) AND d.resolved_country = ${norm.resolvedCountry})
+          OR (d.name_norm_ascii_fold = ANY(${lookupKeys}::text[]) AND d.resolved_country = ${norm.resolvedCountry})
+        )`;
+      } else {
+        whereClause = Prisma.sql`(d.name_norm = ANY(${lookupKeys}::text[]) OR d.name_norm_ascii_fold = ANY(${lookupKeys}::text[]))`;
+      }
+    }
+    if (!whereClause) {
+      return { availability: 'ready', detail: null };
+    }
+
+    const finalWhereClause = whereClause;
+
+    try {
+      return await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.assigneePenetration,
+        input.statementTimeoutMs,
+        async (tx) => {
+          const rows = await tx.$queryRaw<
+            Array<{
+              id: bigint;
+              name_norm: string;
+              resolved_country: string;
+              entity_kind: PatentEntityKind;
+              is_natural_person: boolean;
+              legal_form_code: string | null;
+              raw_name_variants: string[];
+              top_cpc_codes: string[];
+              is_shell_candidate: boolean;
+              shell_unresolved: boolean;
+              shell_penetration_method: ShellPenetrationMethod | null;
+              inferred_operating_country: string | null;
+              secondary_operating_country: string | null;
+              operating_assignee_dict_id: bigint | null;
+              co_assignee_dict_ids: bigint[];
+              inventor_countries: unknown;
+              matched_registry_jurisdiction: string | null;
+              matched_registry_entity_name: string | null;
+              matched_registry_city: string | null;
+            }>
+          >(Prisma.sql`
+            SELECT
+              d.id,
+              d.name_norm,
+              d.resolved_country,
+              d.entity_kind,
+              d.is_natural_person,
+              d.legal_form_code,
+              d.raw_name_variants,
+              d.top_cpc_codes,
+              d.is_shell_candidate,
+              d.shell_unresolved,
+              d.shell_penetration_method,
+              d.inferred_operating_country,
+              d.secondary_operating_country,
+              d.operating_assignee_dict_id,
+              d.co_assignee_dict_ids,
+              d.inventor_countries,
+              d.matched_registry_jurisdiction,
+              d.matched_registry_entity_name,
+              d.matched_registry_city
+            FROM patent.assignee_dict d
+            WHERE ${finalWhereClause}
+            ORDER BY d.total_pub_count DESC, d.id ASC
+            LIMIT 1
+          `);
+
+          const row = rows[0];
+          if (!row) {
+            return { availability: 'ready', detail: null };
+          }
+
+          const relatedIds: bigint[] = [
+            ...(row.operating_assignee_dict_id ? [row.operating_assignee_dict_id] : []),
+            ...(row.co_assignee_dict_ids ?? []),
+          ];
+
+          const relatedMap = new Map<
+            number,
+            { id: number; nameNorm: string; resolvedCountry: string; rawName: string }
+          >();
+          if (relatedIds.length > 0) {
+            const relRows = await tx.$queryRaw<
+              Array<{
+                id: bigint;
+                name_norm: string;
+                resolved_country: string;
+                raw_name_variants: string[];
+              }>
+            >(Prisma.sql`
+              SELECT id, name_norm, resolved_country, raw_name_variants
+              FROM patent.assignee_dict
+              WHERE id = ANY(${relatedIds}::bigint[])
+            `);
+            for (const r of relRows) {
+              relatedMap.set(Number(r.id), {
+                id: Number(r.id),
+                nameNorm: r.name_norm,
+                resolvedCountry: r.resolved_country,
+                rawName: r.raw_name_variants[0] ?? r.name_norm,
+              });
+            }
+          }
+
+          const invCountries: InventorCountryCount[] = Array.isArray(row.inventor_countries)
+            ? (row.inventor_countries as InventorCountryCount[])
+            : [];
+
+          return {
+            availability: 'ready',
+            detail: {
+              id: Number(row.id),
+              nameNorm: row.name_norm,
+              resolvedCountry: row.resolved_country,
+              entityKind: row.entity_kind,
+              isNaturalPerson: row.is_natural_person,
+              legalFormCode: row.legal_form_code,
+              rawNameVariants: row.raw_name_variants,
+              topCpcCodes: (row.top_cpc_codes ?? []).slice(0, 12),
+              topCpcSubclasses: describeCpcCodesWithOfficialTitles(
+                row.top_cpc_codes ?? [],
+                12,
+              ),
+              isShellCandidate: row.is_shell_candidate,
+              shellUnresolved: row.shell_unresolved,
+              shellPenetrationMethod: row.shell_penetration_method,
+              inferredOperatingCountry: row.inferred_operating_country,
+              secondaryOperatingCountry: row.secondary_operating_country,
+              operatingAssignee: row.operating_assignee_dict_id
+                ? (relatedMap.get(Number(row.operating_assignee_dict_id)) ?? null)
+                : null,
+              coAssignees: (row.co_assignee_dict_ids ?? [])
+                .map((cid) => relatedMap.get(Number(cid)))
+                .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+              inventorCountries: invCountries,
+              matchedRegistry:
+                row.matched_registry_jurisdiction ||
+                row.matched_registry_entity_name ||
+                row.matched_registry_city
+                  ? {
+                      jurisdiction: row.matched_registry_jurisdiction,
+                      entityName: row.matched_registry_entity_name,
+                      city: row.matched_registry_city,
+                    }
+                  : null,
+            },
+          };
+        },
+      );
+    } catch (err) {
+      this.logRateLimitedQueryError('getAssigneePenetrationDetail', err);
+      return { availability: 'degraded_query_error', detail: null };
+    }
+  }
+
+  /**
+   * §6.2 能力 5：已知候选公司三要素匹配与判定技术证据包生成。
+   * 调用约定：仅限 Temporal activity 等后台异步路径调用；默认语句超时 10s（事务上限 13s），超时平稳降级为 SKIPPED_SUBSET_UNAVAILABLE。
+   * 候选检索优先排序精确名称与同国候选（S6），带出代表专利标题与摘要片段（B1 路径 ②），并透传 #1334 字典版本保护标志。
+   */
+  async matchCompanyAndBuildEvidence(
+    company: CandidateCompanyForPatentMatch,
+    options?: CompanyPatentMatchQueryOptions,
+  ): Promise<{
+    readonly availability: PatentSubsetAvailability;
+    readonly truncated: boolean;
+    readonly representativePatentsTruncated: boolean;
+    readonly outcome: PatentCompanyMatchOutcome;
+  }> {
+    const state = await this.checkAvailability();
+    if (state.availability !== 'ready') {
+      return {
+        availability: state.availability,
+        truncated: false,
+        representativePatentsTruncated: false,
+        outcome: {
+          status: 'SKIPPED_SUBSET_UNAVAILABLE',
+          matchedAssigneeId: null,
+          matchedApplicantName: null,
+          nameScore: 0,
+          margin: 0,
+          resolvedCompanyCountry: normalizeQueryCountryCode(company.country),
+          matchedAssigneeCountries: [],
+          techOverlapDomains: [],
+          nonCorporateCandidateCount: 0,
+          reason: `本地专利子集当前不可用（availability=${state.availability}），跳过匹配且不判企业无专利`,
+          evidenceSource: null,
+        },
+      };
+    }
+
+    const queryNames = [company.name, ...(company.legalNames ?? [])]
+      .map((n) => n.trim())
+      .filter(Boolean);
+    if (queryNames.length === 0) {
+      return {
+        availability: 'ready',
+        truncated: false,
+        representativePatentsTruncated: false,
+        outcome: matchCanonicalCompanyToPatentAssignees(company, []),
+      };
+    }
+
+    const preferredCountry =
+      normalizeQueryCountryCode(company.country) ??
+      validateCorporateDomain(company.domain).inferredCountry;
+
+    const normalizedList = queryNames.map((n) =>
+      normalizePatentAssignee(n, { countryCode: preferredCountry ?? company.country }),
+    );
+    const exactNorms = [
+      ...new Set(
+        normalizedList.flatMap((n) => [
+          n.nameNorm,
+          ...(n.nameNormAsciiFold ? [n.nameNormAsciiFold] : []),
+          ...n.aliasNorms,
+        ]),
+      ),
+    ];
+    const stems = [...new Set(normalizedList.map((n) => n.groupBrandStem))];
+    const primaryProbe = normalizedList[0]!.nameNorm;
+    const allowTrgm = primaryProbe.length >= MIN_TRGM_PROBE_LENGTH;
+    const fetchLimit = MAX_CANDIDATE_MATCH_FETCH + 1;
+
+    // S6：同国与无国别 EP/WO 候选在各档优先保留，防止大量异国同名行挤出本国真实候选或同国次佳
+    const countryRankSql = preferredCountry
+      ? Prisma.sql`CASE WHEN d.resolved_country = ${preferredCountry} OR d.inferred_operating_country = ${preferredCountry} THEN 0 WHEN d.resolved_country = '' THEN 1 ELSE 2 END`
+      : Prisma.sql`0`;
+
+    const fuzzyBranchSql = allowTrgm
+      ? Prisma.sql`
+          UNION ALL
+          SELECT id, match_tier, country_rank, total_pub_count
+          FROM (
+            SELECT
+              d.id,
+              2 AS match_tier,
+              ${countryRankSql} AS country_rank,
+              d.total_pub_count
+            FROM patent.assignee_dict d
+            WHERE d.name_norm % ${primaryProbe}
+            ORDER BY public.similarity(d.name_norm, ${primaryProbe}) DESC, country_rank ASC, d.total_pub_count DESC, d.id ASC
+            LIMIT ${fetchLimit}
+          ) trgm_top
+        `
+      : Prisma.empty;
+
+    const researchFieldsSql = state.researchTableExists
+      ? Prisma.sql`
+          'research_top_terms', COALESCE(pr.top_terms, '{}'::text[]),
+          'research_similar_pubs', COALESCE(pr.similar_pub_numbers, '{}'::text[])
+        `
+      : Prisma.sql`
+          'research_top_terms', '{}'::text[],
+          'research_similar_pubs', '{}'::text[]
+        `;
+    const researchJoinSql = state.researchTableExists
+      ? Prisma.sql`
+          LEFT JOIN patent.publication_research pr
+            ON pr.publication_number = sub.publication_number
+        `
+      : Prisma.empty;
+
+    const candidateMatchSql = Prisma.sql`
+      WITH exact_and_stem AS (
+        SELECT
+          d.id,
+          CASE
+            WHEN d.name_norm = ANY(${exactNorms}::text[])
+              OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[]) THEN 0
+            ELSE 1
+          END AS match_tier,
+          ${countryRankSql} AS country_rank,
+          d.total_pub_count
+        FROM patent.assignee_dict d
+        WHERE d.name_norm = ANY(${exactNorms}::text[])
+           OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[])
+           OR d.group_brand_stem = ANY(${stems}::text[])
+        ORDER BY match_tier ASC, country_rank ASC, d.total_pub_count DESC, d.id ASC
+        LIMIT ${fetchLimit}
+      ),
+      merged_ids AS (
+        SELECT
+          id,
+          MIN(match_tier) AS match_tier,
+          MIN(country_rank) AS country_rank,
+          MAX(total_pub_count) AS total_pub_count
+        FROM (
+          SELECT id, match_tier, country_rank, total_pub_count FROM exact_and_stem
+          ${fuzzyBranchSql}
+        ) combined
+        GROUP BY id
+        ORDER BY MIN(match_tier) ASC, MIN(country_rank) ASC, MAX(total_pub_count) DESC, id ASC
+        LIMIT ${fetchLimit}
+      )
+      SELECT
+        d.id,
+        d.name_norm,
+        d.name_norm_ascii_fold,
+        d.group_brand_stem,
+        d.resolved_country,
+        d.has_legal_form,
+        d.entity_kind,
+        d.is_natural_person,
+        d.raw_name_variants,
+        d.inferred_operating_country,
+        d.secondary_operating_country,
+        d.operating_assignee_dict_id,
+        d.shell_penetration_method,
+        d.shell_unresolved,
+        d.total_pub_count,
+        d.family_count,
+        d.recent_pub_count,
+        d.latest_filing_date,
+        d.top_cpc_codes,
+        d.top_ipc_codes,
+        d.primary_cpc_prefix_counts,
+        COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
+      FROM merged_ids m
+      JOIN patent.assignee_dict d ON d.id = m.id
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'publication_number', sub.publication_number,
+            'title_text', sub.title_text,
+            'abstract_snippet', sub.abstract_snippet,
+            'filing_date', sub.filing_date,
+            'publication_date', sub.publication_date,
+            'primary_cpc', sub.primary_cpc,
+            'entity_status', sub.entity_status,
+            'pct_number', sub.pct_number,
+            ${researchFieldsSql}
+          )
+          ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
+        ) AS rep_pubs
+        FROM (
+          SELECT
+            p.publication_number,
+            p.title_text,
+            p.abstract_snippet,
+            pa.filing_date,
+            pa.publication_date,
+            COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]) AS primary_cpc,
+            p.entity_status,
+            p.pct_number
+          FROM patent.publication_assignee pa
+          JOIN patent.publication p ON p.publication_number = pa.publication_number
+          WHERE pa.assignee_dict_id = d.id
+          ORDER BY pa.filing_date DESC NULLS LAST, pa.publication_date DESC NULLS LAST
+          LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
+        ) sub
+        ${researchJoinSql}
+      ) reps ON true
+      ORDER BY m.match_tier ASC, m.country_rank ASC, m.total_pub_count DESC, m.id ASC
+    `;
+
+    type CandidateMatchRow = {
+      id: bigint;
+      name_norm: string;
+      name_norm_ascii_fold: string | null;
+      group_brand_stem: string;
+      resolved_country: string;
+      has_legal_form: boolean;
+      entity_kind: PatentEntityKind;
+      is_natural_person: boolean;
+      raw_name_variants: string[];
+      inferred_operating_country: string | null;
+      secondary_operating_country: string | null;
+      operating_assignee_dict_id: bigint | null;
+      shell_penetration_method: ShellPenetrationMethod | null;
+      shell_unresolved: boolean;
+      total_pub_count: number;
+      family_count: number;
+      recent_pub_count: number;
+      latest_filing_date: number | null;
+      top_cpc_codes: string[];
+      top_ipc_codes: string[];
+      primary_cpc_prefix_counts: unknown;
+      rep_pubs: unknown;
+    };
+
+    try {
+      const dictRows = await this.runReadOnlyTx(
+        PATENT_QUERY_TIMEOUTS_MS.companyMatch,
+        options?.statementTimeoutMs,
+        (tx) => tx.$queryRaw<CandidateMatchRow[]>(candidateMatchSql),
+        allowTrgm
+          ? async (tx) => {
+              await tx.$executeRaw(Prisma.sql`SET LOCAL pg_trgm.similarity_threshold = 0.72`);
+            }
+          : undefined,
+      );
+
+      const truncated = dictRows.length > MAX_CANDIDATE_MATCH_FETCH;
+      const visibleDictRows = truncated
+        ? dictRows.slice(0, MAX_CANDIDATE_MATCH_FETCH)
+        : dictRows;
+
+      if (visibleDictRows.length === 0) {
+        return {
+          availability: 'ready',
+          truncated: false,
+          representativePatentsTruncated: false,
+          outcome: matchCanonicalCompanyToPatentAssignees(company, []),
+        };
+      }
+
+      const repTruncatedById = new Map<number, boolean>();
+      const candidates: AssigneeCandidateForMatch[] = visibleDictRows.map((r) => {
+        const id = Number(r.id);
+        const rawReps = Array.isArray(r.rep_pubs) ? r.rep_pubs : [];
+        repTruncatedById.set(id, rawReps.length > MAX_REP_PATENTS_PER_CANDIDATE);
+        const representativePatents: RepresentativePatentItem[] = rawReps
+          .slice(0, MAX_REP_PATENTS_PER_CANDIDATE)
+          .map((item: Record<string, unknown>) => {
+            const pubNo = String(item.publication_number ?? '');
+            const primaryCpc =
+              typeof item.primary_cpc === 'string' && item.primary_cpc
+                ? item.primary_cpc
+                : null;
+            const researchTopTerms = toStringArray(item.research_top_terms);
+            const researchSimilarPubNumbers = toStringArray(item.research_similar_pubs);
+            return {
+              publicationNumber: pubNo,
+              title: typeof item.title_text === 'string' ? item.title_text : null,
+              abstractSnippet:
+                typeof item.abstract_snippet === 'string' && item.abstract_snippet
+                  ? item.abstract_snippet
+                  : null,
+              filingDate: typeof item.filing_date === 'number' ? item.filing_date : null,
+              publicationDate:
+                typeof item.publication_date === 'number' ? item.publication_date : null,
+              googlePatentsUrl: toGooglePatentsUrl(pubNo),
+              primaryCpc,
+              primaryCpcSubclassTitle: primaryCpc
+                ? (lookupOfficialCpcTitle(primaryCpc)?.titleFull ?? null)
+                : null,
+              entityStatus:
+                typeof item.entity_status === 'string' && item.entity_status
+                  ? item.entity_status
+                  : null,
+              pctNumber:
+                typeof item.pct_number === 'string' && item.pct_number
+                  ? item.pct_number
+                  : null,
+              ...(researchTopTerms.length > 0 ? { researchTopTerms } : {}),
+              ...(researchSimilarPubNumbers.length > 0 ? { researchSimilarPubNumbers } : {}),
+            };
+          });
+
+        const prefixMap =
+          r.primary_cpc_prefix_counts && typeof r.primary_cpc_prefix_counts === 'object'
+            ? (r.primary_cpc_prefix_counts as Record<string, number>)
+            : undefined;
+
+        return {
+          id,
+          nameNorm: r.name_norm,
+          nameNormAsciiFold: r.name_norm_ascii_fold,
+          groupBrandStem: r.group_brand_stem,
+          resolvedCountry: r.resolved_country,
+          hasLegalForm: r.has_legal_form,
+          entityKind: r.entity_kind,
+          isNaturalPerson: r.is_natural_person,
+          rawNameVariants: r.raw_name_variants,
+          inferredOperatingCountry: r.inferred_operating_country,
+          secondaryOperatingCountry: r.secondary_operating_country,
+          operatingAssigneeDictId: r.operating_assignee_dict_id
+            ? Number(r.operating_assignee_dict_id)
+            : null,
+          shellPenetrationMethod: r.shell_penetration_method ?? null,
+          shellUnresolved: r.shell_unresolved,
+          totalPubCount: r.total_pub_count,
+          familyCount: r.family_count,
+          recentPubCount: r.recent_pub_count,
+          latestFilingDate: r.latest_filing_date,
+          topCpcCodes: r.top_cpc_codes,
+          topIpcCodes: r.top_ipc_codes,
+          primaryCpcPrefixCounts: prefixMap,
+          representativePatents,
+        };
+      });
+
+      const outcome = matchCanonicalCompanyToPatentAssignees(company, candidates, {
+        legacyKanaHangulDict: state.legacyKanaHangulDict,
+        candidatesTruncated: truncated,
+      });
+      const representativePatentsTruncated =
+        outcome.matchedAssigneeId !== null
+          ? (repTruncatedById.get(outcome.matchedAssigneeId) ?? false)
+          : false;
+
+      return {
+        availability: 'ready',
+        truncated,
+        representativePatentsTruncated,
+        outcome,
+      };
+    } catch (err) {
+      this.logRateLimitedQueryError('matchCompanyAndBuildEvidence', err);
+      const timedOut = isStatementTimeoutError(err);
+      return {
+        availability: 'degraded_query_error',
+        truncated: false,
+        representativePatentsTruncated: false,
+        outcome: {
+          status: 'SKIPPED_SUBSET_UNAVAILABLE',
+          matchedAssigneeId: null,
+          matchedApplicantName: null,
+          nameScore: 0,
+          margin: 0,
+          resolvedCompanyCountry: preferredCountry,
+          matchedAssigneeCountries: [],
+          techOverlapDomains: [],
+          nonCorporateCandidateCount: 0,
+          reason: timedOut
+            ? '本地专利查询超时，已安全降级跳过'
+            : '本地专利查询执行异常，已安全降级跳过',
+          evidenceSource: null,
+        },
+      };
+    }
+  }
+
+  getAttributionText(): string {
+    return PATENT_CC_BY_ATTRIBUTION;
+  }
+}
