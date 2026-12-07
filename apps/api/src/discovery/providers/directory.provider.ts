@@ -10,6 +10,15 @@ import {
   type DirectoryCardEvidence, type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
 import { buildDirectoryPageHealth } from '../directory-source-health';
+import {
+  classifyFetchHealthOutcome,
+  isBreakerDomainBlockSignal,
+  logSourceDomainHealth,
+  outcomeFromBlockSignal,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+  type BreakerDomainBlockReason,
+} from '../source-domain-health';
 import { refineDirectoryListingAddressesWithLibpostal } from '../directory-card-address-libpostal';
 import { resolveDirectoryAddressLibpostalMode, resolveLibpostalPageBudgetMs } from '../libpostal-client';
 import { directoryListingRelevance } from '../directory-listing-relevance';
@@ -305,11 +314,62 @@ type ProbedDirectoryListing = Readonly<{
   skips: DirectorySkips;
 }>;
 
+function domainBlockedFetchReceipt(reason: BreakerDomainBlockReason): Omit<DirectoryPageFetch, 'url'> {
+  return { status: 'denied', reason: 'domain_blocked', domainBlockedBy: reason };
+}
+
+/**
+ * Pick up to `maxBatch` jobs with at most one job per domain per concurrent wave
+ * so a hard block (401/403/429/captcha/login_wall) on entry 1 deterministically
+ * prevents entry 2 on the same domain from firing in parallel.
+ */
+function takeDistinctDomainBatch<T extends { readonly url: string }>(pending: T[], maxBatch: number): T[] {
+  const batch: T[] = [];
+  const seenDomains = new Set<string>();
+  for (let i = 0; i < pending.length && batch.length < maxBatch;) {
+    const domain = normalizeDomain(pending[i]!.url) ?? pending[i]!.url;
+    if (seenDomains.has(domain)) {
+      i += 1;
+      continue;
+    }
+    seenDomains.add(domain);
+    batch.push(pending.splice(i, 1)[0]!);
+  }
+  if (batch.length === 0 && pending.length > 0) {
+    batch.push(pending.shift()!);
+  }
+  return batch;
+}
+
+function recordCrawledFetchHealth(
+  domainHealth: SourceDomainHealthTracker,
+  sourceUrl: string,
+  observedFetch: DirectoryPageFetch | undefined,
+  crawledText?: string,
+  error?: unknown,
+): void {
+  if (observedFetch) {
+    domainHealth.recordAttempt(sourceUrl, classifyFetchHealthOutcome(observedFetch));
+    return;
+  }
+  if (error !== undefined) {
+    domainHealth.recordAttempt(sourceUrl, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
+    return;
+  }
+  domainHealth.recordAttempt(sourceUrl, {
+    succeeded: Boolean(crawledText?.trim()),
+    denied: false,
+    blockSignal: 'none',
+  });
+}
+
 type DirectoryProbe = Readonly<{
   mode: 'cards' | 'legacy';
   listings: ReadonlyMap<string, ProbedDirectoryListing>;
   /** Flag-off path over the responses already read; unread pages are fetched as usual. */
   replay: DirectoryDiscoveryProvider;
+  hasCached: (url: string) => boolean;
+  replayedUrls: ReadonlySet<string>;
   recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt;
   /** After the flag-off replay: probe receipts it never reached keep a truthful outcome. */
   settle: () => void;
@@ -390,13 +450,19 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const useCardEvidence = directoryCardEvidenceEnabled();
     const pageReceipts = directoryPageReceiptsEnabled() || useCardEvidence ? [] as DirectoryPageReceipt[] : undefined;
     const receiptCards = new WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>();
+    // Decoupled from receipt/card flags: per-domain technical circuit breaker and
+    // health summary always run for every directory query.
+    const domainHealth = new SourceDomainHealthTracker();
     const finalizePageHealth = () => {
       for (const receipt of pageReceipts ?? []) {
         receipt.health = buildDirectoryPageHealth({
           receipt,
           cards: receiptCards.get(receipt),
         });
+        const summary = domainHealth.entryFor(receipt.canonicalUrl ?? receipt.url);
+        if (summary) receipt.domainHealth = summary;
       }
+      logSourceDomainHealth('directory', domainHealth.summarize());
     };
     const recordAttempt = pageReceipts ? (url: string, reviewedEntry?: string): DirectoryPageReceipt => {
       const receipt: DirectoryPageReceipt = {
@@ -438,24 +504,26 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     // query falls short; otherwise the whole query runs the flag-off path on the same responses.
     const probe = useCardEvidence && recordAttempt
       ? await this.probeListings(urls, selected, query, ctx, policyCheck, deferrals, window, isBlockedDomain,
-        recordAttempt, opts?.directoryCrawlDelayMs, receiptCards)
+        recordAttempt, domainHealth, opts?.directoryCrawlDelayMs, receiptCards)
       : undefined;
     const cardMode = probe?.mode === 'cards';
     const jobs = urls.map((url) => {
       const selection = selected.get(url);
       return {
+        url,
         // Card mining reads no page, so it never waits on a rate limit: it settles on its first step.
         pages: cardMode ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
           done: true, value: await this.mineProbedCards(probe.listings.get(url), query, ctx, denied, skips, window, isBlockedDomain,
             recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
-            selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry, opts?.directoryCrawlDelayMs, cardMode, receiptCards),
+            domainHealth, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
+            opts?.directoryCrawlDelayMs, cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached),
         result: undefined as MinedDirectoryListing | undefined,
       };
     });
     const pending = [...jobs];
     while (pending.length > 0) {
-      const batch = pending.splice(0, CRAWL_CONCURRENCY);
+      const batch = takeDistinctDomainBatch(pending, CRAWL_CONCURRENCY);
       const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
       for (const [index, s] of settled.entries()) {
         if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
@@ -489,7 +557,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     for (const receipt of pageReceipts ?? []) {
       if (receipt.selectedCount > 0) receipt.outcome = 'deduplicated_or_limited';
     }
-    deduped.forEach(({ collector }, recordIndex) => {
+    deduped.forEach(({ record, collector }, recordIndex) => {
+      const sourceDomain =
+        normalizeDomain(record.provenance?.sourceUrl) ??
+        normalizeDomain(typeof record.attributes?.source_directory === 'string' ? record.attributes.source_directory : undefined);
+      if (sourceDomain) {
+        domainHealth.addYield(sourceDomain, {
+          companies: 1,
+          contacts: collector.cardTrace?.card?.contacts?.length ?? 0,
+        });
+      }
       const { pageReceipt } = collector;
       if (pageReceipt) {
         (pageReceipt.recordIndexes ??= []).push(recordIndex);
@@ -669,12 +746,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     skips: DirectorySkips,
     window: GroupWindow,
     isBlockedDomain: IsBlockedDomain,
+    domainHealth: SourceDomainHealthTracker,
     firstReceipt?: DirectoryPageReceipt,
     recordAttempt?: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     reviewedEntry?: string,
     directoryCrawlDelayMs?: (url: string) => number,
     useCardEvidence = false,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
+    replayedUrls?: ReadonlySet<string>,
+    hasCachedReplay?: (url: string) => boolean,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -694,6 +774,17 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       if (useCardEvidence && (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS)) break;
+      // Domain circuit breaker only stops new network requests; pages already cached by the
+      // probe phase replay locally with zero wire traffic and must not be dropped.
+      const cachedReplay = Boolean(hasCachedReplay?.(pageUrl));
+      const priorDomainBlock = domainHealth.domainBlockReason(pageUrl);
+      if (priorDomainBlock && !cachedReplay) {
+        if (receipt) {
+          receipt.fetch = domainBlockedFetchReceipt(priorDomainBlock);
+          receipt.outcome = 'fetch';
+        }
+        break;
+      }
       if (!admitsSource(pageUrl, policyCheck, denied, isBlockedDomain)) {
         if (receipt) {
           receipt.outcome = 'policy';
@@ -708,13 +799,17 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       let text: string;
       let listingEvidence: DirectoryListingEvidence | undefined;
       let admittedPageUrl = sourceUrl;
+      let observedFetch: DirectoryPageFetch | undefined;
       try {
         if (!receipt) {
           const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
             authorizeExternalAction: ctx.authorizeExternalAction,
             signal: pageDeadline.signal,
           }));
-          if (!allowed) break;
+          if (!allowed) {
+            domainHealth.recordAttempt(sourceUrl, { succeeded: false, denied: true, blockSignal: 'robots' });
+            break;
+          }
         }
         const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
           'crawl4ai.fetch',
@@ -725,6 +820,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
             purpose: ['discovery', 'enrichment'],
             signal: pageDeadline.signal,
+            onPageFetchHealth: (observed) => {
+              if (!pageDeadline.signal.aborted) observedFetch = observed;
+            },
             ...(receipt ? { directoryPage: {
               delayMs: directoryCrawlDelayMs?.(sourceUrl) ?? 0,
               admit: (url: string) => {
@@ -753,6 +851,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             } } : {}),
           },
         ));
+        if (!replayedUrls?.has(sourceUrl)) {
+          recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, crawled.data.text);
+        }
         if (receipt?.fetch.status === 'denied' && receipt.fetch.reason === 'policy') policyBlocked = true;
         const reportedUrl: string = crawled.data.url ?? sourceUrl;
         if (!admitsSource(reportedUrl, policyCheck, denied, isBlockedDomain)) {
@@ -828,6 +929,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           break;
         }
         if (isExecutionControlError(err)) throw err;
+        if (!replayedUrls?.has(sourceUrl)) {
+          recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, undefined, err);
+        }
         this.log(receipt ? 'skip: crawl failed' : `skip ${pageUrl}: crawl failed (${String(err).slice(0, 80)})`);
         break;
       } finally {
@@ -840,6 +944,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (listingEvidence?.cards) receiptCards?.set(receipt, listingEvidence.cards);
         if (receipt.fetch.status === 'denied') break;
       }
+      const replayed = Boolean(replayedUrls?.has(sourceUrl));
+      if (!replayed && domainHealth.isDomainBlocked(sourceUrl)) break;
+      if (replayed && observedFetch && isBreakerDomainBlockSignal(classifyFetchHealthOutcome(observedFetch).blockSignal)) break;
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -987,10 +1094,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     query: CompanyDiscoveryQuery, ctx: ExecutionContext, policyCheck: PolicyCheck,
     deferrals: RateLimitDeferrals, window: GroupWindow, isBlockedDomain: IsBlockedDomain,
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
+    domainHealth: SourceDomainHealthTracker,
     directoryCrawlDelayMs?: (url: string) => number,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): Promise<DirectoryProbe> {
     const cache = new Map<string, CachedDirectoryResponse>();
+    const replayedUrls = new Set<string>();
     const shared = { failed: false };
     let probeFailed = false;
     // Every receipt the probe opened after a listing's first page, failed reads included, by page URL.
@@ -1003,12 +1112,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const jobs = urls.map(url => ({
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
-        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, receiptCards),
+        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, receiptCards),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
     while (pending.length > 0) {
-      const batch = pending.splice(0, CRAWL_CONCURRENCY);
+      const batch = takeDistinctDomainBatch(pending, CRAWL_CONCURRENCY);
       const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
       for (const [index, s] of settled.entries()) {
         // Same isolation as the mining loop: control and lineage failures stop the query,
@@ -1046,11 +1155,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         const hit = typeof url === 'string' ? cache.get(url) : undefined;
         if (!hit) return broker.invoke<I, O>(toolId, input, toolCtx);
         cache.delete(url as string);
+        replayedUrls.add(url as string);
         const observer = toolCtx.directoryPage;
         for (const [kind, value] of hit.events) {
           if (kind === 'admit') observer?.admit(value);
           else if (kind === 'robots') observer?.onRobots(value);
-          else observer?.onFetch(value);
+          else {
+            observer?.onFetch(value);
+            toolCtx.onPageFetchHealth?.(value);
+          }
         }
         if (hit.result) return hit.result as ToolResult<O>;
         throw hit.error;
@@ -1060,6 +1173,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       mode,
       listings,
       replay: Object.create(this, { deps: { value: { ...this.deps, broker: replayBroker } } }) as DirectoryDiscoveryProvider,
+      hasCached: (url: string) => cache.has(url),
+      replayedUrls,
       recordAttempt: (url, reviewedEntry) => reuse.get(url)?.shift() ?? recordAttempt(url, reviewedEntry),
       settle: () => {
         for (const receipt of [...reuse.values()].flat()) {
@@ -1076,6 +1191,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     reviewedEntry: string | undefined, directoryCrawlDelayMs: ((url: string) => number) | undefined,
     cache: Map<string, CachedDirectoryResponse>, shared: { failed: boolean },
+    domainHealth: SourceDomainHealthTracker,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): AsyncGenerator<RateLimitDeferralScope, ProbedDirectoryListing> {
     // Policy outcomes are recomputed by whichever path runs next; keep the probe's apart.
@@ -1097,6 +1213,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       if (receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS) break;
+      const priorDomainBlock = domainHealth.domainBlockReason(pageUrl);
+      if (priorDomainBlock) {
+        receipt.fetch = domainBlockedFetchReceipt(priorDomainBlock);
+        receipt.outcome = 'fetch';
+        break;
+      }
       if (!admitsSource(pageUrl, policyCheck, denied, isBlockedDomain)) {
         receipt.outcome = 'policy';
         receipt.fetch = { status: 'denied', reason: 'policy' };
@@ -1110,6 +1232,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       let text: string;
       let listing: DirectoryListingEvidence | undefined;
       let admittedPageUrl: string;
+      let observedFetch: DirectoryPageFetch | undefined;
       try {
         const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
           'crawl4ai.fetch',
@@ -1118,6 +1241,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
             purpose: ['discovery', 'enrichment'],
             signal: pageDeadline.signal,
+            onPageFetchHealth: (observed) => {
+              if (!pageDeadline.signal.aborted) observedFetch = observed;
+            },
             directoryPage: {
               delayMs: directoryCrawlDelayMs?.(sourceUrl) ?? 0,
               admit: (url: string) => {
@@ -1151,6 +1277,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           },
         ));
         cache.set(sourceUrl, { result: crawled, events });
+        recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, crawled.data.text);
         if (receipt.fetch.status === 'denied' && receipt.fetch.reason === 'policy') policyBlocked = true;
         const reportedUrl: string = crawled.data.url ?? sourceUrl;
         if (!admitsSource(reportedUrl, policyCheck, denied, isBlockedDomain)) {
@@ -1211,6 +1338,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         }
         if (artifactSubjectSkipReason(err)) break;
         if (isExecutionControlError(err)) throw err;
+        recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, undefined, err);
         break;
       } finally {
         pageDeadline.close();
@@ -1219,7 +1347,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       receipt.textLength = textLength;
       receipt.outcome = receipt.fetch.status === 'page' ? 'thin' : 'fetch';
       if (listing?.cards) receiptCards?.set(receipt, listing.cards);
-      if (receipt.fetch.status === 'denied') break;
+      if (receipt.fetch.status === 'denied' || domainHealth.isDomainBlocked(sourceUrl)) break;
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -1827,7 +1955,7 @@ export function nextPageLink(
   return null;
 }
 
-/** 选出与当前查询匹配且已通过合规审核（robots A + license + tosUrl）的展会展商页直抓 URL（至多 2 个）。 */
+/** 选出与当前查询匹配且已启用、允许直抓（status=enabled 且 robotsPolicy !== 'B'，运行时仍遵守 robots.txt）的展会展商页直抓 URL（至多 2 个）。 */
 export function selectDirectTradeFairUrls(query: CompanyDiscoveryQuery, limit = 2): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
   if (productSearchAnchors(query).length) return [];

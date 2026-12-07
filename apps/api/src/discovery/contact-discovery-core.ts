@@ -16,7 +16,10 @@ import {
   type ImageOcrEmailVerificationStepRecord,
 } from './contact-image-ocr/config';
 import type { ContactImageEmailVerifier } from './contact-image-ocr/pipeline';
-import { evaluateEmailGate } from './compliance/email-verification-gate';
+import {
+  evaluateEmailGate,
+  resolveEmailVerificationPolicy,
+} from './compliance/email-verification-gate';
 import { checkProviderGates } from '../enrichment/provider-gates';
 import {
   gateConfiguredCatchAllResolver,
@@ -975,17 +978,17 @@ function isRateLimitError(error: string | null | undefined): boolean {
 
 /**
  * 为图片 OCR 邮箱候选构造受治理的邮箱验证器（M3 + M9）：
- *  - 先过禁联（邮箱/域）与 GDPR 合规门（人名邮箱需显式 lawfulBasis）；
+ *  - 先过禁联（邮箱/域）与邮箱验证门（遵循 `resolveEmailVerificationPolicy()`，默认允许无单条 LIA 验证，显式配 `false|0|no|off` 时关闭）；
  *  - 付费外部验证器必须先过 `data_provider`/`source_policy` 门和熔断检查，且可用数量 ≥ 2（满足双正票规则）才发起调用，
  *    每地址 `maxCalls=2`，每步记录熔断结果（含 `rate_limited` / 配额冷却）并累计 `costMicrousd` 记账，
  *    同时把完整验证步骤随 VALID 结果返回给持久化层同步落 `contact_point_verification_event` 与 VALID 状态，避免后续重复付费；
  *  - 可用外部付费验证器 < 2 时不调用付费验证，回退经 ToolBroker 治理的 `smtp_self`；均不可用时 fail-closed 返回 RISKY；
  *  - 每次调用受独立超时与 OCR 阶段 `signal` 约束，可随时中断。
  */
-function createCompanyImageOcrEmailVerifier(args: {
+export function createCompanyImageOcrEmailVerifier(args: {
   workspaceId: string;
   runId: string;
-  lawfulBasis: LawfulBasis;
+  lawfulBasis?: LawfulBasis;
   suppressedEmails: Set<string>;
   suppressedDomains: Set<string>;
   authorizeExternalAction: () => Promise<boolean>;
@@ -1010,7 +1013,7 @@ function createCompanyImageOcrEmailVerifier(args: {
       email: normalized ?? email,
       lawfulBasis: args.lawfulBasis,
       suppressed,
-      policy: { allowPersonalWithoutBasis: false },
+      policy: resolveEmailVerificationPolicy(),
     });
     if (!gate.allowed) {
       return { status: 'BLOCKED', providerKey: 'compliance_gate', detail: gate.reason };

@@ -174,7 +174,12 @@ export interface HttpFirstOptions {
   onHttpOutcome?: (outcome: PageHttpOutcome) => void;
   onHttpStatus?: (status: number) => void;
   onResponseUrl?: (url: string) => void;
-  onStaticDecision?: (decision: 'denied' | typeof RENDER_REASON, canonicalUrl: string, blockSignal?: StaticPageBlockSignal) => void;
+  onStaticDecision?: (
+    decision: 'denied' | typeof RENDER_REASON,
+    canonicalUrl: string,
+    blockSignal?: StaticPageBlockSignal,
+    errorPage?: boolean,
+  ) => void;
   /** Observe-only block signal hint for directory page telemetry; never blocks or drops pages. */
   onObservedBlockSignal?: (blockSignal: StaticPageBlockSignal) => void;
   /** Evidence mode: no redirects or cached text from the normal fetch path. */
@@ -417,7 +422,7 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
   const canonicalUrl = canonicalPageUrl(context.pageUrl);
   const assessment = assessStaticPage(html, canonicalUrl);
   if (assessment.decision === 'denied') {
-    options.onStaticDecision?.('denied', canonicalUrl, assessment.blockSignal);
+    options.onStaticDecision?.('denied', canonicalUrl, assessment.blockSignal, assessment.errorPage);
     return null;
   }
   if (assessment.blockSignal) {
@@ -680,7 +685,7 @@ export async function fetchPageHttpFirst(
 type PageHttpOutcome =
   | { kind: 'error'; reason: 'timeout' | 'network' | 'upstream_5xx' | 'http_status'; status?: number }
   | { kind: 'empty'; reason: 'not_found' | 'unsupported_type' | 'no_evidence'; status?: number; renderReason?: typeof RENDER_REASON }
-  | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'egress_blocked' | 'redirect_scope';
+  | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'error_page' | 'egress_blocked' | 'redirect_scope';
       status?: number; blockSignal?: StaticPageBlockSignal; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
 
 export type AdmittedPageResult =
@@ -707,6 +712,7 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
     return (options.checkRedirectAllowed ?? admit)(next);
   };
   let decision: 'denied' | typeof RENDER_REASON | undefined;
+  let staticErrorPage = false;
   try {
     options.hooks?.signal?.throwIfAborted();
     if (!await admit(canonicalUrl)) {
@@ -718,7 +724,12 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
       onHttpStatus: value => { httpStatus = value; },
       onResponseUrl: final => { canonicalUrl = final; },
       onObservedBlockSignal: signal => { blockSignal = signal; },
-      onStaticDecision: (value, target, signal) => { decision = value; canonicalUrl = target; blockSignal = signal; } });
+      onStaticDecision: (value, target, signal, errorPage) => {
+        decision = value;
+        canonicalUrl = target;
+        blockSignal = signal;
+        staticErrorPage = Boolean(errorPage);
+      } });
     options.hooks?.signal?.throwIfAborted();
     if (page) {
       return {
@@ -730,7 +741,12 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
       };
     }
     if (outcome) return { ...outcome, canonicalUrl };
-    if (decision === 'denied') return { kind: 'denied', reason: 'waf', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}), ...(blockSignal ? { blockSignal } : {}) };
+    if (decision === 'denied') {
+      if (staticErrorPage && !blockSignal) {
+        return { kind: 'denied', reason: 'error_page', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}) };
+      }
+      return { kind: 'denied', reason: 'waf', canonicalUrl, ...(httpStatus !== undefined ? { status: httpStatus } : {}), ...(blockSignal ? { blockSignal } : {}) };
+    }
     if (decision === RENDER_REASON && options.sitemapRoots?.length && !options.exactUrl && !options.hooks?.dispatchDiscoveryV3Wire) {
       const deadline = AbortSignal.timeout(8_000);
       const hooks = { ...options.hooks, signal: options.hooks?.signal ? AbortSignal.any([options.hooks.signal, deadline]) : deadline };

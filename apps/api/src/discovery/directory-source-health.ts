@@ -1,6 +1,25 @@
 import { classifyContactEmail } from './contact-classifier';
 import type { DirectoryPageReceipt } from './directory-page-receipts';
 
+export {
+  aggregateDirectoryReceiptHealth,
+  classifyFetchHealthOutcome,
+  classifyHttpGetHealthOutcome,
+  classifyRenderedHtmlHealthOutcome,
+  formatSourceDomainHealthLog,
+  isBreakerDomainBlockSignal,
+  logSourceDomainHealth,
+  outcomeFromBlockSignal,
+  resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+  type BreakerDomainBlockReason,
+  type HardDomainBlockReason,
+  type SourceDomainAttemptOutcome,
+  type SourceDomainBlockCounts,
+  type SourceDomainBlockSignal,
+  type SourceDomainHealthLedgerEntry,
+} from './source-domain-health';
+
 export type DirectoryBlockSignal =
   | 'none'
   | 'http_401'
@@ -20,6 +39,8 @@ export type DirectoryPageHealth = {
   readonly httpStatus: number | null;
   readonly robotsDecision: 'allowed' | 'denied' | 'deferred' | 'not_checked';
   readonly blockSignal: DirectoryBlockSignal;
+  /** True when the page was skipped locally by the same-query domain breaker (no physical request sent). */
+  readonly skippedByDomainBreaker?: true;
   readonly cardCount: number;
   readonly namedContactCount: number;
   readonly personalEmailCount: number;
@@ -63,6 +84,14 @@ function round4(value: number): number {
 export function resolveDirectoryBlockSignal(
   receipt: Pick<DirectoryPageReceipt, 'fetch' | 'robots'>,
 ): DirectoryBlockSignal {
+  if (
+    receipt.fetch.reason === 'domain_blocked' ||
+    receipt.fetch.reason === 'not_dispatched' ||
+    receipt.fetch.reason === 'policy' ||
+    receipt.fetch.reason === 'error_page'
+  ) {
+    return 'none';
+  }
   const httpStatus = receipt.fetch.httpStatus;
   if (httpStatus === 401) return 'http_401';
   if (httpStatus === 403) return 'http_403';
@@ -87,8 +116,11 @@ export function buildDirectoryPageHealth(input: {
   readonly cards?: readonly DirectoryHealthCardSample[];
 }): DirectoryPageHealth {
   const { receipt, cards } = input;
-  const httpStatus =
-    typeof receipt.fetch.httpStatus === 'number' && Number.isSafeInteger(receipt.fetch.httpStatus)
+  const skippedByDomainBreaker = receipt.fetch.reason === 'domain_blocked';
+  const nonDispatched = skippedByDomainBreaker || receipt.fetch.reason === 'not_dispatched';
+  const httpStatus = nonDispatched
+    ? null
+    : typeof receipt.fetch.httpStatus === 'number' && Number.isSafeInteger(receipt.fetch.httpStatus)
       ? receipt.fetch.httpStatus
       : receipt.robots.decision !== 'not_checked' &&
           typeof receipt.robots.httpStatus === 'number' &&
@@ -140,6 +172,7 @@ export function buildDirectoryPageHealth(input: {
     httpStatus,
     robotsDecision,
     blockSignal,
+    ...(skippedByDomainBreaker ? { skippedByDomainBreaker: true as const } : {}),
     cardCount,
     namedContactCount,
     personalEmailCount,
@@ -169,7 +202,11 @@ export interface DirectorySourceHealthSummary {
 
 /** Roll up per-origin health signals from `directory_page_attempt` receipts for ops review / SUSPENDED decisions. */
 export function summarizeDirectorySourceHealth(
-  attempts: ReadonlyArray<{ readonly url: string | null; readonly health?: DirectoryPageHealth }>,
+  attempts: ReadonlyArray<{
+    readonly url: string | null;
+    readonly fetch?: Pick<DirectoryPageReceipt['fetch'], 'reason'>;
+    readonly health?: DirectoryPageHealth;
+  }>,
 ): DirectorySourceHealthSummary[] {
   const byOrigin = new Map<
     string,
@@ -188,6 +225,15 @@ export function summarizeDirectorySourceHealth(
 
   for (const row of attempts) {
     if (!row.url || !row.health) continue;
+    // Skip synthetic rows where no physical HTTP request was dispatched (e.g. post-breaker skip).
+    if (
+      row.health.skippedByDomainBreaker === true ||
+      row.fetch?.reason === 'domain_blocked' ||
+      row.fetch?.reason === 'not_dispatched' ||
+      row.fetch?.reason === 'policy'
+    ) {
+      continue;
+    }
     const origin = URL.parse(row.url)?.origin;
     if (!origin) continue;
     const acc = byOrigin.get(origin) ?? {

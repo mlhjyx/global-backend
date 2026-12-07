@@ -80,6 +80,8 @@ export interface ToolContext {
   readonly rateLimitPriority?: import('../execution-limits/rate-limiter').RateLimitPriority;
   /** Directory-only, process-local diagnostics and per-hop policy. Never accepted as Tool input. */
   directoryPage?: import('../discovery/directory-page-receipts').DirectoryPageObserver;
+  /** Process-local observe-only callback for crawl4ai.fetch HTTP/block health telemetry. Never accepted as Tool input. */
+  onPageFetchHealth?: (fetch: import('../discovery/directory-page-receipts').DirectoryPageFetch) => void;
   beforeDirectoryRobotsWire?: () => Promise<void>;
   directoryRobotsCooldown?: import('../adapters/directory-robots-policy').DirectoryRobotsCooldown;
   reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;

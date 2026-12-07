@@ -1,7 +1,7 @@
 import { parseHTML } from 'linkedom';
 import { extractJsonLdFacts, extractTitle, extractVisibleBodyText } from '../discovery/streaming/raw-html-parser';
 import { hasSpaShellMarkerLinear } from '../shared-facts/cookie-consent-hygiene';
-import { isHardWafOrErrorText } from '../shared-facts/website-summary-hygiene';
+import { isHardErrorPageText, isHardWafChallengeText } from '../shared-facts/website-summary-hygiene';
 
 export function evidenceRenderEnabled(): boolean {
   return process.env.EVIDENCE_RENDER_POLICY !== 'static_only';
@@ -40,7 +40,7 @@ export function detectPageBlockSignal(
     (visible.length < 3000 && LOGIN_WALL_HEAD_RE.test(visible.slice(0, 500))) ||
     (visible.length < 1200 && (LOGIN_WALL_THIN_RE.test(cleanTitle) || LOGIN_WALL_THIN_RE.test(visible.slice(0, 300))));
   if (isLoginWall) return 'login_wall';
-  if (isHardWafOrErrorText(cleanTitle) || isHardWafOrErrorText(lead)) return 'waf';
+  if (isHardWafChallengeText(cleanTitle) || isHardWafChallengeText(lead)) return 'waf';
   return undefined;
 }
 
@@ -89,12 +89,25 @@ function hasEmptyAppMount(html: string): boolean {
 export function assessStaticPage(html: string, url: string) {
   const title = extractTitle(html);
   const visible = extractVisibleBodyText(html);
-  const blocked =
-    isHardWafOrErrorText(title) ||
-    isHardWafOrErrorText(visible.slice(0, 1500)) ||
-    /(?:login required|sign in to continue|captcha required)/iu.test(visible.slice(0, 500));
+  const explicitBlockMatch = /(?:(captcha required)|(login required|sign in to continue))/iu.exec(visible.slice(0, 500));
+  const hardWafChallenge =
+    isHardWafChallengeText(title) ||
+    isHardWafChallengeText(visible.slice(0, 1500)) ||
+    Boolean(explicitBlockMatch);
+  const hardErrorPage =
+    !hardWafChallenge &&
+    (isHardErrorPageText(title) || isHardErrorPageText(visible.slice(0, 1500)));
+  const blocked = hardWafChallenge || hardErrorPage;
   // Observe-only telemetry hint for directory page receipts/health; never alters `decision`.
-  const blockSignal = detectPageBlockSignal(title, visible, html) ?? (blocked ? 'waf' : undefined);
+  const blockSignal =
+    detectPageBlockSignal(title, visible, html) ??
+    (explicitBlockMatch?.[1]
+      ? 'captcha'
+      : explicitBlockMatch?.[2]
+        ? 'login_wall'
+        : hardWafChallenge
+          ? 'waf'
+          : undefined);
   const facts = extractJsonLdFacts(html);
   const substantive = [...facts.products, ...facts.descriptions.filter(text => text.trim().length >= 80)];
   const structured = [...facts.organizationNames, ...substantive]
@@ -104,5 +117,12 @@ export function assessStaticPage(html: string, url: string) {
     : !substantive.length && visible.length < 200 && highValuePage(url) &&
       (hasSpaShellMarkerLinear(html) || (visible.length < 50 && hasEmptyAppMount(html)))
       ? RENDER_REASON : 'static';
-  return { decision, ...(blockSignal ? { blockSignal } : {}), structured, visible, substantive: substantive.length > 0 };
+  return {
+    decision,
+    ...(blockSignal ? { blockSignal } : {}),
+    ...(hardErrorPage ? { errorPage: true as const } : {}),
+    structured,
+    visible,
+    substantive: substantive.length > 0,
+  };
 }
