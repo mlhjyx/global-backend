@@ -237,6 +237,19 @@ export function buildSocialDorks(company: { name: string; domain?: string; count
 
 const HEADLINE_SEGMENT = /\s*[|·]\s*|\s+[–—-]\s+/;
 
+/**
+ * S3 审查裁定：社媒片段/个人页正文是否明确出现现任在职信号（Present / Current / 现任 / heute / seit YYYY 等）。
+ * 仅在明确出现时才把社媒联系人标为 `affiliation_status='CURRENT'`，否则留空避免把前员工误标为在职。
+ */
+const EXPLICIT_CURRENT_AFFILIATION_RE =
+  /(?:(?:\d{4}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z.]*\s*[-–—]\s*(?:present|heute|aktuell|aujourd['’]hui|oggi|actualidad|heden|至今|现在))|\b(?:currently\s+(?:at|with|serving|working|leading|head|director|manager|vp|chief|employed)|current\s+(?:role|position|title|company|employer)|seit\s+\d{4}|depuis\s+\d{4}|dal\s+\d{4}|desde\s+\d{4})\b|(?:^|[\s|·•–—(])(?:present|current|aktuell|heute)(?:$|[\s|·•–—),:])|(?:现任|在职)/iu;
+
+export function hasExplicitCurrentAffiliationCue(
+  texts: readonly (string | undefined)[],
+): boolean {
+  return texts.some((text) => typeof text === 'string' && EXPLICIT_CURRENT_AFFILIATION_RE.test(text));
+}
+
 /** 解析社媒标题：「姓名 – 职务 – 公司 | 平台」；返回姓名与职务片段。 */
 export function parseSocialHeadline(title: string): { fullName: string; title?: string } | null {
   const segments = title
@@ -303,6 +316,11 @@ export function parseSocialResults(
       profileUrl,
       options,
     );
+    const hasCurrentCue = hasExplicitCurrentAffiliationCue([
+      cleanedTitle,
+      cleanedSnippet,
+      ...(cleanedHighlights ?? []),
+    ]);
     found.set(key, {
       observationRef: url.origin + url.pathname,
       externalId: key,
@@ -318,6 +336,11 @@ export function parseSocialResults(
       personalData: true,
       sourcePage: profileUrl,
       observedAt,
+      acquisitionMethod: 'social_xray',
+      ...(attribution.parsedTitle ? { titleSourceMethod: 'social_xray' as const } : {}),
+      identityConfidence: 72,
+      ...(hasCurrentCue ? { affiliationStatus: 'CURRENT' as const } : {}),
+      roleStatus: attribution.parsedTitle ? 'CONTEXT_INFERRED' : 'UNKNOWN_NEEDS_ENRICH',
       license: 'public-index',
     });
   }
@@ -870,6 +893,14 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       personalData: true,
       sourcePage: page.sourcePage,
       observedAt: new Date().toISOString(),
+      acquisitionMethod: 'social_xray',
+      ...(mergedTitle ? { titleSourceMethod: 'social_xray' as const } : {}),
+      identityConfidence: 72,
+      ...(candidate.affiliationStatus === 'CURRENT' ||
+      hasExplicitCurrentAffiliationCue([page.text])
+        ? { affiliationStatus: 'CURRENT' as const }
+        : {}),
+      roleStatus: mergedTitle ? 'CONTEXT_INFERRED' : 'UNKNOWN_NEEDS_ENRICH',
       license: page.kind === 'archive' ? 'public-archive' : 'public-page',
     };
   }

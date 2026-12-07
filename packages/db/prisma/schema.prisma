@@ -2405,26 +2405,43 @@ model CompanyChannelSighting {
 
 /// Canonical 联系人（PRD 8.9 个人分层：按需、最小化、可验证）。
 model CanonicalContact {
-  id          String   @id @default(uuid()) @db.Uuid
-  workspaceId String   @map("workspace_id") @db.Uuid
-  companyId   String   @map("company_id") @db.Uuid
-  fullName    String   @map("full_name")
-  title       String?
-  seniority   String? // c_level | vp | director | manager | staff
-  department  String?
-  dedupeKey   String   @map("dedupe_key")
-  createdAt   DateTime @default(now()) @map("created_at")
+  id                 String    @id @default(uuid()) @db.Uuid
+  workspaceId        String    @map("workspace_id") @db.Uuid
+  companyId          String    @map("company_id") @db.Uuid
+  fullName           String    @map("full_name")
+  title              String?
+  seniority          String? // c_level | vp | director | manager | staff
+  department         String?
+  dedupeKey          String    @map("dedupe_key")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  // PR-DC1：来源、观测时间、职位最后可见时间、职位来源方式、获取方式、身份置信度、任职/职位状态、买家角色与跨公司同人盲索引。
+  primarySourceUrl   String?   @map("primary_source_url")
+  firstSeenAt        DateTime? @map("first_seen_at") @db.Timestamptz(3)
+  lastSeenAt         DateTime? @map("last_seen_at") @db.Timestamptz(3)
+  titleLastSeenAt    DateTime? @map("title_last_seen_at") @db.Timestamptz(3)
+  titleSourceMethod  String?   @map("title_source_method") @db.VarChar(32)
+  sourcePublishedAt  DateTime? @map("source_published_at") @db.Timestamptz(3)
+  acquisitionMethod  String?   @map("acquisition_method") @db.VarChar(32)
+  identityConfidence Int?      @map("identity_confidence") @db.SmallInt
+  affiliationStatus  String?   @map("affiliation_status") @db.VarChar(24)
+  roleStatus         String?   @map("role_status") @db.VarChar(24)
+  buyingRole         String?   @map("buying_role") @db.VarChar(32)
+  /// 租户级确定性盲索引（bi:v2:<activeKeyId>:<hmac>）；换钥后跨公司匹配须用 blindContactKeyCandidates 或随换钥重算（DC2/DC6）。
+  personClusterKey   String?   @map("person_cluster_key")
 
-  company            CanonicalCompany           @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  contactPoints      ContactPoint[]
-  enrichmentAttempts ContactEnrichmentAttempt[]
+  company               CanonicalCompany              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contactPoints         ContactPoint[]
+  enrichmentAttempts    ContactEnrichmentAttempt[]
   pointOwnershipReviews ContactPointOwnershipReview[]
-  registryObservations ContactRegistryObservation[]
+  registryObservations  ContactRegistryObservation[]
 
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_contact_workspace_id_id_key")
   @@index([workspaceId])
   @@index([companyId])
+  @@index([workspaceId, personClusterKey], map: "canonical_contact_workspace_person_cluster_key_idx")
+  @@index([workspaceId, lastSeenAt], map: "canonical_contact_workspace_last_seen_at_idx")
+  @@index([workspaceId, titleLastSeenAt], map: "canonical_contact_workspace_title_last_seen_at_idx")
   @@map("canonical_contact")
 }
 

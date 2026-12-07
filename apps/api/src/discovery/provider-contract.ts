@@ -173,8 +173,20 @@ export interface ProviderContactRecord {
   personalData?: boolean;
   /** 抽取来源页（留痕/可审计）。 */
   sourcePage?: string;
-  /** 观测时间（ISO-8601 字符串，落入既有 field_evidence.fetched_at 与 person.profile 证据，不新建表列）。 */
+  /** 观测时间（ISO-8601 字符串，写入 canonical_contact.first_seen_at/last_seen_at 与 field_evidence.fetched_at）。 */
   observedAt?: string;
+  /** 来源本身发布/修改/届次时间（ISO-8601 或 YYYY[-MM[-DD]]，可空）。 */
+  sourcePublishedAt?: string;
+  /** PR-DC1：适配器明确已知的获取方式（缺省由持久化层按 adapterKey 推导，不确定则留空）。 */
+  acquisitionMethod?: import('./contact-provenance').ContactAcquisitionMethod;
+  /** PR-DC1：适配器明确已知的职位来源方式（随职位升级同步更新，用于职位权威度比较）。 */
+  titleSourceMethod?: import('./contact-provenance').ContactTitleSourceMethod;
+  /** PR-DC1：适配器明确已知的身份关联置信度 0..100（缺省由持久化层推导，不确定则留空）。 */
+  identityConfidence?: number;
+  /** PR-DC1：适配器明确证实的在职状态（社媒仅当文本明确写 Present/Current/现任 才标 CURRENT，否则留空）。 */
+  affiliationStatus?: import('./contact-provenance').ContactAffiliationStatus;
+  /** PR-DC1：职位明确度（CONFIRMED | CONTEXT_INFERRED | UNKNOWN_NEEDS_ENRICH）。 */
+  roleStatus?: import('./contact-provenance').ContactRoleStatus;
   /**
    * 源侧稳定标识（待办 3：注册处 officer id / 专利 inventor id…）→ resolvePersonIdentity **Tier 0** 精确并；
    * 持久化时逐个写 `external_id` contactPoint（value=`${scheme}:${value}`）。缺省 → Tier 0 跳过。
