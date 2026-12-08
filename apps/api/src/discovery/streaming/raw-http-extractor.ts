@@ -36,6 +36,10 @@ import {
 } from '../impressum/statutory-director-extract';
 import { inspectPassiveDns, type PassiveDnsSummary } from '../providers/passive-dns';
 import {
+  isCorporatePhoneSourceContext,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
+import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
   extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText, extractCompanyGroupNarrative,
@@ -76,6 +80,7 @@ export interface StreamingExtractionChannels {
   readonly roleEmails: readonly string[];
   readonly otherEmails: readonly string[];
   readonly phones: readonly string[];
+  readonly phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly faxes?: readonly string[];
   readonly socialLinks: readonly string[];
   readonly hasInquiryForm: boolean;
@@ -128,6 +133,7 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly companyId: string;
   readonly runId: string;
   readonly domain: string;
+  readonly country?: string | null;
   readonly homepageUrl?: string;
   readonly preferredFetchStrategy?: string | null;
   readonly signal?: AbortSignal;
@@ -628,6 +634,20 @@ function mergeUnique(a: readonly string[], b: readonly string[], cap = 20): stri
   return out;
 }
 
+function mergePhoneContexts(
+  base: Record<string, CompanyChannelPhoneSourceContext>,
+  incoming?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>,
+): Record<string, CompanyChannelPhoneSourceContext> {
+  if (!incoming) return base;
+  for (const [phone, nextCtx] of Object.entries(incoming)) {
+    const prev = base[phone];
+    if (!prev || (!isCorporatePhoneSourceContext(prev) && isCorporatePhoneSourceContext(nextCtx))) {
+      base[phone] = nextCtx;
+    }
+  }
+  return base;
+}
+
 function mergeJsonLdFacts(left: JsonLdFacts, right: JsonLdFacts): JsonLdFacts {
   const addresses = [...(left.addresses ?? []), ...(right.addresses ?? [])];
   const dedupAddresses: NonNullable<JsonLdFacts['addresses']>[number][] = [];
@@ -930,8 +950,13 @@ async function extractCompanyWebsiteStreamingDirect(
     });
   };
   if (identityPages[0]) keepBuyerPage(home, identityPages[0], true);
-  const homeJsonLd = extractJsonLdFacts(home.html);
-  const homeChannels = extractHtmlChannelsAndLinks(home.html, home.finalUrl, input.domain);
+  const homeJsonLd = extractJsonLdFacts(home.html, input.country);
+  const homeChannels = extractHtmlChannelsAndLinks(
+    home.html,
+    home.finalUrl,
+    input.domain,
+    input.country,
+  );
   const pagesFetched = [home.finalUrl];
 
   let combinedText = homeText;
@@ -939,6 +964,7 @@ async function extractCompanyWebsiteStreamingDirect(
   let roleEmails = [...homeChannels.roleEmails];
   let otherEmails = [...homeChannels.otherEmails];
   let phones = [...homeChannels.phones];
+  const phoneContexts = mergePhoneContexts({}, homeChannels.phoneContexts);
   let faxes = [...(homeChannels.faxes ?? [])];
   let socialLinks = [...homeChannels.socialLinks];
   let hasInquiryForm = homeChannels.hasInquiryForm;
@@ -1001,12 +1027,18 @@ async function extractCompanyWebsiteStreamingDirect(
       if (contactText) {
         combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
       }
-      const contactJsonLd = extractJsonLdFacts(contact.html);
-      const contactParsed = extractHtmlChannelsAndLinks(contact.html, contact.finalUrl, input.domain);
+      const contactJsonLd = extractJsonLdFacts(contact.html, input.country);
+      const contactParsed = extractHtmlChannelsAndLinks(
+        contact.html,
+        contact.finalUrl,
+        input.domain,
+        input.country,
+      );
       mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, contactJsonLd);
       roleEmails = mergeUnique(roleEmails, contactParsed.roleEmails, 15);
       otherEmails = mergeUnique(otherEmails, contactParsed.otherEmails, 15);
       phones = mergeUnique(phones, contactParsed.phones, 15);
+      mergePhoneContexts(phoneContexts, contactParsed.phoneContexts);
       faxes = mergeUnique(faxes, contactParsed.faxes ?? [], 5);
       socialLinks = mergeUnique(socialLinks, contactParsed.socialLinks, 15);
       if (contactParsed.hasInquiryForm && !hasInquiryForm) {
@@ -1034,7 +1066,10 @@ async function extractCompanyWebsiteStreamingDirect(
       impressumCandidates.unshift({ url: statutory.finalUrl, html: statutory.html });
       keepBuyerPage(statutory, legalText);
       collectEvidence(statutory);
-      mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, extractJsonLdFacts(statutory.html));
+      mergedJsonLd = mergeJsonLdFacts(
+        mergedJsonLd,
+        extractJsonLdFacts(statutory.html, input.country),
+      );
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -1043,10 +1078,12 @@ async function extractCompanyWebsiteStreamingDirect(
         statutory.html,
         statutory.finalUrl,
         input.domain,
+        input.country,
       );
       roleEmails = mergeUnique(roleEmails, statutoryParsed.roleEmails, 15);
       otherEmails = mergeUnique(otherEmails, statutoryParsed.otherEmails, 15);
       phones = mergeUnique(phones, statutoryParsed.phones, 15);
+      mergePhoneContexts(phoneContexts, statutoryParsed.phoneContexts);
       faxes = mergeUnique(faxes, statutoryParsed.faxes ?? [], 5);
       socialLinks = mergeUnique(socialLinks, statutoryParsed.socialLinks, 15);
     }
@@ -1120,6 +1157,7 @@ async function extractCompanyWebsiteStreamingDirect(
       roleEmails,
       otherEmails,
       phones,
+      ...(Object.keys(phoneContexts).length > 0 ? { phoneContexts } : {}),
       ...(faxes.length > 0 ? { faxes } : {}),
       socialLinks,
       hasInquiryForm,

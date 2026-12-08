@@ -34,6 +34,10 @@ import {
   upsertCompanyContactChannels,
   type CompanyChannelInput,
 } from '../company-contact-channel';
+import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+} from '../company-channel-phone-guard';
 import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
 import * as companyNormalization from '../company-normalization';
 import {
@@ -1299,13 +1303,26 @@ export async function refreshLinkedDirectorySources(args: {
             ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
           });
         }
+        const phoneCountryHint = resolveCompanyPhoneCountryHint({
+          country: nextCountry ?? current.country,
+          fallbackCountry: normalizeCountryValue(rawRecord.country),
+          domain: targetIdentity.companyDomain,
+          url: safeSourceUrl ?? url,
+        });
         for (const phone of parsedCompany.phones) {
           const clean = phone.replace(/\s+/gu, ' ').trim();
           if (!PHONE_SHAPE_RE.test(clean) || clean.replace(/\D/gu, '').length < 7) continue;
+          const phoneVerdict = evaluateCompanyChannelPhone(clean, {
+            countryHint: phoneCountryHint,
+            sourceContext: 'directory',
+            sourcePath: 'recrawl_directory_refresh',
+          });
+          if (!phoneVerdict.allowed) continue;
           channels.push({
             channel: 'phone',
             value: clean,
             sourceType: 'directory',
+            phoneSourceContext: 'directory',
             ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
           });
         }
@@ -1317,6 +1334,9 @@ export async function refreshLinkedDirectorySources(args: {
               workspaceId: args.workspaceId,
               companyId: current.id,
               channels: channels.slice(0, 32),
+              countryHint: phoneCountryHint,
+              defaultPhoneSourceContext: 'directory',
+              sourcePath: 'recrawl_directory_refresh',
               seenAt: now,
             });
             await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_channels`);

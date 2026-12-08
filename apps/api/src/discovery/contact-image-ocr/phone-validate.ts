@@ -1,4 +1,11 @@
-import { parsePhoneNumberFromString, type CountryCode, type NumberType } from 'libphonenumber-js/max';
+import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
+import {
+  evaluateCompanyChannelPhone,
+  hasPersonalOrMobilePhoneLabel,
+  hasPersonRoleTitle,
+  stripBrazilianPostalCodes,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 
 /**
@@ -24,19 +31,12 @@ const INLINE_FAX_SPLIT_RE =
 const NON_PHONE_ACCOUNT_OR_TAX_RE =
   /\b(?:kto\.?(?:\s*-?\s*nr\.?)?|konto(?:nummer|\s*-?\s*nr\.?)?|blz|bankleitzahl|iban|bic|swift|ust\.?(?:\s*-?\s*id(?:\s*-?\s*nr\.?)?)?|uid(?:\s*-?\s*nr\.?)?|hrb|hra|steuer(?:nummer|\s*-?\s*nr\.?)?|st\.?\s*-?\s*nr\.?|reg\.?\s*-?\s*nr\.?|registernummer|vat(?:\s*(?:id|no\.?|number))?|sort\s*code|account\s*(?:no\.?|number)|acct\.?\s*(?:no\.?)?|routing\s*(?:no\.?|number))\b/iu;
 
-/** 行首/行内显式电话标签（含 `Tel.` / `Telefon` / `Phone` / `Fon` / `T:` / `T.` / `Mobil`）。 */
+/** 行首/行内显式公司电话标签（含 `Tel.` / `Telefon` / `Phone` / `Fon` / `T:`；不含手机标签）。 */
 const PHONE_LABEL_PREFIX_RE =
-  /(?:^|[\s|·•/;,()\-–—])(?:tel(?:efon|ephone|efono|éphone|éfone)?\.?|phone|fon\.?|mobil(?:e)?\.?|hotline|call|t(?:\.?\s*:|\.\s+|\s+(?=[+0(])))\s*[:.\-–—]?\s*/iu;
+  /(?:^|[\s|·•/;,()\-–—])(?:t[eé]l(?:[eé](?:fon|fone|phone|fono))?\.?|phone|fon\.?|hotline|call|t(?:\.?\s*:|\.\s+|\s+(?=[+0(])))\s*[:.\-–—]?\s*/iu;
 
 const PHONE_SPAN_RE =
   /(?:\+|00)?[0-9OlI(][0-9OlI\s()\-./]{5,24}[0-9OlI]/gu;
-
-const DISALLOWED_PHONE_TYPES: ReadonlySet<NumberType> = new Set([
-  'PREMIUM_RATE',
-  'PAGER',
-  'VOICEMAIL',
-  'SHARED_COST',
-]);
 
 export interface ValidatedOcrPhone {
   readonly e164: string;
@@ -99,6 +99,7 @@ function looksLikeDateOrNonPhone(raw: string): boolean {
 export function validateOcrPhoneCandidate(
   rawCandidate: string,
   companyCountry?: CountryCode,
+  sourceContext: CompanyChannelPhoneSourceContext = 'unknown',
 ): ValidatedOcrPhone | null {
   if (!rawCandidate || looksLikeDateOrNonPhone(rawCandidate)) return null;
   const repaired = conservativeRepairPhoneSpan(rawCandidate);
@@ -122,12 +123,16 @@ export function validateOcrPhoneCandidate(
     return null;
   }
 
-  const phoneType = parsed.getType() ?? null;
-  if (phoneType && DISALLOWED_PHONE_TYPES.has(phoneType)) {
+  const verdict = evaluateCompanyChannelPhone(parsed.number, {
+    countryHint: companyCountry ?? parsed.country,
+    sourceContext,
+    sourcePath: 'contact_image_ocr',
+  });
+  if (!verdict.allowed) {
     return null;
   }
 
-  const e164 = parsed.number;
+  const e164 = verdict.e164 ?? parsed.number;
   const e164Digits = e164.replace(/\D/gu, '');
   if (e164Digits.length < 8 || e164Digits.length > 15) return null;
   if (parsed.nationalNumber.length < 6) return null;
@@ -135,7 +140,7 @@ export function validateOcrPhoneCandidate(
   return {
     e164,
     country: parsed.country,
-    phoneType,
+    phoneType: verdict.phoneType,
     rawMatch: rawCandidate.trim(),
   };
 }
@@ -149,6 +154,7 @@ export function extractAndValidateOcrPhones(
     country?: string | null;
     companyName?: string;
     companyDomain?: string;
+    sourceContext?: CompanyChannelPhoneSourceContext;
     maxPhones?: number;
   } = {},
 ): ValidatedOcrPhone[] {
@@ -181,7 +187,9 @@ export function extractAndValidateOcrPhones(
     if (faxMatch) {
       segment = segment.slice(0, faxMatch.index).trim();
     }
+    segment = stripBrazilianPostalCodes(segment);
     if (!segment) continue;
+    if (hasPersonalOrMobilePhoneLabel(segment) || hasPersonRoleTitle(segment)) continue;
 
     const labelMatch = PHONE_LABEL_PREFIX_RE.exec(segment);
     // 若本行含明确电话标签（`Tel` / `Phone` / `Fon` / `T:`），从标签之后开始抽取且只收紧跟标签的 1 条号码，
@@ -193,7 +201,11 @@ export function extractAndValidateOcrPhones(
     PHONE_SPAN_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = PHONE_SPAN_RE.exec(scanText)) !== null) {
-      const validated = validateOcrPhoneCandidate(match[0]!, countryCode);
+      const validated = validateOcrPhoneCandidate(
+        match[0]!,
+        countryCode,
+        opts.sourceContext ?? 'unknown',
+      );
       if (!validated) continue;
       if (seen.has(validated.e164)) continue;
       seen.add(validated.e164);

@@ -9,6 +9,10 @@
  * 仅依赖各站点通用模板结构，不依赖某一页的偶然内容；纯函数无网络 I/O。
  */
 import { createHash } from 'node:crypto';
+import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+} from './company-channel-phone-guard';
 import { parseHTML } from 'linkedom';
 import {
   b2bDirectorySiteForUrl,
@@ -1746,7 +1750,21 @@ export function b2bCompanyToDirectoryCard(
   const websiteUrl = websiteDomain && company.website ? publicEvidenceSourceUrl(company.website) ?? `https://${websiteDomain}` : undefined;
 
   const channels: DirectoryCardChannel[] = [];
-  for (const phone of company.phones) channels.push({ channel: 'phone', value: phone });
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: company.country,
+    domain: websiteDomain,
+    url: pageUrl,
+  });
+  for (const phone of company.phones) {
+    const verdict = evaluateCompanyChannelPhone(phone, {
+      countryHint: phoneCountryHint,
+      sourceContext: 'directory',
+      sourcePath: 'b2b_directory_card',
+    });
+    if (verdict.allowed || verdict.reason === 'missing_country_hint') {
+      channels.push({ channel: 'phone', value: phone });
+    }
+  }
   for (const email of company.roleEmails) channels.push({ channel: 'email', value: email });
 
   const category = mapRolesToCardCategory(company.tradeRoles);

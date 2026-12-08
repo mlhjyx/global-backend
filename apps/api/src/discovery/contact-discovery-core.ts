@@ -72,6 +72,7 @@ import {
 import { applyCompanyAttributesPatchInTx } from './streaming/registry-binding';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
+import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
 import { annotateContactsWithSuppression } from './company-channels';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
 import { companyMayUseExternalProcessing } from './company-suppression-gate';
@@ -305,6 +306,11 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         workspaceId: input.workspaceId,
         companyId: input.company.id,
         channels,
+        countryHint: resolveCompanyPhoneCountryHint({
+          country: input.company.country,
+          domain: input.company.domain,
+        }),
+        sourcePath: `contact_discovery:${input.adapterKey}`,
       });
       const ocrChannels = channels.filter((channel) => channel.ocrEvidence !== undefined);
       const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findFirst?: unknown } }).fieldEvidence;

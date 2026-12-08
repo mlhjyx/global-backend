@@ -11,6 +11,7 @@ import {
   type ContactEmailType,
 } from './contact-classifier';
 import type { CompanyChannelInput } from './company-contact-channel';
+import { evaluateCompanyChannelPhone } from './company-channel-phone-guard';
 import { persistDiscoveredContacts } from './contact-persist';
 import type { LawfulBasis, ProviderContactRecord } from './provider-contract';
 import { canonicalizeSuppressionValue } from './suppression-value';
@@ -278,12 +279,21 @@ export function buildSamContactBundle(
           verificationMethod: 'provider_reported',
         });
       }
-      if (phone && !seenChannels.has(`phone:${phone}`)) {
+      if (
+        phone &&
+        !seenChannels.has(`phone:${phone}`) &&
+        evaluateCompanyChannelPhone(phone, {
+          countryHint: 'US',
+          sourceContext: 'tender',
+          sourcePath: 'tender_sam_gov',
+        }).allowed
+      ) {
         seenChannels.add(`phone:${phone}`);
         outChannels.push({
           channel: 'phone',
           value: phone,
           sourceType: 'tender',
+          phoneSourceContext: 'tender',
           sourceUrl: sourcePage,
           verificationMethod: 'provider_reported',
         });

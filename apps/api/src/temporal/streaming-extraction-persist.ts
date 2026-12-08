@@ -8,6 +8,7 @@ import {
   persistCompanyContactPoints,
 } from '../discovery/company-contact-points';
 import { upsertCompanyContactChannels } from '../discovery/company-contact-channel';
+import { resolveCompanyPhoneCountryHint } from '../discovery/company-channel-phone-guard';
 import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
 import { loadCompanyForSuppressionSafeWrite } from '../discovery/company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
@@ -158,7 +159,7 @@ export async function persistStreamingExtractionFacts(
       usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
       usedWwwRetry: extraction.usedWwwRetry,
       roleEmailCount: extraction.channels.roleEmails.length,
-      phoneCount: extraction.channels.phones.length,
+      phoneCount: promoted.companyChannels.filter((c) => c.channel === 'phone').length,
       hasInquiryForm: extraction.channels.hasInquiryForm,
       contactFormUrl: extraction.channels.contactFormUrl,
       contactPageUrl: extraction.channels.contactPageUrl,
@@ -227,11 +228,19 @@ export async function persistStreamingExtractionFacts(
       if (hasSavepoint) {
         await tx.$executeRaw(Prisma.sql`SAVEPOINT streaming_company_channels`);
       }
+      const phoneCountryHint = resolveCompanyPhoneCountryHint({
+        country: promoted.country ?? company.country,
+        fallbackCountry: extraction.jsonLd.addresses?.[0]?.country,
+        domain: company.domain,
+        url: extraction.homepageUrl,
+      });
       try {
         await upsertCompanyContactChannels(tx, {
           workspaceId,
           companyId,
           channels: allowedChannels,
+          countryHint: phoneCountryHint,
+          sourcePath: 'streaming_extraction_persist',
           seenAt: checkedAt,
         });
         if (hasSavepoint) {

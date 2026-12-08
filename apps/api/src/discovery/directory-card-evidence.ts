@@ -27,6 +27,10 @@ import {
   type DirectoryCardChannel, type DirectoryCardContact,
 } from './directory-card-contacts';
 import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+} from './company-channel-phone-guard';
+import {
   b2bDirectoryCompaniesToListingEvidence,
   parseB2bDirectoryDocument,
   type B2bDirectoryCompany,
@@ -2948,7 +2952,24 @@ export function inspectDirectoryListing(
           });
         }
         if (extractedContacts.contacts.length) target.card.contacts = extractedContacts.contacts;
-        if (extractedContacts.channels.length) target.card.channels = extractedContacts.channels;
+        if (extractedContacts.channels.length) {
+          const cardCountryHint = resolveCompanyPhoneCountryHint({
+            country: target.card.country ?? extractedAddressResult.address?.country,
+            fallbackCountry: catalogSingleCountry,
+            domain: target.card.websiteUrl,
+            url: pageUrl,
+          });
+          const filteredChannels = extractedContacts.channels.filter((ch) => {
+            if (ch.channel !== 'phone') return true;
+            const verdict = evaluateCompanyChannelPhone(ch.value, {
+              countryHint: cardCountryHint,
+              sourceContext: 'directory',
+              sourcePath: 'directory_card_evidence',
+            });
+            return verdict.allowed || verdict.reason === 'missing_country_hint';
+          });
+          if (filteredChannels.length) target.card.channels = filteredChannels;
+        }
         if (extractedContacts.rejection) target.card.detailRejection = extractedContacts.rejection;
       } catch (error) {
         if (error instanceof DetailBudgetExceeded) {

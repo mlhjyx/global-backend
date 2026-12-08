@@ -3,6 +3,14 @@ import { isStrictRoleEmail, normalizeCompanyDomain, type GreenCompanyFact } from
 import { websiteItemProofKey, type WEBSITE_LIST_FIELDS, type EntityGraphFact } from '../shared-facts/entity-graph-types';
 import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
+import {
+  canonicalizeCompanyChannelPhoneE164,
+  evaluateCompanyChannelPhone,
+  normalizeCompanyChannelPhoneSourceContext,
+  resolveCompanyPhoneCountryHint,
+  type CompanyChannelPhoneRejectionCounts,
+  type CompanyChannelPhoneSourceContext,
+} from '../discovery/company-channel-phone-guard';
 import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { deliveryLabels, streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
@@ -89,7 +97,7 @@ export async function projectDeliveryProfile(
 
 export async function projectSharedWebsiteFact(
   tx: Prisma.TransactionClient, workspaceId: string,
-  company: { id: string; domain: string | null; attributes: Record<string, unknown> },
+  company: { id: string; domain: string | null; country?: string | null; attributes: Record<string, unknown> },
   { green, entity }: SharedWebsiteFact,
 ) {
   const url = streamingWebsiteUrl(green.homepageUrl, company.domain);
@@ -122,8 +130,150 @@ export async function projectSharedWebsiteFact(
   });
   const emails = websiteItems('roleEmails', green.roleEmails).filter((email) =>
     isStrictRoleEmail(email, green.domain) && !emailDomainMatchesSuppression(suppressions, email));
-  const phones = websiteItems('switchboardPhones', green.switchboardPhones).filter((phone) => /^\+?[0-9()/ -]{5,32}$/u.test(phone));
+  const countryHint = resolveCompanyPhoneCountryHint({
+    country: company.country,
+    fallbackCountry: green.country,
+    domain: company.domain ?? green.domain,
+    url,
+  });
+  const resolveStoredPhoneContext = (phone: string): CompanyChannelPhoneSourceContext => {
+    // 审查项 1：按号码逐个读取共享事实里记录的真实来源上下文；旧事实未存上下文时回退 `'unknown'`（美洲 FIXED_LINE_OR_MOBILE 照旧拦）。
+    const provCtx = entity?.fieldProvenance[websiteItemProofKey('switchboardPhones', phone)]?.phoneSourceContext;
+    if (provCtx) return normalizeCompanyChannelPhoneSourceContext(provCtx, 'unknown');
+    const directGreenCtx = green.switchboardPhoneContexts?.[phone];
+    if (directGreenCtx) return normalizeCompanyChannelPhoneSourceContext(directGreenCtx, 'unknown');
+    if (green.switchboardPhoneContexts) {
+      const targetDigits = phone.replace(/\D/gu, '');
+      for (const [k, v] of Object.entries(green.switchboardPhoneContexts)) {
+        if (k.replace(/\D/gu, '') === targetDigits) {
+          return normalizeCompanyChannelPhoneSourceContext(v, 'unknown');
+        }
+      }
+    }
+    return 'unknown';
+  };
+
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
+  const allowedPhones: Array<{
+    readonly value: string;
+    readonly e164: string | null;
+    readonly country: string | null;
+  }> = [];
+  for (const phone of websiteItems('switchboardPhones', green.switchboardPhones)) {
+    if (!/^\+?[0-9()/ -]{5,32}$/u.test(phone)) continue;
+    const verdict = evaluateCompanyChannelPhone(phone, {
+      countryHint,
+      sourceContext: resolveStoredPhoneContext(phone),
+      rejectedCounts: rejectedPhoneReasons,
+      sourcePath: 'streaming_delivery_facts',
+    });
+    if (!verdict.allowed) continue;
+    allowedPhones.push({
+      value: phone,
+      e164: verdict.e164 ?? canonicalizeCompanyChannelPhoneE164(phone, countryHint),
+      country: verdict.country,
+    });
+  }
+  // M2 + 审查项 6：同公司写电话前按同一 E.164 口径比对存量电话；命中已有旧格式同号时不再新建重复行、不改旧号码写法，并推进已有行的 last_seen_at。
+  const existingValuesByE164 = new Map<string, string[]>();
+  const unresolvedExistingPhoneValues: string[] = [];
+  const channelDelegate = tx.companyContactChannel as unknown as {
+    findMany?: (args: {
+      where: { workspaceId: string; companyId: string; channel: string };
+      select: { value: true };
+    }) => Promise<Array<{ value: string }>>;
+    updateMany?: (args: {
+      where: { workspaceId: string; companyId: string; channel: string; value: { in: string[] } };
+      data: { lastSeenAt: Date };
+    }) => Promise<unknown>;
+    upsert?: (args: {
+      where: {
+        workspaceId_companyId_channel_value: {
+          workspaceId: string;
+          companyId: string;
+          channel: string;
+          value: string;
+        };
+      };
+      update: Record<string, unknown>;
+      create: Record<string, unknown>;
+    }) => Promise<unknown>;
+  };
+  if (allowedPhones.length > 0 && typeof channelDelegate.findMany === 'function') {
+    const existingRows = await channelDelegate.findMany({
+      where: { workspaceId, companyId: company.id, channel: 'phone' },
+      select: { value: true },
+    });
+    for (const row of existingRows) {
+      const existingE164 = canonicalizeCompanyChannelPhoneE164(row.value, countryHint);
+      if (existingE164) {
+        const list = existingValuesByE164.get(existingE164);
+        if (list) list.push(row.value);
+        else existingValuesByE164.set(existingE164, [row.value]);
+      } else {
+        unresolvedExistingPhoneValues.push(row.value);
+      }
+    }
+  }
+  const phones: string[] = [];
+  const seenBatchE164s = new Set<string>();
+  const matchedExistingValuesToTouch = new Set<string>();
+  for (const item of allowedPhones) {
+    if (item.e164) {
+      if (seenBatchE164s.has(item.e164)) {
+        continue;
+      }
+      const existingMatched = existingValuesByE164.get(item.e164);
+      if (existingMatched && existingMatched.length > 0) {
+        for (const rawRow of existingMatched) matchedExistingValuesToTouch.add(rawRow);
+        seenBatchE164s.add(item.e164);
+        continue;
+      }
+      if (item.country && unresolvedExistingPhoneValues.length > 0) {
+        const matchedUnresolved = unresolvedExistingPhoneValues.find(
+          (rawRow) => canonicalizeCompanyChannelPhoneE164(rawRow, item.country) === item.e164,
+        );
+        if (matchedUnresolved) {
+          matchedExistingValuesToTouch.add(matchedUnresolved);
+          seenBatchE164s.add(item.e164);
+          continue;
+        }
+      }
+      seenBatchE164s.add(item.e164);
+    }
+    phones.push(item.value);
+  }
+  if (Object.keys(rejectedPhoneReasons).length > 0) {
+    console.info(
+      '[streaming-delivery-facts] skipped non-switchboard phones',
+      JSON.stringify({ companyId: company.id, rejectedPhoneReasons }),
+    );
+  }
   const base = { workspaceId, companyId: company.id, sourceUrl: url, sourceType: 'homepage', firstSeenAt: seenAt, lastSeenAt: seenAt };
+  if (matchedExistingValuesToTouch.size > 0) {
+    const touchValues = [...matchedExistingValuesToTouch];
+    if (typeof channelDelegate.updateMany === 'function') {
+      await channelDelegate.updateMany({
+        where: { workspaceId, companyId: company.id, channel: 'phone', value: { in: touchValues } },
+        data: { lastSeenAt: seenAt },
+      });
+    } else if (typeof channelDelegate.upsert === 'function') {
+      for (const matchedValue of touchValues) {
+        await channelDelegate.upsert({
+          where: {
+            workspaceId_companyId_channel_value: {
+              workspaceId,
+              companyId: company.id,
+              channel: 'phone',
+              value: matchedValue,
+            },
+          },
+          update: { lastSeenAt: seenAt },
+          create: { ...base, channel: 'phone', value: matchedValue, dataClass: 'green' },
+        });
+      }
+    }
+  }
   await tx.companyContactChannel.createMany({ skipDuplicates: true, data: [
     ...emails.map((value) => ({ ...base, channel: 'email', value: value.toLowerCase(), emailType: 'role', dataClass: 'amber' })),
     ...phones.map((value) => ({ ...base, channel: 'phone', value, dataClass: 'green' })),

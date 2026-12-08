@@ -12,6 +12,11 @@ import { isWafOrStubWebsiteSummary } from './website-summary-hygiene';
  *   and a bounded 14-30 day TTL.
  */
 
+import {
+  isValidCompanyChannelPhoneSourceContext,
+  type CompanyChannelPhoneSourceContext,
+} from '../discovery/company-channel-phone-guard';
+
 export const GREEN_COMPANY_FACT_SCHEMA_VERSION = 'adr003-green-company-fact/v1' as const;
 export const MIN_GREEN_FACT_TTL_DAYS = 14;
 export const MAX_GREEN_FACT_TTL_DAYS = 30;
@@ -52,6 +57,8 @@ export interface GreenCompanyFact {
   readonly websiteSummary: string | null;
   readonly roleEmails: readonly string[];
   readonly switchboardPhones: readonly string[];
+  /** 每个总机号码对应的页面来源上下文（封闭枚举，零 PII；供共享事实投影判别美洲 FIXED_LINE_OR_MOBILE）。 */
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly inquiryFormUrl: string | null;
   readonly contactPageUrl: string | null;
   readonly impressumUrl: string | null;
@@ -75,6 +82,7 @@ export interface SanitizeGreenCompanyFactInput {
   readonly websiteSummary?: string | null;
   readonly emails?: readonly string[];
   readonly phones?: readonly string[];
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly inquiryFormUrl?: string | null;
   readonly contactPageUrl?: string | null;
   readonly impressumUrl?: string | null;
@@ -452,6 +460,31 @@ function sanitizeSwitchboardPhones(rawPhones: readonly string[] | undefined): st
   return out;
 }
 
+export function sanitizeSwitchboardPhoneContexts(
+  switchboardPhones: readonly string[],
+  rawContexts: Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, CompanyChannelPhoneSourceContext> | undefined {
+  if (!rawContexts || typeof rawContexts !== 'object' || Array.isArray(rawContexts)) return undefined;
+  const byDigits = new Map<string, CompanyChannelPhoneSourceContext>();
+  for (const [k, v] of Object.entries(rawContexts)) {
+    if (!isValidCompanyChannelPhoneSourceContext(v)) continue;
+    const digits = k.replace(/\D/gu, '');
+    if (digits.length >= 7) byDigits.set(digits, v);
+  }
+  const out: Record<string, CompanyChannelPhoneSourceContext> = {};
+  for (const phone of switchboardPhones) {
+    const direct = rawContexts[phone];
+    if (isValidCompanyChannelPhoneSourceContext(direct)) {
+      out[phone] = direct;
+      continue;
+    }
+    const digits = phone.replace(/\D/gu, '');
+    const matched = byDigits.get(digits);
+    if (matched) out[phone] = matched;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeProductCategories(
   rawCategories: readonly string[] | undefined,
 ): { categories: string[]; strippedPii: number } {
@@ -673,6 +706,10 @@ export function sanitizeToGreenCompanyFact(
   }
 
   const switchboardPhones = sanitizeSwitchboardPhones(input.phones);
+  const switchboardPhoneContexts = sanitizeSwitchboardPhoneContexts(
+    switchboardPhones,
+    input.switchboardPhoneContexts,
+  );
   const homepageUrl = sanitizeCompanySiteUrl(input.homepageUrl, domain) ?? `https://${domain}/`;
   const inquiryFormUrl = sanitizeCompanySiteUrl(input.inquiryFormUrl, domain);
   const contactPageUrl = sanitizeCompanySiteUrl(input.contactPageUrl, domain);
@@ -711,6 +748,7 @@ export function sanitizeToGreenCompanyFact(
     websiteSummary: summaryResult.summary,
     roleEmails,
     switchboardPhones,
+    ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
     inquiryFormUrl,
     contactPageUrl,
     impressumUrl,
@@ -784,6 +822,20 @@ export function assertGreenCompanyFactClean(value: unknown): asserts value is Gr
     }
     if (EMAIL_TOKEN_TEST_RE.test(record.websiteSummary) || PERSONAL_LINKEDIN_TEST_RE.test(record.websiteSummary)) {
       throw new Error('ADR003_INLINE_PII_IN_SUMMARY');
+    }
+  }
+  if (record.switchboardPhoneContexts !== undefined) {
+    if (
+      !record.switchboardPhoneContexts ||
+      typeof record.switchboardPhoneContexts !== 'object' ||
+      Array.isArray(record.switchboardPhoneContexts)
+    ) {
+      throw new Error('ADR003_INVALID_PHONE_CONTEXTS');
+    }
+    for (const ctx of Object.values(record.switchboardPhoneContexts as Record<string, unknown>)) {
+      if (!isValidCompanyChannelPhoneSourceContext(ctx)) {
+        throw new Error('ADR003_INVALID_PHONE_CONTEXTS');
+      }
     }
   }
   const ttl = Number(record.ttlDays);

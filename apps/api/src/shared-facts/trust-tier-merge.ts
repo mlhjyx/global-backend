@@ -491,8 +491,15 @@ export function mergeEntityGraphFacts(
       const key = websiteItemProofKey(field, value);
       const a = existing.fieldProvenance[key];
       const b = incoming.fieldProvenance[key];
-      const entry = a && b ? (isNewerOrEqual(a.observedAt, b.observedAt) ? a : b) : a ?? b;
-      if (entry) provenance[key] = entry;
+      const primary = a && b ? (isNewerOrEqual(b.observedAt, a.observedAt) ? b : a) : a ?? b;
+      const secondary = a && b ? (primary === b ? a : b) : undefined;
+      if (primary) {
+        const phoneSourceContext = primary.phoneSourceContext ?? secondary?.phoneSourceContext;
+        provenance[key] =
+          phoneSourceContext && !primary.phoneSourceContext
+            ? { ...primary, phoneSourceContext }
+            : primary;
+      }
     }
   }
 

@@ -1,9 +1,25 @@
 import { parseHTML } from 'linkedom';
-import { parsePhoneNumberFromString, type CountryCode, type NumberType } from 'libphonenumber-js/max';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import { COMPANY_CHANNEL_PHONE_SHAPE } from '../company-contact-channel';
+import {
+  canonicalizeCompanyChannelPhoneE164,
+  classifyPhoneLocalContext,
+  evaluateCompanyChannelPhone,
+  hasCorporatePhoneLabel,
+  hasFaxPhoneLabel,
+  hasPersonalOrMobilePhoneLabel,
+  hasPersonRoleTitle,
+  hasStrongCorporateSwitchboardLabel,
+  isCorporatePhoneSourceContext,
+  isCorporateSectionHeadingText,
+  looksLikePersonNameText,
+  resolveCompanyPhoneCountryHint,
+  stripBrazilianPostalCodes,
+  type CompanyChannelPhoneRejectionCounts,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
 import {
   decodeObfuscatedEmails,
   extractCfEmails,
@@ -92,7 +108,10 @@ export interface HtmlChannelsAndLinks {
   readonly roleEmails: readonly string[];
   readonly otherEmails: readonly string[];
   readonly phones: readonly string[];
+  /** 每个已放行公司电话的来源上下文（供下游写库与跨租户缓存保留 B1 上下文判断）。 */
+  readonly phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly faxes?: readonly string[];
+  readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly socialLinks: readonly string[];
   readonly hasInquiryForm: boolean;
   readonly contactPageUrl: string | null;
@@ -101,29 +120,15 @@ export interface HtmlChannelsAndLinks {
   readonly careersPageUrl: string | null;
 }
 
-const DISALLOWED_SWITCHBOARD_PHONE_TYPES: ReadonlySet<NumberType> = new Set([
-  'MOBILE',
-  'PAGER',
-  'VOICEMAIL',
-  'PREMIUM_RATE',
-  'SHARED_COST',
-]);
-
-/**
- * Unmistakable country mobile prefixes (also catches synthetic test numbers like
- * `+49 170 5550 777` where libphonenumber metadata may not classify a fake subscriber block).
- */
-const MOBILE_PREFIX_RE =
-  /^(?:\+491[567]\d|01[567]\d{7,}|\+447[1-9]\d{8}|\+33[67]\d{8}|\+393\d{7,9}|\+34(?:6|7[1-9])\d{7}|\+316\d{8}|\+436[5-9]\d{6,10}|\+417[5-9]\d{7}|\+324[5-9]\d{7}|\+905\d{9}|\+861[3-9]\d{9}|\+614\d{8})$/u;
-const UK_NATIONAL_MOBILE_RE = /^07[1-9]\d{8}$/u;
-
 const PHONE_EXT_STRIP_RE = /\s*(?:ext\.?|extension|app\.?|dw\.?|durchwahl|x)\s*\d{1,6}\s*$/iu;
 
 export function normalizeSwitchboardPhoneValue(raw: string): string | null {
   const withoutTel = raw.trim().replace(/^tel:\s*/iu, '');
   const withoutExt = withoutTel.replace(PHONE_EXT_STRIP_RE, '').trim();
   const normalizedIntl = withoutExt
-    .replace(/^00(?=[1-9])/u, '+')
+    .replace(/^\(\s*\+/u, '+')
+    .replace(/^(\+\d{1,3})\s*\)/u, '$1 ')
+    .replace(/^00\s*(?=[1-9])/u, '+')
     .replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1');
   const compact = normalizedIntl.replace(/[^\d+]/gu, '');
   if (!compact) return null;
@@ -136,57 +141,24 @@ export function normalizeSwitchboardPhoneValue(raw: string): string | null {
   return cleaned;
 }
 
-export function isLikelyMobilePhone(
-  normalizedPhone: string,
-  countryHint?: CountryCode,
-): boolean {
-  const compact = normalizedPhone.replace(/[\s().-]+/gu, '');
-  if (MOBILE_PREFIX_RE.test(compact)) return true;
-  if (countryHint === 'GB' && UK_NATIONAL_MOBILE_RE.test(compact)) return true;
-  const parsed = compact.startsWith('+')
-    ? parsePhoneNumberFromString(compact)
-    : countryHint
-      ? parsePhoneNumberFromString(compact, countryHint)
-      : undefined;
-  if (!parsed) return false;
-  const type = parsed.getType();
-  return Boolean(type && DISALLOWED_SWITCHBOARD_PHONE_TYPES.has(type));
-}
-
-const FAX_LABEL_RE =
-  /(?:^|[\s|·•/;,()])(?:(?:tele)?(?:fax|faks)\b[\s:.\-–—]*|fx\b\.?\s*[:.\-–—]?\s*(?=[+0(])|f(?:\.?\s*:\s*|\.\s+|\s+)(?=[+0(]))/iu;
-const PERSONAL_OR_MOBILE_LABEL_RE =
-  /\b(?:mobil(?:e)?|handy|cell(?:ular)?|gsm|whatsapp|durchwahl|direkt(?:wahl)?|direct(?:\s*line)?|privat(?:e)?|personal|portable|cellulare|m[oó]vil|cep)\b/iu;
-const CORPORATE_SWITCHBOARD_LABEL_RE =
-  /\b(?:zentrale|telefonzentrale|switchboard|reception|empfang|headquarters|hq|main(?:\s*(?:line|office|tel|phone|number))?|general(?:\s*(?:enquiries|inquiries|tel|phone))?|office|b[uü]ro|sales|vertrieb|service|support|kundenservice|customer\s*(?:service|support)|hotline|central(?:a|e|ino)?|standard|accueil|santral|niederlassung|branch|filiale|standort|sourcing\s*office|qc\s*office)\b/iu;
-const GENERIC_PHONE_LABEL_RE =
-  /(?:^|[\s|·•/;,()])(?:tel(?:efon|ephone|efono|éphone|éfone)?\.?|phone|fon\.?|call|t(?:\.?\s*:|\.\s+|\s+(?=[+0(])))\s*[:.\-–—]?\s*/iu;
 const STAFF_CONTAINER_SELECTOR =
   '[class*="team" i], [id*="team" i], [class*="staff" i], [id*="staff" i], [class*="person" i], [class*="member" i], [class*="employee" i], [class*="ansprechpartner" i], [class*="contact-person" i], [class*="vcard" i], [class*="author" i], [class*="leadership" i]';
-const CORPORATE_SECTION_HEADING_RE =
-  /\b(?:kontakt|contact|impressum|imprint|legal|headquarters|hq|standort|zentrale|office|company|unternehmen|about|[uü]ber\s+uns|address|adresse|location|standorte|branches|niederlassungen|footer|customer\s+service|kundenservice|sales|vertrieb|support)\b/iu;
-const CORPORATE_LEGAL_SUFFIX_RE =
-  /\b(?:gmbh|mbh|ag|kg|ohg|ug|ltd|limited|plc|llc|inc|corp|corporation|sas|sarl|sa|s\.?r\.?l\.?|s\.?p\.?a\.?|b\.?v\.?|n\.?v\.?|a\.?s\.?|oy|ab|s\.?l\.?|co\.?)\b/iu;
-const PERSON_ROLE_TITLE_RE =
-  /\b(?:vertriebsleiter(?:in)?|gesch[aä]ftsf[uü]hrer(?:in)?|prokurist(?:in)?|einkaufsleiter(?:in)?|ansprechpartner(?:in)?|verkaufsleiter(?:in)?|abteilungsleiter(?:in)?|projektleiter(?:in)?|sales\s*(?:manager|director|rep(?:resentative)?|engineer|lead)|purchasing\s*(?:manager|director)|procurement\s*(?:manager|director)|managing\s*director|account\s*manager|key\s*account|export\s*manager|general\s*manager|operations\s*manager|head\s+of\b|vice\s+president|directeur|responsable|direttore|gerente|ceo|cfo|cto|coo)\b/iu;
 const PHONE_SPAN_EXTRACT_RE =
   /(?:\+|00)?(?:\(\d{1,4}\)|\d{1,4})[\s()./\-–—]*(?:\(0\)[\s()./\-–—]*)?(?:\d[\s()./\-–—]*){5,16}(?:\s*(?:ext\.?|extension|app\.?|dw\.?|durchwahl|x)\s*\d{1,6})?/gu;
+const LEGAL_NOTICE_TEXT_RE =
+  /(?<![\p{L}\p{N}_])(?:impressum|imprint|legal\s+notice|aviso\s+legal|aviso\s+de\s+privacidad|mentions\s+l[eé]gales|note\s+legali|dati\s+societari)(?![\p{L}\p{N}_])/iu;
+const STANDALONE_CORPORATE_PHONE_HEADING_RE =
+  /^(?:t[eé]l(?:[eé](?:fon|fone|phone|fono))?\.?|phone|fon\.?|call\s*us(?:\s*now)?|main(?:\s*(?:line|office|phone|tel(?:ephone)?|number))?|switchboard|headquarters|hq|office|customer\s*(?:service|support)|sales|zentrale|telefonzentrale|hotline|reception|standard|accueil|santral|toll[\s-]*free|sans\s*frais)[:.\s]*$/iu;
 
-function looksLikePersonHeading(text: string): boolean {
-  const cleaned = text.replace(/\s+/gu, ' ').trim();
-  if (!cleaned || cleaned.length > 64) return false;
-  if (/[0-9@:/|]/.test(cleaned)) return false;
-  if (CORPORATE_SECTION_HEADING_RE.test(cleaned) || CORPORATE_LEGAL_SUFFIX_RE.test(cleaned)) {
-    return false;
-  }
-  const stripped = cleaned.replace(/^(?:dr\.?|prof\.?|dipl\.?-ing\.?|herr|frau|mr\.?|mrs\.?|ms\.?|mme\.?|ing\.?)\s+/iu, '').trim();
-  const words = stripped.split(/\s+/u);
-  if (words.length < 2 || words.length > 4) return false;
-  return words.every((w) => /^\p{Lu}[\p{L}'’-]{1,24}$/u.test(w) || /^(?:von|van|de|del|della|da|di|du|la|le)$/iu.test(w));
+interface ExtractedPhoneSpanMatch {
+  readonly raw: string;
+  readonly normalized: string;
+  readonly start: number;
+  readonly end: number;
 }
 
-function extractNormalizedPhonesFromSpan(text: string): string[] {
-  const out: string[] = [];
+function extractPhoneSpanMatches(text: string): ExtractedPhoneSpanMatch[] {
+  const out: ExtractedPhoneSpanMatch[] = [];
   PHONE_SPAN_EXTRACT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = PHONE_SPAN_EXTRACT_RE.exec(text)) !== null) {
@@ -195,25 +167,142 @@ function extractNormalizedPhonesFromSpan(text: string): string[] {
     if (/^(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}$/u.test(raw.trim())) continue;
     if (/^\d{1,2}[-./]\d{1,2}[-./](?:19|20)\d{2}$/u.test(raw.trim())) continue;
     const normalized = normalizeSwitchboardPhoneValue(raw);
-    if (normalized) out.push(normalized);
+    if (!normalized) continue;
+    out.push({
+      raw,
+      normalized,
+      start: match.index,
+      end: match.index + raw.length,
+    });
   }
   return out;
 }
 
+function extractTrailingInlineTag(text: string, afterIndex: number, limitIndex: number): string {
+  const slice = text.slice(afterIndex, Math.min(limitIndex, afterIndex + 28));
+  const parenMatch = /^\s*[([]\s*([^()[\]]{1,24})\s*[)\]]/u.exec(slice);
+  return parenMatch ? parenMatch[1]! : '';
+}
+
+function recordPhoneContext(
+  target: Record<string, CompanyChannelPhoneSourceContext>,
+  phone: string,
+  nextContext: CompanyChannelPhoneSourceContext,
+): void {
+  const prev = target[phone];
+  if (!prev || (!isCorporatePhoneSourceContext(prev) && isCorporatePhoneSourceContext(nextContext))) {
+    target[phone] = nextContext;
+  }
+}
+
+type DomNodeLike = {
+  tagName?: string;
+  nodeType?: number;
+  textContent?: string | null;
+  getAttribute?: (name: string) => string | null;
+  querySelector?: (sel: string) => DomNodeLike | null;
+  querySelectorAll?: (sel: string) => Iterable<DomNodeLike>;
+  parentElement?: DomNodeLike | null;
+  childNodes?: Iterable<DomNodeLike>;
+};
+
+function isInsideTagOrRole(el: unknown, tags: ReadonlySet<string>, roles: ReadonlySet<string>): boolean {
+  let cur = el as DomNodeLike | null;
+  while (cur) {
+    const tag = cur.tagName?.toLowerCase();
+    if (tag && tags.has(tag)) return true;
+    const role = cur.getAttribute?.('role')?.toLowerCase();
+    if (role && roles.has(role)) return true;
+    cur = cur.parentElement ?? null;
+  }
+  return false;
+}
+
+function hasAncestor(el: unknown, target: unknown): boolean {
+  let cur = el as DomNodeLike | null;
+  while (cur) {
+    if (cur === target) return true;
+    cur = cur.parentElement ?? null;
+  }
+  return false;
+}
+
+function hasPersonNameElementInCard(card: DomNodeLike): boolean {
+  for (const child of card.querySelectorAll?.('h2, h3, h4, h5, h6, strong, b, p, span') ?? []) {
+    // 跳过 `<address>` 内部节点，避免把街道或城市名误判为人名。
+    if (isInsideTagOrRole(child, new Set(['address']), new Set())) continue;
+    // 跳过直接包着 tel:/mailto: 链接的节点自身纯号码文本。
+    const raw = (child.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    if (!raw || raw.length > 64) continue;
+    if (looksLikePersonNameText(raw)) return true;
+  }
+  return false;
+}
+
+/** 抽取紧邻某条 `<a>` 链接之前的局部前缀文本（只取同一父节点内上一条 tel: 之后到本链接之前的部分）。 */
+function extractAnchorLocalContext(anchor: DomNodeLike): { localPrefix: string; trailingTag: string } {
+  const parent = anchor.parentElement;
+  if (!parent || !parent.childNodes) {
+    return { localPrefix: (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim(), trailingTag: '' };
+  }
+  const beforeParts: string[] = [];
+  const afterParts: string[] = [];
+  let seenSelf = false;
+  for (const node of parent.childNodes) {
+    if (node === anchor) {
+      seenSelf = true;
+      continue;
+    }
+    const tag = node.tagName?.toLowerCase();
+    const isOtherTel =
+      tag === 'a' && /^tel:/iu.test((node.getAttribute?.('href') ?? '').trim());
+    if (!seenSelf) {
+      if (isOtherTel) {
+        beforeParts.length = 0;
+      } else {
+        const txt = (node.textContent ?? '').replace(/\s+/gu, ' ');
+        if (txt) beforeParts.push(txt);
+      }
+    } else {
+      if (isOtherTel) break;
+      const txt = (node.textContent ?? '').replace(/\s+/gu, ' ');
+      if (txt) afterParts.push(txt);
+    }
+  }
+  const rawBefore = beforeParts.join(' ');
+  const beforeSegs = rawBefore.split(/[|·•;\n]+/u);
+  const localPrefix = `${beforeSegs[beforeSegs.length - 1] ?? ''} ${(anchor.textContent ?? '').replace(/\s+/gu, ' ')}`.trim();
+  const rawAfter = afterParts.join(' ').trim();
+  const trailingTag = extractTrailingInlineTag(rawAfter, 0, rawAfter.length);
+  return { localPrefix, trailingTag };
+}
+
 /**
- * Extracts ONLY corporate switchboard/department phones (M1) and separates faxes
- * as display-only values. Excludes personal direct lines (in staff/team containers
- * or following a person name/role heading) and mobile numbers (by label or prefix/libphonenumber).
+ * Extracts ONLY corporate switchboard/department phones and separates faxes
+ * as display-only values. Uses the shared `classifyPhoneLocalContext` +
+ * `evaluateCompanyChannelPhone` logic across all DOM regions (header, footer,
+ * address/location cards, Impressum, and labeled body text) while excluding
+ * staff containers, person cards (including `<strong>`/`<p>`/`<span>` names &
+ * role titles), person sections, and multilingual mobile/WhatsApp labels.
  */
-function extractSwitchboardPhonesAndFaxes(html: string): {
+function extractSwitchboardPhonesAndFaxes(
+  html: string,
+  countryHint?: string | null,
+  rejectedCounts?: CompanyChannelPhoneRejectionCounts,
+  options?: { readonly isImpressumPage?: boolean; readonly sourcePath?: string },
+): {
   phones: string[];
+  phoneContexts: Record<string, CompanyChannelPhoneSourceContext>;
   faxes: string[];
 } {
-  if (!html) return { phones: [], faxes: [] };
+  if (!html) return { phones: [], phoneContexts: {}, faxes: [] };
   const phones: string[] = [];
+  const phoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
   const faxes: string[] = [];
   const seenPhones = new Set<string>();
   const seenFaxes = new Set<string>();
+  const isImpressumPage = options?.isImpressumPage === true;
+  const sourcePath = options?.sourcePath ?? 'raw_html_switchboard';
 
   const pushFax = (raw: string) => {
     const norm = normalizeSwitchboardPhoneValue(raw);
@@ -224,55 +313,105 @@ function extractSwitchboardPhonesAndFaxes(html: string): {
     faxes.push(norm);
   };
 
-  const pushSwitchboardPhone = (raw: string) => {
+  const pushSwitchboardPhone = (
+    raw: string,
+    sourceContext: CompanyChannelPhoneSourceContext,
+  ) => {
     const norm = normalizeSwitchboardPhoneValue(raw);
-    if (!norm || isLikelyMobilePhone(norm)) return;
-    const key = norm.replace(/\D/gu, '');
-    if (seenFaxes.has(key) || seenPhones.has(key) || phones.length >= 15) return;
+    if (!norm) return;
+    const verdict = evaluateCompanyChannelPhone(norm, {
+      countryHint,
+      sourceContext,
+      nearPerson: false,
+      rejectedCounts,
+      sourcePath,
+    });
+    if (!verdict.allowed) return;
+    const stored = verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164)
+      ? verdict.e164
+      : norm;
+    const key = stored.replace(/\D/gu, '');
+    const rawKey = norm.replace(/\D/gu, '');
+    if (seenFaxes.has(key) || seenFaxes.has(rawKey)) {
+      return;
+    }
+    recordPhoneContext(phoneContexts, stored, sourceContext);
+    if (seenPhones.has(key) || phones.length >= 15) {
+      return;
+    }
     seenPhones.add(key);
-    phones.push(norm);
+    phones.push(stored);
   };
 
   try {
     const bounded = html
       .replace(/<!--[\s\S]*?-->/gu, ' ')
       .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
+      .replace(/<br\s*\/?>/giu, ' ')
       .slice(0, MAX_GROUP_NARRATIVE_HTML_CHARS);
     const { document } = parseHTML(bounded);
     const root = document.body ?? document.documentElement;
-    if (!root) return { phones, faxes };
+    if (!root) return { phones, phoneContexts, faxes };
+
+    const HEADER_TAGS = new Set(['header']);
+    const HEADER_ROLES = new Set(['banner']);
+    const FOOTER_TAGS = new Set(['footer']);
+    const FOOTER_ROLES = new Set(['contentinfo']);
 
     const staffContainers = new Set<object>();
     for (const el of root.querySelectorAll(STAFF_CONTAINER_SELECTOR)) {
       staffContainers.add(el);
     }
-    // Also detect unlabeled compact person cards containing a personal (non-role) mailto alongside a heading/title.
+    // 识别未标 team/staff 类名的紧凑个人名片（含个人邮箱卡片，或带人员职务/人名且不含强公司总机标签的卡片）。
     for (const el of root.querySelectorAll('div, article, li, section')) {
       if (staffContainers.has(el)) continue;
-      const textLen = (el.textContent ?? '').trim().length;
-      if (textLen === 0 || textLen > 500) continue;
+      if (
+        isInsideTagOrRole(el, FOOTER_TAGS, FOOTER_ROLES) ||
+        isInsideTagOrRole(el, HEADER_TAGS, HEADER_ROLES) ||
+        el.querySelector('footer, header')
+      ) {
+        continue;
+      }
+      const elText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      if (elText.length === 0 || elText.length > 500) continue;
+
       const mailLinks = el.querySelectorAll('a[href^="mailto:" i]');
-      if (mailLinks.length === 0 || mailLinks.length > 2) continue;
       let hasPersonalEmail = false;
+      let hasRoleEmail = false;
       for (const a of mailLinks) {
         const addr = (a.getAttribute('href') ?? '').replace(/^mailto:/iu, '').split('?', 1)[0]?.trim().toLowerCase() ?? '';
-        if (addr.includes('@') && !isRoleEmail(addr)) {
-          hasPersonalEmail = true;
-          break;
+        if (addr.includes('@')) {
+          if (isRoleEmail(addr)) hasRoleEmail = true;
+          else hasPersonalEmail = true;
         }
       }
-      if (!hasPersonalEmail) continue;
-      const heading = el.querySelector('h2, h3, h4, h5, h6, strong, b');
-      if (
-        (heading && looksLikePersonHeading(heading.textContent ?? '')) ||
-        PERSON_ROLE_TITLE_RE.test(el.textContent ?? '')
-      ) {
+      const cardNode = el as unknown as DomNodeLike;
+      const hasRoleTitle = hasPersonRoleTitle(elText);
+      const hasPersonName = hasPersonNameElementInCard(cardNode);
+
+      if (hasPersonalEmail && mailLinks.length <= 2 && (hasPersonName || hasRoleTitle)) {
+        staffContainers.add(el);
+        continue;
+      }
+
+      // 审查项 5：无个人邮箱但带电话的紧凑个人名片（如 `<strong>Jane Doe</strong> Owner <address>100 Main St</address>`
+      // 或 `<p>Robert Brown, President</p><address>...</address>`），只要不含法务/Impressum 声明与强公司总机标签即视作人员卡片。
+      const hasPhone =
+        el.querySelector('a[href^="tel:" i]') !== null || extractPhoneSpanMatches(elText).length > 0;
+      if (!hasPhone || hasRoleEmail) continue;
+      if (LEGAL_NOTICE_TEXT_RE.test(elText) || hasStrongCorporateSwitchboardLabel(elText)) continue;
+      if (hasRoleTitle && !isCorporateSectionHeadingText(elText)) {
+        staffContainers.add(el);
+        continue;
+      }
+      const hasAddressChild = el.querySelector('address') !== null;
+      if (hasPersonName && (hasAddressChild || (elText.length <= 280 && !/[?!]/u.test(elText)))) {
         staffContainers.add(el);
       }
     }
 
     const isInsideStaffContainer = (el: unknown): boolean => {
-      let cur = el as { parentElement?: unknown } | null;
+      let cur = el as DomNodeLike | null;
       while (cur) {
         if (staffContainers.has(cur)) return true;
         cur = cur.parentElement ?? null;
@@ -280,24 +419,75 @@ function extractSwitchboardPhonesAndFaxes(html: string): {
       return false;
     };
 
+    const isInsideHeader = (el: unknown): boolean =>
+      isInsideTagOrRole(el, HEADER_TAGS, HEADER_ROLES);
+
     const isInsideFooterOrAddress = (el: unknown): boolean => {
-      let cur = el as { tagName?: string; parentElement?: unknown } | null;
+      let cur = el as DomNodeLike | null;
+      let hops = 0;
       while (cur) {
         const tag = cur.tagName?.toLowerCase();
-        if (tag === 'footer' || tag === 'address') return true;
+        if (
+          tag === 'footer' ||
+          tag === 'address' ||
+          cur.getAttribute?.('role')?.toLowerCase() === 'contentinfo'
+        ) {
+          return true;
+        }
+        // 识别带 `<address>` 同块展示的公司门店/厂区地址卡片（排除含人员职务或 h2-h6/strong/b/p/span 人名的个人名片）。
+        if (
+          hops > 0 &&
+          hops <= 2 &&
+          tag !== 'body' &&
+          tag !== 'html' &&
+          tag !== 'main' &&
+          !staffContainers.has(cur)
+        ) {
+          const text = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          if (text.length > 0 && text.length <= 500 && !hasPersonRoleTitle(text)) {
+            if (cur.querySelector?.('address') && !hasPersonNameElementInCard(cur)) {
+              return true;
+            }
+          }
+        }
         cur = cur.parentElement ?? null;
+        hops += 1;
       }
       return false;
     };
 
     let inPersonSection = false;
-    const elements = root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, dt, dd, tr, address, footer, a[href^="tel:" i]');
+    let personSectionContainer: DomNodeLike | null = null;
+    let pendingHeadingKind: 'corporate_phone' | 'mobile' | 'fax' | null = null;
+
+    const clearPersonSection = () => {
+      inPersonSection = false;
+      personSectionContainer = null;
+    };
+
+    const elements = root.querySelectorAll(
+      'h1, h2, h3, h4, h5, h6, p, li, dt, dd, tr, address, footer, header, [role="contentinfo"], [role="banner"], a[href^="tel:" i]',
+    );
     const processedTelLinks = new Set<object>();
 
     for (const el of elements) {
       const tag = el.tagName.toLowerCase();
-      if (tag === 'footer' || tag === 'address') {
-        inPersonSection = false;
+      const role = el.getAttribute('role')?.toLowerCase();
+
+      // 若离开此前人名标题所在的紧凑容器，则退出该人员区块。
+      if (inPersonSection && personSectionContainer && !hasAncestor(el, personSectionContainer)) {
+        clearPersonSection();
+      }
+
+      if (
+        tag === 'footer' ||
+        tag === 'header' ||
+        tag === 'address' ||
+        role === 'contentinfo' ||
+        role === 'banner'
+      ) {
+        clearPersonSection();
+        pendingHeadingKind = null;
         continue;
       }
       if (isInsideStaffContainer(el)) {
@@ -308,16 +498,32 @@ function extractSwitchboardPhonesAndFaxes(html: string): {
       if (tag === 'a') {
         if (processedTelLinks.has(el)) continue;
         processedTelLinks.add(el);
-        if (inPersonSection) continue;
-        const parentText = (el.parentElement?.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (FAX_LABEL_RE.test(parentText)) {
+        const inHeader = isInsideHeader(el);
+        const inFooterOrAddress = isInsideFooterOrAddress(el);
+        if (inHeader || inFooterOrAddress) clearPersonSection();
+        const headingKind = pendingHeadingKind;
+        pendingHeadingKind = null;
+        if (headingKind === 'mobile') continue;
+        if (headingKind === 'fax') {
           pushFax(el.getAttribute('href') ?? '');
           continue;
         }
-        if (PERSONAL_OR_MOBILE_LABEL_RE.test(parentText) || PERSON_ROLE_TITLE_RE.test(parentText)) {
-          continue;
+        const { localPrefix, trailingTag } = extractAnchorLocalContext(el as unknown as DomNodeLike);
+        const decision = classifyPhoneLocalContext({
+          localPrefix,
+          trailingTag,
+          inHeader,
+          inFooterOrAddress,
+          isImpressumPage,
+          inPersonSection,
+          fromCorporateHeading: headingKind === 'corporate_phone',
+        });
+        if (decision.action === 'fax') {
+          pushFax(el.getAttribute('href') ?? '');
+        } else if (decision.action === 'allow') {
+          if (decision.clearsPersonSection) clearPersonSection();
+          pushSwitchboardPhone(el.getAttribute('href') ?? '', decision.sourceContext);
         }
-        pushSwitchboardPhone(el.getAttribute('href') ?? '');
         continue;
       }
 
@@ -325,16 +531,36 @@ function extractSwitchboardPhonesAndFaxes(html: string): {
       if (!rawText) continue;
 
       if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
-        if (CORPORATE_SECTION_HEADING_RE.test(rawText) || CORPORATE_LEGAL_SUFFIX_RE.test(rawText)) {
-          inPersonSection = false;
-        } else if (looksLikePersonHeading(rawText)) {
+        pendingHeadingKind = null;
+        if (hasFaxPhoneLabel(rawText) && rawText.length <= 40) {
+          pendingHeadingKind = 'fax';
+        } else if (hasPersonalOrMobilePhoneLabel(rawText) && rawText.length <= 40) {
+          pendingHeadingKind = 'mobile';
+        } else if (STANDALONE_CORPORATE_PHONE_HEADING_RE.test(rawText)) {
+          clearPersonSection();
+          pendingHeadingKind = 'corporate_phone';
+        } else if (isCorporateSectionHeadingText(rawText) || LEGAL_NOTICE_TEXT_RE.test(rawText)) {
+          clearPersonSection();
+        } else if (looksLikePersonNameText(rawText)) {
           inPersonSection = true;
+          const parent = el.parentElement as unknown as DomNodeLike | null;
+          const parentTag = parent?.tagName?.toLowerCase();
+          personSectionContainer =
+            parent && parentTag && !['body', 'html', 'main'].includes(parentTag) ? parent : null;
         }
         continue;
       }
 
-      if (rawText.length <= 80 && PERSON_ROLE_TITLE_RE.test(rawText) && !CORPORATE_SWITCHBOARD_LABEL_RE.test(rawText) && extractNormalizedPhonesFromSpan(rawText).length === 0) {
+      // 独立的短职务行（如 `<p>Purchasing</p>` / `<p>Sales Manager</p>`），排除含公司法人后缀的行（如 `Responsable: X S.A. de C.V.`）。
+      if (
+        rawText.length <= 80 &&
+        hasPersonRoleTitle(rawText) &&
+        !isCorporateSectionHeadingText(rawText) &&
+        !hasStrongCorporateSwitchboardLabel(rawText) &&
+        extractPhoneSpanMatches(rawText).length === 0
+      ) {
         inPersonSection = true;
+        pendingHeadingKind = null;
         continue;
       }
 
@@ -342,61 +568,316 @@ function extractSwitchboardPhonesAndFaxes(html: string): {
       const nestedTelLinks = [...el.querySelectorAll('a[href^="tel:" i]')];
       for (const a of nestedTelLinks) processedTelLinks.add(a);
 
+      const inHeader = isInsideHeader(el);
       const inFooter = isInsideFooterOrAddress(el);
-      if (inFooter) inPersonSection = false;
+      if (inHeader || inFooter) clearPersonSection();
+
+      const headingKind = pendingHeadingKind;
+      pendingHeadingKind = null;
+      if (headingKind === 'mobile') continue;
 
       const segments = rawText.split(/[|·•;\n]+/u).map((s) => s.trim()).filter(Boolean);
+      const blockHandledDigits = new Set<string>();
       for (const seg of segments) {
-        // 1) Separate fax segments first -> display-only faxes, never company phone channel.
-        let phonePart = seg;
-        const faxMatch = FAX_LABEL_RE.exec(seg);
-        if (faxMatch) {
-          const afterFax = seg.slice(faxMatch.index + faxMatch[0].length);
-          for (const faxNum of extractNormalizedPhonesFromSpan(afterFax)) {
-            pushFax(faxNum);
+        const cleanSeg = stripBrazilianPostalCodes(seg);
+        if (!cleanSeg) continue;
+        const matches = extractPhoneSpanMatches(cleanSeg);
+        if (matches.length === 0) continue;
+
+        let prevEnd = 0;
+        for (let idx = 0; idx < matches.length; idx += 1) {
+          const m = matches[idx]!;
+          const nextStart = idx + 1 < matches.length ? matches[idx + 1]!.start : cleanSeg.length;
+          const localPrefix = cleanSeg.slice(prevEnd, m.start);
+          const trailingTag = extractTrailingInlineTag(cleanSeg, m.end, nextStart);
+          prevEnd = m.end;
+          blockHandledDigits.add(m.normalized.replace(/\D/gu, ''));
+
+          if (headingKind === 'fax') {
+            pushFax(m.normalized);
+            continue;
           }
-          phonePart = seg.slice(0, faxMatch.index).trim();
-        }
-        if (!phonePart) continue;
 
-        // 2) Never admit mobile / direct / personal-labeled numbers.
-        if (PERSONAL_OR_MOBILE_LABEL_RE.test(phonePart)) continue;
-
-        // 3) Explicit corporate switchboard / department / office label (always corporate even after a person block).
-        const hasCorporateLabel = CORPORATE_SWITCHBOARD_LABEL_RE.test(phonePart);
-        if (hasCorporateLabel) {
-          inPersonSection = false;
-          for (const num of extractNormalizedPhonesFromSpan(phonePart)) {
-            pushSwitchboardPhone(num);
-          }
-          continue;
-        }
-
-        // 4) Generic Tel/Phone label: ONLY outside person context and not paired with a person role/title.
-        if (inPersonSection || PERSON_ROLE_TITLE_RE.test(phonePart)) {
-          continue;
-        }
-        const hasGenericPhoneLabel = GENERIC_PHONE_LABEL_RE.test(phonePart);
-        if (hasGenericPhoneLabel || inFooter) {
-          const candidates = extractNormalizedPhonesFromSpan(phonePart);
-          if (candidates.length > 0) {
-            for (const num of candidates) pushSwitchboardPhone(num);
+          const decision = classifyPhoneLocalContext({
+            localPrefix,
+            trailingTag,
+            inHeader,
+            inFooterOrAddress: inFooter,
+            isImpressumPage,
+            inPersonSection,
+            fromCorporateHeading: headingKind === 'corporate_phone',
+          });
+          if (decision.action === 'fax') {
+            pushFax(m.normalized);
+          } else if (decision.action === 'allow') {
+            if (decision.clearsPersonSection) clearPersonSection();
+            // 无公司位置、无电话标签且不在 Impressum/页脚/页眉的正文裸数字不收（避免正文编号/型号误抽）。
+            const hasExplicitLocationOrLabel =
+              decision.sourceContext !== 'generic_page_text' ||
+              hasCorporatePhoneLabel(localPrefix) ||
+              headingKind === 'corporate_phone';
+            if (hasExplicitLocationOrLabel) {
+              pushSwitchboardPhone(m.normalized, decision.sourceContext);
+            }
           }
         }
       }
 
-      // Also check nested tel: links whose visible label didn't contain digits (e.g. `<a href="tel:+49...">Call us</a>`).
-      if (!inPersonSection && nestedTelLinks.length > 0 && !FAX_LABEL_RE.test(rawText) && !PERSONAL_OR_MOBILE_LABEL_RE.test(rawText) && !PERSON_ROLE_TITLE_RE.test(rawText)) {
-        for (const a of nestedTelLinks) {
-          pushSwitchboardPhone(a.getAttribute('href') ?? '');
+      // 处理块内 `href="tel:..."` 但可见文本不含数字的链接（如 `<a href="tel:3125550100">Call us</a>`）。
+      for (const a of nestedTelLinks) {
+        const hrefNorm = normalizeSwitchboardPhoneValue(a.getAttribute('href') ?? '');
+        if (!hrefNorm) continue;
+        if (blockHandledDigits.has(hrefNorm.replace(/\D/gu, ''))) continue;
+        if (headingKind === 'fax') {
+          pushFax(hrefNorm);
+          continue;
+        }
+        const { localPrefix, trailingTag } = extractAnchorLocalContext(a as unknown as DomNodeLike);
+        const decision = classifyPhoneLocalContext({
+          localPrefix,
+          trailingTag,
+          inHeader,
+          inFooterOrAddress: inFooter,
+          isImpressumPage,
+          inPersonSection,
+          fromCorporateHeading: headingKind === 'corporate_phone',
+        });
+        if (decision.action === 'fax') {
+          pushFax(hrefNorm);
+        } else if (decision.action === 'allow') {
+          if (decision.clearsPersonSection) clearPersonSection();
+          pushSwitchboardPhone(hrefNorm, decision.sourceContext);
         }
       }
     }
   } catch {
-    return { phones, faxes };
+    return { phones, phoneContexts, faxes };
   }
 
-  return { phones, faxes };
+  return { phones, phoneContexts, faxes };
+}
+
+export interface ExtractedCompanyChannelPhonesResult {
+  readonly phones: readonly string[];
+  readonly phoneContexts: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
+  readonly faxes: readonly string[];
+  readonly rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts;
+}
+
+/**
+ * 共享纯文本公司电话抽取（用于无原始 HTML 仅有文本/Markdown 缓存时的 `public_web` / Impressum 链）：
+ * 与 HTML 链共用同一套 `classifyPhoneLocalContext` 与 `evaluateCompanyChannelPhone` 口径。
+ */
+export function extractCompanyChannelPhonesFromText(
+  text: string,
+  options?: {
+    readonly countryHint?: string | null;
+    readonly isImpressumPage?: boolean;
+    readonly sourcePath?: string;
+    readonly rejectedCounts?: CompanyChannelPhoneRejectionCounts;
+  },
+): ExtractedCompanyChannelPhonesResult {
+  const phones: string[] = [];
+  const phoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const faxes: string[] = [];
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = options?.rejectedCounts ?? {};
+  if (!text) return { phones, phoneContexts, faxes, rejectedPhoneReasons };
+
+  const seenPhones = new Set<string>();
+  const seenFaxes = new Set<string>();
+  const isImpressumPage = options?.isImpressumPage === true;
+  const sourcePath = options?.sourcePath ?? 'company_phone_text';
+  let inPersonSection = false;
+
+  const lines = text.split(/\r?\n/u);
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\s+/gu, ' ').trim();
+    if (!line) continue;
+    const cleanLine = stripBrazilianPostalCodes(line);
+    if (!cleanLine) continue;
+
+    const lineMatches = extractPhoneSpanMatches(cleanLine);
+    if (lineMatches.length === 0) {
+      if (isCorporateSectionHeadingText(cleanLine) || LEGAL_NOTICE_TEXT_RE.test(cleanLine)) {
+        inPersonSection = false;
+      } else if (
+        looksLikePersonNameText(cleanLine) ||
+        (cleanLine.length <= 80 &&
+          hasPersonRoleTitle(cleanLine) &&
+          !hasStrongCorporateSwitchboardLabel(cleanLine))
+      ) {
+        inPersonSection = true;
+      }
+      continue;
+    }
+
+    const segments = cleanLine.split(/[|·•;]+/u).map((s) => s.trim()).filter(Boolean);
+    for (const seg of segments) {
+      const matches = extractPhoneSpanMatches(seg);
+      let prevEnd = 0;
+      for (let idx = 0; idx < matches.length; idx += 1) {
+        const m = matches[idx]!;
+        const nextStart = idx + 1 < matches.length ? matches[idx + 1]!.start : seg.length;
+        const localPrefix = seg.slice(prevEnd, m.start);
+        const trailingTag = extractTrailingInlineTag(seg, m.end, nextStart);
+        prevEnd = m.end;
+
+        const decision = classifyPhoneLocalContext({
+          localPrefix,
+          trailingTag,
+          isImpressumPage,
+          inPersonSection,
+        });
+        if (decision.action === 'fax') {
+          const fKey = m.normalized.replace(/\D/gu, '');
+          if (!seenFaxes.has(fKey) && faxes.length < 5) {
+            seenFaxes.add(fKey);
+            faxes.push(m.normalized);
+          }
+          continue;
+        }
+        if (decision.action !== 'allow') continue;
+        if (decision.clearsPersonSection) inPersonSection = false;
+        if (decision.sourceContext === 'generic_page_text' && !hasCorporatePhoneLabel(localPrefix)) {
+          continue;
+        }
+        const verdict = evaluateCompanyChannelPhone(m.normalized, {
+          countryHint: options?.countryHint,
+          sourceContext: decision.sourceContext,
+          nearPerson: false,
+          rejectedCounts: rejectedPhoneReasons,
+          sourcePath,
+        });
+        if (!verdict.allowed) continue;
+        const stored =
+          verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164)
+            ? verdict.e164
+            : m.normalized;
+        const key = stored.replace(/\D/gu, '');
+        if (seenFaxes.has(key)) continue;
+        recordPhoneContext(phoneContexts, stored, decision.sourceContext);
+        if (seenPhones.has(key) || phones.length >= 15) continue;
+        seenPhones.add(key);
+        phones.push(stored);
+      }
+    }
+  }
+
+  return { phones, phoneContexts, faxes, rejectedPhoneReasons };
+}
+
+/**
+ * 共享 HTML 公司电话抽取入口：合并 JSON-LD、DOM 总机/页眉/页脚/地址卡片与内联 SVG，
+ * 供官网流式链（`extractHtmlChannelsAndLinks`）与 `public_web`/Impressum 收集链（`collectCompanyChannels`）共同调用，
+ * 保证同一页面走两条链的电话识别与上下文判断完全一致。
+ */
+export function extractCompanyChannelPhonesFromHtml(
+  html: string,
+  options: {
+    readonly pageUrl: string;
+    readonly domain?: string | null;
+    readonly countryHint?: string | null;
+    readonly isImpressumPage?: boolean;
+    readonly precomputedJsonLd?: JsonLdFacts;
+    readonly precomputedSvgPhones?: readonly string[];
+    readonly sourcePath?: string;
+    readonly rejectedCounts?: CompanyChannelPhoneRejectionCounts;
+  },
+): ExtractedCompanyChannelPhonesResult {
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = options.rejectedCounts ?? {};
+  const initialCountryHint = resolveCompanyPhoneCountryHint({
+    country: options.countryHint,
+    domain: options.domain,
+    url: options.pageUrl,
+  });
+  const jsonLd =
+    options.precomputedJsonLd ?? extractJsonLdFacts(html, initialCountryHint, rejectedPhoneReasons);
+  const effectiveCountryHint = resolveCompanyPhoneCountryHint({
+    country: options.countryHint,
+    fallbackCountry: jsonLd.addresses?.[0]?.country,
+    domain: options.domain,
+    url: options.pageUrl,
+  });
+
+  let isImpressumPage: boolean;
+  if (typeof options.isImpressumPage === 'boolean') {
+    isImpressumPage = options.isImpressumPage;
+  } else {
+    try {
+      const pathname = decodeURIComponent(new URL(options.pageUrl).pathname);
+      isImpressumPage =
+        IMPRESSUM_PATH_RE.test(pathname) || STATUTORY_DISCLOSURE_PATH_RE.test(pathname);
+    } catch {
+      isImpressumPage = false;
+    }
+  }
+
+  const switchboard = extractSwitchboardPhonesAndFaxes(
+    html,
+    effectiveCountryHint,
+    rejectedPhoneReasons,
+    { isImpressumPage, sourcePath: options.sourcePath },
+  );
+
+  const rawSvgPhones =
+    options.precomputedSvgPhones ??
+    (contactImageOcrEnabled()
+      ? extractInlineSvgContactsFromHtml(html, options.pageUrl).phones
+      : []);
+  const svgPhones: string[] = [];
+  const svgSourceContext: CompanyChannelPhoneSourceContext = isImpressumPage
+    ? 'impressum'
+    : 'generic_page_text';
+  for (const rawPhone of rawSvgPhones) {
+    const normalized = normalizeSwitchboardPhoneValue(rawPhone);
+    if (!normalized) continue;
+    const verdict = evaluateCompanyChannelPhone(normalized, {
+      countryHint: effectiveCountryHint,
+      sourceContext: svgSourceContext,
+      rejectedCounts: rejectedPhoneReasons,
+      sourcePath: options.sourcePath ?? 'raw_html_inline_svg',
+    });
+    if (!verdict.allowed) continue;
+    svgPhones.push(
+      verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164) ? verdict.e164 : normalized,
+    );
+  }
+
+  const allPhones: string[] = [...jsonLd.phones, ...switchboard.phones, ...svgPhones];
+  const mergedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  for (const phone of jsonLd.phones) {
+    recordPhoneContext(mergedPhoneContexts, phone, 'json_ld_org');
+  }
+  for (const [phone, ctx] of Object.entries(switchboard.phoneContexts)) {
+    recordPhoneContext(mergedPhoneContexts, phone, ctx);
+  }
+  for (const phone of svgPhones) {
+    recordPhoneContext(mergedPhoneContexts, phone, svgSourceContext);
+  }
+
+  const dedupedFaxes = uniqueCapped([...(jsonLd.faxes ?? []), ...switchboard.faxes], 5);
+  const faxDigitKeys = new Set<string>();
+  for (const fax of dedupedFaxes) {
+    faxDigitKeys.add(fax.replace(/\D/gu, ''));
+    const faxE164 = canonicalizeCompanyChannelPhoneE164(fax, effectiveCountryHint);
+    if (faxE164) faxDigitKeys.add(faxE164.replace(/\D/gu, ''));
+  }
+  const dedupedPhones = uniqueCapped(
+    allPhones.filter((p) => !faxDigitKeys.has(p.replace(/\D/gu, ''))),
+    15,
+  );
+  const dedupedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  for (const phone of dedupedPhones) {
+    const ctx = mergedPhoneContexts[phone];
+    if (ctx) dedupedPhoneContexts[phone] = ctx;
+  }
+
+  return {
+    phones: dedupedPhones,
+    phoneContexts: dedupedPhoneContexts,
+    faxes: dedupedFaxes,
+    rejectedPhoneReasons,
+  };
 }
 
 function uniqueCapped(values: Iterable<string>, cap = MAX_ARRAY_ITEMS): string[] {
@@ -612,11 +1093,16 @@ function parseJsonLdPostalAddress(raw: unknown): JsonLdPostalAddress | null {
   };
 }
 
-export function extractJsonLdFacts(html: string): JsonLdFacts {
+export function extractJsonLdFacts(
+  html: string,
+  countryHint?: string | null,
+  rejectedCounts?: CompanyChannelPhoneRejectionCounts,
+): JsonLdFacts {
   const organizationNames: string[] = [];
   const descriptions: string[] = [];
   const emails: string[] = [];
   const phones: string[] = [];
+  const rawPhoneCandidates: Array<{ readonly tel: string; readonly nodeCountry?: string }> = [];
   const faxes: string[] = [];
   const socialLinks: string[] = [];
   const products: string[] = [];
@@ -643,9 +1129,14 @@ export function extractJsonLdFacts(html: string): JsonLdFacts {
     for (const node of nodes) {
       const types = nodeTypes(node);
       const isOrgNode = types.some(
-        (t) => t.includes('organization') || t.includes('localbusiness') || t.includes('corporation'),
+        (t) =>
+          t.includes('organization') ||
+          t.includes('localbusiness') ||
+          t.includes('corporation') ||
+          t.endsWith('business'),
       );
       const isContactPointNode = types.includes('contactpoint');
+      let nodeCountry: string | undefined;
       if (isOrgNode) {
         if (typeof node.name === 'string') organizationNames.push(node.name);
         if (typeof node.description === 'string') descriptions.push(node.description);
@@ -662,6 +1153,7 @@ export function extractJsonLdFacts(html: string): JsonLdFacts {
           if (addresses.length >= 3) break;
           const parsedAddr = parseJsonLdPostalAddress(candidateAddr);
           if (!parsedAddr) continue;
+          if (!nodeCountry && parsedAddr.country) nodeCountry = parsedAddr.country;
           const key = JSON.stringify(parsedAddr).toLowerCase();
           if (seenAddresses.has(key)) continue;
           seenAddresses.add(key);
@@ -686,8 +1178,7 @@ export function extractJsonLdFacts(html: string): JsonLdFacts {
       }
       if (isOrgNode || isContactPointNode) {
         for (const tel of stringList(node.telephone)) {
-          const normalized = normalizeSwitchboardPhoneValue(tel);
-          if (normalized && !isLikelyMobilePhone(normalized)) phones.push(normalized);
+          rawPhoneCandidates.push({ tel, ...(nodeCountry ? { nodeCountry } : {}) });
         }
         for (const fax of stringList(node.faxNumber)) {
           const normalized = normalizeSwitchboardPhoneValue(fax);
@@ -700,6 +1191,27 @@ export function extractJsonLdFacts(html: string): JsonLdFacts {
         }
       }
     }
+  }
+
+  for (const candidate of rawPhoneCandidates) {
+    const normalized = normalizeSwitchboardPhoneValue(candidate.tel);
+    if (!normalized) continue;
+    const effectiveCountry = resolveCompanyPhoneCountryHint({
+      country: countryHint,
+      fallbackCountry: candidate.nodeCountry ?? addresses[0]?.country,
+    });
+    const verdict = evaluateCompanyChannelPhone(normalized, {
+      countryHint: effectiveCountry,
+      sourceContext: 'json_ld_org',
+      nearPerson: false,
+      rejectedCounts,
+      sourcePath: 'raw_html_json_ld',
+    });
+    if (!verdict.allowed) continue;
+    const stored = verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164)
+      ? verdict.e164
+      : normalized;
+    phones.push(stored);
   }
 
   return {
@@ -763,8 +1275,21 @@ export function extractHtmlChannelsAndLinks(
   html: string,
   pageUrl: string,
   domain: string,
+  countryHint?: string | null,
 ): HtmlChannelsAndLinks {
-  const jsonLd = extractJsonLdFacts(html);
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
+  const initialCountryHint = resolveCompanyPhoneCountryHint({
+    country: countryHint,
+    domain,
+    url: pageUrl,
+  });
+  const jsonLd = extractJsonLdFacts(html, initialCountryHint, rejectedPhoneReasons);
+  const effectiveCountryHint = resolveCompanyPhoneCountryHint({
+    country: countryHint,
+    fallbackCountry: jsonLd.addresses?.[0]?.country,
+    domain,
+    url: pageUrl,
+  });
   const visibleText = extractVisibleBodyText(html);
   const publicContacts = extractPublicContacts([{ url: pageUrl, text: visibleText }]);
 
@@ -778,17 +1303,14 @@ export function extractHtmlChannelsAndLinks(
     ...decodeObfuscatedEmails(websiteLegalText(html), 30),
     ...(svgContacts ? svgContacts.emails : []),
   ];
-  const switchboard = extractSwitchboardPhonesAndFaxes(html);
-  const allPhones: string[] = [
-    ...jsonLd.phones,
-    ...switchboard.phones,
-    ...(svgContacts
-      ? svgContacts.phones
-          .map((p) => normalizeSwitchboardPhoneValue(p))
-          .filter((p): p is string => p !== null && !isLikelyMobilePhone(p))
-      : []),
-  ];
-  const allFaxes: string[] = [...(jsonLd.faxes ?? []), ...switchboard.faxes];
+  const phoneExtract = extractCompanyChannelPhonesFromHtml(html, {
+    pageUrl,
+    domain,
+    countryHint: effectiveCountryHint,
+    precomputedJsonLd: jsonLd,
+    precomputedSvgPhones: svgContacts?.phones ?? [],
+    rejectedCounts: rejectedPhoneReasons,
+  });
   const allSocials: string[] = [...jsonLd.socialLinks];
   for (const contact of publicContacts) {
     if (contact.type === 'email') allEmails.push(contact.value);
@@ -865,20 +1387,17 @@ export function extractHtmlChannelsAndLinks(
   const roleEmails = dedupedEmails.filter(isRoleEmail);
   const otherEmails = dedupedEmails.filter((email) => !isRoleEmail(email));
 
-  const dedupedFaxes = uniqueCapped(allFaxes, 5);
-  const faxDigitKeys = new Set(dedupedFaxes.map((f) => f.replace(/\D/gu, '')));
-  const dedupedPhones = uniqueCapped(
-    allPhones.filter((p) => !faxDigitKeys.has(p.replace(/\D/gu, ''))),
-    15,
-  );
-
   return {
     title: extractTitle(html),
     metaDescription: extractMetaDescription(html),
     roleEmails,
     otherEmails,
-    phones: dedupedPhones,
-    ...(dedupedFaxes.length > 0 ? { faxes: dedupedFaxes } : {}),
+    phones: [...phoneExtract.phones],
+    ...(Object.keys(phoneExtract.phoneContexts).length > 0
+      ? { phoneContexts: phoneExtract.phoneContexts }
+      : {}),
+    ...(phoneExtract.faxes.length > 0 ? { faxes: [...phoneExtract.faxes] } : {}),
+    ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
     socialLinks: uniqueCapped(allSocials, 15),
     hasInquiryForm: hasUsableInquiryForm(html),
     contactPageUrl: contactPageUrl ?? impressumUrl,

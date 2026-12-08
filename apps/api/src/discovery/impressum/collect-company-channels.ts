@@ -3,6 +3,15 @@ import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-cap
 import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
+import {
+  extractCompanyChannelPhonesFromHtml,
+  extractCompanyChannelPhonesFromText,
+} from '../streaming/raw-html-parser';
+import {
   contactImageOcrEnabled,
   type AdmittedImageOcrContact,
   type ImageOcrEvidenceMetadata,
@@ -93,7 +102,6 @@ export function hasBusinessEmailLabel(text: string): boolean {
 }
 
 const MAILTO_RE = /mailto:([^"'>\s]+)/giu;
-const TEL_HREF_RE = /href=["']tel:([^"']+)["']/giu;
 
 function dialOf(country: string | undefined): 'DE' | 'AT' | 'CH' | undefined {
   const iso = (country ?? '').trim().toUpperCase();
@@ -149,8 +157,14 @@ function isCompanyDomain(email: string, domain: string): boolean {
 function collectHtmlPageChannels(
   page: ImpressumPage,
   domain: string,
+  countryHint: string | undefined,
   pushEmail: (page: ImpressumPage, raw: string, footer?: boolean) => void,
-  pushPhone: (page: ImpressumPage, raw: string, publishedTelLink?: boolean) => void,
+  pushPhone: (
+    page: ImpressumPage,
+    raw: string,
+    sourceContext: CompanyChannelPhoneSourceContext,
+    publishedTelLink?: boolean,
+  ) => void,
 ): void {
   if (!page.html) return;
   const html = decodeHtmlEntities(page.html);
@@ -168,9 +182,6 @@ function collectHtmlPageChannels(
   for (const email of extractWebsiteEmailsFromHtml(page.html, page.url, domain)) {
     pushEmail(page, email);
   }
-  for (const match of html.matchAll(TEL_HREF_RE)) {
-    pushPhone(page, decodingPercent(match[1] ?? ''), true);
-  }
   for (const block of html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/giu)) {
     const rawFooter = block[1]!;
     for (const match of rawFooter.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
@@ -180,14 +191,23 @@ function collectHtmlPageChannels(
   }
   const jsonld = extractJsonLdContacts(html);
   for (const email of jsonld.emails) pushEmail(page, email);
-  for (const phone of jsonld.phones) pushPhone(page, phone);
   const footer = extractFooterContactsFromHtml(html, `https://${domain}/`, page.url);
   for (const email of footer.roleEmails) pushEmail(page, email);
-  for (const phone of footer.phones) pushPhone(page, phone);
   if (contactImageOcrEnabled()) {
     const svgContacts = extractInlineSvgContactsFromHtml(page.html, page.url);
     for (const email of svgContacts.emails) pushEmail(page, email);
-    for (const phone of svgContacts.phones) pushPhone(page, phone);
+  }
+
+  // 审查项 2/4：电话与官网流式抓取链共用同一套 HTML 抽取（JSON-LD / 页眉 / 页脚 / <address> 门店卡 / 标签与人名隔离），保证两条链口径一致。
+  const extractedPhones = extractCompanyChannelPhonesFromHtml(page.html, {
+    pageUrl: page.url,
+    domain,
+    countryHint,
+    isImpressumPage: page.kind === 'impressum',
+    sourcePath: 'impressum_collect_channels',
+  });
+  for (const phone of extractedPhones.phones) {
+    pushPhone(page, phone, extractedPhones.phoneContexts[phone] ?? 'unknown');
   }
 }
 
@@ -195,6 +215,10 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const cap = args.cap ?? 32;
   const domain = args.domain.toLowerCase().replace(/^www\./u, '');
   const dial = dialOf(args.country);
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: args.country,
+    domain,
+  });
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
   const excludedEmails = args.excludeEmails;
@@ -274,6 +298,7 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const pushPhone = (
     page: ImpressumPage,
     raw: string,
+    sourceContext: CompanyChannelPhoneSourceContext,
     publishedTelLink = false,
     ocrEvidence?: ImageOcrEvidenceMetadata,
   ): void => {
@@ -285,14 +310,26 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     const value = normalizePhone(ukLandline ? '+44' + digits.slice(1) : raw, dial);
     // 与写入器/DB 同源：归一后只应是「+ 数字」且 ≤32 字符。
     if (!value || value.length > 32 || !/^\+?[0-9]+$/u.test(value)) return;
-    const key = `phone:${value}`;
+    if (seen.has(`phone:${value}`) || out.length >= cap) return;
+    const verdict = evaluateCompanyChannelPhone(value, {
+      countryHint: phoneCountryHint,
+      sourceContext,
+      sourcePath: 'impressum_collect_channels',
+    });
+    if (!verdict.allowed) return;
+    const storedValue =
+      verdict.e164 && verdict.e164.length <= 32 && /^\+?[0-9]+$/u.test(verdict.e164)
+        ? verdict.e164
+        : value;
+    const key = `phone:${storedValue}`;
     if (seen.has(key) || out.length >= cap) return;
     seen.add(key);
     const sourceUrl = safePageUrl(page.url);
     out.push({
       channel: 'phone',
-      value,
+      value: storedValue,
       sourceType: SOURCE_OF_KIND[page.kind],
+      phoneSourceContext: sourceContext,
       ...(sourceUrl ? { sourceUrl } : {}),
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
@@ -309,24 +346,33 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     const page = /email-protection#/iu.test(rawPage.text)
       ? { ...rawPage, text: restoreCfEmailsInText(rawPage.text) }
       : rawPage;
-    // HTML 面：mailto / Cloudflare 混淆 / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
-    collectHtmlPageChannels(page, domain, pushEmail, pushPhone);
-    // 文本面：确定性正则（邮箱/电话/混淆形态，含缓存 Markdown 里的 CF 链接）。
+    // HTML 面：mailto / Cloudflare 混淆 / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态），电话共用统一 HTML 抽取。
+    collectHtmlPageChannels(page, domain, phoneCountryHint, pushEmail, pushPhone);
+    // 文本面：确定性正则（邮箱/混淆形态）；无 HTML 仅文本页时，电话走同一套带标签与人名隔离的纯文本抽取。
     const textFound = extractPublicContacts([{ url: page.url, text: page.text }]);
     for (const found of textFound) {
       if (found.type === 'email') pushEmail(page, found.value);
     }
     for (const email of extractCfEmails(rawPage.text)) pushEmail(page, email);
     for (const email of decodeObfuscatedEmails(page.text)) pushEmail(page, email);
-    for (const found of textFound) {
-      if (found.type === 'phone') pushPhone(page, found.value);
+    if (!page.html && page.text) {
+      const textPhones = extractCompanyChannelPhonesFromText(page.text, {
+        countryHint: phoneCountryHint,
+        isImpressumPage: page.kind === 'impressum',
+        sourcePath: 'impressum_collect_channels_text',
+      });
+      for (const phone of textPhones.phones) {
+        pushPhone(page, phone, textPhones.phoneContexts[phone] ?? 'unknown');
+      }
     }
+    const ocrPhoneContext: CompanyChannelPhoneSourceContext =
+      page.kind === 'impressum' ? 'impressum' : 'generic_page_text';
     if (contactImageOcrEnabled() && page.ocrContacts?.length) {
       for (const item of page.ocrContacts) {
         if (item.kind === 'email') {
           pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
         } else if (item.kind === 'phone') {
-          pushPhone(page, item.value, false, item.evidence);
+          pushPhone(page, item.value, ocrPhoneContext, false, item.evidence);
         }
       }
     }

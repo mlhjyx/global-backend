@@ -27,6 +27,7 @@ import type { ImpressumPage } from '../src/discovery/impressum/collect-company-c
 import { stripHtml } from '../src/discovery/impressum/impressum-extract';
 import { planContactCompletion } from '../src/discovery/contact-completion';
 import { upsertCompanyContactChannels } from '../src/discovery/company-contact-channel';
+import { resolveCompanyPhoneCountryHint } from '../src/discovery/company-channel-phone-guard';
 import {
   persistCompanyContactPoints,
   type CompanyContactObservation,
@@ -251,6 +252,11 @@ async function main(): Promise<void> {
               workspaceId: company.workspaceId,
               companyId: company.id,
               channels: plan.channels,
+              countryHint: resolveCompanyPhoneCountryHint({
+                country: company.country,
+                domain,
+              }),
+              sourcePath: 'complete_contact_channels_cli',
               seenAt,
             });
             rec.writtenChannels = written.written;

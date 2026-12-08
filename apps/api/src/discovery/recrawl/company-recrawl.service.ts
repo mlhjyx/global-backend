@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '@prisma/client';
-import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
+import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { createWorkspaceBudgetStore } from '../../execution-budget/legacy-execution-budget-mode';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -120,15 +124,6 @@ const SNAPSHOT_TRACKED_ATTR_KEYS = [
 const CACHE_EMAIL_ASCII_SHAPE_RE =
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
 const CACHE_PHONE_SHAPE_RE = /^\+?[0-9()/ -]{5,32}$/u;
-const NON_SWITCHBOARD_PHONE_TYPES = new Set([
-  'MOBILE',
-  'PAGER',
-  'VOICEMAIL',
-  'PREMIUM_RATE',
-  'SHARED_COST',
-]);
-const EXPLICIT_MOBILE_PREFIX_RE =
-  /^(?:\+49\s*1[567]\d|01[567]\d|\+44\s*7[1-9]\d|\+33\s*[67]\d|\+39\s*3\d|\+34\s*[67]\d|\+31\s*6\d|\+43\s*6\d|\+41\s*7[5-9]\d|\+32\s*4[5-9]\d|\+90\s*5\d|\+86\s*1[3-9]\d|\+61\s*4\d)/u;
 
 let activeOcrDisableGuards = 0;
 let savedOcrEnvValue: string | undefined;
@@ -227,27 +222,18 @@ function normalizeAsciiRoleEmailForCache(raw: string, companyDomain?: string | n
   return isStrictRoleEmail(email, asciiCompanyDom) ? email : null;
 }
 
-function isVerifiedSwitchboardPhoneForCache(raw: string, countryHint?: string | null): boolean {
+function isVerifiedSwitchboardPhoneForCache(
+  raw: string,
+  countryHint?: string | null,
+  sourceContext: CompanyChannelPhoneSourceContext = 'unknown',
+): boolean {
   const clean = raw.replace(/\s+/gu, ' ').trim();
   if (!CACHE_PHONE_SHAPE_RE.test(clean)) return false;
-  const digits = clean.replace(/\D/gu, '');
-  if (digits.length < 7 || digits.length > 15) return false;
-  const compact = clean.replace(/[\s()-]+/gu, '');
-  if (EXPLICIT_MOBILE_PREFIX_RE.test(compact)) return false;
-  if (countryHint === 'GB' && /^07[1-9]\d{8}$/u.test(compact)) return false;
-  try {
-    const parsed = parsePhoneNumberFromString(
-      clean,
-      countryHint && /^[A-Z]{2}$/u.test(countryHint) ? (countryHint as CountryCode) : undefined,
-    );
-    if (parsed) {
-      const phoneType = parsed.getType();
-      if (phoneType && NON_SWITCHBOARD_PHONE_TYPES.has(phoneType)) return false;
-    }
-  } catch {
-    // Fall back to explicit regex filter above.
-  }
-  return true;
+  return evaluateCompanyChannelPhone(clean, {
+    countryHint,
+    sourceContext,
+    sourcePath: 'recrawl_objective_cache',
+  }).allowed;
 }
 
 /**
@@ -271,13 +257,30 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
         .filter((e): e is string => Boolean(e)),
     ),
   ];
-  const safePhones = [
-    ...new Set(
-      extraction.channels.phones
-        .map((p) => p.replace(/\s+/gu, ' ').trim())
-        .filter((p) => isVerifiedSwitchboardPhoneForCache(p, countryHint)),
-    ),
-  ];
+  const resolvedCountryHint = resolveCompanyPhoneCountryHint({
+    country: countryHint,
+    fallbackCountry: extraction.jsonLd.addresses?.[0]?.country,
+    domain: extraction.domain,
+    url: extraction.homepageUrl,
+  });
+  const jsonLdPhoneDigitKeys = new Set(
+    (extraction.jsonLd.phones ?? []).map((p) => p.replace(/\D/gu, '')).filter(Boolean),
+  );
+  const safePhones: string[] = [];
+  const safePhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const seenSafePhones = new Set<string>();
+  for (const rawPhone of extraction.channels.phones) {
+    const clean = rawPhone.replace(/\s+/gu, ' ').trim();
+    if (!clean || seenSafePhones.has(clean)) continue;
+    const sourceContext: CompanyChannelPhoneSourceContext =
+      extraction.channels.phoneContexts?.[rawPhone] ??
+      extraction.channels.phoneContexts?.[clean] ??
+      (jsonLdPhoneDigitKeys.has(clean.replace(/\D/gu, '')) ? 'json_ld_org' : 'unknown');
+    if (!isVerifiedSwitchboardPhoneForCache(clean, resolvedCountryHint, sourceContext)) continue;
+    seenSafePhones.add(clean);
+    safePhones.push(clean);
+    safePhoneContexts[clean] = sourceContext;
+  }
   const safeSocialLinks = [
     ...new Set(
       extraction.channels.socialLinks
@@ -319,6 +322,7 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     roleEmails: safeRoleEmails,
     otherEmails: [],
     phones: safePhones,
+    ...(Object.keys(safePhoneContexts).length > 0 ? { phoneContexts: safePhoneContexts } : {}),
     ...(Array.isArray(rawFaxes) ? { faxes: [...rawFaxes] } : {}),
     socialLinks: safeSocialLinks,
   };
@@ -364,6 +368,7 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
   profile: ObjectiveCompanyProfile | null,
   companyDomain: string,
   countryHint?: string | null,
+  phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>,
 ): ObjectiveCompanyProfile | null {
   if (!profile) return null;
   const safeRoleEmails = [
@@ -373,9 +378,17 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
         .filter((e): e is string => Boolean(e)),
     ),
   ];
+  const resolvedCountryHint = resolveCompanyPhoneCountryHint({
+    country: countryHint,
+    fallbackCountry: profile.country,
+    domain: companyDomain,
+    url: profile.homepageUrl,
+  });
   const safeSwitchboardPhones = (profile.switchboardPhones ?? [])
     .map((p) => p.replace(/\s+/gu, ' ').trim())
-    .filter((p) => isVerifiedSwitchboardPhoneForCache(p, countryHint));
+    .filter((p) =>
+      isVerifiedSwitchboardPhoneForCache(p, resolvedCountryHint, phoneContexts?.[p] ?? 'unknown'),
+    );
   return {
     ...profile,
     roleEmails: safeRoleEmails,
@@ -1277,6 +1290,7 @@ export class CompanyRecrawlService {
                   companyId: target.companyId,
                   runId: companyRunId,
                   domain: normDomain,
+                  country: before.country,
                   authorizeExternalAction,
                   signal: ctx.signal,
                 });
@@ -1302,12 +1316,17 @@ export class CompanyRecrawlService {
                     throw error;
                   }
                 }
+                const safeExtraction = stripPiiForCrossWorkspaceObjectiveCache(
+                  extraction,
+                  before.country,
+                );
                 const safeEntry: CachedObjectiveWebsiteResult = {
-                  extraction: stripPiiForCrossWorkspaceObjectiveCache(extraction, before.country),
+                  extraction: safeExtraction,
                   objectiveProfile: stripPiiForCrossWorkspaceObjectiveProfile(
                     objectiveProfile,
                     normDomain,
                     before.country,
+                    safeExtraction.channels.phoneContexts,
                   ),
                   observedAtIso: extraction.overviewPage?.fetchedAt ?? new Date().toISOString(),
                 };

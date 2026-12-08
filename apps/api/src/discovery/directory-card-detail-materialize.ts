@@ -12,6 +12,10 @@ import {
   type CompanyChannelInput,
 } from './company-contact-channel';
 import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+} from './company-channel-phone-guard';
+import {
   LAWFUL_BASIS_KINDS,
   stampLawfulBasis,
 } from './compliance/email-verification-gate';
@@ -803,6 +807,13 @@ export async function materializeCompanyDirectoryCardDetails(
       }
 
       if (!companySuppressedDuringPersist && decrypted.channels.length > 0) {
+        const phoneCountryHint = resolveCompanyPhoneCountryHint({
+          country: companyCountry ?? address?.country,
+          fallbackCountry:
+            typeof payloadRecord.country === 'string' ? payloadRecord.country : undefined,
+          domain: company.domain,
+          url: evidenceSourceUrl,
+        });
         const channelInputs: CompanyChannelInput[] = [];
         const seenChannels = new Set<string>();
         for (const channel of decrypted.channels) {
@@ -857,6 +868,12 @@ export async function materializeCompanyDirectoryCardDetails(
           } else if (channel.channel === 'phone') {
             const cleanedPhone = cleanDirectoryChannelPhone(channel.value);
             if (!cleanedPhone) continue;
+            const phoneVerdict = evaluateCompanyChannelPhone(cleanedPhone, {
+              countryHint: phoneCountryHint,
+              sourceContext: 'directory',
+              sourcePath: 'directory_card_materialize',
+            });
+            if (!phoneVerdict.allowed) continue;
             const key = normalizedChannelMapKey('phone', cleanedPhone);
             if (seenChannels.has(key)) continue;
             seenChannels.add(key);
@@ -871,6 +888,7 @@ export async function materializeCompanyDirectoryCardDetails(
               channel: 'phone',
               value: cleanedPhone,
               sourceType: 'directory',
+              phoneSourceContext: 'directory',
               ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
               verificationMethod: 'provider_reported',
             });
@@ -887,6 +905,9 @@ export async function materializeCompanyDirectoryCardDetails(
             workspaceId: args.workspaceId,
             companyId: company.id,
             channels: channelInputs,
+            countryHint: phoneCountryHint,
+            defaultPhoneSourceContext: 'directory',
+            sourcePath: 'directory_card_materialize',
           });
           result.channelsWritten += channelRes.written;
         }

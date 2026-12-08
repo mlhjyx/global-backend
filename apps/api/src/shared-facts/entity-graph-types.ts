@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
+  isValidCompanyChannelPhoneSourceContext,
+  type CompanyChannelPhoneSourceContext,
+} from '../discovery/company-channel-phone-guard';
+import {
   ALLOWED_GREEN_SOURCE_KINDS,
   GREEN_COMPANY_FACT_SCHEMA_VERSION,
   isStrictRoleEmail,
@@ -118,6 +122,8 @@ export interface MailSecurityMetadata {
 
 export interface FieldProvenanceEntry {
   readonly salesEvidence?: readonly import('./website-sales-evidence').WebsiteSalesEvidence[];
+  /** `websiteItem.switchboardPhones.<sha256>` 专用：该号码在官网解析时的真实来源上下文（封闭枚举，零 PII）。 */
+  readonly phoneSourceContext?: CompanyChannelPhoneSourceContext;
   readonly tier: SourceTrustTier;
   readonly sourceKind: GreenFactSourceKind;
   readonly observedAt: string;
@@ -232,6 +238,7 @@ export interface ObjectiveCompanyProfile {
   readonly managementPageUrl?: string | null;
   readonly linkedinCompanyUrl?: string | null;
   readonly switchboardPhones?: readonly string[];
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly publicWhatsapp?: string | null;
   readonly emailPattern?: CorporateEmailPattern | null;
   readonly preferredFetchStrategy?: PreferredFetchStrategy | null;
@@ -279,6 +286,7 @@ export interface EntityGraphSanitizeInput {
   readonly roleEmails?: readonly string[];
   readonly phones?: readonly string[];
   readonly switchboardPhones?: readonly string[];
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly supplierPortalUrl?: string | null;
   readonly inquiryFormUrl?: string | null;
   readonly contactPageUrl?: string | null;
@@ -585,8 +593,32 @@ export function computeFactVersionHash(fact: Omit<EntityGraphFact, 'factVersionH
   return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
 }
 
+/** 从 `fieldProvenance` 恢复每条 `switchboardPhones` 的来源上下文（旧事实无此字段时返回 undefined）。 */
+export function extractSwitchboardPhoneContextsFromProvenance(
+  switchboardPhones: readonly string[],
+  fieldProvenance: FieldProvenanceMap | Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, CompanyChannelPhoneSourceContext> | undefined {
+  if (!fieldProvenance || typeof fieldProvenance !== 'object' || switchboardPhones.length === 0) {
+    return undefined;
+  }
+  const out: Record<string, CompanyChannelPhoneSourceContext> = {};
+  for (const phone of switchboardPhones) {
+    const entry = (fieldProvenance as Record<string, { phoneSourceContext?: unknown } | undefined>)[
+      websiteItemProofKey('switchboardPhones', phone)
+    ];
+    if (isValidCompanyChannelPhoneSourceContext(entry?.phoneSourceContext)) {
+      out[phone] = entry.phoneSourceContext;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Projects a 7-layer EntityGraphFact down to the legacy v1 GreenCompanyFact view. */
 export function entityGraphFactToGreenCompanyFact(fact: EntityGraphFact): GreenCompanyFact {
+  const switchboardPhoneContexts = extractSwitchboardPhoneContextsFromProvenance(
+    fact.switchboardPhones,
+    fact.fieldProvenance,
+  );
   return {
     schemaVersion: GREEN_COMPANY_FACT_SCHEMA_VERSION,
     domain: fact.domain,
@@ -597,6 +629,7 @@ export function entityGraphFactToGreenCompanyFact(fact: EntityGraphFact): GreenC
     websiteSummary: fact.websiteSummary,
     roleEmails: fact.roleEmails.filter((email) => isStrictRoleEmail(email, fact.domain)),
     switchboardPhones: fact.switchboardPhones,
+    ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
     inquiryFormUrl: fact.inquiryFormUrl,
     contactPageUrl: fact.contactPageUrl,
     impressumUrl: fact.impressumUrl,
@@ -621,6 +654,10 @@ export function projectEntityGraphToObjectiveProfile(
 ): ObjectiveCompanyProfile {
   const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, opts.nowMs);
   const productTags = [...new Set([...fact.productCategories, ...fact.techSpecTags])];
+  const switchboardPhoneContexts = extractSwitchboardPhoneContextsFromProvenance(
+    fact.switchboardPhones,
+    fact.fieldProvenance,
+  );
   return {
     entityId: fact.entityId,
     domain: fact.domain,
@@ -647,6 +684,7 @@ export function projectEntityGraphToObjectiveProfile(
     managementPageUrl: fact.managementPageUrl,
     linkedinCompanyUrl: fact.linkedinCompanyUrl,
     switchboardPhones: fact.switchboardPhones,
+    ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
     publicWhatsapp: fact.publicWhatsapp,
     emailPattern: fact.emailPattern,
     preferredFetchStrategy: fact.preferredFetchStrategy,
