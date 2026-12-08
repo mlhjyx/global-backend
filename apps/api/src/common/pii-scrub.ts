@@ -2,11 +2,48 @@
 const EMAIL_RE =
   /(?<![\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~.-])[\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~-]+(?:\.[\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~-]+)*@[\p{L}\p{N}\p{M}](?:[\p{L}\p{N}\p{M}-]{0,61}[\p{L}\p{N}\p{M}])?(?:\.[\p{L}\p{N}\p{M}](?:[\p{L}\p{N}\p{M}-]{0,61}[\p{L}\p{N}\p{M}])?)*\.[\p{L}\p{N}\p{M}](?:[\p{L}\p{N}\p{M}-]{0,61}[\p{L}\p{N}\p{M}])(?![\p{L}\p{N}\p{M}-])/giu;
 const PHONE_RE = /(?:\+?\d[\d\s().-]{7,}\d)/g;
+const WHATSAPP_PATH_PHONE_RE = /\bwa\.me\/(?:\+|%2[Bb])?\d{5,15}\b/giu;
+const WHATSAPP_MESSAGE_LINK_RE = /\bwa\.me\/message\/[A-Za-z0-9_-]{4,128}\b/giu;
+const QUERY_PHONE_RE = /\bphone=(?:\+|%2[Bb])?\d{5,15}\b/giu;
+const TELEGRAM_URL_HANDLE_RE =
+  /\b(t\.me|telegram\.me)\/(?:s\/)?(?!(?:share|addstickers|joinchat|proxy|socks|setlanguage|login|iv)(?:[/?#\s]|$))[A-Za-z0-9_+][A-Za-z0-9_.-]{1,63}/giu;
+const TELEGRAM_PREFIX_HANDLE_RE = /\btelegram:\s*@?[A-Za-z0-9_]{3,64}\b/giu;
+const WECHAT_PREFIX_HANDLE_RE = /\bwechat:\s*@?[A-Za-z0-9_.-]{3,64}\b/giu;
+const LINE_URL_HANDLE_RE =
+  /\bline\.me\/(?:R\/)?ti\/p\/(?:~|@|%40)?[A-Za-z0-9_.-]{2,64}/giu;
+const LINEE_URL_HANDLE_RE = /\blin\.ee\/[A-Za-z0-9_-]{3,64}/giu;
+// line:<id> 仅匹配冒号后无空白且含字母或 @ 的规范句柄，避免误伤日志里的 "line: 42"、"line:12" 或 "Product line: CNC"
+const LINE_PREFIX_HANDLE_RE =
+  /\bline:(?:@[A-Za-z0-9_.-]{2,64}|(?=[A-Za-z0-9_.-]*[A-Za-z])[A-Za-z0-9_.-]{3,64})\b/giu;
+const LINE_ID_LABEL_RE = /\bline\s+id\s*[:：]\s*@?[A-Za-z0-9_.-]{2,64}\b/giu;
+const ZALO_URL_HANDLE_RE = /\bzalo\.me\/[A-Za-z0-9_.-]{3,64}\b/giu;
+const VIBER_PREFIX_HANDLE_RE = /\bviber:\s*@?[A-Za-z0-9_+.-]{3,64}\b/giu;
+const KAKAO_PREFIX_HANDLE_RE = /\bkakao:\s*@?[A-Za-z0-9_.-]{3,64}\b/giu;
+const KAKAO_URL_HANDLE_RE = /\b(?:pf|open)\.kakao\.com\/[A-Za-z0-9_/-]{3,64}/giu;
+
+function scrubImHandles(text: string): string {
+  return text
+    .replace(WHATSAPP_PATH_PHONE_RE, "wa.me/[redacted-phone]")
+    .replace(WHATSAPP_MESSAGE_LINK_RE, "wa.me/message/[redacted-handle]")
+    .replace(QUERY_PHONE_RE, "phone=[redacted-phone]")
+    .replace(TELEGRAM_URL_HANDLE_RE, "$1/[redacted-handle]")
+    .replace(TELEGRAM_PREFIX_HANDLE_RE, "telegram:[redacted-handle]")
+    .replace(WECHAT_PREFIX_HANDLE_RE, "wechat:[redacted-handle]")
+    .replace(LINE_URL_HANDLE_RE, "line.me/[redacted-handle]")
+    .replace(LINEE_URL_HANDLE_RE, "lin.ee/[redacted-handle]")
+    .replace(LINE_PREFIX_HANDLE_RE, "line:[redacted-handle]")
+    .replace(LINE_ID_LABEL_RE, "LINE ID: [redacted-handle]")
+    .replace(ZALO_URL_HANDLE_RE, "zalo.me/[redacted-handle]")
+    .replace(VIBER_PREFIX_HANDLE_RE, "viber:[redacted-handle]")
+    .replace(KAKAO_PREFIX_HANDLE_RE, "kakao:[redacted-handle]")
+    .replace(KAKAO_URL_HANDLE_RE, "kakao.com/[redacted-handle]");
+}
 
 export function scrubPii(text: string): string {
-  return text
-    .replace(EMAIL_RE, "[redacted-email]")
-    .replace(PHONE_RE, "[redacted-phone]");
+  return scrubImHandles(text.replace(EMAIL_RE, "[redacted-email]")).replace(
+    PHONE_RE,
+    "[redacted-phone]",
+  );
 }
 
 /**
@@ -164,9 +201,9 @@ function isPreservedCompanyTaxId(match: string, offset: number, source: string):
 }
 
 export function scrubPiiKeepingTaxIds(text: string): string {
-  return text
-    .replace(EMAIL_RE, "[redacted-email]")
-    .replace(PHONE_RE, (match, offset: number, source: string) =>
+  return scrubImHandles(text.replace(EMAIL_RE, "[redacted-email]")).replace(
+    PHONE_RE,
+    (match, offset: number, source: string) =>
       isPreservedCompanyTaxId(match, offset, source) ? match : "[redacted-phone]",
-    );
+  );
 }

@@ -1,8 +1,15 @@
 import { Prisma } from '@prisma/client';
 import { parsePhoneNumberFromString, type NumberType } from 'libphonenumber-js/max';
 import { blindContactKey, blindContactKeyCandidates, encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
+import { canonicalizeCompanyChannelPhoneE164 } from './company-channel-phone-guard';
 import { classifyContactEmail, isBusinessRoleMailbox, isCompanyRoleAlias, isRecruitmentMailbox } from './contact-classifier';
 import { safeNonSocialSourceUrl } from './contact-provenance';
+import {
+  normalizeContactPhoneExt,
+  PERSONAL_SOCIAL_AND_IM_POINT_TYPES,
+  type PersonalContactPointType,
+  type PersonalSocialOrImPointType,
+} from './contact-channel-types';
 import { canonicalizeSuppressionValue } from './suppression-value';
 import { personNameKeyVariants } from './person-name';
 
@@ -12,6 +19,7 @@ export interface IdentityPoint {
   value: string;
   sourceType?: string | null;
   phoneType?: string | null;
+  phoneExt?: string | null;
   status?: string;
   verificationState?: string;
   catchAllClass?: string | null;
@@ -56,10 +64,156 @@ export function similarNames(a: string, b: string): boolean {
   }));
 }
 
+function normalizedWhatsappForIdentity(raw: string): string | null {
+  const canonicalPhone = canonicalizeSuppressionValue('whatsapp', raw);
+  if (canonicalPhone) return canonicalPhone;
+  const trimmed = raw.trim();
+  const messageLink = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/message\/([A-Za-z0-9_-]{4,128})\/?(?:[?#].*)?$/iu.exec(
+    trimmed,
+  );
+  return messageLink ? `https://wa.me/message/${messageLink[1]}` : null;
+}
+
+export function normalizedXingForIdentity(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/u, '');
+    if (host !== 'xing.com' && !host.endsWith('.xing.com')) return null;
+    const path = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '').toLowerCase();
+    const match = /^\/profile\/([a-z0-9_.-]+)(?:\/|$)/u.exec(path);
+    return match ? `https://www.xing.com/profile/${match[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizedHandleWithPrefix(prefix: string, raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const stripped = trimmed.replace(new RegExp(`^${prefix}:\\s*`, 'iu'), '').replace(/^@/u, '').trim();
+  if (!stripped || /\s/u.test(stripped) || stripped.length > 128) return null;
+  return `${prefix}:${stripped.toLowerCase()}`;
+}
+
+function normalizedTelegramForIdentity(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./u, '');
+      if (host !== 't.me' && host !== 'telegram.me') return null;
+      const seg = parsed.pathname.replace(/^\/+/u, '').split('/')[0]?.trim().toLowerCase();
+      if (!seg || ['share', 'addstickers', 'joinchat'].includes(seg) || seg.startsWith('+')) {
+        return null;
+      }
+      return `https://t.me/${seg}`;
+    } catch {
+      return null;
+    }
+  }
+  const handle = trimmed.replace(/^telegram:\s*/iu, '').replace(/^@/u, '').trim().toLowerCase();
+  if (!/^[a-z0-9_]{3,64}$/u.test(handle)) return null;
+  return `https://t.me/${handle}`;
+}
+
+function normalizedSimpleHostProfile(
+  raw: string,
+  hosts: readonly string[],
+  canonicalOrigin: string,
+  options?: { keepAtPrefix?: boolean; firstSegmentOnly?: boolean; preservePathCase?: boolean },
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|m|mobile)\./u, '');
+    if (!hosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`))) return null;
+    const segments = parsed.pathname
+      .replace(/\/+/gu, '/')
+      .replace(/^\/|\/$/gu, '')
+      .split('/')
+      .filter(Boolean);
+    if (segments.length === 0) return null;
+    const target = options?.firstSegmentOnly ? segments[0]! : segments.join('/');
+    const normalizedTarget = options?.preservePathCase ? target : target.toLowerCase();
+    if (options?.keepAtPrefix && !normalizedTarget.startsWith('@')) {
+      return `${canonicalOrigin}/@${normalizedTarget}`;
+    }
+    return `${canonicalOrigin}/${normalizedTarget}`;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizedChannel(type: string, value: string): string | null {
   if (type === 'linkedin') {
     const slug = /^https:\/\/(?:(?:www|[a-z]{2})\.)?linkedin\.com\/in\/([a-z0-9_-]+)\/?$/iu.exec(value.trim())?.[1];
     return slug ? 'https://www.linkedin.com/in/' + slug.toLowerCase() : null;
+  }
+  if (type === 'whatsapp') return normalizedWhatsappForIdentity(value);
+  if (type === 'xing') return normalizedXingForIdentity(value);
+  if (type === 'wechat') return normalizedHandleWithPrefix('wechat', value);
+  if (type === 'telegram') return normalizedTelegramForIdentity(value);
+  if (type === 'line') {
+    const asUrl = normalizedSimpleHostProfile(value, ['line.me', 'lin.ee'], 'https://line.me');
+    return asUrl ?? normalizedHandleWithPrefix('line', value);
+  }
+  if (type === 'zalo') {
+    const asUrl = normalizedSimpleHostProfile(value, ['zalo.me'], 'https://zalo.me', {
+      firstSegmentOnly: true,
+    });
+    if (asUrl) return asUrl;
+    const phone = canonicalizeSuppressionValue('phone', value);
+    return phone ? `https://zalo.me/${phone.slice(1)}` : null;
+  }
+  if (type === 'viber') {
+    const phone = canonicalizeSuppressionValue('phone', value);
+    if (phone) return phone;
+    const asUrl = normalizedSimpleHostProfile(value, ['viber.com'], 'https://invite.viber.com');
+    return asUrl ?? normalizedHandleWithPrefix('viber', value);
+  }
+  if (type === 'kakao') {
+    const asUrl = normalizedSimpleHostProfile(value, ['kakao.com'], 'https://pf.kakao.com');
+    return asUrl ?? normalizedHandleWithPrefix('kakao', value);
+  }
+  if (type === 'instagram') {
+    return normalizedSimpleHostProfile(value, ['instagram.com'], 'https://www.instagram.com', {
+      firstSegmentOnly: true,
+    });
+  }
+  if (type === 'facebook') {
+    return normalizedSimpleHostProfile(
+      value,
+      ['facebook.com', 'fb.com', 'm.me'],
+      'https://www.facebook.com',
+      { firstSegmentOnly: true },
+    );
+  }
+  if (type === 'x') {
+    return normalizedSimpleHostProfile(value, ['x.com', 'twitter.com'], 'https://x.com', {
+      firstSegmentOnly: true,
+    });
+  }
+  if (type === 'tiktok') {
+    return normalizedSimpleHostProfile(value, ['tiktok.com'], 'https://www.tiktok.com', {
+      firstSegmentOnly: true,
+      keepAtPrefix: true,
+    });
+  }
+  if (type === 'youtube') {
+    return normalizedSimpleHostProfile(value, ['youtube.com', 'youtu.be'], 'https://www.youtube.com', {
+      preservePathCase: true,
+    });
+  }
+  if (type === 'vk') {
+    return normalizedSimpleHostProfile(value, ['vk.com'], 'https://vk.com', {
+      firstSegmentOnly: true,
+    });
   }
   return canonicalizeSuppressionValue(type, value);
 }
@@ -124,11 +278,44 @@ export function isPersonalMobilePhone(raw: string, dbPhoneType?: string | null):
   const normalized = normalizedChannel('phone', raw);
   if (!normalized) return false;
   if (dbPhoneType === 'mobile') return true;
-  if (dbPhoneType === 'landline' || dbPhoneType === 'voip') return false;
+  if (dbPhoneType === 'landline' || dbPhoneType === 'voip' || dbPhoneType === 'toll_free') return false;
   const parsed = parsePhoneNumberFromString(normalized);
   const detected = parsed?.getType();
   if (detected && NON_PERSONAL_PHONE_TYPES.has(detected)) return false;
   return true;
+}
+
+/**
+ * 严格判定明确标为个人手机的号码（规格 §4.3，用于同公司独占占用 `claimedBy` 与强佐证归并）：
+ * 仅当 `dbPhoneType === 'mobile'` 时返回 true；
+ * 未分型（`null`/`undefined`）、`unknown`（含美加墨等 `FIXED_LINE_OR_MOBILE` 号段）、
+ * `landline`/`voip`/`toll_free` 一律返回 false，防止公司总机被误当成某员工的个人独占渠道。
+ */
+export function isConfirmedPersonalMobilePhone(raw: string, dbPhoneType?: string | null): boolean {
+  const normalized = normalizedChannel('phone', raw);
+  if (!normalized) return false;
+  return dbPhoneType === 'mobile';
+}
+
+export function observedConfirmedPersonalMobiles(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'phone') continue;
+    if (!isConfirmedPersonalMobilePhone(p.value, p.phoneType)) continue;
+    const value = normalizedChannel('phone', p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
+}
+
+export function observedAllPhoneNumbers(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'phone') continue;
+    const value = normalizedChannel('phone', p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
 }
 
 export function observedPersonalPhones(person: PersonObservation): string[] {
@@ -142,6 +329,71 @@ export function observedPersonalPhones(person: PersonObservation): string[] {
   return [...out];
 }
 
+function addCompanySharedNumberWithAliases(target: Set<string>, value: string): void {
+  target.add(value);
+  // 墨西哥 WhatsApp 历史 521 + 10 位与标准 +52 + 10 位互为同一号码
+  const mxStandard = /^\+52([1-9][0-9]{9})$/u.exec(value);
+  if (mxStandard) {
+    target.add(`+521${mxStandard[1]}`);
+  } else {
+    const mxLegacy = /^\+521([1-9][0-9]{9})$/u.exec(value);
+    if (mxLegacy) {
+      target.add(`+52${mxLegacy[1]}`);
+    }
+  }
+}
+
+/**
+ * 读取本公司已落库且未标 INVALID 的公司级 `phone` / `whatsapp` 渠道规范值集合：
+ * 同公司总机或公司官方 WhatsApp 绝不作为个人独占渠道参与冲突、占用或佐证。
+ */
+export async function loadCompanySharedPhoneAndWhatsappNumbers(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+  countryHint?: string | null,
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const delegate = (
+    tx as unknown as {
+      companyContactChannel?: {
+        findMany?: (args: {
+          where: {
+            workspaceId: string;
+            companyId: string;
+            channel: { in: string[] };
+            status: { not: string };
+          };
+          select: { channel: true; value: true };
+        }) => Promise<Array<{ channel: string; value: string }>>;
+      };
+    }
+  ).companyContactChannel;
+  if (typeof delegate?.findMany !== 'function') return out;
+
+  const rows = await delegate.findMany({
+    where: {
+      workspaceId,
+      companyId,
+      channel: { in: ['phone', 'whatsapp'] },
+      status: { not: 'INVALID' },
+    },
+    select: { channel: true, value: true },
+  });
+  for (const row of rows) {
+    if (row.channel === 'phone') {
+      const norm = normalizedChannel('phone', row.value);
+      if (norm) addCompanySharedNumberWithAliases(out, norm);
+      const e164 = canonicalizeCompanyChannelPhoneE164(row.value, countryHint);
+      if (e164) addCompanySharedNumberWithAliases(out, e164);
+    } else if (row.channel === 'whatsapp') {
+      const norm = normalizedChannel('whatsapp', row.value);
+      if (norm) addCompanySharedNumberWithAliases(out, norm);
+    }
+  }
+  return out;
+}
+
 export function observedPersonLinkedinUrls(person: PersonObservation): string[] {
   const out = new Set<string>();
   for (const p of person.contactPoints) {
@@ -150,6 +402,87 @@ export function observedPersonLinkedinUrls(person: PersonObservation): string[] 
     if (value) out.add(value);
   }
   return [...out];
+}
+
+export function observedPersonalWhatsApps(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'whatsapp') continue;
+    const value = normalizedChannel('whatsapp', p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
+}
+
+/**
+ * 收集联系人名下所有带明确分机号（`phone_ext`）的电话主号映射：
+ * `normalizedE164 -> Set<phoneExt>`，用于拦截「同公司、同名、同一总机但不同分机（如 101 vs 102）」被误并。
+ */
+export function observedPhoneExtensions(person: PersonObservation): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'phone') continue;
+    const ext = normalizeContactPhoneExt(p.phoneExt);
+    if (!ext) continue;
+    const phone = normalizedChannel('phone', p.value);
+    if (!phone) continue;
+    let set = out.get(phone);
+    if (!set) {
+      set = new Set();
+      out.set(phone, set);
+    }
+    set.add(ext);
+  }
+  return out;
+}
+
+export function hasPhoneExtensionConflict(
+  incomingExts: ReadonlyMap<string, ReadonlySet<string>>,
+  existingExts: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  for (const [phone, incSet] of incomingExts) {
+    if (incSet.size === 0) continue;
+    const curSet = existingExts.get(phone);
+    if (!curSet || curSet.size === 0) continue;
+    for (const ext of incSet) {
+      if (!curSet.has(ext)) return true;
+    }
+  }
+  return false;
+}
+
+export function normalizePersonalSocialOrImValue(
+  type: PersonalSocialOrImPointType,
+  raw: string,
+): string | null {
+  if (type === 'linkedin') return normalizedLinkedinForIdentity(raw);
+  return normalizedChannel(type, raw);
+}
+
+/** 收集联系人名下全部个人职业主页、商务 IM 与社媒句柄（按平台分桶，供 `#1350` 跨平台冲突判定）。 */
+export function observedPersonalSocialHandles(
+  person: PersonObservation,
+): Map<PersonalSocialOrImPointType, string[]> {
+  const buckets = new Map<PersonalSocialOrImPointType, Set<string>>();
+  for (const p of person.contactPoints) {
+    if (!PERSONAL_SOCIAL_AND_IM_POINT_TYPES.includes(p.type as PersonalSocialOrImPointType)) {
+      continue;
+    }
+    const platform = p.type as PersonalSocialOrImPointType;
+    const normalized = normalizePersonalSocialOrImValue(platform, p.value);
+    if (!normalized) continue;
+    let set = buckets.get(platform);
+    if (!set) {
+      set = new Set();
+      buckets.set(platform, set);
+    }
+    set.add(normalized);
+  }
+  const out = new Map<PersonalSocialOrImPointType, string[]>();
+  for (const [platform, set] of buckets) {
+    out.set(platform, [...set]);
+  }
+  return out;
 }
 
 /** 非社媒来源页 URL 归一键（忽略 www、大小写主机名、尾斜杠与 fragment），用于判断两次观测是否来自同一页面。 */
@@ -177,7 +510,12 @@ export function personObservedPages(person: PersonObservation): Set<string> {
   return pages;
 }
 
-export type PersonalChannel = { type: 'email' | 'phone' | 'linkedin'; value: string };
+export type PersonalChannel = {
+  type: PersonalContactPointType;
+  value: string;
+  phoneType?: string | null;
+  phoneExt?: string | null;
+};
 
 export function verifiedChannels(person: PersonObservation): PersonalChannel[] {
   const result: PersonalChannel[] = [];
@@ -189,19 +527,39 @@ export function verifiedChannels(person: PersonObservation): PersonalChannel[] {
     if (p.type === 'email' && p.catchAllClass === 'not_catch_all' &&
         ['personal','other'].includes(p.emailType ?? '') && isPersonalMailbox(value))
       result.push({ type: 'email', value });
-    if (p.type === 'phone' && p.phoneType === 'mobile') result.push({type: 'phone', value});
-    if (p.type === 'linkedin') result.push({type: 'linkedin', value});
+    if (p.type === 'phone' && p.phoneType === 'mobile') {
+      result.push({ type: 'phone', value, phoneType: p.phoneType, phoneExt: p.phoneExt });
+    }
+    if (p.type === 'whatsapp') result.push({ type: 'whatsapp', value });
+    if (p.type === 'linkedin') result.push({ type: 'linkedin', value });
+    if (p.type === 'xing') result.push({ type: 'xing', value });
   }
   return result;
 }
 
 export function carriesChannel(person: PersonObservation, channel: PersonalChannel): boolean {
-  return person.contactPoints.some(p => p.type === channel.type &&
-    normalizedChannel(p.type, p.value) === channel.value);
+  const channelNorm = normalizedChannel(channel.type, channel.value) ?? channel.value;
+  const incomingExt = channel.type === 'phone' ? normalizeContactPhoneExt(channel.phoneExt) : undefined;
+  return person.contactPoints.some((p) => {
+    if (p.type !== channel.type) return false;
+    const pointNorm = normalizedChannel(p.type, p.value);
+    if (pointNorm !== channelNorm) return false;
+    if (channel.type === 'phone' && incomingExt) {
+      const existingExt = normalizeContactPhoneExt(p.phoneExt);
+      if (existingExt && existingExt !== incomingExt) return false;
+    }
+    return true;
+  });
 }
 
 export function sameChannel(a: PersonalChannel, b: PersonalChannel): boolean {
-  return a.type === b.type && a.value === b.value;
+  if (a.type !== b.type || a.value !== b.value) return false;
+  if (a.type === 'phone') {
+    const extA = normalizeContactPhoneExt(a.phoneExt);
+    const extB = normalizeContactPhoneExt(b.phoneExt);
+    if (extA && extB && extA !== extB) return false;
+  }
+  return true;
 }
 
 export function isPersonalMailbox(email: string): boolean {
@@ -233,7 +591,7 @@ export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceI
     where: { workspaceId, companyId, id: contactId },
     select: { id: true, fullName: true, title: true, primarySourceUrl: true, contactPoints: { select: {
       id: true, type: true, value: true, sourceType: true, status: true, verificationState: true,
-      catchAllClass: true, verifiedAt: true, emailType: true, phoneType: true,
+      catchAllClass: true, verifiedAt: true, emailType: true, phoneType: true, phoneExt: true,
       verificationMethod: true, sourceUrl: true,
     } } },
   });

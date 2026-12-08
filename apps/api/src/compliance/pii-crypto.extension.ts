@@ -12,6 +12,7 @@ import {
   isEncryptedPii,
   PII_PURPOSE,
 } from './pii-crypto';
+import { CONTACT_POINT_NON_PII_TYPES } from '../discovery/contact-channel-types';
 
 /**
  * 收口⑥ PII 透明加解密（Prisma v6 **client extension**）。挂在 PrismaService 上 →
@@ -22,9 +23,9 @@ import {
 interface FieldSpec {
   field: string;
   purpose: string;
-  /** contact_point：value 仅当同记录 type ∈ piiTypes 时加密（external_id 非 PII 不加密）。 */
+  /** contact_point：除 nonPiiTypes（仅 external_id）外，其余所有 type 一律强制加密。 */
   typeField?: string;
-  piiTypes?: ReadonlySet<string>;
+  nonPiiTypes?: ReadonlySet<string>;
   /** where 复合键名（contact_point 的 contactId_type_value）。 */
   compositeWhereKey?: string;
 }
@@ -38,7 +39,7 @@ const SPECS: Record<string, FieldSpec> = {
     field: 'value',
     purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
     typeField: 'type',
-    piiTypes: new Set(['email', 'phone', 'linkedin']),
+    nonPiiTypes: CONTACT_POINT_NON_PII_TYPES,
     compositeWhereKey: 'contactId_type_value',
   },
 };
@@ -83,9 +84,17 @@ function encryptRecord(
   const r = rec as Record<string, unknown>;
   const v = r[spec.field];
   if (typeof v !== 'string') return;
-  if (spec.piiTypes) {
+  if (spec.nonPiiTypes) {
     const t = r[spec.typeField as string];
-    if (typeof t !== 'string' || !spec.piiTypes.has(t)) return; // 无 type 上下文 / 非 PII → 不加密
+    if (typeof t === 'string') {
+      if (spec.nonPiiTypes.has(t)) return; // external_id 非 PII → 不加密
+    } else if (isEncryptedPii(v)) {
+      return; // 密钥轮换等更新已加密密文且未携带 type 时透传
+    } else {
+      throw new Error(
+        'PII_TYPE_REQUIRED: type is required when writing plaintext contact_point.value',
+      );
+    }
   }
   const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
   if (!workspaceId) {
@@ -110,9 +119,9 @@ function encryptWhere(
     encryptRecord(w[spec.compositeWhereKey], spec, whereWs);
   }
   if (typeof w[spec.field] === 'string') {
-    if (spec.piiTypes) {
+    if (spec.nonPiiTypes) {
       const t = w[spec.typeField as string];
-      if (typeof t !== 'string' || !spec.piiTypes.has(t)) return;
+      if (typeof t !== 'string' || spec.nonPiiTypes.has(t)) return;
     }
     if (!whereWs) {
       throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII lookup');
@@ -186,10 +195,10 @@ function decryptRecord(
   const r = rec as Record<string, unknown>;
   const v = r[spec.field];
   if (typeof v !== 'string') return;
-  if (spec.piiTypes) {
+  if (spec.nonPiiTypes) {
     const t = r[spec.typeField as string];
     if (typeof t === 'string') {
-      if (!spec.piiTypes.has(t)) return; // external_id 等非 PII 类型不解密
+      if (spec.nonPiiTypes.has(t)) return; // external_id 非 PII 类型不解密
     } else if (!isEncryptedPii(v)) {
       return; // 未 select type 列且非密文时无法判定是否为 external_id，不误判
     }
@@ -366,7 +375,7 @@ export const piiExtension = Prisma.defineExtension({
       };
       return ctx.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
-        return runWithWorkspacePiiContext(workspaceId, () => fn(tx));
+        return runWithWorkspacePiiContext(workspaceId, async () => await fn(tx));
       }, options);
     },
     /** NestJS 生命周期（$extends 会剥掉，故在 client 组件重挂，保持既有连接行为）。 */

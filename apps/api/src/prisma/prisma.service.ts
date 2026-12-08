@@ -97,7 +97,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     assertCandidateTenantAccess(workspaceId);
     return this.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
-      return runWithWorkspacePiiContext(workspaceId, () => fn(tx));
+      return runWithWorkspacePiiContext(workspaceId, async () => await fn(tx));
     }, options);
   }
 }

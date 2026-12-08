@@ -168,7 +168,23 @@ export interface ProviderContactRecord {
   /** A directory observation can only attach to this existing roster member. */
   expectedContactId?: string;
   phone?: string;
+  /** 电话细分类型（mobile | landline | voip | toll_free | unknown）。 */
+  phoneType?: import('./contact-channel-types').ContactPhoneType;
+  /** 纯数字分机号（1～8 位）。 */
+  phoneExt?: string;
+  /** 个人商务 WhatsApp（E.164 号码或官方 wa.me/message 短链）。 */
+  whatsapp?: string;
   linkedin?: string;
+  /** 个人 XING 职业主页（https://www.xing.com/profile/...）。 */
+  xing?: string;
+  /** 其他个人商务 IM / 社媒联系点（wechat / telegram / line / zalo / viber / kakao / instagram / facebook / x / tiktok / vk）。 */
+  additionalPoints?: ReadonlyArray<{
+    readonly type: Exclude<
+      import('./contact-channel-types').PersonalContactPointType,
+      'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing'
+    >;
+    readonly value: string;
+  }>;
   /** 买家委员会角色分类（decision_maker/economic_buyer/technical_buyer/influencer/…），仅决策人源提供。 */
   buyingRole?: string;
   /** 是否命中卖方 ICP 目标角色（由 sellerContext 判定）。 */

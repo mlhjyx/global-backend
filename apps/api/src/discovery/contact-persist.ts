@@ -3,8 +3,23 @@ import { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from './web-origin';
-import { carriesChannel, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
-import { resolvePersonIdentity, resolveSameCompanyNamedPerson, PersonResolveHit } from './person-identity';
+import {
+  carriesChannel,
+  loadCompanyPeople,
+  loadCompanySharedPhoneAndWhatsappNumbers,
+  normalizedChannel,
+  recordRegistryObservation,
+  registryPointValues,
+  similarNames,
+  type PersonalChannel,
+} from './person-binding';
+import { hasSufficientNameForNameOnlyMerge, resolvePersonIdentity, resolveSameCompanyNamedPerson, PersonResolveHit } from './person-identity';
+import {
+  isContactPointPiiType,
+  normalizeContactPhoneExt,
+  normalizeContactPhoneType,
+  type ContactPhoneType,
+} from './contact-channel-types';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
   encryptPii,
@@ -157,8 +172,9 @@ function emailDataClass(email: string): 'amber' | 'red' {
 }
 
 /**
- * S5（#1327 裁定）：领英联系点与社媒个人主页 URL 绝不以明文落入 `source_url` / `primary_source_url`；
- * 官网、名录与官方工商等非个人主页 URL 对 email / phone / external_id 统一写入。
+ * S5（#1327 裁定）+ 联系方式全覆盖 PR-1：
+ * 领英联系点与所有个人社媒/直联 IM URL 绝不以明文落入 `source_url` / `primary_source_url`；
+ * 官网、名录与官方工商等非个人主页 URL 对其余联系点统一安全写入。
  */
 function pointSourceUrlFor(
   type: string,
@@ -166,10 +182,7 @@ function pointSourceUrlFor(
 ): string | undefined {
   if (type === 'linkedin') return undefined;
   if (type === 'email') return safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
-  if (type === 'phone' || type === 'external_id') {
-    return safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
-  }
-  return undefined;
+  return safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
 }
 
 /** 是否存在人工（provider_key='operator'）核实过的身份/职位结论；存在时自动发现不得覆盖角色与归属列。 */
@@ -457,6 +470,12 @@ export async function persistDiscoveredContacts(
   const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(locked[0].attributes));
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
+  const companySharedNumbers = await loadCompanySharedPhoneAndWhatsappNumbers(
+    tx,
+    args.workspaceId,
+    args.company.id,
+    locked[0].country,
+  );
   const runContactIds = getSameRunContactIds(tx, args.workspaceId, args.company.id);
   let countryBackfillChecked = false;
   for (const candidate of args.contacts) {
@@ -465,9 +484,30 @@ export async function persistDiscoveredContacts(
       skippedInvalid += 1;
       continue;
     }
-    const c = { ...candidate, title,
+    const phoneType = normalizeContactPhoneType(candidate.phoneType);
+    const phoneExt = normalizeContactPhoneExt(candidate.phoneExt);
+    const whatsapp = candidate.whatsapp
+      ? (normalizedChannel('whatsapp', candidate.whatsapp) ?? undefined)
+      : undefined;
+    const xing = candidate.xing
+      ? (normalizedChannel('xing', candidate.xing) ?? undefined)
+      : undefined;
+    const additionalPoints = (candidate.additionalPoints ?? [])
+      .map((item) => {
+        const value = normalizedChannel(item.type, item.value);
+        return value ? { type: item.type, value } : null;
+      })
+      .filter((item): item is { type: Exclude<PersonalChannel['type'], 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing'>; value: string } => item !== null);
+    const c = {
+      ...candidate,
+      title,
       phone: candidate.phone ? normalizedChannel('phone', candidate.phone) ?? candidate.phone : undefined,
-      linkedin: candidate.linkedin ? normalizedChannel('linkedin', candidate.linkedin) ?? candidate.linkedin : undefined };
+      phoneType,
+      phoneExt,
+      whatsapp,
+      linkedin: candidate.linkedin ? normalizedChannel('linkedin', candidate.linkedin) ?? candidate.linkedin : undefined,
+      xing,
+    };
     const email = c.email ? (canonicalizeSuppressionValue('email', c.email) ?? undefined) : undefined;
     // An adapter-provided email is a system-boundary input. If it is present but cannot be
     // canonicalized, fail closed for the whole candidate rather than materializing the named
@@ -484,10 +524,22 @@ export async function persistDiscoveredContacts(
     // 解析前置：本公司是否已有同一人（同 companyId 内分层匹配）？
     // externalIds（待办 3：CH officer id…）→ Tier 0 精确并（同一董事跨源/跨时间稳定命中）。
     const registryValues = registryPointValues(args.adapterKey, c.externalIds);
-    const channels = [
+    const channels: PersonalChannel[] = [
       ...(email ? [{ type: 'email' as const, value: email }] : []),
-      ...(c.phone ? [{ type: 'phone' as const, value: c.phone }] : []),
+      ...(c.phone
+        ? [
+            {
+              type: 'phone' as const,
+              value: c.phone,
+              ...(c.phoneType ? { phoneType: c.phoneType } : {}),
+              ...(c.phoneExt ? { phoneExt: c.phoneExt } : {}),
+            },
+          ]
+        : []),
+      ...(c.whatsapp ? [{ type: 'whatsapp' as const, value: c.whatsapp }] : []),
       ...(c.linkedin ? [{ type: 'linkedin' as const, value: c.linkedin }] : []),
+      ...(c.xing ? [{ type: 'xing' as const, value: c.xing }] : []),
+      ...additionalPoints,
     ];
     const { hit: candidateHit, ambiguous } = await resolvePersonIdentity(tx, {
       people,
@@ -591,10 +643,13 @@ export async function persistDiscoveredContacts(
         provenance,
         clusterKey,
       });
-      const observedPoints: { type: string; value?: string }[] = [
+      const observedPoints: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
         { type: 'email', value: email },
-        { type: 'phone', value: c.phone },
+        { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+        { type: 'whatsapp', value: c.whatsapp },
         { type: 'linkedin', value: c.linkedin },
+        { type: 'xing', value: c.xing },
+        ...additionalPoints,
         ...registryValues.map((value) => ({ type: 'external_id', value })),
       ];
       for (const p of observedPoints) {
@@ -607,6 +662,8 @@ export async function persistDiscoveredContacts(
           value: p.value,
           observedAt,
           ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
+          ...(p.type === 'phone' && p.phoneType ? { phoneType: p.phoneType } : {}),
+          ...(p.type === 'phone' && p.phoneExt ? { phoneExt: p.phoneExt } : {}),
         });
       }
       runContactIds.add(existingObserved.id);
@@ -625,6 +682,7 @@ export async function persistDiscoveredContacts(
           registryValues,
           sourcePages: [c.sourcePage, c.emailSourcePage],
           sameRunContactIds: runContactIds,
+          companySharedNumbers,
         })
       : null;
     const effectiveHit = hit ?? namedHit;
@@ -656,10 +714,13 @@ export async function persistDiscoveredContacts(
 
     // 身份源须声明署名义务许可（CH=OGL-UK-3.0…）；未声明的正式源回退 licensed。
     const evidenceLicense = resolveEvidenceLicense(c.license, args.adapterKey);
-    const points: { type: string; value?: string }[] = [
+    const points: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
       { type: 'email', value: email },
-      { type: 'phone', value: c.phone },
+      { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+      { type: 'whatsapp', value: c.whatsapp },
       { type: 'linkedin', value: c.linkedin },
+      { type: 'xing', value: c.xing },
+      ...additionalPoints,
       // external_id 点（value=`${scheme}:${value}`，与 person-identity Tier 0 查法一致，小写比对）——
       // 写上后，下次同源/跨源同人经 Tier 0 精确并（不再靠人名模糊）。
       ...registryValues.map(value => ({ type: 'external_id', value })),
@@ -694,6 +755,8 @@ export async function persistDiscoveredContacts(
           : observationSourceType,
         observedAt,
         ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
+        ...(p.type === 'phone' && p.phoneType ? { phoneType: p.phoneType } : {}),
+        ...(p.type === 'phone' && p.phoneExt ? { phoneExt: p.phoneExt } : {}),
         ...(p.type === 'email'
           ? {
               emailType: c.expectedContactId && args.adapterKey === 'directory'
@@ -712,9 +775,8 @@ export async function persistDiscoveredContacts(
           : {}),
       });
       if (p.type === 'external_id') await recordRegistryObservation(tx,args.workspaceId,contactId,p.value);
-      // 收口⑥：field_evidence 是同一 PII 的第二副本——PII 值加密落库（确定性，与 contact_point 密文一致），
-      // 并落 dataClass 分级（email 按职能/人名分 amber/red，phone/linkedin red）。
-      const isPii = p.type === 'email' || p.type === 'phone' || p.type === 'linkedin';
+      // 收口⑥ + PR-1 加密护栏反转：除 external_id 外全部联系点均为 PII，密文落库并标红（email 职能箱按 amber）。
+      const isPii = isContactPointPiiType(p.type);
       const dataClass = isPii ? (p.type === 'email' ? emailDataClass(p.value) : 'red') : 'green';
       await tx.fieldEvidence.create({
         data: {
@@ -941,9 +1003,34 @@ export async function persistDiscoveredContacts(
 }
 
 function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {
-  return JSON.stringify(['observation/v1', args.company.id, args.adapterKey,
-      c.observationRef ?? c.sourcePage ?? c.externalId, c.externalId, c.fullName, email, c.title, c.phone, c.linkedin,
-      c.department, c.seniority, c.externalIds, c.emailSourcePage, c.buyingRole, c.isTargetRole, c.personalData]);
+  const parts: unknown[] = [
+    'observation/v1',
+    args.company.id,
+    args.adapterKey,
+    c.observationRef ?? c.sourcePage ?? c.externalId,
+    c.externalId,
+    c.fullName,
+    email,
+    c.title,
+    c.phone,
+    c.linkedin,
+    c.department,
+    c.seniority,
+    c.externalIds,
+    c.emailSourcePage,
+    c.buyingRole,
+    c.isTargetRole,
+    c.personalData,
+  ];
+  if (
+    c.phoneExt ||
+    c.whatsapp ||
+    c.xing ||
+    (c.additionalPoints && c.additionalPoints.length > 0)
+  ) {
+    parts.push(c.phoneExt ?? null, c.whatsapp ?? null, c.xing ?? null, c.additionalPoints ?? null);
+  }
+  return JSON.stringify(parts);
 }
 
 interface ContactWriteProvenanceContext {
@@ -1024,6 +1111,7 @@ async function mergeIntoContact(
   const existing = await tx.canonicalContact.findUnique({
     where: { id: contactId },
     select: {
+      fullName: true,
       title: true,
       seniority: true,
       department: true,
@@ -1078,6 +1166,15 @@ async function mergeIntoContact(
     }
 
     const patch: Prisma.CanonicalContactUpdateInput = {};
+    if (
+      !operatorLocked &&
+      existing.fullName &&
+      !hasSufficientNameForNameOnlyMerge(existing.fullName) &&
+      hasSufficientNameForNameOnlyMerge(c.fullName) &&
+      similarNames(existing.fullName, c.fullName)
+    ) {
+      patch.fullName = c.fullName;
+    }
     if (titleDecision.nextTitle !== undefined) {
       patch.title = titleDecision.nextTitle;
     }
