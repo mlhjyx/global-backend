@@ -16,6 +16,7 @@ node_modules
 **/*service-account*.json
 **/*credentials*.json
 **/*.pem
+!apps/api/src/adapters/tls/ccadb-intermediates.pem
 **/*.key
 **/id_rsa*
 **/id_ed25519*

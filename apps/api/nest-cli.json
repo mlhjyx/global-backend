@@ -12,6 +12,18 @@
       {
         "include": "patents/data/*.gz",
         "outDir": "dist"
+      },
+      {
+        "include": "adapters/tls/*.pem",
+        "outDir": "dist"
+      },
+      {
+        "include": "adapters/tls/*.json",
+        "outDir": "dist"
+      },
+      {
+        "include": "adapters/tls/NOTICE.md",
+        "outDir": "dist"
       }
     ]
   }

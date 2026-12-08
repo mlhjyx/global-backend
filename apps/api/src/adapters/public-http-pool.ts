@@ -1,7 +1,8 @@
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import type { Socket } from 'node:net';
-import { TLSSocket } from 'node:tls';
+import { TLSSocket, type SecureContext } from 'node:tls';
+import { getPublicWebSecureContext } from './tls/public-web-tls-context';
 import type { PinnedPublicUrl } from './url-guard';
 
 /** Identity is minted by a server-side operation and never reconstructed from a URL or tenant ID. */
@@ -20,6 +21,7 @@ interface Slot {
   scope: PublicHttpScope;
   origin: string;
   pins: string;
+  secureContext?: SecureContext;
   agent: HttpAgent;
   busy: boolean;
   retired: boolean;
@@ -61,16 +63,23 @@ function samePeer(socket: Socket, target: PinnedPublicUrl): boolean {
 }
 
 /** Exclusive lease. Node never queues another request on the agent or assigns an unchecked free socket. */
-export function leasePublicHttpAgent(scope: PublicHttpScope | undefined, target: PinnedPublicUrl,
-  method: string, headers: Record<string, string>) {
+export function leasePublicHttpAgent(
+  scope: PublicHttpScope | undefined,
+  target: PinnedPublicUrl,
+  method: string,
+  headers: Record<string, string>,
+  secureContext?: SecureContext,
+) {
   if (!scope || process.env.PUBLIC_HTTP_KEEPALIVE === '0' || method === 'POST' ||
       !poolableHeaders(headers)) return;
   const origin = target.url.origin;
   const pins = JSON.stringify(target.addresses.map(a => [a.family, a.address]).sort());
+  const effectiveSecureContext =
+    target.url.protocol === 'https:' ? (secureContext ?? getPublicWebSecureContext()) : undefined;
   let chosen: Slot | undefined;
   for (const slot of slots) {
     if (slot.scope !== scope || slot.origin !== origin) continue;
-    if (slot.pins !== pins) { retire(slot); continue; }
+    if (slot.pins !== pins || slot.secureContext !== effectiveSecureContext) { retire(slot); continue; }
     if (slot.busy || slot.retired) continue;
     const sockets = Object.values(slot.agent.freeSockets).flat();
     if (sockets.length !== 1 || !sockets[0] || !samePeer(sockets[0], target)) retire(slot);
@@ -79,8 +88,22 @@ export function leasePublicHttpAgent(scope: PublicHttpScope | undefined, target:
   if (!chosen) {
     if (slots.size >= 32 || [...slots].filter(s => s.origin === origin).length >= 2) return;
     const options = { keepAlive: true, maxSockets: 1, maxFreeSockets: 1 };
-    chosen = { scope, origin, pins, busy: false, retired: false,
-      agent: target.url.protocol === 'https:' ? new HttpsAgent({ ...options, maxCachedSessions: 0 }) : new HttpAgent(options) };
+    chosen = {
+      scope,
+      origin,
+      pins,
+      secureContext: effectiveSecureContext,
+      busy: false,
+      retired: false,
+      agent:
+        target.url.protocol === 'https:'
+          ? new HttpsAgent({
+              ...options,
+              maxCachedSessions: 0,
+              secureContext: effectiveSecureContext,
+            })
+          : new HttpAgent(options),
+    };
     slots.add(chosen);
   }
   const slot = chosen;

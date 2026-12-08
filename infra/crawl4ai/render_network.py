@@ -1,16 +1,127 @@
 """Request-owned Chromium network policy. Only the pinning proxy can reach an origin."""
 import asyncio
 import base64
+import datetime as dt
 import json
 import logging
 import os
+import re
+import ssl
+import threading
+import warnings
 from contextlib import suppress
 from playwright.async_api import Error as BrowserError
 from fnmatch import fnmatchcase
 
 import httpx
+from cryptography import x509
+from cryptography.utils import CryptographyDeprecationWarning
 from fastapi import HTTPException
 from egress_broker import ALLOW_INTERNAL, ALLOW_INSECURE_TLS, get_egress_proxy
+
+PUBLIC_WEB_CA_BUNDLE = "/app/public-web-ca-bundle.pem"
+_PEM_CERT_BLOCK_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----"
+)
+_SSL_CONTEXT_DAILY_REFRESH = dt.timedelta(days=1)
+_SSL_CONTEXT_LOCK = threading.Lock()
+_PUBLIC_WEB_SSL_NEXT_REFRESH_AT = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+
+
+def _is_self_signed_cert(cert: x509.Certificate) -> bool:
+    if cert.subject != cert.issuer:
+        return False
+    try:
+        aki = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
+        ski = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
+        if aki.key_identifier is not None and ski.digest is not None:
+            return aki.key_identifier == ski.digest
+    except x509.ExtensionNotFound:
+        pass
+    try:
+        cert.verify_directly_issued_by(cert)
+        return True
+    except ValueError:
+        # Legacy SHA-1 self-signed roots raise ValueError("Unsupported signature algorithm")
+        # in cryptography>=43; subject == issuer with no conflicting AKI/SKI is self-signed.
+        return True
+    except Exception:
+        return False
+
+
+def _load_filtered_ca_bundle(
+    cafile: str = PUBLIC_WEB_CA_BUNDLE,
+    now: dt.datetime | None = None,
+) -> tuple[str, dt.datetime]:
+    """Loads the public-web CA bundle and drops any expired intermediate certificates.
+
+    OpenSSL trusted-first validation can pick an expired bundled intermediate over a
+    valid renewed twin sent by the server; filtering at startup and on scheduled refresh
+    prevents stale intermediates from breaking valid sites.
+    """
+    current = now or dt.datetime.now(dt.timezone.utc)
+    raw = open(cafile, encoding="utf-8").read()
+    kept_blocks: list[str] = []
+    earliest_intermediate_expiry: dt.datetime | None = None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CryptographyDeprecationWarning)
+        for match in _PEM_CERT_BLOCK_RE.finditer(raw):
+            block = match.group(0).strip() + "\n"
+            cert = x509.load_pem_x509_certificate(block.encode("ascii"))
+            if _is_self_signed_cert(cert):
+                kept_blocks.append(block)
+                continue
+            if cert.not_valid_after_utc <= current or cert.not_valid_before_utc > current:
+                continue
+            kept_blocks.append(block)
+            if (
+                earliest_intermediate_expiry is None
+                or cert.not_valid_after_utc < earliest_intermediate_expiry
+            ):
+                earliest_intermediate_expiry = cert.not_valid_after_utc
+
+    if not kept_blocks:
+        raise RuntimeError(f"Public-web CA bundle at {cafile} yielded zero usable certificates")
+
+    next_refresh = current + _SSL_CONTEXT_DAILY_REFRESH
+    if earliest_intermediate_expiry is not None and earliest_intermediate_expiry < next_refresh:
+        next_refresh = earliest_intermediate_expiry
+    return "".join(kept_blocks), next_refresh
+
+
+def _build_public_web_ssl_context(
+    cafile: str = PUBLIC_WEB_CA_BUNDLE,
+    now: dt.datetime | None = None,
+) -> ssl.SSLContext:
+    cadata, _next_refresh = _load_filtered_ca_bundle(cafile=cafile, now=now)
+    ctx = ssl.create_default_context(cadata=cadata)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+    return ctx
+
+
+def _refresh_public_web_ssl_context(force: bool = False) -> ssl.SSLContext:
+    global _PUBLIC_WEB_SSL_CONTEXT, _PUBLIC_WEB_SSL_NEXT_REFRESH_AT
+    now = dt.datetime.now(dt.timezone.utc)
+    if not force and now < _PUBLIC_WEB_SSL_NEXT_REFRESH_AT:
+        return _PUBLIC_WEB_SSL_CONTEXT
+    with _SSL_CONTEXT_LOCK:
+        now = dt.datetime.now(dt.timezone.utc)
+        if not force and now < _PUBLIC_WEB_SSL_NEXT_REFRESH_AT:
+            return _PUBLIC_WEB_SSL_CONTEXT
+        cadata, next_refresh = _load_filtered_ca_bundle(PUBLIC_WEB_CA_BUNDLE, now=now)
+        ctx = ssl.create_default_context(cadata=cadata)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+        _PUBLIC_WEB_SSL_CONTEXT = ctx
+        _PUBLIC_WEB_SSL_NEXT_REFRESH_AT = next_refresh
+        return _PUBLIC_WEB_SSL_CONTEXT
+
+
+_PUBLIC_WEB_SSL_CONTEXT = _refresh_public_web_ssl_context(force=True)
 
 
 class _HideRenderRequestUrls(logging.Filter):
@@ -50,8 +161,14 @@ class RenderNetwork:
         proxy = get_egress_proxy()
         if not proxy or ALLOW_INTERNAL or ALLOW_INSECURE_TLS:
             raise HTTPException(503, "Render pinning proxy unavailable")
-        self.client = httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False,
-            limits=httpx.Limits(max_connections=1, max_keepalive_connections=0), timeout=8)
+        self.client = httpx.AsyncClient(
+            proxy=proxy,
+            trust_env=False,
+            follow_redirects=False,
+            verify=_refresh_public_web_ssl_context(),
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+            timeout=8,
+        )
         self.lock = asyncio.Lock()
         self.status = None
         self.seed_started = False

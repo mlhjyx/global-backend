@@ -86,6 +86,14 @@ Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run
 
 配置值接受 1,000 到 3,600,000 ms。成功规则缓存 1 小时。单次查询的执行尝试最多保存 128 条页回执。关闭开关恢复原读页调用路径，已保存的诊断按到期时间继续清除。
 
+### 公网抓取中间证书补全与受限 AIA
+
+公网网页抓取（`public-http-pool.ts`、`guarded-http.ts`）与 Crawl4AI 渲染代理（`infra/crawl4ai/render_network.py`）使用离线生成的 CCADB 公开中间 CA 证书包补全源站漏发的商业中间证书，不放宽根证书、主机名或有效期校验，绝不设置全局 `NODE_EXTRA_CA_CERTS`，也不影响 PostgreSQL、Redis 与内部 mTLS 连接。
+
+- **信任根与运行时防过期**：Node 侧仅信任运行镜像内置根证书，并在 API / Worker 启动时预热校验证书包（缺失或哈希不符直接阻断启动），按包内最早到期时间或每 24 小时自动重建上下文剔除过期中间证书；Crawl4AI 侧严格保持 `certifi` 根集合不变，在镜像构建、容器启动及运行期均自动剔除过期中间证书。
+- **固定月度更新节奏**：每月（每 30 天）在钉死的运行镜像 Node 中执行 `scripts/update-ccadb-intermediates.mts`（联动 CCADB 全部/吊销/收录根三份报表与 Mozilla OneCRL，存档源快照并用 `--now` 固定构建时间），通过常规 PR 审合随镜像发版，不在运行容器内联网热拉 CSV。
+- **受限 AIA 兜底与关闭步骤**：离线包未命中且仅报缺签发者错误时，默认启用 1 层受限 AIA 拉取（商业 CA 闭合白名单、公网单播 IP 钉扎、64 KiB、独立 3 秒预算、验签到受信任根、零 PII 计数日志 `[tls-aia]`）。如需关闭 AIA 退化为纯离线证书包：在宿主 `.secrets/backend-runtime.env` 中设置 `TLS_AIA_FETCH_ENABLED=false`，随后重启 `api` 与 `worker` 服务即可生效。
+
 ## 事件交付与 `LeadQualifiedPackage`
 
 Outbox 事件的路由以 [event-registry.ts](../../apps/api/src/relay/event-registry.ts) 为唯一真值：

@@ -25,6 +25,7 @@ import { PORTAL_INTRO_MARKDOWN } from './docs/portal-intro';
 import { OPERATION_DESCRIPTIONS } from './docs/operation-descriptions';
 import { resolveDevFastLane } from './runtime/dev-fast-lane';
 import { enforceJudgeModelRouting } from './ai-tasks/task-registry';
+import { warmupPublicWebTlsTrustStore } from './adapters/tls/public-web-tls-context';
 
 /** The filled weekly CSV: UTF-8 text, one export back, bounded. */
 const CSV_BODY_ROUTE = '/api/v1/reports/weekly/feedback';
@@ -220,6 +221,9 @@ async function bootstrap(): Promise<void> {
     artifactRoot: resolve(__dirname),
     env: process.env,
   });
+  // Fail startup loudly if the packaged CCADB public-web intermediate bundle is missing or tampered,
+  // and pay the one-time X.509 verification cost at boot rather than stalling the first HTTPS crawl.
+  warmupPublicWebTlsTrustStore();
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true,
   });
