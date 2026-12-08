@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -24,6 +24,8 @@ import {
   type PatentEntityKind,
   type ShellPenetrationMethod,
 } from './patent-name-normalizer';
+import { warmupCjkReadingsIndex } from './patent-cjk-readings';
+import { warmupRorNonCompanyIndex } from './patent-ror-index';
 
 export type PatentSubsetAvailability =
   | 'ready'
@@ -357,7 +359,7 @@ function resolveEffectiveStatementTimeoutMs(
  *  - 超时或异常一律捕获并平稳降级（`degraded_query_error` / `SKIPPED_SUBSET_UNAVAILABLE`），绝不向外抛错或长期占用连接。
  */
 @Injectable()
-export class PatentSubsetQueryService {
+export class PatentSubsetQueryService implements OnModuleInit {
   private readonly logger = new Logger(PatentSubsetQueryService.name);
   private cachedAvailability: {
     expiresAt: number;
@@ -368,6 +370,14 @@ export class PatentSubsetQueryService {
   private lastDegradedErrorAlertAt = 0;
 
   constructor(private readonly prisma: PrismaService) {}
+
+  onModuleInit(): void {
+    const ror = warmupRorNonCompanyIndex();
+    const cjk = warmupCjkReadingsIndex();
+    this.logger.log(
+      `Preloaded patent lexicons: ROR (${ror.entryCount} entries, ${ror.durationMs}ms), Unihan CJK readings (${cjk.entryCount} entries, ${cjk.durationMs}ms)`,
+    );
+  }
 
   clearAvailabilityCache(): void {
     this.cachedAvailability = null;
@@ -806,6 +816,8 @@ export class PatentSubsetQueryService {
             r.name_norm,
             r.raw_name_variants,
             r.effective_country,
+            undefined,
+            r.total_pub_count,
           ).isNonCorporate,
       );
       const truncated = filteredRows.length > limit || (rows.length >= fetchLimit && filteredRows.length === limit);
@@ -1132,6 +1144,7 @@ export class PatentSubsetQueryService {
               raw_name_variants: string[];
               effective_country: string;
               entity_kind: PatentEntityKind;
+              total_pub_count: number;
               applicant_cnt: number;
               examiner_cnt: number;
               unknown_cnt: number;
@@ -1257,6 +1270,7 @@ export class PatentSubsetQueryService {
               d.raw_name_variants,
               COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
               d.entity_kind,
+              d.total_pub_count,
               bc.applicant_cnt,
               bc.examiner_cnt,
               bc.unknown_cnt,
@@ -1274,6 +1288,8 @@ export class PatentSubsetQueryService {
             r.name_norm,
             r.raw_name_variants,
             r.effective_country,
+            undefined,
+            r.total_pub_count,
           ).isNonCorporate,
       );
       const truncated =

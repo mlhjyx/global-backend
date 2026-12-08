@@ -2223,6 +2223,7 @@ export function matchCanonicalCompanyToPatentAssignees(
       cand.rawNameVariants,
       cand.resolvedCountry,
       cand.rawNameVariants.length === 0 ? cand.hasLegalForm : undefined,
+      cand.totalPubCount,
     );
     if (
       cand.isNaturalPerson ||

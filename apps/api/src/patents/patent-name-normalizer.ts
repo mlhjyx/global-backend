@@ -12,11 +12,31 @@
  *  6. 自然人申请人与发明人姓名归一（兼容 EPO/WIPO「姓, 名」倒置写法），供 P0 PR-4 本地发明人源与删除定位共用。
  */
 
+import {
+  CJK_NON_PERSON_ENTITY_RE,
+  UNAMBIGUOUS_GIVEN_NAMES,
+  WIKIDATA_SECONDARY_GIVEN_NAMES,
+} from './patent-given-names';
+import { matchesHanziAssigneeToRomanizedInventor } from './patent-cjk-readings';
+import {
+  CJK_LEGAL_PREFIX_LIST,
+  CJK_LEGAL_SUFFIX_LIST,
+  ELF_COMMERCIAL_LEGAL_CODES,
+  ELF_NONPROFIT_PUBLIC_LEGAL_CODES,
+  LEGAL_PREFIX_MAP,
+  LEGAL_SUFFIX_MAP,
+  MAX_LEGAL_PREFIX_TOKENS,
+  MAX_LEGAL_SUFFIX_TOKENS,
+} from './patent-legal-forms-elf';
+import { isKnownRorNonCompanyName } from './patent-ror-index';
+
 export type PatentEntityKind =
   | 'corporate'
   | 'ip_holding_shell'
   | 'university_institute'
   | 'natural_person';
+
+export type NaturalPersonSource = 'inventor_match' | 'self_assigned' | 'name_only';
 
 export type ShellPenetrationMethod =
   | 'family_co_assignee'
@@ -38,6 +58,7 @@ export interface NormalizedPatentAssignee {
   readonly hasLegalForm: boolean;
   readonly entityKind: PatentEntityKind;
   readonly isNaturalPerson: boolean;
+  readonly naturalPersonSource: NaturalPersonSource | null;
   readonly isShellCandidate: boolean;
   readonly aliasNorms: string[];
 }
@@ -55,6 +76,10 @@ export interface NormalizeAssigneeOptions {
   /** 本件或同族专利的发明人姓名列表（支持无序词集合比对，如 `MUELLER HANS` 对 `Hans Müller`） */
   readonly inventorNames?: ReadonlyArray<string>;
   readonly inventorCountries?: ReadonlyArray<InventorCountryCount>;
+  /** 可选：同族共同申请企业所在国别（用于 CH/NL/IE 零本土全邻国发明人壳的独立信号佐证） */
+  readonly familyCoAssigneeCountries?: ReadonlySet<string> | ReadonlyArray<string>;
+  /** 可选：该申请人行的累计公开专利数（用于高产量保护：>= 30 且无发明人比对/自报证据时不做 name_only 自然人改判） */
+  readonly totalPubCount?: number | null;
 }
 
 export const TARGET_BUYER_COUNTRIES = new Set<string>([
@@ -100,387 +125,186 @@ export const SHELL_JURISDICTIONS_HOLDING = new Set<string>(['CH', 'NL', 'IE']);
 
 // 台湾专利局（TIPO）常见的外商国籍前缀（剥除后不单独视作法定商业后缀）
 const TIPO_FOREIGN_FIRM_PREFIX_RE =
-  /^(?:英屬開曼群島|英屬維京群島|英屬百慕達|日|美|德|法|英|荷|韓|義|加|澳|奧|荷蘭|瑞士|南韓|義大利|加拿大|瑞典|芬蘭|丹麥|比利時|奧地利|西班牙|盧森堡|愛爾蘭|新加坡|香港|開曼|薩摩亞|以色列|挪威|波蘭|墨西哥|大陸)商\s*/u;
+  /^(?:英屬開曼群島|英屬維京群島|英屬百慕達|開曼群島|列支敦斯登|沙烏地阿拉伯|澳大利亞|紐西蘭|新加坡|荷蘭|瑞士|南韓|韓國|義大利|意大利|加拿大|瑞典|芬蘭|丹麥|比利時|奧地利|西班牙|盧森堡|愛爾蘭|香港|開曼|薩摩亞|以色列|挪威|波蘭|墨西哥|大陸|巴貝多|巴哈馬|賽普勒斯|馬爾他|捷克|匈牙利|葡萄牙|希臘|俄羅斯|巴西|印度|馬來西亞|泰國|土耳其|南非|模里西斯|阿聯|冰島|日|美|德|法|英|荷|韓|義|加|澳|奧|瑞)商\s*/u;
+
+// 邮件收件前缀（c/o / care of），必须在去标点前基于原始写法剥离，避免误伤人名或公司缩写 `C O`
+const CARE_OF_PREFIX_RE = /^\s*(?:c\s*\/\s*o|care\s+of)\s+/iu;
+
+// 德语/英语登记法域尾注（如 `n. d. Ges. d. Staates Delaware`、`a corporation of the state of ...`）
+const LEGAL_ORIGIN_TAIL_RE =
+  /\s+(?:n\s+d\s+ges\s+d\s+staates|nach\s+den\s+gesetzen\s+des\s+(?:staates|landes|bundesstaates)|eingetragen\s+nach\s+dem\s+recht|a\s+(?:corporation|company|limited\s+liability\s+company|partnership)\s+(?:of|organized\s+under\s+the\s+laws\s+of))\s+.+$/u;
+
+// 美国商号别称尾注（`DBA ...` / `d/b/a ...` / `doing business as ...` / `trading as ...`）
+const DBA_TAIL_RE = /\s+(?:d\s+b\s+a|dba|doing\s+business\s+as|trading\s+as)\s+(.+)$/u;
+
+// 美国 Series LLC / Series LP 系列尾缀（如 `SYLABS IP HOLDINGS LLC SERIES F`）
+const SERIES_LLC_TAIL_RE =
+  /\b(llc|l\s+l\s+c|limited\s+liability\s+company|lp|l\s+p|limited\s+partnership)\s+series\s+[a-z0-9]{1,8}$/u;
+
+// 商业法人法定后缀之后附带的 ISO-2 国家码尾缀（如 `Doco International B.V. NL`）
+const TRAILING_COUNTRY_AFTER_LEGAL_RE =
+  /\b(gmbh|ag|kgaa|se|b\s+v|bv|n\s+v|nv|s\s+a\s+r\s+l|sarl|s\s+a\s+s|sas|s\s+p\s+a|spa|s\s+r\s+l|srl|s\s+a|sa|s\s+l|sl|s\s+l\s+u|slu|ltd|limited|inc|incorporated|corp|corporation|llc|l\s+l\s+c|plc|ab|oy|oyj|aps|sagl|dac|clg|ulc|sp\s+z\s+o\s+o|d\s+o\s+o|doo)\s+(?:nl|de|ch|us|uk|gb|fr|it|es|be|at|se|lu|ie|ca|jp|au|sg|kr|cn|tw|pl|mx|dk|no|fi|cz|sk|hu|pt|il|br|in|rs|hr|si)$/u;
+
+// 意大利人合公司法定结构（Codice Civile art. 2314：`... S.A.S. DI <合伙人> & C.` / `... S.N.C. DI <合伙人>`）
+const ITALIAN_PARTNERSHIP_DI_TAIL_RE =
+  /\b(s\s+a\s+s|sas|s\s+n\s+c|snc|s\s+a\s+p\s+a|sapa)\s+di\s+.+$/u;
+
+// 法国法定公司全称后附带的企业宗旨条款（如 `L'Air Liquide, Société Anonyme pour l'étude et l'exploitation...`）
+const FRENCH_PURPOSE_POUR_TAIL_RE =
+  /\b(societe\s+anonyme|societe\s+par\s+actions\s+simplifiee|societe\s+a\s+responsabilite\s+limitee)\s+pour\s+.+$/u;
+
+// 德语复合两合公司带业务限定词结构（如 `GmbH & Co. Betrieb KG`、`GmbH & Co. Verwaltungs KG`）
+const GERMAN_COMPOUND_CO_MODIFIER_KG_RE =
+  /\b(?:gmbh|ag|se|ug)\s*(?:&|und|u)\s*co\s+(?:[a-z]+\s+){1,2}(?:kgaa|kg|ohg)$/u;
 
 // 商业法人法定后缀之后附带的内部知识产权/专利部门尾缀（如 `EMS CHEMIE AG INTELLECTUAL PROPERTY MAN`）
 const TRAILING_IP_DEPARTMENT_AFTER_LEGAL_RE =
   /\b(gmbh\s*(?:&|und|u)\s*co\s+kg|gmbh|ag|kgaa|se|ltd|limited|inc|incorporated|corp|corporation|llc|plc|b\s*v|bv|n\s*v|nv|s\s*a\s*s|sas|s\s*a\s*r\s*l|sarl|s\s*p\s*a|spa|s\s*r\s*l|srl|s\s*a|sa|ab|oy|oyj|k\s*k|kk)\s+(?:intellectual\s+property(?:\s+(?:man(?:agement)?|dept|department|rights?|division|group|office|services?))?|ip\s+(?:dept|department|division|management|office)|patents?\s+(?:dept|department|division|office|management)|patentabteilung|gewerblicher\s+rechtsschutz)$/u;
 
-interface LegalFormRule {
-  readonly pattern: RegExp;
-  readonly code: string;
-  readonly position: 'suffix' | 'prefix';
-}
+const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
-// 先长后短排列，确保复合后缀（如 GmbH & Co. KG、S.A. de C.V.、Sp. z o.o.）整段剥离。
-const LEGAL_FORM_RULES: ReadonlyArray<LegalFormRule> = [
-  // 德奥瑞复合与全称形式
-  {
-    pattern: /\bgesellschaft\s+mit\s+beschr(?:ae|a)nkter\s+haftung\s*(?:&|und|u)\s*co\s+kommanditgesellschaft$/u,
-    code: 'gmbh & co. kg',
-    position: 'suffix',
-  },
-  { pattern: /\bgmbh\s*(?:&|und|u)\s*co\s+kgaa$/u, code: 'gmbh & co. kgaa', position: 'suffix' },
-  { pattern: /\bgmbh\s*(?:&|und|u)\s*co\s+ohg$/u, code: 'gmbh & co. ohg', position: 'suffix' },
-  { pattern: /\bgmbh\s*(?:&|und|u)\s*co\s+kg$/u, code: 'gmbh & co. kg', position: 'suffix' },
-  { pattern: /\bse\s*(?:&|und|u)\s*co\s+kgaa$/u, code: 'se & co. kgaa', position: 'suffix' },
-  { pattern: /\bse\s*(?:&|und|u)\s*co\s+kg$/u, code: 'se & co. kg', position: 'suffix' },
-  { pattern: /\bag\s*(?:&|und|u)\s*co\s+kg$/u, code: 'ag & co. kg', position: 'suffix' },
-  { pattern: /\bag\s*(?:&|und|u)\s*co\s+ohg$/u, code: 'ag & co. ohg', position: 'suffix' },
-  {
-    pattern: /\bunternehmergesellschaft\s+haftungsbeschr(?:ae|a)nkt$/u,
-    code: 'ug (haftungsbeschraenkt)',
-    position: 'suffix',
-  },
-  {
-    pattern: /\bug\s+haftungsbeschr(?:ae|a)nkt$/u,
-    code: 'ug (haftungsbeschraenkt)',
-    position: 'suffix',
-  },
-  {
-    pattern: /\bgesellschaft\s+mit\s+beschr(?:ae|a)nkter\s+haftung$/u,
-    code: 'gmbh',
-    position: 'suffix',
-  },
-  { pattern: /\bkommanditgesellschaft\s+auf\s+aktien$/u, code: 'kgaa', position: 'suffix' },
-  { pattern: /\baktiengesellschaft$/u, code: 'ag', position: 'suffix' },
-  { pattern: /\bkommanditgesellschaft$/u, code: 'kg', position: 'suffix' },
-  { pattern: /\boffene\s+handelsgesellschaft$/u, code: 'ohg', position: 'suffix' },
-  { pattern: /\beingetragene\s+genossenschaft$/u, code: 'eg', position: 'suffix' },
-  { pattern: /\beingetragener\s+verein$/u, code: 'e.v.', position: 'suffix' },
-  { pattern: /\bges\s+m\s+b\s+h$/u, code: 'gmbh', position: 'suffix' },
-  { pattern: /\bg\s+m\s+b\s+h$/u, code: 'gmbh', position: 'suffix' },
-  // 墨西哥与西班牙复合形式
-  {
-    pattern: /\bsociedad\s+anonima\s+promotora\s+de\s+inversion\s+de\s+capital\s+variable$/u,
-    code: 's.a.p.i. de c.v.',
-    position: 'suffix',
-  },
-  { pattern: /\bs\s*a\s*p\s*i\s+de\s+c\s*v$/u, code: 's.a.p.i. de c.v.', position: 'suffix' },
-  {
-    pattern: /\bsociedad\s+anonima\s+bursatil\s+de\s+capital\s+variable$/u,
-    code: 's.a.b. de c.v.',
-    position: 'suffix',
-  },
-  { pattern: /\bs\s*a\s*b\s+de\s+c\s*v$/u, code: 's.a.b. de c.v.', position: 'suffix' },
-  {
-    pattern: /\bsociedad\s+anonima\s+de\s+capital\s+variable$/u,
-    code: 's.a. de c.v.',
-    position: 'suffix',
-  },
-  { pattern: /\bs\s*a\s+de\s+c\s*v$/u, code: 's.a. de c.v.', position: 'suffix' },
-  {
-    pattern: /\bsociedad\s+de\s+responsabilidad\s+limitada\s+de\s+capital\s+variable$/u,
-    code: 's. de r.l. de c.v.',
-    position: 'suffix',
-  },
-  { pattern: /\bs\s+de\s+r\s*l\s+de\s+c\s*v$/u, code: 's. de r.l. de c.v.', position: 'suffix' },
-  { pattern: /\bsociedad\s+de\s+responsabilidad\s+limitada$/u, code: 's. de r.l.', position: 'suffix' },
-  { pattern: /\bs\s+de\s+r\s*l$/u, code: 's. de r.l.', position: 'suffix' },
-  { pattern: /\bsociedad\s+anonima\s+unipersonale?$/u, code: 's.a.u.', position: 'suffix' },
-  { pattern: /\bsociedad\s+limitada\s+unipersonal$/u, code: 's.l.u.', position: 'suffix' },
-  { pattern: /\bsociedad\s+cooperativa$/u, code: 's.coop.', position: 'suffix' },
-  { pattern: /\bsociedad\s+limitada$/u, code: 's.l.', position: 'suffix' },
-  { pattern: /\bsociedad\s+anonima$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /\bs\s+coop$/u, code: 's.coop.', position: 'suffix' },
-  { pattern: /\bscoop$/u, code: 's.coop.', position: 'suffix' },
-  // 法国、卢森堡与比利时形式
-  {
-    pattern: /\bsociete\s+par\s+actions\s+simplifiee\s+unipersonnelle$/u,
-    code: 's.a.s.u.',
-    position: 'suffix',
-  },
-  { pattern: /\bsociete\s+par\s+actions\s+simplifiee$/u, code: 's.a.s.', position: 'suffix' },
-  { pattern: /\bsociete\s+a\s+responsabilite\s+limitee$/u, code: 's.a.r.l.', position: 'suffix' },
-  { pattern: /\bsociete\s+anonyme$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /\bsociete\s+en\s+nom\s+collectif$/u, code: 's.n.c.', position: 'suffix' },
-  { pattern: /\bs\s+a\s+s\s+u$/u, code: 's.a.s.u.', position: 'suffix' },
-  { pattern: /\bs\s+a\s+r\s+l$/u, code: 's.a r.l.', position: 'suffix' },
-  { pattern: /\bs\s+a\s+s$/u, code: 's.a.s.', position: 'suffix' },
-  // 意大利形式
-  {
-    pattern: /\bsocieta\s+a\s+responsabilita\s+limitata\s+semplificata$/u,
-    code: 's.r.l.s.',
-    position: 'suffix',
-  },
-  { pattern: /\bsocieta\s+a\s+responsabilita\s+limitata(?:\s+unipersonale)?$/u, code: 's.r.l.', position: 'suffix' },
-  { pattern: /\bsocieta\s+per\s+azioni(?:\s+unipersonale)?$/u, code: 's.p.a.', position: 'suffix' },
-  { pattern: /\bsocieta\s+cooperativa(?:\s+a\s+r\s+l)?$/u, code: 's.c.a r.l.', position: 'suffix' },
-  { pattern: /\bsoc\s+coop(?:\s+a\s+r\s+l)?$/u, code: 's.coop.', position: 'suffix' },
-  { pattern: /\bs\s+r\s+l\s+s$/u, code: 's.r.l.s.', position: 'suffix' },
-  { pattern: /\bs\s+c\s+a\s+r\s+l$/u, code: 's.c.a r.l.', position: 'suffix' },
-  { pattern: /\bs\s+r\s+l(?:\s+unipersonale)?$/u, code: 's.r.l.', position: 'suffix' },
-  { pattern: /\bs\s+p\s+a(?:\s+unipersonale)?$/u, code: 's.p.a.', position: 'suffix' },
-  // 荷兰形式
-  {
-    pattern: /\bbesloten\s+vennootschap\s+met\s+beperkte\s+aansprakelijkheid$/u,
-    code: 'b.v.',
-    position: 'suffix',
-  },
-  { pattern: /\bbesloten\s+vennootschap$/u, code: 'b.v.', position: 'suffix' },
-  { pattern: /\bnaamloze\s+vennootschap$/u, code: 'n.v.', position: 'suffix' },
-  { pattern: /\bvennootschap\s+onder\s+firma$/u, code: 'v.o.f.', position: 'suffix' },
-  { pattern: /\bb\s+v$/u, code: 'b.v.', position: 'suffix' },
-  { pattern: /\bn\s+v$/u, code: 'n.v.', position: 'suffix' },
-  { pattern: /\bv\s+o\s+f$/u, code: 'v.o.f.', position: 'suffix' },
-  // 波兰与中东欧形式
-  {
-    pattern: /\bspolka\s+z\s+ograniczona\s+odpowiedzialnoscia(?:\s+sp\s*k)?$/u,
-    code: 'sp. z o.o.',
-    position: 'suffix',
-  },
-  { pattern: /\bsp\s+z\s+o\s+o(?:\s+sp\s+k)?$/u, code: 'sp. z o.o.', position: 'suffix' },
-  { pattern: /\bspolka\s+akcyjna$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /\bspol\s+s\s+r\s+o$/u, code: 's.r.o.', position: 'suffix' },
-  { pattern: /\bs\s+r\s+o$/u, code: 's.r.o.', position: 'suffix' },
-  // 英美加澳新马爱尔兰形式
-  { pattern: /\bpublic\s+limited\s+company$/u, code: 'plc', position: 'suffix' },
-  { pattern: /\bprivate\s+limited\s+company$/u, code: 'ltd', position: 'suffix' },
-  { pattern: /\bcompany\s+limited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
-  { pattern: /\bco\s+limited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
-  { pattern: /\blimited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
-  { pattern: /\bprivate\s+unlimited\s+company$/u, code: 'ulc', position: 'suffix' },
-  { pattern: /\bpublic\s+unlimited\s+company$/u, code: 'ulc', position: 'suffix' },
-  { pattern: /\bunlimited\s+company$/u, code: 'ulc', position: 'suffix' },
-  { pattern: /\blimited\s+liability\s+partnership$/u, code: 'llp', position: 'suffix' },
-  { pattern: /\blimited\s+liability\s+company$/u, code: 'llc', position: 'suffix' },
-  { pattern: /\blimited\s+partnership$/u, code: 'lp', position: 'suffix' },
-  { pattern: /\bco\s+ltd$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /\bco\s+lid$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /\bcompany\s+limited$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /\bpty\s+ltd$/u, code: 'pty. ltd.', position: 'suffix' },
-  { pattern: /\bpvt\s+ltd$/u, code: 'pvt. ltd.', position: 'suffix' },
-  { pattern: /\bpte\s+ltd$/u, code: 'pte. ltd.', position: 'suffix' },
-  { pattern: /\bsdn\s+bhd$/u, code: 'sdn. bhd.', position: 'suffix' },
-  { pattern: /\bl\s+l\s+c$/u, code: 'llc', position: 'suffix' },
-  { pattern: /\bl\s+l\s+p$/u, code: 'llp', position: 'suffix' },
-  { pattern: /\bp\s+l\s+c$/u, code: 'plc', position: 'suffix' },
-  // 北欧形式（含前缀 AB / Oy / Aktiebolaget）
-  { pattern: /\bab\s+publ$/u, code: 'ab (publ)', position: 'suffix' },
-  { pattern: /\bpubl\s+ab$/u, code: 'ab (publ)', position: 'suffix' },
-  { pattern: /\baktiebolaget$/u, code: 'ab', position: 'suffix' },
-  { pattern: /\baktiebolag$/u, code: 'ab', position: 'suffix' },
-  { pattern: /^aktiebolaget\s+/u, code: 'ab', position: 'prefix' },
-  { pattern: /^ab\s+(?=[a-z0-9]{2,})/u, code: 'ab', position: 'prefix' },
-  { pattern: /^oy\s+(?=[a-z0-9]{2,})/u, code: 'oy', position: 'prefix' },
-  { pattern: /\banpartsselskab$/u, code: 'aps', position: 'suffix' },
-  { pattern: /\baktieselskab$/u, code: 'a/s', position: 'suffix' },
-  { pattern: /\bosakeyhtio$/u, code: 'oy', position: 'suffix' },
-  { pattern: /\ba\s+s$/u, code: 'a/s', position: 'suffix' },
-  // 日韩与中文法定形式（前后缀）
-  { pattern: /\bkabushiki\s+kaisha$/u, code: 'kabushiki kaisha', position: 'suffix' },
-  { pattern: /^kabushiki\s+kaisha\s+/u, code: 'kabushiki kaisha', position: 'prefix' },
-  { pattern: /\bkabushikigaisha$/u, code: 'kabushiki kaisha', position: 'suffix' },
-  { pattern: /^kabushikigaisha\s+/u, code: 'kabushiki kaisha', position: 'prefix' },
-  { pattern: /\bgodo\s+kaisha$/u, code: 'godo kaisha', position: 'suffix' },
-  { pattern: /^godo\s+kaisha\s+/u, code: 'godo kaisha', position: 'prefix' },
-  { pattern: /\byugen\s+kaisha$/u, code: 'yugen kaisha', position: 'suffix' },
-  { pattern: /^yugen\s+kaisha\s+/u, code: 'yugen kaisha', position: 'prefix' },
-  { pattern: /\bchusik\s+hoesa$/u, code: 'chusik hoesa', position: 'suffix' },
-  { pattern: /^chusik\s+hoesa\s+/u, code: 'chusik hoesa', position: 'prefix' },
-  { pattern: /\bjusikhoesa$/u, code: 'chusik hoesa', position: 'suffix' },
-  { pattern: /^jusikhoesa\s+/u, code: 'chusik hoesa', position: 'prefix' },
-  { pattern: /股份有限公司$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /有限责任公司$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /有限公司$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /株式会社$/u, code: 'kabushiki kaisha', position: 'suffix' },
-  { pattern: /^株式会社\s*/u, code: 'kabushiki kaisha', position: 'prefix' },
-  { pattern: /有限会社$/u, code: 'yugen kaisha', position: 'suffix' },
-  { pattern: /^有限会社\s*/u, code: 'yugen kaisha', position: 'prefix' },
-  { pattern: /合同会社$/u, code: 'godo kaisha', position: 'suffix' },
-  { pattern: /^合同会社\s*/u, code: 'godo kaisha', position: 'prefix' },
-  { pattern: /주식회사$/u, code: 'chusik hoesa', position: 'suffix' },
-  { pattern: /^주식회사\s*/u, code: 'chusik hoesa', position: 'prefix' },
-  { pattern: /유한회사$/u, code: 'yuhan hoesa', position: 'suffix' },
-  // 韩文（KIPO）与日文片假名常见外商法定后缀音译
-  { pattern: /(?:^|\s)게엠베하\s+(?:운트|앤드)\s+코\s+카게$/u, code: 'gmbh & co. kg', position: 'suffix' },
-  { pattern: /(?:^|\s)(?:씨오|코)\s+엘티디$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /(?:^|\s)컴퍼니\s+리미티드$/u, code: 'co., ltd.', position: 'suffix' },
-  { pattern: /(?:^|\s)(?:인코포레이티드|인코퍼레이티드|아이엔씨)$/u, code: 'inc.', position: 'suffix' },
-  { pattern: /(?:^|\s)게엠베하$/u, code: 'gmbh', position: 'suffix' },
-  { pattern: /(?:^|\s)(?:코포레이션|코퍼레이션|코프)$/u, code: 'corp.', position: 'suffix' },
-  { pattern: /(?:^|\s)(?:리미티드|엘티디)$/u, code: 'ltd.', position: 'suffix' },
-  { pattern: /(?:^|\s)엘엘씨$/u, code: 'llc', position: 'suffix' },
-  { pattern: /(?:^|\s)엘엘피$/u, code: 'llp', position: 'suffix' },
-  { pattern: /(?:^|\s)피엘씨$/u, code: 'plc', position: 'suffix' },
-  { pattern: /(?:^|\s)에스에이알엘$/u, code: 's.a r.l.', position: 'suffix' },
-  { pattern: /(?:^|\s)에스에이에스$/u, code: 's.a.s.', position: 'suffix' },
-  { pattern: /(?:^|\s)에스피에이$/u, code: 's.p.a.', position: 'suffix' },
-  { pattern: /(?:^|\s)에스알엘$/u, code: 's.r.l.', position: 'suffix' },
-  { pattern: /(?:^|\s)에스에이$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /(?:^|\s)비브이$/u, code: 'b.v.', position: 'suffix' },
-  { pattern: /(?:^|\s)엔브이$/u, code: 'n.v.', position: 'suffix' },
-  { pattern: /(?:^|\s)아게$/u, code: 'ag', position: 'suffix' },
-  { pattern: /(?:^|\s)에이비$/u, code: 'ab', position: 'suffix' },
-  { pattern: /(?:^|\s)コーポレーション$/u, code: 'corp.', position: 'suffix' },
-  { pattern: /(?:^|\s)ゲーエムベーハー$/u, code: 'gmbh', position: 'suffix' },
-  { pattern: /(?:^|\s)リミテッド$/u, code: 'ltd.', position: 'suffix' },
-  { pattern: /(?:^|\s)インク$/u, code: 'inc.', position: 'suffix' },
-  { pattern: /(?:^|\s)エルエルシー$/u, code: 'llc', position: 'suffix' },
-  { pattern: /\bk\s+k$/u, code: 'k.k.', position: 'suffix' },
-  // 单段通用缩写后缀（最后匹配）
-  { pattern: /\bsocietas\s+europaea$/u, code: 'se', position: 'suffix' },
-  { pattern: /\bincorporated$/u, code: 'inc.', position: 'suffix' },
-  { pattern: /\bcorporation$/u, code: 'corp.', position: 'suffix' },
-  { pattern: /\blimited$/u, code: 'ltd.', position: 'suffix' },
-  { pattern: /\bcompany$/u, code: 'co.', position: 'suffix' },
-  { pattern: /\bgmbh$/u, code: 'gmbh', position: 'suffix' },
-  { pattern: /\bkgaa$/u, code: 'kgaa', position: 'suffix' },
-  { pattern: /\bohg$/u, code: 'ohg', position: 'suffix' },
-  { pattern: /\bmbh$/u, code: 'mbh', position: 'suffix' },
-  { pattern: /\bsasu$/u, code: 's.a.s.u.', position: 'suffix' },
-  { pattern: /\bsarl$/u, code: 's.a r.l.', position: 'suffix' },
-  { pattern: /\beurl$/u, code: 'e.u.r.l.', position: 'suffix' },
-  { pattern: /\bsprl$/u, code: 's.p.r.l.', position: 'suffix' },
-  { pattern: /\bbvba$/u, code: 'b.v.b.a.', position: 'suffix' },
-  { pattern: /\bsrls$/u, code: 's.r.l.s.', position: 'suffix' },
-  { pattern: /\bscarl$/u, code: 's.c.a r.l.', position: 'suffix' },
-  { pattern: /\bsrl$/u, code: 's.r.l.', position: 'suffix' },
-  { pattern: /\bspa$/u, code: 's.p.a.', position: 'suffix' },
-  { pattern: /\bsas$/u, code: 's.a.s.', position: 'suffix' },
-  { pattern: /\bsnc$/u, code: 's.n.c.', position: 'suffix' },
-  { pattern: /\bslu$/u, code: 's.l.u.', position: 'suffix' },
-  { pattern: /\bsau$/u, code: 's.a.u.', position: 'suffix' },
-  { pattern: /\bplc$/u, code: 'plc', position: 'suffix' },
-  { pattern: /\bclg$/u, code: 'clg', position: 'suffix' },
-  { pattern: /\bulc$/u, code: 'ulc', position: 'suffix' },
-  { pattern: /\bllc$/u, code: 'llc', position: 'suffix' },
-  { pattern: /\bllp$/u, code: 'llp', position: 'suffix' },
-  { pattern: /\binc$/u, code: 'inc.', position: 'suffix' },
-  { pattern: /\bcorp$/u, code: 'corp.', position: 'suffix' },
-  { pattern: /\bltd$/u, code: 'ltd.', position: 'suffix' },
-  { pattern: /\bltda$/u, code: 'ltda', position: 'suffix' },
-  { pattern: /\baps$/u, code: 'aps', position: 'suffix' },
-  { pattern: /\boyj$/u, code: 'oyj', position: 'suffix' },
-  { pattern: /\basa$/u, code: 'asa', position: 'suffix' },
-  { pattern: /\bkft$/u, code: 'kft', position: 'suffix' },
-  { pattern: /\bzrt$/u, code: 'zrt', position: 'suffix' },
-  { pattern: /\bsro$/u, code: 's.r.o.', position: 'suffix' },
-  { pattern: /\be\s+v$/u, code: 'e.v.', position: 'suffix' },
-  { pattern: /\bs\s+a$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /\bs\s+l$/u, code: 's.l.', position: 'suffix' },
-  { pattern: /\bl\s+p$/u, code: 'lp', position: 'suffix' },
-  { pattern: /\bag$/u, code: 'ag', position: 'suffix' },
-  { pattern: /\bse$/u, code: 'se', position: 'suffix' },
-  { pattern: /\bkg$/u, code: 'kg', position: 'suffix' },
-  { pattern: /\bbv$/u, code: 'b.v.', position: 'suffix' },
-  { pattern: /\bnv$/u, code: 'n.v.', position: 'suffix' },
-  { pattern: /\bab$/u, code: 'ab', position: 'suffix' },
-  { pattern: /\boy$/u, code: 'oy', position: 'suffix' },
-  { pattern: /\bsa$/u, code: 's.a.', position: 'suffix' },
-  { pattern: /\bsl$/u, code: 's.l.', position: 'suffix' },
-  { pattern: /\bkk$/u, code: 'k.k.', position: 'suffix' },
-  { pattern: /\bco$/u, code: 'co.', position: 'suffix' },
+// M1：法国法域专属前缀（仅在 FR/BE/LU/MC/CH 剥离，避免误伤 US 自然人 `Earl Smith` 或 US 企业 `Selas Heat Tech`）
+const FRENCH_LEGAL_PREFIXES = new Set<string>([
+  'earl',
+  'gaec',
+  'sas',
+  'sasu',
+  'sarl',
+  'eurl',
+  'selarl',
+  'selas',
+  'selasu',
+  'selafa',
+]);
+const FRENCH_LEGAL_PREFIX_COUNTRIES = new Set<string>(['FR', 'BE', 'LU', 'MC', 'CH']);
+
+// S4：多轮剥后缀在首轮之后仅允许剥除 `&`/`co`/`company` 结构的复合后缀，避免误把 `Allure Medical Spa PLLC` 的 `spa` 当 S.p.A. 剥掉
+const SECOND_PASS_CO_SUFFIXES = new Set<string>([
+  'co',
+  'company',
+  '& co',
+  'and co',
+  'und co',
+  '& cie',
+]);
+
+// 法语前缀 SAS 的防误伤词（避免把 `SAS Institute`、`SAS Group` 剥成 `institute` / `group`）
+const SAS_PREFIX_BLOCK_NEXT_TOKENS = new Set<string>([
+  'institute',
+  'software',
+  'airline',
+  'airlines',
+  'group',
+  'holding',
+  'holdings',
+]);
+
+// 长法定词 1 编辑距离拼写容错（仅针对 >= 11 字母无英语近邻词的法定全称与 limited 常见误拼）
+const FUZZY_LONG_LEGAL_WORDS: ReadonlyArray<readonly [string, string]> = [
+  ['corporation', 'corp.'],
+  ['incorporated', 'inc.'],
+  ['aktiengesellschaft', 'ag'],
+  ['kommanditgesellschaft', 'kg'],
 ];
 
-const COMMERCIAL_LEGAL_CODES = new Set<string>([
-  'gmbh & co. kg',
-  'gmbh & co. kgaa',
-  'gmbh & co. ohg',
-  'se & co. kgaa',
-  'se & co. kg',
-  'ag & co. kg',
-  'ag & co. ohg',
-  'ug (haftungsbeschraenkt)',
-  'gmbh',
-  'kgaa',
-  'ag',
-  'kg',
-  'ohg',
-  'mbh',
-  'se',
-  's.a.p.i. de c.v.',
-  's.a.b. de c.v.',
-  's.a. de c.v.',
-  's. de r.l. de c.v.',
-  's. de r.l.',
-  's.a.u.',
-  's.l.u.',
-  's.coop.',
-  's.l.',
-  's.a.',
-  's.a.s.u.',
-  's.a.s.',
-  's.a r.l.',
-  'e.u.r.l.',
-  's.p.r.l.',
-  'b.v.b.a.',
-  's.c.a r.l.',
-  's.r.l.s.',
-  's.r.l.',
-  's.p.a.',
-  's.n.c.',
-  'b.v.',
-  'n.v.',
-  'v.o.f.',
-  'sp. z o.o.',
-  's.r.o.',
-  'plc',
-  'clg',
-  'ulc',
-  'ltd',
-  'ltd.',
-  'llc',
-  'llp',
-  'lp',
-  'co., ltd.',
-  'pty. ltd.',
-  'pvt. ltd.',
-  'pte. ltd.',
-  'sdn. bhd.',
-  'inc.',
-  'corp.',
-  'co.',
-  'ltda',
-  'ab (publ)',
-  'ab',
-  'aps',
-  'a/s',
-  'oyj',
-  'oy',
-  'asa',
-  'kft',
-  'zrt',
-  'kabushiki kaisha',
-  'godo kaisha',
-  'yugen kaisha',
-  'chusik hoesa',
-  'yuhan hoesa',
-  'k.k.',
+const LIMITED_COMMON_TYPOS = new Set<string>([
+  'limiited',
+  'limted',
+  'limtied',
+  'limietd',
+  'limitted',
+  'lmited',
+  'lmitied',
+  'limied',
 ]);
+
+const COMMERCIAL_LEGAL_CODES: ReadonlySet<string> = ELF_COMMERCIAL_LEGAL_CODES;
+const NONPROFIT_PUBLIC_LEGAL_CODES: ReadonlySet<string> = ELF_NONPROFIT_PUBLIC_LEGAL_CODES;
 
 // 高校科研院所与公立机构词根（§4.2 第 5 步，严格要求学术/公共机构限定，且存在任何商业法人后缀时一律不判院所）
 const UNIVERSITY_INSTITUTE_RE =
-  /(?:^|\s)(?:ue?niversit\w*|universidad\w*|uniwersytet\w*|univerzit\w*|egyetem\w*|yliopisto\w*|\w*korkeakoul\w*|hoegskol\w*|hogskol\w*|hoeyskol\w*|hoejskol\w*|univ|graduate\s+school|medical\s+school|school\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|public\s+health|mines|optics|physics|chemistry)|(?:faculty|fakultaet|faculte|facultad|facolta)\s+(?:of|fuer|de|di)|rektoerluegue|rektorlugu|rektoraat|rectorado|reitoria|politecnico\s+(?:di|de|nacional)|ecole\s+polytechnique|polytechnic\s+(?:university|institute|inst|school|college)|politechnika\w*|technische\s+hochschul\w*|fachhochschul\w*|hochschul\w*|(?:imperial|university|kings|trinity|boston|dartmouth|baylor|medical)\s+college|college\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|agriculture|arts|london)|(?:national|natl|federal|state|royal|public|scientific|research|technology|technological|technical|medical|cancer|clinical|agricultural|forestry|meteorological|geological|nuclear|atomic|aerospace|marine|oceanographic|politecnico|polytechnic|fraunhofer|max\s+planck|leibniz|helmholtz|forschungs|wetenschappelijk|onderzoeks|vlaams|nederlands|deutsches|schweizerisches|franzoesisches|kaiser|bayerisches)\s+institu(?:t(?:e|es|s|o|os|et|t|en)?|ut(?:ti)?)|research\s+[\p{L}-]+\s+institute|(?:institu(?:t(?:e|es|o|et|t)?|ut(?:ti)?)|istitut[oi]|instytut\w*)\s+(?:of|for|fuer|fur|de|des|du|d|di|voor|national\w*|nacional|nazionale|federale?|royal|superiore|superieur|public|scientifique|central|italiano|mexicano|politecnico|technologii|badawczy|naukowy|fizyki|chemii|biologii|medycyny|elektroniki|informatyki|metalurgii|mechaniki)|\w*forschungsinstitut\w*|(?:nat|national|natl|res|research|scient|scientific|med|medical|tech|technol)\s+inst|inst\s+(?:of|for|fuer|de|des|du|di|der|nat|national|res|research|scient|tech|technol)|(?:centre|center|centro|zentrum)\s+(?:scient\w*|de\s+recherche\w*|for\s+research|of\s+research|national\w*|natl|hospitalier\w*|d\s+etude\w*|technique\s+(?:des|de|du|d)|tecnologico|di\s+ricerca|de\s+investigacion\w*|de\s+pesquisa|de\s+desarrollo|de\s+ingenieria\s+y\s+desarrollo|voor\s+onderzoek|f(?:ue|u)r\s+forschung)|(?:national|scientific|scientifique|energy|forschungs|onderzoeks|ricerca|investigacion)\s+research\s+(?:centre|center|centro|zentrum)|research\s+(?:centre|center)\s+(?:of|for)|(?:scientific|scientifique|research|forschungs|onderzoeks|ricerca|investigacion)\s+(?:council|foundation|academy|society|organisation|organization|agency|board|trust)|fraunhofer|max\s+planck|helmholtz\w*|forschungszentrum|cnrs|commissariat\s+a\s+l\s+energie\s+atomique|inria|inserm|inrae|consiglio\s+nazionale\s+delle\s+ricerche|csic|consejo\s+superior\s+de\s+investigaciones\s+cientificas|consejo\s+nacional|eth\s+zue?rich|eidgenoessische\s+technische\s+hochschule|epfl|ecole\s+(?:nationale|normale|centrale|des\s+mines|des\s+ponts|superieure|d\s+ingenieurs|pratique|federale)|academy\s+of\s+(?:sciences?|medicine|engineering|technology|agricultural|military)|academia\s+(?:sinica|de\s+ciencias|nacional)|academie\s+des\s+sciences|akademie\s+der\s+wissenschaften|akademia\s+(?:nauk|gorniczo|morska|medyczna)|(?:chinese|russian|polish|hungarian|czech|slovak|bulgarian|austrian|swedish|national|royal)\s+academy|national\s+laborator\w*|laboratoire\s+(?:national|central|de\s+recherche)|riken|aist|kaist|postech|csiro|universitaetsklinikum|universitaetsmedizin|(?:university|teaching|children(?:\s+s)?|general|memorial|national)\s+hospital|hospital\s+(?:of|for|universit\w*|clinico|central|general|infantil)|hopital\s+universitaire|hopitaux\s+de|assistance\s+publique|azienda\s+ospedalier\w*|azienda\s+sanitaria|stichting|(?:research|science|scientific|medical|health|cancer|university|alumni|national)\s+(?:research\s+)?foundation|foundation\s+(?:for|of)\s+(?:research|science|medical|health|the\s+university)|stiftung\s+f(?:ue|u)r\s+(?:wissenschaft|forschung|medizin)|gemeente|waterschap|hoogheemraadschap|wetterskip|city\s+council|borough\s+council|county\s+council|nhs|regents\s+of|board\s+of\s+(?:trustees|regents|supervisors|governors)|trustees\s+of|curators\s+of|chancellor\s+masters\s+and\s+scholars|president\s+and\s+fellows\s+of|rector\s+and\s+visitors\s+of|governors\s+of\s+the\s+university|ministry\s+of|ministere\s+de|ministerio\s+de|ministerium\s+f(?:ue|u)r|department\s+of\s+(?:health|energy|defense|agriculture|commerce|veterans)|secretary\s+of\s+(?:the\s+)?(?:army|navy|air\s+force|health|energy|defense)|bundesanstalt|physikalisch\s+technische\s+bundesanstalt|ayuntamiento\s+de|comune\s+di|daigaku|daigakuin|kenkyusho|kenkyujo|kenkyu\s+sho|kenkyu\s+jo|kenkyuin|kenkyu\s+kiko|gakuen|gakuin|daehak\w*|daehakgyo|yeonguwon|yeonguso|daxue|yanjiusuo|yanjiuyuan)(?:\s|$)|国立大学|國立大學|公立大学|公立大學|私立大学|私立大學|大学|大學|大学院|大學院|大学校|大學校|学校法人|學校法人|学園|學園|高等専門学校|研究所|研究院|研究中心|研究機構|研究机构|研究開発法人|研究开发法人|独立行政法人|科学技術振興機構|産業技術総合研究所|理化学研究所|科学院|科學院|工程院|ユニバーシティ|산학협력단|대학교|대학|연구원|연구소|과학기술원|과학원|대학병원/u;
+  /(?:^|\s)(?:ue?niversit\w*|universidad\w*|uniwersytet\w*|univerzit\w*|egyetem\w*|yliopisto\w*|\w*korkeakoul\w*|hoegskol\w*|hogskol\w*|hoeyskol\w*|hoejskol\w*|univ|graduate\s+school|medical\s+school|school\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|public\s+health|mines|optics|physics|chemistry)|(?:county|city|unified|independent|public|regional|municipal|central|metro\w*|community)?\s*school\s+distr(?:ict)?|board\s+of\s+education|public\s+schools?|(?:faculty|fakultaet|faculte|facultad|facolta)\s+(?:of|fuer|de|di)|rektoerluegue|rektorlugu|rektoraat|rectorado|reitoria|politecnico\s+(?:di|de|nacional)|ecole\s+polytechnique|polytechnic\s+(?:university|institute|inst|school|college)|politechnika\w*|technische\s+hochschul\w*|fachhochschul\w*|hochschul\w*|(?:imperial|university|kings|trinity|boston|dartmouth|baylor|medical)\s+college|college\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|agriculture|arts|london)|(?:national|natl|federal|state|royal|public|scientific|research|technology|technological|technical|medical|cancer|clinical|agricultural|forestry|meteorological|geological|nuclear|atomic|aerospace|marine|oceanographic|politecnico|polytechnic|fraunhofer|max\s+planck|leibniz|helmholtz|forschungs|wetenschappelijk|onderzoeks|vlaams|nederlands|deutsches|schweizerisches|franzoesisches|kaiser|bayerisches)\s+institu(?:t(?:e|es|s|o|os|et|t|en)?|ut(?:ti)?)|research\s+[\p{L}-]+\s+institute|(?:institu(?:t(?:e|es|o|et|t)?|ut(?:ti)?)|istitut[oi]|instytut\w*)\s+(?:of|for|fuer|fur|de|des|du|d|di|voor|national\w*|nacional\w*|nazionale|federale?|royal|superiore|superieur|public|scientifique|central|italiano|mexicano|politecnico|technologii|badawczy|naukowy|fizyki|chemii|biologii|medycyny|elektroniki|informatyki|metalurgii|mechaniki|wysokich|botaniki|transportu)|\w*forschungsinstitut\w*|(?:nat|national|natl|res|research|scient|scientific|med|medical|tech|technol|deutsches)\s+inst|inst\s+(?:of|for|fuer|fur|de|des|du|di|der|nat|national|res|research|scient|tech|technol)|(?:centre|center|centro|zentrum)\s+(?:scient\w*|de\s+recherche\w*|for\s+research|of\s+research|national\w*|nacional\w*|nazionale|natl|hospitalier\w*|d\s+etude\w*|technique\s+(?:des|de|du|d)|tecnologico|di\s+ricerca|de\s+investigacion\w*|de\s+pesquisa|de\s+desarrollo|de\s+ingenieria|voor\s+onderzoek|f(?:ue|u)r\s+(?:forschung|angewandte))|(?:national|scientific|scientifique|energy|forschungs|onderzoeks|ricerca|investigacion)\s+research\s+(?:centre|center|centro|zentrum)|research\s+(?:centre|center)\s+(?:of|for)|(?:scientific|scientifique|research|forschungs|onderzoeks|ricerca|investigacion)\s+(?:council|foundation|academy|society|organisation|organization|agency|board|trust)|fraunhofer|max\s+planck|helmholtz\w*|forschungszentrum|cnrs|commissariat\s+a\s+l\s+energie\s+atomique|inria|inserm|inrae|consiglio\s+nazionale\s+delle\s+ricerche|csic|consejo\s+superior\s+de\s+investigaciones\s+cientificas|consejo\s+nacional|eth\s+zue?rich|eidgenoessische\s+technische\s+hochschule|epfl|ecole\s+(?:nationale|normale|centrale|des\s+mines|des\s+ponts|superieure|d\s+ingenieurs|pratique|federale)|academy\s+of\s+(?:sciences?|medicine|engineering|technology|agricultural|military)|academia\s+(?:sinica|de\s+ciencias|nacional)|academie\s+des\s+sciences|akademie\s+der\s+wissenschaften|akademi\p{L}*\s+(?:nauk|gorniczo|morska|medyczna)|(?:chinese|russian|polish|hungarian|czech|slovak|bulgarian|austrian|swedish|national|royal)\s+academy|(?:national|federal|state|government|public)\s+laborator\w*|laboratoire\s+(?:national|federal|central|public|de\s+recherche)|riken|aist|kaist|postech|csiro|universitaetsklinikum|universitaetsmedizin|(?:university|teaching|children(?:\s+s)?|general|memorial|national|methodist|presbyterian|baptist|mount\s+sinai)\s+hospital|hospital\s+(?:of|for|universit\w*|clinico|central|general|infantil)|hopital\s+universitaire|hopitaux\s+de|assistance\s+publique|(?:chu|chru)\s+(?:de|du|des|d)|azienda\s+ospedalier\w*|azienda\s+sanitaria|stichting|fundacion\s+del\s+sector\s+publico|(?:research|science|scientific|medical|health|cancer|university|alumni|industry|patent|national|charit\w*|philanthrop\w*|memorial|education\w*|hospital|clinic\w*|nonprofit|non\s+profit)\s+(?:res(?:earch)?\s+)?foundation|foundation\s+(?:for|of)\s+(?:research|science|medical|health|the\s+university|\p{L}+\s+(?:national\s+)?univ(?:ersit\w*)?)|stiftung\s+f(?:ue|u)r\s+(?:wissenschaft|forschung|medizin)|gemeente|waterschap|hoogheemraadschap|wetterskip|city\s+council|borough\s+council|county\s+council|nhs|regents\s+of|board\s+of\s+(?:trustees|regents|supervisors|governors)|trustees\s+of|curators\s+of|chancellor\s+masters\s+and\s+scholars|president\s+and\s+fellows\s+of|rector\s+and\s+visitors\s+of|governors\s+of\s+the\s+university|ministry\s+of|ministere\s+de|ministerio\s+de|ministerium\s+f(?:ue|u)r|department\s+of\s+(?:health|energy|defense|agriculture|commerce|veterans|interior|transportation)|secretary\s+of\s+(?:the\s+)?(?:army|navy|air\s+force|health|energy|defense|commerce|agriculture|interior|transportation|homeland\s+security|state|treasury|labor|education|housing|veterans)|(?:us|u\s+s)\s+gov(?:t|ernment)?|united\s+states\s+government|national\s+aeronautics\s+and\s+space\s+administration|european\s+space\s+agency|as\s+represent(?:ed|ing)\s+by\s+(?:the\s+)?(?:secretary|administrator|director|minister|commissioner|department|head|chief|president)|(?:government|gov(?:t)?)\s+of\s+(?:the\s+|th\s+)?(?:united\s+states|canada|india|japan|australia|israel|singapore|korea|china|france|germany|italy|spain|switzerland|sweden|uk|united\s+kingdom)|bundesanstalt|physikalisch\s+technische\s+bundesanstalt|ayuntamiento\s+de|comune\s+di|daigaku|daigakuin|kenkyusho|kenkyujo|kenkyu\s+sho|kenkyu\s+jo|kenkyuin|kenkyu\s+kiko|gakuen|gakuin|daehak\w*|daehakgyo|yeonguwon|yeonguso|daxue|yanjiusuo|yanjiuyuan|университет\p{L}*|институт\p{L}*|академи\p{L}*|политехн\p{L}*|лаборатори\p{L}*|министерств\p{L}*|госпитал\p{L}*|больниц\p{L}*|юниверсити|фгбу|фгбоу|фгаоу|يونيفيرسيت[يى]|يونيفرسيت[يى]|إنستيتيوت|انستيتيوت|إنستيتوت|جامعة|معهد|أكاديمية|اكاديمية|مستشفى|وزارة)(?:\s|$)|^inst\s+\p{L}{3,}|国立大学|國立大學|公立大学|公立大學|私立大学|私立大學|大学|大學|大学院|大學院|大学校|大學校|学校法人|學校法人|学園|學園|高等専門学校|研究所|研究院|研究中心|研究機構|研究机构|研究開発法人|研究开发法人|独立行政法人|科学技術振興機構|産業技術総合研究所|理化学研究所|科学院|科學院|工程院|ユニバーシティ|インスティテュート|インスティチュート|アカデミー|ホスピタル|산학협력단|대학교|대학|연구원|연구소|과학기술원|과학원|대학병원|유니버시티|유니베르시타트|유니베르시테|유니베르시타|유니버시타스|인스티튜트|인스티투트|인스티튜드|폴리테크닉|폴리테크니코/u;
 
-// IP 控股壳公司名称特征（§4.3 第 1 条 + 2026-12-08 R4 裁定：仅强 IP/专利/授权壳与显式 holding company；
-// 德语泛管理词 `beteiligungs` / `verwaltungs` 降入软控股词表，仅保留 `patentverwertungs` 为强壳词；
-// 普通 `X Holding AG/GmbH/B.V.` 由注册地+外籍发明人规则判断，避免误伤实体母公司）
+// 公共/非营利科研倡议联盟与独立公益基金会句式（S3：英语尾词 `foundation` 要求前置 >= 2 词，单个词 + Foundation 需 ROR 命中或非营利限定词）
+const STANDALONE_NONPROFIT_FOUNDATION_RE =
+  /(?:\S+\s+\S+\s+foundation$|(?:^|\s)(?:fondation|fundacion|fondazione|stiftung)\s+\p{L}{3,})/u;
+const COMMERCIAL_FOUNDATION_GUARD_RE =
+  /(?:^|\s)(?:drilling|piling|concrete|construction|building|builders?|contractors?|medicine|cosmetics?|makeup|beauty|systems?|technologies|technology|solutions?|industries|industrial|engineering|materials?|products?|services?|repair|wall|walls|floor|flooring|home|waterproofing|structural|geotechnical|geo|deep|pier|pile|underpinning|lifting|leveling|software|gaming|studios?|apparel|clothing|fashion|foods?|farms?|capital|ventures?|partners?|holdings?)(?:\s|$)/u;
+const NONPROFIT_RESEARCH_INITIATIVE_ORG_RE =
+  /^organization\s+of\s+.+\s+(?:initiatives?|research|medicine|sciences?|engineering)$/u;
+
+// 学术机构核心长词拼写容错（解决专利局著录常见 1 编辑距离误拼，如 `Universtiy`、`Insitute`、`Univesity`）
+const FUZZY_UNIV_HEADWORDS = [
+  'university',
+  'universitat',
+  'universite',
+  'universita',
+  'universidad',
+  'universidade',
+  'uniwersytet',
+  'polytechnic',
+  'politecnico',
+  'politechnika',
+  'hochschule',
+] as const;
+
+const FUZZY_INST_HEADWORDS = [
+  'institute',
+  'institut',
+  'instituto',
+  'istituto',
+  'instytut',
+] as const;
+
+const FUZZY_INST_CONTEXT_RE =
+  /(?:^|\s)(?:of|for|fuer|fur|de|des|du|di|voor|research|biomedical|medical|science|sciences|scientific|technology|national|federal|state|public|cancer|clinical|health|biology|chemistry|physics|engineering|materials|energy|agriculture|forestry|nuclear|marine|space|aerospace|oncology|neuroscience|immunology|genetics)(?:\s|$)/u;
+
+// IP 控股壳公司名称特征（§4.3 第 1 条 + 2026-12-08 R4 裁定 + 第三轮泛化：
+//  - 强复合壳短语（ip holdings / intellectual property / patentverwertungs* / patent(s) holding(s) / licensing / royalty）全局匹配；
+//  - 裸 `patent(s) <法定形式>` 与 `... patent(s) / ip` 尾部必须有前置商号词（`\S+\s+`），避免把商号本身叫 `Patent Co. d.o.o.` 的实体企业误判成壳；
+//  - 补充中/日/韩/俄/阿文强壳关键词）
 const SHELL_STRONG_KEYWORDS_RE =
-  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patente\b|patents?\s+holdings?|patents?\s+(?:gmbh|ag|se|mbh|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|ltd|limited|clg|ulc|llc|inc|corp|co|company|pty|management|verwertung|licensing|group|assets|trust|partners|ventures|administration|rights)|ip\s+(?:llc|ltd|limited|clg|ulc|inc|corp|co|company|gmbh|ag|se|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|pty|uk|us|usa|eu|europe|global|international|management|licensing|ventures|assets|rights|group|partners|services|solutions|trust|switzerland|netherlands|luxembourg|ireland)|holdings?\s+company|(?:ltd|limited)\s+(?:s\s*a\s*r\s*l|sarl)|licensing|royalty|royalties)(?:\s|$)/u;
+  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patents?\s+holdings?|patents?\s+(?:management|verwertung|licensing|assets|trust|administration|rights)|ip\s+(?:uk|us|usa|eu|europe|global|international|management|licensing|ventures|assets|rights|group|partners|services|solutions|trust|switzerland|netherlands|luxembourg|ireland)|holdings?\s+company|(?:ltd|limited)\s+(?:s\s*a\s*r\s*l|sarl)|licensing|royalty|royalties|интеллектуальн\p{L}*\s+собственност\p{L}*|лицензинг|роялти)(?:\s|$)|\S+\s+(?:patente\b|patents?\s+(?:gmbh|ag|se|mbh|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|ltd|limited|clg|ulc|llc|inc|corp|co|company|pty|group|partners|ventures)|ip\s+(?:llc|l\s+l\s+c|ltd|limited|clg|ulc|inc|corp|co|company|gmbh|ag|se|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|pty|development))(?:\s|$)|知识产权|知識產權|智财|智財|专利管理|專利管理|专利许可|專利許可|专利控股|專利控股|许可公司|許可公司|知的財産|インテレクチュアル\s*プロパティ|ライセンシング|ライセンス|ロイヤリティ|パテント|지식재산|지적재산|라이선싱|라이센싱|로열티|페이턴트|الملكية\s+الفكرية/u;
 
-// 剥离法定后缀后的 name_norm 尾部强壳特征（覆盖 `... PATENT(S)` / `... IP` / `... HOLDING COMPANY`）
-const SHELL_STRONG_NORM_TAIL_RE = /(?:^|\s)(?:patents?|ip|holdings?\s+company)$/u;
+// 剥离法定后缀后的 name_norm 尾部强壳特征（`patents? / ip` 要求有前置商号词 `\S+\s+`，避免 `name_norm === 'patent'` 误判成壳）
+const SHELL_STRONG_NORM_TAIL_RE = /(?:\S+\s+(?:patents?|ip)|(?:^|\s)holdings?\s+company)$/u;
 
 const SHELL_SOFT_HOLDING_RE =
-  /(?:^|\s)(?:holdings?|international|ip|patents?|participations|finanziaria|beheer|affiliates?|beteiligungs\w*|verwaltungs\w*)(?:\s|$)/u;
+  /(?:^|\s)(?:holdings?|international|ip|patents?|participations|finanziaria|beheer|affiliates?|beteiligungs\w*|verwaltungs\w*|холдинг\p{L}*|интернэшнл|интернациональн\p{L}*|القابضة|إنترناشيونال|انترناشيونال)(?:\s|$)|控股|国际|國際|全球|ホールディングス?|インターナショナル|グローバル|홀딩스?|인터내셔널|글로벌/u;
 
 // R4：法定后缀专属国与著录国错配分支专用的窄控股词表（严格按研究报告 §5.1 R4，仅允许 holding(s) / affiliate(s)，
 // 不复用整张软控股词表，避免误伤摩洛哥等法语区 `... International SARL` 或美企 `... International B.V.`）
-const SHELL_LEGAL_MISMATCH_HOLDING_RE = /(?:^|\s)(?:holdings?|affiliates?)(?:\s|$)/u;
+const SHELL_LEGAL_MISMATCH_HOLDING_RE = /(?:^|\s)(?:holdings?|affiliates?)(?:\s|$)|控股|ホールディングス?|홀딩스?/u;
 
-// 英国皇家属地（马恩岛 IM / 泽西 JE / 根西 GG）与英国本岛（GB）属同一劳动力市场：
-// 计算外籍发明人占比时，注册在 IM/JE/GG 的主体不将 GB 发明人视作外籍；
-// 名称带强壳词时仍走强壳词判壳与严格离岸穿透规则，非 GB 外籍发明人照旧计入外籍占比。
-const BRITISH_CROWN_DEPENDENCIES = new Set<string>(['IM', 'JE', 'GG']);
+// M4 跨境通勤劳动力市场（做法同英国皇家属地）：
+//  - 英国皇家属地（IM/JE/GG）与英国本岛（GB）；
+//  - 卢森堡（LU）与法比德边境通勤区（FR/BE/DE）；
+//  - 瑞士（CH）与德法意奥列边境通勤区（DE/FR/IT/AT/LI）。
+// 计算外籍发明人占比时，跨境通勤邻国发明人视作本土劳动力；名称带强壳词时仍走强壳词判壳与严格离岸穿透。
+const CROSS_BORDER_DOMESTIC_LABOR_MARKETS: Readonly<Record<string, ReadonlySet<string>>> = {
+  IM: new Set(['GB']),
+  JE: new Set(['GB']),
+  GG: new Set(['GB']),
+  LU: new Set(['FR', 'BE', 'DE']),
+  CH: new Set(['DE', 'FR', 'IT', 'AT', 'LI']),
+};
 
-// R4：明确专属荷兰/比荷卢/卢森堡等法域的商业后缀及其合法本土国集合；
+// M4：CH/NL/IE 零本土分支的邻国集合（外籍发明人全部来自邻国时不触发，除非另有独立信号）
+const HOLDING_JURISDICTION_NEIGHBORS: Readonly<Record<string, ReadonlySet<string>>> = {
+  CH: new Set(['DE', 'FR', 'IT', 'AT', 'LI']),
+  NL: new Set(['BE', 'DE']),
+  IE: new Set(['GB']),
+};
+
+// R4：明确专属荷兰/比荷卢/卢森堡/瑞典等法域的商业后缀及其合法本土国集合；
 // 若专利著录国落在本土国集合之外且带窄控股词（holdings / affiliates）及非本土国发明人，补充识别为壳公司（如 `Halliburton ... Holdings B.V.` 在 CA 著录）。
 const LEGAL_FORM_HOLDING_HOME_COUNTRIES: Readonly<Record<string, ReadonlySet<string>>> = {
   'b.v.': new Set(['NL', 'BE']),
   'n.v.': new Set(['NL', 'BE', 'CW', 'AW', 'SR']),
   's.a r.l.': new Set(['LU', 'FR', 'CH', 'MC', 'BE']),
   's.a.r.l.': new Set(['LU', 'FR', 'CH', 'MC', 'BE']),
+  ab: new Set(['SE', 'FI']),
+  'ab (publ)': new Set(['SE', 'FI']),
 };
 
 // R5：壳名称中显式指代目标买方国（仅用于控股地壳的 100% 发明人双信号互证，严格要求出现在尾部或尾部壳词前）
@@ -590,16 +414,67 @@ const NAME_IMPLIED_HOLDING_JURISDICTIONS: ReadonlyArray<{
 ];
 
 // 组织/企业/工业限定词：用于无显式后缀时区分企业/机构与纯自然人姓名
+// （移除单独 `council` 以免误伤如 `COUNCIL DALE RODNEY` 姓氏；`city/county/borough/research council` 已由 UNIVERSITY_INSTITUTE_RE 覆盖）
 const ORGANIZATIONAL_LEXEME_RE =
-  /(?:^|\s)(?:group|groupe|gruppe|gruppo|grupo|holdings?|industries|industrial|industrie|technologies|technology|technik|technisch\w*|systems|systeme|solutions|manufacturing|engineering|ingenieur\w*|maschinen\w*|machines?|macchine|maquinaria|werke?|fabrik\w*|factory|impianti|automation|robotics|electronics|elektronik|electric|elektro\w*|optics|optik|photonics|laser\w*|sensors?|instruments?|devices?|equipment|precision|bearings?|motors?|pumps?|valves?|hydraul\w*|pneumat\w*|packaging|verpackung\w*|plastics?|kunststoff\w*|polymers?|chemicals?|pharma\w*|therapeutics|biotech\w*|biosciences|diagnostics|medical|medizin\w*|automotive|fahrzeug\w*|aerospace|energy|solar|semiconductor\w*|halbleiter\w*|microelectronics|software|networks?|telecom\w*|materials?|metals?|steel|ceramics?|logistics|construction|ventures|partners|enterprises?|unternehm\w*|compagnie|compania|stiftung|foundation|trust|association|federation|consortium|laboratory|laboratories|labs|center|centre|centro|zentrum|institut|institute|council|hospital|clinic)(?:\s|$)|集团|企业|工业|科技|技术|机械|电气|电子|光学|医疗|制药|汽车|能源|材料|株式会社|공사|공단/u;
+  /(?:^|\s)(?:group|groupe|gruppe|gruppo|grupo|holdings?|industries|industrial|industrie|industrias|technologies|technology|tecnologias|tecnologie|tech|technik|technisch\w*|systems?|systemes?|sistemas|sistemi|solutions?|soluzioni|soluciones|manufacturing|mfg|engineering|ingenieur\w*|maschinen\w*|machines?|macchine|maquinaria|werke?|werkzeug\w*|hartmetall|fabrik\w*|factory|fabbric\w*|impianti|automation|automatisme|automatizacion|automazione|robotics|robotique|robotica|electronics?|electronique|elettronica|electronica|elektronik|electric|electrique|elettrica|electrica|elektro\w*|optics|optique|ottica|optica|optik|ophthalmics|photonics|laser\w*|sensors?|instruments?|devices?|equipment|equipements?|precision|precisione|bearings?|motors?|moteurs?|motores?|motori|pumps?|valves?|hydraul\w*|pneumat\w*|packaging|verpackung\w*|plastics?|plastiques?|plastiche|plasticos|kunststoff\w*|polymers?|chemicals?|chimie|chimica|quimica|chimique|pharma\w*|therapeutics|biotech\w*|biosciences?|biomedical|diagnostics|medical|medizin\w*|clinical|genomics|genetics|oncology|neuroscience|immunology|virology|surgical|dental|veterinary|scientific|science|sciences|discovery|discoveries|automotive|fahrzeug\w*|aerospace|energy|energie|solar|semiconductor\w*|halbleiter\w*|microelectronics|software|networks?|telecom\w*|telecommunications|telecomunicazioni|telecomunicaciones|wireless|materials?|materiaux|materiales|materiali|metals?|metallurgie|metallurgy|steel|ceramics?|logistics|construction|construccion|batiment|edilizia|ventures|partners|enterprises?|unternehm\w*|compagnie|compania|stiftung|foundation|trust|association|associacao|federation|consortium|laboratory|laboratories|laboratoire\w*|laboratorio\w*|laboratori|labs?|center|centre|centro|zentrum|inst|institut|institute|hospital|clinic|innovations?|innov|services?|servizi|servicios|products?|produits|prodotti|productos|composants|componenti|componentes|consulting|advisory|trading|supply|supplies|suministros|export|import|commerce|commercio|comercial|commercial|capital|invest|investments?|realty|properties|assets?|financial|finance|insurance|mutuel\w*|mutual|sante|salute|salud|gesundheit|foods?|alimentaire|alimentari|alimentaria|farms?|agricultural|brands?|media|studio|studios|design|designs|works|travaux|lavori|obras|hardware|security|defense|defence|marine|aviation|mining|cement|concrete|agrotech|fintech|medtech|cleantech|nanotech|digital|cloud|cyber\w*|environnement|environment\w*|interconnect|wireline|vascular|microscopy|surfaces|business|unit|division|branch|office|creation|creations|manoir|liniere|handlowo|uslugowe|uslugi|produkcja|zaklad|przedsiebiorstwo|spolka|gesellschaft|firma|handel|vertrieb|verlag|beratung|atelier|maison|societe|soc|etablissements?|officin[ae]|costruzioni|manifattura|talleres|construcciones|fabricacion|mecanique|meccanica|mecanica|informatique|informatica|imprese|impresa|aziende|azienda|fonderie|fonderia|tissage|filature|imprimerie|edition|editions|edizioni|editorial|transports?|trasporti|transportes|phu|pphu|fhu|fuh|fui|prd|pph|zph|zphu|craft|interaction|operations|management|development|controls?|analytics|computing|communications|distribution|assembly|fabrication|testing|inspection|calibration|certification|filtration|purification|refrigeration|ventilation|irrigation|navigation|broadcasting|entertainment|hospitality|recycling|biofuel|biomass|biogas|photovoltaic|geothermal|nuclear|mechatronics|blockchain|tub)(?:\s|$)|集团|企业|工业|科技|技术|机械|电气|电子|光学|医疗|制药|汽车|能源|材料|株式会社|공사|공단/u;
 
-// 自然人称谓/遗产执行人判定（M3：仅在名称开头触发，排除 `MD HELICOPTERS`、`DR ING HC F PORSCHE` 等企业名）
+// 自然人个人信托/受托人/遗产句式（优先于 ORGANIZATIONAL_LEXEME_RE 中的 `trust`，但严禁命中带商业法定后缀或商业金融信托词的企业）
+const PERSONAL_TRUSTEE_RE =
+  /\b(?:(?:as\s+)?trustees?\s+(?:of|for)\s+(?:the\s+)?.+\btrust\b|(?:revocable|irrevocable|living|family)\s+(?:living\s+)?trust\b)/iu;
+const COMMERCIAL_TRUST_GUARD_RE =
+  /(?:^|\s)(?:bank|banking|capital|investment|investments|realty|reit|financial|mortgage|fund|funds|asset|assets|equity|holdings|securities|credit|property|properties|venture|ventures|insurance|pension|corporate|national|international|global|fiduciary|services|management|group|offshore)(?:\s|$)/u;
+
+// 自然人称谓/遗产执行人判定（前缀与尾缀学术/工程头衔，仍排除 `MD HELICOPTERS`、`DR ING HC F PORSCHE` 等企业名）
 const NATURAL_PERSON_HONORIFIC_PREFIX_RE =
-  /^\s*(?:mr\.?|mrs\.?|ms\.?|miss|herr|frau|monsieur|madame|mme\.?|mlle\.?|dr\.?\s+med\.?|prof\.?\s+dr\.?|dipl\.?\s*-\s*ing\.?|dr\.\s*-\s*ing\.?(?!\s+h\.?\s*c\.?\b)|heirs\s+of|estate\s+of|executor\s+of|administrat(?:or|rix)\s+of)\s+/iu;
+  /^\s*(?:mr\.?|mrs\.?|ms\.?|miss|herr|frau|monsieur|madame|mme\.?|mlle\.?|dr\.?\s+med\.?|dr\.?\s+techn\.?|dr\.?\s+rer\.?\s+nat\.?|dr\.?\s+phil\.?|prof\.?\s+dr\.?|dipl\.?\s*[-\s]\s*ing\.?|dipl\.?\s*[-\s]\s*(?:phys|chem|inf|kfm|wirt\.?\s*[-\s]?\s*(?:ing|inf))\.?|dr\.?\s*[-\s]\s*ing\.?(?!\s+h\.?\s*c\.?\b)|heirs\s+of|estate\s+of|executor\s+of|administrat(?:or|rix)\s+of)\s+/iu;
 
-// 仅用于剥离已知发明人/自然人姓名中的称谓，不直接作为申请人自然人判定条件
+const NATURAL_PERSON_HONORIFIC_SUFFIX_RE =
+  /\s+(?:dipl\s+(?:ing|phys|chem|inf|kfm|des|wirt\s+(?:ing|inf))|dr\s+(?:techn|med|rer\s+nat|phil|sc|ing)|prof\s+dr|ph\s+d|m\s+d|mr|mrs|ms|dr)(?:\s+(?:dipl\s+(?:ing|phys|chem|inf|kfm|des|wirt\s+(?:ing|inf))|dr\s+(?:techn|med|rer\s+nat|phil|sc|ing)|prof\s+dr|ph\s+d|m\s+d|fh|mr|mrs|ms|dr))*$/u;
+
+// 仅用于剥离已知发明人/自然人姓名中的称谓（全局匹配 `/giu`，支持同时剥离多个德奥学位如 `DIPL ING DR TECHN` 与 `Dipl.-Wirt.-Inf.`）
 const NATURAL_PERSON_HONORIFIC_STRIP_RE =
-  /(?:^|[\s,.;(/])(?:mr|mrs|ms|miss|herr|frau|monsieur|madame|mme|mlle|dr\.?\s+med|dr\.\s*-\s*ing|prof\.?\s+dr|dipl\.?\s*-\s*ing|ph\.?\s*d|m\.?\s*d|heirs\s+of|estate\s+of|executor\s+of|administrat(?:or|rix)\s+of)\.?(?:[\s,.;)/]|$)/iu;
+  /(?:^|[\s,.;(/])(?:mr|mrs|ms|miss|herr|frau|monsieur|madame|mme|mlle|prof\.?\s+dr|dr\.?\s+rer\.?\s+nat|dr\.?\s+med|dr\.?\s+techn|dr\.?\s+phil|dr\.?\s+sc|dr\.?\s*[-\s]\s*ing|dipl\.?\s*[-\s]\s*wirt\.?\s*[-\s]\s*(?:ing|inf)|dipl\.?\s*[-\s]\s*(?:ing|phys|chem|inf|kfm|des)|ph\.?\s*d|m\.?\s*d|fh|dr|heirs\s+of|estate\s+of|executor\s+of|administrat(?:or|rix)\s+of)\.?(?=[\s,.;)/]|$)/giu;
+
+// M2/M3：通用院所与公共/组织机构词头（零具体机构名特判；命中任一词时禁止进入第 5/6/7 层自然人猜测）
+const INSTITUTIONAL_HEADWORD_TOKENS = new Set<string>([
+  'instytut', 'institut', 'institute', 'instituto', 'istituto', 'instituut', 'institutet', 'inst',
+  'consorzio', 'consortium', 'consorcio',
+  'fondazione', 'fondation', 'fundacion', 'fundacao', 'foundation', 'stiftung', 'stichting', 'stiftelse',
+  'universitaet', 'universitat', 'university', 'universite', 'universita', 'universidad', 'universidade', 'uniwersytet', 'univerzita',
+  'akademie', 'academia', 'academie', 'academy', 'akademia',
+  'zentrum', 'centre', 'center', 'centro', 'centrum',
+  'hospital', 'hopital', 'ospedale', 'krankenhaus', 'klinikum', 'klinik', 'clinic', 'clinica',
+  'laboratoire', 'laboratorio', 'laboratory', 'laboratorium',
+  'ministerium', 'ministere', 'ministerio', 'ministry', 'ministero',
+  'verband', 'verein', 'vereinigung', 'association', 'associazione', 'asociacion',
+  'gesellschaft', 'genossenschaft', 'gemeinschaft', 'kammer', 'behoerde', 'behorde', 'amt', 'anstalt', 'bundesanstalt',
+  'fakultaet', 'fakultat', 'faculte', 'facultad', 'facolta', 'faculty',
+  'hochschule', 'fachhochschule', 'politecnico', 'politechnika', 'polytechnique', 'ecole', 'scuola', 'schule', 'school', 'college',
+  'museo', 'museum', 'musee', 'bibliothek', 'bibliotheque', 'library',
+  'osservatorio', 'observatoire', 'observatory', 'agency', 'agence', 'agenzia', 'agencia',
+  'commission', 'kommission', 'conseil', 'consiglio', 'consejo', 'authority', 'office', 'bureau',
+  'federation', 'federazione', 'federacion', 'confederation', 'alliance', 'league', 'guild', 'chamber',
+  'society', 'societa', 'societe', 'sociedad', 'sociedade', 'spolka', 'spolecnost', 'komitet',
+]);
+
+// 混合大小写「Given [Middle] SURNAME」中禁止把常见大写国家/缩写/行业词当成姓氏
+const NON_SURNAME_ALLCAPS_TOKENS = new Set<string>([
+  'USA', 'UK', 'GB', 'EU', 'US', 'CA', 'DE', 'FR', 'IT', 'NL', 'CH', 'JP', 'CN', 'KR', 'AU', 'NZ', 'IE', 'LU',
+  'INC', 'LLC', 'LTD', 'CORP', 'GMBH', 'SARL', 'SAS', 'SASU', 'SPA', 'SRL', 'SLU', 'DAC', 'CLG', 'ULC', 'PLLC',
+  'LLP', 'PLC', 'SAGL', 'DOO', 'KFT', 'ZRT', 'SRO', 'EURL', 'BVBA', 'SPRL', 'VOF', 'APS', 'ASA', 'OYJ', 'KGAA',
+  'OHG', 'PARTG', 'MBB', 'LCC', 'LLLC', 'LAB', 'LABS', 'MFG', 'TECH', 'MED', 'BIO', 'CHEM', 'OPT', 'SYS', 'SOL',
+  'IND', 'INT', 'INTL', 'ENG', 'DEV', 'RES', 'PRO', 'MAX', 'PLUS', 'ONE', 'NET', 'WEB', 'COM', 'ORG', 'EDU', 'GOV',
+  'MIL', 'LED', 'PCB', 'CNC', 'GPS', 'RFID', 'HVAC', 'OEM', 'ODM', 'CAD', 'CAM', 'BIM', 'ERP', 'CRM', 'API', 'SDK',
+  'GPU', 'CPU', 'MEMS', 'OLED', 'LCD', 'IOT', 'ESD', 'EMC', 'EMI', 'MRI', 'PET', 'DNA', 'RNA', 'PCR', 'GMP', 'ISO',
+  'DIN', 'TUV', 'FCC', 'FDA', 'EPA', 'USDA', 'NASA', 'ESA', 'CERN', 'MIT', 'ETH', 'EPFL', 'CNRS', 'INRIA', 'CSIC',
+  'RIKEN', 'AIST', 'KAIST', 'HOLDING', 'HOLDINGS', 'GROUP', 'GLOBAL', 'EUROPE', 'AMERICA', 'ASIA', 'PACIFIC',
+  'NORTH', 'SOUTH', 'EAST', 'WEST', 'CENTRAL', 'INTERNATIONAL', 'SYSTEMS', 'SOLUTIONS', 'SERVICES', 'PRODUCTS',
+  'INDUSTRIES', 'TECHNOLOGIES', 'PARTNERS', 'VENTURES', 'CAPITAL', 'COMPANY', 'CORPORATION', 'LIMITED', 'TRUST',
+]);
+
+// 纯汉日文 2–5 字自然人姓名形态（不含空格 2–4 字，或带空格 2 段共 2–5 字）
+const PURE_HAN_UNSPACED_PERSON_RE = /^[\p{Script=Han}]{2,4}$/u;
+const PURE_HAN_SPACED_PERSON_RE = /^[\p{Script=Han}]{1,3}\s+[\p{Script=Han}]{1,3}$/u;
 
 // 欧美常见人名连接介词与代际后缀（用于 2～4 实词自然人词集合比对，含西语/荷语/德语双姓）
 const PERSON_NAME_PARTICLES = new Set<string>([
@@ -974,14 +849,154 @@ export function splitParentheticalAliases(rawName: string): string[] {
   return results;
 }
 
-function stripLegalForms(cleaned: string): {
-  stripped: string;
-  legalFormCode: string | null;
-  hasLegalForm: boolean;
-  isDepartmentOfCommercialEntity: boolean;
-} {
+function stripCareOfPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!CARE_OF_PREFIX_RE.test(trimmed)) return trimmed;
+  const without = trimmed.replace(CARE_OF_PREFIX_RE, '').trim();
+  return without.length >= 3 ? without : trimmed;
+}
+
+/** 计算限制在 1 编辑距离内的 Damerau-Levenshtein 判定（O(n) 零矩阵分配，用于长法定词与学术机构词 1 字符错拼容错）。 */
+function isWithinDamerauEditDistanceOne(a: string, b: string): boolean {
+  if (a === b) return true;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let diffs = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    diffs += 1;
+    if (diffs > 1) return false;
+    // 相邻两字符换位仅在等长时成立（如 `coropration` vs `corporation`, `universtiy` vs `university`）；
+    // 不等长时单编辑只能是插入或删除（如 `insitute` vs `institute`），避免误把缺字当换位
+    if (la === lb && i + 1 < la && j + 1 < lb && a[i] === b[j + 1] && a[i + 1] === b[j]) {
+      i += 2;
+      j += 2;
+    } else if (la > lb) {
+      i += 1;
+    } else if (lb > la) {
+      j += 1;
+    } else {
+      i += 1;
+      j += 1;
+    }
+  }
+  if (i < la || j < lb) diffs += 1;
+  return diffs <= 1;
+}
+
+function hasFuzzyAcademicHeadword(cleanedText: string): boolean {
+  const tokens = cleanedText.split(' ');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.length < 7 || tok.length > 20 || !/^[a-z]+$/u.test(tok)) continue;
+    // S2：德语企业常用词 `*technik`（如 `Polytechnik`）不是 `polytechnic` 的错拼
+    if (tok.endsWith('technik')) continue;
+    for (let u = 0; u < FUZZY_UNIV_HEADWORDS.length; u += 1) {
+      if (isWithinDamerauEditDistanceOne(tok, FUZZY_UNIV_HEADWORDS[u]!)) {
+        return true;
+      }
+    }
+    if (FUZZY_INST_CONTEXT_RE.test(cleanedText)) {
+      for (let k = 0; k < FUZZY_INST_HEADWORDS.length; k += 1) {
+        if (isWithinDamerauEditDistanceOne(tok, FUZZY_INST_HEADWORDS[k]!)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function matchFuzzyLongLegalSuffix(lastToken: string): { readonly code: string } | null {
+  if (lastToken.length < 6 || !/^[a-z]+$/u.test(lastToken)) return null;
+  if (LIMITED_COMMON_TYPOS.has(lastToken)) {
+    return { code: 'ltd.' };
+  }
+  if (lastToken.length < 10) return null;
+  for (let i = 0; i < FUZZY_LONG_LEGAL_WORDS.length; i += 1) {
+    const [word, code] = FUZZY_LONG_LEGAL_WORDS[i]!;
+    if (isWithinDamerauEditDistanceOne(lastToken, word)) {
+      return { code };
+    }
+  }
+  return null;
+}
+
+const ALLOW_SINGLE_CHAR_BRAND_SUFFIXES = new Set<string>([
+  '& co',
+  'and co',
+  'und co',
+  '& cie',
+  'inc',
+  'incorporated',
+  'corp',
+  'corporation',
+  'llc',
+  'ltd',
+  'limited',
+  'gmbh',
+  'plc',
+]);
+
+function isValidStrippedRemainder(candidate: string, allowSingleCharBrand = false): boolean {
+  if (allowSingleCharBrand && candidate.length === 1 && /\p{L}/u.test(candidate)) {
+    return true;
+  }
+  return candidate.length >= 2 || HAS_CJK_RE.test(candidate);
+}
+
+interface StripLegalFormsResult {
+  readonly stripped: string;
+  readonly legalFormCode: string | null;
+  readonly hasLegalForm: boolean;
+  readonly hasCommercialLegalForm: boolean;
+  readonly hasNonprofitPublicLegalForm: boolean;
+  readonly isDepartmentOfCommercialEntity: boolean;
+  readonly dbaAliasRaw: string | null;
+}
+
+function stripLegalForms(cleaned: string, countryCode?: string): StripLegalFormsResult {
   let current = cleaned.replace(TIPO_FOREIGN_FIRM_PREFIX_RE, '').trim() || cleaned;
   let isDepartmentOfCommercialEntity = false;
+  let dbaAliasRaw: string | null = null;
+
+  // 1. 先剥离登记法域尾注（如 `n d ges d staates delaware`），释放紧跟其前的真实法定后缀
+  if (LEGAL_ORIGIN_TAIL_RE.test(current)) {
+    const trimmedOrigin = current.replace(LEGAL_ORIGIN_TAIL_RE, '').trim();
+    if (isValidStrippedRemainder(trimmedOrigin)) {
+      current = trimmedOrigin;
+    }
+  }
+
+  // 2. 剥离 `DBA / doing business as / trading as` 商号尾注并保留别称供别名索引
+  const dbaMatch = current.match(DBA_TAIL_RE);
+  if (dbaMatch && dbaMatch.index !== undefined && dbaMatch.index >= 3) {
+    const beforeDba = current.slice(0, dbaMatch.index).trim();
+    const afterDba = dbaMatch[1]?.trim() ?? '';
+    if (isValidStrippedRemainder(beforeDba)) {
+      current = beforeDba;
+      if (afterDba.length >= 3) {
+        dbaAliasRaw = afterDba;
+      }
+    }
+  }
+
+  // 3. 剥离 Series LLC / LP 系列尾缀
+  if (SERIES_LLC_TAIL_RE.test(current)) {
+    const trimmedSeries = current.replace(SERIES_LLC_TAIL_RE, '$1').trim();
+    if (isValidStrippedRemainder(trimmedSeries)) {
+      current = trimmedSeries;
+    }
+  }
+
+  // 4. 剥离法定后缀后附带的内部知识产权/专利部门尾缀
   if (TRAILING_IP_DEPARTMENT_AFTER_LEGAL_RE.test(current)) {
     const trimmedDept = current.replace(TRAILING_IP_DEPARTMENT_AFTER_LEGAL_RE, '$1').trim();
     if (trimmedDept.length >= 2) {
@@ -990,34 +1005,205 @@ function stripLegalForms(cleaned: string): {
     }
   }
 
+  // 5. 剥离法定后缀后附带的 ISO-2 国家码尾缀（如 `Doco International B.V. NL`）
+  if (TRAILING_COUNTRY_AFTER_LEGAL_RE.test(current)) {
+    const trimmedCc = current.replace(TRAILING_COUNTRY_AFTER_LEGAL_RE, '$1').trim();
+    if (isValidStrippedRemainder(trimmedCc)) {
+      current = trimmedCc;
+    }
+  }
+
+  // 6. 剥离意大利人合公司法定结构（`... S.A.S. DI <合伙人> & C.`）
+  const itMatch = current.match(ITALIAN_PARTNERSHIP_DI_TAIL_RE);
+  if (itMatch && itMatch.index !== undefined && itMatch.index >= 3) {
+    const trimmedIt = current.replace(ITALIAN_PARTNERSHIP_DI_TAIL_RE, '$1').trim();
+    if (isValidStrippedRemainder(trimmedIt)) {
+      current = trimmedIt;
+    }
+  }
+
+  // 7. 剥离法国法定公司全称后附带的宗旨条款（`... Societe Anonyme pour ...`）
+  const frMatch = current.match(FRENCH_PURPOSE_POUR_TAIL_RE);
+  if (frMatch && frMatch.index !== undefined && frMatch.index >= 4) {
+    const trimmedFr = current.replace(FRENCH_PURPOSE_POUR_TAIL_RE, '$1').trim();
+    if (isValidStrippedRemainder(trimmedFr)) {
+      current = trimmedFr;
+    }
+  }
+
+  const normalizedCc = normalizeCountryCode(countryCode);
   let primaryCode: string | null = null;
   let strippedAny = false;
+  let strippedSuffix = false;
+  let hasCommercialLegalForm = false;
+  let hasNonprofitPublicLegalForm = false;
+
+  const recordMatch = (
+    code: string,
+    category: 'commercial' | 'nonprofit_public' | 'non_commercial',
+    fromSuffix = false,
+  ): void => {
+    if (!primaryCode) primaryCode = code;
+    strippedAny = true;
+    if (fromSuffix) strippedSuffix = true;
+    if (category === 'commercial') {
+      hasCommercialLegalForm = true;
+    } else if (category === 'nonprofit_public') {
+      hasNonprofitPublicLegalForm = true;
+    }
+  };
 
   for (let pass = 0; pass < 4; pass += 1) {
     let matchedInPass = false;
-    for (const rule of LEGAL_FORM_RULES) {
-      if (!rule.pattern.test(current)) continue;
+
+    // A. 德语复合 `GmbH & Co. <业务修饰词> KG`
+    if (GERMAN_COMPOUND_CO_MODIFIER_KG_RE.test(current)) {
       const candidate = current
-        .replace(rule.pattern, ' ')
+        .replace(GERMAN_COMPOUND_CO_MODIFIER_KG_RE, ' ')
         .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
         .replace(/\s+/gu, ' ')
         .trim();
-      // 严禁把公司名剥成空串
-      if (candidate.length >= 2 || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(candidate)) {
+      if (isValidStrippedRemainder(candidate)) {
         current = candidate;
-        if (!primaryCode) primaryCode = rule.code;
-        strippedAny = true;
-        matchedInPass = true;
-        break;
+        recordMatch('gmbh & co. kg', 'commercial', true);
+        continue;
       }
     }
+
+    // B. O(1) 尾部词组查表（最长优先，覆盖全部 ISO 20275 ELF 法定形式及韩/日/俄/阿文转写）
+    const tokens = current.split(' ').filter(Boolean);
+    if (tokens.length >= 2) {
+      const maxSuffixLen = Math.min(MAX_LEGAL_SUFFIX_TOKENS, tokens.length - 1);
+      for (let len = maxSuffixLen; len >= 1; len -= 1) {
+        const tailPhrase = tokens.slice(tokens.length - len).join(' ');
+        const hit = LEGAL_SUFFIX_MAP.get(tailPhrase);
+        if (!hit) continue;
+        // S4：首轮剥除后缀之后，后续轮次只允许再剥含 `&` / `co` / `company` 结构的复合后缀，
+        // 避免把 `Allure Medical Spa PLLC` 的 `spa`、`Solar Se LLC` 的 `se` 等普通词误当第二层法定后缀剥掉
+        if (
+          strippedSuffix &&
+          !SECOND_PASS_CO_SUFFIXES.has(tailPhrase) &&
+          !tailPhrase.includes('&') &&
+          !/\b(?:co|company)\b/u.test(tailPhrase)
+        ) {
+          continue;
+        }
+        // S6：爱尔兰专属 3 字母简称 `dac`（Designated Activity Company）在非爱尔兰法域及无国别时均启用守卫，
+        // 仅在 IE 或含明确组织词根时剥离裸 `dac`，避免误伤越南语人名（Đắc→Dac）
+        if (
+          tailPhrase === 'dac' &&
+          normalizedCc !== 'IE' &&
+          !ORGANIZATIONAL_LEXEME_RE.test(current)
+        ) {
+          continue;
+        }
+        const candidate = tokens
+          .slice(0, tokens.length - len)
+          .join(' ')
+          .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
+          .replace(/\s+/gu, ' ')
+          .trim();
+        if (isValidStrippedRemainder(candidate, ALLOW_SINGLE_CHAR_BRAND_SUFFIXES.has(tailPhrase))) {
+          current = candidate;
+          recordMatch(hit.code, hit.category, true);
+          matchedInPass = true;
+          break;
+        }
+      }
+      if (matchedInPass) continue;
+
+      // C. O(1) 头部词组查表（如 `SAS LA BUVETTE`、`AB ...`、`가부시키가이샤 ...`、`ООО ...`）
+      const maxPrefixLen = Math.min(MAX_LEGAL_PREFIX_TOKENS, tokens.length - 1);
+      for (let len = maxPrefixLen; len >= 1; len -= 1) {
+        const headPhrase = tokens.slice(0, len).join(' ');
+        const hit = LEGAL_PREFIX_MAP.get(headPhrase);
+        if (!hit) continue;
+        // M1：法国前缀（earl/gaec/sas/sasu/sarl/eurl/selarl/selas/selasu/selafa）仅在 FR/BE/LU/MC/CH 剥离
+        if (
+          FRENCH_LEGAL_PREFIXES.has(headPhrase) &&
+          !FRENCH_LEGAL_PREFIX_COUNTRIES.has(normalizedCc)
+        ) {
+          continue;
+        }
+        const nextTok = tokens[len] ?? '';
+        if (headPhrase === 'sas' && SAS_PREFIX_BLOCK_NEXT_TOKENS.has(nextTok)) continue;
+        if ((headPhrase === 'ab' || headPhrase === 'oy' || headPhrase === 'oyj') && nextTok.length < 2) {
+          continue;
+        }
+        const candidate = tokens
+          .slice(len)
+          .join(' ')
+          .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
+          .replace(/\s+/gu, ' ')
+          .trim();
+        if (isValidStrippedRemainder(candidate)) {
+          current = candidate;
+          recordMatch(hit.code, hit.category, false);
+          matchedInPass = true;
+          break;
+        }
+      }
+      if (matchedInPass) continue;
+    }
+
+    // D. 中日韩非空格分隔法定前后缀（仅在含 CJK 字符时触发）
+    if (HAS_CJK_RE.test(current)) {
+      for (let i = 0; i < CJK_LEGAL_SUFFIX_LIST.length; i += 1) {
+        const [suffix, entry] = CJK_LEGAL_SUFFIX_LIST[i]!;
+        if (!current.endsWith(suffix)) continue;
+        const candidate = current.slice(0, current.length - suffix.length).trim();
+        if (candidate.length >= 2) {
+          current = candidate;
+          recordMatch(entry.code, entry.category, true);
+          matchedInPass = true;
+          break;
+        }
+      }
+      if (matchedInPass) continue;
+
+      for (let i = 0; i < CJK_LEGAL_PREFIX_LIST.length; i += 1) {
+        const [prefix, entry] = CJK_LEGAL_PREFIX_LIST[i]!;
+        if (!current.startsWith(prefix)) continue;
+        const candidate = current.slice(prefix.length).trim();
+        if (candidate.length >= 2) {
+          current = candidate;
+          recordMatch(entry.code, entry.category, false);
+          matchedInPass = true;
+          break;
+        }
+      }
+      if (matchedInPass) continue;
+    }
+
+    // E. 长法定词 1 编辑距离错拼容错（如 `INTEL COROPRATION`，仅在首轮尚未剥后缀时执行）
+    if (!strippedSuffix && tokens.length >= 2) {
+      const fuzzyHit = matchFuzzyLongLegalSuffix(tokens[tokens.length - 1]!);
+      if (fuzzyHit) {
+        const candidate = tokens
+          .slice(0, tokens.length - 1)
+          .join(' ')
+          .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
+          .replace(/\s+/gu, ' ')
+          .trim();
+        if (isValidStrippedRemainder(candidate)) {
+          current = candidate;
+          recordMatch(fuzzyHit.code, 'commercial', true);
+          continue;
+        }
+      }
+    }
+
     if (!matchedInPass) break;
   }
 
   let strippedFinal =
     current.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim() ||
     cleaned.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim();
-  if (strippedAny && /^the\s+\S{3,}/u.test(strippedFinal)) {
+  // 剥离句首冠词 `The `（不仅限于剥过法定后缀的企业，亦覆盖 `The Board of Regents...` / `The United States of America...` 等多词机构名）
+  if (
+    (strippedAny && /^the\s+\S{3,}/u.test(strippedFinal)) ||
+    /^the\s+\S{2,}\s+\S{2,}/u.test(strippedFinal)
+  ) {
     strippedFinal = strippedFinal.replace(/^the\s+/u, '').trim();
   }
 
@@ -1025,7 +1211,10 @@ function stripLegalForms(cleaned: string): {
     stripped: strippedFinal,
     legalFormCode: primaryCode,
     hasLegalForm: strippedAny,
+    hasCommercialLegalForm,
+    hasNonprofitPublicLegalForm,
     isDepartmentOfCommercialEntity,
+    dbaAliasRaw,
   };
 }
 
@@ -1110,11 +1299,146 @@ export function isDistinctiveGroupStem(groupBrandStem: string): boolean {
   return nonGeneric.length >= 2 && compact.length >= 6;
 }
 
+const APOSTROPHE_MERGE_PREFIXES = new Set<string>(['d', 'l', 'o', 'mc', 'mac']);
+
+// 仅用于固有自然人姓名（Layer 7 常用名表）的明确商业/行业词守卫（严格避开常见姓氏如 Hill/Green/White/Black/Stone/Park/West）
+const INTRINSIC_PERSON_COMMERCIAL_GUARD_TOKENS = new Set<string>([
+  'sons', 'bros', 'brothers', 'soehne', 'freres', 'fils', 'hermanos', 'hijos',
+  'associates', 'assoc', 'architects', 'consultants', 'advisors', 'attorneys',
+  'law', 'legal', 'publishing', 'clothing', 'fashion', 'jewelry', 'watches',
+  'eyewear', 'perfumes', 'cosmetics', 'hotels', 'resorts', 'restaurant', 'bakery',
+  'brewing', 'brewery', 'winery', 'vineyards', 'dairy', 'timber', 'lumber',
+  'printing', 'graphics', 'roofing', 'plumbing', 'heating', 'cooling', 'lighting',
+  'furniture', 'textiles', 'fabrics', 'coatings', 'adhesives', 'tooling', 'molds',
+  'moulds', 'castings', 'forgings', 'welding', 'machining', 'stamping', 'plating',
+  'testing', 'inspection', 'measurement', 'monitoring', 'audio', 'video', 'imaging',
+  'displays', 'batteries', 'safety', 'cleaning', 'therapy', 'dental', 'surgical',
+  'clinical', 'tires', 'tyres', 'brakes', 'gears', 'cables', 'fibers', 'fibres',
+  'panels', 'filters', 'foundry', 'depot', 'mart', 'store', 'shop', 'market',
+  'union', 'united', 'nordic', 'euro', 'pacific', 'atlantic', 'western', 'eastern',
+  'northern', 'southern', 'central', 'apex', 'delta', 'alpha', 'beta', 'gamma',
+  'omega', 'sigma', 'nova', 'titan', 'atlas', 'orion', 'phoenix', 'nexus', 'vertex',
+  'vector', 'quantum', 'fusion', 'data', 'info', 'code', 'soft', 'apps', 'hub',
+  'pro', 'plus', 'max', 'mini', 'lite',
+]);
+
+// 德/欧陆工业复合名词尾缀（非人名姓氏，用于防 `<德语常见名> <X>technik / <X>maschinenbau` 等企业简称误判自然人）
+const COMPOUND_INDUSTRIAL_NON_PERSON_TOKEN_RE =
+  /^[a-z]{2,}(?:technik|mechanik|elektronik|hydraulik|pneumatik|sensorik|robotik|logistik|automatik|keramik|maschinenbau|anlagenbau|fahrzeugbau|apparatebau|werkzeugbau|formenbau|metallbau|stahlbau|systeme|vertrieb|fertigung|verarbeitung)$/u;
+
+/**
+ * 日文罗马字常见商号后缀词表（仅用于阻止「看名字猜人」name_only 路径，不拦截发明人比对/自报强证据）。
+ *
+ * 依据：日本商号实务与专利著录（JPO/USPTO/EPO/WIPO）中，日本企业去掉株式会社（KK）后常呈两词罗马字形态
+ * （如「<商号> + 精機/工業/電気/電工/製作所/商事/産業/化学/技研/興産/鉄工/機械/自動車/精工/化成/薬品/商会/建設/通信/紙工/楽器/貿易」），
+ * 易与 Wikidata 常用名表重叠（例如 seiki/shoji/seiko 亦为日文名）而被误判为自然人；
+ * 同时保留 Hepburn 略长音与 Wapuro 长音拼写（如 kogyo/kougyou），严禁写具体公司名特判。
+ */
+export const JAPANESE_ROMANIZED_TRADE_WORDS: ReadonlySet<string> = new Set<string>([
+  // 核心日文商号后缀词及常见长音/训令拼写变体
+  'seiki',
+  'kogyo', 'kougyou', 'kogyosho', 'kougyousho', 'jukogyo', 'jukougyou', 'juukougyou',
+  'denki',
+  'denko', 'denkou',
+  'seisakusho', 'seisakujo', 'seisakusyo',
+  'shoji', 'shouji',
+  'sangyo', 'sangyou',
+  'kagaku',
+  'giken',
+  'kosan', 'kousan',
+  'tekko', 'tekkou', 'tekkosho', 'tekkousho',
+  'kikai',
+  'jidosha', 'jidousha',
+  'seiko', 'seikou',
+  'kasei',
+  'yakuhin', 'iyakuhin', 'seiyaku',
+  'shokai', 'shoukai',
+  'kensetsu',
+  'tsushin', 'tsuushin',
+  'shiko', 'shikou',
+  'gakki',
+  'boeki', 'boueki',
+  // 其余高频无歧义日文汉字商号后缀词（经核验与欧美/日文常用人名零冲突）
+  'denshi', 'densen', 'denryoku',
+  'seimitsu', 'kogaku', 'kougaku',
+  'bussan', 'shokuhin', 'boshoku', 'boushoku',
+  'seitetsu', 'seifun', 'kinzoku', 'keikinzoku', 'tokushuko', 'tokushukou',
+  'gijutsu', 'kaihatsu', 'keisoku', 'seigyo',
+  'jushi', 'toryo', 'touryou',
+  'insatsu', 'shuppan',
+  'unyu', 'kaiun', 'zosen', 'zousen', 'tetsudo', 'tetsudou', 'sharyo', 'sharyou',
+  'ginko', 'ginkou', 'shoken', 'shouken', 'fudosan', 'fudousan',
+  'shokusan', 'suisan', 'nosan', 'nousan',
+  'kigyo', 'kigyou', 'tsusho', 'tsuushou', 'shosha', 'shousha',
+  'butsuryu', 'butsuryuu', 'doboku', 'kenchiku', 'setsubi', 'kankyo', 'kankyou',
+]);
+
+// 仅覆盖 >= 6 字母且无欧美/斯拉夫/日文人名尾缀冲突的日文复合商号后缀（如 `*kogyo`/`*kagaku`/`*yakuhin`/`*seisakusho`），
+// 刻意排除 `denko`（避开斯拉夫姓/名 `-denko`）与 `shiko`（避开日文女性名 `Toshiko`/`Yoshiko`）。
+const JAPANESE_ROMANIZED_TRADE_COMPOUND_SUFFIX_RE =
+  /^[a-z]{2,}(?:kogyo|kougyou|kogyosho|kougyousho|seisakusho|seisakujo|sangyo|sangyou|kagaku|tekkosho|tekkousho|jidosha|jidousha|yakuhin|seiyaku|kensetsu|tsushin|tsuushin|kinzoku|shokuhin|bussan|boshoku|boushoku|insatsu|seimitsu|kogaku|kougaku)$/u;
+
+function hasJapaneseRomanizedTradeWordInCleaned(expandedCleaned: string): boolean {
+  if (!expandedCleaned) return false;
+  const tokens = expandedCleaned.split(' ');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!tok) continue;
+    if (
+      JAPANESE_ROMANIZED_TRADE_WORDS.has(tok) ||
+      JAPANESE_ROMANIZED_TRADE_COMPOUND_SUFFIX_RE.test(tok)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 检测名称中是否包含日文罗马字常见商号后缀词（用于禁止纯看名字猜自然人）。 */
+export function hasJapaneseRomanizedTradeWord(rawOrNormName: string): boolean {
+  if (!rawOrNormName) return false;
+  const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(stripCareOfPrefix(rawOrNormName)));
+  return hasJapaneseRomanizedTradeWordInCleaned(expandedCleaned);
+}
+
+/**
+ * 高产量保护阈值（仅作用于无发明人比对/非自报、纯看名字猜出的 name_only 自然人）：
+ * 同一申请人行累计公开专利数 >= 30 且无发明人比对/自报证据时，不改判为自然人，保持原判定（corporate）。
+ *
+ * 阈值理由：
+ * 1. 专利实务分布：个人名义直接持有的自然人申请人绝大多数集中在 1–10 件（如 dev1/dev2 全部自然人最大公开件数为 14）；
+ *    少数高产连续个人发明人（≥ 30 件）的姓名会反复出现在自身多件专利的发明人列表中，可由强证据路径
+ *    （本件发明人比对 / Step 7 跨同族发明人比对 / 自报标记）准确识别，无需依赖纯名字启发式猜测。
+ * 2. 误杀代价不对称：累计 ≥ 30 件专利却在全部文献与同族中零发明人姓名匹配的行，极高概率是缺法定后缀的实体企业
+ *    （如罗马字日企、创始人同名企业或缩写商号），误判为自然人会整行丢失高价值企业目标，因此以 30 件作保守护栏。
+ */
+export const NAME_ONLY_NATURAL_PERSON_HIGH_VOLUME_THRESHOLD = 30;
+
+function isBlockedByHighVolumeNameOnlyGuard(totalPubCount?: number | null): boolean {
+  return (
+    typeof totalPubCount === 'number' &&
+    Number.isFinite(totalPubCount) &&
+    totalPubCount >= NAME_ONLY_NATURAL_PERSON_HIGH_VOLUME_THRESHOLD
+  );
+}
+
+/** 判断已提取的法定形式代码是否属于商业营利法人（用于区分 GmbH/Ltd. 与 e.V./gGmbH/公益社团法人）。 */
+export function isCommercialLegalFormCode(code: string | null | undefined): boolean {
+  if (!code) return false;
+  return COMMERCIAL_LEGAL_CODES.has(code.trim().toLowerCase());
+}
+
+/** 导出商业法定形式代码只读集合（供导入器 SQL 与全表重算保持单一真源）。 */
+export const PATENT_COMMERCIAL_LEGAL_CODES: ReadonlySet<string> = COMMERCIAL_LEGAL_CODES;
+
+/** 导出法定非营利/公益法人代码只读集合（供导入器 Step 8d-1 预筛保持单一真源）。 */
+export const PATENT_NONPROFIT_PUBLIC_LEGAL_CODES: ReadonlySet<string> = NONPROFIT_PUBLIC_LEGAL_CODES;
+
 function extractPersonTokens(
   rawText: string,
   mode: 'expanded' | 'ascii' = 'expanded',
 ): string[] | null {
-  const withoutHonorific = rawText
+  const withoutHonorific = stripCareOfPrefix(rawText)
     .normalize('NFKC')
     .replace(NATURAL_PERSON_HONORIFIC_STRIP_RE, ' ');
   if (/[0-9&]/u.test(withoutHonorific)) return null;
@@ -1127,12 +1451,34 @@ function extractPersonTokens(
   if (rawTokens.length === 0 || !rawTokens.every((t) => /^\p{L}+$/u.test(t))) {
     return null;
   }
-  // 去掉尾部代际后缀（jr / sr / ii / iii / iv）
-  const tokens = [...rawTokens];
-  if (tokens.length >= 3 && PERSON_GENERATIONAL_SUFFIXES.has(tokens[tokens.length - 1]!)) {
-    tokens.pop();
+  // 去掉任意位置的代际后缀（jr / sr / ii / iii / iv，兼容逗号倒置 `SEFCSIK JR., Paul A.`）
+  if (rawTokens.length >= 3) {
+    const withoutGen = rawTokens.filter((t) => !PERSON_GENERATIONAL_SUFFIXES.has(t));
+    if (withoutGen.length >= 2) {
+      return withoutGen;
+    }
   }
-  return tokens;
+  return [...rawTokens];
+}
+
+function mergeApostropheParticles(tokens: ReadonlyArray<string>): string[] | null {
+  const merged: string[] = [];
+  let changed = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const cur = tokens[i]!;
+    if (
+      APOSTROPHE_MERGE_PREFIXES.has(cur) &&
+      i + 1 < tokens.length &&
+      tokens[i + 1]!.length >= 3
+    ) {
+      merged.push(`${cur}${tokens[i + 1]!}`);
+      i += 1;
+      changed = true;
+    } else {
+      merged.push(cur);
+    }
+  }
+  return changed && merged.length >= 2 ? merged : null;
 }
 
 /**
@@ -1160,14 +1506,47 @@ function computeCjkCompactPersonKey(tokens: ReadonlyArray<string>): string | nul
   return PURE_CJK_PERSON_RE.test(compact) ? compact : null;
 }
 
-function matchesWithSingleInitialSubstitution(
+function computeCjkReversedPersonKey(tokens: ReadonlyArray<string>): string | null {
+  if (tokens.length !== 2) return null;
+  const reversed = `${tokens[1]!}${tokens[0]!}`;
+  return PURE_CJK_PERSON_RE.test(reversed) ? reversed : null;
+}
+
+function isUnambiguousGivenToken(tok: string): boolean {
+  return tok.length >= 4 && UNAMBIGUOUS_GIVEN_NAMES.has(tok);
+}
+
+function isAnyKnownGivenToken(tok: string): boolean {
+  return (
+    tok.length >= 4 &&
+    (UNAMBIGUOUS_GIVEN_NAMES.has(tok) || WIKIDATA_SECONDARY_GIVEN_NAMES.has(tok))
+  );
+}
+
+function isAllConsonantAcronym(tok: string): boolean {
+  return tok.length >= 3 && /^[a-z]+$/u.test(tok) && !/[aeiouy]/u.test(tok);
+}
+
+function isLikelyItalianTradeDiPattern(expTokens: ReadonlyArray<string>): boolean {
+  for (let i = 1; i < expTokens.length; i += 1) {
+    if (expTokens[i] !== 'di') continue;
+    const afterNonParticles = expTokens
+      .slice(i + 1)
+      .filter((t) => !PERSON_NAME_PARTICLES.has(t));
+    if (afterNonParticles.length >= 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesPersonTokenPair(
   aTokens: ReadonlyArray<string>,
   bTokens: ReadonlyArray<string>,
 ): boolean {
   const aFiltered = aTokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
   const bFiltered = bTokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
   if (aFiltered.length < 2 || bFiltered.length < 2) return false;
-  if (Math.abs(aFiltered.length - bFiltered.length) > 1) return false;
 
   const aUnmatched: string[] = [];
   const bRemaining = [...bFiltered];
@@ -1184,35 +1563,92 @@ function matchesWithSingleInitialSubstitution(
     }
   }
 
-  // 情况 1：双方已精确命中 >= 2 个多字母姓名词，且剩余未命中词全为单字母中间名缩写（如 `NAJEM JOHNNY F` 对 `JOHNNY NAJEM`）
+  // 情况 1：双方已精确命中 >= 2 个多字母姓名词，且剩余未命中词全为单字母中间名缩写（最多 2 个，避免波兰个体商号 `F U I` 误匹配）
   if (
     matchedFullCount >= 2 &&
+    aUnmatched.length <= 2 &&
+    bRemaining.length <= 2 &&
     aUnmatched.every((t) => t.length === 1) &&
     bRemaining.every((t) => t.length === 1)
   ) {
     return true;
   }
 
-  // 情况 2（M3 收紧）：同样必须精确命中 >= 2 个多字母姓名词，仅允许剩余中间名按单字母缩写对齐
+  // 情况 2（M3 收紧）：精确命中 >= 2 个多字母姓名词，剩余中间名按单字母缩写对齐
   // （如 `NAJEM JOHNNY F` 对 `JOHNNY FOUAD NAJEM`；严禁仅凭 1 个姓 + 1 个首字母如 `KARL MAYER` 对 `MAYER K` 判自然人）
   if (
     matchedFullCount >= 2 &&
     matchedMultiLen3 >= 1 &&
     aUnmatched.length > 0 &&
-    aUnmatched.length === bRemaining.length
+    aUnmatched.length === bRemaining.length &&
+    aUnmatched.length <= 2
   ) {
     const bPool = [...bRemaining];
+    let allInitialMatched = true;
     for (const aTok of aUnmatched) {
       const matchIdx =
         aTok.length === 1
           ? bPool.findIndex((bTok) => bTok.length >= 2 && bTok[0] === aTok)
           : bPool.findIndex((bTok) => bTok.length === 1 && aTok[0] === bTok);
-      if (matchIdx < 0) return false;
+      if (matchIdx < 0) {
+        allInitialMatched = false;
+        break;
+      }
       bPool.splice(matchIdx, 1);
     }
-    return true;
+    if (allInitialMatched) return true;
   }
 
+  // 情况 3（M3 收紧）：
+  //  - 发明人一侧多出 <= 2 个中间名（申请人词完全包含于发明人，如 `Elizabeth Pinder` 对 `PINDER, Elizabeth Louise`）：放行；
+  //  - 申请人一侧多出词时（拦截个体商号如 `BASSO FRANCESCO LAVORAZIONI MECC`、`PIEKARSKI TOMASZ STRONG PC`、`KOWALSKI JAN AKPOL`），
+  //    仅允许申请人多出 <= 1 个词，且多出的必须是单字母首字母或已知名字（如 `BURTNER GEOFFREY KEVIN` 对 `BURTNER, Geoffrey`）。
+  if (matchedFullCount >= 2 && matchedMultiLen3 >= 1) {
+    if (aUnmatched.length === 0 && bRemaining.length <= 2) {
+      return true;
+    }
+    if (bRemaining.length === 0 && aUnmatched.length === 1) {
+      const extra = aUnmatched[0]!;
+      if (extra.length === 1 || isAnyKnownGivenToken(extra)) {
+        return true;
+      }
+    }
+  }
+
+  // 情况 4（单姓名词 1 编辑距离错拼容错，如 `Kimberly A. Cleman` 对 `Coleman, Kimberly A.`、`MICILROY` 对 `MCILROY`）：
+  // 至少 1 个长实词（>= 3 字母）精确命中，且双方各恰剩 1 个 >= 4 字母同首字母多字母词满足 DL<=1
+  if (matchedFullCount >= 1 && matchedMultiLen3 >= 1) {
+    const aMulti = aUnmatched.filter((t) => t.length >= 2);
+    const bMulti = bRemaining.filter((t) => t.length >= 2);
+    const aSingles = aUnmatched.length - aMulti.length;
+    const bSingles = bRemaining.length - bMulti.length;
+    if (
+      aMulti.length === 1 &&
+      bMulti.length === 1 &&
+      aSingles <= 1 &&
+      bSingles <= 1 &&
+      aMulti[0]!.length >= 4 &&
+      bMulti[0]!.length >= 4 &&
+      aMulti[0]![0] === bMulti[0]![0] &&
+      isWithinDamerauEditDistanceOne(aMulti[0]!, bMulti[0]!)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function matchesWithSingleInitialSubstitution(
+  aTokens: ReadonlyArray<string>,
+  bTokens: ReadonlyArray<string>,
+): boolean {
+  if (matchesPersonTokenPair(aTokens, bTokens)) return true;
+  const aMerged = mergeApostropheParticles(aTokens);
+  const bMerged = mergeApostropheParticles(bTokens);
+  if (aMerged && matchesPersonTokenPair(aMerged, bTokens)) return true;
+  if (bMerged && matchesPersonTokenPair(aTokens, bMerged)) return true;
+  if (aMerged && bMerged && matchesPersonTokenPair(aMerged, bMerged)) return true;
   return false;
 }
 
@@ -1222,6 +1658,9 @@ export interface AssigneeWordSetProbe {
   readonly candCoreExp: string | null;
   readonly candCoreAsc: string | null;
   readonly candCjk: string | null;
+  readonly candCjkAlt?: string | null;
+  /** S1：纯 2–4 字无空格或 2 段空格汉日文姓名原文（供 Unihan 罗马字发明人比对），含 CJK 机构词时为 null */
+  readonly hanziRawClean?: string | null;
   readonly expTokens: ReadonlyArray<string>;
   readonly ascTokens: ReadonlyArray<string>;
 }
@@ -1232,19 +1671,22 @@ export interface InventorWordSetKeyEntry {
   readonly coreExp: string | null;
   readonly coreAsc: string | null;
   readonly cjk: string | null;
+  readonly cjkAlt?: string | null;
   readonly expTokens: ReadonlyArray<string>;
   readonly ascTokens: ReadonlyArray<string>;
 }
 
 /**
- * 预计算申请人侧的无序词集合探针（纯函数，仅依赖 rawAssigneeName）：
- * 若名称含法定后缀、组织/高校词根、非 2～4 实词（含西语/欧陆介词最多 6 词，或 2～5 字纯中日韩人名）或含数字/&，直接返回 null。
+ * 预计算申请人侧的无序词集合探针（纯函数，仅依赖 rawAssigneeName 与可选 countryCode）：
+ * 若名称含法定后缀、组织/高校词根、非 2～6 实词（含西语/欧陆介词最多 8 词，或 2～5 字纯中日韩人名）或含数字/&，直接返回 null。
  */
 export function prepareAssigneeWordSetProbe(
   rawAssigneeName: string,
+  countryCode?: string | null,
 ): AssigneeWordSetProbe | null {
-  const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(rawAssigneeName));
-  const { hasLegalForm } = stripLegalForms(expandedCleaned);
+  const withoutCareOf = stripCareOfPrefix(rawAssigneeName);
+  const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(withoutCareOf));
+  const { hasLegalForm } = stripLegalForms(expandedCleaned, countryCode ?? undefined);
   if (
     hasLegalForm ||
     ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned) ||
@@ -1252,21 +1694,39 @@ export function prepareAssigneeWordSetProbe(
   ) {
     return null;
   }
-  const expTokens = extractPersonTokens(rawAssigneeName, 'expanded');
+  const expTokens = extractPersonTokens(withoutCareOf, 'expanded');
   if (!expTokens || expTokens.length === 0) return null;
   const candCjk = computeCjkCompactPersonKey(expTokens);
-  if (!candCjk) {
-    const contentTokens = expTokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
+  const candCjkAlt = computeCjkReversedPersonKey(expTokens);
+  let hanziRawClean: string | null = null;
+  if (candCjk) {
+    if (CJK_NON_PERSON_ENTITY_RE.test(candCjk)) {
+      return null;
+    }
+    const trimmedHan = withoutCareOf.normalize('NFKC').trim();
     if (
+      PURE_HAN_UNSPACED_PERSON_RE.test(trimmedHan) ||
+      PURE_HAN_SPACED_PERSON_RE.test(trimmedHan)
+    ) {
+      hanziRawClean = trimmedHan;
+    }
+  } else {
+    const contentTokens = expTokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
+    const hasTrailingMultiInitials =
+      expTokens.length >= 4 &&
+      expTokens[expTokens.length - 1]!.length === 1 &&
+      expTokens[expTokens.length - 2]!.length === 1;
+    if (
+      hasTrailingMultiInitials ||
       expTokens.length < 2 ||
-      expTokens.length > 6 ||
+      expTokens.length > 8 ||
       contentTokens.length < 2 ||
-      contentTokens.length > 4
+      contentTokens.length > 6
     ) {
       return null;
     }
   }
-  const ascTokens = extractPersonTokens(rawAssigneeName, 'ascii') ?? [];
+  const ascTokens = extractPersonTokens(withoutCareOf, 'ascii') ?? [];
   const candExp = [...new Set(expTokens)].sort().join(' ') || null;
   const candAsc = ascTokens.length > 0 ? [...new Set(ascTokens)].sort().join(' ') : null;
   const candCoreExp = computePersonCoreTokensKey(expTokens);
@@ -1278,6 +1738,8 @@ export function prepareAssigneeWordSetProbe(
     candCoreExp,
     candCoreAsc,
     candCjk,
+    candCjkAlt,
+    hanziRawClean,
     expTokens,
     ascTokens,
   };
@@ -1302,6 +1764,7 @@ export function matchesPreparedAssigneeWordSet(
         coreExp: computePersonCoreTokensKey(expTokens),
         coreAsc: computePersonCoreTokensKey(ascTokens),
         cjk: computeCjkCompactPersonKey(expTokens),
+        cjkAlt: computeCjkReversedPersonKey(expTokens),
         expTokens,
         ascTokens,
       };
@@ -1312,6 +1775,17 @@ export function matchesPreparedAssigneeWordSet(
     if (probe.candExp && keys.exp && probe.candExp === keys.exp) return true;
     if (probe.candAsc && keys.asc && probe.candAsc === keys.asc) return true;
     if (probe.candCjk && keys.cjk && probe.candCjk === keys.cjk) return true;
+    if (probe.candCjk && keys.cjkAlt && probe.candCjk === keys.cjkAlt) return true;
+    if (probe.candCjkAlt && keys.cjk && probe.candCjkAlt === keys.cjk) return true;
+    // S1：中日文 2–4 字申请人经 Unihan 拼音/罗马字读音比对本件或同族罗马字发明人
+    if (
+      probe.hanziRawClean &&
+      keys.ascTokens.length >= 2 &&
+      (matchesHanziAssigneeToRomanizedInventor(probe.hanziRawClean, keys.ascTokens) ||
+        matchesHanziAssigneeToRomanizedInventor(probe.hanziRawClean, keys.expTokens))
+    ) {
+      return true;
+    }
     if (probe.candCoreExp && keys.coreExp && probe.candCoreExp === keys.coreExp) return true;
     if (probe.candCoreAsc && keys.coreAsc && probe.candCoreAsc === keys.coreAsc) return true;
     if (
@@ -1333,15 +1807,16 @@ export function matchesPreparedAssigneeWordSet(
 }
 
 /**
- * 2～4 实词纯字母名（含介词最多 6 词）或 2～5 字纯中日韩人名，无法定后缀且无组织/高校词根时，
- * 若词集合（支持中间名首字母与代际后缀容错）与本件或同族任一发明人一致，判为自然人。
+ * 2～6 实词纯字母名（含介词最多 8 词）或 2～5 字纯中日韩人名，无法定后缀且无组织/高校词根时，
+ * 若词集合（支持中间名首字母、代际后缀与 Unihan 跨文字拼音/罗马字容错）与本件或同族任一发明人一致，判为自然人。
  */
 export function matchesAnyInventorWordSet(
   rawAssigneeName: string,
   inventorNames?: ReadonlyArray<string>,
+  countryCode?: string | null,
 ): boolean {
   if (!inventorNames || inventorNames.length === 0) return false;
-  const probe = prepareAssigneeWordSetProbe(rawAssigneeName);
+  const probe = prepareAssigneeWordSetProbe(rawAssigneeName, countryCode);
   if (!probe) return false;
   return matchesPreparedAssigneeWordSet(probe, inventorNames);
 }
@@ -1488,7 +1963,255 @@ function hasLegalFormCountryMismatchShell(
 
 function isDomesticInventorCountryForOwner(ownerCountry: string, inventorCountry: string): boolean {
   if (inventorCountry === ownerCountry) return true;
-  if (BRITISH_CROWN_DEPENDENCIES.has(ownerCountry) && inventorCountry === 'GB') {
+  const commuterNeighbors = CROSS_BORDER_DOMESTIC_LABOR_MARKETS[ownerCountry];
+  return commuterNeighbors !== undefined && commuterNeighbors.has(inventorCountry);
+}
+
+function isMixedCaseGivenAllCapsSurname(rawName: string): boolean {
+  const trimmed = rawName.normalize('NFKC').trim();
+  if (!trimmed || trimmed.includes(',') || /[0-9&/()]/u.test(trimmed)) return false;
+  const rawToks = trimmed.split(/\s+/u).filter(Boolean);
+  if (rawToks.length < 2 || rawToks.length > 5) return false;
+  if (!rawToks.every((t) => /^[\p{L}.'’-]+$/u.test(t))) return false;
+
+  const lastTok = rawToks[rawToks.length - 1]!;
+  if (!/^(?:\p{Lu}['’])?\p{Lu}{3,}(?:-\p{Lu}{2,})?$/u.test(lastTok)) return false;
+  const lastUpperAscii = foldAsciiSimple(lastTok).replace(/[^a-z]/gu, '').toUpperCase();
+  const lastLowerAscii = lastUpperAscii.toLowerCase();
+  if (
+    !lastUpperAscii ||
+    isAllConsonantAcronym(lastLowerAscii) ||
+    NON_SURNAME_ALLCAPS_TOKENS.has(lastUpperAscii) ||
+    INSTITUTIONAL_HEADWORD_TOKENS.has(lastLowerAscii) ||
+    COMMA_NON_PERSON_TAIL_TOKENS.has(lastLowerAscii) ||
+    INTRINSIC_PERSON_COMMERCIAL_GUARD_TOKENS.has(lastLowerAscii)
+  ) {
+    return false;
+  }
+
+  // M2：任一词为院所/机构词头或意大利 `di` 商号结构时，不进入第 5 层
+  const foldedTokens = rawToks.map((t) => cleanPunctuationToSpaces(foldAsciiSimple(t)));
+  const expandedTokens = rawToks.map((t) => cleanPunctuationToSpaces(expandMultiLangChars(t)));
+  if (isLikelyItalianTradeDiPattern(foldedTokens)) return false;
+  for (let i = 0; i < rawToks.length; i += 1) {
+    const f = foldedTokens[i]!;
+    const e = expandedTokens[i]!;
+    if (
+      INSTITUTIONAL_HEADWORD_TOKENS.has(f) ||
+      INSTITUTIONAL_HEADWORD_TOKENS.has(e) ||
+      COMMA_NON_PERSON_TAIL_TOKENS.has(f) ||
+      INTRINSIC_PERSON_COMMERCIAL_GUARD_TOKENS.has(f) ||
+      COMPOUND_INDUSTRIAL_NON_PERSON_TOKEN_RE.test(f) ||
+      COMPOUND_INDUSTRIAL_NON_PERSON_TOKEN_RE.test(e)
+    ) {
+      return false;
+    }
+  }
+
+  // M2：首词必须为带点首字母缩写（如 `J. MUELLER`），或为严格 Title Case 且命中 CC0 无歧义常用名表
+  const firstTok = rawToks[0]!;
+  const isFirstDottedInitial = /^\p{Lu}\.$/u.test(firstTok);
+  const isFirstTitleCase = /^\p{Lu}\p{Ll}[\p{Ll}'’-]*(?:-\p{Lu}\p{Ll}+)?$/u.test(firstTok);
+  if (!isFirstDottedInitial && !isFirstTitleCase) return false;
+  if (isFirstTitleCase) {
+    const firstExp = expandedTokens[0]!;
+    const firstAsc = foldedTokens[0]!;
+    const hyphenParts = firstTok.includes('-')
+      ? firstTok.split('-').map((p) => cleanPunctuationToSpaces(foldAsciiSimple(p)))
+      : [];
+    const firstGivenHit =
+      isUnambiguousGivenToken(firstExp) ||
+      isUnambiguousGivenToken(firstAsc) ||
+      hyphenParts.some((p) => isUnambiguousGivenToken(p));
+    if (!firstGivenHit) return false;
+  }
+
+  let nonGivenMiddleCount = 0;
+  for (let i = 1; i < rawToks.length - 1; i += 1) {
+    const tok = rawToks[i]!;
+    const folded = foldedTokens[i]!;
+    const expanded = expandedTokens[i]!;
+    const isTitle = /^\p{Lu}\p{Ll}[\p{Ll}'’-]*(?:-\p{Lu}\p{Ll}+)?$/u.test(tok);
+    const isInitial = /^\p{Lu}\.?$/u.test(tok);
+    const isParticle = PERSON_NAME_PARTICLES.has(folded);
+    const isAllCapsPart =
+      /^(?:\p{Lu}['’])?\p{Lu}{2,}(?:-\p{Lu}{2,})?$/u.test(tok) &&
+      !NON_SURNAME_ALLCAPS_TOKENS.has(foldAsciiSimple(tok).replace(/[^a-z]/gu, '').toUpperCase());
+    if (!isTitle && !isInitial && !isParticle && !isAllCapsPart) {
+      return false;
+    }
+    if (isTitle && !isParticle && !isAnyKnownGivenToken(expanded) && !isAnyKnownGivenToken(folded)) {
+      nonGivenMiddleCount += 1;
+    }
+  }
+  if (nonGivenMiddleCount > 0) return false;
+  return true;
+}
+
+function isIntrinsicNaturalPersonName(
+  rawName: string,
+  expandedCleaned: string,
+  hasLegalForm: boolean,
+  isUniversityOrInstitute: boolean,
+): boolean {
+  if (hasLegalForm || isUniversityOrInstitute) return false;
+  const cleanRaw = stripCareOfPrefix(rawName).normalize('NFKC').trim();
+  if (!cleanRaw) return false;
+
+  // 层 1：自然人个人信托/受托人/遗产句式（优先于 ORGANIZATIONAL_LEXEME_RE 中的 `trust`，但严禁命中商业金融信托）
+  if (PERSONAL_TRUSTEE_RE.test(cleanRaw) && !COMMERCIAL_TRUST_GUARD_RE.test(expandedCleaned)) {
+    return true;
+  }
+
+  if (ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned)) return false;
+  // 日文罗马字商号词守卫：命中日文常见商号后缀词时，不做「看名字猜人」（name_only）
+  if (hasJapaneseRomanizedTradeWordInCleaned(expandedCleaned)) return false;
+  if (/[0-9&]/u.test(cleanRaw)) return false;
+
+  // 层 2：自然人显式前缀或尾缀称谓/学术工程头衔（如 `Dr. Hans Müller`、`SCHMIDT HANS DIPL ING DR TECHN`）
+  if (NATURAL_PERSON_HONORIFIC_PREFIX_RE.test(cleanRaw)) {
+    return true;
+  }
+  if (NATURAL_PERSON_HONORIFIC_SUFFIX_RE.test(expandedCleaned)) {
+    const personToks = extractPersonTokens(cleanRaw, 'expanded');
+    if (personToks && personToks.length >= 2 && personToks.length <= 7) {
+      return true;
+    }
+  }
+
+  // 层 3：逗号倒置人名（`SURNAME, Given`）
+  if (isCommaInvertedPersonName(cleanRaw, false)) {
+    return true;
+  }
+
+  // S1：纯 2–4 字中日文名称不再无条件判自然人，必须由 matchesAnyInventorWordSet / Step 7 经 Unihan 读音对上罗马字发明人
+
+  // 层 5（M2 收紧）：欧陆/WIPO 典型混合大小写人名排版（`<Given/Initial> <ALL-CAPS SURNAME>`）
+  if (isMixedCaseGivenAllCapsSurname(cleanRaw)) {
+    return true;
+  }
+
+  const expTokens = extractPersonTokens(cleanRaw, 'expanded');
+  if (!expTokens || expTokens.length < 2 || expTokens.length > 6) return false;
+  if (!expTokens.every((t) => /^[a-z]+$/u.test(t))) return false;
+  if (isLikelyItalianTradeDiPattern(expTokens)) return false;
+
+  const ascTokens = extractPersonTokens(cleanRaw, 'ascii') ?? expTokens;
+  if (
+    expTokens.some(
+      (t) =>
+        INSTITUTIONAL_HEADWORD_TOKENS.has(t) ||
+        COMMA_NON_PERSON_TAIL_TOKENS.has(t) ||
+        INTRINSIC_PERSON_COMMERCIAL_GUARD_TOKENS.has(t) ||
+        COMPOUND_INDUSTRIAL_NON_PERSON_TOKEN_RE.test(t),
+    ) ||
+    ascTokens.some(
+      (t) =>
+        INSTITUTIONAL_HEADWORD_TOKENS.has(t) ||
+        COMPOUND_INDUSTRIAL_NON_PERSON_TOKEN_RE.test(t),
+    )
+  ) {
+    return false;
+  }
+
+  const contentTokens = expTokens.filter((t) => !PERSON_NAME_PARTICLES.has(t));
+  const multiTokens = contentTokens.filter((t) => t.length >= 2);
+  if (multiTokens.length < 2 || multiTokens.length > 4) return false;
+
+  const hasGivenNameHit =
+    expTokens.some((t) => isUnambiguousGivenToken(t)) ||
+    ascTokens.some((t) => isUnambiguousGivenToken(t));
+
+  // M3：统计除已知名字、介词和单字母缩写以外的多字母实词（即姓氏候选词），
+  // 拦截个体商号（`人名 + 商号`，如 `KOWALSKI JAN AKPOL`、`BASSO FRANCESCO LAVORAZIONI MECC`、`PIEKARSKI TOMASZ STRONG PC`）
+  const nonGivenMultiTokens: string[] = [];
+  for (let i = 0; i < expTokens.length; i += 1) {
+    const expTok = expTokens[i]!;
+    const ascTok = ascTokens[i] ?? expTok;
+    if (expTok.length < 2 || PERSON_NAME_PARTICLES.has(expTok)) continue;
+    if (!isAnyKnownGivenToken(expTok) && !isAnyKnownGivenToken(ascTok)) {
+      nonGivenMultiTokens.push(expTok);
+    }
+  }
+  if (
+    nonGivenMultiTokens.some(
+      (t) => isAllConsonantAcronym(t) || (expTokens.length >= 3 && t.length < 3),
+    )
+  ) {
+    return false;
+  }
+
+  // 层 6：含中间/尾部单字母缩写（如 `John A. Smith`、`BURTNER GEOFFREY K`、`Prakash V L Telugu Bhanu`）
+  const singleIndices: number[] = [];
+  for (let i = 0; i < expTokens.length; i += 1) {
+    if (expTokens[i]!.length === 1) singleIndices.push(i);
+  }
+  const multiLen3Count = contentTokens.filter((t) => t.length >= 3).length;
+  if (
+    singleIndices.length === 1 &&
+    singleIndices[0]! >= 1 &&
+    multiLen3Count >= 2 &&
+    (multiTokens.length === 2 || nonGivenMultiTokens.length <= 1) &&
+    (/\b\p{Lu}\./u.test(cleanRaw) || hasGivenNameHit)
+  ) {
+    return true;
+  }
+  if (
+    singleIndices.length === 2 &&
+    singleIndices[0]! >= 1 &&
+    singleIndices[1]! < expTokens.length - 1 &&
+    hasGivenNameHit &&
+    multiLen3Count >= 2 &&
+    multiTokens.length <= 3
+  ) {
+    return true;
+  }
+
+  // 层 7（M3 + M6）：纯拉丁名且命中 CC0 常用名表，要求除名字以外至多 1 个像姓的词（出现额外商号词直接拒判）
+  const hasTrailingDoubleInitial =
+    expTokens.length >= 2 &&
+    expTokens[expTokens.length - 1]!.length === 1 &&
+    expTokens[expTokens.length - 2]!.length === 1;
+  if (
+    hasGivenNameHit &&
+    multiLen3Count >= 2 &&
+    nonGivenMultiTokens.length <= 1 &&
+    singleIndices.length <= 2 &&
+    !hasTrailingDoubleInitial
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function matchesUniversityOrInstituteText(
+  expandedCleaned: string,
+  stripped: string,
+  asciiStripped: string,
+  hasNonprofitPublicLegalForm: boolean,
+): boolean {
+  if (hasNonprofitPublicLegalForm) return true;
+  if (UNIVERSITY_INSTITUTE_RE.test(expandedCleaned) || UNIVERSITY_INSTITUTE_RE.test(stripped)) {
+    return true;
+  }
+  if (
+    (STANDALONE_NONPROFIT_FOUNDATION_RE.test(stripped) ||
+      STANDALONE_NONPROFIT_FOUNDATION_RE.test(expandedCleaned)) &&
+    !COMMERCIAL_FOUNDATION_GUARD_RE.test(expandedCleaned)
+  ) {
+    return true;
+  }
+  if (
+    NONPROFIT_RESEARCH_INITIATIVE_ORG_RE.test(stripped) ||
+    NONPROFIT_RESEARCH_INITIATIVE_ORG_RE.test(expandedCleaned)
+  ) {
+    return true;
+  }
+  if (hasFuzzyAcademicHeadword(expandedCleaned) || hasFuzzyAcademicHeadword(stripped)) {
+    return true;
+  }
+  if (isKnownRorNonCompanyName(asciiStripped) || isKnownRorNonCompanyName(stripped)) {
     return true;
   }
   return false;
@@ -1497,6 +2220,8 @@ function isDomesticInventorCountryForOwner(ownerCountry: string, inventorCountry
 function hasForeignInventorConcentration(
   resolvedCountry: string,
   inventorCountries?: ReadonlyArray<InventorCountryCount>,
+  minForeignNumerator = 3,
+  minForeignDenominator = 5,
 ): boolean {
   const ownerCc = normalizeIso2CountryCode(resolvedCountry) ?? resolvedCountry.trim().toUpperCase();
   if (!ownerCc || !inventorCountries || inventorCountries.length === 0) return false;
@@ -1511,45 +2236,193 @@ function hasForeignInventorConcentration(
       foreign += count;
     }
   }
-  return total >= 2 && foreign * 5 >= total * 3;
+  return total >= 2 && foreign * minForeignDenominator >= total * minForeignNumerator;
+}
+
+function hasStrictJurisdictionForeignConcentration(
+  resolvedCountry: string,
+  inventorCountries?: ReadonlyArray<InventorCountryCount>,
+): boolean {
+  // M4：卢森堡已通过 CROSS_BORDER_DOMESTIC_LABOR_MARKETS 将 FR/BE/DE 视作本土通勤劳动力，
+  // 所有严格离岸地（含 LU）统一按 >= 60% 外籍发明人占比判定壳。
+  return hasForeignInventorConcentration(resolvedCountry, inventorCountries, 3, 5);
+}
+
+function normalizeCountrySet(
+  countries?: ReadonlySet<string> | ReadonlyArray<string>,
+): ReadonlySet<string> | null {
+  if (!countries) return null;
+  const out = new Set<string>();
+  for (const raw of countries) {
+    const cc = normalizeIso2CountryCode(raw);
+    if (cc) out.add(cc);
+  }
+  return out.size > 0 ? out : null;
+}
+
+/**
+ * M4 辅助函数：检查 CH/NL/IE 主体是否落在「零本土发明人 + 全外籍来自邻国」且需由同族共同申请人佐证的极小候选集。
+ * 若命中则返回外籍头名国别（如 `IT`/`FR`/`DE`/`BE`/`GB`），供 Step 8d-1 定向批量查询同族共同申请人；否则返回 null。
+ */
+export function findHoldingZeroDomesticNeighborOnlyCountry(
+  resolvedCountry: string,
+  inventorCountries?: ReadonlyArray<InventorCountryCount>,
+): string | null {
+  const ownerCc = normalizeIso2CountryCode(resolvedCountry) ?? resolvedCountry.trim().toUpperCase();
+  if (!ownerCc || !SHELL_JURISDICTIONS_HOLDING.has(ownerCc) || !inventorCountries || inventorCountries.length === 0) {
+    return null;
+  }
+  const neighbors = HOLDING_JURISDICTION_NEIGHBORS[ownerCc];
+  if (!neighbors) return null;
+  let total = 0;
+  let strictDomestic = 0;
+  let topForeign = 0;
+  let topForeignCc: string | null = null;
+  let hasNonNeighborForeign = false;
+  for (const entry of inventorCountries) {
+    const count = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
+    if (count <= 0) continue;
+    total += count;
+    const cc = normalizeIso2CountryCode(entry.country_code);
+    if (!cc) continue;
+    if (cc === ownerCc) {
+      strictDomestic += count;
+    } else {
+      if (!neighbors.has(cc)) {
+        hasNonNeighborForeign = true;
+      }
+      if (count > topForeign || (count === topForeign && topForeignCc !== null && cc < topForeignCc)) {
+        topForeign = count;
+        topForeignCc = cc;
+      }
+    }
+  }
+  if (
+    strictDomestic === 0 &&
+    !hasNonNeighborForeign &&
+    total >= 5 &&
+    topForeign >= 3 &&
+    topForeign * 5 >= total * 3
+  ) {
+    return topForeignCc;
+  }
+  return null;
+}
+
+function hasZeroDomesticForeignDominantInventors(
+  resolvedCountry: string,
+  inventorCountries: ReadonlyArray<InventorCountryCount> | undefined,
+  hasIndependentSignalForCountry: (topForeignCc: string) => boolean,
+): boolean {
+  const ownerCc = normalizeIso2CountryCode(resolvedCountry) ?? resolvedCountry.trim().toUpperCase();
+  if (!ownerCc || !inventorCountries || inventorCountries.length === 0) return false;
+  const neighbors = HOLDING_JURISDICTION_NEIGHBORS[ownerCc];
+  let total = 0;
+  let strictDomestic = 0;
+  let topForeign = 0;
+  let topForeignCc: string | null = null;
+  let allForeignFromNeighbors = neighbors !== undefined;
+  let hasAnyForeign = false;
+  for (const entry of inventorCountries) {
+    const count = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
+    if (count <= 0) continue;
+    total += count;
+    const cc = normalizeIso2CountryCode(entry.country_code);
+    if (!cc) continue;
+    if (cc === ownerCc) {
+      strictDomestic += count;
+    } else {
+      hasAnyForeign = true;
+      if (!neighbors || !neighbors.has(cc)) {
+        allForeignFromNeighbors = false;
+      }
+      if (count > topForeign || (count === topForeign && topForeignCc !== null && cc < topForeignCc)) {
+        topForeign = count;
+        topForeignCc = cc;
+      }
+    }
+  }
+  if (
+    !(
+      strictDomestic === 0 &&
+      hasAnyForeign &&
+      topForeignCc !== null &&
+      total >= 5 &&
+      topForeign >= 3 &&
+      topForeign * 5 >= total * 3
+    )
+  ) {
+    return false;
+  }
+  // M4：CH/NL/IE 的零本土分支，当外籍发明人全部来自邻国时不触发，
+  // 除非另有一个独立信号（软壳词、法定形式与著录国错配、同族共同申请人在该国）。
+  if (allForeignFromNeighbors) {
+    return hasIndependentSignalForCountry(topForeignCc);
+  }
+  return true;
+}
+
+/**
+ * B1 辅助函数：遍历全部 raw_name_variants，检测是否任一写法带商业营利法定形式并返回其规范代码。
+ * 与 stripLegalForms 单一真源，供导入器 Step 8d 对 natural_person 行复核降级使用。
+ */
+export function detectCommercialLegalFormFromVariants(
+  rawNameVariants?: ReadonlyArray<string>,
+  resolvedCountry?: string | null,
+): string | null {
+  if (!rawNameVariants || rawNameVariants.length === 0) return null;
+  const normalizedCc = normalizeCountryCode(resolvedCountry);
+  for (const raw of rawNameVariants) {
+    if (!raw?.trim()) continue;
+    const parts = splitParentheticalAliases(stripCareOfPrefix(raw));
+    for (let i = 0; i < parts.length; i += 1) {
+      const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(parts[i]!));
+      const stripRes = stripLegalForms(expandedCleaned, normalizedCc);
+      if (stripRes.hasCommercialLegalForm && stripRes.legalFormCode) {
+        return stripRes.legalFormCode;
+      }
+    }
+  }
+  return null;
 }
 
 /**
  * 统一判定名称（及全部原始变体）是否属于高校、科研院所或公立非采购机构（导入侧与读侧单一真源，严格与写法顺序无关）。
- * M1/M2：任一写法含商业法律形式（GmbH / AG / S.A. / Inc. / Ltd. / Soc. Coop. / 株式会社等）时一律不算院所。
+ * M1/M2：任一写法含商业营利法律形式（GmbH / AG / S.A. / Inc. / Ltd. / 株式会社等）时一律不算院所；
+ * 法定非营利/公益形式（gGmbH / gemeinnützige GmbH / 公益社団法人 / e.V.）不触发商业否决。
  */
 export function isUniversityOrInstituteAssignee(
   nameNorm: string,
   rawNameVariants?: ReadonlyArray<string>,
   knownHasCommercialLegalForm?: boolean,
+  resolvedCountry?: string | null,
 ): boolean {
   let anyCommercialLegalForm = knownHasCommercialLegalForm === true;
-  let anyInstituteMatch = UNIVERSITY_INSTITUTE_RE.test(nameNorm);
+  const normalizedCc = normalizeCountryCode(resolvedCountry);
+  const asciiNameNorm = cleanPunctuationToSpaces(foldAsciiSimple(nameNorm));
+  let anyInstituteMatch = matchesUniversityOrInstituteText(nameNorm, nameNorm, asciiNameNorm, false);
 
   if (rawNameVariants && rawNameVariants.length > 0) {
     for (const raw of rawNameVariants) {
       if (!raw?.trim()) continue;
-      const parts = splitParentheticalAliases(raw);
-      const primaryRaw = parts[0] ?? raw;
-      const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
-      const { legalFormCode, hasLegalForm } = stripLegalForms(expandedCleaned);
-      if (hasLegalForm && legalFormCode !== null && COMMERCIAL_LEGAL_CODES.has(legalFormCode)) {
-        anyCommercialLegalForm = true;
-      }
-      if (UNIVERSITY_INSTITUTE_RE.test(expandedCleaned)) {
-        anyInstituteMatch = true;
-      }
-      for (let i = 1; i < parts.length; i += 1) {
-        const aliasCleaned = cleanPunctuationToSpaces(expandMultiLangChars(parts[i]!));
-        const aliasStripped = stripLegalForms(aliasCleaned);
-        if (
-          aliasStripped.hasLegalForm &&
-          aliasStripped.legalFormCode !== null &&
-          COMMERCIAL_LEGAL_CODES.has(aliasStripped.legalFormCode)
-        ) {
+      const parts = splitParentheticalAliases(stripCareOfPrefix(raw));
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i]!;
+        const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(part));
+        const stripRes = stripLegalForms(expandedCleaned, normalizedCc);
+        if (stripRes.hasCommercialLegalForm) {
           anyCommercialLegalForm = true;
         }
-        if (UNIVERSITY_INSTITUTE_RE.test(aliasCleaned)) {
+        const asciiCleaned = cleanPunctuationToSpaces(foldAsciiSimple(part));
+        const asciiStripped = stripLegalForms(asciiCleaned, normalizedCc).stripped;
+        if (
+          matchesUniversityOrInstituteText(
+            expandedCleaned,
+            stripRes.stripped,
+            asciiStripped,
+            stripRes.hasNonprofitPublicLegalForm,
+          )
+        ) {
           anyInstituteMatch = true;
         }
       }
@@ -1560,16 +2433,29 @@ export function isUniversityOrInstituteAssignee(
 }
 
 /**
- * 读侧与导入侧共用的非企业主体（高校科研院所或显式自然人）确定性复核入口（M2：遍历全部写法，与顺序无关）。
+ * 读侧与导入侧共用的非企业主体（高校科研院所或固有自然人）确定性复核入口（M2：遍历全部写法，与顺序无关）。
  */
 export function isNonCorporateAssigneeCandidate(
   nameNorm: string,
   rawNameVariants?: ReadonlyArray<string>,
-  _resolvedCountry?: string | null,
+  resolvedCountry?: string | null,
   knownHasCommercialLegalForm?: boolean,
+  totalPubCount?: number | null,
 ): { readonly isNonCorporate: boolean; readonly kind: 'university_institute' | 'natural_person' | null } {
-  if (isUniversityOrInstituteAssignee(nameNorm, rawNameVariants, knownHasCommercialLegalForm)) {
+  if (
+    isUniversityOrInstituteAssignee(
+      nameNorm,
+      rawNameVariants,
+      knownHasCommercialLegalForm,
+      resolvedCountry,
+    )
+  ) {
     return { isNonCorporate: true, kind: 'university_institute' };
+  }
+
+  // 高产量保护：仅凭名字猜测（name_only）且累计公开专利数 >= 30 时，不判定为自然人
+  if (isBlockedByHighVolumeNameOnlyGuard(totalPubCount)) {
+    return { isNonCorporate: false, kind: null };
   }
 
   const variants = (rawNameVariants ?? []).map((v) => v?.trim() ?? '').filter(Boolean);
@@ -1578,31 +2464,37 @@ export function isNonCorporateAssigneeCandidate(
     return { isNonCorporate: false, kind: null };
   }
 
+  const normalizedCc = normalizeCountryCode(resolvedCountry);
   let anyLegalForm = knownHasCommercialLegalForm === true;
   let anyOrgLexeme = false;
-  let anyExplicitNaturalPerson = false;
+  let anyPersonalTrustee = false;
+  let anyIntrinsicNaturalPerson = false;
 
   for (const raw of candidatesToCheck) {
-    const primaryRaw = splitParentheticalAliases(raw)[0] ?? raw;
+    const primaryRaw = splitParentheticalAliases(stripCareOfPrefix(raw))[0] ?? raw;
     const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
-    const { hasLegalForm } = stripLegalForms(expandedCleaned);
+    const { hasLegalForm } = stripLegalForms(expandedCleaned, normalizedCc);
     if (hasLegalForm) {
       anyLegalForm = true;
       break;
     }
-    if (ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned)) {
-      anyOrgLexeme = true;
+    if (PERSONAL_TRUSTEE_RE.test(primaryRaw) && !COMMERCIAL_TRUST_GUARD_RE.test(expandedCleaned)) {
+      anyPersonalTrustee = true;
       continue;
     }
     if (
-      NATURAL_PERSON_HONORIFIC_PREFIX_RE.test(primaryRaw) ||
-      isCommaInvertedPersonName(primaryRaw, false)
+      ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned) ||
+      hasJapaneseRomanizedTradeWordInCleaned(expandedCleaned)
     ) {
-      anyExplicitNaturalPerson = true;
+      anyOrgLexeme = true;
+      continue;
+    }
+    if (isIntrinsicNaturalPersonName(primaryRaw, expandedCleaned, false, false)) {
+      anyIntrinsicNaturalPerson = true;
     }
   }
 
-  if (!anyLegalForm && !anyOrgLexeme && anyExplicitNaturalPerson) {
+  if (!anyLegalForm && !anyOrgLexeme && (anyPersonalTrustee || anyIntrinsicNaturalPerson)) {
     return { isNonCorporate: true, kind: 'natural_person' };
   }
 
@@ -1617,6 +2509,8 @@ export interface FullTableShellEvaluationInput {
   readonly hasLegalForm?: boolean;
   readonly legalFormCode?: string | null;
   readonly inventorCountries?: ReadonlyArray<InventorCountryCount>;
+  /** M4：可选同族共同申请企业所在国别（用于 CH/NL/IE 零本土全邻国发明人分支的独立信号佐证） */
+  readonly familyCoAssigneeCountries?: ReadonlySet<string> | ReadonlyArray<string>;
 }
 
 export interface FullTableShellEvaluationResult {
@@ -1626,6 +2520,7 @@ export interface FullTableShellEvaluationResult {
     | 'strong_keyword'
     | 'strict_jurisdiction_foreign_ratio'
     | 'holding_jurisdiction_soft_keyword_foreign_ratio'
+    | 'holding_jurisdiction_zero_domestic_foreign_dominant'
     | 'implied_holding_jurisdiction_foreign_ratio'
     | 'legal_form_country_mismatch_soft_keyword'
     | null;
@@ -1647,7 +2542,7 @@ export function hasStrongShellKeyword(
   }
   for (const raw of rawNameVariants) {
     if (!raw?.trim()) continue;
-    const parts = splitParentheticalAliases(raw);
+    const parts = splitParentheticalAliases(stripCareOfPrefix(raw));
     const primaryRaw = parts[0] ?? raw;
     const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
     // 排除商业法人后缀之后附带的内部专利/IP 部门（如 `EMS CHEMIE AG INTELLECTUAL PROPERTY MAN`）
@@ -1672,10 +2567,12 @@ export function hasStrongShellKeyword(
  * §4.3 控股壳全表确定性判定（可升可降，单一真源）：
  *  - natural_person / university_institute 绝不判为壳；
  *  - 分支 1（强名称关键词）：任一国家命中强 IP / Patent(s) / Licensing / Holding(s) 壳特征 → ip_holding_shell；
- *  - 分支 2（严格离岸管辖地 LU/LI/MC/CW/MT/KY/BM/VG/AE 等）：全表发明人总人次 >= 2 且外籍占比 >= 60% → ip_holding_shell；
- *  - 分支 3（常见控股地 CH/NL/IE）：name_norm 含软控股词且全表发明人总人次 >= 2 且外籍占比 >= 60% → ip_holding_shell；
- *  - 分支 4（跨国控股名地错配）：名称显式含控股管辖地（如 `Netherlands`、`Switzerland`、`Luxembourg`、`Ireland`）且与
- *    著录国别不同、发明人对两地均呈 >= 60% 外籍集中 → ip_holding_shell；
+ *  - 分支 2（严格离岸管辖地）：LU（FR/BE/DE 计入本土通勤）及 IM/JE/GG（GB 计入本土）等严格离岸地要求外籍占比 >= 60% → ip_holding_shell；
+ *  - 分支 3（常见控股地 CH/NL/IE）：
+ *      3a. name_norm 含软控股词且外籍占比 >= 60%（CH 的 DE/FR/IT/AT/LI 计入本土通勤）→ ip_holding_shell；
+ *      3b. 本国发明人严格为 0 且总人次 >= 5、单一外国 >= 3 且 >= 60%；若外籍全部来自邻国则必须另有独立信号（软壳词/法定形式国别错配/同族共同申请人在该国）→ ip_holding_shell；
+ *  - 分支 4（跨国控股名地错配）：名称显式含控股管辖地且与著录国别不同、发明人对两地均呈 >= 60% 外籍集中 → ip_holding_shell；
+ *  - 分支 5（R4 法定后缀国别错配 + 窄控股词）→ ip_holding_shell；
  *  - 其余一律为 corporate（is_shell_candidate = false）。
  */
 export function evaluateFullTableShellStatus(
@@ -1689,13 +2586,20 @@ export function evaluateFullTableShellStatus(
     };
   }
 
+  const normalizedCountry = normalizeCountryCode(input.resolvedCountry);
+
   // M2：无论历史 entity_kind 是 corporate / ip_holding_shell / university_institute，
-  // 均按全部 raw_name_variants 重新确定性判定（有商业法律形式即否决院所，不粘住旧标记）。
+  // 均按全部 raw_name_variants 重新确定性判定（有商业营利法律形式即否决院所，不粘住旧标记）。
   const knownCommercial =
-    input.hasLegalForm === true &&
-    input.legalFormCode != null &&
-    COMMERCIAL_LEGAL_CODES.has(input.legalFormCode);
-  if (isUniversityOrInstituteAssignee(input.nameNorm, input.rawNameVariants, knownCommercial)) {
+    input.hasLegalForm === true && isCommercialLegalFormCode(input.legalFormCode);
+  if (
+    isUniversityOrInstituteAssignee(
+      input.nameNorm,
+      input.rawNameVariants,
+      knownCommercial,
+      normalizedCountry,
+    )
+  ) {
     return {
       isShellCandidate: false,
       entityKind: 'university_institute',
@@ -1711,13 +2615,15 @@ export function evaluateFullTableShellStatus(
     };
   }
 
-  const normalizedCountry = normalizeCountryCode(input.resolvedCountry);
   const hasForeignRatio = hasForeignInventorConcentration(
     normalizedCountry,
     input.inventorCountries,
   );
 
-  if (SHELL_JURISDICTIONS_STRICT.has(normalizedCountry) && hasForeignRatio) {
+  if (
+    SHELL_JURISDICTIONS_STRICT.has(normalizedCountry) &&
+    hasStrictJurisdictionForeignConcentration(normalizedCountry, input.inventorCountries)
+  ) {
     return {
       isShellCandidate: true,
       entityKind: 'ip_holding_shell',
@@ -1725,16 +2631,37 @@ export function evaluateFullTableShellStatus(
     };
   }
 
-  if (
-    SHELL_JURISDICTIONS_HOLDING.has(normalizedCountry) &&
-    SHELL_SOFT_HOLDING_RE.test(input.nameNorm) &&
-    hasForeignRatio
-  ) {
-    return {
-      isShellCandidate: true,
-      entityKind: 'ip_holding_shell',
-      reason: 'holding_jurisdiction_soft_keyword_foreign_ratio',
-    };
+  if (SHELL_JURISDICTIONS_HOLDING.has(normalizedCountry)) {
+    const hasSoftShellWord = SHELL_SOFT_HOLDING_RE.test(input.nameNorm);
+    if (hasSoftShellWord && hasForeignRatio) {
+      return {
+        isShellCandidate: true,
+        entityKind: 'ip_holding_shell',
+        reason: 'holding_jurisdiction_soft_keyword_foreign_ratio',
+      };
+    }
+    const familyCoSet = normalizeCountrySet(input.familyCoAssigneeCountries);
+    const hasLegalMismatch = hasLegalFormCountryMismatch(
+      input.legalFormCode,
+      normalizedCountry,
+      input.rawNameVariants,
+    );
+    if (
+      hasZeroDomesticForeignDominantInventors(
+        normalizedCountry,
+        input.inventorCountries,
+        (topForeignCc) =>
+          hasSoftShellWord ||
+          hasLegalMismatch ||
+          Boolean(familyCoSet && familyCoSet.has(topForeignCc)),
+      )
+    ) {
+      return {
+        isShellCandidate: true,
+        entityKind: 'ip_holding_shell',
+        reason: 'holding_jurisdiction_zero_domestic_foreign_dominant',
+      };
+    }
   }
 
   const impliedJur = detectNameImpliedHoldingJurisdiction(input.nameNorm);
@@ -1751,7 +2678,7 @@ export function evaluateFullTableShellStatus(
     };
   }
 
-  // R4：法定后缀专属荷兰/卢森堡等法域（b.v. / n.v. / s.a r.l.）而著录国别错配、带软控股词且含非专属国发明人 → 识别为壳
+  // R4：法定后缀专属荷兰/卢森堡/瑞典等法域而著录国别错配、带窄控股词且含非专属国发明人 → 识别为壳
   if (
     hasLegalFormCountryMismatchShell(
       input.legalFormCode,
@@ -1780,30 +2707,59 @@ export function normalizePatentAssignee(
   options: NormalizeAssigneeOptions = {},
 ): NormalizedPatentAssignee {
   const resolvedCountry = normalizeCountryCode(options.countryCode);
-  const parts = splitParentheticalAliases(rawName);
-  const primaryRaw = parts[0] ?? rawName;
+  const rawWithoutCareOf = stripCareOfPrefix(rawName);
+  const parts = splitParentheticalAliases(rawWithoutCareOf);
+  const primaryRaw = parts[0] ?? rawWithoutCareOf;
 
   const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
   const {
     stripped: nameNormRaw,
     legalFormCode,
     hasLegalForm,
+    hasCommercialLegalForm: primaryCommercialLegalForm,
+    hasNonprofitPublicLegalForm,
     isDepartmentOfCommercialEntity,
-  } = stripLegalForms(expandedCleaned);
+    dbaAliasRaw,
+  } = stripLegalForms(expandedCleaned, resolvedCountry);
   const nameNorm = nameNormRaw || expandedCleaned || 'unknown';
 
   const asciiCleaned = cleanPunctuationToSpaces(foldAsciiSimple(primaryRaw));
-  const { stripped: asciiNormRaw } = stripLegalForms(asciiCleaned);
+  const { stripped: asciiNormRaw } = stripLegalForms(asciiCleaned, resolvedCountry);
   const asciiCandidate = asciiNormRaw || asciiCleaned;
   const nameNormAsciiFold =
     asciiCandidate && asciiCandidate !== nameNorm ? asciiCandidate : null;
 
+  let anyCommercialLegalForm = primaryCommercialLegalForm;
+  let anyAliasInstituteMatch = false;
   const aliasNorms: string[] = [];
   for (let i = 1; i < parts.length; i += 1) {
     const aliasCleaned = cleanPunctuationToSpaces(expandMultiLangChars(parts[i]!));
-    const { stripped } = stripLegalForms(aliasCleaned);
-    if (stripped && stripped !== nameNorm && !aliasNorms.includes(stripped)) {
-      aliasNorms.push(stripped);
+    const aliasStrip = stripLegalForms(aliasCleaned, resolvedCountry);
+    if (aliasStrip.hasCommercialLegalForm) {
+      anyCommercialLegalForm = true;
+    }
+    const aliasAsciiStripped = stripLegalForms(
+      cleanPunctuationToSpaces(foldAsciiSimple(parts[i]!)),
+      resolvedCountry,
+    ).stripped;
+    if (
+      matchesUniversityOrInstituteText(
+        aliasCleaned,
+        aliasStrip.stripped,
+        aliasAsciiStripped,
+        aliasStrip.hasNonprofitPublicLegalForm,
+      )
+    ) {
+      anyAliasInstituteMatch = true;
+    }
+    if (aliasStrip.stripped && aliasStrip.stripped !== nameNorm && !aliasNorms.includes(aliasStrip.stripped)) {
+      aliasNorms.push(aliasStrip.stripped);
+    }
+  }
+  if (dbaAliasRaw) {
+    const dbaStripped = stripLegalForms(dbaAliasRaw, resolvedCountry).stripped;
+    if (dbaStripped && dbaStripped !== nameNorm && !aliasNorms.includes(dbaStripped)) {
+      aliasNorms.push(dbaStripped);
     }
   }
 
@@ -1811,28 +2767,57 @@ export function normalizePatentAssignee(
   const compactPrefix = nameNorm.replace(/[^a-z0-9\p{L}\p{N}]+/gu, '').slice(0, 4) || 'unk';
   const blockingKey = `${resolvedCountry || 'XX'}:${compactPrefix}`.slice(0, 16);
 
-  const hasCommercialLegalForm =
-    hasLegalForm && legalFormCode !== null && COMMERCIAL_LEGAL_CODES.has(legalFormCode);
-
   const isUniversityOrInstitute =
-    !hasCommercialLegalForm &&
-    (UNIVERSITY_INSTITUTE_RE.test(expandedCleaned) ||
-      UNIVERSITY_INSTITUTE_RE.test(nameNorm) ||
-      aliasNorms.some((a) => UNIVERSITY_INSTITUTE_RE.test(a)));
+    !anyCommercialLegalForm &&
+    (matchesUniversityOrInstituteText(
+      expandedCleaned,
+      nameNorm,
+      asciiCandidate,
+      hasNonprofitPublicLegalForm,
+    ) ||
+      anyAliasInstituteMatch);
 
-  const matchedInventorWordSet = matchesAnyInventorWordSet(primaryRaw, options.inventorNames);
+  const matchedInventorWordSet = matchesAnyInventorWordSet(
+    primaryRaw,
+    options.inventorNames,
+    resolvedCountry,
+  );
 
-  const isNaturalPerson =
+  // B1：严格区分强证据自然人（本件发明人比对 / 自报）与纯看名字猜测（name_only），
+  // 合并字典行时只有强证据可粘住并压过其他写法上的商业法定形式。
+  const strongInventorNaturalPerson =
     !isUniversityOrInstitute &&
     !hasLegalForm &&
     !ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned) &&
-    Boolean(
-      options.isSelfAssigned ||
-        options.matchesPublicationInventor ||
-        matchedInventorWordSet ||
-        NATURAL_PERSON_HONORIFIC_PREFIX_RE.test(primaryRaw) ||
-        isCommaInvertedPersonName(primaryRaw, hasLegalForm),
+    Boolean(options.matchesPublicationInventor || matchedInventorWordSet);
+  const strongSelfAssignedNaturalPerson =
+    !strongInventorNaturalPerson &&
+    !isUniversityOrInstitute &&
+    !hasLegalForm &&
+    !ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned) &&
+    Boolean(options.isSelfAssigned);
+  const nameOnlyNaturalPerson =
+    !strongInventorNaturalPerson &&
+    !strongSelfAssignedNaturalPerson &&
+    !isBlockedByHighVolumeNameOnlyGuard(options.totalPubCount) &&
+    !isUniversityOrInstitute &&
+    !hasLegalForm &&
+    isIntrinsicNaturalPersonName(
+      primaryRaw,
+      expandedCleaned,
+      hasLegalForm,
+      isUniversityOrInstitute,
     );
+
+  const isNaturalPerson =
+    strongInventorNaturalPerson || strongSelfAssignedNaturalPerson || nameOnlyNaturalPerson;
+  const naturalPersonSource: NaturalPersonSource | null = strongInventorNaturalPerson
+    ? 'inventor_match'
+    : strongSelfAssignedNaturalPerson
+      ? 'self_assigned'
+      : nameOnlyNaturalPerson
+        ? 'name_only'
+        : null;
 
   const strongShellHit = isDepartmentOfCommercialEntity
     ? SHELL_STRONG_KEYWORDS_RE.test(nameNorm) || SHELL_STRONG_NORM_TAIL_RE.test(nameNorm)
@@ -1852,16 +2837,27 @@ export function normalizePatentAssignee(
     undefined,
     options.inventorCountries,
   );
+  const hasSoftShellWord = SHELL_SOFT_HOLDING_RE.test(expandedCleaned);
+  const hasLegalMismatch = hasLegalFormCountryMismatch(legalFormCode, resolvedCountry, [primaryRaw]);
+  const familyCoSet = normalizeCountrySet(options.familyCoAssigneeCountries);
 
   const isShellCandidate =
     !isNaturalPerson &&
     !isUniversityOrInstitute &&
     (strongShellHit ||
       (SHELL_JURISDICTIONS_STRICT.has(resolvedCountry) &&
-        hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)) ||
+        hasStrictJurisdictionForeignConcentration(resolvedCountry, options.inventorCountries)) ||
       (SHELL_JURISDICTIONS_HOLDING.has(resolvedCountry) &&
-        SHELL_SOFT_HOLDING_RE.test(expandedCleaned) &&
-        hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)) ||
+        ((hasSoftShellWord &&
+          hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)) ||
+          hasZeroDomesticForeignDominantInventors(
+            resolvedCountry,
+            options.inventorCountries,
+            (topForeignCc) =>
+              hasSoftShellWord ||
+              hasLegalMismatch ||
+              Boolean(familyCoSet && familyCoSet.has(topForeignCc)),
+          ))) ||
       hasImpliedJurForeignShell ||
       hasLegalMismatchShell);
 
@@ -1884,6 +2880,7 @@ export function normalizePatentAssignee(
     hasLegalForm,
     entityKind,
     isNaturalPerson,
+    naturalPersonSource,
     isShellCandidate,
     aliasNorms,
   };
@@ -2457,6 +3454,40 @@ function evaluateInventorCountryRule(
   ) {
     return { inferred: null, secondary: null };
   }
+  // 非离岸、非控股买方国的本土 IP 子公司已有实质本土研发（>= 2 人或 >= 25%）时，
+  // 禁止凭单族微弱外籍多数（如 3:2）覆盖为外国，仅允许跨多族（>= 2 族）且外籍占压倒多数（>= 80%）时覆盖。
+  if (
+    ownCc !== null &&
+    !SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+    !SHELL_JURISDICTIONS_HOLDING.has(ownCc) &&
+    top1.country !== ownCc &&
+    hasSubstantiveDomesticRd(inv, ownCc)
+  ) {
+    const overwhelmingMultiFamilyForeign =
+      inv.inventorFamilyCount !== null &&
+      inv.inventorFamilyCount >= 2 &&
+      top1.count * 5 >= inv.total * 4;
+    if (!overwhelmingMultiFamilyForeign) {
+      return { inferred: null, secondary: null };
+    }
+  }
+  // 单族小样本多国合作（总人次 <= 5 且发明人分布跨越 >= 2 国）：
+  // 若试图推断非本国（或属于严格/控股管辖地），要求更严格的 >= 75% 优势，避免 3:2 噪声错判（如 US 壳出现 IT:3/US:2）；
+  // 若属于非控股本国且本国占 60%+（如 DK 壳出现 DK:3/BE:2），双信号一致可正常放行。
+  const isCrossCountryOrOffshoreOverride =
+    ownCc === null ||
+    top1.country !== ownCc ||
+    SHELL_JURISDICTIONS_STRICT.has(ownCc) ||
+    SHELL_JURISDICTIONS_HOLDING.has(ownCc);
+  if (
+    isCrossCountryOrOffshoreOverride &&
+    inv.ranked.length >= 2 &&
+    inv.total <= 5 &&
+    (inv.inventorFamilyCount === null || inv.inventorFamilyCount <= 1) &&
+    top1.count * 4 < inv.total * 3
+  ) {
+    return { inferred: null, secondary: null };
+  }
   const dedupMajority = top1.count >= 3 && top1.count * 5 >= inv.total * 3;
   const fractionalMajority =
     top1.fractionalWeight + FRACTIONAL_EPSILON >= inv.totalFractionalWeight * 0.6;
@@ -2656,26 +3687,32 @@ export function resolveShellPenetrations(
 
       const peerInv = summarizeSingleShellInventors(peer);
 
-      // R2 第一级弱同伴防覆盖守卫 + 原防错判守卫 1：
-      // 若壳自身（或同国同实体池化）有 >= 3 同族去重发明人且在国家 C != peerCc 占 >= 60%：
-      //  - 若同伴与壳同国且同伴自身同样外向集中 → 拒信同国名义壳变体；
-      //  - 除非该 corporate 同伴在 peerCc 拥有严格多于壳在 C 的本国发明人证据，否则不允许弱同伴覆盖（杜绝 PA-0089/0090 被弱 SE 分片拉偏）。
-      if (
-        guardRefInv.total >= 3 &&
-        guardRefInv.ranked[0] &&
-        guardRefInv.ranked[0].country !== peerCc &&
-        guardRefInv.ranked[0].count * 5 >= guardRefInv.total * 3
-      ) {
-        if (
-          ownCc &&
-          peerCc === ownCc &&
-          hasForeignInventorConcentration(peerCc, peer.inventorCountries)
-        ) {
-          continue;
-        }
-        const peerDomesticCount = peerInv.byCountry.get(peerCc) ?? 0;
-        if (peerDomesticCount <= guardRefInv.ranked[0].count) {
-          continue;
+      // R2 第一级弱同伴防覆盖守卫 + 零重叠反劫持守卫：
+      // 1) 若壳自身（或同国同实体池化）有 >= 3 同族去重发明人且在国家 C != peerCc 占 >= 60%：
+      //    - 若同伴与壳同国且同伴自身同样外向集中 → 拒信同国名义壳变体；
+      //    - 除非该 corporate 同伴在 peerCc 拥有严格多于壳在 C 的本国发明人证据，否则不允许弱同伴覆盖；
+      // 2) 若壳自身（或同国池化）已有 >= 3 发明人且在 peerCc 严格为 0 人次（即便壳自身多国分散未达 60%），
+      //    同样要求 peerDomesticCount 严格超过壳的 top1 国发明人数，防止小型海外子公司劫持多国研发离岸壳。
+      if (guardRefInv.total >= 3 && guardRefInv.ranked[0] && guardRefInv.ranked[0].country !== peerCc) {
+        const refHasMajority = guardRefInv.ranked[0].count * 5 >= guardRefInv.total * 3;
+        const zeroPeerOverlapInShell = (guardRefInv.byCountry.get(peerCc) ?? 0) === 0;
+        if (refHasMajority) {
+          if (
+            ownCc &&
+            peerCc === ownCc &&
+            hasForeignInventorConcentration(peerCc, peer.inventorCountries)
+          ) {
+            continue;
+          }
+          const peerDomesticCount = peerInv.byCountry.get(peerCc) ?? 0;
+          if (peerDomesticCount <= guardRefInv.ranked[0].count) {
+            continue;
+          }
+        } else if (zeroPeerOverlapInShell) {
+          const peerDomesticCount = peerInv.byCountry.get(peerCc) ?? 0;
+          if (peerDomesticCount <= guardRefInv.ranked[0].count) {
+            continue;
+          }
         }
       }
 
@@ -2764,7 +3801,11 @@ export function resolveShellPenetrations(
           findRegistryHit(ownCc, shell.groupBrandStem) !== null);
 
       const domesticBuyerDirectOk =
-        TARGET_BUYER_COUNTRIES.has(ownCc) && ownCc !== 'CH' && domesticCount >= 2;
+        TARGET_BUYER_COUNTRIES.has(ownCc) &&
+        !SHELL_JURISDICTIONS_HOLDING.has(ownCc) &&
+        !SHELL_JURISDICTIONS_STRICT.has(ownCc)
+          ? domesticCount >= 1
+          : TARGET_BUYER_COUNTRIES.has(ownCc) && ownCc !== 'CH' && domesticCount >= 2;
       const domesticPeerCorroboratedOk = hasDomesticCorpOrRegistryPeer && domesticCount >= 1;
 
       if (domesticBuyerDirectOk || domesticPeerCorroboratedOk) {
