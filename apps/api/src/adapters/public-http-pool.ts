@@ -47,6 +47,13 @@ export function invalidateHttpScope(scope?: PublicHttpScope, origin?: string) {
   }
 }
 
+/** Retires and destroys all pooled keep-alive HTTP/HTTPS agents during process shutdown. */
+export function destroyAllPublicHttpPools(): void {
+  for (const slot of [...slots]) {
+    retire(slot);
+  }
+}
+
 function samePeer(socket: Socket, target: PinnedPublicUrl): boolean {
   if (target.url.protocol === 'https:' && (!(socket instanceof TLSSocket) || !socket.authorized)) return false;
   return !socket.destroyed && target.addresses.some(({ address, family }) =>

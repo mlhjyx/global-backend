@@ -7,7 +7,8 @@ import {
 } from '../adapters/robots-allowlist';
 import { setTimeout as sleepUntil } from 'node:timers/promises';
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
-import { PublicHttpScope } from '../adapters/public-http-pool';
+import { destroyAllPublicHttpPools, PublicHttpScope } from '../adapters/public-http-pool';
+import { destroySharedGenericOperationArtifactStores } from '../durable-results/artifact/generic-operation-artifact.runtime';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
@@ -1074,5 +1075,12 @@ export class ToolBroker implements ExecutionBroker {
       idempotencyKey,
       degraded,
     });
+  }
+
+  /** Releases broker-owned HTTP keep-alive pools, shared S3 artifact clients, and optional limiter handles. */
+  async close(): Promise<void> {
+    destroyAllPublicHttpPools();
+    destroySharedGenericOperationArtifactStores();
+    await this.limiter.close?.();
   }
 }

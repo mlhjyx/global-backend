@@ -34,6 +34,7 @@ export interface RateLimitStore {
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
   readonly directoryRobotsCooldown?: DirectoryRobotsCooldown;
   acquireDirectoryDomain?(domain: string, signal?: AbortSignal): Promise<() => Promise<void>>;
+  close?(): Promise<void> | void;
 }
 
 /** Process-local implementation for explicit unit-test injection only. */
