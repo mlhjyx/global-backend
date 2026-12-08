@@ -2450,7 +2450,7 @@ model ContactPoint {
   id                      String    @id @default(uuid()) @db.Uuid
   workspaceId             String    @map("workspace_id") @db.Uuid
   contactId               String    @map("contact_id") @db.Uuid
-  type                    String // email | phone | linkedin
+  type                    String // email | phone | whatsapp | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk | external_id
   value                   String
   /// legacy 投影（UNVERIFIED | VALID | RISKY | INVALID）：由写入器按 verificationState 同步维护，
   /// 读侧逐步迁移；BLOCKED 是「本次尝试的合规处置」，只进事件账。
@@ -2476,7 +2476,8 @@ model ContactPoint {
   lastSeenAt              DateTime  @default(now()) @map("last_seen_at")
   nextReverifyAt          DateTime? @map("next_reverify_at")
   validSince              DateTime? @map("valid_since")
-  phoneType               String?   @map("phone_type") // mobile | landline | voip | unknown
+  phoneType               String?   @map("phone_type") // mobile | landline | voip | toll_free | unknown
+  phoneExt                String?   @map("phone_ext") @db.VarChar(16)
   lastVerificationEventId String?   @map("last_verification_event_id") @db.Uuid
 
   contact            CanonicalContact                @relation(fields: [contactId], references: [id], onDelete: Cascade)
@@ -2602,20 +2603,25 @@ model CompanyContactChannel {
   id                 String   @id @default(uuid()) @db.Uuid
   workspaceId        String   @map("workspace_id") @db.Uuid
   companyId          String   @map("company_id") @db.Uuid
-  channel            String // email | phone | form_url
+  channel            String // email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk
   value              String
   emailType          String?  @map("email_type") // 仅 email：role | generic_sales | procurement | management | finance | support | other
+  phoneType          String?  @map("phone_type") @db.VarChar(16) // mobile | landline | voip | toll_free | unknown
+  phoneExt           String?  @map("phone_ext") @db.VarChar(16)
+  subjectVerified    Boolean  @default(true) @map("subject_verified")
   status             String   @default("UNVERIFIED") // UNVERIFIED | VALID | RISKY | INVALID
-  dataClass          String   @map("data_class") // email=amber；phone/form_url=green
+  dataClass          String   @map("data_class") // email=amber；其余公司公开渠道=green
   sourceType         String   @map("source_type") // impressum | contact_page | homepage | directory | operator | tender | regulatory | trade_fair | channel_catalog
+  acquisitionMethod  String?  @map("acquisition_method") @db.VarChar(32)
   sourceUrl          String?  @map("source_url")
   robotsStatus       String?  @map("robots_status")
   tosStatus          String?  @map("tos_status")
   legalBasis         String?  @map("legal_basis")
   verificationMethod String?  @map("verification_method")
   firstSeenAt        DateTime @default(now()) @map("first_seen_at")
-  lastSeenAt         DateTime @map("last_seen_at")
+  lastSeenAt         DateTime @default(now()) @map("last_seen_at")
   updatedBy          String?  @map("updated_by")
+  backfillBatchId    String?  @map("backfill_batch_id") @db.VarChar(128)
 
   company CanonicalCompany @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_channel_company_fkey")
 

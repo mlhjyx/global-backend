@@ -1,15 +1,23 @@
 import type { Prisma } from '@prisma/client';
 import {
   carriesChannel,
+  hasPhoneExtensionConflict,
+  isConfirmedPersonalMobilePhone,
   isPersonalMailbox,
   isPersonalMobilePhone,
   loadCompanyPeople,
   normalizedChannel,
   normalizedLinkedinForIdentity,
+  normalizedXingForIdentity,
+  normalizePersonalSocialOrImValue,
   normalizeSourcePageKey,
+  observedAllPhoneNumbers,
+  observedConfirmedPersonalMobiles,
   observedPersonalEmails,
   observedPersonalPhones,
-  observedPersonLinkedinUrls,
+  observedPersonalSocialHandles,
+  observedPersonalWhatsApps,
+  observedPhoneExtensions,
   otherCompanyClaimsChannel,
   personObservedPages,
   registryIds,
@@ -18,6 +26,12 @@ import {
   verifiedChannels,
   type PersonalChannel,
 } from './person-binding';
+import {
+  isPersonalSocialOrImPointType,
+  normalizeContactPhoneExt,
+  type PersonalContactPointType,
+  type PersonalSocialOrImPointType,
+} from './contact-channel-types';
 import { normalizePersonName } from './person-name';
 import { areTitlesClearlyDistinctRoles, areTitlesEquivalent } from './contact-title-equivalence';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
@@ -28,13 +42,53 @@ export interface PersonResolveHit {
     | 'external_id'
     | 'email_exact'
     | 'phone_exact'
+    | 'whatsapp_exact'
     | 'linkedin_exact'
+    | 'xing_exact'
+    | 'social_exact'
     | 'roster_target'
     | 'name_channel_corroborated'
     | 'name_title_equivalent'
     | 'name_title_missing'
     | 'name_same_page'
     | 'name_same_run';
+}
+
+function exactMatchRuleForChannel(type: PersonalContactPointType): PersonResolveHit['matchRule'] {
+  switch (type) {
+    case 'email':
+      return 'email_exact';
+    case 'phone':
+      return 'phone_exact';
+    case 'whatsapp':
+      return 'whatsapp_exact';
+    case 'linkedin':
+      return 'linkedin_exact';
+    case 'xing':
+      return 'xing_exact';
+    default:
+      return 'social_exact';
+  }
+}
+
+function collectIncomingPhoneExtensions(
+  channels: readonly PersonalChannel[],
+): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const ch of channels) {
+    if (ch.type !== 'phone') continue;
+    const ext = normalizeContactPhoneExt(ch.phoneExt);
+    if (!ext) continue;
+    const phone = normalizedChannel('phone', ch.value);
+    if (!phone) continue;
+    let set = out.get(phone);
+    if (!set) {
+      set = new Set();
+      out.set(phone, set);
+    }
+    set.add(ext);
+  }
+  return out;
 }
 
 export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input: {
@@ -56,7 +110,7 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     if (!input.published || owners.length !== 1 || !owner ||
         !verifiedChannels(owner).some(p => sameChannel(p, channel))) continue;
     if (!await otherCompanyClaimsChannel(tx, input.workspaceId, input.companyId, channel, owner))
-      matches.set(owner.id, `${channel.type}_exact`);
+      matches.set(owner.id, exactMatchRuleForChannel(channel.type));
   }
   for (const person of people) {
     if (registryIds(person).some(id => input.registryValues.includes(id))) matches.set(person.id, 'external_id');
@@ -68,7 +122,11 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     const bound = verifiedChannels(candidate);
     const pointConflict = input.channels.some(c => bound.some(p => p.type === c.type) &&
       !bound.some(p => sameChannel(p, c)));
-    if (!idConflict && !pointConflict && [...claimedBy].every(id => id === contactId))
+    const phoneExtConflict = hasPhoneExtensionConflict(
+      collectIncomingPhoneExtensions(input.channels),
+      observedPhoneExtensions(candidate),
+    );
+    if (!idConflict && !pointConflict && !phoneExtConflict && [...claimedBy].every(id => id === contactId))
       return { hit: { contactId, matchRule }, ambiguous: false };
   }
   return { hit: null, ambiguous: matches.size > 0 || claimedBy.size > 0 ||
@@ -83,9 +141,44 @@ export interface SameCompanyNamedResolveInput {
   registryValues: string[];
   sourcePages: readonly (string | null | undefined)[];
   sameRunContactIds?: ReadonlySet<string>;
+  /**
+   * 本公司 `company_contact_channel` 中已落库的公开电话与 WhatsApp 规范值集合：
+   * 与本公司总机或公司官方 WhatsApp 相同的号码一律不作为个人独占渠道参与冲突、占用或佐证。
+   */
+  companySharedNumbers?: ReadonlySet<string>;
 }
 
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function canonicalPhoneOrWhatsappHolderKey(value: string): string {
+  const mxLegacy = /^\+521([1-9][0-9]{9})$/u.exec(value);
+  return mxLegacy ? `+52${mxLegacy[1]}` : value;
+}
+
+function addSharedNumberWithAliases(target: Set<string>, value: string): void {
+  target.add(value);
+  const mxStandard = /^\+52([1-9][0-9]{9})$/u.exec(value);
+  if (mxStandard) {
+    target.add(`+521${mxStandard[1]}`);
+  } else {
+    const mxLegacy = /^\+521([1-9][0-9]{9})$/u.exec(value);
+    if (mxLegacy) {
+      target.add(`+52${mxLegacy[1]}`);
+    }
+  }
+}
+
+function isSharedAcrossDistinctPeople(fullNames: readonly string[]): boolean {
+  if (fullNames.length < 2) return false;
+  for (let i = 0; i < fullNames.length; i += 1) {
+    for (let j = i + 1; j < fullNames.length; j += 1) {
+      if (!similarNames(fullNames[i]!, fullNames[j]!)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * 仅凭姓名（含头衔等价/缺头衔/同页/同次运行）做合并前的姓名信息量门槛（M2）：
@@ -124,10 +217,12 @@ export function resolveSameCompanyNamedPerson(
   const incomingNormName = normalizePersonName(input.fullName);
   if (!incomingNormName || input.registryValues.length > 1) return null;
 
-  const sameNamePeople = input.people.filter(
-    (person) => normalizePersonName(person.fullName) === incomingNormName,
+  const candidatePeople = input.people.filter(
+    (person) =>
+      normalizePersonName(person.fullName) === incomingNormName ||
+      similarNames(person.fullName, input.fullName),
   );
-  if (sameNamePeople.length === 0) return null;
+  if (candidatePeople.length === 0) return null;
 
   // 仅个人邮箱（排除 info@/sales@ 等公共职能箱与招聘箱）参与冲突判定与同人佐证
   const incomingPersonalEmails = [
@@ -138,41 +233,132 @@ export function resolveSameCompanyNamedPerson(
         .filter((v): v is string => v !== null && isPersonalMailbox(v)),
     ),
   ];
-  const incomingLinkedins = [
-    ...new Set([
-      ...input.channels
-        .filter((c) => c.type === 'linkedin')
-        .map((c) => normalizedLinkedinForIdentity(c.value)),
-      ...input.sourcePages.map((page) => (page ? normalizedLinkedinForIdentity(page) : null)),
-    ].filter((v): v is string => Boolean(v))),
-  ];
-  const incomingRegistryIds = [...new Set(input.registryValues)];
-
-  // 同一公司内多个不同规范化姓名共用的号码视为公司总机/办公电话，不按个人手机号判冲突
-  const phoneNameOwners = new Map<string, Set<string>>();
-  for (const person of input.people) {
-    const pNorm = normalizePersonName(person.fullName) || person.id;
-    for (const phone of observedPersonalPhones(person)) {
-      let names = phoneNameOwners.get(phone);
-      if (!names) {
-        names = new Set();
-        phoneNameOwners.set(phone, names);
-      }
-      names.add(pNorm);
-    }
-  }
-  const sharedCompanyPhones = new Set<string>();
-  for (const [phone, names] of phoneNameOwners) {
-    if (names.size > 1) sharedCompanyPhones.add(phone);
-  }
-  const incomingPersonalPhones = [
+  const rawIncomingWhatsApps = [
     ...new Set(
       input.channels
-        .filter((c) => c.type === 'phone' && isPersonalMobilePhone(c.value))
+        .filter((c) => c.type === 'whatsapp')
+        .map((c) => normalizedChannel('whatsapp', c.value))
+        .filter((v): v is string => Boolean(v)),
+    ),
+  ];
+  const incomingPhoneExtensions = collectIncomingPhoneExtensions(input.channels);
+
+  const incomingSocialBuckets = new Map<PersonalSocialOrImPointType, Set<string>>();
+  const addIncomingSocial = (platform: PersonalSocialOrImPointType, raw: string | null | undefined) => {
+    if (!raw) return;
+    const normalized = normalizePersonalSocialOrImValue(platform, raw);
+    if (!normalized) return;
+    let set = incomingSocialBuckets.get(platform);
+    if (!set) {
+      set = new Set();
+      incomingSocialBuckets.set(platform, set);
+    }
+    set.add(normalized);
+  };
+  for (const c of input.channels) {
+    if (isPersonalSocialOrImPointType(c.type)) {
+      addIncomingSocial(c.type, c.value);
+    }
+  }
+  for (const page of input.sourcePages) {
+    if (!page) continue;
+    const li = normalizedLinkedinForIdentity(page);
+    if (li) addIncomingSocial('linkedin', li);
+    const xing = normalizedXingForIdentity(page);
+    if (xing) addIncomingSocial('xing', xing);
+  }
+  const incomingSocialHandles = new Map<PersonalSocialOrImPointType, string[]>();
+  for (const [platform, set] of incomingSocialBuckets) {
+    incomingSocialHandles.set(platform, [...set]);
+  }
+  const incomingLinkedins = incomingSocialHandles.get('linkedin') ?? [];
+  const incomingXings = incomingSocialHandles.get('xing') ?? [];
+  const incomingRegistryIds = [...new Set(input.registryValues)];
+
+  // 同一公司内多个不同人名共用的号码，以及与本公司 company_contact_channel（phone/whatsapp）相同的号码，
+  // 一律视为公司共用号，不作为个人独占渠道参与冲突、占用和佐证（M1/M2/M3）。
+  const sharedCompanyPhones = new Set<string>();
+  for (const num of input.companySharedNumbers ?? []) {
+    addSharedNumberWithAliases(sharedCompanyPhones, num);
+  }
+  const existingNumberHolders = new Map<string, Map<string, string>>();
+  const recordHolder = (
+    holdersMap: Map<string, Map<string, string>>,
+    rawNumber: string,
+    normName: string,
+    fullName: string,
+  ) => {
+    const key = canonicalPhoneOrWhatsappHolderKey(rawNumber);
+    let names = holdersMap.get(key);
+    if (!names) {
+      names = new Map();
+      holdersMap.set(key, names);
+    }
+    if (!names.has(normName)) {
+      names.set(normName, fullName);
+    }
+  };
+  for (const person of input.people) {
+    const pNorm = normalizePersonName(person.fullName) || person.id;
+    for (const phone of observedAllPhoneNumbers(person)) {
+      recordHolder(existingNumberHolders, phone, pNorm, person.fullName);
+    }
+    for (const wa of observedPersonalWhatsApps(person)) {
+      recordHolder(existingNumberHolders, wa, pNorm, person.fullName);
+    }
+  }
+  for (const [numberKey, holders] of existingNumberHolders) {
+    if (isSharedAcrossDistinctPeople([...holders.values()])) {
+      addSharedNumberWithAliases(sharedCompanyPhones, numberKey);
+    }
+  }
+
+  // WhatsApp 复用公司共用号排除，且当未核实 WhatsApp 同时出现在库内另一不兼容人名与本次入参人名下时，
+  // 说明该号已被两个不同自然人共用（如名录/展商卡印的公司 WhatsApp），亦不触发占用或冲突（M3）。
+  const sharedCompanyWhatsApps = new Set<string>(sharedCompanyPhones);
+  for (const wa of rawIncomingWhatsApps) {
+    const key = canonicalPhoneOrWhatsappHolderKey(wa);
+    const existingHolders = existingNumberHolders.get(key);
+    if (!existingHolders) continue;
+    const combined = [...existingHolders.values(), input.fullName];
+    if (isSharedAcrossDistinctPeople(combined)) {
+      addSharedNumberWithAliases(sharedCompanyWhatsApps, key);
+    }
+  }
+
+  // 既有 phoneConflict 保持 main 口径（仅排除固话/VoIP/免费号及公司共用号）
+  const incomingConflictPhones = [
+    ...new Set(
+      input.channels
+        .filter((c) => c.type === 'phone' && isPersonalMobilePhone(c.value, c.phoneType))
         .map((c) => normalizedChannel('phone', c.value))
         .filter((v): v is string => v !== null && !sharedCompanyPhones.has(v)),
     ),
   ];
+  // 独占个人手机（claimedBy 与强佐证）：严格要求明确标为 phone_type='mobile' 且非公司共用号（规格 §4.3，M1/M2）
+  const incomingConfirmedPersonalMobiles = [
+    ...new Set(
+      input.channels
+        .filter((c) => c.type === 'phone' && isConfirmedPersonalMobilePhone(c.value, c.phoneType))
+        .map((c) => normalizedChannel('phone', c.value))
+        .filter((v): v is string => v !== null && !sharedCompanyPhones.has(v)),
+    ),
+  ];
+  const incomingNonFixedPhones = [
+    ...new Set(
+      input.channels
+        .filter(
+          (c) =>
+            c.type === 'phone' &&
+            c.phoneType !== 'landline' &&
+            c.phoneType !== 'voip' &&
+            c.phoneType !== 'toll_free',
+        )
+        .map((c) => normalizedChannel('phone', c.value))
+        .filter((v): v is string => v !== null && !sharedCompanyPhones.has(v)),
+    ),
+  ];
+  const incomingWhatsApps = rawIncomingWhatsApps.filter((wa) => !sharedCompanyWhatsApps.has(wa));
 
   const incomingPages = new Set(
     input.sourcePages
@@ -182,33 +368,67 @@ export function resolveSameCompanyNamedPerson(
   const incomingTitle = cleanDiscoveredContactTitle(input.title, input.fullName) ?? null;
   const incomingHasSufficientName = hasSufficientNameForNameOnlyMerge(input.fullName);
 
-  // 本公司内已有其他联系人占用了本次观测的强个人标识（个人邮箱 / 领英 / 注册处 ID / 独占已验渠道）
+  // 本公司内已有其他联系人占用了本次观测的强个人标识（个人邮箱 / 明确标为 mobile 的个人手机 / 个人 WhatsApp / 个人社媒与 IM 句柄 / 注册处 ID / 独占已验渠道）
   const claimedBy = new Set<string>();
   for (const person of input.people) {
     const personPersonalEmails = observedPersonalEmails(person);
-    const personLinkedins = observedPersonLinkedinUrls(person);
+    const personConfirmedPersonalMobiles = observedConfirmedPersonalMobiles(person).filter(
+      (phone) => !sharedCompanyPhones.has(phone),
+    );
+    const personWhatsApps = observedPersonalWhatsApps(person).filter(
+      (wa) => !sharedCompanyWhatsApps.has(wa),
+    );
+    const personSocialHandles = observedPersonalSocialHandles(person);
     const personRegistryIds = registryIds(person);
     const bound = verifiedChannels(person);
     const claimsPersonalEmail = incomingPersonalEmails.some((email) =>
       personPersonalEmails.includes(email),
     );
-    const claimsSocialProfile = incomingLinkedins.some((url) => personLinkedins.includes(url));
+    const claimsPersonalMobile = incomingNonFixedPhones.some((phone) =>
+      personConfirmedPersonalMobiles.includes(phone),
+    );
+    const claimsWhatsApp = incomingWhatsApps.some((wa) => personWhatsApps.includes(wa));
+    let claimsSocialProfile = false;
+    for (const [platform, handles] of incomingSocialHandles) {
+      const existingHandles = personSocialHandles.get(platform);
+      if (existingHandles && handles.some((h) => existingHandles.includes(h))) {
+        claimsSocialProfile = true;
+        break;
+      }
+    }
     const claimsRegistry = incomingRegistryIds.some((id) => personRegistryIds.includes(id));
     const claimsVerified = input.channels.some((ch) => bound.some((bp) => sameChannel(bp, ch)));
-    if (claimsPersonalEmail || claimsRegistry || claimsSocialProfile || claimsVerified) {
+    if (
+      claimsPersonalEmail ||
+      claimsPersonalMobile ||
+      claimsWhatsApp ||
+      claimsRegistry ||
+      claimsSocialProfile ||
+      claimsVerified
+    ) {
       claimedBy.add(person.id);
     }
   }
 
   const qualified: { contactId: string; matchRule: PersonResolveHit['matchRule']; corroborated: boolean }[] = [];
 
-  for (const person of sameNamePeople) {
+  for (const person of candidatePeople) {
+    const exactSameName = normalizePersonName(person.fullName) === incomingNormName;
     const personPersonalEmails = observedPersonalEmails(person);
-    const personLinkedins = observedPersonLinkedinUrls(person);
+    const personSocialHandles = observedPersonalSocialHandles(person);
+    const personLinkedins = personSocialHandles.get('linkedin') ?? [];
+    const personXings = personSocialHandles.get('xing') ?? [];
+    const personWhatsApps = observedPersonalWhatsApps(person).filter(
+      (wa) => !sharedCompanyWhatsApps.has(wa),
+    );
     const personRegistryIds = registryIds(person);
-    const personPersonalPhones = observedPersonalPhones(person).filter(
+    const personConflictPhones = observedPersonalPhones(person).filter(
       (phone) => !sharedCompanyPhones.has(phone),
     );
+    const personConfirmedPersonalMobiles = observedConfirmedPersonalMobiles(person).filter(
+      (phone) => !sharedCompanyPhones.has(phone),
+    );
+    const personPhoneExtensions = observedPhoneExtensions(person);
     const bound = verifiedChannels(person);
 
     // 明确不同身份证据 → 绝不合并
@@ -216,18 +436,35 @@ export function resolveSameCompanyNamedPerson(
       incomingPersonalEmails.length > 0 &&
       personPersonalEmails.length > 0 &&
       !incomingPersonalEmails.every((email) => personPersonalEmails.includes(email));
-    const socialProfileConflict =
-      incomingLinkedins.length > 0 &&
-      personLinkedins.length > 0 &&
-      !incomingLinkedins.every((url) => personLinkedins.includes(url));
+    let socialProfileConflict = false;
+    for (const [platform, handles] of incomingSocialHandles) {
+      const existingHandles = personSocialHandles.get(platform);
+      if (
+        handles.length > 0 &&
+        existingHandles &&
+        existingHandles.length > 0 &&
+        !handles.every((handle) => existingHandles.includes(handle))
+      ) {
+        socialProfileConflict = true;
+        break;
+      }
+    }
     const registryConflict =
       incomingRegistryIds.length > 0 &&
       personRegistryIds.length > 0 &&
       new Set([...personRegistryIds, ...incomingRegistryIds]).size > 1;
     const phoneConflict =
-      incomingPersonalPhones.length > 0 &&
-      personPersonalPhones.length > 0 &&
-      !incomingPersonalPhones.every((phone) => personPersonalPhones.includes(phone));
+      incomingConflictPhones.length > 0 &&
+      personConflictPhones.length > 0 &&
+      !incomingConflictPhones.every((phone) => personConflictPhones.includes(phone));
+    const whatsappConflict =
+      incomingWhatsApps.length > 0 &&
+      personWhatsApps.length > 0 &&
+      !incomingWhatsApps.every((wa) => personWhatsApps.includes(wa));
+    const phoneExtConflict = hasPhoneExtensionConflict(
+      incomingPhoneExtensions,
+      personPhoneExtensions,
+    );
     const verifiedPointConflict = input.channels.some(
       (ch) => bound.some((bp) => bp.type === ch.type) && !bound.some((bp) => sameChannel(bp, ch)),
     );
@@ -238,6 +475,8 @@ export function resolveSameCompanyNamedPerson(
       registryConflict ||
       socialProfileConflict ||
       phoneConflict ||
+      whatsappConflict ||
+      phoneExtConflict ||
       verifiedPointConflict ||
       claimedByOther
     ) {
@@ -245,10 +484,21 @@ export function resolveSameCompanyNamedPerson(
     }
 
     const sharedLinkedin = incomingLinkedins.some((url) => personLinkedins.includes(url));
+    const sharedXing = incomingXings.some((url) => personXings.includes(url));
     const sharedPersonalEmail = incomingPersonalEmails.some((email) =>
       personPersonalEmails.includes(email),
     );
-    if (sharedLinkedin || sharedPersonalEmail) {
+    const sharedPersonalMobile = incomingConfirmedPersonalMobiles.some((phone) =>
+      personConfirmedPersonalMobiles.includes(phone),
+    );
+    const sharedWhatsApp = incomingWhatsApps.some((wa) => personWhatsApps.includes(wa));
+    if (
+      sharedLinkedin ||
+      sharedXing ||
+      sharedPersonalEmail ||
+      sharedPersonalMobile ||
+      sharedWhatsApp
+    ) {
       qualified.push({
         contactId: person.id,
         matchRule: 'name_channel_corroborated',
@@ -257,7 +507,12 @@ export function resolveSameCompanyNamedPerson(
       continue;
     }
 
-    // M2：单个拉丁字母词或仅首字母的名字不得走纯姓名合并，必须有个人邮箱/领英/注册处 ID 佐证
+    // 非精确同名的兼容写法（如 M. Weber ↔ Markus Weber）只允许强独占渠道佐证归并，绝不走纯姓名合并
+    if (!exactSameName) {
+      continue;
+    }
+
+    // M2：单个拉丁字母词或仅首字母的名字不得走纯姓名合并，必须有个人邮箱/个人手机/个人 WhatsApp/领英/XING/注册处 ID 佐证
     if (!incomingHasSufficientName || !hasSufficientNameForNameOnlyMerge(person.fullName)) {
       continue;
     }

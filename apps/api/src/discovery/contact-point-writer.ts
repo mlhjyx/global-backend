@@ -6,12 +6,55 @@ import {
 } from '../compliance/pii-crypto';
 import { projectLegacyStatus, type EmailVerificationState } from './contact-point-verification-state';
 import { safeNonSocialSourceUrl } from './contact-provenance';
-
-const PII_POINT_TYPES = new Set(['email', 'phone', 'linkedin']);
+import {
+  isContactPointPiiType,
+  normalizeContactPhoneExt,
+  normalizeContactPhoneType,
+  type ContactPhoneType,
+} from './contact-channel-types';
 
 function safePointSourceUrl(type: string, raw: string | undefined): string | undefined {
   if (type === 'linkedin') return undefined;
   return safeNonSocialSourceUrl(raw);
+}
+
+/**
+ * 仅补空 `contact_point.phone_type` 与 `phone_ext`：
+ * 绝不覆盖既有具体电话类型（仅 `null` 或 `unknown`→具体类型 时补写），绝不覆盖既有 `phone_ext`，
+ * 绝不触碰 `last_seen_at`、四态/分类或来源列。
+ */
+async function backfillContactPointPhoneFields(
+  tx: Prisma.TransactionClient,
+  pointId: string,
+  phoneType: ContactPhoneType | undefined,
+  phoneExt: string | undefined,
+  currentPhoneType?: string | null,
+  currentPhoneExt?: string | null,
+): Promise<void> {
+  if (typeof tx.contactPoint.updateMany !== 'function') return;
+  const shouldSetPhoneType =
+    phoneType !== undefined &&
+    (!currentPhoneType || (currentPhoneType === 'unknown' && phoneType !== 'unknown'));
+  const shouldSetPhoneExt = phoneExt !== undefined && !currentPhoneExt;
+  if (!shouldSetPhoneType && !shouldSetPhoneExt) return;
+  if (shouldSetPhoneType) {
+    await tx.contactPoint.updateMany({
+      where: {
+        id: pointId,
+        type: 'phone',
+        ...(phoneType !== 'unknown'
+          ? { OR: [{ phoneType: null }, { phoneType: 'unknown' }] }
+          : { phoneType: null }),
+      },
+      data: { phoneType },
+    });
+  }
+  if (shouldSetPhoneExt) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, type: 'phone', phoneExt: null },
+      data: { phoneExt },
+    });
+  }
 }
 
 /**
@@ -61,7 +104,7 @@ function rotationLookupCandidates(
   type: string,
   value: string,
 ): string[] | null {
-  if (!PII_POINT_TYPES.has(type) || !piiKeyConfigured()) return null;
+  if (!isContactPointPiiType(type) || !piiKeyConfigured()) return null;
   const candidates = encryptPiiCandidates(value, {
     workspaceId,
     purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
@@ -97,6 +140,10 @@ export interface ObservedContactPointInput {
   sourceType: string;
   /** 仅 email 点：role | generic_sales | … | personal | other。 */
   emailType?: string;
+  /** 仅 phone 点：mobile | landline | voip | toll_free | unknown。 */
+  phoneType?: ContactPhoneType;
+  /** 仅 phone 点：纯数字分机号（1～8 位）。 */
+  phoneExt?: string;
   /** 仅 email 点：发现来源为 provider 上报（provider_reported）。 */
   verificationMethod?: string;
   legalBasis?: string;
@@ -109,7 +156,8 @@ export interface ObservedContactPointInput {
 
 /**
  * 观察型写入（发现链路）：按 (contactId, type, value) 幂等 upsert；重复观测**不覆盖**
- * 既有来源、分类与四态列，仅单调推进 `last_seen_at` 并补空 `source_url`（领英及社媒个人主页 URL 永不写明文）。
+ * 既有来源、分类与四态列，仅单调推进 `last_seen_at` 并补空 `source_url` / `phone_type` / `phone_ext`
+ * （个人社媒与直联 IM URL 永不写明文）。
  * 新建时四态列走 DB 默认（UNKNOWN、confidence NULL、next_reverify_at NULL）——发现阶段不做验证断言；
  * 仅当调用方显式传入 `nextReverifyAt` 时落初始排期。
  */
@@ -119,6 +167,10 @@ export async function upsertObservedContactPoint(
 ): Promise<void> {
   const seenAt = resolveObservedAt(input.observedAt);
   const safeUrl = safePointSourceUrl(input.type, input.sourceUrl);
+  const safePhoneType =
+    input.type === 'phone' ? normalizeContactPhoneType(input.phoneType) : undefined;
+  const safePhoneExt =
+    input.type === 'phone' ? normalizeContactPhoneExt(input.phoneExt) : undefined;
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   if (candidates && typeof tx.contactPoint.findFirst === 'function') {
     const existing = await tx.contactPoint.findFirst({
@@ -128,11 +180,19 @@ export async function upsertObservedContactPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, lastSeenAt: true, sourceUrl: true },
+      select: { id: true, lastSeenAt: true, sourceUrl: true, phoneType: true, phoneExt: true },
     });
     if (existing) {
       await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
       await backfillContactPointSourceUrl(tx, existing.id, safeUrl, existing.sourceUrl);
+      await backfillContactPointPhoneFields(
+        tx,
+        existing.id,
+        safePhoneType,
+        safePhoneExt,
+        existing.phoneType,
+        existing.phoneExt,
+      );
       return;
     }
   }
@@ -150,21 +210,32 @@ export async function upsertObservedContactPoint(
       lastSeenAt: seenAt,
       ...(input.nextReverifyAt ? { nextReverifyAt: input.nextReverifyAt } : {}),
       ...(input.emailType ? { emailType: input.emailType } : {}),
+      ...(safePhoneType ? { phoneType: safePhoneType } : {}),
+      ...(safePhoneExt ? { phoneExt: safePhoneExt } : {}),
       ...(input.verificationMethod ? { verificationMethod: input.verificationMethod } : {}),
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
       ...(safeUrl ? { sourceUrl: safeUrl } : {}),
     },
-    select: { id: true, lastSeenAt: true, sourceUrl: true },
+    select: { id: true, lastSeenAt: true, sourceUrl: true, phoneType: true, phoneExt: true },
   });
   if (row?.id) {
     await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
     await backfillContactPointSourceUrl(tx, row.id, safeUrl, row.sourceUrl);
+    await backfillContactPointPhoneFields(
+      tx,
+      row.id,
+      safePhoneType,
+      safePhoneExt,
+      row.phoneType,
+      row.phoneExt,
+    );
   }
 }
 
 /**
  * 同一联系人观测命中既有 `dedupe_key` 短路时使用：不新建行、不改既有来源/分类/四态，
- * 仅对已存在的匹配联系点单调推进 `last_seen_at` 并按需补空 `source_url`（排除领英/社媒个人主页）。
+ * 仅对已存在的匹配联系点单调推进 `last_seen_at` 并按需补空 `source_url` / `phone_type` / `phone_ext`
+ * （排除领英/个人社媒/直联 IM 主页）。
  */
 export async function touchObservedContactPointLastSeenAt(
   tx: Prisma.TransactionClient,
@@ -175,11 +246,17 @@ export async function touchObservedContactPointLastSeenAt(
     value: string;
     observedAt?: Date;
     sourceUrl?: string;
+    phoneType?: ContactPhoneType;
+    phoneExt?: string;
   },
 ): Promise<void> {
   if (typeof tx.contactPoint.findFirst !== 'function') return;
   const seenAt = resolveObservedAt(input.observedAt);
   const safeUrl = safePointSourceUrl(input.type, input.sourceUrl);
+  const safePhoneType =
+    input.type === 'phone' ? normalizeContactPhoneType(input.phoneType) : undefined;
+  const safePhoneExt =
+    input.type === 'phone' ? normalizeContactPhoneExt(input.phoneExt) : undefined;
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   const existing = await tx.contactPoint.findFirst({
     where: {
@@ -188,11 +265,19 @@ export async function touchObservedContactPointLastSeenAt(
       value: candidates ? { in: candidates } : input.value,
     },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, lastSeenAt: true, sourceUrl: true },
+    select: { id: true, lastSeenAt: true, sourceUrl: true, phoneType: true, phoneExt: true },
   });
   if (existing) {
     await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
     await backfillContactPointSourceUrl(tx, existing.id, safeUrl, existing.sourceUrl);
+    await backfillContactPointPhoneFields(
+      tx,
+      existing.id,
+      safePhoneType,
+      safePhoneExt,
+      existing.phoneType,
+      existing.phoneExt,
+    );
   }
 }
 
@@ -536,6 +621,95 @@ export async function mergeOrReparentContactPoint(
       });
       return;
   }
+}
+
+/**
+ * 离线回填受控写出口（PR-1，守住 P1-02 单一写入器不变式）：
+ * 仅对存量 `type='phone'` 联系点补齐 NULL 的 `phone_type` 与 `phone_ext`；
+ * 当原值残存分机后缀且同一联系人下无主号冲突时，同步把 `value` 规范化为 E.164（经 `piiExtension` 加密）。
+ * 绝不触碰 `last_seen_at`、四态验证列、来源列或事件账；二次重跑更新数为 0。
+ */
+export async function backfillContactPointPhoneMetadata(
+  tx: Prisma.TransactionClient,
+  input: {
+    workspaceId: string;
+    pointId: string;
+    contactId: string;
+    phoneType: ContactPhoneType;
+    phoneExt?: string;
+    /** 仅当原值含分机残串需要拆离并重写主号时传入。 */
+    normalizedValue?: string;
+    currentValue?: string;
+  },
+): Promise<'updated' | 'skipped'> {
+  const safePhoneType = normalizeContactPhoneType(input.phoneType);
+  if (!safePhoneType) return 'skipped';
+  const safePhoneExt = normalizeContactPhoneExt(input.phoneExt);
+  const wantsValueRewrite =
+    typeof input.normalizedValue === 'string' &&
+    input.normalizedValue.length > 0 &&
+    input.normalizedValue !== input.currentValue;
+
+  if (wantsValueRewrite && input.normalizedValue) {
+    const candidates = rotationLookupCandidates(
+      input.workspaceId,
+      'phone',
+      input.normalizedValue,
+    );
+    const conflict = await tx.contactPoint.findFirst({
+      where: {
+        contactId: input.contactId,
+        type: 'phone',
+        id: { not: input.pointId },
+        value: candidates ? { in: candidates } : input.normalizedValue,
+      },
+      select: { id: true },
+    });
+    if (!conflict) {
+      const updated = await tx.contactPoint.updateMany({
+        where: {
+          id: input.pointId,
+          workspaceId: input.workspaceId,
+          type: 'phone',
+          phoneType: null,
+        },
+        data: {
+          type: 'phone',
+          value: input.normalizedValue,
+          phoneType: safePhoneType,
+          ...(safePhoneExt ? { phoneExt: safePhoneExt } : {}),
+        },
+      });
+      if (updated.count > 0) return 'updated';
+    }
+  }
+
+  let changed = false;
+  const typeRes = await tx.contactPoint.updateMany({
+    where: {
+      id: input.pointId,
+      workspaceId: input.workspaceId,
+      type: 'phone',
+      phoneType: null,
+    },
+    data: { phoneType: safePhoneType },
+  });
+  if (typeRes.count > 0) changed = true;
+
+  if (safePhoneExt) {
+    const extRes = await tx.contactPoint.updateMany({
+      where: {
+        id: input.pointId,
+        workspaceId: input.workspaceId,
+        type: 'phone',
+        phoneExt: null,
+      },
+      data: { phoneExt: safePhoneExt },
+    });
+    if (extRes.count > 0) changed = true;
+  }
+
+  return changed ? 'updated' : 'skipped';
 }
 
 /** 投影便捷导出：写入器是 legacy status 的唯一产地（守卫 spec 校验调用方不再自算 VALID/RISKY）。 */

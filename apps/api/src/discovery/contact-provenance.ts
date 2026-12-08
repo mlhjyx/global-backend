@@ -91,10 +91,11 @@ const GENERIC_REGISTRY_TITLES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * S5（#1327 裁定）+ PR #1338 S1 审查裁定：
- * 下列 4 条正则及解码口径与迁移 `canonical_contact_primary_source_url_check` 逐字一致，
- * 确保 TS 与 PostgreSQL CHECK 对所有领英/Xing/短链/归档/缓存变体判定 100% 一致，
- * 杜绝「TS 放行、DB 拒绝导致整批联系人事务回滚」。
+ * S5（#1327 裁定）+ PR #1338 S1 审查裁定 + 联系方式全覆盖 PR-1：
+ * 下列 5 条正则及解码口径与迁移 `contact_point_source_url_check` /
+ * `canonical_contact_primary_source_url_check` 逐字一致，
+ * 确保 TS 与 PostgreSQL CHECK 对领英/Xing 个人主页、个人直联 IM/社媒域名、短链及归档/缓存变体判定 100% 一致，
+ * 杜绝「TS 放行、DB 拒绝导致整批联系人事务回滚」或个人句柄泄漏进明文溯源列。
  */
 export const SOCIAL_PERSONAL_PROFILE_URL_PATTERNS: readonly RegExp[] = Object.freeze([
   // 1) LinkedIn (.com / .cn) 个人主页及变体路径（含双斜杠、点段穿越、/mwlite/in、/profile/view、/sales/people|lead、/talent/profile）
@@ -103,8 +104,10 @@ export const SOCIAL_PERSONAL_PROFILE_URL_PATTERNS: readonly RegExp[] = Object.fr
   /^https:\/\/([^/?#@]+@)?([^/?#:]*\.)?lnkd\.in\.?(:[0-9]+)?(\/|\?|#|\*|$)/,
   // 3) Xing 个人主页路径（含子域、双斜杠、点段穿越）
   /^https:\/\/([^/?#@]+@)?([^/?#:]*\.)?xing\.com\.?(:[0-9]+)?\/+([^?#]*\/\.\.\/+)?profile(\/|\?|#|\*|$)/,
-  // 4) 网页归档与搜索引擎缓存包装（archive.org/ph/is/today/md/li/vn/fo、webcache.googleusercontent.com，兼容内层有/无协议及通配符）
-  /^https:\/\/([^/?#@]+@)?(([^/?#:]*\.)?archive\.(org|ph|is|today|md|li|vn|fo)|webcache\.googleusercontent\.com)\.?(:[0-9]+)?(\/|\/.*(\/|:|=|&))(https?:\/\/)?([^/?#:@]+@)?(([^/?#:]*\.)?linkedin\.(com|cn)\.?(:[0-9]+)?\/+([^?#]*\/\.\.\/+)?(in|pub|mwlite\/+in|profile\/+view|sales\/+(people|lead)|talent\/+profile)|([^/?#:]*\.)?lnkd\.in\.?(:[0-9]+)?|([^/?#:]*\.)?xing\.com\.?(:[0-9]+)?\/+([^?#]*\/\.\.\/+)?profile)(\/|\?|#|\*|$)/,
+  // 4) 个人直联 IM 与社媒域名（wa.me/whatsapp/t.me/telegram/line/zalo/viber/kakao/wechat/vk/instagram/facebook/m.me/x/twitter/tiktok）
+  /^https:\/\/([^/?#@]+@)?([^/?#:]*\.)?(wa\.me|whatsapp\.com|t\.me|telegram\.me|line\.me|lin\.ee|zalo\.me|viber\.com|kakao\.com|wechat\.com|weixin\.qq\.com|vk\.com|instagram\.com|instagr\.am|facebook\.com|fb\.com|fb\.me|m\.me|x\.com|twitter\.com|t\.co|tiktok\.com)\.?(:[0-9]+)?(\/|\?|#|\*|$)/,
+  // 5) 网页归档与搜索引擎缓存包装（archive.org/ph/is/today/md/li/vn/fo、webcache.googleusercontent.com，覆盖上述 1-4 全部目标）
+  /^https:\/\/([^/?#@]+@)?(([^/?#:]*\.)?archive\.(org|ph|is|today|md|li|vn|fo)|webcache\.googleusercontent\.com)\.?(:[0-9]+)?(\/|\/.*(\/|:|=|&))(https?:\/\/)?([^/?#:@]+@)?(([^/?#:]*\.)?linkedin\.(com|cn)\.?(:[0-9]+)?\/+([^?#]*\/\.\.\/+)?(in|pub|mwlite\/+in|profile\/+view|sales\/+(people|lead)|talent\/+profile)|([^/?#:]*\.)?lnkd\.in\.?(:[0-9]+)?|([^/?#:]*\.)?xing\.com\.?(:[0-9]+)?\/+([^?#]*\/\.\.\/+)?profile|([^/?#:]*\.)?(wa\.me|whatsapp\.com|t\.me|telegram\.me|line\.me|lin\.ee|zalo\.me|viber\.com|kakao\.com|wechat\.com|weixin\.qq\.com|vk\.com|instagram\.com|instagr\.am|facebook\.com|fb\.com|fb\.me|m\.me|x\.com|twitter\.com|t\.co|tiktok\.com)\.?(:[0-9]+)?)(\/|\?|#|\*|$)/,
 ]);
 
 function normalizeUrlForSocialPatternMatch(lowered: string): string {
