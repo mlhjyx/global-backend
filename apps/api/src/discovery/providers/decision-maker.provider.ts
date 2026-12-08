@@ -25,16 +25,24 @@ import type { HttpGetOutput } from '../../tools/source-tools';
 import { extractSameSiteLinks } from '../../adapters/site-links';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import {
-  evaluateRobotsAccess,
   isAllowedByRobots,
-  isTechnicalWwwRetryableRobotsDenial,
   type RobotsDependencies,
 } from '../../adapters/robots';
-import type { PublicUrlResolver } from '../../adapters/url-guard';
 import {
+  composeBeforePhysicalWireWithDomainBreaker,
+  findDomainCircuitBlockedError,
+} from '../../adapters/robots-allowlist';
+import type { PublicUrlResolver } from '../../adapters/url-guard';
+import type { DirectoryPageFetch } from '../directory-page-receipts';
+import {
+  classifyFetchHealthOutcome,
   classifyHttpGetHealthOutcome,
+  classifyRenderedHtmlHealthOutcome,
   isBreakerDomainBlockSignal,
+  outcomeFromBlockSignal,
   resolveBlockSignalFromError,
+  SourceDomainHealthTracker,
+  type BreakerDomainBlockReason,
 } from '../source-domain-health';
 import {
   ContactDiscoveryAdapter,
@@ -53,8 +61,17 @@ import {
   probeGuessedPeoplePageHttpFirst,
   probeSitemapPeopleUrls,
   stripHtmlToVisibleText,
-  toggleWwwHost,
 } from './decision-maker-paths';
+import {
+  blockSignalToPassiveReResolveTrigger,
+  collectVerifiedWebOrigins,
+  getCompanyWebOriginReadView,
+  resolveWebOriginViaBroker,
+  type CompanyWebOriginsAttribute,
+  type PassiveReResolveTrigger,
+  type PrefetchedHomepageResult,
+  type WebOriginEntry,
+} from '../web-origin';
 
 const PARSER_VERSION = 'decision_maker/v1';
 const STATUTORY_PARSER_VERSION = 'statutory-director/v1';
@@ -85,7 +102,12 @@ const PEOPLE_PATTERNS = [
  */
 const MAX_ANCHOR_HTML_CHARS = 1_000_000;
 
-function peopleNavigation(html: string, baseUrl: string) {
+function peopleNavigation(
+  html: string,
+  baseUrl: string,
+  companyDomain?: string,
+  verifiedOrigins?: readonly string[],
+) {
   const base = new URL(baseUrl);
   const anchorsByKey = new Map<string, { url: string; w: number }>();
   // 线性扫描：逐标签找 `<a` → 最近的 `>`，属性正则在单个标签内跑。
@@ -112,7 +134,10 @@ function peopleNavigation(html: string, baseUrl: string) {
     try {
       const url = new URL(raw, base);
       if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
-      if (url.hostname.replace(/^www\./, '') !== base.hostname.replace(/^www\./, '')) continue;
+      const admitted = companyDomain
+        ? isCompanyWebsitePageUrl(url.href, companyDomain, verifiedOrigins)
+        : url.hostname.replace(/^www\./, '') === base.hostname.replace(/^www\./, '');
+      if (!admitted) continue;
       url.hash = '';
       url.search = '';
       const href = url.toString();
@@ -196,10 +221,14 @@ export class DecisionMakerProvider {
   },
   ) {}
 
-  private robotDepsFor(ctx: ExecutionContext): RobotsDependencies {
+  private robotDepsFor(
+    ctx: ExecutionContext,
+    beforePhysicalWire?: () => Promise<void>,
+  ): RobotsDependencies {
     return {
       authorizeExternalAction: ctx.authorizeExternalAction,
       signal: ctx.signal,
+      ...(beforePhysicalWire ? { beforePhysicalWire } : {}),
       ...(this.deps.robotsResolver ? { resolve: this.deps.robotsResolver } : {}),
     };
   }
@@ -226,6 +255,10 @@ export class DecisionMakerProvider {
       seller?: string;
       target_roles?: string[];
       offering?: string;
+      webOrigins?: CompanyWebOriginsAttribute | null;
+      prefetchedHomepage?: PrefetchedHomepageResult;
+      websiteDomainHealth?: SourceDomainHealthTracker;
+      onWebsiteBlocked?: (trigger: PassiveReResolveTrigger) => void;
     },
   ): Promise<DecisionMakerContact[]> {
     // 无闸门 = 不允许原始出网（绝不绕过 ToolBroker）→ 诚实降级空结果。
@@ -233,44 +266,120 @@ export class DecisionMakerProvider {
       this.log('skip: broker unavailable (fail-closed, no raw egress)');
       return [];
     }
-    const robotDeps = this.robotDepsFor(ctx);
-    let base = `https://${company.domain}/`;
-    const baseRobots = await evaluateRobotsAccess(base, robotDeps);
-    if (!baseRobots.allowed) {
-      if (!isTechnicalWwwRetryableRobotsDenial(baseRobots)) {
-        this.log(`skip ${company.domain}: robots ${baseRobots.reason}`);
+    const domainHealth = sellerContext?.websiteDomainHealth ?? new SourceDomainHealthTracker();
+    if (domainHealth.isDomainBlocked(company.domain)) {
+      this.log(`skip ${company.domain}: domain circuit already blocked`);
+      return [];
+    }
+    const notifyBlocked = (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => {
+      sellerContext?.onWebsiteBlocked?.(blockSignalToPassiveReResolveTrigger(signal, scope));
+    };
+    const beforePhysicalWire = composeBeforePhysicalWireWithDomainBreaker(
+      domainHealth,
+      company.domain,
+    );
+    const pageCtx = { ...ctx, publicHttpScope: new PublicHttpScope(ctx.workspaceId, 'contact.find_decision_makers') };
+    const peopleToolCtx: ToolContext = {
+      ...this.toolCtx(pageCtx, 'contact.find_decision_makers'),
+      purpose: ['discovery', 'enrichment'],
+      beforePhysicalWire,
+    };
+
+    // 统一读取或经 ToolBroker (`web_origin.resolve`) 解析公司规范网站入口；
+    // 非 LIVE（含 ROBOTS_DISALLOWED / HTTP_BLOCKED / 死站冷却）零请求短路。
+    let originEntry: WebOriginEntry;
+    let activeWebOrigins: CompanyWebOriginsAttribute;
+    let prefetchedHomepage = sellerContext?.prefetchedHomepage;
+    const cachedView = getCompanyWebOriginReadView(sellerContext?.webOrigins);
+    if (cachedView?.fresh) {
+      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
+        this.log(`skip ${company.domain}: web_origin ${cachedView.entry.status}`);
         return [];
       }
-      // 仅在技术性原因（跳转出错、伪主机 / robots_cross_origin、DNS 失败）下改试同注册域的
-      // 另一主机形态（裸域 ⇄ www.，例如 M5：avag-pumpen.de 缺斜杠跳到伪主机）；
-      // robots 明确 Disallow 或 401/403/429 一律直接停止，不换主机重试。
-      const altBase = `https://${toggleWwwHost(company.domain)}/`;
-      const altRobots = await evaluateRobotsAccess(altBase, robotDeps);
-      if (!altRobots.allowed) {
-        this.log(`skip ${company.domain}: robots ${altRobots.reason}`);
+      originEntry = cachedView.entry;
+      activeWebOrigins = cachedView.webOrigins;
+    } else {
+      try {
+        const resolved = await resolveWebOriginViaBroker({
+          broker: this.deps.broker,
+          toolContext: peopleToolCtx,
+          domain: company.domain,
+          existingWebOrigins: sellerContext?.webOrigins,
+          prefetchHomepageHtml: true,
+        });
+        if (
+          resolved.kind !== 'resolved' ||
+          resolved.entry.status !== 'LIVE' ||
+          !resolved.entry.entryUrl ||
+          !resolved.entry.canonicalOrigin
+        ) {
+          this.log(
+            `skip ${company.domain}: web_origin ${resolved.kind === 'resolved' ? resolved.entry.status : 'suppressed'}`,
+          );
+          return [];
+        }
+        originEntry = resolved.entry;
+        activeWebOrigins = resolved.webOrigins;
+        prefetchedHomepage ??= resolved.prefetchedHomepage;
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+        if (error instanceof ToolPolicyDenied) {
+          this.log(`skip ${company.domain}: policy denied`);
+          return [];
+        }
+        this.log(`skip ${company.domain}: web_origin resolution failed`);
         return [];
       }
-      base = altBase;
     }
 
-    // 1) 选人物页：首页链接里按 people-pattern 打分 + 匹配国别语种的固定路径兜底
-    const pageCtx = { ...ctx, publicHttpScope: new PublicHttpScope(ctx.workspaceId, 'contact.find_decision_makers') };
-    const selection = await this.selectPeoplePages(company.domain, base, pageCtx, company.country);
+    const base = originEntry.entryUrl!;
+    const canonicalOrigin = originEntry.canonicalOrigin!;
+    const verifiedOrigins = collectVerifiedWebOrigins(activeWebOrigins);
+    const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+    const robotDeps = this.robotDepsFor(ctx, beforePhysicalWire);
+
+    // 1) 选人物页：直接从规范入口出发，首页链接按 people-pattern 打分 + 匹配国别语种的固定路径兜底
+    const selection = await this.selectPeoplePages(
+      company.domain,
+      base,
+      canonicalOrigin,
+      originEntry,
+      verifiedOriginsOpt,
+      prefetchedHomepage,
+      pageCtx,
+      company.country,
+      domainHealth,
+      notifyBlocked,
+      beforePhysicalWire,
+    );
+    if (domainHealth.isDomainBlocked(company.domain)) return [];
     if (!selection.pages.length && !hasPeopleText(selection.homeText)) return [];
 
     // 2) 逐页抓取 + LLM 抽取分类，按人名去重合并
     const observations: DecisionMakerContact[] = [];
-    const peopleToolCtx: ToolContext = {
-      ...this.toolCtx(pageCtx, 'contact.find_decision_makers'),
-      purpose: ['discovery', 'enrichment'],
-    };
     try {
       for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
-        if (ctx.signal?.aborted) break;
-        if (!(await isAllowedByRobots(page.url, robotDeps))) continue;
+        if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain)) break;
+        let robotsAllowed = false;
+        try {
+          robotsAllowed = await isAllowedByRobots(page.url, robotDeps);
+        } catch (robotsErr) {
+          if (findDomainCircuitBlockedError(robotsErr)) break;
+          throw robotsErr;
+        }
+        if (domainHealth.isDomainBlocked(company.domain)) break;
+        if (!robotsAllowed) continue;
         if (isStatutoryDisclosurePageUrl(page.url)) {
-          if (ctx.artifactSubject && isCompanyWebsitePageUrl(page.url, company.domain)) {
-            const disclosure = await this.fetchStatutoryPage(page.url, company.domain, peopleToolCtx);
+          if (ctx.artifactSubject && isCompanyWebsitePageUrl(page.url, company.domain, verifiedOriginsOpt)) {
+            const disclosure = await this.fetchStatutoryPage(
+              page.url,
+              company.domain,
+              peopleToolCtx,
+              verifiedOriginsOpt,
+              domainHealth,
+              notifyBlocked,
+            );
+            if (domainHealth.isDomainBlocked(company.domain)) break;
             if (disclosure) {
               const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
                 .map((entry) => {
@@ -283,16 +392,43 @@ export class DecisionMakerProvider {
                     is_target_role: roleCls.isTargetRole,
                   };
                 });
-              this.collectPeople(observations, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION, disclosure.html);
+              this.collectPeople(
+                observations,
+                statutory,
+                disclosure.url,
+                disclosure.html,
+                company,
+                STATUTORY_PARSER_VERSION,
+                disclosure.html,
+                verifiedOriginsOpt,
+              );
             }
           }
           continue;
         }
-        const fetched = await this.fetchPeoplePage(page, ctx, peopleToolCtx);
+        const fetched = await this.fetchPeoplePage(
+          page,
+          company.domain,
+          ctx,
+          peopleToolCtx,
+          verifiedOriginsOpt,
+          domainHealth,
+          notifyBlocked,
+        );
+        if (fetched?.blocked || domainHealth.isDomainBlocked(company.domain)) break;
         if (!fetched || !hasPeopleText(fetched.text)) continue;
 
         const people = await this.extract(page.url, fetched.text, ctx, sellerContext, company);
-        this.collectPeople(observations, people, page.url, fetched.text, company, PARSER_VERSION, fetched.html);
+        this.collectPeople(
+          observations,
+          people,
+          page.url,
+          fetched.text,
+          company,
+          PARSER_VERSION,
+          fetched.html,
+          verifiedOriginsOpt,
+        );
       }
     } catch (error) {
       if (!isContactSourceTimeout(error, ctx.signal)) throw error;
@@ -304,7 +440,16 @@ export class DecisionMakerProvider {
     if (!ctx.signal?.aborted && observations.length === 0 && hasPeopleText(homeText)) {
       const pageText = homeText.slice(0, 30_000);
       const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
-      this.collectPeople(observations, people, selection.homeUrl, pageText, company, PARSER_VERSION, selection.homeHtml ?? undefined);
+      this.collectPeople(
+        observations,
+        people,
+        selection.homeUrl,
+        pageText,
+        company,
+        PARSER_VERSION,
+        selection.homeHtml ?? undefined,
+        verifiedOriginsOpt,
+      );
     }
     this.log(
       `✓ ${company.domain}: ${observations.length} named observations (${observations.filter((p) => p.isTargetRole).length} target-role)`,
@@ -321,9 +466,16 @@ export class DecisionMakerProvider {
     company: { domain: string; name?: string },
     parserVersion = PARSER_VERSION,
     html?: string,
+    verifiedOrigins?: readonly string[],
   ): void {
     const contentHash = createHash('sha256').update(text).digest('hex');
-    const addresses = collectWebsitePersonalEmails(company.domain, sourcePage, text, html);
+    const addresses = collectWebsitePersonalEmails(
+      company.domain,
+      sourcePage,
+      text,
+      html,
+      verifiedOrigins,
+    );
     const claims = people.map((person) => {
       const published = person.email?.trim().toLowerCase();
       if (published && addresses.includes(published)) {
@@ -410,16 +562,38 @@ export class DecisionMakerProvider {
     url: string,
     domain: string,
     ctx: ToolContext,
+    verifiedOrigins?: readonly string[],
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
   ): Promise<{ html: string; url: string } | null> {
+    if (domainHealth?.isDomainBlocked(domain)) return null;
     try {
       const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url, ...(ctx.signal ? { respectRobots: true } : {}) }, ctx);
+      const outcome = classifyHttpGetHealthOutcome({
+        status: data.status,
+        ok: data.ok,
+        blocked: data.blocked,
+        html: data.text,
+        url: data.finalUrl || url,
+      });
+      if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
+        domainHealth?.recordAttempt(domain, outcome);
+        notifyBlocked?.(outcome.blockSignal, 'subpage');
+        return null;
+      }
       if (!data.ok || data.blocked || !data.text || !data.finalUrl ||
-        !isCompanyWebsitePageUrl(data.finalUrl, domain)) return null;
+        !isCompanyWebsitePageUrl(data.finalUrl, domain, verifiedOrigins)) return null;
       const final = rankLegalPageLinks([data.finalUrl], { includePrivacy: true })[0];
       if (final?.kind !== 'impressum') return null;
       return { html: data.text.slice(0, MAX_STATUTORY_HTML_CHARS), url: final.url };
     } catch (error) {
+      if (findDomainCircuitBlockedError(error)) return null;
       if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
+      const sig = resolveBlockSignalFromError(error);
+      if (isBreakerDomainBlockSignal(sig)) {
+        domainHealth?.recordAttempt(domain, outcomeFromBlockSignal(sig));
+        notifyBlocked?.(sig, 'subpage');
+      }
       return null;
     }
   }
@@ -436,36 +610,62 @@ export class DecisionMakerProvider {
     companyDomain: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
+    verifiedOrigins?: readonly string[],
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
   ): Promise<string | undefined> {
-    if (!ctx.artifactSubject) return undefined;
+    if (!ctx.artifactSubject || domainHealth?.isDomainBlocked(companyDomain)) return undefined;
     try {
       const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>(
         'http.get',
         { url, ...(ctx.signal ? { respectRobots: true } : {}) },
         toolCtx,
       );
+      const outcome = classifyHttpGetHealthOutcome({
+        status: data.status,
+        ok: data.ok,
+        blocked: data.blocked,
+        html: data.text,
+        url: data.finalUrl || url,
+      });
+      if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
+        domainHealth?.recordAttempt(companyDomain, outcome);
+        notifyBlocked?.(outcome.blockSignal, 'subpage');
+        return undefined;
+      }
       if (
         !data.ok ||
         data.blocked ||
         !data.text ||
         !data.finalUrl ||
-        !isCompanyWebsitePageUrl(data.finalUrl, companyDomain) ||
+        !isCompanyWebsitePageUrl(data.finalUrl, companyDomain, verifiedOrigins) ||
         !/<(?:html|body|head|!doctype|div|p|section|article|main|a\b)/iu.test(data.text.slice(0, 65_536))
       ) {
         return undefined;
       }
       return data.text.slice(0, 3_000_000);
     } catch (err) {
+      if (findDomainCircuitBlockedError(err)) return undefined;
       if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
+      const sig = resolveBlockSignalFromError(err);
+      if (isBreakerDomainBlockSignal(sig)) {
+        domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(sig));
+        notifyBlocked?.(sig, 'subpage');
+      }
       return undefined;
     }
   }
 
   private async fetchPeoplePage(
     page: { url: string; guessed: boolean },
+    companyDomain: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
-  ): Promise<{ text: string; html?: string } | null> {
+    verifiedOrigins?: readonly string[],
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
+  ): Promise<{ text: string; html?: string; blocked?: true } | null> {
+    if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
     if (ctx.signal && ctx.artifactSubject) {
       const cached = await this.cachedContactText(page.url, toolCtx);
       if (hasPeopleText(cached)) return { text: cached };
@@ -473,12 +673,24 @@ export class DecisionMakerProvider {
     const attemptedHttpFirst = Boolean((page.guessed || ctx.signal) && ctx.artifactSubject);
     let probeFinalUrl: string | undefined;
     if (attemptedHttpFirst) {
-      const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx, !page.guessed);
+      const probe = await probeGuessedPeoplePageHttpFirst(
+        this.deps.broker!,
+        page.url,
+        toolCtx,
+        !page.guessed,
+        {
+          companyDomain,
+          verifiedOrigins,
+          domainHealth,
+          onBlocked: (sig) => notifyBlocked?.(sig, 'subpage'),
+        },
+      );
+      if (probe.kind === 'blocked') return { text: '', blocked: true };
       if (probe.kind === 'skip_not_found') return null;
       if (probe.kind === 'text') return { text: probe.text, ...(probe.html ? { html: probe.html } : {}) };
       probeFinalUrl = probe.finalUrl;
     }
-    const expectedHost = new URL(page.url).hostname;
+    if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
     const renderTargetUrl = probeFinalUrl ?? page.url;
     if (attemptedHttpFirst) {
       try {
@@ -487,126 +699,221 @@ export class DecisionMakerProvider {
             'crawl4ai.render', { url: renderTargetUrl },
             { ...toolCtx, signal, ...(probeFinalUrl ? { preResolvedRenderUrl: probeFinalUrl } : {}) },
           ));
+        const renderOutcome = classifyRenderedHtmlHealthOutcome({
+          html: rendered.data.html,
+          robotsBlocked: rendered.data.robotsBlocked,
+          url: rendered.data.url || renderTargetUrl,
+        });
+        if (isBreakerDomainBlockSignal(renderOutcome.blockSignal)) {
+          domainHealth?.recordAttempt(companyDomain, renderOutcome);
+          notifyBlocked?.(renderOutcome.blockSignal, 'subpage');
+          return { text: '', blocked: true };
+        }
         if (rendered.data.robotsBlocked) return null;
         if (!isCrawl4aiRenderEmptyHtml(rendered.data.html) &&
-            isCompanyWebsitePageUrl(rendered.data.url, expectedHost)) {
+            isCompanyWebsitePageUrl(rendered.data.url, companyDomain, verifiedOrigins)) {
           const rawHtml = rendered.data.html.slice(0, 3_000_000);
           const visible = stripHtmlToVisibleText(rawHtml.slice(0, 300_000)).slice(0, 30_000);
           if (hasPeopleText(visible)) return { text: visible, html: rawHtml };
           const plain = stripHtml(rawHtml.slice(0, 300_000)).slice(0, 30_000);
           if (hasPeopleText(plain)) return { text: plain, html: rawHtml };
+          if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
           try {
+            let observedFetch: DirectoryPageFetch | undefined;
             const crawled = await withContactRenderBudget(ctx.signal, signal =>
-              this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
-            if (isCompanyWebsitePageUrl(crawled.data.url, expectedHost)) {
+              this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, {
+                ...toolCtx,
+                signal,
+                onPageFetchHealth: (observed) => { observedFetch = observed; },
+              }));
+            if (observedFetch) {
+              const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+              if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
+                domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+                notifyBlocked?.(fetchOutcome.blockSignal, 'subpage');
+                return { text: '', blocked: true };
+              }
+            }
+            if (isCompanyWebsitePageUrl(crawled.data.url, companyDomain, verifiedOrigins)) {
               const crawledText = crawled.data.text.slice(0, 30_000);
               if (hasPeopleText(crawledText)) return { text: crawledText, html: rawHtml };
             }
           } catch (crawlErr) {
+            if (findDomainCircuitBlockedError(crawlErr)) return { text: '', blocked: true };
             if (isExecutionControlError(crawlErr)) throw crawlErr;
           }
           return null;
         }
       } catch (err) {
+        if (findDomainCircuitBlockedError(err)) return { text: '', blocked: true };
         if (isExecutionControlError(err)) throw err;
         if (err instanceof ToolPolicyDenied) return null;
+        const sig = resolveBlockSignalFromError(err);
+        if (isBreakerDomainBlockSignal(sig)) {
+          domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(sig));
+          notifyBlocked?.(sig, 'subpage');
+          return { text: '', blocked: true };
+        }
       }
     }
+    if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
     try {
+      let observedFetch: DirectoryPageFetch | undefined;
       const crawled = await withContactRenderBudget(ctx.signal, signal =>
-        this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
-      if (!isCompanyWebsitePageUrl(crawled.data.url, expectedHost)) return null;
+        this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, {
+          ...toolCtx,
+          signal,
+          onPageFetchHealth: (observed) => { observedFetch = observed; },
+        }));
+      if (observedFetch) {
+        const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+        if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
+          domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+          notifyBlocked?.(fetchOutcome.blockSignal, 'subpage');
+          return { text: '', blocked: true };
+        }
+      }
+      if (!isCompanyWebsitePageUrl(crawled.data.url, companyDomain, verifiedOrigins)) return null;
       const text = crawled.data.text.slice(0, 30_000);
       if (!hasPeopleText(text)) return null;
       const html = !attemptedHttpFirst || crawled.data.url !== page.url
-        ? await this.fetchOptionalPageHtml(crawled.data.url, expectedHost, ctx, toolCtx)
+        ? await this.fetchOptionalPageHtml(crawled.data.url, companyDomain, ctx, toolCtx, verifiedOrigins, domainHealth, notifyBlocked)
         : undefined;
       return { text, ...(html ? { html } : {}) };
     } catch (err) {
+      if (findDomainCircuitBlockedError(err)) return { text: '', blocked: true };
       if (isExecutionControlError(err)) throw err;
+      const sig = resolveBlockSignalFromError(err);
+      if (isBreakerDomainBlockSignal(sig)) {
+        domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(sig));
+        notifyBlocked?.(sig, 'subpage');
+        return { text: '', blocked: true };
+      }
       return null;
     }
   }
 
   private async fetchHomeMarkdown(
-    base: string,
-    altBase: string,
+    entryUrl: string,
+    companyDomain: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
   ): Promise<{ text: string | null; url: string; denied?: boolean }> {
-    const candidates = altBase === base ? [base] : [base, altBase];
-    const robotDeps = this.robotDepsFor(ctx);
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, robotDeps))) {
-        continue;
-      }
-      try {
-        const home = await withContactRenderBudget(ctx.signal, signal =>
-          this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: candidate }, { ...toolCtx, signal }));
-        return { text: home.data.text ?? null, url: candidate };
-      } catch (err) {
-        if (isExecutionControlError(err)) throw err;
-        if (err instanceof ToolPolicyDenied) return { text: null, url: candidate, denied: true };
-        const signal = resolveBlockSignalFromError(err);
-        if (isBreakerDomainBlockSignal(signal) || signal === 'robots') {
-          return { text: null, url: candidate, denied: true };
+    if (domainHealth?.isDomainBlocked(companyDomain)) {
+      return { text: null, url: entryUrl, denied: true };
+    }
+    let observedFetch: DirectoryPageFetch | undefined;
+    try {
+      const home = await withContactRenderBudget(ctx.signal, signal =>
+        this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: entryUrl }, {
+          ...toolCtx,
+          signal,
+          onPageFetchHealth: (observed) => { observedFetch = observed; },
+        }));
+      if (observedFetch) {
+        const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+        if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
+          domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+          notifyBlocked?.(fetchOutcome.blockSignal, 'homepage');
+          return { text: null, url: entryUrl, denied: true };
         }
       }
+      return { text: home.data.text ?? null, url: entryUrl };
+    } catch (err) {
+      if (findDomainCircuitBlockedError(err)) return { text: null, url: entryUrl, denied: true };
+      if (isExecutionControlError(err)) throw err;
+      if (err instanceof ToolPolicyDenied) return { text: null, url: entryUrl, denied: true };
+      const signal = observedFetch
+        ? classifyFetchHealthOutcome(observedFetch).blockSignal
+        : resolveBlockSignalFromError(err);
+      if (isBreakerDomainBlockSignal(signal)) {
+        domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(signal));
+        notifyBlocked?.(signal, 'homepage');
+        return { text: null, url: entryUrl, denied: true };
+      }
+      if (signal === 'robots') {
+        return { text: null, url: entryUrl, denied: true };
+      }
+      return { text: null, url: entryUrl };
     }
-    return { text: null, url: base };
   }
 
   private async fetchHomeRawHtml(
-    anchorBase: string,
-    altBase: string,
+    entryUrl: string,
+    companyDomain: string,
+    verifiedOrigins: readonly string[] | undefined,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
   ): Promise<{ raw: HttpGetOutput; usedBase: string; denied?: false } | { denied: true } | null> {
-    const candidates = altBase === anchorBase ? [anchorBase] : [anchorBase, altBase];
-    const robotDeps = this.robotDepsFor(ctx);
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, robotDeps))) {
-        continue;
+    if (domainHealth?.isDomainBlocked(companyDomain)) return { denied: true };
+    try {
+      const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>(
+        'http.get',
+        { url: entryUrl, ...(ctx.signal ? { respectRobots: true } : {}) },
+        toolCtx,
+      );
+      const outcome = classifyHttpGetHealthOutcome({
+        status: raw.data.status,
+        ok: raw.data.ok,
+        blocked: raw.data.blocked,
+        html: raw.data.text,
+        url: raw.data.finalUrl || entryUrl,
+      });
+      if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
+        domainHealth?.recordAttempt(companyDomain, outcome);
+        notifyBlocked?.(outcome.blockSignal, 'homepage');
+        return { denied: true };
       }
-      try {
-        const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate, ...(ctx.signal ? { respectRobots: true } : {}) }, toolCtx);
-        const outcome = classifyHttpGetHealthOutcome({
-          status: raw.data.status,
-          ok: raw.data.ok,
-          blocked: raw.data.blocked,
-          html: raw.data.text,
-          url: raw.data.finalUrl || candidate,
-        });
-        if (outcome.denied) {
-          return { denied: true };
-        }
-        if (ctx.signal && (!raw.data.ok || !raw.data.finalUrl || !isCompanyWebsitePageUrl(raw.data.finalUrl, new URL(anchorBase).hostname))) continue;
-        return { raw: raw.data, usedBase: candidate };
-      } catch (err) {
-        if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
-        if (err instanceof ToolPolicyDenied) return { denied: true };
-        const signal = resolveBlockSignalFromError(err);
-        if (isBreakerDomainBlockSignal(signal) || signal === 'robots') {
-          return { denied: true };
-        }
+      if (outcome.denied) {
+        return { denied: true };
       }
+      if (
+        ctx.signal &&
+        (!raw.data.ok ||
+          !raw.data.finalUrl ||
+          !isCompanyWebsitePageUrl(raw.data.finalUrl, companyDomain, verifiedOrigins))
+      ) {
+        return null;
+      }
+      return { raw: raw.data, usedBase: entryUrl };
+    } catch (err) {
+      if (findDomainCircuitBlockedError(err)) return { denied: true };
+      if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
+      if (err instanceof ToolPolicyDenied) return { denied: true };
+      const signal = resolveBlockSignalFromError(err);
+      if (isBreakerDomainBlockSignal(signal)) {
+        domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(signal));
+        notifyBlocked?.(signal, 'homepage');
+        return { denied: true };
+      }
+      if (signal === 'robots') {
+        return { denied: true };
+      }
+      return null;
     }
-    return null;
   }
 
   private async selectPeoplePages(
     domain: string,
-    base: string,
+    entryUrl: string,
+    canonicalOrigin: string,
+    originEntry: WebOriginEntry,
+    verifiedOrigins: readonly string[] | undefined,
+    prefetchedHomepage: PrefetchedHomepageResult | undefined,
     ctx: ExecutionContext,
     country?: string,
+    domainHealth?: SourceDomainHealthTracker,
+    notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
+    beforePhysicalWire?: () => Promise<void>,
   ): Promise<{ pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null; homeHtml: string | null }> {
     const picked: { url: string; w: number; guessed: boolean }[] = [];
     const pickedKeys = new Map<string, (typeof picked)[number]>();
     const addPicked = (url: string, w: number, guessed = false): void => {
-      // www / 大小写 / 尾斜杠不敏感：markdown（按裸域解析）与原始 HTML（按 finalUrl
-      // 解析）常给出同一页的两种 host 形态，去重避免占用预抓名额。
+      // www / 大小写 / 尾斜杠不敏感：markdown 与原始 HTML 常给出同一页的两种形态，去重避免占用预抓名额。
       const key = url.toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
       if (pickedKeys.has(key)) {
         const prior = pickedKeys.get(key)!;
@@ -620,32 +927,81 @@ export class DecisionMakerProvider {
     const toolCtx: ToolContext = {
       ...this.toolCtx(ctx, 'contact.find_decision_makers'),
       purpose: ['discovery', 'enrichment'],
+      ...(beforePhysicalWire ? { beforePhysicalWire } : {}),
     };
-    const altBase = `https://${toggleWwwHost(new URL(base).host)}/`;
+
     let rawHome: Awaited<ReturnType<DecisionMakerProvider['fetchHomeRawHtml']>> | undefined;
     let homeFetched: { text: string | null; url: string; denied?: boolean } | undefined;
-    if (ctx.signal && ctx.artifactSubject) {
-      for (const url of new Set([base, altBase])) {
-        const text = await this.cachedContactText(url, toolCtx);
-        if (text) { homeFetched = { text, url }; break; }
+
+    if (prefetchedHomepage?.html) {
+      rawHome = {
+        raw: {
+          status: prefetchedHomepage.status,
+          ok: true,
+          mediaType: 'text/plain',
+          text: prefetchedHomepage.html,
+          finalUrl: prefetchedHomepage.finalUrl,
+        },
+        usedBase: prefetchedHomepage.finalUrl || entryUrl,
+      };
+      const prefetchedText = stripHtmlToVisibleText(
+        prefetchedHomepage.html.slice(0, MAX_STATUTORY_HTML_CHARS),
+      );
+      if (hasPeopleText(prefetchedText)) {
+        homeFetched = { text: prefetchedText, url: rawHome.usedBase };
       }
-      const first = homeFetched?.url ?? base;
-      rawHome = await this.fetchHomeRawHtml(first, first === base ? altBase : base, ctx, toolCtx);
+    } else if (ctx.signal && ctx.artifactSubject) {
+      const cachedText = await this.cachedContactText(entryUrl, toolCtx);
+      if (cachedText) {
+        homeFetched = { text: cachedText, url: entryUrl };
+      }
+      rawHome = await this.fetchHomeRawHtml(entryUrl, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked);
       if (rawHome?.denied) {
-        return { pages: [], homeUrl: base, homeText: null, homeHtml: null };
+        return { pages: [], homeUrl: entryUrl, homeText: null, homeHtml: null };
       }
       if (!homeFetched && rawHome?.raw.text) {
         const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
         if (hasPeopleText(text)) homeFetched = { text, url: rawHome.usedBase };
       }
+    } else if (ctx.artifactSubject) {
+      rawHome = await this.fetchHomeRawHtml(entryUrl, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked);
+      if (rawHome?.denied) {
+        return { pages: [], homeUrl: entryUrl, homeText: null, homeHtml: null };
+      }
+      if (rawHome?.raw.text) {
+        const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
+        if (hasPeopleText(text)) homeFetched = { text, url: rawHome.usedBase };
+      }
     }
-    homeFetched ??= await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
-    if (homeFetched.denied) {
+
+    homeFetched ??= await this.fetchHomeMarkdown(entryUrl, domain, ctx, toolCtx, domainHealth, notifyBlocked);
+    if (homeFetched.denied || domainHealth?.isDomainBlocked(domain)) {
       return { pages: [], homeUrl: homeFetched.url, homeText: null, homeHtml: null };
     }
     const homeText = homeFetched.text;
-    let fixedHost = new URL(homeFetched.url).host;
+    let fixedHost = new URL(canonicalOrigin).host;
     let anchorBase = homeFetched.url;
+    let homeHtml: string | null = null;
+    if (rawHome && !rawHome.denied && rawHome.raw.ok && !rawHome.raw.blocked && rawHome.raw.text) {
+      if (/<(?:html|body|head|!doctype)\b/iu.test(rawHome.raw.text)) {
+        homeHtml = rawHome.raw.text.slice(0, 3_000_000);
+      }
+      anchorBase = rawHome.raw.finalUrl || rawHome.usedBase;
+      const finalParsed = URL.parse(anchorBase);
+      if (finalParsed && isCompanyWebsitePageUrl(finalParsed.href, domain, verifiedOrigins)) {
+        fixedHost = finalParsed.host;
+      }
+    }
+
+    if (originEntry.robotsSummary?.subpagesAllowed === false) {
+      return {
+        pages: [],
+        homeUrl: homeFetched.url,
+        homeText,
+        homeHtml,
+      };
+    }
+
     if (homeText) {
       const links = extractSameSiteLinks(homeText, homeFetched.url);
       for (const s of links
@@ -654,15 +1010,17 @@ export class DecisionMakerProvider {
         addPicked(s.l, s.w, false);
       }
     }
-    // 无论 markdown 给没给链接都用原始 HTML 补抽人物页锚点；裸域 TLS 证书仅覆盖 www. 时自动回退 altBase。
-    let homeHtml: string | null = null;
     if (ctx.artifactSubject) {
-      const htmlFetched = rawHome === undefined ? await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx) : rawHome;
-      if (htmlFetched?.denied) {
+      const htmlFetched =
+        rawHome === undefined
+          ? await this.fetchHomeRawHtml(anchorBase, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked)
+          : rawHome;
+      if (htmlFetched?.denied || domainHealth?.isDomainBlocked(domain)) {
         return { pages: [], homeUrl: anchorBase, homeText: null, homeHtml: null };
       }
       if (htmlFetched) {
         if (
+          !homeHtml &&
           htmlFetched.raw.ok &&
           !htmlFetched.raw.blocked &&
           htmlFetched.raw.text &&
@@ -671,31 +1029,36 @@ export class DecisionMakerProvider {
           homeHtml = htmlFetched.raw.text.slice(0, 3_000_000);
         }
         anchorBase = htmlFetched.usedBase;
-        fixedHost = new URL(htmlFetched.usedBase).host;
         if (htmlFetched.raw.finalUrl) {
-          try {
-            const finalHost = new URL(htmlFetched.raw.finalUrl).host;
-            if (sameRegistrableHost(finalHost, domain)) {
-              fixedHost = finalHost;
-              anchorBase = htmlFetched.raw.finalUrl;
-            }
-          } catch {
-            /* keep resolved host */
+          const finalParsed = URL.parse(htmlFetched.raw.finalUrl);
+          if (finalParsed && isCompanyWebsitePageUrl(finalParsed.href, domain, verifiedOrigins)) {
+            fixedHost = finalParsed.host;
+            anchorBase = htmlFetched.raw.finalUrl;
           }
         }
-        for (const page of peopleNavigation(htmlFetched.raw.text ?? '', anchorBase)) {
+        for (const page of peopleNavigation(htmlFetched.raw.text ?? '', anchorBase, domain, verifiedOrigins)) {
           if (page.w > 0) addPicked(page.url, page.w);
         }
       }
-      // 首页未找到高优先级人物页（Impressum/管理层/团队）时，轻量探一次 /sitemap.xml，
+      // 首页未找到高优先级人物页（Impressum/管理层/团队）时，轻量探一次 sitemap，
       // 直接拿到站点真实人物页 URL（标记 guessed=true 走 HTTP-first 免开无头浏览器）。
-      if (!picked.some((p) => p.w >= 85)) {
+      if (!picked.some((p) => p.w >= 85) && !domainHealth?.isDomainBlocked(domain)) {
         const sitemapHits = await probeSitemapPeopleUrls(
           this.deps.broker!,
-          fixedHost,
+          canonicalOrigin,
           toolCtx,
           scorePeoplePageUrl,
+          {
+            companyDomain: domain,
+            sitemapUrls: originEntry.robotsSummary?.sitemapUrls,
+            verifiedOrigins,
+            domainHealth,
+            onBlocked: (sig) => notifyBlocked?.(sig, 'subpage'),
+          },
         );
+        if (domainHealth?.isDomainBlocked(domain)) {
+          return { pages: [], homeUrl: homeFetched.url, homeText, homeHtml };
+        }
         for (const hit of sitemapHits) {
           addPicked(hit.url, hit.w, true);
         }
@@ -802,6 +1165,10 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
             seller: sellerCtx.seller,
             target_roles: sellerCtx.targetRoles,
             offering: sellerCtx.offering,
+            webOrigins: sellerCtx.webOrigins,
+            prefetchedHomepage: sellerCtx.prefetchedHomepage,
+            websiteDomainHealth: sellerCtx.websiteDomainHealth,
+            onWebsiteBlocked: sellerCtx.onWebsiteBlocked,
           }
         : undefined,
     );

@@ -2,6 +2,7 @@ import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from './web-origin';
 import { carriesChannel, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, resolveSameCompanyNamedPerson, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
@@ -453,6 +454,8 @@ export async function persistDiscoveredContacts(
     currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
 
+  const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(locked[0].attributes));
+  const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
   const runContactIds = getSameRunContactIds(tx, args.workspaceId, args.company.id);
   let countryBackfillChecked = false;
@@ -494,7 +497,7 @@ export async function persistDiscoveredContacts(
       channels,
       registryValues,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
-        ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
+        ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain, verifiedOriginsOpt)) ||
           (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled())) ||
           args.adapterKey === 'trade_fair' ||
           args.adapterKey === 'channel_catalog'),

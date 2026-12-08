@@ -192,12 +192,12 @@ export function rankLegalPageLinks(
 export function legalPageCandidates(
   baseUrl: string,
   homepageLinks: readonly string[],
-  opts?: { maxPages?: number; includePrivacy?: boolean },
+  opts?: { maxPages?: number; includePrivacy?: boolean; verifiedOrigins?: readonly string[] },
 ): LegalPageCandidate[] {
   const maxPages = opts?.maxPages ?? 6;
   const base = new URL(baseUrl);
   const ranked = rankLegalPageLinks(homepageLinks, { includePrivacy: opts?.includePrivacy }).filter(
-    (candidate) => isCompanyWebsitePageUrl(candidate.url, base.hostname),
+    (candidate) => isCompanyWebsitePageUrl(candidate.url, base.hostname, opts?.verifiedOrigins),
   );
   const out: LegalPageCandidate[] = [];
   const seenKeys = new Set<string>();

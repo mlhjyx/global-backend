@@ -2,6 +2,11 @@ import { Injectable, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import {
+  getCompanyWebOriginReadView,
+  loadCompanyWebOriginsFromDb,
+  type CompanyWebOriginReadView,
+} from '../discovery/web-origin';
 import { WEB_WATCH_KEY } from '../intent/website-watch.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -30,6 +35,10 @@ export interface EnqueueWebsiteWatchesResult {
 
 export interface WebsiteWatchRunStatePort {
   companyAllowed(workspaceId: string, companyId: string): Promise<boolean>;
+  readCompanyWebOrigin?(
+    workspaceId: string,
+    companyId: string,
+  ): Promise<CompanyWebOriginReadView | null>;
   updateRunWatchesCount(workspaceId: string, runId: string, watchedCount: number): Promise<void>;
 }
 
@@ -52,6 +61,19 @@ export class WebsiteWatchRunUpdater implements WebsiteWatchRunStatePort {
         companyMayUseExternalProcessing(tx, workspaceId, companyId),
       )
       .catch(() => false);
+  }
+
+  async readCompanyWebOrigin(
+    workspaceId: string,
+    companyId: string,
+  ): Promise<CompanyWebOriginReadView | null> {
+    if (!this.prisma) return null;
+    return this.prisma
+      .withWorkspace(workspaceId, async (tx) => {
+        const loaded = await loadCompanyWebOriginsFromDb(tx, workspaceId, companyId);
+        return getCompanyWebOriginReadView(loaded?.webOrigins);
+      })
+      .catch(() => null);
   }
 
   async updateRunWatchesCount(

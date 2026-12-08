@@ -17,6 +17,8 @@ import { contentHashOf } from '../acquisition/clean';
 import { lockMonitoredSource, resolveSourceEntityRetention } from '../acquisition/source-entity-retention';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
+import { isAdmissibleSameSiteRedirect } from '../adapters/same-site-redirect';
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 
 const PARSER_VERSION = 'web-watch/company-v2';
 const WEB_WATCH_KEY = 'web_watch';
@@ -356,8 +358,14 @@ async function markSourceFetchFailed(
 const PAGE_KINDS = new Set<string>(['careers', 'products', 'sourcing', 'news', 'generic']);
 const TENANT_ROUTE = /^(?:\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/)?(?:(?:company|corporate|principles|partners)\/)*(?:careers?|jobs?|products?|solutions?|suppliers?|procurement|sourcing|news|newsroom|press|einkauf|lieferanten)\/?|\/)$/iu;
 
-export function parseWatchPages(raw: unknown, domain: string, tenantInput = false): WebWatchConfig['pages'] {
+export function parseWatchPages(
+  raw: unknown,
+  domain: string,
+  tenantInput = false,
+  verifiedOrigins?: readonly string[],
+): WebWatchConfig['pages'] {
   if (!Array.isArray(raw)) throw new Error('WEB_WATCH_CONFIG_INVALID');
+  const seedUrl = `https://${domain}/`;
   return raw.slice(0, PLATFORM_INTENT_PAGES_PER_SOURCE_MAX).map((page: unknown) => {
     if (!page || typeof page !== 'object' || Array.isArray(page) ||
         Object.keys(page).some((key) => key !== 'url' && key !== 'kind')) {
@@ -365,8 +373,16 @@ export function parseWatchPages(raw: unknown, domain: string, tenantInput = fals
     }
     const { url, kind } = page as Record<string, unknown>;
     const u = typeof url === 'string' && url.length <= 2048 ? URL.parse(url) : null;
+    const hostAllowed = Boolean(
+      u &&
+        (canonicalDomain(u.hostname) === domain ||
+          (!tenantInput && u.protocol === 'https:' && isAdmissibleSameSiteRedirect(seedUrl, u)) ||
+          (tenantInput &&
+            Boolean(verifiedOrigins?.length) &&
+            isCompanyWebsitePageUrl(u.toString(), domain, verifiedOrigins))),
+    );
     if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') ||
-      canonicalDomain(u.hostname) !== domain || u.username || u.password || u.search || u.hash || u.port ||
+      !hostAllowed || u.username || u.password || u.search || u.hash || u.port ||
       (tenantInput && !TENANT_ROUTE.test(u.pathname)) ||
       (kind !== undefined && (typeof kind !== 'string' || !PAGE_KINDS.has(kind)))) {
       throw new Error('WEB_WATCH_CONFIG_INVALID');

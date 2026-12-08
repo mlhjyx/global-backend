@@ -66,6 +66,7 @@ const typedProjectionSchemaValues = [
   "contact-email-verify-millionverifier/v1",
   "contact-email-verify-emailable/v1",
   "contact-email-verify-zerobounce/v1",
+  "web-origin-resolve/v1",
 ] as const;
 
 export const TYPED_PROJECTION_SCHEMAS = Object.freeze([

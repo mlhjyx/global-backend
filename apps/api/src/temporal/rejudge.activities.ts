@@ -33,6 +33,7 @@ import {
   WebsiteProfileProvider,
   type WebsiteProfile,
 } from '../discovery/providers/website-profile.provider';
+import { readCompanyWebOrigins } from '../discovery/web-origin';
 import { targetCountryCodes } from '../discovery/search-localization';
 import { artifactSubjectSkipReason } from '../tools/artifact-subject-denial';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
@@ -172,6 +173,8 @@ async function refreshWebsiteProfileStep(
         homeCountry,
         icpContext: icpProductContext(setup.icp?.companyAttributes),
         contactPaths: setup.contactPaths,
+        webOrigins: readCompanyWebOrigins(setup.company.attributes),
+        webOriginPrisma: deps.prisma,
       },
       {
         workspaceId: input.workspaceId,

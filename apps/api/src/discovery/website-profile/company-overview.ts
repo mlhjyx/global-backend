@@ -6,6 +6,7 @@ import type { Prisma } from '@prisma/client';
 import { scrubPii } from '../../common/pii-scrub';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../web-origin';
 
 const COMPANY_OVERVIEW_DESCRIPTION_MAX = 360;
 const COMPANY_OVERVIEW_BUSINESS_LIMIT = 6;
@@ -47,8 +48,16 @@ function publicText(value: unknown, max: number, min: number): string | null {
   return text;
 }
 
-export function companyWebsiteSource(url: unknown, domain: string | null): string | null {
-  return domain && isStableSafeHttpsUrl(url) && isCompanyWebsitePageUrl(url, domain) ? url : null;
+export function companyWebsiteSource(
+  url: unknown,
+  domain: string | null,
+  verifiedOrigins?: readonly string[],
+): string | null {
+  return domain &&
+    isStableSafeHttpsUrl(url) &&
+    isCompanyWebsitePageUrl(url, domain, verifiedOrigins)
+    ? url
+    : null;
 }
 
 export const COMPANY_OVERVIEW_EVIDENCE_FIELD = 'company_website_overview';
@@ -112,8 +121,9 @@ function validTimestamp(value: unknown): value is string {
 export function prepareCompanyOverviewPage(
   page: CompanyOverviewPage | undefined,
   domain: string | null,
+  verifiedOrigins?: readonly string[],
 ): CompanyOverviewPage | undefined {
-  if (!page || !companyWebsiteSource(page.url, domain) || !validTimestamp(page.fetchedAt)) return undefined;
+  if (!page || !companyWebsiteSource(page.url, domain, verifiedOrigins) || !validTimestamp(page.fetchedAt)) return undefined;
   const text = normalizedText(scrubPii(page.text)).slice(0, OVERVIEW_SOURCE_MAX);
   return text.length >= 24 ? { ...page, text } : undefined;
 }
@@ -143,12 +153,13 @@ export function extractCompanyWebsiteOverview(
 export function readCompanyWebsiteOverview(
   value: unknown,
   domain?: string | null,
+  verifiedOrigins?: readonly string[],
 ): CompanyWebsiteOverview | undefined {
   const facts = record(value);
   if (!facts) return undefined;
   const { source_url, fetched_at } = facts;
   if (!isStableSafeHttpsUrl(source_url) ||
-      (domain !== undefined && !companyWebsiteSource(source_url, domain)) ||
+      (domain !== undefined && !companyWebsiteSource(source_url, domain, verifiedOrigins)) ||
       !validTimestamp(fetched_at)) return undefined;
   const description = publicText(facts.description, COMPANY_OVERVIEW_DESCRIPTION_MAX, 24);
   const labels = Array.isArray(facts.main_business) ? facts.main_business : [];
@@ -163,10 +174,11 @@ export function nextCompanyWebsiteOverview(
   currentValue: unknown,
   candidateValue: CompanyWebsiteOverview | undefined,
   domain: string | null,
+  verifiedOrigins?: readonly string[],
 ): CompanyWebsiteOverview | undefined {
-  const candidate = readCompanyWebsiteOverview(candidateValue, domain);
+  const candidate = readCompanyWebsiteOverview(candidateValue, domain, verifiedOrigins);
   if (!candidate) return undefined;
-  const current = readCompanyWebsiteOverview(currentValue, domain);
+  const current = readCompanyWebsiteOverview(currentValue, domain, verifiedOrigins);
   if (current && (
     current.fetched_at >= candidate.fetched_at ||
     (current.description && !candidate.description) ||
@@ -181,9 +193,15 @@ export async function loadCompanyOverviewPublication(
   company: { id: string; domain: string | null; attributes: unknown },
 ) {
   const attributes = record(company.attributes);
-  const overview = readCompanyWebsiteOverview(attributes?.company_website_overview, company.domain);
+  const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(attributes));
+  const verified = verifiedOrigins.length ? verifiedOrigins : undefined;
+  const overview = readCompanyWebsiteOverview(
+    attributes?.company_website_overview,
+    company.domain,
+    verified,
+  );
   const previousProfile = record(attributes?.website_profile);
-  const legacyUrl = companyWebsiteSource(previousProfile?.source_url, company.domain);
+  const legacyUrl = companyWebsiteSource(previousProfile?.source_url, company.domain, verified);
   const sourceUrls = new Set([overview?.source_url, legacyUrl].filter((url) => url != null));
   const allowedUrls: string[] = [];
   for (const url of sourceUrls) {

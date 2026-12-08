@@ -35,8 +35,13 @@ const BUSINESS_PATH = new Set(('home index en gb uk us about company products pr
   'suppliers supplier catalogue catalog shop solutions business distribution authorised authorized partnerships partners ' +
   'systems news articles html htm php').split(' '));
 
-export function salesEvidenceUrl(value: unknown, domain: string, vocabulary: readonly string[] = []): value is string {
-  if (!isStableSafeHttpsUrl(value) || !isCompanyWebsitePageUrl(value, domain)) return false;
+export function salesEvidenceUrl(
+  value: unknown,
+  domain: string,
+  vocabulary: readonly string[] = [],
+  verifiedOrigins?: readonly string[],
+): value is string {
+  if (!isStableSafeHttpsUrl(value) || !isCompanyWebsitePageUrl(value, domain, verifiedOrigins)) return false;
   const path = new URL(value).pathname;
   // Links can themselves contain personal names. Only retain company/business paths.
   const terms = new Set(vocabulary.flatMap(term => term.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []));
@@ -69,9 +74,14 @@ function businessStatement(text: string, vocabulary: readonly string[], productT
   return words(text).every(word => BUSINESS_WORDS.has(word) || allowed.has(word) || productWords.has(singular(word)));
 }
 
-export function captureSalesEvidence(page: SalesHomepage, domain: string,
-  vocabulary: readonly string[], productTags: readonly string[] = []): WebsiteSalesEvidence[] {
-  if (!salesEvidenceUrl(page.url, domain, vocabulary) || !Number.isFinite(Date.parse(page.fetchedAt))) return [];
+export function captureSalesEvidence(
+  page: SalesHomepage,
+  domain: string,
+  vocabulary: readonly string[],
+  productTags: readonly string[] = [],
+  verifiedOrigins?: readonly string[],
+): WebsiteSalesEvidence[] {
+  if (!salesEvidenceUrl(page.url, domain, vocabulary, verifiedOrigins) || !Number.isFinite(Date.parse(page.fetchedAt))) return [];
   const pageHash = salesPageHash(page.text);
   return page.text.split(/(?<=[.!?])\s+|[\r\n]+/u).map(line => line.trim().replace(/[.!?]$/u, ''))
     .filter(line => businessStatement(line, vocabulary, productTags)).slice(0, 3)
@@ -82,11 +92,18 @@ export function captureSalesEvidence(page: SalesHomepage, domain: string,
     }));
 }
 
-export function validSalesEvidence(items: unknown, domain: string, now: number, vocabulary: readonly string[], productTags: readonly string[]): WebsiteSalesEvidence[] {
+export function validSalesEvidence(
+  items: unknown,
+  domain: string,
+  now: number,
+  vocabulary: readonly string[],
+  productTags: readonly string[],
+  verifiedOrigins?: readonly string[],
+): WebsiteSalesEvidence[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
   return items.filter((item): item is WebsiteSalesEvidence => {
-    if (!item || !salesEvidenceUrl(item.url, domain, vocabulary) || typeof item.quote !== 'string' ||
+    if (!item || !salesEvidenceUrl(item.url, domain, vocabulary, verifiedOrigins) || typeof item.quote !== 'string' ||
       !businessStatement(item.quote, vocabulary, productTags) || typeof item.pageHash !== 'string' || !/^[0-9a-f]{64}$/u.test(item.pageHash) ||
       typeof item.observedAt !== 'string') return false;
     const age = now - Date.parse(item.observedAt);

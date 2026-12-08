@@ -321,6 +321,14 @@ export interface ContactDiscoveryResult {
 /** 联系人发现的卖方上下文（用于买家角色分类；可选，缺省则通用分类）。 */
 export interface ContactDiscoveryContext {
   cachedPages?: { companyPages: string[]; directoryPages: string[] };
+  /** 公司已核实或已落库的规范网站入口（`attributes.web_origins`），供官网联系人适配器直接复用。 */
+  webOrigins?: import('./web-origin').CompanyWebOriginsAttribute | null;
+  /** 进程内瞬时首页预抓 HTML（仅由本次规范入口解析产出，绝不落库或跨空间共享）。 */
+  prefetchedHomepage?: import('./web-origin').PrefetchedHomepageResult;
+  /** M5：同一家公司在 L2 并发官网联系人适配器（decision_maker / public_web）间共用的拦截记录器。 */
+  websiteDomainHealth?: import('./source-domain-health').SourceDomainHealthTracker;
+  /** M5：官网联系人适配器观测到本公司 401/403/429 或 WAF 拦截时回调通知持久化。 */
+  onWebsiteBlocked?: (trigger: import('./web-origin').PassiveReResolveTrigger) => void;
   /** 已知公司总机/渠道电话列表（S7：社媒摘要解析时排除与公司总机相同的号码）。 */
   companyPhones?: readonly string[];
   seller?: string;
@@ -430,6 +438,8 @@ export interface CompanyEnrichmentInput {
   region?: string;
   vatId?: string;
   legalName?: string;
+  /** 公司已落库的规范网站入口（`attributes.web_origins`），供信号富集适配器直接复用。 */
+  webOrigins?: import('./web-origin').CompanyWebOriginsAttribute | null;
 }
 
 /**

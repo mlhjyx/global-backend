@@ -42,6 +42,7 @@ import {
   type RecrawlTargetCompany,
 } from '../src/discovery/recrawl/recrawl-types';
 import { destroySharedGenericOperationArtifactStores } from '../src/durable-results/artifact/generic-operation-artifact.runtime';
+import { closeDefaultWebOriginSharedCache } from '../src/discovery/web-origin';
 import { createWorkspaceBudgetStore } from '../src/execution-budget/legacy-execution-budget-mode';
 import {
   closeRedisRateLimitRuntime,
@@ -553,6 +554,7 @@ export async function runRecrawlCli(
     destroyAllPublicHttpPools();
     destroySharedGenericOperationArtifactStores();
     await closeWithTimeout('redis rate-limit runtime', () => closeRedisRateLimitRuntime());
+    await closeWithTimeout('web-origin shared cache', () => closeDefaultWebOriginSharedCache());
     await closeWithTimeout('appPrisma', () => appPrisma.$disconnect());
     if (opsPrisma) {
       await closeWithTimeout('opsPrisma', () => opsPrisma!.$disconnect());

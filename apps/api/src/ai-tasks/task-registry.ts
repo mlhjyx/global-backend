@@ -189,7 +189,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     id: 'company_understanding.extract_claims',
     promptVersion: 'prompt-v2',
     // 理解管线的页面抓取以本契约身份经 Broker（understanding.activities）——白名单收口②填实。
-    allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
+    allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get', 'web_origin.resolve'],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
@@ -416,8 +416,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   'discovery.classify_trade_role': {
     id: 'discovery.classify_trade_role',
     promptVersion: 'prompt-v2',
-    // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get。
-    allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
+    // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get / web_origin.resolve。
+    allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get', 'web_origin.resolve'],
     maxCostCents: 3,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
@@ -507,7 +507,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     // crawl4ai.render：A1 Impressum 挖掘取渲染后原始 HTML（JSON-LD contactPoint / cfemail
     // 只在 HTML 面可见）——不在白名单时 ToolPolicyDenied 会被当 control error 把整次
     // 联系人发现打成失败（#748 同类事故），故显式放行。
-    allowedTools: ['social.search', 'social.search_serper', 'social.search_exa_people', 'social.fetch', 'crawl4ai.fetch', 'http.get', 'crawl4ai.render'],
+    allowedTools: ['social.search', 'social.search_serper', 'social.search_exa_people', 'social.fetch', 'crawl4ai.fetch', 'http.get', 'crawl4ai.render', 'web_origin.resolve'],
     maxCostCents: 15,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,

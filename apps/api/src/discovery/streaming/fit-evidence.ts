@@ -12,6 +12,11 @@ import { scrubModelInputText } from './objective-company-extractor';
 import { hasProductTerm, productTerms } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
+import {
+  collectVerifiedWebOrigins,
+  getCompanyWebOriginReadView,
+  selectCompanyWebOriginEntry,
+} from '../web-origin';
 import { withFetchDeadline } from './fetch-deadline';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { FitV3IcpContext } from './fit-v3';
@@ -76,17 +81,26 @@ const DEALER_DECLARATION = /\b(?:authori[sz]ed|appointed) (?:(?:value|channel|tr
 const CATALOGUE_PATH = /\/(?:product(?:s|-category)?|shop|collections?|catalog(?:ue)?s?)(?:\/|$)/iu;
 const CATALOGUE_ACTION = /\b(?:view (?:all )?products?|get a quote|request a quote|buy now|add to (?:cart|basket))\b/iu;
 
-export function hasDistributorCatalogue(pages: readonly CompanyOverviewPage[], domain: string,
-  terms: readonly string[]): boolean {
-  const official = pages.filter(page => companyWebsiteSource(page.url, domain));
+export function hasDistributorCatalogue(
+  pages: readonly CompanyOverviewPage[],
+  domain: string,
+  terms: readonly string[],
+  verifiedOrigins?: readonly string[],
+): boolean {
+  const official = pages.filter(page => companyWebsiteSource(page.url, domain, verifiedOrigins));
   return official.some(page => DEALER_DECLARATION.test(page.text)) &&
     official.some(page => CATALOGUE_PATH.test(new URL(page.url).pathname) &&
       hasProductTerm(page.text, terms) && CATALOGUE_ACTION.test(page.text));
 }
 
 /** Same-tenant model input only. Retain the whole sourced statement, including qualifiers and negation. */
-export function tenantSalesStatements(page: CompanyOverviewPage, domain: string, terms: readonly string[]): TenantSalesEvidence[] {
-  if (!companyWebsiteSource(page.url, domain)) return [];
+export function tenantSalesStatements(
+  page: CompanyOverviewPage,
+  domain: string,
+  terms: readonly string[],
+  verifiedOrigins?: readonly string[],
+): TenantSalesEvidence[] {
+  if (!companyWebsiteSource(page.url, domain, verifiedOrigins)) return [];
   const commercial = /\b(?:distribut(?:ors?|ion)|dealers?|stockists?|authorized|authorised|suppliers?|(?:in|out of) stock|suppl(?:y|ies|ying)|sell(?:s|ing)?|sales?|buy|view product|sold out|add to (?:cart|basket)|in stock|händler|vertrieb|verkauf|distributeurs?|revendeurs?|vente|distribuidores?|distribuidor(?:a|es)?|distribuidores? oficiales?|venta|ventas|distributori|distributore|rivenditor[ei]|vendita|distribuidores? oficiais|venda|vendas|verkoop|wederverkopers?)\b|经销|代理|在售/iu;
   const pageHash = salesPageHash(page.text);
   const sentences = page.text.split(/(?<=[.!?])\s+|[\r\n]+/u);
@@ -165,8 +179,12 @@ export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInpu
 }
 
 /** Compare same-site page paths across www aliases and customary trailing slashes. */
-function salesHitPath(url: string, domain: string): string | null {
-  if (!companyWebsiteSource(url, domain)) return null;
+function salesHitPath(
+  url: string,
+  domain: string,
+  verifiedOrigins?: readonly string[],
+): string | null {
+  if (!companyWebsiteSource(url, domain, verifiedOrigins)) return null;
   try {
     return decodeURIComponent(new URL(url).pathname).replace(/\/+$/u, '');
   } catch {
@@ -220,16 +238,29 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
   if (!await reserve()) return { status: 'limit', evidence: [] };
   let hitUrl: string | undefined;
   let confirmed: SalesSearchOutcome | undefined;
-  const used = new Set(usedUrls.map(url => salesHitPath(url, p.domain)));
+  const verifiedOrigins = collectVerifiedWebOrigins(input.webOrigins);
+  const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+  const originView = getCompanyWebOriginReadView(input.webOrigins);
+  const shopOrigin = selectCompanyWebOriginEntry(input.webOrigins, { kind: 'shop' });
+  const canonicalEntryUrl =
+    (shopOrigin?.status === 'LIVE' && shopOrigin.entryUrl) ||
+    (originView?.usable && originView.entryUrl) ||
+    (originView && originView.fresh && !originView.usable ? null : `https://${p.domain}/`);
+
+  const used = new Set(usedUrls.map(url => salesHitPath(url, p.domain, verifiedOriginsOpt)));
   const newSalesPage = (url: string) => {
-    const path = salesHitPath(url, p.domain);
+    const path = salesHitPath(url, p.domain, verifiedOriginsOpt);
     return Boolean(path && !used.has(path) && !/\.pdf$/iu.test(path) && !/(?:^|\/)index(?:\.[^/]*)?$/iu.test(path) &&
       !/\b(?:people|staff|team|authors?|profiles?|contacts?|contactus)\b/iu.test(path.replace(/_/gu, '-')));
   };
   const scopePageAllowed = (url: string) => newSalesPage(url) ? mayMatchUrl(url) : Promise.resolve(false);
   const confirm = (page: CompanyOverviewPage, domain: string, verifiedShop?: true) => {
-    const evidence = relevantSalesEvidence(captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags), terms);
-    const tenantEvidence = tenantSalesStatements(page, domain, terms)
+    const originsForDomain = domain === p.domain ? verifiedOriginsOpt : undefined;
+    const evidence = relevantSalesEvidence(
+      captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags, originsForDomain),
+      terms,
+    );
+    const tenantEvidence = tenantSalesStatements(page, domain, terms, originsForDomain)
       .filter(item => !evidence.some(shared => shared.quote === item.quote));
     if (evidence.length || tenantEvidence.length || hasProductTerm(page.text, terms)) {
       confirmed ??= { status: 'verified', query, hitUrl: page.url, evidence: [...tenantEvidence, ...evidence], page,
@@ -285,7 +316,9 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
       };
       const followNavigation = async () => {
         if (!productGap || !navigation) return true;
-        const links = navigation.links ?? (await fetchSalesEvidencePage(scope, `https://${p.domain}/`, mayMatchUrl))?.links ?? [];
+        const links = navigation.links ??
+          (canonicalEntryUrl ? (await fetchSalesEvidencePage(scope, canonicalEntryUrl, mayMatchUrl))?.links : undefined) ??
+          [];
         if (confirmed) return true;
         const tried = new Set<string>();
         const openShop = async () => {

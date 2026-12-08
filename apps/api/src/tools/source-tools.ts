@@ -7,6 +7,14 @@ import {
   IMAGE_OCR_ACCEPT_HEADER,
   normalizeImageMimeType,
 } from '../discovery/contact-image-ocr/http-envelope';
+import {
+  createWebOriginDependenciesFromToolContext,
+  resolveWebOriginFromSeed,
+  WEB_ORIGIN_RESOLVE_TOOL_ID,
+  type WebOriginResolveToolInput,
+  type WebOriginResolveToolOutput,
+  type WebOriginToolContext,
+} from "../discovery/web-origin";
 import { HTTP_FIRST_UA } from '../adapters/http-first-fetch';
 import { createHash } from "node:crypto";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
@@ -1410,10 +1418,82 @@ export const sanctionsDownloadTool: Tool<
   },
 };
 
+/**
+ * web_origin.resolve —— 标的站点规范入口解析 L0 工具：
+ * - 统一把域名规范入口探测纳入 ToolBroker（allowedTools、source_policy、限速、物理请求回执与预算）；
+ * - 工具内部仅通过 `createWebOriginDependenciesFromToolContext(ctx)` 出网，零旁路。
+ */
+export const webOriginResolveTool: Tool<
+  WebOriginResolveToolInput,
+  WebOriginResolveToolOutput
+> = {
+  id: WEB_ORIGIN_RESOLVE_TOOL_ID,
+  version: "1.0.0",
+  category: "fetch",
+  sourceClass: "public_intelligence",
+  cost: { unit: "request", estimatedCents: 0, external: false },
+  rateLimit: { rps: 20, concurrency: 25, perDomainCrawlDelayMs: 500 },
+  compliance: {
+    sourcePolicy: "advisory",
+    respectsRobots: true,
+    personalData: false,
+    allowedPurpose: ["discovery", "enrichment", "intent"],
+    reversible: true,
+    authRequired: false,
+    risk: "low",
+  },
+  capabilities: { produces: ["domain"], accepts: ["domain"] },
+  idempotencyKey: (i) =>
+    `${WEB_ORIGIN_RESOLVE_TOOL_ID}:${stableKey({
+      domain: i.domain,
+      seedUrl: i.seedUrl ?? null,
+      kind: i.kind ?? "primary",
+      regionTag: i.regionTag ?? null,
+      ...(i.refreshNonce ? { refreshNonce: i.refreshNonce } : {}),
+    })}`,
+  durableResultStrategy: {
+    kind: "typed_projection",
+    schema: SOURCE_RESULT_PROJECTION_SCHEMAS["web_origin.resolve"],
+  },
+  healthCheck: async () => ({ healthy: true, detail: "web-origin" }),
+  physicalWireObservation: "before_each_wire",
+  execute: async (input, ctx) => {
+    const resolveUrl = ctx.buyerWebsiteDohCache
+      ? (url: string) =>
+          resolvePublicHttpUrl(url, {
+            dohCache: ctx.buyerWebsiteDohCache,
+            signal: ctx.signal,
+          })
+      : undefined;
+    const dependencies = createWebOriginDependenciesFromToolContext(
+      ctx as WebOriginToolContext,
+      {
+        wireId: WEB_ORIGIN_RESOLVE_TOOL_ID,
+        ...(resolveUrl ? { resolveUrl } : {}),
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      },
+    );
+    const resolved = await resolveWebOriginFromSeed({
+      domain: input.domain,
+      seedUrl: input.seedUrl,
+      kind: input.kind,
+      regionTag: input.regionTag,
+      prefetchHomepageHtml: input.prefetchHomepageHtml,
+      previousEntry: input.previousEntry,
+      dependencies,
+    });
+    return {
+      data: resolved,
+      costCents: 0,
+    };
+  },
+};
+
 /** 注册全部数据源工具（启动期，与 registerBuiltinTools 同点调用）。 */
 export function registerSourceTools(registry: ToolRegistry): ToolRegistry {
   registry.register(crawl4aiRenderTool as Tool);
   registry.register(httpGetTool as Tool);
+  registry.register(webOriginResolveTool as Tool);
   registry.register(wikidataEntityTool as Tool);
   registry.register(gleifFetchTool as Tool);
   registry.register(tedSearchTool as Tool);

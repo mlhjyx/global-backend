@@ -8,7 +8,12 @@ import { extractInlineSvgContactsFromRoot } from '../contact-image-ocr/svg-text'
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 
 /** Keep only public page content and explicit publisher links (restoring local email obfuscation). */
-export function officialContactPage(html: string, url: string, domain: string) {
+export function officialContactPage(
+  html: string,
+  url: string,
+  domain: string,
+  verifiedOrigins?: readonly string[],
+) {
   const boundedHtml = html.slice(0, 3_000_000);
   const { document } = parseHTML(boundedHtml);
   // 必须在移除 <script>/<style> 前执行原位还原，以便解析 2A 模板脚本、4A CSS 规则与 4B 内嵌 JSON。
@@ -33,7 +38,7 @@ export function officialContactPage(html: string, url: string, domain: string) {
       }
       if (target.protocol !== 'https:' || target.search || target.hash ||
           /\/cdn-cgi\/l\/email-protection\b/iu.test(target.pathname) ||
-          !isCompanyWebsitePageUrl(target.href, domain)) continue;
+          !isCompanyWebsitePageUrl(target.href, domain, verifiedOrigins)) continue;
       links.add(target.href);
     } catch { /* Ignore malformed page links. */ }
   }
@@ -46,6 +51,12 @@ export function officialContactPage(html: string, url: string, domain: string) {
   return { url, html: markup, text: text.slice(0, 40_000), links: [...links], businessEmailLinks, confirmedOfficialPage: true };
 }
 
-export function linkedCompanyPdfs(links: readonly string[], domain: string) {
-  return [...new Set(links)].filter(url => isCompanyWebsitePageUrl(url, domain) && isPdfDocumentUrl(url)).slice(0, 2);
+export function linkedCompanyPdfs(
+  links: readonly string[],
+  domain: string,
+  verifiedOrigins?: readonly string[],
+) {
+  return [...new Set(links)]
+    .filter(url => isCompanyWebsitePageUrl(url, domain, verifiedOrigins) && isPdfDocumentUrl(url))
+    .slice(0, 2);
 }

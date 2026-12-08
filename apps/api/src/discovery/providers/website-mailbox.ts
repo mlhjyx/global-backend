@@ -174,9 +174,13 @@ export function extractWebsiteEmailsFromHtml(
 }
 
 export function collectWebsitePersonalEmails(
-  companyDomain: string, url: string, text: string, html?: string,
+  companyDomain: string,
+  url: string,
+  text: string,
+  html?: string,
+  verifiedOrigins?: readonly string[],
 ): string[] {
-  if (!isCompanyWebsitePageUrl(url, companyDomain)) return [];
+  if (!isCompanyWebsitePageUrl(url, companyDomain, verifiedOrigins)) return [];
   const htmlCandidates = html ? extractWebsiteEmailsFromHtml(html, url, companyDomain) : [];
   const svgEmails =
     html && contactImageOcrEnabled() ? extractInlineSvgContactsFromHtml(html, url).emails : [];

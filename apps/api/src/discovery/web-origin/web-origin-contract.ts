@@ -19,6 +19,7 @@ import {
   WEB_ORIGIN_SHARED_CACHE_STATUSES,
   WEB_ORIGIN_SITE_KINDS,
   WEB_ORIGIN_TTL_MS,
+  WEB_ORIGIN_UNREACHABLE_BACKOFF_THRESHOLD,
   WEB_ORIGINS_SCHEMA_VERSION,
   type CompanyWebOriginReadView,
   type CompanyWebOriginsAttribute,
@@ -56,6 +57,8 @@ const STORED_DOMAIN_RE =
 const MAX_WEB_ORIGINS_JSON_BYTES = 8_192;
 const MAX_CRAWL_DELAY_MS = 3_600_000;
 const MAX_CONSECUTIVE_FAILURES = 10_000;
+/** 读取缓存或本空间记录时允许的最大时钟偏差（5 分钟），超过即视为脏时间戳丢弃。 */
+const MAX_WEB_ORIGIN_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -376,7 +379,9 @@ export function sanitizeWebOriginEntry(
   }
 
   if (!isIsoUtcTimestamp(raw.resolvedAt) || !isIsoUtcTimestamp(raw.expiresAt)) return undefined;
-  if (Date.parse(raw.expiresAt) < Date.parse(raw.resolvedAt)) return undefined;
+  const resolvedAtMs = Date.parse(raw.resolvedAt);
+  const rawExpiresAtMs = Date.parse(raw.expiresAt);
+  if (rawExpiresAtMs < resolvedAtMs) return undefined;
 
   const consecutiveFailures = raw.consecutiveFailures;
   if (
@@ -406,6 +411,10 @@ export function sanitizeWebOriginEntry(
       : undefined;
 
   const statusDetail = sanitizeStatusDetail(raw.statusDetail);
+  const maxTtlMs = computeWebOriginTtlMs(status, consecutiveFailures, statusDetail);
+  const cappedExpiresAtMs = Math.min(rawExpiresAtMs, resolvedAtMs + maxTtlMs);
+  const expiresAt =
+    cappedExpiresAtMs === rawExpiresAtMs ? raw.expiresAt : new Date(cappedExpiresAtMs).toISOString();
   const crossSiteTargetDomain =
     status === 'CROSS_SITE_REDIRECT'
       ? sanitizeCrossSiteTargetDomain(raw.crossSiteTargetDomain, seedSiteDomain)
@@ -427,7 +436,7 @@ export function sanitizeWebOriginEntry(
     ...(crossSiteTargetDomain ? { crossSiteTargetDomain } : {}),
     ...(robotsSummary ? { robotsSummary } : {}),
     resolvedAt: raw.resolvedAt,
-    expiresAt: raw.expiresAt,
+    expiresAt,
     consecutiveFailures,
     resolverVersion: raw.resolverVersion,
   };
@@ -543,6 +552,18 @@ export function mergeCompanyWebOrigins(
   });
 }
 
+function isShortCooldownUnreachableDetail(statusDetail: string | undefined): boolean {
+  if (!statusDetail) return false;
+  return (
+    statusDetail === 'timeout' ||
+    statusDetail === 'etimedout' ||
+    statusDetail.endsWith('_timeout') ||
+    statusDetail === 'error_page' ||
+    statusDetail === 'upstream_5xx' ||
+    /^http_5\d\d$/u.test(statusDetail)
+  );
+}
+
 /** 按状态、连续失败次数与细分原因计算分级缓存 TTL（毫秒）。 */
 export function computeWebOriginTtlMs(
   status: WebOriginResolutionStatus,
@@ -564,13 +585,50 @@ export function computeWebOriginTtlMs(
     case 'HTTP_BLOCKED':
       return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED;
     case 'UNREACHABLE':
-      return statusDetail === 'dns_temporary'
-        ? WEB_ORIGIN_TTL_MS.DNS_TEMPORARY
-        : WEB_ORIGIN_TTL_MS.TRANSIENT_FAILURE;
+      if (statusDetail === 'dns_temporary') {
+        return WEB_ORIGIN_TTL_MS.DNS_TEMPORARY;
+      }
+      if (
+        isShortCooldownUnreachableDetail(statusDetail) &&
+        consecutiveFailures < WEB_ORIGIN_UNREACHABLE_BACKOFF_THRESHOLD
+      ) {
+        return WEB_ORIGIN_TTL_MS.TRANSIENT_INITIAL;
+      }
+      return WEB_ORIGIN_TTL_MS.TRANSIENT_FAILURE;
     case 'TOO_MANY_REDIRECTS':
     case 'INVALID_REDIRECT':
       return WEB_ORIGIN_TTL_MS.TRANSIENT_FAILURE;
   }
+}
+
+/**
+ * 校验并按状态封顶单条记录的有效期（M3）：
+ * - `resolvedAt` 晚于当前时间超过允许时钟偏差（5 分钟）直接丢弃；
+ * - `expiresAt` 严格封顶至 `resolvedAt + computeWebOriginTtlMs(status, consecutiveFailures, statusDetail)`。
+ */
+export function clampWebOriginEntryValidity(
+  entry: WebOriginEntry,
+  nowMs = Date.now(),
+): WebOriginEntry | undefined {
+  const resolvedAtMs = Date.parse(entry.resolvedAt);
+  const expiresAtMs = Date.parse(entry.expiresAt);
+  if (!Number.isFinite(resolvedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs < resolvedAtMs) {
+    return undefined;
+  }
+  if (resolvedAtMs > nowMs + MAX_WEB_ORIGIN_CLOCK_SKEW_MS) {
+    return undefined;
+  }
+  const maxTtlMs = computeWebOriginTtlMs(
+    entry.status,
+    entry.consecutiveFailures,
+    entry.statusDetail,
+  );
+  const cappedExpiresAtMs = Math.min(expiresAtMs, resolvedAtMs + maxTtlMs);
+  if (cappedExpiresAtMs === expiresAtMs) return entry;
+  return {
+    ...entry,
+    expiresAt: new Date(cappedExpiresAtMs).toISOString(),
+  };
 }
 
 export function computeWebOriginExpiresAt(
@@ -606,21 +664,28 @@ export function isWebOriginEntryFresh(
   nowMs = Date.now(),
 ): boolean {
   if (!entry) return false;
-  const expiresAtMs = Date.parse(entry.expiresAt);
+  const bounded = clampWebOriginEntryValidity(entry, nowMs);
+  if (!bounded) return false;
+  const expiresAtMs = Date.parse(bounded.expiresAt);
   return Number.isFinite(expiresAtMs) && expiresAtMs > nowMs;
 }
 
-/** 收集该公司所有已核实且为 `LIVE` 的规范 origin（供同站准入辅助）。 */
+/** 收集该公司所有已核实且未过期的 `LIVE` 规范 origin（供同站准入辅助，S5）。 */
 export function collectVerifiedWebOrigins(
   webOrigins: CompanyWebOriginsAttribute | undefined | null,
+  nowMs = Date.now(),
 ): string[] {
   if (!webOrigins) return [];
   const out = new Set<string>();
-  if (webOrigins.primary.status === 'LIVE' && webOrigins.primary.canonicalOrigin) {
+  if (
+    webOrigins.primary.status === 'LIVE' &&
+    webOrigins.primary.canonicalOrigin &&
+    isWebOriginEntryFresh(webOrigins.primary, nowMs)
+  ) {
     out.add(webOrigins.primary.canonicalOrigin);
   }
   for (const alt of webOrigins.alternates ?? []) {
-    if (alt.status === 'LIVE' && alt.canonicalOrigin) {
+    if (alt.status === 'LIVE' && alt.canonicalOrigin && isWebOriginEntryFresh(alt, nowMs)) {
       out.add(alt.canonicalOrigin);
     }
   }
@@ -672,7 +737,7 @@ export function getCompanyWebOriginReadView(
     usable,
     canonicalOrigin: entry.canonicalOrigin,
     entryUrl: entry.entryUrl,
-    verifiedOrigins: collectVerifiedWebOrigins(webOrigins),
+    verifiedOrigins: collectVerifiedWebOrigins(webOrigins, options.nowMs),
   };
 }
 

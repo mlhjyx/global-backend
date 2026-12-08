@@ -21,10 +21,14 @@ export const WEB_ORIGIN_TTL_MS = Object.freeze({
   DNS_OR_TLS_INITIAL: 7 * MS_PER_DAY,
   DNS_OR_TLS_BACKOFF: 30 * MS_PER_DAY,
   HTTP_BLOCKED: 3 * MS_PER_DAY,
+  /** UNREACHABLE 中 timeout / 5xx / error_page 首次失败冷却 15 分钟；连续 >=2 次升至 24 小时。 */
+  TRANSIENT_INITIAL: 15 * MS_PER_MINUTE,
   TRANSIENT_FAILURE: 1 * MS_PER_DAY,
   /** RFC 9520：暂时性 DNS 解析失败仅分钟级短缓存（5 分钟），且不进跨空间缓存。 */
   DNS_TEMPORARY: 5 * MS_PER_MINUTE,
 } as const);
+
+export const WEB_ORIGIN_UNREACHABLE_BACKOFF_THRESHOLD = 2 as const;
 
 /** 允许写入跨空间共享缓存的客观终态白名单（调用方策略/瞬时不可达一律不入共享缓存）。 */
 export const WEB_ORIGIN_SHARED_CACHE_STATUSES = [
@@ -175,4 +179,10 @@ export interface PassiveReResolveTrigger {
   readonly kind: PassiveReResolveTriggerKind;
   readonly httpStatus?: number;
   readonly detail?: string;
+  /**
+   * 拦截观测作用域：
+   * - `'homepage'`（默认）：首页或 `/robots.txt` 层面拦截，可按规则写本空间与共享缓存；
+   * - `'subpage'`：子页上观测到的 401/403/429 或 WAF/挑战页，只写本空间，绝不进跨空间共享缓存。
+   */
+  readonly scope?: 'homepage' | 'subpage';
 }

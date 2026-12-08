@@ -12,6 +12,7 @@ export const SOURCE_RESULT_TOOL_IDS = Object.freeze([
   'samgov.search',
   'opencorporates.search',
   'smtp.rcpt_probe',
+  'web_origin.resolve',
 ] as const);
 
 export type SourceResultToolId = (typeof SOURCE_RESULT_TOOL_IDS)[number];
@@ -22,6 +23,7 @@ export const SOURCE_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   'samgov.search': 'samgov-search/v1',
   'opencorporates.search': 'opencorporates-search/v1',
   'smtp.rcpt_probe': 'smtp-probe-verdict/v1',
+  'web_origin.resolve': 'web-origin-resolve/v1',
 } satisfies Readonly<Record<SourceResultToolId, TypedProjectionSchema>>);
 
 const TOOL_RESULT_KEYS = ['data', 'costCents', 'degraded'] as const;
@@ -948,12 +950,134 @@ const smtpDefinition: TypedProjectionDefinition<unknown, unknown> = freezeDefini
   },
 });
 
+const WEB_ORIGIN_REDIRECT_HOP_KEYS = ['url', 'status', 'upgradedToHttps'] as const;
+const WEB_ORIGIN_ROBOTS_SUMMARY_KEYS = [
+  'homepageAllowed', 'subpagesAllowed', 'crawlDelayMs', 'sitemapUrls',
+] as const;
+const WEB_ORIGIN_ENTRY_KEYS = [
+  'kind', 'regionTag', 'seedUrl', 'canonicalOrigin', 'entryUrl', 'redirectChain',
+  'status', 'statusDetail', 'crossSiteTargetDomain', 'robotsSummary',
+  'resolvedAt', 'expiresAt', 'consecutiveFailures', 'resolverVersion',
+] as const;
+const WEB_ORIGIN_ENTRY_REQUIRED_KEYS = [
+  'kind', 'seedUrl', 'canonicalOrigin', 'entryUrl', 'redirectChain',
+  'status', 'resolvedAt', 'expiresAt', 'consecutiveFailures', 'resolverVersion',
+] as const;
+const WEB_ORIGIN_SITE_KIND_VALUES = ['primary', 'shop', 'regional', 'portal'] as const;
+const WEB_ORIGIN_STATUS_VALUES = [
+  'LIVE', 'ROBOTS_DISALLOWED', 'HTTP_BLOCKED', 'CROSS_SITE_REDIRECT',
+  'DNS_FAILED', 'TLS_INVALID', 'UNREACHABLE', 'TOO_MANY_REDIRECTS', 'INVALID_REDIRECT',
+] as const;
+
+const webOriginRedirectHopSchema = objectSchema({
+  url: stringSchema(512),
+  status: integerSchema(0, 599),
+  upgradedToHttps: { type: 'boolean' },
+}, ['url', 'status']);
+
+const webOriginRobotsSummarySchema = objectSchema({
+  homepageAllowed: { type: 'boolean' },
+  subpagesAllowed: { type: 'boolean' },
+  crawlDelayMs: integerSchema(0, 3_600_000),
+  sitemapUrls: arraySchema(10, stringSchema(512)),
+}, ['homepageAllowed', 'subpagesAllowed', 'crawlDelayMs']);
+
+const webOriginEntrySchema = objectSchema({
+  kind: stringSchema(32, { enum: [...WEB_ORIGIN_SITE_KIND_VALUES] }),
+  regionTag: stringSchema(16),
+  seedUrl: stringSchema(512),
+  canonicalOrigin: nullableStringSchema(264),
+  entryUrl: nullableStringSchema(512),
+  redirectChain: arraySchema(6, webOriginRedirectHopSchema),
+  status: stringSchema(32, { enum: [...WEB_ORIGIN_STATUS_VALUES] }),
+  statusDetail: stringSchema(120),
+  crossSiteTargetDomain: stringSchema(253),
+  robotsSummary: webOriginRobotsSummarySchema,
+  resolvedAt: stringSchema(64),
+  expiresAt: stringSchema(64),
+  consecutiveFailures: integerSchema(0, 10_000),
+  resolverVersion: stringSchema(64),
+}, WEB_ORIGIN_ENTRY_REQUIRED_KEYS);
+
+function projectWebOriginRedirectHop(raw: unknown): UnknownRecord {
+  const hop = ownDataRecord(raw, WEB_ORIGIN_REDIRECT_HOP_KEYS, ['url', 'status']);
+  return {
+    url: field(hop, 'url'),
+    status: field(hop, 'status'),
+    ...optionalField(hop, 'upgradedToHttps'),
+  };
+}
+
+function projectWebOriginRobotsSummary(raw: unknown): UnknownRecord {
+  const summary = ownDataRecord(
+    raw,
+    WEB_ORIGIN_ROBOTS_SUMMARY_KEYS,
+    ['homepageAllowed', 'subpagesAllowed', 'crawlDelayMs'],
+  );
+  return {
+    homepageAllowed: field(summary, 'homepageAllowed'),
+    subpagesAllowed: field(summary, 'subpagesAllowed'),
+    crawlDelayMs: field(summary, 'crawlDelayMs'),
+    ...(hasDefinedField(summary, 'sitemapUrls')
+      ? { sitemapUrls: projectStringArray(field(summary, 'sitemapUrls')) }
+      : {}),
+  };
+}
+
+function projectWebOriginEntry(raw: unknown): UnknownRecord {
+  const entry = ownDataRecord(raw, WEB_ORIGIN_ENTRY_KEYS, WEB_ORIGIN_ENTRY_REQUIRED_KEYS);
+  return {
+    kind: field(entry, 'kind'),
+    ...optionalField(entry, 'regionTag'),
+    seedUrl: field(entry, 'seedUrl'),
+    canonicalOrigin: field(entry, 'canonicalOrigin'),
+    entryUrl: field(entry, 'entryUrl'),
+    redirectChain: denseArray(field(entry, 'redirectChain')).map(projectWebOriginRedirectHop),
+    status: field(entry, 'status'),
+    ...optionalField(entry, 'statusDetail'),
+    ...optionalField(entry, 'crossSiteTargetDomain'),
+    ...(hasDefinedField(entry, 'robotsSummary')
+      ? { robotsSummary: projectWebOriginRobotsSummary(field(entry, 'robotsSummary')) }
+      : {}),
+    resolvedAt: field(entry, 'resolvedAt'),
+    expiresAt: field(entry, 'expiresAt'),
+    consecutiveFailures: field(entry, 'consecutiveFailures'),
+    resolverVersion: field(entry, 'resolverVersion'),
+  };
+}
+
+/** 仅投影零 PII 的 `WebOriginEntry`，剥离瞬时 `prefetchedHomepage` HTML 正文。 */
+const webOriginResolveDefinition: TypedProjectionDefinition<unknown, unknown> = freezeDefinition({
+  schema: 'web-origin-resolve/v1',
+  jsonSchema: toolResultSchema(objectSchema({
+    entry: webOriginEntrySchema,
+  }, ['entry'])),
+  project(raw) {
+    const { result, data } = projectToolResult(raw, ['entry', 'prefetchedHomepage']);
+    ownDataRecord(data, ['entry', 'prefetchedHomepage'], ['entry']);
+    return {
+      data: {
+        entry: projectWebOriginEntry(field(data, 'entry')),
+      },
+      ...projectResultMetadata(result),
+    };
+  },
+  restore(projected) {
+    const result = ownDataRecord(projected, TOOL_RESULT_KEYS, ['data', 'costCents']);
+    const data = ownDataRecord(field(result, 'data'), ['entry'], ['entry']);
+    return restoreToolResult(result, {
+      entry: projectWebOriginEntry(field(data, 'entry')),
+    });
+  },
+});
+
 export const SOURCE_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   tedDefinition,
   openFdaDefinition,
   samDefinition,
   openCorporatesDefinition,
   smtpDefinition,
+  webOriginResolveDefinition,
 ] as const);
 
 export function getSourceResultProjectionSchema(toolId: string): TypedProjectionSchema {

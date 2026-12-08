@@ -161,6 +161,7 @@ import {
   WebsiteProfileProvider,
   type WebsiteProfile,
 } from '../discovery/providers/website-profile.provider';
+import { readCompanyWebOrigins } from '../discovery/web-origin';
 import {
   COMPANY_CONTACT_PARSER_MARKER,
   COMPANY_CONTACT_PARSER_VERSION,
@@ -2118,6 +2119,7 @@ export function createDiscoveryActivities(deps: {
                 domain: c.domain ?? undefined,
                 country: c.country ?? undefined,
                 region: c.region ?? undefined,
+                webOrigins: readCompanyWebOrigins(c.attributes),
               },
               ctx,
             );
@@ -2397,7 +2399,14 @@ export function createDiscoveryActivities(deps: {
             batch.map((entry) => {
               const homeCountry = targetCountryCodes({ filters: { country: entry.company.country } })[0] ?? icpHomeCountry;
               return provider.profile(
-                { domain: entry.company.domain!, homeCountry, icpContext, contactPaths: setup.contactPaths },
+                {
+                  domain: entry.company.domain!,
+                  homeCountry,
+                  icpContext,
+                  contactPaths: setup.contactPaths,
+                  webOrigins: readCompanyWebOrigins(entry.company.attributes),
+                  webOriginPrisma: deps.prisma,
+                },
                 {
                   workspaceId: args.workspaceId,
                   runId: context.runId,
@@ -2725,6 +2734,7 @@ export function createDiscoveryActivities(deps: {
                 domain: c.domain ?? undefined,
                 country: c.country ?? undefined,
                 region: c.region ?? undefined,
+                webOrigins: readCompanyWebOrigins(c.attributes),
               },
               {
                 ...ctx,

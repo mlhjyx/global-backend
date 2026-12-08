@@ -8,6 +8,7 @@ import {
 import { setTimeout as sleepUntil } from 'node:timers/promises';
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
 import { destroyAllPublicHttpPools, PublicHttpScope } from '../adapters/public-http-pool';
+import { closeDefaultWebOriginSharedCache } from '../discovery/web-origin';
 import { destroySharedGenericOperationArtifactStores } from '../durable-results/artifact/generic-operation-artifact.runtime';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
@@ -553,9 +554,17 @@ export class ToolBroker implements ExecutionBroker {
     };
     try {
       if (!cached) {
-        const raw = (input as { url?: string })?.url;
+        const raw =
+          (input as { url?: string })?.url ??
+          (toolId === 'web_origin.resolve'
+            ? ((input as { seedUrl?: string | null; domain?: string })?.seedUrl ??
+              ((input as { domain?: string })?.domain
+                ? `https://${(input as { domain: string }).domain}/`
+                : undefined))
+            : undefined);
         const url = typeof raw === 'string' ? URL.parse(raw) : null;
         const governedPage = toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render' ||
+          toolId === 'web_origin.resolve' ||
           (toolId === 'http.get' && (input as { respectRobots?: boolean }).respectRobots);
         if (directoryPage) {
           if (!domain || !this.limiter.acquireDirectoryDomain || !this.limiter.directoryRobotsCooldown) {
@@ -674,7 +683,7 @@ export class ToolBroker implements ExecutionBroker {
             await callerBeforePhysicalWire?.();
           } };
         }
-        if (['http.get', 'crawl4ai.fetch', 'crawl4ai.render'].includes(toolId)) {
+        if (['http.get', 'crawl4ai.fetch', 'crawl4ai.render', 'web_origin.resolve'].includes(toolId)) {
           executionContext = { ...executionContext, reserveRobotsDelay: async (url, ms, at) => {
             if (prepaid?.url === url && prepaid.at === at) {
               const denied = prepaid.denied;
@@ -685,6 +694,29 @@ export class ToolBroker implements ExecutionBroker {
             // A new/redirected policy was discovered after acquiring the slot.
             await outsideSlot(url, () => reserve(url, ms, at));
           } };
+        }
+        if (toolId === 'web_origin.resolve') {
+          let initialHost = domain;
+          const callerDispatch = executionContext.dispatchPhysicalWire;
+          const callerBeforeWire = executionContext.beforePhysicalWire;
+          executionContext = {
+            ...executionContext,
+            beforePhysicalWire: callerBeforeWire ?? (async () => undefined),
+            dispatchPhysicalWire: async (wireId, send) => {
+              if (!ctx.platformEgress) workspaceWireRequested = true;
+              return callerDispatch ? callerDispatch(wireId, send) : send();
+            },
+            admitPageNavigation: async (url) => {
+              await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
+              const nextHost = extractToolGovernableDomain({ url });
+              if (nextHost && nextHost === initialHost) {
+                initialHost = null;
+                await assertToolExternalActionAuthorized(ctx);
+                return;
+              }
+              await outsideSlot(url, () => waitDomain(nextHost));
+            },
+          };
         }
         if (directoryPage) {
           executionContext = {
@@ -1081,6 +1113,7 @@ export class ToolBroker implements ExecutionBroker {
   async close(): Promise<void> {
     destroyAllPublicHttpPools();
     destroySharedGenericOperationArtifactStores();
+    await closeDefaultWebOriginSharedCache();
     await this.limiter.close?.();
   }
 }

@@ -16,13 +16,18 @@
  */
 import 'dotenv/config';
 process.umask(0o077);
+import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { crawlHtml, crawlUrl } from '../src/adapters/web-crawler';
+import { crawlHtml, crawlUrl, type CrawlRenderResolveOptions } from '../src/adapters/web-crawler';
 import { extractSameSiteLinks } from '../src/adapters/site-links';
-import { isAllowedByRobots } from '../src/adapters/robots';
-import { legalPageCandidates } from '../src/discovery/impressum/find-legal-pages';
+import { isAllowedByRobots, reserveRobotsCrawlDelay } from '../src/adapters/robots';
+import { detectImportedBuyerInTx } from '../src/discovery/imported-buyer';
+import {
+  isCompanyWebsitePageUrl,
+  legalPageCandidates,
+} from '../src/discovery/impressum/find-legal-pages';
 import type { ImpressumPage } from '../src/discovery/impressum/collect-company-channels';
 import { stripHtml } from '../src/discovery/impressum/impressum-extract';
 import { planContactCompletion } from '../src/discovery/contact-completion';
@@ -33,6 +38,17 @@ import {
   type CompanyContactObservation,
 } from '../src/discovery/company-contact-points';
 import { companyMatchesSuppression } from '../src/discovery/suppression-value';
+import {
+  closeDefaultWebOriginSharedCache,
+  collectVerifiedWebOrigins,
+  ensureCompanyWebOriginViaBroker,
+  readCompanyWebOrigins,
+} from '../src/discovery/web-origin';
+import { RateLimiter } from '../src/execution-limits/rate-limiter';
+import {
+  buildToolBroker,
+  sourcePolicyReaderFrom,
+} from '../src/tools/tool-broker.factory';
 
 interface Args {
   apply: boolean;
@@ -71,18 +87,23 @@ function parseArgs(argv: string[]): Args {
 }
 
 const authorize = async () => true;
+const authorizeVoid = async (): Promise<void> => undefined;
 
-function sameHostLinks(html: string, baseUrl: string): string[] {
+function sameHostLinks(
+  html: string,
+  baseUrl: string,
+  domain: string,
+  verifiedOrigins?: readonly string[],
+): string[] {
   const base = new URL(baseUrl);
-  const baseHost = base.hostname.replace(/^www\./u, '');
   const out = new Set<string>();
   for (const match of html.matchAll(/href=["']([^"'#]+)["']/giu)) {
     try {
       const url = new URL(match[1]!, base);
       if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
-      if (url.hostname.replace(/^www\./u, '') !== baseHost) continue;
       url.hash = '';
       url.search = '';
+      if (!isCompanyWebsitePageUrl(url.toString(), domain, verifiedOrigins)) continue;
       out.add(url.toString());
     } catch {
       // 坏 href 跳过
@@ -92,20 +113,64 @@ function sameHostLinks(html: string, baseUrl: string): string[] {
 }
 
 /** 抓首页 markdown（findContactPaths 的输入）与站点内链接（法定页候选）。 */
-async function crawlHomepage(base: string): Promise<{ markdown: string; links: string[] }> {
+async function crawlHomepage(
+  base: string,
+  domain: string,
+  verifiedOrigins?: readonly string[],
+  prefetchedHtml?: string,
+  isLiveProbe = false,
+): Promise<{ markdown: string; links: string[] }> {
   let markdown = '';
-  let links: string[] = [];
-  try {
-    const md = await crawlUrl(base, authorize);
-    markdown = md.text.slice(0, 80_000);
-    links = extractSameSiteLinks(md.text, base);
-  } catch {
-    // markdown 端点失败 → 用渲染 HTML 兜底链接（LinkedIn 解析需要 markdown，缺失时 linkedin 为空）
+  let links: string[] = prefetchedHtml
+    ? sameHostLinks(prefetchedHtml, base, domain, verifiedOrigins)
+    : [];
+  // M7：命中缓存入口（非本次 live_probe）时先过 robots，所有渲染前均预约 Crawl-delay。
+  const robotsAllowed = isLiveProbe
+    ? true
+    : await isAllowedByRobots(base, { authorizeExternalAction: authorize });
+  if (!robotsAllowed) {
+    return { markdown, links };
   }
-  if (links.length === 0) {
+  const resolveOptions: CrawlRenderResolveOptions = isLiveProbe
+    ? { skipRedirectResolution: true, seedRobotsChecked: true }
+    : { seedRobotsChecked: true };
+  if (await reserveRobotsCrawlDelay(base)) {
     try {
-      const rendered = await crawlHtml(base, authorize);
-      links = [...new Set([...links, ...sameHostLinks(rendered.html, base)])];
+      const md = await crawlUrl(
+        base,
+        authorizeVoid,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        resolveOptions,
+      );
+      markdown = md.text.slice(0, 80_000);
+      links = [...new Set([...links, ...extractSameSiteLinks(md.text, base)])];
+    } catch {
+      // markdown 端点失败 → 用渲染 HTML 兜底链接（LinkedIn 解析需要 markdown，缺失时 linkedin 为空）
+    }
+  }
+  if (links.length === 0 && (await reserveRobotsCrawlDelay(base))) {
+    try {
+      const rendered = await crawlHtml(
+        base,
+        authorizeVoid,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        resolveOptions,
+      );
+      links = [...new Set([...links, ...sameHostLinks(rendered.html, base, domain, verifiedOrigins)])];
     } catch {
       // 两端都失败：交给调用方记录错误
     }
@@ -114,13 +179,20 @@ async function crawlHomepage(base: string): Promise<{ markdown: string; links: s
 }
 
 /** 抓法定页（Impressum/Kontakt），镜像 impressum-evidence.mts 的抓取纪律。 */
-async function crawlLegalPages(base: string, homeLinks: string[]): Promise<ImpressumPage[]> {
+async function crawlLegalPages(
+  base: string,
+  homeLinks: string[],
+  verifiedOrigins?: readonly string[],
+): Promise<ImpressumPage[]> {
   const pages: ImpressumPage[] = [];
-  for (const candidate of legalPageCandidates(base, homeLinks, { maxPages: 5 })) {
+  for (const candidate of legalPageCandidates(base, homeLinks, {
+    maxPages: 5,
+    verifiedOrigins,
+  })) {
     try {
       if (!(await isAllowedByRobots(candidate.url, { authorizeExternalAction: authorize }))) continue;
       try {
-        const rendered = await crawlHtml(candidate.url, authorize);
+        const rendered = await crawlHtml(candidate.url, authorizeVoid);
         const text = stripHtml(rendered.html);
         if (text.trim()) {
           pages.push({ url: candidate.url, kind: candidate.kind, html: rendered.html, text });
@@ -129,7 +201,7 @@ async function crawlLegalPages(base: string, homeLinks: string[]): Promise<Impre
       } catch {
         // 渲染失败/响应过大 → markdown 端点兜底
       }
-      const md = await crawlUrl(candidate.url, authorize);
+      const md = await crawlUrl(candidate.url, authorizeVoid);
       const text = md.text.slice(0, 40_000);
       if (text.trim()) pages.push({ url: candidate.url, kind: candidate.kind, text });
     } catch {
@@ -163,6 +235,13 @@ async function main(): Promise<void> {
   const prisma = new PrismaClient();
   const appPrisma = new PrismaService();
   await appPrisma.$connect();
+  const broker = buildToolBroker({
+    prisma: appPrisma,
+    sourcePolicyReader: sourcePolicyReaderFrom(prisma),
+    limiter: new RateLimiter(),
+  });
+  const cliRunId = randomUUID();
+  try {
   const where = {
     status: { not: 'SUPPRESSED' },
     domain: args.domains ? { in: args.domains } : { not: null },
@@ -172,7 +251,14 @@ async function main(): Promise<void> {
   };
   const rawCompanies = await prisma.canonicalCompany.findMany({
     where,
-    select: { id: true, name: true, domain: true, country: true, workspaceId: true },
+    select: {
+      id: true,
+      name: true,
+      domain: true,
+      country: true,
+      workspaceId: true,
+      attributes: true,
+    },
     orderBy: { id: 'asc' },
     // 同一域名常跨工作区多行（dev 实测 ksb.com ×6）：多取再按域名去重，每域只补一次。
     take: args.limit * 8,
@@ -194,7 +280,6 @@ async function main(): Promise<void> {
   const results: CompanyResult[] = [];
   for (const company of companies) {
     const domain = (company.domain ?? '').toLowerCase().replace(/^www\./u, '');
-    const base = `https://${domain}/`;
     const rec: CompanyResult = {
       id: company.id,
       name: company.name,
@@ -211,19 +296,83 @@ async function main(): Promise<void> {
       error: null,
     };
     try {
-      rec.robotsAllowed = await isAllowedByRobots(base, { authorizeExternalAction: authorize });
-      if (!rec.robotsAllowed) {
+      const { isSuppressed, isImportedBuyer } = await appPrisma.withWorkspace(
+        company.workspaceId,
+        async (tx) => {
+          const suppressions = await tx.suppressionRecord.findMany({
+            where: { type: { in: ['domain', 'company_name'] } },
+            select: { type: true, value: true },
+          });
+          const suppressed = companyMatchesSuppression(suppressions, company);
+          const imported = suppressed
+            ? false
+            : await detectImportedBuyerInTx(tx, company.id, company.attributes);
+          return { isSuppressed: suppressed, isImportedBuyer: imported };
+        },
+      );
+      if (isSuppressed) {
+        rec.skippedSuppressed = true;
         results.push(rec);
         continue;
       }
-      const home = await crawlHomepage(base);
-      const pages = await crawlLegalPages(base, home.links);
+
+      const existingWebOrigins = readCompanyWebOrigins(company.attributes);
+      const ensured = await ensureCompanyWebOriginViaBroker({
+        broker,
+        toolContext: {
+          workspaceId: company.workspaceId,
+          runId: cliRunId,
+          correlationId: `${cliRunId}:${company.id}`,
+          purpose: ['discovery', 'enrichment'],
+          authorizeExternalAction: authorize,
+          artifactSubject: { subjectType: 'company', subjectId: company.id },
+        },
+        prisma: args.apply ? appPrisma : undefined,
+        workspaceId: company.workspaceId,
+        companyId: company.id,
+        domain,
+        existingWebOrigins,
+        isImportedBuyer,
+        skipSharedCache: isImportedBuyer || !args.apply,
+        prefetchHomepageHtml: true,
+      });
+      if (ensured.kind !== 'resolved') {
+        rec.skippedSuppressed = true;
+        results.push(rec);
+        continue;
+      }
+      if (ensured.entry.status === 'ROBOTS_DISALLOWED') {
+        rec.robotsAllowed = false;
+        results.push(rec);
+        continue;
+      }
+      if (ensured.entry.status !== 'LIVE' || !ensured.entry.entryUrl) {
+        rec.robotsAllowed = true;
+        rec.error = ensured.entry.statusDetail ?? ensured.entry.status;
+        results.push(rec);
+        continue;
+      }
+      rec.robotsAllowed = true;
+      const base = ensured.entry.entryUrl;
+      const verifiedOrigins = collectVerifiedWebOrigins(ensured.webOrigins);
+      const home = await crawlHomepage(
+        base,
+        domain,
+        verifiedOrigins,
+        ensured.prefetchedHomepage?.html,
+        ensured.source === 'live_probe' || Boolean(ensured.prefetchedHomepage),
+      );
+      const pages =
+        ensured.entry.robotsSummary?.subpagesAllowed === false
+          ? []
+          : await crawlLegalPages(base, home.links, verifiedOrigins);
       rec.pagesFetched = pages.length;
       const plan = planContactCompletion({
         domain,
         country: company.country,
         homeMarkdown: home.markdown,
         pages,
+        verifiedOrigins,
       });
       rec.phones = plan.channels.filter((c) => c.channel === 'phone').map((c) => c.value);
       rec.formUrls = plan.channels.filter((c) => c.channel === 'form_url').map((c) => c.value);
@@ -308,8 +457,12 @@ async function main(): Promise<void> {
     });
     console.log(`报告已写入 ${args.reportPath}`);
   }
-  await prisma.$disconnect();
-  await appPrisma.$disconnect();
+  } finally {
+    await broker.close().catch(() => undefined);
+    await closeDefaultWebOriginSharedCache().catch(() => undefined);
+    await prisma.$disconnect();
+    await appPrisma.$disconnect();
+  }
 }
 
 main().catch((error) => {

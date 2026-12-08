@@ -36,6 +36,11 @@ import {
   MAX_CHILD_SITEMAPS,
   MAX_SITEMAP_ROOTS,
 } from '../execution-envelope';
+import {
+  getCompanyWebOriginReadView,
+  resolveWebOriginViaBroker,
+  type WebOriginEntry,
+} from '../web-origin';
 
 const PARSER_VERSION = 'structured-harvest/v1';
 const MAX_URLS = MAX_STRUCTURED_HARVEST_SITE_SECTION_COUNT;
@@ -63,9 +68,47 @@ export class StructuredHarvestProvider implements CompanyEnrichmentAdapter {
     const toolCtx: ToolContext = { ...ctx };
     const httpGet: HttpGetFn = async (req) => (await broker.invoke<HttpGetInput, HttpGetOutput>('http.get', req, toolCtx)).data;
 
-    const urls = await recoverExternalActionFailure(fetchSitemapUrls(input.domain, httpGet), [] as string[]);
+    let originEntry: WebOriginEntry | null = null;
+    const cachedView = getCompanyWebOriginReadView(input.webOrigins);
+    if (cachedView?.fresh) {
+      if (!cachedView.usable || !cachedView.canonicalOrigin) return miss();
+      originEntry = cachedView.entry;
+    } else {
+      try {
+        const resolved = await resolveWebOriginViaBroker({
+          broker,
+          toolContext: toolCtx,
+          domain: input.domain,
+          prefetchHomepageHtml: false,
+        });
+        if (resolved.kind !== 'resolved') return miss();
+        originEntry = resolved.entry;
+      } catch (error) {
+        rethrowSuppressionActionDenied(error);
+      }
+      if (originEntry && (originEntry.status !== 'LIVE' || !originEntry.canonicalOrigin)) {
+        return miss();
+      }
+    }
+
+    const canonicalOrigin = originEntry?.canonicalOrigin ?? `https://${input.domain}`;
+    const subpagesDisallowed = originEntry?.robotsSummary?.subpagesAllowed === false;
+
+    const urls = await recoverExternalActionFailure(
+      fetchSitemapUrls(input.domain, httpGet, {
+        canonicalOrigin,
+        preSeededSitemaps: originEntry?.robotsSummary?.sitemapUrls,
+        skipRobotsTxt: Boolean(originEntry),
+      }),
+      [] as string[],
+    );
     const sections = tallySections(urls);
-    const careersUrl = pickCareersUrl(urls) ?? (await probeCommonCareersPath(input.domain, httpGet));
+    const sitemapCareersUrl = pickCareersUrl(urls);
+    const probedCareersUrl =
+      sitemapCareersUrl || subpagesDisallowed
+        ? undefined
+        : await probeCommonCareersPath(input.domain, httpGet, canonicalOrigin);
+    const careersUrl = sitemapCareersUrl ?? probedCareersUrl;
 
     let hiring: Record<string, unknown> | undefined;
     // ① 优先：sitemap 里的职位详情 URL（把职位放进 sitemap 的公司直接可数，无需 JS 渲染）
@@ -78,15 +121,23 @@ export class StructuredHarvestProvider implements CompanyEnrichmentAdapter {
         titles: [...new Set(titles)].slice(0, 12),
         has_buying_role: titles.some(isBuyingRole),
       };
-    } else if (careersUrl && !isPdfDocumentUrl(careersUrl) && (await recoverExternalActionFailure(isAllowedByRobots(careersUrl, {
+    } else if (
+      !subpagesDisallowed &&
+      careersUrl &&
+      !isPdfDocumentUrl(careersUrl) &&
+      (await recoverExternalActionFailure(isAllowedByRobots(careersUrl, {
         authorizeExternalAction: ctx.authorizeExternalAction,
-      }), false))) {
+      }), false))
+    ) {
       // ② 抓 careers 落地页 → 优先 ATS 结构化真值，兜底 JobPosting JSON-LD（robots 在 crawl4ai.render 工具内权威强制）
       try {
+        const renderCtx: ToolContext = probedCareersUrl
+          ? { ...toolCtx, preResolvedRenderUrl: probedCareersUrl }
+          : toolCtx;
         const page = await broker.invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>(
           'crawl4ai.render',
           { url: careersUrl },
-          toolCtx,
+          renderCtx,
         );
         const html = page.data.robotsBlocked ? '' : page.data.html;
         // ②a ATS 优先：检测 Greenhouse/Lever/Ashby board → 拉公开 JSON = 结构化招聘真值
@@ -127,7 +178,7 @@ export class StructuredHarvestProvider implements CompanyEnrichmentAdapter {
       confidence: 1,
       attributes,
       provenance: {
-        sourceUrl: careersUrl ?? `https://${input.domain}/sitemap.xml`,
+        sourceUrl: careersUrl ?? `${canonicalOrigin}/sitemap.xml`,
         fetchedAt: new Date().toISOString(),
         contentHash: createHash('sha256').update(urls.join('\n')).digest('hex'),
         parserVersion: PARSER_VERSION,
@@ -217,17 +268,34 @@ async function fetchAtsHiring(board: AtsBoard, httpGet: HttpGetFn) {
   }
 }
 
+export interface FetchSitemapUrlsOptions {
+  readonly canonicalOrigin?: string;
+  readonly preSeededSitemaps?: readonly string[];
+  readonly skipRobotsTxt?: boolean;
+}
+
 /** 取域名的 sitemap URL 全集：robots.txt 的 Sitemap: 指令 + /sitemap.xml + /sitemap_index.xml，
  *  遇 sitemap index 再取前若干子 sitemap。总量与子表数有上限。 */
-export async function fetchSitemapUrls(domain: string, httpGet: HttpGetFn): Promise<string[]> {
+export async function fetchSitemapUrls(
+  domain: string,
+  httpGet: HttpGetFn,
+  options?: FetchSitemapUrlsOptions,
+): Promise<string[]> {
+  const origin = options?.canonicalOrigin ?? `https://${domain}`;
   const roots = new Set<string>();
-  const robots = await recoverExternalActionFailure(fetchText(`https://${domain}/robots.txt`, httpGet), '');
-  for (const line of robots.split('\n')) {
-    const m = line.match(/^\s*sitemap:\s*(\S+)/i);
-    if (m) roots.add(m[1].trim());
+  for (const seeded of options?.preSeededSitemaps ?? []) {
+    const trimmed = seeded.trim();
+    if (trimmed) roots.add(trimmed);
   }
-  roots.add(`https://${domain}/sitemap.xml`);
-  roots.add(`https://${domain}/sitemap_index.xml`);
+  if (!options?.skipRobotsTxt) {
+    const robots = await recoverExternalActionFailure(fetchText(`${origin}/robots.txt`, httpGet), '');
+    for (const line of robots.split('\n')) {
+      const m = line.match(/^\s*sitemap:\s*(\S+)/i);
+      if (m) roots.add(m[1].trim());
+    }
+  }
+  roots.add(`${origin}/sitemap.xml`);
+  roots.add(`${origin}/sitemap_index.xml`);
 
   const out: string[] = [];
   let childBudget = MAX_CHILD_SITEMAPS;
@@ -266,7 +334,7 @@ function isSameSiteUrl(raw: string, domain: string): boolean {
   }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
   const host = u.hostname.toLowerCase();
-  const d = domain.toLowerCase();
+  const d = domain.toLowerCase().replace(/^www\./u, '');
   if (host !== d && !host.endsWith(`.${d}`)) return false; // 只允许同注册域(含子域)
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return false; // 拒 IP 字面量
   return true;
@@ -274,12 +342,27 @@ function isSameSiteUrl(raw: string, domain: string): boolean {
 
 /** 常见 careers 固定路径兜底（sitemap 无命中时；HEAD 探测经 http.get 工具）。
  *  返回重定向后**最终落地 URL**（与原实现语义一致——证据记录真实入口）；跳出注册域退回探测路径。 */
-export async function probeCommonCareersPath(domain: string, httpGet: HttpGetFn): Promise<string | undefined> {
+export async function probeCommonCareersPath(
+  domain: string,
+  httpGet: HttpGetFn,
+  canonicalOrigin?: string,
+): Promise<string | undefined> {
+  const origin = canonicalOrigin ?? `https://${domain}`;
   for (const p of CAREERS_PROBE_PATHS) {
-    const u = `https://${domain}${p}`;
+    const u = `${origin}${p}`;
     try {
       const res = await httpGet({ url: u, method: 'HEAD', timeoutMs: 8000 });
-      if (res.ok) return res.finalUrl && isSameSiteUrl(res.finalUrl, domain) ? res.finalUrl : u;
+      if (
+        res.blocked === 'robots_disallowed' ||
+        res.status === 401 ||
+        res.status === 403 ||
+        res.status === 429
+      ) {
+        return undefined;
+      }
+      if (res.ok && (!res.finalUrl || isSameSiteUrl(res.finalUrl, domain))) {
+        return res.finalUrl || u;
+      }
     } catch (error) {
       rethrowSuppressionActionDenied(error);
       // 试下一个

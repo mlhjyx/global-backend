@@ -1,5 +1,8 @@
+import { domainToASCII } from 'node:url';
+import Redis, { type RedisOptions } from 'ioredis';
 import { registrableSiteDomain } from '../../adapters/same-site-redirect';
 import {
+  clampWebOriginEntryValidity,
   isWebOriginEntryFresh,
   isWebOriginEntryShareable,
   sanitizeWebOriginEntry,
@@ -9,8 +12,11 @@ import type { WebOriginEntry } from './web-origin-types';
 const SHARED_CACHE_KEY_PREFIX = 'web-origin:v1:';
 const DEFAULT_MAX_SHARED_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1_000; // 7d cap in Redis; DB holds full TTL
 const DEFAULT_MAX_MEMORY_ENTRIES = 5_000;
+const DEFAULT_REDIS_TIMEOUT_MS = 1_500;
+const DEFAULT_REDIS_COOLDOWN_MS = 30_000;
 
 export interface WebOriginRedisLike {
+  readonly status?: string;
   get(key: string): Promise<string | null>;
   set(
     key: string,
@@ -40,10 +46,12 @@ export interface WebOriginSharedCache {
 }
 
 function normalizeSharedDomainKey(domain: string): string | null {
-  const clean = domain.trim().toLowerCase().replace(/\.+$/u, '');
-  if (!clean) return null;
-  const reg = registrableSiteDomain(clean);
-  return reg && reg === clean ? reg : null;
+  const trimmed = domain.trim().toLowerCase().replace(/\.+$/u, '');
+  if (!trimmed) return null;
+  const ascii = domainToASCII(trimmed).toLowerCase().replace(/\.+$/u, '');
+  if (!ascii) return null;
+  const reg = registrableSiteDomain(ascii);
+  return reg && reg === ascii ? reg : null;
 }
 
 function sanitizeSharedEntry(
@@ -56,11 +64,13 @@ function sanitizeSharedEntry(
     expectedSiteDomain: registrableDomain,
   });
   if (!clean) return null;
-  if (!isWebOriginEntryShareable(clean)) return null;
+  const bounded = clampWebOriginEntryValidity(clean, nowMs);
+  if (!bounded) return null;
+  if (!isWebOriginEntryShareable(bounded)) return null;
   // 跨空间缓存仅限标准无路径裸域公网探测结果，禁止租户私有子域或自定义路径串入。
-  if (clean.seedUrl !== `https://${registrableDomain}/`) return null;
-  if (!isWebOriginEntryFresh(clean, nowMs)) return null;
-  return clean;
+  if (bounded.seedUrl !== `https://${registrableDomain}/`) return null;
+  if (!isWebOriginEntryFresh(bounded, nowMs)) return null;
+  return bounded;
 }
 
 export class InMemoryWebOriginSharedCache implements WebOriginSharedCache {
@@ -171,13 +181,181 @@ export class RedisWebOriginSharedCache implements WebOriginSharedCache {
   }
 
   async close(): Promise<void> {
-    if (this.redis.quit) {
+    if (this.redis.quit && (this.redis.status === undefined || this.redis.status === 'ready')) {
       await this.redis.quit().catch(() => {
         this.redis.disconnect?.();
       });
     } else {
       this.redis.disconnect?.();
     }
+  }
+}
+
+function parseOptionalRedisUrl(env: NodeJS.ProcessEnv): string | null {
+  if ((env.WEB_ORIGIN_SHARED_CACHE_DISABLED ?? '').trim().toLowerCase() === 'true') {
+    return null;
+  }
+  const raw = env.REDIS_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'redis:' || parsed.protocol === 'rediss:' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从环境变量 `REDIS_URL` 构造跨空间零 PII 规范入口共享缓存：
+ * - 未配置、非法协议或显式 `WEB_ORIGIN_SHARED_CACHE_DISABLED=true` 时返回 `null`；
+ * - 使用短超时 + `lazyConnect` + 失败 30s 冷却退避，Redis 不可用时零阻塞安全降级为无共享缓存。
+ */
+export function createWebOriginSharedCacheFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    readonly redisFactory?: (url: string, opts: RedisOptions) => WebOriginRedisLike;
+    readonly maxSharedTtlMs?: number;
+    readonly failureCooldownMs?: number;
+    readonly now?: () => number;
+  } = {},
+): RedisWebOriginSharedCache | null {
+  const redisUrl = parseOptionalRedisUrl(env);
+  if (!redisUrl) return null;
+  const factory =
+    options.redisFactory ?? ((url: string, opts: RedisOptions) => new Redis(url, opts));
+  const cooldownMs = Math.max(0, options.failureCooldownMs ?? DEFAULT_REDIS_COOLDOWN_MS);
+  const now = options.now ?? Date.now;
+
+  const raw = factory(redisUrl, {
+    lazyConnect: true,
+    maxRetriesPerRequest: 1,
+    connectTimeout: DEFAULT_REDIS_TIMEOUT_MS,
+    commandTimeout: DEFAULT_REDIS_TIMEOUT_MS,
+    enableOfflineQueue: false,
+    retryStrategy: () => null,
+    ...(redisUrl.startsWith('rediss:') ? { tls: { rejectUnauthorized: true } } : {}),
+  });
+  raw.on?.('error', () => undefined);
+
+  let cooldownUntilMs = 0;
+  let connecting: Promise<boolean> | null = null;
+  let closed = false;
+
+  const ensureReady = async (): Promise<boolean> => {
+    if (closed) return false;
+    if (now() < cooldownUntilMs) return false;
+    const status = raw.status;
+    if (status === undefined || status === 'ready') return true;
+    if (status === 'connecting' || status === 'connect') {
+      if (connecting) return connecting;
+      return false;
+    }
+    if (typeof raw.connect !== 'function') return false;
+    if (!connecting) {
+      connecting = Promise.resolve(raw.connect())
+        .then(() => raw.status === undefined || raw.status === 'ready')
+        .catch(() => {
+          cooldownUntilMs = now() + cooldownMs;
+          return false;
+        })
+        .finally(() => {
+          connecting = null;
+        });
+    }
+    return connecting;
+  };
+
+  const guardedClient: WebOriginRedisLike = {
+    get status() {
+      return raw.status;
+    },
+    get: async (key) => {
+      if (!(await ensureReady())) return null;
+      try {
+        return await raw.get(key);
+      } catch {
+        cooldownUntilMs = now() + cooldownMs;
+        return null;
+      }
+    },
+    set: async (key, value, pxMode, ttlMs) => {
+      if (!(await ensureReady())) return null;
+      try {
+        return await raw.set(key, value, pxMode, ttlMs);
+      } catch {
+        cooldownUntilMs = now() + cooldownMs;
+        return null;
+      }
+    },
+    del: raw.del
+      ? async (...keys) => {
+          if (!(await ensureReady())) return 0;
+          try {
+            return await raw.del!(...keys);
+          } catch {
+            cooldownUntilMs = now() + cooldownMs;
+            return 0;
+          }
+        }
+      : undefined,
+    quit: async () => {
+      closed = true;
+      if (raw.quit && (raw.status === undefined || raw.status === 'ready')) {
+        await raw.quit().catch(() => {
+          raw.disconnect?.();
+        });
+      } else {
+        raw.disconnect?.();
+      }
+    },
+    disconnect: () => {
+      closed = true;
+      raw.disconnect?.();
+    },
+  };
+
+  return new RedisWebOriginSharedCache(guardedClient, {
+    maxSharedTtlMs: options.maxSharedTtlMs,
+  });
+}
+
+let defaultSharedCacheUrl: string | null = null;
+let defaultSharedCacheInstance: RedisWebOriginSharedCache | null = null;
+
+/**
+ * 进程级默认跨空间共享缓存（复用 `REDIS_URL` 线上 Redis；未配置或禁用时返回 `null`）。
+ */
+export function getDefaultWebOriginSharedCache(
+  env: NodeJS.ProcessEnv = process.env,
+): RedisWebOriginSharedCache | null {
+  const targetUrl = parseOptionalRedisUrl(env);
+  if (!targetUrl) {
+    if (defaultSharedCacheInstance) {
+      const previous = defaultSharedCacheInstance;
+      defaultSharedCacheInstance = null;
+      defaultSharedCacheUrl = null;
+      void previous.close().catch(() => undefined);
+    }
+    return null;
+  }
+  if (defaultSharedCacheInstance && defaultSharedCacheUrl === targetUrl) {
+    return defaultSharedCacheInstance;
+  }
+  if (defaultSharedCacheInstance) {
+    const previous = defaultSharedCacheInstance;
+    void previous.close().catch(() => undefined);
+  }
+  defaultSharedCacheInstance = createWebOriginSharedCacheFromEnv(env);
+  defaultSharedCacheUrl = defaultSharedCacheInstance ? targetUrl : null;
+  return defaultSharedCacheInstance;
+}
+
+export async function closeDefaultWebOriginSharedCache(): Promise<void> {
+  const current = defaultSharedCacheInstance;
+  defaultSharedCacheInstance = null;
+  defaultSharedCacheUrl = null;
+  if (current) {
+    await current.close();
   }
 }
 

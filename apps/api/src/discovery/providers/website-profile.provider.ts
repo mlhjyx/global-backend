@@ -33,6 +33,15 @@ import {
   companyProjectPageUrl, PROJECT_PAGE_MAX_SPAN_CHARS, readProjectPageEvidence,
   validProjectEvidenceSpan, type ProjectPageEvidence,
 } from '../website-profile/project-page-evidence';
+import {
+  ensureCompanyWebOriginViaBroker,
+  getCompanyWebOriginReadView,
+  resolveWebOriginViaBroker,
+  type CompanyWebOriginsAttribute,
+  type WebOriginEntry,
+  type WorkspacePrismaPort,
+} from '../web-origin';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 
 export const WEBSITE_PROFILE_TASK = 'discovery.classify_trade_role' as const;
 /** data_provider kill switch and canonical attribute namespace. */
@@ -167,6 +176,11 @@ export interface WebsiteProfileInput {
    * the linked contact page (at most one page) to look for a contact form.
    */
   readonly contactPaths?: boolean;
+  /** 可选已落库的 `attributes.web_origins`，命中新鲜缓存时零额外探测。 */
+  readonly webOrigins?: CompanyWebOriginsAttribute | null;
+  /** 可选租户事务端口，未命中 `web_origins` 时将解析结果原子落库。 */
+  readonly webOriginPrisma?: WorkspacePrismaPort;
+  readonly seedUrl?: string | null;
 }
 
 /**
@@ -189,19 +203,67 @@ export class WebsiteProfileProvider {
     input: WebsiteProfileInput,
     ctx: ExecutionContext & { artifactSubject: ArtifactSubjectRef },
   ): Promise<WebsiteProfile | null> {
-    const homepageUrl = `https://${input.domain}/`;
+    let originEntry: WebOriginEntry;
+    const cachedView = getCompanyWebOriginReadView(input.webOrigins);
+    if (cachedView?.fresh) {
+      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
+        return null;
+      }
+      originEntry = cachedView.entry;
+    } else {
+      const originCtx = this.toolContext(ctx);
+      try {
+        const resolved =
+          input.webOriginPrisma && ctx.artifactSubject.subjectType === 'company'
+            ? await ensureCompanyWebOriginViaBroker({
+                broker: this.deps.broker,
+                toolContext: originCtx,
+                domain: input.domain,
+                seedUrl: input.seedUrl,
+                workspaceId: ctx.workspaceId,
+                companyId: ctx.artifactSubject.subjectId,
+                existingWebOrigins: input.webOrigins,
+                prisma: input.webOriginPrisma,
+              })
+            : await resolveWebOriginViaBroker({
+                broker: this.deps.broker,
+                toolContext: originCtx,
+                domain: input.domain,
+                seedUrl: input.seedUrl,
+                existingWebOrigins: input.webOrigins,
+              });
+        if (
+          resolved.kind !== 'resolved' ||
+          resolved.entry.status !== 'LIVE' ||
+          !resolved.entry.entryUrl ||
+          !resolved.entry.canonicalOrigin
+        ) {
+          return null;
+        }
+        originEntry = resolved.entry;
+      } catch (error) {
+        if (artifactSubjectSkipReason(error) || isExecutionControlError(error)) throw error;
+        if (error instanceof ToolPolicyDenied) return null;
+        return null;
+      }
+    }
+
+    const homepageUrl = originEntry.entryUrl!;
+    const canonicalOrigin = originEntry.canonicalOrigin!;
     const home = await this.fetch(homepageUrl, ctx);
     if (!home.trim()) return null; // robots-blocked or empty: nothing truthful to profile
 
     const impressumUrl =
       extractSameSiteLinks(home, homepageUrl).find((link) => IMPRESSUM_LINK.test(link)) ??
-      `${homepageUrl}impressum`;
-    let impressum: string;
-    try {
-      impressum = await this.fetch(impressumUrl, ctx);
-    } catch (error) {
-      if (artifactSubjectSkipReason(error) || isExecutionControlError(error)) throw error;
-      impressum = ''; // a missing Impressum page does not void the homepage profile
+      new URL('/impressum', canonicalOrigin).href;
+    let impressum = '';
+    if (originEntry.robotsSummary?.subpagesAllowed !== false) {
+      try {
+        impressum = await this.fetch(impressumUrl, ctx);
+      } catch (error) {
+        if (artifactSubjectSkipReason(error) || isExecutionControlError(error)) throw error;
+        impressum = ''; // a missing Impressum page does not void the homepage profile
+      }
     }
 
     const combinedLegalText = impressum ? `${impressum}\n${home}` : home;
@@ -221,7 +283,7 @@ export class WebsiteProfileProvider {
     const rules = classifyTradeRoleByRules(`${home}\n${impressum}`);
     const classified = rules.decisive
       ? null
-      : await this.classify(input, homepageUrl, home, impressum, ctx);
+      : await this.classify(input, homepageUrl, impressumUrl, home, impressum, ctx);
 
     const modelBrands = (classified?.carried_brands ?? [])
       .map((name) => name.trim())
@@ -232,14 +294,18 @@ export class WebsiteProfileProvider {
         .filter((name) => !dictionary.brands.some((b) => b.name.toLowerCase() === name.toLowerCase()))
         .map((name) => ({ name, country: null })),
     ].slice(0, 30);
-    const contactPaths = input.contactPaths
-      ? await this.contactPaths(input.domain, home, ctx)
-      : undefined;
+    const contactPaths =
+      input.contactPaths && originEntry.robotsSummary?.subpagesAllowed !== false
+        ? await this.contactPaths(input.domain, home, ctx)
+        : undefined;
 
     const projectUrl = companyProjectPageUrl(input.projectUrl, input.domain);
-    const projectEvidence = projectUrl && projectUrl !== impressumUrl
-      ? await this.projectEvidence(projectUrl, input.icpContext, ctx)
-      : undefined;
+    const projectEvidence =
+      projectUrl &&
+      projectUrl !== impressumUrl &&
+      originEntry.robotsSummary?.subpagesAllowed !== false
+        ? await this.projectEvidence(projectUrl, input.icpContext, ctx)
+        : undefined;
 
     return {
       homepageUrl,
@@ -348,6 +414,7 @@ export class WebsiteProfileProvider {
   private async classify(
     input: WebsiteProfileInput,
     homepageUrl: string,
+    impressumUrl: string,
     home: string,
     impressum: string,
     ctx: ExecutionContext,
@@ -358,7 +425,7 @@ export class WebsiteProfileProvider {
         this.deps.gateway,
         {
           task: WEBSITE_PROFILE_TASK,
-          prompt: `品类上下文（只用于判断相关品类，禁止照抄进字段）：${input.icpContext.slice(0, 600)}\n\n首页（${homepageUrl}）：\n${wrapUntrustedWebContent(homepageUrl, modelSafeText(home).slice(0, HOME_PROMPT_CHARS))}\n\nImpressum：\n${wrapUntrustedWebContent(`${homepageUrl}impressum`, modelSafeText(impressum).slice(0, IMPRESSUM_PROMPT_CHARS))}`,
+          prompt: `品类上下文（只用于判断相关品类，禁止照抄进字段）：${input.icpContext.slice(0, 600)}\n\n首页（${homepageUrl}）：\n${wrapUntrustedWebContent(homepageUrl, modelSafeText(home).slice(0, HOME_PROMPT_CHARS))}\n\nImpressum：\n${wrapUntrustedWebContent(impressumUrl, modelSafeText(impressum).slice(0, IMPRESSUM_PROMPT_CHARS))}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           schema: contract?.outputSchema ?? { required: ['trade_role'] },

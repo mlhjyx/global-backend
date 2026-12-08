@@ -4,7 +4,18 @@ import { PrismaService } from '../prisma/prisma.service';
 import { companyIdentity } from '../discovery/identity';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
-import { fetchSitemapUrls, HttpGetFn } from '../discovery/providers/structured-harvest.provider';
+import {
+  fetchSitemapUrls,
+  HttpGetFn,
+  type FetchSitemapUrlsOptions,
+} from '../discovery/providers/structured-harvest.provider';
+import {
+  collectVerifiedWebOrigins,
+  ensureCompanyWebOriginViaBroker,
+  getCompanyWebOriginReadView,
+  readCompanyWebOrigins,
+  type CompanyWebOriginsAttribute,
+} from '../discovery/web-origin';
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 import type { HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker } from '../tools/tool-contract';
@@ -83,7 +94,7 @@ export class IntentProjectionService {
     const company = await prisma.withWorkspace(workspaceId, async (tx) => {
       const candidate = await tx.canonicalCompany.findUnique({
         where: { id: canonicalCompanyId },
-        select: { id: true, domain: true },
+        select: { id: true, domain: true, attributes: true },
       });
       if (!candidate) return null;
       const evidenceRows = await tx.fieldEvidence.findMany({
@@ -100,14 +111,26 @@ export class IntentProjectionService {
     const suspended = await loadSuspendedSourceDomains(prisma, [domain]);
     if (suspended.has(domain)) throw new Error('domain SUSPENDED (DAT-011)');
 
-    const durableReceipts: DurableExecutionReceipt[] = [];
+    const existingWebOrigins = readCompanyWebOrigins(company.attributes);
+    const verifiedOrigins = collectVerifiedWebOrigins(existingWebOrigins);
+    const durableReceipts: Array<{
+      producerId: 'http.get' | 'web_origin.resolve';
+      receipt: DurableExecutionReceipt;
+    }> = [];
     const discoveredPages = (
       opts?.pages?.length
         ? opts.pages
-        : await this.discoverPagesForRun(workspaceId, company.id, domain, opts, durableReceipts)
+        : await this.discoverPagesForRun(
+            workspaceId,
+            company.id,
+            domain,
+            existingWebOrigins,
+            opts,
+            durableReceipts,
+          )
     ).slice(0, 12);
     const pages = opts?.pages?.length
-      ? parseWatchPages(discoveredPages, domain, true)
+      ? parseWatchPages(discoveredPages, domain, true, verifiedOrigins)
       : discoveredPages.flatMap((page) => {
           try { return parseWatchPages([page], domain); } catch { return []; }
         });
@@ -172,11 +195,11 @@ export class IntentProjectionService {
     return this.deps.platformWriter.$transaction(async (tx) => {
       const result = await applyDomainAckConsumerTransactions({
         transaction: tx,
-        acknowledgements: durableReceipts.map((durableReceipt) => ({
-          producerId: 'http.get',
-          receipt: durableReceipt,
+        acknowledgements: durableReceipts.map(({ producerId, receipt }) => ({
+          producerId,
+          receipt,
           domainAckKey: sourceKey,
-          domainRevision: durableReceipt.resultDigest,
+          domainRevision: receipt.resultDigest,
         })),
         apply: persist,
         readback: async (transaction) => {
@@ -302,15 +325,85 @@ export class IntentProjectionService {
     workspaceId: string,
     companyId: string,
     domain: string,
+    existingWebOrigins: CompanyWebOriginsAttribute | null | undefined,
     opts?: {
       authorizeExternalAction?: () => Promise<boolean>;
       context?: DiscoveryExecutionContext;
     },
-    durableReceipts: DurableExecutionReceipt[] = [],
+    durableReceipts: Array<{
+      producerId: 'http.get' | 'web_origin.resolve';
+      receipt: DurableExecutionReceipt;
+    }> = [],
   ): Promise<{ url: string; kind: PageKind }[]> {
-    if (!this.deps.broker) return discoverWatchPages(domain);
+    const cachedView = getCompanyWebOriginReadView(existingWebOrigins);
+    if (!this.deps.broker) {
+      if (cachedView?.fresh && !cachedView.usable) return [];
+      return discoverWatchPages(domain, undefined, {
+        entryUrl: cachedView?.usable ? (cachedView.entryUrl ?? undefined) : undefined,
+        canonicalOrigin: cachedView?.usable ? (cachedView.canonicalOrigin ?? undefined) : undefined,
+      });
+    }
     const context = opts?.context;
     assertActiveDiscoveryContext(context, workspaceId);
+
+    let entryUrl: string | undefined;
+    let canonicalOrigin: string | undefined;
+    let preSeededSitemaps: readonly string[] | undefined;
+    let skipSitemapProbe = false;
+
+    if (cachedView?.fresh) {
+      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
+        return [];
+      }
+      entryUrl = cachedView.entryUrl;
+      canonicalOrigin = cachedView.canonicalOrigin;
+      preSeededSitemaps = cachedView.entry.robotsSummary?.sitemapUrls;
+      skipSitemapProbe = cachedView.entry.robotsSummary?.subpagesAllowed === false;
+    } else {
+      try {
+        const ensured = await ensureCompanyWebOriginViaBroker({
+          broker: this.deps.broker,
+          toolContext: {
+            workspaceId,
+            runId: context.runId,
+            correlationId: context.runId,
+            purpose: ['intent'],
+            authorizeExternalAction: opts?.authorizeExternalAction,
+            artifactSubject: { subjectType: 'company', subjectId: companyId },
+            onDurableReceipt: (_producerId, receipt) => {
+              durableReceipts.push({ producerId: 'web_origin.resolve', receipt });
+            },
+          },
+          prisma: this.deps.prisma,
+          workspaceId,
+          companyId,
+          domain,
+          existingWebOrigins,
+          prefetchHomepageHtml: false,
+        });
+        if (
+          ensured.kind !== 'resolved' ||
+          ensured.entry.status !== 'LIVE' ||
+          !ensured.entry.entryUrl ||
+          !ensured.entry.canonicalOrigin
+        ) {
+          return [];
+        }
+        entryUrl = ensured.entry.entryUrl;
+        canonicalOrigin = ensured.entry.canonicalOrigin;
+        preSeededSitemaps = ensured.entry.robotsSummary?.sitemapUrls;
+        skipSitemapProbe = ensured.entry.robotsSummary?.subpagesAllowed === false;
+      } catch (error) {
+        if (isTerminalExternalActionPolicyDenied(error) || isExecutionControlError(error)) {
+          throw error;
+        }
+      }
+    }
+
+    if (skipSitemapProbe && entryUrl) {
+      return [{ url: entryUrl, kind: 'generic' }];
+    }
+
     return this.discoverWatchPages(
       domain,
       workspaceId,
@@ -318,6 +411,7 @@ export class IntentProjectionService {
       companyId,
       opts?.authorizeExternalAction,
       durableReceipts,
+      { entryUrl, canonicalOrigin, preSeededSitemaps },
     );
   }
 
@@ -327,7 +421,11 @@ export class IntentProjectionService {
     runId: string,
     companyId: string,
     authorizeExternalAction?: () => Promise<boolean>,
-    durableReceipts: DurableExecutionReceipt[] = [],
+    durableReceipts: Array<{
+      producerId: 'http.get' | 'web_origin.resolve';
+      receipt: DurableExecutionReceipt;
+    }> = [],
+    originOptions?: DiscoverWatchPagesOptions,
   ): Promise<{ url: string; kind: PageKind }[]> {
     let controlError: unknown;
     const pages = await discoverWatchPages(
@@ -340,6 +438,7 @@ export class IntentProjectionService {
         (error) => { controlError = error; },
         durableReceipts,
       ),
+      originOptions,
     );
     if (controlError) throw controlError;
     return pages;
@@ -351,7 +450,10 @@ export class IntentProjectionService {
     companyId: string,
     authorizeExternalAction?: () => Promise<boolean>,
     onControlError?: (error: unknown) => void,
-    durableReceipts: DurableExecutionReceipt[] = [],
+    durableReceipts: Array<{
+      producerId: 'http.get' | 'web_origin.resolve';
+      receipt: DurableExecutionReceipt;
+    }> = [],
   ): HttpGetFn | undefined {
     const broker = this.deps.broker;
     if (!broker) {
@@ -368,7 +470,9 @@ export class IntentProjectionService {
           // G3 5.5：sitemap 读取的产物挂在被监控的这家已建档公司名下。
           artifactSubject: { subjectType: 'company', subjectId: companyId },
         });
-        if (result.durableReceipt) durableReceipts.push(result.durableReceipt);
+        if (result.durableReceipt) {
+          durableReceipts.push({ producerId: 'http.get', receipt: result.durableReceipt });
+        }
         return result.data;
       } catch (error) {
         if (isExecutionControlError(error)) onControlError?.(error);
@@ -490,15 +594,30 @@ export function mergeIntent(prev: IntentAttr | undefined, incoming: IntentEvent[
  * 盲猜英文固定路径大多 404；从 sitemap 取真实 URL 才有效。sitemap 空时兜底只监控首页。
  * 出网经调用方绑定的 httpGet（http.get 工具）；无 httpGet（无 broker）→ 不出网，退兜底页集（仅首页）。
  */
+export interface DiscoverWatchPagesOptions {
+  readonly entryUrl?: string;
+  readonly canonicalOrigin?: string;
+  readonly preSeededSitemaps?: readonly string[];
+}
+
 export async function discoverWatchPages(
   domain: string,
   httpGet?: HttpGetFn,
+  options?: DiscoverWatchPagesOptions,
 ): Promise<{ url: string; kind: PageKind }[]> {
-  const pages: { url: string; kind: PageKind }[] = [{ url: `https://${domain}/`, kind: 'generic' }];
+  const entryUrl = options?.entryUrl ?? `https://${domain}/`;
+  const pages: { url: string; kind: PageKind }[] = [{ url: entryUrl, kind: 'generic' }];
   if (!httpGet) return pages; // fail-closed：无出网函数 → 既有兜底页集
   let urls: string[];
   try {
-    urls = await fetchSitemapUrls(domain, httpGet);
+    const sitemapOpts: FetchSitemapUrlsOptions | undefined = options?.canonicalOrigin
+      ? {
+          canonicalOrigin: options.canonicalOrigin,
+          preSeededSitemaps: options.preSeededSitemaps,
+          skipRobotsTxt: true,
+        }
+      : undefined;
+    urls = await fetchSitemapUrls(domain, httpGet, sitemapOpts);
   } catch (error) {
     if (isTerminalExternalActionPolicyDenied(error) || isExecutionControlError(error)) {
       throw error;

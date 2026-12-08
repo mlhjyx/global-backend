@@ -5,6 +5,7 @@ import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_M
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { inactiveDomainLookupCompany, reconcileWebsiteRegistry, type BoundCompany, type RegistryUnverifiedReason } from './registry-binding';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../web-origin';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyRegistration, hasRegistrationEvidence } from './qualification-evidence';
 import { L1StageTimeout, type L1Stages } from './l1-stages';
@@ -746,6 +747,13 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
         await companyMayBeMaterialized(tx, input.workspaceId, { name: input.company.name, domain: effectiveDomain }))
       : authorizeExternalAction;
+    const existingWebOrigins = readCompanyWebOrigins(input.company.attributes);
+    const seedWebsiteUrl =
+      isPlainRecord(input.company.attributes) &&
+      typeof input.company.attributes.website_url === 'string' &&
+      input.company.attributes.website_url.trim()
+        ? input.company.attributes.website_url.trim()
+        : undefined;
     const fetchWebsite = (signal?: AbortSignal) => extractCompanyWebsiteStreaming({
       signal,
       broker: input.broker,
@@ -754,6 +762,10 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       runId: input.runId,
       domain: effectiveDomain,
       country: input.company.country,
+      ...(seedWebsiteUrl ? { homepageUrl: seedWebsiteUrl } : {}),
+      ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
+      webOriginPrisma: input.prisma,
+      isImportedBuyer: input.isImportedBuyer,
       preferredFetchStrategy: preFetch.entityFact?.preferredFetchStrategy,
       authorizeExternalAction: authorizeWebsite,
       ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
@@ -766,7 +778,9 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (err instanceof WebsiteDeadline) return null;
       throw err;
     });
-    if (extraction?.pagesFetched.length && !isCompanyWebsitePageUrl(extraction.homepageUrl, effectiveDomain)) return discard();
+    const verifiedOrigins = collectVerifiedWebOrigins(extraction?.webOrigins ?? existingWebOrigins);
+    const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+    if (extraction?.pagesFetched.length && !isCompanyWebsitePageUrl(extraction.homepageUrl, effectiveDomain, verifiedOriginsOpt)) return discard();
     const usable = extraction && extraction.pagesFetched.length > 0 && (
       extraction.visibleText.trim().length >= 200 || extraction.jsonLd.products.length > 0 ||
       extraction.jsonLd.descriptions.some(description => description.trim().length >= 80)
@@ -804,7 +818,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
           { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160), timeoutLimitSec, ...(market && { market }) },
           { workspaceId: input.workspaceId, runId: input.runId, correlationId: input.companyId + ':l1-summary',
             taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction, signal }));
-        text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain)).slice(0, 3)
+        text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain, verifiedOriginsOpt)).slice(0, 3)
           .map(r => [r.title?.slice(0, 200), ...(r.businessTerms ?? [])].filter(Boolean).join(' · '))
           .filter(t => t && !isWafOrStubWebsiteSummary(t)).join(' | ');
       } catch (err) {
