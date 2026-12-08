@@ -60,7 +60,7 @@ export const resolvePublicHttpUrl: PublicUrlResolver = async (raw, options = {})
     !resolution.family ||
     !resolution.addresses?.length
   ) {
-    throw new EgressBlockedError(resolution.reason ?? 'url_blocked');
+    throw new EgressBlockedError(resolution.reason ?? 'url_blocked', resolution.dnsErrorKind);
   }
   return {
     url,

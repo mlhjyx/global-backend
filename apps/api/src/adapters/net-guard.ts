@@ -2,6 +2,9 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
 import { decodeJsonBytes, readFetchResponseBodyBounded } from './bounded-fetch-response';
+import type { DnsErrorKind } from './egress-blocked-error';
+
+export type { DnsErrorKind } from './egress-blocked-error';
 
 /**
  * SSRF 出网护栏（平台级共享）。规则不是“列几个私网段”，而是只允许 ipaddr.js
@@ -39,6 +42,26 @@ export interface PublicIpResolution {
   family?: 4 | 6;
   addresses?: ResolvedAddress[];
   reason?: string;
+  /** 仅 DNS 解析失败/无记录时设置：区分确定的 NXDOMAIN/NODATA 与暂时性解析故障。 */
+  dnsErrorKind?: DnsErrorKind;
+}
+
+const DEFINITE_DNS_ERROR_CODES: ReadonlySet<string> = new Set(['ENOTFOUND', 'ENODATA']);
+
+function classifyDnsLookupError(error: unknown): DnsErrorKind {
+  if (error && typeof error === 'object') {
+    const err = error as { code?: unknown; cause?: { code?: unknown } };
+    const code =
+      typeof err.code === 'string' && err.code
+        ? err.code
+        : typeof err.cause?.code === 'string' && err.cause.code
+          ? err.cause.code
+          : undefined;
+    if (code && DEFINITE_DNS_ERROR_CODES.has(code.toUpperCase())) {
+      return 'definite_nonexistent';
+    }
+  }
+  return 'temporary';
 }
 
 const FAKE_IPV4_RANGE = ipaddr.parseCIDR('198.18.0.0/15');
@@ -178,6 +201,7 @@ async function queryDoh(
 
 async function dohLookup(host: string, options: ResolvePublicIpOptions): Promise<ResolvedAddress[]> {
   const endpoints = parseDohEndpoints(process.env.NET_GUARD_DOH_ENDPOINTS);
+  let definitiveNoAddress = false;
   for (const endpoint of endpoints) {
     options.signal?.throwIfAborted();
     try {
@@ -187,11 +211,16 @@ async function dohLookup(host: string, options: ResolvePublicIpOptions): Promise
       ]);
       const answers = [...v4, ...v6];
       if (answers.length) return answers;
+      definitiveNoAddress = true;
+      break;
     } catch {
-      // 这个端点不可用（被掐、超时、非 JSON）；换下一个。
+      // 这个端点不可用（被掐、超时、SERVFAIL、非 JSON）；换下一个。
     }
   }
-  throw new Error('dns_lookup_failed');
+  if (definitiveNoAddress) return [];
+  const err = new Error('dns_lookup_failed') as NodeJS.ErrnoException;
+  err.code = 'EAI_AGAIN';
+  throw err;
 }
 
 /**
@@ -215,22 +244,34 @@ export async function resolvePublicIp(
   let answers: ResolvedAddress[];
   try {
     answers = await resolveSystem(normalizedHost);
-  } catch {
-    return { safe: false, reason: 'dns_lookup_failed' };
+  } catch (error) {
+    return {
+      safe: false,
+      reason: 'dns_lookup_failed',
+      dnsErrorKind: classifyDnsLookupError(error),
+    };
   }
   options.signal?.throwIfAborted();
-  if (!answers.length) return { safe: false, reason: 'no_address' };
+  if (!answers.length) {
+    return { safe: false, reason: 'no_address', dnsErrorKind: 'definite_nonexistent' };
+  }
 
   if (answers.every((answer) => isMihomoFakeIp(answer.address))) {
     try {
       answers = await resolveDoh(normalizedHost);
-    } catch {
+    } catch (error) {
       options.signal?.throwIfAborted();
-      return { safe: false, reason: 'dns_lookup_failed' };
+      return {
+        safe: false,
+        reason: 'dns_lookup_failed',
+        dnsErrorKind: classifyDnsLookupError(error),
+      };
     }
   }
 
-  if (!answers.length) return { safe: false, reason: 'no_address' };
+  if (!answers.length) {
+    return { safe: false, reason: 'no_address', dnsErrorKind: 'definite_nonexistent' };
+  }
   const validated: ResolvedAddress[] = [];
   const seen = new Set<string>();
   for (const answer of answers) {

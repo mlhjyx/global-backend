@@ -1,7 +1,6 @@
 import { captureSellerPublicContactSection } from './seller-public-contact-channels';
 import { b2bDirectorySiteForUrl } from './robots-allowlist';
 import { formatB2bDirectoryMarkdown, parseB2bDirectoryDocument } from '../discovery/b2b-directory-parser';
-import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { sitemapEvidenceUrl } from './sitemap-navigation';
 import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON, type StaticPageBlockSignal } from './static-page-evidence';
@@ -45,7 +44,12 @@ import {
   requestPublicHttp,
 } from "./guarded-http";
 import { EgressBlockedError } from "./url-guard";
-import { rewriteSameSiteHttpRedirectToHttps } from "./same-site-redirect";
+import {
+  isAdmissibleSameSiteRedirect,
+  isCompanyWebsiteEvidenceUrl,
+  rewriteSameSiteHttpRedirectToHttps,
+  SAME_SITE_REDIRECT_MAX_HOPS,
+} from "./same-site-redirect";
 import { decodeHttpTextWithCharset } from "./bounded-fetch-response";
 import type { DiscoverySourceDispatch } from "./discovery-v3-source-http";
 
@@ -73,7 +77,7 @@ export const DEFAULT_HTTP_FIRST_FRESH_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 /** 单页 HTTP 抓取上限：15s / 3MB（与 http.get 产物上限一致）。 */
 export const HTTP_FIRST_TIMEOUT_MS = 15_000;
 const HTTP_FIRST_MAX_BYTES = 3_000_000;
-const HTTP_FIRST_MAX_REDIRECTS = 5;
+const HTTP_FIRST_MAX_REDIRECTS = SAME_SITE_REDIRECT_MAX_HOPS;
 
 export interface HttpFirstHtmlResponse {
   contentType: string | null;
@@ -780,8 +784,12 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
   let blockSignal: StaticPageBlockSignal | undefined;
   const admitNext = async (next: string) => {
     const target = new URL(next);
-    const publicWebsiteAlias = !parsed.port && isCompanyWebsitePageUrl(next, parsed.hostname) &&
-      (target.protocol === parsed.protocol || target.protocol === 'https:');
+    const publicWebsiteAlias =
+      target.protocol === 'https:'
+        ? isAdmissibleSameSiteRedirect(parsed, target)
+        : !parsed.port &&
+          target.protocol === parsed.protocol &&
+          isCompanyWebsiteEvidenceUrl(next, parsed.hostname);
     if (target.origin !== parsed.origin && !publicWebsiteAlias) throw new EgressBlockedError('redirect_scope');
     return (options.checkRedirectAllowed ?? admit)(next);
   };

@@ -29,7 +29,25 @@ import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
+import { isAdmissibleSameSiteRedirect } from '../../adapters/same-site-redirect';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl } from '../impressum/find-legal-pages';
+import {
+  collectVerifiedWebOrigins,
+  CompanyWebOriginResolver,
+  createWebOriginDependenciesFromToolContext,
+  ensureCompanyWebOrigin,
+  getCompanyWebOriginReadView,
+  reResolveCompanyWebOriginOnFailure,
+  type CompanyWebOriginsAttribute,
+  type EnsureCompanyWebOriginResult,
+  type PassiveReResolveTrigger,
+  type PrefetchedHomepageResult,
+  type WebOriginEntry,
+  type WebOriginResolutionStatus,
+  type WebOriginResolverDependencies,
+  type WebOriginToolContext,
+  type WorkspacePrismaPort,
+} from '../web-origin';
 import {
   extractStatutoryDirectorsFromHtml,
   type StatutoryDirector,
@@ -125,9 +143,12 @@ export interface StreamingCompanyExtraction {
   readonly failureReason: string | null;
   readonly statutoryDirectors?: readonly StatutoryDirector[];
   readonly passiveDns?: PassiveDnsSummary | null;
+  /** 可选规范网站入口解析结果（接入 CompanyWebOriginResolver 或复用 web_origins 读取 API 时回传）。 */
+  readonly webOrigin?: WebOriginEntry;
+  readonly webOrigins?: CompanyWebOriginsAttribute;
 }
 
-export interface ExtractCompanyWebsiteStreamingInput {
+interface ExtractCompanyWebsiteStreamingBaseInput {
   readonly broker: ExecutionBroker;
   readonly workspaceId: string;
   readonly companyId: string;
@@ -143,13 +164,49 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly urlContentCache?: HttpFirstCachePort;
   readonly singleflight?: CrawlSingleflight;
   readonly skipSingleflight?: boolean;
+  /** 可选已落库的 `attributes.web_origins`（供读取 API 直接复用规范入口或短路冷却期内非 LIVE 站点）。 */
+  readonly webOrigins?: CompanyWebOriginsAttribute | null;
+  /** 可选租户事务端口，用于在启用 `webOriginResolver` 时读写 `canonical_company.attributes.web_origins`。 */
+  readonly webOriginPrisma?: WorkspacePrismaPort;
+  /** 可选时钟（仅在只读复用 `webOrigins` 时辅助有效期判断）。 */
+  readonly webOriginNow?: () => number;
 }
+
+/**
+ * M8：启用 `webOriginResolver` 时必须提供 ToolBroker 治理依赖（通过 `webOriginToolContext`、
+ * `webOriginDependencies` 或带完整默认依赖的 `CompanyWebOriginResolver`），类型层拒绝无 Broker 依赖出网。
+ */
+type StreamingWebOriginBinding =
+  | {
+      readonly webOriginResolver?: false | undefined;
+      readonly webOriginToolContext?: undefined;
+      readonly webOriginDependencies?: undefined;
+    }
+  | {
+      readonly webOriginResolver: CompanyWebOriginResolver<WebOriginResolverDependencies>;
+      readonly webOriginToolContext?: WebOriginToolContext;
+      readonly webOriginDependencies?: Partial<WebOriginResolverDependencies>;
+    }
+  | {
+      readonly webOriginResolver: CompanyWebOriginResolver<undefined> | true;
+      readonly webOriginToolContext: WebOriginToolContext;
+      readonly webOriginDependencies?: Partial<WebOriginResolverDependencies>;
+    }
+  | {
+      readonly webOriginResolver: CompanyWebOriginResolver<undefined> | true;
+      readonly webOriginToolContext?: WebOriginToolContext;
+      readonly webOriginDependencies: WebOriginResolverDependencies;
+    };
+
+export type ExtractCompanyWebsiteStreamingInput = ExtractCompanyWebsiteStreamingBaseInput &
+  StreamingWebOriginBinding;
 
 interface PageFetchOutcome {
   readonly secondaryPage?: boolean;
   readonly html: string;
   readonly finalUrl: string;
   readonly fetchedAt?: string;
+  readonly httpStatus?: number;
   readonly method: 'raw_http' | 'crawl4ai' | 'skipped';
   readonly usedCrawl4aiFallback: boolean;
   readonly usedWwwRetry: boolean;
@@ -201,16 +258,17 @@ function normalizeHomepageUrl(domain: string, override?: string): string {
   return `https://${cleanDomain}/`;
 }
 
-function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: string): ToolContext {
+function toolCtx(
+  input: ExtractCompanyWebsiteStreamingInput,
+  correlationKey: string,
+): ToolContext {
   input.signal?.throwIfAborted();
-  const siteHostname = new URL(normalizeHomepageUrl(input.domain, input.homepageUrl)).hostname;
+  const initialHomepageUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
   return {
     signal: input.signal,
     publicHttpScope: input.publicHttpScope,
-    allowSalesRedirect: async next => {
-      const parsed = URL.parse(next);
-      return Boolean(parsed && parsed.protocol === 'https:' && isCompanyWebsitePageUrl(next, siteHostname));
-    },
+    // S4：跳转跟随口径（同可注册域、仅 https、默认端口、隔离共享平台跨租户）
+    allowSalesRedirect: async (next) => isAdmissibleSameSiteRedirect(initialHomepageUrl, next),
     workspaceId: input.workspaceId,
     taskContractId: 'discovery.classify_trade_role',
     correlationId: `${input.runId}:${input.companyId}:${correlationKey}`,
@@ -378,11 +436,12 @@ async function fetchSinglePageHtml(
     return {
       html: '',
       finalUrl: raw.finalUrl,
+      ...(typeof raw.output?.status === 'number' ? { httpStatus: raw.output.status } : {}),
       method: 'skipped',
       usedCrawl4aiFallback: false,
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
-      robotsBlocked: false,
+      robotsBlocked: raw.output?.blocked === 'robots_disallowed',
       failureReason: raw.output?.blocked ?? raw.failureReason ?? 'HTTP_ACCESS_DENIED',
       blockSignal,
     };
@@ -442,6 +501,7 @@ async function fetchSinglePageHtml(
       html: usableRaw,
       finalUrl: raw.finalUrl,
       fetchedAt: raw.fetchedAt,
+      ...(typeof raw.output?.status === 'number' ? { httpStatus: raw.output.status } : {}),
       method: usableRaw ? 'raw_http' : 'skipped',
       usedCrawl4aiFallback: false,
       usedWwwRetry: raw.usedWwwRetry,
@@ -588,7 +648,118 @@ function emptyPage(url: string, reason: string): PageFetchOutcome {
     pdfSkipped: false, robotsBlocked: false, failureReason: reason };
 }
 
-async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: string): Promise<PageFetchOutcome> {
+function mapWebOriginStatusToFailureReason(status: WebOriginResolutionStatus): string {
+  switch (status) {
+    case 'ROBOTS_DISALLOWED':
+      return 'ROBOTS_BLOCKED';
+    case 'HTTP_BLOCKED':
+      return 'HTTP_ACCESS_DENIED';
+    case 'CROSS_SITE_REDIRECT':
+      return 'CROSS_SITE_REDIRECT';
+    case 'TOO_MANY_REDIRECTS':
+      return 'TOO_MANY_REDIRECTS';
+    case 'INVALID_REDIRECT':
+      return 'INVALID_REDIRECT';
+    case 'TLS_INVALID':
+      return 'TLS_INVALID';
+    case 'DNS_FAILED':
+      return 'DNS_FAILED';
+    case 'UNREACHABLE':
+    case 'LIVE':
+      return 'HTTP_FETCH_FAILED';
+  }
+}
+
+function didWebOriginUseWwwFallback(entry: WebOriginEntry | undefined): boolean {
+  if (!entry || entry.redirectChain.length < 2) return false;
+  const first = entry.redirectChain[0];
+  const last = entry.redirectChain.at(-1);
+  if (!first || !last || first.status !== 0) return false;
+  const firstHost = URL.parse(first.url)?.hostname;
+  const lastHost = URL.parse(last.url)?.hostname;
+  return Boolean(firstHost && lastHost && lastHost === `www.${firstHost}`);
+}
+
+function buildPrefetchedHomepageOutcome(
+  prefetched: PrefetchedHomepageResult,
+  entry: WebOriginEntry,
+): PageFetchOutcome {
+  const usedWwwRetry = didWebOriginUseWwwFallback(entry);
+  if (isPdfDocumentUrl(prefetched.finalUrl) || isPdfBodyContent(prefetched.html)) {
+    return {
+      html: '',
+      finalUrl: prefetched.finalUrl,
+      fetchedAt: prefetched.fetchedAt,
+      httpStatus: prefetched.status,
+      method: 'skipped',
+      usedCrawl4aiFallback: false,
+      usedWwwRetry,
+      pdfSkipped: true,
+      robotsBlocked: false,
+      failureReason: isPdfDocumentUrl(prefetched.finalUrl) ? 'PDF_URL_SKIPPED' : 'PDF_BODY_SKIPPED',
+    };
+  }
+  const assessment = assessStaticPage(prefetched.html, prefetched.finalUrl);
+  if (assessment.decision === 'denied') {
+    const blockSignal: SourceDomainBlockSignal = assessment.blockSignal ?? 'error_page';
+    return {
+      html: '',
+      finalUrl: prefetched.finalUrl,
+      fetchedAt: prefetched.fetchedAt,
+      httpStatus: prefetched.status,
+      method: 'skipped',
+      usedCrawl4aiFallback: false,
+      usedWwwRetry,
+      pdfSkipped: false,
+      robotsBlocked: false,
+      failureReason: blockSignal === 'error_page' ? 'ERROR_PAGE' : 'WAF_BLOCKED',
+      blockSignal,
+    };
+  }
+  return {
+    html: prefetched.html,
+    finalUrl: prefetched.finalUrl,
+    fetchedAt: prefetched.fetchedAt,
+    httpStatus: prefetched.status,
+    method: prefetched.html ? 'raw_http' : 'skipped',
+    usedCrawl4aiFallback: false,
+    usedWwwRetry,
+    pdfSkipped: false,
+    robotsBlocked: false,
+    failureReason: prefetched.html ? null : 'HTTP_EMPTY',
+  };
+}
+
+function derivePassiveReResolveTrigger(page: PageFetchOutcome): PassiveReResolveTrigger | null {
+  if (page.httpStatus === 401 || page.blockSignal === 'http_401') {
+    return { kind: 'http_401', httpStatus: 401 };
+  }
+  if (page.httpStatus === 403 || page.blockSignal === 'http_403') {
+    return { kind: 'http_403', httpStatus: 403 };
+  }
+  if (page.httpStatus === 429 || page.blockSignal === 'http_429') {
+    return { kind: 'http_429', httpStatus: 429 };
+  }
+  if (page.blockSignal === 'waf' || page.blockSignal === 'captcha' || page.blockSignal === 'login_wall') {
+    return { kind: 'waf_blocked', detail: `waf_${page.blockSignal}` };
+  }
+  if (page.httpStatus === 404) {
+    return { kind: 'http_404', httpStatus: 404 };
+  }
+  if (page.httpStatus === 410) {
+    return { kind: 'http_410', httpStatus: 410 };
+  }
+  if (page.failureReason === 'HTTP_FETCH_FAILED') {
+    return { kind: 'connection_error' };
+  }
+  return null;
+}
+
+async function fetchHomepage(
+  input: ExtractCompanyWebsiteStreamingInput,
+  url: string,
+  prefetchedHome?: PageFetchOutcome,
+): Promise<PageFetchOutcome> {
   const bounded = async (ms: number, work: (scoped: ExtractCompanyWebsiteStreamingInput) => Promise<PageFetchOutcome>) => {
     try {
       return await withFetchDeadline(input.signal, ms, (signal) => work({ ...input, signal }));
@@ -599,7 +770,7 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
     }
   };
   const raw = (target: string, tag: string, ms: number) => bounded(ms, (scoped) => fetchSinglePageHtml(scoped, target, tag, false));
-  const home = await raw(url, 'home', 25_000);
+  const home = prefetchedHome ?? await raw(url, 'home', 25_000);
   if (!home.html || home.failureReason) return home;
   const evidence = assessStaticPage(home.html, home.finalUrl);
   if (evidence.decision !== RENDER_REASON && (evidence.visible.length >= 200 || evidence.substantive)) return home;
@@ -856,10 +1027,206 @@ async function extractCompanyWebsiteStreamingDirect(
   input: ExtractCompanyWebsiteStreamingInput,
 ): Promise<StreamingCompanyExtraction> {
   input.signal?.throwIfAborted();
-  const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input,
+  let scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input,
     publicHttpScope: new PublicHttpScope(input.workspaceId, 'discovery.classify_trade_role') };
-  const initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
+  let initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
   const passiveDnsFn = input.inspectPassiveDns ?? inspectPassiveDns;
+
+  let activeWebOrigins: CompanyWebOriginsAttribute | undefined = input.webOrigins ?? undefined;
+  let activeWebOrigin: WebOriginEntry | undefined = activeWebOrigins?.primary;
+  let prefetchedHomeOutcome: PageFetchOutcome | undefined;
+  let usedCachedWebOrigin = false;
+
+  const buildSkippedExtraction = (params: {
+    readonly homepageUrl: string;
+    readonly failureReason: string;
+    readonly robotsBlocked?: boolean;
+    readonly passiveDns?: PassiveDnsSummary | null;
+    readonly usedCrawl4aiFallback?: boolean;
+    readonly usedWwwRetry?: boolean;
+    readonly pdfSkipped?: boolean;
+  }): StreamingCompanyExtraction => ({
+    domain: input.domain,
+    homepageUrl: params.homepageUrl,
+    fetchMethod: 'skipped',
+    usedCrawl4aiFallback: params.usedCrawl4aiFallback ?? false,
+    usedWwwRetry: params.usedWwwRetry ?? false,
+    pdfSkipped: params.pdfSkipped ?? false,
+    robotsBlocked: params.robotsBlocked ?? false,
+    title: null,
+    metaDescription: null,
+    visibleText: '',
+    jsonLd: {
+      organizationNames: [],
+      descriptions: [],
+      emails: [],
+      phones: [],
+      socialLinks: [],
+      products: [],
+      jobPostings: [],
+    },
+    channels: {
+      roleEmails: [],
+      otherEmails: [],
+      phones: [],
+      socialLinks: [],
+      hasInquiryForm: false,
+      contactFormUrl: null,
+      contactPageUrl: null,
+      impressumUrl: null,
+      statutoryDisclosureUrl: null,
+      careersPageUrl: null,
+    },
+    pagesFetched: [],
+    failureReason: params.failureReason,
+    statutoryDirectors: [],
+    passiveDns: params.passiveDns ?? null,
+    ...(activeWebOrigin ? { webOrigin: activeWebOrigin } : {}),
+    ...(activeWebOrigins ? { webOrigins: activeWebOrigins } : {}),
+  });
+
+  const buildResolverDependencies = (): Partial<WebOriginResolverDependencies> => {
+    const baseCtx = toolCtx(scopedInput, 'web-origin');
+    const fromToolContext = input.webOriginToolContext
+      ? createWebOriginDependenciesFromToolContext(
+          {
+            ...baseCtx,
+            ...input.webOriginToolContext,
+            publicHttpScope: input.webOriginToolContext.publicHttpScope ?? scopedInput.publicHttpScope,
+            signal: input.webOriginToolContext.signal ?? input.signal,
+            authorizeExternalAction:
+              input.webOriginToolContext.authorizeExternalAction ?? input.authorizeExternalAction,
+          },
+          { wireId: 'web_origin.resolve' },
+        )
+      : undefined;
+    const overrides = input.webOriginDependencies;
+    return {
+      ...(fromToolContext ?? {}),
+      ...(overrides ?? {}),
+      scope: overrides?.scope ?? fromToolContext?.scope ?? scopedInput.publicHttpScope,
+      signal: overrides?.signal ?? fromToolContext?.signal ?? input.signal,
+      authorizeExternalAction:
+        overrides?.authorizeExternalAction ??
+        fromToolContext?.authorizeExternalAction ??
+        input.authorizeExternalAction,
+    };
+  };
+
+  // S6 + M8：统一收敛解析器调用，所有出网依赖均经 ToolContext / Broker 必填依赖注入
+  const runWebOriginOperation = async (
+    operation:
+      | { readonly kind: 'ensure'; readonly existing?: CompanyWebOriginsAttribute | null }
+      | {
+          readonly kind: 'reResolve';
+          readonly existing?: CompanyWebOriginsAttribute | null;
+          readonly trigger: PassiveReResolveTrigger;
+          readonly reResolvedDomains: Set<string>;
+        },
+  ): Promise<EnsureCompanyWebOriginResult> => {
+    const resolver = input.webOriginResolver;
+    const partialDeps = buildResolverDependencies();
+    const baseParams = {
+      domain: input.domain,
+      seedUrl: input.homepageUrl,
+      workspaceId: input.workspaceId,
+      companyId: input.companyId,
+      existingWebOrigins: operation.existing,
+      prisma: input.webOriginPrisma,
+      prefetchHomepageHtml: true,
+    };
+    if (resolver instanceof CompanyWebOriginResolver) {
+      if (operation.kind === 'ensure') {
+        return resolver.ensureCompanyOrigin({
+          ...baseParams,
+          dependencies: partialDeps as WebOriginResolverDependencies,
+        });
+      }
+      return resolver.reResolveOnFailure({
+        ...baseParams,
+        trigger: operation.trigger,
+        reResolvedDomains: operation.reResolvedDomains,
+        dependencies: partialDeps as WebOriginResolverDependencies,
+      });
+    }
+    const fullDeps = partialDeps as WebOriginResolverDependencies;
+    if (operation.kind === 'ensure') {
+      return ensureCompanyWebOrigin({ ...baseParams, dependencies: fullDeps });
+    }
+    return reResolveCompanyWebOriginOnFailure({
+      ...baseParams,
+      trigger: operation.trigger,
+      reResolvedDomains: operation.reResolvedDomains,
+      dependencies: fullDeps,
+    });
+  };
+
+  if (input.webOriginResolver) {
+    let resolved: EnsureCompanyWebOriginResult;
+    try {
+      resolved = await runWebOriginOperation({ kind: 'ensure', existing: input.webOrigins });
+    } catch (error) {
+      if (error instanceof ToolPolicyDenied) {
+        return buildSkippedExtraction({
+          homepageUrl: initialUrl,
+          failureReason: 'TOOL_POLICY_DENIED',
+        });
+      }
+      throw error;
+    }
+    if (resolved.kind === 'suppressed') {
+      return buildSkippedExtraction({
+        homepageUrl: initialUrl,
+        failureReason: 'TOOL_POLICY_DENIED',
+      });
+    }
+    activeWebOrigin = resolved.entry;
+    activeWebOrigins = resolved.webOrigins;
+    scopedInput = { ...scopedInput, webOrigins: activeWebOrigins };
+    if (resolved.entry.status !== 'LIVE' || !resolved.entry.entryUrl) {
+      return buildSkippedExtraction({
+        homepageUrl: resolved.entry.entryUrl ?? resolved.entry.seedUrl,
+        failureReason: mapWebOriginStatusToFailureReason(resolved.entry.status),
+        robotsBlocked: resolved.entry.status === 'ROBOTS_DISALLOWED',
+      });
+    }
+    initialUrl = resolved.entry.entryUrl;
+    scopedInput = { ...scopedInput, homepageUrl: initialUrl };
+    if (resolved.prefetchedHomepage) {
+      prefetchedHomeOutcome = buildPrefetchedHomepageOutcome(
+        resolved.prefetchedHomepage,
+        resolved.entry,
+      );
+    } else {
+      usedCachedWebOrigin = true;
+    }
+  } else if (input.webOrigins) {
+    const readView = getCompanyWebOriginReadView(input.webOrigins, {
+      nowMs: input.webOriginNow?.(),
+    });
+    if (readView) {
+      activeWebOrigin = readView.entry;
+      activeWebOrigins = readView.webOrigins;
+      scopedInput = { ...scopedInput, webOrigins: activeWebOrigins };
+      if (readView.fresh && !readView.usable) {
+        if (input.authorizeExternalAction && (await input.authorizeExternalAction()) !== true) {
+          return buildSkippedExtraction({
+            homepageUrl: initialUrl,
+            failureReason: 'TOOL_POLICY_DENIED',
+          });
+        }
+        return buildSkippedExtraction({
+          homepageUrl: readView.entry.seedUrl,
+          failureReason: mapWebOriginStatusToFailureReason(readView.entry.status),
+          robotsBlocked: readView.entry.status === 'ROBOTS_DISALLOWED',
+        });
+      }
+      if (readView.usable && readView.entryUrl) {
+        initialUrl = readView.entryUrl;
+        scopedInput = { ...scopedInput, homepageUrl: initialUrl };
+      }
+    }
+  }
 
   const startedAt = performance.now();
   const domainHealth = new SourceDomainHealthTracker();
@@ -874,8 +1241,8 @@ async function extractCompanyWebsiteStreamingDirect(
     });
   };
   try {
-  const [home, passiveDns] = await Promise.all([
-    fetchHomepage(scopedInput, initialUrl),
+  const [initialHome, passiveDns] = await Promise.all([
+    fetchHomepage(scopedInput, initialUrl, prefetchedHomeOutcome),
     isPdfDocumentUrl(initialUrl)
       ? Promise.resolve(null)
       : passiveDnsFn({
@@ -884,48 +1251,70 @@ async function extractCompanyWebsiteStreamingDirect(
           authorizeExternalAction: input.authorizeExternalAction,
         }).catch(() => null),
   ]);
+  let home = initialHome;
+  // 命中缓存入口后若遭遇 404/410/连接失败，按规格触发最多 1 次被动重解析；遭遇 401/403/429/WAF 则直接转 HTTP_BLOCKED 停手。
+  if (usedCachedWebOrigin && input.webOriginResolver && !home.html) {
+    const trigger = derivePassiveReResolveTrigger(home);
+    if (trigger) {
+      const reResolvedDomains = new Set<string>();
+      let reResolved: EnsureCompanyWebOriginResult;
+      try {
+        reResolved = await runWebOriginOperation({
+          kind: 'reResolve',
+          existing: activeWebOrigins,
+          trigger,
+          reResolvedDomains,
+        });
+      } catch (error) {
+        if (error instanceof ToolPolicyDenied) {
+          return buildSkippedExtraction({
+            homepageUrl: initialUrl,
+            failureReason: 'TOOL_POLICY_DENIED',
+            passiveDns,
+          });
+        }
+        throw error;
+      }
+      if (reResolved.kind === 'suppressed') {
+        return buildSkippedExtraction({
+          homepageUrl: initialUrl,
+          failureReason: 'TOOL_POLICY_DENIED',
+          passiveDns,
+        });
+      }
+      activeWebOrigin = reResolved.entry;
+      activeWebOrigins = reResolved.webOrigins;
+      scopedInput = { ...scopedInput, webOrigins: activeWebOrigins };
+      if (reResolved.entry.status === 'LIVE' && reResolved.entry.entryUrl && reResolved.prefetchedHomepage) {
+        initialUrl = reResolved.entry.entryUrl;
+        scopedInput = { ...scopedInput, homepageUrl: initialUrl };
+        home = await fetchHomepage(
+          scopedInput,
+          initialUrl,
+          buildPrefetchedHomepageOutcome(reResolved.prefetchedHomepage, reResolved.entry),
+        );
+      }
+    }
+  }
   recordPageOutcome(home.finalUrl || initialUrl, home);
   if (!home.html) {
-    return {
-      domain: input.domain,
+    return buildSkippedExtraction({
       homepageUrl: home.finalUrl,
-      fetchMethod: 'skipped',
+      failureReason: home.failureReason ?? 'HTTP_FETCH_FAILED',
       usedCrawl4aiFallback: home.usedCrawl4aiFallback,
       usedWwwRetry: home.usedWwwRetry,
       pdfSkipped: home.pdfSkipped,
       robotsBlocked: home.robotsBlocked,
-      title: null,
-      metaDescription: null,
-      visibleText: '',
-      jsonLd: {
-        organizationNames: [],
-        descriptions: [],
-        emails: [],
-        phones: [],
-        socialLinks: [],
-        products: [],
-        jobPostings: [],
-      },
-      channels: {
-        roleEmails: [],
-        otherEmails: [],
-        phones: [],
-        socialLinks: [],
-        hasInquiryForm: false,
-        contactFormUrl: null,
-        contactPageUrl: null,
-        impressumUrl: null,
-        statutoryDisclosureUrl: null,
-        careersPageUrl: null,
-      },
-      pagesFetched: [],
-      failureReason: home.failureReason,
-      statutoryDirectors: [],
       passiveDns,
-    };
+    });
   }
 
-  let statutoryDirectors = isCompanyWebsitePageUrl(home.finalUrl, input.domain)
+  // S4：证据归属只认同一主机、它的 www. 以及已核实（LIVE）的 web_origins 主机
+  const verifiedOrigins = collectVerifiedWebOrigins(activeWebOrigins);
+  const isEvidencePage = (url: string): boolean =>
+    isCompanyWebsitePageUrl(url, input.domain, verifiedOrigins.length ? verifiedOrigins : undefined);
+
+  let statutoryDirectors = isEvidencePage(home.finalUrl)
     ? extractStatutoryDirectorsFromHtml(home.html, home.finalUrl)
     : [];
   await warmUrlContentCachePage(
@@ -939,7 +1328,7 @@ async function extractCompanyWebsiteStreamingDirect(
   const useEvidence = evidenceBlocksEnabled();
   const pageEvidence = { blocks: [] as PageEvidenceBlock[], omitted: { product: 0, distribution: 0, legal: 0, contact: 0 }, body: '' };
   const collectEvidence = (page: PageFetchOutcome, homepage = false) => {
-    if (!useEvidence || !isCompanyWebsitePageUrl(page.finalUrl, input.domain)) return;
+    if (!useEvidence || !isEvidencePage(page.finalUrl)) return;
     const next = evidenceFromAdmittedHtml(page.html, page.finalUrl, page.fetchedAt ?? new Date().toISOString());
     pageEvidence.blocks.push(...next.blocks);
     for (const kind of Object.keys(pageEvidence.omitted) as (keyof PageEvidence['omitted'])[]) {
@@ -949,9 +1338,9 @@ async function extractCompanyWebsiteStreamingDirect(
   };
   collectEvidence(home, true);
 
-  const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
+  const identityPages = isEvidencePage(home.finalUrl) ? [websiteLegalText(home.html)] : [];
   const impressumCandidates: Array<{ url: string; html: string }> = [];
-  if (isCompanyWebsitePageUrl(home.finalUrl, input.domain)) {
+  if (isEvidencePage(home.finalUrl)) {
     impressumCandidates.push({ url: home.finalUrl, html: home.html });
   }
   const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
@@ -1015,7 +1404,7 @@ async function extractCompanyWebsiteStreamingDirect(
     usedCrawl4aiFallback = usedCrawl4aiFallback || Boolean(contact?.usedCrawl4aiFallback);
     usedWwwRetry = usedWwwRetry || Boolean(contact?.usedWwwRetry);
     pdfSkipped = pdfSkipped || Boolean(contact?.pdfSkipped);
-    if (contact?.html && isCompanyWebsitePageUrl(contact.finalUrl, input.domain) &&
+    if (contact?.html && isEvidencePage(contact.finalUrl) &&
       (!contactIsDisclosure || isStatutoryDisclosurePageUrl(contact.finalUrl))) {
       pagesFetched.push(contact.finalUrl);
       await warmUrlContentCachePage(
@@ -1069,11 +1458,11 @@ async function extractCompanyWebsiteStreamingDirect(
     [home.finalUrl, initialUrl, homeChannels.contactPageUrl].map(norm).filter(Boolean),
   );
   if (statutoryUrl && !alreadyFetched.has(norm(statutoryUrl)) &&
-    isCompanyWebsitePageUrl(statutoryUrl, input.domain)) {
+    isEvidencePage(statutoryUrl)) {
     const statutory = await optionalPage(statutoryUrl, 'statutory', false);
     usedWwwRetry = usedWwwRetry || Boolean(statutory?.usedWwwRetry);
     pdfSkipped = pdfSkipped || Boolean(statutory?.pdfSkipped);
-    if (statutory?.html && isCompanyWebsitePageUrl(statutory.finalUrl, input.domain) &&
+    if (statutory?.html && isEvidencePage(statutory.finalUrl) &&
       isStatutoryDisclosurePageUrl(statutory.finalUrl)) {
       pagesFetched.push(statutory.finalUrl);
       const legalText = websiteLegalText(statutory.html);
@@ -1105,10 +1494,10 @@ async function extractCompanyWebsiteStreamingDirect(
   }
 
   let identity = readWebsiteIdentity(identityPages.join('\n'));
-  if (!identity.registrationNumbers.length && isCompanyWebsitePageUrl(home.finalUrl, input.domain)) {
+  if (!identity.registrationNumbers.length && isEvidencePage(home.finalUrl)) {
     const links = [...home.html.matchAll(/<a\b[^>]*?\shref=["']([^"']+)["']/giu)].slice(0, 1000);
     const sameSiteTerms = links.map((m) => URL.parse(m[1]!, home.finalUrl)).find((u) =>
-      u && isCompanyWebsitePageUrl(u.href, input.domain) && /\/(?:terms(?:-and-conditions|-of-service)?|legal)(?:\.html?)?\/?$/iu.test(u.pathname));
+      u && isEvidencePage(u.href) && /\/(?:terms(?:-and-conditions|-of-service)?|legal)(?:\.html?)?\/?$/iu.test(u.pathname));
     // Only an explicit homepage link from a UK site to the identically named .com brand qualifies.
     const brandHost = input.domain.replace(/^www\./iu, '').replace(/\.co\.uk$/iu, '.com');
     const brand = brandHost !== input.domain && links.map((m) => URL.parse(m[1]!, home.finalUrl)).find((u) =>
@@ -1186,6 +1575,8 @@ async function extractCompanyWebsiteStreamingDirect(
     failureReason: null,
     statutoryDirectors,
     passiveDns,
+    ...(activeWebOrigin ? { webOrigin: activeWebOrigin } : {}),
+    ...(activeWebOrigins ? { webOrigins: activeWebOrigins } : {}),
   };
   } finally {
     logSourceDomainHealth('public_web', domainHealth.summarize(), 'l1_streaming');

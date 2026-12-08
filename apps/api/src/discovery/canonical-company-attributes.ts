@@ -33,6 +33,10 @@ import { isRegisteredAddressText } from "./website-profile/impressum";
 import { readCompanyWebsiteOverview } from "./website-profile/company-overview";
 
 import { sanitizeStreamingExtractionNamespace } from './streaming/stored-extraction';
+import {
+  mergeCompanyWebOrigins,
+  sanitizeWebOriginsNamespace,
+} from './web-origin/web-origin-contract';
 
 const RETAINED_TOP_LEVEL_KEYS = new Set([
   "_field_source_tiers",
@@ -112,6 +116,7 @@ const RETAINED_TOP_LEVEL_KEYS = new Set([
   "unverified_social_links",
   "vat_id",
   "vies",
+  "web_origins",
   "website_profile",
   "website_url",
   "wikidata",
@@ -966,7 +971,9 @@ export function sanitizeCanonicalCompanyAttributes(
           ? readCompanyWebsiteOverview(item)
           : key === 'google_places'
             ? sanitizeGooglePlacesNamespace(item)
-            : sanitizeValue(key, item, state, 0, [key]);
+            : key === 'web_origins'
+              ? sanitizeWebOriginsNamespace(item)
+              : sanitizeValue(key, item, state, 0, [key]);
       return sanitized === undefined ? [] : [[key, sanitized]];
     }),
   );
@@ -1333,6 +1340,14 @@ export function mergeCanonicalCompanyAttributes(
     ...safePrior,
     ...safeNext,
   };
+  if (safePrior.web_origins !== undefined || safeNext.web_origins !== undefined) {
+    const mergedWebOrigins = mergeCompanyWebOrigins(
+      safePrior.web_origins,
+      safeNext.web_origins,
+    );
+    if (mergedWebOrigins) merged.web_origins = mergedWebOrigins;
+    else delete merged.web_origins;
+  }
 
   // Source-authority merge for scalar official/scale/industry attributes (Must-fix 2 + M2).
   for (const field of AUTHORITY_MERGED_SCALAR_FIELDS) {
