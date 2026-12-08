@@ -749,14 +749,36 @@ export class PublicWebDiscoveryProvider
         throw error;
       }
     };
-    const render = async (url: string) => {
+    const renderedFinalUrls = new Set<string>();
+    const canonicalRenderKey = (raw: string): string => {
+      const parsed = URL.parse(raw);
+      if (!parsed) return raw;
+      parsed.hash = '';
+      return parsed.href;
+    };
+    const render = async (url: string, preResolved = false) => {
       if (domainHealth.isDomainBlocked(company.domain!)) {
         return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
       }
       try {
         const res = await withContactRenderBudget(ctx.signal, signal =>
           this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
-            'crawl4ai.render', { url }, { ...toolCtx, signal }));
+            'crawl4ai.render',
+            { url },
+            {
+              ...toolCtx,
+              signal,
+              renderedFinalUrls,
+              ...(preResolved ? { preResolvedRenderUrl: url } : {}),
+            },
+          ));
+        if (
+          res.data.url &&
+          isCrawl4aiRenderEmptyHtml(res.data.html) &&
+          renderedFinalUrls.has(canonicalRenderKey(res.data.url))
+        ) {
+          return res;
+        }
         const outcome = classifyRenderedHtmlHealthOutcome({
           html: res.data.html,
           robotsBlocked: res.data.robotsBlocked,
@@ -785,7 +807,9 @@ export class PublicWebDiscoveryProvider
       const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
       try {
         const result = await crawl(url, true);
-        if (result.data.text) channelPages.push({ url, kind, text: result.data.text });
+        if (result.data.text && (!result.data.url || isCompanyWebsitePageUrl(result.data.url, company.domain!))) {
+          channelPages.push({ url, kind, text: result.data.text });
+        }
       } catch (error) {
         if (isExecutionControlError(error)) throw error;
       }
@@ -837,7 +861,13 @@ export class PublicWebDiscoveryProvider
     try {
       const homeUrl = cached?.companyPages.find(url => isCompanyWebsitePageUrl(url, company.domain!) && new URL(url).pathname === '/') ?? base;
       const cachedHome = channelPages.find(page => page.url === homeUrl);
-      let homeText = ctx.signal ? cachedHome?.text ?? '' : (await crawl(homeUrl)).data.text;
+      let homeText = cachedHome?.text ?? '';
+      if (!ctx.signal) {
+        const homeCrawl = await crawl(homeUrl);
+        if (!homeCrawl.data.url || isCompanyWebsitePageUrl(homeCrawl.data.url, company.domain!)) {
+          homeText = homeCrawl.data.text;
+        }
+      }
       let homePage = domainHealth.isDomainBlocked(company.domain!) ? null : await readOfficial(homeUrl);
       if (ctx.signal && !homePage && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
         const alt = new URL(homeUrl);
@@ -868,7 +898,7 @@ export class PublicWebDiscoveryProvider
         .map(url => ({ url, kind: 'contact' as const }));
       const candidates = [...new Map([...contactLinks, ...legal.filter(page => observedLinks.has(page.url)), ...supplemental, ...legal]
         .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
-      const needsRender: Array<Pick<(typeof candidates)[number], 'url' | 'kind'>> = [];
+      const needsRender: Array<Pick<(typeof candidates)[number], 'url' | 'kind'> & { preResolved?: boolean; originalUrl: string }> = [];
       for (const candidate of candidates) {
         if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
         const official = await readOfficial(candidate.url);
@@ -878,57 +908,101 @@ export class PublicWebDiscoveryProvider
           channelPages.push({ ...official, kind: candidate.kind });
           if (official.text.trim().length >= 300 && (candidate.kind !== 'contact' || hasContactForm(official.html))) continue;
         }
-        if (!missing.has(candidate.url)) needsRender.push(candidate);
+        if (!missing.has(candidate.url)) {
+          const candidateParsed = URL.parse(candidate.url);
+          const officialParsed = official ? URL.parse(official.url) : null;
+          const canReuseOfficial = Boolean(
+            official &&
+            candidateParsed &&
+            officialParsed &&
+            !candidateParsed.search &&
+            (officialParsed.pathname !== '/' || candidateParsed.pathname === '/'),
+          );
+          needsRender.push({
+            url: canReuseOfficial ? official!.url : candidate.url,
+            originalUrl: candidate.url,
+            kind: candidate.kind,
+            preResolved: canReuseOfficial,
+          });
+        }
       }
       if (ctx.signal && !homeText.trim() && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
-        needsRender.push({ url: homeUrl, kind: 'about' });
+        needsRender.push({
+          url: homePage?.url ?? homeUrl,
+          originalUrl: homeUrl,
+          kind: 'about',
+          preResolved: Boolean(homePage),
+        });
       }
       // Published links and verified cached paths take precedence over guessed paths.
-      const known = new Set([...observedLinks, ...(cached?.companyPages ?? []), homeUrl]);
+      const known = new Set([...observedLinks, ...(cached?.companyPages ?? []), homeUrl, ...(homePage ? [homePage.url] : [])]);
       const hasPublishedContact = channelPages.some(page => page.kind === 'contact' && page.html && hasContactForm(page.html));
       // Capture the other contact pages before waiting for an optional JS render.
       for (const candidate of needsRender) {
         if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
-        if (ctx.signal && hasPublishedContact && !known.has(candidate.url)) continue;
+        if (ctx.signal && hasPublishedContact && !known.has(candidate.url) && !known.has(candidate.originalUrl)) continue;
         try {
-          const rendered = await render(candidate.url);
+          const rendered = await render(candidate.url, Boolean(candidate.preResolved));
           if (domainHealth.isDomainBlocked(company.domain!)) break;
           if (rendered.data.robotsBlocked) continue;
           if (isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
+            if (rendered.data.url && renderedFinalUrls.has(canonicalRenderKey(rendered.data.url))) {
+              continue;
+            }
             throw new Error('render unavailable');
           }
+          const actualUrl = rendered.data.url || candidate.url;
+          if (!isCompanyWebsitePageUrl(actualUrl, company.domain!)) continue;
+          renderedFinalUrls.add(canonicalRenderKey(actualUrl));
           const renderedHtml = rendered.data.html;
           let html = renderedHtml.slice(0, 3_000_000);
           let text = stripHtml(renderedHtml).slice(0, 40_000);
-          let usedUrl = candidate.url;
+          let usedUrl = actualUrl;
           // 渲染文本过小（JS/同意墙页面）→ 再试 markdown 端点取更长文本；HTML 面仍用渲染结果。
           if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
             try {
-              const md = await crawl(candidate.url);
-              const mdText = md.data.text.slice(0, 40_000);
-              if (mdText.length > text.length) text = mdText;
+              const md = await crawl(usedUrl);
+              if (!md.data.url || isCompanyWebsitePageUrl(md.data.url, company.domain!)) {
+                const mdText = md.data.text.slice(0, 40_000);
+                if (mdText.length > text.length) text = mdText;
+              }
             } catch (mdError) {
               if (isExecutionControlError(mdError)) throw mdError;
             }
           }
           // 仍过小 → 试尾斜杠变体（站点对 /impressum 回空壳、/impressum/ 才是真页面的既有案例）。
+          // 同一次运行内同一最终网址只渲染一次：预解析前跳过已试原址，预解析后由 renderedFinalUrls 去重。
           if (text.trim().length < 300 && !domainHealth.isDomainBlocked(company.domain!)) {
-            const toggled = candidate.url.endsWith('/')
-              ? candidate.url.replace(/\/+$/u, '')
-              : `${candidate.url}/`;
-            try {
-              const alt = await render(toggled);
-              if (domainHealth.isDomainBlocked(company.domain!)) break;
-              if (!alt.data.robotsBlocked && !isCrawl4aiRenderEmptyHtml(alt.data.html)) {
-                const altText = stripHtml(alt.data.html).slice(0, 40_000);
-                if (altText.length > text.length) {
-                  text = altText;
-                  html = alt.data.html.slice(0, 3_000_000);
-                  usedUrl = toggled;
+            const toggled = usedUrl.endsWith('/')
+              ? usedUrl.replace(/\/+$/u, '')
+              : `${usedUrl}/`;
+            const toggledKey = canonicalRenderKey(toggled);
+            if (
+              toggled !== usedUrl &&
+              toggledKey !== canonicalRenderKey(candidate.url) &&
+              toggledKey !== canonicalRenderKey(candidate.originalUrl) &&
+              !renderedFinalUrls.has(toggledKey)
+            ) {
+              try {
+                const alt = await render(toggled);
+                if (domainHealth.isDomainBlocked(company.domain!)) break;
+                const altUrl = alt.data.url || toggled;
+                if (
+                  !alt.data.robotsBlocked &&
+                  !isCrawl4aiRenderEmptyHtml(alt.data.html) &&
+                  isCompanyWebsitePageUrl(altUrl, company.domain!)
+                ) {
+                  renderedFinalUrls.add(canonicalRenderKey(altUrl));
+                  const altText = stripHtml(alt.data.html).slice(0, 40_000);
+                  if (altText.length > text.length) {
+                    text = altText;
+                    html = alt.data.html.slice(0, 3_000_000);
+                    usedUrl = altUrl;
+                  }
                 }
+              } catch (altError) {
+                if (isExecutionControlError(altError)) throw altError;
               }
-            } catch (altError) {
-              if (isExecutionControlError(altError)) throw altError;
             }
           }
           pages.push({ url: usedUrl, text, html });
@@ -939,10 +1013,9 @@ export class PublicWebDiscoveryProvider
           try {
             const p = await crawl(candidate.url);
             if (domainHealth.isDomainBlocked(company.domain!)) break;
-            const fallbackUrl =
-              p.data.url && isCompanyWebsitePageUrl(p.data.url, company.domain!)
-                ? p.data.url
-                : candidate.url;
+            const actualFallbackUrl = p.data.url || candidate.url;
+            if (!isCompanyWebsitePageUrl(actualFallbackUrl, company.domain!)) continue;
+            const fallbackUrl = actualFallbackUrl;
             const text = p.data.text.slice(0, 40_000);
             let fallbackOfficial =
               officialByUrl.get(fallbackUrl) ?? officialByUrl.get(candidate.url) ?? null;

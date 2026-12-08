@@ -16,7 +16,14 @@ import { SOURCE_RESULT_PROJECTION_SCHEMAS } from "../durable-results/source-resu
 import { assertToolExternalActionAuthorized, Tool, ToolContext } from "./tool-contract";
 import { ToolRegistry } from "./tool-registry";
 import { registerViesTools } from "./vies-tools";
-import { crawlHtml, CrawlHtmlResult, type CrawlHtmlRenderOptions } from "../adapters/web-crawler";
+import {
+  crawlHtml,
+  Crawl4aiDuplicateFinalUrlError,
+  Crawl4aiPdfBlockedError,
+  Crawl4aiRobotsDisallowedError,
+  CrawlHtmlResult,
+  type CrawlHtmlRenderOptions,
+} from "../adapters/web-crawler";
 import { isAllowedByRobots } from "../adapters/robots";
 import { resolvePublicHttpUrl } from "../adapters/url-guard";
 import {
@@ -168,6 +175,16 @@ function isPdfRenderContentType(headers: Record<string, string> | null | undefin
   return Boolean(headers && typeof headers === "object" && Object.entries(headers).some(([k, v]) => k.toLowerCase() === "content-type" && typeof v === "string" && /^\s*application\/(?:x-)?pdf(?:\s*;|$)/iu.test(v)));
 }
 
+function sameCanonicalRenderUrl(left: string | undefined, right: string): boolean {
+  if (!left) return false;
+  const a = URL.parse(left);
+  const b = URL.parse(right);
+  if (!a || !b) return false;
+  a.hash = "";
+  b.hash = "";
+  return a.href === b.href;
+}
+
 export type Crawl4aiRenderInput = { url: string } & CrawlHtmlRenderOptions;
 
 /** crawl4ai.render —— 渲染后原始 HTML（数字足迹/结构化收割/web_watch 用；robots 在内强制）。 */
@@ -206,17 +223,34 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
       return { data: { url: input.url, html: "", headers: {}, robotsBlocked: true }, costCents: 0 };
     }
     let r: CrawlHtmlResult;
+    const isPlatformEgress = Boolean(ctx.platformEgress || ctx.workspaceId === "platform");
+    const resolveOpts = {
+      skipRedirectResolution: isPlatformEgress || sameCanonicalRenderUrl(ctx.preResolvedRenderUrl, input.url),
+      seedRobotsChecked: true,
+      renderedFinalUrls: ctx.renderedFinalUrls,
+      scope: ctx.publicHttpScope,
+      reserveRobotsDelay: ctx.reserveRobotsDelay,
+    };
     const hasRenderOpts = input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
     try {
       r = hasRenderOpts
-        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds }, ctx.signal)
-        : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, undefined, ctx.signal);
+        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds }, ctx.signal, resolveOpts)
+        : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, undefined, ctx.signal, resolveOpts);
     } catch (error) {
       ctx.signal?.throwIfAborted();
+      if (error instanceof Crawl4aiRobotsDisallowedError) {
+        return { data: { url: error.finalUrl, html: "", headers: {}, robotsBlocked: true }, costCents: 0 };
+      }
+      if (error instanceof Crawl4aiPdfBlockedError) {
+        return { data: { url: error.finalUrl, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: error.headers }, costCents: 0, degraded: true };
+      }
+      if (error instanceof Crawl4aiDuplicateFinalUrlError) {
+        return { data: { url: error.finalUrl, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
+      }
       if (isWorkspaceRenderTimeout(error, ctx)) return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
       throw error;
     }
-    if (isPdfRenderContentType(r.headers)) {
+    if (isPdfRenderUrl(r.url) || isPdfRenderContentType(r.headers)) {
       return { data: { url: r.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: r.headers }, costCents: 0, degraded: true };
     }
     if (!ctx.platformEgress && ctx.workspaceId !== "platform" && !/^\s*<(?:!doctype\s+html\b|[a-z][a-z0-9:-]*\b)/i.test(r.html)) {
@@ -225,7 +259,7 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
     return {
       data: r,
       costCents: ctx.platformEgress || ctx.workspaceId === "platform" ? 1 : 0,
-      provenance: { sourceUrl: input.url, fetchedAt: new Date().toISOString(), contentHash: hash(r.html), parserVersion: "crawl4ai/1" },
+      provenance: { sourceUrl: r.url, fetchedAt: new Date().toISOString(), contentHash: hash(r.html), parserVersion: "crawl4ai/1" },
     };
   },
 };

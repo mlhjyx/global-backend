@@ -87,6 +87,17 @@ export interface ToolContext {
   reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
   publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;
+  /**
+   * Process-local hint: exact URL already resolved to a 2xx response via raw HTTP
+   * in this call chain (e.g. `http.get`). Never accepted as Tool input.
+   */
+  readonly preResolvedRenderUrl?: string;
+  /**
+   * Process-local set of canonical final URLs already rendered in this run;
+   * pre-resolve deduplicates trailing-slash/alias variants before invoking Crawl4AI.
+   * Never accepted as Tool input.
+   */
+  readonly renderedFinalUrls?: Set<string>;
   /** Broker admission for the next document or sitemap, including source policy and pacing. */
   admitPageNavigation?: (url: string) => Promise<void>;
   /** Activity-local instrumentation for strict L1 website discovery. */

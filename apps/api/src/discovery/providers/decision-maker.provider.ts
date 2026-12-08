@@ -448,17 +448,21 @@ export class DecisionMakerProvider {
       if (hasPeopleText(cached)) return { text: cached };
     }
     const attemptedHttpFirst = Boolean((page.guessed || ctx.signal) && ctx.artifactSubject);
+    let probeFinalUrl: string | undefined;
     if (attemptedHttpFirst) {
       const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx, !page.guessed);
       if (probe.kind === 'skip_not_found') return null;
       if (probe.kind === 'text') return { text: probe.text, ...(probe.html ? { html: probe.html } : {}) };
+      probeFinalUrl = probe.finalUrl;
     }
     const expectedHost = new URL(page.url).hostname;
+    const renderTargetUrl = probeFinalUrl ?? page.url;
     if (attemptedHttpFirst) {
       try {
         const rendered = await withContactRenderBudget(ctx.signal, signal =>
           this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
-            'crawl4ai.render', { url: page.url }, { ...toolCtx, signal },
+            'crawl4ai.render', { url: renderTargetUrl },
+            { ...toolCtx, signal, ...(probeFinalUrl ? { preResolvedRenderUrl: probeFinalUrl } : {}) },
           ));
         if (rendered.data.robotsBlocked) return null;
         if (!isCrawl4aiRenderEmptyHtml(rendered.data.html) &&
