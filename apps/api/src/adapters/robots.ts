@@ -32,6 +32,10 @@ import {
   recordRobotsExceptionSkip,
   robotsExceptionDomainDelayMs,
 } from './robots-allowlist';
+import {
+  isAdmissibleSameSiteRedirect,
+  SAME_SITE_REDIRECT_MAX_HOPS,
+} from './same-site-redirect';
 
 interface RobotsRule {
   sitemaps?: string[];
@@ -87,7 +91,7 @@ async function loadRobots(
     const res = await request(`${origin}/robots.txt`, {
       timeoutMs: 10_000,
       maxBytes: PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
-      maxRedirects: PLATFORM_ROBOTS_REDIRECT_MAX,
+      maxRedirects: SAME_SITE_REDIRECT_MAX_HOPS,
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
     known = res.ok || res.status === 404 || res.status === 410;
@@ -218,21 +222,30 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
         catch (error) { physicalWireFailed = true; throw error; }
       }
     : undefined;
-  let directoryRobotsHttps = u.protocol === 'https:';
-  const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
-    (dependencies.request ?? requestPublicHttp)(raw, options, {
+  const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) => {
+    let robotsHttps = u.protocol === 'https:';
+    return (dependencies.request ?? requestPublicHttp)(raw, options, {
       beforeRedirect: async next => {
-        const target = new URL(next);
+        const target = URL.parse(next);
+        if (!target) throw new EgressBlockedError('robots_cross_origin');
         if (!dependencies.onDirectoryDecision) {
-          if (target.origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+          const sameOriginWithoutDowngrade =
+            target.origin === u.origin &&
+            !target.username &&
+            !target.password &&
+            (!robotsHttps || target.protocol === 'https:');
+          if (!sameOriginWithoutDowngrade && !isAdmissibleSameSiteRedirect(u, target)) {
+            throw new EgressBlockedError('robots_cross_origin');
+          }
+          robotsHttps ||= target.protocol === 'https:';
           return;
         }
-        if ((directoryRobotsHttps && target.protocol !== 'https:') ||
+        if ((robotsHttps && target.protocol !== 'https:') ||
             (target.origin !== u.origin && (u.port || !dependencies.admitDirectoryRedirect ||
               !isCompanyWebsitePageUrl(next, u.hostname) || !await dependencies.admitDirectoryRedirect(next)))) {
           throw new EgressBlockedError('robots_cross_origin');
         }
-        directoryRobotsHttps ||= target.protocol === 'https:';
+        robotsHttps ||= target.protocol === 'https:';
       },
       scope: dependencies.scope,
       signal: dependencies.signal,
@@ -241,6 +254,7 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
       dispatchPhysicalWire,
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
+  };
   const requestFailed = () => physicalWireFailed || dependencies.signal?.aborted === true;
   const path = u.pathname + u.search;
   let fetchedAt: number;
