@@ -39,7 +39,7 @@ import {
   type ToolContext,
 } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
-import { normalizeDomain } from '../identity';
+import { canonicalDomain } from '../canonical-domain';
 import { WebsiteDeadline } from '../streaming/fetch-deadline';
 import { extractTitle, extractVisibleBodyText } from '../streaming/raw-html-parser';
 import {
@@ -466,10 +466,11 @@ function buildRobotsSummary(
   const crawlDelayMs =
     Number.isFinite(rawDelay) && rawDelay >= 0 ? Math.min(Math.trunc(rawDelay), 3_600_000) : 0;
   const disallow = cached?.disallow ?? [];
+  const allow = cached?.allow ?? [];
   const subpagesAllowed =
     homepageAllowed &&
     !homepageOnly &&
-    !disallow.some((pattern) => pattern === '/' || pattern === '/*');
+    (!disallow.some((pattern) => pattern === '/' || pattern === '/*') || allow.length > 0);
   const rawSitemaps =
     decision?.sitemaps ??
     (origin ? cachedSitemaps(origin) : undefined) ??
@@ -588,13 +589,13 @@ function mapRobotsDenialToResolution(
   };
 }
 
-function resolveSeedUrl(domain: string, explicitSeedUrl?: string | null): {
+export function resolveWebOriginSeedInfo(domain: string, explicitSeedUrl?: string | null): {
   readonly cleanDomain: string | null;
   readonly siteDomain: string | null;
   readonly seedUrl: string | null;
   readonly isStandardApexSeed: boolean;
 } {
-  const cleanDomain = normalizeDomain(domain);
+  const cleanDomain = canonicalDomain(domain);
   if (!cleanDomain) {
     return { cleanDomain: null, siteDomain: null, seedUrl: null, isStandardApexSeed: false };
   }
@@ -616,6 +617,27 @@ function resolveSeedUrl(domain: string, explicitSeedUrl?: string | null): {
     cleanDomain === siteDomain && sanitizedDefault === `https://${siteDomain}/`;
   return { cleanDomain, siteDomain, seedUrl: sanitizedDefault, isStandardApexSeed };
 }
+
+function resolveInitialProbeCandidateUrl(
+  originalSeedUrl: string,
+  siteDomain: string,
+  explicitSeedUrl?: string | null,
+): string {
+  if (!explicitSeedUrl || !explicitSeedUrl.trim()) return originalSeedUrl;
+  const parsed = URL.parse(explicitSeedUrl.trim());
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+    return originalSeedUrl;
+  }
+  if (parsed.username || parsed.password) return originalSeedUrl;
+  if (parsed.port && parsed.port !== '443' && parsed.port !== '80') return originalSeedUrl;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/u, '');
+  if (!host || isLocalOrNonPublicHostName(host) || registrableSiteDomain(host) !== siteDomain) {
+    return originalSeedUrl;
+  }
+  return `https://${host}${parsed.pathname || '/'}${parsed.search}`;
+}
+
+const resolveSeedUrl = resolveWebOriginSeedInfo;
 
 function computeNextConsecutiveFailures(
   status: WebOriginResolutionStatus,
@@ -678,7 +700,7 @@ function finalizeEntry(params: {
  * 将客观探测结果按指定历史（本空间历史或共享缓存自身历史）重新计算 `consecutiveFailures` 与 `expiresAt`（M7），
  * 防止任一空间的失败历史改写共享缓存或其他空间的退避 TTL。
  */
-function applyFailureHistory(
+export function applyWebOriginFailureHistory(
   entry: WebOriginEntry,
   previousEntry: WebOriginEntry | undefined,
   nowMs: number,
@@ -701,6 +723,8 @@ function applyFailureHistory(
   };
   return sanitizeWebOriginEntry(updated) ?? updated;
 }
+
+const applyFailureHistory = applyWebOriginFailureHistory;
 
 /**
  * 纯网络层规范网站入口解析状态机（全仓唯一解析实现）：
@@ -1225,7 +1249,12 @@ export async function resolveWebOriginFromSeed(
     };
   };
 
-  return runCandidate(originalSeedUrl, true, false);
+  const initialCandidateUrl = resolveInitialProbeCandidateUrl(
+    originalSeedUrl,
+    siteDomain,
+    input.seedUrl,
+  );
+  return runCandidate(initialCandidateUrl, true, false);
 }
 
 /** 判断下游故障是否属于允许触发「单次被动重新解析」的条件（严禁对 401/403/429/WAF/robots/禁联触发）。 */
@@ -1257,6 +1286,27 @@ export function isHttpBlockTrigger(trigger: PassiveReResolveTrigger): boolean {
   );
 }
 
+/** 将 `SourceDomainHealthTracker` 的硬拦截信号映射为 `PassiveReResolveTrigger`（M5）。 */
+export function blockSignalToPassiveReResolveTrigger(
+  signal: 'http_401' | 'http_403' | 'http_429' | 'captcha' | 'login_wall' | 'waf',
+  scope: 'homepage' | 'subpage' = 'homepage',
+): PassiveReResolveTrigger {
+  switch (signal) {
+    case 'http_401':
+      return { kind: 'http_401', httpStatus: 401, scope };
+    case 'http_403':
+      return { kind: 'http_403', httpStatus: 403, scope };
+    case 'http_429':
+      return { kind: 'http_429', httpStatus: 429, scope };
+    case 'captcha':
+      return { kind: 'waf_blocked', detail: 'waf_captcha', scope };
+    case 'login_wall':
+      return { kind: 'waf_blocked', detail: 'waf_login_wall', scope };
+    case 'waf':
+      return { kind: 'waf_blocked', detail: 'waf_waf', scope };
+  }
+}
+
 /** 根据已观测到的 401/403/429/WAF 拦截构造新的 `HTTP_BLOCKED` 记录（冷却 3 天，不发任何探测请求）。 */
 export function buildObservedHttpBlockedEntry(
   previous: WebOriginEntry | undefined,
@@ -1267,8 +1317,14 @@ export function buildObservedHttpBlockedEntry(
   const resolvedSeed = resolveSeedUrl(domain, previous?.seedUrl);
   const seedUrl =
     previous?.seedUrl ?? resolvedSeed.seedUrl ?? `https://${domain.trim().toLowerCase()}/`;
-  const detail =
+  const rawDetail =
     trigger.detail ?? (trigger.httpStatus ? `http_${trigger.httpStatus}` : trigger.kind);
+  // 子页上观测到的拦截标记为 `subpage_*`，在契约层（isWebOriginEntryShareable）即禁止进入任何跨空间共享缓存，
+  // 仅保留在本空间 `web_origins`（有效期 3 天）。
+  const detail =
+    trigger.scope === 'subpage' && !rawDetail.startsWith('subpage_')
+      ? `subpage_${rawDetail}`
+      : rawDetail;
   return finalizeEntry({
     kind: previous?.kind ?? 'primary',
     regionTag: previous?.regionTag,
@@ -1284,7 +1340,7 @@ export function buildObservedHttpBlockedEntry(
   });
 }
 
-function buildUpdatedWebOrigins(
+export function buildUpdatedCompanyWebOrigins(
   existing: CompanyWebOriginsAttribute | undefined | null,
   primary: WebOriginEntry,
   nowMs: number,
@@ -1299,6 +1355,18 @@ function buildUpdatedWebOrigins(
     sanitizeWebOriginsNamespace(candidate) ??
     candidate
   );
+}
+
+const buildUpdatedWebOrigins = buildUpdatedCompanyWebOrigins;
+
+/** 判断规范入口解析是否通过裸域技术失败后的 `www.` 回退定位到了 `www.<domain>`。 */
+export function didWebOriginUseWwwFallback(entry: WebOriginEntry | undefined | null): boolean {
+  if (!entry || entry.status !== 'LIVE' || !entry.canonicalOrigin) return false;
+  const firstHop = entry.redirectChain[0];
+  if (!firstHop || firstHop.status !== 0) return false;
+  const seedHost = URL.parse(entry.seedUrl)?.hostname.toLowerCase();
+  const canonicalHost = URL.parse(entry.canonicalOrigin)?.hostname.toLowerCase();
+  return Boolean(seedHost && canonicalHost && canonicalHost === `www.${seedHost}`);
 }
 
 const defaultSingleflight = new WebOriginSingleflight();
@@ -1339,7 +1407,17 @@ export async function ensureCompanyWebOrigin(
 
   let existingWebOrigins = sanitizeWebOriginsNamespace(input.existingWebOrigins);
   let dbWebsiteUrl: string | null = null;
-  if (input.prisma && input.workspaceId && input.companyId && (!existingWebOrigins || !input.seedUrl)) {
+  let detectedImportedBuyer: boolean | undefined = input.isImportedBuyer;
+  const hasFreshPassedCache =
+    !input.forceRefresh &&
+    Boolean(existingWebOrigins) &&
+    isWebOriginEntryFresh(existingWebOrigins!.primary, nowMs);
+  if (
+    input.prisma &&
+    input.workspaceId &&
+    input.companyId &&
+    (!hasFreshPassedCache || !input.seedUrl)
+  ) {
     const loaded = await input.prisma.withWorkspace(input.workspaceId, (tx) =>
       loadCompanyWebOriginsFromDb(tx, input.workspaceId!, input.companyId!),
     );
@@ -1349,16 +1427,20 @@ export async function ensureCompanyWebOrigin(
     if (loaded) {
       existingWebOrigins ??= loaded.webOrigins;
       dbWebsiteUrl = loaded.websiteUrl;
+      if (detectedImportedBuyer === undefined) {
+        detectedImportedBuyer = loaded.isImportedBuyer;
+      }
     }
   }
 
   const effectiveSeedInput = input.seedUrl ?? dbWebsiteUrl;
   const seedInfo = resolveSeedUrl(input.domain, effectiveSeedInput);
-  const canUseSharedCache =
+  const canReadSharedCache =
     Boolean(input.sharedCache) &&
     seedInfo.isStandardApexSeed &&
     input.skipSharedCache !== true &&
-    input.isImportedBuyer !== true;
+    detectedImportedBuyer !== true;
+  const canWriteSharedCache = canReadSharedCache && detectedImportedBuyer === false;
 
   // 1. 命中本空间持久化缓存（有效期内零出网）
   if (
@@ -1386,7 +1468,7 @@ export async function ensureCompanyWebOrigin(
   };
 
   // 2. 纯裸域标准探测查跨空间零 PII 共享缓存（S1：已过期的本空间旧条目由新鲜共享条目覆盖）
-  if (canUseSharedCache && !input.forceRefresh && seedInfo.siteDomain) {
+  if (canReadSharedCache && !input.forceRefresh && seedInfo.siteDomain) {
     const cachedEntry = await input.sharedCache!.get(seedInfo.siteDomain, nowMs);
     if (cachedEntry) {
       const nextWebOrigins = buildUpdatedWebOrigins(existingWebOrigins, cachedEntry, nowMs);
@@ -1403,12 +1485,12 @@ export async function ensureCompanyWebOrigin(
     }
   }
 
-  // 3. Singleflight 并发合并实时探测（M7：不带本空间 previousEntry，且只合并客观可共享结果）
+  // 3. Singleflight 并发合并实时探测（M7：不带本空间 previousEntry，且只合并客观可共享结果；M2：未证实非导入买家不走跨空间 singleflight）
   const sf = input.singleflight === null ? null : (input.singleflight ?? defaultSingleflight);
   const sfKey =
     seedInfo.isStandardApexSeed &&
     input.skipSharedCache !== true &&
-    input.isImportedBuyer !== true &&
+    detectedImportedBuyer === false &&
     seedInfo.siteDomain
       ? `shared:${seedInfo.siteDomain}`
       : `ws:${input.workspaceId ?? 'anon'}:${seedInfo.seedUrl ?? input.domain}`;
@@ -1449,8 +1531,8 @@ export async function ensureCompanyWebOrigin(
     return { kind: 'suppressed', reason: 'suppression_action_gate' };
   }
 
-  // 仅当纯裸域标准探测产出客观可共享终态时，按共享条目自身历史写入跨空间缓存（M7）
-  if (canUseSharedCache && seedInfo.siteDomain && isWebOriginEntryShareable(probeResult.entry)) {
+  // 仅当纯裸域标准探测、确认非导入买家且产出客观可共享终态时，按共享条目自身历史写入跨空间缓存（M2/M7）
+  if (canWriteSharedCache && seedInfo.siteDomain && isWebOriginEntryShareable(probeResult.entry)) {
     const previousShared = await input.sharedCache!.get(seedInfo.siteDomain, nowMs);
     const sharedEntry = applyFailureHistory(probeResult.entry, previousShared ?? undefined, nowMs);
     await input.sharedCache!.set(seedInfo.siteDomain, sharedEntry, nowMs);
@@ -1507,13 +1589,34 @@ export async function reResolveCompanyWebOriginOnFailure(
 
   // 反例锁死：401/403/429/WAF 直接转 HTTP_BLOCKED 停手，零重探请求
   if (isHttpBlockTrigger(input.trigger)) {
+    let resolvedExisting = existing;
+    let detectedImportedBuyer: boolean | undefined = input.isImportedBuyer;
+    if (
+      input.prisma &&
+      input.workspaceId &&
+      input.companyId &&
+      (!resolvedExisting || (input.trigger.scope !== 'subpage' && detectedImportedBuyer === undefined))
+    ) {
+      const loaded = await input.prisma.withWorkspace(input.workspaceId, (tx) =>
+        loadCompanyWebOriginsFromDb(tx, input.workspaceId!, input.companyId!),
+      );
+      if (loaded?.suppressed) {
+        return { kind: 'suppressed', reason: 'suppression_action_gate' };
+      }
+      if (loaded) {
+        resolvedExisting ??= loaded.webOrigins;
+        if (detectedImportedBuyer === undefined) {
+          detectedImportedBuyer = loaded.isImportedBuyer;
+        }
+      }
+    }
     const blockedEntry = buildObservedHttpBlockedEntry(
-      existing?.primary,
+      resolvedExisting?.primary,
       input.domain,
       input.trigger,
       nowMs,
     );
-    const nextWebOrigins = buildUpdatedWebOrigins(existing, blockedEntry, nowMs);
+    const nextWebOrigins = buildUpdatedWebOrigins(resolvedExisting, blockedEntry, nowMs);
     if (input.prisma && input.workspaceId && input.companyId) {
       const saved = await input.prisma.withWorkspace(input.workspaceId, (tx) =>
         saveCompanyWebOriginsToDb(tx, input.workspaceId!, input.companyId!, nextWebOrigins),
@@ -1523,11 +1626,12 @@ export async function reResolveCompanyWebOriginOnFailure(
       }
     }
     if (
+      input.trigger.scope !== 'subpage' &&
       input.sharedCache &&
       seedInfo.isStandardApexSeed &&
       seedInfo.siteDomain &&
       input.skipSharedCache !== true &&
-      input.isImportedBuyer !== true &&
+      detectedImportedBuyer === false &&
       isWebOriginEntryShareable(blockedEntry)
     ) {
       const previousShared = await input.sharedCache.get(seedInfo.siteDomain, nowMs);

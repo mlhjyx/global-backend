@@ -16,6 +16,7 @@ export const RECEIPT_FACT_TOOL_IDS = Object.freeze([
   "smtp.rcpt_probe",
   "crawl4ai.render",
   "http.get",
+  "web_origin.resolve",
   "wikidata.entity",
   "gleif.fetch",
   "vies.check",

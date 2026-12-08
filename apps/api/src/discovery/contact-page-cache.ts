@@ -1,5 +1,9 @@
 import type { Prisma } from '@prisma/client';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
+import {
+  collectVerifiedWebOrigins,
+  type CompanyWebOriginsAttribute,
+} from './web-origin';
 import { isDirectoryFallbackBlockedHost } from './source-policy-scope';
 import { governingPolicy } from './raw-source-ingestion';
 import { directorySourcePolicyDecision } from './directory-source-policy';
@@ -17,16 +21,35 @@ const DIRECTORY_CONTACT_CACHE_SOURCE_TYPES = new Set([
   'company_registry',
 ]);
 
-export async function listContactEvidencePages(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, domain: string) {
+export async function listContactEvidencePages(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+  domain: string,
+  webOrigins?: CompanyWebOriginsAttribute | null,
+) {
   const host = domain.toLowerCase().replace(/^www\./u, '');
   if (!/^[a-z0-9.-]+$/u.test(host)) return { companyPages: [], directoryPages: [] };
+  const verifiedOrigins = collectVerifiedWebOrigins(webOrigins);
+  const urlPrefixes = [
+    ...new Set([
+      `https://${host}/`,
+      `https://www.${host}/`,
+      ...verifiedOrigins.map((origin) => `${origin}/`),
+    ]),
+  ];
   // Read URL metadata only. Page contents are reopened via the broker under the current source policy.
   const cached = await tx.$queryRaw<{url: string}[]>`
     SELECT url FROM url_content_cache
     WHERE workspace_id = ${workspaceId}::uuid AND expires_at > statement_timestamp()
-      AND (starts_with(url, ${'https://' + host + '/'}) OR starts_with(url, ${'https://www.' + host + '/'}))
+      AND EXISTS (
+        SELECT 1 FROM unnest(${urlPrefixes}::text[]) AS p(prefix)
+        WHERE starts_with(url, p.prefix)
+      )
     GROUP BY url ORDER BY max(fetched_at) DESC, url LIMIT 16`;
-  const companyPages = cached.map(row => row.url).filter(url => isCompanyWebsitePageUrl(url, host));
+  const companyPages = cached
+    .map(row => row.url)
+    .filter(url => isCompanyWebsitePageUrl(url, host, verifiedOrigins.length ? verifiedOrigins : undefined));
   if (!directoryLegacyMailboxEnabled()) return { companyPages, directoryPages: [] };
   const directoryProvider = await tx.dataProvider.findUnique({ where: { key: 'directory' }, select: { status: true } });
   if (directoryProvider?.status !== 'ENABLED') return { companyPages, directoryPages: [] };

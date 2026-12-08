@@ -3,6 +3,7 @@ import { StreamingQuickJudgeQueue } from '../discovery/streaming/streaming-quick
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
 import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shared-facts/website-sales-evidence';
 import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSalesEvidence } from '../discovery/streaming/fit-evidence';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { companyCountryEvidence, companyRegistration, companyRegistryCountry } from '../discovery/streaming/qualification-evidence';
@@ -897,10 +898,14 @@ export async function processStreamingL1MicroBatchHelper(
     let buyerSourceReview: ReturnType<typeof createBuyerSourceReview> | undefined;
     let prefetch: Promise<void> | undefined;
     if (effectiveDomain && !isImportedBuyer && !candidate.evidenceLimit) {
+      const companyWebOrigins = extraction?.webOrigins ?? readCompanyWebOrigins(company.attributes);
+      const verifiedOrigins = collectVerifiedWebOrigins(companyWebOrigins);
+      const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
       const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
-        runId: args.runId, broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
+        runId: args.runId, broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction,
+        ...(companyWebOrigins ? { webOrigins: companyWebOrigins } : {}) };
       const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
-        await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
+        await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain, verifiedOriginsOpt)) ||
           await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
       const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
         registrationNumber: companyRegistration(company.attributes) } };

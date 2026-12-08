@@ -68,6 +68,8 @@ export interface CollectCompanyChannelsArgs {
   excludeEmails?: ReadonlySet<string>;
   /** 渠道总上限（默认 32，与 contact-discovery-core 的单事务防御上界一致）。 */
   cap?: number;
+  /** 公司已核实（LIVE）的 `web_origins` 规范 origin 列表，用于子域官网证据归属。 */
+  verifiedOrigins?: readonly string[];
 }
 
 const SOURCE_OF_KIND: Record<LegalPageKind, CompanyChannelSourceType> = {
@@ -244,7 +246,7 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
         return nearby.split(/[^a-z]+/u).includes(local) && /\b(?:unit|road|street|park|postcode)\b/iu.test(nearby);
       });
     if (!sameDomain) {
-      if (!page.confirmedOfficialPage || page.document || !isCompanyWebsitePageUrl(page.url, domain) ||
+      if (!page.confirmedOfficialPage || page.document || !isCompanyWebsitePageUrl(page.url, domain, args.verifiedOrigins) ||
           (!isBusinessRoleMailbox(value) && !officeAddress) || host.startsWith(`${domain}.`) || host.includes(`.${domain}.`)) return;
       const path = new URL(page.url).pathname;
       if (!footer && !/(?:^|[/_-])(?:contact|kontakt|terms|conditions|agb|impressum)(?:[/. _-]|$)/iu.test(path)) return;
@@ -341,7 +343,7 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
 
   for (const rawPage of args.pages) {
     if (out.length >= cap) break;
-    if (!isCompanyWebsitePageUrl(rawPage.url, domain) ||
+    if (!isCompanyWebsitePageUrl(rawPage.url, domain, args.verifiedOrigins) ||
         /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(rawPage.url).pathname)) continue;
     const page = /email-protection#/iu.test(rawPage.text)
       ? { ...rawPage, text: restoreCfEmailsInText(rawPage.text) }

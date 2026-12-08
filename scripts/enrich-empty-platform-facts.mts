@@ -23,10 +23,11 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PrismaClient } from '../apps/api/node_modules/@prisma/client';
-import { requestPublicHttp } from '../apps/api/src/adapters/guarded-http';
 import { isPdfDocumentUrl } from '../apps/api/src/adapters/pdf-url-guard';
-import { isAllowedByRobots } from '../apps/api/src/adapters/robots';
-import { crawlHtml, isCrawl4aiRenderEmptyHtml } from '../apps/api/src/adapters/web-crawler';
+import {
+  isCrawl4aiRenderEmptyHtml,
+  type CrawlHtmlResult,
+} from '../apps/api/src/adapters/web-crawler';
 import { extractObjectiveCompanyProfile } from '../apps/api/src/discovery/streaming/objective-company-extractor';
 import {
   extractHtmlChannelsAndLinks,
@@ -36,14 +37,25 @@ import {
   isSpaShellHtml,
   isThinHtmlPage,
 } from '../apps/api/src/discovery/streaming/raw-html-parser';
+import type { StreamingCompanyExtraction } from '../apps/api/src/discovery/streaming/raw-http-extractor';
 import {
-  buildWwwFallbackUrl,
-  isWwwRetryableError,
-  type StreamingCompanyExtraction,
-} from '../apps/api/src/discovery/streaming/raw-http-extractor';
+  closeDefaultWebOriginSharedCache,
+  resolveWebOriginViaBroker,
+} from '../apps/api/src/discovery/web-origin';
+import { createWorkspaceBudgetStore } from '../apps/api/src/execution-budget/legacy-execution-budget-mode';
+import { RateLimiter } from '../apps/api/src/execution-limits/rate-limiter';
+import {
+  buildToolBroker,
+  sourcePolicyReaderFrom,
+} from '../apps/api/src/tools/tool-broker.factory';
+import type { ExecutionBroker } from '../apps/api/src/tools/tool-contract';
 import { EmbeddingsClient } from '../apps/api/src/infra-clients/embeddings.client';
 import type { ModelGateway } from '../apps/api/src/model-gateway/model-gateway';
 import { buildGatewayProvider } from '../apps/api/src/model-gateway/model-providers.config';
+import {
+  OBJECTIVE_TRADE_ROLES,
+  type ObjectiveTradeRole,
+} from '../apps/api/src/shared-facts/green-company-fact';
 import { microusdFromTokens } from '../apps/api/src/model-gateway/model-token-cost';
 import {
   formatSafeEnrichErrorReason,
@@ -63,8 +75,6 @@ import {
 } from '../apps/api/src/shared-facts/index';
 
 const apiRequire = createRequire(new URL('../apps/api/package.json', import.meta.url));
-const MAX_FETCH_BYTES = 1_500_000;
-const FETCH_TIMEOUT_MS = 12_000;
 
 function createPrismaClient(datasourceUrl: string): PrismaClient {
   const { PrismaClient: PrismaCtor } = apiRequire('@prisma/client') as {
@@ -107,49 +117,10 @@ function isWafOrCookieStubHtml(html: string): boolean {
   return isWafOrStubWebsiteSummary(visible);
 }
 
-async function fetchSingleUrlRawWithWwwRetry(
-  url: string,
-): Promise<{ html: string; finalUrl: string; failureReason: string | null }> {
-  const attempt = async (target: string) => {
-    const res = await requestPublicHttp(target, {
-      timeoutMs: FETCH_TIMEOUT_MS,
-      maxBytes: MAX_FETCH_BYTES,
-      headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
-    });
-    return {
-      html: res.ok ? res.text : '',
-      finalUrl: res.finalUrl || target,
-      failureReason: res.ok ? null : `HTTP_${res.status}`,
-    };
-  };
-
-  try {
-    return await attempt(url);
-  } catch (err) {
-    if (isWwwRetryableError(err)) {
-      const wwwUrl = buildWwwFallbackUrl(url);
-      if (wwwUrl) {
-        try {
-          return await attempt(wwwUrl);
-        } catch (retryErr) {
-          return {
-            html: '',
-            finalUrl: wwwUrl,
-            failureReason: retryErr instanceof Error ? retryErr.name : 'HTTP_WWW_RETRY_FAILED',
-          };
-        }
-      }
-    }
-    return {
-      html: '',
-      finalUrl: url,
-      failureReason: err instanceof Error ? err.name : 'HTTP_FETCH_FAILED',
-    };
-  }
-}
-
 async function fetchPublicCompanyWebsite(
   row: EmptyPlatformFactCandidateRow,
+  broker: ExecutionBroker,
+  cliRunId: string,
 ): Promise<EnrichWebsiteFetchResult> {
   const baseUrl =
     row.homepage_url && /^https?:\/\//iu.test(row.homepage_url)
@@ -182,17 +153,49 @@ async function fetchPublicCompanyWebsite(
   if (isPdfDocumentUrl(baseUrl)) {
     return empty({ failureReason: 'PDF_URL_SKIPPED' });
   }
-  if (!(await isAllowedByRobots(baseUrl))) {
+
+  let resolved;
+  try {
+    resolved = await resolveWebOriginViaBroker({
+      broker,
+      toolContext: {
+        workspaceId: 'platform',
+        runId: cliRunId,
+        correlationId: `${cliRunId}:${row.domain}`,
+        purpose: ['discovery', 'enrichment'],
+      },
+      domain: row.domain,
+      seedUrl: row.homepage_url,
+      prefetchHomepageHtml: true,
+    });
+  } catch (err) {
+    return empty({
+      failureReason: err instanceof Error ? err.name : 'ORIGIN_RESOLVE_FAILED',
+    });
+  }
+
+  if (resolved.kind !== 'resolved') {
+    return empty({ failureReason: 'SUPPRESSED' });
+  }
+
+  const entry = resolved.entry;
+  if (entry.status === 'ROBOTS_DISALLOWED') {
     return empty({ robotsBlocked: true, failureReason: 'ROBOTS_BLOCKED' });
   }
-
-  const raw = await fetchSingleUrlRawWithWwwRetry(baseUrl);
-  if (raw.html && isPdfBodyContent(raw.html)) {
-    return empty({ homepageUrl: raw.finalUrl, failureReason: 'PDF_BODY_SKIPPED' });
+  if (entry.status !== 'LIVE' || !entry.entryUrl) {
+    return empty({
+      homepageUrl: entry.entryUrl ?? baseUrl,
+      failureReason: entry.statusDetail ?? entry.status,
+    });
   }
 
-  let html = raw.html;
-  let finalUrl = raw.finalUrl;
+  const prefetchedHtml = resolved.prefetchedHomepage?.html ?? '';
+  let finalUrl = resolved.prefetchedHomepage?.finalUrl || entry.entryUrl;
+  if (prefetchedHtml && isPdfBodyContent(prefetchedHtml)) {
+    return empty({ homepageUrl: finalUrl, failureReason: 'PDF_BODY_SKIPPED' });
+  }
+
+  let html = prefetchedHtml;
   let fetchMethod: 'raw_http' | 'crawl4ai' | 'skipped' = html ? 'raw_http' : 'skipped';
   const rawVisible = html ? extractVisibleBodyText(html) : '';
   const rawStub = Boolean(html) && isWafOrCookieStubHtml(html);
@@ -200,39 +203,41 @@ async function fetchPublicCompanyWebsite(
   const needsCrawl4ai =
     !html || rawStub || isThinHtmlPage(rawVisible) || isSpaShellHtml(html, rawVisible);
 
+  const canPreResolve =
+    resolved.source === 'live_probe' || Boolean(resolved.prefetchedHomepage);
   if (needsCrawl4ai && resolveCrawlerBaseUrl()) {
-    const candidates = [finalUrl];
-    const www = buildWwwFallbackUrl(finalUrl);
-    if (www && www !== finalUrl) candidates.push(www);
-    for (const candidateUrl of candidates) {
-      if (candidateUrl !== finalUrl && !(await isAllowedByRobots(candidateUrl))) continue;
-      try {
-        const rendered = await crawlHtml(
-          candidateUrl,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          { spaMode: true },
-        );
-        const renderedHtml = isCrawl4aiRenderEmptyHtml(rendered.html) ? '' : rendered.html;
-        if (renderedHtml && !isWafOrCookieStubHtml(renderedHtml)) {
-          const renderedVisibleLen = extractVisibleBodyText(renderedHtml).length;
-          html = renderedHtml;
-          finalUrl = rendered.url || candidateUrl;
-          fetchMethod = 'crawl4ai';
-          if (renderedVisibleLen >= SPA_THIN_VISIBLE_TEXT_THRESHOLD) break;
-        }
-      } catch {
-        // Crawl4AI fallback is best-effort per domain.
+    try {
+      const rendered = await broker.invoke<
+        { url: string; spaMode?: boolean },
+        CrawlHtmlResult & { robotsBlocked?: boolean }
+      >(
+        'crawl4ai.render',
+        { url: entry.entryUrl, spaMode: true },
+        {
+          workspaceId: 'platform',
+          runId: cliRunId,
+          correlationId: `${cliRunId}:${row.domain}:render`,
+          purpose: ['discovery', 'enrichment'],
+          transientResultScope: 'platform_channel_crawl',
+          ...(canPreResolve ? { preResolvedRenderUrl: entry.entryUrl } : {}),
+        },
+      );
+      if (rendered.data.robotsBlocked) {
+        return empty({ homepageUrl: entry.entryUrl, robotsBlocked: true, failureReason: 'ROBOTS_BLOCKED' });
       }
+      const renderedHtml = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
+      if (renderedHtml && !isWafOrCookieStubHtml(renderedHtml)) {
+        html = renderedHtml;
+        finalUrl = rendered.data.url || entry.entryUrl;
+        fetchMethod = 'crawl4ai';
+      }
+    } catch {
+      // Crawl4AI fallback is best-effort per domain; never retry www. or alternate hosts.
     }
   }
 
   if (!html || isWafOrCookieStubHtml(html)) {
-    return empty({ homepageUrl: finalUrl, failureReason: rawStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY') });
+    return empty({ homepageUrl: finalUrl, failureReason: rawStub ? 'WAF_BLOCKED' : 'HTTP_EMPTY' });
   }
 
   const visibleText = extractVisibleBodyText(html);
@@ -360,12 +365,17 @@ async function main(): Promise<void> {
       ? new EmbeddingsClient()
       : null;
   const cliRunId = randomUUID();
+  const broker = buildToolBroker({
+    limiter: new RateLimiter(),
+    budgetStore: createWorkspaceBudgetStore(),
+    sourcePolicyReader: sourcePolicyReaderFrom(db as never),
+  });
 
   try {
     const stats = await runEnrichEmptyPlatformFacts({
       db: db as never,
       repo,
-      fetchWebsite: fetchPublicCompanyWebsite,
+      fetchWebsite: (row) => fetchPublicCompanyWebsite(row, broker, cliRunId),
       extractProfile: async (row, fetched): Promise<EnrichExtractedProfileResult> => {
         const extraction = toStreamingExtraction(fetched);
         let callCostUsd = 0;
@@ -394,22 +404,27 @@ async function main(): Promise<void> {
           extraction: trackedGateway ? extraction : { ...extraction, fetchMethod: 'skipped' },
         });
         const p = outcome.profile;
+        const tradeRole: ObjectiveTradeRole = (OBJECTIVE_TRADE_ROLES as readonly string[]).includes(
+          p.tradeRole,
+        )
+          ? (p.tradeRole as ObjectiveTradeRole)
+          : 'unknown';
         return {
           legalName: p.legalName,
-          tradeRole: p.tradeRole,
+          tradeRole,
           summary: p.summary,
           productTags: p.productTags,
           certifications: p.certifications,
           partnerBrands: p.partnerBrands,
-          applicationSegments: p.applicationSegments,
-          endMarkets: p.endMarkets,
+          applicationSegments: p.applicationSegments ?? [],
+          endMarkets: p.endMarkets ?? [],
           roleEmails: p.roleEmails,
-          switchboardPhones: p.switchboardPhones,
+          switchboardPhones: p.switchboardPhones ?? [],
           supplierPortalUrl: p.supplierPortalUrl,
-          inquiryFormUrl: p.inquiryFormUrl,
-          contactPageUrl: p.contactPageUrl,
-          impressumUrl: p.impressumUrl,
-          linkedinCompanyUrl: p.linkedinCompanyUrl,
+          inquiryFormUrl: p.inquiryFormUrl ?? null,
+          contactPageUrl: p.contactPageUrl ?? null,
+          impressumUrl: p.impressumUrl ?? null,
+          linkedinCompanyUrl: p.linkedinCompanyUrl ?? null,
           costUsd: callCostUsd,
         };
       },
@@ -430,6 +445,8 @@ async function main(): Promise<void> {
     }
     if (stats.errorCount > 0 && stats.enrichedCount === 0) process.exitCode = 1;
   } finally {
+    await broker.close().catch(() => undefined);
+    await closeDefaultWebOriginSharedCache().catch(() => undefined);
     await db.$disconnect().catch(() => undefined);
   }
 }

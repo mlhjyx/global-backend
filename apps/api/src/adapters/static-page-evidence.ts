@@ -16,6 +16,9 @@ const CAPTCHA_EXPLICIT_RE =
 const CAPTCHA_TITLE_EXACT_RE = /^(?:captcha|bot\s+verification|human\s+verification|security\s+check)$/iu;
 const CAPTCHA_WIDGET_HTML_RE =
   /\b(?:waf-nc-h5-mask|cf-turnstile|h-captcha|g-recaptcha|arkoselabs|geetest_captcha|captcha-delivery)\b/iu;
+/** 极薄 200 拦截页（无实质正文与 JSON-LD 且 HTML < 25KB）里的明确 WAF/JS 挑战骨架。 */
+const INTERSTITIAL_WAF_HTML_RE =
+  /\b(?:cf-challenge|challenge-platform|captcha-delivery|datadome|_cf_chl_opt)\b/iu;
 const LOGIN_WALL_HEAD_RE =
   /\b(?:login\s+required|sign\s+in\s+to\s+continue|please\s+(?:log|sign)\s+in\s+to\s+(?:view|access|continue)|members[- ]only\s+login|member\s+login\s+required)\b/iu;
 const LOGIN_WALL_THIN_RE =
@@ -89,11 +92,19 @@ function hasEmptyAppMount(html: string): boolean {
 export function assessStaticPage(html: string, url: string) {
   const title = extractTitle(html);
   const visible = extractVisibleBodyText(html);
+  const facts = extractJsonLdFacts(html);
+  const substantive = [...facts.products, ...facts.descriptions.filter(text => text.trim().length >= 80)];
   const explicitBlockMatch = /(?:(captcha required)|(login required|sign in to continue))/iu.exec(visible.slice(0, 500));
+  const interstitialWafHtml =
+    !substantive.length &&
+    visible.length < 300 &&
+    html.length < 25_000 &&
+    INTERSTITIAL_WAF_HTML_RE.test(html);
   const hardWafChallenge =
     isHardWafChallengeText(title) ||
     isHardWafChallengeText(visible.slice(0, 1500)) ||
-    Boolean(explicitBlockMatch);
+    Boolean(explicitBlockMatch) ||
+    interstitialWafHtml;
   const hardErrorPage =
     !hardWafChallenge &&
     (isHardErrorPageText(title) || isHardErrorPageText(visible.slice(0, 1500)));
@@ -108,8 +119,6 @@ export function assessStaticPage(html: string, url: string) {
         : hardWafChallenge
           ? 'waf'
           : undefined);
-  const facts = extractJsonLdFacts(html);
-  const substantive = [...facts.products, ...facts.descriptions.filter(text => text.trim().length >= 80)];
   const structured = [...facts.organizationNames, ...substantive]
     .map(s => s.replace(/\s+/gu, ' ').trim().slice(0, 240))
     .filter(s => s && !/[<>@]/u.test(s));

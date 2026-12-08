@@ -50,6 +50,17 @@ import { foldRoleText } from './providers/social-role-lexicon';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
+import {
+  blockSignalToPassiveReResolveTrigger,
+  collectVerifiedWebOrigins,
+  ensureCompanyWebOriginViaBroker,
+  readCompanyWebOrigins,
+  reResolveCompanyWebOriginViaBroker,
+  type CompanyWebOriginsAttribute,
+  type PassiveReResolveTrigger,
+} from './web-origin';
+import { SourceDomainHealthTracker } from './source-domain-health';
+import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import type { CanonicalCompany, Prisma } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -109,6 +120,7 @@ const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'social.fetch',
   'searxng.search',
   'http.get',
+  'web_origin.resolve',
 ] as const);
 type ContactDiscoveryReceiptProducer =
   | (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number]
@@ -141,6 +153,8 @@ export interface ContactDiscoveryCoreInput {
    * 在什么用途下访问了这家公司的联系人。
    */
   audit: ContactDiscoveryAudit;
+  /** 可选同次运行内上游已抓取的首页 HTML 快照（仅内存复用，不落库），避免 L2 重复抓首页。 */
+  prefetchedHomepage?: import('./web-origin').PrefetchedHomepageResult;
 }
 
 export interface L2ContactAttempt {
@@ -559,6 +573,13 @@ async function discoverCompanyContacts(
           };
         }
       }
+      const companyWebOrigins = readCompanyWebOrigins(company.attributes);
+      if (companyWebOrigins) {
+        sellerCtx.webOrigins = companyWebOrigins;
+      }
+      if (input.prefetchedHomepage) {
+        sellerCtx.prefetchedHomepage = input.prefetchedHomepage;
+      }
       let imageOcrVerifyDeps: {
         suppressedDomains: Set<string>;
         smtpVerifier?: EmailVerificationAdapter;
@@ -566,7 +587,13 @@ async function discoverCompanyContacts(
         catchAllResolver: EmailVerificationProvider | null;
       } | undefined;
       if (company.domain && adapters.some(adapter => adapter.key === 'public_web')) {
-        sellerCtx.cachedPages = await listContactEvidencePages(tx, input.workspaceId, company.id, company.domain);
+        sellerCtx.cachedPages = await listContactEvidencePages(
+          tx,
+          input.workspaceId,
+          company.id,
+          company.domain,
+          companyWebOrigins,
+        );
         if (contactImageOcrEnabled()) {
           const suppressedDomains = canonicalizeSuppressionValues(
             'domain',
@@ -613,6 +640,79 @@ async function discoverCompanyContacts(
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
     await attest();
+    let activeWebOrigins: CompanyWebOriginsAttribute | undefined = loaded.sellerCtx.webOrigins ?? undefined;
+    const brokerForWebOrigin =
+      typeof deps.providers.getBroker === 'function' ? deps.providers.getBroker() : undefined;
+    const needsWebsiteContactOrigin =
+      Boolean(loaded.company.domain) &&
+      loaded.adapters.some((adapter) => adapter.key === 'decision_maker' || adapter.key === 'public_web');
+    if (needsWebsiteContactOrigin && brokerForWebOrigin && loaded.company.domain) {
+      const companyAttrs =
+        loaded.company.attributes &&
+        typeof loaded.company.attributes === 'object' &&
+        !Array.isArray(loaded.company.attributes)
+          ? (loaded.company.attributes as Record<string, unknown>)
+          : null;
+      const seedWebsiteUrl =
+        typeof companyAttrs?.website_url === 'string' && companyAttrs.website_url.trim()
+          ? companyAttrs.website_url.trim()
+          : undefined;
+      try {
+        const originRes = await ensureCompanyWebOriginViaBroker({
+          broker: brokerForWebOrigin,
+          toolContext: {
+            workspaceId,
+            runId: operationId,
+            correlationId: `${input.companyId}:web-origin`,
+            taskContractId: 'contact.find_decision_makers',
+            purpose: ['discovery', 'enrichment'],
+            artifactSubject: { subjectType: 'company', subjectId: input.companyId },
+            authorizeExternalAction,
+            ...(l2?.cancellation ? { signal: l2.cancellation } : {}),
+          },
+          domain: loaded.company.domain,
+          seedUrl: seedWebsiteUrl,
+          workspaceId,
+          companyId: input.companyId,
+          existingWebOrigins: activeWebOrigins,
+          prisma: deps.prisma,
+          prefetchHomepageHtml: true,
+        });
+        if (originRes.kind === 'resolved') {
+          activeWebOrigins = originRes.webOrigins;
+          loaded.sellerCtx = {
+            ...loaded.sellerCtx,
+            webOrigins: originRes.webOrigins,
+            ...(originRes.prefetchedHomepage
+              ? { prefetchedHomepage: originRes.prefetchedHomepage }
+              : loaded.sellerCtx.prefetchedHomepage
+                ? { prefetchedHomepage: loaded.sellerCtx.prefetchedHomepage }
+                : {}),
+          };
+        }
+      } catch (error) {
+        l2?.cancellation?.throwIfAborted();
+        if (isExecutionControlError(error)) throw error;
+        if (!(error instanceof ToolPolicyDenied)) {
+          // 规范入口单次预解失败时保持 fail-safe，不阻断非官网联系人源。
+        }
+      }
+    }
+    const verifiedWebOrigins = collectVerifiedWebOrigins(activeWebOrigins);
+    const verifiedWebOriginsOpt = verifiedWebOrigins.length ? verifiedWebOrigins : undefined;
+    // M5：同一家公司在 L2 并发官网联系人适配器（decision_maker / public_web）间共用一个拦截记录器，
+    // 并在扇出结束后将观测到的本公司 401/403/429/WAF 拦截回写本空间 `web_origins`（3 天，子页不进共享缓存）。
+    const websiteDomainHealth = new SourceDomainHealthTracker();
+    let observedWebsiteBlockTrigger: PassiveReResolveTrigger | null = null;
+    loaded.sellerCtx = {
+      ...loaded.sellerCtx,
+      websiteDomainHealth,
+      onWebsiteBlocked: (trigger) => {
+        if (!observedWebsiteBlockTrigger) {
+          observedWebsiteBlockTrigger = trigger;
+        }
+      },
+    };
     let incompleteAttempt = false;
     let suppressed = false;
     const timings: ContactSourceTiming[] = [];
@@ -782,6 +882,43 @@ async function discoverCompanyContacts(
       }
     }
 
+    // M5：若决策人或公开联系页在本公司站点观测到 401/403/429 或 WAF/挑战页，持久化 HTTP_BLOCKED 到本空间（0 次出网）。
+    if (loaded.company.domain && brokerForWebOrigin) {
+      const blockedReason = websiteDomainHealth.domainBlockReason(loaded.company.domain);
+      const persistTrigger: PassiveReResolveTrigger | null =
+        observedWebsiteBlockTrigger ??
+        (blockedReason ? blockSignalToPassiveReResolveTrigger(blockedReason, 'subpage') : null);
+      if (persistTrigger && activeWebOrigins?.primary.status !== 'HTTP_BLOCKED') {
+        try {
+          const blockedRes = await reResolveCompanyWebOriginViaBroker({
+            broker: brokerForWebOrigin,
+            toolContext: {
+              workspaceId,
+              runId: operationId,
+              correlationId: `${input.companyId}:web-origin-blocked`,
+              taskContractId: 'contact.find_decision_makers',
+              purpose: ['discovery', 'enrichment'],
+              artifactSubject: { subjectType: 'company', subjectId: input.companyId },
+              authorizeExternalAction,
+              ...(l2?.cancellation ? { signal: l2.cancellation } : {}),
+            },
+            domain: loaded.company.domain,
+            workspaceId,
+            companyId: input.companyId,
+            existingWebOrigins: activeWebOrigins,
+            prisma: deps.prisma,
+            trigger: persistTrigger,
+          });
+          if (blockedRes.kind === 'resolved') {
+            activeWebOrigins = blockedRes.webOrigins;
+          }
+        } catch (error) {
+          l2?.cancellation?.throwIfAborted();
+          if (isExecutionControlError(error)) throw error;
+        }
+      }
+    }
+
     const adapterDiagnostics: Record<string, number> = {};
     for (const entry of perAdapter) {
       for (const [name, count] of Object.entries(entry.diagnostics ?? {})) {
@@ -827,7 +964,7 @@ async function discoverCompanyContacts(
           ...(additionalContactBatches ?? []).flat(),
         ])
         .filter((contact) => contact.email && contact.sourcePage &&
-          isCompanyWebsitePageUrl(contact.emailSourcePage ?? contact.sourcePage, domain));
+          isCompanyWebsitePageUrl(contact.emailSourcePage ?? contact.sourcePage, domain, verifiedWebOriginsOpt));
       const domains = [...new Set(published.flatMap(({ email }) => {
         const host = companyEmailDomain(email!, domain);
         return host ? [host] : [];
@@ -847,7 +984,7 @@ async function discoverCompanyContacts(
         for (const entry of perAdapter.filter(({ key }) => key === 'decision_maker')) {
           for (const contact of entry.contacts) {
             const { fullName, email, emailSourcePage } = contact;
-            if (!email || !emailSourcePage || !isCompanyWebsitePageUrl(emailSourcePage, domain) ||
+            if (!email || !emailSourcePage || !isCompanyWebsitePageUrl(emailSourcePage, domain, verifiedWebOriginsOpt) ||
                 isPlaceholderContact(contact) || isBusinessRoleMailbox(email) || isRecruitmentMailbox(email) || loaded.suppressedEmails.has(email)) continue;
             samples.set(email, { fullName, email });
           }

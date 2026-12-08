@@ -1,20 +1,22 @@
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { extractHttpFirstPageFromHtml } from '../../adapters/http-first-fetch';
 /**
- * 决策人抓页多语种固定路径与 HTTP-first 快速探测辅助（Batch 1.4-D）。
- *
- * 实测 run 607b314d 暴露的问题：
- *  1) 固定路径曾写死德语（`/impressum`、`/kontakt`、`/ueber-uns`），在意大利/西语/法语/英语站点上
- *     全员 404，还被送进无头浏览器（crawl4ai）每页空耗 23-71 秒；
- *  2) 裸域 TLS 证书只签了 `www.`（如 `coenergia.com` → `www.coenergia.com`）时直接报错未重试。
- *
- * 本模块按公司国别/ccTLD 选出匹配语种的固定路径，对未在首页发现的盲猜路径先用轻量 `http.get`
- * 探测（400/404/410 立刻跳过，200 且正文充足直接免开浏览器），并支持同可注册域的 `www.` 互切。
+ * 决策人抓页多语种固定路径与 HTTP-first 快速探测辅助（Batch 1.4-D）：
+ * 按公司国别/ccTLD 选出匹配语种的固定路径，对未在首页发现的盲猜路径先用轻量 `http.get`
+ * 探测（400/404/410 与 401/403/429/robots 拒绝立刻跳过，200 且正文充足直接免开浏览器）。
+ * 主机入口与 `www.` 归一化已统一收口至 `web-origin` 模块。
  */
 import { inferCountryFromCcTld } from '../domain-country';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
+import { findDomainCircuitBlockedError } from '../../adapters/robots-allowlist';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
+import {
+  classifyHttpGetHealthOutcome,
+  isBreakerDomainBlockSignal,
+  type BreakerDomainBlockReason,
+  type SourceDomainHealthTracker,
+} from '../source-domain-health';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
 import { extractStructuredTeamPageText } from './team-context-title';
 import { websiteHtmlEmailLinks } from './website-mailbox';
@@ -29,12 +31,6 @@ export function fixedPathsForCompany(domain: string, country?: string | null): r
   return resolveRuntimePacks({ markets: iso ? [iso] : [] }).l2RoleHints.legalPagePaths;
 }
 
-/** 同可注册域的裸域 ⇄ www. 互切。 */
-export function toggleWwwHost(host: string): string {
-  const lower = host.trim().toLowerCase();
-  return lower.startsWith('www.') ? lower.slice(4) : `www.${lower}`;
-}
-
 export function stripHtmlToVisibleText(html: string): string {
   return extractStructuredTeamPageText(html);
 }
@@ -47,6 +43,7 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
 export type GuessedPageProbeResult =
   | { kind: 'text'; text: string; html?: string }
   | { kind: 'skip_not_found' }
+  | { kind: 'blocked'; blockSignal?: BreakerDomainBlockReason }
   | { kind: 'fallback_browser'; finalUrl?: string };
 
 /**
@@ -57,6 +54,7 @@ export function extractPeopleUrlsFromSitemapXml(
   xml: string,
   host: string,
   scoreUrl: (url: string) => number,
+  verifiedOrigins?: readonly string[],
 ): Array<{ url: string; w: number }> {
   const normalizedRoot = host.trim().toLowerCase().replace(/^www\./u, '');
   if (!normalizedRoot || !xml) return [];
@@ -76,11 +74,10 @@ export function extractPeopleUrlsFromSitemapXml(
     try {
       const parsed = new URL(raw);
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
-      const candidateRoot = parsed.hostname.toLowerCase().replace(/^www\./u, '');
-      if (candidateRoot !== normalizedRoot) continue;
       parsed.search = '';
       parsed.hash = '';
       const cleanUrl = parsed.toString();
+      if (!isCompanyWebsitePageUrl(cleanUrl, normalizedRoot, verifiedOrigins)) continue;
       const w = scoreUrl(cleanUrl);
       if (w <= 0) continue;
       const dedupeKey = cleanUrl.toLowerCase().replace(/^https?:\/\/(www\.)?/u, '').replace(/\/$/u, '');
@@ -95,22 +92,58 @@ export function extractPeopleUrlsFromSitemapXml(
   return matches.slice(0, 4);
 }
 
-/** 轻量读取 `/sitemap.xml` 补齐真实人物页路径（404/非 XML 时静默返回空数组）。 */
+/** 轻量读取 `/sitemap.xml`（或 robots 宣告的 sitemap）补齐真实人物页路径（404/非 XML 时静默返回空数组）。 */
 export async function probeSitemapPeopleUrls(
   broker: ExecutionBroker,
-  host: string,
+  hostOrOrigin: string,
   toolCtx: ToolContext,
   scoreUrl: (url: string) => number,
+  options?: {
+    readonly companyDomain?: string;
+    readonly sitemapUrls?: readonly string[];
+    readonly verifiedOrigins?: readonly string[];
+    readonly domainHealth?: SourceDomainHealthTracker;
+    readonly onBlocked?: (signal: BreakerDomainBlockReason) => void;
+  },
 ): Promise<Array<{ url: string; w: number }>> {
+  const parsedOrigin = hostOrOrigin.startsWith('https://')
+    ? URL.parse(hostOrOrigin)?.origin
+    : `https://${hostOrOrigin}`;
+  if (!parsedOrigin) return [];
+  const domain = options?.companyDomain ?? new URL(parsedOrigin).hostname;
+  if (options?.domainHealth?.isDomainBlocked(domain)) return [];
+  const sitemapUrl =
+    options?.sitemapUrls?.find((u) => {
+      const parsed = URL.parse(u);
+      return Boolean(parsed && parsed.protocol === 'https:' && parsed.origin === parsedOrigin);
+    }) ?? `${parsedOrigin}/sitemap.xml`;
   try {
     const res = await broker.invoke<
-      { url: string },
-      { status?: number; ok?: boolean; text?: string }
-    >('http.get', { url: `https://${host}/sitemap.xml`, ...(toolCtx.signal ? { respectRobots: true } : {}) }, toolCtx);
+      { url: string; respectRobots?: true },
+      { status?: number; ok?: boolean; text?: string; finalUrl?: string; blocked?: string }
+    >('http.get', { url: sitemapUrl, ...(toolCtx.signal ? { respectRobots: true } : {}) }, toolCtx);
     const status = res.data?.status ?? 0;
-    if (status < 200 || status >= 300 || !res.data?.text) return [];
-    return extractPeopleUrlsFromSitemapXml(res.data.text, host, scoreUrl);
+    const outcome = classifyHttpGetHealthOutcome({
+      status,
+      ok: res.data?.ok,
+      blocked: res.data?.blocked,
+      html: res.data?.text,
+      url: res.data?.finalUrl || sitemapUrl,
+    });
+    if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
+      options?.domainHealth?.recordAttempt(domain, outcome);
+      options?.onBlocked?.(outcome.blockSignal);
+      return [];
+    }
+    if (res.data?.blocked || status < 200 || status >= 300 || !res.data?.text) return [];
+    return extractPeopleUrlsFromSitemapXml(
+      res.data.text,
+      domain,
+      scoreUrl,
+      options?.verifiedOrigins,
+    );
   } catch (err) {
+    if (findDomainCircuitBlockedError(err)) return [];
     if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return [];
   }
@@ -119,26 +152,55 @@ export async function probeSitemapPeopleUrls(
 /**
  * 对固定路径盲猜页先走轻量 `http.get`：
  *  - HTTP 400/404/410 明确不存在 → 直接跳过，绝不送进无头浏览器空耗数十秒；
+ *  - HTTP 401/403/429 或 WAF/验证码/登录墙或 robots 拒绝 → 立即停止，绝不回退浏览器重试；
  *  - HTTP 200 且剥离 HTML 后正文 ≥ HTTP_FIRST_MIN_CHARS → 直接使用，免开浏览器；
- *  - 薄 JS 壳 / 403 / 其余情况 → 回退 `crawl4ai.fetch`。
+ *  - 薄 JS 壳 → 回退 `crawl4ai.render` / `crawl4ai.fetch`。
  */
 export async function probeGuessedPeoplePageHttpFirst(
   broker: ExecutionBroker,
   url: string,
   toolCtx: ToolContext,
   useNavigationRecipe = false,
+  options?: {
+    readonly companyDomain?: string;
+    readonly verifiedOrigins?: readonly string[];
+    readonly domainHealth?: SourceDomainHealthTracker;
+    readonly onBlocked?: (signal: BreakerDomainBlockReason) => void;
+  },
 ): Promise<GuessedPageProbeResult> {
+  const targetDomain = options?.companyDomain ?? new URL(url).hostname;
+  if (options?.domainHealth?.isDomainBlocked(targetDomain)) {
+    return { kind: 'blocked', blockSignal: options.domainHealth.domainBlockReason(targetDomain) };
+  }
   try {
     const res = await broker.invoke<
-      { url: string },
-      { status?: number; ok?: boolean; text?: string; finalUrl?: string }
+      { url: string; respectRobots?: true },
+      { status?: number; ok?: boolean; text?: string; finalUrl?: string; blocked?: string }
     >('http.get', { url, ...(toolCtx.signal ? { respectRobots: true } : {}) }, toolCtx);
     const status = res.data?.status ?? 0;
-    if (status === 400 || status === 404 || status === 410) {
+    const outcome = classifyHttpGetHealthOutcome({
+      status,
+      ok: res.data?.ok,
+      blocked: res.data?.blocked,
+      html: res.data?.text,
+      url: res.data?.finalUrl || url,
+    });
+    if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
+      options?.domainHealth?.recordAttempt(targetDomain, outcome);
+      options?.onBlocked?.(outcome.blockSignal);
+      return { kind: 'blocked', blockSignal: outcome.blockSignal };
+    }
+    if (res.data?.blocked === 'robots_disallowed' || status === 400 || status === 404 || status === 410) {
+      return { kind: 'skip_not_found' };
+    }
+    if (res.data?.blocked) {
       return { kind: 'skip_not_found' };
     }
     if (status >= 200 && status < 300) {
-      if (!res.data.finalUrl || !isCompanyWebsitePageUrl(res.data.finalUrl, new URL(url).hostname)) {
+      if (
+        !res.data.finalUrl ||
+        !isCompanyWebsitePageUrl(res.data.finalUrl, targetDomain, options?.verifiedOrigins)
+      ) {
         return { kind: 'fallback_browser' };
       }
       const rawHtml = (res.data.text ?? '').slice(0, 3_000_000);
@@ -169,6 +231,9 @@ export async function probeGuessedPeoplePageHttpFirst(
     }
     return { kind: 'fallback_browser' };
   } catch (err) {
+    if (findDomainCircuitBlockedError(err)) {
+      return { kind: 'blocked', blockSignal: options?.domainHealth?.domainBlockReason(targetDomain) };
+    }
     if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return { kind: 'fallback_browser' };
   }

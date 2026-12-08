@@ -7,6 +7,7 @@ import {
   companyMayUseExternalProcessing,
   companyMayUseExternalProcessingReadOnly,
 } from '../company-suppression-gate';
+import { detectImportedBuyerInTx } from '../imported-buyer';
 import {
   readCompanyWebOrigins,
   sanitizeWebOriginsNamespace,
@@ -39,10 +40,11 @@ export interface LoadedCompanyWebOriginsRecord {
   readonly websiteUrl: string | null;
   readonly webOrigins: CompanyWebOriginsAttribute | undefined;
   readonly suppressed: boolean;
+  readonly isImportedBuyer: boolean;
 }
 
 /**
- * 在当前租户 `withWorkspace` 事务（`app_user` + FORCE RLS）内读取公司的 `web_origins` 与禁联状态。
+ * 在当前租户 `withWorkspace` 事务（`app_user` + FORCE RLS）内读取公司的 `web_origins`、禁联状态与导入买家标记。
  */
 export async function loadCompanyWebOriginsFromDb(
   tx: Prisma.TransactionClient,
@@ -57,6 +59,7 @@ export async function loadCompanyWebOriginsFromDb(
   const allowed =
     company.status !== 'SUPPRESSED' &&
     (await companyMayUseExternalProcessingReadOnly(tx, workspaceId, companyId));
+  const isImportedBuyer = await detectImportedBuyerInTx(tx, company.id, company.attributes);
   const attrs = jsonObject(company.attributes);
   const websiteUrl = typeof attrs.website_url === 'string' ? attrs.website_url : null;
   return {
@@ -65,6 +68,7 @@ export async function loadCompanyWebOriginsFromDb(
     websiteUrl,
     webOrigins: readCompanyWebOrigins(attrs),
     suppressed: !allowed,
+    isImportedBuyer,
   };
 }
 

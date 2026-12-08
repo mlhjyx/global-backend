@@ -12,6 +12,7 @@ import { controlledBrand, websiteGroupAffiliation, websiteGroupMaker, websiteGro
   type BuyerGroupInput, type ControlLink } from './buyer-group';
 import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
+import { collectVerifiedWebOrigins, getCompanyWebOriginReadView } from '../web-origin';
 import { ukRegistrationNumber } from './website-registration';
 import { isBuyerTermsPage } from './sales-page-links';
 import { websiteBuyerOperator } from './buyer-operator';
@@ -183,13 +184,19 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   input.onProgress?.(snapshot);
   const site = withFetchDeadline(source.signal, STREAMING_L1_BUYER_SITE_MS, async signal => {
     const dohCache: DohAnswerCache = new Map();
+    const verifiedOrigins = collectVerifiedWebOrigins(source.webOrigins);
+    const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+    const originView = getCompanyWebOriginReadView(source.webOrigins);
     const readPage = (url: string, tag: 'home' | 'about') =>
       fetchSalesEvidencePage({ ...source, signal }, url, mayMatchUrl, tag, { timeoutMs: STREAMING_L1_BUYER_PAGE_MS, dohCache });
-    const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
+    const homeUrl =
+      (originView?.usable && originView.entryUrl) ||
+      companyWebsiteSource(source.homepageUrl, source.domain, verifiedOriginsOpt) ||
+      'https://' + source.domain + '/';
     const retained = await measure('retainedPage', async () => {
       const seen = new Set<string>();
       for (const page of [...input.retainedPages ?? [], ...(input.page ? [input.page] : [])].slice(0, 4)) {
-        if (seen.has(page.url) || !companyWebsiteSource(page.url, source.domain) || !await mayMatchUrl(page.url)) continue;
+        if (seen.has(page.url) || !companyWebsiteSource(page.url, source.domain, verifiedOriginsOpt) || !await mayMatchUrl(page.url)) continue;
         signal.throwIfAborted();
         seen.add(page.url);
         pages.push(page);
@@ -211,7 +218,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     if (input.fetchCompanyPages === false && retained && !input.verifyLegal) return;
 
     let home = retained;
-    if (!home) {
+    if (!home && !(originView && originView.fresh && !originView.usable)) {
       try {
         home = await measure('home', () => readPage(homeUrl, 'home')) ?? retained;
         signal.throwIfAborted();
@@ -227,7 +234,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     if (!input.verifyGroup && hasRegistration) return;
     const seen = new Set(pages.map(page => page.url));
     const urls = (home?.links ?? []).map(link => link.url)
-      .filter(url => !seen.has(url) && companyWebsiteSource(url, source.domain));
+      .filter(url => !seen.has(url) && companyWebsiteSource(url, source.domain, verifiedOriginsOpt));
     const about = urls.find(url => ABOUT_PAGE.test(new URL(url).pathname));
     const legal = rankLegalPageLinks(urls);
     const disclosure = legal.find(page => page.kind === 'impressum')?.url ?? urls.find(isBuyerTermsPage) ?? legal[0]?.url;

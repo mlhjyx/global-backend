@@ -343,8 +343,8 @@ export interface Tool<I = unknown, O = unknown> {
 
 /** 从 input 里尽力提取一个域名（供 source_policy 闸门做合规检查；required 工具优先用 policyDomain）。 */
 export function extractToolGovernableDomain(input: unknown): string | null {
-  const v = input as { url?: string; domain?: string };
-  const raw = v?.url ?? v?.domain;
+  const v = input as { url?: string; seedUrl?: string | null; domain?: string };
+  const raw = v?.url ?? v?.seedUrl ?? v?.domain;
   if (!raw) return null;
   try {
     const u = raw.includes("://") ? new URL(raw) : new URL(`https://${raw}`);

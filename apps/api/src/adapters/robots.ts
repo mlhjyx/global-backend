@@ -109,6 +109,7 @@ interface RobotsRule {
   sitemaps?: string[];
   crawlDelayMs?: number;
   disallow: string[];
+  allow?: string[];
   known?: boolean;
   homepageOnly: boolean;
   fetchedAt: number;
@@ -181,6 +182,7 @@ async function loadRobots(
   if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
   let known = false;
   let disallow: string[] = [];
+  let allow: string[] = [];
   let homepageOnly = false;
   let sitemaps: string[] = [];
   let crawlDelayMs = 0;
@@ -204,7 +206,7 @@ async function loadRobots(
     finalPath = parsedFinal?.pathname;
     known = res.ok || res.status === 404 || res.status === 410;
     if (res.ok) {
-      ({ disallow, crawlDelayMs } = parseBotRules(res.text));
+      ({ disallow, allow, crawlDelayMs } = parseBotRules(res.text));
       sitemaps = advertisedSitemaps(finalOrigin ?? origin, res.text);
     } else if ([401, 403, 429].includes(res.status)) {
       disallow = ['/'];
@@ -252,6 +254,7 @@ async function loadRobots(
   const rule: RobotsRule = {
     known,
     disallow,
+    ...(allow.length > 0 ? { allow } : {}),
     sitemaps,
     crawlDelayMs,
     homepageOnly,
@@ -290,6 +293,7 @@ function parseBotRules(robotsText: string) {
   let crawlDelayMs = 0;
   const lines = robotsText.split(/\r?\n/).map((l) => l.replace(/#.*$/, '').trim());
   const disallow: string[] = [];
+  const allow: string[] = [];
   let inStar = false;
   let seenRuleInGroup = false;
   for (const line of lines) {
@@ -312,9 +316,33 @@ function parseBotRules(robotsText: string) {
       if (field === 'disallow' && inStar && value) {
         disallow.push(value);
       }
+      if (field === 'allow' && inStar && value) {
+        allow.push(value);
+      }
     }
   }
-  return { disallow, crawlDelayMs };
+  return { disallow, allow, crawlDelayMs };
+}
+
+/** RFC 9309 最长前缀匹配：`Allow` 与 `Disallow` 同时命中时取较长规则，等长时 `Allow` 优先；合成拦截规则始终拒绝。 */
+function isPathDisallowedByRule(rule: RobotsRule, path: string): boolean {
+  let longestDisallow = -1;
+  for (const pattern of rule.disallow) {
+    if (disallowsPath(pattern, path)) {
+      const octets = Buffer.byteLength(pattern, 'utf8');
+      if (octets > longestDisallow) longestDisallow = octets;
+    }
+  }
+  if (longestDisallow < 0) return false;
+  if (rule.blockReason) return true;
+  let longestAllow = -1;
+  for (const pattern of rule.allow ?? []) {
+    if (disallowsPath(pattern, path)) {
+      const octets = Buffer.byteLength(pattern, 'utf8');
+      if (octets > longestAllow) longestAllow = octets;
+    }
+  }
+  return longestDisallow > longestAllow;
 }
 
 /** Advertised same-origin roots only, never guessed or implicitly traversed. */
@@ -344,7 +372,7 @@ export function renderRobotsHeader(url: string): Record<string, string> {
   const parsed = new URL(url);
   if (matchedRobotsExceptionDomain(parsed.hostname)) return {};
   const rule = cachedRobotsRule(parsed.origin);
-  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
+  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs || (rule.allow && rule.allow.length > 0)) return {};
   const value = Buffer.from(JSON.stringify(rule.disallow)).toString('base64url');
   return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
 }
@@ -537,7 +565,7 @@ export async function evaluateRobotsAccess(
         crawlDelayMs: rule.crawlDelayMs ?? 0,
       };
     }
-    if (rule.disallow.some(pattern => disallowsPath(pattern, path))) {
+    if (isPathDisallowedByRule(rule, path)) {
       const reason: RobotsDenyReason =
         rule.egressCode === 'suppression_action_gate'
           ? 'action_denied'

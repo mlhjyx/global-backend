@@ -38,6 +38,7 @@ import {
   WebsiteProfileProvider,
   type WebsiteProfile,
 } from '../discovery/providers/website-profile.provider';
+import { readCompanyWebOrigins } from '../discovery/web-origin';
 import { loadRunProjectPage, scopeRunProjectEvidence } from '../discovery/website-profile/run-project-page';
 import { readProjectPageEvidence } from '../discovery/website-profile/project-page-evidence';
 import { targetCountryCodes } from '../discovery/search-localization';
@@ -378,6 +379,8 @@ export function createRun2PipelineActivities(deps: {
             icpContext: icpProductContext(setup.icp?.companyAttributes),
             contactPaths: setup.contactPaths,
             ...(setup.projectUrl ? { projectUrl: setup.projectUrl } : {}),
+            webOrigins: readCompanyWebOrigins(setup.company.attributes),
+            webOriginPrisma: deps.prisma,
           },
           {
             workspaceId: args.workspaceId,
@@ -670,6 +673,7 @@ export function createRun2PipelineActivities(deps: {
               domain: company.domain ?? undefined,
               country: company.country ?? undefined,
               region: company.region ?? undefined,
+              webOrigins: readCompanyWebOrigins(company.attributes),
             },
             {
               ...ctx,

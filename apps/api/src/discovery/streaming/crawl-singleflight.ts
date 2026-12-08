@@ -108,7 +108,13 @@ export class CrawlSingleflight {
   async run<T>(
     domain: string,
     work: () => Promise<T>,
-    opts: { readonly skip?: boolean; readonly signal?: AbortSignal; readonly workspaceId?: string; readonly isValidResult?: (value: unknown) => value is T } = {},
+    opts: {
+      readonly skip?: boolean;
+      readonly signal?: AbortSignal;
+      readonly workspaceId?: string;
+      readonly isValidResult?: (value: unknown) => value is T;
+      readonly sanitizeForRedis?: (value: T) => unknown;
+    } = {},
   ): Promise<SingleflightRunOutcome<T>> {
     const host = normalizeDomainKey(domain);
     const key = opts.workspaceId ? `${opts.workspaceId}:${host}` : host;
@@ -135,7 +141,7 @@ export class CrawlSingleflight {
       if (!this.redis) {
         return { value: await work(), coalesced: false, leader: true, fallbackReason: 'redis_unavailable' };
       }
-      return this.runDistributed(key, work, opts.isValidResult, opts.signal);
+      return this.runDistributed(key, work, opts.isValidResult, opts.signal, opts.sanitizeForRedis);
     };
 
     const promise = execute();
@@ -156,6 +162,7 @@ export class CrawlSingleflight {
     work: () => Promise<T>,
     isValidResult?: (value: unknown) => value is T,
     signal?: AbortSignal,
+    sanitizeForRedis?: (value: T) => unknown,
   ): Promise<SingleflightRunOutcome<T>> {
     const redis = this.redis!;
     const lockKey = `${KEY_PREFIX}:lock:${domainKey}`;
@@ -196,7 +203,8 @@ export class CrawlSingleflight {
       try {
         const value = await work();
         try {
-          await redis.set(resultKey, JSON.stringify(value), 'PX', this.resultTtlMs);
+          const payload = sanitizeForRedis ? sanitizeForRedis(value) : value;
+          await redis.set(resultKey, JSON.stringify(payload), 'PX', this.resultTtlMs);
         } catch {
           // Best-effort result publish; never fail the leader crawl.
         }

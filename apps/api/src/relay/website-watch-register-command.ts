@@ -208,6 +208,20 @@ export async function dispatchWebsiteWatchRegisterCommand(
       continue;
     }
 
+    const originView = deps.runState?.readCompanyWebOrigin
+      ? await deps.runState
+          .readCompanyWebOrigin(ev.workspaceId, company.companyId)
+          .catch(() => null)
+      : null;
+    if (originView?.fresh && !originView.usable) {
+      skipped += 1;
+      continue;
+    }
+    const watchEntryUrl =
+      originView?.usable && originView.entryUrl
+        ? originView.entryUrl
+        : `https://${company.domain}/`;
+
     try {
       await deps.platformWriter.monitoredSource.create({
         data: {
@@ -216,7 +230,7 @@ export async function dispatchWebsiteWatchRegisterCommand(
           label: `${company.domain} 官网监控`,
           config: {
             company: { name: company.domain, domain: company.domain },
-            pages: [{ url: `https://${company.domain}/`, kind: 'generic' }],
+            pages: [{ url: watchEntryUrl, kind: 'generic' }],
           } as unknown as Prisma.InputJsonValue,
           cadence: {
             kind: 'fixed',

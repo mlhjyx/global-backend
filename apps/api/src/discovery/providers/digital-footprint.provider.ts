@@ -7,8 +7,12 @@ import {
 } from '../provider-contract';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlHtmlResult } from '../../adapters/web-crawler';
-import { isAllowedByRobots } from '../../adapters/robots';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
+import {
+  getCompanyWebOriginReadView,
+  resolveWebOriginViaBroker,
+} from '../web-origin';
 import { inspectPassiveDns, type PassiveDnsSummary } from './passive-dns';
 
 const PARSER_VERSION = 'digital-footprint/v1';
@@ -36,18 +40,40 @@ export class DigitalFootprintProvider implements CompanyEnrichmentAdapter {
       console.warn('[digital_footprint] skip: broker unavailable (fail-closed, no raw egress)');
       return miss();
     }
-    const base = `https://${input.domain}/`;
-    // robots 早跳过（robots.ts 有缓存；crawl4ai.render 工具内亦权威强制）
-    if (
-      !(await isAllowedByRobots(base, {
-        authorizeExternalAction: ctx.authorizeExternalAction,
-      }).catch(() => false))
-    )
-      return miss();
+    const toolCtx: ToolContext = { ...ctx, purpose: ['discovery', 'enrichment'] };
+    let base: string;
+    let canPreResolve = false;
+    const cachedView = getCompanyWebOriginReadView(input.webOrigins);
+    if (cachedView?.fresh) {
+      if (!cachedView.usable || !cachedView.entryUrl) return miss();
+      base = cachedView.entryUrl;
+    } else {
+      try {
+        const resolved = await resolveWebOriginViaBroker({
+          broker: this.deps.broker,
+          toolContext: toolCtx,
+          domain: input.domain,
+          existingWebOrigins: input.webOrigins,
+        });
+        if (resolved.kind !== 'resolved' || resolved.entry.status !== 'LIVE' || !resolved.entry.entryUrl) {
+          return miss();
+        }
+        base = resolved.entry.entryUrl;
+        canPreResolve =
+          resolved.source === 'live_probe' || Boolean(resolved.prefetchedHomepage);
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+        if (error instanceof ToolPolicyDenied) return miss();
+        return miss();
+      }
+    }
 
-    const toolCtx: ToolContext = { ...ctx };
     const page = await this.deps.broker
-      .invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>('crawl4ai.render', { url: base }, toolCtx)
+      .invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+        'crawl4ai.render',
+        { url: base },
+        { ...toolCtx, ...(canPreResolve ? { preResolvedRenderUrl: base } : {}) },
+      )
       .catch((error) => {
         if (isExecutionControlError(error)) throw error;
         return null;

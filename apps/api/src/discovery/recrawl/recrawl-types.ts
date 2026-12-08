@@ -59,6 +59,7 @@ export const PAID_EMAIL_VERIFIER_KEYS: ReadonlySet<string> = new Set([
  */
 export const FREE_RECRAWL_TOOL_IDS = Object.freeze([
   'http.get',
+  'web_origin.resolve',
   'crawl4ai.fetch',
   'crawl4ai.render',
   'searxng.search',

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '@prisma/client';
+import { registrableSiteDomain } from '../../adapters/same-site-redirect';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -46,6 +47,14 @@ import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
 } from '../streaming/raw-http-extractor';
+import {
+  isWebOriginEntryShareable,
+  readCompanyWebOrigins,
+  resolveWebOriginSeedInfo,
+  sanitizeWebOriginsNamespace,
+  type PrefetchedHomepageResult,
+} from '../web-origin';
+import { detectImportedBuyerInTx } from '../imported-buyer';
 import type { ObjectiveCompanyProfile } from '../streaming/shared-pool-recall.port';
 import { freshDeliveryProfile } from '../../temporal/streaming-delivery-facts';
 import { persistStreamingExtractionFacts } from '../../temporal/streaming-extraction-persist';
@@ -327,9 +336,31 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     socialLinks: safeSocialLinks,
   };
 
+  // M1：跨空间客观缓存只保留标准裸域（https://<可注册域>/）且可共享的 primary，绝不携带租户私有种子或 alternates。
+  const rawWebOrigins = sanitizeWebOriginsNamespace(extraction.webOrigins);
+  const regDomain = registrableSiteDomain(extraction.domain);
+  const standardApexSeed = regDomain ? `https://${regDomain}/` : null;
+  const shareablePrimary =
+    rawWebOrigins &&
+    standardApexSeed &&
+    rawWebOrigins.primary.seedUrl === standardApexSeed &&
+    isWebOriginEntryShareable(rawWebOrigins.primary)
+      ? rawWebOrigins.primary
+      : undefined;
+  const safeWebOrigins = shareablePrimary
+    ? sanitizeWebOriginsNamespace({
+        schemaVersion: rawWebOrigins!.schemaVersion,
+        primary: shareablePrimary,
+      })
+    : undefined;
+  const fallbackApexHomepage =
+    standardApexSeed ?? `https://${normalizeDomain(extraction.domain) ?? extraction.domain}/`;
+  const safeHomepageUrl = rawWebOrigins
+    ? (shareablePrimary?.entryUrl ?? fallbackApexHomepage)
+    : extraction.homepageUrl;
   const sanitized: Record<string, unknown> = {
     domain: extraction.domain,
-    homepageUrl: extraction.homepageUrl,
+    homepageUrl: safeHomepageUrl,
     fetchMethod: extraction.fetchMethod,
     usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
     usedWwwRetry: extraction.usedWwwRetry,
@@ -346,6 +377,7 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     statutoryDirectors: undefined,
     passiveDns: undefined,
     ...(extraction.websiteIdentity ? { websiteIdentity: extraction.websiteIdentity } : {}),
+    ...(safeWebOrigins ? { webOrigins: safeWebOrigins, webOrigin: safeWebOrigins.primary } : {}),
     jsonLd: {
       ...extraction.jsonLd,
       emails: [],
@@ -354,7 +386,7 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
       socialLinks: safeJsonLdSocialLinks,
     },
     channels: safeChannels,
-    pagesFetched: [...extraction.pagesFetched],
+    pagesFetched: rawWebOrigins && !shareablePrimary ? [] : [...extraction.pagesFetched],
     failureReason: extraction.failureReason,
   };
   if (safeImpressum && Object.keys(safeImpressum).length > 0) {
@@ -1097,12 +1129,18 @@ export class CompanyRecrawlService {
         where: { key: 'decision_maker' },
         select: { config: true },
       });
+      const isImportedBuyer = await detectImportedBuyerInTx(
+        tx,
+        target.companyId,
+        snapshot.attributes,
+      );
       return {
         kind: 'ready' as const,
         snapshot,
         phones: phones.map((p) => p.value),
         linked,
         dmConfig: dmProvider?.config,
+        isImportedBuyer,
       };
     });
 
@@ -1264,6 +1302,8 @@ export class CompanyRecrawlService {
         if (aborted) return aborted;
       }
 
+      let l1PrefetchedHomepage: PrefetchedHomepageResult | undefined;
+
       // Step 3: Website objective profile extraction + single-path #1345 F1 4-tier promotion (zero-PII domain cache).
       if (sourceSet.has('website')) {
         const normDomain = before.domain ? normalizeDomain(before.domain) : null;
@@ -1276,74 +1316,125 @@ export class CompanyRecrawlService {
           });
         } else {
           ctx.costTracker.assertWithinCap();
-          let cached = ctx.objectiveWebsiteCache.get(normDomain);
-          if (cached) {
-            objectiveProfileReused = true;
-            ctx.onObjectiveCacheHit();
-          } else {
-            let pending = ctx.objectiveWebsiteInFlight.get(normDomain);
-            if (!pending) {
-              pending = (async (): Promise<CachedObjectiveWebsiteResult | null> => {
-                const extraction = await extractCompanyWebsiteStreaming({
-                  broker: ctx.guardedBroker,
-                  workspaceId: target.workspaceId,
-                  companyId: target.companyId,
-                  runId: companyRunId,
-                  domain: normDomain,
-                  country: before.country,
-                  authorizeExternalAction,
-                  signal: ctx.signal,
-                });
-                if (!extraction || extraction.pagesFetched.length === 0) return null;
-                let objectiveProfile: ObjectiveCompanyProfile | null = null;
-                try {
-                  const objOutcome = await extractObjectiveCompanyProfile({
-                    gateway: ctx.meteredGateway,
-                    workspaceId: target.workspaceId,
-                    runId: companyRunId,
-                    companyId: target.companyId,
-                    domain: normDomain,
-                    knownName: before.name,
-                    knownCountry: before.country,
-                    knownIndustry: before.industry,
-                    extraction,
-                    authorizeExternalAction,
-                    signal: ctx.signal,
-                  });
-                  objectiveProfile = objOutcome.profile;
-                } catch (error) {
-                  if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
-                    throw error;
-                  }
-                }
-                const safeExtraction = stripPiiForCrossWorkspaceObjectiveCache(
-                  extraction,
-                  before.country,
-                );
-                const safeEntry: CachedObjectiveWebsiteResult = {
-                  extraction: safeExtraction,
-                  objectiveProfile: stripPiiForCrossWorkspaceObjectiveProfile(
-                    objectiveProfile,
-                    normDomain,
-                    before.country,
-                    safeExtraction.channels.phoneContexts,
-                  ),
-                  observedAtIso: extraction.overviewPage?.fetchedAt ?? new Date().toISOString(),
-                };
-                ctx.objectiveWebsiteCache.set(normDomain, safeEntry);
-                return safeEntry;
-              })();
-              ctx.objectiveWebsiteInFlight.set(normDomain, pending);
-              try {
-                cached = (await pending) ?? undefined;
-              } finally {
-                ctx.objectiveWebsiteInFlight.delete(normDomain);
+          const existingWebOrigins = readCompanyWebOrigins(before.attributes);
+          const websiteUrlSeed =
+            typeof before.attributes.website_url === 'string' &&
+            before.attributes.website_url.trim()
+              ? before.attributes.website_url.trim()
+              : undefined;
+          const seedInfo = resolveWebOriginSeedInfo(normDomain, websiteUrlSeed);
+          const existingPrimaryIsPrivateSeed = Boolean(
+            existingWebOrigins &&
+              seedInfo.siteDomain &&
+              existingWebOrigins.primary.seedUrl !== `https://${seedInfo.siteDomain}/`,
+          );
+          // M1 + M2：只有「非导入买家 + 标准裸域种子」才能读写跨空间客观缓存，防止租户私有种子或导入买家泄漏到其他空间。
+          const canUseCrossWorkspaceObjectiveCache =
+            !precheck.isImportedBuyer &&
+            seedInfo.isStandardApexSeed &&
+            !existingPrimaryIsPrivateSeed;
+
+          const runWebsiteExtraction = async (): Promise<{
+            extraction: StreamingCompanyExtraction;
+            objectiveProfile: ObjectiveCompanyProfile | null;
+            observedAtIso: string;
+          } | null> => {
+            const extraction = await extractCompanyWebsiteStreaming({
+              broker: ctx.guardedBroker,
+              workspaceId: target.workspaceId,
+              companyId: target.companyId,
+              runId: companyRunId,
+              domain: normDomain,
+              country: before.country,
+              ...(websiteUrlSeed ? { homepageUrl: websiteUrlSeed } : {}),
+              ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
+              webOriginPrisma: this.deps.appPrisma,
+              isImportedBuyer: precheck.isImportedBuyer,
+              authorizeExternalAction,
+              signal: ctx.signal,
+            });
+            if (extraction?.prefetchedHomepage) {
+              l1PrefetchedHomepage = extraction.prefetchedHomepage;
+            }
+            if (!extraction || extraction.pagesFetched.length === 0) return null;
+            let objectiveProfile: ObjectiveCompanyProfile | null = null;
+            try {
+              const objOutcome = await extractObjectiveCompanyProfile({
+                gateway: ctx.meteredGateway,
+                workspaceId: target.workspaceId,
+                runId: companyRunId,
+                companyId: target.companyId,
+                domain: normDomain,
+                knownName: before.name,
+                knownCountry: before.country,
+                knownIndustry: before.industry,
+                extraction,
+                authorizeExternalAction,
+                signal: ctx.signal,
+              });
+              objectiveProfile = objOutcome.profile;
+            } catch (error) {
+              if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
+                throw error;
               }
+            }
+            return {
+              extraction,
+              objectiveProfile,
+              observedAtIso: extraction.overviewPage?.fetchedAt ?? new Date().toISOString(),
+            };
+          };
+
+          let cached: CachedObjectiveWebsiteResult | undefined;
+          if (!canUseCrossWorkspaceObjectiveCache) {
+            const localResult = await runWebsiteExtraction();
+            if (localResult) {
+              cached = {
+                extraction: localResult.extraction,
+                objectiveProfile: localResult.objectiveProfile,
+                observedAtIso: localResult.observedAtIso,
+              };
+            }
+          } else {
+            cached = ctx.objectiveWebsiteCache.get(normDomain);
+            if (cached) {
+              objectiveProfileReused = true;
+              ctx.onObjectiveCacheHit();
             } else {
-              cached = (await pending) ?? undefined;
-              if (cached) {
-                objectiveProfileReused = true;
-                ctx.onObjectiveCacheHit();
+              let pending = ctx.objectiveWebsiteInFlight.get(normDomain);
+              if (!pending) {
+                pending = (async (): Promise<CachedObjectiveWebsiteResult | null> => {
+                  const res = await runWebsiteExtraction();
+                  if (!res) return null;
+                  const safeExtraction = stripPiiForCrossWorkspaceObjectiveCache(
+                    res.extraction,
+                    before.country,
+                  );
+                  const safeEntry: CachedObjectiveWebsiteResult = {
+                    extraction: safeExtraction,
+                    objectiveProfile: stripPiiForCrossWorkspaceObjectiveProfile(
+                      res.objectiveProfile,
+                      normDomain,
+                      before.country,
+                      safeExtraction.channels.phoneContexts,
+                    ),
+                    observedAtIso: res.observedAtIso,
+                  };
+                  ctx.objectiveWebsiteCache.set(normDomain, safeEntry);
+                  return safeEntry;
+                })();
+                ctx.objectiveWebsiteInFlight.set(normDomain, pending);
+                try {
+                  cached = (await pending) ?? undefined;
+                } finally {
+                  ctx.objectiveWebsiteInFlight.delete(normDomain);
+                }
+              } else {
+                cached = (await pending) ?? undefined;
+                if (cached) {
+                  objectiveProfileReused = true;
+                  ctx.onObjectiveCacheHit();
+                }
               }
             }
           }
@@ -1427,12 +1518,14 @@ export class CompanyRecrawlService {
             if (abortedBefore) return abortedBefore;
             if (!(await authorizeExternalAction())) break;
             try {
+              const snapWebOrigins = readCompanyWebOrigins(enrichSetup.snap.attributes);
               const res = await provider.enrichCompany(
                 {
                   name: enrichSetup.snap.name,
                   domain: enrichSetup.snap.domain ?? undefined,
                   country: enrichSetup.snap.country ?? undefined,
                   region: enrichSetup.snap.region ?? undefined,
+                  ...(snapWebOrigins ? { webOrigins: snapWebOrigins } : {}),
                   ...identity,
                 },
                 {
@@ -1553,6 +1646,7 @@ export class CompanyRecrawlService {
                 companyId: target.companyId,
                 lawfulBasis,
                 binding,
+                ...(l1PrefetchedHomepage ? { prefetchedHomepage: l1PrefetchedHomepage } : {}),
                 audit: {
                   actorId: `recrawl:${batchId}`,
                   actorKind: 'system',

@@ -18,6 +18,7 @@ import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navig
 import { evidenceBlocksEnabled, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { persistVersionedWebsiteClaims } from '../company/website-claim-persistence';
+import { classifySellerWebsiteChannel } from '../company/seller-source-allowlist';
 import { lockCompanyProfile } from '../company/understanding-state';
 import {
   HOME_DRAFT_SOURCE_PREFIX,
@@ -30,7 +31,8 @@ import { extractHttpFirstPageFromHtml, isHttpFirstFatalError } from '../adapters
 import { extractHomepageMarkdown, hasHomepageBody } from '../company/understanding-homepage';
 import { describeWebsiteIndustry } from '../company/understanding-industry';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
-import type { ExecutionBroker } from '../tools/tool-contract';
+import type { ExecutionBroker, ToolContext } from '../tools/tool-contract';
+import { resolveWebOriginViaBroker } from '../discovery/web-origin';
 import {
   extractSameSiteLinks,
   extractSellerWebsiteLinks,
@@ -144,6 +146,8 @@ export interface CrawledPage extends SellerWebsiteLink {
   text: string;
   durableReceipt?: DurableExecutionReceipt;
   modelText?: string;
+  /** 抓取侧解析确认的规范站点 origin（只用于证据归属，不改 profile.website 命令校验）。 */
+  verifiedOrigin?: string;
 }
 
 interface CatalogRenderResult {
@@ -291,6 +295,7 @@ export function createUnderstandingActivities(deps: {
     companyId: string,
     accountKey: string,
     signal = activityCancellationSignal(),
+    extraContext?: Pick<ToolContext, 'preResolvedRenderUrl'>,
   ) => {
     if (!deps.broker) throw new Error('understanding: broker unavailable (fail-closed, no raw egress)');
     const attemptId = attemptCorrelationId();
@@ -302,9 +307,76 @@ export function createUnderstandingActivities(deps: {
       runId: accountKey,
       artifactSubject: sellerSubject(companyId),
       signal,
+      ...(extraContext ?? {}),
     }).catch((error: unknown) => {
       throw policyDenialFailure(error) ?? error;
     });
+  };
+
+  const resolveSellerFetchOrigin = async (
+    website: string,
+    workspaceId: string,
+    companyId: string,
+    accountKey: string,
+    signal = activityCancellationSignal(),
+  ): Promise<{ targetUrl: string; verifiedOrigin?: string; preResolved?: boolean }> => {
+    // M4：Alibaba/1688 等平台店铺链接不做官网入口解析，原样保留卖家店铺路径。
+    if (classifySellerWebsiteChannel(website) !== 'official_website') {
+      return { targetUrl: website };
+    }
+    const parsed = URL.parse(website);
+    if (!parsed || !deps.broker) return { targetUrl: website };
+    const hasNonRootPathOrQuery =
+      (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search !== '';
+    const attemptId = attemptCorrelationId();
+    try {
+      const resolved = await resolveWebOriginViaBroker({
+        broker: deps.broker,
+        toolContext: {
+          workspaceId,
+          taskContractId: 'company_understanding.extract_claims',
+          correlationId: attemptId ? `${website}#web-origin#${attemptId}` : `${website}#web-origin`,
+          purpose: ['discovery', 'enrichment'],
+          runId: accountKey,
+          artifactSubject: sellerSubject(companyId),
+          signal,
+        },
+        domain: parsed.hostname,
+        seedUrl: website,
+        prefetchHomepageHtml: false,
+        skipSharedCache: true,
+      });
+      if (resolved.kind !== 'resolved') {
+        return { targetUrl: website };
+      }
+      if (resolved.entry.status === 'ROBOTS_DISALLOWED') {
+        throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
+      }
+      if (resolved.entry.status === 'LIVE' && resolved.entry.canonicalOrigin) {
+        // M4：官网种子带非根路径时，解析结果只用来规范协议与主机，保留卖家原路径；根路径才使用 entryUrl。
+        const targetUrl = hasNonRootPathOrQuery
+          ? `${resolved.entry.canonicalOrigin}${parsed.pathname}${parsed.search}`
+          : (resolved.entry.entryUrl ?? `${resolved.entry.canonicalOrigin}/`);
+        return {
+          targetUrl,
+          verifiedOrigin: resolved.entry.canonicalOrigin,
+          // S2：仅在本次 live_probe 且未改回原路径时传 preResolvedRenderUrl。
+          preResolved:
+            !hasNonRootPathOrQuery &&
+            resolved.source === 'live_probe' &&
+            targetUrl === resolved.entry.entryUrl,
+        };
+      }
+      return { targetUrl: website };
+    } catch (error) {
+      if (error instanceof ApplicationFailure) throw error;
+      const denied = policyDenialFailure(error);
+      if (denied) throw denied;
+      if (isExecutionControlError(error) || isHttpFirstFatalError(error) || signal?.aborted) {
+        throw error;
+      }
+      return { targetUrl: website };
+    }
   };
 
   const crawlViaBroker = async (
@@ -371,29 +443,55 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     signal = activityCancellationSignal(),
   ): Promise<CrawledPage> => {
+    const resolvedOrigin = await resolveSellerFetchOrigin(
+      website,
+      workspaceId,
+      companyId,
+      accountKey,
+      signal,
+    );
+    const targetWebsite = resolvedOrigin.targetUrl;
+    const verifiedOrigin = resolvedOrigin.verifiedOrigin;
+    const originMeta = verifiedOrigin ? { verifiedOrigin } : {};
+
     if (evidenceVersion === 1) {
-      const page = await crawlViaBroker(workspaceId, companyId, website, accountKey, true, signal, evidenceVersion);
-      if (page.modelText?.trim() || page.text.includes('## Page navigation\n')) return page;
+      const page = await crawlViaBroker(workspaceId, companyId, targetWebsite, accountKey, true, signal, evidenceVersion);
+      if (page.modelText?.trim() || page.text.includes('## Page navigation\n')) {
+        return { ...page, ...originMeta };
+      }
       signal?.throwIfAborted();
       throw ApplicationFailure.nonRetryable('The homepage has no admitted website content', 'EMPTY_HOMEPAGE_CONTENT');
     }
     const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
-      'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
+      'crawl4ai.fetch', { url: targetWebsite, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
     );
-    const primary = { url: website, text: fetched.data.text, durableReceipt: fetched.durableReceipt };
+    const primary: CrawledPage = {
+      url: targetWebsite,
+      text: fetched.data.text,
+      durableReceipt: fetched.durableReceipt,
+      ...originMeta,
+    };
     if (hasHomepageBody(primary.text)) return primary;
     // A timed-out fetch degrades to empty text; do not spend another broker call.
     signal?.throwIfAborted();
 
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey, signal,
+        'crawl4ai.render',
+        { url: targetWebsite, spaMode: true },
+        workspaceId,
+        companyId,
+        accountKey,
+        signal,
+        resolvedOrigin.preResolved ? { preResolvedRenderUrl: targetWebsite } : undefined,
       );
       if (rendered.data.robotsBlocked) {
         throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
       }
-      const text = extractHomepageMarkdown(rendered.data.html, website);
-      if (hasHomepageBody(text)) return { url: website, text, durableReceipt: rendered.durableReceipt };
+      const text = extractHomepageMarkdown(rendered.data.html, targetWebsite);
+      if (hasHomepageBody(text)) {
+        return { url: targetWebsite, text, durableReceipt: rendered.durableReceipt, ...originMeta };
+      }
     } catch (error) {
       if (error instanceof ApplicationFailure || isExecutionControlError(error) ||
           isHttpFirstFatalError(error) || signal?.aborted) throw error;
@@ -401,19 +499,19 @@ export function createUnderstandingActivities(deps: {
     }
 
     const raw = await invokeCrawl<HttpGetInput, HttpGetOutput>(
-      'http.get', { url: website, respectRobots: true }, workspaceId, companyId, accountKey, signal,
+      'http.get', { url: targetWebsite, respectRobots: true }, workspaceId, companyId, accountKey, signal,
     );
     if (raw.data.blocked === 'robots_disallowed') {
       throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
     }
-    const text = raw.data.ok ? extractHomepageMarkdown(raw.data.text, website) : '';
+    const text = raw.data.ok ? extractHomepageMarkdown(raw.data.text, targetWebsite) : '';
     if (!hasHomepageBody(text)) {
       throw ApplicationFailure.nonRetryable(
         'The homepage has no readable content after fetching, rendering and reading raw HTML',
         'EMPTY_HOMEPAGE_CONTENT',
       );
     }
-    return { url: website, text, durableReceipt: raw.durableReceipt };
+    return { url: targetWebsite, text, durableReceipt: raw.durableReceipt, ...originMeta };
   };
 
   const acknowledgeProfileNoop = async (
@@ -530,7 +628,8 @@ export function createUnderstandingActivities(deps: {
       const { page } = args;
       const quotes = websiteDraftQuotes(page.modelText ?? '');
       const sourceUrl = publicEvidenceSourceUrl(page.url);
-      if (!quotes.length || !sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)) return false;
+      const verifiedOrigins = page.verifiedOrigin ? [page.verifiedOrigin] : undefined;
+      if (!quotes.length || !sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname, verifiedOrigins)) return false;
       return withUnderstandingWrite(args, async tx => {
         const claims = quotes.map(quote => ({ type: 'company_fact', statement: quote, evidence: quote, confidence: 1 }));
         const result = await persistVersionedWebsiteClaims(tx, args, [{ url: sourceUrl, claims }], { draft: true });
@@ -616,6 +715,7 @@ export function createUnderstandingActivities(deps: {
           url: args.evidenceVersion === 1 ? crawled.url : args.website,
           text: compactWorkflowPageText(crawled.text, maxChars).text,
           ...(crawled.modelText !== undefined ? { modelText: crawled.modelText } : {}),
+          ...(crawled.verifiedOrigin ? { verifiedOrigin: crawled.verifiedOrigin } : {}),
           ...(crawled.durableReceipt
             ? { durableReceipt: crawled.durableReceipt }
             : {}),
@@ -1108,10 +1208,21 @@ export function createUnderstandingActivities(deps: {
       args: UnderstandingInput & { pages: CrawledPage[] },
     ): Promise<{ contactCount: number }> {
       await requireCommand(args);
+      const verifiedOrigins = [
+        ...new Set(
+          args.pages
+            .map((page) => page.verifiedOrigin)
+            .filter((origin): origin is string => Boolean(origin)),
+        ),
+      ];
       const contacts = args.evidenceVersion === 1
         ? [...new Map(args.pages.flatMap(page => {
           const sourceUrl = publicEvidenceSourceUrl(page.url);
-          return sourceUrl && isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)
+          return sourceUrl && isCompanyWebsitePageUrl(
+            sourceUrl,
+            new URL(args.website).hostname,
+            verifiedOrigins.length ? verifiedOrigins : undefined,
+          )
             ? readSellerPublicContacts(page.text, sourceUrl) : [];
         }).map(contact => [`${contact.type}:${contact.value.toLowerCase()}`, contact])).values()].slice(0, 30)
         : extractPublicContacts(args.pages);

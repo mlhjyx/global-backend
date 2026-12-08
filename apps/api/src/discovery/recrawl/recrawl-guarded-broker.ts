@@ -119,6 +119,7 @@ function extractTargetUrlOrDomain(toolId: string, input: unknown): string | null
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const rec = input as Record<string, unknown>;
     if (typeof rec.url === 'string' && rec.url.trim()) return rec.url.trim();
+    if (typeof rec.seedUrl === 'string' && rec.seedUrl.trim()) return rec.seedUrl.trim();
     if (typeof rec.domain === 'string' && rec.domain.trim()) return rec.domain.trim();
   }
   return null;
@@ -127,6 +128,7 @@ function extractTargetUrlOrDomain(toolId: string, input: unknown): string | null
 function isUrlFetchTool(toolId: string): boolean {
   return (
     toolId === 'http.get' ||
+    toolId === 'web_origin.resolve' ||
     toolId === 'crawl4ai.fetch' ||
     toolId === 'crawl4ai.render' ||
     toolId === 'social.fetch'
@@ -458,6 +460,44 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         url: target,
       });
       this.domainHealth.recordAttempt(target, outcome);
+      return;
+    }
+    if (toolId === 'web_origin.resolve') {
+      const entry =
+        rec.entry && typeof rec.entry === 'object' && !Array.isArray(rec.entry)
+          ? (rec.entry as Record<string, unknown>)
+          : null;
+      const status = typeof entry?.status === 'string' ? entry.status : null;
+      const detail = typeof entry?.statusDetail === 'string' ? entry.statusDetail : '';
+      if (status === 'LIVE') {
+        this.domainHealth.recordAttempt(target, {
+          succeeded: true,
+          denied: false,
+          blockSignal: 'none',
+        });
+      } else if (status === 'ROBOTS_DISALLOWED') {
+        this.domainHealth.recordAttempt(target, outcomeFromBlockSignal('robots'));
+      } else if (status === 'HTTP_BLOCKED') {
+        const sig: SourceDomainBlockSignal =
+          detail === 'http_401'
+            ? 'http_401'
+            : detail === 'http_429'
+              ? 'http_429'
+              : detail === 'waf_captcha'
+                ? 'captcha'
+                : detail === 'waf_login_wall'
+                  ? 'login_wall'
+                  : detail.startsWith('waf_')
+                    ? 'waf'
+                    : 'http_403';
+        this.domainHealth.recordAttempt(target, outcomeFromBlockSignal(sig));
+      } else if (status) {
+        this.domainHealth.recordAttempt(target, {
+          succeeded: false,
+          denied: false,
+          blockSignal: 'none',
+        });
+      }
       return;
     }
     if (toolId === 'crawl4ai.render') {

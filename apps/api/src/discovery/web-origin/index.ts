@@ -10,6 +10,7 @@ export {
   WEB_ORIGIN_SHARED_CACHE_STATUSES,
   WEB_ORIGIN_SITE_KINDS,
   WEB_ORIGIN_TTL_MS,
+  WEB_ORIGIN_UNREACHABLE_BACKOFF_THRESHOLD,
   WEB_ORIGINS_SCHEMA_VERSION,
   type CompanyWebOriginReadView,
   type CompanyWebOriginsAttribute,
@@ -26,6 +27,7 @@ export {
 } from './web-origin-types';
 
 export {
+  clampWebOriginEntryValidity,
   collectVerifiedWebOrigins,
   computeWebOriginExpiresAt,
   computeWebOriginTtlMs,
@@ -53,6 +55,9 @@ export {
 } from './web-origin-store';
 
 export {
+  closeDefaultWebOriginSharedCache,
+  createWebOriginSharedCacheFromEnv,
+  getDefaultWebOriginSharedCache,
   InMemoryWebOriginSharedCache,
   RedisWebOriginSharedCache,
   WebOriginSingleflight,
@@ -62,14 +67,19 @@ export {
 } from './web-origin-cache';
 
 export {
+  applyWebOriginFailureHistory,
+  blockSignalToPassiveReResolveTrigger,
   buildObservedHttpBlockedEntry,
+  buildUpdatedCompanyWebOrigins,
   CompanyWebOriginResolver,
   createWebOriginDependenciesFromToolContext,
+  didWebOriginUseWwwFallback,
   ensureCompanyWebOrigin,
   isHttpBlockTrigger,
   isParkedHomepageHtml,
   reResolveCompanyWebOriginOnFailure,
   resolveWebOriginFromSeed,
+  resolveWebOriginSeedInfo,
   shouldTriggerPassiveReResolve,
   WebOriginCallerPolicyError,
   type EnsureCompanyWebOriginInput,
@@ -81,3 +91,14 @@ export {
   type WebOriginToolContext,
   type WorkspacePrismaPort,
 } from './company-web-origin-resolver';
+
+export {
+  ensureCompanyWebOriginViaBroker,
+  reResolveCompanyWebOriginViaBroker,
+  resolveWebOriginViaBroker,
+  WEB_ORIGIN_RESOLVE_TOOL_ID,
+  type EnsureCompanyWebOriginViaBrokerInput,
+  type ReResolveCompanyWebOriginViaBrokerInput,
+  type WebOriginResolveToolInput,
+  type WebOriginResolveToolOutput,
+} from './web-origin-broker';

@@ -69,6 +69,7 @@ export class DiscoveryProviderRegistry {
   /** 信号类富集（抓官网/sitemap，**慢**且**时变**）——与快事实富集分开：走独立长活动 + TTL 刷新，
    *  绝不塞进 enrichRun 的 2 分钟活动（否则 50 家 × 抓取会超时重试整段富集）。 */
   private readonly signalEnrichers: CompanyEnrichmentAdapter[] = [];
+  private readonly broker?: ExecutionBroker;
 
   constructor(deps?: {
     gateway?: ModelGateway;
@@ -78,6 +79,7 @@ export class DiscoveryProviderRegistry {
     docling?: DoclingClient;
   }) {
     const broker = deps?.broker;
+    this.broker = broker;
     const prisma = deps?.prisma;
     // 自建邮箱验证**排 emailVerifiers 首位**：verifyContactPoint 只用 adapters[0]，必须在
     // public_web(仅 MX→RISKY) 之前，否则新 SMTP RCPT/catch-all 逻辑永不执行。不依赖 gateway。
@@ -226,6 +228,11 @@ export class DiscoveryProviderRegistry {
     }
 
     this.assertDiscoverySourceClasses();
+  }
+
+  /** 返回当前 registry 绑定的受治理 ToolBroker（供编排层单次解析 `web_origins` 复用）。 */
+  getBroker(): ExecutionBroker | undefined {
+    return this.broker;
   }
 
   /** Keep the machine governance manifest bound to the classes used by routing. */

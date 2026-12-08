@@ -20,6 +20,11 @@ import { isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
 import {
+  collectVerifiedWebOrigins,
+  readCompanyWebOrigins,
+  type CompanyWebOriginsAttribute,
+} from './web-origin';
+import {
   COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
   CONTACT_IMAGE_OCR_REVIEW_REASON,
   CONTACT_IMAGE_OCR_REVIEW_STATUS,
@@ -145,7 +150,12 @@ function normalizeSocialUrl(raw: unknown): string | null {
 export function filterReachableCompanyChannels(
   channels: readonly StoredCompanyContactChannel[],
   suppressions: readonly SuppressionRow[],
-  company: { name: string; domain: string | null },
+  company: {
+    name: string;
+    domain: string | null;
+    attributes?: unknown;
+    webOrigins?: CompanyWebOriginsAttribute | null;
+  },
   globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
 ): LeadPackageCompanyChannel[] {
   if (companyMatchesSuppression(suppressions, company)) return [];
@@ -155,6 +165,10 @@ export function filterReachableCompanyChannels(
   );
   const lookupSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
   const companyHost = canonicalizeSuppressionValue('domain', company.domain ?? '');
+  const verifiedOrigins = collectVerifiedWebOrigins(
+    company.webOrigins ?? readCompanyWebOrigins(company.attributes),
+  );
+  const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const seen = new Set<string>();
   const out: LeadPackageCompanyChannel[] = [];
   for (const row of channels) {
@@ -189,7 +203,7 @@ export function filterReachableCompanyChannels(
         status: row.status,
         source_type: row.sourceType,
         ...(row.channel === 'email' && row.sourceType !== 'operator' && companyHost && row.sourceUrl &&
-          isCompanyWebsitePageUrl(row.sourceUrl, companyHost) &&
+          isCompanyWebsitePageUrl(row.sourceUrl, companyHost, verifiedOriginsOpt) &&
           !value.toLowerCase().split('@')[1]?.endsWith(`.${companyHost}`) &&
           value.toLowerCase().split('@')[1] !== companyHost
           ? { published_on_official_site_other_domain: true as const } : {}),

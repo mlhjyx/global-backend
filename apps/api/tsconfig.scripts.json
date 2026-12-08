@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../..",
+    "module": "es2022",
+    "moduleResolution": "bundler"
+  },
+  "include": [
+    "scripts/complete-contact-channels.mts",
+    "scripts/recrawl-existing-companies.mts",
+    "../../scripts/enrich-empty-platform-facts.mts"
+  ]
+}

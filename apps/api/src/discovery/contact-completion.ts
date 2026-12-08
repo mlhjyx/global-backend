@@ -36,6 +36,8 @@ export function planContactCompletion(args: {
   pages: ImpressumPage[];
   /** 渠道上限（默认沿用 collectCompanyChannels 的 32）。 */
   cap?: number;
+  /** 已核实的同站规范来源 origin 列表，用于证据归属。 */
+  verifiedOrigins?: readonly string[];
 }): ContactCompletionPlan {
   const links = findContactPaths(args.homeMarkdown, args.domain);
   const channels = collectCompanyChannels({
@@ -43,6 +45,7 @@ export function planContactCompletion(args: {
     country: args.country ?? undefined,
     pages: args.pages,
     ...(args.cap !== undefined ? { cap: args.cap } : {}),
+    ...(args.verifiedOrigins?.length ? { verifiedOrigins: args.verifiedOrigins } : {}),
   }).filter((channel) => channel.channel !== 'email');
   return { channels, linkedinCompanyPage: links.linkedinCompanyPage, links };
 }
