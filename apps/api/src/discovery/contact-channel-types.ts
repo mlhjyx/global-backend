@@ -130,3 +130,90 @@ export function isCompanyContactChannelKind(
 ): value is CompanyContactChannelKind {
   return typeof value === 'string' && COMPANY_CONTACT_CHANNEL_KIND_SET.has(value);
 }
+
+/** 统一读模型 `outreachMode` 四态封闭枚举（规格 §4.1.4、§8 D1=B / D3=A）。 */
+export const CONTACT_OUTREACH_MODES = [
+  'AUTO_EMAIL_ELIGIBLE',
+  'MANUAL_DIRECT',
+  'PROFILE_VIEW_ONLY',
+  'BLOCKED',
+] as const;
+export type ContactOutreachMode = (typeof CONTACT_OUTREACH_MODES)[number];
+
+/**
+ * 消费/广播类社媒平台（规格 §2.1、§8 D1=B）：
+ * 在人级与公司级均属 `PROFILE_VIEW_ONLY`，仅作展示与背景核验，绝不计入推荐可达硬底。
+ */
+export const CONSUMER_SOCIAL_CHANNEL_KINDS = [
+  'instagram',
+  'facebook',
+  'x',
+  'tiktok',
+  'youtube',
+  'vk',
+] as const;
+export const CONSUMER_SOCIAL_CHANNEL_KIND_SET: ReadonlySet<string> = new Set(
+  CONSUMER_SOCIAL_CHANNEL_KINDS,
+);
+
+/**
+ * 人级 B2B 可直达渠道显式白名单（规格 §1.3、§2.1、§8 D1=B）：
+ * - 核心直达与职业网：email / phone / whatsapp / linkedin / xing
+ * - 名片显式商务 IM：wechat / telegram / line / zalo / viber / kakao
+ * 消费类社媒（instagram / facebook / x / tiktok / youtube / vk）与 external_id 明确排除。
+ */
+export const REACHABLE_PERSONAL_CONTACT_POINT_TYPES = [
+  'email',
+  'phone',
+  'whatsapp',
+  'linkedin',
+  'xing',
+  'wechat',
+  'telegram',
+  'line',
+  'zalo',
+  'viber',
+  'kakao',
+] as const;
+export type ReachablePersonalContactPointType =
+  (typeof REACHABLE_PERSONAL_CONTACT_POINT_TYPES)[number];
+export const REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET: ReadonlySet<string> = new Set(
+  REACHABLE_PERSONAL_CONTACT_POINT_TYPES,
+);
+
+export function isReachablePersonalContactPointType(
+  value: unknown,
+): value is ReachablePersonalContactPointType {
+  return typeof value === 'string' && REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET.has(value);
+}
+
+/**
+ * 公司级 B2B 可直达渠道显式白名单（规格 §1.3、§2.1）：
+ * - T1 核心直达与采购入口：email / phone / whatsapp / form_url / supplier_portal
+ * - T2 区域高频官方商务 IM：wechat / telegram / line / zalo / viber / kakao
+ * 公司级职业页（linkedin / xing）与全部消费类社媒（facebook / instagram / x / tiktok / youtube / vk）
+ * 仅属 `PROFILE_VIEW_ONLY`，不计入可达硬底。
+ */
+export const REACHABLE_COMPANY_CHANNEL_KINDS = [
+  'email',
+  'phone',
+  'whatsapp',
+  'form_url',
+  'supplier_portal',
+  'wechat',
+  'telegram',
+  'line',
+  'zalo',
+  'viber',
+  'kakao',
+] as const;
+export type ReachableCompanyChannelKind = (typeof REACHABLE_COMPANY_CHANNEL_KINDS)[number];
+export const REACHABLE_COMPANY_CHANNEL_KIND_SET: ReadonlySet<string> = new Set(
+  REACHABLE_COMPANY_CHANNEL_KINDS,
+);
+
+export function isReachableCompanyChannelKind(
+  value: unknown,
+): value is ReachableCompanyChannelKind {
+  return typeof value === 'string' && REACHABLE_COMPANY_CHANNEL_KIND_SET.has(value);
+}

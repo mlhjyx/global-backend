@@ -34,6 +34,11 @@ import {
   ExecutionBudgetGrant,
 } from '../execution-budget/execution-budget-grant.decorator';
 import {
+  COMPANY_CHANNEL_ITEM_SCHEMA,
+  SOCIAL_PROFILE_ITEM_SCHEMA,
+  UNIFIED_CONTACT_METHOD_SCHEMA,
+} from '../discovery/contact-channel-openapi';
+import {
   ApiModelUpstreamUnusable,
   asModelUpstreamHttpBoundary,
 } from '../model-gateway/model-upstream-http-boundary';
@@ -169,58 +174,16 @@ const LEAD_PACKAGE_SCHEMA = {
     },
     company_channels: {
       type: 'array',
-      items: {
-        type: 'object',
-        required: ['channel', 'value', 'status', 'source_type'],
-        properties: {
-          channel: { type: 'string', enum: ['email', 'phone', 'form_url'] },
-          value: { type: 'string' },
-          email_type: { type: 'string', nullable: true },
-          status: { type: 'string' },
-          source_type: { type: 'string' },
-          published_on_official_site_other_domain: { type: 'boolean' },
-          source_url: { type: 'string', nullable: true },
-          suppression: {
-            type: 'object',
-            required: ['suppressed', 'reason', 'actorId', 'suppressedAt', 'revocable', 'scope'],
-            properties: {
-              suppressed: { type: 'boolean' },
-              reason: { type: 'string', nullable: true },
-              actorId: { type: 'string', nullable: true },
-              suppressedAt: { type: 'string', format: 'date-time', nullable: true },
-              revocable: { type: 'boolean' },
-              scope: { type: 'string', enum: ['workspace', 'global'], nullable: true },
-            },
-          },
-          review: { type: 'string', enum: ['PENDING'] },
-          review_reason: { type: 'string', enum: ['IMAGE_OCR'] },
-          source: { type: 'string', enum: ['image_ocr'] },
-        },
-      },
+      items: COMPANY_CHANNEL_ITEM_SCHEMA,
     },
     social_profiles: {
       type: 'array',
-      items: {
-        type: 'object',
-        required: ['platform', 'url', 'source'],
-        properties: {
-          platform: { type: 'string' },
-          url: { type: 'string' },
-          source: { type: 'string' },
-          suppression: {
-            type: 'object',
-            required: ['suppressed', 'reason', 'actorId', 'suppressedAt', 'revocable', 'scope'],
-            properties: {
-              suppressed: { type: 'boolean' },
-              reason: { type: 'string', nullable: true },
-              actorId: { type: 'string', nullable: true },
-              suppressedAt: { type: 'string', format: 'date-time', nullable: true },
-              revocable: { type: 'boolean' },
-              scope: { type: 'string', enum: ['workspace', 'global'], nullable: true },
-            },
-          },
-        },
-      },
+      items: SOCIAL_PROFILE_ITEM_SCHEMA,
+    },
+    unifiedContactMethods: {
+      type: 'array',
+      description: '公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII）',
+      items: UNIFIED_CONTACT_METHOD_SCHEMA,
     },
     suggested_contact_path: {
       type: 'object',

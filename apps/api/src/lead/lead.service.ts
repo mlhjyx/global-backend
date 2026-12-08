@@ -22,6 +22,7 @@ import { loadCompanyOverviewPublication } from '../discovery/website-profile/com
 import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { loadLeadChannelViews } from './lead-channel-views';
 import { annotateContactsWithSuppression } from '../discovery/company-channels';
+import { isReachablePersonalContactPointType } from '../discovery/contact-channel-types';
 import { loadCompanySignalsForLead } from '../signals/enrichment-signal-projection';
 import { isOutcomeReasonCode, isRejectReasonCode, REJECT_REASON_CODES } from './reason-codes';
 import { DataRightsService } from '../compliance/data-rights.service';
@@ -245,7 +246,7 @@ export class LeadService {
         ? await loadEmailDerivedNamePendingContactIds(tx, company.contacts.map((contact) => contact.id))
         : new Set<string>();
       const annotatedContacts = company
-        ? await annotateContactsWithSuppression(tx, company.contacts)
+        ? await annotateContactsWithSuppression(tx, company.contacts, undefined, company)
         : [];
       const companyWithReviewFlags = company
         ? {
@@ -375,6 +376,7 @@ export class LeadService {
         contactPoints: undeliverable ? [] : channels.contactPoints,
         companyChannels: undeliverable ? [] : channels.companyChannels,
         socialProfiles: channels.socialProfiles,
+        unifiedContactMethods: undeliverable ? [] : channels.unifiedContactMethods,
         companySignals: facts.companySignals,
         omitSocials: undeliverable,
         allowedCompanyWebsiteUrls: allowedUrls,
@@ -681,7 +683,7 @@ export class LeadService {
         const hasDeliverableReachability = deliverableContacts.some((contact) =>
           contact.contactPoints.some(
             (point) =>
-              point.type !== 'external_id' &&
+              isReachablePersonalContactPointType(point.type) &&
               (point.status === 'VALID' || point.status === 'UNVERIFIED' || point.status === 'RISKY'),
           ),
         );

@@ -11,6 +11,7 @@ import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
 import {
   annotateContactsWithSuppression,
+  buildUnifiedCompanyContactMethods,
   filterDecisionMakerContacts,
   loadCanonicalCompanyChannels,
 } from './company-channels';
@@ -398,8 +399,20 @@ export class DiscoveryService {
         tx,
         filterDecisionMakerContacts(contactsWithReviewFlags),
         activeSuppressions,
+        company,
       );
-      return { company: { ...company, contacts: annotatedContacts }, evidence, ...channels };
+      const unifiedContactMethods = buildUnifiedCompanyContactMethods({
+        company,
+        companyChannels: channels.contactChannels,
+        contacts: annotatedContacts,
+        suppressions: activeSuppressions,
+      });
+      return {
+        company: { ...company, contacts: annotatedContacts },
+        evidence,
+        ...channels,
+        unifiedContactMethods,
+      };
     });
   }
 

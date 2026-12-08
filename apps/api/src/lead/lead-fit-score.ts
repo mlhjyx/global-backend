@@ -5,11 +5,11 @@
  *  1) 历史 `AUTHORITATIVE_FIT_SCORE` 把所有 `weak` 一刀切为 `0.45`，导致 `C1=8,C2=10,C4=10` 的真买家与全 `unclear`/无关行业同分；
  *  2) `company_contact_channel`（电话/职能邮箱/表单）未计入可达性，且已做过官网画像（`website_profile.trade_role`）的真实买家因缺 `industry` 字段在 `dataQuality` 上反输给维基数据无关公司。
  */
+import { REACHABLE_COMPANY_CHANNEL_KIND_SET } from '../discovery/contact-channel-types';
 import { storedCompanyProfile } from './company-profile';
 import { REACHABLE_COMPANY_CONTACT_KINDS } from './scoring';
 
 const REACHABLE_STATUSES = new Set(['VALID', 'UNVERIFIED']);
-const REACHABLE_CHANNEL_KINDS = new Set(['email', 'phone', 'form_url']);
 
 interface ParsedCriterion {
   label: 'pass' | 'weak' | 'fail' | 'unclear' | 'not_applicable';
@@ -146,13 +146,36 @@ export function effectiveIndustryForDataQuality(
   return null;
 }
 
+export interface CompanyChannelForReachability {
+  readonly channel: string;
+  readonly status: string;
+  readonly subjectVerified?: boolean | null;
+  readonly outreachMode?: string | null;
+  readonly suppressed?: boolean | null;
+}
+
+/**
+ * 单条公司级渠道是否构成 B2B 可直达可达性（规格 §1.3、§2.1、§8 D1=B / D3=A）：
+ *  - 显式白名单：email / phone / whatsapp / form_url / supplier_portal 及区域高频官方 IM
+ *    （wechat / telegram / line / zalo / viber / kakao）；
+ *  - 明确排除：公司级职业页（linkedin / xing）、消费类社媒（facebook / instagram / x / tiktok / youtube / vk）、
+ *    `PROFILE_VIEW_ONLY` / `BLOCKED`、已禁联渠道、`subjectVerified === false` 第三方待核渠道与 `INVALID` / `RISKY`。
+ */
+export function isReachableCompanyChannelItem(c: CompanyChannelForReachability): boolean {
+  if (c.suppressed === true) return false;
+  if (c.subjectVerified === false) return false;
+  if (c.outreachMode === 'PROFILE_VIEW_ONLY' || c.outreachMode === 'BLOCKED') return false;
+  return REACHABLE_COMPANY_CHANNEL_KIND_SET.has(c.channel) && REACHABLE_STATUSES.has(c.status);
+}
+
 /**
  * 公司级可达性：同时认可 `company_contact_point`（联系页/表单/Impressum/供应商页）与
- * `company_contact_channel`（职能邮箱/总机电话/表单 URL），剔除 INVALID。
+ * `company_contact_channel` 中的 B2B 可直达白名单渠道，剔除消费类社媒、`PROFILE_VIEW_ONLY`、
+ * 第三方待核（`subjectVerified === false`）、已禁联与 `INVALID`。
  */
 export function hasReachableCompanyChannel(
   points: ReadonlyArray<{ kind: string; status: string }>,
-  channels?: ReadonlyArray<{ channel: string; status: string }>,
+  channels?: readonly CompanyChannelForReachability[],
 ): boolean {
   if (
     points.some(
@@ -162,9 +185,7 @@ export function hasReachableCompanyChannel(
     return true;
   }
   if (!channels?.length) return false;
-  return channels.some(
-    (c) => REACHABLE_CHANNEL_KINDS.has(c.channel) && REACHABLE_STATUSES.has(c.status),
-  );
+  return channels.some(isReachableCompanyChannelItem);
 }
 
 /**

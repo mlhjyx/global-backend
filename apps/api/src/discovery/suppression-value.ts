@@ -85,6 +85,9 @@ function isoTimestamp(value: Date | string | null | undefined): string | null {
 /**
  * 构建读侧渠道禁联状态查询表：
  *  - 仅计入未撤回（revokedAt == null）的当前空间记录；
+ *  - 同 E.164 号码的 `phone` 与 `whatsapp` 双向联动禁联：先查同渠道直接记录（保留其 revocable），
+ *    未命中时再查对端渠道同号记录（返回 suppressed=true, scope='workspace', revocable=false，
+ *    避免界面在对端无独立记录的渠道上触发 404 撤回）；
  *  - email 若未命中本空间但命中全局硬退信，返回 scope='global' 且 revocable=false。
  */
 export function buildChannelSuppressionLookup(
@@ -112,6 +115,20 @@ export function buildChannelSuppressionLookup(
         revocable: isWorkspaceSuppressionRevocable(tenantHit),
         scope: 'workspace' as const,
       });
+    }
+    if (type === 'phone' || type === 'whatsapp') {
+      const peerType: WorkspaceChannelSuppressionType = type === 'phone' ? 'whatsapp' : 'phone';
+      const peerHit = byKey.get(`${peerType}\n${canonical}`);
+      if (peerHit) {
+        return Object.freeze({
+          suppressed: true,
+          reason: peerHit.reason ?? 'manual',
+          actorId: peerHit.actorId ?? null,
+          suppressedAt: isoTimestamp(peerHit.updatedAt ?? peerHit.createdAt),
+          revocable: false,
+          scope: 'workspace' as const,
+        });
+      }
     }
     if (type === 'email' && globalHardBounces) {
       if (globalHardBounces instanceof Map) {

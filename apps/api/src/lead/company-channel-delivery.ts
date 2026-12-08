@@ -136,7 +136,16 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
     }
   }
   for (const row of input.company_channels) {
-    if (row.suppression?.suppressed) continue;
+    if (row.suppression?.suppressed || row.subject_verified === false) continue;
+    // LeadQualified v2 事件合同只放行既有 4 类渠道（email / phone / form / whatsapp），不塞入新增长尾枚举。
+    if (
+      row.channel !== 'email' &&
+      row.channel !== 'phone' &&
+      row.channel !== 'form_url' &&
+      row.channel !== 'whatsapp'
+    ) {
+      continue;
+    }
     if (
       row.channel === 'email' &&
       (row.email_type === 'personal' ||
@@ -146,7 +155,13 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
         ))
     )
       continue;
-    const value = row.channel === 'phone' ? canonicalizeSuppressionValue('phone', row.value) : row.value;
+    let value: string | null = row.value;
+    if (row.channel === 'phone') {
+      value = canonicalizeSuppressionValue('phone', row.value);
+    } else if (row.channel === 'whatsapp') {
+      const candidate = row.value.startsWith('+') ? `https://wa.me/${row.value.slice(1)}` : row.value;
+      value = whatsappUrl(candidate);
+    }
     if (value) {
       add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url, {
         ...(row.review ? { review: row.review } : {}),
@@ -158,9 +173,15 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
   for (const point of input.contact_points) {
     if (point.kind === 'contact_form') add('form', point.url, point.status, point.url);
   }
+  // LeadQualified v2 事件合同的 social_profiles 维持既有 6 平台与 contact_point/structured_org 来源枚举，
+  // 且剔除第三方待核（subject_verified === false），避免 SaaS 严格事件守卫拒收。
   const social_profiles = input.social_profiles
-    .filter((p) => !p.suppression?.suppressed && isCompanyProfile(p.platform, p.url))
-    .map(({ platform, url, source }) => ({ platform, url, source }));
+    .filter((p) => !p.suppression?.suppressed && p.subject_verified !== false && isCompanyProfile(p.platform, p.url))
+    .map(({ platform, url, source }) => ({
+      platform,
+      url,
+      source: (source === 'structured_org' ? 'structured_org' : 'contact_point') as 'contact_point' | 'structured_org',
+    }));
   for (const profile of social_profiles) {
     if (profile.platform === 'whatsapp') add('whatsapp', profile.url, 'UNVERIFIED', null);
   }

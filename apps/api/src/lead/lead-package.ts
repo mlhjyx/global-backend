@@ -23,9 +23,11 @@ import {
   type SuggestedContactPath,
 } from './suggested-contact-path';
 import {
+  buildUnifiedCompanyContactMethods,
   extractCompanySocialProfiles,
   type LeadPackageCompanyChannel,
   type LeadPackageSocialProfile,
+  type UnifiedContactMethod,
 } from '../discovery/company-channels';
 import {
   projectStoredAndFallbackSignals,
@@ -113,6 +115,8 @@ export interface LeadPackageInput {
   readonly contactPoints: readonly LeadPackageContactPoint[];
   readonly companyChannels?: readonly LeadPackageCompanyChannel[];
   readonly socialProfiles?: readonly LeadPackageSocialProfile[];
+  /** 公司级统一全渠道视图（仅 COMPANY 级，不含任何具名联系人 PII）；缺省时由 `companyChannels` 派生。 */
+  readonly unifiedContactMethods?: readonly UnifiedContactMethod[];
   readonly companySignals?: readonly LeadPackageCompanySignal[];
   /** 禁联或未清制裁命中时为 true：隐藏社媒与渠道链接，避免误导运营触达受限主体。 */
   readonly omitSocials?: boolean;
@@ -168,6 +172,7 @@ export interface LeadPackage {
   }[];
   readonly company_channels: readonly LeadPackageCompanyChannel[];
   readonly social_profiles: readonly LeadPackageSocialProfile[];
+  readonly unifiedContactMethods: readonly UnifiedContactMethod[];
   readonly suggested_contact_path: SuggestedContactPath | null;
   readonly signals: readonly LeadPackageSignalItem[];
   readonly icebreakerSuggestions: readonly SignalIcebreakerSuggestion[];
@@ -424,6 +429,17 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const socialProfiles = input.omitSocials
     ? []
     : input.socialProfiles ?? extractCompanySocialProfiles(input.contactPoints, input.company.attributes);
+  const unifiedContactMethods = input.omitSocials
+    ? Object.freeze([])
+    : Object.freeze(
+        (
+          input.unifiedContactMethods ??
+          buildUnifiedCompanyContactMethods({
+            company: input.company,
+            companyChannels,
+          })
+        ).map((item) => Object.freeze({ ...item })),
+      );
   const signals = collectLeadSignals(attributes, input.companySignals, input.company.name);
   const icebreakerSuggestions = input.omitSocials
     ? Object.freeze([])
@@ -454,6 +470,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
     contact_points: Object.freeze(contactPoints),
     company_channels: Object.freeze(companyChannels),
     social_profiles: Object.freeze(socialProfiles),
+    unifiedContactMethods,
     suggested_contact_path: suggestedContactPath(input.contactPoints),
     signals: Object.freeze(selectLeadSignals(signals)),
     icebreakerSuggestions,
