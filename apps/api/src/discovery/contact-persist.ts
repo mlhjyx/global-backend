@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { carriesChannel, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
-import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
+import { resolvePersonIdentity, resolveSameCompanyNamedPerson, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
   encryptPii,
@@ -55,8 +55,43 @@ import {
   titleAuthorityTier,
   type ResolvedContactProvenance,
 } from './contact-provenance';
+import { areTitlesEquivalent } from './contact-title-equivalence';
 
 const OFFICIAL_TENDER_REGULATORY_ADAPTERS: ReadonlySet<string> = new Set(['ted', 'samgov', 'openfda']);
+
+/** M4：仅凭规范化姓名触发的合并规则（无邮箱/领英/注册处 ID 强佐证），合并时不把 identity_confidence 抬高到 95。 */
+const NAME_ONLY_MERGE_RULES: ReadonlySet<PersonResolveHit['matchRule']> = new Set([
+  'name_title_equivalent',
+  'name_title_missing',
+  'name_same_page',
+  'name_same_run',
+]);
+
+/**
+ * 事务内同一次运行（同一 tx + workspace + company）已观测/写入的联系人 ID 集合：
+ * 供跨适配器顺序持久化（如 decision_maker / public_web / companies_house / social_presence）
+ * 识别“同一次运行”内刚入库或重见的同公司同名记录，不污染跨事务或跨公司状态。
+ */
+const sameRunContactsByTx = new WeakMap<Prisma.TransactionClient, Map<string, Set<string>>>();
+
+function getSameRunContactIds(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+): Set<string> {
+  let byCompany = sameRunContactsByTx.get(tx);
+  if (!byCompany) {
+    byCompany = new Map();
+    sameRunContactsByTx.set(tx, byCompany);
+  }
+  const key = `${workspaceId}\n${companyId}`;
+  let ids = byCompany.get(key);
+  if (!ids) {
+    ids = new Set();
+    byCompany.set(key, ids);
+  }
+  return ids;
+}
 
 function matchSameCompanyOfficialContact(
   people: Awaited<ReturnType<typeof loadCompanyPeople>>,
@@ -271,7 +306,12 @@ async function touchContactOnReobservation(
       : null;
   const incomingTitleKey = normalizeTitleForComparison(args.candidate.title);
   const existingTitleKey = normalizeTitleForComparison(existing?.title);
-  const sameTitle = Boolean(incomingTitleKey && existingTitleKey && incomingTitleKey === existingTitleKey);
+  const sameTitle = Boolean(
+    incomingTitleKey &&
+      existingTitleKey &&
+      (incomingTitleKey === existingTitleKey ||
+        areTitlesEquivalent(existing?.title, args.candidate.title)),
+  );
 
   await advanceCanonicalContactTimestamps(tx, {
     workspaceId: args.workspaceId,
@@ -414,6 +454,7 @@ export async function persistDiscoveredContacts(
   );
 
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
+  const runContactIds = getSameRunContactIds(tx, args.workspaceId, args.company.id);
   let countryBackfillChecked = false;
   for (const candidate of args.contacts) {
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
@@ -440,16 +481,17 @@ export async function persistDiscoveredContacts(
     // 解析前置：本公司是否已有同一人（同 companyId 内分层匹配）？
     // externalIds（待办 3：CH officer id…）→ Tier 0 精确并（同一董事跨源/跨时间稳定命中）。
     const registryValues = registryPointValues(args.adapterKey, c.externalIds);
+    const channels = [
+      ...(email ? [{ type: 'email' as const, value: email }] : []),
+      ...(c.phone ? [{ type: 'phone' as const, value: c.phone }] : []),
+      ...(c.linkedin ? [{ type: 'linkedin' as const, value: c.linkedin }] : []),
+    ];
     const { hit: candidateHit, ambiguous } = await resolvePersonIdentity(tx, {
       people,
       workspaceId: args.workspaceId,
       companyId: args.company.id,
       fullName: c.fullName,
-      channels: [
-        ...(email ? [{ type: 'email' as const, value: email }] : []),
-        ...(c.phone ? [{ type: 'phone' as const, value: c.phone }] : []),
-        ...(c.linkedin ? [{ type: 'linkedin' as const, value: c.linkedin }] : []),
-      ],
+      channels,
       registryValues,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
         ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
@@ -501,6 +543,7 @@ export async function persistDiscoveredContacts(
             observedAt,
           });
         }
+        runContactIds.add(officialMatch.contactId);
         merged += 1;
         continue;
       }
@@ -563,8 +606,26 @@ export async function persistDiscoveredContacts(
           ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
         });
       }
+      runContactIds.add(existingObserved.id);
+      const cached = people.find(person => person.id === existingObserved.id);
+      if (cached && !cached.primarySourceUrl && profileSourceUrl) {
+        cached.primarySourceUrl = profileSourceUrl;
+      }
       continue;
     }
+    const namedHit = !hit
+      ? resolveSameCompanyNamedPerson({
+          people,
+          fullName: c.fullName,
+          title: c.title,
+          channels,
+          registryValues,
+          sourcePages: [c.sourcePage, c.emailSourcePage],
+          sameRunContactIds: runContactIds,
+        })
+      : null;
+    const effectiveHit = hit ?? namedHit;
+    const effectiveAmbiguous = effectiveHit ? false : ambiguous;
     const contactId = rosterTarget
       ? (await touchContactOnReobservation(tx, {
           workspaceId: args.workspaceId,
@@ -576,14 +637,14 @@ export async function persistDiscoveredContacts(
           clusterKey,
         }),
         rosterTarget.id)
-      : hit
-        ? await mergeIntoContact(tx, args, c, hit, {
+      : effectiveHit
+        ? await mergeIntoContact(tx, args, c, effectiveHit, {
             observedAt,
             profileSourceUrl,
             provenance,
             clusterKey,
           })
-        : await createContact(tx, args, c, email, ambiguous, {
+        : await createContact(tx, args, c, email, effectiveAmbiguous, {
             observedAt,
             profileSourceUrl,
             provenance,
@@ -815,7 +876,7 @@ export async function persistDiscoveredContacts(
         },
       });
     }
-    const inferred = !email && (!ambiguous || !!rosterTarget) && c.inferredEmail && args.lawfulBasis
+    const inferred = !email && (!effectiveAmbiguous || !!rosterTarget) && c.inferredEmail && args.lawfulBasis
       ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
     let storedInference: string | undefined;
@@ -863,13 +924,14 @@ export async function persistDiscoveredContacts(
         }
       }
     }
+    runContactIds.add(contactId);
     const [updated] = await loadCompanyPeople(tx, args.workspaceId, args.company.id, contactId);
     if (updated) {
       const index = people.findIndex(person => person.id === contactId);
       if (index === -1) people.push(updated);
       else people[index] = updated;
     }
-    if (hit?.contactId === contactId) merged += 1;
+    if (effectiveHit?.contactId === contactId) merged += 1;
     else created += 1;
   }
   return { created, merged, skippedSuppressed, skippedInvalid };
@@ -1049,12 +1111,14 @@ async function mergeIntoContact(
         patch.acquisitionMethod = meta.provenance.acquisitionMethod;
       }
       if (meta.provenance.identityConfidence !== undefined) {
+        const isNameOnlyMerge = NAME_ONLY_MERGE_RULES.has(hit.matchRule);
         const isRegistryWebsiteCorroborated =
-          (existing.acquisitionMethod === 'official_registry' &&
+          !isNameOnlyMerge &&
+          ((existing.acquisitionMethod === 'official_registry' &&
             (args.adapterKey === 'decision_maker' || args.adapterKey === 'public_web')) ||
-          ((existing.acquisitionMethod === 'page_deterministic' ||
-            existing.acquisitionMethod === 'page_model_verified') &&
-            (args.adapterKey === 'companies_house' || args.adapterKey === 'inpi_rne'));
+            ((existing.acquisitionMethod === 'page_deterministic' ||
+              existing.acquisitionMethod === 'page_model_verified') &&
+              (args.adapterKey === 'companies_house' || args.adapterKey === 'inpi_rne')));
         const candidateConfidence = isRegistryWebsiteCorroborated
           ? Math.max(meta.provenance.identityConfidence, 95)
           : meta.provenance.identityConfidence;

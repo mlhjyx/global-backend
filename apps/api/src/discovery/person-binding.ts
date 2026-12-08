@@ -1,6 +1,8 @@
 import { Prisma } from '@prisma/client';
+import { parsePhoneNumberFromString, type NumberType } from 'libphonenumber-js/max';
 import { blindContactKey, blindContactKeyCandidates, encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
 import { classifyContactEmail, isBusinessRoleMailbox, isCompanyRoleAlias, isRecruitmentMailbox } from './contact-classifier';
+import { safeNonSocialSourceUrl } from './contact-provenance';
 import { canonicalizeSuppressionValue } from './suppression-value';
 import { personNameKeyVariants } from './person-name';
 
@@ -15,10 +17,14 @@ export interface IdentityPoint {
   catchAllClass?: string | null;
   verifiedAt?: Date | null;
   emailType?: string | null;
+  verificationMethod?: string | null;
+  sourceUrl?: string | null;
 }
 
 export interface PersonObservation {
   fullName: string;
+  title?: string | null;
+  primarySourceUrl?: string | null;
   contactPoints: IdentityPoint[];
   exclusivePointIds: ReadonlySet<string>;
 }
@@ -56,6 +62,119 @@ export function normalizedChannel(type: string, value: string): string | null {
     return slug ? 'https://www.linkedin.com/in/' + slug.toLowerCase() : null;
   }
   return canonicalizeSuppressionValue(type, value);
+}
+
+/**
+ * 领英个人主页 URL 归一（同公司姓名去重与身份冲突比对用）：
+ * 优先走标准 `/in/<slug>` 归一，回退兼容 `/pub/...`、百分比编码或国家子域变体。
+ */
+export function normalizedLinkedinForIdentity(raw: string): string | null {
+  const strict = normalizedChannel('linkedin', raw);
+  if (strict) return strict;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/u, '');
+    if (!/(?:^|\.)linkedin\.(?:com|cn)$/u.test(host)) return null;
+    const path = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '').toLowerCase();
+    if (!/^\/(?:in|pub|mwlite\/in|profile\/view|sales\/(?:people|lead)|talent\/profile)(?:\/|$)/u.test(path)) {
+      return null;
+    }
+    return `https://www.linkedin.com${path}`;
+  } catch {
+    return null;
+  }
+}
+
+export function observedPersonEmails(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'email') continue;
+    if (p.sourceType === 'pattern_guess' || p.verificationMethod === 'pattern_guess') continue;
+    const value = normalizedChannel('email', p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
+}
+
+/** 仅返回已观测（非盲猜）且为个人邮箱（排除 info@/sales@ 等公共职能箱与招聘箱）的规范化地址。 */
+export function observedPersonalEmails(person: PersonObservation): string[] {
+  return observedPersonEmails(person).filter((email) => isPersonalMailbox(email));
+}
+
+const NON_PERSONAL_PHONE_TYPES: ReadonlySet<NumberType> = new Set([
+  'FIXED_LINE',
+  'TOLL_FREE',
+  'PREMIUM_RATE',
+  'SHARED_COST',
+  'VOIP',
+  'UAN',
+  'PAGER',
+  'VOICEMAIL',
+]);
+
+/**
+ * 判断一条电话联系点是否为个人手机号（用于同公司同名冲突判定）：
+ *  - 明确标 `mobile` 为 true；明确标 `landline`/`voip` 或经 libphonenumber-js 识别为固话/总机/免费号等非移动号码为 false；
+ *  - 未标 `phoneType` 且非固话/总机类号码（覆盖移动号及测试段如 +44 7700 900xxx）按个人手机号计。
+ */
+export function isPersonalMobilePhone(raw: string, dbPhoneType?: string | null): boolean {
+  const normalized = normalizedChannel('phone', raw);
+  if (!normalized) return false;
+  if (dbPhoneType === 'mobile') return true;
+  if (dbPhoneType === 'landline' || dbPhoneType === 'voip') return false;
+  const parsed = parsePhoneNumberFromString(normalized);
+  const detected = parsed?.getType();
+  if (detected && NON_PERSONAL_PHONE_TYPES.has(detected)) return false;
+  return true;
+}
+
+export function observedPersonalPhones(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'phone') continue;
+    if (!isPersonalMobilePhone(p.value, p.phoneType)) continue;
+    const value = normalizedChannel('phone', p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
+}
+
+export function observedPersonLinkedinUrls(person: PersonObservation): string[] {
+  const out = new Set<string>();
+  for (const p of person.contactPoints) {
+    if (p.type !== 'linkedin') continue;
+    const value = normalizedLinkedinForIdentity(p.value);
+    if (value) out.add(value);
+  }
+  return [...out];
+}
+
+/** 非社媒来源页 URL 归一键（忽略 www、大小写主机名、尾斜杠与 fragment），用于判断两次观测是否来自同一页面。 */
+export function normalizeSourcePageKey(raw: string | null | undefined): string | null {
+  const safe = safeNonSocialSourceUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./u, '');
+    const pathname = parsed.pathname.replace(/\/+$/u, '') || '/';
+    return `${host}${pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+export function personObservedPages(person: PersonObservation): Set<string> {
+  const pages = new Set<string>();
+  const primary = normalizeSourcePageKey(person.primarySourceUrl);
+  if (primary) pages.add(primary);
+  for (const p of person.contactPoints) {
+    const page = normalizeSourcePageKey(p.sourceUrl);
+    if (page) pages.add(page);
+  }
+  return pages;
 }
 
 export type PersonalChannel = { type: 'email' | 'phone' | 'linkedin'; value: string };
@@ -112,9 +231,10 @@ export async function recordRegistryObservation(tx: Prisma.TransactionClient, ws
 export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, contactId?: string) {
   const rows = await tx.canonicalContact.findMany({
     where: { workspaceId, companyId, id: contactId },
-    select: { id: true, fullName: true, contactPoints: { select: {
+    select: { id: true, fullName: true, title: true, primarySourceUrl: true, contactPoints: { select: {
       id: true, type: true, value: true, sourceType: true, status: true, verificationState: true,
       catchAllClass: true, verifiedAt: true, emailType: true, phoneType: true,
+      verificationMethod: true, sourceUrl: true,
     } } },
   });
   if (!rows.length) return [];
