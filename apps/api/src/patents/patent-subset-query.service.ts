@@ -1616,9 +1616,9 @@ export class PatentSubsetQueryService {
     const allowTrgm = trgmProbes.length > 0;
     const fetchLimit = MAX_CANDIDATE_MATCH_FETCH + 1;
 
-    // S6：同国与无国别 EP/WO 候选在各档优先保留，防止大量异国同名行挤出本国真实候选或同国次佳
+    // S6 + 2026-12-08：P2 候选召回优先保留主国别命中，其次保留第二研发国命中与无国别 EP/WO 候选，防止异国同名行挤出待核验壳候选；P1 主动寻源不查 secondary_operating_country
     const countryRankSql = preferredCountry
-      ? Prisma.sql`CASE WHEN d.resolved_country = ${preferredCountry} OR d.inferred_operating_country = ${preferredCountry} THEN 0 WHEN d.resolved_country = '' THEN 1 ELSE 2 END`
+      ? Prisma.sql`CASE WHEN d.resolved_country = ${preferredCountry} OR d.inferred_operating_country = ${preferredCountry} THEN 0 WHEN d.secondary_operating_country = ${preferredCountry} OR d.resolved_country = '' THEN 1 ELSE 2 END`
       : Prisma.sql`0`;
 
     const fuzzyBranchSql = allowTrgm

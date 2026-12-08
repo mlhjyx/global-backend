@@ -13,8 +13,10 @@
  *     - ASCII 折叠（`ae/oe/ue -> a/o/u`）仅在任一侧原文含变音/重音符时允许视作精确一致，防 `Fuel Tech` 与 `Ful Tech` 误并；
  *     - 当本地专利字典构建时间早于 #1334（2026-12-07T09:58:23Z）时，含日文假名或韩文谚文的候选一律封顶 `PENDING_DOMAIN_TECH_VERIFY`。
  *  2. 要素二（国家/地区双向已知且一致）：
- *     - 规范化 `UK -> GB`、`EL -> GR`；`secondaryOperatingCountry` 仅用于展示，绝不参与国别一致判定；
- *     - 双方均有两位国家码但无交集时判 `REJECTED_COUNTRY_CONFLICT`；任一侧缺失明确国别一律封顶 `PENDING_DOMAIN_TECH_VERIFY`。
+ *     - 规范化 `UK -> GB`、`EL -> GR`；主判定只认主运营国（`inferredOperatingCountry` / `resolvedCountry`）；
+ *     - 按 2026-12-08 负责人裁定：P2 已知企业要素一与要素三均已通过、但国别仅命中控股壳的第二研发国（`secondaryOperatingCountry`，占比 >= 25%）时，
+ *       不直接判国别冲突，降级为 `PENDING_DOMAIN_TECH_VERIFY`，**绝不给 `MATCHED_AUTO`**；
+ *     - 双方均有两位国家码且主/次国别均无匹配（或缺少要素三强技术证据）时判 `REJECTED_COUNTRY_CONFLICT`；任一侧缺失明确国别一律封顶 `PENDING_DOMAIN_TECH_VERIFY`。
  *  3. 要素三（官网域名有效 + 强技术证据二选一）：
  *     - 自动匹配（`MATCHED_AUTO`）必须具备以下两项强证据之一：
  *       ① 官方行业代码（NACE Rev.2/2.1、ISIC Rev.4、UK SIC、NAF、WZ）经本地固化官方 IPC–NACE 对照表
@@ -2080,7 +2082,8 @@ function hasKanaOrHangul(
 }
 
 /**
- * B2：`secondaryOperatingCountry` 仅用于展示，绝不参与国别一致判定。
+ * 主运营国集合：仅包含 `inferredOperatingCountry` 与 `resolvedCountry`；
+ * `secondaryOperatingCountry` 绝不进入主国别一致判定（仅在 P2 要素一与要素三均通过时用于从国别冲突降级到 `PENDING_DOMAIN_TECH_VERIFY`）。
  */
 function effectiveCountriesOfAssignee(candidate: AssigneeCandidateForMatch): string[] {
   const set = new Set<string>();
@@ -2338,6 +2341,10 @@ export function matchCanonicalCompanyToPatentAssignees(
     }
 
     const candCountries = effectiveCountriesOfAssignee(cand);
+    const isShell = cand.entityKind === 'ip_holding_shell';
+    const candSecondaryCountry = isShell
+      ? normalizeIsoCountryCode(cand.secondaryOperatingCountry)
+      : null;
     const countryConflict =
       resolvedCompanyCountry !== null &&
       candCountries.length > 0 &&
@@ -2346,6 +2353,11 @@ export function matchCanonicalCompanyToPatentAssignees(
       resolvedCompanyCountry !== null &&
       candCountries.length > 0 &&
       candCountries.includes(resolvedCompanyCountry);
+    const secondaryCountryMatch =
+      resolvedCompanyCountry !== null &&
+      countryConflict &&
+      candSecondaryCountry !== null &&
+      candSecondaryCountry === resolvedCompanyCountry;
 
     return {
       cand,
@@ -2353,23 +2365,146 @@ export function matchCanonicalCompanyToPatentAssignees(
       exactIdentity,
       matchedViaAliasOnly,
       candCountries,
+      candSecondaryCountry,
       countryConflict,
       countryVerified,
-      isShell: cand.entityKind === 'ip_holding_shell',
+      secondaryCountryMatch,
+      isShell,
     };
   });
 
-  // 同分同验证状态下，实体制造法人优先于控股壳（B2），再按专利总量降序
+  // 同分同验证状态下，主国别一致优先于第二研发国，实体制造法人优先于控股壳（B2），再按专利总量降序
   scoredAll.sort(
     (a, b) =>
       b.score - a.score ||
       Number(b.exactIdentity) - Number(a.exactIdentity) ||
       Number(b.countryVerified) - Number(a.countryVerified) ||
+      Number(b.secondaryCountryMatch) - Number(a.secondaryCountryMatch) ||
       Number(a.isShell) - Number(b.isShell) ||
       b.cand.totalPubCount - a.cand.totalPubCount,
   );
 
   const nonConflicting = scoredAll.filter((s) => !s.countryConflict);
+  const secondaryOnlyMatches = scoredAll.filter((s) => s.secondaryCountryMatch && s.score >= 0.9);
+
+  // 2026-12-08 裁定：当无主国别候选达到要素一名称门槛（>= 0.90）、但存在控股壳仅通过第二研发国（>= 25%）命中公司国别时，
+  // 严格核验要素一（含 margin >= 0.10）与要素三（有效域名已过 + 无技术冲突 + 强技术证据通过）：
+  // 全部通过则降级为 PENDING_DOMAIN_TECH_VERIFY（绝不给 MATCHED_AUTO）；否则维持冲突拒绝。
+  if (
+    (nonConflicting.length === 0 || nonConflicting[0]!.score < 0.9) &&
+    secondaryOnlyMatches.length > 0
+  ) {
+    const secBest = secondaryOnlyMatches[0]!;
+    const secPool = scoredAll.filter((s) => !s.countryConflict || s.secondaryCountryMatch);
+    const secRunnerUp = secPool.find((other) => {
+      if (other.cand.id === secBest.cand.id) return false;
+      if (sharesRealOperatingEntityLink(secBest.cand, other.cand)) {
+        return false;
+      }
+      return true;
+    });
+    const secMargin = secBest.score - (secRunnerUp?.score ?? 0);
+    if (secMargin < 0.1) {
+      return {
+        status: 'REJECTED_AMBIGUOUS_MARGIN',
+        matchedAssigneeId: null,
+        matchedApplicantName: null,
+        nameScore: secBest.score,
+        margin: secMargin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: secBest.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `存在相近同名异企（${secRunnerUp?.cand.nameNorm ?? 'unknown'}），margin=${secMargin.toFixed(3)} < 0.10`,
+        evidenceSource: null,
+      };
+    }
+
+    const secOfficialAlignment = evaluateOfficialIpcNaceAlignment(extractedInputs, secBest.cand);
+    const secDirectKwTerms = findDirectKeywordOverlapTerms(company, secBest.cand, extractedInputs);
+    const secDirectKwHit = secDirectKwTerms.length >= 2;
+    const { allPresentSectors: secPresentSectors } = inferAssigneeSectorProfile(secBest.cand);
+    const {
+      strongConflictSectors: secStrongConflictSectors,
+      allExclusiveSectors: secAllExclusiveSectors,
+    } = inferExclusiveCompanyConflictSectors(company, extractedInputs);
+
+    if (secOfficialAlignment.explicitConflict) {
+      return {
+        status: 'REJECTED_TECH_MISMATCH',
+        matchedAssigneeId: null,
+        matchedApplicantName: null,
+        nameScore: secBest.score,
+        margin: secMargin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: secBest.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `官方行业码（${secOfficialAlignment.recognizedNaceCodes.join(',')}）经 IPC–NACE 对照表与专利主分类零交集`,
+        evidenceSource: null,
+      };
+    }
+
+    if (
+      !secOfficialAlignment.hasOfficialCodes &&
+      !secDirectKwHit &&
+      secStrongConflictSectors.size > 0 &&
+      secPresentSectors.size > 0 &&
+      [...secAllExclusiveSectors].every((sec) => !secPresentSectors.has(sec))
+    ) {
+      return {
+        status: 'REJECTED_TECH_MISMATCH',
+        matchedAssigneeId: null,
+        matchedApplicantName: null,
+        nameScore: secBest.score,
+        margin: secMargin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: secBest.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `主营行业专属技术域（${[...secStrongConflictSectors].join(',')}）与专利技术部类（${[...secPresentSectors].join(',')}）明确冲突`,
+        evidenceSource: null,
+      };
+    }
+
+    const secTechVerified = secOfficialAlignment.verified || secDirectKwHit;
+    if (!secTechVerified) {
+      return {
+        status: 'REJECTED_COUNTRY_CONFLICT',
+        matchedAssigneeId: null,
+        matchedApplicantName: null,
+        nameScore: secBest.score,
+        margin: secMargin,
+        resolvedCompanyCountry,
+        matchedAssigneeCountries: secBest.candCountries,
+        techOverlapDomains: [],
+        nonCorporateCandidateCount: nonCorporateHits,
+        reason: `同名控股壳主运营国冲突且缺少要素三强技术证据，不启用第二研发国待核验降级：公司国别=${resolvedCompanyCountry}，主运营国=${secBest.candCountries.join(',')}，第二研发国=${secBest.candSecondaryCountry}`,
+        evidenceSource: null,
+      };
+    }
+
+    const secTechLabels = [
+      ...secOfficialAlignment.matchedLabels,
+      ...(secDirectKwHit ? secDirectKwTerms.map((t) => `KW:${t}`) : []),
+    ];
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: secBest.cand.id,
+      matchedApplicantName: secBest.cand.rawNameVariants[0] ?? secBest.cand.nameNorm,
+      nameScore: secBest.score,
+      margin: secMargin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: [
+        ...new Set([...secBest.candCountries, secBest.candSecondaryCountry!]),
+      ],
+      techOverlapDomains: secTechLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: `要素一与要素三已通过，但国别（${resolvedCompanyCountry}）仅命中控股壳的第二研发国（主运营国=${secBest.candCountries.join(',')}，第二研发国=${secBest.candSecondaryCountry}），降级待核验且绝不自动匹配`,
+      evidenceSource: null,
+    };
+  }
+
   if (nonConflicting.length === 0) {
     const topConflict = scoredAll[0]!;
     return {
