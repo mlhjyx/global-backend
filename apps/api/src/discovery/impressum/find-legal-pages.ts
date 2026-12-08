@@ -5,6 +5,8 @@
  * + 固定路径探测（DE/AT/CH 常见形态）。纯函数：抓不抓由调用方（provider）决定并受页数上限约束。
  */
 
+import { isCompanyWebsiteEvidenceUrl } from '../../adapters/same-site-redirect';
+
 export type LegalPageKind = 'impressum' | 'contact' | 'about';
 
 export interface LegalPageCandidate {
@@ -106,17 +108,21 @@ export function isStatutoryDisclosurePageUrl(url: string): boolean {
   return rankLegalPageLinks([url], { includePrivacy: true })[0]?.kind === 'impressum';
 }
 
-/** Only the site's own hostname and its www variant can supply official disclosure evidence. */
-export function isCompanyWebsitePageUrl(url: string, domain: string): boolean {
-  try {
-    const parsed = new URL(url);
-    const siteHost = domain.trim().toLowerCase().replace(/^www\./u, '').replace(/\.$/u, '');
-    const pageHost = parsed.hostname.replace(/^www\./u, '').replace(/\.$/u, '');
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      !parsed.username && !parsed.password && !parsed.port && pageHost === siteHost;
-  } catch {
-    return false;
-  }
+/**
+ * 公司官网证据归属判定（委托 `same-site-redirect.ts` 的 `isCompanyWebsiteEvidenceUrl`）：
+ * 只认同一主机、它的 `www.`，以及可选传入的该公司 `web_origins` 已核实（LIVE）主机，
+ * 不把未核实的兄弟子域或共享平台其他租户算作本公司证据，同时拒绝 IP/本地主机与非 PSL 伪后缀。
+ */
+export function isCompanyWebsitePageUrl(
+  url: string,
+  domain: string,
+  verifiedOrigins?: readonly string[],
+): boolean {
+  return isCompanyWebsiteEvidenceUrl(
+    url,
+    domain,
+    verifiedOrigins ? { verifiedOrigins } : undefined,
+  );
 }
 
 function pathDepth(rawUrl: string): number {
@@ -191,7 +197,7 @@ export function legalPageCandidates(
   const maxPages = opts?.maxPages ?? 6;
   const base = new URL(baseUrl);
   const ranked = rankLegalPageLinks(homepageLinks, { includePrivacy: opts?.includePrivacy }).filter(
-    (candidate) => new URL(candidate.url).hostname.replace(/^www\./u, '') === base.hostname.replace(/^www\./u, ''),
+    (candidate) => isCompanyWebsitePageUrl(candidate.url, base.hostname),
   );
   const out: LegalPageCandidate[] = [];
   const seenKeys = new Set<string>();

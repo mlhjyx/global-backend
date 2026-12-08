@@ -1,4 +1,3 @@
-import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import {
   CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
   MAX_CONTACT_IMAGE_BYTES,
@@ -388,7 +387,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         }
         if (
           target.protocol !== 'https:' ||
-          !isCompanyWebsitePageUrl(target.href, initialUrl.hostname) ||
+          !isAdmissibleSameSiteRedirect(initialUrl, target) ||
           !isAdmissibleSameSiteRedirect(previousUrl ?? initialUrl, target)
         ) {
           throw new EgressBlockedError('contact_redirect_outside_website');

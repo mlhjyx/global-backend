@@ -105,10 +105,18 @@ export interface PublicHttpRedirectDirective {
   rewriteUrl?: string;
 }
 
+export interface PublicHttpRedirectContext {
+  readonly status: number;
+  readonly fromUrl: string;
+}
+
 export interface PublicHttpDependencies {
   scope?: PublicHttpScope;
   onTiming?: (timing: PublicHttpWireTiming) => void;
-  beforeRedirect?: (nextUrl: string) => Promise<void | PublicHttpRedirectDirective>;
+  beforeRedirect?: (
+    nextUrl: string,
+    context?: PublicHttpRedirectContext,
+  ) => Promise<void | PublicHttpRedirectDirective>;
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
@@ -588,7 +596,10 @@ export async function requestPublicHttp(
     const redirectCheckStartedAt = Date.now();
     let directive: void | PublicHttpRedirectDirective;
     try {
-      directive = await dependencies.beforeRedirect?.(current);
+      directive = await dependencies.beforeRedirect?.(current, {
+        status: response.status,
+        fromUrl: target.url.toString(),
+      });
     } catch (error) {
       invalidateHttpScope(dependencies.scope);
       throw error;

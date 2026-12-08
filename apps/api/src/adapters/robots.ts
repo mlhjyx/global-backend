@@ -25,7 +25,6 @@ import {
   PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
 } from '../platform-authority/platform-execution-contract';
 
-import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { directoryRobotsPathDecision, directoryRobotsPolicy, type DirectoryRobotsCooldown, type DirectoryRobotsDecision } from './directory-robots-policy';
 import {
   matchedRobotsExceptionDomain,
@@ -33,7 +32,14 @@ import {
   robotsExceptionDomainDelayMs,
 } from './robots-allowlist';
 import {
+  getEgressBlockedDnsErrorKind,
+  type DnsErrorKind,
+} from './egress-blocked-error';
+import {
   isAdmissibleSameSiteRedirect,
+  isCompanyWebsiteEvidenceUrl,
+  isLocalOrNonPublicHostName,
+  registrableSiteDomain,
   rewriteSameSiteHttpRedirectToHttps,
   SAME_SITE_REDIRECT_MAX_HOPS,
 } from './same-site-redirect';
@@ -51,8 +57,6 @@ const TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES = new Set([
   'invalid_redirect',
   'dns_lookup_failed',
   'no_address',
-  'response_too_large',
-  'invalid_content_encoding',
 ]);
 
 export type RobotsDenyReason =
@@ -71,21 +75,34 @@ export interface RobotsAccessDecision {
   readonly reason: 'allowed' | RobotsDenyReason;
   readonly httpStatus?: number;
   readonly egressCode?: string;
+  readonly dnsErrorKind?: DnsErrorKind;
   /** True when robots.txt fetch failed with connection/TLS/timeout error (homepageOnly degraded state). */
   readonly transportError?: boolean;
+  /** Machine-readable transport/TLS error code when `transportError` is true. */
+  readonly transportErrorCode?: string;
   readonly finalOrigin?: string;
+  readonly homepageOnly?: boolean;
+  readonly crawlDelayMs?: number;
+  readonly sitemaps?: readonly string[];
+  /** Populated when robots.txt redirected to a different public PSL registrable domain. */
+  readonly crossSiteTargetDomain?: string;
 }
 
 /**
  * 判断 robots 拒绝原因是否属于允许改试另一主机形态（裸域 ⇄ www.）的**技术性原因**：
- * 仅允许跳转出错（too_many_redirects / invalid_redirect）、伪主机 / robots_cross_origin、
+ * 仅允许跳转出错（too_many_redirects / invalid_redirect）、伪主机坏跳转（非真实跨站目标）、
  * 以及 DNS 失败（dns_lookup_failed / no_address）。
- * robots 明确 Disallow、401/403/429、Crawl-delay、策略/抑制拒绝或 SSRF 私网地址一律不改试。
+ * robots 明确 Disallow、401/403/429、Crawl-delay、策略/抑制拒绝、真实跨站跳转或 SSRF 私网地址一律不改试。
  */
 export function isTechnicalWwwRetryableRobotsDenial(
   decision: RobotsAccessDecision,
 ): boolean {
-  return !decision.allowed && decision.reason === 'redirect_or_dns_error';
+  return (
+    !decision.allowed &&
+    decision.reason === 'redirect_or_dns_error' &&
+    !decision.crossSiteTargetDomain &&
+    decision.dnsErrorKind !== 'temporary'
+  );
 }
 
 interface RobotsRule {
@@ -98,7 +115,10 @@ interface RobotsRule {
   blockReason?: RobotsRuleBlockReason;
   httpStatus?: number;
   egressCode?: string;
+  dnsErrorKind?: DnsErrorKind;
+  transportErrorCode?: string;
   finalOrigin?: string;
+  crossSiteTargetDomain?: string;
 }
 
 const cache = new Map<string, RobotsRule>();
@@ -129,12 +149,34 @@ export interface RobotsDependencies {
   authorizeExternalAction?: () => Promise<boolean>;
   beforePhysicalWire?: () => Promise<void>;
   dispatchPhysicalWire?: DispatchPhysicalWire;
+  /** 可选调用方策略准入钩子（如 ToolBroker source_policy）；robots 跳转前调用，抛出时原样透传且不写缓存。 */
+  admitUrl?: (url: string) => Promise<void>;
+}
+
+function extractTransportErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const err = error as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const raw =
+    typeof err.code === 'string' && err.code
+      ? err.code
+      : typeof err.cause?.code === 'string' && err.cause.code
+        ? err.cause.code
+        : typeof err.message === 'string' && err.message
+          ? err.message
+          : undefined;
+  if (!raw) return undefined;
+  const normalized = raw.trim().toLowerCase().replace(/[^a-z0-9._:-]+/gu, '_').replace(/^_+|_+$/gu, '').slice(0, 80);
+  return normalized || undefined;
 }
 
 async function loadRobots(
   origin: string,
   request: typeof requestPublicHttp,
-  physicalWireFailed: () => boolean = () => false, throwOnGuardFailure = false): Promise<RobotsRule> {
+  physicalWireFailed: () => boolean = () => false,
+  throwOnGuardFailure = false,
+  readCrossSiteTarget?: () => string | undefined,
+  admitUrlFailed: () => boolean = () => false,
+): Promise<RobotsRule> {
   const cached = cache.get(origin);
   if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
   let known = false;
@@ -145,7 +187,11 @@ async function loadRobots(
   let blockReason: RobotsRuleBlockReason | undefined;
   let httpStatus: number | undefined;
   let egressCode: string | undefined;
+  let dnsErrorKind: DnsErrorKind | undefined;
+  let transportErrorCode: string | undefined;
   let finalOrigin: string | undefined;
+  let finalPath: string | undefined;
+  let crossSiteTargetDomain: string | undefined;
   try {
     const res = await request(`${origin}/robots.txt`, {
       timeoutMs: 10_000,
@@ -153,11 +199,13 @@ async function loadRobots(
       maxRedirects: SAME_SITE_REDIRECT_MAX_HOPS,
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
-    finalOrigin = URL.parse(res.finalUrl)?.origin;
+    const parsedFinal = URL.parse(res.finalUrl);
+    finalOrigin = parsedFinal?.origin;
+    finalPath = parsedFinal?.pathname;
     known = res.ok || res.status === 404 || res.status === 410;
     if (res.ok) {
       ({ disallow, crawlDelayMs } = parseBotRules(res.text));
-      sitemaps = advertisedSitemaps(origin, res.text);
+      sitemaps = advertisedSitemaps(finalOrigin ?? origin, res.text);
     } else if ([401, 403, 429].includes(res.status)) {
       disallow = ['/'];
       blockReason = 'http_denied';
@@ -171,7 +219,7 @@ async function loadRobots(
   } catch (error) {
     // A wrapped transport or durable ACK failure is request-local UNKNOWN, not
     // a robots fact. Never swallow it as network-unreachable allow or cache it.
-    if (physicalWireFailed()) throw error;
+    if (physicalWireFailed() || admitUrlFailed()) throw error;
     if (isExternalHttpPhysicalWireDeniedError(error)) throw error;
     const workspaceActionDenied =
       error instanceof ExternalHttpActionDeniedError ||
@@ -187,8 +235,10 @@ async function loadRobots(
       if (throwOnGuardFailure) throw error;
       // redirect 到私网、超限或其他安全拒绝不得降级成 allow。
       disallow = ['/'];
-      const code = (error as { code?: unknown }).code;
-      egressCode = typeof code === 'string' ? code : 'egress_blocked';
+      const egressErr = error as { code?: unknown };
+      egressCode = typeof egressErr.code === 'string' ? egressErr.code : 'egress_blocked';
+      dnsErrorKind = getEgressBlockedDnsErrorKind(error);
+      crossSiteTargetDomain = readCrossSiteTarget?.();
       blockReason = TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES.has(egressCode)
         ? 'redirect_or_dns_error'
         : 'egress_blocked';
@@ -196,6 +246,7 @@ async function loadRobots(
       // 未取得规则只放行首页；缓存必须保留这一状态，不能视为空规则。
       homepageOnly = true;
       blockReason = 'transport_error';
+      transportErrorCode = extractTransportErrorCode(error);
     }
   }
   const rule: RobotsRule = {
@@ -208,9 +259,25 @@ async function loadRobots(
     ...(blockReason ? { blockReason } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(egressCode ? { egressCode } : {}),
+    ...(dnsErrorKind ? { dnsErrorKind } : {}),
+    ...(transportErrorCode ? { transportErrorCode } : {}),
     ...(finalOrigin ? { finalOrigin } : {}),
+    ...(crossSiteTargetDomain ? { crossSiteTargetDomain } : {}),
   };
-  writeRobotsCache(origin, rule);
+  // 暂时性 DNS 解析失败（EAI_AGAIN / SERVFAIL / DoH 抖动）不得写入 1 小时进程全局 robots 缓存。
+  if (dnsErrorKind !== 'temporary') {
+    writeRobotsCache(origin, rule);
+    // 双键写入：仅当同站跳转最终落到最终 origin 的 `/robots.txt` 时，同时缓存最终 origin，
+    // 避免紧随其后抓取最终 origin 页面时重复拉取第 3 次 `/robots.txt`，且不误把首页 HTML 当作最终 origin 的 robots 规则。
+    if (
+      finalOrigin &&
+      finalOrigin !== origin &&
+      finalPath === '/robots.txt' &&
+      isAdmissibleSameSiteRedirect(origin, finalOrigin)
+    ) {
+      writeRobotsCache(finalOrigin, rule);
+    }
+  }
   return rule;
 }
 
@@ -304,25 +371,39 @@ export async function evaluateRobotsAccess(
       return { allowed: false, reason: 'action_denied' };
     }
     if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
-      const code = (error as { code?: unknown }).code;
-      const egressCode = typeof code === 'string' ? code : 'egress_blocked';
+      const egressErr = error as { code?: unknown };
+      const egressCode = typeof egressErr.code === 'string' ? egressErr.code : 'egress_blocked';
+      const errDnsKind = getEgressBlockedDnsErrorKind(error);
       return {
         allowed: false,
         reason: TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES.has(egressCode)
           ? 'redirect_or_dns_error'
           : 'egress_blocked',
         egressCode,
+        ...(errDnsKind ? { dnsErrorKind: errDnsKind } : {}),
       };
     }
     return { allowed: false, reason: 'egress_blocked' };
   }
   let physicalWireFailed = false;
+  let admitUrlFailed = false;
   const dispatchPhysicalWire: DispatchPhysicalWire | undefined = dependencies.dispatchPhysicalWire
     ? async <T>(execute: () => Promise<T>): Promise<T> => {
         try { return await dependencies.dispatchPhysicalWire!(execute); }
         catch (error) { physicalWireFailed = true; throw error; }
       }
     : undefined;
+  const runAdmitUrl = async (targetUrl: string): Promise<void> => {
+    if (!dependencies.admitUrl) return;
+    try {
+      await dependencies.admitUrl(targetUrl);
+    } catch (error) {
+      admitUrlFailed = true;
+      throw error;
+    }
+  };
+  let observedCrossSiteTarget: string | undefined;
+  const originSiteDomain = registrableSiteDomain(u);
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) => {
     let robotsHttps = u.protocol === 'https:';
     const visited = new Set<string>([raw]);
@@ -338,24 +419,40 @@ export async function evaluateRobotsAccess(
             !target.password &&
             (!robotsHttps || target.protocol === 'https:');
           if (sameOriginWithoutDowngrade) {
+            await runAdmitUrl(target.href);
             visited.add(target.href);
             currentUrl = target;
             robotsHttps ||= target.protocol === 'https:';
             return;
           }
+          if (isLocalOrNonPublicHostName(target.hostname)) {
+            throw new EgressBlockedError('non_global_address');
+          }
+          if (target.port) {
+            throw new EgressBlockedError('non_default_port');
+          }
+          const targetSiteDomain = registrableSiteDomain(target);
           if (target.protocol === 'http:') {
             const rewritten = rewriteSameSiteHttpRedirectToHttps(currentUrl, target, 'robots');
             if (!rewritten || visited.has(rewritten)) {
+              if (targetSiteDomain && originSiteDomain && targetSiteDomain !== originSiteDomain) {
+                observedCrossSiteTarget = targetSiteDomain;
+              }
               throw new EgressBlockedError('robots_cross_origin');
             }
+            await runAdmitUrl(rewritten);
             visited.add(rewritten);
             currentUrl = new URL(rewritten);
             robotsHttps = true;
             return { rewriteUrl: rewritten };
           }
           if (!isAdmissibleSameSiteRedirect(currentUrl, target)) {
+            if (targetSiteDomain && originSiteDomain && targetSiteDomain !== originSiteDomain) {
+              observedCrossSiteTarget = targetSiteDomain;
+            }
             throw new EgressBlockedError('robots_cross_origin');
           }
+          await runAdmitUrl(target.href);
           visited.add(target.href);
           currentUrl = target;
           robotsHttps ||= target.protocol === 'https:';
@@ -363,7 +460,7 @@ export async function evaluateRobotsAccess(
         }
         if ((robotsHttps && target.protocol !== 'https:') ||
             (target.origin !== u.origin && (u.port || !dependencies.admitDirectoryRedirect ||
-              !isCompanyWebsitePageUrl(next, u.hostname) || !await dependencies.admitDirectoryRedirect(next)))) {
+              !isCompanyWebsiteEvidenceUrl(next, u.hostname) || !await dependencies.admitDirectoryRedirect(next)))) {
           throw new EgressBlockedError('robots_cross_origin');
         }
         robotsHttps ||= target.protocol === 'https:';
@@ -381,7 +478,10 @@ export async function evaluateRobotsAccess(
   let fetchedAt: number;
   let delay: number;
   let transportError = false;
+  let transportErrorCode: string | undefined;
   let finalOrigin: string | undefined;
+  let homepageOnly = false;
+  let sitemaps: readonly string[] | undefined;
   const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
   if (exceptionDomain) {
     recordRobotsExceptionSkip(exceptionDomain);
@@ -410,18 +510,31 @@ export async function evaluateRobotsAccess(
     delay = policy.rules?.crawlDelayMs ?? 0;
     fetchedAt = policy.fetchedAt;
   } else {
-    const rule = await loadRobots(u.origin, request, requestFailed, dependencies.throwOnGuardFailure);
+    const rule = await loadRobots(
+      u.origin,
+      request,
+      requestFailed,
+      dependencies.throwOnGuardFailure,
+      () => observedCrossSiteTarget,
+      () => admitUrlFailed,
+    );
     dependencies.signal?.throwIfAborted();
     dependencies.onSitemaps?.(rule.sitemaps ?? []);
     transportError = rule.blockReason === 'transport_error';
+    transportErrorCode = rule.transportErrorCode;
     finalOrigin = rule.finalOrigin;
+    homepageOnly = rule.homepageOnly;
+    sitemaps = rule.sitemaps;
     if (rule.homepageOnly && path !== '/') {
       return {
         allowed: false,
         reason: rule.blockReason === 'upstream_5xx' ? 'upstream_5xx' : 'transport_error',
         ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
         ...(transportError ? { transportError: true } : {}),
+        ...(transportErrorCode ? { transportErrorCode } : {}),
         ...(finalOrigin ? { finalOrigin } : {}),
+        homepageOnly: true,
+        crawlDelayMs: rule.crawlDelayMs ?? 0,
       };
     }
     if (rule.disallow.some(pattern => disallowsPath(pattern, path))) {
@@ -440,7 +553,12 @@ export async function evaluateRobotsAccess(
         reason,
         ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
         ...(rule.egressCode ? { egressCode: rule.egressCode } : {}),
+        ...(rule.dnsErrorKind ? { dnsErrorKind: rule.dnsErrorKind } : {}),
         ...(finalOrigin ? { finalOrigin } : {}),
+        ...(rule.crossSiteTargetDomain ? { crossSiteTargetDomain: rule.crossSiteTargetDomain } : {}),
+        homepageOnly: rule.homepageOnly,
+        crawlDelayMs: rule.crawlDelayMs ?? 0,
+        ...(rule.sitemaps?.length ? { sitemaps: rule.sitemaps } : {}),
       };
     }
     delay = rule.crawlDelayMs ?? 0;
@@ -450,21 +568,25 @@ export async function evaluateRobotsAccess(
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
     if (delay > ceiling) {
       console.info('[robots] denied reason=crawl_delay_budget');
-      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}) };
+      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}), crawlDelayMs: delay };
     }
     try {
       await dependencies.reserveDelay(u.href, delay, fetchedAt);
     } catch (error) {
       if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
       console.info('[robots] denied reason=crawl_delay_queue');
-      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}) };
+      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}), crawlDelayMs: delay };
     }
   }
   return {
     allowed: true,
     reason: 'allowed',
     ...(transportError ? { transportError: true } : {}),
+    ...(transportErrorCode ? { transportErrorCode } : {}),
     ...(finalOrigin ? { finalOrigin } : {}),
+    ...(homepageOnly ? { homepageOnly: true } : {}),
+    crawlDelayMs: delay,
+    ...(sitemaps?.length ? { sitemaps } : {}),
   };
 }
 
