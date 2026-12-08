@@ -140,6 +140,7 @@ function modelIdentityMeta(entry: TraceEntry):
 @Injectable()
 export class AiTraceSink {
   private readonly logger = new Logger('AiTrace');
+  private readonly pending = new Set<Promise<void>>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -189,7 +190,7 @@ export class AiTraceSink {
               },
             }
           : undefined;
-    void this.prisma
+    const task = this.prisma
       .withWorkspace(entry.workspaceId, async (tx) => {
         const settled = settledCost(entry);
         const trace = await tx.aiTrace.create({
@@ -262,6 +263,27 @@ export class AiTraceSink {
           });
         }
       })
-      .catch((err) => this.logger.warn(`trace write failed: ${String(err).slice(0, 200)}`));
+      .catch((err) => this.logger.warn(`trace write failed: ${String(err).slice(0, 200)}`))
+      .finally(() => {
+        this.pending.delete(task);
+      });
+    this.pending.add(task);
+  }
+
+  /** Waits for in-flight fire-and-forget trace writes to settle before Prisma disconnects. */
+  async flush(timeoutMs = 5_000): Promise<void> {
+    if (this.pending.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.pending]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(50, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }

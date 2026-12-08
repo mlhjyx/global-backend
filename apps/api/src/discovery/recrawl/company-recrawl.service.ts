@@ -17,7 +17,10 @@ import {
   commitCompanyEnrichmentResults,
   enrichmentHitSurvivesGovernance,
 } from '../company-enrichment-commit';
-import { companyMayUseExternalProcessing } from '../company-suppression-gate';
+import {
+  companyMayUseExternalProcessing,
+  companyMayUseExternalProcessingReadOnly,
+} from '../company-suppression-gate';
 import {
   LAWFUL_BASIS_KINDS,
   stampLawfulBasis,
@@ -1052,11 +1055,17 @@ export class CompanyRecrawlService {
     const precheck = await this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) => {
       const snapshot = await this.loadCompanySnapshotInTx(tx, target.workspaceId, target.companyId);
       if (!snapshot) return { kind: 'not_found' as const };
-      const allowed = await companyMayUseExternalProcessing(
-        tx,
-        target.workspaceId,
-        target.companyId,
-      );
+      const allowed = dryRun
+        ? await companyMayUseExternalProcessingReadOnly(
+            tx,
+            target.workspaceId,
+            target.companyId,
+          )
+        : await companyMayUseExternalProcessing(
+            tx,
+            target.workspaceId,
+            target.companyId,
+          );
       if (!allowed) {
         return { kind: 'suppressed' as const, snapshot };
       }

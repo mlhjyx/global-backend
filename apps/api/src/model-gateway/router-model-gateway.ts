@@ -1293,6 +1293,10 @@ export class RouterModelGateway extends ModelGateway {
     }
   }
 
+  async close(timeoutMs = 5_000): Promise<void> {
+    await this.trace?.flush(timeoutMs);
+  }
+
   private async assertExternalActionAuthorized(
     ctx: AiContext,
     signal?: AbortSignal,

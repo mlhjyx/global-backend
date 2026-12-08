@@ -2,14 +2,15 @@
  * 存量公司与联系人全量断点重抓运维 CLI。
  *
  * 设计红线：
- *  - 默认 `--dry-run`（零外部网络调用、零 LLM 调用、零写库），必须显式传 `--execute` 才实际执行；
+ *  - 默认 `--dry-run` 为严格只读预检：零外部网络调用、零 LLM 调用、零写库（禁联预检走只读通道，不改写旧属性/version、不修复禁联状态、不拿租户/单实例 PG 锁）、零断点文件写入；必须显式传 `--execute` 才实际执行与写库；
  *  - 默认显式免费公开来源与免费工具白名单（绝不依赖 data_provider 表的 ENABLED 状态），自动排除所有付费找人/找邮/商业搜索源；
  *    要启用付费源必须同时传 `--allow-paid-sources` 且在 `--sources` 中显式写出具体付费源名（仅解锁对应工具），并在日志中突出记录；
  *  - 所有租户读写一律经 `PrismaService.withWorkspace`（`app_user` + `FORCE RLS`）；
  *  - 跨工作空间仅复用严格零 PII 的客观企业画像，联系人/禁联/四态初值/DC1 溯源均在各自工作空间内独立完成；
  *  - 成本熔断（`--max-cost-usd`）严格按官方价 token 用量 + 付费工具计费累计（并单独支持 `--max-paid-cost-usd`），不依赖网关折扣价或 provider 填 `costUsd`；
  *  - 支持 JSONL 断点账本（0600，无 PII，默认落宿主机运维状态目录）、暂停文件与 SIGINT/SIGTERM 两段式优雅/强停、
- *    直连库单实例 PG advisory lock（拒收 PgBouncer 6432 并校验双次 `pg_backend_pid()`）、全局 Redis 限流与滑动窗口异常率自动停机。
+ *    直连库单实例 PG advisory lock（拒收 PgBouncer 6432 并校验双次 `pg_backend_pid()`）、全局 Redis 限流与滑动窗口异常率自动停机；
+ *  - 汇总输出后按顺序关闭模型网关（排空异步 trace 写入）、broker（释放 HTTP 连接池与 S3 客户端）、Redis 限流客户端及 Prisma（app/ops）并自然退出；若 10 秒后仍有未关闭句柄则打印告警并按 `process.exitCode` 兜底退出。
  *
  * 示例：
  *   cd apps/api
@@ -23,8 +24,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PrismaClient } from '@prisma/client';
+import { destroyAllPublicHttpPools } from '../src/adapters/public-http-pool';
 import { assertPiiKeyConfigured } from '../src/compliance/pii-crypto';
-import { CompanyRecrawlService } from '../src/discovery/recrawl/company-recrawl.service';
+import {
+  CompanyRecrawlService,
+  type CompanyRecrawlServiceDeps,
+} from '../src/discovery/recrawl/company-recrawl.service';
 import { resolveRecrawlLockDatabaseUrl } from '../src/discovery/recrawl/recrawl-checkpoint';
 import {
   DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE,
@@ -36,9 +41,14 @@ import {
   resolveRecrawlSources,
   type RecrawlTargetCompany,
 } from '../src/discovery/recrawl/recrawl-types';
+import { destroySharedGenericOperationArtifactStores } from '../src/durable-results/artifact/generic-operation-artifact.runtime';
 import { createWorkspaceBudgetStore } from '../src/execution-budget/legacy-execution-budget-mode';
-import { rateLimitStoreFromEnvironment } from '../src/execution-limits/rate-limit-runtime';
+import {
+  closeRedisRateLimitRuntime,
+  rateLimitStoreFromEnvironment,
+} from '../src/execution-limits/rate-limit-runtime';
 import { AiTraceSink } from '../src/model-gateway/ai-trace.sink';
+import type { ModelGateway } from '../src/model-gateway/model-gateway';
 import { ModelProviderRegistry } from '../src/model-gateway/model-provider.registry';
 import { buildGatewayProvider } from '../src/model-gateway/model-providers.config';
 import { ModelRouter } from '../src/model-gateway/model-router';
@@ -48,6 +58,7 @@ import {
   buildToolBroker,
   sourcePolicyReaderFrom,
 } from '../src/tools/tool-broker.factory';
+import type { ExecutionBroker } from '../src/tools/tool-contract';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -366,42 +377,116 @@ async function resolveTargets(
   return args.maxCompanies !== null ? rows.slice(0, args.maxCompanies) : rows;
 }
 
-async function main(): Promise<void> {
-  const args = parseRecrawlCliArgs(process.argv.slice(2));
+const DEFAULT_CLOSE_STEP_TIMEOUT_MS = 3_000;
+const DEFAULT_FORCE_EXIT_TIMEOUT_MS = 10_000;
+
+export interface RecrawlCliOverrides {
+  readonly broker?: ExecutionBroker;
+  readonly gateway?: ModelGateway;
+  readonly createProviders?: CompanyRecrawlServiceDeps['createProviders'];
+}
+
+async function closeWithTimeout(
+  label: string,
+  closeFn: () => Promise<void> | void,
+  timeoutMs = DEFAULT_CLOSE_STEP_TIMEOUT_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve()
+        .then(() => closeFn())
+        .catch((err) => {
+          console.warn(
+            `[recrawl] failed to close ${label}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[recrawl] closing ${label} timed out after ${timeoutMs}ms`);
+          resolve();
+        }, Math.max(100, timeoutMs));
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Arms an unref'd fallback timer after all known resources have been closed.
+ * When all handles are properly released, Node exits naturally before this fires;
+ * if an unknown handle keeps the event loop alive past `timeoutMs`, logs active
+ * resource types and exits with the already-set `process.exitCode`.
+ */
+export function armForceExitFallback(
+  timeoutMs = DEFAULT_FORCE_EXIT_TIMEOUT_MS,
+): NodeJS.Timeout {
+  const timer = setTimeout(() => {
+    const activeResources =
+      typeof process.getActiveResourcesInfo === 'function'
+        ? process.getActiveResourcesInfo()
+        : [];
+    console.error(
+      `[recrawl] 仍有未关闭的句柄，${timeoutMs}ms 后强制退出 (activeResources=${JSON.stringify(activeResources)})`,
+    );
+    process.exit(typeof process.exitCode === 'number' ? process.exitCode : 0);
+  }, Math.max(100, timeoutMs));
+  timer.unref();
+  return timer;
+}
+
+export async function runRecrawlCli(
+  argv: readonly string[] = process.argv.slice(2),
+  overrides?: RecrawlCliOverrides,
+): Promise<void> {
+  const args = parseRecrawlCliArgs(argv);
   if (!args.dryRun) {
     assertPiiKeyConfigured();
   }
 
   const appPrisma = new PrismaService();
-  await appPrisma.$connect();
-  const opsPrisma = process.env.DATABASE_URL?.trim()
-    ? new PrismaClient({ datasourceUrl: process.env.DATABASE_URL })
-    : null;
-  if (opsPrisma) await opsPrisma.$connect();
+  let opsPrisma: PrismaClient | null = null;
+  let gateway: ModelGateway | null = null;
+  let broker: ExecutionBroker | null = null;
 
   try {
+    await appPrisma.$connect();
+    opsPrisma = process.env.DATABASE_URL?.trim()
+      ? new PrismaClient({ datasourceUrl: process.env.DATABASE_URL })
+      : null;
+    if (opsPrisma) await opsPrisma.$connect();
+
     const targets = await resolveTargets(args, appPrisma, opsPrisma);
     const budgetStore = createWorkspaceBudgetStore();
-    const providerRegistry = new ModelProviderRegistry();
-    const gatewayProvider = buildGatewayProvider();
-    if (gatewayProvider) providerRegistry.register(gatewayProvider);
-    const gateway = new RouterModelGateway(
-      new ModelRouter(providerRegistry),
-      new AiTraceSink(appPrisma),
-      budgetStore,
-    );
-    const broker = buildToolBroker({
-      prisma: appPrisma,
-      budgetStore,
-      limiter: rateLimitStoreFromEnvironment(),
-      sourcePolicyReader: sourcePolicyReaderFrom(appPrisma),
-    });
+    if (overrides?.gateway) {
+      gateway = overrides.gateway;
+    } else {
+      const providerRegistry = new ModelProviderRegistry();
+      const gatewayProvider = buildGatewayProvider();
+      if (gatewayProvider) providerRegistry.register(gatewayProvider);
+      gateway = new RouterModelGateway(
+        new ModelRouter(providerRegistry),
+        new AiTraceSink(appPrisma),
+        budgetStore,
+      );
+    }
+    broker =
+      overrides?.broker ??
+      buildToolBroker({
+        prisma: appPrisma,
+        budgetStore,
+        limiter: rateLimitStoreFromEnvironment(),
+        sourcePolicyReader: sourcePolicyReaderFrom(appPrisma),
+      });
 
     const service = new CompanyRecrawlService({
       appPrisma,
       gateway,
       broker,
       budgetStore,
+      ...(overrides?.createProviders ? { createProviders: overrides.createProviders } : {}),
       attachProcessSignals: true,
       onCompanySettled: (res, done, total) => {
         if (
@@ -453,14 +538,35 @@ async function main(): Promise<void> {
       process.exitCode = 3;
     }
   } finally {
-    await appPrisma.$disconnect().catch(() => undefined);
-    if (opsPrisma) await opsPrisma.$disconnect().catch(() => undefined);
+    // Shut down resources in reverse dependency order so in-flight async traces
+    // finish before Prisma disconnects and all sockets/pools are released cleanly:
+    // 1) Model gateway (flushes pending AiTraceSink DB writes);
+    // 2) Tool broker + shared HTTP/S3 pools;
+    // 3) Process-wide Redis rate-limit client (releases ref'd ioredis TCP socket);
+    // 4) Prisma clients (appPrisma, then opsPrisma).
+    if (gateway?.close) {
+      await closeWithTimeout('model gateway', () => gateway!.close!());
+    }
+    if (broker?.close) {
+      await closeWithTimeout('tool broker', () => broker!.close!());
+    }
+    destroyAllPublicHttpPools();
+    destroySharedGenericOperationArtifactStores();
+    await closeWithTimeout('redis rate-limit runtime', () => closeRedisRateLimitRuntime());
+    await closeWithTimeout('appPrisma', () => appPrisma.$disconnect());
+    if (opsPrisma) {
+      await closeWithTimeout('opsPrisma', () => opsPrisma!.$disconnect());
+    }
   }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main().catch((error) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  });
+  runRecrawlCli(process.argv.slice(2))
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      armForceExitFallback();
+    });
 }

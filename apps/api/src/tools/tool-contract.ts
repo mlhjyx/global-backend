@@ -260,6 +260,7 @@ export interface ExecutionBroker {
     input: I,
     ctx: ToolContext,
   ): Promise<ToolResult<O>>;
+  close?(): Promise<void> | void;
 }
 
 export interface Tool<I = unknown, O = unknown> {

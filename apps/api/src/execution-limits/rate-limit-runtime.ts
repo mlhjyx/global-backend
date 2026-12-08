@@ -27,3 +27,39 @@ export function redisRateLimitRuntime() {
 export function rateLimitStoreFromEnvironment(): RateLimitStore {
   return redisRateLimitRuntime()?.store ?? new UnavailableRateLimitStore();
 }
+
+/**
+ * Cleanly shuts down the process-wide ioredis rate-limit client so short-lived CLI
+ * processes release the ref'd TCP socket (and any reconnect timer) and exit promptly.
+ * Safe to call when the lazyConnect client never connected (e.g. dry-run).
+ */
+export async function closeRedisRateLimitRuntime(timeoutMs = 3_000): Promise<void> {
+  const current = runtime;
+  if (!current) return;
+  runtime = undefined;
+  const { redis } = current;
+  if (redis.listenerCount('error') === 0) {
+    redis.on('error', () => undefined);
+  }
+  if (redis.status === 'ready') {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        redis.quit().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(100, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if ((redis.status as string) !== 'end') {
+        redis.disconnect(false);
+      }
+    }
+    return;
+  }
+  if (redis.status !== 'end') {
+    redis.disconnect(false);
+  }
+}

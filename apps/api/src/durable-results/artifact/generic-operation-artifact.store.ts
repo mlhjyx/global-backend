@@ -98,6 +98,7 @@ export interface ArtifactS3Client {
     command: object,
     options?: Readonly<{ abortSignal?: AbortSignal }>,
   ): Promise<unknown>;
+  destroy?(): void;
 }
 
 export interface StagedArtifact {
@@ -641,6 +642,10 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
       this.bucket,
       this.client,
     );
+  }
+
+  destroy(): void {
+    this.client.destroy?.();
   }
 
   private async recoverPromote(
