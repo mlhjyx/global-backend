@@ -24,7 +24,18 @@ import { stripHtml } from '../../adapters/html-visible-text';
 import type { HttpGetOutput } from '../../tools/source-tools';
 import { extractSameSiteLinks } from '../../adapters/site-links';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
-import { isAllowedByRobots } from '../../adapters/robots';
+import {
+  evaluateRobotsAccess,
+  isAllowedByRobots,
+  isTechnicalWwwRetryableRobotsDenial,
+  type RobotsDependencies,
+} from '../../adapters/robots';
+import type { PublicUrlResolver } from '../../adapters/url-guard';
+import {
+  classifyHttpGetHealthOutcome,
+  isBreakerDomainBlockSignal,
+  resolveBlockSignalFromError,
+} from '../source-domain-health';
 import {
   ContactDiscoveryAdapter,
   ContactDiscoveryContext,
@@ -181,8 +192,17 @@ export class DecisionMakerProvider {
     gateway: ModelGateway;
     broker?: ExecutionBroker;
     runtimeTelemetry?: RuntimeTelemetry;
+    robotsResolver?: PublicUrlResolver;
   },
   ) {}
+
+  private robotDepsFor(ctx: ExecutionContext): RobotsDependencies {
+    return {
+      authorizeExternalAction: ctx.authorizeExternalAction,
+      signal: ctx.signal,
+      ...(this.deps.robotsResolver ? { resolve: this.deps.robotsResolver } : {}),
+    };
+  }
 
   private log(msg: string): void {
 
@@ -213,18 +233,21 @@ export class DecisionMakerProvider {
       this.log('skip: broker unavailable (fail-closed, no raw egress)');
       return [];
     }
-    const robotDeps = { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal };
+    const robotDeps = this.robotDepsFor(ctx);
     let base = `https://${company.domain}/`;
-    if (!(await isAllowedByRobots(base, robotDeps))) {
-      // 裸域 robots.txt 的坏跳转会连累整站：Apache 少写斜杠时 Location 变成不存在的
-      // 伪主机（M5：https://avag-pumpen.de/robots.txt → https://www.avag-pumpen.derobots.txt），
-      // SSRF 护栏拒绝解析后被 fail-closed 成「全站禁抓」；而首页本身 301 到 www
-      // origin，那里 robots 明确放行。robots 约束实际被抓取的 origin：改从同注册域
-      // 的另一主机形态（裸域 ⇄ www，站点常只在其一上配好 robots）抓取并以该 origin
-      // 自身 robots 为准；两个 origin 都拒绝才放弃。
+    const baseRobots = await evaluateRobotsAccess(base, robotDeps);
+    if (!baseRobots.allowed) {
+      if (!isTechnicalWwwRetryableRobotsDenial(baseRobots)) {
+        this.log(`skip ${company.domain}: robots ${baseRobots.reason}`);
+        return [];
+      }
+      // 仅在技术性原因（跳转出错、伪主机 / robots_cross_origin、DNS 失败）下改试同注册域的
+      // 另一主机形态（裸域 ⇄ www.，例如 M5：avag-pumpen.de 缺斜杠跳到伪主机）；
+      // robots 明确 Disallow 或 401/403/429 一律直接停止，不换主机重试。
       const altBase = `https://${toggleWwwHost(company.domain)}/`;
-      if (!(await isAllowedByRobots(altBase, robotDeps))) {
-        this.log(`skip ${company.domain}: robots disallow`);
+      const altRobots = await evaluateRobotsAccess(altBase, robotDeps);
+      if (!altRobots.allowed) {
+        this.log(`skip ${company.domain}: robots ${altRobots.reason}`);
         return [];
       }
       base = altBase;
@@ -510,11 +533,12 @@ export class DecisionMakerProvider {
     altBase: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
-  ): Promise<{ text: string | null; url: string }> {
+  ): Promise<{ text: string | null; url: string; denied?: boolean }> {
     const candidates = altBase === base ? [base] : [base, altBase];
+    const robotDeps = this.robotDepsFor(ctx);
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, robotDeps))) {
         continue;
       }
       try {
@@ -523,6 +547,11 @@ export class DecisionMakerProvider {
         return { text: home.data.text ?? null, url: candidate };
       } catch (err) {
         if (isExecutionControlError(err)) throw err;
+        if (err instanceof ToolPolicyDenied) return { text: null, url: candidate, denied: true };
+        const signal = resolveBlockSignalFromError(err);
+        if (isBreakerDomainBlockSignal(signal) || signal === 'robots') {
+          return { text: null, url: candidate, denied: true };
+        }
       }
     }
     return { text: null, url: base };
@@ -533,19 +562,35 @@ export class DecisionMakerProvider {
     altBase: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
-  ): Promise<{ raw: HttpGetOutput; usedBase: string } | null> {
+  ): Promise<{ raw: HttpGetOutput; usedBase: string; denied?: false } | { denied: true } | null> {
     const candidates = altBase === anchorBase ? [anchorBase] : [anchorBase, altBase];
+    const robotDeps = this.robotDepsFor(ctx);
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, robotDeps))) {
         continue;
       }
       try {
         const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate, ...(ctx.signal ? { respectRobots: true } : {}) }, toolCtx);
+        const outcome = classifyHttpGetHealthOutcome({
+          status: raw.data.status,
+          ok: raw.data.ok,
+          blocked: raw.data.blocked,
+          html: raw.data.text,
+          url: raw.data.finalUrl || candidate,
+        });
+        if (outcome.denied) {
+          return { denied: true };
+        }
         if (ctx.signal && (!raw.data.ok || !raw.data.finalUrl || !isCompanyWebsitePageUrl(raw.data.finalUrl, new URL(anchorBase).hostname))) continue;
         return { raw: raw.data, usedBase: candidate };
       } catch (err) {
         if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
+        if (err instanceof ToolPolicyDenied) return { denied: true };
+        const signal = resolveBlockSignalFromError(err);
+        if (isBreakerDomainBlockSignal(signal) || signal === 'robots') {
+          return { denied: true };
+        }
       }
     }
     return null;
@@ -578,7 +623,7 @@ export class DecisionMakerProvider {
     };
     const altBase = `https://${toggleWwwHost(new URL(base).host)}/`;
     let rawHome: Awaited<ReturnType<DecisionMakerProvider['fetchHomeRawHtml']>> | undefined;
-    let homeFetched: { text: string | null; url: string } | undefined;
+    let homeFetched: { text: string | null; url: string; denied?: boolean } | undefined;
     if (ctx.signal && ctx.artifactSubject) {
       for (const url of new Set([base, altBase])) {
         const text = await this.cachedContactText(url, toolCtx);
@@ -586,12 +631,18 @@ export class DecisionMakerProvider {
       }
       const first = homeFetched?.url ?? base;
       rawHome = await this.fetchHomeRawHtml(first, first === base ? altBase : base, ctx, toolCtx);
+      if (rawHome?.denied) {
+        return { pages: [], homeUrl: base, homeText: null, homeHtml: null };
+      }
       if (!homeFetched && rawHome?.raw.text) {
         const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
         if (hasPeopleText(text)) homeFetched = { text, url: rawHome.usedBase };
       }
     }
     homeFetched ??= await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
+    if (homeFetched.denied) {
+      return { pages: [], homeUrl: homeFetched.url, homeText: null, homeHtml: null };
+    }
     const homeText = homeFetched.text;
     let fixedHost = new URL(homeFetched.url).host;
     let anchorBase = homeFetched.url;
@@ -607,6 +658,9 @@ export class DecisionMakerProvider {
     let homeHtml: string | null = null;
     if (ctx.artifactSubject) {
       const htmlFetched = rawHome === undefined ? await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx) : rawHome;
+      if (htmlFetched?.denied) {
+        return { pages: [], homeUrl: anchorBase, homeText: null, homeHtml: null };
+      }
       if (htmlFetched) {
         if (
           htmlFetched.raw.ok &&

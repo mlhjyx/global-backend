@@ -33,6 +33,7 @@ import {
 import type { PublicHttpScope } from "./public-http-pool";
 import {
   isAdmissibleSameSiteRedirect,
+  rewriteSameSiteHttpRedirectToHttps,
   SAME_SITE_REDIRECT_MAX_HOPS,
 } from "./same-site-redirect";
 import { resolvePublicHttpUrl, type PublicUrlResolver } from "./url-guard";
@@ -600,33 +601,43 @@ async function resolveRenderFinalUrl(
           ) {
             throw new EgressBlockedError("crawl4ai_redirect_invalid");
           }
-          if (next.protocol !== "https:") {
-            throw new EgressBlockedError("crawl4ai_redirect_downgrade");
-          }
-          if (!isAdmissibleSameSiteRedirect(previousUrl, next)) {
+          let target = next;
+          let rewrittenHref: string | undefined;
+          if (next.protocol === "http:") {
+            const rewritten = rewriteSameSiteHttpRedirectToHttps(previousUrl, next, "page");
+            if (!rewritten) {
+              throw new EgressBlockedError("crawl4ai_redirect_downgrade");
+            }
+            const rewrittenCanonical = stripUrlFragment(rewritten);
+            if (visited.has(rewrittenCanonical)) {
+              throw new EgressBlockedError("crawl4ai_redirect_downgrade");
+            }
+            target = new URL(rewritten);
+            rewrittenHref = target.href;
+          } else if (!isAdmissibleSameSiteRedirect(previousUrl, next)) {
             throw new EgressBlockedError("crawl4ai_redirect_cross_site");
           }
-          const nextCanonical = stripUrlFragment(next.href);
-          if (visited.has(nextCanonical)) {
+          const targetCanonical = stripUrlFragment(target.href);
+          if (visited.has(targetCanonical)) {
             if (method === "HEAD") {
               throw new HeadRedirectLoopError();
             }
             throw new EgressBlockedError("crawl4ai_redirect_too_many_hops");
           }
           // Enforce SSRF/public-IP guard before robots lookup so SSRF failures keep their exact error code.
-          await options.resolveUrl(next.href);
+          await options.resolveUrl(target.href);
           const robotsStartedAt = Date.now();
-          if (!(await checkHopRobots(next.href))) {
-            throw new Crawl4aiRobotsDisallowedError(nextCanonical);
+          if (!(await checkHopRobots(target.href))) {
+            throw new Crawl4aiRobotsDisallowedError(targetCanonical);
           }
           const robotsWaitMs = Date.now() - robotsStartedAt;
-          if (isPdfDocumentUrl(nextCanonical)) {
-            throw new Crawl4aiPdfBlockedError(nextCanonical, {});
+          if (isPdfDocumentUrl(targetCanonical)) {
+            throw new Crawl4aiPdfBlockedError(targetCanonical, {});
           }
           hops += 1;
-          previousUrl = next;
-          visited.add(nextCanonical);
-          return { robotsWaitMs };
+          previousUrl = target;
+          visited.add(targetCanonical);
+          return rewrittenHref ? { robotsWaitMs, rewriteUrl: rewrittenHref } : { robotsWaitMs };
         },
       },
     );

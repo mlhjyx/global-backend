@@ -56,3 +56,34 @@ export function isAdmissibleSameSiteRedirect(
   const toDomain = registrableDomainWithPrivateSuffix(to);
   return fromDomain !== null && fromDomain === toDomain;
 }
+
+export type SameSiteHttpsRewriteMode = 'robots' | 'page';
+
+/**
+ * 将同站 `http://` 跳转目标改写为 `https://` 目标（只改写，不发任何明文 HTTP 请求）：
+ * - 仅接受 `http:`、无凭据、默认端口 80（`port === ''`）或误配 `:443` 的目标；显式非默认端口（如 `:8080`）返回 `null`；
+ * - 改写后的 `https://` 目标必须通过 `isAdmissibleSameSiteRedirect(fromUrl, upgraded)`（同 PSL 注册域含私有后缀）；
+ * - `mode === 'robots'`：固定改写为 `https://<host>/robots.txt`（避免裸域 301 到 `http://www.<域>` 丢路径）；
+ * - `mode === 'page'`：保留原路径与查询串，剥离 fragment。
+ *
+ * 本函数只做纯 URL 改写与同站判定，不替代 SSRF/公网 IP 解析闸、robots 门禁与 Crawl-delay 预约。
+ */
+export function rewriteSameSiteHttpRedirectToHttps(
+  fromUrl: string | URL,
+  toUrl: string | URL,
+  mode: SameSiteHttpsRewriteMode = 'page',
+): string | null {
+  const from = parseHttpUrl(fromUrl);
+  const to = parseHttpUrl(toUrl);
+  if (!from || !to || to.protocol !== 'http:') return null;
+  if (to.port && to.port !== '443') return null;
+  const upgraded = new URL(to.href);
+  upgraded.protocol = 'https:';
+  upgraded.port = '';
+  upgraded.hash = '';
+  if (mode === 'robots') {
+    upgraded.pathname = '/robots.txt';
+    upgraded.search = '';
+  }
+  return isAdmissibleSameSiteRedirect(from, upgraded) ? upgraded.href : null;
+}

@@ -854,7 +854,11 @@ export class PublicWebDiscoveryProvider
         }
       } catch (error) {
         if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
-        domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
+        const outcome = outcomeFromBlockSignal(resolveBlockSignalFromError(error));
+        domainHealth.recordAttempt(company.domain!, outcome);
+        if (error instanceof ToolPolicyDenied || outcome.denied || outcome.blockSignal === 'policy_denied') {
+          missing.add(url);
+        }
       }
       return null;
     };

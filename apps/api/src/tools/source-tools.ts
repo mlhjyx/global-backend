@@ -25,6 +25,11 @@ import {
   type CrawlHtmlRenderOptions,
 } from "../adapters/web-crawler";
 import { isAllowedByRobots } from "../adapters/robots";
+import {
+  isAdmissibleSameSiteRedirect,
+  rewriteSameSiteHttpRedirectToHttps,
+  SAME_SITE_REDIRECT_MAX_HOPS,
+} from "../adapters/same-site-redirect";
 import { resolvePublicHttpUrl } from "../adapters/url-guard";
 import {
   EgressBlockedError,
@@ -358,14 +363,48 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
       };
       if (input.respectRobots) await checkRobots(input.url);
       const admit = ctx.admitContactRedirect;
+      const stripHash = (u: URL): string => {
+        const copy = new URL(u.href);
+        copy.hash = "";
+        return copy.href;
+      };
+      const initialUrl = URL.parse(input.url);
+      let previousUrl: URL | null = initialUrl;
+      const visited = new Set<string>(initialUrl ? [stripHash(initialUrl)] : []);
       const beforeRedirect = input.respectRobots && admit ? async (url: string) => {
-        if (!isCompanyWebsitePageUrl(url, new URL(input.url).hostname) || new URL(url).protocol !== 'https:') {
+        const next = URL.parse(url);
+        if (!initialUrl || !next) {
           throw new EgressBlockedError('contact_redirect_outside_website');
         }
-        await admit(url);
+        let target = next;
+        let rewrittenHref: string | undefined;
+        if (next.protocol === 'http:') {
+          const rewritten = rewriteSameSiteHttpRedirectToHttps(previousUrl ?? initialUrl, next, 'page');
+          if (!rewritten || visited.has(rewritten)) {
+            throw new EgressBlockedError('contact_redirect_outside_website');
+          }
+          target = new URL(rewritten);
+          rewrittenHref = target.href;
+        }
+        if (
+          target.protocol !== 'https:' ||
+          !isCompanyWebsitePageUrl(target.href, initialUrl.hostname) ||
+          !isAdmissibleSameSiteRedirect(previousUrl ?? initialUrl, target)
+        ) {
+          throw new EgressBlockedError('contact_redirect_outside_website');
+        }
+        await admit(target.href);
         const robotsStartedAt = Date.now();
-        await checkRobots(url);
-        if (resolve) return { robotsWaitMs: Date.now() - robotsStartedAt };
+        await checkRobots(target.href);
+        const robotsWaitMs = resolve ? Date.now() - robotsStartedAt : undefined;
+        previousUrl = target;
+        visited.add(stripHash(target));
+        if (robotsWaitMs !== undefined || rewrittenHref) {
+          return {
+            ...(robotsWaitMs !== undefined ? { robotsWaitMs } : {}),
+            ...(rewrittenHref ? { rewriteUrl: rewrittenHref } : {}),
+          };
+        }
       } : undefined;
       const isImageFetch = input.imageOcrFetch === true;
       const res = await requestPublicHttp(
@@ -384,7 +423,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
             ? Math.min(input.timeoutMs ?? CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS, CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS)
             : input.timeoutMs ?? 15_000,
           maxBytes: isImageFetch ? MAX_CONTACT_IMAGE_BYTES : MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: (input.respectRobots || ctx.publicHttpScope) && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
+          maxRedirects: (input.respectRobots || ctx.publicHttpScope) && !beforeRedirect ? 0 : beforeRedirect ? SAME_SITE_REDIRECT_MAX_HOPS : MAX_REDIRECT_HOPS,
         },
         {
           scope: input.respectRobots && !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId &&
