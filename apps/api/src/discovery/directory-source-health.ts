@@ -61,7 +61,7 @@ export interface DirectoryHealthCardSample {
     readonly phone?: string;
   }>;
   readonly channels?: ReadonlyArray<{
-    readonly channel: 'email' | 'phone';
+    readonly channel: string;
     readonly value: string;
   }>;
 }

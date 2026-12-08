@@ -479,13 +479,21 @@ function buildProfileFromParts(args: {
     endMarkets: args.endMarkets,
     roleEmails,
     roleEmailBuckets,
-    supplierPortalUrl: args.supplierPortalUrl,
+    supplierPortalUrl: args.supplierPortalUrl ?? ext?.channels.supplierPortalUrl ?? null,
     inquiryFormUrl: ext?.channels.contactFormUrl ?? null,
     contactPageUrl: ext?.channels.contactPageUrl ?? null,
     impressumUrl: ext?.channels.impressumUrl ?? null,
     linkedinCompanyUrl: findLinkedinCompanyUrl(ext?.channels.socialLinks),
     switchboardPhones,
     ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
+    ...(ext?.channels.whatsappNumbers?.[0]
+      ? {
+          publicWhatsapp: ext.channels.whatsappNumbers[0],
+          ...(ext.channels.whatsappContexts?.[ext.channels.whatsappNumbers[0]]
+            ? { publicWhatsappContext: ext.channels.whatsappContexts[ext.channels.whatsappNumbers[0]] }
+            : {}),
+        }
+      : {}),
     preferredFetchStrategy: ext?.fetchMethod ?? 'skipped',
     sourceTrustTier: ext && ext.pagesFetched.length > 0 ? 'T2' : 'T4',
     freshnessTier,

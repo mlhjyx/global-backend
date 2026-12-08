@@ -140,9 +140,9 @@ const CLEAN_PHONE_CHARS_RE = /^[\d+\s().\-–—]+$/u;
 export const BRAZIL_CEP_POSTAL_RE =
   /(?<![\p{L}\p{N}_])cep\s*[:.\-–—]?\s*(?:\d{5}-?\d{3}|\d{2}\.\d{3}-\d{3})(?!\d)/giu;
 
-/** 传真标签（含法语 `Télécopieur` / `Télécopie`）。 */
+/** 传真标签（含多语种 `Fax Number` / `Fax No.` / `Fax Tel` / `Faks Numarası` / `Télécopieur` / 传真 / ファックス / 팩스 / แฟกซ์ / факс）。 */
 export const FAX_PHONE_LABEL_RE =
-  /(?:^|[\s|·•/;,()])(?:(?:tele)?(?:fax|faks)\b[\s:.\-–—]*|t[eé]l[eé]copie(?:ur)?\b[\s:.\-–—]*|fx\b\.?\s*[:.\-–—]?\s*(?=[+0(])|f(?:\.?\s*:\s*|\.\s+|\s+)(?=[+0(]))/iu;
+  /(?:^|[\s|·•/;,()])(?:(?:tele)?(?:fax|faks)(?:\s*(?:number|no\.?|nr\.?|num(?:ber|éro|ero)?|line|tel\.?|phone|numaras[ıi]))?\b[\s:.\-–—]*|facs[ií]mile\b[\s:.\-–—]*|t[eé]l[eé]copie(?:ur)?\b[\s:.\-–—]*|belgege[çc]er\b[\s:.\-–—]*|s[ốo]\s*fax\b[\s:.\-–—]*|fx\b\.?\s*[:.\-–—]?\s*(?=[+0(])|f(?:\.?\s*:\s*|\.\s+|\s+)(?=[+0(]))|(?:传真(?:号码)?|ファックス|ＦＡＸ|팩스(?:번호)?|แฟกซ์|แฟ็กซ์|факс)/iu;
 
 /**
  * 封闭多语种手机与个人直线标签表（Unicode 词边界防子串误配，如 `cel` 不匹配 `excel`/`celsius`/`cell`）：

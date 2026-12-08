@@ -222,24 +222,36 @@ const ISO_DATE_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/u;
 const DEVICE_CLASS_RE = /^[A-Za-z0-9._-]{1,16}$/u;
 
 const COMPANY_SOCIAL_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:linkedin\.com|xing\.com|facebook\.com|fb\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|vimeo\.com|github\.com|tiktok\.com|pinterest\.com|threads\.net)$/u;
+  /^(?:[a-z0-9-]+\.)*(?:linkedin\.com|xing\.com|facebook\.com|fb\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|vimeo\.com|github\.com|tiktok\.com|pinterest\.com|threads\.net|wa\.me|whatsapp\.com|t\.me|telegram\.me|vk\.com|line\.me|lin\.ee|zalo\.me|pf\.kakao\.com|open\.kakao\.com)$/u;
 
 // Social / messaging / shortener platforms that must never be stored as a company's official website_url.
 const SOCIAL_PLATFORM_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:linkedin\.com|xing\.com|facebook\.com|fb\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|vimeo\.com|github\.com|tiktok\.com|pinterest\.com|threads\.net|lnkd\.in|t\.co|fb\.me|t\.me|telegram\.me|wa\.me|whatsapp\.com|vk\.com|weibo\.com|reddit\.com|snapchat\.com)$/u;
+  /^(?:[a-z0-9-]+\.)*(?:linkedin\.com|xing\.com|facebook\.com|fb\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|vimeo\.com|github\.com|tiktok\.com|pinterest\.com|threads\.net|lnkd\.in|t\.co|fb\.me|t\.me|telegram\.me|wa\.me|whatsapp\.com|vk\.com|line\.me|lin\.ee|zalo\.me|pf\.kakao\.com|open\.kakao\.com|weibo\.com|reddit\.com|snapchat\.com|bit\.ly|tinyurl\.com|ow\.ly|is\.gd|rebrand\.ly|rb\.gy|cutt\.ly|shorturl\.at|goo\.gl|t\.ly)$/u;
 
 const DISALLOWED_SOCIAL_SHORTENER_OR_MESSENGER_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:lnkd\.in|t\.co|fb\.me|t\.me|telegram\.me|wa\.me|whatsapp\.com|snapchat\.com)$/u;
+  /^(?:[a-z0-9-]+\.)*(?:lnkd\.in|t\.co|fb\.me|snapchat\.com|bit\.ly|tinyurl\.com|ow\.ly|is\.gd|rebrand\.ly|rb\.gy|cutt\.ly|shorturl\.at|goo\.gl|t\.ly)$/u;
 
 // Platforms whose URLs cannot reliably separate company pages from individual accounts.
 const AMBIGUOUS_SUBJECT_SOCIAL_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*(?:instagram\.com|tiktok\.com|x\.com|twitter\.com|threads\.net)$/u;
+  /^(?:[a-z0-9-]+\.)*(?:instagram\.com|tiktok\.com|x\.com|twitter\.com|threads\.net|t\.me|telegram\.me|vk\.com)$/u;
 
 const FACEBOOK_DISALLOWED_PATH_RE =
   /^\/(?:profile\.php(?:\/|$)|people(?:\/|$)|sharer(?:\.php)?(?:\/|$)|share(?:\.php)?(?:\/|$)|dialog(?:\/|$)|login(?:\.php)?(?:\/|$)|home(?:\.php)?(?:\/|$)|search(?:\/|$)|hashtag(?:\/|$)|groups(?:\/|$)|events(?:\/|$)|watch(?:\/|$)|reel(?:\/|$))/u;
 
 const X_TWITTER_DISALLOWED_PATH_RE =
   /^\/(?:intent|share|home|search|explore|i|hashtag|compose|login|signup|settings|notifications|messages)(?:\/|$)/u;
+
+const TELEGRAM_DISALLOWED_PATH_RE =
+  /^\/(?:\+|(?:c|share|addstickers|joinchat|proxy|socks|login|iv)(?:\/|$))/u;
+
+const VK_DISALLOWED_PATH_RE =
+  /^\/(?:id[0-9]+(?:\/|$)|share(?:\.php)?(?:\/|$)|login(?:\/|$)|join(?:\/|$)|feed(?:\/|$)|im(?:\/|$)|search(?:\/|$)|wall(?:[-0-9_/]|$)|video(?:\/|$))/u;
+
+const LINE_EE_OR_ZALO_DISALLOWED_PATH_RE =
+  /^\/(?:share|login|download)(?:\/|$)/u;
+
+const KAKAO_DISALLOWED_PATH_RE =
+  /^\/(?:share|login)(?:\/|$)/u;
 
 const GENERAL_SOCIAL_DISALLOWED_PATH_RE =
   /^\/(?:explore|accounts|login|signup|search|share|intent|p|reel|stories|watch|hashtag|settings|notifications|messages)(?:\/|$)/u;
@@ -807,6 +819,46 @@ export function isDisallowedSocialUrl(value: string): boolean {
   if (host === "xing.com" || host.endsWith(".xing.com")) {
     return !/^\/(?:pages|companies)\/[^/?#]+/u.test(pathLower);
   }
+  if (host === "wa.me" || host.endsWith(".wa.me")) {
+    return !(
+      (host === "wa.me" || host === "www.wa.me") &&
+      /^\/message\/[a-z0-9_-]{4,128}\/?$/u.test(pathLower)
+    );
+  }
+  if (host === "whatsapp.com" || host.endsWith(".whatsapp.com")) {
+    return !(
+      (host === "whatsapp.com" || host === "www.whatsapp.com") &&
+      /^\/channel\/[a-z0-9_-]{4,128}\/?$/u.test(pathLower)
+    );
+  }
+  if (
+    host === "t.me" ||
+    host.endsWith(".t.me") ||
+    host === "telegram.me" ||
+    host.endsWith(".telegram.me")
+  ) {
+    return TELEGRAM_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "vk.com" || host.endsWith(".vk.com")) {
+    return VK_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "line.me" || host.endsWith(".line.me")) {
+    return !/^\/(?:r\/)?ti\/p\/(?:@|%40)[^/?#]+/u.test(pathLower);
+  }
+  if (
+    host === "lin.ee" ||
+    host.endsWith(".lin.ee") ||
+    host === "zalo.me" ||
+    host.endsWith(".zalo.me")
+  ) {
+    return LINE_EE_OR_ZALO_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "pf.kakao.com" || host.endsWith(".pf.kakao.com")) {
+    return KAKAO_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "open.kakao.com" || host.endsWith(".open.kakao.com")) {
+    return !/^\/o\/[^/?#]+/u.test(pathLower);
+  }
   if (
     host === "facebook.com" ||
     host.endsWith(".facebook.com") ||
@@ -830,6 +882,8 @@ export function isDisallowedSocialUrl(value: string): boolean {
  * Company-level social URL shape check mirrored 1:1 in SQL `raw_source_company_social_url_valid_v1`.
  * - LinkedIn: only /company/, /showcase/, /school/
  * - Xing: only /pages/, /companies/
+ * - WhatsApp: only wa.me/message/<code> or whatsapp.com/channel/<code> (no phone digits in plaintext raw_source)
+ * - Telegram / VK / LINE / Zalo / Kakao: controlled business channel paths (no share/login/personal id)
  * - Facebook: blocks /profile.php, /people/, sharer/share/login/home/search/groups/events/watch/reel
  * - X/Twitter: blocks /intent, /share, /home, /search, /explore, /i, /hashtag, /compose, /login, etc.
  * - Instagram/TikTok/X/Threads: ambiguous personal-vs-company subject; only admitted when
@@ -858,6 +912,46 @@ export function isCompanySocialUrlShape(
   }
   if (host === "xing.com" || host.endsWith(".xing.com")) {
     return /^\/(?:pages|companies)\/[^/?#]+/u.test(pathLower);
+  }
+  if (host === "wa.me" || host.endsWith(".wa.me")) {
+    return (
+      (host === "wa.me" || host === "www.wa.me") &&
+      /^\/message\/[a-z0-9_-]{4,128}\/?$/u.test(pathLower)
+    );
+  }
+  if (host === "whatsapp.com" || host.endsWith(".whatsapp.com")) {
+    return (
+      (host === "whatsapp.com" || host === "www.whatsapp.com") &&
+      /^\/channel\/[a-z0-9_-]{4,128}\/?$/u.test(pathLower)
+    );
+  }
+  if (
+    host === "t.me" ||
+    host.endsWith(".t.me") ||
+    host === "telegram.me" ||
+    host.endsWith(".telegram.me")
+  ) {
+    return !TELEGRAM_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "vk.com" || host.endsWith(".vk.com")) {
+    return !VK_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "line.me" || host.endsWith(".line.me")) {
+    return /^\/(?:r\/)?ti\/p\/(?:@|%40)[^/?#]+/u.test(pathLower);
+  }
+  if (
+    host === "lin.ee" ||
+    host.endsWith(".lin.ee") ||
+    host === "zalo.me" ||
+    host.endsWith(".zalo.me")
+  ) {
+    return !LINE_EE_OR_ZALO_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "pf.kakao.com" || host.endsWith(".pf.kakao.com")) {
+    return !KAKAO_DISALLOWED_PATH_RE.test(pathLower);
+  }
+  if (host === "open.kakao.com" || host.endsWith(".open.kakao.com")) {
+    return /^\/o\/[^/?#]+/u.test(pathLower);
   }
   if (
     host === "facebook.com" ||

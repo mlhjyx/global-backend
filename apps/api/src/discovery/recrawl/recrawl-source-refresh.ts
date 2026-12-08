@@ -31,9 +31,14 @@ import {
   sanitizeStoredCompanyFieldEvidence,
 } from '../canonical-company-attributes';
 import {
+  extractCompanySharedNumbersFromChannelInputs,
   upsertCompanyContactChannels,
   type CompanyChannelInput,
 } from '../company-contact-channel';
+import {
+  classifyCompanyChannelUrl,
+  parsePhoneWithMetadata,
+} from '../shared-contact-channel-extractor';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -1299,6 +1304,7 @@ export async function refreshLinkedDirectorySources(args: {
             channel: 'email',
             value: norm,
             emailType: 'role',
+            subjectVerified: true,
             sourceType: 'directory',
             ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
           });
@@ -1310,7 +1316,8 @@ export async function refreshLinkedDirectorySources(args: {
           url: safeSourceUrl ?? url,
         });
         for (const phone of parsedCompany.phones) {
-          const clean = phone.replace(/\s+/gu, ' ').trim();
+          const parsedMeta = parsePhoneWithMetadata(phone, { countryHint: phoneCountryHint });
+          const clean = parsedMeta?.e164 ?? phone.replace(/\s+/gu, ' ').trim();
           if (!PHONE_SHAPE_RE.test(clean) || clean.replace(/\D/gu, '').length < 7) continue;
           const phoneVerdict = evaluateCompanyChannelPhone(clean, {
             countryHint: phoneCountryHint,
@@ -1321,9 +1328,26 @@ export async function refreshLinkedDirectorySources(args: {
           channels.push({
             channel: 'phone',
             value: clean,
+            ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+            ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
+            subjectVerified: true,
             sourceType: 'directory',
             phoneSourceContext: 'directory',
             ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
+          });
+        }
+        for (const rawSocial of parsedCompany.socialLinks ?? []) {
+          const classified = classifyCompanyChannelUrl(rawSocial, {
+            countryHint: phoneCountryHint,
+          });
+          if (!classified) continue;
+          channels.push({
+            channel: classified.channel,
+            value: classified.value,
+            subjectVerified: !classified.ambiguousSubject,
+            sourceType: 'directory',
+            ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
+            verificationMethod: 'provider_reported',
           });
         }
         let chWritten = 0;
@@ -1333,7 +1357,7 @@ export async function refreshLinkedDirectorySources(args: {
             const res = await upsertCompanyContactChannels(tx, {
               workspaceId: args.workspaceId,
               companyId: current.id,
-              channels: channels.slice(0, 32),
+              channels: channels.slice(0, 48),
               countryHint: phoneCountryHint,
               defaultPhoneSourceContext: 'directory',
               sourcePath: 'recrawl_directory_refresh',
@@ -1351,29 +1375,51 @@ export async function refreshLinkedDirectorySources(args: {
         let cCreated = 0;
         let cMerged = 0;
         if (parsedCompany.contacts?.length) {
+          const extraCompanySharedNumbers = extractCompanySharedNumbersFromChannelInputs(
+            channels,
+            phoneCountryHint,
+          );
           const contactRecords: ProviderContactRecord[] = parsedCompany.contacts
             .slice(0, 25)
-            .map((c, idx) => ({
-              observationRef: `directory_recrawl:${createHash('sha256')
-                .update(`${url}:${c.fullName}:${idx}`)
-                .digest('hex')
-                .slice(0, 16)}`,
-              externalId: `directory_recrawl:${createHash('sha256')
-                .update(`${url}:${c.fullName}:${c.email ?? ''}`)
-                .digest('hex')
-                .slice(0, 16)}`,
-              fullName: c.fullName,
-              ...(c.title ? { title: c.title } : {}),
-              ...(c.email ? { email: c.email } : {}),
-              ...(c.phone ? { phone: c.phone } : {}),
-              sourcePage: parsedCompany.detailUrl ?? url,
-              observedAt: nowIso,
-              acquisitionMethod: 'page_deterministic',
-              identityConfidence: 85,
-              roleStatus: c.title?.trim() ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
-              personalData: true,
-              license: 'public',
-            }));
+            .map((c, idx) => {
+              const parsedContactPhone = c.phone
+                ? parsePhoneWithMetadata(c.phone, {
+                    countryHint: phoneCountryHint,
+                    stripSwitchboardExt: true,
+                  })
+                : null;
+              const normalizedPhone = parsedContactPhone?.e164 ?? c.phone;
+              const resolvedPhoneType = c.phoneType ?? parsedContactPhone?.phoneType;
+              const resolvedPhoneExt = c.phoneExt ?? parsedContactPhone?.phoneExt;
+              return {
+                observationRef: `directory_recrawl:${createHash('sha256')
+                  .update(`${url}:${c.fullName}:${idx}`)
+                  .digest('hex')
+                  .slice(0, 16)}`,
+                externalId: `directory_recrawl:${createHash('sha256')
+                  .update(`${url}:${c.fullName}:${c.email ?? ''}`)
+                  .digest('hex')
+                  .slice(0, 16)}`,
+                fullName: c.fullName,
+                ...(c.title ? { title: c.title } : {}),
+                ...(c.email ? { email: c.email } : {}),
+                ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+                ...(normalizedPhone && resolvedPhoneType ? { phoneType: resolvedPhoneType } : {}),
+                ...(normalizedPhone && resolvedPhoneExt ? { phoneExt: resolvedPhoneExt } : {}),
+                ...(c.additionalPhones?.length ? { additionalPhones: c.additionalPhones } : {}),
+                ...(c.whatsapp ? { whatsapp: c.whatsapp } : {}),
+                ...(c.linkedin ? { linkedin: c.linkedin } : {}),
+                ...(c.xing ? { xing: c.xing } : {}),
+                ...(c.additionalPoints?.length ? { additionalPoints: c.additionalPoints } : {}),
+                sourcePage: parsedCompany.detailUrl ?? url,
+                observedAt: nowIso,
+                acquisitionMethod: 'page_deterministic',
+                identityConfidence: 85,
+                roleStatus: c.title?.trim() ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
+                personalData: true,
+                license: 'public',
+              };
+            });
           const persistedContacts = await persistDiscoveredContacts(tx, {
             workspaceId: args.workspaceId,
             company: { id: current.id, dedupeKey: args.companyDedupeKey },
@@ -1381,6 +1427,7 @@ export async function refreshLinkedDirectorySources(args: {
             contacts: contactRecords,
             suppressedEmails: new Set<string>(),
             lawfulBasis: args.lawfulBasis,
+            ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
           });
           cCreated = persistedContacts.created;
           cMerged = persistedContacts.merged;

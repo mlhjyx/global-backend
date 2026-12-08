@@ -32,6 +32,10 @@ import {
   normalizeEuVatWithHint,
   type ExtractEuVatOptions,
 } from '../discovery/website-profile/eu-vat';
+import {
+  isCompanyAddressElement,
+  isDocumentLevelFooterElement,
+} from '../discovery/shared-contact-channel-extractor';
 
 export interface FooterCapturedContacts {
   readonly roleEmails: readonly string[];
@@ -136,24 +140,39 @@ function normalizePhoneValue(raw: string): string | null {
 }
 
 function normalizeWhatsAppUrl(rawHref: string, base: URL): string | null {
+  const trimmed = rawHref.trim();
+  if (/^whatsapp:\/\//iu.test(trimmed)) {
+    const phoneMatch = /[?&]phone=([^&#\s]+)/iu.exec(trimmed);
+    if (!phoneMatch) return null;
+    const digits = phoneMatch[1]!.replace(/\D/gu, '');
+    if (digits.length < 7 || digits.length > 15) return null;
+    return `https://wa.me/${digits}`;
+  }
   let parsed: URL;
   try {
-    parsed = new URL(rawHref, base);
+    parsed = new URL(trimmed, base);
   } catch {
     return null;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
   const host = parsed.hostname.toLowerCase().replace(/^www\./u, '');
-  let digits: string;
   if (host === 'wa.me') {
-    digits = parsed.pathname.replace(/^\//u, '').replace(/\D/gu, '');
-  } else if (host === 'api.whatsapp.com' && parsed.pathname.startsWith('/send')) {
-    digits = (parsed.searchParams.get('phone') ?? '').replace(/\D/gu, '');
-  } else {
-    return null;
+    const cleanPath = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '');
+    const msgMatch = /^\/message\/([A-Za-z0-9_-]{4,128})$/u.exec(cleanPath);
+    if (msgMatch) return `https://wa.me/message/${msgMatch[1]}`;
+    const digits = cleanPath.replace(/^\//u, '').replace(/\D/gu, '');
+    if (digits.length < 7 || digits.length > 16) return null;
+    return `https://wa.me/${digits}`;
   }
-  if (digits.length < 8 || digits.length > 16) return null;
-  return `https://wa.me/${digits}`;
+  if (
+    (host === 'api.whatsapp.com' || host === 'web.whatsapp.com' || host === 'whatsapp.com') &&
+    parsed.pathname.startsWith('/send')
+  ) {
+    const digits = (parsed.searchParams.get('phone') ?? '').replace(/\D/gu, '');
+    if (digits.length < 7 || digits.length > 16) return null;
+    return `https://wa.me/${digits}`;
+  }
+  return null;
 }
 
 interface CleanTextState {
@@ -467,9 +486,14 @@ export function extractFooterContactsFromDocument(
   // 先于脚本剥离提取组织级 JSON-LD vatID / taxID（绝不抽取个人 PII）。
   extractJsonLdVatIds(document, acc.vatIds, vatOpts);
 
+  // B5：页脚只认文档级页脚，`<address>` 排除人员名片（vcard/含人名或职位词），与统一抽取器阶段 0 共用同一判定。
   const containers = Array.from(
-    document.querySelectorAll('footer, address, [role="contentinfo"]'),
-  ).filter((node) => !node.closest('script,style,template,noscript'));
+    document.querySelectorAll('footer, address, [role="contentinfo"], .site-footer, #footer'),
+  ).filter(
+    (node) =>
+      !node.closest('script,style,template,noscript') &&
+      (isDocumentLevelFooterElement(node) || isCompanyAddressElement(node)),
+  );
   if (containers.length > 0) {
     for (const email of restoreObfuscatedEmailsInDocument(document, {
       containers,
@@ -506,7 +530,7 @@ export function extractFooterContactsFromHtml(
   requestedUrl: string,
   responseUrl: string = requestedUrl,
 ): FooterCapturedContacts {
-  if (!html || !/<(?:footer|address)\b|contentinfo|application\/ld\+json/iu.test(html)) {
+  if (!html || !/<(?:footer|address)\b|contentinfo|site-footer|id=["']footer["']|application\/ld\+json/iu.test(html)) {
     return emptyCapturedContacts();
   }
   const { document } = parseHTML(html);

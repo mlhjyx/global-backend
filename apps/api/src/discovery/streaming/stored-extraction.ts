@@ -3,7 +3,7 @@ import { isSafePublicHttpsUrl } from '../../channels/connector/channel-manifest-
 import { normalizeCompanyDomain, OBJECTIVE_TRADE_ROLES } from '../../shared-facts/green-company-fact';
 import { isBlockedNonCompanyDomain } from '../../shared-facts/entity-graph-types';
 import { isContactFreeText, isSecretFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
-import { isCompanyContactPointValue } from '../website-profile/contact-paths';
+import { classifyCompanyChannelUrl } from '../shared-contact-channel-extractor';
 
 const roles: ReadonlySet<string> = new Set(OBJECTIVE_TRADE_ROLES);
 
@@ -62,8 +62,22 @@ export function sanitizeStreamingExtractionNamespace(value: unknown): Record<str
     if (Array.isArray(raw[key])) clean[key] = deliveryLabels(raw[key]);
   }
   if (Array.isArray(raw.socialLinks)) {
-    clean.socialLinks = raw.socialLinks.slice(0, 6).filter((link) => domain &&
-      (isCompanyContactPointValue('linkedin_company_page', link, domain) || isCompanyContactPointValue('x_company_account', link, domain)));
+    const kept: string[] = [];
+    const seen = new Set<string>();
+    for (const link of raw.socialLinks) {
+      if (typeof link !== 'string') continue;
+      const classified = classifyCompanyChannelUrl(link);
+      if (!classified || !classified.value.startsWith('https://')) continue;
+      if (classified.channel === 'whatsapp' && !classified.value.startsWith('https://wa.me/message/')) {
+        continue;
+      }
+      const key = classified.channel === 'youtube' ? classified.value : classified.value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      kept.push(classified.value);
+      if (kept.length >= 15) break;
+    }
+    clean.socialLinks = kept;
   }
   return Object.keys(clean).length ? clean : undefined;
 }

@@ -14,6 +14,17 @@ import { normalizeCompanyName } from '../identity';
 import { normalizePhone, stripHtml } from '../impressum/impressum-extract';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { canonicalizeSuppressionValue } from '../suppression-value';
+import type { ContactPhoneType } from '../contact-channel-types';
+import {
+  classifyPersonalSocialOrImUrl,
+  extractEligibleJsonLdPersonNodesFromHtml,
+  extractExplicitWhatsAppFromText,
+  extractStructuredPersonCardsFromHtml,
+  extractWhatsappFromUrl,
+  parsePhoneWithMetadata,
+  type PersonAdditionalPointType,
+  type StructuredPersonPhone,
+} from '../shared-contact-channel-extractor';
 import { cleanPersonName, looksLikeOrganizationName } from './contact-extraction';
 import { isJunkContactCandidate, isPlaceholderContact } from './contact-quality-filter';
 import { hasRoleEvidence } from './social-role-lexicon';
@@ -44,9 +55,21 @@ export interface WebsitePersonCandidate {
   readonly title?: string;
   readonly email?: string;
   readonly phone?: string;
+  readonly phoneType?: ContactPhoneType;
+  readonly phoneExt?: string;
+  readonly additionalPhones?: readonly StructuredPersonPhone[];
+  readonly whatsapp?: string;
+  readonly linkedin?: string;
+  readonly xing?: string;
+  readonly additionalPoints?: ReadonlyArray<{
+    readonly type: PersonAdditionalPointType;
+    readonly value: string;
+  }>;
   readonly sourcePage: string;
   /** 明确来自 JSON-LD Person 或紧邻单人卡片的精确邮箱提示。 */
   readonly boundEmails?: readonly string[];
+  /** 标记来自高置信结构化人员卡（DOM 卡或 JSON-LD Person），支持无邮箱人员直接产出。 */
+  readonly fromStructuredCard?: boolean;
 }
 
 export type V5MatchScope = 'same_page' | 'cross_page';
@@ -980,94 +1003,112 @@ function extractJsonLdPeopleFromHtml(
   pageUrl: string,
   companyDomain: string,
   companyName?: string,
+  countryHint?: string,
 ): WebsitePersonCandidate[] {
   if (!html) return [];
   const bounded = html.slice(0, MAX_HTML_SCAN_BYTES);
-  const lower = bounded.toLowerCase();
   const out: WebsitePersonCandidate[] = [];
   const normDomain = canonicalizeSuppressionValue('domain', companyDomain);
   const companyInfo = { name: companyName, domain: companyDomain };
 
-  let cursor = 0;
-  let blocksScanned = 0;
-  while (cursor < lower.length && blocksScanned < 40) {
-    const start = lower.indexOf('<script', cursor);
-    if (start === -1) break;
-    const gt = lower.indexOf('>', start + 7);
-    if (gt === -1) break;
-    const openTag = lower.slice(start, gt + 1);
-    const closeIdx = lower.indexOf('</script', gt + 1);
-    if (closeIdx === -1) {
-      // 剩余文本已无闭合 </script>，直接终止扫描（线性 O(N)）
-      break;
-    }
-    const closeGt = lower.indexOf('>', closeIdx + 8);
-    const nextCursor = closeGt === -1 ? lower.length : closeGt + 1;
-
-    // 若闭合标签之前还嵌套了未闭合 <script，跳过外层坏标签
-    const nestedOpen = lower.indexOf('<script', gt + 1);
-    if (nestedOpen !== -1 && nestedOpen < closeIdx) {
-      cursor = nestedOpen;
-      continue;
-    }
-
-    cursor = nextCursor;
-    if (!openTag.includes('ld+json')) continue;
-    blocksScanned += 1;
-
-    const body = bounded.slice(gt + 1, closeIdx).trim();
-    if (!body || body.length > 200_000) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      continue;
-    }
-    const queue: unknown[] = [parsed];
-    let visited = 0;
-    while (queue.length > 0 && visited < 200) {
-      visited += 1;
-      const node = queue.shift();
-      if (!node || typeof node !== 'object') continue;
-      if (Array.isArray(node)) {
-        for (const item of node) queue.push(item);
-        continue;
-      }
-      const rec = node as Record<string, unknown>;
-      const rawType = rec['@type'];
-      const types = Array.isArray(rawType) ? rawType : [rawType];
-      const isPerson = types.some((t) => typeof t === 'string' && t.toLowerCase() === 'person');
-      if (isPerson && typeof rec.name === 'string') {
-        const fullName = cleanWebsitePersonCandidate(rec.name, companyName);
-        if (fullName) {
-          const rawEmail = typeof rec.email === 'string' ? rec.email.replace(/^mailto:/iu, '').trim() : undefined;
-          const cleanedEmail = rawEmail ? cleanEmail(rawEmail)?.value : undefined;
-          const emailHost = cleanedEmail ? canonicalizeSuppressionValue('domain', cleanedEmail.split('@')[1] ?? '') : null;
-          const email =
-            cleanedEmail &&
-            normDomain &&
-            emailHost &&
-            (emailHost === normDomain || emailHost.endsWith(`.${normDomain}`)) &&
-            !isBusinessRoleMailbox(cleanedEmail) &&
-            !isRecruitmentMailbox(cleanedEmail)
-              ? cleanedEmail
-              : undefined;
-          const rawTitle = typeof rec.jobTitle === 'string' ? rec.jobTitle : undefined;
-          const title = validateWebsiteContactTitle(rawTitle, fullName, companyInfo);
-          const phone = typeof rec.telephone === 'string' ? (cleanPhone(rec.telephone) ?? undefined) : undefined;
-          out.push({
-            fullName,
-            ...(title ? { title } : {}),
-            ...(email ? { email, boundEmails: [email] } : {}),
-            ...(phone ? { phone } : {}),
-            sourcePage: pageUrl,
+  // M5：复用共享 JSON-LD 角色图判定，仅收 Organization.employee/founder/member、ContactPoint
+  // 或团队/联系页非 author Person；博客文章作者不建在职员工。
+  const eligibleNodes = extractEligibleJsonLdPersonNodesFromHtml(bounded, pageUrl);
+  for (const rec of eligibleNodes) {
+    if (typeof rec.name !== 'string') continue;
+    const fullName = cleanWebsitePersonCandidate(rec.name, companyName);
+    if (!fullName) continue;
+    const rawEmail = typeof rec.email === 'string' ? rec.email.replace(/^mailto:/iu, '').trim() : undefined;
+    const cleanedEmail = rawEmail ? cleanEmail(rawEmail)?.value : undefined;
+    const emailHost = cleanedEmail ? canonicalizeSuppressionValue('domain', cleanedEmail.split('@')[1] ?? '') : null;
+    const email =
+      cleanedEmail &&
+      normDomain &&
+      emailHost &&
+      (emailHost === normDomain || emailHost.endsWith(`.${normDomain}`)) &&
+      !isBusinessRoleMailbox(cleanedEmail) &&
+      !isRecruitmentMailbox(cleanedEmail)
+        ? cleanedEmail
+        : undefined;
+    const rawTitle = typeof rec.jobTitle === 'string' ? rec.jobTitle : undefined;
+    const title = validateWebsiteContactTitle(rawTitle, fullName, companyInfo);
+    const rawTels =
+      typeof rec.telephone === 'string'
+        ? [rec.telephone]
+        : Array.isArray(rec.telephone)
+          ? rec.telephone.filter((v): v is string => typeof v === 'string')
+          : [];
+    const parsedPhones: StructuredPersonPhone[] = [];
+    for (const rawTel of rawTels) {
+      const meta = parsePhoneWithMetadata(rawTel, {
+        countryHint,
+        stripSwitchboardExt: true,
+      });
+      if (meta) {
+        parsedPhones.push({
+          value: meta.e164,
+          phoneType: meta.phoneType,
+          ...(meta.phoneExt ? { phoneExt: meta.phoneExt } : {}),
+          isDirectOrMobile: meta.isMobile || Boolean(meta.phoneExt),
+        });
+      } else {
+        const fallback = cleanPhone(rawTel);
+        if (fallback) {
+          parsedPhones.push({
+            value: fallback,
+            phoneType: 'unknown',
+            isDirectOrMobile: false,
           });
         }
       }
-      for (const value of Object.values(rec)) {
-        if (value && typeof value === 'object') queue.push(value);
+    }
+    const primaryPhone = parsedPhones[0];
+    const extraPhones = parsedPhones.slice(1);
+
+    const rawSameAs =
+      typeof rec.sameAs === 'string'
+        ? [rec.sameAs]
+        : Array.isArray(rec.sameAs)
+          ? rec.sameAs.filter((v): v is string => typeof v === 'string')
+          : [];
+    let whatsapp: string | undefined;
+    let linkedin: string | undefined;
+    let xing: string | undefined;
+    const additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }> = [];
+    for (const link of rawSameAs) {
+      const social = classifyPersonalSocialOrImUrl(link, {
+        allowOwnSiteEntertainment: true,
+        countryHint,
+      });
+      if (!social) continue;
+      if (social.type === 'whatsapp' && !whatsapp) whatsapp = social.value;
+      else if (social.type === 'linkedin' && !linkedin) linkedin = social.value;
+      else if (social.type === 'xing' && !xing) xing = social.value;
+      else if (
+        social.type !== 'whatsapp' &&
+        social.type !== 'linkedin' &&
+        social.type !== 'xing'
+      ) {
+        additionalPoints.push({ type: social.type, value: social.value });
       }
     }
+
+    out.push({
+      fullName,
+      ...(title ? { title } : {}),
+      ...(email ? { email, boundEmails: [email] } : {}),
+      ...(primaryPhone
+        ? { phone: primaryPhone.value, phoneType: primaryPhone.phoneType }
+        : {}),
+      ...(primaryPhone?.phoneExt ? { phoneExt: primaryPhone.phoneExt } : {}),
+      ...(extraPhones.length > 0 ? { additionalPhones: extraPhones } : {}),
+      ...(whatsapp ? { whatsapp } : {}),
+      ...(linkedin ? { linkedin } : {}),
+      ...(xing ? { xing } : {}),
+      ...(additionalPoints.length > 0 ? { additionalPoints } : {}),
+      sourcePage: pageUrl,
+      fromStructuredCard: true,
+    });
   }
   return out;
 }
@@ -1390,7 +1431,7 @@ function stripHiddenHtmlBlocksLinear(html: string): string {
 export function extractWebsitePagePeople(
   pages: readonly WebsitePageInput[],
   companyEmails: ReadonlySet<string>,
-  company: { name?: string; domain: string },
+  company: { name?: string; domain: string; country?: string },
 ): WebsitePersonCandidate[] {
   const byName = new Map<
     string,
@@ -1399,8 +1440,16 @@ export function extractWebsitePagePeople(
       title?: string;
       email?: string;
       phone?: string;
+      phoneType?: ContactPhoneType;
+      phoneExt?: string;
+      additionalPhones: StructuredPersonPhone[];
+      whatsapp?: string;
+      linkedin?: string;
+      xing?: string;
+      additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }>;
       sourcePage: string;
       boundEmails: Set<string>;
+      fromStructuredCard: boolean;
     }
   >();
 
@@ -1414,14 +1463,67 @@ export function extractWebsitePagePeople(
         ...(candidate.title ? { title: candidate.title } : {}),
         ...(candidate.email ? { email: candidate.email } : {}),
         ...(candidate.phone ? { phone: candidate.phone } : {}),
+        ...(candidate.phoneType ? { phoneType: candidate.phoneType } : {}),
+        ...(candidate.phoneExt ? { phoneExt: candidate.phoneExt } : {}),
+        additionalPhones: [...(candidate.additionalPhones ?? [])],
+        ...(candidate.whatsapp ? { whatsapp: candidate.whatsapp } : {}),
+        ...(candidate.linkedin ? { linkedin: candidate.linkedin } : {}),
+        ...(candidate.xing ? { xing: candidate.xing } : {}),
+        additionalPoints: [...(candidate.additionalPoints ?? [])],
         sourcePage: candidate.sourcePage,
         boundEmails: new Set(candidate.boundEmails ?? []),
+        fromStructuredCard: Boolean(candidate.fromStructuredCard),
       });
       return;
     }
     if (!existing.title && candidate.title) existing.title = candidate.title;
     if (!existing.email && candidate.email) existing.email = candidate.email;
-    if (!existing.phone && candidate.phone) existing.phone = candidate.phone;
+    if (!existing.phone && candidate.phone) {
+      existing.phone = candidate.phone;
+      existing.phoneType = candidate.phoneType;
+      existing.phoneExt = candidate.phoneExt;
+    } else if (candidate.phone) {
+      const seenPhones = new Set<string>([
+        `${existing.phone}|${existing.phoneExt ?? ''}`,
+        ...existing.additionalPhones.map((p) => `${p.value}|${p.phoneExt ?? ''}`),
+      ]);
+      const candKey = `${candidate.phone}|${candidate.phoneExt ?? ''}`;
+      if (!seenPhones.has(candKey)) {
+        existing.additionalPhones.push({
+          value: candidate.phone,
+          phoneType: candidate.phoneType ?? 'unknown',
+          ...(candidate.phoneExt ? { phoneExt: candidate.phoneExt } : {}),
+          isDirectOrMobile: candidate.phoneType === 'mobile' || Boolean(candidate.phoneExt),
+        });
+      }
+    }
+    if (candidate.additionalPhones?.length) {
+      const seenPhones = new Set<string>([
+        ...(existing.phone ? [`${existing.phone}|${existing.phoneExt ?? ''}`] : []),
+        ...existing.additionalPhones.map((p) => `${p.value}|${p.phoneExt ?? ''}`),
+      ]);
+      for (const ap of candidate.additionalPhones) {
+        const apKey = `${ap.value}|${ap.phoneExt ?? ''}`;
+        if (!seenPhones.has(apKey)) {
+          seenPhones.add(apKey);
+          existing.additionalPhones.push(ap);
+        }
+      }
+    }
+    if (!existing.whatsapp && candidate.whatsapp) existing.whatsapp = candidate.whatsapp;
+    if (!existing.linkedin && candidate.linkedin) existing.linkedin = candidate.linkedin;
+    if (!existing.xing && candidate.xing) existing.xing = candidate.xing;
+    if (candidate.additionalPoints?.length) {
+      const seenPts = new Set(existing.additionalPoints.map((p) => `${p.type}:${p.value.toLowerCase()}`));
+      for (const pt of candidate.additionalPoints) {
+        const ptKey = `${pt.type}:${pt.value.toLowerCase()}`;
+        if (!seenPts.has(ptKey)) {
+          seenPts.add(ptKey);
+          existing.additionalPoints.push(pt);
+        }
+      }
+    }
+    if (candidate.fromStructuredCard) existing.fromStructuredCard = true;
     for (const e of candidate.boundEmails ?? []) existing.boundEmails.add(e);
   };
 
@@ -1430,8 +1532,40 @@ export function extractWebsitePagePeople(
 
   for (const page of pages) {
     if (page.html) {
-      for (const person of extractJsonLdPeopleFromHtml(page.html, page.url, company.domain, company.name)) {
+      for (const person of extractJsonLdPeopleFromHtml(
+        page.html,
+        page.url,
+        company.domain,
+        company.name,
+        company.country,
+      )) {
         upsertPerson(person);
+      }
+      // PR-2 统一结构化人员卡片抽取：不再只靠 mailto: 触发，同步提取无邮箱高管/团队卡片及其直线/手机/分机/WhatsApp/领英/XING/商务 IM
+      for (const card of extractStructuredPersonCardsFromHtml({
+        html: page.html,
+        pageUrl: page.url,
+        companyName: company.name,
+        companyDomain: company.domain,
+        countryHint: company.country,
+        sourceOrigin: 'own_website',
+      })) {
+        const validEmail =
+          card.email && companyEmails.has(card.email) ? card.email : undefined;
+        upsertPerson({
+          fullName: card.fullName,
+          ...(card.title ? { title: card.title } : {}),
+          ...(validEmail ? { email: validEmail, boundEmails: [validEmail] } : {}),
+          ...(card.phone ? { phone: card.phone, phoneType: card.phoneType } : {}),
+          ...(card.phoneExt ? { phoneExt: card.phoneExt } : {}),
+          ...(card.additionalPhones?.length ? { additionalPhones: card.additionalPhones } : {}),
+          ...(card.whatsapp ? { whatsapp: card.whatsapp } : {}),
+          ...(card.linkedin ? { linkedin: card.linkedin } : {}),
+          ...(card.xing ? { xing: card.xing } : {}),
+          ...(card.additionalPoints?.length ? { additionalPoints: card.additionalPoints } : {}),
+          sourcePage: card.sourcePage,
+          fromStructuredCard: true,
+        });
       }
       const cleanHtmlForDirectors = stripHiddenHtmlBlocksLinear(page.html);
       for (const director of extractStatutoryDirectorsFromHtml(cleanHtmlForDirectors, page.url)) {
@@ -1517,8 +1651,16 @@ export function extractWebsitePagePeople(
     ...(p.title ? { title: p.title } : {}),
     ...(p.email ? { email: p.email } : {}),
     ...(p.phone ? { phone: p.phone } : {}),
+    ...(p.phoneType ? { phoneType: p.phoneType } : {}),
+    ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+    ...(p.additionalPhones.length > 0 ? { additionalPhones: p.additionalPhones } : {}),
+    ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
+    ...(p.linkedin ? { linkedin: p.linkedin } : {}),
+    ...(p.xing ? { xing: p.xing } : {}),
+    ...(p.additionalPoints.length > 0 ? { additionalPoints: p.additionalPoints } : {}),
     sourcePage: p.sourcePage,
     ...(p.boundEmails.size > 0 ? { boundEmails: [...p.boundEmails] } : {}),
+    ...(p.fromStructuredCard ? { fromStructuredCard: true } : {}),
   }));
 }
 
@@ -1893,7 +2035,13 @@ export function extractSocialSnippetContacts(
   company: { name: string; domain?: string; country?: string },
   sourceUrl: string,
   options?: { readonly companyPhones?: readonly string[] },
-): { email?: string; phone?: string } {
+): {
+  email?: string;
+  phone?: string;
+  phoneType?: ContactPhoneType;
+  phoneExt?: string;
+  whatsapp?: string;
+} {
   const combined = texts
     .map((t) => (t ?? '').trim())
     .filter(Boolean)
@@ -1948,7 +2096,38 @@ export function extractSocialSnippetContacts(
       .map((p) => normalizePhoneDigitsKey(p))
       .filter((k) => k.length >= 7),
   );
-  let phone: string | undefined;
+  // 2) 显式 WhatsApp 抽取（wa.me / api.whatsapp.com / 文本显式 WhatsApp: 标签，排除公司公共号码）
+  let whatsapp: string | undefined;
+  for (const urlMatch of combined.matchAll(/https?:\/\/(?:www\.)?(?:wa\.me|api\.whatsapp\.com|web\.whatsapp\.com)[^\s<>"')]+/giu)) {
+    const wa = extractWhatsappFromUrl(urlMatch[0], company.country);
+    if (!wa) continue;
+    const digitsKey = wa.startsWith('+') ? normalizePhoneDigitsKey(wa) : '';
+    if (digitsKey && companyPhoneKeys.has(digitsKey)) continue;
+    whatsapp = wa;
+    break;
+  }
+  const waTextHits = extractExplicitWhatsAppFromText(combined, company.country);
+  let waDualPhone: { value: string; phoneType?: ContactPhoneType; phoneExt?: string } | undefined;
+  const waOnlyDigits = new Set<string>();
+  for (const hit of waTextHits) {
+    const digitsKey = hit.value.startsWith('+') ? normalizePhoneDigitsKey(hit.value) : '';
+    if (digitsKey && companyPhoneKeys.has(digitsKey)) continue;
+    if (!whatsapp) whatsapp = hit.value;
+    if (hit.dualPhone && hit.phone && !waDualPhone) {
+      waDualPhone = {
+        value: hit.phone.e164,
+        phoneType: hit.phone.phoneType,
+        ...(hit.phone.phoneExt ? { phoneExt: hit.phone.phoneExt } : {}),
+      };
+    } else if (digitsKey) {
+      waOnlyDigits.add(digitsKey);
+    }
+  }
+
+  // 3) 直线电话抽取（M2 + S7 + phoneType/phoneExt 补算）
+  let phone: string | undefined = waDualPhone?.value;
+  let phoneType: ContactPhoneType | undefined = waDualPhone?.phoneType;
+  let phoneExt: string | undefined = waDualPhone?.phoneExt;
   const withoutNoise = combined
     .replace(FAX_SEGMENT_RE, ' ')
     .replace(SWITCHBOARD_SEGMENT_RE, ' ')
@@ -1956,26 +2135,43 @@ export function extractSocialSnippetContacts(
     .replace(/https?:\/\/[^\s]+/giu, ' ')
     .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu, ' ');
 
-  const acceptPhoneMatch = (rawCandidate: string, matchStart: number, matchEnd: number): string | undefined => {
+  const acceptPhoneMatch = (
+    rawCandidate: string,
+    matchStart: number,
+    matchEnd: number,
+  ): { value: string; phoneType?: ContactPhoneType; phoneExt?: string } | undefined => {
     const prefix = withoutNoise.slice(Math.max(0, matchStart - 24), matchStart);
     const suffix = withoutNoise.slice(matchEnd, matchEnd + 16);
     if (NON_PHONE_PREFIX_RE.test(prefix) || NON_PHONE_SUFFIX_RE.test(suffix)) return undefined;
     const normalized = normalizeSocialPhoneCandidate(rawCandidate, company.country);
     if (!normalized) return undefined;
     const digitsKey = normalizePhoneDigitsKey(normalized);
-    if (companyPhoneKeys.has(digitsKey)) return undefined;
-    return normalized;
+    if (companyPhoneKeys.has(digitsKey) || waOnlyDigits.has(digitsKey)) return undefined;
+    const parsedMeta = parsePhoneWithMetadata(rawCandidate, {
+      countryHint: company.country,
+      labelContext: `${prefix} ${suffix}`,
+      stripSwitchboardExt: true,
+    });
+    return {
+      value: parsedMeta?.e164 ?? normalized,
+      ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+      ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
+    };
   };
 
-  // 先扫描国际 `+` 号码
-  INTL_PLUS_PHONE_RE.lastIndex = 0;
-  let plusMatch: RegExpExecArray | null;
-  while ((plusMatch = INTL_PLUS_PHONE_RE.exec(withoutNoise)) !== null) {
-    const rawNum = plusMatch[1]!;
-    const hit = acceptPhoneMatch(rawNum, plusMatch.index, plusMatch.index + rawNum.length);
-    if (hit) {
-      phone = hit;
-      break;
+  if (!phone) {
+    // 先扫描国际 `+` 号码
+    INTL_PLUS_PHONE_RE.lastIndex = 0;
+    let plusMatch: RegExpExecArray | null;
+    while ((plusMatch = INTL_PLUS_PHONE_RE.exec(withoutNoise)) !== null) {
+      const rawNum = plusMatch[1]!;
+      const hit = acceptPhoneMatch(rawNum, plusMatch.index, plusMatch.index + rawNum.length);
+      if (hit) {
+        phone = hit.value;
+        phoneType = hit.phoneType;
+        phoneExt = hit.phoneExt;
+        break;
+      }
     }
   }
 
@@ -1988,7 +2184,9 @@ export function extractSocialSnippetContacts(
       const numOffset = labeledMatch.index + labeledMatch[0].indexOf(rawNum);
       const hit = acceptPhoneMatch(rawNum, numOffset, numOffset + rawNum.length);
       if (hit) {
-        phone = hit;
+        phone = hit.value;
+        phoneType = hit.phoneType;
+        phoneExt = hit.phoneExt;
         break;
       }
     }
@@ -1997,5 +2195,8 @@ export function extractSocialSnippetContacts(
   return {
     ...(email ? { email } : {}),
     ...(phone ? { phone } : {}),
+    ...(phone && phoneType ? { phoneType } : {}),
+    ...(phone && phoneExt ? { phoneExt } : {}),
+    ...(whatsapp ? { whatsapp } : {}),
   };
 }

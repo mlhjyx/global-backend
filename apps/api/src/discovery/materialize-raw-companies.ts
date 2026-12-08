@@ -12,6 +12,12 @@ import {
   sanitizeCanonicalCompanyAttributes, sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
 import { touchCanonicalCompanyLastSeenAt } from './company-freshness';
+import {
+  upsertCompanyContactChannels,
+  type CompanyChannelInput,
+  type CompanyChannelSourceType,
+} from './company-contact-channel';
+import { classifyCompanyChannelUrl } from './shared-contact-channel-extractor';
 
 async function lockCompanyRawIdentity(
   transaction: Prisma.TransactionClient,
@@ -24,6 +30,25 @@ async function lockCompanyRawIdentity(
       ${`discovery-company-raw-identity:${workspaceId}:${rawRecordId}`}, 0
     ))::text AS locked`,
   );
+}
+
+function sourceTypeForRawProvider(providerKey: string): CompanyChannelSourceType {
+  if (providerKey === 'directory') return 'directory';
+  if (providerKey === 'trade_fair') return 'trade_fair';
+  if (providerKey === 'channel_catalog') return 'channel_catalog';
+  if (providerKey === 'ted' || providerKey === 'samgov') return 'tender';
+  if (providerKey === 'openfda') return 'regulatory';
+  if (providerKey === 'public_web' || providerKey === 'streaming_website') return 'homepage';
+  return 'directory';
+}
+
+function safeHttpsSourceUrlForChannel(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length < 8 || trimmed.length > 2048 || !trimmed.startsWith('https://') || /\s/u.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 function isPrismaUniqueCollision(error: unknown): boolean {
@@ -223,6 +248,82 @@ export async function materializeRawCompanies(
         companyId: canonical.id,
         seenAt: observedAt,
       });
+    }
+
+    // PR-2（规格 §4.2.3 #4）：物化晋升时将 `social_links`（subject_verified=true）与
+    // `unverified_social_links`（subject_verified=false）一并投影进 `company_contact_channel`（SAVEPOINT 隔离）。
+    const rawVerifiedSocials = Array.isArray(canonicalAttributes.social_links)
+      ? canonicalAttributes.social_links.filter((u): u is string => typeof u === 'string')
+      : [];
+    const rawUnverifiedSocials = Array.isArray(canonicalAttributes.unverified_social_links)
+      ? canonicalAttributes.unverified_social_links.filter((u): u is string => typeof u === 'string')
+      : [];
+    const socialChannelDelegate = (tx as { companyContactChannel?: { upsert?: unknown } })
+      .companyContactChannel;
+    if (
+      (rawVerifiedSocials.length > 0 || rawUnverifiedSocials.length > 0) &&
+      typeof socialChannelDelegate?.upsert === 'function'
+    ) {
+      const channelSourceType = sourceTypeForRawProvider(raw.providerKey);
+      const isOwnWebsiteProvider =
+        raw.providerKey === 'public_web' || raw.providerKey === 'streaming_website';
+      const channelSourceUrl = safeHttpsSourceUrlForChannel(raw.sourceUrl);
+      const socialInputs: CompanyChannelInput[] = [];
+      const seenKeys = new Set<string>();
+      const pushSocial = (rawUrl: string, allowVerifiedForAmbiguous: boolean) => {
+        const classified = classifyCompanyChannelUrl(rawUrl, { countryHint: resolvedCountry });
+        if (!classified) return;
+        const k = `${classified.channel}:${classified.channel === 'youtube' ? classified.value : classified.value.toLowerCase()}`;
+        if (seenKeys.has(k)) return;
+        seenKeys.add(k);
+        // M3（D3=A）：模糊主体平台（IG / TikTok / X / Telegram / VK）按来源定 subject_verified，
+        // 不是官网自有来源一律 false，绝不因名录 parse_source='json_ld' 进了 social_links 就误标 true。
+        const subjectVerified =
+          allowVerifiedForAmbiguous && (!classified.ambiguousSubject || isOwnWebsiteProvider);
+        socialInputs.push({
+          channel: classified.channel,
+          value: classified.value,
+          subjectVerified,
+          sourceType: channelSourceType,
+          ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+          verificationMethod: 'provider_reported',
+        });
+      };
+      for (const u of rawVerifiedSocials) pushSocial(u, true);
+      for (const u of rawUnverifiedSocials) pushSocial(u, false);
+      if (socialInputs.length > 0) {
+        const hasSavepoint = typeof tx.$executeRaw === 'function';
+        if (hasSavepoint) {
+          await tx.$executeRaw(Prisma.sql`SAVEPOINT materialize_raw_social_channels`);
+        }
+        try {
+          await upsertCompanyContactChannels(tx, {
+            workspaceId: args.workspaceId,
+            companyId: canonical.id,
+            channels: socialInputs,
+            countryHint: resolvedCountry,
+            sourcePath: `materialize_raw_companies:${raw.providerKey}`,
+            seenAt: observedAt,
+          });
+          if (hasSavepoint) {
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT materialize_raw_social_channels`);
+          }
+        } catch (err) {
+          if (hasSavepoint) {
+            await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT materialize_raw_social_channels`);
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT materialize_raw_social_channels`);
+          }
+          console.warn(
+            '[materialize-raw-companies] social channel projection skipped after error',
+            JSON.stringify({
+              companyId: canonical.id,
+              providerKey: raw.providerKey,
+              channelCount: socialInputs.length,
+              errorName: err instanceof Error ? err.name : 'unknown',
+            }),
+          );
+        }
+      }
     }
     if (canonicalChanged) companies += 1;
     linkedCompanies.add(canonical.id);

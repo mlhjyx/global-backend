@@ -39,6 +39,12 @@ import {
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
 import { normalizeSwitchboardPhoneValue } from './raw-html-parser';
+import {
+  classifyCompanyChannelUrl,
+  extractWhatsappFromUrl,
+  normalizeWhatsappDigits,
+  parsePhoneWithMetadata,
+} from '../shared-contact-channel-extractor';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { StreamingCompanyExtraction } from './raw-http-extractor';
 import type { DeliveryProfile } from '../../temporal/streaming-delivery-facts';
@@ -252,6 +258,11 @@ function buildWebsiteCompanyChannels(
   domain: string | null,
   countryHint?: string | null,
   rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts,
+  extra?: {
+    objectiveProfile?: ObjectiveCompanyProfile | null;
+    deliveryProfile?: DeliveryProfile | null;
+    mergedAttributes?: Record<string, unknown>;
+  },
 ): CompanyChannelInput[] {
   const channels: CompanyChannelInput[] = [];
   const seen = new Set<string>();
@@ -260,6 +271,7 @@ function buildWebsiteCompanyChannels(
     safeHttpsUrlOrNull(extraction.channels.contactPageUrl) ??
     safeHttpsUrlOrNull(extraction.channels.impressumUrl) ??
     sourceUrl;
+  const baseSourceType = extraction.channels.impressumUrl ? 'impressum' : 'homepage';
 
   for (const rawEmail of extraction.channels.roleEmails) {
     const email = normalizeCompanyChannelEmail(rawEmail, domain);
@@ -271,7 +283,9 @@ function buildWebsiteCompanyChannels(
       channel: 'email',
       value: email,
       emailType: 'role',
-      sourceType: extraction.channels.impressumUrl ? 'impressum' : 'homepage',
+      subjectVerified: true,
+      acquisitionMethod: 'page_deterministic',
+      sourceType: baseSourceType,
       ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
     });
   }
@@ -314,11 +328,39 @@ function buildWebsiteCompanyChannels(
     const key = `phone:${digitsKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const parsedMeta = parsePhoneWithMetadata(rawPhone, { countryHint });
     channels.push({
       channel: 'phone',
       value: storedPhone,
-      sourceType: extraction.channels.impressumUrl ? 'impressum' : 'homepage',
+      ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+      ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
+      subjectVerified: true,
+      acquisitionMethod: 'page_deterministic',
+      sourceType: baseSourceType,
       phoneSourceContext: sourceContext,
+      ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
+    });
+  }
+
+  // PR-2：公司级 WhatsApp（官网链接/标签与客观档案 publicWhatsapp）
+  const rawWhatsapps: string[] = [
+    ...(extraction.channels.whatsappNumbers ?? []),
+    ...(extra?.objectiveProfile?.publicWhatsapp ? [extra.objectiveProfile.publicWhatsapp] : []),
+  ];
+  for (const rawWa of rawWhatsapps) {
+    const waValue =
+      extractWhatsappFromUrl(rawWa, countryHint) ??
+      normalizeWhatsappDigits(rawWa, countryHint);
+    if (!waValue) continue;
+    const key = `whatsapp:${waValue.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    channels.push({
+      channel: 'whatsapp',
+      value: waValue,
+      subjectVerified: true,
+      acquisitionMethod: 'page_deterministic',
+      sourceType: baseSourceType,
       ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
     });
   }
@@ -331,13 +373,92 @@ function buildWebsiteCompanyChannels(
       channels.push({
         channel: 'form_url',
         value: formUrl,
+        subjectVerified: true,
+        acquisitionMethod: 'page_deterministic',
         sourceType: 'contact_page',
         ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
       });
     }
   }
 
-  return channels.slice(0, 32);
+  // PR-2：公司级供应商门户（supplier_portal）
+  const rawSupplierPortal =
+    extra?.objectiveProfile?.supplierPortalUrl ??
+    extra?.deliveryProfile?.supplierPortalUrl ??
+    extraction.channels.supplierPortalUrl;
+  if (rawSupplierPortal) {
+    const sp = classifyCompanyChannelUrl(rawSupplierPortal, { hint: 'supplier_portal' });
+    if (sp) {
+      const key = `supplier_portal:${sp.value.toLowerCase()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        channels.push({
+          channel: 'supplier_portal',
+          value: sp.value,
+          subjectVerified: true,
+          acquisitionMethod: 'page_deterministic',
+          sourceType: baseSourceType,
+          ...(sourceUrl ? { sourceUrl } : {}),
+        });
+      }
+    }
+  }
+
+  // PR-2（含 M3 返修）：官网自有 extraction.channels.socialLinks 标 subjectVerified=true；
+  // mergedAttributes.social_links 来源不明（可能来自名录/第三方），模糊主体平台按 D3 一律标 false；
+  // unverified_social_links 恒为 false。
+  const pushSocialOrImUrl = (rawUrl: string, origin: 'own_website' | 'merged_unknown' | 'unverified') => {
+    const classified = classifyCompanyChannelUrl(rawUrl, { countryHint });
+    if (!classified) return;
+    const key = `${classified.channel}:${classified.channel === 'youtube' ? classified.value : classified.value.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const subjectVerified =
+      origin === 'own_website'
+        ? true
+        : origin === 'merged_unknown'
+          ? !classified.ambiguousSubject
+          : false;
+    channels.push({
+      channel: classified.channel,
+      value: classified.value,
+      subjectVerified,
+      acquisitionMethod: 'page_deterministic',
+      sourceType: baseSourceType,
+      ...(sourceUrl ? { sourceUrl } : {}),
+    });
+  };
+
+  for (const link of extraction.channels.socialLinks) {
+    pushSocialOrImUrl(link, 'own_website');
+  }
+  for (const im of extraction.channels.imHandles ?? []) {
+    const key = `${im.channel}:${im.value.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    channels.push({
+      channel: im.channel,
+      value: im.value,
+      subjectVerified: true,
+      acquisitionMethod: 'page_deterministic',
+      sourceType: baseSourceType,
+      ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
+    });
+  }
+  const mergedSocialLinks = Array.isArray(extra?.mergedAttributes?.social_links)
+    ? extra.mergedAttributes.social_links.filter((v): v is string => typeof v === 'string')
+    : [];
+  for (const link of mergedSocialLinks) {
+    pushSocialOrImUrl(link, 'merged_unknown');
+  }
+  const mergedUnverifiedSocialLinks = Array.isArray(extra?.mergedAttributes?.unverified_social_links)
+    ? extra.mergedAttributes.unverified_social_links.filter((v): v is string => typeof v === 'string')
+    : [];
+  for (const link of mergedUnverifiedSocialLinks) {
+    pushSocialOrImUrl(link, 'unverified');
+  }
+
+  return channels.slice(0, 48);
 }
 
 /**
@@ -658,6 +779,11 @@ export function buildPromotedStreamingCompanyPatch(args: {
     currentCompany.domain,
     phoneCountryHint,
     rejectedPhoneReasons,
+    {
+      objectiveProfile,
+      deliveryProfile,
+      mergedAttributes: mergedAttrs,
+    },
   );
 
   return {

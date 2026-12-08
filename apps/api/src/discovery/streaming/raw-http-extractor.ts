@@ -66,6 +66,10 @@ import {
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
 import {
+  isVerifiedCorporateMessagingContext,
+  type CompanyChannelMessagingSourceContext,
+} from '../shared-contact-channel-extractor';
+import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
   extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText, extractCompanyGroupNarrative,
@@ -107,6 +111,14 @@ export interface StreamingExtractionChannels {
   readonly phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly faxes?: readonly string[];
   readonly socialLinks: readonly string[];
+  readonly whatsappNumbers?: readonly string[];
+  readonly whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
+  readonly imHandles?: ReadonlyArray<{
+    readonly channel: 'wechat' | 'telegram' | 'line' | 'zalo' | 'viber' | 'kakao';
+    readonly value: string;
+  }>;
+  readonly imHandleContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
+  readonly supplierPortalUrl?: string | null;
   readonly hasInquiryForm: boolean;
   readonly contactFormUrl: string | null;
   readonly contactPageUrl: string | null;
@@ -1483,6 +1495,41 @@ async function extractCompanyWebsiteStreamingDirect(
   const phoneContexts = mergePhoneContexts({}, homeChannels.phoneContexts);
   let faxes = [...(homeChannels.faxes ?? [])];
   let socialLinks = [...homeChannels.socialLinks];
+  let whatsappNumbers = [...(homeChannels.whatsappNumbers ?? [])];
+  const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const imHandleContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const mergeMessagingContexts = (
+    target: Record<string, CompanyChannelMessagingSourceContext>,
+    incoming?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>,
+  ) => {
+    for (const [k, ctx] of Object.entries(incoming ?? {})) {
+      const prev = target[k];
+      if (!prev || (!isVerifiedCorporateMessagingContext(prev) && isVerifiedCorporateMessagingContext(ctx))) {
+        target[k] = ctx;
+      }
+    }
+  };
+  mergeMessagingContexts(whatsappContexts, homeChannels.whatsappContexts);
+  mergeMessagingContexts(imHandleContexts, homeChannels.imHandleContexts);
+  const imHandlesMap = new Map<
+    string,
+    { channel: 'wechat' | 'telegram' | 'line' | 'zalo' | 'viber' | 'kakao'; value: string }
+  >();
+  const mergeImHandles = (
+    items?: ReadonlyArray<{
+      readonly channel: 'wechat' | 'telegram' | 'line' | 'zalo' | 'viber' | 'kakao';
+      readonly value: string;
+    }>,
+  ) => {
+    for (const item of items ?? []) {
+      const key = `${item.channel}:${item.value.toLowerCase()}`;
+      if (!imHandlesMap.has(key) && imHandlesMap.size < 16) {
+        imHandlesMap.set(key, { channel: item.channel, value: item.value });
+      }
+    }
+  };
+  mergeImHandles(homeChannels.imHandles);
+  let supplierPortalUrl: string | null = homeChannels.supplierPortalUrl ?? null;
   let hasInquiryForm = homeChannels.hasInquiryForm;
   let contactFormUrl = homeChannels.hasInquiryForm ? home.finalUrl : null;
   let usedCrawl4aiFallback = home.usedCrawl4aiFallback;
@@ -1563,7 +1610,14 @@ async function extractCompanyWebsiteStreamingDirect(
       phones = mergeUnique(phones, contactParsed.phones, 15);
       mergePhoneContexts(phoneContexts, contactParsed.phoneContexts);
       faxes = mergeUnique(faxes, contactParsed.faxes ?? [], 5);
-      socialLinks = mergeUnique(socialLinks, contactParsed.socialLinks, 15);
+      socialLinks = mergeUnique(socialLinks, contactParsed.socialLinks, 20);
+      whatsappNumbers = mergeUnique(whatsappNumbers, contactParsed.whatsappNumbers ?? [], 8);
+      mergeMessagingContexts(whatsappContexts, contactParsed.whatsappContexts);
+      mergeImHandles(contactParsed.imHandles);
+      mergeMessagingContexts(imHandleContexts, contactParsed.imHandleContexts);
+      if (!supplierPortalUrl && contactParsed.supplierPortalUrl) {
+        supplierPortalUrl = contactParsed.supplierPortalUrl;
+      }
       if (contactParsed.hasInquiryForm && !hasInquiryForm) {
         hasInquiryForm = true;
         contactFormUrl = contact.finalUrl;
@@ -1608,7 +1662,14 @@ async function extractCompanyWebsiteStreamingDirect(
       phones = mergeUnique(phones, statutoryParsed.phones, 15);
       mergePhoneContexts(phoneContexts, statutoryParsed.phoneContexts);
       faxes = mergeUnique(faxes, statutoryParsed.faxes ?? [], 5);
-      socialLinks = mergeUnique(socialLinks, statutoryParsed.socialLinks, 15);
+      socialLinks = mergeUnique(socialLinks, statutoryParsed.socialLinks, 20);
+      whatsappNumbers = mergeUnique(whatsappNumbers, statutoryParsed.whatsappNumbers ?? [], 8);
+      mergeMessagingContexts(whatsappContexts, statutoryParsed.whatsappContexts);
+      mergeImHandles(statutoryParsed.imHandles);
+      mergeMessagingContexts(imHandleContexts, statutoryParsed.imHandleContexts);
+      if (!supplierPortalUrl && statutoryParsed.supplierPortalUrl) {
+        supplierPortalUrl = statutoryParsed.supplierPortalUrl;
+      }
     }
   }
 
@@ -1686,6 +1747,11 @@ async function extractCompanyWebsiteStreamingDirect(
       ...(Object.keys(phoneContexts).length > 0 ? { phoneContexts } : {}),
       ...(faxes.length > 0 ? { faxes } : {}),
       socialLinks,
+      ...(whatsappNumbers.length > 0 ? { whatsappNumbers } : {}),
+      ...(Object.keys(whatsappContexts).length > 0 ? { whatsappContexts } : {}),
+      ...(imHandlesMap.size > 0 ? { imHandles: [...imHandlesMap.values()] } : {}),
+      ...(Object.keys(imHandleContexts).length > 0 ? { imHandleContexts } : {}),
+      ...(supplierPortalUrl ? { supplierPortalUrl } : {}),
       hasInquiryForm,
       contactFormUrl,
       contactPageUrl: homeChannels.contactPageUrl,

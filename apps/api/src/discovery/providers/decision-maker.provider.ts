@@ -17,6 +17,14 @@ import {
   isThirdPartyCompanyAttribution,
 } from './contact-quality-filter';
 import { cleanDiscoveredContactTitle, inferTitleFromPageContext } from './team-context-title';
+import type { ContactPhoneType } from '../contact-channel-types';
+import {
+  extractStructuredPersonCardsFromHtml,
+  parsePhoneWithMetadata,
+  type PersonAdditionalPointType,
+  type StructuredPersonCard,
+  type StructuredPersonPhone,
+} from '../shared-contact-channel-extractor';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { isCrawl4aiRenderEmptyHtml, type CrawlResult } from '../../adapters/web-crawler';
@@ -74,6 +82,7 @@ import {
 } from '../web-origin';
 
 const PARSER_VERSION = 'decision_maker/v1';
+const DOM_CARD_PARSER_VERSION = 'decision_maker_dom/v1';
 const STATUTORY_PARSER_VERSION = 'statutory-director/v1';
 const MAX_STATUTORY_HTML_CHARS = 300_000;
 
@@ -188,6 +197,16 @@ export interface DecisionMakerContact {
   email?: string;
   emailSourcePage?: string;
   phone?: string;
+  phoneType?: ContactPhoneType;
+  phoneExt?: string;
+  additionalPhones?: readonly StructuredPersonPhone[];
+  whatsapp?: string;
+  linkedin?: string;
+  xing?: string;
+  additionalPoints?: ReadonlyArray<{
+    readonly type: PersonAdditionalPointType;
+    readonly value: string;
+  }>;
   department?: string;
   seniority?: string;
   buyingRole?: string;
@@ -463,12 +482,39 @@ export class DecisionMakerProvider {
     people: ExtractedPerson[],
     sourcePage: string,
     text: string,
-    company: { domain: string; name?: string },
+    company: { domain: string; name?: string; country?: string },
     parserVersion = PARSER_VERSION,
     html?: string,
     verifiedOrigins?: readonly string[],
   ): void {
     const contentHash = createHash('sha256').update(text).digest('hex');
+    const foldPersonKey = (raw: string) =>
+      raw
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/gu, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/gu, ' ')
+        .trim();
+
+    // PR-2（规格 §4.2.3）：剥离 HTML 送模型之前/同期，对原始 HTML 跑一遍确定性结构化人员卡抽取，
+    // 保留 DOM 里的 tel:/分机/wa.me/领英/XING/商务 IM 链接并与模型结果按姓名对齐合并。
+    const domCards = html
+      ? extractStructuredPersonCardsFromHtml({
+          html,
+          pageUrl: sourcePage,
+          companyName: company.name,
+          companyDomain: company.domain,
+          countryHint: company.country,
+          sourceOrigin: 'own_website',
+        })
+      : [];
+    const domCardByName = new Map<string, StructuredPersonCard>();
+    for (const card of domCards) {
+      const k = foldPersonKey(card.fullName);
+      if (k && !domCardByName.has(k)) domCardByName.set(k, card);
+    }
+    const matchedDomCardNames = new Set<string>();
+
     const addresses = collectWebsitePersonalEmails(
       company.domain,
       sourcePage,
@@ -496,21 +542,63 @@ export class DecisionMakerProvider {
     for (const [index, p] of people.entries()) {
       const name = p.full_name?.trim();
       if (!name) continue;
+      const nameKey = foldPersonKey(name);
+      const domCard = nameKey ? domCardByName.get(nameKey) : undefined;
+      if (domCard && nameKey) matchedDomCardNames.add(nameKey);
+
       const claim = claims[index];
       const best = claim ? bestTierByEmail.get(claim.email) : undefined;
-      const email = claim && best && claim.tier === best.tier && best.count === 1
-        ? claim.email : undefined;
-      const explicitTitle = cleanDiscoveredContactTitle(p.title, name);
+      const claimedEmail =
+        claim && best && claim.tier === best.tier && best.count === 1 ? claim.email : undefined;
+      const domEmail =
+        domCard?.email && addresses.includes(domCard.email) ? domCard.email : undefined;
+      const email = claimedEmail ?? domEmail;
+
+      const explicitTitle =
+        cleanDiscoveredContactTitle(p.title, name) ??
+        cleanDiscoveredContactTitle(domCard?.title, name);
       const contextTitle =
         !explicitTitle && parserVersion !== STATUTORY_PARSER_VERSION
           ? inferTitleFromPageContext(name, text, company)
           : undefined;
       const rawTitle = explicitTitle ?? contextTitle;
+
+      // 合并 DOM 卡提取的直线/手机/分机与模型文本电话
+      const llmPhoneParsed = p.phone?.trim()
+        ? parsePhoneWithMetadata(p.phone, {
+            countryHint: company.country,
+            stripSwitchboardExt: true,
+          })
+        : null;
+      const primaryPhone = domCard?.phone ?? llmPhoneParsed?.e164 ?? (p.phone?.trim() || undefined);
+      const primaryPhoneType = domCard?.phone
+        ? domCard.phoneType
+        : llmPhoneParsed?.phoneType;
+      const primaryPhoneExt = domCard?.phone
+        ? domCard.phoneExt
+        : llmPhoneParsed?.phoneExt;
+      const additionalPhones: StructuredPersonPhone[] = [...(domCard?.additionalPhones ?? [])];
+      if (domCard?.phone && llmPhoneParsed) {
+        const existingKeys = new Set<string>([
+          `${domCard.phone}|${domCard.phoneExt ?? ''}`,
+          ...additionalPhones.map((ap) => `${ap.value}|${ap.phoneExt ?? ''}`),
+        ]);
+        const llmKey = `${llmPhoneParsed.e164}|${llmPhoneParsed.phoneExt ?? ''}`;
+        if (!existingKeys.has(llmKey)) {
+          additionalPhones.push({
+            value: llmPhoneParsed.e164,
+            phoneType: llmPhoneParsed.phoneType,
+            ...(llmPhoneParsed.phoneExt ? { phoneExt: llmPhoneParsed.phoneExt } : {}),
+            isDirectOrMobile: llmPhoneParsed.isMobile || Boolean(llmPhoneParsed.phoneExt),
+          });
+        }
+      }
+
       if (isJunkContactCandidate({
         fullName: name,
         title: rawTitle,
         email,
-        phone: p.phone,
+        phone: primaryPhone ?? domCard?.whatsapp,
         requireSignalOrTitle: true,
       })) continue;
       if (
@@ -543,7 +631,14 @@ export class DecisionMakerProvider {
         title: cleanedTitle,
         email,
         ...(email ? { emailSourcePage: sourcePage } : {}),
-        phone: p.phone?.trim() || undefined,
+        phone: primaryPhone,
+        ...(primaryPhone && primaryPhoneType ? { phoneType: primaryPhoneType } : {}),
+        ...(primaryPhone && primaryPhoneExt ? { phoneExt: primaryPhoneExt } : {}),
+        ...(additionalPhones.length > 0 ? { additionalPhones } : {}),
+        ...(domCard?.whatsapp ? { whatsapp: domCard.whatsapp } : {}),
+        ...(domCard?.linkedin ? { linkedin: domCard.linkedin } : {}),
+        ...(domCard?.xing ? { xing: domCard.xing } : {}),
+        ...(domCard?.additionalPoints?.length ? { additionalPoints: domCard.additionalPoints } : {}),
         department: effectiveDepartment,
         seniority: effectiveSeniority,
         buyingRole: effectiveBuyingRole,
@@ -554,6 +649,59 @@ export class DecisionMakerProvider {
         observationRef: JSON.stringify([sourcePage, contentHash, parserVersion, index]),
         parserVersion,
         roleStatus,
+      });
+    }
+
+    // 补收模型遗漏但 DOM 结构化人员卡片明确包含个人直联渠道的人员
+    for (const [domIdx, card] of domCards.entries()) {
+      const k = foldPersonKey(card.fullName);
+      if (!k || matchedDomCardNames.has(k)) continue;
+      const domEmail =
+        card.email && addresses.includes(card.email) ? card.email : undefined;
+      const hasChannel = Boolean(
+        domEmail ||
+          card.phone ||
+          card.whatsapp ||
+          card.linkedin ||
+          card.xing ||
+          card.additionalPoints?.length,
+      );
+      if (!hasChannel) continue;
+      const cleanedTitle = cleanDiscoveredContactTitle(card.title, card.fullName);
+      if (
+        isJunkContactCandidate({
+          fullName: card.fullName,
+          title: cleanedTitle,
+          email: domEmail,
+          phone: card.phone ?? card.whatsapp,
+          requireSignalOrTitle: true,
+        })
+      ) {
+        continue;
+      }
+      const roleCls = classifyContactBuyingRole(cleanedTitle);
+      observations.push({
+        fullName: card.fullName,
+        title: cleanedTitle,
+        ...(domEmail ? { email: domEmail, emailSourcePage: sourcePage } : {}),
+        ...(card.phone ? { phone: card.phone } : {}),
+        ...(card.phone && card.phoneType ? { phoneType: card.phoneType } : {}),
+        ...(card.phone && card.phoneExt ? { phoneExt: card.phoneExt } : {}),
+        ...(card.additionalPhones?.length ? { additionalPhones: card.additionalPhones } : {}),
+        ...(card.whatsapp ? { whatsapp: card.whatsapp } : {}),
+        ...(card.linkedin ? { linkedin: card.linkedin } : {}),
+        ...(card.xing ? { xing: card.xing } : {}),
+        ...(card.additionalPoints?.length ? { additionalPoints: card.additionalPoints } : {}),
+        department: roleCls.department || undefined,
+        seniority: roleCls.seniority,
+        buyingRole: roleCls.buyingRole,
+        isTargetRole: roleCls.isTargetRole,
+        personalData: true,
+        sourcePage,
+        contentHash,
+        observationRef: JSON.stringify([sourcePage, contentHash, DOM_CARD_PARSER_VERSION, domIdx]),
+        parserVersion: DOM_CARD_PARSER_VERSION,
+        roleStatus: cleanedTitle ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
       });
     }
   }
@@ -1088,12 +1236,27 @@ export class DecisionMakerProvider {
       email: p.email,
       emailSourcePage: p.emailSourcePage,
       phone: p.phone,
+      ...(p.phoneType ? { phoneType: p.phoneType } : {}),
+      ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+      ...(p.additionalPhones?.length
+        ? {
+            additionalPhones: p.additionalPhones.map((ap) => ({
+              value: ap.value,
+              phoneType: ap.phoneType,
+              ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+            })),
+          }
+        : {}),
+      ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
+      ...(p.linkedin ? { linkedin: p.linkedin } : {}),
+      ...(p.xing ? { xing: p.xing } : {}),
+      ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
       buyingRole: p.buyingRole,
       isTargetRole: p.isTargetRole,
       personalData: p.personalData,
       sourcePage: p.sourcePage,
       acquisitionMethod:
-        p.parserVersion === STATUTORY_PARSER_VERSION
+        p.parserVersion === STATUTORY_PARSER_VERSION || p.parserVersion === DOM_CARD_PARSER_VERSION
           ? 'page_deterministic'
           : 'page_model_verified',
       identityConfidence: 90,

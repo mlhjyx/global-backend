@@ -118,7 +118,7 @@ export async function persistStreamingExtractionFacts(
         extraction.channels.statutoryDisclosureUrl ?? extraction.channels.impressumUrl ?? null,
       statutoryDirectorCount: extraction.statutoryDirectors?.length ?? 0,
       careersPageUrl: extraction.channels.careersPageUrl,
-      socialLinks: extraction.channels.socialLinks.slice(0, 6),
+      socialLinks: extraction.channels.socialLinks.slice(0, 15),
     }),
   };
   const candidateOverview = nextCompanyWebsiteOverview(

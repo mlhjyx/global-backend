@@ -43,6 +43,13 @@ import type {
   LawfulBasisKind,
 } from '../provider-contract';
 import { normalizeCompanySocialUrl } from '../raw-source-provider-normalizer';
+import {
+  classifyCompanyChannelUrl,
+  extractWhatsappFromUrl,
+  isVerifiedCorporateMessagingContext,
+  normalizeWhatsappDigits,
+  type CompanyChannelMessagingSourceContext,
+} from '../shared-contact-channel-extractor';
 import { extractObjectiveCompanyProfile } from '../streaming/objective-company-extractor';
 import { targetCountryCodes } from '../streaming/qualification-evidence';
 import {
@@ -296,7 +303,20 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
   const safeSocialLinks = [
     ...new Set(
       extraction.channels.socialLinks
-        .map((u) => normalizeCompanySocialUrl(u, true))
+        .map((u) => {
+          const normalized = normalizeCompanySocialUrl(u, true);
+          if (normalized) return normalized;
+          const classified = classifyCompanyChannelUrl(u, { countryHint: resolvedCountryHint });
+          if (
+            classified &&
+            classified.value.startsWith('https://') &&
+            (classified.channel !== 'whatsapp' ||
+              classified.value.startsWith('https://wa.me/message/'))
+          ) {
+            return classified.value;
+          }
+          return null;
+        })
         .filter((u): u is string => Boolean(u)),
     ),
   ];
@@ -307,6 +327,40 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
         .filter((u): u is string => Boolean(u)),
     ),
   ];
+  // B5：跨空间缓存的 WhatsApp / IM 门槛不比总机松 —— 只缓存带已证公司来源上下文
+  //（document_footer / json_ld_org / corporate_channel_label）的渠道；缺来源上下文一律不缓存！
+  const safeWhatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const safeWhatsappNumbers: string[] = [];
+  const seenSafeWa = new Set<string>();
+  for (const rawWa of extraction.channels.whatsappNumbers ?? []) {
+    const normalized =
+      extractWhatsappFromUrl(rawWa, resolvedCountryHint) ??
+      normalizeWhatsappDigits(rawWa, resolvedCountryHint);
+    if (!normalized || seenSafeWa.has(normalized)) continue;
+    const waCtx =
+      extraction.channels.whatsappContexts?.[rawWa] ??
+      extraction.channels.whatsappContexts?.[normalized];
+    if (!isVerifiedCorporateMessagingContext(waCtx)) continue;
+    seenSafeWa.add(normalized);
+    safeWhatsappNumbers.push(normalized);
+    safeWhatsappContexts[normalized] = waCtx!;
+  }
+  const safeImHandleContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const safeImHandles = (extraction.channels.imHandles ?? []).filter((item) => {
+    if (
+      typeof item?.value !== 'string' ||
+      item.value.trim().length === 0 ||
+      item.value.length > 512 ||
+      /[\s#]/u.test(item.value)
+    ) {
+      return false;
+    }
+    const imKey = `${item.channel}:${item.value.toLowerCase()}`;
+    const imCtx = extraction.channels.imHandleContexts?.[imKey];
+    if (!isVerifiedCorporateMessagingContext(imCtx)) return false;
+    safeImHandleContexts[imKey] = imCtx!;
+    return true;
+  });
 
   // Sanitize optional PR-1 `impressum` object if present: keep ONLY corporate tax/registry IDs.
   const extRec = extraction as unknown as Record<string, unknown>;
@@ -337,6 +391,12 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     ...(Object.keys(safePhoneContexts).length > 0 ? { phoneContexts: safePhoneContexts } : {}),
     ...(Array.isArray(rawFaxes) ? { faxes: [...rawFaxes] } : {}),
     socialLinks: safeSocialLinks,
+    ...(safeWhatsappNumbers.length > 0
+      ? { whatsappNumbers: safeWhatsappNumbers, whatsappContexts: safeWhatsappContexts }
+      : { whatsappNumbers: undefined, whatsappContexts: undefined }),
+    ...(safeImHandles.length > 0
+      ? { imHandles: safeImHandles, imHandleContexts: safeImHandleContexts }
+      : { imHandles: undefined, imHandleContexts: undefined }),
   };
 
   // M1：跨空间客观缓存只保留标准裸域（https://<可注册域>/）且可共享的 primary，绝不携带租户私有种子或 alternates。
@@ -404,6 +464,7 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
   companyDomain: string,
   countryHint?: string | null,
   phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>,
+  whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>,
 ): ObjectiveCompanyProfile | null {
   if (!profile) return null;
   const safeRoleEmails = [
@@ -424,12 +485,30 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
     .filter((p) =>
       isVerifiedSwitchboardPhoneForCache(p, resolvedCountryHint, phoneContexts?.[p] ?? 'unknown'),
     );
+  const normalizedPublicWa = profile.publicWhatsapp
+    ? (extractWhatsappFromUrl(profile.publicWhatsapp, resolvedCountryHint) ??
+        normalizeWhatsappDigits(profile.publicWhatsapp, resolvedCountryHint) ??
+        null)
+    : null;
+  const publicWaCtx = normalizedPublicWa
+    ? (whatsappContexts?.[profile.publicWhatsapp!] ??
+        whatsappContexts?.[normalizedPublicWa] ??
+        profile.publicWhatsappContext)
+    : undefined;
+  const safePublicWhatsapp =
+    normalizedPublicWa && isVerifiedCorporateMessagingContext(publicWaCtx)
+      ? normalizedPublicWa
+      : null;
   return {
     ...profile,
     roleEmails: safeRoleEmails,
     switchboardPhones: safeSwitchboardPhones,
-    // Strip WhatsApp handles & email patterns across tenant boundaries.
-    publicWhatsapp: null,
+    // B5：仅在持有已证公司来源上下文（document_footer / json_ld_org / corporate_channel_label）时跨空间保留 publicWhatsapp；
+    // 拿不到来源上下文一律置 null，防止个人 WhatsApp 经跨空间缓存流向其他租户。
+    publicWhatsapp: safePublicWhatsapp,
+    ...(safePublicWhatsapp && publicWaCtx
+      ? { publicWhatsappContext: publicWaCtx }
+      : { publicWhatsappContext: undefined }),
     linkedinCompanyUrl: profile.linkedinCompanyUrl
       ? (normalizeCompanySocialUrl(profile.linkedinCompanyUrl, true) ?? null)
       : null,
@@ -1562,6 +1641,7 @@ export class CompanyRecrawlService {
                       normDomain,
                       before.country,
                       safeExtraction.channels.phoneContexts,
+                      safeExtraction.channels.whatsappContexts,
                     ),
                     observedAtIso: res.observedAtIso,
                   };
