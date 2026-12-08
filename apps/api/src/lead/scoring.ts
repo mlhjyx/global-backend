@@ -1,9 +1,14 @@
+import {
+  REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET,
+  type ContactOutreachMode,
+} from '../discovery/contact-channel-types';
 import { qualify, QualifyResult, RuleLike } from '../icp/rule-engine';
 import { TENDER_PUBLISHED, US_FED_SOURCES_SOUGHT } from '../signals/signal-mappers';
 import {
   effectiveIndustryForDataQuality,
   hasReachableCompanyChannel,
   resolveFitDimension,
+  type CompanyChannelForReachability,
 } from './lead-fit-score';
 
 /**
@@ -40,8 +45,10 @@ export interface CompanyForScoring {
     contactPoints: {
       type: string;
       status: string;
+      verificationState?: string | null;
       sourceType?: string | null;
       verificationMethod?: string | null;
+      outreachMode?: ContactOutreachMode | null;
     }[];
   }[];
   /**
@@ -49,8 +56,8 @@ export interface CompanyForScoring {
    * status ∈ VALID/UNVERIFIED 读取并在读时做禁联过滤；这里再按 kind 与 status 兜底。
    */
   companyContactPoints: { kind: string; status: string }[];
-  /** 可选的公司级公开渠道（`company_contact_channel`：phone/email/form_url），与 contactPoints 并列计入可达性。 */
-  companyContactChannels?: { channel: string; status: string }[];
+  /** 可选的公司级公开渠道（`company_contact_channel`），仅 B2B 可直达显式白名单计入可达性。 */
+  companyContactChannels?: CompanyChannelForReachability[];
 }
 
 export interface IcpForScoring {
@@ -212,12 +219,15 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const missingFields = keyFields.filter(([, v]) => v == null).map(([k]) => k);
   const dataQuality = (keyFields.length - missingFields.length) / keyFields.length;
 
-  // Reachability（v3，BI-14 D-028）= max(公司级, 个人旧口径)：
+  // Reachability（v3 + PR-3 显式 B2B 可直达白名单，规格 §1.3、§2.1、§8 D1=B）：
   //  - 公司级：任一联系路径 kind（contact_page / impressum_page / contact_form / supplier_page）或
-  //    公司级渠道（company_contact_channel: email / phone / form_url）且 status ∈ VALID/UNVERIFIED → 1.0；社交页不计；INVALID 不计。
-  //  - 个人口径：VALID 1 / 真实非盲猜 UNVERIFIED 0.5；未验证的 RISKY 邮箱与 pattern_guess 盲猜不得拿分（Phase 1 止血）。
-  //    🔴 **排除标识点 external_id**——它不是可达渠道（#58 P1：CH officer_id 默认 UNVERIFIED，若计入会让
-  //    「无邮箱/电话的董事」被误判可达、越过推荐队列 Reachability 硬底）。用黑名单以保留 linkedin 等真实联系渠道（#62 复审 P2）。
+  //    公司级渠道白名单（email / phone / whatsapp / form_url / supplier_portal 及区域官方 IM），
+  //    且 status ∈ VALID/UNVERIFIED、subjectVerified !== false、非 PROFILE_VIEW_ONLY/BLOCKED → 1.0；
+  //    公司职业页与消费类社媒不计；INVALID / RISKY 不计。
+  //  - 个人口径：仅 B2B 可直达显式白名单（email / phone / whatsapp / linkedin / xing 及商务 IM：
+  //    wechat / telegram / line / zalo / viber / kakao），明确排除消费类社媒（instagram / facebook /
+  //    x / tiktok / youtube / vk）、`PROFILE_VIEW_ONLY` / `BLOCKED` 与 `external_id`；
+  //    VALID 1.0 / 真实非盲猜 UNVERIFIED 0.5；RISKY 邮箱与 pattern_guess 盲猜不得拿分。
   const companyReachability = hasReachableCompanyChannel(
     company.companyContactPoints,
     company.companyContactChannels,
@@ -226,7 +236,13 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
     : 0;
   const points = company.contacts
     .flatMap((c) => c.contactPoints)
-    .filter((p) => p.type !== 'external_id');
+    .filter(
+      (p) =>
+        REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET.has(p.type) &&
+        p.verificationState !== 'INVALID' &&
+        p.outreachMode !== 'PROFILE_VIEW_ONLY' &&
+        p.outreachMode !== 'BLOCKED',
+    );
   const isBlindGuessPoint = (p: { sourceType?: string | null; verificationMethod?: string | null }): boolean =>
     p.sourceType === 'pattern_guess' || p.verificationMethod === 'pattern_guess';
   const personalReachability = points.some((p) => p.status === 'VALID')

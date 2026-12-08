@@ -522,6 +522,7 @@ function mapContactsForScoring(
     contactPoints: ReadonlyArray<{
       type: string;
       status: string;
+      verificationState?: string | null;
       sourceType?: string | null;
       verificationMethod?: string | null;
     }>;
@@ -533,6 +534,7 @@ function mapContactsForScoring(
     contactPoints: ct.contactPoints.map((p) => ({
       type: p.type,
       status: p.status,
+      verificationState: p.verificationState ?? null,
       sourceType: p.sourceType ?? null,
       verificationMethod: p.verificationMethod ?? null,
     })),

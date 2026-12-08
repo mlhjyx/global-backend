@@ -35,6 +35,13 @@ import { queryDiagnosticsForRead } from './discovery-query-diagnostics';
 import { SEGMENT_EVIDENCE } from './buyer-segments';
 import { LawfulBasisKind } from './provider-contract';
 import {
+  CHANNEL_SUPPRESSION_STATUS_SCHEMA,
+  COMPANY_CHANNEL_ITEM_SCHEMA,
+  SOCIAL_PROFILE_ITEM_SCHEMA,
+  UNIFIED_CONTACT_METHOD_SCHEMA,
+} from './contact-channel-openapi';
+import { CONTACT_OUTREACH_MODES, CONTACT_PHONE_TYPES } from './contact-channel-types';
+import {
   ApiExecutionBudgetGrant,
   asContactEnrichmentHttpBoundary,
   asExecutionBudgetHttpBoundary,
@@ -275,20 +282,7 @@ class GuessEmailsDto {
   maxProbe?: number;
 }
 
-const CHANNEL_SUPPRESSION_STATUS_SCHEMA = {
-  type: 'object',
-  required: ['suppressed', 'reason', 'actorId', 'suppressedAt', 'revocable', 'scope'],
-  properties: {
-    suppressed: { type: 'boolean' },
-    reason: { type: 'string', nullable: true },
-    actorId: { type: 'string', nullable: true },
-    suppressedAt: { type: 'string', format: 'date-time', nullable: true },
-    revocable: { type: 'boolean' },
-    scope: { type: 'string', enum: ['workspace', 'global'], nullable: true },
-  },
-};
-
-/** 联系人条目（追加可选 nameDerivedPendingReview 与 suppression 标识，保持非破坏兼容）。 */
+/** 联系人条目（追加可选 nameDerivedPendingReview、禁联状态与全渠道交互元数据，保持非破坏兼容）。 */
 const CANONICAL_CONTACT_SCHEMA = {
   type: 'object',
   additionalProperties: true,
@@ -296,6 +290,10 @@ const CANONICAL_CONTACT_SCHEMA = {
   properties: {
     id: { type: 'string', format: 'uuid' },
     fullName: { type: 'string' },
+    title: { type: 'string', nullable: true },
+    buyingRole: { type: 'string', nullable: true },
+    affiliationStatus: { type: 'string', nullable: true },
+    roleStatus: { type: 'string', nullable: true },
     nameDerivedPendingReview: {
       type: 'boolean',
       description:
@@ -308,6 +306,27 @@ const CANONICAL_CONTACT_SCHEMA = {
         type: 'object',
         additionalProperties: true,
         properties: {
+          id: { type: 'string', format: 'uuid' },
+          type: { type: 'string' },
+          value: { type: 'string' },
+          status: { type: 'string' },
+          emailType: { type: 'string', nullable: true },
+          phoneType: {
+            type: 'string',
+            nullable: true,
+            description: `电话细分类型：${CONTACT_PHONE_TYPES.join(' | ')}`,
+          },
+          phoneExt: { type: 'string', nullable: true },
+          sourceType: { type: 'string', nullable: true },
+          sourceUrl: { type: 'string', nullable: true },
+          firstSeenAt: { type: 'string', format: 'date-time', nullable: true },
+          lastSeenAt: { type: 'string', format: 'date-time', nullable: true },
+          actionHref: { type: 'string', nullable: true },
+          copyValue: { type: 'string', nullable: true },
+          outreachMode: {
+            type: 'string',
+            enum: [...CONTACT_OUTREACH_MODES],
+          },
           suppression: CHANNEL_SUPPRESSION_STATUS_SCHEMA,
         },
       },
@@ -322,11 +341,11 @@ const CANONICAL_COMPANY_SCHEMA = {
   description: 'CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）',
 };
 
-/** 公司详情响应：在保持 additionalProperties:true 兼容前提下显式声明 contacts[].nameDerivedPendingReview。 */
+/** 公司详情响应：在保持 additionalProperties:true 兼容前提下显式声明全渠道与统一读视图。 */
 const CANONICAL_COMPANY_DETAIL_SCHEMA = {
   type: 'object',
   additionalProperties: true,
-  description: 'CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）',
+  description: 'CanonicalCompany（归一视图 + 联系人 + 全渠道联系方式 + 统一读视图 + 字段级 Evidence）',
   properties: {
     company: {
       type: 'object',
@@ -337,6 +356,31 @@ const CANONICAL_COMPANY_DETAIL_SCHEMA = {
           items: CANONICAL_CONTACT_SCHEMA,
         },
       },
+    },
+    contactChannels: {
+      type: 'array',
+      items: COMPANY_CHANNEL_ITEM_SCHEMA,
+    },
+    contactPoints: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['kind', 'value', 'status'],
+        properties: {
+          kind: { type: 'string' },
+          value: { type: 'string' },
+          status: { type: 'string' },
+        },
+      },
+    },
+    socialProfiles: {
+      type: 'array',
+      items: SOCIAL_PROFILE_ITEM_SCHEMA,
+    },
+    unifiedContactMethods: {
+      type: 'array',
+      description: '公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出',
+      items: UNIFIED_CONTACT_METHOD_SCHEMA,
     },
   },
 };
