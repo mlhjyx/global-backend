@@ -52,4 +52,5 @@ export abstract class ModelGateway {
     context: AiContext,
     cached: Readonly<{ data: T; model: string }>,
   ): Promise<ModelResult<T>>;
+  close?(timeoutMs?: number): Promise<void>;
 }

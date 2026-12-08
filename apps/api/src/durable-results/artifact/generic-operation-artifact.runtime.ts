@@ -71,6 +71,14 @@ export function sharedGenericOperationArtifactStore(
   return store;
 }
 
+/** Destroys all process-cached S3 artifact clients during shutdown so HTTP agents release sockets. */
+export function destroySharedGenericOperationArtifactStores(): void {
+  for (const store of processStores.values()) {
+    store.destroy();
+  }
+  processStores.clear();
+}
+
 /** Keep storage readiness and the pre-wire tenant subject check for workspace tools. */
 export function createArtifactSubjectAdmissionFromEnv(
   prisma: PrismaService,

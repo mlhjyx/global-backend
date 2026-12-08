@@ -141,27 +141,45 @@ export async function loadMaterializableCompanyState(
   } as const;
 }
 
+export interface CompanyExternalProcessingOptions {
+  /**
+   * Pure read-only preflight mode (e.g. dry-run planning): evaluates the exact same
+   * suppression predicate as the default gate without acquiring the write-side
+   * workspace advisory lock, calling `repairSuppressedCompany`, or writing back
+   * sanitized attributes. Never set `readOnly: true` before an actual external call
+   * or database write.
+   */
+  readonly readOnly?: boolean;
+}
+
 /**
  * Final company-level suppression gate for any model/provider/network processing.
  *
  * Candidate queries intentionally keep their cheap status predicate, but legacy rows and a
  * suppression committed after candidate loading can leave that derived status stale. This gate
  * therefore rereads both the company and the append-only source of truth immediately before the
- * external action. A canonical raw match repairs the derived status in the same tenant transaction.
+ * external action. A canonical raw match repairs the derived status in the same tenant transaction
+ * unless `options.readOnly` is explicitly true.
  */
 export async function companyMayUseExternalProcessing(
   tx: Prisma.TransactionClient,
   workspaceId: string,
   companyId: string,
+  options?: CompanyExternalProcessingOptions,
 ): Promise<boolean> {
-  await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+  const readOnly = options?.readOnly === true;
+  if (!readOnly) {
+    await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+  }
   const company = await tx.canonicalCompany.findUnique({
     where: { id: companyId },
     select: { id: true, name: true, domain: true, status: true, attributes: true },
   });
   if (!company) return false;
   if (company.status === 'SUPPRESSED') {
-    await repairSuppressedCompany(tx, company);
+    if (!readOnly) {
+      await repairSuppressedCompany(tx, company);
+    }
     return false;
   }
 
@@ -170,22 +188,38 @@ export async function companyMayUseExternalProcessing(
     select: { type: true, value: true },
   });
   if (!companyMatchesSuppression(suppressions, company)) {
-    const attributes = jsonObject(company.attributes);
-    const sanitized = sanitizeCanonicalCompanyAttributes(attributes);
-    if (!canonicalCompanyAttributesEqual(sanitized, attributes)) {
-      await tx.canonicalCompany.updateMany({
-        where: { id: company.id, status: { not: 'SUPPRESSED' } },
-        data: {
-          attributes: sanitized as Prisma.InputJsonValue,
-          version: { increment: 1 },
-        },
-      });
+    if (!readOnly) {
+      const attributes = jsonObject(company.attributes);
+      const sanitized = sanitizeCanonicalCompanyAttributes(attributes);
+      if (!canonicalCompanyAttributesEqual(sanitized, attributes)) {
+        await tx.canonicalCompany.updateMany({
+          where: { id: company.id, status: { not: 'SUPPRESSED' } },
+          data: {
+            attributes: sanitized as Prisma.InputJsonValue,
+            version: { increment: 1 },
+          },
+        });
+      }
     }
     return true;
   }
 
-  await repairSuppressedCompany(tx, company);
+  if (!readOnly) {
+    await repairSuppressedCompany(tx, company);
+  }
   return false;
+}
+
+/**
+ * Pure read-only variant of {@link companyMayUseExternalProcessing} for dry-run prechecks:
+ * exact same suppression decision, zero database writes, and zero advisory-lock contention.
+ */
+export function companyMayUseExternalProcessingReadOnly(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+): Promise<boolean> {
+  return companyMayUseExternalProcessing(tx, workspaceId, companyId, { readOnly: true });
 }
 
 /**
