@@ -34,8 +34,59 @@ import {
 } from './robots-allowlist';
 import {
   isAdmissibleSameSiteRedirect,
+  rewriteSameSiteHttpRedirectToHttps,
   SAME_SITE_REDIRECT_MAX_HOPS,
 } from './same-site-redirect';
+
+type RobotsRuleBlockReason =
+  | 'http_denied'
+  | 'redirect_or_dns_error'
+  | 'egress_blocked'
+  | 'transport_error'
+  | 'upstream_5xx';
+
+const TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES = new Set([
+  'robots_cross_origin',
+  'too_many_redirects',
+  'invalid_redirect',
+  'dns_lookup_failed',
+  'no_address',
+  'response_too_large',
+  'invalid_content_encoding',
+]);
+
+export type RobotsDenyReason =
+  | 'disallow'
+  | 'http_denied'
+  | 'redirect_or_dns_error'
+  | 'egress_blocked'
+  | 'transport_error'
+  | 'upstream_5xx'
+  | 'crawl_delay'
+  | 'action_denied'
+  | 'directory_denied';
+
+export interface RobotsAccessDecision {
+  readonly allowed: boolean;
+  readonly reason: 'allowed' | RobotsDenyReason;
+  readonly httpStatus?: number;
+  readonly egressCode?: string;
+  /** True when robots.txt fetch failed with connection/TLS/timeout error (homepageOnly degraded state). */
+  readonly transportError?: boolean;
+  readonly finalOrigin?: string;
+}
+
+/**
+ * 判断 robots 拒绝原因是否属于允许改试另一主机形态（裸域 ⇄ www.）的**技术性原因**：
+ * 仅允许跳转出错（too_many_redirects / invalid_redirect）、伪主机 / robots_cross_origin、
+ * 以及 DNS 失败（dns_lookup_failed / no_address）。
+ * robots 明确 Disallow、401/403/429、Crawl-delay、策略/抑制拒绝或 SSRF 私网地址一律不改试。
+ */
+export function isTechnicalWwwRetryableRobotsDenial(
+  decision: RobotsAccessDecision,
+): boolean {
+  return !decision.allowed && decision.reason === 'redirect_or_dns_error';
+}
 
 interface RobotsRule {
   sitemaps?: string[];
@@ -44,6 +95,10 @@ interface RobotsRule {
   known?: boolean;
   homepageOnly: boolean;
   fetchedAt: number;
+  blockReason?: RobotsRuleBlockReason;
+  httpStatus?: number;
+  egressCode?: string;
+  finalOrigin?: string;
 }
 
 const cache = new Map<string, RobotsRule>();
@@ -87,6 +142,10 @@ async function loadRobots(
   let homepageOnly = false;
   let sitemaps: string[] = [];
   let crawlDelayMs = 0;
+  let blockReason: RobotsRuleBlockReason | undefined;
+  let httpStatus: number | undefined;
+  let egressCode: string | undefined;
+  let finalOrigin: string | undefined;
   try {
     const res = await request(`${origin}/robots.txt`, {
       timeoutMs: 10_000,
@@ -94,14 +153,19 @@ async function loadRobots(
       maxRedirects: SAME_SITE_REDIRECT_MAX_HOPS,
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
+    finalOrigin = URL.parse(res.finalUrl)?.origin;
     known = res.ok || res.status === 404 || res.status === 410;
     if (res.ok) {
       ({ disallow, crawlDelayMs } = parseBotRules(res.text));
       sitemaps = advertisedSitemaps(origin, res.text);
     } else if ([401, 403, 429].includes(res.status)) {
       disallow = ['/'];
+      blockReason = 'http_denied';
+      httpStatus = res.status;
     } else if (res.status >= 500) {
       homepageOnly = true;
+      blockReason = 'upstream_5xx';
+      httpStatus = res.status;
     }
     // 4xx/无 robots → 视为无限制（RFC 惯例）
   } catch (error) {
@@ -117,18 +181,35 @@ async function loadRobots(
       // A suppression decision belongs to the current workspace/request. It is
       // fail-closed for this call, but must never become a one-hour global
       // origin fact that blocks unrelated workspaces.
-      return { disallow: ['/'], homepageOnly: false, fetchedAt: Date.now() };
+      return { disallow: ['/'], homepageOnly: false, fetchedAt: Date.now(), blockReason: 'egress_blocked', egressCode: 'suppression_action_gate' };
     }
     if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
       if (throwOnGuardFailure) throw error;
       // redirect 到私网、超限或其他安全拒绝不得降级成 allow。
       disallow = ['/'];
+      const code = (error as { code?: unknown }).code;
+      egressCode = typeof code === 'string' ? code : 'egress_blocked';
+      blockReason = TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES.has(egressCode)
+        ? 'redirect_or_dns_error'
+        : 'egress_blocked';
     } else {
       // 未取得规则只放行首页；缓存必须保留这一状态，不能视为空规则。
       homepageOnly = true;
+      blockReason = 'transport_error';
     }
   }
-  const rule = { known, disallow, sitemaps, crawlDelayMs, homepageOnly, fetchedAt: Date.now() };
+  const rule: RobotsRule = {
+    known,
+    disallow,
+    sitemaps,
+    crawlDelayMs,
+    homepageOnly,
+    fetchedAt: Date.now(),
+    ...(blockReason ? { blockReason } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(egressCode ? { egressCode } : {}),
+    ...(finalOrigin ? { finalOrigin } : {}),
+  };
   writeRobotsCache(origin, rule);
   return rule;
 }
@@ -201,8 +282,11 @@ export function renderRobotsHeader(url: string): Record<string, string> {
   return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
 }
 
-/** 目标 URL 是否允许抓取（通配 UA 视角）。 */
-export async function isAllowedByRobots(url: string, dependencies: RobotsDependencies = {}): Promise<boolean> {
+/** 目标 URL 的结构化 robots.txt 判定（通配 UA 视角，区分明确拒绝与技术性故障）。 */
+export async function evaluateRobotsAccess(
+  url: string,
+  dependencies: RobotsDependencies = {},
+): Promise<RobotsAccessDecision> {
   let u: URL;
   try {
     if (dependencies.authorizeExternalAction && (await dependencies.authorizeExternalAction()) !== true) {
@@ -213,7 +297,24 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   } catch (error) {
     dependencies.signal?.throwIfAborted();
     if (dependencies.throwOnGuardFailure) throw error;
-    return false;
+    const actionDenied =
+      error instanceof ExternalHttpActionDeniedError ||
+      (error instanceof Error && error.name === 'ExternalHttpActionDeniedError');
+    if (actionDenied) {
+      return { allowed: false, reason: 'action_denied' };
+    }
+    if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
+      const code = (error as { code?: unknown }).code;
+      const egressCode = typeof code === 'string' ? code : 'egress_blocked';
+      return {
+        allowed: false,
+        reason: TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES.has(egressCode)
+          ? 'redirect_or_dns_error'
+          : 'egress_blocked',
+        egressCode,
+      };
+    }
+    return { allowed: false, reason: 'egress_blocked' };
   }
   let physicalWireFailed = false;
   const dispatchPhysicalWire: DispatchPhysicalWire | undefined = dependencies.dispatchPhysicalWire
@@ -224,6 +325,8 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     : undefined;
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) => {
     let robotsHttps = u.protocol === 'https:';
+    const visited = new Set<string>([raw]);
+    let currentUrl: URL = URL.parse(raw) ?? u;
     return (dependencies.request ?? requestPublicHttp)(raw, options, {
       beforeRedirect: async next => {
         const target = URL.parse(next);
@@ -234,9 +337,27 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
             !target.username &&
             !target.password &&
             (!robotsHttps || target.protocol === 'https:');
-          if (!sameOriginWithoutDowngrade && !isAdmissibleSameSiteRedirect(u, target)) {
+          if (sameOriginWithoutDowngrade) {
+            visited.add(target.href);
+            currentUrl = target;
+            robotsHttps ||= target.protocol === 'https:';
+            return;
+          }
+          if (target.protocol === 'http:') {
+            const rewritten = rewriteSameSiteHttpRedirectToHttps(currentUrl, target, 'robots');
+            if (!rewritten || visited.has(rewritten)) {
+              throw new EgressBlockedError('robots_cross_origin');
+            }
+            visited.add(rewritten);
+            currentUrl = new URL(rewritten);
+            robotsHttps = true;
+            return { rewriteUrl: rewritten };
+          }
+          if (!isAdmissibleSameSiteRedirect(currentUrl, target)) {
             throw new EgressBlockedError('robots_cross_origin');
           }
+          visited.add(target.href);
+          currentUrl = target;
           robotsHttps ||= target.protocol === 'https:';
           return;
         }
@@ -259,6 +380,8 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   const path = u.pathname + u.search;
   let fetchedAt: number;
   let delay: number;
+  let transportError = false;
+  let finalOrigin: string | undefined;
   const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
   if (exceptionDomain) {
     recordRobotsExceptionSkip(exceptionDomain);
@@ -277,15 +400,49 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     dependencies.signal?.throwIfAborted();
     const decision = directoryRobotsPathDecision(policy, path, disallowsPath);
     dependencies.onDirectoryDecision({ ...decision, cache, ...(policy.httpStatus ? { httpStatus: policy.httpStatus } : {}) });
-    if (decision.decision !== 'allowed') return false;
+    if (decision.decision !== 'allowed') {
+      return {
+        allowed: false,
+        reason: 'directory_denied',
+        ...(policy.httpStatus ? { httpStatus: policy.httpStatus } : {}),
+      };
+    }
     delay = policy.rules?.crawlDelayMs ?? 0;
     fetchedAt = policy.fetchedAt;
   } else {
     const rule = await loadRobots(u.origin, request, requestFailed, dependencies.throwOnGuardFailure);
     dependencies.signal?.throwIfAborted();
     dependencies.onSitemaps?.(rule.sitemaps ?? []);
-    if (rule.homepageOnly && path !== '/') return false;
-    if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
+    transportError = rule.blockReason === 'transport_error';
+    finalOrigin = rule.finalOrigin;
+    if (rule.homepageOnly && path !== '/') {
+      return {
+        allowed: false,
+        reason: rule.blockReason === 'upstream_5xx' ? 'upstream_5xx' : 'transport_error',
+        ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
+        ...(transportError ? { transportError: true } : {}),
+        ...(finalOrigin ? { finalOrigin } : {}),
+      };
+    }
+    if (rule.disallow.some(pattern => disallowsPath(pattern, path))) {
+      const reason: RobotsDenyReason =
+        rule.egressCode === 'suppression_action_gate'
+          ? 'action_denied'
+          : rule.blockReason === 'http_denied'
+            ? 'http_denied'
+            : rule.blockReason === 'redirect_or_dns_error'
+              ? 'redirect_or_dns_error'
+              : rule.blockReason === 'egress_blocked'
+                ? 'egress_blocked'
+                : 'disallow';
+      return {
+        allowed: false,
+        reason,
+        ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
+        ...(rule.egressCode ? { egressCode: rule.egressCode } : {}),
+        ...(finalOrigin ? { finalOrigin } : {}),
+      };
+    }
     delay = rule.crawlDelayMs ?? 0;
     fetchedAt = rule.fetchedAt;
   }
@@ -293,17 +450,27 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
     if (delay > ceiling) {
       console.info('[robots] denied reason=crawl_delay_budget');
-      return false;
+      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}) };
     }
     try {
       await dependencies.reserveDelay(u.href, delay, fetchedAt);
     } catch (error) {
       if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
       console.info('[robots] denied reason=crawl_delay_queue');
-      return false;
+      return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}) };
     }
   }
-  return true;
+  return {
+    allowed: true,
+    reason: 'allowed',
+    ...(transportError ? { transportError: true } : {}),
+    ...(finalOrigin ? { finalOrigin } : {}),
+  };
+}
+
+/** 目标 URL 是否允许抓取（通配 UA 视角）。 */
+export async function isAllowedByRobots(url: string, dependencies: RobotsDependencies = {}): Promise<boolean> {
+  return (await evaluateRobotsAccess(url, dependencies)).allowed;
 }
 
 function robotsCrawlDelayForUrl(u: URL): { readonly delay: number; readonly fetchedAt: number } {

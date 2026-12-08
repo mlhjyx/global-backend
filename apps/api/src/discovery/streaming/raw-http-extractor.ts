@@ -203,10 +203,14 @@ function normalizeHomepageUrl(domain: string, override?: string): string {
 
 function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: string): ToolContext {
   input.signal?.throwIfAborted();
+  const siteHostname = new URL(normalizeHomepageUrl(input.domain, input.homepageUrl)).hostname;
   return {
     signal: input.signal,
     publicHttpScope: input.publicHttpScope,
-    allowSalesRedirect: async next => new URL(next).origin === new URL(normalizeHomepageUrl(input.domain, input.homepageUrl)).origin,
+    allowSalesRedirect: async next => {
+      const parsed = URL.parse(next);
+      return Boolean(parsed && parsed.protocol === 'https:' && isCompanyWebsitePageUrl(next, siteHostname));
+    },
     workspaceId: input.workspaceId,
     taskContractId: 'discovery.classify_trade_role',
     correlationId: `${input.runId}:${input.companyId}:${correlationKey}`,

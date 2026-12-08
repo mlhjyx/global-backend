@@ -832,6 +832,7 @@ export function createCrawl4aiFetchTool(
             navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
           } : { captureNavigation: captureCompanyContactNavigation }),
           ...(exact ? { exactUrl: true } : {}),
+          ...(!directoryPage && !exact ? { allowSameSiteHttpRedirect: true } : {}),
           ...(input.sellerEvidence === 1 ? { evidenceBlocks: true as const } : {}),
           ...(inspectListing ? { inspectDocument: inspectListing } : {}),
           get sitemapRoots() {

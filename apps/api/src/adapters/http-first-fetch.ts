@@ -45,6 +45,7 @@ import {
   requestPublicHttp,
 } from "./guarded-http";
 import { EgressBlockedError } from "./url-guard";
+import { rewriteSameSiteHttpRedirectToHttps } from "./same-site-redirect";
 import { decodeHttpTextWithCharset } from "./bounded-fetch-response";
 import type { DiscoverySourceDispatch } from "./discovery-v3-source-http";
 
@@ -188,6 +189,12 @@ export interface HttpFirstOptions {
   onObservedBlockSignal?: (blockSignal: StaticPageBlockSignal) => void;
   /** Evidence mode: no redirects or cached text from the normal fetch path. */
   exactUrl?: boolean;
+  /**
+   * 允许在同站 `http://` 跳转时把目标自动改写为 `https://` 继续抓取（只改写，绝不发明文 HTTP）；
+   * 改写后的 `https://` 仍需经 `checkRedirectAllowed`（SSRF/公网 IP、同站校验与 robots）。
+   * 目录页与 `exactUrl` 证据模式必须保持关闭。
+   */
+  allowSameSiteHttpRedirect?: boolean;
   /** Broker policy, pacing and robots admission before every permitted redirect hop. */
   checkRedirectAllowed?: (finalUrl: string) => Promise<boolean>;
   profileTextRevision?: typeof MANUFACTURER_PROFILE_TEXT_REVISION;
@@ -268,6 +275,7 @@ function defaultFetchHtml(
   hooks?: HttpFirstOptions["hooks"],
   exactUrl = false,
   admitRedirect?: HttpFirstOptions["checkRedirectAllowed"],
+  allowSameSiteHttpRedirect = false,
 ): HttpFirstHtmlFetcher {
   return async (url, validators) => {
     const headers: Record<string, string> = {
@@ -278,6 +286,9 @@ function defaultFetchHtml(
       headers["If-None-Match"] = validators.ifNoneMatch;
     if (validators?.ifModifiedSince)
       headers["If-Modified-Since"] = validators.ifModifiedSince;
+    const allowRewrite = allowSameSiteHttpRedirect && !exactUrl;
+    let currentUrl = url;
+    const visited = new Set<string>([canonicalPageUrl(url)]);
     const res = await requestPublicHttp(
       url,
       {
@@ -291,14 +302,33 @@ function defaultFetchHtml(
         ? {
             scope: hooks?.scope,
             beforeRedirect: admitRedirect ? async next => {
+              let targetUrl = next;
+              let rewrittenUrl: string | undefined;
+              const parsedNext = URL.parse(next);
+              if (allowRewrite && parsedNext?.protocol === "http:") {
+                const rewritten = rewriteSameSiteHttpRedirectToHttps(currentUrl, parsedNext, "page");
+                if (!rewritten) {
+                  throw new EgressBlockedError("redirect_scope");
+                }
+                const rewrittenCanonical = canonicalPageUrl(rewritten);
+                if (visited.has(rewrittenCanonical)) {
+                  throw new EgressBlockedError("redirect_scope");
+                }
+                targetUrl = rewritten;
+                rewrittenUrl = rewritten;
+              }
               try {
-                if (await admitRedirect(next)) return;
+                if (await admitRedirect(targetUrl)) {
+                  currentUrl = targetUrl;
+                  visited.add(canonicalPageUrl(targetUrl));
+                  return rewrittenUrl ? { rewriteUrl: rewrittenUrl } : undefined;
+                }
               } catch (cause) {
                 if (cause instanceof EgressBlockedError) throw cause;
                 hooks?.signal?.throwIfAborted();
                 throw new ExternalHttpActionDeniedError({ cause });
               }
-              throw new RobotsRedirectBlockedError(next);
+              throw new RobotsRedirectBlockedError(targetUrl);
             } : undefined,
             signal: hooks?.signal,
             authorizeExternalAction: hooks?.authorizeExternalAction,
@@ -569,7 +599,13 @@ async function fetchHtmlSafely(
 ): Promise<HttpFirstHtmlResponse | null> {
   try {
     const fetcher =
-      options.fetchHtml ?? defaultFetchHtml(options.hooks, options.exactUrl, options.checkRedirectAllowed);
+      options.fetchHtml ??
+      defaultFetchHtml(
+        options.hooks,
+        options.exactUrl,
+        options.checkRedirectAllowed,
+        options.allowSameSiteHttpRedirect === true && !options.exactUrl,
+      );
     return await fetcher(url, sendValidators);
   } catch (error) {
     options.hooks?.signal?.throwIfAborted();

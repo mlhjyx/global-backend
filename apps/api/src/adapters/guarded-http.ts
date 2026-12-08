@@ -99,10 +99,16 @@ export type PinnedHttpExecutor = (
   },
 ) => Promise<PinnedHttpResult>;
 
+export interface PublicHttpRedirectDirective {
+  robotsWaitMs?: number;
+  /** Optional HTTPS rewrite for a same-site `http://` redirect target (no plain HTTP fallback). */
+  rewriteUrl?: string;
+}
+
 export interface PublicHttpDependencies {
   scope?: PublicHttpScope;
   onTiming?: (timing: PublicHttpWireTiming) => void;
-  beforeRedirect?: (nextUrl: string) => Promise<void | { robotsWaitMs: number }>;
+  beforeRedirect?: (nextUrl: string) => Promise<void | PublicHttpRedirectDirective>;
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
@@ -580,16 +586,37 @@ export async function requestPublicHttp(
       throw new EgressBlockedError('invalid_redirect');
     }
     const redirectCheckStartedAt = Date.now();
-    let timing;
+    let directive: void | PublicHttpRedirectDirective;
     try {
-      timing = await dependencies.beforeRedirect?.(current);
+      directive = await dependencies.beforeRedirect?.(current);
     } catch (error) {
       invalidateHttpScope(dependencies.scope);
       throw error;
     }
-    if (timing && Number.isFinite(timing.robotsWaitMs) && timing.robotsWaitMs > 0) {
+    if (directive?.rewriteUrl && directive.rewriteUrl !== current) {
+      try {
+        const rewritten = new URL(directive.rewriteUrl);
+        if (rewritten.origin !== target.url.origin) {
+          scope = undefined;
+          currentHeaders = Object.fromEntries(
+            Object.entries(currentHeaders).filter(
+              ([name]) => ['accept', 'accept-language', 'accept-encoding', 'user-agent'].includes(name.toLowerCase()),
+            ),
+          );
+        }
+        current = rewritten.toString();
+      } catch {
+        throw new EgressBlockedError('invalid_redirect');
+      }
+    }
+    if (
+      directive &&
+      typeof directive.robotsWaitMs === 'number' &&
+      Number.isFinite(directive.robotsWaitMs) &&
+      directive.robotsWaitMs > 0
+    ) {
       // The caller still enforces a wall-clock deadline for robots plus page reads.
-      overallDeadlineAt += Math.min(timing.robotsWaitMs, Math.max(0, Date.now() - redirectCheckStartedAt));
+      overallDeadlineAt += Math.min(directive.robotsWaitMs, Math.max(0, Date.now() - redirectCheckStartedAt));
     }
   }
 
