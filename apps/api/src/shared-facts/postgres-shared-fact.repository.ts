@@ -7,7 +7,10 @@ import {
   type GreenFactSourceKind,
   type ObjectiveTradeRole,
 } from './green-company-fact';
-import { ENTITY_GRAPH_SCHEMA_VERSION } from './entity-graph-types';
+import {
+  ENTITY_GRAPH_SCHEMA_VERSION,
+  extractSwitchboardPhoneContextsFromProvenance,
+} from './entity-graph-types';
 import type { SharedFactRepository } from './shared-green-fact.store';
 import type {
   CooldownWindowSnapshot,
@@ -30,6 +33,7 @@ interface CompanyFactRow {
   role_emails: unknown;
   alias_domains?: unknown;
   switchboard_phones: unknown;
+  field_provenance?: unknown;
   inquiry_form_url: string | null;
   contact_page_url: string | null;
   impressum_url: string | null;
@@ -90,7 +94,7 @@ export class PostgresSharedFactRepository implements SharedFactRepository {
   async getByDomain(normalizedDomain: string, nowMs = Date.now()): Promise<GreenCompanyFact | null> {
     const rows = await this.reader.$queryRaw<CompanyFactRow[]>`
       SELECT domain, schema_version, homepage_url, legal_name, country, trade_role,
-             website_summary, role_emails, alias_domains, switchboard_phones, inquiry_form_url,
+             website_summary, role_emails, alias_domains, switchboard_phones, field_provenance, inquiry_form_url,
              contact_page_url, impressum_url, linkedin_company_url, product_categories,
              source_kind, observed_at, expires_at, ttl_days
       FROM platform_shared.company_fact
@@ -118,6 +122,14 @@ export class PostgresSharedFactRepository implements SharedFactRepository {
       }
       projectedRoleEmails = rawRoleEmails.filter((email) => isStrictRoleEmail(email, row.domain));
     }
+    const switchboardPhones = toStringArray(row.switchboard_phones);
+    const switchboardPhoneContexts =
+      row.field_provenance && typeof row.field_provenance === 'object' && !Array.isArray(row.field_provenance)
+        ? extractSwitchboardPhoneContextsFromProvenance(
+            switchboardPhones,
+            row.field_provenance as Record<string, unknown>,
+          )
+        : undefined;
     const fact: GreenCompanyFact = {
       schemaVersion: GREEN_COMPANY_FACT_SCHEMA_VERSION,
       domain: row.domain,
@@ -127,7 +139,8 @@ export class PostgresSharedFactRepository implements SharedFactRepository {
       tradeRole: row.trade_role as ObjectiveTradeRole,
       websiteSummary: row.website_summary,
       roleEmails: projectedRoleEmails,
-      switchboardPhones: toStringArray(row.switchboard_phones),
+      switchboardPhones,
+      ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
       inquiryFormUrl: row.inquiry_form_url,
       contactPageUrl: row.contact_page_url,
       impressumUrl: row.impressum_url,

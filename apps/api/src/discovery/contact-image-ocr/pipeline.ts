@@ -479,6 +479,7 @@ export async function runContactImageOcrForPages(
           country: input.country,
           companyName: input.companyName,
           companyDomain: input.companyDomain,
+          sourceContext: page.kind === 'impressum' ? 'impressum' : 'generic_page_text',
         });
         const rawPhoneSpans =
           ocrText

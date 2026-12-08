@@ -753,6 +753,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       companyId: input.companyId,
       runId: input.runId,
       domain: effectiveDomain,
+      country: input.company.country,
       preferredFetchStrategy: preFetch.entityFact?.preferredFetchStrategy,
       authorizeExternalAction: authorizeWebsite,
       ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
@@ -915,6 +916,12 @@ export async function emitObjectiveProfileToSharedFacts(
         roleEmails: p.roleEmails,
         phones: p.switchboardPhones,
         switchboardPhones: p.switchboardPhones,
+        ...(p.switchboardPhoneContexts ?? input.extraction?.channels.phoneContexts
+          ? {
+              switchboardPhoneContexts:
+                p.switchboardPhoneContexts ?? input.extraction?.channels.phoneContexts,
+            }
+          : {}),
         supplierPortalUrl: p.supplierPortalUrl,
         inquiryFormUrl: p.inquiryFormUrl ?? input.extraction?.channels.contactFormUrl ?? null,
         contactPageUrl: p.contactPageUrl ?? input.extraction?.channels.contactPageUrl ?? null,

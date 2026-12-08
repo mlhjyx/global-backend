@@ -9,6 +9,7 @@ import {
   normalizeCompanyDomain,
   sanitizeCompanySiteUrl,
   sanitizeLinkedinCompanyUrl,
+  sanitizeSwitchboardPhoneContexts,
   type GreenFactSourceKind,
   type ObjectiveTradeRole,
 } from './green-company-fact';
@@ -341,6 +342,7 @@ function collectLinkedinCompanyUrl(input: EntityGraphSanitizeInput): {
 
 function buildInitialFieldProvenance(
   fact: Omit<EntityGraphFact, 'fieldProvenance' | 'factVersionHash'>,
+  rawSwitchboardPhoneContexts?: Readonly<Record<string, unknown>> | null,
 ): FieldProvenanceMap {
   const entry: FieldProvenanceEntry = {
     tier: fact.sourceTrustTier,
@@ -379,9 +381,19 @@ function buildInitialFieldProvenance(
   for (const [field, present] of checks) {
     if (present) prov[field] = entry;
   }
+  const phoneContexts = sanitizeSwitchboardPhoneContexts(
+    fact.switchboardPhones,
+    rawSwitchboardPhoneContexts,
+  );
   if (entry.sourceKind === 'public_web' || entry.sourceKind === 'public_web_streaming') {
     for (const field of WEBSITE_LIST_FIELDS) {
-      for (const value of fact[field]) prov[websiteItemProofKey(field, value)] = entry;
+      for (const value of fact[field]) {
+        const phoneSourceContext =
+          field === 'switchboardPhones' ? phoneContexts?.[value] : undefined;
+        prov[websiteItemProofKey(field, value)] = phoneSourceContext
+          ? { ...entry, phoneSourceContext }
+          : entry;
+      }
     }
   }
   return prov;
@@ -630,7 +642,10 @@ export function sanitizeEntityGraphFact(
     embedVersion: meta.embedVersion,
   };
 
-  const factWithProv = { ...baseFact, fieldProvenance: buildInitialFieldProvenance(baseFact) };
+  const factWithProv = {
+    ...baseFact,
+    fieldProvenance: buildInitialFieldProvenance(baseFact, input.switchboardPhoneContexts),
+  };
   return {
     accepted: true,
     fact: { ...factWithProv, factVersionHash: computeFactVersionHash(factWithProv) },

@@ -178,6 +178,9 @@ export function greenFactToStreamingExtraction(fact: GreenCompanyFact): Streamin
       roleEmails: [...fact.roleEmails],
       otherEmails: [],
       phones: [...fact.switchboardPhones],
+      ...(fact.switchboardPhoneContexts
+        ? { phoneContexts: { ...fact.switchboardPhoneContexts } }
+        : {}),
       socialLinks,
       hasInquiryForm: Boolean(fact.inquiryFormUrl),
       contactFormUrl: fact.inquiryFormUrl,
@@ -538,6 +541,12 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
           websiteSummary: fact.websiteSummary,
           emails: fact.roleEmails,
           phones: fact.switchboardPhones,
+          ...(entityGraphFactToGreenCompanyFact(fact).switchboardPhoneContexts
+            ? {
+                switchboardPhoneContexts:
+                  entityGraphFactToGreenCompanyFact(fact).switchboardPhoneContexts,
+              }
+            : {}),
           inquiryFormUrl: fact.inquiryFormUrl,
           contactPageUrl: fact.contactPageUrl,
           impressumUrl: fact.impressumUrl,
@@ -579,6 +588,9 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
       descriptionSnippets: input.extraction.jsonLd.descriptions,
       emails: input.extraction.channels.roleEmails,
       phones: input.extraction.channels.phones,
+      ...(input.extraction.channels.phoneContexts
+        ? { switchboardPhoneContexts: input.extraction.channels.phoneContexts }
+        : {}),
       inquiryFormUrl: input.extraction.channels.contactFormUrl,
       contactPageUrl: input.extraction.channels.contactPageUrl,
       impressumUrl: input.extraction.channels.impressumUrl,

@@ -8,6 +8,12 @@ import {
   type CompanyChannelInput,
 } from './company-contact-channel';
 import {
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+  type CompanyChannelPhoneRejectionCounts,
+  type CompanyChannelPhoneSourceContext,
+} from './company-channel-phone-guard';
+import {
   classifyContactEmail,
   isBusinessRoleMailbox,
   isRecruitmentMailbox,
@@ -53,6 +59,7 @@ export interface ClassifiedPlatformContacts {
     ProviderContactRecord & { readonly sourceType: PlatformContactSourceType }
   >;
   readonly companyChannels: CompanyChannelInput[];
+  readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly suppressed: number;
   readonly skippedInvalid: number;
 }
@@ -226,6 +233,7 @@ export function classifyPlatformContactsForCompany(args: {
   company: {
     readonly name: string;
     readonly domain?: string | null;
+    readonly country?: string | null;
   };
   items: readonly PlatformContactInput[];
   suppressedDomains?: ReadonlySet<string>;
@@ -238,11 +246,16 @@ export function classifyPlatformContactsForCompany(args: {
   const suppressedPhones = args.suppressedPhones ?? new Set<string>();
   const companyDomain = args.company.domain ?? undefined;
   const companyName = args.company.name;
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: args.company.country,
+    domain: companyDomain,
+  });
 
   const personalContacts: Array<
     ProviderContactRecord & { readonly sourceType: PlatformContactSourceType }
   > = [];
   const companyChannels: CompanyChannelInput[] = [];
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
   const seenChannels = new Set<string>();
   const seenObservationRefs = new Set<string>();
   let suppressed = 0;
@@ -371,11 +384,20 @@ export function classifyPlatformContactsForCompany(args: {
       ? explicitName
       : derivedPendingName;
 
-    // M1：只有明确标注为公司总机/前台（phoneRole === 'switchboard'）且非具名个人的号码才进 company_contact_channel。
+    // M1 + 2026-12-08 手机号规则：只有明确标注为公司总机/前台（phoneRole === 'switchboard'）、
+    // 非具名个人，且经统一守卫排除手机/个人号/未知类型后的号码才进 company_contact_channel。
+    const phoneSourceContext: CompanyChannelPhoneSourceContext =
+      item.sourceType === 'trade_fair' ? 'trade_fair' : 'directory';
     const canWriteSwitchboardChannel =
       Boolean(cleanedPhone) &&
       !explicitName &&
-      item.phoneRole === 'switchboard';
+      item.phoneRole === 'switchboard' &&
+      evaluateCompanyChannelPhone(cleanedPhone!, {
+        countryHint: phoneCountryHint,
+        sourceContext: phoneSourceContext,
+        rejectedCounts: rejectedPhoneReasons,
+        sourcePath: `platform_contact_projection:${item.sourceType}`,
+      }).allowed;
 
     if (targetPersonName) {
       const attachPhone = shouldMaterializeNamedPerson ? cleanedPhone : undefined;
@@ -384,6 +406,7 @@ export function classifyPlatformContactsForCompany(args: {
           channel: 'phone',
           value: cleanedPhone,
           sourceType: item.sourceType,
+          phoneSourceContext,
           ...(sourceUrl ? { sourceUrl } : {}),
           verificationMethod: 'provider_reported',
         });
@@ -424,6 +447,7 @@ export function classifyPlatformContactsForCompany(args: {
         channel: 'phone',
         value: cleanedPhone,
         sourceType: item.sourceType,
+        phoneSourceContext,
         ...(sourceUrl ? { sourceUrl } : {}),
         verificationMethod: 'provider_reported',
       });
@@ -433,6 +457,7 @@ export function classifyPlatformContactsForCompany(args: {
   return {
     personalContacts,
     companyChannels,
+    ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
     suppressed,
     skippedInvalid,
   };
@@ -451,6 +476,7 @@ export async function projectNormalizedPlatformContactsToCompany(
       readonly dedupeKey: string;
       readonly name: string;
       readonly domain?: string | null;
+      readonly country?: string | null;
     };
     readonly items: readonly PlatformContactInput[];
     readonly lawfulBasis?: LawfulBasis;
@@ -464,9 +490,16 @@ export async function projectNormalizedPlatformContactsToCompany(
   await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
 
   const locked = await tx.$queryRaw<
-    Array<{ id: string; status: string; name: string; domain: string | null; dedupeKey: string }>
+    Array<{
+      id: string;
+      status: string;
+      name: string;
+      domain: string | null;
+      country: string | null;
+      dedupeKey: string;
+    }>
   >`
-    SELECT id, status, name, domain, dedupe_key AS "dedupeKey"
+    SELECT id, status, name, domain, country, dedupe_key AS "dedupeKey"
     FROM public.canonical_company
     WHERE id = ${args.company.id}::uuid
       AND workspace_id = ${args.workspaceId}::uuid
@@ -510,8 +543,12 @@ export async function projectNormalizedPlatformContactsToCompany(
     suppressions.filter((row) => row.type === 'phone').map((row) => row.value),
   );
 
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: company.country ?? args.company.country,
+    domain: company.domain ?? args.company.domain,
+  });
   const classified = classifyPlatformContactsForCompany({
-    company: { name: company.name, domain: company.domain },
+    company: { name: company.name, domain: company.domain, country: phoneCountryHint },
     items: args.items,
     suppressedDomains,
     suppressedEmails,
@@ -576,6 +613,8 @@ export async function projectNormalizedPlatformContactsToCompany(
       workspaceId: args.workspaceId,
       companyId: company.id,
       channels: channelInputs,
+      countryHint: phoneCountryHint,
+      sourcePath: 'platform_contact_projection',
       ...(args.seenAt ? { seenAt: args.seenAt } : {}),
     });
     channelsWritten = channelRes.written;

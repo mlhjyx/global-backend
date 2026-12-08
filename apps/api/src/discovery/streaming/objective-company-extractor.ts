@@ -11,6 +11,7 @@ import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { matchCarriedBrands } from '../website-profile/brands';
 import { classifyTradeRoleByRules } from '../website-profile/trade-role-rules';
+import type { CompanyChannelPhoneSourceContext } from '../company-channel-phone-guard';
 import type { StreamingCompanyExtraction } from './raw-http-extractor';
 import {
   computeObjectiveFactVersionHash,
@@ -450,6 +451,17 @@ function buildProfileFromParts(args: {
     industry: args.industry,
   });
 
+  const switchboardPhones = sanitizeSwitchboardPhones(ext?.channels.phones);
+  let switchboardPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> | undefined;
+  if (switchboardPhones.length > 0 && ext?.channels.phoneContexts) {
+    const mapped: Record<string, CompanyChannelPhoneSourceContext> = {};
+    for (const phone of switchboardPhones) {
+      const ctx = ext.channels.phoneContexts[phone];
+      if (ctx) mapped[phone] = ctx;
+    }
+    if (Object.keys(mapped).length > 0) switchboardPhoneContexts = mapped;
+  }
+
   return {
     domain,
     homepageUrl: ext?.homepageUrl ?? `https://${domain}/`,
@@ -472,7 +484,8 @@ function buildProfileFromParts(args: {
     contactPageUrl: ext?.channels.contactPageUrl ?? null,
     impressumUrl: ext?.channels.impressumUrl ?? null,
     linkedinCompanyUrl: findLinkedinCompanyUrl(ext?.channels.socialLinks),
-    switchboardPhones: sanitizeSwitchboardPhones(ext?.channels.phones),
+    switchboardPhones,
+    ...(switchboardPhoneContexts ? { switchboardPhoneContexts } : {}),
     preferredFetchStrategy: ext?.fetchMethod ?? 'skipped',
     sourceTrustTier: ext && ext.pagesFetched.length > 0 ? 'T2' : 'T4',
     freshnessTier,

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { CompanyChannelPhoneSourceContext } from '../company-channel-phone-guard';
 
 /**
  * Track A / Track B shared structural port for L0 Shared-Pool Recall & 7-Layer Objective Company Profiles.
@@ -73,6 +74,7 @@ export interface ObjectiveCompanyProfile {
   readonly managementPageUrl?: string | null;
   readonly linkedinCompanyUrl?: string | null;
   readonly switchboardPhones?: readonly string[];
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly publicWhatsapp?: string | null;
   readonly emailPattern?: string | null;
   readonly preferredFetchStrategy?: 'raw_http' | 'crawl4ai' | 'skipped' | string | null;
@@ -157,6 +159,7 @@ export interface ObjectiveProfileWritebackInput {
   readonly roleEmails?: readonly string[];
   readonly phones?: readonly string[];
   readonly switchboardPhones?: readonly string[];
+  readonly switchboardPhoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
   readonly supplierPortalUrl?: string | null;
   readonly inquiryFormUrl?: string | null;
   readonly contactPageUrl?: string | null;

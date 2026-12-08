@@ -437,10 +437,12 @@ export function classifyTradeFairExhibitorContacts(args: {
   const rawDomain = normalizeDomain(args.exhibitor.website) ?? undefined;
   const domain = rawDomain && !isSharedOrNonCompanyDomain(rawDomain) ? rawDomain : undefined;
   const sourceUrl = stableSourcePageUrl(args.fair.exhibitorUrl) ?? args.fair.exhibitorUrl;
+  const country = normalizeCountryValue(args.exhibitor.country) ?? undefined;
   return classifyPlatformContactsForCompany({
     company: {
       name: normalizeCompanyNameTypography(args.exhibitor.companyName),
       domain,
+      ...(country ? { country } : {}),
     },
     items: [
       {

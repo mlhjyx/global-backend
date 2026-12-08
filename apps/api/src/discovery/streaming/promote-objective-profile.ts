@@ -32,9 +32,13 @@ import {
   type CompanyChannelInput,
 } from '../company-contact-channel';
 import {
-  isLikelyMobilePhone,
-  normalizeSwitchboardPhoneValue,
-} from './raw-html-parser';
+  canonicalizeCompanyChannelPhoneE164,
+  evaluateCompanyChannelPhone,
+  resolveCompanyPhoneCountryHint,
+  type CompanyChannelPhoneRejectionCounts,
+  type CompanyChannelPhoneSourceContext,
+} from '../company-channel-phone-guard';
+import { normalizeSwitchboardPhoneValue } from './raw-html-parser';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { StreamingCompanyExtraction } from './raw-http-extractor';
 import type { DeliveryProfile } from '../../temporal/streaming-delivery-facts';
@@ -77,6 +81,7 @@ export interface PromotedStreamingCompanyPatch {
   };
   readonly conflictEvidence: readonly CompanyFieldEvidenceDraft[];
   readonly companyChannels: readonly CompanyChannelInput[];
+  readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly promotedFields: readonly string[];
 }
 
@@ -245,6 +250,8 @@ function formatIndustryNormalization(inference: IndustryInference) {
 function buildWebsiteCompanyChannels(
   extraction: StreamingCompanyExtraction,
   domain: string | null,
+  countryHint?: string | null,
+  rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts,
 ): CompanyChannelInput[] {
   const channels: CompanyChannelInput[] = [];
   const seen = new Set<string>();
@@ -269,25 +276,49 @@ function buildWebsiteCompanyChannels(
     });
   }
 
-  const faxDigitKeys = new Set(
-    (extraction.channels.faxes ?? [])
-      .map((f) => normalizeSwitchboardPhoneValue(f))
-      .filter((f): f is string => Boolean(f))
-      .map((f) => f.replace(/\D/gu, '')),
-  );
+  const faxDigitKeys = new Set<string>();
+  for (const rawFax of extraction.channels.faxes ?? []) {
+    const normalizedFax = normalizeSwitchboardPhoneValue(rawFax);
+    if (!normalizedFax) continue;
+    faxDigitKeys.add(normalizedFax.replace(/\D/gu, ''));
+    const faxE164 = canonicalizeCompanyChannelPhoneE164(normalizedFax, countryHint);
+    if (faxE164) faxDigitKeys.add(faxE164.replace(/\D/gu, ''));
+  }
+  const jsonLdPhoneDigitKeys = new Set<string>();
+  for (const rawJsonLdPhone of extraction.jsonLd.phones ?? []) {
+    const normalized = normalizeSwitchboardPhoneValue(rawJsonLdPhone);
+    if (!normalized) continue;
+    jsonLdPhoneDigitKeys.add(normalized.replace(/\D/gu, ''));
+    const e164 = canonicalizeCompanyChannelPhoneE164(normalized, countryHint);
+    if (e164) jsonLdPhoneDigitKeys.add(e164.replace(/\D/gu, ''));
+  }
   for (const rawPhone of extraction.channels.phones) {
     const phone = normalizeSwitchboardPhoneValue(rawPhone);
     if (!phone || !COMPANY_CHANNEL_PHONE_SHAPE.test(phone)) continue;
-    if (isLikelyMobilePhone(phone)) continue;
-    const digitsKey = phone.replace(/\D/gu, '');
-    if (faxDigitKeys.has(digitsKey)) continue;
+    const rawDigitsKey = phone.replace(/\D/gu, '');
+    const sourceContext: CompanyChannelPhoneSourceContext =
+      extraction.channels.phoneContexts?.[rawPhone] ??
+      extraction.channels.phoneContexts?.[phone] ??
+      (jsonLdPhoneDigitKeys.has(rawDigitsKey) ? 'json_ld_org' : 'unknown');
+    const verdict = evaluateCompanyChannelPhone(phone, {
+      countryHint,
+      sourceContext,
+      rejectedCounts: rejectedPhoneReasons,
+      sourcePath: 'promote_objective_profile',
+    });
+    if (!verdict.allowed) continue;
+    const storedPhone =
+      verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164) ? verdict.e164 : phone;
+    const digitsKey = storedPhone.replace(/\D/gu, '');
+    if (faxDigitKeys.has(digitsKey) || faxDigitKeys.has(rawDigitsKey)) continue;
     const key = `phone:${digitsKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
     channels.push({
       channel: 'phone',
-      value: phone,
+      value: storedPhone,
       sourceType: extraction.channels.impressumUrl ? 'impressum' : 'homepage',
+      phoneSourceContext: sourceContext,
       ...(contactSourceUrl ? { sourceUrl: contactSourceUrl } : {}),
     });
   }
@@ -615,6 +646,20 @@ export function buildPromotedStreamingCompanyPatch(args: {
     }
   }
 
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: currentCompany.country ?? nextCountry,
+    fallbackCountry: extraction.jsonLd.addresses?.[0]?.country,
+    domain: currentCompany.domain,
+    url: extraction.homepageUrl,
+  });
+  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
+  const companyChannels = buildWebsiteCompanyChannels(
+    extraction,
+    currentCompany.domain,
+    phoneCountryHint,
+    rejectedPhoneReasons,
+  );
+
   return {
     attributes: mergedAttrs,
     ...(nextIndustry ? { industry: nextIndustry } : {}),
@@ -622,7 +667,8 @@ export function buildPromotedStreamingCompanyPatch(args: {
     ...(nextCountry ? { country: nextCountry } : {}),
     ...(industryNormalization ? { industryNormalization } : {}),
     conflictEvidence,
-    companyChannels: buildWebsiteCompanyChannels(extraction, currentCompany.domain),
+    companyChannels,
+    ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
     promotedFields,
   };
 }
