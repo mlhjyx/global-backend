@@ -36,6 +36,7 @@ import {
   type CompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import type { CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import {
   emitObjectiveProfileToSharedFacts,
@@ -107,11 +108,21 @@ let defaultL1FetchGate: AsyncConcurrencyGate | null = null;
 const defaultL1WritebackGate = new AsyncConcurrencyGate(DEFAULT_L1_WRITEBACK_CONCURRENCY);
 const BUYER_SOURCE_CHECKS_PER_RUN = 12;
 
+export interface StreamingRateLimitDeferredCompany {
+  readonly status: 'rate_limit_deferred';
+  readonly companyId: string;
+  readonly domain: string;
+  readonly nextRetryAtMs: number;
+  readonly attempt: number;
+  readonly httpStatus: number;
+}
+
 export interface StreamingL1MicroBatchResult {
   readonly results: readonly StreamingL1CompanyResult[];
   readonly failedCount: number;
   readonly cacheHits: number;
   readonly escalatedCount: number;
+  readonly deferredRateLimits?: readonly StreamingRateLimitDeferredCompany[];
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -351,6 +362,8 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly deps: MicroBatchActivityDeps;
   readonly workspaceId: string;
   readonly runId: string;
+  readonly icpId: string;
+  readonly attemptNonce?: string;
   readonly company: PreparedCompanyForFit['company'];
   readonly isImportedBuyer: boolean;
   readonly icpIndustries?: readonly string[];
@@ -396,6 +409,8 @@ async function extractSingleCompanyForMicroBatch(params: {
         workspaceId,
         companyId: company.id,
         runId,
+        icpId: params.icpId,
+        ...(params.attemptNonce ? { attemptNonce: params.attemptNonce } : {}),
         company,
         isImportedBuyer,
         industries: params.icpIndustries,
@@ -548,6 +563,7 @@ export async function processStreamingL1MicroBatchHelper(
     readonly runId: string;
     readonly icpId: string;
     readonly companyIds: readonly string[];
+    readonly attemptNonce?: string;
   },
 ): Promise<StreamingL1MicroBatchResult> {
   if (args.companyIds.length === 0) {
@@ -843,6 +859,7 @@ export async function processStreamingL1MicroBatchHelper(
 
   let cacheHits = 0;
   let escalatedCount = 0;
+  const deferredRateLimits: StreamingRateLimitDeferredCompany[] = [];
   // Close admission on a sibling control error. Only the parent cancels work already on the wire.
   const stopSending = new AbortController();
   const admission = deps.cancellation ? AbortSignal.any([deps.cancellation, stopSending.signal]) : stopSending.signal;
@@ -1018,13 +1035,40 @@ export async function processStreamingL1MicroBatchHelper(
     let prep: PreparedCompanyForFit | null;
     try {
       prep = await extractSingleCompanyForMicroBatch({
-        deps: preparationDeps, admissionSignal: admission, workspaceId: args.workspaceId, runId: args.runId, company, isImportedBuyer,
-        icpIndustries, timeoutMs, fetchGate,
+        deps: preparationDeps,
+        admissionSignal: admission,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        icpId: args.icpId,
+        ...(args.attemptNonce ? { attemptNonce: args.attemptNonce } : {}),
+        company,
+        isImportedBuyer,
+        icpIndustries,
+        timeoutMs,
+        fetchGate,
         onWritebackReady: task => {
           pendingWritebacks.push(scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task));
         },
       });
     } catch (error) {
+      if (isCrawlRateLimitDeferredError(error)) {
+        deferredRateLimits.push({
+          status: 'rate_limit_deferred',
+          companyId: company.id,
+          domain: error.domain || company.domain || '',
+          nextRetryAtMs: error.nextRetryAtMs,
+          attempt: error.attempt,
+          httpStatus: error.httpStatus,
+        });
+        await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+          const targets = await registryJobTargets(tx, args.runId, [company.id]);
+          await tx.discoveryCompanyJob.updateMany({
+            where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
+            data: { lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' },
+          });
+        }).catch(() => undefined);
+        return;
+      }
       const timedOut = error instanceof L1StageTimeout;
       if (!timedOut && isExecutionControlError(error)) {
         stopSending.abort(error);
@@ -1090,6 +1134,7 @@ export async function processStreamingL1MicroBatchHelper(
     failedCount,
     cacheHits,
     escalatedCount,
+    ...(deferredRateLimits.length > 0 ? { deferredRateLimits } : {}),
   };
 }
 

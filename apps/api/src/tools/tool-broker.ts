@@ -7,6 +7,7 @@ import {
 } from '../adapters/robots-allowlist';
 import { setTimeout as sleepUntil } from 'node:timers/promises';
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
+import { CrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { destroyAllPublicHttpPools, PublicHttpScope } from '../adapters/public-http-pool';
 import { closeDefaultWebOriginSharedCache } from '../discovery/web-origin';
 import { destroySharedGenericOperationArtifactStores } from '../durable-results/artifact/generic-operation-artifact.runtime';
@@ -536,7 +537,10 @@ export class ToolBroker implements ExecutionBroker {
     if (!directoryPage && bypassWorkspaceBudget && artifactSubject && tool.readCached) {
       await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
       await assertToolExternalActionAuthorized(ctx);
-      cached = await tool.readCached(input, ctx, waitDomain);
+      const readCachedCtx = this.limiter.crawlRateLimitFence
+        ? { ...ctx, crawlRateLimitFence: this.limiter.crawlRateLimitFence }
+        : ctx;
+      cached = await tool.readCached(input, readCachedCtx, waitDomain);
     }
     let release: (() => void | Promise<void>) | undefined;
     const acquireSlot = () => observeAcquisitionCall('queue', toolId,
@@ -566,6 +570,17 @@ export class ToolBroker implements ExecutionBroker {
         const governedPage = toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render' ||
           toolId === 'web_origin.resolve' ||
           (toolId === 'http.get' && (input as { respectRobots?: boolean }).respectRobots);
+        if (!directoryPage && governedPage && domain && this.limiter.crawlRateLimitFence) {
+          const fenceState = await this.limiter.crawlRateLimitFence.check(url?.href ?? domain, now());
+          if (fenceState.active) {
+            throw new CrawlRateLimitDeferredError({
+              domain: fenceState.domain || domain,
+              nextRetryAtMs: fenceState.nextRetryAtMs,
+              attempt: fenceState.attempt,
+              httpStatus: fenceState.httpStatus,
+            });
+          }
+        }
         if (directoryPage) {
           if (!domain || !this.limiter.acquireDirectoryDomain || !this.limiter.directoryRobotsCooldown) {
             throw new RateLimitStoreUnavailableError();
@@ -684,16 +699,22 @@ export class ToolBroker implements ExecutionBroker {
           } };
         }
         if (['http.get', 'crawl4ai.fetch', 'crawl4ai.render', 'web_origin.resolve'].includes(toolId)) {
-          executionContext = { ...executionContext, reserveRobotsDelay: async (url, ms, at) => {
-            if (prepaid?.url === url && prepaid.at === at) {
-              const denied = prepaid.denied;
-              prepaid = undefined;
-              if (denied) throw denied;
-              return;
-            }
-            // A new/redirected policy was discovered after acquiring the slot.
-            await outsideSlot(url, () => reserve(url, ms, at));
-          } };
+          executionContext = {
+            ...executionContext,
+            ...(this.limiter.crawlRateLimitFence
+              ? { crawlRateLimitFence: this.limiter.crawlRateLimitFence }
+              : {}),
+            reserveRobotsDelay: async (url, ms, at) => {
+              if (prepaid?.url === url && prepaid.at === at) {
+                const denied = prepaid.denied;
+                prepaid = undefined;
+                if (denied) throw denied;
+                return;
+              }
+              // A new/redirected policy was discovered after acquiring the slot.
+              await outsideSlot(url, () => reserve(url, ms, at));
+            },
+          };
         }
         if (toolId === 'web_origin.resolve') {
           let initialHost = domain;

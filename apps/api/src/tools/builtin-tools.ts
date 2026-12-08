@@ -80,6 +80,7 @@ import {
 import { isAllowedByRobots } from "../adapters/robots";
 import { findDomainCircuitBlockedError } from "../adapters/robots-allowlist";
 import { isAllowedByDiscoveryV3Robots } from "../adapters/discovery-v3-robots";
+import { CrawlRateLimitDeferredError } from "../execution-limits/crawl-rate-limit-fence";
 import {
   discoverCompaniesByIndustry,
   discoverCompaniesByIndustryNative,
@@ -680,11 +681,23 @@ export function createCrawl4aiFetchTool(
         return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
       }
       if (!(await dependencies.isAllowedByRobots(input.url, { scope: ctx.publicHttpScope, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+        crawlRateLimitFence: ctx.crawlRateLimitFence,
         dispatchPhysicalWire: async send => {
           await beforeRobotsWire();
           await assertToolExternalActionAuthorized(ctx);
           return send(ctx.signal);
         }, }))) {
+        if (ctx.crawlRateLimitFence) {
+          const fenceState = await ctx.crawlRateLimitFence.check(input.url);
+          if (fenceState.active) {
+            throw new CrawlRateLimitDeferredError({
+              domain: fenceState.domain,
+              nextRetryAtMs: fenceState.nextRetryAtMs,
+              attempt: fenceState.attempt,
+              httpStatus: fenceState.httpStatus || 429,
+            });
+          }
+        }
         return emptyCrawl4aiFetchResult(input.url);
       }
       const row = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE).catch(() => null);
@@ -733,6 +746,7 @@ export function createCrawl4aiFetchTool(
         const allowed = await dependencies.isAllowedByRobots(url, {
           onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
           scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+          ...(!directoryPage && ctx.crawlRateLimitFence ? { crawlRateLimitFence: ctx.crawlRateLimitFence } : {}),
           ...(directoryPage ? {
             directoryCooldown: ctx.directoryRobotsCooldown,
             admitDirectoryRedirect: async next => {
@@ -751,6 +765,17 @@ export function createCrawl4aiFetchTool(
           } : {}),
         });
         if (!allowed) {
+          if (!directoryPage && ctx.crawlRateLimitFence) {
+            const fenceState = await ctx.crawlRateLimitFence.check(url);
+            if (fenceState.active) {
+              throw new CrawlRateLimitDeferredError({
+                domain: fenceState.domain,
+                nextRetryAtMs: fenceState.nextRetryAtMs,
+                attempt: fenceState.attempt,
+                httpStatus: fenceState.httpStatus || 429,
+              });
+            }
+          }
           if (directoryPage) {
             emitFetch(allowedByRules
               ? { status: 'error', reason: 'rate_limit', url }
@@ -897,8 +922,29 @@ export function createCrawl4aiFetchTool(
           throw new ToolPolicyDenied('crawl4ai.fetch', result.reason === 'robots' ? 'ROBOTS_DISALLOWED' : 'PUBLIC_PAGE_DENIED');
         }
         if (pdfNotRenderable) return emptyCrawl4aiFetchResult(input.url, true);
-        if (result?.kind === 'error') throw new Error(`public_page_${result.reason}${result.status ? '_'+result.status : ''}`);
+        if (result?.kind === 'error') {
+          if (result.reason === 'rate_limit' && ctx.crawlRateLimitFence) {
+            const decision = await ctx.crawlRateLimitFence.recordRateLimit(
+              result.canonicalUrl || input.url,
+              {
+                httpStatus: result.status ?? 429,
+                retryAfterMs: result.retryAfterMs,
+              },
+            );
+            if (decision.kind === 'defer') {
+              throw new CrawlRateLimitDeferredError({
+                domain: decision.domain,
+                nextRetryAtMs: decision.nextRetryAtMs,
+                attempt: decision.attempt,
+                httpStatus: decision.httpStatus,
+                retryAfterMs: decision.retryAfterMs,
+              });
+            }
+          }
+          throw new Error(`public_page_${result.reason}${result.status ? '_'+result.status : ''}`);
+        }
         if (result?.kind === 'page') {
+          await ctx.crawlRateLimitFence?.clearOnSuccess(result.canonicalUrl || input.url).catch(() => undefined);
           const output = httpFirstCrawlResult(input, { ...result.page, canonicalUrl: result.canonicalUrl }, Boolean(cache) && !inspectListing);
           if (directoryListing) directoryPage?.onListing?.(directoryListing);
           if (directoryVerbatimPage) directoryPage?.onVerbatimPage?.(directoryVerbatimPage);

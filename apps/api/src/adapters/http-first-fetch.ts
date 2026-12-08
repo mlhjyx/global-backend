@@ -1,4 +1,8 @@
 import { captureSellerPublicContactSection } from './seller-public-contact-channels';
+import {
+  classifyAntiBotResponse,
+  type AntiBotKind,
+} from './anti-bot-classifier';
 import { b2bDirectorySiteForUrl } from './robots-allowlist';
 import { formatB2bDirectoryMarkdown, parseB2bDirectoryDocument } from '../discovery/b2b-directory-parser';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
@@ -88,8 +92,13 @@ export interface HttpFirstHtmlResponse {
   finalUrl?: string;
   etag?: string | null;
   lastModified?: string | null;
-  /** Observe-only WAF response header hint (DataDome / Cloudflare / AWS WAF); never alters blocking decision. */
+  /** Observe-only WAF response header hint (DataDome / Cloudflare / AWS WAF / Vercel); never alters normal 200 business pages. */
   observedWafHeader?: StaticPageBlockSignal;
+  /** 统一反爬响应分类（§2.0），供调用方区分真限流与挑战/静态 403/验证码。 */
+  antiBotKind?: AntiBotKind;
+  antiBotReason?: string;
+  retryAfterMs?: number;
+  headers?: Readonly<Record<string, string | undefined>>;
 }
 
 /** 条件请求的有效期校验器：来自缓存行的 ETag / Last-Modified。 */
@@ -260,21 +269,6 @@ async function enforceRedirectRobots(
   }
 }
 
-/**
- * Observe-only WAF response header hint (DataDome / Cloudflare / AWS WAF).
- * M1: strictly telemetry-only; real blocking still relies on HTTP 401/403/429 and explicit challenge pages.
- */
-function detectObservedWafHeader(headers: Readonly<Record<string, string | undefined>>): StaticPageBlockSignal | undefined {
-  const amznWaf = headers['x-amzn-waf-action']?.trim().toLowerCase();
-  if (amznWaf === 'captcha') return 'captcha';
-  if (amznWaf === 'challenge' || amznWaf === 'block') return 'waf';
-  const cfMitigated = headers['cf-mitigated']?.trim().toLowerCase();
-  if (cfMitigated === 'challenge') return 'waf';
-  const datadome = headers['x-datadome']?.trim().toLowerCase();
-  if (datadome) return 'waf';
-  return undefined;
-}
-
 function defaultFetchHtml(
   hooks?: HttpFirstOptions["hooks"],
   exactUrl = false,
@@ -282,8 +276,9 @@ function defaultFetchHtml(
   allowSameSiteHttpRedirect = false,
 ): HttpFirstHtmlFetcher {
   return async (url, validators) => {
+    const isDirectorySite = Boolean(b2bDirectorySiteForUrl(url));
     const headers: Record<string, string> = {
-      "User-Agent": HTTP_FIRST_UA,
+      "User-Agent": isDirectorySite ? HTTP_FIRST_UA : "GlobalBot/1.0",
       Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
     };
     if (validators?.ifNoneMatch)
@@ -355,7 +350,20 @@ function defaultFetchHtml(
       };
     }
 
-    const observedWafHeader = detectObservedWafHeader(res.headers);
+    const decodedBody =
+      res.body.length > 0
+        ? decodeHtml(res.body, res.headers["content-type"] ?? null)
+        : "";
+    const antiBot = classifyAntiBotResponse({
+      status: res.status,
+      headers: res.headers,
+      body: decodedBody,
+      url: res.finalUrl,
+    });
+    const observedWafHeader =
+      antiBot.challengeHeaderDetected && antiBot.blockSignal
+        ? antiBot.blockSignal
+        : undefined;
     return {
       contentType: res.headers["content-type"] ?? null,
       body: res.body,
@@ -363,6 +371,10 @@ function defaultFetchHtml(
       status: res.status,
       etag,
       lastModified,
+      headers: res.headers,
+      antiBotKind: antiBot.kind,
+      antiBotReason: antiBot.reason,
+      ...(antiBot.retryAfterMs !== undefined ? { retryAfterMs: antiBot.retryAfterMs } : {}),
       ...(observedWafHeader ? { observedWafHeader } : {}),
     };
   };
@@ -713,12 +725,75 @@ export async function fetchPageHttpFirst(
   }
   if (fetched?.status && fetched.status !== 304 && (fetched.status < 200 || fetched.status >= 300)) {
     const status = fetched.status;
-    if ([401, 403, 407, 429].includes(status)) options.onHttpOutcome?.({ kind: 'denied', reason: 'http_denied', status });
-    else if (status === 404 || status === 410) options.onHttpOutcome?.({ kind: 'empty', reason: 'not_found', status });
-    else options.onHttpOutcome?.({ kind: 'error', reason: status >= 500 ? 'upstream_5xx' : 'http_status', status });
+    const fallbackBody =
+      fetched.antiBotKind === undefined && fetched.body.length > 0
+        ? decodeHtml(fetched.body, fetched.contentType)
+        : undefined;
+    const fallbackAntiBot =
+      fetched.antiBotKind === undefined
+        ? classifyAntiBotResponse({
+            status,
+            headers: fetched.headers,
+            body: fallbackBody,
+            url: fetched.finalUrl ?? url,
+            nowMs: (options.nowMs ?? Date.now)(),
+          })
+        : undefined;
+    const antiBotKind = fetched.antiBotKind ?? fallbackAntiBot?.kind;
+    const retryAfterMs = fetched.retryAfterMs ?? fallbackAntiBot?.retryAfterMs;
+    const blockSignal = fetched.observedWafHeader ?? fallbackAntiBot?.blockSignal;
+    if (antiBotKind === 'TRUE_RATE_LIMIT') {
+      options.onHttpOutcome?.({
+        kind: 'error',
+        reason: 'rate_limit',
+        status,
+        antiBotKind,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      });
+    } else if (antiBotKind === 'JS_CHALLENGE') {
+      options.onHttpOutcome?.({
+        kind: 'denied',
+        reason: 'waf',
+        status,
+        blockSignal: blockSignal ?? 'waf',
+        antiBotKind,
+      });
+    } else if (
+      antiBotKind === 'CAPTCHA_OR_LOGIN_WALL' ||
+      antiBotKind === 'STATIC_403' ||
+      [401, 403, 407, 429, 451].includes(status)
+    ) {
+      options.onHttpOutcome?.({
+        kind: 'denied',
+        reason: 'http_denied',
+        status,
+        ...(blockSignal ? { blockSignal } : {}),
+        ...(antiBotKind ? { antiBotKind } : {}),
+      });
+    } else if (status === 404 || status === 410) {
+      options.onHttpOutcome?.({ kind: 'empty', reason: 'not_found', status });
+    } else {
+      options.onHttpOutcome?.({ kind: 'error', reason: status >= 500 ? 'upstream_5xx' : 'http_status', status });
+    }
     return null;
   }
   if (!fetched || (options.exactUrl && fetched.status !== 200)) return null;
+  if (
+    fetched.status !== 304 &&
+    (fetched.antiBotKind === 'JS_CHALLENGE' || fetched.antiBotKind === 'CAPTCHA_OR_LOGIN_WALL')
+  ) {
+    const status = fetched.status ?? 200;
+    options.onHttpOutcome?.({
+      kind: 'denied',
+      reason: 'waf',
+      status,
+      blockSignal:
+        fetched.observedWafHeader ??
+        (fetched.antiBotKind === 'CAPTCHA_OR_LOGIN_WALL' ? 'captcha' : 'waf'),
+      antiBotKind: fetched.antiBotKind,
+    });
+    return null;
+  }
   if (fetched.status === 304) {
     if (!cached || canonicalPageUrl(fetched.finalUrl ?? url) !== canonicalPageUrl(url)) return null;
     logPageCacheState(url, "conditional-304");
@@ -761,10 +836,10 @@ export async function fetchPageHttpFirst(
 
 /** Navigation links observed by inspectDocument are hints; following one requires another admission. */
 type PageHttpOutcome =
-  | { kind: 'error'; reason: 'timeout' | 'network' | 'upstream_5xx' | 'http_status'; status?: number }
+  | { kind: 'error'; reason: 'timeout' | 'network' | 'upstream_5xx' | 'http_status' | 'rate_limit'; status?: number; antiBotKind?: AntiBotKind; retryAfterMs?: number }
   | { kind: 'empty'; reason: 'not_found' | 'unsupported_type' | 'no_evidence'; status?: number; renderReason?: typeof RENDER_REASON }
   | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'error_page' | 'egress_blocked' | 'redirect_scope';
-      status?: number; blockSignal?: StaticPageBlockSignal; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
+      status?: number; blockSignal?: StaticPageBlockSignal; antiBotKind?: AntiBotKind; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
 
 export type AdmittedPageResult =
   | { kind: 'page'; canonicalUrl: string; page: HttpFirstPage; status?: number; blockSignal?: StaticPageBlockSignal }
@@ -834,8 +909,9 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
       const hooks = { ...options.hooks, signal: options.hooks?.signal ? AbortSignal.any([options.hooks.signal, deadline]) : deadline };
       const target = await sitemapEvidenceUrl(new URL(canonicalUrl).origin, options.sitemapRoots, async sitemap => {
         if (!await admitNext(sitemap)) throw new RobotsRedirectBlockedError(sitemap);
+        const isDirectorySitemap = Boolean(b2bDirectorySiteForUrl(sitemap));
         const response = await requestPublicHttp(sitemap, { maxBytes: 256_000, maxRedirects: 0, timeoutMs: 3_000,
-          headers: { 'User-Agent': HTTP_FIRST_UA, Accept: 'application/xml,text/xml' } }, hooks);
+          headers: { 'User-Agent': isDirectorySitemap ? HTTP_FIRST_UA : 'GlobalBot/1.0', Accept: 'application/xml,text/xml' } }, hooks);
         if ([401, 403, 407, 429].includes(response.status)) outcome = { kind: 'denied', reason: 'http_denied', status: response.status };
         if (response.status >= 500) outcome = { kind: 'error', reason: 'upstream_5xx', status: response.status };
         return response.ok ? response.text : null;

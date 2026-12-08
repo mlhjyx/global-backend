@@ -723,6 +723,7 @@ export function createStreamingDiscoveryActivities(deps: {
         runId: string;
         icpId: string;
         companyIds: readonly string[];
+        attemptNonce?: string;
       },
     ): Promise<StreamingL1MicroBatchResult> {
       const heartbeat = startActivityHeartbeat({ stage: 'l1_micro_batch', count: args.companyIds.length }, 15_000);
@@ -749,6 +750,7 @@ export function createStreamingDiscoveryActivities(deps: {
             runId: context.runId,
             icpId: args.icpId,
             companyIds: args.companyIds,
+            ...(args.attemptNonce ? { attemptNonce: args.attemptNonce } : {}),
           },
         );
       } finally {

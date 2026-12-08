@@ -6,6 +6,17 @@ import {
   type DirectoryRobotsCooldown,
   type DirectoryRobotsFailure,
 } from '../adapters/directory-robots-policy';
+import {
+  CRAWL_RATELIMIT_ATTEMPT_RETENTION_EXTRA_MS,
+  CRAWL_RATELIMIT_KEY_PREFIX,
+  computeCrawlRateLimitBackoff,
+  normalizeCrawlRateLimitDomain,
+  type CrawlRateLimitDecision,
+  type CrawlRateLimitFence,
+  type CrawlRateLimitFenceConfig,
+  type CrawlRateLimitFenceState,
+  type CrawlRateLimitRecordInput,
+} from './crawl-rate-limit-fence';
 import type { RateLimitPriority, RateLimitSpec, RateLimitStore } from './rate-limiter';
 
 export interface RedisScriptClient {
@@ -130,7 +141,21 @@ export function validateRedisConnectionUrl(value: string): string {
 }
 
 export class UnavailableRateLimitStore implements RateLimitStore {
-  constructor(private readonly reason = 'authoritative rate-limit store unavailable') {}
+  readonly crawlRateLimitFence: CrawlRateLimitFence;
+
+  constructor(private readonly reason = 'authoritative rate-limit store unavailable') {
+    this.crawlRateLimitFence = {
+      check: async () => {
+        throw new RateLimitStoreUnavailableError(this.reason);
+      },
+      recordRateLimit: async () => {
+        throw new RateLimitStoreUnavailableError(this.reason);
+      },
+      clearOnSuccess: async () => {
+        throw new RateLimitStoreUnavailableError(this.reason);
+      },
+    };
+  }
 
   configure(): void {}
 
@@ -287,6 +312,44 @@ if operation == 'clear' then redis.call('DEL', KEYS[1]) end
 return {now, 0, existing[2], '', '', 0}
 `;
 
+// 第一档 ① 真限流退避栅栏：原子 Lua 只增不减写入 { nextRetryAtMs, attempt, httpStatus }，
+// 退避期满后保留 attempt 计数 1 小时以便 1m -> 5m -> 30m -> 第 4 次终止准确递增。
+const CRAWL_RATE_LIMIT_FENCE_SCRIPT = `
+local clock = redis.call('TIME')
+local redis_now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local override_now = tonumber(ARGV[2]) or 0
+local now_ms = override_now > 0 and override_now or redis_now
+local op = ARGV[1]
+local raw = redis.call('GET', KEYS[1])
+local existing = raw and cjson.decode(raw) or {0, 0, 0}
+local cur_next = tonumber(existing[1]) or 0
+local cur_attempt = tonumber(existing[2]) or 0
+local cur_status = tonumber(existing[3]) or 0
+if op == 'check' then
+  if cur_next > now_ms then
+    return {now_ms, 1, cur_next, cur_attempt, cur_status}
+  end
+  return {now_ms, 0, 0, cur_attempt, cur_status}
+end
+if op == 'clear' then
+  redis.call('DEL', KEYS[1])
+  return {now_ms, 0, 0, 0, 0}
+end
+if op == 'record' then
+  local candidate_next = tonumber(ARGV[3]) or 0
+  local candidate_attempt = tonumber(ARGV[4]) or 1
+  local http_status = tonumber(ARGV[5]) or 429
+  local extra_ttl_ms = tonumber(ARGV[6]) or 3600000
+  local next_at = math.max(cur_next, candidate_next)
+  local next_attempt = cur_next > now_ms and math.max(cur_attempt, 1) or math.max(cur_attempt, candidate_attempt)
+  local next_status = http_status > 0 and http_status or cur_status
+  local pset_ttl = math.max(1000, math.max(next_at - now_ms, 0) + extra_ttl_ms)
+  redis.call('PSETEX', KEYS[1], pset_ttl, cjson.encode({next_at, next_attempt, next_status}))
+  return {now_ms, 1, next_at, next_attempt, next_status}
+end
+return {now_ms, 0, 0, cur_attempt, cur_status}
+`;
+
 function invalidProtocolResponse(message = REDIS_PROTOCOL_INVALID_MESSAGE): RateLimitStoreUnavailableError {
   return new RateLimitStoreUnavailableError(message);
 }
@@ -335,7 +398,10 @@ export class RedisRateLimitStore implements RateLimitStore {
   private readonly maxDomainDelayWaitMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly now: () => number;
+  private readonly hasCustomClock: boolean;
   private readonly random: () => number;
+  private readonly crawlRateLimitKeyPrefix: string;
+  private readonly crawlRateLimitConfig?: CrawlRateLimitFenceConfig;
 
   constructor(
     private readonly client: RedisScriptClient,
@@ -349,6 +415,8 @@ export class RedisRateLimitStore implements RateLimitStore {
       sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
       now?: () => number;
       random?: () => number;
+      crawlRateLimitKeyPrefix?: string;
+      crawlRateLimitConfig?: CrawlRateLimitFenceConfig;
     },
   ) {
     this.namespace = options?.namespace ?? 'global:tool-limit';
@@ -367,8 +435,11 @@ export class RedisRateLimitStore implements RateLimitStore {
     this.maxDomainDelayWaitMs =
       options?.maxDomainDelayWaitMs ?? DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS;
     this.sleep = options?.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
+    this.hasCustomClock = typeof options?.now === 'function';
     this.now = options?.now ?? Date.now;
     this.random = options?.random ?? Math.random;
+    this.crawlRateLimitKeyPrefix = options?.crawlRateLimitKeyPrefix ?? CRAWL_RATELIMIT_KEY_PREFIX;
+    this.crawlRateLimitConfig = options?.crawlRateLimitConfig;
   }
 
   configure(toolId: string, rps: number, concurrency: number): void {
@@ -601,6 +672,179 @@ export class RedisRateLimitStore implements RateLimitStore {
       return active;
     },
     clearExpired: async origin => (await this.directoryRobotsCooldownState(origin, 'clear')).active,
+  };
+
+  private async evalCrawlRateLimitFence(
+    domain: string,
+    op: 'check' | 'record' | 'clear',
+    nowMs?: number,
+    candidateNextMs = 0,
+    candidateAttempt = 0,
+    httpStatus = 0,
+    retentionExtraMs = CRAWL_RATELIMIT_ATTEMPT_RETENTION_EXTRA_MS,
+  ): Promise<{
+    serverNowMs: number;
+    active: boolean;
+    nextRetryAtMs: number;
+    attempt: number;
+    httpStatus: number;
+  }> {
+    const overrideNow =
+      typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0
+        ? Math.trunc(nowMs)
+        : this.hasCustomClock
+          ? Math.trunc(this.now())
+          : 0;
+    try {
+      const raw = await this.client.eval(
+        CRAWL_RATE_LIMIT_FENCE_SCRIPT,
+        1,
+        `${this.crawlRateLimitKeyPrefix}${domain}`,
+        op,
+        overrideNow,
+        candidateNextMs,
+        candidateAttempt,
+        httpStatus,
+        retentionExtraMs,
+      );
+      if (!Array.isArray(raw) || raw.length !== 5) throw invalidProtocolResponse();
+      const [serverNowMs, activeFlag, nextRetryAtMs, attempt, status] = raw;
+      if (
+        typeof serverNowMs !== 'number' ||
+        !Number.isSafeInteger(serverNowMs) ||
+        serverNowMs <= 0 ||
+        (activeFlag !== 0 && activeFlag !== 1) ||
+        typeof nextRetryAtMs !== 'number' ||
+        !Number.isSafeInteger(nextRetryAtMs) ||
+        nextRetryAtMs < 0 ||
+        typeof attempt !== 'number' ||
+        !Number.isInteger(attempt) ||
+        attempt < 0 ||
+        typeof status !== 'number' ||
+        !Number.isInteger(status) ||
+        status < 0
+      ) {
+        throw invalidProtocolResponse();
+      }
+      return {
+        serverNowMs,
+        active: activeFlag === 1,
+        nextRetryAtMs,
+        attempt,
+        httpStatus: status,
+      };
+    } catch {
+      throw new RateLimitStoreUnavailableError('Redis crawl rate-limit fence unavailable');
+    }
+  }
+
+  readonly crawlRateLimitFence: CrawlRateLimitFence = {
+    check: async (domainOrUrl: string, nowMs?: number): Promise<CrawlRateLimitFenceState> => {
+      const domain = normalizeCrawlRateLimitDomain(domainOrUrl);
+      if (!domain) {
+        return { active: false, domain: '', nextRetryAtMs: 0, attempt: 0, httpStatus: 0 };
+      }
+      const state = await this.evalCrawlRateLimitFence(domain, 'check', nowMs);
+      return {
+        active: state.active,
+        domain,
+        nextRetryAtMs: state.nextRetryAtMs,
+        attempt: state.attempt,
+        httpStatus: state.httpStatus,
+      };
+    },
+    recordRateLimit: async (
+      domainOrUrl: string,
+      input: CrawlRateLimitRecordInput,
+    ): Promise<CrawlRateLimitDecision> => {
+      const domain = normalizeCrawlRateLimitDomain(domainOrUrl);
+      if (!domain) {
+        throw new TypeError('invalid crawl rate-limit domain');
+      }
+      const retentionExtraMs =
+        this.crawlRateLimitConfig?.attemptRetentionExtraMs ??
+        CRAWL_RATELIMIT_ATTEMPT_RETENTION_EXTRA_MS;
+      const existing = await this.evalCrawlRateLimitFence(domain, 'check', input.nowMs);
+      const effectiveNowMs = existing.serverNowMs;
+      const random = this.crawlRateLimitConfig?.random ?? this.random;
+
+      if (existing.active) {
+        const candidate = computeCrawlRateLimitBackoff({
+          domain,
+          previousAttempt: Math.max(0, existing.attempt - 1),
+          httpStatus: input.httpStatus,
+          retryAfterMs: input.retryAfterMs,
+          crawlDelayMs: input.crawlDelayMs,
+          nowMs: effectiveNowMs,
+          random,
+          ladderMs: this.crawlRateLimitConfig?.ladderMs,
+          minWaitMs: this.crawlRateLimitConfig?.minWaitMs,
+        });
+        if (candidate.kind === 'long_cooldown') {
+          await this.evalCrawlRateLimitFence(domain, 'clear', input.nowMs);
+          return candidate;
+        }
+        const mergedNext =
+          candidate.kind === 'defer'
+            ? Math.max(existing.nextRetryAtMs, candidate.nextRetryAtMs)
+            : existing.nextRetryAtMs;
+        const written = await this.evalCrawlRateLimitFence(
+          domain,
+          'record',
+          input.nowMs,
+          mergedNext,
+          existing.attempt,
+          input.httpStatus,
+          retentionExtraMs,
+        );
+        return {
+          kind: 'defer',
+          domain,
+          attempt: written.attempt,
+          waitMs: Math.max(0, written.nextRetryAtMs - written.serverNowMs),
+          nextRetryAtMs: written.nextRetryAtMs,
+          httpStatus: input.httpStatus,
+          ...(input.retryAfterMs !== undefined ? { retryAfterMs: input.retryAfterMs } : {}),
+          source: 'existing_fence',
+        };
+      }
+
+      const decision = computeCrawlRateLimitBackoff({
+        domain,
+        previousAttempt: existing.attempt,
+        httpStatus: input.httpStatus,
+        retryAfterMs: input.retryAfterMs,
+        crawlDelayMs: input.crawlDelayMs,
+        nowMs: effectiveNowMs,
+        random,
+        ladderMs: this.crawlRateLimitConfig?.ladderMs,
+        minWaitMs: this.crawlRateLimitConfig?.minWaitMs,
+      });
+      if (decision.kind === 'defer') {
+        const written = await this.evalCrawlRateLimitFence(
+          domain,
+          'record',
+          input.nowMs,
+          decision.nextRetryAtMs,
+          decision.attempt,
+          input.httpStatus,
+          retentionExtraMs,
+        );
+        return {
+          ...decision,
+          attempt: written.attempt,
+          nextRetryAtMs: written.nextRetryAtMs,
+          waitMs: Math.max(0, written.nextRetryAtMs - written.serverNowMs),
+        };
+      }
+      await this.evalCrawlRateLimitFence(domain, 'clear', input.nowMs);
+      return decision;
+    },
+    clearOnSuccess: async (domainOrUrl: string, nowMs?: number): Promise<void> => {
+      const domain = normalizeCrawlRateLimitDomain(domainOrUrl);
+      if (!domain) return;
+      await this.evalCrawlRateLimitFence(domain, 'clear', nowMs);
+    },
   };
 
   async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {

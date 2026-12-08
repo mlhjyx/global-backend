@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { classifyAntiBotResponse } from '../../adapters/anti-bot-classifier';
 import {
   getEgressBlockedDnsErrorKind,
   type DnsErrorKind,
@@ -31,7 +32,17 @@ import {
 import { assessStaticPage } from '../../adapters/static-page-evidence';
 import { resolvePublicHttpUrl, type PublicUrlResolver } from '../../adapters/url-guard';
 import { ExecutionControlError } from '../../execution-budget/execution-control-error';
-import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
+import {
+  computeCrawlRateLimitBackoff,
+  CrawlRateLimitDeferredError,
+  isCrawlRateLimitDeferredError,
+  type CrawlRateLimitDecision,
+  type CrawlRateLimitFence,
+} from '../../execution-limits/crawl-rate-limit-fence';
+import {
+  RateLimitAcquireTimeoutError,
+  RateLimitStoreUnavailableError,
+} from '../../execution-limits/redis-rate-limit-store';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import { HTTP_GET_UA } from '../../tools/source-tool-execution';
 import {
@@ -49,6 +60,7 @@ import {
 import {
   computeWebOriginExpiresAt,
   derivePersistedEntryUrl,
+  extractActiveSubpageBlockHistory,
   isValidCanonicalOrigin,
   isWebOriginEntryFresh,
   isWebOriginEntryShareable,
@@ -57,6 +69,7 @@ import {
   sanitizeSeedUrlForStorage,
   sanitizeWebOriginEntry,
   sanitizeWebOriginsNamespace,
+  stripWorkspaceLocalWebOriginFields,
 } from './web-origin-contract';
 import {
   loadCompanyWebOriginsFromDb,
@@ -151,6 +164,8 @@ export interface WebOriginResolverDependencies extends WebOriginBrokerEgressDepe
   readonly requestHttp?: typeof requestPublicHttp;
   readonly resolveUrl?: PublicUrlResolver;
   readonly evaluateRobots?: typeof evaluateRobotsAccess;
+  readonly crawlRateLimitFence?: CrawlRateLimitFence;
+  readonly bypassRobotsCache?: boolean;
   readonly scope?: PublicHttpScope;
   readonly signal?: AbortSignal;
   readonly authorizeExternalAction?: () => Promise<boolean>;
@@ -198,6 +213,7 @@ export function createWebOriginDependenciesFromToolContext(
     beforePhysicalWire: ctx.beforePhysicalWire,
     dispatchPhysicalWire,
     admitUrl,
+    ...(ctx.crawlRateLimitFence ? { crawlRateLimitFence: ctx.crawlRateLimitFence } : {}),
     ...(ctx.publicHttpScope ? { scope: ctx.publicHttpScope } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.authorizeExternalAction
@@ -219,6 +235,8 @@ export interface ResolveWebOriginFromSeedInput {
   /** 为 true 时在 LIVE 场景直接把同一次首页 GET 的正文一并返回，实现零额外探测请求。 */
   readonly prefetchHomepageHtml?: boolean;
   readonly previousEntry?: WebOriginEntry;
+  /** 强制刷新或隔时复测时跳过进程内 1h robots 缓存重新拉取 `/robots.txt`。 */
+  readonly bypassRobotsCache?: boolean;
   /** 必填：必须传入 ToolBroker 体系的出网治理依赖（M8）。 */
   readonly dependencies: WebOriginResolverDependencies;
 }
@@ -367,6 +385,8 @@ function isCallerPolicyOrBudgetError(error: unknown): boolean {
     error instanceof BudgetOperationReplayError ||
     error instanceof WebOriginCallerPolicyError ||
     error instanceof RateLimitAcquireTimeoutError ||
+    error instanceof RateLimitStoreUnavailableError ||
+    isCrawlRateLimitDeferredError(error) ||
     error instanceof WebsiteDeadline ||
     error instanceof ExecutionControlError ||
     isExternalHttpPhysicalWireDeniedError(error)
@@ -520,9 +540,15 @@ function mapRobotsDenialToResolution(
     throw new WebOriginCallerPolicyError('crawl_delay_budget_exceeded');
   }
   if (robots.reason === 'http_denied') {
+    const detail =
+      robots.antiBotKind === 'JS_CHALLENGE'
+        ? 'robots_js_challenge'
+        : robots.antiBotKind === 'CAPTCHA_OR_LOGIN_WALL'
+          ? 'robots_captcha'
+          : `http_${robots.httpStatus ?? 403}`;
     return {
       status: 'HTTP_BLOCKED',
-      detail: `http_${robots.httpStatus ?? 403}`,
+      detail,
       robotsSummary: buildRobotsSummary(robots, robots.finalOrigin ?? targetOrigin, false),
     };
   }
@@ -662,18 +688,35 @@ function finalizeEntry(params: {
   readonly crossSiteTargetDomain?: string;
   readonly robotsSummary?: WebOriginRobotsSummary;
   readonly previousEntry?: WebOriginEntry;
+  readonly overrideTtlMs?: number;
   readonly nowMs: number;
+  readonly preserveSubpageHistory?: boolean;
 }): WebOriginEntry {
   const normalizedDetail = params.statusDetail
     ? normalizeDetailCode(params.statusDetail)
     : undefined;
-  const consecutiveFailures = computeNextConsecutiveFailures(params.status, params.previousEntry);
+  const isSubpageBlock =
+    params.status === 'HTTP_BLOCKED' && Boolean(normalizedDetail?.startsWith('subpage_'));
+  const priorSubpageHistory = extractActiveSubpageBlockHistory(params.previousEntry, params.nowMs);
   const resolvedAt = new Date(params.nowMs).toISOString();
+  const nextSubpageHistory = isSubpageBlock
+    ? {
+        subpageBlockFailures: Math.min(10_000, (priorSubpageHistory?.subpageBlockFailures ?? 0) + 1),
+        lastSubpageBlockedAt: resolvedAt,
+      }
+    : params.preserveSubpageHistory
+      ? priorSubpageHistory
+      : undefined;
+  const baseConsecutiveFailures = computeNextConsecutiveFailures(params.status, params.previousEntry);
+  const consecutiveFailures = isSubpageBlock
+    ? Math.max(baseConsecutiveFailures, nextSubpageHistory!.subpageBlockFailures)
+    : baseConsecutiveFailures;
   const expiresAt = computeWebOriginExpiresAt(
     params.status,
     consecutiveFailures,
     params.nowMs,
     normalizedDetail,
+    params.overrideTtlMs !== undefined ? { overrideTtlMs: params.overrideTtlMs } : undefined,
   );
   const candidate: WebOriginEntry = {
     kind: params.kind,
@@ -691,6 +734,7 @@ function finalizeEntry(params: {
     resolvedAt,
     expiresAt,
     consecutiveFailures,
+    ...(nextSubpageHistory ? nextSubpageHistory : {}),
     resolverVersion: CURRENT_ORIGIN_RESOLVER_VERSION,
   };
   return sanitizeWebOriginEntry(candidate) ?? candidate;
@@ -699,29 +743,54 @@ function finalizeEntry(params: {
 /**
  * 将客观探测结果按指定历史（本空间历史或共享缓存自身历史）重新计算 `consecutiveFailures` 与 `expiresAt`（M7），
  * 防止任一空间的失败历史改写共享缓存或其他空间的退避 TTL。
+ * 同时在 `LIVE` 迁移时保留本空间 7 天内的子页拦截计数（M4），避免首页正常导致子页拦截永远停在 cf=1。
  */
 export function applyWebOriginFailureHistory(
   entry: WebOriginEntry,
   previousEntry: WebOriginEntry | undefined,
   nowMs: number,
+  options?: { readonly preserveSubpageHistory?: boolean },
 ): WebOriginEntry {
-  if (entry.status === 'LIVE') return entry;
+  const shouldPreserveSubpage = options?.preserveSubpageHistory !== false;
+  const carriedSubpageHistory = shouldPreserveSubpage
+    ? extractActiveSubpageBlockHistory(entry, nowMs) ??
+      extractActiveSubpageBlockHistory(previousEntry, nowMs)
+    : undefined;
+  if (entry.status === 'LIVE') {
+    if (!carriedSubpageHistory || entry.subpageBlockFailures !== undefined) {
+      return shouldPreserveSubpage ? entry : stripWorkspaceLocalWebOriginFields(entry);
+    }
+    const withHistory: WebOriginEntry = {
+      ...entry,
+      ...carriedSubpageHistory,
+    };
+    return sanitizeWebOriginEntry(withHistory) ?? withHistory;
+  }
   const consecutiveFailures = computeNextConsecutiveFailures(entry.status, previousEntry);
+  if (
+    entry.consecutiveFailures === consecutiveFailures &&
+    (!carriedSubpageHistory || entry.subpageBlockFailures !== undefined)
+  ) {
+    return shouldPreserveSubpage ? entry : stripWorkspaceLocalWebOriginFields(entry);
+  }
+  const existingDurationMs =
+    entry.statusDetail === 'rate_limit_long_cooldown'
+      ? Math.max(100, Date.parse(entry.expiresAt) - Date.parse(entry.resolvedAt))
+      : undefined;
   const expiresAt = computeWebOriginExpiresAt(
     entry.status,
     consecutiveFailures,
     nowMs,
     entry.statusDetail,
+    existingDurationMs !== undefined ? { overrideTtlMs: existingDurationMs } : undefined,
   );
-  if (entry.consecutiveFailures === consecutiveFailures && entry.expiresAt === expiresAt) {
-    return entry;
-  }
-  const updated: WebOriginEntry = {
-    ...entry,
+  const baseUpdated: WebOriginEntry = {
+    ...(shouldPreserveSubpage ? entry : stripWorkspaceLocalWebOriginFields(entry)),
     consecutiveFailures,
     expiresAt,
+    ...(carriedSubpageHistory && shouldPreserveSubpage ? carriedSubpageHistory : {}),
   };
-  return sanitizeWebOriginEntry(updated) ?? updated;
+  return sanitizeWebOriginEntry(baseUpdated) ?? baseUpdated;
 }
 
 const applyFailureHistory = applyWebOriginFailureHistory;
@@ -744,7 +813,7 @@ export async function resolveWebOriginFromSeed(
   const requestHttp = deps.requestHttp ?? requestPublicHttp;
   const resolveUrl = deps.resolveUrl ?? resolvePublicHttpUrl;
   const evaluateRobots = deps.evaluateRobots ?? evaluateRobotsAccess;
-  const nowMs = (deps.now ?? Date.now)();
+  const readNow = deps.now ?? Date.now;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_RESOLVE_TIMEOUT_MS;
   const kind: WebOriginSiteKind = input.kind ?? 'primary';
 
@@ -768,6 +837,7 @@ export async function resolveWebOriginFromSeed(
     extra: {
       readonly crossSiteTargetDomain?: string;
       readonly robotsSummary?: WebOriginRobotsSummary;
+      readonly overrideTtlMs?: number;
     } = {},
   ): ResolveWebOriginFromSeedResult => ({
     entry: finalizeEntry({
@@ -782,7 +852,8 @@ export async function resolveWebOriginFromSeed(
       crossSiteTargetDomain: extra.crossSiteTargetDomain,
       robotsSummary: extra.robotsSummary,
       previousEntry: input.previousEntry,
-      nowMs,
+      overrideTtlMs: extra.overrideTtlMs,
+      nowMs: readNow(),
     }),
   });
 
@@ -791,6 +862,66 @@ export async function resolveWebOriginFromSeed(
   }
 
   const siteDomain = resolvedSeed.siteDomain;
+  const bypassRobotsCache = Boolean(input.bypassRobotsCache ?? deps.bypassRobotsCache);
+  // 第一档 ①：物理发包前先查真限流退避栅栏（Redis 不可读时 fail-closed 原样抛出，0 出网）。
+  if (deps.crawlRateLimitFence) {
+    const fence = await deps.crawlRateLimitFence.check(siteDomain, readNow());
+    if (fence.active) {
+      throw new CrawlRateLimitDeferredError({
+        domain: fence.domain || siteDomain,
+        nextRetryAtMs: fence.nextRetryAtMs,
+        attempt: fence.attempt,
+        httpStatus: fence.httpStatus,
+      });
+    }
+  }
+
+  const handleTrueRateLimit = async (
+    httpStatus: number,
+    retryAfterMs: number | undefined,
+    crawlDelayMs: number | undefined,
+    chain: readonly WebOriginRedirectHop[],
+    robotsSummary?: WebOriginRobotsSummary,
+    precomputedDecision?: CrawlRateLimitDecision,
+  ): Promise<ResolveWebOriginFromSeedResult> => {
+    const recordNowMs = readNow();
+    const decision =
+      precomputedDecision ??
+      (deps.crawlRateLimitFence
+        ? await deps.crawlRateLimitFence.recordRateLimit(siteDomain, {
+            httpStatus,
+            retryAfterMs,
+            crawlDelayMs,
+            nowMs: recordNowMs,
+          })
+        : computeCrawlRateLimitBackoff({
+            domain: siteDomain,
+            previousAttempt: 0,
+            httpStatus,
+            retryAfterMs,
+            crawlDelayMs,
+            nowMs: recordNowMs,
+          }));
+    if (decision.kind === 'defer') {
+      throw new CrawlRateLimitDeferredError({
+        domain: decision.domain,
+        nextRetryAtMs: decision.nextRetryAtMs,
+        attempt: decision.attempt,
+        httpStatus: decision.httpStatus,
+        retryAfterMs: decision.retryAfterMs,
+      });
+    }
+    if (decision.kind === 'long_cooldown') {
+      return fail(decision.terminalStatus, decision.terminalDetail, chain, {
+        overrideTtlMs: decision.cooldownMs,
+        robotsSummary,
+      });
+    }
+    return fail(decision.terminalStatus, decision.terminalDetail, chain, {
+      ...(decision.terminalTtlMs !== undefined ? { overrideTtlMs: decision.terminalTtlMs } : {}),
+      robotsSummary,
+    });
+  };
   const lastOriginRequestAt = new Map<string, number>();
 
   const checkAuthorize = async (): Promise<void> => {
@@ -888,7 +1019,7 @@ export async function resolveWebOriginFromSeed(
     deps.signal?.throwIfAborted();
 
     // Phase B: Step 1 检查 /robots.txt（同站 <=5 跳、http->https 改写、双键写 robots 缓存）
-    const hadCachedRobots = cachedRobotsRule(candidateOrigin) !== undefined;
+    const hadCachedRobots = !bypassRobotsCache && cachedRobotsRule(candidateOrigin, readNow()) !== undefined;
     let robots: RobotsAccessDecision;
     try {
       robots = await evaluateRobots(candidateUrl, {
@@ -901,6 +1032,9 @@ export async function resolveWebOriginFromSeed(
         beforePhysicalWire: deps.beforePhysicalWire,
         dispatchPhysicalWire: deps.dispatchPhysicalWire,
         admitUrl: callAdmitUrl,
+        ...(deps.crawlRateLimitFence ? { crawlRateLimitFence: deps.crawlRateLimitFence } : {}),
+        ...(deps.now ? { now: deps.now } : {}),
+        ...(bypassRobotsCache ? { bypassCache: true } : {}),
       });
     } catch (error) {
       deps.signal?.throwIfAborted();
@@ -953,6 +1087,16 @@ export async function resolveWebOriginFromSeed(
     }
 
     if (!robots.allowed) {
+      if (robots.reason === 'rate_limited') {
+        return handleTrueRateLimit(
+          robots.httpStatus ?? 429,
+          robots.retryAfterMs,
+          robots.crawlDelayMs,
+          withPrefix([]),
+          buildRobotsSummary(robots, robots.finalOrigin ?? candidateOrigin, false),
+          robots.rateLimitDecision,
+        );
+      }
       const mapped = mapRobotsDenialToResolution(robots, candidateOrigin);
       if (mapped.wwwRetryable) {
         const fallback = await tryWwwFallback();
@@ -1079,7 +1223,7 @@ export async function resolveWebOriginFromSeed(
             await callAdmitUrl(target.href);
 
             const robotsStartedAt = Date.now();
-            const hopHadCache = cachedRobotsRule(target.origin) !== undefined;
+            const hopHadCache = !bypassRobotsCache && cachedRobotsRule(target.origin, readNow()) !== undefined;
             const hopRobots = await evaluateRobots(target.href, {
               scope: deps.scope,
               signal: deps.signal,
@@ -1090,6 +1234,9 @@ export async function resolveWebOriginFromSeed(
               beforePhysicalWire: deps.beforePhysicalWire,
               dispatchPhysicalWire: deps.dispatchPhysicalWire,
               admitUrl: callAdmitUrl,
+              ...(deps.crawlRateLimitFence ? { crawlRateLimitFence: deps.crawlRateLimitFence } : {}),
+              ...(deps.now ? { now: deps.now } : {}),
+              ...(bypassRobotsCache ? { bypassCache: true } : {}),
             });
             deps.signal?.throwIfAborted();
             if (!hopHadCache) {
@@ -1100,6 +1247,22 @@ export async function resolveWebOriginFromSeed(
               }
             }
             if (!hopRobots.allowed) {
+              if (hopRobots.reason === 'rate_limited') {
+                const rlRes = await handleTrueRateLimit(
+                  hopRobots.httpStatus ?? 429,
+                  hopRobots.retryAfterMs,
+                  hopRobots.crawlDelayMs,
+                  withPrefix(hops),
+                  buildRobotsSummary(hopRobots, hopRobots.finalOrigin ?? target.origin, false),
+                  hopRobots.rateLimitDecision,
+                );
+                throw new OriginResolutionStopError(
+                  rlRes.entry.status,
+                  rlRes.entry.statusDetail,
+                  rlRes.entry.crossSiteTargetDomain,
+                  rlRes.entry.robotsSummary,
+                );
+              }
               const mapped = mapRobotsDenialToResolution(hopRobots, target.origin);
               throw new OriginResolutionStopError(
                 mapped.status,
@@ -1170,15 +1333,50 @@ export async function resolveWebOriginFromSeed(
 
     pushSafeHop(response.finalUrl, response.status, currentHopUpgraded);
     const finalChain = withPrefix(hops);
+    const finalOriginForRobots = URL.parse(response.finalUrl)?.origin ?? null;
+    const finalRobotsSummary = buildRobotsSummary(latestRobots, finalOriginForRobots, true);
 
-    // 401/403/429 遇拦截即停，严禁重试 www. 或回退 http
-    if (response.status === 401 || response.status === 403 || response.status === 429) {
-      return fail('HTTP_BLOCKED', `http_${response.status}`, finalChain, {
-        robotsSummary: buildRobotsSummary(
-          latestRobots,
-          URL.parse(response.finalUrl)?.origin ?? null,
-          true,
-        ),
+    // 统一反爬与限流分类（规格 §2.0）：严格按 CAPTCHA/登录墙 -> JS挑战 -> 静态403 -> 真限流 分流
+    const classifyNowMs = readNow();
+    const antiBot = classifyAntiBotResponse({
+      status: response.status,
+      headers: response.headers,
+      body: response.text,
+      url: response.finalUrl,
+      nowMs: classifyNowMs,
+    });
+
+    if (antiBot.kind === 'TRUE_RATE_LIMIT') {
+      return handleTrueRateLimit(
+        response.status,
+        antiBot.retryAfterMs,
+        latestRobots.crawlDelayMs,
+        finalChain,
+        finalRobotsSummary,
+      );
+    }
+
+    if (antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL') {
+      const detail =
+        response.status === 401 || response.status === 407 || response.status === 451
+          ? `http_${response.status}`
+          : antiBot.blockSignal === 'login_wall'
+            ? 'waf_login_wall'
+            : 'waf_captcha';
+      return fail('HTTP_BLOCKED', detail, finalChain, {
+        robotsSummary: finalRobotsSummary,
+      });
+    }
+
+    if (antiBot.kind === 'JS_CHALLENGE') {
+      return fail('HTTP_BLOCKED', 'js_challenge', finalChain, {
+        robotsSummary: finalRobotsSummary,
+      });
+    }
+
+    if (antiBot.kind === 'STATIC_403') {
+      return fail('HTTP_BLOCKED', 'http_403', finalChain, {
+        robotsSummary: finalRobotsSummary,
       });
     }
 
@@ -1195,11 +1393,7 @@ export async function resolveWebOriginFromSeed(
     if (assessed.decision === 'denied') {
       if (assessed.blockSignal) {
         return fail('HTTP_BLOCKED', `waf_${assessed.blockSignal}`, finalChain, {
-          robotsSummary: buildRobotsSummary(
-            latestRobots,
-            URL.parse(response.finalUrl)?.origin ?? null,
-            true,
-          ),
+          robotsSummary: finalRobotsSummary,
         });
       }
       return fail('UNREACHABLE', 'error_page', finalChain);
@@ -1219,6 +1413,10 @@ export async function resolveWebOriginFromSeed(
       return fail('INVALID_REDIRECT', 'invalid_canonical_origin', finalChain);
     }
 
+    // LIVE 成功：清理该域真限流退避栅栏计数
+    const liveNowMs = readNow();
+    await deps.crawlRateLimitFence?.clearOnSuccess(siteDomain, liveNowMs).catch(() => undefined);
+
     const entryUrl = derivePersistedEntryUrl(response.finalUrl, canonicalOrigin);
     const entry = finalizeEntry({
       kind,
@@ -1230,7 +1428,7 @@ export async function resolveWebOriginFromSeed(
       status: 'LIVE',
       robotsSummary: buildRobotsSummary(latestRobots, canonicalOrigin, true),
       previousEntry: input.previousEntry,
-      nowMs,
+      nowMs: liveNowMs,
     });
 
     return {
@@ -1307,7 +1505,7 @@ export function blockSignalToPassiveReResolveTrigger(
   }
 }
 
-/** 根据已观测到的 401/403/429/WAF 拦截构造新的 `HTTP_BLOCKED` 记录（冷却 3 天，不发任何探测请求）。 */
+/** 根据已观测到的 401/403/429/WAF 拦截构造新的 `HTTP_BLOCKED` 记录（两阶段：首次 6–24h，二次起 72h；不发任何探测请求）。 */
 export function buildObservedHttpBlockedEntry(
   previous: WebOriginEntry | undefined,
   domain: string,
@@ -1320,7 +1518,7 @@ export function buildObservedHttpBlockedEntry(
   const rawDetail =
     trigger.detail ?? (trigger.httpStatus ? `http_${trigger.httpStatus}` : trigger.kind);
   // 子页上观测到的拦截标记为 `subpage_*`，在契约层（isWebOriginEntryShareable）即禁止进入任何跨空间共享缓存，
-  // 仅保留在本空间 `web_origins`（有效期 3 天）。
+  // 仅保留在本空间 `web_origins`（M4：两阶段冷却，首次 6–24h，首页恢复 LIVE 后子页再次被拦升 cf>=2 锁 72h）。
   const detail =
     trigger.scope === 'subpage' && !rawDetail.startsWith('subpage_')
       ? `subpage_${rawDetail}`
@@ -1337,6 +1535,7 @@ export function buildObservedHttpBlockedEntry(
     robotsSummary: previous?.robotsSummary,
     previousEntry: previous,
     nowMs,
+    preserveSubpageHistory: true,
   });
 }
 
@@ -1531,10 +1730,22 @@ export async function ensureCompanyWebOrigin(
     return { kind: 'suppressed', reason: 'suppression_action_gate' };
   }
 
-  // 仅当纯裸域标准探测、确认非导入买家且产出客观可共享终态时，按共享条目自身历史写入跨空间缓存（M2/M7）
-  if (canWriteSharedCache && seedInfo.siteDomain && isWebOriginEntryShareable(probeResult.entry)) {
-    const previousShared = await input.sharedCache!.get(seedInfo.siteDomain, nowMs);
-    const sharedEntry = applyFailureHistory(probeResult.entry, previousShared ?? undefined, nowMs);
+  // 仅当纯裸域标准探测、非单飞 follower、确认非导入买家且产出客观可共享终态时，按共享条目自身历史写入跨空间缓存（M2/M7）
+  if (
+    !coalesced &&
+    canWriteSharedCache &&
+    seedInfo.siteDomain &&
+    isWebOriginEntryShareable(probeResult.entry)
+  ) {
+    const previousShared =
+      (await input.sharedCache!.getHistoryEntry?.(seedInfo.siteDomain, nowMs)) ??
+      (await input.sharedCache!.get(seedInfo.siteDomain, nowMs));
+    const sharedEntry = applyFailureHistory(
+      probeResult.entry,
+      previousShared ?? undefined,
+      nowMs,
+      { preserveSubpageHistory: false },
+    );
     await input.sharedCache!.set(seedInfo.siteDomain, sharedEntry, nowMs);
   }
 
@@ -1634,11 +1845,14 @@ export async function reResolveCompanyWebOriginOnFailure(
       detectedImportedBuyer === false &&
       isWebOriginEntryShareable(blockedEntry)
     ) {
-      const previousShared = await input.sharedCache.get(seedInfo.siteDomain, nowMs);
+      const previousShared =
+        (await input.sharedCache.getHistoryEntry?.(seedInfo.siteDomain, nowMs)) ??
+        (await input.sharedCache.get(seedInfo.siteDomain, nowMs));
       const sharedBlockedEntry = applyFailureHistory(
         blockedEntry,
         previousShared ?? undefined,
         nowMs,
+        { preserveSubpageHistory: false },
       );
       await input.sharedCache.set(seedInfo.siteDomain, sharedBlockedEntry, nowMs);
     }

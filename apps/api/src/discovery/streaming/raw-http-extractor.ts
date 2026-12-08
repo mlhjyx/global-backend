@@ -18,6 +18,8 @@ import { sitemapEvidenceUrl } from '../../adapters/sitemap-navigation';
 import { cachedSitemaps } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
+import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rate-limit-store';
 import {
   isHardErrorPageText,
   isHardWafChallengeText,
@@ -180,6 +182,11 @@ interface ExtractCompanyWebsiteStreamingBaseInput {
   readonly isImportedBuyer?: boolean;
   /** 可选时钟（用于有效期判断与测试）。 */
   readonly webOriginNow?: () => number;
+  /** 是否在首次 HTTP_BLOCKED (cf=1) 时排入 6–24h 内部重试 Outbox（默认 true；批量重抓显式传 false）。 */
+  readonly scheduleBlockedRetry?: boolean;
+  readonly icpId?: string;
+  /** 真限流延迟重试时的轮次标识（区分 ToolBroker 幂等键）。 */
+  readonly attemptNonce?: string;
 }
 
 /**
@@ -229,7 +236,9 @@ interface PageFetchOutcome {
 function shouldRethrowBrokerError(error: unknown): boolean {
   if (
     error instanceof BudgetExceededError ||
-    error instanceof BudgetOperationReplayError
+    error instanceof BudgetOperationReplayError ||
+    error instanceof RateLimitStoreUnavailableError ||
+    isCrawlRateLimitDeferredError(error)
   ) {
     return true;
   }
@@ -251,6 +260,9 @@ function toolCtx(
 ): ToolContext {
   input.signal?.throwIfAborted();
   const initialHomepageUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
+  const effectiveRunId = input.attemptNonce
+    ? `${input.runId}:rl${input.attemptNonce}`
+    : input.runId;
   return {
     signal: input.signal,
     publicHttpScope: input.publicHttpScope,
@@ -258,9 +270,9 @@ function toolCtx(
     allowSalesRedirect: async (next) => isAdmissibleSameSiteRedirect(initialHomepageUrl, next),
     workspaceId: input.workspaceId,
     taskContractId: 'discovery.classify_trade_role',
-    correlationId: `${input.runId}:${input.companyId}:${correlationKey}`,
+    correlationId: `${effectiveRunId}:${input.companyId}:${correlationKey}`,
     purpose: ['discovery', 'enrichment'],
-    runId: input.runId,
+    runId: effectiveRunId,
     artifactSubject: { subjectType: 'company', subjectId: input.companyId },
     ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
   };
@@ -391,13 +403,29 @@ async function fetchSinglePageHtml(
 
   const raw = await invokeRawHttp(input, targetUrl, tag);
   const usedWwwRetry = didWebOriginUseWwwFallback(input.webOrigins?.primary);
-  if (raw.output?.blocked || [401, 403, 429].includes(raw.output?.status ?? 0) || raw.failureReason === 'TOOL_POLICY_DENIED') {
+  if (
+    raw.output?.blocked ||
+    [401, 403, 407, 429, 451].includes(raw.output?.status ?? 0) ||
+    raw.failureReason === 'TOOL_POLICY_DENIED'
+  ) {
     const blockSignal: SourceDomainBlockSignal =
-      raw.output?.status === 401 ? 'http_401'
-        : raw.output?.status === 403 ? 'http_403'
-          : raw.output?.status === 429 ? 'http_429'
-            : raw.output?.blocked === 'robots_disallowed' ? 'robots'
-              : 'policy_denied';
+      raw.output?.blocked === 'waf_captcha'
+        ? 'captcha'
+        : raw.output?.blocked === 'waf_login_wall'
+          ? 'login_wall'
+          : raw.output?.blocked === 'waf_js_challenge'
+            ? 'waf'
+            : raw.output?.status === 401 || raw.output?.status === 407
+              ? 'http_401'
+              : raw.output?.status === 403
+                ? 'http_403'
+                : raw.output?.status === 429
+                  ? 'http_429'
+                  : raw.output?.status === 451
+                    ? 'waf'
+                    : raw.output?.blocked === 'robots_disallowed'
+                      ? 'robots'
+                      : 'policy_denied';
     return {
       html: '',
       finalUrl: raw.finalUrl,
@@ -1130,6 +1158,10 @@ async function extractCompanyWebsiteStreamingDirect(
         isImportedBuyer: input.isImportedBuyer,
         prefetchHomepageHtml: true,
         now: input.webOriginNow,
+        ...(input.scheduleBlockedRetry !== undefined
+          ? { scheduleBlockedRetry: input.scheduleBlockedRetry }
+          : {}),
+        ...(input.icpId ? { icpId: input.icpId } : {}),
       };
       if (operation.kind === 'ensure') {
         return ensureCompanyWebOriginViaBroker(brokerParams);

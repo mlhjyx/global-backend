@@ -19,7 +19,11 @@ export function assertActiveDiscoveryContext(context: DiscoveryExecutionContext 
   }
 }
 
-type CommandType = 'DiscoveryRunRequested' | 'CompanyProfileCreated' | 'LeadRejudgeRequested';
+type CommandType =
+  | 'DiscoveryRunRequested'
+  | 'CompanyProfileCreated'
+  | 'LeadRejudgeRequested'
+  | 'WebsiteBlockedRetryScheduled';
 
 type CommandInput = Partial<CustomerCommand> & {
   workspaceId?: string;
@@ -123,6 +127,22 @@ async function readCustomerCommandInWorkspace(
           where: { id: event.aggregateId, workspaceId, deletedAt: null, website: event.payload.website },
           select: { id: true },
         }))) return invalid();
+  } else if (eventType === 'WebsiteBlockedRetryScheduled') {
+    if (
+      !input.companyId ||
+      input.companyId !== event.aggregateId ||
+      event.payload.workspaceId !== workspaceId ||
+      event.payload.companyId !== event.aggregateId ||
+      typeof event.payload.retryAt !== 'string' ||
+      !Number.isFinite(Date.parse(event.payload.retryAt)) ||
+      (input.icpId !== undefined && input.icpId !== event.payload.icpId) ||
+      !(await tx.canonicalCompany.findFirst({
+        where: { id: event.aggregateId, workspaceId, status: { not: 'SUPPRESSED' } },
+        select: { id: true },
+      }))
+    ) {
+      return invalid();
+    }
   } else {
     if (input.icpId !== event.aggregateId || input.rejudgeId !== event.payload.rejudgeId ||
         !(await tx.icpDefinition.findFirst({

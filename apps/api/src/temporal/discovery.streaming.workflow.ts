@@ -8,6 +8,7 @@ import {
   isCancellation,
   patched,
   proxyActivities,
+  sleep,
   startChild,
 } from '@temporalio/workflow';
 import { decodeCustomerCommand, type CustomerCommand } from './customer-command';
@@ -28,6 +29,10 @@ import type {
   StreamingL1CompanyResult,
 } from './discovery.streaming.activities';
 import { streamingL2EnrichmentWorkflow } from './discovery.streaming-l2.workflow';
+import { streamingRateLimitRetryWorkflow } from './streaming-rate-limit-retry.workflow';
+import type { StreamingRateLimitDeferredCompany } from './streaming-l1-micro-batch.activity';
+
+const STREAMING_L1_SHORT_RATE_LIMIT_WAIT_MAX_MS = 5 * 60 * 1_000;
 
 export interface DiscoveryStreamingInput extends DiscoveryRunInput, StreamingWorkflowKnobsInput {}
 
@@ -103,6 +108,7 @@ async function runStreamingL1Stage(params: {
     for (let i = 0; i < params.companyIds.length; i += params.l1MicroBatchSize) {
       chunks.push(params.companyIds.slice(i, i + params.l1MicroBatchSize));
     }
+    const deferredByCompany = new Map<string, StreamingRateLimitDeferredCompany>();
     for (let i = 0; i < chunks.length; i += params.l1MicroBatchConcurrency) {
       const wave = chunks.slice(i, i + params.l1MicroBatchConcurrency);
       const settled = await Promise.allSettled(
@@ -120,11 +126,80 @@ async function runStreamingL1Stage(params: {
         if (item.status === 'fulfilled') {
           params.l1Results.push(...item.value.results);
           l1Failed += item.value.failedCount;
+          for (const deferred of item.value.deferredRateLimits ?? []) {
+            const prev = deferredByCompany.get(deferred.companyId);
+            if (!prev || deferred.nextRetryAtMs > prev.nextRetryAtMs) {
+              deferredByCompany.set(deferred.companyId, deferred);
+            }
+          }
         } else {
           if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
             throw item.reason;
           }
           l1Failed += wave[idx]?.length ?? 1;
+        }
+      }
+    }
+    if (deferredByCompany.size > 0 && patched('streaming-l1-rate-limit-requeue-v1')) {
+      const nowMs = Date.now();
+      const shortItems: StreamingRateLimitDeferredCompany[] = [];
+      const longItems = new Map<string, StreamingRateLimitDeferredCompany>();
+      for (const item of deferredByCompany.values()) {
+        if (item.nextRetryAtMs - nowMs <= STREAMING_L1_SHORT_RATE_LIMIT_WAIT_MAX_MS) {
+          shortItems.push(item);
+        } else {
+          longItems.set(item.companyId, item);
+        }
+      }
+      if (shortItems.length > 0) {
+        const targetWakeMs = Math.max(...shortItems.map((item) => item.nextRetryAtMs));
+        const waitMs = Math.max(0, Math.min(STREAMING_L1_SHORT_RATE_LIMIT_WAIT_MAX_MS, targetWakeMs - Date.now()));
+        if (waitMs > 0) {
+          await sleep(waitMs);
+        }
+        try {
+          const retryRes = await streamingActivities.processStreamingL1MicroBatch({
+            ...params.authority,
+            runId: params.runId,
+            icpId: params.icpId,
+            companyIds: shortItems.map((item) => item.companyId),
+            attemptNonce: 'tail-1',
+          });
+          params.l1Results.push(...retryRes.results);
+          l1Failed += retryRes.failedCount;
+          for (const stillDeferred of retryRes.deferredRateLimits ?? []) {
+            longItems.set(stillDeferred.companyId, stillDeferred);
+          }
+        } catch (retryErr) {
+          if (isCancellation(retryErr) || isExecutionControlError(retryErr)) {
+            throw retryErr;
+          }
+          l1Failed += shortItems.length;
+        }
+      }
+      if (longItems.size > 0) {
+        try {
+          await startChild(streamingRateLimitRetryWorkflow, {
+            workflowId: `streaming-rl-${params.runId}`,
+            parentClosePolicy: ParentClosePolicy.ABANDON,
+            workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+            args: [
+              {
+                ...params.authority,
+                runId: params.runId,
+                icpId: params.icpId,
+                items: [...longItems.values()],
+              },
+            ],
+          });
+        } catch (childErr) {
+          const errName = childErr instanceof Error ? childErr.name : '';
+          const alreadyStarted =
+            errName === 'WorkflowExecutionAlreadyStartedError' ||
+            (childErr instanceof Error && /already started/iu.test(childErr.message));
+          if (!alreadyStarted && (isCancellation(childErr) || isExecutionControlError(childErr))) {
+            throw childErr;
+          }
         }
       }
     }

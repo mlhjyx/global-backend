@@ -15,7 +15,6 @@ import {
   type WebOriginResolveToolOutput,
   type WebOriginToolContext,
 } from "../discovery/web-origin";
-import { HTTP_FIRST_UA } from '../adapters/http-first-fetch';
 import { createHash } from "node:crypto";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
 import { CATALOG_RESULT_PROJECTION_SCHEMAS } from "../durable-results/catalog-result-projections";
@@ -31,7 +30,11 @@ import {
   CrawlHtmlResult,
   type CrawlHtmlRenderOptions,
 } from "../adapters/web-crawler";
-import { isAllowedByRobots } from "../adapters/robots";
+import {
+  evaluateRobotsAccess,
+} from "../adapters/robots";
+import { classifyAntiBotResponse } from "../adapters/anti-bot-classifier";
+import { CrawlRateLimitDeferredError } from "../execution-limits/crawl-rate-limit-fence";
 import {
   isAdmissibleSameSiteRedirect,
   rewriteSameSiteHttpRedirectToHttps,
@@ -223,14 +226,27 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
     if (isPdfRenderUrl(input.url)) {
       return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
     }
-    if (
-      !(await isAllowedByRobots(input.url, {
-        reserveDelay: ctx.reserveRobotsDelay, signal: ctx.signal,
-        authorizeExternalAction: ctx.authorizeExternalAction,
-        beforePhysicalWire: ctx.beforePhysicalWire,
-        dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
-      }))
-    ) {
+    const robotsDecision = await evaluateRobotsAccess(input.url, {
+      reserveDelay: ctx.reserveRobotsDelay,
+      signal: ctx.signal,
+      authorizeExternalAction: ctx.authorizeExternalAction,
+      beforePhysicalWire: ctx.beforePhysicalWire,
+      dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
+      crawlRateLimitFence: ctx.crawlRateLimitFence,
+    });
+    if (!robotsDecision.allowed) {
+      if (robotsDecision.reason === "rate_limited") {
+        const rl = robotsDecision.rateLimitDecision;
+        if (rl?.kind === "defer") {
+          throw new CrawlRateLimitDeferredError({
+            domain: rl.domain,
+            nextRetryAtMs: rl.nextRetryAtMs,
+            attempt: rl.attempt,
+            httpStatus: rl.httpStatus,
+            retryAfterMs: rl.retryAfterMs,
+          });
+        }
+      }
       // robots 禁抓 → 合规放弃（不换 UA）。空 HTML 返回，不计费。
       return { data: { url: input.url, html: "", headers: {}, robotsBlocked: true }, costCents: 0 };
     }
@@ -243,7 +259,12 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
       scope: ctx.publicHttpScope,
       reserveRobotsDelay: ctx.reserveRobotsDelay,
     };
-    const hasRenderOpts = input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
+    const hasRenderOpts =
+      input.spaMode !== undefined ||
+      input.waitUntil !== undefined ||
+      input.removeOverlayElements !== undefined ||
+      input.removeConsentPopups !== undefined ||
+      input.delayBeforeReturnHtmlSeconds !== undefined;
     try {
       r = hasRenderOpts
         ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds }, ctx.signal, resolveOpts)
@@ -362,11 +383,31 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
       const resolve = ctx.buyerWebsiteDohCache ? (url: string) =>
         resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
-        if (!(await isAllowedByRobots(url, {
-          resolve, scope: !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId && ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined, reserveDelay: ctx.reserveRobotsDelay,
-          signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
-          beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
-        }))) throw new EgressBlockedError("robots_disallowed");
+        const decision = await evaluateRobotsAccess(url, {
+          resolve,
+          scope: !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId && ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined,
+          reserveDelay: ctx.reserveRobotsDelay,
+          signal: ctx.signal,
+          authorizeExternalAction: ctx.authorizeExternalAction,
+          beforePhysicalWire: ctx.beforePhysicalWire,
+          dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
+          crawlRateLimitFence: ctx.crawlRateLimitFence,
+        });
+        if (!decision.allowed) {
+          if (decision.reason === "rate_limited") {
+            const rl = decision.rateLimitDecision;
+            if (rl?.kind === "defer") {
+              throw new CrawlRateLimitDeferredError({
+                domain: rl.domain,
+                nextRetryAtMs: rl.nextRetryAtMs,
+                attempt: rl.attempt,
+                httpStatus: rl.httpStatus,
+                retryAfterMs: rl.retryAfterMs,
+              });
+            }
+          }
+          throw new EgressBlockedError("robots_disallowed");
+        }
       };
       if (input.respectRobots) await checkRobots(input.url);
       const admit = ctx.admitContactRedirect;
@@ -419,10 +460,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         {
           method: isImageFetch ? "GET" : input.method ?? "GET",
           headers: {
-            "User-Agent":
-              ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots
-                ? HTTP_FIRST_UA
-                : HTTP_GET_UA,
+            "User-Agent": HTTP_GET_UA,
             ...(isImageFetch ? { Accept: IMAGE_OCR_ACCEPT_HEADER } : {}),
             ...input.headers,
           },
@@ -488,6 +526,54 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           },
           costCents: 0,
         };
+      }
+      if (input.respectRobots) {
+        const antiBot = classifyAntiBotResponse({
+          status: res.status,
+          headers: res.headers,
+          body: res.text,
+          url: res.finalUrl,
+        });
+        if (antiBot.kind === "TRUE_RATE_LIMIT") {
+          if (ctx.crawlRateLimitFence) {
+            const rl = await ctx.crawlRateLimitFence.recordRateLimit(res.finalUrl, {
+              httpStatus: res.status,
+              retryAfterMs: antiBot.retryAfterMs,
+            });
+            if (rl.kind === "defer") {
+              throw new CrawlRateLimitDeferredError({
+                domain: rl.domain,
+                nextRetryAtMs: rl.nextRetryAtMs,
+                attempt: rl.attempt,
+                httpStatus: rl.httpStatus,
+                retryAfterMs: rl.retryAfterMs,
+              });
+            }
+          }
+        } else if (
+          antiBot.kind === "CAPTCHA_OR_LOGIN_WALL" ||
+          antiBot.kind === "JS_CHALLENGE"
+        ) {
+          const blockedCode =
+            antiBot.kind === "JS_CHALLENGE"
+              ? "waf_js_challenge"
+              : antiBot.blockSignal === "login_wall"
+                ? "waf_login_wall"
+                : "waf_captcha";
+          return {
+            data: {
+              status: res.status,
+              ok: false,
+              mediaType: HTTP_GET_ARTIFACT_MEDIA_TYPE,
+              text: "",
+              finalUrl: res.finalUrl,
+              blocked: blockedCode,
+            },
+            costCents: 0,
+          };
+        } else if (res.ok && antiBot.kind === "ORDINARY_ERROR_OR_OK" && ctx.crawlRateLimitFence) {
+          await ctx.crawlRateLimitFence.clearOnSuccess(res.finalUrl).catch(() => undefined);
+        }
       }
       return httpGetResult(res, input.method);
     } catch (error) {
@@ -1480,6 +1566,7 @@ export const webOriginResolveTool: Tool<
       regionTag: input.regionTag,
       prefetchHomepageHtml: input.prefetchHomepageHtml,
       previousEntry: input.previousEntry,
+      bypassRobotsCache: input.bypassRobotsCache,
       dependencies,
     });
     return {

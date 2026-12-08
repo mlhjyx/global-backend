@@ -193,11 +193,16 @@ export interface CompanyRecrawlOptions {
   readonly lockDatabaseUrl?: string | null;
   /** Skip advisory lock only in isolated unit/offline harness when explicitly configured. */
   readonly skipAdvisoryLock?: boolean;
+  /** 第一档 ②：只消费已到期且 `HTTP_BLOCKED (consecutiveFailures === 1)` 的公司执行单次诚实复测。 */
+  readonly retryDueBlocked?: boolean;
+  /** 第一档 ①：批处理尾部等待真限流退避最小堆的最大时长（ms，默认 35 分钟）。 */
+  readonly maxRateLimitDelayWaitMs?: number;
 }
 
 export type RecrawlCompanyStatus =
   | 'completed'
   | 'incomplete'
+  | 'rate_limit_deferred'
   | 'dry_run'
   | 'skipped_checkpoint'
   | 'skipped_suppressed'
@@ -246,6 +251,8 @@ export interface RecrawlCompanyResult {
   readonly estimatedMicrousdDelta: number;
   readonly sources: readonly RecrawlSourceOutcome[];
   readonly errorCode: string | null;
+  readonly nextRetryAtMs?: number;
+  readonly rateLimitAttempt?: number;
 }
 
 export interface RecrawlSourceAggregate {

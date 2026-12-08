@@ -32,11 +32,15 @@ export {
   computeWebOriginExpiresAt,
   computeWebOriginTtlMs,
   derivePersistedEntryUrl,
+  extractActiveSubpageBlockHistory,
   getCompanyWebOriginReadView,
   isUrlAdmittedForCompanyWebOrigins,
   isValidCanonicalOrigin,
   isValidPersistedEntryUrl,
+  isWebOriginDueForBlockedRetry,
   isWebOriginEntryFresh,
+  type ComputeWebOriginExpiresAtOptions,
+  type SubpageBlockHistory,
   isWebOriginEntryShareable,
   mergeCompanyWebOrigins,
   readCompanyWebOrigins,
@@ -45,6 +49,7 @@ export {
   sanitizeWebOriginEntry,
   sanitizeWebOriginsNamespace,
   selectCompanyWebOriginEntry,
+  stripWorkspaceLocalWebOriginFields,
 } from './web-origin-contract';
 
 export {
@@ -52,6 +57,7 @@ export {
   saveCompanyWebOriginsToDb,
   writeCompanyWebOriginsAttribute,
   type LoadedCompanyWebOriginsRecord,
+  type SaveCompanyWebOriginsOptions,
 } from './web-origin-store';
 
 export {

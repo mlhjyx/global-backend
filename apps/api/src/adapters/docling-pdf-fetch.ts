@@ -5,6 +5,7 @@ import {
   readFetchResponseBodyBounded,
 } from './bounded-fetch-response';
 import { requestPublicHttp } from './guarded-http';
+import { b2bDirectorySiteForUrl } from './robots-allowlist';
 import {
   isPdfDocumentUrl,
   isPdfMagicBytes,
@@ -23,8 +24,9 @@ const PDF_HTTP_DOWNLOAD_TIMEOUT_MS = 30_000;
 const PDF_HTTP_MAX_BYTES = 10 * 1024 * 1024;
 const PDF_HTTP_MAX_REDIRECTS = 5;
 const DEFAULT_PDF_PAGE_RANGE: readonly [number, number] = [1, 15];
-const PDF_FETCH_UA =
+const DIRECTORY_PDF_FETCH_UA =
   'Mozilla/5.0 (compatible; GlobalBot/1.0; +https://global-backend.example/bot)';
+const PDF_FETCH_UA = 'GlobalBot/1.0';
 
 export interface PdfExtractionInput {
   readonly signal?: AbortSignal;
@@ -183,12 +185,13 @@ export async function fetchPdfViaDocling(
   url: string,
   options: FetchPdfViaDoclingOptions = {},
 ): Promise<PdfMarkdownPage | null> {
+  const isDirectoryPdf = Boolean(b2bDirectorySiteForUrl(url));
   const res = await requestPublicHttp(
     url,
     {
       method: 'GET',
       headers: {
-        'User-Agent': PDF_FETCH_UA,
+        'User-Agent': isDirectoryPdf ? DIRECTORY_PDF_FETCH_UA : PDF_FETCH_UA,
         Accept: 'application/pdf,application/octet-stream;q=0.8,*/*;q=0.1',
       },
       timeoutMs: PDF_HTTP_DOWNLOAD_TIMEOUT_MS,

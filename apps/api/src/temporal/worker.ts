@@ -46,6 +46,7 @@ import { createRun2PipelineActivities } from "./discovery.run2.pipeline.activiti
 import { createPrismaUrlContentCache, type UrlContentCacheDb } from "../adapters/url-content-cache";
 import { createSharedFactsHookFromEnv } from "../discovery/streaming/shared-facts-hook";
 import { createStreamingDiscoveryActivities } from "./discovery.streaming.activities";
+import { createWebsiteBlockedRetryActivities } from "./website-blocked-retry.activities";
 import { configureDiscoveryV3GatewayWorker } from "./discovery-v3-gateway-reconciliation";
 import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createRawSourceActivities } from "./raw-source.activities";
@@ -526,6 +527,7 @@ async function main(): Promise<void> {
       // Run 2.0（M0④）：深挖单公司活动（画像/精判/信号/联系人 + job 状态写回）；Phase 2 方案 B 流式三段漏斗。
       ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
       ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
+      ...createWebsiteBlockedRetryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore }),
       ...createRawSourceActivities({ prisma }),
       ...createQualifyActivities({ prisma, sanctionsScreening, leadService: new LeadService(prisma, rights, sanctionsScreening) }),
       ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),

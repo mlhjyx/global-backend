@@ -423,6 +423,18 @@ export function sanitizeWebOriginEntry(
     raw.robotsSummary !== undefined
       ? sanitizeRobotsSummary(raw.robotsSummary, canonicalOrigin, seedSiteDomain)
       : undefined;
+  const rawSubpageBlockFailures = raw.subpageBlockFailures;
+  const subpageBlockFailures =
+    typeof rawSubpageBlockFailures === 'number' &&
+    Number.isSafeInteger(rawSubpageBlockFailures) &&
+    rawSubpageBlockFailures >= 1 &&
+    rawSubpageBlockFailures <= MAX_CONSECUTIVE_FAILURES
+      ? rawSubpageBlockFailures
+      : undefined;
+  const lastSubpageBlockedAt =
+    subpageBlockFailures !== undefined && isIsoUtcTimestamp(raw.lastSubpageBlockedAt)
+      ? raw.lastSubpageBlockedAt
+      : undefined;
 
   return {
     kind,
@@ -438,8 +450,62 @@ export function sanitizeWebOriginEntry(
     resolvedAt: raw.resolvedAt,
     expiresAt,
     consecutiveFailures,
+    ...(subpageBlockFailures !== undefined && lastSubpageBlockedAt
+      ? { subpageBlockFailures, lastSubpageBlockedAt }
+      : {}),
     resolverVersion: raw.resolverVersion,
   };
+}
+
+export interface SubpageBlockHistory {
+  readonly subpageBlockFailures: number;
+  readonly lastSubpageBlockedAt: string;
+}
+
+/**
+ * 提取仍处于 7 天保留窗口内的本空间子页拦截历史（M4）：
+ * - 若条目显式带有 `subpageBlockFailures` + `lastSubpageBlockedAt` 且在 7 天窗口内，直接返回；
+ * - 向后兼容历史 `subpage_*` 记录：若尚未带新字段但 `resolvedAt` 在 7 天窗口内，按 `max(1, consecutiveFailures)` 继承。
+ */
+export function extractActiveSubpageBlockHistory(
+  entry: WebOriginEntry | undefined | null,
+  nowMs = Date.now(),
+): SubpageBlockHistory | undefined {
+  if (!entry) return undefined;
+  const minTs = nowMs - WEB_ORIGIN_TTL_MS.SUBPAGE_BLOCK_HISTORY_WINDOW;
+  const maxTs = nowMs + MAX_WEB_ORIGIN_CLOCK_SKEW_MS;
+  if (
+    typeof entry.subpageBlockFailures === 'number' &&
+    entry.subpageBlockFailures >= 1 &&
+    entry.lastSubpageBlockedAt
+  ) {
+    const ts = Date.parse(entry.lastSubpageBlockedAt);
+    if (Number.isFinite(ts) && ts >= minTs && ts <= maxTs) {
+      return {
+        subpageBlockFailures: Math.min(MAX_CONSECUTIVE_FAILURES, Math.trunc(entry.subpageBlockFailures)),
+        lastSubpageBlockedAt: entry.lastSubpageBlockedAt,
+      };
+    }
+  }
+  if (entry.status === 'HTTP_BLOCKED' && entry.statusDetail?.startsWith('subpage_')) {
+    const ts = Date.parse(entry.resolvedAt);
+    if (Number.isFinite(ts) && ts >= minTs && ts <= maxTs) {
+      return {
+        subpageBlockFailures: Math.min(MAX_CONSECUTIVE_FAILURES, Math.max(1, entry.consecutiveFailures)),
+        lastSubpageBlockedAt: entry.resolvedAt,
+      };
+    }
+  }
+  return undefined;
+}
+
+/** 剥离仅限本空间的私有子页拦截历史字段，确保绝不写入跨空间共享缓存。 */
+export function stripWorkspaceLocalWebOriginFields(entry: WebOriginEntry): WebOriginEntry {
+  if (entry.subpageBlockFailures === undefined && entry.lastSubpageBlockedAt === undefined) {
+    return entry;
+  }
+  const { subpageBlockFailures: _count, lastSubpageBlockedAt: _at, ...rest } = entry;
+  return rest;
 }
 
 /**
@@ -525,7 +591,16 @@ export function mergeCompanyWebOrigins(
     return Date.parse(b.resolvedAt) >= Date.parse(a.resolvedAt) ? b : a;
   };
 
-  const winningPrimary = pickPreferred(safePrior.primary, safeNext.primary);
+  const rawWinningPrimary = pickPreferred(safePrior.primary, safeNext.primary);
+  const losingPrimary =
+    rawWinningPrimary === safePrior.primary ? safeNext.primary : safePrior.primary;
+  const carriedSubpageHistory =
+    extractActiveSubpageBlockHistory(rawWinningPrimary, nowMs) ??
+    extractActiveSubpageBlockHistory(losingPrimary, nowMs);
+  const winningPrimary: WebOriginEntry =
+    carriedSubpageHistory && rawWinningPrimary.subpageBlockFailures === undefined
+      ? { ...rawWinningPrimary, ...carriedSubpageHistory }
+      : rawWinningPrimary;
   const siteDomain = registrableSiteDomain(winningPrimary.seedUrl);
 
   const altMap = new Map<string, WebOriginEntry>();
@@ -583,10 +658,21 @@ export function computeWebOriginTtlMs(
         ? WEB_ORIGIN_TTL_MS.DNS_OR_TLS_BACKOFF
         : WEB_ORIGIN_TTL_MS.DNS_OR_TLS_INITIAL;
     case 'HTTP_BLOCKED':
-      return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED;
+      if (statusDetail === 'rate_limit_long_cooldown') {
+        return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_LONG_COOLDOWN_MAX;
+      }
+      return consecutiveFailures <= 1
+        ? WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_STAGE1_MAX
+        : WEB_ORIGIN_TTL_MS.HTTP_BLOCKED;
     case 'UNREACHABLE':
       if (statusDetail === 'dns_temporary') {
         return WEB_ORIGIN_TTL_MS.DNS_TEMPORARY;
+      }
+      if (statusDetail === 'rate_limit_long_cooldown') {
+        return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_LONG_COOLDOWN_MAX;
+      }
+      if (statusDetail === 'rate_limit_503_exhausted') {
+        return WEB_ORIGIN_TTL_MS.TRANSIENT_FAILURE;
       }
       if (
         isShortCooldownUnreachableDetail(statusDetail) &&
@@ -631,14 +717,73 @@ export function clampWebOriginEntryValidity(
   };
 }
 
+function resolveHttpBlockedStage1WindowMs(
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly minMs: number; readonly maxMs: number } {
+  const defaultMin = WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_STAGE1_MIN;
+  const defaultMax = WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_STAGE1_MAX;
+  const rawMin = env.WEB_ORIGIN_BLOCKED_STAGE1_MIN_MS?.trim();
+  const rawMax = env.WEB_ORIGIN_BLOCKED_STAGE1_MAX_MS?.trim();
+  const parsedMin = rawMin ? Number(rawMin) : NaN;
+  const parsedMax = rawMax ? Number(rawMax) : NaN;
+  const minMs =
+    Number.isFinite(parsedMin) && parsedMin >= 100 && parsedMin <= defaultMax
+      ? Math.trunc(parsedMin)
+      : defaultMin;
+  const maxMs =
+    Number.isFinite(parsedMax) && parsedMax >= 100 && parsedMax <= defaultMax
+      ? Math.trunc(parsedMax)
+      : defaultMax;
+  return minMs <= maxMs ? { minMs, maxMs } : { minMs: defaultMin, maxMs: defaultMax };
+}
+
+export interface ComputeWebOriginExpiresAtOptions {
+  readonly random?: () => number;
+  readonly overrideTtlMs?: number;
+}
+
 export function computeWebOriginExpiresAt(
   status: WebOriginResolutionStatus,
   consecutiveFailures: number,
   nowMs = Date.now(),
   statusDetail?: string,
+  options?: ComputeWebOriginExpiresAtOptions,
 ): string {
-  const ttlMs = computeWebOriginTtlMs(status, consecutiveFailures, statusDetail);
-  return new Date(nowMs + ttlMs).toISOString();
+  const ceilingMs = computeWebOriginTtlMs(status, consecutiveFailures, statusDetail);
+  if (
+    typeof options?.overrideTtlMs === 'number' &&
+    Number.isFinite(options.overrideTtlMs) &&
+    options.overrideTtlMs > 0
+  ) {
+    const bounded = Math.min(ceilingMs, Math.max(100, Math.trunc(options.overrideTtlMs)));
+    return new Date(nowMs + bounded).toISOString();
+  }
+  if (
+    status === 'HTTP_BLOCKED' &&
+    consecutiveFailures <= 1 &&
+    statusDetail !== 'rate_limit_long_cooldown'
+  ) {
+    const { minMs, maxMs } = resolveHttpBlockedStage1WindowMs();
+    const rawRand = (options?.random ?? Math.random)();
+    const unit = Number.isFinite(rawRand) ? Math.max(0, Math.min(1, rawRand)) : 0;
+    const ttlMs = minMs + Math.floor((maxMs - minMs) * unit);
+    return new Date(nowMs + ttlMs).toISOString();
+  }
+  return new Date(nowMs + ceilingMs).toISOString();
+}
+
+/** 判断某条入口记录是否已到「第一阶段 HTTP_BLOCKED (cf=1) 6–24h 单次复测」窗口。 */
+export function isWebOriginDueForBlockedRetry(
+  entry: WebOriginEntry | undefined | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!entry) return false;
+  return (
+    entry.status === 'HTTP_BLOCKED' &&
+    entry.consecutiveFailures === 1 &&
+    entry.statusDetail !== 'rate_limit_long_cooldown' &&
+    !isWebOriginEntryFresh(entry, nowMs)
+  );
 }
 
 /**
@@ -650,7 +795,13 @@ export function isWebOriginEntryShareable(entry: WebOriginEntry): boolean {
   if (entry.status === 'HTTP_BLOCKED') {
     return Boolean(
       entry.statusDetail &&
-        (entry.statusDetail.startsWith('http_') || entry.statusDetail.startsWith('waf_')),
+        (entry.statusDetail.startsWith('http_') ||
+          entry.statusDetail.startsWith('waf_') ||
+          entry.statusDetail === 'js_challenge' ||
+          entry.statusDetail === 'robots_js_challenge' ||
+          entry.statusDetail === 'robots_captcha' ||
+          entry.statusDetail === 'rate_limit_429_exhausted' ||
+          entry.statusDetail === 'rate_limit_long_cooldown'),
     );
   }
   if (entry.status === 'DNS_FAILED') {
