@@ -8,6 +8,10 @@
       {
         "include": "skills/packs/schemas/*.schema.json",
         "outDir": "dist"
+      },
+      {
+        "include": "patents/data/*.gz",
+        "outDir": "dist"
       }
     ]
   }
