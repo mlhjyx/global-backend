@@ -1,6 +1,7 @@
 import { blindContactKey, PII_PURPOSE, piiKeyConfigured } from '../compliance/pii-crypto';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import type { ImageOcrEvidenceMetadata } from './contact-image-ocr/config';
+import { areTitlesEquivalent, isMoreCompleteEquivalentTitle } from './contact-title-equivalence';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 
 /** PR-DC1：canonical_contact.acquisition_method 封闭词表（与迁移 CHECK 逐字一致）。 */
@@ -722,7 +723,10 @@ export function decideTitleUpdate(input: {
     roleStatus: incomingRoleStatus,
   });
 
-  if (existingKey === incomingKey) {
+  const equivalentTitles =
+    existingKey === incomingKey || areTitlesEquivalent(effectiveExistingTitle, incoming.title);
+
+  if (equivalentTitles) {
     const canUpgradeRoleStatus =
       !operatorLocked &&
       incomingRoleStatus !== undefined &&
@@ -734,9 +738,20 @@ export function decideTitleUpdate(input: {
       incomingMethod !== undefined &&
       ((!existing.titleSourceMethod && incomingTier >= existingTier) ||
         incomingTier > existingTier);
+    // 头衔等价视为职位未变：全称优先于缩写（缩写绝不顶替全称），不重算也不降级 buying_role / isTargetRole，
+    // 不写 title_changed 降级留痕，同时推进 title_last_seen_at；人工锁定时绝不改写头衔。
+    const shouldExpandTitleText =
+      !operatorLocked &&
+      existingKey !== incomingKey &&
+      isMoreCompleteEquivalentTitle(effectiveExistingTitle, incoming.title);
+    const nextTitle = shouldExpandTitleText
+      ? incoming.title!
+      : existingNeedsCleanup
+        ? effectiveExistingTitle
+        : undefined;
     return {
       outcome: 'unchanged',
-      ...(existingNeedsCleanup ? { nextTitle: effectiveExistingTitle } : {}),
+      ...(nextTitle !== undefined ? { nextTitle } : {}),
       ...(canUpgradeTitleMethod ? { nextTitleSourceMethod: incomingMethod } : {}),
       ...(canUpgradeRoleStatus ? { nextRoleStatus: incomingRoleStatus } : {}),
       advanceTitleLastSeenAt: true,
