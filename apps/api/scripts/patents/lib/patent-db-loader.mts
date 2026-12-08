@@ -19,13 +19,20 @@ import {
   normalizeClassificationCode,
 } from '../../../src/patents/cpc-prefix-utils';
 import {
+  NAME_ONLY_NATURAL_PERSON_HIGH_VOLUME_THRESHOLD,
+  PATENT_COMMERCIAL_LEGAL_CODES,
+  PATENT_NONPROFIT_PUBLIC_LEGAL_CODES,
   SHELL_JURISDICTIONS_HOLDING,
   SHELL_JURISDICTIONS_STRICT,
   computeCanonicalShellKey,
   computeGroupBrandAcronym,
+  detectCommercialLegalFormFromVariants,
   evaluateFullTableShellStatus,
+  findHoldingZeroDomesticNeighborOnlyCountry,
   harmonizePersonPatentName,
+  isCommercialLegalFormCode,
   isDistinctiveGroupStem,
+  isNonCorporateAssigneeCandidate,
   matchesPreparedAssigneeWordSet,
   normalizePatentAssignee,
   prepareAssigneeWordSetProbe,
@@ -39,6 +46,8 @@ import {
   type ShellInventorFamilySummary,
   type ShellPenetrationAssigneeInput,
 } from '../../../src/patents/patent-name-normalizer';
+import { warmupCjkReadingsIndex } from '../../../src/patents/patent-cjk-readings';
+import { warmupRorNonCompanyIndex } from '../../../src/patents/patent-ror-index';
 import {
   ParquetFileWriter,
   readParquetRowGroups,
@@ -82,10 +91,12 @@ const STEP8_MAX_CHUNKS = 64;
 const STEP8D_EVAL_PAGE_SIZE = 20_000;
 const STEP8D_UPDATE_CHUNK_SIZE = 20_000;
 const STEP8D_SHELL_NAME_PREFILTER_REGEX =
-  '(^|[[:space:]])(ip|holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?|licensing|licen[cs]es?|royalt(y|ies)|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*|affiliates?|participations|finanziaria|beheer|netherlands|nederland|holland|switzerland|schweiz|suisse|luxembourg|luxemburg|ireland)([[:space:]]|$)';
+  '((^|[[:space:]])(ip|holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?|licensing|licen[cs]es?|royalt(y|ies)|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*|affiliates?|participations|finanziaria|beheer|netherlands|nederland|holland|switzerland|schweiz|suisse|luxembourg|luxemburg|ireland)([[:space:]]|$)|知识产权|知識產權|智财|智財|专利管理|專利管理|专利许可|專利許可|专利控股|專利控股|许可公司|許可公司|知的財産|インテレクチュアル|ライセン|ロイヤリティ|パテント|지식재산|지적재산|라이선싱|라이센싱|로열티|페이턴트|控股|国际|國際|全球|ホールディングス|インターナショナル|グローバル|홀딩스|인터내셔널|글로벌|интеллектуальн|лицензинг|роялти|холдинг|интернэшнл|интернациональн|الملكية|القابضة|إنترناشيونال|انترناشيونال)';
 // M2：Step 8d 确定性重算院所/高校标记的宽预筛正则（覆盖全部潜在院所行，配合 entity_kind = 'university_institute' 保证可升可降、与写入顺序无关）
 const STEP8D_UNIV_NAME_PREFILTER_REGEX =
-  '(univ|universidad|uniwersytet|univerzit|egyetem|yliopisto|korkeakoul|hoegskol|hogskol|hoeyskol|hoejskol|hochschul|politecn|polytechn|politechn|institu|istitut|instytut|centre|center|centro|zentrum|academ|akadem|fraunhofer|max[[:space:]]+planck|helmholtz|cnrs|inria|inserm|inrae|csic|epfl|ecole|riken|aist|kaist|postech|csiro|hospital|hopital|hopitaux|klinikum|stichting|foundation|stiftung|ministry|ministere|ministerio|ministerium|bundesanstalt|graduate[[:space:]]+school|medical[[:space:]]+school|school[[:space:]]+of|college|daigaku|kenkyu|gakuen|gakuin|daehak|yeongu|daxue|yanjiu|大学|大學|学園|學園|研究所|研究院|研究机构|研究機構|科学院|科學院|工程院|산학협력단|대학|연구|과학)';
+  '(univ|universt|unversit|univesit|universidad|uniwersytet|univerzit|egyetem|yliopisto|korkeakoul|hoegskol|hogskol|hoeyskol|hoejskol|hochschul|politecn|polytechn|politechn|institu|insitut|institue|istitut|instytut|^inst[[:space:]]|(^|[[:space:]])(chu|chru)[[:space:]]|centre|center|centro|zentrum|academ|akadem|fraunhofer|max[[:space:]]+planck|helmholtz|cnrs|inria|inserm|inrae|csic|epfl|ecole|riken|aist|kaist|postech|csiro|hospital|hopital|hopitaux|klinikum|stichting|foundation|fundacion|fondation|fondazione|stiftung|ministry|ministere|ministerio|ministerium|bundesanstalt|government|gov|secretary|represented|school|distr|laborator|college|gemeinnuetzig|gemeinnutzig|ggmbh|organization[[:space:]]+of|daigaku|kenkyu|gakuen|gakuin|daehak|yeongu|daxue|yanjiu|大学|大學|学園|學園|研究所|研究院|研究机构|研究機構|科学院|科學院|工程院|ユニバーシティ|インスティ|アカデミー|ホスピタル|산학협력단|대학|연구|과학|유니버시티|유니베르시|인스티튜|인스티투|폴리테크닉|프라운호퍼|라이브니츠|헬름홀츠|университет|институт|академи|политехн|лаборатори|министерств|госпитал|больниц|юниверсити|фгбу|фгбоу|фгаоу|يونيفيرسيت|يونيفرسيت|إنستيتيوت|انستيتيوت|إنستيتوت|جامعة|معهد|أكاديمية|اكاديمية|مستشفى|وزارة)';
+const COMMERCIAL_LEGAL_CODES_LIST = [...PATENT_COMMERCIAL_LEGAL_CODES];
+const NONPROFIT_PUBLIC_LEGAL_CODES_LIST = [...PATENT_NONPROFIT_PUBLIC_LEGAL_CODES];
 const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
 const PROGRESS_LOG_MIN_INTERVAL_MS = 15_000;
 const DEFAULT_PROGRESS_LOG_EVERY_BATCHES = 20;
@@ -2178,13 +2189,13 @@ export interface NaturalPersonPromotionHooks {
 
 /**
  * Step 7 集合式自然人补标（单遍扫描，零逐页循环全表扫）：
- *  1) 一次读取 assignee_dict 全部 2～3 词、无法定后缀、无数字的 corporate 候选，
+ *  1) 一次读取 assignee_dict 全部 2～8 词（实词 2～6 词）及 2～5 字非 ASCII、无法定后缀、无数字的 corporate 候选，
  *     并在内存中用 prepareAssigneeWordSetProbe 做无损预筛（剔除含组织/高校词根或含 & 等不可能命中的候选）；
  *  2) 将全部有效候选一次性写入事务级 TEMP TABLE，按 publication_assignee → publication（直连与同族）
  *     → publication_inventor 逐阶段单遍集合连接（大外表自动关闭 NestLoop/MergeJoin 强制 Hash Join 顺序扫描，
  *     杜绝机械盘数十万次随机寻道或逐页重复全表扫描），每阶段完成后触发进度与独立连接心跳回调；
  *  3) 通过无缓冲单向 CURSOR 分批（20,000 行/批）流回 Node.js，配合有界发明人词集合键缓存调用
- *     matchesPreparedAssigneeWordSet（与 matchesAnyInventorWordSet 同源实现）完成 100% 精确判定。
+ *     matchesPreparedAssigneeWordSet（与 matchesAnyInventorWordSet 同源实现，含 S1 Unihan 跨文字比对）完成 100% 精确判定。
  */
 export async function findNaturalPersonCandidatesToPromote(
   db: PrismaClient,
@@ -2197,16 +2208,17 @@ export async function findNaturalPersonCandidatesToPromote(
   const rawCandidates = await runAsPatentImportWriter(
     db,
     async (tx) =>
-      tx.$queryRaw<Array<{ id: bigint; assignee_raw: string }>>(Prisma.sql`
+      tx.$queryRaw<Array<{ id: bigint; assignee_raw: string; resolved_country: string }>>(Prisma.sql`
         SELECT
           d.id,
-          COALESCE(d.raw_name_variants[1], d.name_norm) AS assignee_raw
+          COALESCE(d.raw_name_variants[1], d.name_norm) AS assignee_raw,
+          d.resolved_country
         FROM patent.assignee_dict d
         WHERE d.has_legal_form = false
           AND d.entity_kind = 'corporate'
           AND d.name_norm !~ '[0-9]'
           AND (
-            array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 6
+            array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 8
             OR (
               array_length(string_to_array(d.name_norm, ' '), 1) = 1
               AND char_length(d.name_norm) BETWEEN 2 AND 5
@@ -2222,7 +2234,7 @@ export async function findNaturalPersonCandidatesToPromote(
   const validDictIds: bigint[] = [];
   for (const cand of rawCandidates) {
     if (!cand.assignee_raw) continue;
-    const probe = prepareAssigneeWordSetProbe(cand.assignee_raw);
+    const probe = prepareAssigneeWordSetProbe(cand.assignee_raw, cand.resolved_country);
     if (!probe) continue;
     probeByDictId.set(Number(cand.id), probe);
     validDictIds.push(cand.id);
@@ -2657,6 +2669,10 @@ export interface Step8AggregationOptions {
   readonly txOpts?: WriterTransactionOptions;
   readonly targetPaRowsPerChunk?: number;
   readonly heartbeatIntervalMs?: number;
+  /** B1：本次装载/Step 7 中由强证据（发明人比对/自报）确认的自然人字典 ID 集合 */
+  readonly strongNaturalPersonIds?: ReadonlySet<number>;
+  /** B1：装载阶段从 name_only 自然人降级为企业的字典 ID，Step 8d 负责同步清理 publication_assignee/publication 自然人标志 */
+  readonly demotedNameOnlyNaturalPersonIds?: ReadonlySet<number | bigint>;
 }
 
 export interface Step8AggregationResult {
@@ -3049,6 +3065,8 @@ export async function runStep8AssigneeDictAggregation(
     lockDatabaseUrl,
     targetPaRowsPerChunk = DEFAULT_STEP8_TARGET_PA_ROWS_PER_CHUNK,
     heartbeatIntervalMs = HEARTBEAT_MIN_INTERVAL_MS,
+    strongNaturalPersonIds,
+    demotedNameOnlyNaturalPersonIds,
   } = opts;
   const txOpts: WriterTransactionOptions = opts.txOpts ?? {
     timeoutMs: 2_400_000,
@@ -3231,6 +3249,299 @@ export async function runStep8AssigneeDictAggregation(
     substepDurationsMs.step8_chunk_agg_total = Date.now() - tChunks0;
     substepDurationsMs.step8_chunk_agg_max = maxChunkMs;
 
+    // 8d-0. B1 + 高产量保护复核：按全部 raw_name_variants 与聚合后的 total_pub_count 复核 natural_person 行；
+    //       只有强证据（Step 7 发明人比对、本件发明人同名、自报）可以让整行保持自然人；
+    //       纯看名字猜出（name_only）的结论若同一行任一写法带商业法定形式、累计公开专利数 >= 30 或复核为非自然人，立即降级并同步四表自然人标志。
+    const t8dNpReview0 = Date.now();
+    const demotedToCorporateRows: Array<{ id: bigint; legalFormCode: string | null }> = [];
+    const demotedToUnivIds: bigint[] = [];
+    const allDemotedNpDictIds = new Set<bigint>();
+    if (demotedNameOnlyNaturalPersonIds) {
+      for (const id of demotedNameOnlyNaturalPersonIds) {
+        allDemotedNpDictIds.add(BigInt(id));
+      }
+    }
+
+    let lastNpReviewId = 0n;
+    const npReviewInventorCache = new Map<string, InventorWordSetKeyEntry>();
+    while (true) {
+      const npPage = await runAsPatentImportWriter(
+        db,
+        async (tx) =>
+          tx.$queryRaw<
+            Array<{
+              id: bigint;
+              name_norm: string;
+              raw_name_variants: string[];
+              resolved_country: string;
+              has_legal_form: boolean;
+              legal_form_code: string | null;
+              total_pub_count: number;
+            }>
+          >(Prisma.sql`
+            SELECT
+              d.id,
+              d.name_norm,
+              d.raw_name_variants,
+              d.resolved_country,
+              d.has_legal_form,
+              d.legal_form_code,
+              d.total_pub_count
+            FROM patent.assignee_dict d
+            WHERE d.id > ${lastNpReviewId}
+              AND (d.is_natural_person = true OR d.entity_kind = 'natural_person')
+              AND (
+                d.has_legal_form = true
+                OR cardinality(d.raw_name_variants) >= 2
+                OR d.total_pub_count >= ${NAME_ONLY_NATURAL_PERSON_HIGH_VOLUME_THRESHOLD}
+              )
+            ORDER BY d.id ASC
+            LIMIT ${STEP8D_EVAL_PAGE_SIZE}
+          `),
+        txOpts,
+      );
+      if (npPage.length === 0) break;
+      lastNpReviewId = npPage[npPage.length - 1]!.id;
+
+      const suspectById = new Map<
+        number,
+        {
+          readonly id: bigint;
+          readonly resolvedCountry: string;
+          readonly commercialCode: string | null;
+          readonly targetKind: 'corporate' | 'university_institute';
+        }
+      >();
+
+      for (const row of npPage) {
+        const numId = Number(row.id);
+        if (strongNaturalPersonIds?.has(numId)) continue;
+        const variants = Array.isArray(row.raw_name_variants) ? row.raw_name_variants : [];
+        const variantCommercialCode = detectCommercialLegalFormFromVariants(
+          variants,
+          row.resolved_country,
+        );
+        const existingCommercialCode =
+          row.has_legal_form && isCommercialLegalFormCode(row.legal_form_code)
+            ? row.legal_form_code
+            : null;
+        const commercialCode = variantCommercialCode ?? existingCommercialCode;
+        const readCheck = isNonCorporateAssigneeCandidate(
+          row.name_norm,
+          variants,
+          row.resolved_country,
+          commercialCode !== null,
+          row.total_pub_count,
+        );
+        if (commercialCode !== null) {
+          suspectById.set(numId, {
+            id: row.id,
+            resolvedCountry: row.resolved_country,
+            commercialCode,
+            targetKind: 'corporate',
+          });
+        } else if (!readCheck.isNonCorporate || readCheck.kind === 'university_institute') {
+          suspectById.set(numId, {
+            id: row.id,
+            resolvedCountry: row.resolved_country,
+            commercialCode: null,
+            targetKind:
+              readCheck.kind === 'university_institute' ? 'university_institute' : 'corporate',
+          });
+        }
+      }
+
+      if (suspectById.size > 0) {
+        const suspectIds = [...suspectById.values()].map((s) => s.id);
+        // 核对数据库层强证据（自报或本件/同族发明人姓名匹配于无法定形式写法），保护增量重跑中已由 Step 7 晋升的自然人
+        const evidenceRows = await runAsPatentImportWriter(
+          db,
+          async (tx) =>
+            tx.$queryRaw<
+              Array<{
+                dict_id: bigint;
+                assignee_name_raw: string;
+                is_self_assigned: boolean;
+                inv_raw: string | null;
+                inv_harm: string | null;
+              }>
+            >(Prisma.sql`
+              WITH target_pa AS (
+                SELECT
+                  pa.assignee_dict_id AS dict_id,
+                  pa.publication_number,
+                  pa.assignee_name_raw,
+                  p.is_self_assigned,
+                  NULLIF(p.family_id, '') AS family_id
+                FROM patent.publication_assignee pa
+                JOIN patent.publication p ON p.publication_number = pa.publication_number
+                WHERE pa.assignee_dict_id = ANY(${suspectIds}::bigint[])
+              ),
+              target_pubs AS (
+                SELECT DISTINCT dict_id, assignee_name_raw, is_self_assigned, publication_number
+                FROM target_pa
+                UNION
+                SELECT DISTINCT tp.dict_id, tp.assignee_name_raw, tp.is_self_assigned, p2.publication_number
+                FROM target_pa tp
+                JOIN patent.publication p2 ON p2.family_id = tp.family_id
+                WHERE tp.family_id IS NOT NULL
+              )
+              SELECT DISTINCT
+                tp.dict_id,
+                tp.assignee_name_raw,
+                tp.is_self_assigned,
+                pi.name_raw AS inv_raw,
+                pi.name_harmonized AS inv_harm
+              FROM target_pubs tp
+              LEFT JOIN patent.publication_inventor pi
+                ON pi.publication_number = tp.publication_number
+            `),
+          txOpts,
+        );
+
+        const confirmedStrongInDb = new Set<number>();
+        const probeCacheLocal = new Map<string, AssigneeWordSetProbe | null>();
+        for (const ev of evidenceRows) {
+          const numId = Number(ev.dict_id);
+          if (confirmedStrongInDb.has(numId)) continue;
+          const spec = suspectById.get(numId);
+          if (!spec) continue;
+          const cacheKey = `${spec.resolvedCountry}::${ev.assignee_name_raw}`;
+          let probe = probeCacheLocal.get(cacheKey);
+          if (probe === undefined) {
+            probe = prepareAssigneeWordSetProbe(ev.assignee_name_raw, spec.resolvedCountry);
+            probeCacheLocal.set(cacheKey, probe);
+          }
+          if (!probe) continue;
+          if (ev.is_self_assigned) {
+            confirmedStrongInDb.add(numId);
+            continue;
+          }
+          const invList: string[] = [];
+          if (ev.inv_raw) invList.push(ev.inv_raw);
+          if (ev.inv_harm) invList.push(ev.inv_harm);
+          if (
+            invList.length > 0 &&
+            matchesPreparedAssigneeWordSet(probe, invList, npReviewInventorCache)
+          ) {
+            confirmedStrongInDb.add(numId);
+          }
+        }
+
+        for (const [numId, spec] of suspectById.entries()) {
+          if (confirmedStrongInDb.has(numId)) continue;
+          allDemotedNpDictIds.add(spec.id);
+          if (spec.targetKind === 'university_institute') {
+            demotedToUnivIds.push(spec.id);
+          } else {
+            demotedToCorporateRows.push({
+              id: spec.id,
+              legalFormCode: spec.commercialCode,
+            });
+          }
+        }
+      }
+
+      if (npPage.length < STEP8D_EVAL_PAGE_SIZE) break;
+    }
+    npReviewInventorCache.clear();
+
+    if (
+      demotedToCorporateRows.length > 0 ||
+      demotedToUnivIds.length > 0 ||
+      allDemotedNpDictIds.size > 0
+    ) {
+      await runAsPatentImportWriter(
+        db,
+        async (tx) => {
+          for (let i = 0; i < demotedToCorporateRows.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
+            const slice = demotedToCorporateRows.slice(i, i + STEP8D_UPDATE_CHUNK_SIZE);
+            const payload = JSON.stringify(
+              slice.map((item) => ({
+                id: Number(item.id),
+                legal_form_code: item.legalFormCode,
+              })),
+            );
+            await tx.$executeRaw(Prisma.sql`
+              UPDATE patent.assignee_dict d
+              SET entity_kind = 'corporate',
+                  is_natural_person = false,
+                  is_shell_candidate = false,
+                  has_legal_form = CASE
+                    WHEN q.legal_form_code IS NOT NULL THEN true
+                    ELSE d.has_legal_form
+                  END,
+                  legal_form_code = CASE
+                    WHEN q.legal_form_code IS NOT NULL THEN q.legal_form_code
+                    ELSE d.legal_form_code
+                  END,
+                  updated_at = CURRENT_TIMESTAMP
+              FROM jsonb_to_recordset(${payload}::jsonb) AS q(
+                id bigint,
+                legal_form_code varchar(32)
+              )
+              WHERE d.id = q.id
+            `);
+          }
+          for (let i = 0; i < demotedToUnivIds.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
+            const slice = demotedToUnivIds.slice(i, i + STEP8D_UPDATE_CHUNK_SIZE);
+            await tx.$executeRaw(Prisma.sql`
+              UPDATE patent.assignee_dict
+              SET entity_kind = 'university_institute',
+                  is_natural_person = false,
+                  is_shell_candidate = false,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE id = ANY(${slice}::bigint[])
+            `);
+          }
+          if (allDemotedNpDictIds.size > 0) {
+            const demotedArr = [...allDemotedNpDictIds];
+            for (let i = 0; i < demotedArr.length; i += STEP8D_UPDATE_CHUNK_SIZE) {
+              const slice = demotedArr.slice(i, i + STEP8D_UPDATE_CHUNK_SIZE);
+              // 顺序执行三条独立 UPDATE（避免同条 SQL 内数据修改 CTE 共享旧快照，确保重算看到最新的 pa/dict 状态）
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE patent.publication_assignee pa
+                SET is_natural_person = false
+                WHERE pa.assignee_dict_id = ANY(${slice}::bigint[])
+                  AND pa.is_natural_person = true
+              `);
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE patent.publication p
+                SET has_natural_person_assignee = (
+                  p.is_self_assigned
+                  OR EXISTS (
+                    SELECT 1
+                    FROM patent.publication_assignee pa2
+                    WHERE pa2.publication_number = p.publication_number
+                      AND pa2.is_natural_person = true
+                  )
+                )
+                WHERE p.has_natural_person_assignee = true
+                  AND EXISTS (
+                    SELECT 1
+                    FROM patent.publication_assignee pa1
+                    WHERE pa1.publication_number = p.publication_number
+                      AND pa1.assignee_dict_id = ANY(${slice}::bigint[])
+                  )
+              `);
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE patent.benchmark_anchor ba
+                SET has_natural_person_assignee = EXISTS (
+                  SELECT 1
+                  FROM unnest(ba.assignee_dict_ids) AS aid
+                  JOIN patent.assignee_dict d ON d.id = aid AND d.is_natural_person = true
+                )
+                WHERE ba.has_natural_person_assignee = true
+                  AND ba.assignee_dict_ids && ${slice}::bigint[]
+              `);
+            }
+          }
+        },
+        txOpts,
+      );
+    }
+    substepDurationsMs.step8_np_demotion_review = Date.now() - t8dNpReview0;
+
     // 8d-1. 全表确定性壳分类（可升可降，单一真源 evaluateFullTableShellStatus）：
     //       先确保所有 natural_person / university_institute 的 is_shell_candidate=false，
     //       再按键集分页扫描全部候选超集并双向更新 upgrade / downgrade，最后清理所有非壳行的残留穿透列。
@@ -3279,7 +3590,8 @@ export async function runStep8AssigneeDictAggregation(
                 d.entity_kind IN ('ip_holding_shell', 'university_institute')
                 OR d.is_shell_candidate = true
                 OR d.resolved_country = ANY(${allShellJurisdictions}::text[])
-                OR d.legal_form_code IN ('s.a r.l.', 's.a.r.l.', 'b.v.', 'n.v.')
+                OR d.legal_form_code IN ('s.a r.l.', 's.a.r.l.', 'b.v.', 'n.v.', 'ab', 'ab (publ)')
+                OR d.legal_form_code = ANY(${NONPROFIT_PUBLIC_LEGAL_CODES_LIST}::text[])
                 OR d.name_norm ~ ${STEP8D_SHELL_NAME_PREFILTER_REGEX}
                 OR d.name_norm ~ ${STEP8D_UNIV_NAME_PREFILTER_REGEX}
               )
@@ -3290,6 +3602,56 @@ export async function runStep8AssigneeDictAggregation(
       );
       if (page.length === 0) break;
       lastEvalId = page[page.length - 1]!.id;
+
+      // M4：仅对 CH/NL/IE 零本土且外籍全为邻国的极小候选子集，批量查同族共同申请企业所在国别作独立信号
+      const neighborOnlyCheckIds: bigint[] = [];
+      for (const row of page) {
+        const invArr = Array.isArray(row.inventor_countries)
+          ? (row.inventor_countries as InventorCountryCount[])
+          : [];
+        if (findHoldingZeroDomesticNeighborOnlyCountry(row.resolved_country, invArr) !== null) {
+          neighborOnlyCheckIds.push(row.id);
+        }
+      }
+      const familyCoCountriesByDictId = new Map<number, Set<string>>();
+      if (neighborOnlyCheckIds.length > 0) {
+        const coRows = await runAsPatentImportWriter(
+          db,
+          async (tx) =>
+            tx.$queryRaw<Array<{ dict_id: bigint; peer_country: string }>>(Prisma.sql`
+              WITH target_fams AS (
+                SELECT DISTINCT
+                  pa.assignee_dict_id AS dict_id,
+                  NULLIF(p.family_id, '') AS family_id
+                FROM patent.publication_assignee pa
+                JOIN patent.publication p ON p.publication_number = pa.publication_number
+                WHERE pa.assignee_dict_id = ANY(${neighborOnlyCheckIds}::bigint[])
+                  AND NULLIF(p.family_id, '') IS NOT NULL
+              )
+              SELECT DISTINCT
+                tf.dict_id,
+                d2.resolved_country AS peer_country
+              FROM target_fams tf
+              JOIN patent.publication p2 ON p2.family_id = tf.family_id
+              JOIN patent.publication_assignee pa2 ON pa2.publication_number = p2.publication_number
+              JOIN patent.assignee_dict d2 ON d2.id = pa2.assignee_dict_id
+              WHERE d2.id <> tf.dict_id
+                AND d2.entity_kind = 'corporate'
+                AND d2.is_shell_candidate = false
+                AND d2.resolved_country <> ''
+            `),
+          txOpts,
+        );
+        for (const cr of coRows) {
+          const idNum = Number(cr.dict_id);
+          let set = familyCoCountriesByDictId.get(idNum);
+          if (!set) {
+            set = new Set<string>();
+            familyCoCountriesByDictId.set(idNum, set);
+          }
+          set.add(cr.peer_country);
+        }
+      }
 
       for (const row of page) {
         const invArr = Array.isArray(row.inventor_countries)
@@ -3303,6 +3665,7 @@ export async function runStep8AssigneeDictAggregation(
           legalFormCode: row.legal_form_code,
           entityKind: row.entity_kind,
           inventorCountries: invArr,
+          familyCoAssigneeCountries: familyCoCountriesByDictId.get(Number(row.id)),
         });
         if (evaluated.entityKind === 'university_institute') {
           if (row.entity_kind !== 'university_institute' || row.is_shell_candidate) {
@@ -4339,6 +4702,10 @@ export async function loadSnapshotsIntoDatabase(
   const billingMonth = currentBillingMonth();
   const stepDurationsMs: Record<string, number> = {};
 
+  // S5：导入启动即预热并校验 ROR 与 Unihan 离线词表，缺失时立即失败，绝不静默降级
+  warmupRorNonCompanyIndex();
+  warmupCjkReadingsIndex();
+
   // 1. 严格校验 SHA256SUMS（拒绝任何未列入清单的 *.parquet，强制要求主快照含 publication + citation_edge）
   const verifiedMainFiles = verifySnapshotManifest(mainSnapshotDir, {
     requireMainTables: true,
@@ -4584,7 +4951,10 @@ export async function loadSnapshotsIntoDatabase(
   const activeSyncId = syncRunId!;
   const dictIdCache = new Map<string, number>();
   const dictKnownNaturalPersonIds = new Set<number>();
+  const dictKnownStrongNaturalPersonIds = new Set<number>();
+  const dictKnownCommercialLegalFormIds = new Set<number>();
   const dictKnownUniversityIds = new Set<number>();
+  const demotedNameOnlyNaturalPersonIds = new Set<bigint>();
 
   let publicationsLoaded = 0;
   let publicationAssigneesLoaded = 0;
@@ -4758,11 +5128,15 @@ export async function loadSnapshotsIntoDatabase(
         has_legal_form: boolean;
         entity_kind: PatentEntityKind;
         is_natural_person: boolean;
+        natural_person_strong: boolean;
+        had_demoted_name_only_np: boolean;
         is_shell_candidate: boolean;
         raw_name_variants: Set<string>;
       }
     >();
-    const pendingDictNaturalPersonUpgradeIds = new Set<number>();
+    const pendingDictStrongNpUpgradeIds = new Set<number>();
+    const pendingDictNameOnlyNpUpgradeIds = new Set<number>();
+    const pendingDictCommercialFormUpgradeById = new Map<number, string>();
     const pendingDictUniversityUpgradeIds = new Set<number>();
     // 当前批次引用的字典键本地映射（不受 dictIdCache 容量淘汰影响，保证同一批内引用的键 100% 可解析）
     const batchResolvedDictIds = new Map<string, number>();
@@ -5028,7 +5402,20 @@ export async function loadSnapshotsIntoDatabase(
       const invInsertBatch = pendingInvInsert;
       const invUpsertBatch = pendingInvUpsert;
       const batchDictIds = new Map(batchResolvedDictIds);
-      const npUpgradeIds = [...pendingDictNaturalPersonUpgradeIds];
+      const strongNpUpgradeIds = [...pendingDictStrongNpUpgradeIds];
+      const strongNpUpgradeSet = new Set(strongNpUpgradeIds);
+      const nameOnlyNpUpgradeIds = [...pendingDictNameOnlyNpUpgradeIds];
+      const commercialFormUpgrades = [...pendingDictCommercialFormUpgradeById.entries()].map(
+        ([id, legal_form_code]) => ({
+          id,
+          legal_form_code,
+          can_demote_np:
+            opts.clearsUnloggedData &&
+            !dictKnownStrongNaturalPersonIds.has(id) &&
+            !strongNpUpgradeSet.has(id),
+        }),
+      );
+      const commercialFormUpgradeIdSet = new Set(commercialFormUpgrades.map((item) => item.id));
       const univUpgradeIds = [...pendingDictUniversityUpgradeIds];
       const dictBatch = [...pendingDictSpecByKey.entries()].map(([dictKey, v]) => ({
         dictKey,
@@ -5041,9 +5428,12 @@ export async function loadSnapshotsIntoDatabase(
         has_legal_form: v.has_legal_form,
         entity_kind: v.entity_kind,
         is_natural_person: v.is_natural_person,
+        natural_person_strong: v.natural_person_strong,
+        had_demoted_name_only_np: v.had_demoted_name_only_np,
         is_shell_candidate: v.is_shell_candidate,
         raw_name_variants: [...v.raw_name_variants].slice(0, 16),
       }));
+      const dictSpecByKeyInBatch = new Map(dictBatch.map((item) => [item.dictKey, item]));
 
       pendingPubsInsert = [];
       pendingPubsUpsert = [];
@@ -5053,18 +5443,27 @@ export async function loadSnapshotsIntoDatabase(
       pendingInvUpsert = [];
       batchSeenPubs.clear();
       pendingDictSpecByKey.clear();
-      pendingDictNaturalPersonUpgradeIds.clear();
+      pendingDictStrongNpUpgradeIds.clear();
+      pendingDictNameOnlyNpUpgradeIds.clear();
+      pendingDictCommercialFormUpgradeById.clear();
       pendingDictUniversityUpgradeIds.clear();
       batchResolvedDictIds.clear();
 
       await runAsPatentImportWriter(db, async (tx) => {
         if (dictBatch.length > 0) {
           dictUpsertsSent += dictBatch.length;
-          const dictPayload = JSON.stringify(
-            dictBatch.map(({ dictKey: _dk, ...rest }) => rest),
-          );
           // 全量清空装载且字典缓存从未淘汰过时，pendingDictSpecByKey 中全部为首次出现的键，走纯 INSERT（零冲突开销）
           if (opts.clearsUnloggedData && dictCacheEvictions === 0) {
+            const dictPayload = JSON.stringify(
+              dictBatch.map(
+                ({
+                  dictKey: _dk,
+                  natural_person_strong: _strong,
+                  had_demoted_name_only_np: _demoted,
+                  ...rest
+                }) => rest,
+              ),
+            );
             const insertedDicts = await tx.$queryRaw<
               Array<{
                 id: bigint;
@@ -5072,6 +5471,8 @@ export async function loadSnapshotsIntoDatabase(
                 resolved_country: string;
                 is_natural_person: boolean;
                 entity_kind: PatentEntityKind;
+                has_legal_form: boolean;
+                legal_form_code: string | null;
               }>
             >(Prisma.sql`
               INSERT INTO patent.assignee_dict (
@@ -5104,16 +5505,28 @@ export async function loadSnapshotsIntoDatabase(
                 is_shell_candidate boolean,
                 raw_name_variants text[]
               )
-              RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind
+              RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind, has_legal_form, legal_form_code
             `);
             for (const row of insertedDicts) {
               const dk = `${row.name_norm}::${row.resolved_country}`;
               const numId = Number(row.id);
+              const spec = dictSpecByKeyInBatch.get(dk);
               batchDictIds.set(dk, numId);
+              if (row.has_legal_form && isCommercialLegalFormCode(row.legal_form_code)) {
+                dictKnownCommercialLegalFormIds.add(numId);
+              }
               if (row.is_natural_person) {
                 dictKnownNaturalPersonIds.add(numId);
-              } else if (row.entity_kind === 'university_institute') {
-                dictKnownUniversityIds.add(numId);
+                if (spec?.natural_person_strong) {
+                  dictKnownStrongNaturalPersonIds.add(numId);
+                }
+              } else {
+                if (row.entity_kind === 'university_institute') {
+                  dictKnownUniversityIds.add(numId);
+                }
+                if (spec?.had_demoted_name_only_np) {
+                  demotedNameOnlyNaturalPersonIds.add(row.id);
+                }
               }
               if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
                 dictCacheEvictions += 1;
@@ -5123,103 +5536,325 @@ export async function loadSnapshotsIntoDatabase(
               }
             }
           } else {
-            const upsertedDicts = await tx.$queryRaw<
-              Array<{
-                id: bigint;
-                name_norm: string;
-                resolved_country: string;
-                is_natural_person: boolean;
-                entity_kind: PatentEntityKind;
-                was_conflict: boolean;
-              }>
-            >(Prisma.sql`
-              INSERT INTO patent.assignee_dict (
-                name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
-                group_brand_stem, legal_form_code, has_legal_form,
-                entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
-              )
-              SELECT
-                r.name_norm,
-                r.name_norm_ascii_fold,
-                r.resolved_country,
-                r.blocking_key,
-                r.group_brand_stem,
-                r.legal_form_code,
-                r.has_legal_form,
-                r.entity_kind,
-                r.is_natural_person,
-                r.is_shell_candidate,
-                r.raw_name_variants
-              FROM jsonb_to_recordset(${dictPayload}::jsonb) AS r(
-                name_norm text,
-                name_norm_ascii_fold text,
-                resolved_country varchar(4),
-                blocking_key varchar(16),
-                group_brand_stem text,
-                legal_form_code varchar(32),
-                has_legal_form boolean,
-                entity_kind text,
-                is_natural_person boolean,
-                is_shell_candidate boolean,
-                raw_name_variants text[]
-              )
-              ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
-                has_legal_form = (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form),
-                legal_form_code = COALESCE(patent.assignee_dict.legal_form_code, EXCLUDED.legal_form_code),
-                entity_kind = CASE
-                  WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN 'natural_person'
-                  WHEN (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form) THEN
-                    CASE
-                      WHEN patent.assignee_dict.entity_kind = 'university_institute' THEN 'corporate'
-                      ELSE patent.assignee_dict.entity_kind
-                    END
-                  WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN 'university_institute'
-                  ELSE patent.assignee_dict.entity_kind
-                END,
-                is_natural_person = (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person),
-                is_shell_candidate = CASE
-                  WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN false
-                  WHEN NOT (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form)
-                    AND (patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute') THEN false
-                  ELSE patent.assignee_dict.is_shell_candidate
-                END,
-                updated_at = CURRENT_TIMESTAMP
-              RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind, (xmax <> 0) AS was_conflict
-            `);
-            for (const row of upsertedDicts) {
-              if (row.was_conflict) {
-                dictUpsertConflicts += 1;
-              }
-              const dk = `${row.name_norm}::${row.resolved_country}`;
-              const numId = Number(row.id);
-              batchDictIds.set(dk, numId);
-              if (row.is_natural_person) {
+            const strongNpDictBatch = dictBatch.filter((d) => d.natural_person_strong);
+            const otherDictBatch = dictBatch.filter((d) => !d.natural_person_strong);
+
+            if (strongNpDictBatch.length > 0) {
+              const strongPayload = JSON.stringify(
+                strongNpDictBatch.map(
+                  ({
+                    dictKey: _dk,
+                    natural_person_strong: _strong,
+                    had_demoted_name_only_np: _demoted,
+                    ...rest
+                  }) => rest,
+                ),
+              );
+              const upsertedStrong = await tx.$queryRaw<
+                Array<{
+                  id: bigint;
+                  name_norm: string;
+                  resolved_country: string;
+                  is_natural_person: boolean;
+                  entity_kind: PatentEntityKind;
+                  has_legal_form: boolean;
+                  legal_form_code: string | null;
+                  was_conflict: boolean;
+                }>
+              >(Prisma.sql`
+                INSERT INTO patent.assignee_dict (
+                  name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
+                  group_brand_stem, legal_form_code, has_legal_form,
+                  entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
+                )
+                SELECT
+                  r.name_norm,
+                  r.name_norm_ascii_fold,
+                  r.resolved_country,
+                  r.blocking_key,
+                  r.group_brand_stem,
+                  r.legal_form_code,
+                  r.has_legal_form,
+                  r.entity_kind,
+                  r.is_natural_person,
+                  r.is_shell_candidate,
+                  r.raw_name_variants
+                FROM jsonb_to_recordset(${strongPayload}::jsonb) AS r(
+                  name_norm text,
+                  name_norm_ascii_fold text,
+                  resolved_country varchar(4),
+                  blocking_key varchar(16),
+                  group_brand_stem text,
+                  legal_form_code varchar(32),
+                  has_legal_form boolean,
+                  entity_kind text,
+                  is_natural_person boolean,
+                  is_shell_candidate boolean,
+                  raw_name_variants text[]
+                )
+                ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
+                  has_legal_form = (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form),
+                  legal_form_code = CASE
+                    WHEN EXCLUDED.legal_form_code = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]) THEN EXCLUDED.legal_form_code
+                    ELSE COALESCE(patent.assignee_dict.legal_form_code, EXCLUDED.legal_form_code)
+                  END,
+                  entity_kind = 'natural_person',
+                  is_natural_person = true,
+                  is_shell_candidate = false,
+                  updated_at = CURRENT_TIMESTAMP
+                RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind, has_legal_form, legal_form_code, (xmax <> 0) AS was_conflict
+              `);
+              for (const row of upsertedStrong) {
+                if (row.was_conflict) {
+                  dictUpsertConflicts += 1;
+                }
+                const dk = `${row.name_norm}::${row.resolved_country}`;
+                const numId = Number(row.id);
+                batchDictIds.set(dk, numId);
                 dictKnownNaturalPersonIds.add(numId);
-              } else if (row.entity_kind === 'university_institute') {
-                dictKnownUniversityIds.add(numId);
+                dictKnownStrongNaturalPersonIds.add(numId);
+                demotedNameOnlyNaturalPersonIds.delete(row.id);
+                if (row.has_legal_form && isCommercialLegalFormCode(row.legal_form_code)) {
+                  dictKnownCommercialLegalFormIds.add(numId);
+                }
+                if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
+                  dictCacheEvictions += 1;
+                }
+                if (dictIdCache.size > dictCachePeakSize) {
+                  dictCachePeakSize = dictIdCache.size;
+                }
               }
-              if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
-                dictCacheEvictions += 1;
+            }
+
+            if (otherDictBatch.length > 0) {
+              const otherPayload = JSON.stringify(
+                otherDictBatch.map(
+                  ({
+                    dictKey: _dk,
+                    natural_person_strong: _strong,
+                    had_demoted_name_only_np: _demoted,
+                    ...rest
+                  }) => rest,
+                ),
+              );
+              const upsertedOther = await tx.$queryRaw<
+                Array<{
+                  id: bigint;
+                  name_norm: string;
+                  resolved_country: string;
+                  is_natural_person: boolean;
+                  entity_kind: PatentEntityKind;
+                  has_legal_form: boolean;
+                  legal_form_code: string | null;
+                  was_conflict: boolean;
+                }>
+              >(Prisma.sql`
+                INSERT INTO patent.assignee_dict (
+                  name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
+                  group_brand_stem, legal_form_code, has_legal_form,
+                  entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
+                )
+                SELECT
+                  r.name_norm,
+                  r.name_norm_ascii_fold,
+                  r.resolved_country,
+                  r.blocking_key,
+                  r.group_brand_stem,
+                  r.legal_form_code,
+                  r.has_legal_form,
+                  r.entity_kind,
+                  r.is_natural_person,
+                  r.is_shell_candidate,
+                  r.raw_name_variants
+                FROM jsonb_to_recordset(${otherPayload}::jsonb) AS r(
+                  name_norm text,
+                  name_norm_ascii_fold text,
+                  resolved_country varchar(4),
+                  blocking_key varchar(16),
+                  group_brand_stem text,
+                  legal_form_code varchar(32),
+                  has_legal_form boolean,
+                  entity_kind text,
+                  is_natural_person boolean,
+                  is_shell_candidate boolean,
+                  raw_name_variants text[]
+                )
+                ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
+                  has_legal_form = (patent.assignee_dict.has_legal_form OR EXCLUDED.has_legal_form),
+                  legal_form_code = CASE
+                    WHEN EXCLUDED.legal_form_code = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]) THEN EXCLUDED.legal_form_code
+                    ELSE COALESCE(patent.assignee_dict.legal_form_code, EXCLUDED.legal_form_code)
+                  END,
+                  entity_kind = CASE
+                    WHEN patent.assignee_dict.is_natural_person THEN 'natural_person'
+                    WHEN (
+                      (patent.assignee_dict.has_legal_form AND COALESCE(patent.assignee_dict.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                      OR (EXCLUDED.has_legal_form AND COALESCE(EXCLUDED.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                    ) THEN
+                      CASE
+                        WHEN patent.assignee_dict.entity_kind = 'university_institute' THEN 'corporate'
+                        ELSE patent.assignee_dict.entity_kind
+                      END
+                    WHEN EXCLUDED.is_natural_person THEN 'natural_person'
+                    WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN 'university_institute'
+                    ELSE patent.assignee_dict.entity_kind
+                  END,
+                  is_natural_person = CASE
+                    WHEN patent.assignee_dict.is_natural_person THEN true
+                    WHEN (
+                      (patent.assignee_dict.has_legal_form AND COALESCE(patent.assignee_dict.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                      OR (EXCLUDED.has_legal_form AND COALESCE(EXCLUDED.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                    ) THEN false
+                    ELSE EXCLUDED.is_natural_person
+                  END,
+                  is_shell_candidate = CASE
+                    WHEN patent.assignee_dict.is_natural_person THEN false
+                    WHEN (
+                      (patent.assignee_dict.has_legal_form AND COALESCE(patent.assignee_dict.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                      OR (EXCLUDED.has_legal_form AND COALESCE(EXCLUDED.legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+                    ) THEN patent.assignee_dict.is_shell_candidate
+                    WHEN EXCLUDED.is_natural_person
+                      OR patent.assignee_dict.entity_kind = 'university_institute'
+                      OR EXCLUDED.entity_kind = 'university_institute' THEN false
+                    ELSE patent.assignee_dict.is_shell_candidate
+                  END,
+                  updated_at = CURRENT_TIMESTAMP
+                RETURNING id, name_norm, resolved_country, is_natural_person, entity_kind, has_legal_form, legal_form_code, (xmax <> 0) AS was_conflict
+              `);
+              const conflictDemoteIds: bigint[] = [];
+              for (const row of upsertedOther) {
+                if (row.was_conflict) {
+                  dictUpsertConflicts += 1;
+                }
+                const dk = `${row.name_norm}::${row.resolved_country}`;
+                const numId = Number(row.id);
+                const spec = dictSpecByKeyInBatch.get(dk);
+                const rowHasCommercial =
+                  row.has_legal_form && isCommercialLegalFormCode(row.legal_form_code);
+                batchDictIds.set(dk, numId);
+                if (rowHasCommercial) {
+                  dictKnownCommercialLegalFormIds.add(numId);
+                }
+                if (
+                  row.was_conflict &&
+                  row.is_natural_person &&
+                  rowHasCommercial &&
+                  opts.clearsUnloggedData &&
+                  !dictKnownStrongNaturalPersonIds.has(numId)
+                ) {
+                  conflictDemoteIds.push(row.id);
+                  dictKnownNaturalPersonIds.delete(numId);
+                  demotedNameOnlyNaturalPersonIds.add(row.id);
+                } else if (row.is_natural_person) {
+                  dictKnownNaturalPersonIds.add(numId);
+                } else {
+                  if (row.entity_kind === 'university_institute') {
+                    dictKnownUniversityIds.add(numId);
+                  }
+                  if (spec && (spec.is_natural_person || spec.had_demoted_name_only_np)) {
+                    demotedNameOnlyNaturalPersonIds.add(row.id);
+                  }
+                }
+                if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
+                  dictCacheEvictions += 1;
+                }
+                if (dictIdCache.size > dictCachePeakSize) {
+                  dictCachePeakSize = dictIdCache.size;
+                }
               }
-              if (dictIdCache.size > dictCachePeakSize) {
-                dictCachePeakSize = dictIdCache.size;
+              if (conflictDemoteIds.length > 0) {
+                await tx.$executeRaw(Prisma.sql`
+                  UPDATE patent.assignee_dict
+                  SET entity_kind = 'corporate',
+                      is_natural_person = false,
+                      is_shell_candidate = false,
+                      updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ANY(${conflictDemoteIds}::bigint[])
+                `);
               }
             }
           }
         }
 
-        if (npUpgradeIds.length > 0) {
+        if (commercialFormUpgrades.length > 0) {
+          const commUpgradePayload = JSON.stringify(commercialFormUpgrades);
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.assignee_dict d
+            SET has_legal_form = true,
+                legal_form_code = q.legal_form_code,
+                entity_kind = CASE
+                  WHEN d.is_natural_person AND q.can_demote_np THEN 'corporate'
+                  WHEN d.entity_kind = 'university_institute' THEN 'corporate'
+                  ELSE d.entity_kind
+                END,
+                is_natural_person = CASE
+                  WHEN d.is_natural_person AND q.can_demote_np THEN false
+                  ELSE d.is_natural_person
+                END,
+                is_shell_candidate = CASE
+                  WHEN d.is_natural_person AND q.can_demote_np THEN false
+                  ELSE d.is_shell_candidate
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            FROM jsonb_to_recordset(${commUpgradePayload}::jsonb) AS q(
+              id bigint,
+              legal_form_code varchar(32),
+              can_demote_np boolean
+            )
+            WHERE d.id = q.id
+          `);
+          for (const item of commercialFormUpgrades) {
+            dictKnownCommercialLegalFormIds.add(item.id);
+            if (item.can_demote_np && dictKnownNaturalPersonIds.has(item.id)) {
+              dictKnownNaturalPersonIds.delete(item.id);
+              demotedNameOnlyNaturalPersonIds.add(BigInt(item.id));
+            }
+          }
+        }
+
+        if (strongNpUpgradeIds.length > 0) {
           await tx.$executeRaw(Prisma.sql`
             UPDATE patent.assignee_dict
             SET entity_kind = 'natural_person',
                 is_natural_person = true,
                 is_shell_candidate = false,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = ANY(${npUpgradeIds}::bigint[])
+            WHERE id = ANY(${strongNpUpgradeIds}::bigint[])
               AND is_natural_person = false
           `);
-          for (const id of npUpgradeIds) {
+          for (const id of strongNpUpgradeIds) {
             dictKnownNaturalPersonIds.add(id);
+            dictKnownStrongNaturalPersonIds.add(id);
+            demotedNameOnlyNaturalPersonIds.delete(BigInt(id));
+          }
+        }
+
+        const filteredNameOnlyNpUpgradeIds = nameOnlyNpUpgradeIds.filter(
+          (id) =>
+            !strongNpUpgradeSet.has(id) &&
+            !commercialFormUpgradeIdSet.has(id) &&
+            !dictKnownCommercialLegalFormIds.has(id),
+        );
+        if (filteredNameOnlyNpUpgradeIds.length > 0) {
+          const upgradedNameOnlyRows = await tx.$queryRaw<Array<{ id: bigint }>>(Prisma.sql`
+            UPDATE patent.assignee_dict
+            SET entity_kind = 'natural_person',
+                is_natural_person = true,
+                is_shell_candidate = false,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(${filteredNameOnlyNpUpgradeIds}::bigint[])
+              AND is_natural_person = false
+              AND NOT (has_legal_form = true AND COALESCE(legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
+            RETURNING id
+          `);
+          const upgradedSet = new Set(upgradedNameOnlyRows.map((r) => Number(r.id)));
+          for (const id of filteredNameOnlyNpUpgradeIds) {
+            if (upgradedSet.has(id)) {
+              dictKnownNaturalPersonIds.add(id);
+            } else if (!dictKnownNaturalPersonIds.has(id)) {
+              dictKnownCommercialLegalFormIds.add(id);
+              demotedNameOnlyNaturalPersonIds.add(BigInt(id));
+            }
           }
         }
 
@@ -5231,7 +5866,7 @@ export async function loadSnapshotsIntoDatabase(
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ANY(${univUpgradeIds}::bigint[])
               AND is_natural_person = false
-              AND has_legal_form = false
+              AND NOT (has_legal_form = true AND COALESCE(legal_form_code, '') = ANY(${COMMERCIAL_LEGAL_CODES_LIST}::text[]))
               AND entity_kind <> 'university_institute'
           `);
           for (const id of univUpgradeIds) {
@@ -5462,9 +6097,11 @@ export async function loadSnapshotsIntoDatabase(
                 resolved_country: string;
                 is_natural_person: boolean;
                 entity_kind: PatentEntityKind;
+                has_legal_form: boolean;
+                legal_form_code: string | null;
               }>
             >(Prisma.sql`
-              SELECT d.id, d.name_norm, d.resolved_country, d.is_natural_person, d.entity_kind
+              SELECT d.id, d.name_norm, d.resolved_country, d.is_natural_person, d.entity_kind, d.has_legal_form, d.legal_form_code
               FROM patent.assignee_dict d
               JOIN jsonb_to_recordset(${missingPayload}::jsonb) AS q(
                 name_norm text,
@@ -5475,6 +6112,9 @@ export async function loadSnapshotsIntoDatabase(
               const dk = `${row.name_norm}::${row.resolved_country}`;
               const numId = Number(row.id);
               batchDictIds.set(dk, numId);
+              if (row.has_legal_form && isCommercialLegalFormCode(row.legal_form_code)) {
+                dictKnownCommercialLegalFormIds.add(numId);
+              }
               if (row.is_natural_person) {
                 dictKnownNaturalPersonIds.add(numId);
               } else if (row.entity_kind === 'university_institute') {
@@ -5792,34 +6432,66 @@ export async function loadSnapshotsIntoDatabase(
               matchesPublicationInventor: matchesInventorExact,
               inventorNames: pubInventorNameList,
             });
+            const isStrongNaturalPerson =
+              norm.isNaturalPerson &&
+              (norm.naturalPersonSource === 'inventor_match' ||
+                norm.naturalPersonSource === 'self_assigned');
+            const hasIncomingCommercialForm =
+              norm.hasLegalForm && isCommercialLegalFormCode(norm.legalFormCode);
             const loadEntityKind: PatentEntityKind = norm.isNaturalPerson
               ? 'natural_person'
               : norm.entityKind === 'university_institute'
                 ? 'university_institute'
                 : 'corporate';
-            if (norm.isNaturalPerson) {
-              hasNaturalPersonAssignee = true;
-            }
+            let effectiveIsNaturalPerson = norm.isNaturalPerson;
 
             const dictKey = `${norm.nameNorm}::${norm.resolvedCountry}`;
             if (seenSeqKeys.has(dictKey)) continue;
             seenSeqKeys.add(dictKey);
 
             // 若已在缓存中，立即将 ID 钉入本批本地映射，避免反复回库 upsert；
-            // 仅当缓存命中的主体此前尚未标记为自然人或高校且本次命中对应规则时，记入轻量级定向 UPDATE 集合，
-            // 保证跨批次缓存命中与 ON CONFLICT 合并规则一致（natural_person > university_institute > corporate）。
+            // B1 优先级：强证据 natural_person（发明人匹配/自报）> 商业法定形式（corporate）> name_only natural_person / university_institute > 普通 corporate。
             const cachedDictId = dictIdCache.get(dictKey);
             if (cachedDictId !== undefined && cachedDictId > 0) {
               dictCacheHits += 1;
               touchBoundedCacheIfFull(dictIdCache, dictKey, cachedDictId, maxDictCacheSize);
               batchResolvedDictIds.set(dictKey, cachedDictId);
-              if (norm.isNaturalPerson && !dictKnownNaturalPersonIds.has(cachedDictId)) {
-                pendingDictNaturalPersonUpgradeIds.add(cachedDictId);
+              if (isStrongNaturalPerson) {
+                dictKnownStrongNaturalPersonIds.add(cachedDictId);
+                demotedNameOnlyNaturalPersonIds.delete(BigInt(cachedDictId));
+                if (!dictKnownNaturalPersonIds.has(cachedDictId)) {
+                  pendingDictStrongNpUpgradeIds.add(cachedDictId);
+                }
+              } else if (hasIncomingCommercialForm && norm.legalFormCode) {
+                if (
+                  !dictKnownCommercialLegalFormIds.has(cachedDictId) ||
+                  (dictKnownNaturalPersonIds.has(cachedDictId) &&
+                    !dictKnownStrongNaturalPersonIds.has(cachedDictId))
+                ) {
+                  pendingDictCommercialFormUpgradeById.set(cachedDictId, norm.legalFormCode);
+                }
+                if (
+                  dictKnownNaturalPersonIds.has(cachedDictId) &&
+                  !dictKnownStrongNaturalPersonIds.has(cachedDictId)
+                ) {
+                  demotedNameOnlyNaturalPersonIds.add(BigInt(cachedDictId));
+                }
+              } else if (norm.isNaturalPerson) {
+                const alreadyCommercial =
+                  (dictKnownCommercialLegalFormIds.has(cachedDictId) ||
+                    pendingDictCommercialFormUpgradeById.has(cachedDictId)) &&
+                  !dictKnownStrongNaturalPersonIds.has(cachedDictId);
+                if (alreadyCommercial) {
+                  effectiveIsNaturalPerson = false;
+                } else if (!dictKnownNaturalPersonIds.has(cachedDictId)) {
+                  pendingDictNameOnlyNpUpgradeIds.add(cachedDictId);
+                }
               } else if (
-                !norm.isNaturalPerson &&
                 loadEntityKind === 'university_institute' &&
                 !dictKnownNaturalPersonIds.has(cachedDictId) &&
-                !dictKnownUniversityIds.has(cachedDictId)
+                !dictKnownUniversityIds.has(cachedDictId) &&
+                !dictKnownCommercialLegalFormIds.has(cachedDictId) &&
+                !pendingDictCommercialFormUpgradeById.has(cachedDictId)
               ) {
                 pendingDictUniversityUpgradeIds.add(cachedDictId);
               }
@@ -5832,23 +6504,47 @@ export async function loadSnapshotsIntoDatabase(
                 }
                 if (norm.hasLegalForm) {
                   existingPending.has_legal_form = true;
-                  if (!existingPending.legal_form_code && norm.legalFormCode) {
+                  if (
+                    norm.legalFormCode &&
+                    (!existingPending.legal_form_code ||
+                      isCommercialLegalFormCode(norm.legalFormCode))
+                  ) {
                     existingPending.legal_form_code = norm.legalFormCode;
                   }
                 }
-                if (norm.isNaturalPerson && !existingPending.is_natural_person) {
+                const existingHasCommercial =
+                  existingPending.has_legal_form &&
+                  isCommercialLegalFormCode(existingPending.legal_form_code);
+                if (isStrongNaturalPerson) {
+                  existingPending.natural_person_strong = true;
                   existingPending.is_natural_person = true;
                   existingPending.entity_kind = 'natural_person';
                   existingPending.is_shell_candidate = false;
-                } else if (!existingPending.is_natural_person) {
-                  if (existingPending.has_legal_form) {
-                    if (existingPending.entity_kind === 'university_institute') {
-                      existingPending.entity_kind = 'corporate';
-                    }
-                  } else if (loadEntityKind === 'university_institute') {
-                    existingPending.entity_kind = 'university_institute';
+                  existingPending.had_demoted_name_only_np = false;
+                } else if (existingPending.natural_person_strong) {
+                  // 强证据自然人不受后续商业后缀或普通变体降级
+                } else if (existingHasCommercial) {
+                  if (existingPending.is_natural_person) {
+                    existingPending.is_natural_person = false;
+                    existingPending.entity_kind = 'corporate';
                     existingPending.is_shell_candidate = false;
+                    existingPending.had_demoted_name_only_np = true;
+                  } else if (existingPending.entity_kind === 'university_institute') {
+                    existingPending.entity_kind = 'corporate';
                   }
+                  if (norm.isNaturalPerson) {
+                    effectiveIsNaturalPerson = false;
+                  }
+                } else if (norm.isNaturalPerson) {
+                  existingPending.is_natural_person = true;
+                  existingPending.entity_kind = 'natural_person';
+                  existingPending.is_shell_candidate = false;
+                } else if (
+                  !existingPending.is_natural_person &&
+                  loadEntityKind === 'university_institute'
+                ) {
+                  existingPending.entity_kind = 'university_institute';
+                  existingPending.is_shell_candidate = false;
                 }
               } else {
                 dictCacheMisses += 1;
@@ -5862,10 +6558,16 @@ export async function loadSnapshotsIntoDatabase(
                   has_legal_form: norm.hasLegalForm,
                   entity_kind: loadEntityKind,
                   is_natural_person: norm.isNaturalPerson,
+                  natural_person_strong: isStrongNaturalPerson,
+                  had_demoted_name_only_np: false,
                   is_shell_candidate: false,
                   raw_name_variants: new Set([entry.rawName]),
                 });
               }
+            }
+
+            if (effectiveIsNaturalPerson) {
+              hasNaturalPersonAssignee = true;
             }
 
             const targetPaArr = usePureInsert ? pendingPaInsert : pendingPaUpsert;
@@ -5876,7 +6578,7 @@ export async function loadSnapshotsIntoDatabase(
               assignee_source: entry.source,
               assignee_name_raw: entry.rawName,
               assignee_country_raw: norm.resolvedCountry,
-              is_natural_person: norm.isNaturalPerson,
+              is_natural_person: effectiveIsNaturalPerson,
               publication_date: pubDate,
               filing_date: filingDate,
             });
@@ -6217,8 +6919,16 @@ export async function loadSnapshotsIntoDatabase(
               countryCode: ah.country_code,
             });
             normsSet.add(norm.nameNorm);
-            dictKeysSet.add(`${norm.nameNorm}::${norm.resolvedCountry}`);
-            if (norm.isNaturalPerson) hasNaturalPerson = true;
+            const dk = `${norm.nameNorm}::${norm.resolvedCountry}`;
+            dictKeysSet.add(dk);
+            const cachedBenchDictId = dictIdCache.get(dk);
+            const suppressedByCommercial =
+              cachedBenchDictId !== undefined &&
+              cachedBenchDictId > 0 &&
+              norm.naturalPersonSource === 'name_only' &&
+              dictKnownCommercialLegalFormIds.has(cachedBenchDictId) &&
+              !dictKnownStrongNaturalPersonIds.has(cachedBenchDictId);
+            if (norm.isNaturalPerson && !suppressedByCommercial) hasNaturalPerson = true;
           }
 
           const primaryCpc =
@@ -6259,6 +6969,7 @@ export async function loadSnapshotsIntoDatabase(
     }
     dictIdCache.clear();
     dictKnownNaturalPersonIds.clear();
+    dictKnownCommercialLegalFormIds.clear();
     dictKnownUniversityIds.clear();
 
     // 6. 流式装载 citation_edge（列式 UNNEST + 全量 Bloom Filter 纯 INSERT 路径 + 极少数重复边 ON CONFLICT DO NOTHING 兜底）
@@ -6626,8 +7337,8 @@ export async function loadSnapshotsIntoDatabase(
     }
 
     // 7. 必修 4 第 5 点 + M4 修复（跨同族/跨文献自然人无序词集合补标）：
-    //    集合式单遍扫描全部 2～3 词、无法定后缀的疑似个人主体（彻底消除逐页循环全表扫描），
-    //    核对其与本件或同族任一发明人词集合是否相同（忽略顺序），命中则统一升级为 natural_person。
+    //    集合式单遍扫描全部 2～8 词（实词 2～6 词）及 2～5 字非 ASCII、无法定后缀的疑似个人主体（彻底消除逐页循环全表扫描），
+    //    核对其与本件或同族任一发明人词集合是否相同（忽略顺序，含 Unihan 跨文字拼音/假名比对），命中则统一升级为 natural_person。
     //    S1：在 Step 7 事务运行期间通过独立短连接逐阶段刷新 heartbeat_at 并输出进度日志（不动咨询锁连接，单连接池亦不死锁）。
     const step7StartMs = Date.now();
     const bulkAggTxOpts: WriterTransactionOptions = {
@@ -6699,6 +7410,10 @@ export async function loadSnapshotsIntoDatabase(
     }
 
     const promotedNaturalPersonIds = step7Scan.promotedIds;
+    for (const id of promotedNaturalPersonIds) {
+      dictKnownStrongNaturalPersonIds.add(id);
+      demotedNameOnlyNaturalPersonIds.delete(BigInt(id));
+    }
     await refreshSyncRunHeartbeat(db, activeSyncId);
     lastHeartbeatMs = Date.now();
 
@@ -6809,7 +7524,11 @@ export async function loadSnapshotsIntoDatabase(
       lockDatabaseUrl: opts.lockDatabaseUrl,
       txOpts: bulkAggTxOpts,
       targetPaRowsPerChunk: opts.step8TargetPaRowsPerChunk,
+      strongNaturalPersonIds: dictKnownStrongNaturalPersonIds,
+      demotedNameOnlyNaturalPersonIds,
     });
+    dictKnownStrongNaturalPersonIds.clear();
+    demotedNameOnlyNaturalPersonIds.clear();
     const shellsPenetrated = step8Res.shellsPenetrated;
     const shellsUnresolved = step8Res.shellsUnresolved;
     lastHeartbeatMs = Date.now();
