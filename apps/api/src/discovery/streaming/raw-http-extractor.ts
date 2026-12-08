@@ -304,6 +304,7 @@ async function tryBoundedCrawl4aiRender(
   tag: string,
   usedWwwRetry: boolean,
   spaMode: boolean,
+  preResolved = false,
 ): Promise<
   | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'robots_blocked' | 'policy_denied' | 'error_page'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
@@ -316,8 +317,8 @@ async function tryBoundedCrawl4aiRender(
   try {
     const rendered = await input.broker.invoke<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
       'crawl4ai.render', { url: primaryUrl, spaMode },
-      toolCtx(input, `${tag}:render:${spaMode ? 'slow' : 'short'}`));
-    if (rendered.data.robotsBlocked) return { kind: 'robots_blocked', finalUrl: primaryUrl, usedWwwRetry };
+      { ...toolCtx(input, `${tag}:render:${spaMode ? 'slow' : 'short'}`), ...(preResolved ? { preResolvedRenderUrl: primaryUrl } : {}) });
+    if (rendered.data.robotsBlocked) return { kind: 'robots_blocked', finalUrl: rendered.data.url || primaryUrl, usedWwwRetry };
     const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
     if (html) {
       const legalHead = websiteLegalText(html).slice(0, 1500);
@@ -451,12 +452,22 @@ async function fetchSinglePageHtml(
     };
   }
 
+  const targetParsed = URL.parse(targetUrl);
+  const rawFinalParsed = URL.parse(raw.finalUrl);
+  const canReuseRawFinalUrl = Boolean(
+    raw.output?.ok &&
+    targetParsed &&
+    rawFinalParsed &&
+    !targetParsed.search &&
+    (rawFinalParsed.pathname !== '/' || targetParsed.pathname === '/'),
+  );
   const rendered = await tryBoundedCrawl4aiRender(
     input,
     raw.finalUrl,
     tag,
     raw.usedWwwRetry,
     false,
+    canReuseRawFinalUrl,
   );
   if (
     rendered.kind === 'robots_blocked' ||
@@ -609,7 +620,7 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
   if (evidence.decision !== RENDER_REASON) return home;
 
   const render = (slow: boolean, ms: number) => bounded(ms, async scoped => {
-    const result = await tryBoundedCrawl4aiRender(scoped, home.finalUrl, 'home', home.usedWwwRetry, slow);
+    const result = await tryBoundedCrawl4aiRender(scoped, home.finalUrl, 'home', home.usedWwwRetry, slow, true);
     if (result.kind === 'ok') return { ...home, html: result.html,
       method: 'crawl4ai', finalUrl: result.finalUrl, usedCrawl4aiFallback: true } as PageFetchOutcome;
     return { ...emptyPage(home.finalUrl, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),

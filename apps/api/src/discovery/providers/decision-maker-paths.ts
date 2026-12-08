@@ -47,7 +47,7 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
 export type GuessedPageProbeResult =
   | { kind: 'text'; text: string; html?: string }
   | { kind: 'skip_not_found' }
-  | { kind: 'fallback_browser' };
+  | { kind: 'fallback_browser'; finalUrl?: string };
 
 /**
  * 从 `/sitemap.xml` 提取同站人物页 URL（线性扫描 `<loc>...</loc>`，免回溯正则），
@@ -155,6 +155,17 @@ export async function probeGuessedPeoplePageHttpFirst(
         const text = mailto ? `${visible.slice(0, 28_000)}\n\n${mailto}` : visible.slice(0, 30_000);
         return { kind: 'text', text, ...(isHtml ? { html: rawHtml } : {}) };
       }
+      const seedParsed = URL.parse(url);
+      const finalParsed = URL.parse(res.data.finalUrl);
+      const canReuseFinalUrl = Boolean(
+        seedParsed &&
+        finalParsed &&
+        !seedParsed.search &&
+        (finalParsed.pathname !== '/' || seedParsed.pathname === '/'),
+      );
+      return canReuseFinalUrl
+        ? { kind: 'fallback_browser', finalUrl: res.data.finalUrl }
+        : { kind: 'fallback_browser' };
     }
     return { kind: 'fallback_browser' };
   } catch (err) {

@@ -66,6 +66,12 @@ export interface PublicHttpRequestOptions {
   operatorTimeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
+  /**
+   * Bounded prefix read mode (e.g. pre-render redirect probe): ignores declared
+   * `Content-Length` exceeding `maxBytes` and stops reading after `maxBytes` bytes
+   * instead of throwing `response_too_large`, closing the socket without pooling.
+   */
+  truncateBodyAtMaxBytes?: boolean;
 }
 
 interface PinnedHttpResult {
@@ -256,12 +262,21 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       }
     };
 
-    const finishResolve = (value: PinnedHttpResult) => {
+    const finishResolve = (value: PinnedHttpResult, reusable = true) => {
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
-      detach();
-      lease?.release(true);
+      if (!reusable) {
+        try {
+          teardown();
+        } finally {
+          detach();
+          lease?.release(false);
+        }
+      } else {
+        detach();
+        lease?.release(true);
+      }
       const reused = request?.reusedSocket === true;
       const timing = { reused, tcpMs: reused ? 0 : connectedAt === undefined ? null : connectedAt - assignedAt,
         tlsMs: target.url.protocol !== 'https:' || reused ? 0 : securedAt === undefined || connectedAt === undefined ? null : securedAt - connectedAt,
@@ -334,21 +349,74 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       request = (target.url.protocol === 'https:' ? httpsRequest : httpRequest)(requestOptions, (response) => {
         headersAt = performance.now();
         activeResponse = response;
-        response.on('error', finishTransportReject);
         if (settled) {
           if (!response.destroyed) response.destroy();
           return;
         }
         const chunks: Buffer[] = [];
         let size = 0;
+        let truncated = false;
         const contentLength = Number(response.headers['content-length'] ?? 0);
-        if (Number.isFinite(contentLength) && contentLength > options.maxBytes) {
+        if (!options.truncateBodyAtMaxBytes && Number.isFinite(contentLength) && contentLength > options.maxBytes) {
           finishReject(new EgressBlockedError('response_too_large'));
           return;
         }
+        const resolveResponse = () => {
+          const headers = normalizeHeaders(response.headers);
+          const rawBody = options.method === 'HEAD' ? Buffer.alloc(0) : Buffer.concat(chunks);
+          let body: Buffer;
+          if (truncated) {
+            body = rawBody;
+          } else {
+            try {
+              body = decompressHttpBody(rawBody, headers['content-encoding'], options.maxBytes);
+            } catch (error) {
+              finishReject(error instanceof Error ? error : new EgressBlockedError('invalid_content_encoding'));
+              return;
+            }
+          }
+          finishResolve(
+            {
+              status: response.statusCode ?? 0,
+              headers,
+              body,
+              text: truncated ? '' : decodeHttpTextWithCharset(body, headers['content-type']),
+            },
+            !truncated,
+          );
+        };
+        response.on('error', (error: unknown) => {
+          if (settled) return;
+          const errCode =
+            error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+          const errMsg = error instanceof Error ? error.message : String(error);
+          if (
+            options.truncateBodyAtMaxBytes &&
+            (response.aborted || errMsg === 'aborted' || errCode === 'ECONNRESET')
+          ) {
+            truncated = true;
+            resolveResponse();
+            return;
+          }
+          finishTransportReject(error);
+        });
         response.on('data', (chunk: Buffer | string) => {
           if (settled) return;
           const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (options.truncateBodyAtMaxBytes) {
+            if (options.method !== 'HEAD') {
+              const remaining = options.maxBytes - size;
+              if (remaining > 0) {
+                chunks.push(buffer.length <= remaining ? buffer : buffer.subarray(0, remaining));
+              }
+            }
+            size += buffer.length;
+            if (size >= options.maxBytes) {
+              truncated = true;
+              resolveResponse();
+            }
+            return;
+          }
           size += buffer.length;
           if (size > options.maxBytes) {
             finishReject(new EgressBlockedError('response_too_large'));
@@ -358,21 +426,14 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
         });
         response.once('end', () => {
           if (settled) return;
-          const headers = normalizeHeaders(response.headers);
-          const rawBody = options.method === 'HEAD' ? Buffer.alloc(0) : Buffer.concat(chunks);
-          let body: Buffer;
-          try {
-            body = decompressHttpBody(rawBody, headers['content-encoding'], options.maxBytes);
-          } catch (error) {
-            finishReject(error instanceof Error ? error : new EgressBlockedError('invalid_content_encoding'));
-            return;
+          resolveResponse();
+        });
+        response.once('close', () => {
+          if (settled) return;
+          if (options.truncateBodyAtMaxBytes && !response.complete) {
+            truncated = true;
+            resolveResponse();
           }
-          finishResolve({
-            status: response.statusCode ?? 0,
-            headers,
-            body,
-            text: decodeHttpTextWithCharset(body, headers['content-type']),
-          });
         });
       });
 
@@ -438,6 +499,7 @@ export async function requestPublicHttp(
       PLATFORM_PUBLIC_HTTP_RESPONSE_MAX_BYTES,
     ),
     maxRedirects: method === 'POST' ? 0 : Math.min(Math.max(options.maxRedirects ?? 3, 0), 5),
+    truncateBodyAtMaxBytes: options.truncateBodyAtMaxBytes === true,
   };
   const resolver = dependencies.resolver ?? resolvePublicHttpUrl;
   const execute = dependencies.executePinned ?? executePinnedHttp;

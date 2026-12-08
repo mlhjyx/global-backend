@@ -929,6 +929,7 @@ export function createCrawl4aiFetchTool(
             renderUrl, () => assertToolExternalActionAuthorized(ctx), undefined,
             ctx.beforePhysicalWire, undefined, ctx.workspaceId, undefined,
             { waitUntil: 'domcontentloaded' }, signal,
+            { skipRedirectResolution: true, scope, reserveRobotsDelay: ctx.reserveRobotsDelay },
           );
           signal.throwIfAborted();
         } catch (error) {
@@ -952,14 +953,15 @@ export function createCrawl4aiFetchTool(
           () => assertToolExternalActionAuthorized(ctx),
           undefined, ctx.beforePhysicalWire, undefined,
           ctx.workspaceId, undefined, ctx.signal, 17_000, Boolean(directoryPage),
-          ...(inspectListing ? [(html: string, finalUrl: string) => {
+          inspectListing ? (html: string, finalUrl: string) => {
             if (canonicalPageUrl(finalUrl) !== canonicalPageUrl(renderUrl)) return;
             const assessed = assessStaticPage(html, finalUrl);
             if (assessed.blockSignal) renderedBlockSignal = assessed.blockSignal;
             extractHttpFirstPageFromHtml(html, finalUrl, { inspectDocument: inspectListing });
             if (directoryListing) directoryPage?.onListing?.(directoryListing);
             if (directoryVerbatimPage) directoryPage?.onVerbatimPage?.(directoryVerbatimPage);
-          }] : []),
+          } : undefined,
+          { skipRedirectResolution: true, scope, reserveRobotsDelay: ctx.reserveRobotsDelay },
         );
       let r: Awaited<ReturnType<typeof invokeRender>>;
       try {

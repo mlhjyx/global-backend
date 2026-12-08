@@ -9,11 +9,32 @@
  * every answer is a mihomo fake IP (198.18/15, or fdfe:dcba:9876::/64 with IPv6 on); the
  * broad allow-internal switch is forbidden.
  */
-import { renderRobotsHeader } from "./robots";
+import {
+  isAllowedByRobots,
+  renderRobotsHeader,
+  reserveRobotsCrawlDelay,
+  type RobotsDependencies,
+} from "./robots";
 import { remainingFetchBudget } from "../discovery/streaming/fetch-deadline";
 import { randomUUID } from "node:crypto";
 import { acquisitionFailure, observationDomain, startAcquisitionCall } from "../runtime/acquisition-call-observation";
-import type { DispatchPhysicalWire } from "./guarded-http";
+import {
+  EgressBlockedError,
+  ExternalHttpActionDeniedError,
+  isPublicHttpTransportFailure,
+  requestPublicHttp,
+  type DispatchPhysicalWire,
+} from "./guarded-http";
+import {
+  isPdfContentType,
+  isPdfDocumentUrl,
+  isPdfMagicBytes,
+} from "./pdf-url-guard";
+import type { PublicHttpScope } from "./public-http-pool";
+import {
+  isAdmissibleSameSiteRedirect,
+  SAME_SITE_REDIRECT_MAX_HOPS,
+} from "./same-site-redirect";
 import { resolvePublicHttpUrl, type PublicUrlResolver } from "./url-guard";
 import {
   PLATFORM_CRAWL4AI_ARTIFACT_MAX_BYTES,
@@ -44,6 +65,109 @@ export const MAX_CRAWL4AI_RENDER_ARTIFACT_BYTES =
   PLATFORM_CRAWL4AI_ARTIFACT_MAX_BYTES;
 /** How long one crawl4ai page read (crawl or render) may take before it is aborted. */
 export const CRAWL4AI_REQUEST_TIMEOUT_MS = 75_000;
+/**
+ * Bounded pre-render same-site redirect resolution limits:
+ * - HEAD first (0 body bytes), with a single bounded GET (`Range: bytes=0-15`,
+ *   `truncateBodyAtMaxBytes: true`) fallback when HEAD fails with 400/404/405/501/5xx,
+ *   3xx without Location, a HEAD self-loop, or a transport reset (never on 401/403/429);
+ * - maxBytes capped at 16 KiB (`truncateBodyAtMaxBytes: true` reads headers + `%PDF-`
+ *   prefix without failing on large `Content-Length` responses);
+ * - timeout capped at 10 s and further bounded by the remaining render call budget;
+ * - max hops fixed to `SAME_SITE_REDIRECT_MAX_HOPS` (5);
+ * - every hop checks SSRF/public-IP resolution and `isAllowedByRobots` BEFORE sending HEAD/GET.
+ */
+export const CRAWL4AI_REDIRECT_RESOLVE_TIMEOUT_MS = 10_000;
+export const CRAWL4AI_REDIRECT_RESOLVE_MAX_BYTES = 16_384;
+const CRAWL4AI_REDIRECT_RESOLVE_UA = "GlobalBot/1.0";
+
+// Keep extra metadata off own properties so `isExecutionControlError` treats these
+// recoverable per-page errors as PLAIN failures (only `cause`/`code`/`message`/`name`/`stack`/`type`).
+const ROBOTS_DISALLOWED_FINAL_URLS = new WeakMap<Crawl4aiRobotsDisallowedError, string>();
+const PDF_BLOCKED_METADATA = new WeakMap<
+  Crawl4aiPdfBlockedError,
+  { readonly finalUrl: string; readonly headers: Record<string, string> }
+>();
+const PRERESOLVE_HTTP_STATUSES = new WeakMap<Crawl4aiPreresolveHttpError, number>();
+const DUPLICATE_FINAL_URLS = new WeakMap<Crawl4aiDuplicateFinalUrlError, string>();
+
+export class Crawl4aiRobotsDisallowedError extends EgressBlockedError {
+  constructor(finalUrl: string) {
+    super("crawl4ai_redirect_robots_disallowed");
+    ROBOTS_DISALLOWED_FINAL_URLS.set(this, finalUrl);
+  }
+
+  get finalUrl(): string {
+    return ROBOTS_DISALLOWED_FINAL_URLS.get(this) ?? "";
+  }
+}
+
+export class Crawl4aiPdfBlockedError extends EgressBlockedError {
+  constructor(finalUrl: string, headers: Record<string, string> = {}) {
+    super("crawl4ai_redirect_pdf");
+    PDF_BLOCKED_METADATA.set(this, { finalUrl, headers });
+  }
+
+  get finalUrl(): string {
+    return PDF_BLOCKED_METADATA.get(this)?.finalUrl ?? "";
+  }
+
+  get headers(): Record<string, string> {
+    return PDF_BLOCKED_METADATA.get(this)?.headers ?? {};
+  }
+}
+
+export class Crawl4aiPreresolveHttpError extends Error {
+  readonly code: string;
+
+  constructor(status: number) {
+    const code = `crawl4ai_preresolve_http_${status}`;
+    super(code);
+    this.name = "Crawl4aiPreresolveHttpError";
+    this.code = code;
+    PRERESOLVE_HTTP_STATUSES.set(this, status);
+  }
+
+  get status(): number {
+    return PRERESOLVE_HTTP_STATUSES.get(this) ?? 0;
+  }
+}
+
+export class Crawl4aiDuplicateFinalUrlError extends Error {
+  constructor(finalUrl: string) {
+    super("CRAWL4AI_DUPLICATE_FINAL_URL");
+    this.name = "Crawl4aiDuplicateFinalUrlError";
+    DUPLICATE_FINAL_URLS.set(this, finalUrl);
+  }
+
+  get finalUrl(): string {
+    return DUPLICATE_FINAL_URLS.get(this) ?? "";
+  }
+}
+
+export interface CrawlRenderResolveOptions {
+  /**
+   * Caller already resolved this exact URL to a 2xx final URL via a prior raw HTTP fetch
+   * (e.g. `readAdmittedPage` / `http.get`), or platform contract forbids extra wires.
+   * Skips the pre-render redirect probe to avoid duplicate requests.
+   */
+  readonly skipRedirectResolution?: boolean;
+  /**
+   * Caller already ran `isAllowedByRobots` for the initial seed URL (hop 0) with
+   * any required `reserveRobotsDelay`, so hop 0 does not double-check or double-reserve.
+   * Every redirect hop (1..N) still runs `isAllowedByRobots` BEFORE sending HEAD/GET.
+   */
+  readonly seedRobotsChecked?: boolean;
+  /**
+   * Process-local set of canonical final URLs already rendered in the current run.
+   * After pre-resolution, if the resolved final URL is already present, rendering is
+   * skipped with `Crawl4aiDuplicateFinalUrlError` instead of invoking Crawl4AI again.
+   */
+  readonly renderedFinalUrls?: Set<string>;
+  readonly scope?: PublicHttpScope;
+  readonly reserveRobotsDelay?: RobotsDependencies["reserveDelay"];
+  readonly requestHttp?: typeof requestPublicHttp;
+  readonly checkRobots?: typeof isAllowedByRobots;
+}
 
 /**
  * Valid minimal HTML placeholder persisted when a workspace `crawl4ai.render` call
@@ -150,9 +274,10 @@ export async function crawlUrl(
   budgetMs = CRAWL4AI_REQUEST_TIMEOUT_MS,
   seedOnly = false,
   inspectRendered?: (html: string, url: string) => void,
+  resolveOptions?: CrawlRenderResolveOptions,
 ): Promise<CrawlResult> {
   const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire, dispatchPhysicalWire,
-    workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs, seedOnly);
+    workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs, seedOnly, resolveOptions);
   if (inspectRendered) {
     signal?.throwIfAborted();
     inspectRendered(result.html, result.url);
@@ -255,24 +380,387 @@ export async function crawlHtml(
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
   renderOptions?: CrawlHtmlRenderOptions,
   signal?: AbortSignal,
+  resolveOptions?: CrawlRenderResolveOptions,
 ): Promise<CrawlHtmlResult> {
   const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire,
-    dispatchPhysicalWire, workspaceId, semaphore, renderOptions, signal, CRAWL4AI_REQUEST_TIMEOUT_MS);
+    dispatchPhysicalWire, workspaceId, semaphore, renderOptions, signal, CRAWL4AI_REQUEST_TIMEOUT_MS, false, resolveOptions);
   return { url: result.url, html: result.html, headers: result.headers };
+}
+
+function stripUrlFragment(raw: string): string {
+  const parsed = new URL(raw);
+  parsed.hash = "";
+  return parsed.href;
+}
+
+function normalizeProbeTimeoutError(error: unknown): unknown {
+  if (error instanceof Error && error.message === "public_http_timeout") {
+    return Object.assign(new Error("public_http_timeout"), {
+      name: "TimeoutError",
+      code: "ETIMEDOUT",
+    });
+  }
+  return error;
+}
+
+function unwrapExternalToolActionError(error: unknown): unknown {
+  if (
+    error instanceof ExternalHttpActionDeniedError &&
+    error.cause instanceof Error &&
+    error.cause.name === "ExternalToolActionDeniedError"
+  ) {
+    return error.cause;
+  }
+  return error;
+}
+
+class HeadRedirectLoopError extends Error {
+  constructor() {
+    super("head_redirect_loop");
+    this.name = "HeadRedirectLoopError";
+  }
+}
+
+function shouldFallbackHeadToGet(status: number): boolean {
+  return (
+    status === 400 ||
+    status === 404 ||
+    status === 405 ||
+    status === 501 ||
+    status >= 500 ||
+    (status >= 300 && status < 400)
+  );
+}
+
+function isTerminalPreresolveFailureStatus(status: number): boolean {
+  return (
+    status === 401 ||
+    status === 403 ||
+    status === 429 ||
+    status === 400 ||
+    status === 404 ||
+    status === 405 ||
+    status === 501 ||
+    status >= 500 ||
+    (status >= 300 && status < 400)
+  );
+}
+
+async function resolveRenderFinalUrl(
+  seedUrl: string,
+  options: {
+    readonly deadline: number;
+    readonly signal: AbortSignal;
+    readonly budgetSignal?: AbortSignal;
+    readonly resolveUrl: PublicUrlResolver;
+    readonly authorizeExternalAction?: () => Promise<void>;
+    readonly authorizePublicHttp?: () => Promise<boolean>;
+    readonly beforePhysicalWire?: () => Promise<void>;
+    readonly scope?: PublicHttpScope;
+    readonly reserveRobotsDelay?: RobotsDependencies["reserveDelay"];
+    readonly requestHttp: typeof requestPublicHttp;
+    readonly checkRobots: typeof isAllowedByRobots;
+    readonly seedRobotsChecked?: boolean;
+    readonly lastOriginRequestAt: Map<string, number>;
+  },
+): Promise<{ readonly finalUrl: string; readonly redirected: boolean }> {
+  const parsedSeed = URL.parse(seedUrl);
+  if (
+    !parsedSeed ||
+    (parsedSeed.protocol !== "http:" && parsedSeed.protocol !== "https:") ||
+    parsedSeed.username ||
+    parsedSeed.password ||
+    seedUrl.length > 2_000
+  ) {
+    await options.resolveUrl(seedUrl);
+    throw new EgressBlockedError("invalid_url");
+  }
+  const seedCanonical = stripUrlFragment(parsedSeed.href);
+  // Validate hop 0 through the SSRF/public-IP guard before robots or HEAD/GET.
+  await options.resolveUrl(seedUrl);
+
+  const recordOriginRequest = (rawUrl: string): void => {
+    const parsed = URL.parse(rawUrl);
+    if (parsed) {
+      options.lastOriginRequestAt.set(parsed.origin, Date.now());
+    }
+  };
+
+  const reserveDelayForUrl = async (targetUrl: string): Promise<boolean> => {
+    const parsed = URL.parse(targetUrl);
+    if (!parsed) return false;
+    options.signal.throwIfAborted();
+    const allowed = await reserveRobotsCrawlDelay(parsed.href, {
+      reserveDelay: options.reserveRobotsDelay,
+      signal: options.signal,
+      budgetSignal: options.budgetSignal,
+      deadline: options.deadline,
+      previousRequestAt: options.lastOriginRequestAt.get(parsed.origin),
+    });
+    options.signal.throwIfAborted();
+    return allowed;
+  };
+
+  const checkHopRobots = async (hopUrl: string): Promise<boolean> => {
+    options.signal.throwIfAborted();
+    await options.authorizeExternalAction?.();
+    // Run disallow/homepageOnly check and populate robots cache first, then reserve
+    // Crawl-delay via the unified budget/queue/local-floor path so every hop honors
+    // both the caller's deadline and prior requests to the same origin.
+    const allowed = await options.checkRobots(hopUrl, {
+      scope: options.scope,
+      signal: options.signal,
+      authorizeExternalAction: options.authorizePublicHttp,
+      beforePhysicalWire: options.beforePhysicalWire,
+      resolve: options.resolveUrl,
+      ...(options.requestHttp !== requestPublicHttp ? { request: options.requestHttp } : {}),
+    });
+    options.signal.throwIfAborted();
+    if (!allowed) return false;
+    return await reserveDelayForUrl(hopUrl);
+  };
+
+  if (!options.seedRobotsChecked) {
+    if (!(await checkHopRobots(seedCanonical))) {
+      throw new Crawl4aiRobotsDisallowedError(seedCanonical);
+    }
+  } else if (!options.reserveRobotsDelay) {
+    // Caller checked robots without a reserveDelay callback; still enforce crawl_delay_budget.
+    if (!(await reserveDelayForUrl(seedCanonical))) {
+      throw new Crawl4aiRobotsDisallowedError(seedCanonical);
+    }
+  }
+  if (isPdfDocumentUrl(seedCanonical)) {
+    throw new Crawl4aiPdfBlockedError(seedCanonical, {});
+  }
+
+  let hops = 0;
+  let previousUrl: URL = parsedSeed;
+  let visited = new Set<string>([seedCanonical]);
+
+  const mapProbeError = (error: unknown): never => {
+    options.signal.throwIfAborted();
+    const unwrapped = unwrapExternalToolActionError(error);
+    if (unwrapped instanceof EgressBlockedError) {
+      if (unwrapped.code === "too_many_redirects") {
+        throw new EgressBlockedError("crawl4ai_redirect_too_many_hops");
+      }
+      if (unwrapped.code === "invalid_redirect") {
+        throw new EgressBlockedError("crawl4ai_redirect_invalid");
+      }
+      throw unwrapped;
+    }
+    throw normalizeProbeTimeoutError(unwrapped);
+  };
+
+  const probe = async (
+    startUrl: string,
+    method: "HEAD" | "GET",
+    maxRedirects: number,
+  ) => {
+    const remainingMs = Math.floor(options.deadline - performance.now());
+    if (remainingMs <= 0) {
+      throw Object.assign(new Error("public_http_timeout"), {
+        name: "TimeoutError",
+        code: "ETIMEDOUT",
+      });
+    }
+    const timeoutMs = Math.min(
+      CRAWL4AI_REDIRECT_RESOLVE_TIMEOUT_MS,
+      Math.max(100, remainingMs),
+    );
+    return await options.requestHttp(
+      startUrl,
+      {
+        method,
+        headers: {
+          "User-Agent": CRAWL4AI_REDIRECT_RESOLVE_UA,
+          "Accept-Encoding": "identity",
+          ...(method === "GET" ? { Range: "bytes=0-15" } : {}),
+        },
+        timeoutMs,
+        maxBytes: CRAWL4AI_REDIRECT_RESOLVE_MAX_BYTES,
+        truncateBodyAtMaxBytes: true,
+        maxRedirects,
+      },
+      {
+        scope: options.scope,
+        signal: options.signal,
+        resolver: options.resolveUrl,
+        authorizeExternalAction: options.authorizePublicHttp,
+        beforePhysicalWire: options.beforePhysicalWire,
+        beforeRedirect: async (nextRaw) => {
+          recordOriginRequest(previousUrl.href);
+          const next = URL.parse(nextRaw);
+          if (
+            !next ||
+            next.username ||
+            next.password ||
+            (next.protocol !== "http:" && next.protocol !== "https:")
+          ) {
+            throw new EgressBlockedError("crawl4ai_redirect_invalid");
+          }
+          if (next.protocol !== "https:") {
+            throw new EgressBlockedError("crawl4ai_redirect_downgrade");
+          }
+          if (!isAdmissibleSameSiteRedirect(previousUrl, next)) {
+            throw new EgressBlockedError("crawl4ai_redirect_cross_site");
+          }
+          const nextCanonical = stripUrlFragment(next.href);
+          if (visited.has(nextCanonical)) {
+            if (method === "HEAD") {
+              throw new HeadRedirectLoopError();
+            }
+            throw new EgressBlockedError("crawl4ai_redirect_too_many_hops");
+          }
+          // Enforce SSRF/public-IP guard before robots lookup so SSRF failures keep their exact error code.
+          await options.resolveUrl(next.href);
+          const robotsStartedAt = Date.now();
+          if (!(await checkHopRobots(next.href))) {
+            throw new Crawl4aiRobotsDisallowedError(nextCanonical);
+          }
+          const robotsWaitMs = Date.now() - robotsStartedAt;
+          if (isPdfDocumentUrl(nextCanonical)) {
+            throw new Crawl4aiPdfBlockedError(nextCanonical, {});
+          }
+          hops += 1;
+          previousUrl = next;
+          visited.add(nextCanonical);
+          return { robotsWaitMs };
+        },
+      },
+    );
+  };
+
+  let res: Awaited<ReturnType<typeof probe>>;
+  let usedGetFallback = false;
+  try {
+    res = await probe(seedUrl, "HEAD", SAME_SITE_REDIRECT_MAX_HOPS);
+    recordOriginRequest(res.finalUrl);
+  } catch (error) {
+    if (error instanceof HeadRedirectLoopError) {
+      usedGetFallback = true;
+      hops = 0;
+      previousUrl = parsedSeed;
+      visited = new Set<string>([seedCanonical]);
+      if (!(await reserveDelayForUrl(seedCanonical))) {
+        throw new Crawl4aiRobotsDisallowedError(seedCanonical);
+      }
+      try {
+        res = await probe(seedUrl, "GET", SAME_SITE_REDIRECT_MAX_HOPS);
+        recordOriginRequest(res.finalUrl);
+      } catch (getError) {
+        return mapProbeError(getError);
+      }
+    } else if (isPublicHttpTransportFailure(error)) {
+      recordOriginRequest(previousUrl.href);
+      usedGetFallback = true;
+      const remainingHops = Math.max(0, SAME_SITE_REDIRECT_MAX_HOPS - hops);
+      if (!(await reserveDelayForUrl(previousUrl.href))) {
+        throw new Crawl4aiRobotsDisallowedError(stripUrlFragment(previousUrl.href));
+      }
+      try {
+        res = await probe(previousUrl.href, "GET", remainingHops);
+        recordOriginRequest(res.finalUrl);
+      } catch (getError) {
+        return mapProbeError(getError);
+      }
+    } else {
+      return mapProbeError(error);
+    }
+  }
+
+  if (res.status === 401 || res.status === 403 || res.status === 429) {
+    throw new Crawl4aiPreresolveHttpError(res.status);
+  }
+  if (!usedGetFallback && shouldFallbackHeadToGet(res.status)) {
+    const remainingHops = Math.max(0, SAME_SITE_REDIRECT_MAX_HOPS - hops);
+    if (!(await reserveDelayForUrl(res.finalUrl))) {
+      throw new Crawl4aiRobotsDisallowedError(stripUrlFragment(res.finalUrl));
+    }
+    try {
+      res = await probe(res.finalUrl, "GET", remainingHops);
+      recordOriginRequest(res.finalUrl);
+    } catch (getError) {
+      return mapProbeError(getError);
+    }
+  }
+  if (isTerminalPreresolveFailureStatus(res.status)) {
+    throw new Crawl4aiPreresolveHttpError(res.status);
+  }
+
+  const finalCanonical = stripUrlFragment(res.finalUrl);
+  if (
+    isPdfDocumentUrl(finalCanonical) ||
+    isPdfContentType(res.headers) ||
+    isPdfMagicBytes(res.body)
+  ) {
+    throw new Crawl4aiPdfBlockedError(finalCanonical, res.headers);
+  }
+  const redirected = hops > 0 && finalCanonical !== seedCanonical;
+  return {
+    finalUrl: redirected ? finalCanonical : parsedSeed.href,
+    redirected,
+  };
 }
 
 async function renderOne(url: string, authorizeExternalAction: (() => Promise<void>) | undefined,
   resolveUrl: PublicUrlResolver, beforePhysicalWire: (() => Promise<void>) | undefined,
   dispatchPhysicalWire: DispatchPhysicalWire | undefined, workspaceId: string | undefined,
   semaphore: TenantConcurrencySemaphore, renderOptions: CrawlHtmlRenderOptions | undefined,
-  signal: AbortSignal | undefined, budgetMs: number, seedOnly = false): Promise<CrawlHtmlResult & { markdown: string }> {
+  signal: AbortSignal | undefined, budgetMs: number, seedOnly = false,
+  resolveOptions?: CrawlRenderResolveOptions): Promise<CrawlHtmlResult & { markdown: string }> {
   signal?.throwIfAborted();
   const budget = remainingFetchBudget(signal, Math.min(CRAWL4AI_REQUEST_TIMEOUT_MS, Math.max(1, budgetMs)));
   const deadline = performance.now() + budget;
   const timeout = AbortSignal.timeout(budget);
   const callerSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   await authorizeExternalAction?.();
-  const target = await resolveUrl(url);
+  let targetUrl: URL;
+  const lastOriginRequestAt = new Map<string, number>();
+  const didPreresolve = !(seedOnly || resolveOptions?.skipRedirectResolution);
+  if (!didPreresolve) {
+    targetUrl = (await resolveUrl(url)).url;
+  } else {
+    const authorizePublicHttp = authorizeExternalAction
+      ? async (): Promise<boolean> => {
+          await authorizeExternalAction();
+          return true;
+        }
+      : undefined;
+    const resolved = await resolveRenderFinalUrl(url, {
+      deadline,
+      signal: callerSignal,
+      budgetSignal: signal,
+      resolveUrl,
+      authorizeExternalAction,
+      authorizePublicHttp,
+      beforePhysicalWire,
+      scope: resolveOptions?.scope,
+      reserveRobotsDelay: resolveOptions?.reserveRobotsDelay,
+      requestHttp: resolveOptions?.requestHttp ?? requestPublicHttp,
+      checkRobots: resolveOptions?.checkRobots ?? isAllowedByRobots,
+      seedRobotsChecked: resolveOptions?.seedRobotsChecked,
+      lastOriginRequestAt,
+    });
+    targetUrl = new URL(resolved.finalUrl);
+  }
+  const targetCanonical = stripUrlFragment(targetUrl.href);
+  if (resolveOptions?.renderedFinalUrls?.has(targetCanonical)) {
+    throw new Crawl4aiDuplicateFinalUrlError(targetCanonical);
+  }
+  if (didPreresolve) {
+    const allowed = await reserveRobotsCrawlDelay(targetCanonical, {
+      reserveDelay: resolveOptions?.reserveRobotsDelay,
+      signal: callerSignal,
+      budgetSignal: signal,
+      deadline,
+      previousRequestAt: lastOriginRequestAt.get(targetUrl.origin),
+    });
+    if (!allowed) {
+      throw new Crawl4aiRobotsDisallowedError(targetCanonical);
+    }
+  }
   const base = process.env.CRAWLER_URL ?? "http://localhost:11235";
   const token = process.env.CRAWLER_TOKEN ?? "";
   const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
@@ -283,20 +771,27 @@ async function renderOne(url: string, authorizeExternalAction: (() => Promise<vo
     await beforePhysicalWire?.();
     callerSignal.throwIfAborted();
     wireSignal?.throwIfAborted();
-    finish = startAcquisitionCall('render', 'crawl4ai/crawl', observationDomain(target.url.hostname));
+    const remainingBudgetMs = Math.floor(deadline - performance.now());
+    if (remainingBudgetMs <= 0) {
+      throw Object.assign(new Error("CRAWL4AI_RENDER_BUDGET_EXHAUSTED"), {
+        name: "TimeoutError",
+        code: "ETIMEDOUT",
+      });
+    }
+    finish = startAcquisitionCall('render', 'crawl4ai/crawl', observationDomain(targetUrl.hostname));
     try {
       const res = await fetch(`${base}/engine/v2/crawl`, {
         method: "POST",
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
-          ...(seedOnly ? {} : renderRobotsHeader(target.url.href)),
+          ...(seedOnly ? {} : renderRobotsHeader(targetUrl.href)),
           "X-Engine-Render-Id": randomUUID(),
-          "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
+          "X-Engine-Render-Budget-Ms": String(remainingBudgetMs),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          urls: [target.url.toString()],
+          urls: [targetUrl.toString()],
           browser_config: { type: "BrowserConfig", params: { headless: true } },
           crawler_config: {
             type: "CrawlerRunConfig",
@@ -337,7 +832,7 @@ async function renderOne(url: string, authorizeExternalAction: (() => Promise<vo
     const r = Array.isArray(data.results) ? data.results[0] : undefined;
     if (!r) throw new Error("CRAWL4AI_RESPONSE_ITEM_MISSING");
     const status = r.redirected_status_code || r.status_code;
-    const destinationChanged = r.redirected_url && new URL(r.redirected_url, target.url).href !== target.url.href;
+    const destinationChanged = r.redirected_url && new URL(r.redirected_url, targetUrl).href !== targetUrl.href;
     // Only return a document attributable to the admitted seed. A new URL needs a separate read.
     if (status && (status < 200 || status >= 300)) throw new Error(`crawler source ${status}`);
     if (destinationChanged) throw new Error("CRAWL4AI_NAVIGATION_DENIED");
@@ -348,8 +843,9 @@ async function renderOne(url: string, authorizeExternalAction: (() => Promise<vo
       throw new Error("CRAWL4AI_RENDER_RESULT_TOO_LARGE");
     }
     finish?.(renderServiceTimedOut(r.error_message) ? 'timeout' : html ? 'ok' : 'empty', res.status);
+    resolveOptions?.renderedFinalUrls?.add(targetCanonical);
     return {
-      url: target.url.toString(),
+      url: targetUrl.toString(),
       html,
       headers: r.response_headers ?? {},
       markdown,

@@ -306,6 +306,103 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   return true;
 }
 
+function robotsCrawlDelayForUrl(u: URL): { readonly delay: number; readonly fetchedAt: number } {
+  const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
+  if (exceptionDomain) {
+    return { delay: robotsExceptionDomainDelayMs(), fetchedAt: 0 };
+  }
+  const rule = cachedRobotsRule(u.origin);
+  return { delay: rule?.crawlDelayMs ?? 0, fetchedAt: rule?.fetchedAt ?? 0 };
+}
+
+function remainingCrawlDelayCeiling(dependencies: {
+  readonly signal?: AbortSignal;
+  readonly budgetSignal?: AbortSignal;
+  readonly deadline?: number;
+}): number {
+  const deadlineLimit =
+    dependencies.deadline === undefined
+      ? DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS
+      : Math.min(
+          DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS,
+          Math.max(0, Math.floor(dependencies.deadline - performance.now())),
+        );
+  return remainingFetchBudget(dependencies.budgetSignal ?? dependencies.signal, deadlineLimit);
+}
+
+function sleepCrawlDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  signal?.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Reserves one Crawl-delay interval for a request to `url` using the cached robots
+ * rule (or allowlist exception delay) and the existing `reserveDelay` callback.
+ * - No-op (`true`, 0 waits, 0 calls) when the origin has no Crawl-delay.
+ * - Rejects (`false`) with `crawl_delay_budget` / `crawl_delay_queue` when the delay
+ *   exceeds remaining budget or domain queue limits.
+ * - When `previousRequestAt` is supplied for the same origin within this call, enforces
+ *   a local floor so consecutive requests stay spaced by at least `delay` ms even if
+ *   `reserveDelay` is absent or non-sleeping.
+ */
+export async function reserveRobotsCrawlDelay(
+  url: string,
+  dependencies: {
+    readonly reserveDelay?: RobotsDependencies['reserveDelay'];
+    readonly signal?: AbortSignal;
+    readonly budgetSignal?: AbortSignal;
+    readonly deadline?: number;
+    readonly previousRequestAt?: number;
+  } = {},
+): Promise<boolean> {
+  const u = URL.parse(url);
+  if (!u) return false;
+  const { delay, fetchedAt } = robotsCrawlDelayForUrl(u);
+  if (!delay) return true;
+
+  if (delay > remainingCrawlDelayCeiling(dependencies)) {
+    console.info('[robots] denied reason=crawl_delay_budget');
+    return false;
+  }
+
+  if (dependencies.reserveDelay) {
+    try {
+      await dependencies.reserveDelay(u.href, delay, fetchedAt);
+    } catch (error) {
+      if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
+      console.info('[robots] denied reason=crawl_delay_queue');
+      return false;
+    }
+    dependencies.signal?.throwIfAborted();
+  }
+
+  if (dependencies.previousRequestAt !== undefined) {
+    const targetAt = dependencies.previousRequestAt + delay;
+    while (true) {
+      const remainingLocalMs = targetAt - Date.now();
+      if (remainingLocalMs <= 0) break;
+      if (remainingLocalMs > remainingCrawlDelayCeiling(dependencies)) {
+        console.info('[robots] denied reason=crawl_delay_budget');
+        return false;
+      }
+      await sleepCrawlDelay(remainingLocalMs, dependencies.signal);
+    }
+  }
+  return true;
+}
+
 /** Linear substring matching of robots wildcards. No site-supplied regular expression. */
 export function disallowsPath(pattern: string, path: string): boolean {
   const exact = pattern.endsWith('$');
