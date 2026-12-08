@@ -233,9 +233,15 @@ const LEGAL_FORM_RULES: ReadonlyArray<LegalFormRule> = [
   { pattern: /\bspolka\s+akcyjna$/u, code: 's.a.', position: 'suffix' },
   { pattern: /\bspol\s+s\s+r\s+o$/u, code: 's.r.o.', position: 'suffix' },
   { pattern: /\bs\s+r\s+o$/u, code: 's.r.o.', position: 'suffix' },
-  // 英美加澳新马形式
+  // 英美加澳新马爱尔兰形式
   { pattern: /\bpublic\s+limited\s+company$/u, code: 'plc', position: 'suffix' },
   { pattern: /\bprivate\s+limited\s+company$/u, code: 'ltd', position: 'suffix' },
+  { pattern: /\bcompany\s+limited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
+  { pattern: /\bco\s+limited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
+  { pattern: /\blimited\s+by\s+guarantee$/u, code: 'clg', position: 'suffix' },
+  { pattern: /\bprivate\s+unlimited\s+company$/u, code: 'ulc', position: 'suffix' },
+  { pattern: /\bpublic\s+unlimited\s+company$/u, code: 'ulc', position: 'suffix' },
+  { pattern: /\bunlimited\s+company$/u, code: 'ulc', position: 'suffix' },
   { pattern: /\blimited\s+liability\s+partnership$/u, code: 'llp', position: 'suffix' },
   { pattern: /\blimited\s+liability\s+company$/u, code: 'llc', position: 'suffix' },
   { pattern: /\blimited\s+partnership$/u, code: 'lp', position: 'suffix' },
@@ -336,6 +342,8 @@ const LEGAL_FORM_RULES: ReadonlyArray<LegalFormRule> = [
   { pattern: /\bslu$/u, code: 's.l.u.', position: 'suffix' },
   { pattern: /\bsau$/u, code: 's.a.u.', position: 'suffix' },
   { pattern: /\bplc$/u, code: 'plc', position: 'suffix' },
+  { pattern: /\bclg$/u, code: 'clg', position: 'suffix' },
+  { pattern: /\bulc$/u, code: 'ulc', position: 'suffix' },
   { pattern: /\bllc$/u, code: 'llc', position: 'suffix' },
   { pattern: /\bllp$/u, code: 'llp', position: 'suffix' },
   { pattern: /\binc$/u, code: 'inc.', position: 'suffix' },
@@ -408,6 +416,8 @@ const COMMERCIAL_LEGAL_CODES = new Set<string>([
   'sp. z o.o.',
   's.r.o.',
   'plc',
+  'clg',
+  'ulc',
   'ltd',
   'ltd.',
   'llc',
@@ -443,15 +453,130 @@ const COMMERCIAL_LEGAL_CODES = new Set<string>([
 const UNIVERSITY_INSTITUTE_RE =
   /(?:^|\s)(?:ue?niversit\w*|universidad\w*|uniwersytet\w*|univerzit\w*|egyetem\w*|yliopisto\w*|\w*korkeakoul\w*|hoegskol\w*|hogskol\w*|hoeyskol\w*|hoejskol\w*|univ|graduate\s+school|medical\s+school|school\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|public\s+health|mines|optics|physics|chemistry)|(?:faculty|fakultaet|faculte|facultad|facolta)\s+(?:of|fuer|de|di)|rektoerluegue|rektorlugu|rektoraat|rectorado|reitoria|politecnico\s+(?:di|de|nacional)|ecole\s+polytechnique|polytechnic\s+(?:university|institute|inst|school|college)|politechnika\w*|technische\s+hochschul\w*|fachhochschul\w*|hochschul\w*|(?:imperial|university|kings|trinity|boston|dartmouth|baylor|medical)\s+college|college\s+of\s+(?:medicine|engineering|science|sciences|technology|pharmacy|dentistry|agriculture|arts|london)|(?:national|natl|federal|state|royal|public|scientific|research|technology|technological|technical|medical|cancer|clinical|agricultural|forestry|meteorological|geological|nuclear|atomic|aerospace|marine|oceanographic|politecnico|polytechnic|fraunhofer|max\s+planck|leibniz|helmholtz|forschungs|wetenschappelijk|onderzoeks|vlaams|nederlands|deutsches|schweizerisches|franzoesisches|kaiser|bayerisches)\s+institu(?:t(?:e|es|s|o|os|et|t|en)?|ut(?:ti)?)|research\s+[\p{L}-]+\s+institute|(?:institu(?:t(?:e|es|o|et|t)?|ut(?:ti)?)|istitut[oi]|instytut\w*)\s+(?:of|for|fuer|fur|de|des|du|d|di|voor|national\w*|nacional|nazionale|federale?|royal|superiore|superieur|public|scientifique|central|italiano|mexicano|politecnico|technologii|badawczy|naukowy|fizyki|chemii|biologii|medycyny|elektroniki|informatyki|metalurgii|mechaniki)|\w*forschungsinstitut\w*|(?:nat|national|natl|res|research|scient|scientific|med|medical|tech|technol)\s+inst|inst\s+(?:of|for|fuer|de|des|du|di|der|nat|national|res|research|scient|tech|technol)|(?:centre|center|centro|zentrum)\s+(?:scient\w*|de\s+recherche\w*|for\s+research|of\s+research|national\w*|natl|hospitalier\w*|d\s+etude\w*|technique\s+(?:des|de|du|d)|tecnologico|di\s+ricerca|de\s+investigacion\w*|de\s+pesquisa|de\s+desarrollo|de\s+ingenieria\s+y\s+desarrollo|voor\s+onderzoek|f(?:ue|u)r\s+forschung)|(?:national|scientific|scientifique|energy|forschungs|onderzoeks|ricerca|investigacion)\s+research\s+(?:centre|center|centro|zentrum)|research\s+(?:centre|center)\s+(?:of|for)|(?:scientific|scientifique|research|forschungs|onderzoeks|ricerca|investigacion)\s+(?:council|foundation|academy|society|organisation|organization|agency|board|trust)|fraunhofer|max\s+planck|helmholtz\w*|forschungszentrum|cnrs|commissariat\s+a\s+l\s+energie\s+atomique|inria|inserm|inrae|consiglio\s+nazionale\s+delle\s+ricerche|csic|consejo\s+superior\s+de\s+investigaciones\s+cientificas|consejo\s+nacional|eth\s+zue?rich|eidgenoessische\s+technische\s+hochschule|epfl|ecole\s+(?:nationale|normale|centrale|des\s+mines|des\s+ponts|superieure|d\s+ingenieurs|pratique|federale)|academy\s+of\s+(?:sciences?|medicine|engineering|technology|agricultural|military)|academia\s+(?:sinica|de\s+ciencias|nacional)|academie\s+des\s+sciences|akademie\s+der\s+wissenschaften|akademia\s+(?:nauk|gorniczo|morska|medyczna)|(?:chinese|russian|polish|hungarian|czech|slovak|bulgarian|austrian|swedish|national|royal)\s+academy|national\s+laborator\w*|laboratoire\s+(?:national|central|de\s+recherche)|riken|aist|kaist|postech|csiro|universitaetsklinikum|universitaetsmedizin|(?:university|teaching|children(?:\s+s)?|general|memorial|national)\s+hospital|hospital\s+(?:of|for|universit\w*|clinico|central|general|infantil)|hopital\s+universitaire|hopitaux\s+de|assistance\s+publique|azienda\s+ospedalier\w*|azienda\s+sanitaria|stichting|(?:research|science|scientific|medical|health|cancer|university|alumni|national)\s+(?:research\s+)?foundation|foundation\s+(?:for|of)\s+(?:research|science|medical|health|the\s+university)|stiftung\s+f(?:ue|u)r\s+(?:wissenschaft|forschung|medizin)|gemeente|waterschap|hoogheemraadschap|wetterskip|city\s+council|borough\s+council|county\s+council|nhs|regents\s+of|board\s+of\s+(?:trustees|regents|supervisors|governors)|trustees\s+of|curators\s+of|chancellor\s+masters\s+and\s+scholars|president\s+and\s+fellows\s+of|rector\s+and\s+visitors\s+of|governors\s+of\s+the\s+university|ministry\s+of|ministere\s+de|ministerio\s+de|ministerium\s+f(?:ue|u)r|department\s+of\s+(?:health|energy|defense|agriculture|commerce|veterans)|secretary\s+of\s+(?:the\s+)?(?:army|navy|air\s+force|health|energy|defense)|bundesanstalt|physikalisch\s+technische\s+bundesanstalt|ayuntamiento\s+de|comune\s+di|daigaku|daigakuin|kenkyusho|kenkyujo|kenkyu\s+sho|kenkyu\s+jo|kenkyuin|kenkyu\s+kiko|gakuen|gakuin|daehak\w*|daehakgyo|yeonguwon|yeonguso|daxue|yanjiusuo|yanjiuyuan)(?:\s|$)|国立大学|國立大學|公立大学|公立大學|私立大学|私立大學|大学|大學|大学院|大學院|大学校|大學校|学校法人|學校法人|学園|學園|高等専門学校|研究所|研究院|研究中心|研究機構|研究机构|研究開発法人|研究开发法人|独立行政法人|科学技術振興機構|産業技術総合研究所|理化学研究所|科学院|科學院|工程院|ユニバーシティ|산학협력단|대학교|대학|연구원|연구소|과학기술원|과학원|대학병원/u;
 
-// IP 控股壳公司名称特征（§4.3 第 1 条：仅强 IP/专利/授权/管理壳与显式 holding company；普通 `X Holding AG/GmbH/A/S` 由注册地+外籍发明人规则判断，避免误伤实体母公司）
+// IP 控股壳公司名称特征（§4.3 第 1 条 + 2026-12-08 R4 裁定：仅强 IP/专利/授权壳与显式 holding company；
+// 德语泛管理词 `beteiligungs` / `verwaltungs` 降入软控股词表，仅保留 `patentverwertungs` 为强壳词；
+// 普通 `X Holding AG/GmbH/B.V.` 由注册地+外籍发明人规则判断，避免误伤实体母公司）
 const SHELL_STRONG_KEYWORDS_RE =
-  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patente\b|patents?\s+holdings?|patents?\s+(?:gmbh|ag|se|mbh|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|ltd|limited|llc|inc|corp|co|company|pty|management|verwertung|licensing|group|assets|trust|partners|ventures|administration|rights)|ip\s+(?:llc|ltd|limited|inc|corp|co|company|gmbh|ag|se|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|pty|uk|us|usa|eu|europe|global|international|management|licensing|ventures|assets|rights|group|partners|services|solutions|trust|switzerland|netherlands|luxembourg|ireland)|holdings?\s+company|(?:ltd|limited)\s+(?:s\s*a\s*r\s*l|sarl)|licensing|royalty|royalties|beteiligungs\w*|verwaltungs\w*)(?:\s|$)/u;
+  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patente\b|patents?\s+holdings?|patents?\s+(?:gmbh|ag|se|mbh|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|ltd|limited|clg|ulc|llc|inc|corp|co|company|pty|management|verwertung|licensing|group|assets|trust|partners|ventures|administration|rights)|ip\s+(?:llc|ltd|limited|clg|ulc|inc|corp|co|company|gmbh|ag|se|bv|b\s+v|nv|n\s+v|sarl|s\s+a\s+r\s+l|sas|srl|spa|ab|oy|pty|uk|us|usa|eu|europe|global|international|management|licensing|ventures|assets|rights|group|partners|services|solutions|trust|switzerland|netherlands|luxembourg|ireland)|holdings?\s+company|(?:ltd|limited)\s+(?:s\s*a\s*r\s*l|sarl)|licensing|royalty|royalties)(?:\s|$)/u;
 
 // 剥离法定后缀后的 name_norm 尾部强壳特征（覆盖 `... PATENT(S)` / `... IP` / `... HOLDING COMPANY`）
 const SHELL_STRONG_NORM_TAIL_RE = /(?:^|\s)(?:patents?|ip|holdings?\s+company)$/u;
 
 const SHELL_SOFT_HOLDING_RE =
-  /(?:^|\s)(?:holdings?|international|ip|patents?|participations|finanziaria|beheer|affiliates?)(?:\s|$)/u;
+  /(?:^|\s)(?:holdings?|international|ip|patents?|participations|finanziaria|beheer|affiliates?|beteiligungs\w*|verwaltungs\w*)(?:\s|$)/u;
+
+// R4：法定后缀专属国与著录国错配分支专用的窄控股词表（严格按研究报告 §5.1 R4，仅允许 holding(s) / affiliate(s)，
+// 不复用整张软控股词表，避免误伤摩洛哥等法语区 `... International SARL` 或美企 `... International B.V.`）
+const SHELL_LEGAL_MISMATCH_HOLDING_RE = /(?:^|\s)(?:holdings?|affiliates?)(?:\s|$)/u;
+
+// 英国皇家属地（马恩岛 IM / 泽西 JE / 根西 GG）与英国本岛（GB）属同一劳动力市场：
+// 计算外籍发明人占比时，注册在 IM/JE/GG 的主体不将 GB 发明人视作外籍；
+// 名称带强壳词时仍走强壳词判壳与严格离岸穿透规则，非 GB 外籍发明人照旧计入外籍占比。
+const BRITISH_CROWN_DEPENDENCIES = new Set<string>(['IM', 'JE', 'GG']);
+
+// R4：明确专属荷兰/比荷卢/卢森堡等法域的商业后缀及其合法本土国集合；
+// 若专利著录国落在本土国集合之外且带窄控股词（holdings / affiliates）及非本土国发明人，补充识别为壳公司（如 `Halliburton ... Holdings B.V.` 在 CA 著录）。
+const LEGAL_FORM_HOLDING_HOME_COUNTRIES: Readonly<Record<string, ReadonlySet<string>>> = {
+  'b.v.': new Set(['NL', 'BE']),
+  'n.v.': new Set(['NL', 'BE', 'CW', 'AW', 'SR']),
+  's.a r.l.': new Set(['LU', 'FR', 'CH', 'MC', 'BE']),
+  's.a.r.l.': new Set(['LU', 'FR', 'CH', 'MC', 'BE']),
+};
+
+// R5：壳名称中显式指代目标买方国（仅用于控股地壳的 100% 发明人双信号互证，严格要求出现在尾部或尾部壳词前）
+const EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC =
+  '(?:\\s+(?:ip|ipco|intellectual\\s+property|patents?|patente|licensing|licen[cs]es?|royalt(?:y|ies)|holdings?|management|standards?|services?|solutions?|group|ventures?|assets?|rights?))*$';
+
+const NAME_EXPLICIT_TARGET_COUNTRIES: ReadonlyArray<{
+  readonly country: string;
+  readonly pattern: RegExp;
+}> = [
+  {
+    country: 'GB',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:united\\s+kingdom|great\\s+britain|britain|uk)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'US',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:united\\s+states|usa)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'DE',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:germany|deutschland)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'FR',
+    pattern: new RegExp(`(?:^|\\s)france${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'IT',
+    pattern: new RegExp(`(?:^|\\s)(?:italy|italia)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'NL',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:netherlands|nederland|holland)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'ES',
+    pattern: new RegExp(`(?:^|\\s)(?:spain|espana)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'MX',
+    pattern: new RegExp(`(?:^|\\s)mexico${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'CH',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:switzerland|schweiz|suisse)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'AT',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:austria|oesterreich)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'BE',
+    pattern: new RegExp(
+      `(?:^|\\s)(?:belgium|belgique)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`,
+      'u',
+    ),
+  },
+  {
+    country: 'SE',
+    pattern: new RegExp(`(?:^|\\s)(?:sweden|sverige)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'PL',
+    pattern: new RegExp(`(?:^|\\s)(?:poland|polska)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'CA',
+    pattern: new RegExp(`(?:^|\\s)canada${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+  {
+    country: 'JP',
+    pattern: new RegExp(`(?:^|\\s)(?:japan|nippon)${EXPLICIT_TARGET_COUNTRY_TAIL_SHELL_RE_SRC}`, 'u'),
+  },
+];
+
+// 紧跟强壳词后的无歧义 2 字母目标买方国尾码（排除 it/at/be 等高频英文歧义词，如 `... ip us`、`... ip de`、`... ip gb`）
+const SHELL_TAIL_ISO2_TARGET_RE =
+  /(?:^|\s)(?:ip|intellectual\s+property|patents?|patente|licensing|royalt(?:y|ies)|holdings?)\s+(us|de|gb|uk|fr|nl|es|mx|ch|se|pl|ca|jp)$/u;
 
 // 名称显式指代常见控股管辖地（如 `Sensia Netherlands B.V.`、`Xylem Switzerland GmbH`）
 const NAME_IMPLIED_HOLDING_JURISDICTIONS: ReadonlyArray<{
@@ -535,6 +660,26 @@ const COMMA_NON_PERSON_TAIL_TOKENS = new Set<string>([
 ]);
 
 const PURE_CJK_PERSON_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,5}$/u;
+
+// R2：仅用于 group_brand_stem 剥离前导强壳词（如 `royalty bugaboo -> bugaboo`），不剥离通用地域/控股词以免伤及正常商号
+const STEM_LEADING_SHELL_TOKENS = new Set<string>([
+  'ip',
+  'ipco',
+  'intellectual',
+  'property',
+  'patent',
+  'patents',
+  'patente',
+  'patentverwertungs',
+  'patentverwertungsgesellschaft',
+  'licensing',
+  'licence',
+  'licences',
+  'license',
+  'licenses',
+  'royalty',
+  'royalties',
+]);
 
 // 仅用于 group_brand_stem 剥离尾部地域词与控股词（绝不改变 name_norm）
 const STEM_TRAILING_TOKENS = new Set<string>([
@@ -892,29 +1037,46 @@ function computeGroupBrandStem(nameNorm: string): string {
     if (!nonTrivial) break;
     tokens.pop();
   }
+  while (tokens.length > 1 && STEM_LEADING_SHELL_TOKENS.has(tokens[0]!)) {
+    const remaining = tokens.slice(1);
+    const nonTrivial = remaining.some((t) => t.length >= 2 && !STEM_TRAILING_TOKENS.has(t));
+    if (!nonTrivial) break;
+    tokens.shift();
+  }
   return tokens.join(' ') || nameNorm;
 }
 
+const CANONICAL_SHELL_CONJUNCTIONS = new Set<string>(['and', 'und', 'et']);
+
 /**
- * 壳公司同实体池化键（仅规范化壳关键词单复数与合并空格，如 `medical tree patent` 与 `medicaltree patent`、
- * `interdigital ce patent holding` 与 `interdigital ce patent holdings` 对齐；
+ * 壳公司同实体池化键（R3：剥离连词 `and/und/et` 对齐 `&`、归一常见缩写与壳关键词单复数、合并空格，
+ * 如 `mecal intellectual property standards` 与 `mecal intellectual property and standards`、
+ * `imc corp licensing` 与 `imc corporate licensing`、`a menarini int licensing` 与 `a menarini international licensing`、
+ * `medical tree patent` 与 `medicaltree patent` 对齐；
  * 保留业务/地域修饰词，避免 `interdigital ce` 与 `interdigital` 或 `xylem ip uk` 跨实体混淆）。
  */
 export function computeCanonicalShellKey(nameNorm: string): string {
-  const singularizeShellWord = (token: string): string => {
+  const normalizeShellToken = (token: string): string => {
     if (token === 'holdings') return 'holding';
     if (token === 'patents') return 'patent';
     if (token === 'licences' || token === 'licenses' || token === 'licence') return 'license';
     if (token === 'royalties') return 'royalty';
     if (token === 'standards') return 'standard';
     if (token === 'affiliates') return 'affiliate';
+    if (token === 'corp') return 'corporate';
+    if (token === 'int' || token === 'intl') return 'international';
+    if (token === 'tech' || token === 'technologies') return 'technology';
+    if (token === 'adv') return 'advanced';
+    if (token === 'mat' || token === 'material') return 'materials';
+    if (token === 'mgmt' || token === 'mgt') return 'management';
+    if (token === 'ind' || token === 'industries') return 'industry';
+    if (token === 'dev') return 'development';
     return token;
   };
-  return nameNorm
-    .split(' ')
-    .filter(Boolean)
-    .map(singularizeShellWord)
-    .join('');
+  const rawTokens = nameNorm.split(' ').filter(Boolean);
+  const filtered = rawTokens.filter((t) => !CANONICAL_SHELL_CONJUNCTIONS.has(t));
+  const effectiveTokens = filtered.length > 0 ? filtered : rawTokens;
+  return effectiveTokens.map(normalizeShellToken).join('');
 }
 
 /** 提取多词集团商号的首字母/数字缩写（>= 3 字符，如 `innovations 4 flooring` -> `i4f`）。 */
@@ -1242,19 +1404,110 @@ function detectNameImpliedHoldingJurisdiction(text: string): string | null {
   return null;
 }
 
+/** R5：提取壳名称尾部（或尾部壳词前）显式指代的目标买方国（如 `xylem ip uk` -> `GB`）。 */
+export function detectNameExplicitTargetCountry(nameNorm: string): string | null {
+  const cleaned = nameNorm.trim();
+  if (!cleaned) return null;
+  for (const item of NAME_EXPLICIT_TARGET_COUNTRIES) {
+    if (item.pattern.test(cleaned)) {
+      return item.country;
+    }
+  }
+  const isoMatch = cleaned.match(SHELL_TAIL_ISO2_TARGET_RE);
+  if (isoMatch && isoMatch[1]) {
+    const cc = normalizeIso2CountryCode(isoMatch[1]);
+    if (cc && TARGET_BUYER_COUNTRIES.has(cc)) {
+      return cc;
+    }
+  }
+  return null;
+}
+
+function resolveEffectiveLegalFormCode(
+  legalFormCode?: string | null,
+  rawNameVariants?: ReadonlyArray<string>,
+): string | null {
+  if (legalFormCode && legalFormCode.trim()) {
+    return legalFormCode.trim().toLowerCase();
+  }
+  if (!rawNameVariants || rawNameVariants.length === 0) return null;
+  for (const raw of rawNameVariants) {
+    if (!raw?.trim()) continue;
+    const primaryRaw = splitParentheticalAliases(raw)[0] ?? raw;
+    const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
+    const { legalFormCode: detected } = stripLegalForms(expandedCleaned);
+    if (detected) return detected;
+  }
+  return null;
+}
+
+/** R4：判断主体是否带荷兰/比荷卢/卢森堡专属商业后缀且与著录国别错配（如 `B.V.` 在 `CA` 著录）。 */
+export function hasLegalFormCountryMismatch(
+  legalFormCode: string | null | undefined,
+  resolvedCountry: string,
+  rawNameVariants?: ReadonlyArray<string>,
+): boolean {
+  const cc = normalizeIso2CountryCode(resolvedCountry);
+  if (!cc) return false;
+  const effectiveCode = resolveEffectiveLegalFormCode(legalFormCode, rawNameVariants);
+  if (!effectiveCode) return false;
+  const homeCountries = LEGAL_FORM_HOLDING_HOME_COUNTRIES[effectiveCode];
+  return homeCountries !== undefined && !homeCountries.has(cc);
+}
+
+function hasLegalFormCountryMismatchShell(
+  legalFormCode: string | null | undefined,
+  resolvedCountry: string,
+  nameForSoftCheck: string,
+  rawNameVariants: ReadonlyArray<string> | undefined,
+  inventorCountries?: ReadonlyArray<InventorCountryCount>,
+): boolean {
+  const cc = normalizeIso2CountryCode(resolvedCountry);
+  if (!cc) return false;
+  const effectiveCode = resolveEffectiveLegalFormCode(legalFormCode, rawNameVariants);
+  if (!effectiveCode) return false;
+  const homeCountries = LEGAL_FORM_HOLDING_HOME_COUNTRIES[effectiveCode];
+  if (!homeCountries || homeCountries.has(cc)) return false;
+  if (!SHELL_LEGAL_MISMATCH_HOLDING_RE.test(nameForSoftCheck)) return false;
+  if (!inventorCountries || inventorCountries.length === 0) return false;
+
+  let total = 0;
+  let nonHome = 0;
+  for (const entry of inventorCountries) {
+    const count = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
+    if (count <= 0) continue;
+    const invCc = normalizeIso2CountryCode(entry.country_code);
+    if (!invCc) continue;
+    total += count;
+    if (!homeCountries.has(invCc)) {
+      nonHome += count;
+    }
+  }
+  return total >= 1 && nonHome >= 1 && nonHome * 5 >= total * 3;
+}
+
+function isDomesticInventorCountryForOwner(ownerCountry: string, inventorCountry: string): boolean {
+  if (inventorCountry === ownerCountry) return true;
+  if (BRITISH_CROWN_DEPENDENCIES.has(ownerCountry) && inventorCountry === 'GB') {
+    return true;
+  }
+  return false;
+}
+
 function hasForeignInventorConcentration(
   resolvedCountry: string,
   inventorCountries?: ReadonlyArray<InventorCountryCount>,
 ): boolean {
-  if (!resolvedCountry || !inventorCountries || inventorCountries.length === 0) return false;
+  const ownerCc = normalizeIso2CountryCode(resolvedCountry) ?? resolvedCountry.trim().toUpperCase();
+  if (!ownerCc || !inventorCountries || inventorCountries.length === 0) return false;
   let total = 0;
   let foreign = 0;
   for (const entry of inventorCountries) {
     const count = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
     if (count <= 0) continue;
     total += count;
-    const cc = entry.country_code?.trim().toUpperCase();
-    if (cc && cc !== resolvedCountry) {
+    const cc = normalizeIso2CountryCode(entry.country_code);
+    if (cc && !isDomesticInventorCountryForOwner(ownerCc, cc)) {
       foreign += count;
     }
   }
@@ -1374,6 +1627,7 @@ export interface FullTableShellEvaluationResult {
     | 'strict_jurisdiction_foreign_ratio'
     | 'holding_jurisdiction_soft_keyword_foreign_ratio'
     | 'implied_holding_jurisdiction_foreign_ratio'
+    | 'legal_form_country_mismatch_soft_keyword'
     | null;
 }
 
@@ -1497,6 +1751,23 @@ export function evaluateFullTableShellStatus(
     };
   }
 
+  // R4：法定后缀专属荷兰/卢森堡等法域（b.v. / n.v. / s.a r.l.）而著录国别错配、带软控股词且含非专属国发明人 → 识别为壳
+  if (
+    hasLegalFormCountryMismatchShell(
+      input.legalFormCode,
+      normalizedCountry,
+      input.nameNorm,
+      input.rawNameVariants,
+      input.inventorCountries,
+    )
+  ) {
+    return {
+      isShellCandidate: true,
+      entityKind: 'ip_holding_shell',
+      reason: 'legal_form_country_mismatch_soft_keyword',
+    };
+  }
+
   return {
     isShellCandidate: false,
     entityKind: 'corporate',
@@ -1574,6 +1845,13 @@ export function normalizePatentAssignee(
       hasForeignInventorConcentration(impliedJur, options.inventorCountries) &&
       (!resolvedCountry || hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)),
   );
+  const hasLegalMismatchShell = hasLegalFormCountryMismatchShell(
+    legalFormCode,
+    resolvedCountry,
+    expandedCleaned,
+    undefined,
+    options.inventorCountries,
+  );
 
   const isShellCandidate =
     !isNaturalPerson &&
@@ -1584,7 +1862,8 @@ export function normalizePatentAssignee(
       (SHELL_JURISDICTIONS_HOLDING.has(resolvedCountry) &&
         SHELL_SOFT_HOLDING_RE.test(expandedCleaned) &&
         hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)) ||
-      hasImpliedJurForeignShell);
+      hasImpliedJurForeignShell ||
+      hasLegalMismatchShell);
 
   let entityKind: PatentEntityKind = 'corporate';
   if (isNaturalPerson) {
@@ -1645,18 +1924,56 @@ export function harmonizePersonPatentName(
   };
 }
 
+export interface ShellFamilyCountryCount {
+  readonly familyKey: string;
+  readonly countryCode: string;
+  /** 该同族内单篇公开件中该国发明人的最大人数（不依赖跨局发明人姓名一致） */
+  readonly maxCount: number;
+}
+
+export interface ShellFamilyInventorRecord {
+  readonly familyKey: string;
+  readonly inventorKey: string;
+  readonly countryCode: string;
+  /** 可选公开号：传入时按「每同族每国取单篇公开件最大人数」统计，否则回落按 (familyKey, inventorKey, countryCode) 去重 */
+  readonly publicationNumber?: string;
+}
+
+export interface ShellInventorCountryStats {
+  readonly country_code: string;
+  readonly family_dedup_count: number;
+  readonly fractional_family_weight: number;
+}
+
+export interface ShellInventorFamilySummary {
+  readonly countries: ReadonlyArray<ShellInventorCountryStats>;
+  /** 全主体去重自然人数；单国或存在缺失发明人表的同族时为 null */
+  readonly distinctInventors: number | null;
+  readonly inventorFamilyCount: number;
+}
+
 export interface ShellPenetrationAssigneeInput {
   readonly id: number;
   readonly nameNorm: string;
   readonly groupBrandStem: string;
   readonly resolvedCountry: string;
+  readonly legalFormCode?: string | null;
   readonly entityKind: PatentEntityKind;
   readonly isShellCandidate: boolean;
   readonly familyIds: ReadonlySet<string>;
   readonly coAssigneeIds: ReadonlySet<number>;
   readonly inventorCountries: ReadonlyArray<InventorCountryCount>;
+  /** R1：单主体同族每国取单篇最大人数与 OECD 分数权重汇总（不依赖跨局发明人姓名一致） */
+  readonly inventorFamilySummary?: ShellInventorFamilySummary;
+  /** R1：多行同实体池化所需的紧凑 (familyKey, countryCode, maxCount) 汇总（跨兄弟行按同族每国取最大值，不依赖姓名） */
+  readonly familyCountryCounts?: ReadonlyArray<ShellFamilyCountryCount>;
+  /** R1：多行同实体池化所需的去重发明人哈希键集合（仅用于多国分流 >= 2 自然人守卫，不含明文姓名；存在缺失发明人表同族时为 null） */
+  readonly distinctInventorKeys?: ReadonlyArray<string> | null;
+  /** 兼容细粒度发明人元组；传入 publicationNumber 时亦按每同族每国单篇最大人数统计 */
+  readonly familyInventorRecords?: ReadonlyArray<ShellFamilyInventorRecord>;
   readonly rawNameVariants?: ReadonlyArray<string>;
   readonly totalPubCount?: number;
+  readonly familyCount?: number;
 }
 
 export interface GroupOperatingCountrySummary {
@@ -1686,31 +2003,393 @@ export interface ShellPenetrationResult {
   readonly matchedRegistryCity: string | null;
 }
 
+const FRACTIONAL_EPSILON = 1e-9;
+
 function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-interface RankedCountryCount {
+interface RankedCountryStats {
   readonly country: string;
   readonly count: number;
+  readonly fractionalWeight: number;
+}
+
+interface SummarizedShellInventors {
+  readonly ranked: RankedCountryStats[];
+  readonly total: number;
+  readonly byCountry: Map<string, number>;
+  readonly fractionalByCountry: Map<string, number>;
+  readonly totalFractionalWeight: number;
+  /** 全主体（或池化后）去重自然人数；未传细粒度/汇总时为 null */
+  readonly distinctInventors: number | null;
+  /** 含有效 ISO-2 发明人的去重同族数；未传细粒度/汇总时回落 familyCount 或 null */
+  readonly inventorFamilyCount: number | null;
 }
 
 function summarizeInventorCountries(
   counts: ReadonlyArray<InventorCountryCount>,
-): { readonly ranked: RankedCountryCount[]; readonly total: number; readonly byCountry: Map<string, number> } {
+  fallbackFamilyCount?: number,
+): SummarizedShellInventors {
   const byCountry = new Map<string, number>();
+  const fractionalByCountry = new Map<string, number>();
   let total = 0;
   for (const entry of counts) {
     const cc = normalizeIso2CountryCode(entry.country_code);
     const cnt = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
     if (!cc || cnt <= 0) continue;
     byCountry.set(cc, (byCountry.get(cc) ?? 0) + cnt);
+    fractionalByCountry.set(cc, (fractionalByCountry.get(cc) ?? 0) + cnt);
     total += cnt;
   }
   const ranked = [...byCountry.entries()]
-    .map(([country, count]) => ({ country, count }))
-    .sort((a, b) => b.count - a.count || compareCodeUnit(a.country, b.country));
-  return { ranked, total, byCountry };
+    .map(([country, count]) => ({ country, count, fractionalWeight: count }))
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.fractionalWeight - a.fractionalWeight ||
+        compareCodeUnit(a.country, b.country),
+    );
+  return {
+    ranked,
+    total,
+    byCountry,
+    fractionalByCountry,
+    totalFractionalWeight: total,
+    distinctInventors: null,
+    inventorFamilyCount:
+      typeof fallbackFamilyCount === 'number' && fallbackFamilyCount >= 0
+        ? Math.trunc(fallbackFamilyCount)
+        : null,
+  };
+}
+
+function summarizeFromFamilyCountryCounts(
+  countLists: ReadonlyArray<ReadonlyArray<ShellFamilyCountryCount>>,
+  distinctKeyLists?: ReadonlyArray<ReadonlyArray<string> | null | undefined>,
+  fallbackDistinctInventors?: number | null,
+): SummarizedShellInventors {
+  const familyCountryMax = new Map<string, Map<string, number>>();
+
+  for (const list of countLists) {
+    for (const rec of list) {
+      const fam = rec.familyKey.trim();
+      const cc = normalizeIso2CountryCode(rec.countryCode);
+      const cnt = Math.max(0, Math.trunc(Number(rec.maxCount || 0)));
+      if (!fam || !cc || cnt <= 0) continue;
+      let ccMap = familyCountryMax.get(fam);
+      if (!ccMap) {
+        ccMap = new Map<string, number>();
+        familyCountryMax.set(fam, ccMap);
+      }
+      const prev = ccMap.get(cc) ?? 0;
+      if (cnt > prev) ccMap.set(cc, cnt);
+    }
+  }
+
+  const byCountry = new Map<string, number>();
+  const fractionalByCountry = new Map<string, number>();
+  let total = 0;
+  let totalFractionalWeight = 0;
+
+  for (const ccMap of familyCountryMax.values()) {
+    let famSize = 0;
+    for (const cnt of ccMap.values()) famSize += cnt;
+    if (famSize <= 0) continue;
+    for (const [cc, cnt] of ccMap.entries()) {
+      byCountry.set(cc, (byCountry.get(cc) ?? 0) + cnt);
+      total += cnt;
+      const w = cnt / famSize;
+      fractionalByCountry.set(cc, (fractionalByCountry.get(cc) ?? 0) + w);
+      totalFractionalWeight += w;
+    }
+  }
+
+  const ranked = [...byCountry.entries()]
+    .map(([country, count]) => ({
+      country,
+      count,
+      fractionalWeight: fractionalByCountry.get(country) ?? 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.fractionalWeight - a.fractionalWeight ||
+        compareCodeUnit(a.country, b.country),
+    );
+
+  let distinctInventors: number | null = null;
+  if (
+    distinctKeyLists &&
+    distinctKeyLists.length === countLists.length &&
+    distinctKeyLists.every((k, idx) => (countLists[idx]!.length === 0 ? true : Array.isArray(k)))
+  ) {
+    const distinctSet = new Set<string>();
+    for (const keys of distinctKeyLists) {
+      if (!keys) continue;
+      for (const k of keys) {
+        const trimmed = k.trim();
+        if (trimmed) distinctSet.add(trimmed);
+      }
+    }
+    distinctInventors = distinctSet.size;
+  } else if (
+    typeof fallbackDistinctInventors === 'number' &&
+    Number.isFinite(fallbackDistinctInventors)
+  ) {
+    distinctInventors = Math.max(0, Math.trunc(fallbackDistinctInventors));
+  }
+
+  return {
+    ranked,
+    total,
+    byCountry,
+    fractionalByCountry,
+    totalFractionalWeight,
+    distinctInventors,
+    inventorFamilyCount: familyCountryMax.size,
+  };
+}
+
+function summarizeFromFamilyRecords(
+  recordLists: ReadonlyArray<ReadonlyArray<ShellFamilyInventorRecord>>,
+): SummarizedShellInventors {
+  const hasPubNumber = recordLists.some((list) => list.some((r) => Boolean(r.publicationNumber?.trim())));
+  if (hasPubNumber) {
+    const distinctInventorSet = new Set<string>();
+    const perPubCountry = new Map<string, Map<string, number>>();
+    const seenPerPubInv = new Set<string>();
+    for (const list of recordLists) {
+      for (const rec of list) {
+        const fam = rec.familyKey.trim();
+        const inv = rec.inventorKey.trim();
+        const cc = normalizeIso2CountryCode(rec.countryCode);
+        const pub = rec.publicationNumber?.trim() || fam;
+        if (!fam || !cc) continue;
+        if (inv) {
+          distinctInventorSet.add(inv);
+          const pubInvKey = `${fam}\u0000${pub}\u0000${inv}\u0000${cc}`;
+          if (seenPerPubInv.has(pubInvKey)) continue;
+          seenPerPubInv.add(pubInvKey);
+        }
+        const famPubKey = `${fam}\u0000${pub}`;
+        let ccMap = perPubCountry.get(famPubKey);
+        if (!ccMap) {
+          ccMap = new Map<string, number>();
+          perPubCountry.set(famPubKey, ccMap);
+        }
+        ccMap.set(cc, (ccMap.get(cc) ?? 0) + 1);
+      }
+    }
+    const counts: ShellFamilyCountryCount[] = [];
+    for (const [famPubKey, ccMap] of perPubCountry.entries()) {
+      const fam = famPubKey.split('\u0000')[0]!;
+      for (const [cc, cnt] of ccMap.entries()) {
+        counts.push({ familyKey: fam, countryCode: cc, maxCount: cnt });
+      }
+    }
+    return summarizeFromFamilyCountryCounts(
+      [counts],
+      distinctInventorSet.size > 0 ? [[...distinctInventorSet]] : undefined,
+    );
+  }
+
+  const seenTriples = new Set<string>();
+  const distinctInventorSet = new Set<string>();
+  const familyCountryCounts = new Map<string, Map<string, number>>();
+  const familyTotals = new Map<string, number>();
+  const byCountry = new Map<string, number>();
+
+  for (const list of recordLists) {
+    for (const rec of list) {
+      const fam = rec.familyKey.trim();
+      const inv = rec.inventorKey.trim();
+      const cc = normalizeIso2CountryCode(rec.countryCode);
+      if (!fam || !inv || !cc) continue;
+      const tripleKey = `${fam}\u0000${inv}\u0000${cc}`;
+      if (seenTriples.has(tripleKey)) continue;
+      seenTriples.add(tripleKey);
+
+      distinctInventorSet.add(inv);
+      byCountry.set(cc, (byCountry.get(cc) ?? 0) + 1);
+      familyTotals.set(fam, (familyTotals.get(fam) ?? 0) + 1);
+
+      let ccMap = familyCountryCounts.get(fam);
+      if (!ccMap) {
+        ccMap = new Map<string, number>();
+        familyCountryCounts.set(fam, ccMap);
+      }
+      ccMap.set(cc, (ccMap.get(cc) ?? 0) + 1);
+    }
+  }
+
+  const fractionalByCountry = new Map<string, number>();
+  let totalFractionalWeight = 0;
+  for (const [fam, ccMap] of familyCountryCounts.entries()) {
+    const famSize = familyTotals.get(fam) ?? 0;
+    if (famSize <= 0) continue;
+    for (const [cc, m] of ccMap.entries()) {
+      const w = m / famSize;
+      fractionalByCountry.set(cc, (fractionalByCountry.get(cc) ?? 0) + w);
+      totalFractionalWeight += w;
+    }
+  }
+
+  let total = 0;
+  for (const cnt of byCountry.values()) total += cnt;
+
+  const ranked = [...byCountry.entries()]
+    .map(([country, count]) => ({
+      country,
+      count,
+      fractionalWeight: fractionalByCountry.get(country) ?? 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.fractionalWeight - a.fractionalWeight ||
+        compareCodeUnit(a.country, b.country),
+    );
+
+  return {
+    ranked,
+    total,
+    byCountry,
+    fractionalByCountry,
+    totalFractionalWeight,
+    distinctInventors: distinctInventorSet.size,
+    inventorFamilyCount: familyCountryCounts.size,
+  };
+}
+
+function summarizeFromFamilySummary(
+  summary: ShellInventorFamilySummary,
+): SummarizedShellInventors {
+  const byCountry = new Map<string, number>();
+  const fractionalByCountry = new Map<string, number>();
+  let total = 0;
+  let totalFractionalWeight = 0;
+
+  for (const item of summary.countries) {
+    const cc = normalizeIso2CountryCode(item.country_code);
+    const cnt = Math.max(0, Math.trunc(Number(item.family_dedup_count || 0)));
+    const weight = Math.max(0, Number(item.fractional_family_weight || 0));
+    if (!cc || (cnt <= 0 && weight <= 0)) continue;
+    byCountry.set(cc, (byCountry.get(cc) ?? 0) + cnt);
+    fractionalByCountry.set(cc, (fractionalByCountry.get(cc) ?? 0) + weight);
+    total += cnt;
+    totalFractionalWeight += weight;
+  }
+
+  const ranked = [...byCountry.entries()]
+    .map(([country, count]) => ({
+      country,
+      count,
+      fractionalWeight: fractionalByCountry.get(country) ?? 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.fractionalWeight - a.fractionalWeight ||
+        compareCodeUnit(a.country, b.country),
+    );
+
+  return {
+    ranked,
+    total,
+    byCountry,
+    fractionalByCountry,
+    totalFractionalWeight,
+    distinctInventors:
+      typeof summary.distinctInventors === 'number' && Number.isFinite(summary.distinctInventors)
+        ? Math.max(0, Math.trunc(summary.distinctInventors))
+        : null,
+    inventorFamilyCount: Math.max(0, Math.trunc(Number(summary.inventorFamilyCount || 0))),
+  };
+}
+
+function summarizeSingleShellInventors(
+  shell: ShellPenetrationAssigneeInput,
+): SummarizedShellInventors {
+  if (shell.familyCountryCounts !== undefined) {
+    return summarizeFromFamilyCountryCounts(
+      [shell.familyCountryCounts],
+      shell.distinctInventorKeys !== undefined ? [shell.distinctInventorKeys] : undefined,
+      shell.inventorFamilySummary?.distinctInventors ?? null,
+    );
+  }
+  if (shell.familyInventorRecords !== undefined) {
+    return summarizeFromFamilyRecords([shell.familyInventorRecords]);
+  }
+  if (shell.inventorFamilySummary !== undefined) {
+    return summarizeFromFamilySummary(shell.inventorFamilySummary);
+  }
+  return summarizeInventorCountries(shell.inventorCountries, shell.familyCount);
+}
+
+function summarizePooledShellInventors(
+  members: ReadonlyArray<ShellPenetrationAssigneeInput>,
+): SummarizedShellInventors {
+  if (members.length === 1) {
+    return summarizeSingleShellInventors(members[0]!);
+  }
+  if (members.every((m) => m.familyCountryCounts !== undefined)) {
+    return summarizeFromFamilyCountryCounts(
+      members.map((m) => m.familyCountryCounts!),
+      members.map((m) => m.distinctInventorKeys),
+    );
+  }
+  if (members.every((m) => m.familyInventorRecords !== undefined)) {
+    return summarizeFromFamilyRecords(members.map((m) => m.familyInventorRecords!));
+  }
+  if (members.every((m) => m.inventorFamilySummary !== undefined)) {
+    const byCountry = new Map<string, number>();
+    const fractionalByCountry = new Map<string, number>();
+    let total = 0;
+    let totalFractionalWeight = 0;
+    let familySum = 0;
+    for (const m of members) {
+      const s = m.inventorFamilySummary!;
+      familySum += Math.max(0, Math.trunc(Number(s.inventorFamilyCount || 0)));
+      for (const item of s.countries) {
+        const cc = normalizeIso2CountryCode(item.country_code);
+        const cnt = Math.max(0, Math.trunc(Number(item.family_dedup_count || 0)));
+        const w = Math.max(0, Number(item.fractional_family_weight || 0));
+        if (!cc || (cnt <= 0 && w <= 0)) continue;
+        byCountry.set(cc, (byCountry.get(cc) ?? 0) + cnt);
+        fractionalByCountry.set(cc, (fractionalByCountry.get(cc) ?? 0) + w);
+        total += cnt;
+        totalFractionalWeight += w;
+      }
+    }
+    const ranked = [...byCountry.entries()]
+      .map(([country, count]) => ({
+        country,
+        count,
+        fractionalWeight: fractionalByCountry.get(country) ?? 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.count - a.count ||
+          b.fractionalWeight - a.fractionalWeight ||
+          compareCodeUnit(a.country, b.country),
+      );
+    return {
+      ranked,
+      total,
+      byCountry,
+      fractionalByCountry,
+      totalFractionalWeight,
+      distinctInventors: null,
+      inventorFamilyCount: familySum,
+    };
+  }
+  const mergedList = mergeInventorCountryMaps(members.map((m) => m.inventorCountries));
+  const famSum = members.reduce(
+    (acc, m) => acc + (typeof m.familyCount === 'number' && m.familyCount > 0 ? m.familyCount : 0),
+    0,
+  );
+  return summarizeInventorCountries(mergedList, famSum > 0 ? famSum : undefined);
 }
 
 function mergeInventorCountryMaps(
@@ -1730,35 +2409,107 @@ function mergeInventorCountryMaps(
     .sort((a, b) => b.inventor_count - a.inventor_count || compareCodeUnit(a.country_code, b.country_code));
 }
 
+function findSecondaryOperatingCountry(
+  primaryCountry: string,
+  inv: SummarizedShellInventors,
+  ownCc: string | null,
+): string | null {
+  if (inv.total <= 0 || inv.totalFractionalWeight <= 0) return null;
+  for (const entry of inv.ranked) {
+    if (entry.country === primaryCountry) continue;
+    // 严格离岸地禁止把离岸地本身作为第二研发国（拦截 c/o 地址污染）
+    if (
+      ownCc !== null &&
+      SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+      SHELL_JURISDICTIONS_STRICT.has(entry.country)
+    ) {
+      continue;
+    }
+    const dedupOk = entry.count * 4 >= inv.total;
+    const fractionalOk =
+      entry.fractionalWeight + FRACTIONAL_EPSILON >= inv.totalFractionalWeight * 0.25;
+    if (dedupOk && fractionalOk) {
+      return entry.country;
+    }
+  }
+  return null;
+}
+
 function evaluateInventorCountryRule(
-  ranked: ReadonlyArray<RankedCountryCount>,
-  total: number,
+  inv: SummarizedShellInventors,
+  ownCc: string | null,
 ): { readonly inferred: string | null; readonly secondary: string | null } {
-  // 严格遵守规格 §4.3 与 M5：仅当总人次 >= 3 且单一国家占比 >= 60% 且 >= 3 人次时判定运营国；
-  // 发明人人数不足 3 或多国分流（无单国 >= 60%）时保持 UNRESOLVED，绝不取少数注册国或 2 人次硬猜。
-  if (ranked.length === 0 || total < 3) {
+  // R1（同族去重人次 + OECD 同族分数权重双指标）：
+  // 必须同时满足 family_dedup_count >= 3、family_dedup_share >= 60%、fractional_family_share >= 60%；
+  // 存在多国分流（ranked.length >= 2）时额外要求去重自然人数 distinctInventors >= 2；
+  // R2：严格离岸地禁止仅凭发明人地址自穿回离岸地。
+  if (inv.ranked.length === 0 || inv.total < 3 || inv.totalFractionalWeight <= 0) {
     return { inferred: null, secondary: null };
   }
-  const top1 = ranked[0]!;
-  const top2 = ranked[1];
+  if (inv.ranked.length >= 2 && inv.distinctInventors !== null && inv.distinctInventors < 2) {
+    return { inferred: null, secondary: null };
+  }
+  const top1 = inv.ranked[0]!;
+  if (
+    ownCc !== null &&
+    SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+    SHELL_JURISDICTIONS_STRICT.has(top1.country)
+  ) {
+    return { inferred: null, secondary: null };
+  }
+  const dedupMajority = top1.count >= 3 && top1.count * 5 >= inv.total * 3;
+  const fractionalMajority =
+    top1.fractionalWeight + FRACTIONAL_EPSILON >= inv.totalFractionalWeight * 0.6;
 
-  if (top1.count >= 3 && top1.count * 5 >= total * 3) {
+  if (dedupMajority && fractionalMajority) {
     return {
       inferred: top1.country,
-      secondary: top2 && top2.count * 4 >= total ? top2.country : null,
+      secondary: findSecondaryOperatingCountry(top1.country, inv, ownCc),
     };
   }
 
   return { inferred: null, secondary: null };
 }
 
+function hasHomeCountryConflict(
+  shell: ShellPenetrationAssigneeInput,
+  ownCc: string,
+): boolean {
+  if (hasLegalFormCountryMismatch(shell.legalFormCode, ownCc, shell.rawNameVariants)) {
+    return true;
+  }
+  const impliedJur = detectNameImpliedHoldingJurisdiction(shell.nameNorm);
+  if (impliedJur && impliedJur !== ownCc) {
+    return true;
+  }
+  return false;
+}
+
+function hasSubstantiveDomesticRd(
+  ownInv: SummarizedShellInventors,
+  ownCc: string,
+): boolean {
+  const domCount = ownInv.byCountry.get(ownCc) ?? 0;
+  if (domCount >= 2) return true;
+  if (ownInv.total > 0 && domCount * 4 >= ownInv.total) return true;
+  const domFrac = ownInv.fractionalByCountry.get(ownCc) ?? 0;
+  if (
+    ownInv.totalFractionalWeight > 0 &&
+    domFrac + FRACTIONAL_EPSILON >= ownInv.totalFractionalWeight * 0.25
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * §4.3 IP 控股壳公司无住址穿透（严格保守，宁可少认不可错认）：
- *  预合并：仅对具有强区分度集团商号的同一壳主体（同 canonicalShellKey）池化同国变体、无国别碎片或离岸/零发明人行（泛名壳如 `ip holdings` 严禁跨国并池）；
- *  第一级（family_co_assignee）：同族或共申的非壳制造企业反查（同 group_brand_stem，排除离岸/壳特征/外向集中名义壳同伴，维护 operatingAssigneeDictId）；
- *  第二级（inventor_country_majority）：严格按 §4.3 全 ISO-2 匿名发明人国别多数判定（>= 60% 且 >= 3 人次）；
- *  第二级补充（同族/共申关联壳发明人证据继承）：仅从经发明人多数穿透的同族/共申同集团或缩写壳继承，单发明人矛盾即拒，标为 inventor_country_majority 且绝不写 operatingAssigneeDictId（守住 #1328 B2）；
- *  第三步（工商主档城市补齐）：仅在已由前两步确定运营国后，用平台工商表补齐注册管辖与城市，绝不凭无链接同名企业倒推运营国。
+ * §4.3 + 2026-12-08 R1–R6 IP 控股壳公司无住址穿透（严格保守，宁可少认不可错认）：
+ *  预合并（R3）：仅对具有强区分度集团商号的同一壳主体（同 canonicalShellKey，剥离连词并归一常见缩写）池化同国变体、无国别碎片或离岸/零发明人行；
+ *  第一级（family_co_assignee + R2 弱同伴防覆盖守卫）：同族或共申的非壳制造企业反查，维护 operatingAssigneeDictId；
+ *  第二级（R1 双指标发明人多数 + R2 严格离岸防自穿 + R3 非离岸零外籍本土确认 + R5 名称显式国别双信号互证）：严格按同族去重与分数权重判定；
+ *  第二级补充（Pass 2 壳间继承 + R2 本国实质研发护栏）：仅从经完整 R1 穿透的同族/共申同集团或缩写壳继承，绝不写 operatingAssigneeDictId；
+ *  第二级回落（R5 非控股买方国本土研发占优回落）：非控股买方国在无外籍穿透且本国同族分数权重 > 50%（>= 2 族）时回落本国；
+ *  第三步（工商主档城市补齐）：仅在已由前两步确定运营国后，用平台工商表补齐注册管辖与城市。
  */
 export function resolveShellPenetrations(
   assignees: ReadonlyArray<ShellPenetrationAssigneeInput>,
@@ -1796,25 +2547,57 @@ export function resolveShellPenetrations(
     }
   }
 
+  // 预索引工商主档候选（供 R3 同国同词干实体佐证与第三步城市补齐共用）
+  const registryByCountry = new Map<
+    string,
+    Array<{ readonly reg: RegistryEntityCandidate; readonly stripped: string }>
+  >();
+  for (const reg of registryCandidates) {
+    const regCc = normalizeIso2CountryCode(reg.country);
+    if (!regCc) continue;
+    const regNorm = cleanPunctuationToSpaces(expandMultiLangChars(reg.nameNorm || reg.name));
+    const { stripped } = stripLegalForms(regNorm);
+    if (!stripped) continue;
+    let list = registryByCountry.get(regCc);
+    if (!list) {
+      list = [];
+      registryByCountry.set(regCc, list);
+    }
+    list.push({ reg, stripped });
+  }
+
+  const findRegistryHit = (country: string, groupBrandStem: string): RegistryEntityCandidate | null => {
+    const list = registryByCountry.get(country);
+    if (!list || list.length === 0) return null;
+    const hit = list.find(
+      ({ stripped }) =>
+        stripped === groupBrandStem || stripped.startsWith(`${groupBrandStem} `),
+    );
+    return hit ? hit.reg : null;
+  };
+
   const results = new Map<number, ShellPenetrationResult>();
 
   interface PendingShellState {
     readonly shell: ShellPenetrationAssigneeInput;
-    readonly ownInv: ReturnType<typeof summarizeInventorCountries>;
-    readonly pooledInv: ReturnType<typeof summarizeInventorCountries>;
+    readonly ownCc: string | null;
+    readonly ownInv: SummarizedShellInventors;
+    readonly pooledInv: SummarizedShellInventors;
+    readonly pooledUsedCrossCountry: boolean;
     inferredCountry: string | null;
     secondaryCountry: string | null;
     method: ShellPenetrationMethod | null;
+    resolvedByFullR1: boolean;
     operatingId: number | null;
     readonly coIds: Set<number>;
   }
 
   const states = new Map<number, PendingShellState>();
 
-  // Pass 1：同实体壳行池化 + 第一级（同族/共申企业）+ 第二级（§4.3 发明人多数）
+  // Pass 1：同实体壳行池化 + 第一级（同族/共申企业）+ 第二级（R1 双指标多数 + R3 本土零外籍 + R5 名称显式国别互证）
   for (const shell of shells) {
     const ownCc = normalizeIso2CountryCode(shell.resolvedCountry);
-    const ownInv = summarizeInventorCountries(shell.inventorCountries);
+    const ownInv = summarizeSingleShellInventors(shell);
     const canonKey = computeCanonicalShellKey(shell.nameNorm);
     const hasDistinctiveStem = isDistinctiveGroupStem(shell.groupBrandStem);
     const siblings =
@@ -1831,7 +2614,7 @@ export function resolveShellPenetrations(
         (SHELL_JURISDICTIONS_STRICT.has(ownCc) && !ownHasStrongMajority) ||
         (SHELL_JURISDICTIONS_HOLDING.has(ownCc) && ownInv.total === 0));
 
-    const pooledLists: Array<ReadonlyArray<InventorCountryCount>> = [shell.inventorCountries];
+    const pooledMembers: ShellPenetrationAssigneeInput[] = [shell];
     let pooledUsedCrossCountry = false;
 
     for (const sib of siblings) {
@@ -1840,19 +2623,24 @@ export function resolveShellPenetrations(
       const sameJurisdiction = Boolean(ownCc && sibCc && ownCc === sibCc);
       if (!sameJurisdiction && !allowCrossCountryPooling) continue;
       if (!sameJurisdiction) pooledUsedCrossCountry = true;
-      pooledLists.push(sib.inventorCountries);
+      pooledMembers.push(sib);
     }
 
     const pooledInv =
-      pooledLists.length > 1 ? summarizeInventorCountries(mergeInventorCountryMaps(pooledLists)) : ownInv;
+      pooledMembers.length > 1 ? summarizePooledShellInventors(pooledMembers) : ownInv;
 
     let inferredCountry: string | null = null;
     let secondaryCountry: string | null = null;
     let method: ShellPenetrationMethod | null = null;
+    let resolvedByFullR1 = false;
     let operatingId: number | null = null;
     const coIds = new Set<number>();
 
-    // 第一级：同族或联合申请下的同商号非壳制造企业反查（带防壳传染守卫）
+    // 用于第一级 R2 弱同伴防覆盖守卫的壳侧强多数参考：优先壳自身，若自身 < 3 则允许用同国池化分布
+    const guardRefInv =
+      ownInv.total >= 3 ? ownInv : !pooledUsedCrossCountry && pooledInv.total >= 3 ? pooledInv : ownInv;
+
+    // 第一级：同族或联合申请下的同商号非壳制造企业反查（带防壳传染与 R2 弱同伴覆盖守卫）
     const stemPeers = byStemCorp.get(shell.groupBrandStem) ?? [];
     const familyPeers: Array<{ peer: ShellPenetrationAssigneeInput; sharedCount: number }> = [];
     for (const peer of stemPeers) {
@@ -1866,17 +2654,29 @@ export function resolveShellPenetrations(
       }
       if (shared <= 0) continue;
 
-      // 防错判守卫 1：同伴与壳同国、壳自身强发明人多数指向他国（>= 60% 且 >= 3 人次）且同伴自身同样外向集中 → 拒信同国名义壳变体
+      const peerInv = summarizeSingleShellInventors(peer);
+
+      // R2 第一级弱同伴防覆盖守卫 + 原防错判守卫 1：
+      // 若壳自身（或同国同实体池化）有 >= 3 同族去重发明人且在国家 C != peerCc 占 >= 60%：
+      //  - 若同伴与壳同国且同伴自身同样外向集中 → 拒信同国名义壳变体；
+      //  - 除非该 corporate 同伴在 peerCc 拥有严格多于壳在 C 的本国发明人证据，否则不允许弱同伴覆盖（杜绝 PA-0089/0090 被弱 SE 分片拉偏）。
       if (
-        ownCc &&
-        peerCc === ownCc &&
-        ownInv.total >= 3 &&
-        ownInv.ranked[0] &&
-        ownInv.ranked[0].country !== peerCc &&
-        ownInv.ranked[0].count * 5 >= ownInv.total * 3 &&
-        hasForeignInventorConcentration(peerCc, peer.inventorCountries)
+        guardRefInv.total >= 3 &&
+        guardRefInv.ranked[0] &&
+        guardRefInv.ranked[0].country !== peerCc &&
+        guardRefInv.ranked[0].count * 5 >= guardRefInv.total * 3
       ) {
-        continue;
+        if (
+          ownCc &&
+          peerCc === ownCc &&
+          hasForeignInventorConcentration(peerCc, peer.inventorCountries)
+        ) {
+          continue;
+        }
+        const peerDomesticCount = peerInv.byCountry.get(peerCc) ?? 0;
+        if (peerDomesticCount <= guardRefInv.ranked[0].count) {
+          continue;
+        }
       }
 
       // 防错判守卫 2：壳自身全部发明人（含单发明人）均指向 C（同伴国别在壳内为 0 人次），且同伴自身发明人也 >= 60% 指向 C → 同伴本身系名义壳
@@ -1886,7 +2686,6 @@ export function resolveShellPenetrations(
         ownInv.ranked[0]!.country !== peerCc
       ) {
         const dominantOwnC = ownInv.ranked[0]!.country;
-        const peerInv = summarizeInventorCountries(peer.inventorCountries);
         if (
           peerInv.total >= 3 &&
           (peerInv.byCountry.get(dominantOwnC) ?? 0) * 5 >= peerInv.total * 3
@@ -1918,12 +2717,15 @@ export function resolveShellPenetrations(
             secondaryCountry = secondCc;
           }
         }
+        if (!secondaryCountry) {
+          secondaryCountry = findSecondaryOperatingCountry(inferredCountry, pooledInv, ownCc);
+        }
       }
     }
 
-    // 第二级：严格 §4.3 匿名发明人国别多数判定（>= 60% 且 >= 3 人次；跨国池化时对有明确注册地的壳启用单发明人防矛盾守卫）
+    // 第二级 A（R1 + R2）：同族去重人次 >= 3 且双指标（人次占比与同族分数权重）>= 60%，多国分流时要求 >= 2 去重自然人，且严禁严格离岸地自穿
     if (!inferredCountry) {
-      const invEval = evaluateInventorCountryRule(pooledInv.ranked, pooledInv.total);
+      const invEval = evaluateInventorCountryRule(pooledInv, ownCc);
       if (invEval.inferred) {
         const contradictedByOwnInventor =
           pooledUsedCrossCountry &&
@@ -1934,27 +2736,87 @@ export function resolveShellPenetrations(
           inferredCountry = invEval.inferred;
           secondaryCountry = invEval.secondary;
           method = 'inventor_country_majority';
+          resolvedByFullR1 = true;
         }
+      }
+    }
+
+    const homeCountryConflict = ownCc !== null && hasHomeCountryConflict(shell, ownCc);
+
+    // 第二级 B（R3）：非严格离岸国「100% 本国零外籍发明人」本土确认
+    // （排除法定后缀/名地错配壳；无 CH 控股特例的制造买方国 >= 2 人次确认，有同国同区分度词干企业或工商主档佐证时含 CH/IE >= 1 人次确认）
+    if (
+      !inferredCountry &&
+      ownCc !== null &&
+      !SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+      !homeCountryConflict &&
+      pooledInv.total >= 1 &&
+      pooledInv.ranked.length === 1 &&
+      pooledInv.ranked[0]!.country === ownCc &&
+      (ownInv.total === 0 || (ownInv.ranked.length === 1 && ownInv.ranked[0]!.country === ownCc))
+    ) {
+      const domesticCount = pooledInv.byCountry.get(ownCc) ?? 0;
+      const hasDomesticCorpOrRegistryPeer =
+        hasDistinctiveStem &&
+        ((byStemCorp.get(shell.groupBrandStem) ?? []).some(
+          (corp) => normalizeIso2CountryCode(corp.resolvedCountry) === ownCc,
+        ) ||
+          findRegistryHit(ownCc, shell.groupBrandStem) !== null);
+
+      const domesticBuyerDirectOk =
+        TARGET_BUYER_COUNTRIES.has(ownCc) && ownCc !== 'CH' && domesticCount >= 2;
+      const domesticPeerCorroboratedOk = hasDomesticCorpOrRegistryPeer && domesticCount >= 1;
+
+      if (domesticBuyerDirectOk || domesticPeerCorroboratedOk) {
+        inferredCountry = ownCc;
+        secondaryCountry = null;
+        method = 'inventor_country_majority';
+      }
+    }
+
+    // 第二级 C（R5.1）：控股地/离岸地壳名称显式含另一目标买方国 + 100% 发明人位于该国（>= 1 人，0 矛盾）双信号互证
+    if (
+      !inferredCountry &&
+      ownCc !== null &&
+      (SHELL_JURISDICTIONS_STRICT.has(ownCc) || SHELL_JURISDICTIONS_HOLDING.has(ownCc))
+    ) {
+      const explicitTargetCc = detectNameExplicitTargetCountry(shell.nameNorm);
+      if (
+        explicitTargetCc &&
+        explicitTargetCc !== ownCc &&
+        TARGET_BUYER_COUNTRIES.has(explicitTargetCc) &&
+        pooledInv.total >= 1 &&
+        pooledInv.ranked.length === 1 &&
+        pooledInv.ranked[0]!.country === explicitTargetCc &&
+        (ownInv.total === 0 ||
+          (ownInv.ranked.length === 1 && ownInv.ranked[0]!.country === explicitTargetCc))
+      ) {
+        inferredCountry = explicitTargetCc;
+        secondaryCountry = null;
+        method = 'inventor_country_majority';
       }
     }
 
     states.set(shell.id, {
       shell,
+      ownCc,
       ownInv,
       pooledInv,
+      pooledUsedCrossCountry,
       inferredCountry,
       secondaryCountry,
       method,
+      resolvedByFullR1,
       operatingId,
       coIds,
     });
   }
 
-  // Pass 2：未穿透壳尝试通过同族/共申的已由发明人多数穿透的同集团（同词干或精确首字母缩写）壳继承运营国；
-  // B2：单发明人矛盾即拒；方法标为 inventor_country_majority（不冒用 family_co_assignee / registry_entity_match），绝不写 operatingAssigneeDictId。
+  // Pass 2：未穿透壳尝试通过同族/共申的已由完整 R1 发明人多数穿透的同集团（同词干或精确首字母缩写）壳继承运营国；
+  // B2 + R2：单发明人矛盾即拒；非严格离岸国且本国已有实质研发（>= 25% 或 >= 2 人）禁被外籍分片覆盖；严格离岸地禁自穿回离岸地；绝不写 operatingAssigneeDictId。
   const resolvedShellsByFamily = new Map<string, PendingShellState[]>();
   for (const peerState of states.values()) {
-    if (!peerState.inferredCountry || peerState.method !== 'inventor_country_majority') continue;
+    if (!peerState.inferredCountry || !peerState.resolvedByFullR1) continue;
     for (const fam of peerState.shell.familyIds) {
       if (!fam) continue;
       let list = resolvedShellsByFamily.get(fam);
@@ -1968,14 +2830,14 @@ export function resolveShellPenetrations(
 
   for (const state of states.values()) {
     if (state.inferredCountry) continue;
-    const { shell } = state;
+    const { shell, ownCc } = state;
     const shellAcronym = computeGroupBrandAcronym(shell.groupBrandStem);
     const candidatePeerCounts = new Map<number, { peerState: PendingShellState; sharedCount: number }>();
 
     const considerShellPeer = (peerState: PendingShellState, weight: number): void => {
       if (
         !peerState.inferredCountry ||
-        peerState.method !== 'inventor_country_majority' ||
+        !peerState.resolvedByFullR1 ||
         peerState.shell.id === shell.id
       ) {
         return;
@@ -2015,16 +2877,80 @@ export function resolveShellPenetrations(
           b.peerState.pooledInv.total - a.peerState.pooledInv.total ||
           a.peerState.shell.id - b.peerState.shell.id,
       );
-      const chosen = linkedResolved[0]!;
-      const candCc = chosen.peerState.inferredCountry!;
-      // B2 防矛盾守卫（对单发明人同样生效）：只要壳自身有发明人记录且目标国 0 人次，不给出结论
-      const contradictedByOwnInventor =
-        state.ownInv.total >= 1 && (state.ownInv.byCountry.get(candCc) ?? 0) === 0;
-      if (!contradictedByOwnInventor) {
+      const domesticGuardActive =
+        ownCc !== null &&
+        !SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+        hasSubstantiveDomesticRd(state.ownInv, ownCc);
+
+      for (const chosen of linkedResolved) {
+        const candCc = chosen.peerState.inferredCountry!;
+        // R2：严格离岸地禁止自穿/互穿回离岸地
+        if (
+          ownCc !== null &&
+          SHELL_JURISDICTIONS_STRICT.has(ownCc) &&
+          SHELL_JURISDICTIONS_STRICT.has(candCc)
+        ) {
+          continue;
+        }
+        // R2：非严格离岸国本国已有实质研发（>= 25% 或 >= 2 人）时禁止继承外籍分片国别覆盖本国
+        if (domesticGuardActive && candCc !== ownCc) {
+          continue;
+        }
+        // B2 防矛盾守卫（对单发明人同样生效）：只要壳自身有发明人记录且目标国 0 人次，不给出结论
+        const contradictedByOwnInventor =
+          state.ownInv.total >= 1 && (state.ownInv.byCountry.get(candCc) ?? 0) === 0;
+        if (contradictedByOwnInventor) {
+          continue;
+        }
         state.inferredCountry = candCc;
         state.method = 'inventor_country_majority';
+        state.secondaryCountry =
+          findSecondaryOperatingCountry(candCc, state.pooledInv, ownCc) ??
+          (chosen.peerState.secondaryCountry && chosen.peerState.secondaryCountry !== candCc
+            ? chosen.peerState.secondaryCountry
+            : null);
         state.coIds.add(chosen.peerState.shell.id);
+        break;
       }
+    }
+  }
+
+  // Pass 2.5（R5.2）：非控股买方国（不含 LU/CH/NL/IE 等控股地）本土 IP 子公司，
+  // 在无任何外籍国达到 >= 60% 穿透线且本国发明人同族分数占比 > 50%（>= 2 族）时回落确认本国。
+  for (const state of states.values()) {
+    if (state.inferredCountry) continue;
+    const { shell, ownCc, pooledInv, ownInv, pooledUsedCrossCountry } = state;
+    if (
+      ownCc === null ||
+      !TARGET_BUYER_COUNTRIES.has(ownCc) ||
+      SHELL_JURISDICTIONS_STRICT.has(ownCc) ||
+      SHELL_JURISDICTIONS_HOLDING.has(ownCc) ||
+      hasHomeCountryConflict(shell, ownCc)
+    ) {
+      continue;
+    }
+    const effectiveFamilyCount =
+      pooledInv.inventorFamilyCount ??
+      (typeof shell.familyCount === 'number' ? shell.familyCount : null);
+    if (effectiveFamilyCount === null || effectiveFamilyCount < 2) {
+      continue;
+    }
+    if (pooledInv.totalFractionalWeight <= 0) continue;
+    if (
+      pooledInv.ranked.length >= 2 &&
+      pooledInv.distinctInventors !== null &&
+      pooledInv.distinctInventors < 2
+    ) {
+      continue;
+    }
+    if (pooledUsedCrossCountry && ownInv.total >= 1 && (ownInv.byCountry.get(ownCc) ?? 0) === 0) {
+      continue;
+    }
+    const ownFrac = pooledInv.fractionalByCountry.get(ownCc) ?? 0;
+    if (ownFrac > pooledInv.totalFractionalWeight * 0.5 + FRACTIONAL_EPSILON) {
+      state.inferredCountry = ownCc;
+      state.method = 'inventor_country_majority';
+      state.secondaryCountry = findSecondaryOperatingCountry(ownCc, pooledInv, ownCc);
     }
   }
 
@@ -2036,16 +2962,7 @@ export function resolveShellPenetrations(
     let matchedCity: string | null = null;
 
     if (state.inferredCountry && registryCandidates.length > 0) {
-      const targetCountryForRegistry = state.inferredCountry;
-      const regHit = registryCandidates.find((reg) => {
-        if (normalizeIso2CountryCode(reg.country) !== targetCountryForRegistry) return false;
-        const regNorm = cleanPunctuationToSpaces(expandMultiLangChars(reg.nameNorm || reg.name));
-        const { stripped } = stripLegalForms(regNorm);
-        return (
-          stripped === shell.groupBrandStem ||
-          stripped.startsWith(`${shell.groupBrandStem} `)
-        );
-      });
+      const regHit = findRegistryHit(state.inferredCountry, shell.groupBrandStem);
       if (regHit) {
         matchedJurisdiction = regHit.jurisdiction;
         matchedName = regHit.name;
@@ -2056,7 +2973,7 @@ export function resolveShellPenetrations(
     results.set(shell.id, {
       assigneeId: shell.id,
       inferredOperatingCountry: state.inferredCountry,
-      secondaryOperatingCountry: state.secondaryCountry,
+      secondaryOperatingCountry: state.inferredCountry ? state.secondaryCountry : null,
       shellPenetrationMethod: state.method,
       shellUnresolved: state.inferredCountry === null,
       operatingAssigneeDictId: state.operatingId,

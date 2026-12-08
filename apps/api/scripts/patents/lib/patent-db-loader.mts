@@ -21,9 +21,11 @@ import {
 import {
   SHELL_JURISDICTIONS_HOLDING,
   SHELL_JURISDICTIONS_STRICT,
+  computeCanonicalShellKey,
   computeGroupBrandAcronym,
   evaluateFullTableShellStatus,
   harmonizePersonPatentName,
+  isDistinctiveGroupStem,
   matchesPreparedAssigneeWordSet,
   normalizePatentAssignee,
   prepareAssigneeWordSetProbe,
@@ -33,6 +35,8 @@ import {
   type InventorWordSetKeyEntry,
   type PatentEntityKind,
   type RegistryEntityCandidate,
+  type ShellFamilyCountryCount,
+  type ShellInventorFamilySummary,
   type ShellPenetrationAssigneeInput,
 } from '../../../src/patents/patent-name-normalizer';
 import {
@@ -78,7 +82,7 @@ const STEP8_MAX_CHUNKS = 64;
 const STEP8D_EVAL_PAGE_SIZE = 20_000;
 const STEP8D_UPDATE_CHUNK_SIZE = 20_000;
 const STEP8D_SHELL_NAME_PREFILTER_REGEX =
-  '(^|[[:space:]])(ip|holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?|licensing|licen[cs]es?|royalt(y|ies)|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*|netherlands|nederland|holland|switzerland|schweiz|suisse|luxembourg|luxemburg|ireland)([[:space:]]|$)';
+  '(^|[[:space:]])(ip|holdings?|intellectual[[:space:]]+property|patentverwertungs[[:alnum:]_]*|patente|patents?|licensing|licen[cs]es?|royalt(y|ies)|beteiligungs[[:alnum:]_]*|verwaltungs[[:alnum:]_]*|affiliates?|participations|finanziaria|beheer|netherlands|nederland|holland|switzerland|schweiz|suisse|luxembourg|luxemburg|ireland)([[:space:]]|$)';
 // M2：Step 8d 确定性重算院所/高校标记的宽预筛正则（覆盖全部潜在院所行，配合 entity_kind = 'university_institute' 保证可升可降、与写入顺序无关）
 const STEP8D_UNIV_NAME_PREFILTER_REGEX =
   '(univ|universidad|uniwersytet|univerzit|egyetem|yliopisto|korkeakoul|hoegskol|hogskol|hoeyskol|hoejskol|hochschul|politecn|polytechn|politechn|institu|istitut|instytut|centre|center|centro|zentrum|academ|akadem|fraunhofer|max[[:space:]]+planck|helmholtz|cnrs|inria|inserm|inrae|csic|epfl|ecole|riken|aist|kaist|postech|csiro|hospital|hopital|hopitaux|klinikum|stichting|foundation|stiftung|ministry|ministere|ministerio|ministerium|bundesanstalt|graduate[[:space:]]+school|medical[[:space:]]+school|school[[:space:]]+of|college|daigaku|kenkyu|gakuen|gakuin|daehak|yeongu|daxue|yanjiu|大学|大學|学園|學園|研究所|研究院|研究机构|研究機構|科学院|科學院|工程院|산학협력단|대학|연구|과학)';
@@ -2838,19 +2842,51 @@ async function aggregateOneStep8ChunkInTx(
     GROUP BY j.assignee_dict_id
   `);
 
-  // 8b. 匿名发明人国家分布
+  // 8b. 匿名发明人国家分布（R1：不依赖跨局发明人姓名，按「每同族、每国家取单篇公开件里的最大人数」去重累加）
   await tx.$executeRaw(Prisma.sql`
     CREATE TEMP TABLE tmp_c_inv ON COMMIT DROP AS
-    WITH inv_country_counts AS (
+    WITH per_pub_inv AS (
       SELECT
         j.assignee_dict_id,
-        (elem->>'country_code')::text AS country_code,
-        SUM((elem->>'inventor_count')::int)::int AS inventor_count
+        COALESCE(j.family_id, j.publication_number) AS family_key,
+        j.publication_number,
+        CASE upper(btrim(elem->>'country_code'))
+          WHEN 'UK' THEN 'GB'
+          WHEN 'EL' THEN 'GR'
+          ELSE upper(btrim(elem->>'country_code'))
+        END AS country_code,
+        SUM((elem->>'inventor_count')::int)::int AS pub_inv_count
       FROM tmp_c_joined j
       CROSS JOIN LATERAL jsonb_array_elements(j.inventor_countries) AS elem
-      WHERE (elem->>'country_code') ~ '^[A-Z]{2}$'
+      WHERE upper(btrim(elem->>'country_code')) ~ '^[A-Z]{2}$'
+        AND upper(btrim(elem->>'country_code')) NOT IN ('EP', 'WO')
         AND (elem->>'inventor_count')::int >= 1
-      GROUP BY j.assignee_dict_id, (elem->>'country_code')
+      GROUP BY
+        j.assignee_dict_id,
+        COALESCE(j.family_id, j.publication_number),
+        j.publication_number,
+        CASE upper(btrim(elem->>'country_code'))
+          WHEN 'UK' THEN 'GB'
+          WHEN 'EL' THEN 'GR'
+          ELSE upper(btrim(elem->>'country_code'))
+        END
+    ),
+    per_family_inv AS (
+      SELECT
+        ppi.assignee_dict_id,
+        ppi.family_key,
+        ppi.country_code,
+        MAX(ppi.pub_inv_count)::int AS fam_inv_count
+      FROM per_pub_inv ppi
+      GROUP BY ppi.assignee_dict_id, ppi.family_key, ppi.country_code
+    ),
+    inv_country_counts AS (
+      SELECT
+        pfi.assignee_dict_id,
+        pfi.country_code,
+        SUM(pfi.fam_inv_count)::int AS inventor_count
+      FROM per_family_inv pfi
+      GROUP BY pfi.assignee_dict_id, pfi.country_code
     )
     SELECT
       icc.assignee_dict_id,
@@ -3243,7 +3279,7 @@ export async function runStep8AssigneeDictAggregation(
                 d.entity_kind IN ('ip_holding_shell', 'university_institute')
                 OR d.is_shell_candidate = true
                 OR d.resolved_country = ANY(${allShellJurisdictions}::text[])
-                OR d.legal_form_code = 's.a r.l.'
+                OR d.legal_form_code IN ('s.a r.l.', 's.a.r.l.', 'b.v.', 'n.v.')
                 OR d.name_norm ~ ${STEP8D_SHELL_NAME_PREFILTER_REGEX}
                 OR d.name_norm ~ ${STEP8D_UNIV_NAME_PREFILTER_REGEX}
               )
@@ -3370,7 +3406,7 @@ export async function runStep8AssigneeDictAggregation(
     );
     substepDurationsMs.step8_shell_classify = Date.now() - t8dClassify0;
 
-    // 8d-2. 基于全表确定性壳集合执行穿透（同族/共申企业 + 强区分度同实体池化与严格 §4.3 发明人多数 + 同族/共申关联壳发明人证据继承 + 工商主档城市补齐）
+    // 8d-2. 基于全表确定性壳集合执行穿透（R1–R6：同族去重人次 + OECD 同族分数权重 + 同族/共申企业 + 强区分度同实体池化 + Pass 2 本国研发护栏 + 工商主档城市补齐）
     const t8dPen0 = Date.now();
     const strictOffshoreList = [...SHELL_JURISDICTIONS_STRICT];
     const shellAndPeerRows = await runAsPatentImportWriter(
@@ -3382,10 +3418,12 @@ export async function runStep8AssigneeDictAggregation(
             name_norm: string;
             group_brand_stem: string;
             resolved_country: string;
+            legal_form_code: string | null;
             entity_kind: PatentEntityKind;
             is_shell_candidate: boolean;
             raw_name_variants: string[];
             total_pub_count: number;
+            family_count: number;
             inventor_countries: unknown;
           }>
         >(Prisma.sql`
@@ -3399,10 +3437,12 @@ export async function runStep8AssigneeDictAggregation(
             d.name_norm,
             d.group_brand_stem,
             d.resolved_country,
+            d.legal_form_code,
             d.entity_kind,
             d.is_shell_candidate,
             d.raw_name_variants,
             d.total_pub_count,
+            d.family_count,
             d.inventor_countries
           FROM patent.assignee_dict d
           WHERE d.entity_kind = 'ip_holding_shell'
@@ -3439,9 +3479,36 @@ export async function runStep8AssigneeDictAggregation(
     if (shellRowsOnly.length > 0) {
       const familiesById = new Map<number, Set<string>>();
       const coAssigneesById = new Map<number, Set<number>>();
+      const shellInvSummaryById = new Map<number, ShellInventorFamilySummary>();
+      const shellFamCcById = new Map<number, ShellFamilyCountryCount[]>();
+      const shellDistinctKeysById = new Map<number, string[] | null>();
+
+      // 仅对存在多行同 canonicalShellKey 兄弟的壳提取紧凑 (family_key, cc, max_cnt) 与去重发明人哈希键供跨兄弟行池化
+      const shellIdsByCanonKey = new Map<string, bigint[]>();
+      for (const r of shellRowsOnly) {
+        const canonKey = computeCanonicalShellKey(r.name_norm);
+        if (canonKey.length >= 4 && isDistinctiveGroupStem(r.group_brand_stem)) {
+          const arr = shellIdsByCanonKey.get(canonKey) ?? [];
+          arr.push(r.id);
+          shellIdsByCanonKey.set(canonKey, arr);
+        }
+      }
+      const multiSiblingShellIds: bigint[] = [];
+      for (const arr of shellIdsByCanonKey.values()) {
+        if (arr.length >= 2) {
+          for (const id of arr) multiSiblingShellIds.push(id);
+        }
+      }
 
       {
-        const { sharedFamilyRows, coAssigneeRows } = await runAsPatentImportWriter(
+        const {
+          sharedFamilyRows,
+          coAssigneeRows,
+          shellInvSummaryRows,
+          shellFamCcRows,
+          shellDistinctKeyRows,
+          incompleteMultiSiblingIds,
+        } = await runAsPatentImportWriter(
           db,
           async (tx) => {
             await tx.$executeRaw(Prisma.sql`
@@ -3507,22 +3574,321 @@ export async function runStep8AssigneeDictAggregation(
               `);
             }
             await tx.$executeRaw(Prisma.sql`
-              CREATE TEMP TABLE tmp_8d_shell_fams ON COMMIT DROP AS
+              CREATE TEMP TABLE tmp_8d_shell_pub_fam ON COMMIT DROP AS
               SELECT DISTINCT
                 sp.shell_id,
                 sp.stem,
                 sp.acronym,
-                p.family_id
+                sp.publication_number,
+                NULLIF(p.family_id, '') AS raw_family_id,
+                COALESCE(NULLIF(p.family_id, ''), p.publication_number) AS family_key,
+                p.inventor_countries AS pub_inv_countries
               FROM tmp_8d_shell_pubs sp
               JOIN patent.publication p ON p.publication_number = sp.publication_number
-              WHERE p.family_id IS NOT NULL
-                AND p.family_id <> ''
             `);
             await tx.$executeRaw(Prisma.sql`
               SELECT
                 set_config('enable_nestloop', 'on', true),
                 set_config('enable_mergejoin', 'on', true)
+              `);
+            await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_pub_fam`);
+
+            // R1：与 Step 8b 严格同口径——不依赖跨局发明人姓名一致，按「每同族、每国家取单篇公开件里的最大人数」
+            // 统计同族去重人次与 OECD 同族分数权重（每个同族总权重 1.0）。
+            await tx.$executeRaw(Prisma.sql`
+              CREATE TEMP TABLE tmp_8d_shell_fam_cc ON COMMIT DROP AS
+              WITH per_pub_cc AS (
+                SELECT
+                  spf.shell_id,
+                  spf.family_key,
+                  spf.publication_number,
+                  CASE upper(btrim(elem->>'country_code'))
+                    WHEN 'UK' THEN 'GB'
+                    WHEN 'EL' THEN 'GR'
+                    ELSE upper(btrim(elem->>'country_code'))
+                  END AS country_code,
+                  SUM((elem->>'inventor_count')::int)::int AS pub_cnt
+                FROM tmp_8d_shell_pub_fam spf
+                CROSS JOIN LATERAL jsonb_array_elements(spf.pub_inv_countries) AS elem
+                WHERE upper(btrim(elem->>'country_code')) ~ '^[A-Z]{2}$'
+                  AND upper(btrim(elem->>'country_code')) NOT IN ('EP', 'WO')
+                  AND (elem->>'inventor_count')::int >= 1
+                GROUP BY
+                  spf.shell_id,
+                  spf.family_key,
+                  spf.publication_number,
+                  CASE upper(btrim(elem->>'country_code'))
+                    WHEN 'UK' THEN 'GB'
+                    WHEN 'EL' THEN 'GR'
+                    ELSE upper(btrim(elem->>'country_code'))
+                  END
+              )
+              SELECT
+                shell_id,
+                family_key,
+                country_code,
+                MAX(pub_cnt)::int AS max_cnt
+              FROM per_pub_cc
+              GROUP BY shell_id, family_key, country_code
             `);
+            await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_fam_cc`);
+
+            // 仅对存在多国分流（>= 2 个国家）或参与多行兄弟池化的壳扫描 publication_inventor，
+            // 专门用于「多国分流时至少 2 个去重自然人」守卫（绝不参与人次与分数权重放大）。
+            await tx.$executeRaw(Prisma.sql`
+              CREATE TEMP TABLE tmp_8d_shell_need_distinct ON COMMIT DROP AS
+              SELECT shell_id
+              FROM (
+                SELECT shell_id
+                FROM tmp_8d_shell_fam_cc
+                GROUP BY shell_id
+                HAVING COUNT(DISTINCT country_code) >= 2
+                UNION
+                SELECT UNNEST(${multiSiblingShellIds}::bigint[]) AS shell_id
+              ) t
+            `);
+            await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_need_distinct`);
+
+            await tx.$executeRaw(Prisma.sql`
+              CREATE TEMP TABLE tmp_8d_distinct_pubs ON COMMIT DROP AS
+              SELECT DISTINCT
+                spf.shell_id,
+                spf.family_key,
+                spf.publication_number
+              FROM tmp_8d_shell_pub_fam spf
+              JOIN tmp_8d_shell_need_distinct nd ON nd.shell_id = spf.shell_id
+            `);
+            await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_distinct_pubs`);
+
+            const distinctNeedPubCntRows = await tx.$queryRaw<Array<{ cnt: number }>>(Prisma.sql`
+              SELECT COUNT(DISTINCT publication_number)::int AS cnt FROM tmp_8d_distinct_pubs
+            `);
+            const distinctNeedPubs = distinctNeedPubCntRows[0]?.cnt ?? 0;
+
+            await tx.$executeRaw(Prisma.sql`
+              CREATE TEMP TABLE tmp_8d_shell_distinct_cnt (
+                shell_id BIGINT PRIMARY KEY,
+                distinct_inventors INT NOT NULL
+              ) ON COMMIT DROP
+            `);
+
+            let distinctKeyRows: Array<{ shell_id: bigint; inv_key: string }> = [];
+            let incompleteMultiSiblingRows: Array<{ shell_id: bigint }> = [];
+
+            if (distinctNeedPubs > 0) {
+              if (distinctNeedPubs > STEP7_NESTLOOP_MAX_OUTER_ROWS) {
+                await tx.$executeRaw(Prisma.sql`
+                  SELECT
+                    set_config('enable_nestloop', 'off', true),
+                    set_config('enable_mergejoin', 'off', true)
+                `);
+              }
+              await tx.$executeRaw(Prisma.sql`
+                CREATE TEMP TABLE tmp_8d_shell_inv_raw ON COMMIT DROP AS
+                SELECT DISTINCT
+                  dp.shell_id,
+                  dp.family_key,
+                  COALESCE(
+                    NULLIF(btrim(pi.name_harmonized), ''),
+                    NULLIF(btrim(pi.name_raw), ''),
+                    '__ord_' || pi.inventor_ordinal::text
+                  ) AS raw_inv_name
+                FROM tmp_8d_distinct_pubs dp
+                JOIN patent.publication_inventor pi
+                  ON pi.publication_number = dp.publication_number
+                WHERE upper(btrim(pi.country_code)) ~ '^[A-Z]{2}$'
+                  AND upper(btrim(pi.country_code)) NOT IN ('EP', 'WO')
+              `);
+              await tx.$executeRaw(Prisma.sql`
+                SELECT
+                  set_config('enable_nestloop', 'on', true),
+                  set_config('enable_mergejoin', 'on', true)
+              `);
+              await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_inv_raw`);
+
+              // 若某壳在 tmp_8d_shell_fam_cc 中有同族但在 publication_inventor 缺行，则不造伪姓名，直接将 distinct_inventors 视作未知（NULL）
+              await tx.$executeRaw(Prisma.sql`
+                CREATE TEMP TABLE tmp_8d_shell_inv_fams_present ON COMMIT DROP AS
+                SELECT DISTINCT shell_id, family_key
+                FROM tmp_8d_shell_inv_raw
+              `);
+              await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_inv_fams_present`);
+
+              await tx.$executeRaw(Prisma.sql`
+                CREATE TEMP TABLE tmp_8d_incomplete_shells ON COMMIT DROP AS
+                SELECT DISTINCT fc.shell_id
+                FROM tmp_8d_shell_fam_cc fc
+                JOIN tmp_8d_shell_need_distinct nd ON nd.shell_id = fc.shell_id
+                LEFT JOIN tmp_8d_shell_inv_fams_present fp
+                  ON fp.shell_id = fc.shell_id
+                 AND fp.family_key = fc.family_key
+                WHERE fp.shell_id IS NULL
+              `);
+              await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_inv_fams_present`);
+              await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_incomplete_shells`);
+
+              await tx.$executeRaw(Prisma.sql`
+                CREATE TEMP TABLE tmp_8d_inv_name_map ON COMMIT DROP AS
+                SELECT
+                  u.raw_inv_name,
+                  COALESCE(
+                    NULLIF(
+                      (
+                        SELECT string_agg(tok, ' ' ORDER BY tok)
+                        FROM (
+                          SELECT DISTINCT tok
+                          FROM regexp_split_to_table(
+                            btrim(
+                              regexp_replace(
+                                translate(
+                                  replace(replace(replace(replace(replace(replace(replace(
+                                    lower(u.raw_inv_name),
+                                    'ß', 'ss'), 'ä', 'ae'), 'ö', 'oe'), 'ü', 'ue'), 'æ', 'ae'), 'ø', 'oe'), 'å', 'aa'),
+                                  'áàâãéèêëíìîïóòôõúùûýÿñçłśźżćńđı',
+                                  'aaaaeeeeiiiioooouuuyynclszzcndi'
+                                ),
+                                '[[:punct:][:space:]]+', ' ', 'g'
+                              )
+                            ),
+                            '[[:space:]]+'
+                          ) AS tok
+                          WHERE tok <> ''
+                        ) t
+                      ),
+                      ''
+                    ),
+                    lower(u.raw_inv_name)
+                  ) AS inv_norm
+                FROM (SELECT DISTINCT raw_inv_name FROM tmp_8d_shell_inv_raw) u
+              `);
+              await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_inv_name_map`);
+
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO tmp_8d_shell_distinct_cnt (shell_id, distinct_inventors)
+                SELECT
+                  r.shell_id,
+                  COUNT(DISTINCT m.inv_norm)::int AS distinct_inventors
+                FROM tmp_8d_shell_inv_raw r
+                JOIN tmp_8d_inv_name_map m ON m.raw_inv_name = r.raw_inv_name
+                LEFT JOIN tmp_8d_incomplete_shells inc ON inc.shell_id = r.shell_id
+                WHERE inc.shell_id IS NULL
+                GROUP BY r.shell_id
+              `);
+
+              if (multiSiblingShellIds.length > 0) {
+                incompleteMultiSiblingRows = await tx.$queryRaw<Array<{ shell_id: bigint }>>(
+                  Prisma.sql`
+                    SELECT shell_id
+                    FROM tmp_8d_incomplete_shells
+                    WHERE shell_id = ANY(${multiSiblingShellIds}::bigint[])
+                  `,
+                );
+                distinctKeyRows = await tx.$queryRaw<
+                  Array<{ shell_id: bigint; inv_key: string }>
+                >(Prisma.sql`
+                  SELECT DISTINCT
+                    r.shell_id,
+                    left(md5(m.inv_norm), 16) AS inv_key
+                  FROM tmp_8d_shell_inv_raw r
+                  JOIN tmp_8d_inv_name_map m ON m.raw_inv_name = r.raw_inv_name
+                  LEFT JOIN tmp_8d_incomplete_shells inc ON inc.shell_id = r.shell_id
+                  WHERE inc.shell_id IS NULL
+                    AND r.shell_id = ANY(${multiSiblingShellIds}::bigint[])
+                  ORDER BY r.shell_id ASC, inv_key ASC
+                `);
+              }
+
+              await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_inv_raw`);
+              await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_inv_name_map`);
+              await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_incomplete_shells`);
+            }
+            await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_distinct_pubs`);
+            await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_need_distinct`);
+
+            const invSummaryRows = await tx.$queryRaw<
+              Array<{
+                shell_id: bigint;
+                country_code: string;
+                family_dedup_count: number;
+                fractional_family_weight: number;
+                distinct_inventors: number | null;
+                inventor_family_count: number;
+              }>
+            >(Prisma.sql`
+              WITH fam_sizes AS (
+                SELECT
+                  shell_id,
+                  family_key,
+                  SUM(max_cnt)::double precision AS fam_inv_cnt
+                FROM tmp_8d_shell_fam_cc
+                GROUP BY shell_id, family_key
+              ),
+              per_country AS (
+                SELECT
+                  fc.shell_id,
+                  fc.country_code,
+                  SUM(fc.max_cnt)::int AS family_dedup_count,
+                  SUM(fc.max_cnt::double precision / fs.fam_inv_cnt)::double precision AS fractional_family_weight
+                FROM tmp_8d_shell_fam_cc fc
+                JOIN fam_sizes fs
+                  ON fs.shell_id = fc.shell_id
+                 AND fs.family_key = fc.family_key
+                GROUP BY fc.shell_id, fc.country_code
+              ),
+              per_shell AS (
+                SELECT
+                  shell_id,
+                  COUNT(DISTINCT family_key)::int AS inventor_family_count
+                FROM tmp_8d_shell_fam_cc
+                GROUP BY shell_id
+              )
+              SELECT
+                pc.shell_id,
+                pc.country_code,
+                pc.family_dedup_count,
+                pc.fractional_family_weight,
+                dc.distinct_inventors,
+                ps.inventor_family_count
+              FROM per_country pc
+              JOIN per_shell ps ON ps.shell_id = pc.shell_id
+              LEFT JOIN tmp_8d_shell_distinct_cnt dc ON dc.shell_id = pc.shell_id
+              ORDER BY pc.shell_id ASC, pc.family_dedup_count DESC, pc.country_code ASC
+            `);
+
+            const famCcRows =
+              multiSiblingShellIds.length > 0
+                ? await tx.$queryRaw<
+                    Array<{
+                      shell_id: bigint;
+                      family_key: string;
+                      country_code: string;
+                      max_cnt: number;
+                    }>
+                  >(Prisma.sql`
+                    SELECT
+                      fc.shell_id,
+                      fc.family_key,
+                      fc.country_code,
+                      fc.max_cnt
+                    FROM tmp_8d_shell_fam_cc fc
+                    WHERE fc.shell_id = ANY(${multiSiblingShellIds}::bigint[])
+                    ORDER BY fc.shell_id ASC, fc.family_key ASC, fc.country_code ASC
+                  `)
+                : [];
+            await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_distinct_cnt`);
+            await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_fam_cc`);
+
+            await tx.$executeRaw(Prisma.sql`
+              CREATE TEMP TABLE tmp_8d_shell_fams ON COMMIT DROP AS
+              SELECT DISTINCT
+                spf.shell_id,
+                spf.stem,
+                spf.acronym,
+                spf.raw_family_id AS family_id
+              FROM tmp_8d_shell_pub_fam spf
+              WHERE spf.raw_family_id IS NOT NULL
+            `);
+            await tx.$executeRaw(Prisma.sql`DROP TABLE tmp_8d_shell_pub_fam`);
             await tx.$executeRaw(Prisma.sql`ANALYZE tmp_8d_shell_fams`);
 
             const shellFamCntRows = await tx.$queryRaw<Array<{ cnt: number }>>(Prisma.sql`
@@ -3672,10 +4038,73 @@ export async function runStep8AssigneeDictAggregation(
                 set_config('enable_mergejoin', 'on', true)
             `);
 
-            return { sharedFamilyRows: sharedFamRows, coAssigneeRows: coRows };
+            return {
+              sharedFamilyRows: sharedFamRows,
+              coAssigneeRows: coRows,
+              shellInvSummaryRows: invSummaryRows,
+              shellFamCcRows: famCcRows,
+              shellDistinctKeyRows: distinctKeyRows,
+              incompleteMultiSiblingIds: incompleteMultiSiblingRows.map((r) => Number(r.shell_id)),
+            };
           },
           txOpts,
         );
+
+        for (const row of shellInvSummaryRows) {
+          const sid = Number(row.shell_id);
+          let summary = shellInvSummaryById.get(sid);
+          if (!summary) {
+            summary = {
+              countries: [],
+              distinctInventors:
+                row.distinct_inventors === null || row.distinct_inventors === undefined
+                  ? null
+                  : Number(row.distinct_inventors),
+              inventorFamilyCount: Number(row.inventor_family_count ?? 0),
+            };
+            shellInvSummaryById.set(sid, summary);
+          }
+          (summary.countries as Array<{
+            country_code: string;
+            family_dedup_count: number;
+            fractional_family_weight: number;
+          }>).push({
+            country_code: row.country_code,
+            family_dedup_count: Number(row.family_dedup_count ?? 0),
+            fractional_family_weight: Number(row.fractional_family_weight ?? 0),
+          });
+        }
+
+        // 确保多行兄弟壳即便零发明人也显式拥有空数组，使 summarizePooledShellInventors 走非姓名同族最大值池化路径
+        const incompleteMultiSiblingSet = new Set<number>(incompleteMultiSiblingIds);
+        for (const bigId of multiSiblingShellIds) {
+          const sid = Number(bigId);
+          shellFamCcById.set(sid, []);
+          shellDistinctKeysById.set(sid, incompleteMultiSiblingSet.has(sid) ? null : []);
+        }
+        for (const row of shellFamCcRows) {
+          const sid = Number(row.shell_id);
+          let list = shellFamCcById.get(sid);
+          if (!list) {
+            list = [];
+            shellFamCcById.set(sid, list);
+          }
+          list.push({
+            familyKey: row.family_key,
+            countryCode: row.country_code,
+            maxCount: Number(row.max_cnt ?? 0),
+          });
+        }
+        for (const row of shellDistinctKeyRows) {
+          const sid = Number(row.shell_id);
+          if (incompleteMultiSiblingSet.has(sid)) continue;
+          let list = shellDistinctKeysById.get(sid);
+          if (!list) {
+            list = [];
+            shellDistinctKeysById.set(sid, list);
+          }
+          list.push(row.inv_key);
+        }
 
         for (const fr of sharedFamilyRows) {
           const sid = Number(fr.shell_id);
@@ -3761,21 +4190,36 @@ export async function runStep8AssigneeDictAggregation(
 
       const shellInputs: ShellPenetrationAssigneeInput[] = shellAndPeerRows.map((r) => {
         const id = Number(r.id);
+        const isShellRow = r.entity_kind === 'ip_holding_shell' || r.is_shell_candidate;
         const invArr = Array.isArray(r.inventor_countries)
           ? (r.inventor_countries as InventorCountryCount[])
           : [];
+        const invSummary = isShellRow
+          ? (shellInvSummaryById.get(id) ?? {
+              countries: [],
+              distinctInventors: null,
+              inventorFamilyCount: 0,
+            })
+          : undefined;
+        const famCcCounts = isShellRow ? shellFamCcById.get(id) : undefined;
+        const distinctKeys = isShellRow ? shellDistinctKeysById.get(id) : undefined;
         return {
           id,
           nameNorm: r.name_norm,
           groupBrandStem: r.group_brand_stem,
           resolvedCountry: r.resolved_country,
+          legalFormCode: r.legal_form_code,
           entityKind: r.entity_kind,
           isShellCandidate: r.is_shell_candidate,
           familyIds: familiesById.get(id) ?? new Set(),
           coAssigneeIds: coAssigneesById.get(id) ?? new Set(),
           inventorCountries: invArr,
+          ...(invSummary !== undefined ? { inventorFamilySummary: invSummary } : {}),
+          ...(famCcCounts !== undefined ? { familyCountryCounts: famCcCounts } : {}),
+          ...(distinctKeys !== undefined ? { distinctInventorKeys: distinctKeys } : {}),
           rawNameVariants: Array.isArray(r.raw_name_variants) ? r.raw_name_variants : [],
           totalPubCount: Number(r.total_pub_count ?? 0),
+          familyCount: Number(r.family_count ?? 0),
         };
       });
 
