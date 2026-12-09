@@ -130,7 +130,9 @@ export async function saveCompanyWebOriginsToDb(
     options?.scheduleBlockedRetry &&
     safeOrigins.primary.status === 'HTTP_BLOCKED' &&
     safeOrigins.primary.consecutiveFailures === 1 &&
-    safeOrigins.primary.statusDetail !== 'rate_limit_long_cooldown'
+    safeOrigins.primary.statusDetail !== 'rate_limit_long_cooldown' &&
+    safeOrigins.primary.statusDetail !== 'tier2_secondary_blocked' &&
+    safeOrigins.primary.statusDetail !== 'tier2_rescued_403'
   ) {
     await enqueueWebsiteBlockedRetryInTx(tx, {
       workspaceId,

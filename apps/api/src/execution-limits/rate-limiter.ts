@@ -3,6 +3,7 @@ import {
   InMemoryCrawlRateLimitFence,
   type CrawlRateLimitFence,
 } from './crawl-rate-limit-fence';
+import type { CrawlTier2Store } from './crawl-tier2-store';
 
 /**
  * 限流：全局令牌桶（每工具 rps/concurrency）+ 每域串行延迟（对齐 source_policy）。
@@ -38,6 +39,7 @@ export interface RateLimitStore {
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
   readonly directoryRobotsCooldown?: DirectoryRobotsCooldown;
   readonly crawlRateLimitFence?: CrawlRateLimitFence;
+  readonly crawlTier2Store?: CrawlTier2Store;
   acquireDirectoryDomain?(domain: string, signal?: AbortSignal): Promise<() => Promise<void>>;
   close?(): Promise<void> | void;
 }
@@ -50,7 +52,7 @@ export class RateLimiter implements RateLimitStore {
 
   configure(toolId: string, rps: number, concurrency: number): void {
     if (!this.buckets.has(toolId)) {
-      this.buckets.set(toolId, { tokens: rps, lastRefill: 0, rps, running: 0, concurrency });
+      this.buckets.set(toolId, { tokens: Math.max(1, rps), lastRefill: 0, rps, running: 0, concurrency });
     }
   }
 
@@ -89,7 +91,7 @@ export class RateLimiter implements RateLimitStore {
     }
     const elapsed = (nowMs - b.lastRefill) / 1000;
     if (elapsed > 0) {
-      b.tokens = Math.min(b.rps, b.tokens + elapsed * b.rps);
+      b.tokens = Math.min(Math.max(1, b.rps), b.tokens + elapsed * b.rps);
       b.lastRefill = nowMs;
     }
   }

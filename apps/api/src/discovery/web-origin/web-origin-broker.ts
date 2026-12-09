@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { Tier2CompanyContext } from '../../adapters/crawl-tier2-fallback';
 import { ExternalHttpActionDeniedError } from '../../adapters/guarded-http';
 import { registrableSiteDomain } from '../../adapters/same-site-redirect';
 import { isCommandUuid } from '../../temporal/customer-command';
@@ -24,6 +25,7 @@ import {
   type WebOriginSharedCache,
 } from './web-origin-cache';
 import {
+  isWebOriginDueForBlockedRetry,
   isWebOriginEntryFresh,
   isWebOriginEntryShareable,
   sanitizeWebOriginsNamespace,
@@ -52,6 +54,10 @@ export interface WebOriginResolveToolInput {
   readonly previousEntry?: WebOriginEntry;
   readonly timeoutMs?: number;
   readonly bypassRobotsCache?: boolean;
+  readonly enableTier2Fallback?: boolean;
+  readonly previouslyLive?: boolean;
+  readonly excludeFromTier2EgressHealth?: boolean;
+  readonly tier2Context?: Tier2CompanyContext;
   /** 仅在被动重解析（forceRefresh）时附加，避免被同 run 的幂等重放挡住。 */
   readonly refreshNonce?: string;
 }
@@ -84,6 +90,9 @@ export interface EnsureCompanyWebOriginViaBrokerInput {
   readonly scheduleBlockedRetry?: boolean;
   readonly icpId?: string;
   readonly bypassRobotsCache?: boolean;
+  readonly enableTier2Fallback?: boolean;
+  readonly excludeFromTier2EgressHealth?: boolean;
+  readonly tier2Context?: Tier2CompanyContext;
 }
 
 export interface ReResolveCompanyWebOriginViaBrokerInput
@@ -273,6 +282,12 @@ export async function ensureCompanyWebOriginViaBroker(
     input.bypassRobotsCache || input.forceRefresh || expiredBlockedRetry,
   );
 
+  const excludeFromTier2EgressHealth = Boolean(
+    input.excludeFromTier2EgressHealth ||
+      existingWebOrigins?.primary.status === 'HTTP_BLOCKED' ||
+      isWebOriginDueForBlockedRetry(existingWebOrigins?.primary, nowMs),
+  );
+
   const runProbe = async (): Promise<WebOriginResolveToolOutput> => {
     const res = await input.broker.invoke<WebOriginResolveToolInput, WebOriginResolveToolOutput>(
       WEB_ORIGIN_RESOLVE_TOOL_ID,
@@ -282,6 +297,10 @@ export async function ensureCompanyWebOriginViaBroker(
         ...(input.prefetchHomepageHtml ? { prefetchHomepageHtml: true } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(shouldBypassRobotsCache ? { bypassRobotsCache: true } : {}),
+        ...(input.enableTier2Fallback ? { enableTier2Fallback: true } : {}),
+        ...(existingWebOrigins?.primary.status === 'LIVE' ? { previouslyLive: true } : {}),
+        ...(excludeFromTier2EgressHealth ? { excludeFromTier2EgressHealth: true } : {}),
+        ...(input.tier2Context ? { tier2Context: input.tier2Context } : {}),
         ...(input.forceRefresh || expiredBlockedRetry ? { refreshNonce: randomUUID() } : {}),
       },
       ctx,
@@ -345,6 +364,9 @@ export async function ensureCompanyWebOriginViaBroker(
     source: coalesced ? 'shared_cache' : 'live_probe',
     ...(!coalesced && probeResult.prefetchedHomepage
       ? { prefetchedHomepage: probeResult.prefetchedHomepage }
+      : {}),
+    ...(!coalesced && probeResult.tier2RescuedPages
+      ? { tier2RescuedPages: probeResult.tier2RescuedPages }
       : {}),
   };
 }

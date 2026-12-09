@@ -1046,15 +1046,15 @@ function projectWebOriginEntry(raw: unknown): UnknownRecord {
   };
 }
 
-/** 仅投影零 PII 的 `WebOriginEntry`，剥离瞬时 `prefetchedHomepage` HTML 正文。 */
+/** 仅投影零 PII 的 `WebOriginEntry`，剥离瞬时 `prefetchedHomepage` 与 `tier2RescuedPages` HTML 正文。 */
 const webOriginResolveDefinition: TypedProjectionDefinition<unknown, unknown> = freezeDefinition({
   schema: 'web-origin-resolve/v1',
   jsonSchema: toolResultSchema(objectSchema({
     entry: webOriginEntrySchema,
   }, ['entry'])),
   project(raw) {
-    const { result, data } = projectToolResult(raw, ['entry', 'prefetchedHomepage']);
-    ownDataRecord(data, ['entry', 'prefetchedHomepage'], ['entry']);
+    const { result, data } = projectToolResult(raw, ['entry', 'prefetchedHomepage', 'tier2RescuedPages']);
+    ownDataRecord(data, ['entry', 'prefetchedHomepage', 'tier2RescuedPages'], ['entry']);
     return {
       data: {
         entry: projectWebOriginEntry(field(data, 'entry')),

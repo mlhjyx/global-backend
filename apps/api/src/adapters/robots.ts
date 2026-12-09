@@ -86,11 +86,14 @@ export interface RobotsAccessDecision {
   readonly httpStatus?: number;
   readonly antiBotKind?: AntiBotKind;
   readonly antiBotReason?: string;
+  readonly wafVendorHint?: string;
   readonly retryAfterMs?: number;
   /** 若 robots 阶段触发真限流且已接入退避栅栏，透出单次写入结果供调用方复用，避免重复记次。 */
   readonly rateLimitDecision?: CrawlRateLimitDecision;
   /** True only when robots.txt returned explicit 200 (non-challenge) or 404/410 and allowed the path for both `*` and `GlobalBot`. */
   readonly robotsExplicitlyAllowed?: boolean;
+  /** Explicit robots basis for Tier-2 admission & audit (`200_allowed` non-HTML 200 OK, or `404_absent` explicit 404/410). */
+  readonly robotsBasis?: '200_allowed' | '404_absent';
   readonly egressCode?: string;
   readonly dnsErrorKind?: DnsErrorKind;
   /** True when robots.txt fetch failed with connection/TLS/timeout error (homepageOnly degraded state). */
@@ -130,6 +133,7 @@ interface RobotsRule {
   globalBotDisallow?: string[];
   globalBotAllow?: string[];
   known?: boolean;
+  robotsBasis?: '200_allowed' | '404_absent';
   homepageOnly: boolean;
   fetchedAt: number;
   /** 单条缓存有效期（毫秒）；缺省为 `TTL_MS`（1 小时），真限流按退避窗口短 TTL 缓存（≥60s）。 */
@@ -138,6 +142,7 @@ interface RobotsRule {
   httpStatus?: number;
   antiBotKind?: AntiBotKind;
   antiBotReason?: string;
+  wafVendorHint?: string;
   retryAfterMs?: number;
   egressCode?: string;
   dnsErrorKind?: DnsErrorKind;
@@ -211,6 +216,14 @@ function extractTransportErrorCode(error: unknown): string | undefined {
 
 const RATE_LIMIT_ROBOTS_MIN_CACHE_TTL_MS = 60_000;
 
+function isLikelyHtmlRobotsResponse(contentType: string | undefined, body: string): boolean {
+  if (contentType && /\b(?:text\/html|application\/xhtml\+xml)\b/iu.test(contentType)) {
+    return true;
+  }
+  const head = body.slice(0, 512).trimStart();
+  return /^<(?:!doctype\s+html|html\b|head\b|body\b)/iu.test(head);
+}
+
 async function loadRobots(
   origin: string,
   request: typeof requestPublicHttp,
@@ -229,6 +242,7 @@ async function loadRobots(
     }
   }
   let known = false;
+  let robotsBasis: '200_allowed' | '404_absent' | undefined;
   let disallow: string[] = [];
   let allow: string[] = [];
   let globalBotDisallow: string[] = [];
@@ -240,6 +254,7 @@ async function loadRobots(
   let httpStatus: number | undefined;
   let antiBotKind: AntiBotKind | undefined;
   let antiBotReason: string | undefined;
+  let wafVendorHint: string | undefined;
   let retryAfterMs: number | undefined;
   let egressCode: string | undefined;
   let dnsErrorKind: DnsErrorKind | undefined;
@@ -277,6 +292,7 @@ async function loadRobots(
       httpStatus = res.status;
       antiBotKind = antiBot.kind;
       antiBotReason = antiBot.reason;
+      wafVendorHint = antiBot.wafVendorHint;
       retryAfterMs = antiBot.retryAfterMs;
     } else if (antiBot.kind === 'TRUE_RATE_LIMIT') {
       // M2：真限流（429 或瞬时过载 503）当场停手不越过 robots 抓首页，
@@ -288,13 +304,18 @@ async function loadRobots(
       httpStatus = res.status;
       antiBotKind = antiBot.kind;
       antiBotReason = antiBot.reason;
+      wafVendorHint = antiBot.wafVendorHint;
       retryAfterMs = antiBot.retryAfterMs;
     } else if (res.ok) {
       known = true;
+      if (res.status === 200 && !isLikelyHtmlRobotsResponse(res.headers['content-type'], res.text)) {
+        robotsBasis = '200_allowed';
+      }
       ({ disallow, allow, globalBotDisallow, globalBotAllow, crawlDelayMs } = parseBotRules(res.text));
       sitemaps = advertisedSitemaps(finalOrigin ?? origin, res.text);
     } else if (res.status === 404 || res.status === 410) {
       known = true;
+      robotsBasis = '404_absent';
     } else if (res.status >= 500) {
       homepageOnly = true;
       blockReason = 'upstream_5xx';
@@ -343,6 +364,7 @@ async function loadRobots(
       : undefined;
   const rule: RobotsRule = {
     known,
+    ...(robotsBasis ? { robotsBasis } : {}),
     disallow,
     ...(allow.length > 0 ? { allow } : {}),
     ...(globalBotDisallow.length > 0 ? { globalBotDisallow } : {}),
@@ -356,6 +378,7 @@ async function loadRobots(
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(antiBotKind ? { antiBotKind } : {}),
     ...(antiBotReason ? { antiBotReason } : {}),
+    ...(wafVendorHint ? { wafVendorHint } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(egressCode ? { egressCode } : {}),
     ...(dnsErrorKind ? { dnsErrorKind } : {}),
@@ -408,7 +431,8 @@ function parseBotRules(robotsText: string) {
         seenRuleInGroup = false;
       }
       if (value === '*') inStar = true;
-      if (value.toLowerCase() === 'globalbot') inGlobalBot = true;
+      const lowerUa = value.toLowerCase();
+      if (lowerUa === 'globalbot' || lowerUa.startsWith('globalbot/')) inGlobalBot = true;
     } else {
       seenRuleInGroup = true;
       if (field === 'crawl-delay' && (inStar || inGlobalBot) && value) {
@@ -633,6 +657,7 @@ export async function evaluateRobotsAccess(
   let finalOrigin: string | undefined;
   let homepageOnly = false;
   let robotsExplicitlyAllowed = false;
+  let robotsBasis: '200_allowed' | '404_absent' | undefined;
   let sitemaps: readonly string[] | undefined;
   const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
   if (exceptionDomain) {
@@ -769,6 +794,7 @@ export async function evaluateRobotsAccess(
         ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
         ...(rule.antiBotKind ? { antiBotKind: rule.antiBotKind } : {}),
         ...(rule.antiBotReason ? { antiBotReason: rule.antiBotReason } : {}),
+        ...(rule.wafVendorHint ? { wafVendorHint: rule.wafVendorHint } : {}),
         ...(rule.retryAfterMs !== undefined ? { retryAfterMs: rule.retryAfterMs } : {}),
         ...(rateLimitDecision ? { rateLimitDecision } : {}),
         ...(rule.egressCode ? { egressCode: rule.egressCode } : {}),
@@ -781,6 +807,7 @@ export async function evaluateRobotsAccess(
       };
     }
     robotsExplicitlyAllowed = Boolean(rule.known && !rule.homepageOnly && !rule.blockReason);
+    robotsBasis = robotsExplicitlyAllowed ? rule.robotsBasis : undefined;
     delay = rule.crawlDelayMs ?? 0;
     fetchedAt = rule.fetchedAt;
   }
@@ -802,6 +829,7 @@ export async function evaluateRobotsAccess(
     allowed: true,
     reason: 'allowed',
     ...(robotsExplicitlyAllowed ? { robotsExplicitlyAllowed: true } : {}),
+    ...(robotsBasis ? { robotsBasis } : {}),
     ...(transportError ? { transportError: true } : {}),
     ...(transportErrorCode ? { transportErrorCode } : {}),
     ...(finalOrigin ? { finalOrigin } : {}),

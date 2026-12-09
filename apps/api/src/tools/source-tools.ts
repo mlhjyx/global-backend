@@ -1567,6 +1567,10 @@ export const webOriginResolveTool: Tool<
       prefetchHomepageHtml: input.prefetchHomepageHtml,
       previousEntry: input.previousEntry,
       bypassRobotsCache: input.bypassRobotsCache,
+      ...(input.enableTier2Fallback ? { enableTier2Fallback: true } : {}),
+      ...(input.previouslyLive ? { previouslyLive: true } : {}),
+      ...(input.excludeFromTier2EgressHealth ? { excludeFromTier2EgressHealth: true } : {}),
+      ...(input.tier2Context ? { tier2Context: input.tier2Context } : {}),
       dependencies,
     });
     return {

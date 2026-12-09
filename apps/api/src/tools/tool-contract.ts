@@ -85,6 +85,7 @@ export interface ToolContext {
   beforeDirectoryRobotsWire?: () => Promise<void>;
   directoryRobotsCooldown?: import('../adapters/directory-robots-policy').DirectoryRobotsCooldown;
   crawlRateLimitFence?: import('../execution-limits/crawl-rate-limit-fence').CrawlRateLimitFence;
+  crawlTier2Store?: import('../execution-limits/crawl-tier2-store').CrawlTier2Store;
   reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
   publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;

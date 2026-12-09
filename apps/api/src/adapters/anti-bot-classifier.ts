@@ -52,10 +52,18 @@ const CAPTCHA_EXPLICIT_RE =
   /\b(?:captcha\s+required|(?:complete|solve)\s+(?:the\s+)?captcha|bot\s+verification|verif(?:y|ying)\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human|confirm(?:ing)?\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human|are\s+you\s+a\s+robot|complete\s+the\s+security\s+check|shieldsquare\s+captcha|radware\s+captcha|datadome\s+captcha)\b/iu;
 
 const CAPTCHA_INTERSTITIAL_WIDGET_RE =
-  /(?:waf-nc-h5-mask|arkoselabs|geetest_captcha|captcha-delivery\.com|validate\.perfdrive\.com|_pxcaptcha|\bpx-captcha\b|press\s*(?:&amp;|&|and)\s*hold\b[^<]{0,60}(?:human|robot|confirm))/iu;
+  /(?:waf-nc-h5-mask|(?:client-api|cdn)\.arkoselabs\.com|\barkoselabs\b|funcaptcha\.com|\bFunCaptcha\b|(?:static|api|gcaptcha4?)\.geetest\.com|\binitGeetest4?\b|\bgeetest_(?:captcha|challenge)\b|captcha-delivery\.com|validate\.perfdrive\.com|_pxcaptcha|\bpx-captcha\b|captcha\.px-(?:cdn|cloud)\.net|client\.px-cloud\.net|turing\.captcha\.qcloud\.com|captcha\.gtimg\.com|o\.alicdn\.com\/captcha-frontend\/|g\.alicdn\.com\/AWSC\/AWSC\/awsc\.js|\bAliyunCaptcha\b|\bTencentCaptcha\b|\.awswaf\.com\/[^"'\s>]{1,120}\/captcha\.js|\bAwsWafCaptcha\b|\baws-waf-captcha\b|press\s*(?:&amp;|&|and)\s*hold\b[^<]{0,60}(?:human|robot|confirm))/iu;
 
+/**
+ * 第三方嵌入式验证码脚本域、调用 API 与控件（全类别覆盖）：
+ * - reCAPTCHA v2/v3/Enterprise（google.com / gstatic.com / recaptcha.net + grecaptcha.*）
+ * - hCaptcha（hcaptcha.com + hcaptcha.*）
+ * - Cloudflare Turnstile（challenges.cloudflare.com/turnstile + turnstile.*）
+ * - Friendly Captcha / MTCaptcha / Lemin / CaptchaFox / Altcha / Prosopo
+ * 注：在 2xx 正常业务页上保持 M1 保护不误杀联系表单页；在 401/403/407/429/451/503 上一律判为 CAPTCHA_OR_LOGIN_WALL。
+ */
 const CAPTCHA_EMBED_WIDGET_RE =
-  /(?:\b(?:cf-turnstile|h-captcha|g-recaptcha)\b|challenges\.cloudflare\.com\/turnstile)/iu;
+  /(?:\b(?:cf-turnstile|h-captcha|g-recaptcha|frc-captcha|mtcaptcha|lemin-cropped-captcha|altcha-widget)\b|challenges\.cloudflare\.com\/turnstile|\bturnstile\.(?:render|execute)\b|(?:google\.com|gstatic\.com|recaptcha\.net)\/recaptcha\/(?:api|enterprise)\.js|\/recaptcha\/(?:api|enterprise)\.js|\bgrecaptcha(?:\.enterprise)?\.(?:ready|execute|render|getResponse)\b|(?:js\.|newassets\.|assets\.)?hcaptcha\.com\/|\bhcaptcha\.(?:render|execute|getResponse)\b|friendlycaptcha\.(?:com|eu)\/|service\.mtcaptcha\.com\/|api\.leminnow\.com\/|captchafox\.com\/|prosopo\.io\/)/iu;
 
 const LOGIN_WALL_HEAD_RE =
   /\b(?:login\s+required|sign\s+in\s+to\s+continue|please\s+(?:log|sign)\s+in\s+to\s+(?:view|access|continue)|members[- ]only\s+login|member\s+login\s+required)\b/iu;
@@ -85,7 +93,50 @@ const KASADA_CHALLENGE_HTML_RE =
   /(?:\bKPSDK\b|\/ips\.js(?:[?"'\s>]|$))/iu;
 
 const AKAMAI_CHALLENGE_HTML_RE =
-  /(?:sec-if-cpt-container|\/_sec\/cp_challenge\/|\bsec-cpt\b)/iu;
+  /(?:sec-if-cpt-container|\/_sec\/cp_challenge\/|\bsec-cpt\b|\/_sec\/verify|\bbm-verify\b)/iu;
+
+const AWS_WAF_CHALLENGE_HTML_RE =
+  /(?:\.awswaf\.com\/[^"'\s>]{1,120}\/challenge\.js|token\.awswaf\.com|\bAwsWafIntegration\b)/iu;
+
+const DDOS_GUARD_CHALLENGE_HTML_RE =
+  /(?:\/\.well-known\/ddos-guard\/|check\.ddos-guard\.net|ddos-guard\.net\/js-sdk|\bddg_l1_)/iu;
+
+const OTHER_ANTI_BOT_VENDOR_CHALLENGE_HTML_RE =
+  /(?:\/_px[a-z0-9_-]{1,32}\/init\.js|\bwindow\._pxAppId\b|\bTSPD\/101\b|\/TSPD\/|\b_imp_apg_r_\b|\bf5_cspm\b|\b__uzma\b|\/uzm\.js|queue-it\.net\/|queueclient\.min\.js|\bqrator_jsr\b|\bqrator_jsid\b|stormwall\.pro|\bswp_cookie\b|bunny\.net\/shield|\bbunny[-_]shield\b|\banubis_challenge\b|\bgoaway-challenge\b|\bsitelock_challenge\b|\bsp-challenge\b|blazingfast\.io|\bbitmitigate\b|\bacw_sc__v2\b|\beo_challenge\b|\byjs_js_challenge\b)/iu;
+
+const GENERIC_JS_COOKIE_PROMPT_RE =
+  /(?:enable\s+javascript\s+and\s+cookies(?:\s+to\s+continue)?|javascript\s+and\s+cookies\s+must\s+be\s+enabled|please\s+enable\s+cookies\s+and\s+javascript|please\s+wait\s+while\s+we\s+verify\s+your\s+request|checking\s+your\s+request)/iu;
+
+const COOKIE_WRITE_RE = /\bdocument\.cookie\s*(?:\+=|=)/giu;
+const REFRESH_OR_NAV_RE =
+  /\b(?:(?:window\.|self\.|top\.)?location(?:\.(?:reload|replace|assign)\s*\(|\s*\.href\s*=|\s*=)|history\.go\s*\(\s*0\s*\)|document\.forms\[[^\]]{1,32}\]\.submit\s*\()/iu;
+const META_REFRESH_RE = /<meta\b[^>]{0,200}http-equiv\s*=\s*["']?refresh["']?/iu;
+const OBFUSCATED_COOKIE_EVAL_RE = /\b(?:eval\s*\(\s*atob\s*\(|String\.fromCharCode\s*\()/iu;
+
+/**
+ * 线性时间 O(N) 检测「脚本写 Cookie 后刷新/自跳」类动态 JS 挑战（无多项式回溯风险）：
+ * 仅用于 401/403/407/429/451/503 或薄 2xx 插页，不用于正常 2xx 业务页。
+ */
+export function hasJsCookieRefreshChallenge(html: string): boolean {
+  if (!html) return false;
+  const slice = html.slice(0, 64_000);
+  if (!/<script\b/iu.test(slice)) return false;
+  const hasMetaRefresh = META_REFRESH_RE.test(slice);
+  COOKIE_WRITE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let inspected = 0;
+  while ((match = COOKIE_WRITE_RE.exec(slice)) !== null && inspected < 12) {
+    inspected += 1;
+    if (hasMetaRefresh) return true;
+    const start = Math.max(0, match.index - 200);
+    const end = Math.min(slice.length, match.index + 600);
+    const around = slice.slice(start, end);
+    if (REFRESH_OR_NAV_RE.test(around) || OBFUSCATED_COOKIE_EVAL_RE.test(around)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const SUCURI_CHALLENGE_HTML_RE =
   /(?:\bsucuri_cloudproxy_js\b|\bsucuri_cloudproxy_uuid)/iu;
@@ -460,6 +511,30 @@ export function classifyAntiBotResponse(
     };
   }
 
+  const rawServerHeader = readHeader(headers, 'server')?.toLowerCase() ?? '';
+  if (isChallengeCapableError && rawServerHeader.includes('ddos-guard')) {
+    return {
+      kind: 'JS_CHALLENGE',
+      reason: 'header_ddos_guard_challenge',
+      blockSignal: 'waf',
+      wafVendorHint: 'ddos_guard',
+      challengeHeaderDetected: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
+  const hasPerimeterXHeaderEarly = hasHeaderPrefix(headers, 'x-px-');
+  if (isChallengeCapableError && hasPerimeterXHeaderEarly) {
+    return {
+      kind: 'JS_CHALLENGE',
+      reason: 'header_perimeterx_challenge',
+      blockSignal: 'waf',
+      wafVendorHint: 'perimeterx',
+      challengeHeaderDetected: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
   const isThin2xxInterstitial =
     is2xx && fullBody.length < 40_000 && visible.length < 500 && !substantive;
 
@@ -544,6 +619,49 @@ export function classifyAntiBotResponse(
 
     const serverHeader = readHeader(headers, 'server')?.toLowerCase() ?? '';
     if (
+      (isChallengeCapableError && serverHeader.includes('ddos-guard')) ||
+      ((isChallengeCapableError || isThin2xxInterstitial) && DDOS_GUARD_CHALLENGE_HTML_RE.test(bodySlice))
+    ) {
+      return {
+        kind: 'JS_CHALLENGE',
+        reason: 'html_ddos_guard_challenge',
+        blockSignal: 'waf',
+        wafVendorHint: 'ddos_guard',
+        ...(serverHeader.includes('ddos-guard') ? { challengeHeaderDetected: true } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+
+    if (
+      (isChallengeCapableError || isThin2xxInterstitial) &&
+      AWS_WAF_CHALLENGE_HTML_RE.test(bodySlice)
+    ) {
+      return {
+        kind: 'JS_CHALLENGE',
+        reason: 'html_aws_waf_js_challenge',
+        blockSignal: 'waf',
+        wafVendorHint: 'aws_waf',
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+
+    const hasPerimeterXHeader = hasHeaderPrefix(headers, 'x-px-');
+    if (
+      (isChallengeCapableError && hasPerimeterXHeader) ||
+      ((isChallengeCapableError || isThin2xxInterstitial) &&
+        OTHER_ANTI_BOT_VENDOR_CHALLENGE_HTML_RE.test(bodySlice))
+    ) {
+      return {
+        kind: 'JS_CHALLENGE',
+        reason: 'html_vendor_js_challenge',
+        blockSignal: 'waf',
+        wafVendorHint: hasPerimeterXHeader ? 'perimeterx' : 'anti_bot_vendor',
+        ...(hasPerimeterXHeader ? { challengeHeaderDetected: true } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+
+    if (
       (isChallengeCapableError || isThin2xxInterstitial) &&
       hasScript &&
       (SUCURI_CHALLENGE_HTML_RE.test(bodySlice) ||
@@ -555,6 +673,20 @@ export function classifyAntiBotResponse(
         reason: 'html_sucuri_js_challenge',
         blockSignal: 'waf',
         wafVendorHint: 'sucuri',
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+
+    if (
+      (isChallengeCapableError || isThin2xxInterstitial) &&
+      !hasNormalForm &&
+      (hasJsCookieRefreshChallenge(bodySlice) ||
+        (visible.length < 1500 && GENERIC_JS_COOKIE_PROMPT_RE.test(`${cleanTitle} ${head}`)))
+    ) {
+      return {
+        kind: 'JS_CHALLENGE',
+        reason: 'html_js_cookie_refresh_challenge',
+        blockSignal: 'waf',
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       };
     }
