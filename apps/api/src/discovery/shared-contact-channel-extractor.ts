@@ -163,6 +163,10 @@ export interface StructuredHtmlContactExtractionInput {
   readonly countryHint?: string | null;
   readonly sourceOrigin: ExtractorSourceOrigin;
   readonly pageKind?: 'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'directory' | 'other';
+  /** 可选单页抽取耗时预算上限（毫秒，默认 3_000 ms）；超出即安全中止并返回空结果。 */
+  readonly maxElapsedMs?: number;
+  /** 可选单页抽取工作量预算上限（步数，默认 600_000）；超出即安全中止并返回空结果。 */
+  readonly maxWorkUnits?: number;
 }
 
 export interface StructuredHtmlExtractionResult {
@@ -188,6 +192,11 @@ const MAX_DOM_ELEMENTS = 12_000;
 const MAX_PERSON_CARD_TEXT_LEN = 650;
 const MAX_PERSON_CARDS_PER_PAGE = 80;
 const MAX_COMPANY_CHANNELS_PER_PAGE = 128;
+const DEFAULT_MAX_EXTRACT_ELAPSED_MS = 3_000;
+const DEFAULT_MAX_EXTRACT_WORK_UNITS = 600_000;
+const DEFAULT_DOM_TEXT_CACHE_CAP = 1_600;
+const DIRECTORY_DOM_TEXT_CACHE_CAP = 4_600;
+const MAX_LINE_PERSON_CONTEXT_CACHE_SIZE = 8_192;
 
 const SKIP_DOM_TAGS = new Set([
   'script',
@@ -2192,6 +2201,19 @@ const STATUTORY_LEGAL_REP_PREFIX_RE =
  * 2) 或当前节点是紧凑自包含子块（`p`/`li`/`tr`/`dd`/叶 `div`，长度 <= 280，不含法务/Impressum/公司法定后缀/公司总机标签），
  *    且同块 ±2 行内存在非「法定代表人披露」的自然人名行（如页脚员工卡 `<p>泰文名 (คุณส้ม)<br>โทรศัพท์ +66 ...<br>อีเมล ...</p>`）。
  */
+const FOOTER_COMPACT_NON_LEAF_TAGS = new Set(['div', 'section', 'article', 'table', 'ul', 'ol']);
+
+function hasDescendantWithTags(el: Element, tags: ReadonlySet<string>): boolean {
+  const stack: Element[] = [];
+  for (let c = el.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (tags.has(cur.localName)) return true;
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  }
+  return false;
+}
+
 export function isFooterLineOrBlockInPersonContext(
   el: Element,
   lines: readonly string[],
@@ -2215,7 +2237,7 @@ export function isFooterLineOrBlockInPersonContext(
     tag === 'tr' ||
     tag === 'dd' ||
     ((tag === 'div' || tag === 'section') &&
-      el.querySelectorAll('div, section, article, table, ul, ol').length === 0);
+      !hasDescendantWithTags(el, FOOTER_COMPACT_NON_LEAF_TAGS));
   if (!isCompactUnit || blockText.length > 280) return false;
   if (LEGAL_IMPRESSUM_BLOCK_RE.test(blockText) || CORPORATE_LEGAL_SUFFIX_RE.test(blockText)) {
     return false;
@@ -2279,115 +2301,697 @@ export function hasPersonContextAroundTokenInText(text: string, token: string): 
   return false;
 }
 
-/**
- * B5 共享文档级页脚判定（抽取器阶段 0、`footer-contact-capture` 与流式解析器共用同一口径）：
- * 只认文档级页脚（`body > footer`、`[role="contentinfo"]`、`.site-footer`、`#footer` 等），
- * 严格排除位于 `<article>` / 人员卡 / `.team*` / `.staff*` / `<li>` / `<tr>` 内部的卡片级 `<footer>`。
- */
-export function isDocumentLevelFooterElement(el: Element): boolean {
-  const tag = el.localName;
-  const role = (el.getAttribute('role') ?? '').toLowerCase();
-  const cls = el.getAttribute('class') ?? '';
-  const id = el.getAttribute('id') ?? '';
-  const isFooterLike =
-    tag === 'footer' ||
-    role === 'contentinfo' ||
-    /(?:^|[\s_-])(?:site|page|main|global)[-_]?footer(?:$|[\s_-])/iu.test(cls) ||
-    /^footer$/iu.test(id);
-  if (!isFooterLike) return false;
-  if (CARD_INTERNAL_FOOTER_CLASS_RE.test(cls)) return false;
+// ---------------------------------------------------------------------------
+// 4B. 单页预算护栏、安全 DOM 解析与单趟 O(N) DOM 性能索引
+// ---------------------------------------------------------------------------
 
-  for (let anc = el.parentElement; anc; anc = anc.parentElement) {
-    const aTag = anc.localName;
-    if (aTag === 'body' || aTag === 'html') break;
-    if (
-      aTag === 'article' ||
-      aTag === 'blockquote' ||
-      aTag === 'figure' ||
-      aTag === 'li' ||
-      aTag === 'tr' ||
-      aTag === 'td' ||
-      aTag === 'dd' ||
-      aTag === 'dl'
-    ) {
-      return false;
-    }
-    const aCls = anc.getAttribute('class') ?? '';
-    const aId = anc.getAttribute('id') ?? '';
-    const aItemType = (anc.getAttribute('itemtype') ?? '').toLowerCase();
-    if (
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aCls) ||
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aId) ||
-      aItemType.endsWith('/person')
-    ) {
-      return false;
-    }
-  }
-  return true;
+function emptyStructuredExtractionResult(): StructuredHtmlExtractionResult {
+  return {
+    people: [],
+    companyChannels: [],
+    companySocialLinks: [],
+    unverifiedCompanySocialLinks: [],
+    supplierPortalUrls: [],
+    formUrls: [],
+  };
 }
 
-/**
- * B5 共享公司级 `<address>` 判定：
- * 排除 hCard / vcard 个人名片、位于人员/团队容器内的 `<address>`，以及内容含自然人名或个人职位词的 `<address>`。
- */
-export function isCompanyAddressElement(el: Element): boolean {
-  if (el.localName !== 'address') return false;
-  const cls = el.getAttribute('class') ?? '';
-  const id = el.getAttribute('id') ?? '';
-  const itemType = (el.getAttribute('itemtype') ?? '').toLowerCase();
-  if (
-    PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(cls) ||
-    PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(id) ||
-    itemType.endsWith('/person')
+function sanitizeHostForLog(pageUrl: string): string {
+  try {
+    return new URL(pageUrl).hostname.toLowerCase() || 'unknown_host';
+  } catch {
+    return 'invalid_url';
+  }
+}
+
+function logExtractorSafetyAbort(
+  kind: 'budget_exceeded' | 'parse_empty_root' | 'parse_error' | 'runtime_error',
+  details: Record<string, string | number>,
+): void {
+  console.warn(
+    `[shared-contact-extractor] ${kind} (empty result returned): ${JSON.stringify(details)}`,
+  );
+}
+
+class ExtractionBudgetExceededError extends Error {
+  readonly reason: 'time_budget' | 'work_budget';
+  readonly phase: string;
+  readonly elapsedMs: number;
+  readonly workUnits: number;
+
+  constructor(
+    reason: 'time_budget' | 'work_budget',
+    phase: string,
+    elapsedMs: number,
+    workUnits: number,
   ) {
-    return false;
+    super(`Extraction ${reason} exceeded at ${phase}`);
+    this.name = 'ExtractionBudgetExceededError';
+    this.reason = reason;
+    this.phase = phase;
+    this.elapsedMs = elapsedMs;
+    this.workUnits = workUnits;
   }
-  for (let anc = el.parentElement; anc; anc = anc.parentElement) {
-    const aTag = anc.localName;
-    if (aTag === 'body' || aTag === 'html') break;
-    if (aTag === 'footer' && isDocumentLevelFooterElement(anc)) break;
-    const aCls = anc.getAttribute('class') ?? '';
-    const aId = anc.getAttribute('id') ?? '';
-    const aItemType = (anc.getAttribute('itemtype') ?? '').toLowerCase();
-    if (
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aCls) ||
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aId) ||
-      aItemType.endsWith('/person')
-    ) {
-      return false;
+}
+
+class ExtractionBudgetGuard {
+  readonly startMs = performance.now();
+  readonly maxElapsedMs: number;
+  readonly maxWorkUnits: number;
+  workUnits = 0;
+
+  constructor(maxElapsedMs: number, maxWorkUnits: number) {
+    this.maxElapsedMs = maxElapsedMs;
+    this.maxWorkUnits = maxWorkUnits;
+  }
+
+  tick(phase: string, units = 1): void {
+    this.workUnits += units;
+    if (this.workUnits > this.maxWorkUnits) {
+      throw new ExtractionBudgetExceededError(
+        'work_budget',
+        phase,
+        performance.now() - this.startMs,
+        this.workUnits,
+      );
+    }
+    if ((this.workUnits & 0x7f) === 0 || units >= 128) {
+      this.checkTime(phase);
     }
   }
-  // 检查内部是否出现个人名片语义节点（.fn / [itemprop="name"]）或人名/职位行
-  for (const nameNode of el.querySelectorAll('.fn, [itemprop="name"], .title, [itemprop="jobTitle"]')) {
-    const txt = (nameNode.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (txt && lineHasPersonContext(txt)) return false;
+
+  checkTime(phase: string): void {
+    const elapsed = performance.now() - this.startMs;
+    if (elapsed > this.maxElapsedMs) {
+      throw new ExtractionBudgetExceededError('time_budget', phase, elapsed, this.workUnits);
+    }
   }
-  const lines = readElementLines(el);
-  if (lines.some((line) => lineHasPersonContext(line))) {
-    return false;
-  }
-  return true;
 }
 
-function isInsideDocumentFooter(el: Element): boolean {
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-    if (isDocumentLevelFooterElement(cur)) return true;
+function parseHtmlDocumentSafe(
+  html: string,
+  pageUrl: string,
+  htmlChars: number,
+): Document | null {
+  try {
+    const parsed = parseHTML(html);
+    const doc = parsed?.document as unknown as Document | undefined;
+    if (!doc || !doc.documentElement) {
+      logExtractorSafetyAbort('parse_empty_root', {
+        host: sanitizeHostForLog(pageUrl),
+        htmlChars,
+      });
+      return null;
+    }
+    return doc;
+  } catch (err) {
+    logExtractorSafetyAbort('parse_error', {
+      host: sanitizeHostForLog(pageUrl),
+      htmlChars,
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
+    return null;
+  }
+}
+
+function isJsRegexWhitespace(code: number): boolean {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0xa0) return false;
+  return (
+    code === 0xa0 ||
+    code === 0xfeff ||
+    code === 0x3000 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x1680
+  );
+}
+
+interface TextSummary {
+  readonly text: string;
+  readonly leadWs: boolean;
+  readonly trailWs: boolean;
+  readonly overflow: boolean;
+  readonly rawLen: number;
+}
+
+const EMPTY_TEXT_SUMMARY: TextSummary = Object.freeze({
+  text: '',
+  leadWs: false,
+  trailWs: false,
+  overflow: false,
+  rawLen: 0,
+});
+
+function summarizeRawTextBounded(raw: string, cap: number): TextSummary {
+  const len = raw.length;
+  if (len === 0) return EMPTY_TEXT_SUMMARY;
+  const rawLen = len > cap ? cap + 1 : len;
+  const leadWs = isJsRegexWhitespace(raw.charCodeAt(0));
+  let i = 0;
+  while (i < len && isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+  if (i === len) {
+    return { text: '', leadWs: true, trailWs: true, overflow: false, rawLen };
+  }
+  const parts: string[] = [];
+  let outLen = 0;
+  let needSpace = false;
+  while (i < len) {
+    const segStart = i;
+    while (i < len && !isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+    const segLen = i - segStart;
+    if (segLen > 0) {
+      if (needSpace) {
+        outLen += 1;
+        if (outLen > cap) {
+          return { text: '', leadWs, trailWs: false, overflow: true, rawLen: cap + 1 };
+        }
+        parts.push(' ');
+        needSpace = false;
+      }
+      if (outLen + segLen > cap) {
+        return { text: '', leadWs, trailWs: false, overflow: true, rawLen: cap + 1 };
+      }
+      parts.push(segStart === 0 && i === len ? raw : raw.slice(segStart, i));
+      outLen += segLen;
+    }
+    const wsStart = i;
+    while (i < len && isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+    if (i > wsStart && i < len) {
+      needSpace = true;
+    }
+  }
+  const trailWs = isJsRegexWhitespace(raw.charCodeAt(len - 1));
+  return {
+    text: parts.length === 1 ? parts[0]! : parts.join(''),
+    leadWs,
+    trailWs,
+    overflow: false,
+    rawLen,
+  };
+}
+
+function hasCssClassToken(cls: string, token: string): boolean {
+  if (!cls) return false;
+  let idx = cls.indexOf(token);
+  while (idx >= 0) {
+    const beforeOk = idx === 0 || isJsRegexWhitespace(cls.charCodeAt(idx - 1));
+    const end = idx + token.length;
+    const afterOk = end === cls.length || isJsRegexWhitespace(cls.charCodeAt(end));
+    if (beforeOk && afterOk) return true;
+    idx = cls.indexOf(token, idx + 1);
   }
   return false;
 }
 
-function isInsideDocumentFooterOrCompanyAddress(el: Element): boolean {
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-    if (isDocumentLevelFooterElement(cur) || isCompanyAddressElement(cur)) return true;
+const BIT_BLOCKQUOTE = 1 << 0;
+const BIT_MAIN_OR_NAV = 1 << 1;
+const BIT_HEADER = 1 << 2;
+const BIT_DOC_FOOTER = 1 << 3;
+const BIT_COMP_GENERAL_CLASS = 1 << 4;
+const BIT_ADDRESS = 1 << 5;
+const BIT_FAX_ICON = 1 << 6;
+const BIT_TEL_ANCHOR = 1 << 7;
+const BIT_DIRECT_CHANNEL_EL = 1 << 8;
+const BIT_SOCIAL_PROFILE_LINK = 1 << 9;
+const BIT_MAILTO_OR_CFEMAIL = 1 << 10;
+const BIT_NAME_CANDIDATE = 1 << 11;
+const BIT_TITLE_CANDIDATE = 1 << 12;
+const BIT_HEADING_EL = 1 << 13;
+const BIT_SUBBLOCK_TAG = 1 << 14;
+const BIT_TABLE = 1 << 15;
+const BIT_THEAD = 1 << 16;
+
+interface DomNodeInfo {
+  readonly tag: string;
+  readonly inHeaderOrNav: boolean;
+  readonly isDocFooter: boolean;
+  readonly inDocFooter: boolean;
+  readonly inMicrodataOrg: boolean;
+  readonly nearestTable: Element | null;
+  readonly colStart: number;
+  selfMask: number;
+  descMask: number;
+  descAnchorCount: number;
+  descWrapperCount: number;
+  descLayoutWrapperCount: number;
+  text: TextSummary;
+}
+
+interface TableHeaderInfo {
+  readonly headerRow: Element | null;
+  readonly colHeaders: readonly string[];
+  isStaffTable?: boolean;
+}
+
+interface DomPerfIndex {
+  readonly textCap: number;
+  readonly pageBaseUrl: URL | undefined;
+  readonly nodes: Map<Element, DomNodeInfo>;
+  readonly allElements: Element[];
+  readonly allElementSet: Set<Element>;
+  readonly footerCandidates: Element[];
+  readonly headerFooterLandmarks: Element[];
+  readonly tables: Element[];
+  readonly allAnchorsWithHref: Element[];
+  readonly parsedAnchorUrls: Map<Element, URL>;
+  readonly stage2LinkElements: Element[];
+  readonly jsonLdScripts: Element[];
+  readonly titleEl: Element | null;
+  readonly bodyEl: Element | null;
+  readonly tableHeaderCache: Map<Element, TableHeaderInfo>;
+  readonly faxSubtreeCache: Map<Element, boolean>;
+  readonly insideFaxSubtreeCache: Map<Element, boolean>;
+  readonly companyAddressCache: Map<Element, boolean>;
+  readonly companyAddressSet: Set<Element>;
+  readonly ancestorsOfCompanyAddress: Set<Element>;
+  readonly linePersonContextCache: Map<string, boolean>;
+  readonly elementHasPersonLineCache: Map<Element, boolean>;
+  readonly neighborPersonContextCache: Map<Element, boolean>;
+  readonly budget: ExtractionBudgetGuard;
+}
+
+interface StandaloneDocCache {
+  readonly tableHeaderCache: Map<Element, TableHeaderInfo>;
+  readonly faxSubtreeCache: Map<Element, boolean>;
+  readonly docFooterCache: Map<Element, boolean>;
+  readonly companyAddressCache: Map<Element, boolean>;
+  readonly faxIconSubtreeCache: Map<Element, boolean>;
+}
+
+const activeDocIndexMap = new WeakMap<object, DomPerfIndex>();
+const standaloneDocCacheMap = new WeakMap<object, StandaloneDocCache>();
+
+function getActiveDomIndex(el: Element | null | undefined): DomPerfIndex | undefined {
+  const ownerDoc = el?.ownerDocument as unknown as object | null | undefined;
+  return ownerDoc ? activeDocIndexMap.get(ownerDoc) : undefined;
+}
+
+function getStandaloneDocCache(el: Element | null | undefined): StandaloneDocCache | undefined {
+  const ownerDoc = el?.ownerDocument as unknown as object | null | undefined;
+  if (!ownerDoc) return undefined;
+  let cache = standaloneDocCacheMap.get(ownerDoc);
+  if (!cache) {
+    cache = {
+      tableHeaderCache: new Map(),
+      faxSubtreeCache: new Map(),
+      docFooterCache: new Map(),
+      companyAddressCache: new Map(),
+      faxIconSubtreeCache: new Map(),
+    };
+    standaloneDocCacheMap.set(ownerDoc, cache);
+  }
+  return cache;
+}
+
+/** 迭代式有界归一化文本读取：命中单趟索引 O(1)，独立调用则在超限时立即止步，绝不扫描整棵大子树。 */
+function getNormTextBounded(el: Element | null | undefined, maxLen: number): string | null {
+  if (!el) return '';
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) {
+      if (!info.text.overflow) {
+        return info.text.text.length <= maxLen ? info.text.text : null;
+      }
+      if (maxLen <= idx.textCap) return null;
+    }
+  }
+  // 独立调用或 maxLen > textCap：迭代扫描子节点并在超出 maxLen 时立即返回 null
+  const stack: Node[] = [];
+  for (let c = el.lastChild; c; c = c.previousSibling) stack.push(c);
+  const parts: string[] = [];
+  let outLen = 0;
+  let seenNonWs = false;
+  let pendingSpace = false;
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const nt = node.nodeType;
+    if (nt === 3 || nt === 4) {
+      const raw = node.textContent ?? '';
+      const len = raw.length;
+      if (len === 0) continue;
+      let i = 0;
+      if (isJsRegexWhitespace(raw.charCodeAt(0))) {
+        while (i < len && isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+        if (seenNonWs) pendingSpace = true;
+      }
+      while (i < len) {
+        const segStart = i;
+        while (i < len && !isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+        const segLen = i - segStart;
+        if (segLen > 0) {
+          if (pendingSpace) {
+            outLen += 1;
+            if (outLen > maxLen) return null;
+            parts.push(' ');
+            pendingSpace = false;
+          }
+          if (outLen + segLen > maxLen) return null;
+          parts.push(segStart === 0 && i === len ? raw : raw.slice(segStart, i));
+          outLen += segLen;
+          seenNonWs = true;
+        }
+        const wsStart = i;
+        while (i < len && isJsRegexWhitespace(raw.charCodeAt(i))) i += 1;
+        if (i > wsStart) pendingSpace = true;
+      }
+    } else if (nt === 1) {
+      for (let c = (node as Element).lastChild; c; c = c.previousSibling) stack.push(c);
+    }
+  }
+  return parts.length === 0 ? '' : parts.length === 1 ? parts[0]! : parts.join('');
+}
+
+function getNormTextFullOrCached(el: Element): string {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info && !info.text.overflow) return info.text.text;
+  }
+  return (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+}
+
+function getRawTextLenBounded(el: Element, cap: number): number {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) {
+      if (info.text.rawLen <= idx.textCap || cap <= idx.textCap) {
+        return Math.min(cap + 1, info.text.rawLen);
+      }
+    }
+  }
+  const stack: Node[] = [];
+  for (let c = el.lastChild; c; c = c.previousSibling) stack.push(c);
+  let total = 0;
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const nt = node.nodeType;
+    if (nt === 3 || nt === 4) {
+      total += (node.textContent ?? '').length;
+      if (total > cap) return cap + 1;
+    } else if (nt === 1) {
+      for (let c = (node as Element).lastChild; c; c = c.previousSibling) stack.push(c);
+    }
+  }
+  return total;
+}
+
+function hasNonWhitespaceElementText(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return info.text.overflow || info.text.text.length > 0;
+  }
+  const stack: Node[] = [];
+  for (let c = el.lastChild; c; c = c.previousSibling) stack.push(c);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const nt = node.nodeType;
+    if (nt === 3 || nt === 4) {
+      const raw = node.textContent ?? '';
+      for (let i = 0; i < raw.length; i += 1) {
+        if (!isJsRegexWhitespace(raw.charCodeAt(i))) return true;
+      }
+    } else if (nt === 1) {
+      for (let c = (node as Element).lastChild; c; c = c.previousSibling) stack.push(c);
+    }
   }
   return false;
 }
 
-function isFaxIconElement(el: Element): boolean {
-  const tag = el.localName;
-  if (tag !== 'i' && tag !== 'svg' && tag !== 'img' && tag !== 'span') return false;
-  const ownText = (el.textContent ?? '').trim();
-  if (tag === 'span' && ownText.length > 0) return false;
+/** 从节点尾部反向读取最多 `tailChars` 个去尾白字符（替代 `previousSibling.textContent.trim().slice(-N)` 避免读超大兄弟子树）。 */
+function readTrailingTrimmedText(node: Node | null | undefined, tailChars: number): string {
+  if (!node) return '';
+  if (node.nodeType === 3 || node.nodeType === 4) {
+    const raw = node.textContent ?? '';
+    let end = raw.length;
+    while (end > 0 && isJsRegexWhitespace(raw.charCodeAt(end - 1))) end -= 1;
+    if (end === 0) return '';
+    let start = Math.max(0, end - tailChars);
+    while (start < end && isJsRegexWhitespace(raw.charCodeAt(start)) && end - start === end) {
+      start += 1;
+    }
+    const trimmed = raw.slice(0, end).trimStart();
+    return trimmed.length > tailChars ? trimmed.slice(-tailChars) : trimmed;
+  }
+  if (node.nodeType !== 1) return '';
+  const el = node as Element;
+  const idx = getActiveDomIndex(el);
+  const info = idx?.nodes.get(el);
+  if (info && !info.text.overflow && info.text.rawLen <= 256) {
+    const t = (el.textContent ?? '').trim();
+    return t.length > tailChars ? t.slice(-tailChars) : t;
+  }
+  const stack: Node[] = [];
+  for (let c = el.firstChild; c; c = c.nextSibling) stack.push(c);
+  const revChunks: string[] = [];
+  let collected = 0;
+  let seenNonWs = false;
+  while (stack.length > 0 && collected < tailChars) {
+    const cur = stack.pop()!;
+    const nt = cur.nodeType;
+    if (nt === 3 || nt === 4) {
+      let raw = cur.textContent ?? '';
+      if (!seenNonWs) {
+        let end = raw.length;
+        while (end > 0 && isJsRegexWhitespace(raw.charCodeAt(end - 1))) end -= 1;
+        if (end === 0) continue;
+        raw = raw.slice(0, end);
+        seenNonWs = true;
+      }
+      if (!raw) continue;
+      const need = tailChars - collected;
+      if (raw.length >= need) {
+        revChunks.push(raw.slice(raw.length - need));
+        collected = tailChars;
+      } else {
+        revChunks.push(raw);
+        collected += raw.length;
+      }
+    } else if (nt === 1) {
+      for (let c = (cur as Element).firstChild; c; c = c.nextSibling) stack.push(c);
+    }
+  }
+  if (revChunks.length === 0) return '';
+  const combined = revChunks.reverse().join('');
+  return combined.length < tailChars ? combined.trimStart() : combined;
+}
+
+/** 在超大块元素（`overflow`）内局部回溯 `el` 之前最多 `maxChars` 个归一化字符，防止 `elementIsInFaxContext` 对整页外框做全文扫描。 */
+function readPrecedingNormContextWithin(el: Element, container: Element, maxChars: number): string {
+  const chunks: string[] = [];
+  let collected = 0;
+  let cur: Node | null = el;
+  while (cur && cur !== container && collected < maxChars) {
+    for (let sib = cur.previousSibling; sib && collected < maxChars; sib = sib.previousSibling) {
+      const t = readTrailingTrimmedText(sib, maxChars - collected).replace(/\s+/gu, ' ');
+      if (t) {
+        chunks.push(t);
+        collected += t.length;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return chunks.reverse().join(' ').replace(/\s+/gu, ' ').trim().slice(-maxChars);
+}
+
+function getDescAnchorCount(el: Element): number {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return info.descAnchorCount;
+  }
+  let count = 0;
+  const stack: Element[] = [];
+  for (let c = el.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.localName === 'a') {
+      count += 1;
+      if (count > 1) return count;
+    }
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  }
+  return count;
+}
+
+function closestByTags(el: Element, tags: ReadonlySet<string>): Element | null {
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (tags.has(cur.localName)) return cur;
+  }
+  return null;
+}
+
+function closestByTag(el: Element, tag: string): Element | null {
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (cur.localName === tag) return cur;
+  }
+  return null;
+}
+
+const CLOSEST_FOOTER_UNIT_TAGS = new Set(['p', 'li', 'tr', 'dd', 'td']);
+const CLOSEST_FOOTER_UNIT_DIV_TAGS = new Set(['p', 'li', 'tr', 'dd', 'td', 'div']);
+const CLOSEST_HEADING_BLOCK_TAGS = new Set(['p', 'li', 'dd', 'td', 'div', 'section']);
+const CLOSEST_NEIGHBOR_BLOCK_TAGS = new Set(['p', 'li', 'dd', 'td', 'address']);
+const CLOSEST_LIST_TAGS = new Set(['ul', 'ol']);
+const CLOSEST_PROCUREMENT_CTX_TAGS = new Set(['p', 'li', 'dd', 'td']);
+const STAGE2_NESTED_BLOCK_CHILD_TAGS = new Set([
+  'div',
+  'section',
+  'article',
+  'ul',
+  'ol',
+  'table',
+  'p',
+  'address',
+  'dl',
+  'header',
+  'footer',
+]);
+const WRAPPER_COUNT_TAGS = new Set(['div', 'section', 'ul', 'li', 'tr', 'article']);
+const LAYOUT_WRAPPER_COUNT_TAGS = new Set(['div', 'section', 'ul']);
+const SUBBLOCK_TAGS = new Set(['p', 'li', 'div', 'section', 'tr', 'dd']);
+const STAGE2_LINK_DATA_ATTRS = [
+  'data-href',
+  'data-url',
+  'data-link',
+  'data-social',
+  'data-whatsapp',
+  'data-number',
+  'data-phone',
+  'data-wa-number',
+  'data-whatsapp-number',
+  'onclick',
+] as const;
+
+function isHeadingTagName(tag: string): boolean {
+  return (
+    tag.length === 2 &&
+    tag.charCodeAt(0) === 0x68 &&
+    tag.charCodeAt(1) >= 0x31 &&
+    tag.charCodeAt(1) <= 0x36
+  );
+}
+
+const DIRECT_CHANNEL_HOSTS = [
+  'wa.me',
+  'whatsapp.com',
+  't.me',
+  'zalo.me',
+  'line.me',
+  'lin.ee',
+] as const;
+
+const SOCIAL_PROFILE_HOSTS = [
+  'instagram.com',
+  'instagr.am',
+  'x.com',
+  'twitter.com',
+  'facebook.com',
+  'fb.com',
+  'tiktok.com',
+  'vk.com',
+] as const;
+
+function parseBaseUrlSafe(pageUrl: string | undefined): URL | undefined {
+  if (!pageUrl) return undefined;
+  try {
+    return new URL(pageUrl);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeUrlHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.$/u, '');
+}
+
+function hostnameMatchesDomain(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith(`.${domain}`);
+}
+
+function hostnameMatchesAnyDomain(hostname: string, domains: readonly string[]): boolean {
+  for (let i = 0; i < domains.length; i += 1) {
+    const domain = domains[i]!;
+    if (hostname === domain || hostname.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
+
+function parseAnchorHrefUrl(rawHref: string | null, pageBaseUrl: URL | undefined): URL | null {
+  if (!rawHref) return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  const candidate = pageBaseUrl ? resolveHrefSafe(trimmed, pageBaseUrl.href) : trimmed;
+  if (!candidate) return null;
+  try {
+    return new URL(candidate);
+  } catch {
+    return null;
+  }
+}
+
+function matchesDirectChannelParsedUrl(parsed: URL): boolean {
+  if (
+    parsed.protocol === 'mailto:' ||
+    parsed.protocol === 'tel:' ||
+    parsed.protocol === 'whatsapp:'
+  ) {
+    return true;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = normalizeUrlHostname(parsed.hostname);
+  if (!host) return false;
+  if (hostnameMatchesAnyDomain(host, DIRECT_CHANNEL_HOSTS)) return true;
+  const pathLower = parsed.pathname.toLowerCase();
+  if (hostnameMatchesDomain(host, 'linkedin.com') && pathLower.startsWith('/in/')) return true;
+  if (hostnameMatchesDomain(host, 'xing.com') && pathLower.startsWith('/profile/')) return true;
+  return false;
+}
+
+function matchesDirectChannelSelector(
+  tag: string,
+  href: string | null,
+  el: Element,
+  pageBaseUrl?: URL,
+  preParsedUrl?: URL | null,
+): boolean {
+  if (el.getAttribute('data-cfemail') !== null) return true;
+  if (tag !== 'a' || href === null) return false;
+  const parsed = preParsedUrl !== undefined ? preParsedUrl : parseAnchorHrefUrl(href, pageBaseUrl);
+  if (!parsed) return false;
+  return matchesDirectChannelParsedUrl(parsed);
+}
+
+function matchesSocialProfileParsedUrl(parsed: URL): boolean {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = normalizeUrlHostname(parsed.hostname);
+  if (!host) return false;
+  return hostnameMatchesAnyDomain(host, SOCIAL_PROFILE_HOSTS);
+}
+
+function matchesSocialProfileSelector(
+  tag: string,
+  href: string | null,
+  pageBaseUrl?: URL,
+  preParsedUrl?: URL | null,
+): boolean {
+  if (tag !== 'a' || href === null) return false;
+  const parsed = preParsedUrl !== undefined ? preParsedUrl : parseAnchorHrefUrl(href, pageBaseUrl);
+  if (!parsed) return false;
+  return matchesSocialProfileParsedUrl(parsed);
+}
+
+function isFaxIconElementAttrs(el: Element): boolean {
   const attrs = [
     el.getAttribute('class') ?? '',
     el.getAttribute('aria-label') ?? '',
@@ -2403,12 +3007,652 @@ function isFaxIconElement(el: Element): boolean {
   );
 }
 
-function elementContainsFaxIcon(el: Element): boolean {
-  if (isFaxIconElement(el)) return true;
-  for (const child of el.querySelectorAll('i, svg, img, span')) {
-    if (isFaxIconElement(child)) return true;
+function buildDomPerfIndex(
+  document: Document,
+  pageUrl: string,
+  textCap: number,
+  budget: ExtractionBudgetGuard,
+): DomPerfIndex {
+  const pageBaseUrl = parseBaseUrlSafe(pageUrl);
+  const nodes = new Map<Element, DomNodeInfo>();
+  const allElements: Element[] = [];
+  const allElementSet = new Set<Element>();
+  const footerCandidates: Element[] = [];
+  const headerFooterLandmarks: Element[] = [];
+  const tables: Element[] = [];
+  const allAnchorsWithHref: Element[] = [];
+  const parsedAnchorUrls = new Map<Element, URL>();
+  const stage2LinkElements: Element[] = [];
+  const jsonLdScripts: Element[] = [];
+  let titleEl: Element | null = null;
+  let bodyEl: Element | null = null;
+
+  const preOrder: Element[] = [];
+
+  interface WalkFrame {
+    el: Element;
+    inHeaderOrNav: boolean;
+    hasFooterBlocker: boolean;
+    inDocFooter: boolean;
+    inMicrodataOrg: boolean;
+    nearestTable: Element | null;
+    colStart: number;
+    insideSkipDomTag: boolean;
+  }
+
+  const stack: WalkFrame[] = [];
+  const topRoots = Array.from(document.children ?? []);
+  if (topRoots.length === 0 && document.documentElement) {
+    topRoots.push(document.documentElement);
+  }
+  for (let i = topRoots.length - 1; i >= 0; i -= 1) {
+    stack.push({
+      el: topRoots[i]!,
+      inHeaderOrNav: false,
+      hasFooterBlocker: false,
+      inDocFooter: false,
+      inMicrodataOrg: false,
+      nearestTable: null,
+      colStart: 0,
+      insideSkipDomTag: false,
+    });
+  }
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const el = frame.el;
+    if (nodes.has(el)) continue;
+    budget.tick('dom_index_topdown');
+
+    const tag = el.localName;
+    const roleRaw = el.getAttribute('role') ?? '';
+    const roleLower = roleRaw.toLowerCase();
+    const cls = el.getAttribute('class') ?? '';
+    const id = el.getAttribute('id') ?? '';
+    const itemTypeRaw = el.getAttribute('itemtype') ?? '';
+    const itemTypeLower = itemTypeRaw.toLowerCase();
+    const itemProp = el.getAttribute('itemprop') ?? '';
+    const href = tag === 'a' || tag === 'link' ? el.getAttribute('href') : null;
+
+    if (tag === 'title' && !titleEl) titleEl = el;
+    if (tag === 'body' && !bodyEl) bodyEl = el;
+    if (tag === 'table') tables.push(el);
+    if (tag === 'footer' || tag === 'header') headerFooterLandmarks.push(el);
+    if (tag === 'script' && el.getAttribute('type') === 'application/ld+json') {
+      jsonLdScripts.push(el);
+    }
+
+    if (
+      tag === 'footer' ||
+      tag === 'address' ||
+      roleRaw === 'contentinfo' ||
+      id === 'footer' ||
+      (cls !== '' &&
+        (hasCssClassToken(cls, 'site-footer') ||
+          hasCssClassToken(cls, 'page-footer') ||
+          hasCssClassToken(cls, 'main-footer')))
+    ) {
+      footerCandidates.push(el);
+    }
+
+    let parsedAnchorUrl: URL | null = null;
+    if (tag === 'a' && href !== null) {
+      allAnchorsWithHref.push(el);
+      parsedAnchorUrl = parseAnchorHrefUrl(href, pageBaseUrl);
+      if (parsedAnchorUrl) parsedAnchorUrls.set(el, parsedAnchorUrl);
+    }
+
+    let isStage2Link =
+      tag === 'a' ||
+      tag === 'area' ||
+      (tag === 'link' && href !== null) ||
+      (tag === 'iframe' && el.getAttribute('src') !== null);
+    if (!isStage2Link) {
+      for (let ai = 0; ai < STAGE2_LINK_DATA_ATTRS.length; ai += 1) {
+        if (el.getAttribute(STAGE2_LINK_DATA_ATTRS[ai]!) !== null) {
+          isStage2Link = true;
+          break;
+        }
+      }
+    }
+    if (isStage2Link) stage2LinkElements.push(el);
+
+    const isSkipTag = SKIP_DOM_TAGS.has(tag);
+    const nextInsideSkip = frame.insideSkipDomTag || isSkipTag;
+    if (!nextInsideSkip && allElements.length < MAX_DOM_ELEMENTS) {
+      allElements.push(el);
+      allElementSet.add(el);
+    }
+
+    const inHeaderOrNav =
+      frame.inHeaderOrNav || tag === 'header' || tag === 'nav' || roleRaw === 'navigation';
+
+    const isFooterLike =
+      tag === 'footer' ||
+      roleLower === 'contentinfo' ||
+      (cls !== '' && /(?:^|[\s_-])(?:site|page|main|global)[-_]?footer(?:$|[\s_-])/iu.test(cls)) ||
+      (id !== '' && /^footer$/iu.test(id));
+    const isDocFooter =
+      !frame.hasFooterBlocker &&
+      isFooterLike &&
+      !(cls !== '' && CARD_INTERNAL_FOOTER_CLASS_RE.test(cls));
+    const inDocFooter = frame.inDocFooter || isDocFooter;
+
+    let inMicrodataOrg = frame.inMicrodataOrg;
+    const trimmedItemType = itemTypeRaw.trim();
+    if (trimmedItemType) {
+      for (const rawT of trimmedItemType.split(/\s+/u)) {
+        const normT = rawT.toLowerCase().replace(/^https?:\/\/schema\.org\//iu, '');
+        if (normT === 'person') {
+          inMicrodataOrg = false;
+          break;
+        }
+        if (normT === 'contactpoint' || isJsonLdOrganizationType(normT)) {
+          inMicrodataOrg = true;
+          break;
+        }
+      }
+    }
+
+    const selfBlocksFooter =
+      tag === 'article' ||
+      tag === 'blockquote' ||
+      tag === 'figure' ||
+      tag === 'li' ||
+      tag === 'tr' ||
+      tag === 'td' ||
+      tag === 'dd' ||
+      tag === 'dl' ||
+      (cls !== '' && PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(cls)) ||
+      (id !== '' && PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(id)) ||
+      (itemTypeLower !== '' && itemTypeLower.endsWith('/person'));
+    const childHasFooterBlocker =
+      tag === 'body' || tag === 'html' ? false : frame.hasFooterBlocker || selfBlocksFooter;
+
+    let selfMask = 0;
+    if (tag === 'blockquote') selfMask |= BIT_BLOCKQUOTE;
+    if (tag === 'main' || tag === 'nav') selfMask |= BIT_MAIN_OR_NAV;
+    if (tag === 'header') selfMask |= BIT_HEADER;
+    if (isDocFooter) selfMask |= BIT_DOC_FOOTER;
+    if (
+      (tag === 'section' || tag === 'div') &&
+      cls !== '' &&
+      COMPANY_GENERAL_CONTACT_CLASS_RE.test(cls)
+    ) {
+      selfMask |= BIT_COMP_GENERAL_CLASS;
+    }
+    if (tag === 'address') selfMask |= BIT_ADDRESS;
+    if (tag === 'a' && href !== null && /^tel:/iu.test(href)) selfMask |= BIT_TEL_ANCHOR;
+    if (matchesDirectChannelSelector(tag, href, el, pageBaseUrl, parsedAnchorUrl)) {
+      selfMask |= BIT_DIRECT_CHANNEL_EL;
+    }
+    if (matchesSocialProfileSelector(tag, href, pageBaseUrl, parsedAnchorUrl)) {
+      selfMask |= BIT_SOCIAL_PROFILE_LINK;
+    }
+    if (
+      (tag === 'a' && href !== null && (href.startsWith('mailto:') || href.startsWith('MAILTO:'))) ||
+      el.getAttribute('data-cfemail') !== null
+    ) {
+      selfMask |= BIT_MAILTO_OR_CFEMAIL;
+    }
+    const isH = isHeadingTagName(tag);
+    if (
+      itemProp === 'name' ||
+      isH ||
+      tag === 'strong' ||
+      tag === 'b' ||
+      tag === 'dt' ||
+      (cls !== '' &&
+        (hasCssClassToken(cls, 'name') || hasCssClassToken(cls, 'fn') || cls.includes('name')))
+    ) {
+      selfMask |= BIT_NAME_CANDIDATE;
+    }
+    if (
+      itemProp === 'jobTitle' ||
+      (cls !== '' &&
+        (cls.includes('title') ||
+          cls.includes('role') ||
+          cls.includes('position') ||
+          cls.includes('funktion')))
+    ) {
+      selfMask |= BIT_TITLE_CANDIDATE;
+    }
+    if (isH || tag === 'strong' || tag === 'b' || tag === 'dt' || tag === 'legend') {
+      selfMask |= BIT_HEADING_EL;
+    }
+    if (SUBBLOCK_TAGS.has(tag)) selfMask |= BIT_SUBBLOCK_TAG;
+    if (tag === 'table') selfMask |= BIT_TABLE;
+    if (tag === 'thead') selfMask |= BIT_THEAD;
+
+    const info: DomNodeInfo = {
+      tag,
+      inHeaderOrNav,
+      isDocFooter,
+      inDocFooter,
+      inMicrodataOrg,
+      nearestTable: tag === 'table' ? el : frame.nearestTable,
+      colStart: frame.colStart,
+      selfMask,
+      descMask: 0,
+      descAnchorCount: 0,
+      descWrapperCount: 0,
+      descLayoutWrapperCount: 0,
+      text: EMPTY_TEXT_SUMMARY,
+    };
+    nodes.set(el, info);
+    preOrder.push(el);
+
+    const childNearestTable = tag === 'table' ? el : frame.nearestTable;
+    if (tag === 'tr') {
+      const trChildren: Array<{ el: Element; colStart: number }> = [];
+      let colCursor = 0;
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        trChildren.push({ el: c, colStart: colCursor });
+        if (c.localName === 'td' || c.localName === 'th') {
+          colCursor += getCellColSpan(c);
+        }
+      }
+      for (let i = trChildren.length - 1; i >= 0; i -= 1) {
+        const entry = trChildren[i]!;
+        stack.push({
+          el: entry.el,
+          inHeaderOrNav,
+          hasFooterBlocker: childHasFooterBlocker,
+          inDocFooter,
+          inMicrodataOrg,
+          nearestTable: childNearestTable,
+          colStart: entry.colStart,
+          insideSkipDomTag: nextInsideSkip,
+        });
+      }
+    } else {
+      for (let c = el.lastElementChild; c; c = c.previousElementSibling) {
+        stack.push({
+          el: c,
+          inHeaderOrNav,
+          hasFooterBlocker: childHasFooterBlocker,
+          inDocFooter,
+          inMicrodataOrg,
+          nearestTable: childNearestTable,
+          colStart: 0,
+          insideSkipDomTag: nextInsideSkip,
+        });
+      }
+    }
+  }
+
+  // 自底向上一次聚合：归一化文本 monoid + 后代位掩码 + 计数（严格 O(N)）
+  for (let i = preOrder.length - 1; i >= 0; i -= 1) {
+    const el = preOrder[i]!;
+    const info = nodes.get(el)!;
+    budget.tick('dom_index_bottomup');
+
+    let descMask = 0;
+    let descAnchorCount = 0;
+    let descWrapperCount = 0;
+    let descLayoutWrapperCount = 0;
+
+    let overflow = false;
+    let rawLen = 0;
+    let leadWs = false;
+    let trailWs = false;
+    let seenAnyChild = false;
+    let singleText: string | null = null;
+    let textParts: string[] | null = null;
+    let textLen = 0;
+
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      const nt = child.nodeType;
+      let s: TextSummary | null = null;
+      if (nt === 3 || nt === 4) {
+        if (!overflow) {
+          const raw = child.textContent ?? '';
+          if (raw.length > 0) {
+            s = summarizeRawTextBounded(raw, textCap);
+          }
+        }
+      } else if (nt === 1) {
+        const cEl = child as Element;
+        const cInfo = nodes.get(cEl);
+        if (!cInfo) continue;
+        descMask |= cInfo.selfMask | cInfo.descMask;
+        if (descAnchorCount < 2) {
+          descAnchorCount = Math.min(
+            2,
+            descAnchorCount + (cInfo.tag === 'a' ? 1 : 0) + cInfo.descAnchorCount,
+          );
+        }
+        if (descWrapperCount < 3) {
+          descWrapperCount = Math.min(
+            3,
+            descWrapperCount + (WRAPPER_COUNT_TAGS.has(cInfo.tag) ? 1 : 0) + cInfo.descWrapperCount,
+          );
+        }
+        if (descLayoutWrapperCount < 3) {
+          descLayoutWrapperCount = Math.min(
+            3,
+            descLayoutWrapperCount +
+              (LAYOUT_WRAPPER_COUNT_TAGS.has(cInfo.tag) ? 1 : 0) +
+              cInfo.descLayoutWrapperCount,
+          );
+        }
+        if (!overflow) {
+          s = cInfo.text;
+        }
+      }
+      if (s !== null) {
+        rawLen = rawLen + s.rawLen > textCap ? textCap + 1 : rawLen + s.rawLen;
+        if (overflow || s.overflow) {
+          overflow = true;
+          rawLen = textCap + 1;
+          singleText = null;
+          textParts = null;
+        } else if (s.text.length === 0) {
+          if (s.leadWs) {
+            if (!seenAnyChild) {
+              leadWs = true;
+              trailWs = true;
+              seenAnyChild = true;
+            } else {
+              trailWs = true;
+            }
+          }
+        } else if (!seenAnyChild) {
+          leadWs = s.leadWs;
+          trailWs = s.trailWs;
+          singleText = s.text;
+          textLen = s.text.length;
+          seenAnyChild = true;
+        } else if (textLen === 0) {
+          // 此前仅有空白子节点
+          leadWs = true;
+          trailWs = s.trailWs;
+          singleText = s.text;
+          textLen = s.text.length;
+        } else {
+          const needSep = trailWs || s.leadWs;
+          const nextLen = textLen + (needSep ? 1 : 0) + s.text.length;
+          if (nextLen > textCap) {
+            overflow = true;
+            rawLen = textCap + 1;
+            singleText = null;
+            textParts = null;
+          } else {
+            if (!textParts) {
+              textParts = [singleText!];
+              singleText = null;
+            }
+            if (needSep) textParts.push(' ');
+            textParts.push(s.text);
+            textLen = nextLen;
+            trailWs = s.trailWs;
+          }
+        }
+      }
+    }
+
+    const finalText: TextSummary = overflow
+      ? { text: '', leadWs, trailWs: false, overflow: true, rawLen: textCap + 1 }
+      : textLen === 0
+        ? seenAnyChild
+          ? { text: '', leadWs: true, trailWs: true, overflow: false, rawLen }
+          : EMPTY_TEXT_SUMMARY
+        : {
+            text: textParts ? textParts.join('') : (singleText ?? ''),
+            leadWs,
+            trailWs,
+            overflow: false,
+            rawLen,
+          };
+
+    info.text = finalText;
+    info.descMask = descMask;
+    info.descAnchorCount = descAnchorCount;
+    info.descWrapperCount = descWrapperCount;
+    info.descLayoutWrapperCount = descLayoutWrapperCount;
+
+    const tag = info.tag;
+    if (
+      (tag === 'i' || tag === 'svg' || tag === 'img' || (tag === 'span' && !finalText.overflow && finalText.text.length === 0)) &&
+      isFaxIconElementAttrs(el)
+    ) {
+      info.selfMask |= BIT_FAX_ICON;
+    }
+  }
+
+  return {
+    textCap,
+    pageBaseUrl,
+    nodes,
+    allElements,
+    allElementSet,
+    footerCandidates,
+    headerFooterLandmarks,
+    tables,
+    allAnchorsWithHref,
+    parsedAnchorUrls,
+    stage2LinkElements,
+    jsonLdScripts,
+    titleEl,
+    bodyEl,
+    tableHeaderCache: new Map(),
+    faxSubtreeCache: new Map(),
+    insideFaxSubtreeCache: new Map(),
+    companyAddressCache: new Map(),
+    companyAddressSet: new Set(),
+    ancestorsOfCompanyAddress: new Set(),
+    linePersonContextCache: new Map(),
+    elementHasPersonLineCache: new Map(),
+    neighborPersonContextCache: new Map(),
+    budget,
+  };
+}
+
+function lineHasPersonContextCached(rawLine: string, idx?: DomPerfIndex): boolean {
+  if (!idx) return lineHasPersonContext(rawLine);
+  const cached = idx.linePersonContextCache.get(rawLine);
+  if (cached !== undefined) return cached;
+  const res = lineHasPersonContext(rawLine);
+  if (idx.linePersonContextCache.size < MAX_LINE_PERSON_CONTEXT_CACHE_SIZE) {
+    idx.linePersonContextCache.set(rawLine, res);
+  }
+  return res;
+}
+
+/**
+ * B5 共享文档级页脚判定（抽取器阶段 0、`footer-contact-capture` 与流式解析器共用同一口径）：
+ * 只认文档级页脚（`body > footer`、`[role="contentinfo"]`、`.site-footer`、`#footer` 等），
+ * 严格排除位于 `<article>` / 人员卡 / `.team*` / `.staff*` / `<li>` / `<tr>` 内部的卡片级 `<footer>`。
+ */
+export function isDocumentLevelFooterElement(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return info.isDocFooter;
+  }
+  const standalone = !idx ? getStandaloneDocCache(el) : undefined;
+  const cached = standalone?.docFooterCache.get(el);
+  if (cached !== undefined) return cached;
+
+  const tag = el.localName;
+  const role = (el.getAttribute('role') ?? '').toLowerCase();
+  const cls = el.getAttribute('class') ?? '';
+  const id = el.getAttribute('id') ?? '';
+  const isFooterLike =
+    tag === 'footer' ||
+    role === 'contentinfo' ||
+    /(?:^|[\s_-])(?:site|page|main|global)[-_]?footer(?:$|[\s_-])/iu.test(cls) ||
+    /^footer$/iu.test(id);
+  if (!isFooterLike || CARD_INTERNAL_FOOTER_CLASS_RE.test(cls)) {
+    standalone?.docFooterCache.set(el, false);
+    return false;
+  }
+
+  let result = true;
+  for (let anc = el.parentElement; anc; anc = anc.parentElement) {
+    const aTag = anc.localName;
+    if (aTag === 'body' || aTag === 'html') break;
+    if (
+      aTag === 'article' ||
+      aTag === 'blockquote' ||
+      aTag === 'figure' ||
+      aTag === 'li' ||
+      aTag === 'tr' ||
+      aTag === 'td' ||
+      aTag === 'dd' ||
+      aTag === 'dl'
+    ) {
+      result = false;
+      break;
+    }
+    const aCls = anc.getAttribute('class') ?? '';
+    const aId = anc.getAttribute('id') ?? '';
+    const aItemType = (anc.getAttribute('itemtype') ?? '').toLowerCase();
+    if (
+      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aCls) ||
+      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aId) ||
+      aItemType.endsWith('/person')
+    ) {
+      result = false;
+      break;
+    }
+  }
+  standalone?.docFooterCache.set(el, result);
+  return result;
+}
+
+/**
+ * B5 共享公司级 `<address>` 判定：
+ * 排除 hCard / vcard 个人名片、位于人员/团队容器内的 `<address>`，以及内容含自然人名或个人职位词的 `<address>`。
+ */
+export function isCompanyAddressElement(el: Element): boolean {
+  if (el.localName !== 'address') return false;
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const cached = idx.companyAddressCache.get(el);
+    if (cached !== undefined) return cached;
+  }
+  const standalone = !idx ? getStandaloneDocCache(el) : undefined;
+  const standaloneCached = standalone?.companyAddressCache.get(el);
+  if (standaloneCached !== undefined) return standaloneCached;
+
+  const cacheResult = (res: boolean): boolean => {
+    if (idx) {
+      idx.companyAddressCache.set(el, res);
+      if (res) {
+        idx.companyAddressSet.add(el);
+        for (let anc = el.parentElement; anc; anc = anc.parentElement) {
+          idx.ancestorsOfCompanyAddress.add(anc);
+        }
+      }
+    } else {
+      standalone?.companyAddressCache.set(el, res);
+    }
+    return res;
+  };
+
+  const cls = el.getAttribute('class') ?? '';
+  const id = el.getAttribute('id') ?? '';
+  const itemType = (el.getAttribute('itemtype') ?? '').toLowerCase();
+  if (
+    PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(cls) ||
+    PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(id) ||
+    itemType.endsWith('/person')
+  ) {
+    return cacheResult(false);
+  }
+  for (let anc = el.parentElement; anc; anc = anc.parentElement) {
+    const aTag = anc.localName;
+    if (aTag === 'body' || aTag === 'html') break;
+    if (aTag === 'footer' && isDocumentLevelFooterElement(anc)) break;
+    const aCls = anc.getAttribute('class') ?? '';
+    const aId = anc.getAttribute('id') ?? '';
+    const aItemType = (anc.getAttribute('itemtype') ?? '').toLowerCase();
+    if (
+      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aCls) ||
+      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aId) ||
+      aItemType.endsWith('/person')
+    ) {
+      return cacheResult(false);
+    }
+  }
+  // 检查内部是否出现个人名片语义节点（.fn / [itemprop="name"]）或人名/职位行
+  for (const nameNode of el.querySelectorAll('.fn, [itemprop="name"], .title, [itemprop="jobTitle"]')) {
+    const txt = getNormTextFullOrCached(nameNode);
+    if (txt && lineHasPersonContextCached(txt, idx)) return cacheResult(false);
+  }
+  const lines = readElementLines(el);
+  if (lines.some((line) => lineHasPersonContextCached(line, idx))) {
+    return cacheResult(false);
+  }
+  return cacheResult(true);
+}
+
+function isInsideDocumentFooter(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return info.inDocFooter;
+  }
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (isDocumentLevelFooterElement(cur)) return true;
   }
   return false;
+}
+
+function isInsideDocumentFooterOrCompanyAddress(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info?.inDocFooter) return true;
+    if (idx.companyAddressSet.size === 0) return false;
+    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+      if (idx.companyAddressSet.has(cur)) return true;
+    }
+    return false;
+  }
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (isDocumentLevelFooterElement(cur) || isCompanyAddressElement(cur)) return true;
+  }
+  return false;
+}
+
+function isFaxIconElement(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return (info.selfMask & BIT_FAX_ICON) !== 0;
+  }
+  const tag = el.localName;
+  if (tag !== 'i' && tag !== 'svg' && tag !== 'img' && tag !== 'span') return false;
+  if (tag === 'span' && hasNonWhitespaceElementText(el)) return false;
+  return isFaxIconElementAttrs(el);
+}
+
+function elementContainsFaxIcon(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return ((info.selfMask | info.descMask) & BIT_FAX_ICON) !== 0;
+  }
+  const standalone = !idx ? getStandaloneDocCache(el) : undefined;
+  const cached = standalone?.faxIconSubtreeCache.get(el);
+  if (cached !== undefined) return cached;
+  let found = isFaxIconElement(el);
+  if (!found) {
+    const stack: Element[] = [];
+    for (let c = el.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (isFaxIconElement(cur)) {
+        found = true;
+        break;
+      }
+      for (let c = cur.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+    }
+  }
+  standalone?.faxIconSubtreeCache.set(el, found);
+  return found;
 }
 
 function findPrecedingDtForDd(dd: Element): Element | null {
@@ -2431,64 +3675,127 @@ function getCellColSpan(cell: Element): number {
 const TABLE_HEADER_CELL_KEYWORD_RE =
   /^(?:name|full\s*name|staff|employee|person|contact(?:\s*(?:person|name))?|title|job\s*title|position|role|designation|department|dept\.?|office|division|branch|location|phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|[ée]fono|efone)?|t[ée]l\.?|fax(?:\s*(?:number|no\.?|nr\.?))?|telefax|faks|exts?\.?|extension|dw\.?|durchwahl|wew\.?|e-?mail|mail|room|building|address|ansprechpartner|mitarbeiter|funktion|nom|pr[ée]nom|poste|fonction|nombre|nome|cargo|tel[ée]fono|imi[ęe]|nazwisko|stanowisko|ad\s*soyad|yetkili|g[öo]rev|фио|сотрудник|должность|телефон|факс|ชื่อ(?:\s*-\s*(?:สกุล|นามสกุล))?|ตำแหน่ง|โทร(?:ศัพท์)?|แฟกซ์|ต่อ|h[ọo]\s*(?:v[àa]\s*)?t[êe]n|ch[ứu]c\s*v[ụu]|đ[ịi]a\s*ch[ỉi]|đ[ịi][ệe]n\s*tho[ạa]i|m[áa]y\s*l[ẻe]|姓名|职位|职务|电话|传真|分机|邮箱|氏名|役職|電話番号|성명|직책|전화번호)\s*[:：]?$/iu;
 
-/** 定位表格表头行：优先 `thead` 末行，其次首个含 `<th>` 的行，最后检查首行全为短无号码表头词的 `<td>` 行。 */
-function findTableHeaderRow(table: Element): Element | null {
-  const theadRows = Array.from(table.querySelectorAll('thead > tr'));
-  if (theadRows.length > 0) return theadRows[theadRows.length - 1]!;
+function getTableHeaderInfo(table: Element): TableHeaderInfo {
+  const idx = getActiveDomIndex(table);
+  const cache = idx ? idx.tableHeaderCache : getStandaloneDocCache(table)?.tableHeaderCache;
+  const cached = cache?.get(table);
+  if (cached) return cached;
 
-  const directRows: Element[] = [];
-  for (const child of Array.from(table.children)) {
-    if (child.localName === 'tr') directRows.push(child);
-    else if (child.localName === 'tbody') {
-      for (const tr of Array.from(child.children)) {
-        if (tr.localName === 'tr') directRows.push(tr);
+  let headerRow: Element | null = null;
+  const info = idx?.nodes.get(table);
+  const hasThead = info ? (info.descMask & BIT_THEAD) !== 0 : true;
+  const hasNestedTable = info ? (info.descMask & BIT_TABLE) !== 0 : true;
+
+  if (hasThead) {
+    if (!hasNestedTable) {
+      let lastTheadTr: Element | null = null;
+      for (let c = table.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'thead') {
+          for (let tr = c.firstElementChild; tr; tr = tr.nextElementSibling) {
+            if (tr.localName === 'tr') lastTheadTr = tr;
+          }
+        }
+      }
+      if (lastTheadTr) headerRow = lastTheadTr;
+    } else {
+      const theadRows = Array.from(table.querySelectorAll('thead > tr'));
+      if (theadRows.length > 0) headerRow = theadRows[theadRows.length - 1]!;
+    }
+  }
+
+  if (!headerRow) {
+    let firstRow: Element | null = null;
+    for (let child = table.firstElementChild; child && !firstRow; child = child.nextElementSibling) {
+      if (child.localName === 'tr') {
+        firstRow = child;
+      } else if (child.localName === 'tbody') {
+        for (let tr = child.firstElementChild; tr; tr = tr.nextElementSibling) {
+          if (tr.localName === 'tr') {
+            firstRow = tr;
+            break;
+          }
+        }
+      }
+    }
+    if (!firstRow) firstRow = table.querySelector('tr');
+    if (firstRow) {
+      const cells: Element[] = [];
+      for (let c = firstRow.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'th' || c.localName === 'td') cells.push(c);
+      }
+      if (cells.length >= 2) {
+        const hasTh = cells.some((c) => c.localName === 'th');
+        if (
+          hasTh &&
+          !cells.some((c) => /\d{6,}/u.test(getNormTextFullOrCached(c).replace(/\D/gu, '')))
+        ) {
+          headerRow = firstRow;
+        } else {
+          let keywordHits = 0;
+          let invalid = false;
+          for (const c of cells) {
+            const t = getNormTextBounded(c, 48);
+            if (t === null) {
+              invalid = true;
+              break;
+            }
+            if (!t) continue;
+            if (/@/u.test(t) || /\d{5,}/u.test(t.replace(/\D/gu, ''))) {
+              invalid = true;
+              break;
+            }
+            if (TABLE_HEADER_CELL_KEYWORD_RE.test(t)) keywordHits += 1;
+          }
+          if (!invalid && keywordHits >= 2) headerRow = firstRow;
+        }
       }
     }
   }
-  const firstRow = directRows[0] ?? table.querySelector('tr');
-  if (!firstRow) return null;
-  const cells = Array.from(firstRow.children).filter(
-    (c) => c.localName === 'th' || c.localName === 'td',
-  );
-  if (cells.length < 2) return null;
-  if (cells.some((c) => c.localName === 'th') && !cells.some((c) => /\d{6,}/u.test((c.textContent ?? '').replace(/\D/gu, '')))) {
-    return firstRow;
+
+  const colHeaders: string[] = [];
+  if (headerRow) {
+    for (let sib = headerRow.firstElementChild; sib; sib = sib.nextElementSibling) {
+      if (sib.localName !== 'th' && sib.localName !== 'td') continue;
+      const span = getCellColSpan(sib);
+      const txt = getNormTextFullOrCached(sib);
+      for (let s = 0; s < span; s += 1) {
+        colHeaders.push(txt);
+      }
+    }
   }
-  // 无 `<th>` 的首行 `<td>`：全部为短无号码文本，且至少 2 列命中常见表头词
-  let keywordHits = 0;
-  for (const c of cells) {
-    const t = (c.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!t) continue;
-    if (t.length > 48 || /@/u.test(t) || /\d{5,}/u.test(t.replace(/\D/gu, ''))) return null;
-    if (TABLE_HEADER_CELL_KEYWORD_RE.test(t)) keywordHits += 1;
-  }
-  return keywordHits >= 2 ? firstRow : null;
+
+  const result: TableHeaderInfo = { headerRow, colHeaders };
+  cache?.set(table, result);
+  return result;
+}
+
+/** 定位表格表头行：优先 `thead` 末行，其次首个含 `<th>` 的行，最后检查首行全为短无号码表头词的 `<td>` 行。 */
+function findTableHeaderRow(table: Element): Element | null {
+  return getTableHeaderInfo(table).headerRow;
 }
 
 function tableColumnHeaderTextForCell(cell: Element): string {
   const tr = cell.parentElement;
   if (!tr || tr.localName !== 'tr') return '';
-  let colStart = 0;
-  for (let sib = tr.firstElementChild; sib; sib = sib.nextElementSibling) {
-    if (sib === cell) break;
-    if (sib.localName === 'td' || sib.localName === 'th') {
-      colStart += getCellColSpan(sib);
-    }
-  }
-  const table = tr.closest('table');
+  const idx = getActiveDomIndex(cell);
+  const cellInfo = idx?.nodes.get(cell);
+  const table = cellInfo ? cellInfo.nearestTable : closestByTag(tr, 'table');
   if (!table) return '';
-  const headerRow = findTableHeaderRow(table);
-  if (!headerRow || headerRow === tr) return '';
-  let idx = 0;
-  for (let sib = headerRow.firstElementChild; sib; sib = sib.nextElementSibling) {
-    if (sib.localName !== 'th' && sib.localName !== 'td') continue;
-    const span = getCellColSpan(sib);
-    if (colStart >= idx && colStart < idx + span) {
-      return (sib.textContent ?? '').replace(/\s+/gu, ' ').trim();
+  const headerInfo = getTableHeaderInfo(table);
+  if (!headerInfo.headerRow || headerInfo.headerRow === tr) return '';
+  let colStart: number;
+  if (cellInfo) {
+    colStart = cellInfo.colStart;
+  } else {
+    colStart = 0;
+    for (let sib = tr.firstElementChild; sib; sib = sib.nextElementSibling) {
+      if (sib === cell) break;
+      if (sib.localName === 'td' || sib.localName === 'th') {
+        colStart += getCellColSpan(sib);
+      }
     }
-    idx += span;
   }
-  return '';
+  return headerInfo.colHeaders[colStart] ?? '';
 }
 
 /** 人员/员工目录表格表头列识别（多语种，排除公司/门店/部门名录表）。 */
@@ -2503,24 +3810,37 @@ const COMPANY_OR_BRANCH_TABLE_COL_RE =
 
 /** 判断一个 `<table>` 按表头语义是否属于人员/员工目录表格（用于三分法隔离未通过强证据的人名行）。 */
 export function isStaffDirectoryTableByHeader(table: Element): boolean {
-  const headerRow = findTableHeaderRow(table);
-  if (!headerRow) return false;
-  const headers = Array.from(headerRow.children)
-    .filter((c) => c.localName === 'th' || c.localName === 'td')
-    .map((c) => (c.textContent ?? '').replace(/\s+/gu, ' ').trim())
-    .filter(Boolean);
-  if (headers.length < 2) return false;
+  const headerInfo = getTableHeaderInfo(table);
+  if (headerInfo.isStaffTable !== undefined) return headerInfo.isStaffTable;
+  const headerRow = headerInfo.headerRow;
+  if (!headerRow) {
+    headerInfo.isStaffTable = false;
+    return false;
+  }
+  const headers: string[] = [];
+  for (let c = headerRow.firstElementChild; c; c = c.nextElementSibling) {
+    if (c.localName !== 'th' && c.localName !== 'td') continue;
+    const t = getNormTextFullOrCached(c);
+    if (t) headers.push(t);
+  }
+  if (headers.length < 2) {
+    headerInfo.isStaffTable = false;
+    return false;
+  }
   const hasPersonCol = headers.some((h) => STAFF_TABLE_PERSON_COL_RE.test(h));
   const hasRoleCol = headers.some((h) => STAFF_TABLE_ROLE_COL_RE.test(h));
+  let res = false;
   if (hasPersonCol || hasRoleCol) {
     // 若首列明确为「Company Name / Branch / Department」且无显式人员列/职位列，不误判为人员表
     const firstHeader = headers[0]!;
     if (COMPANY_OR_BRANCH_TABLE_COL_RE.test(firstHeader) && !hasPersonCol && !hasRoleCol) {
-      return false;
+      res = false;
+    } else {
+      res = true;
     }
-    return true;
   }
-  return false;
+  headerInfo.isStaffTable = res;
+  return res;
 }
 
 /** 查找同 `<tr>` 内当前 `<td>` 前面最近的有效标签单元格（自动跳过纯冒号/破折号分隔列如 `<td>:</td>`）。 */
@@ -2528,7 +3848,8 @@ function findPrecedingLabelCellForTd(td: Element): Element | null {
   let prev = td.previousElementSibling;
   for (let steps = 0; prev && steps < 2; steps += 1, prev = prev.previousElementSibling) {
     if (prev.localName !== 'td' && prev.localName !== 'th') break;
-    const txt = (prev.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const txt = getNormTextBounded(prev, 64);
+    if (txt === null) return prev;
     if (!txt && !elementContainsFaxIcon(prev)) continue;
     if (/^[:：\-–—|/.\s]+$/u.test(txt)) continue;
     return prev;
@@ -2542,39 +3863,46 @@ function findPrecedingLabelCellForTd(td: Element): Element | null {
  * 表格列头 `<th>Fax Number</th>`（含 `colspan` 与首行 `<td>` 表头）、以及紧跟 `<i class="fa fa-fax">` 或独立传真标签的 `<p>/<div>/<li>`。
  */
 export function isFaxElementSubtree(el: Element): boolean {
-  if (isFaxIconElement(el)) return false;
+  const idx = getActiveDomIndex(el);
+  const cache = idx ? idx.faxSubtreeCache : getStandaloneDocCache(el)?.faxSubtreeCache;
+  const cached = cache?.get(el);
+  if (cached !== undefined) return cached;
+
+  const finish = (res: boolean): boolean => {
+    cache?.set(el, res);
+    return res;
+  };
+
+  if (isFaxIconElement(el)) return finish(false);
   const tag = el.localName;
   const cls = (el.getAttribute('class') ?? '').toLowerCase();
   if (/(?:^|[\s_-])(?:tele)?(?:fax|faks)(?:$|[\s_-])/iu.test(cls)) {
-    const txt = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(txt)) return true;
+    const txt = getNormTextFullOrCached(el);
+    if (!COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(txt)) return finish(true);
   }
   if (tag === 'dd') {
     const dt = findPrecedingDtForDd(el);
     if (dt) {
-      const dtTxt = (dt.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (
-        elementContainsFaxIcon(dt) ||
-        (dtTxt && hasFaxPhoneLabel(dtTxt) && !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(dtTxt))
-      ) {
-        return true;
+      if (elementContainsFaxIcon(dt)) return finish(true);
+      const dtTxt = getNormTextFullOrCached(dt);
+      if (dtTxt && hasFaxPhoneLabel(dtTxt) && !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(dtTxt)) {
+        return finish(true);
       }
     }
-    return false;
+    return finish(false);
   }
   if (tag === 'td') {
     const prevCell = findPrecedingLabelCellForTd(el);
     if (prevCell) {
-      const prevTxt = (prevCell.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      if (elementContainsFaxIcon(prevCell)) return finish(true);
+      const prevTxt = getNormTextBounded(prevCell, 48);
       if (
-        elementContainsFaxIcon(prevCell) ||
-        (prevTxt &&
-          prevTxt.length <= 48 &&
-          !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
-          hasFaxPhoneLabel(prevTxt) &&
-          !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prevTxt))
+        prevTxt &&
+        !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
+        hasFaxPhoneLabel(prevTxt) &&
+        !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prevTxt)
       ) {
-        return true;
+        return finish(true);
       }
     }
     const colHeader = tableColumnHeaderTextForCell(el);
@@ -2583,30 +3911,26 @@ export function isFaxElementSubtree(el: Element): boolean {
       hasFaxPhoneLabel(colHeader) &&
       !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(colHeader)
     ) {
-      return true;
+      return finish(true);
     }
-    return false;
+    return finish(false);
   }
   if (tag === 'p' || tag === 'div' || tag === 'span' || tag === 'li') {
-    const ownLen = (el.textContent ?? '').replace(/\s+/gu, ' ').trim().length;
-    if (ownLen <= 120) {
-      const prevEl = el.previousElementSibling;
-      if (prevEl) {
-        if (isFaxIconElement(prevEl)) return true;
-        const prevTxt = (prevEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (
-          prevTxt &&
-          prevTxt.length <= 48 &&
-          !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
-          hasFaxPhoneLabel(prevTxt) &&
-          !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prevTxt)
-        ) {
-          return true;
-        }
+    const prevEl = el.previousElementSibling;
+    if (prevEl && getNormTextBounded(el, 120) !== null) {
+      if (isFaxIconElement(prevEl)) return finish(true);
+      const prevTxt = getNormTextBounded(prevEl, 48);
+      if (
+        prevTxt &&
+        !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
+        hasFaxPhoneLabel(prevTxt) &&
+        !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prevTxt)
+      ) {
+        return finish(true);
       }
     }
   }
-  return false;
+  return finish(false);
 }
 
 function elementHasWhatsappHint(el: Element): boolean {
@@ -2623,7 +3947,7 @@ function elementHasWhatsappHint(el: Element): boolean {
     const tag = cur.localName;
     if (tag === 'a' || tag === 'li' || tag === 'p' || tag === 'div' || tag === 'td' || tag === 'dd') {
       // 若块容器含多个并行链接（如 tel: 与 wa.me 并排在 div.member-contact 内），仅检查当前锚点自身子图标，避免把兄弟 wa.me 污染给 tel:
-      if (tag !== 'a' && cur.querySelectorAll('a').length > 1) {
+      if (tag !== 'a' && getDescAnchorCount(cur) > 1) {
         break;
       }
       for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
@@ -2652,16 +3976,15 @@ function elementIsInFaxContext(el: Element, stopAt?: Element): boolean {
     if (isFaxElementSubtree(cur)) return true;
     const cls = (cur.getAttribute('class') ?? '').toLowerCase();
     if (cls.includes('fax')) {
-      const txt = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const txt = getNormTextFullOrCached(cur);
       if (!COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(txt)) return true;
     }
     const prevEl = cur.previousElementSibling;
     if (prevEl && !checkedInlineBlock) {
       if (elementContainsFaxIcon(prevEl)) return true;
-      const prevElText = (prevEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const prevElText = getNormTextBounded(prevEl, 48);
       if (
         prevElText &&
-        prevElText.length <= 48 &&
         !/\d{6,}/u.test(prevElText.replace(/\D/gu, '')) &&
         hasFaxPhoneLabel(prevElText) &&
         !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prevElText)
@@ -2671,9 +3994,15 @@ function elementIsInFaxContext(el: Element, stopAt?: Element): boolean {
     }
     const tag = cur.localName;
     if (!checkedInlineBlock && (tag === 'li' || tag === 'p' || tag === 'div' || tag === 'td' || tag === 'dd' || tag === 'span')) {
-      const text = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      const idx = text.indexOf((el.textContent ?? '').trim());
-      const before = idx > 0 ? text.slice(Math.max(0, idx - 36), idx) : text.slice(0, 28);
+      const boundedCur = getNormTextBounded(cur, DEFAULT_DOM_TEXT_CACHE_CAP);
+      let before: string;
+      if (boundedCur !== null) {
+        const elTrim = (getNormTextBounded(el, 128) ?? (el.textContent ?? '').trim()).trim();
+        const idx = boundedCur.indexOf(elTrim);
+        before = idx > 0 ? boundedCur.slice(Math.max(0, idx - 36), idx) : boundedCur.slice(0, 28);
+      } else {
+        before = readPrecedingNormContextWithin(el, cur, 36);
+      }
       if (hasFaxPhoneLabel(before) && !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(before)) return true;
       if (tag !== 'span') checkedInlineBlock = true;
     }
@@ -2681,7 +4010,7 @@ function elementIsInFaxContext(el: Element, stopAt?: Element): boolean {
       break;
     }
   }
-  const prev = el.previousSibling?.textContent?.trim() ?? '';
+  const prev = readTrailingTrimmedText(el.previousSibling, 44);
   return Boolean(
     prev &&
       hasFaxPhoneLabel(prev.slice(-36)) &&
@@ -2693,8 +4022,7 @@ function elementIsInFaxContext(el: Element, stopAt?: Element): boolean {
 function detectImIconPrefix(el: Element): string | null {
   const tag = el.localName;
   if (tag !== 'i' && tag !== 'svg' && tag !== 'img' && tag !== 'span') return null;
-  const ownText = (el.textContent ?? '').trim();
-  if (tag === 'span' && ownText.length > 0) return null;
+  if (tag === 'span' && hasNonWhitespaceElementText(el)) return null;
   const attrs = [
     el.getAttribute('class') ?? '',
     el.getAttribute('aria-label') ?? '',
@@ -2764,8 +4092,8 @@ function findTrailingExtensionForElement(el: Element, stopAt?: Element): string 
           steps += 1;
           continue;
         }
-        const sibTxt = (sibEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (!sibTxt) {
+        const sibTxtBounded = getNormTextBounded(sibEl, 256);
+        if (sibTxtBounded === '') {
           steps += 1;
           continue;
         }
@@ -2773,8 +4101,14 @@ function findTrailingExtensionForElement(el: Element, stopAt?: Element): string 
         if (sibEl.localName === 'a' && /^(?:tel|callto):/iu.test(sibEl.getAttribute('href') ?? '')) {
           return undefined;
         }
-        if (/\d{6,}/u.test(sibTxt.replace(/\D/gu, ''))) return undefined;
-        return tryExtractFromTrailingText(sibTxt);
+        if (sibTxtBounded === null) {
+          // 超大兄弟块：仅检查前 64 字符是否以分机前缀开头，避免全子树 textContent 扫描
+          const prefixTxt = getNormTextBounded(sibEl, 64);
+          if (!prefixTxt) return undefined;
+          return tryExtractFromTrailingText(prefixTxt);
+        }
+        if (/\d{6,}/u.test(sibTxtBounded.replace(/\D/gu, ''))) return undefined;
+        return tryExtractFromTrailingText(sibTxtBounded);
       }
     }
     return undefined;
@@ -2790,13 +4124,15 @@ function findTrailingExtensionForElement(el: Element, stopAt?: Element): string 
     if (tag === 'td') {
       const nextTd = cur.nextElementSibling;
       if (nextTd && nextTd.localName === 'td') {
-        const nextTxt = (nextTd.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        const explicitExt = tryExtractStandalone(nextTxt);
-        if (explicitExt) return explicitExt;
-        const nextColHeader = tableColumnHeaderTextForCell(nextTd);
-        if (nextColHeader && EXTENSION_COLUMN_HEADER_RE.test(nextColHeader) && /^[0-9]{1,8}$/u.test(nextTxt)) {
-          const norm = normalizeContactPhoneExt(nextTxt);
-          if (norm && !/^0+$/u.test(norm)) return norm;
+        const nextTxt = getNormTextBounded(nextTd, 36);
+        if (nextTxt !== null) {
+          const explicitExt = tryExtractStandalone(nextTxt);
+          if (explicitExt) return explicitExt;
+          const nextColHeader = tableColumnHeaderTextForCell(nextTd);
+          if (nextColHeader && EXTENSION_COLUMN_HEADER_RE.test(nextColHeader) && /^[0-9]{1,8}$/u.test(nextTxt)) {
+            const norm = normalizeContactPhoneExt(nextTxt);
+            if (norm && !/^0+$/u.test(norm)) return norm;
+          }
         }
       }
       // 键值表格两行写法：`<tr><th>Phone</th><td>555-1234</td></tr><tr><th>Ext</th><td>3400</td></tr>`
@@ -2804,13 +4140,14 @@ function findTrailingExtensionForElement(el: Element, stopAt?: Element): string 
       if (tr && tr.localName === 'tr') {
         const nextTr = tr.nextElementSibling;
         if (nextTr && nextTr.localName === 'tr') {
-          const nextCells = Array.from(nextTr.children).filter(
-            (c) => c.localName === 'th' || c.localName === 'td',
-          );
+          const nextCells: Element[] = [];
+          for (let c = nextTr.firstElementChild; c; c = c.nextElementSibling) {
+            if (c.localName === 'th' || c.localName === 'td') nextCells.push(c);
+          }
           if (nextCells.length === 2) {
-            const kTxt = (nextCells[0]!.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            const vTxt = (nextCells[1]!.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            if (EXTENSION_COLUMN_HEADER_RE.test(kTxt)) {
+            const kTxt = getNormTextBounded(nextCells[0]!, 40);
+            const vTxt = getNormTextBounded(nextCells[1]!, 36);
+            if (kTxt && vTxt !== null && EXTENSION_COLUMN_HEADER_RE.test(kTxt)) {
               const explicit = tryExtractStandalone(vTxt);
               if (explicit) return explicit;
               if (/^[0-9]{1,8}$/u.test(vTxt)) {
@@ -2826,23 +4163,24 @@ function findTrailingExtensionForElement(el: Element, stopAt?: Element): string 
     if (tag === 'dd') {
       const nextDt = cur.nextElementSibling;
       if (nextDt && nextDt.localName === 'dt') {
-        const dtTxt = (nextDt.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const dtTxt = getNormTextBounded(nextDt, 40);
         const nextDd = nextDt.nextElementSibling;
-        if (nextDd && nextDd.localName === 'dd' && EXTENSION_COLUMN_HEADER_RE.test(dtTxt)) {
-          const ddTxt = (nextDd.textContent ?? '').replace(/\s+/gu, ' ').trim();
-          const explicit = tryExtractStandalone(ddTxt);
-          if (explicit) return explicit;
-          if (/^[0-9]{1,8}$/u.test(ddTxt)) {
-            const norm = normalizeContactPhoneExt(ddTxt);
-            if (norm && !/^0+$/u.test(norm)) return norm;
+        if (nextDd && nextDd.localName === 'dd' && dtTxt && EXTENSION_COLUMN_HEADER_RE.test(dtTxt)) {
+          const ddTxt = getNormTextBounded(nextDd, 36);
+          if (ddTxt !== null) {
+            const explicit = tryExtractStandalone(ddTxt);
+            if (explicit) return explicit;
+            if (/^[0-9]{1,8}$/u.test(ddTxt)) {
+              const norm = normalizeContactPhoneExt(ddTxt);
+              if (norm && !/^0+$/u.test(norm)) return norm;
+            }
           }
         }
       }
       break;
     }
     if (tag === 'span' || tag === 'p' || tag === 'div' || tag === 'li') {
-      const curTxt = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (curTxt.length <= 64) {
+      if (getNormTextBounded(cur, 64) !== null) {
         const fromWrap = scanFollowingSiblings(cur);
         if (fromWrap) return fromWrap;
       }
@@ -2880,16 +4218,83 @@ function readElementLines(
     includeFaxAndRowHints?: boolean;
     directInlineOnly?: boolean;
     skipElement?: (el: Element) => boolean;
+    maxOutputChars?: number;
   },
 ): string[] {
-  const parts: string[] = [];
   const includeWaHints = Boolean(opts?.includeWhatsappIconHints);
   const includeFaxAndRowHints = Boolean(opts?.includeFaxAndRowHints);
   const directInlineOnly = Boolean(opts?.directInlineOnly);
+  const maxOutputChars = opts?.maxOutputChars;
+  const activeIdx = getActiveDomIndex(root);
+  const budget = activeIdx?.budget;
 
   if (includeFaxAndRowHints && isFaxElementSubtree(root)) {
     return [];
   }
+
+  const parts: string[] = [];
+  const boundedLines: string[] = [];
+  const curLineParts: string[] = [];
+  let curLineRawLen = 0;
+  let nextMidlineCheckAt = (maxOutputChars ?? 0) + 2048;
+  let emittedBoundedLen = 0;
+  let abortedOverflow = false;
+
+  const flushBoundedLine = () => {
+    if (curLineParts.length === 0) return;
+    const raw = curLineParts.length === 1 ? curLineParts[0]! : curLineParts.join('');
+    curLineParts.length = 0;
+    curLineRawLen = 0;
+    nextMidlineCheckAt = (maxOutputChars ?? 0) + 2048;
+    const norm = decodeHtmlEntities(raw).normalize('NFKC').replace(/\s+/gu, ' ').trim();
+    if (!norm) return;
+    emittedBoundedLen += (boundedLines.length > 0 ? 1 : 0) + norm.length;
+    boundedLines.push(norm);
+    if (maxOutputChars !== undefined && emittedBoundedLen > maxOutputChars) {
+      abortedOverflow = true;
+    }
+  };
+
+  const pushPart = (str: string) => {
+    if (!str || abortedOverflow) return;
+    if (maxOutputChars === undefined) {
+      parts.push(str);
+      return;
+    }
+    if (str === '\n') {
+      flushBoundedLine();
+      return;
+    }
+    if (str.includes('\n')) {
+      const segs = str.split(/\r?\n/u);
+      for (let i = 0; i < segs.length; i += 1) {
+        if (abortedOverflow) return;
+        const seg = segs[i]!;
+        if (seg) {
+          curLineParts.push(seg);
+          curLineRawLen += seg.length;
+        }
+        if (i + 1 < segs.length) {
+          flushBoundedLine();
+        }
+      }
+    } else {
+      curLineParts.push(str);
+      curLineRawLen += str.length;
+    }
+    if (!abortedOverflow && curLineRawLen >= nextMidlineCheckAt) {
+      const tentativeRaw = curLineParts.length === 1 ? curLineParts[0]! : curLineParts.join('');
+      const tentativeNormLen = decodeHtmlEntities(tentativeRaw)
+        .normalize('NFKC')
+        .replace(/\s+/gu, ' ')
+        .trim().length;
+      if (emittedBoundedLen + (boundedLines.length > 0 ? 1 : 0) + tentativeNormLen > maxOutputChars + 64) {
+        abortedOverflow = true;
+      } else {
+        nextMidlineCheckAt = curLineRawLen + 2048;
+      }
+    }
+  };
 
   if (includeWaHints) {
     const rootAttrs = [
@@ -2898,51 +4303,53 @@ function readElementLines(
       root.getAttribute('data-channel') ?? '',
     ].join(' ');
     if (/(?:^|[\s_-])whatsapp(?:$|[\s_-])/iu.test(rootAttrs)) {
-      parts.push('WhatsApp: ');
+      pushPart('WhatsApp: ');
     }
   }
   if (includeFaxAndRowHints) {
     if (root.localName === 'dd') {
       const dt = findPrecedingDtForDd(root);
-      const dtText = (dt?.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (dtText && dtText.length <= 40) {
-        parts.push(`${dtText}: `);
+      const dtText = getNormTextBounded(dt, 40);
+      if (dtText) {
+        pushPart(`${dtText}: `);
       }
     } else if (root.localName === 'td') {
       const prevCell = findPrecedingLabelCellForTd(root);
       if (prevCell) {
-        const prevTxt = (prevCell.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (prevTxt && prevTxt.length <= 40 && !/\d{6,}/u.test(prevTxt.replace(/\D/gu, ''))) {
-          parts.push(`${prevTxt}: `);
+        const prevTxt = getNormTextBounded(prevCell, 40);
+        if (prevTxt && !/\d{6,}/u.test(prevTxt.replace(/\D/gu, ''))) {
+          pushPart(`${prevTxt}: `);
         }
       }
     }
   }
 
   const walk = (node: Node, isRoot = false, suppressLeadingBlockBreak = false) => {
+    if (abortedOverflow) return;
     if (node.nodeType === 3) {
       const txt = node.textContent ?? '';
-      if (txt) parts.push(txt);
+      if (txt) pushPart(txt);
       return;
     }
     if (node.nodeType !== 1) return;
+    if (budget) budget.tick('read_element_lines');
     const el = node as Element;
     const tag = el.localName;
     if (SKIP_DOM_TAGS.has(tag)) return;
     if (!isRoot && opts?.skipElement?.(el)) return;
     if (includeFaxAndRowHints && !isRoot && isFaxIconElement(el)) {
-      parts.push(' Fax: ');
+      pushPart(' Fax: ');
       if (tag === 'svg' || tag === 'img' || tag === 'i') return;
     }
     if (includeFaxAndRowHints && !isRoot && isFaxElementSubtree(el)) return;
     if (tag === 'br') {
-      parts.push('\n');
+      pushPart('\n');
       return;
     }
     if (includeWaHints && !isRoot) {
       const imHint = detectImIconPrefix(el);
       if (imHint) {
-        parts.push(imHint);
+        pushPart(imHint);
         if (tag === 'svg' || tag === 'img' || tag === 'i') return;
       }
     }
@@ -2954,25 +4361,27 @@ function readElementLines(
         el.getAttribute('data-channel') ?? '',
       ].join(' ');
       if (/whatsapp/iu.test(aWaAttrs)) {
-        parts.push(' WhatsApp: ');
+        pushPart(' WhatsApp: ');
       }
     }
-    const isBlock = BLOCK_LINE_TAGS.has(tag) || /^h[1-6]$/u.test(tag);
+    const isBlock = BLOCK_LINE_TAGS.has(tag) || isHeadingTagName(tag);
     if (!isRoot && directInlineOnly && isBlock) {
-      parts.push('\n');
+      pushPart('\n');
       return;
     }
     // B4 + fix3：在传真/行上下文模式下，把 `<dt>/<dd>` 与同行 `<th>/<td>` 保留为同一逻辑行，
     // 跳过已识别传真子树，并把跨单元格分机列（`<td>x 3400</td>` 或 `<th>Ext.</th>` 下的 `<td>3400</td>`）无缝并入同一行。
     if (includeFaxAndRowHints && !isRoot) {
       if (tag === 'dt') {
-        parts.push('\n');
-        for (let child = el.firstChild; child; child = child.nextSibling) walk(child, false, true);
+        pushPart('\n');
+        for (let child = el.firstChild; child && !abortedOverflow; child = child.nextSibling) {
+          walk(child, false, true);
+        }
         const nextSib = el.nextElementSibling;
         if (nextSib && nextSib.localName === 'dd') {
-          parts.push(': ');
+          pushPart(': ');
         } else {
-          parts.push('\n');
+          pushPart('\n');
         }
         return;
       }
@@ -2980,52 +4389,53 @@ function readElementLines(
         const prevSib = el.previousElementSibling;
         if (prevSib && prevSib.localName === 'dd') {
           const dt = findPrecedingDtForDd(el);
-          const dtText = (dt?.textContent ?? '').replace(/\s+/gu, ' ').trim();
-          parts.push('\n');
-          if (dtText && dtText.length <= 40) parts.push(`${dtText}: `);
+          const dtText = getNormTextBounded(dt, 40);
+          pushPart('\n');
+          if (dtText) pushPart(`${dtText}: `);
         }
         let firstChild = true;
-        for (let child = el.firstChild; child; child = child.nextSibling) {
+        for (let child = el.firstChild; child && !abortedOverflow; child = child.nextSibling) {
           walk(child, false, firstChild);
           if (child.nodeType === 1 || (child.nodeType === 3 && (child.textContent ?? '').trim())) {
             firstChild = false;
           }
         }
-        parts.push('\n');
+        pushPart('\n');
         return;
       }
       if (tag === 'td' || tag === 'th') {
-        const ownTxt = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (!ownTxt) return;
+        if (!hasNonWhitespaceElementText(el)) return;
+        const ownTxtShort = getNormTextBounded(el, 48);
         const colHeader = tag === 'td' ? tableColumnHeaderTextForCell(el) : '';
         // 跨单元格分机无缝衔接：如 `<td>(555) 123-4567</td><td>x 3400</td>` 或 `<th>Ext.</th>` + `<td>3400</td>`
-        if (tag === 'td' && ownTxt && STANDALONE_EXT_VALUE_RE.test(ownTxt)) {
-          parts.push(` ${ownTxt}`);
+        if (tag === 'td' && ownTxtShort && STANDALONE_EXT_VALUE_RE.test(ownTxtShort)) {
+          pushPart(` ${ownTxtShort}`);
           return;
         }
         if (
           tag === 'td' &&
           colHeader &&
           EXTENSION_COLUMN_HEADER_RE.test(colHeader) &&
-          /^[0-9]{1,8}$/u.test(ownTxt)
+          ownTxtShort !== null &&
+          /^[0-9]{1,8}$/u.test(ownTxtShort)
         ) {
-          parts.push(` ext. ${ownTxt}`);
+          pushPart(` ext. ${ownTxtShort}`);
           return;
         }
         const prevCell = el.previousElementSibling;
         if (prevCell && (prevCell.localName === 'td' || prevCell.localName === 'th')) {
-          const prevTxt = (prevCell.textContent ?? '').replace(/\s+/gu, ' ').trim();
-          if (/^[:：\-–—]+$/u.test(ownTxt)) {
+          if (ownTxtShort !== null && /^[:：\-–—]+$/u.test(ownTxtShort)) {
             return;
           }
-          if (prevTxt && prevTxt.length <= 40 && !/\d{6,}/u.test(prevTxt.replace(/\D/gu, ''))) {
-            parts.push(': ');
+          const prevTxt = getNormTextBounded(prevCell, 40);
+          if (prevTxt && !/\d{6,}/u.test(prevTxt.replace(/\D/gu, ''))) {
+            pushPart(': ');
           } else {
-            parts.push(' | ');
+            pushPart(' | ');
           }
         }
         let firstChild = true;
-        for (let child = el.firstChild; child; child = child.nextSibling) {
+        for (let child = el.firstChild; child && !abortedOverflow; child = child.nextSibling) {
           walk(child, false, firstChild);
           if (child.nodeType === 1 || (child.nodeType === 3 && (child.textContent ?? '').trim())) {
             firstChild = false;
@@ -3035,13 +4445,18 @@ function readElementLines(
       }
     }
 
-    if (isBlock && !isRoot && !suppressLeadingBlockBreak) parts.push('\n');
-    for (let child = el.firstChild; child; child = child.nextSibling) {
+    if (isBlock && !isRoot && !suppressLeadingBlockBreak) pushPart('\n');
+    for (let child = el.firstChild; child && !abortedOverflow; child = child.nextSibling) {
       walk(child, false, false);
     }
-    if (isBlock && !isRoot) parts.push('\n');
+    if (isBlock && !isRoot) pushPart('\n');
   };
   walk(root, true, true);
+  if (maxOutputChars !== undefined) {
+    if (abortedOverflow) return [];
+    flushBoundedLine();
+    return abortedOverflow ? [] : boundedLines;
+  }
   return parts
     .join('')
     .split(/\r?\n/u)
@@ -3072,7 +4487,7 @@ function resolveHrefSafe(rawHref: string | null, pageUrl: string): string | null
   }
 }
 
-function extractLocalLabelForAnchor(anchor: Element, container: Element): string {
+function extractLocalLabelForAnchor(anchor: Element, container: Element | null): string {
   const parts: string[] = [];
   const aria = anchor.getAttribute('aria-label');
   const title = anchor.getAttribute('title');
@@ -3081,24 +4496,28 @@ function extractLocalLabelForAnchor(anchor: Element, container: Element): string
   if (title) parts.push(title);
   if (cls) parts.push(cls);
 
-  const prev = anchor.previousSibling?.textContent?.trim();
-  if (prev) parts.push(prev.slice(-36));
+  const prev = readTrailingTrimmedText(anchor.previousSibling, 36);
+  if (prev) parts.push(prev);
   const prevEl = anchor.previousElementSibling;
   if (prevEl && prevEl.localName !== 'a') {
-    const prevElText = (prevEl.textContent ?? '').trim();
-    if (prevElText && prevElText.length <= 40) parts.push(prevElText);
+    const prevNorm = getNormTextBounded(prevEl, 40);
+    if (prevNorm) {
+      const prevElText =
+        getRawTextLenBounded(prevEl, 120) <= 120 ? (prevEl.textContent ?? '').trim() : prevNorm;
+      if (prevElText && prevElText.length <= 40) parts.push(prevElText);
+    }
   }
 
   if (
     anchor.parentElement &&
     anchor.parentElement !== container &&
-    anchor.parentElement.querySelectorAll('a').length <= 1
+    getDescAnchorCount(anchor.parentElement) <= 1
   ) {
-    const parentText = (anchor.parentElement.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (parentText.length <= 90) parts.push(parentText);
+    const parentText = getNormTextBounded(anchor.parentElement, 90);
+    if (parentText !== null) parts.push(parentText);
   }
-  const ownText = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
-  if (ownText.length <= 60) parts.push(ownText);
+  const ownText = getNormTextBounded(anchor, 60);
+  if (ownText !== null) parts.push(ownText);
   return parts.join(' ');
 }
 
@@ -3205,6 +4624,7 @@ function collectJsonLdGraphFromDocument(
   document: Document,
   pageUrl: string,
   pageKind?: StructuredHtmlContactExtractionInput['pageKind'],
+  precomputedScripts?: readonly Element[],
 ): CollectedJsonLdGraph {
   const allNodes: Record<string, unknown>[] = [];
   const orgAffiliatedNodes = new Set<Record<string, unknown>>();
@@ -3281,7 +4701,9 @@ function collectJsonLdGraphFromDocument(
     }
   };
 
-  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+  const scripts =
+    precomputedScripts ?? Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+  for (const script of scripts) {
     const raw = script.textContent?.trim();
     if (!raw || raw.length > 250_000) continue;
     try {
@@ -3348,9 +4770,18 @@ export function extractEligibleJsonLdPersonNodesFromHtml(
   if (!html || !html.toLowerCase().includes('ld+json')) return [];
   const bounded =
     html.length > MAX_HTML_SCAN_CHARS ? html.slice(0, MAX_HTML_SCAN_CHARS) : html;
-  const { document } = parseHTML(bounded);
-  return collectJsonLdGraphFromDocument(document as unknown as Document, pageUrl, pageKind)
-    .eligiblePersonNodes;
+  const document = parseHtmlDocumentSafe(bounded, pageUrl, html.length);
+  if (!document) return [];
+  try {
+    return collectJsonLdGraphFromDocument(document, pageUrl, pageKind).eligiblePersonNodes;
+  } catch (err) {
+    logExtractorSafetyAbort('runtime_error', {
+      host: sanitizeHostForLog(pageUrl),
+      htmlChars: html.length,
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
+    return [];
+  }
 }
 
 function stringListFromUnknown(raw: unknown): string[] {
@@ -3401,48 +4832,156 @@ function isCompanyLabeledWhatsappText(rawLabel: string): boolean {
 
 function extractOwnWhatsappLabelForAnchor(anchor: Element, stopAt?: Element): string {
   const parts: string[] = [];
-  const ownText = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
-  if (ownText && ownText.length <= 60) parts.push(ownText);
+  const ownText = getNormTextBounded(anchor, 60);
+  if (ownText) parts.push(ownText);
   const aria = anchor.getAttribute('aria-label');
   const title = anchor.getAttribute('title');
   if (aria) parts.push(aria);
   if (title) parts.push(title);
-  const prev = anchor.previousSibling?.textContent?.trim();
-  if (prev) parts.push(prev.slice(-36));
+  const prev = readTrailingTrimmedText(anchor.previousSibling, 36);
+  if (prev) parts.push(prev);
   const prevEl = anchor.previousElementSibling;
-  if (prevEl && prevEl.localName !== 'a' && !/^h[1-6]$/u.test(prevEl.localName)) {
-    const prevElText = (prevEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (prevElText && prevElText.length <= 40) parts.push(prevElText);
+  if (prevEl && prevEl.localName !== 'a' && !isHeadingTagName(prevEl.localName)) {
+    const prevElText = getNormTextBounded(prevEl, 40);
+    if (prevElText) parts.push(prevElText);
   }
   const parent = anchor.parentElement;
   if (
     parent &&
     parent !== stopAt &&
     (parent.localName === 'p' || parent.localName === 'li' || parent.localName === 'td' || parent.localName === 'dd' || parent.localName === 'span') &&
-    parent.querySelectorAll('a').length <= 1
+    getDescAnchorCount(parent) <= 1
   ) {
-    const parentText = (parent.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (parentText.length <= 80) parts.push(parentText);
+    const parentText = getNormTextBounded(parent, 80);
+    if (parentText !== null) parts.push(parentText);
   }
   return parts.join(' ');
 }
 
-function queryAllAcrossRoots(roots: readonly Element[], selector: string): Element[] {
+function collectAcrossRootsFast(
+  roots: readonly Element[],
+  predicate: (el: Element) => boolean,
+  requiredSubMask = 0,
+): Element[] {
   const out: Element[] = [];
   const seen = new Set<Element>();
+  const idx = roots.length > 0 ? getActiveDomIndex(roots[0]) : undefined;
   for (const root of roots) {
-    if (root.matches?.(selector) && !seen.has(root)) {
-      seen.add(root);
-      out.push(root);
+    if (requiredSubMask !== 0 && idx) {
+      const info = idx.nodes.get(root);
+      if (info && ((info.selfMask | info.descMask) & requiredSubMask) === 0) continue;
     }
-    for (const el of root.querySelectorAll(selector)) {
-      if (!seen.has(el)) {
-        seen.add(el);
-        out.push(el);
+    const stack: Element[] = [root];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      if (predicate(cur)) out.push(cur);
+      if (requiredSubMask !== 0 && idx) {
+        const cInfo = idx.nodes.get(cur);
+        if (cInfo && (cInfo.descMask & requiredSubMask) === 0) continue;
+      }
+      for (let c = cur.lastElementChild; c; c = c.previousElementSibling) {
+        stack.push(c);
       }
     }
   }
   return out;
+}
+
+function findFirstDescendantFast(
+  root: Element,
+  predicate: (el: Element) => boolean,
+  requiredSubMask = 0,
+): Element | null {
+  const idx = getActiveDomIndex(root);
+  if (requiredSubMask !== 0 && idx) {
+    const info = idx.nodes.get(root);
+    if (info && (info.descMask & requiredSubMask) === 0) return null;
+  }
+  const stack: Element[] = [];
+  for (let c = root.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (predicate(cur)) return cur;
+    if (requiredSubMask !== 0 && idx) {
+      const cInfo = idx.nodes.get(cur);
+      if (cInfo && (cInfo.descMask & requiredSubMask) === 0) continue;
+    }
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  }
+  return null;
+}
+
+function collectDescendantsFast(
+  root: Element,
+  predicate: (el: Element) => boolean,
+  requiredSubMask = 0,
+): Element[] {
+  const idx = getActiveDomIndex(root);
+  if (requiredSubMask !== 0 && idx) {
+    const info = idx.nodes.get(root);
+    if (info && (info.descMask & requiredSubMask) === 0) return [];
+  }
+  const out: Element[] = [];
+  const stack: Element[] = [];
+  for (let c = root.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (predicate(cur)) out.push(cur);
+    if (requiredSubMask !== 0 && idx) {
+      const cInfo = idx.nodes.get(cur);
+      if (cInfo && (cInfo.descMask & requiredSubMask) === 0) continue;
+    }
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+  }
+  return out;
+}
+
+function isAnchorWithHref(el: Element): boolean {
+  return el.localName === 'a' && el.getAttribute('href') !== null;
+}
+
+function isMailtoAnchor(el: Element): boolean {
+  if (el.localName !== 'a') return false;
+  const href = el.getAttribute('href');
+  return href !== null && (href.startsWith('mailto:') || href.startsWith('MAILTO:'));
+}
+
+function hasCfEmailAttr(el: Element): boolean {
+  return el.getAttribute('data-cfemail') !== null;
+}
+
+function isNameSelectorEl(el: Element): boolean {
+  const tag = el.localName;
+  if (
+    isHeadingTagName(tag) ||
+    tag === 'strong' ||
+    tag === 'b' ||
+    tag === 'dt' ||
+    el.getAttribute('itemprop') === 'name'
+  ) {
+    return true;
+  }
+  const cls = el.getAttribute('class') ?? '';
+  return cls !== '' && (hasCssClassToken(cls, 'name') || hasCssClassToken(cls, 'fn') || cls.includes('name'));
+}
+
+function isTitleSelectorEl(el: Element): boolean {
+  if (el.getAttribute('itemprop') === 'jobTitle') return true;
+  const cls = el.getAttribute('class') ?? '';
+  return (
+    cls !== '' &&
+    (cls.includes('title') ||
+      cls.includes('role') ||
+      cls.includes('position') ||
+      cls.includes('funktion'))
+  );
+}
+
+function isLeadingHeadingTag(el: Element): boolean {
+  const tag = el.localName;
+  return isHeadingTagName(tag) || tag === 'strong' || tag === 'b' || tag === 'dt';
 }
 
 function readLinesAcrossRoots(
@@ -3462,16 +5001,16 @@ function isNonPersonHeadingContactSubBlock(
   companyNorm: string | null,
 ): boolean {
   const tag = sub.localName;
-  if (!['p', 'li', 'div', 'section', 'tr', 'dd'].includes(tag)) return false;
-  const rawText = (sub.textContent ?? '').replace(/\s+/gu, ' ').trim();
-  if (!rawText || rawText.length > 260) return false;
+  if (!SUBBLOCK_TAGS.has(tag)) return false;
+  const rawText = getNormTextBounded(sub, 260);
+  if (!rawText) return false;
   if (!cardHasDirectContactChannel(sub, rawText)) return false;
 
-  const leadingHeading = sub.querySelector('h1, h2, h3, h4, h5, h6, strong, b, dt');
+  const leadingHeading = findFirstDescendantFast(sub, isLeadingHeadingTag, BIT_HEADING_EL);
   if (!leadingHeading) return false;
   // 标题必须位于子块靠前位置
-  const headingText = (leadingHeading.textContent ?? '').replace(/\s+/gu, ' ').trim();
-  if (!headingText || headingText.length < 2 || headingText.length > 64) return false;
+  const headingText = getNormTextBounded(leadingHeading, 64);
+  if (!headingText || headingText.length < 2) return false;
   if (!rawText.startsWith(headingText)) return false;
   // 若该标题本身是合法自然人名、称谓+姓或 CJK 人名，则不是非人名部门标题
   if (validateCardPersonName(headingText, companyNorm)) return false;
@@ -3491,9 +5030,10 @@ const TABLE_ROW_FUNCTIONAL_DEPT_RE =
   /^(?:einkauf|vertrieb|verkauf|gesch[äa]ftsleitung|buchhaltung|personal|technik|service|support|export|import|purchasing|procurement|sales|marketing|management|administration|finance|accounting|logistics|operations|engineering|ventas|compras|comercial|direction|achats|ventes|acquisti|vendite|sprzeda[żz]|zakupy|handel|sat[ıi][şs]|sat[ıi]nalma)$/iu;
 
 function hasTableRowFunctionalRoleCell(tr: Element): boolean {
-  for (const cell of tr.querySelectorAll('td, th')) {
-    const txt = (cell.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (txt && txt.length <= 40 && TABLE_ROW_FUNCTIONAL_DEPT_RE.test(txt)) {
+  const cells = collectDescendantsFast(tr, (el) => el.localName === 'td' || el.localName === 'th');
+  for (const cell of cells) {
+    const txt = getNormTextBounded(cell, 40);
+    if (txt && TABLE_ROW_FUNCTIONAL_DEPT_RE.test(txt)) {
       return true;
     }
   }
@@ -3506,34 +5046,35 @@ function isElementInsideNonPersonField(el: Element, stopRoots?: ReadonlySet<Elem
   if (detectStructuredNameSource(el) !== null || el.getAttribute('itemprop') === 'jobTitle') {
     return false;
   }
-  if (
-    el.localName === 'button' ||
-    el.closest('button, [role="button"], a[href^="mailto:"], a[href^="tel:"]')
-  ) {
-    return true;
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    const cTag = cur.localName;
+    if (cTag === 'button' || cur.getAttribute('role') === 'button') return true;
+    if (cTag === 'a') {
+      const h = cur.getAttribute('href');
+      if (h && (h.startsWith('mailto:') || h.startsWith('tel:'))) return true;
+    }
   }
   const ownCls = `${el.getAttribute('class') ?? ''} ${el.getAttribute('id') ?? ''}`.trim();
   if (ownCls && NON_PERSON_FIELD_CLASS_RE.test(ownCls)) return true;
 
   const prevEl = el.previousElementSibling;
   if (prevEl) {
-    const prevTxt = (prevEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (prevTxt && prevTxt.length <= 40 && NON_PERSON_FIELD_LABEL_RE.test(prevTxt)) {
+    const prevTxt = getNormTextBounded(prevEl, 40);
+    if (prevTxt && NON_PERSON_FIELD_LABEL_RE.test(prevTxt)) {
       return true;
     }
   }
   if (el.localName === 'dd') {
     const dt = findPrecedingDtForDd(el);
-    const dtTxt = (dt?.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (dtTxt && dtTxt.length <= 40 && NON_PERSON_FIELD_LABEL_RE.test(dtTxt)) {
+    const dtTxt = getNormTextBounded(dt, 40);
+    if (dtTxt && NON_PERSON_FIELD_LABEL_RE.test(dtTxt)) {
       return true;
     }
   }
   const parent = el.parentElement;
   if (parent && (!stopRoots || !stopRoots.has(parent))) {
     const parentCls = `${parent.getAttribute('class') ?? ''} ${parent.getAttribute('id') ?? ''}`.trim();
-    const parentTextLen = (parent.textContent ?? '').length;
-    if (parentCls && parentTextLen <= 140 && NON_PERSON_FIELD_CLASS_RE.test(parentCls)) {
+    if (parentCls && getRawTextLenBounded(parent, 140) <= 140 && NON_PERSON_FIELD_CLASS_RE.test(parentCls)) {
       return true;
     }
   }
@@ -3541,15 +5082,22 @@ function isElementInsideNonPersonField(el: Element, stopRoots?: ReadonlySet<Elem
 }
 
 function detectStructuredNameSource(el: Element): 'hcard_fn' | null {
-  if (
-    el.getAttribute('itemprop') === 'name' &&
-    Boolean(el.closest('[itemtype$="/Person"], [itemtype$="/person"]'))
-  ) {
-    return 'hcard_fn';
+  if (el.getAttribute('itemprop') === 'name') {
+    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+      const it = cur.getAttribute('itemtype');
+      if (it && (it.endsWith('/Person') || it.endsWith('/person'))) {
+        return 'hcard_fn';
+      }
+    }
   }
   const cls = el.getAttribute('class') ?? '';
-  if (/(?:^|\s)(?:fn|p-name)(?:$|\s)/iu.test(cls) && Boolean(el.closest('.vcard, .h-card'))) {
-    return 'hcard_fn';
+  if (cls && /(?:^|\s)(?:fn|p-name)(?:$|\s)/iu.test(cls)) {
+    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+      const c = cur.getAttribute('class') ?? '';
+      if (c && (hasCssClassToken(c, 'vcard') || hasCssClassToken(c, 'h-card'))) {
+        return 'hcard_fn';
+      }
+    }
   }
   return null;
 }
@@ -3588,15 +5136,17 @@ function analyzeCardSlotsAcrossRoots(
     const local = canonical.split('@')[0]?.toLowerCase().replace(/[^a-z0-9]/gu, '') ?? '';
     if (local.length >= 5) cardPersonalEmailLocals.push(local);
   };
-  for (const a of queryAllAcrossRoots(roots, 'a[href^="mailto:"], a[href^="MAILTO:"]')) {
+  for (const a of collectAcrossRootsFast(roots, isMailtoAnchor, BIT_MAILTO_OR_CFEMAIL)) {
     collectPersonalEmailLocal(a.getAttribute('href') ?? '');
   }
-  for (const cf of queryAllAcrossRoots(roots, '[data-cfemail]')) {
+  for (const cf of collectAcrossRootsFast(roots, hasCfEmailAttr, BIT_MAILTO_OR_CFEMAIL)) {
     const decoded = decodeCfEmail(cf.getAttribute('data-cfemail') ?? '');
     if (decoded) collectPersonalEmailLocal(decoded);
   }
   for (const root of roots) {
-    const txt = (root.textContent ?? '').slice(0, 1200);
+    const boundedRootTxt = getNormTextBounded(root, 1200);
+    const txt = boundedRootTxt !== null ? boundedRootTxt : (root.textContent ?? '').slice(0, 1200);
+    if (!txt.includes('@')) continue;
     STRICT_EMAIL_RE.lastIndex = 0;
     for (const m of txt.matchAll(STRICT_EMAIL_RE)) {
       collectPersonalEmailLocal(m[1]!);
@@ -3728,23 +5278,20 @@ function analyzeCardSlotsAcrossRoots(
   };
 
   // 1) 优先扫描语义姓名节点与标题节点（同时做宽口径竞争人名检测；跳过按钮与非人名字段）
-  const nameSelectors = queryAllAcrossRoots(
-    roots,
-    '[itemprop="name"], h1, h2, h3, h4, h5, h6, strong, b, dt, .name, .fn, [class*="name"]',
-  );
+  const nameSelectors = collectAcrossRootsFast(roots, isNameSelectorEl, BIT_NAME_CANDIDATE);
   for (const el of nameSelectors) {
     if (isElementInsideNonPersonField(el, rootSet)) continue;
     const cls = el.getAttribute('class') ?? '';
     const isStrongNameTag =
       el.getAttribute('itemprop') === 'name' ||
-      /^h[1-6]$/u.test(el.localName) ||
+      isHeadingTagName(el.localName) ||
       el.localName === 'strong' ||
       el.localName === 'b' ||
       el.localName === 'dt' ||
       PERSON_NAME_CLASS_RE.test(cls);
     if (!isStrongNameTag) continue;
-    const txt = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!txt || txt.length > 90) continue;
+    const txt = getNormTextBounded(el, 90);
+    if (!txt) continue;
     // <strong> / <b> 若是字段标签（以 ":" 结尾或紧跟 ":"）或嵌在正文句子中间（前面已有非空文本/节点），绝不当作人名标题
     if (el.localName === 'strong' || el.localName === 'b') {
       if (txt.endsWith(':')) continue;
@@ -3753,9 +5300,12 @@ function analyzeCardSlotsAcrossRoots(
       const parent = el.parentElement;
       if (parent && ['p', 'li', 'dd', 'td', 'div', 'span'].includes(parent.localName)) {
         let hasLeadingContent = false;
-        for (const sib of Array.from(parent.childNodes)) {
+        for (let sib = parent.firstChild; sib; sib = sib.nextSibling) {
           if (sib === el) break;
-          if ((sib.nodeType === 3 || sib.nodeType === 1) && (sib.textContent ?? '').trim()) {
+          if (
+            (sib.nodeType === 3 && (sib.textContent ?? '').trim()) ||
+            (sib.nodeType === 1 && hasNonWhitespaceElementText(sib as Element))
+          ) {
             hasLeadingContent = true;
             break;
           }
@@ -3764,15 +5314,19 @@ function analyzeCardSlotsAcrossRoots(
       }
     }
     // 处理标题内多 <span> 并列形态（如 `<h3><span>Maurine BROUARD</span> <span>Directrice</span></h3>`）
-    if (/^h[1-6]$/u.test(el.localName)) {
-      const childSpans = Array.from(el.children).filter(
-        (c) => c.localName === 'span' && (c.textContent ?? '').trim().length >= 2,
-      );
+    if (isHeadingTagName(el.localName)) {
+      const childSpans: Element[] = [];
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'span') {
+          const st = getNormTextBounded(c, 128);
+          if (st === null || st.length >= 2) childSpans.push(c);
+        }
+      }
       if (childSpans.length >= 2) {
-        const firstSpanTxt = (childSpans[0]!.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const firstSpanTxt = getNormTextFullOrCached(childSpans[0]!);
         const restSpanTxt = childSpans
           .slice(1)
-          .map((c) => (c.textContent ?? '').replace(/\s+/gu, ' ').trim())
+          .map((c) => getNormTextFullOrCached(c))
           .join(' ');
         if (tryAddName(firstSpanTxt, el)) {
           if (!titleCandidate && restSpanTxt) titleCandidate = restSpanTxt;
@@ -3796,18 +5350,15 @@ function analyzeCardSlotsAcrossRoots(
 
   // 2) 扫描语义职位节点
   const knownTitleLines = new Set<string>();
-  const titleEls = queryAllAcrossRoots(
-    roots,
-    '[itemprop="jobTitle"], [class*="title"], [class*="role"], [class*="position"], [class*="funktion"]',
-  );
+  const titleEls = collectAcrossRootsFast(roots, isTitleSelectorEl, BIT_TITLE_CANDIDATE);
   for (const el of titleEls) {
     if (el === primaryNameEl) continue;
     if (isElementInsideNonPersonField(el, rootSet)) continue;
     const cls = el.getAttribute('class') ?? '';
     const isSchemaJobTitle = el.getAttribute('itemprop') === 'jobTitle';
     if (!isSchemaJobTitle && !PERSON_TITLE_CLASS_RE.test(cls)) continue;
-    const txt = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (txt && txt.length >= 2 && txt.length <= 96) {
+    const txt = getNormTextBounded(el, 96);
+    if (txt && txt.length >= 2) {
       knownTitleLines.add(txt.toLowerCase());
       if (isSchemaJobTitle) hasExplicitPersonEvidence = true;
       if (!titleCandidate) titleCandidate = txt;
@@ -3936,14 +5487,14 @@ function analyzeCardSlotsAcrossRoots(
   // 4) 检测内部以非人名部门/热线标题开头且含联系方式的子块（B1），以及提及他人的汇报/协作句（D3）
   const nonPersonHeadingSubBlocks: Element[] = [];
   for (const root of roots) {
-    for (const sub of root.querySelectorAll('p, li, div, section, tr, dd')) {
-      if (sub === root) continue;
+    const subs = collectDescendantsFast(root, (el) => SUBBLOCK_TAGS.has(el.localName), BIT_SUBBLOCK_TAG);
+    for (const sub of subs) {
       if (isNonPersonHeadingContactSubBlock(sub, companyNorm)) {
         nonPersonHeadingSubBlocks.push(sub);
         continue;
       }
-      const subText = (sub.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (subText.length <= 220 && THIRD_PARTY_RELATION_SUBBLOCK_RE.test(subText)) {
+      const subText = getNormTextBounded(sub, 220);
+      if (subText !== null && THIRD_PARTY_RELATION_SUBBLOCK_RE.test(subText)) {
         nonPersonHeadingSubBlocks.push(sub);
       }
     }
@@ -3961,9 +5512,19 @@ function analyzeCardSlotsAcrossRoots(
 }
 
 function cardHasSocialProfileLink(el: Element): boolean {
+  const idx = getActiveDomIndex(el);
+  if (idx) {
+    const info = idx.nodes.get(el);
+    if (info) return (info.descMask & BIT_SOCIAL_PROFILE_LINK) !== 0;
+  }
+  const pageBaseUrl = idx?.pageBaseUrl;
   return Boolean(
-    el.querySelector(
-      'a[href*="instagram.com/"], a[href*="instagr.am/"], a[href*="x.com/"], a[href*="twitter.com/"], a[href*="facebook.com/"], a[href*="fb.com/"], a[href*="tiktok.com/"], a[href*="vk.com/"]',
+    findFirstDescendantFast(
+      el,
+      (cur) =>
+        cur.localName === 'a' &&
+        matchesSocialProfileSelector('a', cur.getAttribute('href'), pageBaseUrl),
+      BIT_SOCIAL_PROFILE_LINK,
     ),
   );
 }
@@ -3986,9 +5547,21 @@ function looksLikeUnverifiedPersonRoleCard(
   if (isNonPersonHeadingContactSubBlock(el, companyNorm)) return false;
 
   let nameHeadingText = '';
-  for (const cand of el.querySelectorAll('h1, h2, h3, h4, h5, h6, strong, b, .name, .fn, [itemprop="name"]')) {
-    const txt = (cand.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!txt || txt.length < 4 || txt.length > 64) continue;
+  const nameCands = collectDescendantsFast(
+    el,
+    (cand) => {
+      const tag = cand.localName;
+      if (isHeadingTagName(tag) || tag === 'strong' || tag === 'b' || cand.getAttribute('itemprop') === 'name') {
+        return true;
+      }
+      const c = cand.getAttribute('class') ?? '';
+      return c !== '' && (hasCssClassToken(c, 'name') || hasCssClassToken(c, 'fn'));
+    },
+    BIT_NAME_CANDIDATE,
+  );
+  for (const cand of nameCands) {
+    const txt = getNormTextBounded(cand, 64);
+    if (!txt || txt.length < 4) continue;
     if (/[0-9@/\\|<>?!&+=*#%$€£]/u.test(txt)) continue;
     const stripped = txt.replace(/\s*[(（][^()（）]{1,24}[)）]\s*$/u, '').trim();
     if (!stripped) continue;
@@ -4010,10 +5583,17 @@ function looksLikeUnverifiedPersonRoleCard(
   if (!nameHeadingText) return false;
 
   // 检查同卡片内是否存在独立的职位或角色说明行（支持多语种角色词与语义职位节点；先剥离邮箱/URL）
-  for (const roleEl of el.querySelectorAll('[itemprop="jobTitle"], [class*="role"], [class*="position"], [class*="title"], p, span, div')) {
-    if (roleEl === el) continue;
-    const rTxt = (roleEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!rTxt || rTxt.length < 3 || rTxt.length > 160) continue;
+  const roleCands = collectDescendantsFast(el, (roleEl) => {
+    const tag = roleEl.localName;
+    if (tag === 'p' || tag === 'span' || tag === 'div' || roleEl.getAttribute('itemprop') === 'jobTitle') {
+      return true;
+    }
+    const c = roleEl.getAttribute('class') ?? '';
+    return c !== '' && (c.includes('role') || c.includes('position') || c.includes('title'));
+  });
+  for (const roleEl of roleCands) {
+    const rTxt = getNormTextBounded(roleEl, 160);
+    if (!rTxt || rTxt.length < 3) continue;
     if (rTxt.toLowerCase() === nameHeadingText) continue;
     if (hasExplicitCorporateOrDepartmentPhoneLabel(rTxt)) continue;
     const roleCheckTxt = stripEmailsAndUrlsForRoleCheck(rTxt);
@@ -4025,9 +5605,16 @@ function looksLikeUnverifiedPersonRoleCard(
 }
 
 function cardHasDirectContactChannel(el: Element, text: string): boolean {
-  if (
-    el.querySelector(
-      'a[href^="mailto:"], a[href^="tel:"], a[href*="wa.me"], a[href*="whatsapp.com"], a[href^="whatsapp:"], a[href*="linkedin.com/in/"], a[href*="xing.com/profile/"], a[href*="t.me/"], a[href*="zalo.me/"], a[href*="line.me/"], a[href*="lin.ee/"], [data-cfemail]',
+  const idx = getActiveDomIndex(el);
+  const info = idx?.nodes.get(el);
+  if (info) {
+    if ((info.descMask & BIT_DIRECT_CHANNEL_EL) !== 0) return true;
+  } else if (
+    findFirstDescendantFast(
+      el,
+      (cur) =>
+        matchesDirectChannelSelector(cur.localName, cur.getAttribute('href'), cur, idx?.pageBaseUrl),
+      BIT_DIRECT_CHANNEL_EL,
     )
   ) {
     return true;
@@ -4102,7 +5689,7 @@ function extractPhonesInRoots(
   };
 
   // 1) DOM tel: 与 wa.me/whatsapp 链接（保真 RFC 3966 ;ext= 与紧邻标签，避免纯 wa.me 链接文字被重复当成 phone）
-  for (const a of queryAllAcrossRoots(roots, 'a[href]')) {
+  for (const a of collectAcrossRootsFast(roots, isAnchorWithHref)) {
     if (isExcluded(a)) continue;
     const href = a.getAttribute('href')?.trim() ?? '';
     if (!href) continue;
@@ -4328,12 +5915,12 @@ function buildPersonCardFromDomRoots(
   };
 
   // 卡片内邮箱（mailto: + cfemail + 文本）
-  for (const a of queryAllAcrossRoots(roots, 'a[href^="mailto:"], a[href^="MAILTO:"]')) {
+  for (const a of collectAcrossRootsFast(roots, isMailtoAnchor, BIT_MAILTO_OR_CFEMAIL)) {
     if (isExcluded(a)) continue;
     const href = a.getAttribute('href') ?? '';
     addPersonalOrRoleEmail(href);
   }
-  for (const cf of queryAllAcrossRoots(roots, '[data-cfemail]')) {
+  for (const cf of collectAcrossRootsFast(roots, hasCfEmailAttr, BIT_MAILTO_OR_CFEMAIL)) {
     if (isExcluded(cf)) continue;
     const decoded = decodeCfEmail(cf.getAttribute('data-cfemail') ?? '');
     if (decoded) addPersonalOrRoleEmail(decoded);
@@ -4447,7 +6034,7 @@ function buildPersonCardFromDomRoots(
 
   const ownerNameKey = nameDedupeKey(fullName);
   const ownerCompanyNorm = ctx.companyName ? normalizeCompanyName(ctx.companyName) : null;
-  for (const a of queryAllAcrossRoots(roots, 'a[href]')) {
+  for (const a of collectAcrossRootsFast(roots, isAnchorWithHref)) {
     if (isExcluded(a)) continue;
     const resolved = resolveHrefSafe(a.getAttribute('href'), ctx.pageUrl);
     if (!resolved || /^(?:mailto|tel):/iu.test(resolved)) continue;
@@ -4628,7 +6215,90 @@ function partitionFlatContainerByHeadings(container: Element): Element[][] | nul
 export function extractStructuredChannelsAndPeopleFromDocument(
   document: Document,
   input: Omit<StructuredHtmlContactExtractionInput, 'html'>,
+  internalOpts?: {
+    readonly budget?: ExtractionBudgetGuard;
+    readonly htmlChars?: number;
+  },
 ): StructuredHtmlExtractionResult {
+  if (!document || (!document.documentElement && (document.children?.length ?? 0) === 0)) {
+    logExtractorSafetyAbort('parse_empty_root', {
+      host: sanitizeHostForLog(input.pageUrl),
+      htmlChars: internalOpts?.htmlChars ?? 0,
+    });
+    return emptyStructuredExtractionResult();
+  }
+
+  const maxElapsedMs =
+    typeof input.maxElapsedMs === 'number' && Number.isFinite(input.maxElapsedMs) && input.maxElapsedMs > 0
+      ? input.maxElapsedMs
+      : DEFAULT_MAX_EXTRACT_ELAPSED_MS;
+  const maxWorkUnits =
+    typeof input.maxWorkUnits === 'number' && Number.isFinite(input.maxWorkUnits) && input.maxWorkUnits > 0
+      ? input.maxWorkUnits
+      : DEFAULT_MAX_EXTRACT_WORK_UNITS;
+  const budget = internalOpts?.budget ?? new ExtractionBudgetGuard(maxElapsedMs, maxWorkUnits);
+  const htmlChars = internalOpts?.htmlChars ?? 0;
+  const isDirectoryInput = input.sourceOrigin === 'directory' || input.pageKind === 'directory';
+  const textCap = isDirectoryInput ? DIRECTORY_DOM_TEXT_CACHE_CAP : DEFAULT_DOM_TEXT_CACHE_CAP;
+  const docKey = document as unknown as object;
+
+  try {
+    const domIndex = buildDomPerfIndex(document, input.pageUrl, textCap, budget);
+    activeDocIndexMap.set(docKey, domIndex);
+    try {
+      return extractStructuredChannelsAndPeopleFromIndexedDocument(document, domIndex, input);
+    } finally {
+      activeDocIndexMap.delete(docKey);
+    }
+  } catch (err) {
+    if (err instanceof ExtractionBudgetExceededError) {
+      logExtractorSafetyAbort('budget_exceeded', {
+        reason: err.reason,
+        phase: err.phase,
+        host: sanitizeHostForLog(input.pageUrl),
+        htmlChars,
+        elapsedMs: Math.round(err.elapsedMs),
+        workUnits: err.workUnits,
+      });
+      return emptyStructuredExtractionResult();
+    }
+    logExtractorSafetyAbort('runtime_error', {
+      host: sanitizeHostForLog(input.pageUrl),
+      htmlChars,
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
+    return emptyStructuredExtractionResult();
+  }
+}
+
+const STAGE2_BLOCK_TEXT_KEYWORD_RE =
+  /whats\s*app|\bwa\b|wechat|weixin|微信|telegram|\btg\b|телеграм|line|ไลน์|zalo|viber|kakao|카카오|(?:facebook|fb|instagram|instagr|linkedin|xing|twitter|youtube|tiktok|vk|wa|whatsapp|lin|zalo|viber|kakao|t|m|x)\.(?:com|me|ee|am|dog)\//iu;
+
+function hasAtLeastNDigits(str: string, minDigits: number): boolean {
+  let count = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const c = str.charCodeAt(i);
+    if (c >= 0x30 && c <= 0x39) {
+      count += 1;
+      if (count >= minDigits) return true;
+    }
+  }
+  return false;
+}
+
+function blockMayContainStage2Contact(rawBlock: string): boolean {
+  if (rawBlock.includes('@')) return true;
+  if (hasAtLeastNDigits(rawBlock, 7)) return true;
+  return STAGE2_BLOCK_TEXT_KEYWORD_RE.test(rawBlock);
+}
+
+function extractStructuredChannelsAndPeopleFromIndexedDocument(
+  document: Document,
+  domIndex: DomPerfIndex,
+  input: Omit<StructuredHtmlContactExtractionInput, 'html'>,
+): StructuredHtmlExtractionResult {
+  const budget = domIndex.budget;
+  const lineHasPersonCtx = (line: string): boolean => lineHasPersonContextCached(line, domIndex);
   const companyNorm = input.companyName ? normalizeCompanyName(input.companyName) : null;
   const countryHint = resolveCompanyPhoneCountryHint({
     country: input.countryHint,
@@ -4782,14 +6452,12 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   const personalOrDroppedPhoneE164s = new Set<string>();
   const personalOrAmbiguousImValues = new Set<string>();
   const footerSocialUrls = new Set<string>();
-  const footerCandidates = document.querySelectorAll(
-    'footer, [role="contentinfo"], .site-footer, .page-footer, .main-footer, #footer, address',
-  );
+  const footerCandidates = domIndex.footerCandidates;
   const isAnchorInFooterPersonBlock = (a: Element, footerRoot: Element, labelCtx: string): boolean => {
-    const anchorBlock = a.closest('p, li, tr, dd, td') ?? a.parentElement ?? footerRoot;
+    const anchorBlock = closestByTags(a, CLOSEST_FOOTER_UNIT_TAGS) ?? a.parentElement ?? footerRoot;
     const blockLines = readElementLines(anchorBlock, { includeWhatsappIconHints: true, includeFaxAndRowHints: true });
     const blockText = blockLines.join('\n').trim();
-    const aText = (a.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const aText = getNormTextFullOrCached(a);
     const targetIdx = Math.max(
       0,
       blockLines.findIndex((l) => (aText && l.includes(aText)) || (labelCtx && l.includes(labelCtx))),
@@ -4806,20 +6474,28 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       return true;
     }
     // 独立个人执业者页脚（无企业法定形式、无强公司总机标签，含加粗人名 + 紧邻职务）
-    const rootText = (footerRoot.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const rootText = getNormTextBounded(footerRoot, 900);
     if (
-      rootText.length <= 900 &&
+      rootText !== null &&
       !CORPORATE_LEGAL_SUFFIX_RE.test(rootText) &&
       !LEGAL_IMPRESSUM_BLOCK_RE.test(rootText) &&
       !hasStrongCorporateSwitchboardLabel(rootText)
     ) {
-      for (const bNode of footerRoot.querySelectorAll('b, strong, h1, h2, h3, h4')) {
-        if (!validateCardPersonName(bNode.textContent ?? '', companyNorm, { companyDomain: input.companyDomain })) {
+      const boldNodes = collectDescendantsFast(
+        footerRoot,
+        (n) => {
+          const t = n.localName;
+          return t === 'b' || t === 'strong' || t === 'h1' || t === 'h2' || t === 'h3' || t === 'h4';
+        },
+        BIT_HEADING_EL,
+      );
+      for (const bNode of boldNodes) {
+        if (!validateCardPersonName(getNormTextFullOrCached(bNode), companyNorm, { companyDomain: input.companyDomain })) {
           continue;
         }
-        const nextTxt = (bNode.nextElementSibling?.textContent ?? bNode.nextSibling?.textContent ?? '')
-          .replace(/\s+/gu, ' ')
-          .trim();
+        const nextTxt = bNode.nextElementSibling
+          ? getNormTextBounded(bNode.nextElementSibling, 120)
+          : (bNode.nextSibling?.textContent ?? '').replace(/\s+/gu, ' ').trim();
         if (nextTxt && nextTxt.length <= 120 && (EXTENDED_PERSON_ROLE_RE.test(nextTxt) || hasPersonRoleTitle(nextTxt))) {
           return true;
         }
@@ -4829,11 +6505,13 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   };
 
   for (const el of footerCandidates) {
+    budget.tick('stage0_footer');
     const isDocFooter = isDocumentLevelFooterElement(el);
     const isCompAddr = !isDocFooter && isCompanyAddressElement(el);
     if (!isDocFooter && !isCompAddr) continue;
 
-    for (const a of el.querySelectorAll('a[href]')) {
+    for (const a of collectDescendantsFast(el, isAnchorWithHref)) {
+      budget.tick('stage0_footer_anchor');
       const href = a.getAttribute('href')?.trim() ?? '';
       if (/^(?:tel|callto):/iu.test(href) && !elementIsInFaxContext(a, el)) {
         const labelCtx = extractLocalLabelForAnchor(a, el);
@@ -4856,7 +6534,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
             companySwitchboardKeys.add(`${p.e164}|${p.phoneExt ?? ''}`);
             if (!p.phoneExt) {
               companySwitchboardE164s.add(p.e164);
-              const footerUnitTxt = ((a.closest('p, li, tr, dd, td, div') ?? a).textContent ?? '').slice(0, 200);
+              const unitEl = closestByTags(a, CLOSEST_FOOTER_UNIT_DIV_TAGS) ?? a;
+              const footerUnitTxt = (getNormTextBounded(unitEl, 200) ?? (unitEl.textContent ?? '').slice(0, 200)).slice(0, 200);
               if (
                 hasExplicitCorporateOrDepartmentPhoneLabel(labelCtx) ||
                 hasExplicitCorporateOrDepartmentPhoneLabel(footerUnitTxt) ||
@@ -4885,8 +6564,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         }
       }
     }
-    const footerUnits = Array.from(el.querySelectorAll('p, li, tr, dd, td'));
+    const footerUnits = collectDescendantsFast(el, (n) => CLOSEST_FOOTER_UNIT_TAGS.has(n.localName));
     const scanFooterUnit = (unit: Element, directOnly: boolean) => {
+      budget.tick('stage0_footer_unit');
       const unitLines = readElementLines(unit, {
         includeWhatsappIconHints: true,
         includeFaxAndRowHints: true,
@@ -4900,8 +6580,12 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         .filter(Boolean);
       for (let li = 0; li < cleanedLines.length; li += 1) {
         const line = cleanedLines[li]!;
+        const waHits = extractExplicitWhatsAppFromText(line, countryHint);
+        TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
+        const phoneMatches = hasAtLeastNDigits(line, 7) ? Array.from(line.matchAll(TEXT_PHONE_CANDIDATE_RE)) : [];
+        if (waHits.length === 0 && phoneMatches.length === 0) continue;
         const inFooterPerson = isFooterLineOrBlockInPersonContext(unit, cleanedLines, li, unitCleanedBlock);
-        for (const waHit of extractExplicitWhatsAppFromText(line, countryHint)) {
+        for (const waHit of waHits) {
           if (inFooterPerson) {
             personalOrDroppedPhoneE164s.add(waHit.value);
           } else {
@@ -4909,8 +6593,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
             if (waHit.value.startsWith('+')) companyOwnedExplicitWaE164s.add(waHit.value);
           }
         }
-        TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
-        for (const m of line.matchAll(TEXT_PHONE_CANDIDATE_RE)) {
+        for (const m of phoneMatches) {
           const p = parsePhoneWithMetadata(m[0], { countryHint });
           if (!p) continue;
           if (inFooterPerson) {
@@ -4942,7 +6625,12 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   // -------------------------------------------------------------------------
   // 阶段 1A：JSON-LD Organization / ContactPoint（先收公司总机/公司号与公司 WhatsApp）+ 合格 Person（M5）
   // -------------------------------------------------------------------------
-  const jsonLdGraph = collectJsonLdGraphFromDocument(document, input.pageUrl, input.pageKind);
+  const jsonLdGraph = collectJsonLdGraphFromDocument(
+    document,
+    input.pageUrl,
+    input.pageKind,
+    domIndex.jsonLdScripts,
+  );
 
   for (const node of jsonLdGraph.orgAndContactPointNodes) {
     for (const rawTel of stringListFromUnknown(node.telephone)) {
@@ -5176,30 +6864,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     hasDirectChannel: boolean;
   }> = [];
 
-  const allElements: Element[] = [];
-  const seenDomEls = new Set<Element>();
-  const collectDom = (root: Element | null) => {
-    if (!root) return;
-    const stack: Element[] = [root];
-    while (stack.length > 0 && allElements.length < MAX_DOM_ELEMENTS) {
-      const cur = stack.pop()!;
-      if (seenDomEls.has(cur)) continue;
-      if (SKIP_DOM_TAGS.has(cur.localName)) continue;
-      seenDomEls.add(cur);
-      allElements.push(cur);
-      for (let child = cur.lastElementChild; child; child = child.previousElementSibling) {
-        stack.push(child);
-      }
-    }
-  };
-  // 遍历整个文档根节点列表（而非仅 `document.body`），避免畸形 HTML（如 `<style>` 介于 `</head>` 与 `<body>`、
-  // 缺少 `<html>`、页脚落在 `</html>` 后或组件落在 `<head>` 内）被 `linkedom` 漏扫。
-  const topLevelRoots = Array.from(document.children ?? []);
-  if (topLevelRoots.length > 0) {
-    for (const root of topLevelRoots) collectDom(root);
-  } else {
-    collectDom(document.body ?? document.documentElement);
-  }
+  const allElements = domIndex.allElements;
+  const seenDomEls = new Set<Element>(domIndex.allElementSet);
 
   // 独立个人顾问/个体执业者页头页脚识别（例如 `<b>Алексей Никитинский</b> <i>консультант по ...</i>` + 同名 handle `t.me/nikitinskiy`）：
   // 仅当页头/页脚无企业法定形式且社媒/IM 句柄与该自然人姓名转写词干重合时，阻止该个人号误入公司渠道。
@@ -5224,9 +6890,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     return false;
   };
 
-  for (const landmark of document.querySelectorAll('footer, header')) {
-    const lText = (landmark.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (!lText || lText.length > 900) continue;
+  for (const landmark of domIndex.headerFooterLandmarks) {
+    const lText = getNormTextBounded(landmark, 900);
+    if (!lText) continue;
     if (
       CORPORATE_LEGAL_SUFFIX_RE.test(lText) ||
       LEGAL_IMPRESSUM_BLOCK_RE.test(lText) ||
@@ -5234,25 +6900,32 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     ) {
       continue;
     }
-    const boldNodes = landmark.querySelectorAll('b, strong, h1, h2, h3, h4');
+    const boldNodes = collectDescendantsFast(
+      landmark,
+      (n) => {
+        const t = n.localName;
+        return t === 'b' || t === 'strong' || t === 'h1' || t === 'h2' || t === 'h3' || t === 'h4';
+      },
+      BIT_HEADING_EL,
+    );
     for (const bNode of boldNodes) {
-      const candName = validateCardPersonName(bNode.textContent ?? '', companyNorm, {
+      const candName = validateCardPersonName(getNormTextFullOrCached(bNode), companyNorm, {
         companyDomain: input.companyDomain,
       });
       if (!candName) continue;
       const nextSib = bNode.nextElementSibling;
-      const nextTxt = (nextSib?.textContent ?? bNode.nextSibling?.textContent ?? '')
-        .replace(/\s+/gu, ' ')
-        .trim();
+      const nextTxt = nextSib
+        ? getNormTextBounded(nextSib, 120)
+        : (bNode.nextSibling?.textContent ?? '').replace(/\s+/gu, ' ').trim();
       const hasPractitionerRole =
         Boolean(nextTxt && nextTxt.length <= 120) &&
-        (EXTENDED_PERSON_ROLE_RE.test(nextTxt) || hasPersonRoleTitle(nextTxt));
+        (EXTENDED_PERSON_ROLE_RE.test(nextTxt!) || hasPersonRoleTitle(nextTxt!));
       if (!hasPractitionerRole) continue;
 
       // 发现独立执业者身份：检查该区块内的个人 IM/社媒句柄是否与执业者姓名词干重合
       const personalPoints: Array<{ type: PersonAdditionalPointType; value: string }> = [];
       let practitionerPhone: ParsedPhoneMetadata | undefined;
-      for (const a of landmark.querySelectorAll('a[href]')) {
+      for (const a of collectDescendantsFast(landmark, isAnchorWithHref)) {
         const href = a.getAttribute('href')?.trim() ?? '';
         if (/^(?:tel|callto):/iu.test(href)) {
           const p = parsePhoneWithMetadata(href, { countryHint });
@@ -5282,7 +6955,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       if (personalPoints.length > 0 || practitionerPhone) {
         const pKey = nameDedupeKey(candName);
         if (pKey) soloPractitionerNameKeys.add(pKey);
-        const practitionerTitle = validateCardTitle(nextTxt, candName, input.companyName);
+        const practitionerTitle = validateCardTitle(nextTxt!, candName, input.companyName);
         mergeOrPushPerson({
           fullName: candName,
           ...(practitionerTitle ? { title: practitionerTitle } : {}),
@@ -5300,6 +6973,12 @@ export function extractStructuredChannelsAndPeopleFromDocument(
 
   const CARD_TAGS = new Set(['article', 'li', 'tr', 'div', 'section', 'figure', 'dl', 'p', 'address']);
   const containerContainsCompanyGeneralZone = (el: Element): boolean => {
+    const info = domIndex.nodes.get(el);
+    if (info) {
+      if ((info.descMask & (BIT_DOC_FOOTER | BIT_COMP_GENERAL_CLASS)) !== 0) return true;
+      if ((info.descMask & BIT_ADDRESS) !== 0 && domIndex.ancestorsOfCompanyAddress.has(el)) return true;
+      return false;
+    }
     for (const desc of el.querySelectorAll('footer, address, [role="contentinfo"]')) {
       if (isDocumentLevelFooterElement(desc) || isCompanyAddressElement(desc)) return true;
     }
@@ -5311,6 +6990,12 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   };
   const containsPageLandmark = (el: Element, isSemanticCard: boolean): boolean => {
     if (el.localName === 'body' || el.localName === 'html' || el.localName === 'main') return true;
+    const info = domIndex.nodes.get(el);
+    if (info) {
+      if ((info.descMask & (BIT_MAIN_OR_NAV | BIT_DOC_FOOTER)) !== 0) return true;
+      if (!isSemanticCard && (info.descMask & BIT_HEADER) !== 0) return true;
+      return false;
+    }
     if (el.querySelector('main, nav')) return true;
     if (!isSemanticCard && el.querySelector('header')) return true;
     for (const f of el.querySelectorAll('footer, [role="contentinfo"]')) {
@@ -5321,7 +7006,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
 
   // 预识别按表头属于人员/员工目录的 <table>（用于三分法隔离未通过强证据的人名行与共用号计数）
   const staffTables = new Set<Element>();
-  for (const tbl of document.querySelectorAll('table')) {
+  for (const tbl of domIndex.tables) {
+    budget.tick('stage1b_staff_tables');
     if (isStaffDirectoryTableByHeader(tbl)) {
       staffTables.add(tbl);
     }
@@ -5336,11 +7022,15 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     hasExplicitPersonEvidence: boolean;
   }> = [];
   const rawUnverifiedCandidates: Element[] = [];
+  const isDirectoryContext = input.sourceOrigin === 'directory' || input.pageKind === 'directory';
 
   for (const el of allElements) {
+    budget.tick('stage1b_scan');
     if (!CARD_TAGS.has(el.localName)) continue;
+    const info = domIndex.nodes.get(el);
     const cls = el.getAttribute('class') ?? '';
-    if (TESTIMONIAL_CARD_CLASS_RE.test(cls) || el.querySelector('blockquote')) continue;
+    if (TESTIMONIAL_CARD_CLASS_RE.test(cls)) continue;
+    if (info ? (info.descMask & BIT_BLOCKQUOTE) !== 0 : Boolean(el.querySelector('blockquote'))) continue;
     // 文档级页脚与纯公司地址不当作人员卡片
     if (isDocumentLevelFooterElement(el) || isCompanyAddressElement(el)) continue;
 
@@ -5350,53 +7040,56 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     // 包含整页主结构地标（main/nav/文档级footer/非语义块内header）的布局外框绝不作为人员卡或模糊人员区
     if (containsPageLandmark(el, isSemanticCard)) continue;
     // 非语义人物卡跳过 header / nav / 文档级 footer
-    if (!isSemanticCard && (el.closest('header, nav, [role="navigation"]') || isInsideDocumentFooter(el))) {
+    if (
+      !isSemanticCard &&
+      (info ? info.inHeaderOrNav || info.inDocFooter : Boolean(el.closest('header, nav, [role="navigation"]') || isInsideDocumentFooter(el)))
+    ) {
       continue;
     }
-    const rawText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (rawText.length < 6) continue;
-    if (rawText.length > MAX_PERSON_CARD_TEXT_LEN) {
-      if (
-        (input.sourceOrigin === 'directory' || input.pageKind === 'directory') &&
-        rawText.length <= 4500
-      ) {
-        const directChildren = Array.from(el.children).filter((c) => !SKIP_DOM_TAGS.has(c.localName));
-        const hasCompactPersonSlotChild = directChildren.some((c) => {
-          const t = (c.textContent ?? '').replace(/\s+/gu, ' ').trim();
-          return t.length >= 6 && t.length <= 160 && PERSON_SLOT_PREFIX_RE.test(t);
-        });
-        if (hasCompactPersonSlotChild) {
-          const compactRoots = directChildren.filter((c) => {
-            const t = (c.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            return t.length > 0 && t.length <= 240;
+    const rawText = getNormTextBounded(el, MAX_PERSON_CARD_TEXT_LEN);
+    if (rawText === null) {
+      if (isDirectoryContext) {
+        const dirText = getNormTextBounded(el, 4500);
+        if (dirText !== null) {
+          const directChildren = Array.from(el.children).filter((c) => !SKIP_DOM_TAGS.has(c.localName));
+          const hasCompactPersonSlotChild = directChildren.some((c) => {
+            const t = getNormTextBounded(c, 160);
+            return t !== null && t.length >= 6 && PERSON_SLOT_PREFIX_RE.test(t);
           });
-          if (compactRoots.length >= 2) {
-            const compactAnalysis = analyzeCardSlotsAcrossRoots(
-              compactRoots,
-              companyNorm,
-              input.companyDomain,
-            );
-            if (
-              compactAnalysis.names.length === 1 &&
-              compactAnalysis.competingSlotCount === 1 &&
-              compactAnalysis.hasExplicitPersonEvidence
-            ) {
-              directoryCompactSubrootCards.push({
+          if (hasCompactPersonSlotChild) {
+            const compactRoots = directChildren.filter((c) => {
+              const t = getNormTextBounded(c, 240);
+              return t !== null && t.length > 0;
+            });
+            if (compactRoots.length >= 2) {
+              const compactAnalysis = analyzeCardSlotsAcrossRoots(
                 compactRoots,
-                name: compactAnalysis.names[0]!,
-                titleCandidate: compactAnalysis.titleCandidate,
-                hasExplicitPersonEvidence: compactAnalysis.hasExplicitPersonEvidence,
-              });
+                companyNorm,
+                input.companyDomain,
+              );
+              if (
+                compactAnalysis.names.length === 1 &&
+                compactAnalysis.competingSlotCount === 1 &&
+                compactAnalysis.hasExplicitPersonEvidence
+              ) {
+                directoryCompactSubrootCards.push({
+                  compactRoots,
+                  name: compactAnalysis.names[0]!,
+                  titleCandidate: compactAnalysis.titleCandidate,
+                  hasExplicitPersonEvidence: compactAnalysis.hasExplicitPersonEvidence,
+                });
+              }
             }
           }
         }
       }
       continue;
     }
+    if (rawText.length < 6) continue;
     const hasDirectChannel = cardHasDirectContactChannel(el, rawText);
     const hasSocialProfile = cardHasSocialProfileLink(el);
     const hasDirectOrSocialChannel = hasDirectChannel || hasSocialProfile;
-    const owningTable = el.localName === 'tr' ? el.closest('table') : null;
+    const owningTable = el.localName === 'tr' ? (info?.nearestTable ?? closestByTag(el, 'table')) : null;
     const isStaffTableRow = Boolean(
       owningTable && staffTables.has(owningTable) && findTableHeaderRow(owningTable) !== el,
     );
@@ -5406,7 +7099,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       if (!hasDirectOrSocialChannel) continue;
       if (!isSemanticCard) {
         let firstSignificant: ChildNode | null = null;
-        for (const child of Array.from(el.childNodes)) {
+        for (let child = el.firstChild; child; child = child.nextSibling) {
           if (child.nodeType === 3 && !(child.textContent ?? '').trim()) continue;
           firstSignificant = child;
           break;
@@ -5423,7 +7116,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         if (!hasLeadingEmphasisName) {
           if (
             rawText.length <= 240 &&
-            lineHasPersonContext(rawText) &&
+            lineHasPersonCtx(rawText) &&
             !LEGAL_IMPRESSUM_BLOCK_RE.test(rawText) &&
             !hasStrongCorporateSwitchboardLabel(rawText)
           ) {
@@ -5463,7 +7156,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         const isWrapper =
           /(?:^|[\s_-])(?:top[-_]?bar|navbar|nav[-_]?bar|header|container|row|wrapper|grid|list|team|staff|directory)(?:$|[\s_-])/iu.test(
             cls,
-          ) && el.querySelectorAll('div, section, ul, li, tr, article').length >= 3;
+          ) && (info ? info.descWrapperCount >= 3 : el.querySelectorAll('div, section, ul, li, tr, article').length >= 3);
         if (!isWrapper) {
           rawUnverifiedCandidates.push(el);
         }
@@ -5528,6 +7221,14 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   candidateContainers.sort((a, b) => a.textLen - b.textLen);
 
   const consumedPersonContainers = new Set<Element>();
+  const ancestorsOfConsumed = new Set<Element>();
+  const markConsumedContainer = (node: Element) => {
+    if (consumedPersonContainers.has(node)) return;
+    consumedPersonContainers.add(node);
+    for (let anc = node.parentElement; anc; anc = anc.parentElement) {
+      ancestorsOfConsumed.add(anc);
+    }
+  };
   const ambiguousPersonContainers = new Set<Element>();
   const personSocialBlockContainers = new Set<Element>();
   const unverifiedPersonContainers = new Set<Element>();
@@ -5546,31 +7247,28 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     }
   };
 
-  const hasConsumedDescendant = (el: Element): boolean => {
-    for (const consumed of consumedPersonContainers) {
-      if (consumed !== el && el.contains(consumed)) return true;
-    }
-    return false;
-  };
+  const hasConsumedDescendant = (el: Element): boolean => ancestorsOfConsumed.has(el);
   const isInsideConsumed = (el: Element): boolean => {
+    if (consumedPersonContainers.size === 0) return false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       if (consumedPersonContainers.has(cur)) return true;
     }
     return false;
   };
   const recordWhatsappsInsideEl = (el: Element) => {
-    for (const a of el.querySelectorAll('a[href]')) {
+    for (const a of collectDescendantsFast(el, isAnchorWithHref)) {
       const href = a.getAttribute('href')?.trim() ?? '';
       const wa = extractWhatsappFromUrl(href, countryHint);
       if (wa) personalOrAmbiguousWhatsapps.add(wa.toLowerCase());
     }
-    const txt = (el.textContent ?? '').replace(/\s+/gu, ' ');
+    const txt = getNormTextFullOrCached(el);
     for (const hit of extractExplicitWhatsAppFromText(txt, countryHint)) {
       personalOrAmbiguousWhatsapps.add(hit.value.toLowerCase());
     }
   };
 
   for (const cand of candidateContainers) {
+    budget.tick('stage1b_resolve');
     if (supersededInnerEls.has(cand.el)) continue;
     if (isInsideConsumed(cand.el) || hasConsumedDescendant(cand.el)) continue;
 
@@ -5603,17 +7301,17 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       );
       if (built) {
         if (excludedSubs.size === 0) {
-          consumedPersonContainers.add(cand.el);
+          markConsumedContainer(cand.el);
         } else {
-          for (const child of Array.from(cand.el.children)) {
-            if (!excludedSubs.has(child)) consumedPersonContainers.add(child);
+          for (let child = cand.el.firstElementChild; child; child = child.nextElementSibling) {
+            if (!excludedSubs.has(child)) markConsumedContainer(child);
           }
         }
         mergeOrPushPerson(built);
       } else {
         // 准确优先 + 三分法：容器内有已核验的自然人名，但因缺少职位/尊称门槛未建卡挂人 → 隔离保护并计入未验证人员容器（防漏进公司渠道 + 参与共用号计数）；
         // 仅当容器本身具备人员卡语义或「姓名+职位/角色」结构时，才同时阻断其内部个人社媒链接（防误伤展会商条目里 "品牌 di 人名" + "Segui su:" 公司社媒栏）。
-        const rawTxt = (cand.el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const rawTxt = getNormTextFullOrCached(cand.el);
         if (!LEGAL_IMPRESSUM_BLOCK_RE.test(rawTxt) && !hasStrongCorporateSwitchboardLabel(rawTxt)) {
           ambiguousPersonContainers.add(cand.el);
           unverifiedPersonContainers.add(cand.el);
@@ -5664,7 +7362,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
             );
             if (built) {
               for (const segEl of seg) {
-                if (!segExcluded.has(segEl)) consumedPersonContainers.add(segEl);
+                if (!segExcluded.has(segEl)) markConsumedContainer(segEl);
               }
               mergeOrPushPerson(built);
               continue;
@@ -5682,7 +7380,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
                 segHasPersonRole ||
                 looksLikeUnverifiedPersonRoleCard(
                   segEl,
-                  (segEl.textContent ?? '').replace(/\s+/gu, ' ').trim(),
+                  getNormTextFullOrCached(segEl),
                   companyNorm,
                   input.companyDomain,
                 )
@@ -5696,7 +7394,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       } else {
         // 切不开时绝不强绑！整块标记为模糊人名区，防阶段二把个人号写进公司渠道
         ambiguousPersonContainers.add(cand.el);
-        const rawTxt = (cand.el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const rawTxt = getNormTextFullOrCached(cand.el);
         if (
           cand.isSemanticCard ||
           Boolean(cand.titleCandidate) ||
@@ -5713,13 +7411,14 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     // 情况 3：严格校验未通过但命中宽口径人名槽位（如单名 Deepa、泰文/越南文人名、Ms. X、B12 联系人：张伟、A8 王伟、B10 Asesor Carlos），
     // 非法务/Impressum 且非顶部/布局外框时标为模糊人员区与未验证人员容器，一律走三分法丢弃并参与共用号计数！
     if (cand.names.length === 0 && cand.competingSlotCount >= 1) {
-      const rawTxt = (cand.el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const rawTxt = getNormTextFullOrCached(cand.el);
       const candCls = cand.el.getAttribute('class') ?? '';
+      const candInfo = domIndex.nodes.get(cand.el);
       const isLayoutWrapper =
         /(?:^|[\s_-])(?:top[-_]?bar|navbar|nav[-_]?bar|header|container|row|wrapper)(?:$|[\s_-])/iu.test(
           candCls,
         ) &&
-        cand.el.querySelectorAll('div, section, ul').length >= 3;
+        (candInfo ? candInfo.descLayoutWrapperCount >= 3 : cand.el.querySelectorAll('div, section, ul').length >= 3);
       if (
         !isLayoutWrapper &&
         !LEGAL_IMPRESSUM_BLOCK_RE.test(rawTxt) &&
@@ -5765,7 +7464,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       },
     );
     if (built) {
-      for (const r of dirCard.compactRoots) consumedPersonContainers.add(r);
+      for (const r of dirCard.compactRoots) markConsumedContainer(r);
       mergeOrPushPerson(built);
     }
   }
@@ -5782,12 +7481,10 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   // 同表推断：任一表格内已消费 ≥1 行人员卡片（且表头未明确为纯公司/分支名录表），视整张表为人员目录表
   for (const el of [...consumedPersonContainers, ...unverifiedPersonContainers]) {
     if (el.localName !== 'tr') continue;
-    const tbl = el.closest('table');
+    const tbl = domIndex.nodes.get(el)?.nearestTable ?? closestByTag(el, 'table');
     if (!tbl || staffTables.has(tbl)) continue;
-    const headerRow = findTableHeaderRow(tbl);
-    const firstHeader = headerRow
-      ? (headerRow.querySelector('th, td')?.textContent ?? '').replace(/\s+/gu, ' ').trim()
-      : '';
+    const headerInfo = getTableHeaderInfo(tbl);
+    const firstHeader = headerInfo.colHeaders[0] ?? '';
     if (
       firstHeader &&
       COMPANY_OR_BRANCH_TABLE_COL_RE.test(firstHeader) &&
@@ -5799,16 +7496,22 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   }
   for (const tbl of staffTables) {
     const headerRow = findTableHeaderRow(tbl);
-    for (const tr of tbl.querySelectorAll('tr')) {
+    for (const tr of collectDescendantsFast(tbl, (n) => n.localName === 'tr')) {
+      budget.tick('stage1b_staff_table_row');
       if (tr === headerRow) continue;
-      if (tr.closest('table') !== tbl) continue;
+      const trTable = domIndex.nodes.get(tr)?.nearestTable ?? closestByTag(tr, 'table');
+      if (trTable !== tbl) continue;
       if (isInsideConsumed(tr) || hasConsumedDescendant(tr)) continue;
-      const cells = Array.from(tr.children).filter(
-        (c) => c.localName === 'td' || c.localName === 'th',
-      );
-      if (cells.length < 2) continue;
-      const trText = (tr.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (!trText || trText.length > MAX_PERSON_CARD_TEXT_LEN) continue;
+      let cellCount = 0;
+      for (let c = tr.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'td' || c.localName === 'th') {
+          cellCount += 1;
+          if (cellCount >= 2) break;
+        }
+      }
+      if (cellCount < 2) continue;
+      const trText = getNormTextBounded(tr, MAX_PERSON_CARD_TEXT_LEN);
+      if (!trText) continue;
       if (!cardHasDirectContactChannel(tr, trText)) continue;
       ambiguousPersonContainers.add(tr);
       personSocialBlockContainers.add(tr);
@@ -5837,14 +7540,14 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     ) {
       continue;
     }
-    for (const sib of Array.from(parent.children)) {
+    for (let sib = parent.firstElementChild; sib; sib = sib.nextElementSibling) {
       if (sib === consumed || sib.localName !== consumed.localName) continue;
       if (!shareCardClass(consumed, sib)) continue;
       if (isInsideConsumed(sib) || hasConsumedDescendant(sib)) continue;
       if (isDocumentLevelFooterElement(sib) || isCompanyAddressElement(sib)) continue;
       if (containerContainsCompanyGeneralZone(sib)) continue;
-      const sibTxt = (sib.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (sibTxt.length < 4 || sibTxt.length > MAX_PERSON_CARD_TEXT_LEN) continue;
+      const sibTxt = getNormTextBounded(sib, MAX_PERSON_CARD_TEXT_LEN);
+      if (!sibTxt || sibTxt.length < 4) continue;
       if (!cardHasDirectContactChannel(sib, sibTxt) && !cardHasSocialProfileLink(sib)) continue;
       if (isNonPersonHeadingContactSubBlock(sib, companyNorm)) continue;
       if (LEGAL_IMPRESSUM_BLOCK_RE.test(sibTxt)) continue;
@@ -5860,18 +7563,21 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   // 阶段 2：公司级公共渠道抽取（跳过已消费人员块与模糊人员区）
   // -------------------------------------------------------------------------
   const isInsideConsumedZone = (el: Element): boolean => {
+    if (consumedPersonContainers.size === 0) return false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       if (consumedPersonContainers.has(cur)) return true;
     }
     return false;
   };
   const isInsidePersonZone = (el: Element): boolean => {
+    if (consumedPersonContainers.size === 0 && ambiguousPersonContainers.size === 0) return false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       if (consumedPersonContainers.has(cur) || ambiguousPersonContainers.has(cur)) return true;
     }
     return false;
   };
   const isInsidePersonSocialBlockZone = (el: Element): boolean => {
+    if (consumedPersonContainers.size === 0 && personSocialBlockContainers.size === 0) return false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       if (consumedPersonContainers.has(cur) || personSocialBlockContainers.has(cur)) return true;
     }
@@ -5879,8 +7585,10 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   };
   const isInsideStaffTable = (el: Element): boolean => {
     if (staffTables.size === 0) return false;
-    for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-      if (cur.localName === 'table' && staffTables.has(cur)) return true;
+    let tbl = domIndex.nodes.get(el)?.nearestTable ?? null;
+    while (tbl) {
+      if (staffTables.has(tbl)) return true;
+      tbl = tbl.parentElement ? (domIndex.nodes.get(tbl.parentElement)?.nearestTable ?? null) : null;
     }
     return false;
   };
@@ -5897,6 +7605,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       }
     })();
   const isInsideMicrodataOrgOrContactPoint = (el: Element): boolean => {
+    const info = domIndex.nodes.get(el);
+    if (info) return info.inMicrodataOrg;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
       const itemType = (cur.getAttribute('itemtype') ?? '').trim();
       if (!itemType) continue;
@@ -5925,8 +7635,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       if (depth <= 2) {
         const aria = (cur.getAttribute('aria-label') ?? '').trim();
         if (aria && COMPANY_SOCIAL_BAR_LABEL_RE.test(aria)) return true;
-        const ownTxt = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (ownTxt.length >= 3 && ownTxt.length <= 40 && COMPANY_SOCIAL_BAR_LABEL_RE.test(ownTxt)) {
+        const ownTxt = getNormTextBounded(cur, 40);
+        if (ownTxt && ownTxt.length >= 3 && COMPANY_SOCIAL_BAR_LABEL_RE.test(ownTxt)) {
           return true;
         }
       }
@@ -5943,31 +7653,52 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     (social.channel === 'kakao' && /^https:\/\/pf\.kakao\.com\//iu.test(social.value)) ||
     (social.channel === 'zalo' && /zalo\.me\/(?:g|s)\//iu.test(social.value));
 
+  const elementHasTelAnchorDescendant = (node: Element): boolean => {
+    const info = domIndex.nodes.get(node);
+    if (info) return (info.descMask & BIT_TEL_ANCHOR) !== 0;
+    return node.querySelector('a[href^="tel:" i]') !== null;
+  };
+
+  const elementHasPersonLine = (node: Element): boolean => {
+    const cached = domIndex.elementHasPersonLineCache.get(node);
+    if (cached !== undefined) return cached;
+    const res = readElementLines(node).some((l) => lineHasPersonCtx(l));
+    domIndex.elementHasPersonLineCache.set(node, res);
+    return res;
+  };
+
+  const isAncestorWithin = (ancestor: Element, descendant: Element, stopAt: Element): boolean => {
+    for (let cur: Element | null = descendant; cur && cur !== stopAt; cur = cur.parentElement) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  };
+
   /**
    * 局部公司/部门标题上下文（仅向紧邻标签单元格、`<dt>`、同块首标题或紧邻前兄弟标题回溯 1–2 步，
    * 一旦遇到人名/人员卡立即止步，绝不把页面大标题或人员卡片标题当成公司电话标签）。
    */
   const findCorporateDepartmentHeadingContext = (el: Element): string => {
     const parts: string[] = [];
-    const td = el.closest('td');
+    const td = closestByTag(el, 'td');
     if (td && !isInsideStaffTable(td)) {
       const prevCell = findPrecedingLabelCellForTd(td);
       if (prevCell && !isInsidePersonZone(prevCell)) {
-        const pTxt = (prevCell.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (pTxt && pTxt.length <= 60 && !lineHasPersonContext(pTxt)) parts.push(pTxt);
+        const pTxt = getNormTextBounded(prevCell, 60);
+        if (pTxt && !lineHasPersonCtx(pTxt)) parts.push(pTxt);
       }
       const colHdr = tableColumnHeaderTextForCell(td);
-      if (colHdr && colHdr.length <= 60 && !lineHasPersonContext(colHdr)) parts.push(colHdr);
+      if (colHdr && colHdr.length <= 60 && !lineHasPersonCtx(colHdr)) parts.push(colHdr);
     }
-    const dd = el.closest('dd');
+    const dd = closestByTag(el, 'dd');
     if (dd) {
       const dt = findPrecedingDtForDd(dd);
       if (dt && !isInsidePersonZone(dt)) {
-        const dtTxt = (dt.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (dtTxt && dtTxt.length <= 60 && !lineHasPersonContext(dtTxt)) parts.push(dtTxt);
+        const dtTxt = getNormTextBounded(dt, 60);
+        if (dtTxt && !lineHasPersonCtx(dtTxt)) parts.push(dtTxt);
       }
     }
-    let cur: Element | null = el.closest('p, li, dd, td, div, section') ?? el;
+    let cur: Element | null = closestByTags(el, CLOSEST_HEADING_BLOCK_TAGS) ?? el;
     for (let depth = 0; cur && depth < 2; depth += 1, cur = cur.parentElement) {
       if (
         cur.localName === 'body' ||
@@ -5978,16 +7709,21 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       ) {
         break;
       }
-      const curLen = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim().length;
-      if (curLen > 450) break;
+      if (getNormTextBounded(cur, 450) === null) break;
 
-      const innerHeading = cur.querySelector('h1, h2, h3, h4, h5, h6, strong, b, dt, legend');
+      const innerHeading = findFirstDescendantFast(
+        cur,
+        (n) => {
+          const t = n.localName;
+          return isHeadingTagName(t) || t === 'strong' || t === 'b' || t === 'dt' || t === 'legend';
+        },
+        BIT_HEADING_EL,
+      );
       if (innerHeading && innerHeading !== el && !isInsidePersonZone(innerHeading)) {
-        const hTxt = (innerHeading.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const hTxt = getNormTextBounded(innerHeading, 80);
         if (
           hTxt &&
-          hTxt.length <= 80 &&
-          !lineHasPersonContext(hTxt) &&
+          !lineHasPersonCtx(hTxt) &&
           hasExplicitCorporateOrDepartmentPhoneLabel(hTxt)
         ) {
           parts.push(hTxt);
@@ -5996,16 +7732,15 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       }
       // 无语义标题标签的紧凑公司/地点块（如 `<div>Main office (Demo room)</div><div><a href="tel:...">`）
       if (parts.length === 0) {
-        const curLines = readElementLines(cur);
-        if (!curLines.some((l) => lineHasPersonContext(l))) {
-          for (const child of Array.from(cur.children)) {
-            if (child === el || child.contains(el) || isInsidePersonZone(child)) continue;
-            const cTxt = (child.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        if (!elementHasPersonLine(cur)) {
+          for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
+            if (child === el || isAncestorWithin(child, el, cur) || isInsidePersonZone(child)) continue;
+            const cTxt = getNormTextBounded(child, 120);
             if (
+              cTxt &&
               cTxt.length >= 3 &&
-              cTxt.length <= 120 &&
               !/\d{6,}/u.test(cTxt.replace(/\D/gu, '')) &&
-              child.querySelector('a[href^="tel:" i]') === null &&
+              !elementHasTelAnchorDescendant(child) &&
               hasExplicitCorporateOrDepartmentPhoneLabel(cTxt)
             ) {
               parts.push(cTxt);
@@ -6023,21 +7758,21 @@ export function extractStructuredChannelsAndPeopleFromDocument(
           hitPerson = true;
           break;
         }
-        const prevTxt = (prev.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        if (!prevTxt || prevTxt.length > 160) break;
-        if (lineHasPersonContext(prevTxt)) {
+        const prevTxt = getNormTextBounded(prev, 160);
+        if (!prevTxt) break;
+        if (lineHasPersonCtx(prevTxt)) {
           hitPerson = true;
           break;
         }
         // 已有独立电话号码的兄弟块是另一条联系方式，绝不当成当前块的标题上下文！
         if (
           /\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) ||
-          prev.querySelector('a[href^="tel:" i]') !== null
+          elementHasTelAnchorDescendant(prev)
         ) {
           continue;
         }
         const isHeadingTag =
-          /^h[1-6]$/u.test(prev.localName) ||
+          isHeadingTagName(prev.localName) ||
           prev.localName === 'strong' ||
           prev.localName === 'b' ||
           prev.localName === 'dt' ||
@@ -6052,13 +7787,13 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       if (!hitPerson && parts.length === 0) {
         const next = cur.nextElementSibling;
         if (next && !isInsidePersonZone(next)) {
-          const nextTxt = (next.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          const nextTxt = getNormTextBounded(next, 120);
           if (
+            nextTxt &&
             nextTxt.length >= 3 &&
-            nextTxt.length <= 120 &&
-            !lineHasPersonContext(nextTxt) &&
+            !lineHasPersonCtx(nextTxt) &&
             !/\d{6,}/u.test(nextTxt.replace(/\D/gu, '')) &&
-            next.querySelector('a[href^="tel:" i]') === null &&
+            !elementHasTelAnchorDescendant(next) &&
             hasExplicitCorporateOrDepartmentPhoneLabel(nextTxt)
           ) {
             parts.push(nextTxt);
@@ -6096,47 +7831,57 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   const isDirectoryPage = input.sourceOrigin === 'directory' || input.pageKind === 'directory';
   const elementHasNeighborPersonContext = (el: Element): boolean => {
     if (isInsideDocumentFooter(el)) return false;
-    const blockEl = el.closest('p, li, dd, td, address') ?? el;
-    const ownLines = readElementLines(blockEl);
-    if (ownLines.some((l) => lineHasPersonContext(l))) return true;
+    const blockEl = closestByTags(el, CLOSEST_NEIGHBOR_BLOCK_TAGS) ?? el;
+    const cached = domIndex.neighborPersonContextCache.get(blockEl);
+    if (cached !== undefined) return cached;
+
+    const finish = (res: boolean): boolean => {
+      domIndex.neighborPersonContextCache.set(blockEl, res);
+      return res;
+    };
+
+    if (elementHasPersonLine(blockEl)) return finish(true);
     const parent = blockEl.parentElement;
-    if (!parent || isDocumentLevelFooterElement(parent)) return false;
+    if (!parent || isDocumentLevelFooterElement(parent)) return finish(false);
 
     const prevLimit = isDirectoryPage ? 6 : 2;
     let prev: Element | null = blockEl.previousElementSibling;
     for (let steps = 0; prev && steps < prevLimit; steps += 1, prev = prev.previousElementSibling) {
       if (isDocumentLevelFooterElement(prev)) break;
-      if (consumedPersonContainers.has(prev) && cardHasDirectContactChannel(prev, prev.textContent ?? '')) {
+      if (consumedPersonContainers.has(prev) && cardHasDirectContactChannel(prev, getNormTextFullOrCached(prev))) {
         break;
       }
-      const pTxt = (prev.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (pTxt.length > 220) break;
+      const pTxt = getNormTextBounded(prev, 220);
+      if (pTxt === null) break;
       if (steps < 2) {
-        if (readElementLines(prev).some((l) => lineHasPersonContext(l))) return true;
+        if (elementHasPersonLine(prev)) return finish(true);
       } else if (PERSON_SLOT_PREFIX_RE.test(pTxt)) {
         // 名录卡片内多行地址字段隔开时（如 `Ansprechpartner: ...` 后隔 3 行地址再跟 `Telefon:`），向上追认显式联系人槽位
-        return true;
+        return finish(true);
       }
     }
     let next: Element | null = blockEl.nextElementSibling;
     for (let steps = 0; next && steps < 2; steps += 1, next = next.nextElementSibling) {
       if (isDocumentLevelFooterElement(next)) break;
-      if (consumedPersonContainers.has(next) && cardHasDirectContactChannel(next, next.textContent ?? '')) {
+      if (consumedPersonContainers.has(next) && cardHasDirectContactChannel(next, getNormTextFullOrCached(next))) {
         break;
       }
-      const nTxt = (next.textContent ?? '').replace(/\s+/gu, ' ').trim();
-      if (nTxt.length > 220) break;
-      if (readElementLines(next).some((l) => lineHasPersonContext(l))) return true;
+      const nTxt = getNormTextBounded(next, 220);
+      if (nTxt === null) break;
+      if (elementHasPersonLine(next)) return finish(true);
     }
-    return false;
+    return finish(false);
   };
 
   // 预收全页个人 LinkedIn (`/in/` / `/pub/`) 句柄，避免同人个人介绍区并列的个人 Instagram/X/Facebook 渗入公司渠道
   const personalLinkedinHandles = new Set<string>();
-  for (const el of document.querySelectorAll('a[href]')) {
-    const resolved = resolveHrefSafe(el.getAttribute('href'), input.pageUrl);
-    if (!resolved) continue;
-    const liMatch = /linkedin\.com\/(?:in|pub)\/([^/?#]+)/iu.exec(resolved);
+  for (const el of domIndex.allAnchorsWithHref) {
+    const parsed = domIndex.parsedAnchorUrls.get(el);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) continue;
+    if (parsed.username || parsed.password) continue;
+    const host = normalizeUrlHostname(parsed.hostname);
+    if (!hostnameMatchesDomain(host, 'linkedin.com')) continue;
+    const liMatch = /^\/(?:in|pub)\/([^/?#]+)/iu.exec(parsed.pathname);
     if (liMatch?.[1]) {
       const slug = liMatch[1].toLowerCase().replace(/[^a-z0-9._-]/gu, '');
       if (slug.length >= 4) personalLinkedinHandles.add(slug);
@@ -6157,23 +7902,29 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       }
       if (anc.localName === 'main' || anc.localName === 'body') break;
     }
-    const listBox = el.closest('ul, ol');
+    const listBox = closestByTags(el, CLOSEST_LIST_TAGS);
     if (listBox && !isDocumentLevelFooterElement(listBox)) {
-      const boxLen = (listBox.textContent ?? '').replace(/\s+/gu, ' ').trim().length;
-      if (boxLen <= 120) {
+      if (getNormTextBounded(listBox, 120) !== null) {
         const prevSib = listBox.previousElementSibling;
         if (
           prevSib &&
           prevSib.localName === 'p' &&
           !isDocumentLevelFooterElement(prevSib) &&
-          !consumedPersonContainers.has(prevSib) &&
-          !cardHasDirectContactChannel(prevSib, prevSib.textContent ?? '')
+          !consumedPersonContainers.has(prevSib)
         ) {
-          const prevTxt = (prevSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
-          if (prevTxt.length >= 40 && prevTxt.length <= 700) {
-            const leadingBold = prevSib.querySelector('strong, b');
+          const prevTxt = getNormTextBounded(prevSib, 700);
+          if (
+            prevTxt !== null &&
+            prevTxt.length >= 40 &&
+            !cardHasDirectContactChannel(prevSib, prevTxt)
+          ) {
+            const leadingBold = findFirstDescendantFast(
+              prevSib,
+              (n) => n.localName === 'strong' || n.localName === 'b',
+              BIT_HEADING_EL,
+            );
             if (leadingBold) {
-              const bTxt = (leadingBold.textContent ?? '').replace(/\s+/gu, ' ').trim();
+              const bTxt = getNormTextFullOrCached(leadingBold);
               if (
                 bTxt &&
                 prevTxt.startsWith(bTxt) &&
@@ -6230,12 +7981,10 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     }
   }
 
-  // 2A) 全文档非人员块交互元素与链接（直接 querySelectorAll，不受 MAX_DOM_ELEMENTS 截断；覆盖 a/area/link[rel=me]/SVG xlink:href/button onclick/data-href/data-url/data-whatsapp/WhatsApp 悬浮客服插件 data-number/FB Page Plugin iframe）
+  // 2A) 全文档非人员块交互元素与链接（来自单趟 DOM 索引，不受 MAX_DOM_ELEMENTS 截断；覆盖 a/area/link[rel=me]/SVG xlink:href/button onclick/data-href/data-url/data-whatsapp/WhatsApp 悬浮客服插件 data-number/FB Page Plugin iframe）
   const ONCLICK_URL_LITERAL_RE = /(?:https?:\/\/|www\.)[^\s'"`<>()\\]{6,300}/giu;
-  const stage2LinkElements = document.querySelectorAll(
-    'a, area, link[href], [data-href], [data-url], [data-link], [data-social], [data-whatsapp], [data-number], [data-phone], [data-wa-number], [data-whatsapp-number], [onclick], iframe[src]',
-  );
-  const pageTitleForProcurement = (document.querySelector('title')?.textContent ?? '').replace(/\s+/gu, ' ').trim();
+  const stage2LinkElements = domIndex.stage2LinkElements;
+  const pageTitleForProcurement = domIndex.titleEl ? getNormTextFullOrCached(domIndex.titleEl) : '';
   const isProcurementOrTenderPage =
     PROCUREMENT_OR_TENDER_PAGE_HINT_RE.test(input.pageUrl) ||
     PROCUREMENT_OR_TENDER_PAGE_HINT_RE.test(pageTitleForProcurement);
@@ -6266,8 +8015,8 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     const isOfficial = isUnambiguousOfficialAccount(social);
     const inSocialWidget = isDedicatedSocialOrChatWidget(el);
     const inPersonSocialCard = isInsidePersonSocialBlockZone(el);
-    const labelCtx = extractLocalLabelForAnchor(el, document.body ?? document.documentElement ?? el);
-    const ownElText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const labelCtx = extractLocalLabelForAnchor(el, domIndex.bodyEl);
+    const ownElText = getNormTextFullOrCached(el);
     const isMessaging =
       social.channel === 'whatsapp' ||
       social.channel === 'wechat' ||
@@ -6293,9 +8042,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       const blockedByPerson =
         inAmbiguousZone ||
         isPersonalBioSocialContainer(el) ||
-        (ownElText.length > 0 && ownElText.length <= 120 && lineHasPersonContext(ownElText)) ||
+        (ownElText.length > 0 && ownElText.length <= 120 && lineHasPersonCtx(ownElText)) ||
         (!inSocialWidget &&
-          (lineHasPersonContext(labelCtx) || elementHasNeighborPersonContext(el)));
+          (lineHasPersonCtx(labelCtx) || elementHasNeighborPersonContext(el)));
       if (blockedByPerson) {
         if (social.channel === 'whatsapp') {
           personalOrAmbiguousWhatsapps.add(social.value.toLowerCase());
@@ -6347,6 +8096,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
   };
 
   for (const el of stage2LinkElements) {
+    budget.tick('stage2a_links');
     const tag = el.localName;
     if (tag === 'link') {
       const rel = (el.getAttribute('rel') ?? '').toLowerCase();
@@ -6385,12 +8135,16 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         if (waDigits) extraSocialCandidates.push(`https://wa.me/${waDigits.slice(1)}`);
       }
     }
-    // 通用 CMS/WordPress 悬浮 WhatsApp 客服组件（如 data-number / data-phone / data-wa-number / data-whatsapp-number）
-    const waWidgetHint = elementHasWhatsappHint(el);
+    // 通用 CMS/WordPress 悬浮 WhatsApp 客服组件（惰性计算 elementHasWhatsappHint，避免全页链接无谓爬祖先）
+    let cachedWaWidgetHint: boolean | undefined;
+    const getWaWidgetHint = (): boolean => {
+      if (cachedWaWidgetHint === undefined) cachedWaWidgetHint = elementHasWhatsappHint(el);
+      return cachedWaWidgetHint;
+    };
     for (const waNumAttr of ['data-wa-number', 'data-whatsapp-number', 'data-number', 'data-phone']) {
-      if ((waNumAttr === 'data-number' || waNumAttr === 'data-phone') && !waWidgetHint) continue;
       const rawNum = el.getAttribute(waNumAttr)?.trim();
       if (!rawNum) continue;
+      if ((waNumAttr === 'data-number' || waNumAttr === 'data-phone') && !getWaWidgetHint()) continue;
       const waDigits = normalizeWhatsappDigits(rawNum, countryHint);
       if (waDigits) extraSocialCandidates.push(`https://wa.me/${waDigits.slice(1)}`);
     }
@@ -6438,7 +8192,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     // tel:（严格三分法路由 + 共用号 E.164 记录 + 派生渠道个人号追踪）
     if (/^(?:tel|callto):/iu.test(rawHref)) {
       if (elementIsInFaxContext(el)) continue;
-      const labelCtx = extractLocalLabelForAnchor(el, document.body ?? document.documentElement ?? el);
+      const labelCtx = extractLocalLabelForAnchor(el, domIndex.bodyEl);
       if (hasFaxPhoneLabel(labelCtx) && !COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(labelCtx)) continue;
       const headingCtx = findCorporateDepartmentHeadingContext(el);
       const parsedBase = parsePhoneWithMetadata(rawHref, {
@@ -6459,20 +8213,29 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         continue;
       }
 
-      const isWaLink = elementHasWhatsappHint(el) || /whats\s*app/iu.test(labelCtx);
+      const isWaLink = getWaWidgetHint() || /whats\s*app/iu.test(labelCtx);
       const isDualWaPhone =
         isWaLink &&
         /(?<![\p{L}\p{N}_])(?:tel\.?|phone|telefon|t[ée]l\.?|switchboard|main|zentrale)(?![\p{L}\p{N}_])/iu.test(
           labelCtx,
         );
       const inDocFooter = isInsideDocumentFooter(el);
+      let footerAncestor: Element | null = null;
+      if (inDocFooter) {
+        for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+          if (cur.localName === 'footer' || cur.getAttribute('role') === 'contentinfo') {
+            footerAncestor = cur;
+            break;
+          }
+        }
+      }
       const nearPerson = inDocFooter
         ? isAnchorInFooterPersonBlock(
             el,
-            el.closest('footer, [role="contentinfo"]') ?? el.parentElement ?? el,
+            footerAncestor ?? el.parentElement ?? el,
             labelCtx,
           )
-        : lineHasPersonContext(labelCtx) || elementHasNeighborPersonContext(el);
+        : lineHasPersonCtx(labelCtx) || elementHasNeighborPersonContext(el);
       if (nearPerson) {
         personalOrDroppedPhoneE164s.add(parsed.e164);
       }
@@ -6546,7 +8309,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     }
 
     // 站内 WhatsApp 跳转路由（如 `/wa/musteri-hizmetleri/?number=+905330966256`）
-    if (waWidgetHint || /(?:^|\/)(?:wa|whatsapp)(?:\/|$)/iu.test(resolved)) {
+    if (/(?:^|\/)(?:wa|whatsapp)(?:\/|$)/iu.test(resolved) || (resolved.includes('?') && getWaWidgetHint())) {
       try {
         const waRedirectUrl = new URL(resolved);
         const qNum =
@@ -6576,7 +8339,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         const parsedLink = new URL(resolved);
         const linkHost = parsedLink.hostname.toLowerCase().replace(/^www\./u, '');
         const sameSite = linkHost === pageOriginHost || linkHost.endsWith(`.${pageOriginHost}`);
-        const anchorText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const anchorText = getNormTextFullOrCached(el);
         const anchorTitle = (el.getAttribute('title') ?? '').replace(/\s+/gu, ' ').trim();
         if (sameSite && !parsedLink.hash) {
           const pathAndText = `${parsedLink.pathname} ${anchorText}`;
@@ -6622,9 +8385,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
             EXTERNAL_SUPPLIER_PORTAL_ANCHOR_RE.test(anchorTitle);
           let contextMatch = false;
           if (!directAnchorMatch && isProcurementOrTenderPage && EXTERNAL_SUPPLIER_GENERIC_CTA_RE.test(anchorText)) {
-            const ctxEl = el.closest('p, li, dd, td');
-            const ctxTxt = (ctxEl?.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            if (ctxTxt.length >= 12 && ctxTxt.length <= 450 && EXTERNAL_SUPPLIER_CONTEXT_HINT_RE.test(ctxTxt)) {
+            const ctxEl = closestByTags(el, CLOSEST_PROCUREMENT_CTX_TAGS);
+            const ctxTxt = getNormTextBounded(ctxEl, 450);
+            if (ctxTxt && ctxTxt.length >= 12 && EXTERNAL_SUPPLIER_CONTEXT_HINT_RE.test(ctxTxt)) {
               contextMatch = true;
             }
           }
@@ -6670,13 +8433,14 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     'button',
   ]);
   const stage2Elements: Element[] = [...allElements];
+  const FOOTER_EXTRA_DESC_TAGS = new Set(['p', 'li', 'dd', 'td', 'div', 'section', 'address']);
   for (const fc of footerCandidates) {
     if (!isDocumentLevelFooterElement(fc) && !isCompanyAddressElement(fc)) continue;
     if (!seenDomEls.has(fc)) {
       seenDomEls.add(fc);
       stage2Elements.push(fc);
     }
-    for (const desc of fc.querySelectorAll('p, li, dd, td, div, section, address')) {
+    for (const desc of collectDescendantsFast(fc, (n) => FOOTER_EXTRA_DESC_TAGS.has(n.localName))) {
       if (!seenDomEls.has(desc)) {
         seenDomEls.add(desc);
         stage2Elements.push(desc);
@@ -6684,38 +8448,60 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     }
   }
   const isInsideFaxSubtreeContext = (el: Element): boolean => {
+    const cached = domIndex.insideFaxSubtreeCache.get(el);
+    if (cached !== undefined) return cached;
+    const chain: Element[] = [];
+    let result = false;
     for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-      if (isFaxElementSubtree(cur)) return true;
+      const curCached = domIndex.insideFaxSubtreeCache.get(cur);
+      if (curCached !== undefined) {
+        result = curCached;
+        break;
+      }
+      chain.push(cur);
+      if (isFaxElementSubtree(cur)) {
+        result = true;
+        break;
+      }
       const tag = cur.localName;
       if (tag === 'tr' || tag === 'dl' || tag === 'table' || tag === 'article' || tag === 'section' || tag === 'body') {
         break;
       }
     }
-    return false;
+    for (const node of chain) {
+      domIndex.insideFaxSubtreeCache.set(node, result);
+    }
+    return result;
   };
   const visitedStage2Text = new Set<string>();
   for (const el of stage2Elements) {
+    budget.tick('stage2b_blocks');
     if (!stage2BlockTags.has(el.localName)) continue;
     if (isInsidePersonZone(el)) continue;
     if (isInsideFaxSubtreeContext(el)) continue;
     // 若容器包含嵌套块级子元素，仅抽取本容器自身的直接文本/行内子元素（既不丢失 footer/div 直接文本，又不重复扫描子块）
-    const hasNestedBlock =
-      (el.localName === 'div' ||
-        el.localName === 'section' ||
-        el.localName === 'footer' ||
-        el.localName === 'header' ||
-        el.localName === 'aside' ||
-        el.localName === 'article') &&
-      Array.from(el.children).some((c) =>
-        ['div', 'section', 'article', 'ul', 'ol', 'table', 'p', 'address', 'dl', 'header', 'footer'].includes(
-          c.localName,
-        ),
-      );
+    let hasNestedBlock = false;
+    if (
+      el.localName === 'div' ||
+      el.localName === 'section' ||
+      el.localName === 'footer' ||
+      el.localName === 'header' ||
+      el.localName === 'aside' ||
+      el.localName === 'article'
+    ) {
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (STAGE2_NESTED_BLOCK_CHILD_TAGS.has(c.localName)) {
+          hasNestedBlock = true;
+          break;
+        }
+      }
+    }
     const rawLines = readElementLines(el, {
       includeWhatsappIconHints: true,
       includeFaxAndRowHints: true,
       directInlineOnly: hasNestedBlock,
       skipElement: isInsidePersonZone,
+      maxOutputChars: 1500,
     });
     let rawBlock = rawLines.join('\n').trim();
     if (!rawBlock || rawBlock.length < 5 || rawBlock.length > 1500) continue;
@@ -6724,10 +8510,10 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     if (!hasNestedBlock && rawBlock.length <= 80 && el.localName !== 'dd' && el.localName !== 'td') {
       const prevEl = el.previousElementSibling;
       if (prevEl && !isInsidePersonZone(prevEl)) {
-        const prevTxt = (prevEl.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        const prevTxt = getNormTextBounded(prevEl, 32);
         if (
+          prevTxt &&
           prevTxt.length >= 2 &&
-          prevTxt.length <= 32 &&
           !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
           !/[@]|https?:\/\//iu.test(prevTxt) &&
           !rawBlock.toLowerCase().startsWith(prevTxt.toLowerCase())
@@ -6736,6 +8522,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
         }
       }
     }
+
+    // 零副作用快筛：无邮箱、无 ≥7 位数字、无社媒/IM/WhatsApp 关键词的普通正文块直接跳过，避免触发昂贵的上下文回溯
+    if (!blockMayContainStage2Contact(rawBlock)) continue;
 
     const inDocFooterOrCompAddr = isInsideDocumentFooterOrCompanyAddress(el);
     const inStaffTable = isInsideStaffTable(el);
@@ -6751,17 +8540,40 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       .split(/\r?\n/u)
       .map((l) => l.trim())
       .filter(Boolean);
-    const neighborHasPerson = elementHasNeighborPersonContext(el);
+    const elInDocFooter = isInsideDocumentFooter(el);
+    let cachedNeighborHasPerson: boolean | undefined;
+    const getNeighborHasPerson = (): boolean => {
+      if (cachedNeighborHasPerson === undefined) {
+        cachedNeighborHasPerson = elementHasNeighborPersonContext(el);
+      }
+      return cachedNeighborHasPerson;
+    };
 
     // 逐行处理：公司显式 WhatsApp 文本、文本 IM 句柄与裸官方 URL、以及受三分法约束的公司文本电话
-    const elInDocFooter = isInsideDocumentFooter(el);
     for (let li = 0; li < cleanedLines.length; li += 1) {
       const lineText = cleanedLines[li]!;
-      const lineNearPerson = elInDocFooter
-        ? isFooterLineOrBlockInPersonContext(el, cleanedLines, li, cleanedBlock)
-        : inStaffTable || neighborHasPerson || hasPersonContextInLines(cleanedLines, li, 2);
+      let cachedLineNearPerson: boolean | undefined;
+      const getLineNearPerson = (): boolean => {
+        if (cachedLineNearPerson === undefined) {
+          if (elInDocFooter) {
+            cachedLineNearPerson = isFooterLineOrBlockInPersonContext(el, cleanedLines, li, cleanedBlock);
+          } else if (inStaffTable || getNeighborHasPerson()) {
+            cachedLineNearPerson = true;
+          } else {
+            let near = lineHasPersonCtx(lineText);
+            for (let d = 1; !near && d <= 2; d += 1) {
+              if (li - d >= 0 && lineHasPersonCtx(cleanedLines[li - d]!)) near = true;
+              if (!near && li + d < cleanedLines.length && lineHasPersonCtx(cleanedLines[li + d]!)) near = true;
+            }
+            cachedLineNearPerson = near;
+          }
+        }
+        return cachedLineNearPerson;
+      };
 
-      for (const waHit of extractExplicitWhatsAppFromText(lineText, countryHint)) {
+      const waHits = extractExplicitWhatsAppFromText(lineText, countryHint);
+      for (const waHit of waHits) {
+        const lineNearPerson = getLineNearPerson();
         if (lineNearPerson && !isDedicatedSocialOrChatWidget(el)) {
           personalOrAmbiguousWhatsapps.add(waHit.value.toLowerCase());
           if (waHit.value.startsWith('+')) personalOrDroppedPhoneE164s.add(waHit.value);
@@ -6805,8 +8617,9 @@ export function extractStructuredChannelsAndPeopleFromDocument(
       }
 
       // 公司文本 IM 句柄（WeChat / Telegram / LINE / Zalo / Viber / KakaoTalk）与未加超链接的裸官方 URL
-      if (!lineNearPerson) {
-        for (const im of extractTextImHandles(lineText, { countryHint })) {
+      const imHandlesFound = extractTextImHandles(lineText, { countryHint });
+      if (imHandlesFound.length > 0 && !getLineNearPerson()) {
+        for (const im of imHandlesFound) {
           if (personalHandlesToBlockFromCompany.has(im.value.toLowerCase())) continue;
           pushCompanyChannel({
             channel: im.channel,
@@ -6816,158 +8629,172 @@ export function extractStructuredChannelsAndPeopleFromDocument(
             sourceUrl: input.pageUrl,
           });
         }
-        PLAIN_TEXT_SOCIAL_IM_URL_RE.lastIndex = 0;
-        let urlMatch: RegExpExecArray | null;
-        while ((urlMatch = PLAIN_TEXT_SOCIAL_IM_URL_RE.exec(lineText)) !== null) {
-          const rawUrl = urlMatch[0].replace(/[),.;:\]]+$/u, '');
-          const candidateUrl = /^https?:\/\//iu.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-          const social = classifyCompanyChannelUrl(candidateUrl, { countryHint });
-          if (!social) continue;
-          if (personalHandlesToBlockFromCompany.has(social.value.toLowerCase())) continue;
-          const isMessaging =
-            social.channel === 'whatsapp' ||
-            social.channel === 'wechat' ||
-            social.channel === 'telegram' ||
-            social.channel === 'line' ||
-            social.channel === 'zalo' ||
-            social.channel === 'viber' ||
-            social.channel === 'kakao';
-          if (social.channel === 'whatsapp') {
-            companyWhatsappValues.add(social.value.toLowerCase());
-            if (social.value.startsWith('+') && (elInDocFooter || COMPANY_WHATSAPP_LABEL_RE.test(lineText))) {
-              companyOwnedExplicitWaE164s.add(social.value);
+      }
+      PLAIN_TEXT_SOCIAL_IM_URL_RE.lastIndex = 0;
+      let urlMatch: RegExpExecArray | null;
+      let checkedNearForUrls = false;
+      let nearForUrls = false;
+      while ((urlMatch = PLAIN_TEXT_SOCIAL_IM_URL_RE.exec(lineText)) !== null) {
+        if (!checkedNearForUrls) {
+          nearForUrls = getLineNearPerson();
+          checkedNearForUrls = true;
+        }
+        if (nearForUrls) break;
+        const rawUrl = urlMatch[0].replace(/[),.;:\]]+$/u, '');
+        const candidateUrl = /^https?:\/\//iu.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        const social = classifyCompanyChannelUrl(candidateUrl, { countryHint });
+        if (!social) continue;
+        if (personalHandlesToBlockFromCompany.has(social.value.toLowerCase())) continue;
+        const isMessaging =
+          social.channel === 'whatsapp' ||
+          social.channel === 'wechat' ||
+          social.channel === 'telegram' ||
+          social.channel === 'line' ||
+          social.channel === 'zalo' ||
+          social.channel === 'viber' ||
+          social.channel === 'kakao';
+        if (social.channel === 'whatsapp') {
+          companyWhatsappValues.add(social.value.toLowerCase());
+          if (social.value.startsWith('+') && (elInDocFooter || COMPANY_WHATSAPP_LABEL_RE.test(lineText))) {
+            companyOwnedExplicitWaE164s.add(social.value);
+          }
+        }
+        pushCompanyChannel({
+          channel: social.channel,
+          value: social.value,
+          subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
+          ...(isMessaging
+            ? { messagingSourceContext: resolveMessagingSourceContext(el, lineText) }
+            : {}),
+          sourceUrl: input.pageUrl,
+        });
+      }
+
+      if (hasAtLeastNDigits(lineText, 7)) {
+        TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
+        const phoneMatches: RegExpExecArray[] = [];
+        let pmTmp: RegExpExecArray | null;
+        while ((pmTmp = TEXT_PHONE_CANDIDATE_RE.exec(lineText)) !== null) {
+          phoneMatches.push(pmTmp);
+        }
+        if (phoneMatches.length > 0) {
+          const lineNearPerson = getLineNearPerson();
+          // 处于人员上下文的文本行：把其中非传真号码记入 personalOrDroppedPhoneE164s，供阶段 3B 阻断其派生 IM（wa.me/zalo.me/Viber/Telegram）进公司渠道
+          if (inStaffTable || lineNearPerson) {
+            for (const pm of phoneMatches) {
+              const rawCand = pm[0].trim();
+              const before = (lineText.slice(Math.max(0, pm.index - 40), pm.index).split(/[|;•·]/u).pop() ?? '');
+              const after = (lineText.slice(pm.index + rawCand.length, Math.min(lineText.length, pm.index + rawCand.length + 24)).split(/[|;•·]/u)[0] ?? '');
+              if (hasFaxPhoneLabel(before) || hasFaxPhoneLabel(after)) continue;
+              const parsedP = parsePhoneWithMetadata(rawCand, { countryHint, labelContext: `${before} ${after}`.trim() });
+              if (parsedP) personalOrDroppedPhoneE164s.add(parsedP.e164);
             }
-          }
-          pushCompanyChannel({
-            channel: social.channel,
-            value: social.value,
-            subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
-            ...(isMessaging
-              ? { messagingSourceContext: resolveMessagingSourceContext(el, lineText) }
-              : {}),
-            sourceUrl: input.pageUrl,
-          });
-        }
-      }
-
-      // 处于人员上下文的文本行：把其中非传真号码记入 personalOrDroppedPhoneE164s，供阶段 3B 阻断其派生 IM（wa.me/zalo.me/Viber/Telegram）进公司渠道
-      if (inStaffTable || lineNearPerson) {
-        TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
-        let pm: RegExpExecArray | null;
-        while ((pm = TEXT_PHONE_CANDIDATE_RE.exec(lineText)) !== null) {
-          const rawCand = pm[0].trim();
-          const before = (lineText.slice(Math.max(0, pm.index - 40), pm.index).split(/[|;•·]/u).pop() ?? '');
-          const after = (lineText.slice(pm.index + rawCand.length, Math.min(lineText.length, pm.index + rawCand.length + 24)).split(/[|;•·]/u)[0] ?? '');
-          if (hasFaxPhoneLabel(before) || hasFaxPhoneLabel(after)) continue;
-          const parsedP = parsePhoneWithMetadata(rawCand, { countryHint, labelContext: `${before} ${after}`.trim() });
-          if (parsedP) personalOrDroppedPhoneE164s.add(parsedP.e164);
-        }
-      }
-
-      // 公司文本电话（严格三分法路由 + 共用号 E.164 记录 + #1349 无主裸手机拒收 + 跨行分机拼接）
-      if (!inStaffTable && !lineNearPerson) {
-        const nextLineExtMatch =
-          li + 1 < cleanedLines.length ? STANDALONE_EXT_VALUE_RE.exec(cleanedLines[li + 1]!) : null;
-        const nextLineExt = nextLineExtMatch?.[1]
-          ? normalizeContactPhoneExt(nextLineExtMatch[1])
-          : undefined;
-        TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = TEXT_PHONE_CANDIDATE_RE.exec(lineText)) !== null) {
-          const rawCand = m[0].trim();
-          const rawBefore = lineText.slice(Math.max(0, m.index - 40), m.index);
-          const rawAfter = lineText.slice(
-            m.index + rawCand.length,
-            Math.min(lineText.length, m.index + rawCand.length + 24),
-          );
-          const before = rawBefore.split(/[|;•·]/u).pop() ?? '';
-          const after = rawAfter.split(/[|;•·]/u)[0] ?? '';
-          if (hasFaxPhoneLabel(before) || hasFaxPhoneLabel(after)) continue;
-          // 若标签只有 WhatsApp（无 Tel/Phone/Switchboard），已由上面 WhatsApp 规则处理，不重复写 phone
-          if (
-            (/(?:whats\s*app)/iu.test(`${before} ${after}`) ||
-              /(?:^|\s)wa\s*[:：]/iu.test(before)) &&
-            !/(?:tel\.?|phone|telefon|t[ée]l\.?|switchboard|main|zentrale|conmutador)/iu.test(before)
-          ) {
-            continue;
-          }
-
-          const parsedBase = parsePhoneWithMetadata(rawCand, {
-            countryHint,
-            labelContext: `${before} ${after} ${blockHeadingCtx}`.trim(),
-          });
-          if (!parsedBase) continue;
-          const parsed =
-            !parsedBase.phoneExt && nextLineExt && !/^0+$/u.test(nextLineExt)
-              ? { ...parsedBase, phoneExt: nextLineExt }
-              : parsedBase;
-
-          // 单行混排分段检查（如 `Main Office: +84 ... | 0987.029.502 (Ms. Châu)`）
-          const segSlice = `${before} ${rawCand} ${after}`.trim();
-          if (!hasExplicitCorporateOrDepartmentPhoneLabel(before) && hasBroadPersonNameInText(segSlice)) {
-            personalOrDroppedPhoneE164s.add(parsed.e164);
-            continue;
-          }
-
-          const phoneCtx = resolvePositiveCompanyPhoneContext(
-            el,
-            `${before} ${after}`,
-            blockHeadingCtx,
-          );
-          if (phoneCtx) {
-            // 公司上下文出现即先记入 companySwitchboardE164s（含公司级手机），再按 #1349 决定是否进公司 phone
-            companySwitchboardKeys.add(`${parsed.e164}|${parsed.phoneExt ?? ''}`);
-            if (!parsed.phoneExt) {
-              companySwitchboardE164s.add(parsed.e164);
-              if (phoneCtx === 'corporate_switchboard_label') {
-                explicitCorporateLabeledSwitchboardE164s.add(parsed.e164);
+          } else {
+            // 公司文本电话（严格三分法路由 + 共用号 E.164 记录 + #1349 无主裸手机拒收 + 跨行分机拼接）
+            const nextLineExtMatch =
+              li + 1 < cleanedLines.length ? STANDALONE_EXT_VALUE_RE.exec(cleanedLines[li + 1]!) : null;
+            const nextLineExt = nextLineExtMatch?.[1]
+              ? normalizeContactPhoneExt(nextLineExtMatch[1])
+              : undefined;
+            for (const m of phoneMatches) {
+              const rawCand = m[0].trim();
+              const rawBefore = lineText.slice(Math.max(0, m.index - 40), m.index);
+              const rawAfter = lineText.slice(
+                m.index + rawCand.length,
+                Math.min(lineText.length, m.index + rawCand.length + 24),
+              );
+              const before = rawBefore.split(/[|;•·]/u).pop() ?? '';
+              const after = rawAfter.split(/[|;•·]/u)[0] ?? '';
+              if (hasFaxPhoneLabel(before) || hasFaxPhoneLabel(after)) continue;
+              // 若标签只有 WhatsApp（无 Tel/Phone/Switchboard），已由上面 WhatsApp 规则处理，不重复写 phone
+              if (
+                (/(?:whats\s*app)/iu.test(`${before} ${after}`) ||
+                  /(?:^|\s)wa\s*[:：]/iu.test(before)) &&
+                !/(?:tel\.?|phone|telefon|t[ée]l\.?|switchboard|main|zentrale|conmutador)/iu.test(before)
+              ) {
+                continue;
               }
+
+              const parsedBase = parsePhoneWithMetadata(rawCand, {
+                countryHint,
+                labelContext: `${before} ${after} ${blockHeadingCtx}`.trim(),
+              });
+              if (!parsedBase) continue;
+              const parsed =
+                !parsedBase.phoneExt && nextLineExt && !/^0+$/u.test(nextLineExt)
+                  ? { ...parsedBase, phoneExt: nextLineExt }
+                  : parsedBase;
+
+              // 单行混排分段检查（如 `Main Office: +84 ... | 0987.029.502 (Ms. Châu)`）
+              const segSlice = `${before} ${rawCand} ${after}`.trim();
+              if (!hasExplicitCorporateOrDepartmentPhoneLabel(before) && hasBroadPersonNameInText(segSlice)) {
+                personalOrDroppedPhoneE164s.add(parsed.e164);
+                continue;
+              }
+
+              const phoneCtx = resolvePositiveCompanyPhoneContext(
+                el,
+                `${before} ${after}`,
+                blockHeadingCtx,
+              );
+              if (phoneCtx) {
+                // 公司上下文出现即先记入 companySwitchboardE164s（含公司级手机），再按 #1349 决定是否进公司 phone
+                companySwitchboardKeys.add(`${parsed.e164}|${parsed.phoneExt ?? ''}`);
+                if (!parsed.phoneExt) {
+                  companySwitchboardE164s.add(parsed.e164);
+                  if (phoneCtx === 'corporate_switchboard_label') {
+                    explicitCorporateLabeledSwitchboardE164s.add(parsed.e164);
+                  }
+                }
+              }
+
+              // 若明确标了手机/个人直线且无人名（含尾随 `(Mobile)` / `(Cel)`），直接拒收（保持 #1349 口径）
+              if (
+                parsed.phoneType === 'mobile' ||
+                EXPLICIT_MOBILE_LABEL_RE.test(before) ||
+                EXPLICIT_MOBILE_LABEL_RE.test(after)
+              ) {
+                continue;
+              }
+              if (!phoneCtx) continue;
+              const verdict = evaluateCompanyChannelPhone(parsed.e164, {
+                countryHint,
+                sourceContext: phoneCtx,
+                nearPerson: false,
+                sourcePath: 'shared_extractor_stage2_text',
+              });
+              if (!verdict.allowed) continue;
+              pushCompanyChannel({
+                channel: 'phone',
+                value: parsed.e164,
+                phoneType: parsed.phoneType,
+                ...(parsed.phoneExt ? { phoneExt: parsed.phoneExt } : {}),
+                subjectVerified: true,
+                phoneSourceContext: phoneCtx,
+                sourceUrl: input.pageUrl,
+              });
             }
           }
-
-          // 若明确标了手机/个人直线且无人名（含尾随 `(Mobile)` / `(Cel)`），直接拒收（保持 #1349 口径）
-          if (
-            parsed.phoneType === 'mobile' ||
-            EXPLICIT_MOBILE_LABEL_RE.test(before) ||
-            EXPLICIT_MOBILE_LABEL_RE.test(after)
-          ) {
-            continue;
-          }
-          if (!phoneCtx) continue;
-          const verdict = evaluateCompanyChannelPhone(parsed.e164, {
-            countryHint,
-            sourceContext: phoneCtx,
-            nearPerson: false,
-            sourcePath: 'shared_extractor_stage2_text',
-          });
-          if (!verdict.allowed) continue;
-          pushCompanyChannel({
-            channel: 'phone',
-            value: parsed.e164,
-            phoneType: parsed.phoneType,
-            ...(parsed.phoneExt ? { phoneExt: parsed.phoneExt } : {}),
-            subjectVerified: true,
-            phoneSourceContext: phoneCtx,
-            sourceUrl: input.pageUrl,
-          });
         }
       }
     }
 
     // 公司文本角色邮箱
-    STRICT_EMAIL_RE.lastIndex = 0;
-    for (const m of cleanedBlock.matchAll(STRICT_EMAIL_RE)) {
-      const canonical = normalizeCandidateEmail(m[1]!);
-      if (!canonical) continue;
-      const roleCheck = isRoleOrFunctionalEmail(canonical);
-      if (roleCheck.isRole) {
-        pushCompanyChannel({
-          channel: 'email',
-          value: canonical,
-          emailType: roleCheck.emailType,
-          subjectVerified: true,
-          sourceUrl: input.pageUrl,
-        });
+    if (cleanedBlock.includes('@')) {
+      STRICT_EMAIL_RE.lastIndex = 0;
+      for (const m of cleanedBlock.matchAll(STRICT_EMAIL_RE)) {
+        const canonical = normalizeCandidateEmail(m[1]!);
+        if (!canonical) continue;
+        const roleCheck = isRoleOrFunctionalEmail(canonical);
+        if (roleCheck.isRole) {
+          pushCompanyChannel({
+            channel: 'email',
+            value: canonical,
+            emailType: roleCheck.emailType,
+            subjectVerified: true,
+            sourceUrl: input.pageUrl,
+          });
+        }
       }
     }
   }
@@ -7031,14 +8858,17 @@ export function extractStructuredChannelsAndPeopleFromDocument(
 
   // 把未通过强证据但互不嵌套的独立人员卡/人员表格行纳入共用号计数（如学校/机关目录表中 1 名核验人 + 1 名 Ms. X 共用主号+同一分机）
   const unverifiedList = [...unverifiedPersonContainers];
-  const disjointUnverifiedContainers = unverifiedList.filter((el) => {
-    if (isInsideConsumedZone(el) || hasConsumedDescendant(el)) return false;
-    for (const other of unverifiedList) {
-      if (other !== el && el.contains(other)) return false;
+  const ancestorsOfUnverified = new Set<Element>();
+  for (const u of unverifiedList) {
+    for (let anc = u.parentElement; anc; anc = anc.parentElement) {
+      ancestorsOfUnverified.add(anc);
     }
-    return true;
-  });
+  }
+  const disjointUnverifiedContainers = unverifiedList.filter(
+    (el) => !isInsideConsumedZone(el) && !hasConsumedDescendant(el) && !ancestorsOfUnverified.has(el),
+  );
   for (const uEl of disjointUnverifiedContainers) {
+    budget.tick('stage3_unverified');
     const uAnalysis = analyzeCardSlotsAcrossRoots([uEl], companyNorm, input.companyDomain);
     const duplicateOwnerKey =
       uAnalysis.names.length === 1 ? nameDedupeKey(uAnalysis.names[0]!) : '';
@@ -7081,6 +8911,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
 
   // 汇总所有处于模糊/未验证人员容器内的非总机号码，供阶段 3B 派生 IM 归属追踪使用
   for (const ambEl of ambiguousPersonContainers) {
+    budget.tick('stage3_ambiguous');
     if (isInsideConsumedZone(ambEl)) continue;
     const { phones: ambPhones, whatsapps: ambWas } = extractPhonesInRoots(
       [ambEl],
@@ -7111,7 +8942,7 @@ export function extractStructuredChannelsAndPeopleFromDocument(
     const surnameMatchesDomain = domainStem.length >= 4 && nameMatchesHandleToken(sole.fullName, domainStem);
     if (!matchedPractitionerDetector && !surnameMatchesDomain) return false;
     if (matchedPractitionerDetector) return true;
-    const pageBodySample = (document.body?.textContent ?? '').slice(0, 12_000);
+    const pageBodySample = domIndex.bodyEl ? (domIndex.bodyEl.textContent ?? '').slice(0, 12_000) : '';
     return /(?<![\p{L}\p{N}_])(?:entreprise\s+individuelle|auto[- ]?entrepreneur|micro[- ]?entreprise|einzelunternehmen|einzelunternehmer(?:in)?|sole\s+proprietor(?:ship)?|ditta\s+individuale|aut[óo]nomo|jednoosobowa\s+dzia[łl]alno[śs][ćc]|индивидуальный\s+предприниматель)(?![\p{L}\p{N}_])|(?:個人事業主|개인사업자)/iu.test(
       pageBodySample,
     );
@@ -7612,25 +9443,60 @@ export function extractStructuredChannelsAndPeopleFromHtml(
   input: StructuredHtmlContactExtractionInput,
 ): StructuredHtmlExtractionResult {
   if (!input.html || !input.html.trim()) {
-    return {
-      people: [],
-      companyChannels: [],
-      companySocialLinks: [],
-      unverifiedCompanySocialLinks: [],
-      supplierPortalUrls: [],
-      formUrls: [],
-    };
+    return emptyStructuredExtractionResult();
   }
-  const boundedHtml = prepareHtmlForDomParse(input.html);
-  const { document } = parseHTML(boundedHtml);
-  return extractStructuredChannelsAndPeopleFromDocument(document as unknown as Document, {
-    pageUrl: input.pageUrl,
-    companyName: input.companyName,
-    companyDomain: input.companyDomain,
-    countryHint: input.countryHint,
-    sourceOrigin: input.sourceOrigin,
-    pageKind: input.pageKind,
-  });
+  const maxElapsedMs =
+    typeof input.maxElapsedMs === 'number' && Number.isFinite(input.maxElapsedMs) && input.maxElapsedMs > 0
+      ? input.maxElapsedMs
+      : DEFAULT_MAX_EXTRACT_ELAPSED_MS;
+  const maxWorkUnits =
+    typeof input.maxWorkUnits === 'number' && Number.isFinite(input.maxWorkUnits) && input.maxWorkUnits > 0
+      ? input.maxWorkUnits
+      : DEFAULT_MAX_EXTRACT_WORK_UNITS;
+  const budget = new ExtractionBudgetGuard(maxElapsedMs, maxWorkUnits);
+  const htmlChars = input.html.length;
+
+  try {
+    const boundedHtml = prepareHtmlForDomParse(input.html);
+    budget.checkTime('prepare_html');
+    const document = parseHtmlDocumentSafe(boundedHtml, input.pageUrl, htmlChars);
+    if (!document) {
+      return emptyStructuredExtractionResult();
+    }
+    budget.checkTime('parse_html');
+    return extractStructuredChannelsAndPeopleFromDocument(
+      document,
+      {
+        pageUrl: input.pageUrl,
+        companyName: input.companyName,
+        companyDomain: input.companyDomain,
+        countryHint: input.countryHint,
+        sourceOrigin: input.sourceOrigin,
+        pageKind: input.pageKind,
+        maxElapsedMs,
+        maxWorkUnits,
+      },
+      { budget, htmlChars },
+    );
+  } catch (err) {
+    if (err instanceof ExtractionBudgetExceededError) {
+      logExtractorSafetyAbort('budget_exceeded', {
+        reason: err.reason,
+        phase: err.phase,
+        host: sanitizeHostForLog(input.pageUrl),
+        htmlChars,
+        elapsedMs: Math.round(err.elapsedMs),
+        workUnits: err.workUnits,
+      });
+      return emptyStructuredExtractionResult();
+    }
+    logExtractorSafetyAbort('runtime_error', {
+      host: sanitizeHostForLog(input.pageUrl),
+      htmlChars,
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
+    return emptyStructuredExtractionResult();
+  }
 }
 
 export function extractStructuredPersonCardsFromHtml(
