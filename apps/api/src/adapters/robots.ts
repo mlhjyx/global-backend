@@ -11,6 +11,10 @@
  */
 
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
+import type {
+  CrawlRateLimitDecision,
+  CrawlRateLimitFence,
+} from '../execution-limits/crawl-rate-limit-fence';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
@@ -25,6 +29,10 @@ import {
   PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
 } from '../platform-authority/platform-execution-contract';
 
+import {
+  classifyAntiBotResponse,
+  type AntiBotKind,
+} from './anti-bot-classifier';
 import { directoryRobotsPathDecision, directoryRobotsPolicy, type DirectoryRobotsCooldown, type DirectoryRobotsDecision } from './directory-robots-policy';
 import {
   matchedRobotsExceptionDomain,
@@ -46,6 +54,7 @@ import {
 
 type RobotsRuleBlockReason =
   | 'http_denied'
+  | 'rate_limited'
   | 'redirect_or_dns_error'
   | 'egress_blocked'
   | 'transport_error'
@@ -62,6 +71,7 @@ const TECHNICAL_REDIRECT_OR_DNS_EGRESS_CODES = new Set([
 export type RobotsDenyReason =
   | 'disallow'
   | 'http_denied'
+  | 'rate_limited'
   | 'redirect_or_dns_error'
   | 'egress_blocked'
   | 'transport_error'
@@ -74,6 +84,13 @@ export interface RobotsAccessDecision {
   readonly allowed: boolean;
   readonly reason: 'allowed' | RobotsDenyReason;
   readonly httpStatus?: number;
+  readonly antiBotKind?: AntiBotKind;
+  readonly antiBotReason?: string;
+  readonly retryAfterMs?: number;
+  /** 若 robots 阶段触发真限流且已接入退避栅栏，透出单次写入结果供调用方复用，避免重复记次。 */
+  readonly rateLimitDecision?: CrawlRateLimitDecision;
+  /** True only when robots.txt returned explicit 200 (non-challenge) or 404/410 and allowed the path for both `*` and `GlobalBot`. */
+  readonly robotsExplicitlyAllowed?: boolean;
   readonly egressCode?: string;
   readonly dnsErrorKind?: DnsErrorKind;
   /** True when robots.txt fetch failed with connection/TLS/timeout error (homepageOnly degraded state). */
@@ -110,11 +127,18 @@ interface RobotsRule {
   crawlDelayMs?: number;
   disallow: string[];
   allow?: string[];
+  globalBotDisallow?: string[];
+  globalBotAllow?: string[];
   known?: boolean;
   homepageOnly: boolean;
   fetchedAt: number;
+  /** 单条缓存有效期（毫秒）；缺省为 `TTL_MS`（1 小时），真限流按退避窗口短 TTL 缓存（≥60s）。 */
+  ttlMs?: number;
   blockReason?: RobotsRuleBlockReason;
   httpStatus?: number;
+  antiBotKind?: AntiBotKind;
+  antiBotReason?: string;
+  retryAfterMs?: number;
   egressCode?: string;
   dnsErrorKind?: DnsErrorKind;
   transportErrorCode?: string;
@@ -125,6 +149,15 @@ interface RobotsRule {
 const cache = new Map<string, RobotsRule>();
 const TTL_MS = 60 * 60 * 1000; // 1h（生产可对齐 SourcePolicy）
 export const MAX_ROBOTS_CACHE_ENTRIES = 2_000;
+
+/** 清理进程内 robots 缓存（供隔时复测或测试场景绕过陈旧缓存）。 */
+export function clearRobotsCache(origin?: string): void {
+  if (origin) {
+    cache.delete(origin);
+    return;
+  }
+  cache.clear();
+}
 
 function writeRobotsCache(origin: string, rule: RobotsRule): void {
   if (cache.has(origin)) cache.delete(origin);
@@ -152,6 +185,12 @@ export interface RobotsDependencies {
   dispatchPhysicalWire?: DispatchPhysicalWire;
   /** 可选调用方策略准入钩子（如 ToolBroker source_policy）；robots 跳转前调用，抛出时原样透传且不写缓存。 */
   admitUrl?: (url: string) => Promise<void>;
+  /** 可注入时钟，便于模拟时间推进后重新评估 robots 缓存与 Retry-After。 */
+  now?: () => number;
+  /** 为 true 时跳过本进程 robots 缓存直接重新探测（用于强制刷新或到期单次复测）。 */
+  bypassCache?: boolean;
+  /** 可选真限流退避栅栏：robots 返回 429/503 时统一写入域级退避并在退避窗口内短路。 */
+  crawlRateLimitFence?: CrawlRateLimitFence;
 }
 
 function extractTransportErrorCode(error: unknown): string | undefined {
@@ -170,6 +209,8 @@ function extractTransportErrorCode(error: unknown): string | undefined {
   return normalized || undefined;
 }
 
+const RATE_LIMIT_ROBOTS_MIN_CACHE_TTL_MS = 60_000;
+
 async function loadRobots(
   origin: string,
   request: typeof requestPublicHttp,
@@ -177,17 +218,29 @@ async function loadRobots(
   throwOnGuardFailure = false,
   readCrossSiteTarget?: () => string | undefined,
   admitUrlFailed: () => boolean = () => false,
-): Promise<RobotsRule> {
-  const cached = cache.get(origin);
-  if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
+  nowFn: () => number = Date.now,
+  bypassCache = false,
+): Promise<{ readonly rule: RobotsRule; readonly fromCache: boolean }> {
+  const nowMs = nowFn();
+  if (!bypassCache) {
+    const cached = cache.get(origin);
+    if (cached && nowMs - cached.fetchedAt < (cached.ttlMs ?? TTL_MS)) {
+      return { rule: cached, fromCache: true };
+    }
+  }
   let known = false;
   let disallow: string[] = [];
   let allow: string[] = [];
+  let globalBotDisallow: string[] = [];
+  let globalBotAllow: string[] = [];
   let homepageOnly = false;
   let sitemaps: string[] = [];
   let crawlDelayMs = 0;
   let blockReason: RobotsRuleBlockReason | undefined;
   let httpStatus: number | undefined;
+  let antiBotKind: AntiBotKind | undefined;
+  let antiBotReason: string | undefined;
+  let retryAfterMs: number | undefined;
   let egressCode: string | undefined;
   let dnsErrorKind: DnsErrorKind | undefined;
   let transportErrorCode: string | undefined;
@@ -204,20 +257,50 @@ async function loadRobots(
     const parsedFinal = URL.parse(res.finalUrl);
     finalOrigin = parsedFinal?.origin;
     finalPath = parsedFinal?.pathname;
-    known = res.ok || res.status === 404 || res.status === 410;
-    if (res.ok) {
-      ({ disallow, allow, crawlDelayMs } = parseBotRules(res.text));
-      sitemaps = advertisedSitemaps(finalOrigin ?? origin, res.text);
-    } else if ([401, 403, 429].includes(res.status)) {
+    const antiBot = classifyAntiBotResponse({
+      status: res.status,
+      headers: res.headers,
+      body: res.text,
+      url: res.finalUrl,
+      isRobotsTxt: true,
+      nowMs,
+    });
+    if (
+      antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL' ||
+      antiBot.kind === 'JS_CHALLENGE' ||
+      antiBot.kind === 'STATIC_403'
+    ) {
+      // 堵住 Cloudflare/Vercel 假 200 挑战 robots 漏洞及 401/403/407/429/451/503 挑战拦截
+      known = false;
       disallow = ['/'];
       blockReason = 'http_denied';
       httpStatus = res.status;
+      antiBotKind = antiBot.kind;
+      antiBotReason = antiBot.reason;
+      retryAfterMs = antiBot.retryAfterMs;
+    } else if (antiBot.kind === 'TRUE_RATE_LIMIT') {
+      // M2：真限流（429 或瞬时过载 503）当场停手不越过 robots 抓首页，
+      // 并按退避下限（max(60s, Retry-After)，封顶 1h）写入进程缓存，防止同一公司多个组件连续撞击 robots.txt。
+      known = false;
+      disallow = ['/'];
+      homepageOnly = false;
+      blockReason = 'rate_limited';
+      httpStatus = res.status;
+      antiBotKind = antiBot.kind;
+      antiBotReason = antiBot.reason;
+      retryAfterMs = antiBot.retryAfterMs;
+    } else if (res.ok) {
+      known = true;
+      ({ disallow, allow, globalBotDisallow, globalBotAllow, crawlDelayMs } = parseBotRules(res.text));
+      sitemaps = advertisedSitemaps(finalOrigin ?? origin, res.text);
+    } else if (res.status === 404 || res.status === 410) {
+      known = true;
     } else if (res.status >= 500) {
       homepageOnly = true;
       blockReason = 'upstream_5xx';
       httpStatus = res.status;
     }
-    // 4xx/无 robots → 视为无限制（RFC 惯例）
+    // 其他非拦截 4xx（如 400/405）保持历史 RFC 惯例
   } catch (error) {
     // A wrapped transport or durable ACK failure is request-local UNKNOWN, not
     // a robots fact. Never swallow it as network-unreachable allow or cache it.
@@ -231,7 +314,10 @@ async function loadRobots(
       // A suppression decision belongs to the current workspace/request. It is
       // fail-closed for this call, but must never become a one-hour global
       // origin fact that blocks unrelated workspaces.
-      return { disallow: ['/'], homepageOnly: false, fetchedAt: Date.now(), blockReason: 'egress_blocked', egressCode: 'suppression_action_gate' };
+      return {
+        rule: { disallow: ['/'], homepageOnly: false, fetchedAt: nowFn(), blockReason: 'egress_blocked', egressCode: 'suppression_action_gate' },
+        fromCache: false,
+      };
     }
     if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
       if (throwOnGuardFailure) throw error;
@@ -251,23 +337,33 @@ async function loadRobots(
       transportErrorCode = extractTransportErrorCode(error);
     }
   }
+  const rateLimitCacheTtlMs =
+    blockReason === 'rate_limited'
+      ? Math.min(TTL_MS, Math.max(RATE_LIMIT_ROBOTS_MIN_CACHE_TTL_MS, retryAfterMs ?? RATE_LIMIT_ROBOTS_MIN_CACHE_TTL_MS))
+      : undefined;
   const rule: RobotsRule = {
     known,
     disallow,
     ...(allow.length > 0 ? { allow } : {}),
+    ...(globalBotDisallow.length > 0 ? { globalBotDisallow } : {}),
+    ...(globalBotAllow.length > 0 ? { globalBotAllow } : {}),
     sitemaps,
     crawlDelayMs,
     homepageOnly,
-    fetchedAt: Date.now(),
+    fetchedAt: nowFn(),
+    ...(rateLimitCacheTtlMs !== undefined ? { ttlMs: rateLimitCacheTtlMs } : {}),
     ...(blockReason ? { blockReason } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(antiBotKind ? { antiBotKind } : {}),
+    ...(antiBotReason ? { antiBotReason } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(egressCode ? { egressCode } : {}),
     ...(dnsErrorKind ? { dnsErrorKind } : {}),
     ...(transportErrorCode ? { transportErrorCode } : {}),
     ...(finalOrigin ? { finalOrigin } : {}),
     ...(crossSiteTargetDomain ? { crossSiteTargetDomain } : {}),
   };
-  // 暂时性 DNS 解析失败（EAI_AGAIN / SERVFAIL / DoH 抖动）不得写入 1 小时进程全局 robots 缓存。
+  // 暂时性 DNS 解析失败不写入全局缓存；真限流以短 TTL（>=60s，匹配退避窗口）写入缓存防重复请求。
   if (dnsErrorKind !== 'temporary') {
     writeRobotsCache(origin, rule);
     // 双键写入：仅当同站跳转最终落到最终 origin 的 `/robots.txt` 时，同时缓存最终 origin，
@@ -281,12 +377,13 @@ async function loadRobots(
       writeRobotsCache(finalOrigin, rule);
     }
   }
-  return rule;
+  return { rule, fromCache: false };
 }
 
-/** 解析 `User-agent: *` 段落下的 Disallow 前缀（遵循 RFC 9309 多 User-agent 合并组规则）。 */
+/** 解析 `User-agent: *` 与 `User-agent: GlobalBot` 段落下的 Disallow 前缀。 */
 export function parseWildcardDisallow(robotsText: string): string[] {
-  return parseBotRules(robotsText).disallow;
+  const parsed = parseBotRules(robotsText);
+  return [...parsed.disallow, ...parsed.globalBotDisallow];
 }
 
 function parseBotRules(robotsText: string) {
@@ -294,7 +391,10 @@ function parseBotRules(robotsText: string) {
   const lines = robotsText.split(/\r?\n/).map((l) => l.replace(/#.*$/, '').trim());
   const disallow: string[] = [];
   const allow: string[] = [];
+  const globalBotDisallow: string[] = [];
+  const globalBotAllow: string[] = [];
   let inStar = false;
+  let inGlobalBot = false;
   let seenRuleInGroup = false;
   for (const line of lines) {
     const m = line.match(/^(user-agent|disallow|allow|crawl-delay)\s*:\s*(.*)$/i);
@@ -304,45 +404,63 @@ function parseBotRules(robotsText: string) {
     if (field === 'user-agent') {
       if (seenRuleInGroup) {
         inStar = false;
+        inGlobalBot = false;
         seenRuleInGroup = false;
       }
-      if (value === '*' || value.toLowerCase() === 'globalbot') inStar = true;
+      if (value === '*') inStar = true;
+      if (value.toLowerCase() === 'globalbot') inGlobalBot = true;
     } else {
       seenRuleInGroup = true;
-      if (field === 'crawl-delay' && inStar && value) {
+      if (field === 'crawl-delay' && (inStar || inGlobalBot) && value) {
         const seconds = Number(value);
         crawlDelayMs = Math.max(crawlDelayMs, Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : Infinity);
       }
-      if (field === 'disallow' && inStar && value) {
-        disallow.push(value);
+      if (field === 'disallow' && value) {
+        if (inStar) disallow.push(value);
+        if (inGlobalBot) globalBotDisallow.push(value);
       }
-      if (field === 'allow' && inStar && value) {
-        allow.push(value);
+      if (field === 'allow' && value) {
+        if (inStar) allow.push(value);
+        if (inGlobalBot) globalBotAllow.push(value);
       }
     }
   }
-  return { disallow, allow, crawlDelayMs };
+  return { disallow, allow, globalBotDisallow, globalBotAllow, crawlDelayMs };
 }
 
-/** RFC 9309 最长前缀匹配：`Allow` 与 `Disallow` 同时命中时取较长规则，等长时 `Allow` 优先；合成拦截规则始终拒绝。 */
-function isPathDisallowedByRule(rule: RobotsRule, path: string): boolean {
+function isPathDisallowedInGroup(
+  disallowPatterns: readonly string[],
+  allowPatterns: readonly string[] | undefined,
+  path: string,
+  ignoreAllow: boolean,
+): boolean {
   let longestDisallow = -1;
-  for (const pattern of rule.disallow) {
+  for (const pattern of disallowPatterns) {
     if (disallowsPath(pattern, path)) {
       const octets = Buffer.byteLength(pattern, 'utf8');
       if (octets > longestDisallow) longestDisallow = octets;
     }
   }
   if (longestDisallow < 0) return false;
-  if (rule.blockReason) return true;
+  if (ignoreAllow) return true;
   let longestAllow = -1;
-  for (const pattern of rule.allow ?? []) {
+  for (const pattern of allowPatterns ?? []) {
     if (disallowsPath(pattern, path)) {
       const octets = Buffer.byteLength(pattern, 'utf8');
       if (octets > longestAllow) longestAllow = octets;
     }
   }
   return longestDisallow > longestAllow;
+}
+
+/** 严格联合校验：`*` 与 `GlobalBot` 任一组禁止即拒绝（防 `*` 的 `Allow: /` 覆盖 `GlobalBot` 的 `Disallow: /`）；合成拦截规则始终拒绝。 */
+function isPathDisallowedByRule(rule: RobotsRule, path: string): boolean {
+  const synthetic = Boolean(rule.blockReason);
+  if (isPathDisallowedInGroup(rule.disallow, rule.allow, path, synthetic)) return true;
+  if (rule.globalBotDisallow?.length) {
+    return isPathDisallowedInGroup(rule.globalBotDisallow, rule.globalBotAllow, path, synthetic);
+  }
+  return false;
 }
 
 /** Advertised same-origin roots only, never guessed or implicitly traversed. */
@@ -358,9 +476,9 @@ export function advertisedSitemaps(origin: string, text: string): string[] {
   return [...roots];
 }
 
-export function cachedRobotsRule(origin: string) {
+export function cachedRobotsRule(origin: string, nowMs = Date.now()) {
   const rule = cache.get(origin);
-  return rule && Date.now() - rule.fetchedAt < TTL_MS ? rule : undefined;
+  return rule && nowMs - rule.fetchedAt < (rule.ttlMs ?? TTL_MS) ? rule : undefined;
 }
 
 export function cachedSitemaps(origin: string): readonly string[] {
@@ -372,8 +490,13 @@ export function renderRobotsHeader(url: string): Record<string, string> {
   const parsed = new URL(url);
   if (matchedRobotsExceptionDomain(parsed.hostname)) return {};
   const rule = cachedRobotsRule(parsed.origin);
-  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs || (rule.allow && rule.allow.length > 0)) return {};
-  const value = Buffer.from(JSON.stringify(rule.disallow)).toString('base64url');
+  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
+  const combinedDisallow = [...rule.disallow, ...(rule.globalBotDisallow ?? [])];
+  const hasAllowOverrides =
+    combinedDisallow.length > 0 &&
+    ((rule.allow && rule.allow.length > 0) || (rule.globalBotAllow && rule.globalBotAllow.length > 0));
+  if (hasAllowOverrides) return {};
+  const value = Buffer.from(JSON.stringify(combinedDisallow)).toString('base64url');
   return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
 }
 
@@ -509,6 +632,7 @@ export async function evaluateRobotsAccess(
   let transportErrorCode: string | undefined;
   let finalOrigin: string | undefined;
   let homepageOnly = false;
+  let robotsExplicitlyAllowed = false;
   let sitemaps: readonly string[] | undefined;
   const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
   if (exceptionDomain) {
@@ -538,15 +662,76 @@ export async function evaluateRobotsAccess(
     delay = policy.rules?.crawlDelayMs ?? 0;
     fetchedAt = policy.fetchedAt;
   } else {
-    const rule = await loadRobots(
+    const nowFn = dependencies.now ?? Date.now;
+    const cachedBeforeLoad = !dependencies.bypassCache ? cachedRobotsRule(u.origin, nowFn()) : undefined;
+    if (!cachedBeforeLoad && dependencies.crawlRateLimitFence) {
+      const checkNowMs = nowFn();
+      const fence = await dependencies.crawlRateLimitFence.check(u.href, checkNowMs);
+      if (fence.active) {
+        const remainingMs = Math.max(0, fence.nextRetryAtMs - checkNowMs);
+        return {
+          allowed: false,
+          reason: 'rate_limited',
+          httpStatus: fence.httpStatus || 429,
+          antiBotKind: 'TRUE_RATE_LIMIT',
+          retryAfterMs: remainingMs,
+          rateLimitDecision: {
+            kind: 'defer',
+            domain: fence.domain,
+            attempt: fence.attempt,
+            waitMs: remainingMs,
+            nextRetryAtMs: fence.nextRetryAtMs,
+            httpStatus: fence.httpStatus || 429,
+            source: 'existing_fence',
+          },
+          homepageOnly: false,
+          crawlDelayMs: 0,
+        };
+      }
+    }
+    const { rule, fromCache } = await loadRobots(
       u.origin,
       request,
       requestFailed,
       dependencies.throwOnGuardFailure,
       () => observedCrossSiteTarget,
       () => admitUrlFailed,
+      dependencies.now,
+      dependencies.bypassCache,
     );
     dependencies.signal?.throwIfAborted();
+    let rateLimitDecision: CrawlRateLimitDecision | undefined;
+    if (rule.blockReason === 'rate_limited' && dependencies.crawlRateLimitFence) {
+      const recordNowMs = nowFn();
+      if (!fromCache) {
+        rateLimitDecision = await dependencies.crawlRateLimitFence.recordRateLimit(u.href, {
+          httpStatus: rule.httpStatus ?? 429,
+          retryAfterMs: rule.retryAfterMs,
+          crawlDelayMs: rule.crawlDelayMs,
+          nowMs: recordNowMs,
+        });
+        if (rateLimitDecision.kind === 'defer') {
+          rule.ttlMs = Math.min(TTL_MS, Math.max(rule.ttlMs ?? RATE_LIMIT_ROBOTS_MIN_CACHE_TTL_MS, rateLimitDecision.waitMs));
+        } else if (rateLimitDecision.kind === 'long_cooldown') {
+          rule.ttlMs = TTL_MS;
+        }
+      } else {
+        const fence = await dependencies.crawlRateLimitFence.check(u.href, recordNowMs);
+        if (fence.active) {
+          const remainingMs = Math.max(0, fence.nextRetryAtMs - recordNowMs);
+          rateLimitDecision = {
+            kind: 'defer',
+            domain: fence.domain,
+            attempt: fence.attempt,
+            waitMs: remainingMs,
+            nextRetryAtMs: fence.nextRetryAtMs,
+            httpStatus: fence.httpStatus || rule.httpStatus || 429,
+            ...(rule.retryAfterMs !== undefined ? { retryAfterMs: rule.retryAfterMs } : {}),
+            source: 'existing_fence',
+          };
+        }
+      }
+    }
     dependencies.onSitemaps?.(rule.sitemaps ?? []);
     transportError = rule.blockReason === 'transport_error';
     transportErrorCode = rule.transportErrorCode;
@@ -569,17 +754,23 @@ export async function evaluateRobotsAccess(
       const reason: RobotsDenyReason =
         rule.egressCode === 'suppression_action_gate'
           ? 'action_denied'
-          : rule.blockReason === 'http_denied'
-            ? 'http_denied'
-            : rule.blockReason === 'redirect_or_dns_error'
-              ? 'redirect_or_dns_error'
-              : rule.blockReason === 'egress_blocked'
-                ? 'egress_blocked'
-                : 'disallow';
+          : rule.blockReason === 'rate_limited'
+            ? 'rate_limited'
+            : rule.blockReason === 'http_denied'
+              ? 'http_denied'
+              : rule.blockReason === 'redirect_or_dns_error'
+                ? 'redirect_or_dns_error'
+                : rule.blockReason === 'egress_blocked'
+                  ? 'egress_blocked'
+                  : 'disallow';
       return {
         allowed: false,
         reason,
         ...(rule.httpStatus !== undefined ? { httpStatus: rule.httpStatus } : {}),
+        ...(rule.antiBotKind ? { antiBotKind: rule.antiBotKind } : {}),
+        ...(rule.antiBotReason ? { antiBotReason: rule.antiBotReason } : {}),
+        ...(rule.retryAfterMs !== undefined ? { retryAfterMs: rule.retryAfterMs } : {}),
+        ...(rateLimitDecision ? { rateLimitDecision } : {}),
         ...(rule.egressCode ? { egressCode: rule.egressCode } : {}),
         ...(rule.dnsErrorKind ? { dnsErrorKind: rule.dnsErrorKind } : {}),
         ...(finalOrigin ? { finalOrigin } : {}),
@@ -589,6 +780,7 @@ export async function evaluateRobotsAccess(
         ...(rule.sitemaps?.length ? { sitemaps: rule.sitemaps } : {}),
       };
     }
+    robotsExplicitlyAllowed = Boolean(rule.known && !rule.homepageOnly && !rule.blockReason);
     delay = rule.crawlDelayMs ?? 0;
     fetchedAt = rule.fetchedAt;
   }
@@ -609,6 +801,7 @@ export async function evaluateRobotsAccess(
   return {
     allowed: true,
     reason: 'allowed',
+    ...(robotsExplicitlyAllowed ? { robotsExplicitlyAllowed: true } : {}),
     ...(transportError ? { transportError: true } : {}),
     ...(transportErrorCode ? { transportErrorCode } : {}),
     ...(finalOrigin ? { finalOrigin } : {}),

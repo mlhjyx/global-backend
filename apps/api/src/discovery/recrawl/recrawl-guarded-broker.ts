@@ -1,5 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  CrawlRateLimitDeferredError,
+  isCrawlRateLimitDeferredError,
+} from '../../execution-limits/crawl-rate-limit-fence';
+import {
   b2bDirectorySiteForUrl,
   composeBeforePhysicalWireWithDomainBreaker,
   DomainRequestLock,
@@ -337,6 +341,17 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
     const companyKey = extractCompanyTrackingKey(ctx);
 
     if (target && this.domainHealth.isDomainBlocked(target)) {
+      if (!this.domainHealth.isDomainPermanentlyBlocked(target)) {
+        const retryAt = this.domainHealth.activeRateLimitUntil(target);
+        if (retryAt !== undefined) {
+          throw new CrawlRateLimitDeferredError({
+            domain: domainKey ?? target,
+            nextRetryAtMs: retryAt,
+            attempt: 1,
+            httpStatus: 429,
+          });
+        }
+      }
       const reason = `recrawl_domain_circuit_open:${this.domainHealth.domainBlockReason(target) ?? 'blocked'}`;
       this.recordCompanyCall(companyKey, 'failure', reason);
       throw new ToolPolicyDenied(toolId, reason);
@@ -344,6 +359,17 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
 
     const executeInvoke = async (): Promise<ToolResult<O>> => {
       if (target && this.domainHealth.isDomainBlocked(target)) {
+        if (!this.domainHealth.isDomainPermanentlyBlocked(target)) {
+          const retryAt = this.domainHealth.activeRateLimitUntil(target);
+          if (retryAt !== undefined) {
+            throw new CrawlRateLimitDeferredError({
+              domain: domainKey ?? target,
+              nextRetryAtMs: retryAt,
+              attempt: 1,
+              httpStatus: 429,
+            });
+          }
+        }
         const reason = `recrawl_domain_circuit_open:${this.domainHealth.domainBlockReason(target) ?? 'blocked'}`;
         this.recordCompanyCall(companyKey, 'failure', reason);
         throw new ToolPolicyDenied(toolId, reason);
@@ -396,6 +422,16 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         this.recordCompanyCall(companyKey, 'success');
         return res;
       } catch (error) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          // 第一档 ①：真限流仅按退避截止时刻限期暂停该域，绝不永久拉黑整批任务。
+          this.domainHealth.recordRateLimit(
+            target ?? error.domain,
+            error.nextRetryAtMs,
+            error.httpStatus,
+            error.attempt,
+          );
+          throw error;
+        }
         if (isRecrawlInfraUnavailableError(error)) {
           const errObj = error instanceof Error ? error : new Error(String(error));
           this.infraUnavailableError = this.infraUnavailableError ?? errObj;
@@ -481,13 +517,15 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         const sig: SourceDomainBlockSignal =
           detail === 'http_401'
             ? 'http_401'
-            : detail === 'http_429'
+            : detail === 'http_429' || detail === 'rate_limit_429_exhausted'
               ? 'http_429'
-              : detail === 'waf_captcha'
+              : detail === 'waf_captcha' || detail === 'robots_captcha'
                 ? 'captcha'
                 : detail === 'waf_login_wall'
                   ? 'login_wall'
-                  : detail.startsWith('waf_')
+                  : detail.startsWith('waf_') ||
+                      detail.startsWith('js_challenge') ||
+                      detail === 'robots_js_challenge'
                     ? 'waf'
                     : 'http_403';
         this.domainHealth.recordAttempt(target, outcomeFromBlockSignal(sig));

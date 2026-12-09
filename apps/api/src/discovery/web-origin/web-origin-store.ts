@@ -8,6 +8,7 @@ import {
   companyMayUseExternalProcessingReadOnly,
 } from '../company-suppression-gate';
 import { detectImportedBuyerInTx } from '../imported-buyer';
+import { enqueueWebsiteBlockedRetryInTx } from '../../temporal/website-blocked-retry-enqueue';
 import {
   readCompanyWebOrigins,
   sanitizeWebOriginsNamespace,
@@ -72,10 +73,24 @@ export async function loadCompanyWebOriginsFromDb(
   };
 }
 
+export interface SaveCompanyWebOriginsOptions {
+  /**
+   * 仅当租户任务首次将某公司写入 `HTTP_BLOCKED (consecutiveFailures === 1)` 时，
+   * 在同一 `withWorkspace` 事务内原子排入一条 `WebsiteBlockedRetryScheduled` 内部 Outbox 命令。
+   * 存量重抓批处理（`CompanyRecrawlService`）留空以跳过 Outbox，由次日 `--retry-due-blocked` 消费。
+   */
+  readonly scheduleBlockedRetry?: {
+    readonly sourceRunId: string;
+    readonly icpId?: string;
+    readonly producer?: string;
+  };
+}
+
 /**
  * 在当前租户 `withWorkspace` 事务（`app_user` + FORCE RLS）内持久化 `attributes.web_origins`（S3）：
  * - 写入前执行 `companyMayUseExternalProcessing` 禁联门禁，被禁联或跨租户记录一律拒写；
  * - 使用参数化 `jsonb_set` 原子只写 `web_origins` 单键，不再整包读出/覆盖 `attributes`，避免冲掉并发写者的其他属性键；
+ * - 首次 `HTTP_BLOCKED (cf=1)` 时可在同一事务原子写入 `WebsiteBlockedRetryScheduled` 内部 Outbox 命令；
  * - 零 DDL 迁移，走完整 `sanitizeWebOriginsNamespace` 闭合清洗，保持 G17 参数化安全。
  */
 export async function saveCompanyWebOriginsToDb(
@@ -83,6 +98,7 @@ export async function saveCompanyWebOriginsToDb(
   workspaceId: string,
   companyId: string,
   webOrigins: CompanyWebOriginsAttribute,
+  options?: SaveCompanyWebOriginsOptions,
 ): Promise<boolean> {
   const safeOrigins = sanitizeWebOriginsNamespace(webOrigins);
   if (!safeOrigins) return false;
@@ -108,5 +124,26 @@ export async function saveCompanyWebOriginsToDb(
       AND workspace_id = ${workspaceId}::uuid
       AND status <> 'SUPPRESSED'
   `;
-  return Number(updatedCount) > 0;
+  const saved = Number(updatedCount) > 0;
+  if (
+    saved &&
+    options?.scheduleBlockedRetry &&
+    safeOrigins.primary.status === 'HTTP_BLOCKED' &&
+    safeOrigins.primary.consecutiveFailures === 1 &&
+    safeOrigins.primary.statusDetail !== 'rate_limit_long_cooldown'
+  ) {
+    await enqueueWebsiteBlockedRetryInTx(tx, {
+      workspaceId,
+      companyId,
+      retryAt: safeOrigins.primary.expiresAt,
+      sourceRunId: options.scheduleBlockedRetry.sourceRunId,
+      ...(options.scheduleBlockedRetry.icpId
+        ? { icpId: options.scheduleBlockedRetry.icpId }
+        : {}),
+      ...(options.scheduleBlockedRetry.producer
+        ? { producer: options.scheduleBlockedRetry.producer }
+        : {}),
+    });
+  }
+  return saved;
 }

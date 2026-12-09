@@ -1,3 +1,7 @@
+import {
+  classifyAntiBotResponse,
+  type AntiBotKind,
+} from '../adapters/anti-bot-classifier';
 import { assessStaticPage } from '../adapters/static-page-evidence';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import type { DirectoryPageFetch, DirectoryPageReceipt } from './directory-page-receipts';
@@ -15,6 +19,7 @@ export type BreakerDomainBlockReason = HardDomainBlockReason | 'waf';
 export type SourceDomainBlockSignal =
   | 'none'
   | BreakerDomainBlockReason
+  | 'rate_limit'
   | 'robots'
   | 'error_page'
   | 'policy_denied';
@@ -52,6 +57,10 @@ export interface SourceDomainAttemptOutcome {
   readonly succeeded: boolean;
   readonly denied: boolean;
   readonly blockSignal: SourceDomainBlockSignal;
+  readonly antiBotKind?: AntiBotKind;
+  readonly httpStatus?: number;
+  readonly retryAfterMs?: number;
+  readonly nextRetryAtMs?: number;
 }
 
 interface MutableDomainBucket {
@@ -228,7 +237,7 @@ export function classifyFetchHealthOutcome(
 }
 
 /**
- * Classify an `http.get` response (status + blocked + optional HTML) for
+ * Classify an `http.get` response (status + headers + blocked + optional HTML) for
  * website health counting and same-company homepage/subpage stopping.
  */
 export function classifyHttpGetHealthOutcome(input: {
@@ -236,25 +245,104 @@ export function classifyHttpGetHealthOutcome(input: {
   readonly ok?: boolean;
   readonly blocked?: string;
   readonly html?: string;
+  readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>;
   readonly url: string;
 }): SourceDomainAttemptOutcome {
-  if (input.status === 401) {
-    return { succeeded: false, denied: true, blockSignal: 'http_401' };
-  }
-  if (input.status === 403) {
-    return { succeeded: false, denied: true, blockSignal: 'http_403' };
-  }
-  if (input.status === 429) {
-    return { succeeded: false, denied: true, blockSignal: 'http_429' };
-  }
   if (input.blocked === 'robots_disallowed') {
     return { succeeded: false, denied: true, blockSignal: 'robots' };
+  }
+  if (input.blocked === 'waf_captcha') {
+    return {
+      succeeded: false,
+      denied: true,
+      blockSignal: 'captcha',
+      antiBotKind: 'CAPTCHA_OR_LOGIN_WALL',
+      ...(typeof input.status === 'number' ? { httpStatus: input.status } : {}),
+    };
+  }
+  if (input.blocked === 'waf_login_wall') {
+    return {
+      succeeded: false,
+      denied: true,
+      blockSignal: 'login_wall',
+      antiBotKind: 'CAPTCHA_OR_LOGIN_WALL',
+      ...(typeof input.status === 'number' ? { httpStatus: input.status } : {}),
+    };
+  }
+  if (input.blocked === 'waf_js_challenge') {
+    return {
+      succeeded: false,
+      denied: true,
+      blockSignal: 'waf',
+      antiBotKind: 'JS_CHALLENGE',
+      ...(typeof input.status === 'number' ? { httpStatus: input.status } : {}),
+    };
   }
   if (input.blocked) {
     return { succeeded: false, denied: false, blockSignal: 'policy_denied' };
   }
-  if (typeof input.status === 'number' && input.status >= 500 && input.status <= 599) {
-    return { succeeded: false, denied: false, blockSignal: 'error_page' };
+  if (typeof input.status === 'number') {
+    const antiBot = classifyAntiBotResponse({
+      status: input.status,
+      headers: input.headers,
+      body: input.html,
+      url: input.url,
+    });
+    if (antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL') {
+      if (input.status === 401) {
+        return {
+          succeeded: false,
+          denied: true,
+          blockSignal: 'http_401',
+          antiBotKind: antiBot.kind,
+          httpStatus: input.status,
+        };
+      }
+      return {
+        succeeded: false,
+        denied: true,
+        blockSignal: antiBot.blockSignal ?? 'captcha',
+        antiBotKind: antiBot.kind,
+        httpStatus: input.status,
+      };
+    }
+    if (antiBot.kind === 'JS_CHALLENGE') {
+      return {
+        succeeded: false,
+        denied: true,
+        blockSignal: 'waf',
+        antiBotKind: antiBot.kind,
+        httpStatus: input.status,
+      };
+    }
+    if (antiBot.kind === 'STATIC_403') {
+      return {
+        succeeded: false,
+        denied: true,
+        blockSignal: 'http_403',
+        antiBotKind: antiBot.kind,
+        httpStatus: input.status,
+      };
+    }
+    if (antiBot.kind === 'TRUE_RATE_LIMIT') {
+      return {
+        succeeded: false,
+        denied: false,
+        blockSignal: 'rate_limit',
+        antiBotKind: antiBot.kind,
+        httpStatus: input.status,
+        ...(antiBot.retryAfterMs !== undefined ? { retryAfterMs: antiBot.retryAfterMs } : {}),
+      };
+    }
+    if (input.status >= 500 && input.status <= 599) {
+      return {
+        succeeded: false,
+        denied: false,
+        blockSignal: 'error_page',
+        antiBotKind: antiBot.kind,
+        httpStatus: input.status,
+      };
+    }
   }
   if (input.ok && input.html) {
     const assessed = assessStaticPage(input.html, input.url);
@@ -283,6 +371,8 @@ export function classifyHttpGetHealthOutcome(input: {
  */
 export function classifyRenderedHtmlHealthOutcome(input: {
   readonly html?: string;
+  readonly status?: number;
+  readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>;
   readonly robotsBlocked?: boolean;
   readonly url: string;
 }): SourceDomainAttemptOutcome {
@@ -291,6 +381,24 @@ export function classifyRenderedHtmlHealthOutcome(input: {
   }
   if (!input.html || !input.html.trim()) {
     return { succeeded: false, denied: false, blockSignal: 'none' };
+  }
+  const antiBot = classifyAntiBotResponse({
+    status: input.status ?? 200,
+    headers: input.headers,
+    body: input.html,
+    url: input.url,
+  });
+  if (
+    antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL' ||
+    antiBot.kind === 'JS_CHALLENGE' ||
+    antiBot.kind === 'STATIC_403'
+  ) {
+    return {
+      succeeded: false,
+      denied: true,
+      blockSignal: antiBot.blockSignal ?? (antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL' ? 'captcha' : 'waf'),
+      antiBotKind: antiBot.kind,
+    };
   }
   const assessed = assessStaticPage(input.html, input.url);
   if (assessed.decision === 'denied') {
@@ -318,6 +426,9 @@ export function resolveBlockSignalFromError(error: unknown): SourceDomainBlockSi
   if (error instanceof ToolPolicyDenied) return 'policy_denied';
   if (error && typeof error === 'object') {
     const errName = (error as { name?: unknown }).name;
+    if (errName === 'CrawlRateLimitDeferredError') {
+      return 'rate_limit';
+    }
     if (
       errName === 'ToolPolicyDenied' ||
       errName === 'EgressBlockedError' ||
@@ -360,6 +471,10 @@ export function resolveBlockSignalFromError(error: unknown): SourceDomainBlockSi
 export class SourceDomainHealthTracker {
   private readonly buckets = new Map<string, MutableDomainBucket>();
   private readonly blockedDomains = new Map<string, BreakerDomainBlockReason>();
+  private readonly rateLimitedDomains = new Map<
+    string,
+    { nextRetryAtMs: number; httpStatus?: number; attempt?: number }
+  >();
 
   private bucketFor(domain: string): MutableDomainBucket {
     let bucket = this.buckets.get(domain);
@@ -370,16 +485,77 @@ export class SourceDomainHealthTracker {
     return bucket;
   }
 
-  /** Whether a domain has already tripped a hard technical block in this query/scope. */
-  isDomainBlocked(urlOrDomain: string | null | undefined): boolean {
+  /** Record a time-bounded rate-limit pause without permanently tripping the hard breaker. */
+  recordRateLimit(
+    urlOrDomain: string | null | undefined,
+    nextRetryAtMs: number,
+    httpStatus?: number,
+    attempt?: number,
+  ): void {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain || !Number.isFinite(nextRetryAtMs)) return;
+    const prev = this.rateLimitedDomains.get(domain);
+    const mergedUntil = prev ? Math.max(prev.nextRetryAtMs, nextRetryAtMs) : nextRetryAtMs;
+    this.rateLimitedDomains.set(domain, {
+      nextRetryAtMs: mergedUntil,
+      ...(httpStatus !== undefined ? { httpStatus } : prev?.httpStatus !== undefined ? { httpStatus: prev.httpStatus } : {}),
+      ...(attempt !== undefined ? { attempt } : prev?.attempt !== undefined ? { attempt: prev.attempt } : {}),
+    });
+  }
+
+  clearRateLimit(urlOrDomain: string | null | undefined): void {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain) return;
+    this.rateLimitedDomains.delete(domain);
+  }
+
+  activeRateLimitUntil(
+    urlOrDomain: string | null | undefined,
+    nowMs = Date.now(),
+  ): number | undefined {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain) return undefined;
+    const entry = this.rateLimitedDomains.get(domain);
+    if (!entry) return undefined;
+    if (entry.nextRetryAtMs <= nowMs) {
+      this.rateLimitedDomains.delete(domain);
+      return undefined;
+    }
+    return entry.nextRetryAtMs;
+  }
+
+  /** Whether a domain has tripped a permanent hard technical block in this scope. */
+  isDomainPermanentlyBlocked(urlOrDomain: string | null | undefined): boolean {
     const domain = normalizeHealthDomain(urlOrDomain);
     return domain !== null && this.blockedDomains.has(domain);
   }
 
-  /** The first hard block signal that tripped the circuit breaker for this domain. */
-  domainBlockReason(urlOrDomain: string | null | undefined): BreakerDomainBlockReason | undefined {
+  /** Whether a domain has tripped a hard technical block OR is currently inside a rate-limit backoff window. */
+  isDomainBlocked(urlOrDomain: string | null | undefined, nowMs = Date.now()): boolean {
     const domain = normalizeHealthDomain(urlOrDomain);
-    return domain ? this.blockedDomains.get(domain) : undefined;
+    if (domain === null) return false;
+    return this.blockedDomains.has(domain) || this.activeRateLimitUntil(domain, nowMs) !== undefined;
+  }
+
+  /** The first permanent hard block signal for this domain (excludes temporary rate-limit pauses). */
+  permanentDomainBlockReason(
+    urlOrDomain: string | null | undefined,
+  ): BreakerDomainBlockReason | undefined {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain) return undefined;
+    return this.blockedDomains.get(domain);
+  }
+
+  /** The first hard block signal (or active temporary rate limit) for this domain. */
+  domainBlockReason(
+    urlOrDomain: string | null | undefined,
+    nowMs = Date.now(),
+  ): BreakerDomainBlockReason | undefined {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain) return undefined;
+    const hard = this.blockedDomains.get(domain);
+    if (hard) return hard;
+    return this.activeRateLimitUntil(domain, nowMs) !== undefined ? 'http_429' : undefined;
   }
 
   /** Record one physical attempt against a domain and update counts + circuit breaker. */
@@ -394,9 +570,19 @@ export class SourceDomainHealthTracker {
     bucket.attempts += 1;
     if (outcome.succeeded) {
       bucket.successes += 1;
+      this.rateLimitedDomains.delete(domain);
     }
     const signal = outcome.blockSignal;
-    if (signal === 'error_page') {
+    if (signal === 'rate_limit') {
+      bucket.blocked += 1;
+      if (outcome.httpStatus === 429) {
+        bucket.http429 += 1;
+      }
+      const pauseUntil =
+        outcome.nextRetryAtMs ??
+        Date.now() + Math.max(60_000, outcome.retryAfterMs ?? 60_000);
+      this.recordRateLimit(domain, pauseUntil, outcome.httpStatus);
+    } else if (signal === 'error_page') {
       bucket.errorPages += 1;
     } else if (signal === 'policy_denied') {
       bucket.policyDenied += 1;

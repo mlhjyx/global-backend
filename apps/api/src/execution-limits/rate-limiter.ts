@@ -1,4 +1,8 @@
 import type { DirectoryRobotsCooldown } from '../adapters/directory-robots-policy';
+import {
+  InMemoryCrawlRateLimitFence,
+  type CrawlRateLimitFence,
+} from './crawl-rate-limit-fence';
 
 /**
  * 限流：全局令牌桶（每工具 rps/concurrency）+ 每域串行延迟（对齐 source_policy）。
@@ -33,6 +37,7 @@ export interface RateLimitStore {
   ): Promise<() => void | Promise<void>>;
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
   readonly directoryRobotsCooldown?: DirectoryRobotsCooldown;
+  readonly crawlRateLimitFence?: CrawlRateLimitFence;
   acquireDirectoryDomain?(domain: string, signal?: AbortSignal): Promise<() => Promise<void>>;
   close?(): Promise<void> | void;
 }
@@ -41,6 +46,7 @@ export interface RateLimitStore {
 export class RateLimiter implements RateLimitStore {
   private readonly buckets = new Map<string, Bucket>();
   private readonly lastDomainHit = new Map<string, number>();
+  readonly crawlRateLimitFence: CrawlRateLimitFence = new InMemoryCrawlRateLimitFence();
 
   configure(toolId: string, rps: number, concurrency: number): void {
     if (!this.buckets.has(toolId)) {

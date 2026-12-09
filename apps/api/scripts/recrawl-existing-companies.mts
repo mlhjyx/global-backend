@@ -42,7 +42,11 @@ import {
   type RecrawlTargetCompany,
 } from '../src/discovery/recrawl/recrawl-types';
 import { destroySharedGenericOperationArtifactStores } from '../src/durable-results/artifact/generic-operation-artifact.runtime';
-import { closeDefaultWebOriginSharedCache } from '../src/discovery/web-origin';
+import {
+  closeDefaultWebOriginSharedCache,
+  isWebOriginDueForBlockedRetry,
+  readCompanyWebOrigins,
+} from '../src/discovery/web-origin';
 import { createWorkspaceBudgetStore } from '../src/execution-budget/legacy-execution-budget-mode';
 import {
   closeRedisRateLimitRuntime,
@@ -80,6 +84,7 @@ export interface RecrawlCliArgs {
   readonly checkpointFile: string;
   readonly pauseFile: string | null;
   readonly force: boolean;
+  readonly retryDueBlocked: boolean;
   readonly includeChinesePeers: boolean;
   readonly json: boolean;
   readonly batchId: string | null;
@@ -142,6 +147,7 @@ export function parseRecrawlCliArgs(
   const dryRun = !execute;
   const allowPaidSources = argv.includes('--allow-paid-sources');
   const force = argv.includes('--force');
+  const retryDueBlocked = argv.includes('--retry-due-blocked');
   const includeChinesePeers = argv.includes('--include-cn-peers');
   const json = argv.includes('--json');
 
@@ -242,6 +248,7 @@ export function parseRecrawlCliArgs(
     checkpointFile,
     pauseFile,
     force,
+    retryDueBlocked,
     includeChinesePeers,
     json,
     batchId,
@@ -334,11 +341,24 @@ async function resolveTargets(
             status: { not: 'SUPPRESSED' },
             ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
           },
-          select: { id: true, workspaceId: true, domain: true, country: true },
+          select: {
+            id: true,
+            workspaceId: true,
+            domain: true,
+            country: true,
+            ...(args.retryDueBlocked ? { attributes: true } : {}),
+          },
           orderBy: [{ domain: 'asc' }, { id: 'asc' }],
         }),
       );
+      const nowMs = Date.now();
       for (const row of found) {
+        if (args.retryDueBlocked) {
+          const webOrigins = readCompanyWebOrigins(
+            (row as { attributes?: unknown }).attributes,
+          );
+          if (!isWebOriginDueForBlockedRetry(webOrigins?.primary, nowMs)) continue;
+        }
         pushTarget({
           workspaceId: row.workspaceId,
           companyId: row.id,
@@ -361,11 +381,24 @@ async function resolveTargets(
         ...(excludeSet.size > 0 ? { workspaceId: { notIn: [...excludeSet] } } : {}),
         ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
       },
-      select: { id: true, workspaceId: true, domain: true, country: true },
+      select: {
+        id: true,
+        workspaceId: true,
+        domain: true,
+        country: true,
+        ...(args.retryDueBlocked ? { attributes: true } : {}),
+      },
       // Group by domain so cross-workspace zero-PII objective profile cache hits consecutively.
       orderBy: [{ domain: 'asc' }, { workspaceId: 'asc' }, { id: 'asc' }],
     });
+    const nowMs = Date.now();
     for (const row of found) {
+      if (args.retryDueBlocked) {
+        const webOrigins = readCompanyWebOrigins(
+          (row as { attributes?: unknown }).attributes,
+        );
+        if (!isWebOriginDueForBlockedRetry(webOrigins?.primary, nowMs)) continue;
+      }
       pushTarget({
         workspaceId: row.workspaceId,
         companyId: row.id,
@@ -519,7 +552,8 @@ export async function runRecrawlCli(
       anomalyFailureRateThreshold: args.anomalyFailureRateThreshold,
       checkpointFile: args.checkpointFile,
       pauseFile: args.pauseFile,
-      force: args.force,
+      force: args.force || args.retryDueBlocked,
+      retryDueBlocked: args.retryDueBlocked,
       includeChinesePeers: args.includeChinesePeers,
       lockDatabaseUrl: resolveRecrawlLockDatabaseUrl(null, process.env),
     });

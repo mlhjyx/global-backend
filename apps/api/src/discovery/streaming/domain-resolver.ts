@@ -10,6 +10,8 @@ import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyRegistration, hasRegistrationEvidence } from './qualification-evidence';
 import { L1StageTimeout, type L1Stages } from './l1-stages';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
+import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rate-limit-store';
 import type { HttpFirstCachePort } from '../../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import {
@@ -103,7 +105,9 @@ function shouldRethrowBrokerError(error: unknown): boolean {
   return (
     isExecutionControlError(error) ||
     error instanceof BudgetExceededError ||
-    error instanceof BudgetOperationReplayError
+    error instanceof BudgetOperationReplayError ||
+    error instanceof RateLimitStoreUnavailableError ||
+    isCrawlRateLimitDeferredError(error)
   );
 }
 
@@ -419,6 +423,8 @@ export async function resolveMissingCompanyDomain(input: {
   workspaceId: string;
   companyId: string;
   runId: string;
+  icpId?: string;
+  attemptNonce?: string;
   company: {
     name: string;
     domain: string | null;
@@ -581,6 +587,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   workspaceId: string;
   companyId: string;
   runId: string;
+  icpId?: string;
+  attemptNonce?: string;
   company: {
     name: string;
     domain: string | null;
@@ -760,6 +768,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       workspaceId: input.workspaceId,
       companyId: input.companyId,
       runId: input.runId,
+      ...(input.icpId ? { icpId: input.icpId } : {}),
+      ...(input.attemptNonce ? { attemptNonce: input.attemptNonce } : {}),
       domain: effectiveDomain,
       country: input.company.country,
       ...(seedWebsiteUrl ? { homepageUrl: seedWebsiteUrl } : {}),

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleepDelay } from 'node:timers/promises';
 import { domainToASCII } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '@prisma/client';
 import { registrableSiteDomain } from '../../adapters/same-site-redirect';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -48,6 +50,7 @@ import {
   type StreamingCompanyExtraction,
 } from '../streaming/raw-http-extractor';
 import {
+  isWebOriginDueForBlockedRetry,
   isWebOriginEntryShareable,
   readCompanyWebOrigins,
   resolveWebOriginSeedInfo,
@@ -836,8 +839,63 @@ export class CompanyRecrawlService {
       }
     };
 
+    const DEFAULT_MAX_RATE_LIMIT_DELAY_WAIT_MS = 35 * 60 * 1_000;
+    const maxRateLimitDelayWaitMs = Math.max(
+      0,
+      rawOptions.maxRateLimitDelayWaitMs ?? DEFAULT_MAX_RATE_LIMIT_DELAY_WAIT_MS,
+    );
+    const MAX_RECRAWL_RATE_LIMIT_ATTEMPTS = 3;
+
+    interface DeferredRecrawlItem {
+      readonly target: RecrawlTargetCompany;
+      readonly attempt: number;
+      readonly nextRetryAtMs: number;
+    }
+
+    // 第一档 ① 最小堆延迟队列：按 nextRetryAtMs 排序，不占并发槽，到期即重排。
+    const delayHeap: DeferredRecrawlItem[] = [];
+    const heapPush = (item: DeferredRecrawlItem): void => {
+      delayHeap.push(item);
+      let idx = delayHeap.length - 1;
+      while (idx > 0) {
+        const parent = (idx - 1) >> 1;
+        if (delayHeap[parent]!.nextRetryAtMs <= delayHeap[idx]!.nextRetryAtMs) break;
+        const tmp = delayHeap[parent]!;
+        delayHeap[parent] = delayHeap[idx]!;
+        delayHeap[idx] = tmp;
+        idx = parent;
+      }
+    };
+    const heapPop = (): DeferredRecrawlItem | undefined => {
+      if (delayHeap.length === 0) return undefined;
+      const top = delayHeap[0]!;
+      const last = delayHeap.pop()!;
+      if (delayHeap.length > 0) {
+        delayHeap[0] = last;
+        let idx = 0;
+        while (true) {
+          const left = idx * 2 + 1;
+          const right = left + 1;
+          let smallest = idx;
+          if (left < delayHeap.length && delayHeap[left]!.nextRetryAtMs < delayHeap[smallest]!.nextRetryAtMs) {
+            smallest = left;
+          }
+          if (right < delayHeap.length && delayHeap[right]!.nextRetryAtMs < delayHeap[smallest]!.nextRetryAtMs) {
+            smallest = right;
+          }
+          if (smallest === idx) break;
+          const tmp = delayHeap[smallest]!;
+          delayHeap[smallest] = delayHeap[idx]!;
+          delayHeap[idx] = tmp;
+          idx = smallest;
+        }
+      }
+      return top;
+    };
+
     try {
       let nextIndex = 0;
+      let activeWorkers = 0;
       const runWorker = async (): Promise<void> => {
         while (true) {
           if (infraStopped) {
@@ -857,11 +915,45 @@ export class CompanyRecrawlService {
             stopReason = 'cost_cap_exceeded';
             return;
           }
-          const idx = nextIndex++;
-          if (idx >= targets.length) return;
-          const target = targets[idx]!;
 
-          if (!dryRun && !force && ledger.isSettled(target.workspaceId, target.companyId)) {
+          let target: RecrawlTargetCompany | undefined;
+          let rateLimitAttempt = 0;
+          const nowMs = Date.now();
+          if (delayHeap.length > 0 && delayHeap[0]!.nextRetryAtMs <= nowMs) {
+            const due = heapPop()!;
+            target = due.target;
+            rateLimitAttempt = due.attempt;
+          } else if (nextIndex < targets.length) {
+            target = targets[nextIndex++]!;
+          } else if (delayHeap.length > 0) {
+            const waitMs = delayHeap[0]!.nextRetryAtMs - nowMs;
+            if (waitMs > maxRateLimitDelayWaitMs) {
+              // 超出单批最大等待窗口：剩余项已记在断点账本（rate_limit_deferred），优雅退出。
+              return;
+            }
+            try {
+              await sleepDelay(Math.min(waitMs, 250), undefined, { signal: pauseCtrl.signal });
+            } catch {
+              return;
+            }
+            continue;
+          } else if (activeWorkers > 0) {
+            try {
+              await sleepDelay(25, undefined, { signal: pauseCtrl.signal });
+            } catch {
+              return;
+            }
+            continue;
+          } else {
+            return;
+          }
+
+          if (
+            rateLimitAttempt === 0 &&
+            !dryRun &&
+            !force &&
+            ledger.isSettled(target.workspaceId, target.companyId)
+          ) {
             const skipped: RecrawlCompanyResult = {
               ts: new Date().toISOString(),
               batchId,
@@ -888,30 +980,58 @@ export class CompanyRecrawlService {
             continue;
           }
 
-          const companyResult = await this.processSingleCompany({
-            target,
-            batchId,
-            dryRun,
-            sources,
-            sourceSet,
-            allowPaidSources,
-            includeChinesePeers,
-            env,
-            meteredGateway,
-            guardedBroker,
-            filteredProviders,
-            contactOutcomesByCompany,
-            directoryListingCache,
-            budgetStore,
-            costTracker,
-            objectiveWebsiteCache,
-            objectiveWebsiteInFlight,
-            workspaceTargetMarketsCache,
-            onObjectiveCacheHit: () => {
-              objectiveProfileCacheHits += 1;
-            },
-            signal: pauseCtrl.signal,
-          });
+          activeWorkers += 1;
+          let companyResult: RecrawlCompanyResult;
+          try {
+            companyResult = await this.processSingleCompany({
+              target,
+              batchId,
+              rateLimitAttempt,
+              retryDueBlocked: rawOptions.retryDueBlocked === true,
+              dryRun,
+              sources,
+              sourceSet,
+              allowPaidSources,
+              includeChinesePeers,
+              env,
+              meteredGateway,
+              guardedBroker,
+              filteredProviders,
+              contactOutcomesByCompany,
+              directoryListingCache,
+              budgetStore,
+              costTracker,
+              objectiveWebsiteCache,
+              objectiveWebsiteInFlight,
+              workspaceTargetMarketsCache,
+              onObjectiveCacheHit: () => {
+                objectiveProfileCacheHits += 1;
+              },
+              signal: pauseCtrl.signal,
+            });
+          } finally {
+            activeWorkers -= 1;
+          }
+
+          if (companyResult.status === 'rate_limit_deferred') {
+            if (!dryRun) {
+              ledger.append(companyResult);
+            }
+            const nextAttempt = companyResult.rateLimitAttempt ?? rateLimitAttempt + 1;
+            const nextRetryAtMs = companyResult.nextRetryAtMs ?? Date.now() + 60_000;
+            const remainingWait = nextRetryAtMs - Date.now();
+            if (
+              !dryRun &&
+              nextAttempt <= MAX_RECRAWL_RATE_LIMIT_ATTEMPTS &&
+              remainingWait <= maxRateLimitDelayWaitMs
+            ) {
+              heapPush({ target, attempt: nextAttempt, nextRetryAtMs });
+              continue;
+            }
+            results.push(companyResult);
+            this.deps.onCompanySettled?.(companyResult, results.length, targets.length);
+            continue;
+          }
 
           if (companyResult.status === 'skipped_cost_cap') {
             stopReason = 'cost_cap_exceeded';
@@ -1037,6 +1157,8 @@ export class CompanyRecrawlService {
   private async processSingleCompany(ctx: {
     readonly target: RecrawlTargetCompany;
     readonly batchId: string;
+    readonly rateLimitAttempt?: number;
+    readonly retryDueBlocked?: boolean;
     readonly dryRun: boolean;
     readonly sources: readonly string[];
     readonly sourceSet: ReadonlySet<string>;
@@ -1074,6 +1196,8 @@ export class CompanyRecrawlService {
       country: string | null;
       fieldsBackfilled?: readonly string[];
       errorCode?: string | null;
+      nextRetryAtMs?: number;
+      rateLimitAttempt?: number;
     }): RecrawlCompanyResult => ({
       ts: new Date().toISOString(),
       batchId,
@@ -1094,6 +1218,10 @@ export class CompanyRecrawlService {
       estimatedMicrousdDelta: Math.max(0, ctx.costTracker.currentMicrousd - microusdBefore),
       sources: sourceOutcomes,
       errorCode: partial.errorCode ?? null,
+      ...(partial.nextRetryAtMs !== undefined ? { nextRetryAtMs: partial.nextRetryAtMs } : {}),
+      ...(partial.rateLimitAttempt !== undefined
+        ? { rateLimitAttempt: partial.rateLimitAttempt }
+        : {}),
     });
 
     // Step 1: Workspace-scoped precheck inside `withWorkspace` (`app_user` + `FORCE RLS`).
@@ -1185,6 +1313,18 @@ export class CompanyRecrawlService {
       }
     }
 
+    if (ctx.retryDueBlocked) {
+      const existingWebOrigins = readCompanyWebOrigins(before.attributes);
+      if (!isWebOriginDueForBlockedRetry(existingWebOrigins?.primary)) {
+        return makeResult({
+          status: 'skipped_checkpoint',
+          skipReason: 'not_due_blocked_retry',
+          domain: before.domain,
+          country: before.country,
+        });
+      }
+    }
+
     if (dryRun) {
       return makeResult({
         status: 'dry_run',
@@ -1194,7 +1334,10 @@ export class CompanyRecrawlService {
       });
     }
 
-    const companyRunId = `recrawl:${batchId}:${target.companyId}`;
+    const companyRunId =
+      ctx.rateLimitAttempt && ctx.rateLimitAttempt > 0
+        ? `recrawl:${batchId}:${target.companyId}:rl${ctx.rateLimitAttempt}`
+        : `recrawl:${batchId}:${target.companyId}`;
     const lawfulBasis = resolveLawfulBasisFromEnvOrConfig(batchId, ctx.env, precheck.dmConfig);
     const authorizeExternalAction = () =>
       this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
@@ -1350,6 +1493,8 @@ export class CompanyRecrawlService {
               ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
               webOriginPrisma: this.deps.appPrisma,
               isImportedBuyer: precheck.isImportedBuyer,
+              // 规格 §2.3：存量重抓批处理不写 Outbox 挤占线上队列，由次日 `--retry-due-blocked` 消费。
+              scheduleBlockedRetry: false,
               authorizeExternalAction,
               signal: ctx.signal,
             });
@@ -1772,6 +1917,17 @@ export class CompanyRecrawlService {
         errorCode: finalErrorCode,
       });
     } catch (error) {
+      if (isCrawlRateLimitDeferredError(error)) {
+        return makeResult({
+          status: 'rate_limit_deferred',
+          skipReason: 'rate_limit_deferred',
+          domain: before.domain,
+          country: before.country,
+          errorCode: `rate_limit_${error.httpStatus}`,
+          nextRetryAtMs: error.nextRetryAtMs,
+          rateLimitAttempt: error.attempt,
+        });
+      }
       if (isRecrawlCostCapExceededError(error)) {
         return makeResult({
           status: 'skipped_cost_cap',

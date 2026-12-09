@@ -15,7 +15,7 @@ import type {
 
 type NativeContext = ToolContext & Required<Pick<ToolContext, 'dispatchDiscoveryV3Wire'>>;
 
-export const HTTP_GET_UA = 'Mozilla/5.0 (compatible; GlobalBot/1.0)';
+export const HTTP_GET_UA = 'GlobalBot/1.0';
 export const MAX_HTTP_GET_ARTIFACT_BYTES = 3_000_000;
 const HTTP_GET_NATIVE_HEADERS = new Set(['accept', 'accept-language', 'user-agent']);
 

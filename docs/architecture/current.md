@@ -98,7 +98,7 @@ Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run
 
 Outbox 事件的路由以 [event-registry.ts](../../apps/api/src/relay/event-registry.ts) 为唯一真值：
 
-- **内部命令**（如 `CompanyProfileCreated`、`DiscoveryRunRequested`、`QualifyRequested`、`LeadRejudgeRequested`、`SellerDocumentCleanupRequested`、`PersonalArtifactCleanupRequested`、`WebsiteWatchRegisterRequested`）：由 Relay 幂等拉起对应的客户 Temporal 工作流，不对外交付。
+- **内部命令**（如 `CompanyProfileCreated`、`DiscoveryRunRequested`、`QualifyRequested`、`LeadRejudgeRequested`、`SellerDocumentCleanupRequested`、`PersonalArtifactCleanupRequested`、`WebsiteWatchRegisterRequested`、`WebsiteBlockedRetryScheduled`）：由 Relay 幂等拉起对应的客户 Temporal 工作流，不对外交付。
 - **集成事件**（如 `LeadQualified`、`LeadsScored`、`CandidateBatchCompleted`、`DiscoveryRunCompleted`、`ICPActivated`、`ClaimApproved` / `Revoked` / `Expired`、`KnowledgeConflictDetected`、`SellerDocumentCleanupCompleted`、`CampaignPlanJobFailed`、`SanctionsListStale`）：写入 `outbox_delivery`，供 SaaS 通过 `GET /events` 拉取并 `POST /events/ack` 确认；配置 `SAAS_WEBHOOK_URL` 和 `SAAS_WEBHOOK_SECRET` 后还会通过 [Webhook 通道](../../packages/contracts/events/WEBHOOK.md) 签名推送。
 - **未登记或未分类事件**：Fail-closed，直接停靠（park）并告警，不会静默丢失。
 

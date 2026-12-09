@@ -882,9 +882,10 @@ async function discoverCompanyContacts(
       }
     }
 
-    // M5：若决策人或公开联系页在本公司站点观测到 401/403/429 或 WAF/挑战页，持久化 HTTP_BLOCKED 到本空间（0 次出网）。
+    // M5：若决策人或公开联系页在本公司站点观测到永久硬拦截（401/403/451 或 WAF/挑战页），持久化 HTTP_BLOCKED 到本空间（0 次出网）；
+    // 瞬时真限流暂停（rateLimitedDomains）绝不误写成永久 HTTP_BLOCKED。
     if (loaded.company.domain && brokerForWebOrigin) {
-      const blockedReason = websiteDomainHealth.domainBlockReason(loaded.company.domain);
+      const blockedReason = websiteDomainHealth.permanentDomainBlockReason(loaded.company.domain);
       const persistTrigger: PassiveReResolveTrigger | null =
         observedWebsiteBlockTrigger ??
         (blockedReason ? blockSignalToPassiveReResolveTrigger(blockedReason, 'subpage') : null);

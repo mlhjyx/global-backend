@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ExternalHttpActionDeniedError } from '../../adapters/guarded-http';
 import { registrableSiteDomain } from '../../adapters/same-site-redirect';
+import { isCommandUuid } from '../../temporal/customer-command';
 import {
   ExternalToolActionDeniedError,
   type ExecutionBroker,
@@ -30,13 +31,14 @@ import {
 import {
   loadCompanyWebOriginsFromDb,
   saveCompanyWebOriginsToDb,
+  type SaveCompanyWebOriginsOptions,
 } from './web-origin-store';
-import type {
-  CompanyWebOriginsAttribute,
-  EnsureCompanyWebOriginResult,
-  PassiveReResolveTrigger,
-  WebOriginEntry,
-  WebOriginSiteKind,
+import {
+  type CompanyWebOriginsAttribute,
+  type EnsureCompanyWebOriginResult,
+  type PassiveReResolveTrigger,
+  type WebOriginEntry,
+  type WebOriginSiteKind,
 } from './web-origin-types';
 
 export const WEB_ORIGIN_RESOLVE_TOOL_ID = 'web_origin.resolve' as const;
@@ -49,6 +51,7 @@ export interface WebOriginResolveToolInput {
   readonly prefetchHomepageHtml?: boolean;
   readonly previousEntry?: WebOriginEntry;
   readonly timeoutMs?: number;
+  readonly bypassRobotsCache?: boolean;
   /** 仅在被动重解析（forceRefresh）时附加，避免被同 run 的幂等重放挡住。 */
   readonly refreshNonce?: string;
 }
@@ -77,6 +80,10 @@ export interface EnsureCompanyWebOriginViaBrokerInput {
   readonly prefetchHomepageHtml?: boolean;
   readonly timeoutMs?: number;
   readonly now?: () => number;
+  /** 是否在首次 `HTTP_BLOCKED (cf=1)` 时同事务写入 `WebsiteBlockedRetryScheduled`（默认 true；批量重抓显式传 false）。 */
+  readonly scheduleBlockedRetry?: boolean;
+  readonly icpId?: string;
+  readonly bypassRobotsCache?: boolean;
 }
 
 export interface ReResolveCompanyWebOriginViaBrokerInput
@@ -200,12 +207,33 @@ export async function ensureCompanyWebOriginViaBroker(
     };
   }
 
+  const persistOptions: SaveCompanyWebOriginsOptions | undefined =
+    input.scheduleBlockedRetry !== false &&
+    workspaceId &&
+    input.companyId &&
+    isCommandUuid(workspaceId) &&
+    isCommandUuid(input.companyId)
+      ? {
+          scheduleBlockedRetry: {
+            sourceRunId: ctx.runId ?? input.companyId,
+            ...(input.icpId ? { icpId: input.icpId } : {}),
+            producer: ctx.taskContractId ?? 'web-origin-broker',
+          },
+        }
+      : undefined;
+
   const persistToWorkspaceDb = async (
     nextWebOrigins: CompanyWebOriginsAttribute,
   ): Promise<boolean> => {
     if (!input.prisma || !workspaceId || !input.companyId) return true;
     return input.prisma.withWorkspace(workspaceId, (tx) =>
-      saveCompanyWebOriginsToDb(tx, workspaceId, input.companyId!, nextWebOrigins),
+      saveCompanyWebOriginsToDb(
+        tx,
+        workspaceId,
+        input.companyId!,
+        nextWebOrigins,
+        persistOptions,
+      ),
     );
   };
 
@@ -237,6 +265,14 @@ export async function ensureCompanyWebOriginViaBroker(
       ? `shared:${seedInfo.siteDomain}`
       : `ws:${workspaceId || 'anon'}:${seedInfo.seedUrl ?? input.domain}`;
 
+  const expiredBlockedRetry =
+    Boolean(existingWebOrigins) &&
+    existingWebOrigins!.primary.status === 'HTTP_BLOCKED' &&
+    !isWebOriginEntryFresh(existingWebOrigins!.primary, nowMs);
+  const shouldBypassRobotsCache = Boolean(
+    input.bypassRobotsCache || input.forceRefresh || expiredBlockedRetry,
+  );
+
   const runProbe = async (): Promise<WebOriginResolveToolOutput> => {
     const res = await input.broker.invoke<WebOriginResolveToolInput, WebOriginResolveToolOutput>(
       WEB_ORIGIN_RESOLVE_TOOL_ID,
@@ -245,7 +281,8 @@ export async function ensureCompanyWebOriginViaBroker(
         ...(effectiveSeedInput ? { seedUrl: effectiveSeedInput } : {}),
         ...(input.prefetchHomepageHtml ? { prefetchHomepageHtml: true } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.forceRefresh ? { refreshNonce: randomUUID() } : {}),
+        ...(shouldBypassRobotsCache ? { bypassRobotsCache: true } : {}),
+        ...(input.forceRefresh || expiredBlockedRetry ? { refreshNonce: randomUUID() } : {}),
       },
       ctx,
     );
@@ -283,12 +320,20 @@ export async function ensureCompanyWebOriginViaBroker(
     return { kind: 'suppressed', reason: 'suppression_action_gate' };
   }
 
-  if (canWriteSharedCache && seedInfo.siteDomain && isWebOriginEntryShareable(probeResult.entry)) {
-    const previousShared = await sharedCache!.get(seedInfo.siteDomain, nowMs);
+  if (
+    !coalesced &&
+    canWriteSharedCache &&
+    seedInfo.siteDomain &&
+    isWebOriginEntryShareable(probeResult.entry)
+  ) {
+    const previousShared =
+      (await sharedCache!.getHistoryEntry?.(seedInfo.siteDomain, nowMs)) ??
+      (await sharedCache!.get(seedInfo.siteDomain, nowMs));
     const sharedEntry = applyWebOriginFailureHistory(
       probeResult.entry,
       previousShared ?? undefined,
       nowMs,
+      { preserveSubpageHistory: false },
     );
     await sharedCache!.set(seedInfo.siteDomain, sharedEntry, nowMs);
   }
@@ -359,8 +404,26 @@ export async function reResolveCompanyWebOriginViaBroker(
     );
     const nextWebOrigins = buildUpdatedCompanyWebOrigins(resolvedExisting, blockedEntry, nowMs);
     if (input.prisma && workspaceId && input.companyId) {
+      const persistOptions: SaveCompanyWebOriginsOptions | undefined =
+        input.scheduleBlockedRetry !== false &&
+        isCommandUuid(workspaceId) &&
+        isCommandUuid(input.companyId)
+          ? {
+              scheduleBlockedRetry: {
+                sourceRunId: ctx.runId ?? input.companyId,
+                ...(input.icpId ? { icpId: input.icpId } : {}),
+                producer: ctx.taskContractId ?? 'web-origin-broker',
+              },
+            }
+          : undefined;
       const saved = await input.prisma.withWorkspace(workspaceId, (tx) =>
-        saveCompanyWebOriginsToDb(tx, workspaceId, input.companyId!, nextWebOrigins),
+        saveCompanyWebOriginsToDb(
+          tx,
+          workspaceId,
+          input.companyId!,
+          nextWebOrigins,
+          persistOptions,
+        ),
       );
       if (!saved) {
         return { kind: 'suppressed', reason: 'suppression_action_gate' };
@@ -375,11 +438,14 @@ export async function reResolveCompanyWebOriginViaBroker(
       detectedImportedBuyer === false &&
       isWebOriginEntryShareable(blockedEntry)
     ) {
-      const previousShared = await sharedCache.get(seedInfo.siteDomain, nowMs);
+      const previousShared =
+        (await sharedCache.getHistoryEntry?.(seedInfo.siteDomain, nowMs)) ??
+        (await sharedCache.get(seedInfo.siteDomain, nowMs));
       const sharedBlockedEntry = applyWebOriginFailureHistory(
         blockedEntry,
         previousShared ?? undefined,
         nowMs,
+        { preserveSubpageHistory: false },
       );
       await sharedCache.set(seedInfo.siteDomain, sharedBlockedEntry, nowMs);
     }

@@ -6,8 +6,12 @@ import {
   isWebOriginEntryFresh,
   isWebOriginEntryShareable,
   sanitizeWebOriginEntry,
+  stripWorkspaceLocalWebOriginFields,
 } from './web-origin-contract';
-import type { WebOriginEntry } from './web-origin-types';
+import {
+  WEB_ORIGIN_TTL_MS,
+  type WebOriginEntry,
+} from './web-origin-types';
 
 const SHARED_CACHE_KEY_PREFIX = 'web-origin:v1:';
 const DEFAULT_MAX_SHARED_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1_000; // 7d cap in Redis; DB holds full TTL
@@ -40,6 +44,11 @@ export interface WebOriginRedisLike {
  */
 export interface WebOriginSharedCache {
   get(registrableDomain: string, nowMs?: number): Promise<WebOriginEntry | null>;
+  /**
+   * 读取包含「逻辑已过期但在物理历史缓冲窗口（+48h）内」的历史失败记录，
+   * 仅用于写回时准确递进 `consecutiveFailures`（防 6–24h 到期瞬间丢失失败计数）。
+   */
+  getHistoryEntry?(registrableDomain: string, nowMs?: number): Promise<WebOriginEntry | null>;
   set(registrableDomain: string, entry: WebOriginEntry, nowMs?: number): Promise<void>;
   delete?(registrableDomain: string): Promise<void>;
   close?(): Promise<void>;
@@ -54,10 +63,18 @@ function normalizeSharedDomainKey(domain: string): string | null {
   return reg && reg === ascii ? reg : null;
 }
 
+function isWithinHistoryRetentionWindow(entry: WebOriginEntry, nowMs: number): boolean {
+  if (entry.status === 'LIVE') return isWebOriginEntryFresh(entry, nowMs);
+  const expiresAtMs = Date.parse(entry.expiresAt);
+  if (!Number.isFinite(expiresAtMs)) return false;
+  return nowMs < expiresAtMs + WEB_ORIGIN_TTL_MS.SHARED_CACHE_FAILURE_HISTORY_EXTRA;
+}
+
 function sanitizeSharedEntry(
   registrableDomain: string,
   entry: unknown,
   nowMs: number,
+  requireFresh = true,
 ): WebOriginEntry | null {
   const clean = sanitizeWebOriginEntry(entry, {
     requiredKind: 'primary',
@@ -69,8 +86,12 @@ function sanitizeSharedEntry(
   if (!isWebOriginEntryShareable(bounded)) return null;
   // 跨空间缓存仅限标准无路径裸域公网探测结果，禁止租户私有子域或自定义路径串入。
   if (bounded.seedUrl !== `https://${registrableDomain}/`) return null;
-  if (!isWebOriginEntryFresh(bounded, nowMs)) return null;
-  return bounded;
+  if (requireFresh) {
+    if (!isWebOriginEntryFresh(bounded, nowMs)) return null;
+  } else if (!isWithinHistoryRetentionWindow(bounded, nowMs)) {
+    return null;
+  }
+  return stripWorkspaceLocalWebOriginFields(bounded);
 }
 
 export class InMemoryWebOriginSharedCache implements WebOriginSharedCache {
@@ -86,12 +107,29 @@ export class InMemoryWebOriginSharedCache implements WebOriginSharedCache {
     if (!key) return null;
     const raw = this.entries.get(key);
     if (!raw) return null;
-    const clean = sanitizeSharedEntry(key, raw, nowMs);
-    if (!clean) {
+    const fresh = sanitizeSharedEntry(key, raw, nowMs, true);
+    if (fresh) return fresh;
+    // 非 LIVE 记录在逻辑过期后保留 48h 供 getHistoryEntry 读取失败计数；超过历史窗口再淘汰。
+    if (!sanitizeSharedEntry(key, raw, nowMs, false)) {
+      this.entries.delete(key);
+    }
+    return null;
+  }
+
+  async getHistoryEntry(
+    registrableDomain: string,
+    nowMs = Date.now(),
+  ): Promise<WebOriginEntry | null> {
+    const key = normalizeSharedDomainKey(registrableDomain);
+    if (!key) return null;
+    const raw = this.entries.get(key);
+    if (!raw) return null;
+    const history = sanitizeSharedEntry(key, raw, nowMs, false);
+    if (!history) {
       this.entries.delete(key);
       return null;
     }
-    return clean;
+    return history;
   }
 
   async set(registrableDomain: string, entry: WebOriginEntry, nowMs = Date.now()): Promise<void> {
@@ -144,7 +182,23 @@ export class RedisWebOriginSharedCache implements WebOriginSharedCache {
       const raw = await this.redis.get(`${SHARED_CACHE_KEY_PREFIX}${key}`);
       if (!raw) return null;
       const parsed: unknown = JSON.parse(raw);
-      return sanitizeSharedEntry(key, parsed, nowMs);
+      return sanitizeSharedEntry(key, parsed, nowMs, true);
+    } catch {
+      return null;
+    }
+  }
+
+  async getHistoryEntry(
+    registrableDomain: string,
+    nowMs = Date.now(),
+  ): Promise<WebOriginEntry | null> {
+    const key = normalizeSharedDomainKey(registrableDomain);
+    if (!key) return null;
+    try {
+      const raw = await this.redis.get(`${SHARED_CACHE_KEY_PREFIX}${key}`);
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return sanitizeSharedEntry(key, parsed, nowMs, false);
     } catch {
       return null;
     }
@@ -153,11 +207,17 @@ export class RedisWebOriginSharedCache implements WebOriginSharedCache {
   async set(registrableDomain: string, entry: WebOriginEntry, nowMs = Date.now()): Promise<void> {
     const key = normalizeSharedDomainKey(registrableDomain);
     if (!key) return;
-    const clean = sanitizeSharedEntry(key, entry, nowMs);
+    const clean = sanitizeSharedEntry(key, entry, nowMs, true);
     if (!clean) return;
     const remainingMs = Date.parse(clean.expiresAt) - nowMs;
-    if (!Number.isFinite(remainingMs) || remainingMs <= 1_000) return;
-    const ttlMs = Math.min(Math.trunc(remainingMs), this.maxSharedTtlMs);
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) return;
+    // 规格 §2.3：非 LIVE 记录在 Redis 物理 PX 多保留 48h（上限 7d），
+    // 普通 get() 仍按 expiresAt 严判新鲜度，复测写回时 getHistoryEntry() 可准确递进 consecutiveFailures。
+    const physicalBaseMs =
+      clean.status === 'LIVE'
+        ? Math.trunc(remainingMs)
+        : Math.trunc(remainingMs) + WEB_ORIGIN_TTL_MS.SHARED_CACHE_FAILURE_HISTORY_EXTRA;
+    const ttlMs = Math.max(1_000, Math.min(physicalBaseMs, this.maxSharedTtlMs));
     try {
       await this.redis.set(
         `${SHARED_CACHE_KEY_PREFIX}${key}`,

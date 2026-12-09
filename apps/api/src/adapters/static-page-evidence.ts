@@ -12,10 +12,25 @@ export type StaticPageDecision = 'static' | 'denied' | typeof RENDER_REASON;
 export type StaticPageBlockSignal = 'captcha' | 'login_wall' | 'waf';
 
 const CAPTCHA_EXPLICIT_RE =
-  /\b(?:captcha\s+required|(?:complete|solve)\s+(?:the\s+)?captcha|bot\s+verification|verif(?:y|ying)\s+(?:that\s+)?you\s+are\s+human|confirm(?:ing)?\s+(?:that\s+)?you\s+are\s+human|are\s+you\s+a\s+robot|complete\s+the\s+security\s+check|sicherheits[üu]berpr[üu]fung)\b/iu;
-const CAPTCHA_TITLE_EXACT_RE = /^(?:captcha|bot\s+verification|human\s+verification|security\s+check)$/iu;
-const CAPTCHA_WIDGET_HTML_RE =
-  /\b(?:waf-nc-h5-mask|cf-turnstile|h-captcha|g-recaptcha|arkoselabs|geetest_captcha|captcha-delivery)\b/iu;
+  /\b(?:captcha\s+required|(?:complete|solve)\s+(?:the\s+)?captcha|bot\s+verification|verif(?:y|ying)\s+(?:that\s+)?you\s+are\s+human|confirm(?:ing)?\s+(?:that\s+)?you\s+are\s+human|are\s+you\s+a\s+robot|complete\s+the\s+security\s+check|shieldsquare\s+captcha|radware\s+captcha|datadome\s+captcha)\b/iu;
+const CAPTCHA_TITLE_EXACT_RE = /^(?:captcha|bot\s+verification|human\s+verification|security\s+check|shieldsquare\s+captcha)$/iu;
+const CAPTCHA_INTERSTITIAL_WIDGET_HTML_RE =
+  /(?:waf-nc-h5-mask|arkoselabs|geetest_captcha|captcha-delivery|_pxcaptcha|\bpx-captcha\b)/iu;
+const CAPTCHA_EMBED_WIDGET_HTML_RE =
+  /\b(?:cf-turnstile|h-captcha|g-recaptcha)\b/iu;
+const ORDINARY_FORM_FIELD_RE =
+  /<(?:textarea|select)\b|<input\b(?![^>]*\btype\s*=\s*["']?(?:hidden|submit|button|image|reset)\b)/giu;
+
+function hasNormalInteractiveForm(html: string): boolean {
+  if (!/<form\b/iu.test(html)) return false;
+  let fields = 0;
+  ORDINARY_FORM_FIELD_RE.lastIndex = 0;
+  while (ORDINARY_FORM_FIELD_RE.exec(html) !== null) {
+    fields += 1;
+    if (fields >= 2) return true;
+  }
+  return false;
+}
 /** 极薄 200 拦截页（无实质正文与 JSON-LD 且 HTML < 25KB）里的明确 WAF/JS 挑战骨架。 */
 const INTERSTITIAL_WAF_HTML_RE =
   /\b(?:cf-challenge|challenge-platform|captcha-delivery|datadome|_cf_chl_opt)\b/iu;
@@ -32,11 +47,17 @@ export function detectPageBlockSignal(
   const cleanTitle = (title ?? '').replace(/\s+/gu, ' ').trim();
   const head = visible.slice(0, 600);
   const lead = visible.slice(0, 1500);
+  const htmlSlice = typeof html === 'string' ? html.slice(0, 100_000) : '';
   const isCaptcha =
     CAPTCHA_TITLE_EXACT_RE.test(cleanTitle) ||
     CAPTCHA_EXPLICIT_RE.test(cleanTitle) ||
     (visible.length < 3000 && CAPTCHA_EXPLICIT_RE.test(head)) ||
-    (visible.length < 1000 && typeof html === 'string' && CAPTCHA_WIDGET_HTML_RE.test(html.slice(0, 100_000)));
+    (visible.length < 1000 &&
+      htmlSlice.length > 0 &&
+      (CAPTCHA_INTERSTITIAL_WIDGET_HTML_RE.test(htmlSlice) ||
+        (!hasNormalInteractiveForm(htmlSlice) &&
+          visible.length < 200 &&
+          CAPTCHA_EMBED_WIDGET_HTML_RE.test(htmlSlice))));
   if (isCaptcha) return 'captcha';
   const isLoginWall =
     LOGIN_WALL_HEAD_RE.test(cleanTitle) ||

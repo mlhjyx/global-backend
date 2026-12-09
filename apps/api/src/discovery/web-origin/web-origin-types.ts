@@ -20,7 +20,17 @@ export const WEB_ORIGIN_TTL_MS = Object.freeze({
   CROSS_SITE_REDIRECT: 14 * MS_PER_DAY,
   DNS_OR_TLS_INITIAL: 7 * MS_PER_DAY,
   DNS_OR_TLS_BACKOFF: 30 * MS_PER_DAY,
+  /** 第一档 ②：首次 HTTP_BLOCKED (consecutiveFailures === 1) 采用 6–24 小时均匀抖动冷却窗口。 */
+  HTTP_BLOCKED_STAGE1_MIN: 6 * MS_PER_HOUR,
+  HTTP_BLOCKED_STAGE1_MAX: 24 * MS_PER_HOUR,
+  /** 第一档 ②：隔时单次重试仍失败 (consecutiveFailures >= 2) 锁死 72 小时冷却，不再排重试。 */
   HTTP_BLOCKED: 3 * MS_PER_DAY,
+  /** 真限流 Retry-After > 1h 时的长冷却上限（72 小时）。 */
+  HTTP_BLOCKED_LONG_COOLDOWN_MAX: 3 * MS_PER_DAY,
+  /** Redis 跨空间共享缓存非 LIVE 记录的物理保留缓冲（逻辑到期后多留 48h，防失败计数归零）。 */
+  SHARED_CACHE_FAILURE_HISTORY_EXTRA: 48 * MS_PER_HOUR,
+  /** 本空间子页拦截计数保留窗口（7 天内首页恢复 LIVE 不清零，二次被拦锁 72h；超时后自然过期）。 */
+  SUBPAGE_BLOCK_HISTORY_WINDOW: 7 * MS_PER_DAY,
   /** UNREACHABLE 中 timeout / 5xx / error_page 首次失败冷却 15 分钟；连续 >=2 次升至 24 小时。 */
   TRANSIENT_INITIAL: 15 * MS_PER_MINUTE,
   TRANSIENT_FAILURE: 1 * MS_PER_DAY,
@@ -115,6 +125,10 @@ export interface WebOriginEntry {
   readonly expiresAt: string;
   /** 连续非 LIVE 失败次数（LIVE 时重置为 0）。 */
   readonly consecutiveFailures: number;
+  /** 本空间子页拦截累计次数（M4：首页 LIVE 时保留，二次拦截升级 72h 锁定；仅留本空间，绝不写入共享缓存）。 */
+  readonly subpageBlockFailures?: number;
+  /** 最近一次子页拦截时间（ISO-8601 UTC，仅留本空间，绝不写入共享缓存）。 */
+  readonly lastSubpageBlockedAt?: string;
   readonly resolverVersion: string;
 }
 

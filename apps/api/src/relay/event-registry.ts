@@ -20,6 +20,7 @@ export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
   'PersonalArtifactCleanupRequested',
   MEMORY_OUTREACH_OUTCOME_EVENT,
   'WebsiteWatchRegisterRequested', // Wave 3: customer-worker -> API platformWriter web_watch registration
+  'WebsiteBlockedRetryScheduled', // 第一档 ②：首次 HTTP_BLOCKED (cf=1) 隔 6–24h 单次诚实重试内部命令
 ]);
 
 /** 外部集成事件：路由进 outbox_delivery，SaaS 经 GET /events 拉取或 webhook 推送。 */
