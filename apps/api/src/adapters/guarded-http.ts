@@ -1,3 +1,4 @@
+import { X509Certificate } from 'node:crypto';
 import { invalidateHttpScope, leasePublicHttpAgent, poolableHeaders, type PublicHttpScope } from './public-http-pool';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import {
@@ -7,8 +8,9 @@ import {
   type IncomingMessage,
   type RequestOptions,
 } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import type { Socket } from 'node:net';
+import { TLSSocket, type SecureContext } from 'node:tls';
 import {
   EgressBlockedError,
   resolvePublicHttpUrl,
@@ -18,6 +20,25 @@ import {
   decodeHttpTextWithCharset,
   decompressHttpBody,
 } from './bounded-fetch-response';
+import {
+  AIA_MIN_CALLER_BUDGET_MS,
+  forgetHostAiaBinding,
+  getDefaultTlsAiaCache,
+  isMissingIssuerTlsError,
+  isTlsAiaFetchEnabled,
+  lookupHostAiaBinding,
+  maybeLogTlsAiaMetricsSummary,
+  rememberHostAiaBinding,
+  resolveMissingIntermediateWithLeafForTarget,
+  type AiaRedisClient,
+  type TlsAiaCache,
+} from './tls/aia-intermediate-fetcher';
+import {
+  getPublicWebSecureContextWithExtraIntermediates,
+  getPublicWebTlsTrustStore,
+  refreshPublicWebTlsTrustStoreIfNeeded,
+  type PublicWebTlsTrustStore,
+} from './tls/public-web-tls-context';
 import { PLATFORM_PUBLIC_HTTP_RESPONSE_MAX_BYTES } from '../platform-authority/platform-execution-contract';
 
 export { EgressBlockedError } from './url-guard';
@@ -83,10 +104,19 @@ interface PinnedHttpResult {
 
 // Node 22 http.request forwards these net connection options at runtime；当前仓库的
 // @types/node 版本尚未把它们暴露在 RequestOptions 上，故在本地交叉类型补齐。
-type HappyEyeballsRequestOptions = RequestOptions & {
+type HappyEyeballsRequestOptions = (RequestOptions & HttpsRequestOptions) & {
   autoSelectFamily: boolean;
   autoSelectFamilyAttemptTimeout: number;
 };
+
+export interface PublicWebTlsDependencies {
+  readonly trustStore?: PublicWebTlsTrustStore;
+  readonly aiaEnabled?: boolean;
+  readonly aiaCache?: TlsAiaCache;
+  readonly aiaResolver?: PublicUrlResolver;
+  readonly aiaRedis?: AiaRedisClient;
+  readonly now?: () => number;
+}
 
 export type PinnedHttpExecutor = (
   target: PinnedPublicUrl,
@@ -96,6 +126,7 @@ export type PinnedHttpExecutor = (
     scope?: PublicHttpScope;
     onTiming?: (timing: Omit<PublicHttpWireTiming, 'dnsMs'>) => void;
     signal?: AbortSignal;
+    tls?: PublicWebTlsDependencies;
   },
 ) => Promise<PinnedHttpResult>;
 
@@ -120,6 +151,7 @@ export interface PublicHttpDependencies {
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
+  tls?: PublicWebTlsDependencies;
   /** Acquisition suppression admission, rechecked before DNS and every wire hop. */
   authorizeExternalAction?: () => Promise<boolean>;
   /** Exact one-shot fence/counter immediately before every pinned wire. */
@@ -209,14 +241,28 @@ function sanitizeRequestHeaders(headers: Record<string, string> | undefined): Re
   return result;
 }
 
-const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
-  new Promise<PinnedHttpResult>((resolve, reject) => {
+function executePinnedHttpOnce(
+  target: PinnedPublicUrl,
+  options: Parameters<PinnedHttpExecutor>[1],
+  secureContext: SecureContext | undefined,
+  disablePool: boolean,
+  onVerifiedPeerLeaf?: (peerLeafFingerprint256: string | undefined) => void,
+): Promise<PinnedHttpResult> {
+  return new Promise<PinnedHttpResult>((resolve, reject) => {
     let settled = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let deadlineError: Error | undefined;
     let request: ClientRequest | undefined;
     let activeResponse: IncomingMessage | undefined;
-    const lease = leasePublicHttpAgent(options.scope, target, options.method, options.headers);
+    const lease = disablePool
+      ? undefined
+      : leasePublicHttpAgent(
+          options.scope,
+          target,
+          options.method,
+          options.headers,
+          secureContext,
+        );
     const start = performance.now();
     let assignedAt = start;
     let connectedAt: number | undefined;
@@ -280,6 +326,18 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
+      const reused = request?.reusedSocket === true;
+      let peerLeafFp: string | undefined;
+      if (target.url.protocol === 'https:' && onVerifiedPeerLeaf) {
+        const activeSocket = request?.socket;
+        if (activeSocket instanceof TLSSocket) {
+          try {
+            peerLeafFp = activeSocket.getPeerX509Certificate()?.fingerprint256;
+          } catch {
+            peerLeafFp = undefined;
+          }
+        }
+      }
       if (!reusable) {
         try {
           teardown();
@@ -291,7 +349,13 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
         detach();
         lease?.release(true);
       }
-      const reused = request?.reusedSocket === true;
+      if (target.url.protocol === 'https:' && onVerifiedPeerLeaf) {
+        try {
+          onVerifiedPeerLeaf(peerLeafFp);
+        } catch {
+          /* Peer leaf hook is observational/cache-maintenance only. */
+        }
+      }
       const timing = { reused, tcpMs: reused ? 0 : connectedAt === undefined ? null : connectedAt - assignedAt,
         tlsMs: target.url.protocol !== 'https:' || reused ? 0 : securedAt === undefined || connectedAt === undefined ? null : securedAt - connectedAt,
         ttfbMs: headersAt - start, totalMs: performance.now() - start };
@@ -318,6 +382,7 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       }
     };
 
+    const isHttps = target.url.protocol === 'https:';
     const requestOptions: HappyEyeballsRequestOptions = {
       protocol: target.url.protocol,
       hostname: target.url.hostname,
@@ -327,6 +392,12 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       headers: options.headers,
       ...(options.signal ? { signal: options.signal } : {}),
       agent: lease?.agent ?? false,
+      ...(isHttps
+        ? {
+            rejectUnauthorized: true,
+            ...(secureContext ? { secureContext } : {}),
+          }
+        : {}),
       // 强制 Node 取回完整的已验证地址集并做 Happy Eyeballs；不会回到系统 DNS。
       autoSelectFamily: true,
       autoSelectFamilyAttemptTimeout: 250,
@@ -473,6 +544,119 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       finishTransportReject(error);
     }
   });
+}
+
+const executePinnedHttp: PinnedHttpExecutor = async (target, options) => {
+  const isHttps = target.url.protocol === 'https:';
+  const nowMs = options.tls?.now ? options.tls.now() : Date.now();
+  const trustStore = isHttps ? (options.tls?.trustStore ?? getPublicWebTlsTrustStore(nowMs)) : undefined;
+  if (trustStore) {
+    refreshPublicWebTlsTrustStoreIfNeeded(trustStore, nowMs);
+  }
+  const aiaEnabled = isHttps && (options.tls?.aiaEnabled ?? isTlsAiaFetchEnabled());
+  const aiaCache = options.tls?.aiaCache ?? getDefaultTlsAiaCache();
+  const deadlineAt = Date.now() + options.timeoutMs;
+
+  let initialSecureContext = trustStore?.baseSecureContext;
+  let rememberedBinding: ReturnType<typeof lookupHostAiaBinding>;
+  if (isHttps && trustStore && aiaEnabled) {
+    const binding = lookupHostAiaBinding(aiaCache, target, nowMs);
+    if (binding) {
+      try {
+        const cachedIntermediate = new X509Certificate(binding.intermediatePem);
+        initialSecureContext = getPublicWebSecureContextWithExtraIntermediates(
+          [cachedIntermediate],
+          trustStore,
+          nowMs,
+        );
+        rememberedBinding = binding;
+      } catch {
+        // Bound intermediate expired or no longer chains to the refreshed trust store.
+        forgetHostAiaBinding(aiaCache, target);
+      }
+    }
+  }
+
+  try {
+    return await executePinnedHttpOnce(
+      target,
+      options,
+      initialSecureContext,
+      false,
+      rememberedBinding
+        ? (peerLeafFp) => {
+            if (peerLeafFp && peerLeafFp !== rememberedBinding.leafFingerprint256) {
+              // Server rotated its leaf certificate; drop the old host+leaf binding.
+              forgetHostAiaBinding(aiaCache, target);
+              return;
+            }
+            aiaCache.metrics.hostContextCacheHits += 1;
+            maybeLogTlsAiaMetricsSummary(aiaCache, nowMs);
+          }
+        : undefined,
+    );
+  } catch (error) {
+    if (rememberedBinding) {
+      forgetHostAiaBinding(aiaCache, target);
+    }
+    if (!isHttps || !trustStore || !isMissingIssuerTlsError(error) || !aiaEnabled) {
+      throw error;
+    }
+
+    const remainingBeforeAia = deadlineAt - Date.now();
+    if (remainingBeforeAia < AIA_MIN_CALLER_BUDGET_MS || options.signal?.aborted) {
+      if (!options.signal?.aborted) {
+        aiaCache.metrics.skippedShortBudgetCount += 1;
+        maybeLogTlsAiaMetricsSummary(
+          aiaCache,
+          options.tls?.now ? options.tls.now() : Date.now(),
+        );
+      }
+      throw error;
+    }
+
+    const resolved = await resolveMissingIntermediateWithLeafForTarget(target, {
+      timeoutMs: remainingBeforeAia,
+      signal: options.signal,
+      trustStore,
+      aiaEnabled,
+      aiaCache,
+      aiaResolver: options.tls?.aiaResolver,
+      aiaRedis: options.tls?.aiaRedis,
+      now: options.tls?.now,
+    });
+    if (!resolved) {
+      throw error;
+    }
+
+    const remainingForRetry = deadlineAt - Date.now();
+    if (remainingForRetry <= 100 || options.signal?.aborted) {
+      throw error;
+    }
+
+    const retryNowMs = options.tls?.now ? options.tls.now() : Date.now();
+    const augmentedContext = getPublicWebSecureContextWithExtraIntermediates(
+      [resolved.intermediate],
+      trustStore,
+      retryNowMs,
+    );
+    const retryResult = await executePinnedHttpOnce(
+      target,
+      { ...options, timeoutMs: remainingForRetry },
+      augmentedContext,
+      false,
+    );
+    rememberHostAiaBinding(
+      aiaCache,
+      target,
+      resolved.leafFingerprint256,
+      resolved.leafValidToMs,
+      resolved.intermediate,
+      retryNowMs,
+    );
+    return retryResult;
+  }
+};
 
 /**
  * 只访问公网 URL 的 GET/HEAD/POST：初始 URL 与每一跳 redirect 均重新解析校验，实际连接固定到
@@ -554,6 +738,7 @@ export async function requestPublicHttp(
         onTiming: dependencies.onTiming ? t => dependencies.onTiming!({ ...t, dnsMs }) : undefined,
         headers: currentHeaders,
         ...(signal ? { signal } : {}),
+        ...(dependencies.tls ? { tls: dependencies.tls } : {}),
       }), {
         domain: observationDomain(target.url.hostname),
         signal,

@@ -118,6 +118,7 @@ COPY --chown=global:global runtime-entrypoint.mjs ./runtime-entrypoint.mjs
 COPY --chown=global:global scripts/verify-runtime-image.mjs ./runtime-image-verifier.mjs
 
 RUN node /app/runtime-image-verifier.mjs /app && \
+    node -e "require('/app/apps/api/dist/adapters/tls/public-web-tls-context.js').warmupPublicWebTlsTrustStore()" && \
     openssl version && \
     prlimit --version
 

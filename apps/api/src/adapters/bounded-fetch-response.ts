@@ -3,6 +3,7 @@ import {
   gunzipSync,
   inflateRawSync,
   inflateSync,
+  zstdDecompressSync,
 } from "node:zlib";
 import { EgressBlockedError } from "./egress-blocked-error";
 
@@ -140,6 +141,9 @@ function decodeSingleEncoding(
     if (encoding === "br") {
       return brotliDecompressSync(buf, { maxOutputLength: maxBytes });
     }
+    if (encoding === "zstd") {
+      return zstdDecompressSync(buf, { maxOutputLength: maxBytes });
+    }
   } catch (error) {
     if (isTooLargeZlibError(error)) {
       throw new EgressBlockedError("response_too_large");
@@ -150,7 +154,7 @@ function decodeSingleEncoding(
 }
 
 /**
- * Bounded Content-Encoding decoder for gzip / deflate / br responses.
+ * Bounded Content-Encoding decoder for gzip / deflate / br / zstd responses.
  * Rejects zip bombs exceeding `maxBytes` and excessive encoding chains.
  */
 export function decompressHttpBody(

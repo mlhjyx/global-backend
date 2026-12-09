@@ -128,6 +128,7 @@ import {
   type DevFastLane,
 } from "../runtime/dev-fast-lane";
 import { runDevFastLaneWorker } from "./dev-fast-lane-worker";
+import { warmupPublicWebTlsTrustStore } from "../adapters/tls/public-web-tls-context";
 
 function holdWorkerNotReady(
   code: string,
@@ -155,6 +156,9 @@ async function main(): Promise<void> {
   // 终判 judge 模型路由自检（P3 J03）：worker 是判定活动真正的执行者，
   // 受控模式下与 API 同样 fail-closed，不允许 flash 终判上线。
   enforceJudgeModelRouting({ mode: runtimeSettings.mode });
+  // 启动即校验并预热公网抓取中间证书包：缺文件或哈希不符时直接阻断启动，
+  // 同时避免首笔公网抓取阻塞事件循环。
+  warmupPublicWebTlsTrustStore();
   let devFastLane: DevFastLane;
   try {
     devFastLane = resolveDevFastLane(runtimeSettings.mode, process.env);

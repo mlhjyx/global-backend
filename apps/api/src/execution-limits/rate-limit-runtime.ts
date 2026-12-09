@@ -29,6 +29,14 @@ export function rateLimitStoreFromEnvironment(): RateLimitStore {
 }
 
 /**
+ * Returns the existing process-wide Redis client ONLY if it has already been
+ * initialized and is currently ready; never initiates a new Redis connection.
+ */
+export function peekReadyRedisRateLimitClient(): Redis | undefined {
+  return runtime?.redis.status === 'ready' ? runtime.redis : undefined;
+}
+
+/**
  * Cleanly shuts down the process-wide ioredis rate-limit client so short-lived CLI
  * processes release the ref'd TCP socket (and any reconnect timer) and exit promptly.
  * Safe to call when the lazyConnect client never connected (e.g. dry-run).

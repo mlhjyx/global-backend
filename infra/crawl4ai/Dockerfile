@@ -57,7 +57,15 @@ COPY --chown=root:root fakeip_resolver.py patch_egress_broker.py /app/
 RUN python /app/patch_egress_broker.py \
     && rm /app/patch_egress_broker.py \
     && chmod 0444 /app/fakeip_resolver.py /app/egress_broker.py
+COPY --chown=root:root ccadb-intermediates.pem ccadb-intermediates.sha256 NOTICE.md build_public_web_ca_bundle.py /tmp/ccadb/
+RUN cd /tmp/ccadb \
+    && sha256sum -c ccadb-intermediates.sha256 \
+    && python /tmp/ccadb/build_public_web_ca_bundle.py /tmp/ccadb/ccadb-intermediates.pem /app/public-web-ca-bundle.pem \
+    && cp /tmp/ccadb/NOTICE.md /app/public-web-ca-bundle.NOTICE.md \
+    && rm -rf /tmp/ccadb \
+    && chmod 0444 /app/public-web-ca-bundle.pem /app/public-web-ca-bundle.NOTICE.md
 COPY --chown=root:root render_lease.py render_network.py patch_render_lease.py /app/
 RUN python /app/patch_render_lease.py && rm /app/patch_render_lease.py \
-    && chmod 0444 /app/render_lease.py /app/render_network.py /app/server.py
+    && chmod 0444 /app/render_lease.py /app/render_network.py /app/server.py \
+    && python -c "import certifi, hashlib, ssl, sys, warnings; from cryptography import x509; from cryptography.utils import CryptographyDeprecationWarning; sys.path.insert(0, '/app'); import render_network; ctx = render_network._PUBLIC_WEB_SSL_CONTEXT; assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED and not (ctx.verify_flags & getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0x80000)); cctx = ssl.create_default_context(cafile=certifi.where()); warnings.filterwarnings('ignore', category=CryptographyDeprecationWarning); anchors = lambda c: {hashlib.sha256(d).hexdigest() for d in c.get_ca_certs(binary_form=True) if render_network._is_self_signed_cert(x509.load_der_x509_certificate(d))}; got, want = anchors(ctx), anchors(cctx); assert got == want and len(got) > 0, f'anchor mismatch: {len(got)} vs {len(want)}'"
 USER appuser
