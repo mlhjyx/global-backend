@@ -6,6 +6,10 @@ import {
   DIRECTORY_MEMBERS_EXTRACT_DESCRIPTION,
   DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
 } from './directory-members-extract-schema';
+import {
+  PAGE_PERSON_CONTACTS_EXTRACT_DESCRIPTION,
+  PAGE_PERSON_CONTACTS_EXTRACT_OUTPUT_SCHEMA,
+} from './page-person-contacts-extract-schema';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
@@ -40,6 +44,8 @@ const ACQUISITION_REASONING_MODEL =
   process.env.MODEL_ACQUISITION_REASONING_MODEL?.trim() || 'deepseek-flash';
 const DIRECTORY_MEMBERS_EXTRACT_MODEL =
   process.env.MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
+const PERSON_CONTACTS_EXTRACT_MODEL =
+  process.env.MODEL_PERSON_CONTACTS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
 
 /**
  * Optional per-task override: `MODEL_ACQUISITION_TASK_MODELS` is a JSON object
@@ -606,6 +612,26 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     reasoningEffort: 'low',
     acceptsModelSubstitute: true,
     risk: 'medium', // 含自然人联系信息，必须经逐字区间校验与合规门禁；cacheable=false 隔离明文缓存
+    humanGate: false,
+    cacheable: false,
+  },
+
+  'discovery.extract_page_person_contacts': {
+    id: 'discovery.extract_page_person_contacts',
+    promptVersion: 'prompt-v1',
+    allowedTools: [],
+    maxCostCents: 15,
+    maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
+    // 专属超时（<= 300s 全局 MODEL_TIMEOUT_MS）：按 N2S/N2S2 307 块实测校准
+    // （P50=13.5s, P95=37.8s）：primary 120s 覆盖 3.1× P95，timeoutMs 150s 预留 30s 单次修复余量。
+    timeoutMs: 150_000,
+    primaryAttemptTimeoutMs: 120_000,
+    description: PAGE_PERSON_CONTACTS_EXTRACT_DESCRIPTION,
+    outputSchema: PAGE_PERSON_CONTACTS_EXTRACT_OUTPUT_SCHEMA,
+    model: acquisitionModel('discovery.extract_page_person_contacts', PERSON_CONTACTS_EXTRACT_MODEL),
+    reasoningEffort: 'low',
+    acceptsModelSubstitute: true,
+    risk: 'medium', // 含自然人姓名与联系方式，经 R0–R5 确定性核对投影落库；cacheable=false 隔离明文缓存
     humanGate: false,
     cacheable: false,
   },

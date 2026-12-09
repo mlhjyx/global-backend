@@ -303,7 +303,7 @@ const MAJOR_WORLD_GEO_PHRASES: ReadonlySet<string> = new Set([
   'cancun', 'queretaro', 'oaxaca', 'veracruz', 'chihuahua', 'hermosillo', 'culiacan', 'toluca',
   'aguascalientes', 'morelia', 'saltillo', 'reynosa', 'tampico', 'acapulco', 'mazatlan',
   'bahia banderas', 'bahia de banderas', 'puerto vallarta', 'playa del carmen', 'baja california',
-  'quintana roo', 'nuevo leon', 'san luis potosi', 'estado de mexico', 'minas gerais',
+  'baja california sur', 'quintana roo', 'nuevo leon', 'san luis potosi', 'estado de mexico', 'minas gerais',
   'rio grande', 'santa catarina', 'mato grosso', 'espirito santo',
   // 欧洲主要都市与大区
   'london', 'birmingham', 'manchester', 'liverpool', 'leeds', 'glasgow', 'edinburgh', 'bristol',
@@ -398,6 +398,21 @@ const GEOGRAPHIC_OR_PLACE_TOKENS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * 越南语带声调区分的行政区通名（折叠去声调后会与常见越南语人名碰撞，例如：
+ * `phường` 坊 vs `Phương` 人名、`huyện` 县 vs `Huyền` 人名、`quận` 郡 vs `Quân` 人名、
+ * `đường` 街 vs `Dương` 姓/名、`tỉnh` 省 vs `Tình` 人名、`tầng` 楼 vs `Tăng` 姓）。
+ * 当原文保留越南语变音符且小写不等于行政区拼法时，绝不误判为地理通名。
+ */
+const VIETNAMESE_TONE_SENSITIVE_GEO_TOKENS: Readonly<Record<string, string>> = Object.freeze({
+  phuong: 'phường',
+  huyen: 'huyện',
+  quan: 'quận',
+  duong: 'đường',
+  tinh: 'tỉnh',
+  tang: 'tầng',
+});
+
+/**
  * 多语种地址/地标/方位短语否定正则（用于拦截由普通词组成、单看其中一词可能与人名/姓氏重合的地址地标短语，
  * 例如 "Land Mark"、"Main Road"、"Ground Floor"、"Near City Mall"、"Point of Reference"、"Punto de Referencia"）。
  */
@@ -425,7 +440,7 @@ const NON_PERSON_CATEGORY_DEPT_OR_ROLE_TOKENS: ReadonlySet<string> = new Set([
   'press', 'media', 'events', 'webinars', 'resources', 'downloads', 'documentation', 'helpdesk',
   'feedback', 'complaints', 'reception', 'accueil', 'secretariat', 'direction', 'administration',
   'customer', 'customers', 'client', 'clients', 'support', 'hotline', 'helpline', 'switchboard',
-  'zentrale', 'vertrieb', 'einkauf', 'verkauf', 'sales', 'marketing', 'procurement', 'purchasing',
+  'zentrale', 'vertrieb', 'vertriebsinnendienst', 'vertriebsaußendienst', 'vertriebsaussendienst', 'einkauf', 'verkauf', 'sales', 'marketing', 'procurement', 'purchasing',
   'operations', 'finance', 'accounting', 'logistics', 'engineering', 'manufacturing', 'production',
   'technology', 'technologies', 'solutions', 'systems', 'consulting', 'consultoria', 'agency',
   'studio', 'clinic', 'hospital', 'hotel', 'albergo', 'motel', 'resort', 'restaurant', 'pharmacy',
@@ -440,7 +455,7 @@ const NON_PERSON_CATEGORY_DEPT_OR_ROLE_TOKENS: ReadonlySet<string> = new Set([
   'coordinadora', 'coordinator', 'infirmier', 'infirmiere', 'medecin', 'animateur', 'animatrice',
   'kinesitherapeute', 'ergotherapeute', 'psychologue', 'dieteticienne', 'aide-soignant',
   'director', 'directora', 'directeur', 'directrice', 'direttore', 'diretor', 'diretora',
-  'manager', 'gerente', 'gerant', 'gerante', 'president', 'presidente', 'presidenta',
+  'manager', 'executive', 'gerente', 'gerant', 'gerante', 'president', 'presidente', 'presidenta',
   'chairman', 'chairwoman', 'founder', 'cofounder', 'owner', 'proprietor', 'partner',
   'geschaeftsfuehrer', 'geschaftsfuhrer', 'geschaeftsleitung', 'inhaber', 'inhaberin',
   'prokurist', 'vorstand', 'vertriebsleiter', 'einkaufsleiter', 'projektleiter', 'abteilungsleiter',
@@ -591,9 +606,24 @@ export function isRejectedNonPersonEntity(
   }
 
   // 7) 词级否定表：地理/街道通名、部门/分类/职位词
+  const rawOriginTokens = trimmed
+    .normalize('NFC')
+    .toLowerCase()
+    .split(/[^0-9\p{L}]+/u)
+    .filter(Boolean);
   const tokens = foldedForPhrase.split(' ').filter(Boolean);
-  for (const tok of tokens) {
-    if (GEOGRAPHIC_OR_PLACE_TOKENS.has(tok)) return true;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (GEOGRAPHIC_OR_PLACE_TOKENS.has(tok)) {
+      const vnGeoExact = VIETNAMESE_TONE_SENSITIVE_GEO_TOKENS[tok];
+      if (vnGeoExact) {
+        const matchingOrig = rawOriginTokens.find((rt) => foldGeoPhrase(rt) === tok);
+        if (matchingOrig && /[^\u0020-\u007e]/u.test(matchingOrig) && matchingOrig !== vnGeoExact) {
+          continue;
+        }
+      }
+      return true;
+    }
     if (NON_PERSON_CATEGORY_DEPT_OR_ROLE_TOKENS.has(tok)) return true;
   }
 

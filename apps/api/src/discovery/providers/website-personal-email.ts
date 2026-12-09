@@ -19,12 +19,18 @@ import {
   classifyPersonalSocialOrImUrl,
   extractEligibleJsonLdPersonNodesFromHtml,
   extractExplicitWhatsAppFromText,
-  extractStructuredPersonCardsFromHtml,
+  extractStructuredChannelsAndPeopleFromHtml,
   extractWhatsappFromUrl,
   parsePhoneWithMetadata,
   type PersonAdditionalPointType,
   type StructuredPersonPhone,
 } from '../shared-contact-channel-extractor';
+import type { PageContactExtractionOutcome } from '../page-person-contact-model-extractor';
+import {
+  enforceWhitelistFallbackContacts,
+  hasInPagePersonChannelConflict,
+  normEvalName,
+} from '../page-person-contact-verifier';
 import { cleanPersonName, looksLikeOrganizationName } from './contact-extraction';
 import { isJunkContactCandidate, isPlaceholderContact } from './contact-quality-filter';
 import { hasRoleEvidence } from './social-role-lexicon';
@@ -70,6 +76,8 @@ export interface WebsitePersonCandidate {
   readonly boundEmails?: readonly string[];
   /** 标记来自高置信结构化人员卡（DOM 卡或 JSON-LD Person），支持无邮箱人员直接产出。 */
   readonly fromStructuredCard?: boolean;
+  /** N2M：标记该候选人携带来自「模型识别 + R0–R5 规则核对」的渠道或身份。 */
+  readonly fromModelVerified?: boolean;
 }
 
 export type V5MatchScope = 'same_page' | 'cross_page';
@@ -1032,80 +1040,33 @@ function extractJsonLdPeopleFromHtml(
         : undefined;
     const rawTitle = typeof rec.jobTitle === 'string' ? rec.jobTitle : undefined;
     const title = validateWebsiteContactTitle(rawTitle, fullName, companyInfo);
-    const rawTels =
-      typeof rec.telephone === 'string'
-        ? [rec.telephone]
-        : Array.isArray(rec.telephone)
-          ? rec.telephone.filter((v): v is string => typeof v === 'string')
-          : [];
-    const parsedPhones: StructuredPersonPhone[] = [];
-    for (const rawTel of rawTels) {
-      const meta = parsePhoneWithMetadata(rawTel, {
-        countryHint,
-        stripSwitchboardExt: true,
-      });
-      if (meta) {
-        parsedPhones.push({
-          value: meta.e164,
-          phoneType: meta.phoneType,
-          ...(meta.phoneExt ? { phoneExt: meta.phoneExt } : {}),
-          isDirectOrMobile: meta.isMobile || Boolean(meta.phoneExt),
-        });
-      } else {
-        const fallback = cleanPhone(rawTel);
-        if (fallback) {
-          parsedPhones.push({
-            value: fallback,
-            phoneType: 'unknown',
-            isDirectOrMobile: false,
-          });
-        }
-      }
-    }
-    const primaryPhone = parsedPhones[0];
-    const extraPhones = parsedPhones.slice(1);
 
+    // N2M 红线（取舍 #1/#3）：JSON-LD Person 旧分支不再直接写 telephone / whatsapp / 非职业 IM，
+    // 只保留确定性自标识字段（fullName / title / email / linkedin / xing），电话与 IM 统一走模型核对通道。
     const rawSameAs =
       typeof rec.sameAs === 'string'
         ? [rec.sameAs]
         : Array.isArray(rec.sameAs)
           ? rec.sameAs.filter((v): v is string => typeof v === 'string')
           : [];
-    let whatsapp: string | undefined;
     let linkedin: string | undefined;
     let xing: string | undefined;
-    const additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }> = [];
     for (const link of rawSameAs) {
       const social = classifyPersonalSocialOrImUrl(link, {
         allowOwnSiteEntertainment: true,
         countryHint,
       });
       if (!social) continue;
-      if (social.type === 'whatsapp' && !whatsapp) whatsapp = social.value;
-      else if (social.type === 'linkedin' && !linkedin) linkedin = social.value;
+      if (social.type === 'linkedin' && !linkedin) linkedin = social.value;
       else if (social.type === 'xing' && !xing) xing = social.value;
-      else if (
-        social.type !== 'whatsapp' &&
-        social.type !== 'linkedin' &&
-        social.type !== 'xing'
-      ) {
-        additionalPoints.push({ type: social.type, value: social.value });
-      }
     }
 
     out.push({
       fullName,
       ...(title ? { title } : {}),
       ...(email ? { email, boundEmails: [email] } : {}),
-      ...(primaryPhone
-        ? { phone: primaryPhone.value, phoneType: primaryPhone.phoneType }
-        : {}),
-      ...(primaryPhone?.phoneExt ? { phoneExt: primaryPhone.phoneExt } : {}),
-      ...(extraPhones.length > 0 ? { additionalPhones: extraPhones } : {}),
-      ...(whatsapp ? { whatsapp } : {}),
       ...(linkedin ? { linkedin } : {}),
       ...(xing ? { xing } : {}),
-      ...(additionalPoints.length > 0 ? { additionalPoints } : {}),
       sourcePage: pageUrl,
       fromStructuredCard: true,
     });
@@ -1432,33 +1393,42 @@ export function extractWebsitePagePeople(
   pages: readonly WebsitePageInput[],
   companyEmails: ReadonlySet<string>,
   company: { name?: string; domain: string; country?: string },
+  options?: {
+    readonly precomputedPageExtractions?: ReadonlyMap<string, PageContactExtractionOutcome>;
+  },
 ): WebsitePersonCandidate[] {
-  const byName = new Map<
-    string,
-    {
-      fullName: string;
-      title?: string;
-      email?: string;
-      phone?: string;
-      phoneType?: ContactPhoneType;
-      phoneExt?: string;
-      additionalPhones: StructuredPersonPhone[];
-      whatsapp?: string;
-      linkedin?: string;
-      xing?: string;
-      additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }>;
-      sourcePage: string;
-      boundEmails: Set<string>;
-      fromStructuredCard: boolean;
-    }
-  >();
+  interface MutableWebsitePerson {
+    fullName: string;
+    title?: string;
+    email?: string;
+    phone?: string;
+    phoneType?: ContactPhoneType;
+    phoneExt?: string;
+    additionalPhones: StructuredPersonPhone[];
+    whatsapp?: string;
+    linkedin?: string;
+    xing?: string;
+    additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }>;
+    sourcePage: string;
+    boundEmails: Set<string>;
+    fromStructuredCard: boolean;
+    fromModelVerified: boolean;
+  }
+
+  const byName = new Map<string, MutableWebsitePerson[]>();
 
   const upsertPerson = (candidate: WebsitePersonCandidate): void => {
-    const key = foldLatinAscii(candidate.fullName);
+    const key = normEvalName(candidate.fullName);
     if (!key) return;
-    const existing = byName.get(key);
+    let bucket = byName.get(key);
+    if (!bucket) {
+      bucket = [];
+      byName.set(key, bucket);
+    }
+    // 缺口 1 防撞：同名候选用共享冲突检查判定，带不同分机/手机/直拨座机/邮箱/IM 时绝不合并
+    const existing = bucket.find((entry) => !hasInPagePersonChannelConflict(entry, candidate));
     if (!existing) {
-      byName.set(key, {
+      bucket.push({
         fullName: candidate.fullName,
         ...(candidate.title ? { title: candidate.title } : {}),
         ...(candidate.email ? { email: candidate.email } : {}),
@@ -1473,6 +1443,7 @@ export function extractWebsitePagePeople(
         sourcePage: candidate.sourcePage,
         boundEmails: new Set(candidate.boundEmails ?? []),
         fromStructuredCard: Boolean(candidate.fromStructuredCard),
+        fromModelVerified: Boolean(candidate.fromModelVerified),
       });
       return;
     }
@@ -1524,6 +1495,7 @@ export function extractWebsitePagePeople(
       }
     }
     if (candidate.fromStructuredCard) existing.fromStructuredCard = true;
+    if (candidate.fromModelVerified) existing.fromModelVerified = true;
     for (const e of candidate.boundEmails ?? []) existing.boundEmails.add(e);
   };
 
@@ -1541,17 +1513,32 @@ export function extractWebsitePagePeople(
       )) {
         upsertPerson(person);
       }
-      // PR-2 统一结构化人员卡片抽取：不再只靠 mailto: 触发，同步提取无邮箱高管/团队卡片及其直线/手机/分机/WhatsApp/领英/XING/商务 IM
-      for (const card of extractStructuredPersonCardsFromHtml({
-        html: page.html,
-        pageUrl: page.url,
-        companyName: company.name,
-        companyDomain: company.domain,
-        countryHint: company.country,
-        sourceOrigin: 'own_website',
-      })) {
+      // N2M（方式 A / 取舍 #1、#3）：优先读取协调入口预计算结果；未预计算（如同步离线直调）时，
+      // 强制走 5 类白名单安全回退，严禁将规则抽取器的个人电话/WhatsApp/IM 直接落库。
+      const precomputed = options?.precomputedPageExtractions?.get(page.url);
+      const cardPeople = precomputed
+        ? precomputed.people
+        : enforceWhitelistFallbackContacts({
+            ruleResult: extractStructuredChannelsAndPeopleFromHtml({
+              html: page.html,
+              pageUrl: page.url,
+              companyName: company.name,
+              companyDomain: company.domain,
+              countryHint: company.country,
+              sourceOrigin: 'own_website',
+            }),
+          }).people;
+      const pageFromModel = precomputed?.mode === 'model_verified';
+      for (const card of cardPeople) {
         const validEmail =
           card.email && companyEmails.has(card.email) ? card.email : undefined;
+        const cardHasModelChannels = Boolean(
+          pageFromModel &&
+            (card.phone ||
+              card.additionalPhones?.length ||
+              card.whatsapp ||
+              card.additionalPoints?.length),
+        );
         upsertPerson({
           fullName: card.fullName,
           ...(card.title ? { title: card.title } : {}),
@@ -1565,6 +1552,7 @@ export function extractWebsitePagePeople(
           ...(card.additionalPoints?.length ? { additionalPoints: card.additionalPoints } : {}),
           sourcePage: card.sourcePage,
           fromStructuredCard: true,
+          ...(cardHasModelChannels ? { fromModelVerified: true } : {}),
         });
       }
       const cleanHtmlForDirectors = stripHiddenHtmlBlocksLinear(page.html);
@@ -1646,22 +1634,29 @@ export function extractWebsitePagePeople(
     }
   }
 
-  return [...byName.values()].map((p) => ({
-    fullName: p.fullName,
-    ...(p.title ? { title: p.title } : {}),
-    ...(p.email ? { email: p.email } : {}),
-    ...(p.phone ? { phone: p.phone } : {}),
-    ...(p.phoneType ? { phoneType: p.phoneType } : {}),
-    ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
-    ...(p.additionalPhones.length > 0 ? { additionalPhones: p.additionalPhones } : {}),
-    ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
-    ...(p.linkedin ? { linkedin: p.linkedin } : {}),
-    ...(p.xing ? { xing: p.xing } : {}),
-    ...(p.additionalPoints.length > 0 ? { additionalPoints: p.additionalPoints } : {}),
-    sourcePage: p.sourcePage,
-    ...(p.boundEmails.size > 0 ? { boundEmails: [...p.boundEmails] } : {}),
-    ...(p.fromStructuredCard ? { fromStructuredCard: true } : {}),
-  }));
+  const flattened: WebsitePersonCandidate[] = [];
+  for (const bucket of byName.values()) {
+    for (const p of bucket) {
+      flattened.push({
+        fullName: p.fullName,
+        ...(p.title ? { title: p.title } : {}),
+        ...(p.email ? { email: p.email } : {}),
+        ...(p.phone ? { phone: p.phone } : {}),
+        ...(p.phoneType ? { phoneType: p.phoneType } : {}),
+        ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        ...(p.additionalPhones.length > 0 ? { additionalPhones: p.additionalPhones } : {}),
+        ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
+        ...(p.linkedin ? { linkedin: p.linkedin } : {}),
+        ...(p.xing ? { xing: p.xing } : {}),
+        ...(p.additionalPoints.length > 0 ? { additionalPoints: p.additionalPoints } : {}),
+        sourcePage: p.sourcePage,
+        ...(p.boundEmails.size > 0 ? { boundEmails: [...p.boundEmails] } : {}),
+        ...(p.fromStructuredCard ? { fromStructuredCard: true } : {}),
+        ...(p.fromModelVerified ? { fromModelVerified: true } : {}),
+      });
+    }
+  }
+  return flattened;
 }
 
 /** 预构建官网人物归属索引（一次构建 O(N)，每个邮箱匹配 O(1)）。 */

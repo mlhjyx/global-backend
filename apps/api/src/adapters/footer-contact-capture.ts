@@ -141,10 +141,21 @@ function normalizePhoneValue(raw: string): string | null {
 
 function normalizeWhatsAppUrl(rawHref: string, base: URL): string | null {
   const trimmed = rawHref.trim();
+  const extractDigits = (rawSegment: string): string => {
+    let decoded = rawSegment;
+    try {
+      if (/%[0-9a-f]{2}/iu.test(decoded)) decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    return decoded
+      .replace(/^(\+?(?!39(?:\D|$)|378(?:\D|$))\d{1,3})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*/u, '$1')
+      .replace(/\D/gu, '');
+  };
   if (/^whatsapp:\/\//iu.test(trimmed)) {
-    const phoneMatch = /[?&]phone=([^&#\s]+)/iu.exec(trimmed);
+    const phoneMatch = /[?&]phone=([^&#]+)/iu.exec(trimmed);
     if (!phoneMatch) return null;
-    const digits = phoneMatch[1]!.replace(/\D/gu, '');
+    const digits = extractDigits(phoneMatch[1]!);
     if (digits.length < 7 || digits.length > 15) return null;
     return `https://wa.me/${digits}`;
   }
@@ -160,7 +171,7 @@ function normalizeWhatsAppUrl(rawHref: string, base: URL): string | null {
     const cleanPath = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '');
     const msgMatch = /^\/message\/([A-Za-z0-9_-]{4,128})$/u.exec(cleanPath);
     if (msgMatch) return `https://wa.me/message/${msgMatch[1]}`;
-    const digits = cleanPath.replace(/^\//u, '').replace(/\D/gu, '');
+    const digits = extractDigits(cleanPath.replace(/^\//u, ''));
     if (digits.length < 7 || digits.length > 16) return null;
     return `https://wa.me/${digits}`;
   }
@@ -168,7 +179,7 @@ function normalizeWhatsAppUrl(rawHref: string, base: URL): string | null {
     (host === 'api.whatsapp.com' || host === 'web.whatsapp.com' || host === 'whatsapp.com') &&
     parsed.pathname.startsWith('/send')
   ) {
-    const digits = (parsed.searchParams.get('phone') ?? '').replace(/\D/gu, '');
+    const digits = extractDigits(parsed.searchParams.get('phone') ?? '');
     if (digits.length < 7 || digits.length > 16) return null;
     return `https://wa.me/${digits}`;
   }

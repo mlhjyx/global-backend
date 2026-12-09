@@ -74,6 +74,16 @@ import {
 import { decodeImageOcrHttpEnvelope } from '../contact-image-ocr/http-envelope';
 import { validateContactImageBytes } from '../contact-image-ocr/image-fetch';
 import { runContactImageOcrForPages } from '../contact-image-ocr/pipeline';
+import {
+  extractPageContactsWithModelGate,
+  isSourceClockDeadlineAbort,
+  type PageContactExtractionOutcome,
+} from '../page-person-contact-model-extractor';
+import {
+  hasInPagePersonChannelConflict,
+  normEvalName,
+  type PersonChannelComparable,
+} from '../page-person-contact-verifier';
 import { remainingContactSourceBudgetMs } from '../../execution-limits/contact-source-clock';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import {
@@ -1447,6 +1457,115 @@ export class PublicWebDiscoveryProvider
       }
     }
 
+    // N2M：在同步装配人员与公司渠道之前，对本轮抓回的所有含 HTML 同域页面按 URL 去重，
+    // 统一经 `extractPageContactsWithModelGate` 执行按需门控 + 同公司单飞去重（开关关时零模型调用）。
+    const precomputedPageExtractions = new Map<string, PageContactExtractionOutcome>();
+    const claimedPersonalPhoneE164s = new Set<string>();
+    const claimedPersonalChannelKeys = new Set<string>();
+    const modelDiagnostics: Record<string, number> = {};
+    const htmlPageQueue = new Map<
+      string,
+      {
+        readonly url: string;
+        readonly html: string;
+        readonly pageKind: 'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'other';
+      }
+    >();
+    const PAGE_KIND_MERGE_PRIORITY: Readonly<
+      Record<'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'other', number>
+    > = {
+      impressum: 0,
+      team_page: 1,
+      contact_page: 2,
+      other: 3,
+      homepage: 4,
+    };
+    const PAGE_PROCESS_ORDER_PRIORITY: Readonly<
+      Record<'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'other', number>
+    > = {
+      team_page: 0,
+      contact_page: 1,
+      impressum: 2,
+      other: 3,
+      homepage: 4,
+    };
+    const registerHtmlPageForGate = (
+      url: string,
+      html: string | undefined,
+      kindHint?: 'impressum' | 'contact' | 'about',
+    ) => {
+      if (!html) return;
+      let pageKind: 'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'other' = 'other';
+      if (kindHint === 'impressum' || /\/(?:impressum|imprint|mentions[-_]?legales|legal[-_]?notice|aviso[-_]?legal)(?:\/|$|[.?#])/iu.test(url)) {
+        pageKind = 'impressum';
+      } else if (kindHint === 'contact' || /\/(?:contact(?:-us)?|kontakt|contacto|contato|contatti|nous-contacter|iletisim)(?:\/|$|[.?#])/iu.test(url)) {
+        pageKind = 'contact_page';
+      } else if (/\/(?:team|the-team|our-team|staff|people|equipe|mitarbeiter|ansprechpartner|leadership|management)(?:\/|$|[.?#])/iu.test(url)) {
+        pageKind = 'team_page';
+      } else if (kindHint === 'about' || pages[0]?.url === url) {
+        pageKind = 'homepage';
+      }
+      // S3：同一 URL 合并更高语义优先级的 pageKind（如 channelPages 指向的 /legal 或 /colofon 保留 impressum）
+      const prev = htmlPageQueue.get(url);
+      if (prev && PAGE_KIND_MERGE_PRIORITY[prev.pageKind] <= PAGE_KIND_MERGE_PRIORITY[pageKind]) {
+        return;
+      }
+      htmlPageQueue.set(url, { url, html, pageKind });
+    };
+    // S3：先登记带明确 kindHint 的 channelPages，再登记普通 pages
+    for (const page of channelPages) {
+      registerHtmlPageForGate(page.url, page.html, page.kind);
+    }
+    for (const page of pages) {
+      registerHtmlPageForGate(page.url, page.html);
+    }
+    // S4：按 team > contact > impressum > other > homepage 排序消耗单公司 4 页模型额度
+    const orderedHtmlPages = [...htmlPageQueue.values()].sort(
+      (a, b) => PAGE_PROCESS_ORDER_PRIORITY[a.pageKind] - PAGE_PROCESS_ORDER_PRIORITY[b.pageKind],
+    );
+    for (const entry of orderedHtmlPages) {
+      // M1：仅在非单源超时的真正取消信号时中止循环；单源时钟到点后仍对已抓页面零模型调用执行白名单回退，保住已拿到的邮箱和公司渠道。
+      if (ctx.signal?.aborted && !isSourceClockDeadlineAbort(ctx.signal)) break;
+      const outcome = await extractPageContactsWithModelGate({
+        html: entry.html,
+        pageUrl: entry.url,
+        companyName: company.name,
+        companyDomain: company.domain,
+        countryHint: company.country,
+        sourceOrigin: 'own_website',
+        pageKind: entry.pageKind,
+        gateway: this.deps.gateway,
+        ctx,
+        runtimeTelemetry: this.deps.runtimeTelemetry,
+        pageMemo: context?.pageContactModelMemo,
+        companyBudget: context?.companyPersonModelBudget,
+        runBudget: context?.runPersonModelBudget,
+        remainingSourceMs: () => remainingContactSourceBudgetMs() ?? Number.POSITIVE_INFINITY,
+      });
+      precomputedPageExtractions.set(entry.url, outcome);
+      for (const ph of outcome.claimedPersonalPhoneE164s) claimedPersonalPhoneE164s.add(ph);
+      for (const chKey of outcome.claimedPersonalChannelKeys) claimedPersonalChannelKeys.add(chKey);
+      if (outcome.telemetry.dispatchedChunks > 0) {
+        modelDiagnostics.person_contact_model_triggered_pages =
+          (modelDiagnostics.person_contact_model_triggered_pages ?? 0) + 1;
+        modelDiagnostics.person_contact_model_dispatched_chunks =
+          (modelDiagnostics.person_contact_model_dispatched_chunks ?? 0) +
+          outcome.telemetry.dispatchedChunks;
+        modelDiagnostics.person_contact_model_cost_cents =
+          (modelDiagnostics.person_contact_model_cost_cents ?? 0) +
+          Math.round(outcome.telemetry.costCents * 100) / 100;
+      }
+      if (outcome.mode === 'whitelist_fallback' && outcome.fallbackReason) {
+        modelDiagnostics.person_contact_model_fallback_pages =
+          (modelDiagnostics.person_contact_model_fallback_pages ?? 0) + 1;
+      }
+      if (outcome.telemetry.programmingErrorCount > 0) {
+        modelDiagnostics.person_contact_model_programming_errors =
+          (modelDiagnostics.person_contact_model_programming_errors ?? 0) +
+          outcome.telemetry.programmingErrorCount;
+      }
+    }
+
     // PR-3 + S1：先装配全部官网个人联系人（超 25 人按每批 25 拆分到 additionalContactBatches 分批入库，
     // 绝不把已对上姓名和职务的实名员工降级塞进 company_contact_channel）；
     // 再把未被联系人层认领的同域非 personal 邮箱、职能邮箱/总机/表单收入 company_contact_channel。
@@ -1455,6 +1574,7 @@ export class PublicWebDiscoveryProvider
       country: company.country,
       pages,
       observedAt,
+      precomputedPageExtractions,
     });
     const claimedPersonalEmails = new Set(
       allContacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
@@ -1465,6 +1585,9 @@ export class PublicWebDiscoveryProvider
       companyName: company.name,
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
       excludeEmails: claimedPersonalEmails,
+      excludePhoneE164s: claimedPersonalPhoneE164s,
+      excludeChannelKeys: claimedPersonalChannelKeys,
+      precomputedPageExtractions,
       verifiedOrigins: verifiedOriginsOpt,
     });
     const firstBatch = allContacts.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
@@ -1478,6 +1601,10 @@ export class PublicWebDiscoveryProvider
         allContacts.slice(offset, offset + MAX_CONTACTS_PER_DISCOVERY_ADAPTER),
       );
     }
+    const mergedDiagnostics: Record<string, number> = {
+      ...(ocrDiagnostics ?? {}),
+      ...modelDiagnostics,
+    };
     domainHealth.addYield(company.domain, { contacts: allContacts.length });
     return {
       directoryEvidence,
@@ -1485,7 +1612,13 @@ export class PublicWebDiscoveryProvider
       ...(additionalContactBatches.length ? { additionalContactBatches } : {}),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
-      ...(ocrDiagnostics ? { diagnostics: ocrDiagnostics } : {}),
+      ...(Object.keys(mergedDiagnostics).length > 0 ? { diagnostics: mergedDiagnostics } : {}),
+      ...(claimedPersonalPhoneE164s.size > 0
+        ? { claimedPersonalPhoneE164s: [...claimedPersonalPhoneE164s] }
+        : {}),
+      ...(claimedPersonalChannelKeys.size > 0
+        ? { claimedPersonalChannelKeys: [...claimedPersonalChannelKeys] }
+        : {}),
     };
     } finally {
       logSourceDomainHealth('public_web', domainHealth.summarize(), 'l2_contacts');
@@ -1639,6 +1772,8 @@ export interface BuildPublicContactsOptions {
   readonly observedAt?: string;
   /** 单公司最多产出的官网个人联系人数；默认 200（超过 25 时由 discoverContacts 按 25/批分批落库，不丢实名员工）。 */
   readonly cap?: number;
+  /** N2M：按页面 URL 预计算的人员与公司渠道结果（来自 extractPageContactsWithModelGate）。 */
+  readonly precomputedPageExtractions?: ReadonlyMap<string, PageContactExtractionOutcome>;
 }
 
 /**
@@ -1726,7 +1861,9 @@ export function buildPublicContacts(
     domain: companyDomain,
     country: options?.country,
   };
-  const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo);
+  const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo, {
+    precomputedPageExtractions: options?.precomputedPageExtractions,
+  });
   const attributionIndex = buildWebsiteAttributionIndex({
     people,
     pages: mergedPages,
@@ -1735,9 +1872,15 @@ export function buildPublicContacts(
 
   const verifiedContacts: ProviderContactRecord[] = [];
   const pendingContacts: ProviderContactRecord[] = [];
-  const claimedPersonNames = new Set<string>();
-  const personNameKey = (name: string) =>
-    name.normalize('NFKD').replace(/[\u0300-\u036f]/gu, '').toLowerCase().replace(/[^a-z0-9]+/gu, ' ').trim();
+  const claimedByName = new Map<string, PersonChannelComparable[]>();
+  const recordClaimedPerson = (nameKey: string, comparable: PersonChannelComparable): void => {
+    let list = claimedByName.get(nameKey);
+    if (!list) {
+      list = [];
+      claimedByName.set(nameKey, list);
+    }
+    list.push(comparable);
+  };
 
   for (const item of validEntries) {
     const matched = matchWebsitePersonalEmailWithIndex({
@@ -1747,7 +1890,20 @@ export function buildPublicContacts(
       pages: mergedPages,
     });
     if (matched) {
-      claimedPersonNames.add(personNameKey(matched.fullName));
+      const mKey = normEvalName(matched.fullName);
+      if (mKey) {
+        recordClaimedPerson(mKey, {
+          email: item.email,
+          phone: matched.phone,
+          phoneType: matched.phoneType,
+          phoneExt: matched.phoneExt,
+          additionalPhones: matched.additionalPhones,
+          whatsapp: matched.whatsapp,
+          linkedin: matched.linkedin,
+          xing: matched.xing,
+          additionalPoints: matched.additionalPoints,
+        });
+      }
       const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
       const personSourcePage = provenanceUrl(matched.sourcePage) ?? item.sourcePage;
       verifiedContacts.push({
@@ -1780,7 +1936,18 @@ export function buildPublicContacts(
         sourcePage: personSourcePage,
         emailSourcePage: item.sourcePage,
         observedAt,
-        acquisitionMethod: item.ocrEvidence ? 'image_ocr_verified' : 'page_deterministic',
+        acquisitionMethod: item.ocrEvidence
+          ? 'image_ocr_verified'
+          : matched.fromModelVerified
+            ? 'page_model_verified'
+            : 'page_deterministic',
+        ...(matched.title
+          ? {
+              titleSourceMethod: matched.fromModelVerified
+                ? 'website_model_verified'
+                : 'website_deterministic',
+            }
+          : {}),
         identityConfidence: item.ocrEvidence ? 85 : 90,
         affiliationStatus: 'CURRENT',
         roleStatus: matched.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
@@ -1831,12 +1998,18 @@ export function buildPublicContacts(
     });
   }
 
-  // PR-2（规格 §4.2.2）：无个人邮箱但来自结构化人员卡片（DOM 卡 / JSON-LD Person）且具备职位或
-  // 至少 1 条个人电话/WhatsApp/领英/XING/商务 IM 的实名员工直接产出，不再因无邮箱被早退丢弃。
+  // PR-2 + N2M：无个人邮箱但来自模型核对或结构化人员卡片且具备职位或
+  // 至少 1 条个人电话/WhatsApp/领英/XING/商务 IM 的实名员工直接产出；支持多语种非拉丁姓名与同名冲突双人并存。
   for (const person of people) {
     if (!person.fromStructuredCard) continue;
-    const key = personNameKey(person.fullName);
-    if (!key || claimedPersonNames.has(key)) continue;
+    const key = normEvalName(person.fullName);
+    if (!key) continue;
+    const existingClaimed = claimedByName.get(key);
+    if (
+      existingClaimed?.some((entry) => !hasInPagePersonChannelConflict(entry, person))
+    ) {
+      continue;
+    }
     const hasPersonalChannel =
       Boolean(person.phone) ||
       Boolean(person.whatsapp) ||
@@ -1846,20 +2019,22 @@ export function buildPublicContacts(
     if (!hasPersonalChannel && !person.title) continue;
     const personSourcePage = provenanceUrl(person.sourcePage);
     if (!personSourcePage) continue;
-    claimedPersonNames.add(key);
+    recordClaimedPerson(key, person);
 
     const roleCls = person.title ? classifyContactBuyingRole(person.title) : undefined;
-    const contactTag =
-      person.phone ??
-      person.whatsapp ??
-      person.linkedin ??
-      person.xing ??
-      person.additionalPoints?.[0]?.value ??
-      person.title ??
-      'card';
+    const channelSeed = [
+      key,
+      person.phone ?? '',
+      person.phoneExt ?? '',
+      person.whatsapp ?? '',
+      person.linkedin ?? '',
+      person.xing ?? '',
+      person.additionalPoints?.[0]?.value ?? '',
+    ].join('|');
+    const channelDigest = createHash('sha256').update(channelSeed, 'utf8').digest('hex').slice(0, 12);
     verifiedContacts.push({
-      observationRef: `${personSourcePage}#card:${key}:${contactTag}`,
-      externalId: `${companyDomain}:card:${key}`,
+      observationRef: `${personSourcePage}#card:${channelDigest}`,
+      externalId: `${companyDomain}:card:${channelDigest}`,
       fullName: person.fullName,
       ...(person.title ? { title: person.title } : {}),
       ...(roleCls?.department ? { department: roleCls.department } : {}),
@@ -1885,7 +2060,14 @@ export function buildPublicContacts(
       personalData: true,
       sourcePage: personSourcePage,
       observedAt,
-      acquisitionMethod: 'page_deterministic',
+      acquisitionMethod: person.fromModelVerified ? 'page_model_verified' : 'page_deterministic',
+      ...(person.title
+        ? {
+            titleSourceMethod: person.fromModelVerified
+              ? 'website_model_verified'
+              : 'website_deterministic',
+          }
+        : {}),
       identityConfidence: hasPersonalChannel ? 88 : 80,
       affiliationStatus: 'CURRENT',
       roleStatus: person.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',

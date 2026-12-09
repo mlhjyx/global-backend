@@ -166,6 +166,10 @@ export const L2_CONTACT_SOURCE_TIMEOUT_MS = 90_000;
 // One Redis admission window for optional rendering, shared across a source’s pages.
 export const L2_CONTACT_RENDER_BUDGET_MS = 30_000;
 export const L2_CONTACT_SOURCE_WALL_MS = 180_000;
+// N2M: 当 PERSON_CONTACT_MODEL_EXTRACT_ENABLED=1 开启时，为 public_web / decision_maker 放宽单源时钟
+// （单公司最多 10 块 / 并发 2 = 最多 5 波次；开关关闭态维持 90_000 / 180_000 不变）。
+export const L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS = 150_000;
+export const L2_CONTACT_SOURCE_MODEL_WALL_MS = 210_000;
 export const L2_CONTACT_MODEL_CONCURRENCY = 4;
 // 5→7（接入 openfda 官方联络人与 ted 采购方联系方式适配器，非对应来源公司零出网短路）。
 export const MAX_CONTACT_DISCOVERY_ADAPTERS = 7 as const;

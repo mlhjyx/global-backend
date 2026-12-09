@@ -24,6 +24,8 @@ import {
   hasPersonRoleTitle,
   hasStrongCorporateSwitchboardLabel,
   looksLikePersonNameText,
+  normalizePhoneBaseForParsing,
+  parseNormalizedPhoneNumber,
   resolveCompanyPhoneCountryHint,
   stripBrazilianPostalCodes,
   type CompanyChannelPhoneSourceContext,
@@ -70,13 +72,33 @@ export type ExtractorSourceOrigin = 'own_website' | 'directory' | 'trade_fair' |
 
 export type CompanyChannelMessagingSourceContext =
   | 'document_footer'
+  | 'impressum'
   | 'json_ld_org'
   | 'corporate_channel_label'
+  | 'floating_widget'
+  | 'shared_across_cards'
   | 'generic_page_text'
   | 'unknown';
 
 const CORPORATE_MESSAGING_CACHE_CONTEXTS: ReadonlySet<CompanyChannelMessagingSourceContext> =
-  new Set(['document_footer', 'json_ld_org', 'corporate_channel_label']);
+  new Set([
+    'document_footer',
+    'impressum',
+    'json_ld_org',
+    'corporate_channel_label',
+    'floating_widget',
+    'shared_across_cards',
+  ]);
+
+const COMPANY_MESSAGING_CHANNEL_KINDS: ReadonlySet<CompanyContactChannelKind> = new Set([
+  'whatsapp',
+  'wechat',
+  'telegram',
+  'line',
+  'zalo',
+  'viber',
+  'kakao',
+]);
 
 export function isVerifiedCorporateMessagingContext(
   ctx: CompanyChannelMessagingSourceContext | undefined,
@@ -92,6 +114,7 @@ export interface ParsedPhoneMetadata {
   readonly country?: CountryCode | null;
   readonly isMobile: boolean;
   readonly isTollFree: boolean;
+  readonly isValid?: boolean;
 }
 
 export interface ExtractedWhatsAppTextHit {
@@ -117,6 +140,8 @@ export interface StructuredPersonPhone {
   readonly phoneType: ContactPhoneType;
   readonly phoneExt?: string;
   readonly isDirectOrMobile: boolean;
+  /** 2026-12-10 负责人决定第 1 条：单人手机同时出现在公司热线位置（页脚/悬浮按钮/JSON-LD 等）。 */
+  readonly alsoCompanyHotline?: boolean;
 }
 
 export type PersonAdditionalPointType = Exclude<
@@ -131,13 +156,18 @@ export interface StructuredPersonCard {
   readonly phone?: string;
   readonly phoneType?: ContactPhoneType;
   readonly phoneExt?: string;
+  /** 主电话同时出现在公司热线位置（2026-12-10 负责人决定第 1 条）。 */
+  readonly phoneAlsoCompanyHotline?: boolean;
   readonly additionalPhones?: readonly StructuredPersonPhone[];
   readonly whatsapp?: string;
+  /** 个人 WhatsApp 同时出现在公司热线位置（2026-12-10 负责人决定第 1 条）。 */
+  readonly whatsappAlsoCompanyHotline?: boolean;
   readonly linkedin?: string;
   readonly xing?: string;
   readonly additionalPoints?: ReadonlyArray<{
     readonly type: PersonAdditionalPointType;
     readonly value: string;
+    readonly alsoCompanyHotline?: boolean;
   }>;
   readonly sourcePage: string;
   readonly sourceKind: 'json_ld' | 'dom_card';
@@ -167,6 +197,14 @@ export interface StructuredHtmlContactExtractionInput {
   readonly maxElapsedMs?: number;
   /** 可选单页抽取工作量预算上限（步数，默认 600_000）；超出即安全中止并返回空结果。 */
   readonly maxWorkUnits?: number;
+  /**
+   * 是否默认收紧公司级 IM（whatsapp/wechat/telegram/line/zalo/viber/kakao）到白名单位置
+   * （document_footer / impressum / json_ld_org / corporate_channel_label / floating_widget / shared_across_cards）。
+   * 默认 `true`（堵死 L1 流式与无模型回退路径正文个人 IM 泄漏）；模型协调层可显式传 `false` 获取完整候选。
+   */
+  readonly enforceMessagingWhitelist?: boolean;
+  /** 可选原始 HTML（供 DOM 解析前提取 Chaty / Joinchat / Click-to-Chat 等悬浮客服插件脚本配置）。 */
+  readonly rawHtmlForPluginConfig?: string;
 }
 
 export interface StructuredHtmlExtractionResult {
@@ -181,6 +219,10 @@ export interface StructuredHtmlExtractionResult {
   readonly personalOrAmbiguousWhatsapps?: readonly string[];
   /** 落在人员上下文或由个人号码派生的社媒/IM 值（供流式抽取等下游排除裸 href 扫回公司渠道）。 */
   readonly personalOrAmbiguousImValues?: readonly string[];
+  /** 仅出现在人员上下文或被人员上下文拦截、且不在公司总机/多人共用集合中的 E.164 号码。 */
+  readonly personalOrDroppedPhoneE164s?: readonly string[];
+  /** 全页公司热线位置（页脚/Impressum/JSON-LD/悬浮拨号按钮/明确公司标签）收集到的全部 E.164 号码（含手机号，供核对器标记 alsoCompanyHotline，但绝不绕过 #1349 写入公司明文渠道）。 */
+  readonly companyHotlinePhoneE164s?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -293,13 +335,62 @@ const FAX_SEGMENT_START_RE =
 
 /** 文本内非电话数字串（税号、工商号、银行号、日期区间、标准号）。 */
 const NON_PHONE_NOISE_RES: readonly RegExp[] = [
-  /(?<![\p{L}\p{N}])(?:ust[\s-]*id(?:nr\.?)?|vat(?:\s*(?:id|no\.?|number|reg\.?))?|p\.?\s*iva|tva|btw|nif|cif|rfc|cnpj|cpf|siret|siren|hrb|hra|reg(?:istration)?\.?\s*(?:no\.?|nr\.?|id)|iban|bic|blz|konto(?:nr\.?)?|steuer[\s-]*nr\.?|uid[\s-]*nr\.?|handelsregister)\s*[:.#\-–—]?\s*[A-Z]{0,4}[\s.-]?[0-9][0-9A-Z\s./-]{4,28}/giu,
+  /(?<![\p{L}\p{N}])(?:ust[\s-]*id(?:nr\.?)?|vat(?:\s*(?:id|no\.?|number|reg\.?))?|p\.?\s*iva|tva|btw|nif|cif|rfc|cnpj|cpf|siret|siren|hrb|hra|reg(?:istration)?\.?\s*(?:no\.?|nr\.?|id)|iban|bic|blz|konto(?:nr\.?)?|steuer[\s-]*nr\.?|uid[\s-]*nr\.?|handelsregister|postfach|p\.?\s*o\.?\s*box)\s*[:.#\-–—]?\s*[A-Z]{0,4}[\s.-]?[0-9][0-9A-Z\s./-]{4,28}/giu,
   /(?<![\p{L}\p{N}])(?:DIN[ /-]EN[ /-]ISO|DIN[ /-]EN|EN[ /-]ISO|ISO|DIN|EN|ASTM|IEC|ANSI|ASME|IEEE|VDI|VDE|SAE|JIS)[ .-]+[A-Z]?[1-9][0-9]{0,5}(?:[.:/-][0-9]{1,4}){0,2}(?![\p{L}\p{N}])/gu,
   /(?<![0-9])(?:0?[1-9]|[12][0-9]|3[01])[./-](?:0?[1-9]|1[0-2])[./-](?:19|20)[0-9]{2}(?:\s*[-–—~]\s*(?:0?[1-9]|[12][0-9]|3[01])[./-](?:0?[1-9]|1[0-2])[./-](?:19|20)[0-9]{2})?(?![0-9])/gu,
   /(?<![0-9])(?:19|20)[0-9]{2}[./-](?:0?[1-9]|1[0-2])[./-](?:0?[1-9]|[12][0-9]|3[01])(?![0-9])/gu,
   /(?<![0-9])(?:19|20)[0-9]{2}\s*[-–—~]\s*(?:19|20)[0-9]{2}(?![0-9])/gu,
   /(?<![0-9])24\s*\/\s*7(?![0-9])/gu,
 ];
+
+const ADDRESS_STREET_SUFFIX_OR_LABEL_BEFORE_RE =
+  /(?:stra[sß]e|strasse|str\.|weg|platz|allee|gasse|ring|damm|ufer|chaussee|stieg|kamp|pfad|postfach|adresse|anschrift|standort|street|st\.|road|rd\.|avenue|ave\.|boulevard|blvd\.|lane|ln\.|drive|dr\.|way|court|ct\.|suite|ste\.|apt\.|floor|p\.?\s*o\.?\s*box|address|rue|chemin|all[ée]e|impasse|cours|quai|route|via|viale|piazza|corso|strada|vicolo|largo|indirizzo|calle|avenida|paseo|carretera|direcci[óo]n|rua|pra[çc]a|estrada|rodovia|endere[çc]o|straat|laan|plein|gracht|kade|ulica|ul\.|aleja|al\.|ulice|caddesi|cad\.|sokak|sok\.|mahallesi|mah\.|bulvar[ıi]|gatan|gade|v[äa]gen|vejen|vej|plads|улица|ул\.|проспект|пр\.|переулок|пер\.|дом|д\.)\s*[,.:;\-–—]?\s*$/iu;
+
+const ADDRESS_STREET_PREFIX_BEFORE_RE =
+  /(?:^|[\s,;|·•])(?:via|viale|piazza|corso|strada|vicolo|largo|rue|avenue|boulevard|place|chemin|all[ée]e|impasse|route|calle|avenida|av\.|paseo|carretera|rua|pra[çc]a|estrada|rodovia|ul\.|ulica|al\.|aleja|ул\.|улица|пр\.|проспект|am|im|an\s+der|bei\s+der|auf\s+dem)\s+(?:[\p{L}.'’-]+\s+){1,4}$/iu;
+
+const PHONE_LABEL_IMMEDIATELY_BEFORE_RE =
+  /(?:tel\.?(?:ephone|efon|efono|efone)?|t[ée]l\.?|phone|fon|telefon|mob(?:il|ile)?|handy|cell(?:ular)?|cel\.?|call|hotline|zentrale|fax|telefax|faks|whats\s*app|wa|direct|durchwahl|dw|связь|тел\.?|телефон|电话|座机|手机|โทร|điện\s*thoại|sđt)\s*[:.#\-–—]?\s*$/iu;
+
+/**
+ * 识别地址中的「门牌号 + 邮编」无标签数字串（如 `Musterstraße 12 10115 Musterstadt`、`Via Esempio 12 20100 Milano`），
+ * 防止把相邻门牌号与邮编误判为本地固定电话（如 `+491210115`）。
+ */
+export function isAddressHouseAndPostalSpan(
+  fullText: string,
+  matchStart: number,
+  matchEnd: number,
+  rawSpan: string,
+): boolean {
+  const trimmed = rawSpan.trim();
+  if (!trimmed) return false;
+  if (/^[+(]|^0/u.test(trimmed)) return false;
+
+  const housePostalMatch =
+    /^([1-9]\d{0,3})[\s,]+(?:[A-Z]{1,2}\s*-\s*)?(\d{4,5})$/u.exec(trimmed);
+  if (!housePostalMatch) return false;
+
+  const before = fullText.slice(Math.max(0, matchStart - 48), matchStart);
+  if (PHONE_LABEL_IMMEDIATELY_BEFORE_RE.test(before)) return false;
+
+  if (
+    ADDRESS_STREET_SUFFIX_OR_LABEL_BEFORE_RE.test(before) ||
+    ADDRESS_STREET_PREFIX_BEFORE_RE.test(before)
+  ) {
+    return true;
+  }
+
+  const after = fullText.slice(matchEnd, Math.min(fullText.length, matchEnd + 40));
+  if (
+    /^\s+\p{Lu}[\p{L}-]{2,}/u.test(after) &&
+    /\p{L}{2,}\.?\s*$/u.test(before) &&
+    !/^\s+(?:Tel|Phone|Telefon|Fax|Mobil|Mobile|Email|Mail|Web|Uhr|Hrs|Ext)\b/iu.test(after)
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * 文本中显式 WhatsApp 标签（M1 严守边界，零州名/地名误判）：
@@ -328,9 +419,23 @@ const COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE =
 const WHATSAPP_TRAILING_PAREN_RE =
   /(\+?[0-9][0-9()\s.\-–—/]{5,28}[0-9])\s*\(\s*([^()]{0,32}whats\s*app[^()]{0,20})\s*\)/giu;
 
-/** 明确标示公司级 WhatsApp / 官方即时通讯渠道的标签词（B3 / B5 跨空间缓存判定）。 */
+/**
+ * 明确标示公司级 WhatsApp / 官方即时通讯渠道的标签词（B3 / B5 + M4 按类别补全）：
+ * 1) 明确官方账号/OA/频道写法（WhatsApp Business/Oficial、LINE Official/OA/公式LINE、Zalo OA、Kakao 채널、企业微信等）；
+ * 2) 明确公司/部门/职能标签（Ventas/Vendas/Exportação/Cobranza/SAC/Support/Müşteri Hizmetleri/Teklif/Tư vấn/Kinh doanh/Chi nhánh/ฝ่ายขาย/고객센터/客服等）。
+ * 不含泛化裸 `WhatsApp:` / `Zalo:` / `LINE:` / `Tel:`。
+ */
 const COMPANY_WHATSAPP_LABEL_RE =
-  /(?<![\p{L}\p{N}_])(?:ventas|sales|atenci[óo]n(?:\s+al\s+cliente)?|soporte|support|service|servicio(?:\s+al\s+cliente)?|oficina|office|empresa|company|corporate|comercial|commercial|general|pedidos|orders?|cotizaciones|quotes?|clientes|customer(?:\s+(?:service|support|care))?|atendimento|vendas|suporte|zentrale|vertrieb|kundenservice|hotline|accueil|service\s+client|assistenza|vendite|official|business|whatsapp\s+business|客服|官方|公司|总机|企业)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:ventas|sales|atenci[óo]n(?:\s+al\s+cliente)?|soporte|support|service|servicio(?:\s+al\s+cliente)?|servi[çc]o\s+de\s+atendimento(?:\s+ao\s+consumidor)?|\bsac\b|oficina|office|empresa|empresas|company|corporate|comercial|commercial|general|pedidos|orders?|cotizaciones|quotes?|clientes|customer(?:\s+(?:service|support|care))?|atendimento|vendas|suporte|exporta[çc][ãa]o|exportaci[óo]n|export|importa[çc][ãa]o|importaci[óo]n|import|cobranza|faturamento|facturaci[óo]n|zentrale|vertrieb|kundenservice|hotline|accueil|service\s+client|assistenza|vendite|official|oficial|business|whatsapp\s+(?:business|official|oficial|alterno)|line\s+(?:official|oa)|zalo\s+(?:official|oa)|kakao(?:talk)?\s+channel|telegram\s+(?:official|channel)|wechat\s+official|teklif|sipari[şs]|destek|sat[ıi][şs]|ileti[şs]im|m[üu][şs]teri\s+hizmetleri|t[ưu]\s*v[ấa]n|kinh\s*doanh|h[ỗo]\s*tr[ợo]|cskh|chi\s*nh[áa]nh|loja|sucursal|matriz|sede|branch(?:es)?|reception|reservations?|bookings?|chatta\s+con\s+noi|whatsapp[’']?tan\s+yaz[ıi]n|saniyeler\s+i[çc]inde|официальн\p{L}*|отдел\s*(?:продаж|закупок)|поддержк\p{L}*|консультац\p{L}*|офис|филиал)(?![\p{L}\p{N}_])|(?:line\s*@|公式\s*line|line\s*公式|ライン公式|ไลน์ทางการ|ไลน์ออฟฟิเชียล|ติดต่อทางไลน์|ฝ่ายขาย|ติดต่อสอบถาม|สอบถาม|บริษัท|ศูนย์บริการ|카카오(?:톡)?\s*채널|kakao\s*채널|고객센터|상담실|영업부|企业微信|官方微信|微信客服|官方频道|客服|官方|公司|总机|企业|お問い合わせ|お客様相談室|営業部)/iu;
+
+/** 判断文本是否携带明确的公司/部门/官方 IM 标签（供 L1、回退态、核对器共用）。 */
+export function hasExplicitCorporateMessagingLabel(text: string): boolean {
+  if (!text) return false;
+  return (
+    COMPANY_WHATSAPP_LABEL_RE.test(text) ||
+    hasExplicitCorporateOrDepartmentPhoneLabel(text)
+  );
+}
 
 /** 美国华盛顿州邮编地址形态：`Seattle, WA 98101` / `, WA 98101-1234`（绝不误判为 WhatsApp）。 */
 const US_WA_STATE_ZIP_RE = /,\s*WA\s+\d{5}(?:-\d{4})?\b/u;
@@ -345,12 +450,12 @@ const STRICT_EMAIL_RE =
 const BAD_EMAIL_RE = /\.(?:png|jpe?g|gif|svg|webp|css|js|pdf|eps|ico|woff2?)$|^[0-9.]+@|%[0-9a-f]{2}|^\./iu;
 
 /** 社媒与区域 IM 路径校验表（与 PR-1 `company_contact_channel_value_check` 逐字对齐）。 */
-const LINKEDIN_COMPANY_PATH_RE = /^\/(company|showcase|school)\/([^/?#]+)/iu;
+const LINKEDIN_COMPANY_PATH_RE = /^\/(?:mwlite\/)?(company|showcase|school)\/([^/?#]+)/iu;
 const LINKEDIN_PERSONAL_PATH_RE = /^\/(in|pub)\/([^/?#]+)/iu;
 const XING_COMPANY_PATH_RE = /^\/(pages|companies)\/([^/?#]+)/iu;
 const XING_PERSONAL_PATH_RE = /^\/profile\/([^/?#]+)/iu;
 const FACEBOOK_DISALLOWED_COMPANY_RE =
-  /^\/(?:profile\.php|people|sharer(?:\.php)?|share(?:\.php)?|dialog|login(?:\.php)?|home(?:\.php)?|search|hashtag|groups|events|watch|reel|plugins|tr|policies|privacy|help|legal)(?:\/|$)/iu;
+  /^\/(?:sharer(?:\.php)?|share(?:\.php)?|dialog|login(?:\.php)?|home(?:\.php)?|search|hashtag|groups|events|watch|reel|plugins|tr|policies|privacy|help|legal)(?:\/|$)/iu;
 const FACEBOOK_DISALLOWED_PERSONAL_RE =
   /^\/(?:sharer(?:\.php)?|share(?:\.php)?|dialog|login(?:\.php)?|home(?:\.php)?|search|hashtag|groups|events|watch|reel|plugins|tr|policies|privacy|help|legal)(?:\/|$)/iu;
 const X_DISALLOWED_RE =
@@ -373,19 +478,22 @@ const KAKAO_DISALLOWED_RE =
   /^\/(?:share|login)(?:\/|$)/iu;
 
 const SUPPLIER_PORTAL_URL_RE =
-  /(?:^|\/)(?:suppliers?|vendors?|partners?|procurement|purchasing|becom(?:e|ing)[-_]?(?:a[-_]?)?(?:supplier|vendor)|supplier[-_]?(?:portal|registration|onboarding|register|signup)|vendor[-_]?(?:portal|registration|onboarding)|lieferant(?:en)?(?:[-_]?(?:werden|portal|registrierung))?|fournisseurs?|proveedores?|fornecedores?)(?:\/|$|\.)/iu;
+  /(?:^|\/)(?:suppliers?|vendors?|partners?|procurement|purchasing|b2b[-_]?portal|vendor[-_]?tender[-_]?documents?|registro[-_]?contacto[-_]?proveedor(?:[-_a-z0-9]*)|becom(?:e|ing)[-_]?(?:a[-_]?)?(?:supplier|vendor)|supplier[-_]?(?:portal|registration|onboarding|register|signup)|vendor[-_]?(?:portal|registration|onboarding)|lieferant(?:en)?(?:[-_]?(?:werden|portal|registrierung))?|fournisseurs?|proveedores?|fornecedores?)(?:\/|$|\.)/iu;
 
 const EXTERNAL_SUPPLIER_PORTAL_ANCHOR_RE =
-  /^(?:vendors?|suppliers?|e-?tendering|e-?procurement|bids?\s*portal|vergabeportal|lieferantenportal|proveedores|fornecedores)$|(?<![\p{L}\p{N}_])(?:vendor\s+portal|supplier\s+portal|procurement\s+portal|e-?tendering(?:\s+portal)?|e-?procurement(?:\s+portal)?|bids?\s+portal|tenders?\s+portal|become\s+a\s+(?:supplier|vendor)|register\s+(?:as\s+a\s+|your\s+(?:company|business)\s+as\s+a\s+)?(?:supplier|vendor|bidder)|(?:supplier|vendor|bidder)\s+(?:registration|onboarding|sign[\s-]?up|enrollment|portal|application)|bidders?\s+list|(?:all\s+)?(?:current|open|active)\s+(?:tender|bid|procurement)\s+opportunities|submit\s+a\s+(?:bid|tender|proposal)|lieferant(?:en)?(?:\s*werden|\s*portal|\s*registrierung)|vergabeportal|bieterportal|e-?vergabe|espace\s+fournisseurs?|portail\s+(?:des\s+)?(?:fournisseurs?|march[ée]s\s+publics)|devenir\s+fournisseur|portal\s+de\s+(?:proveedores?|licitaciones?|compras)|registro\s+de\s+proveedores?|portal\s+(?:de|do)\s+(?:fornecedores?|compras)|cadastro\s+de\s+fornecedores?|portale\s+(?:fornitori|gare|acquisti)|albo\s+fornitori|platforma\s+zakupowa|portal\s+przetargowy|tedarik[çc]i\s+portal[ıi]|ihale\s+portal[ıi])(?![\p{L}\p{N}_])|(?:調達ポータル|入札参加資格|取引先登録|供应商(?:注册|门户|平台)|招投标平台|采购门户)/iu;
+  /^(?:vendors?|suppliers?|e-?tendering|e-?procurement|bids?\s*portal|vergabeportal|lieferantenportal|proveedores|fornecedores|tender\s+documents?)$|(?<![\p{L}\p{N}_])(?:vendor\s+portal|supplier\s+portal|procurement\s+portal|e-?tendering(?:\s+portal)?|e-?procurement(?:\s+portal)?|bids?\s+portal|tenders?\s+portal|b2b\s+(?:connect|portal)|become\s+a\s+(?:supplier|vendor)|new\s+supplier\s+registration(?:\s+form)?|register\s+(?:as\s+a\s+|your\s+(?:company|business)\s+as\s+a\s+)?(?:supplier|vendor|bidder)|(?:supplier|vendor|bidder)\s+(?:registration|onboarding|sign[\s-]?up|enrollment|portal|application)|bidders?\s+list|(?:all\s+)?(?:current|open|active)\s+(?:tender|bid|procurement)\s+opportunities|submit\s+a\s+(?:bid|tender|proposal)|(?:als\s+|neu\s+registrieren\s+als\s+)?lieferant(?:en)?(?:\s*werden|\s*portal|\s*registrier(?:ung|en))|vergabeportal|bieterportal|e-?vergabe|espace\s+fournisseurs?|portail\s+(?:des\s+)?(?:fournisseurs?|march[ée]s\s+publics)|devenir\s+fournisseur|portal\s+de\s+(?:proveedores?|licitaciones?|compras)|registro\s+de\s+proveedores?|(?:iniciar\s+sesi[óo]n\s+en|ingresar\s+a|plataforma)\s+b2m|obt[ée]n\s+tus\s+credenciales|plataforma\s+de\s+mesa\s+de\s+servicios|portal\s+(?:de|do)\s+(?:fornecedores?|compras)|cadastro\s+de\s+fornecedores?|portale\s+(?:fornitori|gare|acquisti)|albo\s+fornitori|platforma\s+zakupowa|portal\s+przetargowy|tedarik[çc]i\s+portal[ıi]|ihale\s+portal[ıi])(?![\p{L}\p{N}_])|(?:調達ポータル|入札参加資格|取引先登録|供应商(?:注册|门户|平台)|招投标平台|采购门户)/iu;
 
 const PROCUREMENT_OR_TENDER_PAGE_HINT_RE =
-  /(?:procurement|purchasing|tender(?:ing|s)?|bids?|bidding|vendors?|suppliers?|vergabe|licitaci[óo]n|proveedores|fornecedores|march[ée]s[-_\s]?publics|przetarg|ihale|調達|采购|招标)/iu;
+  /(?:procurement|purchasing|tender(?:ing|s)?|bids?|bidding|vendors?|suppliers?|vergabe|lieferant|licitaci[óo]n|proveedores|fornecedores|march[ée]s[-_\s]?publics|przetarg|ihale|調達|采购|招标)/iu;
 
 const EXTERNAL_SUPPLIER_GENERIC_CTA_RE =
-  /^(?:register(?:\s+here|\s+now)?|sign\s*up(?:\s+here|\s+now)?|apply(?:\s+here|\s+now)?|portal|login|log\s+in|access\s+(?:the\s+)?portal|view\s+(?:all\s+)?opportunities|current\s+opportunities|registrieren|s['’]inscrire|registrarse|cadastrar-?se)$/iu;
+  /^(?:register(?:\s+here|\s+now)?|registration\s+link|sign\s*up(?:\s+here|\s+now)?|apply(?:\s+here|\s+now)?|portal|login|log\s+in|portal\s+log\s*in|access\s+(?:the\s+)?portal|view\s+(?:all\s+)?opportunities|current\s+opportunities|registrieren|zur\s+registrierung|s['’]inscrire|registrarse|cadastrar-?se)$/iu;
 
 const EXTERNAL_SUPPLIER_CONTEXT_HINT_RE =
-  /(?<![\p{L}\p{N}_])(?:e-?tendering|e-?procurement|supplier\s+portal|vendor\s+portal|procurement\s+portal|bidders?\s+list|buyer\s+profile|bid(?:ding)?\s+(?:opportunities|portal)|tender\s+(?:opportunities|portal|documentation)|register\s+(?:as\s+a\s+)?(?:vendor|supplier|bidder)|become\s+a\s+(?:vendor|supplier)|vergabeportal|lieferantenportal|portal\s+de\s+(?:proveedores|licitaciones)|portail\s+(?:des\s+)?(?:fournisseurs|march[ée]s))(?![\p{L}\p{N}_])|(?:供应商注册|招投标平台|調達ポータル)/iu;
+  /(?<![\p{L}\p{N}_])(?:e-?tendering|e-?procurement|supplier\s+(?:portal|network)|vendor\s+(?:portal|registration)|procurement\s+portal|bidders?\s+list|buyer\s+profile|bid(?:ding)?\s+(?:opportunities|portal)|tender\s+(?:opportunities|portal|documentation)|register\s+(?:as\s+a\s+)?(?:vendor|supplier|bidder)|become\s+a\s+(?:vendor|supplier)|vergabeportal|lieferantenportal|auf\s+unserem\s+portal\s+einzuloggen|portal\s+de\s+(?:proveedores|licitaciones)|portail\s+(?:des\s+)?(?:fournisseurs|march[ée]s))(?![\p{L}\p{N}_])|(?:供应商注册|招投标平台|調達ポータル)/iu;
+
+const EXTERNAL_SUPPLIER_PORTAL_HOST_OR_PATH_RE =
+  /^https?:\/\/(?:(?:isupplier|supplier)\.|[^/]*\.sourcing\.ariba\.com\/|[^/]*\.onventis\.com\/)|\/(?:b2b-portal|suppliers\/register|registro-contacto-proveedor[^/?#]*)(?:\/|$)/iu;
 
 const SUPPLIER_PORTAL_EXCLUDED_URL_RE =
   /\.(?:pdf|docx?|xlsx?|pptx?|csv|zip|rar|png|jpe?g|gif|svg|webp|mp4)$|(?:^|\/)(?:user[-_]?guide|how[-_]?guides?|guidance|faq|privacy|cookie|terms|policy|help|accessibility)(?:\/|$|\.)/iu;
@@ -581,6 +689,7 @@ export function isFaxLabeledContext(prefix: string): boolean {
 export function splitPhoneAndExtension(raw: string): {
   base: string;
   phoneExt?: string;
+  isDurchwahlExt?: boolean;
 } {
   let working = raw.normalize('NFKC').trim();
   if (!working) return { base: '' };
@@ -592,6 +701,7 @@ export function splitPhoneAndExtension(raw: string): {
   }
 
   let phoneExt: string | undefined;
+  let isDurchwahlExt = false;
   const rfcMatch = RFC3966_EXT_RE.exec(working);
   if (rfcMatch) {
     const ext = normalizeContactPhoneExt(rfcMatch[1]);
@@ -614,13 +724,18 @@ export function splitPhoneAndExtension(raw: string): {
         const ext = normalizeContactPhoneExt(extMatch[1]);
         if (ext && !/^0+$/u.test(ext)) {
           phoneExt = ext;
+          isDurchwahlExt = /(?:durchwahl|dw\.?)/iu.test(extMatch[0]);
         }
         working = candidateBase;
       }
     }
   }
 
-  return { base: working, ...(phoneExt ? { phoneExt } : {}) };
+  return {
+    base: working,
+    ...(phoneExt ? { phoneExt } : {}),
+    ...(isDurchwahlExt ? { isDurchwahlExt: true } : {}),
+  };
 }
 
 function mapLibPhoneTypeWithLabel(
@@ -645,19 +760,15 @@ function mapLibPhoneTypeWithLabel(
 }
 
 function normalizePhoneBaseForLib(base: string): string {
-  return base
-    .replace(/^\(\s*\+(\d{1,3})\s*\)/u, '+$1')
-    .replace(/^\(\s*00(\d{1,3})\s*\)/u, '+$1')
-    .replace(/^00(?=[1-9])/u, '+')
-    .replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1 ')
-    .replace(/[–—]/gu, '-')
-    .replace(/\s+/gu, ' ')
-    .trim();
+  return normalizePhoneBaseForParsing(base);
 }
 
 /**
  * 统一解析常规电话，输出规范 E.164、`phoneType` 与可选 `phoneExt`。
- * 兼容墨西哥历史 `+52 1 <10位>`、国际 `00` 前缀、`(+CC)` 与 `+CC (0)` 写法。
+ * 与公司电话守卫、模型核对器共用 `normalizePhoneBaseForParsing` + `parseNormalizedPhoneNumber`：
+ * - 去掉国际写法里的国内长途前缀 `(0)`（含 `+49 (0) 821 …` 与缺 `+` 的 `49 (0) 821 …`）；
+ * - 号码自带 `+` 国家码严格照用，不参考页面 `countryHint`；
+ * - 兼容 `++`、US/CA 页面上的 2 位括号国际码（如 `(65) 6844 2504`）与墨西哥历史 `+52 1 <10位>`。
  */
 export function parsePhoneWithMetadata(
   raw: string,
@@ -668,7 +779,7 @@ export function parsePhoneWithMetadata(
   },
 ): ParsedPhoneMetadata | null {
   if (!raw || raw.length > 160) return null;
-  const { base, phoneExt: rawExt } = splitPhoneAndExtension(raw);
+  const { base, phoneExt: rawExt, isDurchwahlExt } = splitPhoneAndExtension(raw);
   const cleaned = normalizePhoneBaseForLib(base);
   if (!cleaned || !CLEAN_PHONE_BASE_RE.test(cleaned)) return null;
 
@@ -676,30 +787,28 @@ export function parsePhoneWithMetadata(
   if (digitsOnly.length < 7 || digitsOnly.length > 15) return null;
 
   const countryHint = resolveCompanyPhoneCountryHint({ country: opts?.countryHint });
-  const hasPlus = cleaned.startsWith('+');
-  if (!hasPlus && !countryHint) return null;
+  let parsed = parseNormalizedPhoneNumber(cleaned, countryHint);
 
-  let parsed = (() => {
-    try {
-      return hasPlus
-        ? parsePhoneNumberFromString(cleaned)
-        : parsePhoneNumberFromString(cleaned, countryHint);
-    } catch {
-      return undefined;
-    }
-  })();
+  if (!parsed || !parsed.isPossible() || !parsed.number) return null;
+  let effectiveExt = rawExt;
 
-  // 墨西哥 2019 改制前移动号码常见 +52 1 <10位>
-  if ((!parsed || !parsed.isPossible()) && /^\+?521[1-9][0-9]{9}$/u.test(cleaned.replace(/[\s()-]+/gu, ''))) {
-    const mxNormalized = `+52${digitsOnly.slice(3)}`;
-    try {
-      parsed = parsePhoneNumberFromString(mxNormalized);
-    } catch {
-      parsed = undefined;
+  // 德奥瑞 Durchwahl/DW 是直拨座机（DID），应拼成完整可直拨 E.164 而非拆成主号+分机
+  const parsedCountry = parsed.country ?? countryHint;
+  if (
+    effectiveExt &&
+    isDurchwahlExt &&
+    (parsedCountry === 'DE' || parsedCountry === 'AT' || parsedCountry === 'CH')
+  ) {
+    const stemBase = /[-–—/]\s*0\s*$/u.test(cleaned)
+      ? cleaned.replace(/[-–—/]\s*0\s*$/u, '')
+      : cleaned;
+    const recombined = parseNormalizedPhoneNumber(`${stemBase}-${effectiveExt}`, countryHint);
+    if (recombined && recombined.isPossible() && recombined.number) {
+      parsed = recombined;
+      effectiveExt = undefined;
     }
   }
 
-  if (!parsed || !parsed.isPossible() || !parsed.number) return null;
   const e164 = parsed.number;
   if (!/^\+[1-9][0-9]{6,14}$/u.test(e164)) return null;
 
@@ -709,7 +818,7 @@ export function parsePhoneWithMetadata(
       opts?.labelContext &&
       (CARD_SWITCHBOARD_LABEL_RE.test(opts.labelContext) || hasFaxPhoneLabel(opts.labelContext)),
   );
-  const phoneExt = isSwitchboardCtx ? undefined : rawExt;
+  const phoneExt = isSwitchboardCtx ? undefined : effectiveExt;
   const detected = parsed.getType();
   const phoneType = mapLibPhoneTypeWithLabel(detected, {
     labelContext: opts?.labelContext,
@@ -724,6 +833,7 @@ export function parsePhoneWithMetadata(
     country: parsed.country ?? countryHint ?? null,
     isMobile: phoneType === 'mobile',
     isTollFree: phoneType === 'toll_free',
+    isValid: parsed.isValid(),
   };
 }
 
@@ -817,12 +927,16 @@ export function normalizeWhatsappDigits(
   raw: string,
   countryHint?: string | null,
 ): string | null {
-  const trimmed = raw
-    .trim()
-    .replace(/^\(\s*\+/u, '+')
-    .replace(/^(\+\d{1,3})\s*\)\s*/u, '$1 ')
-    .replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1 ');
+  const trimmed = normalizePhoneBaseForParsing(raw);
   if (!trimmed) return null;
+  const resolvedCountry = resolveCompanyPhoneCountryHint({ country: countryHint });
+  // 缺 `+` 但写作 `<CC> (0) <rest>` 或带 `+` / NANP 2位括号国际码时优先走统一规范化
+  if (trimmed.startsWith('+') || /^[1-9]\d{0,2}[\s.\-–—/]*\(\s*0\s*\)/u.test(trimmed)) {
+    const unified = parseNormalizedPhoneNumber(trimmed, resolvedCountry);
+    if (unified && unified.isPossible() && unified.number && /^\+[1-9][0-9]{6,14}$/u.test(unified.number)) {
+      return unified.number;
+    }
+  }
   let digits = trimmed.replace(/\D/gu, '');
   if (trimmed.startsWith('00') && digits.startsWith('00')) {
     digits = digits.slice(2);
@@ -897,7 +1011,7 @@ export function extractWhatsappFromUrl(
 
   // whatsapp://send?phone=...
   if (/^whatsapp:\/\//iu.test(trimmed)) {
-    const phoneMatch = /[?&]phone=([^&#\s]+)/iu.exec(trimmed);
+    const phoneMatch = /[?&]phone=([^&#]+)/iu.exec(trimmed);
     if (!phoneMatch) return null;
     let decoded = phoneMatch[1]!;
     try {
@@ -919,17 +1033,23 @@ export function extractWhatsappFromUrl(
 
   const host = parsed.hostname.toLowerCase().replace(/^(?:www|m)\./u, '').replace(/\.$/u, '');
   const path = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '');
+  let decodedPath = path;
+  try {
+    if (/%[0-9a-f]{2}/iu.test(decodedPath)) decodedPath = decodeURIComponent(decodedPath);
+  } catch {
+    // keep raw
+  }
 
   if (host === 'wa.me') {
     const messageMatch = /^\/message\/([A-Za-z0-9_-]{4,128})$/u.exec(path);
     if (messageMatch) {
       return `https://wa.me/message/${messageMatch[1]}`;
     }
-    const catalogMatch = /^\/c\/(\+?[0-9][0-9\s\-().]{5,24})$/u.exec(path);
+    const catalogMatch = /^\/c\/(\+?[0-9][0-9\s\-().]{5,28})$/u.exec(decodedPath);
     if (catalogMatch) {
       return normalizeWhatsappDigits(catalogMatch[1]!, countryHint);
     }
-    const digitsMatch = /^\/(\+?[0-9][0-9\s\-().]{5,24})$/u.exec(path);
+    const digitsMatch = /^\/(\+?[0-9][0-9\s\-().]{5,28})$/u.exec(decodedPath);
     if (digitsMatch) {
       return normalizeWhatsappDigits(digitsMatch[1]!, countryHint);
     }
@@ -1071,6 +1191,35 @@ export function isShareOrActionSocialUrl(rawUrl: string): boolean {
   return false;
 }
 
+/**
+ * 将 Zalo 纯数字/带分隔符号码段规范化为一致形式：
+ * - 先安全 `decodeURIComponent`（兼容 `%20`/`%2B`/`%28`/`%29` 与不换行空格），去掉点/横杠/括号/空格；
+ * - 兼容 `+84 (0) 900 111 222` 与 11 位 `84` 开头号码，规整为国内 `0` 开头写法（`0900111222`）。
+ */
+export function canonicalizeZaloNumericSegment(raw: string): string | null {
+  let decoded = raw;
+  try {
+    if (/%[0-9a-f]{2}/iu.test(decoded)) decoded = decodeURIComponent(decoded);
+  } catch {
+    // keep raw
+  }
+  const trimmed = decoded
+    .normalize('NFKC')
+    .replace(/[\u00A0\u200B-\u200D\u2060\uFEFF]/gu, ' ')
+    .trim();
+  if (!/^\+?[0-9][0-9.\-\s()]{6,26}[0-9]$/u.test(trimmed)) return null;
+  const noTrunkZero = trimmed.replace(/^(\+?84)[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*/u, '$1');
+  const digits = noTrunkZero.replace(/\D/gu, '');
+  if (digits.length < 8 || digits.length > 24) return null;
+  if (digits.length === 11 && /^84[1-9][0-9]{8}$/u.test(digits)) {
+    return `0${digits.slice(2)}`;
+  }
+  return digits;
+}
+
+const PHONE_BASED_IM_URL_SPACE_TOLERANT_RE =
+  /^https?:\/\/(?:(?:www|m|mobile|oa|chat)\.)?(?:zalo\.me|wa\.me|t\.me|telegram\.me)\//iu;
+
 /** 剥离句柄前导的所有 `@` 或 URL 编码 `%40` 前缀（仅锚定头部，不误删中间字符）。 */
 function stripLeadingAtPrefix(raw: string): string {
   let out = raw;
@@ -1144,14 +1293,16 @@ export function classifyCompanyChannelUrl(
     return null;
   }
 
-  // 允许查询串中存在未转义空格（如 `?text=Hello world`），规范化输出值时再严守无空白校验
-  const queryIdx = trimmed.indexOf('?');
-  const pathPart = queryIdx >= 0 ? trimmed.slice(0, queryIdx) : trimmed;
-  if (/\s/u.test(pathPart)) return null;
+  // 允许查询串中存在未转义空格（如 `?text=Hello world`），并容忍路径段前导多余空格（如 `facebook.com/ slug`）
+  // 以及基于电话号码的 IM 链接路径空格（如 `zalo.me/0900 111 222`、`wa.me/49 170 0000001`、`t.me/+49 170 0000001`），规范化输出值时严守无空白与无残余 `%20` 校验
+  const sanitizedUrl = trimmed.replace(/(\/)\s+(?=[^\s?#])/gu, '$1');
+  const queryIdx = sanitizedUrl.indexOf('?');
+  const pathPart = queryIdx >= 0 ? sanitizedUrl.slice(0, queryIdx) : sanitizedUrl;
+  if (/\s/u.test(pathPart) && !PHONE_BASED_IM_URL_SPACE_TOLERANT_RE.test(pathPart)) return null;
 
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(sanitizedUrl);
   } catch {
     return null;
   }
@@ -1205,7 +1356,10 @@ export function classifyCompanyChannelUrl(
 
   // 仅当剥离后仍含至少一个子域点号时才剥离 www./m./mobile.，避免把 m.me 误剥成 me
   const host = rawHostLower.replace(/^(?:www|m|mobile)\.(?=[^.]+\.)/u, '');
-  const cleanPath = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '');
+  const cleanPath = parsed.pathname
+    .replace(/\/(?:%20)+/giu, '/')
+    .replace(/\/+/gu, '/')
+    .replace(/\/$/u, '');
 
   // 1) WhatsApp
   if (host === 'wa.me' || host === 'whatsapp.com' || host.endsWith('.whatsapp.com')) {
@@ -1245,7 +1399,7 @@ export function classifyCompanyChannelUrl(
     return { channel: 'x', value: `https://x.com/${handle}`, ambiguousSubject: true };
   }
 
-  // 5) Facebook（主页路径小写归一；支持语言子域如 it-it.facebook.com / de-de.facebook.com / web.facebook.com 与 m.me）
+  // 5) Facebook（主页路径小写归一；按澄清（二）第 2 条允许数字 ID 型 profile.php?id= 与新版企业主页 /people/<slug>）
   if (
     host === 'facebook.com' ||
     (host.endsWith('.facebook.com') &&
@@ -1256,6 +1410,23 @@ export function classifyCompanyChannelUrl(
   ) {
     if (!cleanPath || cleanPath === '/' || FACEBOOK_DISALLOWED_COMPANY_RE.test(cleanPath)) {
       return null;
+    }
+    if (/^\/profile\.php$/iu.test(cleanPath)) {
+      const fbId = parsed.searchParams.get('id')?.trim();
+      if (!fbId || !/^[0-9]{5,24}$/u.test(fbId)) return null;
+      return {
+        channel: 'facebook',
+        value: `https://www.facebook.com/profile.php?id=${fbId}`,
+        ambiguousSubject: true,
+      };
+    }
+    if (/^\/people(?:\/|$)/iu.test(cleanPath)) {
+      const segs = cleanPath.slice(1).split('/').filter(Boolean);
+      if (segs.length < 2) return null;
+      const value = `https://www.facebook.com${cleanPath.toLowerCase()}`;
+      return value.length <= 512 && !/[\s#]/u.test(value)
+        ? { channel: 'facebook', value, ambiguousSubject: true }
+        : null;
     }
     const value = `https://www.facebook.com${cleanPath.toLowerCase()}`;
     return value.length <= 512 && !/[\s#]/u.test(value)
@@ -1365,13 +1536,13 @@ export function classifyCompanyChannelUrl(
       : null;
   }
 
-  // 12) Zalo（DB CHECK 要求 https://zalo.me/%；保留 /g/<群ID> 与 /s/<slug> 路径，兼容 chat.zalo.me/?phone=...）
+  // 12) Zalo（DB CHECK 要求 https://zalo.me/%；保留 /g/<群ID> 与 /s/<slug> 路径，兼容 chat.zalo.me/?phone=... 并规整点号分隔号码与越南 84->0）
   if (host === 'chat.zalo.me') {
     const phoneParam = parsed.searchParams.get('phone')?.trim();
     if (!phoneParam) return null;
-    const digits = phoneParam.replace(/\D/gu, '');
-    if (digits.length < 8 || digits.length > 15) return null;
-    return { channel: 'zalo', value: `https://zalo.me/${digits}`, ambiguousSubject: false };
+    const canonDigits = canonicalizeZaloNumericSegment(phoneParam);
+    if (!canonDigits || canonDigits.length > 15) return null;
+    return { channel: 'zalo', value: `https://zalo.me/${canonDigits}`, ambiguousSubject: false };
   }
   if (host === 'zalo.me' || host === 'oa.zalo.me') {
     if (!cleanPath || cleanPath === '/' || ZALO_DISALLOWED_RE.test(cleanPath)) return null;
@@ -1384,7 +1555,19 @@ export function classifyCompanyChannelUrl(
     } else if (firstSeg === 'g' || firstSeg === 's') {
       return null;
     } else {
-      canonicalTail = firstSeg;
+      const numericCanon = canonicalizeZaloNumericSegment(segs[0]!);
+      if (numericCanon) {
+        canonicalTail = numericCanon;
+      } else {
+        let decSeg = firstSeg;
+        try {
+          if (/%[0-9a-f]{2}/iu.test(decSeg)) decSeg = decodeURIComponent(decSeg);
+        } catch {
+          // keep raw
+        }
+        if (/\s|%20/iu.test(decSeg) || /%20/iu.test(firstSeg)) return null;
+        canonicalTail = firstSeg;
+      }
     }
     const value = `https://zalo.me/${canonicalTail}`;
     return value.length <= 512 && !/[\s#]/u.test(value)
@@ -1437,7 +1620,7 @@ export function classifyPersonalSocialOrImUrl(
 ): ClassifiedPersonalSocialOrIm | null {
   if (typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > 2048 || /\s/u.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 2048) return null;
 
   if (/^whatsapp:\/\//iu.test(trimmed)) {
     const wa = extractWhatsappFromUrl(trimmed, opts?.countryHint);
@@ -1455,7 +1638,7 @@ export function classifyPersonalSocialOrImUrl(
     return null;
   }
   if (/^viber:\/\/(?:chat|add)\?/iu.test(trimmed)) {
-    const numMatch = /[?&]number=([^&#\s]+)/iu.exec(trimmed);
+    const numMatch = /[?&]number=([^&#]+)/iu.exec(trimmed);
     if (numMatch) {
       let decoded = numMatch[1]!;
       try {
@@ -1469,9 +1652,14 @@ export function classifyPersonalSocialOrImUrl(
     return null;
   }
 
+  const sanitizedUrl = trimmed.replace(/(\/)\s+(?=[^\s?#])/gu, '$1');
+  const queryIdx = sanitizedUrl.indexOf('?');
+  const pathPart = queryIdx >= 0 ? sanitizedUrl.slice(0, queryIdx) : sanitizedUrl;
+  if (/\s/u.test(pathPart) && !PHONE_BASED_IM_URL_SPACE_TOLERANT_RE.test(pathPart)) return null;
+
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(sanitizedUrl);
   } catch {
     return null;
   }
@@ -1513,11 +1701,27 @@ export function classifyPersonalSocialOrImUrl(
     return wa ? { type: 'whatsapp', value: wa, isEntertainmentSocial: false } : null;
   }
 
-  // Telegram
+  // Telegram（个人档案除用户名外亦允许纯数字电话直链 t.me/+<8-15位数字>，兼容 %20/空格/%2B，仍拒收带字母的私有群邀请链接）
   if (host === 't.me' || host === 'telegram.me') {
     if (!cleanPath || cleanPath === '/' || TELEGRAM_DISALLOWED_RE.test(cleanPath)) return null;
     const segments = cleanPath.slice(1).split('/').filter(Boolean);
-    const handle = (segments[0]?.toLowerCase() === 's' ? segments[1] : segments[0])?.toLowerCase();
+    const rawSeg = segments[0]?.toLowerCase() === 's' ? segments[1] : segments[0];
+    if (!rawSeg) return null;
+    let decodedSeg = rawSeg;
+    try {
+      if (/%[0-9a-f]{2}/iu.test(decodedSeg)) decodedSeg = decodeURIComponent(decodedSeg);
+    } catch {
+      // keep raw
+    }
+    const decodedTrimmed = decodedSeg.normalize('NFKC').trim();
+    if (/^\+[0-9][0-9.\-\s()]{6,26}[0-9]$/u.test(decodedTrimmed)) {
+      const normalizedTelPhone = normalizePhoneBaseForParsing(decodedTrimmed).replace(/[^\d+]/gu, '');
+      if (/^\+[1-9][0-9]{7,14}$/u.test(normalizedTelPhone)) {
+        return { type: 'telegram', value: `https://t.me/${normalizedTelPhone}`, isEntertainmentSocial: false };
+      }
+      return null;
+    }
+    const handle = decodedTrimmed.toLowerCase();
     if (!handle || handle.startsWith('+') || !/^[a-z0-9_]{3,64}$/u.test(handle)) return null;
     return { type: 'telegram', value: `https://t.me/${handle}`, isEntertainmentSocial: false };
   }
@@ -1533,10 +1737,28 @@ export function classifyPersonalSocialOrImUrl(
   }
 
   // Zalo
-  if (host === 'zalo.me') {
+  if (host === 'chat.zalo.me') {
+    const phoneParam = parsed.searchParams.get('phone')?.trim();
+    if (!phoneParam) return null;
+    const canonDigits = canonicalizeZaloNumericSegment(phoneParam);
+    if (!canonDigits || canonDigits.length > 15) return null;
+    return { type: 'zalo', value: `https://zalo.me/${canonDigits}`, isEntertainmentSocial: false };
+  }
+  if (host === 'zalo.me' || host === 'oa.zalo.me') {
     if (!cleanPath || cleanPath === '/' || ZALO_DISALLOWED_RE.test(cleanPath)) return null;
     const id = cleanPath.slice(1).split('/')[0];
     if (!id) return null;
+    const numericId = canonicalizeZaloNumericSegment(id);
+    if (numericId) {
+      return { type: 'zalo', value: `https://zalo.me/${numericId}`, isEntertainmentSocial: false };
+    }
+    let decId = id;
+    try {
+      if (/%[0-9a-f]{2}/iu.test(decId)) decId = decodeURIComponent(decId);
+    } catch {
+      // keep raw
+    }
+    if (/\s|%20/iu.test(decId) || /%20/iu.test(id)) return null;
     return { type: 'zalo', value: `https://zalo.me/${id.toLowerCase()}`, isEntertainmentSocial: false };
   }
 
@@ -1586,6 +1808,15 @@ export function classifyPersonalSocialOrImUrl(
 
   if (host === 'facebook.com' || host === 'fb.com') {
     if (!cleanPath || cleanPath === '/' || FACEBOOK_DISALLOWED_PERSONAL_RE.test(cleanPath)) return null;
+    if (/^\/profile\.php$/iu.test(cleanPath)) {
+      const fbId = parsed.searchParams.get('id')?.trim();
+      if (!fbId || !/^[0-9]{5,24}$/u.test(fbId)) return null;
+      return {
+        type: 'facebook',
+        value: `https://www.facebook.com/profile.php?id=${fbId}`,
+        isEntertainmentSocial: true,
+      };
+    }
     const value = `https://www.facebook.com${cleanPath.toLowerCase()}`;
     return value.length <= 512 && !/[\s#]/u.test(value)
       ? { type: 'facebook', value, isEntertainmentSocial: true }
@@ -1694,14 +1925,14 @@ export function extractTextImHandles(
     const rawVal = m[1]!.trim();
     const matchEnd = m.index + m[0].length;
     if (/^\+?[0-9]/u.test(rawVal)) {
-      const compactDigits = rawVal.replace(/\D/gu, '');
-      // 越南本地 0 开头 9–11 位手机号（如 `Zalo: 0936369588`）保持 zalo.me/0... 习惯写法；带国际码（+84...）保持 E.164 数字串
-      if (!rawVal.startsWith('+') && compactDigits.startsWith('0') && compactDigits.length >= 9 && compactDigits.length <= 11) {
-        push('zalo', `https://zalo.me/${compactDigits}`);
+      const canonDigits = canonicalizeZaloNumericSegment(rawVal);
+      if (canonDigits && canonDigits.length <= 15) {
+        push('zalo', `https://zalo.me/${canonDigits}`);
       } else {
         const e164 = normalizeWhatsappDigits(rawVal, opts?.countryHint ?? 'VN');
         if (e164) {
-          push('zalo', `https://zalo.me/${e164.slice(1)}`);
+          const tail = canonicalizeZaloNumericSegment(e164.slice(1)) ?? e164.slice(1);
+          push('zalo', `https://zalo.me/${tail}`);
         }
       }
     } else if (
@@ -1937,7 +2168,20 @@ const EXTENDED_PERSON_ROLE_RE =
  * - 越/泰/南亚/东南亚：Anh / Chị / Ông / Bà / Cô / Chú / Thầy / Khun / Shri / Smt. / Bapak / Bpk. / Ibu / Encik / Puan / Cik
  */
 const HONORIFIC_SURNAME_RE =
-  /(?:^|[\s|·•;,(（])(?:(?:[Hh]err|HERR|[Ff]rau|FRAU|[Hh]r\.|[Dd]hr\.|[Mm]evr\.|[Mm]rs?\.?|MRS?\.?|[Mm]s\.?|MS\.?|[Mm]iss|MISS|[Mm]x\.?|[Pp]rof(?:a)?\.?|PROF(?:A)?\.?|[Mm]me\.?|MME\.?|[Mm]lle\.?|MLLE\.?|M\.|[Ss]r(?:a|ta)?\.?|SR(?:A|TA)?\.?|[Dd]on|[Dd]o[ñn]a|[Ll]ic\.?|[Aa]rq\.?|[Ss]ig\.?(?:\s*ra)?|[Dd]ott\.?(?:ssa)?|[Aa]vv\.?|[Ii]ng\.?|[Pp]an|[Pp]ani|[Mm]gr\.?|[Ii]n[żz]\.?|[Kk]hun|[Ss]hri|[Ss]mt\.?|[Ss]ay[ıi]n|[Ss]n\.|[Bb]apak|[Bb]pk\.?|[Ii]bu|[Ee]ncik|[Pp]uan|[Cc]ik|Anh|Ch[ịi]|Ông|Bà|Cô|Chú|Th[ầa]y)\s+(\p{Lu}[\p{L}'’-]{0,28}\.?(?:\s+\p{Lu}[\p{L}'’-]{0,28}\.?)?)|(?:[Dd]r(?:a)?\.?|DR(?:A)?\.?)\s+(\p{Lu}[\p{L}'’-]{1,28}(?:\s+\p{Lu}[\p{L}'’-]{1,28})?))/u;
+  /(?:^|[\s|·•;,:：(（])(?:(?:(?:[Mm]rs?\.|MRS?\.|[Mm]s\.|MS\.)\s*|(?:[Hh]errn?|HERRN?|[Ff]rau|FRAU|[Hh]r\.|[Dd]hr\.|[Mm]evr\.|[Mm]rs?|MRS?|[Mm]s|MS|[Mm]iss|MISS|[Mm]x\.?|[Pp]rof(?:a)?\.?|PROF(?:A)?\.?|[Mm]me\.?|MME\.?|[Mm]lle\.?|MLLE\.?|M\.|[Mm]onsieur|[Mm]adame|[Ss]r(?:a|ta)?\.?|SR(?:A|TA)?\.?|[Dd]on|[Dd]o[ñn]a|[Ll]ic\.?|[Aa]rq\.?|[Ss]ig\.?(?:\s*ra)?|[Dd]ott\.?(?:ssa)?|[Aa]vv\.?|[Ii]ng\.?|[Pp]an|[Pp]ani|[Mm]gr\.?|[Ii]n[żz]\.?|[Kk]hun|[Ss]hri|[Ss]mt\.?|[Ss]ay[ıi]n|[Ss]n\.|[Bb]apak|[Bb]pk\.?|[Ii]bu|[Ee]ncik|[Pp]uan|[Cc]ik|Anh|Ch[ịi]|Ông|Bà|Cô|Chú|Th[ầa]y)\s+)(?:(\p{Lu}[\p{L}'’-]{0,28}\.?(?:\s+\p{Lu}[\p{L}'’-]{0,28}\.?)?)|([\u4E00-\u9FFF]{1,4}))|(?:[Dd]r(?:a)?\.?|DR(?:A)?\.?)\s+(\p{Lu}[\p{L}'’-]{1,28}(?:\s+\p{Lu}[\p{L}'’-]{1,28})?))/u;
+
+/** 显式敬称+完整姓名在长句中直接前导号码（如德语页脚举报通道 "an Herrn Thomas Weber unter +49..."）。 */
+export function hasExplicitHonorificNamedPersonNearEnd(rawText: string): boolean {
+  if (!rawText) return false;
+  const tail = rawText.slice(-120).replace(/\s+/gu, ' ').trim();
+  if (!tail) return false;
+  const clauses = tail.split(/[.!?。\n]+/u).map((s) => s.trim()).filter(Boolean);
+  const lastClause = clauses[clauses.length - 1] ?? tail;
+  if (!lastClause || CORPORATE_LEGAL_SUFFIX_RE.test(lastClause)) return false;
+  return /(?:^|[\s,;:：(（])(?:[Hh]errn?|HERRN?|[Ff]rau|FRAU|[Mm]onsieur|[Mm]adame|[Mm]rs?\.|[Mm]s\.|[Mm]iss)\s+\p{Lu}[\p{L}'’-]{1,28}(?:\s+\p{Lu}[\p{L}'’-]{1,28})?(?:\s+(?:unter|under|at|on|via|by))?(?:\s+(?:tel\.?|telefon|phone))?\s*[:：]?\s*$/iu.test(
+    lastClause,
+  );
+}
 
 /** 尾随称谓（土耳其语 Bey/Hanım、日语 さん/様/さま/氏、韩语 씨/님、中文 先生/女士/小姐）。 */
 const TRAILING_HONORIFIC_NAME_RE =
@@ -2009,7 +2253,7 @@ export function hasBroadPersonNameInText(rawLine: string): boolean {
     if (!f || f.length > 64) return false;
     if (CORPORATE_LEGAL_SUFFIX_RE.test(f)) return false;
     const hon = HONORIFIC_SURNAME_RE.exec(f);
-    const honVal = hon?.[1] ?? hon?.[2];
+    const honVal = hon?.[1] ?? hon?.[2] ?? hon?.[3];
     if (
       honVal &&
       !NON_PERSON_NAME_PHRASE_RE.test(f) &&
@@ -2025,9 +2269,9 @@ export function hasBroadPersonNameInText(rawLine: string): boolean {
     return false;
   };
 
-  // 先剥离尾部联系方式片段（电话/邮箱/WhatsApp/WeChat/URL，含泰/越/日/韩/俄多语种电话标签）
+  // 先剥离尾部联系方式片段（电话/邮箱/WhatsApp/WeChat/URL，含泰/越/日/韩/俄多语种电话标签与紧贴人名的本地号码如 `Ms. Phương0947.66.2016`、`张三 13800138000`）
   const contactSplit =
-    /(?:\s*[|·•]\s*|\s+[-–—]\s+|,\s+|\s+)(?:(?:tel\.?|phone|telefon|t[ée]l\.?|fax|mob(?:il|ile)?|cell|cel\.?|gsm|cep|e-?mail|mail|whats\s*app|w\.?a\.?|wechat|weixin|微信号?|telegram|tg|line(?:\s*id)?|zalo|viber|kakao(?:talk)?|手机|电话|โทร(?:ศัพท์)?|อีเมล|電話|携帯|전화|휴대폰|연락처|điện\s*thoại|sđt|đt|di\s*động|тел\.?|телефон|моб\.?)\s*[:：]?|\+|00\d|\([1-9]\d{1,2}\)|[A-Za-z0-9._%+-]+@|https?:\/\/)/iu.exec(
+    /(?:(?:\s*[|·•]\s*|\s+[-–—]\s+|,\s+|\s+)(?:(?:tel\.?|phone|telefon|t[ée]l\.?|fax|mob(?:il|ile)?|cell|cel\.?|gsm|cep|e-?mail|mail|whats\s*app|w\.?a\.?|wechat|weixin|微信号?|telegram|tg|line(?:\s*id)?|zalo|viber|kakao(?:talk)?|手机|电话|โทร(?:ศัพท์)?|อีเมล|電話|携帯|전화|휴대폰|연락처|điện\s*thoại|sđt|đt|di\s*động|тел\.?|телефон|моб\.?)\s*[:：]?|\[图标:[^\]]+\]|\+|00\d|\([1-9]\d{1,2}\)|[A-Za-z0-9._%+-]+@|https?:\/\/|0[0-9][0-9\s.\-–—/]{5,18}[0-9]|[1-9][0-9]{2,3}[\s.\-–—/][0-9]{2,4}[-–—][0-9]{1,4}|[1-9][0-9]{2,3}[\s.\-–—/]?[0-9]{3,4}[\s.\-–—/]?[0-9]{3,4})|(?<=[\p{L}])(?:0[0-9]{2,3}[.\-\s]?[0-9]{2,4}[.\-\s]?[0-9]{2,4}|[1-9][0-9]{7,13}))/iu.exec(
       line,
     );
   const head =
@@ -2055,8 +2299,9 @@ export function hasBroadPersonNameInText(rawLine: string): boolean {
       }
     }
 
-    // 2) 部门/标签前缀后跟人名（"Ventas: María López"、"Sales: John Smith"、"Sales: Deepa"、"Sales: Ms. X"）
-    const colonIdx = head.indexOf(':');
+    // 2) 部门/标签前缀后跟人名（兼容 ASCII `:` 与全角 `：`："Ventas: María López"、"Tư vấn mua hàng: Ms. Phương"、"购物咨询：Ms. 某某"、"销售部：张三"）
+    const colonMatch = /[:：]/u.exec(head);
+    const colonIdx = colonMatch ? colonMatch.index : -1;
     if (colonIdx > 1 && colonIdx < 48) {
       const left = head.slice(0, colonIdx).trim();
       const right = head.slice(colonIdx + 1).trim();
@@ -2202,6 +2447,8 @@ const STATUTORY_LEGAL_REP_PREFIX_RE =
  *    且同块 ±2 行内存在非「法定代表人披露」的自然人名行（如页脚员工卡 `<p>泰文名 (คุณส้ม)<br>โทรศัพท์ +66 ...<br>อีเมล ...</p>`）。
  */
 const FOOTER_COMPACT_NON_LEAF_TAGS = new Set(['div', 'section', 'article', 'table', 'ul', 'ol']);
+const FOOTER_CARD_ANCESTOR_TAGS = new Set(['div', 'li', 'article', 'section', 'td', 'dl', 'dd']);
+const FOOTER_STOP_ANCESTOR_TAGS = new Set(['footer', 'header', 'body', 'main', 'html', 'nav']);
 
 function hasDescendantWithTags(el: Element, tags: ReadonlySet<string>): boolean {
   const stack: Element[] = [];
@@ -2221,9 +2468,11 @@ export function isFooterLineOrBlockInPersonContext(
   blockText: string,
 ): boolean {
   const curLine = lines[lineIdx] ?? '';
+  // 人员上下文优先于部门标签（如「Phòng kinh doanh Ms Thọ」「Tư vấn mua hàng: Ms. Phương」「销售部：张三」）：
+  // 只要当前行本身有具名人员（且非纯总机词/法务披露），优先判为人员条目，不被部门标题吞成公司渠道。
   if (
     curLine &&
-    !hasExplicitCorporateOrDepartmentPhoneLabel(curLine) &&
+    !hasStrongCorporateSwitchboardLabel(curLine) &&
     !LEGAL_IMPRESSUM_BLOCK_RE.test(curLine) &&
     !STATUTORY_LEGAL_REP_PREFIX_RE.test(curLine) &&
     hasBroadPersonNameInText(curLine)
@@ -2238,19 +2487,67 @@ export function isFooterLineOrBlockInPersonContext(
     tag === 'dd' ||
     ((tag === 'div' || tag === 'section') &&
       !hasDescendantWithTags(el, FOOTER_COMPACT_NON_LEAF_TAGS));
-  if (!isCompactUnit || blockText.length > 280) return false;
-  if (LEGAL_IMPRESSUM_BLOCK_RE.test(blockText) || CORPORATE_LEGAL_SUFFIX_RE.test(blockText)) {
-    return false;
-  }
-  if (curLine && hasExplicitCorporateOrDepartmentPhoneLabel(curLine)) return false;
-  for (let d = 1; d <= 2; d += 1) {
-    for (const idx of [lineIdx - d, lineIdx + d]) {
-      if (idx < 0 || idx >= lines.length) continue;
-      const peer = lines[idx]!;
-      if (STATUTORY_LEGAL_REP_PREFIX_RE.test(peer)) continue;
-      if (hasBroadPersonNameInText(peer)) return true;
+  if (
+    isCompactUnit &&
+    blockText.length <= 280 &&
+    !LEGAL_IMPRESSUM_BLOCK_RE.test(blockText) &&
+    !CORPORATE_LEGAL_SUFFIX_RE.test(blockText) &&
+    !(curLine && hasStrongCorporateSwitchboardLabel(curLine))
+  ) {
+    for (let d = 1; d <= 2; d += 1) {
+      for (const idx of [lineIdx - d, lineIdx + d]) {
+        if (idx < 0 || idx >= lines.length) continue;
+        const peer = lines[idx]!;
+        if (STATUTORY_LEGAL_REP_PREFIX_RE.test(peer)) continue;
+        if (hasBroadPersonNameInText(peer)) return true;
+      }
     }
   }
+
+  // 多标签页脚联系人卡片（如 `<div><h4>Ihr Ansprechpartner in ...</h4><p>Herr ...</p><p>Telefon: ...</p><p>Mobil: ...</p></div>`）：
+  // 当前节点仅是单个 `<p>` 或嵌套子 `<div>` 时，向上检查至多两层紧凑卡片容器的兄弟行（绝不越过 `<footer>` 或公司法务块，零 querySelectorAll）。
+  if (curLine && hasStrongCorporateSwitchboardLabel(curLine)) return false;
+  let anc = el.parentElement;
+  for (let depth = 0; depth < 2 && anc; depth += 1, anc = anc.parentElement) {
+    const ancTag = anc.localName;
+    if (!ancTag || FOOTER_STOP_ANCESTOR_TAGS.has(ancTag)) break;
+    if (!FOOTER_CARD_ANCESTOR_TAGS.has(ancTag)) continue;
+    const rawAncText = anc.textContent ?? '';
+    if (rawAncText.length > 520) break;
+    const ancText = rawAncText.replace(/\s+/gu, ' ').trim();
+    if (!ancText || ancText.length > 420) break;
+    if (
+      LEGAL_IMPRESSUM_BLOCK_RE.test(ancText) ||
+      CORPORATE_LEGAL_SUFFIX_RE.test(ancText) ||
+      STATUTORY_LEGAL_REP_PREFIX_RE.test(ancText) ||
+      hasStrongCorporateSwitchboardLabel(ancText)
+    ) {
+      continue;
+    }
+    for (let child = anc.firstElementChild; child; child = child.nextElementSibling) {
+      if (child === el) continue;
+      const cTag = child.localName;
+      if (
+        FOOTER_COMPACT_NON_LEAF_TAGS.has(cTag) &&
+        hasDescendantWithTags(child, FOOTER_COMPACT_NON_LEAF_TAGS)
+      ) {
+        continue;
+      }
+      const sibText = (child.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      if (!sibText || sibText.length > 160) continue;
+      if (
+        STATUTORY_LEGAL_REP_PREFIX_RE.test(sibText) ||
+        LEGAL_IMPRESSUM_BLOCK_RE.test(sibText) ||
+        hasStrongCorporateSwitchboardLabel(sibText)
+      ) {
+        continue;
+      }
+      if (hasBroadPersonNameInText(sibText)) {
+        return true;
+      }
+    }
+  }
+
   return false;
 }
 
@@ -2858,6 +3155,7 @@ const STAGE2_NESTED_BLOCK_CHILD_TAGS = new Set([
 const WRAPPER_COUNT_TAGS = new Set(['div', 'section', 'ul', 'li', 'tr', 'article']);
 const LAYOUT_WRAPPER_COUNT_TAGS = new Set(['div', 'section', 'ul']);
 const SUBBLOCK_TAGS = new Set(['p', 'li', 'div', 'section', 'tr', 'dd']);
+const CLOSEST_P_LI_DIV_TAGS = new Set(['p', 'li', 'div']);
 const STAGE2_LINK_DATA_ATTRS = [
   'data-href',
   'data-url',
@@ -2866,8 +3164,14 @@ const STAGE2_LINK_DATA_ATTRS = [
   'data-whatsapp',
   'data-number',
   'data-phone',
+  'data-tel',
   'data-wa-number',
   'data-whatsapp-number',
+  'data-oaid',
+  'data-settings',
+  'data-ctc',
+  'data-chaty',
+  'data-joinchat',
   'onclick',
 ] as const;
 
@@ -3106,7 +3410,8 @@ function buildDomPerfIndex(
       tag === 'a' ||
       tag === 'area' ||
       (tag === 'link' && href !== null) ||
-      (tag === 'iframe' && el.getAttribute('src') !== null);
+      (tag === 'iframe' && el.getAttribute('src') !== null) ||
+      (tag.includes('-') && el.getAttribute('href') !== null);
     if (!isStage2Link) {
       for (let ai = 0; ai < STAGE2_LINK_DATA_ATTRS.length; ai += 1) {
         if (el.getAttribute(STAGE2_LINK_DATA_ATTRS[ai]!) !== null) {
@@ -5817,6 +6122,7 @@ function extractPhonesInRoots(
     let m: RegExpExecArray | null;
     while ((m = TEXT_PHONE_CANDIDATE_RE.exec(cleanedLine)) !== null) {
       const rawCand = m[0].trim();
+      if (isAddressHouseAndPostalSpan(cleanedLine, m.index, m.index + m[0].length, rawCand)) continue;
       const rawBefore = cleanedLine.slice(Math.max(0, m.index - 36), m.index);
       const rawAfter = cleanedLine.slice(
         m.index + rawCand.length,
@@ -6080,7 +6386,7 @@ function buildPersonCardFromDomRoots(
         channel: companySocial.channel,
         value: companySocial.value,
         subjectVerified: isSubjectVerifiedByOrigin(companySocial.channel, ctx.sourceOrigin),
-        ...(companySocial.channel === 'whatsapp'
+        ...(COMPANY_MESSAGING_CHANNEL_KINDS.has(companySocial.channel)
           ? { messagingSourceContext: 'document_footer' as const }
           : {}),
         sourceUrl: ctx.pageUrl,
@@ -6467,9 +6773,10 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     }
     if (
       labelCtx &&
-      !hasExplicitCorporateOrDepartmentPhoneLabel(labelCtx) &&
-      !LEGAL_IMPRESSUM_BLOCK_RE.test(labelCtx) &&
-      hasBroadPersonNameInText(labelCtx)
+      (hasExplicitHonorificNamedPersonNearEnd(labelCtx) ||
+        (!hasExplicitCorporateOrDepartmentPhoneLabel(labelCtx) &&
+          !LEGAL_IMPRESSUM_BLOCK_RE.test(labelCtx) &&
+          hasBroadPersonNameInText(labelCtx)))
     ) {
       return true;
     }
@@ -6594,9 +6901,12 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           }
         }
         for (const m of phoneMatches) {
+          const mIdx = m.index ?? 0;
+          if (isAddressHouseAndPostalSpan(line, mIdx, mIdx + m[0].length, m[0])) continue;
           const p = parsePhoneWithMetadata(m[0], { countryHint });
           if (!p) continue;
-          if (inFooterPerson) {
+          const beforePhone = line.slice(Math.max(0, (m.index ?? 0) - 120), m.index ?? 0);
+          if (inFooterPerson || hasExplicitHonorificNamedPersonNearEnd(beforePhone)) {
             personalOrDroppedPhoneE164s.add(p.e164);
           } else {
             companySwitchboardKeys.add(`${p.e164}|${p.phoneExt ?? ''}`);
@@ -7620,13 +7930,62 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   };
   const COMPANY_SOCIAL_BAR_LABEL_RE =
     /^(?:follow\s*us(?:\s*on)?|segui(?:ci)?\s*su|suivez[- ]nous|s[íi]guenos|siga[- ]nos|folge(?:n\s*sie)?\s*uns|redes\s*sociais|redes\s*sociales|r[ée]seaux\s*sociaux|soziale\s*medien|sosyal\s*medya|social\s*(?:media|links|channels)?|sns(?:\s*모음)?)\s*[:：]?$/iu;
+  const FLOATING_WIDGET_CLASS_ID_RE =
+    /(?:^|[\s_-])(?:float(?:ing)?[-_]?(?:whatsapp|wa|chat|contact|call|phone|btn|button|widget|bar|social|zalo|line|kakao|messenger)|sticky[-_]?(?:whatsapp|wa|chat|contact|call|phone|bar|btn|button|widget)|fixed[-_]?(?:whatsapp|wa|chat|contact|call|phone|bar|btn|button|widget)|wa[-_]?(?:float|widget|btn|button|bubble|chat|popup|fab)|whatsapp[-_]?(?:float|widget|btn|button|bubble|chat|popup|fab)|twwr[-_]?whatsapp|chaty|joinchat|ht[-_]?ctc|click[-_]?to[-_]?chat|qlwapp|wp[-_]?social[-_]?chat|whChatCont|floating[-_]?wpp|ccw[-_]?plugin|call[-_]?now[-_]?button|callnowbutton|cnb[-_][a-z0-9_-]*|mmt[-_]?app|hotline[-_]?phone[-_]?ring|phonering[-_]?alo|alo[-_]?phone|quick[-_]?alo|button[-_]?contact[-_]?vr|fab[-_]?(?:whatsapp|wa|chat|contact|call|phone)|contact[-_]?buttons[-_]?list|btn[-_]?zalo|zalo[-_]?(?:float|widget|btn|button|chat)|line[-_]?(?:float|widget|btn|button|chat)|kakao[-_]?(?:float|widget|btn|button|chat)|chat[-_]?widget|wa__btn_popup|wa__popup)(?:$|[\s_-])/iu;
+
+  const isFloatingContactOrChatWidget = (el: Element): boolean => {
+    if (isInsideStaffTable(el)) return false;
+    let depth = 0;
+    for (let cur: Element | null = el; cur && depth <= 5; cur = cur.parentElement, depth += 1) {
+      if (consumedPersonContainers.has(cur) || personSocialBlockContainers.has(cur)) return false;
+      const clsId = `${cur.getAttribute('class') ?? ''} ${cur.getAttribute('id') ?? ''}`.trim();
+      if (clsId && FLOATING_WIDGET_CLASS_ID_RE.test(clsId)) {
+        return true;
+      }
+      if (
+        clsId &&
+        /(?:^|[\s_-])(?:scroll[-_]?top[-_]?btn|scrolltopbtn)(?:$|[\s_-])/iu.test(clsId)
+      ) {
+        const parsedHref = domIndex.parsedAnchorUrls.get(el) ?? parseAnchorHrefUrl(el.getAttribute('href'), domIndex.pageBaseUrl);
+        if (elementHasWhatsappHint(el) || (parsedHref !== null && matchesDirectChannelParsedUrl(parsedHref))) {
+          return true;
+        }
+      }
+      const style = (cur.getAttribute('style') ?? '').toLowerCase();
+      if (style) {
+        const isFixedPos = /position\s*:\s*(?:fixed|sticky)/u.test(style);
+        const hasBottomAnchor = /(?:^|[;\s])bottom\s*:\s*\d+/u.test(style);
+        if (
+          isFixedPos ||
+          (hasBottomAnchor &&
+            (/(?:whatsapp|zalo|line|kakao|chat|call|phone|scrolltop)/iu.test(clsId) ||
+              elementHasWhatsappHint(cur)))
+        ) {
+          return true;
+        }
+      }
+      if (
+        cur.hasAttribute('data-joinchat') ||
+        cur.hasAttribute('data-ctc') ||
+        cur.hasAttribute('data-chaty') ||
+        cur.hasAttribute('data-wa-number') ||
+        cur.hasAttribute('data-whatsapp-number')
+      ) {
+        return true;
+      }
+      if (cur.localName === 'main' || cur.localName === 'body') break;
+    }
+    return false;
+  };
+
   const isDedicatedSocialOrChatWidget = (el: Element): boolean => {
+    if (isFloatingContactOrChatWidget(el)) return true;
     let depth = 0;
     for (let cur: Element | null = el; cur; cur = cur.parentElement, depth += 1) {
       if (consumedPersonContainers.has(cur) || personSocialBlockContainers.has(cur)) return false;
       const clsId = `${cur.getAttribute('class') ?? ''} ${cur.getAttribute('id') ?? ''}`;
       if (
-        /(?:^|[\s_-])(?:social[-_]?(?:links?|icons?|bar|list|media|buttons?|nav|menu|follow)|company[-_]?social|follow[-_]?us|float(?:ing)?[-_]?(?:whatsapp|wa|chat|social|btn|button|widget)|wa[-_]?(?:float|widget|btn|button)|whatsapp[-_]?(?:float|widget|btn|button|chat)|sticky[-_]?(?:whatsapp|wa|chat|social)|chat[-_]?widget|whChatCont|ht_ctc)(?:$|[\s_-])/iu.test(
+        /(?:^|[\s_-])(?:social[-_]?(?:links?|icons?|bar|list|media|buttons?|nav|menu|follow)|company[-_]?social|follow[-_]?us)(?:$|[\s_-])/iu.test(
           clsId,
         )
       ) {
@@ -7651,7 +8010,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     (social.channel === 'line' &&
       (/\/ti\/p\/@/iu.test(social.value) || /^line:@/iu.test(social.value))) ||
     (social.channel === 'kakao' && /^https:\/\/pf\.kakao\.com\//iu.test(social.value)) ||
-    (social.channel === 'zalo' && /zalo\.me\/(?:g|s)\//iu.test(social.value));
+    (social.channel === 'zalo' &&
+      (/(?:^https:\/\/oa\.zalo\.me\/|zalo\.me\/(?:g|s|oa)\/)/iu.test(social.value) ||
+        /^https:\/\/zalo\.me\/[0-9]{15,24}$/u.test(social.value)));
 
   const elementHasTelAnchorDescendant = (node: Element): boolean => {
     const info = domIndex.nodes.get(node);
@@ -7820,6 +8181,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     if (isInsideDocumentFooterOrCompanyAddress(el)) return 'footer_or_address';
     if (isImpressumPage) return 'impressum';
     if (isInsideMicrodataOrgOrContactPoint(el)) return 'json_ld_org';
+    if (isFloatingContactOrChatWidget(el)) return 'floating_widget';
     const combinedLabel = `${localLabelText} ${extraHeadingText}`.trim();
     if (combinedLabel && hasExplicitCorporateOrDepartmentPhoneLabel(combinedLabel)) {
       return 'corporate_switchboard_label';
@@ -7873,7 +8235,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     return finish(false);
   };
 
-  // 预收全页个人 LinkedIn (`/in/` / `/pub/`) 句柄，避免同人个人介绍区并列的个人 Instagram/X/Facebook 渗入公司渠道
+  // 预收全页个人 LinkedIn (`/in/` / `/pub/`) 句柄，避免同人个人介绍区并列的个人 Instagram/X/Facebook 渗入公司渠道。
+  // 注：第三轮返修已删除第二轮的混合社媒组件升级与作者简介 @handle 规则升级，个人社媒归属统一交由模型识别+核对器扣减。
   const personalLinkedinHandles = new Set<string>();
   for (const el of domIndex.allAnchorsWithHref) {
     const parsed = domIndex.parsedAnchorUrls.get(el);
@@ -7943,9 +8306,39 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const resolveMessagingSourceContext = (
     el: Element,
     localLabel: string,
+    extraHeadingText = '',
   ): CompanyChannelMessagingSourceContext => {
     if (isInsideDocumentFooter(el)) return 'document_footer';
-    if (COMPANY_WHATSAPP_LABEL_RE.test(localLabel)) return 'corporate_channel_label';
+    if (isImpressumPage) return 'impressum';
+    if (isInsideMicrodataOrgOrContactPoint(el)) return 'json_ld_org';
+    if (isFloatingContactOrChatWidget(el)) return 'floating_widget';
+    const combined = `${localLabel} ${extraHeadingText}`.trim();
+    if (combined && hasExplicitCorporateMessagingLabel(combined)) {
+      return 'corporate_channel_label';
+    }
+    // 紧邻同一段落首行的加粗部门标题（如 `<p><strong>Vendas</strong><br/>... Whatsapp: ...</p>`）
+    const pContainer = closestByTags(el, CLOSEST_P_LI_DIV_TAGS);
+    if (pContainer && !isInsidePersonZone(pContainer)) {
+      const leadStrong = findFirstDescendantFast(
+        pContainer,
+        (n) => {
+          const t = n.localName;
+          return t === 'strong' || t === 'b' || t === 'h3' || t === 'h4' || t === 'h5' || t === 'h6';
+        },
+        BIT_HEADING_EL,
+      );
+      if (leadStrong && leadStrong !== el && !isAncestorWithin(el, leadStrong, pContainer)) {
+        const sTxt = getNormTextBounded(leadStrong, 60);
+        if (
+          sTxt &&
+          sTxt.length >= 2 &&
+          !lineHasPersonCtx(sTxt) &&
+          hasExplicitCorporateMessagingLabel(sTxt)
+        ) {
+          return 'corporate_channel_label';
+        }
+      }
+    }
     return 'generic_page_text';
   };
 
@@ -7981,7 +8374,108 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     }
   }
 
-  // 2A) 全文档非人员块交互元素与链接（来自单趟 DOM 索引，不受 MAX_DOM_ELEMENTS 截断；覆盖 a/area/link[rel=me]/SVG xlink:href/button onclick/data-href/data-url/data-whatsapp/WhatsApp 悬浮客服插件 data-number/FB Page Plugin iframe）
+  // 2A-0) M4：解析悬浮客服插件内联脚本配置（Joinchat / Click-to-Chat / Chaty / WP Social Chat / GetButton），
+  // 严格按主控澄清（二）第 1 条归类为 `floating_widget`（手机号仍走 #1349 拦截不进公司 phone，但记入公司总机集合）。
+  const pluginConfigHtml = input.rawHtmlForPluginConfig;
+  if (
+    pluginConfigHtml &&
+    /(?:joinchat_obj|ht_ctc_chat_var|ht_ctc_var|chaty_settings|qlwapp|WhWidgetSendButton)/iu.test(
+      pluginConfigHtml,
+    )
+  ) {
+    const pushFloatingPluginPhone = (rawPhone: string) => {
+      const parsed = parsePhoneWithMetadata(rawPhone, { countryHint });
+      if (!parsed) return;
+      companySwitchboardKeys.add(`${parsed.e164}|${parsed.phoneExt ?? ''}`);
+      if (!parsed.phoneExt) companySwitchboardE164s.add(parsed.e164);
+      if (parsed.phoneType === 'mobile') return;
+      const verdict = evaluateCompanyChannelPhone(parsed.e164, {
+        countryHint,
+        sourceContext: 'floating_widget',
+        nearPerson: false,
+        sourcePath: 'shared_extractor_floating_plugin_config',
+      });
+      if (verdict.allowed) {
+        pushCompanyChannel({
+          channel: 'phone',
+          value: parsed.e164,
+          phoneType: parsed.phoneType,
+          ...(parsed.phoneExt ? { phoneExt: parsed.phoneExt } : {}),
+          subjectVerified: true,
+          phoneSourceContext: 'floating_widget',
+          sourceUrl: input.pageUrl,
+        });
+      }
+    };
+    const pushFloatingPluginWhatsapp = (rawPhone: string) => {
+      const waE164 = normalizeWhatsappDigits(rawPhone, countryHint);
+      if (!waE164) return;
+      companyWhatsappValues.add(waE164.toLowerCase());
+      companyOwnedExplicitWaE164s.add(waE164);
+      companySwitchboardE164s.add(waE164);
+      pushCompanyChannel({
+        channel: 'whatsapp',
+        value: waE164,
+        subjectVerified: isSubjectVerifiedByOrigin('whatsapp', input.sourceOrigin),
+        messagingSourceContext: 'floating_widget',
+        sourceUrl: input.pageUrl,
+      });
+    };
+
+    const pluginWaConfigRes: readonly RegExp[] = [
+      /joinchat_obj\s*=\s*\{[^}]{0,2000}?"(?:telephone|phone)"\s*:\s*"([^"]{6,32})"/giu,
+      /ht_ctc_(?:chat_)?var\s*=\s*\{[^}]{0,2000}?"number"\s*:\s*"([^"]{6,32})"/giu,
+      /qlwapp\s*=\s*\{[^}]{0,2000}?"phone"\s*:\s*"([^"]{6,32})"/giu,
+      /WhWidgetSendButton\.init\([^)]{0,2000}?whatsapp\s*:\s*["']([^"']{6,32})["']/giu,
+    ];
+    for (const re of pluginWaConfigRes) {
+      let pm: RegExpExecArray | null;
+      while ((pm = re.exec(pluginConfigHtml)) !== null) {
+        if (pm[1]) pushFloatingPluginWhatsapp(pm[1]);
+      }
+    }
+    const getButtonCallRe = /WhWidgetSendButton\.init\([^)]{0,2000}?call\s*:\s*["']([^"']{6,32})["']/giu;
+    let gbCall: RegExpExecArray | null;
+    while ((gbCall = getButtonCallRe.exec(pluginConfigHtml)) !== null) {
+      if (gbCall[1]) pushFloatingPluginPhone(gbCall[1]);
+    }
+    const chatyChannelRe =
+      /"channel(?:_type)?"\s*:\s*"(Whatsapp|Phone|Telegram|Line|Viber|Wechat)"[^}]{0,400}?"val(?:ue)?"\s*:\s*"([^"]{3,160})"/giu;
+    let cm: RegExpExecArray | null;
+    while ((cm = chatyChannelRe.exec(pluginConfigHtml)) !== null) {
+      const chType = (cm[1] ?? '').toLowerCase();
+      const chVal = (cm[2] ?? '').replace(/\\\//gu, '/').trim();
+      if (!chVal) continue;
+      if (chType === 'whatsapp') {
+        pushFloatingPluginWhatsapp(chVal);
+      } else if (chType === 'phone') {
+        pushFloatingPluginPhone(chVal);
+      } else {
+        const candUrl =
+          /^https?:\/\//iu.test(chVal)
+            ? chVal
+            : chType === 'telegram'
+              ? `https://t.me/${chVal.replace(/^@+/u, '')}`
+              : chType === 'line'
+                ? `https://line.me/ti/p/${chVal}`
+                : '';
+        if (candUrl) {
+          const social = classifyCompanyChannelUrl(candUrl, { countryHint });
+          if (social && COMPANY_MESSAGING_CHANNEL_KINDS.has(social.channel)) {
+            pushCompanyChannel({
+              channel: social.channel,
+              value: social.value,
+              subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
+              messagingSourceContext: 'floating_widget',
+              sourceUrl: input.pageUrl,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 2A) 全文档非人员块交互元素与链接（来自单趟 DOM 索引，不受 MAX_DOM_ELEMENTS 截断；覆盖 a/area/link[rel=me]/SVG xlink:href/button onclick/data-href/data-url/data-whatsapp/悬浮客服插件 data-number/data-settings/data-ctc/data-chaty/FB Page Plugin iframe）
   const ONCLICK_URL_LITERAL_RE = /(?:https?:\/\/|www\.)[^\s'"`<>()\\]{6,300}/giu;
   const stage2LinkElements = domIndex.stage2LinkElements;
   const pageTitleForProcurement = domIndex.titleEl ? getNormTextFullOrCached(domIndex.titleEl) : '';
@@ -7990,7 +8484,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     PROCUREMENT_OR_TENDER_PAGE_HINT_RE.test(pageTitleForProcurement);
 
   const COMPANY_WA_INQUIRY_PARAM_RE =
-    /(?:\b(?:found\s+your\s+website|from\s+your\s+website|visited\s+your\s+website|enquir(?:y|ies)\s+is\s+coming\s+from|inquir(?:y|ies)\s+is\s+coming\s+from|interested\s+in\s+(?:your\s+|pre-)?|have\s+a\s+requirement|request\s+(?:a\s+)?quote|get\s+(?:a\s+)?quote|more\s+information\s+about\s+your|solicitar\s+(?:un\s+)?(?:presupuesto|cotizaci[óo]n|or[çc]amento)|interessado\s+em\s+(?:seus|nossos)|interesado\s+en\s+(?:sus|tus)\s+(?:productos|servicios)|souhaite\s+(?:un\s+)?(?:devis|renseignement)|ich\s+interessiere\s+mich\s+f[üu]r\s+ihre|informazioni\s+sui\s+vostri)\b)/iu;
+    /(?:\b(?:found\s+your\s+website|from\s+your\s+website|visited\s+your\s+website|enquir(?:y|ies)\s+is\s+coming\s+from|inquir(?:y|ies)\s+is\s+coming\s+from|interested\s+in\s+(?:your\s+|pre-)?|have\s+a\s+requirement|request\s+(?:a\s+)?quote|get\s+(?:a\s+)?quote|more\s+information\s+about\s+your|solicitar\s+(?:un\s+)?(?:presupuesto|cotizaci[óo]n|or[çc]amento)|interessado\s+em\s+(?:seus|nossos)|interesado\s+en\s+(?:sus|tus)\s+(?:productos|servicios)|souhaite\s+(?:un\s+)?(?:devis|renseignement)|ich\s+interessiere\s+mich\s+f[üu]r\s+ihre|informazioni\s+sui\s+vostri|ol[áa][,\s]+como\s+podemos\s+ajudar|ol[áa][,\s]+podemos\s+conversar|hola[,\s]+como\s+podemos\s+ayudar|responderemos\s+o\s+mais|gostaria\s+de\s+(?:mais\s+)?informa[çc][õo]es|quisi[ée]ra\s+(?:m[áa]s\s+)?informaci[óo]n|merhaba[,\s]+bilgi\s+almak)\b)/iu;
   const isCompanyWebsiteInquiryWhatsappUrl = (rawUrl?: string): boolean => {
     if (!rawUrl) return false;
     try {
@@ -8068,16 +8562,20 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       personalOrAmbiguousImValues.add(social.value.toLowerCase());
       return;
     }
+    const headingCtx = findCorporateDepartmentHeadingContext(el);
+    const inFloatingWidget = isFloatingContactOrChatWidget(el);
     if (social.channel === 'whatsapp') {
       companyWhatsappValues.add(social.value.toLowerCase());
       if (
         social.value.startsWith('+') &&
         (isInsideDocumentFooter(el) ||
-          COMPANY_WHATSAPP_LABEL_RE.test(labelCtx) ||
+          inFloatingWidget ||
+          hasExplicitCorporateMessagingLabel(`${labelCtx} ${headingCtx}`) ||
           isCompanyLabeledWhatsappText(ownElText) ||
           isCompanyWebsiteInquiryWhatsappUrl(resolvedSourceUrl))
       ) {
         companyOwnedExplicitWaE164s.add(social.value);
+        if (inFloatingWidget) companySwitchboardE164s.add(social.value);
       }
     }
     pushCompanyChannel({
@@ -8086,9 +8584,15 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
       ...(isMessaging
         ? {
-            messagingSourceContext: isOfficial
-              ? 'corporate_channel_label'
-              : resolveMessagingSourceContext(el, labelCtx),
+            messagingSourceContext: inFloatingWidget
+              ? 'floating_widget'
+              : isOfficial ||
+                  inSocialWidget ||
+                  (social.channel === 'whatsapp' &&
+                    (isCompanyLabeledWhatsappText(ownElText) ||
+                      isCompanyWebsiteInquiryWhatsappUrl(resolvedSourceUrl)))
+                ? 'corporate_channel_label'
+                : resolveMessagingSourceContext(el, labelCtx, headingCtx),
           }
         : {}),
       sourceUrl: input.pageUrl,
@@ -8135,10 +8639,12 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
         if (waDigits) extraSocialCandidates.push(`https://wa.me/${waDigits.slice(1)}`);
       }
     }
-    // 通用 CMS/WordPress 悬浮 WhatsApp 客服组件（惰性计算 elementHasWhatsappHint，避免全页链接无谓爬祖先）
+    // 通用 CMS/WordPress 悬浮客服组件（Chaty / Joinchat / Click-to-Chat / QLWAPP 等 data-* 属性，惰性计算）
     let cachedWaWidgetHint: boolean | undefined;
     const getWaWidgetHint = (): boolean => {
-      if (cachedWaWidgetHint === undefined) cachedWaWidgetHint = elementHasWhatsappHint(el);
+      if (cachedWaWidgetHint === undefined) {
+        cachedWaWidgetHint = elementHasWhatsappHint(el) || isFloatingContactOrChatWidget(el);
+      }
       return cachedWaWidgetHint;
     };
     for (const waNumAttr of ['data-wa-number', 'data-whatsapp-number', 'data-number', 'data-phone']) {
@@ -8147,6 +8653,82 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       if ((waNumAttr === 'data-number' || waNumAttr === 'data-phone') && !getWaWidgetHint()) continue;
       const waDigits = normalizeWhatsappDigits(rawNum, countryHint);
       if (waDigits) extraSocialCandidates.push(`https://wa.me/${waDigits.slice(1)}`);
+    }
+    // 悬浮拨号组件的 data-tel / data-phone（纯拨号按钮，走 floating_widget 公司电话 + #1349 手机过滤）
+    if (!inConsumedZone && !inAmbiguousZone && isFloatingContactOrChatWidget(el)) {
+      const rawDataTel = (el.getAttribute('data-tel') ?? (!elementHasWhatsappHint(el) ? el.getAttribute('data-phone') : null))?.trim();
+      if (rawDataTel) {
+        const parsedFloatTel = parsePhoneWithMetadata(rawDataTel, { countryHint });
+        if (parsedFloatTel) {
+          companySwitchboardKeys.add(`${parsedFloatTel.e164}|${parsedFloatTel.phoneExt ?? ''}`);
+          if (!parsedFloatTel.phoneExt) companySwitchboardE164s.add(parsedFloatTel.e164);
+          if (parsedFloatTel.phoneType !== 'mobile') {
+            const verdict = evaluateCompanyChannelPhone(parsedFloatTel.e164, {
+              countryHint,
+              sourceContext: 'floating_widget',
+              nearPerson: false,
+              sourcePath: 'shared_extractor_floating_data_tel',
+            });
+            if (verdict.allowed) {
+              pushCompanyChannel({
+                channel: 'phone',
+                value: parsedFloatTel.e164,
+                phoneType: parsedFloatTel.phoneType,
+                ...(parsedFloatTel.phoneExt ? { phoneExt: parsedFloatTel.phoneExt } : {}),
+                subjectVerified: true,
+                phoneSourceContext: 'floating_widget',
+                sourceUrl: input.pageUrl,
+              });
+            }
+          }
+        }
+      }
+    }
+    const dataOaid = el.getAttribute('data-oaid')?.trim();
+    if (dataOaid && /^[0-9]{8,24}$/u.test(dataOaid) && !inConsumedZone) {
+      pushCompanyChannel({
+        channel: 'zalo',
+        value: `https://zalo.me/${dataOaid}`,
+        subjectVerified: isSubjectVerifiedByOrigin('zalo', input.sourceOrigin),
+        messagingSourceContext: 'floating_widget',
+        sourceUrl: input.pageUrl,
+      });
+    }
+    // 插件 JSON data-* 配置（Joinchat `data-settings`、Click-to-Chat `data-ctc`、Chaty `data-chaty`、QuickConnect 等）
+    if (!inConsumedZone && !inAmbiguousZone) {
+      for (const jsonAttr of ['data-settings', 'data-ctc', 'data-chaty', 'data-joinchat']) {
+        const rawJson = el.getAttribute(jsonAttr)?.trim();
+        if (!rawJson || rawJson.length > 8_000 || !rawJson.startsWith('{')) continue;
+        const hasTelegramKey = /telegram_username|telegram/iu.test(rawJson);
+        if (jsonAttr === 'data-settings' && !getWaWidgetHint() && !hasTelegramKey) continue;
+        try {
+          const parsedObj = JSON.parse(rawJson) as Record<string, unknown>;
+          for (const k of ['telephone', 'number', 'whatsapp', 'phone', 'phone_no']) {
+            const val = parsedObj[k];
+            if (typeof val === 'string' && val.trim().length >= 6 && getWaWidgetHint()) {
+              const waDigits = normalizeWhatsappDigits(val, countryHint);
+              if (waDigits) extraSocialCandidates.push(`https://wa.me/${waDigits.slice(1)}`);
+            }
+          }
+          for (const tk of ['telegram_username', 'telegram']) {
+            const tv = parsedObj[tk];
+            if (typeof tv === 'string') {
+              const handle = tv.trim().replace(/^@+/u, '').toLowerCase();
+              if (/^[a-z][a-z0-9_]{3,63}$/u.test(handle)) {
+                pushCompanyChannel({
+                  channel: 'telegram',
+                  value: `https://t.me/${handle}`,
+                  subjectVerified: isSubjectVerifiedByOrigin('telegram', input.sourceOrigin),
+                  messagingSourceContext: 'floating_widget',
+                  sourceUrl: input.pageUrl,
+                });
+              }
+            }
+          }
+        } catch {
+          // 忽略非 JSON 的 data-settings
+        }
+      }
     }
     const onclickAttr = el.getAttribute('onclick')?.trim();
     if (onclickAttr) {
@@ -8165,7 +8747,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       }
     }
 
-    if (tag !== 'a' && tag !== 'area') continue;
+    if (tag !== 'a' && tag !== 'area' && !tag.includes('-')) continue;
     const rawHref = (el.getAttribute('href') ?? el.getAttribute('xlink:href'))?.trim();
     if (!rawHref) continue;
 
@@ -8213,7 +8795,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
         continue;
       }
 
-      const isWaLink = getWaWidgetHint() || /whats\s*app/iu.test(labelCtx);
+      const isWaLink = elementHasWhatsappHint(el) || /whats\s*app/iu.test(labelCtx);
       const isDualWaPhone =
         isWaLink &&
         /(?<![\p{L}\p{N}_])(?:tel\.?|phone|telefon|t[ée]l\.?|switchboard|main|zentrale)(?![\p{L}\p{N}_])/iu.test(
@@ -8235,7 +8817,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
             footerAncestor ?? el.parentElement ?? el,
             labelCtx,
           )
-        : lineHasPersonCtx(labelCtx) || elementHasNeighborPersonContext(el);
+        : lineHasPersonCtx(labelCtx) ||
+          elementHasNeighborPersonContext(el) ||
+          hasExplicitHonorificNamedPersonNearEnd(labelCtx);
       if (nearPerson) {
         personalOrDroppedPhoneE164s.add(parsed.e164);
       }
@@ -8244,14 +8828,14 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           personalOrAmbiguousWhatsapps.add(parsed.e164.toLowerCase());
         } else {
           companyWhatsappValues.add(parsed.e164.toLowerCase());
-          if (inDocFooter || COMPANY_WHATSAPP_LABEL_RE.test(labelCtx)) {
+          if (inDocFooter || hasExplicitCorporateMessagingLabel(`${labelCtx} ${headingCtx}`)) {
             companyOwnedExplicitWaE164s.add(parsed.e164);
           }
           pushCompanyChannel({
             channel: 'whatsapp',
             value: parsed.e164,
             subjectVerified: isSubjectVerifiedByOrigin('whatsapp', input.sourceOrigin),
-            messagingSourceContext: resolveMessagingSourceContext(el, labelCtx),
+            messagingSourceContext: resolveMessagingSourceContext(el, labelCtx, headingCtx),
             sourceUrl: input.pageUrl,
           });
         }
@@ -8382,7 +8966,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
         ) {
           const directAnchorMatch =
             EXTERNAL_SUPPLIER_PORTAL_ANCHOR_RE.test(anchorText) ||
-            EXTERNAL_SUPPLIER_PORTAL_ANCHOR_RE.test(anchorTitle);
+            EXTERNAL_SUPPLIER_PORTAL_ANCHOR_RE.test(anchorTitle) ||
+            EXTERNAL_SUPPLIER_PORTAL_HOST_OR_PATH_RE.test(resolved);
           let contextMatch = false;
           if (!directAnchorMatch && isProcurementOrTenderPage && EXTERNAL_SUPPLIER_GENERIC_CTA_RE.test(anchorText)) {
             const ctxEl = closestByTags(el, CLOSEST_PROCUREMENT_CTX_TAGS);
@@ -8587,7 +9172,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           channel: 'whatsapp',
           value: waHit.value,
           subjectVerified: isSubjectVerifiedByOrigin('whatsapp', input.sourceOrigin),
-          messagingSourceContext: resolveMessagingSourceContext(el, lineText),
+          messagingSourceContext: resolveMessagingSourceContext(el, lineText, blockHeadingCtx),
           sourceUrl: input.pageUrl,
         });
         if (waHit.dualPhone && waHit.phone && waHit.phone.phoneType !== 'mobile' && !lineNearPerson) {
@@ -8618,16 +9203,58 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
 
       // 公司文本 IM 句柄（WeChat / Telegram / LINE / Zalo / Viber / KakaoTalk）与未加超链接的裸官方 URL
       const imHandlesFound = extractTextImHandles(lineText, { countryHint });
+      // 跨行标签型 Zalo（如 `Phone/Zalo:` 换行后接纯号码 `0900.111.222`）
+      if (
+        imHandlesFound.length === 0 &&
+        li + 1 < cleanedLines.length &&
+        /(?:^|[\s/|·•])(?:phone\s*\/\s*)?zalo(?:\s*(?:oa|hotline))?\s*[:：]\s*$/iu.test(lineText)
+      ) {
+        const nextZaloCanon = canonicalizeZaloNumericSegment(cleanedLines[li + 1]!);
+        if (nextZaloCanon && nextZaloCanon.length <= 15) {
+          imHandlesFound.push({ channel: 'zalo', value: `https://zalo.me/${nextZaloCanon}` });
+        }
+      }
       if (imHandlesFound.length > 0 && !getLineNearPerson()) {
+        const blockHasCompanySocialLabel = cleanedLines.some((cl) =>
+          /\b(?:fanpage|facebook|youtube|tiktok|instagram|linkedin|hotline|h[ỗo]\s*tr[ợo]|khi[ếe]u\s*n[ạa]i)\b/iu.test(
+            cl,
+          ),
+        );
         for (const im of imHandlesFound) {
           if (personalHandlesToBlockFromCompany.has(im.value.toLowerCase())) continue;
+          const isOfficialIm = isUnambiguousOfficialAccount({
+            channel: im.channel,
+            value: im.value,
+            ambiguousSubject: false,
+          });
+          const resolvedMsgCtx =
+            isOfficialIm || blockHasCompanySocialLabel
+              ? 'corporate_channel_label'
+              : resolveMessagingSourceContext(el, lineText, blockHeadingCtx);
           pushCompanyChannel({
             channel: im.channel,
             value: im.value,
             subjectVerified: isSubjectVerifiedByOrigin(im.channel, input.sourceOrigin),
-            messagingSourceContext: resolveMessagingSourceContext(el, lineText),
+            messagingSourceContext: resolvedMsgCtx,
             sourceUrl: input.pageUrl,
           });
+        }
+      }
+      // 文档级页脚内显式 `Twitter: @handle` / `X: @handle`（绝不触碰正文作者简介）
+      if (elInDocFooter && !getLineNearPerson()) {
+        const footerXMatch = /(?<![\p{L}\p{N}_])(?:twitter|x)\s*[:：]\s*@([A-Za-z0-9_]{2,30})\b/iu.exec(
+          lineText,
+        );
+        if (footerXMatch?.[1]) {
+          const xVal = `https://x.com/${footerXMatch[1].toLowerCase()}`;
+          if (!personalHandlesToBlockFromCompany.has(xVal)) {
+            pushCompanyChannel({
+              channel: 'x',
+              value: xVal,
+              subjectVerified: isSubjectVerifiedByOrigin('x', input.sourceOrigin),
+              sourceUrl: input.pageUrl,
+            });
+          }
         }
       }
       PLAIN_TEXT_SOCIAL_IM_URL_RE.lastIndex = 0;
@@ -8653,9 +9280,13 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           social.channel === 'zalo' ||
           social.channel === 'viber' ||
           social.channel === 'kakao';
+        const isOfficialSocial = isUnambiguousOfficialAccount(social);
         if (social.channel === 'whatsapp') {
           companyWhatsappValues.add(social.value.toLowerCase());
-          if (social.value.startsWith('+') && (elInDocFooter || COMPANY_WHATSAPP_LABEL_RE.test(lineText))) {
+          if (
+            social.value.startsWith('+') &&
+            (elInDocFooter || hasExplicitCorporateMessagingLabel(`${lineText} ${blockHeadingCtx}`))
+          ) {
             companyOwnedExplicitWaE164s.add(social.value);
           }
         }
@@ -8664,7 +9295,11 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           value: social.value,
           subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
           ...(isMessaging
-            ? { messagingSourceContext: resolveMessagingSourceContext(el, lineText) }
+            ? {
+                messagingSourceContext: isOfficialSocial
+                  ? 'corporate_channel_label'
+                  : resolveMessagingSourceContext(el, lineText, blockHeadingCtx),
+              }
             : {}),
           sourceUrl: input.pageUrl,
         });
@@ -8698,6 +9333,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
               : undefined;
             for (const m of phoneMatches) {
               const rawCand = m[0].trim();
+              if (isAddressHouseAndPostalSpan(lineText, m.index, m.index + m[0].length, rawCand)) {
+                continue;
+              }
               const rawBefore = lineText.slice(Math.max(0, m.index - 40), m.index);
               const rawAfter = lineText.slice(
                 m.index + rawCand.length,
@@ -8725,9 +9363,13 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
                   ? { ...parsedBase, phoneExt: nextLineExt }
                   : parsedBase;
 
-              // 单行混排分段检查（如 `Main Office: +84 ... | 0987.029.502 (Ms. Châu)`）
+              // 单行混排分段检查（如 `Main Office: +84 ... | 0987.029.502 (Ms. Châu)` 或长句末 `an Herrn Thomas Weber unter +49...`）
               const segSlice = `${before} ${rawCand} ${after}`.trim();
-              if (!hasExplicitCorporateOrDepartmentPhoneLabel(before) && hasBroadPersonNameInText(segSlice)) {
+              const rawBefore120 = lineText.slice(Math.max(0, m.index - 120), m.index);
+              if (
+                (!hasExplicitCorporateOrDepartmentPhoneLabel(before) && hasBroadPersonNameInText(segSlice)) ||
+                hasExplicitHonorificNamedPersonNearEnd(rawBefore120)
+              ) {
                 personalOrDroppedPhoneE164s.add(parsed.e164);
                 continue;
               }
@@ -8950,12 +9592,25 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
 
   const sharedPhoneKeysToStrip = new Set<string>();
   const sharedPhoneE164s = new Set<string>();
+  const singlePersonHotlineMobileKeys = new Set<string>();
+  const singlePersonHotlineMobileE164s = new Set<string>();
   for (const [k, count] of phoneCardCounts.entries()) {
     const sample = phoneCardSamples.get(k)!;
     const isSharedAcrossCards = count >= 2;
     const isCompanySwitchboard =
       companySwitchboardKeys.has(k) ||
       (!sample.phoneExt && companySwitchboardE164s.has(sample.value));
+    // 2026-12-10 负责人决定第 1 条：仅挨着 1 名具名自然人的手机号，即使同时出现在页脚/悬浮按钮/JSON-LD 等公司热线位置，
+    // 仍挂在该人名下（加密存储）并标 `alsoCompanyHotline`，绝不剥离或泄漏进明文公司渠道；多人共用（count >= 2）才剥离。
+    const isSinglePersonMobileAlsoHotline =
+      sample.phoneType === 'mobile' && !sample.phoneExt && !isSharedAcrossCards;
+    if (isSinglePersonMobileAlsoHotline) {
+      if (isCompanySwitchboard) {
+        singlePersonHotlineMobileKeys.add(k);
+        singlePersonHotlineMobileE164s.add(sample.value);
+      }
+      continue;
+    }
     const isSoloOwnMobile =
       isSingleSoloProprietorPage &&
       sample.phoneType === 'mobile' &&
@@ -8984,12 +9639,28 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     }
   }
 
+  // 统计所有被单人独占保留（且未跨卡共用）的手机号集合，供 WhatsApp 与阶段 3B 派生 IM 归属联动
+  const keptSinglePersonMobileE164s = new Set<string>();
+  for (const [k, count] of phoneCardCounts.entries()) {
+    const sample = phoneCardSamples.get(k)!;
+    if (count === 1 && sample.phoneType === 'mobile' && !sample.phoneExt && !sharedPhoneKeysToStrip.has(k)) {
+      keptSinglePersonMobileE164s.add(sample.value);
+    }
+  }
+
   const sharedWhatsappsToStrip = new Set<string>();
+  const singlePersonHotlineWhatsapps = new Set<string>();
   for (const [wk, count] of whatsappCardCounts.entries()) {
+    const rawWa = whatsappRawByKey.get(wk);
+    if (count === 1 && rawWa && keptSinglePersonMobileE164s.has(rawWa)) {
+      if (companyWhatsappValues.has(wk) || companySwitchboardE164s.has(rawWa)) {
+        singlePersonHotlineWhatsapps.add(wk);
+      }
+      continue;
+    }
     if (count >= 2 || companyWhatsappValues.has(wk)) {
       sharedWhatsappsToStrip.add(wk);
       personalOrAmbiguousWhatsapps.delete(wk);
-      const rawWa = whatsappRawByKey.get(wk);
       if (rawWa) {
         if (rawWa.startsWith('+')) companyOwnedExplicitWaE164s.add(rawWa);
         pushCompanyChannel({
@@ -8998,7 +9669,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           subjectVerified: isSubjectVerifiedByOrigin('whatsapp', input.sourceOrigin),
           messagingSourceContext: companyWhatsappValues.has(wk)
             ? 'document_footer'
-            : 'generic_page_text',
+            : 'shared_across_cards',
           sourceUrl: input.pageUrl,
         });
       }
@@ -9015,18 +9686,30 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
               phoneType: p.phoneType ?? 'unknown',
               ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
               isDirectOrMobile: p.phoneType === 'mobile' || Boolean(p.phoneExt),
+              ...(p.phoneAlsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
             },
           ]
         : []),
       ...(p.additionalPhones ?? []),
     ];
-    const keptPhones = allP.filter(
-      (ph) => !sharedPhoneKeysToStrip.has(`${ph.value}|${ph.phoneExt ?? ''}`),
-    );
+    const keptPhones = allP
+      .filter((ph) => !sharedPhoneKeysToStrip.has(`${ph.value}|${ph.phoneExt ?? ''}`))
+      .map((ph) => {
+        const k = `${ph.value}|${ph.phoneExt ?? ''}`;
+        return singlePersonHotlineMobileKeys.has(k)
+          ? { ...ph, alsoCompanyHotline: true }
+          : ph;
+      });
     const nextPrimary = keptPhones[0];
     const nextAdditional = keptPhones.slice(1);
     const nextWhatsapp =
       p.whatsapp && !sharedWhatsappsToStrip.has(p.whatsapp.toLowerCase()) ? p.whatsapp : undefined;
+    const nextWhatsappHotline = Boolean(
+      nextWhatsapp &&
+        (p.whatsappAlsoCompanyHotline ||
+          singlePersonHotlineWhatsapps.has(nextWhatsapp.toLowerCase()) ||
+          singlePersonHotlineMobileE164s.has(nextWhatsapp)),
+    );
 
     const hasSignal =
       Boolean(p.title) ||
@@ -9044,8 +9727,10 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       ...(p.email ? { email: p.email } : {}),
       ...(nextPrimary ? { phone: nextPrimary.value, phoneType: nextPrimary.phoneType } : {}),
       ...(nextPrimary?.phoneExt ? { phoneExt: nextPrimary.phoneExt } : {}),
+      ...(nextPrimary?.alsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
       ...(nextAdditional.length > 0 ? { additionalPhones: nextAdditional } : {}),
       ...(nextWhatsapp ? { whatsapp: nextWhatsapp } : {}),
+      ...(nextWhatsappHotline ? { whatsappAlsoCompanyHotline: true } : {}),
       ...(p.linkedin ? { linkedin: p.linkedin } : {}),
       ...(p.xing ? { xing: p.xing } : {}),
       ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
@@ -9056,10 +9741,13 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
 
   // 阶段 3B：
   // 1) 防单人个人直连 WhatsApp/手机号（混编号段如 MX/US 的 `unknown` 号码）同时通过页头 tel: 漏入公司 phone；
-  // 2) 派生渠道跟随号码归属：凡号码已判为个人（挂人、在人员卡观察到、或因人员上下文丢弃）且未同时出现在公司上下文/多人共用集合，
-  //    其派生的 `wa.me/<号>`、`zalo.me/<号>`、Viber、Telegram 电话链、LINE/Kakao 号码句柄一律不进公司渠道！
+  // 2) 派生渠道跟随号码归属：
+  //    a) 凡由单人独占保留的手机号（含同时出现在公司热线位置的单人手机），其派生的 `wa.me` / `zalo.me` / Viber 等一律从公司渠道剥离并挂回该唯一自然人（标 alsoCompanyHotline）；
+  //    b) 其余已判为个人且未同时出现在公司上下文/多人共用集合的号码，其派生 IM 同样不进公司渠道。
   const confirmedSinglePersonPhones = new Set<string>();
-  for (const p of reconciledPeople) {
+  const uniqueSingleMobileOwnerByE164 = new Map<string, number>();
+  for (let pi = 0; pi < reconciledPeople.length; pi += 1) {
+    const p = reconciledPeople[pi]!;
     if (p.whatsapp && p.whatsapp.startsWith('+')) {
       confirmedSinglePersonPhones.add(p.whatsapp);
       personalOrDroppedPhoneE164s.add(p.whatsapp);
@@ -9068,9 +9756,15 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       if ((p.phoneType === 'mobile' || p.phoneType === 'unknown') && !p.phoneExt) {
         confirmedSinglePersonPhones.add(p.phone);
       }
+      if (p.phoneType === 'mobile' && !p.phoneExt && keptSinglePersonMobileE164s.has(p.phone)) {
+        uniqueSingleMobileOwnerByE164.set(p.phone, pi);
+      }
       if (!p.phoneExt) personalOrDroppedPhoneE164s.add(p.phone);
     }
     for (const ap of p.additionalPhones ?? []) {
+      if (ap.phoneType === 'mobile' && !ap.phoneExt && keptSinglePersonMobileE164s.has(ap.value)) {
+        uniqueSingleMobileOwnerByE164.set(ap.value, pi);
+      }
       if (!ap.phoneExt) personalOrDroppedPhoneE164s.add(ap.value);
     }
   }
@@ -9085,9 +9779,10 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const personalOnlyPhoneE164s = new Set<string>();
   for (const e164 of personalOrDroppedPhoneE164s) {
     if (
-      !companySwitchboardE164s.has(e164) &&
-      !sharedPhoneE164s.has(e164) &&
-      !companyOwnedExplicitWaE164s.has(e164)
+      uniqueSingleMobileOwnerByE164.has(e164) ||
+      (!companySwitchboardE164s.has(e164) &&
+        !sharedPhoneE164s.has(e164) &&
+        !companyOwnedExplicitWaE164s.has(e164))
     ) {
       personalOnlyPhoneE164s.add(e164);
     }
@@ -9120,6 +9815,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     return null;
   };
 
+  const enforceMessagingWhitelist = input.enforceMessagingWhitelist !== false;
   const filteredCompanyChannels = companyChannels.filter((ch) => {
     if (
       ch.channel === 'phone' &&
@@ -9131,11 +9827,62 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       return false;
     }
     const derivedE164 = extractDerivedPhoneE164FromChannel(ch);
+    if (derivedE164 && uniqueSingleMobileOwnerByE164.has(derivedE164)) {
+      const ownerIdx = uniqueSingleMobileOwnerByE164.get(derivedE164)!;
+      const owner = reconciledPeople[ownerIdx]!;
+      const isAlsoHotline =
+        companySwitchboardE164s.has(derivedE164) ||
+        companyOwnedExplicitWaE164s.has(derivedE164) ||
+        isVerifiedCorporateMessagingContext(ch.messagingSourceContext);
+      if (ch.channel === 'whatsapp') {
+        if (!owner.whatsapp) {
+          reconciledPeople[ownerIdx] = {
+            ...owner,
+            whatsapp: ch.value,
+            ...(isAlsoHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+          };
+        } else if (isAlsoHotline && !owner.whatsappAlsoCompanyHotline && owner.whatsapp.toLowerCase() === ch.value.toLowerCase()) {
+          reconciledPeople[ownerIdx] = { ...owner, whatsappAlsoCompanyHotline: true };
+        }
+        personalOrAmbiguousWhatsapps.add(ch.value.toLowerCase());
+      } else if (
+        ch.channel === 'zalo' ||
+        ch.channel === 'viber' ||
+        ch.channel === 'telegram' ||
+        ch.channel === 'line' ||
+        ch.channel === 'kakao'
+      ) {
+        const curPts = [...(owner.additionalPoints ?? [])];
+        const existsIdx = curPts.findIndex(
+          (pt) => pt.type === ch.channel && pt.value.toLowerCase() === ch.value.toLowerCase(),
+        );
+        if (existsIdx < 0) {
+          curPts.push({
+            type: ch.channel as PersonAdditionalPointType,
+            value: ch.value,
+            ...(isAlsoHotline ? { alsoCompanyHotline: true } : {}),
+          });
+          reconciledPeople[ownerIdx] = { ...owner, additionalPoints: curPts };
+        } else if (isAlsoHotline && !curPts[existsIdx]!.alsoCompanyHotline) {
+          curPts[existsIdx] = { ...curPts[existsIdx]!, alsoCompanyHotline: true };
+          reconciledPeople[ownerIdx] = { ...owner, additionalPoints: curPts };
+        }
+      }
+      personalOrAmbiguousImValues.add(ch.value.toLowerCase());
+      return false;
+    }
     if (derivedE164 && personalOnlyPhoneE164s.has(derivedE164)) {
       if (ch.channel === 'whatsapp') {
         personalOrAmbiguousWhatsapps.add(ch.value.toLowerCase());
       }
       personalOrAmbiguousImValues.add(ch.value.toLowerCase());
+      return false;
+    }
+    if (
+      enforceMessagingWhitelist &&
+      COMPANY_MESSAGING_CHANNEL_KINDS.has(ch.channel) &&
+      !isVerifiedCorporateMessagingContext(ch.messagingSourceContext)
+    ) {
       return false;
     }
     return true;
@@ -9188,6 +9935,12 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       : {}),
     ...(personalOrAmbiguousImValues.size > 0
       ? { personalOrAmbiguousImValues: [...personalOrAmbiguousImValues] }
+      : {}),
+    ...(personalOnlyPhoneE164s.size > 0
+      ? { personalOrDroppedPhoneE164s: [...personalOnlyPhoneE164s] }
+      : {}),
+    ...(companySwitchboardE164s.size > 0
+      ? { companyHotlinePhoneE164s: [...companySwitchboardE164s] }
       : {}),
   };
 }
@@ -9475,6 +10228,8 @@ export function extractStructuredChannelsAndPeopleFromHtml(
         pageKind: input.pageKind,
         maxElapsedMs,
         maxWorkUnits,
+        enforceMessagingWhitelist: input.enforceMessagingWhitelist,
+        rawHtmlForPluginConfig: input.html,
       },
       { budget, htmlChars },
     );

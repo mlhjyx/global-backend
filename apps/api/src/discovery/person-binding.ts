@@ -544,9 +544,11 @@ export function carriesChannel(person: PersonObservation, channel: PersonalChann
     if (p.type !== channel.type) return false;
     const pointNorm = normalizedChannel(p.type, p.value);
     if (pointNorm !== channelNorm) return false;
-    if (channel.type === 'phone' && incomingExt) {
+    if (channel.type === 'phone') {
       const existingExt = normalizeContactPhoneExt(p.phoneExt);
-      if (existingExt && existingExt !== incomingExt) return false;
+      // 缺口 3：同总机主号「有分机 vs 无分机」或「不同分机」互不等价，防止库内裸总机误占新分机员工的 claimedBy
+      if (incomingExt && existingExt !== incomingExt) return false;
+      if (!incomingExt && existingExt) return false;
     }
     return true;
   });

@@ -27,6 +27,7 @@ export type CompanyChannelPhoneSourceContext =
   | 'footer_or_address'
   | 'impressum'
   | 'corporate_switchboard_label'
+  | 'floating_widget'
   | 'registry'
   | 'tender'
   | 'trade_fair'
@@ -92,6 +93,7 @@ const ALL_SOURCE_CONTEXTS: ReadonlySet<string> = new Set<CompanyChannelPhoneSour
   'footer_or_address',
   'impressum',
   'corporate_switchboard_label',
+  'floating_widget',
   'registry',
   'tender',
   'trade_fair',
@@ -107,6 +109,7 @@ const CORPORATE_SOURCE_CONTEXTS: ReadonlySet<CompanyChannelPhoneSourceContext> =
   'footer_or_address',
   'impressum',
   'corporate_switchboard_label',
+  'floating_widget',
   'registry',
   'tender',
   'trade_fair',
@@ -124,9 +127,125 @@ const REJECTED_PHONE_TYPE_REASONS: Readonly<
 });
 
 const PHONE_TRAILING_EXTENSION_RE =
-  /(?:;\s*(?:ext|isub|phone-context)=[^;\s]*|\s*(?:(?:ext|ex|extension|app|dw|durchwahl|int|ramal)\.?\s*|x\s*|#\s*)\d{1,6})\s*$/iu;
+  /(?:;\s*(?:ext|isub|phone-context)=[^;\s]*|\s*(?:(?:ext|ex|extension|app|int|ramal)\.?\s*|x\s*|#\s*)\d{1,6})\s*$/iu;
 
-const CLEAN_PHONE_CHARS_RE = /^[\d+\s().\-–—]+$/u;
+const CLEAN_PHONE_CHARS_RE = /^[\d+\s().\-–—/]+$/u;
+const MISSING_PLUS_TRUNK_ZERO_RE = /^([1-9]\d{0,2})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*(.+)$/u;
+const NANP_TWO_DIGIT_CC_PAREN_RE = /^\(([1-9]\d)\)\s*([0-9].+)$/u;
+const STANDARD_NANP_FORMAT_RE = /^\(?[2-9]\d{2}\)?[-.\s]\d{3}[-.\s]\d{4}$/u;
+
+/**
+ * 统一电话基础串规范化（规则路径、电话守卫与模型核对器共用）：
+ * - 统一 `++`、`+ `、`(+CC)`、`(00CC)`、`00` 为标准 `+<CC>`；
+ * - 去掉国际写法里的国内长途前缀 `(0)`（例如 `+49 (0) 821 …` → `+49 821 …`，保留意大利 +39 / 圣马力诺 +378 闭号方案）。
+ */
+export function normalizePhoneBaseForParsing(base: string): string {
+  return base
+    .normalize('NFKC')
+    .trim()
+    .replace(/^(?:tel|callto)\s*:\s*/iu, '')
+    .trim()
+    .replace(/^\+{2,}\s*/u, '+')
+    .replace(/^\(\s*\+{1,2}\s*(\d{1,3})\s*\)/u, '+$1')
+    .replace(/^\(\s*00\s*([1-9]\d{0,2})\s*\)/u, '+$1')
+    .replace(/^\+\s+(?=\d)/u, '+')
+    .replace(/^00[\s.\-–—]*(?=[1-9])/u, '+')
+    .replace(/^(\+(?!39(?:\D|$)|378(?:\D|$))\d{1,3})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*/u, '$1 ')
+    .replace(/[–—]/gu, '-')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * 统一电话解析核心（规则路径、模型路径与公司电话守卫共用同一套口径）：
+ * 1. 带 `+` 国家码的号码严格照用自带国家码，不传页面 `countryHint`；
+ * 2. 缺 `+` 但写作 `<CC> (0) <rest>`（如 `49 (0) 821 / 46046-36`）直接按国际号剥 `(0)` 解析；
+ * 3. 在 US/CA 页面上遇到两位数括号前缀 `(<XX>) <rest>`（如 `(65) 6844 2504`，NANP 区号必为 3 位），优先按国际国家码 `+<XX>` 校验；
+ * 4. 其余无 `+` 号码按页面 `countryHint` 解析；若在 `countryHint` 下无效（非 `isValid()`）且非 `0` 开头、非标准 NANP 3-3-4 形态，再尝试国际号解析；
+ * 5. 兼容墨西哥历史 `+52 1 <10位>` 移动号写法。
+ */
+export function parseNormalizedPhoneNumber(
+  cleanedBase: string,
+  countryHint?: CountryCode,
+): ReturnType<typeof parsePhoneNumberFromString> {
+  if (!cleanedBase || !CLEAN_PHONE_CHARS_RE.test(cleanedBase)) return undefined;
+  if (cleanedBase.indexOf('+', 1) !== -1) return undefined;
+  const digitsOnly = cleanedBase.replace(/\D/gu, '');
+  if (digitsOnly.length < 7 || digitsOnly.length > 15) return undefined;
+
+  const hasPlus = cleanedBase.startsWith('+');
+  const safeParse = (candidate: string, hint?: CountryCode) => {
+    try {
+      return hint ? parsePhoneNumberFromString(candidate, hint) : parsePhoneNumberFromString(candidate);
+    } catch {
+      return undefined;
+    }
+  };
+
+  // 1) 号码自带 `+` 国家码：必须严格照用，不参考页面所在国家
+  if (hasPlus) {
+    let parsed = safeParse(cleanedBase);
+    if ((!parsed || !parsed.isPossible()) && /^\+521[1-9][0-9]{9}$/u.test(cleanedBase.replace(/[\s()./-]+/gu, ''))) {
+      parsed = safeParse(`+52${digitsOnly.slice(3)}`);
+    }
+    return parsed;
+  }
+
+  // 2) 缺 `+` 的国际 `(0)` 写法（如 `49 (0) 821 / 46046-36`）
+  const trunkZeroMatch = MISSING_PLUS_TRUNK_ZERO_RE.exec(cleanedBase);
+  if (trunkZeroMatch) {
+    const cc = trunkZeroMatch[1]!;
+    const rest = trunkZeroMatch[2]!;
+    const candidate = cc === '39' || cc === '378' ? `+${cc} 0${rest}` : `+${cc} ${rest}`;
+    const intlParsed = safeParse(candidate);
+    if (intlParsed && intlParsed.isPossible() && intlParsed.isValid()) {
+      return intlParsed;
+    }
+  }
+
+  // 3) NANP (US/CA) 页面上的 2 位括号国际码（如 `(65) 6844 2504` / `(65) 9186 3164`）：NANP 区号固定 3 位
+  if (countryHint === 'US' || countryHint === 'CA') {
+    const twoDigitCc = NANP_TWO_DIGIT_CC_PAREN_RE.exec(cleanedBase);
+    if (twoDigitCc) {
+      const intlParsed = safeParse(`+${twoDigitCc[1]} ${twoDigitCc[2]}`);
+      if (intlParsed && intlParsed.isPossible() && intlParsed.isValid()) {
+        return intlParsed;
+      }
+    }
+  }
+
+  if (!countryHint) return undefined;
+
+  const parsed = safeParse(cleanedBase, countryHint);
+
+  // 4) 本地解析无效且非 0 开头、非标准 NANP 3-3-4 形态时，尝试带国家码的国际解析（如无 `+` 的 `498214604636`、`(886) 2 ...`）
+  if (
+    (!parsed || !parsed.isPossible() || !parsed.isValid()) &&
+    !cleanedBase.startsWith('0') &&
+    !((countryHint === 'US' || countryHint === 'CA') && STANDARD_NANP_FORMAT_RE.test(cleanedBase))
+  ) {
+    const intlCandidate = safeParse(`+${cleanedBase}`);
+    if (intlCandidate && intlCandidate.isPossible() && intlCandidate.isValid()) {
+      const cc = String(intlCandidate.countryCallingCode ?? '');
+      const startsWithCcToken =
+        Boolean(cc) &&
+        (cleanedBase.startsWith(`(${cc})`) ||
+          new RegExp(`^${cc}[\\s.\\-/]`, 'u').test(cleanedBase) ||
+          digitsOnly.length >= 11);
+      if (startsWithCcToken) {
+        return intlCandidate;
+      }
+    }
+  }
+
+  // 5) 墨西哥 2019 改制前移动号 `521 <10位>`
+  if ((!parsed || !parsed.isPossible()) && /^521[1-9][0-9]{9}$/u.test(digitsOnly)) {
+    const mxParsed = safeParse(`+52${digitsOnly.slice(3)}`);
+    if (mxParsed && mxParsed.isPossible()) return mxParsed;
+  }
+
+  return parsed;
+}
 
 // ---------------------------------------------------------------------------
 // 共享封闭清单：多语种手机/个人标签、传真标签、公司电话标签、人员职务与人名判断
@@ -189,7 +308,7 @@ const NON_PERSON_BUSINESS_OR_PLACE_WORD_RE =
   /(?<![\p{L}\p{N}_])(?:manufacturing|industries|industrial|solutions|systems|services|products|technologies|technology|energy|solar|engineering|group|holdings|enterprises|international|global|national|american|european|metals?|metalworks|fabrication|machining|plastics?|packaging|filtration|automation|supply|equipment|logistics|distribution|center|centre|division|plant|facility|factory|warehouse|building|plaza|tower|united|states|kingdom|canada|mexico|germany|france|italy|spain|brazil|australia|india|china|japan|usa|europe|asia|africa|americas?|latam|emea|apac|street|avenue|boulevard|road|drive|lane|way|parkway|highway|suite|floor|north|south|east|west|call|now|request|quote|email|us|home|menu|sidebar|search|login|register|submit|send|read|more|learn|view|click|here|get|touch|open|close|hours|telephone|phone|fax|toll|free|main|switchboard|reception|monday|tuesday|wednesday|thursday|friday|saturday|sunday|profiller|kesit|teklif|online)(?![\p{L}\p{N}_])/iu;
 
 const PERSON_NAME_HONORIFIC_RE =
-  /^(?:dr\.?|prof\.?|dipl\.?-ing\.?|herr|frau|mr\.?|mrs\.?|ms\.?|mme\.?|ing\.?)\s+/iu;
+  /^(?:dr\.?|prof\.?|dipl\.?-ing\.?|herrn?|frau|mr\.?|mrs\.?|ms\.?|mme\.?|monsieur|madame|ing\.?)\s+/iu;
 
 const PERSON_NAME_PARTICLE_RE = /^(?:von|van|de|del|della|da|di|du|la|le)$/iu;
 
@@ -494,19 +613,13 @@ export function resolveCompanyPhoneCountryHint(args: {
 
 function preparePhoneForParsing(raw: string): string | null {
   if (typeof raw !== 'string') return null;
-  const stripped = raw
+  const withoutExt = raw
     .normalize('NFKC')
     .trim()
-    .replace(/^tel:\s*/iu, '')
+    .replace(/^(?:tel|callto)\s*:\s*/iu, '')
     .replace(PHONE_TRAILING_EXTENSION_RE, '')
-    .trim()
-    .replace(/^\(\s*\+/u, '+')
-    .replace(/^(\+\d{1,3})\s*\)/u, '$1 ')
-    .replace(/^00\s*(?=[1-9])/u, '+')
-    .replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1 ')
-    .replace(/\//gu, ' ')
-    .replace(/\s+/gu, ' ')
     .trim();
+  const stripped = normalizePhoneBaseForParsing(withoutExt);
 
   if (!stripped || !CLEAN_PHONE_CHARS_RE.test(stripped)) return null;
   if (stripped.indexOf('+', 1) !== -1) return null;
@@ -526,18 +639,12 @@ export function canonicalizeCompanyChannelPhoneE164(
 ): string | null {
   const cleaned = preparePhoneForParsing(rawPhone);
   if (!cleaned) return null;
-  const hasCountryCode = cleaned.startsWith('+');
+  const hasCountryCode = cleaned.startsWith('+') || MISSING_PLUS_TRUNK_ZERO_RE.test(cleaned);
   const hint = normalizePhoneCountryHint(countryHint);
   if (!hasCountryCode && !hint) return null;
-  try {
-    const parsed = hasCountryCode
-      ? parsePhoneNumberFromString(cleaned)
-      : parsePhoneNumberFromString(cleaned, hint);
-    if (!parsed || !parsed.isPossible() || !parsed.isValid()) return null;
-    return parsed.number ?? null;
-  } catch {
-    return null;
-  }
+  const parsed = parseNormalizedPhoneNumber(cleaned, hint);
+  if (!parsed || !parsed.isPossible() || !parsed.isValid()) return null;
+  return parsed.number ?? null;
 }
 
 /**
@@ -574,20 +681,13 @@ export function evaluateCompanyChannelPhone(
     return reject('invalid_format');
   }
 
-  const hasCountryCode = cleaned.startsWith('+');
+  const hasCountryCode = cleaned.startsWith('+') || MISSING_PLUS_TRUNK_ZERO_RE.test(cleaned);
   const countryHint = normalizePhoneCountryHint(options?.countryHint);
   if (!hasCountryCode && !countryHint) {
     return reject('missing_country_hint');
   }
 
-  let parsed: ReturnType<typeof parsePhoneNumberFromString>;
-  try {
-    parsed = hasCountryCode
-      ? parsePhoneNumberFromString(cleaned)
-      : parsePhoneNumberFromString(cleaned, countryHint);
-  } catch {
-    return reject('unparseable');
-  }
+  const parsed = parseNormalizedPhoneNumber(cleaned, countryHint);
 
   if (!parsed) {
     return reject('unparseable');

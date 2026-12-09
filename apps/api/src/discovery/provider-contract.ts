@@ -338,6 +338,12 @@ export interface ContactDiscoveryResult {
    * INPI 的 NAF/成立日/人数档位/地址）。由 contact-discovery-core 在同一事务内按 F1 4 级权威合并落库。
    */
   companyAttributesPatch?: CompanyAttributesPatch;
+  /**
+   * N2M：本适配器在已核对页面（如 `/team`）确认归属到具体自然人名下的个人独占电话与渠道键，
+   * 供 `contact-discovery-core` 在入库前对其他适配器（如 `public_web`）的公司渠道做跨页二次扣减。
+   */
+  claimedPersonalPhoneE164s?: readonly string[];
+  claimedPersonalChannelKeys?: readonly string[];
 }
 
 /** 联系人发现的卖方上下文（用于买家角色分类；可选，缺省则通用分类）。 */
@@ -358,6 +364,15 @@ export interface ContactDiscoveryContext {
   offering?: string;
   /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时注入：复用的受治理邮箱验证器（用于图片 OCR 邮箱候选 VALID 校验）。 */
   imageOcrEmailVerifier?: import('./contact-image-ocr/pipeline').ContactImageEmailVerifier;
+  /** N2M：同公司跨适配器（public_web / decision_maker）内存级 `(canonicalUrl, htmlSha256)` 单飞去重缓存。 */
+  pageContactModelMemo?: Map<
+    string,
+    Promise<import('./page-person-contact-model-extractor').PageContactExtractionOutcome>
+  >;
+  /** N2M：同公司跨适配器共享的人员联系方式模型预算（10 块 / 4 页 / 150¢）。 */
+  companyPersonModelBudget?: import('./page-person-contact-model-extractor').CompanyPersonContactModelBudget;
+  /** N2M：单次 L2 运行级共享的人员联系方式模型预算（120 块 / 1,500¢）。 */
+  runPersonModelBudget?: import('./page-person-contact-model-extractor').RunPersonContactModelBudget;
 }
 
 /**

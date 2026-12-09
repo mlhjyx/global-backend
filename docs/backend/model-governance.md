@@ -1,6 +1,6 @@
 # 模型任务登记与改动规则
 
-[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 19 个注册任务及 45 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类与名录会员明细模型兜底目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
+[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 20 个注册任务及 46 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
 
 ## 新增或修改
 
@@ -46,6 +46,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | S6-B2 名录卡片 | 启用 `DIRECTORY_CARD_EVIDENCE_ENABLED=1` 时，先只读 DOM 判定整条查询：每页名录正文的外站域名至少 90% 落在识别出的卡里、且有卡绑定官网，才按段提交成员文本及经检查的同卡官网链接，结构完整的段不调模型；任一页不满足时，整条查询沿用关闭开关时的整页输入。 | 使用现有 `prompt-v1` 模板与路由 | 固定名录页离线回放。关闭开关恢复整页输入。 |
 | S6-⑧ 方案 B 基础件（PR-B1） | 新登记 `discovery.extract_directory_members`（`prompt-v1`，投影 `discovery-extract-directory-members/v1`，`PERSONAL_DATA`，`cacheable: false`），投影仅接收逐字校验通过的成员结果与无明文丢弃摘要（对未校验原始输出 fail-closed）；当前仅登记，未接入 `directory.provider.ts`，多分块投影的 DSR 擦除与主体绑定强制检查列为 PR-B3 接线前置条件。 | 推理档可配置路由（候选 `gpt-6.2-sol` / `claude-sonnet-5-5`，PR-B3 录制对比后显式定型主选模型，不依赖默认 `deepseek-flash`），显式 `reasoningEffort: 'low'` | 离线对抗验证（含审查回归与 ReDoS）及 `devset-v5` 62 页真值模拟校验，未发起真实模型调用。未接线状态下回退只需撤销本 PR。 |
 | S6-⑧ 方案 B 接线（PR-B3） | 在 `directory.provider.ts` 接入 `discovery.extract_directory_members`（由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 控制），经 `transformOutput` 在持久投影前强制执行 `buildVerifiedDirectoryMembersModelResult` 逐字校验（首轮 schema 失败仅留内存修复、持久层只写 SHA-256 与长度摘要，禁止原文明文落库），支持按页混合判定、同名严格去重与可靠卡片规则优先合并、多页名录翻页与探测异常回退、传真图标与上下文校验，以及全块失败单页降级回旧路径（部分块失败保留成功块并标记 `truncated`）；单分块收紧至 `<=10,000` 字符与 `<=25` 成员，单页硬上限 8 分块（并发 2）、单查询硬上限 16 分块（并发 4），按 token 用量与单价累计触达单页 200¢ / 单查询 400¢ 时停发后续波次，开开关时查询时间窗 600s（4 波次 × P95 136.2s + 抓取/探测余量，位于 Temporal 15m `startToCloseTimeout` 与 30s 活动心跳内；关开关维持 45s 不变），不改全局 `MODEL_GATEWAY_STREAM_CHAT_COMPLETIONS`。 | 沿用 `prompt-v1`，默认主模型定型为 `gpt-6.2-sol`（`reasoningEffort: 'low'`，专属超时 `primaryAttemptTimeoutMs=260s` / `timeoutMs=290s`，覆盖实测最长 224.5s 且 `<=300s`），本 PR 禁用跨通道自动回退到 Claude（Anthropic `output_config.format` 迁移单列后续 PR）。 | 62 页 devset-v5 同代码版本 v1/v2 离线回放对照、116 页关闭态逐字节一致、多页翻页/探测异常/费用波次熔断/对抗合成用例及一次性 PG16 端到端物化与修复无明文落库验证。关闭环境变量开关即可一键回退。 |
+| N2M 官网人员联系方式模型识别 | 新登记并接入 `discovery.extract_page_person_contacts`（`prompt-v1`，投影 `discovery-extract-page-person-contacts/v1`，`PERSONAL_DATA`，`cacheable: false`），由默认关闭开关 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 控制，接入官网 `public-web` 与 `decision-maker`（名录路径保持现状留作后续）。提示词与输出结构按 2026-12-10 口径编写（单人归属+`also_company_hotline` 标记、6 类派生 IM 一致性、多人页面按行/列/卡严格隔离、员工直线归属、个体户/法定代表人与作者简介个人社媒）；采用规则 DOM 切块（`<=3,600` 字符 / `<=16` 原子块，支持两列竖排 KV 表格按人拆分与 CSS 传真标记）、模型识别、只否决不升级的确定性核对（R0 同原子块共现 + 跨他人信息块否决 + 跨切块同号主归属与 6 类派生 IM 跟随合并 + 公司渠道规范键全量扣减）与方式 A 组装；关闭、未触发或网关失败时退回 5 类白名单安全态（人级电话与 IM 为 0）；同步收紧 L1 流式白名单并补强 `#1350` 同名防误并。 | 默认主模型 `gpt-6.2-sol`（`reasoningEffort: 'low'`，专属超时 `primaryAttemptTimeoutMs=120s` / `timeoutMs=150s`，单块 `maxCostCents=15`），禁用跨通道自动切 Claude，支持 `MODEL_PERSON_CONTACTS_EXTRACT_MODEL` / `MODEL_ACQUISITION_TASK_MODELS` 覆盖；单页 `6` 块（并发 `2`）/`90¢`、单公司 `10` 块/`4` 页/`150¢`、单运行 `120` 块/`1,500¢`；开开关时官网单源时钟放宽至 `150s`/`210s`（关闭维持 `90s`/`180s`）。 | 旧缓存离线复测（`dev/dev2/dev3` 180 页 + `dev5` 60 页）、对抗用例、开关关闭与网关失败回退验证及一次性 PG16 端到端加密落库/零缓存/同名不误并验证；新提示词需经全部 5 个开发集（300 页）真实调用评测与主控终验后开开关。将 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 置回 `false` 重启 Worker 即可秒级回退。 |
 
 ## 数据去向索引
 
@@ -56,7 +57,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | 卖方公司资料与业务策略 | 1–4、6–13、29、31 | 模型网关。结构化修复沿用父任务路由。 |
 | 卖方私有文件与整页图片 | 5、39–41 | 图像分析经模型网关。文档解析使用 Docling，源码默认走本地端点。 |
 | 买方公司资料与公开整页 | 14–26、31、42–44 | 文本任务经模型网关，探索轮的搜索工具由 ToolBroker 调用，公开 PDF 经 Docling。 |
-| 具名联系人与个人数据 | 27、28、31、45 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45 固定关闭结果缓存（`cacheable=false`），由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 控制。 |
+| 具名联系人与个人数据 | 27、28、31、45、46 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45、46 固定关闭结果缓存（`cacheable=false`），分别由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 与 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 控制。 |
 | 买方回信原文 | 30 | 当前仅登记，启用时须重新核对输入和出口。 |
 | 向量化文本分块与检索词 | 32–38 | 源码默认经本机模型网关请求本地嵌入模型。第 38 项传固定探活文本。 |
 

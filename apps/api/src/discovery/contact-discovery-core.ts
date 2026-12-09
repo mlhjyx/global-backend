@@ -2,6 +2,8 @@ import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } f
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
 import {
+  L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS,
+  L2_CONTACT_SOURCE_MODEL_WALL_MS,
   L2_CONTACT_SOURCE_TIMEOUT_MS,
   L2_CONTACT_SOURCE_WALL_MS,
 } from '../execution-limits/execution-envelope';
@@ -97,6 +99,14 @@ import { assertActiveDiscoveryContext } from '../temporal/customer-command.repos
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-authority.service';
 import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
+import {
+  createCompanyPersonContactModelBudget,
+  createRunPersonContactModelBudget,
+  personContactModelExtractEnabled,
+  type PageContactExtractionOutcome,
+  type RunPersonContactModelBudget,
+} from './page-person-contact-model-extractor';
+import { normDigits, normEvalName } from './page-person-contact-verifier';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import {
@@ -128,11 +138,15 @@ const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
 ] as const);
 type ContactDiscoveryReceiptProducer =
   | (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number]
-  | 'smtp.rcpt_probe';
+  | 'smtp.rcpt_probe'
+  | 'discovery.extract_page_person_contacts';
 
 function contactReceiptProducer(producerId: string): producerId is ContactDiscoveryReceiptProducer {
   // S9：回执白名单跟随开关，开关关闭时行为与 main 一致。
   if (producerId === 'smtp.rcpt_probe') return contactImageOcrEnabled();
+  if (producerId === 'discovery.extract_page_person_contacts') {
+    return personContactModelExtractEnabled();
+  }
   return CONTACT_DISCOVERY_RECEIPT_PRODUCERS.includes(
     producerId as (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number],
   );
@@ -159,6 +173,8 @@ export interface ContactDiscoveryCoreInput {
   audit: ContactDiscoveryAudit;
   /** 可选同次运行内上游已抓取的首页 HTML 快照（仅内存复用，不落库），避免 L2 重复抓首页。 */
   prefetchedHomepage?: import('./web-origin').PrefetchedHomepageResult;
+  /** N2M：单次 L2 运行级共享的人员联系方式模型预算（120 块 / 1,500¢）。 */
+  runPersonModelBudget?: RunPersonContactModelBudget;
 }
 
 export interface L2ContactAttempt {
@@ -717,9 +733,19 @@ async function discoverCompanyContacts(
     // 并在扇出结束后将观测到的本公司 401/403/429/WAF 拦截回写本空间 `web_origins`（3 天，子页不进共享缓存）。
     const websiteDomainHealth = new SourceDomainHealthTracker();
     let observedWebsiteBlockTrigger: PassiveReResolveTrigger | null = null;
+    // N2M + M6：同公司生命周期内共享的内存单飞去重缓存与公司/运行级预算（未显式传入运行预算时默认挂载单次调用上限）。
+    const pageContactModelMemo = new Map<string, Promise<PageContactExtractionOutcome>>();
+    const effectiveRunPersonModelBudget =
+      input.runPersonModelBudget ?? createRunPersonContactModelBudget();
+    const companyPersonModelBudget = createCompanyPersonContactModelBudget({
+      runBudget: effectiveRunPersonModelBudget,
+    });
     loaded.sellerCtx = {
       ...loaded.sellerCtx,
       websiteDomainHealth,
+      pageContactModelMemo,
+      companyPersonModelBudget,
+      runPersonModelBudget: effectiveRunPersonModelBudget,
       onWebsiteBlocked: (trigger) => {
         if (!observedWebsiteBlockTrigger) {
           observedWebsiteBlockTrigger = trigger;
@@ -741,7 +767,15 @@ async function discoverCompanyContacts(
         : undefined;
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
       const startedAt = new Date().toISOString();
-      const clock = l2 ? new ContactSourceClock(L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS) : undefined;
+      const useModelSourceClock =
+        personContactModelExtractEnabled() &&
+        (adapter.key === 'public_web' || adapter.key === 'decision_maker');
+      const clock = l2
+        ? new ContactSourceClock(
+            useModelSourceClock ? L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS : L2_CONTACT_SOURCE_TIMEOUT_MS,
+            useModelSourceClock ? L2_CONTACT_SOURCE_MODEL_WALL_MS : L2_CONTACT_SOURCE_WALL_MS,
+          )
+        : undefined;
       const deadline = clock?.signal;
       const signal = deadline && AbortSignal.any([deadline, group.signal, ...(l2?.cancellation ? [l2.cancellation] : [])]);
       let outcome: ContactSourceTiming['outcome'] = 'completed';
@@ -940,13 +974,89 @@ async function discoverCompanyContacts(
       }
     }
 
-    // S7：汇总已知公司总机/渠道电话（库内已有 + 本轮 public_web 刚抽到），剥除社媒联系人里与公司总机相同的号码。
+    // N2M：同公司跨适配器/跨页公司渠道二次扣减（防止员工在 /team 公开的个人手机/WhatsApp 因在 /contact 无名出现而漏进公司表）。
+    const crossAdapterPersonalDigits = new Set<string>();
+    const crossAdapterPersonalChannelKeys = new Set<string>();
+    for (const entry of perAdapter) {
+      for (const ph of entry.claimedPersonalPhoneE164s ?? []) {
+        const d = normDigits(ph);
+        if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+      }
+      for (const k of entry.claimedPersonalChannelKeys ?? []) {
+        crossAdapterPersonalChannelKeys.add(k.toLowerCase());
+      }
+      const allAdapterContacts = [
+        ...entry.contacts,
+        ...(entry.additionalContactBatches ?? []).flat(),
+      ];
+      for (const c of allAdapterContacts) {
+        if (c.phone && !c.phoneExt && c.phoneType === 'mobile') {
+          const d = normDigits(c.phone);
+          if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+        }
+        if (c.whatsapp) {
+          crossAdapterPersonalChannelKeys.add(`whatsapp:${c.whatsapp.toLowerCase()}`);
+          const d = normDigits(c.whatsapp);
+          if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+        }
+        for (const pt of c.additionalPoints ?? []) {
+          crossAdapterPersonalChannelKeys.add(`${pt.type}:${pt.value.toLowerCase()}`);
+          if (pt.type === 'zalo' || pt.type === 'viber') {
+            const d = normDigits(pt.value);
+            if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+          }
+        }
+      }
+    }
+    if (crossAdapterPersonalDigits.size > 0 || crossAdapterPersonalChannelKeys.size > 0) {
+      const matchesCrossPersonalDigits = (val: string): boolean => {
+        const d = normDigits(val);
+        if (d.length < 8) return false;
+        for (const pd of crossAdapterPersonalDigits) {
+          if (pd === d || (d.length >= 9 && pd.length >= 9 && pd.endsWith(d.slice(-9)))) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (const entry of perAdapter) {
+        if (!entry.companyChannels?.length) continue;
+        entry.companyChannels = entry.companyChannels.filter((ch) => {
+          const lowVal = ch.value.toLowerCase();
+          if (
+            crossAdapterPersonalChannelKeys.has(`${ch.channel}:${lowVal}`) ||
+            crossAdapterPersonalChannelKeys.has(lowVal)
+          ) {
+            return false;
+          }
+          if (ch.channel === 'phone') {
+            const isProtectedSwitchboard =
+              ch.phoneSourceContext === 'json_ld_org' ||
+              ch.phoneSourceContext === 'corporate_switchboard_label' ||
+              ch.phoneSourceContext === 'floating_widget';
+            if (!isProtectedSwitchboard && matchesCrossPersonalDigits(ch.value)) {
+              return false;
+            }
+          } else if (
+            (ch.channel === 'whatsapp' || ch.channel === 'zalo' || ch.channel === 'viber') &&
+            matchesCrossPersonalDigits(ch.value)
+          ) {
+            return false;
+          }
+          return true;
+        });
+      }
+    }
+
+    // S7 + M2：汇总已知公司总机/渠道电话（库内已有 `company_contact_channel` + 本轮公网白名单渠道刚抽到），
+    // 在入库前剥除所有官网/社媒联系人里与公司总机相同的无分机号码（覆盖 `/team` 页没有页脚但印了公司总机的跨页情形），
+    // 仅保留「单人法定披露页 / 个人同名域名」两个规格例外。
     const companyPhoneKeys = new Set<string>(
       [
         ...(loaded.sellerCtx.companyPhones ?? []),
         ...perAdapter.flatMap((entry) =>
           (entry.companyChannels ?? [])
-            .filter((ch) => ch.channel === 'phone')
+            .filter((ch) => ch.channel === 'phone' && !ch.phoneExt)
             .map((ch) => ch.value),
         ),
       ]
@@ -954,15 +1064,103 @@ async function discoverCompanyContacts(
         .filter((digits) => digits.length >= 7),
     );
     if (companyPhoneKeys.size > 0) {
+      const companyDomainLower = (loaded.company.domain ?? '').toLowerCase();
+      const stripSwitchboardFromContacts = (
+        list: ProviderContactRecord[],
+        adapterKey: string,
+        totalContactsInAdapter: number,
+      ): ProviderContactRecord[] => {
+        const outList: ProviderContactRecord[] = [];
+        for (const contact of list) {
+          const isSoleLegal =
+            adapterKey !== 'social_presence' &&
+            totalContactsInAdapter === 1 &&
+            Boolean(contact.sourcePage) &&
+            /(?:impressum|mentions[-_]?legales|legal[-_]?notice|aviso[-_]?legal)/iu.test(
+              contact.sourcePage!,
+            );
+          const pKey = normEvalName(contact.fullName);
+          const isEponymous =
+            adapterKey !== 'social_presence' &&
+            Boolean(companyDomainLower) &&
+            pKey
+              .split(/\s+/u)
+              .filter((t) => /^[a-z]{4,}$/u.test(t))
+              .some((t) => companyDomainLower.includes(t));
+          if (isSoleLegal || isEponymous) {
+            outList.push(contact);
+            continue;
+          }
+
+          // 2026-12-10 第 1 条：仅挨着单人的手机号即使同时用作公司热线也不从该人名下剥离（只剥离共用座机/未知号）
+          const remainingAdditional = (contact.additionalPhones ?? []).filter(
+            (ap) =>
+              Boolean(ap.phoneExt) ||
+              ap.phoneType === 'mobile' ||
+              !companyPhoneKeys.has(ap.value.replace(/\D+/gu, '')),
+          );
+          const primaryStripped =
+            Boolean(contact.phone) &&
+            !contact.phoneExt &&
+            contact.phoneType !== 'mobile' &&
+            companyPhoneKeys.has(contact.phone!.replace(/\D+/gu, ''));
+
+          let nextContact = contact;
+          if (primaryStripped) {
+            const [promoted, ...restAdditional] = remainingAdditional;
+            const { phone: _p, phoneType: _pt, phoneExt: _pe, additionalPhones: _ap, ...base } =
+              contact;
+            nextContact = {
+              ...base,
+              ...(promoted
+                ? {
+                    phone: promoted.value,
+                    ...(promoted.phoneType ? { phoneType: promoted.phoneType } : {}),
+                    ...(promoted.phoneExt ? { phoneExt: promoted.phoneExt } : {}),
+                  }
+                : {}),
+              ...(restAdditional.length > 0 ? { additionalPhones: restAdditional } : {}),
+            };
+          } else if (remainingAdditional.length !== (contact.additionalPhones?.length ?? 0)) {
+            const { additionalPhones: _ap, ...base } = contact;
+            nextContact = {
+              ...base,
+              ...(remainingAdditional.length > 0 ? { additionalPhones: remainingAdditional } : {}),
+            };
+          }
+
+          const hasAnyReachOrTitle =
+            Boolean(nextContact.email) ||
+            Boolean(nextContact.phone) ||
+            Boolean(nextContact.whatsapp) ||
+            Boolean(nextContact.linkedin) ||
+            Boolean(nextContact.xing) ||
+            Boolean(nextContact.additionalPoints?.length) ||
+            Boolean(nextContact.title);
+          if (hasAnyReachOrTitle) {
+            outList.push(nextContact);
+          }
+        }
+        return outList;
+      };
+
       for (const entry of perAdapter) {
-        if (entry.key !== 'social_presence') continue;
-        entry.contacts = entry.contacts.map((contact) => {
-          if (!contact.phone) return contact;
-          const digits = contact.phone.replace(/\D+/gu, '');
-          if (!companyPhoneKeys.has(digits)) return contact;
-          const { phone: _dropped, ...rest } = contact;
-          return rest;
-        });
+        if (
+          entry.key !== 'social_presence' &&
+          entry.key !== 'public_web' &&
+          entry.key !== 'decision_maker'
+        ) {
+          continue;
+        }
+        const totalInAdapter =
+          entry.contacts.length +
+          (entry.additionalContactBatches ?? []).reduce((sum, b) => sum + b.length, 0);
+        entry.contacts = stripSwitchboardFromContacts(entry.contacts, entry.key, totalInAdapter);
+        if (entry.additionalContactBatches?.length) {
+          entry.additionalContactBatches = entry.additionalContactBatches
+            .map((batch) => stripSwitchboardFromContacts(batch, entry.key, totalInAdapter))
+            .filter((batch) => batch.length > 0);
+        }
       }
     }
 

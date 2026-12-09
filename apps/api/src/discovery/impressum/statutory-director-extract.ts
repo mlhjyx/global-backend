@@ -102,7 +102,7 @@ const LATIN_HONORIFIC_RE = /^(?:herr|frau|dr\.?|prof\.?|dott\.?|ing\.?|avv\.?|si
 const LEGAL_NOISE_RE =
   /(?:§\s*\d+|rstv|mdstv|tmg|ddg|datenschutz|impressum|partita\s+iva|\bp\.?\s*iva\b|codice\s+fiscale|registro\s+imprese|privacy|cookie|http|www\.|@|tel\.?|fax|telefon|e-?mail|via\s+\p{L}|str(?:aße|asse)\b|plz|\d{4,})/iu;
 const NON_EXECUTIVE_DISCLOSURE_RE =
-  /^(?:verantwortlich(?:e[rn]?)?\b|redaktion(?:ell\p{L}*)?\b|(?:responsabile|titolare)\s+del\s+trattamento\b|direct(?:eur|rice)\s+de\s+la\s+publication\b|délégué(?:e)?\s+à\s+la\s+protection\b)/iu;
+  /^(?:verantwortlich(?:e[rn]?)?\b|redaktion(?:ell\p{L}*)?\b|(?:responsabile|titolare)\s+del\s+trattamento\b|direct(?:eur|rice)\s+de\s+la\s+publication\b|délégué(?:e)?\s+à\s+la\s+protection\b|entrepreneur\s+individuel\b|auto[- ]?entrepreneur\b|micro[- ]?entreprise\b|pr[ée]sident(?:e)?(?:\s*\/\s*g[ée]rant(?:e)?)?$|g[ée]rant(?:e)?(?:\s*\/\s*entrepreneur\s+individuel)?$)/iu;
 const JP_ORG_RE = /(?:株式会社|有限会社|合同会社|株式會社|法人|会社|住所|電話|資本金|事業|〒)/u;
 const KR_ORG_RE = /(?:주식회사|유한회사|\(주\)|사업자|주소|전화|팩스)/u;
 

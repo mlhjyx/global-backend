@@ -20,6 +20,7 @@ import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
+import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { companyWebsiteDisplayAllowed } from '../discovery/website-profile/company-overview';
@@ -907,6 +908,11 @@ export function createStreamingDiscoveryActivities(deps: {
             { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId },
             async () => {
               const stamped = stampLawfulBasis(lawfulBasis, 'streaming-worker', new Date().toISOString());
+              const runPersonModelBudget = await resolveRunPersonContactModelBudget({
+                prisma: deps.prisma,
+                workspaceId: args.workspaceId,
+                runId: args.runId,
+              });
               const discovered = await discoverRunContactsCore(
                 { prisma: deps.prisma, providers: deps.providers },
                 {
@@ -914,6 +920,7 @@ export function createStreamingDiscoveryActivities(deps: {
                   companyId: args.companyId,
                   lawfulBasis: stamped,
                   context,
+                  runPersonModelBudget,
                   l2: { attempt: heartbeat.context?.info.attempt ?? 1, cancellation: heartbeat.context?.cancellationSignal },
                   audit: {
                     actorId: 'streaming-worker',

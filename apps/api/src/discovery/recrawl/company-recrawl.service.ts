@@ -34,6 +34,10 @@ import {
   stampLawfulBasis,
 } from '../compliance/email-verification-gate';
 import { discoverContactsCore } from '../contact-discovery-core';
+import {
+  createRunPersonContactModelBudget,
+  type RunPersonContactModelBudget,
+} from '../page-person-contact-model-extractor';
 import { enrichmentIdentityConflicts } from '../enrichment-identity';
 import { normalizeDomain } from '../identity';
 import { DiscoveryProviderRegistry } from '../provider.registry';
@@ -897,6 +901,8 @@ export class CompanyRecrawlService {
     const objectiveWebsiteInFlight = new Map<string, Promise<CachedObjectiveWebsiteResult | null>>();
     const directoryListingCache = new Map<string, readonly B2bDirectoryCompany[]>();
     const workspaceTargetMarketsCache = new Map<string, WorkspaceTargetMarketInfo>();
+    // M6：单次存量重抓 CLI 调用共享同一运行级块数与费用上限（120 块 / 1,500¢），与 discoverRunContacts 一致。
+    const runPersonModelBudget = createRunPersonContactModelBudget();
     const anomalyWindow: boolean[] = [];
     let objectiveProfileCacheHits = 0;
 
@@ -1078,6 +1084,7 @@ export class CompanyRecrawlService {
               guardedBroker,
               filteredProviders,
               contactOutcomesByCompany,
+              runPersonModelBudget,
               directoryListingCache,
               budgetStore,
               costTracker,
@@ -1249,6 +1256,7 @@ export class CompanyRecrawlService {
     readonly guardedBroker: RecrawlGuardedBroker;
     readonly filteredProviders: DiscoveryProviderRegistry;
     readonly contactOutcomesByCompany: Map<string, RecrawlSourceOutcome[]>;
+    readonly runPersonModelBudget: RunPersonContactModelBudget;
     readonly directoryListingCache: Map<string, readonly B2bDirectoryCompany[]>;
     readonly budgetStore: BudgetStore;
     readonly costTracker: RecrawlCostTracker;
@@ -1888,6 +1896,7 @@ export class CompanyRecrawlService {
                 companyId: target.companyId,
                 lawfulBasis,
                 binding,
+                runPersonModelBudget: ctx.runPersonModelBudget,
                 ...(l1PrefetchedHomepage ? { prefetchedHomepage: l1PrefetchedHomepage } : {}),
                 audit: {
                   actorId: `recrawl:${batchId}`,
