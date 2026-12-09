@@ -42,8 +42,14 @@ const PERSISTED_HTTPS_ENTRY_URL_RE =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\/[a-z0-9._~!$&'()*+,;=:/-]*$/u;
 
 /** 仅允许根路径 `/` 或短语种/地区根路径（如 `/en`、`/en/`、`/en-gb`、`/de/de/`）。 */
-const SHORT_LOCALE_ROOT_PATH_RE =
+export const SHORT_LOCALE_ROOT_PATH_RE =
   /^\/(?:[a-z]{2}(?:-[a-z]{2})?(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/?)?$/u;
+
+/** 判断路径是否为站点首页 `/` 或短语种/地区根路径（如 `/en/`、`/de-de/`）。 */
+export function isHomepageOrLocaleRootPath(pathname: string): boolean {
+  const normalized = (pathname || '/').toLowerCase();
+  return SHORT_LOCALE_ROOT_PATH_RE.test(normalized);
+}
 
 const CANONICAL_ORIGIN_RE =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/u;
@@ -658,6 +664,12 @@ export function computeWebOriginTtlMs(
         ? WEB_ORIGIN_TTL_MS.DNS_OR_TLS_BACKOFF
         : WEB_ORIGIN_TTL_MS.DNS_OR_TLS_INITIAL;
     case 'HTTP_BLOCKED':
+      if (statusDetail === 'tier2_secondary_blocked') {
+        return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_TIER2_SECONDARY;
+      }
+      if (statusDetail === 'tier2_rescued_403') {
+        return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_TIER2_RESCUED;
+      }
       if (statusDetail === 'rate_limit_long_cooldown') {
         return WEB_ORIGIN_TTL_MS.HTTP_BLOCKED_LONG_COOLDOWN_MAX;
       }
@@ -761,7 +773,9 @@ export function computeWebOriginExpiresAt(
   if (
     status === 'HTTP_BLOCKED' &&
     consecutiveFailures <= 1 &&
-    statusDetail !== 'rate_limit_long_cooldown'
+    statusDetail !== 'rate_limit_long_cooldown' &&
+    statusDetail !== 'tier2_secondary_blocked' &&
+    statusDetail !== 'tier2_rescued_403'
   ) {
     const { minMs, maxMs } = resolveHttpBlockedStage1WindowMs();
     const rawRand = (options?.random ?? Math.random)();
@@ -782,6 +796,8 @@ export function isWebOriginDueForBlockedRetry(
     entry.status === 'HTTP_BLOCKED' &&
     entry.consecutiveFailures === 1 &&
     entry.statusDetail !== 'rate_limit_long_cooldown' &&
+    entry.statusDetail !== 'tier2_secondary_blocked' &&
+    entry.statusDetail !== 'tier2_rescued_403' &&
     !isWebOriginEntryFresh(entry, nowMs)
   );
 }
@@ -801,7 +817,9 @@ export function isWebOriginEntryShareable(entry: WebOriginEntry): boolean {
           entry.statusDetail === 'robots_js_challenge' ||
           entry.statusDetail === 'robots_captcha' ||
           entry.statusDetail === 'rate_limit_429_exhausted' ||
-          entry.statusDetail === 'rate_limit_long_cooldown'),
+          entry.statusDetail === 'rate_limit_long_cooldown' ||
+          entry.statusDetail === 'tier2_secondary_blocked' ||
+          entry.statusDetail === 'tier2_rescued_403'),
     );
   }
   if (entry.status === 'DNS_FAILED') {

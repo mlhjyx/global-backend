@@ -722,6 +722,9 @@ export class ToolBroker implements ExecutionBroker {
           const callerBeforeWire = executionContext.beforePhysicalWire;
           executionContext = {
             ...executionContext,
+            ...(this.limiter.crawlTier2Store
+              ? { crawlTier2Store: this.limiter.crawlTier2Store }
+              : {}),
             beforePhysicalWire: callerBeforeWire ?? (async () => undefined),
             dispatchPhysicalWire: async (wireId, send) => {
               if (!ctx.platformEgress) workspaceWireRequested = true;

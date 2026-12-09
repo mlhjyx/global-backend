@@ -25,6 +25,10 @@ export const WEB_ORIGIN_TTL_MS = Object.freeze({
   HTTP_BLOCKED_STAGE1_MAX: 24 * MS_PER_HOUR,
   /** 第一档 ②：隔时单次重试仍失败 (consecutiveFailures >= 2) 锁死 72 小时冷却，不再排重试。 */
   HTTP_BLOCKED: 3 * MS_PER_DAY,
+  /** 第二档成功救回（最多 2 页）后的 7 天单域冷却，防止 L2 或同周期再次撞击该静态 403 站。 */
+  HTTP_BLOCKED_TIER2_RESCUED: 7 * MS_PER_DAY,
+  /** 第二档第 1 页或第 2 页遭遇二次受阻后的 14 天惩罚冷却（规格 §2.5（4））。 */
+  HTTP_BLOCKED_TIER2_SECONDARY: 14 * MS_PER_DAY,
   /** 真限流 Retry-After > 1h 时的长冷却上限（72 小时）。 */
   HTTP_BLOCKED_LONG_COOLDOWN_MAX: 3 * MS_PER_DAY,
   /** Redis 跨空间共享缓存非 LIVE 记录的物理保留缓冲（逻辑到期后多留 48h，防失败计数归零）。 */
@@ -147,6 +151,13 @@ export interface PrefetchedHomepageResult {
   readonly headers: Readonly<Record<string, string>>;
 }
 
+/** 仅限同次运行内存消费的第二档救回页面（最多 2 页：首页 + 1 个联系/法务页），绝不落库或进入跨空间缓存。 */
+export interface Tier2RescuedPagesResult {
+  readonly homepage: PrefetchedHomepageResult;
+  readonly contactLegal?: PrefetchedHomepageResult;
+  readonly secondaryBlockedOnPage2?: boolean;
+}
+
 export type EnsureCompanyWebOriginSource =
   | 'persisted_cache'
   | 'shared_cache'
@@ -159,6 +170,7 @@ export type EnsureCompanyWebOriginResult =
       readonly webOrigins: CompanyWebOriginsAttribute;
       readonly source: EnsureCompanyWebOriginSource;
       readonly prefetchedHomepage?: PrefetchedHomepageResult;
+      readonly tier2RescuedPages?: Tier2RescuedPagesResult;
     }
   | {
       readonly kind: 'suppressed';

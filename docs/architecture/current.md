@@ -94,6 +94,29 @@ Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run
 - **固定月度更新节奏**：每月（每 30 天）在钉死的运行镜像 Node 中执行 `scripts/update-ccadb-intermediates.mts`（联动 CCADB 全部/吊销/收录根三份报表与 Mozilla OneCRL，存档源快照并用 `--now` 固定构建时间），通过常规 PR 审合随镜像发版，不在运行容器内联网热拉 CSV。
 - **受限 AIA 兜底与关闭步骤**：离线包未命中且仅报缺签发者错误时，默认启用 1 层受限 AIA 拉取（商业 CA 闭合白名单、公网单播 IP 钉扎、64 KiB、独立 3 秒预算、验签到受信任根、零 PII 计数日志 `[tls-aia]`）。如需关闭 AIA 退化为纯离线证书包：在宿主 `.secrets/backend-runtime.env` 中设置 `TLS_AIA_FETCH_ENABLED=false`，随后重启 `api` 与 `worker` 服务即可生效。
 
+### 静态 403 第二档浏览器身份兜底（默认关闭）
+
+针对 `robots.txt` 明确放行但仅因 UA/请求头静态黑名单返回 403 的公开企业官网，第二档兜底（`crawl-tier2-fallback.ts`、`crawl-tier2-store.ts`）可在**默认关闭**的前提下受控启用，沿用同一受控 HTTP 栈（`requestPublicHttp`，公网单播 IP 钉扎、严格 TLS 与离线 CCADB/AIA，不篡改 TLS 指纹、不引入伪装浏览器），并以独立短连接（`disableConnectionPool` / `agent: false`）发出标准桌面浏览器导航头（同注册域 HTTPS 跳转保留非凭据导航头，跨站或 HTTP 跳转及敏感头一律剥离）。
+
+- **硬开关与 Fail-Closed**：仅当环境变量 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED=true`（或 `1`）且 Redis 急停键 `crawl:tier2:kill_switch` 为空时才准入；未设置、设为 `false`、Redis 不可达/超时或急停键非空时一律 Fail-Closed，零浏览器身份请求。每次拿到全局并发槽之后、真正发包之前（含第 1 页、第 2 页、同站跳转每一跳及第二档期间未缓存 `/robots.txt`）均再读一次急停键；`crawl:tier2:kill_switch` 的**任何非空值（包括 `0`、`false`）都视为急停生效，解除只能用 `DEL crawl:tier2:kill_switch`**。
+- **三条件同时满足方可准入**：① 诚实 `GlobalBot/1.0` 仅限首页 `/` 或短语种根路径（如 `/en/`、`/de-de/`，严禁带业务子路径或查询串）严格返回 `403` 且归类为 `STATIC_403`；② `/robots.txt` 明确返回非 HTML `200` 或 `404`/`410`，且同时放行 `*` 与 `GlobalBot`（含 `GlobalBot/*`；403/5xx/超时/`homepageOnly`/挑战 robots 一律停手）；③ 响应头与正文零 JS 挑战、验证码或登录墙特征（按类别全量拦截所有第三方验证码脚本域/API（reCAPTCHA v2/v3/Enterprise、hCaptcha、Turnstile、GeeTest、Arkose、FriendlyCaptcha、MTCaptcha、Tencent/Aliyun/AWS WAF Captcha 等）、常见反爬服务商（CF、DDoS-Guard、AWS WAF、Imperva、DataDome、Vercel、Kasada、PerimeterX、Shape/F5、Sucuri、Radware、Qrator、StormWall、Bunny Shield 等）及「脚本写 Cookie 后刷新/自跳」模式；429 绝不换身份）。同时必须通过工作空间 `suppression_record`、`source_policy`、非中国同行与排除名单（含 `CRAWL_TIER2_EXCLUDED_DOMAINS` 与 ICP `peer_exclusions.excluded_domains`）。
+- **硬上限、物理请求限流口径与 Redis 键**：
+  - 同可注册域 7 天最多 1 次：`crawl:tier2:domain:<registrableDomain>`（二次被拦立即延至 14 天，并同步写回 `web_origins` 为 `HTTP_BLOCKED / tier2_secondary_blocked` 14 天；成功救回写 `HTTP_BLOCKED / tier2_rescued_403` 7 天，防止 L2 继续用 `GlobalBot/1.0` 扫子页）。
+  - 单次最多 2 页（首页 + 首页 HTML 发现的最多 1 个同站 `contact` / `impressum` 页，不盲猜不深爬）；第二档抓回的页面与正常页面共用同一抽取和渠道合并入口（自动覆盖 #1360 统一抽取器与后续字段演进）。
+  - **同域间隔与跳转上限**：诚实首页返回 403 后，先等待 `max(5s, robots.crawlDelayMs)` 并接入同一套跨进程共享域间隔时钟（`reserveRobotsDelay` / `respectDomainDelay`）再发第二档第 1 页；跳转每一跳与第 2 页同样遵守 `max(5s, robots.crawlDelayMs)`。第二档跟随同站跳转硬帽最多 **2 跳**（单页最多 3 次物理请求），超 2 跳立即停止，第 1 页超跳按未拿到处理且不发第 2 页。
+  - **限流口径（按物理请求计）**：全局并发 `≤ 2`、全局速率 `≤ 0.2 RPS`（Redis 桶 `tier2.browser_http`）与每日上限均**按物理请求计**（包含第 1/2 页、同站跳转的每一跳以及第二档期间触发的未缓存 `/robots.txt` 物理请求，不按逻辑页计）；每日双硬帽为最多 `200` 个独立域（`crawl:tier2:daily:<UTC YYYY-MM-DD>`）且最多 `400` 次物理请求（`crawl:tier2:daily_requests:<UTC YYYY-MM-DD>`），任一先到即停。
+  - 自动熔断状态键：`crawl:tier2:kill_switch`、`crawl:tier2:health:seq`、`crawl:tier2:health:baseline:{all,major_waf}:{order,status}`、`crawl:tier2:health:window:{all,major_waf}:{order,status}`、`crawl:tier2:health:live_revisit:{order,status}`、`crawl:tier2:stats:domains`。
+- **零 PII 审计日志**：统一输出 `[crawl-tier2-audit]`，仅含 18 个结构化字段（`event`、`registrableDomain`、`workspaceId`、`runId`、`honestStatus`、`wafVendorHint`、`robotsBasis`、`crawlDelayMs`、`pageSlot`、`pageRole`、`httpStatus`、`outcome`、`yieldedCompanyChannelCount`、`yieldedNamedContactCount`、`cooldownDays`、`egressBaselineBlockRate`、`egressWindowBlockRate`、`tier2SecondaryBlockRate`），零正文、零邮箱、零人名、零带参路径。
+- **四条停手线**：
+  - **停手线 1（自动写急停键）**：基线与滑动窗口仅统计常规诚实 `GlobalBot/1.0` 访问**此前未被判拦截**站点的首跳结果（此前已是 `HTTP_BLOCKED`、正在等隔时重试或符合第二档三条件的候选站均不进分子也不进分母；此前已确认 `LIVE` 的站复访新变拦截仍照常统计）。近 100 个去重域名滚动窗口拦截率在全量官网池或主流 WAF 池（`cloudflare`/`akamai`/`cloudfront`/`azure`）较启用前 `≥200` 域基线（冷启动参考锚点 R3 `5.20%`）恶化超过 `+1.0` 个百分点，或此前 `LIVE` 站复访新变 `HTTP_BLOCKED` 达到 `≥ 3%` 且 `≥ 3` 家 → 自动写入 `crawl:tier2:kill_switch` 并告警。金丝雀关闭后再重新打开时，建议先 `DEL crawl:tier2:health:window:* crawl:tier2:health:live_revisit:*` 清理上次残留窗口，并确保统计样本来自有代表性的正常流量。
+  - **停手线 2（自动写急停键）**：第二档累计尝试 `≥ 20` 个去重域名后，二次被封率（第 1 页或第 2 页任一跳遇 401/403/407/429/451、挑战、验证码、登录墙或空壳）超过 `50%` → 自动写入 `crawl:tier2:kill_switch` 并告警。
+  - **停手线 3（金丝雀有效收益下限，人工复盘）**：补抓金丝雀或累计跑满 `200` 个符合三条件的制造业被拦站后，若真正产出有效联系方式或实质企业字段增量的公司折算全样本净新增率 `< 0.5%`（或 200 站中有效联系增量 `< 10` 家），保持默认关闭，不再申请转常开。核查命令：`grep -F '[crawl-tier2-audit]' <worker日志> | sed 's/^.*\[crawl-tier2-audit\] //' | jq -s 'map(select(.event=="page_fetched")) | group_by(.registrableDomain) | map({domain: .[0].registrableDomain, channels: (map(.yieldedCompanyChannelCount)|max), named: (map(.yieldedNamedContactCount)|max)}) | {domains: length, yielded: (map(select(.channels>0 or .named>0))|length)}'`。
+  - **停手线 4（外部投诉零容忍，人工复盘）**：收到任何 `1` 起站方滥用通知（abuse notice）、法务函或机房告警，立即执行下方毫秒级关闭，并将对应域名在 `source_policy` 中置为 `review_status = 'SUSPENDED'`。
+- **三种关闭方法（均可在 1 分钟内止血）**：
+  1. **毫秒级无重启急停（首选）**：向 `global-redis` 写入 `SET crawl:tier2:kill_switch manual_stop`（或附带日期与原因字符串），在跑的 API、Worker 与重抓 CLI 在下一次准入或拿槽发包前立即停用第二档；任何非空值（含 `0`/`false`）均生效，复盘确认前不得 `DEL`，解除只能执行 `DEL crawl:tier2:kill_switch`。
+  2. **环境变量持久化关闭**：将宿主 `.secrets/backend-runtime.env` 中的 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED` 设为 `false`（或移除），按 RUNBOOK 在无在飞 run 窗口重建 `api` 与 `worker` 容器。
+  3. **单站永久豁免 / 定向排除**：将特定域名写入数据库 `source_policy`（`review_status = 'SUSPENDED'`），所有工具立即零出网阻断；也可按需追加 `CRAWL_TIER2_EXCLUDED_DOMAINS` 或写入对应 ICP 的 `peer_exclusions.excluded_domains` / 工作空间 `suppression_record`。
+
 ## 事件交付与 `LeadQualifiedPackage`
 
 Outbox 事件的路由以 [event-registry.ts](../../apps/api/src/relay/event-registry.ts) 为唯一真值：

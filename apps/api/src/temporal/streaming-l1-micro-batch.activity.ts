@@ -6,7 +6,8 @@ import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSal
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
-import { companyCountryEvidence, companyRegistration, companyRegistryCountry } from '../discovery/streaming/qualification-evidence';
+import { companyCountryEvidence, companyRegistration, companyRegistryCountry, targetCountryCodes } from '../discovery/streaming/qualification-evidence';
+import type { Tier2CompanyContext } from '../adapters/crawl-tier2-fallback';
 import {
   preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, websiteLocationEvidence, websiteProductFacts,
 } from '../discovery/streaming/buyer-qualification';
@@ -367,6 +368,7 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly company: PreparedCompanyForFit['company'];
   readonly isImportedBuyer: boolean;
   readonly icpIndustries?: readonly string[];
+  readonly icpTier2Context?: Tier2CompanyContext;
   readonly timeoutMs: number;
   readonly fetchGate: ConcurrencyGate;
   readonly admissionSignal: AbortSignal;
@@ -414,6 +416,7 @@ async function extractSingleCompanyForMicroBatch(params: {
         company,
         isImportedBuyer,
         industries: params.icpIndustries,
+        ...(params.icpTier2Context ? { tier2Context: params.icpTier2Context } : {}),
         deferSharedFactsWriteback: true,
         ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
         ...(deps.singleflight ? { singleflight: deps.singleflight } : {}),
@@ -647,6 +650,30 @@ export async function processStreamingL1MicroBatchHelper(
   let failedCount = 0;
 
   const icpIndustries = extractIndustriesFromIcpAttributes(loaded.icp.companyAttributes);
+  const icpAttrs = isPlainRecord(loaded.icp.companyAttributes) ? loaded.icp.companyAttributes : {};
+  const icpPeerExclusions = isPlainRecord(icpAttrs.peer_exclusions) ? icpAttrs.peer_exclusions : {};
+  const icpExcludedDomains = Array.isArray(icpPeerExclusions.excluded_domains)
+    ? icpPeerExclusions.excluded_domains.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const icpTargetMarketLabels: string[] = [];
+  if (Array.isArray(loaded.icp.targetMarkets)) {
+    for (const entry of loaded.icp.targetMarkets) {
+      if (typeof entry === 'string' && entry.trim()) {
+        icpTargetMarketLabels.push(entry.trim());
+      } else if (isPlainRecord(entry)) {
+        for (const key of ['country', 'market', 'region', 'name', 'label']) {
+          if (typeof entry[key] === 'string' && entry[key].trim()) {
+            icpTargetMarketLabels.push(entry[key].trim());
+          }
+        }
+      }
+    }
+  }
+  const icpTier2Context: Tier2CompanyContext = {
+    ...(icpExcludedDomains.length > 0 ? { excludedDomains: icpExcludedDomains } : {}),
+    workspaceTargetCountries: targetCountryCodes(loaded.icp.targetMarkets),
+    ...(icpTargetMarketLabels.length > 0 ? { targetMarketLabels: icpTargetMarketLabels } : {}),
+  };
 
   const commitCompany = async (item: MicroBatchFitCandidateResult, prep: PreparedCompanyForFit) => {
     const fit = item.result;
@@ -1044,6 +1071,7 @@ export async function processStreamingL1MicroBatchHelper(
         company,
         isImportedBuyer,
         icpIndustries,
+        icpTier2Context,
         timeoutMs,
         fetchGate,
         onWritebackReady: task => {

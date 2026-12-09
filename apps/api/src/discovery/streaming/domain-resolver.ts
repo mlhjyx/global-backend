@@ -4,6 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { inactiveDomainLookupCompany, reconcileWebsiteRegistry, type BoundCompany, type RegistryUnverifiedReason } from './registry-binding';
+import { isAdmissibleSameSiteRedirect } from '../../adapters/same-site-redirect';
+import type { Tier2CompanyContext } from '../../adapters/crawl-tier2-fallback';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../web-origin';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
@@ -602,6 +604,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   stages?: L1Stages;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
+  tier2Context?: Tier2CompanyContext;
 }): Promise<{
   domain: string | null;
   domainResolutionSource: MissingDomainResolutionSource;
@@ -774,6 +777,11 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       country: input.company.country,
       ...(seedWebsiteUrl ? { homepageUrl: seedWebsiteUrl } : {}),
       ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
+      tier2Context: {
+        ...input.tier2Context,
+        country: input.company.country,
+        companyAttributes: input.company.attributes,
+      },
       webOriginPrisma: input.prisma,
       isImportedBuyer: input.isImportedBuyer,
       preferredFetchStrategy: preFetch.entityFact?.preferredFetchStrategy,
@@ -789,6 +797,20 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       throw err;
     });
     const verifiedOrigins = collectVerifiedWebOrigins(extraction?.webOrigins ?? existingWebOrigins);
+    if (
+      (extraction?.webOrigin?.statusDetail === 'tier2_rescued_403' ||
+        extraction?.webOrigin?.statusDetail === 'tier2_secondary_blocked') &&
+      extraction.homepageUrl
+    ) {
+      const t2Origin = URL.parse(extraction.homepageUrl)?.origin;
+      if (
+        t2Origin &&
+        !verifiedOrigins.includes(t2Origin) &&
+        isAdmissibleSameSiteRedirect(`https://${effectiveDomain.replace(/^www\./iu, '')}/`, t2Origin)
+      ) {
+        verifiedOrigins.push(t2Origin);
+      }
+    }
     const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
     if (extraction?.pagesFetched.length && !isCompanyWebsitePageUrl(extraction.homepageUrl, effectiveDomain, verifiedOriginsOpt)) return discard();
     const usable = extraction && extraction.pagesFetched.length > 0 && (

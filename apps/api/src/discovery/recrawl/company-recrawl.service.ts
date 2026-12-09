@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '@prisma/client';
 import { registrableSiteDomain } from '../../adapters/same-site-redirect';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
+import { isCrawlBrowserIdentityFallbackEnabled } from '../../execution-limits/crawl-tier2-store';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -1369,18 +1370,21 @@ export class CompanyRecrawlService {
     }
 
     const before = precheck.snapshot;
-    if (!ctx.includeChinesePeers) {
-      const targetMarkets = await this.resolveWorkspaceTargetMarkets(
+    let resolvedTargetMarkets: WorkspaceTargetMarketInfo | undefined;
+    if (!ctx.includeChinesePeers || isCrawlBrowserIdentityFallbackEnabled()) {
+      resolvedTargetMarkets = await this.resolveWorkspaceTargetMarkets(
         target.workspaceId,
         ctx.workspaceTargetMarketsCache,
       );
+    }
+    if (!ctx.includeChinesePeers && resolvedTargetMarkets) {
       const cnVerdict = isRecrawlChinesePeerCandidate({
         country: before.country,
         domain: before.domain,
         attributes: before.attributes,
         phones: precheck.phones,
-        workspaceTargetCountries: targetMarkets.isoCodes,
-        targetMarketLabels: targetMarkets.rawLabels,
+        workspaceTargetCountries: resolvedTargetMarkets.isoCodes,
+        targetMarketLabels: resolvedTargetMarkets.rawLabels,
       });
       if (cnVerdict.isChinesePeer) {
         return makeResult({
@@ -1570,6 +1574,19 @@ export class CompanyRecrawlService {
               country: before.country,
               ...(websiteUrlSeed ? { homepageUrl: websiteUrlSeed } : {}),
               ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
+              ...(ctx.retryDueBlocked || existingWebOrigins?.primary.status === 'HTTP_BLOCKED'
+                ? { excludeFromTier2EgressHealth: true }
+                : {}),
+              ...(resolvedTargetMarkets
+                ? {
+                    tier2Context: {
+                      country: before.country,
+                      companyAttributes: before.attributes,
+                      workspaceTargetCountries: resolvedTargetMarkets.isoCodes,
+                      targetMarketLabels: resolvedTargetMarkets.rawLabels,
+                    },
+                  }
+                : {}),
               webOriginPrisma: this.deps.appPrisma,
               isImportedBuyer: precheck.isImportedBuyer,
               // 规格 §2.3：存量重抓批处理不写 Outbox 挤占线上队列，由次日 `--retry-due-blocked` 消费。

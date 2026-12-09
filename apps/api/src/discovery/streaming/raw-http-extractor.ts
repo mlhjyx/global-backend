@@ -19,7 +19,9 @@ import { cachedSitemaps } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
+import { isCrawlBrowserIdentityFallbackEnabled } from '../../execution-limits/crawl-tier2-store';
 import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rate-limit-store';
+import type { Tier2CompanyContext } from '../../adapters/crawl-tier2-fallback';
 import {
   isHardErrorPageText,
   isHardWafChallengeText,
@@ -49,6 +51,7 @@ import {
   type EnsureCompanyWebOriginResult,
   type PassiveReResolveTrigger,
   type PrefetchedHomepageResult,
+  type Tier2RescuedPagesResult,
   type WebOriginEntry,
   type WebOriginResolutionStatus,
   type WebOriginResolverDependencies,
@@ -199,6 +202,10 @@ interface ExtractCompanyWebsiteStreamingBaseInput {
   readonly icpId?: string;
   /** 真限流延迟重试时的轮次标识（区分 ToolBroker 幂等键）。 */
   readonly attemptNonce?: string;
+  /** 可选第二档排除与行业/同行判断上下文（仅当第二档环境开关开启时使用）。 */
+  readonly tier2Context?: Tier2CompanyContext;
+  /** 主控裁定：此前拦截、待隔时重试或定向补抓站点，排除出停手线 1 基线与滑动窗口。 */
+  readonly excludeFromTier2EgressHealth?: boolean;
 }
 
 /**
@@ -1063,7 +1070,27 @@ async function extractCompanyWebsiteStreamingDirect(
   let activeWebOrigins: CompanyWebOriginsAttribute | undefined = input.webOrigins ?? undefined;
   let activeWebOrigin: WebOriginEntry | undefined = activeWebOrigins?.primary;
   let prefetchedHomeOutcome: PageFetchOutcome | undefined;
+  let tier2RescuedPages: Tier2RescuedPagesResult | undefined;
   let usedCachedWebOrigin = false;
+  const tier2FallbackEnabled = isCrawlBrowserIdentityFallbackEnabled();
+  const effectiveTier2Context: Tier2CompanyContext | undefined = tier2FallbackEnabled
+    ? {
+        country: input.tier2Context?.country ?? input.country,
+        ...(input.tier2Context?.companyAttributes !== undefined
+          ? { companyAttributes: input.tier2Context.companyAttributes }
+          : {}),
+        ...(input.tier2Context?.excluded ? { excluded: true } : {}),
+        ...(input.tier2Context?.excludedDomains?.length
+          ? { excludedDomains: input.tier2Context.excludedDomains }
+          : {}),
+        ...(input.tier2Context?.workspaceTargetCountries?.length
+          ? { workspaceTargetCountries: input.tier2Context.workspaceTargetCountries }
+          : {}),
+        ...(input.tier2Context?.targetMarketLabels?.length
+          ? { targetMarketLabels: input.tier2Context.targetMarketLabels }
+          : {}),
+      }
+    : undefined;
 
   const buildSkippedExtraction = (params: {
     readonly homepageUrl: string;
@@ -1174,6 +1201,13 @@ async function extractCompanyWebsiteStreamingDirect(
           ? { scheduleBlockedRetry: input.scheduleBlockedRetry }
           : {}),
         ...(input.icpId ? { icpId: input.icpId } : {}),
+        ...(input.excludeFromTier2EgressHealth ? { excludeFromTier2EgressHealth: true } : {}),
+        ...(operation.kind === 'ensure' && tier2FallbackEnabled
+          ? {
+              enableTier2Fallback: true,
+              ...(effectiveTier2Context ? { tier2Context: effectiveTier2Context } : {}),
+            }
+          : {}),
       };
       if (operation.kind === 'ensure') {
         return ensureCompanyWebOriginViaBroker(brokerParams);
@@ -1196,6 +1230,13 @@ async function extractCompanyWebsiteStreamingDirect(
       sharedCache: input.webOriginSharedCache,
       isImportedBuyer: input.isImportedBuyer,
       prefetchHomepageHtml: true,
+      ...(input.excludeFromTier2EgressHealth ? { excludeFromTier2EgressHealth: true } : {}),
+      ...(operation.kind === 'ensure' && tier2FallbackEnabled
+        ? {
+            enableTier2Fallback: true,
+            ...(effectiveTier2Context ? { tier2Context: effectiveTier2Context } : {}),
+          }
+        : {}),
     };
     if (resolver instanceof CompanyWebOriginResolver) {
       if (operation.kind === 'ensure') {
@@ -1246,22 +1287,31 @@ async function extractCompanyWebsiteStreamingDirect(
     activeWebOrigin = resolved.entry;
     activeWebOrigins = resolved.webOrigins;
     scopedInput = { ...scopedInput, webOrigins: activeWebOrigins };
-    if (resolved.entry.status !== 'LIVE' || !resolved.entry.entryUrl) {
+    if (resolved.tier2RescuedPages) {
+      tier2RescuedPages = resolved.tier2RescuedPages;
+      initialUrl = tier2RescuedPages.homepage.finalUrl;
+      scopedInput = { ...scopedInput, homepageUrl: initialUrl };
+      prefetchedHomeOutcome = buildPrefetchedHomepageOutcome(
+        tier2RescuedPages.homepage,
+        resolved.entry,
+      );
+    } else if (resolved.entry.status !== 'LIVE' || !resolved.entry.entryUrl) {
       return buildSkippedExtraction({
         homepageUrl: resolved.entry.entryUrl ?? resolved.entry.seedUrl,
         failureReason: mapWebOriginStatusToFailureReason(resolved.entry.status),
         robotsBlocked: resolved.entry.status === 'ROBOTS_DISALLOWED',
       });
-    }
-    initialUrl = resolved.entry.entryUrl;
-    scopedInput = { ...scopedInput, homepageUrl: initialUrl };
-    if (resolved.prefetchedHomepage) {
-      prefetchedHomeOutcome = buildPrefetchedHomepageOutcome(
-        resolved.prefetchedHomepage,
-        resolved.entry,
-      );
     } else {
-      usedCachedWebOrigin = true;
+      initialUrl = resolved.entry.entryUrl;
+      scopedInput = { ...scopedInput, homepageUrl: initialUrl };
+      if (resolved.prefetchedHomepage) {
+        prefetchedHomeOutcome = buildPrefetchedHomepageOutcome(
+          resolved.prefetchedHomepage,
+          resolved.entry,
+        );
+      } else {
+        usedCachedWebOrigin = true;
+      }
     }
   } else if (input.webOrigins) {
     const readView = getCompanyWebOriginReadView(input.webOrigins, {
@@ -1351,7 +1401,9 @@ async function extractCompanyWebsiteStreamingDirect(
   };
   try {
   const [initialHome, passiveDns] = await Promise.all([
-    fetchHomepage(scopedInput, initialUrl, prefetchedHomeOutcome),
+    tier2RescuedPages && prefetchedHomeOutcome
+      ? Promise.resolve(prefetchedHomeOutcome)
+      : fetchHomepage(scopedInput, initialUrl, prefetchedHomeOutcome),
     isPdfDocumentUrl(initialUrl)
       ? Promise.resolve(null)
       : passiveDnsFn({
@@ -1420,8 +1472,19 @@ async function extractCompanyWebsiteStreamingDirect(
     });
   }
 
-  // S4：证据归属只认同一主机、它的 www. 以及已核实（LIVE）的 web_origins 主机
+  // S4：证据归属只认同一主机、它的 www. 以及已核实（LIVE）的 web_origins 主机；
+  // 第二档救回场景下额外放行同注册域已验证的第 1 页 origin（仍受 isAdmissibleSameSiteRedirect 约束）。
   const verifiedOrigins = collectVerifiedWebOrigins(activeWebOrigins);
+  if (tier2RescuedPages) {
+    const t2Origin = URL.parse(tier2RescuedPages.homepage.finalUrl)?.origin;
+    if (
+      t2Origin &&
+      !verifiedOrigins.includes(t2Origin) &&
+      isAdmissibleSameSiteRedirect(`https://${input.domain.replace(/^www\./iu, '')}/`, t2Origin)
+    ) {
+      verifiedOrigins.push(t2Origin);
+    }
+  }
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const isEvidencePage = (url: string): boolean =>
     isCompanyWebsitePageUrl(url, input.domain, verifiedOriginsOpt);
@@ -1559,7 +1622,77 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   };
 
-  if (homeChannels.contactPageUrl) {
+  // 主控裁定：正常联系/法务页与第二档救回联系/法务页统一走同一个抽取与渠道合并入口（自动覆盖 #1360 统一抽取器与后续字段演进，严禁复制分支）
+  const mergeExtractedPageChannels = (
+    page: PageFetchOutcome,
+    parsed: ReturnType<typeof extractHtmlChannelsAndLinks>,
+    options: { readonly updateInquiryForm: boolean },
+  ) => {
+    roleEmails = mergeUnique(roleEmails, parsed.roleEmails, 15);
+    otherEmails = mergeUnique(otherEmails, parsed.otherEmails, 15);
+    phones = mergeUnique(phones, parsed.phones, 15);
+    mergePhoneContexts(phoneContexts, parsed.phoneContexts);
+    faxes = mergeUnique(faxes, parsed.faxes ?? [], 5);
+    socialLinks = mergeUnique(socialLinks, parsed.socialLinks, 20);
+    whatsappNumbers = mergeUnique(whatsappNumbers, parsed.whatsappNumbers ?? [], 8);
+    mergeMessagingContexts(whatsappContexts, parsed.whatsappContexts);
+    mergeImHandles(parsed.imHandles);
+    mergeMessagingContexts(imHandleContexts, parsed.imHandleContexts);
+    if (!supplierPortalUrl && parsed.supplierPortalUrl) {
+      supplierPortalUrl = parsed.supplierPortalUrl;
+    }
+    if (options.updateInquiryForm && parsed.hasInquiryForm && !hasInquiryForm) {
+      hasInquiryForm = true;
+      contactFormUrl = page.finalUrl;
+    }
+  };
+
+  const ingestContactPage = async (contact: PageFetchOutcome) => {
+    pagesFetched.push(contact.finalUrl);
+    await warmUrlContentCachePage(
+      input.urlContentCache,
+      input.workspaceId,
+      [contact.finalUrl],
+      contact.html,
+      home.finalUrl,
+    );
+    statutoryDirectors = mergeUniqueDirectors(
+      statutoryDirectors,
+      extractStatutoryDirectorsFromHtml(contact.html, contact.finalUrl),
+    );
+    const contactText = extractVisibleBodyText(contact.html);
+    const legalText = websiteLegalText(contact.html);
+    identityPages.push(legalText);
+    if (isStatutoryDisclosurePageUrl(contact.finalUrl)) {
+      impressumCandidates.unshift({ url: contact.finalUrl, html: contact.html });
+    } else {
+      impressumCandidates.push({ url: contact.finalUrl, html: contact.html });
+    }
+    keepBuyerPage(contact, legalText);
+    collectEvidence(contact);
+    if (contactText) {
+      combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
+    }
+    const contactJsonLd = extractJsonLdFacts(contact.html, input.country);
+    const contactParsed = extractHtmlChannelsAndLinks(
+      contact.html,
+      contact.finalUrl,
+      input.domain,
+      input.country,
+    );
+    mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, contactJsonLd);
+    mergeExtractedPageChannels(contact, contactParsed, { updateInquiryForm: true });
+  };
+
+  if (tier2RescuedPages) {
+    // 第二档硬帽最多 2 页（首页 + 首页内发现的 1 个联系/法务页）：只消费已取回的第 2 页，绝不发第 3 页或额外子页/渲染请求。
+    if (tier2RescuedPages.contactLegal && activeWebOrigin) {
+      const contact = buildPrefetchedHomepageOutcome(tier2RescuedPages.contactLegal, activeWebOrigin);
+      if (contact.html && isEvidencePage(contact.finalUrl)) {
+        await ingestContactPage(contact);
+      }
+    }
+  } else if (homeChannels.contactPageUrl) {
     const contactIsDisclosure = isStatutoryDisclosurePageUrl(homeChannels.contactPageUrl);
     const needRenderOnContact = !contactIsDisclosure && roleEmails.length === 0 && !hasInquiryForm;
     const contact = await optionalPage(
@@ -1572,56 +1705,7 @@ async function extractCompanyWebsiteStreamingDirect(
     pdfSkipped = pdfSkipped || Boolean(contact?.pdfSkipped);
     if (contact?.html && isEvidencePage(contact.finalUrl) &&
       (!contactIsDisclosure || isStatutoryDisclosurePageUrl(contact.finalUrl))) {
-      pagesFetched.push(contact.finalUrl);
-      await warmUrlContentCachePage(
-        input.urlContentCache,
-        input.workspaceId,
-        [contact.finalUrl],
-        contact.html,
-        home.finalUrl,
-      );
-      statutoryDirectors = mergeUniqueDirectors(
-        statutoryDirectors,
-        extractStatutoryDirectorsFromHtml(contact.html, contact.finalUrl),
-      );
-      const contactText = extractVisibleBodyText(contact.html);
-      const legalText = websiteLegalText(contact.html);
-      identityPages.push(legalText);
-      if (isStatutoryDisclosurePageUrl(contact.finalUrl)) {
-        impressumCandidates.unshift({ url: contact.finalUrl, html: contact.html });
-      } else {
-        impressumCandidates.push({ url: contact.finalUrl, html: contact.html });
-      }
-      keepBuyerPage(contact, legalText);
-      collectEvidence(contact);
-      if (contactText) {
-        combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
-      }
-      const contactJsonLd = extractJsonLdFacts(contact.html, input.country);
-      const contactParsed = extractHtmlChannelsAndLinks(
-        contact.html,
-        contact.finalUrl,
-        input.domain,
-        input.country,
-      );
-      mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, contactJsonLd);
-      roleEmails = mergeUnique(roleEmails, contactParsed.roleEmails, 15);
-      otherEmails = mergeUnique(otherEmails, contactParsed.otherEmails, 15);
-      phones = mergeUnique(phones, contactParsed.phones, 15);
-      mergePhoneContexts(phoneContexts, contactParsed.phoneContexts);
-      faxes = mergeUnique(faxes, contactParsed.faxes ?? [], 5);
-      socialLinks = mergeUnique(socialLinks, contactParsed.socialLinks, 20);
-      whatsappNumbers = mergeUnique(whatsappNumbers, contactParsed.whatsappNumbers ?? [], 8);
-      mergeMessagingContexts(whatsappContexts, contactParsed.whatsappContexts);
-      mergeImHandles(contactParsed.imHandles);
-      mergeMessagingContexts(imHandleContexts, contactParsed.imHandleContexts);
-      if (!supplierPortalUrl && contactParsed.supplierPortalUrl) {
-        supplierPortalUrl = contactParsed.supplierPortalUrl;
-      }
-      if (contactParsed.hasInquiryForm && !hasInquiryForm) {
-        hasInquiryForm = true;
-        contactFormUrl = contact.finalUrl;
-      }
+      await ingestContactPage(contact);
     }
   }
 
@@ -1630,7 +1714,7 @@ async function extractCompanyWebsiteStreamingDirect(
   const alreadyFetched = new Set(
     [home.finalUrl, initialUrl, homeChannels.contactPageUrl].map(norm).filter(Boolean),
   );
-  if (statutoryUrl && !alreadyFetched.has(norm(statutoryUrl)) &&
+  if (!tier2RescuedPages && statutoryUrl && !alreadyFetched.has(norm(statutoryUrl)) &&
     isEvidencePage(statutoryUrl)) {
     const statutory = await optionalPage(statutoryUrl, 'statutory', false);
     usedWwwRetry = usedWwwRetry || Boolean(statutory?.usedWwwRetry);
@@ -1657,24 +1741,12 @@ async function extractCompanyWebsiteStreamingDirect(
         input.domain,
         input.country,
       );
-      roleEmails = mergeUnique(roleEmails, statutoryParsed.roleEmails, 15);
-      otherEmails = mergeUnique(otherEmails, statutoryParsed.otherEmails, 15);
-      phones = mergeUnique(phones, statutoryParsed.phones, 15);
-      mergePhoneContexts(phoneContexts, statutoryParsed.phoneContexts);
-      faxes = mergeUnique(faxes, statutoryParsed.faxes ?? [], 5);
-      socialLinks = mergeUnique(socialLinks, statutoryParsed.socialLinks, 20);
-      whatsappNumbers = mergeUnique(whatsappNumbers, statutoryParsed.whatsappNumbers ?? [], 8);
-      mergeMessagingContexts(whatsappContexts, statutoryParsed.whatsappContexts);
-      mergeImHandles(statutoryParsed.imHandles);
-      mergeMessagingContexts(imHandleContexts, statutoryParsed.imHandleContexts);
-      if (!supplierPortalUrl && statutoryParsed.supplierPortalUrl) {
-        supplierPortalUrl = statutoryParsed.supplierPortalUrl;
-      }
+      mergeExtractedPageChannels(statutory, statutoryParsed, { updateInquiryForm: false });
     }
   }
 
   let identity = readWebsiteIdentity(identityPages.join('\n'));
-  if (!identity.registrationNumbers.length && isEvidencePage(home.finalUrl)) {
+  if (!tier2RescuedPages && !identity.registrationNumbers.length && isEvidencePage(home.finalUrl)) {
     const links = [...home.html.matchAll(/<a\b[^>]*?\shref=["']([^"']+)["']/giu)].slice(0, 1000);
     const sameSiteTerms = links.map((m) => URL.parse(m[1]!, home.finalUrl)).find((u) =>
       u && isEvidencePage(u.href) && /\/(?:terms(?:-and-conditions|-of-service)?|legal)(?:\.html?)?\/?$/iu.test(u.pathname));

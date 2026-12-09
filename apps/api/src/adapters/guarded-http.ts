@@ -40,6 +40,7 @@ import {
   type PublicWebTlsTrustStore,
 } from './tls/public-web-tls-context';
 import { PLATFORM_PUBLIC_HTTP_RESPONSE_MAX_BYTES } from '../platform-authority/platform-execution-contract';
+import { isAdmissibleSameSiteRedirect } from './same-site-redirect';
 
 export { EgressBlockedError } from './url-guard';
 export type { PinnedPublicUrl, PublicUrlResolver } from './url-guard';
@@ -93,6 +94,11 @@ export interface PublicHttpRequestOptions {
    * instead of throwing `response_too_large`, closing the socket without pooling.
    */
   truncateBodyAtMaxBytes?: boolean;
+  /**
+   * 强制使用独立短连接（`agent: false`），禁止复用任何 keep-alive 连接池 socket
+   * （供第二档浏览器身份请求与刚发过 GlobalBot 请求的连接物理隔离）。
+   */
+  disableConnectionPool?: boolean;
 }
 
 interface PinnedHttpResult {
@@ -229,6 +235,47 @@ function normalizeHeaders(headers: IncomingHttpHeaders): Record<string, string> 
     else if (Array.isArray(value)) normalized[name] = value.join(', ');
   }
   return normalized;
+}
+
+const CROSS_ORIGIN_SAFE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-language',
+  'accept-encoding',
+  'user-agent',
+]);
+
+/**
+ * 同可注册域 HTTPS 跳转时允许保留的无凭据标准浏览器导航头（规格 §2.5（3）第 2 条）：
+ * 防止 `https://裸域/ -> 301 https://www.<域>/` 丢失 `Sec-CH-UA*` / `Sec-Fetch-*` 被静态 WAF 误拒，
+ * 同时继续严格剥离 `authorization`、`cookie` 及一切自定义头。
+ */
+const SAME_SITE_HTTPS_REDIRECT_SAFE_HEADERS: ReadonlySet<string> = new Set([
+  ...CROSS_ORIGIN_SAFE_REDIRECT_HEADERS,
+  'sec-ch-ua',
+  'sec-ch-ua-mobile',
+  'sec-ch-ua-platform',
+  'sec-fetch-dest',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'sec-fetch-user',
+  'upgrade-insecure-requests',
+]);
+
+function filterCrossOriginRedirectHeaders(
+  headers: Record<string, string>,
+  fromUrl: URL,
+  toUrl: URL,
+): Record<string, string> {
+  const preserveBrowserNavHeaders =
+    fromUrl.protocol === 'https:' &&
+    toUrl.protocol === 'https:' &&
+    isAdmissibleSameSiteRedirect(fromUrl, toUrl);
+  const allowed = preserveBrowserNavHeaders
+    ? SAME_SITE_HTTPS_REDIRECT_SAFE_HEADERS
+    : CROSS_ORIGIN_SAFE_REDIRECT_HEADERS;
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => allowed.has(name.toLowerCase())),
+  );
 }
 
 function sanitizeRequestHeaders(headers: Record<string, string> | undefined): Record<string, string> {
@@ -582,7 +629,7 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) => {
       target,
       options,
       initialSecureContext,
-      false,
+      options.disableConnectionPool === true,
       rememberedBinding
         ? (peerLeafFp) => {
             if (peerLeafFp && peerLeafFp !== rememberedBinding.leafFingerprint256) {
@@ -644,7 +691,7 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) => {
       target,
       { ...options, timeoutMs: remainingForRetry },
       augmentedContext,
-      false,
+      options.disableConnectionPool === true,
     );
     rememberHostAiaBinding(
       aiaCache,
@@ -698,10 +745,14 @@ export async function requestPublicHttp(
     ),
     maxRedirects: method === 'POST' ? 0 : Math.min(Math.max(options.maxRedirects ?? 3, 0), 5),
     truncateBodyAtMaxBytes: options.truncateBodyAtMaxBytes === true,
+    disableConnectionPool: options.disableConnectionPool === true,
   };
   const resolver = dependencies.resolver ?? resolvePublicHttpUrl;
   const execute = dependencies.executePinned ?? executePinnedHttp;
-  let scope = poolableHeaders(options.headers) ? dependencies.scope : undefined;
+  let scope =
+    !effective.disableConnectionPool && poolableHeaders(options.headers)
+      ? dependencies.scope
+      : undefined;
   let current = raw;
   let currentHeaders = effective.headers;
 
@@ -763,18 +814,11 @@ export async function requestPublicHttp(
     if (hop === effective.maxRedirects) {
       throw new EgressBlockedError('too_many_redirects');
     }
+    const headersBeforeRedirect = currentHeaders;
+    let nextUrlObj: URL;
     try {
-      const next = new URL(location, target.url);
-      if (next.origin !== target.url.origin) {
-        scope = undefined;
-        // 即使当前调用者误带认证信息，也不能在跨域 redirect 时泄给另一站。
-        currentHeaders = Object.fromEntries(
-          Object.entries(currentHeaders).filter(
-            ([name]) => ['accept', 'accept-language', 'accept-encoding', 'user-agent'].includes(name.toLowerCase()),
-          ),
-        );
-      }
-      current = next.toString();
+      nextUrlObj = new URL(location, target.url);
+      current = nextUrlObj.toString();
     } catch {
       throw new EgressBlockedError('invalid_redirect');
     }
@@ -789,21 +833,24 @@ export async function requestPublicHttp(
       invalidateHttpScope(dependencies.scope);
       throw error;
     }
+    let effectiveNextUrl = nextUrlObj;
     if (directive?.rewriteUrl && directive.rewriteUrl !== current) {
       try {
-        const rewritten = new URL(directive.rewriteUrl);
-        if (rewritten.origin !== target.url.origin) {
-          scope = undefined;
-          currentHeaders = Object.fromEntries(
-            Object.entries(currentHeaders).filter(
-              ([name]) => ['accept', 'accept-language', 'accept-encoding', 'user-agent'].includes(name.toLowerCase()),
-            ),
-          );
-        }
-        current = rewritten.toString();
+        effectiveNextUrl = new URL(directive.rewriteUrl);
+        current = effectiveNextUrl.toString();
       } catch {
         throw new EgressBlockedError('invalid_redirect');
       }
+    }
+    if (effectiveNextUrl.origin !== target.url.origin) {
+      scope = undefined;
+      // 跨 origin 跳转严格剥离凭据（authorization/cookie）与自定义头；
+      // 仅在同注册域 HTTPS 跳转时保留无凭据标准浏览器导航头（Sec-CH-UA* / Sec-Fetch-* / Upgrade-Insecure-Requests）。
+      currentHeaders = filterCrossOriginRedirectHeaders(
+        headersBeforeRedirect,
+        target.url,
+        effectiveNextUrl,
+      );
     }
     if (
       directive &&

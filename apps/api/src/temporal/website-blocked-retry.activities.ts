@@ -197,6 +197,8 @@ export function createWebsiteBlockedRetryActivities(
           isImportedBuyer,
           prefetchHomepageHtml: true,
           bypassRobotsCache: true,
+          // 主控裁定：隔时复测站点不进入停手线 1 基线与滑动窗口（不进分子也不进分母）。
+          excludeFromTier2EgressHealth: true,
           // 隔时复测绝不再排入新的 WebsiteBlockedRetryScheduled。
           scheduleBlockedRetry: false,
           now: nowFn,

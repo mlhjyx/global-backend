@@ -17,6 +17,35 @@ import {
   type CrawlRateLimitFenceState,
   type CrawlRateLimitRecordInput,
 } from './crawl-rate-limit-fence';
+import {
+  buildTier2RedisKeys,
+  CRAWL_TIER2_RATE_LIMIT_BUCKET_ID,
+  formatTier2UtcDateBucket,
+  hashTier2DomainKey,
+  normalizeTier2RegistrableDomain,
+  resolveCrawlTier2StoreConfig,
+  TIER2_CLAIM_ADMISSION_SCRIPT,
+  TIER2_CONSUME_PHYSICAL_REQUEST_SCRIPT,
+  TIER2_DAILY_KEY_TTL_MS,
+  TIER2_EXTEND_COOLDOWN_SCRIPT,
+  TIER2_GET_SNAPSHOT_SCRIPT,
+  TIER2_HEALTH_RETENTION_MS,
+  TIER2_KILL_SWITCH_READ_SCRIPT,
+  TIER2_KILL_SWITCH_SET_SCRIPT,
+  TIER2_PREFLIGHT_SCRIPT,
+  TIER2_RECORD_HONEST_OUTCOME_SCRIPT,
+  TIER2_RECORD_TIER2_OUTCOME_SCRIPT,
+  TIER2_STATS_RETENTION_MS,
+  type CrawlTier2CircuitEvaluation,
+  type CrawlTier2ClaimResult,
+  type CrawlTier2HealthSnapshot,
+  type CrawlTier2KillSwitchReason,
+  type CrawlTier2PhysicalRequestGateResult,
+  type CrawlTier2PreflightResult,
+  type CrawlTier2Store,
+  type CrawlTier2StoreConfig,
+  type ResolvedCrawlTier2StoreConfig,
+} from './crawl-tier2-store';
 import type { RateLimitPriority, RateLimitSpec, RateLimitStore } from './rate-limiter';
 
 export interface RedisScriptClient {
@@ -142,6 +171,7 @@ export function validateRedisConnectionUrl(value: string): string {
 
 export class UnavailableRateLimitStore implements RateLimitStore {
   readonly crawlRateLimitFence: CrawlRateLimitFence;
+  readonly crawlTier2Store: CrawlTier2Store;
 
   constructor(private readonly reason = 'authoritative rate-limit store unavailable') {
     this.crawlRateLimitFence = {
@@ -154,6 +184,22 @@ export class UnavailableRateLimitStore implements RateLimitStore {
       clearOnSuccess: async () => {
         throw new RateLimitStoreUnavailableError(this.reason);
       },
+    };
+    const failClosed = async (): Promise<never> => {
+      throw new RateLimitStoreUnavailableError(this.reason);
+    };
+    this.crawlTier2Store = {
+      config: resolveCrawlTier2StoreConfig(),
+      preflight: failClosed,
+      isKillSwitchActive: failClosed,
+      acquireSlot: failClosed,
+      claimAdmission: failClosed,
+      consumePhysicalRequest: failClosed,
+      extendSecondaryBlockCooldown: failClosed,
+      recordHonestEgressOutcome: failClosed,
+      recordTier2DomainOutcome: failClosed,
+      getHealthSnapshot: failClosed,
+      tripKillSwitch: failClosed,
     };
   }
 
@@ -228,10 +274,11 @@ local lease_ms = tonumber(ARGV[3])
 local lease_id = ARGV[4]
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms)
 ${queueSetup}local running = redis.call('ZCARD', KEYS[2])
-local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens') or rps)
+local burst = math.max(1, rps)
+local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens') or burst)
 local last_refill = tonumber(redis.call('HGET', KEYS[1], 'last_refill') or now_ms)
 if now_ms > last_refill then
-  tokens = math.min(rps, tokens + ((now_ms - last_refill) / 1000) * rps)
+  tokens = math.min(burst, tokens + ((now_ms - last_refill) / 1000) * rps)
 end
 if tokens >= 1 and running < concurrency then
 ${queueGrant}  tokens = tokens - 1
@@ -402,6 +449,9 @@ export class RedisRateLimitStore implements RateLimitStore {
   private readonly random: () => number;
   private readonly crawlRateLimitKeyPrefix: string;
   private readonly crawlRateLimitConfig?: CrawlRateLimitFenceConfig;
+  private readonly crawlTier2Config: ResolvedCrawlTier2StoreConfig;
+  private readonly crawlTier2Keys: ReturnType<typeof buildTier2RedisKeys>;
+  readonly crawlTier2Store: CrawlTier2Store;
 
   constructor(
     private readonly client: RedisScriptClient,
@@ -417,6 +467,7 @@ export class RedisRateLimitStore implements RateLimitStore {
       random?: () => number;
       crawlRateLimitKeyPrefix?: string;
       crawlRateLimitConfig?: CrawlRateLimitFenceConfig;
+      crawlTier2Config?: CrawlTier2StoreConfig;
     },
   ) {
     this.namespace = options?.namespace ?? 'global:tool-limit';
@@ -440,6 +491,13 @@ export class RedisRateLimitStore implements RateLimitStore {
     this.random = options?.random ?? Math.random;
     this.crawlRateLimitKeyPrefix = options?.crawlRateLimitKeyPrefix ?? CRAWL_RATELIMIT_KEY_PREFIX;
     this.crawlRateLimitConfig = options?.crawlRateLimitConfig;
+    this.crawlTier2Config = resolveCrawlTier2StoreConfig(options?.crawlTier2Config);
+    this.crawlTier2Keys = buildTier2RedisKeys(this.crawlTier2Config.keyPrefix);
+    this.specs.set(CRAWL_TIER2_RATE_LIMIT_BUCKET_ID, {
+      rps: this.crawlTier2Config.globalRps,
+      concurrency: this.crawlTier2Config.globalConcurrency,
+    });
+    this.crawlTier2Store = this.createCrawlTier2Store();
   }
 
   configure(toolId: string, rps: number, concurrency: number): void {
@@ -846,6 +904,351 @@ export class RedisRateLimitStore implements RateLimitStore {
       await this.evalCrawlRateLimitFence(domain, 'clear', nowMs);
     },
   };
+
+  private parseTier2HealthSnapshot(raw: unknown): CrawlTier2HealthSnapshot {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw invalidProtocolResponse('Redis tier2 health snapshot invalid');
+    }
+    const obj = raw as Record<string, unknown>;
+    const num = (v: unknown, fallback = 0): number =>
+      typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    const nullableNum = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) ? v : null;
+    return {
+      killSwitchActive: obj.killSwitchActive === true,
+      killSwitchValue: typeof obj.killSwitchValue === 'string' && obj.killSwitchValue ? obj.killSwitchValue : null,
+      egressBaselineBlockRate: num(obj.egressBaselineBlockRate, this.crawlTier2Config.egressAnchorBaselineBlockRate),
+      egressBaselineDomains: Math.trunc(num(obj.egressBaselineDomains, 0)),
+      egressWindowBlockRate: nullableNum(obj.egressWindowBlockRate),
+      egressWindowDomains: Math.trunc(num(obj.egressWindowDomains, 0)),
+      majorWafBaselineBlockRate: nullableNum(obj.majorWafBaselineBlockRate),
+      majorWafBaselineDomains: Math.trunc(num(obj.majorWafBaselineDomains, 0)),
+      majorWafWindowBlockRate: nullableNum(obj.majorWafWindowBlockRate),
+      majorWafWindowDomains: Math.trunc(num(obj.majorWafWindowDomains, 0)),
+      liveRevisitBlockedCount: Math.trunc(num(obj.liveRevisitBlockedCount, 0)),
+      liveRevisitTotal: Math.trunc(num(obj.liveRevisitTotal, 0)),
+      tier2TotalDomains: Math.trunc(num(obj.tier2TotalDomains, 0)),
+      tier2SecondaryBlockedDomains: Math.trunc(num(obj.tier2SecondaryBlockedDomains, 0)),
+      tier2SecondaryBlockRate: nullableNum(obj.tier2SecondaryBlockRate),
+    };
+  }
+
+  private parseTier2CircuitEvaluation(rawJson: unknown): CrawlTier2CircuitEvaluation {
+    if (typeof rawJson !== 'string') {
+      throw invalidProtocolResponse('Redis tier2 circuit response invalid');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw invalidProtocolResponse('Redis tier2 circuit JSON invalid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw invalidProtocolResponse('Redis tier2 circuit payload invalid');
+    }
+    const obj = parsed as Record<string, unknown>;
+    const reason =
+      typeof obj.tripReason === 'string' && obj.tripReason
+        ? (obj.tripReason as CrawlTier2KillSwitchReason)
+        : undefined;
+    return {
+      tripped: obj.tripped === true,
+      newlyTripped: obj.newlyTripped === true,
+      ...(reason ? { tripReason: reason } : {}),
+      snapshot: this.parseTier2HealthSnapshot(obj.snapshot),
+    };
+  }
+
+  private createCrawlTier2Store(): CrawlTier2Store {
+    return {
+      config: this.crawlTier2Config,
+    preflight: async (registrableDomain: string, nowMs?: number): Promise<CrawlTier2PreflightResult> => {
+      const domain = normalizeTier2RegistrableDomain(registrableDomain);
+      if (!domain) {
+        return { allowed: false, reason: 'domain_cooldown' };
+      }
+      const utcDate = formatTier2UtcDateBucket(nowMs ?? this.now());
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_PREFLIGHT_SCRIPT,
+          4,
+          this.crawlTier2Keys.killSwitch,
+          this.crawlTier2Keys.domain(domain),
+          this.crawlTier2Keys.daily(utcDate),
+          this.crawlTier2Keys.dailyRequests(utcDate),
+          this.crawlTier2Config.dailyMaxDomains,
+          this.crawlTier2Config.dailyMaxRequests,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 preflight unavailable');
+      }
+      if (!Array.isArray(raw) || raw.length !== 3 || typeof raw[0] !== 'string') {
+        throw invalidProtocolResponse('Redis tier2 preflight response invalid');
+      }
+      if (raw[0] === 'allowed') {
+        return { allowed: true, dailyCount: Number(raw[2]) || 0 };
+      }
+      const reason = raw[1] as CrawlTier2PreflightResult['reason'];
+      if (reason === 'kill_switch_active') {
+        return { allowed: false, reason, killSwitchValue: String(raw[2] ?? '') };
+      }
+      if (reason === 'domain_cooldown') {
+        return { allowed: false, reason, domainCooldownRemainingMs: Number(raw[2]) || 0 };
+      }
+      if (reason === 'daily_request_cap_reached') {
+        return { allowed: false, reason, dailyRequestCount: Number(raw[2]) || 0 };
+      }
+      return { allowed: false, reason: 'daily_cap_reached', dailyCount: Number(raw[2]) || 0 };
+    },
+    isKillSwitchActive: async (): Promise<{ readonly active: boolean; readonly value: string | null }> => {
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_KILL_SWITCH_READ_SCRIPT,
+          1,
+          this.crawlTier2Keys.killSwitch,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 kill switch unavailable');
+      }
+      if (!Array.isArray(raw) || raw.length !== 2) {
+        throw invalidProtocolResponse('Redis tier2 kill switch response invalid');
+      }
+      const active = raw[0] === 1;
+      const value = active && typeof raw[1] === 'string' && raw[1] ? raw[1] : null;
+      return { active, value };
+    },
+    acquireSlot: async (signal?: AbortSignal): Promise<() => Promise<void>> => {
+      const spec = this.specs.get(CRAWL_TIER2_RATE_LIMIT_BUCKET_ID) ?? {
+        rps: this.crawlTier2Config.globalRps,
+        concurrency: this.crawlTier2Config.globalConcurrency,
+      };
+      return this.acquireBucket(
+        this.namespace,
+        CRAWL_TIER2_RATE_LIMIT_BUCKET_ID,
+        spec,
+        this.now(),
+        'global',
+        undefined,
+        signal,
+      );
+    },
+    claimAdmission: async (registrableDomain: string, nowMs?: number): Promise<CrawlTier2ClaimResult> => {
+      const domain = normalizeTier2RegistrableDomain(registrableDomain);
+      if (!domain) {
+        return { admitted: false, reason: 'domain_cooldown' };
+      }
+      const utcDate = formatTier2UtcDateBucket(nowMs ?? this.now());
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_CLAIM_ADMISSION_SCRIPT,
+          4,
+          this.crawlTier2Keys.killSwitch,
+          this.crawlTier2Keys.domain(domain),
+          this.crawlTier2Keys.daily(utcDate),
+          this.crawlTier2Keys.dailyRequests(utcDate),
+          this.crawlTier2Config.domainCooldownMs,
+          this.crawlTier2Config.dailyMaxDomains,
+          TIER2_DAILY_KEY_TTL_MS,
+          this.crawlTier2Config.dailyMaxRequests,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 admission unavailable');
+      }
+      if (!Array.isArray(raw) || raw.length !== 3 || typeof raw[0] !== 'string') {
+        throw invalidProtocolResponse('Redis tier2 admission response invalid');
+      }
+      if (raw[0] === 'admitted') {
+        return { admitted: true, dailyCount: Number(raw[2]) || 0 };
+      }
+      const reason = raw[1] as CrawlTier2ClaimResult['reason'];
+      if (reason === 'kill_switch_active') {
+        return { admitted: false, reason, killSwitchValue: String(raw[2] ?? '') };
+      }
+      if (reason === 'domain_cooldown') {
+        return { admitted: false, reason };
+      }
+      if (reason === 'daily_request_cap_reached') {
+        return { admitted: false, reason, dailyRequestCount: Number(raw[2]) || 0 };
+      }
+      return { admitted: false, reason: 'daily_cap_reached', dailyCount: Number(raw[2]) || 0 };
+    },
+    consumePhysicalRequest: async (nowMs?: number): Promise<CrawlTier2PhysicalRequestGateResult> => {
+      const utcDate = formatTier2UtcDateBucket(nowMs ?? this.now());
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_CONSUME_PHYSICAL_REQUEST_SCRIPT,
+          2,
+          this.crawlTier2Keys.killSwitch,
+          this.crawlTier2Keys.dailyRequests(utcDate),
+          this.crawlTier2Config.dailyMaxRequests,
+          TIER2_DAILY_KEY_TTL_MS,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 physical request gate unavailable');
+      }
+      if (!Array.isArray(raw) || raw.length !== 3 || typeof raw[0] !== 'string') {
+        throw invalidProtocolResponse('Redis tier2 physical request gate response invalid');
+      }
+      if (raw[0] === 'allowed') {
+        return { allowed: true, dailyRequestCount: Number(raw[2]) || 0 };
+      }
+      const reason = raw[1] as CrawlTier2PhysicalRequestGateResult['reason'];
+      if (reason === 'kill_switch_active') {
+        return { allowed: false, reason, killSwitchValue: String(raw[2] ?? '') };
+      }
+      return {
+        allowed: false,
+        reason: 'daily_request_cap_reached',
+        dailyRequestCount: Number(raw[2]) || 0,
+      };
+    },
+    extendSecondaryBlockCooldown: async (registrableDomain: string): Promise<void> => {
+      const domain = normalizeTier2RegistrableDomain(registrableDomain);
+      if (!domain) return;
+      try {
+        await this.client.eval(
+          TIER2_EXTEND_COOLDOWN_SCRIPT,
+          1,
+          this.crawlTier2Keys.domain(domain),
+          this.crawlTier2Config.secondaryBlockCooldownMs,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 cooldown extension unavailable');
+      }
+    },
+    recordHonestEgressOutcome: async (input): Promise<CrawlTier2CircuitEvaluation> => {
+      const domain = normalizeTier2RegistrableDomain(input.registrableDomain);
+      const effectiveNow = input.nowMs ?? this.now();
+      if (!domain) {
+        const snapshot = await this.crawlTier2Store.getHealthSnapshot();
+        return { tripped: false, newlyTripped: false, snapshot };
+      }
+      const k = this.crawlTier2Keys;
+      const cfg = this.crawlTier2Config;
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_RECORD_HONEST_OUTCOME_SCRIPT,
+          13,
+          k.killSwitch,
+          k.healthSeq,
+          k.baselineAllOrder,
+          k.baselineAllStatus,
+          k.windowAllOrder,
+          k.windowAllStatus,
+          k.baselineWafOrder,
+          k.baselineWafStatus,
+          k.windowWafOrder,
+          k.windowWafStatus,
+          k.liveRevisitOrder,
+          k.liveRevisitStatus,
+          k.statsDomains,
+          hashTier2DomainKey(domain),
+          input.blocked ? '1' : '0',
+          input.majorWafVendor ? '1' : '0',
+          input.wasPreviouslyLive ? '1' : '0',
+          input.tier2Enabled ? '1' : '0',
+          cfg.egressBaselineMaxDomains,
+          cfg.egressBaselineMinDomains,
+          cfg.egressWindowSize,
+          cfg.egressAnchorBaselineBlockRate,
+          cfg.egressMaxDeltaPp,
+          cfg.liveRevisitMinBlockedCount,
+          cfg.liveRevisitBlockRatePct,
+          TIER2_HEALTH_RETENTION_MS,
+          new Date(effectiveNow).toISOString(),
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 honest health update unavailable');
+      }
+      return this.parseTier2CircuitEvaluation(raw);
+    },
+    recordTier2DomainOutcome: async (input): Promise<CrawlTier2CircuitEvaluation> => {
+      const domain = normalizeTier2RegistrableDomain(input.registrableDomain);
+      const effectiveNow = input.nowMs ?? this.now();
+      if (!domain) {
+        const snapshot = await this.crawlTier2Store.getHealthSnapshot();
+        return { tripped: false, newlyTripped: false, snapshot };
+      }
+      const k = this.crawlTier2Keys;
+      const cfg = this.crawlTier2Config;
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_RECORD_TIER2_OUTCOME_SCRIPT,
+          7,
+          k.killSwitch,
+          k.statsDomains,
+          k.baselineAllStatus,
+          k.windowAllStatus,
+          k.baselineWafStatus,
+          k.windowWafStatus,
+          k.liveRevisitStatus,
+          hashTier2DomainKey(domain),
+          input.secondaryBlocked ? '1' : '0',
+          cfg.secondaryMinDomains,
+          cfg.secondaryBlockRatePct,
+          TIER2_STATS_RETENTION_MS,
+          cfg.egressBaselineMinDomains,
+          cfg.egressAnchorBaselineBlockRate,
+          new Date(effectiveNow).toISOString(),
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 outcome update unavailable');
+      }
+      return this.parseTier2CircuitEvaluation(raw);
+    },
+    getHealthSnapshot: async (): Promise<CrawlTier2HealthSnapshot> => {
+      const k = this.crawlTier2Keys;
+      const cfg = this.crawlTier2Config;
+      let raw: unknown;
+      try {
+        raw = await this.client.eval(
+          TIER2_GET_SNAPSHOT_SCRIPT,
+          7,
+          k.killSwitch,
+          k.baselineAllStatus,
+          k.windowAllStatus,
+          k.baselineWafStatus,
+          k.windowWafStatus,
+          k.liveRevisitStatus,
+          k.statsDomains,
+          cfg.egressBaselineMinDomains,
+          cfg.egressAnchorBaselineBlockRate,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 health snapshot unavailable');
+      }
+      if (typeof raw !== 'string') {
+        throw invalidProtocolResponse('Redis tier2 snapshot response invalid');
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw invalidProtocolResponse('Redis tier2 snapshot JSON invalid');
+      }
+      return this.parseTier2HealthSnapshot(parsed);
+    },
+    tripKillSwitch: async (value: string): Promise<void> => {
+      const normalized = value.trim() || 'manual_stop';
+      try {
+        await this.client.eval(
+          TIER2_KILL_SWITCH_SET_SCRIPT,
+          1,
+          this.crawlTier2Keys.killSwitch,
+          normalized,
+        );
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis tier2 kill switch write unavailable');
+      }
+    },
+    };
+  }
 
   async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {
     if (!delayMs) return;

@@ -1,6 +1,15 @@
 import type { Prisma } from '@prisma/client';
 import { classifyAntiBotResponse } from '../../adapters/anti-bot-classifier';
 import {
+  detectMajorWafVendor,
+  emitCrawlTier2AuditLog,
+  evaluateTier2PolicyExclusions,
+  evaluateTier2StaticAdmission,
+  executeTier2BrowserIdentityFallback,
+  type CrawlTier2AuditRecord,
+  type Tier2CompanyContext,
+} from '../../adapters/crawl-tier2-fallback';
+import {
   getEgressBlockedDnsErrorKind,
   type DnsErrorKind,
 } from '../../adapters/egress-blocked-error';
@@ -40,6 +49,11 @@ import {
   type CrawlRateLimitFence,
 } from '../../execution-limits/crawl-rate-limit-fence';
 import {
+  isCrawlBrowserIdentityFallbackEnabled,
+  type CrawlTier2Store,
+  type MajorWafVendor,
+} from '../../execution-limits/crawl-tier2-store';
+import {
   RateLimitAcquireTimeoutError,
   RateLimitStoreUnavailableError,
 } from '../../execution-limits/redis-rate-limit-store';
@@ -62,6 +76,7 @@ import {
   derivePersistedEntryUrl,
   extractActiveSubpageBlockHistory,
   isValidCanonicalOrigin,
+  isWebOriginDueForBlockedRetry,
   isWebOriginEntryFresh,
   isWebOriginEntryShareable,
   mergeCompanyWebOrigins,
@@ -84,6 +99,7 @@ import {
   type EnsureCompanyWebOriginResult,
   type PassiveReResolveTrigger,
   type PrefetchedHomepageResult,
+  type Tier2RescuedPagesResult,
   type WebOriginEntry,
   type WebOriginRedirectHop,
   type WebOriginResolutionStatus,
@@ -165,6 +181,11 @@ export interface WebOriginResolverDependencies extends WebOriginBrokerEgressDepe
   readonly resolveUrl?: PublicUrlResolver;
   readonly evaluateRobots?: typeof evaluateRobotsAccess;
   readonly crawlRateLimitFence?: CrawlRateLimitFence;
+  readonly tier2Store?: CrawlTier2Store;
+  readonly workspaceId?: string;
+  readonly runId?: string;
+  readonly onTier2Audit?: (record: CrawlTier2AuditRecord) => void;
+  readonly tier2Sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly bypassRobotsCache?: boolean;
   readonly scope?: PublicHttpScope;
   readonly signal?: AbortSignal;
@@ -214,6 +235,9 @@ export function createWebOriginDependenciesFromToolContext(
     dispatchPhysicalWire,
     admitUrl,
     ...(ctx.crawlRateLimitFence ? { crawlRateLimitFence: ctx.crawlRateLimitFence } : {}),
+    ...(ctx.crawlTier2Store ? { tier2Store: ctx.crawlTier2Store } : {}),
+    ...(ctx.workspaceId ? { workspaceId: ctx.workspaceId } : {}),
+    ...(ctx.runId ? { runId: ctx.runId } : {}),
     ...(ctx.publicHttpScope ? { scope: ctx.publicHttpScope } : {}),
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.authorizeExternalAction
@@ -237,6 +261,14 @@ export interface ResolveWebOriginFromSeedInput {
   readonly previousEntry?: WebOriginEntry;
   /** 强制刷新或隔时复测时跳过进程内 1h robots 缓存重新拉取 `/robots.txt`。 */
   readonly bypassRobotsCache?: boolean;
+  /** 仅当上层 L1 官网提取显式允许且环境开关开启时，在静态 403 命中三条件后触发第二档兜底。 */
+  readonly enableTier2Fallback?: boolean;
+  /** 标记此前已确认 LIVE 的站点复访（用于停手线 1 复访新变拦截统计）。 */
+  readonly previouslyLive?: boolean;
+  /** 主控裁定：已为 HTTP_BLOCKED、待隔时重试或定向补抓候选站时，不计入停手线 1 基线与滑动窗口（不进分子也不进分母）。 */
+  readonly excludeFromTier2EgressHealth?: boolean;
+  /** 可选公司元数据（用于第二档中国同行与排除名单门禁）。 */
+  readonly tier2Context?: Tier2CompanyContext;
   /** 必填：必须传入 ToolBroker 体系的出网治理依赖（M8）。 */
   readonly dependencies: WebOriginResolverDependencies;
 }
@@ -244,6 +276,7 @@ export interface ResolveWebOriginFromSeedInput {
 export interface ResolveWebOriginFromSeedResult {
   readonly entry: WebOriginEntry;
   readonly prefetchedHomepage?: PrefetchedHomepageResult;
+  readonly tier2RescuedPages?: Tier2RescuedPagesResult;
 }
 
 export interface WorkspacePrismaPort {
@@ -267,6 +300,10 @@ export interface EnsureCompanyWebOriginInput {
   readonly isImportedBuyer?: boolean;
   readonly forceRefresh?: boolean;
   readonly prefetchHomepageHtml?: boolean;
+  readonly enableTier2Fallback?: boolean;
+  /** 主控裁定：已知此前拦截/隔时重试/补抓金丝雀站点，排除出停手线 1 基线与滑动窗口。 */
+  readonly excludeFromTier2EgressHealth?: boolean;
+  readonly tier2Context?: Tier2CompanyContext;
   /** 必填：必须传入 ToolBroker 体系的出网治理依赖（M8）。 */
   readonly dependencies: WebOriginResolverDependencies;
 }
@@ -863,6 +900,100 @@ export async function resolveWebOriginFromSeed(
 
   const siteDomain = resolvedSeed.siteDomain;
   const bypassRobotsCache = Boolean(input.bypassRobotsCache ?? deps.bypassRobotsCache);
+  const tier2SwitchEnabled = isCrawlBrowserIdentityFallbackEnabled();
+  const tier2AllowedForCall = Boolean(input.enableTier2Fallback && tier2SwitchEnabled);
+  const wasPreviouslyLive = Boolean(input.previouslyLive || input.previousEntry?.status === 'LIVE');
+  const skipTier2EgressHealth = Boolean(
+    input.excludeFromTier2EgressHealth ||
+      input.previousEntry?.status === 'HTTP_BLOCKED' ||
+      isWebOriginDueForBlockedRetry(input.previousEntry, readNow()),
+  );
+
+  const recordHonestEgressHealth = async (params: {
+    readonly blocked: boolean;
+    readonly majorWafVendor?: MajorWafVendor | null;
+    readonly honestStatus?: number | null;
+  }): Promise<void> => {
+    if (!deps.tier2Store || skipTier2EgressHealth) return;
+    try {
+      const evaluation = await deps.tier2Store.recordHonestEgressOutcome({
+        registrableDomain: siteDomain,
+        blocked: params.blocked,
+        majorWafVendor: params.majorWafVendor ?? null,
+        wasPreviouslyLive,
+        tier2Enabled: tier2SwitchEnabled,
+        nowMs: readNow(),
+      });
+      if (evaluation.newlyTripped && evaluation.tripReason) {
+        console.warn('[crawl-tier2] auto kill switch tripped (stop line 1)', {
+          reason: evaluation.tripReason,
+          egressBaselineBlockRate: evaluation.snapshot.egressBaselineBlockRate,
+          egressWindowBlockRate: evaluation.snapshot.egressWindowBlockRate,
+          liveRevisitBlockedCount: evaluation.snapshot.liveRevisitBlockedCount,
+          liveRevisitTotal: evaluation.snapshot.liveRevisitTotal,
+        });
+        emitCrawlTier2AuditLog(
+          {
+            event: 'kill_switch_tripped',
+            registrableDomain: siteDomain,
+            workspaceId: deps.workspaceId ?? null,
+            runId: deps.runId ?? null,
+            honestStatus: params.honestStatus ?? null,
+            wafVendorHint: params.majorWafVendor ?? null,
+            robotsBasis: null,
+            crawlDelayMs: null,
+            pageSlot: null,
+            pageRole: null,
+            httpStatus: params.honestStatus ?? null,
+            outcome: evaluation.tripReason,
+            yieldedCompanyChannelCount: 0,
+            yieldedNamedContactCount: 0,
+            cooldownDays: null,
+            egressBaselineBlockRate: evaluation.snapshot.egressBaselineBlockRate,
+            egressWindowBlockRate: evaluation.snapshot.egressWindowBlockRate,
+            tier2SecondaryBlockRate: evaluation.snapshot.tier2SecondaryBlockRate,
+          },
+          deps.onTier2Audit,
+        );
+      }
+    } catch {
+      // 出口健康记录失败不得影响常规 GlobalBot/1.0 抓取主链（第二档准入侧独立做 Redis Fail-Closed）。
+    }
+  };
+
+  const emitTier2SkippedForIneligible = (
+    honestStatus: number | null,
+    outcome: string,
+    wafVendorHint: string | null = null,
+    robotsBasis: '200_allowed' | '404_absent' | null = null,
+    crawlDelayMs: number | null = null,
+  ): void => {
+    if (!tier2AllowedForCall) return;
+    emitCrawlTier2AuditLog(
+      {
+        event: 'skipped',
+        registrableDomain: siteDomain,
+        workspaceId: deps.workspaceId ?? null,
+        runId: deps.runId ?? null,
+        honestStatus,
+        wafVendorHint,
+        robotsBasis,
+        crawlDelayMs,
+        pageSlot: null,
+        pageRole: null,
+        httpStatus: honestStatus,
+        outcome,
+        yieldedCompanyChannelCount: 0,
+        yieldedNamedContactCount: 0,
+        cooldownDays: null,
+        egressBaselineBlockRate: null,
+        egressWindowBlockRate: null,
+        tier2SecondaryBlockRate: null,
+      },
+      deps.onTier2Audit,
+    );
+  };
+
   // 第一档 ①：物理发包前先查真限流退避栅栏（Redis 不可读时 fail-closed 原样抛出，0 出网）。
   if (deps.crawlRateLimitFence) {
     const fence = await deps.crawlRateLimitFence.check(siteDomain, readNow());
@@ -1102,6 +1233,35 @@ export async function resolveWebOriginFromSeed(
         const fallback = await tryWwwFallback();
         if (fallback) return fallback;
       }
+      if (mapped.status === 'HTTP_BLOCKED') {
+        const robotsMajorWaf: MajorWafVendor | undefined =
+          robots.wafVendorHint === 'cloudflare' ||
+          robots.wafVendorHint === 'akamai' ||
+          robots.wafVendorHint === 'cloudfront' ||
+          robots.wafVendorHint === 'azure'
+            ? robots.wafVendorHint
+            : undefined;
+        await recordHonestEgressHealth({
+          blocked: true,
+          majorWafVendor: robotsMajorWaf,
+          honestStatus: robots.httpStatus ?? null,
+        });
+        emitTier2SkippedForIneligible(
+          robots.httpStatus ?? null,
+          `robots_blocked:${robots.reason}`,
+          robots.wafVendorHint ?? null,
+          null,
+          robots.crawlDelayMs ?? 0,
+        );
+      } else if (mapped.status === 'ROBOTS_DISALLOWED') {
+        emitTier2SkippedForIneligible(
+          null,
+          'robots_disallowed',
+          null,
+          null,
+          robots.crawlDelayMs ?? 0,
+        );
+      }
       return fail(mapped.status, mapped.detail, withPrefix([]), {
         crossSiteTargetDomain: mapped.crossSiteTargetDomain,
         robotsSummary: mapped.robotsSummary,
@@ -1331,6 +1491,7 @@ export async function resolveWebOriginFromSeed(
       );
     }
 
+    const honestFinishedAtMs = readNow();
     pushSafeHop(response.finalUrl, response.status, currentHopUpgraded);
     const finalChain = withPrefix(hops);
     const finalOriginForRobots = URL.parse(response.finalUrl)?.origin ?? null;
@@ -1345,8 +1506,16 @@ export async function resolveWebOriginFromSeed(
       url: response.finalUrl,
       nowMs: classifyNowMs,
     });
+    const majorWafVendor = detectMajorWafVendor(response.headers, response.text);
 
     if (antiBot.kind === 'TRUE_RATE_LIMIT') {
+      emitTier2SkippedForIneligible(
+        response.status,
+        `true_rate_limit:${antiBot.reason}`,
+        antiBot.wafVendorHint ?? majorWafVendor ?? null,
+        latestRobots.robotsBasis ?? null,
+        latestRobots.crawlDelayMs ?? 0,
+      );
       return handleTrueRateLimit(
         response.status,
         antiBot.retryAfterMs,
@@ -1357,6 +1526,18 @@ export async function resolveWebOriginFromSeed(
     }
 
     if (antiBot.kind === 'CAPTCHA_OR_LOGIN_WALL') {
+      await recordHonestEgressHealth({
+        blocked: true,
+        majorWafVendor,
+        honestStatus: response.status,
+      });
+      emitTier2SkippedForIneligible(
+        response.status,
+        `anti_bot_captcha_or_login_wall:${antiBot.reason}`,
+        antiBot.wafVendorHint ?? majorWafVendor ?? null,
+        latestRobots.robotsBasis ?? null,
+        latestRobots.crawlDelayMs ?? 0,
+      );
       const detail =
         response.status === 401 || response.status === 407 || response.status === 451
           ? `http_${response.status}`
@@ -1369,12 +1550,130 @@ export async function resolveWebOriginFromSeed(
     }
 
     if (antiBot.kind === 'JS_CHALLENGE') {
+      await recordHonestEgressHealth({
+        blocked: true,
+        majorWafVendor,
+        honestStatus: response.status,
+      });
+      emitTier2SkippedForIneligible(
+        response.status,
+        `anti_bot_js_challenge:${antiBot.reason}`,
+        antiBot.wafVendorHint ?? majorWafVendor ?? null,
+        latestRobots.robotsBasis ?? null,
+        latestRobots.crawlDelayMs ?? 0,
+      );
       return fail('HTTP_BLOCKED', 'js_challenge', finalChain, {
         robotsSummary: finalRobotsSummary,
       });
     }
 
     if (antiBot.kind === 'STATIC_403') {
+      const admission = evaluateTier2StaticAdmission({
+        honestStatus: response.status,
+        antiBot,
+        robots: latestRobots,
+        seedUrl: candidateUrl,
+        finalUrl: response.finalUrl,
+        responseHeaders: response.headers,
+        responseBody: response.text,
+      });
+      const isTier2Candidate =
+        admission.eligible &&
+        evaluateTier2PolicyExclusions(siteDomain, input.tier2Context).allowed;
+      // 主控裁定：停手线 1 基线和滑动窗口只统计常规诚实请求访问「此前没被判拦截」的站，
+      // 绝不把第二档候选站自己的 403 算进去（不进分子也不进分母）；
+      // 此前已确认 LIVE 的站点复访新变 403 仍照常计入停手线 1b，防止漏报正常站被封。
+      if (!isTier2Candidate || wasPreviouslyLive) {
+        await recordHonestEgressHealth({
+          blocked: true,
+          majorWafVendor,
+          honestStatus: response.status,
+        });
+      }
+      if (tier2AllowedForCall) {
+        if (!admission.eligible) {
+          emitTier2SkippedForIneligible(
+            response.status,
+            admission.reason,
+            admission.wafVendorHint ?? majorWafVendor ?? null,
+            latestRobots.robotsBasis ?? null,
+            latestRobots.crawlDelayMs ?? 0,
+          );
+        } else {
+          const t2Result = await executeTier2BrowserIdentityFallback({
+            registrableDomain: siteDomain,
+            targetUrl: response.finalUrl,
+            honestStatus: response.status,
+            wafVendorHint: admission.wafVendorHint ?? majorWafVendor ?? 'unknown',
+            robotsBasis: admission.robotsBasis!,
+            crawlDelayMs: latestRobots.crawlDelayMs ?? 0,
+            honestFinishedAtMs,
+            workspaceId: deps.workspaceId,
+            runId: deps.runId,
+            companyContext: input.tier2Context,
+            tier2Store: deps.tier2Store,
+            requestHttp: deps.requestHttp,
+            resolveUrl,
+            evaluateRobots,
+            reserveRobotsDelay: deps.reserveRobotsDelay,
+            authorizeExternalAction: deps.authorizeExternalAction,
+            admitUrl: deps.admitUrl,
+            beforePhysicalWire: deps.beforePhysicalWire,
+            dispatchPhysicalWire: deps.dispatchPhysicalWire,
+            signal: deps.signal,
+            timeoutMs,
+            now: readNow,
+            sleep: deps.tier2Sleep,
+            onAudit: deps.onTier2Audit,
+          });
+          if (t2Result.kind === 'rescued') {
+            return {
+              entry: finalizeEntry({
+                kind,
+                regionTag: input.regionTag,
+                seedUrl: originalSeedUrl,
+                canonicalOrigin: null,
+                entryUrl: null,
+                redirectChain: finalChain,
+                status: 'HTTP_BLOCKED',
+                statusDetail: 'tier2_rescued_403',
+                robotsSummary: finalRobotsSummary,
+                previousEntry: input.previousEntry,
+                nowMs: readNow(),
+              }),
+              tier2RescuedPages: {
+                homepage: t2Result.homepage,
+                ...(t2Result.contactLegal ? { contactLegal: t2Result.contactLegal } : {}),
+              },
+            };
+          }
+          if (t2Result.kind === 'secondary_blocked') {
+            return {
+              entry: finalizeEntry({
+                kind,
+                regionTag: input.regionTag,
+                seedUrl: originalSeedUrl,
+                canonicalOrigin: null,
+                entryUrl: null,
+                redirectChain: finalChain,
+                status: 'HTTP_BLOCKED',
+                statusDetail: 'tier2_secondary_blocked',
+                robotsSummary: finalRobotsSummary,
+                previousEntry: input.previousEntry,
+                nowMs: readNow(),
+              }),
+              ...(t2Result.homepage
+                ? {
+                    tier2RescuedPages: {
+                      homepage: t2Result.homepage,
+                      secondaryBlockedOnPage2: true,
+                    },
+                  }
+                : {}),
+            };
+          }
+        }
+      }
       return fail('HTTP_BLOCKED', 'http_403', finalChain, {
         robotsSummary: finalRobotsSummary,
       });
@@ -1392,14 +1691,29 @@ export async function resolveWebOriginFromSeed(
     const assessed = assessStaticPage(response.text, response.finalUrl);
     if (assessed.decision === 'denied') {
       if (assessed.blockSignal) {
+        await recordHonestEgressHealth({
+          blocked: true,
+          majorWafVendor,
+          honestStatus: response.status,
+        });
         return fail('HTTP_BLOCKED', `waf_${assessed.blockSignal}`, finalChain, {
           robotsSummary: finalRobotsSummary,
         });
       }
+      await recordHonestEgressHealth({
+        blocked: false,
+        majorWafVendor,
+        honestStatus: response.status,
+      });
       return fail('UNREACHABLE', 'error_page', finalChain);
     }
 
     if (isParkedHomepageHtml(response.text)) {
+      await recordHonestEgressHealth({
+        blocked: false,
+        majorWafVendor,
+        honestStatus: response.status,
+      });
       return fail('UNREACHABLE', 'parked_domain', finalChain);
     }
 
@@ -1413,9 +1727,14 @@ export async function resolveWebOriginFromSeed(
       return fail('INVALID_REDIRECT', 'invalid_canonical_origin', finalChain);
     }
 
-    // LIVE 成功：清理该域真限流退避栅栏计数
+    // LIVE 成功：清理该域真限流退避栅栏计数并写入停手线 1 正常样本
     const liveNowMs = readNow();
     await deps.crawlRateLimitFence?.clearOnSuccess(siteDomain, liveNowMs).catch(() => undefined);
+    await recordHonestEgressHealth({
+      blocked: false,
+      majorWafVendor,
+      honestStatus: response.status,
+    });
 
     const entryUrl = derivePersistedEntryUrl(response.finalUrl, canonicalOrigin);
     const entry = finalizeEntry({
@@ -1694,11 +2013,20 @@ export async function ensureCompanyWebOrigin(
       ? `shared:${seedInfo.siteDomain}`
       : `ws:${input.workspaceId ?? 'anon'}:${seedInfo.seedUrl ?? input.domain}`;
 
+  const excludeFromTier2EgressHealth = Boolean(
+    input.excludeFromTier2EgressHealth ||
+      existingWebOrigins?.primary.status === 'HTTP_BLOCKED' ||
+      isWebOriginDueForBlockedRetry(existingWebOrigins?.primary, nowMs),
+  );
   const runProbe = async (): Promise<ResolveWebOriginFromSeedResult> =>
     resolveWebOriginFromSeed({
       domain: input.domain,
       seedUrl: effectiveSeedInput,
       prefetchHomepageHtml: input.prefetchHomepageHtml,
+      ...(input.enableTier2Fallback ? { enableTier2Fallback: true } : {}),
+      ...(existingWebOrigins?.primary.status === 'LIVE' ? { previouslyLive: true } : {}),
+      ...(excludeFromTier2EgressHealth ? { excludeFromTier2EgressHealth: true } : {}),
+      ...(input.tier2Context ? { tier2Context: input.tier2Context } : {}),
       dependencies: deps,
     });
 
@@ -1757,6 +2085,9 @@ export async function ensureCompanyWebOrigin(
     // 跨空间并发合并（coalesced）只共享零 PII 的 WebOriginEntry，绝不跨空间传递原始 HTML。
     ...(!coalesced && probeResult.prefetchedHomepage
       ? { prefetchedHomepage: probeResult.prefetchedHomepage }
+      : {}),
+    ...(!coalesced && probeResult.tier2RescuedPages
+      ? { tier2RescuedPages: probeResult.tier2RescuedPages }
       : {}),
   };
 }

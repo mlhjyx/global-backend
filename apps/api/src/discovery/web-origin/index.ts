@@ -19,6 +19,7 @@ export {
   type PassiveReResolveTrigger,
   type PassiveReResolveTriggerKind,
   type PrefetchedHomepageResult,
+  type Tier2RescuedPagesResult,
   type WebOriginEntry,
   type WebOriginRedirectHop,
   type WebOriginResolutionStatus,
