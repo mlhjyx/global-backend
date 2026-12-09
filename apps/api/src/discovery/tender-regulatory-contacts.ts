@@ -14,53 +14,16 @@ import type { CompanyChannelInput } from './company-contact-channel';
 import { evaluateCompanyChannelPhone } from './company-channel-phone-guard';
 import { persistDiscoveredContacts } from './contact-persist';
 import type { LawfulBasis, ProviderContactRecord } from './provider-contract';
+import {
+  parseOpenFdaPhoneWithMetadata,
+  type ParsedPhoneMetadata,
+} from './shared-contact-channel-extractor';
 import { canonicalizeSuppressionValue } from './suppression-value';
 
 const TED_NOTICE_DETAIL_BASE = 'https://ted.europa.eu/en/notice/-/detail/';
 const OPENFDA_REG_BASE = 'https://api.fda.gov/device/registrationlisting.json?search=registration.registration_number:';
 const SAM_LICENSE = 'Public Domain (U.S. Government Work)';
 const TED_LICENSE = 'CC BY 4.0';
-
-const DIAL_CODE_BY_COUNTRY: Readonly<Record<string, string>> = Object.freeze({
-  US: '1',
-  CA: '1',
-  GB: '44',
-  DE: '49',
-  FR: '33',
-  IT: '39',
-  ES: '34',
-  NL: '31',
-  BE: '32',
-  AT: '43',
-  CH: '41',
-  PL: '48',
-  SE: '46',
-  NO: '47',
-  DK: '45',
-  FI: '358',
-  IE: '353',
-  PT: '351',
-  CZ: '420',
-  HR: '385',
-  HU: '36',
-  RO: '40',
-  GR: '30',
-  CN: '86',
-  JP: '81',
-  KR: '82',
-  AU: '61',
-  IN: '91',
-  IL: '972',
-  BR: '55',
-  MX: '52',
-});
-
-/** openFDA 固定四段位电话格式：`<country>-<area>-<local>-<ext>`，缺失段用 `x` 占位。 */
-const OPENFDA_FOUR_SEGMENT_PHONE_RE =
-  /^(x+|\d{1,4})-(x+|\d{1,6})-(x+|\d{3,12})-(x+|\d{1,6})$/iu;
-
-const PHONE_EXTENSION_TAIL_RE =
-  /\s*(?:(?:ext|ex|extension|durchwahl|dw|int|ramal)\.?\s*|x\s*|#\s*)\d{1,6}\s*$/iu;
 
 /** 常见政府/欧盟招投标职能信箱前缀（归公司渠道 company_contact_channel，绝不建假名人员）。 */
 const TENDER_PROCUREMENT_MAILBOX_LOCAL_RE =
@@ -113,8 +76,18 @@ export function classifyTenderMailbox(email: string): {
 }
 
 /**
+ * 解析招投标与监管公告里的电话号码（保留 openFDA 第 4 段与显式 `ext.` 为 `phoneExt`，并补算 `phoneType`）。
+ */
+export function parseTenderRegulatoryPhone(
+  raw: string | null | undefined,
+  defaultCountryCode?: string | null,
+): ParsedPhoneMetadata | undefined {
+  return parseOpenFdaPhoneWithMetadata(raw, defaultCountryCode) ?? undefined;
+}
+
+/**
  * 规整招投标与监管公告里的电话号码：
- *  - openFDA 四段位 `<country>-<area>-<local>-<ext>` 按位置解析，第 4 段视为分机号剥离（不拼入主号），
+ *  - openFDA 四段位 `<country>-<area>-<local>-<ext>` 按位置解析，第 4 段视为分机号分离（不拼入主号），
  *    第 1 段去前导 `0`（如 `049` → `49`），第 1 段为 `x` 时按已知国家表补区号；
  *  - 严格输出合法 E.164（`+<7..15 digits>`）；国家不在表内或无法安全构成 E.164 时返回 `undefined`，
  *    绝不落入非 E.164 残串。
@@ -123,73 +96,7 @@ export function normalizeTenderRegulatoryPhone(
   raw: string | null | undefined,
   defaultCountryCode?: string | null,
 ): string | undefined {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return undefined;
-
-  const country = (defaultCountryCode ?? '').trim().toUpperCase();
-  const dialCode = country ? DIAL_CODE_BY_COUNTRY[country] : undefined;
-
-  // 1) 优先按位置解析 openFDA 四段位格式：country-area-local-extension（第 4 段明确为分机，剥离）。
-  const fourPart = trimmed.match(OPENFDA_FOUR_SEGMENT_PHONE_RE);
-  if (fourPart) {
-    const [, rawCc, rawArea, rawLocal] = fourPart;
-    const ccDigits = /^x+$/iu.test(rawCc!) ? '' : rawCc!.replace(/^0+/u, '');
-    const resolvedCc = ccDigits || dialCode;
-    if (!resolvedCc || !/^\d{1,3}$/u.test(resolvedCc)) return undefined;
-
-    const areaDigits = /^x+$/iu.test(rawArea!) ? '' : rawArea!.replace(/\D/gu, '');
-    const localDigits = /^x+$/iu.test(rawLocal!) ? '' : rawLocal!.replace(/\D/gu, '');
-    if (!localDigits) return undefined;
-
-    let nationalDigits = `${areaDigits}${localDigits}`;
-    if (resolvedCc !== '1' && nationalDigits.startsWith('0')) {
-      nationalDigits = nationalDigits.replace(/^0+/u, '');
-    }
-    if (!nationalDigits) return undefined;
-    if (resolvedCc === '1' && nationalDigits.length !== 10) return undefined;
-
-    const fullDigits = `${resolvedCc}${nationalDigits}`;
-    if (fullDigits.length < 7 || fullDigits.length > 15) return undefined;
-    return canonicalizeSuppressionValue('phone', `+${fullDigits}`) ?? undefined;
-  }
-
-  // 2) 非四段位常规电话：先剥除末尾分机后缀（ext. 205 / x123 / #45）。
-  const withoutExt = trimmed.replace(PHONE_EXTENSION_TAIL_RE, '').trim();
-  if (!withoutExt) return undefined;
-
-  if (withoutExt.startsWith('+')) {
-    return canonicalizeSuppressionValue('phone', withoutExt) ?? undefined;
-  }
-  if (withoutExt.startsWith('00')) {
-    const intl = withoutExt.slice(2).replace(/\D/gu, '');
-    if (intl.length >= 7 && intl.length <= 15) {
-      return canonicalizeSuppressionValue('phone', `+${intl}`) ?? undefined;
-    }
-    return undefined;
-  }
-
-  const digits = withoutExt.replace(/\D/gu, '');
-  if (digits.length < 7 || digits.length > 15) return undefined;
-
-  if (!dialCode) return undefined;
-  if (dialCode === '1') {
-    if (digits.length === 11 && digits.startsWith('1')) {
-      return canonicalizeSuppressionValue('phone', `+${digits}`) ?? undefined;
-    }
-    if (digits.length === 10) {
-      return canonicalizeSuppressionValue('phone', `+1${digits}`) ?? undefined;
-    }
-    return undefined;
-  }
-
-  const localDigits = digits.replace(/^0+/u, '');
-  if (!localDigits) return undefined;
-  if (localDigits.startsWith(dialCode) && localDigits.length >= 10 && localDigits.length <= 15) {
-    return canonicalizeSuppressionValue('phone', `+${localDigits}`) ?? undefined;
-  }
-  const combined = `${dialCode}${localDigits}`;
-  if (combined.length < 7 || combined.length > 15) return undefined;
-  return canonicalizeSuppressionValue('phone', `+${combined}`) ?? undefined;
+  return parseTenderRegulatoryPhone(raw, defaultCountryCode)?.e164;
 }
 
 function derivePersonalNameFromEmail(
@@ -238,7 +145,8 @@ export function buildSamContactBundle(
 
   for (const c of contacts) {
     const email = validCanonicalEmail(c.email);
-    const phone = normalizeTenderRegulatoryPhone(c.phone, 'US');
+    const parsedPhone = parseTenderRegulatoryPhone(c.phone, 'US');
+    const phone = parsedPhone?.e164;
     const rawName = collapseSpaces(c.fullName);
     if (!rawName && !email && !phone) continue;
 
@@ -292,6 +200,9 @@ export function buildSamContactBundle(
         outChannels.push({
           channel: 'phone',
           value: phone,
+          ...(parsedPhone ? { phoneType: parsedPhone.phoneType } : {}),
+          ...(parsedPhone?.phoneExt ? { phoneExt: parsedPhone.phoneExt } : {}),
+          subjectVerified: true,
           sourceType: 'tender',
           phoneSourceContext: 'tender',
           sourceUrl: sourcePage,
@@ -321,7 +232,8 @@ export function buildSamContactBundle(
       title,
       department: 'Procurement',
       ...(email ? { email, emailSourcePage: sourcePage } : {}),
-      ...(phone ? { phone } : {}),
+      ...(phone ? { phone, phoneType: parsedPhone?.phoneType } : {}),
+      ...(phone && parsedPhone?.phoneExt ? { phoneExt: parsedPhone.phoneExt } : {}),
       buyingRole: 'procurement',
       isTargetRole: true,
       personalData: true,
@@ -425,12 +337,13 @@ export function buildOpenFdaRegistrationContactRecords(
   const fullName = collapseSpaces(corr.fullName);
   if (!fullName) return [];
 
-  const phone = normalizeTenderRegulatoryPhone(corr.phoneNumber, est.country);
+  const parsedPhone = parseTenderRegulatoryPhone(corr.phoneNumber, est.country);
+  const phone = parsedPhone?.e164;
   const regNo = collapseSpaces(est.registrationNumber);
   const sourcePage = regNo
     ? `${OPENFDA_REG_BASE}${encodeURIComponent(regNo)}`
     : 'https://open.fda.gov/apis/device/registrationlisting/';
-  const stableKey = `openfda:correspondent:${normalizeNameToken(fullName)}:${phone ?? 'nophone'}`;
+  const stableKey = `openfda:correspondent:${normalizeNameToken(fullName)}:${phone ?? 'nophone'}${parsedPhone?.phoneExt ? `:${parsedPhone.phoneExt}` : ''}`;
 
   return [
     {
@@ -439,7 +352,8 @@ export function buildOpenFdaRegistrationContactRecords(
       fullName,
       title: 'FDA Official Correspondent',
       department: 'Regulatory Affairs',
-      ...(phone ? { phone } : {}),
+      ...(phone ? { phone, phoneType: parsedPhone?.phoneType } : {}),
+      ...(phone && parsedPhone?.phoneExt ? { phoneExt: parsedPhone.phoneExt } : {}),
       buyingRole: 'technical_buyer',
       isTargetRole: true,
       personalData: true,

@@ -332,7 +332,18 @@ export function parseSocialResults(
       isTargetRole: roleCls.isTargetRole,
       ...(snippetContacts.email ? { email: snippetContacts.email, emailSourcePage: profileUrl } : {}),
       ...(snippetContacts.phone ? { phone: snippetContacts.phone } : {}),
-      ...(spec.host === 'linkedin.com' ? { linkedin: profileUrl } : {}),
+      ...(snippetContacts.phone && snippetContacts.phoneType
+        ? { phoneType: snippetContacts.phoneType }
+        : {}),
+      ...(snippetContacts.phone && snippetContacts.phoneExt
+        ? { phoneExt: snippetContacts.phoneExt }
+        : {}),
+      ...(snippetContacts.whatsapp ? { whatsapp: snippetContacts.whatsapp } : {}),
+      ...(spec.host === 'linkedin.com'
+        ? { linkedin: profileUrl }
+        : spec.host === 'xing.com'
+          ? { xing: profileUrl }
+          : {}),
       personalData: true,
       sourcePage: profileUrl,
       observedAt,

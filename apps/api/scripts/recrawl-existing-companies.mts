@@ -73,6 +73,12 @@ export interface RecrawlCliArgs {
   readonly companyIdsFile: string | null;
   readonly workspaceIds: readonly string[];
   readonly excludeWorkspaceIds: readonly string[];
+  /** 按 Lead.fitVerdict 筛选买家公司（如 match,weak）。 */
+  readonly fitVerdicts: readonly string[];
+  /** 按 Lead.queue 筛选买家公司（如 recommended,needs_review）。 */
+  readonly queues: readonly string[];
+  /** 便捷开关：仅重抓合格/待复核买家（fitVerdict IN ('match','weak') AND queue IN ('recommended','needs_review')；排除 sanctions_hold/suppressed/rejected/未判/mismatch）。 */
+  readonly buyerOnly: boolean;
   readonly sources: readonly string[];
   readonly allowPaidSources: boolean;
   readonly concurrency: number;
@@ -149,7 +155,31 @@ export function parseRecrawlCliArgs(
   const force = argv.includes('--force');
   const retryDueBlocked = argv.includes('--retry-due-blocked');
   const includeChinesePeers = argv.includes('--include-cn-peers');
+  const buyerOnly = argv.includes('--buyer-only');
   const json = argv.includes('--json');
+
+  const ALLOWED_FIT_VERDICTS = new Set(['match', 'weak', 'mismatch']);
+  const ALLOWED_QUEUES = new Set([
+    'recommended',
+    'needs_review',
+    'rejected',
+    'suppressed',
+    'sanctions_hold',
+  ]);
+  const fitVerdicts = splitCsvValues(readFlagValues(argv, 'fit-verdicts')).map((v) => v.toLowerCase());
+  for (const v of fitVerdicts) {
+    if (!ALLOWED_FIT_VERDICTS.has(v)) {
+      throw new Error(`Invalid --fit-verdicts value: ${v} (allowed: match, weak, mismatch)`);
+    }
+  }
+  const queues = splitCsvValues(readFlagValues(argv, 'queues')).map((q) => q.toLowerCase());
+  for (const q of queues) {
+    if (!ALLOWED_QUEUES.has(q)) {
+      throw new Error(
+        `Invalid --queues value: ${q} (allowed: recommended, needs_review, rejected, suppressed, sanctions_hold)`,
+      );
+    }
+  }
 
   const companyIdsFiles = readFlagValues(argv, 'company-ids-file');
   const companyIdsFile = companyIdsFiles.at(-1) ?? null;
@@ -237,6 +267,9 @@ export function parseRecrawlCliArgs(
     companyIdsFile,
     workspaceIds,
     excludeWorkspaceIds,
+    fitVerdicts,
+    queues,
+    buyerOnly,
     sources,
     allowPaidSources,
     concurrency,
@@ -330,6 +363,32 @@ async function resolveTargets(
     pushTarget(item);
   }
 
+  const leadFilter = (() => {
+    const clauses: Array<Record<string, unknown>> = [];
+    if (args.fitVerdicts.length > 0) {
+      clauses.push({ fitVerdict: { in: [...args.fitVerdicts] } });
+    }
+    if (args.queues.length > 0) {
+      clauses.push({ queue: { in: [...args.queues] } });
+      // 与 F9 Lead View Hygiene 一致：按队列筛选（非 sanctions_hold）且未显式给 fitVerdicts 时排除历史未判行（fitVerdict IS NULL）
+      if (args.fitVerdicts.length === 0 && !args.queues.includes('sanctions_hold')) {
+        clauses.push({ fitVerdict: { not: null } });
+      }
+    }
+    if (args.buyerOnly) {
+      // M4：严格限定 fitVerdict IN ('match','weak') AND queue IN ('recommended','needs_review')，
+      // 绝不重抓制裁冻结（sanctions_hold）、已禁联（suppressed）、已拒绝（rejected）及历史未判（fitVerdict IS NULL）线索。
+      clauses.push({
+        fitVerdict: { in: ['match', 'weak'] },
+        queue: { in: ['recommended', 'needs_review'] },
+      });
+    }
+    if (clauses.length === 0) return undefined;
+    return clauses.length === 1
+      ? { leads: { some: clauses[0]! } }
+      : { leads: { some: { AND: clauses } } };
+  })();
+
   // If explicit workspace IDs are provided, enumerate strictly inside `withWorkspace` (`app_user` + RLS).
   if (args.workspaceIds.length > 0) {
     for (const workspaceId of args.workspaceIds) {
@@ -340,6 +399,7 @@ async function resolveTargets(
             workspaceId,
             status: { not: 'SUPPRESSED' },
             ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
+            ...(leadFilter ?? {}),
           },
           select: {
             id: true,
@@ -380,6 +440,7 @@ async function resolveTargets(
         status: { not: 'SUPPRESSED' },
         ...(excludeSet.size > 0 ? { workspaceId: { notIn: [...excludeSet] } } : {}),
         ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
+        ...(leadFilter ?? {}),
       },
       select: {
         id: true,

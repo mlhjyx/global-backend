@@ -82,7 +82,11 @@ import {
 } from './provider-contract';
 import { applyCompanyAttributesPatchInTx } from './streaming/registry-binding';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
-import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
+import {
+  extractCompanySharedNumbersFromChannelInputs,
+  upsertCompanyContactChannels,
+  type CompanyChannelInput,
+} from './company-contact-channel';
 import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
 import { annotateContactsWithSuppression } from './company-channels';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
@@ -260,6 +264,14 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   let skippedSuppressed = 0;
   let skippedInvalid = 0;
   let suppressed = false;
+  const companyCountryHint = resolveCompanyPhoneCountryHint({
+    country: input.company.country,
+    domain: input.company.domain,
+  });
+  const extraCompanySharedNumbers = extractCompanySharedNumbersFromChannelInputs(
+    input.companyChannels,
+    companyCountryHint,
+  );
   for (const batch of batches) {
     const batchRes = await persistDiscoveredContacts(tx, {
       workspaceId: input.workspaceId,
@@ -271,6 +283,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       contacts: enrichDeterministicContactRoles(batch),
       suppressedEmails: input.suppressedEmails,
       lawfulBasis: input.lawfulBasis,
+      ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
     });
     created += batchRes.created;
     merged += batchRes.merged;
@@ -300,8 +313,8 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       'domain',
       suppressions.map((s) => s.value),
     );
-    // 防御性上限：适配器不得在单事务里无界写入（装配器自身默认 cap=32）。
-    const boundedChannels = input.companyChannels.slice(0, 32);
+    // 防御性上限：适配器不得在单事务里无界写入（覆盖 19 类渠道上限 48）。
+    const boundedChannels = input.companyChannels.slice(0, 48);
     if (input.companyChannels.length > boundedChannels.length) {
       console.warn(
         `[discoverContacts] adapter ${input.adapterKey} returned ${input.companyChannels.length} company channels; writing the first ${boundedChannels.length}`,

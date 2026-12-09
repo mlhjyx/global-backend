@@ -7,7 +7,6 @@ import {
   canonicalizeCompanyChannelPhoneE164,
   classifyPhoneLocalContext,
   evaluateCompanyChannelPhone,
-  hasCorporatePhoneLabel,
   hasFaxPhoneLabel,
   hasPersonalOrMobilePhoneLabel,
   hasPersonRoleTitle,
@@ -41,6 +40,20 @@ import {
 } from '../raw-source-field-contract';
 import { normalizeCountryValue } from '../company-normalization';
 import { hasContactForm } from '../website-profile/contact-paths';
+import {
+  classifyCompanyChannelUrl,
+  extractStructuredChannelsAndPeopleFromHtml,
+  hasExplicitCorporateOrDepartmentPhoneLabel,
+  hasPersonContextAroundTokenInText,
+  isCompanyAddressElement,
+  isDocumentLevelFooterElement,
+  isFaxElementSubtree,
+  isFooterLineOrBlockInPersonContext,
+  isStaffDirectoryTableByHeader,
+  isVerifiedCorporateMessagingContext,
+  lineHasPersonContext,
+  type CompanyChannelMessagingSourceContext,
+} from '../shared-contact-channel-extractor';
 
 export {
   isSpaShellHtml,
@@ -70,7 +83,7 @@ const CAREERS_PATH_RE =
   /(?:^|\/)(?:careers?|jobs?|karriere|stellenangebote|lavora-con-noi|empleo|recrutement|vacancies|join-us)(?:\/|$|\.)/iu;
 
 const OFFICIAL_SOCIAL_RE =
-  /^https?:\/\/(?:www\.)?(?:linkedin\.com\/company\/|x\.com\/|twitter\.com\/|facebook\.com\/|instagram\.com\/|youtube\.com\/(?:@|channel\/|c\/))/iu;
+  /^https?:\/\/(?:(?:www|m|mobile)\.)?(?:linkedin\.com\/(?:company|showcase|school)\/|xing\.com\/(?:pages|companies)\/|x\.com\/|twitter\.com\/|facebook\.com\/|fb\.com\/|instagram\.com\/|youtube\.com\/(?:@|channel\/|c\/|user\/)|tiktok\.com\/@|vk\.com\/|t\.me\/|telegram\.me\/|line\.me\/|lin\.ee\/|zalo\.me\/|pf\.kakao\.com\/|open\.kakao\.com\/|wa\.me\/message\/)/iu;
 
 const SHARE_SOCIAL_RE = /sharer|share\?|intent\/|\/share\b/iu;
 
@@ -113,6 +126,18 @@ export interface HtmlChannelsAndLinks {
   readonly faxes?: readonly string[];
   readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly socialLinks: readonly string[];
+  /** 公司级 WhatsApp（E.164 或官方 wa.me/message 短链）。 */
+  readonly whatsappNumbers?: readonly string[];
+  /** 每个公司级 WhatsApp 的来源上下文（供跨空间缓存门禁验证，与 phoneContexts 同口径）。 */
+  readonly whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
+  /** 公司级区域 IM 句柄（WeChat / Telegram / LINE / Zalo / Viber / Kakao）。 */
+  readonly imHandles?: ReadonlyArray<{
+    readonly channel: 'wechat' | 'telegram' | 'line' | 'zalo' | 'viber' | 'kakao';
+    readonly value: string;
+  }>;
+  /** 每个公司级 IM 句柄（key=`${channel}:${value.toLowerCase()}`）的来源上下文。 */
+  readonly imHandleContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
+  readonly supplierPortalUrl?: string | null;
   readonly hasInquiryForm: boolean;
   readonly contactPageUrl: string | null;
   readonly impressumUrl: string | null;
@@ -148,7 +173,7 @@ const PHONE_SPAN_EXTRACT_RE =
 const LEGAL_NOTICE_TEXT_RE =
   /(?<![\p{L}\p{N}_])(?:impressum|imprint|legal\s+notice|aviso\s+legal|aviso\s+de\s+privacidad|mentions\s+l[eé]gales|note\s+legali|dati\s+societari)(?![\p{L}\p{N}_])/iu;
 const STANDALONE_CORPORATE_PHONE_HEADING_RE =
-  /^(?:t[eé]l(?:[eé](?:fon|fone|phone|fono))?\.?|phone|fon\.?|call\s*us(?:\s*now)?|main(?:\s*(?:line|office|phone|tel(?:ephone)?|number))?|switchboard|headquarters|hq|office|customer\s*(?:service|support)|sales|zentrale|telefonzentrale|hotline|reception|standard|accueil|santral|toll[\s-]*free|sans\s*frais)[:.\s]*$/iu;
+  /^(?:main(?:\s*(?:line|office|phone|tel(?:ephone)?|number))?|switchboard|headquarters|hq|offices?|customer\s*(?:service|support)|sales(?:\s*(?:office|department|team))?|vertrieb|zentrale|telefonzentrale|hotline|reception|standard|accueil|santral|toll[\s-]*free|sans\s*frais)[:.\s]*$/iu;
 
 interface ExtractedPhoneSpanMatch {
   readonly raw: string;
@@ -228,13 +253,13 @@ function hasAncestor(el: unknown, target: unknown): boolean {
 }
 
 function hasPersonNameElementInCard(card: DomNodeLike): boolean {
-  for (const child of card.querySelectorAll?.('h2, h3, h4, h5, h6, strong, b, p, span') ?? []) {
+  for (const child of card.querySelectorAll?.('h2, h3, h4, h5, h6, strong, b, p, span, td, th') ?? []) {
     // 跳过 `<address>` 内部节点，避免把街道或城市名误判为人名。
     if (isInsideTagOrRole(child, new Set(['address']), new Set())) continue;
     // 跳过直接包着 tel:/mailto: 链接的节点自身纯号码文本。
     const raw = (child.textContent ?? '').replace(/\s+/gu, ' ').trim();
     if (!raw || raw.length > 64) continue;
-    if (looksLikePersonNameText(raw)) return true;
+    if (looksLikePersonNameText(raw) || lineHasPersonContext(raw)) return true;
   }
   return false;
 }
@@ -362,13 +387,21 @@ function extractSwitchboardPhonesAndFaxes(
     for (const el of root.querySelectorAll(STAFF_CONTAINER_SELECTOR)) {
       staffContainers.add(el);
     }
-    // 识别未标 team/staff 类名的紧凑个人名片（含个人邮箱卡片，或带人员职务/人名且不含强公司总机标签的卡片）。
-    for (const el of root.querySelectorAll('div, article, li, section')) {
+    for (const tbl of root.querySelectorAll('table')) {
+      if (isStaffDirectoryTableByHeader(tbl)) {
+        staffContainers.add(tbl);
+      }
+    }
+    // 识别未标 team/staff 类名的紧凑个人名片与人员表格行（含单名/泰文/越南文/称谓+单名、个人邮箱卡片、或带人员职务/人名且不含强公司总机标签的卡片）。
+    for (const el of root.querySelectorAll('div, article, li, section, tr')) {
       if (staffContainers.has(el)) continue;
+      const hasDocFooterChild = Array.from(el.querySelectorAll('footer, header')).some((child) =>
+        child.localName === 'header' ? true : isDocumentLevelFooterElement(child),
+      );
       if (
         isInsideTagOrRole(el, FOOTER_TAGS, FOOTER_ROLES) ||
         isInsideTagOrRole(el, HEADER_TAGS, HEADER_ROLES) ||
-        el.querySelector('footer, header')
+        hasDocFooterChild
       ) {
         continue;
       }
@@ -387,7 +420,7 @@ function extractSwitchboardPhonesAndFaxes(
       }
       const cardNode = el as unknown as DomNodeLike;
       const hasRoleTitle = hasPersonRoleTitle(elText);
-      const hasPersonName = hasPersonNameElementInCard(cardNode);
+      const hasPersonName = hasPersonNameElementInCard(cardNode) || lineHasPersonContext(elText);
 
       if (hasPersonalEmail && mailLinks.length <= 2 && (hasPersonName || hasRoleTitle)) {
         staffContainers.add(el);
@@ -428,10 +461,12 @@ function extractSwitchboardPhonesAndFaxes(
       while (cur) {
         const tag = cur.tagName?.toLowerCase();
         if (
-          tag === 'footer' ||
-          tag === 'address' ||
-          cur.getAttribute?.('role')?.toLowerCase() === 'contentinfo'
+          (tag === 'footer' || cur.getAttribute?.('role')?.toLowerCase() === 'contentinfo') &&
+          isDocumentLevelFooterElement(cur as unknown as Element)
         ) {
+          return true;
+        }
+        if (tag === 'address' && isCompanyAddressElement(cur as unknown as Element)) {
           return true;
         }
         // 识别带 `<address>` 同块展示的公司门店/厂区地址卡片（排除含人员职务或 h2-h6/strong/b/p/span 人名的个人名片）。
@@ -445,7 +480,8 @@ function extractSwitchboardPhonesAndFaxes(
         ) {
           const text = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
           if (text.length > 0 && text.length <= 500 && !hasPersonRoleTitle(text)) {
-            if (cur.querySelector?.('address') && !hasPersonNameElementInCard(cur)) {
+            const addr = cur.querySelector?.('address');
+            if (addr && isCompanyAddressElement(addr as unknown as Element) && !hasPersonNameElementInCard(cur)) {
               return true;
             }
           }
@@ -466,9 +502,32 @@ function extractSwitchboardPhonesAndFaxes(
     };
 
     const elements = root.querySelectorAll(
-      'h1, h2, h3, h4, h5, h6, p, li, dt, dd, tr, address, footer, header, [role="contentinfo"], [role="banner"], a[href^="tel:" i]',
+      'h1, h2, h3, h4, h5, h6, p, li, dt, dd, td, tr, address, footer, header, [role="contentinfo"], [role="banner"], a[href^="tel:" i]',
     );
     const processedTelLinks = new Set<object>();
+    const faxSubtreeContainers = new Set<object>();
+
+    const isInsideFaxSubtree = (node: unknown): boolean => {
+      let cur = node as DomNodeLike | null;
+      while (cur) {
+        if (faxSubtreeContainers.has(cur)) return true;
+        cur = cur.parentElement ?? null;
+      }
+      return false;
+    };
+
+    const resolvePositiveSwitchboardContext = (args: {
+      inFooterOrAddress: boolean;
+      localPrefix: string;
+      fromCorporateHeading: boolean;
+    }): CompanyChannelPhoneSourceContext | null => {
+      if (args.inFooterOrAddress) return 'footer_or_address';
+      if (isImpressumPage) return 'impressum';
+      if (args.fromCorporateHeading || hasExplicitCorporateOrDepartmentPhoneLabel(args.localPrefix)) {
+        return 'corporate_switchboard_label';
+      }
+      return null;
+    };
 
     for (const el of elements) {
       const tag = el.tagName.toLowerCase();
@@ -480,11 +539,10 @@ function extractSwitchboardPhonesAndFaxes(
       }
 
       if (
-        tag === 'footer' ||
         tag === 'header' ||
-        tag === 'address' ||
-        role === 'contentinfo' ||
-        role === 'banner'
+        role === 'banner' ||
+        ((tag === 'footer' || role === 'contentinfo') && isDocumentLevelFooterElement(el)) ||
+        (tag === 'address' && isCompanyAddressElement(el))
       ) {
         clearPersonSection();
         pendingHeadingKind = null;
@@ -492,6 +550,26 @@ function extractSwitchboardPhonesAndFaxes(
       }
       if (isInsideStaffContainer(el)) {
         for (const a of el.querySelectorAll('a[href^="tel:" i]')) processedTelLinks.add(a);
+        continue;
+      }
+      if (isInsideFaxSubtree(el) || isFaxElementSubtree(el)) {
+        faxSubtreeContainers.add(el);
+        for (const a of el.querySelectorAll('a[href^="tel:" i]')) {
+          processedTelLinks.add(a);
+          pushFax(a.getAttribute('href') ?? '');
+        }
+        if (tag === 'a') {
+          processedTelLinks.add(el);
+          pushFax(el.getAttribute('href') ?? '');
+        } else {
+          for (const fm of extractPhoneSpanMatches((el.textContent ?? '').replace(/\s+/gu, ' '))) {
+            pushFax(fm.normalized);
+          }
+        }
+        continue;
+      }
+      if (tag === 'tr') {
+        // 表格行交由其子 `<td>` 逐格处理，避免跨格把传真单元格并入同一行文本
         continue;
       }
 
@@ -522,7 +600,14 @@ function extractSwitchboardPhonesAndFaxes(
           pushFax(el.getAttribute('href') ?? '');
         } else if (decision.action === 'allow') {
           if (decision.clearsPersonSection) clearPersonSection();
-          pushSwitchboardPhone(el.getAttribute('href') ?? '', decision.sourceContext);
+          const positiveCtx = resolvePositiveSwitchboardContext({
+            inFooterOrAddress,
+            localPrefix,
+            fromCorporateHeading: headingKind === 'corporate_phone',
+          });
+          if (positiveCtx) {
+            pushSwitchboardPhone(el.getAttribute('href') ?? '', positiveCtx);
+          }
         }
         continue;
       }
@@ -541,7 +626,7 @@ function extractSwitchboardPhonesAndFaxes(
           pendingHeadingKind = 'corporate_phone';
         } else if (isCorporateSectionHeadingText(rawText) || LEGAL_NOTICE_TEXT_RE.test(rawText)) {
           clearPersonSection();
-        } else if (looksLikePersonNameText(rawText)) {
+        } else if (looksLikePersonNameText(rawText) || lineHasPersonContext(rawText)) {
           inPersonSection = true;
           const parent = el.parentElement as unknown as DomNodeLike | null;
           const parentTag = parent?.tagName?.toLowerCase();
@@ -551,10 +636,10 @@ function extractSwitchboardPhonesAndFaxes(
         continue;
       }
 
-      // 独立的短职务行（如 `<p>Purchasing</p>` / `<p>Sales Manager</p>`），排除含公司法人后缀的行（如 `Responsable: X S.A. de C.V.`）。
+      // 独立的短职务行或人名行（含单名/泰文/越南文/称谓+单名），排除含公司法人后缀与强公司总机标签的行。
       if (
         rawText.length <= 80 &&
-        hasPersonRoleTitle(rawText) &&
+        (hasPersonRoleTitle(rawText) || lineHasPersonContext(rawText)) &&
         !isCorporateSectionHeadingText(rawText) &&
         !hasStrongCorporateSwitchboardLabel(rawText) &&
         extractPhoneSpanMatches(rawText).length === 0
@@ -576,7 +661,24 @@ function extractSwitchboardPhonesAndFaxes(
       pendingHeadingKind = null;
       if (headingKind === 'mobile') continue;
 
-      const segments = rawText.split(/[|·•;\n]+/u).map((s) => s.trim()).filter(Boolean);
+      // 补齐 `<dd>` 紧邻前 `<dt>` 与 `<td>` 紧邻前标签单元格的标签前缀，确保跨单元格总机/传真语义不丢失
+      let effectiveText = rawText;
+      if (tag === 'dd' || tag === 'td') {
+        const prevSib = el.previousElementSibling;
+        if (prevSib && (prevSib.localName === 'dt' || prevSib.localName === 'th' || prevSib.localName === 'td')) {
+          const prevTxt = (prevSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          if (
+            prevTxt &&
+            prevTxt.length <= 40 &&
+            !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
+            !effectiveText.toLowerCase().startsWith(prevTxt.toLowerCase())
+          ) {
+            effectiveText = `${prevTxt.replace(/[:：]+$/u, '')}: ${effectiveText}`;
+          }
+        }
+      }
+
+      const segments = effectiveText.split(/[|·•;\n]+/u).map((s) => s.trim()).filter(Boolean);
       const blockHandledDigits = new Set<string>();
       for (const seg of segments) {
         const cleanSeg = stripBrazilianPostalCodes(seg);
@@ -597,6 +699,13 @@ function extractSwitchboardPhonesAndFaxes(
             pushFax(m.normalized);
             continue;
           }
+          if (
+            inFooter
+              ? isFooterLineOrBlockInPersonContext(el as unknown as Element, segments, segments.indexOf(seg), effectiveText)
+              : lineHasPersonContext(localPrefix) || lineHasPersonContext(seg)
+          ) {
+            continue;
+          }
 
           const decision = classifyPhoneLocalContext({
             localPrefix,
@@ -611,13 +720,14 @@ function extractSwitchboardPhonesAndFaxes(
             pushFax(m.normalized);
           } else if (decision.action === 'allow') {
             if (decision.clearsPersonSection) clearPersonSection();
-            // 无公司位置、无电话标签且不在 Impressum/页脚/页眉的正文裸数字不收（避免正文编号/型号误抽）。
-            const hasExplicitLocationOrLabel =
-              decision.sourceContext !== 'generic_page_text' ||
-              hasCorporatePhoneLabel(localPrefix) ||
-              headingKind === 'corporate_phone';
-            if (hasExplicitLocationOrLabel) {
-              pushSwitchboardPhone(m.normalized, decision.sourceContext);
+            // 三分法路由：必须具备正面公司证据（页脚/地址、Impressum、明确公司或部门标签），裸 Tel:/Phone: 与泛化正文一律丢弃
+            const positiveCtx = resolvePositiveSwitchboardContext({
+              inFooterOrAddress: inFooter,
+              localPrefix,
+              fromCorporateHeading: headingKind === 'corporate_phone',
+            });
+            if (positiveCtx) {
+              pushSwitchboardPhone(m.normalized, positiveCtx);
             }
           }
         }
@@ -646,7 +756,14 @@ function extractSwitchboardPhonesAndFaxes(
           pushFax(hrefNorm);
         } else if (decision.action === 'allow') {
           if (decision.clearsPersonSection) clearPersonSection();
-          pushSwitchboardPhone(hrefNorm, decision.sourceContext);
+          const positiveCtx = resolvePositiveSwitchboardContext({
+            inFooterOrAddress: inFooter,
+            localPrefix,
+            fromCorporateHeading: headingKind === 'corporate_phone',
+          });
+          if (positiveCtx) {
+            pushSwitchboardPhone(hrefNorm, positiveCtx);
+          }
         }
       }
     }
@@ -702,6 +819,7 @@ export function extractCompanyChannelPhonesFromText(
         inPersonSection = false;
       } else if (
         looksLikePersonNameText(cleanLine) ||
+        lineHasPersonContext(cleanLine) ||
         (cleanLine.length <= 80 &&
           hasPersonRoleTitle(cleanLine) &&
           !hasStrongCorporateSwitchboardLabel(cleanLine))
@@ -738,12 +856,18 @@ export function extractCompanyChannelPhonesFromText(
         }
         if (decision.action !== 'allow') continue;
         if (decision.clearsPersonSection) inPersonSection = false;
-        if (decision.sourceContext === 'generic_page_text' && !hasCorporatePhoneLabel(localPrefix)) {
+        if (lineHasPersonContext(localPrefix)) continue;
+        const positiveTextCtx: CompanyChannelPhoneSourceContext | null = isImpressumPage
+          ? 'impressum'
+          : hasExplicitCorporateOrDepartmentPhoneLabel(localPrefix)
+            ? 'corporate_switchboard_label'
+            : null;
+        if (!positiveTextCtx) {
           continue;
         }
         const verdict = evaluateCompanyChannelPhone(m.normalized, {
           countryHint: options?.countryHint,
-          sourceContext: decision.sourceContext,
+          sourceContext: positiveTextCtx,
           nearPerson: false,
           rejectedCounts: rejectedPhoneReasons,
           sourcePath,
@@ -755,7 +879,7 @@ export function extractCompanyChannelPhonesFromText(
             : m.normalized;
         const key = stored.replace(/\D/gu, '');
         if (seenFaxes.has(key)) continue;
-        recordPhoneContext(phoneContexts, stored, decision.sourceContext);
+        recordPhoneContext(phoneContexts, stored, positiveTextCtx);
         if (seenPhones.has(key) || phones.length >= 15) continue;
         seenPhones.add(key);
         phones.push(stored);
@@ -1311,10 +1435,108 @@ export function extractHtmlChannelsAndLinks(
     precomputedSvgPhones: svgContacts?.phones ?? [],
     rejectedCounts: rejectedPhoneReasons,
   });
-  const allSocials: string[] = [...jsonLd.socialLinks];
+  const structured = extractStructuredChannelsAndPeopleFromHtml({
+    html,
+    pageUrl,
+    companyDomain: domain,
+    countryHint: effectiveCountryHint,
+    sourceOrigin: 'own_website',
+  });
+  const allSocials: string[] = [...jsonLd.socialLinks, ...structured.companySocialLinks];
+  const whatsappNumbers: string[] = [];
+  const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const seenWa = new Set<string>();
+  const imHandles: Array<{
+    channel: 'wechat' | 'telegram' | 'line' | 'zalo' | 'viber' | 'kakao';
+    value: string;
+  }> = [];
+  const imHandleContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
+  const seenIm = new Set<string>();
+  const recordMsgCtx = (
+    target: Record<string, CompanyChannelMessagingSourceContext>,
+    key: string,
+    ctx: CompanyChannelMessagingSourceContext | undefined,
+  ) => {
+    if (!ctx) return;
+    const prev = target[key];
+    if (!prev || (!isVerifiedCorporateMessagingContext(prev) && isVerifiedCorporateMessagingContext(ctx))) {
+      target[key] = ctx;
+    }
+  };
+  for (const ch of structured.companyChannels) {
+    if (ch.channel === 'whatsapp') {
+      recordMsgCtx(whatsappContexts, ch.value, ch.messagingSourceContext ?? 'generic_page_text');
+      if (!seenWa.has(ch.value)) {
+        seenWa.add(ch.value);
+        whatsappNumbers.push(ch.value);
+      }
+    } else if (
+      ch.channel === 'wechat' ||
+      ch.channel === 'telegram' ||
+      ch.channel === 'line' ||
+      ch.channel === 'zalo' ||
+      ch.channel === 'viber' ||
+      ch.channel === 'kakao'
+    ) {
+      const imKey = `${ch.channel}:${ch.value.toLowerCase()}`;
+      recordMsgCtx(imHandleContexts, imKey, ch.messagingSourceContext ?? 'generic_page_text');
+      if (!seenIm.has(imKey)) {
+        seenIm.add(imKey);
+        imHandles.push({ channel: ch.channel, value: ch.value });
+      }
+    }
+  }
+  // 收集已归属/模糊人员区及由个人号码派生的 WhatsApp 与个人社媒/IM URL，防止 S4 可见文本与裸 href 扫回个人号
+  const personalOrAmbiguousWaSet = new Set<string>(
+    (structured.personalOrAmbiguousWhatsapps ?? []).map((w) => w.toLowerCase()),
+  );
+  const personalSocialUrls = new Set<string>(
+    (structured.personalOrAmbiguousImValues ?? []).map((u) => u.toLowerCase()),
+  );
+  for (const p of structured.people) {
+    if (p.whatsapp) personalOrAmbiguousWaSet.add(p.whatsapp.toLowerCase());
+    if (p.linkedin) personalSocialUrls.add(p.linkedin.toLowerCase());
+    if (p.xing) personalSocialUrls.add(p.xing.toLowerCase());
+    for (const pt of p.additionalPoints ?? []) {
+      personalSocialUrls.add(pt.value.toLowerCase());
+    }
+  }
   for (const contact of publicContacts) {
     if (contact.type === 'email') allEmails.push(contact.value);
-    else if (contact.type === 'social' && OFFICIAL_SOCIAL_RE.test(contact.value)) allSocials.push(contact.value);
+    else if (contact.type === 'social') {
+      const classified = classifyCompanyChannelUrl(contact.value, { countryHint: effectiveCountryHint });
+      if (classified && classified.channel === 'whatsapp') {
+        // S4：可见文本写出的 wa.me/<号码> 也必须过人员区判断（既排除人员卡已消费/模糊区号码，又查上下文 ±2 行）
+        if (
+          personalOrAmbiguousWaSet.has(classified.value.toLowerCase()) ||
+          hasPersonContextAroundTokenInText(visibleText, contact.value)
+        ) {
+          continue;
+        }
+        recordMsgCtx(whatsappContexts, classified.value, 'generic_page_text');
+        if (!seenWa.has(classified.value)) {
+          seenWa.add(classified.value);
+          whatsappNumbers.push(classified.value);
+        }
+      } else if (classified && classified.value.startsWith('https://')) {
+        if (personalSocialUrls.has(classified.value.toLowerCase())) continue;
+        if (
+          (classified.channel === 'telegram' ||
+            classified.channel === 'line' ||
+            classified.channel === 'zalo' ||
+            classified.channel === 'viber' ||
+            classified.channel === 'kakao') &&
+          hasPersonContextAroundTokenInText(visibleText, contact.value)
+        ) {
+          continue;
+        }
+        allSocials.push(classified.value);
+      } else if (OFFICIAL_SOCIAL_RE.test(contact.value)) {
+        if (!personalSocialUrls.has(contact.value.toLowerCase())) {
+          allSocials.push(contact.value);
+        }
+      }
+    }
   }
 
   let contactPageUrl: string | null = null;
@@ -1354,7 +1576,20 @@ export function extractHtmlChannelsAndLinks(
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
     const cleanUrl = `${resolved.origin}${resolved.pathname}`.replace(/\/+$/u, '') || `${resolved.origin}/`;
     if (OFFICIAL_SOCIAL_RE.test(resolved.href) && !SHARE_SOCIAL_RE.test(resolved.href)) {
-      allSocials.push(resolved.href.replace(/[).,]+$/u, ''));
+      const classifiedHref = classifyCompanyChannelUrl(resolved.href.replace(/[).,]+$/u, ''), {
+        countryHint: effectiveCountryHint,
+      });
+      if (
+        classifiedHref &&
+        classifiedHref.value.startsWith('https://') &&
+        !personalSocialUrls.has(classifiedHref.value.toLowerCase()) &&
+        !(
+          classifiedHref.channel === 'whatsapp' &&
+          personalOrAmbiguousWaSet.has(classifiedHref.value.toLowerCase())
+        )
+      ) {
+        allSocials.push(classifiedHref.value);
+      }
       continue;
     }
     if (!isSameCompanyHost(resolved.hostname, domain)) continue;
@@ -1398,7 +1633,14 @@ export function extractHtmlChannelsAndLinks(
       : {}),
     ...(phoneExtract.faxes.length > 0 ? { faxes: [...phoneExtract.faxes] } : {}),
     ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
-    socialLinks: uniqueCapped(allSocials, 15),
+    socialLinks: uniqueCapped(allSocials, 20),
+    ...(whatsappNumbers.length > 0 ? { whatsappNumbers: whatsappNumbers.slice(0, 8) } : {}),
+    ...(Object.keys(whatsappContexts).length > 0 ? { whatsappContexts } : {}),
+    ...(imHandles.length > 0 ? { imHandles: imHandles.slice(0, 12) } : {}),
+    ...(Object.keys(imHandleContexts).length > 0 ? { imHandleContexts } : {}),
+    ...(structured.supplierPortalUrls[0]
+      ? { supplierPortalUrl: structured.supplierPortalUrls[0] }
+      : {}),
     hasInquiryForm: hasUsableInquiryForm(html),
     contactPageUrl: contactPageUrl ?? impressumUrl,
     impressumUrl,

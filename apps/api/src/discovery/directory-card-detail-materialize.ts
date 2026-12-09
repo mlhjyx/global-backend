@@ -8,9 +8,15 @@ import {
   sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
 import {
+  extractCompanySharedNumbersFromChannelInputs,
   upsertCompanyContactChannels,
   type CompanyChannelInput,
 } from './company-contact-channel';
+import {
+  classifyCompanyChannelUrl,
+  isAmbiguousCompanySocialChannel,
+  parsePhoneWithMetadata,
+} from './shared-contact-channel-extractor';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -706,6 +712,159 @@ export async function materializeCompanyDirectoryCardDetails(
         detail.contactsCiphertext,
         args.workspaceId,
       );
+      const phoneCountryHint = resolveCompanyPhoneCountryHint({
+        country: companyCountry ?? address?.country,
+        fallbackCountry:
+          typeof payloadRecord.country === 'string' ? payloadRecord.country : undefined,
+        domain: company.domain,
+        url: evidenceSourceUrl,
+      });
+
+      // 先装配本卡片的公司渠道，使 S3 共享号码排除（公司电话/WhatsApp）能在写入联系人时即刻生效。
+      const channelInputs: CompanyChannelInput[] = [];
+      const seenChannels = new Set<string>();
+      for (const channel of decrypted.channels) {
+        if (channel.channel === 'email') {
+          const email = canonicalizeSuppressionValue('email', channel.value);
+          if (!email || email.length > 512 || !CHANNEL_EMAIL_SHAPE.test(email)) {
+            continue;
+          }
+          const emailDomain = canonicalizeSuppressionValue(
+            'domain',
+            email.split('@')[1],
+          );
+          if (emailDomain !== null && suppressedDomains.has(emailDomain)) {
+            result.skippedSuppressed += 1;
+            continue;
+          }
+          const key = normalizedChannelMapKey('email', email);
+          if (seenChannels.has(key)) continue;
+          seenChannels.add(key);
+          const classified = classifyContactEmail(email).emailType;
+          const emailType: Exclude<ContactEmailType, 'personal'> =
+            classified === 'personal'
+              ? isBusinessRoleMailbox(email)
+                ? 'role'
+                : 'other'
+              : classified;
+          const existing = existingChannelsByKey.get(key);
+          const preserveExistingSourceUrl =
+            existing !== undefined &&
+            (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
+          const channelSourceUrl = preserveExistingSourceUrl
+            ? undefined
+            : evidenceSourceUrl;
+          channelInputs.push({
+            channel: 'email',
+            value: email,
+            emailType,
+            subjectVerified: true,
+            sourceType: 'directory',
+            ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+            ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
+            verificationMethod: 'provider_reported',
+          });
+          if (!existing) {
+            existingChannelsByKey.set(key, {
+              sourceType: 'directory',
+              sourceUrl: channelSourceUrl ?? null,
+            });
+          }
+        } else if (channel.channel === 'phone') {
+          const parsedChannelPhone = parsePhoneWithMetadata(channel.value, {
+            countryHint: phoneCountryHint,
+          });
+          const cleanedPhone = parsedChannelPhone?.e164 ?? cleanDirectoryChannelPhone(channel.value);
+          if (!cleanedPhone) continue;
+          const phoneVerdict = evaluateCompanyChannelPhone(cleanedPhone, {
+            countryHint: phoneCountryHint,
+            sourceContext: 'directory',
+            sourcePath: 'directory_card_materialize',
+          });
+          if (!phoneVerdict.allowed) continue;
+          const key = normalizedChannelMapKey('phone', cleanedPhone);
+          if (seenChannels.has(key)) continue;
+          seenChannels.add(key);
+          const existing = existingChannelsByKey.get(key);
+          const preserveExistingSourceUrl =
+            existing !== undefined &&
+            (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
+          const channelSourceUrl = preserveExistingSourceUrl
+            ? undefined
+            : evidenceSourceUrl;
+          const phoneType = channel.phoneType ?? parsedChannelPhone?.phoneType;
+          const phoneExt = channel.phoneExt ?? parsedChannelPhone?.phoneExt;
+          channelInputs.push({
+            channel: 'phone',
+            value: cleanedPhone,
+            ...(phoneType ? { phoneType } : {}),
+            ...(phoneExt ? { phoneExt } : {}),
+            subjectVerified: true,
+            sourceType: 'directory',
+            phoneSourceContext: 'directory',
+            ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+            verificationMethod: 'provider_reported',
+          });
+          if (!existing) {
+            existingChannelsByKey.set(key, {
+              sourceType: 'directory',
+              sourceUrl: channelSourceUrl ?? null,
+            });
+          }
+        } else {
+          // 其余 17 类公司级渠道（whatsapp / supplier_portal / form_url / 社媒 / 区域 IM）
+          const classified =
+            channel.channel === 'whatsapp' && /^\+[1-9][0-9]{6,14}$/u.test(channel.value.trim())
+              ? { channel: 'whatsapp' as const, value: channel.value.trim(), ambiguousSubject: false }
+              : channel.channel === 'wechat' && channel.value.trim().startsWith('wechat:')
+                ? { channel: 'wechat' as const, value: channel.value.trim(), ambiguousSubject: false }
+                : channel.channel === 'line' && channel.value.trim().startsWith('line:')
+                  ? { channel: 'line' as const, value: channel.value.trim(), ambiguousSubject: false }
+                  : channel.channel === 'kakao' && channel.value.trim().startsWith('kakao:')
+                    ? { channel: 'kakao' as const, value: channel.value.trim(), ambiguousSubject: false }
+                    : channel.channel === 'viber' &&
+                        (/^\+[1-9][0-9]{6,14}$/u.test(channel.value.trim()) ||
+                          channel.value.trim().startsWith('viber:'))
+                      ? { channel: 'viber' as const, value: channel.value.trim(), ambiguousSubject: false }
+                      : classifyCompanyChannelUrl(channel.value, {
+                          hint:
+                            channel.channel === 'supplier_portal' || channel.channel === 'form_url'
+                              ? channel.channel
+                              : undefined,
+                          countryHint: phoneCountryHint,
+                        });
+          if (!classified) continue;
+          const key = normalizedChannelMapKey(classified.channel, classified.value);
+          if (seenChannels.has(key)) continue;
+          seenChannels.add(key);
+          const existing = existingChannelsByKey.get(key);
+          const preserveExistingSourceUrl =
+            existing !== undefined &&
+            (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
+          const channelSourceUrl = preserveExistingSourceUrl
+            ? undefined
+            : evidenceSourceUrl;
+          const subjectVerified =
+            typeof channel.subjectVerified === 'boolean'
+              ? channel.subjectVerified
+              : !isAmbiguousCompanySocialChannel(classified.channel);
+          channelInputs.push({
+            channel: classified.channel,
+            value: classified.value,
+            subjectVerified,
+            sourceType: 'directory',
+            ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+            verificationMethod: 'provider_reported',
+          });
+          if (!existing) {
+            existingChannelsByKey.set(key, {
+              sourceType: 'directory',
+              sourceUrl: channelSourceUrl ?? null,
+            });
+          }
+        }
+      }
+
       const contactRecords: ProviderContactRecord[] = [];
       for (const contact of decrypted.contacts) {
         let canonicalEmail: string | undefined;
@@ -724,7 +883,16 @@ export async function materializeCompanyDirectoryCardDetails(
           canonicalEmail = normalized;
         }
 
-        const cleanedPhone = contact.phone ? stripPhoneExtension(contact.phone) : undefined;
+        const parsedContactPhone = contact.phone
+          ? parsePhoneWithMetadata(contact.phone, {
+              countryHint: phoneCountryHint,
+              stripSwitchboardExt: true,
+            })
+          : null;
+        const cleanedPhone =
+          parsedContactPhone?.e164 ?? (contact.phone ? stripPhoneExtension(contact.phone) : undefined);
+        const contactPhoneType = contact.phoneType ?? parsedContactPhone?.phoneType;
+        const contactPhoneExt = contact.phoneExt ?? parsedContactPhone?.phoneExt;
 
         const roleClassification = contact.title?.trim()
           ? classifyContactBuyingRole(contact.title)
@@ -735,6 +903,8 @@ export async function materializeCompanyDirectoryCardDetails(
               contact.fullName,
               canonicalEmail ?? '',
               cleanedPhone ?? '',
+              contactPhoneExt ?? '',
+              contact.whatsapp ?? '',
               contact.title ?? '',
             ]),
           )
@@ -760,6 +930,13 @@ export async function materializeCompanyDirectoryCardDetails(
             : {}),
           ...(canonicalEmail ? { email: canonicalEmail } : {}),
           ...(cleanedPhone ? { phone: cleanedPhone } : {}),
+          ...(cleanedPhone && contactPhoneType ? { phoneType: contactPhoneType } : {}),
+          ...(cleanedPhone && contactPhoneExt ? { phoneExt: contactPhoneExt } : {}),
+          ...(contact.additionalPhones?.length ? { additionalPhones: contact.additionalPhones } : {}),
+          ...(contact.whatsapp ? { whatsapp: contact.whatsapp } : {}),
+          ...(contact.linkedin ? { linkedin: contact.linkedin } : {}),
+          ...(contact.xing ? { xing: contact.xing } : {}),
+          ...(contact.additionalPoints?.length ? { additionalPoints: contact.additionalPoints } : {}),
           ...(evidenceSourceUrl ? { sourcePage: evidenceSourceUrl } : {}),
           ...(canonicalEmail && evidenceSourceUrl
             ? { emailSourcePage: evidenceSourceUrl }
@@ -790,6 +967,10 @@ export async function materializeCompanyDirectoryCardDetails(
         });
       }
 
+      const extraCompanySharedNumbers = extractCompanySharedNumbersFromChannelInputs(
+        channelInputs,
+        phoneCountryHint,
+      );
       let companySuppressedDuringPersist = false;
       if (contactRecords.length > 0) {
         const persisted = await persistDiscoveredContacts(tx, {
@@ -799,6 +980,7 @@ export async function materializeCompanyDirectoryCardDetails(
           contacts: contactRecords,
           suppressedEmails: new Set<string>(),
           ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
+          ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
         });
         result.contactsCreated += persisted.created;
         result.contactsMerged += persisted.merged;
@@ -806,111 +988,16 @@ export async function materializeCompanyDirectoryCardDetails(
         companySuppressedDuringPersist = persisted.suppressed === true;
       }
 
-      if (!companySuppressedDuringPersist && decrypted.channels.length > 0) {
-        const phoneCountryHint = resolveCompanyPhoneCountryHint({
-          country: companyCountry ?? address?.country,
-          fallbackCountry:
-            typeof payloadRecord.country === 'string' ? payloadRecord.country : undefined,
-          domain: company.domain,
-          url: evidenceSourceUrl,
+      if (!companySuppressedDuringPersist && channelInputs.length > 0) {
+        const channelRes = await upsertCompanyContactChannels(tx, {
+          workspaceId: args.workspaceId,
+          companyId: company.id,
+          channels: channelInputs,
+          countryHint: phoneCountryHint,
+          defaultPhoneSourceContext: 'directory',
+          sourcePath: 'directory_card_materialize',
         });
-        const channelInputs: CompanyChannelInput[] = [];
-        const seenChannels = new Set<string>();
-        for (const channel of decrypted.channels) {
-          if (channel.channel === 'email') {
-            const email = canonicalizeSuppressionValue('email', channel.value);
-            if (!email || email.length > 512 || !CHANNEL_EMAIL_SHAPE.test(email)) {
-              continue;
-            }
-            const emailDomain = canonicalizeSuppressionValue(
-              'domain',
-              email.split('@')[1],
-            );
-            if (emailDomain !== null && suppressedDomains.has(emailDomain)) {
-              result.skippedSuppressed += 1;
-              continue;
-            }
-            const key = normalizedChannelMapKey('email', email);
-            if (seenChannels.has(key)) continue;
-            seenChannels.add(key);
-            const classified = classifyContactEmail(email).emailType;
-            // Owner ruling (2026-12-06): only clear first.last@ derives a named contact;
-            // all remaining card emails are stored as company channels, where DB CHECK
-            // forbids email_type = 'personal'.
-            const emailType: Exclude<ContactEmailType, 'personal'> =
-              classified === 'personal'
-                ? isBusinessRoleMailbox(email)
-                  ? 'role'
-                  : 'other'
-                : classified;
-            const existing = existingChannelsByKey.get(key);
-            const preserveExistingSourceUrl =
-              existing !== undefined &&
-              (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
-            const channelSourceUrl = preserveExistingSourceUrl
-              ? undefined
-              : evidenceSourceUrl;
-            channelInputs.push({
-              channel: 'email',
-              value: email,
-              emailType,
-              sourceType: 'directory',
-              ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
-              ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
-              verificationMethod: 'provider_reported',
-            });
-            if (!existing) {
-              existingChannelsByKey.set(key, {
-                sourceType: 'directory',
-                sourceUrl: channelSourceUrl ?? null,
-              });
-            }
-          } else if (channel.channel === 'phone') {
-            const cleanedPhone = cleanDirectoryChannelPhone(channel.value);
-            if (!cleanedPhone) continue;
-            const phoneVerdict = evaluateCompanyChannelPhone(cleanedPhone, {
-              countryHint: phoneCountryHint,
-              sourceContext: 'directory',
-              sourcePath: 'directory_card_materialize',
-            });
-            if (!phoneVerdict.allowed) continue;
-            const key = normalizedChannelMapKey('phone', cleanedPhone);
-            if (seenChannels.has(key)) continue;
-            seenChannels.add(key);
-            const existing = existingChannelsByKey.get(key);
-            const preserveExistingSourceUrl =
-              existing !== undefined &&
-              (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
-            const channelSourceUrl = preserveExistingSourceUrl
-              ? undefined
-              : evidenceSourceUrl;
-            channelInputs.push({
-              channel: 'phone',
-              value: cleanedPhone,
-              sourceType: 'directory',
-              phoneSourceContext: 'directory',
-              ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
-              verificationMethod: 'provider_reported',
-            });
-            if (!existing) {
-              existingChannelsByKey.set(key, {
-                sourceType: 'directory',
-                sourceUrl: channelSourceUrl ?? null,
-              });
-            }
-          }
-        }
-        if (channelInputs.length > 0) {
-          const channelRes = await upsertCompanyContactChannels(tx, {
-            workspaceId: args.workspaceId,
-            companyId: company.id,
-            channels: channelInputs,
-            countryHint: phoneCountryHint,
-            defaultPhoneSourceContext: 'directory',
-            sourcePath: 'directory_card_materialize',
-          });
-          result.channelsWritten += channelRes.written;
-        }
+        result.channelsWritten += channelRes.written;
       }
     }
 

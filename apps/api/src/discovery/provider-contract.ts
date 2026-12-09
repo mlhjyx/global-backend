@@ -172,6 +172,12 @@ export interface ProviderContactRecord {
   phoneType?: import('./contact-channel-types').ContactPhoneType;
   /** 纯数字分机号（1～8 位）。 */
   phoneExt?: string;
+  /** 同一人的其他个人电话（例如名片同时印有直线座机与个人手机时两条均保留）。 */
+  additionalPhones?: ReadonlyArray<{
+    readonly value: string;
+    readonly phoneType?: import('./contact-channel-types').ContactPhoneType;
+    readonly phoneExt?: string;
+  }>;
   /** 个人商务 WhatsApp（E.164 号码或官方 wa.me/message 短链）。 */
   whatsapp?: string;
   linkedin?: string;

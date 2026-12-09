@@ -1452,6 +1452,7 @@ export class PublicWebDiscoveryProvider
     // 再把未被联系人层认领的同域非 personal 邮箱、职能邮箱/总机/表单收入 company_contact_channel。
     const allContacts = buildPublicContacts(company.domain, [...emails.values()], {
       companyName: company.name,
+      country: company.country,
       pages,
       observedAt,
     });
@@ -1633,6 +1634,7 @@ export const MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY = 200 as const;
 
 export interface BuildPublicContactsOptions {
   readonly companyName?: string;
+  readonly country?: string;
   readonly pages?: readonly WebsitePageInput[];
   readonly observedAt?: string;
   /** 单公司最多产出的官网个人联系人数；默认 200（超过 25 时由 discoverContacts 按 25/批分批落库，不丢实名员工）。 */
@@ -1716,10 +1718,14 @@ export function buildPublicContacts(
       ...(entry.ocrVerification ? { ocrVerification: entry.ocrVerification } : {}),
     });
   }
-  if (validEntries.length === 0) return [];
+  if (validEntries.length === 0 && mergedPages.length === 0) return [];
 
   const companyEmailSet = new Set(validEntries.map((item) => item.email));
-  const companyInfo = { name: options?.companyName, domain: companyDomain };
+  const companyInfo = {
+    name: options?.companyName,
+    domain: companyDomain,
+    country: options?.country,
+  };
   const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo);
   const attributionIndex = buildWebsiteAttributionIndex({
     people,
@@ -1729,6 +1735,9 @@ export function buildPublicContacts(
 
   const verifiedContacts: ProviderContactRecord[] = [];
   const pendingContacts: ProviderContactRecord[] = [];
+  const claimedPersonNames = new Set<string>();
+  const personNameKey = (name: string) =>
+    name.normalize('NFKD').replace(/[\u0300-\u036f]/gu, '').toLowerCase().replace(/[^a-z0-9]+/gu, ' ').trim();
 
   for (const item of validEntries) {
     const matched = matchWebsitePersonalEmailWithIndex({
@@ -1738,6 +1747,7 @@ export function buildPublicContacts(
       pages: mergedPages,
     });
     if (matched) {
+      claimedPersonNames.add(personNameKey(matched.fullName));
       const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
       const personSourcePage = provenanceUrl(matched.sourcePage) ?? item.sourcePage;
       verifiedContacts.push({
@@ -1751,12 +1761,28 @@ export function buildPublicContacts(
         ...(roleCls ? { isTargetRole: roleCls.isTargetRole } : {}),
         email: item.email,
         ...(matched.phone ? { phone: matched.phone } : {}),
+        ...(matched.phoneType ? { phoneType: matched.phoneType } : {}),
+        ...(matched.phoneExt ? { phoneExt: matched.phoneExt } : {}),
+        ...(matched.additionalPhones?.length
+          ? {
+              additionalPhones: matched.additionalPhones.map((ap) => ({
+                value: ap.value,
+                phoneType: ap.phoneType,
+                ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+              })),
+            }
+          : {}),
+        ...(matched.whatsapp ? { whatsapp: matched.whatsapp } : {}),
+        ...(matched.linkedin ? { linkedin: matched.linkedin } : {}),
+        ...(matched.xing ? { xing: matched.xing } : {}),
+        ...(matched.additionalPoints?.length ? { additionalPoints: matched.additionalPoints } : {}),
         personalData: true,
         sourcePage: personSourcePage,
         emailSourcePage: item.sourcePage,
         observedAt,
         acquisitionMethod: item.ocrEvidence ? 'image_ocr_verified' : 'page_deterministic',
         identityConfidence: item.ocrEvidence ? 85 : 90,
+        affiliationStatus: 'CURRENT',
         roleStatus: matched.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
         ...(item.ocrEvidence?.freshness_date
           ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
@@ -1802,6 +1828,67 @@ export function buildPublicContacts(
         : {}),
       ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
       ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
+    });
+  }
+
+  // PR-2（规格 §4.2.2）：无个人邮箱但来自结构化人员卡片（DOM 卡 / JSON-LD Person）且具备职位或
+  // 至少 1 条个人电话/WhatsApp/领英/XING/商务 IM 的实名员工直接产出，不再因无邮箱被早退丢弃。
+  for (const person of people) {
+    if (!person.fromStructuredCard) continue;
+    const key = personNameKey(person.fullName);
+    if (!key || claimedPersonNames.has(key)) continue;
+    const hasPersonalChannel =
+      Boolean(person.phone) ||
+      Boolean(person.whatsapp) ||
+      Boolean(person.linkedin) ||
+      Boolean(person.xing) ||
+      Boolean(person.additionalPoints?.length);
+    if (!hasPersonalChannel && !person.title) continue;
+    const personSourcePage = provenanceUrl(person.sourcePage);
+    if (!personSourcePage) continue;
+    claimedPersonNames.add(key);
+
+    const roleCls = person.title ? classifyContactBuyingRole(person.title) : undefined;
+    const contactTag =
+      person.phone ??
+      person.whatsapp ??
+      person.linkedin ??
+      person.xing ??
+      person.additionalPoints?.[0]?.value ??
+      person.title ??
+      'card';
+    verifiedContacts.push({
+      observationRef: `${personSourcePage}#card:${key}:${contactTag}`,
+      externalId: `${companyDomain}:card:${key}`,
+      fullName: person.fullName,
+      ...(person.title ? { title: person.title } : {}),
+      ...(roleCls?.department ? { department: roleCls.department } : {}),
+      ...(roleCls?.seniority ? { seniority: roleCls.seniority } : {}),
+      ...(roleCls?.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
+      ...(roleCls ? { isTargetRole: roleCls.isTargetRole } : {}),
+      ...(person.phone ? { phone: person.phone } : {}),
+      ...(person.phoneType ? { phoneType: person.phoneType } : {}),
+      ...(person.phoneExt ? { phoneExt: person.phoneExt } : {}),
+      ...(person.additionalPhones?.length
+        ? {
+            additionalPhones: person.additionalPhones.map((ap) => ({
+              value: ap.value,
+              phoneType: ap.phoneType,
+              ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+            })),
+          }
+        : {}),
+      ...(person.whatsapp ? { whatsapp: person.whatsapp } : {}),
+      ...(person.linkedin ? { linkedin: person.linkedin } : {}),
+      ...(person.xing ? { xing: person.xing } : {}),
+      ...(person.additionalPoints?.length ? { additionalPoints: person.additionalPoints } : {}),
+      personalData: true,
+      sourcePage: personSourcePage,
+      observedAt,
+      acquisitionMethod: 'page_deterministic',
+      identityConfidence: hasPersonalChannel ? 88 : 80,
+      affiliationStatus: 'CURRENT',
+      roleStatus: person.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
     });
   }
 

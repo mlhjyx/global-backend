@@ -4,9 +4,16 @@ import { decryptSourceContact } from '../compliance/source-entity-contact';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { loadChannelCatalogContactsForCompany } from './channel-catalog-query';
 import {
+  extractCompanySharedNumbersFromChannelInputs,
   upsertCompanyContactChannels,
   type CompanyChannelInput,
 } from './company-contact-channel';
+import {
+  classifyCompanyChannelUrl,
+  extractWhatsappFromUrl,
+  normalizeWhatsappDigits,
+  parsePhoneWithMetadata,
+} from './shared-contact-channel-extractor';
 import {
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
@@ -52,6 +59,10 @@ export interface PlatformContactInput {
   readonly email?: string | null;
   readonly phone?: string | null;
   readonly phoneRole?: PlatformPhoneRole;
+  /** 显式 WhatsApp（E.164 或 wa.me 链接）。 */
+  readonly whatsapp?: string | null;
+  /** 展商/渠道页附带的公司社媒或区域 IM 链接。 */
+  readonly socialUrls?: readonly string[] | null;
 }
 
 export interface ClassifiedPlatformContacts {
@@ -99,15 +110,14 @@ const RUN_PLATFORM_PROJECTION_TX_OPTIONS = Object.freeze({
 const DEFAULT_RUN_PROJECTION_MAX_DURATION_MS = 45_000;
 
 /**
- * 平台联系人投影开关（PR-4，默认关闭；显式设 `1`/`true`/`on`/`yes` 时开启，
- * 未设置时行为与 main 保持一致）。
+ * 平台联系人投影开关（PR-2 默认开启；显式设 `0`/`false`/`off`/`no` 时关停）。
  */
 export function platformContactProjectionEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   const raw = env.PLATFORM_CONTACT_PROJECTION_ENABLED?.trim().toLowerCase();
-  if (!raw) return false;
-  return ['1', 'true', 'on', 'yes'].includes(raw);
+  if (!raw) return true;
+  return !['0', 'false', 'off', 'no'].includes(raw);
 }
 
 /**
@@ -299,9 +309,14 @@ export function classifyPlatformContactsForCompany(args: {
     }
 
     let cleanedPhone: string | undefined;
+    let parsedPhoneMeta: ReturnType<typeof parsePhoneWithMetadata> = null;
     let phoneSuppressed = false;
     if (item.phone && item.phone.trim()) {
-      const cleaned = cleanPlatformChannelPhone(item.phone);
+      parsedPhoneMeta = parsePhoneWithMetadata(item.phone, {
+        countryHint: phoneCountryHint,
+        stripSwitchboardExt: item.phoneRole === 'switchboard',
+      });
+      const cleaned = parsedPhoneMeta?.e164 ?? cleanPlatformChannelPhone(item.phone);
       if (!cleaned) {
         skippedInvalid += 1;
       } else if (phoneMatchesSuppression(cleaned, suppressedPhones)) {
@@ -310,6 +325,41 @@ export function classifyPlatformContactsForCompany(args: {
       } else {
         cleanedPhone = cleaned;
       }
+    }
+
+    const normalizedWhatsapp = item.whatsapp?.trim()
+      ? (extractWhatsappFromUrl(item.whatsapp, phoneCountryHint) ??
+          normalizeWhatsappDigits(item.whatsapp, phoneCountryHint) ??
+          undefined)
+      : undefined;
+    const whatsappSuppressed = Boolean(
+      normalizedWhatsapp &&
+        normalizedWhatsapp.startsWith('+') &&
+        phoneMatchesSuppression(normalizedWhatsapp, suppressedPhones),
+    );
+    const effectiveWhatsapp = whatsappSuppressed ? undefined : normalizedWhatsapp;
+
+    // 展商/渠道页附带的公司社媒与区域 IM 链接（第三方模糊平台标 subjectVerified=false）
+    for (const rawSocial of item.socialUrls ?? []) {
+      const classifiedSocial = classifyCompanyChannelUrl(rawSocial, {
+        countryHint: phoneCountryHint,
+      });
+      if (!classifiedSocial) continue;
+      if (
+        classifiedSocial.channel === 'whatsapp' &&
+        classifiedSocial.value.startsWith('+') &&
+        phoneMatchesSuppression(classifiedSocial.value, suppressedPhones)
+      ) {
+        continue;
+      }
+      pushChannel({
+        channel: classifiedSocial.channel,
+        value: classifiedSocial.value,
+        subjectVerified: !classifiedSocial.ambiguousSubject,
+        sourceType: item.sourceType,
+        ...(sourceUrl ? { sourceUrl } : {}),
+        verificationMethod: 'provider_reported',
+      });
     }
 
     // M1 硬规则：只要本条记录的邮箱命中禁联（如删除请求按退订处理），
@@ -401,16 +451,21 @@ export function classifyPlatformContactsForCompany(args: {
 
     if (targetPersonName) {
       const attachPhone = shouldMaterializeNamedPerson ? cleanedPhone : undefined;
+      const attachWhatsapp = shouldMaterializeNamedPerson ? effectiveWhatsapp : undefined;
       if (!shouldMaterializeNamedPerson && canWriteSwitchboardChannel && cleanedPhone) {
         pushChannel({
           channel: 'phone',
           value: cleanedPhone,
+          ...(parsedPhoneMeta ? { phoneType: parsedPhoneMeta.phoneType } : {}),
+          ...(parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
+          subjectVerified: true,
           sourceType: item.sourceType,
           phoneSourceContext,
           ...(sourceUrl ? { sourceUrl } : {}),
           verificationMethod: 'provider_reported',
         });
       }
+      // S1/B5：具名联系人未建人时绝不把该人的 WhatsApp 降级写成公司 WhatsApp（防止个人号以明文进入公司渠道）。
       const roleClassification = title ? classifyContactBuyingRole(title) : undefined;
       const observationRef = buildPersonObservationRef(
         item.sourceType,
@@ -434,6 +489,9 @@ export function classifyPlatformContactsForCompany(args: {
           ...(roleClassification ? { isTargetRole: roleClassification.isTargetRole } : {}),
           ...(personEmail ? { email: personEmail } : {}),
           ...(attachPhone ? { phone: attachPhone } : {}),
+          ...(attachPhone && parsedPhoneMeta ? { phoneType: parsedPhoneMeta.phoneType } : {}),
+          ...(attachPhone && parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
+          ...(attachWhatsapp ? { whatsapp: attachWhatsapp } : {}),
           ...(sourceUrl ? { sourcePage: sourceUrl } : {}),
           ...(personEmail && sourceUrl ? { emailSourcePage: sourceUrl } : {}),
           ...(observedAtIso ? { observedAt: observedAtIso } : {}),
@@ -442,15 +500,31 @@ export function classifyPlatformContactsForCompany(args: {
           ...(!shouldMaterializeNamedPerson ? { identityReview: 'PENDING' as const } : {}),
         });
       }
-    } else if (canWriteSwitchboardChannel && cleanedPhone) {
-      pushChannel({
-        channel: 'phone',
-        value: cleanedPhone,
-        sourceType: item.sourceType,
-        phoneSourceContext,
-        ...(sourceUrl ? { sourceUrl } : {}),
-        verificationMethod: 'provider_reported',
-      });
+    } else {
+      if (canWriteSwitchboardChannel && cleanedPhone) {
+        pushChannel({
+          channel: 'phone',
+          value: cleanedPhone,
+          ...(parsedPhoneMeta ? { phoneType: parsedPhoneMeta.phoneType } : {}),
+          ...(parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
+          subjectVerified: true,
+          sourceType: item.sourceType,
+          phoneSourceContext,
+          ...(sourceUrl ? { sourceUrl } : {}),
+          verificationMethod: 'provider_reported',
+        });
+      }
+      // S1/B5：仅当该记录不带具名自然人时，WhatsApp 才允许写入公司渠道
+      if (effectiveWhatsapp && !explicitName) {
+        pushChannel({
+          channel: 'whatsapp',
+          value: effectiveWhatsapp,
+          subjectVerified: true,
+          sourceType: item.sourceType,
+          ...(sourceUrl ? { sourceUrl } : {}),
+          verificationMethod: 'provider_reported',
+        });
+      }
     }
   }
 
@@ -562,6 +636,10 @@ export async function projectNormalizedPlatformContactsToCompany(
   let companySuppressed = false;
 
   // Group personal contacts by sourceType so contact_point.source_type records exact provenance.
+  const extraCompanySharedNumbers = extractCompanySharedNumbersFromChannelInputs(
+    classified.companyChannels,
+    phoneCountryHint,
+  );
   for (const sourceType of ['trade_fair', 'channel_catalog'] as const) {
     const batch = classified.personalContacts
       .filter((contact) => contact.sourceType === sourceType)
@@ -574,6 +652,7 @@ export async function projectNormalizedPlatformContactsToCompany(
       contacts: batch,
       suppressedEmails,
       ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
+      ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
     });
     contactsCreated += persisted.created;
     contactsMerged += persisted.merged;

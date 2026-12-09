@@ -30,6 +30,20 @@ import {
 } from './email-deobfuscation';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
 import { hasSkSecretToken } from './raw-source-provider-normalizer';
+import type { CompanyContactChannelKind, ContactPhoneType } from './contact-channel-types';
+import {
+  classifyCompanyChannelUrl,
+  classifyPersonalSocialOrImUrl,
+  extractExplicitWhatsAppFromText,
+  extractTextImHandles,
+  hasBroadPersonNameInText,
+  isShareOrActionSocialUrl,
+  lineHasPersonContext,
+  parsePhoneWithMetadata,
+  splitPhoneAndExtension,
+  type PersonAdditionalPointType,
+  type StructuredPersonPhone,
+} from './shared-contact-channel-extractor';
 
 export const MAX_DIRECTORY_CARD_CONTACTS = 50;
 export const MAX_DIRECTORY_CARD_CHANNELS = 50;
@@ -40,12 +54,25 @@ export interface DirectoryCardContact {
   title?: string;
   email?: string;
   phone?: string;
+  phoneType?: ContactPhoneType;
+  phoneExt?: string;
+  additionalPhones?: readonly StructuredPersonPhone[];
+  whatsapp?: string;
+  linkedin?: string;
+  xing?: string;
+  additionalPoints?: ReadonlyArray<{
+    readonly type: PersonAdditionalPointType;
+    readonly value: string;
+  }>;
   identityReview?: 'PENDING';
 }
 
 export interface DirectoryCardChannel {
-  channel: 'email' | 'phone';
+  channel: CompanyContactChannelKind;
   value: string;
+  phoneType?: ContactPhoneType;
+  phoneExt?: string;
+  subjectVerified?: boolean;
 }
 
 export interface DirectoryCardContactsPayload {
@@ -842,6 +869,7 @@ function extractEmailsFromText(text: string, secretariat?: SecretariatContactExc
 
 interface ParsedPhoneItem {
   value: string;
+  phoneExt?: string;
   isHotline: boolean;
   isMultiLine: boolean;
   countryHint?: string;
@@ -903,6 +931,10 @@ function parseSinglePhoneCandidate(
   text = text
     .replace(/\(\s*(?:pbx|\d+\s*hat)\s*\)/giu, '')
     .replace(/\b(?:pbx|\d+\s*hat)\b/giu, '')
+    .trim();
+  const splitExt = splitPhoneAndExtension(text);
+  const extractedExt = splitExt.phoneExt;
+  text = splitExt.base
     .replace(/[,;\s]+(?:ext\.?|extension|durchwahl|dw|dahili|interno|ramal|#)(?:\s*[:.-]\s*|\s*)\d{1,6}\s*$/iu, '')
     .trim();
 
@@ -954,6 +986,7 @@ function parseSinglePhoneCandidate(
 
   return {
     value: text,
+    ...(extractedExt ? { phoneExt: extractedExt } : {}),
     isHotline: isHotlineNumber(text, allowNorthAmericaTollFree),
     isMultiLine,
     countryHint: detectDialCodeCountry(text),
@@ -2276,6 +2309,12 @@ export function extractDirectoryCardContacts(
     title?: string;
     email?: string;
     phone?: string;
+    phoneType?: ContactPhoneType;
+    phoneExt?: string;
+    whatsapp?: string;
+    linkedin?: string;
+    xing?: string;
+    additionalPoints?: Array<{ type: PersonAdditionalPointType; value: string }>;
     container?: Element;
   }> = [];
   const GENERIC_CONTACT_SLOT_TITLE_RE =
@@ -2393,6 +2432,19 @@ export function extractDirectoryCardContacts(
       }
     };
     scanPerson(block);
+    // B5：语义人员子容器（如 `<div class="person"><b>Juan Pérez</b> Gerente de Compras <a href="wa.me/...">`）
+    // 无 `.name` 类名时，允许回退到前导 `b`/`strong`/`h4`–`h6` 节点识别该子容器归属人名
+    if (!nameEl) {
+      for (let sub = block.firstElementChild; sub; sub = sub.nextElementSibling) {
+        if (!owned(sub) || sub === nameSource) continue;
+        if (!['b', 'strong', 'h3', 'h4', 'h5', 'h6'].includes(sub.localName)) continue;
+        const candTxt = (sub.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        if (candTxt && cleanUnlabeledPersonName(candTxt, companyName, false)) {
+          nameEl = sub;
+          break;
+        }
+      }
+    }
     if (nameEl && nameEl !== nameSource) {
       const rawName = (nameEl.textContent ?? '').trim();
       const rawRole = roleEl ? (roleEl.textContent ?? '').trim() : undefined;
@@ -2519,7 +2571,13 @@ export function extractDirectoryCardContacts(
       /(?:contact|representative|ansprechpartner|kontaktperson|contato|contacto|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletisim|iletişim|temsilci|interlocuteur|referente)[^\n:]{0,18}[:\-–—]/iu.test(getFoldedLines())) {
     INLINE_PERSON_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PERSON_LINE_RE)) {
-      const candidateText = m[1]!.trim();
+      // 剥离同行尾随的 IM/WhatsApp/电话/邮箱片段（如 "Contact: Zhang Min, Sales Director, WeChat: zhangmin_sz"）
+      const candidateText = m[1]!
+        .replace(
+          /(?:\s*[,|·•;]\s*|\s+[-–—]\s+)(?:whats\s*app|wechat|weixin|微信号?|telegram|line(?:\s*id)?|zalo|viber|kakao(?:talk)?|tel\.?|phone|e-?mail)\s*[:：].*$/iu,
+          '',
+        )
+        .trim();
       const splitComma = /^([^,–—-]{4,50}?)(?:\s*,\s*|\s+[-–—]\s+)([^,–—-]{2,60})$/u.exec(candidateText);
       if (splitComma && !HONORIFIC_SUFFIX_RE.test(candidateText)) {
         const p1 = cleanExplicitPersonName(splitComma[1]!, companyName, true);
@@ -3092,26 +3150,273 @@ export function extractDirectoryCardContacts(
     channels.push({ channel: 'email', value: email });
   }
 
+  const cardCountryHint = phones.map((p) => p.countryHint).find(Boolean) ?? (pageTld.length === 2 ? pageTld : undefined);
   const ordinaryPhones = phones.filter((p) => !p.isHotline && !p.isMultiLine);
   const channelPhones = phones.filter((p) => p.isHotline || p.isMultiLine);
   for (const ph of channelPhones) {
-    channels.push({ channel: 'phone', value: ph.value });
+    const parsedMeta = parsePhoneWithMetadata(
+      ph.phoneExt ? `${ph.value} ext. ${ph.phoneExt}` : ph.value,
+      { countryHint: ph.countryHint ?? cardCountryHint },
+    );
+    channels.push({
+      channel: 'phone',
+      value: ph.value,
+      ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+      ...(ph.phoneExt ? { phoneExt: ph.phoneExt } : {}),
+    });
   }
 
   if (explicitContacts.length === 1 && ordinaryPhones.length === 1) {
-    explicitContacts[0]!.phone = ordinaryPhones[0]!.value;
+    const ph = ordinaryPhones[0]!;
+    const parsedMeta = parsePhoneWithMetadata(
+      ph.phoneExt ? `${ph.value} ext. ${ph.phoneExt}` : ph.value,
+      { countryHint: ph.countryHint ?? cardCountryHint, stripSwitchboardExt: true },
+    );
+    explicitContacts[0]!.phone = parsedMeta?.e164 ?? ph.value;
+    if (parsedMeta) explicitContacts[0]!.phoneType = parsedMeta.phoneType;
+    if (parsedMeta?.phoneExt ?? ph.phoneExt) {
+      explicitContacts[0]!.phoneExt = parsedMeta?.phoneExt ?? ph.phoneExt;
+    }
   } else {
     for (const ph of ordinaryPhones) {
-      channels.push({ channel: 'phone', value: ph.value });
+      const parsedMeta = parsePhoneWithMetadata(
+        ph.phoneExt ? `${ph.value} ext. ${ph.phoneExt}` : ph.value,
+        { countryHint: ph.countryHint ?? cardCountryHint },
+      );
+      channels.push({
+        channel: 'phone',
+        value: ph.value,
+        ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+        ...(ph.phoneExt ? { phoneExt: ph.phoneExt } : {}),
+      });
+    }
+  }
+
+  // PR-2（含 B5 / M6 返修）：名录卡片内的 WhatsApp、职业主页与公司级社媒/区域 IM 归属规则：
+  //  1) 位于某位联系人专属子容器（c.container !== node）内的 WhatsApp / IM / 领英 / XING → 严格归属该人（支持多人卡各自归属）；
+  //  2) 与某位联系人姓名位于同一行的 WhatsApp / IM → 仅当唯一命中该人且无公司标签时归属该人；
+  //  3) 扁平单人/无人卡（不在人员子容器、不与人名同行、本行无人员上下文）→ WhatsApp / IM 默认进公司渠道（M6）；
+  //  4) 扁平多人卡或任何带人员姓名/职位上下文却归属不清的 WhatsApp / IM → 宁可丢弃，绝不写进公司渠道（B5）。
+  const seenExtraChannels = new Set<string>(
+    channels.map((ch) => `${ch.channel}:${ch.value.toLowerCase()}`),
+  );
+  const pushCardChannel = (ch: DirectoryCardChannel) => {
+    const k = `${ch.channel}:${ch.channel === 'youtube' ? ch.value : ch.value.toLowerCase()}`;
+    if (seenExtraChannels.has(k)) return;
+    seenExtraChannels.add(k);
+    channels.push(ch);
+  };
+  const COMPANY_WA_EXPLICIT_RE =
+    /\b(?:company|corporate|office|sales|ventas|atenci[óo]n|soporte|support|oficina|empresa|hotline|general)\s+(?:whats\s*app|wechat|telegram|line|zalo|viber|kakao)|\b(?:whats\s*app|wechat|telegram|line|zalo|viber|kakao)\s+(?:company|corporate|office|sales|ventas|atenci[óo]n|soporte|support|oficina|empresa|general|oficial|official)\b/iu;
+
+  const findSubContainerOwner = (el: Element): (typeof explicitContacts)[number] | undefined => {
+    const matching = explicitContacts.filter(
+      (c) => c.container && c.container !== node && c.container.contains(el),
+    );
+    return matching.length === 1 ? matching[0] : undefined;
+  };
+  const isInsideAnyPersonSubBlock = (el: Element): boolean => {
+    for (let cur: Element | null = el; cur && cur !== node; cur = cur.parentElement) {
+      const cls = cur.getAttribute('class') ?? '';
+      if (
+        (cls && PERSON_BLOCK_CLASS_RE.test(cls)) ||
+        cur.getAttribute('itemprop') === 'employee' ||
+        (cur.getAttribute('itemtype') ?? '').endsWith('/Person')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const attachImPointToContact = (
+    contact: (typeof explicitContacts)[number],
+    type: PersonAdditionalPointType,
+    value: string,
+  ) => {
+    const k = `${type}:${value.toLowerCase()}`;
+    if (!contact.additionalPoints) contact.additionalPoints = [];
+    if (!contact.additionalPoints.some((p) => `${p.type}:${p.value.toLowerCase()}` === k)) {
+      contact.additionalPoints.push({ type, value });
+    }
+  };
+  const normContactNameForLine = (s: string) =>
+    s
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/gu, '')
+      .toLowerCase()
+      .replace(/\s+/gu, ' ')
+      .trim();
+
+  const singleContact = explicitContacts.length === 1 ? explicitContacts[0] : undefined;
+  const subContainerConsumedWa = new Set<string>();
+  const subContainerConsumedIm = new Set<string>();
+
+  for (const anchor of ownedAnchors) {
+    const rawHref = (anchor.getAttribute('href') ?? '').trim();
+    if (!rawHref || rawHref.startsWith('#') || /^(?:mailto|tel|callto|javascript):/iu.test(rawHref)) {
+      continue;
+    }
+    let resolvedHref = rawHref;
+    if (!/^(?:whatsapp|tg|viber):/iu.test(rawHref)) {
+      try {
+        resolvedHref = new URL(rawHref, pageUrl).href;
+      } catch {
+        continue;
+      }
+    }
+    if (isShareOrActionSocialUrl(resolvedHref)) continue;
+
+    const ownerContact = findSubContainerOwner(anchor);
+    const targetPersonalContact = ownerContact ?? singleContact;
+    if (targetPersonalContact) {
+      const personalSocial = classifyPersonalSocialOrImUrl(resolvedHref, {
+        allowOwnSiteEntertainment: false,
+        countryHint: cardCountryHint,
+      });
+      if (personalSocial?.type === 'linkedin' && !targetPersonalContact.linkedin) {
+        targetPersonalContact.linkedin = personalSocial.value;
+        continue;
+      }
+      if (personalSocial?.type === 'xing' && !targetPersonalContact.xing) {
+        targetPersonalContact.xing = personalSocial.value;
+        continue;
+      }
+    }
+
+    const companySocial = classifyCompanyChannelUrl(resolvedHref, {
+      countryHint: cardCountryHint,
+    });
+    if (companySocial) {
+      const isMessaging =
+        companySocial.channel === 'whatsapp' ||
+        companySocial.channel === 'wechat' ||
+        companySocial.channel === 'telegram' ||
+        companySocial.channel === 'line' ||
+        companySocial.channel === 'zalo' ||
+        companySocial.channel === 'viber' ||
+        companySocial.channel === 'kakao';
+
+      if (isMessaging && ownerContact) {
+        if (companySocial.channel === 'whatsapp') {
+          if (!ownerContact.whatsapp) ownerContact.whatsapp = companySocial.value;
+          subContainerConsumedWa.add(companySocial.value.toLowerCase());
+        } else {
+          attachImPointToContact(ownerContact, companySocial.channel, companySocial.value);
+          subContainerConsumedIm.add(`${companySocial.channel}:${companySocial.value.toLowerCase()}`);
+        }
+        continue;
+      }
+      if (isMessaging) {
+        // 检查锚点所在子块是否处于未成卡人员子块或含人员上下文（B5 防个人号进公司渠道）
+        const parentBlockText =
+          anchor.parentElement && anchor.parentElement !== node
+            ? (anchor.parentElement.textContent ?? '').replace(/\s+/gu, ' ').trim()
+            : '';
+        if (
+          isInsideAnyPersonSubBlock(anchor) ||
+          (parentBlockText && parentBlockText.length <= 240 && lineHasPersonContext(parentBlockText))
+        ) {
+          if (companySocial.channel === 'whatsapp') {
+            subContainerConsumedWa.add(companySocial.value.toLowerCase());
+          } else {
+            subContainerConsumedIm.add(`${companySocial.channel}:${companySocial.value.toLowerCase()}`);
+          }
+          continue;
+        }
+        if (explicitContacts.length >= 2 && !COMPANY_WA_EXPLICIT_RE.test(parentBlockText)) {
+          // 扁平多人卡归属不清 → 丢弃，不进公司渠道
+          continue;
+        }
+      }
+      pushCardChannel({
+        channel: companySocial.channel,
+        value: companySocial.value,
+        subjectVerified: !companySocial.ambiguousSubject,
+      });
+    }
+  }
+
+  // 先对每个拥有独立子容器的联系人抽取其子容器内文本 WhatsApp / IM（支持多人卡各自归属）
+  for (const contact of explicitContacts) {
+    if (!contact.container || contact.container === node) continue;
+    const subText = (contact.container.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    if (!subText) continue;
+    for (const waHit of extractExplicitWhatsAppFromText(subText, cardCountryHint)) {
+      if (!COMPANY_WA_EXPLICIT_RE.test(subText)) {
+        if (!contact.whatsapp) contact.whatsapp = waHit.value;
+        subContainerConsumedWa.add(waHit.value.toLowerCase());
+      }
+    }
+    for (const im of extractTextImHandles(subText, { countryHint: cardCountryHint })) {
+      attachImPointToContact(contact, im.channel, im.value);
+      subContainerConsumedIm.add(`${im.channel}:${im.value.toLowerCase()}`);
+    }
+  }
+
+  // 按行扫描整卡文本 WhatsApp 与 IM（M6：扁平卡默认进公司，仅人员子容器内或与人名同行才挂人；B5：多人/人名行归属不清丢弃）
+  const cardLinesArr = getCardLines()
+    .split(/\r?\n/u)
+    .map((l) => l.replace(/\s+/gu, ' ').trim())
+    .filter(Boolean);
+  const personNameLineCount = cardLinesArr.filter((l) => hasBroadPersonNameInText(l)).length;
+  const isFlatMultiPersonCard = explicitContacts.length >= 2 || personNameLineCount >= 2;
+
+  for (const line of cardLinesArr) {
+    const lineNorm = normContactNameForLine(line);
+    const sameLineOwners = explicitContacts.filter((c) => {
+      const cname = normContactNameForLine(c.fullName);
+      return cname.length >= 3 && lineNorm.includes(cname);
+    });
+    const lineHasPerson = lineHasPersonContext(line);
+    const lineIsExplicitCompany = COMPANY_WA_EXPLICIT_RE.test(line);
+
+    for (const waHit of extractExplicitWhatsAppFromText(line, cardCountryHint)) {
+      if (subContainerConsumedWa.has(waHit.value.toLowerCase())) continue;
+      if (sameLineOwners.length === 1 && !lineIsExplicitCompany) {
+        if (!sameLineOwners[0]!.whatsapp) sameLineOwners[0]!.whatsapp = waHit.value;
+        continue;
+      }
+      if (lineHasPerson && !lineIsExplicitCompany) {
+        // 行内含自然人名或职位词但无法唯一归属 → 丢弃，绝不写进公司渠道（B5）
+        continue;
+      }
+      if (isFlatMultiPersonCard && !lineIsExplicitCompany) {
+        // 扁平多人卡归属不清 → 丢弃（B5）
+        continue;
+      }
+      // 扁平单人/无人卡且未与人名同行 → 默认进公司渠道（M6）
+      pushCardChannel({ channel: 'whatsapp', value: waHit.value, subjectVerified: true });
+    }
+
+    for (const im of extractTextImHandles(line, { countryHint: cardCountryHint })) {
+      const imKey = `${im.channel}:${im.value.toLowerCase()}`;
+      if (subContainerConsumedIm.has(imKey)) continue;
+      if (sameLineOwners.length === 1 && !lineIsExplicitCompany) {
+        attachImPointToContact(sameLineOwners[0]!, im.channel, im.value);
+        continue;
+      }
+      if (lineHasPerson && !lineIsExplicitCompany) {
+        continue;
+      }
+      if (isFlatMultiPersonCard && !lineIsExplicitCompany) {
+        continue;
+      }
+      pushCardChannel({ channel: im.channel, value: im.value, subjectVerified: true });
     }
   }
 
   const finalContacts: DirectoryCardContact[] = [
-    ...explicitContacts.map(({ fullName, title, email, phone }) => ({
+    ...explicitContacts.map(({ fullName, title, email, phone, phoneType, phoneExt, whatsapp, linkedin, xing, additionalPoints }) => ({
       fullName,
       ...(title ? { title } : {}),
       ...(email ? { email } : {}),
       ...(phone ? { phone } : {}),
+      ...(phone && phoneType ? { phoneType } : {}),
+      ...(phone && phoneExt ? { phoneExt } : {}),
+      ...(whatsapp ? { whatsapp } : {}),
+      ...(linkedin ? { linkedin } : {}),
+      ...(xing ? { xing } : {}),
+      ...(additionalPoints?.length ? { additionalPoints } : {}),
     })),
     ...pendingEmailContacts,
   ];

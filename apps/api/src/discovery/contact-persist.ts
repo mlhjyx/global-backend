@@ -394,6 +394,8 @@ export interface PersistDiscoveredContactsArgs {
   contacts: ProviderContactRecord[];
   suppressedEmails: Set<string>;
   lawfulBasis?: LawfulBasis;
+  /** 同事务尚未写库或刚抽取到的公司级电话/WhatsApp（E.164），合并进 S3 共享号码排除集。 */
+  extraCompanySharedNumbers?: ReadonlySet<string>;
 }
 
 /**
@@ -476,6 +478,11 @@ export async function persistDiscoveredContacts(
     args.company.id,
     locked[0].country,
   );
+  if (args.extraCompanySharedNumbers) {
+    for (const num of args.extraCompanySharedNumbers) {
+      companySharedNumbers.add(num);
+    }
+  }
   const runContactIds = getSameRunContactIds(tx, args.workspaceId, args.company.id);
   let countryBackfillChecked = false;
   for (const candidate of args.contacts) {
@@ -492,6 +499,28 @@ export async function persistDiscoveredContacts(
     const xing = candidate.xing
       ? (normalizedChannel('xing', candidate.xing) ?? undefined)
       : undefined;
+    const primaryPhoneNorm = candidate.phone
+      ? normalizedChannel('phone', candidate.phone) ?? candidate.phone
+      : undefined;
+    const additionalPhones = (candidate.additionalPhones ?? [])
+      .map((item) => {
+        const value = normalizedChannel('phone', item.value) ?? item.value.trim();
+        if (!value) return null;
+        const pType = normalizeContactPhoneType(item.phoneType);
+        const pExt = normalizeContactPhoneExt(item.phoneExt);
+        if (primaryPhoneNorm && value === primaryPhoneNorm && (pExt ?? '') === (phoneExt ?? '')) {
+          return null;
+        }
+        return {
+          value,
+          ...(pType ? { phoneType: pType } : {}),
+          ...(pExt ? { phoneExt: pExt } : {}),
+        };
+      })
+      .filter(
+        (item): item is { value: string; phoneType?: ContactPhoneType; phoneExt?: string } =>
+          item !== null,
+      );
     const additionalPoints = (candidate.additionalPoints ?? [])
       .map((item) => {
         const value = normalizedChannel(item.type, item.value);
@@ -501,9 +530,10 @@ export async function persistDiscoveredContacts(
     const c = {
       ...candidate,
       title,
-      phone: candidate.phone ? normalizedChannel('phone', candidate.phone) ?? candidate.phone : undefined,
+      phone: primaryPhoneNorm,
       phoneType,
       phoneExt,
+      ...(additionalPhones.length > 0 ? { additionalPhones } : { additionalPhones: undefined }),
       whatsapp,
       linkedin: candidate.linkedin ? normalizedChannel('linkedin', candidate.linkedin) ?? candidate.linkedin : undefined,
       xing,
@@ -536,6 +566,12 @@ export async function persistDiscoveredContacts(
             },
           ]
         : []),
+      ...additionalPhones.map((ap) => ({
+        type: 'phone' as const,
+        value: ap.value,
+        ...(ap.phoneType ? { phoneType: ap.phoneType } : {}),
+        ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+      })),
       ...(c.whatsapp ? [{ type: 'whatsapp' as const, value: c.whatsapp }] : []),
       ...(c.linkedin ? [{ type: 'linkedin' as const, value: c.linkedin }] : []),
       ...(c.xing ? [{ type: 'xing' as const, value: c.xing }] : []),
@@ -646,6 +682,12 @@ export async function persistDiscoveredContacts(
       const observedPoints: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
         { type: 'email', value: email },
         { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+        ...additionalPhones.map((ap) => ({
+          type: 'phone',
+          value: ap.value,
+          phoneType: ap.phoneType,
+          phoneExt: ap.phoneExt,
+        })),
         { type: 'whatsapp', value: c.whatsapp },
         { type: 'linkedin', value: c.linkedin },
         { type: 'xing', value: c.xing },
@@ -717,6 +759,12 @@ export async function persistDiscoveredContacts(
     const points: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
       { type: 'email', value: email },
       { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+      ...additionalPhones.map((ap) => ({
+        type: 'phone',
+        value: ap.value,
+        phoneType: ap.phoneType,
+        phoneExt: ap.phoneExt,
+      })),
       { type: 'whatsapp', value: c.whatsapp },
       { type: 'linkedin', value: c.linkedin },
       { type: 'xing', value: c.xing },
@@ -1026,9 +1074,16 @@ function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactR
     c.phoneExt ||
     c.whatsapp ||
     c.xing ||
+    (c.additionalPhones && c.additionalPhones.length > 0) ||
     (c.additionalPoints && c.additionalPoints.length > 0)
   ) {
-    parts.push(c.phoneExt ?? null, c.whatsapp ?? null, c.xing ?? null, c.additionalPoints ?? null);
+    parts.push(
+      c.phoneExt ?? null,
+      c.whatsapp ?? null,
+      c.xing ?? null,
+      c.additionalPoints ?? null,
+      ...(c.additionalPhones && c.additionalPhones.length > 0 ? [c.additionalPhones] : []),
+    );
   }
   return JSON.stringify(parts);
 }

@@ -41,6 +41,11 @@ import type { CompanyDiscoveryQuery } from './provider-contract';
 import { isContactFreeText, isSecretFreeText } from './raw-source-provider-normalizer';
 import { validCompanyName } from './raw-source-provider-schema';
 import { searchLanguageFor, searchableTerms, targetCountryCodes } from './search-localization';
+import {
+  classifyCompanyChannelUrl,
+  parsePhoneWithMetadata,
+  splitPhoneAndExtension,
+} from './shared-contact-channel-extractor';
 
 export type B2bParseSource = 'nuxt_data' | 'json_ld' | 'cphi_json' | 'dom';
 
@@ -77,6 +82,7 @@ export interface B2bDirectoryCompany {
   readonly description?: string;
   readonly detailUrl?: string;
   readonly contacts?: readonly DirectoryCardContact[];
+  readonly socialLinks?: readonly string[];
 }
 
 export interface B2bDirectoryParseResult {
@@ -825,7 +831,16 @@ function extractVisableContacts(
     }
     if (!fullName || fullName.length < 2) continue;
     const title = cleanText(entry.executiveTypeText ?? entry.title ?? entry.executiveType, 120);
-    const phone = cleanPhone(entry.phoneNumber ?? entry.phone);
+    const rawContactPhone =
+      typeof entry.phoneNumber === 'string'
+        ? entry.phoneNumber
+        : typeof entry.phone === 'string'
+          ? entry.phone
+          : undefined;
+    const parsedContactPhone = rawContactPhone
+      ? parsePhoneWithMetadata(rawContactPhone, { stripSwitchboardExt: true })
+      : null;
+    const phone = parsedContactPhone?.e164 ?? cleanPhone(rawContactPhone);
     const personalEmail = email && !isBusinessRoleMailbox(email) ? email : undefined;
     const key = `${fullName.toLowerCase()}|${(title ?? '').toLowerCase()}`;
     if (seen.has(key)) continue;
@@ -835,9 +850,46 @@ function extractVisableContacts(
       ...(title ? { title } : {}),
       ...(personalEmail ? { email: personalEmail } : {}),
       ...(phone ? { phone } : {}),
+      ...(phone && parsedContactPhone ? { phoneType: parsedContactPhone.phoneType } : {}),
+      ...(phone && parsedContactPhone?.phoneExt ? { phoneExt: parsedContactPhone.phoneExt } : {}),
     });
   }
   return contacts;
+}
+
+function collectB2bSocialLinks(
+  candidates: readonly unknown[],
+  countryHint?: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: unknown) => {
+    if (out.length >= 12 || raw == null) return;
+    if (typeof raw === 'string') {
+      const classified = classifyCompanyChannelUrl(raw, { countryHint });
+      if (!classified || !classified.value.startsWith('https://')) return;
+      const key =
+        classified.channel === 'youtube'
+          ? `${classified.channel}:${classified.value}`
+          : `${classified.channel}:${classified.value.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(classified.value);
+      return;
+    }
+    if (Array.isArray(raw)) {
+      for (const item of raw) push(item);
+      return;
+    }
+    if (isRecord(raw)) {
+      for (const value of Object.values(raw)) {
+        if (typeof value === 'string') push(value);
+        else if (isRecord(value) && typeof value.url === 'string') push(value.url);
+      }
+    }
+  };
+  for (const c of candidates) push(c);
+  return out;
 }
 
 function parseVisableCompanyRecord(
@@ -916,6 +968,10 @@ function parseVisableCompanyRecord(
   const detailUrl = ctx.isDetailPage
     ? URL.parse(ctx.pageUrl)?.href
     : buildVisableDetailUrl(ctx.site, ctx.pageUrl, item, ctx.jsonLdUrlByName?.get(name.toLowerCase()));
+  const socialLinks = collectB2bSocialLinks(
+    [item.socialMedia, item.socialLinks, item.socialProfiles, item.links, item.linkedinUrl, item.facebookUrl, item.instagramUrl, item.youtubeUrl, item.xingUrl],
+    country,
+  );
 
   return {
     source: ctx.site,
@@ -940,6 +996,7 @@ function parseVisableCompanyRecord(
     ...(description ? { description } : {}),
     ...(detailUrl ? { detailUrl } : {}),
     ...(contacts.length > 0 ? { contacts } : {}),
+    ...(socialLinks.length > 0 ? { socialLinks } : {}),
   };
 }
 
@@ -1092,6 +1149,7 @@ function parseJsonLdOrganization(
   const foundingYear = cleanFoundingYear(org.foundingDate);
   const vatOrRegistrationId = cleanVatOrRegId(org.vatID ?? org.taxID ?? org.duns);
   const description = cleanText(org.description, 1200);
+  const socialLinks = collectB2bSocialLinks([org.sameAs], country);
 
   return {
     source: ctx.site,
@@ -1113,6 +1171,7 @@ function parseJsonLdOrganization(
     ...(vatOrRegistrationId ? { vatOrRegistrationId } : {}),
     ...(description ? { description } : {}),
     ...(detailUrl ? { detailUrl } : {}),
+    ...(socialLinks.length > 0 ? { socialLinks } : {}),
   };
 }
 
@@ -1453,6 +1512,10 @@ export function parseCphiCompanyDetailJson(
         ? String(r.id)
         : undefined;
 
+  const socialLinks = collectB2bSocialLinks(
+    [r.socialMedia, r.socialLinks, r.linkedin, r.twitter, r.facebook, r.instagram, r.youtube, r.xing],
+    country,
+  );
   const company: B2bDirectoryCompany = {
     source: 'cphi',
     sourceDomain,
@@ -1473,6 +1536,7 @@ export function parseCphiCompanyDetailJson(
     ...(foundingYear ? { foundingYear } : {}),
     ...(vatOrRegistrationId ? { vatOrRegistrationId } : {}),
     ...(description ? { description } : {}),
+    ...(socialLinks.length > 0 ? { socialLinks } : {}),
     detailUrl,
   };
 
@@ -1685,6 +1749,10 @@ export function mergeB2bDirectoryCompany(
     MAX_CERTIFICATES_PER_COMPANY,
   );
   const contacts = detail.contacts?.length ? detail.contacts : base.contacts;
+  const socialLinks = collectB2bSocialLinks(
+    [...(detail.socialLinks ?? []), ...(base.socialLinks ?? [])],
+    detail.country ?? base.country,
+  );
 
   // Prefer fuller legal name from detail when detail name is at least as long
   const name = detail.name.length >= base.name.length ? detail.name : base.name;
@@ -1710,6 +1778,7 @@ export function mergeB2bDirectoryCompany(
       : base.description,
     detailUrl: detail.detailUrl ?? base.detailUrl,
     ...(contacts && contacts.length > 0 ? { contacts } : {}),
+    ...(socialLinks.length > 0 ? { socialLinks } : {}),
   };
 }
 
@@ -1756,16 +1825,34 @@ export function b2bCompanyToDirectoryCard(
     url: pageUrl,
   });
   for (const phone of company.phones) {
-    const verdict = evaluateCompanyChannelPhone(phone, {
+    const splitExt = splitPhoneAndExtension(phone);
+    const parsedMeta = parsePhoneWithMetadata(phone, { countryHint: phoneCountryHint });
+    const verdict = evaluateCompanyChannelPhone(parsedMeta?.e164 ?? splitExt.base, {
       countryHint: phoneCountryHint,
       sourceContext: 'directory',
       sourcePath: 'b2b_directory_card',
     });
     if (verdict.allowed || verdict.reason === 'missing_country_hint') {
-      channels.push({ channel: 'phone', value: phone });
+      channels.push({
+        channel: 'phone',
+        value: parsedMeta?.e164 ?? splitExt.base,
+        ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+        ...(parsedMeta?.phoneExt ?? splitExt.phoneExt
+          ? { phoneExt: parsedMeta?.phoneExt ?? splitExt.phoneExt }
+          : {}),
+      });
     }
   }
   for (const email of company.roleEmails) channels.push({ channel: 'email', value: email });
+  for (const rawSocial of company.socialLinks ?? []) {
+    const classified = classifyCompanyChannelUrl(rawSocial, { countryHint: phoneCountryHint });
+    if (!classified) continue;
+    channels.push({
+      channel: classified.channel,
+      value: classified.value,
+      subjectVerified: !classified.ambiguousSubject,
+    });
+  }
 
   const category = mapRolesToCardCategory(company.tradeRoles);
   const businessText = buildCardBusinessText(company);
