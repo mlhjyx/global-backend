@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { contactPointHostSuppressed } from './company-contact-points';
 import { computeCompanyContactNumberBlindKeyCandidates } from './company-contact-number';
-import { isNumberChannelKind, NUMBER_CHANNEL_KINDS } from './number-attribution';
+import { equivalentE164PhoneValues, isNumberChannelKind, NUMBER_CHANNEL_KINDS } from './number-attribution';
 import { canonicalizeSuppressionValues, companyMatchesSuppression, type WorkspaceSuppressionFact } from './suppression-value';
 
 export interface PublishedNumberSummary {
@@ -67,8 +67,9 @@ export async function loadPublishedNumberSummaries(
     contactId: null,
     channel: { in: [...NUMBER_CHANNEL_KINDS] },
   } satisfies Prisma.CompanyContactNumberWhereInput;
-  const stoppedNumbers = canonicalizeSuppressionValues('phone', activeSuppressions
+  const directStops = canonicalizeSuppressionValues('phone', activeSuppressions
     .filter((row) => row.type === 'phone' || row.type === 'whatsapp').map((row) => row.value));
+  const stoppedNumbers = new Set([...directStops].flatMap((value) => [value, ...equivalentE164PhoneValues(value)]));
 
   if (stoppedNumbers.size === 0) {
     const groups = await tx.companyContactNumber.groupBy({

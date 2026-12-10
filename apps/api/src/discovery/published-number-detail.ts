@@ -22,6 +22,21 @@ import { buildChannelSuppressionLookup, NOT_SUPPRESSED_CHANNEL_STATUS } from './
 
 type UnifiedInput = Parameters<typeof buildUnifiedCompanyContactMethods>[0];
 
+function lookupPublishedNumberStop(
+  lookup: ReturnType<typeof buildChannelSuppressionLookup>,
+  channel: 'phone' | 'whatsapp',
+  number: string,
+) {
+  const exact = lookup(channel, number);
+  if (exact.suppressed) return exact;
+  for (const equivalent of equivalentE164PhoneValues(number)) {
+    if (equivalent === number) continue;
+    const match = lookup(channel, equivalent);
+    if (match.suppressed) return { ...match, revocable: false };
+  }
+  return exact;
+}
+
 interface NumberEvidence {
   labelStatus?: string | null;
   rawLabel?: string | null;
@@ -115,7 +130,7 @@ export async function readCanonicalContactMethods(
         companyBlock ??
         toUnifiedChannelSuppression(
           number
-            ? lookup(row.channel === 'whatsapp' ? 'whatsapp' : 'phone', number)
+            ? lookupPublishedNumberStop(lookup, row.channel === 'whatsapp' ? 'whatsapp' : 'phone', number)
             : NOT_SUPPRESSED_CHANNEL_STATUS,
         );
       const outreachMode = suppression.suppressed ? ('BLOCKED' as const) : ('MANUAL_DIRECT' as const);
