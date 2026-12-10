@@ -2439,6 +2439,7 @@ model CanonicalContact {
 
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_contact_workspace_id_id_key")
+  @@unique([workspaceId, companyId, id], map: "canonical_contact_workspace_company_id_key")
   @@index([workspaceId])
   @@index([companyId])
   @@index([workspaceId, personClusterKey], map: "canonical_contact_workspace_person_cluster_key_idx")
@@ -2646,7 +2647,7 @@ model CompanyContactChannel {
 
 /// N5 PR-A（建议 5 目标统一号码表，第一步承接「官网公布号码」加密栏）：
 /// 一个号码一条记录，带齐 7 项归属信息；所有手机号、个人号、未核实号及号码型 IM 强制租户 HKDF enc:v2: 加密且禁止跨空间共享；
-/// 仅 3 类强总机证据的非手机公司固话允许明文与跨空间共享；按人擦除与整空间清除均物理覆盖本表。
+/// 仅 3 类强总机证据的非手机公司固话允许明文与跨空间共享；整空间注销清理（purge_workspace_tenant_data_v1）物理覆盖本表。
 model CompanyContactNumber {
   id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId             String    @map("workspace_id") @db.Uuid
@@ -2687,7 +2688,7 @@ model CompanyContactNumber {
   updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   company CanonicalCompany  @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_number_company_fkey")
-  contact CanonicalContact? @relation(fields: [workspaceId, contactId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_number_contact_fkey")
+  contact CanonicalContact? @relation(fields: [workspaceId, companyId, contactId], references: [workspaceId, companyId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_number_contact_fkey")
 
   @@unique([workspaceId, companyId, numberBlindKey], map: "company_contact_number_identity_key")
   @@index([workspaceId, companyId, lifecycleStatus, attributionScope], map: "company_contact_number_company_scope_idx")

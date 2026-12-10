@@ -802,7 +802,7 @@ async function persistGovernedRecrawlRawRecords(
   );
 
   for (const row of rows) {
-    if (row.ingestStatus === 'REJECTED') {
+    if (row.ingestStatus !== 'ACCEPTED') {
       rawRejected += 1;
     }
     await tx.$executeRaw(Prisma.sql`SAVEPOINT recrawl_raw_write`);
@@ -822,8 +822,44 @@ async function persistGovernedRecrawlRawRecords(
       await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_raw_write`);
       await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_raw_write`);
       if (isPostgresUniqueViolation(error)) {
-        if (row.ingestStatus === 'ACCEPTED' && isPlainRecord(row.payload)) {
-          acceptedPayloads.push(row.payload);
+        // N5 B6：唯一冲突时不得盲信内存 payload，必须复核库内既有 raw_source_record 为 ACCEPTED、
+        // 未被 RESTRICT_PROCESSING 隔离、且成功绑定到当前 companyId 后才允许投影。
+        const existingRaw = await tx.rawSourceRecord.findFirst({
+          where: { workspaceId: args.workspaceId, ingestKey: row.ingestKey },
+          select: { id: true, ingestStatus: true, payload: true },
+        });
+        if (existingRaw && existingRaw.ingestStatus === 'ACCEPTED') {
+          const restricted = await tx.rawSourceGovernanceDisposition.findFirst({
+            where: { rawRecordId: existingRaw.id, effect: 'RESTRICT_PROCESSING' },
+            select: { id: true },
+          });
+          if (!restricted) {
+            let linked = false;
+            await tx.$executeRaw(Prisma.sql`SAVEPOINT recrawl_identity_link`);
+            try {
+              await tx.identityLink.createMany({
+                data: [
+                  {
+                    workspaceId: args.workspaceId,
+                    canonicalType: 'company',
+                    canonicalId: args.companyId,
+                    rawRecordId: existingRaw.id,
+                    confidence: 0.95,
+                    matchRule: 'recrawl_source_refresh',
+                  },
+                ],
+                skipDuplicates: true,
+              });
+              await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_identity_link`);
+              linked = true;
+            } catch {
+              await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_identity_link`);
+              await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_identity_link`);
+            }
+            if (linked && isPlainRecord(existingRaw.payload)) {
+              acceptedPayloads.push(existingRaw.payload);
+            }
+          }
         }
         continue;
       }
@@ -835,6 +871,15 @@ async function persistGovernedRecrawlRawRecords(
       continue;
     }
     if (receipt.ingestStatus === 'ACCEPTED') {
+      const restricted = await tx.rawSourceGovernanceDisposition.findFirst({
+        where: { rawRecordId: receipt.id, effect: 'RESTRICT_PROCESSING' },
+        select: { id: true },
+      });
+      if (restricted) {
+        rawRejected += 1;
+        continue;
+      }
+      let linked = false;
       await tx.$executeRaw(Prisma.sql`SAVEPOINT recrawl_identity_link`);
       try {
         await tx.identityLink.createMany({
@@ -851,11 +896,12 @@ async function persistGovernedRecrawlRawRecords(
           skipDuplicates: true,
         });
         await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_identity_link`);
+        linked = true;
       } catch {
         await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_identity_link`);
         await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_identity_link`);
       }
-      if (isPlainRecord(row.payload)) {
+      if (linked && isPlainRecord(row.payload)) {
         acceptedPayloads.push(row.payload);
       }
     }
@@ -1066,6 +1112,7 @@ export async function refreshLinkedDirectorySources(args: {
   readonly workspaceId: string;
   readonly companyId: string;
   readonly runId: string;
+  readonly batchId?: string;
   readonly companyName?: string | null;
   readonly companyDomain: string | null;
   readonly companyDedupeKey: string;
@@ -1221,11 +1268,27 @@ export async function refreshLinkedDirectorySources(args: {
           records: [rawRecord],
         });
 
+        // N5 B6：来源未获准（政策缺失/暂停/用途不符/SQL 校验拒绝/受限隔离）或未绑定到当前公司时，
+        // 严禁回退使用未准入的 rawRecord 或继续投影公司属性、渠道、公布号码与联系人！
+        if (rawOutcome.acceptedPayloads.length === 0) {
+          return {
+            rawRejected: Math.max(1, rawOutcome.rawRejected),
+            rawSqlValidationRejected: rawOutcome.rawSqlValidationRejected,
+            contactsCreated: 0,
+            contactsMerged: 0,
+            channelsWritten: 0,
+            updated: false,
+            skippedReason:
+              rawOutcome.rawSqlValidationRejected > 0
+                ? 'raw_sql_validation_rejected'
+                : 'raw_source_not_admitted',
+            errorCode: undefined as string | undefined,
+          };
+        }
+
         const baseIncoming = isPlainRecord(rawOutcome.acceptedPayloads[0]?.attributes)
           ? { ...rawOutcome.acceptedPayloads[0]!.attributes }
-          : isPlainRecord(rawRecord.attributes)
-            ? { ...rawRecord.attributes }
-            : {};
+          : {};
 
         const priorAttrs = sanitizeCanonicalCompanyAttributes(current.attributes);
         // S8: Preserve pre-existing non-directory origin markers (e.g. trade_fair / tender).
@@ -1455,6 +1518,7 @@ export async function refreshLinkedDirectorySources(args: {
             await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_channels`);
           }
         }
+        let publishedNumbersFailed = false;
         if (publishedNumbers.length > 0) {
           await tx.$executeRaw(Prisma.sql`SAVEPOINT recrawl_dir_published_numbers`);
           try {
@@ -1463,6 +1527,7 @@ export async function refreshLinkedDirectorySources(args: {
               companyId: current.id,
               numbers: publishedNumbers.slice(0, 64),
               seenAt: now,
+              ingestionBatchId: args.batchId ?? args.runId,
               locksAlreadyHeld: true,
               audit: {
                 actorId: 'system:recrawl_directory_refresh',
@@ -1474,6 +1539,7 @@ export async function refreshLinkedDirectorySources(args: {
           } catch {
             await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_dir_published_numbers`);
             await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_published_numbers`);
+            publishedNumbersFailed = true;
           }
         }
 
@@ -1545,7 +1611,9 @@ export async function refreshLinkedDirectorySources(args: {
           contactsCreated: cCreated,
           contactsMerged: cMerged,
           channelsWritten: chWritten,
-          updated: true,
+          updated: !publishedNumbersFailed,
+          skippedReason: undefined as string | undefined,
+          errorCode: publishedNumbersFailed ? 'published_numbers_persist_failed' : undefined,
         };
       });
 
@@ -1554,7 +1622,15 @@ export async function refreshLinkedDirectorySources(args: {
       contactsCreated += persistRes.contactsCreated;
       contactsMerged += persistRes.contactsMerged;
       channelsWritten += persistRes.channelsWritten;
-      if (persistRes.updated) anySucceeded = true;
+      if (persistRes.updated) {
+        anySucceeded = true;
+      } else {
+        if ('errorCode' in persistRes && persistRes.errorCode) {
+          lastErrorCode = persistRes.errorCode;
+        } else if ('skippedReason' in persistRes && persistRes.skippedReason) {
+          lastSkippedReason = persistRes.skippedReason;
+        }
+      }
     } catch (error) {
       if (isExecutionControlError(error) || isInfraUnavailableError(error)) throw error;
       lastErrorCode = error instanceof Error ? error.name : 'directory_revisit_failed';
@@ -1690,11 +1766,20 @@ export async function refreshLinkedTedSource(args: {
           sourceClass: 'public_intelligence',
           records: [match.matched],
         });
+        if (rawOutcome.acceptedPayloads.length === 0) {
+          return {
+            rawRejected: Math.max(1, rawOutcome.rawRejected),
+            rawSqlValidationRejected: rawOutcome.rawSqlValidationRejected,
+            updated: false,
+            skippedReason:
+              rawOutcome.rawSqlValidationRejected > 0
+                ? 'raw_sql_validation_rejected'
+                : 'raw_source_not_admitted',
+          };
+        }
         const acceptedAttrs = isPlainRecord(rawOutcome.acceptedPayloads[0]?.attributes)
           ? rawOutcome.acceptedPayloads[0]!.attributes
-          : isPlainRecord(match.matched.attributes)
-            ? match.matched.attributes
-            : {};
+          : {};
 
         const mergedAttrs = mergeCanonicalCompanyAttributes(priorAttrs, acceptedAttrs, {
           sourceKey: 'ted',
@@ -1833,11 +1918,16 @@ export async function refreshLinkedOpenFdaSource(args: {
           sourceClass: 'public_intelligence',
           records: [record],
         });
+        if (rawOutcome.acceptedPayloads.length === 0) {
+          return {
+            rawRejected: Math.max(1, rawOutcome.rawRejected),
+            rawSqlValidationRejected: rawOutcome.rawSqlValidationRejected,
+            updated: false,
+          };
+        }
         const acceptedAttrs = isPlainRecord(rawOutcome.acceptedPayloads[0]?.attributes)
           ? rawOutcome.acceptedPayloads[0]!.attributes
-          : isPlainRecord(record.attributes)
-            ? record.attributes
-            : {};
+          : {};
 
         const priorAttrs = sanitizeCanonicalCompanyAttributes(current.attributes);
         const mergedAttrs = mergeCanonicalCompanyAttributes(priorAttrs, acceptedAttrs, {

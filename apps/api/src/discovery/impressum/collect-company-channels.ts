@@ -13,6 +13,8 @@ import type { PublishedNumberWriteInput } from '../company-contact-number';
 import {
   canonicalizeNumberValueForKey,
   computeCredibilityForScope,
+  equivalentE164PhoneValues,
+  extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
   isPhoneNumberBearingChannelValue,
   mapMessagingSourceContextToPageLocation,
@@ -269,26 +271,36 @@ function collectHtmlPageChannels(
   const footer = extractFooterContactsFromHtml(html, `https://${domain}/`, page.url);
   for (const email of footer.roleEmails) pushEmail(page, email);
 
-  const pageExcludedDigits = new Set<string>(excludedPhoneDigits);
+  const pageExcludedE164s = new Set<string>();
+  const addE164Aliases = (target: Set<string>, channel: string, rawVal: string): void => {
+    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, countryHint);
+    if (e164) {
+      for (const eq of equivalentE164PhoneValues(e164)) target.add(eq);
+    } else {
+      const d = normDigits(rawVal);
+      if (d.length >= 8) target.add(`+${d}`);
+    }
+  };
+  for (const d of excludedPhoneDigits) {
+    if (d.length >= 8) pageExcludedE164s.add(d.startsWith('+') ? d : `+${d}`);
+  }
   const pageExcludedKeys = new Set<string>(excludedChannelKeys);
   if (precomputed) {
     for (const ph of precomputed.claimedPersonalPhoneE164s) {
-      const d = normDigits(ph);
-      if (d.length >= 8) pageExcludedDigits.add(d);
+      addE164Aliases(pageExcludedE164s, 'phone', ph);
     }
     for (const k of precomputed.claimedPersonalChannelKeys) {
       pageExcludedKeys.add(k.toLowerCase());
     }
   }
-  const isExcludedDigits = (rawVal: string): boolean => {
-    const d = normDigits(rawVal);
-    if (d.length < 8) return false;
-    for (const pd of pageExcludedDigits) {
-      if (pd === d || (d.length >= 9 && pd.length >= 9 && pd.endsWith(d.slice(-9)))) {
-        return true;
-      }
+  const isExcludedDigits = (rawVal: string, channel = 'phone'): boolean => {
+    if (pageExcludedE164s.size === 0) return false;
+    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, countryHint);
+    if (e164 && equivalentE164PhoneValues(e164).some((eq) => pageExcludedE164s.has(eq))) {
+      return true;
     }
-    return false;
+    const d = normDigits(rawVal);
+    return d.length >= 8 && pageExcludedE164s.has(`+${d}`);
   };
 
   for (const waUrl of footer.whatsappUrls) {
@@ -413,29 +425,32 @@ function collectHtmlPageChannels(
     }
   }
 
-  const isPersonOwnedDigits = (rawVal: string): boolean => {
-    const d = normDigits(rawVal);
-    if (d.length < 8) return false;
-    for (const pd of personOwnedPhoneDigits) {
-      if (pd === d || (d.length >= 9 && pd.length >= 9 && pd.endsWith(d.slice(-9)))) {
-        return true;
+  const isPersonOwnedDigits = (rawVal: string, channel = 'phone'): boolean => {
+    if (personOwnedPhoneDigits.size === 0) return false;
+    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, countryHint);
+    if (e164) {
+      for (const eq of equivalentE164PhoneValues(e164)) {
+        if (personOwnedPhoneDigits.has(eq.replace(/\D/gu, ''))) return true;
       }
     }
-    return false;
+    const d = normDigits(rawVal);
+    return d.length >= 8 && personOwnedPhoneDigits.has(d);
   };
   const pageSourceType = normalizeNumberSourceType(SOURCE_OF_KIND[page.kind]);
   const safeUrl = safePageUrl(page.url);
   for (const pn of structuredPublishedNumbers) {
     const low = pn.value.toLowerCase();
     const canon = canonicalChannelDeductionKey(pn.channel, pn.value);
+    const extKey = pn.phoneExt ?? '';
     if (pn.unassignedReason !== 'shared_mobile_across_staff') {
       if (
         personOwnedChannelKeys.has(`${pn.channel}:${low}`) ||
+        personOwnedChannelKeys.has(`phone:${pn.value}|${extKey}`) ||
         personOwnedChannelKeys.has(canon) ||
-        (pn.channel === 'phone' && !pn.phoneExt && isPersonOwnedDigits(pn.value)) ||
+        (pn.channel === 'phone' && !extKey && isPersonOwnedDigits(pn.value, 'phone')) ||
         (pn.channel !== 'phone' &&
           isPhoneNumberBearingChannelValue(pn.channel, pn.value) &&
-          isPersonOwnedDigits(pn.value))
+          isPersonOwnedDigits(pn.value, pn.channel))
       ) {
         continue;
       }

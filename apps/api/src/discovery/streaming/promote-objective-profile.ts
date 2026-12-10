@@ -49,6 +49,8 @@ import {
   mapMessagingSourceContextToPageLocation,
   mapPhoneSourceContextToPageLocation,
   normalizeNumberSourceType,
+  sanitizePlaintextCompanyLabel,
+  sanitizeRawLabel,
   type NumberAttributionMethod,
 } from '../number-attribution';
 import { normalizeSwitchboardPhoneValue } from './raw-html-parser';
@@ -380,6 +382,12 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
     const pageLocation = mapPhoneSourceContextToPageLocation(sourceContext, baseSourceType);
     const method: NumberAttributionMethod =
       sourceContext === 'json_ld_org' ? 'json_ld_structured' : 'dom_explicit_label';
+    const rawCapturedLabel = sanitizeRawLabel(
+      extraction.channels.phoneLabels?.[rawPhone] ?? extraction.channels.phoneLabels?.[storedPhone],
+    );
+    const phoneLabelStatus = rawCapturedLabel
+      ? ('explicit_label' as const)
+      : ('no_label_on_page' as const);
 
     // 全号码加密档：手机或混编未知号段严禁进明文公司渠道，分流进加密表 company_contact_number
     if (effectivePhoneType === 'mobile' || effectivePhoneType === 'unknown') {
@@ -388,7 +396,12 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
       const pubMethod: NumberAttributionMethod = isCorpCtx
         ? method
         : 'whitelist_fallback_quarantine';
-      const cred = computeCredibilityForScope({ scope, attributionMethod: pubMethod });
+      const cred = computeCredibilityForScope({
+        scope,
+        attributionMethod: pubMethod,
+        pageLocation,
+        labelStatus: phoneLabelStatus,
+      });
       pushPublishedNumber({
         channel: 'phone',
         value: storedPhone,
@@ -396,7 +409,8 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
         ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
         attributionScope: scope,
         unassignedReason: isCorpCtx ? 'corporate_mobile' : 'unlabelled_body_channel',
-        labelStatus: 'no_label_on_page',
+        labelStatus: phoneLabelStatus,
+        ...(rawCapturedLabel ? { rawLabel: rawCapturedLabel } : {}),
         pageLocation,
         sourceType: baseSourceType,
         sourceUrl: contactSourceUrl ?? sourceUrl,
@@ -419,7 +433,12 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
       const pubMethod: NumberAttributionMethod = isCorpCtx
         ? method
         : 'whitelist_fallback_quarantine';
-      const cred = computeCredibilityForScope({ scope, attributionMethod: pubMethod });
+      const cred = computeCredibilityForScope({
+        scope,
+        attributionMethod: pubMethod,
+        pageLocation,
+        labelStatus: phoneLabelStatus,
+      });
       pushPublishedNumber({
         channel: 'phone',
         value: storedPhone,
@@ -427,7 +446,8 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
         ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
         attributionScope: scope,
         unassignedReason: isCorpCtx ? 'corporate_mobile' : 'unverified_landline',
-        labelStatus: 'no_label_on_page',
+        labelStatus: phoneLabelStatus,
+        ...(rawCapturedLabel ? { rawLabel: rawCapturedLabel } : {}),
         pageLocation,
         sourceType: baseSourceType,
         sourceUrl: contactSourceUrl ?? sourceUrl,
@@ -445,9 +465,15 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
     if (seen.has(key) || !contactSourceUrl) continue;
     seen.add(key);
     plaintextPhoneDigits.add(finalDigits);
+    const safePlainPhoneLabel = sanitizePlaintextCompanyLabel(rawCapturedLabel);
+    const swLabelStatus = safePlainPhoneLabel
+      ? ('explicit_label' as const)
+      : ('no_label_on_page' as const);
     const swCred = computeCredibilityForScope({
       scope: 'COMPANY_SWITCHBOARD',
       attributionMethod: method,
+      pageLocation,
+      labelStatus: swLabelStatus,
     });
     channels.push({
       channel: 'phone',
@@ -459,7 +485,8 @@ function buildWebsiteCompanyChannelsAndPublishedNumbers(
       sourceType: baseSourceType,
       phoneSourceContext: sourceContext,
       sourceUrl: contactSourceUrl,
-      labelStatus: 'no_label_on_page',
+      labelStatus: swLabelStatus,
+      ...(safePlainPhoneLabel ? { rawLabel: safePlainPhoneLabel } : {}),
       pageLocation,
       attributionMethod: method,
       credibilityTier: swCred.credibilityTier,

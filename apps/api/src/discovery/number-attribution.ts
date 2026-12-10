@@ -8,6 +8,11 @@ import {
   safeNonSocialSourceUrl,
   type ContactRoleStatus,
 } from './contact-provenance';
+import {
+  canonicalizeCompanyChannelPhoneE164,
+  STRONG_CORPORATE_SWITCHBOARD_LABEL_RE,
+} from './company-channel-phone-guard';
+import { canonicalizeSuppressionValue } from './suppression-value';
 
 /**
  * N5 PR-A：全量号码 7 项归属信息统一契约与硬门禁（与迁移 `20261210170000` 逐字对齐）。
@@ -179,11 +184,13 @@ export function isNumberCredibilityTier(value: unknown): value is NumberCredibil
 }
 
 const E164_NUMBER_RE = /^\+[1-9][0-9]{6,14}$/u;
-const ZALO_PHONE_URL_RE = /^https:\/\/zalo\.me\/\+?0?[0-9]{7,15}\/?$/iu;
+const WHATSAPP_PHONE_URL_OR_HANDLE_RE =
+  /^(?:\+[1-9][0-9]{6,14}|whatsapp:\+?[0-9]{7,15}|https?:\/\/(?:www\.)?wa\.me\/\+?[1-9][0-9]{6,14}(?:[/?#]|$)|https?:\/\/(?:api\.|www\.)?whatsapp\.com\/send\/?\?(?:[^#\s]*&)?phone=\+?[1-9][0-9]{6,14}(?:&|$))/iu;
+const ZALO_PHONE_URL_RE = /^https?:\/\/(?:www\.)?zalo\.me\/\+?0?[0-9]{7,15}(?:[/?#]|$)/iu;
 const VIBER_PHONE_VALUE_RE =
-  /^(?:\+[1-9][0-9]{6,14}|viber:\+?[0-9]{7,15}|https:\/\/(?:viber\.click|chats\.viber\.com)\/\+?[0-9]{7,15}(?:[/?#]|$)|https:\/\/[^?\s#]+\?(?:[^#\s]*&)?(?:number|phone)=\+?[0-9]{7,15}(?:&|$))/iu;
+  /^(?:\+[1-9][0-9]{6,14}|viber:(?:\/\/chat\?number=)?(?:\+|%2B)?[0-9]{7,15}(?:[&#]|$)|https?:\/\/(?:viber\.click|chats\.viber\.com)\/\+?[0-9]{7,15}(?:[/?#]|$)|https?:\/\/[^?\s#]+\?(?:[^#\s]*&)?(?:number|phone)=(?:\+|%2B)?[0-9]{7,15}(?:&|$))/iu;
 const WECHAT_PHONE_VALUE_RE = /^wechat:\+?[0-9]{7,15}$/iu;
-const TELEGRAM_PHONE_URL_RE = /^https:\/\/t\.me\/\+[0-9]{7,15}\/?$/iu;
+const TELEGRAM_PHONE_URL_RE = /^https?:\/\/(?:www\.)?t\.me\/\+[0-9]{7,15}(?:[/?#]|$)/iu;
 const LINE_PHONE_VALUE_RE = /^line:\+?[0-9]{7,15}$/iu;
 const KAKAO_PHONE_VALUE_RE = /^kakao:\+?[0-9]{7,15}$/iu;
 
@@ -202,7 +209,8 @@ export function isPhoneNumberBearingChannelValue(channel: string, rawValue: stri
     case 'phone':
       return true;
     case 'whatsapp':
-      return E164_NUMBER_RE.test(value);
+      if (/^https:\/\/wa\.me\/message\/[A-Za-z0-9_-]{4,128}$/iu.test(value)) return false;
+      return E164_NUMBER_RE.test(value) || WHATSAPP_PHONE_URL_OR_HANDLE_RE.test(value);
     case 'zalo':
       return ZALO_PHONE_URL_RE.test(value);
     case 'viber':
@@ -218,6 +226,105 @@ export function isPhoneNumberBearingChannelValue(channel: string, rawValue: stri
     default:
       return false;
   }
+}
+
+/**
+ * 跨渠道号码等价展开（用于同号归属收敛、多人共用识别与跨通道去重）：
+ *  - 包含墨西哥 `+52` ↔ `+521` 历史移动码别名；
+ *  - 返回所有等价 E.164 字符串。
+ */
+export function equivalentE164PhoneValues(e164: string): string[] {
+  const norm = canonicalizeSuppressionValue('phone', e164);
+  if (!norm) return [];
+  const out = new Set<string>([norm]);
+  const mxStd = /^\+52([1-9][0-9]{9})$/u.exec(norm);
+  if (mxStd) {
+    out.add(`+521${mxStd[1]}`);
+  } else {
+    const mxLegacy = /^\+521([1-9][0-9]{9})$/u.exec(norm);
+    if (mxLegacy) out.add(`+52${mxLegacy[1]}`);
+  }
+  return [...out];
+}
+
+/**
+ * 从任意电话或号码型 IM 包装格式（E.164、`wa.me/...`、`zalo.me/0...`、`viber:+...`、`wechat:+...`、`t.me/+...` 等）
+ * 结合公司/页面国家提示提取规范 E.164 号码，用于跨渠道归属收敛、多人共用识别与去重关联。
+ */
+export function extractCanonicalE164FromNumberChannel(
+  channel: string,
+  rawValue: string,
+  countryHint?: string | null,
+): string | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return null;
+  if (channel === 'phone') {
+    return (
+      canonicalizeSuppressionValue('phone', trimmed) ??
+      canonicalizeCompanyChannelPhoneE164(trimmed, countryHint)
+    );
+  }
+  if (channel === 'whatsapp') {
+    const sup = canonicalizeSuppressionValue('whatsapp', trimmed);
+    if (sup) return sup;
+    const waMatch =
+      /(?:wa\.me\/|phone=)(\+?[1-9][0-9]{6,14})/iu.exec(trimmed) ??
+      /^whatsapp:(\+?[1-9][0-9]{6,14})$/iu.exec(trimmed);
+    if (waMatch?.[1]) {
+      return canonicalizeSuppressionValue('phone', waMatch[1].startsWith('+') ? waMatch[1] : `+${waMatch[1]}`);
+    }
+    return null;
+  }
+  if (channel === 'zalo') {
+    const m = /^https?:\/\/(?:www\.)?zalo\.me\/(\+?0?[0-9]{7,15})(?:[/?#]|$)/iu.exec(trimmed);
+    if (!m?.[1]) return null;
+    const raw = m[1];
+    if (raw.startsWith('+')) {
+      return canonicalizeSuppressionValue('phone', raw);
+    }
+    // Zalo 主要为越南本地 0 开头号段；优先按调用方 countryHint 解析，缺省兜底 VN
+    return (
+      canonicalizeCompanyChannelPhoneE164(raw, countryHint ?? 'VN') ??
+      canonicalizeCompanyChannelPhoneE164(raw, 'VN') ??
+      (raw.startsWith('0') ? null : canonicalizeSuppressionValue('phone', `+${raw}`))
+    );
+  }
+  if (channel === 'viber') {
+    if (E164_NUMBER_RE.test(trimmed)) return trimmed;
+    const decoded = trimmed.replace(/%2b/giu, '+');
+    const m =
+      /(?:viber:(?:\/\/chat\?number=)?|(?:viber\.click|chats\.viber\.com)\/|(?:number|phone)=)(\+?[0-9]{7,15})/iu.exec(
+        decoded,
+      );
+    if (!m?.[1]) return null;
+    const raw = m[1];
+    return (
+      canonicalizeSuppressionValue('phone', raw.startsWith('+') ? raw : `+${raw}`) ??
+      canonicalizeCompanyChannelPhoneE164(raw, countryHint)
+    );
+  }
+  if (channel === 'telegram') {
+    const m = /^https?:\/\/(?:www\.)?t\.me\/(\+[0-9]{7,15})(?:[/?#]|$)/iu.exec(trimmed);
+    return m?.[1] ? canonicalizeSuppressionValue('phone', m[1]) : null;
+  }
+  if (channel === 'wechat' || channel === 'line' || channel === 'kakao') {
+    const m = /^(?:wechat|line|kakao):(\+?[0-9]{7,15})$/iu.exec(trimmed);
+    if (!m?.[1]) return null;
+    const raw = m[1];
+    return (
+      canonicalizeSuppressionValue('phone', raw.startsWith('+') ? raw : `+${raw}`) ??
+      canonicalizeCompanyChannelPhoneE164(raw, countryHint)
+    );
+  }
+  return null;
+}
+
+/** 明确强总机标签判定（与 `STRONG_CORPORATE_SWITCHBOARD_LABEL_RE` 及 DB CHECK 同源，严禁泛化 `Tel:`/`Phone:` 冒充强总机）。 */
+export const EXTRA_CJK_SWITCHBOARD_LABEL_RE = /(?:总机|前台|总部电话|代表番号|대표번호|대표전화)/u;
+export function isExplicitCorporateSwitchboardLabel(rawLabel: string | null | undefined): boolean {
+  const cleaned = sanitizeRawLabel(rawLabel);
+  if (!cleaned) return false;
+  return STRONG_CORPORATE_SWITCHBOARD_LABEL_RE.test(cleaned) || EXTRA_CJK_SWITCHBOARD_LABEL_RE.test(cleaned);
 }
 
 /**
@@ -245,7 +352,8 @@ const STRONG_SHAREABLE_PAGE_LOCATIONS: ReadonlySet<NumberPageLocation> = new Set
 ]);
 
 /**
- * 建议 6 跨空间共享独立判定：仅 3 类强总机证据（JSON-LD / Impressum / 明确总机标签）的非加密公司固话为 `true`。
+ * 建议 6 跨空间共享独立判定：仅 3 类强总机证据（JSON-LD / Impressum / 明确强总机标签）的非加密公司固话为 `true`。
+ * 严禁「特定页面位置 + 泛化标签（如 Tel/Phone/Sales）」冒充强总机。
  */
 export function isCrossWorkspaceShareableNumber(args: {
   readonly isEncrypted: boolean;
@@ -255,6 +363,7 @@ export function isCrossWorkspaceShareableNumber(args: {
   readonly pageLocation: NumberPageLocation;
   readonly attributionMethod: NumberAttributionMethod;
   readonly labelStatus: NumberLabelStatus;
+  readonly rawLabel?: string | null;
 }): boolean {
   if (args.isEncrypted) return false;
   if (args.attributionScope !== 'COMPANY_SWITCHBOARD') return false;
@@ -265,7 +374,11 @@ export function isCrossWorkspaceShareableNumber(args: {
   if (args.pageLocation === 'json_ld' || args.pageLocation === 'impressum_body') {
     return true;
   }
-  return args.attributionMethod === 'dom_explicit_label' && args.labelStatus === 'explicit_label';
+  return (
+    args.attributionMethod === 'dom_explicit_label' &&
+    args.labelStatus === 'explicit_label' &&
+    isExplicitCorporateSwitchboardLabel(args.rawLabel)
+  );
 }
 
 /** 清洗页面原始标签原文：剥离控制字符、压成单行、截断至 160 字符；空串返回 undefined。 */

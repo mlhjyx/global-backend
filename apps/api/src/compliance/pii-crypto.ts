@@ -65,6 +65,8 @@ export const PII_PURPOSE = Object.freeze({
   COMPANY_CONTACT_NUMBER_LABEL: 'CompanyContactNumber.rawLabel',
   /** N5 PR-A：contact_point.raw_label 随机 IV 密文。 */
   CONTACT_POINT_RAW_LABEL: 'ContactPoint.rawLabel',
+  /** N5 PR-A：L1 单飞租户级 Redis 临时缓存整包随机 IV 密文（防号码与标签明文进 Redis）。 */
+  CRAWL_SINGLEFLIGHT_TENANT_PAYLOAD: 'CrawlSingleflight.tenantPayload',
 } as const);
 
 export type PlatformPiiScope =

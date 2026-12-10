@@ -14,9 +14,11 @@ import {
   normalizeContactPhoneExt,
   type ContactPhoneType,
 } from './contact-channel-types';
+import {
+  deleteCompanyContactPointsMatchingNumbers,
+} from './contact-point-writer';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
-import { canonicalizeSuppressionValue } from './suppression-value';
 import {
   assertCompleteNumberAttribution,
   canonicalizeNumberValueForKey,
@@ -37,16 +39,17 @@ import {
 } from './number-attribution';
 
 /**
- * N5 PR-A：`company_contact_number` 统一号码表写入器、自动晋升挂人、防复活与按人/按号擦除模块。
+ * N5 PR-A：`company_contact_number` 统一号码表写入器、自动晋升挂人、重复观察去重与批次安全回退模块。
  *
  * 核心不变量：
  *  1. 一个号码（同公司 + 渠道 + 规范值 + 分机）由租户 HKDF 盲索引 `number_blind_key` 锁定唯一行；
  *  2. 每条写入均须通过 7 项归属信息硬门禁 `assertCompleteNumberAttribution`，缺一项即拒收；
  *  3. 手机号、个人号、未核实号、号码型 WhatsApp/IM 强制密文列且 `cross_workspace_shareable = false`；
- *  4. 防复活：已晋升挂人（`PROMOTED_TO_CONTACT`）或已失效（`INVALID`）的行，后续重抓只推进 `last_seen_at`，
- *     绝不回退为 `ACTIVE`；同公司 `contact_point` 已挂给某自然人的个人号码也不重复新建 `ACTIVE` 公布行；
- *  5. 多人共用热线（`shared_mobile_across_staff`）锁定禁止被单人自动晋升吞并；
- *  6. 按人擦除与按号擦除均覆盖本表，且支持同事务写入 `LEGAL` 禁联阻断后续重抓复活。
+ *  4. 号码去重语义：已晋升挂人（`PROMOTED_TO_CONTACT`）或已失效（`INVALID`）的行，后续重抓只推进 `last_seen_at`，
+ *     不重复新建未核实 `ACTIVE` 公布行；同公司 `contact_point` 已挂给某自然人的个人号码也不重复新建 `ACTIVE` 公布行；
+ *  5. 多人共用热线（`shared_mobile_across_staff`）锁定禁止被单人自动晋升吞并，并可将先挂单人的错挂收敛回公司；
+ *  6. 渠道级退订/停止联系由既有 `outreach-dnc` 与读视图执行，不阻断已采集号码的收录、更新与授权读回；整空间注销由
+ *     `purge_workspace_tenant_data_v1` 统一物理清理本表。
  */
 
 export interface PublishedNumberWriteInput {
@@ -96,7 +99,6 @@ export interface UpsertCompanyPublishedNumbersResult {
   readonly updated: number;
   readonly touchedPromotedOrInvalid: number;
   readonly skippedOwnedByContact: number;
-  readonly skippedSuppressed: number;
   readonly skippedInvalid: number;
   readonly suppressed?: true;
 }
@@ -113,6 +115,17 @@ const TIER_PRIORITY: Readonly<Record<NumberCredibilityTier, number>> = Object.fr
   MEDIUM: 2,
   HIGH: 3,
   VERIFIED: 4,
+});
+
+const UNASSIGNED_REASON_PRIORITY: Readonly<Record<NumberUnassignedReason, number>> = Object.freeze({
+  whitelist_fallback: 10,
+  model_unclear: 15,
+  unlabelled_body_channel: 20,
+  unverified_landline: 30,
+  corporate_messaging_number: 50,
+  corporate_mobile: 50,
+  department_or_branch_mobile: 60,
+  shared_mobile_across_staff: 100,
 });
 
 function blindKeySeed(args: {
@@ -195,7 +208,7 @@ interface ExistingNumberRow {
 }
 
 /**
- * 写入/幂等收敛「官网公布号码」栏记录（加密存储、单空间隔离、7 项归属硬门禁、防复活）。
+ * 写入/幂等收敛「官网公布号码」栏记录（加密存储、单空间隔离、7 项归属硬门禁、晋升去重）。
  */
 export async function upsertCompanyPublishedNumbers(
   tx: Prisma.TransactionClient,
@@ -207,7 +220,6 @@ export async function upsertCompanyPublishedNumbers(
       updated: 0,
       touchedPromotedOrInvalid: 0,
       skippedOwnedByContact: 0,
-      skippedSuppressed: 0,
       skippedInvalid: 0,
     };
   }
@@ -222,11 +234,11 @@ export async function upsertCompanyPublishedNumbers(
       updated: 0,
       touchedPromotedOrInvalid: 0,
       skippedOwnedByContact: 0,
-      skippedSuppressed: 0,
       skippedInvalid: 0,
     };
   }
 
+  let companyCountry: string | null = null;
   if (!args.locksAlreadyHeld) {
     await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
     if (typeof tx.$queryRaw === 'function') {
@@ -243,11 +255,18 @@ export async function upsertCompanyPublishedNumbers(
         updated: 0,
         touchedPromotedOrInvalid: 0,
         skippedOwnedByContact: 0,
-        skippedSuppressed: 0,
         skippedInvalid: 0,
         suppressed: true,
       };
     }
+    companyCountry = (company as { country?: string | null }).country ?? null;
+  }
+  if (!companyCountry && typeof tx.canonicalCompany?.findUnique === 'function') {
+    const cRow = await tx.canonicalCompany.findUnique({
+      where: { id: args.companyId },
+      select: { country: true },
+    });
+    companyCountry = cRow?.country ?? null;
   }
 
   const now = args.seenAt ?? new Date();
@@ -276,36 +295,10 @@ export async function upsertCompanyPublishedNumbers(
     }
   }
 
-  // 加载同工作空间未撤回的 phone / whatsapp 禁联集合，阻断擦除+禁联后的号码在后续重抓复活。
-  const suppressedPhones = new Set<string>();
-  const suppressedPhoneDigits = new Set<string>();
-  const srDelegate = (
-    tx as unknown as { suppressionRecord?: Prisma.TransactionClient['suppressionRecord'] }
-  ).suppressionRecord;
-  if (srDelegate && typeof srDelegate.findMany === 'function') {
-    const suppressionRows = await srDelegate.findMany({
-      where: {
-        workspaceId: args.workspaceId,
-        type: { in: ['phone', 'whatsapp'] },
-        revokedAt: null,
-      },
-      select: { type: true, value: true },
-    });
-    for (const row of suppressionRows) {
-      const canonicalSup = canonicalizeSuppressionValue(row.type, row.value);
-      if (canonicalSup) {
-        suppressedPhones.add(canonicalSup);
-        const digits = canonicalSup.replace(/\D/gu, '');
-        if (digits.length >= 7) suppressedPhoneDigits.add(digits);
-      }
-    }
-  }
-
   let written = 0;
   let updated = 0;
   let touchedPromotedOrInvalid = 0;
   let skippedOwnedByContact = 0;
-  let skippedSuppressed = 0;
   const skippedInvalid = 0;
   const seenBatchSeeds = new Set<string>();
 
@@ -346,20 +339,6 @@ export async function upsertCompanyPublishedNumbers(
     if (seenBatchSeeds.has(seed)) continue;
     seenBatchSeeds.add(seed);
 
-    if (suppressedPhones.size > 0) {
-      const canonicalPhoneForSup =
-        canonicalizeSuppressionValue('phone', canonicalValue) ??
-        canonicalizeSuppressionValue('phone', input.value);
-      const valDigits = canonicalValue.replace(/\D/gu, '');
-      if (
-        (canonicalPhoneForSup && suppressedPhones.has(canonicalPhoneForSup)) ||
-        (valDigits.length >= 7 && suppressedPhoneDigits.has(valDigits))
-      ) {
-        skippedSuppressed += 1;
-        continue;
-      }
-    }
-
     const isEncrypted = shouldEncryptCompanyNumber({
       attributionScope: input.attributionScope,
       channel: input.channel,
@@ -373,6 +352,7 @@ export async function upsertCompanyPublishedNumbers(
       pageLocation: validated.pageLocation,
       attributionMethod: validated.attributionMethod,
       labelStatus: validated.labelStatus,
+      rawLabel: validated.rawLabel,
     });
     const safePlainLabel = !isEncrypted
       ? sanitizePlaintextCompanyLabel(validated.rawLabel)
@@ -419,8 +399,59 @@ export async function upsertCompanyPublishedNumbers(
       },
     })) as ExistingNumberRow | null;
 
+    const isExplicitSharedStaffHotline =
+      input.attributionScope === 'COMPANY_HOTLINE' &&
+      input.unassignedReason === 'shared_mobile_across_staff';
+
     if (existing) {
-      // 防复活不变量（设计 §3.3 #3）：已晋升挂人或已标记失效的行，重抓绝不改回 ACTIVE，仅单调推进 last_seen_at！
+      // N5 B3 Order 3：若旧记录曾先挂到单人（PROMOTED_TO_CONTACT），但后续拿到明确多人共用证据
+      // （shared_mobile_across_staff），必须收敛回公司级 ACTIVE 热线并清除该员工的 stale contact_point！
+      // 注意：INVALID 行严格保持失效状态，不改回 ACTIVE。
+      if (existing.lifecycleStatus === 'PROMOTED_TO_CONTACT' && isExplicitSharedStaffHotline) {
+        const nextFirstSeen =
+          validated.firstSeenAt.getTime() < existing.firstSeenAt.getTime()
+            ? validated.firstSeenAt
+            : existing.firstSeenAt;
+        const nextLastSeen =
+          validated.lastSeenAt.getTime() > existing.lastSeenAt.getTime()
+            ? validated.lastSeenAt
+            : existing.lastSeenAt;
+        const convergedTier: NumberCredibilityTier =
+          validated.credibilityTier === 'LOW' ? 'MEDIUM' : validated.credibilityTier;
+        const convergedConfidence =
+          convergedTier === 'VERIFIED'
+            ? Math.max(90, Math.min(100, validated.confidence))
+            : convergedTier === 'HIGH'
+              ? Math.max(75, Math.min(89, validated.confidence))
+              : Math.max(55, Math.min(74, validated.confidence));
+        await numberDelegate.update({
+          where: { id: existing.id },
+          data: {
+            attributionScope: 'COMPANY_HOTLINE',
+            contactId: null,
+            alsoCompanyHotline: false,
+            unassignedReason: 'shared_mobile_across_staff',
+            lifecycleStatus: 'ACTIVE',
+            promotedAt: null,
+            promotionMethod: null,
+            attributionMethod: validated.attributionMethod,
+            credibilityTier: convergedTier,
+            confidence: convergedConfidence,
+            firstSeenAt: nextFirstSeen,
+            lastSeenAt: nextLastSeen,
+          },
+        });
+        await deleteCompanyContactPointsMatchingNumbers(tx, {
+          workspaceId: args.workspaceId,
+          companyId: args.companyId,
+          targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
+          countryHint: companyCountry,
+        });
+        updated += 1;
+        continue;
+      }
+
+      // 号码去重语义（设计 §3.3 #3）：已晋升挂人或已标记失效的行，重抓不改回 ACTIVE、不重复建未核实条目，仅单调推进 last_seen_at！
       if (existing.lifecycleStatus !== 'ACTIVE') {
         if (validated.lastSeenAt.getTime() > existing.lastSeenAt.getTime()) {
           await numberDelegate.update({
@@ -463,10 +494,31 @@ export async function upsertCompanyPublishedNumbers(
       if (validated.firstSeenAt.getTime() < existing.firstSeenAt.getTime()) {
         patch.firstSeenAt = validated.firstSeenAt;
       }
+      const incomingReasonPriority =
+        input.unassignedReason && isNumberUnassignedReason(input.unassignedReason)
+          ? UNASSIGNED_REASON_PRIORITY[input.unassignedReason]
+          : 0;
+      const existingReasonPriority =
+        existing.unassignedReason && isNumberUnassignedReason(existing.unassignedReason)
+          ? UNASSIGNED_REASON_PRIORITY[existing.unassignedReason]
+          : 0;
       if (nextScope !== existing.attributionScope && existing.isEncrypted) {
         patch.attributionScope = nextScope;
         if (input.unassignedReason && isNumberUnassignedReason(input.unassignedReason)) {
           patch.unassignedReason = input.unassignedReason;
+        }
+      } else if (
+        nextScope === existing.attributionScope &&
+        existing.isEncrypted &&
+        input.unassignedReason &&
+        isNumberUnassignedReason(input.unassignedReason) &&
+        incomingReasonPriority > existingReasonPriority
+      ) {
+        // N5 B3 Order 2：同作用域下（如 COMPANY_HOTLINE 的 corporate_mobile -> shared_mobile_across_staff）
+        // 允许更高优先级的原因单向升级，并同步归属判断方式。
+        patch.unassignedReason = input.unassignedReason;
+        if (input.unassignedReason === 'shared_mobile_across_staff') {
+          patch.attributionMethod = validated.attributionMethod;
         }
       }
       if (effectiveTier !== existing.credibilityTier || effectiveConfidence !== existing.confidence) {
@@ -496,14 +548,19 @@ export async function upsertCompanyPublishedNumbers(
         });
         updated += 1;
       }
+      if (isExplicitSharedStaffHotline) {
+        await deleteCompanyContactPointsMatchingNumbers(tx, {
+          workspaceId: args.workspaceId,
+          companyId: args.companyId,
+          targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
+          countryHint: companyCountry,
+        });
+      }
       continue;
     }
 
     // 若同公司已有具名联系人持有完全一致的号码/分机，且非确认的多人共用热线，则不重复新建 ACTIVE 公布行。
-    if (
-      contactOwnedKeys.has(seed) &&
-      input.unassignedReason !== 'shared_mobile_across_staff'
-    ) {
+    if (contactOwnedKeys.has(seed) && !isExplicitSharedStaffHotline) {
       skippedOwnedByContact += 1;
       continue;
     }
@@ -553,6 +610,14 @@ export async function upsertCompanyPublishedNumbers(
         ...(batchId ? { ingestionBatchId: batchId } : {}),
       },
     });
+    if (isExplicitSharedStaffHotline) {
+      await deleteCompanyContactPointsMatchingNumbers(tx, {
+        workspaceId: args.workspaceId,
+        companyId: args.companyId,
+        targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
+        countryHint: companyCountry,
+      });
+    }
     written += 1;
   }
 
@@ -580,7 +645,6 @@ export async function upsertCompanyPublishedNumbers(
     updated,
     touchedPromotedOrInvalid,
     skippedOwnedByContact,
-    skippedSuppressed,
     skippedInvalid,
   };
 }
@@ -768,8 +832,8 @@ export async function promotePublishedNumbersForContact(
 }
 
 /**
- * 同公司联系人合并（#1350）迁移关联指针：删除 `sourceContactId` 之前先将其关联的 `company_contact_number`
- * 改挂到 `targetContactId`，防止被外键级联误删。
+ * 同公司联系人合并（#1350 / B5）迁移关联指针：删除 `sourceContactId` 之前先核验两者同空间同公司，
+ * 再将其关联的 `company_contact_number` 改挂到 `targetContactId`，防止被外键级联误删或跨公司错挂。
  */
 export async function reparentCompanyContactNumbers(
   tx: Prisma.TransactionClient,
@@ -777,11 +841,41 @@ export async function reparentCompanyContactNumbers(
     readonly workspaceId: string;
     readonly sourceContactId: string;
     readonly targetContactId: string;
+    readonly companyId?: string;
   },
 ): Promise<number> {
+  if (typeof tx.canonicalContact?.findMany === 'function') {
+    const contacts = await tx.canonicalContact.findMany({
+      where: {
+        workspaceId: args.workspaceId,
+        id: { in: [args.sourceContactId, args.targetContactId] },
+      },
+      select: { id: true, companyId: true },
+    });
+    const src = contacts.find((c) => c.id === args.sourceContactId);
+    const tgt = contacts.find((c) => c.id === args.targetContactId);
+    if (!src || !tgt || src.companyId !== tgt.companyId) {
+      throw new Error('REPARENT_CONTACT_COMPANY_MISMATCH');
+    }
+    if (args.companyId && src.companyId !== args.companyId) {
+      throw new Error('REPARENT_CONTACT_COMPANY_MISMATCH');
+    }
+    const res = await tx.companyContactNumber.updateMany({
+      where: {
+        workspaceId: args.workspaceId,
+        companyId: src.companyId,
+        contactId: args.sourceContactId,
+      },
+      data: {
+        contactId: args.targetContactId,
+      },
+    });
+    return res.count;
+  }
   const res = await tx.companyContactNumber.updateMany({
     where: {
       workspaceId: args.workspaceId,
+      ...(args.companyId ? { companyId: args.companyId } : {}),
       contactId: args.sourceContactId,
     },
     data: {
@@ -792,107 +886,52 @@ export async function reparentCompanyContactNumbers(
 }
 
 /**
- * 按人或按号码合规擦除（设计 §4 #2 + 2026-12-10 负责人决定）：
- * 在同一 `withWorkspace` 事务内物理删除目标联系人或指定号码盲索引在 `company_contact_number` 中的行，
- * 可选同步写入 `suppression_record(type='phone', protection_class='LEGAL', reason='unsubscribe')` 阻断重抓复活。
+ * N5 M3：按批次号安全回退 `company_contact_number` 新增行（设计 §3.4）：
+ * 仅回退该 `ingestionBatchId` 创建且仍为 `ACTIVE` 的行；绝不误删更早批次创建但被本批次再次观测的行，
+ * 也不破坏已晋升挂人（`PROMOTED_TO_CONTACT`）的记录。
  */
-export async function eraseCompanyContactNumbers(
+export async function rollbackPublishedNumbersBatch(
   tx: Prisma.TransactionClient,
   args: {
     readonly workspaceId: string;
-    readonly companyId?: string;
-    readonly contactId?: string;
-    readonly numbersToErase?: ReadonlyArray<{
-      readonly channel: NumberChannelKind;
-      readonly value: string;
-      readonly phoneExt?: string | null;
-    }>;
-    readonly recordLegalSuppression?: boolean;
-    readonly suppressedBy?: string;
+    readonly ingestionBatchId: string;
+    readonly mode?: 'delete' | 'invalidate';
+    readonly updatedBy?: string;
+    readonly locksAlreadyHeld?: boolean;
   },
-): Promise<{ readonly deletedNumbers: number; readonly suppressionsCreated: number }> {
-  if (!args.contactId && !args.numbersToErase?.length) {
-    return { deletedNumbers: 0, suppressionsCreated: 0 };
+): Promise<{
+  readonly affectedCount: number;
+  readonly mode: 'delete' | 'invalidate';
+  readonly ingestionBatchId: string;
+}> {
+  const batchId = args.ingestionBatchId.trim();
+  if (!batchId) {
+    throw new Error('ROLLBACK_BATCH_ID_REQUIRED');
   }
-
-  let deletedNumbers = 0;
-  if (args.contactId) {
-    const byContact = await tx.companyContactNumber.deleteMany({
+  const mode = args.mode ?? 'delete';
+  if (!args.locksAlreadyHeld) {
+    await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
+  }
+  if (mode === 'invalidate') {
+    const res = await tx.companyContactNumber.updateMany({
       where: {
         workspaceId: args.workspaceId,
-        ...(args.companyId ? { companyId: args.companyId } : {}),
-        contactId: args.contactId,
+        ingestionBatchId: batchId,
+        lifecycleStatus: 'ACTIVE',
+      },
+      data: {
+        lifecycleStatus: 'INVALID',
+        ...(args.updatedBy ? { updatedBy: args.updatedBy } : {}),
       },
     });
-    deletedNumbers += byContact.count;
+    return { affectedCount: res.count, mode, ingestionBatchId: batchId };
   }
-
-  const blindKeys = new Set<string>();
-  const phoneSuppressionValues = new Set<string>();
-  if (args.numbersToErase?.length) {
-    for (const item of args.numbersToErase) {
-      if (piiKeyConfigured()) {
-        for (const bk of computeCompanyContactNumberBlindKeyCandidates(args.workspaceId, item)) {
-          blindKeys.add(bk);
-        }
-      }
-      if (args.recordLegalSuppression) {
-        const canonicalPhone = canonicalizeSuppressionValue('phone', item.value);
-        if (canonicalPhone) phoneSuppressionValues.add(canonicalPhone);
-      }
-    }
-    if (blindKeys.size > 0) {
-      const byBlind = await tx.companyContactNumber.deleteMany({
-        where: {
-          workspaceId: args.workspaceId,
-          ...(args.companyId ? { companyId: args.companyId } : {}),
-          numberBlindKey: { in: [...blindKeys] },
-        },
-      });
-      deletedNumbers += byBlind.count;
-    }
-  }
-
-  let suppressionsCreated = 0;
-  if (args.recordLegalSuppression && phoneSuppressionValues.size > 0) {
-    for (const phoneVal of phoneSuppressionValues) {
-      const existing = await tx.suppressionRecord.findUnique({
-        where: {
-          workspaceId_type_value: {
-            workspaceId: args.workspaceId,
-            type: 'phone',
-            value: phoneVal,
-          },
-        },
-        select: { id: true, revokedAt: true, protectionClass: true },
-      });
-      if (!existing) {
-        await tx.suppressionRecord.create({
-          data: {
-            workspaceId: args.workspaceId,
-            type: 'phone',
-            value: phoneVal,
-            reason: 'unsubscribe',
-            protectionClass: 'LEGAL',
-            ...(args.suppressedBy ? { actorId: args.suppressedBy } : {}),
-          },
-        });
-        suppressionsCreated += 1;
-      } else if (existing.revokedAt !== null || existing.protectionClass !== 'LEGAL') {
-        await tx.suppressionRecord.update({
-          where: { id: existing.id },
-          data: {
-            reason: 'unsubscribe',
-            protectionClass: 'LEGAL',
-            revokedAt: null,
-            revokedBy: null,
-            ...(args.suppressedBy ? { actorId: args.suppressedBy } : {}),
-          },
-        });
-        suppressionsCreated += 1;
-      }
-    }
-  }
-
-  return { deletedNumbers, suppressionsCreated };
+  const res = await tx.companyContactNumber.deleteMany({
+    where: {
+      workspaceId: args.workspaceId,
+      ingestionBatchId: batchId,
+      lifecycleStatus: 'ACTIVE',
+    },
+  });
+  return { affectedCount: res.count, mode, ingestionBatchId: batchId };
 }

@@ -46,6 +46,13 @@ import {
   isImageOcrPendingReviewEvidence,
 } from './contact-image-ocr/config';
 import {
+  classifyPhoneFactForRouting,
+} from './company-channel-phone-guard';
+import {
+  isExplicitCorporateSwitchboardLabel,
+  isPhoneNumberBearingChannelValue,
+} from './number-attribution';
+import {
   prioritizeBuyingCommitteeContacts,
   type ContactEmailPointLike,
 } from '../enrichment/buying-committee';
@@ -75,6 +82,12 @@ export interface StoredCompanyContactChannel {
   readonly sourceType: string;
   readonly acquisitionMethod?: string | null;
   readonly sourceUrl: string | null;
+  readonly labelStatus?: string | null;
+  readonly rawLabel?: string | null;
+  readonly pageLocation?: string | null;
+  readonly attributionMethod?: string | null;
+  readonly credibilityTier?: string | null;
+  readonly confidence?: number | null;
   readonly firstSeenAt?: Date | string | null;
   readonly lastSeenAt?: Date | string | null;
   /** M10：由 `field_evidence(contact_channel.image_ocr)` 关联出的图片 OCR 待核标记（人工核实为 VALID 后自动解除）。 */
@@ -331,6 +344,112 @@ function asObject(value: unknown): Record<string, unknown> | null {
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+/**
+ * N5 B1：判断一条 `company_contact_channel` 电话是否具备可验证的企业总机证明
+ * （法定披露页 / JSON-LD 结构化 / 人工核准 / 非 legacy 明确强总机标签）。
+ */
+export function isProvenCorporateSwitchboardChannel(
+  row: Pick<
+    StoredCompanyContactChannel,
+    | 'channel'
+    | 'phoneType'
+    | 'sourceType'
+    | 'acquisitionMethod'
+    | 'labelStatus'
+    | 'rawLabel'
+    | 'pageLocation'
+    | 'attributionMethod'
+  >,
+): boolean {
+  if (row.channel !== 'phone') return false;
+  const pt = normalizeContactPhoneType(row.phoneType);
+  if (pt === 'mobile' || pt === 'unknown') return false;
+  const isLegacy =
+    row.attributionMethod === 'legacy_backfill' ||
+    row.pageLocation === 'legacy_backfill' ||
+    row.labelStatus === 'legacy_backfill';
+  if (isLegacy) {
+    return (
+      row.sourceType === 'impressum' ||
+      row.sourceType === 'operator' ||
+      row.acquisitionMethod === 'json_ld_structured'
+    );
+  }
+  if (pt !== 'landline' && pt !== 'toll_free' && pt !== 'voip') return false;
+  if (row.pageLocation === 'json_ld' || row.pageLocation === 'impressum_body') {
+    return true;
+  }
+  if (row.labelStatus === 'explicit_label' && isExplicitCorporateSwitchboardLabel(row.rawLabel)) {
+    return true;
+  }
+  return (
+    row.sourceType === 'impressum' ||
+    row.sourceType === 'operator' ||
+    row.acquisitionMethod === 'json_ld_structured'
+  );
+}
+
+/**
+ * N5 B1 低权限读视图与出箱安全守卫：
+ *  1) 任何底层承载电话号码的 IM（WhatsApp / Zalo / Viber / WeChat / Telegram / LINE / Kakao）
+ *     一律禁止进入明文公司渠道、低权限线索包与出箱事件；非号码商业官方账号（如 `wa.me/message/CODE`、
+ *     `t.me/company_handle`、`zalo.me/brand_oa`）继续保留；
+ *  2) 电话必须通过 `classifyPhoneFactForRouting` 确认为非手机/非混编固话（`landline`/`toll_free`/`voip`），
+ *     且存量 `legacy_backfill` 行在缺乏法定披露页/人工核准/JSON-LD 证明时一律拦下，等待按空间加密搬迁清理。
+ */
+export function isSafePlaintextCompanyChannel(
+  row: Pick<
+    StoredCompanyContactChannel,
+    | 'channel'
+    | 'value'
+    | 'phoneType'
+    | 'sourceType'
+    | 'acquisitionMethod'
+    | 'labelStatus'
+    | 'rawLabel'
+    | 'pageLocation'
+    | 'attributionMethod'
+  >,
+  opts?: { readonly countryHint?: string | null },
+): boolean {
+  const value = row.value.trim();
+  if (!value) return false;
+  if (row.channel !== 'phone' && isPhoneNumberBearingChannelValue(row.channel, value)) {
+    return false;
+  }
+  if (row.channel !== 'phone') {
+    return true;
+  }
+  const pt = normalizeContactPhoneType(row.phoneType);
+  if (pt === 'mobile' || pt === 'unknown') return false;
+
+  const classified = classifyPhoneFactForRouting(value, { countryHint: opts?.countryHint });
+  if (!classified.valid || !classified.plaintextSwitchboardAllowed) {
+    return false;
+  }
+
+  const isLegacy =
+    row.attributionMethod === 'legacy_backfill' ||
+    row.pageLocation === 'legacy_backfill' ||
+    row.labelStatus === 'legacy_backfill';
+
+  if (isLegacy) {
+    return (
+      row.sourceType === 'impressum' ||
+      row.sourceType === 'operator' ||
+      row.acquisitionMethod === 'json_ld_structured'
+    );
+  }
+
+  if (pt !== 'landline' && pt !== 'toll_free' && pt !== 'voip') {
+    return false;
+  }
+  if (row.pageLocation === 'person_card' || row.pageLocation === 'body_text') {
+    return false;
+  }
+  return true;
 }
 
 /** 统一将 DB 的 `status` 与 `verificationState` 归一化为读模型四态枚举。 */
@@ -598,6 +717,12 @@ export function mergeLegacyCompanyChannelFallbacks(
 
   const fallbackByKey = new Map<string, StoredCompanyContactChannel>();
   const addFallback = (candidate: StoredCompanyContactChannel) => {
+    if (
+      candidate.channel !== 'phone' &&
+      isPhoneNumberBearingChannelValue(candidate.channel, candidate.value)
+    ) {
+      return;
+    }
     const key = companyChannelDedupeKey(candidate.channel, candidate.value);
     if (primaryKeys.has(key) || invalidFallbackKeys.has(key)) return;
     const existing = fallbackByKey.get(key);
@@ -676,7 +801,7 @@ export function mergeLegacyCompanyChannelFallbacks(
         });
       }
       const streamingWa = normalizeLegacyWhatsappValue(streaming.publicWhatsapp);
-      if (streamingWa) {
+      if (streamingWa && !isPhoneNumberBearingChannelValue('whatsapp', streamingWa)) {
         addFallback({
           channel: 'whatsapp',
           value: streamingWa,
@@ -697,7 +822,7 @@ export function mergeLegacyCompanyChannelFallbacks(
     const websiteProfile = asObject(attrs.website_profile);
     if (websiteProfile) {
       const profileWa = normalizeLegacyWhatsappValue(websiteProfile.public_whatsapp);
-      if (profileWa) {
+      if (profileWa && !isPhoneNumberBearingChannelValue('whatsapp', profileWa)) {
         addFallback({
           channel: 'whatsapp',
           value: profileWa,
@@ -781,6 +906,7 @@ export function filterReachableCompanyChannels(
   company: {
     name: string;
     domain: string | null;
+    country?: string | null;
     attributes?: unknown;
     webOrigins?: CompanyWebOriginsAttribute | null;
   },
@@ -803,6 +929,7 @@ export function filterReachableCompanyChannels(
     if (!isCompanyContactChannelKind(row.channel) || row.status === 'INVALID') continue;
     const value = row.value.trim();
     if (!value) continue;
+    if (!isSafePlaintextCompanyChannel(row, { countryHint: company.country })) continue;
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
       const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
@@ -941,6 +1068,7 @@ export function extractCompanySocialProfiles(
     isPrimary: boolean,
   ) => {
     if (platform === 'other' || !isHttpsUrl(url)) return;
+    if (isPhoneNumberBearingChannelValue(platform, url)) return;
     if (contactPointHostSuppressed(url, suppressedDomains)) return;
     const dedupeKey = companyChannelDedupeKey(platform, url);
     if (invalidKeys.has(dedupeKey)) return;
@@ -972,9 +1100,12 @@ export function extractCompanySocialProfiles(
     if (row.status === 'INVALID' || !SOCIAL_PROFILE_CHANNELS.has(row.channel)) continue;
     const trimmed = row.value.trim();
     if (!trimmed) continue;
+    if (isPhoneNumberBearingChannelValue(row.channel, trimmed)) continue;
     if (row.channel === 'whatsapp') {
       const url = whatsappActionUrl(trimmed);
-      if (url) pushProfile('whatsapp', url, 'company_channel', row.subjectVerified !== false, true);
+      if (url && !isPhoneNumberBearingChannelValue('whatsapp', url)) {
+        pushProfile('whatsapp', url, 'company_channel', row.subjectVerified !== false, true);
+      }
       continue;
     }
     if (!isHttpsUrl(trimmed)) continue;
@@ -990,11 +1121,13 @@ export function extractCompanySocialProfiles(
   ) => {
     const classified = classifyCompanyChannelUrlForBackfill(rawUrl, hint);
     if (!classified || !SOCIAL_PROFILE_CHANNELS.has(classified.channel)) return;
+    if (isPhoneNumberBearingChannelValue(classified.channel, classified.value)) return;
     const url =
       classified.channel === 'whatsapp' ? whatsappActionUrl(classified.value) : classified.value;
     if (!url || !isHttpsUrl(url)) return;
     const platform = classifySocialPlatform(url);
     if (platform === 'other') return;
+    if (isPhoneNumberBearingChannelValue(platform, url)) return;
     pushProfile(platform, url, source, subjectVerified, false);
   };
 
@@ -1013,9 +1146,11 @@ export function extractCompanySocialProfiles(
         pushLegacyUrl(url, 'attributes_social', true);
       }
       const streamingWa = normalizeLegacyWhatsappValue(streaming.publicWhatsapp);
-      if (streamingWa) {
+      if (streamingWa && !isPhoneNumberBearingChannelValue('whatsapp', streamingWa)) {
         const waUrl = whatsappActionUrl(streamingWa);
-        if (waUrl) pushProfile('whatsapp', waUrl, 'attributes_social', true, false);
+        if (waUrl && !isPhoneNumberBearingChannelValue('whatsapp', waUrl)) {
+          pushProfile('whatsapp', waUrl, 'attributes_social', true, false);
+        }
       }
     }
     const df = asObject(attrs.digital_footprint);
@@ -1104,6 +1239,12 @@ export async function loadCompanyContactChannels(
       sourceType: true,
       acquisitionMethod: true,
       sourceUrl: true,
+      labelStatus: true,
+      rawLabel: true,
+      pageLocation: true,
+      attributionMethod: true,
+      credibilityTier: true,
+      confidence: true,
       firstSeenAt: true,
       lastSeenAt: true,
     },
@@ -1597,7 +1738,7 @@ export async function annotateContactsWithSuppression<
 /** 读出单家公司的全渠道联系点与社媒（供 `GET /canonical-companies/:id` 复用，不污染主服务行数预算）。 */
 export async function loadCanonicalCompanyChannels(
   tx: Prisma.TransactionClient,
-  company: { id: string; name: string; domain: string | null; status: string; attributes: unknown },
+  company: { id: string; name: string; domain: string | null; country?: string | null; status: string; attributes: unknown },
 ): Promise<{
   contactChannels: LeadPackageCompanyChannel[];
   contactPoints: Array<{ kind: string; value: string; status: string }>;

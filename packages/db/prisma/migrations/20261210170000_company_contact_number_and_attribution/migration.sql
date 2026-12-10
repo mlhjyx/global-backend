@@ -2,19 +2,21 @@
 -- 并为 `canonical_contact` / `contact_point` / `company_contact_channel` 补齐 7 项归属列与安全默认值。
 --
 -- 设计与负责人决定依据：
---  - 落地设计《官网公布号码栏-落地设计-20261209》§2、§3、§4、§8.1 PR-A
+--  - 落地设计《官网公布号码栏-落地设计-20261209》§2、§3、§4、§8.1 PR-A 及《个人数据与禁联-裁定校核-20261210》
 --  - 负责人 2026-12-09 晚与 2026-12-10 决定：全号码加密档、所有号码属于公司联系方式、
---    单人手机兼公司热线标 `also_company_hotline`、按人擦除与整空间清除均覆盖新表。
+--    单人手机兼公司热线标 `also_company_hotline`、保持既有渠道停联与整空间注销清理（不新增按人/按号擦除或退订拦采）。
 --
--- 迁移安全与旧镜像回退兼容：
+-- 迁移安全与旧镜像兼容边界：
 --  1. 新表 `company_contact_number` 旧镜像不访问，直接施加最严 NOT NULL + CHECK + FORCE RLS；
---     `(workspace_id, contact_id)` 外键采用 `ON DELETE CASCADE`（contact_id 为 NULL 的公司热线/未核实行不受删人影响，
---     已挂人的行随 `canonical_contact` 删除自动物理清除，满足按人擦除）；
+--     `(workspace_id, company_id, contact_id)` 外键采用 `ON DELETE CASCADE`（保障同公司关系完整性，
+--     `contact_id` 为 NULL 的公司热线/未核实行不受删人影响，联系人合并先改挂，整空间注销由 `purge_workspace_tenant_data_v1` 显式清理）；
 --  2. `contact_point` 与 `company_contact_channel` 新增列均为可空或常量默认值（PG16 仅元数据操作，零全表重写），
---     `legacy_backfill` 仅在 SQL 层保底旧镜像回退写入，新代码写入门禁严禁传入 `'legacy_backfill'`；
+--     `legacy_backfill` 仅在 SQL 层保底旧写入形态，新代码写入门禁严禁传入 `'legacy_backfill'`；
 --  3. `canonical_contact.role_status` 与 `contact_point.first_seen_at` 附加轻量 BEFORE INSERT 兼容触发器，
---     确保即使紧急回退到 ② 旧镜像并显式写入 `role_status = NULL` 或历史 `last_seen_at` 也零报错；
---  4. 双事务 NOT VALID + 回填 + VALIDATE CONSTRAINT，最小化 ACCESS EXCLUSIVE 锁窗。
+--     保障旧写入形态显式传 `role_status = NULL` 或历史 `last_seen_at` 时写库不报错；
+--     注：应用本迁移后 `_prisma_migrations` 版本已前进，运行时回退整套旧镜像须按 RUNBOOK §2.4 恢复迁移前备份，
+--     或保留本迁移版本走前向修复镜像，避免触发 `MIGRATION_REVISION_MISMATCH`；
+--  4. 双事务 NOT VALID + 回填 + VALIDATE CONSTRAINT 且全段幂等可重试，最小化 ACCESS EXCLUSIVE 锁窗。
 
 BEGIN;
 
@@ -22,8 +24,23 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 SET LOCAL row_security = off;
 
--- 1) 新建目标统一号码表 `company_contact_number`（第一步承接「官网公布号码」加密栏）
-CREATE TABLE public."company_contact_number" (
+-- 0) 为 canonical_contact 补充 (workspace_id, company_id, id) 唯一键，支撑 company_contact_number 同公司外键（幂等）
+DO $add_contact_company_unique$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.canonical_contact'::regclass
+      AND conname = 'canonical_contact_workspace_company_id_key'
+  ) THEN
+    ALTER TABLE public."canonical_contact"
+      ADD CONSTRAINT "canonical_contact_workspace_company_id_key"
+      UNIQUE ("workspace_id", "company_id", "id");
+  END IF;
+END
+$add_contact_company_unique$;
+
+-- 1) 新建目标统一号码表 `company_contact_number`（第一步承接「官网公布号码」加密栏；幂等可重试）
+CREATE TABLE IF NOT EXISTS public."company_contact_number" (
   "id"                        UUID NOT NULL DEFAULT gen_random_uuid(),
   "workspace_id"              UUID NOT NULL,
   "company_id"                UUID NOT NULL,
@@ -86,11 +103,11 @@ CREATE TABLE public."company_contact_number" (
     ON DELETE CASCADE ON UPDATE RESTRICT,
 
   CONSTRAINT "company_contact_number_contact_fkey"
-    FOREIGN KEY ("workspace_id", "contact_id")
-    REFERENCES public."canonical_contact"("workspace_id", "id")
+    FOREIGN KEY ("workspace_id", "company_id", "contact_id")
+    REFERENCES public."canonical_contact"("workspace_id", "company_id", "id")
     ON DELETE CASCADE ON UPDATE RESTRICT,
 
-  -- 1) 封闭渠道、盲索引、号码类型与分机一致性
+  -- 1) 封闭渠道、盲索引、号码类型与分机一致性（显式判 NOT NULL，杜绝 PG 三值逻辑 UNKNOWN 绕过）
   CONSTRAINT "company_contact_number_channel_check" CHECK (
     "channel" IN ('phone', 'whatsapp', 'wechat', 'telegram', 'line', 'zalo', 'viber', 'kakao')
   ),
@@ -98,7 +115,7 @@ CREATE TABLE public."company_contact_number" (
     "number_blind_key" ~ '^bi:v[12]:[A-Za-z0-9_:-]{16,96}$'
   ),
   CONSTRAINT "company_contact_number_phone_type_check" CHECK (
-    ("channel" = 'phone' AND "phone_type" IN ('mobile', 'landline', 'voip', 'toll_free', 'unknown'))
+    ("channel" = 'phone' AND "phone_type" IS NOT NULL AND "phone_type" IN ('mobile', 'landline', 'voip', 'toll_free', 'unknown'))
     OR ("channel" <> 'phone' AND ("phone_type" IS NULL OR "phone_type" IN ('mobile', 'landline', 'voip', 'toll_free', 'unknown')))
   ),
   CONSTRAINT "company_contact_number_phone_ext_check" CHECK (
@@ -125,20 +142,32 @@ CREATE TABLE public."company_contact_number" (
       AND "attribution_scope" = 'COMPANY_SWITCHBOARD'
       AND "contact_id" IS NULL
       AND "channel" = 'phone'
+      AND "phone_type" IS NOT NULL
       AND "phone_type" IN ('landline', 'toll_free', 'voip')
     )
   ),
 
-  -- 3) 建议 6 跨空间共享铁律：仅限 3 类强总机证据（JSON-LD / Impressum / 明确总机标签）的非加密公司固话允许为 true
+  -- 3) 建议 6 跨空间共享铁律：仅限 3 类强总机证据（JSON-LD / Impressum / 明确强总机标签）的非加密公司固话允许为 true
   CONSTRAINT "company_contact_number_shareable_check" CHECK (
     "cross_workspace_shareable" = false
     OR (
       "is_encrypted" = false
       AND "attribution_scope" = 'COMPANY_SWITCHBOARD'
+      AND "channel" = 'phone'
+      AND "phone_type" IS NOT NULL
+      AND "phone_type" IN ('landline', 'toll_free', 'voip')
       AND "page_location" IN ('json_ld', 'impressum_body', 'header', 'document_footer', 'branch_or_dept_block')
       AND (
         "page_location" IN ('json_ld', 'impressum_body')
-        OR ("attribution_method" = 'dom_explicit_label' AND "label_status" = 'explicit_label')
+        OR (
+          "attribution_method" = 'dom_explicit_label'
+          AND "label_status" = 'explicit_label'
+          AND "raw_label_plaintext" IS NOT NULL
+          AND (
+            "raw_label_plaintext" ~* '(^|[^[:alnum:]_])(zentrale|telefonzentrale|switchboard|reception|empfang|headquarters|hq|si[eè]ge[[:space:]]*social|main([[:space:]]*(line|office|tel(ephone)?|phone|number)([^[:alnum:]_]|$)|[[:space:]]*:)|general([[:space:]]*(enquiries|inquiries|tel|phone))|kundenservice|customer[[:space:]]*(service|support)|hotline|central(a|e|ino)?|standard|accueil|santral|toll[[:space:]-]*free|sans[[:space:]]*frais|freephone|n[uú]mero[[:space:]]*gratuito)([^[:alnum:]_]|$)'
+            OR "raw_label_plaintext" ~ '(总机|前台|总部电话|代表番号|대표번호|대표전화)'
+          )
+        )
       )
     )
   ),
@@ -255,29 +284,42 @@ CREATE TABLE public."company_contact_number" (
   )
 );
 
-CREATE UNIQUE INDEX "company_contact_number_identity_key"
+CREATE UNIQUE INDEX IF NOT EXISTS "company_contact_number_identity_key"
   ON public."company_contact_number" ("workspace_id", "company_id", "number_blind_key");
-CREATE INDEX "company_contact_number_company_scope_idx"
+CREATE INDEX IF NOT EXISTS "company_contact_number_company_scope_idx"
   ON public."company_contact_number" ("workspace_id", "company_id", "lifecycle_status", "attribution_scope");
-CREATE INDEX "company_contact_number_contact_idx"
+CREATE INDEX IF NOT EXISTS "company_contact_number_contact_idx"
   ON public."company_contact_number" ("workspace_id", "contact_id");
 
 ALTER TABLE public."company_contact_number" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public."company_contact_number" FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY "company_contact_number_tenant_isolation" ON public."company_contact_number"
-  FOR ALL TO app_user
-  USING ("workspace_id" = nullif(current_setting('app.current_workspace_id', true), '')::uuid)
-  WITH CHECK ("workspace_id" = nullif(current_setting('app.current_workspace_id', true), '')::uuid);
+DO $create_rls_policy$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policy
+    WHERE polrelid = 'public.company_contact_number'::regclass
+      AND polname = 'company_contact_number_tenant_isolation'
+  ) THEN
+    CREATE POLICY "company_contact_number_tenant_isolation" ON public."company_contact_number"
+      FOR ALL TO app_user
+      USING ("workspace_id" = nullif(current_setting('app.current_workspace_id', true), '')::uuid)
+      WITH CHECK ("workspace_id" = nullif(current_setting('app.current_workspace_id', true), '')::uuid);
+  END IF;
+END
+$create_rls_policy$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON public."company_contact_number" TO app_user;
 
--- 2) 同步更新整工作空间物理清除函数 `purge_workspace_tenant_data_v1`，在级联删除前显式清理并计数
+-- 2) 同步更新整工作空间物理清除函数 `purge_workspace_tenant_data_v1`（幂等：已含删除步时安全跳过）
 DO $update_purge$
 DECLARE
   definition text := pg_get_functiondef('public.purge_workspace_tenant_data_v1(uuid)'::regprocedure);
   anchor text := '  DELETE FROM public."company_contact_channel" WHERE "workspace_id" = p_workspace_id;';
 BEGIN
+  IF position('DELETE FROM public."company_contact_number"' IN definition) > 0 THEN
+    RETURN;
+  END IF;
   IF length(definition) - length(replace(definition, anchor, '')) <> length(anchor) THEN
     RAISE EXCEPTION 'COMPANY_CONTACT_NUMBER_PURGE_ANCHOR_MISMATCH';
   END IF;
@@ -312,10 +354,10 @@ ALTER TABLE public."company_contact_channel"
   ADD COLUMN IF NOT EXISTS "credibility_tier" VARCHAR(16) NOT NULL DEFAULT 'MEDIUM',
   ADD COLUMN IF NOT EXISTS "confidence" SMALLINT NOT NULL DEFAULT 75;
 
--- 4) 旧镜像回退保护触发器：
+-- 4) 旧镜像回退保护触发器（幂等可重试）：
 --    a) 若旧镜像显式向 canonical_contact 写入 role_status = NULL，自动按 title 是否存在补齐合法值；
 --    b) 若旧镜像向 contact_point 写入过去时刻的 last_seen_at 且未传 first_seen_at，自动令 first_seen_at <= last_seen_at。
-CREATE FUNCTION public.canonical_contact_default_role_status_v1()
+CREATE OR REPLACE FUNCTION public.canonical_contact_default_role_status_v1()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
@@ -331,13 +373,24 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION public.canonical_contact_default_role_status_v1() FROM PUBLIC, app_user;
-CREATE TRIGGER canonical_contact_default_role_status
-  BEFORE INSERT OR UPDATE OF "role_status" ON public."canonical_contact"
-  FOR EACH ROW
-  WHEN (NEW."role_status" IS NULL)
-  EXECUTE FUNCTION public.canonical_contact_default_role_status_v1();
+DO $create_contact_role_trigger$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = 'public.canonical_contact'::regclass
+      AND tgname = 'canonical_contact_default_role_status'
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER canonical_contact_default_role_status
+      BEFORE INSERT OR UPDATE OF "role_status" ON public."canonical_contact"
+      FOR EACH ROW
+      WHEN (NEW."role_status" IS NULL)
+      EXECUTE FUNCTION public.canonical_contact_default_role_status_v1();
+  END IF;
+END
+$create_contact_role_trigger$;
 
-CREATE FUNCTION public.contact_point_clamp_first_seen_at_v1()
+CREATE OR REPLACE FUNCTION public.contact_point_clamp_first_seen_at_v1()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
@@ -350,11 +403,22 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION public.contact_point_clamp_first_seen_at_v1() FROM PUBLIC, app_user;
-CREATE TRIGGER contact_point_clamp_first_seen_at
-  BEFORE INSERT ON public."contact_point"
-  FOR EACH ROW
-  WHEN (NEW."first_seen_at" > NEW."last_seen_at")
-  EXECUTE FUNCTION public.contact_point_clamp_first_seen_at_v1();
+DO $create_point_seen_trigger$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = 'public.contact_point'::regclass
+      AND tgname = 'contact_point_clamp_first_seen_at'
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER contact_point_clamp_first_seen_at
+      BEFORE INSERT ON public."contact_point"
+      FOR EACH ROW
+      WHEN (NEW."first_seen_at" > NEW."last_seen_at")
+      EXECUTE FUNCTION public.contact_point_clamp_first_seen_at_v1();
+  END IF;
+END
+$create_point_seen_trigger$;
 
 -- 5) 老表新增 NOT VALID 候选约束（放行 legacy_backfill，新代码门禁严格拦截）
 DO $add_legacy_table_checks$

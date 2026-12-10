@@ -62,6 +62,26 @@ function isXAccountUrl(rawUrl: string): boolean {
 
 export { detectImportedBuyerInTx } from '../discovery/imported-buyer';
 
+export interface StreamingExtractionPersistOutcome {
+  readonly publishedNumbersWritten: number;
+  readonly publishedNumbersUpdated: number;
+  readonly publishedNumbersTouched: number;
+  readonly publishedNumbersSkippedOwned: number;
+  readonly publishedNumbersFailed: number;
+  readonly publishedNumbersRetryPending: boolean;
+  readonly publishedNumbersErrorCode: string | null;
+}
+
+const EMPTY_STREAMING_PERSIST_OUTCOME: StreamingExtractionPersistOutcome = Object.freeze({
+  publishedNumbersWritten: 0,
+  publishedNumbersUpdated: 0,
+  publishedNumbersTouched: 0,
+  publishedNumbersSkippedOwned: 0,
+  publishedNumbersFailed: 0,
+  publishedNumbersRetryPending: false,
+  publishedNumbersErrorCode: null,
+});
+
 export async function persistStreamingExtractionFacts(
   tx: Prisma.TransactionClient,
   workspaceId: string,
@@ -72,8 +92,9 @@ export async function persistStreamingExtractionFacts(
     shared?: SharedWebsiteFact;
     fresh?: DeliveryProfile;
     objectiveProfile?: ObjectiveCompanyProfile | null;
+    ingestionBatchId?: string;
   },
-): Promise<void> {
+): Promise<StreamingExtractionPersistOutcome> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   await tx.$queryRaw`
     SELECT id FROM public.canonical_company
@@ -81,8 +102,11 @@ export async function persistStreamingExtractionFacts(
     FOR UPDATE
   `;
   const company = await loadCompanyForSuppressionSafeWrite(tx, workspaceId, companyId);
-  if (!company) return;
-  if (delivery?.shared) return projectSharedWebsiteFact(tx, workspaceId, company, delivery.shared);
+  if (!company) return EMPTY_STREAMING_PERSIST_OUTCOME;
+  if (delivery?.shared) {
+    await projectSharedWebsiteFact(tx, workspaceId, company, delivery.shared);
+    return EMPTY_STREAMING_PERSIST_OUTCOME;
+  }
   const currentAttrs = isPlainRecord(company.attributes) ? { ...company.attributes } : {};
   const priorStream = sanitizeStreamingExtractionNamespace(currentAttrs.streaming_extraction) ?? {};
   // The profile and its evidence share a source and a timestamp. A crawl without
@@ -148,7 +172,7 @@ export async function persistStreamingExtractionFacts(
         version: { increment: 1 },
       },
     });
-    if (updated.count !== 1) return;
+    if (updated.count !== 1) return EMPTY_STREAMING_PERSIST_OUTCOME;
   }
   const parsedObservedAt = observedAt ? new Date(observedAt) : null;
   const checkedAt =
@@ -215,17 +239,26 @@ export async function persistStreamingExtractionFacts(
       }
     }
   }
+  let publishedNumbersWritten = 0;
+  let publishedNumbersUpdated = 0;
+  let publishedNumbersTouched = 0;
+  let publishedNumbersSkippedOwned = 0;
+  let publishedNumbersFailed = 0;
+  let publishedNumbersRetryPending = false;
+  let publishedNumbersErrorCode: string | null = null;
+
   if (promoted.publishedNumbers.length > 0) {
     const hasSavepoint = typeof tx.$executeRaw === 'function';
     if (hasSavepoint) {
       await tx.$executeRaw(Prisma.sql`SAVEPOINT streaming_published_numbers`);
     }
     try {
-      await upsertCompanyPublishedNumbers(tx, {
+      const pubRes = await upsertCompanyPublishedNumbers(tx, {
         workspaceId,
         companyId,
         numbers: promoted.publishedNumbers,
         seenAt: checkedAt,
+        ...(delivery?.ingestionBatchId ? { ingestionBatchId: delivery.ingestionBatchId } : {}),
         locksAlreadyHeld: true,
         audit: {
           actorId: 'system:streaming_extraction',
@@ -233,6 +266,10 @@ export async function persistStreamingExtractionFacts(
           purpose: 'run_contact_materialization',
         },
       });
+      publishedNumbersWritten = pubRes.written;
+      publishedNumbersUpdated = pubRes.updated;
+      publishedNumbersTouched = pubRes.touchedPromotedOrInvalid;
+      publishedNumbersSkippedOwned = pubRes.skippedOwnedByContact;
       if (hasSavepoint) {
         await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_published_numbers`);
       }
@@ -241,6 +278,9 @@ export async function persistStreamingExtractionFacts(
         await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT streaming_published_numbers`);
         await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_published_numbers`);
       }
+      publishedNumbersFailed = promoted.publishedNumbers.length;
+      publishedNumbersRetryPending = true;
+      publishedNumbersErrorCode = 'published_numbers_persist_failed';
       console.warn(
         '[streaming-extraction-persist] company_contact_number write skipped after error',
         JSON.stringify({
@@ -341,4 +381,13 @@ export async function persistStreamingExtractionFacts(
   if (signals.length > 0) {
     await tx.companySignal.createMany({ data: signals, skipDuplicates: true });
   }
+  return {
+    publishedNumbersWritten,
+    publishedNumbersUpdated,
+    publishedNumbersTouched,
+    publishedNumbersSkippedOwned,
+    publishedNumbersFailed,
+    publishedNumbersRetryPending,
+    publishedNumbersErrorCode,
+  };
 }

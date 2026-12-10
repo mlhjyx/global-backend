@@ -14,9 +14,14 @@ import {
 } from './contact-channel-types';
 import {
   assertCompleteNumberAttribution,
+  canonicalizeNumberValueForKey,
+  equivalentE164PhoneValues,
+  extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
+  NUMBER_CHANNEL_KINDS,
   sanitizeRawLabel,
   type NumberAttributionMethod,
+  type NumberChannelKind,
   type NumberCredibilityTier,
   type NumberLabelStatus,
   type NumberPageLocation,
@@ -933,6 +938,104 @@ export async function backfillContactPointPhoneMetadata(
   }
 
   return changed ? 'updated' : 'skipped';
+}
+
+/**
+ * N5 B3：按 ID 集合在当前工作空间内删除错误归属的 `contact_point`（集中于唯一写入器模块，仅用于多人共用热线归属收敛）。
+ */
+async function deleteContactPointsByIds(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  ids: readonly string[],
+): Promise<number> {
+  const uniqueIds = [...new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0 || typeof tx.contactPoint?.deleteMany !== 'function') return 0;
+  const res = await tx.contactPoint.deleteMany({
+    where: {
+      workspaceId,
+      id: { in: uniqueIds },
+    },
+  });
+  return res.count;
+}
+
+/**
+ * N5 B3 Order 3：当某号码被确认为多人共用热线（`shared_mobile_across_staff`）时，
+ * 清理同公司下已错误挂到单人的匹配 `contact_point`（仅匹配同渠道/同规范号码且无独立分机的行）。
+ */
+export async function deleteCompanyContactPointsMatchingNumbers(
+  tx: Prisma.TransactionClient,
+  input: {
+    readonly workspaceId: string;
+    readonly companyId: string;
+    readonly targets: ReadonlyArray<{
+      readonly channel: NumberChannelKind;
+      readonly value: string;
+      readonly phoneExt?: string | null;
+    }>;
+    readonly countryHint?: string | null;
+  },
+): Promise<{ readonly deletedCount: number; readonly affectedContactIds: readonly string[] }> {
+  if (
+    !input.targets.length ||
+    typeof tx.contactPoint?.findMany !== 'function' ||
+    typeof tx.contactPoint?.deleteMany !== 'function'
+  ) {
+    return { deletedCount: 0, affectedContactIds: [] };
+  }
+  const targetExactKeys = new Set<string>();
+  const targetE164s = new Set<string>();
+  const targetChannels = new Set<string>();
+  for (const t of input.targets) {
+    const extKey = normalizeContactPhoneExt(t.phoneExt) ?? '';
+    const canonical = canonicalizeNumberValueForKey(t.channel, t.value);
+    targetExactKeys.add(`${t.channel}|${canonical}|${extKey}`);
+    targetChannels.add(t.channel);
+    if (!extKey) {
+      const e164 = extractCanonicalE164FromNumberChannel(t.channel, t.value, input.countryHint);
+      if (e164) {
+        for (const eq of equivalentE164PhoneValues(e164)) {
+          targetE164s.add(eq);
+        }
+      }
+    }
+  }
+  const channelsToScan =
+    targetE164s.size > 0 ? [...NUMBER_CHANNEL_KINDS] : [...targetChannels];
+  const rows = await tx.contactPoint.findMany({
+    where: {
+      workspaceId: input.workspaceId,
+      type: { in: channelsToScan },
+      contact: { companyId: input.companyId },
+    },
+    select: {
+      id: true,
+      contactId: true,
+      type: true,
+      value: true,
+      phoneExt: true,
+    },
+  });
+  const idsToDelete: string[] = [];
+  const affectedContactIds = new Set<string>();
+  for (const row of rows) {
+    if (!isNumberChannelKind(row.type)) continue;
+    const extKey = normalizeContactPhoneExt(row.phoneExt) ?? '';
+    const canonical = canonicalizeNumberValueForKey(row.type, row.value);
+    let matched = targetExactKeys.has(`${row.type}|${canonical}|${extKey}`);
+    if (!matched && !extKey && targetE164s.size > 0) {
+      const rowE164 = extractCanonicalE164FromNumberChannel(row.type, row.value, input.countryHint);
+      if (rowE164 && equivalentE164PhoneValues(rowE164).some((eq) => targetE164s.has(eq))) {
+        matched = true;
+      }
+    }
+    if (matched) {
+      idsToDelete.push(row.id);
+      affectedContactIds.add(row.contactId);
+    }
+  }
+  const deletedCount = await deleteContactPointsByIds(tx, input.workspaceId, idsToDelete);
+  return { deletedCount, affectedContactIds: [...affectedContactIds] };
 }
 
 /** 投影便捷导出：写入器是 legacy status 的唯一产地（守卫 spec 校验调用方不再自算 VALID/RISKY）。 */

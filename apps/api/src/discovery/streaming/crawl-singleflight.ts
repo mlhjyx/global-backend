@@ -114,6 +114,7 @@ export class CrawlSingleflight {
       readonly workspaceId?: string;
       readonly isValidResult?: (value: unknown) => value is T;
       readonly sanitizeForRedis?: (value: T) => unknown;
+      readonly hydrateFromRedis?: (value: unknown) => T | null;
     } = {},
   ): Promise<SingleflightRunOutcome<T>> {
     const host = normalizeDomainKey(domain);
@@ -141,7 +142,14 @@ export class CrawlSingleflight {
       if (!this.redis) {
         return { value: await work(), coalesced: false, leader: true, fallbackReason: 'redis_unavailable' };
       }
-      return this.runDistributed(key, work, opts.isValidResult, opts.signal, opts.sanitizeForRedis);
+      return this.runDistributed(
+        key,
+        work,
+        opts.isValidResult,
+        opts.signal,
+        opts.sanitizeForRedis,
+        opts.hydrateFromRedis,
+      );
     };
 
     const promise = execute();
@@ -163,6 +171,7 @@ export class CrawlSingleflight {
     isValidResult?: (value: unknown) => value is T,
     signal?: AbortSignal,
     sanitizeForRedis?: (value: T) => unknown,
+    hydrateFromRedis?: (value: unknown) => T | null,
   ): Promise<SingleflightRunOutcome<T>> {
     const redis = this.redis!;
     const lockKey = `${KEY_PREFIX}:lock:${domainKey}`;
@@ -174,8 +183,10 @@ export class CrawlSingleflight {
       if (!raw) return null;
       try {
         const parsed: unknown = JSON.parse(raw);
-        if (isValidResult && !isValidResult(parsed)) return null;
-        return parsed as T;
+        const hydrated = hydrateFromRedis ? hydrateFromRedis(parsed) : parsed;
+        if (hydrated === null || hydrated === undefined) return null;
+        if (isValidResult && !isValidResult(hydrated)) return null;
+        return hydrated as T;
       } catch {
         return null;
       }
@@ -204,7 +215,9 @@ export class CrawlSingleflight {
         const value = await work();
         try {
           const payload = sanitizeForRedis ? sanitizeForRedis(value) : value;
-          await redis.set(resultKey, JSON.stringify(payload), 'PX', this.resultTtlMs);
+          if (payload !== null && payload !== undefined) {
+            await redis.set(resultKey, JSON.stringify(payload), 'PX', this.resultTtlMs);
+          }
         } catch {
           // Best-effort result publish; never fail the leader crawl.
         }

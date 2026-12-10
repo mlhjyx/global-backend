@@ -88,6 +88,12 @@ import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
 import { hasConflictingRegisterNumbers, parseImpressum } from '../website-profile/impressum';
 import type { BuyerWebsitePage } from './buyer-qualification';
+import {
+  decryptPii,
+  encryptPii,
+  PII_PURPOSE,
+  piiKeyConfigured,
+} from '../../compliance/pii-crypto';
 import type { CrawlSingleflight } from './crawl-singleflight';
 import {
   isBreakerDomainBlockSignal,
@@ -114,6 +120,7 @@ export interface StreamingExtractionChannels {
   readonly otherEmails: readonly string[];
   readonly phones: readonly string[];
   readonly phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
+  readonly phoneLabels?: Readonly<Record<string, string>>;
   readonly faxes?: readonly string[];
   readonly socialLinks: readonly string[];
   readonly whatsappNumbers?: readonly string[];
@@ -1049,11 +1056,31 @@ export async function extractCompanyWebsiteStreaming(
         isValidResult: isValidStreamingExtractionResult,
         workspaceId: input.workspaceId,
         signal: input.signal,
-        // S4：单飞结果写入 Redis 前剔除瞬时 prefetchedHomepage 原文，避免大 HTML 进 Redis。
+        // S4 + N5 B2：单飞结果写入 Redis 前剔除瞬时 prefetchedHomepage，并按本工作空间 HKDF 密钥加密整份负载；
+        // 未配置密钥或缺少 workspaceId 时 fail-closed 返回 null 不写 Redis，严禁明文号码/标签进 Redis。
         sanitizeForRedis: (result) => {
-          if (!result || result.prefetchedHomepage === undefined) return result;
+          if (!result || !input.workspaceId || !piiKeyConfigured()) return null;
           const { prefetchedHomepage: _omitted, ...rest } = result;
-          return rest;
+          const ciphertext = encryptPii(JSON.stringify(rest), {
+            workspaceId: input.workspaceId,
+            purpose: PII_PURPOSE.CRAWL_SINGLEFLIGHT_TENANT_PAYLOAD,
+            deterministic: false,
+          });
+          return { __encSingleflightV1: ciphertext };
+        },
+        hydrateFromRedis: (cached) => {
+          if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null;
+          const enc = (cached as { __encSingleflightV1?: unknown }).__encSingleflightV1;
+          if (typeof enc !== 'string' || !input.workspaceId || !piiKeyConfigured()) return null;
+          try {
+            const plain = decryptPii(enc, {
+              workspaceId: input.workspaceId,
+              purpose: PII_PURPOSE.CRAWL_SINGLEFLIGHT_TENANT_PAYLOAD,
+            });
+            return JSON.parse(plain) as StreamingCompanyExtraction;
+          } catch {
+            return null;
+          }
         },
       },
     );
@@ -1560,6 +1587,7 @@ async function extractCompanyWebsiteStreamingDirect(
   let otherEmails = [...homeChannels.otherEmails];
   let phones = [...homeChannels.phones];
   const phoneContexts = mergePhoneContexts({}, homeChannels.phoneContexts);
+  const phoneLabels: Record<string, string> = { ...(homeChannels.phoneLabels ?? {}) };
   let faxes = [...(homeChannels.faxes ?? [])];
   let socialLinks = [...homeChannels.socialLinks];
   let whatsappNumbers = [...(homeChannels.whatsappNumbers ?? [])];
@@ -1660,6 +1688,9 @@ async function extractCompanyWebsiteStreamingDirect(
     otherEmails = mergeUnique(otherEmails, parsed.otherEmails, 15);
     phones = mergeUnique(phones, parsed.phones, 15);
     mergePhoneContexts(phoneContexts, parsed.phoneContexts);
+    for (const [ph, lbl] of Object.entries(parsed.phoneLabels ?? {})) {
+      if (!phoneLabels[ph] && lbl) phoneLabels[ph] = lbl;
+    }
     faxes = mergeUnique(faxes, parsed.faxes ?? [], 5);
     socialLinks = mergeUnique(socialLinks, parsed.socialLinks, 20);
     whatsappNumbers = mergeUnique(whatsappNumbers, parsed.whatsappNumbers ?? [], 8);
@@ -1846,6 +1877,7 @@ async function extractCompanyWebsiteStreamingDirect(
       otherEmails,
       phones,
       ...(Object.keys(phoneContexts).length > 0 ? { phoneContexts } : {}),
+      ...(Object.keys(phoneLabels).length > 0 ? { phoneLabels } : {}),
       ...(faxes.length > 0 ? { faxes } : {}),
       socialLinks,
       ...(whatsappNumbers.length > 0 ? { whatsappNumbers } : {}),

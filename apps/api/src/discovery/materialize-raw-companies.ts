@@ -42,14 +42,14 @@ async function lockCompanyRawIdentity(
   );
 }
 
-function sourceTypeForRawProvider(providerKey: string): CompanyChannelSourceType {
+function sourceTypeForRawProvider(providerKey: string): CompanyChannelSourceType | null {
   if (providerKey === 'directory') return 'directory';
   if (providerKey === 'trade_fair') return 'trade_fair';
   if (providerKey === 'channel_catalog') return 'channel_catalog';
   if (providerKey === 'ted' || providerKey === 'samgov') return 'tender';
   if (providerKey === 'openfda') return 'regulatory';
   if (providerKey === 'public_web' || providerKey === 'streaming_website') return 'homepage';
-  return 'directory';
+  return null;
 }
 
 function safeHttpsSourceUrlForChannel(raw: string | null | undefined): string | undefined {
@@ -260,21 +260,23 @@ export async function materializeRawCompanies(
       });
     }
 
-    // PR-2（规格 §4.2.3 #4）：物化晋升时将 `social_links`（subject_verified=true）与
-    // `unverified_social_links`（subject_verified=false）一并投影进 `company_contact_channel`（SAVEPOINT 隔离）。
-    const rawVerifiedSocials = Array.isArray(canonicalAttributes.social_links)
-      ? canonicalAttributes.social_links.filter((u): u is string => typeof u === 'string')
+    // PR-2 + N5 B6：物化晋升时只投影**本次 raw 观察自带的** `currentAttributes.social_links` 与
+    // `currentAttributes.unverified_social_links`（绝不遍历合并后的历史属性），且仅限已知 provider 映射；
+    // 未知 provider 返回 null 并跳过投影，绝不伪造 source_type='directory' 或串写历史链接的来源 URL。
+    const rawVerifiedSocials = Array.isArray(currentAttributes.social_links)
+      ? currentAttributes.social_links.filter((u): u is string => typeof u === 'string')
       : [];
-    const rawUnverifiedSocials = Array.isArray(canonicalAttributes.unverified_social_links)
-      ? canonicalAttributes.unverified_social_links.filter((u): u is string => typeof u === 'string')
+    const rawUnverifiedSocials = Array.isArray(currentAttributes.unverified_social_links)
+      ? currentAttributes.unverified_social_links.filter((u): u is string => typeof u === 'string')
       : [];
+    const channelSourceType = sourceTypeForRawProvider(raw.providerKey);
     const socialChannelDelegate = (tx as { companyContactChannel?: { upsert?: unknown } })
       .companyContactChannel;
     if (
+      channelSourceType !== null &&
       (rawVerifiedSocials.length > 0 || rawUnverifiedSocials.length > 0) &&
       typeof socialChannelDelegate?.upsert === 'function'
     ) {
-      const channelSourceType = sourceTypeForRawProvider(raw.providerKey);
       const isOwnWebsiteProvider =
         raw.providerKey === 'public_web' || raw.providerKey === 'streaming_website';
       const channelSourceUrl = safeHttpsSourceUrlForChannel(raw.sourceUrl);

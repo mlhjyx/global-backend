@@ -4870,27 +4870,37 @@ function extractLocalLabelForAnchor(anchor: Element, container: Element | null):
   if (cls) parts.push(cls);
 
   const prev = readTrailingTrimmedText(anchor.previousSibling, 36);
-  if (prev) parts.push(prev);
   const prevEl = anchor.previousElementSibling;
+  let prevElText = '';
   if (prevEl && prevEl.localName !== 'a') {
     const prevNorm = getNormTextBounded(prevEl, 40);
     if (prevNorm) {
-      const prevElText =
+      const candidate =
         getRawTextLenBounded(prevEl, 120) <= 120 ? (prevEl.textContent ?? '').trim() : prevNorm;
-      if (prevElText && prevElText.length <= 40) parts.push(prevElText);
+      if (candidate && candidate.length <= 40) prevElText = candidate;
     }
   }
 
+  let parentText: string | null = null;
   if (
     anchor.parentElement &&
     anchor.parentElement !== container &&
     getDescAnchorCount(anchor.parentElement) <= 1
   ) {
-    const parentText = getNormTextBounded(anchor.parentElement, 90);
-    if (parentText !== null) parts.push(parentText);
+    parentText = getNormTextBounded(anchor.parentElement, 90);
   }
+  const parentNormLow = parentText ? parentText.toLowerCase() : '';
+  if (prev && (!parentNormLow || !parentNormLow.includes(prev.toLowerCase()))) {
+    parts.push(prev);
+  }
+  if (prevElText && (!parentNormLow || !parentNormLow.includes(prevElText.toLowerCase()))) {
+    parts.push(prevElText);
+  }
+  if (parentText !== null) parts.push(parentText);
   const ownText = getNormTextBounded(anchor, 60);
-  if (ownText !== null) parts.push(ownText);
+  if (ownText !== null && (!parentNormLow || !parentNormLow.includes(ownText.toLowerCase()))) {
+    parts.push(ownText);
+  }
   return parts.join(' ');
 }
 
@@ -9976,6 +9986,13 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           isDirectOrMobile: item.isDirectOrMobile,
         });
       }
+      routePhoneCandidateByEvidence({
+        parsed: item.parsed,
+        phoneCtx: null,
+        nearPersonOrAmbiguous: true,
+        pageLocationOverride: 'person_card',
+        sourcePath: 'shared_extractor_stage3_unverified',
+      });
     }
     const seenWaInRow = new Set<string>();
     for (const waCand of uWhatsapps) {
@@ -9985,10 +10002,32 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       seenWaInRow.add(wk);
       whatsappCardCounts.set(wk, (whatsappCardCounts.get(wk) ?? 0) + 1);
       if (!whatsappRawByKey.has(wk)) whatsappRawByKey.set(wk, waCand.value);
+      if (waCand.value.startsWith('+')) {
+        const cred = computeCredibilityForScope({
+          scope: 'UNVERIFIED',
+          pageLocation: 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          labelStatus: 'icon_only',
+        });
+        pushPublishedNumber({
+          channel: 'whatsapp',
+          value: waCand.value,
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: 'icon_only',
+          pageLocation: 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          sourceUrl: input.pageUrl,
+          messagingSourceContext: 'generic_page_text',
+        });
+      }
     }
   }
 
-  // 汇总所有处于模糊/未验证人员容器内的非总机号码，供阶段 3B 派生 IM 归属追踪使用
+  // 汇总所有处于模糊/未验证人员容器内的非总机号码，供阶段 3B 派生 IM 归属追踪使用，
+  // 同时将其作为 UNVERIFIED（whitelist_fallback）送入加密候选（若归属到具名自然人则由末尾统一扣减），防止姓名不可解析时丢号。
   for (const ambEl of ambiguousPersonContainers) {
     budget.tick('stage3_ambiguous');
     if (isInsideConsumedZone(ambEl)) continue;
@@ -9998,11 +10037,39 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       new Set<Element>(),
     );
     for (const item of ambPhones) {
-      if (!item.isSwitchboard) personalOrDroppedPhoneE164s.add(item.parsed.e164);
+      if (!item.isSwitchboard) {
+        personalOrDroppedPhoneE164s.add(item.parsed.e164);
+        routePhoneCandidateByEvidence({
+          parsed: item.parsed,
+          phoneCtx: null,
+          nearPersonOrAmbiguous: true,
+          pageLocationOverride: 'person_card',
+          sourcePath: 'shared_extractor_stage3_ambiguous',
+        });
+      }
     }
     for (const waCand of ambWas) {
       if (!waCand.isCompanyLabeled && waCand.value.startsWith('+')) {
         personalOrDroppedPhoneE164s.add(waCand.value);
+        const cred = computeCredibilityForScope({
+          scope: 'UNVERIFIED',
+          pageLocation: 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          labelStatus: 'icon_only',
+        });
+        pushPublishedNumber({
+          channel: 'whatsapp',
+          value: waCand.value,
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: 'icon_only',
+          pageLocation: 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          sourceUrl: input.pageUrl,
+          messagingSourceContext: 'generic_page_text',
+        });
       }
     }
   }
