@@ -56,7 +56,7 @@
 
 官网号码先归属当前空间的公司。原页能确认唯一员工时记到该人员名下，并单独保存分机。同一号码兼作公司热线时保留人员归属，标记 `alsoCompanyHotline`。同一人卡片在页首、页尾或移动版重复出现只算一人。不同员工具名共用同一号码和分机时，号码归公司。只有官网公布事实、缺少归属依据的号码进入「未核实」栏。
 
-号码记录保留公司、归属状态、原页标签、来源及页面位置、发现时间、判定方法、可信度。公司热线和未核实号码按空间加密。具备 `acquisition:read` 和 `contact-discovery:read` 的账号可从公司详情读取这些字段。同时具备 `acquisition:write` 和 `contact-discovery:read` 的人员可通过 `POST /canonical-companies/{id}/published-numbers/{numberId}/assign-contact` 把号码标注给同公司员工。归属、联系点和访问审计一起提交。已合并的旧联系人不能再被选为归属人。
+号码记录保留公司、归属状态、原页标签、来源及页面位置、发现时间、判定方法、可信度。公司热线和未核实号码按空间加密。具备 `acquisition:read` 和 `contact-discovery:read` 的账号可从公司详情读取这些字段。已有 `unifiedContactMethods` 提供公司和人员渠道，`publishedNumbers` 提供公布栏及对应的归属证据。同时具备 `acquisition:write` 和 `contact-discovery:read` 的人员可通过 `POST /canonical-companies/{id}/published-numbers/{numberId}/assign-contact` 把号码标注给同公司员工。归属、联系点和访问审计一起提交。已合并的旧联系人不能再被选为归属人。
 
 列表和线索包的 `published_number_summary` 提供可用公司热线数和未核实号码数。公司热线的可达性分项为 0.35，未核实号码为 0，推荐仍依既有资格判断与总分门槛。公布栏的号码原值只出现在有读取权限的详情。初次和刷新交付事件沿用原有格式。本空间同号的电话和 WhatsApp 之间同步停联状态。停联后仍保留来源、允许再次采集和授权查看，触达动作由当前状态约束。
 

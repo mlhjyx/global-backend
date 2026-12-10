@@ -11827,8 +11827,7 @@
                                 "type": "string",
                                 "enum": [
                                   "PERSON",
-                                  "COMPANY",
-                                  "PUBLISHED_NUMBER"
+                                  "COMPANY"
                                 ]
                               },
                               "companyId": {

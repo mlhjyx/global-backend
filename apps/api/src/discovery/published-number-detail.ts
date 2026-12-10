@@ -222,8 +222,5 @@ export async function readCanonicalContactMethods(
     fieldClasses: [...(contacts.length ? fieldClassesForContacts(contacts) : []), 'published_number'],
     subjectCount: contacts.length + publishedNumbers.length,
   });
-  const publishedMethods = publishedNumbers.map(
-    ({ outreachPhoneE164: _outreachPhoneE164, ...method }) => method,
-  );
-  return { publishedNumbers, unifiedContactMethods: [...methods, ...publishedMethods] };
+  return { publishedNumbers, unifiedContactMethods: methods };
 }

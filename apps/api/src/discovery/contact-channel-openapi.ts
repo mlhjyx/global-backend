@@ -203,7 +203,6 @@ export const DETAIL_CONTACT_METHOD_SCHEMA = {
   properties: {
     ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES,
     id: { type: 'string', format: 'uuid', description: '公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供' },
-    scope: { type: 'string', enum: ['PERSON', 'COMPANY', 'PUBLISHED_NUMBER'] },
   },
 } as const;
 
