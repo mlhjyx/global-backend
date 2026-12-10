@@ -22,6 +22,7 @@ import { loadCompanyOverviewPublication } from '../discovery/website-profile/com
 import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { loadLeadChannelViews } from './lead-channel-views';
 import { annotateContactsWithSuppression } from '../discovery/company-channels';
+import { isMergedContactPlaceholder } from '../discovery/providers/contact-quality-filter';
 import { isReachablePersonalContactPointType } from '../discovery/contact-channel-types';
 import { loadCompanySignalsForLead } from '../signals/enrichment-signal-projection';
 import { isOutcomeReasonCode, isRejectReasonCode, REJECT_REASON_CODES } from './reason-codes';
@@ -242,11 +243,10 @@ export class LeadService {
       if (company) {
         await this.assertProductProvenance(tx, [company.id, ...company.contacts.map((contact) => contact.id)]);
       }
-      const derivedPendingIds = company
-        ? await loadEmailDerivedNamePendingContactIds(tx, company.contacts.map((contact) => contact.id))
-        : new Set<string>();
+      const visibleContacts = company?.contacts.filter((contact) => !isMergedContactPlaceholder(contact)) ?? [];
+      const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(tx, visibleContacts.map((contact) => contact.id));
       const annotatedContacts = company
-        ? await annotateContactsWithSuppression(tx, company.contacts, undefined, company)
+        ? await annotateContactsWithSuppression(tx, visibleContacts, undefined, company)
         : [];
       const companyWithReviewFlags = company
         ? {
@@ -259,6 +259,24 @@ export class LeadService {
         : null;
       return { ...lead, company: companyWithReviewFlags };
     });
+  }
+
+  private async hasBoundPersonalArtifacts(
+    tx: Prisma.TransactionClient, workspaceId: string, companyId: string, mergedContactIds: string[],
+  ): Promise<boolean> {
+    const [row] = await tx.$queryRaw<Array<{ bound: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM public.find_workspace_generic_operation_artifacts_by_subject_v1(
+          ${workspaceId}::uuid, 'company', ${companyId}::uuid
+        )
+      ) OR EXISTS (
+        SELECT 1 FROM unnest(${mergedContactIds}::uuid[]) AS contact(id)
+        CROSS JOIN LATERAL public.find_workspace_generic_operation_artifacts_by_subject_v1(
+          ${workspaceId}::uuid, 'contact', contact.id
+        )
+      ) AS bound
+    `;
+    return row.bound;
   }
 
   /** 产品读一律拒绝历史合成来源（get / package / decide 共用同一条规则与错误码）。 */
@@ -625,6 +643,7 @@ export class LeadService {
             entityId: true,
             providerKey: true,
             license: true,
+            dataClass: true,
             field: true,
             fetchedAt: true,
             rawRecordId: true,
@@ -679,7 +698,8 @@ export class LeadService {
             })
             .map((contact) => contact.id),
         );
-        const deliverableContacts = company.contacts.filter((contact) => !suppressedContactIds.has(contact.id));
+        const unsuppressedContacts = company.contacts.filter((contact) => !suppressedContactIds.has(contact.id));
+        const deliverableContacts = unsuppressedContacts.filter((contact) => !isMergedContactPlaceholder(contact));
         const hasDeliverableReachability = deliverableContacts.some((contact) =>
           contact.contactPoints.some(
             (point) =>
@@ -704,10 +724,18 @@ export class LeadService {
 
         // Suppression/DataRights 必须先于任何会抛错的下游门。命中禁联时先提交公司派生状态与
         // append-only DENY 审计，再由事务外转换为 409；否则 sanctions 异常会回滚禁联状态修复和审计。
+        // A retired row may still have protected evidence or a bound personal-data artifact.
+        let hasPersonalData = deliverableContacts.length > 0;
+        if (!hasPersonalData && unsuppressedContacts.length > 0) {
+          const mergedIds = unsuppressedContacts.map((contact) => contact.id);
+          const relevantIds = new Set([company.id, ...mergedIds]);
+          hasPersonalData = evidenceRows.some((row) => relevantIds.has(row.entityId) && row.dataClass === 'red') ||
+            await this.hasBoundPersonalArtifacts(tx, ctx.workspaceId, company.id, mergedIds);
+        }
         const rightsCtx = storageRightsContextForLead({
           country: effectiveCompany.country,
           status: effectiveCompany.status,
-          hasNamedContacts: effectiveCompany.contacts.length > 0,
+          hasNamedContacts: hasPersonalData,
         });
         const rights = this.dataRights.evaluate(rightsCtx);
         if (!rights.allowed) {
@@ -868,8 +896,7 @@ export class LeadService {
             aggregateType: 'Lead',
             aggregateId: leadId,
             schemaVersion: LEAD_QUALIFIED_SCHEMA_VERSION,
-            // 分级按内容定（H）：含具名人 refs → RESTRICTED（后续保留/删除策略挂此级）。
-            privacyClassification: classifyLeadQualified(snapshot),
+            privacyClassification: classifyLeadQualified(snapshot, hasPersonalData),
             payload: snapshot as unknown as Prisma.InputJsonValue,
           },
         });
