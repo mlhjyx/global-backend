@@ -59,8 +59,6 @@ export const PII_PURPOSE = Object.freeze({
   DIRECTORY_CARD_DETAIL_CONTACTS: 'DirectoryCardDetail.contacts',
   /** A23：discovery_v3_operation.result 个人信息投影整包密文（每租户 HKDF DEK，随机 IV）。 */
   DISCOVERY_V3_OPERATION_RESULT: 'DiscoveryV3Operation.result',
-  /** A23：discovery_v3_operation_pii_ref 租户盲索引键（按人擦除/屏蔽/退订定位用）。 */
-  DISCOVERY_V3_OPERATION_SUBJECT_KEY: 'DiscoveryV3Operation.subjectKey',
 } as const);
 
 export type PlatformPiiScope =

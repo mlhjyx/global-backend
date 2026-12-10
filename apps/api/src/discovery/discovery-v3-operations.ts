@@ -1,5 +1,3 @@
-import { scrubNewOperationResult } from '../compliance/operation-result-erasure';
-import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { randomUUID } from 'node:crypto';
 import { Prisma, type DiscoveryV3Operation } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -16,16 +14,12 @@ import type { DiscoveryV3ResultLink } from '../durable-results/discovery-v3-oper
 import { isTypedProjectionSchema } from '../durable-results/durable-result-strategy';
 import { parseGenericOperationProjection, projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
 import {
-  extractOperationProjectionSubjectRefs,
+  isLegacyOperationSummary,
   isPiiModelTaskId,
-  isDigestOnlyPageProjection,
-  isPiiOperationProjectionSchema,
-  operationResultSha256,
-  isRedactedRepairDraftProjection,
+  isPiiOperationResult,
   isSealedOperationProjection,
-  readOperationProjection,
+  operationResultSha256,
   unsealOperationProjection,
-  sealOperationProjection,
 } from '../compliance/operation-result-pii';
 import { legacyPlaintextReadAllowed } from '../compliance/pii-crypto';
 import type { ProviderCompanyRecord } from './provider-contract';
@@ -280,8 +274,9 @@ function nativeResultSchemaAllowed(
   if (projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA) {
     const data = projection.data as { draftJson?: unknown; provider?: unknown; model?: unknown } | null;
     return projection.kind === 'model' && method === 'generateStructured' && operation.ordinal === 1 &&
-      data !== null && typeof data.draftJson === 'string' && data.draftJson.length <= 32_768 &&
-      typeof data.provider === 'string' && typeof data.model === 'string';
+      (isSealedOperationProjection(projection) ||
+        (data !== null && typeof data.draftJson === 'string' && data.draftJson.length <= 32_768 &&
+          typeof data.provider === 'string' && typeof data.model === 'string'));
   }
   if (projection.schema === DISCOVERY_V3_LOCAL_COMPANY_QUERY) {
     return projection.kind === 'tool' && action === CHANNEL_CATALOG_LOCAL_PRODUCER && method === 'local-query';
@@ -304,9 +299,9 @@ function checkedResult(row: DiscoveryV3Operation): GenericOperationProjection | 
     return reject('DISCOVERY_V3_OPERATION_CONFLICT');
   }
   if (
-    isPiiOperationProjectionSchema(checked.schema) &&
+    isPiiOperationResult(checked.schema, row.action) &&
     !isSealedOperationProjection(checked) &&
-    !isDigestOnlyPageProjection(checked) &&
+    !isLegacyOperationSummary(checked) &&
     !legacyPlaintextReadAllowed()
   ) {
     return reject('DISCOVERY_V3_OPERATION_CONFLICT');
@@ -462,25 +457,6 @@ async function persistReceipt(
       cost: effectiveObservation.cost, usage: effectiveObservation.usage, model: receipt.model ?? row.model,
     },
   });
-  if (
-    receipt.outcome === 'SUCCEEDED' &&
-    receipt.result &&
-    isSealedOperationProjection(receipt.result)
-  ) {
-    const { inner, phoneCountryHint } = readOperationProjection(receipt.result, row.workspaceId);
-    const refs = extractOperationProjectionSubjectRefs(inner, row.workspaceId, phoneCountryHint);
-    if (refs.length > 0) {
-      await tx.discoveryV3OperationPiiRef.createMany({
-        data: refs.map((ref) => ({
-          workspaceId: row.workspaceId,
-          operationId: row.id,
-          subjectKind: ref.subjectKind,
-          blindKey: ref.blindKey,
-        })),
-        skipDuplicates: true,
-      });
-    }
-  }
   if (digest !== supersedes) {
     await tx.discoveryV3CostRevision.create({ data: {
       workspaceId: row.workspaceId, operationId: row.id, digest, supersedes,
@@ -733,15 +709,14 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
     if (receipt.result) {
       try {
         const projection = parseGenericOperationProjection(receipt.result);
+        const sealed = isSealedOperationProjection(projection);
         if (receipt.outcome !== 'SUCCEEDED' || projection.kind !== input.kind.toLowerCase() ||
-            !nativeResultSchemaAllowed(projection, claim.operationId, input) ||
             (projection.schema === DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA) !== Boolean(commitArtifact) ||
-            (isPiiOperationProjectionSchema(projection.schema) && !isSealedOperationProjection(projection)) ||
-            (projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
-              isPiiModelTaskId(input.action) &&
-              !isRedactedRepairDraftProjection(projection))) {
+            isPiiOperationResult(projection.schema, input.action) !== sealed) {
           reject('DISCOVERY_V3_OPERATION_INVALID');
         }
+        const inner = sealed ? unsealOperationProjection(projection, command.workspaceId, input.action) : projection;
+        if (!nativeResultSchemaAllowed(inner, claim.operationId, input)) reject('DISCOVERY_V3_OPERATION_INVALID');
         result = projection;
       } catch {
         rejectedResult = true;
@@ -752,17 +727,6 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
       const row = await readOperation(tx, command, input, claim.operationId);
       if (typeof claim.proof !== 'string' || discoveryV3Digest(claim.proof) !== row.claimProofSha256) {
         return reject('DISCOVERY_V3_OPERATION_BINDING_MISMATCH');
-      }
-      if (result && isSealedOperationProjection(result)) {
-        await lockWorkspaceSuppressionPolicy(tx, command.workspaceId);
-        const { inner, phoneCountryHint } = readOperationProjection(result, command.workspaceId);
-        const sanitized = await scrubNewOperationResult(tx, command.workspaceId, inner, phoneCountryHint);
-        if (sanitized.digest !== inner.digest) {
-          result = sealOperationProjection(sanitized, command.workspaceId, {
-            resultSha256: operationResultSha256(result),
-            phoneCountryHint,
-          });
-        }
       }
       const usage = await gatewayReceiptUsage(tx, row, receipt);
       const persisted = await persistReceipt(tx, row, { ...receipt, ...(rejectedResult ? { outcome: 'FAILED' as const } : {}), result, usage }, await dbClock(tx));

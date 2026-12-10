@@ -3,7 +3,7 @@ import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence, traceLiveSear
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
 import {
-  isPiiOperationProjectionSchema,
+  isPiiOperationResult,
   operationResultSha256,
   sealOperationProjection,
   unsealOperationProjection,
@@ -279,19 +279,16 @@ export function discoveryV3ModelProvider(input: {
     const workerAttempt = scope.workerAttempt ?? 1;
     const claim = await scope.store.claim(scope.command, operation, workerAttempt);
     if (claim.status === 'REPLAY' && claim.result && claim.resultSha256 && context.durableResultSchema) {
-      const result = claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
-        ? restoreDiscoveryV3RepairDraft<T>(unsealOperationProjection(claim.result, context.workspaceId))
-        : (restoreModelResultFromReplay(
-            context.durableResultSchema,
-            unsealOperationProjection(claim.result, context.workspaceId),
-          ) as ModelResult<T>);
+      const projection = unsealOperationProjection(claim.result, context.workspaceId, operation.action);
+      const result = projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
+        ? restoreDiscoveryV3RepairDraft<T>(projection)
+        : (restoreModelResultFromReplay(context.durableResultSchema, projection) as ModelResult<T>);
       if (
         claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
         result.data !== null &&
         typeof result.data === 'object' &&
         (result.data as Record<string, unknown>).redacted === true &&
-        ((result.data as Record<string, unknown>).reason === 'UNVERIFIED_OUTPUT_REDACTED' ||
-          (result.data as Record<string, unknown>).reason === 'PII_SUBJECT_ERASED')
+        (result.data as Record<string, unknown>).reason === 'UNVERIFIED_OUTPUT_REDACTED'
       ) {
         throw new ProviderOutputError('STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED', result.usage, {
           reasonCode: 'STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED',
@@ -424,22 +421,16 @@ export function discoveryV3ModelProvider(input: {
           }
         }
       }
-      const redactRepairDraft =
-        requiresVerifiedTransform || isPiiOperationProjectionSchema(context.durableResultSchema);
       try {
-        const rawProjection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
-        projection = isPiiOperationProjectionSchema(rawProjection.schema)
-          ? sealOperationProjection(rawProjection, context.workspaceId, { phoneCountryHint: context.piiPhoneCountryHint })
-          : rawProjection;
+        projection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
       } catch {
         // R3: On ordinal=1 of generateStructured, persist a bounded repair draft so RouterModelGateway
         // can run its single bounded schema/task-gate repair (ordinal=2) instead of aborting early.
         if (method === 'generateStructured' && operation.ordinal === 1) {
           try {
-            if (redactRepairDraft) {
-              // B2 + A23: Never persist unverified raw output plaintext for personal-data or
-              // verified-only tasks; store only SHA-256 hash + length stats in DB and keep the raw
-              // draft in memory solely for the immediate in-process ordinal=2 schema repair call.
+            if (requiresVerifiedTransform) {
+              // Verified-only tasks keep raw output in memory for the immediate schema repair.
+              // Their existing replay contract persists only a digest and counts.
               projection = projectRedactedDiscoveryV3RepairDraft(
                 result,
                 schemaCheck?.errors?.length ?? 1,
@@ -458,6 +449,14 @@ export function discoveryV3ModelProvider(input: {
           await settle('FAILED', result.usage, result.model, undefined, false, evidence, result.webSearch);
           throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');
         }
+      }
+    }
+    if (projection && isPiiOperationResult(projection.schema, operation.action)) {
+      try {
+        projection = sealOperationProjection(projection, context.workspaceId);
+      } catch {
+        await settle('FAILED', result.usage, result.model, undefined, false, evidence, result.webSearch);
+        throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');
       }
     }
     await settle('SUCCEEDED', returnedResult.usage, returnedResult.model, projection, false, evidence, returnedResult.webSearch);

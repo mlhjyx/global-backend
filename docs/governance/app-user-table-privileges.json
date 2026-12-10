@@ -290,11 +290,6 @@
       "SELECT",
       "UPDATE"
     ],
-    "discovery_v3_operation_pii_ref": [
-      "DELETE",
-      "INSERT",
-      "SELECT"
-    ],
     "discovery_v3_raw_link": [
       "INSERT",
       "SELECT"

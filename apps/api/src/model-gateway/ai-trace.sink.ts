@@ -164,15 +164,15 @@ export class AiTraceSink {
         : undefined;
     const personalTask = isPiiModelTaskId(entry.task);
     const boundedWebSearch =
-      !personalTask && entry.webSearch !== undefined
+      entry.webSearch !== undefined
         ? boundWebSearchProvenance(entry.webSearch)
         : undefined;
     const effectiveWebSearchRequests =
-      boundedWebSearch?.webSearchRequests ?? entry.webSearchRequests ?? entry.webSearch?.webSearchRequests;
+      boundedWebSearch?.webSearchRequests ?? entry.webSearchRequests;
     const effectiveSearchActionRequests =
       boundedWebSearch?.searchActionRequests ?? entry.webSearchActionRequests;
     const webSearchMeta =
-      boundedWebSearch !== undefined
+      boundedWebSearch !== undefined && !personalTask
         ? { webSearch: boundedWebSearch }
         : typeof effectiveWebSearchRequests === 'number' &&
             Number.isSafeInteger(effectiveWebSearchRequests) &&

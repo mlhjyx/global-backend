@@ -1368,7 +1368,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
       throw new Error("MODEL_RESULT_REPLAY_INVALID");
     }
 
-    const people = rawPeopleArr.slice(0, 64).map((person) => {
+    const people = rawPeopleArr.map((person) => {
       const rec = ownDataRecord(
         person,
         [
@@ -1390,7 +1390,6 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
         throw new Error("MODEL_RESULT_REPLAY_INVALID");
       }
       const phones = denseArray(field(rec, "phones"))
-        .slice(0, 16)
         .map((ph) => {
           const pr = ownDataRecord(
             ph,
@@ -1416,7 +1415,6 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           };
         });
       const additionalPoints = denseArray(field(rec, "additionalPoints"))
-        .slice(0, 16)
         .map((pt) => {
           const ptr = ownDataRecord(
             pt,
@@ -1458,7 +1456,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
       };
     });
 
-    const companyItems = rawCompanyArr.slice(0, 128).map((item) => {
+    const companyItems = rawCompanyArr.map((item) => {
       const rec = ownDataRecord(
         item,
         [
@@ -1509,7 +1507,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
       };
     });
 
-    const unclearItems = rawUnclearArr.slice(0, 128).map((item) => {
+    const unclearItems = rawUnclearArr.map((item) => {
       const rec = ownDataRecord(
         item,
         ["kind", "value", "phoneExt", "fromPersonContext", "isCompanyUnclearPhone", "fromVeto"],

@@ -36,8 +36,6 @@ export interface CompanyDiscoveryQuery {
  */
 export interface ExecutionContext {
   readonly signal?: AbortSignal;
-  /** First-party site country, used only for encrypted result phone matching. */
-  readonly piiPhoneCountryHint?: string;
   /** Trusted Run2 callback: freeze each company's one manufacturer lookup/fetch operation identity before dispatch. */
   admitManufacturerProbe?: (phase: 'lookup' | 'fetch', identitySha256: string) => Promise<boolean>;
   manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2';

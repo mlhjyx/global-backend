@@ -44,8 +44,6 @@ export interface AiContext {
   modelIdentitySubstitutes?: readonly string[];
   /** Registered typed durable-result schema for model replay. */
   durableResultSchema?: TypedProjectionSchema;
-  /** First-party company country for matching local numbers in a sealed result. */
-  piiPhoneCountryHint?: string;
   /** Collects only the closed ledger receipt for the actual domain transaction. */
   onDurableReceipt?: (
     producerId: string,

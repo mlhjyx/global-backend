@@ -128,8 +128,8 @@ export function projectGenericOperationResult(input: {
     ...base,
     digest: createHash('sha256').update(canonical(base)).digest('hex'),
   });
-  const sealed = data !== null && typeof data === 'object' &&
-    Object.hasOwn(data, 'piiEncoding') && (data as { piiEncoding?: unknown }).piiEncoding === 'enc:v2';
+  const encoding = data as { piiEncoding?: unknown; purpose?: unknown } | null;
+  const sealed = encoding?.piiEncoding === 'enc:v2' && encoding.purpose === 'DiscoveryV3Operation.result';
   if (
     Buffer.byteLength(canonical(projected), 'utf8') > (sealed ? MAX_SEALED_BYTES : MAX_BYTES) ||
     postgresJsonbTextUpperBoundBytes(projected) > (sealed ? MAX_SEALED_BYTES : MAX_POSTGRES_JSONB_TEXT_BYTES)

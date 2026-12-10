@@ -5,8 +5,8 @@ import {
 import { dirname } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
-  extractOperationProjectionSubjectRefs,
-  isRedactedRepairDraftProjection,
+  isPiiOperationResult,
+  isSealedOperationProjection,
   operationResultSha256,
   PII_MODEL_TASK_IDS,
   PII_OPERATION_PROJECTION_SCHEMAS,
@@ -15,21 +15,16 @@ import {
 import { decryptPii, encryptPii } from '../src/compliance/pii-crypto.js';
 import { parseGenericOperationProjection } from '../src/tools/generic-operation-projection.js';
 import { DISCOVERY_V3_REPAIR_DRAFT_SCHEMA } from '../src/durable-results/discovery-v3-operation-contract.js';
-import { lockWorkspaceSuppressionPolicy } from '../src/discovery/suppression-policy-lock.js';
-import { scrubBoundContactOperationResults } from '../src/compliance/operation-result-erasure.js';
-import { PrismaService } from '../src/prisma/prisma.service.js';
 
 const backupPurpose = 'DiscoveryV3Operation.backfillBackup';
 const journalFileErrors = new Set(['EEXIST', 'ENOENT', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'ELOOP', 'ENOTDIR', 'EISDIR', 'EIO']);
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const [mode, workspaceId, journalPath] = process.argv.slice(2);
-if (!['--dry-run', '--apply', '--rollback', '--erase-contact'].includes(mode ?? '') ||
+if (!['--dry-run', '--apply', '--rollback'].includes(mode ?? '') ||
   !workspaceId || !uuid.test(workspaceId) ||
   (mode !== '--dry-run' && !journalPath) ||
-  (mode === '--erase-contact'
-    ? !uuid.test(journalPath ?? '') || !process.env.APP_DATABASE_URL
-    : !process.env.DATABASE_URL)) {
-  console.error('usage: backfill-operation-result-pii.mts --dry-run|--apply|--rollback <workspace-uuid> [encrypted-journal-file], or --erase-contact <workspace-uuid> <contact-uuid>');
+  !process.env.DATABASE_URL) {
+  console.error('usage: backfill-operation-result-pii.mts --dry-run|--apply|--rollback <workspace-uuid> [encrypted-journal-file]');
   process.exit(2);
 }
 
@@ -37,7 +32,10 @@ const database = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
 const candidate = Prisma.sql`
   workspace_id = ${workspaceId}::uuid AND status = 'SUCCEEDED'
   AND result#>>'{data,piiEncoding}' IS DISTINCT FROM 'enc:v2'
-  AND result#>>'{data,result,data,data,replayPolicy}' IS DISTINCT FROM 'digest_only_no_pii'
+  AND (
+    result->>'schema' IS DISTINCT FROM 'discovery-extract-page-person-contacts/v1'
+    OR result#>>'{data,result,data,data,replayPolicy}' IS DISTINCT FROM 'digest_only_no_pii'
+  )
   AND (
     result->>'schema' = ANY(${[...PII_OPERATION_PROJECTION_SCHEMAS]}::text[])
     OR (result->>'schema' = ${DISCOVERY_V3_REPAIR_DRAFT_SCHEMA}
@@ -141,28 +139,26 @@ async function compareAndReplace(
   await tx.$executeRaw`SELECT set_config('app.discovery_v3_operation_pii_rewrite_id', '', true)`;
 }
 
+async function bindWorkspace(tx: Prisma.TransactionClient) {
+  const [principal] = await tx.$queryRaw<Array<{ owner: boolean }>>`
+    SELECT current_user = session_user AND current_user <> 'app_user'
+      AND current_user = pg_catalog.pg_get_userbyid(relowner) AS owner
+    FROM pg_catalog.pg_class WHERE oid = 'public.discovery_v3_operation'::regclass`;
+  if (!principal?.owner) throw new BackfillError('OWNER_REQUIRED');
+  await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
+}
+
 async function main() {
-  if (mode === '--erase-contact') {
-    const app = new PrismaService();
-    try {
-      return await app.withWorkspace(workspaceId!, (tx) =>
-        scrubBoundContactOperationResults(tx, workspaceId!, journalPath!),
-      { maxWait: 10_000, timeout: 30_000 });
-    } finally {
-      await app.$disconnect();
-    }
-  }
-  const principal = await database.$queryRaw<Array<{ owner: boolean }>>`
-    SELECT current_user = 'global' AND session_user = 'global' AS owner`;
-  if (!principal[0]?.owner) throw new BackfillError('OWNER_REQUIRED');
   if (mode === '--dry-run') {
-    const operations = await database.$queryRaw<Array<{ count: number }>>`
-      SELECT count(*)::integer AS count FROM public.discovery_v3_operation WHERE ${candidate}
-        AND (result->>'schema' <> ${DISCOVERY_V3_REPAIR_DRAFT_SCHEMA}
-             OR (result#>>'{data,draftJson}')::jsonb->'redacted' IS DISTINCT FROM 'true'::jsonb)`;
-    const cache = await database.$queryRaw<Array<{ count: number }>>`
-      SELECT count(*)::integer AS count FROM public.llm_extraction_cache WHERE ${cacheCandidate}`;
-    return { operations: operations[0]!.count, cacheRows: cache[0]!.count };
+    return database.$transaction(async (tx) => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      await bindWorkspace(tx);
+      const [operations] = await tx.$queryRaw<Array<{ count: number }>>`
+        SELECT count(*)::integer AS count FROM public.discovery_v3_operation WHERE ${candidate}`;
+      const [cache] = await tx.$queryRaw<Array<{ count: number }>>`
+        SELECT count(*)::integer AS count FROM public.llm_extraction_cache WHERE ${cacheCandidate}`;
+      return { operations: operations!.count, cacheRows: cache!.count };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   const path = journalPath!;
@@ -170,7 +166,10 @@ async function main() {
   let readyToCommit = false;
   try {
     return await database.$transaction(async (tx) => {
-      await lockWorkspaceSuppressionPolicy(tx, workspaceId!);
+      await bindWorkspace(tx);
+      // Serialize copies of this utility per workspace without taking the outreach policy lock.
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(
+        hashtextextended(${workspaceId}, 746544198))`;
       if (mode === '--rollback') {
         const journal = readJournal(path);
         const entries = journal.operations.map((entry) => {
@@ -193,25 +192,23 @@ async function main() {
         }
         for (const { entry, projection } of entries) {
           await compareAndReplace(tx, entry.id, entry.sealedDigest, projection);
-          await tx.discoveryV3OperationPiiRef.deleteMany({ where: { workspaceId, operationId: entry.id } });
         }
         readyToCommit = true;
         return { operations: entries.length, cacheRows: 0 };
       }
 
       await existingJournalStatus(tx, path);
-      const rows = await tx.$queryRaw<Row[]>`
-        SELECT id, result, result_sha256 AS "resultSha256"
+      const rows = await tx.$queryRaw<Array<Row & { action: string }>>`
+        SELECT id, action, result, result_sha256 AS "resultSha256"
         FROM public.discovery_v3_operation WHERE ${candidate}
         ORDER BY id FOR UPDATE`;
-      const rewrites = rows.flatMap((row) => {
-        const projection = parseGenericOperationProjection(row.result);
-        if (isRedactedRepairDraftProjection(projection)) return [];
-        if (operationResultSha256(projection) !== row.resultSha256) {
+      const rewrites = rows.map(({ id, action, result, resultSha256 }) => {
+        const projection = parseGenericOperationProjection(result);
+        if (!isPiiOperationResult(projection.schema, action) || isSealedOperationProjection(projection) ||
+            operationResultSha256(projection) !== resultSha256) {
           throw new BackfillError('RECEIPT_INTEGRITY');
         }
-        const sealed = sealOperationProjection(projection, workspaceId!);
-        return [{ row, projection, sealed }];
+        return { row: { id, result, resultSha256 }, projection, sealed: sealOperationProjection(projection, workspaceId!) };
       });
       const [transaction] = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT pg_catalog.pg_current_xact_id()::text AS id`;
@@ -233,13 +230,6 @@ async function main() {
       syncJournalDirectory(path);
       for (const { row, projection, sealed } of rewrites) {
         await compareAndReplace(tx, row.id, projection.digest, sealed);
-        const refs = extractOperationProjectionSubjectRefs(projection, workspaceId!);
-        if (refs.length) {
-          await tx.discoveryV3OperationPiiRef.createMany({
-            data: refs.map((ref) => ({ ...ref, workspaceId: workspaceId!, operationId: row.id })),
-            skipDuplicates: true,
-          });
-        }
       }
       const cacheRows = await tx.$executeRaw`DELETE FROM public.llm_extraction_cache WHERE ${cacheCandidate}`;
       readyToCommit = true;
