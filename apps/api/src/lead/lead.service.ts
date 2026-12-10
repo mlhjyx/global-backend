@@ -191,7 +191,10 @@ export class LeadService {
             where: { id: { in: visible.map((lead) => lead.canonicalCompanyId) } },
             select: { id: true, name: true, domain: true, country: true, industry: true, employeeCount: true, status: true, attributes: true, dedupeKey: true, contactDiscoveryAttemptedAt: true },
           });
-          const views = await loadLeadChannelViews(tx, ctx.workspaceId, companies, ctx.scopes?.includes('personal-data:read') === true);
+          const views = await loadLeadChannelViews(
+            tx, ctx.workspaceId, companies, ctx.scopes?.includes('personal-data:read') === true,
+            { includePublishedNumberSummary: true },
+          );
           const evidenceRows = companies.length
             ? await tx.fieldEvidence.findMany({
                 where: { entityType: 'company', entityId: { in: companies.map((company) => company.id) } },
@@ -369,7 +372,7 @@ export class LeadService {
       // 与 get()/decide() 同一条规则：联系人的证据行也算在内（valid_until 同样用它们）。
       const contactIds = contacts.map((contact) => contact.id);
       await this.assertProductProvenance(tx, [company.id, ...contactIds]);
-      const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false);
+      const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false, { includePublishedNumberSummary: true });
       const channels = views.get(company.id)!;
       const facts = await this.loadDeliveryFacts(tx, company);
       const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, company);
@@ -395,6 +398,7 @@ export class LeadService {
         companyChannels: undeliverable ? [] : channels.companyChannels,
         socialProfiles: channels.socialProfiles,
         unifiedContactMethods: undeliverable ? [] : channels.unifiedContactMethods,
+        publishedNumberSummary: channels.summary.published_number_summary,
         companySignals: facts.companySignals,
         omitSocials: undeliverable,
         allowedCompanyWebsiteUrls: allowedUrls,

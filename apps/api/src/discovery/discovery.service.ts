@@ -1,3 +1,6 @@
+import { readCanonicalContactMethods } from './published-number-detail';
+import { claimPublishedNumber, type PublishedNumberTarget } from './published-number-claim';
+import { isMergedContactPlaceholder } from './providers/contact-quality-filter';
 import { readRunEmailCounts } from './streaming/run-email-counts';
 import { readStreamingRunProgress } from './streaming/streaming-progress';
 import { readFinderStops } from './finder-stop-diagnostics';
@@ -11,7 +14,6 @@ import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
 import {
   annotateContactsWithSuppression,
-  buildUnifiedCompanyContactMethods,
   filterDecisionMakerContacts,
   loadCanonicalCompanyChannels,
 } from './company-channels';
@@ -391,30 +393,41 @@ export class DiscoveryService {
         });
       }
       const derivedPendingIds = emailDerivedNamePendingContactIdsFromEvidence(evidence);
-      const contactsWithReviewFlags = company.contacts.map((contact) => ({
+      const mergedIds = new Set(company.contacts.filter(isMergedContactPlaceholder).map(c => c.id));
+      const contactsWithReviewFlags = company.contacts.filter(c => !mergedIds.has(c.id)).map((contact) => ({
         ...contact,
         nameDerivedPendingReview: derivedPendingIds.has(contact.id),
       }));
-      const { activeSuppressions, ...channels } = await loadCanonicalCompanyChannels(tx, company);
+      const sanctionsHold = !!await tx.sanctionsScreeningResult.findFirst({
+        where: { workspaceId: ctx.workspaceId, canonicalCompanyId: company.id,
+          status: 'potential_match', reviewState: { not: 'cleared_false_positive' } },
+        select: { id: true },
+      });
+      const { activeSuppressions, storedChannels, numberBlock, ...channels } =
+        await loadCanonicalCompanyChannels(tx, company, sanctionsHold);
       const annotatedContacts = await annotateContactsWithSuppression(
         tx,
         filterDecisionMakerContacts(contactsWithReviewFlags),
         activeSuppressions,
-        company,
+        company, sanctionsHold,
       );
-      const unifiedContactMethods = buildUnifiedCompanyContactMethods({
-        company,
+      const detail = await readCanonicalContactMethods(tx, ctx, {
+        company, storedChannels, numberBlock,
         companyChannels: channels.contactChannels,
         contacts: annotatedContacts,
         suppressions: activeSuppressions,
       });
       return {
         company: { ...company, contacts: annotatedContacts },
-        evidence,
+        evidence: evidence.filter(e => !mergedIds.has(e.entityId)),
         ...channels,
-        unifiedContactMethods,
+        ...detail,
       };
-    });
+    }, { isolationLevel: 'RepeatableRead' });
+  }
+
+  assignPublishedNumberContact(ctx: RequestContext, companyId: string, numberId: string, target: PublishedNumberTarget) {
+    return this.prisma.withWorkspace(ctx.workspaceId, tx => claimPublishedNumber(tx, ctx, companyId, numberId, target));
   }
 
   /**

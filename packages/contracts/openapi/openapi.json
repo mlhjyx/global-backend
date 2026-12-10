@@ -11498,6 +11498,298 @@
                             }
                           }
                         },
+                        "publishedNumbers": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "scope",
+                              "companyId",
+                              "companyName",
+                              "companyCountry",
+                              "contactId",
+                              "personFullName",
+                              "personTitle",
+                              "buyingRole",
+                              "affiliationStatus",
+                              "channel",
+                              "value",
+                              "phoneType",
+                              "phoneExt",
+                              "emailType",
+                              "actionHref",
+                              "copyValue",
+                              "sourceUrl",
+                              "sourceType",
+                              "acquisitionMethod",
+                              "firstSeenAt",
+                              "lastSeenAt",
+                              "verificationState",
+                              "subjectVerified",
+                              "suppression",
+                              "outreachMode",
+                              "publishedCategory",
+                              "unassignedReason",
+                              "roleStatus",
+                              "labelStatus",
+                              "rawLabel",
+                              "pageLocation",
+                              "attributionMethod",
+                              "credibilityTier",
+                              "confidence",
+                              "alsoCompanyHotline",
+                              "id"
+                            ],
+                            "properties": {
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "PUBLISHED_NUMBER"
+                                ]
+                              },
+                              "companyId": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "companyName": {
+                                "type": "string"
+                              },
+                              "companyCountry": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "contactId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              },
+                              "personFullName": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "personTitle": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "buyingRole": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "affiliationStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "channel": {
+                                "type": "string",
+                                "enum": [
+                                  "phone",
+                                  "whatsapp",
+                                  "wechat",
+                                  "telegram",
+                                  "line",
+                                  "zalo",
+                                  "viber",
+                                  "kakao"
+                                ]
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "phoneType": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phoneExt": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "emailType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actionHref": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copyValue": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceUrl": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "acquisitionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "firstSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "lastSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "verificationState": {
+                                "type": "string",
+                                "enum": [
+                                  "VALID",
+                                  "UNVERIFIED",
+                                  "RISKY",
+                                  "INVALID"
+                                ]
+                              },
+                              "subjectVerified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "scope",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "channel",
+                                      "contact",
+                                      "company",
+                                      "domain"
+                                    ],
+                                    "nullable": true
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              "outreachMode": {
+                                "type": "string",
+                                "enum": [
+                                  "BLOCKED",
+                                  "MANUAL_DIRECT"
+                                ]
+                              },
+                              "publishedCategory": {
+                                "type": "string",
+                                "enum": [
+                                  "COMPANY_HOTLINE",
+                                  "UNVERIFIED"
+                                ]
+                              },
+                              "unassignedReason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "roleStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "labelStatus": {
+                                "type": "string",
+                                "enum": [
+                                  "explicit_label",
+                                  "icon_only",
+                                  "no_label_on_page"
+                                ]
+                              },
+                              "rawLabel": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "pageLocation": {
+                                "type": "string",
+                                "enum": [
+                                  "header",
+                                  "document_footer",
+                                  "impressum_body",
+                                  "floating_widget",
+                                  "json_ld",
+                                  "person_card",
+                                  "contact_table",
+                                  "branch_or_dept_block",
+                                  "body_text",
+                                  "image_ocr",
+                                  "structured_api_field",
+                                  "search_snippet",
+                                  "customer_import"
+                                ]
+                              },
+                              "attributionMethod": {
+                                "type": "string",
+                                "enum": [
+                                  "json_ld_structured",
+                                  "dom_explicit_label",
+                                  "dom_shared_deduction",
+                                  "model_verified",
+                                  "model_unclear_quarantine",
+                                  "whitelist_fallback_quarantine",
+                                  "image_ocr_verified",
+                                  "structured_source_api",
+                                  "social_xray",
+                                  "customer_import",
+                                  "operator_manual"
+                                ]
+                              },
+                              "credibilityTier": {
+                                "type": "string",
+                                "enum": [
+                                  "VERIFIED",
+                                  "HIGH",
+                                  "MEDIUM",
+                                  "LOW"
+                                ]
+                              },
+                              "confidence": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 100
+                              },
+                              "alsoCompanyHotline": {
+                                "type": "boolean"
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "outreachPhoneE164": {
+                                "type": "string",
+                                "nullable": true,
+                                "pattern": "^\\+[1-9][0-9]{6,14}$",
+                                "description": "本条号码用于实时停联检查的 E.164 值，纯句柄为 null"
+                              }
+                            }
+                          }
+                        },
                         "unifiedContactMethods": {
                           "type": "array",
                           "description": "公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出",
@@ -11535,7 +11827,8 @@
                                 "type": "string",
                                 "enum": [
                                   "PERSON",
-                                  "COMPANY"
+                                  "COMPANY",
+                                  "PUBLISHED_NUMBER"
                                 ]
                               },
                               "companyId": {
@@ -11682,6 +11975,56 @@
                                   "PROFILE_VIEW_ONLY",
                                   "BLOCKED"
                                 ]
+                              },
+                              "publishedCategory": {
+                                "type": "string",
+                                "enum": [
+                                  "COMPANY_HOTLINE",
+                                  "UNVERIFIED"
+                                ],
+                                "nullable": true
+                              },
+                              "unassignedReason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "roleStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "labelStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "rawLabel": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "pageLocation": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "attributionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "credibilityTier": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "confidence": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "nullable": true
+                              },
+                              "alsoCompanyHotline": {
+                                "type": "boolean"
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供"
                               }
                             }
                           }
@@ -11708,6 +12051,171 @@
           "contact-discovery:read"
         ],
         "description": "公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值来自哪一页、哪段原文）。需要 contact-discovery:read（只覆盖联系人数据面，不等于 personal-data:read）。"
+      }
+    },
+    "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact": {
+      "post": {
+        "operationId": "DiscoveryController_assignPublishedNumberContact_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "numberId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "contactId"
+                    ],
+                    "properties": {
+                      "contactId": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "fullName",
+                      "roleStatus",
+                      "title"
+                    ],
+                    "properties": {
+                      "fullName": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "roleStatus": {
+                        "type": "string",
+                        "enum": [
+                          "CONFIRMED",
+                          "CONTEXT_INFERRED"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "fullName",
+                      "roleStatus"
+                    ],
+                    "properties": {
+                      "fullName": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "roleStatus": {
+                        "type": "string",
+                        "enum": [
+                          "UNKNOWN_NEEDS_ENRICH"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "numberId",
+                        "contactId",
+                        "alsoCompanyHotline"
+                      ],
+                      "properties": {
+                        "numberId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "contactId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "alsoCompanyHotline": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "目标联系人资料不完整或选择冲突"
+          },
+          "403": {
+            "description": "缺少认领或联系人读取权限"
+          },
+          "404": {
+            "description": "本空间及公司下未找到记录"
+          },
+          "409": {
+            "description": "已归属其他联系人、多人共用、失效或来源受限"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "将已核实的公布号码认领到本公司具名联系人",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:write",
+          "contact-discovery:read"
+        ]
       }
     },
     "/api/v1/canonical-companies/{id}/discover-contacts": {
@@ -16952,6 +17460,31 @@
                             "type": "boolean",
                             "nullable": true,
                             "description": "有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。"
+                          },
+                          "channelSummary": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": {
+                              "published_number_summary": {
+                                "type": "object",
+                                "description": "本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。",
+                                "additionalProperties": false,
+                                "required": [
+                                  "hotline_count",
+                                  "unverified_count"
+                                ],
+                                "properties": {
+                                  "hotline_count": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "unverified_count": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  }
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -17714,6 +18247,25 @@
                                   "image_ocr"
                                 ]
                               }
+                            }
+                          }
+                        },
+                        "published_number_summary": {
+                          "type": "object",
+                          "description": "本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。",
+                          "additionalProperties": false,
+                          "required": [
+                            "hotline_count",
+                            "unverified_count"
+                          ],
+                          "properties": {
+                            "hotline_count": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "unverified_count": {
+                              "type": "integer",
+                              "minimum": 0
                             }
                           }
                         },

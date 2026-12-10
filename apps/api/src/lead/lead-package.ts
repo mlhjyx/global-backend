@@ -40,6 +40,7 @@ import {
   buildSignalIcebreakers,
   type SignalIcebreakerSuggestion,
 } from '../signals/signal-icebreaker';
+import { EMPTY_PUBLISHED_NUMBER_SUMMARY, type PublishedNumberSummary } from '../discovery/published-number-summary';
 
 export interface LeadPackageLead {
   readonly id: string;
@@ -119,6 +120,7 @@ export interface LeadPackageInput {
   readonly socialProfiles?: readonly LeadPackageSocialProfile[];
   /** 公司级统一全渠道视图（仅 COMPANY 级，不含任何具名联系人 PII）；缺省时由 `companyChannels` 派生。 */
   readonly unifiedContactMethods?: readonly UnifiedContactMethod[];
+  readonly publishedNumberSummary?: PublishedNumberSummary;
   readonly companySignals?: readonly LeadPackageCompanySignal[];
   /** 禁联或未清制裁命中时为 true：隐藏社媒与渠道链接，避免误导运营触达受限主体。 */
   readonly omitSocials?: boolean;
@@ -175,6 +177,7 @@ export interface LeadPackage {
   readonly company_channels: readonly LeadPackageCompanyChannel[];
   readonly social_profiles: readonly LeadPackageSocialProfile[];
   readonly unifiedContactMethods: readonly UnifiedContactMethod[];
+  readonly published_number_summary?: PublishedNumberSummary;
   readonly suggested_contact_path: SuggestedContactPath | null;
   readonly signals: readonly LeadPackageSignalItem[];
   readonly icebreakerSuggestions: readonly SignalIcebreakerSuggestion[];
@@ -465,6 +468,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
             companyChannels,
           })
         )
+          .filter((item) => item.scope === 'COMPANY')
           .filter((item) => {
             if (item.channel !== 'phone' && isPhoneNumberBearingChannelValue(item.channel, item.value)) {
               return false;
@@ -511,6 +515,14 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
     company_channels: Object.freeze(companyChannels),
     social_profiles: Object.freeze(socialProfiles),
     unifiedContactMethods,
+    ...(input.publishedNumberSummary && {
+      published_number_summary: input.omitSocials
+        ? EMPTY_PUBLISHED_NUMBER_SUMMARY
+        : Object.freeze({
+            hotline_count: input.publishedNumberSummary.hotline_count,
+            unverified_count: input.publishedNumberSummary.unverified_count,
+          }),
+    }),
     suggested_contact_path: suggestedContactPath(input.contactPoints),
     signals: Object.freeze(selectLeadSignals(signals)),
     icebreakerSuggestions,

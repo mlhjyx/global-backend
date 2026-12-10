@@ -1,3 +1,4 @@
+import { parsePublishedNumberTarget } from './published-number-claim';
 import {
   Body,
   Controller,
@@ -38,7 +39,7 @@ import {
   CHANNEL_SUPPRESSION_STATUS_SCHEMA,
   COMPANY_CHANNEL_ITEM_SCHEMA,
   SOCIAL_PROFILE_ITEM_SCHEMA,
-  UNIFIED_CONTACT_METHOD_SCHEMA,
+  DETAIL_CONTACT_METHOD_SCHEMA, PUBLISHED_NUMBER_SCHEMA, ASSIGN_NUMBER_BODY, ASSIGN_NUMBER_RESULT,
 } from './contact-channel-openapi';
 import { CONTACT_OUTREACH_MODES, CONTACT_PHONE_TYPES } from './contact-channel-types';
 import {
@@ -377,10 +378,11 @@ const CANONICAL_COMPANY_DETAIL_SCHEMA = {
       type: 'array',
       items: SOCIAL_PROFILE_ITEM_SCHEMA,
     },
+    publishedNumbers: { type: 'array', items: PUBLISHED_NUMBER_SCHEMA },
     unifiedContactMethods: {
       type: 'array',
       description: '公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出',
-      items: UNIFIED_CONTACT_METHOD_SCHEMA,
+      items: DETAIL_CONTACT_METHOD_SCHEMA,
     },
   },
 };
@@ -666,6 +668,23 @@ export class DiscoveryController {
   @ApiEnvelope(CANONICAL_COMPANY_DETAIL_SCHEMA)
   async getCompany(@Ctx() ctx: RequestContext, @Param('id', ParseUUIDPipe) id: string) {
     return envelope(await this.discovery.getCanonicalCompany(ctx, id));
+  }
+
+  @Post('canonical-companies/:id/published-numbers/:numberId/assign-contact')
+  @RequireScopes('acquisition:write', 'contact-discovery:read')
+  @HttpCode(200)
+  @ApiOperation({ summary: '将已核实的公布号码认领到本公司具名联系人' })
+  @ApiBody({ schema: ASSIGN_NUMBER_BODY })
+  @ApiEnvelope(ASSIGN_NUMBER_RESULT)
+  @ApiResponse({ status: 400, description: '目标联系人资料不完整或选择冲突' })
+  @ApiResponse({ status: 403, description: '缺少认领或联系人读取权限' })
+  @ApiResponse({ status: 404, description: '本空间及公司下未找到记录' })
+  @ApiResponse({ status: 409, description: '已归属其他联系人、多人共用、失效或来源受限' })
+  async assignPublishedNumberContact(
+    @Ctx() ctx: RequestContext, @Param('id', ParseUUIDPipe) id: string,
+    @Param('numberId', ParseUUIDPipe) numberId: string, @Body() body: unknown,
+  ) {
+    return envelope(await this.discovery.assignPublishedNumberContact(ctx, id, numberId, parsePublishedNumberTarget(body)));
   }
 
   @Post('canonical-companies/:id/discover-contacts')

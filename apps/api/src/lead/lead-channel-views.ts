@@ -23,6 +23,11 @@ import {
   resolvePhoneChannelInput,
 } from '../discovery/number-attribution';
 import { piiKeyConfigured } from '../compliance/pii-crypto';
+import {
+  EMPTY_PUBLISHED_NUMBER_SUMMARY,
+  loadPublishedNumberSummaries,
+  type PublishedNumberSummary,
+} from '../discovery/published-number-summary';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   buildChannelSuppressionLookup,
@@ -71,7 +76,7 @@ interface LeadChannelView {
   projection: ReturnType<typeof companyChannelDelivery>;
   hasCompanyWrittenChannel: boolean | null;
   hasNamedContactEmail: boolean | null;
-  summary: LeadChannelSummary;
+  summary: LeadChannelSummary & { published_number_summary?: PublishedNumberSummary };
 }
 
 type Suppression = WorkspaceSuppressionFact;
@@ -94,7 +99,11 @@ export async function loadLeadChannelViews(
   workspaceId: string,
   companies: Company[],
   canReadPersonal: boolean,
-  loaded?: { suppressions: readonly Suppression[]; contacts: Contact[] },
+  options?: {
+    suppressions?: readonly Suppression[];
+    contacts?: Contact[];
+    includePublishedNumberSummary?: boolean;
+  },
 ): Promise<Map<string, LeadChannelView>> {
   if (!companies.length) return new Map();
   const companyIds = companies.map((c) => c.id);
@@ -113,7 +122,7 @@ export async function loadLeadChannelViews(
     orderBy: [{ kind: 'asc' }, { value: 'asc' }],
   });
   const contacts =
-    loaded?.contacts ??
+    options?.contacts ??
     (await tx.canonicalContact.findMany({
       where: { companyId: { in: companyIds } },
       select: {
@@ -147,7 +156,7 @@ export async function loadLeadChannelViews(
   });
   const held = new Set(holds.map((h) => h.canonicalCompanyId));
   const suppressions =
-    loaded?.suppressions ??
+    options?.suppressions ??
     (await tx.suppressionRecord.findMany({
       where: { revokedAt: null },
       select: {
@@ -162,6 +171,9 @@ export async function loadLeadChannelViews(
       },
     }));
   const activeSuppressions = suppressions.filter((s) => !s.revokedAt);
+  const publishedNumberSummaries = options?.includePublishedNumberSummary
+    ? await loadPublishedNumberSummaries(tx, workspaceId, companies, activeSuppressions, held)
+    : undefined;
   const blockedDomains = canonicalizeSuppressionValues(
     'domain',
     activeSuppressions.filter((s) => s.type === 'domain').map((s) => s.value),
@@ -427,7 +439,7 @@ export async function loadLeadChannelViews(
           : blocked || observed || persons.length
             ? false
             : null;
-      const summary: LeadChannelSummary = {
+      const summary: LeadChannelView['summary'] = {
         emails: reachableCompanyChannels
           .filter((c) => c.channel === 'email')
           .slice(0, 3)
@@ -451,6 +463,9 @@ export async function loadLeadChannelViews(
         verifiedEmailCount:
           reachableCompanyChannels.filter((c) => c.channel === 'email' && c.status === 'VALID').length +
           personPoints.filter((p) => p.status === 'VALID').length,
+        ...(publishedNumberSummaries && {
+          published_number_summary: publishedNumberSummaries.get(company.id) ?? EMPTY_PUBLISHED_NUMBER_SUMMARY,
+        }),
       };
       return [
         company.id,

@@ -1,3 +1,5 @@
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import { NUMBER_ATTRIBUTION_METHODS, NUMBER_CHANNEL_KINDS, NUMBER_CREDIBILITY_TIERS, NUMBER_LABEL_STATUSES, NUMBER_PAGE_LOCATIONS } from './number-attribution';
 import {
   COMPANY_CONTACT_CHANNEL_KINDS,
   CONTACT_OUTREACH_MODES,
@@ -161,3 +163,73 @@ export const UNIFIED_CONTACT_METHOD_SCHEMA = {
     },
   },
 } as const;
+
+// These extensions are exclusive to the dual-scope company detail.
+const DETAIL_ATTRIBUTION_PROPERTIES = {
+  publishedCategory: { type: 'string', enum: ['COMPANY_HOTLINE', 'UNVERIFIED'], nullable: true },
+  unassignedReason: { type: 'string', nullable: true },
+  roleStatus: { type: 'string', nullable: true },
+  labelStatus: { type: 'string', nullable: true },
+  rawLabel: { type: 'string', nullable: true },
+  pageLocation: { type: 'string', nullable: true },
+  attributionMethod: { type: 'string', nullable: true },
+  credibilityTier: { type: 'string', nullable: true },
+  confidence: { type: 'integer', minimum: 0, maximum: 100, nullable: true },
+  alsoCompanyHotline: { type: 'boolean' },
+} as const;
+
+export const PUBLISHED_NUMBER_SCHEMA = {
+  type: 'object',
+  required: [...UNIFIED_CONTACT_METHOD_SCHEMA.required, ...Object.keys(DETAIL_ATTRIBUTION_PROPERTIES), 'id'],
+  properties: {
+    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES,
+    id: { type: 'string', format: 'uuid' },
+    scope: { type: 'string', enum: ['PUBLISHED_NUMBER'] },
+    outreachPhoneE164: { type: 'string', nullable: true, pattern: '^\\+[1-9][0-9]{6,14}$', description: '本条号码用于实时停联检查的 E.164 值，纯句柄为 null' },
+    channel: { type: 'string', enum: [...NUMBER_CHANNEL_KINDS] },
+    publishedCategory: { type: 'string', enum: ['COMPANY_HOTLINE', 'UNVERIFIED'] },
+    actionHref: { type: 'string', nullable: true }, copyValue: { type: 'string', nullable: true },
+    outreachMode: { type: 'string', enum: ['BLOCKED', 'MANUAL_DIRECT'] },
+    labelStatus: { type: 'string', enum: [...NUMBER_LABEL_STATUSES] },
+    pageLocation: { type: 'string', enum: [...NUMBER_PAGE_LOCATIONS] },
+    attributionMethod: { type: 'string', enum: [...NUMBER_ATTRIBUTION_METHODS] },
+    credibilityTier: { type: 'string', enum: [...NUMBER_CREDIBILITY_TIERS] },
+    confidence: { type: 'integer', minimum: 1, maximum: 100 },
+  },
+} as const;
+
+export const DETAIL_CONTACT_METHOD_SCHEMA = {
+  ...UNIFIED_CONTACT_METHOD_SCHEMA,
+  properties: {
+    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES,
+    id: { type: 'string', format: 'uuid', description: '公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供' },
+    scope: { type: 'string', enum: ['PERSON', 'COMPANY', 'PUBLISHED_NUMBER'] },
+  },
+} as const;
+
+export const ASSIGN_NUMBER_BODY: SchemaObject = {
+  oneOf: [
+    { type: 'object', additionalProperties: false, required: ['contactId'],
+      properties: { contactId: { type: 'string', format: 'uuid' } } },
+    { type: 'object', additionalProperties: false, required: ['fullName', 'roleStatus', 'title'],
+      properties: {
+        fullName: { type: 'string', minLength: 1, maxLength: 200 },
+        title: { type: 'string', minLength: 1, maxLength: 200 },
+        roleStatus: { type: 'string', enum: ['CONFIRMED', 'CONTEXT_INFERRED'] },
+      } },
+    { type: 'object', additionalProperties: false, required: ['fullName', 'roleStatus'],
+      properties: {
+        fullName: { type: 'string', minLength: 1, maxLength: 200 },
+        title: { type: 'string', minLength: 1, maxLength: 200 },
+        roleStatus: { type: 'string', enum: ['UNKNOWN_NEEDS_ENRICH'] },
+      } },
+  ],
+};
+
+export const ASSIGN_NUMBER_RESULT = {
+  type: 'object', additionalProperties: false, required: ['numberId', 'contactId', 'alsoCompanyHotline'],
+  properties: {
+    numberId: { type: 'string', format: 'uuid' }, contactId: { type: 'string', format: 'uuid' },
+    alsoCompanyHotline: { type: 'boolean' },
+  },
+};

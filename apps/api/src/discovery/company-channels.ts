@@ -49,6 +49,8 @@ import {
   classifyPhoneFactForRouting,
 } from './company-channel-phone-guard';
 import {
+  extractCanonicalE164FromNumberChannel,
+  isNumberChannelKind,
   isExplicitCorporateSwitchboardLabel,
   isPhoneNumberBearingChannelValue,
 } from './number-attribution';
@@ -907,12 +909,16 @@ export function filterReachableCompanyChannels(
     name: string;
     domain: string | null;
     country?: string | null;
+    status?: string | null;
     attributes?: unknown;
     webOrigins?: CompanyWebOriginsAttribute | null;
   },
   globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
+  detailBlock?: ChannelSuppressionStatus,
 ): LeadPackageCompanyChannel[] {
-  if (companyMatchesSuppression(suppressions, company)) return [];
+  const companySuppressed = companyMatchesSuppression(suppressions, company);
+  if (companySuppressed && !detailBlock) return [];
+  const onlyBlockedNumbers = detailBlock && (companySuppressed || company.status === 'SUPPRESSED');
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
     suppressions.filter((row) => !row.revokedAt && row.type === 'domain').map((row) => row.value),
@@ -927,6 +933,7 @@ export function filterReachableCompanyChannels(
   const out: LeadPackageCompanyChannel[] = [];
   for (const row of channels) {
     if (!isCompanyContactChannelKind(row.channel) || row.status === 'INVALID') continue;
+    if (onlyBlockedNumbers && !isNumberChannelKind(row.channel)) continue;
     const value = row.value.trim();
     if (!value) continue;
     if (!isSafePlaintextCompanyChannel(row, { countryHint: company.country })) continue;
@@ -954,10 +961,11 @@ export function filterReachableCompanyChannels(
     const dedupeKey = companyChannelDedupeKey(row.channel, value);
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    const suppression =
+    const detailNumberBlock = isNumberChannelKind(row.channel) ? detailBlock : undefined;
+    const suppression = detailNumberBlock ?? (
       row.channel === 'email' || row.channel === 'phone' || row.channel === 'whatsapp'
         ? lookupSuppression(row.channel, value)
-        : undefined;
+        : undefined);
     const phoneType = normalizeContactPhoneType(row.phoneType) ?? null;
     const phoneExt = normalizeContactPhoneExt(row.phoneExt) ?? null;
     const subjectVerified = row.subjectVerified !== false;
@@ -978,7 +986,7 @@ export function filterReachableCompanyChannels(
       outreachMode,
     });
     const safeSourceUrl =
-      isHttpsUrl(row.sourceUrl) && !contactPointHostSuppressed(row.sourceUrl, suppressedDomains)
+      isHttpsUrl(row.sourceUrl) && (detailNumberBlock || !contactPointHostSuppressed(row.sourceUrl, suppressedDomains))
         ? row.sourceUrl
         : null;
     out.push(
@@ -1370,7 +1378,7 @@ function findMatchingEmailDomainSuppression(
   return null;
 }
 
-function toUnifiedChannelSuppression(
+export function toUnifiedChannelSuppression(
   status: ChannelSuppressionStatus | null | undefined,
 ): UnifiedContactSuppression {
   if (!status?.suppressed) return NOT_SUPPRESSED_UNIFIED_STATUS;
@@ -1616,7 +1624,8 @@ export async function annotateContactsWithSuppression<
   tx: Prisma.TransactionClient,
   contacts: readonly C[],
   preloadedSuppressions?: readonly SuppressionRow[],
-  company?: { name: string; domain?: string | null; status?: string | null },
+  company?: { name: string; domain?: string | null; country?: string | null; status?: string | null },
+  sanctionsHold = false,
 ): Promise<
   Array<
     Omit<C, 'contactPoints'> & {
@@ -1675,6 +1684,8 @@ export async function annotateContactsWithSuppression<
           revocable: false,
           scope: 'workspace' as const,
         });
+      } else if (sanctionsHold && isNumberChannelKind(point.type)) {
+        suppression = { ...NOT_SUPPRESSED_CHANNEL_STATUS, suppressed: true, scope: 'workspace', reason: 'sanctions_hold' };
       } else if (point.type === 'email') {
         const domainRow = findMatchingEmailDomainSuppression(suppressions, point.value);
         suppression = domainRow
@@ -1687,8 +1698,9 @@ export async function annotateContactsWithSuppression<
               scope: 'workspace' as const,
             })
           : lookup('email', point.value);
-      } else if (point.type === 'phone' || point.type === 'whatsapp') {
-        suppression = lookup(point.type, point.value);
+      } else if (isNumberChannelKind(point.type)) {
+        const number = extractCanonicalE164FromNumberChannel(point.type, point.value, company?.country);
+        if (number) suppression = lookup(point.type === 'whatsapp' ? 'whatsapp' : 'phone', number);
       }
       if (suppression.suppressed && !contactSuppression.suppressed) {
         contactSuppression = suppression;
@@ -1739,11 +1751,14 @@ export async function annotateContactsWithSuppression<
 export async function loadCanonicalCompanyChannels(
   tx: Prisma.TransactionClient,
   company: { id: string; name: string; domain: string | null; country?: string | null; status: string; attributes: unknown },
+  sanctionsHold: boolean,
 ): Promise<{
   contactChannels: LeadPackageCompanyChannel[];
   contactPoints: Array<{ kind: string; value: string; status: string }>;
   socialProfiles: LeadPackageSocialProfile[];
   activeSuppressions: readonly SuppressionRow[];
+  storedChannels: readonly StoredCompanyContactChannel[];
+  numberBlock: UnifiedContactSuppression | null;
 }> {
   const supDelegate = (tx as unknown as {
     suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
@@ -1764,14 +1779,12 @@ export async function loadCanonicalCompanyChannels(
           },
         })
       : [];
-  if (company.status === 'SUPPRESSED') {
-    return {
-      contactChannels: [],
-      contactPoints: [],
-      socialProfiles: [],
-      activeSuppressions: suppressions,
-    };
-  }
+  const match = findMatchingCompanySuppressionReason(suppressions, company);
+  const numberBlock: UnifiedContactSuppression | null = match || company.status === 'SUPPRESSED' || sanctionsHold ? {
+    suppressed: true, scope: match?.scope ?? 'company', revocable: false,
+    reason: match?.row.reason ?? (sanctionsHold ? 'sanctions_hold' : 'company_suppressed'),
+    actorId: match?.row.actorId ?? null, suppressedAt: isoTimestampOrNull(match?.row.updatedAt ?? match?.row.createdAt),
+  } : null;
   // 连同 INVALID 一并读取，作为旧 JSON 兜底的墓碑，防已标失效渠道被兜底复活。
   const rawChannels = await loadCompanyContactChannels(tx, [company.id], true);
   const channelEmails = [
@@ -1815,7 +1828,7 @@ export async function loadCanonicalCompanyChannels(
         })
       : [];
   const mergedChannels = mergeLegacyCompanyChannelFallbacks(rawChannels, allRawPoints, company.attributes);
-  const contactPoints = reachableCompanyContactPoints(
+  const contactPoints = company.status === 'SUPPRESSED' ? [] : reachableCompanyContactPoints(
     allRawPoints
       .filter((pt) => pt.status !== 'INVALID')
       .map(({ kind, value, status }) => ({ kind, value, status })),
@@ -1827,13 +1840,14 @@ export async function loadCanonicalCompanyChannels(
     suppressions,
     company,
     globalHardBounces,
+    numberBlock ? { ...numberBlock, scope: 'workspace' } : undefined,
   );
-  const socialProfiles = extractCompanySocialProfiles(
+  const socialProfiles = company.status === 'SUPPRESSED' ? [] : extractCompanySocialProfiles(
     allRawPoints,
     company.attributes,
     suppressions,
     company,
     rawChannels,
   );
-  return { contactChannels, contactPoints, socialProfiles, activeSuppressions: suppressions };
+  return { contactChannels, contactPoints, socialProfiles, activeSuppressions: suppressions, storedChannels: rawChannels, numberBlock };
 }
