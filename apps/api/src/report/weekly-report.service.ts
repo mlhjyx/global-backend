@@ -13,6 +13,7 @@ import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 import { DataRightsService, type PolicyDecisionEntry } from '../compliance/data-rights.service';
 import type { DataRightsDecision } from '../compliance/data-rights.types';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
+import { isMergedContactPlaceholder } from '../discovery/providers/contact-quality-filter';
 import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import {
   buildChannelSuppressionLookup,
@@ -770,11 +771,14 @@ export class WeeklyReportService {
     const companyChannels = await loadCompanyContactChannels(tx, companyIds);
     // M4: named decision makers + their contact points. The PII read extension decrypts fullName
     // and contact_point.value on this transaction; suppressed emails/domains are filtered below.
-    const decisionMakerRows = await tx.canonicalContact.findMany({
+    const contactRows = await tx.canonicalContact.findMany({
       where: { companyId: { in: companyIds } },
       select: {
         id: true,
         companyId: true,
+        dedupeKey: true,
+        seniority: true,
+        primarySourceUrl: true,
         fullName: true,
         title: true,
         department: true,
@@ -782,6 +786,7 @@ export class WeeklyReportService {
       },
       orderBy: [{ companyId: 'asc' }, { fullName: 'asc' }],
     });
+    const decisionMakerRows = contactRows.filter((contact) => !isMergedContactPlaceholder(contact));
     const derivedPendingDecisionMakerIds = await loadEmailDerivedNamePendingContactIds(
       tx,
       decisionMakerRows.map((contact) => contact.id),

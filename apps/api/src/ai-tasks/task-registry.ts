@@ -421,7 +421,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.classify_trade_role': {
     id: 'discovery.classify_trade_role',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get / web_origin.resolve。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get', 'web_origin.resolve'],
     maxCostCents: 3,
@@ -691,7 +691,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
