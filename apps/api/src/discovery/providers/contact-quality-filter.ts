@@ -123,6 +123,23 @@ export function isPlaceholderContact(contact: {
   return PLACEHOLDER_CONTACT_NAME_RE.test(name);
 }
 
+/** The dedupe job retains the old ID for references and rollback. A row with new person data stays visible. */
+export function isMergedContactPlaceholder(contact: {
+  id: string;
+  dedupeKey: string | null;
+  fullName: string;
+  title: string | null;
+  department: string | null;
+  seniority: string | null;
+  primarySourceUrl: string | null;
+  contactPoints: readonly unknown[];
+}): boolean {
+  return contact.dedupeKey === `b5-merged:${contact.id}` &&
+    contact.fullName === 'Public contact (merged)' && contact.title === GENERIC_CONTACT_TITLE &&
+    contact.department === null && contact.seniority === null && contact.primarySourceUrl === null &&
+    contact.contactPoints.length === 0;
+}
+
 /** 兼容既有导出名：是否为通用总机或历史非具名邮箱占位记录（非具名决策人）。 */
 export function isGenericSwitchboardContact(contact: {
   fullName?: string | null;
