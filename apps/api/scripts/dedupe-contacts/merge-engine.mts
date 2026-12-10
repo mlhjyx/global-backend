@@ -35,7 +35,8 @@ import {
   type RawFieldEvidenceRow,
 } from './core.mts';
 
-export const ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v2' as const;
+export const ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v3' as const;
+const LEGACY_ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v2' as const;
 
 // ---------------------------------------------------------------------------
 // 序列化快照类型（全部密文原样保留，绝不含明文 PII）
@@ -88,6 +89,8 @@ export interface SerializedContactPoint {
   readonly verification_provider: string | null;
   readonly confidence: number | null;
   readonly domain_blind_key: string | null;
+  readonly first_seen_at?: string;
+  readonly also_company_hotline?: boolean;
   readonly last_seen_at: string;
   readonly next_reverify_at: string | null;
   readonly valid_since: string | null;
@@ -108,7 +111,9 @@ export interface RollbackGroupEntry {
   /** 合并前原状（含被迁移与被改写元数据的保留联系点）。 */
   readonly updatedOrMovedPointsBefore: readonly SerializedContactPoint[];
   /** 被合并删除的重复联系点完整原始快照（密文原样保留）。 */
-  readonly deletedDuplicatePoints: readonly SerializedContactPoint[];
+  readonly deletedDuplicatePoints: readonly (SerializedContactPoint | string)[];
+  /** IDs and previous owners only; the encrypted published-number row stays in place. */
+  readonly movedPublishedNumbers?: readonly { readonly id: string; readonly originalContactId: string }[];
   readonly movedEvidence: readonly { readonly id: string; readonly originalContactId: string }[];
   /** 本次合并新建的 field_evidence 行 ID（回滚时删除）。 */
   readonly createdEvidenceIds: readonly string[];
@@ -121,7 +126,7 @@ export interface RollbackGroupEntry {
 }
 
 export interface RollbackManifestFile {
-  readonly schemaVersion: typeof ROLLBACK_SCHEMA_VERSION;
+  readonly schemaVersion: typeof ROLLBACK_SCHEMA_VERSION | typeof LEGACY_ROLLBACK_SCHEMA_VERSION;
   readonly runId: string;
   readonly createdAt: string;
   readonly workspaceId: string;
@@ -245,6 +250,8 @@ function serializePoint(r: RawContactPointRow): SerializedContactPoint {
     verification_provider: r.verification_provider,
     confidence: r.confidence,
     domain_blind_key: r.domain_blind_key,
+    first_seen_at: r.first_seen_at?.toISOString(),
+    also_company_hotline: r.also_company_hotline,
     last_seen_at: toIso(r.last_seen_at),
     next_reverify_at: toIsoOrNull(r.next_reverify_at),
     valid_since: toIsoOrNull(r.valid_since),
@@ -271,7 +278,9 @@ function loadRollbackManifest(filePath: string, workspaceId: string): RollbackMa
     throw new Error('回滚文件必须是当前用户拥有的 0600 普通文件');
   }
   const header = JSON.parse(readFileSync(filePath, 'utf8'));
-  if (header.schemaVersion !== ROLLBACK_SCHEMA_VERSION || header.workspaceId !== workspaceId ||
+  const supportedVersion = header.schemaVersion === ROLLBACK_SCHEMA_VERSION ||
+    header.schemaVersion === LEGACY_ROLLBACK_SCHEMA_VERSION;
+  if (!supportedVersion || header.workspaceId !== workspaceId ||
       typeof header.runId !== 'string' || !/^[0-9a-f-]{36}$/u.test(header.runId) ||
       typeof header.ciphertext !== 'string' || !header.ciphertext.startsWith('enc:v2:')) {
     throw new Error('ROLLBACK_FILE_INVALID');
@@ -701,6 +710,8 @@ export async function executeMergePlans(
         const winningPointsToUpdateOrMove: Array<{
           readonly winner: DecryptedContactPoint;
           readonly mergedMeta: {
+            readonly firstSeenAt?: Date;
+            readonly alsoCompanyHotline?: boolean;
             readonly lastSeenAt: Date;
             readonly sourceUrl: string | null;
             readonly robotsStatus: string | null;
@@ -741,6 +752,9 @@ export async function executeMergePlans(
             }
           }
 
+          // N5 retains the earliest observation and any confirmed hotline use.
+          let firstSeenAt = winner.raw.first_seen_at;
+          let alsoCompanyHotline = winner.raw.also_company_hotline;
           let lastSeenAt = winner.raw.last_seen_at;
           let sourceUrl = safeNonSocialSourceUrl(winner.raw.source_url) ?? null;
           let robotsStatus = winner.raw.robots_status;
@@ -753,6 +767,10 @@ export async function executeMergePlans(
           let domainBlindKey = winner.raw.domain_blind_key;
 
           for (const d of dups) {
+            if (d.raw.first_seen_at && firstSeenAt && d.raw.first_seen_at < firstSeenAt) {
+              firstSeenAt = d.raw.first_seen_at;
+            }
+            if (d.raw.also_company_hotline) alsoCompanyHotline = true;
             if (d.raw.last_seen_at.getTime() > lastSeenAt.getTime()) {
               lastSeenAt = d.raw.last_seen_at;
             }
@@ -782,6 +800,8 @@ export async function executeMergePlans(
 
           const needsMoveToSurvivor = winner.raw.contact_id !== survivor.raw.id;
           const needsMetaUpdate =
+            firstSeenAt !== winner.raw.first_seen_at ||
+            alsoCompanyHotline !== winner.raw.also_company_hotline ||
             lastSeenAt.getTime() !== winner.raw.last_seen_at.getTime() ||
             sourceUrl !== winner.raw.source_url ||
             robotsStatus !== winner.raw.robots_status ||
@@ -797,6 +817,8 @@ export async function executeMergePlans(
             winningPointsToUpdateOrMove.push({
               winner,
               mergedMeta: {
+                firstSeenAt,
+                alsoCompanyHotline,
                 lastSeenAt,
                 sourceUrl,
                 robotsStatus,
@@ -944,8 +966,18 @@ export async function executeMergePlans(
           });
         }
 
-        const beforeDigest = await readGroupDigest(tx, workspaceId, memberIdsSorted);
-        const rollbackEntry: Omit<RollbackGroupEntry, 'afterDigest'> = {
+        const hasNumbers = await hasPublishedNumberTable(tx);
+        const beforeDigest = await readGroupDigest(tx, workspaceId, memberIdsSorted, hasNumbers);
+        const movedPublishedNumbers = hasNumbers
+          ? await tx.$queryRaw<{ id: string; originalContactId: string }[]>`
+              SELECT id, contact_id AS "originalContactId"
+              FROM public.company_contact_number
+              WHERE workspace_id = ${workspaceId}::uuid
+                AND contact_id IN (${Prisma.join(loserIds.map(id => Prisma.sql`${id}::uuid`))})
+              ORDER BY id FOR UPDATE
+            `
+          : [];
+        const rollbackEntry: Omit<RollbackGroupEntry, 'afterDigest' | 'deletedDuplicatePoints'> = {
           groupIndex,
           workspaceId: plan.workspaceId,
           companyId: plan.companyId,
@@ -956,7 +988,7 @@ export async function executeMergePlans(
           updatedOrMovedPointsBefore: winningPointsToUpdateOrMove.map((item) =>
             serializePoint(item.winner.raw),
           ),
-          deletedDuplicatePoints: duplicatePointsToDelete.map((p) => serializePoint(p.raw)),
+          movedPublishedNumbers,
           movedEvidence: evidenceToReparent.map(evidence => ({
             id: evidence.id,
             originalContactId: evidence.entity_id,
@@ -975,6 +1007,7 @@ export async function executeMergePlans(
             originalScopeRef: r.scope_ref,
           })),
         };
+        const deletedRows: string[] = [];
 
         // 8) 执行数据库写入（顺序严格满足全部 UNIQUE 约束、CHECK 约束与外键）
         // 8a) 更新 survivor 标量列（full_name 保持原始密文，绝不明文重写）
@@ -1002,11 +1035,16 @@ export async function executeMergePlans(
 
         // 8b) 先删除重复的弱 contact_point（释放 (contact_id, type, value) 唯一键，且确保删 loser 前其名下无点）
         for (const dup of duplicatePointsToDelete) {
-          await tx.$executeRaw`
-            DELETE FROM public.contact_point
-            WHERE workspace_id = ${plan.workspaceId}::uuid
-              AND id = ${dup.raw.id}::uuid
+          if (isContactPointPiiType(dup.raw.type)) {
+            assertEncryptedCiphertext(dup.raw.value, `contact_point(${dup.raw.id}).value`);
+          }
+          const [deleted] = await tx.$queryRaw<{ snapshot: string }[]>`
+            DELETE FROM public.contact_point AS p
+            WHERE p.workspace_id = ${workspaceId}::uuid AND p.id = ${dup.raw.id}::uuid
+            RETURNING to_jsonb(p)::text AS snapshot
           `;
+          if (!deleted) throw new Error('CONTACT_POINT_MISSING');
+          deletedRows.push(deleted.snapshot);
         }
 
         // 8c) 迁移并合并元数据到胜出 contact_point（绝不触碰加密 value 列！）
@@ -1027,6 +1065,7 @@ export async function executeMergePlans(
                 consent_record = ${m.consentRecord === null ? null : JSON.stringify(m.consentRecord)}::jsonb,
                 email_type = ${m.emailType},
                 domain_blind_key = ${m.domainBlindKey}
+                ${pointObservationFields(m.firstSeenAt, m.alsoCompanyHotline)}
             WHERE workspace_id = ${plan.workspaceId}::uuid
               AND id = ${item.winner.raw.id}::uuid
           `;
@@ -1083,6 +1122,10 @@ export async function executeMergePlans(
           `;
         }
 
+        for (const number of movedPublishedNumbers) {
+          await movePublishedNumber(tx, workspaceId, plan.companyId, number.id, number.originalContactId, survivor.raw.id);
+        }
+
         // Keep the original IDs. DELETE on this table invokes the Article 17 trigger.
         // The named contact readers already filter these placeholder values.
         const tombstoneName = encryptPii('Public contact (merged)', {
@@ -1097,15 +1140,15 @@ export async function executeMergePlans(
                 primary_source_url = NULL, first_seen_at = NULL, last_seen_at = NULL,
                 title_last_seen_at = NULL, title_source_method = NULL, source_published_at = NULL,
                 acquisition_method = NULL, identity_confidence = NULL, affiliation_status = NULL,
-                role_status = NULL, buying_role = NULL, person_cluster_key = NULL
+                role_status = DEFAULT, buying_role = NULL, person_cluster_key = NULL
             WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid
           `;
         }
 
         await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
         if (!dryRun) {
-          const afterDigest = await readGroupDigest(tx, workspaceId, memberIdsSorted);
-          manifestGroups.push({ ...rollbackEntry, afterDigest });
+          const afterDigest = await readGroupDigest(tx, workspaceId, memberIdsSorted, hasNumbers);
+          manifestGroups.push({ ...rollbackEntry, afterDigest, deletedDuplicatePoints: deletedRows });
           // Rollback can distinguish an uncommitted transaction from a committed group.
           flushManifest();
         }
@@ -1227,7 +1270,8 @@ export async function executeRollbackFromFile(
         if (!await lockGroup(tx, g.workspaceId, g.companyId, ids)) {
           throw new Error('ROLLBACK_SUBJECT_MISSING');
         }
-        const currentDigest = await readGroupDigest(tx, g.workspaceId, ids);
+        const hasNumbers = await hasPublishedNumberTable(tx);
+        const currentDigest = await readGroupDigest(tx, g.workspaceId, ids, hasNumbers);
         if (currentDigest === g.beforeDigest) return null;
         if (currentDigest !== g.afterDigest) {
           throw new Error('ROLLBACK_STATE_CHANGED');
@@ -1237,11 +1281,6 @@ export async function executeRollbackFromFile(
         assertEncryptedCiphertext(g.survivorBefore.full_name, `rollback.survivor(${g.survivorBefore.id}).full_name`);
         for (const l of g.losersBefore) {
           assertEncryptedCiphertext(l.full_name, `rollback.loser(${l.id}).full_name`);
-        }
-        for (const p of g.deletedDuplicatePoints) {
-          if (isContactPointPiiType(p.type)) {
-            assertEncryptedCiphertext(p.value, `rollback.point(${p.id}, type=${p.type}).value`);
-          }
         }
 
         for (const contact of [g.survivorBefore, ...g.losersBefore]) {
@@ -1264,6 +1303,7 @@ export async function executeRollbackFromFile(
                 consent_record = ${p.consent_record === null ? null : JSON.stringify(p.consent_record)}::jsonb,
                 email_type = ${p.email_type},
                 domain_blind_key = ${p.domain_blind_key}
+                ${pointObservationFields(p.first_seen_at, p.also_company_hotline)}
             WHERE workspace_id = ${p.workspace_id}::uuid
               AND id = ${p.id}::uuid
           `;
@@ -1271,31 +1311,22 @@ export async function executeRollbackFromFile(
         }
 
         // 3) 补回被去重删除的 contact_point 完整原行（原样密文 value）
-        for (const p of g.deletedDuplicatePoints) {
+        for (const snapshot of g.deletedDuplicatePoints) {
+          // Older v2 journals stored objects. New journals keep PostgreSQL's full
+          // row text, including attribution columns and the exact JSON numerics.
+          const rowJson = typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot);
+          const p: SerializedContactPoint = JSON.parse(rowJson);
+          if (isContactPointPiiType(p.type)) {
+            assertEncryptedCiphertext(p.value, `rollback.point(${p.id}, type=${p.type}).value`);
+          }
           await tx.$executeRaw`
-            INSERT INTO public.contact_point (
-              id, workspace_id, contact_id, type, value, status, verified_at, created_at,
-              email_type, source_type, source_url, robots_status, tos_status, legal_basis,
-              verification_method, catch_all, consent_record, verification_state, catch_all_class,
-              verification_provider, confidence, domain_blind_key, last_seen_at, next_reverify_at,
-              valid_since, phone_type, phone_ext, last_verification_event_id
-            ) VALUES (
-              ${p.id}::uuid, ${p.workspace_id}::uuid, ${p.contact_id}::uuid, ${p.type}, ${p.value},
-              ${p.status}, ${p.verified_at ? new Date(p.verified_at) : null}::timestamp,
-              ${new Date(p.created_at)}::timestamp, ${p.email_type}, ${p.source_type},
-              ${p.source_url}, ${p.robots_status}, ${p.tos_status}, ${p.legal_basis},
-              ${p.verification_method}, ${p.catch_all},
-              ${p.consent_record === null ? null : JSON.stringify(p.consent_record)}::jsonb,
-              ${p.verification_state}, ${p.catch_all_class}, ${p.verification_provider},
-              ${p.confidence}::smallint, ${p.domain_blind_key},
-              ${new Date(p.last_seen_at)}::timestamp,
-              ${p.next_reverify_at ? new Date(p.next_reverify_at) : null}::timestamp,
-              ${p.valid_since ? new Date(p.valid_since) : null}::timestamp,
-              ${p.phone_type}, ${p.phone_ext},
-              ${p.last_verification_event_id}::uuid
-            )
+            INSERT INTO public.contact_point
+            SELECT * FROM jsonb_populate_record(NULL::public.contact_point, ${rowJson}::jsonb)
           `;
           restoredPointsCount += 1;
+        }
+        for (const number of g.movedPublishedNumbers ?? []) {
+          await movePublishedNumber(tx, g.workspaceId, g.companyId, number.id, g.survivorBefore.id, number.originalContactId);
         }
 
         // 6) 删除本次合并新建的 field_evidence（identity.merge / identity.merge_tombstone / person.title_history）
@@ -1351,7 +1382,7 @@ export async function executeRollbackFromFile(
             .some(contact => ids.includes(contact.raw.id) && contact.complianceReasons.length > 0)) {
           throw new Error('ROLLBACK_COMPLIANCE_HOLD');
         }
-        if (await readGroupDigest(tx, g.workspaceId, ids) !== g.beforeDigest) {
+        if (await readGroupDigest(tx, g.workspaceId, ids, hasNumbers) !== g.beforeDigest) {
           throw new Error('ROLLBACK_SNAPSHOT_MISMATCH');
         }
 
@@ -1429,6 +1460,33 @@ async function restoreContact(tx: Prisma.TransactionClient, s: SerializedCanonic
   `;
 }
 
+function pointObservationFields(firstSeen: Date | string | undefined, hotline: boolean | undefined): Prisma.Sql {
+  if (firstSeen === undefined || hotline === undefined) return Prisma.empty;
+  return Prisma.sql`, first_seen_at = ${firstSeen}::timestamp, also_company_hotline = ${hotline}`;
+}
+
+// The published-number migration can be deployed independently of this script.
+async function hasPublishedNumberTable(tx: Prisma.TransactionClient): Promise<boolean> {
+  const [table] = await tx.$queryRaw<{ secure: boolean }[]>`
+    SELECT relrowsecurity AND relforcerowsecurity AND pg_catalog.row_security_active(oid) AS secure
+    FROM pg_catalog.pg_class WHERE oid = to_regclass('public.company_contact_number')
+  `;
+  if (table && !table.secure) throw new Error('FORCE_RLS_REQUIRED');
+  return Boolean(table);
+}
+
+async function movePublishedNumber(
+  tx: Prisma.TransactionClient, workspaceId: string, companyId: string,
+  id: string, from: string, to: string,
+): Promise<void> {
+  const moved = await tx.$executeRaw`
+    UPDATE public.company_contact_number SET contact_id = ${to}::uuid
+    WHERE workspace_id = ${workspaceId}::uuid AND company_id = ${companyId}::uuid
+      AND id = ${id}::uuid AND contact_id = ${from}::uuid
+  `;
+  if (moved !== 1) throw new Error('PUBLISHED_NUMBER_OWNER_CHANGED');
+}
+
 async function lockGroup(
   tx: Prisma.TransactionClient,
   workspaceId: string,
@@ -1463,6 +1521,7 @@ async function readGroupDigest(
   tx: Prisma.TransactionClient,
   workspaceId: string,
   ids: readonly string[],
+  hasNumbers: boolean,
 ): Promise<string> {
   const members = Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`));
   const [row] = await tx.$queryRaw<{ state: string }[]>`
@@ -1475,6 +1534,10 @@ async function readGroupDigest(
     ), rows AS (
       SELECT 'contact' AS kind, to_jsonb(c) AS row FROM contacts c
       UNION ALL SELECT 'point', to_jsonb(p) FROM points p
+      ${hasNumbers ? Prisma.sql`
+        UNION ALL SELECT 'published_number', to_jsonb(n) FROM public.company_contact_number n
+          WHERE n.workspace_id = ${workspaceId}::uuid AND n.contact_id IN (SELECT id FROM contacts)
+      ` : Prisma.empty}
       UNION ALL SELECT 'verification', to_jsonb(v) FROM public.contact_point_verification_event v
         WHERE v.workspace_id = ${workspaceId}::uuid AND v.contact_point_id IN (SELECT id FROM points)
       UNION ALL SELECT 'ownership', to_jsonb(o) FROM public.contact_point_ownership_review o

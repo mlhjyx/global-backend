@@ -221,6 +221,8 @@ export interface RawContactPointRow {
   readonly verification_provider: string | null;
   readonly confidence: number | null;
   readonly domain_blind_key: string | null;
+  readonly first_seen_at?: Date;
+  readonly also_company_hotline?: boolean;
   readonly last_seen_at: Date;
   readonly next_reverify_at: Date | null;
   readonly valid_since: Date | null;
@@ -680,11 +682,7 @@ export async function loadWorkspaceCompanyContextsInTx(
     liaWithdrawnRaw,
   ] = await Promise.all([
     tx.$queryRaw<RawContactPointRow[]>`
-      SELECT id, workspace_id, contact_id, type, value, status, verified_at, created_at,
-             email_type, source_type, source_url, robots_status, tos_status, legal_basis,
-             verification_method, catch_all, consent_record, verification_state, catch_all_class,
-             verification_provider, confidence, domain_blind_key, last_seen_at, next_reverify_at,
-             valid_since, phone_type, phone_ext, last_verification_event_id,
+      SELECT cp.*,
              EXISTS (
                SELECT 1 FROM public.contact_point_verification_event v
                WHERE v.workspace_id = cp.workspace_id AND v.contact_point_id = cp.id
