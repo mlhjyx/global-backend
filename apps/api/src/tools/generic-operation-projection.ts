@@ -7,6 +7,8 @@ export const GENERIC_OPERATION_PROJECTION_VERSION =
 // below 120 KiB, while a second structural estimate accounts for PostgreSQL
 // jsonb::text separator spacing up to the durable 128 KiB contract.
 const MAX_BYTES = 120 * 1024;
+// The largest valid plaintext projection expands by 4/3 when base64-encoded.
+const MAX_SEALED_BYTES = 172 * 1024;
 const MAX_POSTGRES_JSONB_TEXT_BYTES = 128 * 1024;
 const MAX_STRING = 64 * 1024;
 const MAX_ARRAY = 256;
@@ -126,9 +128,11 @@ export function projectGenericOperationResult(input: {
     ...base,
     digest: createHash('sha256').update(canonical(base)).digest('hex'),
   });
+  const encoding = data as { piiEncoding?: unknown; purpose?: unknown } | null;
+  const sealed = encoding?.piiEncoding === 'enc:v2' && encoding.purpose === 'DiscoveryV3Operation.result';
   if (
-    Buffer.byteLength(canonical(projected), 'utf8') > MAX_BYTES ||
-    postgresJsonbTextUpperBoundBytes(projected) > MAX_POSTGRES_JSONB_TEXT_BYTES
+    Buffer.byteLength(canonical(projected), 'utf8') > (sealed ? MAX_SEALED_BYTES : MAX_BYTES) ||
+    postgresJsonbTextUpperBoundBytes(projected) > (sealed ? MAX_SEALED_BYTES : MAX_POSTGRES_JSONB_TEXT_BYTES)
   ) invalid();
   return projected;
 }

@@ -10,6 +10,7 @@
  * 表为 FORCE RLS 租户表，读写经 withWorkspace()；非 UUID 作用域（platform）no-op。
  */
 import { canonicalDigest } from "./context-engine";
+import { isPiiModelTaskId, PII_MODEL_TASK_IDS } from "../compliance/operation-result-pii";
 
 export const DEFAULT_LLM_CACHE_TTL_HOURS = 24;
 /** 运维可调短、不容许超 7 天——缓存不是数据存储，过期即失效。 */
@@ -108,6 +109,7 @@ export function createPrismaLlmResultCache(
           FROM llm_extraction_cache
           WHERE workspace_id = ${workspaceId}::uuid
             AND cache_key = ${cacheKey}
+            AND NOT (task_id = ANY(${[...PII_MODEL_TASK_IDS]}::text[]))
             AND expires_at > statement_timestamp()
           LIMIT 1
         `,
@@ -123,7 +125,7 @@ export function createPrismaLlmResultCache(
       result: unknown,
       ttlHours: number,
     ): Promise<void> {
-      if (!UUID_RE.test(workspaceId)) return;
+      if (!UUID_RE.test(workspaceId) || isPiiModelTaskId(taskId)) return;
       const createdAt = now();
       const expiresAt = new Date(createdAt.getTime() + ttlHours * 60 * 60 * 1000);
       const payload = JSON.stringify(result);

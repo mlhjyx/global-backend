@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import type { ModelPromptTrace } from './model-prompt-trace';
 import { microusdFromTokens } from './model-token-cost';
 import type { ModelWebSearchProvenance } from './types';
+import { isPiiModelTaskId } from '../compliance/operation-result-pii';
 import { boundWebSearchProvenance } from './vendor-web-search';
 
 export interface TraceEntry {
@@ -161,6 +162,7 @@ export class AiTraceSink {
       entry.cachedInputTokens > 0
         ? { cachedInputTokens: entry.cachedInputTokens }
         : undefined;
+    const personalTask = isPiiModelTaskId(entry.task);
     const boundedWebSearch =
       entry.webSearch !== undefined
         ? boundWebSearchProvenance(entry.webSearch)
@@ -170,7 +172,7 @@ export class AiTraceSink {
     const effectiveSearchActionRequests =
       boundedWebSearch?.searchActionRequests ?? entry.webSearchActionRequests;
     const webSearchMeta =
-      boundedWebSearch !== undefined
+      boundedWebSearch !== undefined && !personalTask
         ? { webSearch: boundedWebSearch }
         : typeof effectiveWebSearchRequests === 'number' &&
             Number.isSafeInteger(effectiveWebSearchRequests) &&
@@ -201,7 +203,7 @@ export class AiTraceSink {
             provider: entry.provider,
             model: entry.model,
             status: entry.status,
-            errorMessage: entry.errorMessage?.slice(0, 500) ?? null,
+            errorMessage: personalTask ? null : entry.errorMessage?.slice(0, 500) ?? null,
             latencyMs: entry.latencyMs,
             inputTokens: entry.inputTokens ?? null,
             outputTokens: entry.outputTokens ?? null,

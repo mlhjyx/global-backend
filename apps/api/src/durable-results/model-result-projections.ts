@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { queryPlanSearchCategoriesSchema } from '../ai-tasks/query-plan-search-categories.schema';
 import { cleanDirectoryListingLocation } from '../discovery/directory-record-cleaner';
 import { isContactFreeText } from '../discovery/raw-source-provider-normalizer';
@@ -1066,10 +1065,6 @@ const PAGE_COMPANY_ROUTE_SOURCES = [
 
 const PAGE_DIGEST_SHA256_RE = /^[0-9a-f]{64}$/;
 
-function sha256ProjectionDigest(input: string): string {
-  return createHash("sha256").update(input, "utf8").digest("hex");
-}
-
 function assertSha256Hex(value: unknown): string {
   if (typeof value !== "string" || !PAGE_DIGEST_SHA256_RE.test(value)) {
     throw new Error("MODEL_RESULT_REPLAY_INVALID");
@@ -1141,36 +1136,94 @@ const pagePersonContactsSummarySchema = objectSchema(
   ],
 );
 
+const pageVerifiedPersonPhoneSchema = optionalObjectSchema(
+  {
+    value: stringSchema(80),
+    phoneType: stringSchema(16, { enum: [...PAGE_PERSON_PHONE_TYPES] }),
+    phoneExt: stringSchema(32),
+    alsoCompanyHotline: { type: "boolean" },
+  },
+  ["value", "phoneType"],
+);
+
+const pageVerifiedPersonAdditionalPointSchema = optionalObjectSchema(
+  {
+    type: stringSchema(24, { enum: [...PAGE_PERSON_ADDITIONAL_TYPES] }),
+    value: stringSchema(512),
+    alsoCompanyHotline: { type: "boolean" },
+  },
+  ["type", "value"],
+);
+
+const pageVerifiedPersonSchema = optionalObjectSchema(
+  {
+    atomicBlockIndex: numberSchema(0, 1024, true),
+    fullName: stringSchema(200),
+    title: stringSchema(200),
+    email: stringSchema(320),
+    phones: arraySchema(16, pageVerifiedPersonPhoneSchema),
+    whatsapp: stringSchema(512),
+    whatsappAlsoCompanyHotline: { type: "boolean" },
+    linkedin: stringSchema(512),
+    xing: stringSchema(512),
+    additionalPoints: arraySchema(16, pageVerifiedPersonAdditionalPointSchema),
+  },
+  ["atomicBlockIndex", "fullName", "phones", "additionalPoints"],
+);
+
+const pageVerifiedCompanyItemSchema = optionalObjectSchema(
+  {
+    atomicBlockIndex: numberSchema(0, 1024, true),
+    channel: stringSchema(24, { enum: [...PAGE_COMPANY_CHANNEL_KINDS] }),
+    value: stringSchema(512),
+    phoneType: stringSchema(16, { enum: [...PAGE_PERSON_PHONE_TYPES] }),
+    phoneExt: stringSchema(32),
+    ambiguousSubject: { type: "boolean" },
+    phoneSourceContext: stringSchema(40, { enum: [...PAGE_COMPANY_PHONE_SOURCE_CONTEXTS] }),
+    messagingSourceContext: stringSchema(40, { enum: [...PAGE_COMPANY_MESSAGING_SOURCE_CONTEXTS] }),
+    routeSource: stringSchema(32, { enum: [...PAGE_COMPANY_ROUTE_SOURCES] }),
+  },
+  ["atomicBlockIndex", "channel", "value", "routeSource"],
+);
+
+const pageVerifiedUnclearItemSchema = optionalObjectSchema(
+  {
+    kind: stringSchema(16, { enum: ["phone", "whatsapp", "im", "social"] }),
+    value: stringSchema(512),
+    phoneExt: stringSchema(32),
+    fromPersonContext: { type: "boolean" },
+    isCompanyUnclearPhone: { type: "boolean" },
+    fromVeto: { type: "boolean" },
+  },
+  ["kind", "value", "fromPersonContext"],
+);
+
 /**
- * Fail-closed zero-PII verified-only projection for `discovery.extract_page_person_contacts`:
+ * Fail-closed verified-only projection for `discovery.extract_page_person_contacts`:
  * 1. Physically rejects raw unverified model output (missing `verification_status: 'verified'`
  *    or containing unverified `name_quote`/`evidence_quote` snippets);
- * 2. Never persists plaintext names, phones, emails, IM handles, titles, or URLs into
- *    `discovery_v3_operation.result` — persists only block/item counts, verification reason codes,
- *    and irreversible SHA-256 digests (`replayPolicy: 'digest_only_no_pii'`).
- *    Verified person contacts are encrypted via PR-1 (`enc:v2`) into `canonical_contact`/`contact_point`;
- *    replay of a digest-only operation degrades safely to whitelist fallback.
+ * 2. New writes use `replayPolicy: 'verified_payload'` and are encrypted at rest via per-tenant
+ *    `enc:v2` (`PII_PURPOSE.DISCOVERY_V3_OPERATION_RESULT`) at the `discovery_v3_operation`
+ *    persistence boundary so workflow replay reconstructs exact verified contacts with zero
+ *    data loss and zero plaintext in PostgreSQL;
+ * 3. Retains backward-compatible replay support for historical #1363 `digest_only_no_pii` rows.
  */
 const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> = {
   schema: "discovery-extract-page-person-contacts/v1",
   jsonSchema: modelResultSchema(
-    objectSchema(
+    optionalObjectSchema(
       {
         verificationStatus: stringSchema(16, { enum: ["verified"] }),
-        replayPolicy: stringSchema(32, { enum: ["digest_only_no_pii"] }),
+        replayPolicy: stringSchema(32, { enum: ["verified_payload", "digest_only_no_pii"] }),
+        people: arraySchema(64, pageVerifiedPersonSchema),
+        companyItems: arraySchema(128, pageVerifiedCompanyItemSchema),
+        unclearItems: arraySchema(128, pageVerifiedUnclearItemSchema),
         personDigests: arraySchema(64, pageVerifiedPersonDigestSchema),
         companyItemDigests: arraySchema(128, pageVerifiedCompanyDigestSchema),
         unclearItemDigests: arraySchema(128, pageVerifiedUnclearDigestSchema),
         summary: pagePersonContactsSummarySchema,
       },
-      [
-        "verificationStatus",
-        "replayPolicy",
-        "personDigests",
-        "companyItemDigests",
-        "unclearItemDigests",
-        "summary",
-      ],
+      ["verificationStatus", "replayPolicy", "summary"],
     ),
   ),
   project(raw) {
@@ -1227,29 +1280,12 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
 
     const isReplayRedacted =
       hasField(result.data, "replay_redacted") && field(result.data, "replay_redacted") === true;
-
-    let personDigests: Array<{
-      atomicBlockIndex: unknown;
-      nameSha256: string;
-      channelDigests: string[];
-      channelCount: number;
-      hasTitle: boolean;
-    }>;
-    let companyItemDigests: Array<{
-      atomicBlockIndex: unknown;
-      channel: unknown;
-      routeSource: unknown;
-      valueSha256: string;
-    }>;
-    let unclearItemDigests: Array<{
-      kind: unknown;
-      fromPersonContext: unknown;
-      valueSha256: string;
-    }>;
-
     const rawPeopleArr = denseArray(field(result.data, "people"));
     const rawCompanyArr = denseArray(field(result.data, "company_items"));
     const rawUnclearArr = denseArray(field(result.data, "unclear_items"));
+    const atomicBlocksCount = hasField(summarySrc, "atomic_blocks")
+      ? field(summarySrc, "atomic_blocks")
+      : 0;
 
     if (isReplayRedacted) {
       if (
@@ -1265,7 +1301,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
         ["people", "company_items", "unclear_items"],
         ["people", "company_items", "unclear_items"],
       );
-      personDigests = denseArray(field(digestsSrc, "people")).map((entry) => {
+      const personDigests = denseArray(field(digestsSrc, "people")).map((entry) => {
         const rec = ownDataRecord(
           entry,
           ["atomicBlockIndex", "nameSha256", "channelDigests", "channelCount", "hasTitle"],
@@ -1279,7 +1315,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           hasTitle: Boolean(field(rec, "hasTitle")),
         };
       });
-      companyItemDigests = denseArray(field(digestsSrc, "company_items")).map((entry) => {
+      const companyItemDigests = denseArray(field(digestsSrc, "company_items")).map((entry) => {
         const rec = ownDataRecord(
           entry,
           ["atomicBlockIndex", "channel", "routeSource", "valueSha256"],
@@ -1292,7 +1328,7 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           valueSha256: assertSha256Hex(field(rec, "valueSha256")),
         };
       });
-      unclearItemDigests = denseArray(field(digestsSrc, "unclear_items")).map((entry) => {
+      const unclearItemDigests = denseArray(field(digestsSrc, "unclear_items")).map((entry) => {
         const rec = ownDataRecord(
           entry,
           ["kind", "fromPersonContext", "valueSha256"],
@@ -1304,38 +1340,57 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           valueSha256: assertSha256Hex(field(rec, "valueSha256")),
         };
       });
-    } else {
-      if (hasField(result.data, "digests")) {
+      const unclearItemsCount = hasField(summarySrc, "unclear_items")
+        ? field(summarySrc, "unclear_items")
+        : unclearItemDigests.length;
+
+      return projectModelResultEnvelope(result, {
+        verificationStatus: "verified",
+        replayPolicy: "digest_only_no_pii",
+        personDigests,
+        companyItemDigests,
+        unclearItemDigests,
+        summary: {
+          atomicBlocks: atomicBlocksCount,
+          rawPeople: field(summarySrc, "raw_people"),
+          verifiedPeople: field(summarySrc, "verified_people"),
+          rawPersonItems: field(summarySrc, "raw_person_items"),
+          acceptedPersonItems: field(summarySrc, "accepted_person_items"),
+          rawCompanyItems: field(summarySrc, "raw_company_items"),
+          acceptedCompanyItems: field(summarySrc, "accepted_company_items"),
+          unclearItems: unclearItemsCount,
+          droppedReasons,
+        },
+      });
+    }
+
+    if (hasField(result.data, "digests")) {
+      throw new Error("MODEL_RESULT_REPLAY_INVALID");
+    }
+
+    const people = rawPeopleArr.map((person) => {
+      const rec = ownDataRecord(
+        person,
+        [
+          "atomicBlockIndex",
+          "fullName",
+          "title",
+          "email",
+          "phones",
+          "whatsapp",
+          "whatsappAlsoCompanyHotline",
+          "linkedin",
+          "xing",
+          "additionalPoints",
+        ],
+        ["atomicBlockIndex", "fullName", "phones", "additionalPoints"],
+      );
+      const fullName = field(rec, "fullName");
+      if (typeof fullName !== "string" || !fullName.trim()) {
         throw new Error("MODEL_RESULT_REPLAY_INVALID");
       }
-      personDigests = rawPeopleArr.slice(0, 64).map((person) => {
-        const rec = ownDataRecord(
-          person,
-          [
-            "atomicBlockIndex",
-            "fullName",
-            "title",
-            "email",
-            "phones",
-            "whatsapp",
-            "whatsappAlsoCompanyHotline",
-            "linkedin",
-            "xing",
-            "additionalPoints",
-          ],
-          ["atomicBlockIndex", "fullName", "phones", "additionalPoints"],
-        );
-        const fullName = field(rec, "fullName");
-        if (typeof fullName !== "string" || !fullName.trim()) {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        const channelDigestList: string[] = [];
-        if (hasField(rec, "email")) {
-          const em = field(rec, "email");
-          if (typeof em !== "string") throw new Error("MODEL_RESULT_REPLAY_INVALID");
-          channelDigestList.push(sha256ProjectionDigest(`email:${em.trim().toLowerCase()}`));
-        }
-        for (const ph of denseArray(field(rec, "phones"))) {
+      const phones = denseArray(field(rec, "phones"))
+        .map((ph) => {
           const pr = ownDataRecord(
             ph,
             ["value", "phoneType", "phoneExt", "alsoCompanyHotline"],
@@ -1343,33 +1398,24 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           );
           const val = field(pr, "value");
           const pt = field(pr, "phoneType");
-          const ext = hasField(pr, "phoneExt") ? field(pr, "phoneExt") : "";
           if (
             typeof val !== "string" ||
             typeof pt !== "string" ||
-            !PAGE_PERSON_PHONE_TYPES.includes(pt as (typeof PAGE_PERSON_PHONE_TYPES)[number]) ||
-            (ext !== "" && typeof ext !== "string")
+            !PAGE_PERSON_PHONE_TYPES.includes(pt as (typeof PAGE_PERSON_PHONE_TYPES)[number])
           ) {
             throw new Error("MODEL_RESULT_REPLAY_INVALID");
           }
-          channelDigestList.push(sha256ProjectionDigest(`phone:${val}|${pt}|${ext}`));
-        }
-        if (hasField(rec, "whatsapp")) {
-          const wa = field(rec, "whatsapp");
-          if (typeof wa !== "string") throw new Error("MODEL_RESULT_REPLAY_INVALID");
-          channelDigestList.push(sha256ProjectionDigest(`whatsapp:${wa.trim().toLowerCase()}`));
-        }
-        if (hasField(rec, "linkedin")) {
-          const li = field(rec, "linkedin");
-          if (typeof li !== "string") throw new Error("MODEL_RESULT_REPLAY_INVALID");
-          channelDigestList.push(sha256ProjectionDigest(`linkedin:${li.trim().toLowerCase()}`));
-        }
-        if (hasField(rec, "xing")) {
-          const xi = field(rec, "xing");
-          if (typeof xi !== "string") throw new Error("MODEL_RESULT_REPLAY_INVALID");
-          channelDigestList.push(sha256ProjectionDigest(`xing:${xi.trim().toLowerCase()}`));
-        }
-        for (const pt of denseArray(field(rec, "additionalPoints"))) {
+          return {
+            value: val,
+            phoneType: pt,
+            ...(hasField(pr, "phoneExt") ? { phoneExt: field(pr, "phoneExt") } : {}),
+            ...(hasField(pr, "alsoCompanyHotline")
+              ? { alsoCompanyHotline: field(pr, "alsoCompanyHotline") }
+              : {}),
+          };
+        });
+      const additionalPoints = denseArray(field(rec, "additionalPoints"))
+        .map((pt) => {
           const ptr = ownDataRecord(
             pt,
             ["type", "value", "alsoCompanyHotline"],
@@ -1386,105 +1432,109 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
           ) {
             throw new Error("MODEL_RESULT_REPLAY_INVALID");
           }
-          channelDigestList.push(sha256ProjectionDigest(`${pType}:${pVal.trim().toLowerCase()}`));
-        }
-        const titleVal = hasField(rec, "title") ? field(rec, "title") : undefined;
-        if (titleVal !== undefined && typeof titleVal !== "string") {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        channelDigestList.sort();
-        return {
-          atomicBlockIndex: field(rec, "atomicBlockIndex"),
-          nameSha256: sha256ProjectionDigest(
-            `person_name:${fullName.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase()}`,
-          ),
-          channelDigests: channelDigestList.slice(0, 32),
-          channelCount: channelDigestList.length,
-          hasTitle: Boolean(titleVal && titleVal.trim().length > 0),
-        };
-      });
+          return {
+            type: pType,
+            value: pVal,
+            ...(hasField(ptr, "alsoCompanyHotline")
+              ? { alsoCompanyHotline: field(ptr, "alsoCompanyHotline") }
+              : {}),
+          };
+        });
+      return {
+        atomicBlockIndex: field(rec, "atomicBlockIndex"),
+        fullName,
+        ...(hasField(rec, "title") ? { title: field(rec, "title") } : {}),
+        ...(hasField(rec, "email") ? { email: field(rec, "email") } : {}),
+        phones,
+        ...(hasField(rec, "whatsapp") ? { whatsapp: field(rec, "whatsapp") } : {}),
+        ...(hasField(rec, "whatsappAlsoCompanyHotline")
+          ? { whatsappAlsoCompanyHotline: field(rec, "whatsappAlsoCompanyHotline") }
+          : {}),
+        ...(hasField(rec, "linkedin") ? { linkedin: field(rec, "linkedin") } : {}),
+        ...(hasField(rec, "xing") ? { xing: field(rec, "xing") } : {}),
+        additionalPoints,
+      };
+    });
 
-      companyItemDigests = rawCompanyArr.slice(0, 128).map((item) => {
-        const rec = ownDataRecord(
-          item,
-          [
-            "atomicBlockIndex",
-            "channel",
-            "value",
-            "phoneType",
-            "phoneExt",
-            "ambiguousSubject",
-            "phoneSourceContext",
-            "messagingSourceContext",
-            "routeSource",
-          ],
-          ["atomicBlockIndex", "channel", "value", "routeSource"],
-        );
-        const channel = field(rec, "channel");
-        const val = field(rec, "value");
-        const ext = hasField(rec, "phoneExt") ? field(rec, "phoneExt") : "";
-        if (typeof channel !== "string" || typeof val !== "string" || typeof ext !== "string") {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        if (
-          hasField(rec, "phoneSourceContext") &&
-          !PAGE_COMPANY_PHONE_SOURCE_CONTEXTS.includes(
-            field(rec, "phoneSourceContext") as (typeof PAGE_COMPANY_PHONE_SOURCE_CONTEXTS)[number],
-          )
-        ) {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        if (
-          hasField(rec, "messagingSourceContext") &&
-          !PAGE_COMPANY_MESSAGING_SOURCE_CONTEXTS.includes(
-            field(rec, "messagingSourceContext") as (typeof PAGE_COMPANY_MESSAGING_SOURCE_CONTEXTS)[number],
-          )
-        ) {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        return {
-          atomicBlockIndex: field(rec, "atomicBlockIndex"),
-          channel,
-          routeSource: field(rec, "routeSource"),
-          valueSha256: sha256ProjectionDigest(
-            `company:${channel}:${val.trim().toLowerCase()}|${ext}`,
-          ),
-        };
-      });
+    const companyItems = rawCompanyArr.map((item) => {
+      const rec = ownDataRecord(
+        item,
+        [
+          "atomicBlockIndex",
+          "channel",
+          "value",
+          "phoneType",
+          "phoneExt",
+          "ambiguousSubject",
+          "phoneSourceContext",
+          "messagingSourceContext",
+          "routeSource",
+        ],
+        ["atomicBlockIndex", "channel", "value", "routeSource"],
+      );
+      if (
+        hasField(rec, "phoneSourceContext") &&
+        !PAGE_COMPANY_PHONE_SOURCE_CONTEXTS.includes(
+          field(rec, "phoneSourceContext") as (typeof PAGE_COMPANY_PHONE_SOURCE_CONTEXTS)[number],
+        )
+      ) {
+        throw new Error("MODEL_RESULT_REPLAY_INVALID");
+      }
+      if (
+        hasField(rec, "messagingSourceContext") &&
+        !PAGE_COMPANY_MESSAGING_SOURCE_CONTEXTS.includes(
+          field(rec, "messagingSourceContext") as (typeof PAGE_COMPANY_MESSAGING_SOURCE_CONTEXTS)[number],
+        )
+      ) {
+        throw new Error("MODEL_RESULT_REPLAY_INVALID");
+      }
+      return {
+        atomicBlockIndex: field(rec, "atomicBlockIndex"),
+        channel: field(rec, "channel"),
+        value: field(rec, "value"),
+        ...(hasField(rec, "phoneType") ? { phoneType: field(rec, "phoneType") } : {}),
+        ...(hasField(rec, "phoneExt") ? { phoneExt: field(rec, "phoneExt") } : {}),
+        ...(hasField(rec, "ambiguousSubject")
+          ? { ambiguousSubject: field(rec, "ambiguousSubject") }
+          : {}),
+        ...(hasField(rec, "phoneSourceContext")
+          ? { phoneSourceContext: field(rec, "phoneSourceContext") }
+          : {}),
+        ...(hasField(rec, "messagingSourceContext")
+          ? { messagingSourceContext: field(rec, "messagingSourceContext") }
+          : {}),
+        routeSource: field(rec, "routeSource"),
+      };
+    });
 
-      unclearItemDigests = rawUnclearArr.slice(0, 128).map((item) => {
-        const rec = ownDataRecord(
-          item,
-          ["kind", "value", "phoneExt", "fromPersonContext", "isCompanyUnclearPhone", "fromVeto"],
-          ["kind", "value", "fromPersonContext"],
-        );
-        const kind = field(rec, "kind");
-        const val = field(rec, "value");
-        const ext = hasField(rec, "phoneExt") ? field(rec, "phoneExt") : "";
-        if (typeof kind !== "string" || typeof val !== "string" || typeof ext !== "string") {
-          throw new Error("MODEL_RESULT_REPLAY_INVALID");
-        }
-        return {
-          kind,
-          fromPersonContext: field(rec, "fromPersonContext"),
-          valueSha256: sha256ProjectionDigest(`unclear:${kind}:${val.trim().toLowerCase()}|${ext}`),
-        };
-      });
-    }
+    const unclearItems = rawUnclearArr.map((item) => {
+      const rec = ownDataRecord(
+        item,
+        ["kind", "value", "phoneExt", "fromPersonContext", "isCompanyUnclearPhone", "fromVeto"],
+        ["kind", "value", "fromPersonContext"],
+      );
+      return {
+        kind: field(rec, "kind"),
+        value: field(rec, "value"),
+        ...(hasField(rec, "phoneExt") ? { phoneExt: field(rec, "phoneExt") } : {}),
+        fromPersonContext: field(rec, "fromPersonContext"),
+        ...(hasField(rec, "isCompanyUnclearPhone")
+          ? { isCompanyUnclearPhone: field(rec, "isCompanyUnclearPhone") }
+          : {}),
+        ...(hasField(rec, "fromVeto") ? { fromVeto: field(rec, "fromVeto") } : {}),
+      };
+    });
 
-    const atomicBlocksCount = hasField(summarySrc, "atomic_blocks")
-      ? field(summarySrc, "atomic_blocks")
-      : 0;
     const unclearItemsCount = hasField(summarySrc, "unclear_items")
       ? field(summarySrc, "unclear_items")
-      : unclearItemDigests.length;
+      : unclearItems.length;
 
     return projectModelResultEnvelope(result, {
       verificationStatus: "verified",
-      replayPolicy: "digest_only_no_pii",
-      personDigests,
-      companyItemDigests,
-      unclearItemDigests,
+      replayPolicy: "verified_payload",
+      people,
+      companyItems,
+      unclearItems,
       summary: {
         atomicBlocks: atomicBlocksCount,
         rawPeople: field(summarySrc, "raw_people"),
@@ -1503,54 +1553,118 @@ const pagePersonContactsDefinition: TypedProjectionDefinition<unknown, unknown> 
       data: UnknownRecord & {
         verificationStatus: string;
         replayPolicy: string;
-        personDigests: readonly UnknownRecord[];
-        companyItemDigests: readonly UnknownRecord[];
-        unclearItemDigests: readonly UnknownRecord[];
+        people?: readonly UnknownRecord[];
+        companyItems?: readonly UnknownRecord[];
+        unclearItems?: readonly UnknownRecord[];
+        personDigests?: readonly UnknownRecord[];
+        companyItemDigests?: readonly UnknownRecord[];
+        unclearItemDigests?: readonly UnknownRecord[];
         summary: UnknownRecord & { droppedReasons: readonly UnknownRecord[] };
       };
       provider: string;
       model: string;
     };
+    const summary = {
+      atomic_blocks: result.data.summary.atomicBlocks,
+      raw_people: result.data.summary.rawPeople,
+      verified_people: result.data.summary.verifiedPeople,
+      raw_person_items: result.data.summary.rawPersonItems,
+      accepted_person_items: result.data.summary.acceptedPersonItems,
+      raw_company_items: result.data.summary.rawCompanyItems,
+      accepted_company_items: result.data.summary.acceptedCompanyItems,
+      unclear_items: result.data.summary.unclearItems,
+      dropped_reasons: result.data.summary.droppedReasons.map((entry) => ({
+        reason: entry.reason,
+        count: entry.count,
+      })),
+    };
+    if (result.data.replayPolicy === "digest_only_no_pii") {
+      return restoreModelResult(result, {
+        verification_status: result.data.verificationStatus,
+        replay_redacted: true,
+        people: [],
+        company_items: [],
+        unclear_items: [],
+        digests: {
+          people: (result.data.personDigests ?? []).map((d) => ({
+            atomicBlockIndex: d.atomicBlockIndex,
+            nameSha256: d.nameSha256,
+            channelDigests: [...(d.channelDigests as readonly string[])],
+            channelCount: d.channelCount,
+            hasTitle: d.hasTitle,
+          })),
+          company_items: (result.data.companyItemDigests ?? []).map((d) => ({
+            atomicBlockIndex: d.atomicBlockIndex,
+            channel: d.channel,
+            routeSource: d.routeSource,
+            valueSha256: d.valueSha256,
+          })),
+          unclear_items: (result.data.unclearItemDigests ?? []).map((d) => ({
+            kind: d.kind,
+            fromPersonContext: d.fromPersonContext,
+            valueSha256: d.valueSha256,
+          })),
+        },
+        summary,
+      });
+    }
     return restoreModelResult(result, {
       verification_status: result.data.verificationStatus,
-      replay_redacted: true,
-      people: [],
-      company_items: [],
-      unclear_items: [],
-      digests: {
-        people: result.data.personDigests.map((d) => ({
-          atomicBlockIndex: d.atomicBlockIndex,
-          nameSha256: d.nameSha256,
-          channelDigests: [...(d.channelDigests as readonly string[])],
-          channelCount: d.channelCount,
-          hasTitle: d.hasTitle,
+      people: (result.data.people ?? []).map((person) => ({
+        atomicBlockIndex: person.atomicBlockIndex,
+        fullName: person.fullName,
+        ...(hasField(person, "title") ? { title: person.title } : {}),
+        ...(hasField(person, "email") ? { email: person.email } : {}),
+        phones: (person.phones as readonly UnknownRecord[]).map((ph) => ({
+          value: ph.value,
+          phoneType: ph.phoneType,
+          ...(hasField(ph, "phoneExt") ? { phoneExt: ph.phoneExt } : {}),
+          ...(hasField(ph, "alsoCompanyHotline")
+            ? { alsoCompanyHotline: ph.alsoCompanyHotline }
+            : {}),
         })),
-        company_items: result.data.companyItemDigests.map((d) => ({
-          atomicBlockIndex: d.atomicBlockIndex,
-          channel: d.channel,
-          routeSource: d.routeSource,
-          valueSha256: d.valueSha256,
+        ...(hasField(person, "whatsapp") ? { whatsapp: person.whatsapp } : {}),
+        ...(hasField(person, "whatsappAlsoCompanyHotline")
+          ? { whatsappAlsoCompanyHotline: person.whatsappAlsoCompanyHotline }
+          : {}),
+        ...(hasField(person, "linkedin") ? { linkedin: person.linkedin } : {}),
+        ...(hasField(person, "xing") ? { xing: person.xing } : {}),
+        additionalPoints: (person.additionalPoints as readonly UnknownRecord[]).map((pt) => ({
+          type: pt.type,
+          value: pt.value,
+          ...(hasField(pt, "alsoCompanyHotline")
+            ? { alsoCompanyHotline: pt.alsoCompanyHotline }
+            : {}),
         })),
-        unclear_items: result.data.unclearItemDigests.map((d) => ({
-          kind: d.kind,
-          fromPersonContext: d.fromPersonContext,
-          valueSha256: d.valueSha256,
-        })),
-      },
-      summary: {
-        atomic_blocks: result.data.summary.atomicBlocks,
-        raw_people: result.data.summary.rawPeople,
-        verified_people: result.data.summary.verifiedPeople,
-        raw_person_items: result.data.summary.rawPersonItems,
-        accepted_person_items: result.data.summary.acceptedPersonItems,
-        raw_company_items: result.data.summary.rawCompanyItems,
-        accepted_company_items: result.data.summary.acceptedCompanyItems,
-        unclear_items: result.data.summary.unclearItems,
-        dropped_reasons: result.data.summary.droppedReasons.map((entry) => ({
-          reason: entry.reason,
-          count: entry.count,
-        })),
-      },
+      })),
+      company_items: (result.data.companyItems ?? []).map((item) => ({
+        atomicBlockIndex: item.atomicBlockIndex,
+        channel: item.channel,
+        value: item.value,
+        ...(hasField(item, "phoneType") ? { phoneType: item.phoneType } : {}),
+        ...(hasField(item, "phoneExt") ? { phoneExt: item.phoneExt } : {}),
+        ...(hasField(item, "ambiguousSubject")
+          ? { ambiguousSubject: item.ambiguousSubject }
+          : {}),
+        ...(hasField(item, "phoneSourceContext")
+          ? { phoneSourceContext: item.phoneSourceContext }
+          : {}),
+        ...(hasField(item, "messagingSourceContext")
+          ? { messagingSourceContext: item.messagingSourceContext }
+          : {}),
+        routeSource: item.routeSource,
+      })),
+      unclear_items: (result.data.unclearItems ?? []).map((item) => ({
+        kind: item.kind,
+        value: item.value,
+        ...(hasField(item, "phoneExt") ? { phoneExt: item.phoneExt } : {}),
+        fromPersonContext: item.fromPersonContext,
+        ...(hasField(item, "isCompanyUnclearPhone")
+          ? { isCompanyUnclearPhone: item.isCompanyUnclearPhone }
+          : {}),
+        ...(hasField(item, "fromVeto") ? { fromVeto: item.fromVeto } : {}),
+      })),
+      summary,
     });
   },
 };

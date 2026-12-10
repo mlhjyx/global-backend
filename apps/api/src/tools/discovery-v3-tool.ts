@@ -8,6 +8,12 @@ import {
   type DiscoveryV3ClaimedOperation, type DiscoveryV3Cost, type DiscoveryV3OperationInput,
 } from '../durable-results/discovery-v3-operation-contract';
 import { parseGenericOperationProjection, projectGenericOperationResult, type GenericOperationProjection } from './generic-operation-projection';
+import {
+  isPiiOperationProjectionSchema,
+  operationResultSha256,
+  sealOperationProjection,
+  unsealOperationProjection,
+} from '../compliance/operation-result-pii';
 import type { ArtifactSubjectRef } from './artifact-execution-port';
 import type { DiscoveryV3ArtifactExecutionPort, PreparedDiscoveryV3Artifact } from './discovery-v3-artifact-execution-port';
 import { assertToolExternalActionAuthorized, type Tool, type ToolContext, type ToolResult } from './tool-contract';
@@ -148,7 +154,7 @@ export async function executeDiscoveryV3Tool<I, O>(input: {
             replay = artifact ? await artifact.port.replay({
               identity: { workspaceId: context.workspaceId, operationId: decision.operationId, requestSha256: operation.requestSha256 },
               tool, subjectRef: artifact.subjectRef, projection: decision.result, resultSha256: decision.resultSha256, signal: scope.signal,
-            }) : input.restore(decision.result);
+            }) : input.restore(unsealOperationProjection(decision.result, context.workspaceId));
             if (replay) {
               replayLink = { operation, operationId: decision.operationId, resultSha256: decision.resultSha256 };
               throw REPLAY;
@@ -210,7 +216,10 @@ export async function executeDiscoveryV3Tool<I, O>(input: {
         tool, input: request, result, subjectRef: artifact.subjectRef, signal: scope.signal,
       });
     }
-    projection = prepared?.projection ?? input.project(result);
+    const rawProjection = prepared?.projection ?? input.project(result);
+    projection = !prepared && isPiiOperationProjectionSchema(rawProjection.schema)
+      ? sealOperationProjection(rawProjection, context.workspaceId)
+      : rawProjection;
   } catch (error) {
     await persistDiscoveryV3WireReceipt(scope, operation, claim, { outcome: 'FAILED', cost });
     throw error;
@@ -218,7 +227,7 @@ export async function executeDiscoveryV3Tool<I, O>(input: {
   try {
     await persistDiscoveryV3WireReceipt(scope, operation, claim, { outcome: 'SUCCEEDED', result: projection, cost }, prepared?.commit);
     const verified = prepared ? await prepared.readResult() : result;
-    scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: projection.digest });
+    scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: operationResultSha256(projection) });
     return verified;
   } finally {
     await prepared?.cleanup();
