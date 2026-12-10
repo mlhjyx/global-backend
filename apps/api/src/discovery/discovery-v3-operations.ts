@@ -1,3 +1,5 @@
+import { scrubNewOperationResult } from '../compliance/operation-result-erasure';
+import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { randomUUID } from 'node:crypto';
 import { Prisma, type DiscoveryV3Operation } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -13,6 +15,18 @@ import { boundWebSearchProvenance } from '../model-gateway/vendor-web-search';
 import type { DiscoveryV3ResultLink } from '../durable-results/discovery-v3-operation-scope';
 import { isTypedProjectionSchema } from '../durable-results/durable-result-strategy';
 import { parseGenericOperationProjection, projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
+import {
+  extractOperationProjectionSubjectRefs,
+  isPiiModelTaskId,
+  isDigestOnlyPageProjection,
+  isPiiOperationProjectionSchema,
+  operationResultSha256,
+  isRedactedRepairDraftProjection,
+  isSealedOperationProjection,
+  unsealOperationProjection,
+  sealOperationProjection,
+} from '../compliance/operation-result-pii';
+import { legacyPlaintextReadAllowed } from '../compliance/pii-crypto';
 import type { ProviderCompanyRecord } from './provider-contract';
 import { ARTIFACT_RESULT_PRODUCERS } from '../durable-results/artifact/artifact-materializer.registry';
 import { DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA, parseDiscoveryV3ArtifactProjection } from '../tools/discovery-v3-artifact-execution-port';
@@ -285,7 +299,15 @@ function nativeResultSchemaAllowed(
 function checkedResult(row: DiscoveryV3Operation): GenericOperationProjection | null {
   if (row.result === null && row.resultSha256 === null) return null;
   const checked = parseGenericOperationProjection(row.result);
-  if (checked.digest !== row.resultSha256 || checked.kind !== row.kind.toLowerCase() || !nativeResultSchemaAllowed(checked, row.id, row)) {
+  if (operationResultSha256(checked) !== row.resultSha256 || checked.kind !== row.kind.toLowerCase() || !nativeResultSchemaAllowed(checked, row.id, row)) {
+    return reject('DISCOVERY_V3_OPERATION_CONFLICT');
+  }
+  if (
+    isPiiOperationProjectionSchema(checked.schema) &&
+    !isSealedOperationProjection(checked) &&
+    !isDigestOnlyPageProjection(checked) &&
+    !legacyPlaintextReadAllowed()
+  ) {
     return reject('DISCOVERY_V3_OPERATION_CONFLICT');
   }
   return checked;
@@ -399,7 +421,7 @@ async function persistReceipt(
   tx: Prisma.TransactionClient, row: DiscoveryV3Operation, receipt: DiscoveryV3WireReceipt, finishedAt: Date,
 ): Promise<DiscoveryV3Operation> {
   const observation = costObservation(receipt.cost, receipt.usage ?? null);
-  const resultSha256 = receipt.result?.digest ?? null;
+  const resultSha256 = receipt.result ? operationResultSha256(receipt.result) : null;
   const receiptSha256 = discoveryV3Digest({
     outcome: receipt.outcome, resultSha256, model: receipt.model ?? null, ...observation,
   });
@@ -439,6 +461,25 @@ async function persistReceipt(
       cost: effectiveObservation.cost, usage: effectiveObservation.usage, model: receipt.model ?? row.model,
     },
   });
+  if (
+    receipt.outcome === 'SUCCEEDED' &&
+    receipt.result &&
+    isSealedOperationProjection(receipt.result)
+  ) {
+    const inner = unsealOperationProjection(receipt.result, row.workspaceId);
+    const refs = extractOperationProjectionSubjectRefs(inner, row.workspaceId);
+    if (refs.length > 0) {
+      await tx.discoveryV3OperationPiiRef.createMany({
+        data: refs.map((ref) => ({
+          workspaceId: row.workspaceId,
+          operationId: row.id,
+          subjectKind: ref.subjectKind,
+          blindKey: ref.blindKey,
+        })),
+        skipDuplicates: true,
+      });
+    }
+  }
   if (digest !== supersedes) {
     await tx.discoveryV3CostRevision.create({ data: {
       workspaceId: row.workspaceId, operationId: row.id, digest, supersedes,
@@ -693,7 +734,11 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
         const projection = parseGenericOperationProjection(receipt.result);
         if (receipt.outcome !== 'SUCCEEDED' || projection.kind !== input.kind.toLowerCase() ||
             !nativeResultSchemaAllowed(projection, claim.operationId, input) ||
-            (projection.schema === DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA) !== Boolean(commitArtifact)) {
+            (projection.schema === DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA) !== Boolean(commitArtifact) ||
+            (isPiiOperationProjectionSchema(projection.schema) && !isSealedOperationProjection(projection)) ||
+            (projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
+              isPiiModelTaskId(input.action) &&
+              !isRedactedRepairDraftProjection(projection))) {
           reject('DISCOVERY_V3_OPERATION_INVALID');
         }
         result = projection;
@@ -706,6 +751,16 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
       const row = await readOperation(tx, command, input, claim.operationId);
       if (typeof claim.proof !== 'string' || discoveryV3Digest(claim.proof) !== row.claimProofSha256) {
         return reject('DISCOVERY_V3_OPERATION_BINDING_MISMATCH');
+      }
+      if (result && isSealedOperationProjection(result)) {
+        await lockWorkspaceSuppressionPolicy(tx, command.workspaceId);
+        const inner = unsealOperationProjection(result, command.workspaceId);
+        const sanitized = await scrubNewOperationResult(tx, command.workspaceId, inner);
+        if (sanitized.digest !== inner.digest) {
+          result = sealOperationProjection(sanitized, command.workspaceId, {
+            resultSha256: operationResultSha256(result),
+          });
+        }
       }
       const usage = await gatewayReceiptUsage(tx, row, receipt);
       const persisted = await persistReceipt(tx, row, { ...receipt, ...(rejectedResult ? { outcome: 'FAILED' as const } : {}), result, usage }, await dbClock(tx));
@@ -736,7 +791,10 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
       if (workerAttempt !== undefined && (run.status !== 'RUNNING' || run.v3WorkerAttempt !== workerAttempt)) {
         return reject('DISCOVERY_V3_OPERATION_BINDING_MISMATCH');
       }
-      await consume(tx, result, row.claimedAt);
+      const delivered = isSealedOperationProjection(result)
+        ? unsealOperationProjection(result, row.workspaceId)
+        : result;
+      await consume(tx, delivered, row.claimedAt);
       await tx.discoveryV3Operation.update({ where: { id: row.id }, data: { ack: consumerSha256 } });
       return true;
     }, { maxWait: 10_000, timeout: 30_000 });
@@ -765,7 +823,11 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
         if (row.status !== 'SUCCEEDED' || !proof || row.resultSha256 !== link.resultSha256 ||
             (row.ack !== null && row.ack !== consumerSha256)) return reject('DISCOVERY_V3_OPERATION_CONFLICT');
         if (row.ack) acknowledged++;
-        proofs.push(proof);
+        proofs.push(
+          isSealedOperationProjection(proof)
+            ? unsealOperationProjection(proof, row.workspaceId)
+            : proof,
+        );
       }
       if (acknowledged === links.length) return undefined;
       if (acknowledged) return reject('DISCOVERY_V3_OPERATION_CONFLICT');

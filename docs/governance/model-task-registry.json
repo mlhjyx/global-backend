@@ -268,7 +268,7 @@
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
-      "cacheable": true,
+      "cacheable": false,
       "registeredOnly": false
     },
     "discovery.extract_list": {
@@ -1221,7 +1221,7 @@
         "整页",
         "个人数据"
       ],
-      "cacheable": true,
+      "cacheable": false,
       "timingNotes": "另受 L2 活动截止和模型并发限制。"
     },
     {
@@ -1249,7 +1249,7 @@
         "整页",
         "个人数据"
       ],
-      "cacheable": true,
+      "cacheable": false,
       "timingNotes": "另受 L2 活动截止和模型并发限制。"
     },
     {

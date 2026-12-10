@@ -1473,6 +1473,7 @@ model DiscoveryV3Operation {
   run           DiscoveryRun             @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction)
   costRevisions DiscoveryV3CostRevision[]
   rawLinks      DiscoveryV3RawLink[]
+  piiRefs       DiscoveryV3OperationPiiRef[]
   artifact      GenericOperationArtifact?
   artifactPromotion DiscoveryV3ArtifactPromotion?
   gatewayProbes DiscoveryV3GatewayProbe[]
@@ -1573,6 +1574,19 @@ model DiscoveryV3RawLink {
   @@id([workspaceId, operationId, recordIndex])
   @@index([workspaceId, rawRecordId])
   @@map("discovery_v3_raw_link")
+}
+
+model DiscoveryV3OperationPiiRef {
+  workspaceId String   @map("workspace_id") @db.Uuid
+  operationId String   @map("operation_id") @db.Uuid
+  subjectKind String   @map("subject_kind") @db.VarChar(24)
+  blindKey    String   @map("blind_key") @db.VarChar(128)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  operation   DiscoveryV3Operation @relation(fields: [workspaceId, operationId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction, map: "discovery_v3_operation_pii_ref_operation_fkey")
+
+  @@id([workspaceId, operationId, subjectKind, blindKey])
+  @@index([workspaceId, subjectKind, blindKey], map: "discovery_v3_operation_pii_ref_lookup_idx")
+  @@map("discovery_v3_operation_pii_ref")
 }
 
 /// D-MA-7 记忆层 v0（episodic）：append-only 的 run 事件记忆。

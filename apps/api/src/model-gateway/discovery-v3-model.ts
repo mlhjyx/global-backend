@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence, traceLiveSearchJudgePrompt } from './search-judge-clues';
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
+import {
+  isPiiOperationProjectionSchema,
+  operationResultSha256,
+  sealOperationProjection,
+  unsealOperationProjection,
+} from '../compliance/operation-result-pii';
 import { checkAgainstSchema } from './schema-validate';
 import { projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
 import {
@@ -125,10 +131,6 @@ function projectRedactedDiscoveryV3RepairDraft<T>(
     schemaErrorCount,
   });
   const usage = knownUsage(undefined, result.usage);
-  const webSearch =
-    result.webSearch !== undefined
-      ? boundWebSearchProvenance(result.webSearch)
-      : undefined;
   return projectGenericOperationResult({
     kind: 'model',
     schema: DISCOVERY_V3_REPAIR_DRAFT_SCHEMA,
@@ -144,7 +146,6 @@ function projectRedactedDiscoveryV3RepairDraft<T>(
         : {}),
       usage,
       callCount: result.callCount ?? 1,
-      ...(webSearch !== undefined ? { webSearch } : {}),
     },
   });
 }
@@ -279,14 +280,18 @@ export function discoveryV3ModelProvider(input: {
     const claim = await scope.store.claim(scope.command, operation, workerAttempt);
     if (claim.status === 'REPLAY' && claim.result && claim.resultSha256 && context.durableResultSchema) {
       const result = claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
-        ? restoreDiscoveryV3RepairDraft<T>(claim.result)
-        : (restoreModelResultFromReplay(context.durableResultSchema, claim.result) as ModelResult<T>);
+        ? restoreDiscoveryV3RepairDraft<T>(unsealOperationProjection(claim.result, context.workspaceId))
+        : (restoreModelResultFromReplay(
+            context.durableResultSchema,
+            unsealOperationProjection(claim.result, context.workspaceId),
+          ) as ModelResult<T>);
       if (
         claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
         result.data !== null &&
         typeof result.data === 'object' &&
         (result.data as Record<string, unknown>).redacted === true &&
-        (result.data as Record<string, unknown>).reason === 'UNVERIFIED_OUTPUT_REDACTED'
+        ((result.data as Record<string, unknown>).reason === 'UNVERIFIED_OUTPUT_REDACTED' ||
+          (result.data as Record<string, unknown>).reason === 'PII_SUBJECT_ERASED')
       ) {
         throw new ProviderOutputError('STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED', result.usage, {
           reasonCode: 'STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED',
@@ -419,17 +424,22 @@ export function discoveryV3ModelProvider(input: {
           }
         }
       }
+      const redactRepairDraft =
+        requiresVerifiedTransform || isPiiOperationProjectionSchema(context.durableResultSchema);
       try {
-        projection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
+        const rawProjection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
+        projection = isPiiOperationProjectionSchema(rawProjection.schema)
+          ? sealOperationProjection(rawProjection, context.workspaceId)
+          : rawProjection;
       } catch {
         // R3: On ordinal=1 of generateStructured, persist a bounded repair draft so RouterModelGateway
         // can run its single bounded schema/task-gate repair (ordinal=2) instead of aborting early.
         if (method === 'generateStructured' && operation.ordinal === 1) {
           try {
-            if (requiresVerifiedTransform) {
-              // B2: Never persist unverified raw output plaintext for verified-only tasks;
-              // store only SHA-256 hash + length stats in DB and keep the raw draft in memory
-              // solely for the immediate in-process ordinal=2 schema repair call.
+            if (redactRepairDraft) {
+              // B2 + A23: Never persist unverified raw output plaintext for personal-data or
+              // verified-only tasks; store only SHA-256 hash + length stats in DB and keep the raw
+              // draft in memory solely for the immediate in-process ordinal=2 schema repair call.
               projection = projectRedactedDiscoveryV3RepairDraft(
                 result,
                 schemaCheck?.errors?.length ?? 1,
@@ -451,7 +461,7 @@ export function discoveryV3ModelProvider(input: {
       }
     }
     await settle('SUCCEEDED', returnedResult.usage, returnedResult.model, projection, false, evidence, returnedResult.webSearch);
-    if (projection) scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: projection.digest });
+    if (projection) scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: operationResultSha256(projection) });
     return returnedResult;
   }
 

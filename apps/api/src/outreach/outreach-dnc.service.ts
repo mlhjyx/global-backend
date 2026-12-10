@@ -1,3 +1,4 @@
+import { scrubSuppressedOperationResults } from '../compliance/operation-result-erasure';
 import {
   BadRequestException,
   ConflictException,
@@ -697,6 +698,7 @@ export class OutreachDncService {
           workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
         },
       });
+      await scrubSuppressedOperationResults(tx, workspaceId, input.type, canonical);
       if (!existing) {
         const created = await tx.suppressionRecord.create({
           data: {
@@ -759,7 +761,7 @@ export class OutreachDncService {
         return toWorkspaceSuppressionView(promoted);
       }
       return toWorkspaceSuppressionView(existing);
-    });
+    }, { maxWait: 10_000, timeout: 30_000 });
   }
 
   /**
