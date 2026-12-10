@@ -305,7 +305,10 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
     input.companyChannels,
     companyCountryHint,
   );
-  const extraSharedStaffNumbers = extractSharedStaffNumbersFromPublishedInputs(input.publishedNumbers);
+  const extraSharedStaffNumbers = extractSharedStaffNumbersFromPublishedInputs(
+    input.publishedNumbers,
+    companyCountryHint,
+  );
   for (const sharedNum of extraSharedStaffNumbers) {
     extraCompanySharedNumbers.add(sharedNum);
   }
@@ -441,6 +444,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       workspaceId: input.workspaceId,
       companyId: input.company.id,
       numbers: boundedNumbers,
+      ...(companyCountryHint ? { countryHint: companyCountryHint } : {}),
       ...(input.ingestionBatchId ? { ingestionBatchId: input.ingestionBatchId } : {}),
       locksAlreadyHeld: true,
       ...(input.audit

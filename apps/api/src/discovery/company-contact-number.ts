@@ -22,10 +22,13 @@ import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import {
   assertCompleteNumberAttribution,
   canonicalizeNumberValueForKey,
+  equivalentE164PhoneValues,
+  extractCanonicalE164FromNumberChannel,
   isCrossWorkspaceShareableNumber,
   isNumberChannelKind,
   isNumberUnassignedReason,
   normalizeNumberSourceType,
+  resolvePhoneChannelInput,
   sanitizePlaintextCompanyLabel,
   shouldEncryptCompanyNumber,
   type NumberAttributionMethod,
@@ -37,6 +40,7 @@ import {
   type NumberSourceType,
   type NumberUnassignedReason,
 } from './number-attribution';
+import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
 
 /**
  * N5 PR-A：`company_contact_number` 统一号码表写入器、自动晋升挂人、重复观察去重与批次安全回退模块。
@@ -80,6 +84,7 @@ export interface UpsertCompanyPublishedNumbersArgs {
   readonly workspaceId: string;
   readonly companyId: string;
   readonly numbers: readonly PublishedNumberWriteInput[];
+  readonly countryHint?: string | null;
   readonly seenAt?: Date;
   readonly ingestionBatchId?: string;
   /** 调用方已按规定锁序持有 `lockWorkspaceSuppressionPolicy` + `canonical_company FOR UPDATE` 时传 true。 */
@@ -128,11 +133,43 @@ const UNASSIGNED_REASON_PRIORITY: Readonly<Record<NumberUnassignedReason, number
   shared_mobile_across_staff: 100,
 });
 
-function blindKeySeed(args: {
+export interface CompanyContactNumberBlindKeyArgs {
   readonly channel: NumberChannelKind;
   readonly value: string;
   readonly phoneExt?: string | null;
-}): string {
+  readonly countryHint?: string | null;
+}
+
+/**
+ * 统一盲索引种子（N5-A / N5-B 共享稳定合同）：
+ *  - 对既有解析器能证明为号码的 `phone` / `whatsapp` / 号码型 IM：`${channel}|${e164}|${extKey}`；
+ *  - 对纯句柄（如 `https://wa.me/message/CODE`、`https://zalo.me/brand_oa`、`line:@brand`、`wechat:brand_id`）：
+ *    保持 `${channel}|${canonicalHandle}|${extKey}` 现约。
+ */
+export function normalizeCompanyContactNumberBlindKeySeed(
+  args: CompanyContactNumberBlindKeyArgs,
+): string {
+  if (args.channel === 'phone') {
+    const resolved = resolvePhoneChannelInput(args.value, args.phoneExt, args.countryHint);
+    if (resolved.hasPhoneExtConflict) {
+      return `phone|${resolved.baseValue}|conflict:${resolved.explicitPhoneExt}!=${resolved.inlinePhoneExt}`;
+    }
+    const base = resolved.e164 ?? resolved.baseValue;
+    const extKey = resolved.effectivePhoneExt ?? '';
+    return `phone|${base}|${extKey}`;
+  }
+  const extKey = normalizeContactPhoneExt(args.phoneExt) ?? '';
+  const e164 = extractCanonicalE164FromNumberChannel(args.channel, args.value, args.countryHint);
+  if (e164) {
+    return `${args.channel}|${e164}|${extKey}`;
+  }
+  const canonical = canonicalizeNumberValueForKey(args.channel, args.value);
+  return `${args.channel}|${canonical}|${extKey}`;
+}
+
+/** 兼容未发布旧候选按原值串（未提 E.164）写入的精确原值种子；仅用于非 phone 的查找/收敛，不用于新写，不做尾号猜测或分机串号。 */
+function legacyRawBlindKeySeed(args: CompanyContactNumberBlindKeyArgs): string | null {
+  if (args.channel === 'phone') return null;
   const canonical = canonicalizeNumberValueForKey(args.channel, args.value);
   const extKey = normalizeContactPhoneExt(args.phoneExt) ?? '';
   return `${args.channel}|${canonical}|${extKey}`;
@@ -140,13 +177,15 @@ function blindKeySeed(args: {
 
 export function computeCompanyContactNumberBlindKey(
   workspaceId: string,
-  args: {
-    readonly channel: NumberChannelKind;
-    readonly value: string;
-    readonly phoneExt?: string | null;
-  },
+  args: CompanyContactNumberBlindKeyArgs,
 ): string {
-  return blindContactKey(blindKeySeed(args), {
+  if (
+    args.channel === 'phone' &&
+    resolvePhoneChannelInput(args.value, args.phoneExt, args.countryHint).hasPhoneExtConflict
+  ) {
+    throw new Error('NUMBER_ATTRIBUTION_INCOMPLETE:phone_ext_conflict');
+  }
+  return blindContactKey(normalizeCompanyContactNumberBlindKeySeed(args), {
     workspaceId,
     purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_KEY,
   });
@@ -154,24 +193,40 @@ export function computeCompanyContactNumberBlindKey(
 
 export function computeCompanyContactNumberBlindKeyCandidates(
   workspaceId: string,
-  args: {
-    readonly channel: NumberChannelKind;
-    readonly value: string;
-    readonly phoneExt?: string | null;
-  },
+  args: CompanyContactNumberBlindKeyArgs,
 ): string[] {
-  return blindContactKeyCandidates(blindKeySeed(args), {
-    workspaceId,
-    purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_KEY,
-  });
+  if (
+    args.channel === 'phone' &&
+    resolvePhoneChannelInput(args.value, args.phoneExt, args.countryHint).hasPhoneExtConflict
+  ) {
+    return [];
+  }
+  const primarySeed = normalizeCompanyContactNumberBlindKeySeed(args);
+  const out = new Set<string>(
+    blindContactKeyCandidates(primarySeed, {
+      workspaceId,
+      purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_KEY,
+    }),
+  );
+  const legacySeed = legacyRawBlindKeySeed(args);
+  if (legacySeed && legacySeed !== primarySeed) {
+    for (const candidate of blindContactKeyCandidates(legacySeed, {
+      workspaceId,
+      purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_KEY,
+    })) {
+      out.add(candidate);
+    }
+  }
+  return [...out];
 }
 
 /**
- * 提取公布号码批次里的**多人共用**手机热线集合（仅 `shared_mobile_across_staff`），
- * 供 `contact-persist` 防止把多人共用手机错挂给单人；单人兼热线的手机绝不在此列。
+ * 提取公布号码批次里的**多人共用**手机热线集合（仅无独立分机的 `shared_mobile_across_staff`），
+ * 供 `contact-persist` 防止把多人共用手机/WhatsApp/Zalo 错挂给单人；单人兼热线的手机与带分机号绝不在此列。
  */
 export function extractSharedStaffNumbersFromPublishedInputs(
   numbers: readonly PublishedNumberWriteInput[] | undefined,
+  countryHint?: string | null,
 ): Set<string> {
   const out = new Set<string>();
   if (!numbers?.length) return out;
@@ -180,8 +235,30 @@ export function extractSharedStaffNumbersFromPublishedInputs(
       item.attributionScope === 'COMPANY_HOTLINE' &&
       item.unassignedReason === 'shared_mobile_across_staff'
     ) {
+      if (item.channel === 'phone') {
+        const resolved = resolvePhoneChannelInput(item.value, item.phoneExt, countryHint);
+        if (resolved.hasPhoneExtConflict || resolved.effectivePhoneExt) continue;
+        if (resolved.e164) {
+          for (const eq of equivalentE164PhoneValues(resolved.e164)) {
+            out.add(eq);
+          }
+        }
+        if (resolved.baseValue.startsWith('+')) {
+          out.add(resolved.baseValue);
+        }
+        continue;
+      }
+      if (normalizeContactPhoneExt(item.phoneExt)) continue;
+      const e164 = extractCanonicalE164FromNumberChannel(item.channel, item.value, countryHint);
+      if (e164) {
+        for (const eq of equivalentE164PhoneValues(e164)) {
+          out.add(eq);
+        }
+      }
       const canonical = canonicalizeNumberValueForKey(item.channel, item.value);
-      if (canonical.startsWith('+')) out.add(canonical);
+      if (canonical.startsWith('+') || item.channel === 'zalo' || item.channel === 'viber') {
+        out.add(canonical);
+      }
     }
   }
   return out;
@@ -238,7 +315,8 @@ export async function upsertCompanyPublishedNumbers(
     };
   }
 
-  let companyCountry: string | null = null;
+  let companyCountry: string | null = args.countryHint ?? null;
+  let companyDomain: string | null = null;
   if (!args.locksAlreadyHeld) {
     await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
     if (typeof tx.$queryRaw === 'function') {
@@ -259,15 +337,40 @@ export async function upsertCompanyPublishedNumbers(
         suppressed: true,
       };
     }
-    companyCountry = (company as { country?: string | null }).country ?? null;
+    companyCountry = companyCountry ?? (company as { country?: string | null }).country ?? null;
+    companyDomain = (company as { domain?: string | null }).domain ?? null;
   }
   if (!companyCountry && typeof tx.canonicalCompany?.findUnique === 'function') {
     const cRow = await tx.canonicalCompany.findUnique({
       where: { id: args.companyId },
-      select: { country: true },
+      select: { country: true, domain: true },
     });
     companyCountry = cRow?.country ?? null;
+    companyDomain = companyDomain ?? cRow?.domain ?? null;
   }
+  const effectiveCountryHint =
+    resolveCompanyPhoneCountryHint({ country: companyCountry, domain: companyDomain }) ??
+    companyCountry ??
+    undefined;
+
+  const canSafelyAdoptBlindKey = async (
+    existingId: string,
+    currentBlindKey: string,
+    targetBlindKey: string,
+  ): Promise<boolean> => {
+    if (currentBlindKey === targetBlindKey) return false;
+    if (typeof numberDelegate.findFirst !== 'function') return false;
+    const collision = await numberDelegate.findFirst({
+      where: {
+        workspaceId: args.workspaceId,
+        companyId: args.companyId,
+        numberBlindKey: targetBlindKey,
+        id: { not: existingId },
+      },
+      select: { id: true },
+    });
+    return !collision;
+  };
 
   const now = args.seenAt ?? new Date();
   if (!piiKeyConfigured()) {
@@ -292,7 +395,12 @@ export async function upsertCompanyPublishedNumbers(
     });
     for (const pt of ownedPoints) {
       if (!isNumberChannelKind(pt.type) || typeof pt.value !== 'string') continue;
-      const ptSeed = blindKeySeed({ channel: pt.type, value: pt.value, phoneExt: pt.phoneExt });
+      const ptSeed = normalizeCompanyContactNumberBlindKeySeed({
+        channel: pt.type,
+        value: pt.value,
+        phoneExt: pt.phoneExt,
+        countryHint: effectiveCountryHint,
+      });
       contactOwnedKeys.add(ptSeed);
       const owners = contactOwnerIdsBySeed.get(ptSeed) ?? new Set<string>();
       owners.add(pt.contactId);
@@ -325,6 +433,7 @@ export async function upsertCompanyPublishedNumbers(
       value: input.value,
       phoneType: input.phoneType,
       phoneExt: input.phoneExt,
+      countryHint: effectiveCountryHint,
       labelStatus: input.labelStatus,
       rawLabel: input.rawLabel,
       sourceType,
@@ -338,11 +447,20 @@ export async function upsertCompanyPublishedNumbers(
       updatedBy: input.updatedBy,
     });
 
-    const canonicalValue = canonicalizeNumberValueForKey(input.channel, input.value);
-    const seed = blindKeySeed({
+    const resolvedPhone =
+      input.channel === 'phone'
+        ? resolvePhoneChannelInput(input.value, input.phoneExt, effectiveCountryHint)
+        : null;
+    const canonicalValue =
+      resolvedPhone
+        ? resolvedPhone.baseValue
+        : canonicalizeNumberValueForKey(input.channel, input.value);
+    const displayValue = input.channel === 'phone' ? canonicalValue : input.value.trim();
+    const seed = normalizeCompanyContactNumberBlindKeySeed({
       channel: input.channel,
-      value: canonicalValue,
+      value: displayValue,
       phoneExt: validated.phoneExt,
+      countryHint: effectiveCountryHint,
     });
     if (seenBatchSeeds.has(seed)) continue;
     seenBatchSeeds.add(seed);
@@ -371,41 +489,69 @@ export async function upsertCompanyPublishedNumbers(
 
     const blindKey = computeCompanyContactNumberBlindKey(args.workspaceId, {
       channel: input.channel,
-      value: canonicalValue,
+      value: displayValue,
       phoneExt: validated.phoneExt,
+      countryHint: effectiveCountryHint,
     });
+    const primaryCandidates = new Set(
+      blindContactKeyCandidates(seed, {
+        workspaceId: args.workspaceId,
+        purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_KEY,
+      }),
+    );
     const candidates = computeCompanyContactNumberBlindKeyCandidates(args.workspaceId, {
       channel: input.channel,
-      value: canonicalValue,
+      value: displayValue,
       phoneExt: validated.phoneExt,
+      countryHint: effectiveCountryHint,
     });
 
-    const existing = (await numberDelegate.findFirst({
-      where: {
-        workspaceId: args.workspaceId,
-        companyId: args.companyId,
-        numberBlindKey: { in: candidates },
-      },
-      select: {
-        id: true,
-        channel: true,
-        numberBlindKey: true,
-        isEncrypted: true,
-        attributionScope: true,
-        contactId: true,
-        alsoCompanyHotline: true,
-        unassignedReason: true,
-        lifecycleStatus: true,
-        labelStatus: true,
-        rawLabelCiphertext: true,
-        rawLabelPlaintext: true,
-        sourceUrl: true,
-        firstSeenAt: true,
-        lastSeenAt: true,
-        credibilityTier: true,
-        confidence: true,
-      },
-    })) as ExistingNumberRow | null;
+    const existingSelect = {
+      id: true,
+      channel: true,
+      numberBlindKey: true,
+      isEncrypted: true,
+      attributionScope: true,
+      contactId: true,
+      alsoCompanyHotline: true,
+      unassignedReason: true,
+      lifecycleStatus: true,
+      labelStatus: true,
+      rawLabelCiphertext: true,
+      rawLabelPlaintext: true,
+      sourceUrl: true,
+      firstSeenAt: true,
+      lastSeenAt: true,
+      credibilityTier: true,
+      confidence: true,
+    } as const;
+    const matchedRows: ExistingNumberRow[] =
+      typeof numberDelegate.findMany === 'function'
+        ? ((await numberDelegate.findMany({
+            where: {
+              workspaceId: args.workspaceId,
+              companyId: args.companyId,
+              numberBlindKey: { in: candidates },
+            },
+            select: existingSelect,
+          })) as ExistingNumberRow[])
+        : (() => {
+            return [];
+          })();
+    const existing: ExistingNumberRow | null =
+      typeof numberDelegate.findMany === 'function'
+        ? (matchedRows.find((r) => r.numberBlindKey === blindKey) ??
+          matchedRows.find((r) => primaryCandidates.has(r.numberBlindKey)) ??
+          matchedRows[0] ??
+          null)
+        : ((await numberDelegate.findFirst({
+            where: {
+              workspaceId: args.workspaceId,
+              companyId: args.companyId,
+              numberBlindKey: { in: candidates },
+            },
+            select: existingSelect,
+          })) as ExistingNumberRow | null);
 
     const isExplicitSharedStaffHotline =
       input.attributionScope === 'COMPANY_HOTLINE' &&
@@ -432,9 +578,11 @@ export async function upsertCompanyPublishedNumbers(
             : convergedTier === 'HIGH'
               ? Math.max(75, Math.min(89, validated.confidence))
               : Math.max(55, Math.min(74, validated.confidence));
+        const adoptBlindKey = await canSafelyAdoptBlindKey(existing.id, existing.numberBlindKey, blindKey);
         await numberDelegate.update({
           where: { id: existing.id },
           data: {
+            ...(adoptBlindKey ? { numberBlindKey: blindKey } : {}),
             attributionScope: 'COMPANY_HOTLINE',
             contactId: null,
             alsoCompanyHotline: false,
@@ -452,8 +600,8 @@ export async function upsertCompanyPublishedNumbers(
         await deleteCompanyContactPointsMatchingNumbers(tx, {
           workspaceId: args.workspaceId,
           companyId: args.companyId,
-          targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
-          countryHint: companyCountry,
+          targets: [{ channel: input.channel, value: displayValue, phoneExt: validated.phoneExt }],
+          countryHint: effectiveCountryHint,
         });
         updated += 1;
         continue;
@@ -463,6 +611,9 @@ export async function upsertCompanyPublishedNumbers(
       // 不重复建未核实条目；单调推进 last_seen_at，若单人已挂号码后续又在公司热线位置被观察到，同步补标 also_company_hotline = true。
       if (existing.lifecycleStatus !== 'ACTIVE') {
         const promotePatch: Record<string, unknown> = {};
+        if (await canSafelyAdoptBlindKey(existing.id, existing.numberBlindKey, blindKey)) {
+          promotePatch.numberBlindKey = blindKey;
+        }
         if (validated.lastSeenAt.getTime() > existing.lastSeenAt.getTime()) {
           promotePatch.lastSeenAt = validated.lastSeenAt;
         }
@@ -526,6 +677,9 @@ export async function upsertCompanyPublishedNumbers(
                 : nextConfidence;
 
       const patch: Record<string, unknown> = {};
+      if (await canSafelyAdoptBlindKey(existing.id, existing.numberBlindKey, blindKey)) {
+        patch.numberBlindKey = blindKey;
+      }
       if (validated.lastSeenAt.getTime() > existing.lastSeenAt.getTime()) {
         patch.lastSeenAt = validated.lastSeenAt;
       }
@@ -590,8 +744,8 @@ export async function upsertCompanyPublishedNumbers(
         await deleteCompanyContactPointsMatchingNumbers(tx, {
           workspaceId: args.workspaceId,
           companyId: args.companyId,
-          targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
-          countryHint: companyCountry,
+          targets: [{ channel: input.channel, value: displayValue, phoneExt: validated.phoneExt }],
+          countryHint: effectiveCountryHint,
         });
       }
       continue;
@@ -634,7 +788,7 @@ export async function upsertCompanyPublishedNumbers(
         ...(validated.phoneExt ? { phoneExt: validated.phoneExt } : {}),
         phoneExtKey: validated.phoneExtKey,
         isEncrypted,
-        valueCiphertext: isEncrypted ? canonicalValue : null,
+        valueCiphertext: isEncrypted ? displayValue : null,
         valuePlaintext: isEncrypted ? null : canonicalValue,
         crossWorkspaceShareable: shareable,
         attributionScope: input.attributionScope,
@@ -672,8 +826,8 @@ export async function upsertCompanyPublishedNumbers(
       await deleteCompanyContactPointsMatchingNumbers(tx, {
         workspaceId: args.workspaceId,
         companyId: args.companyId,
-        targets: [{ channel: input.channel, value: canonicalValue, phoneExt: validated.phoneExt }],
-        countryHint: companyCountry,
+        targets: [{ channel: input.channel, value: displayValue, phoneExt: validated.phoneExt }],
+        countryHint: effectiveCountryHint,
       });
     }
     written += 1;
@@ -711,6 +865,7 @@ export interface PromotePublishedNumbersForContactArgs {
   readonly workspaceId: string;
   readonly companyId: string;
   readonly contactId: string;
+  readonly countryHint?: string | null;
   readonly points: ReadonlyArray<{
     readonly type: string;
     readonly value: string;
@@ -758,39 +913,88 @@ export async function promotePublishedNumbersForContact(
     return { promotedCount: 0, inheritedFirstSeenAtByPointKey, hotlinePointKeys };
   }
 
+  let effectiveCountryHint: string | undefined = args.countryHint ?? undefined;
+  if (!effectiveCountryHint && typeof tx.canonicalCompany?.findUnique === 'function') {
+    const cRow = await tx.canonicalCompany.findUnique({
+      where: { id: args.companyId },
+      select: { country: true, domain: true },
+    });
+    effectiveCountryHint =
+      resolveCompanyPhoneCountryHint({ country: cRow?.country ?? null, domain: cRow?.domain ?? null }) ??
+      cRow?.country ??
+      undefined;
+  }
+
   const candidateKeyToPointMeta = new Map<
     string,
-    { readonly pointKey: string; readonly alsoCompanyHotline: boolean; readonly isDerivedWa: boolean }
+    {
+      readonly pointKey: string;
+      readonly activeBlindKey: string;
+      readonly alsoCompanyHotline: boolean;
+      readonly isDerivedWa: boolean;
+    }
   >();
   const allBlindKeys = new Set<string>();
 
   for (const pt of args.points) {
     if (!isNumberChannelKind(pt.type) || !pt.value?.trim()) continue;
-    const canonical = canonicalizeNumberValueForKey(pt.type, pt.value);
-    const extKey = normalizeContactPhoneExt(pt.phoneExt) ?? '';
-    const pointKey = `${pt.type}|${canonical}|${extKey}`;
+    let effectiveVal = pt.value;
+    let effectiveExt = normalizeContactPhoneExt(pt.phoneExt);
+    if (pt.type === 'phone') {
+      const resolvedPhone = resolvePhoneChannelInput(pt.value, pt.phoneExt, effectiveCountryHint);
+      if (resolvedPhone.hasPhoneExtConflict) continue;
+      effectiveVal = resolvedPhone.baseValue;
+      effectiveExt = resolvedPhone.effectivePhoneExt;
+    }
+    const extKey = effectiveExt ?? '';
+    const pointKey = normalizeCompanyContactNumberBlindKeySeed({
+      channel: pt.type,
+      value: effectiveVal,
+      phoneExt: effectiveExt,
+      countryHint: effectiveCountryHint,
+    });
+    const activeBlindKey = computeCompanyContactNumberBlindKey(args.workspaceId, {
+      channel: pt.type,
+      value: effectiveVal,
+      phoneExt: effectiveExt,
+      countryHint: effectiveCountryHint,
+    });
     for (const bk of computeCompanyContactNumberBlindKeyCandidates(args.workspaceId, {
       channel: pt.type,
-      value: canonical,
-      phoneExt: pt.phoneExt,
+      value: effectiveVal,
+      phoneExt: effectiveExt,
+      countryHint: effectiveCountryHint,
     })) {
       allBlindKeys.add(bk);
       candidateKeyToPointMeta.set(bk, {
         pointKey,
+        activeBlindKey,
         alsoCompanyHotline: Boolean(pt.alsoCompanyHotline),
         isDerivedWa: false,
       });
     }
     // 手机同步检查同 E.164 的 UNVERIFIED WhatsApp 公布行（设计 §3.3 #1）
-    if (pt.type === 'phone' && pt.phoneType === 'mobile' && !extKey && canonical.startsWith('+')) {
+    const phoneE164 =
+      pt.type === 'phone' && pt.phoneType === 'mobile' && !extKey
+        ? extractCanonicalE164FromNumberChannel('phone', effectiveVal, effectiveCountryHint)
+        : null;
+    if (phoneE164) {
+      const derivedWaKey = `whatsapp|${phoneE164}|`;
+      const derivedWaBlindKey = computeCompanyContactNumberBlindKey(args.workspaceId, {
+        channel: 'whatsapp',
+        value: phoneE164,
+        countryHint: effectiveCountryHint,
+      });
       for (const bk of computeCompanyContactNumberBlindKeyCandidates(args.workspaceId, {
         channel: 'whatsapp',
-        value: canonical,
+        value: phoneE164,
+        countryHint: effectiveCountryHint,
       })) {
         allBlindKeys.add(bk);
         if (!candidateKeyToPointMeta.has(bk)) {
           candidateKeyToPointMeta.set(bk, {
-            pointKey: `whatsapp|${canonical}|`,
+            pointKey: derivedWaKey,
+            activeBlindKey: derivedWaBlindKey,
             alsoCompanyHotline: Boolean(pt.alsoCompanyHotline),
             isDerivedWa: true,
           });
@@ -842,7 +1046,12 @@ export async function promotePublishedNumbersForContact(
     for (const pt of otherPoints) {
       if (!isNumberChannelKind(pt.type) || typeof pt.value !== 'string') continue;
       otherContactOwnedPointKeys.add(
-        blindKeySeed({ channel: pt.type, value: pt.value, phoneExt: pt.phoneExt }),
+        normalizeCompanyContactNumberBlindKeySeed({
+          channel: pt.type,
+          value: pt.value,
+          phoneExt: pt.phoneExt,
+          countryHint: effectiveCountryHint,
+        }),
       );
     }
   }
@@ -885,9 +1094,24 @@ export async function promotePublishedNumbersForContact(
     const nextLastSeenAt =
       args.observedAt.getTime() > row.lastSeenAt.getTime() ? args.observedAt : row.lastSeenAt;
 
+    let adoptActiveBlindKey = false;
+    if (row.numberBlindKey !== meta.activeBlindKey && typeof numberDelegate.findFirst === 'function') {
+      const collision = await numberDelegate.findFirst({
+        where: {
+          workspaceId: args.workspaceId,
+          companyId: args.companyId,
+          numberBlindKey: meta.activeBlindKey,
+          id: { not: row.id },
+        },
+        select: { id: true },
+      });
+      adoptActiveBlindKey = !collision;
+    }
+
     await numberDelegate.update({
       where: { id: row.id },
       data: {
+        ...(adoptActiveBlindKey ? { numberBlindKey: meta.activeBlindKey } : {}),
         attributionScope: 'PERSON',
         contactId: args.contactId,
         lifecycleStatus: 'PROMOTED_TO_CONTACT',

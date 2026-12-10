@@ -12,10 +12,16 @@ import {
   type StoredCompanyContactChannel,
   type UnifiedContactMethod,
 } from '../discovery/company-channels';
-import { hasPersonalOrMobilePhoneLabel } from '../discovery/company-channel-phone-guard';
+import {
+  hasPersonalOrMobilePhoneLabel,
+  resolveCompanyPhoneCountryHint,
+} from '../discovery/company-channel-phone-guard';
 import { computeCompanyContactNumberBlindKeyCandidates } from '../discovery/company-contact-number';
 import { contactPointHostSuppressed, reachableCompanyContactPoints } from '../discovery/company-contact-points';
-import { isPhoneNumberBearingChannelValue } from '../discovery/number-attribution';
+import {
+  isPhoneNumberBearingChannelValue,
+  resolvePhoneChannelInput,
+} from '../discovery/number-attribution';
 import { piiKeyConfigured } from '../compliance/pii-crypto';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
@@ -220,10 +226,13 @@ export async function loadLeadChannelViews(
       const persons = (contactsByCompany.get(company.id) ?? []).filter(
         (c) => c.fullName.trim() && !isPlaceholderContact(c),
       );
+      const companyPhoneCountryHint =
+        resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+        company.country;
       const invalidCompanyPhoneNumbers = new Set(
         rawChannels
           .filter((c) => c.channel === 'phone' && c.status === 'INVALID')
-          .map((c) => canonicalizeSuppressionValue('phone', c.value))
+          .map((c) => resolvePhoneChannelInput(c.value, c.phoneExt, companyPhoneCountryHint).e164)
           .filter((n): n is string => n !== null),
       );
       // N5 B1：低权限读视图严禁透出任何个人直拨电话（含 landline 直拨）、手机号、未核实旧电话及号码型 IM。
@@ -234,7 +243,7 @@ export async function loadLeadChannelViews(
       for (const c of persons) {
         for (const p of c.contactPoints) {
           if (p.type === 'phone') {
-            const canonical = canonicalizeSuppressionValue('phone', p.value);
+            const canonical = resolvePhoneChannelInput(p.value, null, companyPhoneCountryHint).e164;
             if (canonical) {
               personalAnyPhoneNumbers.add(canonical);
               if (
@@ -255,7 +264,7 @@ export async function loadLeadChannelViews(
       const rawChannelByPhoneKey = new Map<string, StoredCompanyContactChannel>();
       for (const rc of rawChannels) {
         if (rc.channel !== 'phone' || rc.status === 'INVALID') continue;
-        const n = canonicalizeSuppressionValue('phone', rc.value);
+        const n = resolvePhoneChannelInput(rc.value, rc.phoneExt, companyPhoneCountryHint).e164;
         if (!n) continue;
         const prev = rawChannelByPhoneKey.get(n);
         if (!prev || (!isProvenCorporateSwitchboardChannel(prev) && isProvenCorporateSwitchboardChannel(rc))) {
@@ -270,13 +279,16 @@ export async function loadLeadChannelViews(
           .map((c) => urlKey(c.value)),
       ]);
       function permitsCompanyPhone(value: string, phoneExt?: string | null) {
-        const n = canonicalizeSuppressionValue('phone', value);
+        const resolved = resolvePhoneChannelInput(value, phoneExt, companyPhoneCountryHint);
+        if (resolved.hasPhoneExtConflict) return false;
+        const n = resolved.e164;
         if (n === null || invalidCompanyPhoneNumbers.has(n)) return false;
         if (hasPiiKey && personOwnedBlindKeys.size > 0 && workspaceId) {
           const keys = computeCompanyContactNumberBlindKeyCandidates(workspaceId, {
             channel: 'phone',
             value: n,
-            phoneExt,
+            phoneExt: resolved.effectivePhoneExt,
+            countryHint: companyPhoneCountryHint,
           });
           if (keys.some((k) => personOwnedBlindKeys.has(k))) return false;
         }

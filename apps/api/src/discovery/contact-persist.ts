@@ -55,15 +55,18 @@ import {
   upsertObservedContactPoint,
 } from './contact-point-writer';
 import {
+  normalizeCompanyContactNumberBlindKeySeed,
   promotePublishedNumbersForContact,
   upsertCompanyPublishedNumbers,
 } from './company-contact-number';
+import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
 import {
   canonicalizeNumberValueForKey,
   computeCredibilityForScope,
   equivalentE164PhoneValues,
   extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
   mapContactAcquisitionToAttributionMethod,
   normalizeNumberSourceType,
   sanitizeRawLabel,
@@ -516,6 +519,9 @@ export async function persistDiscoveredContacts(
     currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
 
+  const companyCountryHint =
+    resolveCompanyPhoneCountryHint({ country: locked[0].country, domain: locked[0].domain }) ??
+    locked[0].country;
   const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(locked[0].attributes));
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
@@ -523,13 +529,13 @@ export async function persistDiscoveredContacts(
     tx,
     args.workspaceId,
     args.company.id,
-    locked[0].country,
+    companyCountryHint,
   );
   const hardSharedStaffNumbers = await loadCompanyHardSharedStaffNumbers(
     tx,
     args.workspaceId,
     args.company.id,
-    locked[0].country,
+    companyCountryHint,
   );
   if (args.extraSharedStaffNumbers) {
     for (const num of args.extraSharedStaffNumbers) {
@@ -541,46 +547,119 @@ export async function persistDiscoveredContacts(
       }
     }
   }
-  // N5 B3 + 2026-12-10 决定第 1 条：跨批次或同批次若 >=2 名不同员工（非相似姓名）共享同一无分机手机/WhatsApp，
+  // N5 B3 + 2026-12-10 决定第 1 条：跨批次或同批次若 >=2 名不同真实员工共享同一无分机手机/WhatsApp/Zalo/Viber，
   // 确证为多人共用热线：并入多人共用排除集、收敛既有单人 contact_point 并同步更新 company_contact_number 为 COMPANY_HOTLINE(shared_mobile_across_staff)。
   {
-    const ownersBySharedKey = new Map<string, string[]>();
-    const sampleMetaBySharedKey = new Map<
+    interface SharedOwnerIdentity {
+      readonly fullName: string;
+      readonly contactId?: string;
+      readonly emails: Set<string>;
+      readonly socials: Set<string>;
+    }
+    type SharedConvergeChannel = 'phone' | 'whatsapp' | 'zalo' | 'viber';
+    const ownersBySharedKey = new Map<string, SharedOwnerIdentity[]>();
+    const channelsMetaBySharedKey = new Map<
       string,
-      { channel: 'phone' | 'whatsapp'; sourcePage?: string; observedAt?: Date }
+      Map<SharedConvergeChannel, { value: string; sourcePage?: string; observedAt?: Date }>
     >();
+    const setsOverlap = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+      for (const x of a) if (b.has(x)) return true;
+      return false;
+    };
+    const isSameRealPersonIdentity = (a: SharedOwnerIdentity, b: SharedOwnerIdentity): boolean => {
+      if (a.contactId && b.contactId && a.contactId === b.contactId) return true;
+      if (a.emails.size > 0 && b.emails.size > 0) {
+        if (setsOverlap(a.emails, b.emails)) return true;
+        return false;
+      }
+      if (a.socials.size > 0 && b.socials.size > 0) {
+        if (setsOverlap(a.socials, b.socials)) return true;
+        return false;
+      }
+      return similarNames(a.fullName, b.fullName);
+    };
     const recordOwner = (
       key: string | null,
-      fullName: string,
-      meta?: { channel: 'phone' | 'whatsapp'; sourcePage?: string; observedAt?: Date },
+      owner: SharedOwnerIdentity,
+      meta?: { channel: SharedConvergeChannel; value: string; sourcePage?: string; observedAt?: Date },
     ) => {
       if (!key) return;
       const list = ownersBySharedKey.get(key) ?? [];
-      if (!list.some((existingName) => similarNames(existingName, fullName))) {
-        list.push(fullName);
+      const existing = list.find((item) => isSameRealPersonIdentity(item, owner));
+      if (existing) {
+        for (const em of owner.emails) existing.emails.add(em);
+        for (const sc of owner.socials) existing.socials.add(sc);
+      } else {
+        list.push({
+          fullName: owner.fullName,
+          ...(owner.contactId ? { contactId: owner.contactId } : {}),
+          emails: new Set(owner.emails),
+          socials: new Set(owner.socials),
+        });
         ownersBySharedKey.set(key, list);
       }
-      if (meta && (!sampleMetaBySharedKey.has(key) || (!sampleMetaBySharedKey.get(key)?.sourcePage && meta.sourcePage))) {
-        sampleMetaBySharedKey.set(key, meta);
+      if (meta) {
+        let chMap = channelsMetaBySharedKey.get(key);
+        if (!chMap) {
+          chMap = new Map();
+          channelsMetaBySharedKey.set(key, chMap);
+        }
+        const prev = chMap.get(meta.channel);
+        if (!prev || (!prev.sourcePage && meta.sourcePage)) {
+          chMap.set(meta.channel, {
+            value: meta.value,
+            ...(meta.sourcePage ? { sourcePage: meta.sourcePage } : {}),
+            ...(meta.observedAt ? { observedAt: meta.observedAt } : {}),
+          });
+        }
       }
     };
     for (const existingPerson of people) {
       if (!existingPerson.fullName?.trim()) continue;
+      const personEmails = new Set<string>();
+      const personSocials = new Set<string>();
+      for (const pt of existingPerson.contactPoints) {
+        if (pt.type === 'email' && pt.value) {
+          const em = canonicalizeSuppressionValue('email', pt.value);
+          if (em && classifyContactEmail(em).emailType !== 'role') personEmails.add(em);
+        } else if ((pt.type === 'linkedin' || pt.type === 'xing') && pt.value) {
+          const sc = normalizedChannel(pt.type, pt.value);
+          if (sc) personSocials.add(`${pt.type}:${sc}`);
+        }
+      }
+      const ownerId: SharedOwnerIdentity = {
+        fullName: existingPerson.fullName,
+        contactId: existingPerson.id,
+        emails: personEmails,
+        socials: personSocials,
+      };
       for (const pt of existingPerson.contactPoints) {
         if (
           pt.type === 'phone' &&
           !normalizeContactPhoneExt(pt.phoneExt) &&
           normalizeContactPhoneType(pt.phoneType) === 'mobile'
         ) {
-          const e164 = extractCanonicalE164FromNumberChannel('phone', pt.value, locked[0].country);
-          recordOwner(e164, existingPerson.fullName, {
+          const e164 = extractCanonicalE164FromNumberChannel('phone', pt.value, companyCountryHint);
+          recordOwner(e164, ownerId, {
             channel: 'phone',
+            value: e164 ?? pt.value,
             sourcePage: pt.sourceUrl ?? existingPerson.primarySourceUrl ?? undefined,
           });
         } else if (pt.type === 'whatsapp') {
-          const e164 = extractCanonicalE164FromNumberChannel('whatsapp', pt.value, locked[0].country);
-          recordOwner(e164, existingPerson.fullName, {
+          const e164 = extractCanonicalE164FromNumberChannel('whatsapp', pt.value, companyCountryHint);
+          recordOwner(e164, ownerId, {
             channel: 'whatsapp',
+            value: pt.value,
+            sourcePage: pt.sourceUrl ?? existingPerson.primarySourceUrl ?? undefined,
+          });
+        } else if (
+          (pt.type === 'zalo' || pt.type === 'viber') &&
+          isPhoneNumberBearingChannelValue(pt.type, pt.value)
+        ) {
+          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, companyCountryHint);
+          recordOwner(e164, ownerId, {
+            channel: pt.type,
+            value: pt.value,
             sourcePage: pt.sourceUrl ?? existingPerson.primarySourceUrl ?? undefined,
           });
         }
@@ -590,15 +669,35 @@ export async function persistDiscoveredContacts(
     for (const cand of args.contacts) {
       if (!cand.fullName?.trim()) continue;
       const candObsDate = safeObservedAt(cand.observedAt) ?? new Date();
+      const candEmails = new Set<string>();
+      const candSocials = new Set<string>();
+      if (cand.email) {
+        const em = canonicalizeSuppressionValue('email', cand.email);
+        if (em && classifyContactEmail(em).emailType !== 'role') candEmails.add(em);
+      }
+      if (cand.linkedin) {
+        const sc = normalizedChannel('linkedin', cand.linkedin);
+        if (sc) candSocials.add(`linkedin:${sc}`);
+      }
+      if (cand.xing) {
+        const sc = normalizedChannel('xing', cand.xing);
+        if (sc) candSocials.add(`xing:${sc}`);
+      }
+      const candOwner: SharedOwnerIdentity = {
+        fullName: cand.fullName,
+        emails: candEmails,
+        socials: candSocials,
+      };
       if (
         cand.phone &&
         !normalizeContactPhoneExt(cand.phoneExt) &&
         normalizeContactPhoneType(cand.phoneType) === 'mobile'
       ) {
-        const e164 = extractCanonicalE164FromNumberChannel('phone', cand.phone, locked[0].country);
+        const e164 = extractCanonicalE164FromNumberChannel('phone', cand.phone, companyCountryHint);
         if (e164) incomingBatchSharedKeys.add(e164);
-        recordOwner(e164, cand.fullName, {
+        recordOwner(e164, candOwner, {
           channel: 'phone',
+          value: e164 ?? cand.phone,
           sourcePage: cand.sourcePage,
           observedAt: candObsDate,
         });
@@ -609,28 +708,47 @@ export async function persistDiscoveredContacts(
           !normalizeContactPhoneExt(ap.phoneExt) &&
           normalizeContactPhoneType(ap.phoneType) === 'mobile'
         ) {
-          const e164 = extractCanonicalE164FromNumberChannel('phone', ap.value, locked[0].country);
+          const e164 = extractCanonicalE164FromNumberChannel('phone', ap.value, companyCountryHint);
           if (e164) incomingBatchSharedKeys.add(e164);
-          recordOwner(e164, cand.fullName, {
+          recordOwner(e164, candOwner, {
             channel: 'phone',
+            value: e164 ?? ap.value,
             sourcePage: cand.sourcePage,
             observedAt: candObsDate,
           });
         }
       }
       if (cand.whatsapp) {
-        const e164 = extractCanonicalE164FromNumberChannel('whatsapp', cand.whatsapp, locked[0].country);
+        const e164 = extractCanonicalE164FromNumberChannel('whatsapp', cand.whatsapp, companyCountryHint);
         if (e164) incomingBatchSharedKeys.add(e164);
-        recordOwner(e164, cand.fullName, {
+        recordOwner(e164, candOwner, {
           channel: 'whatsapp',
+          value: cand.whatsapp,
           sourcePage: cand.sourcePage,
           observedAt: candObsDate,
         });
       }
+      for (const pt of cand.additionalPoints ?? []) {
+        if (
+          (pt.type === 'zalo' || pt.type === 'viber') &&
+          pt.value &&
+          isPhoneNumberBearingChannelValue(pt.type, pt.value)
+        ) {
+          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, companyCountryHint);
+          if (e164) incomingBatchSharedKeys.add(e164);
+          recordOwner(e164, candOwner, {
+            channel: pt.type,
+            value: pt.value,
+            sourcePage: cand.sourcePage,
+            observedAt: candObsDate,
+          });
+        }
+      }
     }
     const newlyConfirmedShared: Array<{
       e164: string;
-      channel: 'phone' | 'whatsapp';
+      channel: SharedConvergeChannel;
+      value: string;
       sourcePage?: string;
       observedAt: Date;
     }> = [];
@@ -640,13 +758,25 @@ export async function persistDiscoveredContacts(
           hardSharedStaffNumbers.add(eq);
         }
         if (incomingBatchSharedKeys.has(key)) {
-          const meta = sampleMetaBySharedKey.get(key);
-          newlyConfirmedShared.push({
-            e164: key,
-            channel: meta?.channel ?? 'phone',
-            sourcePage: meta?.sourcePage,
-            observedAt: meta?.observedAt ?? new Date(),
-          });
+          const chMap = channelsMetaBySharedKey.get(key);
+          if (chMap && chMap.size > 0) {
+            for (const [ch, meta] of chMap.entries()) {
+              newlyConfirmedShared.push({
+                e164: key,
+                channel: ch,
+                value: meta.value || key,
+                sourcePage: meta.sourcePage,
+                observedAt: meta.observedAt ?? new Date(),
+              });
+            }
+          } else {
+            newlyConfirmedShared.push({
+              e164: key,
+              channel: 'phone',
+              value: key,
+              observedAt: new Date(),
+            });
+          }
         }
       }
     }
@@ -659,7 +789,7 @@ export async function persistDiscoveredContacts(
         workspaceId: args.workspaceId,
         companyId: args.company.id,
         targets,
-        countryHint: locked[0].country,
+        countryHint: companyCountryHint,
       });
       const sharedNumsToUpsert = newlyConfirmedShared
         .map((item) => {
@@ -673,19 +803,20 @@ export async function persistDiscoveredContacts(
           if (!safeUrl && srcType !== 'customer_import' && srcType !== 'operator' && srcType !== 'social') {
             return null;
           }
+          const labelStatus = item.channel === 'phone' ? ('no_label_on_page' as const) : ('icon_only' as const);
           const cred = computeCredibilityForScope({
             scope: 'COMPANY_HOTLINE',
             attributionMethod: 'dom_shared_deduction',
             pageLocation: 'person_card',
-            labelStatus: 'no_label_on_page',
+            labelStatus,
           });
           return {
             channel: item.channel,
-            value: item.e164,
+            value: item.channel === 'phone' ? item.e164 : item.value,
             ...(item.channel === 'phone' ? { phoneType: 'mobile' as const } : {}),
             attributionScope: 'COMPANY_HOTLINE' as const,
             unassignedReason: 'shared_mobile_across_staff' as const,
-            labelStatus: 'no_label_on_page' as const,
+            labelStatus,
             pageLocation: 'person_card' as const,
             sourceType: srcType,
             ...(safeUrl ? { sourceUrl: safeUrl } : {}),
@@ -702,6 +833,7 @@ export async function persistDiscoveredContacts(
           workspaceId: args.workspaceId,
           companyId: args.company.id,
           numbers: sharedNumsToUpsert,
+          countryHint: companyCountryHint,
           locksAlreadyHeld: true,
         });
       }
@@ -712,9 +844,11 @@ export async function persistDiscoveredContacts(
       }
       for (const person of people) {
         person.contactPoints = person.contactPoints.filter((pt) => {
-          if (pt.type !== 'phone' && pt.type !== 'whatsapp') return true;
+          if (pt.type !== 'phone' && pt.type !== 'whatsapp' && pt.type !== 'zalo' && pt.type !== 'viber') {
+            return true;
+          }
           if (pt.type === 'phone' && normalizeContactPhoneExt(pt.phoneExt)) return true;
-          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, locked[0].country);
+          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, companyCountryHint);
           return !e164 || !equivalentE164PhoneValues(e164).some((eq) => convergedE164s.has(eq));
         });
       }
@@ -738,7 +872,7 @@ export async function persistDiscoveredContacts(
     if (normalizeContactPhoneExt(ext)) return false;
     const canonical = canonicalizeNumberValueForKey(channel, rawVal);
     if (hardSharedStaffNumbers.has(canonical)) return true;
-    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, locked[0].country);
+    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, companyCountryHint);
     if (!e164) return false;
     return equivalentE164PhoneValues(e164).some((eq) => hardSharedStaffNumbers.has(eq));
   };
@@ -1002,6 +1136,7 @@ export async function persistDiscoveredContacts(
               workspaceId: args.workspaceId,
               companyId: args.company.id,
               contactId: targetContactId,
+              countryHint: companyCountryHint,
               points: numberPointsForPromotion,
               observedAt,
             })
@@ -1013,7 +1148,12 @@ export async function persistDiscoveredContacts(
         const pointSourceUrl = pointSourceUrlFor(p.type, c);
         const numberChannel = isNumberChannelKind(p.type) ? p.type : null;
         const numberPointKey = numberChannel
-          ? `${numberChannel}|${canonicalizeNumberValueForKey(numberChannel, p.value)}|${normalizeContactPhoneExt(p.phoneExt) ?? ''}`
+          ? normalizeCompanyContactNumberBlindKeySeed({
+              channel: numberChannel,
+              value: p.value,
+              phoneExt: p.phoneExt,
+              countryHint: companyCountryHint,
+            })
           : '';
         const cleanedRawLabel = sanitizeRawLabel(p.rawLabel);
         const webMissingBothEvidence =

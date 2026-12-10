@@ -475,6 +475,7 @@ export async function loadCompanyHardSharedStaffNumbers(
         findMany?: (args: unknown) => Promise<
           Array<{
             channel: string;
+            phoneExt?: string | null;
             valuePlaintext: string | null;
             valueCiphertext: string | null;
           }>
@@ -490,14 +491,17 @@ export async function loadCompanyHardSharedStaffNumbers(
       lifecycleStatus: 'ACTIVE',
       attributionScope: 'COMPANY_HOTLINE',
       unassignedReason: 'shared_mobile_across_staff',
+      phoneExt: null,
     },
     select: {
       channel: true,
+      phoneExt: true,
       valuePlaintext: true,
       valueCiphertext: true,
     },
   });
   for (const row of rows) {
+    if (normalizeContactPhoneExt(row.phoneExt)) continue;
     const rawVal = row.valueCiphertext ?? row.valuePlaintext;
     if (!rawVal || !isNumberChannelKind(row.channel)) continue;
     const e164 = extractCanonicalE164FromNumberChannel(row.channel, rawVal, countryHint);

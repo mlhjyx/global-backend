@@ -10,6 +10,8 @@ import {
 } from './contact-provenance';
 import {
   canonicalizeCompanyChannelPhoneE164,
+  parseCanonicalPhoneWithExtension,
+  splitPhoneAndExtension,
   STRONG_CORPORATE_SWITCHBOARD_LABEL_RE,
 } from './company-channel-phone-guard';
 import { canonicalizeSuppressionValue } from './suppression-value';
@@ -184,13 +186,15 @@ export function isNumberCredibilityTier(value: unknown): value is NumberCredibil
 }
 
 const E164_NUMBER_RE = /^\+[1-9][0-9]{6,14}$/u;
+const WHATSAPP_NON_NUMBER_URL_RE =
+  /^https?:\/\/(?:(?:www\.|api\.|web\.)?whatsapp\.com\/(?:channel|catalog)\/|(?:www\.)?wa\.me\/message\/|chat\.whatsapp\.com\/)/iu;
 const WHATSAPP_PHONE_URL_OR_HANDLE_RE =
-  /^(?:\+[1-9][0-9]{6,14}|whatsapp:\+?[0-9]{7,15}|https?:\/\/(?:www\.)?wa\.me\/\+?[1-9][0-9]{6,14}(?:[/?#]|$)|https?:\/\/(?:api\.|www\.)?whatsapp\.com\/send\/?\?(?:[^#\s]*&)?phone=\+?[1-9][0-9]{6,14}(?:&|$))/iu;
-const ZALO_PHONE_URL_RE = /^https?:\/\/(?:www\.)?zalo\.me\/\+?0?[0-9]{7,15}(?:[/?#]|$)/iu;
+  /^(?:\+[1-9][0-9]{6,14}|whatsapp:(?:\+|%2b)?[0-9]{7,15}|whatsapp:\/\/send\/?\?(?:[^#\s]*&)?phone=(?:\+|%2b)?[0-9][0-9\s\-().%]{5,30}(?:&|$)|https?:\/\/(?:www\.)?wa\.me\/(?:\+|%2b)?[0-9][0-9\s\-().%]{5,30}(?:[/?#]|$)|https?:\/\/(?:api\.|web\.|www\.)?whatsapp\.com\/send\/?\?(?:[^#\s]*&)?phone=(?:\+|%2b)?[0-9][0-9\s\-().%]{5,30}(?:&|$))/iu;
+const ZALO_PHONE_URL_RE = /^https?:\/\/(?:www\.)?zalo\.me\/(?:\+|%2b)?0?[0-9][0-9\s\-().]{6,20}(?:[/?#]|$)/iu;
 const VIBER_PHONE_VALUE_RE =
-  /^(?:\+[1-9][0-9]{6,14}|viber:(?:\/\/chat\?number=)?(?:\+|%2B)?[0-9]{7,15}(?:[&#]|$)|https?:\/\/(?:viber\.click|chats\.viber\.com)\/\+?[0-9]{7,15}(?:[/?#]|$)|https?:\/\/[^?\s#]+\?(?:[^#\s]*&)?(?:number|phone)=(?:\+|%2B)?[0-9]{7,15}(?:&|$))/iu;
+  /^(?:\+[1-9][0-9]{6,14}|viber:(?:\/\/chat\?number=)?(?:\+|%2b)?[0-9]{7,15}(?:[&#]|$)|https?:\/\/(?:viber\.click|chats\.viber\.com)\/(?:\+|%2b)?[0-9]{7,15}(?:[/?#]|$)|https?:\/\/[^?\s#]+\?(?:[^#\s]*&)?(?:number|phone)=(?:\+|%2b)?[0-9]{7,15}(?:&|$))/iu;
 const WECHAT_PHONE_VALUE_RE = /^wechat:\+?[0-9]{7,15}$/iu;
-const TELEGRAM_PHONE_URL_RE = /^https?:\/\/(?:www\.)?t\.me\/\+[0-9]{7,15}(?:[/?#]|$)/iu;
+const TELEGRAM_PHONE_URL_RE = /^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/\+[1-9][0-9]{6,14}(?:[/?#]|$)/iu;
 const LINE_PHONE_VALUE_RE = /^line:\+?[0-9]{7,15}$/iu;
 const KAKAO_PHONE_VALUE_RE = /^kakao:\+?[0-9]{7,15}$/iu;
 
@@ -209,20 +213,20 @@ export function isPhoneNumberBearingChannelValue(channel: string, rawValue: stri
     case 'phone':
       return true;
     case 'whatsapp':
-      if (/^https:\/\/wa\.me\/message\/[A-Za-z0-9_-]{4,128}$/iu.test(value)) return false;
+      if (WHATSAPP_NON_NUMBER_URL_RE.test(value)) return false;
       return E164_NUMBER_RE.test(value) || WHATSAPP_PHONE_URL_OR_HANDLE_RE.test(value);
     case 'zalo':
-      return ZALO_PHONE_URL_RE.test(value);
+      return E164_NUMBER_RE.test(value) || ZALO_PHONE_URL_RE.test(value);
     case 'viber':
       return VIBER_PHONE_VALUE_RE.test(value);
     case 'wechat':
-      return WECHAT_PHONE_VALUE_RE.test(value);
+      return E164_NUMBER_RE.test(value) || WECHAT_PHONE_VALUE_RE.test(value);
     case 'telegram':
-      return TELEGRAM_PHONE_URL_RE.test(value);
+      return E164_NUMBER_RE.test(value) || TELEGRAM_PHONE_URL_RE.test(value);
     case 'line':
-      return LINE_PHONE_VALUE_RE.test(value);
+      return E164_NUMBER_RE.test(value) || LINE_PHONE_VALUE_RE.test(value);
     case 'kakao':
-      return KAKAO_PHONE_VALUE_RE.test(value);
+      return E164_NUMBER_RE.test(value) || KAKAO_PHONE_VALUE_RE.test(value);
     default:
       return false;
   }
@@ -234,7 +238,7 @@ export function isPhoneNumberBearingChannelValue(channel: string, rawValue: stri
  *  - 返回所有等价 E.164 字符串。
  */
 export function equivalentE164PhoneValues(e164: string): string[] {
-  const norm = canonicalizeSuppressionValue('phone', e164);
+  const norm = parseCanonicalPhoneWithExtension(e164)?.e164 ?? null;
   if (!norm) return [];
   const out = new Set<string>([norm]);
   const mxStd = /^\+52([1-9][0-9]{9})$/u.exec(norm);
@@ -247,9 +251,59 @@ export function equivalentE164PhoneValues(e164: string): string[] {
   return [...out];
 }
 
+function decodePhoneUrlToken(raw: string): string {
+  return raw
+    .replace(/%2b/giu, '+')
+    .replace(/%20/giu, ' ')
+    .replace(/%28/giu, '(')
+    .replace(/%29/giu, ')')
+    .replace(/%2d/giu, '-')
+    .trim();
+}
+
+export interface ResolvedPhoneChannelInput {
+  readonly e164: string | null;
+  readonly baseValue: string;
+  readonly effectivePhoneExt?: string;
+  readonly inlinePhoneExt?: string;
+  readonly explicitPhoneExt?: string;
+  readonly hasPhoneExtConflict: boolean;
+}
+
 /**
- * 从任意电话或号码型 IM 包装格式（E.164、`wa.me/...`、`zalo.me/0...`、`viber:+...`、`wechat:+...`、`t.me/+...` 等）
- * 结合公司/页面国家提示提取规范 E.164 号码，用于跨渠道归属收敛、多人共用识别与去重关联。
+ * 统一拆分电话基础号与显式/行内分机（先走项目既有号码解析器，绝不让 `tel:<base>;ext=24` 被吞并成假 E.164）：
+ *  - `tel:+4930123456;ext=24`（无显式 `phoneExt`）→ `baseValue='+4930123456'`, `effectivePhoneExt='24'`；
+ *  - `value='tel:+4930123456;ext=24'` 且 `explicitPhoneExt='99'` → `hasPhoneExtConflict=true`（保守拒写/查找零命中）。
+ */
+export function resolvePhoneChannelInput(
+  rawValue: string,
+  explicitPhoneExt?: string | null,
+  countryHint?: string | null,
+): ResolvedPhoneChannelInput {
+  const trimmed = typeof rawValue === 'string' ? rawValue.trim() : '';
+  const explicitExt = normalizeContactPhoneExt(explicitPhoneExt);
+  const split = splitPhoneAndExtension(trimmed);
+  const parsed = parseCanonicalPhoneWithExtension(trimmed, countryHint);
+  const inlineExt = parsed ? parsed.phoneExt : split.phoneExt;
+  const hasPhoneExtConflict = Boolean(explicitExt && inlineExt && explicitExt !== inlineExt);
+  const baseCompact =
+    split.base.trim().replace(/[^\d+]/gu, '') || split.base.trim().replace(/\s+/gu, ' ');
+  const baseValue = parsed?.e164 ?? baseCompact;
+  const effectivePhoneExt = hasPhoneExtConflict ? undefined : (explicitExt ?? inlineExt);
+  return {
+    e164: parsed?.e164 ?? null,
+    baseValue,
+    ...(effectivePhoneExt ? { effectivePhoneExt } : {}),
+    ...(inlineExt ? { inlinePhoneExt: inlineExt } : {}),
+    ...(explicitExt ? { explicitPhoneExt: explicitExt } : {}),
+    hasPhoneExtConflict,
+  };
+}
+
+/**
+ * 从任意电话或号码型 IM 包装格式（E.164、`tel:+...;ext=...`、`wa.me/...`、`whatsapp.com/send?phone=...`、`zalo.me/0...`、
+ * `viber:+...`、`wechat:+...`、`t.me/+...` 等）结合公司/页面国家提示提取完整规范基础 E.164 号码。
+ * 严格依赖既有分机拆分与 libphonenumber 解析，不做尾号猜测、绝不将 `;ext=` 并入主号；纯句柄返回 null。
  */
 export function extractCanonicalE164FromNumberChannel(
   channel: string,
@@ -259,62 +313,111 @@ export function extractCanonicalE164FromNumberChannel(
   const trimmed = rawValue.trim();
   if (!trimmed) return null;
   if (channel === 'phone') {
-    return (
-      canonicalizeSuppressionValue('phone', trimmed) ??
-      canonicalizeCompanyChannelPhoneE164(trimmed, countryHint)
-    );
+    return parseCanonicalPhoneWithExtension(trimmed, countryHint)?.e164 ?? null;
+  }
+  if (!isNumberChannelKind(channel)) return null;
+  // 所有号码型 IM 通道均支持调用方直接传入规范 E.164（例如 N5-B 低权限停联判等），统一按 E.164 解析
+  if (E164_NUMBER_RE.test(trimmed)) {
+    return canonicalizeSuppressionValue('phone', trimmed);
   }
   if (channel === 'whatsapp') {
-    const sup = canonicalizeSuppressionValue('whatsapp', trimmed);
-    if (sup) return sup;
-    const waMatch =
-      /(?:wa\.me\/|phone=)(\+?[1-9][0-9]{6,14})/iu.exec(trimmed) ??
-      /^whatsapp:(\+?[1-9][0-9]{6,14})$/iu.exec(trimmed);
-    if (waMatch?.[1]) {
-      return canonicalizeSuppressionValue('phone', waMatch[1].startsWith('+') ? waMatch[1] : `+${waMatch[1]}`);
+    if (WHATSAPP_NON_NUMBER_URL_RE.test(trimmed)) return null;
+    if (!/^tel:/iu.test(trimmed) && !/[;]/u.test(trimmed)) {
+      const sup = canonicalizeSuppressionValue('whatsapp', trimmed);
+      if (sup) return sup;
     }
-    return null;
+    const waPathMatch =
+      /^(?:https?:\/\/)?(?:www\.)?wa\.me\/((?:\+|%2b)?[0-9][0-9\s\-().%]{5,30})(?:[/?#]|$)/iu.exec(
+        trimmed,
+      );
+    const waParamMatch =
+      /[?&]phone=((?:\+|%2b)?[0-9][0-9\s\-().%]{5,30})(?:&|#|$)/iu.exec(trimmed);
+    const waSchemeMatch = /^whatsapp:((?:\+|%2b)?[0-9][0-9\s\-().]{5,24})$/iu.exec(trimmed);
+    const extracted = waPathMatch?.[1] ?? waParamMatch?.[1] ?? waSchemeMatch?.[1];
+    if (!extracted) return null;
+    const decoded = decodePhoneUrlToken(extracted);
+    if (decoded.startsWith('+') || /^00[1-9]/u.test(decoded)) {
+      return (
+        canonicalizeSuppressionValue('phone', decoded) ??
+        canonicalizeCompanyChannelPhoneE164(decoded, countryHint)
+      );
+    }
+    const digitsOnly = decoded.replace(/\D/gu, '');
+    if (digitsOnly.length < 7 || digitsOnly.length > 15) return null;
+    if (digitsOnly.startsWith('0')) {
+      return canonicalizeCompanyChannelPhoneE164(digitsOnly, countryHint);
+    }
+    return (
+      canonicalizeCompanyChannelPhoneE164(`+${digitsOnly}`, undefined) ??
+      (countryHint ? canonicalizeCompanyChannelPhoneE164(digitsOnly, countryHint) : null) ??
+      canonicalizeSuppressionValue('phone', `+${digitsOnly}`)
+    );
   }
   if (channel === 'zalo') {
-    const m = /^https?:\/\/(?:www\.)?zalo\.me\/(\+?0?[0-9]{7,15})(?:[/?#]|$)/iu.exec(trimmed);
+    const m = /^https?:\/\/(?:www\.)?zalo\.me\/((?:\+|%2b)?0?[0-9][0-9\s\-().]{6,20})(?:[/?#]|$)/iu.exec(
+      trimmed,
+    );
+    if (!m?.[1]) return null;
+    const decoded = decodePhoneUrlToken(m[1]);
+    const compact = decoded.startsWith('+')
+      ? `+${decoded.slice(1).replace(/\D/gu, '')}`
+      : decoded.replace(/\D/gu, '');
+    if (!compact || compact.replace(/\D/gu, '').length < 7 || compact.replace(/\D/gu, '').length > 15) {
+      return null;
+    }
+    if (compact.startsWith('+')) {
+      return canonicalizeSuppressionValue('phone', compact);
+    }
+    if (compact.startsWith('0')) {
+      // Zalo 本地 0 开头号段优先按调用方 countryHint 解析，缺省兜底 VN
+      return (
+        canonicalizeCompanyChannelPhoneE164(compact, countryHint ?? 'VN') ??
+        canonicalizeCompanyChannelPhoneE164(compact, 'VN')
+      );
+    }
+    return (
+      canonicalizeCompanyChannelPhoneE164(`+${compact}`, undefined) ??
+      canonicalizeCompanyChannelPhoneE164(compact, countryHint ?? 'VN') ??
+      canonicalizeSuppressionValue('phone', `+${compact}`)
+    );
+  }
+  if (channel === 'viber') {
+    const decoded = decodePhoneUrlToken(trimmed);
+    const m =
+      /(?:viber:(?:\/\/chat\?number=)?|(?:viber\.click|chats\.viber\.com)\/|[?&](?:number|phone)=)(\+?[0-9]{7,15})(?:[/?&#]|$)/iu.exec(
+        decoded,
+      );
     if (!m?.[1]) return null;
     const raw = m[1];
     if (raw.startsWith('+')) {
       return canonicalizeSuppressionValue('phone', raw);
     }
-    // Zalo 主要为越南本地 0 开头号段；优先按调用方 countryHint 解析，缺省兜底 VN
+    if (raw.startsWith('0')) {
+      return canonicalizeCompanyChannelPhoneE164(raw, countryHint);
+    }
     return (
-      canonicalizeCompanyChannelPhoneE164(raw, countryHint ?? 'VN') ??
-      canonicalizeCompanyChannelPhoneE164(raw, 'VN') ??
-      (raw.startsWith('0') ? null : canonicalizeSuppressionValue('phone', `+${raw}`))
-    );
-  }
-  if (channel === 'viber') {
-    if (E164_NUMBER_RE.test(trimmed)) return trimmed;
-    const decoded = trimmed.replace(/%2b/giu, '+');
-    const m =
-      /(?:viber:(?:\/\/chat\?number=)?|(?:viber\.click|chats\.viber\.com)\/|(?:number|phone)=)(\+?[0-9]{7,15})/iu.exec(
-        decoded,
-      );
-    if (!m?.[1]) return null;
-    const raw = m[1];
-    return (
-      canonicalizeSuppressionValue('phone', raw.startsWith('+') ? raw : `+${raw}`) ??
-      canonicalizeCompanyChannelPhoneE164(raw, countryHint)
+      canonicalizeCompanyChannelPhoneE164(`+${raw}`, undefined) ??
+      (countryHint ? canonicalizeCompanyChannelPhoneE164(raw, countryHint) : null) ??
+      canonicalizeSuppressionValue('phone', `+${raw}`)
     );
   }
   if (channel === 'telegram') {
-    const m = /^https?:\/\/(?:www\.)?t\.me\/(\+[0-9]{7,15})(?:[/?#]|$)/iu.exec(trimmed);
+    const m = /^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/(\+[1-9][0-9]{6,14})(?:[/?#]|$)/iu.exec(
+      trimmed,
+    );
     return m?.[1] ? canonicalizeSuppressionValue('phone', m[1]) : null;
   }
   if (channel === 'wechat' || channel === 'line' || channel === 'kakao') {
     const m = /^(?:wechat|line|kakao):(\+?[0-9]{7,15})$/iu.exec(trimmed);
     if (!m?.[1]) return null;
     const raw = m[1];
-    return (
-      canonicalizeSuppressionValue('phone', raw.startsWith('+') ? raw : `+${raw}`) ??
-      canonicalizeCompanyChannelPhoneE164(raw, countryHint)
-    );
+    if (raw.startsWith('+')) {
+      return canonicalizeSuppressionValue('phone', raw);
+    }
+    if (countryHint) {
+      return canonicalizeCompanyChannelPhoneE164(raw, countryHint);
+    }
+    return null;
   }
   return null;
 }
@@ -422,8 +525,9 @@ export function sanitizePlaintextCompanyLabel(raw: string | null | undefined): s
 export function canonicalizeNumberValueForKey(channel: NumberChannelKind, rawValue: string): string {
   const trimmed = rawValue.trim();
   if (channel === 'phone') {
-    const compact = trimmed.replace(/[^\d+]/gu, '');
-    return compact || trimmed.replace(/\s+/gu, ' ');
+    const base = splitPhoneAndExtension(trimmed).base.trim();
+    const compact = base.replace(/[^\d+]/gu, '');
+    return compact || base.replace(/\s+/gu, ' ');
   }
   if (channel === 'whatsapp' && E164_NUMBER_RE.test(trimmed)) {
     return trimmed;
@@ -450,6 +554,7 @@ export interface CompleteNumberAttributionInput {
   readonly value: string;
   readonly phoneType?: ContactPhoneType | null;
   readonly phoneExt?: string | null;
+  readonly countryHint?: string | null;
   /** 3. 部门或页面标签原文状态 */
   readonly labelStatus: NumberLabelStatus;
   readonly rawLabel?: string | null;
@@ -509,12 +614,25 @@ export function assertCompleteNumberAttribution(
   if (input.channel === 'phone' && !phoneType) {
     throw new Error('NUMBER_ATTRIBUTION_INCOMPLETE:phone_type');
   }
-  const phoneExt =
+  const explicitPhoneExt =
     input.phoneExt !== undefined && input.phoneExt !== null && input.phoneExt !== ''
       ? normalizeContactPhoneExt(input.phoneExt)
       : undefined;
-  if (input.phoneExt !== undefined && input.phoneExt !== null && input.phoneExt !== '' && !phoneExt) {
+  if (
+    input.phoneExt !== undefined &&
+    input.phoneExt !== null &&
+    input.phoneExt !== '' &&
+    !explicitPhoneExt
+  ) {
     throw new Error('NUMBER_ATTRIBUTION_INCOMPLETE:phone_ext');
+  }
+  let phoneExt = explicitPhoneExt;
+  if (input.channel === 'phone') {
+    const resolvedPhone = resolvePhoneChannelInput(input.value, input.phoneExt, input.countryHint);
+    if (resolvedPhone.hasPhoneExtConflict) {
+      throw new Error('NUMBER_ATTRIBUTION_INCOMPLETE:phone_ext_conflict');
+    }
+    phoneExt = resolvedPhone.effectivePhoneExt;
   }
 
   // 2) 有没有对应的人，有的话是谁、什么职位

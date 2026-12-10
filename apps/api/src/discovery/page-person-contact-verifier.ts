@@ -2472,7 +2472,7 @@ export function hasInPagePersonChannelConflict(
         set = new Set();
         aByType.set(k, set);
       }
-      set.add(pt.value.trim().toLowerCase());
+      set.add(canonicalChannelDeductionKey(k, pt.value));
     }
     const bByType = new Map<string, Set<string>>();
     for (const pt of b.additionalPoints) {
@@ -2482,7 +2482,7 @@ export function hasInPagePersonChannelConflict(
         set = new Set();
         bByType.set(k, set);
       }
-      set.add(pt.value.trim().toLowerCase());
+      set.add(canonicalChannelDeductionKey(k, pt.value));
     }
     for (const [k, aVals] of aByType.entries()) {
       const bVals = bByType.get(k);
@@ -5615,6 +5615,7 @@ export function verifyPageModelOutputs(
 
   const phoneOwnerCount = new Map<string, Set<string>>();
   const waOwnerCount = new Map<string, Set<string>>();
+  const additionalImOwnerCount = new Map<string, Set<string>>();
 
   for (const p of allPendingPeople) {
     for (const ph of p.phones) {
@@ -5635,6 +5636,20 @@ export function verifyPageModelOutputs(
       }
       s.add(p.instanceId);
     }
+    for (const pt of p.additionalPoints) {
+      if (pt.type === 'zalo' || pt.type === 'viber') {
+        const imDigits = extractDerivedImPhoneDigits(pt.type, pt.value);
+        if (imDigits) {
+          const ik = `${pt.type}:${imDigits}`;
+          let s = additionalImOwnerCount.get(ik);
+          if (!s) {
+            s = new Set();
+            additionalImOwnerCount.set(ik, s);
+          }
+          s.add(p.instanceId);
+        }
+      }
+    }
   }
 
   for (const [k, attrs] of rawCompanyPhoneKeys.entries()) {
@@ -5644,9 +5659,13 @@ export function verifyPageModelOutputs(
   }
 
   const multiOwnerSharedPhoneE164s = new Set<string>();
+  const multiOwnerSharedPhoneDigits = new Set<string>();
   for (const [k, owners] of phoneOwnerCount.entries()) {
     if (owners.size >= 2 && k.endsWith('|')) {
-      multiOwnerSharedPhoneE164s.add(k.slice(0, -1));
+      const e164 = k.slice(0, -1);
+      multiOwnerSharedPhoneE164s.add(e164);
+      const d = normDigits(e164);
+      if (d.length >= 8) multiOwnerSharedPhoneDigits.add(d);
     }
   }
 
@@ -6289,7 +6308,11 @@ export function verifyPageModelOutputs(
       if (isSharedAcrossPeople || singleOwnerRepeatsPublicSwitchboard) {
         if (isSharedAcrossPeople) {
           sharedAcrossPeoplePhoneKeys.add(k);
-          if (!ph.phoneExt) multiOwnerSharedPhoneE164s.add(ph.value);
+          if (!ph.phoneExt) {
+            multiOwnerSharedPhoneE164s.add(ph.value);
+            const sd = normDigits(ph.value);
+            if (sd.length >= 8) multiOwnerSharedPhoneDigits.add(sd);
+          }
         }
         companyCandidates.push({
           channel: 'phone',
@@ -6360,7 +6383,28 @@ export function verifyPageModelOutputs(
       }
     }
 
+    const keptAdditionalPoints: typeof p.additionalPoints = [];
     for (const pt of p.additionalPoints) {
+      if (pt.type === 'zalo' || pt.type === 'viber') {
+        const imDigits = extractDerivedImPhoneDigits(pt.type, pt.value);
+        const imOwners = imDigits ? (additionalImOwnerCount.get(`${pt.type}:${imDigits}`)?.size ?? 1) : 1;
+        const imMatchesSharedPhone = Boolean(
+          imDigits &&
+            [...multiOwnerSharedPhoneDigits].some(
+              (sd) => sd === imDigits || (imDigits.length >= 9 && sd.length >= 9 && sd.endsWith(imDigits.slice(-9))),
+            ),
+        );
+        if (imOwners >= 2 || imMatchesSharedPhone) {
+          companyCandidates.push({
+            channel: pt.type,
+            value: pt.value,
+            messagingSourceContext: 'shared_across_cards',
+          });
+          bumpDrop('demote_shared_person_im_to_company');
+          continue;
+        }
+      }
+      keptAdditionalPoints.push(pt);
       addClaimedChannelKey(personalClaimedChannels, pt.type, pt.value);
       const pd = extractDerivedImPhoneDigits(pt.type, pt.value);
       if (pd && pd.length >= 8) personalClaimedMobileOrDirectDigits.add(pd);
@@ -6373,7 +6417,7 @@ export function verifyPageModelOutputs(
       Boolean(keptWa) ||
       Boolean(p.linkedin) ||
       Boolean(p.xing) ||
-      p.additionalPoints.length > 0;
+      keptAdditionalPoints.length > 0;
 
     if (!hasAnyContactOrTitle) {
       bumpDrop('drop_empty_person_after_demotion');
@@ -6396,7 +6440,7 @@ export function verifyPageModelOutputs(
       labelStatus: 'no_label_on_page',
     }));
 
-    const annotatedAdditionalPoints = p.additionalPoints.map((pt) => {
+    const annotatedAdditionalPoints = keptAdditionalPoints.map((pt) => {
       if (!isNumberChannelKind(pt.type)) return pt;
       return {
         ...pt,
@@ -8208,8 +8252,10 @@ export function composeModeAPageContacts(args: {
     }
   }
 
-  // 5. 从 publishedNumbers 中扣除已归入 finalPeople（含刚改挂的派生 IM）或明文 mergedCompany 的条目
-  //    （多人共用员工手机 shared_mobile_across_staff 保留在 publishedNumbers，不因人名去重丢失）
+  // 5. 从 publishedNumbers 中扣除已归入 finalPeople（含刚改挂的派生 IM）或明文 mergedCompany 的条目：
+  //    同页内同一号码/分机若已由模型核对确认归属唯一自然人（且 modelVerified 未判为多人共用剥离），
+  //    绝不允许规则层同页重复归因出冲突的 `shared_mobile_across_staff` 覆盖写库侧自然人绑定；
+  //    未被 finalPeople 认领的真正多人共用号（含仅带独立分机挂人时的无分机主号）照常保留在 publishedNumbers。
   const finalOwnedKeys = new Set<string>();
   const finalOwnedPhoneDigits = new Set<string>();
   for (const fp of finalPeople) {
@@ -8253,7 +8299,6 @@ export function composeModeAPageContacts(args: {
         ? `phone:${pn.value}|${pn.phoneExt ?? ''}`
         : `${pn.channel}:${pn.value.toLowerCase()}`;
     if (seenKeys.has(typedKey)) return false;
-    if (pn.unassignedReason === 'shared_mobile_across_staff') return true;
     const canon = canonicalChannelDeductionKey(pn.channel, pn.value);
     if (finalOwnedKeys.has(typedKey) || finalOwnedKeys.has(canon)) return false;
     if (pn.channel === 'phone' && !pn.phoneExt && matchesFinalOwnedDigits(normDigits(pn.value))) {

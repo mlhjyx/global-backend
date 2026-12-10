@@ -28,12 +28,15 @@ import {
   normalizePhoneBaseForParsing,
   parseNormalizedPhoneNumber,
   resolveCompanyPhoneCountryHint,
+  splitPhoneAndExtension,
   stripBrazilianPostalCodes,
   type CompanyChannelPhoneSourceContext,
 } from './company-channel-phone-guard';
+export { splitPhoneAndExtension };
 import {
   canonicalizeNumberValueForKey,
   computeCredibilityForScope,
+  extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
   isPhoneNumberBearingChannelValue,
   mapMessagingSourceContextToPageLocation,
@@ -336,13 +339,6 @@ const OPENFDA_NANP_FIVE_SEGMENT_RE =
   /^(1)-([2-9]\d{2})-(\d{3})-(\d{4})-(x+|\d{1,8})$/iu;
 const OPENFDA_NANP_FOUR_SEGMENT_RE =
   /^([2-9]\d{2})-(\d{3})-(\d{4})-(x+|\d{1,8})$/iu;
-
-/** RFC 3966 `;ext=205` 或 `;isub=205` 参数。 */
-const RFC3966_EXT_RE = /;\s*(?:ext|isub)\s*=\s*([0-9]{1,8})\b/iu;
-
-/** 显式分机关键词（末尾）：ext / exts / extension / Durchwahl / DW / App. / int. / interno / ramal / dahili / dah. / wew. / w. / poste / доб. / ต่อ / máy lẻ / nhánh / 内线 / 分机 / x / #（含带点错拼 et.）。 */
-const EXPLICIT_EXT_TAIL_RE =
-  /(?:[,;\s/]*\(\s*|\s*[,;/]\s*|\s+)(?:(?:exts?\.?|extension|ex\.?|et\.|durchwahl|dw\.?|app\.?|int\.?|interno|ramal|dahili|dah\.?|wew\.?|w\.|poste|доб\.?|ต่อ|m[áa]y\s*l[ẻe]|nh[áa]nh|内线|分机)(?:\s*[:.\-–—]\s*|\s*)|(?:x|#)\s*[:.-]?\s*)([0-9]{1,8})(?:\s*[,/]\s*[0-9]{1,8})*\s*\)?\s*$/iu;
 
 /** 紧跟在 `<a href="tel:...">` 闭合标签或号码节点后的尾随分机（如 `</a> w. 37` / `<span>x 3400</span>` / `ext. 66`）。 */
 const TRAILING_EXT_AFTER_TEL_ANCHOR_RE =
@@ -741,63 +737,6 @@ export function stripFaxSegments(text: string): string {
 export function isFaxLabeledContext(prefix: string): boolean {
   if (COMBINED_TEL_OR_WA_AND_FAX_LABEL_RE.test(prefix)) return false;
   return hasFaxPhoneLabel(prefix);
-}
-
-/**
- * 拆分电话主号与显式分机号（支持 RFC 3966 `;ext=` 及多语种显式分机关键词）。
- * 注意：德奥瑞连字符直拨号（如 `+49 89 12345-23`）本身是完整可直拨座机，不会误拆成主号+分机；
- * 只有出现显式分机词（`DW 23`、`ext. 205`、`App. 14`、`内线 802`、`;ext=205`）时才拆分。
- */
-export function splitPhoneAndExtension(raw: string): {
-  base: string;
-  phoneExt?: string;
-  isDurchwahlExt?: boolean;
-} {
-  let working = raw.normalize('NFKC').trim();
-  if (!working) return { base: '' };
-  working = working.replace(/^(?:tel|callto)\s*:\s*/iu, '').trim();
-  try {
-    if (/%[0-9a-f]{2}/iu.test(working)) working = decodeURIComponent(working);
-  } catch {
-    // 保持原文
-  }
-
-  let phoneExt: string | undefined;
-  let isDurchwahlExt = false;
-  const rfcMatch = RFC3966_EXT_RE.exec(working);
-  if (rfcMatch) {
-    const ext = normalizeContactPhoneExt(rfcMatch[1]);
-    if (ext && !/^0+$/u.test(ext)) phoneExt = ext;
-    working = working.slice(0, rfcMatch.index).trim();
-  } else {
-    // 去掉其他 RFC 3966 参数（如 ;phone-context=...）
-    const semiIdx = working.indexOf(';');
-    if (semiIdx > 0) {
-      working = working.slice(0, semiIdx).trim();
-    }
-  }
-
-  if (!phoneExt) {
-    const extMatch = EXPLICIT_EXT_TAIL_RE.exec(working);
-    if (extMatch) {
-      const candidateBase = working.slice(0, extMatch.index).trim();
-      const baseDigits = candidateBase.replace(/\D/gu, '');
-      if (baseDigits.length >= 6) {
-        const ext = normalizeContactPhoneExt(extMatch[1]);
-        if (ext && !/^0+$/u.test(ext)) {
-          phoneExt = ext;
-          isDurchwahlExt = /(?:durchwahl|dw\.?)/iu.test(extMatch[0]);
-        }
-        working = candidateBase;
-      }
-    }
-  }
-
-  return {
-    base: working,
-    ...(phoneExt ? { phoneExt } : {}),
-    ...(isDurchwahlExt ? { isDurchwahlExt: true } : {}),
-  };
 }
 
 function mapLibPhoneTypeWithLabel(
@@ -2209,6 +2148,39 @@ function nameDedupeKey(name: string): string {
     .trim();
 }
 
+const LEADING_OWNER_HONORIFIC_TOKENS = new Set([
+  'mr', 'mrs', 'ms', 'miss', 'mx', 'dr', 'dra', 'prof', 'profa', 'herr', 'herrn', 'frau',
+  'hr', 'fr', 'dhr', 'mevr', 'mme', 'mlle', 'monsieur', 'madame', 'sr', 'sra', 'srta',
+  'don', 'dona', 'lic', 'ing', 'arq', 'dott', 'dottssa', 'sig', 'sigra', 'avv', 'pan', 'pani',
+  'mgr', 'inz', 'khun', 'shri', 'smt', 'sayin', 'sn', 'bapak', 'bpk', 'ibu', 'encik', 'puan', 'cik',
+  'anh', 'chi', 'ong', 'ba', 'co', 'chu', 'thay',
+]);
+
+/**
+ * 同页自然人身份去重键（用于共用号按真实人计数，避免同一人在多模板/多区块重复渲染被误计为多人）：
+ * 统一去除音标并折叠常见非分解拉丁字母，仅在剥离前导称谓后仍保留 >=2 个姓名段时剥称谓
+ * （"Mr. Alan Example" 与 "Alan Example" 归一；"Mr. Smith" 与 "Ms. Smith" 保持分立）。
+ */
+function canonicalPersonOwnerKey(rawName: string): string {
+  const base = rawName
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .replace(/[đĐ]/gu, 'd')
+    .replace(/[łŁ]/gu, 'l')
+    .replace(/[øØ]/gu, 'o')
+    .replace(/ß/gu, 'ss')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  if (!base) return '';
+  const tokens = base.split(/\s+/u).filter(Boolean);
+  let idx = 0;
+  while (idx < tokens.length - 2 && LEADING_OWNER_HONORIFIC_TOKENS.has(tokens[idx]!)) {
+    idx += 1;
+  }
+  return tokens.slice(idx).join(' ');
+}
+
 // ---------------------------------------------------------------------------
 // 4. DOM 辅助函数（文档级页脚/地址判定、人员上下文、传真/WhatsApp 图标、JSON-LD 角色图）
 // ---------------------------------------------------------------------------
@@ -2302,6 +2274,46 @@ const STRIP_PERSON_ROLE_FOR_WA_LABEL_RE =
 /** 客户评价/引文区块类名（绝不建为目标公司员工）。 */
 const TESTIMONIAL_CARD_CLASS_RE =
   /(?:^|[\s_-])(?:testimonial|review[-_]?card|customer[-_]?quote|client[-_]?quote|quote[-_]?card)(?:$|[\s_-])/iu;
+
+/** 电商/产品目录卡片类名（非语义人员卡时绝不当作独立员工卡片或共用号计数容器）。 */
+const PRODUCT_CARD_CLASS_RE =
+  /(?:^|[\s_-])(?:type-product|product-type-|woocommerce-loop-product|product[-_]?card|product[-_]?item|catalog[-_]?item|shop[-_]?item)(?:$|[\s_-])/iu;
+
+/** 明确部门/热线/技术支持类名（无自然人姓名与个人邮箱时不当作独立员工卡片参与多人共用计数）。 */
+const NON_PERSON_DEPT_OR_HOTLINE_CLASS_RE =
+  /(?:^|[\s_-])(?:hotline|helpline|technical|tech[-_]?support|customer[-_]?support|support[-_]?desk|service[-_]?desk|switchboard|reception|office[-_]?hours|general[-_]?contact)(?:$|[\s_-])/iu;
+
+/** 单主体键值联系表首列字段标签（区分单人键值表 `Tel | ...` / `WeChat | ...` 与多人花名册表）。 */
+const KV_CONTACT_FIELD_LABEL_RE =
+  /^(?:(?:tel(?:ephone|efon|efono|efone)?|phone|mob(?:il|ile)?|cell(?:ular)?|cel|gsm|cep|hotline|fax|e-?mail|mail|whats\s*app|wechat|weixin|zalo|viber|line|telegram|kakao|skype|qq|address|add|location|web(?:site)?|url|homepage|company|firm|organization|office|zip|postcode|postal\s*code|contact(?:\s*(?:person|name|us|no\.?|number))?|name|full\s*name|hours|opening\s*hours|working\s*hours|电话|手机|移动电话|联系电话|传真|邮箱|电子邮件|微信|微信号|地址|公司|网站|网址|联系人|姓名|负责人|邮编|電話|携帯|メール|住所|担当者?|전화|휴대폰|팩스|이메일|주소|담당자?|điện\s*thoại|di\s*động|sđt|đt|địa\s*chỉ|liên\s*hệ|โทร(?:ศัพท์)?|อีเมล|ที่อยู่|тел(?:ефон)?|моб(?:ильный)?|факс|адрес|почта)(?:\s*(?:no\.?|number|#|id))?)\s*[:：]?$/iu;
+
+const STRIP_PHONE_AND_CHANNEL_TOKENS_RE =
+  /(?:https?:\/\/\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?[0-9][0-9\s().\-–—/]{5,}[0-9]|\b(?:tel|telephone|telefon|phone|mobile|cell|hotline|fax|whatsapp|zalo|viber|wechat|weixin|telegram|line|kakao|email|e-?mail|mail|call|chat|contact|sms|ext|extension)\b)/giu;
+
+function isKeyValueFieldLabelCellText(txt: string): boolean {
+  const cleaned = txt.replace(/\s+/gu, ' ').trim();
+  if (!cleaned || cleaned.length > 48) return false;
+  return KV_CONTACT_FIELD_LABEL_RE.test(cleaned) || NON_PERSON_FIELD_LABEL_RE.test(cleaned);
+}
+
+function isKeyValueContactTable(table: Element): boolean {
+  let kvRows = 0;
+  for (const tr of collectDescendantsFast(table, (n) => n.localName === 'tr')) {
+    const trTable = closestByTag(tr, 'table');
+    if (trTable !== table) continue;
+    const cells: Element[] = [];
+    for (let c = tr.firstElementChild; c; c = c.nextElementSibling) {
+      if (c.localName === 'td' || c.localName === 'th') cells.push(c);
+    }
+    if (cells.length < 2 || cells.length > 3) continue;
+    const firstTxt = getNormTextBounded(cells[0]!, 64) ?? '';
+    if (isKeyValueFieldLabelCellText(firstTxt)) {
+      kvRows += 1;
+      if (kvRows >= 2) return true;
+    }
+  }
+  return false;
+}
 
 function isLikelyCjkPersonName(raw: string): boolean {
   return isVerifiedCjkPersonName(decodeHtmlEntities(raw));
@@ -5488,11 +5500,13 @@ function detectStructuredNameSource(el: Element): 'hcard_fn' | null {
 interface CardSlotAnalysis {
   readonly names: string[];
   readonly competingSlotCount: number;
+  readonly competingSlots: readonly string[];
   readonly nonPersonHeadingSubBlocks: Element[];
   readonly primaryNameEl?: Element;
   readonly titleCandidate?: string;
   readonly hasExplicitPersonEvidence: boolean;
   readonly hasPersonalEmail: boolean;
+  readonly personalEmails: readonly string[];
 }
 
 function analyzeCardSlotsAcrossRoots(
@@ -5511,11 +5525,13 @@ function analyzeCardSlotsAcrossRoots(
 
   // 预收同卡非职能个人邮箱 local-part（为罕见真名提供独立、确定性的同卡个人邮箱佐证，如 `Edny.vandenbroek@mandg.com`）
   const cardPersonalEmailLocals: string[] = [];
+  const personalEmailSet = new Set<string>();
   const collectPersonalEmailLocal = (rawEm: string) => {
     const canonical = normalizeCandidateEmail(rawEm);
     if (!canonical) return;
     if (isRoleOrFunctionalEmail(canonical).isRole) return;
     hasPersonalEmail = true;
+    personalEmailSet.add(canonical);
     const local = canonical.split('@')[0]?.toLowerCase().replace(/[^a-z0-9]/gu, '') ?? '';
     if (local.length >= 5) cardPersonalEmailLocals.push(local);
   };
@@ -5886,11 +5902,13 @@ function analyzeCardSlotsAcrossRoots(
   return {
     names,
     competingSlotCount: Math.max(names.length, competingSlots.size),
+    competingSlots: [...competingSlots],
     nonPersonHeadingSubBlocks,
     primaryNameEl,
     titleCandidate,
     hasExplicitPersonEvidence,
     hasPersonalEmail,
+    personalEmails: [...personalEmailSet],
   };
 }
 
@@ -7720,6 +7738,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     const isSemanticCard =
       PERSON_CARD_CLASS_RE.test(cls) ||
       (el.getAttribute('itemtype') ?? '').toLowerCase().endsWith('/person');
+    if (!isSemanticCard && PRODUCT_CARD_CLASS_RE.test(cls)) continue;
     // 包含整页主结构地标（main/nav/文档级footer/非语义块内header）的布局外框绝不作为人员卡或模糊人员区
     if (containsPageLandmark(el, isSemanticCard)) continue;
     // 非语义人物卡跳过 header / nav / 文档级 footer
@@ -8162,6 +8181,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   }
 
   // 同表推断：任一表格内已消费 ≥1 行人员卡片（且表头未明确为纯公司/分支名录表），视整张表为人员目录表
+  // 注意：单主体键值表（如 Tel/WeChat 字段行）仍保留进 ambiguousPersonContainers 以保护其内部个人渠道不被阶段 2 偷为公司渠道，
+  // 同时阶段 3 的 resolveUnverifiedContainerOwner 会排除键值表字段行，避免把单人多行误计为多人共用。
   for (const el of [...consumedPersonContainers, ...unverifiedPersonContainers]) {
     if (el.localName !== 'tr') continue;
     const tbl = domIndex.nodes.get(el)?.nearestTable ?? closestByTag(el, 'table');
@@ -9889,18 +9910,125 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   }
 
   // -------------------------------------------------------------------------
-  // 阶段 3：页面级共用号与公司 WhatsApp 统一收敛（B2 / B3 + 规格澄清第 1 条 + fix3 主号+分机整体判定）
-  // 同一「主号 + 同一分机」（含均无分机）出现在 ≥2 张人员卡/人员表格行（含未通过强证据的同行卡片）、或命中公司总机集合 →
-  // 从所有人名下剥离并归入公司渠道；不同分机各自保留挂人。
+  // 阶段 3：页面级共用号与公司 WhatsApp / 派生 IM 统一收敛（按真实人身份 + 号码 + 分机去重）
+  // 同一「主号 + 同一分机」（含均无分机）出现在 ≥2 位不同真实自然人身份上、或命中公司总机集合 →
+  // 从所有人名下剥离并归入公司渠道；同一人在多模板/多区块重复渲染只计 1 位真实人；不同分机各自保留挂人。
   // -------------------------------------------------------------------------
-  const phoneCardCounts = new Map<string, number>();
+  interface Stage3OwnerCluster {
+    readonly id: string;
+    readonly nameKeys: Set<string>;
+    readonly emails: Set<string>;
+    readonly socials: Set<string>;
+  }
+  const stage3OwnerClusters: Stage3OwnerCluster[] = [];
+  const registerStage3Owner = (opts: {
+    readonly nameKey?: string;
+    readonly emails?: readonly string[];
+    readonly socials?: readonly string[];
+  }): string | null => {
+    const nk = opts.nameKey?.trim() || '';
+    const ems = (opts.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean);
+    const scs = (opts.socials ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (!nk && ems.length === 0 && scs.length === 0) return null;
+
+    let matched: Stage3OwnerCluster | undefined;
+    if (ems.length > 0) {
+      matched = stage3OwnerClusters.find((c) => ems.some((e) => c.emails.has(e)));
+    }
+    if (!matched && scs.length > 0) {
+      matched = stage3OwnerClusters.find((c) => scs.some((s) => c.socials.has(s)));
+    }
+    if (!matched && nk) {
+      matched = stage3OwnerClusters.find((c) => {
+        if (!c.nameKeys.has(nk)) return false;
+        if (ems.length > 0 && c.emails.size > 0 && !ems.some((e) => c.emails.has(e))) return false;
+        if (scs.length > 0 && c.socials.size > 0 && !scs.some((s) => c.socials.has(s))) return false;
+        return true;
+      });
+    }
+    if (matched) {
+      if (nk) matched.nameKeys.add(nk);
+      for (const e of ems) matched.emails.add(e);
+      for (const s of scs) matched.socials.add(s);
+      return matched.id;
+    }
+    const cluster: Stage3OwnerCluster = {
+      id: nk ? `${nk}#${stage3OwnerClusters.length}` : `id#${stage3OwnerClusters.length}`,
+      nameKeys: new Set(nk ? [nk] : []),
+      emails: new Set(ems),
+      socials: new Set(scs),
+    };
+    stage3OwnerClusters.push(cluster);
+    return cluster.id;
+  };
+
+  const phoneOwnersByKey = new Map<string, Set<string>>();
   const phoneCardSamples = new Map<string, StructuredPersonPhone>();
-  const whatsappCardCounts = new Map<string, number>();
+  const whatsappOwnersByKey = new Map<string, Set<string>>();
   const whatsappRawByKey = new Map<string, string>();
-  const countedPhoneKeysByPersonName = new Map<string, Set<string>>();
+  const derivedImOwnersByKey = new Map<string, Set<string>>();
+  const derivedImSampleByKey = new Map<
+    string,
+    { readonly channel: 'zalo' | 'viber'; readonly value: string; readonly e164: string | null }
+  >();
+
+  const addPhoneOwner = (k: string, ownerId: string, sample: StructuredPersonPhone) => {
+    let owners = phoneOwnersByKey.get(k);
+    if (!owners) {
+      owners = new Set<string>();
+      phoneOwnersByKey.set(k, owners);
+    }
+    owners.add(ownerId);
+    if (!phoneCardSamples.has(k)) phoneCardSamples.set(k, sample);
+  };
+  const addWhatsappOwner = (wk: string, ownerId: string, rawVal: string) => {
+    let owners = whatsappOwnersByKey.get(wk);
+    if (!owners) {
+      owners = new Set<string>();
+      whatsappOwnersByKey.set(wk, owners);
+    }
+    owners.add(ownerId);
+    if (!whatsappRawByKey.has(wk)) whatsappRawByKey.set(wk, rawVal);
+  };
+  const canonicalDerivedImStage3Key = (
+    channel: 'zalo' | 'viber',
+    rawVal: string,
+  ): { readonly key: string; readonly e164: string | null } => {
+    const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, countryHint);
+    return {
+      key: e164 ? `${channel}|${e164}` : `${channel}|${rawVal.trim().toLowerCase()}`,
+      e164,
+    };
+  };
+  const addDerivedImOwner = (channel: 'zalo' | 'viber', rawVal: string, ownerId: string) => {
+    if (!isPhoneNumberBearingChannelValue(channel, rawVal)) return;
+    const { key, e164 } = canonicalDerivedImStage3Key(channel, rawVal);
+    let owners = derivedImOwnersByKey.get(key);
+    if (!owners) {
+      owners = new Set<string>();
+      derivedImOwnersByKey.set(key, owners);
+    }
+    owners.add(ownerId);
+    if (!derivedImSampleByKey.has(key)) {
+      derivedImSampleByKey.set(key, { channel, value: rawVal, e164 });
+    }
+  };
 
   for (const p of people) {
-    const personPhoneKeys = new Set<string>();
+    const ownerNameKey = canonicalPersonOwnerKey(p.fullName) || nameDedupeKey(p.fullName);
+    const ownerEmails =
+      p.email && !isRoleOrFunctionalEmail(p.email).isRole ? [p.email] : [];
+    const ownerSocials = [
+      ...(p.linkedin ? [`linkedin:${p.linkedin}`] : []),
+      ...(p.xing ? [`xing:${p.xing}`] : []),
+    ];
+    const ownerId =
+      registerStage3Owner({
+        nameKey: ownerNameKey ? `person:${ownerNameKey}` : undefined,
+        emails: ownerEmails,
+        socials: ownerSocials,
+      }) ?? `person:${ownerNameKey || p.fullName.toLowerCase()}`;
+
     const allP: StructuredPersonPhone[] = [
       ...(p.phone
         ? [
@@ -9916,36 +10044,32 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     ];
     for (const ph of allP) {
       const k = `${ph.value}|${ph.phoneExt ?? ''}`;
-      if (personPhoneKeys.has(k)) continue;
-      personPhoneKeys.add(k);
-      phoneCardCounts.set(k, (phoneCardCounts.get(k) ?? 0) + 1);
-      if (!phoneCardSamples.has(k)) phoneCardSamples.set(k, ph);
+      addPhoneOwner(k, ownerId, ph);
     }
-    const pNameKey = nameDedupeKey(p.fullName);
-    if (pNameKey) countedPhoneKeysByPersonName.set(pNameKey, personPhoneKeys);
     if (p.whatsapp) {
       const wk = p.whatsapp.toLowerCase();
-      whatsappCardCounts.set(wk, (whatsappCardCounts.get(wk) ?? 0) + 1);
-      if (!whatsappRawByKey.has(wk)) whatsappRawByKey.set(wk, p.whatsapp);
+      addWhatsappOwner(wk, ownerId, p.whatsapp);
+    }
+    for (const pt of p.additionalPoints ?? []) {
+      if (pt.type === 'zalo' || pt.type === 'viber') {
+        addDerivedImOwner(pt.type, pt.value, ownerId);
+      }
     }
   }
 
   // 补齐已消费但未挂电话（例如缺少职务门槛）的人员卡内观测到的电话，避免「表内 1 人带 Dr. + 1 人无职务共用主号+同分机」漏计！
   for (const [pKey, bucket] of observedCardPhonesByPersonKey.entries()) {
-    let counted = countedPhoneKeysByPersonName.get(pKey);
-    if (!counted) {
-      counted = new Set<string>();
-      countedPhoneKeysByPersonName.set(pKey, counted);
-    }
+    const canonKey = canonicalPersonOwnerKey(pKey) || pKey;
+    const ownerId =
+      registerStage3Owner({ nameKey: canonKey ? `person:${canonKey}` : undefined }) ??
+      `person:${canonKey}`;
     for (const [k, ph] of bucket.entries()) {
-      if (counted.has(k)) continue;
-      counted.add(k);
-      phoneCardCounts.set(k, (phoneCardCounts.get(k) ?? 0) + 1);
-      if (!phoneCardSamples.has(k)) phoneCardSamples.set(k, ph);
+      addPhoneOwner(k, ownerId, ph);
     }
   }
 
-  // 把未通过强证据但互不嵌套的独立人员卡/人员表格行纳入共用号计数（如学校/机关目录表中 1 名核验人 + 1 名 Ms. X 共用主号+同一分机）
+  // 把未通过强证据但互不嵌套的独立人员卡/人员表格行纳入共用号计数（按真实人身份或去重后的独立无名员工卡计数，
+  // 绝不把同一模板重复渲染、单主体键值表字段行、部门/热线盒误计为多位不同员工）。
   const unverifiedList = [...unverifiedPersonContainers];
   const ancestorsOfUnverified = new Set<Element>();
   for (const u of unverifiedList) {
@@ -9956,30 +10080,309 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const disjointUnverifiedContainers = unverifiedList.filter(
     (el) => !isInsideConsumedZone(el) && !hasConsumedDescendant(el) && !ancestorsOfUnverified.has(el),
   );
+
+  const UNVERIFIED_CLIMB_STOP_TAGS = new Set([
+    'html',
+    'body',
+    'main',
+    'header',
+    'footer',
+    'nav',
+    'aside',
+    'table',
+    'thead',
+    'tbody',
+    'tfoot',
+    'ul',
+    'ol',
+    'dl',
+    'form',
+  ]);
+  const elementHasPhoneOrDirectChannel = (el: Element): boolean => {
+    const t = getNormTextBounded(el, MAX_PERSON_CARD_TEXT_LEN);
+    return t !== null && cardHasDirectContactChannel(el, t);
+  };
+  const isMultiCardSiblingWrapper = (parent: Element, child: Element): boolean => {
+    const childTag = child.localName;
+    const childCls = (child.getAttribute('class') ?? '').trim().replace(/\s+/gu, ' ');
+    let siblingsWithContact = 0;
+    let sameShapeSiblingsWithContact = 0;
+    let siblingsWithTelOrPhone = 0;
+    for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+      if (SKIP_DOM_TAGS.has(c.localName)) continue;
+      if (!elementHasPhoneOrDirectChannel(c)) continue;
+      siblingsWithContact += 1;
+      const cCls = (c.getAttribute('class') ?? '').trim().replace(/\s+/gu, ' ');
+      if (c.localName === childTag && cCls === childCls && childCls.length > 0) {
+        sameShapeSiblingsWithContact += 1;
+      }
+      if (extractPhonesInRoots([c], countryHint, new Set<Element>()).phones.length > 0) {
+        siblingsWithTelOrPhone += 1;
+      }
+      if (sameShapeSiblingsWithContact >= 2 || siblingsWithTelOrPhone >= 2) {
+        return true;
+      }
+    }
+    return siblingsWithContact >= 3;
+  };
+
+  const resolveUnverifiedContainerOwner = (
+    uEl: Element,
+    uAnalysis: CardSlotAnalysis,
+    distinctUnextendedPhoneCount: number,
+  ): { readonly ownerId: string | null; readonly scopeEl: Element } => {
+    const collectCardSocials = (rootEl: Element): string[] => {
+      const socials: string[] = [];
+      for (const a of collectDescendantsFast(rootEl, isAnchorWithHref)) {
+        const resolved = resolveHrefSafe(a.getAttribute('href'), input.pageUrl);
+        if (!resolved) continue;
+        const ps = classifyPersonalSocialOrImUrl(resolved, {
+          allowOwnSiteEntertainment: input.sourceOrigin === 'own_website',
+          countryHint,
+        });
+        if (ps && (ps.type === 'linkedin' || ps.type === 'xing')) {
+          socials.push(`${ps.type}:${ps.value}`);
+        }
+      }
+      return socials;
+    };
+
+    const resolveOwnerFromNamedAnalysis = (
+      rootEl: Element,
+      analysis: CardSlotAnalysis,
+      socials: readonly string[],
+    ): string | null | undefined => {
+      const cardEmails = analysis.personalEmails;
+      // 1) 唯一严格自然人名
+      if (analysis.names.length === 1) {
+        const nk = canonicalPersonOwnerKey(analysis.names[0]!) || nameDedupeKey(analysis.names[0]!);
+        return registerStage3Owner({
+          nameKey: nk ? `person:${nk}` : undefined,
+          emails: cardEmails,
+          socials,
+        });
+      }
+      // 2) 唯一宽口径自然人名槽位（含越南/泰/CJK/敬称+姓/单名等）
+      if (analysis.names.length === 0 && analysis.competingSlots.length === 1) {
+        const slot = analysis.competingSlots[0]!;
+        const sepIdx = slot.indexOf(':');
+        const prefix = sepIdx > 0 ? slot.slice(0, sepIdx) : '';
+        const body = sepIdx > 0 ? slot.slice(sepIdx + 1) : slot;
+        let slotNameKey: string;
+        if (prefix === 'hon') {
+          const rawTxt = getNormTextBounded(rootEl, MAX_PERSON_CARD_TEXT_LEN) ?? '';
+          const honMatch = HONORIFIC_SURNAME_RE.exec(rawTxt)?.[0] ?? '';
+          const honNorm = honMatch
+            .normalize('NFKD')
+            .replace(/[\u0300-\u036f]/gu, '')
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}]+/gu, ' ')
+            .trim();
+          slotNameKey = honNorm ? `slot:hon:${honNorm}` : `slot:${slot}`;
+        } else if (prefix === 'first' || prefix === 'given') {
+          slotNameKey = `slot:${slot}`;
+        } else {
+          slotNameKey = `person:${canonicalPersonOwnerKey(body) || body}`;
+        }
+        return registerStage3Owner({
+          nameKey: slotNameKey,
+          emails: cardEmails,
+          socials,
+        });
+      }
+      // 3) 容器自身混含 >=2 个人名槽位：无法确证该容器内所有号码均归单人或全员共用，不作单人重复计数
+      if (analysis.names.length >= 2 || analysis.competingSlots.length >= 2) {
+        return null;
+      }
+      // 4) 无可解析姓名但具备独占个人邮箱或 LinkedIn/XING：按个人邮箱/社媒归并到真实人身份
+      if (cardEmails.length > 0 || socials.length > 0) {
+        return registerStage3Owner({
+          emails: cardEmails,
+          socials,
+        });
+      }
+      return undefined;
+    };
+
+    const directRes = resolveOwnerFromNamedAnalysis(uEl, uAnalysis, collectCardSocials(uEl));
+    if (directRes !== undefined) return { ownerId: directRes, scopeEl: uEl };
+
+    // 若当前仅命中卡片内部的纯联系方式子块（如 <p class="staff__phone"> / <div class="staff__contact">），
+    // 沿单卡父边界向上最多追溯 4 层定位真实所属人员卡，停在多卡列表/地标/多人容器之前。
+    let scopeEl: Element = uEl;
+    let scopeDistinctUnextendedPhones = distinctUnextendedPhoneCount;
+    if (uEl.localName !== 'tr') {
+      let cur: Element = uEl;
+      for (let depth = 0; depth < 4; depth += 1) {
+        const parent = cur.parentElement;
+        if (!parent || UNVERIFIED_CLIMB_STOP_TAGS.has(parent.localName)) break;
+        if (isDocumentLevelFooterElement(parent) || isCompanyAddressElement(parent)) break;
+        if (containerContainsCompanyGeneralZone(parent)) break;
+        const parentText = getNormTextBounded(parent, MAX_PERSON_CARD_TEXT_LEN);
+        if (parentText === null || LEGAL_IMPRESSUM_BLOCK_RE.test(parentText)) break;
+        if (isMultiCardSiblingWrapper(parent, cur)) break;
+
+        const parentAnalysis = analyzeCardSlotsAcrossRoots([parent], companyNorm, input.companyDomain);
+        if (parentAnalysis.names.length >= 2 || parentAnalysis.competingSlotCount >= 2) {
+          break;
+        }
+        const ancOwner = resolveOwnerFromNamedAnalysis(
+          parent,
+          parentAnalysis,
+          collectCardSocials(parent),
+        );
+        if (ancOwner !== undefined) {
+          return { ownerId: ancOwner, scopeEl: parent };
+        }
+        scopeEl = parent;
+        const parentPhones = extractPhonesInRoots([parent], countryHint, new Set<Element>()).phones;
+        const parentUnext = new Set<string>();
+        for (const pItem of parentPhones) {
+          if (!pItem.isSwitchboard && !pItem.parsed.phoneExt) {
+            parentUnext.add(pItem.parsed.e164);
+          }
+        }
+        scopeDistinctUnextendedPhones = parentUnext.size;
+        cur = parent;
+      }
+    }
+
+    // 5) 完全无姓名且无个人邮箱/社媒的容器：
+    //    a) 键值表字段行（如 `Tel | ...` / `WhatsApp | ...` / `WeChat | ...`）：在同表同一键值分组内（遇空分隔行停止）
+    //       向上/向下寻找该分组唯一归属自然人（同名多行与侧边栏归一为同一人，不同分组共用同号仍计为多人，纯公司键值表返回 null）；
+    //    b) 其余容器排除部门/热线/技术支持盒、裸拨号按钮及无名多号块，保留独立无名员工卡并按去号码正文签名去重。
+    if (scopeEl.localName === 'tr') {
+      let firstCell: Element | null = null;
+      for (let c = scopeEl.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'td' || c.localName === 'th') {
+          firstCell = c;
+          break;
+        }
+      }
+      const firstCellTxt = firstCell ? (getNormTextBounded(firstCell, 64) ?? '') : '';
+      const tbl = domIndex.nodes.get(scopeEl)?.nearestTable ?? closestByTag(scopeEl, 'table');
+      const isKvRow = Boolean(
+        (firstCellTxt && isKeyValueFieldLabelCellText(firstCellTxt)) ||
+          (tbl && isKeyValueContactTable(tbl)),
+      );
+      if (isKvRow) {
+        const blockRows: Element[] = [scopeEl];
+        for (let prev = scopeEl.previousElementSibling, steps = 0; prev && steps < 10; prev = prev.previousElementSibling, steps += 1) {
+          if (prev.localName !== 'tr') continue;
+          const prevTxt = (getNormTextBounded(prev, 240) ?? '').trim();
+          if (prevTxt.length < 2) break;
+          blockRows.unshift(prev);
+        }
+        for (let next = scopeEl.nextElementSibling, steps = 0; next && steps < 10; next = next.nextElementSibling, steps += 1) {
+          if (next.localName !== 'tr') continue;
+          const nextTxt = (getNormTextBounded(next, 240) ?? '').trim();
+          if (nextTxt.length < 2) break;
+          blockRows.push(next);
+        }
+        const blockAnalysis = analyzeCardSlotsAcrossRoots(blockRows, companyNorm, input.companyDomain);
+        const blockSocials: string[] = [];
+        for (const r of blockRows) {
+          blockSocials.push(...collectCardSocials(r));
+        }
+        const blockOwner = resolveOwnerFromNamedAnalysis(scopeEl, blockAnalysis, blockSocials);
+        if (blockOwner !== undefined) {
+          return { ownerId: blockOwner, scopeEl };
+        }
+        for (const r of blockRows) {
+          for (const line of readElementLines(r)) {
+            const m = PERSON_SLOT_PREFIX_RE.exec(line.trim());
+            if (!m?.[1]) continue;
+            const cleanedSlot = m[1].replace(STRIP_PHONE_AND_CHANNEL_TOKENS_RE, ' ').trim();
+            const slotKey = canonicalPersonOwnerKey(cleanedSlot);
+            if (slotKey.length >= 2) {
+              return { ownerId: `unverified_slot:${slotKey.slice(0, 120)}`, scopeEl };
+            }
+          }
+        }
+        return { ownerId: null, scopeEl };
+      }
+    }
+    const uCls = scopeEl.getAttribute('class') ?? '';
+    const parentCls = scopeEl.parentElement?.getAttribute('class') ?? '';
+    if (
+      NON_PERSON_DEPT_OR_HOTLINE_CLASS_RE.test(uCls) ||
+      NON_PERSON_DEPT_OR_HOTLINE_CLASS_RE.test(parentCls) ||
+      PRODUCT_CARD_CLASS_RE.test(uCls)
+    ) {
+      return { ownerId: null, scopeEl };
+    }
+    if (isNonPersonHeadingContactSubBlock(scopeEl, companyNorm)) {
+      return { ownerId: null, scopeEl };
+    }
+    if (scopeDistinctUnextendedPhones >= 2) {
+      return { ownerId: null, scopeEl };
+    }
+    const explicitPersonSlots = new Set<string>();
+    for (const line of readElementLines(scopeEl)) {
+      const m = PERSON_SLOT_PREFIX_RE.exec(line.trim());
+      if (!m?.[1]) continue;
+      const cleanedSlot = m[1]
+        .replace(STRIP_PHONE_AND_CHANNEL_TOKENS_RE, ' ')
+        .trim();
+      const slotKey = canonicalPersonOwnerKey(cleanedSlot);
+      if (slotKey.length >= 2) {
+        explicitPersonSlots.add(slotKey);
+      }
+    }
+    if (explicitPersonSlots.size === 1) {
+      const [onlySlot] = [...explicitPersonSlots];
+      return { ownerId: `unverified_slot:${onlySlot!.slice(0, 120)}`, scopeEl };
+    }
+    const rawCardText = getNormTextBounded(scopeEl, MAX_PERSON_CARD_TEXT_LEN) ?? '';
+    const nonPhoneSig = rawCardText
+      .replace(STRIP_PHONE_AND_CHANNEL_TOKENS_RE, ' ')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/gu, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+    if (nonPhoneSig.length < 2) {
+      return { ownerId: null, scopeEl };
+    }
+    if (
+      (NON_PERSON_ENTITY_HEADING_RE.test(rawCardText) ||
+        hasExplicitCorporateOrDepartmentPhoneLabel(rawCardText)) &&
+      !hasPersonRoleTitle(nonPhoneSig) &&
+      !EXTENDED_PERSON_ROLE_RE.test(nonPhoneSig)
+    ) {
+      return { ownerId: null, scopeEl };
+    }
+    return { ownerId: `unverified_card:${nonPhoneSig.slice(0, 120)}`, scopeEl };
+  };
+
   for (const uEl of disjointUnverifiedContainers) {
     budget.tick('stage3_unverified');
     const uAnalysis = analyzeCardSlotsAcrossRoots([uEl], companyNorm, input.companyDomain);
-    const duplicateOwnerKey =
-      uAnalysis.names.length === 1 ? nameDedupeKey(uAnalysis.names[0]!) : '';
-    const alreadyCountedForOwner = duplicateOwnerKey
-      ? countedPhoneKeysByPersonName.get(duplicateOwnerKey)
-      : undefined;
-
     const { phones: uPhones, whatsapps: uWhatsapps } = extractPhonesInRoots(
       [uEl],
       countryHint,
       new Set<Element>(),
     );
+    const distinctUnextendedPhoneSet = new Set<string>();
+    for (const item of uPhones) {
+      if (!item.isSwitchboard && !item.parsed.phoneExt) {
+        distinctUnextendedPhoneSet.add(item.parsed.e164);
+      }
+    }
+    const { ownerId, scopeEl } = resolveUnverifiedContainerOwner(
+      uEl,
+      uAnalysis,
+      distinctUnextendedPhoneSet.size,
+    );
+
     const seenKeysInRow = new Set<string>();
     for (const item of uPhones) {
       if (item.isSwitchboard) continue;
       const k = `${item.parsed.e164}|${item.parsed.phoneExt ?? ''}`;
       if (seenKeysInRow.has(k)) continue;
       seenKeysInRow.add(k);
-      if (alreadyCountedForOwner?.has(k)) continue;
-      phoneCardCounts.set(k, (phoneCardCounts.get(k) ?? 0) + 1);
-      if (!phoneCardSamples.has(k)) {
-        phoneCardSamples.set(k, {
+      if (ownerId) {
+        addPhoneOwner(k, ownerId, {
           value: item.parsed.e164,
           phoneType: item.parsed.phoneType,
           ...(item.parsed.phoneExt ? { phoneExt: item.parsed.phoneExt } : {}),
@@ -10000,8 +10403,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       const wk = waCand.value.toLowerCase();
       if (seenWaInRow.has(wk)) continue;
       seenWaInRow.add(wk);
-      whatsappCardCounts.set(wk, (whatsappCardCounts.get(wk) ?? 0) + 1);
-      if (!whatsappRawByKey.has(wk)) whatsappRawByKey.set(wk, waCand.value);
+      if (ownerId) {
+        addWhatsappOwner(wk, ownerId, waCand.value);
+      }
       if (waCand.value.startsWith('+')) {
         const cred = computeCredibilityForScope({
           scope: 'UNVERIFIED',
@@ -10022,6 +10426,19 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           sourceUrl: input.pageUrl,
           messagingSourceContext: 'generic_page_text',
         });
+      }
+    }
+    if (ownerId) {
+      for (const a of collectDescendantsFast(scopeEl, isAnchorWithHref)) {
+        const resolved = resolveHrefSafe(a.getAttribute('href'), input.pageUrl);
+        if (!resolved || /^(?:mailto|tel):/iu.test(resolved)) continue;
+        const ps = classifyPersonalSocialOrImUrl(resolved, {
+          allowOwnSiteEntertainment: input.sourceOrigin === 'own_website',
+          countryHint,
+        });
+        if (ps && (ps.type === 'zalo' || ps.type === 'viber')) {
+          addDerivedImOwner(ps.type, ps.value, ownerId);
+        }
       }
     }
   }
@@ -10098,7 +10515,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const sharedPhoneE164s = new Set<string>();
   const singlePersonHotlineMobileKeys = new Set<string>();
   const singlePersonHotlineMobileE164s = new Set<string>();
-  for (const [k, count] of phoneCardCounts.entries()) {
+  for (const [k, owners] of phoneOwnersByKey.entries()) {
+    const count = owners.size;
     const sample = phoneCardSamples.get(k)!;
     const isSharedAcrossCards = count >= 2;
     const isCompanySwitchboard =
@@ -10141,18 +10559,19 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     }
   }
 
-  // 统计所有被单人独占保留（且未跨卡共用）的手机号集合，供 WhatsApp 与阶段 3B 派生 IM 归属联动
+  // 统计所有被单人独占保留（且未跨不同真实人共用）的手机号集合，供 WhatsApp 与阶段 3B 派生 IM 归属联动
   const keptSinglePersonMobileE164s = new Set<string>();
-  for (const [k, count] of phoneCardCounts.entries()) {
+  for (const [k, owners] of phoneOwnersByKey.entries()) {
     const sample = phoneCardSamples.get(k)!;
-    if (count === 1 && sample.phoneType === 'mobile' && !sample.phoneExt && !sharedPhoneKeysToStrip.has(k)) {
+    if (owners.size === 1 && sample.phoneType === 'mobile' && !sample.phoneExt && !sharedPhoneKeysToStrip.has(k)) {
       keptSinglePersonMobileE164s.add(sample.value);
     }
   }
 
   const sharedWhatsappsToStrip = new Set<string>();
   const singlePersonHotlineWhatsapps = new Set<string>();
-  for (const [wk, count] of whatsappCardCounts.entries()) {
+  for (const [wk, owners] of whatsappOwnersByKey.entries()) {
+    const count = owners.size;
     const rawWa = whatsappRawByKey.get(wk);
     if (count === 1 && rawWa && keptSinglePersonMobileE164s.has(rawWa)) {
       if (companyWhatsappValues.has(wk) || companySwitchboardE164s.has(rawWa)) {
@@ -10160,7 +10579,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       }
       continue;
     }
-    if (count >= 2 || companyWhatsappValues.has(wk)) {
+    if (count >= 2 || companyWhatsappValues.has(wk) || (rawWa && sharedPhoneE164s.has(rawWa))) {
       sharedWhatsappsToStrip.add(wk);
       personalOrAmbiguousWhatsapps.delete(wk);
       if (rawWa) {
@@ -10169,12 +10588,32 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           channel: 'whatsapp',
           value: rawWa,
           subjectVerified: isSubjectVerifiedByOrigin('whatsapp', input.sourceOrigin),
-          messagingSourceContext: companyWhatsappValues.has(wk)
-            ? 'document_footer'
-            : 'shared_across_cards',
+          messagingSourceContext:
+            count >= 2 || (rawWa && sharedPhoneE164s.has(rawWa))
+              ? 'shared_across_cards'
+              : 'document_footer',
           sourceUrl: input.pageUrl,
         });
       }
+    }
+  }
+
+  const sharedDerivedImKeysToStrip = new Set<string>();
+  for (const [imKey, owners] of derivedImOwnersByKey.entries()) {
+    const sample = derivedImSampleByKey.get(imKey);
+    if (!sample) continue;
+    const isSharedIm =
+      owners.size >= 2 || Boolean(sample.e164 && sharedPhoneE164s.has(sample.e164));
+    if (isSharedIm) {
+      sharedDerivedImKeysToStrip.add(imKey);
+      personalOrAmbiguousImValues.delete(sample.value.toLowerCase());
+      pushCompanyChannel({
+        channel: sample.channel,
+        value: sample.value,
+        subjectVerified: isSubjectVerifiedByOrigin(sample.channel, input.sourceOrigin),
+        messagingSourceContext: 'shared_across_cards',
+        sourceUrl: input.pageUrl,
+      });
     }
   }
 
@@ -10212,6 +10651,12 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           singlePersonHotlineWhatsapps.has(nextWhatsapp.toLowerCase()) ||
           singlePersonHotlineMobileE164s.has(nextWhatsapp)),
     );
+    const keptAdditionalPoints = (p.additionalPoints ?? []).filter((pt) => {
+      if (pt.type !== 'zalo' && pt.type !== 'viber') return true;
+      if (!isPhoneNumberBearingChannelValue(pt.type, pt.value)) return true;
+      const { key, e164 } = canonicalDerivedImStage3Key(pt.type, pt.value);
+      return !sharedDerivedImKeysToStrip.has(key) && !(e164 && sharedPhoneE164s.has(e164));
+    });
 
     const hasSignal =
       Boolean(p.title) ||
@@ -10220,7 +10665,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       Boolean(nextWhatsapp) ||
       Boolean(p.linkedin) ||
       Boolean(p.xing) ||
-      Boolean(p.additionalPoints?.length);
+      keptAdditionalPoints.length > 0;
     if (!hasSignal) continue;
 
     reconciledPeople.push({
@@ -10235,7 +10680,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       ...(nextWhatsappHotline ? { whatsappAlsoCompanyHotline: true } : {}),
       ...(p.linkedin ? { linkedin: p.linkedin } : {}),
       ...(p.xing ? { xing: p.xing } : {}),
-      ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
+      ...(keptAdditionalPoints.length > 0 ? { additionalPoints: keptAdditionalPoints } : {}),
       sourcePage: p.sourcePage,
       sourceKind: p.sourceKind,
     });

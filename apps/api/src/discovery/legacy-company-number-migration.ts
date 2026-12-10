@@ -7,9 +7,10 @@ import {
 import {
   classifyPhoneFactForRouting,
   hasPersonalOrMobilePhoneLabel,
+  resolveCompanyPhoneCountryHint,
 } from './company-channel-phone-guard';
 import {
-  computeCompanyContactNumberBlindKey,
+  computeCompanyContactNumberBlindKeyCandidates,
   upsertCompanyPublishedNumbers,
   type PublishedNumberWriteInput,
 } from './company-contact-number';
@@ -528,15 +529,19 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
             skippedInvalid += 1;
             continue;
           }
+          const companyCountryHint =
+            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+            company.country;
           publishInputs.push(candidate);
           if (!dryRun) {
-            expectedBlindKeys.add(
-              computeCompanyContactNumberBlindKey(opts.workspaceId, {
-                channel: candidate.channel,
-                value: candidate.value,
-                phoneExt: candidate.phoneExt,
-              }),
-            );
+            for (const key of computeCompanyContactNumberBlindKeyCandidates(opts.workspaceId, {
+              channel: candidate.channel,
+              value: candidate.value,
+              phoneExt: candidate.phoneExt,
+              countryHint: companyCountryHint,
+            })) {
+              expectedBlindKeys.add(key);
+            }
           }
         }
 
@@ -567,15 +572,19 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
             skippedInvalid += 1;
             continue;
           }
+          const companyCountryHint =
+            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+            company.country;
           publishInputs.push(candidate);
           if (!dryRun) {
-            expectedBlindKeys.add(
-              computeCompanyContactNumberBlindKey(opts.workspaceId, {
-                channel: candidate.channel,
-                value: candidate.value,
-                phoneExt: candidate.phoneExt,
-              }),
-            );
+            for (const key of computeCompanyContactNumberBlindKeyCandidates(opts.workspaceId, {
+              channel: candidate.channel,
+              value: candidate.value,
+              phoneExt: candidate.phoneExt,
+              countryHint: companyCountryHint,
+            })) {
+              expectedBlindKeys.add(key);
+            }
           }
         }
 
@@ -584,10 +593,14 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
         }
 
         if (publishInputs.length > 0) {
+          const companyCountryHint =
+            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+            company.country;
           const upsertRes = await upsertCompanyPublishedNumbers(tx, {
             workspaceId: opts.workspaceId,
             companyId,
             numbers: publishInputs,
+            countryHint: companyCountryHint,
             ingestionBatchId: batchId,
             locksAlreadyHeld: true,
           });

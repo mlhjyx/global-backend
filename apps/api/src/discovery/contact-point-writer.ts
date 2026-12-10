@@ -19,6 +19,7 @@ import {
   extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
   NUMBER_CHANNEL_KINDS,
+  resolvePhoneChannelInput,
   sanitizeRawLabel,
   type NumberAttributionMethod,
   type NumberChannelKind,
@@ -987,8 +988,14 @@ export async function deleteCompanyContactPointsMatchingNumbers(
   const targetE164s = new Set<string>();
   const targetChannels = new Set<string>();
   for (const t of input.targets) {
-    const extKey = normalizeContactPhoneExt(t.phoneExt) ?? '';
-    const canonical = canonicalizeNumberValueForKey(t.channel, t.value);
+    let extKey = normalizeContactPhoneExt(t.phoneExt) ?? '';
+    let canonical = canonicalizeNumberValueForKey(t.channel, t.value);
+    if (t.channel === 'phone') {
+      const resolved = resolvePhoneChannelInput(t.value, t.phoneExt, input.countryHint);
+      if (resolved.hasPhoneExtConflict) continue;
+      canonical = resolved.baseValue;
+      extKey = resolved.effectivePhoneExt ?? '';
+    }
     targetExactKeys.add(`${t.channel}|${canonical}|${extKey}`);
     targetChannels.add(t.channel);
     if (!extKey) {
@@ -1020,8 +1027,14 @@ export async function deleteCompanyContactPointsMatchingNumbers(
   const affectedContactIds = new Set<string>();
   for (const row of rows) {
     if (!isNumberChannelKind(row.type)) continue;
-    const extKey = normalizeContactPhoneExt(row.phoneExt) ?? '';
-    const canonical = canonicalizeNumberValueForKey(row.type, row.value);
+    let extKey = normalizeContactPhoneExt(row.phoneExt) ?? '';
+    let canonical = canonicalizeNumberValueForKey(row.type, row.value);
+    if (row.type === 'phone') {
+      const resolved = resolvePhoneChannelInput(row.value, row.phoneExt, input.countryHint);
+      if (resolved.hasPhoneExtConflict) continue;
+      canonical = resolved.baseValue;
+      extKey = resolved.effectivePhoneExt ?? '';
+    }
     let matched = targetExactKeys.has(`${row.type}|${canonical}|${extKey}`);
     if (!matched && !extKey && targetE164s.size > 0) {
       const rowE164 = extractCanonicalE164FromNumberChannel(row.type, row.value, input.countryHint);
