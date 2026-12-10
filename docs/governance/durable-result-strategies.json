@@ -933,6 +933,24 @@
       }
     },
     {
+      "taskId": "discovery.extract_page_person_contacts",
+      "callsitePath": "apps/api/src/discovery/page-person-contact-model-extractor.ts",
+      "resultStrategy": "typed_projection",
+      "resultSchema": "discovery-extract-page-person-contacts/v1",
+      "projectionPolicy": "VERIFIED_ONLY_FAIL_CLOSED",
+      "operationIdentity": "model:discovery.extract_page_person_contacts:<request-hash>",
+      "privacyClass": "PERSONAL_DATA",
+      "domainAck": {
+        "mode": "AUTHORITY_BOUND_ACK_REPOSITORY",
+        "consumer": "PagePersonContactModelExtractor.extract",
+        "domainAggregateType": "Contact",
+        "identitySource": "source-page-and-person-name",
+        "subjectRefRequired": true,
+        "personalDataDsrCompatible": true,
+        "personalDataDsrNote": "Zero plaintext PII in discovery_v3_operation: projection stores only block/item counts, verification reason codes, and irreversible SHA-256 digests (replayPolicy=digest_only_no_pii); verified contacts are encrypted via PR-1 enc:v2 into canonical_contact/contact_point, and replay degrades safely to whitelist fallback."
+      }
+    },
+    {
       "taskId": "campaign.plan",
       "callsitePath": "apps/api/src/temporal/campaign-planning.activities.ts",
       "resultStrategy": "typed_projection",

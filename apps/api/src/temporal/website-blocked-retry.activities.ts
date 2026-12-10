@@ -10,6 +10,7 @@ import { isExecutionControlError } from '../execution-budget/execution-control-e
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { discoverContactsCore } from '../discovery/contact-discovery-core';
+import { createRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { detectImportedBuyerInTx } from '../discovery/imported-buyer';
 import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
@@ -367,6 +368,7 @@ export function createWebsiteBlockedRetryActivities(
                   companyId: input.companyId,
                   lawfulBasis,
                   binding,
+                  runPersonModelBudget: createRunPersonContactModelBudget(),
                   ...(ensured.prefetchedHomepage
                     ? { prefetchedHomepage: ensured.prefetchedHomepage }
                     : {}),

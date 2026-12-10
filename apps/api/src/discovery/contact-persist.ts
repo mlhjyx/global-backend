@@ -584,6 +584,7 @@ export async function persistDiscoveredContacts(
       fullName: c.fullName,
       channels,
       registryValues,
+      companySharedNumbers,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
         ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain, verifiedOriginsOpt)) ||
           (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled())) ||

@@ -316,6 +316,29 @@
       "cacheable": false,
       "registeredOnly": false
     },
+    "discovery.extract_page_person_contacts": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "94509bacff234af8bd6a19cbab920aa8f88469b27db7d4da5c315242812724da",
+      "promptSources": [
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#PAGE_PERSON_CONTACTS_EXTRACT_DESCRIPTION",
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#PAGE_PERSON_CONTACTS_EXTRACT_OUTPUT_SCHEMA",
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#PAGE_PERSON_CONTACTS_EXTRACT_SYSTEM_PROMPT",
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#buildPagePersonContactsChunkPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": "low",
+      "timeoutMs": 150000,
+      "primaryAttemptTimeoutMs": 120000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_PERSON_CONTACTS_EXTRACT_MODEL"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
     "taxonomy.normalize": {
       "promptVersion": "prompt-v1",
       "promptTemplateHash": "54f9f9f9b77b1dea66ab09c5af36f28077af7f3944e0e319f42c71dd8f14035b",
@@ -1692,6 +1715,33 @@
       "cacheable": false,
       "timingNotes": "默认主模型 gpt-6.2-sol（reasoningEffort: low），本 PR 不接 Claude 跨通道备选（默认开关 DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED 关闭）；单分块 <=10,000 字符且 <=25 成员，单页硬上限 8 分块（并发 2）、单查询硬上限 16 分块（并发 4），并按每块实际 token 用量与模型单价累计费用（缺 usage 按 25¢/call 保守计价），触达单页 200¢（$2）或单查询 400¢（$4）波次熔断上限后停发后续波次（已发在途块正常收尾）；按 v2 242 块实测（P50 61.3s / P95 136.2s / Max 224.5s）校准单块超时 primaryAttemptTimeoutMs=260s / timeoutMs=290s（<=300s 全局上限），开开关时名录查询时间窗 600s（4 串行波次 × P95 136.2s = 544.8s + ~55s 抓取/探测开销，位于 Temporal executeQuery 15m 限与 30s 活动心跳内；关开关维持 45s 不变），不改全局 MODEL_GATEWAY_STREAM_CHAT_COMPLETIONS；单页全部块失败时无损降级回旧路径（部分块失败保留已成功块并标记 truncated）。",
       "cacheNotes": "个人数据类任务固定关闭结果缓存（cacheable=false），防止明文个人信息落入 llm_extraction_cache。"
+    },
+    {
+      "id": 46,
+      "taskId": "discovery.extract_page_person_contacts",
+      "name": "discovery.extract_page_person_contacts（官网人员联系方式规则切块+模型识别+规则核对）",
+      "code": "apps/api/src/discovery/page-person-contact-model-extractor.ts",
+      "purpose": "在官网 public-web 与 decision-maker 路径按需对规则切块后的原子候选块识别自然人姓名、职位与电话/分机/WhatsApp/IM/社媒及归属（person/company/unclear），经 R0–R5 确定性核对投影后按方式 A 组装并与 #1360 公司渠道做差集扣减",
+      "route": "registered",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_PERSON_CONTACTS_EXTRACT_MODEL"
+      ],
+      "reasoningEffort": "low",
+      "timeoutMs": 150000,
+      "primaryAttemptTimeoutMs": 120000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "具名联系人",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "默认主模型 gpt-6.2-sol（reasoningEffort: low），禁用跨通道自动切 Claude（默认开关 PERSON_CONTACT_MODEL_EXTRACT_ENABLED 关闭）；单块 <=3,600 字符 / <=16 原子块，单页上限 6 块（并发 2）/ 90¢，单公司上限 10 块 / 4 页 / 150¢（同公司跨适配器内存单飞去重），单运行上限 120 块 / 1,500¢；单块超时 primaryAttemptTimeoutMs=120s / timeoutMs=150s，开开关时 public_web / decision_maker 单源执行时钟放宽至 150s（墙钟 210s），关闭态维持 90s / 180s；未触发、关闭或网关失败时严格退回 5 类白名单安全态（人级电话与 IM 恒为 0）。",
+      "cacheNotes": "个人数据类任务固定关闭结果缓存（cacheable=false），不进 llm_extraction_cache，不写跨空间 website_objective_profile_cache。"
     }
   ]
 }

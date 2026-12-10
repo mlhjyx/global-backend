@@ -14,8 +14,9 @@ import {
   isCorporatePhoneSourceContext,
   isCorporateSectionHeadingText,
   looksLikePersonNameText,
+  normalizePhoneBaseForParsing,
+  parseNormalizedPhoneNumber,
   resolveCompanyPhoneCountryHint,
-  stripBrazilianPostalCodes,
   type CompanyChannelPhoneRejectionCounts,
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
@@ -44,7 +45,8 @@ import {
   classifyCompanyChannelUrl,
   extractStructuredChannelsAndPeopleFromHtml,
   hasExplicitCorporateOrDepartmentPhoneLabel,
-  hasPersonContextAroundTokenInText,
+  hasExplicitHonorificNamedPersonNearEnd,
+  isAddressHouseAndPostalSpan,
   isCompanyAddressElement,
   isDocumentLevelFooterElement,
   isFaxElementSubtree,
@@ -52,6 +54,7 @@ import {
   isStaffDirectoryTableByHeader,
   isVerifiedCorporateMessagingContext,
   lineHasPersonContext,
+  stripNonPhoneNumericNoise,
   type CompanyChannelMessagingSourceContext,
 } from '../shared-contact-channel-extractor';
 
@@ -147,15 +150,27 @@ export interface HtmlChannelsAndLinks {
 
 const PHONE_EXT_STRIP_RE = /\s*(?:ext\.?|extension|app\.?|dw\.?|durchwahl|x)\s*\d{1,6}\s*$/iu;
 
-export function normalizeSwitchboardPhoneValue(raw: string): string | null {
-  const withoutTel = raw.trim().replace(/^tel:\s*/iu, '');
+export function normalizeSwitchboardPhoneValue(
+  raw: string,
+  countryHint?: string | null,
+): string | null {
+  const withoutTel = raw.trim().replace(/^(?:tel|callto):\s*/iu, '');
   const withoutExt = withoutTel.replace(PHONE_EXT_STRIP_RE, '').trim();
-  const normalizedIntl = withoutExt
-    .replace(/^\(\s*\+/u, '+')
-    .replace(/^(\+\d{1,3})\s*\)/u, '$1 ')
-    .replace(/^00\s*(?=[1-9])/u, '+')
-    .replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1');
-  const compact = normalizedIntl.replace(/[^\d+]/gu, '');
+  const normalizedBase = normalizePhoneBaseForParsing(withoutExt);
+  if (!normalizedBase) return null;
+  // 统一复用电话守卫核心解析：兼容 `49 (0) 821 / 46046-36`、`++ 44 (0) 20 ...` 与 US 站点里的 `(65) 6844 2504`，
+  // 防止先去括号导致国家码与本地号码错拼。
+  const normalizedHint = resolveCompanyPhoneCountryHint({ country: countryHint }) ?? undefined;
+  if (
+    /^[1-9]\d{0,2}[\s.\-–—/]*\(\s*0\s*\)/u.test(normalizedBase) ||
+    ((normalizedHint === 'US' || normalizedHint === 'CA') && /^\([1-9]\d\)\s*[0-9]/u.test(normalizedBase))
+  ) {
+    const parsed = parseNormalizedPhoneNumber(normalizedBase, normalizedHint);
+    if (parsed && parsed.isValid() && COMPANY_CHANNEL_PHONE_SHAPE.test(parsed.number)) {
+      return parsed.number;
+    }
+  }
+  const compact = normalizedBase.replace(/[^\d+]/gu, '');
   if (!compact) return null;
   const cleaned = compact.startsWith('+')
     ? `+${compact.slice(1).replace(/\+/gu, '')}`
@@ -169,7 +184,7 @@ export function normalizeSwitchboardPhoneValue(raw: string): string | null {
 const STAFF_CONTAINER_SELECTOR =
   '[class*="team" i], [id*="team" i], [class*="staff" i], [id*="staff" i], [class*="person" i], [class*="member" i], [class*="employee" i], [class*="ansprechpartner" i], [class*="contact-person" i], [class*="vcard" i], [class*="author" i], [class*="leadership" i]';
 const PHONE_SPAN_EXTRACT_RE =
-  /(?:\+|00)?(?:\(\d{1,4}\)|\d{1,4})[\s()./\-–—]*(?:\(0\)[\s()./\-–—]*)?(?:\d[\s()./\-–—]*){5,16}(?:\s*(?:ext\.?|extension|app\.?|dw\.?|durchwahl|x)\s*\d{1,6})?/gu;
+  /(?:\+|00)?(?:\(\d{1,4}\)|\d{1,4})[ \t\u00A0()./\-–—]*(?:\(0\)[ \t\u00A0()./\-–—]*)?(?:\d[ \t\u00A0()./\-–—]*){5,16}(?:[ \t\u00A0]*(?:ext\.?|extension|app\.?|x)[ \t\u00A0]*\d{1,6})?/gu;
 const LEGAL_NOTICE_TEXT_RE =
   /(?<![\p{L}\p{N}_])(?:impressum|imprint|legal\s+notice|aviso\s+legal|aviso\s+de\s+privacidad|mentions\s+l[eé]gales|note\s+legali|dati\s+societari)(?![\p{L}\p{N}_])/iu;
 const STANDALONE_CORPORATE_PHONE_HEADING_RE =
@@ -191,6 +206,7 @@ function extractPhoneSpanMatches(text: string): ExtractedPhoneSpanMatch[] {
     // Reject obvious ISO / European dates (2024-05-12 / 12.05.2024).
     if (/^(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}$/u.test(raw.trim())) continue;
     if (/^\d{1,2}[-./]\d{1,2}[-./](?:19|20)\d{2}$/u.test(raw.trim())) continue;
+    if (isAddressHouseAndPostalSpan(text, match.index, match.index + raw.length, raw)) continue;
     const normalized = normalizeSwitchboardPhoneValue(raw);
     if (!normalized) continue;
     out.push({
@@ -342,7 +358,7 @@ function extractSwitchboardPhonesAndFaxes(
     raw: string,
     sourceContext: CompanyChannelPhoneSourceContext,
   ) => {
-    const norm = normalizeSwitchboardPhoneValue(raw);
+    const norm = normalizeSwitchboardPhoneValue(raw, countryHint);
     if (!norm) return;
     const verdict = evaluateCompanyChannelPhone(norm, {
       countryHint,
@@ -372,7 +388,7 @@ function extractSwitchboardPhonesAndFaxes(
     const bounded = html
       .replace(/<!--[\s\S]*?-->/gu, ' ')
       .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
-      .replace(/<br\s*\/?>/giu, ' ')
+      .replace(/<br\s*\/?>/giu, '\n')
       .slice(0, MAX_GROUP_NARRATIVE_HTML_CHARS);
     const { document } = parseHTML(bounded);
     const root = document.body ?? document.documentElement;
@@ -587,6 +603,18 @@ function extractSwitchboardPhonesAndFaxes(
           continue;
         }
         const { localPrefix, trailingTag } = extractAnchorLocalContext(el as unknown as DomNodeLike);
+        if (
+          hasExplicitHonorificNamedPersonNearEnd(localPrefix) ||
+          (inFooterOrAddress &&
+            isFooterLineOrBlockInPersonContext(
+              (el.parentElement ?? el) as unknown as Element,
+              [localPrefix],
+              0,
+              localPrefix,
+            ))
+        ) {
+          continue;
+        }
         const decision = classifyPhoneLocalContext({
           localPrefix,
           trailingTag,
@@ -612,7 +640,12 @@ function extractSwitchboardPhonesAndFaxes(
         continue;
       }
 
-      const rawText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const rawTextWithLines = (el.textContent ?? '')
+        .replace(/\r\n?/gu, '\n')
+        .replace(/[ \t\f\v\u00A0]+/gu, ' ')
+        .replace(/\n{2,}/gu, '\n')
+        .trim();
+      const rawText = rawTextWithLines.replace(/\n+/gu, ' ').trim();
       if (!rawText) continue;
 
       if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
@@ -662,7 +695,7 @@ function extractSwitchboardPhonesAndFaxes(
       if (headingKind === 'mobile') continue;
 
       // 补齐 `<dd>` 紧邻前 `<dt>` 与 `<td>` 紧邻前标签单元格的标签前缀，确保跨单元格总机/传真语义不丢失
-      let effectiveText = rawText;
+      let effectiveText = rawTextWithLines;
       if (tag === 'dd' || tag === 'td') {
         const prevSib = el.previousElementSibling;
         if (prevSib && (prevSib.localName === 'dt' || prevSib.localName === 'th' || prevSib.localName === 'td')) {
@@ -678,10 +711,11 @@ function extractSwitchboardPhonesAndFaxes(
         }
       }
 
-      const segments = effectiveText.split(/[|·•;\n]+/u).map((s) => s.trim()).filter(Boolean);
+      const segments = effectiveText.split(/[|·•;]+/u).map((s) => s.trim()).filter(Boolean);
+      const effectiveLines = effectiveText.split(/\n+/u).map((s) => s.trim()).filter(Boolean);
       const blockHandledDigits = new Set<string>();
       for (const seg of segments) {
-        const cleanSeg = stripBrazilianPostalCodes(seg);
+        const cleanSeg = stripNonPhoneNumericNoise(seg);
         if (!cleanSeg) continue;
         const matches = extractPhoneSpanMatches(cleanSeg);
         if (matches.length === 0) continue;
@@ -699,10 +733,15 @@ function extractSwitchboardPhonesAndFaxes(
             pushFax(m.normalized);
             continue;
           }
+          const segLineIdx = Math.max(
+            0,
+            effectiveLines.findIndex((ln) => ln.includes(m.raw.trim())),
+          );
           if (
-            inFooter
-              ? isFooterLineOrBlockInPersonContext(el as unknown as Element, segments, segments.indexOf(seg), effectiveText)
-              : lineHasPersonContext(localPrefix) || lineHasPersonContext(seg)
+            hasExplicitHonorificNamedPersonNearEnd(localPrefix) ||
+            (inFooter
+              ? isFooterLineOrBlockInPersonContext(el as unknown as Element, effectiveLines, segLineIdx, effectiveText)
+              : lineHasPersonContext(localPrefix) || lineHasPersonContext(effectiveLines[segLineIdx] ?? seg))
           ) {
             continue;
           }
@@ -743,6 +782,12 @@ function extractSwitchboardPhonesAndFaxes(
           continue;
         }
         const { localPrefix, trailingTag } = extractAnchorLocalContext(a as unknown as DomNodeLike);
+        if (
+          hasExplicitHonorificNamedPersonNearEnd(localPrefix) ||
+          (inFooter && isFooterLineOrBlockInPersonContext(el as unknown as Element, segments, 0, effectiveText))
+        ) {
+          continue;
+        }
         const decision = classifyPhoneLocalContext({
           localPrefix,
           trailingTag,
@@ -810,7 +855,7 @@ export function extractCompanyChannelPhonesFromText(
   for (const rawLine of lines) {
     const line = rawLine.replace(/\s+/gu, ' ').trim();
     if (!line) continue;
-    const cleanLine = stripBrazilianPostalCodes(line);
+    const cleanLine = stripNonPhoneNumericNoise(line);
     if (!cleanLine) continue;
 
     const lineMatches = extractPhoneSpanMatches(cleanLine);
@@ -949,22 +994,24 @@ export function extractCompanyChannelPhonesFromHtml(
       ? extractInlineSvgContactsFromHtml(html, options.pageUrl).phones
       : []);
   const svgPhones: string[] = [];
-  const svgSourceContext: CompanyChannelPhoneSourceContext = isImpressumPage
-    ? 'impressum'
-    : 'generic_page_text';
-  for (const rawPhone of rawSvgPhones) {
-    const normalized = normalizeSwitchboardPhoneValue(rawPhone);
-    if (!normalized) continue;
-    const verdict = evaluateCompanyChannelPhone(normalized, {
-      countryHint: effectiveCountryHint,
-      sourceContext: svgSourceContext,
-      rejectedCounts: rejectedPhoneReasons,
-      sourcePath: options.sourcePath ?? 'raw_html_inline_svg',
-    });
-    if (!verdict.allowed) continue;
-    svgPhones.push(
-      verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164) ? verdict.e164 : normalized,
-    );
+  // L1 白名单约束：内联 SVG 电话仅在法定披露页（impressum）具备明确白名单上下文时收录，
+  // 非法定披露页的普通正文内联 SVG 不再以 generic_page_text 写入公司渠道。
+  const svgSourceContext: CompanyChannelPhoneSourceContext = 'impressum';
+  if (isImpressumPage) {
+    for (const rawPhone of rawSvgPhones) {
+      const normalized = normalizeSwitchboardPhoneValue(rawPhone, effectiveCountryHint);
+      if (!normalized) continue;
+      const verdict = evaluateCompanyChannelPhone(normalized, {
+        countryHint: effectiveCountryHint,
+        sourceContext: svgSourceContext,
+        rejectedCounts: rejectedPhoneReasons,
+        sourcePath: options.sourcePath ?? 'raw_html_inline_svg',
+      });
+      if (!verdict.allowed) continue;
+      svgPhones.push(
+        verdict.e164 && COMPANY_CHANNEL_PHONE_SHAPE.test(verdict.e164) ? verdict.e164 : normalized,
+      );
+    }
   }
 
   const allPhones: string[] = [...jsonLd.phones, ...switchboard.phones, ...svgPhones];
@@ -1318,12 +1365,12 @@ export function extractJsonLdFacts(
   }
 
   for (const candidate of rawPhoneCandidates) {
-    const normalized = normalizeSwitchboardPhoneValue(candidate.tel);
-    if (!normalized) continue;
     const effectiveCountry = resolveCompanyPhoneCountryHint({
       country: countryHint,
       fallbackCountry: candidate.nodeCountry ?? addresses[0]?.country,
     });
+    const normalized = normalizeSwitchboardPhoneValue(candidate.tel, effectiveCountry);
+    if (!normalized) continue;
     const verdict = evaluateCompanyChannelPhone(normalized, {
       countryHint: effectiveCountry,
       sourceContext: 'json_ld_org',
@@ -1442,6 +1489,11 @@ export function extractHtmlChannelsAndLinks(
     countryHint: effectiveCountryHint,
     sourceOrigin: 'own_website',
   });
+  const allPhones: string[] = [...phoneExtract.phones];
+  const mergedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {
+    ...phoneExtract.phoneContexts,
+  };
+  const seenPhones = new Set<string>(allPhones);
   const allSocials: string[] = [...jsonLd.socialLinks, ...structured.companySocialLinks];
   const whatsappNumbers: string[] = [];
   const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
@@ -1464,8 +1516,21 @@ export function extractHtmlChannelsAndLinks(
     }
   };
   for (const ch of structured.companyChannels) {
-    if (ch.channel === 'whatsapp') {
-      recordMsgCtx(whatsappContexts, ch.value, ch.messagingSourceContext ?? 'generic_page_text');
+    if (
+      ch.channel === 'phone' &&
+      ch.phoneSourceContext === 'floating_widget' &&
+      ch.phoneType !== 'mobile'
+    ) {
+      if (!seenPhones.has(ch.value)) {
+        seenPhones.add(ch.value);
+        allPhones.push(ch.value);
+      }
+      if (!mergedPhoneContexts[ch.value]) {
+        mergedPhoneContexts[ch.value] = 'floating_widget';
+      }
+    } else if (ch.channel === 'whatsapp') {
+      if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) continue;
+      recordMsgCtx(whatsappContexts, ch.value, ch.messagingSourceContext);
       if (!seenWa.has(ch.value)) {
         seenWa.add(ch.value);
         whatsappNumbers.push(ch.value);
@@ -1478,58 +1543,46 @@ export function extractHtmlChannelsAndLinks(
       ch.channel === 'viber' ||
       ch.channel === 'kakao'
     ) {
+      if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) continue;
       const imKey = `${ch.channel}:${ch.value.toLowerCase()}`;
-      recordMsgCtx(imHandleContexts, imKey, ch.messagingSourceContext ?? 'generic_page_text');
+      recordMsgCtx(imHandleContexts, imKey, ch.messagingSourceContext);
       if (!seenIm.has(imKey)) {
         seenIm.add(imKey);
         imHandles.push({ channel: ch.channel, value: ch.value });
       }
     }
   }
-  // 收集已归属/模糊人员区及由个人号码派生的 WhatsApp 与个人社媒/IM URL，防止 S4 可见文本与裸 href 扫回个人号
-  const personalOrAmbiguousWaSet = new Set<string>(
-    (structured.personalOrAmbiguousWhatsapps ?? []).map((w) => w.toLowerCase()),
-  );
+  // 收集已归属/模糊人员区及由个人号码派生的个人社媒/IM URL，防止裸 href 扫回个人号
   const personalSocialUrls = new Set<string>(
     (structured.personalOrAmbiguousImValues ?? []).map((u) => u.toLowerCase()),
   );
   for (const p of structured.people) {
-    if (p.whatsapp) personalOrAmbiguousWaSet.add(p.whatsapp.toLowerCase());
     if (p.linkedin) personalSocialUrls.add(p.linkedin.toLowerCase());
     if (p.xing) personalSocialUrls.add(p.xing.toLowerCase());
     for (const pt of p.additionalPoints ?? []) {
       personalSocialUrls.add(pt.value.toLowerCase());
     }
   }
+  const IM_CHANNEL_SET: ReadonlySet<string> = new Set([
+    'whatsapp',
+    'wechat',
+    'telegram',
+    'line',
+    'zalo',
+    'viber',
+    'kakao',
+  ]);
   for (const contact of publicContacts) {
     if (contact.type === 'email') allEmails.push(contact.value);
     else if (contact.type === 'social') {
       const classified = classifyCompanyChannelUrl(contact.value, { countryHint: effectiveCountryHint });
-      if (classified && classified.channel === 'whatsapp') {
-        // S4：可见文本写出的 wa.me/<号码> 也必须过人员区判断（既排除人员卡已消费/模糊区号码，又查上下文 ±2 行）
-        if (
-          personalOrAmbiguousWaSet.has(classified.value.toLowerCase()) ||
-          hasPersonContextAroundTokenInText(visibleText, contact.value)
-        ) {
-          continue;
-        }
-        recordMsgCtx(whatsappContexts, classified.value, 'generic_page_text');
-        if (!seenWa.has(classified.value)) {
-          seenWa.add(classified.value);
-          whatsappNumbers.push(classified.value);
-        }
-      } else if (classified && classified.value.startsWith('https://')) {
+      // L1 5 类白名单铁律：所有公司级 WhatsApp / 区域 IM 只从 structured 的白名单上下文进入，
+      // 严禁再从正文可见文本 publicContacts 以 generic_page_text 旁路补回公司表。
+      if (classified && IM_CHANNEL_SET.has(classified.channel)) {
+        continue;
+      }
+      if (classified && classified.value.startsWith('https://')) {
         if (personalSocialUrls.has(classified.value.toLowerCase())) continue;
-        if (
-          (classified.channel === 'telegram' ||
-            classified.channel === 'line' ||
-            classified.channel === 'zalo' ||
-            classified.channel === 'viber' ||
-            classified.channel === 'kakao') &&
-          hasPersonContextAroundTokenInText(visibleText, contact.value)
-        ) {
-          continue;
-        }
         allSocials.push(classified.value);
       } else if (OFFICIAL_SOCIAL_RE.test(contact.value)) {
         if (!personalSocialUrls.has(contact.value.toLowerCase())) {
@@ -1581,12 +1634,9 @@ export function extractHtmlChannelsAndLinks(
       });
       if (
         classifiedHref &&
+        !IM_CHANNEL_SET.has(classifiedHref.channel) &&
         classifiedHref.value.startsWith('https://') &&
-        !personalSocialUrls.has(classifiedHref.value.toLowerCase()) &&
-        !(
-          classifiedHref.channel === 'whatsapp' &&
-          personalOrAmbiguousWaSet.has(classifiedHref.value.toLowerCase())
-        )
+        !personalSocialUrls.has(classifiedHref.value.toLowerCase())
       ) {
         allSocials.push(classifiedHref.value);
       }
@@ -1627,9 +1677,9 @@ export function extractHtmlChannelsAndLinks(
     metaDescription: extractMetaDescription(html),
     roleEmails,
     otherEmails,
-    phones: [...phoneExtract.phones],
-    ...(Object.keys(phoneExtract.phoneContexts).length > 0
-      ? { phoneContexts: phoneExtract.phoneContexts }
+    phones: allPhones,
+    ...(Object.keys(mergedPhoneContexts).length > 0
+      ? { phoneContexts: mergedPhoneContexts }
       : {}),
     ...(phoneExtract.faxes.length > 0 ? { faxes: [...phoneExtract.faxes] } : {}),
     ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),

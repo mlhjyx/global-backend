@@ -4,6 +4,7 @@ import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecr
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
   evaluateCompanyChannelPhone,
+  hasStrongCorporateSwitchboardLabel,
   resolveCompanyPhoneCountryHint,
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
@@ -36,9 +37,17 @@ import {
   extractStructuredChannelsAndPeopleFromHtml,
   extractTextImHandles,
   extractWhatsappFromUrl,
+  hasExplicitCorporateMessagingLabel,
   hasPersonContextInLines,
   parsePhoneWithMetadata,
 } from '../shared-contact-channel-extractor';
+import type { PageContactExtractionOutcome } from '../page-person-contact-model-extractor';
+import {
+  canonicalChannelDeductionKey,
+  enforceWhitelistFallbackContacts,
+  isWhitelistedCompanyPhoneContext,
+  normDigits,
+} from '../page-person-contact-verifier';
 import type { CompanyContactChannelKind, ContactPhoneType } from '../contact-channel-types';
 
 /**
@@ -80,6 +89,12 @@ export interface CollectCompanyChannelsArgs {
   cap?: number;
   /** 公司已核实（LIVE）的 `web_origins` 规范 origin 列表，用于子域官网证据归属。 */
   verifiedOrigins?: readonly string[];
+  /** N2M：协调入口按页预计算结果（避免重复 DOM 解析，并直接应用方式 A 公司渠道差集或白名单回退）。 */
+  precomputedPageExtractions?: ReadonlyMap<string, PageContactExtractionOutcome>;
+  /** N2M：已确认归属个人名下的独占 E.164 电话，防止页脚/SVG/文本补抓误塞回公司表。 */
+  excludePhoneE164s?: ReadonlySet<string>;
+  /** N2M：已确认归属个人名下的渠道键（如 `whatsapp:+...`），防止页脚/文本补抓误塞回公司表。 */
+  excludeChannelKeys?: ReadonlySet<string>;
 }
 
 const SOURCE_OF_KIND: Record<LegalPageKind, CompanyChannelSourceType> = {
@@ -171,6 +186,9 @@ function collectHtmlPageChannels(
   domain: string,
   companyName: string | undefined,
   countryHint: string | undefined,
+  precomputed: PageContactExtractionOutcome | undefined,
+  excludedPhoneDigits: ReadonlySet<string>,
+  excludedChannelKeys: ReadonlySet<string>,
   pushEmail: (page: ImpressumPage, raw: string, footer?: boolean) => void,
   pushPhone: (
     page: ImpressumPage,
@@ -215,9 +233,39 @@ function collectHtmlPageChannels(
   for (const email of jsonld.emails) pushEmail(page, email);
   const footer = extractFooterContactsFromHtml(html, `https://${domain}/`, page.url);
   for (const email of footer.roleEmails) pushEmail(page, email);
+
+  const pageExcludedDigits = new Set<string>(excludedPhoneDigits);
+  const pageExcludedKeys = new Set<string>(excludedChannelKeys);
+  if (precomputed) {
+    for (const ph of precomputed.claimedPersonalPhoneE164s) {
+      const d = normDigits(ph);
+      if (d.length >= 8) pageExcludedDigits.add(d);
+    }
+    for (const k of precomputed.claimedPersonalChannelKeys) {
+      pageExcludedKeys.add(k.toLowerCase());
+    }
+  }
+  const isExcludedDigits = (rawVal: string): boolean => {
+    const d = normDigits(rawVal);
+    if (d.length < 8) return false;
+    for (const pd of pageExcludedDigits) {
+      if (pd === d || (d.length >= 9 && pd.length >= 9 && pd.endsWith(d.slice(-9)))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (const waUrl of footer.whatsappUrls) {
     const wa = extractWhatsappFromUrl(waUrl, countryHint);
-    if (wa) pushExtendedChannel(page, 'whatsapp', wa, true);
+    if (
+      wa &&
+      !pageExcludedKeys.has(`whatsapp:${wa.toLowerCase()}`) &&
+      !pageExcludedKeys.has(wa.toLowerCase()) &&
+      !isExcludedDigits(wa)
+    ) {
+      pushExtendedChannel(page, 'whatsapp', wa, true);
+    }
   }
   for (const portalUrl of footer.vendorPortalUrls) {
     const sp = classifyCompanyChannelUrl(portalUrl, { hint: 'supplier_portal' });
@@ -228,7 +276,7 @@ function collectHtmlPageChannels(
     for (const email of svgContacts.emails) pushEmail(page, email);
   }
 
-  // 审查项 2/4：电话与官网流式抓取链共用同一套 HTML 抽取（JSON-LD / 页眉 / 页脚 / <address> 门店卡 / 标签与人名隔离），保证两条链口径一致。
+  // 审查项 2/4 + N2M：电话与官网流式抓取链共用白名单上下文集合，且扣除已判归个人的独占号码。
   const extractedPhones = extractCompanyChannelPhonesFromHtml(page.html, {
     pageUrl: page.url,
     domain,
@@ -237,28 +285,37 @@ function collectHtmlPageChannels(
     sourcePath: 'impressum_collect_channels',
   });
   for (const phone of extractedPhones.phones) {
-    pushPhone(page, phone, extractedPhones.phoneContexts[phone] ?? 'unknown');
+    const phoneCtx = extractedPhones.phoneContexts[phone] ?? 'unknown';
+    if (!isWhitelistedCompanyPhoneContext(phoneCtx)) continue;
+    if (isExcludedDigits(phone)) continue;
+    pushPhone(page, phone, phoneCtx);
   }
 
-  // PR-2：接入统一两阶段结构化抽取器，补齐公司级 WhatsApp、供应商入口、全平台社媒/区域 IM 与 phoneType/phoneExt
-  const structured = extractStructuredChannelsAndPeopleFromHtml({
-    html: page.html,
-    pageUrl: page.url,
-    companyName,
-    companyDomain: domain,
-    countryHint,
-    sourceOrigin: 'own_website',
-    pageKind:
-      page.kind === 'impressum'
-        ? 'impressum'
-        : page.kind === 'contact'
-          ? 'contact_page'
-          : 'homepage',
-  });
-  for (const ch of structured.companyChannels) {
+  // N2M：优先复用协调入口产出的公司渠道（方式 A 差集或白名单回退）；无预计算时直接走白名单回退
+  const structuredCompanyChannels = precomputed
+    ? precomputed.companyChannels
+    : enforceWhitelistFallbackContacts({
+        ruleResult: extractStructuredChannelsAndPeopleFromHtml({
+          html: page.html,
+          pageUrl: page.url,
+          companyName,
+          companyDomain: domain,
+          countryHint,
+          sourceOrigin: 'own_website',
+          pageKind:
+            page.kind === 'impressum'
+              ? 'impressum'
+              : page.kind === 'contact'
+                ? 'contact_page'
+                : 'homepage',
+        }),
+      }).companyChannels;
+
+  for (const ch of structuredCompanyChannels) {
     if (ch.channel === 'email') {
       pushEmail(page, ch.value);
     } else if (ch.channel === 'phone') {
+      if (isExcludedDigits(ch.value)) continue;
       pushPhone(
         page,
         ch.value,
@@ -270,6 +327,26 @@ function collectHtmlPageChannels(
       );
     } else if (ch.channel !== 'form_url') {
       // form_url 仍由下方 isStrictContactPageUrl + hasContactForm 强门控制
+      const low = ch.value.toLowerCase();
+      const canon = canonicalChannelDeductionKey(ch.channel, ch.value);
+      if (
+        pageExcludedKeys.has(`${ch.channel}:${low}`) ||
+        pageExcludedKeys.has(low) ||
+        pageExcludedKeys.has(canon)
+      ) {
+        continue;
+      }
+      if (
+        (ch.channel === 'whatsapp' ||
+          ch.channel === 'zalo' ||
+          ch.channel === 'viber' ||
+          ((ch.channel === 'wechat' || ch.channel === 'line') &&
+            /^(?:wechat|line):\+?[0-9]{8,15}$/iu.test(ch.value)) ||
+          (ch.channel === 'telegram' && /^https?:\/\/t\.me\/\+[0-9]{8,15}\/?$/iu.test(ch.value))) &&
+        isExcludedDigits(ch.value)
+      ) {
+        continue;
+      }
       pushExtendedChannel(page, ch.channel, ch.value, ch.subjectVerified);
     }
   }
@@ -286,6 +363,15 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
   const excludedEmails = args.excludeEmails;
+  const excludedPhoneDigits = new Set<string>();
+  for (const e164 of args.excludePhoneE164s ?? []) {
+    const d = normDigits(e164);
+    if (d.length >= 8) excludedPhoneDigits.add(d);
+  }
+  const excludedChannelKeys = new Set<string>();
+  for (const k of args.excludeChannelKeys ?? []) {
+    excludedChannelKeys.add(k.toLowerCase());
+  }
 
   const pushEmail = (
     page: ImpressumPage,
@@ -477,11 +563,14 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       domain,
       args.companyName,
       phoneCountryHint,
+      args.precomputedPageExtractions?.get(page.url),
+      excludedPhoneDigits,
+      excludedChannelKeys,
       pushEmail,
       pushPhone,
       pushExtendedChannel,
     );
-    // 文本面：确定性正则（邮箱/混淆形态）；无 HTML 仅文本页时，电话/WhatsApp/IM 走同一套纯文本抽取。
+    // 文本面：确定性正则（邮箱/混淆形态）；无 HTML 仅文本页时，电话/WhatsApp/IM 同样收紧到白名单上下文。
     const textFound = extractPublicContacts([{ url: page.url, text: page.text }]);
     for (const found of textFound) {
       if (found.type === 'email') pushEmail(page, found.value);
@@ -495,7 +584,10 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
         sourcePath: 'impressum_collect_channels_text',
       });
       for (const phone of textPhones.phones) {
-        pushPhone(page, phone, textPhones.phoneContexts[phone] ?? 'unknown');
+        const ctx = textPhones.phoneContexts[phone] ?? 'unknown';
+        if (!isWhitelistedCompanyPhoneContext(ctx)) continue;
+        if (excludedPhoneDigits.has(normDigits(phone))) continue;
+        pushPhone(page, phone, ctx);
       }
       const textLines = page.text
         .split(/\r?\n/u)
@@ -503,16 +595,37 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
         .filter(Boolean);
       for (let li = 0; li < textLines.length; li += 1) {
         const trimmedLine = textLines[li]!;
-        // B5：文本兜底检查本行及上下 1–2 行，凡命中「像人名 或 有职位词」一律不写入公司 WhatsApp/IM 渠道
+        // B5 + N2M：无 HTML 纯文本兜底同样只收白名单上下文（Impressum 或明确公司/部门标签）且排除人员上下文
         if (hasPersonContextInLines(textLines, li, 2)) continue;
+        const hasWhitelistTextCue =
+          page.kind === 'impressum' ||
+          hasStrongCorporateSwitchboardLabel(trimmedLine) ||
+          hasExplicitCorporateMessagingLabel(trimmedLine) ||
+          /(?:pf\.kakao\.com|oa\.zalo\.me|line\s*(?:id)?\s*[:：]?\s*@)/iu.test(trimmedLine);
+        if (!hasWhitelistTextCue) continue;
         for (const waHit of extractExplicitWhatsAppFromText(trimmedLine, phoneCountryHint)) {
+          if (
+            excludedChannelKeys.has(`whatsapp:${waHit.value.toLowerCase()}`) ||
+            excludedPhoneDigits.has(normDigits(waHit.value))
+          ) {
+            continue;
+          }
           pushExtendedChannel(page, 'whatsapp', waHit.value, true);
         }
         for (const im of extractTextImHandles(trimmedLine, { countryHint: phoneCountryHint })) {
+          const canon = canonicalChannelDeductionKey(im.channel, im.value);
+          if (
+            excludedChannelKeys.has(`${im.channel}:${im.value.toLowerCase()}`) ||
+            excludedChannelKeys.has(im.value.toLowerCase()) ||
+            excludedChannelKeys.has(canon)
+          ) {
+            continue;
+          }
           pushExtendedChannel(page, im.channel, im.value, true);
         }
       }
     }
+    // S10：图片 OCR 电话同样遵守白名单上下文与个人已认领号码扣减，防止非 Impressum 个人手机/直拨号经 OCR 渗入公司表。
     const ocrPhoneContext: CompanyChannelPhoneSourceContext =
       page.kind === 'impressum' ? 'impressum' : 'generic_page_text';
     if (contactImageOcrEnabled() && page.ocrContacts?.length) {
@@ -520,6 +633,8 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
         if (item.kind === 'email') {
           pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
         } else if (item.kind === 'phone') {
+          if (!isWhitelistedCompanyPhoneContext(ocrPhoneContext)) continue;
+          if (excludedPhoneDigits.has(normDigits(item.value))) continue;
           pushPhone(page, item.value, ocrPhoneContext, false, item.evidence);
         }
       }

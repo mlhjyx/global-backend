@@ -99,11 +99,35 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
   channels: PersonalChannel[];
   published: boolean;
   registryValues: string[];
+  companySharedNumbers?: ReadonlySet<string>;
 }): Promise<{ hit: PersonResolveHit | null; ambiguous: boolean }> {
   const people = input.people;
+  const sharedNumbers = new Set<string>();
+  for (const num of input.companySharedNumbers ?? []) {
+    addSharedNumberWithAliases(sharedNumbers, num);
+  }
   const matches = new Map<string, PersonResolveHit['matchRule']>();
   const claimedBy = new Set<string>();
   for (const channel of input.channels) {
+    if (channel.type === 'phone') {
+      const normPhone = normalizedChannel('phone', channel.value);
+      const incomingExt = normalizeContactPhoneExt(channel.phoneExt);
+      // 缺口 3：排除公司共用总机及无分机的 landline / toll_free / voip 号码，避免误触发 claimedBy 占用
+      if (
+        !incomingExt &&
+        ((normPhone && sharedNumbers.has(normPhone)) ||
+          channel.phoneType === 'landline' ||
+          channel.phoneType === 'toll_free' ||
+          channel.phoneType === 'voip')
+      ) {
+        continue;
+      }
+    } else if (channel.type === 'whatsapp') {
+      const normWa = normalizedChannel('whatsapp', channel.value);
+      if (normWa && sharedNumbers.has(normWa)) {
+        continue;
+      }
+    }
     const owners = people.filter(person => carriesChannel(person, channel));
     owners.forEach(person => claimedBy.add(person.id));
     const [owner] = owners;
@@ -173,6 +197,66 @@ function isSharedAcrossDistinctPeople(fullNames: readonly string[]): boolean {
   for (let i = 0; i < fullNames.length; i += 1) {
     for (let j = i + 1; j < fullNames.length; j += 1) {
       if (!similarNames(fullNames[i]!, fullNames[j]!)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** 缺口 2：判断两条不同直拨座机是否共享同一企业局向/总机前 7+ 位数字前缀（如德国 +49 89 12345-15 vs -24）。 */
+function sharesCorporateDidPrefix(a: string, b: string): boolean {
+  const da = a.replace(/\D+/gu, '');
+  const db = b.replace(/\D+/gu, '');
+  if (da.length < 8 || db.length < 8 || da === db) return false;
+  if (Math.abs(da.length - db.length) > 2) return false;
+  const minLen = Math.min(da.length, db.length);
+  let common = 0;
+  while (common < minLen && da[common] === db[common]) common += 1;
+  return common >= 7 && common >= minLen - 4;
+}
+
+function collectExclusiveDirectDigitsFromList(
+  points: ReadonlyArray<{
+    readonly type: string;
+    readonly value: string;
+    readonly phoneType?: string | null;
+    readonly phoneExt?: string | null;
+  }>,
+  sharedNumbers: ReadonlySet<string>,
+): Set<string> {
+  const sharedDigits = new Set<string>();
+  for (const s of sharedNumbers) {
+    const d = s.replace(/\D+/gu, '');
+    if (d.length >= 7) sharedDigits.add(d);
+  }
+  const out = new Set<string>();
+  for (const p of points) {
+    if (p.type === 'phone') {
+      const ext = normalizeContactPhoneExt(p.phoneExt);
+      if (ext) continue;
+      if (p.phoneType !== 'mobile' && !isConfirmedPersonalMobilePhone(p.value, p.phoneType)) continue;
+      const norm = normalizedChannel('phone', p.value);
+      if (!norm || sharedNumbers.has(norm)) continue;
+      const d = norm.replace(/\D+/gu, '');
+      if (d.length >= 8 && !sharedDigits.has(d)) out.add(d);
+    } else if (p.type === 'whatsapp') {
+      const norm = normalizedChannel('whatsapp', p.value);
+      if (!norm || sharedNumbers.has(norm)) continue;
+      const d = norm.replace(/\D+/gu, '');
+      if (d.length >= 8 && !sharedDigits.has(d)) out.add(d);
+    } else if (p.type === 'zalo' || p.type === 'viber') {
+      const d = p.value.replace(/\D+/gu, '');
+      if (d.length >= 8 && !sharedDigits.has(d)) out.add(d);
+    }
+  }
+  return out;
+}
+
+function directDigitSetsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const da of a) {
+    for (const db of b) {
+      if (da === db || (da.length >= 9 && db.length >= 9 && da.slice(-9) === db.slice(-9))) {
         return true;
       }
     }
@@ -359,6 +443,23 @@ export function resolveSameCompanyNamedPerson(
     ),
   ];
   const incomingWhatsApps = rawIncomingWhatsApps.filter((wa) => !sharedCompanyWhatsApps.has(wa));
+  const incomingDirectLandlines = [
+    ...new Set(
+      input.channels
+        .filter(
+          (c) =>
+            c.type === 'phone' &&
+            !normalizeContactPhoneExt(c.phoneExt) &&
+            (c.phoneType === 'landline' || c.phoneType === 'unknown'),
+        )
+        .map((c) => normalizedChannel('phone', c.value))
+        .filter((v): v is string => v !== null && !sharedCompanyPhones.has(v)),
+    ),
+  ];
+  const incomingExclusiveDirectDigits = collectExclusiveDirectDigitsFromList(
+    input.channels,
+    sharedCompanyWhatsApps,
+  );
 
   const incomingPages = new Set(
     input.sourcePages
@@ -429,7 +530,39 @@ export function resolveSameCompanyNamedPerson(
       (phone) => !sharedCompanyPhones.has(phone),
     );
     const personPhoneExtensions = observedPhoneExtensions(person);
+    const personDirectLandlines = [
+      ...new Set(
+        person.contactPoints
+          .filter(
+            (pt) =>
+              pt.type === 'phone' &&
+              !normalizeContactPhoneExt(pt.phoneExt) &&
+              (pt.phoneType === 'landline' || pt.phoneType === 'unknown'),
+          )
+          .map((pt) => normalizedChannel('phone', pt.value))
+          .filter((v): v is string => v !== null && !sharedCompanyPhones.has(v)),
+      ),
+    ];
+    const personExclusiveDirectDigits = collectExclusiveDirectDigitsFromList(
+      person.contactPoints,
+      sharedCompanyWhatsApps,
+    );
+    const personPages = personObservedPages(person);
+    const samePage =
+      incomingPages.size > 0 && [...incomingPages].some((page) => personPages.has(page));
     const bound = verifiedChannels(person);
+
+    const sharedLinkedin = incomingLinkedins.some((url) => personLinkedins.includes(url));
+    const sharedXing = incomingXings.some((url) => personXings.includes(url));
+    const sharedPersonalEmail = incomingPersonalEmails.some((email) =>
+      personPersonalEmails.includes(email),
+    );
+    const sharedPersonalMobile = incomingConfirmedPersonalMobiles.some((phone) =>
+      personConfirmedPersonalMobiles.includes(phone),
+    );
+    const sharedWhatsApp = incomingWhatsApps.some((wa) => personWhatsApps.includes(wa));
+    const hasStrongCorroboration =
+      sharedLinkedin || sharedXing || sharedPersonalEmail || sharedPersonalMobile || sharedWhatsApp;
 
     // 明确不同身份证据 → 绝不合并
     const emailConflict =
@@ -465,6 +598,24 @@ export function resolveSameCompanyNamedPerson(
       incomingPhoneExtensions,
       personPhoneExtensions,
     );
+    // 缺口 2：非共用直拨座机（DID）冲突 — 无强同人佐证时，同页或共享 7+ 位局向/总机前缀的不同直拨座机禁止纯姓名合并
+    const directLandlineConflict =
+      !hasStrongCorroboration &&
+      incomingDirectLandlines.length > 0 &&
+      personDirectLandlines.length > 0 &&
+      !incomingDirectLandlines.some((line) => personDirectLandlines.includes(line)) &&
+      (samePage ||
+        incomingDirectLandlines.some((a) =>
+          personDirectLandlines.some((b) => sharesCorporateDidPrefix(a, b)),
+        ));
+    // 缺口 3：跨渠道独占个人移动/直联号冲突（mobile + whatsapp + zalo + viber 互不相交且无强邮箱/社媒佐证）
+    const crossChannelPersonalDirectConflict =
+      !sharedLinkedin &&
+      !sharedXing &&
+      !sharedPersonalEmail &&
+      incomingExclusiveDirectDigits.size > 0 &&
+      personExclusiveDirectDigits.size > 0 &&
+      !directDigitSetsOverlap(incomingExclusiveDirectDigits, personExclusiveDirectDigits);
     const verifiedPointConflict = input.channels.some(
       (ch) => bound.some((bp) => bp.type === ch.type) && !bound.some((bp) => sameChannel(bp, ch)),
     );
@@ -477,28 +628,15 @@ export function resolveSameCompanyNamedPerson(
       phoneConflict ||
       whatsappConflict ||
       phoneExtConflict ||
+      directLandlineConflict ||
+      crossChannelPersonalDirectConflict ||
       verifiedPointConflict ||
       claimedByOther
     ) {
       continue;
     }
 
-    const sharedLinkedin = incomingLinkedins.some((url) => personLinkedins.includes(url));
-    const sharedXing = incomingXings.some((url) => personXings.includes(url));
-    const sharedPersonalEmail = incomingPersonalEmails.some((email) =>
-      personPersonalEmails.includes(email),
-    );
-    const sharedPersonalMobile = incomingConfirmedPersonalMobiles.some((phone) =>
-      personConfirmedPersonalMobiles.includes(phone),
-    );
-    const sharedWhatsApp = incomingWhatsApps.some((wa) => personWhatsApps.includes(wa));
-    if (
-      sharedLinkedin ||
-      sharedXing ||
-      sharedPersonalEmail ||
-      sharedPersonalMobile ||
-      sharedWhatsApp
-    ) {
+    if (hasStrongCorroboration) {
       qualified.push({
         contactId: person.id,
         matchRule: 'name_channel_corroborated',
@@ -542,9 +680,6 @@ export function resolveSameCompanyNamedPerson(
       continue;
     }
 
-    const personPages = personObservedPages(person);
-    const samePage =
-      incomingPages.size > 0 && [...incomingPages].some((page) => personPages.has(page));
     if (samePage) {
       qualified.push({
         contactId: person.id,

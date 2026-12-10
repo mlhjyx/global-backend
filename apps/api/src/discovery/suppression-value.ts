@@ -191,7 +191,14 @@ function canonicalPhone(raw: string): string | null {
       candidate = candidate.replace(/^tel:/iu, '').trim();
     }
   }
-  const normalized = candidate.replace(/^00/u, '+').replace(/[^\d+]/gu, '');
+  const normalized = candidate
+    .replace(/^\+{2,}\s*/u, '+')
+    .replace(/^\(\s*\+{1,2}\s*(\d{1,3})\s*\)/u, '+$1')
+    .replace(/^\(\s*00\s*([1-9]\d{0,2})\s*\)/u, '+$1')
+    .replace(/^\+\s+(?=\d)/u, '+')
+    .replace(/^00[\s.\-–—]*(?=[1-9])/u, '+')
+    .replace(/^(\+(?!39(?:\D|$)|378(?:\D|$))\d{1,3})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*/u, '$1 ')
+    .replace(/[^\d+]/gu, '');
   if (!normalized.startsWith('+')) return null;
   const digits = normalized.slice(1).replace(/\D/gu, '');
   if (digits.length < 7 || digits.length > 15 || digits.startsWith('0')) return null;

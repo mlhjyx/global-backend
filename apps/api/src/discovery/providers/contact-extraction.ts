@@ -17,11 +17,19 @@ import { stripAcademicTitles } from '../person-name';
  */
 
 // Before source fan-out a four-company L2 pool could have four models on the wire.
-// Keep that per-worker ceiling across decision-maker and social calls, including fallback.
+// Keep that per-worker ceiling across decision-maker, social, and page person-contact calls, including fallback.
 const l2ModelSlots = new TenantConcurrencySemaphore({
   name: 'l2-contact-model', perTenantLimit: L2_CONTACT_MODEL_CONCURRENCY,
   globalLimit: L2_CONTACT_MODEL_CONCURRENCY, acquireTimeoutMs: 0,
 });
+
+export async function withL2ContactModelSlot<T>(
+  workspaceId: string,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return signal ? l2ModelSlots.withTenantSlot(workspaceId, fn, signal) : fn();
+}
 
 interface ExtractedPeople {
   people?: {

@@ -27,6 +27,7 @@ import { RequestContext } from '../auth/request-context';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
 import { discoverContactsCore } from './contact-discovery-core';
+import { createRunPersonContactModelBudget } from './page-person-contact-model-extractor';
 import { EmailGuesser, GuessResult } from './email-guesser';
 import { persistGuessedEmail, readbackGuessedEmail } from './email-guess-persist';
 import {
@@ -449,6 +450,7 @@ export class DiscoveryService {
       }),
     });
     assertFreshExecutionBudgetBinding(binding);
+    const runPersonModelBudget = createRunPersonContactModelBudget();
     return discoverContactsCore(
       { prisma: this.prisma, providers: this.providers, budgetStore: this.budgets() },
       {
@@ -456,6 +458,7 @@ export class DiscoveryService {
         companyId,
         lawfulBasis: recordedBasis,
         binding,
+        runPersonModelBudget,
         audit: {
           actorId: ctx.userId,
           actorKind: 'user',

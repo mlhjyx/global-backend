@@ -21,6 +21,7 @@ export {
   restoreCfEmailsInText,
 } from '../email-deobfuscation';
 import { decodeHtmlEntities } from '../../adapters/html-visible-text';
+import { normalizePhoneBaseForParsing } from '../company-channel-phone-guard';
 import { decodeObfuscatedEmails, normalizeCandidateEmail } from '../email-deobfuscation';
 
 export interface JsonLdContacts {
@@ -93,8 +94,13 @@ const DEFAULT_DIAL: Record<'DE' | 'AT' | 'CH', string> = { DE: '49', AT: '43', C
  * 位数不在 7–15 之间返回 null。
  */
 export function normalizePhone(raw: string, country?: 'DE' | 'AT' | 'CH'): string | null {
-  const trimmed = raw.trim().replace(/^tel:\s*/iu, '');
-  const cleaned = trimmed.replace(/[^\d+]/gu, '');
+  let base = normalizePhoneBaseForParsing(raw);
+  // 缺 `+` 但带国内主干 `(0)` 的国际写法（如 `49 (0) 821 / 46046-36`）统一转成 `+<CC> <rest>`，绝不再叠加站点国家码
+  const missingPlusTrunk = /^([1-9]\d{0,2})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*(.+)$/u.exec(base);
+  if (missingPlusTrunk && missingPlusTrunk[1] !== '39' && missingPlusTrunk[1] !== '378') {
+    base = `+${missingPlusTrunk[1]!} ${missingPlusTrunk[2]!}`;
+  }
+  const cleaned = base.replace(/[^\d+]/gu, '');
   if (!cleaned) return null;
   let value: string;
   if (cleaned.startsWith('+')) {

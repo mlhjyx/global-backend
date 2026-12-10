@@ -44,6 +44,7 @@ import {
 } from '../discovery/execution-envelope';
 import { queryTaxonomyTerms, queryableIndustryNodes } from '../discovery/query-taxonomy-terms';
 import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
+import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
@@ -2943,6 +2944,11 @@ export function createDiscoveryActivities(deps: {
       // 并让整个 run FAILED（fail-closed，discovery.run-failure.ts），所以宁可提前截断（PARTIAL）。
       // 截断语义不变：只停新公司，在飞公司完成收尾，绝不半途丢结果。
       const stageStartedAt = clock();
+      const runPersonModelBudget = await resolveRunPersonContactModelBudget({
+        prisma: deps.prisma,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+      });
       const lease = await readRunLease(context);
       let skippedForLease = 0;
       let stop = false;
@@ -2969,6 +2975,7 @@ export function createDiscoveryActivities(deps: {
               companyId: target.canonicalCompanyId,
               lawfulBasis,
               context,
+              runPersonModelBudget,
               // Q25：run 内物化个人数据的审计归因（系统主体 + runId）。
               audit: {
                 actorId: `discovery-run:${args.runId}`,

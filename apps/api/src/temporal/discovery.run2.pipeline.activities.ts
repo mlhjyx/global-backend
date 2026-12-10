@@ -63,6 +63,7 @@ import {
 } from '../discovery/judgment/gate-chain';
 import type { SkillResolver } from '../skills/skill-runtime';
 import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
+import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
@@ -747,6 +748,11 @@ export function createRun2PipelineActivities(deps: {
         `discovery-run:${args.runId}`,
         new Date().toISOString(),
       );
+      const runPersonModelBudget = await resolveRunPersonContactModelBudget({
+        prisma: deps.prisma,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+      });
       const result = await discoverRunContactsCore(
         { prisma: deps.prisma, providers: deps.providers },
         {
@@ -754,6 +760,7 @@ export function createRun2PipelineActivities(deps: {
           companyId: args.companyId,
           lawfulBasis,
           context,
+          runPersonModelBudget,
           audit: {
             actorId: `discovery-run:${args.runId}`,
             actorKind: 'system',
