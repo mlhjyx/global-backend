@@ -429,7 +429,7 @@ export function discoveryV3ModelProvider(input: {
       try {
         const rawProjection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
         projection = isPiiOperationProjectionSchema(rawProjection.schema)
-          ? sealOperationProjection(rawProjection, context.workspaceId)
+          ? sealOperationProjection(rawProjection, context.workspaceId, { phoneCountryHint: context.piiPhoneCountryHint })
           : rawProjection;
       } catch {
         // R3: On ordinal=1 of generateStructured, persist a bounded repair draft so RouterModelGateway

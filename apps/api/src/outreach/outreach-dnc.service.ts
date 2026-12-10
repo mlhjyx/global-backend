@@ -698,69 +698,43 @@ export class OutreachDncService {
           workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
         },
       });
-      await scrubSuppressedOperationResults(tx, workspaceId, input.type, canonical);
-      if (!existing) {
-        const created = await tx.suppressionRecord.create({
-          data: {
-            workspaceId,
-            type: input.type,
-            value: canonical,
-            reason: input.reason,
-            protectionClass: targetProtectionClass,
-            actorId,
-            updatedAt: now,
-            revokedAt: null,
-            revokedBy: null,
-          },
-        });
-        return toWorkspaceSuppressionView(created);
-      }
-
-      if (existing.protectionClass === 'LEGAL') {
+      if (existing && existing.protectionClass !== 'LEGAL' &&
+          targetProtectionClass !== 'LEGAL' && !isWorkspaceSuppressionRevocable(existing)) {
+        // Keep a stronger contact-only rule, including its original reason and revocation policy.
         return toWorkspaceSuppressionView(existing);
       }
 
-      if (isWorkspaceSuppressionRevocable(existing)) {
-        if (input.reason === 'recipient_request') {
-          const updated = await tx.suppressionRecord.update({
-            where: { id: existing.id },
+      const updated = !existing
+        ? await tx.suppressionRecord.create({
             data: {
+              workspaceId,
+              type: input.type,
+              value: canonical,
+              reason: input.reason,
+              protectionClass: targetProtectionClass,
               actorId,
               updatedAt: now,
               revokedAt: null,
               revokedBy: null,
             },
-          });
-          return toWorkspaceSuppressionView(updated);
-        }
-        const escalated = await tx.suppressionRecord.update({
-          where: { id: existing.id },
-          data: {
-            reason: input.reason,
-            protectionClass: 'LEGAL',
-            actorId,
-            updatedAt: now,
-            revokedAt: null,
-            revokedBy: null,
-          },
-        });
-        return toWorkspaceSuppressionView(escalated);
-      }
-
-      // Existing is non-revocable PREFERENCE (e.g. hard_bounce / bounce / manual):
-      // never downgrade to recipient_request; allow one-way promotion to LEGAL.
-      if (targetProtectionClass === 'LEGAL') {
-        const promoted = await tx.suppressionRecord.update({
-          where: { id: existing.id },
-          data: {
-            protectionClass: 'LEGAL',
-            actorId,
-            updatedAt: now,
-          },
-        });
-        return toWorkspaceSuppressionView(promoted);
-      }
-      return toWorkspaceSuppressionView(existing);
+          })
+        : existing.protectionClass === 'LEGAL'
+          ? existing
+          : await tx.suppressionRecord.update({
+              where: { id: existing.id },
+              data: {
+                // PostgreSQL preserves the original reason for an existing
+                // non-revocable preference even when its protection is promoted.
+                ...(isWorkspaceSuppressionRevocable(existing) ? { reason: input.reason } : {}),
+                protectionClass: targetProtectionClass,
+                actorId,
+                updatedAt: now,
+                revokedAt: null,
+                revokedBy: null,
+              },
+            });
+      await scrubSuppressedOperationResults(tx, workspaceId, input.type, canonical);
+      return toWorkspaceSuppressionView(updated);
     }, { maxWait: 10_000, timeout: 30_000 });
   }
 

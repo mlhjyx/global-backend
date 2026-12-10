@@ -8,7 +8,16 @@ import {
   legacyPlaintextReadAllowed,
   PII_PURPOSE,
 } from './pii-crypto';
-import { normalizePlatformPhone } from './platform-contact-erasure';
+import {
+  inlineOperationPhone,
+  operationPhone,
+  operationPhoneFromKey,
+  operationPhoneKey,
+  type OperationPhone,
+} from './operation-result-phone';
+import { resolveCompanyPhoneCountryHint } from '../discovery/company-channel-phone-guard';
+import { registerCatalogResultProjections } from '../durable-results/catalog-result-projections';
+import { TypedProjectionRegistry } from '../durable-results/typed-projection.registry';
 import {
   parseGenericOperationProjection,
   projectGenericOperationResult,
@@ -96,8 +105,10 @@ export interface SealedOperationProjectionData {
 export interface PersonPiiTargetInput {
   readonly names?: readonly string[];
   readonly emails?: readonly string[];
-  readonly phones?: readonly string[];
-  readonly handles?: readonly string[];
+  readonly phones?: readonly (string | OperationPhone)[];
+  readonly phoneChannels?: readonly OperationPhone[];
+  readonly ambiguousInlinePhones?: ReadonlySet<string>;
+  readonly handles?: readonly (string | { readonly type: string; readonly value: string })[];
 }
 
 export interface NormalizedPersonPiiTarget {
@@ -105,11 +116,10 @@ export interface NormalizedPersonPiiTarget {
   readonly rawNameFolded: ReadonlySet<string>;
   readonly emails: ReadonlySet<string>;
   readonly phones: ReadonlySet<string>;
-  readonly phoneDigits: ReadonlySet<string>;
+  readonly phoneChannels: ReadonlySet<string>;
+  readonly ambiguousInlinePhones: ReadonlySet<string>;
   readonly handles: ReadonlySet<string>;
   readonly rawNamesForSubstring: readonly string[];
-  readonly rawEmailsForSubstring: readonly string[];
-  readonly rawPhonesForSubstring: readonly string[];
 }
 
 export interface ScrubOperationProjectionResult {
@@ -119,7 +129,10 @@ export interface ScrubOperationProjectionResult {
 }
 
 const TEXT_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/gu;
-const TEXT_PHONE_RE = /(?:\+|00)?\d[\d\s().-]{6,22}\d/gu;
+const TEXT_PHONE_RE = /(?<![\p{L}\d])(?:\+|00)?\d[\d \t()./–—-]{5,25}\d(?:;ext=\d{1,8}|\s+(?:ext\.?|x|durchwahl)\s*\d{1,8})?(?![\p{L}\d])/giu;
+const TEXT_URL_RE = /https?:\/\/[^\s<>"']+/giu;
+const socialProjections = registerCatalogResultProjections(new TypedProjectionRegistry());
+socialProjections.freeze();
 const SOCIAL_TITLE_SPLIT_RE = /\s+(?:[-–—|•·])\s+/u;
 
 export function isPiiOperationProjectionSchema(
@@ -201,7 +214,7 @@ export function readSealedRedactedCount(projection: unknown): number {
 export function sealOperationProjection(
   projection: GenericOperationProjection,
   workspaceId: string,
-  options?: { readonly redactedCount?: number; readonly resultSha256?: string },
+  options?: { readonly redactedCount?: number; readonly resultSha256?: string; readonly phoneCountryHint?: string },
 ): GenericOperationProjection {
   const parsed = parseGenericOperationProjection(projection);
   if (isSealedOperationProjection(parsed)) {
@@ -213,7 +226,8 @@ export function sealOperationProjection(
   }
   const resultSha256 = options?.resultSha256 ?? parsed.digest;
   if (!SHA256_HEX_RE.test(resultSha256)) throw new Error('OPERATION_RESULT_PII_INVALID_RESULT_ID');
-  const ciphertext = encryptPii(JSON.stringify({ projection: parsed, resultSha256 }), {
+  const phoneCountryHint = resolveCompanyPhoneCountryHint({ country: options?.phoneCountryHint });
+  const ciphertext = encryptPii(JSON.stringify({ projection: parsed, resultSha256, phoneCountryHint }), {
     workspaceId,
     purpose: PII_PURPOSE.DISCOVERY_V3_OPERATION_RESULT,
     deterministic: false,
@@ -255,13 +269,21 @@ export function unsealOperationProjection(
   workspaceId: string,
   options?: { readonly allowLegacyPlaintext?: boolean },
 ): GenericOperationProjection {
+  return readOperationProjection(projection, workspaceId, options).inner;
+}
+
+export function readOperationProjection(
+  projection: unknown,
+  workspaceId: string,
+  options?: { readonly allowLegacyPlaintext?: boolean },
+): { inner: GenericOperationProjection; phoneCountryHint?: string } {
   const parsed = parseGenericOperationProjection(projection);
   if (!isSealedOperationProjection(parsed)) {
     if (!isPiiOperationProjectionSchema(parsed.schema)) {
-      return parsed;
+      return { inner: parsed };
     }
     if (isDigestOnlyPageProjection(parsed) || (options?.allowLegacyPlaintext ?? legacyPlaintextReadAllowed())) {
-      return parsed;
+      return { inner: parsed };
     }
     throw new Error(
       'PII_PLAINTEXT_FALLBACK_FORBIDDEN: unsealed personal-data discovery_v3_operation projection rejected',
@@ -293,7 +315,10 @@ export function unsealOperationProjection(
   ) {
     throw new Error('OPERATION_RESULT_PII_INTEGRITY_MISMATCH');
   }
-  return inner;
+  return {
+    inner,
+    phoneCountryHint: typeof plaintext?.phoneCountryHint === 'string' ? plaintext.phoneCountryHint : undefined,
+  };
 }
 
 /** Logical receipt identity stays stable across encryption, erasure and key rotation. */
@@ -344,41 +369,44 @@ export function primaryPersonNameKey(raw: unknown): string | null {
   return fallback.length >= 2 ? fallback : null;
 }
 
-export function canonicalPhoneKeys(raw: unknown): string[] {
-  if (typeof raw !== 'string') return [];
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const out = new Set<string>();
-  const e164 = canonicalizeSuppressionValue('phone', trimmed);
-  if (e164) out.add(e164);
-  const wa = canonicalizeSuppressionValue('whatsapp', trimmed);
-  if (wa && wa.startsWith('+')) out.add(wa);
-  const platform = normalizePlatformPhone(trimmed);
-  if (platform) out.add(platform);
-  const digits = trimmed.replace(/\D/gu, '');
-  if (digits.length >= 7 && digits.length <= 15) {
-    out.add(`digits:${digits}`);
-  }
-  return [...out];
-}
-
 export function canonicalHandleKey(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.normalize('NFKC').trim();
-  if (!trimmed || trimmed.length > 1024) return null;
+  if (!trimmed || trimmed.length > 2048) return null;
   if (/^https?:\/\//iu.test(trimmed)) {
     try {
-      const parsed = new URL(trimmed);
-      const host = parsed.hostname.toLowerCase().replace(/^(?:www|m|mobile)\./u, '').replace(/\.$/u, '');
-      const path = parsed.pathname.replace(/\/+/gu, '/').replace(/\/+$/u, '').toLowerCase();
-      if (!host) return null;
-      return `https://${host}${path}`;
+      let parsed = new URL(trimmed);
+      if (parsed.hostname === 'web.archive.org' && !parsed.port && !parsed.username && !parsed.password) {
+        const archived = /^\/web\/\d{4,14}(?:[a-z]{1,8}_)?\/(https?:\/\/.+)$/iu.exec(parsed.pathname);
+        if (!archived) return null;
+        parsed = new URL(archived[1]! + parsed.search);
+      }
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.port || parsed.username || parsed.password) {
+        return null;
+      }
+      const host = parsed.hostname.toLowerCase().replace(/\.$/u, '');
+      const path = parsed.pathname.replace(/\/+$/u, '');
+      if (/^(?:(?:www|m|mobile|[a-z]{2,3})\.)?linkedin\.com$/u.test(host) &&
+          /^\/in\/[a-z0-9_%.-]+$/iu.test(path)) {
+        return `https://linkedin.com${path.toLowerCase()}`;
+      }
+      // Keep identity-bearing queries (for example Facebook's /profile.php?id=).
+      const commonHost = /^(?:www|m|mobile)\.(linkedin\.com|xing\.com|facebook\.com|instagram\.com|x\.com|twitter\.com|tiktok\.com|vk\.com|youtube\.com)$/u.exec(host)?.[1] ?? host;
+      parsed.searchParams.sort();
+      return `https://${commonHost}${path}${parsed.search}`;
     } catch {
-      return trimmed.toLowerCase();
+      return null;
     }
   }
-  const normalized = trimmed.replace(/^@+/u, '').replace(/\s+/gu, ' ').trim().toLowerCase();
+  const normalized = trimmed.replace(/^@+/u, '').trim().toLowerCase();
   return normalized.length >= 2 ? normalized : null;
+}
+
+function typedHandleKey(raw: unknown, type?: string): string | null {
+  const key = canonicalHandleKey(raw);
+  if (!key) return null;
+  if (key.startsWith('https://')) return key;
+  return type ? `account:${type}:${key}` : null;
 }
 
 function addEmailsFromText(text: unknown, emails: Set<string>): void {
@@ -389,52 +417,53 @@ function addEmailsFromText(text: unknown, emails: Set<string>): void {
   }
 }
 
-function addPhonesFromText(text: unknown, phones: Set<string>): void {
-  if (typeof text !== 'string') return;
-  for (const match of text.matchAll(TEXT_PHONE_RE)) {
-    for (const key of canonicalPhoneKeys(match[0])) {
-      phones.add(key);
-    }
-  }
+function directoryPhoneCountry(hint: unknown, address: unknown): string | undefined {
+  const country = asRecord(address)?.country;
+  return resolveCompanyPhoneCountryHint({
+    country: typeof hint === 'string' ? hint : undefined,
+    fallbackCountry: typeof country === 'string' ? country : undefined,
+  });
 }
 
 export function extractRawSubjectKeysFromProjection(
   innerProjection: GenericOperationProjection,
+  phoneCountryHint?: string,
 ): Array<{ readonly subjectKind: OperationPiiSubjectKind; readonly rawKey: string }> {
-  const names = new Set<string>();
   const emails = new Set<string>();
   const phones = new Set<string>();
+  const inlinePhones = new Set<string>();
   const handles = new Set<string>();
 
-  const addName = (value: unknown) => {
-    for (const key of canonicalPersonNameKeys(value)) names.add(key);
-  };
   const addEmail = (value: unknown) => {
     if (typeof value !== 'string') return;
     const canonical = canonicalizeSuppressionValue('email', value);
     if (canonical) emails.add(canonical);
   };
-  const addPhone = (value: unknown) => {
-    for (const key of canonicalPhoneKeys(value)) {
-      phones.add(key);
-    }
+  const addPhone = (value: unknown, ext?: unknown, country = phoneCountryHint) => {
+    const phone = operationPhone(value, ext, country);
+    if (phone) phones.add(operationPhoneKey(phone));
+    const inline = inlineOperationPhone(value, ext, country);
+    if (inline) inlinePhones.add(operationPhoneKey(inline));
   };
-  const addHandle = (value: unknown) => {
-    const key = canonicalHandleKey(value);
+  const addPhonesFromText = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    for (const match of value.matchAll(TEXT_PHONE_RE)) addPhone(match[0]);
+  };
+  const addHandle = (value: unknown, type?: string) => {
+    const key = typedHandleKey(value, type);
     if (key) handles.add(key);
-    if (typeof value === 'string') {
-      const waE164 = canonicalizeSuppressionValue('whatsapp', value);
-      if (waE164 && waE164.startsWith('+')) {
-        for (const key2 of canonicalPhoneKeys(waE164)) phones.add(key2);
-      }
-    }
+    addPhone(value, undefined, '');
+  };
+  const addTextHandles = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    for (const match of value.matchAll(TEXT_URL_RE)) addHandle(match[0].replace(/[),.;]+$/u, ''));
   };
 
   if (innerProjection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA) {
     const draft = asRecord(innerProjection.data)?.draftJson;
     if (!isRedactedRepairDraftProjection(innerProjection)) {
       addEmailsFromText(draft, emails);
-      addPhonesFromText(draft, phones);
+      addPhonesFromText(draft);
     }
   } else if (innerProjection.schema === 'contact-decision-makers/v1') {
     const dataWrap = asRecord(innerProjection.data);
@@ -445,11 +474,10 @@ export function extractRawSubjectKeysFromProjection(
     for (const entry of people) {
       const p = asRecord(entry);
       if (!p) continue;
-      addName(p.fullName);
       addEmail(p.email);
       addPhone(p.phone);
       addEmailsFromText(p.evidence, emails);
-      addPhonesFromText(p.evidence, phones);
+      addPhonesFromText(p.evidence);
     }
   } else if (innerProjection.schema === 'discovery-extract-directory-members/v1') {
     const dataWrap = asRecord(innerProjection.data);
@@ -460,20 +488,20 @@ export function extractRawSubjectKeysFromProjection(
     for (const memberEntry of members) {
       const member = asRecord(memberEntry);
       if (!member) continue;
+      const country = directoryPhoneCountry(member.phoneCountryHint, member.address);
       const contacts = Array.isArray(member.contacts) ? member.contacts : [];
       for (const contactEntry of contacts) {
         const c = asRecord(contactEntry);
         if (!c) continue;
-        addName(c.fullName);
         addEmail(c.email);
-        addPhone(c.phone);
+        addPhone(c.phone, undefined, country);
       }
       const channels = Array.isArray(member.channels) ? member.channels : [];
       for (const channelEntry of channels) {
         const ch = asRecord(channelEntry);
         if (!ch) continue;
         if (ch.channel === 'email') addEmail(ch.value);
-        else if (ch.channel === 'phone') addPhone(ch.value);
+        else if (ch.channel === 'phone') addPhone(ch.value, undefined, country);
       }
     }
   } else if (innerProjection.schema === 'discovery-extract-page-person-contacts/v1') {
@@ -485,24 +513,23 @@ export function extractRawSubjectKeysFromProjection(
     for (const personEntry of people) {
       const p = asRecord(personEntry);
       if (!p) continue;
-      addName(p.fullName);
       addEmail(p.email);
       const phoneList = Array.isArray(p.phones) ? p.phones : [];
       for (const phEntry of phoneList) {
         const ph = asRecord(phEntry);
-        if (ph) addPhone(ph.value);
+        if (ph) addPhone(ph.value, ph.phoneExt);
       }
       if (p.whatsapp) {
         addPhone(p.whatsapp);
-        addHandle(p.whatsapp);
+        addHandle(p.whatsapp, 'whatsapp');
       }
-      if (p.linkedin) addHandle(p.linkedin);
-      if (p.xing) addHandle(p.xing);
+      if (p.linkedin) addHandle(p.linkedin, 'linkedin');
+      if (p.xing) addHandle(p.xing, 'xing');
       const additional = Array.isArray(p.additionalPoints) ? p.additionalPoints : [];
       for (const ptEntry of additional) {
         const pt = asRecord(ptEntry);
         if (!pt) continue;
-        addHandle(pt.value);
+        addHandle(pt.value, typeof pt.type === 'string' ? pt.type : undefined);
         addPhone(pt.value);
       }
     }
@@ -512,10 +539,10 @@ export function extractRawSubjectKeysFromProjection(
       if (!item) continue;
       if (item.channel === 'email') addEmail(item.value);
       else if (item.channel === 'phone' || item.channel === 'whatsapp') {
-        addPhone(item.value);
-        addHandle(item.value);
+        addPhone(item.value, item.phoneExt);
+        addHandle(item.value, typeof item.channel === 'string' ? item.channel : undefined);
       } else {
-        addHandle(item.value);
+        addHandle(item.value, typeof item.channel === 'string' ? item.channel : undefined);
       }
     }
     const unclearItems = Array.isArray(modelData?.unclearItems) ? modelData.unclearItems : [];
@@ -523,10 +550,10 @@ export function extractRawSubjectKeysFromProjection(
       const item = asRecord(itemEntry);
       if (!item) continue;
       if (item.kind === 'phone' || item.kind === 'whatsapp') {
-        addPhone(item.value);
-        addHandle(item.value);
+        addPhone(item.value, item.phoneExt);
+        addHandle(item.value, item.kind === 'whatsapp' ? 'whatsapp' : undefined);
       } else {
-        addHandle(item.value);
+        addHandle(item.value, item.kind === 'whatsapp' ? 'whatsapp' : undefined);
       }
     }
   } else if (
@@ -543,17 +570,18 @@ export function extractRawSubjectKeysFromProjection(
       if (!hit) continue;
       addHandle(hit.url);
       if (typeof hit.title === 'string') {
-        const leadingName = hit.title.split(SOCIAL_TITLE_SPLIT_RE)[0]?.trim();
-        addName(leadingName);
         addEmailsFromText(hit.title, emails);
-        addPhonesFromText(hit.title, phones);
+        addPhonesFromText(hit.title);
+        addTextHandles(hit.title);
       }
       addEmailsFromText(hit.snippet, emails);
-      addPhonesFromText(hit.snippet, phones);
+      addPhonesFromText(hit.snippet);
+      addTextHandles(hit.snippet);
       if (Array.isArray(hit.highlights)) {
         for (const h of hit.highlights) {
           addEmailsFromText(h, emails);
-          addPhonesFromText(h, phones);
+          addPhonesFromText(h);
+          addTextHandles(h);
         }
       }
     }
@@ -564,23 +592,34 @@ export function extractRawSubjectKeysFromProjection(
     if (payload) {
       addHandle(payload.url);
       addEmailsFromText(payload.text, emails);
-      addPhonesFromText(payload.text, phones);
+      addPhonesFromText(payload.text);
+      addTextHandles(payload.text);
     }
   }
 
   const refs: Array<{ readonly subjectKind: OperationPiiSubjectKind; readonly rawKey: string }> = [];
-  for (const key of names) refs.push({ subjectKind: 'person_name', rawKey: key });
   for (const key of emails) refs.push({ subjectKind: 'email', rawKey: key });
   for (const key of phones) refs.push({ subjectKind: 'phone', rawKey: key });
+  for (const key of inlinePhones) refs.push({ subjectKind: 'phone', rawKey: `inline:${key}` });
   for (const key of handles) refs.push({ subjectKind: 'handle', rawKey: key });
+  if (isDigestOnlyPageProjection(innerProjection)) {
+    const digests = pageLegacyDigestEntries(innerProjection);
+    for (const digest of digests) refs.push({ subjectKind: 'handle', rawKey: legacyDigestKey(digest) });
+  }
   return refs;
 }
 
 export function extractOperationProjectionSubjectRefs(
   innerProjection: GenericOperationProjection,
   workspaceId: string,
+  phoneCountryHint?: string,
 ): OperationPiiSubjectRef[] {
-  const rawRefs = extractRawSubjectKeysFromProjection(innerProjection);
+  const rawRefs = extractRawSubjectKeysFromProjection(innerProjection, phoneCountryHint);
+  for (const { subjectKind, rawKey } of [...rawRefs]) {
+    if (subjectKind === 'phone' && rawKey.startsWith('+') && rawKey.includes(';ext=')) {
+      rawRefs.push({ subjectKind, rawKey: operationPhoneFromKey(rawKey).value });
+    }
+  }
   const seen = new Set<string>();
   const out: OperationPiiSubjectRef[] = [];
   for (const ref of rawRefs) {
@@ -614,46 +653,23 @@ export function buildPersonPiiTarget(input: PersonPiiTargetInput): NormalizedPer
   }
 
   const emails = new Set<string>();
-  const rawEmailsForSubstring: string[] = [];
   for (const raw of input.emails ?? []) {
     const canonical = canonicalizeSuppressionValue('email', raw);
     if (canonical) {
       emails.add(canonical);
-      rawEmailsForSubstring.push(canonical);
     }
   }
 
   const phones = new Set<string>();
-  const phoneDigits = new Set<string>();
-  const rawPhonesForSubstring: string[] = [];
   for (const raw of input.phones ?? []) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const keys = canonicalPhoneKeys(trimmed);
-    for (const key of keys) {
-      phones.add(key);
-      if (key.startsWith('digits:')) {
-        phoneDigits.add(key.slice('digits:'.length));
-      } else {
-        const d = key.replace(/\D/gu, '');
-        if (d.length >= 7) phoneDigits.add(d);
-      }
-    }
-    if (keys.length > 0) rawPhonesForSubstring.push(trimmed);
+    const phone = typeof raw === 'string' ? operationPhone(raw) : operationPhone(raw.value, raw.phoneExt);
+    if (phone) phones.add(operationPhoneKey(phone));
   }
-
+  const phoneChannels = new Set((input.phoneChannels ?? []).map(operationPhoneKey));
   const handles = new Set<string>();
   for (const raw of input.handles ?? []) {
-    const key = canonicalHandleKey(raw);
+    const key = typeof raw === 'string' ? typedHandleKey(raw) : typedHandleKey(raw.value, raw.type);
     if (key) handles.add(key);
-    const waE164 = canonicalizeSuppressionValue('whatsapp', raw);
-    if (waE164 && waE164.startsWith('+')) {
-      for (const pk of canonicalPhoneKeys(waE164)) {
-        phones.add(pk);
-        const d = pk.replace(/\D/gu, '');
-        if (d.length >= 7) phoneDigits.add(d);
-      }
-    }
   }
 
   return {
@@ -661,11 +677,10 @@ export function buildPersonPiiTarget(input: PersonPiiTargetInput): NormalizedPer
     rawNameFolded,
     emails,
     phones,
-    phoneDigits,
+    phoneChannels,
+    ambiguousInlinePhones: input.ambiguousInlinePhones ?? new Set(),
     handles,
     rawNamesForSubstring,
-    rawEmailsForSubstring,
-    rawPhonesForSubstring,
   };
 }
 
@@ -674,6 +689,7 @@ export function isPersonPiiTargetEmpty(target: NormalizedPersonPiiTarget): boole
     target.nameKeys.size === 0 &&
     target.emails.size === 0 &&
     target.phones.size === 0 &&
+    target.phoneChannels.size === 0 &&
     target.handles.size === 0
   );
 }
@@ -699,7 +715,21 @@ export function buildPersonPiiBlindKeyCandidates(
   };
   for (const k of target.nameKeys) push('person_name', k);
   for (const k of target.emails) push('email', k);
-  for (const k of target.phones) push('phone', k);
+  for (const k of target.phones) {
+    push('phone', k);
+    if (k.includes(';ext=')) {
+      push('phone', `inline:${k}`);
+      push('phone', operationPhoneFromKey(k).value);
+    }
+  }
+  for (const k of target.phoneChannels) {
+    push('phone', operationPhoneFromKey(k).value);
+    if (k.includes(';ext=')) push('phone', `inline:${k}`);
+  }
+  const digests = buildTargetUnsaltedLegacyDigests(target);
+  for (const digest of [...digests.person, ...digests.channel, ...digests.field]) {
+    push('handle', legacyDigestKey(digest));
+  }
   for (const k of target.handles) push('handle', k);
   return out;
 }
@@ -720,44 +750,49 @@ function matchesTargetEmail(raw: unknown, target: NormalizedPersonPiiTarget): bo
   return canonical !== null && target.emails.has(canonical);
 }
 
-function matchesTargetPhone(raw: unknown, target: NormalizedPersonPiiTarget): boolean {
-  if (typeof raw !== 'string' || (target.phones.size === 0 && target.phoneDigits.size === 0)) {
-    return false;
-  }
-  for (const key of canonicalPhoneKeys(raw)) {
-    if (target.phones.has(key)) return true;
-  }
-  const digits = raw.replace(/\D/gu, '');
-  return digits.length >= 7 && target.phoneDigits.has(digits);
+function matchesTargetPhone(
+  raw: unknown, target: NormalizedPersonPiiTarget, ext?: unknown, country?: string,
+): boolean {
+  if (!target.phones.size) return false;
+  const phone = operationPhone(raw, ext, country);
+  if (phone && target.phones.has(operationPhoneKey(phone))) return true;
+  const inline = inlineOperationPhone(raw, ext, country);
+  return !!inline && target.phones.has(operationPhoneKey(inline)) &&
+    (!phone || !target.ambiguousInlinePhones.has(phone.value));
 }
 
-function matchesTargetHandle(raw: unknown, target: NormalizedPersonPiiTarget): boolean {
-  if (typeof raw !== 'string') return false;
-  if (target.handles.size > 0) {
-    const key = canonicalHandleKey(raw);
-    if (key && target.handles.has(key)) return true;
-  }
-  return matchesTargetPhone(raw, target);
+function removesPhoneField(
+  raw: unknown, target: NormalizedPersonPiiTarget, ext?: unknown, country?: string,
+): boolean {
+  if (!target.phoneChannels.size) return false;
+  const phone = operationPhone(raw, ext, country);
+  if (phone && target.phoneChannels.has(phone.value)) return true;
+  const inline = inlineOperationPhone(raw, ext, country);
+  return !!inline && target.phoneChannels.has(operationPhoneKey(inline)) &&
+    (!phone || !target.ambiguousInlinePhones.has(phone.value));
 }
 
-function textMatchesTarget(raw: unknown, target: NormalizedPersonPiiTarget): boolean {
+function matchesTargetHandle(raw: unknown, target: NormalizedPersonPiiTarget, type?: string): boolean {
+  const key = typedHandleKey(raw, type);
+  return !!key && target.handles.has(key);
+}
+
+function textMatchesTarget(raw: unknown, target: NormalizedPersonPiiTarget, country?: string): boolean {
   if (typeof raw !== 'string' || !raw.trim()) return false;
-  const lower = raw.normalize('NFKC').toLowerCase();
-  for (const email of target.rawEmailsForSubstring) {
-    if (lower.includes(email)) return true;
+  for (const match of raw.matchAll(TEXT_EMAIL_RE)) {
+    if (matchesTargetEmail(match[0], target)) return true;
   }
-  if (target.phoneDigits.size > 0) {
+  if (target.phones.size) {
     for (const match of raw.matchAll(TEXT_PHONE_RE)) {
-      if (matchesTargetPhone(match[0], target)) return true;
-    }
-    const compactDigits = raw.replace(/\D/gu, '');
-    for (const digits of target.phoneDigits) {
-      if (digits.length >= 8 && compactDigits.includes(digits)) return true;
+      if (matchesTargetPhone(match[0], target, undefined, country)) return true;
     }
   }
-  for (const handle of target.handles) {
-    if (handle.length >= 6 && lower.includes(handle)) return true;
+  if (target.handles.size) {
+    for (const match of raw.matchAll(TEXT_URL_RE)) {
+      if (matchesTargetHandle(match[0].replace(/[),.;]+$/u, ''), target)) return true;
+    }
   }
+  const lower = raw.normalize('NFKC').toLowerCase();
   for (const name of target.rawNameFolded) {
     if (name.length >= 3 && lower.includes(name)) return true;
   }
@@ -768,60 +803,106 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-function buildTargetUnsaltedLegacyDigests(target: NormalizedPersonPiiTarget): {
-  readonly nameSha256s: ReadonlySet<string>;
-  readonly channelSha256s: ReadonlySet<string>;
-} {
-  const nameSha256s = new Set<string>();
-  for (const raw of target.rawNamesForSubstring) {
-    const norm = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
-    nameSha256s.add(sha256Hex(`person_name:${norm}`));
-  }
-  const channelSha256s = new Set<string>();
-  for (const email of target.emails) {
-    channelSha256s.add(sha256Hex(`email:${email}`));
-    channelSha256s.add(sha256Hex(`company:email:${email}|`));
-  }
-  for (const phone of target.phones) {
-    if (phone.startsWith('digits:')) continue;
-    for (const pt of ['mobile', 'landline', 'toll_free', 'voip', 'unknown']) {
-      channelSha256s.add(sha256Hex(`phone:${phone}|${pt}|`));
+function legacyDigestKey(hash: string): string {
+  return `legacy-digest:${hash}`;
+}
+
+function pageLegacyDigestEntries(projection: GenericOperationProjection): string[] {
+  const page = asRecord(asRecord(asRecord(asRecord(projection.data)?.result)?.data)?.data);
+  const hashes: string[] = [];
+  if (Array.isArray(page?.personDigests)) {
+    for (const entry of page.personDigests) {
+      const channels = asRecord(entry)?.channelDigests;
+      if (Array.isArray(channels)) hashes.push(...channels.filter((hash): hash is string => typeof hash === 'string'));
     }
-    channelSha256s.add(sha256Hex(`whatsapp:${phone.toLowerCase()}`));
-    channelSha256s.add(sha256Hex(`company:phone:${phone.toLowerCase()}|`));
-    channelSha256s.add(sha256Hex(`company:whatsapp:${phone.toLowerCase()}|`));
-    channelSha256s.add(sha256Hex(`unclear:phone:${phone.toLowerCase()}|`));
-    channelSha256s.add(sha256Hex(`unclear:whatsapp:${phone.toLowerCase()}|`));
+  }
+  for (const entries of [page?.companyItemDigests, page?.unclearItemDigests]) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const hash = asRecord(entry)?.valueSha256;
+      if (typeof hash === 'string') hashes.push(hash);
+    }
+  }
+  return hashes;
+}
+
+function buildTargetUnsaltedLegacyDigests(target: NormalizedPersonPiiTarget) {
+  const names = new Set<string>();
+  const person = new Set<string>();
+  const channel = new Set<string>();
+  const field = new Set<string>();
+  for (const raw of target.rawNamesForSubstring) {
+    names.add(sha256Hex(`person_name:${normalizeNameFallbackKey(raw)}`));
+  }
+  for (const email of target.emails) {
+    person.add(sha256Hex(`email:${email}`));
+    channel.add(sha256Hex(`company:email:${email}|`));
+  }
+  const addPhone = (key: string, hashes: Set<string>) => {
+    const { value, phoneExt = '' } = operationPhoneFromKey(key);
+    for (const type of ['mobile', 'landline', 'toll_free', 'voip', 'unknown']) {
+      hashes.add(sha256Hex(`phone:${value}|${type}|${phoneExt}`));
+    }
+    if (!phoneExt) hashes.add(sha256Hex(`whatsapp:${value}`));
+  };
+  for (const key of target.phones) addPhone(key, person);
+  for (const key of target.phoneChannels) {
+    addPhone(key, field);
+    const { value, phoneExt = '' } = operationPhoneFromKey(key);
+    channel.add(sha256Hex(`company:phone:${value}|${phoneExt}`));
+    channel.add(sha256Hex(`unclear:phone:${value}|${phoneExt}`));
+    if (!phoneExt) {
+      channel.add(sha256Hex(`company:whatsapp:${value}|`));
+      channel.add(sha256Hex(`unclear:whatsapp:${value}|`));
+    }
   }
   for (const handle of target.handles) {
-    for (const prefix of [
-      'whatsapp',
-      'linkedin',
-      'xing',
-      'wechat',
-      'telegram',
-      'line',
-      'zalo',
-      'viber',
-      'kakao',
-      'instagram',
-      'facebook',
-      'x',
-      'tiktok',
-      'vk',
-    ]) {
-      channelSha256s.add(sha256Hex(`${prefix}:${handle}`));
-      channelSha256s.add(sha256Hex(`company:${prefix}:${handle}|`));
+    if (handle.startsWith('account:')) {
+      const group = /^account:([^:]+):(.+)$/u.exec(handle);
+      if (group) {
+        const [, type, value] = group;
+        person.add(sha256Hex(`${type}:${value}`));
+        channel.add(sha256Hex(`company:${type}:${value}|`));
+      }
+      continue;
     }
-    channelSha256s.add(sha256Hex(`unclear:im:${handle}|`));
-    channelSha256s.add(sha256Hex(`unclear:social:${handle}|`));
+    const values = [handle];
+    if (handle.startsWith('https://')) values.push(handle.replace('https://', 'https://www.'));
+    for (const value of values) {
+      for (const prefix of ['whatsapp', 'linkedin', 'xing', 'wechat', 'telegram', 'line',
+        'zalo', 'viber', 'kakao', 'instagram', 'facebook', 'x', 'tiktok', 'vk']) {
+        person.add(sha256Hex(`${prefix}:${value}`));
+        channel.add(sha256Hex(`company:${prefix}:${value}|`));
+      }
+      channel.add(sha256Hex(`unclear:im:${value}|`));
+      channel.add(sha256Hex(`unclear:social:${value}|`));
+    }
   }
-  return { nameSha256s, channelSha256s };
+  return { names, person, channel, field };
+}
+
+function stripPhone<T extends {
+  phone?: string; phoneType?: string; phoneExt?: string;
+}>(contact: T): T {
+  const next = { ...contact };
+  delete next.phone;
+  delete next.phoneType;
+  delete next.phoneExt;
+  return next;
+}
+
+function matchesChannel(
+  kind: string, value: unknown, target: NormalizedPersonPiiTarget, ext?: unknown, country?: string,
+): boolean {
+  if (kind === 'email') return matchesTargetEmail(value, target);
+  if (kind === 'phone' || kind === 'whatsapp') return removesPhoneField(value, target, ext, country);
+  return removesPhoneField(value, target, ext) || matchesTargetHandle(value, target, kind);
 }
 
 export function scrubOperationProjectionForTarget(
   innerProjection: GenericOperationProjection,
   target: NormalizedPersonPiiTarget,
+  phoneCountryHint?: string,
 ): ScrubOperationProjectionResult {
   if (isPersonPiiTargetEmpty(target)) {
     return { changed: false, scrubbed: innerProjection, removedItems: 0 };
@@ -832,7 +913,7 @@ export function scrubOperationProjectionForTarget(
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
     }
     const data = asRecord(innerProjection.data);
-    if (!data || !textMatchesTarget(data.draftJson, target)) {
+    if (!data || !textMatchesTarget(data.draftJson, target, phoneCountryHint)) {
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
     }
     const rawStr = typeof data.draftJson === 'string' ? data.draftJson : '';
@@ -882,18 +963,24 @@ export function scrubOperationProjectionForTarget(
       const matched =
         matchesTargetName(person.full_name, target) ||
         matchesTargetEmail(person.email, target) ||
-        matchesTargetPhone(person.phone, target);
+        matchesTargetPhone(person.phone, target, undefined, phoneCountryHint);
       if (matched) {
         removedItems += 1;
         changed = true;
         continue;
       }
-      if (person.evidence && textMatchesTarget(person.evidence, target)) {
+      const kept = removesPhoneField(person.phone, target, undefined, phoneCountryHint)
+        ? stripPhone(person) : person;
+      if (kept !== person) {
         changed = true;
-        const { evidence: _dropped, ...rest } = person;
+        removedItems++;
+      }
+      if (kept.evidence && textMatchesTarget(kept.evidence, target, phoneCountryHint)) {
+        changed = true;
+        const { evidence: _dropped, ...rest } = kept;
         keptPeople.push(rest);
       } else {
-        keptPeople.push(person);
+        keptPeople.push(kept);
       }
     }
     if (!changed) {
@@ -935,28 +1022,27 @@ export function scrubOperationProjectionForTarget(
     let removedItems = 0;
     let changed = false;
     const nextMembers = restored.data.members.map((member) => {
-      const nextContacts = member.contacts.filter((contact) => {
-        const matched =
-          matchesTargetName(contact.fullName, target) ||
-          matchesTargetEmail(contact.email, target) ||
-          matchesTargetPhone(contact.phone, target);
-        if (matched) {
-          removedItems += 1;
+      const country = directoryPhoneCountry(member.phone_country_hint, member.address);
+      const nextContacts = member.contacts.flatMap((contact) => {
+        if (matchesTargetName(contact.fullName, target) ||
+            matchesTargetEmail(contact.email, target) ||
+            matchesTargetPhone(contact.phone, target, undefined, country)) {
+          removedItems++;
           changed = true;
-          return false;
+          return [];
         }
-        return true;
+        if (removesPhoneField(contact.phone, target, undefined, country)) {
+          removedItems++;
+          changed = true;
+          return [stripPhone(contact)];
+        }
+        return [contact];
       });
       const nextChannels = member.channels.filter((channel) => {
-        const matched =
-          (channel.channel === 'email' && matchesTargetEmail(channel.value, target)) ||
-          (channel.channel === 'phone' && matchesTargetPhone(channel.value, target));
-        if (matched) {
-          removedItems += 1;
-          changed = true;
-          return false;
-        }
-        return true;
+        if (!matchesChannel(channel.channel, channel.value, target, undefined, country)) return true;
+        removedItems++;
+        changed = true;
+        return false;
       });
       return { ...member, contacts: nextContacts, channels: nextChannels };
     });
@@ -1040,20 +1126,22 @@ export function scrubOperationProjectionForTarget(
     let changed = false;
 
     if (restored.data.replay_redacted && restored.data.digests) {
-      const { nameSha256s, channelSha256s } = buildTargetUnsaltedLegacyDigests(target);
-      const nextPersonDigests = restored.data.digests.people.filter((entry) => {
-        const matched =
-          nameSha256s.has(entry.nameSha256) ||
-          entry.channelDigests.some((h) => channelSha256s.has(h));
-        if (matched) {
-          removedItems += 1;
+      const { names, person, channel, field } = buildTargetUnsaltedLegacyDigests(target);
+      const nextPersonDigests = restored.data.digests.people.flatMap((entry) => {
+        if (names.has(entry.nameSha256) || entry.channelDigests.some((hash) => person.has(hash))) {
+          removedItems++;
           changed = true;
-          return false;
+          return [];
         }
-        return true;
+        const channelDigests = entry.channelDigests.filter((hash) => !field.has(hash));
+        const removed = entry.channelDigests.length - channelDigests.length;
+        if (!removed) return [entry];
+        removedItems += removed;
+        changed = true;
+        return [{ ...entry, channelDigests, channelCount: entry.channelCount - removed }];
       });
       const nextCompanyDigests = restored.data.digests.company_items.filter((entry) => {
-        if (channelSha256s.has(entry.valueSha256)) {
+        if (channel.has(entry.valueSha256)) {
           removedItems += 1;
           changed = true;
           return false;
@@ -1061,7 +1149,7 @@ export function scrubOperationProjectionForTarget(
         return true;
       });
       const nextUnclearDigests = restored.data.digests.unclear_items.filter((entry) => {
-        if (channelSha256s.has(entry.valueSha256)) {
+        if (channel.has(entry.valueSha256)) {
           removedItems += 1;
           changed = true;
           return false;
@@ -1085,6 +1173,7 @@ export function scrubOperationProjectionForTarget(
             summary: {
               ...restored.data.summary,
               verified_people: nextPersonDigests.length,
+              accepted_person_items: nextPersonDigests.reduce((sum, entry) => sum + entry.channelCount, 0),
               accepted_company_items: nextCompanyDigests.length,
               unclear_items: nextUnclearDigests.length,
             },
@@ -1094,46 +1183,50 @@ export function scrubOperationProjectionForTarget(
       return { changed: true, scrubbed, removedItems };
     }
 
-    const nextPeople = restored.data.people.filter((person) => {
+    const nextPeople = restored.data.people.flatMap((person) => {
       const matched =
         matchesTargetName(person.fullName, target) ||
         matchesTargetEmail(person.email, target) ||
-        person.phones.some((ph) => matchesTargetPhone(ph.value, target)) ||
-        matchesTargetHandle(person.whatsapp, target) ||
-        matchesTargetHandle(person.linkedin, target) ||
-        matchesTargetHandle(person.xing, target) ||
-        person.additionalPoints.some((pt) => matchesTargetHandle(pt.value, target));
+        person.phones.some((ph) => matchesTargetPhone(ph.value, target, ph.phoneExt, phoneCountryHint)) ||
+        matchesTargetPhone(person.whatsapp, target) ||
+        matchesTargetHandle(person.whatsapp, target, 'whatsapp') ||
+        matchesTargetHandle(person.linkedin, target, 'linkedin') ||
+        matchesTargetHandle(person.xing, target, 'xing') ||
+        person.additionalPoints.some((pt) =>
+          matchesTargetHandle(pt.value, target, pt.type) || matchesTargetPhone(pt.value, target));
       if (matched) {
-        removedItems += 1;
+        removedItems++;
         changed = true;
-        return false;
+        return [];
       }
-      return true;
+      const phones = person.phones.filter((ph) => !removesPhoneField(ph.value, target, ph.phoneExt, phoneCountryHint));
+      const additionalPoints = person.additionalPoints.filter((pt) => !removesPhoneField(pt.value, target));
+      const removeWhatsapp = removesPhoneField(person.whatsapp, target);
+      const removed = person.phones.length - phones.length +
+        person.additionalPoints.length - additionalPoints.length + Number(removeWhatsapp);
+      if (!removed) return [person];
+      removedItems += removed;
+      changed = true;
+      const next = { ...person, phones, additionalPoints };
+      if (removeWhatsapp) {
+        delete next.whatsapp;
+        delete next.whatsappAlsoCompanyHotline;
+      }
+      return [next];
     });
     const nextCompanyItems = restored.data.company_items.filter((item) => {
-      const matched =
-        (item.channel === 'email' && matchesTargetEmail(item.value, target)) ||
-        ((item.channel === 'phone' || item.channel === 'whatsapp') &&
-          matchesTargetPhone(item.value, target)) ||
-        matchesTargetHandle(item.value, target);
-      if (matched) {
-        removedItems += 1;
-        changed = true;
-        return false;
-      }
-      return true;
+      if (!matchesChannel(item.channel, item.value, target, item.phoneExt, phoneCountryHint)) return true;
+      removedItems++;
+      changed = true;
+      return false;
     });
     const nextUnclearItems = restored.data.unclear_items.filter((item) => {
-      const matched =
-        ((item.kind === 'phone' || item.kind === 'whatsapp') &&
-          matchesTargetPhone(item.value, target)) ||
-        matchesTargetHandle(item.value, target);
-      if (matched) {
-        removedItems += 1;
-        changed = true;
-        return false;
-      }
-      return true;
+      if (!matchesChannel(item.kind, item.value, target, item.phoneExt, phoneCountryHint) &&
+          !matchesTargetPhone(item.value, target, item.phoneExt,
+            item.kind === 'phone' || item.kind === 'whatsapp' ? phoneCountryHint : undefined)) return true;
+      removedItems++;
+      changed = true;
+      return false;
     });
     if (!changed) {
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
@@ -1184,23 +1277,32 @@ export function scrubOperationProjectionForTarget(
     }
     let removedItems = 0;
     let changed = false;
-    const nextResults = payload.results.filter((entry) => {
+    const nextResults = payload.results.flatMap((entry) => {
       const hit = asRecord(entry);
-      if (!hit) return true;
+      if (!hit) return [entry];
       const leadingName =
         typeof hit.title === 'string' ? hit.title.split(SOCIAL_TITLE_SPLIT_RE)[0]?.trim() : undefined;
-      const matched =
-        matchesTargetHandle(hit.url, target) ||
-        matchesTargetName(leadingName, target) ||
-        textMatchesTarget(hit.title, target) ||
-        textMatchesTarget(hit.snippet, target) ||
-        (Array.isArray(hit.highlights) && hit.highlights.some((h) => textMatchesTarget(h, target)));
-      if (matched) {
-        removedItems += 1;
+      if (matchesTargetHandle(hit.url, target) || matchesTargetName(leadingName, target)) {
+        removedItems++;
         changed = true;
-        return false;
+        return [];
       }
-      return true;
+      const next = { ...hit };
+      for (const field of ['title', 'snippet'] as const) {
+        if (!textMatchesTarget(hit[field], target)) continue;
+        delete next[field];
+        removedItems++;
+        changed = true;
+      }
+      if (Array.isArray(hit.highlights)) {
+        const kept = hit.highlights.filter((highlight) => !textMatchesTarget(highlight, target));
+        if (kept.length !== hit.highlights.length) {
+          removedItems += hit.highlights.length - kept.length;
+          next.highlights = kept;
+          changed = true;
+        }
+      }
+      return [next];
     });
     if (!changed) {
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
@@ -1222,20 +1324,15 @@ export function scrubOperationProjectionForTarget(
     if (!toolEnvelope || !toolResult || !payload) {
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
     }
-    const matched =
-      matchesTargetHandle(payload.url, target) || textMatchesTarget(payload.text, target);
-    if (!matched) {
+    const matchesProfile = matchesTargetHandle(payload.url, target);
+    if (!matchesProfile && !textMatchesTarget(payload.text, target)) {
       return { changed: false, scrubbed: innerProjection, removedItems: 0 };
     }
-    let redactedUrl = 'https://redacted.invalid/erased';
-    if (typeof payload.url === 'string') {
-      try {
-        redactedUrl = `${new URL(payload.url).origin}/redacted`;
-      } catch {
-        redactedUrl = 'https://redacted.invalid/erased';
-      }
-    }
-    const nextEnvelopeData = { ...payload, url: redactedUrl, text: '' };
+    const nextEnvelopeData = {
+      ...payload,
+      ...(matchesProfile ? { url: 'https://redacted.invalid/erased' } : {}),
+      text: '',
+    };
     const nextToolEnvelope = rebuildTypedToolEnvelope(toolEnvelope, nextEnvelopeData);
     const scrubbed = projectGenericOperationResult({
       kind: innerProjection.kind,
@@ -1248,47 +1345,22 @@ export function scrubOperationProjectionForTarget(
   return { changed: false, scrubbed: innerProjection, removedItems: 0 };
 }
 
-function canonicalStringifyForEnvelope(value: unknown): string {
-  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalStringifyForEnvelope).join(',')}]`;
-  }
-  const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec)
-    .filter((k) => rec[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringifyForEnvelope(rec[k])}`).join(',')}}`;
-}
-
 function rebuildTypedToolEnvelope(
   envelope: Record<string, unknown>,
   nextInnerData: Record<string, unknown>,
-): Record<string, unknown> {
-  // TypedProjectionEnvelope stores { schemaVersion, schema, data: { data, costCents, ... }, digest }.
-  if (
-    envelope.schemaVersion === 'typed-projection/v1' &&
-    typeof envelope.schema === 'string' &&
-    typeof envelope.digest === 'string'
-  ) {
-    const outerPayload = asRecord(envelope.data);
-    if (!outerPayload) return envelope;
-    const nextOuterPayload = { ...outerPayload, data: nextInnerData };
-    const base = {
-      schemaVersion: envelope.schemaVersion,
-      schema: envelope.schema,
-      data: nextOuterPayload,
-    };
-    const digest = createHash('sha256').update(canonicalStringifyForEnvelope(base), 'utf8').digest('hex');
-    return { ...base, digest };
-  }
-  return { ...envelope, data: nextInnerData };
+): unknown {
+  const before = asRecord(socialProjections.restore(envelope));
+  const rewritten = socialProjections.project(envelope.schema as TypedProjectionSchema, {
+    ...before,
+    data: nextInnerData,
+  });
+  return JSON.parse(JSON.stringify(rewritten)) as unknown;
 }
 
 export function scrubDirectoryCardContactsForTarget(
   payload: DirectoryCardContactsPayload,
   target: NormalizedPersonPiiTarget,
+  phoneCountryHint?: string,
 ): {
   readonly changed: boolean;
   readonly payload: DirectoryCardContactsPayload;
@@ -1299,35 +1371,56 @@ export function scrubDirectoryCardContactsForTarget(
   }
   let removedItems = 0;
   let changed = false;
-  const nextContacts = payload.contacts.filter((contact) => {
+  const nextContacts = payload.contacts.flatMap((contact) => {
     const matched =
       matchesTargetName(contact.fullName, target) ||
       matchesTargetEmail(contact.email, target) ||
-      matchesTargetPhone(contact.phone, target) ||
-      (contact.additionalPhones ?? []).some((ph) => matchesTargetPhone(ph.value, target)) ||
-      matchesTargetHandle(contact.whatsapp, target) ||
-      matchesTargetHandle(contact.linkedin, target) ||
-      matchesTargetHandle(contact.xing, target) ||
-      (contact.additionalPoints ?? []).some((pt) => matchesTargetHandle(pt.value, target));
+      matchesTargetPhone(contact.phone, target, contact.phoneExt, phoneCountryHint) ||
+      (contact.additionalPhones ?? []).some((ph) => matchesTargetPhone(ph.value, target, ph.phoneExt, phoneCountryHint)) ||
+      matchesTargetPhone(contact.whatsapp, target) ||
+      matchesTargetHandle(contact.whatsapp, target, 'whatsapp') ||
+      matchesTargetHandle(contact.linkedin, target, 'linkedin') ||
+      matchesTargetHandle(contact.xing, target, 'xing') ||
+      (contact.additionalPoints ?? []).some((pt) =>
+        matchesTargetHandle(pt.value, target, pt.type) || matchesTargetPhone(pt.value, target));
     if (matched) {
-      removedItems += 1;
+      removedItems++;
       changed = true;
-      return false;
+      return [];
     }
-    return true;
+    const next = { ...contact };
+    if (removesPhoneField(contact.phone, target, contact.phoneExt, phoneCountryHint)) {
+      delete next.phone;
+      delete next.phoneExt;
+      delete next.phoneType;
+      removedItems++;
+      changed = true;
+    }
+    const additionalPhones = contact.additionalPhones?.filter((ph) =>
+      !removesPhoneField(ph.value, target, ph.phoneExt, phoneCountryHint));
+    const additionalPoints = contact.additionalPoints?.filter((pt) => !removesPhoneField(pt.value, target));
+    if (contact.additionalPhones && additionalPhones?.length !== contact.additionalPhones.length) {
+      removedItems += contact.additionalPhones.length - (additionalPhones?.length ?? 0);
+      next.additionalPhones = additionalPhones;
+      changed = true;
+    }
+    if (contact.additionalPoints && additionalPoints?.length !== contact.additionalPoints.length) {
+      removedItems += contact.additionalPoints.length - (additionalPoints?.length ?? 0);
+      next.additionalPoints = additionalPoints;
+      changed = true;
+    }
+    if (removesPhoneField(contact.whatsapp, target)) {
+      delete next.whatsapp;
+      removedItems++;
+      changed = true;
+    }
+    return [next];
   });
   const nextChannels = payload.channels.filter((channel) => {
-    const matched =
-      (channel.channel === 'email' && matchesTargetEmail(channel.value, target)) ||
-      ((channel.channel === 'phone' || channel.channel === 'whatsapp') &&
-        matchesTargetPhone(channel.value, target)) ||
-      matchesTargetHandle(channel.value, target);
-    if (matched) {
-      removedItems += 1;
-      changed = true;
-      return false;
-    }
-    return true;
+    if (!matchesChannel(channel.channel, channel.value, target, channel.phoneExt, phoneCountryHint)) return true;
+    removedItems++;
+    changed = true;
+    return false;
   });
   if (!changed) {
     return { changed: false, payload, removedItems: 0 };

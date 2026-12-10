@@ -1,3 +1,4 @@
+import { resolveCompanyPhoneCountryHint } from '../company-channel-phone-guard';
 import { PublicHttpScope } from '../../adapters/public-http-pool';
 import {
   isContactSourceTimeout,
@@ -1396,7 +1397,7 @@ export class DecisionMakerProvider {
       target_roles?: string[];
       offering?: string;
     },
-    company?: { domain: string; name?: string },
+    company?: { domain: string; name?: string; country?: string },
   ): Promise<NonNullable<ExtractedPeople['people']>> {
     try {
       // 与 social_presence 共用的抽取入口（contact-extraction.ts）：prompt 骨架/durable schema
@@ -1411,7 +1412,12 @@ export class DecisionMakerProvider {
           ...(company?.name ? { companyName: company.name } : {}),
           ...(company?.domain ? { companyDomain: company.domain } : {}),
         },
-        ctx,
+        {
+          ...ctx,
+          piiPhoneCountryHint: company
+            ? resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain })
+            : undefined,
+        },
         sellerContext,
         this.deps.runtimeTelemetry,
       );

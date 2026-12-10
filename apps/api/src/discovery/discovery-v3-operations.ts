@@ -23,6 +23,7 @@ import {
   operationResultSha256,
   isRedactedRepairDraftProjection,
   isSealedOperationProjection,
+  readOperationProjection,
   unsealOperationProjection,
   sealOperationProjection,
 } from '../compliance/operation-result-pii';
@@ -365,7 +366,7 @@ async function bookUsage(
         ...machineFacts,
         ...promptTrace,
         ...webSearchUsageFacts,
-        ...(boundedWebSearch !== undefined
+        ...(boundedWebSearch !== undefined && !isPiiModelTaskId(row.action)
           ? { webSearch: boundedWebSearch }
           : typeof effectiveWebSearchRequests === 'number'
             ? {
@@ -466,8 +467,8 @@ async function persistReceipt(
     receipt.result &&
     isSealedOperationProjection(receipt.result)
   ) {
-    const inner = unsealOperationProjection(receipt.result, row.workspaceId);
-    const refs = extractOperationProjectionSubjectRefs(inner, row.workspaceId);
+    const { inner, phoneCountryHint } = readOperationProjection(receipt.result, row.workspaceId);
+    const refs = extractOperationProjectionSubjectRefs(inner, row.workspaceId, phoneCountryHint);
     if (refs.length > 0) {
       await tx.discoveryV3OperationPiiRef.createMany({
         data: refs.map((ref) => ({
@@ -754,11 +755,12 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
       }
       if (result && isSealedOperationProjection(result)) {
         await lockWorkspaceSuppressionPolicy(tx, command.workspaceId);
-        const inner = unsealOperationProjection(result, command.workspaceId);
-        const sanitized = await scrubNewOperationResult(tx, command.workspaceId, inner);
+        const { inner, phoneCountryHint } = readOperationProjection(result, command.workspaceId);
+        const sanitized = await scrubNewOperationResult(tx, command.workspaceId, inner, phoneCountryHint);
         if (sanitized.digest !== inner.digest) {
           result = sealOperationProjection(sanitized, command.workspaceId, {
             resultSha256: operationResultSha256(result),
+            phoneCountryHint,
           });
         }
       }
