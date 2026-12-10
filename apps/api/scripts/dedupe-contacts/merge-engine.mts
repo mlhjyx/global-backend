@@ -24,8 +24,11 @@ import {
   B5_MERGE_TOMBSTONE_FIELD,
   contactPointBucketKey,
   ensureSecure0700Dir,
+  hasPublishedNumberTable,
+  possibleUnboundArtifactPromotion,
   loadWorkspaceCompanyContextsInTx,
   redactLoadedContact,
+  RollbackPreflightError,
   writeSecure0600Json,
   type DecryptedContactPoint,
   type LoadedContact,
@@ -35,7 +38,8 @@ import {
   type RawFieldEvidenceRow,
 } from './core.mts';
 
-export const ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v3' as const;
+const FULL_ROW_ROLLBACK_VERSION = 'b5-contact-dedupe-rollback/v3' as const;
+export const ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v4' as const;
 const LEGACY_ROLLBACK_SCHEMA_VERSION = 'b5-contact-dedupe-rollback/v2' as const;
 
 // ---------------------------------------------------------------------------
@@ -66,7 +70,15 @@ export interface SerializedCanonicalContact {
   readonly person_cluster_key: string | null;
 }
 
-export interface SerializedContactPoint {
+type PointAttribution = Pick<RawContactPointRow, 'label_status' | 'raw_label' | 'page_location' | 'attribution_method' | 'credibility_tier'>;
+function attributionFields(row?: PointAttribution): Prisma.Sql {
+  if (!row?.label_status) return Prisma.empty;
+  if (row.raw_label != null) assertEncryptedCiphertext(row.raw_label, 'contact_point.raw_label');
+  return Prisma.sql`, label_status = ${row.label_status}, raw_label = ${row.raw_label ?? null},
+    page_location = ${row.page_location}, attribution_method = ${row.attribution_method},
+    credibility_tier = ${row.credibility_tier}`;
+}
+export interface SerializedContactPoint extends PointAttribution {
   readonly id: string;
   readonly workspace_id: string;
   readonly contact_id: string;
@@ -104,6 +116,8 @@ export interface RollbackGroupEntry {
   readonly workspaceId: string;
   readonly companyId: string;
   readonly primaryRule: string;
+  readonly numberSchemaInstalled?: boolean;
+  readonly preN5NullConfidenceIds?: readonly string[];
   readonly beforeDigest: string;
   readonly afterDigest: string;
   readonly survivorBefore: SerializedCanonicalContact;
@@ -126,7 +140,7 @@ export interface RollbackGroupEntry {
 }
 
 export interface RollbackManifestFile {
-  readonly schemaVersion: typeof ROLLBACK_SCHEMA_VERSION | typeof LEGACY_ROLLBACK_SCHEMA_VERSION;
+  readonly schemaVersion: typeof ROLLBACK_SCHEMA_VERSION | typeof FULL_ROW_ROLLBACK_VERSION | typeof LEGACY_ROLLBACK_SCHEMA_VERSION;
   readonly runId: string;
   readonly createdAt: string;
   readonly workspaceId: string;
@@ -252,6 +266,11 @@ function serializePoint(r: RawContactPointRow): SerializedContactPoint {
     domain_blind_key: r.domain_blind_key,
     first_seen_at: r.first_seen_at?.toISOString(),
     also_company_hotline: r.also_company_hotline,
+    label_status: r.label_status,
+    raw_label: r.raw_label,
+    page_location: r.page_location,
+    attribution_method: r.attribution_method,
+    credibility_tier: r.credibility_tier,
     last_seen_at: toIso(r.last_seen_at),
     next_reverify_at: toIsoOrNull(r.next_reverify_at),
     valid_since: toIsoOrNull(r.valid_since),
@@ -279,7 +298,7 @@ function loadRollbackManifest(filePath: string, workspaceId: string): RollbackMa
   }
   const header = JSON.parse(readFileSync(filePath, 'utf8'));
   const supportedVersion = header.schemaVersion === ROLLBACK_SCHEMA_VERSION ||
-    header.schemaVersion === LEGACY_ROLLBACK_SCHEMA_VERSION;
+    header.schemaVersion === FULL_ROW_ROLLBACK_VERSION || header.schemaVersion === LEGACY_ROLLBACK_SCHEMA_VERSION;
   if (!supportedVersion || header.workspaceId !== workspaceId ||
       typeof header.runId !== 'string' || !/^[0-9a-f-]{36}$/u.test(header.runId) ||
       typeof header.ciphertext !== 'string' || !header.ciphertext.startsWith('enc:v2:')) {
@@ -657,8 +676,7 @@ export async function executeMergePlans(
     const plan = plans[groupIndex]!;
     const memberIdsSorted = [...plan.members.map((m) => m.raw.id)].sort();
 
-    const runGroupTx = () => appPrisma.withWorkspace(
-      plan.workspaceId,
+    const runGroupTx = () => withProtectedGroup(appPrisma, plan.workspaceId, memberIdsSorted,
       async (tx) => {
         await tx.$executeRaw`SET LOCAL TIME ZONE 'UTC'`;
         await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
@@ -712,6 +730,7 @@ export async function executeMergePlans(
           readonly mergedMeta: {
             readonly firstSeenAt?: Date;
             readonly alsoCompanyHotline?: boolean;
+            readonly attribution?: PointAttribution;
             readonly lastSeenAt: Date;
             readonly sourceUrl: string | null;
             readonly robotsStatus: string | null;
@@ -753,6 +772,15 @@ export async function executeMergePlans(
           }
 
           // N5 retains the earliest observation and any confirmed hotline use.
+          // A verified legacy point may win over an attributed observation.
+          // Carry the encrypted label with its source, or keep both rows for review.
+          const attributed = winner.raw.label_status === 'legacy_backfill'
+            ? dups.filter(p => p.raw.label_status && p.raw.label_status !== 'legacy_backfill') : [];
+          const attribution = attributed[0]?.raw;
+          if (attribution && (attributed.length > 1 || !winner.raw.source_url ||
+              attribution.source_url !== winner.raw.source_url || attribution.source_type !== winner.raw.source_type)) {
+            return { kind: 'skipped' as const, reason: 'distinct_point_attribution_sources' };
+          }
           let firstSeenAt = winner.raw.first_seen_at;
           let alsoCompanyHotline = winner.raw.also_company_hotline;
           let lastSeenAt = winner.raw.last_seen_at;
@@ -800,6 +828,7 @@ export async function executeMergePlans(
 
           const needsMoveToSurvivor = winner.raw.contact_id !== survivor.raw.id;
           const needsMetaUpdate =
+            attribution !== undefined ||
             firstSeenAt !== winner.raw.first_seen_at ||
             alsoCompanyHotline !== winner.raw.also_company_hotline ||
             lastSeenAt.getTime() !== winner.raw.last_seen_at.getTime() ||
@@ -817,6 +846,7 @@ export async function executeMergePlans(
             winningPointsToUpdateOrMove.push({
               winner,
               mergedMeta: {
+                attribution,
                 firstSeenAt,
                 alsoCompanyHotline,
                 lastSeenAt,
@@ -982,6 +1012,8 @@ export async function executeMergePlans(
           workspaceId: plan.workspaceId,
           companyId: plan.companyId,
           primaryRule: freshGroup.primaryRule,
+          numberSchemaInstalled: hasNumbers,
+          preN5NullConfidenceIds: hasNumbers ? undefined : allPoints.filter(p => p.raw.confidence === null).map(p => p.raw.id),
           beforeDigest,
           survivorBefore: serializeContact(survivor.raw),
           losersBefore: losers.map((l) => serializeContact(l.raw)),
@@ -1066,6 +1098,7 @@ export async function executeMergePlans(
                 email_type = ${m.emailType},
                 domain_blind_key = ${m.domainBlindKey}
                 ${pointObservationFields(m.firstSeenAt, m.alsoCompanyHotline)}
+                ${attributionFields(m.attribution)}
             WHERE workspace_id = ${plan.workspaceId}::uuid
               AND id = ${item.winner.raw.id}::uuid
           `;
@@ -1127,7 +1160,7 @@ export async function executeMergePlans(
         }
 
         // Keep the original IDs. DELETE on this table invokes the Article 17 trigger.
-        // The named contact readers already filter these placeholder values.
+        // Readers enumerating every company contact must exclude this marker before rollout.
         const tombstoneName = encryptPii('Public contact (merged)', {
           workspaceId,
           purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
@@ -1167,7 +1200,6 @@ export async function executeMergePlans(
         }
         return committedOutcome;
       },
-      { timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
 
     type GroupTxOutcome = Awaited<ReturnType<typeof runGroupTx>>;
@@ -1238,6 +1270,118 @@ export async function executeMergePlans(
 // 精确可重入回滚执行器（逆序还原全部密文行与关联表）
 // ---------------------------------------------------------------------------
 
+// PostgreSQL's column missing value is the constant installed by the N5 DDL.
+// If a later table rewrite removed it, the old journal cannot prove that timestamp.
+const migrationTimestamp = Prisma.sql`(SELECT (attmissingval::text::timestamp[])[1]
+  FROM pg_catalog.pg_attribute WHERE attrelid = 'public.contact_point'::regclass
+    AND attname = 'first_seen_at' AND atthasmissing)`;
+const n5PointColumns = ['first_seen_at', 'also_company_hotline', 'label_status', 'raw_label',
+  'page_location', 'attribution_method', 'credibility_tier'];
+const numberTypes = Prisma.sql`('phone','whatsapp','wechat','telegram','line','zalo','viber','kakao')`;
+
+// In the queries using this expression, p is the contact_point row. This is
+// exactly the fixed migration's default + backfill, including its confidence rule.
+const backfilledPoint = Prisma.sql`jsonb_build_object(
+  'first_seen_at', LEAST(p.created_at, p.last_seen_at, ${migrationTimestamp}),
+  'also_company_hotline', false, 'label_status', 'legacy_backfill', 'raw_label', NULL,
+  'page_location', 'legacy_backfill', 'attribution_method', 'legacy_backfill',
+  'credibility_tier', 'MEDIUM', 'confidence',
+  CASE WHEN p.type IN ${numberTypes} THEN COALESCE(p.confidence, 70) ELSE p.confidence END)`;
+
+// The old digest cannot authenticate newly introduced columns of a deleted row.
+// Require the known schema before reconstructing those values from the N5 DDL.
+async function hasKnownN5Defaults(tx: Prisma.TransactionClient): Promise<boolean> {
+  const [row] = await tx.$queryRaw<{ matches: boolean }[]>`
+    WITH expected(relation, col, ddl) AS (VALUES
+      ('canonical_contact','role_status', '''UNKNOWN_NEEDS_ENRICH''::character varying'),
+      ('contact_point','first_seen_at','CURRENT_TIMESTAMP'),
+      ('contact_point','also_company_hotline','false'),
+      ('contact_point','raw_label',NULL),
+      ('contact_point','label_status', '''legacy_backfill''::character varying'),
+      ('contact_point','page_location', '''legacy_backfill''::character varying'),
+      ('contact_point','attribution_method', '''legacy_backfill''::character varying'),
+      ('contact_point','credibility_tier', '''MEDIUM''::character varying')
+    )
+    SELECT NOT EXISTS (
+      SELECT 1 FROM expected e
+      LEFT JOIN pg_attribute a ON a.attrelid = to_regclass('public.' || e.relation)
+        AND a.attname = e.col AND NOT a.attisdropped
+      LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+      WHERE a.attname IS NULL OR pg_get_expr(d.adbin, d.adrelid) IS DISTINCT FROM e.ddl
+    ) AND ${migrationTimestamp} IS NOT NULL AS matches
+  `;
+  return row?.matches === true;
+}
+
+interface PreN5Projection {
+  readonly nullRoles: string[];
+  readonly nullConfidence: readonly string[];
+  readonly knownConfidence: readonly string[];
+  readonly includeUnrecorded: boolean;
+}
+function oldProjection(g: RollbackGroupEntry, nullRoles: string[], includeUnrecorded = false): PreN5Projection {
+  const deleted = g.deletedDuplicatePoints.map(p => typeof p === 'string' ? JSON.parse(p) as SerializedContactPoint : p);
+  const recorded = [...g.updatedOrMovedPointsBefore, ...deleted];
+  return {
+    nullRoles,
+    nullConfidence: g.preN5NullConfidenceIds ?? recorded.filter(p => p.confidence === null).map(p => p.id),
+    knownConfidence: recorded.map(p => p.id),
+    includeUnrecorded: includeUnrecorded && g.preN5NullConfidenceIds === undefined,
+  };
+}
+
+async function matchesPreN5Digest(
+  tx: Prisma.TransactionClient, g: RollbackGroupEntry, ids: string[], nullRoles: string[], expected: string,
+): Promise<boolean> {
+  // Older journals omit untouched points. Try the two uniform interpretations of
+  // unrecorded 70s. A mixed history that neither digest proves needs the backup.
+  for (const includeUnrecorded of g.preN5NullConfidenceIds ? [false] : [false, true]) {
+    const projection = oldProjection(g, nullRoles, includeUnrecorded);
+    if (await readGroupDigest(tx, g.workspaceId, ids, true, projection) === expected) return true;
+  }
+  return false;
+}
+function nullRolesBefore(g: RollbackGroupEntry): string[] {
+  return [g.survivorBefore, ...g.losersBefore].filter(c => c.role_status === null).map(c => c.id);
+}
+
+async function rollbackState(tx: Prisma.TransactionClient, g: RollbackGroupEntry, ids: string[], hasNumbers: boolean) {
+  const native = await readGroupDigest(tx, g.workspaceId, ids, hasNumbers);
+  if (native === g.beforeDigest) return 'restored';
+  if (native === g.afterDigest) {
+    if (hasNumbers && g.deletedDuplicatePoints.some(snapshot =>
+      !Object.hasOwn(typeof snapshot === 'string' ? JSON.parse(snapshot) : snapshot, 'first_seen_at'))) {
+      throw new Error('ROLLBACK_N5_POINT_ATTRIBUTION_MISSING');
+    }
+    return 'native';
+  }
+  if (!hasNumbers || g.numberSchemaInstalled === true ||
+      g.updatedOrMovedPointsBefore.some(p => p.first_seen_at !== undefined) ||
+      g.deletedDuplicatePoints.some(p => Object.hasOwn(typeof p === 'string' ? JSON.parse(p) : p, 'first_seen_at'))) {
+    throw new Error('ROLLBACK_STATE_CHANGED');
+  }
+
+  // An older writer did not record the source schema. Only its authenticated
+  // digest can establish pre-N5 origin. Project back *only* exact DDL effects.
+  if (!await hasKnownN5Defaults(tx)) throw new Error('ROLLBACK_N5_OR_STATE_NOT_PROVEN');
+  if (await matchesPreN5Digest(tx, g, ids, nullRolesBefore(g), g.beforeDigest)) return 'restored';
+  const retired = g.losersBefore.map(l => l.id);
+  if (await matchesPreN5Digest(tx, g, ids, retired, g.afterDigest) ||
+      await matchesPreN5Digest(tx, g, ids, [...retired, g.survivorBefore.id], g.afterDigest)) return 'cross-n5';
+  throw new Error('ROLLBACK_N5_OR_STATE_NOT_PROVEN');
+}
+
+async function assertCurrentHolds(tx: Prisma.TransactionClient, g: RollbackGroupEntry): Promise<void> {
+  const rollbackNames = new Map([g.survivorBefore, ...g.losersBefore].map(c => [c.id, c.full_name]));
+  const { companies } = await loadWorkspaceCompanyContextsInTx(tx, {
+    workspaceId: g.workspaceId, companyIds: [g.companyId], rollbackNames,
+  });
+  if (companies.some(company => company.contacts.some(c =>
+      rollbackNames.has(c.raw.id) && c.complianceReasons.length > 0))) {
+    throw new Error('ROLLBACK_COMPLIANCE_HOLD');
+  }
+}
+
 export async function executeRollbackFromFile(
   appPrisma: PrismaService,
   input: {
@@ -1258,24 +1402,41 @@ export async function executeRollbackFromFile(
   let enrichmentAttemptsRestored = 0;
   let groupsAlreadyRestored = 0;
 
+  // Detect incompatible journals / changed later groups before the first group writes.
+  // Recheck each group again under its transaction locks to handle concurrent changes.
+  await appPrisma.withWorkspace(input.workspaceId, async tx => {
+    await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+    await tx.$executeRaw`SET LOCAL TIME ZONE 'UTC'`;
+    const hasNumbers = await hasPublishedNumberTable(tx);
+    for (const g of targetGroups) {
+      try {
+        const ids = [g.survivorBefore.id, ...g.losersBefore.map(l => l.id)];
+        if (await rollbackState(tx, g, ids, hasNumbers) !== 'restored') await assertCurrentHolds(tx, g);
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('ROLLBACK_')) {
+          throw new RollbackPreflightError(error.message, g.groupIndex, manifest.schemaVersion);
+        }
+        throw error;
+      }
+    }
+  }, { timeout: 120_000, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+
   for (const g of targetGroups) {
-    const runRollback = () => appPrisma.withWorkspace(
-      g.workspaceId,
+    const ids = [g.survivorBefore.id, ...g.losersBefore.map(l => l.id)].sort();
+    const runRollback = () => withProtectedGroup(appPrisma, g.workspaceId, ids,
       async (tx) => {
         await tx.$executeRaw`SET LOCAL TIME ZONE 'UTC'`;
         await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
         await tx.$executeRaw`SET LOCAL statement_timeout = '30s'`;
 
-        const ids = [g.survivorBefore.id, ...g.losersBefore.map(l => l.id)].sort();
         if (!await lockGroup(tx, g.workspaceId, g.companyId, ids)) {
           throw new Error('ROLLBACK_SUBJECT_MISSING');
         }
         const hasNumbers = await hasPublishedNumberTable(tx);
-        const currentDigest = await readGroupDigest(tx, g.workspaceId, ids, hasNumbers);
-        if (currentDigest === g.beforeDigest) return null;
-        if (currentDigest !== g.afterDigest) {
-          throw new Error('ROLLBACK_STATE_CHANGED');
-        }
+        const state = await rollbackState(tx, g, ids, hasNumbers);
+        if (state === 'restored') return null;
+        await assertCurrentHolds(tx, g);
+        const crossN5 = state === 'cross-n5';
 
         // Restore only authenticated snapshots and only to existing Contact IDs.
         assertEncryptedCiphertext(g.survivorBefore.full_name, `rollback.survivor(${g.survivorBefore.id}).full_name`);
@@ -1303,7 +1464,9 @@ export async function executeRollbackFromFile(
                 consent_record = ${p.consent_record === null ? null : JSON.stringify(p.consent_record)}::jsonb,
                 email_type = ${p.email_type},
                 domain_blind_key = ${p.domain_blind_key}
-                ${pointObservationFields(p.first_seen_at, p.also_company_hotline)}
+                ${crossN5 ? Prisma.sql`, first_seen_at = LEAST(created_at, ${new Date(p.last_seen_at)}::timestamp, ${migrationTimestamp})` :
+                  pointObservationFields(p.first_seen_at, p.also_company_hotline)}
+                ${attributionFields(p)}
             WHERE workspace_id = ${p.workspace_id}::uuid
               AND id = ${p.id}::uuid
           `;
@@ -1321,7 +1484,8 @@ export async function executeRollbackFromFile(
           }
           await tx.$executeRaw`
             INSERT INTO public.contact_point
-            SELECT * FROM jsonb_populate_record(NULL::public.contact_point, ${rowJson}::jsonb)
+            SELECT restored.* FROM jsonb_populate_record(NULL::public.contact_point, ${rowJson}::jsonb) p
+            CROSS JOIN LATERAL jsonb_populate_record(p, ${crossN5 ? backfilledPoint : Prisma.sql`'{}'::jsonb`}) restored
           `;
           restoredPointsCount += 1;
         }
@@ -1374,15 +1538,11 @@ export async function executeRollbackFromFile(
           `;
         }
         await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
-        const loaded = await loadWorkspaceCompanyContextsInTx(tx, {
-          workspaceId: g.workspaceId,
-          companyIds: [g.companyId],
-        });
-        if (loaded.companies.flatMap(company => company.contacts)
-            .some(contact => ids.includes(contact.raw.id) && contact.complianceReasons.length > 0)) {
-          throw new Error('ROLLBACK_COMPLIANCE_HOLD');
-        }
-        if (await readGroupDigest(tx, g.workspaceId, ids, hasNumbers) !== g.beforeDigest) {
+        await assertCurrentHolds(tx, g);
+        const restored = crossN5
+          ? await matchesPreN5Digest(tx, g, ids, nullRolesBefore(g), g.beforeDigest)
+          : await readGroupDigest(tx, g.workspaceId, ids, hasNumbers) === g.beforeDigest;
+        if (!restored) {
           throw new Error('ROLLBACK_SNAPSHOT_MISMATCH');
         }
 
@@ -1396,7 +1556,6 @@ export async function executeRollbackFromFile(
         if (input.dryRun) throw new RehearsalRollbackSignal(outcome);
         return outcome;
       },
-      { timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
 
     let res: Awaited<ReturnType<typeof runRollback>>;
@@ -1465,16 +1624,6 @@ function pointObservationFields(firstSeen: Date | string | undefined, hotline: b
   return Prisma.sql`, first_seen_at = ${firstSeen}::timestamp, also_company_hotline = ${hotline}`;
 }
 
-// The published-number migration can be deployed independently of this script.
-async function hasPublishedNumberTable(tx: Prisma.TransactionClient): Promise<boolean> {
-  const [table] = await tx.$queryRaw<{ secure: boolean }[]>`
-    SELECT relrowsecurity AND relforcerowsecurity AND pg_catalog.row_security_active(oid) AS secure
-    FROM pg_catalog.pg_class WHERE oid = to_regclass('public.company_contact_number')
-  `;
-  if (table && !table.secure) throw new Error('FORCE_RLS_REQUIRED');
-  return Boolean(table);
-}
-
 async function movePublishedNumber(
   tx: Prisma.TransactionClient, workspaceId: string, companyId: string,
   id: string, from: string, to: string,
@@ -1487,16 +1636,40 @@ async function movePublishedNumber(
   if (moved !== 1) throw new Error('PUBLISHED_NUMBER_OWNER_CHANGED');
 }
 
-async function lockGroup(
-  tx: Prisma.TransactionClient,
-  workspaceId: string,
-  companyId: string,
-  ids: readonly string[],
-): Promise<boolean> {
-  // Share the writer lock used by DSR adjudication and workspace suppression.
+// withWorkspace sets the tenant before the callback, fixing a SERIALIZABLE
+// snapshot. Take the writers' locks before opening that snapshot. Both sessions
+// hold compatible shared locks; business writers take the exclusive form. The
+// data transaction retains its own locks through COMMIT, even if the guard exits.
+async function withProtectedGroup<T>(
+  prisma: PrismaService, workspaceId: string, ids: readonly string[],
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.withWorkspace(workspaceId, async guard => {
+    await lockProtectionWriters(guard, workspaceId, ids);
+    return prisma.withWorkspace(workspaceId, async tx => {
+      await lockProtectionWriters(tx, workspaceId, ids);
+      return work(tx);
+    }, { timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { timeout: 45_000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+}
+
+async function lockProtectionWriters(tx: Prisma.TransactionClient, workspaceId: string, ids: readonly string[]) {
+  await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
   await tx.$executeRaw`
-    SELECT pg_advisory_xact_lock(hashtextextended('acquisition-suppression-policy:' || ${workspaceId}::text, 0))
+    SELECT pg_advisory_xact_lock_shared(hashtextextended('acquisition-suppression-policy:' || ${workspaceId}::text, 0))
   `;
+  for (const id of ids) {
+    const [subject] = await tx.$queryRaw<{ acquired: boolean }[]>`
+      SELECT pg_try_advisory_xact_lock_shared(hashtextextended(
+        'generic-operation-artifact-subject:' || ${workspaceId}::text || ':contact:' || ${id}::text, 0)) AS acquired
+    `;
+    if (!subject?.acquired) throw new Error('ARTIFACT_SUBJECT_BUSY');
+  }
+}
+
+async function lockGroup(
+  tx: Prisma.TransactionClient, workspaceId: string, companyId: string, ids: readonly string[],
+): Promise<boolean> {
   const companies = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM public.canonical_company
     WHERE workspace_id = ${workspaceId}::uuid AND id = ${companyId}::uuid
@@ -1522,8 +1695,23 @@ async function readGroupDigest(
   workspaceId: string,
   ids: readonly string[],
   hasNumbers: boolean,
+  preN5?: PreN5Projection,
 ): Promise<string> {
   const members = Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`));
+  // Leave the full row visible to the hash whenever any new field differs from
+  // its provable migration value. Attached N5 numbers and artifact bindings
+  // always participate; they cannot disappear in a legacy projection.
+  const contact = preN5 ? Prisma.sql`CASE WHEN c.id = ANY(${preN5.nullRoles}::uuid[])
+    AND c.role_status = CASE WHEN NULLIF(btrim(c.title), '') IS NULL THEN 'UNKNOWN_NEEDS_ENRICH' ELSE 'CONFIRMED' END
+    THEN to_jsonb(c) || '{"role_status":null}'::jsonb ELSE to_jsonb(c) END` : Prisma.sql`to_jsonb(c)`;
+  const point = preN5 ? Prisma.sql`CASE WHEN ${migrationTimestamp} IS NOT NULL
+    AND to_jsonb(p) @> ${backfilledPoint}
+    THEN (to_jsonb(p) - ${n5PointColumns}::text[]) || CASE
+      WHEN (p.id = ANY(${preN5.nullConfidence}::uuid[]) OR
+            (${preN5.includeUnrecorded} AND p.id <> ALL(${preN5.knownConfidence}::uuid[])))
+        AND p.type IN ${numberTypes} AND p.confidence = 70
+      THEN '{"confidence":null}'::jsonb ELSE '{}'::jsonb END
+    ELSE to_jsonb(p) END` : Prisma.sql`to_jsonb(p)`;
   const [row] = await tx.$queryRaw<{ state: string }[]>`
     WITH contacts AS (
       SELECT * FROM public.canonical_contact
@@ -1532,8 +1720,13 @@ async function readGroupDigest(
       SELECT * FROM public.contact_point
       WHERE workspace_id = ${workspaceId}::uuid AND contact_id IN (SELECT id FROM contacts)
     ), rows AS (
-      SELECT 'contact' AS kind, to_jsonb(c) AS row FROM contacts c
-      UNION ALL SELECT 'point', to_jsonb(p) FROM points p
+      SELECT 'contact' AS kind, ${contact} AS row FROM contacts c
+      UNION ALL SELECT 'point', ${point} FROM points p
+      UNION ALL SELECT 'unresolved_artifact_promotion', 'true'::jsonb
+        WHERE ${possibleUnboundArtifactPromotion(workspaceId)}
+      UNION ALL SELECT 'artifact_subject', to_jsonb(binding) FROM contacts c
+        CROSS JOIN LATERAL public.find_workspace_generic_operation_artifacts_by_subject_v1(
+          c.workspace_id, 'contact', c.id) binding
       ${hasNumbers ? Prisma.sql`
         UNION ALL SELECT 'published_number', to_jsonb(n) FROM public.company_contact_number n
           WHERE n.workspace_id = ${workspaceId}::uuid AND n.contact_id IN (SELECT id FROM contacts)

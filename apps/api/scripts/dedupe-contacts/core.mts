@@ -80,6 +80,12 @@ import {
 export const B5_MERGE_PROVIDER_KEY = 'b5_dedupe_script' as const;
 export const B5_MERGE_TOMBSTONE_FIELD = 'identity.merge_tombstone' as const;
 
+export class RollbackPreflightError extends Error {
+  constructor(code: string, readonly groupIndex: number, readonly journalVersion: string) {
+    super(code);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 0700 目录与 0600 原子写守卫 + 脱敏函数
 // ---------------------------------------------------------------------------
@@ -223,6 +229,11 @@ export interface RawContactPointRow {
   readonly domain_blind_key: string | null;
   readonly first_seen_at?: Date;
   readonly also_company_hotline?: boolean;
+  readonly label_status?: string;
+  readonly raw_label?: string | null;
+  readonly page_location?: string;
+  readonly attribution_method?: string;
+  readonly credibility_tier?: string;
   readonly last_seen_at: Date;
   readonly next_reverify_at: Date | null;
   readonly valid_since: Date | null;
@@ -344,6 +355,8 @@ export type ConflictReason =
   | 'conflict_salutation_gender';
 
 export type UncertainReason =
+  | 'uncertain_different_name_qualifier'
+  | 'uncertain_ambiguous_phone_extension'
   | 'uncertain_no_shared_channel_or_page'
   | 'uncertain_insufficient_name'
   | 'uncertain_partial_name_no_strong_channel'
@@ -471,6 +484,9 @@ export interface AggregateAuditCounts {
 
 function addSharedNumberWithAliases(target: Set<string>, value: string): void {
   target.add(value);
+  const zaloPhone = /^https:\/\/zalo\.me\/(\d{7,15})$/u.exec(value);
+  if (zaloPhone) value = '+' + zaloPhone[1];
+  target.add(value);
   const mxStandard = /^\+52([1-9][0-9]{9})$/u.exec(value);
   if (mxStandard) {
     target.add(`+521${mxStandard[1]}`);
@@ -560,15 +576,36 @@ function canonicalizePointValue(type: string, plainValue: string): string | null
 
 /** 合并时同值联系点的归桶键（类型 + 规范值；无法规范时退回原始存储值）。 */
 export function contactPointBucketKey(pt: DecryptedContactPoint): string {
-  const extension = pt.raw.type === 'phone' ? normalizeContactPhoneExt(pt.raw.phone_ext) : null;
-  return JSON.stringify([pt.raw.type, pt.canonicalValue ?? pt.raw.value, extension]);
+  return JSON.stringify([pt.raw.type, pt.canonicalValue ?? pt.raw.value]);
 }
 
 // ---------------------------------------------------------------------------
 // 租户内全量只读载入（严格走 appPrisma.withWorkspace + FORCE RLS）
 // ---------------------------------------------------------------------------
 
+// The published-number migration can be deployed independently of this script.
+export async function hasPublishedNumberTable(tx: Prisma.TransactionClient): Promise<boolean> {
+  const [table] = await tx.$queryRaw<{ secure: boolean }[]>`
+    SELECT relrowsecurity AND relforcerowsecurity AND pg_catalog.row_security_active(oid) AS secure
+    FROM pg_catalog.pg_class WHERE oid = to_regclass('public.company_contact_number')
+  `;
+  if (table && !table.secure) throw new Error('FORCE_RLS_REQUIRED');
+  return Boolean(table);
+}
+
+// app_user can read the operation receipt, but only a committed manifest exposes
+// its protected subject. Fail closed while a dispatched intent cannot be excluded.
+export function possibleUnboundArtifactPromotion(workspaceId: string): Prisma.Sql {
+  return Prisma.sql`EXISTS (SELECT 1 FROM public.discovery_v3_operation
+        WHERE workspace_id = ${workspaceId}::uuid AND kind = 'TOOL' AND method = 'invoke'
+          AND send_authorized_at IS NOT NULL AND status <> 'SUCCEEDED' AND provider = action
+          AND action IN ('crawl4ai.fetch', 'crawl4ai.render', 'http.get',
+                         'contact_email.find.hunter', 'contact_email.find.prospeo'))`;
+}
+
 export interface LoadWorkspaceContactsOptions {
+  /** Authenticated before-images for checking original subjects against current holds during recovery. */
+  readonly rollbackNames?: ReadonlyMap<string, string>;
   readonly workspaceId: string;
   readonly companyIds?: readonly string[];
 }
@@ -895,7 +932,7 @@ export async function loadWorkspaceCompanyContextsInTx(
   );
 
   // 5) 通过只读 SECURITY DEFINER RPC 检查 DSR artifact subject tombstone（app_user 对底表无权限，须走 RPC）
-  const [companyHoldsRaw, contactHoldsRaw] = await Promise.all([
+  const [companyHoldsRaw, contactHoldsRaw, artifactHolders, unresolvedPromotions] = await Promise.all([
     tx.$queryRaw<Array<{ id: string; tombstoned: boolean; suppressed: boolean }>>`
       SELECT c.id, h.tombstoned, h.suppressed
       FROM public.canonical_company c
@@ -916,7 +953,22 @@ export async function loadWorkspaceCompanyContextsInTx(
         AND cc.id IN (${Prisma.join(candidateContactIds.map((id) => Prisma.sql`${id}::uuid`))})
         AND (h.tombstoned OR h.suppressed)
     `,
+    tx.$queryRaw<{id: string}[]>`
+      SELECT cc.id FROM public.canonical_contact cc
+      WHERE cc.workspace_id = ${workspaceId}::uuid
+        AND cc.id IN (${Prisma.join(candidateContactIds.map(id => Prisma.sql`${id}::uuid`))})
+        AND EXISTS (SELECT 1 FROM public.find_workspace_generic_operation_artifacts_by_subject_v1(
+          cc.workspace_id, 'contact', cc.id))
+    `,
+    // The promotion intent is private until its manifest commits. The deferred
+    // receipt constraint proves that a successful artifact operation has a manifest.
+    // Until then app_user cannot narrow a possible intent to a particular subject.
+    tx.$queryRaw<{present: boolean}[]>`
+      SELECT ${possibleUnboundArtifactPromotion(workspaceId)} AS present
+    `,
   ]);
+
+  const artifactSubjects = new Set(artifactHolders.map(row => row.id));
 
   // 索引预处理
   const suppressions: WorkspaceSuppressionFact[] = suppressionsRaw.map((s) => ({
@@ -1040,6 +1092,47 @@ export async function loadWorkspaceCompanyContextsInTx(
 
   const globalHardBounces = await globalSuppressedEmailFacts(tx, allCanonicalEmails);
   const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
+  const publishedHolds = new Map<string, Set<string>>();
+
+  // A published number can carry the only shared-channel flag, or be the only
+  // record of a subscribed/unsubscribed channel linked to this person.
+  if (await hasPublishedNumberTable(tx)) {
+    const shared = Prisma.sql`(attribution_scope IN ('COMPANY_SWITCHBOARD', 'COMPANY_HOTLINE')
+      OR also_company_hotline OR unassigned_reason IN ('corporate_mobile', 'shared_mobile_across_staff',
+        'department_or_branch_mobile', 'corporate_messaging_number'))`;
+    const numbers = await tx.$queryRaw<Array<{
+      company_id: string; contact_id: string | null; channel: string; shared: boolean | null;
+      value_ciphertext: string | null; value_plaintext: string | null;
+    }>>`
+      SELECT company_id, contact_id, channel, ${shared} AS shared, value_ciphertext, value_plaintext
+      FROM public.company_contact_number
+      WHERE workspace_id = ${workspaceId}::uuid
+        AND company_id IN (${Prisma.join(multiContactCompanyIds.map(id => Prisma.sql`${id}::uuid`))})
+        AND (${shared} OR (contact_id IS NOT NULL AND channel IN ('phone','whatsapp')))
+    `;
+    for (const n of numbers) {
+      if (n.value_ciphertext !== null) assertEncryptedCiphertext(n.value_ciphertext, 'published_number');
+      const value = n.value_ciphertext === null ? n.value_plaintext :
+        decryptPii(n.value_ciphertext, { workspaceId, purpose: 'CompanyContactNumber.value' });
+      if (!value) throw new Error('PUBLISHED_NUMBER_VALUE_UNAVAILABLE');
+      if (n.shared) companyChannelsRaw.push({ company_id: n.company_id, channel: n.channel, value });
+      if (n.contact_id && (n.channel === 'phone' || n.channel === 'whatsapp')) {
+        const hold = lookupChannelSuppression(n.channel, value);
+        if (hold.suppressed) {
+          const reasons = publishedHolds.get(n.contact_id) ?? new Set<string>();
+          reasons.add(`channel_suppressed:${n.channel}:${hold.scope}`);
+          publishedHolds.set(n.contact_id, reasons);
+        }
+      }
+    }
+  }
+  for (const c of candidateContactsRaw) {
+    for (const pt of decryptedPointsByContact.get(c.id) ?? []) {
+      if (pt.raw.also_company_hotline) {
+        companyChannelsRaw.push({ company_id: c.company_id, channel: pt.raw.type, value: pt.plainValue });
+      }
+    }
+  }
 
   const companyChannelsByCompany = new Map<string, Array<{ channel: string; value: string }>>();
   for (const ch of companyChannelsRaw) {
@@ -1095,15 +1188,16 @@ export async function loadWorkspaceCompanyContextsInTx(
         if (norm) addSharedNumberWithAliases(companySharedNumbers, norm);
         const e164 = canonicalizeCompanyChannelPhoneE164(ch.value, comp.country);
         if (e164) addSharedNumberWithAliases(companySharedNumbers, e164);
-      } else if (ch.channel === 'whatsapp') {
-        const norm = normalizedChannel('whatsapp', ch.value);
+      } else {
+        const norm = canonicalizePointValue(ch.channel, ch.value);
         if (norm) addSharedNumberWithAliases(companySharedNumbers, norm);
       }
     }
 
     const loadedContacts: LoadedContact[] = [];
     for (const rawContact of compContactsRaw) {
-      const plainFullName = decryptPii(rawContact.full_name, {
+      const originalName = options.rollbackNames?.get(rawContact.id);
+      const plainFullName = decryptPii(originalName ?? rawContact.full_name, {
         workspaceId,
         purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
       });
@@ -1111,7 +1205,7 @@ export async function loadWorkspaceCompanyContextsInTx(
         fullName: plainFullName,
         title: rawContact.title,
       });
-      if (isPlaceholder) {
+      if (isPlaceholder && originalName === undefined) {
         placeholderContactsSkipped += 1;
         continue;
       }
@@ -1176,6 +1270,7 @@ export async function loadWorkspaceCompanyContextsInTx(
         }
       }
 
+      complianceReasons.push(...(publishedHolds.get(rawContact.id) ?? []));
       for (const pt of points) {
         if (pt.raw.status === 'BLOCKED') {
           complianceReasons.push(`contact_point_blocked:${pt.raw.type}`);
@@ -1200,6 +1295,8 @@ export async function loadWorkspaceCompanyContextsInTx(
 
       // 不可变/仅 owner 可恢复引用（决定保留行或拒并）
       const immutableRefKinds: string[] = [];
+      if (artifactSubjects.has(rawContact.id)) immutableRefKinds.push('generic_operation_artifact_subject');
+      if (unresolvedPromotions[0]?.present) immutableRefKinds.push('unresolved_workspace_artifact_promotion');
       if (outreachReceiptContacts.has(rawContact.id)) immutableRefKinds.push('outreach_outcome_receipt');
       if (ownershipReviewContacts.has(rawContact.id)) {
         immutableRefKinds.push('contact_point_ownership_review');
@@ -1249,7 +1346,7 @@ export async function loadWorkspaceCompanyContextsInTx(
       for (let i = 0; i < profiles.length && !hasDistinctPeople; i += 1) {
         for (let j = i + 1; j < profiles.length; j += 1) {
           const cmp = compareCanonicalPersonNames(profiles[i]!, profiles[j]!);
-          if (cmp.kind === 'none' || cmp.kind === 'conflict_generation' || cmp.kind === 'conflict_gender') {
+          if (cmp.kind !== 'exact' && cmp.kind !== 'compatible_partial') {
             hasDistinctPeople = true;
             break;
           }
@@ -1304,7 +1401,7 @@ interface ContactChannelProfile {
 }
 
 function buildContactChannelProfile(
-  contact: LoadedContact,
+  points: readonly DecryptedContactPoint[],
   companySharedNumbers: ReadonlySet<string>,
 ): ContactChannelProfile {
   const sharedDigits = new Set<string>();
@@ -1336,12 +1433,15 @@ function buildContactChannelProfile(
     set.add(val);
   };
 
-  for (const pt of contact.points) {
+  for (const pt of points) {
     const type = pt.raw.type;
     const norm = pt.canonicalValue;
-    if (!norm) continue;
+    if (!norm || pt.raw.source_type === 'pattern_guess' || pt.raw.verification_method === 'pattern_guess') continue;
 
-    if (pt.isExclusiveReviewed && pt.raw.verification_state === 'VALID' && pt.raw.status === 'VALID') {
+    const numberAlias = type === 'zalo' ? norm.replace(/^https:\/\/zalo\.me\/(\d{7,15})$/u, '+$1') : norm;
+    const sharedNumber = companySharedNumbers.has(numberAlias) || companySharedNumbers.has(norm) || pt.raw.also_company_hotline ||
+      (type === 'phone' && pt.raw.phone_type === 'toll_free');
+    if (!sharedNumber && pt.isExclusiveReviewed && pt.raw.verification_state === 'VALID' && pt.raw.status === 'VALID') {
       let set = verifiedExclusiveByType.get(type);
       if (!set) {
         set = new Set();
@@ -1351,17 +1451,12 @@ function buildContactChannelProfile(
       set.add(extKey ? `${norm}#ext:${extKey}` : norm);
     }
 
-    if (pt.raw.status === 'INVALID' || pt.raw.verification_state === 'INVALID') continue;
-
     if (type === 'external_id') {
       if (pt.isAuthenticatedRegistry) registryIds.add(norm);
       continue;
     }
 
     if (type === 'email') {
-      if (pt.raw.source_type === 'pattern_guess' || pt.raw.verification_method === 'pattern_guess') {
-        continue;
-      }
       allObservedEmails.add(norm);
       if (isPersonalMailbox(norm)) {
         personalEmails.add(norm);
@@ -1381,8 +1476,7 @@ function buildContactChannelProfile(
         }
         set.add(ext);
       }
-      const isShared = companySharedNumbers.has(norm) || pt.raw.phone_type === 'toll_free';
-      if (isShared && !ext) {
+      if (sharedNumber) {
         sharedCompanyChannels.add(`phone:${norm}`);
         continue;
       }
@@ -1404,7 +1498,7 @@ function buildContactChannelProfile(
     }
 
     if (type === 'whatsapp') {
-      if (companySharedNumbers.has(norm)) {
+      if (sharedNumber) {
         sharedCompanyChannels.add(`whatsapp:${norm}`);
         continue;
       }
@@ -1415,6 +1509,10 @@ function buildContactChannelProfile(
     }
 
     if (isPersonalSocialOrImPointType(type)) {
+      if (sharedNumber) {
+        sharedCompanyChannels.add(`${type}:${norm}`);
+        continue;
+      }
       addSocial(type, norm);
       if (type === 'zalo' || type === 'viber') {
         const d = pt.plainValue.replace(/\D+/gu, '');
@@ -1466,34 +1564,40 @@ export function evaluateContactPair(
   if (a.raw.workspace_id !== b.raw.workspace_id || a.raw.company_id !== b.raw.company_id) {
     return { kind: 'unrelated', nameTransforms: [], sharedEvidenceKinds: [] };
   }
-  const profA = buildContactChannelProfile(a, companySharedNumbers);
-  const profB = buildContactChannelProfile(b, companySharedNumbers);
+  const profiles = (contact: LoadedContact) => {
+    const observed = buildContactChannelProfile(contact.points, companySharedNumbers);
+    const usable = contact.points.filter(p => p.raw.status !== 'INVALID' && p.raw.verification_state !== 'INVALID');
+    return { observed, actionable: usable.length === contact.points.length ? observed :
+      buildContactChannelProfile(usable, companySharedNumbers) };
+  };
+  const { observed: profA, actionable: activeA } = profiles(a);
+  const { observed: profB, actionable: activeB } = profiles(b);
   const nameCmp = compareCanonicalPersonNames(a.nameProfile, b.nameProfile);
 
-  const sharedRegistry = arrayOverlap(profA.registryIds, profB.registryIds);
-  const sharedPersonalEmails = arrayOverlap(profA.personalEmails, profB.personalEmails);
+  const sharedRegistry = arrayOverlap(activeA.registryIds, activeB.registryIds);
+  const sharedPersonalEmails = arrayOverlap(activeA.personalEmails, activeB.personalEmails);
   const sharedLinkedins = arrayOverlap(
-    profA.socialHandles.get('linkedin') ?? [],
-    profB.socialHandles.get('linkedin') ?? [],
+    activeA.socialHandles.get('linkedin') ?? [],
+    activeB.socialHandles.get('linkedin') ?? [],
   );
   const sharedXings = arrayOverlap(
-    profA.socialHandles.get('xing') ?? [],
-    profB.socialHandles.get('xing') ?? [],
+    activeA.socialHandles.get('xing') ?? [],
+    activeB.socialHandles.get('xing') ?? [],
   );
-  const sharedMobiles = arrayOverlap(profA.confirmedMobiles, profB.confirmedMobiles);
-  const sharedWhatsApps = arrayOverlap(profA.whatsApps, profB.whatsApps);
+  const sharedMobiles = arrayOverlap(activeA.confirmedMobiles, activeB.confirmedMobiles);
+  const sharedWhatsApps = arrayOverlap(activeA.whatsApps, activeB.whatsApps);
 
   const sharedOtherSocials: string[] = [];
-  for (const [platform, handlesA] of profA.socialHandles) {
+  for (const [platform, handlesA] of activeA.socialHandles) {
     if (platform === 'linkedin' || platform === 'xing') continue;
-    const handlesB = profB.socialHandles.get(platform) ?? [];
+    const handlesB = activeB.socialHandles.get(platform) ?? [];
     if (arrayOverlap(handlesA, handlesB).length > 0) {
       sharedOtherSocials.push(platform);
     }
   }
 
-  const sharedDirectNonSharedPhones = arrayOverlap(profA.allNonSharedPhones, profB.allNonSharedPhones);
-  const sharedCompanyOnly = arrayOverlap(profA.sharedCompanyChannels, profB.sharedCompanyChannels);
+  const sharedDirectNonSharedPhones = arrayOverlap(activeA.allNonSharedPhones, activeB.allNonSharedPhones);
+  const sharedCompanyOnly = arrayOverlap(activeA.sharedCompanyChannels, activeB.sharedCompanyChannels);
   const sharedPages = [...a.observedSourcePages].filter((p) => b.observedSourcePages.has(p));
 
   const strongEvidenceKinds: string[] = [];
@@ -1523,6 +1627,11 @@ export function evaluateContactPair(
       };
     }
     return { kind: 'unrelated', nameTransforms: [], sharedEvidenceKinds: [] };
+  }
+
+  if (nameCmp.kind === 'different_qualifier') {
+    return { kind: 'uncertain', uncertainReason: 'uncertain_different_name_qualifier',
+      nameTransforms: nameCmp.transforms, sharedEvidenceKinds };
   }
 
   // 代际后缀硬冲突（`Jr.` vs `Sr.`）
@@ -1559,7 +1668,7 @@ export function evaluateContactPair(
   if (
     profA.personalEmails.length > 0 &&
     profB.personalEmails.length > 0 &&
-    sharedPersonalEmails.length === 0
+    arrayOverlap(profA.personalEmails, profB.personalEmails).length === 0
   ) {
     conflictReasons.push('conflict_personal_email');
   }
@@ -1772,7 +1881,8 @@ function scoreContactAsSurvivor(c: LoadedContact): readonly (number | string)[] 
       k === 'contact_registry_observation_migration' ||
       k === 'identity_link' ||
       k === 'outbox_event_payload' ||
-      k === 'policy_decision_log',
+      k === 'policy_decision_log' ||
+      k === 'generic_operation_artifact_subject',
   )
     ? 1
     : 0;
@@ -1960,6 +2070,23 @@ export function analyzeWorkspaceDuplicates(
           complianceReasons: allComplianceReasons,
           members,
         });
+        continue;
+      }
+
+      const extensions = new Map<string, string>();
+      let ambiguousExtension = false;
+      for (const { points } of members) {
+        for (const p of points) {
+          if (p.raw.type !== 'phone' || !p.raw.phone_ext) continue;
+          const key = contactPointBucketKey(p);
+          const ext = normalizeContactPhoneExt(p.raw.phone_ext);
+          if (!ext || (extensions.has(key) && extensions.get(key) !== ext)) ambiguousExtension = true;
+          else extensions.set(key, ext);
+        }
+      }
+      if (ambiguousExtension) {
+        uncertainGroups.push({ workspaceId, companyId: company.id, members,
+          reasons: ['uncertain_ambiguous_phone_extension'], nameTransforms: [...transforms] });
         continue;
       }
 

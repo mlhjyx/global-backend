@@ -9,6 +9,7 @@ import {
   analyzeWorkspaceDuplicates,
   buildRedactedAuditDetailPayload,
   ensureSecure0700Dir,
+  RollbackPreflightError,
   loadWorkspaceCompanyContextsInTx,
   writeSecure0600Json,
 } from './core.mts';
@@ -86,6 +87,7 @@ const TENANT_TABLES = [
   'policy_decision_log',
   'company_contact_channel',
   'sanctions_screening_result',
+  'discovery_v3_operation',
 ];
 
 async function assertTenantSchema(prisma: PrismaService, workspaceId: string) {
@@ -164,8 +166,9 @@ async function run(kind: Kind, opts: NonNullable<ReturnType<typeof parseB5Args>>
 
 const publicErrors = new Set([
   'APP_DATABASE_URL_REQUIRED', 'DATABASE_UNAVAILABLE', 'DATABASE_PRINCIPAL_INVALID',
-  'CONTACT_POINT_MISSING', 'PUBLISHED_NUMBER_OWNER_CHANGED',
+  'ARTIFACT_SUBJECT_BUSY', 'PUBLISHED_NUMBER_VALUE_UNAVAILABLE', 'CONTACT_POINT_MISSING', 'PUBLISHED_NUMBER_OWNER_CHANGED',
   'FORCE_RLS_REQUIRED', 'WORKSPACE_NOT_VISIBLE', 'ROLLBACK_SUBJECT_MISSING',
+  'ROLLBACK_N5_POINT_ATTRIBUTION_MISSING', 'ROLLBACK_N5_OR_STATE_NOT_PROVEN',
   'ROLLBACK_STATE_CHANGED', 'ROLLBACK_COMPLIANCE_HOLD', 'ROLLBACK_SNAPSHOT_MISMATCH', 'ROLLBACK_FILE_INVALID',
 ]);
 
@@ -192,7 +195,16 @@ export async function main(kind: Kind): Promise<void> {
     const databaseCode = error instanceof Prisma.PrismaClientKnownRequestError
       ? String(error.meta?.code ?? error.code) : '';
     const code = safe ?? (/^(?:[0-9A-Z]{5}|P[0-9]{4})$/u.test(databaseCode) ? databaseCode : 'B5_OPERATION_FAILED');
-    console.error(JSON.stringify({ status: 'failed', code }));
+    const guidance: Record<string, string> = {
+      ARTIFACT_SUBJECT_BUSY: '制品写入正在使用目标主体。等写入完成，重新清点并演练。',
+      ROLLBACK_N5_POINT_ATTRIBUTION_MISSING: '旧日志缺少已删联系点的 N5 归属。请在隔离库恢复合并前备份，核对完整字段和后续变更。',
+      ROLLBACK_N5_OR_STATE_NOT_PROVEN: '当前行不能由日志与固定 N5 回填证明。请在隔离库回放合并前备份和该迁移，逐组核对后写与禁联。',
+      ROLLBACK_COMPLIANCE_HOLD: '保留该组与当前禁联、退订和历史保护记录。请在隔离库核对批次，勿解除保护重试。',
+      ROLLBACK_STATE_CHANGED: '保留当前数据和日志。在隔离库对照合并前备份、后续观测与擦除记录，逐组核对。',
+    };
+    const group = error instanceof RollbackPreflightError && Number.isSafeInteger(error.groupIndex)
+      ? { phase: 'preflight', groupIndex: error.groupIndex, journalVersion: error.journalVersion } : {};
+    console.error(JSON.stringify({ status: 'failed', code, ...group, guidance: guidance[code] }));
     process.exitCode = 1;
   }
 }

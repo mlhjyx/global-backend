@@ -17,6 +17,7 @@ import {
 import {
   areTitlesEquivalent,
   UMBRELLA_ROLE_TITLES,
+  TITLE_EQUIVALENCE_GROUPS,
 } from '../../src/discovery/contact-title-equivalence';
 
 export type NameTransformTag =
@@ -52,6 +53,7 @@ export interface CanonicalPersonNameProfile {
   readonly hasSufficientName: boolean;
   /** 代际后缀（`jr` / `sr` / `ii` / `iii` / `iv`）；绝不剥除用于防父子误并。 */
   readonly generationSuffix: string | null;
+  readonly parentheticalNotes: readonly string[];
   /** 显式性别称谓（如 `Herr` vs `Frau`、`Mr.` vs `Ms.`、`先生` vs `女士`）。 */
   readonly salutationGender: SalutationGender;
   /** 本条姓名规范化触发的变换类别。 */
@@ -63,6 +65,7 @@ export type NameMatchKind =
   | 'compatible_partial'
   | 'conflict_generation'
   | 'conflict_gender'
+  | 'different_qualifier'
   | 'none';
 
 export interface NameComparisonResult {
@@ -350,7 +353,22 @@ const NON_PERSON_CJK_HONORIFIC_RE =
 const EMBEDDED_ROLE_HEAD_RE =
   /\b(?:ceo|cfo|coo|cto|cmo|cro|cio|cpo|cco|cdo|cso|ciso|chro|cbdo|csco|caio|chief|officer|president|presidente|vp|svp|evp|avp|vice\s+president|managing\s+director|general\s+manager|director|directeur|directrice|direttore|diretor|diretora|manager|gerente|gerant|gerante|gérant|gérante|head\s+of|lead|leader|founder|co-?founder|owner|co-?owner|partner|principal|chairman|chairwoman|chairperson|geschäftsführer(?:in)?|geschaeftsfuehrer(?:in)?|geschäftsführung|geschaeftsfuehrung|vorstand|prokurist(?:in)?|inhaber(?:in)?|gesellschafter(?:in)?|vertriebsleiter(?:in)?|einkaufsleiter(?:in)?|projektleiter(?:in)?|abteilungsleiter(?:in)?|ansprechpartner(?:in)?|responsable|responsabile|amministratore|administrador|titolare|sales|marketing|procurement|purchasing|engineering|operations|finance|account\s+manager|key\s+account|business\s+development|engineer|ingenieur|consultant|advisor|counsel|attorney|lawyer|dyrektor|prezes|kierownik|yetkili|müdür|mudur|директор|менеджер|руководитель)\b|(?:总经理|副总经理|董事长|总裁|副总裁|销售总监|采购总监|技术总监|运营总监|市场总监|财务总监|总监|经理|主管|部长|负责人|代表取締役|取締役|専務|常務|社長|部長|課長|代表|팀장|부장|과장|차장|대리|실장|대표이사|대표|이사|사장|매니저)/iu;
 
-const GENERATION_SUFFIX_RE = /(?:,\s*|\s+)(jr\.?|sr\.?|ii|iii|iv)\s*$/iu;
+// A role word inside a longer note does not make the whole note cosmetic.
+const standaloneRoleLabels = new Set([...UMBRELLA_ROLE_TITLES, ...TITLE_EQUIVALENCE_GROUPS.flat()]);
+const roleWords = new RegExp(EMBEDDED_ROLE_HEAD_RE.source, 'giu');
+function isParentheticalRole(text: string): boolean {
+  const folded = text.toLowerCase().normalize('NFD').replace(/\p{M}+/gu, '');
+  return standaloneRoleLabels.has(folded) || text.replace(roleWords, '').trim() === '';
+}
+
+function canonicalGeneration(token: string): string {
+  const key = token.toLowerCase().replace(/\.$/u, '');
+  if (key === 'jun' || key === 'junior') return 'jr';
+  if (key === 'sen' || key === 'senior') return 'sr';
+  return key;
+}
+
+const GENERATION_SUFFIX_RE = /(?:,\s*|\s+)(jr\.?|jun\.?|junior|sr\.?|sen\.?|senior|ii|iii|iv)\s*$/iu;
 
 function foldSingleToken(raw: string, mode: 'standard' | 'umlaut_fold'): string {
   let s = raw.normalize('NFC').toLowerCase().trim();
@@ -605,6 +623,7 @@ export function buildCanonicalPersonNameProfile(raw: string): CanonicalPersonNam
       umlautFoldTokens: [],
       hasSufficientName: false,
       generationSuffix: null,
+      parentheticalNotes: [],
       salutationGender: null,
       selfTransforms: [],
     };
@@ -613,19 +632,34 @@ export function buildCanonicalPersonNameProfile(raw: string): CanonicalPersonNam
   let working = nfc;
   let salutationGender: SalutationGender = null;
 
-  // 1) 剥除括号内注记（如 `Max Mustermann (Geschäftsführer)` / `(MBA)` / `(คุณส้ม)`）
-  const parenStripped = working.replace(/\s*[(（][^()（）]{1,120}[)）]\s*/gu, ' ').replace(/\s+/gu, ' ').trim();
-  if (parenStripped && parenStripped !== working) {
-    const insideMatches = [...working.matchAll(/[(（]([^()（）]{1,120})[)）]/gu)].map((m) => m[1] ?? '');
-    if (insideMatches.some((inner) => isTrailingAcademicSegment(inner))) {
+  // Retain identity qualifiers separately. Only known degrees and roles are cosmetic.
+  const parentheticalNotes: string[] = [];
+  let generationSuffix: string | null = null;
+  working = working.replace(/\(([^()]+)\)/gu, (_match, inner: string) => {
+    const text = inner.trim();
+    const token = text.toLowerCase().replace(/\.$/u, '');
+    const gen = GENERATION_SUFFIX_RE.exec(` ${text}`);
+    if (gen && gen.index === 0) {
+      const suffix = canonicalGeneration(gen[1]!);
+      if (generationSuffix && generationSuffix !== suffix) parentheticalNotes.push(text);
+      generationSuffix = suffix;
+      return ' ';
+    }
+    if (MALE_SALUTATIONS.has(token) || ['男', '先生'].includes(token)) {
+      salutationGender = 'male';
+    } else if (FEMALE_SALUTATIONS.has(token) || ['女', '女士', '小姐'].includes(token)) {
+      salutationGender = 'female';
+    } else if (/(?:^|[^\p{L}\p{N}])(?:jr|jun|junior|sr|sen|senior|ii|iii|iv|男|女)(?:$|[^\p{L}\p{N}])/iu.test(text)) {
+      parentheticalNotes.push(text.toLowerCase());
+    } else if (isTrailingAcademicSegment(text)) {
       transforms.add('academic_title_stripped');
-    } else if (insideMatches.some((inner) => isRecognizedEmbeddedRoleTitle(inner))) {
+    } else if (isParentheticalRole(text)) {
       transforms.add('occupational_title_stripped');
     } else {
-      transforms.add('punctuation_or_space_normalized');
+      parentheticalNotes.push(text.toLowerCase());
     }
-    working = parenStripped;
-  }
+    return ' ';
+  }).replace(/\s+/gu, ' ').trim();
 
   // 2) 剥除前导冒号职业标签（如 `CEO: Hans Müller`、`Geschäftsführer: Max Weber`、`联系人：王明`）
   const leadingColon = /^([^:：]{2,48})\s*[:：]\s*(.+)$/u.exec(working);
@@ -676,13 +710,14 @@ export function buildCanonicalPersonNameProfile(raw: string): CanonicalPersonNam
   }
 
   // 5) 识别并保留代际后缀（`Jr.` / `Sr.` / `II` / `III` / `IV`），绝不直接丢弃
-  let generationSuffix: string | null = null;
   const genMatch = GENERATION_SUFFIX_RE.exec(working);
   if (genMatch) {
     const beforeGen = working.slice(0, genMatch.index).trim();
     // 至少保留前序姓名内容才提取代际后缀
     if (beforeGen.split(/[\s,]+/u).filter(Boolean).length >= 2) {
-      generationSuffix = genMatch[1]!.toLowerCase().replace(/\.$/u, '');
+      const suffix = canonicalGeneration(genMatch[1]!);
+      if (generationSuffix && generationSuffix !== suffix) parentheticalNotes.push(generationSuffix);
+      generationSuffix = suffix;
       working = beforeGen;
     }
   }
@@ -885,6 +920,7 @@ export function buildCanonicalPersonNameProfile(raw: string): CanonicalPersonNam
       tokens: compact ? [compact] : [],
       umlautFoldTokens: compact ? [compact] : [],
       hasSufficientName,
+      parentheticalNotes,
       generationSuffix,
       salutationGender,
       selfTransforms: [...transforms],
@@ -917,6 +953,7 @@ export function buildCanonicalPersonNameProfile(raw: string): CanonicalPersonNam
     tokens,
     umlautFoldTokens,
     hasSufficientName,
+    parentheticalNotes,
     generationSuffix,
     salutationGender,
     selfTransforms: [...transforms],
@@ -938,6 +975,7 @@ export function compareCanonicalPersonNames(
   if (a.generationSuffix && b.generationSuffix && a.generationSuffix !== b.generationSuffix) {
     return { kind: 'conflict_generation', transforms: [...transforms] };
   }
+  const differentNotes = a.parentheticalNotes.join('\n') !== b.parentheticalNotes.join('\n');
   const oneSidedGenerationSuffix =
     (a.generationSuffix !== null) !== (b.generationSuffix !== null);
 
@@ -966,7 +1004,8 @@ export function compareCanonicalPersonNames(
     if (a.salutationGender && b.salutationGender && a.salutationGender !== b.salutationGender) {
       return { kind: 'conflict_gender', transforms: [...transforms] };
     }
-    if (oneSidedGenerationSuffix) {
+    if (differentNotes) return { kind: 'different_qualifier', transforms: [...transforms] };
+    if (oneSidedGenerationSuffix || a.parentheticalNotes.length > 0) {
       return { kind: 'compatible_partial', transforms: [...transforms] };
     }
     // 只有「同序」才算精确同名（与线上 normalizePersonName 同口径：只认 `Family, Given` 逗号翻转）：
@@ -1010,7 +1049,7 @@ export function compareCanonicalPersonNames(
           if (a.salutationGender && b.salutationGender && a.salutationGender !== b.salutationGender) {
             return { kind: 'conflict_gender', transforms: [...transforms] };
           }
-          return { kind: 'compatible_partial', transforms: [...transforms] };
+          return { kind: differentNotes ? 'different_qualifier' : 'compatible_partial', transforms: [...transforms] };
         }
       }
     }

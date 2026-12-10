@@ -249,12 +249,13 @@ function mapScores(scores: unknown, totalScore: number | null): LeadQualifiedSna
 }
 
 /**
- * LeadQualified 事件分级（H，与快照同源）：含具名人 contact_refs → RESTRICTED
- *（🔴 后续保留/删除策略挂此级）；纯公司事实 → CONFIDENTIAL。值域 = envelope 契约
+ * 具名联系人或仍受保护的个人资料使用 RESTRICTED，纯公司事实使用 CONFIDENTIAL。值域见 envelope 契约
  * privacy_classification 枚举（packages/contracts/events/envelope.schema.json）。
  */
-export function classifyLeadQualified(snapshot: LeadQualifiedSnapshotV1): 'RESTRICTED' | 'CONFIDENTIAL' {
-  return snapshot.contact_refs.length ? 'RESTRICTED' : 'CONFIDENTIAL';
+export function classifyLeadQualified(
+  snapshot: LeadQualifiedSnapshotV1, hasProtectedPersonalData = false,
+): 'RESTRICTED' | 'CONFIDENTIAL' {
+  return hasProtectedPersonalData || snapshot.contact_refs.length > 0 ? 'RESTRICTED' : 'CONFIDENTIAL';
 }
 
 /**
