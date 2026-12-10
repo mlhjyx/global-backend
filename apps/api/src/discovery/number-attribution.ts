@@ -15,7 +15,7 @@ import {
 import { canonicalizeSuppressionValue } from './suppression-value';
 
 /**
- * N5 PR-A：全量号码 7 项归属信息统一契约与硬门禁（与迁移 `20261210170000` 逐字对齐）。
+ * N5 PR-A：全量号码 7 项归属信息统一契约与硬门禁（与迁移 `20261210210000` 逐字对齐）。
  *
  * 落实负责人 2026-12-09 晚与 2026-12-10 决定：
  *  1. 任何入库号码（无论落 `contact_point`、`company_contact_channel` 还是 `company_contact_number`）
