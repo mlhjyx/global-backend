@@ -274,8 +274,11 @@ export async function upsertCompanyPublishedNumbers(
     throw new Error('PII_KEYRING_REQUIRED: cannot write encrypted company_contact_number without PII_KEYRING_JSON');
   }
 
-  // 加载同公司已绑定具名联系人的号码/IM 集合（经 piiExtension 解密），防已挂人号码被重复新建为 ACTIVE 公布行。
+  // 加载同公司已绑定具名联系人的号码/IM 集合（经 piiExtension 解密），防已挂人号码被重复新建为 ACTIVE 公布行，
+  // 并在 12-10 决定第 1 条（单人手机兼公司热线）下同步更新 contact_point.also_company_hotline。
   const contactOwnedKeys = new Set<string>();
+  const contactOwnerIdsBySeed = new Map<string, Set<string>>();
+  const contactPointIdsBySeed = new Map<string, string[]>();
   const cpDelegate = (tx as unknown as { contactPoint?: Prisma.TransactionClient['contactPoint'] })
     .contactPoint;
   if (cpDelegate && typeof cpDelegate.findMany === 'function') {
@@ -285,13 +288,18 @@ export async function upsertCompanyPublishedNumbers(
         type: { in: ['phone', 'whatsapp', 'wechat', 'telegram', 'line', 'zalo', 'viber', 'kakao'] },
         contact: { companyId: args.companyId },
       },
-      select: { type: true, value: true, phoneExt: true },
+      select: { id: true, contactId: true, type: true, value: true, phoneExt: true },
     });
     for (const pt of ownedPoints) {
       if (!isNumberChannelKind(pt.type) || typeof pt.value !== 'string') continue;
-      contactOwnedKeys.add(
-        blindKeySeed({ channel: pt.type, value: pt.value, phoneExt: pt.phoneExt }),
-      );
+      const ptSeed = blindKeySeed({ channel: pt.type, value: pt.value, phoneExt: pt.phoneExt });
+      contactOwnedKeys.add(ptSeed);
+      const owners = contactOwnerIdsBySeed.get(ptSeed) ?? new Set<string>();
+      owners.add(pt.contactId);
+      contactOwnerIdsBySeed.set(ptSeed, owners);
+      const ids = contactPointIdsBySeed.get(ptSeed) ?? [];
+      ids.push(pt.id);
+      contactPointIdsBySeed.set(ptSeed, ids);
     }
   }
 
@@ -451,13 +459,43 @@ export async function upsertCompanyPublishedNumbers(
         continue;
       }
 
-      // 号码去重语义（设计 §3.3 #3）：已晋升挂人或已标记失效的行，重抓不改回 ACTIVE、不重复建未核实条目，仅单调推进 last_seen_at！
+      // 号码去重语义（设计 §3.3 #3 + 2026-12-10 决定第 1 条）：已晋升挂人或已标记失效的行，重抓不改回 ACTIVE、
+      // 不重复建未核实条目；单调推进 last_seen_at，若单人已挂号码后续又在公司热线位置被观察到，同步补标 also_company_hotline = true。
       if (existing.lifecycleStatus !== 'ACTIVE') {
+        const promotePatch: Record<string, unknown> = {};
         if (validated.lastSeenAt.getTime() > existing.lastSeenAt.getTime()) {
+          promotePatch.lastSeenAt = validated.lastSeenAt;
+        }
+        const shouldMarkAlsoHotline =
+          existing.lifecycleStatus === 'PROMOTED_TO_CONTACT' &&
+          input.attributionScope === 'COMPANY_HOTLINE' &&
+          !isExplicitSharedStaffHotline &&
+          !existing.alsoCompanyHotline;
+        if (shouldMarkAlsoHotline) {
+          promotePatch.alsoCompanyHotline = true;
+        }
+        if (Object.keys(promotePatch).length > 0) {
           await numberDelegate.update({
             where: { id: existing.id },
-            data: { lastSeenAt: validated.lastSeenAt },
+            data: promotePatch,
           });
+        }
+        if (
+          shouldMarkAlsoHotline &&
+          cpDelegate &&
+          typeof cpDelegate.updateMany === 'function'
+        ) {
+          const matchingPtIds = contactPointIdsBySeed.get(seed) ?? [];
+          if (matchingPtIds.length > 0) {
+            await cpDelegate.updateMany({
+              where: {
+                workspaceId: args.workspaceId,
+                id: { in: matchingPtIds },
+                alsoCompanyHotline: false,
+              },
+              data: { alsoCompanyHotline: true },
+            });
+          }
         }
         touchedPromotedOrInvalid += 1;
         continue;
@@ -559,8 +597,28 @@ export async function upsertCompanyPublishedNumbers(
       continue;
     }
 
-    // 若同公司已有具名联系人持有完全一致的号码/分机，且非确认的多人共用热线，则不重复新建 ACTIVE 公布行。
+    // 若同公司已有具名联系人持有完全一致的号码/分机，且非确认的多人共用热线，则不重复新建 ACTIVE 公布行；
+    // 按 2026-12-10 决定第 1 条：若仅 1 位具名员工持有该号且此次又在公司热线位置（如页脚）观察到，补标 contact_point.also_company_hotline = true。
     if (contactOwnedKeys.has(seed) && !isExplicitSharedStaffHotline) {
+      const owners = contactOwnerIdsBySeed.get(seed);
+      const matchingPtIds = contactPointIdsBySeed.get(seed) ?? [];
+      if (
+        input.attributionScope === 'COMPANY_HOTLINE' &&
+        owners?.size === 1 &&
+        matchingPtIds.length > 0 &&
+        cpDelegate &&
+        typeof cpDelegate.updateMany === 'function'
+      ) {
+        const res = await cpDelegate.updateMany({
+          where: {
+            workspaceId: args.workspaceId,
+            id: { in: matchingPtIds },
+            alsoCompanyHotline: false,
+          },
+          data: { alsoCompanyHotline: true },
+        });
+        if (res.count > 0) updated += 1;
+      }
       skippedOwnedByContact += 1;
       continue;
     }
@@ -766,6 +824,29 @@ export async function promotePublishedNumbersForContact(
     },
   });
 
+  // 2026-12-10 决定第 1 条：核对同公司是否存在**其他**具名联系人已持有同号，仅单一具名员工持有且同时出现在
+  // 公司热线位置（corporate_mobile / corporate_messaging_number）时晋升挂人并标 also_company_hotline = true。
+  const otherContactOwnedPointKeys = new Set<string>();
+  const cpDelegate = (tx as unknown as { contactPoint?: Prisma.TransactionClient['contactPoint'] })
+    .contactPoint;
+  if (cpDelegate && typeof cpDelegate.findMany === 'function') {
+    const otherPoints = await cpDelegate.findMany({
+      where: {
+        workspaceId: args.workspaceId,
+        contactId: { not: args.contactId },
+        type: { in: ['phone', 'whatsapp', 'wechat', 'telegram', 'line', 'zalo', 'viber', 'kakao'] },
+        contact: { companyId: args.companyId },
+      },
+      select: { type: true, value: true, phoneExt: true },
+    });
+    for (const pt of otherPoints) {
+      if (!isNumberChannelKind(pt.type) || typeof pt.value !== 'string') continue;
+      otherContactOwnedPointKeys.add(
+        blindKeySeed({ channel: pt.type, value: pt.value, phoneExt: pt.phoneExt }),
+      );
+    }
+  }
+
   let promotedCount = 0;
   for (const row of matches) {
     const meta = candidateKeyToPointMeta.get(row.numberBlindKey);
@@ -779,14 +860,17 @@ export async function promotePublishedNumbersForContact(
     ) {
       continue;
     }
-    // 手机派生检查到的 WhatsApp 仅晋升 UNVERIFIED 或显式 alsoCompanyHotline
+    // 若同公司已有其他具名员工持有同号，则不可由单人独占晋升
+    if (row.attributionScope === 'COMPANY_HOTLINE' && otherContactOwnedPointKeys.has(meta.pointKey)) {
+      continue;
+    }
+    // 部门/门店热线或手机派生检查到的 WhatsApp 仅在显式 alsoCompanyHotline 时晋升；
+    // 普通页脚/公司热线手机（corporate_mobile / corporate_messaging_number）按 2026-12-10 决定第 1 条：
+    // 仅单一具名员工有明确证据时晋升挂人并同步标 also_company_hotline = true。
     if (
       row.attributionScope === 'COMPANY_HOTLINE' &&
       !meta.alsoCompanyHotline &&
-      (row.unassignedReason === 'corporate_mobile' ||
-        row.unassignedReason === 'department_or_branch_mobile' ||
-        row.unassignedReason === 'corporate_messaging_number' ||
-        meta.isDerivedWa)
+      (row.unassignedReason === 'department_or_branch_mobile' || meta.isDerivedWa)
     ) {
       continue;
     }

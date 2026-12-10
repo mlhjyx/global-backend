@@ -418,12 +418,20 @@ export async function loadCompanySharedPhoneAndWhatsappNumbers(
       where: {
         workspaceId,
         companyId,
-        lifecycleStatus: 'ACTIVE',
+        lifecycleStatus: { not: 'INVALID' },
         OR: [
           { attributionScope: 'COMPANY_SWITCHBOARD' },
+          { attributionScope: 'COMPANY_HOTLINE' },
+          { alsoCompanyHotline: true },
           {
-            attributionScope: 'COMPANY_HOTLINE',
-            unassignedReason: 'shared_mobile_across_staff',
+            unassignedReason: {
+              in: [
+                'corporate_mobile',
+                'shared_mobile_across_staff',
+                'department_or_branch_mobile',
+                'corporate_messaging_number',
+              ],
+            },
           },
         ],
       },

@@ -27,6 +27,7 @@ import {
   blindContactKey,
   blindContactKeyCandidates,
   PII_PURPOSE,
+  piiKeyConfigured,
 } from '../compliance/pii-crypto';
 import { cleanEmail } from '../acquisition/clean';
 import { classifyContactEmail } from './contact-classifier';
@@ -49,10 +50,14 @@ import {
   recordContactPointVerificationEvent,
 } from './contact-point-verification-event';
 import {
+  deleteCompanyContactPointsMatchingNumbers,
   setEmailPointState,
   upsertObservedContactPoint,
 } from './contact-point-writer';
-import { promotePublishedNumbersForContact } from './company-contact-number';
+import {
+  promotePublishedNumbersForContact,
+  upsertCompanyPublishedNumbers,
+} from './company-contact-number';
 import {
   canonicalizeNumberValueForKey,
   computeCredibilityForScope,
@@ -60,6 +65,7 @@ import {
   extractCanonicalE164FromNumberChannel,
   isNumberChannelKind,
   mapContactAcquisitionToAttributionMethod,
+  normalizeNumberSourceType,
   sanitizeRawLabel,
   type NumberLabelStatus,
   type NumberPageLocation,
@@ -535,26 +541,67 @@ export async function persistDiscoveredContacts(
       }
     }
   }
-  // N5 B3：同批内若 >=2 名不同人员共享同一无分机手机/号码型 IM，自动并入多人共用排除集
+  // N5 B3 + 2026-12-10 决定第 1 条：跨批次或同批次若 >=2 名不同员工（非相似姓名）共享同一无分机手机/WhatsApp，
+  // 确证为多人共用热线：并入多人共用排除集、收敛既有单人 contact_point 并同步更新 company_contact_number 为 COMPANY_HOTLINE(shared_mobile_across_staff)。
   {
     const ownersBySharedKey = new Map<string, string[]>();
-    const recordBatchOwner = (key: string | null, fullName: string) => {
+    const sampleMetaBySharedKey = new Map<
+      string,
+      { channel: 'phone' | 'whatsapp'; sourcePage?: string; observedAt?: Date }
+    >();
+    const recordOwner = (
+      key: string | null,
+      fullName: string,
+      meta?: { channel: 'phone' | 'whatsapp'; sourcePage?: string; observedAt?: Date },
+    ) => {
       if (!key) return;
       const list = ownersBySharedKey.get(key) ?? [];
       if (!list.some((existingName) => similarNames(existingName, fullName))) {
         list.push(fullName);
         ownersBySharedKey.set(key, list);
       }
+      if (meta && (!sampleMetaBySharedKey.has(key) || (!sampleMetaBySharedKey.get(key)?.sourcePage && meta.sourcePage))) {
+        sampleMetaBySharedKey.set(key, meta);
+      }
     };
+    for (const existingPerson of people) {
+      if (!existingPerson.fullName?.trim()) continue;
+      for (const pt of existingPerson.contactPoints) {
+        if (
+          pt.type === 'phone' &&
+          !normalizeContactPhoneExt(pt.phoneExt) &&
+          normalizeContactPhoneType(pt.phoneType) === 'mobile'
+        ) {
+          const e164 = extractCanonicalE164FromNumberChannel('phone', pt.value, locked[0].country);
+          recordOwner(e164, existingPerson.fullName, {
+            channel: 'phone',
+            sourcePage: pt.sourceUrl ?? existingPerson.primarySourceUrl ?? undefined,
+          });
+        } else if (pt.type === 'whatsapp') {
+          const e164 = extractCanonicalE164FromNumberChannel('whatsapp', pt.value, locked[0].country);
+          recordOwner(e164, existingPerson.fullName, {
+            channel: 'whatsapp',
+            sourcePage: pt.sourceUrl ?? existingPerson.primarySourceUrl ?? undefined,
+          });
+        }
+      }
+    }
+    const incomingBatchSharedKeys = new Set<string>();
     for (const cand of args.contacts) {
       if (!cand.fullName?.trim()) continue;
+      const candObsDate = safeObservedAt(cand.observedAt) ?? new Date();
       if (
         cand.phone &&
         !normalizeContactPhoneExt(cand.phoneExt) &&
         normalizeContactPhoneType(cand.phoneType) === 'mobile'
       ) {
         const e164 = extractCanonicalE164FromNumberChannel('phone', cand.phone, locked[0].country);
-        recordBatchOwner(e164, cand.fullName);
+        if (e164) incomingBatchSharedKeys.add(e164);
+        recordOwner(e164, cand.fullName, {
+          channel: 'phone',
+          sourcePage: cand.sourcePage,
+          observedAt: candObsDate,
+        });
       }
       for (const ap of cand.additionalPhones ?? []) {
         if (
@@ -563,19 +610,113 @@ export async function persistDiscoveredContacts(
           normalizeContactPhoneType(ap.phoneType) === 'mobile'
         ) {
           const e164 = extractCanonicalE164FromNumberChannel('phone', ap.value, locked[0].country);
-          recordBatchOwner(e164, cand.fullName);
+          if (e164) incomingBatchSharedKeys.add(e164);
+          recordOwner(e164, cand.fullName, {
+            channel: 'phone',
+            sourcePage: cand.sourcePage,
+            observedAt: candObsDate,
+          });
         }
       }
       if (cand.whatsapp) {
         const e164 = extractCanonicalE164FromNumberChannel('whatsapp', cand.whatsapp, locked[0].country);
-        recordBatchOwner(e164, cand.fullName);
+        if (e164) incomingBatchSharedKeys.add(e164);
+        recordOwner(e164, cand.fullName, {
+          channel: 'whatsapp',
+          sourcePage: cand.sourcePage,
+          observedAt: candObsDate,
+        });
       }
     }
+    const newlyConfirmedShared: Array<{
+      e164: string;
+      channel: 'phone' | 'whatsapp';
+      sourcePage?: string;
+      observedAt: Date;
+    }> = [];
     for (const [key, owners] of ownersBySharedKey.entries()) {
       if (owners.length >= 2) {
         for (const eq of equivalentE164PhoneValues(key)) {
           hardSharedStaffNumbers.add(eq);
         }
+        if (incomingBatchSharedKeys.has(key)) {
+          const meta = sampleMetaBySharedKey.get(key);
+          newlyConfirmedShared.push({
+            e164: key,
+            channel: meta?.channel ?? 'phone',
+            sourcePage: meta?.sourcePage,
+            observedAt: meta?.observedAt ?? new Date(),
+          });
+        }
+      }
+    }
+    if (newlyConfirmedShared.length > 0) {
+      const targets = newlyConfirmedShared.map((item) => ({
+        channel: item.channel,
+        value: item.e164,
+      }));
+      await deleteCompanyContactPointsMatchingNumbers(tx, {
+        workspaceId: args.workspaceId,
+        companyId: args.company.id,
+        targets,
+        countryHint: locked[0].country,
+      });
+      const sharedNumsToUpsert = newlyConfirmedShared
+        .map((item) => {
+          const safeUrl = safeNonSocialSourceUrl(item.sourcePage);
+          const srcType = normalizeNumberSourceType(
+            sourceTypeForContactObservation({
+              adapterKey: args.adapterKey,
+              sourcePage: item.sourcePage ?? null,
+            }),
+          );
+          if (!safeUrl && srcType !== 'customer_import' && srcType !== 'operator' && srcType !== 'social') {
+            return null;
+          }
+          const cred = computeCredibilityForScope({
+            scope: 'COMPANY_HOTLINE',
+            attributionMethod: 'dom_shared_deduction',
+            pageLocation: 'person_card',
+            labelStatus: 'no_label_on_page',
+          });
+          return {
+            channel: item.channel,
+            value: item.e164,
+            ...(item.channel === 'phone' ? { phoneType: 'mobile' as const } : {}),
+            attributionScope: 'COMPANY_HOTLINE' as const,
+            unassignedReason: 'shared_mobile_across_staff' as const,
+            labelStatus: 'no_label_on_page' as const,
+            pageLocation: 'person_card' as const,
+            sourceType: srcType,
+            ...(safeUrl ? { sourceUrl: safeUrl } : {}),
+            attributionMethod: 'dom_shared_deduction' as const,
+            credibilityTier: cred.credibilityTier,
+            confidence: cred.confidence,
+            firstSeenAt: item.observedAt,
+            lastSeenAt: item.observedAt,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (sharedNumsToUpsert.length > 0 && piiKeyConfigured()) {
+        await upsertCompanyPublishedNumbers(tx, {
+          workspaceId: args.workspaceId,
+          companyId: args.company.id,
+          numbers: sharedNumsToUpsert,
+          locksAlreadyHeld: true,
+        });
+      }
+      // 同步清理内存中的 people 视图，避免 resolvePersonIdentity 看到已被收敛的旧联系点
+      const convergedE164s = new Set<string>();
+      for (const item of newlyConfirmedShared) {
+        for (const eq of equivalentE164PhoneValues(item.e164)) convergedE164s.add(eq);
+      }
+      for (const person of people) {
+        person.contactPoints = person.contactPoints.filter((pt) => {
+          if (pt.type !== 'phone' && pt.type !== 'whatsapp') return true;
+          if (pt.type === 'phone' && normalizeContactPhoneExt(pt.phoneExt)) return true;
+          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, locked[0].country);
+          return !e164 || !equivalentE164PhoneValues(e164).some((eq) => convergedE164s.has(eq));
+        });
       }
     }
   }
