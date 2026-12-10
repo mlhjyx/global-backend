@@ -45,6 +45,7 @@ import {
   llmResultCacheKey,
   llmResultCacheTtlHours,
 } from "./llm-result-cache";
+import { isPiiModelTaskId } from "../compliance/operation-result-pii";
 
 const STRUCTURED_CONTEXT_WINDOW = 128_000;
 const MAX_PROVIDER_OUTPUT_TOKENS = 16_000;
@@ -387,6 +388,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
   const llmCache =
     registeredTask?.cacheable === true &&
+    !isPiiModelTaskId(input.task) &&
     !nativeDiscovery &&
     input.vendorWebSearch === undefined
       ? activeLlmResultCache()

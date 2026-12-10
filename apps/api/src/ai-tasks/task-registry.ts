@@ -549,7 +549,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     acceptsModelSubstitute: true,
     risk: 'medium', // 涉及个人数据抽取，下游必须过合规门
     humanGate: false,
-    cacheable: true, // PR-B：结果含个人数据——24h TTL + DSR 按 workspace 擦除
+    cacheable: false, // A23：结果含个人信息，禁止明文落 llm_extraction_cache
   },
 
   'discovery.extract_list': {
