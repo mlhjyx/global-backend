@@ -11,6 +11,7 @@ import {
 } from './company-channel-phone-guard';
 import {
   computeCompanyContactNumberBlindKeyCandidates,
+  normalizeCompanyContactNumberBlindKeySeed,
   upsertCompanyPublishedNumbers,
   type PublishedNumberWriteInput,
 } from './company-contact-number';
@@ -22,6 +23,7 @@ import {
   isNumberPageLocation,
   isPhoneNumberBearingChannelValue,
   normalizeNumberSourceType,
+  resolvePhoneChannelInput,
   sanitizeRawLabel,
   SOURCE_TYPES_ALLOWING_NULL_URL,
   type NumberChannelKind,
@@ -305,7 +307,9 @@ function buildPublishedInputForLegacyRow(args: {
   const lastSeenAt = args.lastSeenAt;
 
   if (args.channel === 'phone') {
-    const classified = classifyPhoneFactForRouting(args.rawValue, {
+    const resolved = resolvePhoneChannelInput(args.rawValue, args.phoneExt, args.countryHint);
+    if (!resolved.e164 || resolved.hasPhoneExtConflict) return null;
+    const classified = classifyPhoneFactForRouting(resolved.e164, {
       countryHint: args.countryHint,
     });
     if (!classified.valid) return null;
@@ -313,7 +317,7 @@ function buildPublishedInputForLegacyRow(args: {
       channel: 'phone',
       value: classified.e164,
       phoneType: classified.contactPhoneType,
-      ...(args.phoneExt ? { phoneExt: args.phoneExt } : {}),
+      ...(resolved.effectivePhoneExt ? { phoneExt: resolved.effectivePhoneExt } : {}),
       attributionScope: 'UNVERIFIED',
       unassignedReason:
         classified.contactPhoneType === 'mobile' ? 'corporate_mobile' : 'unverified_landline',
@@ -451,11 +455,15 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
           }),
         ]);
 
+        const companyCountryHint =
+          resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+          company.country;
         const personPhoneE164s = new Set<string>();
         const personDirectOrMobileE164s = new Set<string>();
-        const personChannelValues = new Set<string>();
+        const personNumberSeeds = new Set<string>();
         for (const pt of personPoints) {
-          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, company.country);
+          if (!isNumberChannelKind(pt.type)) continue;
+          const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, companyCountryHint);
           if (e164) {
             personPhoneE164s.add(e164);
             if (
@@ -468,25 +476,39 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
               personDirectOrMobileE164s.add(e164);
             }
           }
-          personChannelValues.add(`${pt.type}|${pt.value.trim().toLowerCase()}`);
+          personNumberSeeds.add(normalizeCompanyContactNumberBlindKeySeed({
+            channel: pt.type, value: pt.value, phoneExt: pt.phoneExt, countryHint: companyCountryHint,
+          }));
         }
 
         const unsafeChannelIdsToDelete: string[] = [];
         const publishInputs: PublishedNumberWriteInput[] = [];
-        const expectedBlindKeys = new Set<string>();
+        const expectedKeysBySeed = new Map<string, readonly string[]>();
+        function preparePublish(input: PublishedNumberWriteInput): void {
+          const keyInput = { ...input, countryHint: companyCountryHint };
+          const seed = normalizeCompanyContactNumberBlindKeySeed(keyInput);
+          if (personNumberSeeds.has(seed)) {
+            skippedAlreadyPersonOwned += 1;
+            return;
+          }
+          if (!expectedKeysBySeed.has(seed) && !dryRun) {
+            expectedKeysBySeed.set(seed, computeCompanyContactNumberBlindKeyCandidates(opts.workspaceId, keyInput));
+          }
+          publishInputs.push(input);
+        }
         const now = new Date();
 
         for (const row of channels) {
           const e164 =
             isNumberChannelKind(row.channel)
-              ? extractCanonicalE164FromNumberChannel(row.channel, row.value, company.country)
+              ? extractCanonicalE164FromNumberChannel(row.channel, row.value, companyCountryHint)
               : null;
           const matchesDirectPersonal =
             e164 !== null &&
             (personDirectOrMobileE164s.has(e164) ||
               (personPhoneE164s.has(e164) && !isProvenCorporateSwitchboardChannel(row)));
           const safePlaintext =
-            isSafePlaintextCompanyChannel(row, { countryHint: company.country }) &&
+            isSafePlaintextCompanyChannel(row, { countryHint: companyCountryHint }) &&
             !matchesDirectPersonal;
 
           if (safePlaintext) {
@@ -495,18 +517,9 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
           }
 
           unsafePlaintextChannelsFound += 1;
-          unsafeChannelIdsToDelete.push(row.id);
 
           if (row.status === 'INVALID' || !isNumberChannelKind(row.channel)) {
-            continue;
-          }
-
-          const alreadyOwned =
-            matchesDirectPersonal ||
-            (e164 !== null && personPhoneE164s.has(e164)) ||
-            personChannelValues.has(`${row.channel}|${row.value.trim().toLowerCase()}`);
-          if (alreadyOwned) {
-            skippedAlreadyPersonOwned += 1;
+            unsafeChannelIdsToDelete.push(row.id);
             continue;
           }
 
@@ -514,7 +527,7 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
             channel: row.channel,
             rawValue: row.value,
             phoneExt: row.phoneExt,
-            countryHint: company.country,
+            countryHint: companyCountryHint,
             labelStatus: row.labelStatus,
             rawLabel: row.rawLabel,
             pageLocation: row.pageLocation,
@@ -529,38 +542,20 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
             skippedInvalid += 1;
             continue;
           }
-          const companyCountryHint =
-            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
-            company.country;
-          publishInputs.push(candidate);
-          if (!dryRun) {
-            for (const key of computeCompanyContactNumberBlindKeyCandidates(opts.workspaceId, {
-              channel: candidate.channel,
-              value: candidate.value,
-              phoneExt: candidate.phoneExt,
-              countryHint: companyCountryHint,
-            })) {
-              expectedBlindKeys.add(key);
-            }
-          }
+          // A shared base number can affect plaintext eligibility. Only an exact
+          // channel and extension match proves that an endpoint is already stored.
+          preparePublish(candidate);
+          unsafeChannelIdsToDelete.push(row.id);
         }
 
         const attrScan = inspectAndScrubLegacyAttributes(company.attributes);
         for (const ext of attrScan.extracts) {
           unsafeAttributeEntriesFound += 1;
-          const e164 = extractCanonicalE164FromNumberChannel(ext.channel, ext.value, company.country);
-          const alreadyOwned =
-            (e164 !== null && personPhoneE164s.has(e164)) ||
-            personChannelValues.has(`${ext.channel}|${ext.value.trim().toLowerCase()}`);
-          if (alreadyOwned) {
-            skippedAlreadyPersonOwned += 1;
-            continue;
-          }
           const seenAt = ext.observedAt ?? now;
           const candidate = buildPublishedInputForLegacyRow({
             channel: ext.channel,
             rawValue: ext.value,
-            countryHint: company.country,
+            countryHint: companyCountryHint,
             sourceType: 'homepage',
             sourceUrl: ext.sourceUrl,
             companyDomain: company.domain,
@@ -570,22 +565,10 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
           });
           if (!candidate) {
             skippedInvalid += 1;
+            if (!dryRun) throw new Error('LEGACY_MIGRATION_ATTRIBUTE_UNRESOLVED');
             continue;
           }
-          const companyCountryHint =
-            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
-            company.country;
-          publishInputs.push(candidate);
-          if (!dryRun) {
-            for (const key of computeCompanyContactNumberBlindKeyCandidates(opts.workspaceId, {
-              channel: candidate.channel,
-              value: candidate.value,
-              phoneExt: candidate.phoneExt,
-              countryHint: companyCountryHint,
-            })) {
-              expectedBlindKeys.add(key);
-            }
-          }
+          preparePublish(candidate);
         }
 
         if (dryRun) {
@@ -593,9 +576,6 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
         }
 
         if (publishInputs.length > 0) {
-          const companyCountryHint =
-            resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
-            company.country;
           const upsertRes = await upsertCompanyPublishedNumbers(tx, {
             workspaceId: opts.workspaceId,
             companyId,
@@ -605,40 +585,25 @@ export async function migrateWorkspaceLegacyCompanyNumbers(
             locksAlreadyHeld: true,
           });
           migratedToEncrypted += upsertRes.written + upsertRes.updated;
-          skippedAlreadyPersonOwned += upsertRes.skippedOwnedByContact;
 
-          // 仅在存在实际写入/已有行（未被公司级禁联跳过）时核对密文落盘
-          const keys = [...expectedBlindKeys];
-          if (keys.length > 0 && !upsertRes.suppressed) {
-            const stored = await tx.companyContactNumber.findMany({
-              where: {
-                workspaceId: opts.workspaceId,
-                companyId,
-                numberBlindKey: { in: keys },
-              },
-              select: {
-                numberBlindKey: true,
-                isEncrypted: true,
-                valueCiphertext: true,
-                valuePlaintext: true,
-              },
-            });
-            for (const s of stored) {
-              if (!s.isEncrypted || !s.valueCiphertext || s.valuePlaintext !== null) {
-                throw new Error(
-                  `LEGACY_MIGRATION_ENCRYPTION_VERIFY_FAILED: company=${companyId} key=${s.numberBlindKey}`,
-                );
-              }
-            }
-            const expectedStoredMin =
-              publishInputs.length - upsertRes.skippedOwnedByContact;
-            if (expectedStoredMin > 0 && stored.length === 0) {
-              throw new Error(
-                `LEGACY_MIGRATION_READBACK_EMPTY: company=${companyId} expected=${expectedStoredMin}`,
-              );
-            }
-            verifiedEncryptedRows += stored.length;
+          const keyGroups = [...expectedKeysBySeed.values()];
+          const stored = await tx.companyContactNumber.findMany({
+            where: { workspaceId: opts.workspaceId, companyId,
+              numberBlindKey: { in: [...new Set(keyGroups.flat())] } },
+            select: {
+              numberBlindKey: true,
+              isEncrypted: true,
+              valueCiphertext: true,
+              valuePlaintext: true,
+            },
+          });
+          const encrypted = new Set(stored.filter(row =>
+            row.isEncrypted && row.valueCiphertext && row.valuePlaintext === null,
+          ).map(row => row.numberBlindKey));
+          if (keyGroups.some(keys => !keys.some(key => encrypted.has(key)))) {
+            throw new Error('LEGACY_MIGRATION_ENCRYPTED_READBACK_INCOMPLETE');
           }
+          verifiedEncryptedRows += encrypted.size;
         }
 
         if (unsafeChannelIdsToDelete.length > 0) {
