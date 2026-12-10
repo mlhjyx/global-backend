@@ -172,14 +172,29 @@ export interface ProviderContactRecord {
   phoneType?: import('./contact-channel-types').ContactPhoneType;
   /** 纯数字分机号（1～8 位）。 */
   phoneExt?: string;
+  /** 2026-12-10 负责人决定第 1 条：主电话同时作为公司热线。 */
+  phoneAlsoCompanyHotline?: boolean;
+  /** 主电话 7 项归属元数据（页面位置/标签状态/标签原文）。 */
+  phonePageLocation?: import('./number-attribution').NumberPageLocation;
+  phoneLabelStatus?: import('./number-attribution').NumberLabelStatus;
+  phoneRawLabel?: string;
   /** 同一人的其他个人电话（例如名片同时印有直线座机与个人手机时两条均保留）。 */
   additionalPhones?: ReadonlyArray<{
     readonly value: string;
     readonly phoneType?: import('./contact-channel-types').ContactPhoneType;
     readonly phoneExt?: string;
+    readonly alsoCompanyHotline?: boolean;
+    readonly pageLocation?: import('./number-attribution').NumberPageLocation;
+    readonly labelStatus?: import('./number-attribution').NumberLabelStatus;
+    readonly rawLabel?: string;
   }>;
   /** 个人商务 WhatsApp（E.164 号码或官方 wa.me/message 短链）。 */
   whatsapp?: string;
+  /** 2026-12-10 负责人决定第 1 条：个人 WhatsApp 同时作为公司热线。 */
+  whatsappAlsoCompanyHotline?: boolean;
+  whatsappPageLocation?: import('./number-attribution').NumberPageLocation;
+  whatsappLabelStatus?: import('./number-attribution').NumberLabelStatus;
+  whatsappRawLabel?: string;
   linkedin?: string;
   /** 个人 XING 职业主页（https://www.xing.com/profile/...）。 */
   xing?: string;
@@ -190,6 +205,10 @@ export interface ProviderContactRecord {
       'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing'
     >;
     readonly value: string;
+    readonly alsoCompanyHotline?: boolean;
+    readonly pageLocation?: import('./number-attribution').NumberPageLocation;
+    readonly labelStatus?: import('./number-attribution').NumberLabelStatus;
+    readonly rawLabel?: string;
   }>;
   /** 买家委员会角色分类（decision_maker/economic_buyer/technical_buyer/influencer/…），仅决策人源提供。 */
   buyingRole?: string;
@@ -338,6 +357,11 @@ export interface ContactDiscoveryResult {
    * INPI 的 NAF/成立日/人数档位/地址）。由 contact-discovery-core 在同一事务内按 F1 4 级权威合并落库。
    */
   companyAttributesPatch?: CompanyAttributesPatch;
+  /**
+   * N5 PR-A：挂不了唯一自然人、或因手机号/号码型 IM 不可明文存储的「官网公布号码」栏候选（`COMPANY_HOTLINE` / `UNVERIFIED`），
+   * 由 `contact-discovery-core` 扣除本轮全站已挂人个人号后同事务加密写入 `company_contact_number`。
+   */
+  publishedNumbers?: import('./company-contact-number').PublishedNumberWriteInput[];
   /**
    * N2M：本适配器在已核对页面（如 `/team`）确认归属到具体自然人名下的个人独占电话与渠道键，
    * 供 `contact-discovery-core` 在入库前对其他适配器（如 `public_web`）的公司渠道做跨页二次扣减。

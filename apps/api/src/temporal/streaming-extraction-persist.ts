@@ -8,6 +8,7 @@ import {
   persistCompanyContactPoints,
 } from '../discovery/company-contact-points';
 import { upsertCompanyContactChannels } from '../discovery/company-contact-channel';
+import { upsertCompanyPublishedNumbers } from '../discovery/company-contact-number';
 import { resolveCompanyPhoneCountryHint } from '../discovery/company-channel-phone-guard';
 import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
 import { loadCompanyForSuppressionSafeWrite } from '../discovery/company-suppression-gate';
@@ -212,6 +213,42 @@ export async function persistStreamingExtractionFacts(
           }),
         );
       }
+    }
+  }
+  if (promoted.publishedNumbers.length > 0) {
+    const hasSavepoint = typeof tx.$executeRaw === 'function';
+    if (hasSavepoint) {
+      await tx.$executeRaw(Prisma.sql`SAVEPOINT streaming_published_numbers`);
+    }
+    try {
+      await upsertCompanyPublishedNumbers(tx, {
+        workspaceId,
+        companyId,
+        numbers: promoted.publishedNumbers,
+        seenAt: checkedAt,
+        locksAlreadyHeld: true,
+        audit: {
+          actorId: 'system:streaming_extraction',
+          actorKind: 'system',
+          purpose: 'run_contact_materialization',
+        },
+      });
+      if (hasSavepoint) {
+        await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_published_numbers`);
+      }
+    } catch (error) {
+      if (hasSavepoint) {
+        await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT streaming_published_numbers`);
+        await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_published_numbers`);
+      }
+      console.warn(
+        '[streaming-extraction-persist] company_contact_number write skipped after error',
+        JSON.stringify({
+          companyId,
+          numberCount: promoted.publishedNumbers.length,
+          errorName: error instanceof Error ? error.name : 'unknown',
+        }),
+      );
     }
   }
   if (nextOverview) {

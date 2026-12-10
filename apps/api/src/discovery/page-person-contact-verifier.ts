@@ -12,6 +12,7 @@ import {
   isRejectedNonPersonEntity,
 } from '../common/person-name-evidence';
 import {
+  classifyPhoneFactForRouting,
   evaluateCompanyChannelPhone,
   hasCorporateDepartmentLabel,
   hasPersonRoleTitle,
@@ -23,6 +24,20 @@ import type {
   CompanyContactChannelKind,
   ContactPhoneType,
 } from './contact-channel-types';
+import {
+  canonicalizeNumberValueForKey,
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+  mapMessagingSourceContextToPageLocation,
+  mapPhoneSourceContextToPageLocation,
+  type NumberAttributionMethod,
+  type NumberChannelKind,
+  type NumberCredibilityTier,
+  type NumberLabelStatus,
+  type NumberPageLocation,
+  type NumberUnassignedReason,
+} from './number-attribution';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifier';
 import type { AtomicCandidateBlock, ModelCallChunk } from './page-person-contact-chunker';
 import {
@@ -44,6 +59,7 @@ import {
   type StructuredHtmlExtractionResult,
   type StructuredPersonCard,
   type StructuredPersonPhone,
+  type StructuredPublishedNumberCandidate,
 } from './shared-contact-channel-extractor';
 
 /**
@@ -205,6 +221,8 @@ export interface VerifyPageModelOutputInput {
 export interface VerifyPageModelOutputResult {
   readonly people: readonly StructuredPersonCard[];
   readonly companyChannels: readonly StructuredCompanyChannel[];
+  /** N5 PR-A：加密「官网公布号码」栏输出（`COMPANY_HOTLINE` 公司热线 / `UNVERIFIED` 未核实），逐条带齐 7 项归属元数据。 */
+  readonly publishedNumbers: readonly StructuredPublishedNumberCandidate[];
   readonly claimedPersonalPhoneE164s: ReadonlySet<string>;
   readonly claimedPersonalChannelKeys: ReadonlySet<string>;
   readonly unclearPersonContextPhoneDigits: ReadonlySet<string>;
@@ -5069,6 +5087,179 @@ export function buildVerifiedChunkProjection(
 // 阶段 2：页级跨块规则核对器（R1 抽屉原理共用号剥离 + 同页冲突分桶 + #1349 + 防漏入公司）
 // ---------------------------------------------------------------------------
 
+const PUBLISHED_LABEL_STATUS_RANK: Readonly<Record<NumberLabelStatus, number>> = {
+  no_label_on_page: 1,
+  icon_only: 2,
+  explicit_label: 3,
+};
+
+const PUBLISHED_CREDIBILITY_RANK: Readonly<Record<NumberCredibilityTier, number>> = {
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+  VERIFIED: 4,
+};
+
+function publishedNumberCandidateKey(c: {
+  readonly channel: NumberChannelKind;
+  readonly value: string;
+  readonly phoneExt?: string;
+}): string {
+  const canon = canonicalizeNumberValueForKey(c.channel, c.value);
+  return c.channel === 'phone' ? `phone:${canon}|${c.phoneExt ?? ''}` : `${c.channel}:${canon}`;
+}
+
+function mergePublishedNumberCandidate(
+  list: StructuredPublishedNumberCandidate[],
+  byKey: Map<string, number>,
+  candidate: StructuredPublishedNumberCandidate,
+): void {
+  const key = publishedNumberCandidateKey(candidate);
+  const existingIdx = byKey.get(key);
+  if (existingIdx === undefined) {
+    byKey.set(key, list.length);
+    list.push(candidate);
+    return;
+  }
+  const prev = list[existingIdx]!;
+  const keepCandidateScope =
+    candidate.attributionScope === 'COMPANY_HOTLINE' && prev.attributionScope !== 'COMPANY_HOTLINE';
+  const sameScope = candidate.attributionScope === prev.attributionScope;
+  const nextScope = keepCandidateScope ? 'COMPANY_HOTLINE' : prev.attributionScope;
+  let nextReason: NumberUnassignedReason = keepCandidateScope
+    ? candidate.unassignedReason
+    : prev.unassignedReason;
+  if (
+    nextScope === 'COMPANY_HOTLINE' &&
+    (prev.unassignedReason === 'shared_mobile_across_staff' ||
+      candidate.unassignedReason === 'shared_mobile_across_staff')
+  ) {
+    nextReason = 'shared_mobile_across_staff';
+  }
+  const candidateLabelBetter =
+    PUBLISHED_LABEL_STATUS_RANK[candidate.labelStatus] >
+    PUBLISHED_LABEL_STATUS_RANK[prev.labelStatus];
+  const nextLabelStatus = candidateLabelBetter ? candidate.labelStatus : prev.labelStatus;
+  const nextRawLabel =
+    nextLabelStatus === 'explicit_label'
+      ? (candidateLabelBetter ? candidate.rawLabel : prev.rawLabel) ??
+        candidate.rawLabel ??
+        prev.rawLabel
+      : undefined;
+  const nextPageLocation =
+    prev.pageLocation === 'body_text' && candidate.pageLocation !== 'body_text'
+      ? candidate.pageLocation
+      : prev.pageLocation;
+  const nextCredibilityTier =
+    PUBLISHED_CREDIBILITY_RANK[candidate.credibilityTier] >
+    PUBLISHED_CREDIBILITY_RANK[prev.credibilityTier]
+      ? candidate.credibilityTier
+      : prev.credibilityTier;
+  const nextConfidence = Math.max(prev.confidence, candidate.confidence);
+  const nextMethod: NumberAttributionMethod = keepCandidateScope
+    ? candidate.attributionMethod
+    : sameScope &&
+        candidate.attributionMethod === 'dom_shared_deduction' &&
+        prev.attributionMethod !== 'dom_shared_deduction'
+      ? candidate.attributionMethod
+      : sameScope &&
+          candidate.attributionMethod === 'model_verified' &&
+          prev.attributionMethod !== 'model_verified' &&
+          prev.attributionMethod !== 'dom_shared_deduction'
+        ? candidate.attributionMethod
+        : prev.attributionMethod;
+  const nextPhoneType =
+    prev.phoneType && prev.phoneType !== 'unknown'
+      ? prev.phoneType
+      : candidate.phoneType ?? prev.phoneType;
+
+  list[existingIdx] = {
+    ...prev,
+    ...(nextPhoneType ? { phoneType: nextPhoneType } : {}),
+    attributionScope: nextScope,
+    unassignedReason: nextReason,
+    labelStatus: nextLabelStatus,
+    ...(nextRawLabel ? { rawLabel: nextRawLabel } : {}),
+    pageLocation: nextPageLocation,
+    attributionMethod: nextMethod,
+    credibilityTier: nextCredibilityTier,
+    confidence: nextConfidence,
+    ...(prev.phoneSourceContext ?? candidate.phoneSourceContext
+      ? { phoneSourceContext: prev.phoneSourceContext ?? candidate.phoneSourceContext }
+      : {}),
+    ...(prev.messagingSourceContext ?? candidate.messagingSourceContext
+      ? { messagingSourceContext: prev.messagingSourceContext ?? candidate.messagingSourceContext }
+      : {}),
+  };
+}
+
+function mapIndexedBlockToPageLocation(
+  block: IndexedAtomicBlock | undefined,
+  fallbackPageKind?: string,
+): NumberPageLocation {
+  if (!block) {
+    return fallbackPageKind === 'impressum' ? 'impressum_body' : 'body_text';
+  }
+  if (block.isFooter) return 'document_footer';
+  if (/(?:^|>)header(?:[.#[]|$)/iu.test(block.block.tagPath)) return 'header';
+  if (block.blockKind === 'json_ld') return 'json_ld';
+  if (block.blockKind === 'impressum_block') return 'impressum_body';
+  if (
+    block.blockKind === 'card' ||
+    block.blockKind === 'list_item' ||
+    block.blockKind === 'dl_item'
+  ) {
+    return 'person_card';
+  }
+  if (block.blockKind === 'table_row' || block.blockKind === 'table_kv') {
+    return 'contact_table';
+  }
+  if (block.blockKind === 'contact_block') return 'branch_or_dept_block';
+  return fallbackPageKind === 'impressum' ? 'impressum_body' : 'body_text';
+}
+
+function inferPageLocationFromBlocksByDigits(
+  blocks: readonly IndexedAtomicBlock[],
+  rawVal: string,
+  preferPersonCard: boolean,
+  fallbackPageKind?: string,
+): NumberPageLocation {
+  const digits = normDigits(rawVal);
+  const tail7 = digits.length >= 7 ? digits.slice(-7) : '';
+  if (tail7) {
+    const matched = blocks.filter((b) => b.ownDigits.includes(tail7) || b.digits.includes(tail7));
+    if (matched.length > 0) {
+      if (preferPersonCard) {
+        const cardHit = matched.find(
+          (b) =>
+            !b.isFooter &&
+            (b.blockKind === 'card' ||
+              b.blockKind === 'table_row' ||
+              b.blockKind === 'table_kv' ||
+              b.blockKind === 'dl_item' ||
+              b.blockKind === 'list_item'),
+        );
+        if (cardHit) return mapIndexedBlockToPageLocation(cardHit, fallbackPageKind);
+      }
+      const nonFooter = matched.find((b) => !b.isFooter);
+      return mapIndexedBlockToPageLocation(nonFooter ?? matched[0], fallbackPageKind);
+    }
+  }
+  if (preferPersonCard) return 'person_card';
+  return fallbackPageKind === 'impressum' ? 'impressum_body' : 'body_text';
+}
+
+function inferPageLocationForCompanyChannel(
+  ch: StructuredCompanyChannel,
+  fallbackPageKind?: string,
+): NumberPageLocation {
+  if (ch.pageLocation) return ch.pageLocation;
+  if (ch.channel === 'phone') {
+    return mapPhoneSourceContextToPageLocation(ch.phoneSourceContext, fallbackPageKind);
+  }
+  return mapMessagingSourceContextToPageLocation(ch.messagingSourceContext, fallbackPageKind);
+}
+
 interface PendingPagePerson {
   readonly pKey: string;
   readonly instanceId: string;
@@ -5179,6 +5370,13 @@ export function verifyPageModelOutputs(
     readonly kind: 'phone' | 'whatsapp' | 'im' | 'social';
     readonly value: string;
     readonly phoneExt?: string;
+  }> = [];
+  const unclearPublishedCandidates: Array<{
+    readonly kind: 'phone' | 'whatsapp' | 'im';
+    readonly value: string;
+    readonly phoneExt?: string;
+    readonly fromPersonContext: boolean;
+    readonly fromVeto: boolean;
   }> = [];
   const unclearDerivedIms: Array<{
     readonly channel: DerivedImChannelKind;
@@ -5343,6 +5541,15 @@ export function verifyPageModelOutputs(
     }
 
     for (const ui of proj.unclear_items) {
+      if (ui.kind === 'phone' || ui.kind === 'whatsapp' || ui.kind === 'im') {
+        unclearPublishedCandidates.push({
+          kind: ui.kind,
+          value: ui.value,
+          ...(ui.phoneExt ? { phoneExt: ui.phoneExt } : {}),
+          fromPersonContext: ui.fromPersonContext,
+          fromVeto: Boolean(ui.fromVeto),
+        });
+      }
       if (ui.fromPersonContext && ui.fromVeto) {
         vetoedModelPersonItems.push({
           kind: ui.kind,
@@ -6180,7 +6387,28 @@ export function verifyPageModelOutputs(
       ...(ph.phoneExt ? { phoneExt: ph.phoneExt } : {}),
       isDirectOrMobile: ph.phoneType === 'mobile' || Boolean(ph.phoneExt),
       ...(ph.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+      pageLocation: inferPageLocationFromBlocksByDigits(
+        indexedBlocks,
+        ph.value,
+        true,
+        input.pageKind,
+      ),
+      labelStatus: 'no_label_on_page',
     }));
+
+    const annotatedAdditionalPoints = p.additionalPoints.map((pt) => {
+      if (!isNumberChannelKind(pt.type)) return pt;
+      return {
+        ...pt,
+        pageLocation: inferPageLocationFromBlocksByDigits(
+          indexedBlocks,
+          pt.value,
+          true,
+          input.pageKind,
+        ),
+        labelStatus: 'icon_only' as const,
+      };
+    });
 
     finalizedPeople.push({
       fullName: p.fullName,
@@ -6192,14 +6420,34 @@ export function verifyPageModelOutputs(
             phoneType: primaryPhone.phoneType,
             ...(primaryPhone.phoneExt ? { phoneExt: primaryPhone.phoneExt } : {}),
             ...(primaryPhone.alsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+            phonePageLocation: inferPageLocationFromBlocksByDigits(
+              indexedBlocks,
+              primaryPhone.value,
+              true,
+              input.pageKind,
+            ),
+            phoneLabelStatus: 'no_label_on_page',
           }
         : {}),
       ...(additionalPhones.length > 0 ? { additionalPhones } : {}),
-      ...(keptWa ? { whatsapp: keptWa } : {}),
+      ...(keptWa
+        ? {
+            whatsapp: keptWa,
+            whatsappPageLocation: inferPageLocationFromBlocksByDigits(
+              indexedBlocks,
+              keptWa,
+              true,
+              input.pageKind,
+            ),
+            whatsappLabelStatus: 'icon_only',
+          }
+        : {}),
       ...(keptWa && keptWaHotline ? { whatsappAlsoCompanyHotline: true } : {}),
       ...(p.linkedin ? { linkedin: p.linkedin } : {}),
       ...(p.xing ? { xing: p.xing } : {}),
-      ...(p.additionalPoints.length > 0 ? { additionalPoints: p.additionalPoints } : {}),
+      ...(annotatedAdditionalPoints.length > 0
+        ? { additionalPoints: annotatedAdditionalPoints }
+        : {}),
       sourcePage: input.pageUrl,
       sourceKind: 'dom_card',
     });
@@ -6261,6 +6509,13 @@ export function verifyPageModelOutputs(
         finalizedPeople[ownerIdx] = {
           ...cur,
           whatsapp: value,
+          whatsappPageLocation: inferPageLocationFromBlocksByDigits(
+            indexedBlocks,
+            value,
+            true,
+            input.pageKind,
+          ),
+          whatsappLabelStatus: 'icon_only',
           ...(isAlsoHotline ? { whatsappAlsoCompanyHotline: true } : {}),
         };
       } else if (
@@ -6282,6 +6537,13 @@ export function verifyPageModelOutputs(
       pts.push({
         type: channel,
         value,
+        pageLocation: inferPageLocationFromBlocksByDigits(
+          indexedBlocks,
+          value,
+          true,
+          input.pageKind,
+        ),
+        labelStatus: 'icon_only',
         ...(isAlsoHotline ? { alsoCompanyHotline: true } : {}),
       });
       finalizedPeople[ownerIdx] = { ...cur, additionalPoints: pts };
@@ -6355,10 +6617,15 @@ export function verifyPageModelOutputs(
     }
   }
 
-  // 过滤公司级渠道：执行 #1349 公司禁收手机号 + 防个人独占渠道泄漏进公司渠道 + 去重
+  // 过滤公司级渠道：按建议 7 + 2026-12-09/10 全号码加密档分流——
+  // - 确认固话/免费/VoIP 总机 -> 明文 finalizedCompany（附 7 项归属）
+  // - 合法公司手机/多人共用手机/混编未知号段/按手机号开的 WhatsApp·Zalo·Viber·IM -> 加密 publishedNumbers（COMPANY_HOTLINE）
+  // - DACH 人员块直拨与模型 unclear / veto 号码 -> 加密 publishedNumbers（UNVERIFIED）
   const isThirdParty = input.sourceOrigin === 'directory' || input.sourceOrigin === 'trade_fair';
   const finalizedCompany: StructuredCompanyChannel[] = [];
   const seenCompanyKeys = new Set<string>();
+  const publishedNumbers: StructuredPublishedNumberCandidate[] = [];
+  const publishedNumberIndexByKey = new Map<string, number>();
 
   const matchesPersonalDigits = (digits: string): boolean => {
     if (digits.length < 8) return false;
@@ -6446,29 +6713,6 @@ export function verifyPageModelOutputs(
 
   for (const cc of companyCandidates) {
     if (cc.channel === 'phone') {
-      if (cc.phoneType === 'mobile') {
-        bumpDrop('drop_company_mobile_1349');
-        continue;
-      }
-      const ccPhoneKey = `${cc.value}|${cc.phoneExt ?? ''}`;
-      const isSharedMultiPersonPhone =
-        Boolean(cc.isSharedAcrossPeople) ||
-        sharedAcrossPeoplePhoneKeys.has(ccPhoneKey) ||
-        (!cc.phoneExt && multiOwnerSharedPhoneE164s.has(cc.value));
-      if (!isSharedMultiPersonPhone && isDachDidInPersonBlock(cc.value, cc.phoneSourceContext)) {
-        bumpDrop('drop_dach_did_in_person_block');
-        continue;
-      }
-      const phoneVerdict = evaluateCompanyChannelPhone(cc.value, {
-        countryHint: input.countryHint,
-        sourceContext: cc.phoneSourceContext ?? 'corporate_switchboard_label',
-        nearPerson: false,
-        sourcePath: 'person_contact_model_verifier',
-      });
-      if (!phoneVerdict.allowed) {
-        bumpDrop(`drop_company_phone_guard_${phoneVerdict.reason ?? 'rejected'}`);
-        continue;
-      }
       if (
         personalClaimedChannels.has(`phone:${cc.value}|${cc.phoneExt ?? ''}`) ||
         matchesPersonalDigits(normDigits(cc.value))
@@ -6476,17 +6720,139 @@ export function verifyPageModelOutputs(
         bumpDrop('drop_personal_phone_in_company');
         continue;
       }
+      const ccPhoneKey = `${cc.value}|${cc.phoneExt ?? ''}`;
+      const isSharedMultiPersonPhone =
+        Boolean(cc.isSharedAcrossPeople) ||
+        sharedAcrossPeoplePhoneKeys.has(ccPhoneKey) ||
+        (!cc.phoneExt && multiOwnerSharedPhoneE164s.has(cc.value));
+
+      // Step A：合法性校验（仅淘汰空串、过短、传真、合成占位号等无效号，不因手机/混编直接丢弃）
+      const fact = classifyPhoneFactForRouting(cc.value, {
+        countryHint: input.countryHint,
+      });
+      if (!fact.valid) {
+        bumpDrop(`drop_company_phone_guard_${fact.reason ?? 'rejected'}`);
+        continue;
+      }
+      const effectivePhoneType: ContactPhoneType =
+        fact.phoneType !== 'unknown' ? fact.phoneType : (cc.phoneType ?? 'unknown');
+      const pageLocation = mapPhoneSourceContextToPageLocation(
+        cc.phoneSourceContext,
+        input.pageKind,
+      );
+
+      if (!isSharedMultiPersonPhone && isDachDidInPersonBlock(cc.value, cc.phoneSourceContext)) {
+        const cred = computeCredibilityForScope({
+          scope: 'UNVERIFIED',
+          attributionMethod: 'model_unclear_quarantine',
+        });
+        mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+          channel: 'phone',
+          value: cc.value,
+          phoneType: effectivePhoneType,
+          ...(cc.phoneExt ? { phoneExt: cc.phoneExt } : {}),
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'model_unclear',
+          labelStatus: 'no_label_on_page',
+          pageLocation,
+          attributionMethod: 'model_unclear_quarantine',
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          sourceUrl: input.pageUrl,
+          ...(cc.phoneSourceContext ? { phoneSourceContext: cc.phoneSourceContext } : {}),
+        });
+        bumpDrop('route_dach_did_in_person_block_to_unverified');
+        continue;
+      }
+
+      // 全号码加密档：手机与混编未知号段严禁进明文公司渠道，分流进加密表 company_contact_number（COMPANY_HOTLINE）
+      if (effectivePhoneType === 'mobile' || effectivePhoneType === 'unknown') {
+        const method: NumberAttributionMethod = isSharedMultiPersonPhone
+          ? 'dom_shared_deduction'
+          : 'model_verified';
+        const cred = computeCredibilityForScope({
+          scope: 'COMPANY_HOTLINE',
+          attributionMethod: method,
+        });
+        mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+          channel: 'phone',
+          value: cc.value,
+          phoneType: effectivePhoneType,
+          ...(cc.phoneExt ? { phoneExt: cc.phoneExt } : {}),
+          attributionScope: 'COMPANY_HOTLINE',
+          unassignedReason: isSharedMultiPersonPhone
+            ? 'shared_mobile_across_staff'
+            : 'corporate_mobile',
+          labelStatus: 'no_label_on_page',
+          pageLocation,
+          attributionMethod: method,
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          sourceUrl: input.pageUrl,
+          ...(cc.phoneSourceContext ? { phoneSourceContext: cc.phoneSourceContext } : {}),
+        });
+        bumpDrop('route_company_mobile_to_published_number');
+        continue;
+      }
+
+      const phoneVerdict = evaluateCompanyChannelPhone(cc.value, {
+        countryHint: input.countryHint,
+        sourceContext: cc.phoneSourceContext ?? 'corporate_switchboard_label',
+        nearPerson: false,
+        sourcePath: 'person_contact_model_verifier',
+      });
+      if (!phoneVerdict.allowed) {
+        const method: NumberAttributionMethod = isSharedMultiPersonPhone
+          ? 'dom_shared_deduction'
+          : 'model_verified';
+        const cred = computeCredibilityForScope({
+          scope: 'COMPANY_HOTLINE',
+          attributionMethod: method,
+        });
+        mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+          channel: 'phone',
+          value: cc.value,
+          phoneType: effectivePhoneType,
+          ...(cc.phoneExt ? { phoneExt: cc.phoneExt } : {}),
+          attributionScope: 'COMPANY_HOTLINE',
+          unassignedReason: isSharedMultiPersonPhone
+            ? 'shared_mobile_across_staff'
+            : 'corporate_mobile',
+          labelStatus: 'no_label_on_page',
+          pageLocation,
+          attributionMethod: method,
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          sourceUrl: input.pageUrl,
+          ...(cc.phoneSourceContext ? { phoneSourceContext: cc.phoneSourceContext } : {}),
+        });
+        bumpDrop(`route_company_phone_guard_${phoneVerdict.reason ?? 'rejected'}_to_published`);
+        continue;
+      }
+
       const key = `phone:${cc.value}|${cc.phoneExt ?? ''}`;
       if (seenCompanyKeys.has(key)) continue;
       seenCompanyKeys.add(key);
+      const swMethod: NumberAttributionMethod = isSharedMultiPersonPhone
+        ? 'dom_shared_deduction'
+        : 'model_verified';
+      const swCred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        attributionMethod: swMethod,
+      });
       finalizedCompany.push({
         channel: 'phone',
         value: cc.value,
-        ...(cc.phoneType ? { phoneType: cc.phoneType } : {}),
+        phoneType: effectivePhoneType,
         ...(cc.phoneExt ? { phoneExt: cc.phoneExt } : {}),
         subjectVerified: true,
         ...(cc.phoneSourceContext ? { phoneSourceContext: cc.phoneSourceContext } : {}),
         sourceUrl: input.pageUrl,
+        labelStatus: 'no_label_on_page',
+        pageLocation,
+        attributionMethod: swMethod,
+        credibilityTier: swCred.credibilityTier,
+        confidence: swCred.confidence,
       });
       acceptedCompanyItems += 1;
       continue;
@@ -6537,6 +6903,42 @@ export function verifyPageModelOutputs(
       }
     }
 
+    const msgPageLocation = mapMessagingSourceContextToPageLocation(
+      cc.messagingSourceContext,
+      input.pageKind,
+    );
+    // 全号码加密档：凡承载手机号/电话号码的 WhatsApp / Zalo / Viber / WeChat / Telegram / LINE / Kakao
+    // 严禁写入明文公司渠道，一律加密进 company_contact_number（COMPANY_HOTLINE）
+    if (isNumberChannelKind(cc.channel) && isPhoneNumberBearingChannelValue(cc.channel, cc.value)) {
+      const isSharedIm = cc.messagingSourceContext === 'shared_across_cards';
+      const method: NumberAttributionMethod = isSharedIm
+        ? 'dom_shared_deduction'
+        : 'model_verified';
+      const cred = computeCredibilityForScope({
+        scope: 'COMPANY_HOTLINE',
+        attributionMethod: method,
+      });
+      mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+        channel: cc.channel,
+        value: cc.value,
+        attributionScope: 'COMPANY_HOTLINE',
+        unassignedReason: isSharedIm
+          ? 'shared_mobile_across_staff'
+          : 'corporate_messaging_number',
+        labelStatus: 'icon_only',
+        pageLocation: msgPageLocation,
+        attributionMethod: method,
+        credibilityTier: cred.credibilityTier,
+        confidence: cred.confidence,
+        sourceUrl: input.pageUrl,
+        ...(cc.messagingSourceContext
+          ? { messagingSourceContext: cc.messagingSourceContext }
+          : {}),
+      });
+      bumpDrop('route_company_number_im_to_published_number');
+      continue;
+    }
+
     const key = `${cc.channel}:${lowerVal}`;
     if (seenCompanyKeys.has(key)) continue;
     seenCompanyKeys.add(key);
@@ -6544,12 +6946,25 @@ export function verifyPageModelOutputs(
     const subjectVerified = !(
       isThirdParty && AMBIGUOUS_THIRD_PARTY_COMPANY_CHANNELS.has(cc.channel)
     );
+    const nonNumberCred = computeCredibilityForScope({
+      scope: 'COMPANY_SWITCHBOARD',
+      attributionMethod: 'model_verified',
+    });
     finalizedCompany.push({
       channel: cc.channel,
       value: cc.value,
       subjectVerified,
       ...(cc.messagingSourceContext ? { messagingSourceContext: cc.messagingSourceContext } : {}),
       sourceUrl: input.pageUrl,
+      ...(isNumberChannelKind(cc.channel)
+        ? {
+            labelStatus: 'icon_only' as const,
+            pageLocation: msgPageLocation,
+            attributionMethod: 'model_verified' as const,
+            credibilityTier: nonNumberCred.credibilityTier,
+            confidence: nonNumberCred.confidence,
+          }
+        : {}),
     });
     acceptedCompanyItems += 1;
   }
@@ -6569,9 +6984,169 @@ export function verifyPageModelOutputs(
     }
   }
 
+  // N5 PR-A：将已在本页原子块里确证存在（非传真/非幻觉）但模型判 unclear 或被规则否决挂人的有效号码，
+  // 收进加密表 `publishedNumbers`（UNVERIFIED / model_unclear），避免丢号且绝不泄漏进明文公司渠道。
+  const assignedFinalPeopleKeys = new Set<string>();
+  const assignedFinalPeopleDigits = new Set<string>();
+  for (const fp of finalizedPeople) {
+    if (fp.phone) {
+      assignedFinalPeopleKeys.add(`phone:${fp.phone}|${fp.phoneExt ?? ''}`);
+      if (!fp.phoneExt) {
+        const d = normDigits(fp.phone);
+        if (d.length >= 8) assignedFinalPeopleDigits.add(d);
+      }
+    }
+    for (const ap of fp.additionalPhones ?? []) {
+      assignedFinalPeopleKeys.add(`phone:${ap.value}|${ap.phoneExt ?? ''}`);
+      if (!ap.phoneExt) {
+        const d = normDigits(ap.value);
+        if (d.length >= 8) assignedFinalPeopleDigits.add(d);
+      }
+    }
+    if (fp.whatsapp) {
+      addClaimedChannelKey(assignedFinalPeopleKeys, 'whatsapp', fp.whatsapp);
+      const d = normDigits(fp.whatsapp);
+      if (d.length >= 8) assignedFinalPeopleDigits.add(d);
+    }
+    for (const pt of fp.additionalPoints ?? []) {
+      addClaimedChannelKey(assignedFinalPeopleKeys, pt.type, pt.value);
+      const pd = extractDerivedImPhoneDigits(pt.type, pt.value);
+      if (pd && pd.length >= 8) assignedFinalPeopleDigits.add(pd);
+    }
+  }
+  const matchesAssignedFinalPeopleDigits = (digits: string): boolean => {
+    if (digits.length < 8) return false;
+    for (const pd of assignedFinalPeopleDigits) {
+      if (pd === digits || (digits.length >= 9 && pd.length >= 9 && pd.endsWith(digits.slice(-9)))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const unclearCred = computeCredibilityForScope({
+    scope: 'UNVERIFIED',
+    attributionMethod: 'model_unclear_quarantine',
+  });
+  for (const uc of unclearPublishedCandidates) {
+    if (uc.kind === 'phone') {
+      const pKey = `phone:${uc.value}|${uc.phoneExt ?? ''}`;
+      const d = normDigits(uc.value);
+      if (
+        assignedFinalPeopleKeys.has(pKey) ||
+        (!uc.phoneExt && matchesAssignedFinalPeopleDigits(d)) ||
+        seenCompanyKeys.has(pKey)
+      ) {
+        continue;
+      }
+      const fact = classifyPhoneFactForRouting(uc.value, { countryHint: input.countryHint });
+      if (!fact.valid) continue;
+      // 必须在本页原子块中以非传真形式真实出现，杜绝把模型幻觉号/传真号写进 UNVERIFIED
+      const appearsNonFax = indexedBlocks.some((b) =>
+        blockContainsPhoneAsNonFax(b, { value: uc.value, phoneExt: uc.phoneExt }),
+      );
+      if (!appearsNonFax) continue;
+      mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+        channel: 'phone',
+        value: uc.value,
+        phoneType: fact.phoneType,
+        ...(uc.phoneExt ? { phoneExt: uc.phoneExt } : {}),
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'model_unclear',
+        labelStatus: 'no_label_on_page',
+        pageLocation: inferPageLocationFromBlocksByDigits(
+          indexedBlocks,
+          uc.value,
+          uc.fromPersonContext,
+          input.pageKind,
+        ),
+        attributionMethod: 'model_unclear_quarantine',
+        credibilityTier: unclearCred.credibilityTier,
+        confidence: unclearCred.confidence,
+        sourceUrl: input.pageUrl,
+      });
+      continue;
+    }
+    if (uc.kind === 'whatsapp') {
+      if (!isPhoneNumberBearingChannelValue('whatsapp', uc.value)) continue;
+      const canon = canonicalChannelDeductionKey('whatsapp', uc.value);
+      const d = normDigits(uc.value);
+      if (
+        assignedFinalPeopleKeys.has(`whatsapp:${uc.value.toLowerCase()}`) ||
+        assignedFinalPeopleKeys.has(canon) ||
+        matchesAssignedFinalPeopleDigits(d) ||
+        seenCompanyKeys.has(`whatsapp:${uc.value.toLowerCase()}`)
+      ) {
+        continue;
+      }
+      const tail7 = d.slice(-7);
+      if (tail7.length < 7 || !indexedBlocks.some((b) => b.digits.includes(tail7))) continue;
+      mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+        channel: 'whatsapp',
+        value: uc.value,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'model_unclear',
+        labelStatus: 'icon_only',
+        pageLocation: inferPageLocationFromBlocksByDigits(
+          indexedBlocks,
+          uc.value,
+          uc.fromPersonContext,
+          input.pageKind,
+        ),
+        attributionMethod: 'model_unclear_quarantine',
+        credibilityTier: unclearCred.credibilityTier,
+        confidence: unclearCred.confidence,
+        sourceUrl: input.pageUrl,
+      });
+      continue;
+    }
+    if (uc.kind === 'im') {
+      const colonIdx = uc.value.indexOf(':');
+      const parsedCh = colonIdx > 0 ? uc.value.slice(0, colonIdx).toLowerCase() : '';
+      const parsedVal = colonIdx > 0 ? uc.value.slice(colonIdx + 1) : '';
+      if (
+        !isNumberChannelKind(parsedCh) ||
+        !parsedVal ||
+        !isPhoneNumberBearingChannelValue(parsedCh, parsedVal)
+      ) {
+        continue;
+      }
+      const canon = canonicalChannelDeductionKey(parsedCh, parsedVal);
+      const imDigits = extractDerivedImPhoneDigits(parsedCh, parsedVal);
+      if (
+        assignedFinalPeopleKeys.has(`${parsedCh}:${parsedVal.toLowerCase()}`) ||
+        assignedFinalPeopleKeys.has(canon) ||
+        (imDigits !== null && matchesAssignedFinalPeopleDigits(imDigits)) ||
+        seenCompanyKeys.has(`${parsedCh}:${parsedVal.toLowerCase()}`)
+      ) {
+        continue;
+      }
+      const d = imDigits ?? normDigits(parsedVal);
+      const tail7 = d.slice(-7);
+      if (tail7.length < 7 || !indexedBlocks.some((b) => b.digits.includes(tail7))) continue;
+      mergePublishedNumberCandidate(publishedNumbers, publishedNumberIndexByKey, {
+        channel: parsedCh,
+        value: parsedVal,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'model_unclear',
+        labelStatus: 'icon_only',
+        pageLocation: inferPageLocationFromBlocksByDigits(
+          indexedBlocks,
+          parsedVal,
+          uc.fromPersonContext,
+          input.pageKind,
+        ),
+        attributionMethod: 'model_unclear_quarantine',
+        credibilityTier: unclearCred.credibilityTier,
+        confidence: unclearCred.confidence,
+        sourceUrl: input.pageUrl,
+      });
+    }
+  }
+
   return {
     people: finalizedPeople,
     companyChannels: finalizedCompany,
+    publishedNumbers,
     claimedPersonalPhoneE164s: personalClaimedPhoneE164s,
     claimedPersonalChannelKeys: personalClaimedChannels,
     unclearPersonContextPhoneDigits,
@@ -6634,11 +7209,96 @@ export function enforceWhitelistFallbackContacts(args: {
 }): {
   readonly people: readonly StructuredPersonCard[];
   readonly companyChannels: readonly StructuredCompanyChannel[];
+  readonly publishedNumbers: readonly StructuredPublishedNumberCandidate[];
   readonly claimedPersonalPhoneE164s: ReadonlySet<string>;
   readonly claimedPersonalChannelKeys: ReadonlySet<string>;
 } {
+  const fallbackCred = computeCredibilityForScope({
+    scope: 'UNVERIFIED',
+    attributionMethod: 'whitelist_fallback_quarantine',
+  });
+  const hotlineCred = computeCredibilityForScope({
+    scope: 'COMPANY_HOTLINE',
+    attributionMethod: 'dom_explicit_label',
+  });
+
   const strippedPeople: StructuredPersonCard[] = [];
+  const publishedNumbers: StructuredPublishedNumberCandidate[] = [];
+  const publishedByKey = new Map<string, number>();
+
   for (const p of args.ruleResult.people) {
+    // 故障回退时剥离人员电话与号码型 IM，但转入加密表 company_contact_number（UNVERIFIED / whitelist_fallback），绝不丢号
+    if (p.phone) {
+      mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+        channel: 'phone',
+        value: p.phone,
+        phoneType: p.phoneType ?? 'unknown',
+        ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: p.phoneLabelStatus ?? 'no_label_on_page',
+        ...(p.phoneLabelStatus === 'explicit_label' && p.phoneRawLabel
+          ? { rawLabel: p.phoneRawLabel }
+          : {}),
+        pageLocation: p.phonePageLocation ?? 'person_card',
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+        sourceUrl: p.sourcePage,
+      });
+    }
+    for (const ap of p.additionalPhones ?? []) {
+      mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+        channel: 'phone',
+        value: ap.value,
+        phoneType: ap.phoneType ?? 'unknown',
+        ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: ap.labelStatus ?? 'no_label_on_page',
+        ...(ap.labelStatus === 'explicit_label' && ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
+        pageLocation: ap.pageLocation ?? 'person_card',
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+        sourceUrl: p.sourcePage,
+      });
+    }
+    if (p.whatsapp && isPhoneNumberBearingChannelValue('whatsapp', p.whatsapp)) {
+      mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+        channel: 'whatsapp',
+        value: p.whatsapp,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: p.whatsappLabelStatus ?? 'icon_only',
+        ...(p.whatsappLabelStatus === 'explicit_label' && p.whatsappRawLabel
+          ? { rawLabel: p.whatsappRawLabel }
+          : {}),
+        pageLocation: p.whatsappPageLocation ?? 'person_card',
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+        sourceUrl: p.sourcePage,
+      });
+    }
+    for (const pt of p.additionalPoints ?? []) {
+      if (isNumberChannelKind(pt.type) && isPhoneNumberBearingChannelValue(pt.type, pt.value)) {
+        mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+          channel: pt.type,
+          value: pt.value,
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: pt.labelStatus ?? 'icon_only',
+          ...(pt.labelStatus === 'explicit_label' && pt.rawLabel ? { rawLabel: pt.rawLabel } : {}),
+          pageLocation: pt.pageLocation ?? 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: fallbackCred.credibilityTier,
+          confidence: fallbackCred.confidence,
+          sourceUrl: p.sourcePage,
+        });
+      }
+    }
+
     const clean = stripPhoneAndImFromRulePerson(p);
     if (clean) strippedPeople.push(clean);
   }
@@ -6646,32 +7306,117 @@ export function enforceWhitelistFallbackContacts(args: {
   const whitelistedCompany: StructuredCompanyChannel[] = [];
   for (const ch of args.ruleResult.companyChannels) {
     if (ch.channel === 'phone') {
-      if (!isWhitelistedCompanyPhoneContext(ch.phoneSourceContext)) continue;
-      if (ch.phoneType === 'mobile') continue;
+      const isWhitelistedCtx = isWhitelistedCompanyPhoneContext(ch.phoneSourceContext);
+      const isMobileOrUnknown =
+        !ch.phoneType || ch.phoneType === 'mobile' || ch.phoneType === 'unknown';
+      if (!isWhitelistedCtx || isMobileOrUnknown) {
+        const scope = isWhitelistedCtx ? 'COMPANY_HOTLINE' : 'UNVERIFIED';
+        const method: NumberAttributionMethod = isWhitelistedCtx
+          ? (ch.attributionMethod ?? 'dom_explicit_label')
+          : 'whitelist_fallback_quarantine';
+        const cred = isWhitelistedCtx ? hotlineCred : fallbackCred;
+        mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+          channel: 'phone',
+          value: ch.value,
+          phoneType: ch.phoneType ?? 'unknown',
+          ...(ch.phoneExt ? { phoneExt: ch.phoneExt } : {}),
+          attributionScope: scope,
+          unassignedReason: isWhitelistedCtx ? 'corporate_mobile' : 'whitelist_fallback',
+          labelStatus: ch.labelStatus ?? 'no_label_on_page',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+          pageLocation: inferPageLocationForCompanyChannel(ch),
+          attributionMethod: method,
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          ...(ch.sourceUrl ? { sourceUrl: ch.sourceUrl } : {}),
+          ...(ch.phoneSourceContext ? { phoneSourceContext: ch.phoneSourceContext } : {}),
+        });
+        continue;
+      }
       whitelistedCompany.push(ch);
       continue;
     }
     if (isCompanyImChannelKind(ch.channel)) {
-      if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) continue;
+      const isWhitelistedMsg = isVerifiedCorporateMessagingContext(ch.messagingSourceContext);
+      if (isNumberChannelKind(ch.channel) && isPhoneNumberBearingChannelValue(ch.channel, ch.value)) {
+        const scope = isWhitelistedMsg ? 'COMPANY_HOTLINE' : 'UNVERIFIED';
+        const method: NumberAttributionMethod = isWhitelistedMsg
+          ? (ch.attributionMethod ?? 'dom_explicit_label')
+          : 'whitelist_fallback_quarantine';
+        const cred = isWhitelistedMsg ? hotlineCred : fallbackCred;
+        mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+          channel: ch.channel,
+          value: ch.value,
+          attributionScope: scope,
+          unassignedReason: isWhitelistedMsg
+            ? ch.messagingSourceContext === 'shared_across_cards'
+              ? 'shared_mobile_across_staff'
+              : 'corporate_messaging_number'
+            : 'whitelist_fallback',
+          labelStatus: ch.labelStatus ?? 'icon_only',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+          pageLocation: inferPageLocationForCompanyChannel(ch),
+          attributionMethod: method,
+          credibilityTier: cred.credibilityTier,
+          confidence: cred.confidence,
+          ...(ch.sourceUrl ? { sourceUrl: ch.sourceUrl } : {}),
+          ...(ch.messagingSourceContext
+            ? { messagingSourceContext: ch.messagingSourceContext }
+            : {}),
+        });
+        continue;
+      }
+      if (!isWhitelistedMsg) continue;
       whitelistedCompany.push(ch);
       continue;
     }
     whitelistedCompany.push(ch);
   }
 
-  // 已纳入白名单的合法公司渠道（如页脚/悬浮客服浮窗/明确公司标签 WhatsApp、总机电话）不得再被写入个人排除集，
-  // 防止 collectCompanyChannels 在装配阶段误把本页已证白名单公司渠道自删。
+  for (const pn of args.ruleResult.publishedNumbers ?? []) {
+    const isWhitelistedHotline =
+      pn.attributionScope === 'COMPANY_HOTLINE' &&
+      (pn.unassignedReason === 'shared_mobile_across_staff' ||
+        (pn.channel === 'phone'
+          ? isWhitelistedCompanyPhoneContext(pn.phoneSourceContext)
+          : isVerifiedCorporateMessagingContext(pn.messagingSourceContext)));
+    if (pn.attributionScope === 'COMPANY_HOTLINE' && !isWhitelistedHotline) {
+      mergePublishedNumberCandidate(publishedNumbers, publishedByKey, {
+        ...pn,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+      });
+    } else {
+      mergePublishedNumberCandidate(publishedNumbers, publishedByKey, pn);
+    }
+  }
+
+  // 已纳入白名单的合法明文公司渠道（总机固话/非号码官号）与已证白名单加密热线的去重和排除保护
   const whitelistedCompanyKeys = new Set<string>();
   const whitelistedCompanyDigits = new Set<string>();
   for (const ch of whitelistedCompany) {
     const lowVal = ch.value.toLowerCase();
     whitelistedCompanyKeys.add(`${ch.channel}:${lowVal}`);
+    if (ch.channel === 'phone') {
+      whitelistedCompanyKeys.add(`phone:${ch.value}|${ch.phoneExt ?? ''}`);
+    }
     whitelistedCompanyKeys.add(lowVal);
     if (ch.channel === 'phone' || ch.channel === 'whatsapp' || ch.channel === 'zalo' || ch.channel === 'viber') {
       const d = normDigits(ch.value);
       if (d.length >= 8) whitelistedCompanyDigits.add(d);
     }
   }
+  const dedupedPublishedNumbers = publishedNumbers.filter((pn) => {
+    const typedKey =
+      pn.channel === 'phone'
+        ? `phone:${pn.value}|${pn.phoneExt ?? ''}`
+        : `${pn.channel}:${pn.value.toLowerCase()}`;
+    return !whitelistedCompanyKeys.has(typedKey);
+  });
+
   const matchesWhitelistedDigits = (rawVal: string): boolean => {
     const d = normDigits(rawVal);
     if (d.length < 8) return false;
@@ -6706,6 +7451,7 @@ export function enforceWhitelistFallbackContacts(args: {
   return {
     people: strippedPeople,
     companyChannels: whitelistedCompany,
+    publishedNumbers: dedupedPublishedNumbers,
     claimedPersonalPhoneE164s,
     claimedPersonalChannelKeys,
   };
@@ -6774,6 +7520,7 @@ export function composeModeAPageContacts(args: {
 }): {
   readonly people: readonly StructuredPersonCard[];
   readonly companyChannels: readonly StructuredCompanyChannel[];
+  readonly publishedNumbers: readonly StructuredPublishedNumberCandidate[];
   readonly claimedPersonalPhoneE164s: ReadonlySet<string>;
   readonly claimedPersonalChannelKeys: ReadonlySet<string>;
 } {
@@ -6902,13 +7649,30 @@ export function composeModeAPageContacts(args: {
   };
   const attachDerivedRuleImToFinalPerson = (
     ownerIdx: number,
-    ch: StructuredCompanyChannel,
+    ch: {
+      readonly channel: CompanyContactChannelKind;
+      readonly value: string;
+      readonly pageLocation?: NumberPageLocation;
+      readonly labelStatus?: NumberLabelStatus;
+      readonly rawLabel?: string;
+    },
+    isAlsoHotline = true,
   ) => {
     const cur = finalPeople[ownerIdx]!;
     if (ch.channel === 'whatsapp') {
       if (!cur.whatsapp) {
-        finalPeople[ownerIdx] = { ...cur, whatsapp: ch.value, whatsappAlsoCompanyHotline: true };
+        finalPeople[ownerIdx] = {
+          ...cur,
+          whatsapp: ch.value,
+          ...(isAlsoHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+          ...(ch.pageLocation ? { whatsappPageLocation: ch.pageLocation } : {}),
+          whatsappLabelStatus: ch.labelStatus ?? 'icon_only',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel
+            ? { whatsappRawLabel: ch.rawLabel }
+            : {}),
+        };
       } else if (
+        isAlsoHotline &&
         !cur.whatsappAlsoCompanyHotline &&
         cur.whatsapp.toLowerCase() === ch.value.toLowerCase()
       ) {
@@ -6931,9 +7695,16 @@ export function composeModeAPageContacts(args: {
         (pt) => pt.type === ch.channel && pt.value.toLowerCase() === ch.value.toLowerCase(),
       );
       if (existingIdx < 0) {
-        pts.push({ type: ch.channel, value: ch.value, alsoCompanyHotline: true });
+        pts.push({
+          type: ch.channel,
+          value: ch.value,
+          ...(isAlsoHotline ? { alsoCompanyHotline: true } : {}),
+          ...(ch.pageLocation ? { pageLocation: ch.pageLocation } : {}),
+          labelStatus: ch.labelStatus ?? 'icon_only',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+        });
         finalPeople[ownerIdx] = { ...cur, additionalPoints: pts };
-      } else if (!pts[existingIdx]!.alsoCompanyHotline) {
+      } else if (isAlsoHotline && !pts[existingIdx]!.alsoCompanyHotline) {
         pts[existingIdx] = { ...pts[existingIdx]!, alsoCompanyHotline: true };
         finalPeople[ownerIdx] = { ...cur, additionalPoints: pts };
       }
@@ -6946,23 +7717,43 @@ export function composeModeAPageContacts(args: {
   // 1) 模型核对确认为合法公司渠道（如 R1 共用号）；或
   // 2) `#1360` 本身已在明确白名单公司位置（页脚/Impressum/JSON-LD/悬浮客服组件/明确公司标签/多人共用）证成公司渠道，且未被模型核对自然人独占认领。
   const modelVerifiedCompanyKeys = new Set<string>();
+  const modelVerifiedCompanyValues = new Set<string>();
+  const modelVerifiedCompanyPhoneDigits = new Set<string>();
   for (const mc of args.modelVerified.companyChannels) {
+    const low = mc.value.toLowerCase();
     const key =
       mc.channel === 'phone'
         ? `phone:${mc.value}|${mc.phoneExt ?? ''}`
-        : `${mc.channel}:${mc.value.toLowerCase()}`;
+        : `${mc.channel}:${low}`;
     modelVerifiedCompanyKeys.add(key);
+    modelVerifiedCompanyValues.add(low);
+    if (mc.channel === 'phone') {
+      const d = normDigits(mc.value);
+      if (d.length >= 8) modelVerifiedCompanyPhoneDigits.add(d);
+    }
+  }
+  for (const mp of args.modelVerified.publishedNumbers) {
+    if (mp.attributionScope !== 'COMPANY_HOTLINE') continue;
+    const low = mp.value.toLowerCase();
+    const key =
+      mp.channel === 'phone'
+        ? `phone:${mp.value}|${mp.phoneExt ?? ''}`
+        : `${mp.channel}:${low}`;
+    modelVerifiedCompanyKeys.add(key);
+    modelVerifiedCompanyValues.add(low);
+    if (mp.channel === 'phone') {
+      const d = normDigits(mp.value);
+      if (d.length >= 8) modelVerifiedCompanyPhoneDigits.add(d);
+    }
   }
   const whitelistedRuleCompanyKeys = new Set<string>();
   const whitelistedRuleCompanyDigits = new Set<string>();
-  for (const ch of args.ruleResult.companyChannels) {
-    const isWhitelisted =
-      (ch.channel === 'phone' &&
-        ch.phoneType !== 'mobile' &&
-        isWhitelistedCompanyPhoneContext(ch.phoneSourceContext)) ||
-      (isCompanyImChannelKind(ch.channel) &&
-        isVerifiedCorporateMessagingContext(ch.messagingSourceContext));
-    if (!isWhitelisted) continue;
+  const registerWhitelistedRuleCandidate = (ch: {
+    readonly channel: string;
+    readonly value: string;
+    readonly isWhitelisted: boolean;
+  }): void => {
+    if (!ch.isWhitelisted) return;
     const lowVal = ch.value.toLowerCase();
     const typedKey = `${ch.channel}:${lowVal}`;
     const canonKey = canonicalChannelDeductionKey(ch.channel, ch.value);
@@ -6976,10 +7767,30 @@ export function composeModeAPageContacts(args: {
           const pd = normDigits(pe);
           return pd === d || (pd.length >= 9 && d.length >= 9 && pd.endsWith(d.slice(-9)));
         }));
-    if (claimedByModelPerson) continue;
+    if (claimedByModelPerson) return;
     whitelistedRuleCompanyKeys.add(typedKey);
     whitelistedRuleCompanyKeys.add(lowVal);
     if (d.length >= 8) whitelistedRuleCompanyDigits.add(d);
+  };
+  for (const ch of args.ruleResult.companyChannels) {
+    const isWhitelisted =
+      (ch.channel === 'phone' &&
+        ch.phoneType !== 'mobile' &&
+        isWhitelistedCompanyPhoneContext(ch.phoneSourceContext)) ||
+      (isCompanyImChannelKind(ch.channel) &&
+        isVerifiedCorporateMessagingContext(ch.messagingSourceContext));
+    registerWhitelistedRuleCandidate({ channel: ch.channel, value: ch.value, isWhitelisted });
+  }
+  for (const rp of args.ruleResult.publishedNumbers ?? []) {
+    if (rp.attributionScope !== 'COMPANY_HOTLINE') continue;
+    const isWhitelisted =
+      rp.unassignedReason === 'shared_mobile_across_staff' ||
+      (rp.channel === 'phone' &&
+        rp.phoneType !== 'mobile' &&
+        isWhitelistedCompanyPhoneContext(rp.phoneSourceContext)) ||
+      (isCompanyImChannelKind(rp.channel) &&
+        isVerifiedCorporateMessagingContext(rp.messagingSourceContext));
+    registerWhitelistedRuleCandidate({ channel: rp.channel, value: rp.value, isWhitelisted });
   }
   const matchesWhitelistedRuleDigits = (rawVal: string): boolean => {
     const d = normDigits(rawVal);
@@ -7008,7 +7819,7 @@ export function composeModeAPageContacts(args: {
   for (const pim of args.ruleResult.personalOrAmbiguousImValues ?? []) {
     const low = pim.toLowerCase();
     const isVerifiedCompany =
-      args.modelVerified.companyChannels.some((mc) => mc.value.toLowerCase() === low) ||
+      modelVerifiedCompanyValues.has(low) ||
       whitelistedRuleCompanyKeys.has(low) ||
       matchesWhitelistedRuleDigits(pim);
     if (!isVerifiedCompany) {
@@ -7019,21 +7830,78 @@ export function composeModeAPageContacts(args: {
   for (const pd of args.ruleResult.personalOrDroppedPhoneE164s ?? []) {
     const d = normDigits(pd);
     const isVerifiedCompanyPhone =
-      args.modelVerified.companyChannels.some(
-        (mc) => mc.channel === 'phone' && normDigits(mc.value) === d,
-      ) || matchesWhitelistedRuleDigits(pd);
+      modelVerifiedCompanyPhoneDigits.has(d) || matchesWhitelistedRuleDigits(pd);
     if (!isVerifiedCompanyPhone && d.length >= 8 && !swDigits.has(d)) {
       excludedPersonalDigits.add(d);
       claimedPersonalPhoneE164s.add(pd);
     }
   }
 
-  // 3. 合成公司渠道：#1360 公司渠道做差集 + 合并模型核对确认的公司渠道
+  // 3. 合成明文公司渠道与加密「官网公布号码」栏（全号码加密档兜底：明文公司渠道禁收手机/混编未知号及号码型 IM）
   const skippedChunks = args.skippedOrFailedChunks ?? [];
   const mergedCompany: StructuredCompanyChannel[] = [];
   const seenKeys = new Set<string>();
+  const mergedPublished: StructuredPublishedNumberCandidate[] = [];
+  const mergedPublishedByKey = new Map<string, number>();
+  const fallbackCred = computeCredibilityForScope({
+    scope: 'UNVERIFIED',
+    attributionMethod: 'whitelist_fallback_quarantine',
+  });
+  const hotlineCred = computeCredibilityForScope({
+    scope: 'COMPANY_HOTLINE',
+    attributionMethod: 'dom_explicit_label',
+  });
+
+  const routeCompanyChannelToPublished = (
+    ch: StructuredCompanyChannel,
+    scope: 'COMPANY_HOTLINE' | 'UNVERIFIED',
+    reason: NumberUnassignedReason,
+    method: NumberAttributionMethod,
+  ) => {
+    if (!isNumberChannelKind(ch.channel)) return;
+    if (ch.channel !== 'phone' && !isPhoneNumberBearingChannelValue(ch.channel, ch.value)) return;
+    const cred = computeCredibilityForScope({ scope, attributionMethod: method });
+    mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+      channel: ch.channel,
+      value: ch.value,
+      ...(ch.channel === 'phone' ? { phoneType: ch.phoneType ?? 'unknown' } : {}),
+      ...(ch.phoneExt ? { phoneExt: ch.phoneExt } : {}),
+      attributionScope: scope,
+      unassignedReason: reason,
+      labelStatus: ch.labelStatus ?? (ch.channel === 'phone' ? 'no_label_on_page' : 'icon_only'),
+      ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+      pageLocation: inferPageLocationForCompanyChannel(ch),
+      attributionMethod: method,
+      credibilityTier: cred.credibilityTier,
+      confidence: cred.confidence,
+      sourceUrl: ch.sourceUrl ?? args.pageUrl,
+      ...(ch.phoneSourceContext ? { phoneSourceContext: ch.phoneSourceContext } : {}),
+      ...(ch.messagingSourceContext ? { messagingSourceContext: ch.messagingSourceContext } : {}),
+    });
+  };
 
   const pushUniqueCompany = (ch: StructuredCompanyChannel) => {
+    // 保险丝：任何 mobile / unknown 电话或号码型 IM 绝不落入明文公司渠道
+    if (ch.channel === 'phone' && (!ch.phoneType || ch.phoneType === 'mobile' || ch.phoneType === 'unknown')) {
+      routeCompanyChannelToPublished(
+        ch,
+        'COMPANY_HOTLINE',
+        'corporate_mobile',
+        ch.attributionMethod ?? 'dom_explicit_label',
+      );
+      return;
+    }
+    if (isNumberChannelKind(ch.channel) && isPhoneNumberBearingChannelValue(ch.channel, ch.value)) {
+      routeCompanyChannelToPublished(
+        ch,
+        'COMPANY_HOTLINE',
+        ch.messagingSourceContext === 'shared_across_cards'
+          ? 'shared_mobile_across_staff'
+          : 'corporate_messaging_number',
+        ch.attributionMethod ?? 'dom_explicit_label',
+      );
+      return;
+    }
     const key =
       ch.channel === 'phone'
         ? `phone:${ch.value}|${ch.phoneExt ?? ''}`
@@ -7056,7 +7924,7 @@ export function composeModeAPageContacts(args: {
     if (derivedImDigits !== null) {
       const uniqueOwnerIdx = findUniqueFinalPersonIdxByDigits(derivedImDigits);
       if (uniqueOwnerIdx !== undefined) {
-        attachDerivedRuleImToFinalPerson(uniqueOwnerIdx, ch);
+        attachDerivedRuleImToFinalPerson(uniqueOwnerIdx, ch, true);
         continue;
       }
     }
@@ -7066,21 +7934,52 @@ export function composeModeAPageContacts(args: {
       excludedChannelKeys.has(lowVal) ||
       excludedChannelKeys.has(canonKey)
     ) {
+      if (ch.channel === 'phone' || (isNumberChannelKind(ch.channel) && isPhoneNumberBearingChannelValue(ch.channel, ch.value))) {
+        routeCompanyChannelToPublished(
+          ch,
+          'UNVERIFIED',
+          'model_unclear',
+          'model_unclear_quarantine',
+        );
+      }
       continue;
     }
 
     if (ch.channel === 'phone') {
-      if (ch.phoneType === 'mobile') continue;
       if (
         channelMatchesDigitsSet(ch, claimedPersonalPhoneDigits) ||
         (!swE164s.has(ch.value) && channelMatchesDigitsSet(ch, excludedPersonalDigits))
       ) {
+        if (!channelMatchesDigitsSet(ch, claimedPersonalPhoneDigits)) {
+          routeCompanyChannelToPublished(
+            ch,
+            'UNVERIFIED',
+            'model_unclear',
+            'model_unclear_quarantine',
+          );
+        }
+        continue;
+      }
+      if (!ch.phoneType || ch.phoneType === 'mobile' || ch.phoneType === 'unknown') {
+        const isWhitelistedCtx = isWhitelistedCompanyPhoneContext(ch.phoneSourceContext);
+        routeCompanyChannelToPublished(
+          ch,
+          isWhitelistedCtx ? 'COMPANY_HOTLINE' : 'UNVERIFIED',
+          isWhitelistedCtx ? 'corporate_mobile' : 'unlabelled_body_channel',
+          isWhitelistedCtx ? (ch.attributionMethod ?? 'dom_explicit_label') : 'whitelist_fallback_quarantine',
+        );
         continue;
       }
       if (
         !isWhitelistedCompanyPhoneContext(ch.phoneSourceContext) &&
         channelAppearsInChunks(ch, skippedChunks)
       ) {
+        routeCompanyChannelToPublished(
+          ch,
+          'UNVERIFIED',
+          'whitelist_fallback',
+          'whitelist_fallback_quarantine',
+        );
         continue;
       }
       pushUniqueCompany(ch);
@@ -7089,12 +7988,39 @@ export function composeModeAPageContacts(args: {
 
     if (isCompanyImChannelKind(ch.channel)) {
       if (channelMatchesDigitsSet(ch, excludedPersonalDigits)) {
+        if (
+          isNumberChannelKind(ch.channel) &&
+          isPhoneNumberBearingChannelValue(ch.channel, ch.value) &&
+          !channelMatchesDigitsSet(ch, claimedPersonalPhoneDigits)
+        ) {
+          routeCompanyChannelToPublished(
+            ch,
+            'UNVERIFIED',
+            'model_unclear',
+            'model_unclear_quarantine',
+          );
+        }
         continue;
       }
-      // 非白名单位置（generic_page_text / unknown）的公司 IM：
-      // - 落在未扫描/失败分块时按白名单剔除；
-      // - 已扫描但模型未确认其为 company（且未在白名单上下文）时，防漏入正文个人 IM 亦需审慎：
-      //   仅当被模型确认为公司项，或属于 5 类白名单上下文，或不在任何含人名上下文中且未被排除时放行。
+      if (isNumberChannelKind(ch.channel) && isPhoneNumberBearingChannelValue(ch.channel, ch.value)) {
+        const isWhitelistedMsg = isVerifiedCorporateMessagingContext(ch.messagingSourceContext);
+        const inSkipped = channelAppearsInChunks(ch, skippedChunks);
+        const isHotline = isWhitelistedMsg || (!inSkipped && modelVerifiedCompanyKeys.has(typedKey));
+        routeCompanyChannelToPublished(
+          ch,
+          isHotline ? 'COMPANY_HOTLINE' : 'UNVERIFIED',
+          isHotline
+            ? ch.messagingSourceContext === 'shared_across_cards'
+              ? 'shared_mobile_across_staff'
+              : 'corporate_messaging_number'
+            : inSkipped
+              ? 'whitelist_fallback'
+              : 'unlabelled_body_channel',
+          isHotline ? (ch.attributionMethod ?? 'dom_explicit_label') : 'whitelist_fallback_quarantine',
+        );
+        continue;
+      }
+      // 非号码型公司 IM（如 wa.me/message/CODE、line:@brand、t.me/company）维持原白名单与模型校验门槛
       if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) {
         if (channelAppearsInChunks(ch, skippedChunks)) {
           continue;
@@ -7110,7 +8036,7 @@ export function composeModeAPageContacts(args: {
     pushUniqueCompany(ch);
   }
 
-  // 合入模型核对产出的合法公司渠道（R1 共用号、职能邮箱、R3 品牌社媒、以及被模型识别出的公司级渠道）
+  // 合入模型核对产出的合法明文公司渠道（R1 共用固话、职能邮箱、R3 品牌社媒、以及被模型识别出的公司级渠道）
   for (const mc of args.modelVerified.companyChannels) {
     const mcLow = mc.value.toLowerCase();
     const mcCanon = canonicalChannelDeductionKey(mc.channel, mc.value);
@@ -7125,9 +8051,225 @@ export function composeModeAPageContacts(args: {
     pushUniqueCompany(mc);
   }
 
+  // 4. 合成加密「官网公布号码」栏：
+  //    a) 模型核对层产出的 publishedNumbers（公司手机、共用手机、号码型公司 IM、unclear/veto 号码）
+  for (const mp of args.modelVerified.publishedNumbers) {
+    mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, mp);
+  }
+
+  //    b) 规则抽取器产出的 publishedNumbers（先检查是否属于单人独占号码派生 IM -> 改挂回本人；否则合入）
+  for (const rp of args.ruleResult.publishedNumbers ?? []) {
+    if (rp.channel !== 'phone' && rp.unassignedReason !== 'shared_mobile_across_staff') {
+      const derivedImDigits = extractDerivedImPhoneDigits(rp.channel, rp.value);
+      if (derivedImDigits !== null) {
+        const uniqueOwnerIdx = findUniqueFinalPersonIdxByDigits(derivedImDigits);
+        if (uniqueOwnerIdx !== undefined) {
+          attachDerivedRuleImToFinalPerson(
+            uniqueOwnerIdx,
+            {
+              channel: rp.channel,
+              value: rp.value,
+              pageLocation: rp.pageLocation,
+              labelStatus: rp.labelStatus,
+              rawLabel: rp.rawLabel,
+            },
+            rp.attributionScope === 'COMPANY_HOTLINE',
+          );
+          continue;
+        }
+      }
+    }
+
+    // 检查是否落在模型 unclear 人员上下文或未扫描非白名单分块 -> 降级为 UNVERIFIED 隔离，绝不误标 COMPANY_HOTLINE
+    const rpDigits = normDigits(rp.value);
+    const rpCanon = canonicalChannelDeductionKey(rp.channel, rp.value);
+    const inModelUnclearPerson =
+      (rpDigits.length >= 8 &&
+        [...args.modelVerified.unclearPersonContextPhoneDigits].some(
+          (ud) => ud === rpDigits || (rpDigits.length >= 9 && ud.length >= 9 && ud.endsWith(rpDigits.slice(-9))),
+        )) ||
+      args.modelVerified.unclearPersonContextChannelKeys.has(`${rp.channel}:${rp.value.toLowerCase()}`) ||
+      args.modelVerified.unclearPersonContextChannelKeys.has(rpCanon);
+    const isWhitelistedCtx =
+      rp.unassignedReason === 'shared_mobile_across_staff' ||
+      (rp.channel === 'phone'
+        ? isWhitelistedCompanyPhoneContext(rp.phoneSourceContext)
+        : isVerifiedCorporateMessagingContext(rp.messagingSourceContext));
+    const inSkipped =
+      skippedChunks.length > 0 &&
+      channelAppearsInChunks(
+        {
+          channel: rp.channel,
+          value: rp.value,
+          subjectVerified: false,
+        },
+        skippedChunks,
+      );
+
+    if (rp.attributionScope === 'COMPANY_HOTLINE' && (inModelUnclearPerson || (!isWhitelistedCtx && inSkipped))) {
+      mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+        ...rp,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: inModelUnclearPerson ? 'model_unclear' : 'whitelist_fallback',
+        attributionMethod: inModelUnclearPerson
+          ? 'model_unclear_quarantine'
+          : 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+      });
+    } else {
+      mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+        ...rp,
+        ...(rp.attributionScope === 'COMPANY_HOTLINE' && rp.confidence < hotlineCred.confidence
+          ? { credibilityTier: hotlineCred.credibilityTier, confidence: hotlineCred.confidence }
+          : {}),
+      });
+    }
+  }
+
+  //    c) 规则抽取器 `ruleResult.people` 中被方式 A 剥离的电话与号码型 IM：若未被模型认领给具体自然人，
+  //       也未进明文总机，则收入加密表 UNVERIFIED（whitelist_fallback），保证 0 丢号。
+  for (const rp of args.ruleResult.people) {
+    if (rp.phone) {
+      const fact = classifyPhoneFactForRouting(rp.phone, { countryHint: args.countryHint });
+      if (fact.valid) {
+        mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+          channel: 'phone',
+          value: rp.phone,
+          phoneType: fact.phoneType !== 'unknown' ? fact.phoneType : (rp.phoneType ?? 'unknown'),
+          ...(rp.phoneExt ? { phoneExt: rp.phoneExt } : {}),
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: rp.phoneLabelStatus ?? 'no_label_on_page',
+          ...(rp.phoneLabelStatus === 'explicit_label' && rp.phoneRawLabel
+            ? { rawLabel: rp.phoneRawLabel }
+            : {}),
+          pageLocation: rp.phonePageLocation ?? 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: fallbackCred.credibilityTier,
+          confidence: fallbackCred.confidence,
+          sourceUrl: rp.sourcePage,
+        });
+      }
+    }
+    for (const ap of rp.additionalPhones ?? []) {
+      const fact = classifyPhoneFactForRouting(ap.value, { countryHint: args.countryHint });
+      if (fact.valid) {
+        mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+          channel: 'phone',
+          value: ap.value,
+          phoneType: fact.phoneType !== 'unknown' ? fact.phoneType : (ap.phoneType ?? 'unknown'),
+          ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: ap.labelStatus ?? 'no_label_on_page',
+          ...(ap.labelStatus === 'explicit_label' && ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
+          pageLocation: ap.pageLocation ?? 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: fallbackCred.credibilityTier,
+          confidence: fallbackCred.confidence,
+          sourceUrl: rp.sourcePage,
+        });
+      }
+    }
+    if (rp.whatsapp && isPhoneNumberBearingChannelValue('whatsapp', rp.whatsapp)) {
+      mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+        channel: 'whatsapp',
+        value: rp.whatsapp,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: rp.whatsappLabelStatus ?? 'icon_only',
+        ...(rp.whatsappLabelStatus === 'explicit_label' && rp.whatsappRawLabel
+          ? { rawLabel: rp.whatsappRawLabel }
+          : {}),
+        pageLocation: rp.whatsappPageLocation ?? 'person_card',
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: fallbackCred.credibilityTier,
+        confidence: fallbackCred.confidence,
+        sourceUrl: rp.sourcePage,
+      });
+    }
+    for (const pt of rp.additionalPoints ?? []) {
+      if (isNumberChannelKind(pt.type) && isPhoneNumberBearingChannelValue(pt.type, pt.value)) {
+        mergePublishedNumberCandidate(mergedPublished, mergedPublishedByKey, {
+          channel: pt.type,
+          value: pt.value,
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: pt.labelStatus ?? 'icon_only',
+          ...(pt.labelStatus === 'explicit_label' && pt.rawLabel ? { rawLabel: pt.rawLabel } : {}),
+          pageLocation: pt.pageLocation ?? 'person_card',
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: fallbackCred.credibilityTier,
+          confidence: fallbackCred.confidence,
+          sourceUrl: rp.sourcePage,
+        });
+      }
+    }
+  }
+
+  // 5. 从 publishedNumbers 中扣除已归入 finalPeople（含刚改挂的派生 IM）或明文 mergedCompany 的条目
+  //    （多人共用员工手机 shared_mobile_across_staff 保留在 publishedNumbers，不因人名去重丢失）
+  const finalOwnedKeys = new Set<string>();
+  const finalOwnedPhoneDigits = new Set<string>();
+  for (const fp of finalPeople) {
+    if (fp.phone) {
+      finalOwnedKeys.add(`phone:${fp.phone}|${fp.phoneExt ?? ''}`);
+      if (!fp.phoneExt) {
+        const d = normDigits(fp.phone);
+        if (d.length >= 8) finalOwnedPhoneDigits.add(d);
+      }
+    }
+    for (const ap of fp.additionalPhones ?? []) {
+      finalOwnedKeys.add(`phone:${ap.value}|${ap.phoneExt ?? ''}`);
+      if (!ap.phoneExt) {
+        const d = normDigits(ap.value);
+        if (d.length >= 8) finalOwnedPhoneDigits.add(d);
+      }
+    }
+    if (fp.whatsapp) {
+      addClaimedChannelKey(finalOwnedKeys, 'whatsapp', fp.whatsapp);
+      const d = normDigits(fp.whatsapp);
+      if (d.length >= 8) finalOwnedPhoneDigits.add(d);
+    }
+    for (const pt of fp.additionalPoints ?? []) {
+      addClaimedChannelKey(finalOwnedKeys, pt.type, pt.value);
+      const pd = extractDerivedImPhoneDigits(pt.type, pt.value);
+      if (pd && pd.length >= 8) finalOwnedPhoneDigits.add(pd);
+    }
+  }
+  const matchesFinalOwnedDigits = (digits: string): boolean => {
+    if (digits.length < 8) return false;
+    for (const pd of finalOwnedPhoneDigits) {
+      if (pd === digits || (digits.length >= 9 && pd.length >= 9 && pd.endsWith(digits.slice(-9)))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const finalPublishedNumbers = mergedPublished.filter((pn) => {
+    const typedKey =
+      pn.channel === 'phone'
+        ? `phone:${pn.value}|${pn.phoneExt ?? ''}`
+        : `${pn.channel}:${pn.value.toLowerCase()}`;
+    if (seenKeys.has(typedKey)) return false;
+    if (pn.unassignedReason === 'shared_mobile_across_staff') return true;
+    const canon = canonicalChannelDeductionKey(pn.channel, pn.value);
+    if (finalOwnedKeys.has(typedKey) || finalOwnedKeys.has(canon)) return false;
+    if (pn.channel === 'phone' && !pn.phoneExt && matchesFinalOwnedDigits(normDigits(pn.value))) {
+      return false;
+    }
+    if (pn.channel !== 'phone') {
+      const imD = extractDerivedImPhoneDigits(pn.channel, pn.value);
+      if (imD !== null && matchesFinalOwnedDigits(imD)) return false;
+    }
+    return true;
+  });
+
   return {
     people: finalPeople,
     companyChannels: mergedCompany,
+    publishedNumbers: finalPublishedNumbers,
     claimedPersonalPhoneE164s,
     claimedPersonalChannelKeys,
   };

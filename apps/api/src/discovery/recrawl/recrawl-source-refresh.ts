@@ -36,13 +36,23 @@ import {
   type CompanyChannelInput,
 } from '../company-contact-channel';
 import {
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from '../company-contact-number';
+import {
   classifyCompanyChannelUrl,
   parsePhoneWithMetadata,
 } from '../shared-contact-channel-extractor';
 import {
+  classifyPhoneFactForRouting,
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
 } from '../company-channel-phone-guard';
+import {
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+} from '../number-attribution';
 import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
 import * as companyNormalization from '../company-normalization';
 import {
@@ -1291,6 +1301,17 @@ export async function refreshLinkedDirectorySources(args: {
           suppressions.map((s) => s.value),
         );
         const channels: CompanyChannelInput[] = [];
+        const publishedNumbers: PublishedNumberWriteInput[] = [];
+        const dirSwCred = computeCredibilityForScope({
+          scope: 'COMPANY_SWITCHBOARD',
+          attributionMethod: 'structured_source_api',
+          pageLocation: 'structured_api_field',
+        });
+        const dirHotCred = computeCredibilityForScope({
+          scope: 'COMPANY_HOTLINE',
+          attributionMethod: 'structured_source_api',
+          pageLocation: 'structured_api_field',
+        });
         const safeSourceUrl = safeHttpsUrlOrNull(parsedCompany.detailUrl ?? url);
         const targetDom = targetIdentity.companyDomain ?? undefined;
         for (const email of parsedCompany.roleEmails) {
@@ -1319,21 +1340,54 @@ export async function refreshLinkedDirectorySources(args: {
           const parsedMeta = parsePhoneWithMetadata(phone, { countryHint: phoneCountryHint });
           const clean = parsedMeta?.e164 ?? phone.replace(/\s+/gu, ' ').trim();
           if (!PHONE_SHAPE_RE.test(clean) || clean.replace(/\D/gu, '').length < 7) continue;
+          const fact = classifyPhoneFactForRouting(clean, { countryHint: phoneCountryHint });
+          if (!fact.valid) continue;
+          const effectivePhoneType =
+            fact.phoneType !== 'unknown' ? fact.phoneType : (parsedMeta?.phoneType ?? 'unknown');
           const phoneVerdict = evaluateCompanyChannelPhone(clean, {
             countryHint: phoneCountryHint,
             sourceContext: 'directory',
             sourcePath: 'recrawl_directory_refresh',
           });
-          if (!phoneVerdict.allowed) continue;
+          if (
+            effectivePhoneType === 'mobile' ||
+            effectivePhoneType === 'unknown' ||
+            !phoneVerdict.allowed
+          ) {
+            if (safeSourceUrl) {
+              publishedNumbers.push({
+                channel: 'phone',
+                value: fact.e164,
+                phoneType: effectivePhoneType,
+                ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
+                attributionScope: 'COMPANY_HOTLINE',
+                unassignedReason: 'corporate_mobile',
+                labelStatus: 'no_label_on_page',
+                pageLocation: 'structured_api_field',
+                sourceType: 'directory',
+                sourceUrl: safeSourceUrl,
+                attributionMethod: 'structured_source_api',
+                credibilityTier: dirHotCred.credibilityTier,
+                confidence: dirHotCred.confidence,
+              });
+            }
+            continue;
+          }
+          if (!safeSourceUrl) continue;
           channels.push({
             channel: 'phone',
             value: clean,
-            ...(parsedMeta ? { phoneType: parsedMeta.phoneType } : {}),
+            phoneType: effectivePhoneType,
             ...(parsedMeta?.phoneExt ? { phoneExt: parsedMeta.phoneExt } : {}),
             subjectVerified: true,
             sourceType: 'directory',
             phoneSourceContext: 'directory',
-            ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
+            sourceUrl: safeSourceUrl,
+            labelStatus: 'no_label_on_page',
+            pageLocation: 'structured_api_field',
+            attributionMethod: 'structured_source_api',
+            credibilityTier: dirSwCred.credibilityTier,
+            confidence: dirSwCred.confidence,
           });
         }
         for (const rawSocial of parsedCompany.socialLinks ?? []) {
@@ -1341,12 +1395,43 @@ export async function refreshLinkedDirectorySources(args: {
             countryHint: phoneCountryHint,
           });
           if (!classified) continue;
+          if (
+            isNumberChannelKind(classified.channel) &&
+            isPhoneNumberBearingChannelValue(classified.channel, classified.value)
+          ) {
+            if (safeSourceUrl) {
+              publishedNumbers.push({
+                channel: classified.channel,
+                value: classified.value,
+                attributionScope: 'COMPANY_HOTLINE',
+                unassignedReason: 'corporate_messaging_number',
+                labelStatus: 'icon_only',
+                pageLocation: 'structured_api_field',
+                sourceType: 'directory',
+                sourceUrl: safeSourceUrl,
+                attributionMethod: 'structured_source_api',
+                credibilityTier: dirHotCred.credibilityTier,
+                confidence: dirHotCred.confidence,
+              });
+            }
+            continue;
+          }
+          if (isNumberChannelKind(classified.channel) && !safeSourceUrl) continue;
           channels.push({
             channel: classified.channel,
             value: classified.value,
             subjectVerified: !classified.ambiguousSubject,
             sourceType: 'directory',
             ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
+            ...(isNumberChannelKind(classified.channel)
+              ? {
+                  labelStatus: 'icon_only' as const,
+                  pageLocation: 'structured_api_field' as const,
+                  attributionMethod: 'structured_source_api' as const,
+                  credibilityTier: dirSwCred.credibilityTier,
+                  confidence: dirSwCred.confidence,
+                }
+              : {}),
             verificationMethod: 'provider_reported',
           });
         }
@@ -1368,6 +1453,27 @@ export async function refreshLinkedDirectorySources(args: {
           } catch {
             await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_dir_channels`);
             await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_channels`);
+          }
+        }
+        if (publishedNumbers.length > 0) {
+          await tx.$executeRaw(Prisma.sql`SAVEPOINT recrawl_dir_published_numbers`);
+          try {
+            await upsertCompanyPublishedNumbers(tx, {
+              workspaceId: args.workspaceId,
+              companyId: current.id,
+              numbers: publishedNumbers.slice(0, 64),
+              seenAt: now,
+              locksAlreadyHeld: true,
+              audit: {
+                actorId: 'system:recrawl_directory_refresh',
+                actorKind: 'system',
+                purpose: 'run_contact_materialization',
+              },
+            });
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_published_numbers`);
+          } catch {
+            await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT recrawl_dir_published_numbers`);
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT recrawl_dir_published_numbers`);
           }
         }
 

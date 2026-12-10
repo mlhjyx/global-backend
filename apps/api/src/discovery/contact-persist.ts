@@ -52,6 +52,15 @@ import {
   touchObservedContactPointLastSeenAt,
   upsertObservedContactPoint,
 } from './contact-point-writer';
+import { promotePublishedNumbersForContact } from './company-contact-number';
+import {
+  canonicalizeNumberValueForKey,
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  mapContactAcquisitionToAttributionMethod,
+  type NumberLabelStatus,
+  type NumberPageLocation,
+} from './number-attribution';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import {
   backfillCompanyCountryFromChannels,
@@ -176,6 +185,33 @@ function emailDataClass(email: string): 'amber' | 'red' {
  * 领英联系点与所有个人社媒/直联 IM URL 绝不以明文落入 `source_url` / `primary_source_url`；
  * 官网、名录与官方工商等非个人主页 URL 对其余联系点统一安全写入。
  */
+function defaultPageLocationForContactPoint(
+  adapterKey: string,
+  sourceType: string,
+): NumberPageLocation {
+  if (adapterKey === 'social_presence' || sourceType === 'social') return 'search_snippet';
+  if (sourceType === 'customer_import') return 'customer_import';
+  if (sourceType === 'impressum') return 'impressum_body';
+  if (
+    adapterKey === 'directory' ||
+    adapterKey === 'trade_fair' ||
+    adapterKey === 'channel_catalog' ||
+    adapterKey === 'ted' ||
+    adapterKey === 'samgov' ||
+    adapterKey === 'openfda' ||
+    adapterKey === 'companies_house' ||
+    adapterKey === 'inpi_rne' ||
+    sourceType === 'directory' ||
+    sourceType === 'trade_fair' ||
+    sourceType === 'channel_catalog' ||
+    sourceType === 'tender' ||
+    sourceType === 'regulatory'
+  ) {
+    return 'structured_api_field';
+  }
+  return 'person_card';
+}
+
 function pointSourceUrlFor(
   type: string,
   c: Pick<ProviderContactRecord, 'sourcePage' | 'emailSourcePage'>,
@@ -515,18 +551,51 @@ export async function persistDiscoveredContacts(
           value,
           ...(pType ? { phoneType: pType } : {}),
           ...(pExt ? { phoneExt: pExt } : {}),
+          ...(item.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+          ...(item.pageLocation ? { pageLocation: item.pageLocation } : {}),
+          ...(item.labelStatus ? { labelStatus: item.labelStatus } : {}),
+          ...(item.rawLabel ? { rawLabel: item.rawLabel } : {}),
         };
       })
       .filter(
-        (item): item is { value: string; phoneType?: ContactPhoneType; phoneExt?: string } =>
-          item !== null,
+        (
+          item,
+        ): item is {
+          value: string;
+          phoneType?: ContactPhoneType;
+          phoneExt?: string;
+          alsoCompanyHotline?: boolean;
+          pageLocation?: NumberPageLocation;
+          labelStatus?: NumberLabelStatus;
+          rawLabel?: string;
+        } => item !== null,
       );
     const additionalPoints = (candidate.additionalPoints ?? [])
       .map((item) => {
         const value = normalizedChannel(item.type, item.value);
-        return value ? { type: item.type, value } : null;
+        return value
+          ? {
+              type: item.type,
+              value,
+              ...(item.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+              ...(item.pageLocation ? { pageLocation: item.pageLocation } : {}),
+              ...(item.labelStatus ? { labelStatus: item.labelStatus } : {}),
+              ...(item.rawLabel ? { rawLabel: item.rawLabel } : {}),
+            }
+          : null;
       })
-      .filter((item): item is { type: Exclude<PersonalChannel['type'], 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing'>; value: string } => item !== null);
+      .filter(
+        (
+          item,
+        ): item is {
+          type: Exclude<PersonalChannel['type'], 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing'>;
+          value: string;
+          alsoCompanyHotline?: boolean;
+          pageLocation?: NumberPageLocation;
+          labelStatus?: NumberLabelStatus;
+          rawLabel?: string;
+        } => item !== null,
+      );
     const c = {
       ...candidate,
       title,
@@ -680,21 +749,52 @@ export async function persistDiscoveredContacts(
         provenance,
         clusterKey,
       });
-      const observedPoints: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
+      const observedPoints: {
+        type: string;
+        value?: string;
+        phoneType?: ContactPhoneType;
+        phoneExt?: string;
+        alsoCompanyHotline?: boolean;
+      }[] = [
         { type: 'email', value: email },
-        { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+        {
+          type: 'phone',
+          value: c.phone,
+          phoneType: c.phoneType,
+          phoneExt: c.phoneExt,
+          alsoCompanyHotline: c.phoneAlsoCompanyHotline,
+        },
         ...additionalPhones.map((ap) => ({
           type: 'phone',
           value: ap.value,
           phoneType: ap.phoneType,
           phoneExt: ap.phoneExt,
+          alsoCompanyHotline: ap.alsoCompanyHotline,
         })),
-        { type: 'whatsapp', value: c.whatsapp },
+        { type: 'whatsapp', value: c.whatsapp, alsoCompanyHotline: c.whatsappAlsoCompanyHotline },
         { type: 'linkedin', value: c.linkedin },
         { type: 'xing', value: c.xing },
         ...additionalPoints,
         ...registryValues.map((value) => ({ type: 'external_id', value })),
       ];
+      const reobsNumberPoints = observedPoints
+        .filter((p): p is typeof p & { value: string } => Boolean(p.value) && isNumberChannelKind(p.type))
+        .map((p) => ({
+          type: p.type,
+          value: p.value,
+          ...(p.phoneType ? { phoneType: p.phoneType } : {}),
+          ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+          ...(p.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+        }));
+      if (reobsNumberPoints.length > 0) {
+        await promotePublishedNumbersForContact(tx, {
+          workspaceId: args.workspaceId,
+          companyId: args.company.id,
+          contactId: existingObserved.id,
+          points: reobsNumberPoints,
+          observedAt,
+        });
+      }
       for (const p of observedPoints) {
         if (!p.value) continue;
         const pointSourceUrl = pointSourceUrlFor(p.type, c);
@@ -757,16 +857,45 @@ export async function persistDiscoveredContacts(
 
     // 身份源须声明署名义务许可（CH=OGL-UK-3.0…）；未声明的正式源回退 licensed。
     const evidenceLicense = resolveEvidenceLicense(c.license, args.adapterKey);
-    const points: { type: string; value?: string; phoneType?: ContactPhoneType; phoneExt?: string }[] = [
+    const points: {
+      type: string;
+      value?: string;
+      phoneType?: ContactPhoneType;
+      phoneExt?: string;
+      alsoCompanyHotline?: boolean;
+      pageLocation?: NumberPageLocation;
+      labelStatus?: NumberLabelStatus;
+      rawLabel?: string;
+    }[] = [
       { type: 'email', value: email },
-      { type: 'phone', value: c.phone, phoneType: c.phoneType, phoneExt: c.phoneExt },
+      {
+        type: 'phone',
+        value: c.phone,
+        phoneType: c.phoneType,
+        phoneExt: c.phoneExt,
+        alsoCompanyHotline: c.phoneAlsoCompanyHotline,
+        pageLocation: c.phonePageLocation,
+        labelStatus: c.phoneLabelStatus,
+        rawLabel: c.phoneRawLabel,
+      },
       ...additionalPhones.map((ap) => ({
         type: 'phone',
         value: ap.value,
         phoneType: ap.phoneType,
         phoneExt: ap.phoneExt,
+        alsoCompanyHotline: ap.alsoCompanyHotline,
+        pageLocation: ap.pageLocation,
+        labelStatus: ap.labelStatus,
+        rawLabel: ap.rawLabel,
       })),
-      { type: 'whatsapp', value: c.whatsapp },
+      {
+        type: 'whatsapp',
+        value: c.whatsapp,
+        alsoCompanyHotline: c.whatsappAlsoCompanyHotline,
+        pageLocation: c.whatsappPageLocation,
+        labelStatus: c.whatsappLabelStatus,
+        rawLabel: c.whatsappRawLabel,
+      },
       { type: 'linkedin', value: c.linkedin },
       { type: 'xing', value: c.xing },
       ...additionalPoints,
@@ -774,12 +903,38 @@ export async function persistDiscoveredContacts(
       // 写上后，下次同源/跨源同人经 Tier 0 精确并（不再靠人名模糊）。
       ...registryValues.map(value => ({ type: 'external_id', value })),
     ];
+    // N5 PR-A：同事务原地晋升 `company_contact_number` 里的匹配公布号码，并继承最早 first_seen_at 与 alsoCompanyHotline
+    const numberPointsForPromotion = points
+      .filter((p): p is typeof p & { value: string } => Boolean(p.value) && isNumberChannelKind(p.type))
+      .map((p) => ({
+        type: p.type,
+        value: p.value,
+        ...(p.phoneType ? { phoneType: p.phoneType } : {}),
+        ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        ...(p.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+      }));
+    const promotionRes =
+      numberPointsForPromotion.length > 0
+        ? await promotePublishedNumbersForContact(tx, {
+            workspaceId: args.workspaceId,
+            companyId: args.company.id,
+            contactId,
+            points: numberPointsForPromotion,
+            observedAt,
+          })
+        : null;
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
     // 20261109120000 起 NOT NULL，所有 point 类型都必须携带。
     const observationSourceType = sourceTypeForContactObservation({
       adapterKey: args.adapterKey,
       sourcePage: c.sourcePage ?? null,
     });
+    const personRoleStatus =
+      provenance.roleStatus ?? (c.title?.trim() ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH');
+    const personAttributionMethod = mapContactAcquisitionToAttributionMethod(
+      provenance.acquisitionMethod,
+      args.adapterKey,
+    );
     const directoryCardMaterializeActive =
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
     // 招投标/监管（F3）与展会/渠道库（F2）来源的新邮箱与名录卡片一样，入库即按 UNKNOWN 排期复验。
@@ -793,6 +948,30 @@ export async function persistDiscoveredContacts(
       if (!p.value) continue;
       // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录/工商等非个人主页 URL 正常写入。
       const pointSourceUrl = pointSourceUrlFor(p.type, c);
+      const numberChannel = isNumberChannelKind(p.type) ? p.type : null;
+      const numberPointKey = numberChannel
+        ? `${numberChannel}|${canonicalizeNumberValueForKey(numberChannel, p.value)}|${normalizeContactPhoneExt(p.phoneExt) ?? ''}`
+        : '';
+      const numberPageLocation = numberChannel
+        ? p.pageLocation ?? defaultPageLocationForContactPoint(args.adapterKey, observationSourceType)
+        : undefined;
+      const numberLabelStatus: NumberLabelStatus | undefined = numberChannel
+        ? p.labelStatus ?? (numberChannel === 'phone' ? 'no_label_on_page' : 'icon_only')
+        : undefined;
+      const numberCred = numberChannel
+        ? computeCredibilityForScope({
+            scope: 'PERSON',
+            attributionMethod: personAttributionMethod,
+            pageLocation: numberPageLocation!,
+            labelStatus: numberLabelStatus!,
+          })
+        : undefined;
+      const inheritedFirstSeenAt = numberChannel
+        ? promotionRes?.inheritedFirstSeenAtByPointKey.get(numberPointKey)
+        : undefined;
+      const effectiveAlsoCompanyHotline = numberChannel
+        ? Boolean(p.alsoCompanyHotline) || Boolean(promotionRes?.hotlinePointKeys.has(numberPointKey))
+        : false;
       // P1-02：contact_point 的唯一写入器（首见优先；重复观测仅单调推进 last_seen_at 并补空 source_url，绝不覆盖四态）。
       await upsertObservedContactPoint(tx, {
         workspaceId: args.workspaceId,
@@ -803,9 +982,25 @@ export async function persistDiscoveredContacts(
           ? sourceTypeForContactObservation({ adapterKey: args.adapterKey, sourcePage: c.emailSourcePage })
           : observationSourceType,
         observedAt,
+        ...(inheritedFirstSeenAt ? { firstSeenAt: inheritedFirstSeenAt } : {}),
         ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
         ...(p.type === 'phone' && p.phoneType ? { phoneType: p.phoneType } : {}),
         ...(p.type === 'phone' && p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        ...(numberChannel
+          ? {
+              companyId: args.company.id,
+              personFullName: c.fullName,
+              personRoleStatus,
+              ...(c.title ? { personTitle: c.title } : {}),
+              ...(effectiveAlsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+              labelStatus: numberLabelStatus,
+              ...(numberLabelStatus === 'explicit_label' && p.rawLabel ? { rawLabel: p.rawLabel } : {}),
+              pageLocation: numberPageLocation,
+              attributionMethod: personAttributionMethod,
+              credibilityTier: numberCred!.credibilityTier,
+              confidence: numberCred!.confidence,
+            }
+          : {}),
         ...(p.type === 'email'
           ? {
               emailType: c.expectedContactId && args.adapterKey === 'directory'
@@ -1127,7 +1322,7 @@ async function createContact(
       acquisitionMethod: meta.provenance.acquisitionMethod ?? null,
       identityConfidence: meta.provenance.identityConfidence ?? null,
       affiliationStatus: meta.provenance.affiliationStatus ?? null,
-      roleStatus: meta.provenance.roleStatus ?? null,
+      roleStatus: meta.provenance.roleStatus ?? (hasTitle ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH'),
       buyingRole: meta.provenance.buyingRole ?? null,
       personClusterKey: meta.clusterKey ?? null,
     },

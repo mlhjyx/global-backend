@@ -70,6 +70,7 @@ import {
   type StructuredCompanyChannel,
   type StructuredHtmlExtractionResult,
   type StructuredPersonCard,
+  type StructuredPublishedNumberCandidate,
 } from './shared-contact-channel-extractor';
 
 /**
@@ -202,6 +203,8 @@ export interface PageContactExtractionOutcome {
   readonly people: readonly StructuredPersonCard[];
   /** 公司渠道：#1360 公司渠道减去个人/人员上下文项（fallback 态下电话与 IM 仅留 5 类白名单位置）。 */
   readonly companyChannels: readonly StructuredCompanyChannel[];
+  /** N5 PR-A：加密「官网公布号码」栏输出（公司热线手机、按手机号开的 WhatsApp/IM 及未核实号码）。 */
+  readonly publishedNumbers: readonly StructuredPublishedNumberCandidate[];
   /** 供同公司跨页（如 /team vs /contact）二次扣减公司渠道使用的个人独占号码与句柄集合。 */
   readonly claimedPersonalPhoneE164s: ReadonlySet<string>;
   readonly claimedPersonalChannelKeys: ReadonlySet<string>;
@@ -561,6 +564,19 @@ function hasUnassignedNonFooterPhoneOrIm(
         // 规则抽取器在非白名单位置（generic_page_text / unknown）发现了 IM 信号 -> 必须交模型判断归属
         return true;
       }
+    }
+  }
+  for (const pn of ruleResult.publishedNumbers ?? []) {
+    if (pn.channel === 'phone') continue;
+    if (
+      pn.attributionScope === 'COMPANY_HOTLINE' &&
+      isVerifiedCorporateMessagingContext(pn.messagingSourceContext)
+    ) {
+      whitelistedImValues.add(pn.value.toLowerCase());
+      const d = normDigits(pn.value);
+      if (d.length >= 7) whitelistedImTail7.add(d.slice(-7));
+    } else {
+      return true;
     }
   }
 
@@ -1275,6 +1291,7 @@ async function runPageContactsWithModelGateUncached(
       triggerReason: 'flag_off',
       people: fb.people,
       companyChannels: fb.companyChannels,
+      publishedNumbers: fb.publishedNumbers,
       claimedPersonalPhoneE164s: fb.claimedPersonalPhoneE164s,
       claimedPersonalChannelKeys: fb.claimedPersonalChannelKeys,
       telemetry: {
@@ -1345,6 +1362,7 @@ async function runPageContactsWithModelGateUncached(
       ...(fallbackReason ? { fallbackReason } : {}),
       people: fb.people,
       companyChannels: fb.companyChannels,
+      publishedNumbers: fb.publishedNumbers,
       claimedPersonalPhoneE164s: fb.claimedPersonalPhoneE164s,
       claimedPersonalChannelKeys: fb.claimedPersonalChannelKeys,
       telemetry: {
@@ -1667,7 +1685,9 @@ async function runPageContactsWithModelGateUncached(
   // M2：将规则抽取出的页脚/JSON-LD/Impressum/明确公司标签/悬浮组件公司总机与官方 WhatsApp 透传给核对器，
   // 供 R1 做确定性总机剥离，不依赖模型是否把总机列进 company_items。
   const ruleCompanySwitchboardPhones: string[] = [];
-  const ruleCompanyWhitelistedWhatsapps: string[] = [];
+  const ruleCompanyWhitelistedWhatsappsSet = new Set<string>(
+    ruleResult.companyWhitelistedWhatsapps ?? [],
+  );
   for (const ch of ruleResult.companyChannels) {
     if (ch.channel === 'phone' && !ch.phoneExt && isWhitelistedCompanyPhoneContext(ch.phoneSourceContext)) {
       ruleCompanySwitchboardPhones.push(ch.value);
@@ -1675,9 +1695,19 @@ async function runPageContactsWithModelGateUncached(
       ch.channel === 'whatsapp' &&
       isVerifiedCorporateMessagingContext(ch.messagingSourceContext)
     ) {
-      ruleCompanyWhitelistedWhatsapps.push(ch.value);
+      ruleCompanyWhitelistedWhatsappsSet.add(ch.value);
     }
   }
+  for (const pn of ruleResult.publishedNumbers ?? []) {
+    if (
+      pn.channel === 'whatsapp' &&
+      pn.attributionScope === 'COMPANY_HOTLINE' &&
+      isVerifiedCorporateMessagingContext(pn.messagingSourceContext)
+    ) {
+      ruleCompanyWhitelistedWhatsappsSet.add(pn.value);
+    }
+  }
+  const ruleCompanyWhitelistedWhatsapps = [...ruleCompanyWhitelistedWhatsappsSet];
   const modelVerified = verifyPageModelOutputs({
     pageUrl: input.pageUrl,
     ...(input.companyName ? { companyName: input.companyName } : {}),
@@ -1710,6 +1740,7 @@ async function runPageContactsWithModelGateUncached(
     ...(truncatedByFailure && lastFailureReason ? { fallbackReason: lastFailureReason } : {}),
     people: composed.people,
     companyChannels: composed.companyChannels,
+    publishedNumbers: composed.publishedNumbers,
     claimedPersonalPhoneE164s: composed.claimedPersonalPhoneE164s,
     claimedPersonalChannelKeys: composed.claimedPersonalChannelKeys,
     telemetry: {

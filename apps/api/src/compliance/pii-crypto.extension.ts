@@ -20,14 +20,23 @@ import { CONTACT_POINT_NON_PII_TYPES } from '../discovery/contact-channel-types'
  * 并在 MT-P2 经 `withWorkspace` 的 `AsyncLocalStorage` 传递 `workspaceId` 以派生每租户 HKDF DEK + AAD。
  */
 
+interface AdditionalEncryptedFieldSpec {
+  field: string;
+  purpose: string;
+  deterministic?: boolean;
+}
+
 interface FieldSpec {
   field: string;
   purpose: string;
+  deterministic?: boolean;
   /** contact_point：除 nonPiiTypes（仅 external_id）外，其余所有 type 一律强制加密。 */
   typeField?: string;
   nonPiiTypes?: ReadonlySet<string>;
   /** where 复合键名（contact_point 的 contactId_type_value）。 */
   compositeWhereKey?: string;
+  /** 同模型附加加密列（如 rawLabel / rawLabelCiphertext；值为 null/undefined 时自动跳过）。 */
+  additionalFields?: readonly AdditionalEncryptedFieldSpec[];
 }
 
 const SPECS: Record<string, FieldSpec> = {
@@ -41,6 +50,25 @@ const SPECS: Record<string, FieldSpec> = {
     typeField: 'type',
     nonPiiTypes: CONTACT_POINT_NON_PII_TYPES,
     compositeWhereKey: 'contactId_type_value',
+    additionalFields: [
+      {
+        field: 'rawLabel',
+        purpose: PII_PURPOSE.CONTACT_POINT_RAW_LABEL,
+        deterministic: false,
+      },
+    ],
+  },
+  CompanyContactNumber: {
+    field: 'valueCiphertext',
+    purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_VALUE,
+    deterministic: true,
+    additionalFields: [
+      {
+        field: 'rawLabelCiphertext',
+        purpose: PII_PURPOSE.COMPANY_CONTACT_NUMBER_LABEL,
+        deterministic: false,
+      },
+    ],
   },
 };
 
@@ -83,24 +111,48 @@ function encryptRecord(
   if (!rec || typeof rec !== 'object') return;
   const r = rec as Record<string, unknown>;
   const v = r[spec.field];
-  if (typeof v !== 'string') return;
-  if (spec.nonPiiTypes) {
-    const t = r[spec.typeField as string];
-    if (typeof t === 'string') {
-      if (spec.nonPiiTypes.has(t)) return; // external_id 非 PII → 不加密
-    } else if (isEncryptedPii(v)) {
-      return; // 密钥轮换等更新已加密密文且未携带 type 时透传
-    } else {
-      throw new Error(
-        'PII_TYPE_REQUIRED: type is required when writing plaintext contact_point.value',
-      );
+  if (typeof v === 'string') {
+    let skipPrimary = false;
+    if (spec.nonPiiTypes) {
+      const t = r[spec.typeField as string];
+      if (typeof t === 'string') {
+        if (spec.nonPiiTypes.has(t)) skipPrimary = true; // external_id 非 PII → 不加密
+      } else if (isEncryptedPii(v)) {
+        skipPrimary = true; // 密钥轮换等更新已加密密文且未携带 type 时透传
+      } else {
+        throw new Error(
+          'PII_TYPE_REQUIRED: type is required when writing plaintext contact_point.value',
+        );
+      }
+    }
+    if (!skipPrimary) {
+      const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
+      if (!workspaceId) {
+        throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII encryption');
+      }
+      r[spec.field] = encryptPii(v, {
+        workspaceId,
+        purpose: spec.purpose,
+        ...(spec.deterministic !== undefined ? { deterministic: spec.deterministic } : {}),
+      });
     }
   }
-  const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
-  if (!workspaceId) {
-    throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII encryption');
+  if (spec.additionalFields) {
+    for (const extra of spec.additionalFields) {
+      const ev = r[extra.field];
+      if (typeof ev !== 'string') continue;
+      if (isEncryptedPii(ev)) continue;
+      const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
+      if (!workspaceId) {
+        throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII encryption');
+      }
+      r[extra.field] = encryptPii(ev, {
+        workspaceId,
+        purpose: extra.purpose,
+        ...(extra.deterministic !== undefined ? { deterministic: extra.deterministic } : {}),
+      });
+    }
   }
-  r[spec.field] = encryptPii(v, { workspaceId, purpose: spec.purpose });
 }
 
 function encryptWhere(
@@ -194,20 +246,35 @@ function decryptRecord(
   if (!rec || typeof rec !== 'object') return;
   const r = rec as Record<string, unknown>;
   const v = r[spec.field];
-  if (typeof v !== 'string') return;
-  if (spec.nonPiiTypes) {
-    const t = r[spec.typeField as string];
-    if (typeof t === 'string') {
-      if (spec.nonPiiTypes.has(t)) return; // external_id 非 PII 类型不解密
-    } else if (!isEncryptedPii(v)) {
-      return; // 未 select type 列且非密文时无法判定是否为 external_id，不误判
+  if (typeof v === 'string') {
+    let skipPrimary = false;
+    if (spec.nonPiiTypes) {
+      const t = r[spec.typeField as string];
+      if (typeof t === 'string') {
+        if (spec.nonPiiTypes.has(t)) skipPrimary = true; // external_id 非 PII 类型不解密
+      } else if (!isEncryptedPii(v)) {
+        skipPrimary = true; // 未 select type 列且非密文时无法判定是否为 external_id，不误判
+      }
+    }
+    if (!skipPrimary) {
+      const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
+      if (!workspaceId) {
+        throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII decryption');
+      }
+      r[spec.field] = decryptPii(v, { workspaceId, purpose: spec.purpose });
     }
   }
-  const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
-  if (!workspaceId) {
-    throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII decryption');
+  if (spec.additionalFields) {
+    for (const extra of spec.additionalFields) {
+      const ev = r[extra.field];
+      if (typeof ev !== 'string') continue;
+      const workspaceId = resolveWorkspaceId(fallbackWorkspaceId, r.workspaceId);
+      if (!workspaceId) {
+        throw new Error('PII_WORKSPACE_REQUIRED: workspaceId is required for PII decryption');
+      }
+      r[extra.field] = decryptPii(ev, { workspaceId, purpose: extra.purpose });
+    }
   }
-  r[spec.field] = decryptPii(v, { workspaceId, purpose: spec.purpose });
 }
 
 /** 结果（对象或数组）内目标字段解密（导出供单测）；默认拒绝明文回退，非 PII 类型不触碰。 */
@@ -231,6 +298,7 @@ export function piiSpecFor(model: string | undefined): FieldSpec | undefined {
 
 const CONTACT_SPEC = SPECS.CanonicalContact;
 const POINT_SPEC = SPECS.ContactPoint;
+const NUMBER_SPEC = SPECS.CompanyContactNumber;
 
 const databaseReadiness = new WeakMap<object, DatabaseReadiness>();
 
@@ -337,6 +405,14 @@ function decryptNested(
   if ('contactPoints' in o) {
     decryptResult(o.contactPoints, POINT_SPEC, nodeWorkspaceId);
     decryptNested(o.contactPoints, nodeWorkspaceId);
+  }
+  if ('contactNumbers' in o) {
+    decryptResult(o.contactNumbers, NUMBER_SPEC, nodeWorkspaceId);
+    decryptNested(o.contactNumbers, nodeWorkspaceId);
+  }
+  if ('publishedNumbers' in o) {
+    decryptResult(o.publishedNumbers, NUMBER_SPEC, nodeWorkspaceId);
+    decryptNested(o.publishedNumbers, nodeWorkspaceId);
   }
 }
 

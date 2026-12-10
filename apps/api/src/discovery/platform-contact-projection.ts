@@ -9,17 +9,27 @@ import {
   type CompanyChannelInput,
 } from './company-contact-channel';
 import {
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
+import {
   classifyCompanyChannelUrl,
   extractWhatsappFromUrl,
   normalizeWhatsappDigits,
   parsePhoneWithMetadata,
 } from './shared-contact-channel-extractor';
 import {
+  classifyPhoneFactForRouting,
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
   type CompanyChannelPhoneRejectionCounts,
   type CompanyChannelPhoneSourceContext,
 } from './company-channel-phone-guard';
+import {
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+} from './number-attribution';
 import {
   classifyContactEmail,
   isBusinessRoleMailbox,
@@ -70,6 +80,7 @@ export interface ClassifiedPlatformContacts {
     ProviderContactRecord & { readonly sourceType: PlatformContactSourceType }
   >;
   readonly companyChannels: CompanyChannelInput[];
+  readonly publishedNumbers: PublishedNumberWriteInput[];
   readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly suppressed: number;
   readonly skippedInvalid: number;
@@ -265,11 +276,23 @@ export function classifyPlatformContactsForCompany(args: {
     ProviderContactRecord & { readonly sourceType: PlatformContactSourceType }
   > = [];
   const companyChannels: CompanyChannelInput[] = [];
+  const publishedNumbers: PublishedNumberWriteInput[] = [];
   const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
   const seenChannels = new Set<string>();
   const seenObservationRefs = new Set<string>();
   let suppressed = 0;
   let skippedInvalid = 0;
+
+  const platformSwitchboardCred = computeCredibilityForScope({
+    scope: 'COMPANY_SWITCHBOARD',
+    attributionMethod: 'structured_source_api',
+    pageLocation: 'structured_api_field',
+  });
+  const platformHotlineCred = computeCredibilityForScope({
+    scope: 'COMPANY_HOTLINE',
+    attributionMethod: 'structured_source_api',
+    pageLocation: 'structured_api_field',
+  });
 
   const pushChannel = (channel: CompanyChannelInput) => {
     const key = normalizedChannelMapKey(channel.channel, channel.value);
@@ -339,7 +362,7 @@ export function classifyPlatformContactsForCompany(args: {
     );
     const effectiveWhatsapp = whatsappSuppressed ? undefined : normalizedWhatsapp;
 
-    // 展商/渠道页附带的公司社媒与区域 IM 链接（第三方模糊平台标 subjectVerified=false）
+    // 展商/渠道页附带的公司社媒与区域 IM 链接（第三方模糊平台标 subjectVerified=false；号码型 IM 加密进 company_contact_number）
     for (const rawSocial of item.socialUrls ?? []) {
       const classifiedSocial = classifyCompanyChannelUrl(rawSocial, {
         countryHint: phoneCountryHint,
@@ -352,12 +375,43 @@ export function classifyPlatformContactsForCompany(args: {
       ) {
         continue;
       }
+      if (
+        isNumberChannelKind(classifiedSocial.channel) &&
+        isPhoneNumberBearingChannelValue(classifiedSocial.channel, classifiedSocial.value)
+      ) {
+        if (sourceUrl) {
+          publishedNumbers.push({
+            channel: classifiedSocial.channel,
+            value: classifiedSocial.value,
+            attributionScope: 'COMPANY_HOTLINE',
+            unassignedReason: 'corporate_messaging_number',
+            labelStatus: 'icon_only',
+            pageLocation: 'structured_api_field',
+            sourceType: item.sourceType,
+            sourceUrl,
+            attributionMethod: 'structured_source_api',
+            credibilityTier: platformHotlineCred.credibilityTier,
+            confidence: platformHotlineCred.confidence,
+          });
+        }
+        continue;
+      }
+      if (isNumberChannelKind(classifiedSocial.channel) && !sourceUrl) continue;
       pushChannel({
         channel: classifiedSocial.channel,
         value: classifiedSocial.value,
         subjectVerified: !classifiedSocial.ambiguousSubject,
         sourceType: item.sourceType,
         ...(sourceUrl ? { sourceUrl } : {}),
+        ...(isNumberChannelKind(classifiedSocial.channel)
+          ? {
+              labelStatus: 'icon_only' as const,
+              pageLocation: 'structured_api_field' as const,
+              attributionMethod: 'structured_source_api' as const,
+              credibilityTier: platformSwitchboardCred.credibilityTier,
+              confidence: platformSwitchboardCred.confidence,
+            }
+          : {}),
         verificationMethod: 'provider_reported',
       });
     }
@@ -438,32 +492,71 @@ export function classifyPlatformContactsForCompany(args: {
     // 非具名个人，且经统一守卫排除手机/个人号/未知类型后的号码才进 company_contact_channel。
     const phoneSourceContext: CompanyChannelPhoneSourceContext =
       item.sourceType === 'trade_fair' ? 'trade_fair' : 'directory';
+    const phoneFact = cleanedPhone
+      ? classifyPhoneFactForRouting(cleanedPhone, { countryHint: phoneCountryHint })
+      : null;
+    const effectivePhoneType =
+      phoneFact && phoneFact.phoneType !== 'unknown'
+        ? phoneFact.phoneType
+        : (parsedPhoneMeta?.phoneType ?? 'unknown');
+    const isPlaintextSwitchboardType =
+      effectivePhoneType === 'landline' ||
+      effectivePhoneType === 'toll_free' ||
+      effectivePhoneType === 'voip';
     const canWriteSwitchboardChannel =
       Boolean(cleanedPhone) &&
       !explicitName &&
       item.phoneRole === 'switchboard' &&
+      isPlaintextSwitchboardType &&
       evaluateCompanyChannelPhone(cleanedPhone!, {
         countryHint: phoneCountryHint,
         sourceContext: phoneSourceContext,
         rejectedCounts: rejectedPhoneReasons,
         sourcePath: `platform_contact_projection:${item.sourceType}`,
       }).allowed;
-
-    if (targetPersonName) {
-      const attachPhone = shouldMaterializeNamedPerson ? cleanedPhone : undefined;
-      const attachWhatsapp = shouldMaterializeNamedPerson ? effectiveWhatsapp : undefined;
-      if (!shouldMaterializeNamedPerson && canWriteSwitchboardChannel && cleanedPhone) {
+    const pushPlatformCompanyPhone = () => {
+      if (!cleanedPhone || !sourceUrl || !phoneFact?.valid) return;
+      if (canWriteSwitchboardChannel) {
         pushChannel({
           channel: 'phone',
           value: cleanedPhone,
-          ...(parsedPhoneMeta ? { phoneType: parsedPhoneMeta.phoneType } : {}),
+          phoneType: effectivePhoneType,
           ...(parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
           subjectVerified: true,
           sourceType: item.sourceType,
           phoneSourceContext,
-          ...(sourceUrl ? { sourceUrl } : {}),
+          sourceUrl,
+          labelStatus: 'no_label_on_page',
+          pageLocation: 'structured_api_field',
+          attributionMethod: 'structured_source_api',
+          credibilityTier: platformSwitchboardCred.credibilityTier,
+          confidence: platformSwitchboardCred.confidence,
           verificationMethod: 'provider_reported',
         });
+      } else if (!explicitName && item.phoneRole === 'switchboard') {
+        publishedNumbers.push({
+          channel: 'phone',
+          value: phoneFact.e164,
+          phoneType: effectivePhoneType,
+          ...(parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
+          attributionScope: 'COMPANY_HOTLINE',
+          unassignedReason: 'corporate_mobile',
+          labelStatus: 'no_label_on_page',
+          pageLocation: 'structured_api_field',
+          sourceType: item.sourceType,
+          sourceUrl,
+          attributionMethod: 'structured_source_api',
+          credibilityTier: platformHotlineCred.credibilityTier,
+          confidence: platformHotlineCred.confidence,
+        });
+      }
+    };
+
+    if (targetPersonName) {
+      const attachPhone = shouldMaterializeNamedPerson ? cleanedPhone : undefined;
+      const attachWhatsapp = shouldMaterializeNamedPerson ? effectiveWhatsapp : undefined;
+      if (!shouldMaterializeNamedPerson && cleanedPhone) {
+        pushPlatformCompanyPhone();
       }
       // S1/B5：具名联系人未建人时绝不把该人的 WhatsApp 降级写成公司 WhatsApp（防止个人号以明文进入公司渠道）。
       const roleClassification = title ? classifyContactBuyingRole(title) : undefined;
@@ -501,29 +594,40 @@ export function classifyPlatformContactsForCompany(args: {
         });
       }
     } else {
-      if (canWriteSwitchboardChannel && cleanedPhone) {
-        pushChannel({
-          channel: 'phone',
-          value: cleanedPhone,
-          ...(parsedPhoneMeta ? { phoneType: parsedPhoneMeta.phoneType } : {}),
-          ...(parsedPhoneMeta?.phoneExt ? { phoneExt: parsedPhoneMeta.phoneExt } : {}),
-          subjectVerified: true,
-          sourceType: item.sourceType,
-          phoneSourceContext,
-          ...(sourceUrl ? { sourceUrl } : {}),
-          verificationMethod: 'provider_reported',
-        });
+      if (cleanedPhone) {
+        pushPlatformCompanyPhone();
       }
-      // S1/B5：仅当该记录不带具名自然人时，WhatsApp 才允许写入公司渠道
-      if (effectiveWhatsapp && !explicitName) {
-        pushChannel({
-          channel: 'whatsapp',
-          value: effectiveWhatsapp,
-          subjectVerified: true,
-          sourceType: item.sourceType,
-          ...(sourceUrl ? { sourceUrl } : {}),
-          verificationMethod: 'provider_reported',
-        });
+      // S1/B5 + 全号码加密档：仅无具名自然人时收录；号码型 WhatsApp 加密落 company_contact_number，非号码官链留明文
+      if (effectiveWhatsapp && !explicitName && sourceUrl) {
+        if (isPhoneNumberBearingChannelValue('whatsapp', effectiveWhatsapp)) {
+          publishedNumbers.push({
+            channel: 'whatsapp',
+            value: effectiveWhatsapp,
+            attributionScope: 'COMPANY_HOTLINE',
+            unassignedReason: 'corporate_messaging_number',
+            labelStatus: 'icon_only',
+            pageLocation: 'structured_api_field',
+            sourceType: item.sourceType,
+            sourceUrl,
+            attributionMethod: 'structured_source_api',
+            credibilityTier: platformHotlineCred.credibilityTier,
+            confidence: platformHotlineCred.confidence,
+          });
+        } else {
+          pushChannel({
+            channel: 'whatsapp',
+            value: effectiveWhatsapp,
+            subjectVerified: true,
+            sourceType: item.sourceType,
+            sourceUrl,
+            labelStatus: 'icon_only',
+            pageLocation: 'structured_api_field',
+            attributionMethod: 'structured_source_api',
+            credibilityTier: platformSwitchboardCred.credibilityTier,
+            confidence: platformSwitchboardCred.confidence,
+            verificationMethod: 'provider_reported',
+          });
+        }
       }
     }
   }
@@ -531,6 +635,7 @@ export function classifyPlatformContactsForCompany(args: {
   return {
     personalContacts,
     companyChannels,
+    publishedNumbers,
     ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
     suppressed,
     skippedInvalid,
@@ -685,8 +790,7 @@ export async function projectNormalizedPlatformContactsToCompany(
         existing !== undefined &&
         (existing.sourceType !== channel.sourceType || existing.sourceUrl !== null);
       if (!preserveExistingUrl) return channel;
-      const { sourceUrl: _omit, ...rest } = channel;
-      return rest;
+      return { ...channel, preserveExistingSourceUrl: true };
     });
     const channelRes = await upsertCompanyContactChannels(tx, {
       workspaceId: args.workspaceId,
@@ -697,6 +801,20 @@ export async function projectNormalizedPlatformContactsToCompany(
       ...(args.seenAt ? { seenAt: args.seenAt } : {}),
     });
     channelsWritten = channelRes.written;
+  }
+  if (!companySuppressed && classified.publishedNumbers.length > 0) {
+    await upsertCompanyPublishedNumbers(tx, {
+      workspaceId: args.workspaceId,
+      companyId: company.id,
+      numbers: classified.publishedNumbers.slice(0, 64),
+      locksAlreadyHeld: true,
+      ...(args.seenAt ? { seenAt: args.seenAt } : {}),
+      audit: {
+        actorId: 'system:platform_contact_projection',
+        actorKind: 'system',
+        purpose: 'run_contact_materialization',
+      },
+    });
   }
 
   return {

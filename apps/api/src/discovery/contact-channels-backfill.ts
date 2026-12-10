@@ -14,6 +14,10 @@ import {
   type ContactPhoneType,
 } from './contact-channel-types';
 import { backfillContactPointPhoneMetadata } from './contact-point-writer';
+import {
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+} from './number-attribution';
 import type { ContactAcquisitionMethod } from './contact-provenance';
 
 /**
@@ -1173,6 +1177,10 @@ export async function runContactChannelsBackfill(
 
             const toInsert = allCandidates.filter(
               (item) =>
+                !(
+                  isNumberChannelKind(item.channel) &&
+                  isPhoneNumberBearingChannelValue(item.channel, item.value)
+                ) &&
                 !existingKeys.has(`${item.companyId}\n${companyChannelDedupeKey(item.channel, item.value)}`),
             );
             const batchAlreadyExists = allCandidates.length - toInsert.length;
@@ -1224,6 +1232,18 @@ export async function runContactChannelsBackfill(
                   acquisitionMethod: item.acquisitionMethod,
                   verificationMethod: item.verificationMethod,
                   sourceUrl: item.sourceUrl,
+                  labelStatus: isNumberChannelKind(item.channel) ? 'icon_only' : 'no_label_on_page',
+                  rawLabel: null,
+                  pageLocation:
+                    item.sourceBucket === 'digital_footprint_same_as'
+                      ? 'json_ld'
+                      : 'body_text',
+                  attributionMethod:
+                    item.sourceBucket === 'digital_footprint_same_as'
+                      ? 'json_ld_structured'
+                      : 'dom_explicit_label',
+                  credibilityTier: item.subjectVerified ? 'HIGH' : 'MEDIUM',
+                  confidence: item.subjectVerified ? 80 : 65,
                   firstSeenAt: item.firstSeenAt,
                   lastSeenAt: item.lastSeenAt,
                   updatedBy: item.updatedBy,

@@ -68,6 +68,8 @@ import {
   isCorporatePhoneSourceContext,
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
+import type { PublishedNumberWriteInput } from '../company-contact-number';
+import { canonicalizeNumberValueForKey } from '../number-attribution';
 import {
   isVerifiedCorporateMessagingContext,
   type CompanyChannelMessagingSourceContext,
@@ -169,6 +171,8 @@ export interface StreamingCompanyExtraction {
   readonly webOrigins?: CompanyWebOriginsAttribute;
   /** 仅限同次运行内内存复用的首页原文快照，绝不落库或进入跨空间缓存。 */
   readonly prefetchedHomepage?: PrefetchedHomepageResult;
+  /** N5 PR-A：仅限当前工作空间加密写入 `company_contact_number` 的公布号码（绝不进入跨空间缓存或 attributes）。 */
+  readonly tenantOnlyPublishedNumbers?: readonly PublishedNumberWriteInput[];
 }
 
 interface ExtractCompanyWebsiteStreamingBaseInput {
@@ -1592,6 +1596,30 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   };
   mergeImHandles(homeChannels.imHandles);
+  const tenantOnlyPublishedNumbers: PublishedNumberWriteInput[] = [];
+  const publishedIndexByKey = new Map<string, number>();
+  const mergePublishedNumbers = (items?: readonly PublishedNumberWriteInput[]) => {
+    for (const item of items ?? []) {
+      const key =
+        item.channel === 'phone'
+          ? `phone:${canonicalizeNumberValueForKey('phone', item.value)}|${item.phoneExt ?? ''}`
+          : `${item.channel}:${canonicalizeNumberValueForKey(item.channel, item.value)}`;
+      const existingIdx = publishedIndexByKey.get(key);
+      if (existingIdx === undefined) {
+        if (tenantOnlyPublishedNumbers.length >= 64) continue;
+        publishedIndexByKey.set(key, tenantOnlyPublishedNumbers.length);
+        tenantOnlyPublishedNumbers.push(item);
+        continue;
+      }
+      const prev = tenantOnlyPublishedNumbers[existingIdx]!;
+      if (item.attributionScope === 'COMPANY_HOTLINE' && prev.attributionScope !== 'COMPANY_HOTLINE') {
+        tenantOnlyPublishedNumbers[existingIdx] = item;
+      } else if (item.confidence > prev.confidence && item.attributionScope === prev.attributionScope) {
+        tenantOnlyPublishedNumbers[existingIdx] = { ...prev, ...item };
+      }
+    }
+  };
+  mergePublishedNumbers(homeChannels.tenantOnlyPublishedNumbers);
   let supplierPortalUrl: string | null = homeChannels.supplierPortalUrl ?? null;
   let hasInquiryForm = homeChannels.hasInquiryForm;
   let contactFormUrl = homeChannels.hasInquiryForm ? home.finalUrl : null;
@@ -1638,6 +1666,7 @@ async function extractCompanyWebsiteStreamingDirect(
     mergeMessagingContexts(whatsappContexts, parsed.whatsappContexts);
     mergeImHandles(parsed.imHandles);
     mergeMessagingContexts(imHandleContexts, parsed.imHandleContexts);
+    mergePublishedNumbers(parsed.tenantOnlyPublishedNumbers);
     if (!supplierPortalUrl && parsed.supplierPortalUrl) {
       supplierPortalUrl = parsed.supplierPortalUrl;
     }
@@ -1848,6 +1877,7 @@ async function extractCompanyWebsiteStreamingDirect(
           },
         }
       : {}),
+    ...(tenantOnlyPublishedNumbers.length > 0 ? { tenantOnlyPublishedNumbers } : {}),
   };
   } finally {
     logSourceDomainHealth('public_web', domainHealth.summarize(), 'l1_streaming');

@@ -5,12 +5,17 @@ import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
 import {
   canonicalizeCompanyChannelPhoneE164,
-  evaluateCompanyChannelPhone,
+  classifyPhoneFactForRouting,
+  isStrongCrossWorkspaceSwitchboardPhone,
   normalizeCompanyChannelPhoneSourceContext,
   resolveCompanyPhoneCountryHint,
-  type CompanyChannelPhoneRejectionCounts,
   type CompanyChannelPhoneSourceContext,
 } from '../discovery/company-channel-phone-guard';
+import {
+  computeCredibilityForScope,
+  mapPhoneSourceContextToPageLocation,
+} from '../discovery/number-attribution';
+import type { ContactPhoneType } from '../discovery/contact-channel-types';
 import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { deliveryLabels, streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
@@ -153,25 +158,40 @@ export async function projectSharedWebsiteFact(
     return 'unknown';
   };
 
-  const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
+  const rejectedPhoneReasons: Record<string, number> = {};
   const allowedPhones: Array<{
     readonly value: string;
     readonly e164: string | null;
     readonly country: string | null;
+    readonly phoneType: ContactPhoneType;
+    readonly sourceContext: CompanyChannelPhoneSourceContext;
   }> = [];
   for (const phone of websiteItems('switchboardPhones', green.switchboardPhones)) {
     if (!/^\+?[0-9()/ -]{5,32}$/u.test(phone)) continue;
-    const verdict = evaluateCompanyChannelPhone(phone, {
-      countryHint,
-      sourceContext: resolveStoredPhoneContext(phone),
-      rejectedCounts: rejectedPhoneReasons,
-      sourcePath: 'streaming_delivery_facts',
-    });
-    if (!verdict.allowed) continue;
+    const storedCtx = resolveStoredPhoneContext(phone);
+    // N5 PR-A（建议 6）：从跨空间绿色事实投影到租户明文渠道时，再次执行 3 类强总机证据 + 非手机/非混编门禁
+    if (
+      !isStrongCrossWorkspaceSwitchboardPhone(phone, {
+        countryHint,
+        sourceContext: storedCtx,
+      })
+    ) {
+      rejectedPhoneReasons.non_strong_switchboard_context =
+        (rejectedPhoneReasons.non_strong_switchboard_context ?? 0) + 1;
+      continue;
+    }
+    const fact = classifyPhoneFactForRouting(phone, { countryHint });
+    if (!fact.valid) {
+      const r = fact.reason ?? 'invalid_phone';
+      rejectedPhoneReasons[r] = (rejectedPhoneReasons[r] ?? 0) + 1;
+      continue;
+    }
     allowedPhones.push({
       value: phone,
-      e164: verdict.e164 ?? canonicalizeCompanyChannelPhoneE164(phone, countryHint),
-      country: verdict.country,
+      e164: fact.e164 ?? canonicalizeCompanyChannelPhoneE164(phone, countryHint),
+      country: fact.country,
+      phoneType: fact.phoneType,
+      sourceContext: storedCtx,
     });
   }
   // M2 + 审查项 6：同公司写电话前按同一 E.164 口径比对存量电话；命中已有旧格式同号时不再新建重复行、不改旧号码写法，并推进已有行的 last_seen_at。
@@ -215,7 +235,11 @@ export async function projectSharedWebsiteFact(
       }
     }
   }
-  const phones: string[] = [];
+  const phones: Array<{
+    readonly value: string;
+    readonly phoneType: ContactPhoneType;
+    readonly sourceContext: CompanyChannelPhoneSourceContext;
+  }> = [];
   const seenBatchE164s = new Set<string>();
   const matchedExistingValuesToTouch = new Set<string>();
   for (const item of allowedPhones) {
@@ -241,7 +265,11 @@ export async function projectSharedWebsiteFact(
       }
       seenBatchE164s.add(item.e164);
     }
-    phones.push(item.value);
+    phones.push({
+      value: item.value,
+      phoneType: item.phoneType,
+      sourceContext: item.sourceContext,
+    });
   }
   if (Object.keys(rejectedPhoneReasons).length > 0) {
     console.info(
@@ -258,6 +286,11 @@ export async function projectSharedWebsiteFact(
         data: { lastSeenAt: seenAt },
       });
     } else if (typeof channelDelegate.upsert === 'function') {
+      const fallbackCred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        attributionMethod: 'dom_explicit_label',
+        pageLocation: 'body_text',
+      });
       for (const matchedValue of touchValues) {
         await channelDelegate.upsert({
           where: {
@@ -269,13 +302,59 @@ export async function projectSharedWebsiteFact(
             },
           },
           update: { lastSeenAt: seenAt },
-          create: { ...base, channel: 'phone', value: matchedValue, dataClass: 'green' },
+          create: {
+            ...base,
+            channel: 'phone',
+            value: matchedValue,
+            phoneType: 'landline',
+            labelStatus: 'no_label_on_page',
+            rawLabel: null,
+            pageLocation: 'body_text',
+            attributionMethod: 'dom_explicit_label',
+            credibilityTier: fallbackCred.credibilityTier,
+            confidence: fallbackCred.confidence,
+            dataClass: 'green',
+          },
         });
       }
     }
   }
   await tx.companyContactChannel.createMany({ skipDuplicates: true, data: [
-    ...emails.map((value) => ({ ...base, channel: 'email', value: value.toLowerCase(), emailType: 'role', dataClass: 'amber' })),
-    ...phones.map((value) => ({ ...base, channel: 'phone', value, dataClass: 'green' })),
+    ...emails.map((value) => ({
+      ...base,
+      channel: 'email',
+      value: value.toLowerCase(),
+      emailType: 'role',
+      labelStatus: 'no_label_on_page',
+      rawLabel: null,
+      pageLocation: 'body_text',
+      attributionMethod: 'dom_explicit_label',
+      credibilityTier: 'HIGH',
+      confidence: 80,
+      dataClass: 'amber',
+    })),
+    ...phones.map((item) => {
+      const pageLocation = mapPhoneSourceContextToPageLocation(item.sourceContext, 'homepage');
+      const attributionMethod =
+        item.sourceContext === 'json_ld_org' ? 'json_ld_structured' : 'dom_explicit_label';
+      const cred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        attributionMethod,
+        pageLocation,
+      });
+      return {
+        ...base,
+        channel: 'phone',
+        value: item.value,
+        phoneType: item.phoneType,
+        labelStatus: 'no_label_on_page',
+        rawLabel: null,
+        pageLocation,
+        attributionMethod,
+        credibilityTier: cred.credibilityTier,
+        confidence: cred.confidence,
+        dataClass: 'green',
+      };
+    }),
   ] });
 }

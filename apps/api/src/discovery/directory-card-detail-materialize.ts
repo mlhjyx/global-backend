@@ -13,14 +13,24 @@ import {
   type CompanyChannelInput,
 } from './company-contact-channel';
 import {
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
+import {
   classifyCompanyChannelUrl,
   isAmbiguousCompanySocialChannel,
   parsePhoneWithMetadata,
 } from './shared-contact-channel-extractor';
 import {
+  classifyPhoneFactForRouting,
   evaluateCompanyChannelPhone,
   resolveCompanyPhoneCountryHint,
 } from './company-channel-phone-guard';
+import {
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+} from './number-attribution';
 import {
   LAWFUL_BASIS_KINDS,
   stampLawfulBasis,
@@ -722,7 +732,18 @@ export async function materializeCompanyDirectoryCardDetails(
 
       // 先装配本卡片的公司渠道，使 S3 共享号码排除（公司电话/WhatsApp）能在写入联系人时即刻生效。
       const channelInputs: CompanyChannelInput[] = [];
+      const publishedNumberInputs: PublishedNumberWriteInput[] = [];
       const seenChannels = new Set<string>();
+      const dirHotlineCred = computeCredibilityForScope({
+        scope: 'COMPANY_HOTLINE',
+        attributionMethod: 'structured_source_api',
+        pageLocation: 'structured_api_field',
+      });
+      const dirSwitchboardCred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        attributionMethod: 'structured_source_api',
+        pageLocation: 'structured_api_field',
+      });
       for (const channel of decrypted.channels) {
         if (channel.channel === 'email') {
           const email = canonicalizeSuppressionValue('email', channel.value);
@@ -776,39 +797,71 @@ export async function materializeCompanyDirectoryCardDetails(
           });
           const cleanedPhone = parsedChannelPhone?.e164 ?? cleanDirectoryChannelPhone(channel.value);
           if (!cleanedPhone) continue;
+          const fact = classifyPhoneFactForRouting(cleanedPhone, {
+            countryHint: phoneCountryHint,
+          });
+          if (!fact.valid) continue;
+          const phoneType =
+            channel.phoneType && channel.phoneType !== 'unknown'
+              ? channel.phoneType
+              : fact.phoneType !== 'unknown'
+                ? fact.phoneType
+                : (parsedChannelPhone?.phoneType ?? 'unknown');
+          const phoneExt = channel.phoneExt ?? parsedChannelPhone?.phoneExt;
           const phoneVerdict = evaluateCompanyChannelPhone(cleanedPhone, {
             countryHint: phoneCountryHint,
             sourceContext: 'directory',
             sourcePath: 'directory_card_materialize',
           });
-          if (!phoneVerdict.allowed) continue;
+          // 全号码加密档：名录来源手机、未知号段或未过明文总机守卫的合法号码加密进 company_contact_number
+          if (phoneType === 'mobile' || phoneType === 'unknown' || !phoneVerdict.allowed) {
+            if (evidenceSourceUrl) {
+              publishedNumberInputs.push({
+                channel: 'phone',
+                value: fact.e164,
+                phoneType,
+                ...(phoneExt ? { phoneExt } : {}),
+                attributionScope: 'COMPANY_HOTLINE',
+                unassignedReason: 'corporate_mobile',
+                labelStatus: 'no_label_on_page',
+                pageLocation: 'structured_api_field',
+                sourceType: 'directory',
+                sourceUrl: evidenceSourceUrl,
+                attributionMethod: 'structured_source_api',
+                credibilityTier: dirHotlineCred.credibilityTier,
+                confidence: dirHotlineCred.confidence,
+              });
+            }
+            continue;
+          }
           const key = normalizedChannelMapKey('phone', cleanedPhone);
-          if (seenChannels.has(key)) continue;
+          if (seenChannels.has(key) || !evidenceSourceUrl) continue;
           seenChannels.add(key);
           const existing = existingChannelsByKey.get(key);
           const preserveExistingSourceUrl =
             existing !== undefined &&
             (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
-          const channelSourceUrl = preserveExistingSourceUrl
-            ? undefined
-            : evidenceSourceUrl;
-          const phoneType = channel.phoneType ?? parsedChannelPhone?.phoneType;
-          const phoneExt = channel.phoneExt ?? parsedChannelPhone?.phoneExt;
           channelInputs.push({
             channel: 'phone',
             value: cleanedPhone,
-            ...(phoneType ? { phoneType } : {}),
+            phoneType,
             ...(phoneExt ? { phoneExt } : {}),
             subjectVerified: true,
             sourceType: 'directory',
             phoneSourceContext: 'directory',
-            ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+            sourceUrl: evidenceSourceUrl,
+            ...(preserveExistingSourceUrl ? { preserveExistingSourceUrl: true } : {}),
+            labelStatus: 'no_label_on_page',
+            pageLocation: 'structured_api_field',
+            attributionMethod: 'structured_source_api',
+            credibilityTier: dirSwitchboardCred.credibilityTier,
+            confidence: dirSwitchboardCred.confidence,
             verificationMethod: 'provider_reported',
           });
           if (!existing) {
             existingChannelsByKey.set(key, {
               sourceType: 'directory',
-              sourceUrl: channelSourceUrl ?? null,
+              sourceUrl: evidenceSourceUrl ?? null,
             });
           }
         } else {
@@ -834,16 +887,36 @@ export async function materializeCompanyDirectoryCardDetails(
                           countryHint: phoneCountryHint,
                         });
           if (!classified) continue;
+          // 全号码加密档：名录来源按手机号开的 WhatsApp / Zalo / Viber / IM 加密落 company_contact_number
+          if (
+            isNumberChannelKind(classified.channel) &&
+            isPhoneNumberBearingChannelValue(classified.channel, classified.value)
+          ) {
+            if (evidenceSourceUrl) {
+              publishedNumberInputs.push({
+                channel: classified.channel,
+                value: classified.value,
+                attributionScope: 'COMPANY_HOTLINE',
+                unassignedReason: 'corporate_messaging_number',
+                labelStatus: 'icon_only',
+                pageLocation: 'structured_api_field',
+                sourceType: 'directory',
+                sourceUrl: evidenceSourceUrl,
+                attributionMethod: 'structured_source_api',
+                credibilityTier: dirHotlineCred.credibilityTier,
+                confidence: dirHotlineCred.confidence,
+              });
+            }
+            continue;
+          }
           const key = normalizedChannelMapKey(classified.channel, classified.value);
           if (seenChannels.has(key)) continue;
+          if (isNumberChannelKind(classified.channel) && !evidenceSourceUrl) continue;
           seenChannels.add(key);
           const existing = existingChannelsByKey.get(key);
           const preserveExistingSourceUrl =
             existing !== undefined &&
             (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
-          const channelSourceUrl = preserveExistingSourceUrl
-            ? undefined
-            : evidenceSourceUrl;
           const subjectVerified =
             typeof channel.subjectVerified === 'boolean'
               ? channel.subjectVerified
@@ -853,13 +926,23 @@ export async function materializeCompanyDirectoryCardDetails(
             value: classified.value,
             subjectVerified,
             sourceType: 'directory',
-            ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+            ...(evidenceSourceUrl ? { sourceUrl: evidenceSourceUrl } : {}),
+            ...(preserveExistingSourceUrl ? { preserveExistingSourceUrl: true } : {}),
+            ...(isNumberChannelKind(classified.channel)
+              ? {
+                  labelStatus: 'icon_only' as const,
+                  pageLocation: 'structured_api_field' as const,
+                  attributionMethod: 'structured_source_api' as const,
+                  credibilityTier: dirSwitchboardCred.credibilityTier,
+                  confidence: dirSwitchboardCred.confidence,
+                }
+              : {}),
             verificationMethod: 'provider_reported',
           });
           if (!existing) {
             existingChannelsByKey.set(key, {
               sourceType: 'directory',
-              sourceUrl: channelSourceUrl ?? null,
+              sourceUrl: evidenceSourceUrl ?? null,
             });
           }
         }
@@ -998,6 +1081,19 @@ export async function materializeCompanyDirectoryCardDetails(
           sourcePath: 'directory_card_materialize',
         });
         result.channelsWritten += channelRes.written;
+      }
+      if (!companySuppressedDuringPersist && publishedNumberInputs.length > 0) {
+        await upsertCompanyPublishedNumbers(tx, {
+          workspaceId: args.workspaceId,
+          companyId: company.id,
+          numbers: publishedNumberInputs.slice(0, 64),
+          locksAlreadyHeld: true,
+          audit: {
+            actorId: 'system:directory_card_materialize',
+            actorKind: 'system',
+            purpose: 'run_contact_materialization',
+          },
+        });
       }
     }
 

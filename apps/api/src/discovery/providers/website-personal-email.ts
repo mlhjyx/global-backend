@@ -15,6 +15,7 @@ import { normalizePhone, stripHtml } from '../impressum/impressum-extract';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { canonicalizeSuppressionValue } from '../suppression-value';
 import type { ContactPhoneType } from '../contact-channel-types';
+import type { NumberLabelStatus, NumberPageLocation } from '../number-attribution';
 import {
   classifyPersonalSocialOrImUrl,
   extractEligibleJsonLdPersonNodesFromHtml,
@@ -63,13 +64,25 @@ export interface WebsitePersonCandidate {
   readonly phone?: string;
   readonly phoneType?: ContactPhoneType;
   readonly phoneExt?: string;
+  readonly phoneAlsoCompanyHotline?: boolean;
+  readonly phonePageLocation?: NumberPageLocation;
+  readonly phoneLabelStatus?: NumberLabelStatus;
+  readonly phoneRawLabel?: string;
   readonly additionalPhones?: readonly StructuredPersonPhone[];
   readonly whatsapp?: string;
+  readonly whatsappAlsoCompanyHotline?: boolean;
+  readonly whatsappPageLocation?: NumberPageLocation;
+  readonly whatsappLabelStatus?: NumberLabelStatus;
+  readonly whatsappRawLabel?: string;
   readonly linkedin?: string;
   readonly xing?: string;
   readonly additionalPoints?: ReadonlyArray<{
     readonly type: PersonAdditionalPointType;
     readonly value: string;
+    readonly alsoCompanyHotline?: boolean;
+    readonly pageLocation?: NumberPageLocation;
+    readonly labelStatus?: NumberLabelStatus;
+    readonly rawLabel?: string;
   }>;
   readonly sourcePage: string;
   /** 明确来自 JSON-LD Person 或紧邻单人卡片的精确邮箱提示。 */
@@ -1404,11 +1417,26 @@ export function extractWebsitePagePeople(
     phone?: string;
     phoneType?: ContactPhoneType;
     phoneExt?: string;
+    phoneAlsoCompanyHotline?: boolean;
+    phonePageLocation?: NumberPageLocation;
+    phoneLabelStatus?: NumberLabelStatus;
+    phoneRawLabel?: string;
     additionalPhones: StructuredPersonPhone[];
     whatsapp?: string;
+    whatsappAlsoCompanyHotline?: boolean;
+    whatsappPageLocation?: NumberPageLocation;
+    whatsappLabelStatus?: NumberLabelStatus;
+    whatsappRawLabel?: string;
     linkedin?: string;
     xing?: string;
-    additionalPoints: Array<{ type: PersonAdditionalPointType; value: string }>;
+    additionalPoints: Array<{
+      type: PersonAdditionalPointType;
+      value: string;
+      alsoCompanyHotline?: boolean;
+      pageLocation?: NumberPageLocation;
+      labelStatus?: NumberLabelStatus;
+      rawLabel?: string;
+    }>;
     sourcePage: string;
     boundEmails: Set<string>;
     fromStructuredCard: boolean;
@@ -1435,8 +1463,16 @@ export function extractWebsitePagePeople(
         ...(candidate.phone ? { phone: candidate.phone } : {}),
         ...(candidate.phoneType ? { phoneType: candidate.phoneType } : {}),
         ...(candidate.phoneExt ? { phoneExt: candidate.phoneExt } : {}),
+        ...(candidate.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+        ...(candidate.phonePageLocation ? { phonePageLocation: candidate.phonePageLocation } : {}),
+        ...(candidate.phoneLabelStatus ? { phoneLabelStatus: candidate.phoneLabelStatus } : {}),
+        ...(candidate.phoneRawLabel ? { phoneRawLabel: candidate.phoneRawLabel } : {}),
         additionalPhones: [...(candidate.additionalPhones ?? [])],
         ...(candidate.whatsapp ? { whatsapp: candidate.whatsapp } : {}),
+        ...(candidate.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+        ...(candidate.whatsappPageLocation ? { whatsappPageLocation: candidate.whatsappPageLocation } : {}),
+        ...(candidate.whatsappLabelStatus ? { whatsappLabelStatus: candidate.whatsappLabelStatus } : {}),
+        ...(candidate.whatsappRawLabel ? { whatsappRawLabel: candidate.whatsappRawLabel } : {}),
         ...(candidate.linkedin ? { linkedin: candidate.linkedin } : {}),
         ...(candidate.xing ? { xing: candidate.xing } : {}),
         additionalPoints: [...(candidate.additionalPoints ?? [])],
@@ -1453,18 +1489,28 @@ export function extractWebsitePagePeople(
       existing.phone = candidate.phone;
       existing.phoneType = candidate.phoneType;
       existing.phoneExt = candidate.phoneExt;
+      existing.phoneAlsoCompanyHotline = candidate.phoneAlsoCompanyHotline;
+      existing.phonePageLocation = candidate.phonePageLocation;
+      existing.phoneLabelStatus = candidate.phoneLabelStatus;
+      existing.phoneRawLabel = candidate.phoneRawLabel;
     } else if (candidate.phone) {
       const seenPhones = new Set<string>([
         `${existing.phone}|${existing.phoneExt ?? ''}`,
         ...existing.additionalPhones.map((p) => `${p.value}|${p.phoneExt ?? ''}`),
       ]);
       const candKey = `${candidate.phone}|${candidate.phoneExt ?? ''}`;
-      if (!seenPhones.has(candKey)) {
+      if (`${existing.phone}|${existing.phoneExt ?? ''}` === candKey && candidate.phoneAlsoCompanyHotline) {
+        existing.phoneAlsoCompanyHotline = true;
+      } else if (!seenPhones.has(candKey)) {
         existing.additionalPhones.push({
           value: candidate.phone,
           phoneType: candidate.phoneType ?? 'unknown',
           ...(candidate.phoneExt ? { phoneExt: candidate.phoneExt } : {}),
           isDirectOrMobile: candidate.phoneType === 'mobile' || Boolean(candidate.phoneExt),
+          ...(candidate.phoneAlsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+          ...(candidate.phonePageLocation ? { pageLocation: candidate.phonePageLocation } : {}),
+          ...(candidate.phoneLabelStatus ? { labelStatus: candidate.phoneLabelStatus } : {}),
+          ...(candidate.phoneRawLabel ? { rawLabel: candidate.phoneRawLabel } : {}),
         });
       }
     }
@@ -1481,7 +1527,20 @@ export function extractWebsitePagePeople(
         }
       }
     }
-    if (!existing.whatsapp && candidate.whatsapp) existing.whatsapp = candidate.whatsapp;
+    if (!existing.whatsapp && candidate.whatsapp) {
+      existing.whatsapp = candidate.whatsapp;
+      existing.whatsappAlsoCompanyHotline = candidate.whatsappAlsoCompanyHotline;
+      existing.whatsappPageLocation = candidate.whatsappPageLocation;
+      existing.whatsappLabelStatus = candidate.whatsappLabelStatus;
+      existing.whatsappRawLabel = candidate.whatsappRawLabel;
+    } else if (
+      existing.whatsapp &&
+      candidate.whatsapp &&
+      candidate.whatsappAlsoCompanyHotline &&
+      existing.whatsapp.toLowerCase() === candidate.whatsapp.toLowerCase()
+    ) {
+      existing.whatsappAlsoCompanyHotline = true;
+    }
     if (!existing.linkedin && candidate.linkedin) existing.linkedin = candidate.linkedin;
     if (!existing.xing && candidate.xing) existing.xing = candidate.xing;
     if (candidate.additionalPoints?.length) {
@@ -1545,8 +1604,16 @@ export function extractWebsitePagePeople(
           ...(validEmail ? { email: validEmail, boundEmails: [validEmail] } : {}),
           ...(card.phone ? { phone: card.phone, phoneType: card.phoneType } : {}),
           ...(card.phoneExt ? { phoneExt: card.phoneExt } : {}),
+          ...(card.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+          ...(card.phonePageLocation ? { phonePageLocation: card.phonePageLocation } : {}),
+          ...(card.phoneLabelStatus ? { phoneLabelStatus: card.phoneLabelStatus } : {}),
+          ...(card.phoneRawLabel ? { phoneRawLabel: card.phoneRawLabel } : {}),
           ...(card.additionalPhones?.length ? { additionalPhones: card.additionalPhones } : {}),
           ...(card.whatsapp ? { whatsapp: card.whatsapp } : {}),
+          ...(card.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+          ...(card.whatsappPageLocation ? { whatsappPageLocation: card.whatsappPageLocation } : {}),
+          ...(card.whatsappLabelStatus ? { whatsappLabelStatus: card.whatsappLabelStatus } : {}),
+          ...(card.whatsappRawLabel ? { whatsappRawLabel: card.whatsappRawLabel } : {}),
           ...(card.linkedin ? { linkedin: card.linkedin } : {}),
           ...(card.xing ? { xing: card.xing } : {}),
           ...(card.additionalPoints?.length ? { additionalPoints: card.additionalPoints } : {}),
@@ -1644,8 +1711,16 @@ export function extractWebsitePagePeople(
         ...(p.phone ? { phone: p.phone } : {}),
         ...(p.phoneType ? { phoneType: p.phoneType } : {}),
         ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        ...(p.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+        ...(p.phonePageLocation ? { phonePageLocation: p.phonePageLocation } : {}),
+        ...(p.phoneLabelStatus ? { phoneLabelStatus: p.phoneLabelStatus } : {}),
+        ...(p.phoneRawLabel ? { phoneRawLabel: p.phoneRawLabel } : {}),
         ...(p.additionalPhones.length > 0 ? { additionalPhones: p.additionalPhones } : {}),
         ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
+        ...(p.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+        ...(p.whatsappPageLocation ? { whatsappPageLocation: p.whatsappPageLocation } : {}),
+        ...(p.whatsappLabelStatus ? { whatsappLabelStatus: p.whatsappLabelStatus } : {}),
+        ...(p.whatsappRawLabel ? { whatsappRawLabel: p.whatsappRawLabel } : {}),
         ...(p.linkedin ? { linkedin: p.linkedin } : {}),
         ...(p.xing ? { xing: p.xing } : {}),
         ...(p.additionalPoints.length > 0 ? { additionalPoints: p.additionalPoints } : {}),

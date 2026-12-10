@@ -17,6 +17,16 @@ import {
   type CompanyChannelInput,
   type CompanyChannelSourceType,
 } from './company-contact-channel';
+import {
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
+import {
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+  normalizeNumberSourceType,
+} from './number-attribution';
 import { classifyCompanyChannelUrl } from './shared-contact-channel-extractor';
 
 async function lockCompanyRawIdentity(
@@ -269,13 +279,50 @@ export async function materializeRawCompanies(
         raw.providerKey === 'public_web' || raw.providerKey === 'streaming_website';
       const channelSourceUrl = safeHttpsSourceUrlForChannel(raw.sourceUrl);
       const socialInputs: CompanyChannelInput[] = [];
+      const publishedSocialNumbers: PublishedNumberWriteInput[] = [];
       const seenKeys = new Set<string>();
+      const attrMethod = isOwnWebsiteProvider ? 'dom_explicit_label' : 'structured_source_api';
+      const pageLoc = isOwnWebsiteProvider ? 'body_text' : 'structured_api_field';
+      const swCred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        attributionMethod: attrMethod,
+        pageLocation: pageLoc,
+      });
+      const hotCred = computeCredibilityForScope({
+        scope: 'COMPANY_HOTLINE',
+        attributionMethod: attrMethod,
+        pageLocation: pageLoc,
+      });
       const pushSocial = (rawUrl: string, allowVerifiedForAmbiguous: boolean) => {
         const classified = classifyCompanyChannelUrl(rawUrl, { countryHint: resolvedCountry });
         if (!classified) return;
         const k = `${classified.channel}:${classified.channel === 'youtube' ? classified.value : classified.value.toLowerCase()}`;
         if (seenKeys.has(k)) return;
         seenKeys.add(k);
+        if (
+          isNumberChannelKind(classified.channel) &&
+          isPhoneNumberBearingChannelValue(classified.channel, classified.value)
+        ) {
+          if (channelSourceUrl) {
+            publishedSocialNumbers.push({
+              channel: classified.channel,
+              value: classified.value,
+              attributionScope: allowVerifiedForAmbiguous ? 'COMPANY_HOTLINE' : 'UNVERIFIED',
+              unassignedReason: allowVerifiedForAmbiguous
+                ? 'corporate_messaging_number'
+                : 'unlabelled_body_channel',
+              labelStatus: 'icon_only',
+              pageLocation: pageLoc,
+              sourceType: normalizeNumberSourceType(channelSourceType),
+              sourceUrl: channelSourceUrl,
+              attributionMethod: attrMethod,
+              credibilityTier: allowVerifiedForAmbiguous ? hotCred.credibilityTier : 'LOW',
+              confidence: allowVerifiedForAmbiguous ? hotCred.confidence : 40,
+            });
+          }
+          return;
+        }
+        if (isNumberChannelKind(classified.channel) && !channelSourceUrl) return;
         // M3（D3=A）：模糊主体平台（IG / TikTok / X / Telegram / VK）按来源定 subject_verified，
         // 不是官网自有来源一律 false，绝不因名录 parse_source='json_ld' 进了 social_links 就误标 true。
         const subjectVerified =
@@ -286,6 +333,15 @@ export async function materializeRawCompanies(
           subjectVerified,
           sourceType: channelSourceType,
           ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+          ...(isNumberChannelKind(classified.channel)
+            ? {
+                labelStatus: 'icon_only' as const,
+                pageLocation: pageLoc,
+                attributionMethod: attrMethod,
+                credibilityTier: swCred.credibilityTier,
+                confidence: swCred.confidence,
+              }
+            : {}),
           verificationMethod: 'provider_reported',
         });
       };
@@ -319,6 +375,43 @@ export async function materializeRawCompanies(
               companyId: canonical.id,
               providerKey: raw.providerKey,
               channelCount: socialInputs.length,
+              errorName: err instanceof Error ? err.name : 'unknown',
+            }),
+          );
+        }
+      }
+      if (publishedSocialNumbers.length > 0) {
+        const hasSavepoint = typeof tx.$executeRaw === 'function';
+        if (hasSavepoint) {
+          await tx.$executeRaw(Prisma.sql`SAVEPOINT materialize_raw_published_numbers`);
+        }
+        try {
+          await upsertCompanyPublishedNumbers(tx, {
+            workspaceId: args.workspaceId,
+            companyId: canonical.id,
+            numbers: publishedSocialNumbers.slice(0, 64),
+            seenAt: observedAt,
+            locksAlreadyHeld: true,
+            audit: {
+              actorId: 'system:materialize_raw_companies',
+              actorKind: 'system',
+              purpose: 'run_contact_materialization',
+            },
+          });
+          if (hasSavepoint) {
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT materialize_raw_published_numbers`);
+          }
+        } catch (err) {
+          if (hasSavepoint) {
+            await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT materialize_raw_published_numbers`);
+            await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT materialize_raw_published_numbers`);
+          }
+          console.warn(
+            '[materialize-raw-companies] published number projection skipped after error',
+            JSON.stringify({
+              companyId: canonical.id,
+              providerKey: raw.providerKey,
+              numberCount: publishedSocialNumbers.length,
               errorName: err instanceof Error ? err.name : 'unknown',
             }),
           );

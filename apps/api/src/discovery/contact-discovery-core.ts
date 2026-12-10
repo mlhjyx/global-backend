@@ -73,6 +73,11 @@ import {
   projectPlatformContactsForCompany,
 } from './platform-contact-projection';
 import { persistDiscoveredContacts } from './contact-persist';
+import {
+  extractSharedStaffNumbersFromPublishedInputs,
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
 import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import {
@@ -267,9 +272,11 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   contacts: ProviderContactRecord[];
   additionalContactBatches?: ProviderContactRecord[][];
   companyChannels?: CompanyChannelInput[];
+  publishedNumbers?: PublishedNumberWriteInput[];
   companyAttributesPatch?: CompanyAttributesPatch;
   suppressedEmails: Set<string>;
   lawfulBasis: LawfulBasis;
+  audit?: ContactDiscoveryAudit;
 }) {
   const batches: ProviderContactRecord[][] = [
     input.contacts,
@@ -288,6 +295,9 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
     input.companyChannels,
     companyCountryHint,
   );
+  for (const sharedNum of extractSharedStaffNumbersFromPublishedInputs(input.publishedNumbers)) {
+    extraCompanySharedNumbers.add(sharedNum);
+  }
   for (const batch of batches) {
     const batchRes = await persistDiscoveredContacts(tx, {
       workspaceId: input.workspaceId,
@@ -411,6 +421,26 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         });
       }
     }
+  }
+  // N5 PR-A：官网公布号码加密栏在同一事务内落入 `company_contact_number`（含防复活检查、加密写盘与访问审计）。
+  if (input.publishedNumbers?.length && res.suppressed !== true) {
+    const boundedNumbers = input.publishedNumbers.slice(0, 64);
+    await upsertCompanyPublishedNumbers(tx, {
+      workspaceId: input.workspaceId,
+      companyId: input.company.id,
+      numbers: boundedNumbers,
+      locksAlreadyHeld: true,
+      ...(input.audit
+        ? {
+            audit: {
+              actorId: input.audit.actorId,
+              actorKind: input.audit.actorKind,
+              purpose: input.audit.purpose,
+              correlationId: input.audit.correlationId ?? null,
+            },
+          }
+        : {}),
+    });
   }
   // 工商/权威注册源（Companies House / INPI RNE）同步带回的公司登记事实，在同一事务内按 F1 4 级权威合并落库。
   if (
@@ -866,6 +896,7 @@ async function discoverCompanyContacts(
         hasResults = Boolean(
           resultCount ||
             result.companyChannels?.length ||
+            result.publishedNumbers?.length ||
             result.directoryEvidence?.length ||
             result.companyAttributesPatch,
         );
@@ -1020,31 +1051,52 @@ async function discoverCompanyContacts(
         return false;
       };
       for (const entry of perAdapter) {
-        if (!entry.companyChannels?.length) continue;
-        entry.companyChannels = entry.companyChannels.filter((ch) => {
-          const lowVal = ch.value.toLowerCase();
-          if (
-            crossAdapterPersonalChannelKeys.has(`${ch.channel}:${lowVal}`) ||
-            crossAdapterPersonalChannelKeys.has(lowVal)
-          ) {
-            return false;
-          }
-          if (ch.channel === 'phone') {
-            const isProtectedSwitchboard =
-              ch.phoneSourceContext === 'json_ld_org' ||
-              ch.phoneSourceContext === 'corporate_switchboard_label' ||
-              ch.phoneSourceContext === 'floating_widget';
-            if (!isProtectedSwitchboard && matchesCrossPersonalDigits(ch.value)) {
+        if (entry.companyChannels?.length) {
+          entry.companyChannels = entry.companyChannels.filter((ch) => {
+            const lowVal = ch.value.toLowerCase();
+            if (
+              crossAdapterPersonalChannelKeys.has(`${ch.channel}:${lowVal}`) ||
+              crossAdapterPersonalChannelKeys.has(lowVal)
+            ) {
               return false;
             }
-          } else if (
-            (ch.channel === 'whatsapp' || ch.channel === 'zalo' || ch.channel === 'viber') &&
-            matchesCrossPersonalDigits(ch.value)
-          ) {
-            return false;
-          }
-          return true;
-        });
+            if (ch.channel === 'phone') {
+              const isProtectedSwitchboard =
+                ch.phoneSourceContext === 'json_ld_org' ||
+                ch.phoneSourceContext === 'corporate_switchboard_label' ||
+                ch.phoneSourceContext === 'floating_widget';
+              if (!isProtectedSwitchboard && matchesCrossPersonalDigits(ch.value)) {
+                return false;
+              }
+            } else if (
+              (ch.channel === 'whatsapp' || ch.channel === 'zalo' || ch.channel === 'viber') &&
+              matchesCrossPersonalDigits(ch.value)
+            ) {
+              return false;
+            }
+            return true;
+          });
+        }
+        if (entry.publishedNumbers?.length) {
+          entry.publishedNumbers = entry.publishedNumbers.filter((pn) => {
+            if (pn.unassignedReason === 'shared_mobile_across_staff') return true;
+            const lowVal = pn.value.toLowerCase();
+            if (
+              crossAdapterPersonalChannelKeys.has(`${pn.channel}:${lowVal}`) ||
+              crossAdapterPersonalChannelKeys.has(lowVal)
+            ) {
+              return false;
+            }
+            if (
+              (pn.channel === 'phone' && !pn.phoneExt && matchesCrossPersonalDigits(pn.value)) ||
+              ((pn.channel === 'whatsapp' || pn.channel === 'zalo' || pn.channel === 'viber') &&
+                matchesCrossPersonalDigits(pn.value))
+            ) {
+              return false;
+            }
+            return true;
+          });
+        }
       }
     }
 
@@ -1275,9 +1327,11 @@ async function discoverCompanyContacts(
           contacts: pa.contacts,
           additionalContactBatches: pa.additionalContactBatches,
           companyChannels: pa.companyChannels,
+          publishedNumbers: pa.publishedNumbers,
           companyAttributesPatch: pa.companyAttributesPatch,
           suppressedEmails: loaded.suppressedEmails,
           lawfulBasis: input.lawfulBasis,
+          audit: input.audit,
         });
         skippedSuppressed += res.skippedSuppressed;
         skippedInvalid += res.skippedInvalid;

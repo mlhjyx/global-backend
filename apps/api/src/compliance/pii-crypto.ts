@@ -57,6 +57,14 @@ export const PII_PURPOSE = Object.freeze({
   PHYSICAL_FINGERPRINT: 'EnrichmentSafety.physicalFingerprint',
   /** S6 ⑧：directory_card_detail.contacts_ciphertext 整包密文（随机 IV，非确定性）。 */
   DIRECTORY_CARD_DETAIL_CONTACTS: 'DirectoryCardDetail.contacts',
+  /** N5 PR-A：company_contact_number 租户盲索引唯一键（number_blind_key）。 */
+  COMPANY_CONTACT_NUMBER_KEY: 'CompanyContactNumber.dedupeKey',
+  /** N5 PR-A：company_contact_number.value_ciphertext 确定性密文。 */
+  COMPANY_CONTACT_NUMBER_VALUE: 'CompanyContactNumber.value',
+  /** N5 PR-A：company_contact_number.raw_label_ciphertext 随机 IV 密文（防标签夹带人名碎片）。 */
+  COMPANY_CONTACT_NUMBER_LABEL: 'CompanyContactNumber.rawLabel',
+  /** N5 PR-A：contact_point.raw_label 随机 IV 密文。 */
+  CONTACT_POINT_RAW_LABEL: 'ContactPoint.rawLabel',
 } as const);
 
 export type PlatformPiiScope =

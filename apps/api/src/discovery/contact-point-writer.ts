@@ -12,6 +12,16 @@ import {
   normalizeContactPhoneType,
   type ContactPhoneType,
 } from './contact-channel-types';
+import {
+  assertCompleteNumberAttribution,
+  isNumberChannelKind,
+  sanitizeRawLabel,
+  type NumberAttributionMethod,
+  type NumberCredibilityTier,
+  type NumberLabelStatus,
+  type NumberPageLocation,
+} from './number-attribution';
+import type { ContactRoleStatus } from './contact-provenance';
 
 function safePointSourceUrl(type: string, raw: string | undefined): string | undefined {
   if (type === 'linkedin') return undefined;
@@ -131,9 +141,107 @@ function rotationLookupCandidates(
  *  3. 验证回写（DiscoveryService.verifyContactPoint / 再验证 sweep）——`setEmailPointState`。
  */
 
+/**
+ * 单调补齐 `contact_point` 的 7 项归属元数据与 `also_company_hotline` / `first_seen_at`：
+ * 仅补空/覆盖 `legacy_backfill`，绝不回退已有高可信字段或触碰四态验证列。
+ */
+async function backfillContactPointAttributionFields(
+  tx: Prisma.TransactionClient,
+  pointId: string,
+  incoming: {
+    readonly firstSeenAt?: Date;
+    readonly alsoCompanyHotline?: boolean;
+    readonly labelStatus?: NumberLabelStatus;
+    readonly rawLabel?: string;
+    readonly pageLocation?: NumberPageLocation;
+    readonly attributionMethod?: NumberAttributionMethod;
+    readonly credibilityTier?: NumberCredibilityTier;
+    readonly confidence?: number;
+  },
+  current?: {
+    readonly firstSeenAt?: Date | null;
+    readonly alsoCompanyHotline?: boolean;
+    readonly labelStatus?: string | null;
+    readonly pageLocation?: string | null;
+    readonly attributionMethod?: string | null;
+    readonly credibilityTier?: string | null;
+    readonly confidence?: number | null;
+  },
+): Promise<void> {
+  if (typeof tx.contactPoint.updateMany !== 'function') return;
+  if (
+    incoming.firstSeenAt &&
+    (!current?.firstSeenAt || incoming.firstSeenAt.getTime() < current.firstSeenAt.getTime())
+  ) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, firstSeenAt: { gt: incoming.firstSeenAt } },
+      data: { firstSeenAt: incoming.firstSeenAt },
+    });
+  }
+  if (incoming.alsoCompanyHotline && !current?.alsoCompanyHotline) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, alsoCompanyHotline: false },
+      data: { alsoCompanyHotline: true },
+    });
+  }
+  if (
+    incoming.labelStatus &&
+    (!current?.labelStatus ||
+      current.labelStatus === 'legacy_backfill' ||
+      (current.labelStatus !== 'explicit_label' && incoming.labelStatus === 'explicit_label'))
+  ) {
+    await tx.contactPoint.updateMany({
+      where: {
+        id: pointId,
+        labelStatus:
+          incoming.labelStatus === 'explicit_label'
+            ? { not: 'explicit_label' }
+            : 'legacy_backfill',
+      },
+      data: {
+        labelStatus: incoming.labelStatus,
+        rawLabel: incoming.labelStatus === 'explicit_label' ? (incoming.rawLabel ?? null) : null,
+      },
+    });
+  }
+  if (
+    incoming.pageLocation &&
+    (!current?.pageLocation || current.pageLocation === 'legacy_backfill')
+  ) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, pageLocation: 'legacy_backfill' },
+      data: { pageLocation: incoming.pageLocation },
+    });
+  }
+  if (
+    incoming.attributionMethod &&
+    (!current?.attributionMethod || current.attributionMethod === 'legacy_backfill')
+  ) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, attributionMethod: 'legacy_backfill' },
+      data: { attributionMethod: incoming.attributionMethod },
+    });
+  }
+  if (incoming.confidence !== undefined && current?.confidence === null) {
+    await tx.contactPoint.updateMany({
+      where: { id: pointId, confidence: null },
+      data: {
+        confidence: incoming.confidence,
+        ...(incoming.credibilityTier ? { credibilityTier: incoming.credibilityTier } : {}),
+      },
+    });
+  }
+}
+
 export interface ObservedContactPointInput {
   workspaceId: string;
+  /** N5 7 项归属门禁（电话/WhatsApp/IM 联系点必填所属公司 ID）。 */
+  companyId?: string;
   contactId: string;
+  /** N5 7 项归属门禁：联系人姓名、职位明确度与职位（供门禁校验）。 */
+  personFullName?: string;
+  personRoleStatus?: ContactRoleStatus;
+  personTitle?: string;
   type: string;
   value: string;
   /** 迁移 20261109120000 起 NOT NULL（来源分类见 sourceTypeForContactObservation）。 */
@@ -144,12 +252,23 @@ export interface ObservedContactPointInput {
   phoneType?: ContactPhoneType;
   /** 仅 phone 点：纯数字分机号（1～8 位）。 */
   phoneExt?: string;
+  /** 2026-12-10 负责人决定第 1 条：单人手机/IM 同时作为公司热线。 */
+  alsoCompanyHotline?: boolean;
+  /** N5 7 项归属字段（所有电话/WhatsApp/IM 联系点必填，缺一项即拒收入库）。 */
+  labelStatus?: NumberLabelStatus;
+  rawLabel?: string;
+  pageLocation?: NumberPageLocation;
+  attributionMethod?: NumberAttributionMethod;
+  credibilityTier?: NumberCredibilityTier;
+  confidence?: number;
   /** 仅 email 点：发现来源为 provider 上报（provider_reported）。 */
   verificationMethod?: string;
   legalBasis?: string;
   sourceUrl?: string;
   /** 仅调用方显式要求时写入初始重验排期（例如 S6 ⑧ 主开关开启时的名录邮箱点）。 */
   nextReverifyAt?: Date;
+  /** 首次观测时间（晋升挂人时继承公布栏更早的 first_seen_at；缺省同 observedAt）。 */
+  firstSeenAt?: Date;
   /** 观测时间（缺省 now）；重复观测时单调推进 last_seen_at，绝不回退。 */
   observedAt?: Date;
 }
@@ -157,20 +276,76 @@ export interface ObservedContactPointInput {
 /**
  * 观察型写入（发现链路）：按 (contactId, type, value) 幂等 upsert；重复观测**不覆盖**
  * 既有来源、分类与四态列，仅单调推进 `last_seen_at` 并补空 `source_url` / `phone_type` / `phone_ext`
- * （个人社媒与直联 IM URL 永不写明文）。
- * 新建时四态列走 DB 默认（UNKNOWN、confidence NULL、next_reverify_at NULL）——发现阶段不做验证断言；
- * 仅当调用方显式传入 `nextReverifyAt` 时落初始排期。
+ * 与 7 项归属列（个人社媒与直联 IM URL 永不写明文）。
+ * 对电话、WhatsApp 与 6 类商务 IM 强制执行 7 项归属完整性门禁 `assertCompleteNumberAttribution`，缺一不入库。
  */
 export async function upsertObservedContactPoint(
   tx: Prisma.TransactionClient,
   input: ObservedContactPointInput,
 ): Promise<void> {
   const seenAt = resolveObservedAt(input.observedAt);
+  const firstSeenAtRaw = input.firstSeenAt ? resolveObservedAt(input.firstSeenAt) : seenAt;
+  const firstSeenAt = firstSeenAtRaw.getTime() <= seenAt.getTime() ? firstSeenAtRaw : seenAt;
   const safeUrl = safePointSourceUrl(input.type, input.sourceUrl);
   const safePhoneType =
     input.type === 'phone' ? normalizeContactPhoneType(input.phoneType) : undefined;
   const safePhoneExt =
     input.type === 'phone' ? normalizeContactPhoneExt(input.phoneExt) : undefined;
+
+  let resolvedLabelStatus: NumberLabelStatus | undefined = input.labelStatus;
+  let resolvedRawLabel: string | undefined = sanitizeRawLabel(input.rawLabel);
+  let resolvedPageLocation: NumberPageLocation | undefined = input.pageLocation;
+  let resolvedAttributionMethod: NumberAttributionMethod | undefined = input.attributionMethod;
+  let resolvedCredibilityTier: NumberCredibilityTier | undefined = input.credibilityTier;
+  let resolvedConfidence: number | undefined = input.confidence;
+
+  if (isNumberChannelKind(input.type)) {
+    const validated = assertCompleteNumberAttribution({
+      workspaceId: input.workspaceId,
+      companyId: input.companyId ?? '',
+      attributionScope: 'PERSON',
+      contactId: input.contactId,
+      ...(input.personFullName !== undefined ? { personFullName: input.personFullName } : {}),
+      ...(input.personRoleStatus !== undefined ? { personRoleStatus: input.personRoleStatus } : {}),
+      ...(input.personTitle !== undefined ? { personTitle: input.personTitle } : {}),
+      channel: input.type,
+      value: input.value,
+      phoneType: safePhoneType,
+      phoneExt: safePhoneExt,
+      labelStatus: input.labelStatus as NumberLabelStatus,
+      rawLabel: input.rawLabel,
+      sourceType: input.sourceType,
+      sourceUrl: safeUrl,
+      pageLocation: input.pageLocation as NumberPageLocation,
+      firstSeenAt,
+      lastSeenAt: seenAt,
+      attributionMethod: input.attributionMethod as NumberAttributionMethod,
+      credibilityTier: input.credibilityTier as NumberCredibilityTier,
+      confidence: input.confidence as number,
+    });
+    resolvedLabelStatus = validated.labelStatus;
+    resolvedRawLabel = validated.rawLabel;
+    resolvedPageLocation = validated.pageLocation;
+    resolvedAttributionMethod = validated.attributionMethod;
+    resolvedCredibilityTier = validated.credibilityTier;
+    resolvedConfidence = validated.confidence;
+  } else if (resolvedLabelStatus === 'explicit_label' && !resolvedRawLabel) {
+    resolvedLabelStatus = 'no_label_on_page';
+  }
+
+  const attributionMeta = {
+    firstSeenAt,
+    ...(input.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+    ...(resolvedLabelStatus ? { labelStatus: resolvedLabelStatus } : {}),
+    ...(resolvedLabelStatus === 'explicit_label' && resolvedRawLabel
+      ? { rawLabel: resolvedRawLabel }
+      : {}),
+    ...(resolvedPageLocation ? { pageLocation: resolvedPageLocation } : {}),
+    ...(resolvedAttributionMethod ? { attributionMethod: resolvedAttributionMethod } : {}),
+    ...(resolvedCredibilityTier ? { credibilityTier: resolvedCredibilityTier } : {}),
+    ...(resolvedConfidence !== undefined ? { confidence: resolvedConfidence } : {}),
+  };
+
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   if (candidates && typeof tx.contactPoint.findFirst === 'function') {
     const existing = await tx.contactPoint.findFirst({
@@ -180,7 +355,20 @@ export async function upsertObservedContactPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, lastSeenAt: true, sourceUrl: true, phoneType: true, phoneExt: true },
+      select: {
+        id: true,
+        firstSeenAt: true,
+        lastSeenAt: true,
+        sourceUrl: true,
+        phoneType: true,
+        phoneExt: true,
+        alsoCompanyHotline: true,
+        labelStatus: true,
+        pageLocation: true,
+        attributionMethod: true,
+        credibilityTier: true,
+        confidence: true,
+      },
     });
     if (existing) {
       await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
@@ -193,6 +381,7 @@ export async function upsertObservedContactPoint(
         existing.phoneType,
         existing.phoneExt,
       );
+      await backfillContactPointAttributionFields(tx, existing.id, attributionMeta, existing);
       return;
     }
   }
@@ -207,7 +396,17 @@ export async function upsertObservedContactPoint(
       type: input.type,
       value: input.value,
       sourceType: input.sourceType,
+      firstSeenAt,
       lastSeenAt: seenAt,
+      ...(input.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+      ...(resolvedLabelStatus ? { labelStatus: resolvedLabelStatus } : {}),
+      ...(resolvedLabelStatus === 'explicit_label' && resolvedRawLabel
+        ? { rawLabel: resolvedRawLabel }
+        : {}),
+      ...(resolvedPageLocation ? { pageLocation: resolvedPageLocation } : {}),
+      ...(resolvedAttributionMethod ? { attributionMethod: resolvedAttributionMethod } : {}),
+      ...(resolvedCredibilityTier ? { credibilityTier: resolvedCredibilityTier } : {}),
+      ...(resolvedConfidence !== undefined ? { confidence: resolvedConfidence } : {}),
       ...(input.nextReverifyAt ? { nextReverifyAt: input.nextReverifyAt } : {}),
       ...(input.emailType ? { emailType: input.emailType } : {}),
       ...(safePhoneType ? { phoneType: safePhoneType } : {}),
@@ -216,7 +415,20 @@ export async function upsertObservedContactPoint(
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
       ...(safeUrl ? { sourceUrl: safeUrl } : {}),
     },
-    select: { id: true, lastSeenAt: true, sourceUrl: true, phoneType: true, phoneExt: true },
+    select: {
+      id: true,
+      firstSeenAt: true,
+      lastSeenAt: true,
+      sourceUrl: true,
+      phoneType: true,
+      phoneExt: true,
+      alsoCompanyHotline: true,
+      labelStatus: true,
+      pageLocation: true,
+      attributionMethod: true,
+      credibilityTier: true,
+      confidence: true,
+    },
   });
   if (row?.id) {
     await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
@@ -229,6 +441,7 @@ export async function upsertObservedContactPoint(
       row.phoneType,
       row.phoneExt,
     );
+    await backfillContactPointAttributionFields(tx, row.id, attributionMeta, row);
   }
 }
 
@@ -365,7 +578,12 @@ export async function upsertGuessedEmailPoint(
       sourceType: input.sourceType,
       verificationMethod: input.verificationMethod,
       catchAll: input.catchAll,
+      firstSeenAt: seenAt,
       lastSeenAt: seenAt,
+      labelStatus: 'no_label_on_page',
+      pageLocation: 'structured_api_field',
+      attributionMethod: 'pattern_guess',
+      credibilityTier: input.confidence >= 75 ? 'HIGH' : input.confidence >= 55 ? 'MEDIUM' : 'LOW',
       ...stateFields,
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
     },
@@ -438,7 +656,12 @@ export async function upsertProviderEmailPoint(
       status: 'UNVERIFIED',
       sourceType: 'provider',
       emailType: input.emailType,
+      firstSeenAt: seenAt,
       lastSeenAt: seenAt,
+      labelStatus: 'no_label_on_page',
+      pageLocation: 'structured_api_field',
+      attributionMethod: 'third_party_finder',
+      credibilityTier: 'MEDIUM',
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
     },
     select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true, lastSeenAt: true },

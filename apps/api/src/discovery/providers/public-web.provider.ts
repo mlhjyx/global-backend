@@ -98,7 +98,11 @@ import {
   composeBeforePhysicalWireWithDomainBreaker,
   findDomainCircuitBlockedError,
 } from '../../adapters/robots-allowlist';
-import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
+import {
+  collectCompanyChannels,
+  collectCompanyChannelsAndPublishedNumbers,
+  type ImpressumPage,
+} from '../impressum/collect-company-channels';
 import { stripHtml } from '../impressum/impressum-extract';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
@@ -1579,7 +1583,7 @@ export class PublicWebDiscoveryProvider
     const claimedPersonalEmails = new Set(
       allContacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
     );
-    const companyChannels = collectCompanyChannels({
+    const { companyChannels, publishedNumbers } = collectCompanyChannelsAndPublishedNumbers({
       domain: company.domain,
       country: company.country,
       companyName: company.name,
@@ -1612,6 +1616,7 @@ export class PublicWebDiscoveryProvider
       ...(additionalContactBatches.length ? { additionalContactBatches } : {}),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
+      ...(publishedNumbers.length ? { publishedNumbers } : {}),
       ...(Object.keys(mergedDiagnostics).length > 0 ? { diagnostics: mergedDiagnostics } : {}),
       ...(claimedPersonalPhoneE164s.size > 0
         ? { claimedPersonalPhoneE164s: [...claimedPersonalPhoneE164s] }
@@ -1919,16 +1924,28 @@ export function buildPublicContacts(
         ...(matched.phone ? { phone: matched.phone } : {}),
         ...(matched.phoneType ? { phoneType: matched.phoneType } : {}),
         ...(matched.phoneExt ? { phoneExt: matched.phoneExt } : {}),
+        ...(matched.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+        ...(matched.phonePageLocation ? { phonePageLocation: matched.phonePageLocation } : {}),
+        ...(matched.phoneLabelStatus ? { phoneLabelStatus: matched.phoneLabelStatus } : {}),
+        ...(matched.phoneRawLabel ? { phoneRawLabel: matched.phoneRawLabel } : {}),
         ...(matched.additionalPhones?.length
           ? {
               additionalPhones: matched.additionalPhones.map((ap) => ({
                 value: ap.value,
                 phoneType: ap.phoneType,
                 ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+                ...(ap.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+                ...(ap.pageLocation ? { pageLocation: ap.pageLocation } : {}),
+                ...(ap.labelStatus ? { labelStatus: ap.labelStatus } : {}),
+                ...(ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
               })),
             }
           : {}),
         ...(matched.whatsapp ? { whatsapp: matched.whatsapp } : {}),
+        ...(matched.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+        ...(matched.whatsappPageLocation ? { whatsappPageLocation: matched.whatsappPageLocation } : {}),
+        ...(matched.whatsappLabelStatus ? { whatsappLabelStatus: matched.whatsappLabelStatus } : {}),
+        ...(matched.whatsappRawLabel ? { whatsappRawLabel: matched.whatsappRawLabel } : {}),
         ...(matched.linkedin ? { linkedin: matched.linkedin } : {}),
         ...(matched.xing ? { xing: matched.xing } : {}),
         ...(matched.additionalPoints?.length ? { additionalPoints: matched.additionalPoints } : {}),
@@ -2044,16 +2061,28 @@ export function buildPublicContacts(
       ...(person.phone ? { phone: person.phone } : {}),
       ...(person.phoneType ? { phoneType: person.phoneType } : {}),
       ...(person.phoneExt ? { phoneExt: person.phoneExt } : {}),
+      ...(person.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+      ...(person.phonePageLocation ? { phonePageLocation: person.phonePageLocation } : {}),
+      ...(person.phoneLabelStatus ? { phoneLabelStatus: person.phoneLabelStatus } : {}),
+      ...(person.phoneRawLabel ? { phoneRawLabel: person.phoneRawLabel } : {}),
       ...(person.additionalPhones?.length
         ? {
             additionalPhones: person.additionalPhones.map((ap) => ({
               value: ap.value,
               phoneType: ap.phoneType,
               ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+              ...(ap.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+              ...(ap.pageLocation ? { pageLocation: ap.pageLocation } : {}),
+              ...(ap.labelStatus ? { labelStatus: ap.labelStatus } : {}),
+              ...(ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
             })),
           }
         : {}),
       ...(person.whatsapp ? { whatsapp: person.whatsapp } : {}),
+      ...(person.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+      ...(person.whatsappPageLocation ? { whatsappPageLocation: person.whatsappPageLocation } : {}),
+      ...(person.whatsappLabelStatus ? { whatsappLabelStatus: person.whatsappLabelStatus } : {}),
+      ...(person.whatsappRawLabel ? { whatsappRawLabel: person.whatsappRawLabel } : {}),
       ...(person.linkedin ? { linkedin: person.linkedin } : {}),
       ...(person.xing ? { xing: person.xing } : {}),
       ...(person.additionalPoints?.length ? { additionalPoints: person.additionalPoints } : {}),
