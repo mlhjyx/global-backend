@@ -2,6 +2,7 @@ import {
   REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET,
   type ContactOutreachMode,
 } from '../discovery/contact-channel-types';
+import type { PublishedNumberSummary } from '../discovery/published-number-summary';
 import { qualify, QualifyResult, RuleLike } from '../icp/rule-engine';
 import { TENDER_PUBLISHED, US_FED_SOURCES_SOUGHT } from '../signals/signal-mappers';
 import {
@@ -58,6 +59,8 @@ export interface CompanyForScoring {
   companyContactPoints: { kind: string; status: string }[];
   /** 可选的公司级公开渠道（`company_contact_channel`），仅 B2B 可直达显式白名单计入可达性。 */
   companyContactChannels?: CompanyChannelForReachability[];
+  /** 当前空间可用于联系的公布号码计数；未核实号码不贡献可达性分。 */
+  publishedNumberSummary?: PublishedNumberSummary;
 }
 
 export interface IcpForScoring {
@@ -250,7 +253,9 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
     : points.some((p) => p.status === 'UNVERIFIED' && !isBlindGuessPoint(p))
       ? 0.5
       : 0;
-  const reachability = Math.max(companyReachability, personalReachability);
+  const publishedReachability = (company.publishedNumberSummary?.hotline_count ?? 0) > 0 ? 0.35 : 0;
+  const reachability = Math.max(companyReachability, personalReachability, publishedReachability);
+  if (reachability === publishedReachability && publishedReachability > 0) notes.push('仅公布热线');
   if (reachability === 0) notes.push('无可达联系方式（公司级联系路径与个人联系点皆无）');
 
   const engagement = 0; // 触达/互动未上线

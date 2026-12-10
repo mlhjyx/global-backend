@@ -50,6 +50,17 @@ const LEAD_QUEUE_BASIS_SCHEMA = {
     '队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决',
 };
 
+const PUBLISHED_NUMBER_SUMMARY_SCHEMA = {
+  type: 'object',
+  description: '本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。',
+  additionalProperties: false,
+  required: ['hotline_count', 'unverified_count'],
+  properties: {
+    hotline_count: { type: 'integer', minimum: 0 },
+    unverified_count: { type: 'integer', minimum: 0 },
+  },
+} as const;
+
 /** Lead 行（六维分+队列）；完整字段结构化 DTO 待收口⑤ 一等 Signal 后定型。 */
 const LEAD_SCHEMA = {
   type: 'object',
@@ -176,6 +187,7 @@ const LEAD_PACKAGE_SCHEMA = {
       type: 'array',
       items: COMPANY_CHANNEL_ITEM_SCHEMA,
     },
+    published_number_summary: PUBLISHED_NUMBER_SUMMARY_SCHEMA,
     social_profiles: {
       type: 'array',
       items: SOCIAL_PROFILE_ITEM_SCHEMA,
@@ -430,6 +442,11 @@ export class LeadController {
       ...LEAD_SCHEMA.properties,
       hasCompanyWrittenChannel: { type: 'boolean', nullable: true, description: '至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。' },
       hasNamedContactEmail: { type: 'boolean', nullable: true, description: '有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。' },
+      channelSummary: {
+        type: 'object',
+        additionalProperties: true,
+        properties: { published_number_summary: PUBLISHED_NUMBER_SUMMARY_SCHEMA },
+      },
     },
   })
   async list(

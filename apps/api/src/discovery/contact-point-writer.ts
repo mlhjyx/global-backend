@@ -247,6 +247,8 @@ export interface ObservedContactPointInput {
   /** N5 7 项归属门禁：联系人姓名、职位明确度与职位（供门禁校验）。 */
   personFullName?: string;
   personRoleStatus?: ContactRoleStatus;
+  /** Operator who verified number ownership (required for the VERIFIED attribution tier). */
+  updatedBy?: string;
   personTitle?: string;
   type: string;
   value: string;
@@ -311,6 +313,7 @@ export async function upsertObservedContactPoint(
       companyId: input.companyId ?? '',
       attributionScope: 'PERSON',
       contactId: input.contactId,
+      updatedBy: input.updatedBy,
       ...(input.personFullName !== undefined ? { personFullName: input.personFullName } : {}),
       ...(input.personRoleStatus !== undefined ? { personRoleStatus: input.personRoleStatus } : {}),
       ...(input.personTitle !== undefined ? { personTitle: input.personTitle } : {}),
@@ -449,6 +452,39 @@ export async function upsertObservedContactPoint(
     );
     await backfillContactPointAttributionFields(tx, row.id, attributionMeta, row);
   }
+}
+
+/** The caller holds the workspace policy and company locks. Attribution does not verify reachability. */
+export async function upsertManuallyClaimedContactPoint(
+  tx: Prisma.TransactionClient,
+  input: ObservedContactPointInput & {
+    updatedBy: string;
+    confidence: number;
+    robotsStatus: string | null;
+    tosStatus: string | null;
+  },
+) {
+  await upsertObservedContactPoint(tx, {
+    ...input, attributionMethod: 'operator_manual', credibilityTier: 'VERIFIED',
+  });
+  const point = await tx.contactPoint.findFirstOrThrow({
+    where: { workspaceId: input.workspaceId, contactId: input.contactId, type: input.type,
+      value: { in: encryptPiiCandidates(input.value, { workspaceId: input.workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE }) } },
+    select: { id: true, confidence: true, robotsStatus: true, tosStatus: true, legalBasis: true },
+  });
+  const restrictions = {
+    robotsStatus: point.robotsStatus === 'disallowed' ? point.robotsStatus : input.robotsStatus ?? point.robotsStatus,
+    tosStatus: point.tosStatus === 'restricted' ? point.tosStatus : input.tosStatus ?? point.tosStatus,
+  };
+  const confidence = Math.max(input.confidence, point.confidence ?? 0);
+  await tx.contactPoint.update({
+    where: { id: point.id },
+    data: {
+      ...restrictions, legalBasis: point.legalBasis ?? input.legalBasis,
+      attributionMethod: 'operator_manual', credibilityTier: 'VERIFIED', confidence,
+    }, select: { id: true },
+  });
+  return { ...restrictions, confidence };
 }
 
 /**

@@ -17,6 +17,7 @@ import {
 import { syntheticDiscoveryEntityIds } from '../discovery/evidence-license';
 import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import { loadCompanyContactChannelsByCompany, reachableChannelsForCompany } from '../discovery/company-channels';
+import { loadPublishedNumberSummaries } from '../discovery/published-number-summary';
 import {
   appendRunEvent,
   QUALIFICATION_BATCH_SCORED_EVENT,
@@ -212,10 +213,11 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
           // PR-06b：本批的不可变评分快照（只有 run 触发的评分才写入 run_event）。
           const batchScoredItems: Array<Record<string, unknown>> = [];
           // 一批一次：公司 / 域名禁联事实，用于联系路径的读时过滤（公司被禁联 → 无点；被禁联域名覆盖的点剔除）。
-          const suppressions = await tx.suppressionRecord.findMany({
-            where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
+          const suppressionRows = await tx.suppressionRecord.findMany({
+            where: { type: { in: ['domain', 'company_name', 'phone', 'whatsapp'] }, revokedAt: null },
             select: { type: true, value: true },
           });
+          const suppressions = suppressionRows.filter((row) => row.type === 'domain' || row.type === 'company_name');
           const channelsByCompany = await loadCompanyContactChannelsByCompany(
             tx,
             companies.map((company) => company.id),
@@ -255,6 +257,10 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               })
             : [];
           const storedHitByCompany = new Map(storedHits.map((row) => [row.canonicalCompanyId, row]));
+          const heldCompanyIds = new Set(storedHits.filter(storedScreeningBlocks).map((row) => row.canonicalCompanyId));
+          const publishedNumberSummaries = await loadPublishedNumberSummaries(
+            tx, args.workspaceId, freshness?.blocked ? [] : scoredCompanies, suppressionRows, heldCompanyIds,
+          );
           const eliminatedCompanyIds = await loadEliminatedCompanyIdsForIcp(
             tx,
             args.workspaceId,
@@ -320,6 +326,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
                   (p) => ({ kind: p.kind, status: p.status }),
                 ),
                 companyContactChannels: reachableChannelsForCompany(channelsByCompany, c, suppressions),
+                publishedNumberSummary: sanctionsHold ? undefined : publishedNumberSummaries.get(c.id),
               },
               icpForScoring,
               // ICP 资格门（LLM 四门）作为权威 Fit 传入：只覆盖 Fit 维，队列归属由六维总分 +
