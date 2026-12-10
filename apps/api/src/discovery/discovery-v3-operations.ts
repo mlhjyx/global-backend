@@ -13,6 +13,15 @@ import { boundWebSearchProvenance } from '../model-gateway/vendor-web-search';
 import type { DiscoveryV3ResultLink } from '../durable-results/discovery-v3-operation-scope';
 import { isTypedProjectionSchema } from '../durable-results/durable-result-strategy';
 import { parseGenericOperationProjection, projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
+import {
+  isLegacyOperationSummary,
+  isPiiModelTaskId,
+  isPiiOperationResult,
+  isSealedOperationProjection,
+  operationResultSha256,
+  unsealOperationProjection,
+} from '../compliance/operation-result-pii';
+import { legacyPlaintextReadAllowed } from '../compliance/pii-crypto';
 import type { ProviderCompanyRecord } from './provider-contract';
 import { ARTIFACT_RESULT_PRODUCERS } from '../durable-results/artifact/artifact-materializer.registry';
 import { DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA, parseDiscoveryV3ArtifactProjection } from '../tools/discovery-v3-artifact-execution-port';
@@ -265,8 +274,9 @@ function nativeResultSchemaAllowed(
   if (projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA) {
     const data = projection.data as { draftJson?: unknown; provider?: unknown; model?: unknown } | null;
     return projection.kind === 'model' && method === 'generateStructured' && operation.ordinal === 1 &&
-      data !== null && typeof data.draftJson === 'string' && data.draftJson.length <= 32_768 &&
-      typeof data.provider === 'string' && typeof data.model === 'string';
+      (isSealedOperationProjection(projection) ||
+        (data !== null && typeof data.draftJson === 'string' && data.draftJson.length <= 32_768 &&
+          typeof data.provider === 'string' && typeof data.model === 'string'));
   }
   if (projection.schema === DISCOVERY_V3_LOCAL_COMPANY_QUERY) {
     return projection.kind === 'tool' && action === CHANNEL_CATALOG_LOCAL_PRODUCER && method === 'local-query';
@@ -285,7 +295,15 @@ function nativeResultSchemaAllowed(
 function checkedResult(row: DiscoveryV3Operation): GenericOperationProjection | null {
   if (row.result === null && row.resultSha256 === null) return null;
   const checked = parseGenericOperationProjection(row.result);
-  if (checked.digest !== row.resultSha256 || checked.kind !== row.kind.toLowerCase() || !nativeResultSchemaAllowed(checked, row.id, row)) {
+  if (operationResultSha256(checked) !== row.resultSha256 || checked.kind !== row.kind.toLowerCase() || !nativeResultSchemaAllowed(checked, row.id, row)) {
+    return reject('DISCOVERY_V3_OPERATION_CONFLICT');
+  }
+  if (
+    isPiiOperationResult(checked.schema, row.action) &&
+    !isSealedOperationProjection(checked) &&
+    !isLegacyOperationSummary(checked) &&
+    !legacyPlaintextReadAllowed()
+  ) {
     return reject('DISCOVERY_V3_OPERATION_CONFLICT');
   }
   return checked;
@@ -343,7 +361,7 @@ async function bookUsage(
         ...machineFacts,
         ...promptTrace,
         ...webSearchUsageFacts,
-        ...(boundedWebSearch !== undefined
+        ...(boundedWebSearch !== undefined && !isPiiModelTaskId(row.action)
           ? { webSearch: boundedWebSearch }
           : typeof effectiveWebSearchRequests === 'number'
             ? {
@@ -399,7 +417,7 @@ async function persistReceipt(
   tx: Prisma.TransactionClient, row: DiscoveryV3Operation, receipt: DiscoveryV3WireReceipt, finishedAt: Date,
 ): Promise<DiscoveryV3Operation> {
   const observation = costObservation(receipt.cost, receipt.usage ?? null);
-  const resultSha256 = receipt.result?.digest ?? null;
+  const resultSha256 = receipt.result ? operationResultSha256(receipt.result) : null;
   const receiptSha256 = discoveryV3Digest({
     outcome: receipt.outcome, resultSha256, model: receipt.model ?? null, ...observation,
   });
@@ -691,11 +709,14 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
     if (receipt.result) {
       try {
         const projection = parseGenericOperationProjection(receipt.result);
+        const sealed = isSealedOperationProjection(projection);
         if (receipt.outcome !== 'SUCCEEDED' || projection.kind !== input.kind.toLowerCase() ||
-            !nativeResultSchemaAllowed(projection, claim.operationId, input) ||
-            (projection.schema === DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA) !== Boolean(commitArtifact)) {
+            (projection.schema === DISCOVERY_V3_ARTIFACT_REFERENCE_SCHEMA) !== Boolean(commitArtifact) ||
+            isPiiOperationResult(projection.schema, input.action) !== sealed) {
           reject('DISCOVERY_V3_OPERATION_INVALID');
         }
+        const inner = sealed ? unsealOperationProjection(projection, command.workspaceId, input.action) : projection;
+        if (!nativeResultSchemaAllowed(inner, claim.operationId, input)) reject('DISCOVERY_V3_OPERATION_INVALID');
         result = projection;
       } catch {
         rejectedResult = true;
@@ -736,7 +757,10 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
       if (workerAttempt !== undefined && (run.status !== 'RUNNING' || run.v3WorkerAttempt !== workerAttempt)) {
         return reject('DISCOVERY_V3_OPERATION_BINDING_MISMATCH');
       }
-      await consume(tx, result, row.claimedAt);
+      const delivered = isSealedOperationProjection(result)
+        ? unsealOperationProjection(result, row.workspaceId)
+        : result;
+      await consume(tx, delivered, row.claimedAt);
       await tx.discoveryV3Operation.update({ where: { id: row.id }, data: { ack: consumerSha256 } });
       return true;
     }, { maxWait: 10_000, timeout: 30_000 });
@@ -765,7 +789,11 @@ export class DiscoveryV3OperationStore implements DiscoveryV3WireStore {
         if (row.status !== 'SUCCEEDED' || !proof || row.resultSha256 !== link.resultSha256 ||
             (row.ack !== null && row.ack !== consumerSha256)) return reject('DISCOVERY_V3_OPERATION_CONFLICT');
         if (row.ack) acknowledged++;
-        proofs.push(proof);
+        proofs.push(
+          isSealedOperationProjection(proof)
+            ? unsealOperationProjection(proof, row.workspaceId)
+            : proof,
+        );
       }
       if (acknowledged === links.length) return undefined;
       if (acknowledged) return reject('DISCOVERY_V3_OPERATION_CONFLICT');
