@@ -14,6 +14,18 @@ import {
   type ContactPhoneType,
 } from './contact-channel-types';
 import { backfillContactPointPhoneMetadata } from './contact-point-writer';
+import {
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
+import {
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+  normalizeNumberSourceType,
+  SOURCE_TYPES_ALLOWING_NULL_URL,
+  type NumberChannelKind,
+} from './number-attribution';
+import { canonicalizeSuppressionValue } from './suppression-value';
 import type { ContactAcquisitionMethod } from './contact-provenance';
 
 /**
@@ -99,6 +111,8 @@ export interface ContactChannelsBackfillSummary {
     readonly alreadyExists: number;
     readonly plannedInsert: number;
     readonly inserted: number;
+    readonly encryptedPlanned: number;
+    readonly encryptedInserted: number;
     readonly skippedInvalid: number;
     readonly subjectVerifiedTrue: number;
     readonly subjectVerifiedFalse: number;
@@ -773,6 +787,68 @@ export function extractCompanyChannelBackfillCandidates(input: {
           sourceBucket: 'streaming_extraction',
         });
       }
+      if (typeof streaming.publicWhatsapp === 'string' && streaming.publicWhatsapp.trim()) {
+        const rawWa = streaming.publicWhatsapp.trim();
+        const waVal =
+          rawWa.startsWith('http://') || rawWa.startsWith('https://')
+            ? (classifyCompanyChannelUrlForBackfill(rawWa)?.value ??
+              canonicalizeSuppressionValue('whatsapp', rawWa))
+            : canonicalizeSuppressionValue('whatsapp', rawWa);
+        if (waVal) {
+          pushCandidate({
+            companyId: input.companyId,
+            channel: 'whatsapp',
+            value: waVal,
+            subjectVerified: true,
+            status: 'UNVERIFIED',
+            sourceType: 'homepage',
+            acquisitionMethod: 'page_deterministic',
+            verificationMethod: 'import',
+            sourceUrl: streamingSourceUrl,
+            firstSeenAt: seenAt,
+            lastSeenAt: seenAt,
+            updatedBy: backfillMarker,
+            backfillBatchId: input.runId,
+            sourceBucket: 'streaming_extraction',
+          });
+        } else {
+          skippedInvalid += 1;
+        }
+      }
+    }
+
+    const websiteProfile = asObject(attrs.website_profile);
+    if (
+      websiteProfile &&
+      typeof websiteProfile.public_whatsapp === 'string' &&
+      websiteProfile.public_whatsapp.trim()
+    ) {
+      const rawWa = websiteProfile.public_whatsapp.trim();
+      const waVal =
+        rawWa.startsWith('http://') || rawWa.startsWith('https://')
+          ? (classifyCompanyChannelUrlForBackfill(rawWa)?.value ??
+            canonicalizeSuppressionValue('whatsapp', rawWa))
+          : canonicalizeSuppressionValue('whatsapp', rawWa);
+      if (waVal) {
+        pushCandidate({
+          companyId: input.companyId,
+          channel: 'whatsapp',
+          value: waVal,
+          subjectVerified: true,
+          status: 'UNVERIFIED',
+          sourceType: 'homepage',
+          acquisitionMethod: 'page_deterministic',
+          verificationMethod: 'import',
+          sourceUrl: safeHttpsUrlForSource(websiteProfile.source_url) ?? null,
+          firstSeenAt: input.companyCreatedAt,
+          lastSeenAt: input.companyCreatedAt,
+          updatedBy: backfillMarker,
+          backfillBatchId: input.runId,
+          sourceBucket: 'streaming_extraction',
+        });
+      } else {
+        skippedInvalid += 1;
+      }
     }
 
     // 3) attributes.digital_footprint.structured_org.same_as（官网 JSON-LD Organization.sameAs）
@@ -911,6 +987,8 @@ export async function runContactChannelsBackfill(
   let alreadyExists = 0;
   let plannedInsert = 0;
   let inserted = 0;
+  let encryptedPlanned = 0;
+  let encryptedInserted = 0;
   let skippedInvalid = 0;
   let subjectVerifiedTrue = 0;
   let subjectVerifiedFalse = 0;
@@ -1090,6 +1168,7 @@ export async function runContactChannelsBackfill(
               take: batchSize,
               select: {
                 id: true,
+                domain: true,
                 attributes: true,
                 createdAt: true,
                 companyContactPoints: {
@@ -1141,6 +1220,8 @@ export async function runContactChannelsBackfill(
                 alreadyExists: 0,
                 plannedInsert: 0,
                 inserted: 0,
+                encryptedPlanned: 0,
+                encryptedInserted: 0,
                 skippedInvalid: batchSkippedInvalid,
                 subjectVerifiedTrue: 0,
                 subjectVerifiedFalse: 0,
@@ -1171,11 +1252,24 @@ export async function runContactChannelsBackfill(
               existingRows.map((row) => `${row.companyId}\n${companyChannelDedupeKey(row.channel, row.value)}`),
             );
 
-            const toInsert = allCandidates.filter(
+            const plaintextCandidates: PlannedCompanyChannelRow[] = [];
+            const numberBearingCandidates: PlannedCompanyChannelRow[] = [];
+            for (const item of allCandidates) {
+              if (
+                isNumberChannelKind(item.channel) &&
+                isPhoneNumberBearingChannelValue(item.channel, item.value)
+              ) {
+                numberBearingCandidates.push(item);
+              } else {
+                plaintextCandidates.push(item);
+              }
+            }
+            const toInsert = plaintextCandidates.filter(
               (item) =>
                 !existingKeys.has(`${item.companyId}\n${companyChannelDedupeKey(item.channel, item.value)}`),
             );
-            const batchAlreadyExists = allCandidates.length - toInsert.length;
+            // N5 M3：alreadyExists 只统计真正已存在于明文表的候选，不再把改道加密的号码型 IM 误计入 alreadyExists。
+            const batchAlreadyExists = plaintextCandidates.length - toInsert.length;
 
             const batchByChannel: Partial<Record<CompanyContactChannelKind, number>> = {};
             const batchByBucket: Record<CompanySocialSourceBucket, number> = {
@@ -1189,7 +1283,7 @@ export async function runContactChannelsBackfill(
             let batchVerifiedFalse = 0;
             const batchSamples: CompanyChannelBackfillRedactedSample[] = [];
 
-            for (const item of toInsert) {
+            for (const item of [...toInsert, ...numberBearingCandidates]) {
               batchByChannel[item.channel] = (batchByChannel[item.channel] ?? 0) + 1;
               batchByBucket[item.sourceBucket] += 1;
               if (item.subjectVerified) batchVerifiedTrue += 1;
@@ -1224,6 +1318,18 @@ export async function runContactChannelsBackfill(
                   acquisitionMethod: item.acquisitionMethod,
                   verificationMethod: item.verificationMethod,
                   sourceUrl: item.sourceUrl,
+                  labelStatus: isNumberChannelKind(item.channel) ? 'icon_only' : 'no_label_on_page',
+                  rawLabel: null,
+                  pageLocation:
+                    item.sourceBucket === 'digital_footprint_same_as'
+                      ? 'json_ld'
+                      : 'body_text',
+                  attributionMethod:
+                    item.sourceBucket === 'digital_footprint_same_as'
+                      ? 'json_ld_structured'
+                      : 'dom_explicit_label',
+                  credibilityTier: item.subjectVerified ? 'HIGH' : 'MEDIUM',
+                  confidence: item.subjectVerified ? 80 : 65,
                   firstSeenAt: item.firstSeenAt,
                   lastSeenAt: item.lastSeenAt,
                   updatedBy: item.updatedBy,
@@ -1232,6 +1338,59 @@ export async function runContactChannelsBackfill(
                 skipDuplicates: true,
               });
               batchInserted = result.count;
+            }
+
+            // N5 M3：所有承载手机号的 IM（如 WhatsApp/Zalo/Viber 等）改道加密写入 company_contact_number 并带入批次号
+            let batchEncryptedInserted = 0;
+            const batchEncryptedPlanned = numberBearingCandidates.length;
+            if (!options.dryRun && numberBearingCandidates.length > 0) {
+              const domainByCompanyId = new Map(companies.map((c) => [c.id, c.domain ?? null]));
+              const byCompany = new Map<string, PublishedNumberWriteInput[]>();
+              for (const item of numberBearingCandidates) {
+                const domain = domainByCompanyId.get(item.companyId);
+                const fallbackUrl =
+                  item.sourceUrl ??
+                  (domain
+                    ? safeHttpsUrlForSource(`https://${domain.replace(/^https?:\/\//iu, '').replace(/\/.*$/u, '')}/`)
+                    : null);
+                const rawSrcType = normalizeNumberSourceType(item.sourceType);
+                const effectiveSourceType =
+                  fallbackUrl || SOURCE_TYPES_ALLOWING_NULL_URL.has(rawSrcType)
+                    ? rawSrcType
+                    : 'operator';
+                const entry: PublishedNumberWriteInput = {
+                  channel: item.channel as NumberChannelKind,
+                  value: item.value,
+                  attributionScope: item.subjectVerified ? 'COMPANY_HOTLINE' : 'UNVERIFIED',
+                  unassignedReason: item.subjectVerified
+                    ? 'corporate_messaging_number'
+                    : 'unlabelled_body_channel',
+                  labelStatus: 'icon_only',
+                  pageLocation:
+                    item.sourceBucket === 'digital_footprint_same_as' ? 'json_ld' : 'body_text',
+                  sourceType: effectiveSourceType,
+                  ...(fallbackUrl ? { sourceUrl: fallbackUrl } : {}),
+                  attributionMethod: 'whitelist_fallback_quarantine',
+                  credibilityTier: item.subjectVerified ? 'MEDIUM' : 'LOW',
+                  confidence: item.subjectVerified ? 65 : 40,
+                  firstSeenAt: item.firstSeenAt,
+                  lastSeenAt: item.lastSeenAt,
+                  ingestionBatchId: options.runId,
+                  ...(item.updatedBy ? { updatedBy: item.updatedBy } : {}),
+                };
+                const list = byCompany.get(item.companyId) ?? [];
+                list.push(entry);
+                byCompany.set(item.companyId, list);
+              }
+              for (const [compId, nums] of byCompany.entries()) {
+                const upRes = await upsertCompanyPublishedNumbers(tx, {
+                  workspaceId,
+                  companyId: compId,
+                  numbers: nums,
+                  ingestionBatchId: options.runId,
+                });
+                batchEncryptedInserted += upRes.written;
+              }
             }
 
             return {
@@ -1243,6 +1402,8 @@ export async function runContactChannelsBackfill(
               alreadyExists: batchAlreadyExists,
               plannedInsert: toInsert.length,
               inserted: batchInserted,
+              encryptedPlanned: batchEncryptedPlanned,
+              encryptedInserted: batchEncryptedInserted,
               skippedInvalid: batchSkippedInvalid,
               subjectVerifiedTrue: batchVerifiedTrue,
               subjectVerifiedFalse: batchVerifiedFalse,
@@ -1264,6 +1425,8 @@ export async function runContactChannelsBackfill(
         alreadyExists += batchResult.alreadyExists;
         plannedInsert += batchResult.plannedInsert;
         inserted += batchResult.inserted;
+        encryptedPlanned += batchResult.encryptedPlanned;
+        encryptedInserted += batchResult.encryptedInserted;
         skippedInvalid += batchResult.skippedInvalid;
         subjectVerifiedTrue += batchResult.subjectVerifiedTrue;
         subjectVerifiedFalse += batchResult.subjectVerifiedFalse;
@@ -1318,6 +1481,8 @@ export async function runContactChannelsBackfill(
       alreadyExists,
       plannedInsert,
       inserted,
+      encryptedPlanned,
+      encryptedInserted,
       skippedInvalid,
       subjectVerifiedTrue,
       subjectVerifiedFalse,

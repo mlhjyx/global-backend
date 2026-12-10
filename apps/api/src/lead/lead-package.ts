@@ -29,6 +29,8 @@ import {
   type LeadPackageSocialProfile,
   type UnifiedContactMethod,
 } from '../discovery/company-channels';
+import { classifyPhoneFactForRouting } from '../discovery/company-channel-phone-guard';
+import { isPhoneNumberBearingChannelValue } from '../discovery/number-attribution';
 import {
   projectStoredAndFallbackSignals,
   type LeadPackageCompanySignal,
@@ -424,11 +426,35 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const { lei, fda_reg: fdaReg } = extractIdentifiers(attributes);
 
   const companyChannels = (input.companyChannels ?? [])
-    .filter((ch) => ch.status !== 'INVALID' && ch.value.trim().length > 0)
+    .filter((ch) => {
+      if (ch.status === 'INVALID' || ch.value.trim().length === 0) return false;
+      if (ch.channel !== 'phone' && isPhoneNumberBearingChannelValue(ch.channel, ch.value)) {
+        return false;
+      }
+      if (ch.channel === 'phone') {
+        if (
+          ch.phone_type !== 'landline' &&
+          ch.phone_type !== 'toll_free' &&
+          ch.phone_type !== 'voip'
+        ) {
+          return false;
+        }
+        const classified = classifyPhoneFactForRouting(ch.value, {
+          countryHint: input.company.country,
+        });
+        if (!classified.valid || !classified.plaintextSwitchboardAllowed) {
+          return false;
+        }
+      }
+      return true;
+    })
     .map((ch) => Object.freeze({ ...ch }));
   const socialProfiles = input.omitSocials
     ? []
-    : input.socialProfiles ?? extractCompanySocialProfiles(input.contactPoints, input.company.attributes);
+    : (
+        input.socialProfiles ??
+        extractCompanySocialProfiles(input.contactPoints, input.company.attributes)
+      ).filter((sp) => !isPhoneNumberBearingChannelValue(sp.platform, sp.url));
   const unifiedContactMethods = input.omitSocials
     ? Object.freeze([])
     : Object.freeze(
@@ -438,7 +464,21 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
             company: input.company,
             companyChannels,
           })
-        ).map((item) => Object.freeze({ ...item })),
+        )
+          .filter((item) => {
+            if (item.channel !== 'phone' && isPhoneNumberBearingChannelValue(item.channel, item.value)) {
+              return false;
+            }
+            if (item.channel === 'phone') {
+              return (
+                item.phoneType === 'landline' ||
+                item.phoneType === 'toll_free' ||
+                item.phoneType === 'voip'
+              );
+            }
+            return true;
+          })
+          .map((item) => Object.freeze({ ...item })),
       );
   const signals = collectLeadSignals(attributes, input.companySignals, input.company.name);
   const icebreakerSuggestions = input.omitSocials

@@ -5,6 +5,10 @@ import {
   type PhoneNumberType,
 } from 'libphonenumber-js/max';
 import { normalizeCountryValue } from './company-normalization';
+import {
+  normalizeContactPhoneExt,
+  type ContactPhoneType,
+} from './contact-channel-types';
 import { inferCountryFromCcTld } from './domain-country';
 
 /**
@@ -128,6 +132,69 @@ const REJECTED_PHONE_TYPE_REASONS: Readonly<
 
 const PHONE_TRAILING_EXTENSION_RE =
   /(?:;\s*(?:ext|isub|phone-context)=[^;\s]*|\s*(?:(?:ext|ex|extension|app|int|ramal)\.?\s*|x\s*|#\s*)\d{1,6})\s*$/iu;
+
+/** RFC 3966 `;ext=205` 或 `;isub=205` 参数。 */
+const RFC3966_EXT_RE = /;\s*(?:ext|isub)\s*=\s*([0-9]{1,8})\b/iu;
+
+/** 显式分机关键词（末尾）：ext / exts / extension / Durchwahl / DW / App. / int. / interno / ramal / dahili / dah. / wew. / w. / poste / доб. / ต่อ / máy lẻ / nhánh / 内线 / 分机 / x / #（含带点错拼 et.）。 */
+const EXPLICIT_EXT_TAIL_RE =
+  /(?:[,;\s/]*\(\s*|\s*[,;/]\s*|\s+)(?:(?:exts?\.?|extension|ex\.?|et\.|durchwahl|dw\.?|app\.?|int\.?|interno|ramal|dahili|dah\.?|wew\.?|w\.|poste|доб\.?|ต่อ|m[áa]y\s*l[ẻe]|nh[áa]nh|内线|分机)(?:\s*[:.\-–—]\s*|\s*)|(?:x|#)\s*[:.-]?\s*)([0-9]{1,8})(?:\s*[,/]\s*[0-9]{1,8})*\s*\)?\s*$/iu;
+
+/**
+ * 拆分电话主号与显式分机号（支持 RFC 3966 `;ext=` / `%3Bext%3D` 及多语种显式分机关键词）。
+ * 注意：德奥瑞连字符直拨号（如 `+49 89 12345-23`）本身是完整可直拨座机，不会误拆成主号+分机；
+ * 只有出现显式分机词（`DW 23`、`ext. 205`、`App. 14`、`内线 802`、`;ext=205`）时才拆分。
+ */
+export function splitPhoneAndExtension(raw: string): {
+  base: string;
+  phoneExt?: string;
+  isDurchwahlExt?: boolean;
+} {
+  let working = raw.normalize('NFKC').trim();
+  if (!working) return { base: '' };
+  working = working.replace(/^(?:tel|callto)\s*:\s*/iu, '').trim();
+  try {
+    if (/%[0-9a-f]{2}/iu.test(working)) working = decodeURIComponent(working);
+  } catch {
+    // 保持原文
+  }
+
+  let phoneExt: string | undefined;
+  let isDurchwahlExt = false;
+  const rfcMatch = RFC3966_EXT_RE.exec(working);
+  if (rfcMatch) {
+    const ext = normalizeContactPhoneExt(rfcMatch[1]);
+    if (ext && !/^0+$/u.test(ext)) phoneExt = ext;
+    working = working.slice(0, rfcMatch.index).trim();
+  }
+  // 去掉其余 RFC 3966 参数（如 ;phone-context=...），避免混入基础号数字
+  const semiIdx = working.indexOf(';');
+  if (semiIdx > 0) {
+    working = working.slice(0, semiIdx).trim();
+  }
+
+  if (!phoneExt) {
+    const extMatch = EXPLICIT_EXT_TAIL_RE.exec(working);
+    if (extMatch) {
+      const candidateBase = working.slice(0, extMatch.index).trim();
+      const baseDigits = candidateBase.replace(/\D/gu, '');
+      if (baseDigits.length >= 6) {
+        const ext = normalizeContactPhoneExt(extMatch[1]);
+        if (ext && !/^0+$/u.test(ext)) {
+          phoneExt = ext;
+          isDurchwahlExt = /(?:durchwahl|dw\.?)/iu.test(extMatch[0]);
+        }
+        working = candidateBase;
+      }
+    }
+  }
+
+  return {
+    base: working,
+    ...(phoneExt ? { phoneExt } : {}),
+    ...(isDurchwahlExt ? { isDurchwahlExt: true } : {}),
+  };
+}
 
 const CLEAN_PHONE_CHARS_RE = /^[\d+\s().\-–—/]+$/u;
 const MISSING_PLUS_TRUNK_ZERO_RE = /^([1-9]\d{0,2})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*(.+)$/u;
@@ -613,10 +680,8 @@ export function resolveCompanyPhoneCountryHint(args: {
 
 function preparePhoneForParsing(raw: string): string | null {
   if (typeof raw !== 'string') return null;
-  const withoutExt = raw
-    .normalize('NFKC')
-    .trim()
-    .replace(/^(?:tel|callto)\s*:\s*/iu, '')
+  const splitBase = splitPhoneAndExtension(raw).base;
+  const withoutExt = splitBase
     .replace(PHONE_TRAILING_EXTENSION_RE, '')
     .trim();
   const stripped = normalizePhoneBaseForParsing(withoutExt);
@@ -626,6 +691,68 @@ function preparePhoneForParsing(raw: string): string | null {
   const digits = stripped.replace(/\D/gu, '');
   if (digits.length < 7 || digits.length > 15) return null;
   return stripped;
+}
+
+/**
+ * 统一拆分分机并解析基础 E.164（供盲键归一、写端、读视图共用）：
+ * 永远先用 `splitPhoneAndExtension` 拆分 `;ext=` / `ext.` 等显式分机，再走 libphonenumber 解析，
+ * 杜绝 `tel:+4930123456;ext=24` 被吞并成 `+493012345624`。
+ */
+export function parseCanonicalPhoneWithExtension(
+  rawPhone: string,
+  countryHint?: string | null,
+): { readonly e164: string; readonly phoneExt?: string } | null {
+  if (typeof rawPhone !== 'string' || !rawPhone.trim() || rawPhone.length > 160) return null;
+  const { base, phoneExt: rawExt, isDurchwahlExt } = splitPhoneAndExtension(rawPhone);
+  const withoutTrailing = base.replace(PHONE_TRAILING_EXTENSION_RE, '').trim();
+  const cleaned = normalizePhoneBaseForParsing(withoutTrailing);
+  if (!cleaned || !CLEAN_PHONE_CHARS_RE.test(cleaned)) return null;
+  if (cleaned.indexOf('+', 1) !== -1) return null;
+  const digitsOnly = cleaned.replace(/\D/gu, '');
+  if (digitsOnly.length < 7 || digitsOnly.length > 15) return null;
+
+  const hasCountryCode = cleaned.startsWith('+') || MISSING_PLUS_TRUNK_ZERO_RE.test(cleaned);
+  const hint = normalizePhoneCountryHint(countryHint);
+  if (!hasCountryCode && !hint) return null;
+
+  let parsed = parseNormalizedPhoneNumber(cleaned, hint);
+  let effectiveExt = rawExt;
+  const parsedCountry = parsed?.country ?? hint;
+  if (
+    parsed &&
+    effectiveExt &&
+    isDurchwahlExt &&
+    (parsedCountry === 'DE' || parsedCountry === 'AT' || parsedCountry === 'CH')
+  ) {
+    const stemBase = /[-–—/]\s*0\s*$/u.test(cleaned)
+      ? cleaned.replace(/[-–—/]\s*0\s*$/u, '')
+      : cleaned;
+    const recombined = parseNormalizedPhoneNumber(`${stemBase}-${effectiveExt}`, hint);
+    if (recombined && recombined.isPossible() && recombined.number) {
+      parsed = recombined;
+      effectiveExt = undefined;
+    }
+  }
+
+  if (parsed && parsed.isPossible() && parsed.number) {
+    if (parsed.isValid() || cleaned.startsWith('+')) {
+      return {
+        e164: parsed.number,
+        ...(effectiveExt ? { phoneExt: effectiveExt } : {}),
+      };
+    }
+  }
+  // 显式带 `+` 的国际号（已先拆分分机且仅含合法电话字符）允许保底归范，避免测试/新号段在有效号长内丢失；无 `+` 号码仍严格依赖 isValid()
+  if (cleaned.startsWith('+')) {
+    const intlDigits = cleaned.slice(1).replace(/\D/gu, '');
+    if (intlDigits.length >= 7 && intlDigits.length <= 15 && !intlDigits.startsWith('0')) {
+      return {
+        e164: `+${intlDigits}`,
+        ...(effectiveExt ? { phoneExt: effectiveExt } : {}),
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -753,4 +880,182 @@ export function isAllowedCompanyChannelPhone(
   options?: CompanyChannelPhoneCheckOptions,
 ): boolean {
   return evaluateCompanyChannelPhone(rawPhone, options).allowed;
+}
+
+/**
+ * 建议 6 跨空间共享强总机证据集合（仅结构化数据、法定披露页、明确总机标签 3 类强证据允许跨空间共享）。
+ */
+export const STRONG_CROSS_WORKSPACE_SWITCHBOARD_CONTEXTS: ReadonlySet<CompanyChannelPhoneSourceContext> =
+  new Set(['json_ld_org', 'impressum', 'corporate_switchboard_label']);
+
+export type PhoneRoutingRejectReason =
+  | 'invalid_format'
+  | 'missing_country_hint'
+  | 'unparseable'
+  | 'invalid_number'
+  | 'pager'
+  | 'voicemail'
+  | 'premium_rate';
+
+export type PhoneRoutingClassification =
+  | {
+      readonly valid: true;
+      readonly rejectReason: null;
+      readonly reason: null;
+      readonly e164: string;
+      readonly country: CountryCode | null;
+      readonly libPhoneType: PhoneNumberType | null;
+      /** 归一后的展示/保护用 `phone_type`（仅作展示参考与 Step C 加密定级，不决定收不收）。 */
+      readonly contactPhoneType: ContactPhoneType;
+      readonly phoneType: ContactPhoneType;
+      /** Step C：是否满足非手机明文固话性质（`landline`/`toll_free`/`voip`，排除 `mobile` 与 `unknown`）。 */
+      readonly plaintextSwitchboardAllowed: boolean;
+    }
+  | {
+      readonly valid: false;
+      readonly rejectReason: PhoneRoutingRejectReason;
+      readonly reason: PhoneRoutingRejectReason;
+      readonly e164: string | null;
+      readonly country: CountryCode | null;
+      readonly libPhoneType: PhoneNumberType | null;
+      readonly contactPhoneType: 'unknown';
+      readonly phoneType: 'unknown';
+      readonly plaintextSwitchboardAllowed: false;
+    };
+
+/**
+ * N5 建议 7（Step A 合法性分类，废除按手机/座机类型拒收）：
+ *  - 仅拦截格式非法、无国别提示无法解析、无效号段、传呼机、语音信箱与非英企高费率声讯号；
+ *  - **绝不因 `MOBILE` / `PERSONAL_NUMBER` / `FIXED_LINE_OR_MOBILE` / `UAN` / `UNKNOWN` 拒收号码**，
+ *    交由上层按页面证据路由至「挂人（加密）」「明文公司总机」或「官网公布号码加密栏（公司热线 / 未核实）」。
+ */
+export function classifyPhoneFactForRouting(
+  rawPhone: string,
+  options?: {
+    readonly countryHint?: string | null;
+    readonly explicitPhoneType?: ContactPhoneType | null;
+  },
+): PhoneRoutingClassification {
+  const invalid = (
+    rejectReason: PhoneRoutingRejectReason,
+    extra?: {
+      readonly e164?: string | null;
+      readonly country?: CountryCode | null;
+      readonly libPhoneType?: PhoneNumberType | null;
+    },
+  ): PhoneRoutingClassification => ({
+    valid: false,
+    rejectReason,
+    reason: rejectReason,
+    e164: extra?.e164 ?? null,
+    country: extra?.country ?? null,
+    libPhoneType: extra?.libPhoneType ?? null,
+    contactPhoneType: 'unknown',
+    phoneType: 'unknown',
+    plaintextSwitchboardAllowed: false,
+  });
+
+  const cleaned = preparePhoneForParsing(rawPhone);
+  if (!cleaned) return invalid('invalid_format');
+
+  const hasCountryCode = cleaned.startsWith('+') || MISSING_PLUS_TRUNK_ZERO_RE.test(cleaned);
+  const countryHint = normalizePhoneCountryHint(options?.countryHint);
+  if (!hasCountryCode && !countryHint) return invalid('missing_country_hint');
+
+  const parsed = parseNormalizedPhoneNumber(cleaned, countryHint);
+  if (!parsed) return invalid('unparseable');
+
+  const libPhoneType = parsed.getType() ?? null;
+  const country = parsed.country ?? null;
+  const e164 = parsed.number ?? null;
+
+  const isUkBusinessService =
+    libPhoneType === 'PREMIUM_RATE' && isUkBusinessServiceNumber(country, parsed.nationalNumber);
+
+  if (libPhoneType === 'PAGER') return invalid('pager', { e164, country, libPhoneType });
+  if (libPhoneType === 'VOICEMAIL') return invalid('voicemail', { e164, country, libPhoneType });
+  if (libPhoneType === 'PREMIUM_RATE' && !isUkBusinessService) {
+    return invalid('premium_rate', { e164, country, libPhoneType });
+  }
+  if (!parsed.isPossible() || !parsed.isValid()) {
+    return invalid('invalid_number', { e164, country, libPhoneType });
+  }
+
+  let contactPhoneType: ContactPhoneType;
+  if (isUkBusinessService) {
+    contactPhoneType = 'landline';
+  } else if (libPhoneType === 'MOBILE' || libPhoneType === 'PERSONAL_NUMBER') {
+    contactPhoneType = 'mobile';
+  } else if (libPhoneType === 'FIXED_LINE' || libPhoneType === 'SHARED_COST') {
+    contactPhoneType = 'landline';
+  } else if (libPhoneType === 'TOLL_FREE') {
+    contactPhoneType = 'toll_free';
+  } else if (libPhoneType === 'VOIP') {
+    contactPhoneType = 'voip';
+  } else if (
+    options?.explicitPhoneType &&
+    options.explicitPhoneType !== 'unknown'
+  ) {
+    contactPhoneType = options.explicitPhoneType;
+  } else if (libPhoneType === 'UAN') {
+    contactPhoneType = 'unknown';
+  } else {
+    contactPhoneType = 'unknown';
+  }
+
+  // 若调用方已因显式手机词（Cell/Mobile/Handy/Cel）标为 mobile，则无论号段类型如何均按 mobile 加密保护
+  if (options?.explicitPhoneType === 'mobile') {
+    contactPhoneType = 'mobile';
+  }
+
+  const plaintextSwitchboardAllowed =
+    contactPhoneType === 'landline' ||
+    contactPhoneType === 'toll_free' ||
+    contactPhoneType === 'voip';
+
+  return {
+    valid: true,
+    rejectReason: null,
+    reason: null,
+    e164: e164 ?? cleaned,
+    country,
+    libPhoneType,
+    contactPhoneType,
+    phoneType: contactPhoneType,
+    plaintextSwitchboardAllowed,
+  };
+}
+
+/**
+ * N5 建议 6 跨空间共享硬门禁：
+ * 仅允许 3 类强总机证据（`json_ld_org` / `impressum` / `corporate_switchboard_label`）
+ * 且 `libphonenumber-js/max` 明确判为非手机、非混编（`FIXED_LINE` / `TOLL_FREE` / `VOIP` / 英企 084/087 服务号）的电话跨空间共享。
+ * 普通页脚、页头、悬浮窗、多人共用推断、任何手机号、美加墨混编号段（`FIXED_LINE_OR_MOBILE`）及所有 IM 一律禁止跨空间共享。
+ */
+export function isStrongCrossWorkspaceSwitchboardPhone(
+  rawPhone: string,
+  options: {
+    readonly countryHint?: string | null;
+    readonly sourceContext?: CompanyChannelPhoneSourceContext;
+  },
+): boolean {
+  const ctx = options.sourceContext ?? 'unknown';
+  if (!STRONG_CROSS_WORKSPACE_SWITCHBOARD_CONTEXTS.has(ctx)) return false;
+  const cleaned = preparePhoneForParsing(rawPhone);
+  if (!cleaned) return false;
+  const hasCountryCode = cleaned.startsWith('+') || MISSING_PLUS_TRUNK_ZERO_RE.test(cleaned);
+  const countryHint = normalizePhoneCountryHint(options.countryHint);
+  if (!hasCountryCode && !countryHint) return false;
+  const parsed = parseNormalizedPhoneNumber(cleaned, countryHint);
+  if (!parsed || !parsed.isPossible() || !parsed.isValid()) return false;
+  const libType = parsed.getType() ?? null;
+  if (
+    libType === 'FIXED_LINE' ||
+    libType === 'TOLL_FREE' ||
+    libType === 'VOIP' ||
+    libType === 'SHARED_COST'
+  ) {
+    return true;
+  }
+  return libType === 'PREMIUM_RATE' && isUkBusinessServiceNumber(parsed.country ?? null, parsed.nationalNumber);
 }

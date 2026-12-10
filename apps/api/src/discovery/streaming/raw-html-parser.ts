@@ -5,6 +5,7 @@ import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import { COMPANY_CHANNEL_PHONE_SHAPE } from '../company-contact-channel';
 import {
   canonicalizeCompanyChannelPhoneE164,
+  classifyPhoneFactForRouting,
   classifyPhoneLocalContext,
   evaluateCompanyChannelPhone,
   hasFaxPhoneLabel,
@@ -20,6 +21,17 @@ import {
   type CompanyChannelPhoneRejectionCounts,
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
+import type { PublishedNumberWriteInput } from '../company-contact-number';
+import {
+  canonicalizeNumberValueForKey,
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+  mapPhoneSourceContextToPageLocation,
+  normalizeNumberSourceType,
+  sanitizeRawLabel,
+  type NumberChannelKind,
+} from '../number-attribution';
 import {
   decodeObfuscatedEmails,
   extractCfEmails,
@@ -126,6 +138,8 @@ export interface HtmlChannelsAndLinks {
   readonly phones: readonly string[];
   /** 每个已放行公司电话的来源上下文（供下游写库与跨租户缓存保留 B1 上下文判断）。 */
   readonly phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
+  /** N5 M1：每个电话在页面上捕获到的显式标签原文（仅同租户内部流转，严禁进入跨空间缓存）。 */
+  readonly phoneLabels?: Readonly<Record<string, string>>;
   readonly faxes?: readonly string[];
   readonly rejectedPhoneReasons?: CompanyChannelPhoneRejectionCounts;
   readonly socialLinks: readonly string[];
@@ -140,6 +154,8 @@ export interface HtmlChannelsAndLinks {
   }>;
   /** 每个公司级 IM 句柄（key=`${channel}:${value.toLowerCase()}`）的来源上下文。 */
   readonly imHandleContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
+  /** N5 PR-A：仅限同租户加密落表 `company_contact_number` 的公布号码候选（严禁写入跨空间缓存或 attributes）。 */
+  readonly tenantOnlyPublishedNumbers?: readonly PublishedNumberWriteInput[];
   readonly supplierPortalUrl?: string | null;
   readonly hasInquiryForm: boolean;
   readonly contactPageUrl: string | null;
@@ -334,16 +350,29 @@ function extractSwitchboardPhonesAndFaxes(
 ): {
   phones: string[];
   phoneContexts: Record<string, CompanyChannelPhoneSourceContext>;
+  phoneLabels: Record<string, string>;
   faxes: string[];
 } {
-  if (!html) return { phones: [], phoneContexts: {}, faxes: [] };
+  if (!html) return { phones: [], phoneContexts: {}, phoneLabels: {}, faxes: [] };
   const phones: string[] = [];
   const phoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const phoneLabels: Record<string, string> = {};
   const faxes: string[] = [];
   const seenPhones = new Set<string>();
   const seenFaxes = new Set<string>();
   const isImpressumPage = options?.isImpressumPage === true;
   const sourcePath = options?.sourcePath ?? 'raw_html_switchboard';
+
+  const extractCleanPhoneLabel = (rawPrefix?: string): string | undefined => {
+    if (!rawPrefix) return undefined;
+    // 取紧邻号码前最后一段标签短语（跳过长句子）
+    const tail = rawPrefix.split(/[\n|·•;]+/u).pop() ?? rawPrefix;
+    const cleaned = sanitizeRawLabel(tail);
+    if (!cleaned || cleaned.length > 64) return undefined;
+    if (/^\+?\d[\d\s().\-/]*$/u.test(cleaned)) return undefined;
+    if (/https?:\/\//iu.test(cleaned)) return undefined;
+    return cleaned;
+  };
 
   const pushFax = (raw: string) => {
     const norm = normalizeSwitchboardPhoneValue(raw);
@@ -357,6 +386,7 @@ function extractSwitchboardPhonesAndFaxes(
   const pushSwitchboardPhone = (
     raw: string,
     sourceContext: CompanyChannelPhoneSourceContext,
+    rawLabelPrefix?: string,
   ) => {
     const norm = normalizeSwitchboardPhoneValue(raw, countryHint);
     if (!norm) return;
@@ -377,6 +407,10 @@ function extractSwitchboardPhonesAndFaxes(
       return;
     }
     recordPhoneContext(phoneContexts, stored, sourceContext);
+    const cleanedLabel = extractCleanPhoneLabel(rawLabelPrefix);
+    if (cleanedLabel && !phoneLabels[stored]) {
+      phoneLabels[stored] = cleanedLabel;
+    }
     if (seenPhones.has(key) || phones.length >= 15) {
       return;
     }
@@ -392,7 +426,7 @@ function extractSwitchboardPhonesAndFaxes(
       .slice(0, MAX_GROUP_NARRATIVE_HTML_CHARS);
     const { document } = parseHTML(bounded);
     const root = document.body ?? document.documentElement;
-    if (!root) return { phones, phoneContexts, faxes };
+    if (!root) return { phones, phoneContexts, phoneLabels, faxes };
 
     const HEADER_TAGS = new Set(['header']);
     const HEADER_ROLES = new Set(['banner']);
@@ -766,7 +800,7 @@ function extractSwitchboardPhonesAndFaxes(
               fromCorporateHeading: headingKind === 'corporate_phone',
             });
             if (positiveCtx) {
-              pushSwitchboardPhone(m.normalized, positiveCtx);
+              pushSwitchboardPhone(m.normalized, positiveCtx, localPrefix);
             }
           }
         }
@@ -807,21 +841,22 @@ function extractSwitchboardPhonesAndFaxes(
             fromCorporateHeading: headingKind === 'corporate_phone',
           });
           if (positiveCtx) {
-            pushSwitchboardPhone(hrefNorm, positiveCtx);
+            pushSwitchboardPhone(hrefNorm, positiveCtx, localPrefix);
           }
         }
       }
     }
   } catch {
-    return { phones, phoneContexts, faxes };
+    return { phones, phoneContexts, phoneLabels, faxes };
   }
 
-  return { phones, phoneContexts, faxes };
+  return { phones, phoneContexts, phoneLabels, faxes };
 }
 
 export interface ExtractedCompanyChannelPhonesResult {
   readonly phones: readonly string[];
   readonly phoneContexts: Readonly<Record<string, CompanyChannelPhoneSourceContext>>;
+  readonly phoneLabels?: Readonly<Record<string, string>>;
   readonly faxes: readonly string[];
   readonly rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts;
 }
@@ -1038,14 +1073,18 @@ export function extractCompanyChannelPhonesFromHtml(
     15,
   );
   const dedupedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const dedupedPhoneLabels: Record<string, string> = {};
   for (const phone of dedupedPhones) {
     const ctx = mergedPhoneContexts[phone];
     if (ctx) dedupedPhoneContexts[phone] = ctx;
+    const lbl = switchboard.phoneLabels[phone];
+    if (lbl) dedupedPhoneLabels[phone] = lbl;
   }
 
   return {
     phones: dedupedPhones,
     phoneContexts: dedupedPhoneContexts,
+    ...(Object.keys(dedupedPhoneLabels).length > 0 ? { phoneLabels: dedupedPhoneLabels } : {}),
     faxes: dedupedFaxes,
     rejectedPhoneReasons,
   };
@@ -1482,19 +1521,134 @@ export function extractHtmlChannelsAndLinks(
     precomputedSvgPhones: svgContacts?.phones ?? [],
     rejectedCounts: rejectedPhoneReasons,
   });
+  const pageKind: 'impressum' | 'contact_page' | 'homepage' = IMPRESSUM_PATH_RE.test(pageUrl)
+    ? 'impressum'
+    : CONTACT_PATH_RE.test(pageUrl)
+      ? 'contact_page'
+      : 'homepage';
+  const pageSourceType = normalizeNumberSourceType(pageKind);
   const structured = extractStructuredChannelsAndPeopleFromHtml({
     html,
     pageUrl,
     companyDomain: domain,
     countryHint: effectiveCountryHint,
     sourceOrigin: 'own_website',
+    pageKind,
   });
-  const allPhones: string[] = [...phoneExtract.phones];
-  const mergedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {
-    ...phoneExtract.phoneContexts,
+  const allPhones: string[] = [];
+  const mergedPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const mergedPhoneLabels: Record<string, string> = {};
+  const seenPhones = new Set<string>();
+  const publishedNumbers: PublishedNumberWriteInput[] = [];
+  const publishedIndexByKey = new Map<string, number>();
+
+  const pushPublishedNumber = (item: PublishedNumberWriteInput) => {
+    const key =
+      item.channel === 'phone'
+        ? `phone:${canonicalizeNumberValueForKey('phone', item.value)}|${item.phoneExt ?? ''}`
+        : `${item.channel}:${canonicalizeNumberValueForKey(item.channel, item.value)}`;
+    const existingIdx = publishedIndexByKey.get(key);
+    if (existingIdx === undefined) {
+      if (publishedNumbers.length >= 64) return;
+      publishedIndexByKey.set(key, publishedNumbers.length);
+      publishedNumbers.push(item);
+      return;
+    }
+    const prev = publishedNumbers[existingIdx]!;
+    if (item.attributionScope === 'COMPANY_HOTLINE' && prev.attributionScope !== 'COMPANY_HOTLINE') {
+      publishedNumbers[existingIdx] = item;
+    } else if (item.attributionScope === prev.attributionScope) {
+      // N5 M1：绝不用 no_label_on_page 压掉显式页面标签；若新条目带显式标签则补齐
+      if (
+        prev.labelStatus !== 'explicit_label' &&
+        item.labelStatus === 'explicit_label' &&
+        item.rawLabel
+      ) {
+        publishedNumbers[existingIdx] = {
+          ...prev,
+          ...(item.confidence > prev.confidence ? item : {}),
+          labelStatus: 'explicit_label',
+          rawLabel: item.rawLabel,
+        };
+      } else if (item.confidence > prev.confidence) {
+        publishedNumbers[existingIdx] = {
+          ...prev,
+          ...item,
+          ...(prev.labelStatus === 'explicit_label' && prev.rawLabel && item.labelStatus !== 'explicit_label'
+            ? { labelStatus: 'explicit_label' as const, rawLabel: prev.rawLabel }
+            : {}),
+        };
+      }
+    }
   };
-  const seenPhones = new Set<string>(allPhones);
-  const allSocials: string[] = [...jsonLd.socialLinks, ...structured.companySocialLinks];
+
+  for (const rawPhone of phoneExtract.phones) {
+    const ctx = phoneExtract.phoneContexts[rawPhone];
+    const fact = classifyPhoneFactForRouting(rawPhone, { countryHint: effectiveCountryHint });
+    if (!fact.valid) continue;
+    const stored = fact.e164;
+    const capturedLabel = sanitizeRawLabel(
+      phoneExtract.phoneLabels?.[rawPhone] ?? phoneExtract.phoneLabels?.[stored],
+    );
+    if (fact.phoneType === 'mobile' || fact.phoneType === 'unknown') {
+      const isCorpCtx = isCorporatePhoneSourceContext(ctx);
+      const scope = isCorpCtx ? 'COMPANY_HOTLINE' : 'UNVERIFIED';
+      const method =
+        ctx === 'json_ld_org'
+          ? 'json_ld_structured'
+          : isCorpCtx
+            ? 'dom_explicit_label'
+            : 'whitelist_fallback_quarantine';
+      const labelStatus = capturedLabel ? ('explicit_label' as const) : ('no_label_on_page' as const);
+      const pageLocation = mapPhoneSourceContextToPageLocation(ctx, pageSourceType);
+      const cred = computeCredibilityForScope({
+        scope,
+        attributionMethod: method,
+        pageLocation,
+        labelStatus,
+      });
+      pushPublishedNumber({
+        channel: 'phone',
+        value: stored,
+        phoneType: fact.phoneType,
+        attributionScope: scope,
+        unassignedReason: isCorpCtx ? 'corporate_mobile' : 'unlabelled_body_channel',
+        labelStatus,
+        ...(capturedLabel ? { rawLabel: capturedLabel } : {}),
+        pageLocation,
+        sourceType: pageSourceType,
+        sourceUrl: pageUrl,
+        attributionMethod: method,
+        credibilityTier: cred.credibilityTier,
+        confidence: cred.confidence,
+      });
+      continue;
+    }
+    if (!seenPhones.has(stored)) {
+      seenPhones.add(stored);
+      allPhones.push(stored);
+    }
+    if (ctx) {
+      recordPhoneContext(mergedPhoneContexts, stored, ctx);
+    }
+    if (capturedLabel && !mergedPhoneLabels[stored]) {
+      mergedPhoneLabels[stored] = capturedLabel;
+    }
+  }
+
+  const allSocials: string[] = [...jsonLd.socialLinks, ...structured.companySocialLinks].filter(
+    (link) => {
+      const classified = classifyCompanyChannelUrl(link, { countryHint: effectiveCountryHint });
+      if (
+        classified &&
+        isNumberChannelKind(classified.channel) &&
+        isPhoneNumberBearingChannelValue(classified.channel, classified.value)
+      ) {
+        return false;
+      }
+      return true;
+    },
+  );
   const whatsappNumbers: string[] = [];
   const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
   const seenWa = new Set<string>();
@@ -1519,7 +1673,8 @@ export function extractHtmlChannelsAndLinks(
     if (
       ch.channel === 'phone' &&
       ch.phoneSourceContext === 'floating_widget' &&
-      ch.phoneType !== 'mobile'
+      ch.phoneType !== 'mobile' &&
+      ch.phoneType !== 'unknown'
     ) {
       if (!seenPhones.has(ch.value)) {
         seenPhones.add(ch.value);
@@ -1530,6 +1685,28 @@ export function extractHtmlChannelsAndLinks(
       }
     } else if (ch.channel === 'whatsapp') {
       if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) continue;
+      // 全号码加密档：仅非号码型官方短链（wa.me/message/...）留在明文 whatsappNumbers，号码型走加密 publishedNumbers
+      if (isPhoneNumberBearingChannelValue('whatsapp', ch.value)) {
+        const cred = computeCredibilityForScope({
+          scope: 'COMPANY_HOTLINE',
+          attributionMethod: ch.attributionMethod ?? 'dom_explicit_label',
+        });
+        pushPublishedNumber({
+          channel: 'whatsapp',
+          value: ch.value,
+          attributionScope: 'COMPANY_HOTLINE',
+          unassignedReason: 'corporate_messaging_number',
+          labelStatus: ch.labelStatus ?? 'icon_only',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+          pageLocation: ch.pageLocation ?? 'document_footer',
+          sourceType: pageSourceType,
+          sourceUrl: ch.sourceUrl ?? pageUrl,
+          attributionMethod: ch.attributionMethod ?? 'dom_explicit_label',
+          credibilityTier: ch.credibilityTier ?? cred.credibilityTier,
+          confidence: ch.confidence ?? cred.confidence,
+        });
+        continue;
+      }
       recordMsgCtx(whatsappContexts, ch.value, ch.messagingSourceContext);
       if (!seenWa.has(ch.value)) {
         seenWa.add(ch.value);
@@ -1544,11 +1721,138 @@ export function extractHtmlChannelsAndLinks(
       ch.channel === 'kakao'
     ) {
       if (!isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) continue;
+      if (isPhoneNumberBearingChannelValue(ch.channel, ch.value)) {
+        const cred = computeCredibilityForScope({
+          scope: 'COMPANY_HOTLINE',
+          attributionMethod: ch.attributionMethod ?? 'dom_explicit_label',
+        });
+        pushPublishedNumber({
+          channel: ch.channel,
+          value: ch.value,
+          attributionScope: 'COMPANY_HOTLINE',
+          unassignedReason: 'corporate_messaging_number',
+          labelStatus: ch.labelStatus ?? 'icon_only',
+          ...(ch.labelStatus === 'explicit_label' && ch.rawLabel ? { rawLabel: ch.rawLabel } : {}),
+          pageLocation: ch.pageLocation ?? 'document_footer',
+          sourceType: pageSourceType,
+          sourceUrl: ch.sourceUrl ?? pageUrl,
+          attributionMethod: ch.attributionMethod ?? 'dom_explicit_label',
+          credibilityTier: ch.credibilityTier ?? cred.credibilityTier,
+          confidence: ch.confidence ?? cred.confidence,
+        });
+        continue;
+      }
       const imKey = `${ch.channel}:${ch.value.toLowerCase()}`;
       recordMsgCtx(imHandleContexts, imKey, ch.messagingSourceContext);
       if (!seenIm.has(imKey)) {
         seenIm.add(imKey);
         imHandles.push({ channel: ch.channel, value: ch.value });
+      }
+    }
+  }
+
+  // 合入统一抽取器产出的加密公布号码栏候选（公司热线手机、按手机号开的 IM、正文未核实号码）
+  for (const pn of structured.publishedNumbers ?? []) {
+    if (pn.channel === 'phone' && !pn.phoneExt && seenPhones.has(pn.value)) continue;
+    pushPublishedNumber({
+      channel: pn.channel,
+      value: pn.value,
+      ...(pn.phoneType ? { phoneType: pn.phoneType } : {}),
+      ...(pn.phoneExt ? { phoneExt: pn.phoneExt } : {}),
+      attributionScope: pn.attributionScope,
+      unassignedReason: pn.unassignedReason,
+      labelStatus: pn.labelStatus,
+      ...(pn.labelStatus === 'explicit_label' && pn.rawLabel ? { rawLabel: pn.rawLabel } : {}),
+      pageLocation: pn.pageLocation,
+      sourceType: pageSourceType,
+      sourceUrl: pn.sourceUrl ?? pageUrl,
+      attributionMethod: pn.attributionMethod,
+      credibilityTier: pn.credibilityTier,
+      confidence: pn.confidence,
+    });
+  }
+
+  // L1 流式层不直接创建个人联系人，将结构化人员卡片里抽到的有效电话与号码型 IM 暂存加密表 UNVERIFIED，
+  // 待 L2 人员发现跑通后由 promotePublishedNumbersForContact 自动晋升并继承 first_seen_at。
+  const l1FallbackCred = computeCredibilityForScope({
+    scope: 'UNVERIFIED',
+    attributionMethod: 'whitelist_fallback_quarantine',
+  });
+  for (const person of structured.people) {
+    if (person.phone && (!seenPhones.has(person.phone) || person.phoneExt)) {
+      pushPublishedNumber({
+        channel: 'phone',
+        value: person.phone,
+        phoneType: person.phoneType ?? 'unknown',
+        ...(person.phoneExt ? { phoneExt: person.phoneExt } : {}),
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: person.phoneLabelStatus ?? 'no_label_on_page',
+        ...(person.phoneLabelStatus === 'explicit_label' && person.phoneRawLabel
+          ? { rawLabel: person.phoneRawLabel }
+          : {}),
+        pageLocation: person.phonePageLocation ?? 'person_card',
+        sourceType: pageSourceType,
+        sourceUrl: person.sourcePage || pageUrl,
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: l1FallbackCred.credibilityTier,
+        confidence: l1FallbackCred.confidence,
+      });
+    }
+    for (const ap of person.additionalPhones ?? []) {
+      if (!seenPhones.has(ap.value) || ap.phoneExt) {
+        pushPublishedNumber({
+          channel: 'phone',
+          value: ap.value,
+          phoneType: ap.phoneType ?? 'unknown',
+          ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: ap.labelStatus ?? 'no_label_on_page',
+          ...(ap.labelStatus === 'explicit_label' && ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
+          pageLocation: ap.pageLocation ?? 'person_card',
+          sourceType: pageSourceType,
+          sourceUrl: person.sourcePage || pageUrl,
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: l1FallbackCred.credibilityTier,
+          confidence: l1FallbackCred.confidence,
+        });
+      }
+    }
+    if (person.whatsapp && isPhoneNumberBearingChannelValue('whatsapp', person.whatsapp)) {
+      pushPublishedNumber({
+        channel: 'whatsapp',
+        value: person.whatsapp,
+        attributionScope: 'UNVERIFIED',
+        unassignedReason: 'whitelist_fallback',
+        labelStatus: person.whatsappLabelStatus ?? 'icon_only',
+        ...(person.whatsappLabelStatus === 'explicit_label' && person.whatsappRawLabel
+          ? { rawLabel: person.whatsappRawLabel }
+          : {}),
+        pageLocation: person.whatsappPageLocation ?? 'person_card',
+        sourceType: pageSourceType,
+        sourceUrl: person.sourcePage || pageUrl,
+        attributionMethod: 'whitelist_fallback_quarantine',
+        credibilityTier: l1FallbackCred.credibilityTier,
+        confidence: l1FallbackCred.confidence,
+      });
+    }
+    for (const pt of person.additionalPoints ?? []) {
+      if (isNumberChannelKind(pt.type) && isPhoneNumberBearingChannelValue(pt.type, pt.value)) {
+        pushPublishedNumber({
+          channel: pt.type as NumberChannelKind,
+          value: pt.value,
+          attributionScope: 'UNVERIFIED',
+          unassignedReason: 'whitelist_fallback',
+          labelStatus: pt.labelStatus ?? 'icon_only',
+          ...(pt.labelStatus === 'explicit_label' && pt.rawLabel ? { rawLabel: pt.rawLabel } : {}),
+          pageLocation: pt.pageLocation ?? 'person_card',
+          sourceType: pageSourceType,
+          sourceUrl: person.sourcePage || pageUrl,
+          attributionMethod: 'whitelist_fallback_quarantine',
+          credibilityTier: l1FallbackCred.credibilityTier,
+          confidence: l1FallbackCred.confidence,
+        });
       }
     }
   }
@@ -1681,6 +1985,9 @@ export function extractHtmlChannelsAndLinks(
     ...(Object.keys(mergedPhoneContexts).length > 0
       ? { phoneContexts: mergedPhoneContexts }
       : {}),
+    ...(Object.keys(mergedPhoneLabels).length > 0
+      ? { phoneLabels: mergedPhoneLabels }
+      : {}),
     ...(phoneExtract.faxes.length > 0 ? { faxes: [...phoneExtract.faxes] } : {}),
     ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
     socialLinks: uniqueCapped(allSocials, 20),
@@ -1688,6 +1995,9 @@ export function extractHtmlChannelsAndLinks(
     ...(Object.keys(whatsappContexts).length > 0 ? { whatsappContexts } : {}),
     ...(imHandles.length > 0 ? { imHandles: imHandles.slice(0, 12) } : {}),
     ...(Object.keys(imHandleContexts).length > 0 ? { imHandleContexts } : {}),
+    ...(publishedNumbers.length > 0
+      ? { tenantOnlyPublishedNumbers: publishedNumbers }
+      : {}),
     ...(structured.supplierPortalUrls[0]
       ? { supplierPortalUrl: structured.supplierPortalUrls[0] }
       : {}),

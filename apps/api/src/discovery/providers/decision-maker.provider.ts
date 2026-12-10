@@ -22,6 +22,13 @@ import {
 } from './contact-quality-filter';
 import { cleanDiscoveredContactTitle, inferTitleFromPageContext } from './team-context-title';
 import type { ContactPhoneType } from '../contact-channel-types';
+import type { PublishedNumberWriteInput } from '../company-contact-number';
+import { safePageUrl } from '../impressum/collect-company-channels';
+import {
+  normalizeNumberSourceType,
+  type NumberLabelStatus,
+  type NumberPageLocation,
+} from '../number-attribution';
 import type {
   PersonAdditionalPointType,
   StructuredPersonCard,
@@ -212,13 +219,25 @@ export interface DecisionMakerContact {
   phone?: string;
   phoneType?: ContactPhoneType;
   phoneExt?: string;
+  phoneAlsoCompanyHotline?: boolean;
+  phonePageLocation?: NumberPageLocation;
+  phoneLabelStatus?: NumberLabelStatus;
+  phoneRawLabel?: string;
   additionalPhones?: readonly StructuredPersonPhone[];
   whatsapp?: string;
+  whatsappAlsoCompanyHotline?: boolean;
+  whatsappPageLocation?: NumberPageLocation;
+  whatsappLabelStatus?: NumberLabelStatus;
+  whatsappRawLabel?: string;
   linkedin?: string;
   xing?: string;
   additionalPoints?: ReadonlyArray<{
     readonly type: PersonAdditionalPointType;
     readonly value: string;
+    readonly alsoCompanyHotline?: boolean;
+    readonly pageLocation?: NumberPageLocation;
+    readonly labelStatus?: NumberLabelStatus;
+    readonly rawLabel?: string;
   }>;
   department?: string;
   seniority?: string;
@@ -297,6 +316,7 @@ export class DecisionMakerProvider {
       personModelCollector?: {
         claimedPhoneE164s: Set<string>;
         claimedChannelKeys: Set<string>;
+        publishedNumbers: PublishedNumberWriteInput[];
         diagnostics: Record<string, number>;
       };
     },
@@ -425,6 +445,28 @@ export class DecisionMakerProvider {
         }
         for (const k of outcome.claimedPersonalChannelKeys) {
           sellerContext.personModelCollector.claimedChannelKeys.add(k);
+        }
+        const safeUrl = safePageUrl(pageUrl);
+        const pageSourceType = normalizeNumberSourceType(pageKind);
+        for (const pn of outcome.publishedNumbers) {
+          const pnUrl = safePageUrl(pn.sourceUrl ?? pageUrl) ?? safeUrl;
+          if (!pnUrl) continue;
+          sellerContext.personModelCollector.publishedNumbers.push({
+            channel: pn.channel,
+            value: pn.value,
+            ...(pn.phoneType ? { phoneType: pn.phoneType } : {}),
+            ...(pn.phoneExt ? { phoneExt: pn.phoneExt } : {}),
+            attributionScope: pn.attributionScope,
+            unassignedReason: pn.unassignedReason,
+            labelStatus: pn.labelStatus,
+            ...(pn.labelStatus === 'explicit_label' && pn.rawLabel ? { rawLabel: pn.rawLabel } : {}),
+            pageLocation: pn.pageLocation,
+            sourceType: pageSourceType,
+            sourceUrl: pnUrl,
+            attributionMethod: pn.attributionMethod,
+            credibilityTier: pn.credibilityTier,
+            confidence: pn.confidence,
+          });
         }
         const diag = sellerContext.personModelCollector.diagnostics;
         if (outcome.telemetry.dispatchedChunks > 0) {
@@ -722,8 +764,32 @@ export class DecisionMakerProvider {
         phone: primaryPhone,
         ...(primaryPhone && primaryPhoneType ? { phoneType: primaryPhoneType } : {}),
         ...(primaryPhone && primaryPhoneExt ? { phoneExt: primaryPhoneExt } : {}),
+        ...(primaryPhone && outcomeCard?.phoneAlsoCompanyHotline
+          ? { phoneAlsoCompanyHotline: true }
+          : {}),
+        ...(primaryPhone && outcomeCard?.phonePageLocation
+          ? { phonePageLocation: outcomeCard.phonePageLocation }
+          : {}),
+        ...(primaryPhone && outcomeCard?.phoneLabelStatus
+          ? { phoneLabelStatus: outcomeCard.phoneLabelStatus }
+          : {}),
+        ...(primaryPhone && outcomeCard?.phoneRawLabel
+          ? { phoneRawLabel: outcomeCard.phoneRawLabel }
+          : {}),
         ...(additionalPhones.length > 0 ? { additionalPhones } : {}),
         ...(outcomeCard?.whatsapp ? { whatsapp: outcomeCard.whatsapp } : {}),
+        ...(outcomeCard?.whatsapp && outcomeCard.whatsappAlsoCompanyHotline
+          ? { whatsappAlsoCompanyHotline: true }
+          : {}),
+        ...(outcomeCard?.whatsapp && outcomeCard.whatsappPageLocation
+          ? { whatsappPageLocation: outcomeCard.whatsappPageLocation }
+          : {}),
+        ...(outcomeCard?.whatsapp && outcomeCard.whatsappLabelStatus
+          ? { whatsappLabelStatus: outcomeCard.whatsappLabelStatus }
+          : {}),
+        ...(outcomeCard?.whatsapp && outcomeCard.whatsappRawLabel
+          ? { whatsappRawLabel: outcomeCard.whatsappRawLabel }
+          : {}),
         ...(outcomeCard?.linkedin ? { linkedin: outcomeCard.linkedin } : {}),
         ...(outcomeCard?.xing ? { xing: outcomeCard.xing } : {}),
         ...(outcomeCard?.additionalPoints?.length ? { additionalPoints: outcomeCard.additionalPoints } : {}),
@@ -793,8 +859,24 @@ export class DecisionMakerProvider {
         ...(card.phone ? { phone: card.phone } : {}),
         ...(card.phone && card.phoneType ? { phoneType: card.phoneType } : {}),
         ...(card.phone && card.phoneExt ? { phoneExt: card.phoneExt } : {}),
+        ...(card.phone && card.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+        ...(card.phone && card.phonePageLocation ? { phonePageLocation: card.phonePageLocation } : {}),
+        ...(card.phone && card.phoneLabelStatus ? { phoneLabelStatus: card.phoneLabelStatus } : {}),
+        ...(card.phone && card.phoneRawLabel ? { phoneRawLabel: card.phoneRawLabel } : {}),
         ...(card.additionalPhones?.length ? { additionalPhones: card.additionalPhones } : {}),
         ...(card.whatsapp ? { whatsapp: card.whatsapp } : {}),
+        ...(card.whatsapp && card.whatsappAlsoCompanyHotline
+          ? { whatsappAlsoCompanyHotline: true }
+          : {}),
+        ...(card.whatsapp && card.whatsappPageLocation
+          ? { whatsappPageLocation: card.whatsappPageLocation }
+          : {}),
+        ...(card.whatsapp && card.whatsappLabelStatus
+          ? { whatsappLabelStatus: card.whatsappLabelStatus }
+          : {}),
+        ...(card.whatsapp && card.whatsappRawLabel
+          ? { whatsappRawLabel: card.whatsappRawLabel }
+          : {}),
         ...(card.linkedin ? { linkedin: card.linkedin } : {}),
         ...(card.xing ? { xing: card.xing } : {}),
         ...(card.additionalPoints?.length ? { additionalPoints: card.additionalPoints } : {}),
@@ -1356,16 +1438,28 @@ export class DecisionMakerProvider {
         phone: p.phone,
         ...(p.phoneType ? { phoneType: p.phoneType } : {}),
         ...(p.phoneExt ? { phoneExt: p.phoneExt } : {}),
+        ...(p.phoneAlsoCompanyHotline ? { phoneAlsoCompanyHotline: true } : {}),
+        ...(p.phonePageLocation ? { phonePageLocation: p.phonePageLocation } : {}),
+        ...(p.phoneLabelStatus ? { phoneLabelStatus: p.phoneLabelStatus } : {}),
+        ...(p.phoneRawLabel ? { phoneRawLabel: p.phoneRawLabel } : {}),
         ...(p.additionalPhones?.length
           ? {
               additionalPhones: p.additionalPhones.map((ap) => ({
                 value: ap.value,
                 phoneType: ap.phoneType,
                 ...(ap.phoneExt ? { phoneExt: ap.phoneExt } : {}),
+                ...(ap.alsoCompanyHotline ? { alsoCompanyHotline: true } : {}),
+                ...(ap.pageLocation ? { pageLocation: ap.pageLocation } : {}),
+                ...(ap.labelStatus ? { labelStatus: ap.labelStatus } : {}),
+                ...(ap.rawLabel ? { rawLabel: ap.rawLabel } : {}),
               })),
             }
           : {}),
         ...(p.whatsapp ? { whatsapp: p.whatsapp } : {}),
+        ...(p.whatsappAlsoCompanyHotline ? { whatsappAlsoCompanyHotline: true } : {}),
+        ...(p.whatsappPageLocation ? { whatsappPageLocation: p.whatsappPageLocation } : {}),
+        ...(p.whatsappLabelStatus ? { whatsappLabelStatus: p.whatsappLabelStatus } : {}),
+        ...(p.whatsappRawLabel ? { whatsappRawLabel: p.whatsappRawLabel } : {}),
         ...(p.linkedin ? { linkedin: p.linkedin } : {}),
         ...(p.xing ? { xing: p.xing } : {}),
         ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
@@ -1446,6 +1540,7 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
     const personModelCollector = {
       claimedPhoneE164s: new Set<string>(),
       claimedChannelKeys: new Set<string>(),
+      publishedNumbers: [] as PublishedNumberWriteInput[],
       diagnostics: {} as Record<string, number>,
     };
     const people = await this.inner.findDecisionMakers(
@@ -1472,6 +1567,9 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
     return {
       contacts: DecisionMakerProvider.toContactRecords(people),
       costCents: 0,
+      ...(personModelCollector.publishedNumbers.length > 0
+        ? { publishedNumbers: personModelCollector.publishedNumbers }
+        : {}),
       ...(Object.keys(personModelCollector.diagnostics).length > 0
         ? { diagnostics: personModelCollector.diagnostics }
         : {}),

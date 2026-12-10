@@ -2359,6 +2359,7 @@ model CanonicalCompany {
   contacts                CanonicalContact[]
   companyContactPoints    CompanyContactPoint[]
   companyContactChannels  CompanyContactChannel[]
+  contactNumbers          CompanyContactNumber[]
   channelSightings        CompanyChannelSighting[]
   leads                   Lead[]
   sourceAttributions      DiscoverySourceCompanyAttribution[]
@@ -2424,19 +2425,21 @@ model CanonicalContact {
   acquisitionMethod  String?   @map("acquisition_method") @db.VarChar(32)
   identityConfidence Int?      @map("identity_confidence") @db.SmallInt
   affiliationStatus  String?   @map("affiliation_status") @db.VarChar(24)
-  roleStatus         String?   @map("role_status") @db.VarChar(24)
+  roleStatus         String    @default("UNKNOWN_NEEDS_ENRICH") @map("role_status") @db.VarChar(24)
   buyingRole         String?   @map("buying_role") @db.VarChar(32)
   /// 租户级确定性盲索引（bi:v2:<activeKeyId>:<hmac>）；换钥后跨公司匹配须用 blindContactKeyCandidates 或随换钥重算（DC2/DC6）。
   personClusterKey   String?   @map("person_cluster_key")
 
   company               CanonicalCompany              @relation(fields: [companyId], references: [id], onDelete: Cascade)
   contactPoints         ContactPoint[]
+  contactNumbers        CompanyContactNumber[]
   enrichmentAttempts    ContactEnrichmentAttempt[]
   pointOwnershipReviews ContactPointOwnershipReview[]
   registryObservations  ContactRegistryObservation[]
 
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_contact_workspace_id_id_key")
+  @@unique([workspaceId, companyId, id], map: "canonical_contact_workspace_company_id_key")
   @@index([workspaceId])
   @@index([companyId])
   @@index([workspaceId, personClusterKey], map: "canonical_contact_workspace_person_cluster_key_idx")
@@ -2473,11 +2476,18 @@ model ContactPoint {
   verificationProvider    String?   @map("verification_provider") // smtp_self | millionverifier | … | operator | legacy_unclassified
   confidence              Int?      @db.SmallInt
   domainBlindKey          String?   @map("domain_blind_key") // bi:v1:<hmac> | bi:v2:<keyId>:<hmac>；按域聚合，不落明文域
+  firstSeenAt             DateTime  @default(now()) @map("first_seen_at")
   lastSeenAt              DateTime  @default(now()) @map("last_seen_at")
   nextReverifyAt          DateTime? @map("next_reverify_at")
   validSince              DateTime? @map("valid_since")
   phoneType               String?   @map("phone_type") // mobile | landline | voip | toll_free | unknown
   phoneExt                String?   @map("phone_ext") @db.VarChar(16)
+  alsoCompanyHotline      Boolean   @default(false) @map("also_company_hotline")
+  labelStatus             String    @default("legacy_backfill") @map("label_status") @db.VarChar(24)
+  rawLabel                String?   @map("raw_label")
+  pageLocation            String    @default("legacy_backfill") @map("page_location") @db.VarChar(32)
+  attributionMethod       String    @default("legacy_backfill") @map("attribution_method") @db.VarChar(32)
+  credibilityTier         String    @default("MEDIUM") @map("credibility_tier") @db.VarChar(16)
   lastVerificationEventId String?   @map("last_verification_event_id") @db.Uuid
 
   contact            CanonicalContact                @relation(fields: [contactId], references: [id], onDelete: Cascade)
@@ -2622,11 +2632,68 @@ model CompanyContactChannel {
   lastSeenAt         DateTime @default(now()) @map("last_seen_at")
   updatedBy          String?  @map("updated_by")
   backfillBatchId    String?  @map("backfill_batch_id") @db.VarChar(128)
+  labelStatus        String   @default("legacy_backfill") @map("label_status") @db.VarChar(24)
+  rawLabel           String?  @map("raw_label") @db.VarChar(160)
+  pageLocation       String   @default("legacy_backfill") @map("page_location") @db.VarChar(32)
+  attributionMethod  String   @default("legacy_backfill") @map("attribution_method") @db.VarChar(32)
+  credibilityTier    String   @default("MEDIUM") @map("credibility_tier") @db.VarChar(16)
+  confidence         Int      @default(75) @db.SmallInt
 
   company CanonicalCompany @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_channel_company_fkey")
 
   @@unique([workspaceId, companyId, channel, value], map: "company_contact_channel_identity_key")
   @@map("company_contact_channel")
+}
+
+/// N5 PR-A（建议 5 目标统一号码表，第一步承接「官网公布号码」加密栏）：
+/// 一个号码一条记录，带齐 7 项归属信息；所有手机号、个人号、未核实号及号码型 IM 强制租户 HKDF enc:v2: 加密且禁止跨空间共享；
+/// 仅 3 类强总机证据的非手机公司固话允许明文与跨空间共享；整空间注销清理（purge_workspace_tenant_data_v1）物理覆盖本表。
+model CompanyContactNumber {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId             String    @map("workspace_id") @db.Uuid
+  companyId               String    @map("company_id") @db.Uuid
+  channel                 String    @db.VarChar(24) // phone | whatsapp | wechat | telegram | line | zalo | viber | kakao
+  numberBlindKey          String    @map("number_blind_key") @db.VarChar(112)
+  phoneType               String?   @map("phone_type") @db.VarChar(16) // mobile | landline | voip | toll_free | unknown
+  phoneExt                String?   @map("phone_ext") @db.VarChar(16)
+  phoneExtKey             String    @default("") @map("phone_ext_key") @db.VarChar(16)
+  isEncrypted             Boolean   @default(true) @map("is_encrypted")
+  valueCiphertext         String?   @map("value_ciphertext")
+  valuePlaintext          String?   @map("value_plaintext")
+  crossWorkspaceShareable Boolean   @default(false) @map("cross_workspace_shareable")
+  attributionScope        String    @map("attribution_scope") @db.VarChar(24) // PERSON | COMPANY_SWITCHBOARD | COMPANY_HOTLINE | UNVERIFIED
+  contactId               String?   @map("contact_id") @db.Uuid
+  alsoCompanyHotline      Boolean   @default(false) @map("also_company_hotline")
+  unassignedReason        String?   @map("unassigned_reason") @db.VarChar(40)
+  lifecycleStatus         String    @default("ACTIVE") @map("lifecycle_status") @db.VarChar(24) // ACTIVE | PROMOTED_TO_CONTACT | INVALID
+  promotedAt              DateTime? @map("promoted_at") @db.Timestamptz(3)
+  promotionMethod         String?   @map("promotion_method") @db.VarChar(32) // auto_discovery_match | operator_manual_claim
+  labelStatus             String    @map("label_status") @db.VarChar(24) // explicit_label | icon_only | no_label_on_page
+  rawLabelCiphertext      String?   @map("raw_label_ciphertext")
+  rawLabelPlaintext       String?   @map("raw_label_plaintext") @db.VarChar(160)
+  sourceType              String    @map("source_type") @db.VarChar(32)
+  sourceUrl               String?   @map("source_url")
+  pageLocation            String    @map("page_location") @db.VarChar(32)
+  firstSeenAt             DateTime  @default(now()) @map("first_seen_at") @db.Timestamptz(3)
+  lastSeenAt              DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(3)
+  attributionMethod       String    @map("attribution_method") @db.VarChar(32)
+  credibilityTier         String    @map("credibility_tier") @db.VarChar(16) // VERIFIED | HIGH | MEDIUM | LOW
+  confidence              Int       @db.SmallInt
+  robotsStatus            String?   @map("robots_status") @db.VarChar(16)
+  tosStatus               String?   @map("tos_status") @db.VarChar(16)
+  legalBasis              String?   @map("legal_basis") @db.VarChar(32)
+  updatedBy               String?   @map("updated_by") @db.VarChar(256)
+  ingestionBatchId        String?   @map("ingestion_batch_id") @db.VarChar(128)
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  company CanonicalCompany  @relation(fields: [workspaceId, companyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_number_company_fkey")
+  contact CanonicalContact? @relation(fields: [workspaceId, companyId, contactId], references: [workspaceId, companyId, id], onDelete: Cascade, onUpdate: Restrict, map: "company_contact_number_contact_fkey")
+
+  @@unique([workspaceId, companyId, numberBlindKey], map: "company_contact_number_identity_key")
+  @@index([workspaceId, companyId, lifecycleStatus, attributionScope], map: "company_contact_number_company_scope_idx")
+  @@index([workspaceId, contactId], map: "company_contact_number_contact_idx")
+  @@map("company_contact_number")
 }
 
 /// 身份解析连接（PRD 8.8）：canonical 实体 ↔ raw 记录，可审计可回溯。

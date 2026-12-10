@@ -7,10 +7,11 @@ import { registrableSiteDomain } from '../../adapters/same-site-redirect';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import { isCrawlBrowserIdentityFallbackEnabled } from '../../execution-limits/crawl-tier2-store';
 import {
-  evaluateCompanyChannelPhone,
+  isStrongCrossWorkspaceSwitchboardPhone,
   resolveCompanyPhoneCountryHint,
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
+import { isNumberChannelKind } from '../number-attribution';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { createWorkspaceBudgetStore } from '../../execution-budget/legacy-execution-budget-mode';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -50,9 +51,6 @@ import type {
 import { normalizeCompanySocialUrl } from '../raw-source-provider-normalizer';
 import {
   classifyCompanyChannelUrl,
-  extractWhatsappFromUrl,
-  isVerifiedCorporateMessagingContext,
-  normalizeWhatsappDigits,
   type CompanyChannelMessagingSourceContext,
 } from '../shared-contact-channel-extractor';
 import { extractObjectiveCompanyProfile } from '../streaming/objective-company-extractor';
@@ -253,22 +251,59 @@ function isVerifiedSwitchboardPhoneForCache(
 ): boolean {
   const clean = raw.replace(/\s+/gu, ' ').trim();
   if (!CACHE_PHONE_SHAPE_RE.test(clean)) return false;
-  return evaluateCompanyChannelPhone(clean, {
+  // N5 PR-A（建议 6）：跨空间共享单独从严，仅允许 3 类强总机证据（json_ld_org / impressum / corporate_switchboard_label）
+  // 且经 libphonenumber 确认非手机/非混编的 FIXED_LINE / TOLL_FREE / VOIP。
+  return isStrongCrossWorkspaceSwitchboardPhone(clean, {
     countryHint,
     sourceContext,
-    sourcePath: 'recrawl_objective_cache',
-  }).allowed;
+  });
+}
+
+const CROSS_WORKSPACE_SCRUB_EMAIL_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/giu;
+const CROSS_WORKSPACE_SCRUB_IM_URL_RE =
+  /https?:\/\/(?:www\.)?(?:wa\.me\/\+?\d[\d\s-]*|api\.whatsapp\.com\/send\S*|whatsapp\.com\/send\S*|zalo\.me\/\+?0?\d[\d\s-]*|t\.me\/\+\d[\d\s-]*|(?:viber\.click|chats\.viber\.com)\/\+?\d[\d\s-]*)/giu;
+const CROSS_WORKSPACE_SCRUB_IM_HANDLE_RE =
+  /\b(?:whatsapp|viber|wechat|telegram|line|kakao)\s*:\s*\+?\d[\d\s().\-–—/]{5,18}\d\b/giu;
+const CROSS_WORKSPACE_SCRUB_PHONE_RE =
+  /(?:(?:tel|callto)\s*:\s*)?(?:\+|00)?(?:\(\s*\d{1,5}\s*\)|\d{1,5})[\s().\-–—/]*(?:\d[\s().\-–—/]*){6,14}\d/giu;
+
+/**
+ * N5 B2：清理跨空间缓存允许保留的自由文本（title / metaDescription / summary / JSON-LD 文本），
+ * 剔除其中可能内嵌的电话号码、邮箱与号码型 IM 链接，防止被排除号码或联系人电话随摘要跨空间外泄。
+ */
+export function scrubCrossWorkspaceFreeText(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(CROSS_WORKSPACE_SCRUB_IM_URL_RE, ' ')
+    .replace(CROSS_WORKSPACE_SCRUB_IM_HANDLE_RE, ' ')
+    .replace(CROSS_WORKSPACE_SCRUB_EMAIL_RE, ' ')
+    .replace(CROSS_WORKSPACE_SCRUB_PHONE_RE, (match) => {
+      const digits = match.replace(/\D/gu, '');
+      return digits.length >= 7 && digits.length <= 15 ? ' ' : match;
+    })
+    .replace(/\s+/gu, ' ')
+    .replace(/^[\s,:;|/\-–—]+|[\s,:;|/\-–—]+$/gu, '')
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function scrubCrossWorkspaceStringList(values: readonly string[] | undefined): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  for (const item of values) {
+    const scrubbed = scrubCrossWorkspaceFreeText(item);
+    if (scrubbed) out.push(scrubbed);
+  }
+  return out;
 }
 
 /**
  * Strips ALL personal-data and free-form text fields from a `StreamingCompanyExtraction` before
- * storing it in the cross-workspace objective cache (M10):
- *  - Retains ONLY corporate role emails (ASCII), verified non-mobile switchboard phones,
- *    display-only faxes, company social URLs, JSON-LD org/product/scale/address facts,
- *    and corporate tax/registry IDs (`vatId`/`registerKey`/`registerNumber`);
- *  - Strips `visibleText`, `pageEvidence`, `overviewPage`, `salesPage`, `buyerPages`,
- *    `salesLinks`, `otherEmails`, `statutoryDirectors`, `passiveDns`, `jsonLd.emails`,
- *    `jsonLd.phones`, `jsonLd.jobPostings`, and `impressum.legalName`/`registeredAddress`.
+ * storing it in the cross-workspace objective cache (M10 + N5 B2):
+ *  - Rebuilds `channels`, `jsonLd`, and top-level object from an explicit allowlist (NO raw spreads);
+ *  - Always overwrites `channels.phoneContexts` from `safePhones` (empty `{}` when none pass);
+ *  - Scrubs embedded phone numbers, emails, and number-bearing IM links from `title`,
+ *    `metaDescription`, and `jsonLd` text fields.
  */
 export function stripPiiForCrossWorkspaceObjectiveCache(
   extraction: StreamingCompanyExtraction,
@@ -309,15 +344,14 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     ...new Set(
       extraction.channels.socialLinks
         .map((u) => {
+          const classified = classifyCompanyChannelUrl(u, { countryHint: resolvedCountryHint });
+          // N5 PR-A（建议 6 + 全号码加密档）：跨空间缓存一律剔除 WhatsApp / IM（含号码型与非号码型），仅留企业官方社媒主页
+          if (classified && isNumberChannelKind(classified.channel)) {
+            return null;
+          }
           const normalized = normalizeCompanySocialUrl(u, true);
           if (normalized) return normalized;
-          const classified = classifyCompanyChannelUrl(u, { countryHint: resolvedCountryHint });
-          if (
-            classified &&
-            classified.value.startsWith('https://') &&
-            (classified.channel !== 'whatsapp' ||
-              classified.value.startsWith('https://wa.me/message/'))
-          ) {
+          if (classified && classified.value.startsWith('https://')) {
             return classified.value;
           }
           return null;
@@ -332,40 +366,6 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
         .filter((u): u is string => Boolean(u)),
     ),
   ];
-  // B5：跨空间缓存的 WhatsApp / IM 门槛不比总机松 —— 只缓存带已证公司来源上下文
-  //（document_footer / json_ld_org / corporate_channel_label）的渠道；缺来源上下文一律不缓存！
-  const safeWhatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
-  const safeWhatsappNumbers: string[] = [];
-  const seenSafeWa = new Set<string>();
-  for (const rawWa of extraction.channels.whatsappNumbers ?? []) {
-    const normalized =
-      extractWhatsappFromUrl(rawWa, resolvedCountryHint) ??
-      normalizeWhatsappDigits(rawWa, resolvedCountryHint);
-    if (!normalized || seenSafeWa.has(normalized)) continue;
-    const waCtx =
-      extraction.channels.whatsappContexts?.[rawWa] ??
-      extraction.channels.whatsappContexts?.[normalized];
-    if (!isVerifiedCorporateMessagingContext(waCtx)) continue;
-    seenSafeWa.add(normalized);
-    safeWhatsappNumbers.push(normalized);
-    safeWhatsappContexts[normalized] = waCtx!;
-  }
-  const safeImHandleContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
-  const safeImHandles = (extraction.channels.imHandles ?? []).filter((item) => {
-    if (
-      typeof item?.value !== 'string' ||
-      item.value.trim().length === 0 ||
-      item.value.length > 512 ||
-      /[\s#]/u.test(item.value)
-    ) {
-      return false;
-    }
-    const imKey = `${item.channel}:${item.value.toLowerCase()}`;
-    const imCtx = extraction.channels.imHandleContexts?.[imKey];
-    if (!isVerifiedCorporateMessagingContext(imCtx)) return false;
-    safeImHandleContexts[imKey] = imCtx!;
-    return true;
-  });
 
   // Sanitize optional PR-1 `impressum` object if present: keep ONLY corporate tax/registry IDs.
   const extRec = extraction as unknown as Record<string, unknown>;
@@ -388,20 +388,63 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     : undefined;
 
   const rawFaxes = (extraction.channels as unknown as { faxes?: readonly string[] }).faxes;
+  const safeTitle = scrubCrossWorkspaceFreeText(extraction.title);
+  const safeMetaDescription = scrubCrossWorkspaceFreeText(extraction.metaDescription);
+
+  // N5 PR-A B2：按显式白名单重建 channels，严禁 `...extraction.channels` 透传旧 phoneContexts/phoneLabels/whatsapp/IM/publishedNumbers
   const safeChannels = {
-    ...extraction.channels,
     roleEmails: safeRoleEmails,
-    otherEmails: [],
+    otherEmails: [] as string[],
     phones: safePhones,
-    ...(Object.keys(safePhoneContexts).length > 0 ? { phoneContexts: safePhoneContexts } : {}),
+    phoneContexts: safePhoneContexts,
     ...(Array.isArray(rawFaxes) ? { faxes: [...rawFaxes] } : {}),
     socialLinks: safeSocialLinks,
-    ...(safeWhatsappNumbers.length > 0
-      ? { whatsappNumbers: safeWhatsappNumbers, whatsappContexts: safeWhatsappContexts }
-      : { whatsappNumbers: undefined, whatsappContexts: undefined }),
-    ...(safeImHandles.length > 0
-      ? { imHandles: safeImHandles, imHandleContexts: safeImHandleContexts }
-      : { imHandles: undefined, imHandleContexts: undefined }),
+    supplierPortalUrl: extraction.channels.supplierPortalUrl ?? null,
+    hasInquiryForm: Boolean(extraction.channels.hasInquiryForm),
+    contactFormUrl: extraction.channels.contactFormUrl ?? null,
+    contactPageUrl: extraction.channels.contactPageUrl ?? null,
+    impressumUrl: extraction.channels.impressumUrl ?? null,
+    ...(extraction.channels.statutoryDisclosureUrl !== undefined
+      ? { statutoryDisclosureUrl: extraction.channels.statutoryDisclosureUrl }
+      : {}),
+    careersPageUrl: extraction.channels.careersPageUrl ?? null,
+  };
+
+  // N5 PR-A B2：按显式白名单重建 jsonLd，严禁 `...extraction.jsonLd` 透传电话/邮箱/自由文本里的号码
+  const safeJsonLdAddresses = Array.isArray(extraction.jsonLd.addresses)
+    ? extraction.jsonLd.addresses
+        .map((addr) => ({
+          ...(scrubCrossWorkspaceFreeText(addr.addressLine1)
+            ? { addressLine1: scrubCrossWorkspaceFreeText(addr.addressLine1)! }
+            : {}),
+          ...(scrubCrossWorkspaceFreeText(addr.addressLine2)
+            ? { addressLine2: scrubCrossWorkspaceFreeText(addr.addressLine2)! }
+            : {}),
+          ...(scrubCrossWorkspaceFreeText(addr.postalCode)
+            ? { postalCode: scrubCrossWorkspaceFreeText(addr.postalCode)! }
+            : {}),
+          ...(scrubCrossWorkspaceFreeText(addr.city)
+            ? { city: scrubCrossWorkspaceFreeText(addr.city)! }
+            : {}),
+          ...(scrubCrossWorkspaceFreeText(addr.country)
+            ? { country: scrubCrossWorkspaceFreeText(addr.country)! }
+            : {}),
+        }))
+        .filter((a) => Object.keys(a).length > 0)
+    : undefined;
+  const safeJsonLd = {
+    organizationNames: scrubCrossWorkspaceStringList(extraction.jsonLd.organizationNames),
+    descriptions: scrubCrossWorkspaceStringList(extraction.jsonLd.descriptions),
+    emails: [] as string[],
+    phones: [] as string[],
+    ...(Array.isArray(extraction.jsonLd.faxes) ? { faxes: [...extraction.jsonLd.faxes] } : {}),
+    socialLinks: safeJsonLdSocialLinks,
+    products: scrubCrossWorkspaceStringList(extraction.jsonLd.products),
+    jobPostings: [] as Array<{ title: string; location: string | null }>,
+    ...(extraction.jsonLd.foundingYear !== undefined ? { foundingYear: extraction.jsonLd.foundingYear } : {}),
+    ...(extraction.jsonLd.employeeCount !== undefined ? { employeeCount: extraction.jsonLd.employeeCount } : {}),
+    ...(extraction.jsonLd.employeeBand !== undefined ? { employeeBand: extraction.jsonLd.employeeBand } : {}),
+    ...(safeJsonLdAddresses ? { addresses: safeJsonLdAddresses } : {}),
   };
 
   // M1：跨空间客观缓存只保留标准裸域（https://<可注册域>/）且可共享的 primary，绝不携带租户私有种子或 alternates。
@@ -434,25 +477,12 @@ export function stripPiiForCrossWorkspaceObjectiveCache(
     usedWwwRetry: extraction.usedWwwRetry,
     pdfSkipped: extraction.pdfSkipped,
     robotsBlocked: extraction.robotsBlocked,
-    title: extraction.title,
-    metaDescription: extraction.metaDescription,
+    title: safeTitle,
+    metaDescription: safeMetaDescription,
     visibleText: '',
-    pageEvidence: undefined,
-    overviewPage: undefined,
-    salesPage: undefined,
-    buyerPages: undefined,
-    salesLinks: undefined,
-    statutoryDirectors: undefined,
-    passiveDns: undefined,
     ...(extraction.websiteIdentity ? { websiteIdentity: extraction.websiteIdentity } : {}),
     ...(safeWebOrigins ? { webOrigins: safeWebOrigins, webOrigin: safeWebOrigins.primary } : {}),
-    jsonLd: {
-      ...extraction.jsonLd,
-      emails: [],
-      phones: [],
-      jobPostings: [],
-      socialLinks: safeJsonLdSocialLinks,
-    },
+    jsonLd: safeJsonLd,
     channels: safeChannels,
     pagesFetched: rawWebOrigins && !shareablePrimary ? [] : [...extraction.pagesFetched],
     failureReason: extraction.failureReason,
@@ -469,7 +499,7 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
   companyDomain: string,
   countryHint?: string | null,
   phoneContexts?: Readonly<Record<string, CompanyChannelPhoneSourceContext>>,
-  whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>,
+  _whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>,
 ): ObjectiveCompanyProfile | null {
   if (!profile) return null;
   const safeRoleEmails = [
@@ -485,38 +515,103 @@ export function stripPiiForCrossWorkspaceObjectiveProfile(
     domain: companyDomain,
     url: profile.homepageUrl,
   });
-  const safeSwitchboardPhones = (profile.switchboardPhones ?? [])
-    .map((p) => p.replace(/\s+/gu, ' ').trim())
-    .filter((p) =>
-      isVerifiedSwitchboardPhoneForCache(p, resolvedCountryHint, phoneContexts?.[p] ?? 'unknown'),
-    );
-  const normalizedPublicWa = profile.publicWhatsapp
-    ? (extractWhatsappFromUrl(profile.publicWhatsapp, resolvedCountryHint) ??
-        normalizeWhatsappDigits(profile.publicWhatsapp, resolvedCountryHint) ??
-        null)
-    : null;
-  const publicWaCtx = normalizedPublicWa
-    ? (whatsappContexts?.[profile.publicWhatsapp!] ??
-        whatsappContexts?.[normalizedPublicWa] ??
-        profile.publicWhatsappContext)
-    : undefined;
-  const safePublicWhatsapp =
-    normalizedPublicWa && isVerifiedCorporateMessagingContext(publicWaCtx)
-      ? normalizedPublicWa
-      : null;
+  const safeSwitchboardPhones: string[] = [];
+  const safeSwitchboardPhoneContexts: Record<string, CompanyChannelPhoneSourceContext> = {};
+  const seenSwitchboard = new Set<string>();
+  for (const rawPhone of profile.switchboardPhones ?? []) {
+    const clean = rawPhone.replace(/\s+/gu, ' ').trim();
+    if (!clean || seenSwitchboard.has(clean)) continue;
+    const ctx: CompanyChannelPhoneSourceContext =
+      phoneContexts?.[rawPhone] ??
+      phoneContexts?.[clean] ??
+      profile.switchboardPhoneContexts?.[rawPhone] ??
+      profile.switchboardPhoneContexts?.[clean] ??
+      'unknown';
+    if (!isVerifiedSwitchboardPhoneForCache(clean, resolvedCountryHint, ctx)) continue;
+    seenSwitchboard.add(clean);
+    safeSwitchboardPhones.push(clean);
+    safeSwitchboardPhoneContexts[clean] = ctx;
+  }
+  const sanitizeBucket = (emails: readonly string[] | undefined): string[] | undefined => {
+    if (!Array.isArray(emails)) return undefined;
+    const filtered = [
+      ...new Set(
+        emails
+          .map((e) => normalizeAsciiRoleEmailForCache(e, companyDomain))
+          .filter((e): e is string => Boolean(e)),
+      ),
+    ];
+    return filtered;
+  };
+  const safeRoleEmailBuckets = profile.roleEmailBuckets
+    ? {
+        ...(profile.roleEmailBuckets.procurement !== undefined
+          ? { procurement: sanitizeBucket(profile.roleEmailBuckets.procurement) }
+          : {}),
+        ...(profile.roleEmailBuckets.sales !== undefined
+          ? { sales: sanitizeBucket(profile.roleEmailBuckets.sales) }
+          : {}),
+        ...(profile.roleEmailBuckets.general !== undefined
+          ? { general: sanitizeBucket(profile.roleEmailBuckets.general) }
+          : {}),
+      }
+    : profile.roleEmailBuckets;
+
+  // N5 PR-A B2：按显式白名单重建 ObjectiveCompanyProfile，空 switchboardPhoneContexts 也必须显式覆盖，自由文本去号码
   return {
-    ...profile,
+    domain: profile.domain,
+    legalName: scrubCrossWorkspaceFreeText(profile.legalName),
+    country: profile.country,
+    tradeRole: profile.tradeRole,
+    summary: scrubCrossWorkspaceFreeText(profile.summary),
+    productTags: scrubCrossWorkspaceStringList(profile.productTags),
+    certifications: scrubCrossWorkspaceStringList(profile.certifications),
+    partnerBrands: scrubCrossWorkspaceStringList(profile.partnerBrands),
     roleEmails: safeRoleEmails,
-    switchboardPhones: safeSwitchboardPhones,
-    // B5：仅在持有已证公司来源上下文（document_footer / json_ld_org / corporate_channel_label）时跨空间保留 publicWhatsapp；
-    // 拿不到来源上下文一律置 null，防止个人 WhatsApp 经跨空间缓存流向其他租户。
-    publicWhatsapp: safePublicWhatsapp,
-    ...(safePublicWhatsapp && publicWaCtx
-      ? { publicWhatsappContext: publicWaCtx }
-      : { publicWhatsappContext: undefined }),
+    supplierPortalUrl: profile.supplierPortalUrl,
+    freshnessTier: profile.freshnessTier,
+    factVersionHash: profile.factVersionHash,
+    cooldownFlagged: profile.cooldownFlagged,
+    ...(profile.entityId !== undefined ? { entityId: profile.entityId } : {}),
+    ...(profile.homepageUrl !== undefined ? { homepageUrl: profile.homepageUrl } : {}),
+    ...(profile.operatingStatus !== undefined ? { operatingStatus: profile.operatingStatus } : {}),
+    ...(profile.applicationSegments !== undefined
+      ? { applicationSegments: scrubCrossWorkspaceStringList(profile.applicationSegments) }
+      : {}),
+    ...(profile.endMarkets !== undefined
+      ? { endMarkets: scrubCrossWorkspaceStringList(profile.endMarkets) }
+      : {}),
+    ...(profile.employeeBand !== undefined ? { employeeBand: profile.employeeBand } : {}),
+    ...(profile.revenueBand !== undefined ? { revenueBand: profile.revenueBand } : {}),
+    ...(profile.locations !== undefined
+      ? { locations: scrubCrossWorkspaceStringList(profile.locations) }
+      : {}),
+    ...(safeRoleEmailBuckets !== undefined ? { roleEmailBuckets: safeRoleEmailBuckets } : {}),
+    ...(profile.inquiryFormUrl !== undefined ? { inquiryFormUrl: profile.inquiryFormUrl } : {}),
+    ...(profile.contactPageUrl !== undefined ? { contactPageUrl: profile.contactPageUrl } : {}),
+    ...(profile.impressumUrl !== undefined ? { impressumUrl: profile.impressumUrl } : {}),
+    ...(profile.managementPageUrl !== undefined ? { managementPageUrl: profile.managementPageUrl } : {}),
     linkedinCompanyUrl: profile.linkedinCompanyUrl
       ? (normalizeCompanySocialUrl(profile.linkedinCompanyUrl, true) ?? null)
       : null,
+    switchboardPhones: safeSwitchboardPhones,
+    switchboardPhoneContexts: safeSwitchboardPhoneContexts,
+    publicWhatsapp: null,
+    publicWhatsappContext: undefined,
+    ...(profile.emailPattern !== undefined ? { emailPattern: profile.emailPattern } : {}),
+    ...(profile.preferredFetchStrategy !== undefined
+      ? { preferredFetchStrategy: profile.preferredFetchStrategy }
+      : {}),
+    ...(profile.sourceTrustTier !== undefined ? { sourceTrustTier: profile.sourceTrustTier } : {}),
+    ...(profile.distinctWorkspaces30d !== undefined
+      ? { distinctWorkspaces30d: profile.distinctWorkspaces30d }
+      : {}),
+    ...(profile.retryAfterDays !== undefined ? { retryAfterDays: profile.retryAfterDays } : {}),
+    ...(profile.ownManufacturing !== undefined ? { ownManufacturing: profile.ownManufacturing } : {}),
+    ...(profile.tradeRoleConfidence !== undefined
+      ? { tradeRoleConfidence: profile.tradeRoleConfidence }
+      : {}),
+    ...(profile.industry !== undefined ? { industry: profile.industry } : {}),
   };
 }
 
@@ -1457,6 +1552,7 @@ export class CompanyRecrawlService {
           workspaceId: target.workspaceId,
           companyId: target.companyId,
           runId: companyRunId,
+          batchId,
           companyName: before.name,
           companyDomain: before.domain,
           companyDedupeKey: before.dedupeKey,
@@ -1634,10 +1730,54 @@ export class CompanyRecrawlService {
             };
           };
 
+          const extractPrivateWebsiteOnly = async (): Promise<StreamingCompanyExtraction | null> => {
+            try {
+              const extraction = await extractCompanyWebsiteStreaming({
+                broker: ctx.guardedBroker,
+                workspaceId: target.workspaceId,
+                companyId: target.companyId,
+                runId: companyRunId,
+                domain: normDomain,
+                country: before.country,
+                ...(websiteUrlSeed ? { homepageUrl: websiteUrlSeed } : {}),
+                ...(existingWebOrigins ? { webOrigins: existingWebOrigins } : {}),
+                ...(ctx.retryDueBlocked || existingWebOrigins?.primary.status === 'HTTP_BLOCKED'
+                  ? { excludeFromTier2EgressHealth: true }
+                  : {}),
+                ...(resolvedTargetMarkets
+                  ? {
+                      tier2Context: {
+                        country: before.country,
+                        companyAttributes: before.attributes,
+                        workspaceTargetCountries: resolvedTargetMarkets.isoCodes,
+                        targetMarketLabels: resolvedTargetMarkets.rawLabels,
+                      },
+                    }
+                  : {}),
+                webOriginPrisma: this.deps.appPrisma,
+                isImportedBuyer: precheck.isImportedBuyer,
+                scheduleBlockedRetry: false,
+                authorizeExternalAction,
+                signal: ctx.signal,
+              });
+              if (extraction?.prefetchedHomepage) {
+                l1PrefetchedHomepage = extraction.prefetchedHomepage;
+              }
+              return extraction && extraction.pagesFetched.length > 0 ? extraction : null;
+            } catch (error) {
+              if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
+                throw error;
+              }
+              return null;
+            }
+          };
+
           let cached: CachedObjectiveWebsiteResult | undefined;
+          let tenantPrivateExtraction: StreamingCompanyExtraction | null = null;
           if (!canUseCrossWorkspaceObjectiveCache) {
             const localResult = await runWebsiteExtraction();
             if (localResult) {
+              tenantPrivateExtraction = localResult.extraction;
               cached = {
                 extraction: localResult.extraction,
                 objectiveProfile: localResult.objectiveProfile,
@@ -1649,12 +1789,16 @@ export class CompanyRecrawlService {
             if (cached) {
               objectiveProfileReused = true;
               ctx.onObjectiveCacheHit();
+              // N5 B5：缓存命中者只复用零 PII 的绿色客观画像（0 LLM 调用），本空间公布号码独立抓取取证，绝不跨空间共享。
+              tenantPrivateExtraction = await extractPrivateWebsiteOnly();
             } else {
               let pending = ctx.objectiveWebsiteInFlight.get(normDomain);
               if (!pending) {
                 pending = (async (): Promise<CachedObjectiveWebsiteResult | null> => {
                   const res = await runWebsiteExtraction();
                   if (!res) return null;
+                  // N5 B5：首抓者保留自身私有提取结果（含 tenantOnlyPublishedNumbers），仅向跨空间缓存写入剥离后的 safeEntry。
+                  tenantPrivateExtraction = res.extraction;
                   const safeExtraction = stripPiiForCrossWorkspaceObjectiveCache(
                     res.extraction,
                     before.country,
@@ -1684,39 +1828,55 @@ export class CompanyRecrawlService {
                 if (cached) {
                   objectiveProfileReused = true;
                   ctx.onObjectiveCacheHit();
+                  tenantPrivateExtraction = await extractPrivateWebsiteOnly();
                 }
               }
             }
           }
 
           if (cached) {
-            await this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) => {
-              const freshProfile = cached!.objectiveProfile
-                ? freshDeliveryProfile(
-                    cached!.objectiveProfile,
-                    cached!.extraction.homepageUrl,
-                    cached!.observedAtIso,
-                  )
-                : undefined;
-              // Single authoritative promotion path via #1345 `persistStreamingExtractionFacts`
-              // (zero duplicate promotion, zero duplicate `field_evidence` or channels).
-              const deliveryBag = {
-                fresh: freshProfile,
-                objectiveProfile: cached!.objectiveProfile,
-              } as Parameters<typeof persistStreamingExtractionFacts>[5];
-              await persistStreamingExtractionFacts(
-                tx,
-                target.workspaceId,
-                target.companyId,
-                cached!.extraction,
-                undefined,
-                deliveryBag,
-              );
-            });
+            const extractionForTenant = tenantPrivateExtraction ?? cached.extraction;
+            const persistOutcome = await this.deps.appPrisma.withWorkspace(
+              target.workspaceId,
+              async (tx) => {
+                const freshProfile = cached!.objectiveProfile
+                  ? freshDeliveryProfile(
+                      cached!.objectiveProfile,
+                      extractionForTenant.homepageUrl,
+                      cached!.observedAtIso,
+                    )
+                  : undefined;
+                // Single authoritative promotion path via #1345 `persistStreamingExtractionFacts`
+                // (zero duplicate promotion, zero duplicate `field_evidence` or channels).
+                const deliveryBag = {
+                  fresh: freshProfile,
+                  objectiveProfile: cached!.objectiveProfile,
+                  ingestionBatchId: batchId,
+                } as Parameters<typeof persistStreamingExtractionFacts>[5];
+                return persistStreamingExtractionFacts(
+                  tx,
+                  target.workspaceId,
+                  target.companyId,
+                  extractionForTenant,
+                  undefined,
+                  deliveryBag,
+                );
+              },
+            );
+            const publishedFailed =
+              Boolean(persistOutcome?.publishedNumbersRetryPending) ||
+              (persistOutcome?.publishedNumbersFailed ?? 0) > 0;
             sourceOutcomes.push({
               source: 'website',
               attempted: true,
-              succeeded: true,
+              succeeded: !publishedFailed,
+              ...(publishedFailed
+                ? {
+                    errorCode:
+                      persistOutcome?.publishedNumbersErrorCode ??
+                      'published_numbers_persist_failed',
+                  }
+                : {}),
             });
           } else {
             const infraErr = ctx.guardedBroker.getInfraUnavailableError();
@@ -1896,6 +2056,7 @@ export class CompanyRecrawlService {
                 companyId: target.companyId,
                 lawfulBasis,
                 binding,
+                ingestionBatchId: batchId,
                 runPersonModelBudget: ctx.runPersonModelBudget,
                 ...(l1PrefetchedHomepage ? { prefetchedHomepage: l1PrefetchedHomepage } : {}),
                 audit: {

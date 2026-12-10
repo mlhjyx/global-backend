@@ -20,6 +20,18 @@ import {
   isAmbiguousCompanySocialChannel,
   parsePhoneWithMetadata,
 } from './shared-contact-channel-extractor';
+import {
+  assertCompleteNumberAttribution,
+  computeCredibilityForScope,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+  mapPhoneSourceContextToPageLocation,
+  sanitizePlaintextCompanyLabel,
+  type NumberAttributionMethod,
+  type NumberCredibilityTier,
+  type NumberLabelStatus,
+  type NumberPageLocation,
+} from './number-attribution';
 
 /**
  * 公司级联系方式层写入器（支持 19 类封闭枚举，与迁移 `20261209010000` 逐字对齐）。
@@ -75,6 +87,15 @@ export interface CompanyChannelInput {
   ocrEvidence?: ImageOcrEvidenceMetadata;
   /** 仅 `channel === 'phone'` 使用：号码来源上下文（缺省 `'unknown'`；决定 `FIXED_LINE_OR_MOBILE` 是否放行）。 */
   phoneSourceContext?: CompanyChannelPhoneSourceContext;
+  /** N5 7 项归属字段（所有电话与允许明文的非号码官方 IM 渠道必填，缺项即拒收入库）。 */
+  labelStatus?: NumberLabelStatus;
+  rawLabel?: string;
+  pageLocation?: NumberPageLocation;
+  attributionMethod?: NumberAttributionMethod;
+  credibilityTier?: NumberCredibilityTier;
+  confidence?: number;
+  /** 重复观测更新时保留库内已有 `sourceUrl`（新建仍写入校验后的 `sourceUrl`）。 */
+  preserveExistingSourceUrl?: boolean;
 }
 
 export interface UpsertCompanyChannelsArgs {
@@ -94,6 +115,7 @@ export interface UpsertCompanyChannelsArgs {
 export interface UpsertCompanyChannelsResult {
   written: number;
   skippedPhones: number;
+  skippedNumberBearingMessaging: number;
   dedupedPhones: number;
   rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts;
 }
@@ -298,6 +320,9 @@ interface ExistingPhoneRow {
   value: string;
   phoneType?: string | null;
   phoneExt?: string | null;
+  labelStatus?: string | null;
+  pageLocation?: string | null;
+  attributionMethod?: string | null;
 }
 
 interface CompanyChannelTx {
@@ -308,7 +333,14 @@ interface CompanyChannelTx {
         companyId: string;
         channel: string;
       };
-      select: { value: true; phoneType?: true; phoneExt?: true };
+      select: {
+        value: true;
+        phoneType?: true;
+        phoneExt?: true;
+        labelStatus?: true;
+        pageLocation?: true;
+        attributionMethod?: true;
+      };
     }) => Promise<ExistingPhoneRow[]>;
     upsert: (args: {
       where: {
@@ -335,12 +367,22 @@ export async function upsertCompanyContactChannels(
   const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
   let written = 0;
   let skippedPhones = 0;
+  let skippedNumberBearingMessaging = 0;
   let dedupedPhones = 0;
 
   // M2：同公司写电话前，将 DB 存量电话与新电话用同一 E.164 规则归一比对；
   // 若已有旧格式同号（如 `+6103...` 对 `+613...`、`0740283979` 对 `+61740283979`），视为同一号码不再新建重复行，也不改老数据。
   const existingValuesByE164 = new Map<string, Set<string>>();
-  const existingPhoneMetaByValue = new Map<string, { phoneType: string | null; phoneExt: string | null }>();
+  const existingPhoneMetaByValue = new Map<
+    string,
+    {
+      phoneType: string | null;
+      phoneExt: string | null;
+      labelStatus: string | null;
+      pageLocation: string | null;
+      attributionMethod: string | null;
+    }
+  >();
   const unresolvedExistingPhoneValues: string[] = [];
   const batchWrittenE164 = new Set<string>();
   const batchWrittenKeys = new Set<string>();
@@ -352,12 +394,22 @@ export async function upsertCompanyContactChannels(
         companyId: args.companyId,
         channel: 'phone',
       },
-      select: { value: true, phoneType: true, phoneExt: true },
+      select: {
+        value: true,
+        phoneType: true,
+        phoneExt: true,
+        labelStatus: true,
+        pageLocation: true,
+        attributionMethod: true,
+      },
     });
     for (const row of existingRows) {
       existingPhoneMetaByValue.set(row.value, {
         phoneType: row.phoneType ?? null,
         phoneExt: row.phoneExt ?? null,
+        labelStatus: row.labelStatus ?? null,
+        pageLocation: row.pageLocation ?? null,
+        attributionMethod: row.attributionMethod ?? null,
       });
       const e164 = canonicalizeCompanyChannelPhoneE164(row.value, args.countryHint);
       if (e164) {
@@ -380,13 +432,26 @@ export async function upsertCompanyContactChannels(
       continue;
     }
 
+    // N5 全号码加密档硬保险丝（2026-12-09 晚与 2026-12-10 负责人决定）：
+    // 凡按手机号开的 WhatsApp / Zalo / Viber / WeChat / Telegram / LINE / Kakao 严禁落明文 company_contact_channel，
+    // 必须走加密表 company_contact_number（上层已分流，此处作为写库层最后一道安全保险丝）。
+    if (
+      input.channel !== 'phone' &&
+      isNumberChannelKind(input.channel) &&
+      isPhoneNumberBearingChannelValue(input.channel, value)
+    ) {
+      skippedNumberBearingMessaging += 1;
+      continue;
+    }
+
     let incomingPhoneE164: string | null = null;
     let resolvedPhoneType: ContactPhoneType | undefined;
     let resolvedPhoneExt: string | undefined;
 
     if (input.channel === 'phone') {
-      // 纵深防线（#1349）：调用方已识别为 mobile（例如美加墨混编号段带 Cell/Mobile 标签）时，写库层同样直接拒收
-      if (normalizeContactPhoneType(input.phoneType) === 'mobile') {
+      // 纵深防线（#1349 + N5 建议 5）：调用方已识别为 mobile（或混编 unknown 无法排除手机性质）时，明文公司渠道写库层硬拒收
+      const explicitPhoneType = normalizeContactPhoneType(input.phoneType);
+      if (explicitPhoneType === 'mobile') {
         skippedPhones += 1;
         rejectedPhoneReasons.mobile = (rejectedPhoneReasons.mobile ?? 0) + 1;
         continue;
@@ -403,80 +468,211 @@ export async function upsertCompanyContactChannels(
       }
       incomingPhoneE164 =
         verdict.e164 ?? canonicalizeCompanyChannelPhoneE164(value, args.countryHint);
-      const parsedMeta = parsePhoneWithMetadata(value, { countryHint: args.countryHint });
+      const parsedMeta = parsePhoneWithMetadata(value, {
+        countryHint: args.countryHint,
+        ...(input.rawLabel ? { labelContext: input.rawLabel } : {}),
+      });
       resolvedPhoneType =
-        normalizeContactPhoneType(input.phoneType) ??
-        parsedMeta?.phoneType ??
-        (verdict.phoneType === 'FIXED_LINE'
-          ? 'landline'
-          : verdict.phoneType === 'TOLL_FREE'
-            ? 'toll_free'
-            : verdict.phoneType === 'VOIP'
-              ? 'voip'
-              : 'unknown');
+        explicitPhoneType && explicitPhoneType !== 'unknown'
+          ? explicitPhoneType
+          : parsedMeta?.phoneType && parsedMeta.phoneType !== 'unknown'
+            ? parsedMeta.phoneType
+            : verdict.phoneType === 'FIXED_LINE' ||
+                verdict.phoneType === 'SHARED_COST' ||
+                verdict.phoneType === 'PREMIUM_RATE'
+              ? 'landline'
+              : verdict.phoneType === 'TOLL_FREE'
+                ? 'toll_free'
+                : verdict.phoneType === 'VOIP'
+                  ? 'voip'
+                  : 'unknown';
+      if (
+        resolvedPhoneType !== 'landline' &&
+        resolvedPhoneType !== 'toll_free' &&
+        resolvedPhoneType !== 'voip'
+      ) {
+        skippedPhones += 1;
+        const reasonKey = resolvedPhoneType === 'mobile' ? 'mobile' : 'unknown_type';
+        rejectedPhoneReasons[reasonKey] = (rejectedPhoneReasons[reasonKey] ?? 0) + 1;
+        continue;
+      }
       resolvedPhoneExt = normalizeContactPhoneExt(input.phoneExt ?? parsedMeta?.phoneExt);
+    }
 
-      if (incomingPhoneE164) {
-        const batchPhoneKey = `${incomingPhoneE164}|${resolvedPhoneExt ?? ''}`;
-        if (batchWrittenE164.has(batchPhoneKey)) {
-          dedupedPhones += 1;
-          continue;
-        }
-        const existingRawSet = existingValuesByE164.get(incomingPhoneE164);
-        let matchedLegacyOtherFormat: string | undefined;
-        if (existingRawSet && !existingRawSet.has(value)) {
-          matchedLegacyOtherFormat = existingRawSet.values().next().value;
-        } else if (!existingRawSet && verdict.country && unresolvedExistingPhoneValues.length > 0) {
-          matchedLegacyOtherFormat = unresolvedExistingPhoneValues.find(
-            (rawRow) =>
-              rawRow !== value &&
-              canonicalizeCompanyChannelPhoneE164(rawRow, verdict.country) === incomingPhoneE164,
-          );
-        }
-        if (matchedLegacyOtherFormat) {
-          const existingMeta = existingPhoneMetaByValue.get(matchedLegacyOtherFormat);
-          await store.companyContactChannel.upsert({
-            where: {
-              workspaceId_companyId_channel_value: {
-                workspaceId: args.workspaceId,
-                companyId: args.companyId,
-                channel: 'phone',
-                value: matchedLegacyOtherFormat,
-              },
-            },
-            update: {
-              lastSeenAt: seenAt,
-              ...(!existingMeta?.phoneType && resolvedPhoneType ? { phoneType: resolvedPhoneType } : {}),
-              ...(!existingMeta?.phoneExt && resolvedPhoneExt ? { phoneExt: resolvedPhoneExt } : {}),
-            },
-            create: {
+    const sourceUrl = input.sourceUrl !== undefined ? normalizeSourceUrl(input.sourceUrl) : undefined;
+    let resolvedLabelStatus: NumberLabelStatus;
+    let resolvedRawLabel: string | undefined;
+    let resolvedPageLocation: NumberPageLocation;
+    let resolvedAttributionMethod: NumberAttributionMethod;
+    let resolvedCredibilityTier: NumberCredibilityTier;
+    let resolvedConfidence: number;
+
+    if (isNumberChannelKind(input.channel)) {
+      const validated = assertCompleteNumberAttribution({
+        workspaceId: args.workspaceId,
+        companyId: args.companyId,
+        attributionScope: 'COMPANY_SWITCHBOARD',
+        contactId: null,
+        channel: input.channel,
+        value: incomingPhoneE164 ?? value,
+        phoneType: resolvedPhoneType,
+        phoneExt: resolvedPhoneExt,
+        labelStatus: input.labelStatus as NumberLabelStatus,
+        rawLabel: input.rawLabel,
+        sourceType: input.sourceType,
+        sourceUrl,
+        pageLocation: input.pageLocation as NumberPageLocation,
+        firstSeenAt: seenAt,
+        lastSeenAt: seenAt,
+        attributionMethod: input.attributionMethod as NumberAttributionMethod,
+        credibilityTier: input.credibilityTier as NumberCredibilityTier,
+        confidence: input.confidence as number,
+      });
+      resolvedLabelStatus = validated.labelStatus;
+      resolvedRawLabel =
+        validated.labelStatus === 'explicit_label'
+          ? sanitizePlaintextCompanyLabel(validated.rawLabel)
+          : undefined;
+      if (validated.labelStatus === 'explicit_label' && !resolvedRawLabel) {
+        throw new Error('NUMBER_ATTRIBUTION_INCOMPLETE:plaintext_raw_label_unsafe');
+      }
+      resolvedPageLocation = validated.pageLocation;
+      resolvedAttributionMethod = validated.attributionMethod;
+      resolvedCredibilityTier = validated.credibilityTier;
+      resolvedConfidence = validated.confidence;
+    } else {
+      resolvedPageLocation =
+        input.pageLocation ?? mapPhoneSourceContextToPageLocation(input.phoneSourceContext, input.sourceType);
+      resolvedAttributionMethod =
+        input.attributionMethod ??
+        (input.sourceType === 'directory' ||
+        input.sourceType === 'trade_fair' ||
+        input.sourceType === 'channel_catalog' ||
+        input.sourceType === 'tender' ||
+        input.sourceType === 'regulatory'
+          ? 'structured_source_api'
+          : input.sourceType === 'operator'
+            ? 'operator_manual'
+            : 'dom_explicit_label');
+      const cleanedPlain = sanitizePlaintextCompanyLabel(input.rawLabel);
+      resolvedLabelStatus =
+        input.labelStatus === 'explicit_label' && cleanedPlain
+          ? 'explicit_label'
+          : input.labelStatus && input.labelStatus !== 'explicit_label'
+            ? input.labelStatus
+            : cleanedPlain
+              ? 'explicit_label'
+              : 'no_label_on_page';
+      resolvedRawLabel = resolvedLabelStatus === 'explicit_label' ? cleanedPlain : undefined;
+      const defaultCred = computeCredibilityForScope({
+        scope: 'COMPANY_SWITCHBOARD',
+        pageLocation: resolvedPageLocation,
+        attributionMethod: resolvedAttributionMethod,
+        labelStatus: resolvedLabelStatus,
+        isRiskyOcr: input.status === 'RISKY',
+      });
+      resolvedCredibilityTier = input.credibilityTier ?? defaultCred.credibilityTier;
+      resolvedConfidence = input.confidence ?? defaultCred.confidence;
+    }
+
+    const attributionCreateFields = {
+      labelStatus: resolvedLabelStatus,
+      rawLabel: resolvedLabelStatus === 'explicit_label' ? (resolvedRawLabel ?? null) : null,
+      pageLocation: resolvedPageLocation,
+      attributionMethod: resolvedAttributionMethod,
+      credibilityTier: resolvedCredibilityTier,
+      confidence: resolvedConfidence,
+    };
+
+    if (input.channel === 'phone' && incomingPhoneE164) {
+      const batchPhoneKey = `${incomingPhoneE164}|${resolvedPhoneExt ?? ''}`;
+      if (batchWrittenE164.has(batchPhoneKey)) {
+        dedupedPhones += 1;
+        continue;
+      }
+      const existingRawSet = existingValuesByE164.get(incomingPhoneE164);
+      let matchedLegacyOtherFormat: string | undefined;
+      if (existingRawSet && !existingRawSet.has(value)) {
+        matchedLegacyOtherFormat = existingRawSet.values().next().value;
+      } else if (!existingRawSet && unresolvedExistingPhoneValues.length > 0) {
+        matchedLegacyOtherFormat = unresolvedExistingPhoneValues.find(
+          (rawRow) =>
+            rawRow !== value &&
+            canonicalizeCompanyChannelPhoneE164(rawRow, args.countryHint) === incomingPhoneE164,
+        );
+      }
+      if (matchedLegacyOtherFormat) {
+        const existingMeta = existingPhoneMetaByValue.get(matchedLegacyOtherFormat);
+        const upgradeLabel =
+          !existingMeta?.labelStatus ||
+          existingMeta.labelStatus === 'legacy_backfill' ||
+          (existingMeta.labelStatus !== 'explicit_label' && resolvedLabelStatus === 'explicit_label');
+        await store.companyContactChannel.upsert({
+          where: {
+            workspaceId_companyId_channel_value: {
               workspaceId: args.workspaceId,
               companyId: args.companyId,
               channel: 'phone',
               value: matchedLegacyOtherFormat,
-              dataClass: 'green',
-              status: input.status === 'RISKY' ? 'RISKY' : 'UNVERIFIED',
-              sourceType: input.sourceType,
-              ...(resolvedPhoneType ? { phoneType: resolvedPhoneType } : {}),
-              ...(resolvedPhoneExt ? { phoneExt: resolvedPhoneExt } : {}),
-              subjectVerified: true,
-              ...(input.acquisitionMethod ? { acquisitionMethod: input.acquisitionMethod } : {}),
-              firstSeenAt: seenAt,
-              lastSeenAt: seenAt,
             },
-          });
-          batchWrittenE164.add(batchPhoneKey);
-          dedupedPhones += 1;
-          continue;
-        }
+          },
+          update: {
+            lastSeenAt: seenAt,
+            ...(!existingMeta?.phoneType && resolvedPhoneType ? { phoneType: resolvedPhoneType } : {}),
+            ...(!existingMeta?.phoneExt && resolvedPhoneExt ? { phoneExt: resolvedPhoneExt } : {}),
+            ...(upgradeLabel
+              ? {
+                  labelStatus: resolvedLabelStatus,
+                  rawLabel: resolvedLabelStatus === 'explicit_label' ? (resolvedRawLabel ?? null) : null,
+                }
+              : {}),
+            ...(!existingMeta?.pageLocation || existingMeta.pageLocation === 'legacy_backfill'
+              ? { pageLocation: resolvedPageLocation }
+              : {}),
+            ...(!existingMeta?.attributionMethod ||
+            existingMeta.attributionMethod === 'legacy_backfill'
+              ? { attributionMethod: resolvedAttributionMethod }
+              : {}),
+          },
+          create: {
+            workspaceId: args.workspaceId,
+            companyId: args.companyId,
+            channel: 'phone',
+            value: matchedLegacyOtherFormat,
+            dataClass: 'green',
+            status: input.status === 'RISKY' ? 'RISKY' : 'UNVERIFIED',
+            sourceType: input.sourceType,
+            ...(resolvedPhoneType ? { phoneType: resolvedPhoneType } : {}),
+            ...(resolvedPhoneExt ? { phoneExt: resolvedPhoneExt } : {}),
+            subjectVerified: true,
+            ...(input.acquisitionMethod ? { acquisitionMethod: input.acquisitionMethod } : {}),
+            ...(sourceUrl ? { sourceUrl } : {}),
+            ...attributionCreateFields,
+            firstSeenAt: seenAt,
+            lastSeenAt: seenAt,
+          },
+        });
+        batchWrittenE164.add(batchPhoneKey);
+        dedupedPhones += 1;
+        continue;
       }
     }
 
-    const sourceUrl = input.sourceUrl !== undefined ? normalizeSourceUrl(input.sourceUrl) : undefined;
     const dataClass = input.channel === 'email' ? 'amber' : 'green';
     const subjectVerified = resolveSubjectVerified(input);
     const existingPhoneMeta =
       input.channel === 'phone' ? existingPhoneMetaByValue.get(value) : undefined;
+    const shouldUpgradePhoneAttribution =
+      input.channel === 'phone' &&
+      existingPhoneMeta !== undefined &&
+      (!existingPhoneMeta.pageLocation || existingPhoneMeta.pageLocation === 'legacy_backfill');
+    const shouldUpgradePhoneLabel =
+      input.channel === 'phone' &&
+      existingPhoneMeta !== undefined &&
+      (!existingPhoneMeta.labelStatus ||
+        existingPhoneMeta.labelStatus === 'legacy_backfill' ||
+        (existingPhoneMeta.labelStatus !== 'explicit_label' &&
+          resolvedLabelStatus === 'explicit_label'));
 
     await store.companyContactChannel.upsert({
       where: {
@@ -487,10 +683,10 @@ export async function upsertCompanyContactChannels(
           value,
         },
       },
-      // 重复观测：推进 last_seen，单向升级 subjectVerified（false -> true，绝不降级），并补空 phoneType/phoneExt。
+      // 重复观测：推进 last_seen，单向升级 subjectVerified（false -> true，绝不降级），并补空 phoneType/phoneExt 与 7 项归属列。
       update: {
         lastSeenAt: seenAt,
-        ...(sourceUrl ? { sourceUrl } : {}),
+        ...(sourceUrl && !input.preserveExistingSourceUrl ? { sourceUrl } : {}),
         ...(input.robotsStatus ? { robotsStatus: input.robotsStatus } : {}),
         ...(input.tosStatus ? { tosStatus: input.tosStatus } : {}),
         ...(subjectVerified ? { subjectVerified: true } : {}),
@@ -499,6 +695,20 @@ export async function upsertCompanyContactChannels(
           : {}),
         ...(input.channel === 'phone' && !existingPhoneMeta?.phoneExt && resolvedPhoneExt
           ? { phoneExt: resolvedPhoneExt }
+          : {}),
+        ...(shouldUpgradePhoneLabel
+          ? {
+              labelStatus: resolvedLabelStatus,
+              rawLabel: resolvedLabelStatus === 'explicit_label' ? (resolvedRawLabel ?? null) : null,
+            }
+          : {}),
+        ...(shouldUpgradePhoneAttribution
+          ? {
+              pageLocation: resolvedPageLocation,
+              attributionMethod: resolvedAttributionMethod,
+              credibilityTier: resolvedCredibilityTier,
+              confidence: resolvedConfidence,
+            }
           : {}),
       },
       create: {
@@ -519,6 +729,7 @@ export async function upsertCompanyContactChannels(
         ...(input.tosStatus ? { tosStatus: input.tosStatus } : {}),
         ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
         ...(input.verificationMethod ? { verificationMethod: input.verificationMethod } : {}),
+        ...attributionCreateFields,
         firstSeenAt: seenAt,
         lastSeenAt: seenAt,
       },
@@ -530,17 +741,24 @@ export async function upsertCompanyContactChannels(
     }
     written += 1;
   }
-  if (skippedPhones > 0 || dedupedPhones > 0) {
+  if (skippedPhones > 0 || skippedNumberBearingMessaging > 0 || dedupedPhones > 0) {
     console.info(
-      '[company-contact-channel] filtered company phones',
+      '[company-contact-channel] filtered company channels',
       JSON.stringify({
         companyId: args.companyId,
         sourcePath,
         skippedPhones,
+        skippedNumberBearingMessaging,
         dedupedPhones,
         rejectedPhoneReasons,
       }),
     );
   }
-  return { written, skippedPhones, dedupedPhones, rejectedPhoneReasons };
+  return {
+    written,
+    skippedPhones,
+    skippedNumberBearingMessaging,
+    dedupedPhones,
+    rejectedPhoneReasons,
+  };
 }

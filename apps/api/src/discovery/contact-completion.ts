@@ -13,12 +13,18 @@
  * `apps/api/scripts/complete-contact-channels.mts`。
  */
 import type { CompanyChannelInput } from './company-contact-channel';
-import { collectCompanyChannels, type ImpressumPage } from './impressum/collect-company-channels';
+import type { PublishedNumberWriteInput } from './company-contact-number';
+import {
+  collectCompanyChannelsAndPublishedNumbers,
+  type ImpressumPage,
+} from './impressum/collect-company-channels';
 import { findContactPaths, type CompanyContactLinks } from './website-profile/contact-paths';
 
 export interface ContactCompletionPlan {
   /** 电话与表单渠道（公司级 A4 层）；本管线不写邮箱。 */
   channels: CompanyChannelInput[];
+  /** N5 M3：手机/混编未知号段与号码型 IM 加密公布候选（供写入 `company_contact_number`）。 */
+  publishedNumbers: PublishedNumberWriteInput[];
   /** 首页链接到的自家 LinkedIn 公司页；无则 null。 */
   linkedinCompanyPage: string | null;
   /** 首页链接解析明细（诊断用）。 */
@@ -40,12 +46,18 @@ export function planContactCompletion(args: {
   verifiedOrigins?: readonly string[];
 }): ContactCompletionPlan {
   const links = findContactPaths(args.homeMarkdown, args.domain);
-  const channels = collectCompanyChannels({
+  const collected = collectCompanyChannelsAndPublishedNumbers({
     domain: args.domain,
     country: args.country ?? undefined,
     pages: args.pages,
     ...(args.cap !== undefined ? { cap: args.cap } : {}),
     ...(args.verifiedOrigins?.length ? { verifiedOrigins: args.verifiedOrigins } : {}),
-  }).filter((channel) => channel.channel !== 'email');
-  return { channels, linkedinCompanyPage: links.linkedinCompanyPage, links };
+  });
+  const channels = collected.companyChannels.filter((channel) => channel.channel !== 'email');
+  return {
+    channels,
+    publishedNumbers: collected.publishedNumbers,
+    linkedinCompanyPage: links.linkedinCompanyPage,
+    links,
+  };
 }

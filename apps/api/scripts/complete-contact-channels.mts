@@ -32,6 +32,7 @@ import type { ImpressumPage } from '../src/discovery/impressum/collect-company-c
 import { stripHtml } from '../src/discovery/impressum/impressum-extract';
 import { planContactCompletion } from '../src/discovery/contact-completion';
 import { upsertCompanyContactChannels } from '../src/discovery/company-contact-channel';
+import { upsertCompanyPublishedNumbers } from '../src/discovery/company-contact-number';
 import { resolveCompanyPhoneCountryHint } from '../src/discovery/company-channel-phone-guard';
 import {
   persistCompanyContactPoints,
@@ -409,6 +410,21 @@ async function main(): Promise<void> {
               seenAt,
             });
             rec.writtenChannels = written.written;
+          }
+          if (plan.publishedNumbers.length > 0) {
+            await upsertCompanyPublishedNumbers(tx, {
+              workspaceId: company.workspaceId,
+              companyId: company.id,
+              numbers: plan.publishedNumbers,
+              seenAt,
+              ingestionBatchId: cliRunId,
+              audit: {
+                actorId: 'system:complete_contact_channels_cli',
+                actorKind: 'system',
+                purpose: 'run_contact_materialization',
+                correlationId: cliRunId,
+              },
+            });
           }
           if (observation.points.length > 0) {
             const persisted = await persistCompanyContactPoints(tx, {

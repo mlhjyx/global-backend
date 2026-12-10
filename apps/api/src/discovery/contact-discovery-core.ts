@@ -73,6 +73,18 @@ import {
   projectPlatformContactsForCompany,
 } from './platform-contact-projection';
 import { persistDiscoveredContacts } from './contact-persist';
+import {
+  extractSharedStaffNumbersFromPublishedInputs,
+  upsertCompanyPublishedNumbers,
+  type PublishedNumberWriteInput,
+} from './company-contact-number';
+import {
+  canonicalizeNumberValueForKey,
+  equivalentE164PhoneValues,
+  extractCanonicalE164FromNumberChannel,
+  isNumberChannelKind,
+  isPhoneNumberBearingChannelValue,
+} from './number-attribution';
 import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import {
@@ -106,7 +118,7 @@ import {
   type PageContactExtractionOutcome,
   type RunPersonContactModelBudget,
 } from './page-person-contact-model-extractor';
-import { normDigits, normEvalName } from './page-person-contact-verifier';
+import { normEvalName } from './page-person-contact-verifier';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import {
@@ -175,6 +187,8 @@ export interface ContactDiscoveryCoreInput {
   prefetchedHomepage?: import('./web-origin').PrefetchedHomepageResult;
   /** N2M：单次 L2 运行级共享的人员联系方式模型预算（120 块 / 1,500¢）。 */
   runPersonModelBudget?: RunPersonContactModelBudget;
+  /** N5 M3：可选入库批次号（供按批回退 `company_contact_number` 新增行）。 */
+  ingestionBatchId?: string;
 }
 
 export interface L2ContactAttempt {
@@ -267,9 +281,12 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   contacts: ProviderContactRecord[];
   additionalContactBatches?: ProviderContactRecord[][];
   companyChannels?: CompanyChannelInput[];
+  publishedNumbers?: PublishedNumberWriteInput[];
   companyAttributesPatch?: CompanyAttributesPatch;
   suppressedEmails: Set<string>;
   lawfulBasis: LawfulBasis;
+  audit?: ContactDiscoveryAudit;
+  ingestionBatchId?: string;
 }) {
   const batches: ProviderContactRecord[][] = [
     input.contacts,
@@ -288,6 +305,13 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
     input.companyChannels,
     companyCountryHint,
   );
+  const extraSharedStaffNumbers = extractSharedStaffNumbersFromPublishedInputs(
+    input.publishedNumbers,
+    companyCountryHint,
+  );
+  for (const sharedNum of extraSharedStaffNumbers) {
+    extraCompanySharedNumbers.add(sharedNum);
+  }
   for (const batch of batches) {
     const batchRes = await persistDiscoveredContacts(tx, {
       workspaceId: input.workspaceId,
@@ -300,6 +324,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       suppressedEmails: input.suppressedEmails,
       lawfulBasis: input.lawfulBasis,
       ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
+      ...(extraSharedStaffNumbers.size > 0 ? { extraSharedStaffNumbers } : {}),
     });
     created += batchRes.created;
     merged += batchRes.merged;
@@ -411,6 +436,28 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         });
       }
     }
+  }
+  // N5 PR-A：官网公布号码加密栏在同一事务内落入 `company_contact_number`（含晋升去重检查、加密写盘与访问审计）。
+  if (input.publishedNumbers?.length && res.suppressed !== true) {
+    const boundedNumbers = input.publishedNumbers.slice(0, 64);
+    await upsertCompanyPublishedNumbers(tx, {
+      workspaceId: input.workspaceId,
+      companyId: input.company.id,
+      numbers: boundedNumbers,
+      ...(companyCountryHint ? { countryHint: companyCountryHint } : {}),
+      ...(input.ingestionBatchId ? { ingestionBatchId: input.ingestionBatchId } : {}),
+      locksAlreadyHeld: true,
+      ...(input.audit
+        ? {
+            audit: {
+              actorId: input.audit.actorId,
+              actorKind: input.audit.actorKind,
+              purpose: input.audit.purpose,
+              correlationId: input.audit.correlationId ?? null,
+            },
+          }
+        : {}),
+    });
   }
   // 工商/权威注册源（Companies House / INPI RNE）同步带回的公司登记事实，在同一事务内按 F1 4 级权威合并落库。
   if (
@@ -866,6 +913,7 @@ async function discoverCompanyContacts(
         hasResults = Boolean(
           resultCount ||
             result.companyChannels?.length ||
+            result.publishedNumbers?.length ||
             result.directoryEvidence?.length ||
             result.companyAttributesPatch,
         );
@@ -974,77 +1022,169 @@ async function discoverCompanyContacts(
       }
     }
 
-    // N2M：同公司跨适配器/跨页公司渠道二次扣减（防止员工在 /team 公开的个人手机/WhatsApp 因在 /contact 无名出现而漏进公司表）。
-    const crossAdapterPersonalDigits = new Set<string>();
-    const crossAdapterPersonalChannelKeys = new Set<string>();
+    // N2M + N5 B5：严格拆开两套排除集，杜绝 9 位末位误伤与模型回退丢号：
+    //  1) `plaintextExclude*`（含 `claimedPersonal*` + 实际具名联系人）：仅用于挡住明文 `companyChannels`；
+    //  2) `actualPersonOwned*`（仅含实际将物化入库的具名联系人准确身份键 `(channel, canonical, phoneExt)` 与精确 E.164）：
+    //     仅用于对加密 `publishedNumbers` 去重；模型关闭/503/unclear 时 `contacts` 为空，绝不因 `claimedPersonal*` 误删加密候选！
+    const discoveryCountryHint = resolveCompanyPhoneCountryHint({
+      country: loaded.company.country,
+      domain: loaded.company.domain,
+    });
+    const plaintextExcludeE164s = new Set<string>();
+    const plaintextExcludeKeys = new Set<string>();
+    const actualPersonOwnedE164s = new Set<string>();
+    const actualPersonOwnedExactKeys = new Set<string>();
+
+    const addE164WithEquivalents = (
+      target: Set<string>,
+      channel: string,
+      rawValue: string,
+    ): void => {
+      const e164 = extractCanonicalE164FromNumberChannel(channel, rawValue, discoveryCountryHint);
+      if (e164) {
+        for (const eq of equivalentE164PhoneValues(e164)) {
+          target.add(eq);
+        }
+      }
+    };
+
     for (const entry of perAdapter) {
       for (const ph of entry.claimedPersonalPhoneE164s ?? []) {
-        const d = normDigits(ph);
-        if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+        addE164WithEquivalents(plaintextExcludeE164s, 'phone', ph);
       }
       for (const k of entry.claimedPersonalChannelKeys ?? []) {
-        crossAdapterPersonalChannelKeys.add(k.toLowerCase());
+        const low = k.toLowerCase();
+        plaintextExcludeKeys.add(low);
+        const colonIdx = low.indexOf(':');
+        if (colonIdx > 0) {
+          const ch = low.slice(0, colonIdx);
+          const val = low.slice(colonIdx + 1);
+          if (isNumberChannelKind(ch)) {
+            addE164WithEquivalents(plaintextExcludeE164s, ch, val);
+          }
+        }
       }
       const allAdapterContacts = [
         ...entry.contacts,
         ...(entry.additionalContactBatches ?? []).flat(),
       ];
       for (const c of allAdapterContacts) {
-        if (c.phone && !c.phoneExt && c.phoneType === 'mobile') {
-          const d = normDigits(c.phone);
-          if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+        if (c.phone) {
+          const extKey = c.phoneExt ? c.phoneExt.trim() : '';
+          const canon = canonicalizeNumberValueForKey('phone', c.phone);
+          actualPersonOwnedExactKeys.add(`phone|${canon}|${extKey}`);
+          if (!extKey) {
+            addE164WithEquivalents(actualPersonOwnedE164s, 'phone', c.phone);
+            if (c.phoneType === 'mobile') {
+              addE164WithEquivalents(plaintextExcludeE164s, 'phone', c.phone);
+            }
+          }
+        }
+        for (const ap of c.additionalPhones ?? []) {
+          if (!ap.value) continue;
+          const extKey = ap.phoneExt ? ap.phoneExt.trim() : '';
+          const canon = canonicalizeNumberValueForKey('phone', ap.value);
+          actualPersonOwnedExactKeys.add(`phone|${canon}|${extKey}`);
+          if (!extKey) {
+            addE164WithEquivalents(actualPersonOwnedE164s, 'phone', ap.value);
+            if (ap.phoneType === 'mobile') {
+              addE164WithEquivalents(plaintextExcludeE164s, 'phone', ap.value);
+            }
+          }
         }
         if (c.whatsapp) {
-          crossAdapterPersonalChannelKeys.add(`whatsapp:${c.whatsapp.toLowerCase()}`);
-          const d = normDigits(c.whatsapp);
-          if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+          const canon = canonicalizeNumberValueForKey('whatsapp', c.whatsapp);
+          actualPersonOwnedExactKeys.add(`whatsapp|${canon}|`);
+          plaintextExcludeKeys.add(`whatsapp:${c.whatsapp.toLowerCase()}`);
+          addE164WithEquivalents(actualPersonOwnedE164s, 'whatsapp', c.whatsapp);
+          addE164WithEquivalents(plaintextExcludeE164s, 'whatsapp', c.whatsapp);
         }
         for (const pt of c.additionalPoints ?? []) {
-          crossAdapterPersonalChannelKeys.add(`${pt.type}:${pt.value.toLowerCase()}`);
-          if (pt.type === 'zalo' || pt.type === 'viber') {
-            const d = normDigits(pt.value);
-            if (d.length >= 8) crossAdapterPersonalDigits.add(d);
+          plaintextExcludeKeys.add(`${pt.type}:${pt.value.toLowerCase()}`);
+          if (isNumberChannelKind(pt.type)) {
+            const canon = canonicalizeNumberValueForKey(pt.type, pt.value);
+            actualPersonOwnedExactKeys.add(`${pt.type}|${canon}|`);
+            if (isPhoneNumberBearingChannelValue(pt.type, pt.value)) {
+              addE164WithEquivalents(actualPersonOwnedE164s, pt.type, pt.value);
+              addE164WithEquivalents(plaintextExcludeE164s, pt.type, pt.value);
+            }
           }
         }
       }
     }
-    if (crossAdapterPersonalDigits.size > 0 || crossAdapterPersonalChannelKeys.size > 0) {
-      const matchesCrossPersonalDigits = (val: string): boolean => {
-        const d = normDigits(val);
-        if (d.length < 8) return false;
-        for (const pd of crossAdapterPersonalDigits) {
-          if (pd === d || (d.length >= 9 && pd.length >= 9 && pd.endsWith(d.slice(-9)))) {
-            return true;
-          }
-        }
-        return false;
-      };
+
+    const matchesExactE164Set = (
+      set: ReadonlySet<string>,
+      channel: string,
+      rawValue: string,
+    ): boolean => {
+      if (set.size === 0) return false;
+      const e164 = extractCanonicalE164FromNumberChannel(channel, rawValue, discoveryCountryHint);
+      if (!e164) return false;
+      return equivalentE164PhoneValues(e164).some((eq) => set.has(eq));
+    };
+
+    if (
+      plaintextExcludeE164s.size > 0 ||
+      plaintextExcludeKeys.size > 0 ||
+      actualPersonOwnedE164s.size > 0 ||
+      actualPersonOwnedExactKeys.size > 0
+    ) {
       for (const entry of perAdapter) {
-        if (!entry.companyChannels?.length) continue;
-        entry.companyChannels = entry.companyChannels.filter((ch) => {
-          const lowVal = ch.value.toLowerCase();
-          if (
-            crossAdapterPersonalChannelKeys.has(`${ch.channel}:${lowVal}`) ||
-            crossAdapterPersonalChannelKeys.has(lowVal)
-          ) {
-            return false;
-          }
-          if (ch.channel === 'phone') {
-            const isProtectedSwitchboard =
-              ch.phoneSourceContext === 'json_ld_org' ||
-              ch.phoneSourceContext === 'corporate_switchboard_label' ||
-              ch.phoneSourceContext === 'floating_widget';
-            if (!isProtectedSwitchboard && matchesCrossPersonalDigits(ch.value)) {
+        if (
+          entry.companyChannels?.length &&
+          (plaintextExcludeE164s.size > 0 || plaintextExcludeKeys.size > 0)
+        ) {
+          entry.companyChannels = entry.companyChannels.filter((ch) => {
+            const lowVal = ch.value.toLowerCase();
+            if (
+              plaintextExcludeKeys.has(`${ch.channel}:${lowVal}`) ||
+              plaintextExcludeKeys.has(lowVal)
+            ) {
               return false;
             }
-          } else if (
-            (ch.channel === 'whatsapp' || ch.channel === 'zalo' || ch.channel === 'viber') &&
-            matchesCrossPersonalDigits(ch.value)
-          ) {
-            return false;
-          }
-          return true;
-        });
+            if (ch.channel === 'phone') {
+              const isProtectedSwitchboard =
+                ch.phoneSourceContext === 'json_ld_org' ||
+                ch.phoneSourceContext === 'corporate_switchboard_label' ||
+                ch.phoneSourceContext === 'floating_widget';
+              if (!isProtectedSwitchboard && matchesExactE164Set(plaintextExcludeE164s, 'phone', ch.value)) {
+                return false;
+              }
+            } else if (
+              isNumberChannelKind(ch.channel) &&
+              isPhoneNumberBearingChannelValue(ch.channel, ch.value) &&
+              matchesExactE164Set(plaintextExcludeE164s, ch.channel, ch.value)
+            ) {
+              return false;
+            }
+            return true;
+          });
+        }
+        if (
+          entry.publishedNumbers?.length &&
+          (actualPersonOwnedE164s.size > 0 || actualPersonOwnedExactKeys.size > 0)
+        ) {
+          entry.publishedNumbers = entry.publishedNumbers.filter((pn) => {
+            if (pn.unassignedReason === 'shared_mobile_across_staff') return true;
+            const extKey = pn.phoneExt ? pn.phoneExt.trim() : '';
+            const canon = canonicalizeNumberValueForKey(pn.channel, pn.value);
+            if (actualPersonOwnedExactKeys.has(`${pn.channel}|${canon}|${extKey}`)) {
+              return false;
+            }
+            if (pn.channel === 'phone') {
+              if (!extKey && matchesExactE164Set(actualPersonOwnedE164s, 'phone', pn.value)) {
+                return false;
+              }
+            } else if (
+              isPhoneNumberBearingChannelValue(pn.channel, pn.value) &&
+              matchesExactE164Set(actualPersonOwnedE164s, pn.channel, pn.value)
+            ) {
+              return false;
+            }
+            return true;
+          });
+        }
       }
     }
 
@@ -1275,9 +1415,12 @@ async function discoverCompanyContacts(
           contacts: pa.contacts,
           additionalContactBatches: pa.additionalContactBatches,
           companyChannels: pa.companyChannels,
+          publishedNumbers: pa.publishedNumbers,
           companyAttributesPatch: pa.companyAttributesPatch,
           suppressedEmails: loaded.suppressedEmails,
           lawfulBasis: input.lawfulBasis,
+          audit: input.audit,
+          ...(input.ingestionBatchId ? { ingestionBatchId: input.ingestionBatchId } : {}),
         });
         skippedSuppressed += res.skippedSuppressed;
         skippedInvalid += res.skippedInvalid;

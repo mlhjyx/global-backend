@@ -113,6 +113,12 @@
       "SELECT",
       "UPDATE"
     ],
+    "company_contact_number": [
+      "DELETE",
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "company_contact_point": [
       "DELETE",
       "INSERT",

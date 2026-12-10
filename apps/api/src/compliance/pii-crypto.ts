@@ -59,6 +59,16 @@ export const PII_PURPOSE = Object.freeze({
   DIRECTORY_CARD_DETAIL_CONTACTS: 'DirectoryCardDetail.contacts',
   /** A23：discovery_v3_operation.result 个人信息投影整包密文（每租户 HKDF DEK，随机 IV）。 */
   DISCOVERY_V3_OPERATION_RESULT: 'DiscoveryV3Operation.result',
+  /** N5 PR-A：company_contact_number 租户盲索引唯一键（number_blind_key）。 */
+  COMPANY_CONTACT_NUMBER_KEY: 'CompanyContactNumber.dedupeKey',
+  /** N5 PR-A：company_contact_number.value_ciphertext 确定性密文。 */
+  COMPANY_CONTACT_NUMBER_VALUE: 'CompanyContactNumber.value',
+  /** N5 PR-A：company_contact_number.raw_label_ciphertext 随机 IV 密文（防标签夹带人名碎片）。 */
+  COMPANY_CONTACT_NUMBER_LABEL: 'CompanyContactNumber.rawLabel',
+  /** N5 PR-A：contact_point.raw_label 随机 IV 密文。 */
+  CONTACT_POINT_RAW_LABEL: 'ContactPoint.rawLabel',
+  /** N5 PR-A：L1 单飞租户级 Redis 临时缓存整包随机 IV 密文（防号码与标签明文进 Redis）。 */
+  CRAWL_SINGLEFLIGHT_TENANT_PAYLOAD: 'CrawlSingleflight.tenantPayload',
 } as const);
 
 export type PlatformPiiScope =

@@ -412,7 +412,8 @@ export function resolveContactProvenance(
   const isSocial = adapterKey === 'social_presence' || acquisitionMethod === 'social_xray';
 
   // S3 裁定：社媒来源有职位时记 CONTEXT_INFERRED（绝不标 CONFIRMED），无职位记 UNKNOWN_NEEDS_ENRICH。
-  let roleStatus: ContactRoleStatus | undefined;
+  // N5 补齐 7 项归属契约：所有新建/更新联系人均须有明确非空 roleStatus（缺职位一律 UNKNOWN_NEEDS_ENRICH）。
+  let roleStatus: ContactRoleStatus;
   if (!hasTitle) {
     roleStatus = 'UNKNOWN_NEEDS_ENRICH';
   } else if (isSocial) {
@@ -422,7 +423,7 @@ export function resolveContactProvenance(
   } else if (KNOWN_ACTIVE_NON_SOCIAL_ADAPTERS.has(adapterKey)) {
     roleStatus = 'CONFIRMED';
   } else {
-    roleStatus = undefined;
+    roleStatus = 'CONFIRMED';
   }
 
   // S3 裁定：社媒来源仅当片段/正文明确含现任信号（由适配器传 affiliationStatus='CURRENT'）才标 CURRENT，否则留空。

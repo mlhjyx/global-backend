@@ -10,6 +10,12 @@ import {
   type PersonalContactPointType,
   type PersonalSocialOrImPointType,
 } from './contact-channel-types';
+import {
+  canonicalizeNumberValueForKey,
+  equivalentE164PhoneValues,
+  extractCanonicalE164FromNumberChannel,
+  isNumberChannelKind,
+} from './number-attribution';
 import { canonicalizeSuppressionValue } from './suppression-value';
 import { personNameKeyVariants } from './person-name';
 
@@ -344,8 +350,10 @@ function addCompanySharedNumberWithAliases(target: Set<string>, value: string): 
 }
 
 /**
- * 读取本公司已落库且未标 INVALID 的公司级 `phone` / `whatsapp` 渠道规范值集合：
- * 同公司总机或公司官方 WhatsApp 绝不作为个人独占渠道参与冲突、占用或佐证。
+ * 读取本公司已落库且未标 INVALID 的公司级 `phone` / `whatsapp` 渠道规范值集合，
+ * 同时合并 `company_contact_number` 中处于 ACTIVE 的 `COMPANY_SWITCHBOARD` 与
+ * `shared_mobile_across_staff` 多人共用热线：
+ * 同公司总机或明确多人共用号码绝不作为个人独占渠道参与冲突、占用或佐证。
  */
 export async function loadCompanySharedPhoneAndWhatsappNumbers(
   tx: Prisma.TransactionClient,
@@ -369,27 +377,141 @@ export async function loadCompanySharedPhoneAndWhatsappNumbers(
       };
     }
   ).companyContactChannel;
-  if (typeof delegate?.findMany !== 'function') return out;
+  if (typeof delegate?.findMany === 'function') {
+    const rows = await delegate.findMany({
+      where: {
+        workspaceId,
+        companyId,
+        channel: { in: ['phone', 'whatsapp'] },
+        status: { not: 'INVALID' },
+      },
+      select: { channel: true, value: true },
+    });
+    for (const row of rows) {
+      if (row.channel === 'phone') {
+        const norm = normalizedChannel('phone', row.value);
+        if (norm) addCompanySharedNumberWithAliases(out, norm);
+        const e164 = canonicalizeCompanyChannelPhoneE164(row.value, countryHint);
+        if (e164) addCompanySharedNumberWithAliases(out, e164);
+      } else if (row.channel === 'whatsapp') {
+        const norm = normalizedChannel('whatsapp', row.value);
+        if (norm) addCompanySharedNumberWithAliases(out, norm);
+      }
+    }
+  }
 
-  const rows = await delegate.findMany({
+  const ccnDelegate = (
+    tx as unknown as {
+      companyContactNumber?: {
+        findMany?: (args: unknown) => Promise<
+          Array<{
+            channel: string;
+            valuePlaintext: string | null;
+            valueCiphertext: string | null;
+          }>
+        >;
+      };
+    }
+  ).companyContactNumber;
+  if (typeof ccnDelegate?.findMany === 'function') {
+    const ccnRows = await ccnDelegate.findMany({
+      where: {
+        workspaceId,
+        companyId,
+        lifecycleStatus: { not: 'INVALID' },
+        OR: [
+          { attributionScope: 'COMPANY_SWITCHBOARD' },
+          { attributionScope: 'COMPANY_HOTLINE' },
+          { alsoCompanyHotline: true },
+          {
+            unassignedReason: {
+              in: [
+                'corporate_mobile',
+                'shared_mobile_across_staff',
+                'department_or_branch_mobile',
+                'corporate_messaging_number',
+              ],
+            },
+          },
+        ],
+      },
+      select: {
+        channel: true,
+        valuePlaintext: true,
+        valueCiphertext: true,
+      },
+    });
+    for (const row of ccnRows) {
+      const rawVal = row.valueCiphertext ?? row.valuePlaintext;
+      if (!rawVal || !isNumberChannelKind(row.channel)) continue;
+      const e164 = extractCanonicalE164FromNumberChannel(row.channel, rawVal, countryHint);
+      if (e164) {
+        for (const eq of equivalentE164PhoneValues(e164)) {
+          addCompanySharedNumberWithAliases(out, eq);
+        }
+      }
+      const canonical = canonicalizeNumberValueForKey(row.channel, rawVal);
+      if (canonical) out.add(canonical);
+    }
+  }
+  return out;
+}
+
+/**
+ * N5 B3：仅读取本公司已落库且处于 ACTIVE 的明确**多人共用**号码集合
+ * （`attribution_scope = 'COMPANY_HOTLINE'` 且 `unassigned_reason = 'shared_mobile_across_staff'`），
+ * 用于阻止后续单人观察把多人共用号写入任意员工的 `contact_point`（不误伤单人兼热线与公司座机分机）。
+ */
+export async function loadCompanyHardSharedStaffNumbers(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+  countryHint?: string | null,
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const ccnDelegate = (
+    tx as unknown as {
+      companyContactNumber?: {
+        findMany?: (args: unknown) => Promise<
+          Array<{
+            channel: string;
+            phoneExt?: string | null;
+            valuePlaintext: string | null;
+            valueCiphertext: string | null;
+          }>
+        >;
+      };
+    }
+  ).companyContactNumber;
+  if (typeof ccnDelegate?.findMany !== 'function') return out;
+  const rows = await ccnDelegate.findMany({
     where: {
       workspaceId,
       companyId,
-      channel: { in: ['phone', 'whatsapp'] },
-      status: { not: 'INVALID' },
+      lifecycleStatus: 'ACTIVE',
+      attributionScope: 'COMPANY_HOTLINE',
+      unassignedReason: 'shared_mobile_across_staff',
+      phoneExt: null,
     },
-    select: { channel: true, value: true },
+    select: {
+      channel: true,
+      phoneExt: true,
+      valuePlaintext: true,
+      valueCiphertext: true,
+    },
   });
   for (const row of rows) {
-    if (row.channel === 'phone') {
-      const norm = normalizedChannel('phone', row.value);
-      if (norm) addCompanySharedNumberWithAliases(out, norm);
-      const e164 = canonicalizeCompanyChannelPhoneE164(row.value, countryHint);
-      if (e164) addCompanySharedNumberWithAliases(out, e164);
-    } else if (row.channel === 'whatsapp') {
-      const norm = normalizedChannel('whatsapp', row.value);
-      if (norm) addCompanySharedNumberWithAliases(out, norm);
+    if (normalizeContactPhoneExt(row.phoneExt)) continue;
+    const rawVal = row.valueCiphertext ?? row.valuePlaintext;
+    if (!rawVal || !isNumberChannelKind(row.channel)) continue;
+    const e164 = extractCanonicalE164FromNumberChannel(row.channel, rawVal, countryHint);
+    if (e164) {
+      for (const eq of equivalentE164PhoneValues(e164)) {
+        addCompanySharedNumberWithAliases(out, eq);
+      }
     }
+    const canonical = canonicalizeNumberValueForKey(row.channel, rawVal);
+    if (canonical) out.add(canonical);
   }
   return out;
 }

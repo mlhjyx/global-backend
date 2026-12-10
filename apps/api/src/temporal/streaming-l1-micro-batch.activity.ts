@@ -321,8 +321,9 @@ export interface MicroBatchActivityDeps {
       shared?: SharedWebsiteFact;
       fresh?: DeliveryProfile;
       objectiveProfile?: ObjectiveCompanyProfile | null;
+      ingestionBatchId?: string;
     },
-  ) => Promise<void>;
+  ) => Promise<unknown>;
   readonly cancellation?: AbortSignal;
   readonly throwIfCancelled: () => void;
   /** Optional bounded concurrency gate for L1 website HTTP/Crawl4AI fetches (defaults to shared worker gate of 8). */

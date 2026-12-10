@@ -13,7 +13,9 @@ import { isWafOrStubWebsiteSummary } from './website-summary-hygiene';
  */
 
 import {
+  isStrongCrossWorkspaceSwitchboardPhone,
   isValidCompanyChannelPhoneSourceContext,
+  resolveCompanyPhoneCountryHint,
   type CompanyChannelPhoneSourceContext,
 } from '../discovery/company-channel-phone-guard';
 
@@ -173,6 +175,16 @@ const FORBIDDEN_TENANT_OR_PII_KEYS = new Set<string>([
   'raw_page_text',
   'visibletext',
   'visible_text',
+  'tenantonlypublishednumbers',
+  'tenant_only_published_numbers',
+  'publishednumbers',
+  'published_numbers',
+  'whatsappnumbers',
+  'whatsapp_numbers',
+  'publicwhatsapp',
+  'public_whatsapp',
+  'imhandles',
+  'im_handles',
 ]);
 
 const FREE_WEBMAIL_DOMAINS = new Set<string>([
@@ -705,10 +717,31 @@ export function sanitizeToGreenCompanyFact(
     strippedReasons.push(`scrubbed_inline_pii:${textPii}`);
   }
 
-  const switchboardPhones = sanitizeSwitchboardPhones(input.phones);
+  const candidatePhones = sanitizeSwitchboardPhones(input.phones);
+  const candidatePhoneContexts = sanitizeSwitchboardPhoneContexts(
+    candidatePhones,
+    input.switchboardPhoneContexts,
+  );
+  // N5 PR-A（建议 6）：跨空间共享绿色事实层仅留 3 类强总机证据（json_ld_org / impressum / corporate_switchboard_label）
+  // 且经 libphonenumber 确认为非手机/非混编固话（FIXED_LINE / TOLL_FREE / VOIP）。
+  const resolvedPhoneCountryHint = resolveCompanyPhoneCountryHint({
+    country: normalizeCountry(input.country),
+    domain,
+    url: input.homepageUrl,
+  });
+  const switchboardPhones = candidatePhones.filter((phone) =>
+    isStrongCrossWorkspaceSwitchboardPhone(phone, {
+      countryHint: resolvedPhoneCountryHint,
+      sourceContext: candidatePhoneContexts?.[phone],
+    }),
+  );
+  const strippedWeakPhones = candidatePhones.length - switchboardPhones.length;
+  if (strippedWeakPhones > 0) {
+    strippedReasons.push(`stripped_non_strong_switchboard_phones:${strippedWeakPhones}`);
+  }
   const switchboardPhoneContexts = sanitizeSwitchboardPhoneContexts(
     switchboardPhones,
-    input.switchboardPhoneContexts,
+    candidatePhoneContexts,
   );
   const homepageUrl = sanitizeCompanySiteUrl(input.homepageUrl, domain) ?? `https://${domain}/`;
   const inquiryFormUrl = sanitizeCompanySiteUrl(input.inquiryFormUrl, domain);

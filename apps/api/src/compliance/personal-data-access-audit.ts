@@ -19,6 +19,7 @@ export const PERSONAL_DATA_FIELD_CLASSES = [
   'phone',
   'linkedin',
   'contact_path',
+  'published_number',
 ] as const;
 export type PersonalDataFieldClass = (typeof PERSONAL_DATA_FIELD_CLASSES)[number];
 

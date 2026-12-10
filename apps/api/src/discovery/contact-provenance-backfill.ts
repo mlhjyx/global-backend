@@ -546,7 +546,6 @@ export async function runCanonicalContactProvenanceBackfill(
           { acquisitionMethod: null },
           { identityConfidence: null },
           { affiliationStatus: null },
-          { roleStatus: null },
           { buyingRole: null },
         ],
       },

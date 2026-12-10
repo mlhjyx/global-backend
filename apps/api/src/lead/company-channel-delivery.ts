@@ -1,5 +1,7 @@
 import { isSafePublicHttpsUrl } from '../channels/connector/channel-manifest-drivers';
+import { classifyPhoneFactForRouting } from '../discovery/company-channel-phone-guard';
 import { isBusinessRoleMailbox, isCompanyRoleAlias, isRecruitmentMailbox } from '../discovery/contact-classifier';
+import { isPhoneNumberBearingChannelValue } from '../discovery/number-attribution';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
 import type { LeadPackageCompanyChannel, LeadPackageSocialProfile } from '../discovery/company-channels';
@@ -137,13 +139,12 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
   }
   for (const row of input.company_channels) {
     if (row.suppression?.suppressed || row.subject_verified === false) continue;
-    // LeadQualified v2 事件合同只放行既有 4 类渠道（email / phone / form / whatsapp），不塞入新增长尾枚举。
-    if (
-      row.channel !== 'email' &&
-      row.channel !== 'phone' &&
-      row.channel !== 'form_url' &&
-      row.channel !== 'whatsapp'
-    ) {
+    // N5 B1（2026-12-09 晚负责人决定）：零个人信息事件快照（LeadQualified / LeadQualifiedContactsRefreshed）
+    // 绝不携带任何号码型 WhatsApp 或其他号码型 IM；仅放行安全职能邮箱、表单和可证明安全的非手机公司固话。
+    if (row.channel !== 'phone' && isPhoneNumberBearingChannelValue(row.channel, row.value)) {
+      continue;
+    }
+    if (row.channel !== 'email' && row.channel !== 'phone' && row.channel !== 'form_url') {
       continue;
     }
     if (
@@ -157,10 +158,18 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
       continue;
     let value: string | null = row.value;
     if (row.channel === 'phone') {
-      value = canonicalizeSuppressionValue('phone', row.value);
-    } else if (row.channel === 'whatsapp') {
-      const candidate = row.value.startsWith('+') ? `https://wa.me/${row.value.slice(1)}` : row.value;
-      value = whatsappUrl(candidate);
+      if (
+        row.phone_type !== 'landline' &&
+        row.phone_type !== 'toll_free' &&
+        row.phone_type !== 'voip'
+      ) {
+        continue;
+      }
+      const classified = classifyPhoneFactForRouting(row.value);
+      if (!classified.valid || !classified.plaintextSwitchboardAllowed) {
+        continue;
+      }
+      value = canonicalizeSuppressionValue('phone', classified.e164);
     }
     if (value) {
       add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url, {
@@ -173,17 +182,20 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
   for (const point of input.contact_points) {
     if (point.kind === 'contact_form') add('form', point.url, point.status, point.url);
   }
-  // LeadQualified v2 事件合同的 social_profiles 维持既有 6 平台与 contact_point/structured_org 来源枚举，
-  // 且剔除第三方待核（subject_verified === false），避免 SaaS 严格事件守卫拒收。
+  // LeadQualified v2 事件合同的 social_profiles 维持既有非号码官方社媒与 contact_point/structured_org 来源枚举，
+  // 且剔除所有号码型 WhatsApp/IM 与第三方待核（subject_verified === false）。
   const social_profiles = input.social_profiles
-    .filter((p) => !p.suppression?.suppressed && p.subject_verified !== false && isCompanyProfile(p.platform, p.url))
+    .filter(
+      (p) =>
+        !p.suppression?.suppressed &&
+        p.subject_verified !== false &&
+        !isPhoneNumberBearingChannelValue(p.platform, p.url) &&
+        isCompanyProfile(p.platform, p.url),
+    )
     .map(({ platform, url, source }) => ({
       platform,
       url,
       source: (source === 'structured_org' ? 'structured_org' : 'contact_point') as 'contact_point' | 'structured_org',
     }));
-  for (const profile of social_profiles) {
-    if (profile.platform === 'whatsapp') add('whatsapp', profile.url, 'UNVERIFIED', null);
-  }
   return { company_channels: [...channels.values()], social_profiles };
 }

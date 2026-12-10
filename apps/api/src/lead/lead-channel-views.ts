@@ -3,14 +3,26 @@ import {
   buildUnifiedCompanyContactMethods,
   extractCompanySocialProfiles,
   filterReachableCompanyChannels,
+  isProvenCorporateSwitchboardChannel,
   loadCompanyContactChannels,
   mergeLegacyCompanyChannelFallbacks,
   type LeadChannelSummary,
   type LeadPackageCompanyChannel,
   type LeadPackageSocialProfile,
+  type StoredCompanyContactChannel,
   type UnifiedContactMethod,
 } from '../discovery/company-channels';
+import {
+  hasPersonalOrMobilePhoneLabel,
+  resolveCompanyPhoneCountryHint,
+} from '../discovery/company-channel-phone-guard';
+import { computeCompanyContactNumberBlindKeyCandidates } from '../discovery/company-contact-number';
 import { contactPointHostSuppressed, reachableCompanyContactPoints } from '../discovery/company-contact-points';
+import {
+  isPhoneNumberBearingChannelValue,
+  resolvePhoneChannelInput,
+} from '../discovery/number-attribution';
+import { piiKeyConfigured } from '../compliance/pii-crypto';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   buildChannelSuppressionLookup,
@@ -22,7 +34,6 @@ import {
 import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 import {
   companyChannelDelivery,
-  whatsappUrl,
   isCompanyMailbox,
 } from './company-channel-delivery';
 
@@ -43,6 +54,8 @@ type PersonalPoint = {
   emailType: string | null;
   phoneType?: string | null;
   phoneExt?: string | null;
+  rawLabel?: string | null;
+  pageLocation?: string | null;
   verificationState: string;
 };
 type Contact = { id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
@@ -78,7 +91,7 @@ function groupByCompany<T extends { companyId?: string }>(rows: readonly T[]) {
 
 export async function loadLeadChannelViews(
   tx: Prisma.TransactionClient,
-  _workspaceId: string,
+  workspaceId: string,
   companies: Company[],
   canReadPersonal: boolean,
   loaded?: { suppressions: readonly Suppression[]; contacts: Contact[] },
@@ -117,6 +130,8 @@ export async function loadLeadChannelViews(
             emailType: true,
             phoneType: true,
             phoneExt: true,
+            rawLabel: true,
+            pageLocation: true,
             verificationState: true,
           },
         },
@@ -169,6 +184,33 @@ export async function loadLeadChannelViews(
     );
   }
 
+  const ccnDelegate = (tx as unknown as {
+    companyContactNumber?: {
+      findMany?: (args: unknown) => Promise<Array<{ companyId: string; numberBlindKey: string }>>;
+    };
+  }).companyContactNumber;
+  const personOwnedNumbers =
+    typeof ccnDelegate?.findMany === 'function'
+      ? await ccnDelegate.findMany({
+          where: {
+            companyId: { in: companyIds },
+            attributionScope: 'PERSON',
+            alsoCompanyHotline: false,
+          },
+          select: { companyId: true, numberBlindKey: true },
+        })
+      : [];
+  const personOwnedBlindKeysByCompany = new Map<string, Set<string>>();
+  for (const row of personOwnedNumbers) {
+    let set = personOwnedBlindKeysByCompany.get(row.companyId);
+    if (!set) {
+      set = new Set<string>();
+      personOwnedBlindKeysByCompany.set(row.companyId, set);
+    }
+    set.add(row.numberBlindKey);
+  }
+  const hasPiiKey = piiKeyConfigured();
+
   const channelsByCompany = groupByCompany(channels);
   const pointsByCompany = groupByCompany(points);
   const contactsByCompany = groupByCompany(contacts);
@@ -184,34 +226,49 @@ export async function loadLeadChannelViews(
       const persons = (contactsByCompany.get(company.id) ?? []).filter(
         (c) => c.fullName.trim() && !isPlaceholderContact(c),
       );
+      const companyPhoneCountryHint =
+        resolveCompanyPhoneCountryHint({ country: company.country, domain: company.domain }) ??
+        company.country;
       const invalidCompanyPhoneNumbers = new Set(
         rawChannels
           .filter((c) => c.channel === 'phone' && c.status === 'INVALID')
-          .map((c) => canonicalizeSuppressionValue('phone', c.value))
+          .map((c) => resolvePhoneChannelInput(c.value, c.phoneExt, companyPhoneCountryHint).e164)
           .filter((n): n is string => n !== null),
       );
-      const invalidCompanyWhatsappNumbers = new Set(
-        rawChannels
-          .filter((c) => c.channel === 'whatsapp' && c.status === 'INVALID')
-          .map((c) => canonicalizeSuppressionValue('whatsapp', c.value))
-          .filter((n): n is string => n !== null),
-      );
-      // 规格 §3.3-5：补齐 phone_type 后，只排除明确为个人手机（phone_type === 'mobile'）的号码，
-      // 绝不把高管名片上共用的公司总机座机（landline / toll_free / voip / unknown）从公司电话中误删。
-      const personalMobileNumbers = new Set<string>();
-      const personalWhatsappNumbers = new Set<string>();
+      // N5 B1：低权限读视图严禁透出任何个人直拨电话（含 landline 直拨）、手机号、未核实旧电话及号码型 IM。
+      // 仅当公司渠道行本身是经证实的非 legacy 企业总机，且个人联系点未标为直拨/手机、且未挂为纯 PERSON 加密行时，才允许保留公司总机。
+      const personalAnyPhoneNumbers = new Set<string>();
+      const personalDirectOrMobileNumbers = new Set<string>();
       const personalEmails = new Set<string>();
       for (const c of persons) {
         for (const p of c.contactPoints) {
-          if (p.type === 'phone' && p.phoneType === 'mobile') {
-            const canonical = canonicalizeSuppressionValue('phone', p.value);
-            if (canonical) personalMobileNumbers.add(canonical);
-          } else if (p.type === 'whatsapp') {
-            const canonical = canonicalizeSuppressionValue('whatsapp', p.value);
-            if (canonical) personalWhatsappNumbers.add(canonical);
+          if (p.type === 'phone') {
+            const canonical = resolvePhoneChannelInput(p.value, null, companyPhoneCountryHint).e164;
+            if (canonical) {
+              personalAnyPhoneNumbers.add(canonical);
+              if (
+                p.phoneType === 'mobile' ||
+                p.phoneType === 'unknown' ||
+                hasPersonalOrMobilePhoneLabel(p.rawLabel ?? '') ||
+                p.pageLocation === 'person_card'
+              ) {
+                personalDirectOrMobileNumbers.add(canonical);
+              }
+            }
           } else if (p.type === 'email') {
             personalEmails.add(p.value.trim().toLowerCase());
           }
+        }
+      }
+      const personOwnedBlindKeys = personOwnedBlindKeysByCompany.get(company.id) ?? new Set<string>();
+      const rawChannelByPhoneKey = new Map<string, StoredCompanyContactChannel>();
+      for (const rc of rawChannels) {
+        if (rc.channel !== 'phone' || rc.status === 'INVALID') continue;
+        const n = resolvePhoneChannelInput(rc.value, rc.phoneExt, companyPhoneCountryHint).e164;
+        if (!n) continue;
+        const prev = rawChannelByPhoneKey.get(n);
+        if (!prev || (!isProvenCorporateSwitchboardChannel(prev) && isProvenCorporateSwitchboardChannel(rc))) {
+          rawChannelByPhoneKey.set(n, rc);
         }
       }
       const urlKey = (value: string) => value.trim().replace(/\/+$/u, '').toLowerCase();
@@ -221,29 +278,41 @@ export async function loadLeadChannelViews(
           .filter((c) => c.status === 'INVALID' && c.value.trim().startsWith('https://'))
           .map((c) => urlKey(c.value)),
       ]);
-      function permitsCompanyPhone(value: string) {
-        const n = canonicalizeSuppressionValue('phone', value);
-        return n !== null && !invalidCompanyPhoneNumbers.has(n) && !personalMobileNumbers.has(n);
+      function permitsCompanyPhone(value: string, phoneExt?: string | null) {
+        const resolved = resolvePhoneChannelInput(value, phoneExt, companyPhoneCountryHint);
+        if (resolved.hasPhoneExtConflict) return false;
+        const n = resolved.e164;
+        if (n === null || invalidCompanyPhoneNumbers.has(n)) return false;
+        if (hasPiiKey && personOwnedBlindKeys.size > 0 && workspaceId) {
+          const keys = computeCompanyContactNumberBlindKeyCandidates(workspaceId, {
+            channel: 'phone',
+            value: n,
+            phoneExt: resolved.effectivePhoneExt,
+            countryHint: companyPhoneCountryHint,
+          });
+          if (keys.some((k) => personOwnedBlindKeys.has(k))) return false;
+        }
+        if (personalDirectOrMobileNumbers.has(n)) return false;
+        if (personalAnyPhoneNumbers.has(n)) {
+          const rawRow = rawChannelByPhoneKey.get(n);
+          if (!rawRow || !isProvenCorporateSwitchboardChannel(rawRow)) return false;
+        }
+        return true;
       }
       function permitsCompanyWhatsapp(value: string) {
         const trimmed = value.trim();
-        if (WHATSAPP_MESSAGE_SHORTLINK_RE.test(trimmed)) {
-          return !invalidUrls.has(urlKey(trimmed));
-        }
-        const n = canonicalizeSuppressionValue('whatsapp', trimmed);
-        return (
-          n !== null &&
-          !invalidCompanyPhoneNumbers.has(n) &&
-          !invalidCompanyWhatsappNumbers.has(n) &&
-          !personalMobileNumbers.has(n) &&
-          !personalWhatsappNumbers.has(n)
-        );
+        // N5 B1：低权限读视图只放行非号码型官方商业短链（https://wa.me/message/CODE），所有号码型 WhatsApp 一律不进明文公司渠道。
+        if (!WHATSAPP_MESSAGE_SHORTLINK_RE.test(trimmed)) return false;
+        return !invalidUrls.has(urlKey(trimmed));
       }
       const mergedChannels = mergeLegacyCompanyChannelFallbacks(rawChannels, rawPoints, company.attributes);
       const companyChannels = blocked
         ? []
         : filterReachableCompanyChannels(mergedChannels, activeSuppressions, company, globalHardBounces)
             .filter((c) => {
+              if (c.channel !== 'phone' && isPhoneNumberBearingChannelValue(c.channel, c.value)) {
+                return false;
+              }
               if (c.channel === 'email')
                 return (
                   isCompanyMailbox(
@@ -253,7 +322,7 @@ export async function loadLeadChannelViews(
                   permitsEmail(c.value) &&
                   !personalEmails.has(c.value.toLowerCase())
                 );
-              if (c.channel === 'phone') return permitsCompanyPhone(c.value);
+              if (c.channel === 'phone') return permitsCompanyPhone(c.value, c.phone_ext);
               if (c.channel === 'whatsapp') return permitsCompanyWhatsapp(c.value);
               return !invalidUrls.has(urlKey(c.value));
             })
@@ -290,14 +359,10 @@ export async function loadLeadChannelViews(
               return [];
             }
             if (profile.platform !== 'whatsapp') {
-              return [profile];
+              return isPhoneNumberBearingChannelValue(profile.platform, profile.url) ? [] : [profile];
             }
-            if (WHATSAPP_MESSAGE_SHORTLINK_RE.test(profile.url)) {
-              return permitsCompanyWhatsapp(profile.url) ? [profile] : [];
-            }
-            const url = whatsappUrl(profile.url);
-            return url && permitsCompanyWhatsapp(url) && !contactPointHostSuppressed(url, blockedDomains)
-              ? [{ ...profile, url }]
+            return WHATSAPP_MESSAGE_SHORTLINK_RE.test(profile.url) && permitsCompanyWhatsapp(profile.url)
+              ? [profile]
               : [];
           });
       const unifiedContactMethods = blocked
