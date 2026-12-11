@@ -564,7 +564,7 @@ export class SellerDocumentsService {
 
   /**
    * 混合检索（0.7×余弦 + 0.3×ts_rank_cd），限定公司、ready、未删；RLS 由 withWorkspace 承担。
-   * 查询文本走本机 BGE-M3 嵌入（数据不出域）；limit 上限 50。
+   * 只对同一模型版本的分块计算相似度，limit 上限 50。
    */
   async search(
     ctx: RequestContext,
@@ -583,7 +583,7 @@ export class SellerDocumentsService {
     const n = Math.min(Math.max(limit, 1), 50);
     let vector: number[];
     try {
-      const [embedded] = await this.embeddings.embed([trimmed], undefined, ctx.workspaceId);
+      const embedded = await this.embeddings.embedQuery(trimmed, 'seller_document', undefined, ctx.workspaceId);
       if (!Array.isArray(embedded) || embedded.length === 0) {
         throw new Error('empty embedding');
       }

@@ -208,6 +208,14 @@ export interface EntityGraphFact {
   readonly embedVersion: string | null;
 }
 
+export interface EntityGraphQueryEmbedding {
+  readonly vector: readonly number[];
+  readonly model: string;
+  readonly version: string;
+  /** Similarity orders candidates that satisfy the existing product filters. */
+  readonly rankOnly?: boolean;
+}
+
 /**
  * Compact objective company profile DTO aligned 1:1 with Track B (`@streaming-ai-eng`)
  * `ObjectiveCompanyProfile` for micro-batch ICP qualification and shared-pool recall.

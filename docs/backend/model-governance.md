@@ -1,6 +1,6 @@
 # 模型任务登记与改动规则
 
-[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 20 个注册任务及 46 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
+[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 20 个注册任务及 47 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
 
 ## 新增或修改
 
@@ -51,6 +51,16 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 
 决策人任务停用明文结果缓存，联系人投影的租户加密、重放与存量回填见 [V3 联系人结果](operation-result-pii.md)。
 
+### 本机 Harrier 向量模型
+
+`EMBEDDINGS_BACKEND=local` 时可通过本机 New API 与专用令牌使用 `EMBEDDINGS_MODEL=microsoft/harrier-oss-v1-0.6b`。配置须提供对应模型制品的 `EMBEDDINGS_VERSION`，输出维度为 1024。[向量客户端](../../apps/api/src/infra-clients/embeddings.client.ts) 在找买家和查画册时使用各自的 Harrier 查询指令，入库原文直接编码。共享公司库和卖方资料库按 `embed_model` 与 `embed_version` 匹配向量。
+
+Harrier 在共享库对满足既有产品条件的候选排序。产品仅有上位品类信号，或缓存记录与官网经营地信号冲突时，候选排在证据充分的公司之后，并在 L1 重新读取官网。校准集没有支持向量独立放宽产品条件的额外正例。
+
+先恢复卖方资料时，可设 `SHARED_POOL_EMBEDDINGS_ENABLED=false`，让共享公司库中的关键词及结构化召回继续工作。这个开关控制共享公司向量查询和异步写入，卖方资料的向量化仍按本机 Harrier 配置运行。
+
+切换前保留已有向量和版本标签。共享公司库用[现有回填工具](../../scripts/embed-platform-entity-graph.mts)按当前行数重算，卖方资料用[分块重嵌工具](../../apps/api/scripts/reembed-seller-document-chunks.mts)逐工作空间更新。启用前核对实际路由、候选和可检索资料的待更新数。启用后回退需一起恢复网关配置、运行时模型配置和旧向量。
+
 ## 数据去向索引
 
 表中号码对应台账 `calls[].id`。模型调用统一经 New API 网关，实际出口由配置决定。
@@ -62,7 +72,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | 买方公司资料与公开整页 | 14–26、31、42–44 | 文本任务经模型网关，探索轮的搜索工具由 ToolBroker 调用，公开 PDF 经 Docling。 |
 | 具名联系人与个人数据 | 27、28、31、45、46 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45、46 固定关闭结果缓存（`cacheable=false`），分别由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 与 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 控制。 |
 | 买方回信原文 | 30 | 当前仅登记，启用时须重新核对输入和出口。 |
-| 向量化文本分块与检索词 | 32–38 | 源码默认经本机模型网关请求本地嵌入模型。第 38 项传固定探活文本。 |
+| 向量化文本分块与检索词 | 32–38、47 | 源码默认经本机模型网关请求本地嵌入模型。第 38 项传固定探活文本。第 47 项按工作空间更新可检索的画册分块。 |
 
 ## 不该用模型的六条规矩
 

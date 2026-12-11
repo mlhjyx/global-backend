@@ -1367,7 +1367,7 @@
       "taskId": null,
       "name": "向量化 · 卖方资料检索",
       "code": "apps/api/src/seller-knowledge/seller-documents.service.ts",
-      "purpose": "将租户输入的 2–500 字符检索词向量化，与同空间同 embed_model/embed_version 分块算余弦距离",
+      "purpose": "将租户输入的 2–500 字符检索词向量化，与同模型、同版本分块计算余弦距离。Harrier 查询使用画册规格和资质检索指令。",
       "route": "embedding",
       "sourceDefaultModel": "site-builder-bge-m3-local",
       "sourceDefaultFallbackModels": [],
@@ -1395,11 +1395,12 @@
       "taskId": null,
       "name": "向量化 · 共享公司库 L0 召回",
       "code": "apps/api/src/discovery/streaming/shared-facts-hook.ts",
-      "purpose": "将 ICP 行业、产品、角色、品牌、认证和市场拼短文转 1024 维向量，做共享公司池召回",
+      "purpose": "将 ICP 行业、产品、角色、品牌、认证和市场拼短文转 1024 维向量，做共享公司池召回。Harrier 查询使用买家匹配指令，对满足既有产品条件的候选按同模型、同版本向量排序。",
       "route": "embedding",
       "sourceDefaultModel": "site-builder-bge-m3-local",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
+        "SHARED_POOL_EMBEDDINGS_ENABLED",
         "EMBEDDINGS_BACKEND",
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
@@ -1427,6 +1428,7 @@
       "sourceDefaultModel": "site-builder-bge-m3-local",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
+        "SHARED_POOL_EMBEDDINGS_ENABLED",
         "EMBEDDINGS_BACKEND",
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
@@ -1743,6 +1745,35 @@
       "cacheable": false,
       "timingNotes": "默认主模型 gpt-6.2-sol（reasoningEffort: low），禁用跨通道自动切 Claude（默认开关 PERSON_CONTACT_MODEL_EXTRACT_ENABLED 关闭）；单块 <=3,600 字符 / <=16 原子块，单页上限 6 块（并发 2）/ 90¢，单公司上限 10 块 / 4 页 / 150¢（同公司跨适配器内存单飞去重），单运行上限 120 块 / 1,500¢；单块超时 primaryAttemptTimeoutMs=120s / timeoutMs=150s，开开关时 public_web / decision_maker 单源执行时钟放宽至 150s（墙钟 210s），关闭态维持 90s / 180s；未触发、关闭或网关失败时严格退回 5 类白名单安全态（人级电话与 IM 恒为 0）。",
       "cacheNotes": "个人数据类任务固定关闭结果缓存（cacheable=false），不进 llm_extraction_cache，不写跨空间 website_objective_profile_cache。"
+    },
+    {
+      "id": 47,
+      "taskId": null,
+      "name": "向量化 · 卖方资料旧向量更新 CLI",
+      "code": "apps/api/scripts/reembed-seller-document-chunks.mts",
+      "purpose": "在指定工作空间按批重嵌可检索画册的过期向量，使用原分块文本，每批 8 块。",
+      "route": "embedding",
+      "sourceDefaultModel": "microsoft/harrier-oss-v1-0.6b",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "cacheNotes": "已存在同模型同版本向量时跳过。"
     }
   ]
 }

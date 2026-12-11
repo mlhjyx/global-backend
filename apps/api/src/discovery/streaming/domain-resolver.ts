@@ -29,6 +29,8 @@ import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing } from '../company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
+import { assessSharedPoolEvidence, type SharedPoolEvidenceScope } from '../shared-pool-evidence';
+import { productFamilyVerificationTerms } from '../product-intent';
 import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
@@ -601,6 +603,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   isImportedBuyer: boolean;
   industries?: readonly string[];
   deferSharedFactsWriteback?: boolean;
+  sharedPoolEvidenceScope?: SharedPoolEvidenceScope;
   stages?: L1Stages;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
@@ -618,6 +621,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   sharedFactHit: boolean;
   sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
   sharedWebsiteFact?: { green: GreenCompanyFact; entity?: EntityGraphFact | null };
+  marketNeedsVerification?: true;
+  productSubtypeNeedsVerification?: true;
   entityFact?: EntityGraphFact | null;
   freshnessTier?: FreshnessTier | null;
   cooldownFlagged: boolean;
@@ -726,8 +731,14 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   });
   const cooldownFlagged = preFetch.cooldown.cooledDown;
   const cooldownRetryAfterDays = cooldownFlagged ? preFetch.cooldown.retryAfterDays : null;
+  const cachedFact = preFetch.entityFact ?? preFetch.fact ?? preFetch.fallbackFact;
+  const cachedEvidence = cachedFact && input.sharedPoolEvidenceScope
+    ? assessSharedPoolEvidence(cachedFact, input.sharedPoolEvidenceScope) : null;
+  const productSubtypeNeedsVerification = Boolean(cachedEvidence && cachedEvidence.productMatch !== 'direct' &&
+    productFamilyVerificationTerms(input.sharedPoolEvidenceScope?.productIntent).length);
+  const needsFreshEvidence = cachedEvidence?.marketNeedsVerification || productSubtypeNeedsVerification;
 
-  if (preFetch.hit && preFetch.syntheticExtraction && !hasRegistrationEvidence(input.company.attributes) &&
+  if (!needsFreshEvidence && preFetch.hit && preFetch.syntheticExtraction && !hasRegistrationEvidence(input.company.attributes) &&
     resolved.source === 'existing') {
     const sharedObjectiveProfile = preFetch.entityFact
       ? projectEntityGraphToObjectiveProfile(preFetch.entityFact, {
@@ -817,8 +828,13 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       extraction.visibleText.trim().length >= 200 || extraction.jsonLd.products.length > 0 ||
       extraction.jsonLd.descriptions.some(description => description.trim().length >= 80)
     );
-    if (verifyProposedDomain && !usable) {
-      return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'WEBSITE_UNAVAILABLE' };
+    if ((verifyProposedDomain || needsFreshEvidence) && !usable) {
+      return {
+        ...empty,
+        domain: verifyProposedDomain ? null : effectiveDomain,
+        domainResolutionSource: resolved.source,
+        evidenceLimit: 'WEBSITE_UNAVAILABLE',
+      };
     }
     const verifyRegistry = () => reconcileWebsiteRegistry({ ...input, domain: effectiveDomain, verifyProposedDomain,
       facts: extraction?.websiteIdentity, authorizeExternalAction: authorizeWebsite,
@@ -885,7 +901,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (outcome !== 'saved') return { domain: null, domainResolutionSource: 'conflict', evidenceLimit: 'IDENTITY_CONFLICT', extraction: null,
         sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
     }
-    if (!input.deferSharedFactsWriteback && (!boundCompany || boundCompany.id === input.companyId)) {
+    if (!input.deferSharedFactsWriteback && !cachedEvidence?.marketNeedsVerification && (!boundCompany || boundCompany.id === input.companyId)) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,
         legalName: input.company.name,
@@ -905,6 +921,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     extraction,
     boundCompany,
     entityFact: preFetch.entityFact,
+    ...(cachedEvidence?.marketNeedsVerification ? { marketNeedsVerification: true as const } : {}),
+    ...(productSubtypeNeedsVerification ? { productSubtypeNeedsVerification: true as const } : {}),
     sharedFactHit: false,
     cooldownFlagged,
     cooldownRetryAfterDays,
