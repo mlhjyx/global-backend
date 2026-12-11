@@ -282,12 +282,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     };
   }
 
-  private async readSearchSource(hit: WebSearchToolHit, ctx: ExecutionContext): Promise<SearchPageEvidence | null> {
+  private async readSearchSource(hit: WebSearchToolHit, ctx: ExecutionContext, ukRegistryAllowed: boolean): Promise<SearchPageEvidence | null> {
     const from = hostOf(hit.url);
     if (!from || isPersonProfileUrl(hit.url)) return null;
-    const result = await this.deps.broker!.invoke<{ url: string; maxChars: number }, {
+    const result = await this.deps.broker!.invoke<{ url: string; maxChars: number; ukRegistrationEvidence?: true }, {
       url: string; text: string; contentHash: string;
-    }>('crawl4ai.fetch', { url: hit.url, maxChars: 12_000 }, this.toolCtx(ctx));
+    }>('crawl4ai.fetch', { url: hit.url, maxChars: 12_000, ...(ukRegistryAllowed ? { ukRegistrationEvidence: true } : {}) }, this.toolCtx(ctx));
     const page = result.data;
     if (
       !page?.text || !isStableSafeHttpsUrl(page.url) || !page.url.startsWith('https://') ||
@@ -442,6 +442,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     let explored: readonly ModelWebSearchCandidate[];
     let verifiedSources: readonly SearchEvidence[];
     const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
+    const ukRegistryAllowed = evidenceAllowed && (markets.some(market => market.countryISO2 === 'GB') || this.marketHint(query) === 'GB');
     const searcher = this.searcher(ctx);
     const baseModelContext = this.modelCtx(ctx);
     const searchModelContext = markets.length
@@ -484,9 +485,9 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
             return rows;
           },
           ...(evidenceAllowed
-            ? { readSource: (hit: WebSearchToolHit) => optionalEvidence(signal, () => this.readSearchSource(hit, ctx)) }
+            ? { readSource: (hit: WebSearchToolHit) => optionalEvidence(signal, () => this.readSearchSource(hit, ctx, ukRegistryAllowed)) }
             : {}),
-          ...(evidenceAllowed && (markets.some(market => market.countryISO2 === 'GB') || this.marketHint(query) === 'GB')
+          ...(ukRegistryAllowed
             ? { lookupRegistry: (number: string) => optionalEvidence(signal, () => this.checkUkRegistry(number, ctx)) }
             : {}),
         },

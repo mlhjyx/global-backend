@@ -21,7 +21,7 @@ import {
 } from '../adapters/static-page-evidence';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
-import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
+import { captureCompanyContactNavigation, captureCompanySearchNavigation } from '../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { PAGE_EVIDENCE_PARSER_VERSION, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
@@ -500,7 +500,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true | 'fresh'; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true; sellerEvidence?: 1 };
+type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true | 'fresh'; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true; sellerEvidence?: 1; ukRegistrationEvidence?: true };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -617,7 +617,8 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.sellerEvidence === 1 ? `:${PAGE_EVIDENCE_PARSER_VERSION}` : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.sellerEvidence === 1 ? `:${PAGE_EVIDENCE_PARSER_VERSION}` : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}` +
+      (i.ukRegistrationEvidence ? ':uk-registration-v1' : ''),
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -652,6 +653,7 @@ export function createCrawl4aiFetchTool(
     healthCheck: async () => ({ healthy: true, detail: "crawl4ai" }),
     discoveryV3SingleWireTimeoutMs: HTTP_FIRST_TIMEOUT_MS,
     executeDiscoveryV3: async (input, ctx) => {
+      if (input.ukRegistrationEvidence) throw new Error('REGISTRATION_EVIDENCE_CONTEXT_INVALID');
       if (input.sellerHomepage || input.sellerEvidence !== undefined) throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       manufacturerProfileCaptureKey(input);
       const empty = { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
@@ -674,7 +676,8 @@ export function createCrawl4aiFetchTool(
     },
     readCached: async (input, ctx, beforeRobotsWire) => {
       // Exact provenance, manufacturer and seller recipes retain their own execution path.
-      if (input.exactHtml || input.profileTextRevision || input.sellerHomepage || (!input.contactCacheOnly && isPdfDocumentUrl(input.url))) return undefined;
+      if (input.exactHtml || input.profileTextRevision || input.sellerHomepage || input.ukRegistrationEvidence ||
+          (!input.contactCacheOnly && isPdfDocumentUrl(input.url))) return undefined;
       const only = Boolean(input.contactCacheOnly);
       if (only && ctx.taskContractId !== 'contact.find_decision_makers') return emptyCrawl4aiFetchResult(input.url);
       if (!dependencies.urlContentCache || !urlContentCacheEnabled() || (!only && !httpFirstEnabled())) {
@@ -711,6 +714,9 @@ export function createCrawl4aiFetchTool(
     },
     execute: async (input, ctx) => {
       manufacturerProfileCaptureKey(input);
+      if (input.ukRegistrationEvidence && ctx.taskContractId !== 'discovery.web_search_candidates') {
+        throw new Error('REGISTRATION_EVIDENCE_CONTEXT_INVALID');
+      }
       if (input.sellerEvidence !== undefined &&
           (input.sellerEvidence !== 1 || !input.sellerHomepage || input.contactCacheOnly)) {
         throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
@@ -837,7 +843,7 @@ export function createCrawl4aiFetchTool(
       {
         const httpFirst = dependencies.fetchHttpFirst ?? fetchPageHttpFirst;
         const cache =
-          !exact && httpFirstEnabled() && dependencies.urlContentCache && urlContentCacheEnabled()
+          !exact && !input.ukRegistrationEvidence && httpFirstEnabled() && dependencies.urlContentCache && urlContentCacheEnabled()
             ? { workspaceId: ctx.workspaceId, port: dependencies.urlContentCache }
             : undefined;
         let gateFailure: { error: unknown } | undefined;
@@ -855,7 +861,7 @@ export function createCrawl4aiFetchTool(
           ...(input.sellerHomepage ? {
             captureNavigation: captureSellerWebsiteNavigation,
             navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
-          } : { captureNavigation: captureCompanyContactNavigation }),
+          } : { captureNavigation: input.ukRegistrationEvidence ? captureCompanySearchNavigation : captureCompanyContactNavigation }),
           ...(exact ? { exactUrl: true } : {}),
           ...(!directoryPage && !exact ? { allowSameSiteHttpRedirect: true } : {}),
           ...(input.sellerEvidence === 1 ? { evidenceBlocks: true as const } : {}),

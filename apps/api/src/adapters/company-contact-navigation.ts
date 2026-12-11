@@ -1,4 +1,7 @@
 import type { CompanyNavigationCapture } from './company-navigation';
+import { isDocumentLevelFooterElement } from '../discovery/shared-contact-channel-extractor';
+import { websiteLegalText } from '../discovery/streaming/raw-html-parser';
+import { readRegistrationMarks } from '../discovery/streaming/website-registration';
 import { companyNavigationLinks } from '../discovery/website-profile/contact-paths';
 
 /** Fixed Tool composition only. It observes this guarded response; it never fetches a link. */
@@ -37,4 +40,19 @@ export const captureCompanyContactNavigation: CompanyNavigationCapture = (docume
   // All URLs come from real anchors and the unchanged strict finder. Labels here
   // are fixed vocabulary, not page text/names; at most six canonical links.
   return companyNavigationLinks(links(), company.hostname).map(link => `[${link.label}](${link.target})`).join('\n');
+};
+
+/** Keep labeled company numbers from the public footer before Readability removes it. */
+export const captureCompanySearchNavigation: CompanyNavigationCapture = (document, requestedUrl, responseUrl) => {
+  const excluded = 'script, style, template, noscript, [hidden], [aria-hidden="true"]';
+  const footers = Array.from(document.querySelectorAll('footer, [role="contentinfo"], .site-footer, #footer'))
+    .filter(footer => isDocumentLevelFooterElement(footer) && !footer.closest(excluded));
+  const numbers = new Set(footers.flatMap(footer => {
+    const visible = footer.cloneNode(true) as Element;
+    for (const node of Array.from(visible.querySelectorAll(excluded))) node.remove();
+    return readRegistrationMarks(websiteLegalText(visible.innerHTML)).registrationNumbers;
+  }));
+  const registrationLines = Array.from(numbers).slice(0, 3).map(number => `Company number: ${number}`);
+  return [...registrationLines, captureCompanyContactNavigation(document, requestedUrl, responseUrl)]
+    .filter(Boolean).join('\n');
 };
