@@ -226,7 +226,7 @@
     },
     "discovery.web_search_candidates": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "7ea0dc2c51d68307d6be7fd625cc36714f2e67cb46d154f60f3f1ec083a39fca",
+      "promptTemplateHash": "9f40137b52a105068f8fc26c7d56ff58f35e8269644643c7459add3e896325e6",
       "promptSources": [
         "apps/api/src/discovery/model-web-search/model-web-search.ts#buildModelWebSearchMessages",
         "apps/api/src/discovery/model-web-search/model-web-search.ts#MODEL_WEB_SEARCH_TOOLS",

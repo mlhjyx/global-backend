@@ -1260,7 +1260,8 @@ export function createDiscoveryActivities(deps: {
           }> = [];
           const r = await a.discoverCompanies(q, {
             ...ctx,
-            ...((a.key === 'directory' || companiesHouse) && activity ? { signal: activity.cancellationSignal } : {}),
+            ...((a.key === 'directory' || a.key === 'model_web_search' || companiesHouse) && activity
+              ? { signal: activity.cancellationSignal } : {}),
             onDurableReceipt: (producerId, receipt) => {
               if (!DISCOVERY_DOMAIN_ACK_PRODUCERS.has(producerId)) {
                 throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');

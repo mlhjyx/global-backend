@@ -501,6 +501,7 @@ export class RouterModelGateway extends ModelGateway {
         firstInput,
         runCtx,
       ), Boolean(providerInput.readSearchJudgeClues));
+      assertAcquisitionWebSearchResponse(input.task, input.model, first);
       if (input.transformOutput && input.isTransformedOutput?.(first.data)) {
         return first;
       }
@@ -635,6 +636,12 @@ export class RouterModelGateway extends ModelGateway {
         first.webSearch,
         repair.webSearch,
       );
+      assertAcquisitionWebSearchResponse(input.task, input.model, {
+        ...repair,
+        usage: mergeStructuredUsage(first.usage, repair.usage),
+        webSearch: mergedWebSearch,
+        callCount: 2,
+      });
       if (input.transformOutput && input.isTransformedOutput?.(repair.data)) {
         return {
           ...repair,
@@ -965,6 +972,7 @@ export class RouterModelGateway extends ModelGateway {
               ctx.durableResultSchema,
               replay,
             ) as ModelResult<T>;
+            assertAcquisitionWebSearchResponse(input.task, input.model, restored);
             const returned = reservation.receipt
               ? { ...restored, durableReceipt: reservation.receipt }
               : restored;
