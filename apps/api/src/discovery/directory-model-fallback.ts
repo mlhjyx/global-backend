@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { microusdFromTokens, type TokenUsageLike } from '../model-gateway/model-token-cost';
 import type { DirectoryAddress } from './directory-address-contract';
 import {
   inferNameFromPersonalEmail,
@@ -51,73 +50,6 @@ export const SCHEME_B_QUERY_CHUNK_CONCURRENCY = 4;
 export const SCHEME_B_MAX_CHUNKS_PER_PAGE = DEFAULT_VERBATIM_MAX_CHUNKS;
 /** Hard per-query model call cap (up to 2 full 8-chunk Scheme B pages per query). */
 export const SCHEME_B_MAX_CHUNKS_PER_QUERY = 16;
-/** Conservative fallback cost per call when token usage is absent (cents; matches task-registry maxCostCents). */
-export const SCHEME_B_MAX_COST_CENTS_PER_CHUNK = 25;
-/**
- * Per-page token-estimated cost wave-cutoff ceiling (cents): $2.00 (200c).
- * Accumulated from actual token usage after each settled chunk; once reached, no further
- * waves are dispatched for this page (in-flight chunks up to concurrency 2 still finish).
- */
-export const SCHEME_B_MAX_COST_CENTS_PER_PAGE =
-  SCHEME_B_MAX_CHUNKS_PER_PAGE * SCHEME_B_MAX_COST_CENTS_PER_CHUNK;
-/**
- * Per-query token-estimated cost wave-cutoff ceiling (cents): $4.00 (400c).
- * Accumulated across all Scheme B chunks in the query; once reached, no further waves dispatch.
- */
-export const SCHEME_B_MAX_COST_CENTS_PER_QUERY =
-  SCHEME_B_MAX_CHUNKS_PER_QUERY * SCHEME_B_MAX_COST_CENTS_PER_CHUNK;
-
-/** Conservative vendor list rates (USD per 1M tokens) used to estimate Scheme B spend ceilings. */
-const SCHEME_B_VENDOR_USD_PER_MTOK: Readonly<
-  Record<string, { readonly input: number; readonly output: number; readonly cachedInput: number }>
-> = Object.freeze({
-  'gpt-6.2-sol': Object.freeze({ input: 2.0, output: 10.0, cachedInput: 0.1 }),
-  'claude-sonnet-5-5': Object.freeze({ input: 2.0, output: 10.0, cachedInput: 0.1 }),
-});
-const DEFAULT_SCHEME_B_VENDOR_RATE = Object.freeze({ input: 2.0, output: 10.0, cachedInput: 0.1 });
-
-/**
- * Estimate a settled Scheme B chunk's spend in cents using token usage + model pricing.
- * Takes the conservative max of `microusdFromTokens` (respecting operator overrides),
- * vendor list pricing, and any explicit `costUsd`; falls back to `callCount * 25c` when
- * token counts are absent so missing usage can never bypass the per-page / per-query cap.
- */
-export function estimateSchemeBChunkCostCents(args: {
-  readonly usage?: TokenUsageLike & { readonly costUsd?: number };
-  readonly model?: string;
-  readonly callCount?: number;
-  readonly env?: NodeJS.ProcessEnv;
-}): number {
-  const explicitCents =
-    typeof args.usage?.costUsd === 'number' &&
-    Number.isFinite(args.usage.costUsd) &&
-    args.usage.costUsd > 0
-      ? args.usage.costUsd * 100
-      : 0;
-  const inputTokens = Math.max(0, args.usage?.inputTokens ?? 0);
-  const outputTokens = Math.max(0, args.usage?.outputTokens ?? 0);
-  if (inputTokens + outputTokens > 0) {
-    const cached = Math.max(0, Math.min(inputTokens, args.usage?.cachedInputTokens ?? 0));
-    const uncachedInput = inputTokens - cached;
-    const modelKey = (args.model ?? args.usage?.model ?? '').trim().toLowerCase().split('/').pop() ?? '';
-    const vendorRate = SCHEME_B_VENDOR_USD_PER_MTOK[modelKey] ?? DEFAULT_SCHEME_B_VENDOR_RATE;
-    // $1 / 1M tokens = 100c / 1_000_000 = 1 / 10_000 cents per token
-    const vendorCents =
-      (uncachedInput * vendorRate.input +
-        cached * vendorRate.cachedInput +
-        outputTokens * vendorRate.output) /
-      10_000;
-    const gatewayMicrousd = microusdFromTokens(args.usage, { model: args.model, env: args.env });
-    const gatewayCents = gatewayMicrousd !== null && gatewayMicrousd > 0 ? gatewayMicrousd / 10_000 : 0;
-    return Math.max(explicitCents, vendorCents, gatewayCents);
-  }
-  if (explicitCents > 0) return explicitCents;
-  const calls =
-    typeof args.callCount === 'number' && Number.isFinite(args.callCount) && args.callCount > 0
-      ? Math.trunc(args.callCount)
-      : 1;
-  return calls * SCHEME_B_MAX_COST_CENTS_PER_CHUNK;
-}
 /**
  * Dedicated query group window when `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED=1` (10 minutes).
  * Sizing formula: per-page max 8 chunks at concurrency 2 => 4 serial waves;

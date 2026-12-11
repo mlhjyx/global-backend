@@ -72,7 +72,6 @@ import {
 
 export type ReverifyStopReason =
   | 'already_running'
-  | 'cost_budget'
   | 'time_budget'
   | 'cancelled'
   | 'circuit_open';
@@ -93,16 +92,9 @@ export interface ReverifyOptions {
   ignoreSchedule: boolean;
   /** 幂等周期桶（默认 UTC 日期 YYYY-MM-DD）。 */
   requestBucket: string;
-  /** 可选单轮成本上限（微美元）；达到后停止后续外呼，不突破计费护栏。 */
-  maxCostMicrousd?: number;
-  /**
-   * 为 true 时将同一 UTC 天内该 actor 已落账的 `cost_microusd` 计入 `maxCostMicrousd`，
-   * 避免进程重启或人工补跑放大当日花费。
-   */
-  enforceDailyCostCap?: boolean;
   /** 可选单轮墙钟时间上限（毫秒）；超时后不再领取新点，正常返回已完成部分。 */
   maxDurationMs?: number;
-  /** 批内点级并发度（缺省 1，钳制到 1..4）；仍共享全局 ratePerSecond 令牌与成本/熔断护栏。 */
+  /** 批内点级并发度（缺省 1，钳制到 1..4）；仍共享全局 ratePerSecond 限速。 */
   concurrency?: number;
   /** 最少可用健康验证器数；缺省为 providers.length >= 2 ? 2 : 1。 */
   minActiveProviders?: number;
@@ -528,32 +520,6 @@ export async function runReverifySweep(input: {
     const startedAtMs = Date.now();
     const sweepNow = now();
 
-    // 当日已花费预查（仅在 enforceDailyCostCap=true 且配置了 maxCostMicrousd 时启用）。
-    let priorSpentTodayMicrousd = 0;
-    if (
-      options.enforceDailyCostCap &&
-      options.maxCostMicrousd !== undefined &&
-      typeof prisma.contactPointVerificationEvent?.aggregate === 'function'
-    ) {
-      const dayStart = new Date(
-        Date.UTC(sweepNow.getUTCFullYear(), sweepNow.getUTCMonth(), sweepNow.getUTCDate()),
-      );
-      const dayEnd = new Date(dayStart.getTime() + DAY_MS);
-      const agg = await prisma.contactPointVerificationEvent.aggregate({
-        where: {
-          actorId,
-          ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
-          createdAt: { gte: dayStart, lt: dayEnd },
-        },
-        _sum: { costMicrousd: true },
-      });
-      priorSpentTodayMicrousd = Number(agg._sum.costMicrousd ?? 0n);
-      if (priorSpentTodayMicrousd >= options.maxCostMicrousd) {
-        summary.stopReason = 'cost_budget';
-        return summary;
-      }
-    }
-
     const candidates = await selectCandidates(prisma, options, states, sweepNow, gatePolicy);
     summary.selected = candidates.length;
     if (candidates.length === 0) return summary;
@@ -640,13 +606,6 @@ export async function runReverifySweep(input: {
         Date.now() - startedAtMs >= options.maxDurationMs
       ) {
         stopReason = 'time_budget';
-        return stopReason;
-      }
-      if (
-        options.maxCostMicrousd !== undefined &&
-        priorSpentTodayMicrousd + summary.costMicrousd >= options.maxCostMicrousd
-      ) {
-        stopReason = 'cost_budget';
         return stopReason;
       }
       return null;

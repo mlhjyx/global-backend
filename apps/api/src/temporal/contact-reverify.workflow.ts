@@ -20,8 +20,7 @@ export interface ContactReverifySweepInput {
  *
  * 护栏：可通过 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 独立暂停；活动内执行供应商凭据 +
  * `data_provider=ENABLED` + `source_policy` + 熔断（主验健康且可用验证器 ≥ 2）四重门，
- * 并由单飞锁、15 分钟墙钟预算、限速与单日/单轮成本上限（`CONTACT_REVERIFY_MAX_COST_MICROUSD`，
- * 默认 $10）约束付费外呼。
+ * 调用受单飞锁、每轮候选数、墙钟时限（默认 15 分钟）与限速约束，实际费用随验证事件记录。
  */
 export async function contactReverifySweepWorkflow(
   input: ContactReverifySweepInput = {},
