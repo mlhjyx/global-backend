@@ -32,8 +32,16 @@ function isManagedEmbeddingEndpoint(baseUrl: string): boolean {
 }
 
 const EMBED_TIMEOUT_MS = 120_000; // CPU 推理留足余量
-const DEFAULT_DIM = 1024; // BGE-M3（D14）
+const DEFAULT_DIM = 1024;
 export const LOCAL_EMBEDDING_MODEL_ALIAS = 'site-builder-bge-m3-local';
+export const HARRIER_EMBEDDING_MODEL = 'microsoft/harrier-oss-v1-0.6b';
+
+const HARRIER_QUERY_INSTRUCTIONS = {
+  buyer_company: 'Given a B2B buyer profile, retrieve company profiles that match the products, applications, buyer roles, and markets.',
+  seller_document: 'Given a product or technical question, retrieve seller catalogue passages that provide the requested specifications, applications, or certifications.',
+} as const;
+
+export type EmbeddingQueryPurpose = keyof typeof HARRIER_QUERY_INSTRUCTIONS;
 
 interface EmbeddingsResponse {
   data?: { index?: number; embedding?: number[] }[];
@@ -88,16 +96,13 @@ function requestSignal(external?: AbortSignal): AbortSignal {
 }
 
 /**
- * 自托管 embedding 客户端（D14：BGE-M3，经统一 New API 的 OpenAI 兼容
- * /embeddings 端点访问；模型仍在本机运行，数据不出域）。
- * 维度硬校验：错维度绝不落库（混向量空间是静默毒药）。
+ * 经 New API 的 OpenAI 兼容端点请求 1024 维向量。
+ * 自托管模型使用本机网关与专用令牌。
  */
 @Injectable()
 export class EmbeddingsClient implements OnModuleInit {
   private readonly logger = new Logger(EmbeddingsClient.name);
   readonly backendMode: EmbeddingsBackendMode = resolveEmbeddingsBackendMode(process.env);
-  /** 行级 embed_version：换模型/量化档按版本重嵌，不混空间（02 §12）。 */
-  readonly version = process.env.EMBEDDINGS_VERSION ?? 'bge-m3:2026-07';
   readonly dim = Number(process.env.EMBEDDINGS_DIM) || DEFAULT_DIM;
   /** 显式透传 OpenAI/DashScope 兼容 `dimensions` 参数（如 text-embedding-3-small / text-embedding-v3 输出 1024 维）。 */
   readonly sendDimensions =
@@ -111,14 +116,16 @@ export class EmbeddingsClient implements OnModuleInit {
   private readonly managedEndpointValid = isManagedEmbeddingEndpoint(this.baseUrl);
   private readonly localBreakGlass =
     this.backendMode === 'local' && this.endpointKind === 'ollama';
-  // local 模式固定私有别名（忽略 EMBEDDINGS_MODEL）；仅显式启用 EMBEDDINGS_BACKEND=managed_api
-  // 时允许通过 EMBEDDINGS_MODEL 指向 new-api/托管嵌入模型。
+  private readonly configuredModel = firstNonBlank(process.env.EMBEDDINGS_MODEL);
+  // local 模式仅支持内置模型，任意模型名仍需经显式的 managed_api 配置。
   readonly model =
-    this.backendMode === 'managed_api'
-      ? (firstNonBlank(process.env.EMBEDDINGS_MODEL) ?? LOCAL_EMBEDDING_MODEL_ALIAS)
-      : this.localBreakGlass
-        ? 'bge-m3'
-        : LOCAL_EMBEDDING_MODEL_ALIAS;
+    this.configuredModel === HARRIER_EMBEDDING_MODEL || this.backendMode === 'managed_api'
+      ? (this.configuredModel ?? LOCAL_EMBEDDING_MODEL_ALIAS)
+      : this.localBreakGlass ? 'bge-m3' : LOCAL_EMBEDDING_MODEL_ALIAS;
+  /** 版本标识随模型制品写入向量行。 */
+  readonly version = this.model === HARRIER_EMBEDDING_MODEL
+    ? (process.env.EMBEDDINGS_VERSION?.trim() ?? '')
+    : (process.env.EMBEDDINGS_VERSION ?? 'bge-m3:2026-07');
   private readonly apiKey =
     this.backendMode === 'managed_api'
       ? firstNonBlank(process.env.EMBEDDINGS_API_KEY, process.env.MODEL_GATEWAY_KEY)
@@ -158,12 +165,43 @@ export class EmbeddingsClient implements OnModuleInit {
     }
   }
 
+  async embedQuery(
+    text: string,
+    purpose: EmbeddingQueryPurpose,
+    signal?: AbortSignal,
+    workspaceId?: string,
+  ): Promise<number[] | undefined> {
+    const input = this.model === HARRIER_EMBEDDING_MODEL
+      ? `Instruct: ${HARRIER_QUERY_INSTRUCTIONS[purpose]}\nQuery: ${text}`
+      : text;
+    const [vector] = await this.embed([input], signal, workspaceId);
+    return vector;
+  }
+
   async embed(
     texts: string[],
     signal?: AbortSignal,
     workspaceId?: string,
   ): Promise<number[][]> {
     if (texts.length === 0) return [];
+    if (this.model === HARRIER_EMBEDDING_MODEL) {
+      if (this.backendMode !== 'local' || this.endpointKind !== 'gateway') {
+        throw new KbIngestError(
+          'KB_EMBEDDING_CONFIGURATION_INVALID',
+          'terminal',
+          'embedding',
+          'Harrier requires the local New API gateway',
+        );
+      }
+      if (!this.version || this.version.length > 64 || this.dim !== DEFAULT_DIM) {
+        throw new KbIngestError(
+          'KB_EMBEDDING_CONFIGURATION_INVALID',
+          'terminal',
+          'embedding',
+          'Harrier requires an explicit EMBEDDINGS_VERSION of up to 64 characters and 1024 dimensions',
+        );
+      }
+    }
     if (this.backendMode === 'local') {
       if (!this.endpointKind) {
         throw new KbIngestError(

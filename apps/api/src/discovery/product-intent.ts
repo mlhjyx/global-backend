@@ -28,6 +28,24 @@ const ALIASES: readonly ProductAlias[] = [
   { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
 ];
 
+const OIL_INJECTED_SCREW_ALIASES = [
+  'oil-injected screw compressor',
+  'oil-injected rotary screw air compressor',
+  'oil-flooded rotary screw compressor',
+  'oil-flooded rotary screw air compressor',
+  'oil-lubricated rotary screw compressor',
+  'oil-lubricated rotary screw air compressor',
+  'fluid-injected screw compressor',
+  'fluid-injected rotary screw compressor',
+  '喷油螺杆空压机',
+] as const;
+
+function isOilInjectedScrewCompressor(product: string): boolean {
+  const text = normalizedText(product);
+  return /\b(?:oil (?:injected|flooded|lubricated)|fluid injected) (?:rotary )?screw (?:air )?compressors?\b/u.test(text) ||
+    /(?:喷油|油润滑|注油)\s*螺杆\s*(?:空压机|(?:空气)?压缩机)/u.test(text);
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -58,8 +76,9 @@ export function readProductIntent(value: unknown): ProductIntent {
     ...productTerms(input.adjacent_applications ?? buyer.adjacent_applications),
     ...confirmed.map((term) => /\sfor\s+(.+)$/iu.exec(term)?.[1]),
   ]);
-  const aliases = confirmed.flatMap((product) =>
-    ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
+  const aliases = confirmed.flatMap((product) => isOilInjectedScrewCompressor(product)
+    ? OIL_INJECTED_SCREW_ALIASES
+    : ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
   // These names describe the saleable cooling component only when the selected product
   // itself establishes the laser use. Never make "laser equipment" a product alias.
   if (confirmed.some(term => /laser|激光/iu.test(term) && /chiller|冷水机/iu.test(term))) {
@@ -97,6 +116,13 @@ export function hasProductTerm(text: string, terms: readonly string[]): boolean 
 
 export function directProductTerms(intent: ProductIntent): string[] {
   return [...intent.confirmed_products, ...intent.direct_product_synonyms];
+}
+
+/** Product family terms help locate candidates whose subtype must be verified on the website. */
+export function productFamilyVerificationTerms(intent?: ProductIntent): readonly string[] {
+  return intent?.confirmed_products.some(isOilInjectedScrewCompressor)
+    ? ['rotary screw compressor', 'air compressor', '螺杆压缩机', '空压机']
+    : [];
 }
 
 /** Broader recall terms are search vocabulary. Keep qualification on the original product intent. */

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { EntityGraphQueryEmbedding } from '../../shared-facts/entity-graph-types';
 import type { CompanyChannelPhoneSourceContext } from '../company-channel-phone-guard';
 import type { CompanyChannelMessagingSourceContext } from '../shared-contact-channel-extractor';
 
@@ -100,7 +101,7 @@ export interface SharedPoolRecallQuery {
   readonly productTags?: readonly string[];
   readonly applicationSegments?: readonly string[];
   readonly keywords?: readonly string[];
-  readonly queryEmbedding?: readonly number[] | null;
+  readonly queryEmbedding?: EntityGraphQueryEmbedding | null;
   readonly cooldownCategory?: string | null;
   readonly includeWarm?: boolean;
   readonly includeCold?: boolean;

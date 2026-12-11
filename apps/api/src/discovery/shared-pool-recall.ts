@@ -1,4 +1,6 @@
-import { directProductTerms, hasProductTerm, type ProductIntent } from './product-intent';
+import { productFamilyVerificationTerms, type ProductIntent } from './product-intent';
+import { assessSharedPoolEvidence } from './shared-pool-evidence';
+import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
 import {
   classifyFreshnessTier,
   isFactCompleteForSkipCrawl,
@@ -7,6 +9,7 @@ import {
   type DomainCooldownService,
   type DomainCooldownStatus,
   type EntityGraphFact,
+  type EntityGraphRecallFilter,
   type EntityGraphRecallRow,
   type EntityGraphRepository,
   type FreshnessTier,
@@ -37,7 +40,7 @@ export interface SharedPoolRecallQuery {
   readonly productIntent?: ProductIntent;
   readonly applicationSegments?: readonly string[];
   readonly keywords?: readonly string[];
-  readonly queryEmbedding?: readonly number[] | null;
+  readonly queryEmbedding?: EntityGraphQueryEmbedding | null;
   readonly cooldownCategory?: string | null;
   /** Default true (returns hot + warm). */
   readonly includeWarm?: boolean;
@@ -157,19 +160,17 @@ export function rankSharedPoolCandidates(input: {
   let coldCount = 0;
   let cooledDownCount = 0;
   const ranked: SharedPoolRecallCandidate[] = [];
+  const needsVerification = new Set<string>();
 
-  const requiredTerms = input.query.productIntent ? directProductTerms(input.query.productIntent) : [];
   for (const row of input.rows) {
     const { fact, similarityScore } = row;
-    if (requiredTerms.length && ![
-      ...fact.productCategories,
-      ...fact.techSpecTags,
-      fact.websiteSummary ?? '',
-    ].some((term) => hasProductTerm(term, requiredTerms))) continue;
+    const evidence = assessSharedPoolEvidence(fact, input.query);
+    if (evidence.productMatch === 'none') continue;
     const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
     const cooldown = input.cooldownByDomain.get(fact.domain) ?? EMPTY_COOLDOWN;
     if (cooldown.cooledDown) cooledDownCount += 1;
     if (input.query.excludeCooledDown && cooldown.cooledDown) continue;
+    if (evidence.productMatch === 'family' || evidence.marketNeedsVerification) needsVerification.add(fact.domain);
 
     if (freshnessTier === 'hot') hotCount += 1;
     else if (freshnessTier === 'warm') warmCount += 1;
@@ -193,7 +194,7 @@ export function rankSharedPoolCandidates(input: {
       retryAfterDays: cooldown.retryAfterDays,
     });
 
-    const skipCrawl = isFactCompleteForSkipCrawl({
+    const skipCrawl = !needsVerification.has(fact.domain) && isFactCompleteForSkipCrawl({
       freshnessTier,
       websiteSummary: fact.websiteSummary,
       tradeRole: fact.tradeRole,
@@ -212,6 +213,9 @@ export function rankSharedPoolCandidates(input: {
   }
 
   ranked.sort((a, b) => {
+    const aNeedsVerification = needsVerification.has(a.profile.domain);
+    const bNeedsVerification = needsVerification.has(b.profile.domain);
+    if (aNeedsVerification !== bNeedsVerification) return aNeedsVerification ? 1 : -1;
     if (b.fairnessRankScore !== a.fairnessRankScore) return b.fairnessRankScore - a.fairnessRankScore;
     const tierA = a.profile.sourceTrustTier ?? 4;
     const tierB = b.profile.sourceTrustTier ?? 4;
@@ -243,26 +247,28 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
   async recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult> {
     const nowMs = query.nowMs ?? Date.now();
     const limit = Math.min(MAX_RECALL_LIMIT, Math.max(1, query.limit ?? DEFAULT_RECALL_LIMIT));
+    const familyTerms = productFamilyVerificationTerms(query.productIntent);
     // Over-fetch slightly so down-ranked/excluded crowded domains still yield full target limit.
     const scanLimit = Math.min(MAX_RECALL_LIMIT, Math.max(limit, Math.ceil(limit * 1.5)));
 
+    const filter: EntityGraphRecallFilter = {
+      countries: query.countries,
+      tradeRoles: query.tradeRoles,
+      excludedTradeRoles: query.excludedTradeRoles,
+      partnerBrands: query.partnerBrands,
+      certifications: query.certifications,
+      productTags: query.productTags,
+      applicationSegments: query.applicationSegments,
+      keywords: query.keywords,
+      queryEmbedding: query.queryEmbedding,
+      includeWarm: query.includeWarm ?? true,
+      includeCold: query.includeCold ?? false,
+      limit: scanLimit,
+      nowMs,
+    };
     let rows: readonly EntityGraphRecallRow[];
     try {
-      rows = await this.repository.recallByFilters({
-        countries: query.countries,
-        tradeRoles: query.tradeRoles,
-        excludedTradeRoles: query.excludedTradeRoles,
-        partnerBrands: query.partnerBrands,
-        certifications: query.certifications,
-        productTags: query.productTags,
-        applicationSegments: query.applicationSegments,
-        keywords: query.keywords,
-        queryEmbedding: query.queryEmbedding,
-        includeWarm: query.includeWarm ?? true,
-        includeCold: query.includeCold ?? false,
-        limit: scanLimit,
-        nowMs,
-      });
+      rows = await this.repository.recallByFilters(filter);
     } catch {
       return {
         candidates: [],
@@ -273,6 +279,16 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
         cooledDownCount: 0,
         degraded: true,
       };
+    }
+
+    if (familyTerms.length && query.productTags?.length && rows.length < scanLimit) {
+      // Retain the original shortlist before filling free slots with product family candidates.
+      const known = new Set(rows.map(({ fact }) => fact.domain));
+      const more = await this.repository.recallByFilters({
+        ...filter,
+        productTags: [...query.productTags, ...familyTerms],
+      }).catch(() => []);
+      rows = [...rows, ...more.filter(({ fact }) => !known.has(fact.domain)).slice(0, scanLimit - rows.length)];
     }
 
     const cooldownByDomain = new Map<string, DomainCooldownStatus>();

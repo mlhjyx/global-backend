@@ -12,6 +12,7 @@ import {
   type CorporateEmailPattern,
   type EmployeeBand,
   type EntityGraphFact,
+  type EntityGraphQueryEmbedding,
   type EntityHealthStatus,
   type EntitySignalsSummary,
   type FieldProvenanceMap,
@@ -65,7 +66,7 @@ export interface EntityGraphRecallFilter {
   readonly productTags?: readonly string[];
   readonly applicationSegments?: readonly string[];
   readonly keywords?: readonly string[];
-  readonly queryEmbedding?: readonly number[] | null;
+  readonly queryEmbedding?: EntityGraphQueryEmbedding | null;
   readonly includeWarm?: boolean;
   readonly includeCold?: boolean;
   readonly limit?: number;
@@ -444,8 +445,8 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
         ${target.suppressedAt ? new Date(target.suppressedAt) : null},
         ${target.suppressedReason},
         ${vecLiteral}::vector(1024),
-        ${target.embedModel},
-        ${target.embedVersion},
+        ${vecLiteral ? target.embedModel : null},
+        ${vecLiteral ? target.embedVersion : null},
         now()
       )
       ON CONFLICT (domain) DO UPDATE SET
@@ -500,8 +501,8 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
         ttl_days = GREATEST(company_fact.ttl_days, EXCLUDED.ttl_days),
         fact_version_hash = EXCLUDED.fact_version_hash,
         embedding = COALESCE(EXCLUDED.embedding, company_fact.embedding),
-        embed_model = COALESCE(EXCLUDED.embed_model, company_fact.embed_model),
-        embed_version = COALESCE(EXCLUDED.embed_version, company_fact.embed_version),
+        embed_model = CASE WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embed_model ELSE company_fact.embed_model END,
+        embed_version = CASE WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embed_version ELSE company_fact.embed_version END,
         updated_at = now()
     `;
     return {
@@ -570,9 +571,10 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     const segments = normalizeNullableLowerList(filter.applicationSegments);
     const kwPatterns = filter.keywords?.map((k) => k.trim().toLowerCase()).filter(Boolean).map((k) => `%${k}%`) ?? [];
     const keywordPatterns = kwPatterns.length > 0 ? kwPatterns : null;
-    const vecLiteral = formatPgVectorLiteral(filter.queryEmbedding);
+    const queryEmbedding = filter.queryEmbedding;
+    const vecLiteral = formatPgVectorLiteral(queryEmbedding?.vector);
 
-    const rows = vecLiteral
+    const rows = queryEmbedding && vecLiteral
       ? await this.reader.$queryRaw<EntityGraphDbRow[]>`
           SELECT entity_id, domain, schema_version, homepage_url, alias_domains, legal_name, legal_aliases,
                  parent_entity_domain, country, registry_ids, operating_status,
@@ -586,12 +588,15 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
                  sanctions_status, sanctions_screened_at, source_kind, source_trust_tier, field_provenance,
                  observed_at, last_verified_at, expires_at, ttl_days, fact_version_hash,
                  health_status, dead_signal_count, hard_bounce_count, suppressed_at, suppressed_reason,
-                 embed_model, embed_version,
-                 CASE WHEN embedding IS NOT NULL
-                   THEN 1.0 - ((embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024))
-                   ELSE NULL
-                 END AS similarity_score
+                 embed_model, embed_version, similarity_score
           FROM platform_shared.company_fact
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN embedding IS NOT NULL
+                   AND embed_model = ${queryEmbedding.model}
+                   AND embed_version = ${queryEmbedding.version}
+                   THEN 1.0 - ((embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024))
+                 END AS similarity_score
+          ) AS vector_match
           WHERE health_status = 'live'
             AND operating_status IN ('active', 'unknown')
             AND sanctions_status IN ('clear', 'unscreened')
@@ -611,13 +616,13 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
                 WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
               )
               OR search_text ILIKE ANY(${productTagPatterns}::text[])
-              OR (embedding IS NOT NULL AND (1.0 - ((embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024))) >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD})
+              OR (${!queryEmbedding.rankOnly} AND similarity_score >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD})
             ))
             AND (${segments}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
             ))
             AND (${keywordPatterns}::text[] IS NULL OR search_text ILIKE ANY(${keywordPatterns}::text[]))
-          ORDER BY (embedding IS NULL) ASC, (embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024) ASC, last_verified_at DESC
+          ORDER BY similarity_score DESC NULLS LAST, last_verified_at DESC
           LIMIT ${limit}
         `
       : await this.reader.$queryRaw<EntityGraphDbRow[]>`

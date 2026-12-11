@@ -7,6 +7,8 @@ import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/w
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { companyCountryEvidence, companyRegistration, companyRegistryCountry, targetCountryCodes } from '../discovery/streaming/qualification-evidence';
+import { readProductIntent } from '../discovery/product-intent';
+import type { SharedPoolEvidenceScope } from '../discovery/shared-pool-evidence';
 import type { Tier2CompanyContext } from '../adapters/crawl-tier2-fallback';
 import {
   preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, websiteLocationEvidence, websiteProductFacts,
@@ -370,6 +372,7 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly isImportedBuyer: boolean;
   readonly icpIndustries?: readonly string[];
   readonly icpTier2Context?: Tier2CompanyContext;
+  readonly sharedPoolEvidenceScope: SharedPoolEvidenceScope;
   readonly timeoutMs: number;
   readonly fetchGate: ConcurrencyGate;
   readonly admissionSignal: AbortSignal;
@@ -417,6 +420,7 @@ async function extractSingleCompanyForMicroBatch(params: {
         company,
         isImportedBuyer,
         industries: params.icpIndustries,
+        sharedPoolEvidenceScope: params.sharedPoolEvidenceScope,
         ...(params.icpTier2Context ? { tier2Context: params.icpTier2Context } : {}),
         deferSharedFactsWriteback: true,
         ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
@@ -513,6 +517,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       evidenceLimit: resolved.evidenceLimit,
       authorizeExternalAction,
       verifiedRegistryCountry: companyRegistryCountry(company.attributes),
+      marketNeedsVerification: resolved.marketNeedsVerification,
       buyerCountryEvidence: companyCountryEvidence(company.attributes),
       locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name) : [],
       rawEvidence: {
@@ -539,9 +544,12 @@ async function extractSingleCompanyForMicroBatch(params: {
       objectiveModel, cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate, readyAt: performance.now(), sourceCompanyId: params.company.id,
     };
     if (shouldEmitObjectiveWriteback(prepared)) {
+      const observedCountry = candidate.verifiedRegistryCountry ?? preferredCompanyCountry(candidate.locationEvidence ?? [])?.country;
       onWritebackReady({
         companyId: prepared.company.id,
-        profile: objectiveProfile,
+        profile: observedCountry || candidate.marketNeedsVerification
+          ? { ...objectiveProfile, country: observedCountry ?? null }
+          : objectiveProfile,
         extraction: prepared.extraction,
         isImportedBuyer: prepared.isImportedBuyer,
         companyAttributes: isPlainRecord(prepared.company.attributes)
@@ -651,6 +659,10 @@ export async function processStreamingL1MicroBatchHelper(
   let failedCount = 0;
 
   const icpIndustries = extractIndustriesFromIcpAttributes(loaded.icp.companyAttributes);
+  const sharedPoolEvidenceScope: SharedPoolEvidenceScope = {
+    countries: targetCountryCodes(loaded.icp.targetMarkets),
+    productIntent: readProductIntent(loaded.icp.companyAttributes),
+  };
   const icpAttrs = isPlainRecord(loaded.icp.companyAttributes) ? loaded.icp.companyAttributes : {};
   const icpPeerExclusions = isPlainRecord(icpAttrs.peer_exclusions) ? icpAttrs.peer_exclusions : {};
   const icpExcludedDomains = Array.isArray(icpPeerExclusions.excluded_domains)
@@ -1073,6 +1085,7 @@ export async function processStreamingL1MicroBatchHelper(
         isImportedBuyer,
         icpIndustries,
         icpTier2Context,
+        sharedPoolEvidenceScope,
         timeoutMs,
         fetchGate,
         onWritebackReady: task => {

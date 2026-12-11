@@ -207,11 +207,15 @@ export class InMemoryEntityGraphRepository implements EntityGraphRepository {
   async recallByFilters(filter: EntityGraphRecallFilter): Promise<readonly EntityGraphRecallRow[]> {
     const nowMs = filter.nowMs ?? Date.now();
     const limit = Math.min(500, Math.max(1, filter.limit ?? 200));
-    const queryVec = filter.queryEmbedding ?? null;
+    const queryEmbedding = filter.queryEmbedding;
     const matched: EntityGraphRecallRow[] = [];
     for (const fact of this.entries.values()) {
-      const similarityScore = queryVec && fact.embedding ? cosineSimilarity(queryVec, fact.embedding) : null;
-      if (!factMatchesRecallFilter(fact, filter, nowMs, similarityScore)) continue;
+      const similarityScore = queryEmbedding && fact.embedding &&
+        fact.embedModel === queryEmbedding.model && fact.embedVersion === queryEmbedding.version
+        ? cosineSimilarity(queryEmbedding.vector, fact.embedding)
+        : null;
+      const productSimilarity = queryEmbedding?.rankOnly ? null : similarityScore;
+      if (!factMatchesRecallFilter(fact, filter, nowMs, productSimilarity)) continue;
       matched.push({ fact, similarityScore });
     }
     return matched

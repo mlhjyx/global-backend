@@ -92,6 +92,7 @@ export interface MicroBatchFitCandidate {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly locationEvidence?: readonly CompanyLocationEvidence[];
   readonly verifiedRegistryCountry?: string;
+  readonly marketNeedsVerification?: true;
   readonly buyerCountryEvidence?: readonly BuyerCountryEvidence[];
   readonly verifyBuyerSource?: ReadBuyerSource;
   readonly buyerSourceReview?: Pick<ReturnType<typeof createBuyerSourceReview>, 'finish' | 'completed'>;
@@ -240,6 +241,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
     page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
     registeredCountry: candidate.verifiedRegistryCountry,
+    marketNeedsVerification: candidate.marketNeedsVerification,
     locations: candidate.locationEvidence?.map(({ kind, country, url, quote }) => [kind, country, url, quote]),
     citations: [...new Set([...candidate.currentEvidence ?? [], ...candidate.historicalEvidence ?? []]
       .map(e => [e.url, e.pageHash, e.quote, ...(e.products ?? [])].join('|')))].sort(),
@@ -442,7 +444,7 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
     return channelWeak(audited, '已知法人登记或经营在目标市场之外，未核实其在目标市场有经营主体。');
   }
   const company = { name: p.legalName ?? '', domain: p.domain, country: candidate.rawEvidence?.country ?? p.country };
-  if (hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
+  if (!candidate.marketNeedsVerification && hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
   return channelWeak(audited, '缺少目标国家的注册或经营证据。');
 }
 
