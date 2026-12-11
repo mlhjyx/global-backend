@@ -347,6 +347,7 @@ function mergeRecordBackfill(
  * 跨名录同域名 / 同公司名去重：
  *  - 同规范域名直接归并（后到记录若补齐缺失 country 则回填到保留记录）；
  *  - 同规范公司名（去多国法律后缀）且国别兼容（同国或一方缺国）归并：
+ *    - 保留卡片字段时，两条记录各有不同官网则保留两条会员证据；
  *    - 若已有记录无域名而新记录有域名，升级为新记录（连同其 collector 一起替换，确保 lineage 与 provenance 一致）；
  *    - 否则保留先到记录并补齐缺失国别。
  */
@@ -358,17 +359,22 @@ export function dedupeDirectoryRecords<C>(
   const indexByDomain = new Map<string, number>();
   const indexesByName = new Map<string, number[]>();
 
-  const findNameMatchIndex = (nameKey: string, country?: string): number | undefined => {
+  const findNameMatchIndex = (nameKey: string, country?: string, domain?: string): number | undefined => {
     const candidates = indexesByName.get(nameKey);
     if (!candidates) return undefined;
-    return candidates.find((idx) => countriesCompatible(kept[idx]!.record.country, country));
+    return candidates.find((idx) => {
+      const keptRecord = kept[idx]!.record;
+      const keptDomain = keptRecord.domain?.toLowerCase();
+      return countriesCompatible(keptRecord.country, country) &&
+        (!preserveCardFields || !keptDomain || !domain || keptDomain === domain);
+    });
   };
 
   for (const item of items) {
     const domain = item.record.domain?.toLowerCase();
     const nameKey = normalizedNameDedupeKey(item.record.name);
     const domainIdx = domain ? indexByDomain.get(domain) : undefined;
-    const nameIdx = findNameMatchIndex(nameKey, item.record.country);
+    const nameIdx = findNameMatchIndex(nameKey, item.record.country, domain);
     const matchIdx = domainIdx ?? nameIdx;
 
     if (matchIdx === undefined) {
