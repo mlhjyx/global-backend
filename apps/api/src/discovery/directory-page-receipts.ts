@@ -65,6 +65,9 @@ export interface DirectoryPageReceipt {
   /** One physical fetch can produce several independently ACK-bound segments. Ranges are 1-based inclusive. */
   memberRange?: { sourcePageOrdinal: number; first: number; last: number };
   memberCoverage?: { total: number; processedThrough: number; pendingFrom: number | null; truncated: boolean };
+  /** Deterministic slots excluded before consuming this round's selection limit. */
+  resumeSkippedCount?: number;
+  resumeStatus?: 'lease_busy';
   extractionMethod?: 'deterministic' | 'model';
   modelFallbackReason?: DirectoryModelFallbackReason;
   degradedFrom?: DirectoryPageDegradedFrom;
