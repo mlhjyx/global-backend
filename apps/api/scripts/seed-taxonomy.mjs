@@ -83,7 +83,7 @@ async function seedCpv() {
 }
 
 // FDA 器械分类（curated 子集，手工核验自 openFDA /device/classification；非全 ~6000 树，同 CPV 子树种子哲学）。
-// panel = 2 字母专科（parentCode null）；product code = 3 字母（parentCode = panel，无前缀层级靠显式父维）。
+// panel = FDA 审查面板（parentCode null）；product code = 3 字母（parentCode = panel）。
 const FDA_PANEL_SEED = [
   { code: 'RA', en: 'Radiology', zh: '放射' },
   { code: 'CV', en: 'Cardiovascular', zh: '心血管' },
@@ -98,7 +98,7 @@ const FDA_CODE_SEED = [
   { code: 'OXO', panel: 'RA', en: 'Image-Intensified Fluoroscopic X-Ray System, Mobile', zh: '移动影像增强透视 X 射线系统', cls: '2', reg: '892.1650' },
   { code: 'KPS', panel: 'RA', en: 'System, Tomography, Computed, Emission', zh: '发射计算机断层系统', cls: '2', reg: '892.1200' },
   { code: 'IZL', panel: 'RA', en: 'System, X-Ray, Mobile', zh: '移动 X 射线系统', cls: '2', reg: '892.1720' },
-  { code: 'QQE', panel: 'RA', en: 'Image Management Software For Planning Of Otologic And Neurotologic Procedures', zh: '耳科与神经耳科手术规划影像管理软件', cls: '2', reg: '892.2050' },
+  { code: 'QQE', panel: 'EN', en: 'Image Management Software For Planning Of Otologic And Neurotologic Procedures', zh: '耳科与神经耳科手术规划影像管理软件', cls: '2', reg: '892.2050' },
 ];
 async function seedFda() {
   let n = 0, a = 0;
