@@ -332,9 +332,6 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
     }
 
     const isPaidTool = !FREE_RECRAWL_TOOL_ID_SET.has(normalizedToolId);
-    if (isPaidTool) {
-      this.opts.costTracker?.assertPaidToolWithinCap();
-    }
 
     const target = extractTargetUrlOrDomain(toolId, input);
     const domainKey = target ? normalizeDomain(target) : null;

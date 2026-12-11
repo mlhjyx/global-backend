@@ -7,7 +7,7 @@
  *    要启用付费源必须同时传 `--allow-paid-sources` 且在 `--sources` 中显式写出具体付费源名（仅解锁对应工具），并在日志中突出记录；
  *  - 所有租户读写一律经 `PrismaService.withWorkspace`（`app_user` + `FORCE RLS`）；
  *  - 跨工作空间仅复用严格零 PII 的客观企业画像，联系人/禁联/四态初值/DC1 溯源均在各自工作空间内独立完成；
- *  - 成本熔断（`--max-cost-usd`）严格按官方价 token 用量 + 付费工具计费累计（并单独支持 `--max-paid-cost-usd`），不依赖网关折扣价或 provider 填 `costUsd`；
+ *  - 按调用实际用量和付费工具回执记账。
  *  - 支持 JSONL 断点账本（0600，无 PII，默认落宿主机运维状态目录）、暂停文件与 SIGINT/SIGTERM 两段式优雅/强停、
  *    直连库单实例 PG advisory lock（拒收 PgBouncer 6432 并校验双次 `pg_backend_pid()`）、全局 Redis 限流与滑动窗口异常率自动停机；
  *  - 汇总输出后按顺序关闭模型网关（排空异步 trace 写入）、broker（释放 HTTP 连接池与 S3 客户端）、Redis 限流客户端及 Prisma（app/ops）并自然退出；若 10 秒后仍有未关闭句柄则打印告警并按 `process.exitCode` 兜底退出。
@@ -15,7 +15,7 @@
  * 示例：
  *   cd apps/api
  *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --dry-run
- *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --concurrency 2 --max-cost-usd 5 --checkpoint-file /global/local-config/state/recrawl-canary.jsonl --execute
+ *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --concurrency 2 --checkpoint-file /global/local-config/state/recrawl-canary.jsonl --execute
  */
 import 'dotenv/config';
 process.umask(0o077);
@@ -35,7 +35,6 @@ import {
   DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE,
   DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE,
   DEFAULT_RECRAWL_CONCURRENCY,
-  DEFAULT_RECRAWL_MAX_COST_USD,
   FREE_RECRAWL_SOURCE_KEYS,
   MAX_RECRAWL_CONCURRENCY,
   resolveRecrawlSources,
@@ -83,8 +82,6 @@ export interface RecrawlCliArgs {
   readonly allowPaidSources: boolean;
   readonly concurrency: number;
   readonly maxCompanies: number | null;
-  readonly maxCostUsd: number;
-  readonly maxPaidToolCostUsd: number | undefined;
   readonly anomalyWindowSize: number;
   readonly anomalyFailureRateThreshold: number;
   readonly checkpointFile: string;
@@ -217,21 +214,8 @@ export function parseRecrawlCliArgs(
     throw new Error('--max-companies must be a positive integer');
   }
 
-  const rawMaxCost = readFlagValues(argv, 'max-cost-usd').at(-1);
-  const maxCostUsd =
-    rawMaxCost !== undefined ? Number.parseFloat(rawMaxCost) : DEFAULT_RECRAWL_MAX_COST_USD;
-  if (!Number.isFinite(maxCostUsd) || maxCostUsd < 0) {
-    throw new Error('--max-cost-usd must be a non-negative finite number');
-  }
-
-  const rawMaxPaidCost = readFlagValues(argv, 'max-paid-cost-usd').at(-1);
-  const maxPaidToolCostUsd =
-    rawMaxPaidCost !== undefined ? Number.parseFloat(rawMaxPaidCost) : undefined;
-  if (
-    maxPaidToolCostUsd !== undefined &&
-    (!Number.isFinite(maxPaidToolCostUsd) || maxPaidToolCostUsd < 0)
-  ) {
-    throw new Error('--max-paid-cost-usd must be a non-negative finite number');
+  if (argv.some(arg => /^--max-(?:paid-)?cost-usd(?:=|$)/u.test(arg))) {
+    throw new Error('The recrawl USD cap flags have been retired. Use --max-companies to scope the batch.');
   }
 
   const rawAnomalyWindow = readFlagValues(argv, 'anomaly-window').at(-1);
@@ -274,8 +258,6 @@ export function parseRecrawlCliArgs(
     allowPaidSources,
     concurrency,
     maxCompanies,
-    maxCostUsd,
-    maxPaidToolCostUsd,
     anomalyWindowSize,
     anomalyFailureRateThreshold,
     checkpointFile,
@@ -607,8 +589,6 @@ export async function runRecrawlCli(
       sources: args.sources,
       allowPaidSources: args.allowPaidSources,
       concurrency: args.concurrency,
-      maxCostUsd: args.maxCostUsd,
-      maxPaidToolCostUsd: args.maxPaidToolCostUsd,
       anomalyWindowSize: args.anomalyWindowSize,
       anomalyFailureRateThreshold: args.anomalyFailureRateThreshold,
       checkpointFile: args.checkpointFile,

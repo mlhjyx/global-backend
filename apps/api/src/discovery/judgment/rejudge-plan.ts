@@ -35,8 +35,7 @@ export interface RejudgeBatch {
 
 export interface PlanRejudgeOptions {
   batchSize?: number;
-  /** Explicit estimate ceiling used by the standalone operator planning CLI. */
-  costCapMicros?: bigint;
+  /** Maximum number of companies selected by the operator. */
   maxCompanies?: number;
 }
 
@@ -75,23 +74,10 @@ export function planRejudgeBatches(
       `batchSize must be 1..200 (got ${batchSize})`,
     );
   }
-  if (options.costCapMicros !== undefined && options.costCapMicros <= 0n) {
-    throw new RejudgePlanError(
-      'REJUDGE_COST_CAP_INVALID',
-      'costCapMicros must be positive',
-    );
-  }
   const ordered = orderRejudgeCandidates(candidates);
   const limited =
     options.maxCompanies === undefined ? ordered : ordered.slice(0, options.maxCompanies);
   const estimated = BigInt(limited.length) * REJUDGE_ESTIMATED_COST_MICROS_PER_COMPANY;
-  if (options.costCapMicros !== undefined && estimated > options.costCapMicros) {
-    throw new RejudgePlanError(
-      'REJUDGE_COST_CAP_EXCEEDED',
-      `estimated ${estimated} micros exceeds cap ${options.costCapMicros} micros ` +
-        `(${limited.length} companies); lower --max-companies or raise the cap deliberately`,
-    );
-  }
   const batches: RejudgeBatch[] = [];
   for (let start = 0; start < limited.length; start += batchSize) {
     const slice = limited.slice(start, start + batchSize);

@@ -51,39 +51,6 @@ const CONSERVATIVE_UNKNOWN_OFFICIAL_RATE: ModelTokenCostRate = Object.freeze({
   cachedInputUsdPerMtok: 0.25,
 });
 
-/**
- * Thrown immediately when cumulative official-price spend (LLM tokens + paid external tools)
- * reaches `--max-cost-usd` or paid tool spend reaches `--max-paid-cost-usd`.
- * Intentionally carries `isExecutionControlError`-compatible code semantics so adapters abort fast.
- */
-export class RecrawlCostCapExceededError extends Error {
-  readonly code = 'RECRAWL_COST_CAP_EXCEEDED';
-  readonly estimatedUsd: number;
-  readonly maxCostUsd: number;
-
-  constructor(estimatedMicrousd: number, maxCostUsd: number, scope = 'total') {
-    const estimatedUsd = Number((estimatedMicrousd / MICROUSD_PER_USD).toFixed(6));
-    super(
-      `RECRAWL_COST_CAP_EXCEEDED(${scope}): estimated official spend $${estimatedUsd.toFixed(4)} reached cap $${maxCostUsd.toFixed(4)}`,
-    );
-    this.name = 'RecrawlCostCapExceededError';
-    this.estimatedUsd = estimatedUsd;
-    this.maxCostUsd = maxCostUsd;
-  }
-}
-
-export function isRecrawlCostCapExceededError(
-  error: unknown,
-): error is RecrawlCostCapExceededError {
-  if (error instanceof RecrawlCostCapExceededError) return true;
-  if (!error || typeof error !== 'object') return false;
-  const err = error as { name?: unknown; code?: unknown; cause?: unknown };
-  if (err.name === 'RecrawlCostCapExceededError' || err.code === 'RECRAWL_COST_CAP_EXCEEDED') {
-    return true;
-  }
-  return err.cause !== undefined && isRecrawlCostCapExceededError(err.cause);
-}
-
 interface MutableModelBucket {
   calls: number;
   failedCalls: number;
@@ -171,12 +138,9 @@ export function officialMicrousdFromTokens(
  * - Conservatively meters failed LLM calls by prompt character length so timeouts/retries
  *   cannot bypass the budget cap;
  * - Meters paid external tool invocations (`recordExternalMicrousd`) into both total spend
- *   and an independent paid-tool ceiling (`maxPaidToolCostUsd`).
+ *   and paid tool charges separately.
  */
 export class RecrawlCostTracker {
-  private readonly maxCostMicrousd: number;
-  private readonly maxPaidToolCostMicrousd: number;
-  readonly maxPaidToolCostUsd: number;
   private modelCalls = 0;
   private failedModelCalls = 0;
   private inputTokens = 0;
@@ -189,22 +153,7 @@ export class RecrawlCostTracker {
   private estimatedGatewayMicrousd = 0;
   private readonly byModel = new Map<string, MutableModelBucket>();
 
-  constructor(
-    readonly maxCostUsd: number,
-    private readonly env: NodeJS.ProcessEnv = process.env,
-    maxPaidToolCostUsd?: number,
-  ) {
-    if (!Number.isFinite(maxCostUsd) || maxCostUsd < 0) {
-      throw new Error(`Invalid maxCostUsd: ${String(maxCostUsd)}`);
-    }
-    const resolvedPaidCap = maxPaidToolCostUsd ?? maxCostUsd;
-    if (!Number.isFinite(resolvedPaidCap) || resolvedPaidCap < 0) {
-      throw new Error(`Invalid maxPaidToolCostUsd: ${String(resolvedPaidCap)}`);
-    }
-    this.maxCostMicrousd = Math.round(maxCostUsd * MICROUSD_PER_USD);
-    this.maxPaidToolCostUsd = resolvedPaidCap;
-    this.maxPaidToolCostMicrousd = Math.round(resolvedPaidCap * MICROUSD_PER_USD);
-  }
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env) {}
 
   get currentMicrousd(): number {
     return this.estimatedMicrousd;
@@ -212,35 +161,6 @@ export class RecrawlCostTracker {
 
   get currentPaidToolMicrousd(): number {
     return this.paidToolMicrousd;
-  }
-
-  isCapExceeded(): boolean {
-    return this.maxCostMicrousd > 0
-      ? this.estimatedMicrousd >= this.maxCostMicrousd
-      : this.estimatedMicrousd > 0;
-  }
-
-  isPaidToolCapExceeded(): boolean {
-    return this.maxPaidToolCostMicrousd > 0
-      ? this.paidToolMicrousd >= this.maxPaidToolCostMicrousd
-      : this.paidToolMicrousd > 0;
-  }
-
-  assertWithinCap(): void {
-    if (this.isCapExceeded()) {
-      throw new RecrawlCostCapExceededError(this.estimatedMicrousd, this.maxCostUsd, 'total');
-    }
-  }
-
-  assertPaidToolWithinCap(): void {
-    this.assertWithinCap();
-    if (this.isPaidToolCapExceeded()) {
-      throw new RecrawlCostCapExceededError(
-        this.paidToolMicrousd,
-        this.maxPaidToolCostUsd,
-        'paid_tools',
-      );
-    }
   }
 
   recordModelCall(args: {
@@ -405,15 +325,15 @@ export class RecrawlCostTracker {
       paidToolCalls: this.paidToolCalls,
       paidToolMicrousd: this.paidToolMicrousd,
       paidToolUsd: paidUsd,
-      maxPaidToolCostUsd: this.maxPaidToolCostUsd,
+
       estimatedMicrousd: this.estimatedMicrousd,
       estimatedUsd: officialUsd,
       estimatedOfficialUsd: officialUsd,
       estimatedGatewayMicrousd: this.estimatedGatewayMicrousd,
       estimatedGatewayUsd: gatewayUsd,
-      maxCostUsd: this.maxCostUsd,
-      capExceeded: this.isCapExceeded(),
-      paidToolCapExceeded: this.isPaidToolCapExceeded(),
+
+
+
       byModel: byModelObj,
     };
   }
@@ -435,7 +355,6 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateTextInput,
     ctx: AiContext,
   ): Promise<ModelResult<string>> {
-    this.tracker.assertWithinCap();
     try {
       const res = await this.inner.generateText(input, ctx);
       this.tracker.recordModelCall({
@@ -447,12 +366,10 @@ export class CostTrackingModelGateway extends ModelGateway {
       });
       return res;
     } catch (error) {
-      if (!isRecrawlCostCapExceededError(error)) {
-        this.tracker.recordFailedModelCall({
-          model: input.model ?? 'unknown',
-          fallbackInputParts: [input.system, input.prompt],
-        });
-      }
+      this.tracker.recordFailedModelCall({
+        model: input.model ?? 'unknown',
+        fallbackInputParts: [input.system, input.prompt],
+      });
       throw error;
     }
   }
@@ -461,7 +378,6 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateStructuredInput,
     ctx: AiContext,
   ): Promise<ModelResult<T>> {
-    this.tracker.assertWithinCap();
     try {
       const res = await this.inner.generateStructured<T>(input, ctx);
       this.tracker.recordModelCall({
@@ -473,12 +389,10 @@ export class CostTrackingModelGateway extends ModelGateway {
       });
       return res;
     } catch (error) {
-      if (!isRecrawlCostCapExceededError(error)) {
-        this.tracker.recordFailedModelCall({
-          model: input.model ?? 'unknown',
-          fallbackInputParts: [input.system, input.prompt],
-        });
-      }
+      this.tracker.recordFailedModelCall({
+        model: input.model ?? 'unknown',
+        fallbackInputParts: [input.system, input.prompt],
+      });
       throw error;
     }
   }
@@ -487,7 +401,6 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: ReviewVisionInput,
     ctx: AiContext,
   ): Promise<ModelResult<T>> {
-    this.tracker.assertWithinCap();
     try {
       const res = await this.inner.reviewVision<T>(input, ctx);
       this.tracker.recordModelCall({
@@ -499,18 +412,15 @@ export class CostTrackingModelGateway extends ModelGateway {
       });
       return res;
     } catch (error) {
-      if (!isRecrawlCostCapExceededError(error)) {
-        this.tracker.recordFailedModelCall({
-          model: input.model ?? 'unknown',
-          fallbackInputParts: [input.system, input.prompt],
-        });
-      }
+      this.tracker.recordFailedModelCall({
+        model: input.model ?? 'unknown',
+        fallbackInputParts: [input.system, input.prompt],
+      });
       throw error;
     }
   }
 
   async embed(input: EmbedInput, ctx: AiContext): Promise<ModelResult<number[][]>> {
-    this.tracker.assertWithinCap();
     try {
       const res = await this.inner.embed(input, ctx);
       this.tracker.recordModelCall({
@@ -521,12 +431,10 @@ export class CostTrackingModelGateway extends ModelGateway {
       });
       return res;
     } catch (error) {
-      if (!isRecrawlCostCapExceededError(error)) {
-        this.tracker.recordFailedModelCall({
-          model: 'text-embedding-3-small',
-          fallbackInputParts: input.input,
-        });
-      }
+      this.tracker.recordFailedModelCall({
+        model: 'text-embedding-3-small',
+        fallbackInputParts: input.input,
+      });
       throw error;
     }
   }
@@ -535,7 +443,6 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateChatWithToolsInput,
     ctx: AiContext,
   ): Promise<ModelResult<ChatResponse>> {
-    this.tracker.assertWithinCap();
     try {
       const res = await this.inner.generateChatWithTools(input, ctx);
       this.tracker.recordModelCall({
@@ -547,12 +454,10 @@ export class CostTrackingModelGateway extends ModelGateway {
       });
       return res;
     } catch (error) {
-      if (!isRecrawlCostCapExceededError(error)) {
-        this.tracker.recordFailedModelCall({
-          model: input.model ?? 'unknown',
-          fallbackInputParts: input.messages.map((m) => m.content),
-        });
-      }
+      this.tracker.recordFailedModelCall({
+        model: input.model ?? 'unknown',
+        fallbackInputParts: input.messages.map((m) => m.content),
+      });
       throw error;
     }
   }

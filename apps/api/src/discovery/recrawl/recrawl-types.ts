@@ -140,7 +140,6 @@ export const FREE_ENRICHMENT_ADAPTER_KEYS: ReadonlySet<string> = new Set([
 
 export const DEFAULT_RECRAWL_CONCURRENCY = 3;
 export const MAX_RECRAWL_CONCURRENCY = 4;
-export const DEFAULT_RECRAWL_MAX_COST_USD = 15;
 export const DEFAULT_RECRAWL_DOMAIN_DELAY_MS = 2_000;
 export const DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE = 20;
 export const DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE = 0.3;
@@ -161,10 +160,6 @@ export interface CompanyRecrawlOptions {
   readonly allowPaidSources: boolean;
   /** Bounded worker concurrency (`1..4`, default `3`). */
   readonly concurrency: number;
-  /** Hard USD cost cap computed at official list prices (LLM tokens + paid external tools). */
-  readonly maxCostUsd: number;
-  /** Optional independent USD cap specifically for paid external tool calls (defaults to `maxCostUsd`). */
-  readonly maxPaidToolCostUsd?: number;
   /** Sliding-window sample count before anomaly auto-pause activates (default `20`). */
   readonly anomalyWindowSize?: number;
   /** Failure/incomplete rate threshold `[0..1]` triggering auto-pause (default `0.30`). */
@@ -277,17 +272,13 @@ export interface RecrawlCostSnapshot {
   readonly paidToolCalls: number;
   readonly paidToolMicrousd: number;
   readonly paidToolUsd: number;
-  readonly maxPaidToolCostUsd: number;
-  /** Cap-enforced total spend in microUSD at official list prices + paid external tool charges. */
+  /** Estimated total spend at official list prices plus paid external tool charges. */
   readonly estimatedMicrousd: number;
   readonly estimatedUsd: number;
   readonly estimatedOfficialUsd: number;
-  /** Informational gateway calibrated reference spend (USD); never used to relax the official cap. */
+  /** Informational gateway-calibrated reference spend. */
   readonly estimatedGatewayMicrousd: number;
   readonly estimatedGatewayUsd: number;
-  readonly maxCostUsd: number;
-  readonly capExceeded: boolean;
-  readonly paidToolCapExceeded: boolean;
   readonly byModel: Readonly<
     Record<
       string,
