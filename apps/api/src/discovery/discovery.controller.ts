@@ -43,10 +43,9 @@ import {
 } from './contact-channel-openapi';
 import { CONTACT_OUTREACH_MODES, CONTACT_PHONE_TYPES } from './contact-channel-types';
 import {
-  ApiExecutionBudgetGrant,
   asContactEnrichmentHttpBoundary,
   asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
+  EXECUTION_ERROR_SCHEMA,
 } from '../execution-budget/execution-budget-grant.decorator';
 
 // eslint-disable-next-line no-control-regex -- boundary contract intentionally rejects ASCII control characters.
@@ -695,16 +694,12 @@ export class DiscoveryController {
   @HttpCode(201)
   @ApiOperation({ summary: '按需发现联系人（Waterfall 第5步：仅高价值企业；Suppression 先行过滤）',
   })
-  @ApiExecutionBudgetGrant({
-    additionalForbiddenCodes: [
-      'CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED',
-    ],
-  })
+  @ApiResponse({ status: 403, description: 'CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED', schema: EXECUTION_ERROR_SCHEMA })
   @ApiBody({
     type: DiscoverContactsDto,
     required: false,
     description:
-      'Required for execution. An absent body is rejected before authority consumption with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED.',
+      'Required for execution. An absent body is rejected with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED.',
   })
   @ApiEnvelope(
     {
@@ -724,7 +719,6 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: DiscoverContactsDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
@@ -741,7 +735,6 @@ export class DiscoveryController {
               : undefined,
             attemptId: dto?.attemptId,
           },
-          compactJws,
         ),
       ),
     );
@@ -758,20 +751,22 @@ export class DiscoveryController {
     description:
       '对该公司缺 email 的具名联系人按瀑布补全邮箱：finder 命中先过验证（双正规则），' +
       '验证 INVALID 继续下一家；每公司 ≤10 次 finder 调用、每地址 ≤6 次验证、软截止 10 分钟；' +
-      '本地尝试账保证同一输入 90 天不重复购买。需要 purpose contact.enrich 的 ExecutionBudget Grant；' +
+      '本地尝试账保证同一输入 90 天不重复购买。' +
       'lawfulBasis 必填（把具名联系人 + 域名送给第三方处理器）。供应商未启用（data_provider DISABLED）' +
       '时逐家跳过并如实记账，不伪造命中。',
   })
-  @ApiExecutionBudgetGrant({
-    additionalForbiddenCodes: ['CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED'],
-    additionalConflictCodes: ['ENRICHMENT_HOLD', 'ENRICHMENT_INPUT_CONFLICT', 'ENRICHMENT_REDACTED', 'ENRICHMENT_CONTROL_MISMATCH'],
+  @ApiResponse({ status: 403, description: 'CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED', schema: EXECUTION_ERROR_SCHEMA })
+  @ApiResponse({
+    status: 409,
+    description: 'ENRICHMENT_HOLD, ENRICHMENT_INPUT_CONFLICT, ENRICHMENT_REDACTED or ENRICHMENT_CONTROL_MISMATCH',
+    schema: EXECUTION_ERROR_SCHEMA,
   })
   @ApiResponse({ status: 400, description: 'VALIDATION_ERROR or ENRICHMENT_INVALID_PLAN' })
   @ApiBody({
     type: EnrichContactsDto,
     required: true,
     description:
-      'Body is required. An absent lawfulBasis is rejected before authority consumption with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED.',
+      'Body is required. An absent lawfulBasis is rejected with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED.',
   })
   @ApiEnvelope(
     { type: 'object', additionalProperties: true, description: '富集结果（tier/逐联系人状态/成本）' },
@@ -781,7 +776,6 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: EnrichContactsDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     return envelope(
       await asContactEnrichmentHttpBoundary(() =>
@@ -801,7 +795,6 @@ export class DiscoveryController {
             maxProbe: dto?.maxProbe,
             attemptId: dto?.attemptId,
           },
-          compactJws,
         ),
       ),
     );
@@ -818,7 +811,6 @@ export class DiscoveryController {
     description:
       '邮箱验证门：职能邮箱默认自动验证；人名邮箱（个人数据）默认允许无单条 LIA 验证（仍先拦公司级禁联，显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时返回 BLOCKED，不探测）。',
   })
-  @ApiExecutionBudgetGrant()
   // body 可选：职能邮箱与默认策略下的人名邮箱均可 body-less 调用；显式关闭默认放行时人名邮箱需 lawfulBasis。
   @ApiBody({ type: VerifyContactPointDto, required: false })
   @ApiEnvelope({ type: 'object', additionalProperties: true, description: '验证结果（status + 探测细节留痕）',
@@ -827,7 +819,6 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('pointId', ParseUUIDPipe) pointId: string,
     @Body() dto?: VerifyContactPointDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
@@ -844,7 +835,7 @@ export class DiscoveryController {
               : undefined,
             allowPersonalWithoutBasis: dto?.allowPersonalWithoutBasis,
           },
-          compactJws,
+          undefined,
           dto,
         ),
       ),
@@ -863,7 +854,6 @@ export class DiscoveryController {
       '邮箱验证门：猜出的都是人名邮箱（个人数据），默认允许无单条 LIA 验证（显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时一律 blocked，零探测）。' +
       'RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；公司级禁联命中不探测、不落库。',
   })
-  @ApiExecutionBudgetGrant()
   // body 可选：默认策略下允许无 body 探测人名邮箱；显式关闭默认放行且无 lawfulBasis 时全 blocked，诚实不探。
   @ApiBody({ type: GuessEmailsDto, required: false })
   @ApiEnvelope({ type: 'object', additionalProperties: true, description: '邮箱猜测结果（补全计数 + 逐决策人状态/落库态）',
@@ -872,7 +862,6 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: GuessEmailsDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
@@ -891,7 +880,7 @@ export class DiscoveryController {
             maxContacts: dto?.maxContacts,
             maxProbe: dto?.maxProbe,
           },
-          compactJws,
+          undefined,
           dto,
         ),
       ),
