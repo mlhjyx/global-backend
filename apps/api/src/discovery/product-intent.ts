@@ -28,6 +28,32 @@ const ALIASES: readonly ProductAlias[] = [
   { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
 ];
 
+const OIL_INJECTED_SCREW_ALIASES = [
+  'oil-injected screw compressor',
+  'oil-injected rotary screw compressor',
+  'oil-injected rotary screw air compressor',
+  'oil-flooded rotary screw compressor',
+  'oil-flooded rotary screw air compressor',
+  'oil-lubricated rotary screw compressor',
+  'oil-lubricated rotary screw air compressor',
+  'fluid-injected screw compressor',
+  'fluid-injected rotary screw compressor',
+  'fluid-injected rotary screw air compressor',
+  '喷油螺杆空压机',
+] as const;
+const SCREW_COMPRESSOR_FAMILY = ['rotary screw compressor', 'air compressor', '螺杆压缩机', '空压机'] as const;
+const BROAD_COMPRESSOR_TERMS = [
+  ...SCREW_COMPRESSOR_FAMILY, 'rotary screw air compressor', 'screw compressor', 'industrial air compressor',
+  'compressed air equipment', '空气压缩机', '螺杆空压机',
+] as const;
+const EAST_ASIAN_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+function isOilInjectedScrewCompressor(product: string): boolean {
+  const text = normalizedText(product);
+  return /\b(?:oil (?:injected|flooded|lubricated)|fluid injected) (?:rotary )?screw (?:air )?compressors?\b/u.test(text) ||
+    /(?:喷油|油润滑|注油)\s*螺杆\s*(?:空压机|(?:空气)?压缩机)/u.test(text);
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -58,19 +84,22 @@ export function readProductIntent(value: unknown): ProductIntent {
     ...productTerms(input.adjacent_applications ?? buyer.adjacent_applications),
     ...confirmed.map((term) => /\sfor\s+(.+)$/iu.exec(term)?.[1]),
   ]);
-  const aliases = confirmed.flatMap((product) =>
-    ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
+  const aliases = confirmed.flatMap((product) => isOilInjectedScrewCompressor(product)
+    ? OIL_INJECTED_SCREW_ALIASES
+    : ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
   // These names describe the saleable cooling component only when the selected product
   // itself establishes the laser use. Never make "laser equipment" a product alias.
   if (confirmed.some(term => /laser|激光/iu.test(term) && /chiller|冷水机/iu.test(term))) {
     aliases.push('laser chiller', 'laser cooling unit');
   }
+  const hasConfirmedSubtype = confirmed.some(isOilInjectedScrewCompressor);
   return {
     confirmed_products: confirmed,
     direct_product_synonyms: productTerms([
       ...aliases,
       ...productTerms(input.direct_product_synonyms ?? buyer.direct_product_synonyms),
     ]).filter((term) => (solar || !SOLAR_PRODUCT.test(term)) &&
+      (!hasConfirmedSubtype || !isBroadCompressorTerm(term) || confirmed.some((product) => sameProductPhrase(product, term))) &&
       !adjacent.some((application) => normalizedText(application) === normalizedText(term)) &&
       (!hasProductTerm(term, adjacent) || hasProductTerm(term, [...aliases, ...confirmed]))),
     adjacent_applications: adjacent,
@@ -81,13 +110,23 @@ function normalizedText(value: string): string {
   return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
+function sameProductPhrase(left: string, right: string): boolean {
+  const a = normalizedText(left);
+  const b = normalizedText(right);
+  return a === b || a === `${b}s` || `${a}s` === b;
+}
+
+function isBroadCompressorTerm(term: string): boolean {
+  return BROAD_COMPRESSOR_TERMS.some((family) => sameProductPhrase(term, family));
+}
+
 /** Match a complete phrase, tolerating ordinary English singulars and plurals. */
 export function hasProductTerm(text: string, terms: readonly string[]): boolean {
   const normalized = normalizedText(text);
   return terms.some((term) => {
     const phrase = normalizedText(term);
     if (!phrase) return false;
-    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(phrase)) {
+    if (EAST_ASIAN_SCRIPT.test(phrase)) {
       return normalized.includes(phrase);
     }
     return ` ${normalized} `.includes(` ${phrase} `) ||
@@ -97,6 +136,21 @@ export function hasProductTerm(text: string, terms: readonly string[]): boolean 
 
 export function directProductTerms(intent: ProductIntent): string[] {
   return [...intent.confirmed_products, ...intent.direct_product_synonyms];
+}
+
+/** Product family terms help locate candidates whose subtype must be verified on the website. */
+export function productFamilyVerificationTerms(intent?: ProductIntent): readonly string[] {
+  return intent?.confirmed_products.some(isOilInjectedScrewCompressor) ? SCREW_COMPRESSOR_FAMILY : [];
+}
+
+/** Exact phrases for PostgreSQL recall, using the same word boundaries and plural as hasProductTerm. */
+export function directProductPhrasePatterns(terms: readonly string[] | undefined): string[] | null {
+  const phrases = [...new Set(terms?.map(normalizedText).filter(Boolean) ?? [])];
+  if (!phrases.length) return null;
+  return phrases.map((phrase) => {
+    const pattern = phrase.replace(/ /gu, '[^[:alnum:]]+');
+    return EAST_ASIAN_SCRIPT.test(phrase) ? pattern : `(^|[^[:alnum:]])${pattern}s?($|[^[:alnum:]])`;
+  });
 }
 
 /** Broader recall terms are search vocabulary. Keep qualification on the original product intent. */

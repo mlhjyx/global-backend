@@ -9,6 +9,7 @@
   "include": [
     "scripts/complete-contact-channels.mts",
     "scripts/recrawl-existing-companies.mts",
+    "scripts/reembed-seller-document-chunks.mts",
     "../../scripts/enrich-empty-platform-facts.mts"
   ]
 }

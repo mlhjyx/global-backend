@@ -5,7 +5,7 @@ import {
 } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { StreamingQuickJudgeQueue } from './streaming-quick-judge-queue';
-import { fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
+import { enforceFitProductSubtype, fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
   type FitCitation, type SalesSearchOutcome } from './fit-evidence';
 import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import type { EvidenceLimit } from './domain-resolver';
@@ -92,6 +92,8 @@ export interface MicroBatchFitCandidate {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly locationEvidence?: readonly CompanyLocationEvidence[];
   readonly verifiedRegistryCountry?: string;
+  readonly marketNeedsVerification?: true;
+  readonly productSubtypeNeedsVerification?: true;
   readonly buyerCountryEvidence?: readonly BuyerCountryEvidence[];
   readonly verifyBuyerSource?: ReadBuyerSource;
   readonly buyerSourceReview?: Pick<ReturnType<typeof createBuyerSourceReview>, 'finish' | 'completed'>;
@@ -240,6 +242,8 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
     page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
     registeredCountry: candidate.verifiedRegistryCountry,
+    marketNeedsVerification: candidate.marketNeedsVerification,
+    productSubtypeNeedsVerification: candidate.productSubtypeNeedsVerification,
     locations: candidate.locationEvidence?.map(({ kind, country, url, quote }) => [kind, country, url, quote]),
     citations: [...new Set([...candidate.currentEvidence ?? [], ...candidate.historicalEvidence ?? []]
       .map(e => [e.url, e.pageHash, e.quote, ...(e.products ?? [])].join('|')))].sort(),
@@ -406,7 +410,13 @@ export function limitWebsiteFit(result: FitV3Result, basis: EvidenceLimit): FitV
     fitReasons: { ...result.fitReasons, reasons: [reasons[basis], ...result.fitReasons.reasons].slice(0, 6) } };
 }
 
-export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate): FitV3Result {
+type MarketFitCandidate = Pick<MicroBatchFitCandidate, 'basis' | 'evidenceLimit' | 'identityConflict' |
+  'buyerCountryEvidence' | 'locationEvidence' | 'verifiedRegistryCountry' | 'marketNeedsVerification'> & {
+  readonly profile: Pick<ObjectiveCompanyProfile, 'domain' | 'legalName' | 'country' | 'locations' | 'switchboardPhones'>;
+  readonly rawEvidence?: Pick<FitV3CompanyEvidence, 'country'>;
+};
+
+export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MarketFitCandidate): FitV3Result {
   if (candidate.evidenceLimit) return limitWebsiteFit(result, candidate.evidenceLimit);
   if (result.verdict !== 'match') return result;
   if (candidate.identityConflict) return { ...result, verdict: 'weak', score: Math.min(74, result.score),
@@ -442,12 +452,16 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
     return channelWeak(audited, '已知法人登记或经营在目标市场之外，未核实其在目标市场有经营主体。');
   }
   const company = { name: p.legalName ?? '', domain: p.domain, country: candidate.rawEvidence?.country ?? p.country };
-  if (hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
+  if (!candidate.marketNeedsVerification && hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
   return channelWeak(audited, '缺少目标国家的注册或经营证据。');
 }
 
 export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
-  workspaceId: string, signal: AbortSignal | undefined, remainingStageMs: number, escalated: boolean): Promise<FitV3Result> {
+  workspaceId: string, signal: AbortSignal | undefined, remainingStageMs: number, escalated: boolean,
+  freshProductPage?: SalesSearchOutcome['page']): Promise<FitV3Result> {
+  if (candidate.productSubtypeNeedsVerification) {
+    result = enforceFitProductSubtype(result, icp, candidate.profile.domain, [candidate.buyerPage, freshProductPage]);
+  }
   if (result.verdict === 'match' && targetsDistributors(icp) && !result.evidenceAudit?.independentSupplyCheck) {
     result = { ...result, evidenceAudit: {
       basis: candidate.basis ?? 'current_page', citations: [], ...result.evidenceAudit,
@@ -886,7 +900,7 @@ export async function runMicroBatchStreamingFit(
           companyId: entry.candidate.companyId,
           domain: entry.candidate.profile.domain,
           result: await verifyMatch(finalResult, input.icp, entry.candidate, input.workspaceId, input.signal,
-            STREAMING_L1_STRONG_TOTAL_MS - (performance.now() - verificationStartedAt), escalated),
+            STREAMING_L1_STRONG_TOTAL_MS - (performance.now() - verificationStartedAt), escalated, search?.page),
           source,
           escalated,
           icpVersionHash,

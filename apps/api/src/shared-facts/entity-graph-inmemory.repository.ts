@@ -1,3 +1,4 @@
+import { hasProductTerm } from '../discovery/product-intent';
 import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
@@ -103,7 +104,11 @@ function matchesTaxonomyFilters(
   if (filter.excludedTradeRoles && filter.excludedTradeRoles.includes(fact.tradeRole)) return false;
   if (!listMatchesAny(fact.partnerBrands, filter.partnerBrands)) return false;
   if (!listMatchesAny(fact.certifications, filter.certifications)) return false;
-  if (!matchesProductTagsHybrid(fact, filter.productTags, similarityScore)) return false;
+  const direct = filter.directProductTerms;
+  const productMatches = direct?.length
+    ? [...fact.productCategories, ...fact.techSpecTags, fact.websiteSummary ?? ''].some(term => hasProductTerm(term, direct))
+    : matchesProductTagsHybrid(fact, filter.productTags, similarityScore);
+  if (!productMatches) return false;
   if (!listMatchesAny(fact.applicationSegments, filter.applicationSegments)) return false;
   return true;
 }
@@ -207,11 +212,15 @@ export class InMemoryEntityGraphRepository implements EntityGraphRepository {
   async recallByFilters(filter: EntityGraphRecallFilter): Promise<readonly EntityGraphRecallRow[]> {
     const nowMs = filter.nowMs ?? Date.now();
     const limit = Math.min(500, Math.max(1, filter.limit ?? 200));
-    const queryVec = filter.queryEmbedding ?? null;
+    const queryEmbedding = filter.queryEmbedding;
     const matched: EntityGraphRecallRow[] = [];
     for (const fact of this.entries.values()) {
-      const similarityScore = queryVec && fact.embedding ? cosineSimilarity(queryVec, fact.embedding) : null;
-      if (!factMatchesRecallFilter(fact, filter, nowMs, similarityScore)) continue;
+      const similarityScore = queryEmbedding && fact.embedding &&
+        fact.embedModel === queryEmbedding.model && fact.embedVersion === queryEmbedding.version
+        ? cosineSimilarity(queryEmbedding.vector, fact.embedding)
+        : null;
+      const productSimilarity = queryEmbedding?.rankOnly ? null : similarityScore;
+      if (!factMatchesRecallFilter(fact, filter, nowMs, productSimilarity)) continue;
       matched.push({ fact, similarityScore });
     }
     return matched

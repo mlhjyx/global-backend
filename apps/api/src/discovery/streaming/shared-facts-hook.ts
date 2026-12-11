@@ -1,3 +1,5 @@
+import { HARRIER_EMBEDDING_MODEL, type EmbeddingsClient } from '../../infra-clients/embeddings.client';
+import type { EntityGraphQueryEmbedding } from '../../shared-facts/entity-graph-types';
 import type { SalesHomepage } from '../../shared-facts/website-sales-evidence';
 import { PrismaClient } from '@prisma/client';
 import Redis, { type RedisOptions } from 'ioredis';
@@ -71,11 +73,7 @@ export interface SharedFactsRedisLike {
 }
 
 /** Structural port for optional 1024d entity-graph embeddings (avoids cross-module coupling). */
-export interface SharedFactsEmbeddingsPort {
-  readonly model?: string;
-  readonly version?: string;
-  embed(texts: string[], signal?: AbortSignal, workspaceId?: string): Promise<number[][]>;
-}
+export type SharedFactsEmbeddingsPort = Pick<EmbeddingsClient, 'model' | 'version' | 'embed' | 'embedQuery'>;
 
 export type SharedFactsRedisFactory = (url: string, options: RedisOptions) => SharedFactsRedisLike;
 
@@ -90,6 +88,7 @@ export const EMPTY_L1_PREFETCH: L1PreFetchOutcome = Object.freeze({
 
 export interface L1PreFetchOutcome {
   readonly fallbackSummary?: string;
+  readonly fallbackFact?: GreenCompanyFact;
   readonly hit: boolean;
   readonly fact: GreenCompanyFact | null;
   readonly syntheticExtraction: StreamingCompanyExtraction | null;
@@ -314,17 +313,21 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     return this.entityGraphRepo;
   }
 
-  async embedQueryText(text: string): Promise<readonly number[] | null> {
+  async embedQueryText(text: string): Promise<EntityGraphQueryEmbedding | null> {
     if (!this.isEnabled() || !this.embeddings) return null;
     const trimmed = text.trim();
     if (!trimmed) return null;
     try {
-      const vectors = await this.embeddings.embed([trimmed], AbortSignal.timeout(5_000));
-      const vec = vectors[0];
+      const vec = await this.embeddings.embedQuery(trimmed, 'buyer_company', AbortSignal.timeout(5_000));
       if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
         return null;
       }
-      return vec;
+      return {
+        vector: vec,
+        model: this.embeddings.model.trim().slice(0, 80) || 'embeddings',
+        version: this.embeddings.version.trim().slice(0, 64) || 'v1',
+        rankOnly: this.embeddings.model === HARRIER_EMBEDDING_MODEL,
+      };
     } catch {
       return null;
     }
@@ -461,7 +464,8 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         cooldown,
         freshnessTier,
         skipCrawl: false,
-        ...(isNotExpired && isWebsiteFact && green.websiteSummary ? { fallbackSummary: green.websiteSummary.slice(0, 1000) } : {}),
+        ...(isNotExpired && isWebsiteFact && green.websiteSummary
+          ? { fallbackSummary: green.websiteSummary.slice(0, 1000), fallbackFact: green } : {}),
         factVersionHash: entity?.factVersionHash ?? null,
         entityFact: entity,
       };
@@ -799,6 +803,8 @@ export function createSharedFactsHookFromEnv(
     options.redisFactory ?? ((url, opts) => new Redis(url, opts));
 
   const mode = resolveSharedGreenFactsMode(env);
+  const embeddings = env.SHARED_POOL_EMBEDDINGS_ENABLED?.trim().toLowerCase() === 'false'
+    ? undefined : options.embeddings;
   const ttlDays = parsePositiveIntEnv(env.ADR003_GREEN_FACT_TTL_DAYS, DEFAULT_GREEN_FACT_TTL_DAYS);
   const threshold = parsePositiveIntEnv(
     env.ADR003_DOMAIN_COOLDOWN_THRESHOLD,
@@ -883,7 +889,7 @@ export function createSharedFactsHookFromEnv(
       maxDistinctWorkspaces30d: threshold,
     }),
     ...(entityGraphRepo ? { entityGraphRepo } : {}),
-    ...(options.embeddings ? { embeddings: options.embeddings } : {}),
+    ...(embeddings ? { embeddings } : {}),
     defaultTtlDays: ttlDays,
     closeClient,
   });

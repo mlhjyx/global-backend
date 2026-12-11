@@ -270,7 +270,7 @@ export interface BuyerWebsitePage extends CompanyOverviewPage {
 }
 
 const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;
-const OWN_LOCATIONS = 'offices?|warehouses?|premises|branches|factory|facilities|trade counter|distribution cent(?:er|re)s?';
+const OWN_LOCATIONS = 'offices?|warehouses?|premises|branch(?:es)?|factory|facilities|trade counter|distribution cent(?:er|re)s?';
 const OPERATIONS = new RegExp(
   '\\b(?:we (?:operate(?: (?:a|an|the|our) (?:' + OWN_LOCATIONS + '))? (?:in|from)|are based in)|' +
   '(?:our|its own) (?:(?:own|local|registered|main) )?(?:' + OWN_LOCATIONS + ') (?:in|(?:is |are )?(?:located|based) in)) (?:the )?([a-z][a-z ,]{1,62})',
