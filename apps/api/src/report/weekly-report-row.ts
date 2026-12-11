@@ -42,7 +42,6 @@ export const WEEKLY_REPORT_COLUMNS = Object.freeze([
   '开发信草稿',
   '制裁状态',
   '有效期至',
-  '本条成本 USD（所属发现 run 合计，后端账本口径，未按线索分摊）',
   '所属发现 run ID',
   '线索 ID',
   '客户填写：相关性（1-5）',
@@ -93,8 +92,8 @@ export interface WeeklyReportRowInput {
   readonly sanctionsStatus: WeeklyReportSanctionsStatus;
   /** ISO timestamp from computeValidUntil, or null without freshness evidence. */
   readonly validUntil: string | null;
-  /** The discovery run the lead came from and its ledger total; null charge when not exactly known. */
-  readonly runCost: { readonly runId: string; readonly chargedMicrousd: bigint | null } | null;
+  /** Discovery run associated with the lead at the time of acceptance. */
+  readonly discoveryRunId: string | null;
   /** Newest stored outreach draft (BI-15), or null before one was generated. */
   readonly draft?: { readonly subject: string; readonly body: string; readonly bodyZh: string } | null;
 }
@@ -224,13 +223,6 @@ function usableContactPoints(points: WeeklyReportRowInput['contactPoints']) {
   );
 }
 
-/** Ledger micro-dollars as an exact USD decimal string. */
-export function formatMicrousd(microusd: bigint): string {
-  const whole = microusd / 1_000_000n;
-  const fraction = (microusd % 1_000_000n).toString().padStart(6, '0');
-  return `${whole}.${fraction}`;
-}
-
 /** One report row, in {@link WEEKLY_REPORT_COLUMNS} order. Missing facts stay empty, never guessed. */
 export function weeklyReportRow(input: WeeklyReportRowInput): readonly CsvValue[] {
   const attributes = record(input.company.attributes);
@@ -282,8 +274,7 @@ export function weeklyReportRow(input: WeeklyReportRowInput): readonly CsvValue[
     outreachDraftCell(input.draft),
     SANCTIONS_LABELS[input.sanctionsStatus],
     input.validUntil ? input.validUntil.slice(0, 10) : '',
-    input.runCost?.chargedMicrousd == null ? '' : formatMicrousd(input.runCost.chargedMicrousd),
-    input.runCost?.runId ?? '',
+    input.discoveryRunId ?? '',
     input.leadId,
     '',
     '',

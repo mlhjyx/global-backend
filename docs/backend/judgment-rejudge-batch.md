@@ -31,10 +31,10 @@ JUDGE_CONTRACT_MODE=enforce JUDGE_PANEL_MODE=shadow pnpm --filter @global/api ex
 
 ```bash
 pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts \
-  --workspace <uuid> --max-companies 100 --batch-size 25 --cost-cap-usd 5 [--json plan.json]
+  --workspace <uuid> --max-companies 100 --batch-size 25 [--json plan.json]
 ```
 
-候选超出上限时返回 `REJUDGE_COST_CAP_EXCEEDED` 拒绝静默截断，需要缩小范围时显式调低 `--max-companies`。
+`--max-companies` 限定本次选入的公司数，超出部分计入 `skipped`。报告中的金额来自分批估算。
 
 ### 线上执行入口（`POST /api/v1/icps/:icpId/rejudge`）
 

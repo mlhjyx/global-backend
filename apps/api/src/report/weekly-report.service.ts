@@ -137,7 +137,6 @@ interface PriorScreening {
   reviewState: string;
   matches: Prisma.JsonValue;
 }
-type RunCost = NonNullable<WeeklyReportRowInput['runCost']>;
 type ReportFacts = Awaited<ReturnType<WeeklyReportService['loadFacts']>>;
 
 function invalid(message: string): BadRequestException {
@@ -721,7 +720,7 @@ export class WeeklyReportService {
           draft: facts.draftsByLead.get(lead.id) ?? null,
           sanctionsStatus: sanctions.status,
           validUntil: computeValidUntil(freshness, company.attributes, facts.manufacturerProofExpiries.get(company.id)),
-          runCost: facts.runCosts.get(company.id) ?? null,
+          discoveryRunId: facts.discoveryRunIds.get(company.id) ?? null,
         }),
       ]);
     }
@@ -940,23 +939,22 @@ export class WeeklyReportService {
         const name = canonicalizeSuppressionValue('company_name', company.name);
         return (!!domain && suppressedDomains.has(domain)) || (!!name && suppressedNames.has(name));
       },
-      runCosts: await this.runCosts(tx, workspaceId, icpId, leads),
+      discoveryRunIds: await this.discoveryRunIds(tx, icpId, leads),
     };
   }
 
   /**
-   * Run-level cost (design E4 deferred: no per-lead allocation yet). The run is the latest
+   * The run is the latest
    * discovery run of this ICP that materialized the company and was created no later than the
    * lead's accept, so a later run never changes an exported week. Keyed by company: a lead is
    * unique per (ICP, company).
    */
-  private async runCosts(
+  private async discoveryRunIds(
     tx: Tx,
-    workspaceId: string,
     icpId: string,
     leads: readonly DeliveredLead[],
-  ): Promise<Map<string, RunCost>> {
-    const result = new Map<string, RunCost>();
+  ): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
     const acceptedAt = new Map(leads.map((lead) => [lead.canonicalCompanyId, lead.acceptedAt.getTime()]));
     const outcomes = await tx.discoveryCompanyMaterializationOutcome.findMany({
       where: { canonicalCompanyId: { in: [...acceptedAt.keys()] } },
@@ -984,31 +982,9 @@ export class WeeklyReportService {
         latestRun.set(companyId, run);
       }
     }
-    if (latestRun.size === 0) return result;
-    const chargedByRun = await this.runCharges(tx, workspaceId, [...new Set([...latestRun.values()].map((run) => run.id))]);
     for (const [companyId, run] of latestRun) {
-      result.set(companyId, { runId: run.id, chargedMicrousd: chargedByRun.get(run.id) ?? null });
+      result.set(companyId, run.id);
     }
     return result;
-  }
-
-  /** Observed run usage only. Return null if the recorded amount is unknown. */
-  private async runCharges(tx: Tx, workspaceId: string, runIds: readonly string[]): Promise<Map<string, bigint | null>> {
-    const rows = await tx.$queryRaw<Array<{ run_id: string; cost_microusd: bigint | null }>>`
-      WITH run_usage AS (
-        SELECT CASE WHEN ref_type = 'discovery_run' THEN ref_id ELSE meta->>'runId' END AS run_id,
-          cost_usd
-        FROM usage_ledger
-        WHERE workspace_id = ${workspaceId}::uuid
-          AND ((ref_type = 'discovery_run' AND resource_type = 'provider_call')
-            OR (ref_type IN ('discovery_v3_operation', 'ai_trace') AND meta->>'executionContractVersion' = '3'))
-      )
-      SELECT run_id, CASE WHEN bool_and(COALESCE(cost_usd BETWEEN 0 AND 10000000, FALSE))
-        THEN SUM(ROUND(cost_usd::numeric * 1000000))::bigint END AS cost_microusd
-      FROM run_usage
-      WHERE run_id = ANY(${[...runIds]}::text[])
-      GROUP BY run_id
-    `;
-    return new Map(rows.map((row) => [row.run_id, row.cost_microusd]));
   }
 }

@@ -23,7 +23,6 @@ import {
   buildSchemeBVerifiedListing,
   classifyDirectoryPageRoute,
   classifyModelFailureDegradation,
-  estimateSchemeBChunkCostCents,
   finalizeSchemeBCardCountries,
   isVerifiedDirectoryMembersProjectionData,
   mapCardSpansForChunk,
@@ -33,8 +32,6 @@ import {
   SCHEME_B_DIRECTORY_GROUP_TIMEOUT_MS,
   SCHEME_B_MAX_CHUNKS_PER_PAGE,
   SCHEME_B_MAX_CHUNKS_PER_QUERY,
-  SCHEME_B_MAX_COST_CENTS_PER_PAGE,
-  SCHEME_B_MAX_COST_CENTS_PER_QUERY,
   SCHEME_B_MIN_WINDOW_MS,
   SCHEME_B_PAGE_CHUNK_CONCURRENCY,
   SCHEME_B_QUERY_CHUNK_CONCURRENCY,
@@ -147,7 +144,6 @@ import {
   executeStructuredTaskWithRuntime,
   type RuntimeStructuredModelResult,
 } from '../../model-runtime/structured-task-runtime-bridge';
-import { unwrapModelExecutionError } from '../../model-runtime/model-execution-runtime';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
@@ -155,7 +151,6 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
 import { definiteModelFailureCode } from '../../model-gateway/definite-model-failure';
 import {
-  ProviderOutputError,
   ProviderOutputUnresolvedError,
 } from '../../model-gateway/providers/provider-output-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
@@ -363,40 +358,27 @@ type DirectoryListExtraction = Readonly<{
 type DirectoryMembersChunkExtraction = Readonly<{
   data: VerifiedDirectoryMembersProjectionData | null;
   collector?: DiscoveryCompanyReceiptCollector;
-  costCents?: number;
   failureReason?: string;
 }>;
 
 class SchemeBQueryBudget {
   private dispatched = 0;
-  private spentCostCents = 0;
   private inFlight = 0;
   private readonly waiters: Array<() => void> = [];
 
   constructor(
     private readonly maxChunks = SCHEME_B_MAX_CHUNKS_PER_QUERY,
     private readonly maxConcurrent = SCHEME_B_QUERY_CHUNK_CONCURRENCY,
-    private readonly maxCostCents = SCHEME_B_MAX_COST_CENTS_PER_QUERY,
   ) {}
 
   tryReserveChunk(): boolean {
-    if (this.dispatched >= this.maxChunks || this.spentCostCents >= this.maxCostCents) return false;
+    if (this.dispatched >= this.maxChunks) return false;
     this.dispatched += 1;
     return true;
   }
 
   releaseUnusedChunk(): void {
     if (this.dispatched > 0) this.dispatched -= 1;
-  }
-
-  recordCostCents(costCents: number | undefined): void {
-    if (typeof costCents === 'number' && Number.isFinite(costCents) && costCents > 0) {
-      this.spentCostCents += costCents;
-    }
-  }
-
-  costCapReached(): boolean {
-    return this.spentCostCents >= this.maxCostCents;
   }
 
   async withSlot<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
@@ -2216,26 +2198,20 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       return { records, collectors, extractionCalls, stopQuery: true };
     }
 
-    // Sub-case C: Enforce hard per-page (<= 8) and per-query (<= 16) chunk caps + token-estimated wave cost caps
+    // Enforce the per-page (8) and per-query (16) chunk limits before dispatch.
     const pageBoundedChunks = verbatimPage.chunks.slice(0, SCHEME_B_MAX_CHUNKS_PER_PAGE);
     const reservedChunks = pageBoundedChunks.filter(() => schemeBBudget.tryReserveChunk());
     if (reservedChunks.length === 0) {
-      const capReason: DirectoryPageDegradedFrom = schemeBBudget.costCapReached()
-        ? 'model_budget'
-        : 'model_chunk_cap';
       if (areDomCardsReliable(domListing, gate)) {
-        await commitReliableDomOnDegrade(capReason);
+        await commitReliableDomOnDegrade('model_chunk_cap');
         return { records, collectors, extractionCalls, stopQuery: false };
       }
-      const degraded = await degradeToLegacy(capReason);
+      const degraded = await degradeToLegacy('model_chunk_cap');
       return { records, collectors, extractionCalls, ...degraded };
     }
 
     // Dispatch reserved chunks in waves of <= 2 per page (query-wide concurrency <= 4).
-    // Checking page ($2) and query ($4) token-estimated spend before each wave prevents
-    // starting another wave after the cost ceiling is reached.
     const chunkResults = new Array<DirectoryMembersChunkExtraction>(reservedChunks.length);
-    let pageSpentCostCents = 0;
     for (let waveStart = 0; waveStart < reservedChunks.length; waveStart += SCHEME_B_PAGE_CHUNK_CONCURRENCY) {
       const waveEnd = Math.min(reservedChunks.length, waveStart + SCHEME_B_PAGE_CHUNK_CONCURRENCY);
       const waveIndexes: number[] = [];
@@ -2248,11 +2224,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           chunkResults[pos] = { data: null, failureReason: 'DIRECTORY_GROUP_TIMEOUT' };
           continue;
         }
-        if (pageSpentCostCents >= SCHEME_B_MAX_COST_CENTS_PER_PAGE || schemeBBudget.costCapReached()) {
-          schemeBBudget.releaseUnusedChunk();
-          chunkResults[pos] = { data: null, failureReason: 'SCHEME_B_COST_CAP' };
-          continue;
-        }
         waveIndexes.push(pos);
       }
       if (waveIndexes.length === 0) continue;
@@ -2262,10 +2233,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           const extracted = await schemeBBudget.withSlot(window.signal, () =>
             this.extractDirectoryMembers(admittedPageUrl, verbatimPage, chunk.index, ctx, window),
           );
-          if (typeof extracted.costCents === 'number' && extracted.costCents > 0) {
-            pageSpentCostCents += extracted.costCents;
-            schemeBBudget.recordCostCents(extracted.costCents);
-          }
           chunkResults[pos] = extracted;
         }),
       );
@@ -2747,22 +2714,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           },
           { telemetry: this.deps.runtimeTelemetry },
         );
-      const costCents = estimateSchemeBChunkCostCents({
-        usage: result.usage,
-        model: result.model ?? contract?.model,
-        callCount: result.callCount,
-      });
-      return Object.freeze({ data: result.data, collector, costCents });
+      return Object.freeze({ data: result.data, collector });
     } catch (err) {
-      const unwrappedErr = unwrapModelExecutionError(err);
-      const failedCostCents =
-        unwrappedErr instanceof ProviderOutputError
-          ? estimateSchemeBChunkCostCents({
-              usage: unwrappedErr.usage,
-              model: unwrappedErr.model ?? contract?.model,
-              callCount: unwrappedErr.callCount,
-            })
-          : undefined;
       if (
         chunkDeadline.signal.aborted &&
         !(window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline))
@@ -2773,7 +2726,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           data: null,
           collector,
           failureReason: code,
-          ...(failedCostCents !== undefined ? { costCents: failedCostCents } : {}),
         });
       }
       if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) {
@@ -2808,7 +2760,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       return Object.freeze({
         data: null,
         collector,
-        ...(failedCostCents !== undefined ? { costCents: failedCostCents } : {}),
         failureReason:
           settledReason ??
           (isTimeoutErr ? 'MODEL_ATTEMPT_TIMEOUT' : undefined) ??

@@ -8,7 +8,6 @@ import {
   durableTitle,
   isPersonProfileUrl,
 } from '../tools/durable-text';
-import { estimateVendorWebSearchReservationMicrousd } from './model-token-cost';
 import { isVerifiedVendorWebSearchModel } from './model-transports';
 import { boundedWebSearchCount } from './model-usage-boundary';
 import type {
@@ -222,38 +221,15 @@ export function validateVendorWebSearchTaskContract(
       `${task.id} default model ${task.model} is not in VERIFIED_GATEWAY_WEB_SEARCH_MODELS`,
     );
   }
-  const effectiveMaxSearches =
-    policy.maxSearches !== undefined
-      ? assertBoundedMaxSearches(
-          policy.maxSearches,
-          `${task.id}.vendorWebSearch.maxSearches`,
-        )
-      : resolveDefaultVendorWebSearchMaxCalls(env);
+  if (policy.maxSearches === undefined) {
+    resolveDefaultVendorWebSearchMaxCalls(env);
+  } else {
+    assertBoundedMaxSearches(policy.maxSearches, `${task.id}.vendorWebSearch.maxSearches`);
+  }
   if (policy.defaultToolChoice !== undefined) {
     assertToolChoice(
       policy.defaultToolChoice,
       `${task.id}.vendorWebSearch.defaultToolChoice`,
-    );
-  }
-  const minMicrousd = estimateVendorWebSearchReservationMicrousd({
-    model: task.model,
-    estimatedInputTokens: 16_000,
-    maxOutputTokens: task.maxOutputTokens,
-    maxSearches: effectiveMaxSearches,
-    wireUpperBound: 1,
-    taskReserveMicrousd: 0n,
-    env,
-  });
-  const maxCostCents = task.maxCostCents;
-  if (
-    typeof maxCostCents !== 'number' ||
-    !Number.isFinite(maxCostCents) ||
-    maxCostCents <= 0 ||
-    BigInt(Math.round(maxCostCents * 10_000)) < minMicrousd
-  ) {
-    throw new VendorWebSearchError(
-      'VENDOR_WEB_SEARCH_CONFIG_INVALID',
-      `${task.id} maxCostCents must cover tokens + ${effectiveMaxSearches} web searches`,
     );
   }
 }
