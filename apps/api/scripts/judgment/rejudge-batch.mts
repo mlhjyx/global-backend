@@ -7,7 +7,7 @@
  *
  * 用法：
  *   pnpm exec tsx scripts/judgment/rejudge-batch.mts --workspace <uuid> \
- *     [--max-companies 100] [--batch-size 25] [--cost-cap-usd 5] [--json out.json] [--execute]
+ *     [--max-companies 100] [--batch-size 25] [--json out.json]
  *
  * 成本口径：每家公司一次 L2 判定 ≈ $0.0099（9900 micros，k=1，设计 §4.3.3.7 实测均值）。
  */

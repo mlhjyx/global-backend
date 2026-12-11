@@ -23,10 +23,8 @@ const CHARS_PER_TOKEN_CONSERVATIVE = 3.5;
 const MIN_FAILED_CALL_INPUT_TOKENS = 128;
 
 /**
- * Official list-price rates (USD per 1M tokens) used as the authoritative cap basis for
- * `--max-cost-usd` (aligning with the recrawl budget plan: e.g. `gpt-6-luna` $0.10/$0.50 per 1M).
- * Discounted gateway prices are reported separately as informational `estimatedGatewayUsd`
- * and never relax the official-price budget cap.
+ * List-price reference rates (USD per million tokens) for the recrawl usage report.
+ * Gateway-calibrated estimates are reported separately as `estimatedGatewayUsd`.
  */
 export const OFFICIAL_LIST_MODEL_RATES: Readonly<Record<string, ModelTokenCostRate>> =
   Object.freeze({
@@ -133,10 +131,8 @@ export function officialMicrousdFromTokens(
 /**
  * Token-derived cost tracker for recrawl batches.
  *
- * - Enforces `--max-cost-usd` strictly on **official list prices** (never discounted gateway
- *   rates, and never relying on `usage.costUsd` which providers leave unset);
- * - Conservatively meters failed LLM calls by prompt character length so timeouts/retries
- *   cannot bypass the budget cap;
+ * - Estimates model costs at list prices and reports gateway-calibrated costs separately;
+ * - Estimates token usage for failed calls from prompt length when provider counts are missing;
  * - Meters paid external tool invocations (`recordExternalMicrousd`) into both total spend
  *   and paid tool charges separately.
  */
@@ -341,7 +337,7 @@ export class RecrawlCostTracker {
 
 /**
  * `ModelGateway` decorator that meters every LLM call (including failed/timed-out attempts)
- * at official list prices and enforces `--max-cost-usd` before and after each wire call.
+ * and records the estimates in the recrawl usage report.
  */
 export class CostTrackingModelGateway extends ModelGateway {
   constructor(
