@@ -14,6 +14,10 @@ import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSc
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
 import {
+  ACQUISITION_WEB_SEARCH_TASK,
+  isAcquisitionWebSearchModel,
+} from '../model-gateway/acquisition-web-search-model';
+import {
   assertJudgeModelRouting,
   isJudgeFinalVerdictTask,
   isJudgeModelAllowlisted,
@@ -76,6 +80,9 @@ export function parseTaskModelOverrides(raw: string | undefined): Record<string,
 }
 
 const TASK_MODEL_OVERRIDES = parseTaskModelOverrides(process.env.MODEL_ACQUISITION_TASK_MODELS);
+const searchModelOverride = TASK_MODEL_OVERRIDES[ACQUISITION_WEB_SEARCH_TASK];
+const ACQUISITION_WEB_SEARCH_TIER_MODEL =
+  (isAcquisitionWebSearchModel(searchModelOverride) ? searchModelOverride : undefined) || 'gpt-6.2-sol';
 
 export interface JudgeOverrideRejection {
   effectiveModel: string;
@@ -92,6 +99,7 @@ const JUDGE_OVERRIDE_REJECTIONS: JudgeOverrideRejection[] = [];
  * 显式 `JUDGE_ALLOW_FLASH=true` 时才放行（有意降档，必须可审计）。
  */
 const acquisitionModel = (taskId: string, tierModel: string): string => {
+  if (taskId === ACQUISITION_WEB_SEARCH_TASK) return tierModel;
   const override = TASK_MODEL_OVERRIDES[taskId];
   if (override === undefined) return tierModel;
   if (
@@ -457,9 +465,9 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.web_search_candidates': {
     id: 'discovery.web_search_candidates',
-    promptVersion: 'prompt-v1',
-    // 获客通路 A：模型规划检索词并通过 web_search 工具搜索（SearXNG / DeepSeek / Serper / Brave / Exa）。
-    allowedTools: ['searxng.search', 'deepseek.search', 'serper.search', 'brave.search', 'exa.search'],
+    promptVersion: 'prompt-v2',
+    // 公开索引、按本次证据读官网及按已见登记号查英国公司。
+    allowedTools: ['searxng.search', 'serper.search', 'brave.search', 'exa.search', 'crawl4ai.fetch', 'companies_house.search'],
     maxCostCents: 5,
     // 结构确认要逐个核对探索候选与证据：输出预算被推理吃满时 deepseek-flash 会
     // finish=length 且 content 为空（STRUCTURED_OUTPUT_EMPTY_TRUNCATED，2026-11-10 run
@@ -495,9 +503,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         description: '候选公司列表（每项必须带 https 证据 URL）',
       },
     }, ['candidates']),
-    // 规划+抽取是高频任务：flash 档（与 extract_company 同档）。
-    model: acquisitionModel('discovery.web_search_candidates', ACQUISITION_FLASH_TIER_MODEL),
-    acceptsModelSubstitute: true,
+    model: acquisitionModel('discovery.web_search_candidates', ACQUISITION_WEB_SEARCH_TIER_MODEL),
     risk: 'low',
     humanGate: false,
     cacheable: false,

@@ -31,6 +31,10 @@ import {
 import { assertChatWithToolsPlatformEgressAllowed } from "./chat-tools-platform-egress";
 import { definiteModelFailureCode } from "./definite-model-failure";
 import {
+  assertAcquisitionWebSearchRequest,
+  assertAcquisitionWebSearchResponse,
+} from "./acquisition-web-search-model";
+import {
   ExternalActionDeniedError,
   ProviderHttpError,
   ProviderIdentityError,
@@ -497,6 +501,7 @@ export class RouterModelGateway extends ModelGateway {
         firstInput,
         runCtx,
       ), Boolean(providerInput.readSearchJudgeClues));
+      assertAcquisitionWebSearchResponse(input.task, input.model, first);
       if (input.transformOutput && input.isTransformedOutput?.(first.data)) {
         return first;
       }
@@ -631,6 +636,12 @@ export class RouterModelGateway extends ModelGateway {
         first.webSearch,
         repair.webSearch,
       );
+      assertAcquisitionWebSearchResponse(input.task, input.model, {
+        ...repair,
+        usage: mergeStructuredUsage(first.usage, repair.usage),
+        webSearch: mergedWebSearch,
+        callCount: 2,
+      });
       if (input.transformOutput && input.isTransformedOutput?.(repair.data)) {
         return {
           ...repair,
@@ -783,6 +794,7 @@ export class RouterModelGateway extends ModelGateway {
     assertNoCallerModelIdentitySubstitutes(ctx);
     assertPlatformEgressPaidContext(ctx);
     assertPlatformEgressFenceAvailable(ctx);
+    assertAcquisitionWebSearchRequest(input.task, input.model);
     // WEB-1：平台出网围栏的 modelOp 白名单属于 R4 执行合同，工具环不在其中（fail closed）。
     if (op === "generateChatWithTools") {
       assertChatWithToolsPlatformEgressAllowed(ctx);
@@ -858,6 +870,7 @@ export class RouterModelGateway extends ModelGateway {
       signal?: AbortSignal,
     ) => observeAcquisitionCall('model', p.id, async () => {
       const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt);
+      assertAcquisitionWebSearchResponse(input.task, input.model, result);
       const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
       if (searches && Number.isSafeInteger(searches) && searches > 0) {
         startAcquisitionCall('vendor_search', p.id)?.('unknown', undefined, undefined, searches);
@@ -959,6 +972,7 @@ export class RouterModelGateway extends ModelGateway {
               ctx.durableResultSchema,
               replay,
             ) as ModelResult<T>;
+            assertAcquisitionWebSearchResponse(input.task, input.model, restored);
             const returned = reservation.receipt
               ? { ...restored, durableReceipt: reservation.receipt }
               : restored;

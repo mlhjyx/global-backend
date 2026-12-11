@@ -18,6 +18,7 @@ import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscove
 import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
 import { assertStatelessModelCallLimits } from '../execution-budget/legacy-execution-budget-mode';
 import { definiteModelFailureCode } from './definite-model-failure';
+import { assertAcquisitionWebSearchResponse } from './acquisition-web-search-model';
 import { discoveryV3GatewayReportedCost, type DiscoveryV3GatewayEvidence } from './discovery-v3-gateway-contract';
 import {
   prepareDiscoveryV3GatewayWire, readDiscoveryV3GatewayEvidence, withDiscoveryV3GatewayWire,
@@ -283,6 +284,7 @@ export function discoveryV3ModelProvider(input: {
       const result = projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
         ? restoreDiscoveryV3RepairDraft<T>(projection)
         : (restoreModelResultFromReplay(context.durableResultSchema, projection) as ModelResult<T>);
+      assertAcquisitionWebSearchResponse(outbound.task, outbound.model, result);
       if (
         claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
         result.data !== null &&
@@ -378,6 +380,7 @@ export function discoveryV3ModelProvider(input: {
       result = readbackWire
         ? await withDiscoveryV3GatewayWire(callContext, readbackWire, (boundContext) => send(bounded, boundContext, observeLivePrompt))
         : await send(bounded, callContext, observeLivePrompt);
+      assertAcquisitionWebSearchResponse(outbound.task, outbound.model, result);
     } catch (error) {
       const knownReply = error instanceof ProviderOutputError &&
         !(error instanceof ProviderOutputUnresolvedError) && !(error instanceof ProviderTransportError);

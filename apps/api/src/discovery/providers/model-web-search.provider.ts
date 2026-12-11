@@ -7,7 +7,10 @@ import {
   withUntrustedWebContentGuard,
   wrapUntrustedWebContent,
 } from '../../model-gateway/untrusted-content';
-import type { ChatResponse } from '../../model-gateway/types';
+import type { AiContext, ChatResponse, GenerateChatWithToolsInput } from '../../model-gateway/types';
+import { definiteModelFailureCode } from '../../model-gateway/definite-model-failure';
+import { resolveCrossChannelFallbackModels } from '../../model-gateway/model-fallback';
+import { currentDiscoveryV3OperationScope } from '../../durable-results/discovery-v3-operation-scope';
 import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -16,12 +19,15 @@ import {
   runModelWebSearch,
   type ModelWebSearchCandidate,
   type ModelWebSearchTurn,
+  type SearchEvidence,
+  type SearchPageEvidence,
+  type SearchRegistryEvidence,
   type WebSearchToolHit,
 } from '../model-web-search/model-web-search';
 import { sourceDomainBlocklist } from '../source-policy-domain';
 import { normalizeDomain } from '../identity';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
-import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { hasObfuscatedEmail, isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { settledModelFailureReason } from '../settled-model-failure';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
@@ -35,13 +41,17 @@ import {
   DiscoveryOptions,
   DiscoveryResult,
   ExecutionContext,
+  PLATFORM_WORKSPACE,
   ProviderCompanyRecord,
   SourceClass,
 } from '../provider-contract';
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type { SearchProviderOutput } from '../../tools/search-provider-tools';
-import { resolveDeepSeekApiKey } from '../../adapters/deepseek-tools';
+import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
+import { COMPANIES_HOUSE_LICENSE } from '../../adapters/companies-house';
+import { durablePageText, isPersonProfileUrl } from '../../tools/durable-text';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import {
   resolveBraveSearchApiKey,
   resolveExaApiKey,
@@ -54,6 +64,30 @@ const SEARCH_TASK = 'discovery.web_search_candidates';
 const LINEAGE_RESULT_SCHEMA = 'discovery-web-search-candidates/v1';
 /** 可注册域名形态（与工具环 parseModelWebSearchAnswer 的域名校验一致）。 */
 const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})$/u;
+const UK_REGISTRATION_NUMBER = /\b(?:company\s+(?:(?:registration|reg\.?)\s+)?|registered\s+company\s+|registered\s+in\s+(?:England(?:\s+and\s+Wales)?|Wales|Scotland|Northern Ireland)\s+)(?:number|no\.?)\s*[:#]?\s*(\d{8}|[A-Z]{2}\d{6})\b/giu;
+
+function querySignal(signal: AbortSignal | undefined, remaining: number | undefined): AbortSignal | undefined {
+  signal?.throwIfAborted();
+  if (remaining === undefined || !Number.isFinite(remaining)) return signal;
+  if (remaining <= 0) throw new DOMException('Model web search query time limit reached', 'TimeoutError');
+  const deadline = AbortSignal.timeout(Math.min(Math.ceil(remaining), 2_147_483_647));
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+async function optionalEvidence<T>(signal: AbortSignal | undefined, read: () => Promise<T | null>): Promise<T | null> {
+  signal?.throwIfAborted();
+  try {
+    const result = await read();
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal?.throwIfAborted();
+    const refusedSource = error instanceof ToolPolicyDenied &&
+      (error.reason === 'ROBOTS_DISALLOWED' || error.reason === 'PUBLIC_PAGE_DENIED');
+    if (!refusedSource && isExecutionControlError(error)) throw error;
+    return null;
+  }
+}
 
 function describeModelSearchMarkets(markets: readonly SearchMarket[]): string[] {
   return markets.length ? [
@@ -87,8 +121,7 @@ function marketForModelSearch(
  * 模型驱动的联网搜索 provider（获客通路 A 第三步；WEB-1）。
  *
  * 两段式：
- *  1. 探索环 `runModelWebSearch`：模型自己规划检索词，经受治理工具执行搜索
- *     （SearXNG 免费，或 DeepSeek tools/search），直到给出候选 JSON；
+ *  1. 探索环 `runModelWebSearch`：GPT 规划检索词，经受治理工具执行搜索和取证；
  *  2. 结构确认 `discovery.web_search_candidates`（generateStructured + 持久投影）：
  *     以检索证据为唯一材料，由模型给出最终候选——这一步的 durable 回执就是本
  *     provider 的公司血缘（producerId=任务 id，schema discovery-web-search-candidates/v1）。
@@ -99,7 +132,7 @@ function marketForModelSearch(
  *
  * 两个开关（关闭即回滚）：
  *  - `MODEL_WEB_SEARCH_PROVIDER=on`（默认 off）：provider 是否参与 discovery 路由；
- *  - `MODEL_WEB_SEARCH_EXECUTOR=searxng|deepseek`（默认 searxng）：检索执行器。
+ *  - `MODEL_WEB_SEARCH_EXECUTOR=searxng|serper|brave|exa|auto`（默认 searxng）：检索执行器。
  *
  * 不变量：无 gateway/broker 时 fail-safe 返回空（绝不绕过 ToolBroker 出网）；
  * 执行控制错误（预算/取消）照常穿透，不吞；血缘无法证明即不返回血缘（执行面 fail-closed）。
@@ -126,10 +159,9 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     return (this.env.MODEL_WEB_SEARCH_PROVIDER ?? '').trim() === 'on';
   }
 
-  private executor(): 'searxng' | 'deepseek' | 'serper' | 'brave' | 'exa' {
+  private executor(): 'searxng' | 'serper' | 'brave' | 'exa' {
     const configured = (this.env.MODEL_WEB_SEARCH_EXECUTOR ?? '').trim().toLowerCase();
     if (
-      configured === 'deepseek' ||
       configured === 'serper' ||
       configured === 'brave' ||
       configured === 'exa'
@@ -140,9 +172,30 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       if (resolveSerperApiKey(this.env)) return 'serper';
       if (resolveBraveSearchApiKey(this.env)) return 'brave';
       if (resolveExaApiKey(this.env)) return 'exa';
-      if (resolveDeepSeekApiKey(this.env)) return 'deepseek';
     }
     return 'searxng';
+  }
+
+  private async searchTurn(
+    gateway: ModelGateway,
+    request: GenerateChatWithToolsInput,
+    context: AiContext,
+    route: { readonly models: readonly string[]; index: number },
+  ): Promise<ChatResponse> {
+    for (;;) {
+      request.signal?.throwIfAborted();
+      const model = route.models[route.index]!;
+      try {
+        const result = await gateway.generateChatWithTools({ ...request, model }, {
+          ...context, promptTrace: { ...context.promptTrace, fallbackIndex: route.index },
+        });
+        return result.data;
+      } catch (error) {
+        request.signal?.throwIfAborted();
+        if (!definiteModelFailureCode(error) || route.index + 1 >= route.models.length) throw error;
+        route.index += 1;
+      }
+    }
   }
 
   private toolCtx(ctx: ExecutionContext): ToolContext {
@@ -219,17 +272,6 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         return rows.filter((row) => typeof row?.url === 'string' && row.url.length > 0);
       };
     }
-    if (mode === 'deepseek') {
-      return async (q, market) => {
-        const res = await broker.invoke<{ query: string; market?: SearchMarket }, { results?: WebSearchToolHit[] }>(
-          'deepseek.search',
-          { query: q, ...(market && { market }) },
-          this.toolCtx(ctx),
-        );
-        const rows = Array.isArray(res.data?.results) ? res.data.results : [];
-        return rows.filter((row) => typeof row?.url === 'string' && row.url.length > 0);
-      };
-    }
     return async (q, market) => {
       const res = await broker.invoke<{ q: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
@@ -237,6 +279,49 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         this.toolCtx(ctx),
       );
       return res.data.results.map((row) => ({ url: row.url, title: row.title }));
+    };
+  }
+
+  private async readSearchSource(hit: WebSearchToolHit, ctx: ExecutionContext, ukRegistryAllowed: boolean): Promise<SearchPageEvidence | null> {
+    const from = hostOf(hit.url);
+    if (!from || isPersonProfileUrl(hit.url)) return null;
+    const result = await this.deps.broker!.invoke<{ url: string; maxChars: number; ukRegistrationEvidence?: true }, {
+      url: string; text: string; contentHash: string;
+    }>('crawl4ai.fetch', { url: hit.url, maxChars: 12_000, ...(ukRegistryAllowed ? { ukRegistrationEvidence: true } : {}) }, this.toolCtx(ctx));
+    const page = result.data;
+    if (
+      !page?.text || !isStableSafeHttpsUrl(page.url) || !page.url.startsWith('https://') ||
+      hostOf(page.url) !== from || isPersonProfileUrl(page.url)
+    ) return null;
+
+    const raw = durablePageText(page.text, 12_000);
+    const ukRegistrationNumbers = [...new Set([...raw.matchAll(UK_REGISTRATION_NUMBER)]
+      .map(match => match[1]!.toUpperCase()))].slice(0, 3);
+    const excerpt = durablePageText(raw.split(/\r?\n/u).map(line => line.trim())
+      .filter(line => line.length > 0 && isContactFreeText(line) && !hasObfuscatedEmail(line)).join('\n'), 1200);
+    return excerpt || ukRegistrationNumbers.length
+      ? { sourceUrl: page.url, excerpt, contentHash: page.contentHash, ukRegistrationNumbers,
+        ...(result.provenance?.fetchedAt ? { fetchedAt: result.provenance.fetchedAt } : {}) }
+      : null;
+  }
+
+  private async checkUkRegistry(companyNumber: string, ctx: ExecutionContext): Promise<SearchRegistryEvidence | null> {
+    const { onDurableReceipt: _noAuxiliaryCompanyReceipt, ...toolContext } = this.toolCtx(ctx);
+    const result = await this.deps.broker!.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
+      'companies_house.search',
+      { op: 'search', query: companyNumber, limit: 5, boundedRegistryDiscovery: true },
+      toolContext,
+    );
+    const matches = result.data.companies?.filter(hit => hit.companyNumber === companyNumber);
+    if (matches?.length !== 1) return null;
+    const company = matches[0]!;
+    return {
+      sourceUrl: `https://find-and-update.company-information.service.gov.uk/company/${companyNumber}`,
+      companyNumber,
+      legalName: company.title,
+      status: company.companyStatus,
+      licence: COMPANIES_HOUSE_LICENSE,
+      ...(result.provenance?.fetchedAt ? { fetchedAt: result.provenance.fetchedAt } : {}),
     };
   }
 
@@ -264,6 +349,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     query: CompanyDiscoveryQuery,
     explored: readonly ModelWebSearchCandidate[],
     hits: readonly WebSearchToolHit[],
+    verifiedSources: readonly SearchEvidence[],
     knownDomains: ReadonlySet<string>,
     isBlockedDomain: ReturnType<typeof sourceDomainBlocklist>,
   ): string {
@@ -302,6 +388,13 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       '',
       '实际检索结果证据（只允许报告出现在这里、或出现在探索候选证据里的公司）：',
       wrapUntrustedWebContent('web-search-hits', evidence),
+      ...(verifiedSources.length > 0 ? [
+        '另附实际读取的官网原文与登记结果。只将结果归给证据相符的同一法人。',
+        wrapUntrustedWebContent('web-search-verified-sources', JSON.stringify({
+          pages: verifiedSources.filter(source => 'excerpt' in source).slice(0, 3),
+          registry: verifiedSources.filter(source => 'companyNumber' in source).slice(0, 3),
+        })),
+      ] : []),
       '',
       '只输出满足任务契约的 JSON；无法从上述证据确认或已在前序来源中存在的公司直接略过。',
     ]
@@ -311,13 +404,24 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
 
   async discoverCompanies(
     query: CompanyDiscoveryQuery,
-    ctx: ExecutionContext,
+    context: ExecutionContext,
     opts?: DiscoveryOptions,
   ): Promise<DiscoveryResult> {
     if (!this.enabled() || !this.deps.gateway || !this.deps.broker) {
       return this.emptyLineage();
     }
+    // Native V3 lacks a replay projection for exploratory Chat turns.
+    if (currentDiscoveryV3OperationScope(context)) return this.emptyLineage();
+    const signal = querySignal(context.signal, opts?.remainingQueryMs?.());
+    const ctx = { ...context, ...(signal ? { signal } : {}) };
     const gateway = this.deps.gateway;
+    const contract = getTask(SEARCH_TASK);
+    if (!contract?.model) return this.emptyLineage();
+    const route = {
+      models: [contract.model, ...resolveCrossChannelFallbackModels(contract.model, SEARCH_TASK, this.env)],
+      index: 0,
+    };
+    const evidenceAllowed = ctx.workspaceId !== PLATFORM_WORKSPACE && ctx.artifactSubject !== undefined;
     const maxCandidates = Math.min(50, Math.max(1, Math.trunc(query.limit ?? 20)));
     const isBlockedDomain = sourceDomainBlocklist(opts?.blockedDomains);
     const known = new Set<string>();
@@ -336,7 +440,9 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     const anchors = supplementarySearchAnchors(query);
     const categories = productCategorySearchTerms(query);
     let explored: readonly ModelWebSearchCandidate[];
+    let verifiedSources: readonly SearchEvidence[];
     const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
+    const ukRegistryAllowed = evidenceAllowed && (markets.some(market => market.countryISO2 === 'GB') || this.marketHint(query) === 'GB');
     const searcher = this.searcher(ctx);
     const baseModelContext = this.modelCtx(ctx);
     const searchModelContext = markets.length
@@ -346,16 +452,19 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       const loop = await runModelWebSearch(
         {
           generateChat: async (input): Promise<ModelWebSearchTurn> => {
-            const response = await gateway.generateChatWithTools(
+            const data = await this.searchTurn(
+              gateway,
               {
                 task: input.task,
                 messages: [...input.messages],
                 tools: [...input.tools],
+                maxTokens: contract.maxOutputTokens,
+                ...(signal ? { signal } : {}),
                 ...(input.toolChoice ? { toolChoice: input.toolChoice } : {}),
               },
               searchModelContext,
+              route,
             );
-            const data: ChatResponse = response.data;
             return {
               text: data.text,
               toolUses: data.toolUses.map((use) => ({
@@ -367,6 +476,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
             };
           },
           search: async (q, localization) => {
+            signal?.throwIfAborted();
             const search = anchorProductSearch(q, anchors).slice(0, 300);
             const market = marketForModelSearch(q, markets, localization);
             const rows = (await searcher(search, market))
@@ -374,6 +484,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
             hits.push(...rows);
             return rows;
           },
+          ...(evidenceAllowed
+            ? { readSource: (hit: WebSearchToolHit) => optionalEvidence(signal, () => this.readSearchSource(hit, ctx, ukRegistryAllowed)) }
+            : {}),
+          ...(ukRegistryAllowed
+            ? { lookupRegistry: (number: string) => optionalEvidence(signal, () => this.checkUkRegistry(number, ctx)) }
+            : {}),
         },
         {
           icp: [
@@ -394,10 +510,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         return this.emptyLineage();
       }
       explored = loop.candidates;
+      verifiedSources = loop.evidence;
       console.log(
         `[model_web_search] explore: hits=${hits.length} candidates=${explored.length} known=${known.size}`,
       );
     } catch (error) {
+      signal?.throwIfAborted();
       if (isExecutionControlError(error)) throw error;
       if (error instanceof SearxngLookupUnavailable) {
         console.warn(
@@ -411,7 +529,6 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
 
     // ── 2. 结构确认：持久投影回执 = 本 provider 的公司血缘 ──
-    const contract = getTask(SEARCH_TASK);
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: PROVIDER_KEY,
       producerId: SEARCH_TASK,
@@ -419,6 +536,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     });
     collector.markExpectedInvocation();
     let confirmed: readonly ModelWebSearchCandidate[];
+    signal?.throwIfAborted();
     try {
       const result = await executeStructuredTaskWithRuntime<{
         candidates: ModelWebSearchCandidate[];
@@ -426,20 +544,22 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         gateway,
         {
           task: SEARCH_TASK,
-          prompt: this.confirmationPrompt(query, explored, hits, known, isBlockedDomain),
-          system: withUntrustedWebContentGuard(contract?.description),
-          ...(contract?.model ? { model: contract.model } : {}),
-          schema: contract?.outputSchema ?? { required: ['candidates'] },
+          prompt: this.confirmationPrompt(query, explored, hits, verifiedSources, known, isBlockedDomain),
+          system: withUntrustedWebContentGuard(contract.description),
+          model: route.models[route.index]!,
+          ...(signal ? { signal } : {}),
+          schema: contract.outputSchema ?? { required: ['candidates'] },
         },
         {
           ...ctx,
           durableResultSchema: LINEAGE_RESULT_SCHEMA,
           onDurableReceipt: collector.onDurableReceipt,
         },
-        { telemetry: this.deps.runtimeTelemetry },
+        { telemetry: this.deps.runtimeTelemetry, initialFallbackIndex: route.index },
       );
       confirmed = Array.isArray(result.data?.candidates) ? result.data.candidates : [];
     } catch (error) {
+      signal?.throwIfAborted();
       const settledReason = settledModelFailureReason(error);
       if (
         collector.isForwardingFailure(error) ||

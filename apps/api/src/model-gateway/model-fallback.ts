@@ -18,6 +18,11 @@ import {
   CANDIDATE_GATEWAY_VISION_TRANSPORTS,
   isVerifiedVendorWebSearchModel,
 } from './model-transports';
+import {
+  ACQUISITION_WEB_SEARCH_MODELS,
+  ACQUISITION_WEB_SEARCH_TASK,
+  isAcquisitionWebSearchModel,
+} from './acquisition-web-search-model';
 
 export const MODEL_CROSS_CHANNEL_FALLBACK_ENABLED_ENV = 'MODEL_CROSS_CHANNEL_FALLBACK_ENABLED';
 export const MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV = 'MODEL_CROSS_CHANNEL_FALLBACKS_JSON';
@@ -81,6 +86,11 @@ export function resolveCrossChannelFallbackModels(
   }
 
   const custom = parseEnvFallbackMap(env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV]);
+  if (taskId === ACQUISITION_WEB_SEARCH_TASK) {
+    return [...new Set([...(custom?.[primary] ?? []), ...ACQUISITION_WEB_SEARCH_MODELS])]
+      .filter(model => model !== primary && isAcquisitionWebSearchModel(model))
+      .slice(0, MAX_FALLBACK_CANDIDATES);
+  }
   const rawList = custom?.[primary] ?? DEFAULT_CROSS_CHANNEL_FALLBACKS[primary] ?? [];
   if (rawList.length === 0) return [];
 
