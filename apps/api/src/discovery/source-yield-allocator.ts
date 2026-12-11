@@ -6,8 +6,8 @@ import { Prisma } from '@prisma/client';
  *
  * 将渠道评估口径从「早期召回数 / 粗判 FIT 数」收紧到「最终合格 Lead / 召回候选数」与
  * 平台级零 PII Thompson Sampling Bandit 路由：
- * - 按 `(country, industryCode, sourceKey)` 聚合召回、匹配、`VALID` 邮箱产出、人民币成本效率与失败率；
- * - 85% 预算投向高 ROI 源（Thompson Sampling 采样利用）+ 15% 探索欠采样/新源；
+ * - 按 `(country, industryCode, sourceKey)` 聚合召回、匹配、`VALID` 邮箱产出与失败率；
+ * - 85% 查询名额分配给 Thompson 采样表现较好的来源，15% 用于探索样本不足或新增的来源；
  * - 安全下限/上限权重保护健康源不饿死、单源不垄断，故障/熔断/停用源自动降权至 0。
  */
 
@@ -21,7 +21,6 @@ export const DEFAULT_BANDIT_PRIOR_BETA = 3.5;
 const BANDIT_HIGH_FAILURE_THRESHOLD = 0.5;
 const BANDIT_MIN_ATTEMPTS_FOR_FAILURE_PENALTY = 5;
 const BANDIT_UNDERSAMPLED_THRESHOLD = 15;
-const BANDIT_REFERENCE_COST_PER_MATCH_CNY = 1.0;
 
 export interface SourceYieldInput {
   readonly providerKey: string;
@@ -358,7 +357,6 @@ export interface BanditSourceArmAllocation {
   readonly costMicrousd: number;
   readonly costCny: number;
   readonly costPerMatchCny: number | null;
-  readonly costEfficiency: number;
   readonly posteriorAlpha: number;
   readonly posteriorBeta: number;
   readonly sampledTheta: number;
@@ -524,14 +522,6 @@ export function sampleBetaDistribution(
   return clampUnit(x / sum, a / (a + b));
 }
 
-function computeCostEfficiency(costCny: number, matchedCompanies: number): number {
-  if (costCny <= 0) return 1.2;
-  const costPerMatchCny = costCny / Math.max(1, matchedCompanies);
-  const raw = 1 / (1 + costPerMatchCny / BANDIT_REFERENCE_COST_PER_MATCH_CNY);
-  // Bounded [0.35, 1.20]: rewards low-cost / zero-cost structured sources without zeroing paid sources.
-  return Math.max(0.35, Math.min(1.2, 0.35 + raw * 0.85));
-}
-
 function resolveBanditSplit(
   exploitInput: number | undefined,
   exploreInput: number | undefined,
@@ -620,7 +610,7 @@ function normalizeSharesWithBounds(
  * 平台级零 PII Thompson Sampling Bandit 渠道预算分配器（Wave 4 Pillar 5.1）：
  * 1. 按 `(country, industryCode, sourceKey)` 计算 Beta 后验（综合匹配率、`VALID` 邮箱产出、
  *    人民币成本效率与失败率）；
- * 2. 85% 预算投入 Thompson 采样的高 ROI 源（利用），15% 预算向欠采样/冷启动新源倾斜（探索）；
+ * 2. 85% 查询名额按 Thompson 采样表现分配，15% 向样本不足或新增的来源倾斜；
  * 3. 健康源受最小权重下限与最大单源上限保护，故障/熔断/停用源自动降权至 0；
  * 4. 支持 `seed` / `rng` 注入保证测试 100% 可复现。
  */
@@ -713,7 +703,6 @@ export function allocateBanditSourceQuotas(
     const failureRate = totalAttempts > 0 ? failedAttempts / totalAttempts : 0;
     const matchRate = recalled > 0 ? matched / recalled : 0;
     const validEmailYield = matched > 0 ? Math.min(1, validEmails / matched) : 0;
-    const costEfficiency = computeCostEfficiency(costCny, matched);
     const reliability = 1 - Math.min(0.95, failureRate);
     const disabledOrOpen = arm.enabled === false || arm.circuitOpen === true;
     const severelyFailing =
@@ -721,9 +710,9 @@ export function allocateBanditSourceQuotas(
       totalAttempts >= BANDIT_MIN_ATTEMPTS_FOR_FAILURE_PENALTY &&
       failureRate >= BANDIT_HIGH_FAILURE_THRESHOLD;
 
-    // Effective successes blend matched companies + verified VALID email bonus, scaled by cost efficiency & reliability.
+    // Effective successes blend matched companies + verified VALID email bonus, scaled by reliability.
     const emailReward = 0.5 * Math.min(validEmails, Math.max(matched, 1));
-    const effectiveSuccesses = (matched + emailReward) * costEfficiency * reliability;
+    const effectiveSuccesses = (matched + emailReward) * reliability;
     const nonMatchObservations = Math.max(0, recalled - matched);
     const posteriorAlpha = DEFAULT_BANDIT_PRIOR_ALPHA + effectiveSuccesses;
     const posteriorBeta = DEFAULT_BANDIT_PRIOR_BETA + nonMatchObservations + failedAttempts * 2;
@@ -735,7 +724,7 @@ export function allocateBanditSourceQuotas(
       ? 0
       : severelyFailing
         ? sampledTheta * 0.15
-        : sampledTheta * costEfficiency * reliability;
+        : sampledTheta * reliability;
 
     // Explore pool favors under-sampled / cold-start healthy arms via inverse-sqrt observation decay.
     const exploreBonus = disabledOrOpen
@@ -756,7 +745,6 @@ export function allocateBanditSourceQuotas(
       costMicrousd,
       costCny,
       costPerMatchCny,
-      costEfficiency,
       posteriorAlpha,
       posteriorBeta,
       sampledTheta,
@@ -793,7 +781,6 @@ export function allocateBanditSourceQuotas(
         costMicrousd: item.costMicrousd,
         costCny: item.costCny,
         costPerMatchCny: item.costPerMatchCny,
-        costEfficiency: round4(item.costEfficiency),
         posteriorAlpha: round4(item.posteriorAlpha),
         posteriorBeta: round4(item.posteriorBeta),
         sampledTheta: 0,
@@ -874,7 +861,6 @@ export function allocateBanditSourceQuotas(
         costMicrousd: item.costMicrousd,
         costCny: item.costCny,
         costPerMatchCny: item.costPerMatchCny,
-        costEfficiency: round4(item.costEfficiency),
         posteriorAlpha: round4(item.posteriorAlpha),
         posteriorBeta: round4(item.posteriorBeta),
         sampledTheta: round4(item.sampledTheta),
@@ -907,14 +893,12 @@ export function allocateBanditSourceQuotas(
   };
 }
 
-/** 面向查询规划器与人工审阅的 Thompson Sampling Bandit 预算摘要（金额统一人民币 ¥）。 */
+/** 面向查询规划器与人工审阅的 Thompson Sampling 名额摘要。 */
 export function formatBanditAllocationNote(plan: BanditSourceAllocationPlan): string | null {
   if (plan.allocations.length === 0) return null;
-  const lines = plan.allocations.map((row) => {
-    const costLabel =
-      row.costPerMatchCny !== null ? `单匹配 ¥${row.costPerMatchCny.toFixed(2)}` : `累计 ¥${row.costCny.toFixed(2)}`;
-    return `- ${row.sourceKey}：配额 ${row.allocatedQuota}/${plan.totalQuota}（匹配率 ${(row.matchRate * 100).toFixed(1)}%，VALID 邮箱 ${row.validEmailContacts}，${costLabel}，失败率 ${(row.failureRate * 100).toFixed(0)}%，档位=${row.banditTier}）`;
-  });
+  const lines = plan.allocations.map((row) =>
+    `- ${row.sourceKey}：配额 ${row.allocatedQuota}/${plan.totalQuota}（匹配率 ${(row.matchRate * 100).toFixed(1)}%，VALID 邮箱 ${row.validEmailContacts}，失败率 ${(row.failureRate * 100).toFixed(0)}%，档位=${row.banditTier}）`,
+  );
   return [
     `Thompson Sampling 源收益 Bandit 配额（分层 ${plan.country}/${plan.industryCode}，利用 ${Math.round(plan.exploitShare * 100)}% / 探索 ${Math.round(plan.exploreShare * 100)}%）：`,
     ...lines,

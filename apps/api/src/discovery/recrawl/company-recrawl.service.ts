@@ -78,7 +78,6 @@ import {
 } from './recrawl-checkpoint';
 import {
   CostTrackingModelGateway,
-  isRecrawlCostCapExceededError,
   RecrawlCostTracker,
 } from './recrawl-cost-tracker';
 import {
@@ -96,7 +95,6 @@ import {
   DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE,
   DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE,
   DEFAULT_RECRAWL_CONCURRENCY,
-  DEFAULT_RECRAWL_MAX_COST_USD,
   FREE_CONTACT_ADAPTER_KEYS,
   FREE_ENRICHMENT_ADAPTER_KEYS,
   MAX_RECRAWL_CONCURRENCY,
@@ -880,8 +878,6 @@ export class CompanyRecrawlService {
       MAX_RECRAWL_CONCURRENCY,
       Math.max(1, Math.trunc(rawOptions.concurrency ?? DEFAULT_RECRAWL_CONCURRENCY)),
     );
-    const maxCostUsd = rawOptions.maxCostUsd ?? DEFAULT_RECRAWL_MAX_COST_USD;
-    const maxPaidToolCostUsd = rawOptions.maxPaidToolCostUsd;
     const anomalyWindowSize = Math.max(
       1,
       Math.trunc(rawOptions.anomalyWindowSize ?? DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE),
@@ -914,7 +910,7 @@ export class CompanyRecrawlService {
     let infraStopped = false;
     let anomalyStopped = false;
 
-    const costTracker = new RecrawlCostTracker(maxCostUsd, env, maxPaidToolCostUsd);
+    const costTracker = new RecrawlCostTracker(env);
     const meteredGateway = new CostTrackingModelGateway(this.deps.gateway, costTracker);
     const guardedBroker = new RecrawlGuardedBroker(this.deps.broker, {
       allowPaidSources,
@@ -1092,10 +1088,6 @@ export class CompanyRecrawlService {
             stopReason = pauseCheck;
             return;
           }
-          if (!dryRun && (costTracker.isCapExceeded() || costTracker.isPaidToolCapExceeded())) {
-            stopReason = 'cost_cap_exceeded';
-            return;
-          }
 
           let target: RecrawlTargetCompany | undefined;
           let rateLimitAttempt = 0;
@@ -1215,15 +1207,12 @@ export class CompanyRecrawlService {
             continue;
           }
 
-          if (companyResult.status === 'skipped_cost_cap') {
-            stopReason = 'cost_cap_exceeded';
-          }
           if (companyResult.errorCode === 'RATE_LIMIT_STORE_UNAVAILABLE') {
             infraStopped = true;
             stopReason = 'infra_unavailable';
           }
           results.push(companyResult);
-          if (!dryRun && companyResult.status !== 'skipped_cost_cap') {
+          if (!dryRun) {
             ledger.append(companyResult);
           }
           if (!dryRun) {
@@ -1237,10 +1226,6 @@ export class CompanyRecrawlService {
           }
           if (anomalyStopped) {
             stopReason = 'anomaly_rate_exceeded';
-            return;
-          }
-          if (!dryRun && (costTracker.isCapExceeded() || costTracker.isPaidToolCapExceeded())) {
-            stopReason = 'cost_cap_exceeded';
             return;
           }
         }
@@ -1542,7 +1527,6 @@ export class CompanyRecrawlService {
     };
 
     try {
-      ctx.costTracker.assertWithinCap();
 
       // Step 2: Associated historical source refreshes (`directory`, `ted`, `openfda`).
       if (sourceSet.has('directory')) {
@@ -1645,7 +1629,6 @@ export class CompanyRecrawlService {
             skippedReason: 'no_domain',
           });
         } else {
-          ctx.costTracker.assertWithinCap();
           const existingWebOrigins = readCompanyWebOrigins(before.attributes);
           const websiteUrlSeed =
             typeof before.attributes.website_url === 'string' &&
@@ -1719,7 +1702,7 @@ export class CompanyRecrawlService {
               });
               objectiveProfile = objOutcome.profile;
             } catch (error) {
-              if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
+              if (isExecutionControlError(error)) {
                 throw error;
               }
             }
@@ -1765,7 +1748,7 @@ export class CompanyRecrawlService {
               }
               return extraction && extraction.pagesFetched.length > 0 ? extraction : null;
             } catch (error) {
-              if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
+              if (isExecutionControlError(error)) {
                 throw error;
               }
               return null;
@@ -1923,7 +1906,6 @@ export class CompanyRecrawlService {
         if (enrichSetup) {
           const identity = readCorroborationIdentity(enrichSetup.snap.attributes);
           for (const provider of enrichSetup.routed) {
-            ctx.costTracker.assertWithinCap();
             const abortedBefore = checkInfraAbort();
             if (abortedBefore) return abortedBefore;
             if (!(await authorizeExternalAction())) break;
@@ -1978,7 +1960,6 @@ export class CompanyRecrawlService {
               });
             } catch (error) {
               if (
-                isRecrawlCostCapExceededError(error) ||
                 isExecutionControlError(error) ||
                 isRecrawlInfraUnavailableError(error)
               ) {
@@ -2017,7 +1998,6 @@ export class CompanyRecrawlService {
       if (requestedContacts.length > 0) {
         const abortedBeforeContacts = checkInfraAbort();
         if (abortedBeforeContacts) return abortedBeforeContacts;
-        ctx.costTracker.assertWithinCap();
         const availableContactAdapters = await this.deps.appPrisma.withWorkspace(
           target.workspaceId,
           (tx) => ctx.filteredProviders.routeContactDiscovery(tx as never),
@@ -2092,7 +2072,6 @@ export class CompanyRecrawlService {
               }
             }
           } catch (error) {
-            if (isRecrawlCostCapExceededError(error)) throw error;
             if (error instanceof Error && error.message.includes('SUPPRESSED')) {
               return makeResult({
                 status: 'skipped_suppressed',
@@ -2193,15 +2172,6 @@ export class CompanyRecrawlService {
           errorCode: `rate_limit_${error.httpStatus}`,
           nextRetryAtMs: error.nextRetryAtMs,
           rateLimitAttempt: error.attempt,
-        });
-      }
-      if (isRecrawlCostCapExceededError(error)) {
-        return makeResult({
-          status: 'skipped_cost_cap',
-          skipReason: 'max_cost_usd_exceeded',
-          domain: before.domain,
-          country: before.country,
-          errorCode: error.code,
         });
       }
       if (isRecrawlInfraUnavailableError(error)) {

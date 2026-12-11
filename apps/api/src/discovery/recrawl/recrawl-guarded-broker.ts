@@ -196,8 +196,7 @@ function extractCompanyTrackingKey(ctx: ToolContext): string | null {
  * 1. Enforces an explicit free-tool allowlist (`FREE_RECRAWL_TOOL_ID_SET`); paid tools are
  *    ONLY unlocked when `allowPaidSources=true` AND their owning source is explicitly listed
  *    in `allowedSources` (fail-closed for future commercial tools too);
- * 2. Meters every paid external tool call into `RecrawlCostTracker` (`--max-cost-usd` &
- *    `--max-paid-cost-usd`);
+ * 2. Records each paid external tool call in `RecrawlCostTracker`;
  * 3. Enforces per-domain serial locking + polite minimum delays (5s B2B Europages/WLW/CPHI,
  *    3s social/archive, 1s INPI RNE, 2s default company website);
  * 4. Integrates #1337/#1339 `SourceDomainHealthTracker` circuit breaking across both web
@@ -332,9 +331,6 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
     }
 
     const isPaidTool = !FREE_RECRAWL_TOOL_ID_SET.has(normalizedToolId);
-    if (isPaidTool) {
-      this.opts.costTracker?.assertPaidToolWithinCap();
-    }
 
     const target = extractTargetUrlOrDomain(toolId, input);
     const domainKey = target ? normalizeDomain(target) : null;
