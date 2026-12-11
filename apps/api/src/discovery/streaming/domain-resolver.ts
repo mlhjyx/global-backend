@@ -30,6 +30,7 @@ import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/bud
 import { companyMayBeMaterialized, companyMayUseExternalProcessing } from '../company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
 import { assessSharedPoolEvidence, type SharedPoolEvidenceScope } from '../shared-pool-evidence';
+import { productFamilyVerificationTerms } from '../product-intent';
 import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
@@ -621,6 +622,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
   sharedWebsiteFact?: { green: GreenCompanyFact; entity?: EntityGraphFact | null };
   marketNeedsVerification?: true;
+  productSubtypeNeedsVerification?: true;
   entityFact?: EntityGraphFact | null;
   freshnessTier?: FreshnessTier | null;
   cooldownFlagged: boolean;
@@ -729,9 +731,12 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   });
   const cooldownFlagged = preFetch.cooldown.cooledDown;
   const cooldownRetryAfterDays = cooldownFlagged ? preFetch.cooldown.retryAfterDays : null;
-  const cachedEvidence = preFetch.entityFact && input.sharedPoolEvidenceScope
-    ? assessSharedPoolEvidence(preFetch.entityFact, input.sharedPoolEvidenceScope) : null;
-  const needsFreshEvidence = cachedEvidence?.marketNeedsVerification || cachedEvidence?.productMatch === 'family';
+  const cachedFact = preFetch.entityFact ?? preFetch.fact ?? preFetch.fallbackFact;
+  const cachedEvidence = cachedFact && input.sharedPoolEvidenceScope
+    ? assessSharedPoolEvidence(cachedFact, input.sharedPoolEvidenceScope) : null;
+  const productSubtypeNeedsVerification = Boolean(cachedEvidence && cachedEvidence.productMatch !== 'direct' &&
+    productFamilyVerificationTerms(input.sharedPoolEvidenceScope?.productIntent).length);
+  const needsFreshEvidence = cachedEvidence?.marketNeedsVerification || productSubtypeNeedsVerification;
 
   if (!needsFreshEvidence && preFetch.hit && preFetch.syntheticExtraction && !hasRegistrationEvidence(input.company.attributes) &&
     resolved.source === 'existing') {
@@ -896,7 +901,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (outcome !== 'saved') return { domain: null, domainResolutionSource: 'conflict', evidenceLimit: 'IDENTITY_CONFLICT', extraction: null,
         sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
     }
-    if (!input.deferSharedFactsWriteback && (!boundCompany || boundCompany.id === input.companyId)) {
+    if (!input.deferSharedFactsWriteback && !cachedEvidence?.marketNeedsVerification && (!boundCompany || boundCompany.id === input.companyId)) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,
         legalName: input.company.name,
@@ -917,6 +922,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     boundCompany,
     entityFact: preFetch.entityFact,
     ...(cachedEvidence?.marketNeedsVerification ? { marketNeedsVerification: true as const } : {}),
+    ...(productSubtypeNeedsVerification ? { productSubtypeNeedsVerification: true as const } : {}),
     sharedFactHit: false,
     cooldownFlagged,
     cooldownRetryAfterDays,

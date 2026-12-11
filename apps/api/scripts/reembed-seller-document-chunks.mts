@@ -34,6 +34,9 @@ async function reembedWorkspace(workspaceId: string, execute: boolean): Promise<
   });
 
   try {
+    const readiness = await prisma.reconnect();
+    if (readiness.status !== 'ready') throw new Error('Seller document re-embedding requires the scoped app_user database role');
+
     const pending = await countPending();
     console.log(`seller-document re-embedding: ${pending} pending (${execute ? 'execute' : 'dry run'})`);
     if (!execute || pending === 0) return;
@@ -42,8 +45,10 @@ async function reembedWorkspace(workspaceId: string, execute: boolean): Promise<
     let updated = 0;
     for (;;) {
       const batch = await prisma.withWorkspace(workspaceId, (tx) =>
-        tx.$queryRaw<Array<{ id: string; text: string }>>(Prisma.sql`
-          SELECT c."id", c."text" FROM "seller_document_chunk" c
+        tx.$queryRaw<Array<{ id: string; text: string; model: string | null; version: string | null; has_vector: boolean }>>(Prisma.sql`
+          SELECT c."id", c."text", c."embed_model" AS model, c."embed_version" AS version,
+                 c."embedding" IS NOT NULL AS has_vector
+          FROM "seller_document_chunk" c
           JOIN "seller_document" d ON ${documentJoin}
           WHERE ${eligible} AND (${afterId}::uuid IS NULL OR c."id" > ${afterId}::uuid)
           ORDER BY c."id" LIMIT ${BATCH_SIZE}
@@ -53,20 +58,23 @@ async function reembedWorkspace(workspaceId: string, execute: boolean): Promise<
       if (!last) break;
       const vectors = await client.embed(batch.map(({ text }) => text), undefined, workspaceId);
       updated += await prisma.withWorkspace(workspaceId, async (tx) => {
-        let written = 0;
         for (const [index, chunk] of batch.entries()) {
           const vector = formatPgVectorLiteral(vectors[index]);
           if (!vector) throw new Error('Harrier returned an invalid seller document vector');
-          written += await tx.$executeRaw(Prisma.sql`
+          const written = await tx.$executeRaw(Prisma.sql`
             UPDATE "seller_document_chunk" c
             SET "embedding" = ${vector}::vector(1024), "embed_model" = ${client.model},
                 "embed_version" = ${client.version}
             FROM "seller_document" d
             WHERE ${documentJoin} AND ${eligible}
               AND c."id" = ${chunk.id}::uuid AND c."text" = ${chunk.text}
+              AND c."embed_model" IS NOT DISTINCT FROM ${chunk.model}::text
+              AND c."embed_version" IS NOT DISTINCT FROM ${chunk.version}::text
+              AND (c."embedding" IS NOT NULL) = ${chunk.has_vector}
           `);
+          if (written !== 1) throw new Error('Seller document chunk changed during re-embedding');
         }
-        return written;
+        return batch.length;
       });
       afterId = last.id;
     }
@@ -88,7 +96,7 @@ if (!workspaceId || (mode !== undefined && mode !== '--execute') || extra.length
   try {
     await reembedWorkspace(workspaceId, mode === '--execute');
   } catch {
-    console.error('Seller document re-embedding stopped. Check the scoped database and local Harrier configuration, then run again without --execute to count pending chunks.');
+    console.error('Seller document re-embedding stopped. Check concurrent edits, the scoped database and local Harrier configuration, then run again without --execute to count pending chunks.');
     process.exitCode = 1;
   }
 }

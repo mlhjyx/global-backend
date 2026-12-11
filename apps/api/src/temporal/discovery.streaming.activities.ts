@@ -3,11 +3,14 @@ import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-
 import { hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
-import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
+import { enforceFitMarket, limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
+import { enforceFitProductSubtype } from '../discovery/streaming/fit-evidence';
+import { sharedPoolEvidenceScopeForIcp } from '../discovery/shared-pool-evidence';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import { reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
-import { inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
+import { companyCountryEvidence, inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
+import { websiteLocationEvidence } from '../discovery/streaming/buyer-qualification';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -23,7 +26,7 @@ import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
-import { companyWebsiteDisplayAllowed } from '../discovery/website-profile/company-overview';
+import { companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed } from '../discovery/website-profile/company-overview';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../adapters/searxng';
@@ -499,6 +502,8 @@ export function createStreamingDiscoveryActivities(deps: {
         const cancellation = Context.current().cancellationSignal;
         const stages = new L1Stages(l1CompanyTimeoutMs, cancellation);
         const evaluate = async () => {
+          const { name, targetMarkets, exclusions, companyAttributes } = loaded.icp!;
+          const icp = { name, targetMarkets, exclusions, companyAttributes };
           const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
             stages,
             sharedFacts,
@@ -509,6 +514,7 @@ export function createStreamingDiscoveryActivities(deps: {
             runId: context.runId,
             company: loaded.company!,
             isImportedBuyer: loaded.isImportedBuyer,
+            sharedPoolEvidenceScope: sharedPoolEvidenceScopeForIcp(icp),
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
             singleflight,
           }).finally(() => recordL1DomainLookup(
@@ -538,7 +544,7 @@ export function createStreamingDiscoveryActivities(deps: {
           ) ? candidatePage : undefined;
 
           throwIfActivityCancelled();
-          const fit = await stages.run('extract', (signal) => judgeCompanyFitV3({
+          let fit = await stages.run('extract', (signal) => judgeCompanyFitV3({
             signal,
             gateway: deps.gateway,
             runtimeTelemetry: deps.runtimeTelemetry,
@@ -548,12 +554,7 @@ export function createStreamingDiscoveryActivities(deps: {
               deps.prisma.withWorkspace(args.workspaceId, (tx) =>
                 companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
               ),
-            icp: {
-              name: loaded.icp!.name,
-              targetMarkets: loaded.icp!.targetMarkets,
-              exclusions: loaded.icp!.exclusions,
-              companyAttributes: loaded.icp!.companyAttributes,
-            },
+            icp,
             company: {
               id: buyer.id,
               name: buyer.name,
@@ -569,6 +570,22 @@ export function createStreamingDiscoveryActivities(deps: {
               overviewPage,
             },
           }), false);
+          if (resolvedExtraction.marketNeedsVerification || resolvedExtraction.productSubtypeNeedsVerification) {
+            const captured = extraction?.salesPage;
+            const page = captured && await deps.prisma.withWorkspace(args.workspaceId, tx =>
+              companyWebsiteMatchAllowed(tx, captured.url)) ? captured : undefined;
+            if (resolvedExtraction.productSubtypeNeedsVerification) {
+              fit = enforceFitProductSubtype(fit, icp, effectiveDomain, [page]);
+            }
+            if (resolvedExtraction.marketNeedsVerification && effectiveDomain) {
+              fit = enforceFitMarket(fit, icp, {
+                profile: { domain: effectiveDomain, legalName: buyer.name, country: buyer.country },
+                marketNeedsVerification: true,
+                buyerCountryEvidence: companyCountryEvidence(buyer.attributes),
+                locationEvidence: page ? websiteLocationEvidence(page, effectiveDomain, buyer.name) : [],
+              });
+            }
+          }
           return {
             sharedWebsiteFact: resolvedExtraction.sharedWebsiteFact,
             effectiveDomain,

@@ -1,4 +1,4 @@
-import { productFamilyVerificationTerms, type ProductIntent } from './product-intent';
+import { directProductTerms, productFamilyVerificationTerms, type ProductIntent } from './product-intent';
 import { assessSharedPoolEvidence } from './shared-pool-evidence';
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
 import {
@@ -258,6 +258,7 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
       partnerBrands: query.partnerBrands,
       certifications: query.certifications,
       productTags: query.productTags,
+      directProductTerms: query.productIntent ? directProductTerms(query.productIntent) : undefined,
       applicationSegments: query.applicationSegments,
       keywords: query.keywords,
       queryEmbedding: query.queryEmbedding,
@@ -287,6 +288,7 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
       const more = await this.repository.recallByFilters({
         ...filter,
         productTags: [...query.productTags, ...familyTerms],
+        directProductTerms: undefined,
       }).catch(() => []);
       rows = [...rows, ...more.filter(({ fact }) => !known.has(fact.domain)).slice(0, scanLimit - rows.length)];
     }

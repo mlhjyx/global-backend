@@ -9,7 +9,8 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import { companyWebsiteSource, extractCompanyWebsiteOverview, type CompanyOverviewPage } from '../website-profile/company-overview';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { scrubModelInputText } from './objective-company-extractor';
-import { hasProductTerm, productTerms } from '../product-intent';
+import { directProductTerms, hasProductTerm, productTerms, readProductIntent } from '../product-intent';
+import { channelWeak, supportsTargetSale } from './buyer-qualification';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import {
@@ -19,7 +20,7 @@ import {
 } from '../web-origin';
 import { withFetchDeadline } from './fetch-deadline';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
-import type { FitV3IcpContext } from './fit-v3';
+import type { FitV3IcpContext, FitV3Result } from './fit-v3';
 import { firstPartySalesLink, isShopLink, productCatalogNouns, productPageScore, salesCatalogPriority, sameCompanyShop, type SalesPageLink } from './sales-page-links';
 import { buildSharedPoolRecallQueryFromIcp } from './streaming-l0-shared-recall';
 
@@ -162,6 +163,20 @@ export function tenantSalesStatements(
     return verified?.description ? [{ url: page.url, quote: verified.description, pageHash, observedAt: page.fetchedAt }] : [];
   });
   return [...new Map([...cards, ...prose].map(item => [item.quote, item])).values()].slice(0, 3);
+}
+
+export function enforceFitProductSubtype(
+  result: FitV3Result,
+  icp: FitV3IcpContext,
+  domain: string | null,
+  pages: readonly (CompanyOverviewPage | undefined)[],
+): FitV3Result {
+  if (result.verdict !== 'match') return result;
+  const terms = directProductTerms(readProductIntent(icp.companyAttributes));
+  const confirmed = domain && terms.length > 0 && pages.some(page => page &&
+    tenantSalesStatements(page, domain, terms).some(statement =>
+      hasProductTerm(statement.quote, terms) && supportsTargetSale({ ...statement, source: 'current_page' }, terms, true)));
+  return confirmed ? result : channelWeak(result, '仅发现上位产品品类，尚未在本轮官网资料中核实目标子型在售。');
 }
 
 export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInput, proof: WebsiteSalesEvidence,

@@ -88,6 +88,7 @@ export const EMPTY_L1_PREFETCH: L1PreFetchOutcome = Object.freeze({
 
 export interface L1PreFetchOutcome {
   readonly fallbackSummary?: string;
+  readonly fallbackFact?: GreenCompanyFact;
   readonly hit: boolean;
   readonly fact: GreenCompanyFact | null;
   readonly syntheticExtraction: StreamingCompanyExtraction | null;
@@ -463,7 +464,8 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         cooldown,
         freshnessTier,
         skipCrawl: false,
-        ...(isNotExpired && isWebsiteFact && green.websiteSummary ? { fallbackSummary: green.websiteSummary.slice(0, 1000) } : {}),
+        ...(isNotExpired && isWebsiteFact && green.websiteSummary
+          ? { fallbackSummary: green.websiteSummary.slice(0, 1000), fallbackFact: green } : {}),
         factVersionHash: entity?.factVersionHash ?? null,
         entityFact: entity,
       };

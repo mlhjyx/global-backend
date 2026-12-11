@@ -1,3 +1,5 @@
+import { Prisma } from '@prisma/client';
+import { directProductPhrasePatterns } from '../discovery/product-intent';
 import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
@@ -64,6 +66,7 @@ export interface EntityGraphRecallFilter {
   readonly partnerBrands?: readonly string[];
   readonly certifications?: readonly string[];
   readonly productTags?: readonly string[];
+  readonly directProductTerms?: readonly string[];
   readonly applicationSegments?: readonly string[];
   readonly keywords?: readonly string[];
   readonly queryEmbedding?: EntityGraphQueryEmbedding | null;
@@ -568,6 +571,18 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     const partnerBrands = normalizeNullableLowerList(filter.partnerBrands);
     const certifications = normalizeNullableLowerList(filter.certifications);
     const productTagPatterns = buildProductTagLikePatterns(filter.productTags);
+    const directPatterns = directProductPhrasePatterns(filter.directProductTerms);
+    const directProductFilter = directPatterns ? Prisma.sql`(
+      normalize(COALESCE(website_summary, ''), NFKC) ~* ANY(${directPatterns}::text[])
+      OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS item
+        WHERE normalize(item, NFKC) ~* ANY(${directPatterns}::text[])
+      )
+    )` : undefined;
+    const taggedProduct = Prisma.sql`EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
+      WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
+    ) OR search_text ILIKE ANY(${productTagPatterns}::text[])`;
     const segments = normalizeNullableLowerList(filter.applicationSegments);
     const kwPatterns = filter.keywords?.map((k) => k.trim().toLowerCase()).filter(Boolean).map((k) => `%${k}%`) ?? [];
     const keywordPatterns = kwPatterns.length > 0 ? kwPatterns : null;
@@ -610,14 +625,8 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${certifications}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
             ))
-            AND (${productTagPatterns}::text[] IS NULL OR (
-              EXISTS (
-                SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
-                WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
-              )
-              OR search_text ILIKE ANY(${productTagPatterns}::text[])
-              OR (${!queryEmbedding.rankOnly} AND similarity_score >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD})
-            ))
+            AND ${directProductFilter ?? Prisma.sql`(${productTagPatterns}::text[] IS NULL OR ${taggedProduct}
+              OR (${!queryEmbedding.rankOnly} AND similarity_score >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD}))`}
             AND (${segments}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
             ))
@@ -654,13 +663,7 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${certifications}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
             ))
-            AND (${productTagPatterns}::text[] IS NULL OR (
-              EXISTS (
-                SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
-                WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
-              )
-              OR search_text ILIKE ANY(${productTagPatterns}::text[])
-            ))
+            AND ${directProductFilter ?? Prisma.sql`(${productTagPatterns}::text[] IS NULL OR ${taggedProduct})`}
             AND (${segments}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
             ))

@@ -1,3 +1,4 @@
+import { hasProductTerm } from '../discovery/product-intent';
 import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
@@ -103,7 +104,11 @@ function matchesTaxonomyFilters(
   if (filter.excludedTradeRoles && filter.excludedTradeRoles.includes(fact.tradeRole)) return false;
   if (!listMatchesAny(fact.partnerBrands, filter.partnerBrands)) return false;
   if (!listMatchesAny(fact.certifications, filter.certifications)) return false;
-  if (!matchesProductTagsHybrid(fact, filter.productTags, similarityScore)) return false;
+  const direct = filter.directProductTerms;
+  const productMatches = direct?.length
+    ? [...fact.productCategories, ...fact.techSpecTags, fact.websiteSummary ?? ''].some(term => hasProductTerm(term, direct))
+    : matchesProductTagsHybrid(fact, filter.productTags, similarityScore);
+  if (!productMatches) return false;
   if (!listMatchesAny(fact.applicationSegments, filter.applicationSegments)) return false;
   return true;
 }
