@@ -140,12 +140,6 @@ export function createContactReverifyActivities(deps: {
             Math.max(args.limit ?? envPositiveInt('CONTACT_REVERIFY_MAX_PER_ROUND', 500, 1, 1000), 1),
             1000,
           );
-          const maxCostMicrousd = envPositiveInt(
-            'CONTACT_REVERIFY_MAX_COST_MICROUSD',
-            10_000_000,
-            100_000,
-            50_000_000,
-          );
           // 墙钟预算默认 15 分钟（留足 5 分钟给 startToCloseTimeout='20 minutes' 收尾）。
           const maxDurationMs = envPositiveInt(
             'CONTACT_REVERIFY_MAX_DURATION_MS',
@@ -194,8 +188,6 @@ export function createContactReverifyActivities(deps: {
               workspaceId: null,
               ignoreSchedule: false,
               requestBucket,
-              maxCostMicrousd,
-              enforceDailyCostCap: true,
               maxDurationMs,
               concurrency,
               minActiveProviders: 2,

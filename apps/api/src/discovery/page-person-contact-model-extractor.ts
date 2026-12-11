@@ -76,9 +76,9 @@ import {
 /**
  * 官网人员联系方式「规则切块 + 模型识别 + 规则核对」协调入口与按需触发门控。
  *
- * 严格遵循产品化红线与四级费用熔断（设计 §1、§4、§5）：
+ * 严格遵循归属核对、调用块数和来源时限：
  *  - 功能开关 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 默认关闭（关闭时零模型调用）；
- *  - 开关关闭、门控跳过、预算耗尽或网关失败时，严格退回 5 类白名单安全态（人级电话与 IM 恒为 0）；
+ *  - 开关关闭、门控跳过、调用达到上限或网关失败时，严格退回 5 类白名单安全态（人级电话与 IM 恒为 0）；
  *  - 同公司跨适配器（`public_web` / `decision_maker`）内存级 `(canonicalUrl, htmlSha256)` 单飞去重；
  *  - 仅在 Temporal Activity 内调用模型网关，波次之间显式心跳与取消检查；
  *  - 全部调用强制 `cacheable: false` 与 `transformOutput` 逐字核对投影，日志/遥测零 PII。
@@ -89,19 +89,16 @@ export const PERSON_CONTACT_MODEL_MAX_BLOCKS_PER_CHUNK = DEFAULT_PERSON_CONTACT_
 export const PERSON_CONTACT_MODEL_MAX_CHUNKS_PER_PAGE = 6;
 export const PERSON_CONTACT_MODEL_PAGE_CONCURRENCY = 2;
 export const PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_CHUNK = 15;
-export const PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_PAGE = 90;
 export const PERSON_CONTACT_MODEL_MAX_CHUNKS_PER_COMPANY = 10;
 export const PERSON_CONTACT_MODEL_MAX_PAGES_PER_COMPANY = 4;
-export const PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_COMPANY = 150;
 export const PERSON_CONTACT_MODEL_MAX_CHUNKS_PER_RUN = 120;
-export const PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_RUN = 1_500;
 export const PERSON_CONTACT_MODEL_MIN_REMAINING_SOURCE_MS = 25_000;
 const PERSON_CONTACT_MODEL_MIN_REMAINING_WAVE_MS = 5_000;
 const PERSON_CONTACT_MODEL_WAVE_DEADLINE_MARGIN_MS = 2_000;
 const PROCESS_RUN_BUDGET_MAX_ENTRIES = 256;
 const PROCESS_RUN_BUDGET_TTL_MS = 2 * 60 * 60 * 1_000;
 
-/** 与 directory-model-fallback.ts 同构的保守厂商标价（USD / 1M tokens），用于费用波次熔断上限估算。 */
+/** 费用观测使用保守厂商标价（USD / 1M tokens）。 */
 const PERSON_CONTACT_VENDOR_USD_PER_MTOK: Readonly<
   Record<string, { readonly input: number; readonly output: number; readonly cachedInput: number }>
 > = Object.freeze({
@@ -170,7 +167,6 @@ export interface PersonContactModelTriggerDecision {
 
 export interface RunPersonContactModelBudget {
   readonly maxChunks: number;
-  readonly maxCostCents: number;
   canDispatchChunk(): boolean;
   tryReserveChunk(): boolean;
   recordCostCents(cents: number): void;
@@ -182,7 +178,6 @@ export interface RunPersonContactModelBudget {
 export interface CompanyPersonContactModelBudget {
   readonly maxChunks: number;
   readonly maxPages: number;
-  readonly maxCostCents: number;
   canStartPage(): boolean;
   tryReservePage(): boolean;
   canContinueWaves(): boolean;
@@ -256,7 +251,7 @@ export function personContactModelExtractEnabled(
 
 /**
  * 估算单个已结算分块的模型费用（美分，取厂商标价、网关折算价与显式 `costUsd` 的保守最大值；
- * 缺 token 用量时按 `15¢/call` 保守扣减，防止缺 usage 绕过熔断）。
+ * 缺 token 用量时按 `15¢/call` 估算）。
  */
 export function estimatePersonContactChunkCostCents(args: {
   readonly usage?: TokenUsageLike & { readonly costUsd?: number };
@@ -299,18 +294,15 @@ export function estimatePersonContactChunkCostCents(args: {
 
 export function createRunPersonContactModelBudget(opts?: {
   readonly maxChunks?: number;
-  readonly maxCostCents?: number;
 }): RunPersonContactModelBudget {
   const maxChunks = opts?.maxChunks ?? PERSON_CONTACT_MODEL_MAX_CHUNKS_PER_RUN;
-  const maxCostCents = opts?.maxCostCents ?? PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_RUN;
   let reservedChunks = 0;
   let costCents = 0;
   return {
     maxChunks,
-    maxCostCents,
-    canDispatchChunk: () => reservedChunks < maxChunks && costCents < maxCostCents,
+    canDispatchChunk: () => reservedChunks < maxChunks,
     tryReserveChunk: () => {
-      if (reservedChunks >= maxChunks || costCents >= maxCostCents) return false;
+      if (reservedChunks >= maxChunks) return false;
       reservedChunks += 1;
       return true;
     },
@@ -337,12 +329,12 @@ interface ProcessRunBudgetEntry {
 const processRunBudgets = new Map<string, ProcessRunBudgetEntry>();
 
 /**
- * 进程内按 `(workspaceId, runId)` 共享的单次运行预算注册表（有界 LRU+TTL），
- * 保证同一 Worker 内并发跑的流式 L2 / run2 单公司活动原子共用同一 120 块 / 1,500¢ 上限。
+ * 进程内按 `(workspaceId, runId)` 共享调用计数（有界 LRU+TTL），
+ * 流式 L2 与 run2 在同一 Worker 内共用 120 块上限。
  */
 export function getOrCreateProcessRunPersonModelBudget(
   runKey: string,
-  opts?: { readonly maxChunks?: number; readonly maxCostCents?: number },
+  opts?: { readonly maxChunks?: number },
 ): RunPersonContactModelBudget {
   const now = Date.now();
   const existing = processRunBudgets.get(runKey);
@@ -447,13 +439,11 @@ export async function resolveRunPersonContactModelBudget(args: {
   readonly workspaceId: string;
   readonly runId: string;
   readonly maxChunks?: number;
-  readonly maxCostCents?: number;
   readonly env?: NodeJS.ProcessEnv;
 }): Promise<RunPersonContactModelBudget> {
   const runKey = `${args.workspaceId}:${args.runId}`;
   const budget = getOrCreateProcessRunPersonModelBudget(runKey, {
     maxChunks: args.maxChunks,
-    maxCostCents: args.maxCostCents,
   });
   if (!personContactModelExtractEnabled(args.env)) {
     return budget;
@@ -494,11 +484,9 @@ export function createCompanyPersonContactModelBudget(opts?: {
   readonly runBudget?: RunPersonContactModelBudget;
   readonly maxChunks?: number;
   readonly maxPages?: number;
-  readonly maxCostCents?: number;
 }): CompanyPersonContactModelBudget {
   const maxChunks = opts?.maxChunks ?? PERSON_CONTACT_MODEL_MAX_CHUNKS_PER_COMPANY;
   const maxPages = opts?.maxPages ?? PERSON_CONTACT_MODEL_MAX_PAGES_PER_COMPANY;
-  const maxCostCents = opts?.maxCostCents ?? PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_COMPANY;
   const runBudget = opts?.runBudget;
   let reservedPages = 0;
   let reservedChunks = 0;
@@ -506,13 +494,11 @@ export function createCompanyPersonContactModelBudget(opts?: {
 
   const hasChunkRoom = () =>
     reservedChunks < maxChunks &&
-    costCents < maxCostCents &&
     (!runBudget || runBudget.canDispatchChunk());
 
   return {
     maxChunks,
     maxPages,
-    maxCostCents,
     canStartPage: () => reservedPages < maxPages && hasChunkRoom(),
     tryReservePage: () => {
       if (reservedPages >= maxPages || !hasChunkRoom()) return false;
@@ -521,7 +507,7 @@ export function createCompanyPersonContactModelBudget(opts?: {
     },
     canContinueWaves: () => hasChunkRoom(),
     tryReserveChunk: () => {
-      if (reservedChunks >= maxChunks || costCents >= maxCostCents) return false;
+      if (reservedChunks >= maxChunks) return false;
       if (runBudget && !runBudget.tryReserveChunk()) return false;
       reservedChunks += 1;
       return true;
@@ -1592,11 +1578,6 @@ async function runPageContactsWithModelGateUncached(
     const waveSlice = selected.slice(i, i + PERSON_CONTACT_MODEL_PAGE_CONCURRENCY);
     const waveToRun: ModelCallChunk[] = [];
     for (const chunk of waveSlice) {
-      if (pageCostCents >= PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_PAGE) {
-        failedOrSkippedChunks.push(chunk);
-        truncatedByFailure = true;
-        continue;
-      }
       const reserved = input.companyBudget
         ? input.companyBudget.tryReserveChunk()
         : input.runBudget
@@ -1652,7 +1633,6 @@ async function runPageContactsWithModelGateUncached(
     input.ctx.signal?.throwIfAborted();
 
     if (
-      pageCostCents >= PERSON_CONTACT_MODEL_MAX_COST_CENTS_PER_PAGE ||
       (input.companyBudget && !input.companyBudget.canContinueWaves()) ||
       (!input.companyBudget && input.runBudget && !input.runBudget.canDispatchChunk())
     ) {
@@ -1662,7 +1642,7 @@ async function runPageContactsWithModelGateUncached(
       if (i + PERSON_CONTACT_MODEL_PAGE_CONCURRENCY < selected.length) {
         truncatedByCap = true;
         truncatedByFailure = true;
-        lastFailureReason = lastFailureReason ?? 'wave_cost_cap_reached';
+        lastFailureReason = lastFailureReason ?? 'wave_chunk_cap_reached';
       }
       break;
     }

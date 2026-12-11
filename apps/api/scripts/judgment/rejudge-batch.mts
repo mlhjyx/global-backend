@@ -7,7 +7,7 @@
  *
  * 用法：
  *   pnpm exec tsx scripts/judgment/rejudge-batch.mts --workspace <uuid> \
- *     [--max-companies 100] [--batch-size 25] [--cost-cap-usd 5] [--json out.json] [--execute]
+ *     [--max-companies 100] [--batch-size 25] [--json out.json]
  *
  * 成本口径：每家公司一次 L2 判定 ≈ $0.0099（9900 micros，k=1，设计 §4.3.3.7 实测均值）。
  */
@@ -28,7 +28,6 @@ const { values } = parseArgs({
     workspace: { type: 'string' },
     'max-companies': { type: 'string' },
     'batch-size': { type: 'string' },
-    'cost-cap-usd': { type: 'string' },
     json: { type: 'string' },
     execute: { type: 'boolean', default: false },
   },
@@ -41,7 +40,7 @@ if (!workspaceId) {
 }
 if (values.execute) {
   console.error(
-    'REFUSED: 本脚本只做规划。真实重判要在发车后的 worker 上跑（JUDGE_CONTRACT_MODE 与预算帽就绪后），' +
+    'REFUSED: 本脚本只做规划。真实重判要在发车后的 worker 上跑（JUDGE_CONTRACT_MODE 就绪后），' +
       '见 docs/backend/judgment-rejudge-batch.md。',
   );
   process.exit(3);
@@ -55,12 +54,6 @@ if (!Number.isInteger(maxCompanies) || maxCompanies < 1) {
 }
 const batchSize =
   values['batch-size'] === undefined ? undefined : Number(values['batch-size']);
-const costCapUsd = values['cost-cap-usd'] === undefined ? 5 : Number(values['cost-cap-usd']);
-if (!Number.isFinite(costCapUsd) || costCapUsd <= 0) {
-  console.error('--cost-cap-usd must be positive');
-  process.exit(2);
-}
-const costCapMicros = BigInt(Math.round(costCapUsd * 1_000_000));
 
 const url = process.env.APP_DATABASE_URL ?? process.env.DATABASE_URL;
 if (!url) {
@@ -120,7 +113,6 @@ async function main(): Promise<void> {
 
   const plan = planRejudgeBatches(candidates, {
     batchSize,
-    costCapMicros,
     maxCompanies,
   });
   const summary = {
@@ -137,7 +129,6 @@ async function main(): Promise<void> {
     })),
     estimatedCostMicros: plan.estimatedCostMicros.toString(),
     estimatedCostUsd: Number(plan.estimatedCostMicros) / 1_000_000,
-    costCapUsd,
     note: '规划 only —— 执行见 docs/backend/judgment-rejudge-batch.md',
   };
   const text = JSON.stringify(summary, null, 2);

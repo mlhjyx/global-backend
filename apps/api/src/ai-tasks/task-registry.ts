@@ -729,7 +729,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,

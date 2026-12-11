@@ -430,14 +430,15 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "261035f7f92578ed64e7908910e44f17ab4936aa21513e10f204af3a959b1ecf",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "37ba6c5974dbd38886789587c8eefc3a99b12bcb7d76fbe7e4363562ad06a6eb",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
         "apps/api/src/ai-tasks/query-plan-search-categories.schema.ts",
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_SCALAR",
-        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE"
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE",
+        "apps/api/src/discovery/source-yield-allocator.ts#formatBanditAllocationNote"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -749,7 +750,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
