@@ -16,7 +16,7 @@ import { ExecutionControlError } from './execution-control-error';
 
 export const EXECUTION_BUDGET_GRANT_HEADER = 'X-Execution-Budget-Grant';
 
-const AUTHORITY_ERROR_SCHEMA: SchemaObject = {
+export const EXECUTION_ERROR_SCHEMA: SchemaObject = {
   type: 'object',
   additionalProperties: false,
   required: ['error'],
@@ -62,9 +62,9 @@ export function ApiExecutionBudgetGrant(options?: {
   ];
   const forbiddenSchema: SchemaObject =
     additionalForbiddenCodes.length === 0
-      ? AUTHORITY_ERROR_SCHEMA
+      ? EXECUTION_ERROR_SCHEMA
       : {
-          ...AUTHORITY_ERROR_SCHEMA,
+          ...EXECUTION_ERROR_SCHEMA,
           properties: {
             error: {
               type: 'object',
@@ -90,7 +90,7 @@ export function ApiExecutionBudgetGrant(options?: {
       status: 402,
       description:
         'EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED',
-      schema: AUTHORITY_ERROR_SCHEMA,
+      schema: EXECUTION_ERROR_SCHEMA,
     }),
     ApiResponse({
       status: 403,
@@ -106,12 +106,12 @@ export function ApiExecutionBudgetGrant(options?: {
         conflictCodes.length === 1
           ? conflictCodes[0]
           : `${conflictCodes.slice(0, -1).join(', ')} or ${conflictCodes.at(-1)}`,
-      schema: AUTHORITY_ERROR_SCHEMA,
+      schema: EXECUTION_ERROR_SCHEMA,
     }),
     ApiResponse({
       status: 503,
       description: 'EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE',
-      schema: AUTHORITY_ERROR_SCHEMA,
+      schema: EXECUTION_ERROR_SCHEMA,
     }),
   );
 }

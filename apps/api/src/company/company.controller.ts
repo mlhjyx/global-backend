@@ -34,10 +34,7 @@ import {
   RecomputeUnderstandingResponseDto,
 } from './dto/recompute-understanding.dto';
 import { CompanyDto, OfferingDto } from './dto/company.dto';
-import {
-  ApiExecutionBudgetGrant,
-  asExecutionBudgetHttpBoundary,
-} from '../execution-budget/execution-budget-grant.decorator';
+import { asExecutionBudgetHttpBoundary } from '../execution-budget/execution-budget-grant.decorator';
 
 @ApiTags('Companies')
 @ApiBearerAuth()
@@ -62,7 +59,6 @@ export class CompanyController {
   })
   // name 必须与 @Headers('idempotency-key') 推断名精确一致（含大小写）才会合并成单个 required:false 参数
   @ApiHeader({ name: 'idempotency-key', required: false, description: '幂等键（客户端生成，如 uuid）' })
-  @ApiExecutionBudgetGrant()
   @ApiEnvelope(CompanyDto, { status: 202 })
   async create(
     @Ctx() ctx: RequestContext,
@@ -98,12 +94,10 @@ export class CompanyController {
   @RequireScopes('profile:write:formal')
   @HttpCode(202)
   @ApiOperation({
-    summary: '重试最近一次失败的企业官网理解（需要新的 Execution Budget Grant）',
+    summary: '重试最近一次失败的企业官网理解',
     description:
-      '只允许对最近一次理解失败、仍为 DRAFT 的档案重试；成功时重新入队理解工作流。' +
-      '原创建请求的 Grant 已消费，调用方必须先为 `POST /companies/:companyId/understanding/retry` 取新 quote 并签发 Grant。',
+      '只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。',
   })
-  @ApiExecutionBudgetGrant()
   @ApiEnvelope(CompanyDto, { status: 202 })
   async retryUnderstanding(
     @Ctx() ctx: RequestContext,
@@ -364,7 +358,7 @@ export class CompanyController {
     summary: '编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）',
     description:
       '本接口只保存档案，不触发理解或消费 Grant。' +
-      '如需启动理解，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant。',
+      '如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。',
   })
   @ApiEnvelope(CompanyDto)
   async update(
