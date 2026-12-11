@@ -16,6 +16,14 @@
 
 市场开关默认关闭。开关会改变新搜索的幂等键。启用或回退前，普通 Temporal 寻源队列与 native v3 队列的在途任务均需排空。摘要开关可独立热切，既有搜索和模型回执的键保持不变。native v3 的搜索工具准入和 `public_web/v3` 原始证据约束沿用现有合同，SearXNG 在 `tool/1`，Serper 只在已记录 `includeSerper` 时进入 `tool/2`。Brave、Exa、DeepSeek 和补充 Google Places Search 继续使用原有的普通执行路径及 native 准入边界。
 
+## GPT 搜索和一手证据
+
+获客的模型搜索使用 `discovery.web_search_candidates`。探索和结构确认显式请求 GPT，允许的型号为 `gpt-6.2-sol`、`gpt-6.2-astra` 和 `gpt-6-luna`。配置其他型号时使用源码默认的 `gpt-6.2-sol`。启用跨通道备选后，备选仅从这些型号中选择。网关需要上游回包确认实际型号，随后才把结果交给工具环或持久投影。
+
+模型先用 `web_search` 取公开索引。工具回传本次查询可引用的来源编号，`fetch_source` 只读取这些编号对应的页面，沿用抓取许可、robots、跳转和来源策略。面向英国的查询可以用 `registry_lookup` 核对同一已读页面明确列出的注册号。登记响应只保留企业法定名、编号、状态及公报来源。官网摘录按现有隐私规则过滤并加不可信数据标记。候选域名仍须对得上实际索引证据。
+
+该入口的索引执行器有 SearXNG、Serper、Brave 和 Exa。现有部署设置 `MODEL_WEB_SEARCH_EXECUTOR=auto` 会在已配置的索引中选择，没有可用的可选索引时使用 SearXNG。
+
 ## 摘要许可
 
 `SEARCH_JUDGE_SNIPPETS=on` 启用摘要，默认关闭。`SEARCH_JUDGE_SNIPPET_GRANTS` 是 JSON 数组。每条许可指定提供方和端点 `source`、审查回执 `reviewRef`、ISO 到期时间 `expiresAt` 及用途 `purpose`。判站用途为 `ephemeral_model_site_judgment`。可选 `domains` 将许可限制在列出的站点及子域。按上游账号、端点和处理用途审核许可，发布者仍经现有来源策略检查。旧的逐 URL 配置须由来源政策负责人重新审定，应用不会自动扩大其范围。

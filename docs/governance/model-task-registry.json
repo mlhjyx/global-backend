@@ -225,23 +225,24 @@
       "registeredOnly": false
     },
     "discovery.web_search_candidates": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "2e4f26cb2f4238979868766de5714ee9b646ea1219c591467b239477375d473c",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "7ea0dc2c51d68307d6be7fd625cc36714f2e67cb46d154f60f3f1ec083a39fca",
       "promptSources": [
         "apps/api/src/discovery/model-web-search/model-web-search.ts#buildModelWebSearchMessages",
         "apps/api/src/discovery/model-web-search/model-web-search.ts#MODEL_WEB_SEARCH_TOOLS",
         "apps/api/src/discovery/providers/model-web-search.provider.ts#confirmationPrompt",
-        "apps/api/src/model-gateway/untrusted-content.ts"
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/model-web-search/model-web-search.ts#MODEL_WEB_EVIDENCE_TOOLS",
+        "apps/api/src/discovery/model-web-search/model-web-search.ts#runModelWebSearch"
       ],
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "reasoning",
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
@@ -855,18 +856,19 @@
       "taskId": "discovery.web_search_candidates",
       "name": "discovery.web_search_candidates（探索对话轮）",
       "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
-      "purpose": "多轮自主提搜索词，应用 ToolBroker 代查搜索引擎并回填命中，产出初步候选 JSON",
+      "purpose": "显式使用 GPT 规划检索，依次可调公开索引、官网来源和按号登记核对，产出候选 JSON",
       "route": "chat-tools",
-      "sourceDefaultModel": "deepseek-v4-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
-        "MODEL_DEFAULT_MODEL",
-        "MODEL_TIMEOUT_MS"
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -878,20 +880,19 @@
       "taskId": "discovery.web_search_candidates",
       "name": "discovery.web_search_candidates（结构确认轮）",
       "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
-      "purpose": "对照 #14 真实命中 URL/标题重新确认候选公司与证据 URL",
+      "purpose": "用 GPT 对照实际检索命中和已取回的一手证据重新核对公司及来源 URL",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1666,16 +1667,17 @@
       "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
       "purpose": "在探索轮按目标市场提示生成当地语言检索词，并用受控 country 枚举选择市场。",
       "route": "chat-tools",
-      "sourceDefaultModel": "deepseek-v4-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
-        "MODEL_DEFAULT_MODEL",
-        "MODEL_TIMEOUT_MS"
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -1687,7 +1689,7 @@
         "apps/api/src/discovery/providers/model-web-search.provider.ts#describeModelSearchMarkets",
         "apps/api/src/discovery/model-web-search/model-web-search.ts#marketWebSearchTools"
       ],
-      "promptTemplateHash": "2d5e5ebb3f6cb1cd8b7ba6bd077e8e1ed44ed412334fe13c689e685aa8a70616"
+      "promptTemplateHash": "7dc0b1b4816c50c4329ae35bc81bc221c545fa2afcf7be167b2a821e6762cac4"
     },
     {
       "id": 45,

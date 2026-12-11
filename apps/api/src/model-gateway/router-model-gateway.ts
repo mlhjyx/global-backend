@@ -31,6 +31,10 @@ import {
 import { assertChatWithToolsPlatformEgressAllowed } from "./chat-tools-platform-egress";
 import { definiteModelFailureCode } from "./definite-model-failure";
 import {
+  assertAcquisitionWebSearchRequest,
+  assertAcquisitionWebSearchResponse,
+} from "./acquisition-web-search-model";
+import {
   ExternalActionDeniedError,
   ProviderHttpError,
   ProviderIdentityError,
@@ -783,6 +787,7 @@ export class RouterModelGateway extends ModelGateway {
     assertNoCallerModelIdentitySubstitutes(ctx);
     assertPlatformEgressPaidContext(ctx);
     assertPlatformEgressFenceAvailable(ctx);
+    assertAcquisitionWebSearchRequest(input.task, input.model);
     // WEB-1：平台出网围栏的 modelOp 白名单属于 R4 执行合同，工具环不在其中（fail closed）。
     if (op === "generateChatWithTools") {
       assertChatWithToolsPlatformEgressAllowed(ctx);
@@ -858,6 +863,7 @@ export class RouterModelGateway extends ModelGateway {
       signal?: AbortSignal,
     ) => observeAcquisitionCall('model', p.id, async () => {
       const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt);
+      assertAcquisitionWebSearchResponse(input.task, input.model, result);
       const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
       if (searches && Number.isSafeInteger(searches) && searches > 0) {
         startAcquisitionCall('vendor_search', p.id)?.('unknown', undefined, undefined, searches);
