@@ -8,7 +8,7 @@ import { isValidEuVat } from '../website-profile/eu-vat';
 import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIntent } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
-import { selectAssociationDirectories } from '../association-directory-catalog';
+import { ASSOCIATION_DIRECTORY_CATALOG, selectAssociationDirectories } from '../association-directory-catalog';
 import { validCompanyName } from '../raw-source-provider-schema';
 import {
   bindDirectoryCard,
@@ -47,6 +47,7 @@ import {
   type VerifiedDirectoryMembersProjectionData,
 } from '../directory-model-verbatim-verifier';
 import type { DirectoryVerbatimPageResult } from '../directory-verbatim-text';
+import type { DirectoryApprovedScanEntry, DirectoryListingScan } from '../provider-contract';
 import {
   buildDirectoryMembersExtractionPrompt,
   DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
@@ -450,6 +451,7 @@ type ProbedDirectoryPage = Readonly<{
   fallbackReason?: DirectoryModelFallbackReason;
   receipt: DirectoryPageReceipt;
   gate: DirectoryCardPageGate;
+  settledCardKeys?: ReadonlySet<string>;
 }>;
 
 type ProbedDirectoryListing = Readonly<{
@@ -634,17 +636,30 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       return receipt;
     } : undefined;
     try {
-    const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string }>();
-    const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window,
+    const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string; association?: DirectoryApprovedScanEntry }>();
+    const found = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window,
       domainHealth, domainLock, b2bPageBudget,
-      recordAttempt ? (url, reviewedEntry, allowed) => {
+      recordAttempt ? (url, reviewedEntry, allowed, association) => {
         const receipt = recordAttempt(url, reviewedEntry);
-        if (allowed) selected.set(url, { receipt, reviewedEntry });
+        if (allowed) selected.set(url, { receipt, reviewedEntry, association });
         else {
           receipt.outcome = 'policy';
           receipt.fetch = { status: 'denied', reason: 'policy' };
         }
       } : undefined);
+    const managed = new Map<string, DirectoryListingScan>();
+    const urls: string[] = [];
+    for (const url of found) {
+      const selection = selected.get(url);
+      const listing = selection?.association && opts?.prepareAssociationDirectoryScan
+        ? await opts.prepareAssociationDirectoryScan(selection.association) : undefined;
+      if (listing === 'busy') {
+        selection!.receipt.resumeStatus = 'lease_busy';
+        continue;
+      }
+      if (listing) managed.set(url, listing);
+      urls.push(url);
+    }
     if (!urls.length) {
       return { ...this.emptyResult(denied), directorySkips: skips };
     }
@@ -657,10 +672,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     // Flag on: read every page first, DOM only. When Scheme B fallback is off, cards are used
     // only when no page falls short (all-or-nothing). When Scheme B fallback is on, each page
     // decides independently: deterministic cards, Scheme B model fallback, or per-page degraded legacy.
+    const resume = opts?.directoryResume;
+    const directoryResume = resume?.workspaceId === ctx.workspaceId && resume?.runId === ctx.runId &&
+      ctx.runId !== undefined ? resume : undefined;
     const probe = useCardEvidence && recordAttempt
       ? await this.probeListings(urls, selected, query, ctx, policyCheck, deferrals, window, isBlockedDomain,
         recordAttempt, domainHealth, domainLock, b2bPageBudget, opts?.directoryCrawlDelayMs, receiptCards,
-        useModelFallback)
+        useModelFallback, directoryResume, managed)
       : undefined;
     const cardMode = probe?.mode === 'cards' || probe?.mode === 'mixed';
     const mixedMode = probe?.mode === 'mixed';
@@ -785,13 +803,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     domainHealth: SourceDomainHealthTracker,
     domainLock: DomainRequestLock,
     b2bPageBudget: B2bDirectoryPageBudget,
-    observeListing?: (url: string, reviewedEntry: string | undefined, allowed: boolean) => void,
+    observeListing?: (url: string, reviewedEntry: string | undefined, allowed: boolean,
+      association?: DirectoryApprovedScanEntry) => void,
   ): Promise<string[]> {
     const listingUrls = new Set<string>();
     const policyDenied = new Set<string>();
     const irrelevant = new Set<string>();
     const relevant = directoryListingRelevance(query);
-    const tryAdd = (url: string, requireShaped: boolean, title = ''): void => {
+    const tryAdd = (url: string, requireShaped: boolean, title = '', association?: DirectoryApprovedScanEntry): void => {
       const domain = normalizeDomain(url);
       if (!domain || listingUrls.has(url) || policyDenied.has(url)) return;
       if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) return;
@@ -810,7 +829,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       if (allowed) listingUrls.add(url);
       else policyDenied.add(url);
       if (allowed ? listingUrls.size <= MAX_DIRECTORY_LISTING_PAGES : !requireShaped) {
-        observeListing?.(url, requireShaped ? undefined : url, allowed);
+        observeListing?.(url, requireShaped ? undefined : url, allowed, association);
       }
     };
     // 1) 合规已启用的垂直展会目录直达（至多 2 个）：无需逐站手写 CSS 选择器，直接走通用 crawl4ai.fetch + 翻页 + extract_list。
@@ -819,7 +838,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     // 2) 已批准的行业协会名录入口（严格经 blockedDomains + source_policy 准入闸门）。
     for (const seedUrl of selectApprovedAssociationDirectoryUrls(query)) {
-      tryAdd(seedUrl, false);
+      const matches = ASSOCIATION_DIRECTORY_CATALOG.filter(entry => entry.directoryUrl === seedUrl);
+      const entry = matches.length === 1 ? matches[0] : undefined;
+      const association = entry?.robotsStatus === 'ALLOWS' &&
+        ASSOCIATION_DIRECTORY_CATALOG.filter(candidate => candidate.slug === entry.slug).length === 1
+        ? { slug: entry.slug, url: seedUrl, domain: entry.domain } : undefined;
+      tryAdd(seedUrl, false, '', association);
       if (listingUrls.size >= MAX_DIRECTORY_LISTING_PAGES) {
         return [...listingUrls].slice(0, MAX_DIRECTORY_LISTING_PAGES);
       }
@@ -1374,6 +1398,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     directoryCrawlDelayMs?: (url: string) => number,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
     useModelFallback = false,
+    directoryResume?: DiscoveryOptions['directoryResume'],
+    managed?: ReadonlyMap<string, DirectoryListingScan>,
   ): Promise<DirectoryProbe> {
     const cache = new Map<string, CachedDirectoryResponse>();
     const replayedUrls = new Set<string>();
@@ -1391,7 +1417,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
         openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, domainLock,
-        b2bPageBudget, receiptCards, useModelFallback),
+        b2bPageBudget, receiptCards, useModelFallback, directoryResume, managed?.get(url)),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -1491,6 +1517,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     b2bPageBudget: B2bDirectoryPageBudget,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
     useModelFallback = false,
+    directoryResume?: DiscoveryOptions['directoryResume'],
+    scan?: DirectoryListingScan,
   ): AsyncGenerator<RateLimitDeferralScope, ProbedDirectoryListing> {
     // Policy outcomes are recomputed by whichever path runs next; keep the probe's apart.
     const denied: string[] = [];
@@ -1705,9 +1733,22 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       visited.add(sourceUrl);
       const gate = directoryCardPageGate(listing, textLength);
-      if (useModelFallback) {
+      const decision = useModelFallback ? classifyDirectoryPageRoute({ gate, listing, verbatimPage }) : undefined;
+      const pageKey = receipt.canonicalPageKey ?? receipt.pageKey;
+      const resume = scan ? (scan.admitsPage(admittedPageUrl) ? scan.resume : undefined) : directoryResume;
+      let settledCardKeys: ReadonlySet<string> | undefined;
+      if (resume && resume.workspaceId === ctx.workspaceId && resume.runId === ctx.runId && pageKey &&
+        receipt.fetch.status === 'page' && listing?.complete && gate.page === 'pass' &&
+        (!decision || decision.route === 'deterministic') && (!scan || (listing.cards.length > 0 && listing.cards.length <= 100))) {
+        const { pageDigest, cards: projected } = projectDirectoryListing(listing, 'deterministic');
+        const cards = projected.map(({ key, digest }) => ({ key, digest }));
+        scan?.observePage({ key: pageKey, digest: pageDigest, cards });
+        settledCardKeys = new Set(cards.filter(card => resume.hasAckedCard({
+          pageKey, pageDigest, cardKey: card.key, cardDigest: card.digest,
+        })).map(card => card.key));
+      }
+      if (decision) {
         if (admittedPageUrl !== sourceUrl) visited.add(admittedPageUrl);
-        const decision = classifyDirectoryPageRoute({ gate, listing, verbatimPage });
         pages.push({
           sourceUrl,
           admittedPageUrl,
@@ -1718,9 +1759,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           ...(decision.route === 'model_fallback' ? { fallbackReason: decision.reason } : {}),
           receipt,
           gate,
+          settledCardKeys,
         });
         if (decision.route === 'skip') break;
-        if (gate.page === 'pass') cards += listing!.cards.length;
+        if (gate.page === 'pass') cards += listing!.cards.length - (settledCardKeys?.size ?? 0);
         // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
         // For model_fallback pages (gate_fail / incomplete_cards / zero_detail), follow DOM nextUrl or markdown
         // nextPageLink up to MAX_DIRECTORY_PAGINATION (3 pages) for pagination parity with flag-off mineListing.
@@ -1731,10 +1773,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? nextCandidate : null;
         page += 1;
       } else {
-        pages.push({ sourceUrl, admittedPageUrl, listing, receipt, gate });
+        pages.push({ sourceUrl, admittedPageUrl, listing, receipt, gate, settledCardKeys });
         if (gate.page === 'fail') shared.failed = true;
         if (gate.page !== 'pass') break;
-        cards += listing!.cards.length;
+        cards += listing!.cards.length - (settledCardKeys?.size ?? 0);
         // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
         pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? listing!.nextUrl ?? null : null;
         page += 1;
@@ -1761,7 +1803,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const anchors = productSearchAnchors(query);
     const sampledQuery = anchors.length > 0;
     let stop = false;
-    for (const [page, { sourceUrl, admittedPageUrl, listing: listingEvidence, receipt: physicalReceipt, gate }] of (probed?.pages ?? []).entries()) {
+    for (const [page, { sourceUrl, admittedPageUrl, listing: listingEvidence, receipt: physicalReceipt, gate, settledCardKeys }] of (probed?.pages ?? []).entries()) {
       if (gate.page !== 'pass' || !listingEvidence) break;
       if (stop || out.length >= query.limit) {
         physicalReceipt.outcome = 'filtered';
@@ -1887,10 +1929,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           }];
         });
         let stoppedAt: number | undefined;
-        const sorted = [...cleanMembers].sort((a, b) => a.ordinal - b.ordinal);
+        const sorted = cleanMembers.filter(member => !settledCardKeys?.has(member.card.key))
+          .sort((a, b) => a.ordinal - b.ordinal);
         const remainingHasAnchor = (afterOrdinal: number) => sampledQuery && (
           sorted.some(m => m.ordinal > afterOrdinal && hasProductTerm(m.product_evidence ?? m.card.businessText ?? '', anchors)) ||
-          listingEvidence.cards.slice(afterOrdinal).some(c => hasProductTerm(c.businessText ?? '', anchors)));
+          listingEvidence.cards.slice(afterOrdinal).some(c => !settledCardKeys?.has(c.key) &&
+            hasProductTerm(c.businessText ?? '', anchors)));
         const members: typeof cleanMembers = [];
         const pilotMembers = new Set<DirectoryMember>();
         for (const member of sorted) {
@@ -1923,11 +1967,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
               ['name.company', 'member.unbound', 'member.company', 'website.allowed_domain'].includes(r.clause)).length;
           receipt.cardRejections = receipt.cardRejections?.filter(r => r.ordinal <= stoppedAt!);
         }
+        const resumeSkipped = settledCardKeys ? cleanMembers.filter(m => settledCardKeys.has(m.card.key) &&
+          (stoppedAt === undefined || m.ordinal <= stoppedAt)).length : 0;
+        if (resumeSkipped > 0) receipt.resumeSkippedCount = resumeSkipped;
         receipt.selectedCount = members.length;
-        receipt.rejectedCount = receipt.extractedCount - members.length;
+        receipt.rejectedCount = receipt.extractedCount - members.length - resumeSkipped;
         receipt.outcome = receipt.selectedCount > 0 ? 'deduplicated_or_limited' : 'filtered';
         const chosen = new Set(members);
-        for (const member of cleanMembers) {
+        for (const member of sorted) {
           if (!chosen.has(member) && (stoppedAt === undefined || member.ordinal <= stoppedAt)) {
             (receipt.cardRejections ??= []).push({ ordinal: member.ordinal, cardKey: member.card.key, clause: 'member.selection' });
           }

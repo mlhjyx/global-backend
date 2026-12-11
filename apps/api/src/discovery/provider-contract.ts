@@ -112,7 +112,35 @@ export interface ProviderCompanyRecord {
   };
 }
 
+export type DirectoryAckedCard = Readonly<{
+  pageKey: string;
+  pageDigest: string;
+  cardKey: string;
+  cardDigest: string;
+}>;
+
+export type DirectoryApprovedScanEntry = Readonly<{ slug: string; url: string; domain: string }>;
+export type DirectoryObservedScanPage = Readonly<{
+  key: string;
+  digest: string;
+  cards: readonly Readonly<{ key: string; digest: string }>[];
+}>;
+export type DirectoryListingScan = Readonly<{
+  resume: NonNullable<DiscoveryOptions['directoryResume']>;
+  admitsPage(url: string): boolean;
+  observePage(page: DirectoryObservedScanPage): void;
+}>;
+
 export interface DiscoveryOptions {
+  /** Called only for a unique direct association catalog entry accepted by current source policy. */
+  prepareAssociationDirectoryScan?(entry: DirectoryApprovedScanEntry): Promise<DirectoryListingScan | 'busy' | undefined>;
+  /** Trusted Activity input from the same workspace, scan generation and currently admitted source.
+   * It contains committed, per-card witnesses, never inferred name/domain matches or a page offset. */
+  directoryResume?: Readonly<{
+    workspaceId: string;
+    runId: string;
+    hasAckedCard(card: DirectoryAckedCard): boolean;
+  }>;
   /** Request prefilter diagnostics for a governed L0 plan query. */
   captureProviderResults?: boolean;
   directoryCrawlDelayMs?: (url: string) => number;

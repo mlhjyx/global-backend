@@ -118,6 +118,7 @@ import {
   type RawSourceIngestLimits,
 } from '../discovery/raw-source-ingestion';
 import { directorySourcePolicyCheck } from '../discovery/directory-source-policy';
+import { createDirectoryScanActivity } from '../discovery/directory-scan-activity';
 import { persistPreparedRawSourceRecord } from '../discovery/raw-source-writer';
 import {
   buildDiscoveryCompanyResultLineage,
@@ -1122,6 +1123,7 @@ export function createDiscoveryActivities(deps: {
         select: {
           id: true,
           domain: true,
+          sourceType: true,
           retentionDays: true,
           ...(captureDirectoryPages ? { crawlDelayMs: true } : {}),
           reviewStatus: true,
@@ -1243,6 +1245,13 @@ export function createDiscoveryActivities(deps: {
       } : undefined;
       const retentionDaysForDirectory = (url: string) => directoryPolicyFor(url)?.retentionDays;
       const sourcePolicyCheck = directorySourcePolicyCheck(sourcePolicies);
+      const remainingQueryMs = () => activity?.cancellationSignal.aborted
+        ? 0 : Math.min(queryDeadlineMs - clock(), lease.slackMs());
+      const scan = captureDirectoryCards && subjectId ? createDirectoryScanActivity({
+        prisma: deps.prisma, workspaceId: args.workspaceId, runId: args.runId, operationId: admission.claimId,
+        icpId, sellerProfileId: subjectId, query: q, policyFor: directoryPolicyFor,
+        isApproved: url => sourcePolicyCheck(url).allowed, remainingMs: remainingQueryMs,
+      }) : undefined;
       const persistPages = (dispositions?: readonly RawResultDisposition[]) => directoryAttempt
         ? persistDirectoryPageAttempts(deps.prisma, directoryAttempt, directoryPages, dispositions, retentionDaysForDirectory)
         : undefined;
@@ -1282,10 +1291,9 @@ export function createDiscoveryActivities(deps: {
             ...(captureDirectoryPages && a.key === 'directory' ? {
               onDirectoryPageReceipt: (page: DirectoryPageReceipt) => directoryPages.push(page),
               directoryCrawlDelayMs: (url: string) => directoryPolicyFor(url)?.crawlDelayMs ?? 0,
+              ...(scan ? { prepareAssociationDirectoryScan: scan.prepare } : {}),
             } : {}),
-            remainingQueryMs: () => activity?.cancellationSignal.aborted
-              ? 0
-              : Math.min(queryDeadlineMs - clock(), lease.slackMs()),
+            remainingQueryMs,
             ...(companiesHouse ? {
               sellerIndustryCode: seller?.industryCode,
               reserveRegistryProfile: (companyNumber: string) =>
@@ -1335,6 +1343,7 @@ export function createDiscoveryActivities(deps: {
         item.value.r.directoryCardTraces === undefined);
       const directoryCards = captureDirectoryCards && !legacyDirectoryQuery;
       const captureDirectoryCardDetails = directoryCards && directoryMemberContactAddressEnabled();
+      if (directoryCards) await scan?.stage();
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
@@ -1616,6 +1625,7 @@ export function createDiscoveryActivities(deps: {
         await transaction.$queryRaw`
           SELECT public.record_discovery_query_operation_ack_v2(${admission.claimId}::uuid)
         `;
+        await scan?.confirm(transaction, directoryCards);
         return { ...executionResult(receipt), ...completion };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS).catch(async error => {
         if (captureDirectoryCards) {
