@@ -60,6 +60,7 @@ import {
   planCompanyNormalization,
 } from '../company-normalization';
 import { loadCompanyForSuppressionSafeWrite } from '../company-suppression-gate';
+import { ContactWrites } from '../contact-write-delta';
 import { persistDiscoveredContacts } from '../contact-persist';
 import { readDirectoryAddress } from '../directory-address-contract';
 import { directoryMemberContactAddressEnabled } from '../directory-card-evidence';
@@ -1022,6 +1023,9 @@ function b2bCompanyToProviderRecord(
 }
 
 export interface SourceRefreshResult {
+  readonly contactsModified?: number;
+  readonly newContactChannels?: number;
+  readonly existingOnly?: number;
   readonly attempted: boolean;
   readonly succeeded: boolean;
   readonly skippedReason?: string;
@@ -1105,6 +1109,7 @@ async function fetchB2bDirectoryCompanies(args: {
  *  - Preserves pre-existing non-directory `source_kind`/`source_directory`/`source_class` (S8).
  */
 export async function refreshLinkedDirectorySources(args: {
+  writes?: ContactWrites;
   readonly appPrisma: {
     withWorkspace<T>(workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T>;
   };
@@ -1143,8 +1148,18 @@ export async function refreshLinkedDirectorySources(args: {
     };
   }
 
-  let contactsCreated = 0;
-  let contactsMerged = 0;
+  const writes = new ContactWrites();
+  const totals = () => {
+    const delta = writes.summary();
+    return {
+      contactsCreated: delta.created, contactsMerged: delta.merged, contactsModified: delta.modified,
+      newContactChannels: delta.newChannels, existingOnly: delta.existingOnly,
+    };
+  };
+  const committed = (batch: ContactWrites) => {
+    writes.append(batch);
+    args.writes?.append(batch);
+  };
   let channelsWritten = 0;
   let rawRejected = 0;
   let rawSqlValidationRejected = 0;
@@ -1156,8 +1171,10 @@ export async function refreshLinkedDirectorySources(args: {
     directoryMemberContactAddressEnabled()
   ) {
     for (const batch of linked.unmaterializedDirectoryDetails) {
+      const batchWrites = new ContactWrites();
       const mat = await args.appPrisma.withWorkspace(args.workspaceId, (tx) =>
         materializeCompanyDirectoryCardDetails(tx, {
+          writes: batchWrites,
           workspaceId: args.workspaceId,
           runId: batch.runId,
           companyId: args.companyId,
@@ -1165,8 +1182,7 @@ export async function refreshLinkedDirectorySources(args: {
           lawfulBasis: args.lawfulBasis,
         }),
       );
-      contactsCreated += mat.contactsCreated;
-      contactsMerged += mat.contactsMerged;
+      committed(batchWrites);
       channelsWritten += mat.channelsWritten;
       if (mat.processed > 0) anySucceeded = true;
     }
@@ -1186,8 +1202,7 @@ export async function refreshLinkedDirectorySources(args: {
         : {}),
       rawRejected,
       rawSqlValidationRejected,
-      contactsCreated,
-      contactsMerged,
+      ...totals(),
       channelsWritten,
     };
   }
@@ -1242,6 +1257,7 @@ export async function refreshLinkedDirectorySources(args: {
 
       const nowIso = new Date().toISOString();
       const rawRecord = b2bCompanyToProviderRecord(parsedCompany, nowIso);
+      const batchWrites = new ContactWrites();
       const persistRes = await args.appPrisma.withWorkspace(args.workspaceId, async (tx) => {
         const current = await loadCompanyForSuppressionSafeWrite(
           tx,
@@ -1544,8 +1560,6 @@ export async function refreshLinkedDirectorySources(args: {
         }
 
         // Persist directory contacts per workspace with 4-state UNKNOWN & suppression checks.
-        let cCreated = 0;
-        let cMerged = 0;
         if (parsedCompany.contacts?.length) {
           const extraCompanySharedNumbers = extractCompanySharedNumbersFromChannelInputs(
             channels,
@@ -1592,7 +1606,8 @@ export async function refreshLinkedDirectorySources(args: {
                 license: 'public',
               };
             });
-          const persistedContacts = await persistDiscoveredContacts(tx, {
+          await persistDiscoveredContacts(tx, {
+            writes: batchWrites,
             workspaceId: args.workspaceId,
             company: { id: current.id, dedupeKey: args.companyDedupeKey },
             adapterKey: 'directory',
@@ -1601,15 +1616,11 @@ export async function refreshLinkedDirectorySources(args: {
             lawfulBasis: args.lawfulBasis,
             ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
           });
-          cCreated = persistedContacts.created;
-          cMerged = persistedContacts.merged;
         }
 
         return {
           rawRejected: rawOutcome.rawRejected,
           rawSqlValidationRejected: rawOutcome.rawSqlValidationRejected,
-          contactsCreated: cCreated,
-          contactsMerged: cMerged,
           channelsWritten: chWritten,
           updated: !publishedNumbersFailed,
           skippedReason: undefined as string | undefined,
@@ -1619,8 +1630,7 @@ export async function refreshLinkedDirectorySources(args: {
 
       rawRejected += persistRes.rawRejected;
       rawSqlValidationRejected += persistRes.rawSqlValidationRejected;
-      contactsCreated += persistRes.contactsCreated;
-      contactsMerged += persistRes.contactsMerged;
+      committed(batchWrites);
       channelsWritten += persistRes.channelsWritten;
       if (persistRes.updated) {
         anySucceeded = true;
@@ -1640,14 +1650,13 @@ export async function refreshLinkedDirectorySources(args: {
   return {
     attempted: true,
     succeeded: anySucceeded,
-    ...(!anySucceeded && lastSkippedReason && !lastErrorCode
+    ...(lastSkippedReason && !lastErrorCode
       ? { skippedReason: lastSkippedReason }
       : {}),
-    ...(lastErrorCode && !anySucceeded ? { errorCode: lastErrorCode } : {}),
+    ...(lastErrorCode ? { errorCode: lastErrorCode } : {}),
     rawRejected,
     rawSqlValidationRejected,
-    contactsCreated,
-    contactsMerged,
+    ...totals(),
     channelsWritten,
   };
 }
@@ -1693,8 +1702,13 @@ export async function refreshLinkedTedSource(args: {
   let lastErrorCode: string | undefined;
   let lastSkippedReason: string | undefined;
 
-  for (const pubNo of args.linked.tedPublicationNumbers) {
-    if (!/^\d{1,9}-\d{4}$/u.test(pubNo)) continue;
+  let attempted = false;
+  for (const pubNo of new Set(args.linked.tedPublicationNumbers)) {
+    if (!/^\d{1,9}-\d{4}$/u.test(pubNo)) {
+      lastSkippedReason = 'invalid_ted_publication_number';
+      continue;
+    }
+    attempted = true;
     try {
       const res = await args.broker.invoke<TedSearchInput, TedSearchOutput>(
         'ted.search',
@@ -1711,13 +1725,16 @@ export async function refreshLinkedTedSource(args: {
           signal: args.signal,
         },
       );
-      const notice =
-        (res.data.awards ?? []).find((n) => n.publicationNumber === pubNo) ?? res.data.awards?.[0];
-      if (!notice) continue;
+      const awards = res.data.awards ?? [];
+      const notice = awards.find(n => n.publicationNumber === pubNo);
+      if (!notice) {
+        lastSkippedReason = awards.length ? 'publication_number_mismatch' : 'empty';
+        continue;
+      }
 
       const nowIso = new Date().toISOString();
       const records = mapNoticeToRecords(notice, nowIso, { extendedAttributes: true });
-      if (records.length === 0) continue;
+      if (records.length === 0) { lastSkippedReason = 'no_winner'; continue; }
 
       const outcome = await args.appPrisma.withWorkspace(args.workspaceId, async (tx) => {
         const current = await loadCompanyForSuppressionSafeWrite(
@@ -1820,12 +1837,12 @@ export async function refreshLinkedTedSource(args: {
   }
 
   return {
-    attempted: true,
+    attempted,
     succeeded,
-    ...(!succeeded && lastSkippedReason && !lastErrorCode
+    ...(lastSkippedReason && !lastErrorCode
       ? { skippedReason: lastSkippedReason }
       : {}),
-    ...(lastErrorCode && !succeeded ? { errorCode: lastErrorCode } : {}),
+    ...(lastErrorCode ? { errorCode: lastErrorCode } : {}),
     rawRejected,
     rawSqlValidationRejected,
     contactsCreated: 0,
@@ -1869,8 +1886,13 @@ export async function refreshLinkedOpenFdaSource(args: {
   let lastErrorCode: string | undefined;
   let lastSkippedReason: string | undefined;
 
-  for (const regNo of args.linked.openfdaRegistrationNumbers) {
-    if (!/^\d{1,32}$/u.test(regNo)) continue;
+  let attempted = false;
+  for (const regNo of new Set(args.linked.openfdaRegistrationNumbers)) {
+    if (!/^\d{1,32}$/u.test(regNo)) {
+      lastSkippedReason = 'invalid_openfda_registration_number';
+      continue;
+    }
+    attempted = true;
     try {
       const res = await args.broker.invoke<OpenFdaSearchInput, OpenFdaSearchOutput>(
         'openfda.search',
@@ -1891,7 +1913,7 @@ export async function refreshLinkedOpenFdaSource(args: {
         (est) => est.registrationNumber?.trim() === regNo,
       );
       if (exactMatches.length === 0) {
-        lastSkippedReason = 'openfda_registration_not_matched';
+        lastSkippedReason = res.data.establishments?.length ? 'openfda_registration_not_matched' : 'empty';
         continue;
       }
       if (exactMatches.length > 1) {
@@ -1957,6 +1979,7 @@ export async function refreshLinkedOpenFdaSource(args: {
       rawRejected += outcome.rawRejected;
       rawSqlValidationRejected += outcome.rawSqlValidationRejected;
       if (outcome.updated) succeeded = true;
+      else lastSkippedReason = outcome.rawRejected ? 'raw_source_not_admitted' : 'company_suppressed';
     } catch (error) {
       if (isExecutionControlError(error) || isInfraUnavailableError(error)) throw error;
       lastErrorCode = error instanceof Error ? error.name : 'openfda_refresh_failed';
@@ -1964,12 +1987,12 @@ export async function refreshLinkedOpenFdaSource(args: {
   }
 
   return {
-    attempted: true,
+    attempted,
     succeeded,
-    ...(!succeeded && lastSkippedReason && !lastErrorCode
+    ...(lastSkippedReason && !lastErrorCode
       ? { skippedReason: lastSkippedReason }
       : {}),
-    ...(lastErrorCode && !succeeded ? { errorCode: lastErrorCode } : {}),
+    ...(lastErrorCode ? { errorCode: lastErrorCode } : {}),
     rawRejected,
     rawSqlValidationRejected,
     contactsCreated: 0,

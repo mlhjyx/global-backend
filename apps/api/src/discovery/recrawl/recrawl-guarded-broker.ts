@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   CrawlRateLimitDeferredError,
@@ -92,6 +93,7 @@ export interface RecrawlGuardedBrokerOptions {
   readonly socialDomainDelayMs?: number;
   readonly inpiDomainDelayMs?: number;
   readonly env?: NodeJS.ProcessEnv;
+  readonly beforeDispatch?: () => void;
   readonly onInfraUnavailable?: (error: Error, toolId: string) => void;
 }
 
@@ -179,18 +181,6 @@ function resolvePaidToolChargeMicrousd(toolId: string, res: ToolResult<unknown>)
   return PAID_TOOL_FALLBACK_MICROUSD[normalized] ?? 10_000;
 }
 
-function extractCompanyTrackingKey(ctx: ToolContext): string | null {
-  if (ctx.artifactSubject?.subjectType === 'company' && ctx.artifactSubject.subjectId) {
-    return ctx.artifactSubject.subjectId;
-  }
-  if (ctx.correlationId) {
-    const recrawlMatch = /^recrawl:[^:]+:([^:]+)/u.exec(ctx.correlationId);
-    if (recrawlMatch?.[1]) return recrawlMatch[1];
-    return ctx.correlationId;
-  }
-  return null;
-}
-
 /**
  * Guarded `ExecutionBroker` wrapper used by `CompanyRecrawlService`:
  * 1. Enforces an explicit free-tool allowlist (`FREE_RECRAWL_TOOL_ID_SET`); paid tools are
@@ -212,10 +202,11 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
   private readonly lastDispatchAtByDomain = new Map<string, number>();
   private readonly blockedPaidToolCalls = new Map<string, number>();
   private readonly toolCallCounts = new Map<string, number>();
-  private readonly companyStats = new Map<
-    string,
-    { successes: number; failures: number; infraFailures: number; lastErrorCode: string | null }
-  >();
+  // Contact adapters fan out in parallel for one company. Company-wide counter deltas
+  // can attribute a failed request to a successful sibling, or hide a real failure.
+  private readonly adapterCalls = new AsyncLocalStorage<{
+    successes: number; failures: number; infraFailures: number; lastErrorCode: string | null;
+  }>();
   private infraUnavailableError: Error | null = null;
   private readonly defaultDomainDelayMs: number;
   private readonly b2bDomainDelayMs: number;
@@ -256,12 +247,10 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
     return this.infraUnavailableError;
   }
 
-  getCompanyCallStats(companyId: string): RecrawlCompanyBrokerStats {
-    const stats = this.companyStats.get(companyId);
-    if (!stats) {
-      return { successes: 0, failures: 0, infraFailures: 0, lastErrorCode: null };
-    }
-    return { ...stats };
+  async observeAdapter<T>(run: () => Promise<T>): Promise<{ result: T; stats: RecrawlCompanyBrokerStats }> {
+    const stats = { successes: 0, failures: 0, infraFailures: 0, lastErrorCode: null };
+    const result = await this.adapterCalls.run(stats, run);
+    return { result, stats: { ...stats } };
   }
 
   delayMsForTarget(toolId: string, targetUrlOrDomain: string | null): number {
@@ -298,18 +287,12 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
     return this.inner.checkSourcePolicy(toolId, domain, purpose);
   }
 
-  private recordCompanyCall(
-    companyKey: string | null,
+  private recordAdapterCall(
     outcome: 'success' | 'failure' | 'infra',
     errorCode?: string,
   ): void {
-    if (!companyKey) return;
-    const entry = this.companyStats.get(companyKey) ?? {
-      successes: 0,
-      failures: 0,
-      infraFailures: 0,
-      lastErrorCode: null,
-    };
+    const entry = this.adapterCalls.getStore();
+    if (!entry) return;
     if (outcome === 'success') {
       entry.successes += 1;
     } else if (outcome === 'infra') {
@@ -320,7 +303,6 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
       entry.failures += 1;
       entry.lastErrorCode = errorCode ?? 'tool_invoke_failed';
     }
-    this.companyStats.set(companyKey, entry);
   }
 
   async invoke<I, O>(toolId: string, input: I, ctx: ToolContext): Promise<ToolResult<O>> {
@@ -334,7 +316,6 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
 
     const target = extractTargetUrlOrDomain(toolId, input);
     const domainKey = target ? normalizeDomain(target) : null;
-    const companyKey = extractCompanyTrackingKey(ctx);
 
     if (target && this.domainHealth.isDomainBlocked(target)) {
       if (!this.domainHealth.isDomainPermanentlyBlocked(target)) {
@@ -349,7 +330,7 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         }
       }
       const reason = `recrawl_domain_circuit_open:${this.domainHealth.domainBlockReason(target) ?? 'blocked'}`;
-      this.recordCompanyCall(companyKey, 'failure', reason);
+      this.recordAdapterCall('failure', reason);
       throw new ToolPolicyDenied(toolId, reason);
     }
 
@@ -367,7 +348,7 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
           }
         }
         const reason = `recrawl_domain_circuit_open:${this.domainHealth.domainBlockReason(target) ?? 'blocked'}`;
-        this.recordCompanyCall(companyKey, 'failure', reason);
+        this.recordAdapterCall('failure', reason);
         throw new ToolPolicyDenied(toolId, reason);
       }
 
@@ -381,6 +362,7 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         this.lastDispatchAtByDomain.set(domainKey, Date.now());
       }
 
+      this.opts.beforeDispatch?.();
       this.toolCallCounts.set(toolId, (this.toolCallCounts.get(toolId) ?? 0) + 1);
 
       const safeInput =
@@ -391,15 +373,14 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
       let observedFetch: import('../directory-page-receipts').DirectoryPageFetch | undefined;
       const wrappedCtx: ToolContext = {
         ...ctx,
-        ...(target
-          ? {
-              beforePhysicalWire: composeBeforePhysicalWireWithDomainBreaker(
-                this.domainHealth,
-                target,
-                ctx.beforePhysicalWire,
-              ),
-            }
-          : {}),
+        beforePhysicalWire: async () => {
+          if (target) {
+            await composeBeforePhysicalWireWithDomainBreaker(this.domainHealth, target, ctx.beforePhysicalWire)();
+          } else {
+            await ctx.beforePhysicalWire?.();
+          }
+          this.opts.beforeDispatch?.();
+        },
         onPageFetchHealth: (fetchObs) => {
           observedFetch = fetchObs;
           ctx.onPageFetchHealth?.(fetchObs);
@@ -415,7 +396,7 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         if (target) {
           this.recordSuccessOrSoftBlock(toolId, target, res.data, observedFetch);
         }
-        this.recordCompanyCall(companyKey, 'success');
+        this.recordAdapterCall('success');
         return res;
       } catch (error) {
         if (isCrawlRateLimitDeferredError(error)) {
@@ -431,14 +412,14 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
         if (isRecrawlInfraUnavailableError(error)) {
           const errObj = error instanceof Error ? error : new Error(String(error));
           this.infraUnavailableError = this.infraUnavailableError ?? errObj;
-          this.recordCompanyCall(companyKey, 'infra', 'RATE_LIMIT_STORE_UNAVAILABLE');
+          this.recordAdapterCall('infra', 'RATE_LIMIT_STORE_UNAVAILABLE');
           this.opts.onInfraUnavailable?.(errObj, toolId);
           throw error;
         }
         if (target) {
           if (findDomainCircuitBlockedError(error)) {
             const reason = `recrawl_domain_circuit_open:${this.domainHealth.domainBlockReason(target) ?? 'blocked'}`;
-            this.recordCompanyCall(companyKey, 'failure', reason);
+            this.recordAdapterCall('failure', reason);
             throw new ToolPolicyDenied(toolId, reason);
           }
           if (observedFetch && observedFetch.reason !== 'domain_blocked') {
@@ -450,8 +431,7 @@ export class RecrawlGuardedBroker implements ExecutionBroker {
             }
           }
         }
-        this.recordCompanyCall(
-          companyKey,
+        this.recordAdapterCall(
           'failure',
           error instanceof ToolPolicyDenied
             ? error.reason

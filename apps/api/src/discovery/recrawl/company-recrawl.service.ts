@@ -34,7 +34,8 @@ import {
   LAWFUL_BASIS_KINDS,
   stampLawfulBasis,
 } from '../compliance/email-verification-gate';
-import { discoverContactsCore } from '../contact-discovery-core';
+import { ContactWrites } from '../contact-write-delta';
+import { discoverContactsCore, readAndAuditContactDiscovery } from '../contact-discovery-core';
 import {
   createRunPersonContactModelBudget,
   type RunPersonContactModelBudget,
@@ -74,6 +75,8 @@ import { persistStreamingExtractionFacts } from '../../temporal/streaming-extrac
 import {
   acquireRecrawlSingleInstanceLock,
   RecrawlCheckpointLedger,
+  recrawlInputDigest,
+  recrawlCompanyRunId,
   RecrawlPauseController,
 } from './recrawl-checkpoint';
 import {
@@ -102,6 +105,7 @@ import {
   PAID_RECRAWL_PROVIDER_KEYS,
   PAID_RECRAWL_PROVIDER_SET,
   resolveRecrawlSources,
+  recrawlLeadFilter,
   type CompanyRecrawlOptions,
   type RecrawlCompanyResult,
   type RecrawlCompanyStatus,
@@ -179,7 +183,6 @@ interface CompanyFieldSnapshot {
   readonly employeeCount: number | null;
   readonly dedupeKey: string;
   readonly attributes: Record<string, unknown>;
-  readonly contactCount: number;
   readonly channelCount: number;
 }
 
@@ -702,48 +705,49 @@ function createWhitelistProviderRegistryProxy(args: {
             ? { ...sellerCtx, imageOcrEmailVerifier: undefined }
             : sellerCtx;
 
-        const beforeStats = companyId ? guardedBroker.getCompanyCallStats(companyId) : null;
+        const list = contactOutcomesByCompany.get(`${ctx.workspaceId}:${companyId}`);
+        list?.push({ source: adapter.key, attempted: true, succeeded: false, errorCode: 'contact_receipt_unknown' });
         try {
-          const res = await adapter.discoverContacts(company, ctx, safeSellerCtx);
-          if (companyId) {
-            const afterStats = guardedBroker.getCompanyCallStats(companyId);
-            const deltaSucc = beforeStats ? afterStats.successes - beforeStats.successes : 0;
-            const deltaFail = beforeStats ? afterStats.failures - beforeStats.failures : 0;
-            const deltaInfra = beforeStats
-              ? afterStats.infraFailures - beforeStats.infraFailures
-              : 0;
-            const list = contactOutcomesByCompany.get(companyId) ?? [];
+          const { result: res, stats } = await guardedBroker.observeAdapter(() =>
+            adapter.discoverContacts(company, ctx, safeSellerCtx));
+          if (list) {
             const producedData =
-              res.contacts.length > 0 ||
+              res.contacts.length > 0 || !!res.companyAttributesPatch ||
+              (res.publishedNumbers?.length ?? 0) > 0 || (res.directoryEvidence?.length ?? 0) > 0 ||
               (res.companyChannels?.length ?? 0) > 0 ||
               (res.additionalContactBatches?.some((b) => b.length > 0) ?? false);
-            if (deltaInfra > 0) {
+            const missingId = (adapter.key === 'ted' && !/^\d{1,9}-\d{4}$/u.test(company.tedPublicationNumber?.trim() ?? '')) ||
+              (adapter.key === 'openfda' && !/^\d{1,32}$/u.test(company.fdaRegistrationNumber?.trim() ?? ''));
+            if (missingId || res.diagnostics?.tedNotAttempted || res.diagnostics?.openfdaNotAttempted) {
+              list.push({ source: adapter.key, attempted: false, succeeded: false, skippedReason: 'missing_or_invalid_identifier' });
+            } else if (res.diagnostics?.tedIdentityConflict) {
+              list.push({ source: adapter.key, attempted: true, succeeded: false, skippedReason: 'identity_conflict' });
+            } else if (stats.infraFailures > 0) {
               list.push({
                 source: adapter.key,
                 attempted: true,
                 succeeded: false,
                 errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
               });
-            } else if (deltaFail > 0 && deltaSucc === 0 && !producedData) {
+            } else if (stats.failures > 0) {
               list.push({
                 source: adapter.key,
                 attempted: true,
-                succeeded: false,
-                errorCode: afterStats.lastErrorCode ?? 'contact_adapter_broker_failed',
+                succeeded: producedData,
+                errorCode: stats.lastErrorCode ?? 'contact_adapter_broker_failed',
               });
             } else {
               list.push({
                 source: adapter.key,
                 attempted: true,
-                succeeded: true,
+                succeeded: producedData,
+                ...(!producedData ? { skippedReason: 'empty' } : {}),
               });
             }
-            contactOutcomesByCompany.set(companyId, list);
           }
           return res;
         } catch (error) {
-          if (companyId) {
-            const list = contactOutcomesByCompany.get(companyId) ?? [];
+          if (list) {
             list.push({
               source: adapter.key,
               attempted: true,
@@ -756,7 +760,6 @@ function createWhitelistProviderRegistryProxy(args: {
                     ? error.name
                     : 'contact_adapter_failed',
             });
-            contactOutcomesByCompany.set(companyId, list);
           }
           throw error;
         }
@@ -854,6 +857,20 @@ function extractRawTargetMarketLabels(targetMarkets: unknown): string[] {
   return labels;
 }
 
+export function settleRecrawlSources(sourceOutcomes: readonly RecrawlSourceOutcome[], infraErr: boolean): {
+  status: RecrawlCompanyStatus; errorCode: string | null;
+} {
+  const attempted = sourceOutcomes.filter(s => s.attempted);
+  if (infraErr) return { status: 'failed', errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE' };
+  if (!attempted.length) return { status: 'skipped_no_source', errorCode: null };
+  const failures = attempted.filter(s => s.errorCode || s.partial ||
+    (!s.succeeded && !['empty', 'miss'].includes(s.skippedReason ?? '')));
+  const success = attempted.some(s => s.succeeded || s.skippedReason === 'empty' || s.skippedReason === 'miss');
+  if (!failures.length) return { status: 'completed', errorCode: null };
+  return { status: success ? 'incomplete' : 'failed',
+    errorCode: failures[0]?.errorCode ?? failures[0]?.skippedReason ?? 'source_failed' };
+}
+
 /**
  * Shared service for checkpointed, RLS-isolated, cost-capped recrawl of existing companies
  * and their contacts across workspaces.
@@ -867,10 +884,25 @@ export class CompanyRecrawlService {
   ): Promise<RecrawlRunSummary> {
     const env = this.deps.env ?? process.env;
     const startedAt = new Date().toISOString();
-    const batchId = rawOptions.batchId?.trim() || `recrawl-${randomUUID().slice(0, 8)}`;
+    const batchId = rawOptions.batchId?.trim() ?? `recrawl-${randomUUID()}`;
+    if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(batchId)) throw new Error('RECRAWL_BATCH_ID_INVALID');
     const allowPaidSources = rawOptions.allowPaidSources === true;
     const sources = resolveRecrawlSources(rawOptions.sources, allowPaidSources);
     const sourceSet = new Set<string>(sources);
+    const uniqueTargets = new Map<string, RecrawlTargetCompany>();
+    for (const target of targets) {
+      const key = `${target.workspaceId}:${target.companyId}`;
+      const previous = uniqueTargets.get(key);
+      if (previous && (previous.leadId !== target.leadId || previous.icpId !== target.icpId)) {
+        throw new Error('RECRAWL_CONFLICTING_COMPANY_SCOPE');
+      }
+      uniqueTargets.set(key, target);
+    }
+    targets = [...uniqueTargets.values()];
+    const inputDigest = recrawlInputDigest(targets, { ...rawOptions, sources });
+    if (rawOptions.expectedInputDigest !== undefined && rawOptions.expectedInputDigest !== inputDigest) {
+      throw new Error('RECRAWL_INPUT_DIGEST_MISMATCH');
+    }
     const allowPaidEmailVerifiers =
       allowPaidSources && sources.some((s) => PAID_EMAIL_VERIFIER_KEYS.has(s));
     const dryRun = rawOptions.dryRun !== false;
@@ -910,9 +942,13 @@ export class CompanyRecrawlService {
     let infraStopped = false;
     let anomalyStopped = false;
 
+    const beforeDispatch = () => {
+      if (dryRun || pauseCtrl.checkStopReason()) throw new Error('RECRAWL_PAUSED');
+    };
     const costTracker = new RecrawlCostTracker(env);
-    const meteredGateway = new CostTrackingModelGateway(this.deps.gateway, costTracker);
+    const meteredGateway = new CostTrackingModelGateway(this.deps.gateway, costTracker, beforeDispatch);
     const guardedBroker = new RecrawlGuardedBroker(this.deps.broker, {
+      beforeDispatch,
       allowPaidSources,
       allowedSources: sources,
       costTracker,
@@ -950,7 +986,7 @@ export class CompanyRecrawlService {
 
     // Acquire single-instance PostgreSQL advisory lock when executing (skipped only in dry-run or explicit harness).
     const lockHandle =
-      dryRun || rawOptions.skipAdvisoryLock
+      dryRun || !targets.length || rawOptions.skipAdvisoryLock
         ? { acquired: true, release: async () => undefined }
         : await acquireRecrawlSingleInstanceLock({
             lockKey: rawOptions.lockKey,
@@ -960,7 +996,7 @@ export class CompanyRecrawlService {
 
     if (!lockHandle.acquired) {
       return this.buildSummary({
-        batchId,
+        batchId, inputDigest,
         mode: dryRun ? 'dry_run' : 'execute',
         startedAt,
         stopReason: 'already_running',
@@ -978,9 +1014,8 @@ export class CompanyRecrawlService {
     // M8 service-layer defense: block OCR paid email verification inside `discoverContactsCore`
     // whenever paid email verifiers are not explicitly enabled, even for library callers.
     const releaseOcrGuard =
-      !dryRun && !allowPaidEmailVerifiers ? acquireServiceLayerOcrDisableGuard() : () => undefined;
+      !dryRun && targets.length > 0 && !allowPaidEmailVerifiers ? acquireServiceLayerOcrDisableGuard() : () => undefined;
 
-    const ledger = new RecrawlCheckpointLedger(checkpointFile);
     const pauseCtrl = new RecrawlPauseController(
       pauseFile,
       rawOptions.signal,
@@ -1071,10 +1106,13 @@ export class CompanyRecrawlService {
     };
 
     try {
+      const ledger = new RecrawlCheckpointLedger(targets.length ? checkpointFile : null, batchId, inputDigest);
+      if (!dryRun) ledger.assertSameScope();
       let nextIndex = 0;
       let activeWorkers = 0;
+      let workerFailed = false;
       const runWorker = async (): Promise<void> => {
-        while (true) {
+        while (!workerFailed) {
           if (infraStopped) {
             stopReason = 'infra_unavailable';
             return;
@@ -1121,6 +1159,7 @@ export class CompanyRecrawlService {
             return;
           }
 
+          const attempt = ledger.attempt(target, force && rateLimitAttempt === 0);
           if (
             rateLimitAttempt === 0 &&
             !dryRun &&
@@ -1128,6 +1167,7 @@ export class CompanyRecrawlService {
             ledger.isSettled(target.workspaceId, target.companyId)
           ) {
             const skipped: RecrawlCompanyResult = {
+              inputDigest, attemptId: attempt.attemptId,
               ts: new Date().toISOString(),
               batchId,
               workspaceId: target.workspaceId,
@@ -1139,7 +1179,7 @@ export class CompanyRecrawlService {
               objectiveProfileReused: false,
               fieldsBackfilled: [],
               contactsCreated: 0,
-              contactsMerged: 0,
+              contactsMerged: 0, contactsModified: 0, newContactChannels: 0, existingOnly: 0, contactsVisible: null,
               contactsSkippedSuppressed: 0,
               channelsWritten: 0,
               rawRejected: 0,
@@ -1157,7 +1197,7 @@ export class CompanyRecrawlService {
           let companyResult: RecrawlCompanyResult;
           try {
             companyResult = await this.processSingleCompany({
-              target,
+              target, inputDigest, attempt, leadScope: rawOptions.leadScope, pauseCtrl,
               batchId,
               rateLimitAttempt,
               retryDueBlocked: rawOptions.retryDueBlocked === true,
@@ -1232,7 +1272,11 @@ export class CompanyRecrawlService {
       };
 
       const workerCount = Math.min(concurrency, Math.max(1, targets.length));
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      // Keep the global lock until every in-flight company has drained, even on a ledger I/O error.
+      const workers = await Promise.allSettled(Array.from({ length: workerCount }, () =>
+        runWorker().catch(error => { workerFailed = true; throw error; })));
+      const failure = workers.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
     } finally {
       releaseOcrGuard();
       pauseCtrl.dispose();
@@ -1240,7 +1284,7 @@ export class CompanyRecrawlService {
     }
 
     return this.buildSummary({
-      batchId,
+      batchId, inputDigest,
       mode: dryRun ? 'dry_run' : 'execute',
       startedAt,
       stopReason,
@@ -1275,10 +1319,7 @@ export class CompanyRecrawlService {
       },
     });
     if (!company) return null;
-    const [contactCount, channelCount] = await Promise.all([
-      tx.canonicalContact.count({ where: { workspaceId, companyId } }),
-      tx.companyContactChannel.count({ where: { workspaceId, companyId } }),
-    ]);
+    const channelCount = await tx.companyContactChannel.count({ where: { workspaceId, companyId } });
     return {
       name: company.name,
       domain: company.domain ?? null,
@@ -1288,7 +1329,6 @@ export class CompanyRecrawlService {
       employeeCount: company.employeeCount ?? null,
       dedupeKey: company.dedupeKey,
       attributes: sanitizeCanonicalCompanyAttributes(company.attributes),
-      contactCount,
       channelCount,
     };
   }
@@ -1323,6 +1363,10 @@ export class CompanyRecrawlService {
 
   private async processSingleCompany(ctx: {
     readonly target: RecrawlTargetCompany;
+    readonly inputDigest: string;
+    readonly leadScope: CompanyRecrawlOptions['leadScope'];
+    readonly attempt: ReturnType<RecrawlCheckpointLedger['attempt']>;
+    readonly pauseCtrl: RecrawlPauseController;
     readonly batchId: string;
     readonly rateLimitAttempt?: number;
     readonly retryDueBlocked?: boolean;
@@ -1348,10 +1392,31 @@ export class CompanyRecrawlService {
   }): Promise<RecrawlCompanyResult> {
     const { target, batchId, dryRun, sourceSet } = ctx;
     const microusdBefore = ctx.costTracker.currentMicrousd;
-    const sourceOutcomes: RecrawlSourceOutcome[] = [];
+    const sourceOutcomes: RecrawlSourceOutcome[] = [...ctx.attempt.confirmed.values()];
+    const pending = new Set<string>();
+    const claimStage = (stage: string) => {
+      if (ctx.attempt.confirmed.has(stage)) return false;
+      if (ctx.pauseCtrl.checkStopReason()) throw new Error('RECRAWL_PAUSED');
+      ctx.attempt.record(stage, null);
+      pending.add(stage);
+      return true;
+    };
+    const settleStage = (stage: string, outcome: RecrawlSourceOutcome) => {
+      const partial = outcome.succeeded && !!(outcome.errorCode ||
+        (outcome.skippedReason && !['empty', 'miss'].includes(outcome.skippedReason)));
+      const receipt = { ...outcome, stage, ...(partial ? { partial: true } : {}) };
+      ctx.attempt.record(stage, receipt);
+      pending.delete(stage);
+      sourceOutcomes.push(receipt);
+    };
     let objectiveProfileReused = false;
+    const writes = new ContactWrites();
     let contactsCreated = 0;
     let contactsMerged = 0;
+    let contactsModified = 0;
+    let existingOnly = 0;
+    let newContactChannels = 0;
+    let contactsVisible: number | null = null;
     let contactsSkippedSuppressed = 0;
     let channelsWritten = 0;
     let rawRejected = 0;
@@ -1368,17 +1433,19 @@ export class CompanyRecrawlService {
       rateLimitAttempt?: number;
     }): RecrawlCompanyResult => ({
       ts: new Date().toISOString(),
-      batchId,
+      batchId, inputDigest: ctx.inputDigest, attemptId: ctx.attempt.attemptId,
       workspaceId: target.workspaceId,
       companyId: target.companyId,
       domain: partial.domain,
       country: partial.country,
-      status: partial.status,
-      skipReason: partial.skipReason,
+      status: pending.size ? 'needs_reconciliation' : partial.status,
+      skipReason: pending.size ? 'unconfirmed_stage_receipt' : partial.skipReason,
+      ...(pending.size || ctx.attempt.unknown.length
+        ? { pendingStages: [...pending, ...ctx.attempt.unknown] } : {}),
       objectiveProfileReused,
       fieldsBackfilled: partial.fieldsBackfilled ?? [],
       contactsCreated,
-      contactsMerged,
+      contactsMerged, contactsModified, existingOnly, newContactChannels, contactsVisible,
       contactsSkippedSuppressed,
       channelsWritten,
       rawRejected,
@@ -1392,8 +1459,26 @@ export class CompanyRecrawlService {
         : {}),
     });
 
+    if (ctx.attempt.unknown.length) {
+      return makeResult({
+        status: 'needs_reconciliation', skipReason: 'unconfirmed_stage_receipt',
+        domain: target.domain ?? null, country: target.country ?? null, errorCode: 'RECRAWL_RECEIPT_UNKNOWN',
+      });
+    }
+    const leadFilter = recrawlLeadFilter(ctx.leadScope);
+    const lead = {
+      ...(target.leadId ? { id: target.leadId } : {}),
+      ...(target.icpId ? { icpId: target.icpId } : {}),
+    };
+    const eligible = async (tx: Prisma.TransactionClient) =>
+      (!leadFilter && !target.leadId && !target.icpId) || !!await tx.canonicalCompany.findFirst({
+      where: { id: target.companyId, workspaceId: target.workspaceId,
+        leads: { some: { ...leadFilter?.leads.some, ...lead } } }, select: { id: true },
+    });
+
     // Step 1: Workspace-scoped precheck inside `withWorkspace` (`app_user` + `FORCE RLS`).
     const precheck = await this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) => {
+      if (!await eligible(tx)) return { kind: 'ineligible' as const };
       const snapshot = await this.loadCompanySnapshotInTx(tx, target.workspaceId, target.companyId);
       if (!snapshot) return { kind: 'not_found' as const };
       const allowed = dryRun
@@ -1440,6 +1525,10 @@ export class CompanyRecrawlService {
       };
     });
 
+    if (precheck.kind === 'ineligible') {
+      return makeResult({ status: 'skipped_no_source', skipReason: 'lead_no_longer_eligible',
+        domain: target.domain ?? null, country: target.country ?? null });
+    }
     if (precheck.kind === 'not_found') {
       return makeResult({
         status: 'skipped_not_found',
@@ -1505,13 +1594,11 @@ export class CompanyRecrawlService {
       });
     }
 
-    const companyRunId =
-      ctx.rateLimitAttempt && ctx.rateLimitAttempt > 0
-        ? `recrawl:${batchId}:${target.companyId}:rl${ctx.rateLimitAttempt}`
-        : `recrawl:${batchId}:${target.companyId}`;
+    const companyRunId = recrawlCompanyRunId(batchId, target.companyId, ctx.attempt.attemptId);
     const lawfulBasis = resolveLawfulBasisFromEnvOrConfig(batchId, ctx.env, precheck.dmConfig);
     const authorizeExternalAction = () =>
-      this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
+      this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) =>
+        !ctx.pauseCtrl.checkStopReason() && await eligible(tx) &&
         companyMayUseExternalProcessing(tx, target.workspaceId, target.companyId),
       );
 
@@ -1529,8 +1616,9 @@ export class CompanyRecrawlService {
     try {
 
       // Step 2: Associated historical source refreshes (`directory`, `ted`, `openfda`).
-      if (sourceSet.has('directory')) {
+      if (sourceSet.has('directory') && claimStage('refresh:directory')) {
         const dirRes = await refreshLinkedDirectorySources({
+          writes,
           appPrisma: this.deps.appPrisma,
           broker: ctx.guardedBroker,
           workspaceId: target.workspaceId,
@@ -1550,8 +1638,11 @@ export class CompanyRecrawlService {
         rawSqlValidationRejected += dirRes.rawSqlValidationRejected;
         contactsCreated += dirRes.contactsCreated;
         contactsMerged += dirRes.contactsMerged;
+        contactsModified += dirRes.contactsModified ?? 0;
+        existingOnly += dirRes.existingOnly ?? 0;
+        newContactChannels += dirRes.newContactChannels ?? 0;
         channelsWritten += dirRes.channelsWritten;
-        sourceOutcomes.push({
+        settleStage('refresh:directory', {
           source: 'directory',
           attempted: dirRes.attempted,
           succeeded: dirRes.succeeded,
@@ -1564,7 +1655,7 @@ export class CompanyRecrawlService {
         if (aborted) return aborted;
       }
 
-      if (sourceSet.has('ted')) {
+      if (sourceSet.has('ted') && claimStage('refresh:ted')) {
         const tedRes = await refreshLinkedTedSource({
           appPrisma: this.deps.appPrisma,
           broker: ctx.guardedBroker,
@@ -1577,7 +1668,7 @@ export class CompanyRecrawlService {
         });
         rawRejected += tedRes.rawRejected;
         rawSqlValidationRejected += tedRes.rawSqlValidationRejected;
-        sourceOutcomes.push({
+        settleStage('refresh:ted', {
           source: 'ted',
           attempted: tedRes.attempted,
           succeeded: tedRes.succeeded,
@@ -1590,7 +1681,7 @@ export class CompanyRecrawlService {
         if (aborted) return aborted;
       }
 
-      if (sourceSet.has('openfda')) {
+      if (sourceSet.has('openfda') && claimStage('refresh:openfda')) {
         const fdaRes = await refreshLinkedOpenFdaSource({
           appPrisma: this.deps.appPrisma,
           broker: ctx.guardedBroker,
@@ -1603,7 +1694,7 @@ export class CompanyRecrawlService {
         });
         rawRejected += fdaRes.rawRejected;
         rawSqlValidationRejected += fdaRes.rawSqlValidationRejected;
-        sourceOutcomes.push({
+        settleStage('refresh:openfda', {
           source: 'openfda',
           attempted: fdaRes.attempted,
           succeeded: fdaRes.succeeded,
@@ -1619,10 +1710,10 @@ export class CompanyRecrawlService {
       let l1PrefetchedHomepage: PrefetchedHomepageResult | undefined;
 
       // Step 3: Website objective profile extraction + single-path #1345 F1 4-tier promotion (zero-PII domain cache).
-      if (sourceSet.has('website')) {
+      if (sourceSet.has('website') && claimStage('refresh:website')) {
         const normDomain = before.domain ? normalizeDomain(before.domain) : null;
         if (!normDomain) {
-          sourceOutcomes.push({
+          settleStage('refresh:website', {
             source: 'website',
             attempted: false,
             succeeded: false,
@@ -1849,7 +1940,7 @@ export class CompanyRecrawlService {
             const publishedFailed =
               Boolean(persistOutcome?.publishedNumbersRetryPending) ||
               (persistOutcome?.publishedNumbersFailed ?? 0) > 0;
-            sourceOutcomes.push({
+            settleStage('refresh:website', {
               source: 'website',
               attempted: true,
               succeeded: !publishedFailed,
@@ -1863,7 +1954,7 @@ export class CompanyRecrawlService {
             });
           } else {
             const infraErr = ctx.guardedBroker.getInfraUnavailableError();
-            sourceOutcomes.push({
+            settleStage('refresh:website', {
               source: 'website',
               attempted: true,
               succeeded: false,
@@ -1908,7 +1999,12 @@ export class CompanyRecrawlService {
           for (const provider of enrichSetup.routed) {
             const abortedBefore = checkInfraAbort();
             if (abortedBefore) return abortedBefore;
-            if (!(await authorizeExternalAction())) break;
+            if (!(await authorizeExternalAction())) {
+              return makeResult({ status: 'incomplete', skipReason: 'external_processing_stopped',
+                domain: before.domain, country: before.country, errorCode: 'EXTERNAL_PROCESSING_STOPPED' });
+            }
+            const stage = 'enrichment:' + provider.key;
+            if (!claimStage(stage)) continue;
             try {
               const snapWebOrigins = readCompanyWebOrigins(enrichSetup.snap.attributes);
               const res = await provider.enrichCompany(
@@ -1950,7 +2046,7 @@ export class CompanyRecrawlService {
                   }),
                 );
               }
-              sourceOutcomes.push({
+              settleStage(stage, {
                 source: provider.key,
                 attempted: true,
                 succeeded: stored,
@@ -1964,7 +2060,7 @@ export class CompanyRecrawlService {
                 isRecrawlInfraUnavailableError(error)
               ) {
                 if (isRecrawlInfraUnavailableError(error)) {
-                  sourceOutcomes.push({
+                  settleStage(stage, {
                     source: provider.key,
                     attempted: true,
                     succeeded: false,
@@ -1973,7 +2069,7 @@ export class CompanyRecrawlService {
                 }
                 throw error;
               }
-              sourceOutcomes.push({
+              settleStage(stage, {
                 source: provider.key,
                 attempted: true,
                 succeeded: false,
@@ -1998,11 +2094,24 @@ export class CompanyRecrawlService {
       if (requestedContacts.length > 0) {
         const abortedBeforeContacts = checkInfraAbort();
         if (abortedBeforeContacts) return abortedBeforeContacts;
-        const availableContactAdapters = await this.deps.appPrisma.withWorkspace(
+        const routedContacts = await this.deps.appPrisma.withWorkspace(
           target.workspaceId,
           (tx) => ctx.filteredProviders.routeContactDiscovery(tx as never),
         );
+        const availableContactAdapters = routedContacts.filter(adapter =>
+          !ctx.attempt.confirmed.has('contact:' + adapter.key));
         if (availableContactAdapters.length > 0) {
+          const providers = new Proxy(ctx.filteredProviders, {
+            get(target, prop) {
+              if (prop === 'routeContactDiscovery') {
+                return async (db: Parameters<DiscoveryProviderRegistry['routeContactDiscovery']>[0]) =>
+                  (await target.routeContactDiscovery(db)).filter(adapter =>
+                    availableContactAdapters.some(current => current.key === adapter.key));
+              }
+              const value: unknown = Reflect.get(target, prop);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
           const binding = {
             authorityId: randomUUID(),
             scopeKey: target.workspaceId,
@@ -2013,27 +2122,22 @@ export class CompanyRecrawlService {
             scopeKey: binding.scopeKey,
             accountKey: binding.accountKey,
           });
-          ctx.contactOutcomesByCompany.set(target.companyId, []);
+          const contactKey = `${target.workspaceId}:${target.companyId}`;
+          ctx.contactOutcomesByCompany.set(contactKey, []);
           try {
-            const beforeContactIds = await this.deps.appPrisma.withWorkspace(
-              target.workspaceId,
-              async (tx) => {
-                const rows = await tx.canonicalContact.findMany({
-                  where: { workspaceId: target.workspaceId, companyId: target.companyId },
-                  select: { id: true },
-                });
-                return new Set(rows.map((r) => r.id));
-              },
-            );
+            for (const adapter of availableContactAdapters) claimStage('contact:' + adapter.key);
             const contactRes = await discoverContactsCore(
               {
                 prisma: this.deps.appPrisma,
-                providers: ctx.filteredProviders,
+                providers,
                 budgetStore: ctx.budgetStore,
               },
               {
+                writes,
                 workspaceId: target.workspaceId,
                 companyId: target.companyId,
+                ...(target.leadId ? { leadId: target.leadId } : {}),
+                ...(target.icpId ? { icpId: target.icpId } : {}),
                 lawfulBasis,
                 binding,
                 ingestionBatchId: batchId,
@@ -2047,23 +2151,30 @@ export class CompanyRecrawlService {
                 },
               },
             );
-            const newContacts = contactRes.contacts.filter((c) => !beforeContactIds.has(c.id));
-            const existingTouched = contactRes.contacts.length - newContacts.length;
-            contactsCreated += newContacts.length;
-            contactsMerged += Math.max(0, existingTouched);
+            // Directory cards and provider lookups can update the same person.
+            const delta = writes.summary(contactRes.writeDelta.visible);
+            contactsCreated = delta.created;
+            contactsMerged = delta.merged;
+            contactsModified = delta.modified;
+            existingOnly = delta.existingOnly;
+            newContactChannels = delta.newChannels;
+            contactsVisible = delta.visible;
             contactsSkippedSuppressed += contactRes.skippedSuppressed;
 
-            const observedOutcomes = ctx.contactOutcomesByCompany.get(target.companyId) ?? [];
+            const observedOutcomes = ctx.contactOutcomesByCompany.get(contactKey) ?? [];
             const observedBySource = new Map<string, RecrawlSourceOutcome>();
             for (const item of observedOutcomes) {
               observedBySource.set(item.source, item);
             }
             for (const adapter of availableContactAdapters) {
               const observed = observedBySource.get(adapter.key);
-              if (observed) {
+              if (observed?.errorCode === 'contact_receipt_unknown') {
+                // The core may have stopped waiting on an in-flight source. Its claim stays open.
                 sourceOutcomes.push(observed);
+              } else if (observed) {
+                settleStage('contact:' + adapter.key, observed);
               } else {
-                sourceOutcomes.push({
+                settleStage('contact:' + adapter.key, {
                   source: adapter.key,
                   attempted: false,
                   succeeded: false,
@@ -2080,29 +2191,11 @@ export class CompanyRecrawlService {
                 country: before.country,
               });
             }
-            const observedOutcomes = ctx.contactOutcomesByCompany.get(target.companyId) ?? [];
-            const observedBySource = new Map<string, RecrawlSourceOutcome>();
-            for (const item of observedOutcomes) {
-              observedBySource.set(item.source, item);
-            }
-            const fallbackErrCode = isRecrawlInfraUnavailableError(error)
-              ? 'RATE_LIMIT_STORE_UNAVAILABLE'
-              : error instanceof Error
-                ? error.name
-                : 'contact_discovery_failed';
-            for (const adapter of availableContactAdapters) {
-              sourceOutcomes.push(
-                observedBySource.get(adapter.key) ?? {
-                  source: adapter.key,
-                  attempted: true,
-                  succeeded: false,
-                  errorCode: fallbackErrCode,
-                },
-              );
-            }
-            if (isRecrawlInfraUnavailableError(error)) throw error;
+            // An adapter response alone does not establish that its transaction committed.
+            // Keep unmatched claims pending until their durable receipts have been checked.
+            throw error;
           } finally {
-            ctx.contactOutcomesByCompany.delete(target.companyId);
+            ctx.contactOutcomesByCompany.delete(contactKey);
             await ctx.budgetStore
               .close({ workspaceId: target.workspaceId, accountKey: companyRunId, force: true })
               .catch(() => undefined);
@@ -2115,55 +2208,37 @@ export class CompanyRecrawlService {
       const after = await this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
         this.loadCompanySnapshotInTx(tx, target.workspaceId, target.companyId),
       );
-      const fieldsBackfilled = after ? diffBackfilledFields(before, after) : [];
-      if (after && after.channelCount > before.channelCount) {
-        channelsWritten = Math.max(channelsWritten, after.channelCount - before.channelCount);
+      if (after && contactsVisible === null && sourceOutcomes.some(s => s.source === 'directory' && s.attempted)) {
+        // Directory materialization can be the only contact stage. Use the same visibility
+        // and access audit as the contact core, without interpreting readback as a write.
+        contactsVisible = await this.deps.appPrisma.withWorkspace(target.workspaceId, async tx => {
+          const contacts = await readAndAuditContactDiscovery(tx, {
+            workspaceId: target.workspaceId, companyId: target.companyId, lawfulBasis,
+            audit: { actorId: `recrawl:${batchId}`, actorKind: 'system', purpose: 'contact_discovery',
+              correlationId: companyRunId },
+          });
+          return contacts.length;
+        });
       }
+      const fieldsBackfilled = after ? diffBackfilledFields(before, after) : [];
+      if (after) channelsWritten = Math.max(0, after.channelCount - before.channelCount);
 
       const infraErr = ctx.guardedBroker.getInfraUnavailableError();
-      const attemptedOutcomes = sourceOutcomes.filter((s) => s.attempted);
-      const succeededOutcomes = attemptedOutcomes.filter((s) => s.succeeded);
-      const hardErrorOutcomes = attemptedOutcomes.filter((s) => !s.succeeded && Boolean(s.errorCode));
-      const websiteOutcome = sourceOutcomes.find((s) => s.source === 'website');
-
-      let finalStatus: RecrawlCompanyStatus = 'completed';
-      let finalErrorCode: string | null = null;
-      if (infraErr && hardErrorOutcomes.length > 0) {
-        finalStatus = 'failed';
-        finalErrorCode = 'RATE_LIMIT_STORE_UNAVAILABLE';
-      } else if (
-        attemptedOutcomes.length > 0 &&
-        succeededOutcomes.length === 0 &&
-        hardErrorOutcomes.length > 0
-      ) {
-        finalStatus = 'failed';
-        finalErrorCode = hardErrorOutcomes[0]!.errorCode ?? 'all_sources_failed';
-      } else if (websiteOutcome && websiteOutcome.attempted && !websiteOutcome.succeeded) {
-        finalStatus = 'incomplete';
-        finalErrorCode = websiteOutcome.errorCode ?? 'website_failed';
-      } else if (
-        attemptedOutcomes.length > 0 &&
-        hardErrorOutcomes.length > 0 &&
-        hardErrorOutcomes.length / attemptedOutcomes.length >= 0.5 &&
-        fieldsBackfilled.length === 0 &&
-        contactsCreated === 0 &&
-        contactsMerged === 0 &&
-        channelsWritten === 0
-      ) {
-        finalStatus = 'incomplete';
-        finalErrorCode = hardErrorOutcomes[0]!.errorCode ?? 'majority_sources_failed';
-      }
-
+      const settlement = settleRecrawlSources(sourceOutcomes, !!infraErr);
       return makeResult({
-        status: finalStatus,
-        skipReason: null,
+        status: settlement.status,
+        skipReason: settlement.status === 'skipped_no_source' ? 'no_applicable_source' : null,
         domain: after?.domain ?? before.domain,
         country: after?.country ?? before.country,
         fieldsBackfilled,
-        errorCode: finalErrorCode,
+        errorCode: settlement.errorCode,
       });
     } catch (error) {
       if (isCrawlRateLimitDeferredError(error)) {
+        for (const stage of pending) {
+          settleStage(stage, { source: stage.split(':')[1]!, attempted: false, succeeded: false,
+            skippedReason: 'rate_limit_deferred' });
+        }
         return makeResult({
           status: 'rate_limit_deferred',
           skipReason: 'rate_limit_deferred',
@@ -2195,6 +2270,7 @@ export class CompanyRecrawlService {
 
   private buildSummary(args: {
     readonly batchId: string;
+    readonly inputDigest: string;
     readonly mode: 'dry_run' | 'execute';
     readonly startedAt: string;
     readonly stopReason: RecrawlStopReason;
@@ -2216,6 +2292,9 @@ export class CompanyRecrawlService {
         successes: number;
         failures: number;
         skipped: number;
+        empty: number;
+        partial: number;
+        byReason: Record<string, number>;
         rawRejected: number;
         rawSqlValidationRejected: number;
       }
@@ -2228,6 +2307,10 @@ export class CompanyRecrawlService {
     let fieldsBackfilledTotal = 0;
     let contactsCreated = 0;
     let contactsMerged = 0;
+    let contactsModified = 0;
+    let existingOnly = 0;
+    let newContactChannels = 0;
+    let contactsVisible: number | null = null;
     let contactsSkippedSuppressed = 0;
     let channelsWritten = 0;
     let rawRejectedTotal = 0;
@@ -2249,13 +2332,19 @@ export class CompanyRecrawlService {
       }
       contactsCreated += r.contactsCreated;
       contactsMerged += r.contactsMerged;
+      contactsModified += r.contactsModified;
+      existingOnly += r.existingOnly;
+      newContactChannels += r.newContactChannels;
+      if (r.contactsVisible !== null) contactsVisible = (contactsVisible ?? 0) + r.contactsVisible;
       contactsSkippedSuppressed += r.contactsSkippedSuppressed;
       channelsWritten += r.channelsWritten;
       rawRejectedTotal += r.rawRejected;
       rawSqlValidationRejectedTotal += r.rawSqlValidationRejected;
 
       for (const s of r.sources) {
+        if (s.replayed) continue;
         const bucket = sourceBuckets.get(s.source) ?? {
+          empty: 0, partial: 0, byReason: {} as Record<string, number>,
           attempts: 0,
           successes: 0,
           failures: 0,
@@ -2263,9 +2352,13 @@ export class CompanyRecrawlService {
           rawRejected: 0,
           rawSqlValidationRejected: 0,
         };
+        const reason = s.errorCode ?? s.skippedReason;
+        if (reason) bucket.byReason[reason] = (bucket.byReason[reason] ?? 0) + 1;
         if (s.attempted) {
           bucket.attempts += 1;
-          if (s.succeeded) bucket.successes += 1;
+          if (s.partial) bucket.partial += 1;
+          else if (s.succeeded) bucket.successes += 1;
+          else if (reason === 'empty' || reason === 'miss') bucket.empty += 1;
           else bucket.failures += 1;
         } else {
           bucket.skipped += 1;
@@ -2280,7 +2373,7 @@ export class CompanyRecrawlService {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([source, b]) => ({
         source,
-        attempts: b.attempts,
+        attempts: b.attempts, empty: b.empty, partial: b.partial, byReason: b.byReason,
         successes: b.successes,
         failures: b.failures,
         skipped: b.skipped,
@@ -2290,11 +2383,15 @@ export class CompanyRecrawlService {
       }));
 
     return {
-      batchId: args.batchId,
+      batchId: args.batchId, inputDigest: args.inputDigest,
+      needsReconciliation: args.results.filter(r => r.status === 'needs_reconciliation').length,
+      unattempted: args.totalTargets - args.results.length,
       mode: args.mode,
       startedAt: args.startedAt,
       finishedAt: new Date().toISOString(),
-      stopReason: args.stopReason,
+      stopReason: args.stopReason === 'completed' && args.mode === 'execute' &&
+        args.results.some(r => ['incomplete', 'failed', 'rate_limit_deferred', 'needs_reconciliation'].includes(r.status))
+        ? 'incomplete' : args.stopReason,
       sources: args.sources,
       allowPaidSources: args.allowPaidSources,
       totalTargets: args.totalTargets,
@@ -2308,7 +2405,7 @@ export class CompanyRecrawlService {
       fieldsBackfilledTotal,
       fieldsBackfilledByField,
       contactsCreated,
-      contactsMerged,
+      contactsMerged, contactsModified, existingOnly, newContactChannels, contactsVisible,
       contactsSkippedSuppressed,
       channelsWritten,
       rawRejectedTotal,

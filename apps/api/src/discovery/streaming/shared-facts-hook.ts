@@ -1,3 +1,4 @@
+import { sharedFactCurrent } from '../shared-pool-evidence';
 import { HARRIER_EMBEDDING_MODEL, type EmbeddingsClient } from '../../infra-clients/embeddings.client';
 import type { EntityGraphQueryEmbedding } from '../../shared-facts/entity-graph-types';
 import type { SalesHomepage } from '../../shared-facts/website-sales-evidence';
@@ -410,18 +411,15 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     normalizedDomain: string,
     nowMs: number,
   ): Promise<{ green: GreenCompanyFact; entity: EntityGraphFact | null } | null> {
-    if (this.dedicatedEntityGraphRepo) {
-      try {
-        const entity = await this.entityGraphRepo.getByDomain(normalizedDomain, { nowMs, includeExpired: true });
-        if (entity) return { green: entityGraphFactToGreenCompanyFact(entity), entity };
-      } catch {
-        // Degrade smoothly to fallback store.
-      }
+    const entity = await this.entityGraphRepo.getByDomain(normalizedDomain, { nowMs, includeExpired: true }).catch(() => null);
+    const active = entity && sharedFactCurrent(entity, nowMs) ? entity : null;
+    if (this.dedicatedEntityGraphRepo && active) {
+      return { green: entityGraphFactToGreenCompanyFact(active), entity: active };
     }
     const green = await this.factStore.get(normalizedDomain, nowMs);
-    if (!green) return null;
-    const entity = await this.entityGraphRepo.getByDomain(normalizedDomain, { nowMs, includeExpired: true }).catch(() => null);
-    return { green, entity };
+    if (!green || !sharedFactCurrent(green, nowMs)) return null;
+    // Do not attribute an independent fallback observation to an older graph revision.
+    return { green, entity: active?.observedAt === green.observedAt && active.sourceKind === green.sourceKind ? active : null };
   }
 
   async lookupL1PreFetch(input: {

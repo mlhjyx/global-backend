@@ -15,7 +15,8 @@
  * 示例：
  *   cd apps/api
  *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --dry-run
- *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --concurrency 2 --checkpoint-file /global/local-config/state/recrawl-canary.jsonl --execute
+ *   # 传入预演的 inputDigest 可锁定原目标。续跑请沿用同一 batchId 与筛选参数。
+ *   node --import tsx scripts/recrawl-existing-companies.mts --workspace-id <uuid> --input-digest <sha256> --batch-id <batch> --concurrency 2 --checkpoint-file /global/local-config/state/recrawl-canary.jsonl --execute
  */
 import 'dotenv/config';
 process.umask(0o077);
@@ -38,6 +39,7 @@ import {
   FREE_RECRAWL_SOURCE_KEYS,
   MAX_RECRAWL_CONCURRENCY,
   resolveRecrawlSources,
+  recrawlLeadFilter,
   type RecrawlTargetCompany,
 } from '../src/discovery/recrawl/recrawl-types';
 import { destroySharedGenericOperationArtifactStores } from '../src/durable-results/artifact/generic-operation-artifact.runtime';
@@ -91,6 +93,7 @@ export interface RecrawlCliArgs {
   readonly includeChinesePeers: boolean;
   readonly json: boolean;
   readonly batchId: string | null;
+  readonly inputDigest?: string;
 }
 
 export function resolveDefaultRecrawlCheckpointPath(
@@ -119,19 +122,22 @@ function readFlagValues(argv: readonly string[], name: string): string[] {
     const arg = argv[i]!;
     if (arg === `--${name}`) {
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (!next?.trim() || next.startsWith('--')) {
         throw new Error(`--${name} requires a value`);
       }
       out.push(next);
       i += 1;
     } else if (arg.startsWith(prefix)) {
-      out.push(arg.slice(prefix.length));
+      const value = arg.slice(prefix.length).trim();
+      if (!value) throw new Error(`--${name} requires a value`);
+      out.push(value);
     }
   }
   return out;
 }
 
 function splitCsvValues(values: readonly string[]): string[] {
+  if (values.some(v => v.split(',').some(item => !item.trim()))) throw new Error('Empty list item');
   return values
     .flatMap((v) => v.split(','))
     .map((s) => s.trim())
@@ -142,6 +148,29 @@ export function parseRecrawlCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
 ): RecrawlCliArgs {
+  if (argv.some(arg => /^--max-(?:paid-)?cost-usd(?:=|$)/u.test(arg))) {
+    throw new Error('The recrawl USD cap flags have been retired. Use --max-companies to scope the batch.');
+  }
+
+  const flags = new Set(['execute', 'dry-run', 'allow-paid-sources', 'force', 'retry-due-blocked',
+    'include-cn-peers', 'buyer-only', 'json']);
+  const options = new Set(['fit-verdicts', 'queues', 'company-ids-file', 'workspace-id', 'exclude-workspace-ids',
+    'sources', 'concurrency', 'max-companies', 'anomaly-window', 'anomaly-threshold', 'checkpoint-file',
+    'pause-file', 'batch-id', 'input-digest']);
+  const seen = new Set<string>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const name = arg.slice(2).split('=')[0]!;
+    if (arg.startsWith('--') && options.has(name)) {
+      if (seen.has(name) && !['workspace-id', 'exclude-workspace-ids', 'fit-verdicts', 'queues', 'sources'].includes(name)) {
+        throw new Error(`Repeated --${name}`);
+      }
+      seen.add(name);
+      if (!arg.includes('=')) i++;
+    } else if (!arg.startsWith('--') || !flags.has(arg.slice(2))) {
+      throw new Error('Unknown recrawl argument');
+    }
+  }
   const execute = argv.includes('--execute');
   const explicitDryRun = argv.includes('--dry-run');
   if (execute && explicitDryRun) {
@@ -181,11 +210,11 @@ export function parseRecrawlCliArgs(
   const companyIdsFiles = readFlagValues(argv, 'company-ids-file');
   const companyIdsFile = companyIdsFiles.at(-1) ?? null;
 
-  const workspaceIds = splitCsvValues(readFlagValues(argv, 'workspace-id'));
+  const workspaceIds = splitCsvValues(readFlagValues(argv, 'workspace-id')).map(id => id.toLowerCase());
   for (const id of workspaceIds) {
     if (!UUID_RE.test(id)) throw new Error(`Invalid --workspace-id UUID: ${id}`);
   }
-  const excludeWorkspaceIds = splitCsvValues(readFlagValues(argv, 'exclude-workspace-ids'));
+  const excludeWorkspaceIds = splitCsvValues(readFlagValues(argv, 'exclude-workspace-ids')).map(id => id.toLowerCase());
   for (const id of excludeWorkspaceIds) {
     if (!UUID_RE.test(id)) throw new Error(`Invalid --exclude-workspace-ids UUID: ${id}`);
   }
@@ -198,7 +227,7 @@ export function parseRecrawlCliArgs(
 
   const rawConc = readFlagValues(argv, 'concurrency').at(-1);
   const concurrency =
-    rawConc !== undefined ? Number.parseInt(rawConc, 10) : DEFAULT_RECRAWL_CONCURRENCY;
+    rawConc !== undefined ? Number(rawConc) : DEFAULT_RECRAWL_CONCURRENCY;
   if (
     !Number.isInteger(concurrency) ||
     concurrency < 1 ||
@@ -209,19 +238,15 @@ export function parseRecrawlCliArgs(
 
   const rawMaxCompanies = readFlagValues(argv, 'max-companies').at(-1);
   const maxCompanies =
-    rawMaxCompanies !== undefined ? Number.parseInt(rawMaxCompanies, 10) : null;
-  if (maxCompanies !== null && (!Number.isInteger(maxCompanies) || maxCompanies < 1)) {
+    rawMaxCompanies !== undefined ? Number(rawMaxCompanies) : null;
+  if (maxCompanies !== null && (!Number.isSafeInteger(maxCompanies) || maxCompanies < 1)) {
     throw new Error('--max-companies must be a positive integer');
-  }
-
-  if (argv.some(arg => /^--max-(?:paid-)?cost-usd(?:=|$)/u.test(arg))) {
-    throw new Error('The recrawl USD cap flags have been retired. Use --max-companies to scope the batch.');
   }
 
   const rawAnomalyWindow = readFlagValues(argv, 'anomaly-window').at(-1);
   const anomalyWindowSize =
     rawAnomalyWindow !== undefined
-      ? Number.parseInt(rawAnomalyWindow, 10)
+      ? Number(rawAnomalyWindow)
       : DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE;
   if (!Number.isInteger(anomalyWindowSize) || anomalyWindowSize < 1) {
     throw new Error('--anomaly-window must be a positive integer');
@@ -230,7 +255,7 @@ export function parseRecrawlCliArgs(
   const rawAnomalyRate = readFlagValues(argv, 'anomaly-threshold').at(-1);
   const anomalyFailureRateThreshold =
     rawAnomalyRate !== undefined
-      ? Number.parseFloat(rawAnomalyRate)
+      ? Number(rawAnomalyRate)
       : DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE;
   if (
     !Number.isFinite(anomalyFailureRateThreshold) ||
@@ -244,7 +269,11 @@ export function parseRecrawlCliArgs(
     readFlagValues(argv, 'checkpoint-file').at(-1) ??
     resolveDefaultRecrawlCheckpointPath(env);
   const pauseFile = readFlagValues(argv, 'pause-file').at(-1) ?? `${checkpointFile}.pause`;
-  const batchId = readFlagValues(argv, 'batch-id').at(-1) ?? null;
+  const batchId = readFlagValues(argv, 'batch-id').at(-1)?.trim() ?? null;
+  const inputDigest = readFlagValues(argv, 'input-digest').at(-1)?.trim().toLowerCase();
+  if (inputDigest !== undefined && !/^[0-9a-f]{64}$/u.test(inputDigest)) {
+    throw new Error('Invalid --input-digest SHA-256');
+  }
 
   return {
     dryRun,
@@ -267,6 +296,7 @@ export function parseRecrawlCliArgs(
     includeChinesePeers,
     json,
     batchId,
+    inputDigest,
   };
 }
 
@@ -282,38 +312,41 @@ export function loadCompanyIdSpecFromFile(filePath: string): {
     if (!Array.isArray(parsed)) {
       throw new Error('--company-ids-file JSON must be an array');
     }
-    items = parsed
-      .map((entry) => {
-        if (typeof entry === 'string') return entry.trim();
-        if (entry && typeof entry === 'object') {
-          const rec = entry as Record<string, unknown>;
-          if (typeof rec.workspaceId === 'string' && typeof rec.companyId === 'string') {
-            return `${rec.workspaceId.trim()}:${rec.companyId.trim()}`;
+    items = parsed.map((entry) => {
+      if (typeof entry === 'string' && entry.trim()) return entry.trim();
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        const company = rec.companyId ?? rec.id;
+        if (typeof company === 'string' && UUID_RE.test(company.trim()) &&
+            !(rec.id !== undefined && rec.companyId !== undefined && rec.id !== rec.companyId)) {
+          if (!('workspaceId' in rec)) return company.trim();
+          if (typeof rec.workspaceId === 'string' && UUID_RE.test(rec.workspaceId.trim())) {
+            return `${rec.workspaceId.trim()}:${company.trim()}`;
           }
-          if (typeof rec.id === 'string') return rec.id.trim();
         }
-        return '';
-      })
-      .filter(Boolean);
+      }
+      throw new Error('Invalid --company-ids-file entry');
+    });
   } else {
     items = raw
+      .replace(/#.*$/gmu, '')
       .split(/[\r\n,]+/u)
-      .map((line) => line.replace(/#.*$/u, '').trim())
+      .map((line) => line.trim())
       .filter(Boolean);
   }
 
   const scoped: Array<{ readonly workspaceId: string; readonly companyId: string }> = [];
   const bareIds: string[] = [];
-  for (const token of items) {
+  for (const token of items.map(item => item.toLowerCase())) {
     if (token.includes(':')) {
       const [wsId, compId] = token.split(':').map((s) => s.trim());
-      if (!wsId || !compId || !UUID_RE.test(wsId) || !UUID_RE.test(compId)) {
-        throw new Error(`Invalid workspaceId:companyId entry in --company-ids-file: ${token}`);
+      if (token.split(':').length !== 2 || !wsId || !compId || !UUID_RE.test(wsId) || !UUID_RE.test(compId)) {
+        throw new Error('Invalid workspaceId:companyId entry in --company-ids-file');
       }
       scoped.push({ workspaceId: wsId, companyId: compId });
     } else {
       if (!UUID_RE.test(token)) {
-        throw new Error(`Invalid company UUID in --company-ids-file: ${token}`);
+        throw new Error('Invalid company UUID in --company-ids-file');
       }
       bareIds.push(token);
     }
@@ -326,131 +359,72 @@ async function resolveTargets(
   appPrisma: PrismaService,
   opsPrisma: PrismaClient | null,
 ): Promise<RecrawlTargetCompany[]> {
-  const fileSpec = args.companyIdsFile
-    ? loadCompanyIdSpecFromFile(args.companyIdsFile)
-    : { scoped: [], bareIds: [] };
+  const fileSpec = args.companyIdsFile === null ? null : loadCompanyIdSpecFromFile(args.companyIdsFile);
   const excludeSet = new Set(args.excludeWorkspaceIds);
+  const workspaces = new Set(args.workspaceIds);
+  const ids = new Map<string, Set<string>>();
   const rows: RecrawlTargetCompany[] = [];
-  const seen = new Set<string>();
-  const pushTarget = (t: RecrawlTargetCompany) => {
-    if (excludeSet.has(t.workspaceId)) return;
-    if (args.workspaceIds.length > 0 && !args.workspaceIds.includes(t.workspaceId)) return;
-    const key = `${t.workspaceId}:${t.companyId}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    rows.push(t);
-  };
-
-  for (const item of fileSpec.scoped) {
-    pushTarget(item);
-  }
-
-  const leadFilter = (() => {
-    const clauses: Array<Record<string, unknown>> = [];
-    if (args.fitVerdicts.length > 0) {
-      clauses.push({ fitVerdict: { in: [...args.fitVerdicts] } });
+  if (fileSpec) {
+    if (fileSpec.bareIds.length && workspaces.size !== 1) {
+      throw new Error('Bare company IDs require exactly one explicit --workspace-id');
     }
-    if (args.queues.length > 0) {
-      clauses.push({ queue: { in: [...args.queues] } });
-      // 与 F9 Lead View Hygiene 一致：按队列筛选（非 sanctions_hold）且未显式给 fitVerdicts 时排除历史未判行（fitVerdict IS NULL）
-      if (args.fitVerdicts.length === 0 && !args.queues.includes('sanctions_hold')) {
-        clauses.push({ fitVerdict: { not: null } });
-      }
-    }
-    if (args.buyerOnly) {
-      // M4：严格限定 fitVerdict IN ('match','weak') AND queue IN ('recommended','needs_review')，
-      // 绝不重抓制裁冻结（sanctions_hold）、已禁联（suppressed）、已拒绝（rejected）及历史未判（fitVerdict IS NULL）线索。
-      clauses.push({
-        fitVerdict: { in: ['match', 'weak'] },
-        queue: { in: ['recommended', 'needs_review'] },
-      });
-    }
-    if (clauses.length === 0) return undefined;
-    return clauses.length === 1
-      ? { leads: { some: clauses[0]! } }
-      : { leads: { some: { AND: clauses } } };
-  })();
-
-  // If explicit workspace IDs are provided, enumerate strictly inside `withWorkspace` (`app_user` + RLS).
-  if (args.workspaceIds.length > 0) {
-    for (const workspaceId of args.workspaceIds) {
-      if (excludeSet.has(workspaceId)) continue;
-      const found = await appPrisma.withWorkspace(workspaceId, (tx) =>
-        tx.canonicalCompany.findMany({
-          where: {
-            workspaceId,
-            status: { not: 'SUPPRESSED' },
-            ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
-            ...(leadFilter ?? {}),
-          },
-          select: {
-            id: true,
-            workspaceId: true,
-            domain: true,
-            country: true,
-            ...(args.retryDueBlocked ? { attributes: true } : {}),
-          },
-          orderBy: [{ domain: 'asc' }, { id: 'asc' }],
-        }),
-      );
-      const nowMs = Date.now();
-      for (const row of found) {
-        if (args.retryDueBlocked) {
-          const webOrigins = readCompanyWebOrigins(
-            (row as { attributes?: unknown }).attributes,
-          );
-          if (!isWebOriginDueForBlockedRetry(webOrigins?.primary, nowMs)) continue;
-        }
-        pushTarget({
-          workspaceId: row.workspaceId,
-          companyId: row.id,
-          domain: row.domain,
-          country: row.country,
-        });
-      }
-    }
-  } else if (fileSpec.scoped.length === 0 || fileSpec.bareIds.length > 0) {
-    // Full multi-workspace enumeration uses read-only opsPrisma to list `(workspace_id, id)` targets;
-    // all subsequent tenant reads and writes still run inside `appPrisma.withWorkspace(workspaceId)`.
-    if (!opsPrisma) {
-      throw new Error(
-        'DATABASE_URL is required for cross-workspace target enumeration when --workspace-id is omitted',
-      );
-    }
+    const add = (workspaceId: string, companyId: string) => {
+      if (excludeSet.has(workspaceId) || (workspaces.size && !workspaces.has(workspaceId))) return;
+      const set = ids.get(workspaceId) ?? new Set<string>();
+      set.add(companyId);
+      ids.set(workspaceId, set);
+    };
+    for (const item of fileSpec.scoped) add(item.workspaceId, item.companyId);
+    for (const id of fileSpec.bareIds) add(args.workspaceIds[0]!, id);
+    if (!ids.size) return [];
+  } else if (!workspaces.size) {
+    if (!opsPrisma) throw new Error('DATABASE_URL required for workspace enumeration');
+    // Only workspace IDs cross the ops connection. Resolve every target through tenant RLS below.
     const found = await opsPrisma.canonicalCompany.findMany({
-      where: {
-        status: { not: 'SUPPRESSED' },
-        ...(excludeSet.size > 0 ? { workspaceId: { notIn: [...excludeSet] } } : {}),
-        ...(fileSpec.bareIds.length > 0 ? { id: { in: [...fileSpec.bareIds] } } : {}),
-        ...(leadFilter ?? {}),
-      },
-      select: {
-        id: true,
-        workspaceId: true,
-        domain: true,
-        country: true,
-        ...(args.retryDueBlocked ? { attributes: true } : {}),
-      },
-      // Group by domain so cross-workspace zero-PII objective profile cache hits consecutively.
-      orderBy: [{ domain: 'asc' }, { workspaceId: 'asc' }, { id: 'asc' }],
+      distinct: ['workspaceId'],
+      select: { workspaceId: true },
     });
-    const nowMs = Date.now();
-    for (const row of found) {
-      if (args.retryDueBlocked) {
-        const webOrigins = readCompanyWebOrigins(
-          (row as { attributes?: unknown }).attributes,
-        );
-        if (!isWebOriginDueForBlockedRetry(webOrigins?.primary, nowMs)) continue;
-      }
-      pushTarget({
-        workspaceId: row.workspaceId,
-        companyId: row.id,
-        domain: row.domain,
-        country: row.country,
-      });
-    }
+    for (const row of found) workspaces.add(row.workspaceId);
   }
 
+  const leadFilter = recrawlLeadFilter(args);
+
+  const nowMs = Date.now();
+  for (const workspaceId of fileSpec ? ids.keys() : workspaces) {
+    if (excludeSet.has(workspaceId)) continue;
+    const selected = ids.get(workspaceId);
+    const found = await appPrisma.withWorkspace(workspaceId, (tx) =>
+      tx.canonicalCompany.findMany({
+        where: {
+          workspaceId,
+          status: { not: 'SUPPRESSED' },
+          ...(selected ? { id: { in: [...selected] } } : {}),
+          ...leadFilter,
+        },
+        select: {
+          id: true, workspaceId: true, domain: true, country: true,
+          // Company alone does not identify this order. Only freeze an unambiguous scoped lead.
+          ...(leadFilter ? { leads: {
+            where: leadFilter.leads.some, select: { id: true, icpId: true }, take: 2,
+          } } : {}),
+          ...(args.retryDueBlocked ? { attributes: true } : {}),
+        },
+      }),
+    );
+    for (const row of found) {
+      if (row.workspaceId !== workspaceId || (selected && !selected.has(row.id))) continue;
+      if (args.retryDueBlocked && !isWebOriginDueForBlockedRetry(
+        readCompanyWebOrigins((row as { attributes?: unknown }).attributes)?.primary, nowMs,
+      )) continue;
+      const leads = (row as { leads?: Array<{ id: string; icpId: string }> }).leads;
+      const lead = leads?.length === 1 ? leads[0] : undefined;
+      rows.push({ workspaceId, companyId: row.id, domain: row.domain, country: row.country,
+        ...(lead ? { leadId: lead.id, icpId: lead.icpId } : {}) });
+    }
+  }
+  // Apply the cap only to unique, eligible companies, in a deterministic order independent of file order.
+  rows.sort((a, b) => (a.domain ?? '').localeCompare(b.domain ?? '') ||
+    a.workspaceId.localeCompare(b.workspaceId) || a.companyId.localeCompare(b.companyId));
   return args.maxCompanies !== null ? rows.slice(0, args.maxCompanies) : rows;
 }
 
@@ -519,23 +493,18 @@ export async function runRecrawlCli(
   overrides?: RecrawlCliOverrides,
 ): Promise<void> {
   const args = parseRecrawlCliArgs(argv);
-  if (!args.dryRun) {
-    assertPiiKeyConfigured();
-  }
-
   const appPrisma = new PrismaService();
   let opsPrisma: PrismaClient | null = null;
   let gateway: ModelGateway | null = null;
   let broker: ExecutionBroker | null = null;
 
   try {
-    await appPrisma.$connect();
-    opsPrisma = process.env.DATABASE_URL?.trim()
-      ? new PrismaClient({ datasourceUrl: process.env.DATABASE_URL })
-      : null;
-    if (opsPrisma) await opsPrisma.$connect();
-
+    // Prisma connects lazily. An invalid/empty file never needs a database or a scan.
+    if (args.companyIdsFile === null && !args.workspaceIds.length && process.env.DATABASE_URL?.trim()) {
+      opsPrisma = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
+    }
     const targets = await resolveTargets(args, appPrisma, opsPrisma);
+    if (!args.dryRun && targets.length) assertPiiKeyConfigured();
     const budgetStore = createWorkspaceBudgetStore();
     if (overrides?.gateway) {
       gateway = overrides.gateway;
@@ -568,7 +537,7 @@ export async function runRecrawlCli(
       onCompanySettled: (res, done, total) => {
         if (
           !args.json &&
-          (done % 20 === 0 || done === total || res.status === 'failed' || res.status === 'incomplete')
+          (done % 20 === 0 || done === total || res.status === 'failed' || res.status === 'incomplete' || res.status === 'needs_reconciliation')
         ) {
           console.log(
             `[recrawl] ${done}/${total} status=${res.status}` +
@@ -585,6 +554,8 @@ export async function runRecrawlCli(
 
     const summary = await service.run(targets, {
       batchId: args.batchId ?? undefined,
+      expectedInputDigest: args.inputDigest,
+      leadScope: { fitVerdicts: args.fitVerdicts, queues: args.queues, buyerOnly: args.buyerOnly },
       dryRun: args.dryRun,
       sources: args.sources,
       allowPaidSources: args.allowPaidSources,
@@ -593,7 +564,7 @@ export async function runRecrawlCli(
       anomalyFailureRateThreshold: args.anomalyFailureRateThreshold,
       checkpointFile: args.checkpointFile,
       pauseFile: args.pauseFile,
-      force: args.force || args.retryDueBlocked,
+      force: args.force,
       retryDueBlocked: args.retryDueBlocked,
       includeChinesePeers: args.includeChinesePeers,
       lockDatabaseUrl: resolveRecrawlLockDatabaseUrl(null, process.env),
@@ -608,6 +579,7 @@ export async function runRecrawlCli(
     if (summary.stopReason === 'already_running') {
       process.exitCode = 2;
     } else if (
+      summary.stopReason === 'incomplete' ||
       summary.stopReason === 'infra_unavailable' ||
       summary.stopReason === 'anomaly_rate_exceeded'
     ) {

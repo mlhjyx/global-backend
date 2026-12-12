@@ -1,5 +1,5 @@
 import { directProductTerms, productFamilyVerificationTerms, type ProductIntent } from './product-intent';
-import { assessSharedPoolEvidence } from './shared-pool-evidence';
+import { assessSharedPoolEvidence, sharedFactCurrent } from './shared-pool-evidence';
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
 import {
   classifyFreshnessTier,
@@ -58,9 +58,9 @@ export type CompetitionHint = 'low' | 'moderate' | 'hot';
 export interface SharedPoolRecallCandidate {
   readonly profile: ObjectiveCompanyProfile;
   readonly freshnessTier: FreshnessTier;
-  /** True iff freshnessTier === 'hot' (0-30d verified): downstream crawl can be skipped. */
+  /** Only complete, unexpired hot evidence may bypass verification. */
   readonly skipCrawl: boolean;
-  /** True iff freshnessTier !== 'hot' (warm/cold): instant recall + eligible for async refresh. */
+  /** Includes recently verified rows whose source has already expired. */
   readonly needsAsyncRefresh: boolean;
   readonly similarityScore: number | null;
   readonly relevanceScore: number;
@@ -160,17 +160,29 @@ export function rankSharedPoolCandidates(input: {
   let coldCount = 0;
   let cooledDownCount = 0;
   const ranked: SharedPoolRecallCandidate[] = [];
-  const needsVerification = new Set<string>();
+  const needsVerification = new Set<ObjectiveCompanyProfile>();
 
+  // A stale duplicate must neither replace a current source nor force it into verification.
+  const selected = new Map<string, EntityGraphRecallRow>();
   for (const row of input.rows) {
+    const key = JSON.stringify([row.fact.domain, row.fact.entityId]);
+    const prior = selected.get(key);
+    if (prior) {
+      const current = sharedFactCurrent(row.fact, nowMs);
+      const previous = sharedFactCurrent(prior.fact, nowMs);
+      if (current !== previous ? !current : Date.parse(row.fact.observedAt) <= Date.parse(prior.fact.observedAt)) continue;
+    }
+    selected.set(key, row);
+  }
+  for (const row of selected.values()) {
     const { fact, similarityScore } = row;
-    const evidence = assessSharedPoolEvidence(fact, input.query);
+    const evidence = assessSharedPoolEvidence(fact, { ...input.query, nowMs });
     if (evidence.productMatch === 'none') continue;
     const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
     const cooldown = input.cooldownByDomain.get(fact.domain) ?? EMPTY_COOLDOWN;
     if (cooldown.cooledDown) cooledDownCount += 1;
     if (input.query.excludeCooledDown && cooldown.cooledDown) continue;
-    if (evidence.productMatch === 'family' || evidence.marketNeedsVerification) needsVerification.add(fact.domain);
+
 
     if (freshnessTier === 'hot') hotCount += 1;
     else if (freshnessTier === 'warm') warmCount += 1;
@@ -187,14 +199,20 @@ export function rankSharedPoolCandidates(input: {
       relevanceScore * freshnessMultiplier(freshnessTier) * fairness.multiplier,
     );
 
-    const profile = projectEntityGraphToObjectiveProfile(fact, {
+    const profile: ObjectiveCompanyProfile = evidence.current ? projectEntityGraphToObjectiveProfile(fact, {
       nowMs,
       cooldownFlagged: cooldown.cooledDown,
       distinctWorkspaces30d: cooldown.distinctWorkspaces30d,
       retryAfterDays: cooldown.retryAfterDays,
-    });
+    }) : {
+      domain: fact.domain, entityId: fact.entityId, factVersionHash: fact.factVersionHash,
+      freshnessTier, cooldownFlagged: cooldown.cooledDown,
+      legalName: null, country: null, tradeRole: 'unknown', summary: null,
+      productTags: [], certifications: [], partnerBrands: [], roleEmails: [], supplierPortalUrl: null,
+    };
 
-    const skipCrawl = !needsVerification.has(fact.domain) && isFactCompleteForSkipCrawl({
+    if (evidence.productMatch === 'family' || evidence.marketNeedsVerification) needsVerification.add(profile);
+    const skipCrawl = evidence.current && !needsVerification.has(profile) && isFactCompleteForSkipCrawl({
       freshnessTier,
       websiteSummary: fact.websiteSummary,
       tradeRole: fact.tradeRole,
@@ -213,8 +231,8 @@ export function rankSharedPoolCandidates(input: {
   }
 
   ranked.sort((a, b) => {
-    const aNeedsVerification = needsVerification.has(a.profile.domain);
-    const bNeedsVerification = needsVerification.has(b.profile.domain);
+    const aNeedsVerification = needsVerification.has(a.profile);
+    const bNeedsVerification = needsVerification.has(b.profile);
     if (aNeedsVerification !== bNeedsVerification) return aNeedsVerification ? 1 : -1;
     if (b.fairnessRankScore !== a.fairnessRankScore) return b.fairnessRankScore - a.fairnessRankScore;
     const tierA = a.profile.sourceTrustTier ?? 4;

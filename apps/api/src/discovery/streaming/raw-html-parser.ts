@@ -1908,10 +1908,18 @@ export function extractHtmlChannelsAndLinks(
     base = null;
   }
 
-  const hrefRe = /href\s*=\s*(?:"([^"]{1,1000})"|'([^']{1,1000})')/giu;
-  let m: RegExpExecArray | null;
-  while ((m = hrefRe.exec(html)) !== null) {
-    const rawHref = decodeHtmlEntities(m[1] ?? m[2] ?? '').trim();
+  // Only navigable links may nominate a contact page. A stylesheet in <head>,
+  // data-href on a widget, or an href in a script/comment is not a page link.
+  let anchors: Element[] = [];
+  try {
+    anchors = Array.from(parseHTML(html).document.querySelectorAll('a[href], area[href]'));
+  } catch {
+    // Malformed HTML cannot prove a contact route was removed.
+  }
+  for (const anchor of anchors) {
+    if (anchor.hasAttribute('download') || anchor.closest('template, svg, noscript')) continue;
+    const rawHref = anchor.getAttribute('href')?.trim();
+    if (rawHref && rawHref.length > 1000) continue;
     if (!rawHref || rawHref.startsWith('#')) continue;
     if (/^mailto:/iu.test(rawHref)) {
       const email = rawHref.replace(/^mailto:/iu, '').split('?', 1)[0]?.trim().toLowerCase() ?? '';
@@ -1954,6 +1962,7 @@ export function extractHtmlChannelsAndLinks(
     } catch {
       /* keep raw pathname */
     }
+    if (/\.(?:css|m?js|cjs|map|json|xml|woff2?|ttf|eot|otf|jpe?g|png|svgz?|ico|avif|gif|webp|mp[34]|webm|mov|zip|rar|gz|pdf|docx?|xlsx?|pptx?)(?:$|\/)/iu.test(pathname)) continue;
     if (!impressumUrl && IMPRESSUM_PATH_RE.test(pathname)) {
       impressumUrl = cleanUrl;
     }

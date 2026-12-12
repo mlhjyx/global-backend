@@ -4,7 +4,13 @@ import { directProductTerms, hasProductTerm, productFamilyVerificationTerms, rea
 import { websiteLocationEvidence } from './streaming/buyer-qualification';
 import { targetCountryCodes } from './streaming/qualification-evidence';
 
+export function sharedFactCurrent(fact: EntityGraphFact | GreenCompanyFact, nowMs: number): boolean {
+  return Date.parse(fact.observedAt) <= nowMs && Date.parse(fact.expiresAt) > nowMs &&
+    (!('lastVerifiedAt' in fact) || Date.parse(fact.lastVerifiedAt) <= nowMs);
+}
+
 export interface SharedPoolEvidenceScope {
+  readonly nowMs?: number;
   readonly countries?: readonly string[];
   readonly productIntent?: ProductIntent;
 }
@@ -16,7 +22,9 @@ export function sharedPoolEvidenceScopeForIcp(icp: { targetMarkets: unknown; com
 export function assessSharedPoolEvidence(fact: EntityGraphFact | GreenCompanyFact, scope: SharedPoolEvidenceScope): {
   readonly productMatch: 'direct' | 'family' | 'none';
   readonly marketNeedsVerification: boolean;
+  readonly current: boolean;
 } {
+  const current = sharedFactCurrent(fact, scope.nowMs ?? Date.now());
   const graph = 'lastVerifiedAt' in fact ? fact : undefined;
   const tags = [...fact.productCategories, ...graph?.techSpecTags ?? [], fact.websiteSummary ?? ''];
   const direct = scope.productIntent ? directProductTerms(scope.productIntent) : [];
@@ -25,11 +33,11 @@ export function assessSharedPoolEvidence(fact: EntityGraphFact | GreenCompanyFac
     ? 'direct' : tags.some((text) => hasProductTerm(text, family)) ? 'family' : 'none';
   const countries = scope.countries ?? [];
   // A cached summary can point to a location conflict. Re-read the site before using it as proof.
-  const locations = countries.length && fact.websiteSummary && graph?.fieldProvenance.country?.tier !== 1
+  const locations = current && countries.length && fact.websiteSummary && graph?.fieldProvenance.country?.tier !== 1
     ? websiteLocationEvidence({ url: fact.homepageUrl, fetchedAt: graph?.lastVerifiedAt ?? fact.observedAt, text: fact.websiteSummary }, fact.domain, fact.legalName)
     : [];
   return {
-    productMatch,
-    marketNeedsVerification: locations.length > 0 && locations.every(({ country }) => !countries.includes(country)),
+    current, productMatch,
+    marketNeedsVerification: !current || (locations.length > 0 && locations.every(({ country }) => !countries.includes(country))),
   };
 }

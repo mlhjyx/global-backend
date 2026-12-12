@@ -91,6 +91,35 @@ type StreamingAuthority = {
   readonly manufacturerNetworkExecution?: DiscoveryStreamingInput['manufacturerNetworkExecution'];
 };
 
+/**
+ * A failed business lookup occupies only its own slot. A cancellation or an
+ * authority failure stops further dispatch, while in-flight work still settles.
+ * Reduce by original ordinal so timing cannot change receipt or tie-break order.
+ */
+async function settleInSlots<T, R>(
+  inputs: readonly T[],
+  limit: number,
+  execute: (input: T, index: number) => Promise<R>,
+  stop: (error: unknown, index: number) => boolean,
+): Promise<PromiseSettledResult<R>[]> {
+  const settled: PromiseSettledResult<R>[] = [];
+  let next = 0;
+  let halted = false;
+  async function worker() {
+    while (!halted && next < inputs.length) {
+      const ordinal = next++;
+      try {
+        settled[ordinal] = { status: 'fulfilled', value: await execute(inputs[ordinal]!, ordinal) };
+      } catch (reason) {
+        settled[ordinal] = { status: 'rejected', reason };
+        if (stop(reason, ordinal)) halted = true;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, inputs.length) }, () => worker()));
+  return settled;
+}
+
 async function runStreamingL1Stage(params: {
   readonly authority: StreamingAuthority;
   readonly runId: string;
@@ -109,18 +138,20 @@ async function runStreamingL1Stage(params: {
       chunks.push(params.companyIds.slice(i, i + params.l1MicroBatchSize));
     }
     const deferredByCompany = new Map<string, StreamingRateLimitDeferredCompany>();
-    for (let i = 0; i < chunks.length; i += params.l1MicroBatchConcurrency) {
-      const wave = chunks.slice(i, i + params.l1MicroBatchConcurrency);
-      const settled = await Promise.allSettled(
-        wave.map((companyIds) =>
-          streamingActivities.processStreamingL1MicroBatch({
-            ...params.authority,
-            runId: params.runId,
-            icpId: params.icpId,
-            companyIds,
-          }),
-        ),
-      );
+    const pool = patched('streaming-windowed-l1-pool-v1');
+    const width = pool ? Math.max(1, chunks.length) : params.l1MicroBatchConcurrency;
+    for (let i = 0; i < chunks.length; i += width) {
+      const wave = chunks.slice(i, i + width);
+      const execute = (companyIds: string[]) => streamingActivities.processStreamingL1MicroBatch({
+        ...params.authority,
+        runId: params.runId,
+        icpId: params.icpId,
+        companyIds,
+      });
+      const settled = pool
+        ? await settleInSlots(wave, params.l1MicroBatchConcurrency, execute,
+          error => isCancellation(error) || isExecutionControlError(error))
+        : await Promise.allSettled(wave.map(execute));
       for (let idx = 0; idx < settled.length; idx += 1) {
         const item = settled[idx]!;
         if (item.status === 'fulfilled') {
@@ -424,20 +455,23 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
 
     // ── Stage L0: micro-batch recall -> immediate canonical_company upsert (SUBJECT_BINDING_HOLD safe) ──
     currentStage = 'query';
-    for (let i = 0; i < queries.length; i += queryBatchSize) {
-      const batch = queries.slice(i, i + queryBatchSize);
-      const settled = await Promise.allSettled(
-        batch.map((query, offset) =>
-          streamingActivities.executeQuery({
-            ...authority,
-            runId: input.runId,
-            planId: input.planId,
-            queryReceiptMode: DISCOVERY_QUERY_RECEIPT_MODE,
-            queryOrdinal: i + offset,
-            query,
-          }),
-        ),
-      );
+    const queryPool = patched('streaming-windowed-query-pool-v1');
+    const width = queryPool ? Math.max(1, queries.length) : queryBatchSize;
+    for (let i = 0; i < queries.length; i += width) {
+      const batch = queries.slice(i, i + width);
+      const execute = (query: (typeof queries)[number], offset: number) =>
+        streamingActivities.executeQuery({
+          ...authority,
+          runId: input.runId,
+          planId: input.planId,
+          queryReceiptMode: DISCOVERY_QUERY_RECEIPT_MODE,
+          queryOrdinal: i + offset,
+          query,
+        });
+      const settled = queryPool
+        ? await settleInSlots(batch, queryBatchSize, execute, (error, offset) =>
+          isCancellation(error) || (isExecutionControlError(error) && !exhaustedQuery(error, i + offset)))
+        : await Promise.allSettled(batch.map(execute));
       for (const [offset, item] of settled.entries()) {
         if (item.status === 'fulfilled') {
           queriesCompleted += 1;

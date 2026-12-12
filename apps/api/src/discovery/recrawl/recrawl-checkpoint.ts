@@ -6,7 +6,8 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import { PrismaClient } from '@prisma/client';
-import type { RecrawlCompanyResult } from './recrawl-types';
+import { createHash, randomUUID } from 'node:crypto';
+import type { CompanyRecrawlOptions, RecrawlCompanyResult, RecrawlSourceOutcome, RecrawlTargetCompany } from './recrawl-types';
 
 const inProcessRecrawlLocks = new Set<string>();
 
@@ -25,59 +26,138 @@ function isSettledCheckpointStatus(status: unknown): boolean {
   );
 }
 
-/**
- * Append-only JSONL checkpoint ledger (0600 permissions, strictly PII-free).
- * Completed/skipped entries let a resumed run skip already-settled companies idempotently.
- * `'failed'`, `'incomplete'`, and `'skipped_cost_cap'` are NEVER treated as settled so a
- * subsequent resume always retries them.
- */
-export class RecrawlCheckpointLedger {
-  private readonly settledKeys = new Set<string>();
+// The ingestion batch is retained verbatim for rollback. The internal account key
+// must also fit a nested streaming-L2 scope (200 printable characters, including prefix).
+export function recrawlCompanyRunId(batchId: string, companyId: string, attemptId: string): string {
+  const batchKey = batchId.length > 68 || batchId.includes(':')
+    ? createHash('sha256').update(batchId).digest('hex') : batchId;
+  return `recrawl:${batchKey}:${companyId}:${attemptId}`;
+}
 
-  constructor(readonly filePath: string | null) {
-    if (filePath && existsSync(filePath)) {
-      this.loadExisting(filePath);
+export function recrawlInputDigest(targets: readonly RecrawlTargetCompany[], options: Partial<CompanyRecrawlOptions>): string {
+  const sorted = (values: readonly string[] = []) => [...new Set(values)].sort();
+  return createHash('sha256').update(JSON.stringify({
+    targets: sorted(targets.map(t => [t.workspaceId, t.companyId, t.leadId, t.icpId].join(':'))),
+    sources: sorted(options.sources),
+    buyerOnly: !!options.leadScope?.buyerOnly,
+    fitVerdicts: sorted(options.leadScope?.fitVerdicts),
+    queues: sorted(options.leadScope?.queues),
+    retryDueBlocked: !!options.retryDueBlocked,
+    includeChinesePeers: !!options.includeChinesePeers,
+    allowPaidSources: !!options.allowPaidSources,
+  })).digest('hex');
+}
+
+interface AttemptState {
+  readonly attemptId: string;
+  readonly stages: Map<string, RecrawlSourceOutcome | null>;
+  status?: string;
+}
+
+type StageRecord = Pick<RecrawlCompanyResult, 'batchId' | 'inputDigest' | 'attemptId' | 'workspaceId' | 'companyId' | 'ts'> & {
+  readonly stage: string;
+  readonly receipt: RecrawlSourceOutcome | null;
+};
+
+/** Only an exact batch and input can resume. A claim without a receipt needs
+ * reconciliation, even after a forced attempt or an interrupted final append. */
+export class RecrawlCheckpointLedger {
+  private readonly latest = new Map<string, AttemptState>();
+  private scopeChanged = false;
+
+  constructor(readonly filePath: string | null, readonly batchId: string, readonly inputDigest: string) {
+    if (!filePath || !existsSync(filePath)) return;
+    const content = readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/u)) {
+      if (!rawLine.trim()) continue;
+      let record: RecrawlCompanyResult | StageRecord;
+      try {
+        record = JSON.parse(rawLine) as RecrawlCompanyResult | StageRecord;
+      } catch {
+        // A damaged line may contain a newer claim or failure. Never fall back to old success.
+        throw new Error('RECRAWL_CHECKPOINT_DAMAGED_RECONCILE_FIRST');
+      }
+      if (record.batchId !== batchId || !record.inputDigest) continue; // legacy entries are history only
+      if (record.inputDigest !== inputDigest) {
+        this.scopeChanged = true;
+        continue;
+      }
+      if (!record.workspaceId || !record.companyId || !record.attemptId) {
+        throw new Error('RECRAWL_CHECKPOINT_DAMAGED_RECONCILE_FIRST');
+      }
+      this.observe(record);
+    }
+    if (content && !content.endsWith('\n')) this.needsSeparator = true;
+  }
+
+  private needsSeparator = false;
+
+  assertSameScope(): void {
+    if (this.scopeChanged) throw new Error('RECRAWL_BATCH_INPUT_CHANGED_USE_NEW_BATCH');
+  }
+
+  private observe(record: RecrawlCompanyResult | StageRecord): void {
+    const key = checkpointTargetKey(record.workspaceId, record.companyId);
+    let state = this.latest.get(key);
+    if (state?.attemptId !== record.attemptId) {
+      state = { attemptId: record.attemptId, stages: new Map() };
+      this.latest.set(key, state);
+    }
+    if ('stage' in record) {
+      state.status = undefined;
+      state.stages.set(record.stage, record.receipt ?? null);
+    } else {
+      state.status = record.status;
     }
   }
 
-  private loadExisting(path: string): void {
-    const content = readFileSync(path, 'utf8');
-    for (const rawLine of content.split(/\r?\n/u)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      try {
-        const parsed = JSON.parse(line) as Partial<RecrawlCompanyResult>;
-        if (
-          typeof parsed.workspaceId === 'string' &&
-          typeof parsed.companyId === 'string' &&
-          isSettledCheckpointStatus(parsed.status)
-        ) {
-          this.settledKeys.add(checkpointTargetKey(parsed.workspaceId, parsed.companyId));
-        }
-      } catch {
-        // Ignore truncated trailing line from an interrupted write; company will safely re-run.
-      }
+  private write(record: RecrawlCompanyResult | StageRecord): void {
+    this.assertSameScope();
+    if (this.filePath) {
+      mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(record) + '\n';
+      appendFileSync(this.filePath, line, { encoding: 'utf8', mode: 0o600, flush: true });
+      this.needsSeparator = false;
     }
+    this.observe(record);
   }
 
   isSettled(workspaceId: string, companyId: string): boolean {
-    return this.settledKeys.has(checkpointTargetKey(workspaceId, companyId));
+    const state = this.latest.get(checkpointTargetKey(workspaceId, companyId));
+    return !!state && isSettledCheckpointStatus(state.status) && ![...state.stages.values()].includes(null);
   }
 
   settledCount(): number {
-    return this.settledKeys.size;
+    return [...this.latest.values()].filter(s => isSettledCheckpointStatus(s.status) &&
+      ![...s.stages.values()].includes(null)).length;
+  }
+
+  attempt(target: RecrawlTargetCompany, force: boolean) {
+    const { workspaceId, companyId } = target;
+    const previous = this.latest.get(checkpointTargetKey(workspaceId, companyId));
+    const unknown = [...(previous?.stages ?? [])].filter(([, outcome]) =>
+      !outcome || outcome.partial || /timeout|abort|unknown|ECONNRESET|P2028/iu.test(outcome.errorCode ?? ''));
+    const resume = !force || !!unknown.length ? previous : undefined;
+    const attemptId = resume?.attemptId ?? randomUUID();
+    const record = (stage: string, receipt: RecrawlSourceOutcome | null) => {
+      this.write({ workspaceId, companyId, attemptId, batchId: this.batchId, inputDigest: this.inputDigest,
+        ts: new Date().toISOString(), stage, receipt });
+    };
+    const confirmed = new Map<string, RecrawlSourceOutcome>();
+    for (const [stage, receipt] of resume?.stages ?? []) {
+      if (receipt && !receipt.errorCode && !receipt.partial &&
+        (receipt.succeeded || receipt.skippedReason === 'empty' || receipt.skippedReason === 'miss')) {
+        confirmed.set(stage, { ...receipt, stage, replayed: true });
+      }
+    }
+    return { attemptId, confirmed, unknown: unknown.map(([stage]) => stage), record };
   }
 
   append(entry: RecrawlCompanyResult): void {
-    if (isSettledCheckpointStatus(entry.status)) {
-      this.settledKeys.add(checkpointTargetKey(entry.workspaceId, entry.companyId));
+    if (entry.batchId !== this.batchId || entry.inputDigest !== this.inputDigest) {
+      throw new Error('RECRAWL_CHECKPOINT_SCOPE_MISMATCH');
     }
-    if (!this.filePath) return;
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    appendFileSync(this.filePath, JSON.stringify(entry) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    this.write(entry);
   }
 }
 
