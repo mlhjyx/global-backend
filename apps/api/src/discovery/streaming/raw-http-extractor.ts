@@ -170,6 +170,8 @@ export interface StreamingCompanyExtraction {
   readonly jsonLd: JsonLdFacts;
   readonly channels: StreamingExtractionChannels;
   readonly pagesFetched: readonly string[];
+  /** Only an exact, complete read of the contact page proves a missing form. */
+  readonly contactPageRead?: { readonly url: string; readonly fetchedAt: string; readonly complete: boolean };
   readonly failureReason: string | null;
   readonly statutoryDirectors?: readonly StatutoryDirector[];
   readonly passiveDns?: PassiveDnsSummary | null;
@@ -504,6 +506,7 @@ async function fetchSinglePageHtml(
       html: rawText,
       finalUrl: raw.finalUrl,
       fetchedAt: raw.fetchedAt,
+      httpStatus: raw.output?.status,
       method: 'raw_http',
       usedCrawl4aiFallback: false,
       usedWwwRetry,
@@ -1707,7 +1710,18 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   };
 
+  let contactPageRead: StreamingCompanyExtraction['contactPageRead'];
   const ingestContactPage = async (contact: PageFetchOutcome) => {
+    if (contact.fetchedAt && Number.isFinite(Date.parse(contact.fetchedAt))) {
+      contactPageRead = {
+        url: contact.finalUrl,
+        fetchedAt: contact.fetchedAt,
+        complete: contact.method === 'raw_http' && contact.httpStatus === 200 &&
+          !contact.failureReason && !contact.blockSignal && !contact.robotsBlocked &&
+          assessStaticPage(contact.html, contact.finalUrl).decision === 'static' &&
+          contact.finalUrl === homeChannels.contactPageUrl && /<\/html\s*>\s*$/iu.test(contact.html),
+      };
+    }
     pagesFetched.push(contact.finalUrl);
     await warmUrlContentCachePage(
       input.urlContentCache,
@@ -1893,6 +1907,7 @@ async function extractCompanyWebsiteStreamingDirect(
       careersPageUrl: homeChannels.careersPageUrl,
     },
     pagesFetched,
+    ...(contactPageRead ? { contactPageRead } : {}),
     failureReason: null,
     statutoryDirectors,
     passiveDns,

@@ -145,13 +145,39 @@ export const DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE = 20;
 export const DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE = 0.3;
 
 export interface RecrawlTargetCompany {
+  readonly leadId?: string;
+  readonly icpId?: string;
   readonly workspaceId: string;
   readonly companyId: string;
   readonly domain?: string | null;
   readonly country?: string | null;
 }
 
+export interface RecrawlLeadScope {
+  readonly fitVerdicts: readonly string[];
+  readonly queues: readonly string[];
+  readonly buyerOnly: boolean;
+}
+
+export function recrawlLeadFilter(scope?: RecrawlLeadScope) {
+  if (!scope) return undefined;
+  const clauses: Array<Record<string, unknown>> = [];
+  if (scope.fitVerdicts.length) clauses.push({ fitVerdict: { in: [...scope.fitVerdicts] } });
+  if (scope.queues.length) {
+    clauses.push({ queue: { in: [...scope.queues] } });
+    if (!scope.fitVerdicts.length && !scope.queues.includes('sanctions_hold')) {
+      clauses.push({ fitVerdict: { not: null } });
+    }
+  }
+  if (scope.buyerOnly) {
+    clauses.push({ fitVerdict: { in: ['match', 'weak'] }, queue: { in: ['recommended', 'needs_review'] } });
+  }
+  return clauses.length ? { leads: { some: { AND: clauses } } } : undefined;
+}
+
 export interface CompanyRecrawlOptions {
+  readonly expectedInputDigest?: string;
+  readonly leadScope?: RecrawlLeadScope;
   readonly batchId?: string;
   readonly dryRun: boolean;
   /** Explicit whitelist of sources to run. Defaults to `FREE_RECRAWL_SOURCE_KEYS`. */
@@ -199,6 +225,8 @@ export type RecrawlCompanyStatus =
   | 'incomplete'
   | 'rate_limit_deferred'
   | 'dry_run'
+  | 'skipped_no_source'
+  | 'needs_reconciliation'
   | 'skipped_checkpoint'
   | 'skipped_suppressed'
   | 'skipped_cn_peer'
@@ -208,6 +236,7 @@ export type RecrawlCompanyStatus =
 
 export type RecrawlStopReason =
   | 'completed'
+  | 'incomplete'
   | 'already_running'
   | 'cost_cap_exceeded'
   | 'anomaly_rate_exceeded'
@@ -216,6 +245,9 @@ export type RecrawlStopReason =
   | 'signal';
 
 export interface RecrawlSourceOutcome {
+  readonly stage?: string;
+  readonly replayed?: boolean;
+  readonly partial?: boolean;
   readonly source: string;
   readonly attempted: boolean;
   readonly succeeded: boolean;
@@ -227,6 +259,9 @@ export interface RecrawlSourceOutcome {
 
 /** Strictly PII-free per-company execution result & checkpoint record. */
 export interface RecrawlCompanyResult {
+  readonly inputDigest: string;
+  readonly attemptId: string;
+  readonly pendingStages?: readonly string[];
   readonly ts: string;
   readonly batchId: string;
   readonly workspaceId: string;
@@ -239,6 +274,10 @@ export interface RecrawlCompanyResult {
   readonly fieldsBackfilled: readonly string[];
   readonly contactsCreated: number;
   readonly contactsMerged: number;
+  readonly contactsModified: number;
+  readonly existingOnly: number;
+  readonly newContactChannels: number;
+  readonly contactsVisible: number | null;
   readonly contactsSkippedSuppressed: number;
   readonly channelsWritten: number;
   readonly rawRejected: number;
@@ -251,6 +290,9 @@ export interface RecrawlCompanyResult {
 }
 
 export interface RecrawlSourceAggregate {
+  readonly partial: number;
+  readonly empty: number;
+  readonly byReason: Readonly<Record<string, number>>;
   readonly source: string;
   readonly attempts: number;
   readonly successes: number;
@@ -297,6 +339,9 @@ export interface RecrawlCostSnapshot {
 
 /** Strictly PII-free batch run summary emitted by `CompanyRecrawlService` and CLI. */
 export interface RecrawlRunSummary {
+  readonly inputDigest: string;
+  readonly needsReconciliation: number;
+  readonly unattempted: number;
   readonly batchId: string;
   readonly mode: 'dry_run' | 'execute';
   readonly startedAt: string;
@@ -316,6 +361,10 @@ export interface RecrawlRunSummary {
   readonly fieldsBackfilledByField: Readonly<Record<string, number>>;
   readonly contactsCreated: number;
   readonly contactsMerged: number;
+  readonly contactsModified: number;
+  readonly existingOnly: number;
+  readonly newContactChannels: number;
+  readonly contactsVisible: number | null;
   readonly contactsSkippedSuppressed: number;
   readonly channelsWritten: number;
   readonly rawRejectedTotal: number;

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { recoveryEventId, recoveryLead, recoverySnapshot } from './website-recovery-rejudge';
 import { readCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import type { Prisma } from '@prisma/client';
@@ -71,6 +72,7 @@ export interface RejudgeCompanyOutcome {
   readonly processed: boolean;
   readonly judged: boolean;
   readonly leadUpdated: boolean;
+  readonly verdictChanged?: boolean;
   readonly verdict: 'match' | 'weak' | 'mismatch' | null;
   readonly refreshedProfile: boolean;
   readonly viesMatched: boolean;
@@ -287,16 +289,36 @@ async function refreshWebsiteProfileStep(
   });
 }
 
+// Re-read under the same policy and row locks as the write. The user can reject
+// while the workflow is queued or while the model is running.
+async function recoveryStillCurrent(tx: Prisma.TransactionClient, input: RejudgeCompanyActivityInput) {
+  if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return null;
+  await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${input.workspaceId}::uuid
+    AND canonical_company_id = ${input.companyId}::uuid AND icp_id = ${input.icpId}::uuid FOR UPDATE`;
+  const target = await recoveryLead(tx, input);
+  if (target.reason !== 'eligible') return null;
+  const company = await tx.canonicalCompany.findFirst({
+    where: { workspaceId: input.workspaceId, id: input.companyId, status: { not: 'SUPPRESSED' } },
+    select: { id: true, name: true, domain: true, country: true, industry: true, attributes: true },
+  });
+  if (!company) return null;
+  const brief = await loadIcpBrief(tx, input.icpId);
+  return recoveryEventId(input, recoverySnapshot(company, brief)) === input.commandId ? target.lead : null;
+}
+
 async function applyL0BlockPreservingHumanDecisions(
   prisma: PrismaService,
   input: RejudgeCompanyActivityInput,
   blocked: { gateId: string; reasonCode: string | null },
-): Promise<boolean> {
+  websiteRecovery: boolean,
+) {
   return prisma.withWorkspace(input.workspaceId, async (tx) => {
+    const previous = websiteRecovery ? await recoveryStillCurrent(tx, input) : null;
+    if (websiteRecovery && !previous) return { leadUpdated: false };
     const leadRepo = tx.lead as
       | { updateMany?: (args: unknown) => Promise<{ count?: number } | undefined> }
       | undefined;
-    if (typeof leadRepo?.updateMany !== 'function') return false;
+    if (typeof leadRepo?.updateMany !== 'function') return { leadUpdated: false };
     const result = await leadRepo.updateMany({
       where: {
         workspaceId: input.workspaceId,
@@ -319,7 +341,8 @@ async function applyL0BlockPreservingHumanDecisions(
       companyId: input.companyId,
       checkedAt: new Date(),
     });
-    return typeof result?.count === 'number' && result.count > 0;
+    const leadUpdated = typeof result?.count === 'number' && result.count > 0;
+    return { leadUpdated, ...(previous && leadUpdated ? { verdictChanged: previous.fitVerdict !== 'mismatch' } : {}) };
   });
 }
 
@@ -331,7 +354,8 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
 
   return {
     async rejudgeCompanyOnce(input: RejudgeCompanyActivityInput): Promise<RejudgeCompanyOutcome> {
-      await readCustomerCommand(deps.prisma, input, 'LeadRejudgeRequested');
+      const command = await readCustomerCommand(deps.prisma, input, 'LeadRejudgeRequested');
+      const websiteRecovery = command.payload.websiteRecovery === true;
       const binding: ExecutionBudgetBinding = {
         authorityId: input.commandId,
         scopeKey: input.workspaceId,
@@ -346,11 +370,15 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
       if (judgeContractMode() !== 'enforce') {
         return emptyOutcome({ processed: true, failedSoft: true });
       }
-      if (!(await mayUse(input.workspaceId, input.companyId))) {
+      const authorizeCompany = () => websiteRecovery
+        ? deps.prisma.withWorkspace(input.workspaceId, async (tx) =>
+          await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+          (await recoveryLead(tx, input)).reason === 'eligible')
+        : mayUse(input.workspaceId, input.companyId);
+      if (!(await authorizeCompany())) {
         return emptyOutcome();
       }
 
-      const authorizeCompany = () => mayUse(input.workspaceId, input.companyId);
       let refreshedProfile = false;
       let viesMatched = false;
 
@@ -395,7 +423,8 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
             } satisfies FitJudgeCompany,
           };
         });
-        if (!loaded.company || !(await mayUse(input.workspaceId, input.companyId))) {
+        if (!loaded.company || !(await authorizeCompany()) ||
+            (websiteRecovery && recoveryEventId(input, recoverySnapshot(loaded.company, loaded.icpBrief)) !== input.commandId)) {
           return emptyOutcome({ refreshedProfile, viesMatched });
         }
 
@@ -409,11 +438,11 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
         );
         const blocked = deepJudgeGateBlock('enforce', gate);
         if (blocked) {
-          const leadUpdated = await applyL0BlockPreservingHumanDecisions(deps.prisma, input, blocked);
+          const update = await applyL0BlockPreservingHumanDecisions(deps.prisma, input, blocked, websiteRecovery);
           return emptyOutcome({
             processed: true,
-            leadUpdated,
-            verdict: 'mismatch',
+            ...update,
+            verdict: websiteRecovery && !update.leadUpdated ? null : 'mismatch',
             refreshedProfile,
             viesMatched,
           });
@@ -446,16 +475,21 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
           judgment.sanctionsStale = gate.sanctions.staleMarker;
         }
 
-        await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+        const committed = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+          const previous = websiteRecovery ? await recoveryStillCurrent(tx, input) : null;
+          if (websiteRecovery && !previous) return null;
           // 2) Do NOT pass runId to persistJudgmentRecordInTransaction -> run_id = NULL (avoids discovery_run FK violation).
           await persistJudgmentRecordInTransaction(tx, input.icpId, judgment);
           // upsertLeadFit only writes fitVerdict / fitReasons / version on update, preserving human QUALIFIED/CONTACTED/CONVERTED status & queue.
           await upsertLeadFit(tx, input.workspaceId, input.icpId, input.companyId, judgment);
+          return previous ? { verdictChanged: previous.fitVerdict !== judgment.verdict } : {};
         });
+        if (!committed) return emptyOutcome({ refreshedProfile, viesMatched });
 
         return emptyOutcome({
           processed: true,
           judged: true,
+          ...committed,
           leadUpdated: true,
           verdict: judgment.verdict,
           refreshedProfile,

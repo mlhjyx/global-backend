@@ -1,0 +1,29 @@
+# 引擎运行与隔离恢复核对
+
+此页供交接时查证，部署和恢复操作仍按工作区 RUNBOOK 与单独授权执行。记录环境、两仓完整提交、实际镜像摘要、SaaS 发行包与首页资源摘要、固定合同版本、迁移版本、开关状态和观测起止时间。缺证据填未知，不抄凭据或业务原文。
+
+## 从现象找证据
+
+- 查不到买家先按空间、任务和运行查[本轮结果](../../apps/api/src/discovery/run-result-view.ts)与[流式收尾](../../apps/api/src/temporal/discovery.streaming.activities.ts)，区分未请求评分、没有合格结果和列表过滤。再沿[来源目录](provider-registry.md)核实本轮实际调用。已采纳但交付不到账再查[入箱与 ACK](../../packages/contracts/INTEGRATION.md)。
+- 规则变更从实际执行的分支回溯[画像规则](../../apps/api/src/icp/rule-engine.ts)、[初筛](../../apps/api/src/discovery/judgment/gates.ts)、[判断合成](../../apps/api/src/discovery/judgment/aggregate-judgment.ts)或[流式判断](../../apps/api/src/discovery/streaming/fit-v3.ts)。用同一输入比对规则版本、命中理由、结果和 SaaS 展示，不能假定每次都依次经过全部分支。
+- 运行负责人按[客户调度清单](../../apps/api/src/temporal/sweep-scheduler.service.ts)核实实际命名空间、调度状态、间隔、最近启动和执行结果。积压、外部意向、保留期清理、制裁刷新、超时运行、文档清理、邮箱复核和周报分别查到期对象、处理回执或快照。以同一截止时间按任务统计到期未处理数、最早到期时间、上次有效产出、末次错误码。空队列和零产出分开记，先查租约与重试再决定是否补跑。
+- 网站对象 ACTIVE 仅说明已登记。[旧平台调度](../../apps/api/src/health/retired-platform-automation-health.ts)保留兼容状态 `INTENTIONALLY_DISABLED_NO_EGRESS`，不自动重启。[流式网站记录](../../apps/api/src/temporal/streaming-extraction-persist.ts)说明按任务重查。只有独立周期调度与连续抓取回执都存在，才能认定持续监控。旧平台制裁调度和客户侧刷新也要分开核对。
+
+## 恢复顺序与回退
+
+1. 运行负责人在隔离环境阻断外发、外部调用和自动重试，核对引擎、SaaS、Temporal 各自备份时间、摘要、版本与恢复耗时。分别验证可读、迁移、隔离权限和工作流历史可重放。摘要只验证文件。
+2. 以两库不同时间点和重复投递做反例。先按空间、世代和原业务键核清删除、撤回、退订、投诉与未决外部动作，再看旧事件兼容、重复入箱、投影、交付和跟进。单侧空间与失联运行逐项标注独立验收、演示、归档、同步异常或未知，查清前不删并、不补发。
+3. 专利子集按[初始七表](../../packages/db/prisma/migrations/20261206170000_patent_subset_schema/migration.sql)加[研究表](../../packages/db/prisma/migrations/20261206190000_patent_research_and_status_columns/migration.sql)核对。旧手册的七张遗漏了 `publication_research`。在隔离库查 `pg_class` 关联 `pg_namespace`，限定 `nspname='patent'`、`relkind='r'`、`relpersistence='u'`，逐名核对 `assignee_dict`、`publication`、`publication_assignee`、`publication_inventor`、`citation_edge`、`benchmark_anchor`、`data_generation`、`publication_research`。
+4. 使用 `--no-unlogged-table-data` 的备份不含这些表的数据。`sync_run` 账目仍在也不能证明代次有效。缺代次按不可用处理，查[读取状态](../../apps/api/src/patents/patent-subset-query.service.ts)与重建进度，不能把降级空结果解释为没有专利。授权后从已核对的 Parquet 快照[重建](../../apps/api/scripts/patents/rebuild-patent-subset.mts)，核对代次与成功账目对应、研究数据就绪和已知样例查询，再记录恢复时间与缺口。
+5. 回退先停新写入与新入口，核对旧客户端、旧事件和在途工作流能否读取当前数据，再按 RUNBOOK §2 切回兼容制品。迁移向前修正，禁止用旧备份覆盖后续事实作为常规回退。换版后重查实际制品和上述业务结果。
+
+## 发现、取证和交付的核对顺序
+
+1. 先在卖家档案确认具体产品，再沿画像、计划、运行、线索、采纳包追踪同一单。产品名称相近时优先用产品 ID，名称只接受归一化后的唯一匹配。画像保留当时的 `product_scope`。勾选为空、从未勾选和只有探索词含义不同。找人读取本画像的采购岗位，不能用公司的业务类型代替岗位。撤回、改型号或改动关键证据后，先复核，再为这份订单起草。
+2. 查原始记录和归属时，分清来源观测、公司、成交机会。目录网页的位置变化不能产生新会员。同域多法人和不同地区相同裸登记号都需要独立证据。已有原始关联优先，无法消歧时保留分离。新规则不改写历史主体。工商数据只选可处理的澳大利亚 ABN、巴西 CNPJ 帧，保留当时的快照。物化跳过的过期记录见 `staleRegistryRecords`，重新核验帧状态再处理。
+3. 查动作回执。找人的 `visible` 是当前可见人数，`created` 是本轮新增可见人员，`newChannels` 只计旧人新渠道。流式深挖在联系人事务内记 `contact_write_delta_v1`。重试先读这条回执，再核对公司作业终态。资料更新、重判排队和最终判定改变分开看。只有 OCR 待核依据的号码留在核验视图，不能进入四字段交付通道。
+4. 查[指标口径](../metrics/metric-dictionary.md)。引入新版本指标前先同步定义，确认观测时间、数据版本、分母与单项失败。以独立主体和有依据的联系路径核算增量，重复运行、来源补证和已有联系人不能当成新增买家。
+
+### 换版检查
+
+先部署兼容的读取端与前向迁移，再启用写入。迁移只预置本地工商规则，适配器默认关闭，保持已有配置。切换前核对实际模型任务登记与提示版本，逐项核实查询计划、来源库存、工作空间权限和事件消费端。旧工作流保留原并发分支，新历史使用 Temporal 的版本标志。切回旧 Worker 前先检查在途历史是否能重放，并确认旧读取端能识别新目录键。停止新写入不会自动归并历史主体或回退数据。

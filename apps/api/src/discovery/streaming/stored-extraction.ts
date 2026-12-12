@@ -42,7 +42,7 @@ export function sanitizeStreamingExtractionNamespace(value: unknown): Record<str
     const url = streamingWebsiteUrl(raw[key], domain);
     if (raw[key] === null || url) clean[key] = url;
   }
-  for (const key of ['profileObservedAt', 'extractedAt']) {
+  for (const key of ['profileObservedAt', 'extractedAt', 'contactFormObservedAt']) {
     const timestamp = raw[key];
     if (typeof timestamp === 'string' && timestamp.length === 24 && Number.isFinite(Date.parse(timestamp)) &&
         new Date(timestamp).toISOString() === timestamp) clean[key] = timestamp;
@@ -50,7 +50,7 @@ export function sanitizeStreamingExtractionNamespace(value: unknown): Record<str
   if (raw.tradeRole === null || (typeof raw.tradeRole === 'string' && roles.has(raw.tradeRole))) clean.tradeRole = raw.tradeRole;
   const confidence = raw.tradeRoleConfidence;
   if (confidence === null || (typeof confidence === 'number' && confidence >= 0 && confidence <= 1)) clean.tradeRoleConfidence = confidence;
-  for (const key of ['ownManufacturing', 'hasInquiryForm', 'usedCrawl4aiFallback', 'usedWwwRetry']) {
+  for (const key of ['ownManufacturing', 'hasInquiryForm', 'contactFormNeedsReview', 'usedCrawl4aiFallback', 'usedWwwRetry']) {
     if (raw[key] === null || typeof raw[key] === 'boolean') clean[key] = raw[key];
   }
   for (const key of ['roleEmailCount', 'phoneCount', 'statutoryDirectorCount']) {

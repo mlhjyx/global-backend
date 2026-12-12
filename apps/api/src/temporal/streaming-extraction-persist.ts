@@ -82,6 +82,50 @@ const EMPTY_STREAMING_PERSIST_OUTCOME: StreamingExtractionPersistOutcome = Objec
   publishedNumbersErrorCode: null,
 });
 
+function observationTime(raw: unknown): Date | undefined {
+  if (typeof raw !== 'string' || !Number.isFinite(Date.parse(raw))) return undefined;
+  return new Date(raw);
+}
+
+/** Missing links and missing forms carry different evidence. Neither a home-only crawl
+ * nor a redirect to another page can establish absence on the original form URL. */
+export function streamingContactEvidence(extraction: StreamingCompanyExtraction, prior: Record<string, unknown>) {
+  const form = extraction.channels.contactFormUrl;
+  const read = extraction.contactPageRead;
+  const homeSeen = observationTime(extraction.overviewPage?.fetchedAt);
+  const priorSeen = observationTime(prior.extractedAt);
+  const priorFormSeen = observationTime(prior.contactFormObservedAt) ?? priorSeen;
+  const linksCurrent = !!homeSeen && (!priorSeen || homeSeen > priorSeen);
+  const formSeen = form && form === extraction.homepageUrl ? homeSeen
+    : (!form || form === read?.url) ? observationTime(read?.fetchedAt) : undefined;
+  const formCurrent = !!formSeen && (!priorFormSeen || formSeen > priorFormSeen);
+  // The extractor returns the first positive form only. Finding it on the homepage
+  // does not prove there is no second form on the contact page.
+  const exactRead = !form && !extraction.channels.hasInquiryForm &&
+    !!read?.complete && read.url === extraction.channels.contactPageUrl &&
+    !extraction.failureReason && !extraction.robotsBlocked;
+  const canClear = exactRead && (!prior.contactFormUrl || prior.contactFormUrl === read?.url);
+  const formKnown = formCurrent && (!!form || canClear);
+  return {
+    homeSeen, linksCurrent, formSeen, formCurrent, exactRead,
+    patch: {
+      ...(linksCurrent ? {
+        extractedAt: homeSeen.toISOString(),
+        contactPageUrl: extraction.channels.contactPageUrl ?? prior.contactPageUrl,
+      } : {}),
+      ...(formKnown ? {
+        hasInquiryForm: !!form,
+        contactFormUrl: form,
+        contactFormObservedAt: formSeen.toISOString(),
+        contactFormNeedsReview: false,
+      } : linksCurrent && prior.contactFormUrl ? {
+        contactFormNeedsReview: true,
+        contactFormObservedAt: priorFormSeen?.toISOString(),
+      } : {}),
+    },
+  };
+}
+
 export async function persistStreamingExtractionFacts(
   tx: Prisma.TransactionClient,
   workspaceId: string,
@@ -112,6 +156,7 @@ export async function persistStreamingExtractionFacts(
   // The profile and its evidence share a source and a timestamp. A crawl without
   // a newer profile may update crawl observations only.
   const observedAt = extraction.overviewPage?.fetchedAt ?? delivery?.fresh?.observedAt;
+  const contact = streamingContactEvidence(extraction, priorStream);
   const promoted = buildPromotedStreamingCompanyPatch({
     currentCompany: company,
     extraction,
@@ -128,17 +173,15 @@ export async function persistStreamingExtractionFacts(
     ...(mergedWebOrigins ? { web_origins: mergedWebOrigins } : {}),
     streaming_extraction: sanitizeStreamingExtractionNamespace({
       ...priorStream,
-      extractedAt: observedAt ?? priorStream.extractedAt ?? new Date().toISOString(),
-      homepageUrl: priorStream.profileObservedAt ? priorStream.homepageUrl : extraction.homepageUrl,
+      ...contact.patch,
+      homepageUrl: priorStream.profileObservedAt || (!contact.linksCurrent && priorStream.homepageUrl)
+        ? priorStream.homepageUrl : extraction.homepageUrl,
       websiteIdentity: extraction.websiteIdentity ?? priorStream.websiteIdentity,
       fetchMethod: extraction.fetchMethod,
       usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
       usedWwwRetry: extraction.usedWwwRetry,
       roleEmailCount: extraction.channels.roleEmails.length,
       phoneCount: promoted.companyChannels.filter((c) => c.channel === 'phone').length,
-      hasInquiryForm: extraction.channels.hasInquiryForm,
-      contactFormUrl: extraction.channels.contactFormUrl,
-      contactPageUrl: extraction.channels.contactPageUrl,
       statutoryDisclosureUrl:
         extraction.channels.statutoryDisclosureUrl ?? extraction.channels.impressumUrl ?? null,
       statutoryDirectorCount: extraction.statutoryDirectors?.length ?? 0,
@@ -196,7 +239,8 @@ export async function persistStreamingExtractionFacts(
       select: { type: true, value: true },
     });
     const allowedChannels = promoted.companyChannels.filter(
-      (ch) => ch.channel !== 'email' || !emailDomainMatchesSuppression(domainSuppressions, ch.value),
+      (ch) => ch.channel === 'form_url' ? contact.formCurrent :
+        ch.channel !== 'email' || !emailDomainMatchesSuppression(domainSuppressions, ch.value),
     );
     if (allowedChannels.length > 0) {
       // Isolate company-channel writes behind a SAVEPOINT (F1 pattern) so an unexpected
@@ -212,14 +256,37 @@ export async function persistStreamingExtractionFacts(
         url: extraction.homepageUrl,
       });
       try {
-        await upsertCompanyContactChannels(tx, {
+        const otherChannels = allowedChannels.filter(ch => ch.channel !== 'form_url');
+        if (otherChannels.length) await upsertCompanyContactChannels(tx, {
           workspaceId,
           companyId,
-          channels: allowedChannels,
+          channels: otherChannels,
           countryHint: phoneCountryHint,
           sourcePath: 'streaming_extraction_persist',
           seenAt: checkedAt,
         });
+        for (const channel of allowedChannels) {
+          if (channel.channel !== 'form_url' || !contact.formSeen) continue;
+          const key = { workspaceId, companyId, channel: channel.channel, value: channel.value };
+          const existing = await tx.companyContactChannel.findFirst({
+            where: key,
+            select: { lastSeenAt: true, updatedBy: true, sourceType: true, verificationMethod: true },
+          });
+          if (existing) {
+            if (existing.updatedBy || existing.sourceType === 'operator' || existing.lastSeenAt >= contact.formSeen) continue;
+            await tx.companyContactChannel.updateMany({
+              where: { ...key, updatedBy: null, sourceType: existing.sourceType,
+                verificationMethod: existing.verificationMethod, lastSeenAt: { lt: contact.formSeen } },
+              data: { lastSeenAt: contact.formSeen, ...(existing.verificationMethod === 'REMOVED_FROM_SITE'
+                ? { status: 'UNVERIFIED', verificationMethod: null } : {}) },
+            });
+          } else {
+            await upsertCompanyContactChannels(tx, {
+              workspaceId, companyId, channels: [channel], sourcePath: 'streaming_extraction_persist',
+              seenAt: contact.formSeen,
+            });
+          }
+        }
         if (hasSavepoint) {
           await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT streaming_company_channels`);
         }
@@ -322,17 +389,30 @@ export async function persistStreamingExtractionFacts(
     supplierPage,
     linkedinCompanyPage: linkedin,
     xCompanyAccount: xAccount,
-    linksChecked: extraction.pagesFetched.length > 0,
+    // Top links are sampled, so absence never establishes removal of old links.
+    linksChecked: false,
     contactForm: extraction.channels.contactFormUrl,
-    contactFormChecked: extraction.pagesFetched.length > 0,
+    contactFormChecked: contact.exactRead,
   });
-  if (observation.points.length > 0) {
+  const links = observation.points.filter(point => point.kind !== 'contact_form');
+  if (links.length && contact.linksCurrent && contact.homeSeen) {
     await persistCompanyContactPoints(tx, {
-      workspaceId,
-      companyId,
-      observation,
-      seenAt: new Date(),
+      workspaceId, companyId, observation: { points: links, checkedKinds: [] }, seenAt: contact.homeSeen,
     });
+  }
+  if (contact.formCurrent && contact.formSeen) {
+    const forms = observation.points.filter(point => point.kind === 'contact_form');
+    await persistCompanyContactPoints(tx, {
+      workspaceId, companyId, observation: { ...observation, points: forms }, seenAt: contact.formSeen,
+    });
+    if (!forms.length && observation.checkedFormUrl) {
+      await tx.companyContactChannel.updateMany({
+        where: { workspaceId, companyId, channel: 'form_url', value: observation.checkedFormUrl,
+          updatedBy: null, sourceType: 'contact_page', acquisitionMethod: 'page_deterministic',
+          status: 'UNVERIFIED', verificationMethod: null, lastSeenAt: { lt: contact.formSeen } },
+        data: { status: 'INVALID', verificationMethod: 'REMOVED_FROM_SITE', lastSeenAt: contact.formSeen },
+      });
+    }
   }
 
   const now = new Date();

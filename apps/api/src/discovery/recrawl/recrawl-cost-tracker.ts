@@ -343,6 +343,7 @@ export class CostTrackingModelGateway extends ModelGateway {
   constructor(
     private readonly inner: ModelGateway,
     readonly tracker: RecrawlCostTracker,
+    private readonly beforeDispatch?: () => void,
   ) {
     super();
   }
@@ -351,6 +352,7 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateTextInput,
     ctx: AiContext,
   ): Promise<ModelResult<string>> {
+    this.beforeDispatch?.();
     try {
       const res = await this.inner.generateText(input, ctx);
       this.tracker.recordModelCall({
@@ -374,6 +376,7 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateStructuredInput,
     ctx: AiContext,
   ): Promise<ModelResult<T>> {
+    this.beforeDispatch?.();
     try {
       const res = await this.inner.generateStructured<T>(input, ctx);
       this.tracker.recordModelCall({
@@ -397,6 +400,7 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: ReviewVisionInput,
     ctx: AiContext,
   ): Promise<ModelResult<T>> {
+    this.beforeDispatch?.();
     try {
       const res = await this.inner.reviewVision<T>(input, ctx);
       this.tracker.recordModelCall({
@@ -417,6 +421,7 @@ export class CostTrackingModelGateway extends ModelGateway {
   }
 
   async embed(input: EmbedInput, ctx: AiContext): Promise<ModelResult<number[][]>> {
+    this.beforeDispatch?.();
     try {
       const res = await this.inner.embed(input, ctx);
       this.tracker.recordModelCall({
@@ -439,6 +444,7 @@ export class CostTrackingModelGateway extends ModelGateway {
     input: GenerateChatWithToolsInput,
     ctx: AiContext,
   ): Promise<ModelResult<ChatResponse>> {
+    this.beforeDispatch?.();
     try {
       const res = await this.inner.generateChatWithTools(input, ctx);
       this.tracker.recordModelCall({
