@@ -100,3 +100,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 [禁联控制器](../../apps/api/src/outreach/outreach-dnc.controller.ts) 的平台接口只为 `hard_bounce` 和 `bounce` 写跨空间记录。旧客户端提交退订、投诉等原因可能收到 `suppressed=true`，平台表不会新增记录，仍须核对本空间回写。换人时以当前联系人和发送前复查为准，历史交付包不能放行。
 
 按[运行核对清单](../../docs/backend/recovery-checks.md)核对版本、恢复和业务产出。SaaS 侧见同版本配套仓的 `docs/engineering/worker-operations.md`。
+
+### WhatsApp 回复前的禁联复核
+
+控制面通过与退订同步相同的服务端认证调用 `POST /api/v1/outreach/dnc/workspace/check-whatsapp-service`。工作空间来自经核对的会话或作业，号码来自当前设备的服务端会话映射。单次只查一个 E.164 号码在该空间生效的电话与 WhatsApp 禁联。返回 `data.suppressed` 布尔值，不提供记录、操作人或理由，也不向浏览器提供代理路由。受理、命令提交和设备投递前都重新检查。只有成功收到明确的未禁联结果且账号、世代、收件对象与任务一致时才可继续。接口不可用、状态不明或收件对象改变时停止交接。历史读取不依赖此接口。

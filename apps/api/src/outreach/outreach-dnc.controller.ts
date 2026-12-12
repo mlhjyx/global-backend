@@ -26,6 +26,7 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  Matches,
   ValidateNested,
 } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
@@ -167,6 +168,17 @@ class SuppressWorkspaceChannelDto {
   reason?: WorkspaceUserSuppressionReason;
 }
 
+class CheckWhatsAppServiceDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  workspaceId!: string;
+
+  @ApiProperty({ description: '经会话映射核实的 E.164 对端号码' })
+  @IsString()
+  @Matches(/^\+[1-9]\d{6,14}$/u)
+  phoneE164!: string;
+}
+
 class SuppressWorkspaceChannelServiceDto {
   @ApiProperty({ enum: WORKSPACE_CHANNEL_SUPPRESSION_TYPES, description: '渠道类型：email / phone / whatsapp' })
   @IsIn(WORKSPACE_CHANNEL_SUPPRESSION_TYPES)
@@ -301,6 +313,20 @@ export class OutreachDncController {
       actorId: ctx.userId,
     });
     return envelope({ suppression });
+  }
+
+  @Post('workspace/check-whatsapp-service')
+  @HttpCode(200)
+  @UseGuards(OutreachDncServiceTokenGuard)
+  @ApiHeader({ name: OUTREACH_INTERNAL_SERVICE_TOKEN_HEADER, required: true })
+  @ApiOperation({ summary: '服务端复查同一空间的 WhatsApp 和电话禁联，仅返回布尔值' })
+  @ApiEnvelope({
+    type: 'object', required: ['suppressed'], additionalProperties: false,
+    properties: { suppressed: { type: 'boolean' } },
+  })
+  async checkWhatsAppByService(@Body() dto: CheckWhatsAppServiceDto) {
+    const suppressed = await this.dnc.isWhatsAppSuppressed(dto.workspaceId, dto.phoneE164);
+    return envelope({ suppressed });
   }
 
   @Post('workspace/suppress-service')

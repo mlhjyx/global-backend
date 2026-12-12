@@ -4104,6 +4104,64 @@
         ]
       }
     },
+    "/api/v1/outreach/dnc/workspace/check-whatsapp-service": {
+      "post": {
+        "operationId": "OutreachDncController_checkWhatsAppByService_v1",
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckWhatsAppServiceDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppressed"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "suppressed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "服务端复查同一空间的 WhatsApp 和电话禁联，仅返回布尔值",
+        "tags": [
+          "Outreach"
+        ]
+      }
+    },
     "/api/v1/outreach/dnc/workspace/suppress-service": {
       "post": {
         "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。",
@@ -24594,6 +24652,23 @@
         "required": [
           "type",
           "value"
+        ]
+      },
+      "CheckWhatsAppServiceDto": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "phoneE164": {
+            "type": "string",
+            "description": "经会话映射核实的 E.164 对端号码"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "phoneE164"
         ]
       },
       "SuppressWorkspaceChannelServiceDto": {
