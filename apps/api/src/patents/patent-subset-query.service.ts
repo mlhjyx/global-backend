@@ -73,7 +73,9 @@ export const PATENT_QUERY_TIMEOUTS_MS: Readonly<{
 export interface PatentSubsetAvailabilitySnapshot {
   readonly availability: PatentSubsetAvailability;
   readonly staleRebuildAlert: boolean;
+  /** 仅表示抽查证实至少一条关联，不能证明整批研究数据的代次或完整性。 */
   readonly researchReady: boolean;
+  readonly researchEvidence: 'linked' | 'blocked' | 'unknown';
   /** `#1311` 扩展表 `patent.publication_research` 是否存在；缺失时不阻断主子集可用性（S7） */
   readonly researchTableExists: boolean;
   /** 当前有效 `data_generation` 对应 `sync_run` 的构建启动时间（UTC ISO）；未就绪时为 null */
@@ -232,6 +234,15 @@ export interface AssigneePenetrationDetail {
 }
 
 const AVAILABILITY_TTL_MS = 5_000;
+const RESEARCH_PROBE_LIMIT = 64;
+
+// 研究补数没有指向主表代次的外键。补数中或失败时不能透传部分写入的结果。
+// 在业务 SQL 内重复检查，避免旧缓存跨过研究任务启动或失败。
+const researchSyncBlocked = Prisma.sql`COALESCE((
+  SELECT status <> 'SUCCEEDED' FROM patent.sync_run
+  WHERE job_kind = 'RESEARCH_SYNC'
+  ORDER BY started_at DESC, id DESC LIMIT 1
+), false)`;
 const ALERT_COOLDOWN_MS = 60_000;
 const MAX_CANDIDATE_MATCH_FETCH = 40;
 const MAX_REP_PATENTS_PER_CANDIDATE = 5;
@@ -365,6 +376,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
     expiresAt: number;
     snapshot: PatentSubsetAvailabilitySnapshot;
   } | null = null;
+  // 命中后复查该键，未命中则继续扫描下一小段，最后回绕。游标不授予读取权限。
+  private researchProbeStart = '';
   private lastTruncatedAlertAt = 0;
   private lastStaleAlertAt = 0;
   private lastDegradedErrorAlertAt = 0;
@@ -418,6 +431,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
         return fn(tx);
       },
       {
+        // 可用性和研究抽查分两条 SQL，必须读取同一个快照。
+        isolationLevel: spec === PATENT_QUERY_TIMEOUTS_MS.availability ? 'RepeatableRead' : undefined,
         maxWait: spec.maxWaitMs,
         timeout: txTimeoutMs,
       },
@@ -454,7 +469,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
             }>
           >(Prisma.sql`
             WITH latest_ready_run AS (
-              SELECT id, started_at, finished_at
+              SELECT id, started_at, finished_at, snapshot_tag
               FROM patent.sync_run
               WHERE status = 'SUCCEEDED' AND data_ready = true
               ORDER BY finished_at DESC NULLS LAST, started_at DESC
@@ -469,13 +484,6 @@ export class PatentSubsetQueryService implements OnModuleInit {
               ORDER BY started_at DESC
               LIMIT 1
             ),
-            latest_research_sync AS (
-              SELECT status
-              FROM patent.sync_run
-              WHERE job_kind = 'RESEARCH_SYNC'
-              ORDER BY started_at DESC
-              LIMIT 1
-            ),
             valid_sentinel AS (
               SELECT
                 g.sync_run_id,
@@ -485,6 +493,9 @@ export class PatentSubsetQueryService implements OnModuleInit {
               FROM patent.data_generation g
               JOIN latest_ready_run r ON r.id = g.sync_run_id
               WHERE g.singleton = true
+                AND g.snapshot_tag = r.snapshot_tag
+                AND btrim(g.snapshot_tag) <> ''
+                AND r.finished_at IS NOT NULL
             ),
             all_unlogged_data_nonempty AS (
               SELECT (
@@ -534,11 +545,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
               END AS state,
               EXISTS (SELECT 1 FROM stale_active_run) AS stale_alert,
               (to_regclass('patent.publication_research') IS NOT NULL) AS research_table_exists,
-              EXISTS (
-                SELECT 1
-                FROM latest_research_sync lrs
-                WHERE lrs.status <> 'SUCCEEDED'
-              ) AS research_sync_blocking,
+              ${researchSyncBlocked} AS research_sync_blocking,
               (
                 SELECT COALESCE(vs.ready_started_at, vs.ready_finished_at, vs.published_at)
                 FROM valid_sentinel vs
@@ -566,12 +573,31 @@ export class PatentSubsetQueryService implements OnModuleInit {
           const researchTableExists = row?.research_table_exists === true;
           const researchSyncBlocking = row?.research_sync_blocking === true;
 
-          let researchHasRows = false;
+          let researchEvidence: PatentSubsetAvailabilitySnapshot['researchEvidence'] =
+            researchSyncBlocking ? 'blocked' : 'unknown';
           if (availability === 'ready' && researchTableExists && !researchSyncBlocking) {
-            const resRows = await tx.$queryRaw<Array<{ has_rows: boolean }>>(Prisma.sql`
-              SELECT EXISTS (SELECT 1 FROM patent.publication_research LIMIT 1) AS has_rows
-            `);
-            researchHasRows = resRows[0]?.has_rows === true;
+            // 先按研究主键限量，再逐个查主表，避免两表无交集时遍历全部专利。
+            // 增量只刷新发生变化的主表行，故用文献自身的 synced_at，不用整库发布时间。
+            const sample = await tx.$queryRaw<Array<{ publication_number: string; linked: boolean }>>(
+              Prisma.sql`
+                SELECT r.publication_number, COALESCE(p.synced_at <= r.synced_at, false) AS linked
+                FROM (
+                  SELECT publication_number, synced_at FROM patent.publication_research
+                  WHERE publication_number >= ${this.researchProbeStart}
+                  ORDER BY publication_number LIMIT ${RESEARCH_PROBE_LIMIT}
+                ) r
+                LEFT JOIN LATERAL (
+                  SELECT synced_at FROM patent.publication
+                  WHERE publication_number = r.publication_number LIMIT 1
+                ) p ON true
+                ORDER BY r.publication_number
+              `,
+            );
+            const linked = sample.find((item) => item.linked);
+            this.researchProbeStart =
+              linked?.publication_number ??
+              (sample.length === RESEARCH_PROBE_LIMIT ? sample[sample.length - 1]!.publication_number : '');
+            if (linked) researchEvidence = 'linked';
           }
 
           const rawBuiltAt = row?.dict_built_at ?? null;
@@ -586,7 +612,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
             availability,
             staleRebuildAlert: row?.stale_alert === true,
             researchTableExists,
-            researchReady: availability === 'ready' && researchHasRows,
+            researchReady: researchEvidence === 'linked',
+            researchEvidence,
             dictionaryBuiltAtIso,
             legacyKanaHangulDict: availability === 'ready' && row?.legacy_kana_hangul_dict === true,
           };
@@ -627,6 +654,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
           availability: 'empty_uninitialized',
           staleRebuildAlert: false,
           researchReady: false,
+          researchEvidence: 'unknown',
           researchTableExists: false,
           dictionaryBuiltAtIso: null,
           legacyKanaHangulDict: false,
@@ -644,6 +672,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
         availability: 'degraded_query_error',
         staleRebuildAlert: false,
         researchReady: false,
+        researchEvidence: 'unknown',
         researchTableExists: false,
         dictionaryBuiltAtIso: null,
         legacyKanaHangulDict: false,
@@ -710,6 +739,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
       ? Prisma.sql`
           LEFT JOIN patent.publication_research pr2
             ON pr2.publication_number = sub.publication_number
+           AND pr2.synced_at >= sub.synced_at AND NOT ${researchSyncBlocked}
         `
       : Prisma.empty;
 
@@ -789,6 +819,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
               FROM (
                 SELECT
                   p2.publication_number,
+                  p2.synced_at,
                   p2.title_text,
                   pa2.filing_date,
                   pa2.publication_date,
@@ -1129,7 +1160,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
       const citingResearchJoinSql = state.researchTableExists
         ? Prisma.sql`
             LEFT JOIN patent.publication_research pr
-              ON pr.publication_number = ranked.citing_publication_number
+              ON pr.publication_number = p.publication_number
+             AND pr.synced_at >= p.synced_at AND NOT ${researchSyncBlocked}
           `
         : Prisma.empty;
 
@@ -1678,6 +1710,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
       ? Prisma.sql`
           LEFT JOIN patent.publication_research pr
             ON pr.publication_number = sub.publication_number
+           AND pr.synced_at >= sub.synced_at AND NOT ${researchSyncBlocked}
         `
       : Prisma.empty;
 
@@ -1756,6 +1789,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
         FROM (
           SELECT
             p.publication_number,
+            p.synced_at,
             p.title_text,
             p.abstract_snippet,
             pa.filing_date,

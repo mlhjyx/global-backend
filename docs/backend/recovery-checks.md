@@ -27,3 +27,10 @@
 ### 换版检查
 
 先部署兼容的读取端与前向迁移，再启用写入。迁移只预置本地工商规则，适配器默认关闭，保持已有配置。切换前核对实际模型任务登记与提示版本，逐项核实查询计划、来源库存、工作空间权限和事件消费端。旧工作流保留原并发分支，新历史使用 Temporal 的版本标志。切回旧 Worker 前先检查在途历史是否能重放，并确认旧读取端能识别新目录键。停止新写入不会自动归并历史主体或回退数据。
+
+## 从完成事件查到界面
+
+1. [流式终态](../../apps/api/src/temporal/discovery.streaming.activities.ts)发出 DiscoveryRunCompleted 后，仅在 evaluated 大于零时同事务写入 QualifyRequested。检查 L1 处理数、失败数、超时数和 queryLoss。完成信号本身不能证明已评分或已有买家。原包定义见[集成合同](../../packages/contracts/INTEGRATION.md)。
+2. 交付后到 [SaaS 作业排查](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/worker-operations.md)核对入箱、投影、交付与界面队列。本机双仓可直接从 SaaS 文档索引进入。新采购在同一买家下分别编号，跟进档案里的画像 ID 不能当作每笔采购的主键。
+3. 核对判据时按实际运行路径选择[流式 fit-v3](../../apps/api/src/discovery/streaming/fit-v3.ts)或[五项 fit-v2](../../apps/api/src/discovery/judgment/fit-rubric.ts)，检查原请求的版本、适用场景和模型回执。两者与[线索的六维计分](../../apps/api/src/lead/scoring.ts)分别记录。执行重判之前先看[既有规则与人工裁决保护](judgment-rejudge-batch.md)。
+4. 专利数据的 researchEvidence 为 linked 时只表示确认至少一条同号且研究同步时间不早于文献同步的记录。unknown 表示尚无足够证据，blocked 表示研究同步还在进行或上次失败。恢复后核对全部八张表和最新成功记录的标识、快照标签、完成时间，不能只看同步账目或一条标杆记录。
