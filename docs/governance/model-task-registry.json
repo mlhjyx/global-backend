@@ -364,6 +364,28 @@
       "cacheable": false,
       "registeredOnly": false
     },
+    "taxonomy.refine_naics": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "65e4496b051caba126d158d93138134344801151789328503b7d74eacb747831",
+      "promptSources": [
+        "apps/api/src/ai-tasks/taxonomy-naics-refine.ts",
+        "apps/api/src/discovery/naics-2022-reference.ts",
+        "apps/api/src/discovery/taxonomy-resolver.ts#naicsRefineRequest",
+        "apps/api/src/discovery/taxonomy-resolver.ts#refineNaicsOfficialLeaf"
+      ],
+      "sourceDefaultModel": "claude-opus-5-5",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_TAXONOMY_NAICS_REFINE_MODEL"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
     "discovery.quick_judge": {
       "promptVersion": "prompt-v2",
       "promptTemplateHash": "dfce8c13264037cb53cf5eeb5d5ee373cb67db293a2d9cea9c4679e628f5aa36",
@@ -1776,6 +1798,30 @@
       ],
       "cacheable": true,
       "cacheNotes": "已存在同模型同版本向量时跳过。"
+    },
+    {
+      "id": 48,
+      "taskId": "taxonomy.refine_naics",
+      "name": "taxonomy.refine_naics（NAICS 官方原始码精修）",
+      "code": "apps/api/src/discovery/naics-plan-refinement.ts",
+      "purpose": "查询计划生成后的 NAICS 产品精修（仅白名单 TAXONOMY_NAICS_PLAN_REFINE_WORKSPACES 内的工作空间、美国市场、SAM.gov 已启用、服务端冻结的单一确认产品、行业能确定性落到 NAICS 子树且平台别名未命中时调用）：模型从 NAICS 2022 制造业对照投影（63 个四位行业组与 332/333/334/3391 下 99 个六位细类）选原始码，解析器只取其在产品子树内的最长现存平台祖先，子树外或无法核实为空；结果只记在本空间这份 DRAFT 计划上，外部意图定时任务核对一致后取用",
+      "route": "registered",
+      "sourceDefaultModel": "claude-opus-5-5",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_TAXONOMY_NAICS_REFINE_MODEL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false,
+      "timingNotes": "白名单默认为空即关闭。当前租户通路走工作空间预算旁路，没有持久回执、Domain ACK 与 maxCostCents 拦截；去重由本空间 execution_operation 承担：同一 ICP 同一请求成功一次后复用，在途不重发，失败或结果不明最多共 3 次。行业与别名只走确定性路径，不触发 taxonomy.normalize 等其他任务。外部意图定时任务固定 allowLlm=false，只读别名与已确认计划，不调用模型。不接受替身模型，跨通道兜底对本任务硬关闭。",
+      "cacheNotes": "不开模型结果缓存（cacheable=false），不写平台 TermAlias。原始码与映射结果记在本空间 execution_operation（resultSchema naics-refine-call/v1，不含产品原文）供同一 ICP 同一请求复用，复用时按当前平台节点重算最长现存祖先；计划首条查询的 naics_refinement 记 ICP 编号与版本、产品摘要、方法指纹、来源、行业子树、原始码与平台码；跨空间不共享。"
     }
   ]
 }

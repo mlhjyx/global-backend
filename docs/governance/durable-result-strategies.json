@@ -803,6 +803,22 @@
       }
     },
     {
+      "taskId": "taxonomy.refine_naics",
+      "callsitePath": "apps/api/src/discovery/taxonomy-resolver.ts",
+      "resultStrategy": "typed_projection",
+      "resultSchema": "taxonomy-code/v1",
+      "operationIdentity": "model:taxonomy.refine_naics:<request-hash>",
+      "privacyClass": "PUBLIC_ORGANIZATION",
+      "domainAck": {
+        "mode": "AUTHORITY_BOUND_ACK_REPOSITORY",
+        "consumer": "IcpService.generateQueryPlanForRequest",
+        "domainAggregateType": "DiscoveryQueryPlan",
+        "identitySource": "query-plan-id",
+        "subjectRefRequired": false,
+        "personalDataDsrCompatible": false
+      }
+    },
+    {
       "taskId": "discovery.qualify_fit",
       "callsitePath": "apps/api/src/discovery/fit-judge.ts",
       "resultStrategy": "typed_projection",

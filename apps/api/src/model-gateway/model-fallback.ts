@@ -78,9 +78,12 @@ export function resolveCrossChannelFallbackModels(
   if (!primary || !isCrossChannelFallbackEnabled(env)) return [];
   // PR-B3 / N2M: discovery.extract_directory_members & discovery.extract_page_person_contacts stay on
   // gpt-6.2-sol only (no Claude fallback until Anthropic output_config.format structured-output migration lands).
+  // taxonomy.refine_naics: only the model compared on the fixed samples may answer; an uncompared
+  // fallback answer is never trusted, so no cross-channel candidates even when fallback is enabled.
   if (
     taskId === 'discovery.extract_directory_members' ||
-    taskId === 'discovery.extract_page_person_contacts'
+    taskId === 'discovery.extract_page_person_contacts' ||
+    taskId === 'taxonomy.refine_naics'
   ) {
     return [];
   }

@@ -80,6 +80,10 @@ export const DOMAIN_ACK_PRODUCT_CONSUMER_BINDINGS = Object.freeze([
   { producerId: 'icp.design', consumer: 'IcpService.generateFromCompany', domainAggregateType: 'IcpDefinition', identity: 'company-id-and-icp-version', resultStrategy: 'typed_projection', resultSchema: 'icp-design/v1' },
   { producerId: 'outreach.first_contact_draft', consumer: 'OutreachDraftService.generate', domainAggregateType: 'LeadOutreachDraft', identity: 'receipt-derived-draft-id-and-version', resultStrategy: 'typed_projection', resultSchema: 'outreach-first-contact-draft/v1' },
   { producerId: 'taxonomy.normalize', consumer: 'TaxonomyResolver', domainAggregateType: 'TermAlias', identity: 'taxonomy-kind-and-normalized-term', resultStrategy: 'typed_projection', resultSchema: 'taxonomy-code/v1' },
+  // NAICS 官方原始码精修只在查询计划生成后调用，结果写进本空间这份仍为 DRAFT 的新计划（不写平台 TermAlias）。
+  // 仅为与其他任务的登记口径一致而保留：当前租户通路走预算旁路、不产生持久回执，精修不调用 domain ack；
+  // 去重由 execution_operation（producer=taxonomy.refine_naics）承担。
+  { producerId: 'taxonomy.refine_naics', consumer: 'IcpService.generateQueryPlanForRequest', domainAggregateType: 'DiscoveryQueryPlan', identity: 'query-plan-id', resultStrategy: 'typed_projection', resultSchema: 'taxonomy-code/v1' },
   // M2.1：计划回执的「域」是 gain-saas 的 revision（plan 只能作为 DRAFT revision 存在）；
   // ACK 在回调交付成功后落本侧账本，domainAckKey=jobId、revision=回执摘要。
   { producerId: 'campaign.plan', consumer: 'CampaignPlanningActivities.deliverCampaignPlanRevision', domainAggregateType: 'CampaignRevision', identity: 'job-id-and-result-digest', resultStrategy: 'typed_projection', resultSchema: 'campaign-plan/v1' },

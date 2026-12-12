@@ -31,6 +31,14 @@ import {
   type PlanQueryShape,
 } from '../discovery/icp-to-cpv';
 import { resolveIcpToFda, buildFdaQuery, FDA_QUERY_SOURCE } from '../discovery/icp-to-fda';
+import {
+  SAMGOV_PROVIDER_KEY,
+  createNaicsRefineLedger,
+  naicsPlanRefineAllowed,
+  prepareNaicsPlanRefinement,
+  readNaicsPlanRefinement,
+  withNaicsPlanRefinement,
+} from '../discovery/naics-plan-refinement';
 import { withIcpTradeRole } from '../discovery/icp-trade-role';
 import { withIcpSniperAndSeedFilters } from '../discovery/ecosystem-sniper';
 import {
@@ -1020,6 +1028,85 @@ export class IcpService {
         where: { id: planId },
         data: { status: 'READY', version: { increment: 1 } },
       });
+    });
+  }
+
+  /**
+   * 查询计划生成的接口入口。工作空间不在 TAXONOMY_NAICS_PLAN_REFINE_WORKSPACES 白名单内时，直接调用
+   * generateQueryPlan，请求、计划与费用和改动前完全相同。白名单内时，先照常生成计划，再对这份仍是 DRAFT
+   * 的新计划附上 SAM.gov 的 NAICS 精修结果（见 attachNaicsPlanRefinement）。
+   */
+  async generateQueryPlanForRequest(ctx: RequestContext, icpId: string, attemptId?: string) {
+    if (!naicsPlanRefineAllowed(ctx.workspaceId)) return this.generateQueryPlan(ctx, icpId, attemptId);
+    const operationId = attemptId ?? randomUUID();
+    const plan = await this.generateQueryPlan(ctx, icpId, operationId);
+    return this.attachNaicsPlanRefinement(ctx, plan.id, operationId);
+  }
+
+  /**
+   * SAM.gov（美国联邦采购意向）的 NAICS 精修附注，只写本空间刚生成、仍为 DRAFT 的计划：
+   * - 已确认或已执行（冻结）的计划、已带结果的计划都不再写；
+   * - 产品只认服务端冻结的单一确认产品；美国市场、SAM.gov 启用、行业有确定性 NAICS 子树、平台别名未命中时才可能调用模型；
+   *   行业与别名只走确定性路径，不触发其他任务的模型调用；
+   * - 当前租户通路没有持久回执与 Domain ACK；同一请求的去重由本空间 execution_operation 操作账本承担
+   *   （成功复用、在途不重发、失败有限重试），付费结果先落账本，计划写不成也能被下一份计划复用；
+   * - 结果作为服务端元数据挂在首条查询的 naics_refinement 上，rationale 附一行说明，人工确认计划时可见；
+   *   失败、在途、多产品等只附说明不带结果；不写平台别名，也不写 ICP；
+   * - 写入以计划状态、版本与更新时间为乐观锁，ICP 版本在写入事务里复核；任何一项变了就不写。
+   */
+  private async attachNaicsPlanRefinement(ctx: RequestContext, planId: string, operationId: string) {
+    const snapshot = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const plan = await tx.discoveryQueryPlan.findFirst({ where: { id: planId, workspaceId: ctx.workspaceId } });
+      const open = plan?.status === 'DRAFT' && Array.isArray(plan.queries) && plan.queries.length > 0 &&
+        readNaicsPlanRefinement(plan.queries) === null;
+      const icp = open
+        ? await tx.icpDefinition.findFirst({
+            where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
+            select: { id: true, version: true, companyAttributes: true, targetMarkets: true },
+          })
+        : null;
+      if (!plan || !icp) return { plan, icp: null, samgovEnabled: false };
+      return { plan, icp, samgovEnabled: await this.providers.providerEnabled(tx, SAMGOV_PROVIDER_KEY) };
+    });
+    const { plan, icp } = snapshot;
+    if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+    if (!icp) return plan;
+    const planQueries = plan.queries as unknown as PlanQueryShape[];
+    const result = await prepareNaicsPlanRefinement(
+      new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry),
+      {
+        workspaceId: ctx.workspaceId,
+        planId,
+        icp,
+        planQueries,
+        samgovEnabled: snapshot.samgovEnabled,
+        runId: operationId,
+        ledger: createNaicsRefineLedger(this.prisma, ctx.workspaceId, icp.id),
+        warn: (message) => console.warn(`[icp] ${message}`),
+      },
+    );
+    const { refinement, note } = result;
+    const [first, ...rest] = planQueries;
+    if (!refinement && (!note || String(first?.rationale ?? '').split('\n').includes(note))) return plan;
+    const noted = note
+      ? [{ ...first!, rationale: [first!.rationale, note].filter(Boolean).join('\n') }, ...rest]
+      : planQueries;
+    const queries = withNaicsPlanRefinement(noted, refinement);
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const current = await tx.icpDefinition.findFirst({
+        where: { id: icp.id, workspaceId: ctx.workspaceId },
+        select: { version: true, status: true },
+      });
+      if (current?.version === icp.version && current.status === 'ACTIVE') {
+        await tx.discoveryQueryPlan.updateMany({
+          where: {
+            id: planId, workspaceId: ctx.workspaceId, status: 'DRAFT',
+            version: plan.version, updatedAt: plan.updatedAt,
+          },
+          data: { queries: queries as unknown as Prisma.InputJsonValue },
+        });
+      }
+      return tx.discoveryQueryPlan.findUniqueOrThrow({ where: { id: planId } });
     });
   }
 

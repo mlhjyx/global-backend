@@ -10,6 +10,10 @@ import {
   PAGE_PERSON_CONTACTS_EXTRACT_DESCRIPTION,
   PAGE_PERSON_CONTACTS_EXTRACT_OUTPUT_SCHEMA,
 } from './page-person-contacts-extract-schema';
+import {
+  TAXONOMY_NAICS_REFINE_OUTPUT_SCHEMA,
+  TAXONOMY_NAICS_REFINE_SYSTEM_PROMPT,
+} from './taxonomy-naics-refine';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
@@ -50,6 +54,13 @@ const DIRECTORY_MEMBERS_EXTRACT_MODEL =
   process.env.MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
 const PERSON_CONTACTS_EXTRACT_MODEL =
   process.env.MODEL_PERSON_CONTACTS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
+/**
+ * NAICS 官方原始码精修（taxonomy.refine_naics）只在 claude-opus-5-5 上完成过真实网关比对，
+ * 默认用它；MODEL_TAXONOMY_NAICS_REFINE_MODEL 或 MODEL_ACQUISITION_TASK_MODELS 可单独覆盖本任务，
+ * 不跟随 MODEL_ACQUISITION_MODEL（flash 档）变动，也不影响 taxonomy.normalize 的其他路由。
+ */
+const TAXONOMY_NAICS_REFINE_MODEL =
+  process.env.MODEL_TAXONOMY_NAICS_REFINE_MODEL?.trim() || 'claude-opus-5-5';
 
 /**
  * Optional per-task override: `MODEL_ACQUISITION_TASK_MODELS` is a JSON object
@@ -656,6 +667,26 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     timeoutMs: 60000,
     model: acquisitionModel('taxonomy.normalize', ACQUISITION_FLASH_TIER_MODEL), // 高频、冷路径（flash 档）
     acceptsModelSubstitute: true,
+    risk: 'low',
+    humanGate: false,
+  },
+
+  /**
+   * NAICS 产品精修的官方原始码路径。唯一调用方是查询计划生成（discovery/naics-plan-refinement.ts，
+   * 工作空间白名单 TAXONOMY_NAICS_PLAN_REFINE_WORKSPACES，默认空即关闭），结果只记在本空间该计划上，不写平台别名。
+   * 模型从 NAICS 2022 制造业对照投影里选原始码，解析器只取它在产品子树候选中的最长祖先。
+   * 不接受替身模型（未经比对的模型答案按无法核实处理），不开结果缓存。
+   */
+  'taxonomy.refine_naics': {
+    id: 'taxonomy.refine_naics',
+    promptVersion: 'prompt-v1',
+    description: TAXONOMY_NAICS_REFINE_SYSTEM_PROMPT,
+    outputSchema: TAXONOMY_NAICS_REFINE_OUTPUT_SCHEMA,
+    allowedTools: [], // 纯生成，无工具
+    maxCostCents: 5,
+    maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
+    timeoutMs: 60000,
+    model: acquisitionModel('taxonomy.refine_naics', TAXONOMY_NAICS_REFINE_MODEL),
     risk: 'low',
     humanGate: false,
   },
