@@ -10,6 +10,8 @@
 - [SaaS 接入指南](../packages/contracts/INTEGRATION.md)：按获客阶段列出核心 API 调用顺序、触达避让接口和事件消费步骤。
 - [Webhook 推送验签](../packages/contracts/events/WEBHOOK.md)：说明可选事件推送的 HMAC 验签、防重放与重试退避约定。
 
+- [产品事实与文稿核验](backend/product-evidence.md)说明取材、用途、修订及发送前的核对。引擎的 channels 表示获客数据源，内容分发与客户沟通由 SaaS 维护。
+
 ## 开发、CI 与运维
 
 - [运行、数据恢复与换版核对](backend/recovery-checks.md)可用于排查公司归属、联系人增量和交付回执。
