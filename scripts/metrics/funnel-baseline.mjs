@@ -168,7 +168,8 @@ people_email as (
   join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
   where cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
-    and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+    and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+         or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
     and cp.verified_at >= now() - interval '180 days'
     and coalesce(cp.email_type, 'other') not in
         ('role', 'generic_sales', 'procurement', 'finance', 'support')
@@ -213,7 +214,8 @@ strict_covered_accounts as (
   join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
   where cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
-    and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+    and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+         or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
     and cp.verified_at >= now() - interval '180 days'
     and coalesce(cp.email_type, 'other') not in
         ('role', 'generic_sales', 'procurement', 'finance', 'support')
@@ -238,7 +240,8 @@ valid_personal_points as (
   where ct.seniority in ('c_level', 'vp', 'director', 'manager')
     and (
       (cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
-        and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+        and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+         or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
         and cp.verified_at >= now() - interval '180 days'
         and coalesce(cp.email_type, 'other') not in
             ('role', 'generic_sales', 'procurement', 'finance', 'support'))
@@ -386,7 +389,7 @@ function renderMarkdown(data) {
   out.push("");
   out.push("## 6. VRIC（引擎侧部分）");
   out.push("");
-  out.push("口径：字典 §1.3（STRICT）与 §1.3.1（PLUS 通道拆分）的 1–3、6 条；suppression / OPT_OUT / 合法依据与 phone 的 `line_type`/抽呼校准在 SaaS 库与执行层，本库不可验——PLUS 是引擎侧上界。`verification_method` 取 schema 实际值 `smtp_rcpt | provider_reported | operator`。");
+  out.push("口径：字典 §1.3（STRICT）与 §1.3.1（PLUS 通道拆分）的 1–3、6 条；suppression / OPT_OUT / 合法依据与 phone 的 `line_type`/抽呼校准在 SaaS 库与执行层，本库不可验——PLUS 是引擎侧上界。`verification_method` 取 schema 实际值 `smtp_rcpt | provider_reported | operator | third_party_api（须通过四态核验）`。");
   out.push("");
   out.push(vricBlock("全库", data.vricAll));
   out.push(vricBlock("主租户", data.vricMain));
