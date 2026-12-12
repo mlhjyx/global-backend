@@ -18,6 +18,7 @@ import { OpenFdaDiscoveryProvider } from './providers/openfda.provider';
 import { OpenCorporatesDiscoveryProvider } from './providers/opencorporates.provider';
 import { CompaniesHouseRegistryDiscoveryProvider } from './providers/companies-house-registry.provider';
 import { ModelWebSearchDiscoveryProvider } from './providers/model-web-search.provider';
+import { registryFrameSourcePolicyInputs } from '../registry/frame-source-policies';
 import { RegistryFrameDiscoveryProvider } from './providers/registry-frame.provider';
 import { ChannelCatalogDiscoveryProvider } from './providers/channel-catalog.provider';
 import { GooglePlacesDiscoveryProvider } from './providers/google-places.provider';
@@ -904,6 +905,12 @@ export class DiscoveryProviderRegistry {
       update: {},
       create: { key: 'registry_frame', class: 'company_registry', status: 'DISABLED', costPerCallCents: 0 },
     });
+    // Only fill missing dataset policies. Site policy overrides and operator suspensions survive reseeding.
+    if (db.sourcePolicy) {
+      for (const create of registryFrameSourcePolicyInputs()) {
+        await db.sourcePolicy.upsert({ where: { domain: create.domain }, update: {}, create });
+      }
+    }
     // channel_catalog（Batch 1.4-B）：本地已审渠道库（source_channel_record），零出网零成本；默认 ENABLED。
     await db.dataProvider.upsert({
       where: { key: 'channel_catalog' },

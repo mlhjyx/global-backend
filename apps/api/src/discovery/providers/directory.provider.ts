@@ -6,7 +6,7 @@ import {
 import { readDirectoryAddress } from '../directory-address-contract';
 import { isValidEuVat } from '../website-profile/eu-vat';
 import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIntent } from '../product-intent';
-import { validGenericExternalId } from '../raw-source-external-id';
+import { directoryMemberId } from '../directory-member-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { ASSOCIATION_DIRECTORY_CATALOG, selectAssociationDirectories } from '../association-directory-catalog';
 import { validCompanyName } from '../raw-source-provider-schema';
@@ -2873,14 +2873,13 @@ export function mapDirectoryCompanyToRecord(args: {
     pageUrl: args.pageUrl,
     sourceDirectoryDomain: sourceDomain,
   });
-  const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
   const detailUrl = stableSourcePageUrl(args.company.detail_url);
   const detailDomain = normalizeDomain(detailUrl);
   const keepDetail = detailUrl && !isProPakDomain(detailDomain) && !args.isBlockedDomain?.(detailDomain);
   return {
-    externalId: !domain && !validGenericExternalId(externalId)
-      ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
-      : externalId,
+    externalId: directoryMemberId(sourceDomain, domain, [
+      sourceUrl, name, country, listingLocation, keepDetail ? detailUrl : null,
+    ]),
     name,
     domain,
     ...(country ? { country } : {}),
@@ -2922,7 +2921,6 @@ export function mapDirectoryCardToRecord(args: {
   const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({ location: listingLocation })
     ?? (typeof card.country === 'string' && /^[A-Z]{2}$/u.test(card.country) ? card.country : undefined);
-  const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
   const rawDetailCandidate = directoryMemberContactAddressEnabled()
     ? (args.company.detail_url ?? (typeof card.detailUrl === 'string' ? card.detailUrl : undefined))
     : undefined;
@@ -2989,9 +2987,11 @@ export function mapDirectoryCardToRecord(args: {
   }
 
   return {
-    externalId: !domain && !validGenericExternalId(externalId)
-      ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
-      : externalId,
+    externalId: directoryMemberId(sourceDomain, domain, [
+      sourceUrl, name, country, listingLocation, keepDetail ? detailUrl : null,
+      classifiedRegNumber, classifiedVatId, optionalExtended.city, optionalExtended.postal_code,
+      optionalExtended.address_line_1, optionalExtended.address_line_2,
+    ]),
     name,
     domain,
     ...(country ? { country } : {}),
@@ -3131,9 +3131,9 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
 
   // 从已登记展会按目标国优先注入至多 2 条参展商检索
   // 中文国内市场（language === 'zh'）保持纯中文目录意图串，不混入英文展会检索。
-  const catalogFairs = language === 'zh' || anchors.length
+  const catalogFairs = language === 'zh'
     ? []
-    : selectCatalogFairs({
+    : anchors.length ? selectProductTradeFairs(query) : selectCatalogFairs({
         industryTerms: [...industries, ...rawIndustries],
         keywords: [...keywords, ...rawKeywords],
         countries: targetCountryCodes(query).map((code) => code.toUpperCase()),
@@ -3141,7 +3141,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
       });
   const fairQueries = catalogFairs
     .slice(0, 2)
-    .flatMap((fair) => buildTradeFairSearchQueries(fair, [...keywords, ...industries], 1))
+    .flatMap((fair) => buildTradeFairSearchQueries(fair, anchors.length ? anchors : [...keywords, ...industries], 1))
     .slice(0, 2);
 
   const directoryQueries = intents.map((intent) => [topic, intent, region ?? ''].filter(Boolean).join(' ').trim());
@@ -3150,21 +3150,6 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
     : directoryQueries;
   // 去重 + 去过短
   return [...new Set(searches)].filter((q) => q.length > 5).slice(0, MAX_DIRECTORY_SEARCHES_PER_QUERY);
-}
-
-function slug(s: string): string {
-  const base = s
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
-    .replace(/^-+|-+$/g, '');
-  const ascii = base.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  if (base === ascii) return ascii.slice(0, 60);
-  // 外部 ID 契约是 ASCII（EXTERNAL_ID，raw-source-provider-schema）；中文名保留可读的
-  // ASCII 前缀并追加名称哈希——同一公司跨 run/跨页稳定、同前缀中文名不会互相碰撞。
-  // （2026-11-06 真实 run：中文名 slug 让 1878 条无 website 的目录记录全部载荷校验被拒。）
-  const digest = createHash('sha256').update(s).digest('hex').slice(0, 16);
-  const prefix = ascii.slice(0, 40).replace(/-+$/g, '');
-  return prefix ? `${prefix}-${digest}` : digest;
 }
 
 /** 从当前页文本里找"下一页"链接（同站，保留查询串翻页参数，跳过已抓取页）。 */
@@ -3208,15 +3193,23 @@ export function nextPageLink(
   return null;
 }
 
+/** Confirmed products supersede broad industry and model keywords. A fair is a
+ * local candidate only when a whole topic matches the selected product. */
+function selectProductTradeFairs(query: CompanyDiscoveryQuery) {
+  const countries = targetCountryCodes(query).map((code) => code.toUpperCase());
+  const products = directProductTerms(readProductIntent(query.filters));
+  return selectCatalogFairs({ keywords: products, countries }).filter((fair) =>
+    countries.includes(fair.countryIso) && products.some((name) => hasProductTerm(name, fair.topics)));
+}
+
 /** 选出与当前查询匹配且已启用、允许直抓（status=enabled 且 robotsPolicy !== 'B'，运行时仍遵守 robots.txt）的展会展商页直抓 URL（至多 2 个）。 */
 export function selectDirectTradeFairUrls(query: CompanyDiscoveryQuery, limit = 2): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
-  if (productSearchAnchors(query).length) return [];
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const rawIndustries = [...arr(f.industry), ...arr(f.sub_industry)];
   const rawKeywords = query.keywords ?? [];
-  const matched = selectCatalogFairs({
+  const matched = productSearchAnchors(query).length ? selectProductTradeFairs(query) : selectCatalogFairs({
     industryTerms: [...searchableTerms(rawIndustries), ...rawIndustries],
     keywords: [...searchableTerms(rawKeywords), ...rawKeywords],
     countries: targetCountryCodes(query).map((code) => code.toUpperCase()),

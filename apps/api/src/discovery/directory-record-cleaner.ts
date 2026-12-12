@@ -8,7 +8,7 @@ import { isContactFreeText } from './raw-source-provider-normalizer';
  *  2. 剔除协会自身、赞助商、导航栏/页脚/按钮及基础设施噪声条目；
  *  3. 官网域名规范化（剥离 tracking 参数与无效路径，拦截非 HTTP 协议/IP/社媒/CDN/来源站自身域名）；
  *  4. 按抽取位置或名录所属国回填缺失 ISO2 国别（泛欧名录不猜国）；
- *  5. 跨名录同域名 / 同规范公司名去重（有域名记录优先升级并补齐缺失国别，保持 lineage 归属一致）。
+ *  5. 仅去除同一来源的重复会员记录，保留各卡独立的官网归属与采集血缘。
  */
 import {
   associationDirectoryCountryIso,
@@ -16,6 +16,7 @@ import {
 } from './association-directory-catalog';
 import { normalizeCompanyNameTypography } from './company-name-format';
 import { normalizeCountryValue } from './company-normalization';
+import type { DirectoryCardTrace } from './directory-card-evidence';
 import { normalizeCompanyName, normalizeDomain } from './identity';
 import type { ProviderCompanyRecord } from './provider-contract';
 
@@ -325,90 +326,36 @@ export interface DedupeDirectoryRecordItem<C = unknown> {
   readonly collector: C;
 }
 
-function normalizedNameDedupeKey(name: string): string {
-  return normalizeCompanyName(name) || name.toLowerCase().trim();
-}
-
-function countriesCompatible(left?: string, right?: string): boolean {
-  if (!left || !right) return true;
-  return left.toUpperCase() === right.toUpperCase();
-}
-
-function mergeRecordBackfill(
-  primary: ProviderCompanyRecord,
-  secondary: ProviderCompanyRecord,
-): ProviderCompanyRecord {
-  const country = primary.country ?? secondary.country;
-  if (country === primary.country) return primary;
-  return { ...primary, country };
-}
-
 /**
- * 跨名录同域名 / 同公司名去重：
- *  - 同规范域名直接归并（后到记录若补齐缺失 country 则回填到保留记录）；
- *  - 同规范公司名（去多国法律后缀）且国别兼容（同国或一方缺国）归并：
- *    - 保留卡片字段时，两条记录各有不同官网则保留两条会员证据；
- *    - 若已有记录无域名而新记录有域名，升级为新记录（连同其 collector 一起替换，确保 lineage 与 provenance 一致）；
- *    - 否则保留先到记录并补齐缺失国别。
+ * 此处只去重来源证据。一个输出索引只对应一份 collector 和一张卡，
+ * 即使登记号相同也要保留不同来源，由下游关联到法人。缺失字段不能作通配符。
  */
 export function dedupeDirectoryRecords<C>(
   items: readonly DedupeDirectoryRecordItem<C>[],
   preserveCardFields = false,
 ): readonly DedupeDirectoryRecordItem<C>[] {
-  const kept: Array<DedupeDirectoryRecordItem<C>> = [];
-  const indexByDomain = new Map<string, number>();
-  const indexesByName = new Map<string, number[]>();
-
-  const findNameMatchIndex = (nameKey: string, country?: string, domain?: string): number | undefined => {
-    const candidates = indexesByName.get(nameKey);
-    if (!candidates) return undefined;
-    return candidates.find((idx) => {
-      const keptRecord = kept[idx]!.record;
-      const keptDomain = keptRecord.domain?.toLowerCase();
-      return countriesCompatible(keptRecord.country, country) &&
-        (!preserveCardFields || !keptDomain || !domain || keptDomain === domain);
-    });
-  };
-
-  for (const item of items) {
-    const domain = item.record.domain?.toLowerCase();
-    const nameKey = normalizedNameDedupeKey(item.record.name);
-    const domainIdx = domain ? indexByDomain.get(domain) : undefined;
-    const nameIdx = findNameMatchIndex(nameKey, item.record.country, domain);
-    const matchIdx = domainIdx ?? nameIdx;
-
-    if (matchIdx === undefined) {
-      const nextIdx = kept.length;
-      kept.push(item);
-      if (domain) indexByDomain.set(domain, nextIdx);
-      const list = indexesByName.get(nameKey) ?? [];
-      list.push(nextIdx);
-      indexesByName.set(nameKey, list);
-      continue;
-    }
-
-    const existing = kept[matchIdx]!;
-    // 先到无域名、后到有域名：升级为带域名记录（连同 collector 保持血缘一致）
-    if (!existing.record.domain && domain) {
-      kept[matchIdx] = Object.freeze({
-        record: preserveCardFields ? item.record : mergeRecordBackfill(item.record, existing.record),
-        collector: item.collector,
-      });
-      indexByDomain.set(domain, matchIdx);
-      continue;
-    }
-    // 否则保留先到记录，仅按需补齐缺失国别
-    const merged = preserveCardFields ? existing.record : mergeRecordBackfill(existing.record, item.record);
-    if (merged !== existing.record) {
-      kept[matchIdx] = Object.freeze({ record: merged, collector: existing.collector });
-    }
-  }
-  return kept;
+  const seen = new Set<string>();
+  return items.filter(({ record, collector }) => {
+    const trace = preserveCardFields
+      ? (collector as { cardTrace?: DirectoryCardTrace } | null)?.cardTrace
+      : undefined;
+    const attrs = record.attributes;
+    // 旧抽取和降级路径没有卡号，仍需区分完整名称（含法人后缀）、分支及来源。
+    const key = JSON.stringify([
+      record.provenance?.sourceUrl, attrs?.source_directory, trace?.card?.key,
+      record.externalId, record.name.normalize('NFKC').toLowerCase().trim(),
+      record.domain?.toLowerCase(), record.country?.toUpperCase(),
+      record.identifier?.scheme, record.identifier?.value, attrs?.registration_number, attrs?.vat_id,
+      attrs?.detail_url, attrs?.listing_location, attrs?.city, attrs?.postal_code,
+      attrs?.address_line_1, attrs?.address_line_2,
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-// ---------------------------------------------------------------------------
-// Card evidence only (DIRECTORY_CARD_EVIDENCE_ENABLED=1). The functions above are
-// the flag-off path and stay exactly as on main.
+// Card evidence only (DIRECTORY_CARD_EVIDENCE_ENABLED=1).
 
 /** Wider CTA wording, matched against the whole name only. */
 const CARD_NOISE_NAME_PATTERN_RE =

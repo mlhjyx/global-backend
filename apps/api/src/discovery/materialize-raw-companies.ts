@@ -1,7 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { recordLegacySourceAttribution } from '../evaluation/discovery-source-attribution';
 import { ApplicationFailure } from '@temporalio/activity';
+import { currentRegistryFrameRecordIds } from '../registry/query';
 import { companyIdentity } from './identity';
+import { directoryCompanyIdentity } from './directory-company-identity';
 import { resolveDirectoryCompanyCountry } from './directory-record-cleaner';
 import { isProductDiscoveryRawRecord, resolveEvidenceLicense } from './evidence-license';
 import { loadMaterializableCompanyState } from './company-suppression-gate';
@@ -71,7 +73,7 @@ function isPrismaUniqueCollision(error: unknown): boolean {
 export async function materializeRawCompanies(
   tx: Prisma.TransactionClient,
   args: { workspaceId: string; runId: string; rawRecordIds?: string[] },
-): Promise<{ companies: number; suppressed: number }> {
+): Promise<{ companies: number; suppressed: number; staleRegistryRecords?: number }> {
   // Canonical materialization participates in the same linearization
   // protocol as suppression creation and downstream PII commits. This
   // stage performs no network I/O, so the transaction-scoped lock covers
@@ -103,8 +105,10 @@ export async function materializeRawCompanies(
   });
   const linkedCompanies = new Set<string>();
   const createdCompanies = new Set<string>();
-  let companies = 0;
+  const changedCompanies = new Set<string>();
   let suppressed = 0;
+  let staleRegistryRecords = 0;
+  const currentFrameIds = await currentRegistryFrameRecordIds(tx, raws);
   for (const raw of raws) {
     if (!isProductDiscoveryRawRecord(raw)) continue;
     const rec = raw.payload as unknown as {
@@ -132,13 +136,32 @@ export async function materializeRawCompanies(
             pageUrl: raw.sourceUrl,
           })
         : undefined);
-    const identity = companyIdentity({
-      name: rec.name,
-      domain: rec.domain,
-      country: resolvedCountry,
-      identifier: rec.identifier, // §8.4：无域名时按税号消歧，防同名同国不同实体误并
-    });
     await lockCompanyRawIdentity(tx, args.workspaceId, raw.id);
+    const existingLink = await tx.identityLink.findFirst({
+      where: {
+        workspaceId: args.workspaceId,
+        canonicalType: 'company',
+        rawRecordId: raw.id,
+      },
+      select: { id: true, canonicalId: true },
+    });
+    const subject = { name: rec.name, domain: rec.domain, country: resolvedCountry, identifier: rec.identifier };
+    let identity = companyIdentity(subject);
+    if (existingLink) {
+      // Replay must follow the original binding even after new evidence arrives.
+      const linked = await tx.canonicalCompany.findFirst({
+        where: { workspaceId: args.workspaceId, id: existingLink.canonicalId },
+        select: { dedupeKey: true },
+      });
+      if (linked) identity = { ...identity, dedupeKey: linked.dedupeKey };
+    } else if (raw.providerKey === 'registry_frame' && !currentFrameIds.has(raw.id)) {
+      staleRegistryRecords += 1;
+      continue;
+    } else if (raw.providerKey === 'directory' || identity.matchRule !== 'identifier_exact') {
+      identity = await directoryCompanyIdentity(
+        tx, args.workspaceId, { ...subject, attributes: rec.attributes }, raw.providerKey === 'directory',
+      );
+    }
     const materialization = await loadMaterializableCompanyState(
       tx,
       args.workspaceId,
@@ -152,14 +175,6 @@ export async function materializeRawCompanies(
     }
 
     const prior = materialization.prior;
-    const existingLink = await tx.identityLink.findFirst({
-      where: {
-        workspaceId: args.workspaceId,
-        canonicalType: 'company',
-        rawRecordId: raw.id,
-      },
-      select: { id: true, canonicalId: true },
-    });
     // Suppression admission remains first; a linked Raw observation then
     // wins before stale contribution bytes are merged into Canonical.
     if (existingLink) {
@@ -191,6 +206,8 @@ export async function materializeRawCompanies(
         rec.region !== prior.region,
     );
     // 后到的源只补缺，不覆盖已有国别/行业/规模/营收
+    const domainBackfilled = (raw.providerKey === 'directory' || identity.dedupeKey.startsWith('directory:')) &&
+      prior && !prior.domain && rec.domain;
     const countryBackfilled = Boolean(
       prior && !prior.country && typeof resolvedCountry === 'string',
     );
@@ -208,6 +225,7 @@ export async function materializeRawCompanies(
       !prior ||
       attributesChanged ||
       regionChanged ||
+      domainBackfilled ||
       countryBackfilled ||
       industryBackfilled ||
       employeeCountBackfilled ||
@@ -222,6 +240,7 @@ export async function materializeRawCompanies(
           },
           update: {
             // 后到的源只补缺，不覆盖已有值（冲突留在 field_evidence 里可见）
+            ...(domainBackfilled ? { domain: { set: rec.domain } } : {}),
             ...(countryBackfilled ? { country: { set: resolvedCountry } } : {}),
             ...(industryBackfilled ? { industry: { set: rec.industry } } : {}),
             ...(employeeCountBackfilled ? { employeeCount: { set: rec.employeeCount } } : {}),
@@ -420,7 +439,7 @@ export async function materializeRawCompanies(
         }
       }
     }
-    if (canonicalChanged) companies += 1;
+    if (canonicalChanged) changedCompanies.add(canonical.id);
     linkedCompanies.add(canonical.id);
     if (!prior) createdCompanies.add(canonical.id);
 
@@ -479,5 +498,5 @@ export async function materializeRawCompanies(
     }
   }
   await recordLegacySourceAttribution(tx, args, [...linkedCompanies], [...createdCompanies]);
-  return { companies, suppressed };
+  return { companies: changedCompanies.size, suppressed, ...(staleRegistryRecords ? { staleRegistryRecords } : {}) };
 }

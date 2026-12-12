@@ -1,3 +1,5 @@
+import { matchesDirectoryMemberId } from "./directory-member-id";
+import { REGISTRY_FRAME_CONTRACTS, REGISTRY_FRAME_KEYS, REGISTRY_FRAME_PARSER, registryFrameContract } from "../registry/raw-contract";
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { readDirectoryAddress } from "./directory-address-contract";
 import { validExternalId, validGenericExternalId } from "./raw-source-external-id";
@@ -80,6 +82,7 @@ const SOURCE_CLASSES = new Set([
   "industry_data",
 ]);
 const GOVERNED_PROVIDERS = new Set([
+  "registry_frame",
   "registry",
   "directory",
   "wikidata",
@@ -96,6 +99,7 @@ const GOVERNED_PROVIDERS = new Set([
 ]);
 const LICENSES_BY_PROVIDER: Readonly<Record<string, ReadonlySet<string>>> =
   Object.freeze({
+    registry_frame: new Set(REGISTRY_FRAME_CONTRACTS.map(contract => contract.license)),
     registry: new Set(["public", "licensed", "byo"]),
     directory: new Set(["public", "licensed", "byo", "SOURCE_SPECIFIC_RESTRICTED"]),
     channel_catalog: new Set(["public", "licensed", "byo"]),
@@ -363,6 +367,9 @@ function validIdentifier(providerKey: string, value: unknown): boolean {
     !isSecretFreeText(identifier)
   ) {
     return false;
+  }
+  if (providerKey === "registry_frame") {
+    return registryFrameContract(scheme)?.validNumber(identifier) === true;
   }
   if (providerKey === "registry") {
     return (
@@ -1127,6 +1134,15 @@ function validAttributes(providerKey: string, value: unknown): boolean {
   const input = record(value);
   if (!input) return false;
   switch (providerKey) {
+    case "registry_frame": {
+      const reg = record(input.registry);
+      return exactKeys(input, ["registry"]) && !!reg &&
+        keysWithin(reg, ["scheme", "reg_number", "status", "legal_form", "nace", "nace_version", "frame_key", "snapshot_id"]) &&
+        typeof reg.snapshot_id === "string" && LOWER_UUID.test(reg.snapshot_id) &&
+        reg.status === "ACTIVE" &&
+        (reg.legal_form === undefined || (typeof reg.legal_form === "string" && /^[a-z_]{1,32}$/u.test(reg.legal_form))) &&
+        (reg.nace === undefined || (typeof reg.nace === "string" && /^[0-9]{2}(?:[.][0-9]{1,2})?$/u.test(reg.nace)));
+    }
     case "registry":
       return validRegistryAttributes(input);
     case "directory":
@@ -1360,11 +1376,24 @@ function validProviderBindings(
     return false;
   }
   switch (providerKey) {
+    case "registry_frame": {
+      const reg = record(attributes.registry);
+      const id = record(payload.identifier);
+      if (!reg || !id || typeof id.scheme !== "string" || typeof id.value !== "string") return false;
+      const contract = registryFrameContract(id.scheme);
+      return !!contract && reg.scheme === id.scheme && reg.reg_number === id.value &&
+        payload.externalId === `${id.scheme}:${id.value}` &&
+        reg.frame_key === contract.frameKey && reg.nace_version === contract.naceVersion &&
+        payload.country === contract.country && payload.license === contract.license &&
+        provenance.sourceUrl === contract.sourceUrl && provenance.parserVersion === REGISTRY_FRAME_PARSER &&
+        (payload.region === undefined || (typeof payload.region === "string" && /^[A-Z]{2,3}$/u.test(payload.region)));
+    }
     case "directory": {
-      const externalIdMatches = typeof payload.domain === "string"
-        ? payload.externalId === `directory:${payload.domain}`
-        : typeof payload.externalId === "string" &&
-          payload.externalId.startsWith(`directory:${String(attributes.source_directory)}:`);
+      const externalIdMatches = matchesDirectoryMemberId(payload.externalId, attributes.source_directory, payload.domain) ||
+        (typeof payload.domain === "string"
+          ? payload.externalId === `directory:${payload.domain}`
+          : typeof payload.externalId === "string" &&
+            payload.externalId.startsWith(`directory:${String(attributes.source_directory)}:`));
       const sourceDirectoryMatches = host.replace(/^www\./u, "") === attributes.source_directory;
       if (!externalIdMatches) onDirectoryFailure?.("externalId.directory_binding");
       if (!sourceDirectoryMatches) onDirectoryFailure?.("provenance.source_directory_binding");
@@ -1549,7 +1578,10 @@ export function validateRawSourceProviderPayload(
   }
   const input = record(normalized);
   if (!input) return reject("MALFORMED_PAYLOAD", ["payload.object"]);
-  if (Object.keys(input).some((key) => !TOP_LEVEL_KEYS.has(key))) {
+  const knownKeys = providerKey === "registry_frame"
+    ? keysWithin(input, REGISTRY_FRAME_KEYS)
+    : Object.keys(input).every((key) => TOP_LEVEL_KEYS.has(key));
+  if (!knownKeys) {
     if (!diagnose) probeFail(providerKey, "top-level-keys", normalized, ["UNKNOWN_PAYLOAD_FIELD"]);
     return reject("UNKNOWN_PAYLOAD_FIELD", ["payload.keys"]);
   }
@@ -1611,6 +1643,7 @@ export function validateRawSourceProviderPayload(
 
 const PROVIDER_TOP_LEVEL_KEYS: Readonly<Record<string, readonly string[]>> =
   Object.freeze({
+    registry_frame: REGISTRY_FRAME_KEYS,
     registry: [
       "attributes", "country", "domain", "employeeCount", "externalId",
       "identifier", "industry", "license", "name", "provenance", "revenueUsd",

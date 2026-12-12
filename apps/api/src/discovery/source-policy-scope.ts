@@ -1,3 +1,5 @@
+import { REGISTRY_FRAME_CONTRACTS } from "../registry/raw-contract";
+
 /**
  * Reserved `source_policy.domain` key of the generic policy for a company's own website.
  *
@@ -137,7 +139,8 @@ export const DIRECTORY_FALLBACK_BLOCKED_DOMAINS: readonly string[] = Object.free
 export function isReservedSourcePolicyDomain(domain: string): boolean {
   return (
     domain === PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN ||
-    domain === DIRECTORY_PUBLIC_B2B_LISTING_POLICY_DOMAIN
+    domain === DIRECTORY_PUBLIC_B2B_LISTING_POLICY_DOMAIN ||
+    REGISTRY_FRAME_CONTRACTS.some(contract => contract.policyDomain === domain)
   );
 }
 
@@ -156,7 +159,13 @@ export function fallbackSourcePolicyDomain(
   host: string | null,
   hostname: string,
   recordDomain: unknown,
+  sourceUrl?: string | null,
 ): string | null {
+  if (providerKey === "registry_frame") {
+    const contract = REGISTRY_FRAME_CONTRACTS.find(entry => entry.sourceUrl === sourceUrl);
+    return contract && host === new URL(contract.sourceUrl).hostname && hostname === host
+      ? contract.policyDomain : null;
+  }
   const ownDomain = typeof recordDomain === "string" ? recordDomain : null;
   // Must stay 1:1 with PostgreSQL `raw_source_policy_binding_v3`:
   // `regexp_replace(p_source_host, '^www\.', '')` (= `hostname`) must equal `p_payload->>'domain'`.

@@ -16,6 +16,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import type { CompanyIdentifier } from '../discovery/identity';
 import { normalizeDomain } from '../discovery/identity';
 import type { ProviderCompanyRecord } from '../discovery/provider-contract';
+import { REGISTRY_FRAME_CONTRACTS, REGISTRY_FRAME_PARSER } from './raw-contract';
 import type { EmployeeBand, RegistryEntityStatus } from './frame-types';
 import { EMPLOYEE_BANDS, REGISTRY_ENTITY_STATUSES } from './frame-types';
 
@@ -184,19 +185,35 @@ function nacePrefixVariants(prefix: string): string[] {
   return [prefix, dotted];
 }
 
+/** Inventory and discovery must admit exactly the same corporate frames. */
+export function registryFrameScope(contract: typeof REGISTRY_FRAME_CONTRACTS[number]) {
+  const { country, scheme, frameKey, sourceUrl, license: licence } = contract;
+  return { country, scheme, frameKey, sourceUrl, licence, status: 'ACTIVE' };
+}
+
+export function registryEntityScope(contract: typeof REGISTRY_FRAME_CONTRACTS[number]) {
+  const { country, scheme, naceVersion, frameKey } = contract;
+  return {
+    country, scheme, naceVersion, status: 'ACTIVE', withdrawnAt: null,
+    lastSnapshot: { status: 'PARSED', frame: { frameKey } },
+  };
+}
+
 /** filters → Prisma 查询参数（全参数化；排序固定保证确定性）。 */
 export function buildRegistryEntityQuery(filters: RegistryQueryFilters): {
   where: Prisma.RegistryEntityWhereInput;
   orderBy: Prisma.RegistryEntityOrderByWithRelationInput[];
   take: number;
 } {
+  const contract = REGISTRY_FRAME_CONTRACTS.find(c =>
+    c.country === filters.country && (!filters.scheme || filters.scheme === c.scheme));
+  if (!contract || filters.status !== 'ACTIVE') {
+    return { where: { id: { in: [] } }, orderBy: [], take: 0 };
+  }
   const naceVariants = [...new Set(filters.nacePrefixes.flatMap(nacePrefixVariants))];
   const where: Prisma.RegistryEntityWhereInput = {
-    country: filters.country,
-    status: filters.status,
-    withdrawnAt: null,
-    lastSnapshot: { status: 'PARSED' },
-    ...(filters.scheme ? { scheme: filters.scheme } : {}),
+    ...registryEntityScope(contract),
+    sourceFrame: registryFrameScope(contract),
     ...(naceVariants.length > 0
       ? { OR: naceVariants.map((prefix) => ({ nace: { startsWith: prefix } })) }
       : {}),
@@ -254,7 +271,9 @@ export interface RegistryQueryRow {
   identifiers: unknown;
   attributes: unknown;
   lastSnapshotId: string;
-  sourceFrame: { frameKey: string; licence: string } | null;
+  contentHash: string;
+  lastSnapshot: { fetchedAt: Date };
+  sourceFrame: { frameKey: string; licence: string; sourceUrl: string };
 }
 
 /** 查询投影：只取映射所需列（不把 attributes/address 带进候选记录）。 */
@@ -273,7 +292,9 @@ export const REGISTRY_QUERY_SELECT = {
   identifiers: true,
   attributes: true,
   lastSnapshotId: true,
-  sourceFrame: { select: { frameKey: true, licence: true } },
+  contentHash: true,
+  lastSnapshot: { select: { fetchedAt: true } },
+  sourceFrame: { select: { frameKey: true, licence: true, sourceUrl: true } },
 } as const;
 
 function sourceAttributesOf(value: unknown): Record<string, string> | null {
@@ -298,6 +319,19 @@ function identifiersOf(value: unknown): Array<{ scheme: string; value: string }>
   return identifiers.length > 0 ? identifiers : null;
 }
 
+// Canonicalize only a numbered corporate name whose ACN is independently
+// attested by both the ABN suffix and the source identifier. Keep the generic
+// contact guard unchanged. Mirror the projection in the Raw writer.
+function registryCompanyName(row: RegistryQueryRow): string {
+  const name = row.name.normalize('NFKC');
+  if (row.scheme !== 'au_abn') return name;
+  const numbered = /^(?:A[.]C[.]N[.]|ACN) ([0-9]{3} ?[0-9]{3} ?[0-9]{3}) ((?:PTY )?LTD)$/iu.exec(name);
+  const acn = numbered?.[1]?.replaceAll(' ', '');
+  if (!acn || !row.regNumber.endsWith(acn) ||
+      !identifiersOf(row.identifiers)?.some(id => id.scheme === 'au_acn' && id.value === acn)) return name;
+  return `ACN${acn} ${numbered?.[2]}`;
+}
+
 /** 单行 → ProviderCompanyRecord（§3.9.13 投影规则；domain 仅当源自带，注册库通常为 null）。 */
 export function toProviderCompanyRecord(row: RegistryQueryRow): ProviderCompanyRecord {
   const identifier: CompanyIdentifier = { scheme: row.scheme, value: row.regNumber };
@@ -305,13 +339,19 @@ export function toProviderCompanyRecord(row: RegistryQueryRow): ProviderCompanyR
   const employeeCount = employeeCountForBand(row.employeeBand);
   return {
     externalId: `${row.scheme}:${row.regNumber}`,
-    name: row.name,
+    name: registryCompanyName(row),
     ...(domain ? { domain } : {}),
     country: row.country,
     ...(row.region ? { region: row.region } : {}),
     ...(employeeCount !== undefined ? { employeeCount } : {}),
     identifier,
-    license: row.sourceFrame?.licence,
+    license: row.sourceFrame.licence,
+    provenance: {
+      sourceUrl: row.sourceFrame.sourceUrl,
+      fetchedAt: row.lastSnapshot.fetchedAt.toISOString(),
+      contentHash: row.contentHash,
+      parserVersion: REGISTRY_FRAME_PARSER,
+    },
     attributes: {
       registry: {
         scheme: row.scheme,
@@ -325,7 +365,7 @@ export function toProviderCompanyRecord(row: RegistryQueryRow): ProviderCompanyR
         // 源特有属性（如 FR diffusionCommerciale=false=当事人反对商业推介）：下游触达
         // 过滤（P4 抑制联动）据此消费；查询层不做隐式过滤，语义不在本层猜。
         sourceAttributes: sourceAttributesOf(row.attributes),
-        frameKey: row.sourceFrame?.frameKey ?? null,
+        frameKey: row.sourceFrame.frameKey,
         snapshotId: row.lastSnapshotId,
       },
     },
@@ -338,6 +378,7 @@ export async function queryRegistryEntities(
   filters: RegistryQueryFilters,
 ): Promise<ProviderCompanyRecord[]> {
   const query = buildRegistryEntityQuery(filters);
+  if (!query.take) return [];
   const rows = (await prisma.registryEntity.findMany({
     where: query.where,
     orderBy: query.orderBy,
@@ -345,4 +386,40 @@ export async function queryRegistryEntities(
     select: REGISTRY_QUERY_SELECT,
   })) as RegistryQueryRow[];
   return rows.map(toProviderCompanyRecord);
+}
+
+/**
+ * Recheck the entire batch at one database snapshot before first materialization.
+ * An unchanged entity can move to a newer parsed snapshot. Its original Raw
+ * evidence remains bound to the original snapshot and fetch time. Never relabel
+ * a changed entity, a withdrawn registration or an unparsed import.
+ */
+export async function currentRegistryFrameRecordIds(
+  tx: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  rows: readonly { id: string; providerKey: string }[],
+): Promise<ReadonlySet<string>> {
+  const ids = rows.filter(row => row.providerKey === 'registry_frame').map(row => row.id);
+  if (!ids.length) return new Set();
+  const current = await tx.$queryRaw<{ id: string }[]>`
+    SELECT r.id
+    FROM public.raw_source_record r
+    JOIN public.registry_entity e ON e.scheme = r.payload #>> '{identifier,scheme}'
+      AND e.reg_number = r.payload #>> '{identifier,value}'
+    JOIN public.registry_frame f ON f.id = e.source_frame_id
+      AND f.scheme = e.scheme AND f.country = e.country
+    JOIN public.registry_snapshot latest ON latest.id = e.last_snapshot_id AND latest.frame_id = f.id
+    JOIN public.registry_snapshot original ON original.frame_id = f.id
+      AND original.id::text = r.payload #>> '{attributes,registry,snapshot_id}'
+    WHERE r.id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+      AND r.workspace_id = public.current_workspace_id()
+      AND r.provider_key = 'registry_frame' AND r.ingest_status = 'ACCEPTED'
+      AND r.parser_version = 'registry-frame/v1'
+      AND r.fetched_at = original.fetched_at AND original.status IN ('PARSED', 'SUPERSEDED')
+      AND latest.status = 'PARSED' AND latest.fetched_at >= original.fetched_at
+      AND f.status = 'ACTIVE' AND f.frame_key = r.payload #>> '{attributes,registry,frame_key}'
+      AND f.source_url = r.source_url AND f.licence = r.payload->>'license'
+      AND e.status = 'ACTIVE' AND e.withdrawn_at IS NULL AND e.content_hash = r.content_hash
+      AND e.country = r.payload->>'country'
+  `;
+  return new Set(current.map(row => row.id));
 }
