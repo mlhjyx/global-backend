@@ -219,7 +219,7 @@ export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
     ...(noticeTitle ? { noticeTitle } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
-    buyerNames: preferredNames(languageGroups(raw['buyer-name'])),
+    buyerNames: organizationNameSlots(languageGroups(raw['buyer-name'])),
     buyerCountries: asStringArray(raw['buyer-country']),
     ...(buyerCities.length ? { buyerCities } : {}),
     ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),
@@ -266,10 +266,31 @@ function preferredNames(groups: unknown[][]): string[] {
   return best;
 }
 
+/** 各语言可能分别列出联合采购人。保留同名在任一语言下的最大出现次数，
+ * 避免漏掉联合买方，也避免把相同的多语副本重复算为标段。 */
+function organizationNameSlots(groups: unknown[][]): string[] {
+  const names: string[] = [];
+  const occurrences = new Map<string, number>();
+  for (const group of groups) {
+    const counts = new Map<string, number>();
+    for (const raw of group) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const name = raw.trim();
+      const count = (counts.get(name) ?? 0) + 1;
+      counts.set(name, count);
+      if (count > (occurrences.get(name) ?? 0)) {
+        occurrences.set(name, count);
+        names.push(name);
+      }
+    }
+  }
+  return names;
+}
+
 /** 只认覆盖所有不同名称且一致的共同国别，绝不按位置归属。 */
 export function sharedTedCountry(names: readonly unknown[], countries: unknown[]): string | undefined {
   const distinctNames = new Set(names.map(v => typeof v === 'string' ? v.trim() : ''));
-  if (!distinctNames.size || distinctNames.has('') || countries.length < distinctNames.size) return undefined;
+  if (!distinctNames.size || distinctNames.has('') || (distinctNames.size > 1 && countries.length < names.length)) return undefined;
   return uniqueFact(countries);
 }
 
@@ -277,7 +298,7 @@ export function mapTedWinners(raw: Record<string, unknown>): TedWinner[] {
   const groups = languageGroups(raw['winner-name']);
   const names = preferredNames(groups);
   const allNames = groups.flat();
-  const country = sharedTedCountry(allNames, asValues(raw['winner-country']));
+  const country = sharedTedCountry(organizationNameSlots(groups), asValues(raw['winner-country']));
   if (!uniqueFact(allNames) || (raw['winner-country'] != null && !country)) {
     return names.map(name => ({ name, country }));
   }
@@ -378,7 +399,7 @@ export function mapContractNotice(raw: Record<string, unknown>): TedContractNoti
     ...(noticeTitle ? { noticeTitle } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
-    buyerNames: preferredNames(languageGroups(raw['buyer-name'])),
+    buyerNames: organizationNameSlots(languageGroups(raw['buyer-name'])),
     buyerCountries: asStringArray(raw['buyer-country']),
     ...(buyerCities.length ? { buyerCities } : {}),
     ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),
