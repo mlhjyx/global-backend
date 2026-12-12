@@ -1810,6 +1810,27 @@ function evaluateOfficialIpcNaceAlignment(
       if (pref.length === 4 && /^[A-H][0-9]{2}[A-Z]$/u.test(pref)) {
         totalWeight += cnt;
         if (needsGroup(pref)) {
+          // 入库器按每篇文献去重后记录大组键（例如 B01D46）。一篇可能有多个
+          // 大组，不能相加推断覆盖率。用最大单组篇数作为交集下界；没有任何
+          // 单组覆盖全部时，也不能从零命中推断行业冲突。
+          let covered = 0;
+          let matched = 0;
+          for (const [group, count] of Object.entries(prefixMap)) {
+            if (!group.startsWith(pref) || !/^\d+$/u.test(group.slice(4))) continue;
+            if (!Number.isSafeInteger(count) || count <= 0 || count > cnt) continue;
+            covered = Math.max(covered, count);
+            if (matchesOfficialIpcPrefixSet(group + '/', ipcPrefixes)) {
+              matched = Math.max(matched, count);
+            }
+          }
+          if (covered > 0) {
+            if (covered < cnt) missingGroup = true;
+            if (matched > 0) {
+              matchedWeight += matched;
+              matchedSet.add(pref);
+            }
+            continue;
+          }
           const matchingFull = fullCodes.filter((c) =>
             c.replace(/\s+/gu, '').toUpperCase().startsWith(pref),
           );
