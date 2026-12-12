@@ -519,7 +519,7 @@ function personHasExtendedLatinToken(person: WebsitePersonCandidate, token: stri
 
 /**
  * 严格校验「同一精确单人卡」内邮箱本地部分与卡片具名人之间的身份对齐（规则 A–E）。
- * 缺失明确对齐时（如仅单人卡同框但邮箱账号无法与原名/转写对应，例 S164）一律返回 false。
+ * 缺失明确对齐时（如仅单人卡同框但邮箱账号无法与原名/转写对应）一律返回 false。
  */
 export function emailAlignsWithSameCardPerson(args: {
   readonly email: string;
