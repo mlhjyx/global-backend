@@ -15,7 +15,7 @@
       "exprStatus": "PENDING",
       "definition": "每 1,000 个 ICP 匹配账户中，满足「决策人角色 + email VALID 且非 catch-all + 180 天内验证（verified_at <= dayEnd）+ 未 suppression + 有合法依据」的独立人数密度（STRICT，对外口径）；人数密度允许超过 1,000，置信区间采用参数化 Poisson bootstrap，空分母不记为 0。公司级覆盖比例另见 T0-003，有效个人点数另见 T2-011。",
       "numerator": {
-        "expr": "count(distinct canonical_contact.dedupe_key) filter (where contact_point.type='email' and contact_point.status='VALID' and contact_point.catch_all='not_catch_all' and contact_point.verification_method in ('smtp_rcpt','provider_reported','operator') and contact_point.verified_at between dayEnd-interval '180 days' and dayEnd and coalesce(contact_point.email_type,'other') not in ('role','generic_sales','procurement','finance','support') and canonical_contact.seniority in ('c_level','vp','director','manager'))",
+        "expr": "count(distinct canonical_contact.dedupe_key) filter (where contact_point.type='email' and contact_point.status='VALID' and contact_point.catch_all='not_catch_all' and (contact_point.verification_method in ('smtp_rcpt','provider_reported','operator') or (contact_point.verification_method='third_party_api' and contact_point.verification_state='VALID')) and contact_point.verified_at between dayEnd-interval '180 days' and dayEnd and coalesce(contact_point.email_type,'other') not in ('role','generic_sales','procurement','finance','support') and canonical_contact.seniority in ('c_level','vp','director','manager'))",
         "source": "contact_point"
       },
       "denominator": {

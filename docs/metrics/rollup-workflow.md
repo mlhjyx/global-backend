@@ -27,7 +27,7 @@
 | T2-008 `contacts_per_matched_account` | v1 | snapshot | 比率型计数 / 参数化 bootstrap | 按 `canonical_contact.dedupe_key` 去重 |
 | T2-011 `valid_personal_contact_points` | v1 | snapshot | 计数 `count` / none | 有效个人点数（`email`/`phone` 拆分 + 汇总），与覆盖公司数和每千家人数分开 |
 | T2-002 `email_valid_rate` | v1 | — | — | 登记但跳过：`NO_ADJUDICATED_VERDICTS`（无邮箱级裁决） |
-| T2-009 `verification_freshness_ratio` | v1 | — | — | 登记但跳过：`EMPTY_VALID_DENOMINATOR`（VALID=0） |
+| T2-009 `verification_freshness_ratio` | v1 | snapshot | Wilson | 按空间和渠道汇总有效点，邮箱 180 天，电话 90 天。无验证时间不算新鲜，没有有效点时不生成假零 |
 
 跳过（`skipped[]`）、空分母（`noDenominator[]`）与执行失败（`failed[]`）均为**显式结果**，与真实零（分母 > 0 且分子 = 0）严格区分：
 - 空分母（`denominator <= 0` 或比率/密度缺分母）保留 `value = null`，**不以 0 写入观测或 rollup 表**；

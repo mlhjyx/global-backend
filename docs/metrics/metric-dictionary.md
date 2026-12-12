@@ -70,7 +70,7 @@ V（已验证可触达决策人集合），逐条满足：
      title/seniority 缺失时不计入（宁可漏，不可错）；
   3) 至少一条通道已验证：
      email（STRICT）：status='VALID' AND catch_all='not_catch_all'
-       AND verification_method ∈ {'smtp_rcpt','provider_reported','operator'}
+       AND (verification_method ∈ {'smtp_rcpt','provider_reported','operator'} OR (verification_method='third_party_api' AND verification_state='VALID'))
        AND verified_at ≥ asOf − 180 天；
      phone（PLUS）：status='VALID' AND line_type ∈ {'mobile','landline'}
        AND verified_at ≥ asOf − 90 天（phone 的 VALID 需每季度 50–100 通人工抽呼校准）；
@@ -97,7 +97,7 @@ V（已验证可触达决策人集合），逐条满足：
 ```text
 人的通道判定（PLUS）：
   email_ok = status='VALID' AND catch_all='not_catch_all'
-             AND verification_method ∈ {'smtp_rcpt','provider_reported','operator'}
+             AND (verification_method ∈ {'smtp_rcpt','provider_reported','operator'} OR (verification_method='third_party_api' AND verification_state='VALID'))
              AND verified_at ≥ asOf − 180 天；
   phone_ok = type='phone' AND status='VALID'
              AND line_type ∈ {'mobile','landline'}          -- Twilio Lookup；schema 待 P1 加列
@@ -288,13 +288,13 @@ week（ISO week，UTC 周一起）
 
 ## 5. 已知口径限制（必须随报告披露）
 
-1. **VRIC 的 SaaS 侧条件本库不可验**：suppression/OPT_OUT、合法依据路由（DE/IT consent）在 gain-saas 库或执行层；引擎侧只能计算 §1.3 的 1–3/6 条。当前 VALID=0，两种口径结果一致（0）；接线后必须双库联合计算。
+1. **VRIC 的 SaaS 侧条件本库不可验**：suppression/OPT_OUT、合法依据路由（DE/IT consent）在 gain-saas 库或执行层；引擎侧只能计算 §1.3 的 1–3/6 条。统计可验证联系点不代表已获准联系。核定实际可行动人数须联合两库核对。
 2. **国家字段未归一**：库内 `DE` 与「德国」并存（2026-11-09：DE 846、德国 72）；脚本内已做归一并单独报告未归一数量，但入库归一属 P2 数据治理。
 3. **来源归因单一化**：`identity_link` 当前每公司恰 1 个 provider；多源同公司会退化为任意一条。source_unique_contribution 在 P2 帧矩阵接入前只作近似。
-4. **「已尝试验证」分母当前极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当前读数不具统计意义（n<30 规则适用）。
+4. **初次盘点时的「已尝试验证」分母极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当前读数不具统计意义（n<30 规则适用）。
 5. **`contact_point.value` 是加密列**：本字典所有读数只用元数据列，不解密、不输出任何地址明文。
 6. **测试租户污染**：全库指标必须与主租户并列报告；仅主租户读数可用于业务结论。
-7. **计划文本与 schema 的枚举漂移（已按 schema 校正）**：ch01 §3.1.3 写 `verification_method ∈ {'smtp_rcpt','provider_verified','operator'}`，而 `packages/db/prisma/schema.prisma`（ContactPoint 注释）实际值是 `smtp_rcpt | pattern_guess | provider_reported | operator | import`；本字典采用 schema 实际值 `provider_reported`。`import` 是否视为「已验证」需在 P1 接线时明确（当前不自动计入）。
+7. **验证方式以实际写入器为准。** 旧数据保留 smtp_rcpt、provider_reported、operator。第三方邮箱验证器写入 third_party_api，需同时满足状态与四态判定均为 VALID、非通配、个人邮箱及其余时效和岗位条件。导入与模式猜测不能直接计入。仅按当前行计算的历史结果不能还原过去所有状态。
 
 ---
 

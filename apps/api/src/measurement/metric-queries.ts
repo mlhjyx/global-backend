@@ -9,7 +9,7 @@
  *  - snapshot（T0 / T2）：窗口 = 目标日当天；`verified_at <= dayEnd` 避免历史日期读入未来验证事实。
  *  - rolling（T1-008 / T1-009，7 天）：窗口 = [dayStart-6d, dayEnd]。
  *  - cumulative（T1-011）：窗口 = [epoch, dayEnd]，截至目标日的全历史累计（与 7 日滚动拆开标识）。
- * T2-002 / T2-009 登记但不计算（无已裁决分母 / VALID=0），运行结果显式 skipped。
+ * T2-009 按实际验证时间分通道计算。T2-002 未接入裁决分母，运行结果显式 skipped。
  */
 import { Prisma } from "@prisma/client";
 import type { MetricValueKind } from "./rollup";
@@ -32,7 +32,8 @@ export interface MetricQueryDefinition {
 }
 
 const EMAIL_OK = Prisma.sql`cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
-        and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+        and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+         or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
         and coalesce(cp.email_type, 'other') not in
             ('role', 'generic_sales', 'procurement', 'finance', 'support')`;
 
@@ -532,7 +533,20 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
-    skipReason: "EMPTY_VALID_DENOMINATOR",
-    buildSql: () => Prisma.sql`select null::jsonb stratum, 0::int numerator, 0::int denominator where false`,
+    buildSql: (_dayStart, dayEnd) => Prisma.sql`
+      /* metric:T2-009 */
+      with cutoff as (select ${dayEnd}::timestamptz at time zone 'UTC' as at_utc)
+      select jsonb_build_object(
+               'workspace_id', coalesce(cp.workspace_id::text, 'ALL'),
+               'channel', cp.type
+             ) stratum,
+             count(*) filter (where cp.verified_at >= cutoff.at_utc -
+               case cp.type when 'email' then interval '180 days' else interval '90 days' end)::int numerator,
+             count(*)::int denominator
+      from contact_point cp cross join cutoff
+      where cp.status = 'VALID' and cp.type in ('email', 'phone')
+        and cp.created_at <= cutoff.at_utc
+        and (cp.verified_at is null or cp.verified_at <= cutoff.at_utc)
+      group by grouping sets ((cp.workspace_id, cp.type), (cp.type))`,
   },
 ];

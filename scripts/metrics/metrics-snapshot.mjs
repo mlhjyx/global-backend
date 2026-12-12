@@ -43,6 +43,7 @@ export const METRIC_SPECS = Object.freeze({
   "T2-005": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
   "T2-007": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
   "T2-008": { version: 1, valueKind: "ratio_of_counts", scale: 1, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "country" },
+  "T2-009": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
   "T2-011": { version: 1, valueKind: "count", scale: 1, ciMethod: "none", windowType: "snapshot", dimensionKey: "workspace_id" },
 });
 
@@ -54,7 +55,8 @@ const COUNTRY_NORM = (alias) => `case
   end`;
 
 const EMAIL_OK_SQL = `cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
-    and cp.verification_method in ('smtp_rcpt','provider_reported','operator')
+    and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+         or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
     and coalesce(cp.email_type,'other') not in ('role','generic_sales','procurement','finance','support')`;
 
 function scopeClause(workspace, alias = "c") {
@@ -439,6 +441,19 @@ select 'ALL',
 from co
 left join contacts ct on ct.workspace_id = co.workspace_id and ct.cid = co.cid`,
 
+  "T2-009": (workspace, win = resolveAsOfWindow()) => `
+with cutoff as (select '${win.dayEndIso}'::timestamptz at time zone 'UTC' as at_utc)
+select coalesce(cp.workspace_id::text, 'ALL') dim, cp.type channel,
+       (count(*) filter (where cp.verified_at >= cutoff.at_utc -
+          case cp.type when 'email' then interval '180 days' else interval '90 days' end))::text numerator,
+       count(*)::text denominator
+from contact_point cp cross join cutoff
+where cp.status = 'VALID' and cp.type in ('email','phone')
+  and cp.created_at <= cutoff.at_utc
+  and (cp.verified_at is null or cp.verified_at <= cutoff.at_utc)
+  ${scopeClause(workspace, "cp")}
+group by grouping sets ((cp.workspace_id, cp.type), (cp.type))`,
+
   "T2-011": (workspace, win = resolveAsOfWindow()) => `with acc as (
   ${vricAccCte(workspace, win)}
 ),
@@ -505,10 +520,9 @@ where exists (select 1 from acc)`,
 export const QUERY_METRICS = Object.freeze(Object.keys(QUERIES));
 
 export const SKIPPED = Object.freeze([
-  { metricId: "T2-002", reason: "NO_ADJUDICATED_VERDICTS", detail: "0 条邮箱级验证裁决；0 VALID 不是测得率" },
-  { metricId: "T2-003", reason: "NO_ADJUDICATED_VERDICTS", detail: "catch-all 判定从未发生" },
-  { metricId: "T2-004", reason: "NO_ADJUDICATED_VERDICTS", detail: "UNKNOWN 无从谈起（无裁决）" },
-  { metricId: "T2-009", reason: "EMPTY_DENOMINATOR", detail: "VALID 联系点为 0" },
+  { metricId: "T2-002", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计邮箱验证裁决分母" },
+  { metricId: "T2-003", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计通配判定分母" },
+  { metricId: "T2-004", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计未知结论分母" },
 ]);
 
 /** Stable hash over the observation identity + counts (idempotency key). */

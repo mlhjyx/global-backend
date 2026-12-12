@@ -269,7 +269,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
       title: "7. 成本对账（月度）",
       lines: [
         "- 供应商账单 vs UsageLedger/CostLedger：未接线（差异 >5% 必须解释）",
-        "- cost_per_valid_contact：无分母（VALID=0）",
+        "- cost_per_valid_contact 尚未核对同窗口成本与有效点数",
       ],
     });
   }
