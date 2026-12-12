@@ -1,6 +1,7 @@
+import { readBuyerScenarioFromPlan } from './buyer-procurement-scenarios';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
-import { searchableTerms, searchLanguageFor, type SearchLanguage } from './search-localization';
+import { searchableTerms, searchLanguageFor, tradeRoleTerms, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
   product_channel: '同品类渠道：官网显示经销、批发或代理目标产品。',
@@ -17,6 +18,14 @@ export function buyerSegment(value: unknown): BuyerSegment | undefined {
 export function segmentsForSelectedRoles(roles: readonly string[]): BuyerSegment[] {
   const segments = new Set<BuyerSegment>();
   for (const raw of roles) {
+    // The six UI choices share the existing evidence categories. Keep the exact
+    // role for query wording below, even when two roles share one category.
+    switch (raw.trim().toLowerCase()) {
+      case 'epc': segments.add('oem_integrator'); continue;
+      case 'installer': segments.add('product_channel'); continue;
+      case 'developer':
+      case 'factory_direct': segments.add('end_user'); continue;
+    }
     const role = raw.replace(/[_-]/gu, ' ');
     if (/\b(?:distributors?|resellers?|dealers?|wholesalers?|agents?|importers?)\b|分销|经销|代理|批发|进口商/iu.test(role)) {
       segments.add('product_channel');
@@ -39,7 +48,7 @@ export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
 /**
  * Installation companies are a channel of the product-channel segment, not a fifth segment: the segment
  * key is an API enum. `icp.design` marks a standalone unit installed and commissioned on site; a buyer
- * may also select installer or EPC beside a distributor role. Solar keeps its own installer and EPC path.
+ * may also select an installer. EPC project delivery uses the integration segment. Solar keeps its own installer and EPC path.
  */
 export const INSTALLATION_CHANNEL_EVIDENCE = '工程安装渠道：本画像的目标产品需要现场安装。官网用第一方原文明确写明供货并安装（或销售）目标品类整机的工程安装公司，属于目标渠道，不要求列出第三方品牌、库存或报价。只写安装、没写供货或销售的，只做维修、保养、升级、应急抢修的，给 weak。以租赁为主、或者目标品类只卖自有品牌整机的，不是目标买家。安装对象必须是确认产品或其直接同义品，用途要一致：同名设备的楼宇暖通或民用版本与工业版本分开判断。本口径优先于画像排除项里对承包商的笼统表述。直接制造同类整机的同行仍按同行排除。';
 
@@ -153,12 +162,46 @@ function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applicati
   return productTerms([specific, ...categories, ...anchors]).slice(0, 8);
 }
 
+const SELECTABLE_ROLES = new Set(['distributor', 'wholesaler', 'installer', 'epc', 'developer', 'factory_direct']);
+
+const WHOLESALE_TERMS: Record<SearchLanguage, string> = {
+  en: 'wholesaler', de: 'Großhandel', fr: 'grossiste', es: 'mayorista', it: 'grossista', nl: 'groothandel',
+  pl: 'hurtownia', zh: '批发商', ms: 'pemborong', id: 'grosir', vi: 'bán buôn', th: 'ค้าส่ง', ja: '卸売業者',
+  ko: '도매업체', pt: 'atacadista', tr: 'toptancı', ar: 'تاجر جملة',
+};
+
+// Rebuild from confirmed names at dispatch too. Generic category terms can precede the SKU in search anchors.
+export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): string | undefined {
+  const language = searchLanguageFor(query);
+  const intent = readProductIntent(query.filters);
+  const product = searchableTerms(intent.confirmed_products, language)[0] ?? productSearchAnchors(query)[0];
+  if (!product) return undefined;
+  const role = query.filters.trade_side;
+  const term = role === 'installer' ? INSTALLER_SEARCH_TERMS[language] ?? 'installer'
+    : role === 'epc' ? 'EPC'
+    : role === 'developer' ? 'project developer'
+    : role === 'factory_direct' ? RELATION_TERMS[language][1]
+    : role === 'wholesaler' ? WHOLESALE_TERMS[language]
+    : role === 'distributor' ? tradeRoleTerms('distributor', language)[0]
+    : undefined;
+  return term ? `${product} ${term}` : undefined;
+}
+
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
 export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
   const segments = profileBuyerSegments(attributes);
   const intent = readProductIntent(attributes);
-  if (!segments.length || !intent.confirmed_products.length) {
-    return queries.map(query => withProductIntent(query, intent));
+  const buyer = (attributes as { buyer_spec?: { selected_roles?: unknown } } | null)?.buyer_spec;
+  const roles = productTerms(buyer?.selected_roles).map(role => role.toLowerCase()).filter(role => SELECTABLE_ROLES.has(role));
+  // prepareBuyerScenarioQueries has already scoped these searches and removed conflicting roles.
+  const scenario = readBuyerScenarioFromPlan(queries);
+  if (scenario || !segments.length || !intent.confirmed_products.length) {
+    return queries.map((query, index) => {
+      const routed = withProductIntent(query, intent);
+      if (index || !roles.length) return routed;
+      const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
+      return { ...routed, rationale: `${query.rationale}\n[buyer_roles] ${reason}：${roles.join(', ')}` };
+    });
   }
   const bySource = new Map<string, number>();
   const slots = queries.map(query => {
@@ -176,7 +219,7 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       bySource.set(key, index + 1);
       segment = (index % 2 === 0) === applicationFirst ? 'application_channel' : 'product_channel';
     }
-    return { query, segment, applications, textSource, market };
+    return { query, segment, applications, textSource, market, role: undefined as string | undefined };
   });
 
   // Reserve a text slot for each otherwise uncovered role in that market when room permits.
@@ -185,26 +228,63 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
     const local = slots.filter(slot => slot.market === market);
     const count = (segment: BuyerSegment) => local.filter(slot => slot.segment === segment).length;
     for (const missing of segments.filter(segment => !count(segment))) {
-      const spare = local.find(slot => slot.textSource && count(slot.segment) > 1);
+      // An application search is a second channel strategy, not a separate requested role.
+      const spare = local.find(slot => slot.textSource && count(slot.segment) > 1)
+        ?? (missing !== 'application_channel' && count('product_channel')
+          ? local.find(slot => slot.textSource && slot.segment === 'application_channel') : undefined);
       if (spare) spare.segment = missing;
+    }
+    // Keep separate text slots for choices sharing a segment, e.g. project developers and factories.
+    const text = local.filter(slot => slot.textSource);
+    const missing: string[] = [];
+    for (const role of roles) {
+      const eligible = segmentsForSelectedRoles([role]);
+      const free = text.filter(slot => !slot.role);
+      const slot = free.find(item => item.segment === eligible[0])
+        ?? free.find(item => eligible.includes(item.segment))
+        ?? free.find(item => local.some(other => other !== item && other.segment === item.segment))
+        ?? free.find(item => item.segment === 'application_channel');
+      if (!slot) {
+        missing.push(role);
+        continue;
+      }
+      if (!eligible.includes(slot.segment)) slot.segment = eligible[0]!;
+      slot.role = role;
+    }
+    for (const slot of text) {
+      slot.role ??= roles.find(role => segmentsForSelectedRoles([role]).includes(slot.segment));
+    }
+    if (missing.length) {
+      const first = local[0]!;
+      first.query = { ...first.query, rationale: `${first.query.rationale}\n[buyer_roles] 本市场可用文本查询位不足：${missing.join(', ')}` };
     }
   }
   const totals = Object.fromEntries(segments.map(segment =>
     [segment, slots.filter(slot => slot.segment === segment).length]));
   const installation = installationChannelEnabled(attributes);
   const installerSearchMarkets = new Set<string>();
-  return slots.map(({ query, segment, applications, textSource, market }, index) => {
+  return slots.map(({ query, segment, applications, textSource, market, role }, index) => {
     const channel = installation && (segment === 'product_channel' || segment === 'application_channel');
-    const filters = {
+    const filters: Record<string, unknown> = {
       ...query.filters,
       buyer_segment: segment,
       ...(index === 0 ? { buyer_segment_counts: totals } : {}),
-      ...(textSource || query.filters.trade_side ? { trade_side: SEGMENT_TRADE_SIDE[segment] } : {}),
+      ...(textSource || (!roles.length && query.filters.trade_side) ? { trade_side: SEGMENT_TRADE_SIDE[segment] } : {}),
       ...(channel ? { installation_channel: true } : {}),
     };
+    if (role) {
+      filters.trade_side = role;
+      for (const key of ['business_model', 'establishment_type', 'role']) delete filters[key];
+      // A segment disables the provider's native solar installer and EPC category grid.
+      if (query.filters.source_hint === 'google_places' && hasSolarProduct(intent.confirmed_products) &&
+          (role === 'installer' || role === 'epc' || role === 'developer')) delete filters.buyer_segment;
+    }
     const routed = withProductIntent({ ...query, filters }, intent);
     if (!textSource) return routed;
-    const keyworded = { ...routed, keywords: segmentKeywords(routed, segment, applications) };
+    const phrase = role && role !== 'distributor' && segment !== 'application_channel' ? buyerRoleSearchTerm(routed) : undefined;
+    const keyworded = { ...routed, keywords: phrase
+      ? productTerms([phrase, ...productCategorySearchTerms(routed)]).slice(0, 8)
+      : segmentKeywords(routed, segment, applications) };
     // One Places search per market names installers. It takes a search inside the slot, not a slot.
     if (!channel || query.filters.source_hint !== 'google_places' || installerSearchMarkets.has(market)) return keyworded;
     const installerSearch = installerSearchTerm(keyworded);

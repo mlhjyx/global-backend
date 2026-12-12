@@ -4,6 +4,29 @@ import { icpTradeRole } from '../discovery/icp-trade-role';
 import type { BuyerProcurementScenario } from '../discovery/buyer-procurement-scenarios';
 import { targetCountryCodes } from '../discovery/search-localization';
 import { resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
+import {
+  buildFrozenProductScope,
+  isExploratoryOfferingRecord,
+  readFrozenProductScope,
+  resolveProductSelection,
+  type IcpFrozenProductScope,
+  type ProductSelectionItemResolution,
+  type ProductSelectionResult,
+  type ResolveProductSelectionOptions,
+  type SelectableOffering,
+} from './product-selection-scope';
+
+export {
+  buildFrozenProductScope,
+  isExploratoryOfferingRecord,
+  readFrozenProductScope,
+  resolveProductSelection,
+  type IcpFrozenProductScope,
+  type ProductSelectionItemResolution,
+  type ProductSelectionResult,
+  type ResolveProductSelectionOptions,
+  type SelectableOffering,
+};
 
 export type SellerSourceChannel =
   | 'official_website'
@@ -182,22 +205,15 @@ function detectSellerWebsiteChannel(website: string | null | undefined): SellerS
   return 'official_website';
 }
 
-export function resolveOfferingsForOverrides<T extends { name: string; description: string | null; attributes: unknown }>(
+export function resolveOfferingsForOverrides<
+  T extends { id?: string; companyId?: string; name: string; description: string | null; attributes: unknown },
+>(
   offerings: readonly T[],
   productLines?: readonly string[],
+  options?: ResolveProductSelectionOptions,
 ): T[] {
-  if (!productLines || productLines.length === 0) return [...offerings];
-  const wanted = uniqueStrings(productLines, 10);
-  const wantedLower = wanted.map((w) => w.toLowerCase());
-  const matched = offerings.filter((o) =>
-    wantedLower.some((w) => o.name.toLowerCase().includes(w) || w.includes(o.name.toLowerCase())),
-  );
-  if (matched.length > 0) return matched;
-  return wanted.map((name) => ({
-    name,
-    description: null,
-    attributes: { selectedByUser: true },
-  })) as T[];
+  const resolved = resolveProductSelection(offerings, productLines, options);
+  return [...resolved.effectiveOfferings];
 }
 
 export function buildMultiIcpPromptFocus(overrides?: GenerateIcpOverrides): string {
@@ -233,25 +249,74 @@ export function buildMultiIcpPromptFocus(overrides?: GenerateIcpOverrides): stri
 
 export function buildThreeLayerIcpAttributes(input: {
   readonly company: {
+    readonly id?: string;
+    readonly version?: number;
     readonly name: string;
     readonly website?: string | null;
     readonly industry?: string | null;
     readonly summary?: string | null;
   };
-  readonly offerings: readonly { readonly name: string; readonly description?: string | null }[];
+  readonly offerings: readonly {
+    readonly id?: string;
+    readonly companyId?: string;
+    readonly name: string;
+    readonly description?: string | null;
+    readonly attributes?: unknown;
+    readonly source?: string | null;
+    readonly sourceUrl?: string | null;
+    readonly evidence?: string | null;
+  }[];
   readonly companyAttributes: Record<string, unknown>;
   readonly exclusions: unknown;
   readonly targetMarkets: readonly unknown[];
   readonly overrides?: GenerateIcpOverrides;
+  readonly productSelection?: ProductSelectionResult<SelectableOffering>;
+  readonly approvedClaims?: readonly {
+    readonly id: string;
+    readonly version?: number;
+    readonly type: string;
+    readonly statement: string;
+  }[];
 }): Record<string, unknown> {
   const attrs = { ...input.companyAttributes };
-  const offeringNames = uniqueStrings(input.offerings.map((o) => o.name), 20);
-  const techSpecs = extractTechnicalSpecs([
-    ...offeringNames,
-    ...input.offerings.map((o) => o.description ?? ''),
-    ...asStrings(attrs.tech),
-    ...asStrings(attrs.specifications),
-  ]);
+  const normalizedOfferings: SelectableOffering[] = input.offerings.map((o) => ({
+    ...o,
+    description: o.description ?? null,
+  }));
+  const selection =
+    input.productSelection ??
+    resolveProductSelection(normalizedOfferings, input.overrides?.productLines, {
+      sellerCompanyId: input.company.id,
+    });
+  const isExplicitScope = selection.mode !== 'omitted_legacy';
+
+  const verifiedOfferings = input.offerings.filter((o) => !isExploratoryOfferingRecord(o));
+  const verifiedOfferingNames = uniqueStrings(verifiedOfferings.map((o) => o.name), 20);
+  const exploratoryNames = uniqueStrings([
+    ...selection.exploratoryProducts,
+    ...input.offerings.filter((o) => isExploratoryOfferingRecord(o)).map((o) => o.name),
+  ], 20);
+
+  if (isExplicitScope) {
+    attrs.confirmed_products = [...selection.confirmedProducts];
+    if (exploratoryNames.length > 0) {
+      attrs.exploratory_products = exploratoryNames;
+    }
+  }
+
+  const techSpecs = extractTechnicalSpecs(
+    isExplicitScope
+      ? [
+          ...verifiedOfferingNames,
+          ...verifiedOfferings.map((o) => o.description ?? ''),
+        ]
+      : [
+          ...verifiedOfferingNames,
+          ...verifiedOfferings.map((o) => o.description ?? ''),
+          ...asStrings(attrs.tech),
+          ...asStrings(attrs.specifications),
+        ],
+  );
 
   const websiteChannel = detectSellerWebsiteChannel(input.company.website);
   const sellerSourceChannel: IcpSellerProfileLayer['source_channel'] =
@@ -262,8 +327,12 @@ export function buildThreeLayerIcpAttributes(input: {
     company_name: input.company.name,
     website: input.company.website ?? null,
     industry: input.company.industry ?? null,
-    offerings: uniqueStrings([...asStrings(existingSeller.offerings), ...offeringNames], 20),
-    technical_specs: uniqueStrings([...asStrings(existingSeller.technical_specs), ...techSpecs], 20),
+    offerings: isExplicitScope
+      ? verifiedOfferingNames
+      : uniqueStrings([...asStrings(existingSeller.offerings), ...verifiedOfferingNames], 20),
+    technical_specs: isExplicitScope
+      ? techSpecs
+      : uniqueStrings([...asStrings(existingSeller.technical_specs), ...techSpecs], 20),
     source_channel: sellerSourceChannel,
   };
 
@@ -285,12 +354,24 @@ export function buildThreeLayerIcpAttributes(input: {
       : resolvedRole ?? (typeof attrs.trade_side === 'string' ? attrs.trade_side : 'distributor'));
 
   const intent = readProductIntent(attrs);
-  const rawCategories = intent.confirmed_products.length ? directProductTerms(intent) : [
-    ...asStrings(existingBuyer.product_categories),
-    ...asStrings(attrs.product),
-    ...asStrings(attrs.keywords),
-    ...offeringNames.map(stripTechnicalSpecTokens),
-  ];
+  const rawCategories = intent.confirmed_products.length
+    ? [
+        ...directProductTerms(intent),
+        ...exploratoryNames.map((term) => stripTechnicalSpecTokens(term) || term),
+      ]
+    : isExplicitScope && exploratoryNames.length > 0
+      ? [
+          ...exploratoryNames.map((term) => stripTechnicalSpecTokens(term) || term),
+          ...asStrings(existingBuyer.product_categories),
+          ...asStrings(attrs.product),
+          ...asStrings(attrs.keywords),
+        ]
+      : [
+          ...asStrings(existingBuyer.product_categories),
+          ...asStrings(attrs.product),
+          ...asStrings(attrs.keywords),
+          ...verifiedOfferingNames.map(stripTechnicalSpecTokens),
+        ];
   const productCategories = uniqueStrings(
     rawCategories.map((c) => stripTechnicalSpecTokens(c) || c),
     20,
@@ -366,6 +447,7 @@ export function buildThreeLayerIcpAttributes(input: {
         : '排除同行业竞争对手、上游成品制造厂与无关行业企业',
   };
 
+  const packOfferings = uniqueStrings([...verifiedOfferingNames, ...exploratoryNames], 20);
   const resolvedPacks = resolveRuntimePacks({
     industries: uniqueStrings([
       ...buyerSpec.industries,
@@ -373,9 +455,37 @@ export function buildThreeLayerIcpAttributes(input: {
     ], 6),
     markets: isoMarkets,
     motions: [tradeSide === 'distributor' ? 'distributor_discovery' : tradeSide],
-    sellerOfferings: offeringNames,
+    sellerOfferings: packOfferings,
     autoSynthesizeColdIndustry:
       buyerSpec.industries.length > 0 || Boolean(sellerProfile.industry?.trim()),
+  });
+
+  const offeringBasisForScope =
+    selection.confirmedProducts.length > 0
+      ? 'selected_products'
+      : selection.mode === 'explicit_empty' || selection.mode === 'omitted_profile_canceled'
+        ? 'selection_canceled_all'
+        : 'legacy_all_offerings';
+
+  const productScope = buildFrozenProductScope({
+    sellerCompanyId: input.company.id ?? null,
+    sellerCompanyVersion: typeof input.company.version === 'number' ? input.company.version : null,
+    selection,
+    rawProductLines: input.overrides?.productLines,
+    offeringBasis:
+      attrs.inputBasis === 'selected_products' ||
+      attrs.inputBasis === 'selection_canceled_all' ||
+      attrs.inputBasis === 'legacy_all_offerings'
+        ? attrs.inputBasis
+        : offeringBasisForScope,
+    marketBasis: typeof attrs.marketBasis === 'string' ? attrs.marketBasis : null,
+    frozenAtIcpVersion: 1,
+    targetMarkets: isoMarkets,
+    selectedBuyerRoles: overrideRoles,
+    targetBuyerRoles: buyerSpec.target_roles,
+    tradeSide,
+    procurementScenario: scenario,
+    approvedClaims: input.approvedClaims,
   });
 
   return {
@@ -383,6 +493,7 @@ export function buildThreeLayerIcpAttributes(input: {
     ...(intent.confirmed_products.length ? { product: directProductTerms(intent) } : {}),
     process_required: buyerSpec.process_required,
     ...(scenario ? { procurement_scenario: scenario } : {}),
+    product_scope: productScope,
     seller_profile: sellerProfile,
     buyer_spec: buyerSpec,
     peer_exclusions: peerExclusions,
@@ -414,6 +525,24 @@ export function syncThreeLayerOnIcpPatch(
   }
   const base = isPlainRecord(existingAttributes) ? existingAttributes : {};
   const merged = patchAttributes ? { ...base, ...patchAttributes } : { ...base };
+  // A general attribute edit must not create, clear or replace the server's
+  // selection snapshot. Only the seller/product selection flow can mint one.
+  if (base.product_scope !== undefined) {
+    merged.product_scope = base.product_scope;
+    for (const key of ['confirmed_products', 'exploratory_products', 'inputBasis', 'inputProducts']) {
+      if (Object.hasOwn(base, key)) merged[key] = base[key];
+      else delete merged[key];
+    }
+    if (isPlainRecord(merged.buyer_spec)) {
+      const previous = isPlainRecord(base.buyer_spec) ? base.buyer_spec : {};
+      const buyer = { ...merged.buyer_spec };
+      if (Object.hasOwn(previous, 'confirmed_products')) buyer.confirmed_products = previous.confirmed_products;
+      else delete buyer.confirmed_products;
+      merged.buyer_spec = buyer;
+    }
+  } else {
+    delete merged.product_scope;
+  }
   const existingPeer = isPlainRecord(merged.peer_exclusions) ? merged.peer_exclusions : null;
 
   if (patchExclusions !== undefined) {

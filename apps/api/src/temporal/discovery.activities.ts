@@ -188,6 +188,7 @@ import {
 } from '../discovery/providers/public-web.provider';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import { isDiscoveryQuerySkipReason, type DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
+import { routeExecutionMarkets, type MarketRejection } from '../discovery/source-market-coverage';
 import {
   sumModelExtractions,
   parseModelExtractions,
@@ -936,8 +937,9 @@ export function createDiscoveryActivities(deps: {
         priority: args.query.priority ?? 99,
       };
       // BI-30: why a query routed to no provider, judged against every registered source.
+      let marketSkip: MarketRejection | undefined;
       const skipReason = (): DiscoveryQuerySkipReason =>
-        planQuerySkipReason(args.query, deps.providers.companyDiscoverySources());
+        marketSkip ?? planQuerySkipReason(args.query, deps.providers.companyDiscoverySources());
       const queryKey = discoveryQueryKey({
         runId: args.runId,
         planId: receiptIdentity.planId,
@@ -986,7 +988,15 @@ export function createDiscoveryActivities(deps: {
             deps.providers.routeCompanyDiscovery(tx as never, sourceClass),
           );
       const segment = buyerSegment(args.query.filters?.buyer_segment);
-      const adapters = narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key);
+      const marketRouting = await routeExecutionMarkets(
+        deps.prisma, args.query.filters ?? {},
+        narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key),
+      );
+      const { adapters, rejected } = marketRouting;
+      if (!adapters.length && rejected.size) {
+        marketSkip = [...rejected.values()].includes('SOURCE_INVENTORY_UNKNOWN')
+          ? 'SOURCE_INVENTORY_UNKNOWN' : 'SOURCE_MARKET_UNSUPPORTED';
+      }
       if (adapters.length > MAX_DISCOVERY_PROVIDER_ADAPTERS) {
         throw discoveryControlFailure('DISCOVERY_PROVIDER_COUNT_LIMIT');
       }
@@ -1000,7 +1010,7 @@ export function createDiscoveryActivities(deps: {
         routedKeys: new Set(adapters.map(adapter => adapter.key)),
         enabledKeys: new Set(classAdapters.map(adapter => adapter.key)),
         hintsInvalid: planQuerySourceHints(args.query.filters) === null, leaseStop,
-      });
+      }).map(row => ({ ...row, rejectReason: rejected.get(row.candidateRef) ?? row.rejectReason }));
       if (deps.agentRuntime) {
         const traceDiscriminator =
           queryKey ??
@@ -1267,7 +1277,7 @@ export function createDiscoveryActivities(deps: {
             producerId: string;
             receipt: DurableExecutionReceipt;
           }> = [];
-          const r = await a.discoverCompanies(q, {
+          const r = await a.discoverCompanies(marketRouting.queryFor(a.key, q), {
             ...ctx,
             ...((a.key === 'directory' || a.key === 'model_web_search' || companiesHouse) && activity
               ? { signal: activity.cancellationSignal } : {}),

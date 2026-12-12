@@ -9,6 +9,23 @@ import { deriveFitReasonCodes } from './reason-codes';
 import { leadSignals } from './lead-package';
 import { searchLanguagesForMarkets } from '../discovery/search-localization';
 import { resolveMarketPack } from '../discovery/pack-runtime-bridge';
+import { readSelectionMarker } from '../company/offering-selection';
+import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
+import {
+  findLeakedExcludedProductsInDraft,
+  scopeSellerMaterialsForOutreach,
+  type OutreachClaimCandidate,
+  type OutreachOfferingCandidate,
+  type ScopedOutreachMaterialsResult,
+} from '../icp/product-selection-scope';
+
+export {
+  findLeakedExcludedProductsInDraft,
+  scopeSellerMaterialsForOutreach,
+  type OutreachClaimCandidate,
+  type OutreachOfferingCandidate,
+  type ScopedOutreachMaterialsResult,
+};
 
 export interface OutreachFact {
   readonly key: string;
@@ -16,11 +33,33 @@ export interface OutreachFact {
 }
 
 export interface OutreachSellerInput {
+  readonly id?: string;
   readonly name: string;
   readonly website: string | null;
   readonly summary: string | null;
-  readonly claims: readonly { readonly id: string; readonly type: string; readonly statement: string }[];
-  readonly offerings: readonly { readonly id: string; readonly name: string; readonly description: string | null }[];
+  readonly claims: readonly {
+    readonly id: string;
+    readonly companyId?: string;
+    readonly type: string;
+    readonly statement: string;
+    readonly status?: string;
+    readonly validUntil?: Date | string | null;
+    readonly hasDocumentEvidence?: boolean;
+  }[];
+  readonly offerings: readonly {
+    readonly id: string;
+    readonly companyId?: string;
+    readonly name: string;
+    readonly description: string | null;
+    readonly attributes?: unknown;
+  }[];
+  readonly icp?: {
+    readonly id?: string;
+    readonly companyId: string;
+    readonly version?: number;
+    readonly companyAttributes?: unknown;
+  };
+  readonly now?: Date;
 }
 
 export interface OutreachBuyerInput {
@@ -98,14 +137,85 @@ export function outreachDraftLanguage(country: string | null | undefined): strin
   return fromMarketPack ?? searchLanguagesForMarkets([country ?? ''])[0] ?? 'en';
 }
 
+export function prepareScopedSellerOutreachFacts(input: {
+  readonly seller: {
+    readonly id: string;
+    readonly name: string;
+    readonly website: string | null;
+    readonly summary: string | null;
+  };
+  readonly icp: {
+    readonly id?: string;
+    readonly companyId: string;
+    readonly version?: number;
+    readonly companyAttributes?: unknown;
+  };
+  readonly claims: readonly OutreachClaimCandidate[];
+  readonly offerings: readonly OutreachOfferingCandidate[];
+  readonly now?: Date;
+}): {
+  readonly scoped: ScopedOutreachMaterialsResult;
+  readonly facts: OutreachFact[];
+} {
+  const scoped = scopeSellerMaterialsForOutreach(input);
+  if (!scoped.ok) {
+    return { scoped, facts: [] };
+  }
+  const facts: OutreachFact[] = [{ key: 'seller.name', text: clip(input.seller.name) }];
+  if (input.seller.website) facts.push({ key: 'seller.website', text: clip(input.seller.website) });
+  if (scoped.summary) facts.push({ key: 'seller.summary', text: clip(scoped.summary) });
+  for (const claim of scoped.claims.slice(0, MAX_CLAIM_FACTS)) {
+    facts.push({ key: `seller.claim:${claim.id}`, text: clip(`[${claim.type}] ${claim.statement}`) });
+  }
+  for (const offering of scoped.offerings.slice(0, MAX_OFFERING_FACTS)) {
+    facts.push({
+      key: `seller.offering:${offering.id}`,
+      text: clip(offering.description ? `${offering.name}：${offering.description}` : offering.name),
+    });
+  }
+  return { scoped, facts };
+}
+
 export function sellerOutreachFacts(seller: OutreachSellerInput): OutreachFact[] {
+  if (seller.icp) {
+    const sellerId = seller.id ?? seller.icp.companyId;
+    return prepareScopedSellerOutreachFacts({
+      seller: {
+        id: sellerId,
+        name: seller.name,
+        website: seller.website,
+        summary: seller.summary,
+      },
+      icp: seller.icp,
+      claims: seller.claims,
+      offerings: seller.offerings,
+      now: seller.now,
+    }).facts;
+  }
+  const nowMs = (seller.now ?? new Date()).getTime();
+  const validClaims = seller.claims.filter((claim) => {
+    if (seller.id && claim.companyId && claim.companyId !== seller.id) return false;
+    if (claim.status !== undefined && claim.status !== 'APPROVED') return false;
+    if (claim.hasDocumentEvidence) return false;
+    if (claim.validUntil !== undefined && claim.validUntil !== null) {
+      const exp = claim.validUntil instanceof Date ? claim.validUntil.getTime() : new Date(claim.validUntil).getTime();
+      if (!Number.isFinite(exp) || exp <= nowMs) return false;
+    }
+    return true;
+  });
+  const validOfferings = seller.offerings.filter((offering) => {
+    if (seller.id && offering.companyId && offering.companyId !== seller.id) return false;
+    if (isNavigationNoiseOffering(offering.name)) return false;
+    if (readSelectionMarker(offering.attributes)?.selectedByUser === false) return false;
+    return true;
+  });
   const facts: OutreachFact[] = [{ key: 'seller.name', text: clip(seller.name) }];
   if (seller.website) facts.push({ key: 'seller.website', text: clip(seller.website) });
   if (seller.summary) facts.push({ key: 'seller.summary', text: clip(seller.summary) });
-  for (const claim of seller.claims.slice(0, MAX_CLAIM_FACTS)) {
+  for (const claim of validClaims.slice(0, MAX_CLAIM_FACTS)) {
     facts.push({ key: `seller.claim:${claim.id}`, text: clip(`[${claim.type}] ${claim.statement}`) });
   }
-  for (const offering of seller.offerings.slice(0, MAX_OFFERING_FACTS)) {
+  for (const offering of validOfferings.slice(0, MAX_OFFERING_FACTS)) {
     facts.push({
       key: `seller.offering:${offering.id}`,
       text: clip(offering.description ? `${offering.name}：${offering.description}` : offering.name),

@@ -356,8 +356,7 @@ export async function searchRegistrations(
     const skip = page * limit;
     if (skip > MAX_SKIP) break;
     const json = await openFdaGet('/device/registrationlisting.json', { search, limit, skip }, 30_000, beforeRequest);
-    if (json.error) break;
-    const results = Array.isArray(json.results) ? json.results : [];
+    const results = openFdaRows(json);
     for (const r of results) {
       const est = mapRegistration(r as Record<string, unknown>, params.productCodes);
       if (est) out.push(est);
@@ -379,8 +378,7 @@ export async function countField(
     count: `${field}.exact`,
     ...(search ? { search } : {}),
   });
-  if (json.error || !Array.isArray(json.results)) return [];
-  return (json.results as Record<string, unknown>[])
+  return openFdaRows(json)
     .map((r) => ({ term: String(r.term ?? ''), count: Number(r.count ?? 0) }))
     .filter((r) => r.term);
 }
@@ -496,8 +494,7 @@ export async function search510kClearances(
     const skip = page * limit;
     if (skip > MAX_SKIP) break;
     const json = await openFdaGet('/device/510k.json', { search, limit, skip }, 30_000, beforeRequest);
-    if (json.error) break;
-    const results = Array.isArray(json.results) ? json.results : [];
+    const results = openFdaRows(json);
     for (const r of results) {
       const c = map510k(r as Record<string, unknown>);
       if (!c || !c.decisionDateIso) continue;
@@ -519,6 +516,16 @@ interface OpenFdaResponse {
   meta?: { results?: { total?: number } };
   results?: unknown[];
   error?: { code?: string; message?: string };
+}
+
+/** Only an explicit absence or a well-formed empty page means no matches. */
+function openFdaRows(json: OpenFdaResponse): Record<string, unknown>[] {
+  if (json?.error?.code === 'NOT_FOUND') return [];
+  if (json?.error) throw new Error('OPENFDA_PROVIDER_ERROR');
+  if (!Array.isArray(json?.results) || json.results.some(
+    row => !row || typeof row !== 'object' || Array.isArray(row),
+  )) throw new Error('OPENFDA_RESPONSE_INVALID');
+  return json.results as Record<string, unknown>[];
 }
 
 async function openFdaGet(
@@ -544,7 +551,7 @@ async function openFdaGet(
         await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
         continue;
       }
-      if (!res.ok && res.status !== 404) throw new Error(`openfda ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      if (!res.ok && res.status !== 404) throw new Error(`openfda ${res.status}`);
       return (await res.json()) as OpenFdaResponse;
     } catch (err) {
       lastErr = err;

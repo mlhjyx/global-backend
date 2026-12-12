@@ -1,3 +1,4 @@
+import { inProductSubtree, productAnchors } from './product-taxonomy-scope';
 import { CanonicalNode, TaxonomyKind } from './taxonomy-resolver';
 
 /**
@@ -51,17 +52,15 @@ export async function resolveIcpToNaics(
   // (a) 行业 → crosswalk.naics 子树（确定性）
   const industryTerms = input.industryTerms.filter((t) => t && t.trim());
   const industryNodes = industryTerms.length ? await taxonomy.resolveMany('industry', industryTerms, opts) : [];
-  const candidates = uniq(industryNodes.flatMap((n) => n.crosswalks?.naics ?? []));
+  const candidates = productAnchors('naics', industryNodes.flatMap((n) => n.crosswalks?.naics ?? []));
 
-  // (b) 产品精修（枚举限子树）；未命中回退宽网候选。
-  // 🔴 不用 allowLlm 门包裹调用：resolveNaicsForProduct 内部**自压 LLM**（allowLlm:false 时只走确定性
-  // TermAlias/seed 别名命中、零 LLM）。若这里加 allowLlm!==false 门，sweep（allowLlm:false）会连确定性精修
-  // 一起跳过 → 泵 ICP 停在广码 333 → NAICS 前缀 overlap 匹配所有 333… 机械公告（噪声、demand proof 虚高）。
-  // 让确定性精修在 sweep 也生效：pumps→333914（seed 别名），零成本。
+  // A negative product decision must not become an affirmative industry-wide search.
+  // With allowLlm:false the resolver can still validate a deterministic alias.
   let naicsCodes = candidates;
   if (input.product?.trim() && candidates.length) {
     const refined = await taxonomy.resolveNaicsForProduct(input.product.trim(), candidates, opts);
-    if (refined) naicsCodes = [refined];
+    naicsCodes = inProductSubtree('naics', refined, candidates) ? [refined] : [];
+    if (!naicsCodes.length) warnings.push('icp_fit_warning: 产品未确认适用的 NAICS 码，跳过行业大类回退');
   }
 
   if (industryNodes.length && !candidates.length) {
@@ -69,8 +68,4 @@ export async function resolveIcpToNaics(
   }
 
   return { naicsCodes, warnings };
-}
-
-function uniq(arr: string[]): string[] {
-  return [...new Set(arr.filter(Boolean))];
 }

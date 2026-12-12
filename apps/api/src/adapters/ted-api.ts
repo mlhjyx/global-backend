@@ -18,6 +18,7 @@
  */
 
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
+import { normalizeTedProductTerms } from './ted-product-terms';
 
 const OFFICIAL_SEARCH_URL = 'https://api.ted.europa.eu/v3/notices/search';
 const SEARCH_URL = process.env.TED_API_URL ?? OFFICIAL_SEARCH_URL;
@@ -174,13 +175,9 @@ export function buildAwardQuery(p: AwardQueryParams): string {
   const noticeType = p.noticeType ?? 'can-standard';
   const parts = [clause('classification-cpv', p.cpvCodes)];
   if (p.productTerms?.length) {
-    if (
-      p.productTerms.length > 3 ||
-      p.productTerms.some((term) => !/^[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{M}\p{N} -]{0,119}$/u.test(term))
-    ) {
-      throw new Error('TED_PRODUCT_TERMS_INVALID');
-    }
-    parts.push(`(${p.productTerms.map((term) => `FT~"${term}"`).join(' OR ')})`);
+    const terms = normalizeTedProductTerms(p.productTerms);
+    if (!terms.length) throw new Error('TED_PRODUCT_TERMS_INVALID');
+    parts.push(`(${terms.map((term) => `FT~"${term}"`).join(' OR ')})`);
   }
   const countries = (p.buyerCountries ?? []).map((c) => c.toUpperCase()).filter(Boolean);
   if (countries.length) parts.push(clause('buyer-country', countries));
@@ -388,7 +385,8 @@ async function fetchNoticesRaw(
     if (token) body.iterationNextToken = token;
 
     const json = await tedPost(body, beforeRequest);
-    const notices = Array.isArray(json.notices) ? json.notices : [];
+    const notices = json.notices;
+    if (!Array.isArray(notices)) throw new Error('TED_RESPONSE_INVALID');
     for (const n of notices) {
       out.push(n as Record<string, unknown>);
       if (out.length >= maxRecords) break;
@@ -487,7 +485,7 @@ interface TedSearchResponse {
 
 async function tedPost(body: Record<string, unknown>, beforeRequest?: () => Promise<void>): Promise<TedSearchResponse> {
   const res = await tedFetch(body, 30_000, beforeRequest);
-  if (!res.ok) throw new Error(`ted ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) throw new Error(`TED_HTTP_${res.status}`);
   return (await res.json()) as TedSearchResponse;
 }
 

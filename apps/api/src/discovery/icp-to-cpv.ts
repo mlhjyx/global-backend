@@ -1,3 +1,4 @@
+import { inProductSubtree, productAnchors } from './product-taxonomy-scope';
 import { CanonicalNode, TaxonomyKind, type TaxonomyResolveOptions } from './taxonomy-resolver';
 import { expandMarketRegions } from './vocab';
 
@@ -58,13 +59,15 @@ export async function resolveIcpToCpv(
   // (a) 行业 → crosswalk.cpv 子树（确定性）
   const industryTerms = input.industryTerms.filter((t) => t && t.trim());
   const industryNodes = industryTerms.length ? await taxonomy.resolveMany('industry', industryTerms, opts) : [];
-  const candidates = uniq(industryNodes.flatMap((n) => n.crosswalks?.cpv ?? []));
+  const candidates = productAnchors('cpv', industryNodes.flatMap((n) => n.crosswalks?.cpv ?? []));
 
-  // (b) 产品精修（可选，枚举限子树）；未命中回退宽网候选
+  // A negative product decision must not become an affirmative industry-wide search.
+  // With allowLlm:false the resolver can still validate a deterministic alias.
   let cpvCodes = candidates;
-  if (input.product?.trim() && candidates.length && opts?.allowLlm !== false) {
+  if (input.product?.trim() && candidates.length) {
     const refined = await taxonomy.resolveCpvForProduct(input.product.trim(), candidates, opts);
-    if (refined) cpvCodes = [refined];
+    cpvCodes = inProductSubtree('cpv', refined, candidates) ? [refined] : [];
+    if (!cpvCodes.length) warnings.push('icp_fit_warning: 产品未确认适用的 CPV 码，跳过行业大类回退');
   }
 
   if (industryNodes.length && !candidates.length) {

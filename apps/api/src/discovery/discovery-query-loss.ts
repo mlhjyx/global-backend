@@ -84,6 +84,7 @@ export function recordProviderLoss(row: SourceLoss, result: DiscoveryResult): vo
       if (Number.isSafeInteger(count) && count > 0) countLoss(row, 'skipped', code, count);
     }
   }
+  if (result.diagnostics?.partial) countLoss(row, 'skipped', 'PROVIDER_PARTIAL');
   if (result.records.length > 0) return;
   // Directory reports a bounded histogram as CODE:count. Never retain the issue text.
   if (row.providerKey === 'directory') {

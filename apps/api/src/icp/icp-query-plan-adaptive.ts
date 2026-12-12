@@ -22,6 +22,7 @@ export interface AdaptiveQueryPlanSignals {
   readonly industryCode: string | null;
   readonly banditArms: readonly BanditSourceArmInput[];
   readonly coverageHistory: readonly QueryCoverageObservation[];
+  readonly historyUnavailable?: readonly ('source_yield' | 'query_coverage')[];
 }
 
 function extractPrimaryIndustryCode(companyAttributes: unknown): string | null {
@@ -52,13 +53,14 @@ export async function loadAdaptiveQueryPlanSignals(
   const industryCode = extractPrimaryIndustryCode(input.icp?.companyAttributes);
   const hasRawQuery = typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function';
   if (!input.icp || !hasRawQuery) {
-    return { targetCountryIso2s, industryCode, banditArms: [], coverageHistory: [] };
+    return { targetCountryIso2s, industryCode, banditArms: [], coverageHistory: [],
+      historyUnavailable: ['source_yield', 'query_coverage'] };
   }
 
   const banditCountryScope =
     targetCountryIso2s.length === 1 ? (targetCountryIso2s[0] ?? null) : null;
 
-  const [banditArms, coverageHistory] = await Promise.all([
+  const [yieldRead, coverageRead] = await Promise.allSettled([
     loadBanditSourceYieldArms(tx, {
       workspaceId: input.workspaceId,
       icpId: input.icpId,
@@ -66,13 +68,20 @@ export async function loadAdaptiveQueryPlanSignals(
       countries: targetCountryIso2s,
       industryCode,
       providerKeys: input.providerKeys,
-    }).catch(() => [] as BanditSourceArmInput[]),
+    }),
     loadQueryCoverageHistory(tx, {
       workspaceId: input.workspaceId,
       icpId: input.icpId,
-    }).catch(() => [] as QueryCoverageObservation[]),
+    }),
   ]);
-  return { targetCountryIso2s, industryCode, banditArms, coverageHistory };
+  const historyUnavailable: ('source_yield' | 'query_coverage')[] = [];
+  if (yieldRead.status === 'rejected') historyUnavailable.push('source_yield');
+  if (coverageRead.status === 'rejected') historyUnavailable.push('query_coverage');
+  return {
+    targetCountryIso2s, industryCode, historyUnavailable,
+    banditArms: yieldRead.status === 'fulfilled' ? yieldRead.value : [],
+    coverageHistory: coverageRead.status === 'fulfilled' ? coverageRead.value : [],
+  };
 }
 
 export function resolveAdaptiveBanditPlan(
@@ -116,10 +125,16 @@ export function applyAdaptivePostPlanning<Q extends PlanQueryShape>(
 ): Q[] {
   let next = [...queries];
   if (signals.coverageHistory.length > 0) {
-    next = applyQueryCoverageLedger(next, signals.coverageHistory).queries;
+    // Let the final market-aware pass trim drill-downs, not a global priority slice here.
+    next = applyQueryCoverageLedger(next, signals.coverageHistory, { cap: next.length * 2 }).queries;
   }
   if (banditPlan) {
     next = withBanditAllocationNote(next, banditPlan);
+  }
+  const first = next[0];
+  if (first && signals.historyUnavailable?.length) {
+    const reason = signals.historyUnavailable.join(', ');
+    next[0] = { ...first, rationale: first.rationale + '\n[history_unavailable] 历史读取失败，本次未采用对应历史信号 ' + reason };
   }
   return next;
 }

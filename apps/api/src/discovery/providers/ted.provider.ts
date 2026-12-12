@@ -1,4 +1,5 @@
 import { productSearchAnchors, readProductIntent } from '../product-intent';
+import { normalizeTedProductTerms } from '../../adapters/ted-product-terms';
 import { createHash } from 'node:crypto';
 import {
   CompanyDiscoveryAdapter,
@@ -15,16 +16,12 @@ import {
 import type { TedAwardNotice } from '../../adapters/ted-api';
 import type { TedSearchInput, TedSearchOutput } from '../../tools/source-tools';
 import type { ExecutionBroker } from '../../tools/tool-contract';
-import { ToolDurableResultProjectionError } from '../../tools/tool-broker';
 import { companyIdentity, normalizeDomain } from '../identity';
 import { pickBestByName } from '../name-match';
-import { BudgetOperationReplayError } from '../../tools/budget-store';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
   buildDiscoveryCompanyResultLineage,
   createDiscoveryCompanyReceiptCollector,
-  isDiscoveryCompanyLineageInvalid,
 } from '../company-discovery-lineage';
 import {
   isNonCommercialBuyerName,
@@ -44,10 +41,8 @@ const TED_LICENSE = 'CC BY 4.0'; // §8.5 写入 field_evidence.license（展示
 const BUYER_ALIGN_MIN_SCORE = 0.9;
 
 export function tedProductTerms(query: Pick<CompanyDiscoveryQuery, 'filters'>): string[] {
-  return productSearchAnchors(query)
-    .map((term) => term.normalize('NFKC').replace(/[^\p{Script=Latin}\p{M}\p{N} -]+/gu, ' ').trim())
-    .filter((term) => /\p{Script=Latin}/u.test(term) && term.length <= 120)
-    .slice(0, 3);
+  const confirmed = readProductIntent(query.filters).confirmed_products;
+  return normalizeTedProductTerms([...confirmed, ...productSearchAnchors(query)]);
 }
 
 const TED_ID_SCHEME = 'ted-natid'; // §8.4 国别税号/注册号命名空间（绝不与 lei 等其它 id 体系串号）
@@ -68,10 +63,11 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
 
   constructor(private readonly deps?: { broker?: ExecutionBroker }) {}
 
-  private emptyLineage(): DiscoveryResult {
+  private notAttempted(reasonCode: string): DiscoveryResult {
     return {
       records: [],
       costCents: 0,
+      outcome: { errorClass: 'PARAM_INVALID', reasonCode },
       lineage: buildDiscoveryCompanyResultLineage({
         providerKey: 'ted',
         recordCount: 0,
@@ -85,19 +81,17 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
     ctx: ExecutionContext,
     opts?: DiscoveryOptions,
   ): Promise<DiscoveryResult> {
+    ctx.signal?.throwIfAborted();
     const filters = query.filters ?? {};
     const cpvCodes = readCpvCodes(filters);
-    if (!cpvCodes.length) return this.emptyLineage(); // 无 CPV → 不启动（绝不裸拉全库）
+    if (!cpvCodes.length) return this.notAttempted('CPV_MISSING'); // 无 CPV → 不启动（绝不裸拉全库）
 
     const productTerms = tedProductTerms(query);
     if (readProductIntent(filters).confirmed_products.length && productTerms.length === 0) {
-      return this.emptyLineage();
+      return this.notAttempted('TED_PRODUCT_TERMS_INVALID');
     }
 
-    if (!this.deps?.broker) {
-      console.warn('[ted] broker unavailable, fail-closed (no raw egress)');
-      return this.emptyLineage();
-    }
+    if (!this.deps?.broker) throw new Error('TED_BROKER_UNAVAILABLE');
 
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: 'ted',
@@ -105,42 +99,23 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
       parentOnDurableReceipt: ctx.onDurableReceipt,
     });
     collector.markExpectedInvocation();
-    let notices: TedAwardNotice[];
-    try {
-      const res = await this.deps.broker.invoke<TedSearchInput, TedSearchOutput>(
-        'ted.search',
-        {
-          kind: 'award',
-          params: {
-            cpvCodes,
-            ...(productTerms.length ? { productTerms } : {}),
-            buyerCountries: readBuyerCountries(filters),
-            sinceDays: readSinceDays(filters),
-            maxRecords: Math.min(query.limit ?? 25, TED_DURABLE_AWARDS_MAX),
-          },
+    const res = await this.deps.broker.invoke<TedSearchInput, TedSearchOutput>(
+      'ted.search',
+      {
+        kind: 'award',
+        params: {
+          cpvCodes,
+          ...(productTerms.length ? { productTerms } : {}),
+          buyerCountries: readBuyerCountries(filters),
+          sinceDays: readSinceDays(filters),
+          maxRecords: Math.min(query.limit ?? 25, TED_DURABLE_AWARDS_MAX),
         },
-        { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
-      );
-      notices = res.data.awards ?? [];
-    } catch (err) {
-      if (collector.isForwardingFailure(err) || isDiscoveryCompanyLineageInvalid(err)) {
-        throw err;
-      }
-      if (err instanceof BudgetOperationReplayError) throw err;
-      if (err instanceof ToolDurableResultProjectionError) collector.markInvocationFailed();
-
-      console.warn(`[ted] discover failed: ${String(err).slice(0, 150)}`);
-      const observation = collector.finish([]);
-      return {
-        records: [],
-        costCents: 0,
-        lineage: buildDiscoveryCompanyResultLineage({
-          providerKey: 'ted',
-          recordCount: 0,
-          observations: [observation],
-        }),
-      };
-    }
+      },
+      { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
+    );
+    ctx.signal?.throwIfAborted();
+    const notices = res.data.awards;
+    if (!Array.isArray(notices)) throw new Error('TED_RESPONSE_INVALID');
 
     const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
     const now = new Date().toISOString();
@@ -168,6 +143,9 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
       records,
       costCents: 0,
       ...(lineage ? { lineage } : {}),
+      outcome: records.length ? undefined : {
+        errorClass: 'EMPTY_RESULT', reasonCode: notices.length ? 'NO_ELIGIBLE_WINNERS' : 'NO_ROWS',
+      },
     };
   }
 
@@ -187,59 +165,55 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter, ContactDis
     ctx: ExecutionContext,
     _sellerCtx?: ContactDiscoveryContext,
   ): Promise<ContactDiscoveryResult> {
+    ctx.signal?.throwIfAborted();
     const pubNo = company.tedPublicationNumber?.trim();
-    if (!pubNo || !/^\d{1,9}-\d{4}$/u.test(pubNo)) {
-      return { contacts: [], costCents: 0 };
-    }
-    if (!this.deps?.broker) {
-      return { contacts: [], costCents: 0 };
-    }
-    try {
-      const res = await this.deps.broker.invoke<TedSearchInput, TedSearchOutput>(
-        'ted.search',
-        {
-          kind: 'award',
-          params: {
-            publicationNumber: pubNo,
-            scope: 'ALL',
-            limit: 2,
-            maxRecords: 2,
-          },
+    const empty = (reason: 'tedNotAttempted' | 'tedEmpty' | 'tedIdentityConflict'): ContactDiscoveryResult =>
+      ({ contacts: [], costCents: 0, diagnostics: { [reason]: 1 } });
+    if (!pubNo || !/^\d{1,9}-\d{4}$/u.test(pubNo)) return empty('tedNotAttempted');
+    if (!this.deps?.broker) throw new Error('TED_BROKER_UNAVAILABLE');
+    const res = await this.deps.broker.invoke<TedSearchInput, TedSearchOutput>(
+      'ted.search',
+      {
+        kind: 'award',
+        params: {
+          publicationNumber: pubNo,
+          scope: 'ALL',
+          limit: 2,
+          maxRecords: 2,
         },
-        { ...ctx, purpose: 'discovery' },
-      );
-      const notice = (res.data.awards ?? []).find((n) => n.publicationNumber === pubNo) ?? res.data.awards?.[0];
-      if (!notice || !notice.buyerEmails?.length) {
-        return { contacts: [], costCents: 0 };
-      }
-      // S2：联合采购多买方无法安全归属邮箱，宁缺勿错。
-      const distinctBuyers = [...new Set(notice.buyerNames.map((n) => n.trim()).filter(Boolean))];
-      if (distinctBuyers.length !== 1) {
-        return { contacts: [], costCents: 0 };
-      }
-      const soleBuyer = distinctBuyers[0]!;
-      const alignment = pickBestByName(company.name, [{ name: soleBuyer }], (b) => b.name);
-      if (!alignment || alignment.score < BUYER_ALIGN_MIN_SCORE) {
-        return { contacts: [], costCents: 0 };
-      }
-
-      const bundle = buildTedBuyerContactBundle({
-        buyerName: soleBuyer,
-        buyerEmails: notice.buyerEmails,
-        publicationNumber: notice.publicationNumber ?? pubNo,
-        observedAt: new Date().toISOString(),
-      });
-      return {
-        contacts: bundle.contacts,
-        ...(bundle.companyChannels.length ? { companyChannels: bundle.companyChannels } : {}),
-        costCents: 0,
-      };
-    } catch (err) {
-      if (isExecutionControlError(err) || err instanceof BudgetOperationReplayError) throw err;
-      if (err instanceof Error && err.message === 'DOMAIN_ACK_CONSUMER_BINDING_MISSING') throw err;
-      console.warn(`[ted] contact discover failed: ${String(err).slice(0, 120)}`);
-      return { contacts: [], costCents: 0 };
+      },
+      { ...ctx, purpose: 'discovery' },
+    );
+    ctx.signal?.throwIfAborted();
+    const awards = res.data.awards;
+    if (!Array.isArray(awards)) throw new Error('TED_RESPONSE_INVALID');
+    if (!awards.length) return empty('tedEmpty');
+    // A match on the company name cannot repair a mismatched publication.
+    const matched = awards.filter(notice => notice.publicationNumber === pubNo);
+    if (!matched.length) return empty('tedIdentityConflict');
+    const emails = matched.flatMap(notice => notice.buyerEmails ?? []);
+    if (!emails.length) return empty('tedEmpty');
+    const buyers = new Set(matched.flatMap(notice => notice.buyerNames.map(name => name.trim()).filter(Boolean)));
+    const [buyerName] = buyers;
+    if (buyers.size !== 1 || !buyerName || matched.some(notice => !notice.buyerNames.some(name => name.trim()))) {
+      return empty('tedIdentityConflict');
     }
+    const country = toAlpha2(company.country?.trim().toUpperCase());
+    const countries = matched.flatMap(notice => notice.buyerCountries ?? []).map(code => toAlpha2(code.trim().toUpperCase()));
+    if (country?.length === 2 && countries.some(code => code?.length === 2 && code !== country)) {
+      return empty('tedIdentityConflict');
+    }
+    const alignment = pickBestByName(company.name, [{ name: buyerName }], buyer => buyer.name);
+    if (!alignment || alignment.score < BUYER_ALIGN_MIN_SCORE) return empty('tedIdentityConflict');
+    const bundle = buildTedBuyerContactBundle({
+      buyerName, buyerEmails: emails, publicationNumber: pubNo, observedAt: new Date().toISOString(),
+    });
+    if (!bundle.contacts.length && !bundle.companyChannels.length) return empty('tedEmpty');
+    return {
+      contacts: bundle.contacts,
+      ...(bundle.companyChannels.length ? { companyChannels: bundle.companyChannels } : {}),
+      costCents: 0,
+    };
   }
 }
 

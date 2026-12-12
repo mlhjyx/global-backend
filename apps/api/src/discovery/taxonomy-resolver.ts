@@ -1,3 +1,4 @@
+import { cpvSubtreePrefix, inProductSubtree, productAnchors } from './product-taxonomy-scope';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';
@@ -70,7 +71,20 @@ function taxonomyEnumSchema(
  * CPV 层级前缀：去尾零占位符（'42120000'→'4212'）。CPV 全为 8 位、子码自第一个非零位起分叉，
  * 故对全码做 startsWith 只命中锚自身；取有效前缀才能覆盖子树（42122000/42122130/42123000…）。
  */
-export const cpvSubtreePrefix = (code: string): string => code.replace(/0+$/, '') || code;
+export { cpvSubtreePrefix };
+
+// Keep the existing prompt intact. A partially visible or omitted row cannot justify an alias.
+function visibleProductCodes(catalog: readonly { code: string }[]): Set<string> {
+  const visible = new Set<string>();
+  let length = 1;
+  for (const row of catalog) {
+    length += JSON.stringify(row).length;
+    if (length > 6000) break;
+    visible.add(row.code);
+    length++;
+  }
+  return visible;
+}
 
 /**
  * 词表归一（混合，docs/backend/vocab-taxonomy.md）：
@@ -200,11 +214,13 @@ export class TaxonomyResolver {
   ): Promise<string | null> {
     const term = norm(product);
     if (!term || !subtreePrefixes.length) return null;
-    const prefixes = subtreePrefixes.map(cpvSubtreePrefix);
+    const anchors = productAnchors('cpv', subtreePrefixes);
+    const prefixes = anchors.map(cpvSubtreePrefix);
+    if (!prefixes.length) return null;
 
     const alias = await this.prisma.termAlias.findUnique({ where: { kind_term: { kind: 'cpv', term } } });
     // 缓存命中须落在**当前子树**内：别名按 (kind,term) 全局缓存、不按子树，跨 ICP 不同行业子树同产品词不可串用。
-    if (alias && prefixes.some((p) => alias.code.startsWith(p))) return alias.code;
+    if (alias && inProductSubtree('cpv', alias.code, anchors) && await this.node('cpv', alias.code)) return alias.code;
     if (opts?.allowLlm === false) return null;
     // 收口②：无真实租户上下文不走 LLM（伪 workspace 会令 ai_trace 记账静默失败）
     if (!opts?.workspaceId) return null;
@@ -237,7 +253,7 @@ export class TaxonomyResolver {
         opts.correlationId,
       );
       const code = result.data?.code;
-      if (!code) {
+      if (!inProductSubtree('cpv', code, anchors) || !visibleProductCodes(catalog).has(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt, 'cpv', term,
         );
@@ -277,12 +293,12 @@ export class TaxonomyResolver {
   ): Promise<string | null> {
     const term = norm(product);
     if (!term || !subtreePrefixes.length) return null;
-    const prefixes = subtreePrefixes.map((p) => p.trim()).filter(Boolean);
+    const prefixes = productAnchors('naics', subtreePrefixes);
     if (!prefixes.length) return null;
 
     const alias = await this.prisma.termAlias.findUnique({ where: { kind_term: { kind: 'naics', term } } });
     // 缓存命中须落在**当前子树**内（别名按 (kind,term) 全局缓存、不按子树，跨 ICP 不同行业子树同产品词不可串用）。
-    if (alias && prefixes.some((p) => alias.code.startsWith(p))) return alias.code;
+    if (alias && inProductSubtree('naics', alias.code, prefixes) && await this.node('naics', alias.code)) return alias.code;
     if (opts?.allowLlm === false) return null;
     // 收口②：无真实租户上下文不走 LLM（伪 workspace 会令 ai_trace 记账静默失败）
     if (!opts?.workspaceId) return null;
@@ -314,7 +330,7 @@ export class TaxonomyResolver {
         opts.correlationId,
       );
       const code = result.data?.code;
-      if (!code) {
+      if (!inProductSubtree('naics', code, prefixes) || !visibleProductCodes(catalog).has(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt, 'naics', term,
         );

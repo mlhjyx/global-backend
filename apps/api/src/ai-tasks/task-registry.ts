@@ -303,7 +303,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'icp.design': {
     id: 'icp.design',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -644,7 +644,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     description:
       '词表归一（冷路径）：把一个行业/国家自由词归一到给定标准码表中已有的一个 code。只能从候选码表里选，选不到必须返回 null，禁止编造码。',
     outputSchema: closedObject({
@@ -729,7 +729,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,

@@ -10,13 +10,11 @@ import {
 } from '../provider-contract';
 import type { OsmPlace } from '../../adapters/openstreetmap';
 import type { ExecutionBroker } from '../../tools/tool-contract';
-import { ToolDurableResultProjectionError } from '../../tools/tool-broker';
-import { lookupIndustryOsmTags, lookupRegionOsmArea } from '../vocab';
+import { lookupIndustryOsmTags, resolveOsmArea } from '../vocab';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
   buildDiscoveryCompanyResultLineage,
   createDiscoveryCompanyReceiptCollector,
-  isDiscoveryCompanyLineageInvalid,
 } from '../company-discovery-lineage';
 
 /**
@@ -37,9 +35,10 @@ export class OsmDiscoveryProvider implements CompanyDiscoveryAdapter {
 
   constructor(private readonly deps?: { broker?: ExecutionBroker }) {}
 
-  private emptyLineage(): DiscoveryResult {
+  private notAttempted(reasonCode: 'FILTERS_INVALID' | 'COUNTRY_UNRESOLVED'): DiscoveryResult {
     return {
       records: [],
+      outcome: { errorClass: 'PARAM_INVALID', reasonCode },
       costCents: 0,
       lineage: buildDiscoveryCompanyResultLineage({
         providerKey: 'openstreetmap',
@@ -51,16 +50,13 @@ export class OsmDiscoveryProvider implements CompanyDiscoveryAdapter {
 
   async discoverCompanies(query: CompanyDiscoveryQuery, ctx: ExecutionContext, opts?: DiscoveryOptions,
   ): Promise<DiscoveryResult> {
-    if (!this.deps?.broker) {
-
-      console.warn('[openstreetmap] broker unavailable, fail-closed (no raw egress)');
-      return this.emptyLineage();
-    }
-    void opts; // 本源产出多无域名，blockedDomains 不适用（签名统一保留）
-
+    ctx.signal?.throwIfAborted();
+    void opts;
     const tagFilters = mapTags(query);
     const areaName = mapArea(query);
-    if (!tagFilters.length || !areaName) return this.emptyLineage();
+    if (!tagFilters.length) return this.notAttempted('FILTERS_INVALID');
+    if (!areaName) return this.notAttempted('COUNTRY_UNRESOLVED');
+    if (!this.deps?.broker) throw new Error('OSM_BROKER_UNAVAILABLE');
 
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: 'openstreetmap',
@@ -68,38 +64,20 @@ export class OsmDiscoveryProvider implements CompanyDiscoveryAdapter {
       parentOnDurableReceipt: ctx.onDurableReceipt,
     });
     collector.markExpectedInvocation();
-    let places: OsmPlace[];
-    try {
-      const res = await this.deps.broker.invoke<
-        { areaName: string; tagFilters: { k: string; v?: string }[]; limit?: number;
-        },
-        { places: OsmPlace[] }
-      >(
-        'osm.overpass',
-        { areaName, tagFilters, limit: Math.min(query.limit, 80) },
-        // #51：传本次调用用途，用途门按 discovery 判（osm.overpass allowedPurpose=['discovery']）
-        { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
-      );
-      places = res.data.places ?? [];
-    } catch (err) {
-      if (collector.isForwardingFailure(err) || isDiscoveryCompanyLineageInvalid(err)) {
-        throw err;
-      }
-      if (err instanceof ToolDurableResultProjectionError) collector.markInvocationFailed();
-      // fail-safe：单源失败/闸门拒绝不阻断其余源（AGENTS.md §5）；拒绝原因已入 Broker DENIED trace
-
-      console.warn(`[openstreetmap] discover failed: ${String(err).slice(0, 150)}`);
-      const observation = collector.finish([]);
-      return {
-        records: [],
-        costCents: 0,
-        lineage: buildDiscoveryCompanyResultLineage({
-          providerKey: 'openstreetmap',
-          recordCount: 0,
-          observations: [observation],
-        }),
-      };
-    }
+    // 交给上层按拒绝、控制错误或普通源失败分别记账。
+    const res = await this.deps.broker.invoke<
+      { areaName: string; tagFilters: { k: string; v?: string }[]; limit?: number;
+      },
+      { places: OsmPlace[] }
+    >(
+      'osm.overpass',
+      { areaName, tagFilters, limit: Math.min(query.limit, 80) },
+      // #51：传本次调用用途，用途门按 discovery 判（osm.overpass allowedPurpose=['discovery']）
+      { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
+    );
+    ctx.signal?.throwIfAborted();
+    const { places } = res.data;
+    if (!Array.isArray(places)) throw new Error('OSM_RESPONSE_INVALID');
 
     const now = new Date().toISOString();
     const records = places.map((place) =>
@@ -115,7 +93,12 @@ export class OsmDiscoveryProvider implements CompanyDiscoveryAdapter {
       recordCount: records.length,
       observations: [observation],
     });
-    return { records, costCents: 0, ...(lineage ? { lineage } : {}) };
+    return {
+      records, costCents: 0,
+      ...(lineage ? { lineage } : {}),
+      ...(res.degraded ? { diagnostics: { partial: true } } : {}),
+      outcome: records.length ? undefined : { errorClass: 'EMPTY_RESULT', reasonCode: 'NO_ROWS' },
+    };
   }
 }
 
@@ -162,13 +145,7 @@ function mapTags(query: CompanyDiscoveryQuery): { k: string; v?: string }[] {
 }
 
 function mapArea(query: CompanyDiscoveryQuery): string | undefined {
-  const f = query.filters ?? {};
-  const terms = [f.region, f.country, f.area_name].flat().filter(Boolean).map(String);
-  for (const t of terms) {
-    const area = lookupRegionOsmArea(t);
-    if (area) return area;
-  }
-  return undefined;
+  return resolveOsmArea(query.filters ?? {});
 }
 
 function normalizeToDomain(website: string): string | undefined {

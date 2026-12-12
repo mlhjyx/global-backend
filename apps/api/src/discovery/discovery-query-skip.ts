@@ -19,6 +19,8 @@ export const DISCOVERY_QUERY_SKIP_REASONS = Object.freeze([
   'SOURCE_LINEAGE_UNAVAILABLE',
   /** No registered provider serves the query's source class and hint. */
   'SOURCE_UNKNOWN',
+  'SOURCE_MARKET_UNSUPPORTED',
+  'SOURCE_INVENTORY_UNKNOWN',
 ] as const);
 
 export type DiscoveryQuerySkipReason = (typeof DISCOVERY_QUERY_SKIP_REASONS)[number];
