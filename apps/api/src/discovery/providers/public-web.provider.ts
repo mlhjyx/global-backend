@@ -134,6 +134,7 @@ import {
   type WebsiteAttributionIndex,
   type WebsitePageInput,
 } from './website-personal-email';
+import { buildSameCardEmailMatcher } from './website-person-card-evidence';
 import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { COUNTRY_ISO, lookupCountryIso } from '../vocab';
 import { sanitizeEvidenceUrl } from '../../common/evidence-ref';
@@ -1581,7 +1582,10 @@ export class PublicWebDiscoveryProvider
       precomputedPageExtractions,
     });
     const claimedPersonalEmails = new Set(
-      allContacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
+      allContacts.flatMap((contact) => [
+        ...(contact.email ? [contact.email] : []),
+        ...(contact.additionalEmails ?? []),
+      ]),
     );
     const { companyChannels, publishedNumbers } = collectCompanyChannelsAndPublishedNumbers({
       domain: company.domain,
@@ -1869,13 +1873,30 @@ export function buildPublicContacts(
   const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo, {
     precomputedPageExtractions: options?.precomputedPageExtractions,
   });
+  const sectionInferredTitleKeys = new Set<string>();
+  if (options?.precomputedPageExtractions) {
+    for (const [pageUrl, outcome] of options.precomputedPageExtractions.entries()) {
+      for (const card of outcome.people) {
+        if (card.titleFromSectionContext && card.title) {
+          const tKey = normEvalName(card.fullName);
+          if (tKey) sectionInferredTitleKeys.add(`${pageUrl}|${tKey}|${card.title}`);
+        }
+      }
+    }
+  }
   const attributionIndex = buildWebsiteAttributionIndex({
     people,
     pages: mergedPages,
     company: companyInfo,
   });
+  const sameCardEmailMatcher = buildSameCardEmailMatcher({
+    pages: mergedPages,
+    people,
+    company: companyInfo,
+  });
 
   const verifiedContacts: ProviderContactRecord[] = [];
+  const verifiedBySameCardKey = new Map<string, number>();
   const pendingContacts: ProviderContactRecord[] = [];
   const claimedByName = new Map<string, PersonChannelComparable[]>();
   const recordClaimedPerson = (nameKey: string, comparable: PersonChannelComparable): void => {
@@ -1888,12 +1909,13 @@ export function buildPublicContacts(
   };
 
   for (const item of validEntries) {
-    const matched = matchWebsitePersonalEmailWithIndex({
-      email: item.email,
-      sourceUrl: item.rawSourceUrl,
-      index: attributionIndex,
-      pages: mergedPages,
-    });
+    const matched =
+      matchWebsitePersonalEmailWithIndex({
+        email: item.email,
+        sourceUrl: item.rawSourceUrl,
+        index: attributionIndex,
+        pages: mergedPages,
+      }) ?? sameCardEmailMatcher.match(item.email, item.rawSourceUrl);
     if (matched) {
       const mKey = normEvalName(matched.fullName);
       if (mKey) {
@@ -1909,8 +1931,37 @@ export function buildPublicContacts(
           additionalPoints: matched.additionalPoints,
         });
       }
+      // 仅当两条邮箱都非 OCR 证据/验证、位于同一页面且经 DOM 证明属于同一精确单人卡片元素时，
+      // 才合并进同条联系人记录的 additionalEmails；跨页或跨卡命中绝不并入 additionalEmails。
+      const hasOcrState = Boolean(item.ocrEvidence || item.ocrVerification);
+      const sameCardKey = !hasOcrState
+        ? sameCardEmailMatcher.cardKeyFor(item.email, item.rawSourceUrl, matched)
+        : undefined;
+      const existingIdx = sameCardKey !== undefined ? verifiedBySameCardKey.get(sameCardKey) : undefined;
+      if (existingIdx !== undefined) {
+        const existingRecord = verifiedContacts[existingIdx]!;
+        if (
+          !existingRecord.emailOcrEvidence &&
+          !existingRecord.emailOcrVerification &&
+          existingRecord.emailSourcePage === item.sourcePage
+        ) {
+          if (
+            existingRecord.email !== item.email &&
+            !(existingRecord.additionalEmails ?? []).includes(item.email)
+          ) {
+            existingRecord.additionalEmails = [...(existingRecord.additionalEmails ?? []), item.email];
+          }
+          continue;
+        }
+      }
       const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
       const personSourcePage = provenanceUrl(matched.sourcePage) ?? item.sourcePage;
+      const isSectionTitle = Boolean(
+        matched.title &&
+          mKey &&
+          sectionInferredTitleKeys.has(`${matched.sourcePage}|${mKey}|${matched.title}`),
+      );
+      const nextIdx = verifiedContacts.length;
       verifiedContacts.push({
         observationRef: item.sourcePage + '#' + item.email,
         externalId: `${companyDomain}:${item.email}`,
@@ -1960,20 +2011,29 @@ export function buildPublicContacts(
             : 'page_deterministic',
         ...(matched.title
           ? {
-              titleSourceMethod: matched.fromModelVerified
-                ? 'website_model_verified'
-                : 'website_deterministic',
+              titleSourceMethod: isSectionTitle
+                ? 'website_deterministic'
+                : matched.fromModelVerified
+                  ? 'website_model_verified'
+                  : 'website_deterministic',
             }
           : {}),
         identityConfidence: item.ocrEvidence ? 85 : 90,
         affiliationStatus: 'CURRENT',
-        roleStatus: matched.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
+        roleStatus: !matched.title
+          ? 'UNKNOWN_NEEDS_ENRICH'
+          : isSectionTitle
+            ? 'CONTEXT_INFERRED'
+            : 'CONFIRMED',
         ...(item.ocrEvidence?.freshness_date
           ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
           : {}),
         ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
         ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
       });
+      if (sameCardKey !== undefined && !hasOcrState) {
+        verifiedBySameCardKey.set(sameCardKey, nextIdx);
+      }
       continue;
     }
 
@@ -2039,6 +2099,9 @@ export function buildPublicContacts(
     recordClaimedPerson(key, person);
 
     const roleCls = person.title ? classifyContactBuyingRole(person.title) : undefined;
+    const isSectionTitle = Boolean(
+      person.title && sectionInferredTitleKeys.has(`${person.sourcePage}|${key}|${person.title}`),
+    );
     const channelSeed = [
       key,
       person.phone ?? '',
@@ -2092,14 +2155,20 @@ export function buildPublicContacts(
       acquisitionMethod: person.fromModelVerified ? 'page_model_verified' : 'page_deterministic',
       ...(person.title
         ? {
-            titleSourceMethod: person.fromModelVerified
-              ? 'website_model_verified'
-              : 'website_deterministic',
+            titleSourceMethod: isSectionTitle
+              ? 'website_deterministic'
+              : person.fromModelVerified
+                ? 'website_model_verified'
+                : 'website_deterministic',
           }
         : {}),
       identityConfidence: hasPersonalChannel ? 88 : 80,
       affiliationStatus: 'CURRENT',
-      roleStatus: person.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
+      roleStatus: !person.title
+        ? 'UNKNOWN_NEEDS_ENRICH'
+        : isSectionTitle
+          ? 'CONTEXT_INFERRED'
+          : 'CONFIRMED',
     });
   }
 

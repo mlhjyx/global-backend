@@ -1,3 +1,4 @@
+import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import { loadManufacturerProofExpiries } from './manufacturer-proof-validity';
 import {
   ConflictException,
@@ -708,6 +709,7 @@ export class LeadService {
           contact.contactPoints.some(
             (point) =>
               isReachablePersonalContactPointType(point.type) &&
+              !(point.type === 'email' && isPrivacyNoticeMailbox(point.value)) &&
               (point.status === 'VALID' || point.status === 'UNVERIFIED' || point.status === 'RISKY'),
           ),
         );

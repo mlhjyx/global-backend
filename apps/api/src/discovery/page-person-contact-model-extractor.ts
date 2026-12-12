@@ -62,6 +62,7 @@ import {
 } from './page-person-contact-verifier';
 import { PLATFORM_WORKSPACE, type ExecutionContext } from './provider-contract';
 import { withL2ContactModelSlot } from './providers/contact-extraction';
+import { enrichStructuredPeopleTitlesFromHtml } from './providers/website-person-card-evidence';
 import { settledModelFailureReason } from './settled-model-failure';
 import {
   extractStructuredChannelsAndPeopleFromHtml,
@@ -1342,11 +1343,15 @@ async function runPageContactsWithModelGateUncached(
     },
   ): PageContactExtractionOutcome => {
     const fb = enforceWhitelistFallbackContacts({ ruleResult });
+    const enrichedFallbackPeople = enrichStructuredPeopleTitlesFromHtml(fb.people, input.html, {
+      name: input.companyName,
+      domain: input.companyDomain,
+    });
     return {
       mode: 'whitelist_fallback',
       triggerReason,
       ...(fallbackReason ? { fallbackReason } : {}),
-      people: fb.people,
+      people: enrichedFallbackPeople,
       companyChannels: fb.companyChannels,
       publishedNumbers: fb.publishedNumbers,
       claimedPersonalPhoneE164s: fb.claimedPersonalPhoneE164s,
@@ -1713,12 +1718,16 @@ async function runPageContactsWithModelGateUncached(
     skippedOrFailedChunks: failedOrSkippedChunks,
     ...(input.countryHint ? { countryHint: input.countryHint } : {}),
   });
+  const enrichedPeople = enrichStructuredPeopleTitlesFromHtml(composed.people, input.html, {
+    name: input.companyName,
+    domain: input.companyDomain,
+  });
 
   return {
     mode: 'model_verified',
     triggerReason: decision.reason,
     ...(truncatedByFailure && lastFailureReason ? { fallbackReason: lastFailureReason } : {}),
-    people: composed.people,
+    people: enrichedPeople,
     companyChannels: composed.companyChannels,
     publishedNumbers: composed.publishedNumbers,
     claimedPersonalPhoneE164s: composed.claimedPersonalPhoneE164s,

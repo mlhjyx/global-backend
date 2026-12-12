@@ -194,8 +194,19 @@ export function collectWebsitePersonalEmails(
   const textDeobf = includeTextFallback
     ? [...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)]
     : [];
+  // 土耳其语的“部门名 + Birimi + 邮箱”须紧邻且部门名与账号相同。
+  // 单独出现的词可能是人名，不改变全局邮箱分类。
+  const departmentEmails = new Set<string>();
+  if (includeTextFallback && /b[iİ]r[iİ]m[iİ]/iu.test(text)) {
+    const folded = text.replace(/İ/gu, 'i').toLowerCase();
+    for (const match of folded.matchAll(/(?:^|\s)([a-zçğıöşü]{4,32})\s+birimi\s*[:–-]?\s*([a-z]+@[a-z0-9.-]+)/gu)) {
+      const department = match[1]!.normalize('NFD').replace(/\p{M}/gu, '').replace(/ı/gu, 'i');
+      if (match[2]!.startsWith(department + '@')) departmentEmails.add(match[2]!);
+    }
+  }
   return [...new Set([...htmlCandidates, ...svgEmails, ...textVisible, ...textDeobf])].flatMap((value) => {
     const email = cleanEmail(value);
+    if (email && departmentEmails.has(email.value)) return [];
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];
   }).slice(0, 100);

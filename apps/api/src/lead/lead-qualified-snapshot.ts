@@ -7,6 +7,7 @@
  * **绝不嵌 full_name/email**——SaaS 拿 contact_id 走受控 API 取详情（契约 additionalProperties:false 兜底）。
  */
 
+import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import { createHash } from 'node:crypto';
 import { clamp01 } from './scoring';
 import { leadQueueBasis, type LeadQueueBasis } from './lead-queue-basis';
@@ -206,7 +207,7 @@ export interface LeadQualifiedSnapshotInput {
       title: string | null;
       seniority: string | null;
       department: string | null;
-      contactPoints: Array<{ status: string }>;
+      contactPoints: Array<{ status: string; type: string; value: string }>;
     }>;
   };
   /**
@@ -370,7 +371,9 @@ export function qualifiedContactRefs(contacts: LeadQualifiedSnapshotInput['compa
     title: c.title,
     seniority: c.seniority,
     department: c.department,
-    has_verified_contact_point: c.contactPoints.some((p) => p.status === 'VALID'),
+    has_verified_contact_point: c.contactPoints.some((p) =>
+      p.status === 'VALID' && !(p.type === 'email' && isPrivacyNoticeMailbox(p.value)),
+    ),
     personal_data: true, // 具名决策人 ref 一律 🔴 personalData（即使只带 id+职务）
   }));
 }

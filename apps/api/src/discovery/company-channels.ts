@@ -30,7 +30,7 @@ import {
   type WorkspaceSuppressionFact,
 } from './suppression-value';
 import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
-import { isRecruitmentMailbox } from './contact-classifier';
+import { isPrivacyNoticeMailbox, isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
 import {
@@ -940,7 +940,8 @@ export function filterReachableCompanyChannels(
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
       const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-      if (!email || isRecruitmentMailbox(email) || (host && suppressedDomains.has(host))) continue;
+      if (!email || isRecruitmentMailbox(email) || isPrivacyNoticeMailbox(email) ||
+          (host && suppressedDomains.has(host))) continue;
     } else if (row.channel === 'form_url') {
       if (
         !isHttpsUrl(value) ||
@@ -1749,7 +1750,9 @@ export async function annotateContactsWithSuppression<
     return {
       ...contact,
       suppression: contactSuppression,
-      contactPoints: annotatedPoints,
+      // 历史误挂的隐私告知入口不作为个人收件人，先保留上面的联系人禁联汇总。
+      contactPoints: annotatedPoints.filter((point) =>
+        point.type !== 'email' || !isPrivacyNoticeMailbox(point.value)),
     };
   });
 }
