@@ -32,7 +32,7 @@ export interface MetricObservationItem {
   windowEnd: Date;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -47,7 +47,7 @@ export interface MetricRollupItem {
   stratumKey: string;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -64,11 +64,29 @@ export interface VricValue {
   metricVersion: number;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
+  /** 公司级覆盖数（仅来自 T0-003 / T0-004 独立口径）；缺独立口径或通道拆分行时为 null，绝不用人数 numerator 推断。 */
+  coveredCompanyCount: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
   refreshedAt: Date;
+}
+
+function normalizeMeasuredValue(row: {
+  denominator: number | null;
+  value: number;
+  ci_low: number | null;
+  ci_high: number | null;
+}): { value: number | null; ciLow: number | null; ciHigh: number | null } {
+  if (row.denominator !== null && row.denominator <= 0) {
+    return { value: null, ciLow: null, ciHigh: null };
+  }
+  return {
+    value: Number.isFinite(row.value) ? row.value : null,
+    ciLow: row.ci_low !== null && Number.isFinite(row.ci_low) ? row.ci_low : null,
+    ciHigh: row.ci_high !== null && Number.isFinite(row.ci_high) ? row.ci_high : null,
+  };
 }
 
 /** VRIC 成对桶：同一 bucket + stratum 下 STRICT/PLUS 并排；缺哪侧哪侧为 null。 */
@@ -297,21 +315,24 @@ export class MeasurementService {
         ${where}
         ORDER BY window_end DESC, id DESC
         LIMIT ${limit + 1}`);
-      const items = rows.map((row) => ({
-        id: row.id,
-        metricId: row.metric_id,
-        metricVersion: row.metric_version,
-        stratum: row.stratum,
-        windowStart: row.window_start,
-        windowEnd: row.window_end,
-        numerator: row.numerator,
-        denominator: row.denominator,
-        value: row.value,
-        ciLow: row.ci_low,
-        ciHigh: row.ci_high,
-        sampleN: row.sample_n,
-        computedAt: row.computed_at,
-      }));
+      const items = rows.map((row) => {
+        const measured = normalizeMeasuredValue(row);
+        return {
+          id: row.id,
+          metricId: row.metric_id,
+          metricVersion: row.metric_version,
+          stratum: row.stratum,
+          windowStart: row.window_start,
+          windowEnd: row.window_end,
+          numerator: row.numerator,
+          denominator: row.denominator,
+          value: measured.value,
+          ciLow: measured.ciLow,
+          ciHigh: measured.ciHigh,
+          sampleN: row.sample_n,
+          computedAt: row.computed_at,
+        };
+      });
       return pageOf(items, limit, (item) => ({
         w: item.windowEnd.toISOString(),
         id: item.id,
@@ -420,20 +441,23 @@ export class MeasurementService {
             ${whereDaily}
             ORDER BY day DESC, metric_id, metric_version, stratum_key
             LIMIT ${limit + 1}`);
-      const items = rows.map((row) => ({
-        bucket: row.bucket,
-        metricId: row.metric_id,
-        metricVersion: row.metric_version,
-        stratum: row.stratum,
-        stratumKey: row.stratum_key,
-        numerator: row.numerator,
-        denominator: row.denominator,
-        value: row.value,
-        ciLow: row.ci_low,
-        ciHigh: row.ci_high,
-        sampleN: row.sample_n,
-        refreshedAt: row.refreshed_at,
-      }));
+      const items = rows.map((row) => {
+        const measured = normalizeMeasuredValue(row);
+        return {
+          bucket: row.bucket,
+          metricId: row.metric_id,
+          metricVersion: row.metric_version,
+          stratum: row.stratum,
+          stratumKey: row.stratum_key,
+          numerator: row.numerator,
+          denominator: row.denominator,
+          value: measured.value,
+          ciLow: measured.ciLow,
+          ciHigh: measured.ciHigh,
+          sampleN: row.sample_n,
+          refreshedAt: row.refreshed_at,
+        };
+      });
       return pageOf(items, limit, (item) => ({
         b: item.bucket.toISOString().slice(0, 10),
         m: item.metricId,
@@ -497,30 +521,46 @@ export class MeasurementService {
         ? await tx.$queryRaw<VricRow[]>(Prisma.sql`
             SELECT week::text AS bucket, ${columns}
             FROM metric_rollup_weekly
-            WHERE metric_id IN ('T0-001', 'T0-002')
+            WHERE metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
               AND week >= ${fromDay}::date AND week <= ${toDay}::date
             ORDER BY week, metric_version, stratum_key`)
         : await tx.$queryRaw<VricRow[]>(Prisma.sql`
             SELECT day::text AS bucket, ${columns}
             FROM metric_rollup_daily
-            WHERE metric_id IN ('T0-001', 'T0-002')
+            WHERE metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
               AND day >= ${fromDay}::date AND day <= ${toDay}::date
             ORDER BY day, metric_version, stratum_key`);
       const byKey = new Map<string, VricBucketItem>();
+      const strictCoveredByKey = new Map<string, { version: number; count: number | null }>();
+      const plusCoveredByKey = new Map<string, { version: number; count: number | null }>();
       for (const row of rows) {
         const key = `${row.bucket}\u0000${row.stratum_key}`;
+        if (row.metric_id === "T0-003" || row.metric_id === "T0-004") {
+          const target = row.metric_id === "T0-003" ? strictCoveredByKey : plusCoveredByKey;
+          const prev = target.get(key);
+          const count =
+            row.denominator !== null && row.denominator > 0 && Number.isFinite(row.numerator)
+              ? row.numerator
+              : null;
+          if (!prev || row.metric_version >= prev.version) {
+            target.set(key, { version: row.metric_version, count });
+          }
+          continue;
+        }
         let entry = byKey.get(key);
         if (!entry) {
           entry = { bucket: row.bucket, stratumKey: row.stratum_key, strict: null, plus: null };
           byKey.set(key, entry);
         }
+        const measured = normalizeMeasuredValue(row);
         const value: VricValue = {
           metricVersion: row.metric_version,
           numerator: row.numerator,
           denominator: row.denominator,
-          value: row.value,
-          ciLow: row.ci_low,
-          ciHigh: row.ci_high,
+          value: measured.value,
+          coveredCompanyCount: null,
+          ciLow: measured.ciLow,
+          ciHigh: measured.ciHigh,
           sampleN: row.sample_n,
           refreshedAt: row.refreshed_at,
         };
@@ -528,6 +568,14 @@ export class MeasurementService {
           if (!entry.strict || value.metricVersion >= entry.strict.metricVersion) entry.strict = value;
         } else if (row.metric_id === "T0-002") {
           if (!entry.plus || value.metricVersion >= entry.plus.metricVersion) entry.plus = value;
+        }
+      }
+      for (const [key, entry] of byKey) {
+        if (entry.strict) {
+          entry.strict.coveredCompanyCount = strictCoveredByKey.get(key)?.count ?? null;
+        }
+        if (entry.plus) {
+          entry.plus.coveredCompanyCount = plusCoveredByKey.get(key)?.count ?? null;
         }
       }
       const items = [...byKey.values()].sort(

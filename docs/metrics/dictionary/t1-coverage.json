@@ -334,7 +334,7 @@
       "version": 1,
       "effectiveFrom": "2026-11-09",
       "exprStatus": "PENDING",
-      "definition": "raw 记录中 ingest_status='ACCEPTED' 的比例，按 provider 分层；2026-11-09 全库 4,485/8,148。",
+      "definition": "近 7 天滚动窗口（[dayStart-6d, dayEnd]）内 raw 记录中 ingest_status='ACCEPTED' 的比例，按 provider 分层；全历史累计口径另由 T1-011 独立标识，禁止与本编号混用。",
       "numerator": {
         "expr": "count(*) filter (where ingest_status='ACCEPTED')",
         "source": "raw_source_record"
@@ -447,6 +447,51 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "metric-definition/v1",
+      "id": "T1-011",
+      "name": "source_accept_rate_cumulative",
+      "tier": "T1",
+      "unit": "ratio",
+      "owner": "data-eng",
+      "status": "ACTIVE",
+      "version": 1,
+      "effectiveFrom": "2026-12-12",
+      "exprStatus": "PENDING",
+      "definition": "截至目标时点（created_at <= dayEnd）全历史累计 raw 记录中 ingest_status='ACCEPTED' 的比例，按 provider 分层；与 7 日滚动窗口 T1-008 严格拆开标识，历史日期不读入日后新增记录。",
+      "numerator": {
+        "expr": "count(*) filter (where ingest_status='ACCEPTED' and created_at <= dayEnd)",
+        "source": "raw_source_record"
+      },
+      "denominator": {
+        "expr": "count(*) filter (where created_at <= dayEnd)",
+        "source": "raw_source_record"
+      },
+      "exclusions": [
+        "按 provider 分层，不做跨源平均",
+        "空分母返回 NO_DENOMINATOR，不得以 0 冒充"
+      ],
+      "window": {
+        "type": "cumulative",
+        "cadence": "daily"
+      },
+      "strata": [
+        "provider_key",
+        "source_class",
+        "workspace_id"
+      ],
+      "ci": {
+        "method": "wilson"
+      },
+      "changelog": [
+        {
+          "version": 1,
+          "at": "2026-12-12",
+          "breaking": false,
+          "note": "R01（A07）：将全历史累计源接受率从 T1-008（7 日滚动）拆分为独立指标标识"
         }
       ]
     }

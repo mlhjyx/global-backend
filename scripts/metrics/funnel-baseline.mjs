@@ -50,11 +50,13 @@ function funnelSql({ dimension, scope }) {
   where true ${scope}
 ),
 src as (
-  select il.canonical_id cid, min(r.provider_key) provider
+  select distinct on (il.canonical_id)
+         il.canonical_id cid,
+         r.provider_key provider
   from identity_link il
   join raw_source_record r on r.id = il.raw_record_id
   where il.canonical_type = 'company'
-  group by 1
+  order by il.canonical_id, r.created_at asc nulls last, r.provider_key asc, r.id asc
 ),
 lead_agg as (
   select l.workspace_id, l.canonical_company_id cid,
@@ -204,13 +206,54 @@ people_both as (
   select pe.workspace_id, pe.dedupe_key from people_email pe
   join people_phone pp
     on pp.workspace_id = pe.workspace_id and pp.dedupe_key = pe.dedupe_key
+),
+strict_covered_accounts as (
+  select distinct ct.workspace_id, ct.company_id cid
+  from canonical_contact ct
+  join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
+  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
+  where cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
+    and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+    and cp.verified_at >= now() - interval '180 days'
+    and coalesce(cp.email_type, 'other') not in
+        ('role', 'generic_sales', 'procurement', 'finance', 'support')
+    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
+),
+plus_covered_accounts as (
+  select workspace_id, cid from strict_covered_accounts
+  union
+  select distinct ct.workspace_id, ct.company_id cid
+  from canonical_contact ct
+  join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
+  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
+  where cp.type = 'phone' and cp.status = 'VALID'
+    and cp.verified_at >= now() - interval '90 days'
+    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
+),
+valid_personal_points as (
+  select distinct cp.id
+  from canonical_contact ct
+  join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
+  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
+  where ct.seniority in ('c_level', 'vp', 'director', 'manager')
+    and (
+      (cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
+        and cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
+        and cp.verified_at >= now() - interval '180 days'
+        and coalesce(cp.email_type, 'other') not in
+            ('role', 'generic_sales', 'procurement', 'finance', 'support'))
+      or (cp.type = 'phone' and cp.status = 'VALID' and cp.verified_at >= now() - interval '90 days')
+    )
 )
 select (select count(*) from acc) accounts,
        (select count(*) from people_email) vric_strict,
        (select count(*) from people_plus) vric_plus,
        (select count(*) from people_email_only) email_only,
        (select count(*) from people_phone_only) phone_only,
-       (select count(*) from people_both) both_channels`;
+       (select count(*) from people_both) both_channels,
+       (select count(*) from strict_covered_accounts) strict_covered_accounts,
+       (select count(*) from plus_covered_accounts) plus_covered_accounts,
+       (select count(*) from valid_personal_points) valid_personal_points`;
 }
 
 const ROWS_COLUMNS = [
@@ -249,8 +292,11 @@ function vricBlock(label, row) {
   const emailOnly = toInt(row.email_only);
   const phoneOnly = toInt(row.phone_only);
   const both = toInt(row.both_channels);
+  const strictCovered = toInt(row.strict_covered_accounts);
+  const plusCovered = toInt(row.plus_covered_accounts);
+  const validPoints = toInt(row.valid_personal_points);
   const per1000 = (people) => (accounts > 0 ? ((1000 * people) / accounts).toFixed(1) : "—");
-  return `- ${label}：ICP 账户 ${accounts}；VRIC_STRICT ${strict} 人 → ${per1000(strict)}/千账户；VRIC_PLUS ${plus} 人 → ${per1000(plus)}/千账户（通道拆分 email_only ${emailOnly} / phone_only ${phoneOnly} / both ${both}，字典 §1.3.1）。`;
+  return `- ${label}：ICP 账户 ${accounts}；覆盖公司数 STRICT ${strictCovered}/${accounts}（${pct(strictCovered, accounts)}）/ PLUS ${plusCovered}/${accounts}（${pct(plusCovered, accounts)}）；每千家公司人数密度 VRIC_STRICT ${strict} 人 → ${per1000(strict)}/千家、VRIC_PLUS ${plus} 人 → ${per1000(plus)}/千家（通道拆分 email_only ${emailOnly} / phone_only ${phoneOnly} / both ${both}）；有效个人点数 ${validPoints}。`;
 }
 
 function renderMarkdown(data) {
@@ -420,7 +466,17 @@ export function collectFunnelBaseline({ mainWorkspace = DEFAULT_MAIN_WORKSPACE, 
     return { workspace: workspaceId, total, statuses, queues };
   });
 
-  const vricColumns = ["accounts", "vric_strict", "vric_plus", "email_only", "phone_only", "both_channels"];
+  const vricColumns = [
+    "accounts",
+    "vric_strict",
+    "vric_plus",
+    "email_only",
+    "phone_only",
+    "both_channels",
+    "strict_covered_accounts",
+    "plus_covered_accounts",
+    "valid_personal_points",
+  ];
   const vricAll = queryRow(vricSql(null), vricColumns);
   const vricMain = queryRow(vricSql(mainId), vricColumns);
 

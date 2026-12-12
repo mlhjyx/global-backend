@@ -187,7 +187,7 @@ export class MeasurementController {
   @Get("vric")
   @ApiOperation({
     summary:
-      "VRIC 成对序列（T0-001 STRICT + T0-002 PLUS，本 workspace 可见行）：按桶升序返回最近 limit 个桶；某侧缺数据时为 null，不得以 0 冒充缺失",
+      "VRIC 每千家公司可达人数及覆盖公司数。区分版本，缺少独立公司口径时 coveredCompanyCount 为 null。",
   })
   @ApiQuery({
     name: "granularity",
@@ -223,7 +223,7 @@ export class MeasurementController {
   @Get("source-yield")
   @ApiOperation({
     summary:
-      "源边际产出账本（source_yield_ledger，本 workspace）：按日/周×发现源聚合记录数、新增合格数、实扣成本 microusd 与每新增合格公司的美元成本；季度砍源报表消费它",
+      "按日或周、发现来源统计记录、新增匹配与人工采纳。缺少可靠来源归属时 manualAdoptedCount 为 null。",
   })
   @ApiQuery({
     name: "granularity",

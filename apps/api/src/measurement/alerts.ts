@@ -59,7 +59,7 @@ export interface AlertSample {
   stratum: Record<string, unknown>;
   /** YYYY-MM-DD: daily `day`, weekly week-start `week`. */
   bucket: string;
-  value: number;
+  value: number | null;
   denominator: number | null;
   granularity: RollupGranularity;
 }
@@ -234,13 +234,30 @@ export function evaluateThresholdRule(
     };
   }
   const chosen = buckets.map((bucket) => byBucket.get(bucket) as AlertSample);
-  const observedValue =
-    aggregation === "mean"
-      ? round(chosen.reduce((sum, sample) => sum + sample.value, 0) / chosen.length)
-      : round(chosen[0]!.value);
   const sampleDenominator = chosen.some((sample) => sample.denominator === null)
     ? null
     : Math.min(...chosen.map((sample) => sample.denominator as number));
+  if (
+    chosen.some(
+      (sample) =>
+        sample.value === null ||
+        !Number.isFinite(sample.value) ||
+        (sample.denominator !== null && sample.denominator <= 0),
+    )
+  ) {
+    return {
+      ...base,
+      bucket: buckets[0],
+      buckets: buckets.slice().reverse(),
+      sampleDenominator,
+      status: "NO_DATA",
+      message: `empty denominator or missing value in ${rule.granularity} rollup for ${rule.metricId} (never treated as measured zero)`,
+    };
+  }
+  const observedValue =
+    aggregation === "mean"
+      ? round(chosen.reduce((sum, sample) => sum + (sample.value as number), 0) / chosen.length)
+      : round(chosen[0]!.value as number);
   const withData: AlertEvaluation = {
     ...base,
     bucket: buckets[0],

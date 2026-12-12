@@ -6,6 +6,9 @@
  */
 import { createHash } from "node:crypto";
 
+export type MetricValueKind = "proportion" | "density" | "ratio_of_counts" | "count";
+export type MetricObservationStatus = "MEASURED" | "NO_DENOMINATOR";
+
 export interface MetricObservationInput {
   workspaceId: string | null;
   metricId: string;
@@ -16,7 +19,8 @@ export interface MetricObservationInput {
   windowEnd: Date;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
+  status: MetricObservationStatus;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -31,7 +35,8 @@ export interface RollupRow {
   stratumKey: string;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
+  status: MetricObservationStatus;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -76,28 +81,68 @@ export function computationHashOf(input: {
     .digest("hex");
 }
 
-/** Ratio value; null when the denominator is absent or zero. */
+export interface ObservationValueOptions {
+  valueKind?: MetricValueKind;
+  scale?: number;
+}
+
+/**
+ * Compute observation value according to metric value kind:
+ *  - proportion: strictly in [0, 1]; throws when numerator > denominator; null on empty denominator.
+ *  - density: scaled counts per unit denominator (e.g. count_per_1000, allowed > 1000); null on empty denominator.
+ *  - ratio_of_counts: unscaled ratio of counts (allowed > 1); null on empty denominator.
+ *  - count: direct count (no denominator required; 0 is a measured zero).
+ */
 export function observationValue(
   numerator: number,
   denominator: number | null,
+  options: ObservationValueOptions = {},
 ): number | null {
-  if (denominator === null || denominator <= 0) return null;
-  return numerator / denominator;
+  const valueKind = options.valueKind ?? "ratio_of_counts";
+  const scale = options.scale ?? (valueKind === "density" ? 1000 : 1);
+  if (!Number.isFinite(numerator) || numerator < 0) {
+    throw new Error(`METRIC_NUMERATOR_INVALID: ${numerator}`);
+  }
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new Error(`METRIC_SCALE_INVALID: ${scale}`);
+  }
+  if (valueKind === "count") {
+    return numerator * scale;
+  }
+  if (denominator === null || !Number.isFinite(denominator) || denominator <= 0) {
+    return null;
+  }
+  if (valueKind === "proportion" && numerator > denominator) {
+    throw new Error(
+      `METRIC_PROPORTION_OUT_OF_BOUNDS: numerator ${numerator} exceeds denominator ${denominator}`,
+    );
+  }
+  return (numerator / denominator) * scale;
 }
 
-/** Wilson score interval (z = 1.96); null when n = 0. */
+/** Wilson score interval (z = 1.96) for binomial proportions in [0, 1]; null when invalid or out of bounds. */
 export function wilsonInterval(
   numerator: number,
   denominator: number,
 ): { low: number; high: number } | null {
-  if (denominator <= 0) return null;
+  if (
+    !Number.isFinite(numerator) ||
+    !Number.isFinite(denominator) ||
+    denominator <= 0 ||
+    numerator < 0 ||
+    numerator > denominator
+  ) {
+    return null;
+  }
   const p = numerator / denominator;
   const z = 1.96;
   const z2 = z * z;
+  const radicand = Math.max(
+    0,
+    (p * (1 - p)) / denominator + z2 / (4 * denominator * denominator),
+  );
   const centre = (p + z2 / (2 * denominator)) / (1 + z2 / denominator);
-  const half =
-    (z * Math.sqrt((p * (1 - p)) / denominator + z2 / (4 * denominator * denominator))) /
-    (1 + z2 / denominator);
+  const half = (z * Math.sqrt(radicand)) / (1 + z2 / denominator);
   return { low: Math.max(0, centre - half), high: Math.min(1, centre + half) };
 }
 
@@ -142,16 +187,26 @@ function quantile(sorted: number[], p: number): number | null {
 }
 
 /**
- * Parametric bootstrap interval for a ratio of counts (contacts per account).
- * Deterministic per seed; zero-denominator draws are skipped.
+ * Parametric bootstrap interval for a ratio of counts / density (contacts per account or per 1,000 accounts).
+ * Deterministic per seed; zero-denominator draws are skipped; results are scaled by `scale`.
  */
 export function bootstrapRatioInterval(
   numerator: number,
   denominator: number,
   seed: string,
   reps = 400,
+  scale = 1,
 ): { low: number; high: number } | null {
-  if (denominator <= 0) return null;
+  if (
+    !Number.isFinite(numerator) ||
+    !Number.isFinite(denominator) ||
+    numerator < 0 ||
+    denominator <= 0 ||
+    !Number.isFinite(scale) ||
+    scale <= 0
+  ) {
+    return null;
+  }
   const rng = mulberry32(
     createHash("sha256").update(seed).digest().readUInt32BE(0),
   );
@@ -159,7 +214,7 @@ export function bootstrapRatioInterval(
   for (let rep = 0; rep < reps; rep += 1) {
     const drawnNumerator = poisson(numerator, rng);
     const drawnDenominator = poisson(denominator, rng);
-    if (drawnDenominator > 0) values.push(drawnNumerator / drawnDenominator);
+    if (drawnDenominator > 0) values.push((drawnNumerator / drawnDenominator) * scale);
   }
   values.sort((left, right) => left - right);
   const low = quantile(values, 0.025);
@@ -178,14 +233,28 @@ export interface BuildObservationParams {
   denominator: number | null;
   ci: { low: number; high: number } | null;
   sampleN?: number | null;
+  valueKind?: MetricValueKind;
+  scale?: number;
 }
 
-/** Build one observation row (identity hash included). */
+/** Build one observation row (identity hash included); empty denominators keep value=null rather than 0. */
 export function buildObservation(
   params: BuildObservationParams,
 ): MetricObservationInput {
   const stratumKey = stratumKeyOf(params.stratum);
-  const value = observationValue(params.numerator, params.denominator) ?? 0;
+  const value = observationValue(params.numerator, params.denominator, {
+    valueKind: params.valueKind,
+    scale: params.scale,
+  });
+  const status: MetricObservationStatus = value === null ? "NO_DENOMINATOR" : "MEASURED";
+  const ciLow =
+    value === null || params.ci === null || !Number.isFinite(params.ci.low)
+      ? null
+      : params.ci.low;
+  const ciHigh =
+    value === null || params.ci === null || !Number.isFinite(params.ci.high)
+      ? null
+      : params.ci.high;
   return {
     workspaceId: params.workspaceId,
     metricId: params.metricId,
@@ -197,8 +266,9 @@ export function buildObservation(
     numerator: params.numerator,
     denominator: params.denominator,
     value,
-    ciLow: params.ci?.low ?? null,
-    ciHigh: params.ci?.high ?? null,
+    status,
+    ciLow,
+    ciHigh,
     sampleN: params.sampleN ?? params.denominator,
     computationHash: computationHashOf({
       metricId: params.metricId,
@@ -260,6 +330,7 @@ export function buildRollupRows(
     numerator: observation.numerator,
     denominator: observation.denominator,
     value: observation.value,
+    status: observation.status,
     ciLow: observation.ciLow,
     ciHigh: observation.ciHigh,
     sampleN: observation.sampleN,
