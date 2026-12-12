@@ -147,8 +147,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "ba8ee4bc308fb6eb225f77457628d477703a9db8e80e1715ad28b5e42c3edc70",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "899f15a78dfaeea8f22e6c46a1efc50ed904a74286f3888fcd7277ad5820dc1c",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -341,8 +341,8 @@
       "registeredOnly": false
     },
     "taxonomy.normalize": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "54f9f9f9b77b1dea66ab09c5af36f28077af7f3944e0e319f42c71dd8f14035b",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "fad889287b65db1e9630d7b0830134fc1dec4caaf2a4a28782be2a2a6c388313",
       "promptSources": [
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveCpvForProduct",
@@ -430,8 +430,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "37ba6c5974dbd38886789587c8eefc3a99b12bcb7d76fbe7e4363562ad06a6eb",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "86a6d373b0c32a347b3f793f1b331dbe04fee2611148382466a89826f3c84fc6",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -700,7 +700,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -750,7 +750,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -774,7 +774,7 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -798,7 +798,7 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -822,7 +822,7 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -846,7 +846,7 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],

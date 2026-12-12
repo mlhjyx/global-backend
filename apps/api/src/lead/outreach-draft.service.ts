@@ -26,16 +26,16 @@ import {
   applyDomainAckConsumerTransaction,
   domainAggregateIdForReceipt,
 } from '../durable-results/domain-ack-consumer-bindings';
-import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
 import {
   buyerOutreachFacts,
+  findLeakedExcludedProductsInDraft,
   fitOutreachFacts,
   isE164,
   outreachDraftLanguage,
   outreachDraftPrompt,
+  prepareScopedSellerOutreachFacts,
   record,
   replyEntryFooter,
-  sellerOutreachFacts,
   signalOutreachFacts,
   text,
   ungroundedFacts,
@@ -131,9 +131,18 @@ export class OutreachDraftService {
           },
         });
       }
+      const now = new Date();
       const icp = await tx.icpDefinition.findUnique({
         where: { id: lead.icpId },
-        select: { companyId: true },
+        select: {
+          id: true,
+          companyId: true,
+          name: true,
+          version: true,
+          status: true,
+          targetMarkets: true,
+          companyAttributes: true,
+        },
       });
       const seller = icp
         ? await tx.companyProfile.findUnique({
@@ -147,19 +156,37 @@ export class OutreachDraftService {
       });
       const claims = seller
         ? await tx.claim.findMany({
-            // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）。
-            where: { companyId: seller.id, status: 'APPROVED', documentClaimEvidence: { none: {} } },
-            select: { id: true, type: true, statement: true },
+            // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
+            where: {
+              companyId: seller.id,
+              status: 'APPROVED',
+              OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+              documentClaimEvidence: { none: {} },
+            },
+            select: {
+              id: true,
+              companyId: true,
+              type: true,
+              statement: true,
+              status: true,
+              validUntil: true,
+            },
             orderBy: { createdAt: 'asc' },
-            take: 20,
+            take: 100,
           })
         : [];
       const offerings = seller
         ? await tx.offering.findMany({
             where: { companyId: seller.id },
-            select: { id: true, name: true, description: true },
+            select: {
+              id: true,
+              companyId: true,
+              name: true,
+              description: true,
+              attributes: true,
+            },
             orderBy: { confidence: 'desc' },
-            take: 10,
+            take: 200,
           })
         : [];
       const site = seller
@@ -176,9 +203,9 @@ export class OutreachDraftService {
         where: { leadId },
         orderBy: { version: 'desc' },
       });
-      return { lead, seller, buyer, claims, offerings, site, latestDraft };
+      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft };
     });
-    if (!loaded || !loaded.seller || !loaded.buyer) {
+    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
     if (loaded.lead.decisions[0]?.action !== 'accept') {
@@ -193,18 +220,32 @@ export class OutreachDraftService {
       return toRow(loaded.latestDraft);
     }
 
+    const preparedSeller = prepareScopedSellerOutreachFacts({
+      seller: loaded.seller,
+      icp: loaded.icp,
+      claims: loaded.claims,
+      offerings: loaded.offerings,
+    });
+    if (!preparedSeller.scoped.ok) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING',
+          message: `cannot generate outreach draft without verified in-scope product facts (${preparedSeller.scoped.missingReasons.slice(0, 3).join(', ')})`,
+          details: {
+            reasonCode: preparedSeller.scoped.reasonCode,
+            missingReasons: preparedSeller.scoped.missingReasons,
+          },
+        },
+      });
+    }
+
     const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
     assertFreshExecutionBudgetBinding(binding);
     const { lead, seller, buyer } = loaded;
+    const buyerFacts = buyerOutreachFacts(buyer);
     const facts: OutreachFact[] = [
-      ...sellerOutreachFacts({
-        name: seller.name,
-        website: seller.website,
-        summary: seller.summary,
-        claims: loaded.claims,
-        offerings: loaded.offerings.filter((o) => !isNavigationNoiseOffering(o.name)),
-      }),
-      ...buyerOutreachFacts(buyer),
+      ...preparedSeller.facts,
+      ...buyerFacts,
       ...fitOutreachFacts(lead),
       ...signalOutreachFacts(buyer.attributes),
     ];
@@ -254,6 +295,20 @@ export class OutreachDraftService {
         error: {
           code: 'OUTREACH_DRAFT_UNGROUNDED',
           message: `draft cited facts that were not provided (${ungrounded.slice(0, 3).join(', ')}); discarded`,
+        },
+      });
+    }
+    const leakedProducts = findLeakedExcludedProductsInDraft({
+      draftTexts: [subject, draftBody, bodyZh],
+      buyerContextTexts: buyerFacts.map((fact) => fact.text),
+      selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
+      excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
+    });
+    if (leakedProducts.length > 0) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_UNGROUNDED',
+          message: `draft referenced out-of-scope seller products (${leakedProducts.slice(0, 3).join(', ')}); discarded`,
         },
       });
     }

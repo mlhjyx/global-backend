@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { marketRunJoin, sourceYieldMarkets } from './source-yield-markets';
 
 /**
  * 获客渠道真实合格率统计与动态查询配额分配器（Phase 3 Track 3B + Wave 4 Pillar 5.1）。
@@ -227,15 +228,15 @@ type RawQueryExecutor = Pick<Prisma.TransactionClient, '$queryRaw'>;
 /** Keep the two materialization paths under the same attribution window and ICP. */
 function sourceAttributionInWindow(workspaceId: string, icpId: string | null, windowDays: number): Prisma.Sql {
   return Prisma.sql`
-    SELECT source.canonical_company_id, source.provider_key, source.created_at
+    SELECT source.run_id, source.query_key, source.canonical_company_id, source.provider_key, source.created_at
     FROM (
-      SELECT workspace_id, run_id, canonical_company_id, provider_key, created_at
+      SELECT workspace_id, run_id, query_key, canonical_company_id, provider_key, created_at
       FROM discovery_company_materialization_outcome
       WHERE workspace_id = ${workspaceId}::uuid
         AND outcome = 'CANONICALIZED' AND canonical_company_id IS NOT NULL
         AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
       UNION ALL
-      SELECT workspace_id, run_id, canonical_company_id, provider_key, created_at
+      SELECT workspace_id, run_id, query_key, canonical_company_id, provider_key, created_at
       FROM discovery_source_company_attribution
       WHERE workspace_id = ${workspaceId}::uuid
         AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
@@ -273,9 +274,11 @@ export async function loadFinalLeadAlignedSourceYields(
         provider_key,
         COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates,
         COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
-      FROM source_yield_ledger
-      WHERE workspace_id = ${scope.workspaceId}::uuid
-        AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+      FROM source_yield_ledger ledger
+      JOIN discovery_run dr ON dr.workspace_id = ledger.workspace_id AND dr.id = ledger.run_id
+      WHERE ledger.workspace_id = ${scope.workspaceId}::uuid
+        AND (${scope.icpId ?? null}::uuid IS NULL OR dr.icp_id = ${scope.icpId ?? null}::uuid)
+        AND ledger.computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
       GROUP BY provider_key
     ),
     first_source AS (
@@ -1070,21 +1073,39 @@ export async function loadBanditSourceYieldArms(
   const industryCode = sanitizeIndustryCode(scope.industryCode);
   const icpFilter = scope.icpId ?? null;
   const sourceAttribution = sourceAttributionInWindow(scope.workspaceId, icpFilter, windowDays);
-  const matchesCountry = Prisma.sql`
-    ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL)
-      OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text)
-      OR (${multiCountryFilter}::text[] IS NOT NULL AND (
-        upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[])
-      )))
-  `;
+  const markets = multiCountryFilter ?? (countryFilter ? [countryFilter] : []);
+  const selection = await sourceYieldMarkets(db, scope.workspaceId, icpFilter, windowDays, markets);
+  const marketJoin = marketRunJoin(selection);
+  const matchesCountry = markets.length
+    ? Prisma.sql`upper(trim(c.country)) = ANY(${markets}::text[])`
+    : Prisma.sql`TRUE`;
+  const queryMarket = selection === null ? Prisma.empty : Prisma.sql`
+    AND (selected.whole OR COALESCE(
+      (SELECT receipt.query_ordinal::text FROM discovery_query_receipt receipt
+       WHERE receipt.workspace_id = dr.workspace_id AND receipt.run_id = dr.id
+         AND receipt.query_key = item.query_key),
+      dr.stats->'perQuery'->(item.query_key::text)->>'queryOrdinal'
+    ) = ANY(selected.ordinals::text[]))`;
   const rows = await db.$queryRaw<V3BanditSqlRow[]>(Prisma.sql`
-    WITH ledger_agg AS (
-      SELECT provider_key, COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates, COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
-      FROM source_yield_ledger WHERE workspace_id = ${scope.workspaceId}::uuid AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
+    WITH scoped_ledger AS MATERIALIZED (
+      SELECT item.run_id, item.query_key, item.provider_key, item.record_count, item.cost_microusd
+      FROM source_yield_ledger item
+      JOIN discovery_run dr ON dr.workspace_id = item.workspace_id AND dr.id = item.run_id
+      ${marketJoin}
+      WHERE item.workspace_id = ${scope.workspaceId}::uuid
+        AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
+        AND item.computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+        ${queryMarket}
+    ),
+    ledger_agg AS (
+      SELECT provider_key, SUM(record_count)::bigint AS recalled_candidates, SUM(cost_microusd)::bigint AS cost_microusd
+      FROM scoped_ledger GROUP BY provider_key
     ),
     exclusive_source AS (
       SELECT source.canonical_company_id, MIN(source.provider_key) AS provider_key
       FROM (${sourceAttribution}) source
+      JOIN scoped_ledger ledger ON ledger.run_id = source.run_id AND ledger.query_key = source.query_key
+        AND ledger.provider_key = source.provider_key
       JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = source.canonical_company_id
       WHERE ${matchesCountry}
       GROUP BY source.canonical_company_id
@@ -1109,13 +1130,15 @@ export async function loadBanditSourceYieldArms(
       JOIN contact_point cp ON cp.workspace_id = ${scope.workspaceId}::uuid AND cp.contact_id = cc.id AND cp.type = 'email' AND cp.verification_state = 'VALID' GROUP BY fs.provider_key
     ),
     attempt_agg AS (
-      SELECT a.provider_key, COUNT(*)::bigint AS total_attempts,
-        COUNT(*) FILTER (WHERE a.provider_record_count = 0 AND a.covered_item_count = 0)::bigint AS failed_attempts
-      FROM discovery_query_operation_attempt a
-      JOIN discovery_run dr ON dr.workspace_id = a.workspace_id AND dr.id = a.run_id
-      WHERE a.workspace_id = ${scope.workspaceId}::uuid AND a.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+      SELECT item.provider_key, COUNT(*)::bigint AS total_attempts,
+        COUNT(*) FILTER (WHERE item.provider_record_count = 0 AND item.covered_item_count = 0)::bigint AS failed_attempts
+      FROM discovery_query_operation_attempt item
+      JOIN discovery_run dr ON dr.workspace_id = item.workspace_id AND dr.id = item.run_id
+      ${marketJoin}
+      WHERE item.workspace_id = ${scope.workspaceId}::uuid AND item.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
         AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
-      GROUP BY a.provider_key
+        ${queryMarket}
+      GROUP BY item.provider_key
     ),
     all_keys AS (SELECT provider_key FROM ledger_agg UNION SELECT provider_key FROM matched_agg UNION SELECT provider_key FROM valid_email_agg UNION SELECT provider_key FROM attempt_agg)
     SELECT k.provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
@@ -1142,6 +1165,7 @@ export async function loadBanditSourceYieldArms(
   const streamingRows = await db.$queryRaw<StreamingBanditSqlRow[]>(Prisma.sql`
     WITH streaming_runs AS MATERIALIZED (
       SELECT dr.id AS run_id, dr.stats,
+        ${selection === null ? Prisma.sql`TRUE` : Prisma.sql`selected.whole`} AS whole,
         NOT EXISTS (
           SELECT 1 FROM discovery_query_operation_attempt a WHERE a.workspace_id = dr.workspace_id AND a.run_id = dr.id
             AND a.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
@@ -1151,6 +1175,7 @@ export async function loadBanditSourceYieldArms(
             AND syl.computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
         ) AS include_usage
       FROM discovery_run dr
+      ${marketJoin}
       WHERE dr.workspace_id = ${scope.workspaceId}::uuid AND dr.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
         AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
         AND jsonb_typeof(dr.stats) = 'object' AND jsonb_typeof(dr.stats->'perQuery') IN ('object', 'array')
@@ -1187,7 +1212,7 @@ export async function loadBanditSourceYieldArms(
       SELECT il.canonical_id AS canonical_company_id, MIN(lower(trim(r.provider_key))) AS provider_key
       FROM filtered_companies fc JOIN identity_link il ON il.workspace_id = ${scope.workspaceId}::uuid AND il.canonical_id = fc.canonical_company_id AND il.canonical_type = 'company'
       JOIN raw_source_record r ON r.workspace_id = ${scope.workspaceId}::uuid AND r.id = il.raw_record_id
-      WHERE r.run_id IN (SELECT run_id FROM streaming_runs WHERE include_usage) AND r.ingest_status = 'ACCEPTED'
+      WHERE r.run_id IN (SELECT run_id FROM streaming_runs WHERE include_usage AND whole) AND r.ingest_status = 'ACCEPTED'
       GROUP BY il.canonical_id
       HAVING COUNT(DISTINCT lower(trim(r.provider_key))) = 1
     ),
@@ -1203,8 +1228,18 @@ export async function loadBanditSourceYieldArms(
       dp.key AS provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
       COALESCE(o.matched_companies, 0)::bigint AS matched_companies, COALESCE(o.valid_email_contacts, 0)::bigint AS valid_email_contacts
     FROM data_provider dp LEFT JOIN streaming_outcomes o ON o.provider_key = dp.key
-  `).catch(() => [] as StreamingBanditSqlRow[]);
-  const providerStatusMap = mergeStreamingBanditRows(byKey, streamingRows, { country: normalizedCountry, industryCode });
+  `);
+  const allowed = new Map(selection?.map(row => [row.run_id, row]));
+  const scopedStreaming = streamingRows.map(row => {
+    const run = row.run_id && allowed.get(row.run_id);
+    if (!run || run.whole) return row;
+    const perQuery = extractStreamingPerQueryItems(row.stats).filter(entry => {
+      const ordinal = entry.queryOrdinal ?? entry.query_ordinal;
+      return typeof ordinal === 'number' && run.ordinals.includes(ordinal);
+    });
+    return { ...row, stats: { perQuery } };
+  });
+  const providerStatusMap = mergeStreamingBanditRows(byKey, scopedStreaming, { country: normalizedCountry, industryCode });
   for (const providerKey of scope.providerKeys ?? []) {
     const clean = sanitizeSourceKey(providerKey);
     if (!clean || byKey.has(clean)) continue;
@@ -1215,5 +1250,7 @@ export async function loadBanditSourceYieldArms(
       enabled: status ? status.enabled : true, circuitOpen: status ? status.circuitOpen : false,
     });
   }
-  return [...byKey.values()].sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
+  const enabled = scope.providerKeys ? new Set(scope.providerKeys.map(sanitizeSourceKey)) : null;
+  return [...byKey.values()].filter(arm => !enabled || enabled.has(arm.sourceKey))
+    .sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
 }

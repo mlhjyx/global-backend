@@ -1179,8 +1179,7 @@ export async function loadQueryCoverageHistory(
       JOIN discovery_query_plan p ON p.workspace_id = ${scope.workspaceId}::uuid AND p.id = cr.plan_id
       LEFT JOIN run_provider_json rpj ON rpj.run_id = cr.run_id
       ORDER BY cr.created_at ASC
-    `)
-    .catch(() => [] as StreamingCoverageRunRow[]);
+    `);
 
   if (Array.isArray(streamingRows) && streamingRows.length > 0) {
     events.push(...buildStreamingCoverageEvents(streamingRows, v3RunIds));

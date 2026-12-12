@@ -1,3 +1,4 @@
+import { buyerRoleSearchTerm } from '../buyer-segments';
 import { anchorProductSearch, hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
 /**
  * Google Maps Places API「目标国重点城市 × 行业类目」多语种网格规划器（纯函数，无 I/O）。
@@ -301,7 +302,9 @@ function localizedBaseCategoryTerms(
   if (solarCategories.length > 0) {
     const vocab = SOLAR_CATEGORY_TERMS[language] ?? SOLAR_CATEGORY_TERMS.en;
     const anchors = productSearchAnchors(query);
-    return solarCategories.map((category) => anchorProductSearch(vocab[category], anchors));
+    const terms = solarCategories.map((category) => anchorProductSearch(vocab[category], anchors));
+    const developer = filters.trade_side === 'developer' ? buyerRoleSearchTerm(query) : undefined;
+    return developer ? [developer, ...terms] : terms;
   }
   const anchors = productSearchAnchors(query);
   const legacyTerms = [
@@ -322,7 +325,11 @@ function localizedBaseCategoryTerms(
     : scoped || (language !== 'en' && filters.buyer_segment !== 'application_channel')
       ? productTerms([...keywords, ...anchors])
       : productTerms([...preferredCategories, ...anchors, ...keywords]);
-  const deduped: string[] = [];
+  // Replaying product intent may drop EPC wording or promote a broad category. Reserve
+  // the first existing search for the selected role without expanding the grid.
+  const selected = filters.buyer_segment && filters.buyer_segment !== 'application_channel'
+    ? buyerRoleSearchTerm(query) : undefined;
+  const deduped: string[] = selected ? [selected] : [];
   for (const raw of usable) {
     const candidate = englishDistribution
       ? `${raw.replace(/(?:\s+(?:supplier|distributor|wholesaler|dealer|importer|reseller|stockist)s?)+$/iu, '')} supplier distributor`

@@ -399,6 +399,12 @@ export const INDUSTRY_OSM_TAGS: Record<string, { k: string; v?: string }[]> = {
 
 /** 国家与常见地区名（供 OSM area 查询）。 */
 export const REGION_OSM_AREA: Record<string, string> = {
+  英国: 'United Kingdom',
+  gb: 'United Kingdom',
+  gbr: 'United Kingdom',
+  uk: 'United Kingdom',
+  'united kingdom': 'United Kingdom',
+  'great britain': 'United Kingdom',
   德国: 'Deutschland',
   germany: 'Deutschland',
   de: 'Deutschland',
@@ -406,6 +412,7 @@ export const REGION_OSM_AREA: Record<string, string> = {
   'baden-württemberg': 'Baden-Württemberg',
   巴登符腾堡: 'Baden-Württemberg',
   bavaria: 'Bayern',
+  bayern: 'Bayern',
   巴伐利亚: 'Bayern',
   意大利: 'Italia',
   italy: 'Italia',
@@ -485,6 +492,24 @@ export function lookupIndustryOsmTags(term: string): { k: string; v?: string }[]
 
 export function lookupRegionOsmArea(term: string): string | undefined {
   return own(REGION_OSM_AREA, term);
+}
+
+/** Only a known subdivision of the requested country may narrow that country. */
+export function resolveOsmArea(filters: Readonly<Record<string, unknown>>): string | undefined {
+  const terms = (value: unknown) => [value].flat().filter(
+    (term): term is string => typeof term === 'string' && term.trim().length > 0,
+  );
+  const regions = [...terms(filters.region), ...terms(filters.area_name)];
+  const countries = [...terms(filters.country), ...terms(filters.iso_country)];
+  if (!countries.length) countries.push(...terms(filters._countryCode));
+  const areas = countries.map(lookupRegionOsmArea).filter(Boolean);
+  for (const region of regions) {
+    const area = lookupRegionOsmArea(region);
+    if (!area) continue;
+    if (!countries.length || areas.includes(area)) return area;
+    if (areas.includes('Deutschland') && (area === 'Bayern' || area === 'Baden-Württemberg')) return area;
+  }
+  return areas[0];
 }
 
 export function lookupCountryIso(term: string): string | undefined {

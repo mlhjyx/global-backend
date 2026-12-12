@@ -10,6 +10,8 @@
  */
 
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
+import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 
 const PRIMARY_OVERPASS_ENDPOINT = 'https://overpass-api.de/api/interpreter';
 export const OSM_NATIVE_TIMEOUT_MS = 30_000;
@@ -49,25 +51,38 @@ export async function discoverByArea(params: {
 },
   beforeRequest?: () => Promise<void>,
 ): Promise<OsmPlace[]> {
+  return (await discoverByAreaDetailed(params, beforeRequest)).places;
+}
+
+export async function discoverByAreaDetailed(
+  params: Parameters<typeof discoverByArea>[0],
+  beforeRequest?: () => Promise<void>,
+  signal?: AbortSignal,
+): Promise<{ places: OsmPlace[]; partial: boolean }> {
+  signal?.throwIfAborted();
   const { areaName, tagFilters, limit = 80 } = params;
-  // 逐标签分别查询再合并：一个慢/超时的标签不至于让整批返回空（州级 union 易超时）。
-  const perTag = Math.max(10, Math.ceil(limit / Math.max(1, tagFilters.length)));
-  const settled = await Promise.allSettled(tagFilters.map((f) => queryOneTag(areaName, f, perTag, beforeRequest)));
-  const authorizationDenial = settled.find(
-    (result) =>
-      result.status === 'rejected' &&
-      result.reason instanceof Error &&
-      result.reason.name === 'ExternalToolActionDeniedError',
+  if (!areaName.trim() || !tagFilters.length || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('OSM_QUERY_INVALID');
+  }
+  const perTag = Math.max(10, Math.ceil(limit / tagFilters.length));
+  // 普通源故障作为值返回。授权、取消和执行控制异常等所有并发请求结束后原样上抛。
+  const settled = await Promise.allSettled(
+    tagFilters.map((tag) => queryOneTag(areaName, tag, perTag, beforeRequest, signal)),
   );
-  if (authorizationDenial?.status === 'rejected') {
-    throw authorizationDenial.reason;
-  }
+  signal?.throwIfAborted();
   const byId = new Map<string, OsmPlace>();
-  for (const s of settled) {
-    if (s.status !== 'fulfilled') continue;
-    for (const p of s.value) if (!byId.has(p.osmId)) byId.set(p.osmId, p);
+  let failure: Error | undefined;
+  for (const result of settled) {
+    if (result.status === 'rejected') throw result.reason;
+    if (result.value instanceof Error) {
+      failure = result.value;
+      continue;
+    }
+    for (const place of result.value) if (!byId.has(place.osmId)) byId.set(place.osmId, place);
   }
-  return [...byId.values()].slice(0, limit);
+  // 有标签失败且没有可交付记录时，不能证明本次查询为空。
+  if (failure && !byId.size) throw failure;
+  return { places: [...byId.values()].slice(0, limit), partial: Boolean(failure) };
 }
 
 /** One tag and the primary policy-covered endpoint per native operation. */
@@ -117,12 +132,16 @@ out center ${limit};`;
 // Overpass 规范：POST 以 application/x-www-form-urlencoded 的 data= 参数传查询。
 async function queryOneTag(areaName: string, f: { k: string; v?: string }, limit: number,
   beforeRequest?: () => Promise<void>,
-): Promise<OsmPlace[]> {
+  signal?: AbortSignal,
+): Promise<OsmPlace[] | Error> {
   const sel = f.v ? `["${f.k}"="${f.v}"]` : `["${f.k}"]`;
   const query = buildOverpassQuery(`"${areaName}"`, sel, Math.min(limit, 200));
-  let lastErr: unknown;
+  let lastErr = new Error('OSM_NETWORK_FAILED');
   for (const endpoint of OVERPASS_ENDPOINTS) {
+    signal?.throwIfAborted();
     await beforeRequest?.();
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(40_000);
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -131,19 +150,41 @@ async function queryOneTag(areaName: string, f: { k: string; v?: string }, limit
           'User-Agent': USER_AGENT,
         },
         body: `data=${encodeURIComponent(query)}`,
-        signal: AbortSignal.timeout(40_000),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!res.ok) {
-        lastErr = new Error(`overpass ${res.status}`); // 504/429 → 换下一个实例
+        lastErr = new Error(`OSM_HTTP_${res.status}`); // 504/429 → 换下一个实例
         continue;
       }
-      const json = (await res.json()) as { elements?: OsmElement[] };
-      return (json.elements ?? []).map(elementToPlace).filter((p): p is OsmPlace => p !== null);
+      const json = (await res.json()) as { elements?: OsmElement[]; remark?: unknown };
+      if (json?.remark || !Array.isArray(json?.elements)) {
+        lastErr = new Error('OSM_RESPONSE_INVALID');
+        continue;
+      }
+      return json.elements.map(elementToPlace).filter((p): p is OsmPlace => p !== null);
     } catch (err) {
-      lastErr = err; // 超时/网络 → 换下一个实例
+      signal?.throwIfAborted();
+      if (isTerminalExternalActionPolicyDenied(err) || !(err instanceof Error) ||
+          ['AbortError', 'CancelledFailure', 'CanceledError', 'ExternalToolActionDeniedError', 'ToolPolicyDenied'].includes(err.name)) {
+        throw err;
+      }
+      if (isExecutionControlError(err) && !isFetchNetworkFailure(err)) throw err;
+      lastErr = new Error(err.name === 'TimeoutError' ? 'OSM_TIMEOUT'
+        : err instanceof SyntaxError ? 'OSM_RESPONSE_INVALID' : 'OSM_NETWORK_FAILED');
     }
   }
-  throw lastErr ?? new Error('all overpass endpoints failed');
+  return lastErr;
+}
+
+// Node fetch 的网络 cause 带 errno、syscall 等，通用控制错误检查会保守拒绝。
+// 只放行已识别的底层传输错误，未知或嵌套的控制异常原样上抛。
+function isFetchNetworkFailure(error: Error): boolean {
+  if (!(error instanceof TypeError) || error.message !== 'fetch failed') return false;
+  const cause = error.cause;
+  if (!(cause instanceof Error) || cause.cause !== undefined) return false;
+  const code: unknown = Object.getOwnPropertyDescriptor(cause, 'code')?.value;
+  return typeof code === 'string' &&
+    /^(?:EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/u.test(code);
 }
 
 interface OsmElement {

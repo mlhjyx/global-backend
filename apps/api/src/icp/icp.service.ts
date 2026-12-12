@@ -41,16 +41,14 @@ import {
   prepareBuyerScenarioQueries,
   readBuyerProcurementScenario,
 } from '../discovery/buyer-procurement-scenarios';
-import { loadChannelCatalogCountries } from '../discovery/channel-catalog-query';
+import { loadSourceCoverage, marketRestricted, requestedMarkets } from '../discovery/source-market-coverage';
 import { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
-  applyBanditSourceBudgets,
-  channelCatalogCoversQuery,
+  cheapFirstMode,
   countLineageGatedColdPaths,
   hasPlannableSource,
   icpMatchesRegisteredFairs,
   isSourceRunnable,
-  loadRegistryFrameCountries,
   normalizePlanQueryCountries,
   plannerSourcePrompt,
   plannerVisibleSources,
@@ -73,13 +71,20 @@ import { searchLanguageFor, searchLanguagesForMarkets, type SearchLanguage } fro
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { filterUnmatchableIcpRules, sanitizeIcpAttributesInPlace, sanitizeIcpExclusions } from './icp-output-sanitizer';
-import { buildMultiIcpPromptFocus, buildThreeLayerIcpAttributes, resolveOfferingsForOverrides, syncThreeLayerOnIcpPatch, type GenerateIcpOverrides } from './icp-three-layer';
+import {
+  buildMultiIcpPromptFocus,
+  buildThreeLayerIcpAttributes,
+  resolveProductSelection,
+  syncThreeLayerOnIcpPatch,
+  type GenerateIcpOverrides,
+} from './icp-three-layer';
+import { filterClaimsForProductScope, normalizeCaseFoldOfferingName } from './product-selection-scope';
 import {
   buildIcpGenerationPrompt,
   completeTargetMarkets,
   confirmedMarketCodes,
   icpInputLineage,
-  resolveIcpOfferings,
+  type OfferingSelectionBasis,
   sellerIsoMarkets,
 } from './icp-input-guardrails';
 import {
@@ -159,7 +164,7 @@ export class IcpService {
     const confirmedMarkets = confirmedMarketCodes(confirmedTargetMarkets);
     const operationId = attemptId ?? randomUUID();
     let documentDependencies: readonly DocumentClaimDependency[] = [];
-    const { company, claims, offerings, offeringBasis } = await this.prisma.withWorkspace(
+    const { company, claims, allOfferings, dependencyMap } = await this.prisma.withWorkspace(
       ctx.workspaceId,
       async (tx) => {
         const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
@@ -168,17 +173,61 @@ export class IcpService {
         }
         const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, companyId, {}, 'icp');
         const claims = effectiveClaims.claims;
-        documentDependencies = [...effectiveClaims.dependencies.values()];
         // Fetch enough rows to see selection markers beyond the legacy top-30 window.
         const allOfferings = await tx.offering.findMany({
           where: { companyId },
           orderBy: { confidence: 'desc' },
           take: 200,
         });
-        const selection = resolveIcpOfferings(allOfferings, guardrailsEnabled);
-        return { company, claims, offerings: selection.chosen, offeringBasis: selection.basis };
+        return { company, claims, allOfferings, dependencyMap: effectiveClaims.dependencies };
       },
     );
+
+    const productSelection = resolveProductSelection(allOfferings, overrides?.productLines, {
+      sellerCompanyId: companyId,
+    });
+    if (productSelection.mode === 'invalid_blank') {
+      throw new BadRequestException({
+        error: { code: 'VALIDATION_ERROR', message: 'productLines 不能只有空白名称' },
+      });
+    }
+    if (productSelection.mode === 'explicit_empty') {
+      throw new BadRequestException({
+        error: {
+          code: 'NO_SELECTED_PRODUCTS',
+          message: '本次显式提交了空产品范围；请至少指定一个产品或省略 productLines',
+        },
+      });
+    }
+    if (productSelection.mode === 'omitted_profile_canceled') {
+      throw new BadRequestException({
+        error: {
+          code: 'NO_SELECTED_PRODUCTS',
+          message: '用户已取消全部产品选择；请至少勾选一个产品后再生成 ICP',
+        },
+      });
+    }
+    if (
+      productSelection.mode === 'explicit_selection' &&
+      productSelection.effectiveOfferings.length === 0
+    ) {
+      if (productSelection.ambiguousItems.length > 0) {
+        throw new BadRequestException({
+          error: {
+            code: 'PRODUCT_SELECTION_AMBIGUOUS',
+            message: '所选产品名称存在歧义，请改用明确产品名称或产品 ID',
+            details: { items: productSelection.items },
+          },
+        });
+      }
+      throw new BadRequestException({
+        error: {
+          code: 'NO_SELECTED_PRODUCTS',
+          message: '所选产品不存在或已在企业档案中取消勾选',
+          details: { items: productSelection.items },
+        },
+      });
+    }
 
     if (claims.length === 0) {
       throw new BadRequestException({
@@ -186,10 +235,39 @@ export class IcpService {
       });
     }
 
+    const focusedOfferings = [...productSelection.effectiveOfferings];
+    const offeringBasis: OfferingSelectionBasis =
+      productSelection.confirmedOfferings.length > 0 ? 'selected_products' : 'legacy_all_offerings';
+
+    const scopedClaims =
+      productSelection.mode !== 'omitted_legacy' && focusedOfferings.length > 0
+        ? filterClaimsForProductScope(claims, {
+            selectedOfferings:
+              productSelection.confirmedOfferings.length > 0
+                ? productSelection.confirmedOfferings
+                : productSelection.exploratoryOfferings,
+            excludedOfferingNames: allOfferings
+              .filter(
+                (row) =>
+                  !focusedOfferings.some(
+                    (chosen) =>
+                      (chosen.id && chosen.id === row.id) ||
+                      normalizeCaseFoldOfferingName(chosen.name) === normalizeCaseFoldOfferingName(row.name),
+                  ),
+              )
+              .map((row) => row.name),
+            strictProductAttribution: false,
+          }).claims
+        : [...claims];
+
+    const activeClaimIds = new Set(scopedClaims.map((claim) => claim.id));
+    documentDependencies = [...dependencyMap.entries()]
+      .filter(([claimId]) => activeClaimIds.has(claimId))
+      .map(([, dep]) => dep);
+
     const contract = getTask('icp.design')!;
-    const facts = claims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
+    const facts = scopedClaims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
     const profileMarkets = sellerIsoMarkets(company);
-    const focusedOfferings = resolveOfferingsForOverrides(offerings, overrides?.productLines);
     const prompt = buildIcpGenerationPrompt({ company, facts, offerings: focusedOfferings, offeringBasis, confirmedMarkets, guardrailsEnabled }) + buildMultiIcpPromptFocus(overrides);
 
     const result = await executeStructuredTaskWithRuntime<IcpModelOutput>(
@@ -214,12 +292,36 @@ export class IcpService {
         ? modelMarkets
         : completeTargetMarkets(out.target_markets, profileMarkets);
     const sanitizedExclusions = sanitizeIcpExclusions(out.exclusions);
+    const lineageOfferings =
+      productSelection.confirmedOfferings.length > 0
+        ? productSelection.confirmedOfferings
+        : focusedOfferings;
     const companyAttributesForIcp = buildThreeLayerIcpAttributes({
-      company, offerings: focusedOfferings, exclusions: sanitizedExclusions, targetMarkets: targetMarketsForIcp, overrides,
-      companyAttributes: sanitizeIcpAttributesInPlace(icpInputLineage({ modelCompanyAttributes: out.company_attributes, offeringBasis, confirmedMarkets, guardrailsEnabled, offerings: focusedOfferings, modelMarkets })),
+      company,
+      offerings: focusedOfferings,
+      exclusions: sanitizedExclusions,
+      targetMarkets: targetMarketsForIcp,
+      overrides,
+      productSelection,
+      approvedClaims: scopedClaims,
+      companyAttributes: sanitizeIcpAttributesInPlace(
+        icpInputLineage({
+          modelCompanyAttributes: out.company_attributes,
+          offeringBasis,
+          confirmedMarkets,
+          guardrailsEnabled,
+          offerings: lineageOfferings,
+          modelMarkets,
+        }),
+      ),
     });
     Object.assign(companyAttributesForIcp, installationDeliveryLineage(companyAttributesForIcp));
-    addConfirmedBuyerScenarioDrafts(companyAttributesForIcp, offeringBasis, focusedOfferings, confirmedMarkets);
+    addConfirmedBuyerScenarioDrafts(
+      companyAttributesForIcp,
+      offeringBasis,
+      productSelection.confirmedOfferings,
+      confirmedMarkets,
+    );
     if (documentDependencies.length > 0) {
       Object.assign(companyAttributesForIcp as unknown as Record<string, unknown>, {
         documentClaimDependencies: documentDependencies,
@@ -574,7 +676,7 @@ export class IcpService {
   ) {
     const operationId = attemptId ?? randomUUID();
     // BI-30：规划时刻的数据源开关（data_provider.status）快照：提示词、查询过滤与冷路径注入都按它。
-    const { icp, scenario, enabledSources, trialProviders, adaptiveSignals, verdictFeedback } =
+    const { icp, scenario, enabledSources, trialProviders, verdictFeedback } =
       await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
         const icp = await tx.icpDefinition.findUnique({
           where: { id: icpId },
@@ -585,18 +687,14 @@ export class IcpService {
           .filter((source) => buyerScenarioSupportsSource(scenario, source.providerKey));
         const providerKeys = [...new Set(enabledSources.map((source) => source.providerKey))];
         const trialProviders = await trialSourceProviders(tx, ctx.workspaceId, providerKeys);
-        const adaptiveSignals = await loadAdaptiveQueryPlanSignals(tx, { workspaceId: ctx.workspaceId, icpId, icp, providerKeys });
         const verdictFeedback = icp?.status === 'ACTIVE'
           ? await loadQueryPlanVerdictFeedback(tx, {
               workspaceId: ctx.workspaceId, icpId,
               sellerWebsite: icp.company.website, companyAttributes: icp.companyAttributes,
             })
           : { acceptedSeeds: [], families: [] };
-        return { icp, scenario, enabledSources, trialProviders, adaptiveSignals, verdictFeedback };
+        return { icp, scenario, enabledSources, trialProviders, verdictFeedback };
       });
-    const targetCountryCount = boundedTargetCountries(icp?.targetMarkets).length;
-    const baseSourceBudgets = sourceQueryBudgets(trialProviders, sourceQueryBudgetConfig(), [...new Set(enabledSources.map((s) => s.providerKey))], { targetCountryCount });
-    const { banditPlan, sourceBudgets, promptNotes: adaptivePromptNotes } = resolveAdaptiveBanditPlan(adaptiveSignals, baseSourceBudgets, targetCountryCount);
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
     if (icp.status !== 'ACTIVE') {
       throw new ConflictException({
@@ -604,22 +702,44 @@ export class IcpService {
       });
     }
     assertSupportedBuyerScenario(icp.companyAttributes, icp.targetMarkets, scenario);
-    const channelCatalogCountries = enabledSources.some((source) =>
-      source.providerKey === 'channel_catalog' && source.hasCompanyLineage)
-      ? await loadChannelCatalogCountries(this.prisma, boundedTargetCountries(icp.targetMarkets), icp.companyAttributes)
-      : new Set<string>();
-    const plannerSources = plannerVisibleSources(
-      enabledSources,
-      icpMatchesRegisteredFairs(icp.companyAttributes),
-      channelCatalogCountries,
-    );
+    const targets = boundedTargetCountries(icp.targetMarkets);
+    const targetCountries = requestedMarkets({ country: targets });
+    const targetCountryCount = targetCountries.length || targets.length;
+    const inventory = await loadSourceCoverage(this.prisma, enabledSources
+      .filter(source => source.hasCompanyLineage).map(source => source.providerKey), targets, icp.companyAttributes);
+    const { channelCatalogCountries } = inventory;
+    const fairMatches = icpMatchesRegisteredFairs(icp.companyAttributes);
+    const visible = plannerVisibleSources(enabledSources, fairMatches, channelCatalogCountries, {
+      targets, registryFrameCountries: inventory.registryFrameCountries,
+    });
+    const providerKeys = [...new Set(visible.filter(source => source.hasCompanyLineage).map(source => source.providerKey))];
+    // Keep failed optional history reads out of the transaction reading the active ICP and verdicts.
+    const adaptiveSignals = await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+      loadAdaptiveQueryPlanSignals(tx, { workspaceId: ctx.workspaceId, icpId, icp, providerKeys }));
+    const baseSourceBudgets = sourceQueryBudgets(trialProviders, sourceQueryBudgetConfig(), providerKeys, { targetCountryCount });
+    const { banditPlan, sourceBudgets, promptNotes: adaptivePromptNotes } =
+      resolveAdaptiveBanditPlan(adaptiveSignals, baseSourceBudgets, targetCountryCount);
+    const budgets = banditPlan || cheapFirstMode() === 'enforce' ? sourceBudgets : undefined;
+    const coverage = { ...inventory, budgets };
+    const plannerSources = visible.filter(source => budgets?.[source.providerKey] !== 0);
+    const unreadable = [
+      ...(inventory.registryFrameCountries === null ? ['registry_frame'] : []),
+      ...(channelCatalogCountries === null ? ['channel_catalog'] : []),
+    ];
+    const unsupported = enabledSources.filter(source => source.hasCompanyLineage &&
+      marketRestricted(source.providerKey) && !visible.includes(source) && !unreadable.includes(source.providerKey))
+      .map(source => source.providerKey);
+    const unavailable = [
+      ...(unreadable.length ? ['[SOURCE_INVENTORY_UNKNOWN] 库存读取失败，未分配 ' + unreadable.join(', ')] : []),
+      ...(unsupported.length ? ['[SOURCE_MARKET_UNSUPPORTED] 未覆盖目标市场 ' + unsupported.join(', ')] : []),
+    ];
     // 没有任何可规划的已启用数据源时，计划只会是空的：在调用模型之前拒绝，不花钱。
     // ted / openfda 只承载冷路径确定性生成的查询，单独启用它们不足以规划。
     if (!hasPlannableSource(plannerSources)) {
       throw new ConflictException({
         error: {
           code: 'NO_ENABLED_DISCOVERY_SOURCE',
-          message: 'no ENABLED discovery data source with governed company lineage that the query planner can use',
+          message: unavailable.join('\n') || 'no ENABLED discovery data source with governed company lineage that the query planner can use',
         },
       });
     }
@@ -653,7 +773,7 @@ export class IcpService {
       targetCountryCount > 1
         ? `\n多国目标市场要求：ICP 指定了 ${targetCountryCount} 个目标市场，请按目标市场分散规划查询（每个目标市场至少覆盖 1 组以上核心源查询），不要全部集中在第一个国家；filters.country 请统一写两位 ISO 国家码（如 DE、GB、NL）。`
         : '\nfilters.country 请优先写两位 ISO 国家码（如 DE、GB、NL）。';
-    const channelCatalogNote = channelCatalogCountries.size
+    const channelCatalogNote = channelCatalogCountries?.size
       ? `\nchannel_catalog 只允许下列市场：${[...channelCatalogCountries].join('、')}。请填写 filters.country。`
       : '';
     const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
@@ -672,9 +792,10 @@ export class IcpService {
     const routePlanned = (modelOut: QueryPlanModelOutput) => routePlannerQueries(
       (modelOut.queries ?? []) as QueryPlanModelOutput['queries'],
       {
-        enabled: plannerSources,
+        enabled: enabledSources.filter(source => source.providerKey !== 'trade_fair' || fairMatches),
         registered: this.providers.companyDiscoverySources(),
-        channelCatalogCountries,
+        ...inventory,
+        targetCountries,
         sourceBudgets,
         ...(banditPlan ? { banditPlan } : {}),
       },
@@ -684,15 +805,34 @@ export class IcpService {
     let out = result.data;
     // BI-30：只保留路由得到已启用数据源的查询，每条写明唯一的源（filters.source_hint = 源键）。
     let routing = routePlanned(out);
-    // P2 §2.3：关键词语言校验——关键词存在却全部不能用于目标市场语言时，重写一次；
-    // 仍不符则显性失败（不再静默产出一份「检索必然全空」的计划）。
-    if (plannerKeywordsMismatch(routing.queries, primaryLanguage)) {
+    // A planner keyword can pass the language check and still be replaced by
+    // an untranslated product during anchoring. Only use translations with a
+    // validated link to this order. Static registry codes need no translation.
+    const needsTerms = new Set(['public_web', 'model_web_search', 'google_places', 'directory']);
+    const categoriesFor = (data: QueryPlanModelOutput) => validatePlanSearchCategories(
+      data.search_product_categories, intent, categoryLanguages, icp.companyAttributes,
+    );
+    let categories = categoriesFor(out);
+    const attachSearchCategories = (query: PlanQueryShape): PlanQueryShape => {
+      const language = searchLanguageFor(query);
+      const terms = categories.get(language);
+      const filters = { ...query.filters };
+      delete filters.search_product_categories;
+      delete filters.search_product_language;
+      return { ...query, filters: terms?.length ? {
+        ...filters, search_product_categories: terms, search_product_language: language,
+      } : filters };
+    };
+    const untranslated = (query: PlanQueryShape) => needsTerms.has(String(query.filters?.source_hint)) &&
+      plannerKeywordsMismatch([withProductIntent(attachSearchCategories(query), intent)], primaryLanguage);
+    if (plannerKeywordsMismatch(routing.queries, primaryLanguage) || routing.queries.some(untranslated)) {
       const languageName = primaryLanguage ? PLANNER_LANGUAGE_NAMES[primaryLanguage] : undefined;
       result = await runPlanner(
-        `${queryPlanPrompt}\n\n上一次输出的 keywords 语言与目标市场不符：所有 keywords 必须用${languageName ?? '目标市场语言'}书写。请重写整个查询计划。`,
+        `${queryPlanPrompt}\n\n上一次计划在按产品筛选后缺少当地检索词。各市场用对应语言重写 keywords。跨语言品类必须补齐 search_product_categories、confirmedProduct 及 reason，逐项对应本单产品，不能用应用行业或整机替代配件。`,
       );
       out = result.data;
       routing = routePlanned(out);
+      categories = categoriesFor(out);
       if (plannerKeywordsMismatch(routing.queries, primaryLanguage)) {
         throw new ConflictException({
           error: {
@@ -702,15 +842,6 @@ export class IcpService {
         });
       }
     }
-    const categories = validatePlanSearchCategories(out.search_product_categories, intent, categoryLanguages, icp.companyAttributes);
-    const attachSearchCategories = (query: PlanQueryShape): PlanQueryShape => {
-      const language = searchLanguageFor(query);
-      const terms = categories.get(language);
-      if (!terms?.length) return query;
-      return { ...query, filters: {
-        ...query.filters, search_product_categories: terms, search_product_language: language,
-      } };
-    };
     const modelQueries = (out.queries ?? []) as QueryPlanModelOutput['queries'];
     // 血缘闸门：已启用却没有受治理血缘的冷路径源（TED/openFDA）不注入，也按 SOURCE_LINEAGE_UNAVAILABLE 记进移出说明。
     const dropped = countLineageGatedColdPaths(routing.dropped, enabledSources, [
@@ -732,42 +863,53 @@ export class IcpService {
     // §2.3/§8.7 冷路径 ICP→CPV：解析 ICP 行业/产品/目标市场 → CPV + buyer-country，确定性注入一条
     // TED 中标发现查询（LLM 绝不臆造 CPV 码）。人工门（DRAFT→READY）可见解析结果 + 覆盖 warning。
     // BI-30：TED 未启用时不解析、不注入（解析本身要花词表归一的模型调用）；血缘闸门：TED 没有受治理血缘时同样不注入。
-    let queries = isSourceRunnable(enabledSources, TED_QUERY_SOURCE)
+    let queries = isSourceRunnable(plannerSources, TED_QUERY_SOURCE)
       ? await this.injectTedQuery(icp, planned, industryTerms, { workspaceId: ctx.workspaceId, runId: operationId })
       : planned;
     // §2.3/§8.7 冷路径 ICP→FDA：解析 ICP 行业/产品/贸易侧 → FDA product code + importer 过滤，确定性注入 openFDA 发现查询。
     // BI-30：openFDA 未启用或没有受治理血缘时同样不解析、不注入。
-    queries = isSourceRunnable(enabledSources, FDA_QUERY_SOURCE)
+    queries = isSourceRunnable(plannerSources, FDA_QUERY_SOURCE)
       ? await this.injectFdaQuery(icp, queries, industryTerms, { workspaceId: ctx.workspaceId, runId: operationId })
       : queries;
     // 规划查询一条不剩、只有冷路径注入的查询时，移出说明记在计划的首条查询上。
     if (planned.length === 0) queries = withDroppedQueryNote(queries, dropped);
-    // vNext W4 覆盖补齐：已启用、有血缘、可规划却无查询的源按 ICP 主画像补确定性兜底查询。
-    if (queries.length > 0) {
-      queries = withSourceCoverage(queries, icp, enabledSources, {
-        registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
-        channelCatalogCountries,
-      });
-    }
+    // Recheck every market after scenario edits. The same limits also apply to
+    // deterministic fills, drill-downs and query-family reallocations.
+    queries = normalizePlanQueryCountries(prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets));
+    queries = withSourceCoverage(queries, icp, plannerSources, coverage);
     queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
-
-    queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
-    // 场景处理可能重写国家。入计划前再次核对渠道目录的国家覆盖。
-    queries = normalizePlanQueryCountries(queries)
-      .filter((query) => query.filters.source_hint !== 'channel_catalog' ||
-        channelCatalogCoversQuery(query, channelCatalogCountries))
-      .map(attachSearchCategories);
-    queries = planBuyerSegments(applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan), icp.companyAttributes);
-    queries = applyQueryFamilyFeedback(
-      queries,
-      verdictFeedback.families,
-      applyBanditSourceBudgets(sourceBudgets, banditPlan),
-    );
-
-    queries = withSourceCoverage(queries, icp, enabledSources, {
-      registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
-      channelCatalogCountries,
-    });
+    const beforeFeedback = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets)
+      .map(query => withProductIntent(attachSearchCategories(query), intent));
+    queries = planBuyerSegments(applyAdaptivePostPlanning(beforeFeedback, adaptiveSignals, banditPlan), icp.companyAttributes);
+    queries = applyQueryFamilyFeedback(queries, verdictFeedback.families, sourceBudgets);
+    queries = withSourceCoverage(queries, icp, plannerSources, { ...coverage, beforeFeedback });
+    // Deterministic gap fills may introduce a different market. Recheck
+    // after the last rewrite, retaining viable sources and surfacing omissions.
+    const unusable = queries.filter(untranslated);
+    if (unusable.length) {
+      queries = queries.filter(query => !unusable.includes(query));
+      if (!queries.length) {
+        throw new ConflictException({ error: {
+          code: 'DISCOVERY_KEYWORDS_LANGUAGE_MISMATCH',
+          message: 'No localized search category could be linked to the selected products',
+        } });
+      }
+      unavailable.push(`[product_language] 缺少能对应本单产品的当地检索词，已移出 ${unusable.length} 条查询`);
+    }
+    const first = queries[0];
+    if (!first) {
+      throw new ConflictException({ error: {
+        code: 'NO_ENABLED_DISCOVERY_SOURCE',
+        message: 'No discovery query covers the selected markets within the available source limits',
+      } });
+    }
+    const covered = new Set(queries.flatMap(query => requestedMarkets(query.filters)));
+    const missing = targetCountries.filter(country => !covered.has(country));
+    const notes = [
+      ...(missing.length ? ['[market_coverage] 来源不可用或名额不足，未覆盖 ' + missing.join(', ')] : []),
+      ...unavailable,
+    ];
+    if (notes.length) queries[0] = { ...first, rationale: [first.rationale, ...notes].join('\n') };
     const queryPlanId = result.durableReceipt
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')
       : undefined;

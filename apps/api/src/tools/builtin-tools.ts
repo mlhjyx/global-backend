@@ -87,7 +87,7 @@ import {
   WikidataCompany,
 } from "../adapters/wikidata";
 import { EgressBlockedError, requestPublicHttp } from "../adapters/guarded-http";
-import { discoverByArea, discoverByAreaNative, OSM_NATIVE_TIMEOUT_MS, OsmPlace } from "../adapters/openstreetmap";
+import { discoverByAreaDetailed, discoverByAreaNative, OSM_NATIVE_TIMEOUT_MS, OsmPlace } from "../adapters/openstreetmap";
 import { resolvePublicIp } from "../adapters/net-guard";
 import { smtpRcptProbe, SENDER_DOMAIN } from "../adapters/smtp-probe";
 import {
@@ -1153,16 +1153,18 @@ export const osmOverpassTool: Tool<
     };
   },
   execute: async (input, ctx) => {
-    const places = await discoverByArea(
+    const { places, partial } = await discoverByAreaDetailed(
       {
         areaName: input.areaName,
         tagFilters: input.tagFilters,
         limit: input.limit ?? 80,
       },
       beforeExternalRequest(ctx),
+      ctx.signal,
     );
     return {
       data: { places },
+      degraded: partial,
       costCents: 0,
       provenance: {
         sourceUrl: "overpass-api",

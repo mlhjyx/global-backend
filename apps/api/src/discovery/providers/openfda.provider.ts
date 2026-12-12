@@ -20,21 +20,26 @@ import {
 } from '../../adapters/openfda-api';
 import type { OpenFdaSearchInput, OpenFdaSearchOutput } from '../../tools/source-tools';
 import type { ExecutionBroker } from '../../tools/tool-contract';
-import { ToolDurableResultProjectionError } from '../../tools/tool-broker';
 import { companyIdentity } from '../identity';
-import { BudgetOperationReplayError } from '../../tools/budget-store';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import {
   DISCOVERY_COMPANY_RESULT_LINEAGE_V1,
   buildDiscoveryCompanyResultLineage,
   createDiscoveryCompanyReceiptCollector,
-  isDiscoveryCompanyLineageInvalid,
 } from '../company-discovery-lineage';
 import {
   isNonCommercialBuyerName,
   tenderRegulatoryExtendedAttributesEnabled,
 } from '../tender-buyer-filter';
 import { buildOpenFdaRegistrationContactRecords } from '../tender-regulatory-contacts';
+
+// 适配器的 HTTP 错误附带上游响应片段。交给活动日志前只保留状态码。
+function rethrowOpenFdaError(error: unknown): never {
+  if (error instanceof Error && error.name === 'Error' && error.cause === undefined) {
+    const status = /^openfda (\d{3})(?::|$)/u.exec(error.message)?.[1];
+    if (status) throw new Error(`OPENFDA_HTTP_${status}`);
+  }
+  throw error;
+}
 
 const PARSER_VERSION = 'openfda/v1';
 const REG_QUERY_BASE = 'https://api.fda.gov/device/registrationlisting.json?search=registration.registration_number:';
@@ -61,9 +66,10 @@ export class OpenFdaDiscoveryProvider implements CompanyDiscoveryAdapter, Contac
 
   constructor(private readonly deps?: { broker?: ExecutionBroker }) {}
 
-  private emptyLineage(): DiscoveryResult {
+  private notAttempted(): DiscoveryResult {
     return {
       records: [],
+      outcome: { errorClass: 'PARAM_INVALID', reasonCode: 'FILTERS_INVALID' },
       costCents: 0,
       lineage: buildDiscoveryCompanyResultLineage({
         providerKey: 'openfda',
@@ -78,14 +84,12 @@ export class OpenFdaDiscoveryProvider implements CompanyDiscoveryAdapter, Contac
     ctx: ExecutionContext,
     _opts?: DiscoveryOptions,
   ): Promise<DiscoveryResult> {
+    ctx.signal?.throwIfAborted();
     const filters = query.filters ?? {};
     const productCodes = readProductCodes(filters);
-    if (!productCodes.length) return this.emptyLineage();
+    if (!productCodes.length) return this.notAttempted();
 
-    if (!this.deps?.broker) {
-      console.warn('[openfda] broker unavailable, fail-closed (no raw egress)');
-      return this.emptyLineage();
-    }
+    if (!this.deps?.broker) throw new Error('OPENFDA_BROKER_UNAVAILABLE');
 
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: 'openfda',
@@ -93,46 +97,28 @@ export class OpenFdaDiscoveryProvider implements CompanyDiscoveryAdapter, Contac
       parentOnDurableReceipt: ctx.onDurableReceipt,
     });
     collector.markExpectedInvocation();
-    let establishments: OpenFdaEstablishment[];
-    try {
-      const res = await this.deps.broker.invoke<OpenFdaSearchInput, OpenFdaSearchOutput>(
-        'openfda.search',
-        {
-          kind: 'registration',
-          params: {
-            productCodes,
-            isoCountry: readIsoCountry(filters),
-            importerOnly: readImporterOnly(filters),
-            establishmentTypes: readEstablishmentTypes(filters),
-            limit: DEFAULT_LIMIT,
-            maxRecords: Math.min(
-              query.limit ?? OPENFDA_DURABLE_ESTABLISHMENTS_MAX,
-              OPENFDA_DURABLE_ESTABLISHMENTS_MAX,
-            ),
-          },
+    // 交给上层按拒绝、控制错误或普通源失败分别记账。
+    const res = await this.deps.broker.invoke<OpenFdaSearchInput, OpenFdaSearchOutput>(
+      'openfda.search',
+      {
+        kind: 'registration',
+        params: {
+          productCodes,
+          isoCountry: readIsoCountry(filters),
+          importerOnly: readImporterOnly(filters),
+          establishmentTypes: readEstablishmentTypes(filters),
+          limit: DEFAULT_LIMIT,
+          maxRecords: Math.min(
+            query.limit ?? OPENFDA_DURABLE_ESTABLISHMENTS_MAX,
+            OPENFDA_DURABLE_ESTABLISHMENTS_MAX,
+          ),
         },
-        { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
-      );
-      establishments = res.data.establishments ?? [];
-    } catch (err) {
-      if (collector.isForwardingFailure(err) || isDiscoveryCompanyLineageInvalid(err)) {
-        throw err;
-      }
-      if (err instanceof BudgetOperationReplayError) throw err;
-      if (err instanceof ToolDurableResultProjectionError) collector.markInvocationFailed();
-
-      console.warn(`[openfda] discover failed: ${String(err).slice(0, 150)}`);
-      const observation = collector.finish([]);
-      return {
-        records: [],
-        costCents: 0,
-        lineage: buildDiscoveryCompanyResultLineage({
-          providerKey: 'openfda',
-          recordCount: 0,
-          observations: [observation],
-        }),
-      };
-    }
+      },
+      { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
+    ).catch(rethrowOpenFdaError);
+    ctx.signal?.throwIfAborted();
+    const { establishments } = res.data;
+    if (!Array.isArray(establishments)) throw new Error('OPENFDA_RESPONSE_INVALID');
 
     const now = new Date().toISOString();
     const dedup = new Map<string, ProviderCompanyRecord>();
@@ -155,6 +141,7 @@ export class OpenFdaDiscoveryProvider implements CompanyDiscoveryAdapter, Contac
     });
     return {
       records,
+      outcome: establishments.length ? undefined : { errorClass: 'EMPTY_RESULT', reasonCode: 'NO_ROWS' },
       costCents: 0,
       ...(lineage ? { lineage } : {}),
     };
@@ -175,49 +162,42 @@ export class OpenFdaDiscoveryProvider implements CompanyDiscoveryAdapter, Contac
     ctx: ExecutionContext,
     _sellerCtx?: ContactDiscoveryContext,
   ): Promise<ContactDiscoveryResult> {
+    ctx.signal?.throwIfAborted();
     const regNo = company.fdaRegistrationNumber?.trim();
     if (!regNo || !/^\d{1,32}$/u.test(regNo)) {
-      return { contacts: [], costCents: 0 };
+      return { contacts: [], costCents: 0, diagnostics: { openfdaNotAttempted: 1 } };
     }
-    if (!this.deps?.broker) {
-      return { contacts: [], costCents: 0 };
-    }
-    try {
-      const res = await this.deps.broker.invoke<OpenFdaSearchInput, OpenFdaSearchOutput>(
-        'openfda.search',
-        {
-          kind: 'registration',
-          params: {
-            registrationNumber: regNo,
-            limit: 5,
-            maxRecords: 5,
-          },
+    if (!this.deps?.broker) throw new Error('OPENFDA_BROKER_UNAVAILABLE');
+    const res = await this.deps.broker.invoke<OpenFdaSearchInput, OpenFdaSearchOutput>(
+      'openfda.search',
+      {
+        kind: 'registration',
+        params: {
+          registrationNumber: regNo,
+          limit: 5,
+          maxRecords: 5,
         },
-        { ...ctx, purpose: 'discovery' },
-      );
-      const matched = (res.data.establishments ?? []).filter(
-        (est) => est.registrationNumber?.trim() === regNo,
-      );
-      if (!matched.length) return { contacts: [], costCents: 0 };
+      },
+      { ...ctx, purpose: 'discovery' },
+    ).catch(rethrowOpenFdaError);
+    ctx.signal?.throwIfAborted();
+    if (!Array.isArray(res.data.establishments)) throw new Error('OPENFDA_RESPONSE_INVALID');
+    const matched = res.data.establishments.filter(
+      (est) => est.registrationNumber?.trim() === regNo,
+    );
 
-      const observedAt = new Date().toISOString();
-      const seen = new Set<string>();
-      const contacts: ProviderContactRecord[] = [];
-      for (const est of matched) {
-        for (const record of extractOpenFdaEstablishmentContacts(est, observedAt)) {
-          const dedupe = record.externalId ?? record.fullName.toLowerCase();
-          if (seen.has(dedupe)) continue;
-          seen.add(dedupe);
-          contacts.push(record);
-        }
+    const observedAt = new Date().toISOString();
+    const seen = new Set<string>();
+    const contacts: ProviderContactRecord[] = [];
+    for (const est of matched) {
+      for (const record of extractOpenFdaEstablishmentContacts(est, observedAt)) {
+        const dedupe = record.externalId ?? record.fullName.toLowerCase();
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        contacts.push(record);
       }
-      return { contacts, costCents: 0 };
-    } catch (err) {
-      if (isExecutionControlError(err) || err instanceof BudgetOperationReplayError) throw err;
-      if (err instanceof Error && err.message === 'DOMAIN_ACK_CONSUMER_BINDING_MISSING') throw err;
-      console.warn(`[openfda] contact discover failed: ${String(err).slice(0, 120)}`);
-      return { contacts: [], costCents: 0 };
     }
+    return { contacts, costCents: 0, diagnostics: contacts.length ? undefined : { openfdaEmpty: 1 } };
   }
 }
 

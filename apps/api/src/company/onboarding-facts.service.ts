@@ -15,6 +15,10 @@ import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
 import { withSelectionMarker } from './offering-selection';
 import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
+import {
+  activeOnboardingClaimOfferingNames,
+  resolveProductSelection,
+} from '../icp/product-selection-scope';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
 
@@ -91,47 +95,102 @@ export class OnboardingFactsService {
       const updated = await tx.companyProfile.update({ where: { id: companyId }, data });
 
       let offeringNames: string[];
+      const existing = await tx.offering.findMany({
+        where: { companyId },
+        select: {
+          id: true,
+          companyId: true,
+          name: true,
+          description: true,
+          source: true,
+          attributes: true,
+        },
+      });
       if (dto.products !== undefined) {
-        offeringNames = [
-          ...new Set(dto.products.map((name) => name.trim()).filter(Boolean)),
-        ];
+        const selection = resolveProductSelection(
+          existing.map((row) => ({ ...row, description: row.description ?? null })),
+          dto.products,
+          {
+            sellerCompanyId: companyId,
+            allowWithdrawnRebind: true,
+            treatUnmatchedAsNewOnboardingOffering: true,
+            maxItems: Math.max(dto.products.length, 10),
+          },
+        );
         // 空白项≠「取消全部」：显式 [] 才是取消全部，空白名称是客户端输入错误。
-        if (dto.products.length > 0 && offeringNames.length === 0) {
+        if (selection.mode === 'invalid_blank') {
           throw new BadRequestException({
             error: { code: 'VALIDATION_ERROR', message: 'products 不能只有空白名称' },
+          });
+        }
+        if (selection.missingItems.length > 0) {
+          throw new BadRequestException({
+            error: {
+              code: 'OFFERING_SELECTION_MISSING',
+              message: '指定了不存在或不属于当前卖家的产品 ID',
+              details: { items: selection.items },
+            },
+          });
+        }
+        if (selection.ambiguousItems.length > 0) {
+          throw new BadRequestException({
+            error: {
+              code: 'OFFERING_SELECTION_AMBIGUOUS',
+              message: '产品名称命中多条记录，请改用明确产品 ID',
+              details: { items: selection.items },
+            },
           });
         }
         // 选择标记写在 Offering.attributes（现有 JSON 列，无迁移）：
         // - 勾选=selectedByUser:true；未勾选=selectedByUser:false；
         // - 显式空数组=取消全部；与「本次未提交 products（缺省）」区分；
+        // - 先按卖家和明确 ID 匹配，再处理唯一精确名称，不按子串误带相似产品；
         // - 不改 source、不删除抽取行：理解抽取仍可审计，但不再进入 ICP。
         const at = new Date().toISOString();
-        const existing = await tx.offering.findMany({
-          where: { companyId },
-          select: { id: true, name: true, attributes: true },
-        });
-        const selected = new Set(offeringNames);
-        for (const name of offeringNames) {
-          const previous = existing.find((row) => row.name === name);
-          const attributes = withSelectionMarker(
-            previous?.attributes,
-            true,
-            at,
-          ) as Prisma.InputJsonValue;
-          await tx.offering.upsert({
-            where: { companyId_name: { companyId, name } },
-            update: { attributes },
-            create: {
-              workspaceId: ctx.workspaceId,
-              companyId,
-              name,
-              source: 'onboarding',
-              attributes,
-            },
-          });
+        const selectedExistingIds = new Set<string>();
+        const selectedNames: string[] = [];
+
+        for (const item of selection.items) {
+          if (item.status === 'confirmed') {
+            const previous = item.offeringId
+              ? existing.find((row) => row.id === item.offeringId)
+              : existing.find((row) => row.name === item.name);
+            if (previous) {
+              selectedExistingIds.add(previous.id);
+              selectedNames.push(previous.name);
+              await tx.offering.update({
+                where: { id: previous.id },
+                data: {
+                  attributes: withSelectionMarker(
+                    previous.attributes,
+                    true,
+                    at,
+                  ) as Prisma.InputJsonValue,
+                },
+              });
+              continue;
+            }
+          }
+          if (item.status === 'exploratory') {
+            const attributes = withSelectionMarker(undefined, true, at) as Prisma.InputJsonValue;
+            await tx.offering.upsert({
+              where: { companyId_name: { companyId, name: item.name } },
+              update: { attributes },
+              create: {
+                workspaceId: ctx.workspaceId,
+                companyId,
+                name: item.name,
+                source: 'onboarding',
+                attributes,
+              },
+            });
+            selectedNames.push(item.name);
+          }
         }
+
+        const selectedNameSet = new Set(selectedNames);
         for (const offering of existing) {
-          if (selected.has(offering.name)) continue;
+          if (selectedExistingIds.has(offering.id) || selectedNameSet.has(offering.name)) continue;
           await tx.offering.update({
             where: { id: offering.id },
             data: {
@@ -143,12 +202,9 @@ export class OnboardingFactsService {
             },
           });
         }
+        offeringNames = [...new Set(selectedNames)];
       } else {
-        const existing = await tx.offering.findMany({
-          where: { companyId },
-          select: { name: true },
-        });
-        offeringNames = existing.map((row) => row.name);
+        offeringNames = activeOnboardingClaimOfferingNames(existing);
       }
 
       // 与 POST /companies 的 P5 逻辑同源：卖家事实 → NEEDS_REVIEW Claim 草稿，

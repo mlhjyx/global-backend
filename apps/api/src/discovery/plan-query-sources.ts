@@ -1,6 +1,8 @@
-import { channelCatalogTargetCountries } from './channel-catalog-query';
+import {
+  filtersForCountries, marketRestricted, requestedMarkets, resolveSourceMarkets, type SourceCoverageDeps,
+} from './source-market-coverage';
+export { loadRegistryFrameCountries, resolveSourceMarkets, type SourceCoverageDeps } from './source-market-coverage';
 import { productTopics, readProductIntent, withProductIntent, type ProductIntent } from './product-intent';
-import type { Prisma } from '@prisma/client';
 import {
   MAX_QUERY_PLANNER_QUERIES,
   MAX_DISCOVERY_PROVIDER_RECORDS,
@@ -470,20 +472,25 @@ export function icpMatchesRegisteredFairs(attributes: unknown): boolean {
 export function plannerVisibleSources(
   enabled: readonly CompanyDiscoverySource[],
   tradeFairMatches: boolean,
-  channelCatalogCountries: ReadonlySet<string>,
+  channelCatalogCountries: ReadonlySet<string> | null | undefined,
+  markets?: { targets: readonly string[]; registryFrameCountries?: ReadonlySet<string> | null },
 ): CompanyDiscoverySource[] {
-  return enabled.filter((source) =>
-    (source.providerKey !== 'trade_fair' || tradeFairMatches) &&
-    (source.providerKey !== 'channel_catalog' || channelCatalogCountries.size > 0));
+  return enabled.filter(({ providerKey }) => {
+    if (providerKey === 'trade_fair') return tradeFairMatches;
+    if (!markets) return providerKey !== 'channel_catalog' || Boolean(channelCatalogCountries?.size);
+    return resolveSourceMarkets(providerKey, { country: markets.targets }, {
+      registryFrameCountries: markets.registryFrameCountries, channelCatalogCountries,
+    }).status === 'supported';
+  });
 }
 
 export function channelCatalogCoversQuery(
   query: PlanQueryRouting,
   countries: ReadonlySet<string> | undefined,
 ): boolean {
-  if (!countries?.size) return false;
-  const targets = channelCatalogTargetCountries(filtersRecord(query.filters));
-  return targets.length > 0 && targets.every((country) => countries.has(country));
+  return resolveSourceMarkets('channel_catalog', filtersRecord(query.filters), {
+    channelCatalogCountries: countries,
+  }).status === 'supported';
 }
 
 /** Why the planner left a model query (or, for PLAN_QUERY_CAP, a source copy of one) out of the plan. */
@@ -492,6 +499,8 @@ export const PLANNER_DROP_REASONS = Object.freeze([
   /** The query's registered sources have no governed company lineage (lineage gate). */
   'SOURCE_LINEAGE_UNAVAILABLE',
   'SOURCE_UNKNOWN',
+  'SOURCE_MARKET_UNSUPPORTED',
+  'SOURCE_INVENTORY_UNKNOWN',
   /** The query names TED or openFDA, whose queries only the cold path writes. */
   'SOURCE_SYSTEM_PLANNED',
   /** More source copies than the planner query ceiling; the least urgent are left out. */
@@ -543,6 +552,20 @@ function planPriority(priority: unknown): number {
   return typeof priority === 'number' && Number.isFinite(priority) ? priority : 99;
 }
 
+function firstPerMarket<T extends { market: string | undefined }>(ranked: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const first: T[] = [];
+  const rest: T[] = [];
+  for (const entry of ranked) {
+    if (!entry.market || seen.has(entry.market)) rest.push(entry);
+    else {
+      seen.add(entry.market);
+      first.push(entry);
+    }
+  }
+  return [...first, ...rest];
+}
+
 /**
  * Route the planner model's queries at planning time (BI-30). A query that
  * routes to no runnable source (ENABLED, with governed lineage) is left out and
@@ -555,10 +578,10 @@ function planPriority(priority: unknown): number {
  */
 export function routePlannerQueries<Q extends PlanQueryShape>(
   queries: readonly Q[],
-  sources: Readonly<{
+  sources: Readonly<SourceCoverageDeps & {
     enabled: readonly CompanyDiscoverySource[];
     registered: readonly CompanyDiscoverySource[];
-    channelCatalogCountries?: ReadonlySet<string>;
+    targetCountries?: readonly string[];
     /** Q33②：每源每轮查询预算（provider 键 → 预算条数；public_web 不在表内=不设预算）。 */
     sourceBudgets?: Readonly<Record<string, number | undefined>>;
     /** Wave 4 Pillar 5.1：Thompson Sampling Bandit 源收益分配计划（自适应调整预算与排序）。 */
@@ -573,10 +596,10 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
     dropped[reason] = (dropped[reason] ?? 0) + by;
   };
   const copies: Array<Readonly<{ origin: number; query: Q }>> = [];
+  const alternatives: typeof copies = [];
   queries.forEach((query, origin) => {
-    const routes = planQueryRoutes(query, enabled).filter((source) =>
-      source.providerKey !== 'channel_catalog' || channelCatalogCoversQuery(query, sources.channelCatalogCountries));
-    if (routes.length === 0) {
+    const routes = planQueryRoutes(query, enabled);
+    if (!routes.length) {
       count(
         unroutedReason(planQueryRoutes(query, registered)) ??
           (planQueryRoutes(query, sources.registered).length > 0
@@ -585,21 +608,64 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
       );
       return;
     }
-    for (const route of routes) {
-      copies.push({
-        origin,
-        query: {
-          ...query,
-          filters: { ...filtersRecord(query.filters), source_hint: route.providerKey },
-        },
+    const filters = filtersRecord(query.filters);
+    const requested = requestedMarkets(filters);
+    const targets = sources.targetCountries;
+    const countries = requested.length ? requested : targets ?? [];
+    const add = (key: string, narrowed: Readonly<Record<string, unknown>>) => {
+      copies.push({ origin, query: { ...query, filters: { ...narrowed, source_hint: key } } });
+    };
+    const missing = new Set<string>();
+    const covered = new Set<string>();
+    for (const { providerKey } of routes) {
+      if (!marketRestricted(providerKey)) {
+        add(providerKey, filters);
+        countries.forEach(country => covered.add(country));
+        continue;
+      }
+      const scope = countries.length ? { ...filters, country: countries } : filters;
+      const decision = resolveSourceMarkets(providerKey, scope, sources);
+      if (!countries.length && decision.status === 'supported') add(providerKey, filters);
+      if (!countries.length && decision.status !== 'supported') {
+        count(decision.status === 'unknown' ? 'SOURCE_INVENTORY_UNKNOWN' : 'SOURCE_MARKET_UNSUPPORTED');
+      }
+      for (const country of countries) {
+        if (!decision.countries.includes(country) || (targets?.length && !targets.includes(country))) {
+          count(decision.status === 'unknown' ? 'SOURCE_INVENTORY_UNKNOWN' : 'SOURCE_MARKET_UNSUPPORTED');
+          missing.add(country);
+          continue;
+        }
+        covered.add(country);
+        add(providerKey, filtersForCountries(filters, [country]));
+      }
+    }
+    // A new plan may use a different enabled source of the same class. Never
+    // silently substitute one when replaying an already approved query.
+    for (const country of missing) {
+      if (covered.has(country) || (targets?.length && !targets.includes(country))) continue;
+      const narrowed = filtersForCountries(filters, [country]);
+      const fallback = enabled.find(source => source.sourceClass === query.source_class &&
+        !routes.includes(source) && sources.sourceBudgets?.[source.providerKey] !== 0 &&
+        !COVERAGE_EXCLUDED_SOURCE_KEYS.has(source.providerKey) &&
+        resolveSourceMarkets(source.providerKey, narrowed, sources).status === 'supported');
+      if (fallback) alternatives.push({
+        origin, query: { ...query, filters: { ...narrowed, source_hint: fallback.providerKey } },
       });
     }
   });
+  const signature = ({ query }: (typeof copies)[number]) =>
+    JSON.stringify([query.source_class, query.filters, query.keywords]);
+  const planned = new Set(copies.map(signature));
+  for (const alternative of alternatives) {
+    const id = signature(alternative);
+    if (planned.has(id)) continue;
+    copies.push(alternative);
+    planned.add(id);
+  }
   const mode = cheapFirstMode();
   const hasBandit = Boolean(sources.banditPlan && sources.banditPlan.allocations.length > 0);
-  const effectiveSourceBudgets = hasBandit
-    ? applyBanditSourceBudgets(sources.sourceBudgets ?? {}, sources.banditPlan)
-    : sources.sourceBudgets;
+  // Already resolved with the market floor by resolveAdaptiveBanditPlan.
+  const effectiveSourceBudgets = sources.sourceBudgets;
   const banditRankBySource = new Map<string, number>();
   if (hasBandit && sources.banditPlan) {
     sources.banditPlan.allocations.forEach((arm, idx) => {
@@ -612,61 +678,12 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
   let underBudget = copies;
   let budgetApplied = copies;
   if ((mode !== 'off' || hasBandit) && effectiveSourceBudgets) {
-    const bySource = new Map<string, Array<{ index: number; priority: number; countryKey: string | null }>>();
-    copies.forEach((copy, index) => {
-      const filters = filtersRecord(copy.query.filters);
-      const hint = filters.source_hint;
-      if (typeof hint !== 'string') return;
-      const budget = effectiveSourceBudgets?.[hint];
-      // public_web 是兜底源：仅当 Bandit 显式标记不健康（budget === 0）时裁剪，否则豁免。
-      if (hint === 'public_web' && !(hasBandit && budget === 0)) return;
-      if (budget === undefined) return;
-      const isoCodes = targetCountryCodes({ filters: { country: filters.country } });
-      const countryKey = isoCodes.length === 1 ? isoCodes[0]!.toUpperCase() : null;
-      const list = bySource.get(hint) ?? [];
-      list.push({ index, priority: planPriority(copy.query.priority), countryKey });
-      bySource.set(hint, list);
-    });
-    if (bySource.size) {
-      const budgeted = new Set<number>();
-      const keep = new Set<number>();
-      for (const [hint, list] of bySource) {
-        const budget = effectiveSourceBudgets[hint] ?? 0;
-        for (const entry of list) budgeted.add(entry.index);
-        if (budget <= 0) continue;
-        const sorted = [...list].sort(
-          (left, right) => left.priority - right.priority || left.index - right.index,
-        );
-        // 多国目标市场裁剪时按国家轮询保底（每国先取优先级最高 1 条，再按优先级补足剩余配额），
-        // 避免单个国家占满全部预算而丢掉其余目标市场。无国家标签时退化为纯优先级顺序。
-        const selected: typeof sorted = [];
-        const pickedIndices = new Set<number>();
-        const seenCountries = new Set<string>();
-        for (const entry of sorted) {
-          if (selected.length >= budget) break;
-          if (entry.countryKey && !seenCountries.has(entry.countryKey)) {
-            seenCountries.add(entry.countryKey);
-            selected.push(entry);
-            pickedIndices.add(entry.index);
-          }
-        }
-        for (const entry of sorted) {
-          if (selected.length >= budget) break;
-          if (!pickedIndices.has(entry.index)) {
-            selected.push(entry);
-            pickedIndices.add(entry.index);
-          }
-        }
-        selected.forEach((entry) => keep.add(entry.index));
-      }
-      underBudget = copies.filter(
-        (_, index) => !budgeted.has(index) || keep.has(index),
-      );
-      budgetDropped = copies.length - underBudget.length;
-      if (mode === 'enforce' || hasBandit) {
-        budgetApplied = underBudget;
-        if (budgetDropped > 0) count('SOURCE_QUERY_BUDGET', budgetDropped);
-      }
+    const keep = sourceBudgetIndices(copies.map(copy => copy.query), effectiveSourceBudgets);
+    underBudget = copies.filter((_, index) => keep.has(index));
+    budgetDropped = copies.length - underBudget.length;
+    if (mode === 'enforce' || hasBandit) {
+      budgetApplied = underBudget;
+      if (budgetDropped > 0) count('SOURCE_QUERY_BUDGET', budgetDropped);
     }
   }
   // 两套排序只在「同 priority 时谁先保留」上不同：legacy 按原序号；cheap-first 先结构化源
@@ -675,30 +692,21 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
     input: typeof copies,
     withSourcePriority: boolean,
   ): ReadonlySet<number> =>
-    new Set(
-      input
-        .map((copy, index) => {
-          const hint = filtersRecord(copy.query.filters).source_hint;
-          const banditRank =
-            hasBandit && typeof hint === 'string' && banditRankBySource.has(hint)
-              ? banditRankBySource.get(hint)!
-              : null;
-          return {
-            index,
-            priority: planPriority(copy.query.priority),
-            bandit: banditRank ?? 500,
-            source: withSourcePriority ? sourceRoutePriority(hint) : 0,
-          };
-        })
-        .sort((left, right) =>
-          left.priority - right.priority ||
-          (hasBandit ? left.bandit - right.bandit : 0) ||
-          left.source - right.source ||
-          left.index - right.index,
-        )
-        .slice(0, cap)
-        .map((entry) => entry.index),
-    );
+    new Set(firstPerMarket(input.map((copy, index) => {
+      const hint = copy.query.filters.source_hint;
+      return {
+        index,
+        market: requestedMarkets(copy.query.filters)[0],
+        priority: planPriority(copy.query.priority),
+        bandit: typeof hint === 'string' ? banditRankBySource.get(hint) ?? 500 : 500,
+        source: withSourcePriority ? sourceRoutePriority(hint) : 0,
+      };
+    }).sort((left, right) =>
+      left.priority - right.priority ||
+      left.bandit - right.bandit ||
+      left.source - right.source ||
+      left.index - right.index,
+    )).slice(0, cap).map(entry => entry.index));
   // shadow 的「将替换」必须与 enforce 同口径：在预算移除后的副本上计算，否则灰度注记会高估影响。
   const replacedWithinCap = (input: typeof copies): number => {
     if (input.length <= cap) return 0;
@@ -797,19 +805,6 @@ export function withBanditAllocationNote<Q extends PlanQueryShape>(
 /** 覆盖补齐不参与盲补的源：trade_fair 无匹配展会时注定空跑（2026-11-02 run 3212f6f3 八条全空）。 */
 const COVERAGE_EXCLUDED_SOURCE_KEYS: ReadonlySet<string> = new Set(['trade_fair']);
 
-/** 覆盖补齐依赖（可测试的注入参数）。 */
-export interface SourceCoverageDeps {
-  /**
-   * 已有可枚举注册实体的国家（registry_frame 平台表里有 PARSED 快照），大写 ISO 3166-1 alpha-2。
-   * 提供集合 → 仅当首个目标国的 ISO2 在集合内才补 registry_frame 查询；
-   * 缺省或 null（装载状态未知/查询失败）→ 仍补查询，但在 rationale 标注「注册库未装载」warning，
-   * 让计划 review 看见这次补齐可能空跑。
-   */
-  readonly registryFrameCountries?: ReadonlySet<string> | null;
-  /** Markets with matching records from enabled channels, in ICP target order. */
-  readonly channelCatalogCountries?: ReadonlySet<string>;
-}
-
 /** 覆盖补齐只读取 ICP 的这两个字段。 */
 export interface SourceCoverageIcp {
   readonly targetMarkets: unknown;
@@ -818,10 +813,6 @@ export interface SourceCoverageIcp {
 
 /** 补查询的固定 rationale（计划 review 据此识别确定性补齐，而非模型规划）。 */
 export const SOURCE_COVERAGE_RATIONALE = '覆盖补齐：该源本轮无模型查询，按 ICP 主画像确定性补充';
-
-/** 装载状态未知时附在 rationale 里的 warning。 */
-const REGISTRY_FRAME_UNKNOWN_NOTE =
-  '（注册库未装载：无法确认目标国有 registry frame 装载，该查询可能空跑）';
 
 function firstTermText(value: unknown): string | undefined {
   return splitTerms(value)[0];
@@ -877,8 +868,6 @@ interface CoverageFillContext {
   readonly keywords: readonly string[];
   readonly productIntent: ProductIntent;
   readonly priority: number;
-  readonly registryFrameCountries: ReadonlySet<string> | null | undefined;
-  readonly channelCatalogCountries: ReadonlySet<string> | undefined;
   readonly attributes: Record<string, unknown>;
 }
 
@@ -910,46 +899,20 @@ function borrowedMarketKeywords(
   return borrowed;
 }
 
-/**
- * 一条源的确定性兜底查询；返回 null 表示不该补：registry_frame 的 filters 契约只接受
- * ISO2，解析不出目标国 ISO2、或目标国没有装载时补了也只会空跑。
- */
 function coverageFillQuery(
   source: CompanyDiscoverySource,
   context: CoverageFillContext,
-): PlanQueryShape | null {
+): PlanQueryShape {
   const filters: Record<string, unknown> = { source_hint: source.providerKey };
   if (context.firstTarget) filters.country = context.firstTarget;
   if (context.industry) filters.industry = context.industry;
   if (context.tradeSide) filters.trade_side = context.tradeSide;
-  let rationale = SOURCE_COVERAGE_RATIONALE;
-  if (source.providerKey === 'registry_frame') {
-    if (!context.firstTargetIso2) return null;
-    if (
-      context.registryFrameCountries &&
-      !context.registryFrameCountries.has(context.firstTargetIso2)
-    ) {
-      return null;
-    }
-    filters.country = context.firstTargetIso2;
-    // 装载状态未知：仍补，但在 rationale 留 warning 让计划 review 看见可能空跑。
-    if (!context.registryFrameCountries) rationale += REGISTRY_FRAME_UNKNOWN_NOTE;
-  }
+  const rationale = SOURCE_COVERAGE_RATIONALE;
   if (source.providerKey === 'channel_catalog') {
-    const country = context.channelCatalogCountries?.values().next().value;
-    if (!country) return null;
-    filters.country = country;
     for (const key of ['industry', 'sub_industry', 'product']) {
       const value = context.attributes[key];
       if (value != null) filters[key] = value;
     }
-  }
-  if (
-    source.providerKey === 'companies_house_registry' &&
-    context.firstTargetIso2 &&
-    context.firstTargetIso2 !== 'GB'
-  ) {
-    return null;
   }
   let keywords = [...context.keywords];
   if (source.providerKey === 'google_places') {
@@ -972,67 +935,121 @@ function coverageFillQuery(
   }, context.productIntent);
 }
 
-/**
- * vNext W4 覆盖补齐：提示词引导不是保证。2026-11-10 的真实 run 里 14 条查询只覆盖 5 个源，
- * model_web_search（已启用、有血缘、可规划）一条查询都没排到。这里在路由与冷路径注入之后
- * 逐源核对覆盖面，对任何未出现在任何查询 filters.source_hint 的「应覆盖源」合成一条确定性
- * 兜底查询：首个目标国 + ICP 行业词、keywords 留空、priority 末位。
- *
- * 应覆盖源 = 已启用 + 声明公司血缘 + 在 PLANNER_SOURCE_GUIDE（可规划集合）内，排除：
- *  - SYSTEM_PLANNED_SOURCE_KEYS（ted/openfda）：冷路径注入负责，不在可规划集合内；
- *  - trade_fair：无匹配展会时盲补只会空跑（COVERAGE_EXCLUDED_SOURCE_KEYS）；
- *  - registry_frame：仅当首个目标国已有装载的注册库时补，判定见 SourceCoverageDeps。
- *  - channel_catalog：只补有对口渠道记录的首个目标国。
- *
- * 约束：
- *  - keywords 借用本轮已规划查询里市场语言可用的词（至多 3 个），借用不到才留空；
- *    ICP 原词（如中文行业词）不能直接当检索词：public_web 的语言过滤会把它们整体剥离；
- *  - country/industry 只用 ICP 原词，不臆造词表代码（registry_frame 例外，见 coverageFillQuery）；
- *    country 先剥掉「（IT）」这类尾注，否则市场语言/ISO2 全部解析失败；
- *  - 补入条数受计划执行上限（MAX_DISCOVERY_PLAN_QUERIES）约束，按源路由优先级依次补；
- *  - 无 source_hint 的查询按 source_class 整类扇出，视为已覆盖该类全部已启用源（与执行器一致）。
- */
+interface PlanningCoverage extends SourceCoverageDeps {
+  readonly budgets?: Readonly<Record<string, number | undefined>>;
+  readonly beforeFeedback?: readonly PlanQueryShape[];
+}
+
+/** Use the same per-source selection before and after adaptive rewrites. */
+function sourceBudgetIndices(
+  queries: readonly PlanQueryShape[],
+  budgets: PlanningCoverage['budgets'],
+): Set<number> {
+  const ranked = queries.map((query, index) => ({
+    index, key: String(query.filters.source_hint), market: requestedMarkets(query.filters)[0],
+    priority: planPriority(query.priority),
+  })).sort((a, b) => a.priority - b.priority || a.index - b.index);
+  const bySource = new Map<string, typeof ranked>();
+  for (const item of ranked) {
+    const group = bySource.get(item.key) ?? [];
+    group.push(item);
+    bySource.set(item.key, group);
+  }
+  const allowed = new Set<number>();
+  for (const [key, group] of bySource) {
+    const budget = budgets?.[key];
+    const limit = key === 'public_web' && budget !== 0 ? group.length : budget ?? group.length;
+    for (const item of firstPerMarket(group).slice(0, limit)) allowed.add(item.index);
+  }
+  return allowed;
+}
+
+/** Recheck rewritten markets even on a full plan. Never resurrect a disabled or
+ * unavailable source during coverage fill. Restore a displaced market from the
+ * original plan before synthesizing any new query. */
 export function withSourceCoverage(
   queries: readonly PlanQueryShape[],
   icp: SourceCoverageIcp,
   enabledSources: readonly CompanyDiscoverySource[],
-  deps: SourceCoverageDeps = {},
+  deps: PlanningCoverage = {},
   cap: number = MAX_DISCOVERY_PLAN_QUERIES,
 ): PlanQueryShape[] {
-  if (queries.length >= cap) return queries as PlanQueryShape[];
   const lineage = withCompanyLineage(enabledSources);
-  const eligible = coverageEligibleSources(lineage);
-  if (!eligible.length) return queries as PlanQueryShape[];
-  const covered = coveredSourceKeys(queries, lineage);
-  const rawFirstTarget = boundedTargetCountries(icp.targetMarkets)[0];
-  const firstTarget = rawFirstTarget ? stripMarketQualifier(rawFirstTarget) : undefined;
+  const targets = boundedTargetCountries(icp.targetMarkets).map(stripMarketQualifier);
+  const markets = requestedMarkets({ country: targets });
+  const next: PlanQueryShape[] = [];
+  const slots = new Set<string>();
+  const dropped: Partial<Record<PlannerDropReason, number>> = {};
+  const keep = (query: PlanQueryShape, restore: boolean) => {
+    const key = String(query.filters.source_hint);
+    const decision = resolveSourceMarkets(key, query.filters, deps);
+    if (decision.status !== 'supported') {
+      const reason = decision.status === 'unknown' ? 'SOURCE_INVENTORY_UNKNOWN' : 'SOURCE_MARKET_UNSUPPORTED';
+      if (!restore) dropped[reason] = (dropped[reason] ?? 0) + 1;
+      return;
+    }
+    const split = marketRestricted(key) && decision.countries.length > 0;
+    for (const country of split ? decision.countries : [decision.countries[0]]) {
+      if (split && markets.length && !markets.includes(country!)) continue;
+      const slot = key + '/' + country;
+      if (restore && (!country || !markets.includes(country) || slots.has(slot))) continue;
+      slots.add(slot);
+      next.push(split ? { ...query, filters: filtersForCountries(query.filters, [country!]) } : query);
+    }
+  };
+  queries.forEach(query => keep(query, false));
+  if (markets.length > 1) deps.beforeFeedback?.forEach(query => keep(query, true));
+  const covered = coveredSourceKeys(next, lineage);
   const attributes = (icp.companyAttributes ?? {}) as Record<string, unknown>;
-  const context: CoverageFillContext = {
-    firstTarget,
-    firstTargetIso2: firstTarget
-      ? targetCountryCodes({ filters: { country: [firstTarget] } })[0]?.toUpperCase()
-      : undefined,
+  const context = {
     industry: firstTermText(attributes.industry) ?? firstTermText(attributes.sub_industry),
     tradeSide: icpTradeRole(attributes),
-    keywords: borrowedMarketKeywords(queries, firstTarget),
     productIntent: readProductIntent(attributes),
-    priority: queries.reduce((max, query) => Math.max(max, planPriority(query.priority)), 0) + 1,
-    registryFrameCountries: deps.registryFrameCountries,
-    channelCatalogCountries: deps.channelCatalogCountries,
+    priority: next.reduce((max, query) => Math.max(max, planPriority(query.priority)), 0) + 1,
     attributes,
   };
-  const additions: PlanQueryShape[] = [];
-  // 按源路由优先级（结构化源优先、public_web 最后）补，封口时留下的正是更便宜的结构化源。
-  const byPriority = [...eligible].sort(
-    (left, right) => sourceRoutePriority(left.providerKey) - sourceRoutePriority(right.providerKey),
-  );
-  for (const source of byPriority) {
-    if (covered.has(source.providerKey)) continue;
-    if (queries.length + additions.length >= cap) break;
-    const fill = coverageFillQuery(source, context);
-    if (fill) additions.push(fill);
+  const eligible = coverageEligibleSources(lineage)
+    .filter(source => deps.budgets?.[source.providerKey] !== 0)
+    .sort((a, b) => sourceRoutePriority(a.providerKey) - sourceRoutePriority(b.providerKey));
+  const fill = (source: CompanyDiscoverySource, country?: string) => {
+    const decision = resolveSourceMarkets(source.providerKey, { country }, deps);
+    if (decision.status !== 'supported') return false;
+    const firstTargetIso2 = decision.countries[0];
+    const firstTarget = firstTargetIso2 ?? country;
+    next.push(coverageFillQuery(source, {
+      ...context, firstTarget, firstTargetIso2, keywords: borrowedMarketKeywords(queries, firstTarget),
+    }));
+    return true;
+  };
+  for (const source of eligible) {
+    if (covered.has(source.providerKey) || next.length >= cap) continue;
+    if (markets.length) markets.some(country => fill(source, country));
+    else fill(source, targets[0]);
   }
-  return additions.length ? [...queries, ...additions] : (queries as PlanQueryShape[]);
+  if (markets.length > 1) {
+    const present = new Set(next.flatMap(query => requestedMarkets(query.filters)));
+    for (const country of markets) {
+      if (present.has(country)) continue;
+      eligible.some(source => {
+        const represented = new Set(next
+          .filter(query => query.filters.source_hint === source.providerKey)
+          .flatMap(query => requestedMarkets(query.filters)));
+        const limit = deps.budgets?.[source.providerKey] ?? cap;
+        // A repeated market can surrender a slot even when the source is full.
+        return represented.size < limit && fill(source, country);
+      });
+    }
+  }
+  const allowed = sourceBudgetIndices(next, deps.budgets);
+  if (allowed.size < next.length) dropped.SOURCE_QUERY_BUDGET = next.length - allowed.size;
+  if (allowed.size > cap) {
+    const ranked = next.map((query, index) => ({
+      index, priority: planPriority(query.priority), market: requestedMarkets(query.filters)[0],
+    })).filter(item => allowed.has(item.index)).sort((a, b) => a.priority - b.priority || a.index - b.index);
+    for (const item of firstPerMarket(ranked).slice(cap)) allowed.delete(item.index);
+    dropped.PLAN_QUERY_CAP = ranked.length - allowed.size;
+  }
+  return withDroppedQueryNote(next.filter((_, index) => allowed.has(index)), dropped);
 }
 
 /**
@@ -1074,27 +1091,4 @@ export function normalizePlanQueryCountries<Q extends PlanQueryShape>(queries: r
       filters: { ...filters, country: nextCountry },
     };
   });
-}
-
-/** registry_frame 平台表（无 RLS，app_user 只读）的最小读取面：事务客户端与连接客户端都满足。 */
-type RegistryFrameDb = Pick<Prisma.TransactionClient, 'registryFrame'>;
-
-/**
- * 覆盖补齐的装载判定输入：当前有 ACTIVE 帧且至少一个 PARSED 快照的国家（大写 ISO 3166-1
- * alpha-2，即 registry_frame.country 的存储形态）。读失败返回 null = 装载状态未知：
- * 覆盖补齐据此在 rationale 留 warning，而不是阻断一次查询计划生成。
- */
-export async function loadRegistryFrameCountries(
-  db: RegistryFrameDb,
-): Promise<ReadonlySet<string> | null> {
-  try {
-    const rows = await db.registryFrame.findMany({
-      where: { status: 'ACTIVE', snapshots: { some: { status: 'PARSED' } } },
-      select: { country: true },
-      distinct: ['country'],
-    });
-    return new Set(rows.map((row) => row.country.toUpperCase()));
-  } catch {
-    return null;
-  }
 }

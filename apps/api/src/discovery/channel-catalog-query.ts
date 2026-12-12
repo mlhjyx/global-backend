@@ -150,7 +150,7 @@ export async function loadChannelCatalogCountries(
   db: Pick<Prisma.TransactionClient, 'sourceChannelRecord'>,
   targetMarkets: readonly string[],
   companyAttributes: unknown,
-): Promise<ReadonlySet<string>> {
+): Promise<ReadonlySet<string> | null> {
   const attributes = companyAttributes as Record<string, unknown> | null;
   const intent = readProductIntent(companyAttributes);
   const countries = channelCatalogTargetCountries({ country: targetMarkets });
@@ -203,8 +203,8 @@ export async function loadChannelCatalogCountries(
     }
     return new Set(countries.filter((country) => matched.has(country)));
   } catch {
-    // An unreadable inventory cannot justify a query plan slot.
-    return new Set();
+    // An unreadable inventory is not evidence that this market has zero records.
+    return null;
   }
 }
 
