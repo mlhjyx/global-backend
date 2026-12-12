@@ -200,16 +200,18 @@ week（ISO week，UTC 周一起）
 
 ---
 
-## 3. 指标全集（v1，44 个）
+## 3. 指标全集（v1/v2，48 个）
 
-> 列说明：**分子 / 分母**为口径表达式（表名指向现有表或 §2 拟定表）；**排除项**只写该指标特有部分（§1.2 的通用排除仍然生效）；**窗口**沿用 §1.5 词汇；**strata** 列只写对 §1.6 默认集的收窄/覆盖。所有指标 version=1，effectiveFrom=2026-11-09。
+> 列说明：**分子 / 分母**为口径表达式（表名指向现有表或 §2 拟定表）；**排除项**只写该指标特有部分（§1.2 的通用排除仍然生效）；**窗口**沿用 §1.5 词汇（含 `cumulative` 累计窗口）；**strata** 列只写对 §1.6 默认集的收窄/覆盖。`T0-001`/`T0-002` 于 2026-12-12 升至 v2（每千家密度 + bootstrap CI），其余新指标见各行版本。
 
 ### 3.1 T0 北极星
 
 | ID | 指标 | 单位 | 分子 | 分母 | 排除项 | 窗口 | strata | 状态 | 目标/基准 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T0-001 | `vric_1000_strict` | count_per_1000 | 人级 VRIC（email VALID，§1.3） | ICP match 账户数 | §1.3 全部排除 | snapshot/周 | 默认 | ACTIVE（引擎侧） | ≥50（P1 首个内部目标）；当前 0 |
-| T0-002 | `vric_1000_plus` | count_per_1000 | 人级 VRIC（email 或 phone VALID，§1.3/§1.3.1；输出 email_only/phone_only/both 通道拆分） | 同上 | 同上 | snapshot/周 | 默认+channel | ACTIVE（引擎侧；phone 的上界性质见 §1.3.1） | ≥80（内部）；当前 0（0/0/0） |
+| T0-001 (v2) | `vric_1000_strict` | count_per_1000 | 人级 VRIC（email VALID，§1.3，允许每千家 >1,000，bootstrap CI） | ICP match 账户数 / 1,000 | §1.3 全部排除；空分母记 NO_DENOMINATOR | snapshot/周 | 默认 | ACTIVE（引擎侧） | ≥50（P1 首个内部目标） |
+| T0-002 (v2) | `vric_1000_plus` | count_per_1000 | 人级 VRIC（email 或 phone VALID，§1.3/§1.3.1；输出 email_only/phone_only/both 通道拆分，bootstrap CI） | 同上 | 同上 | snapshot/周 | 默认+channel | ACTIVE（引擎侧；phone 上界见 §1.3.1） | ≥80（内部） |
+| T0-003 (v1) | `vric_strict_account_coverage_rate` | ratio | 至少有 1 位 STRICT 可达决策人的 match 公司数 | ICP match 账户数 | 严格 `[0, 1]`，Wilson CI；空分母记 NO_DENOMINATOR | snapshot/日 | workspace_id | ACTIVE（引擎侧） | 与 T0-001 密度并列报告 |
+| T0-004 (v1) | `vric_plus_account_coverage_rate` | ratio | 至少有 1 位 PLUS 可达决策人的 match 公司数 | ICP match 账户数 | 同上；phone 为引擎侧上界 | snapshot/日 | workspace_id | ACTIVE（引擎侧） | 与 T0-002 密度并列报告 |
 
 ### 3.2 T1 覆盖与召回（市场分母）
 
@@ -222,9 +224,10 @@ week（ISO week，UTC 周一起）
 | T1-005 | `fit_precision_golden` | ratio | 金标中模型判 match 且人工判 match | 金标中模型判 match | 抽样标注口径 | 月度 | 默认 | DRAFT | ≥90%（底线 80%） |
 | T1-006 | `fit_recall_golden` | ratio | 金标中人工判 match 且模型判 match | 金标中人工判 match | 同上 | 月度 | 默认 | DRAFT | ≥85%（底线 75%） |
 | T1-007 | `source_unique_contribution` | ratio | 仅该源贡献的实体数 | 该源实体数 | 重复/非 ICP | 月度 | provider_key | DRAFT | 低于 5% 降权 |
-| T1-008 | `source_accept_rate` | ratio | ACCEPTED raw 记录（`raw_source_record.ingest_status`） | 总 raw 记录 | 按 provider 分层 | 日/周 | provider_key | ACTIVE（只读实现） | 目录 ≥90% |
-| T1-009 | `rejection_reason_distribution` | distribution | 各 `disposition_code` 计数 | 带 `disposition_code` 的记录总数（含 REJECTED 与 QUARANTINED；2026-11-09：2,408 + 1,255 行中 3,663 行有码，含 868 SOURCE_POLICY_MISSING / 387 PROCESSING_KEY_DRIFT） | — | 周 | provider_key | ACTIVE（只读实现） | 无单一原因 >50% |
+| T1-008 | `source_accept_rate` | ratio | ACCEPTED raw 记录（`raw_source_record.ingest_status`） | 近 7 天滚动窗口内总 raw 记录 | 按 provider 分层；与全历史累计 T1-011 独立 | 7 天滚动 | provider_key | ACTIVE（只读+聚合实现） | 目录 ≥90% |
+| T1-009 | `rejection_reason_distribution` | distribution | 各 `disposition_code` 计数 | 7 天窗口内带 `disposition_code` 的记录总数（含 REJECTED 与 QUARANTINED） | — | 7 天滚动 | provider_key | ACTIVE（只读+聚合实现） | 无单一原因 >50% |
 | T1-010 | `frame_freshness_days` | days | asOf − frame 最后更新 | — | — | 日 | frame_key | DRAFT | 核心 frame ≤35 天 |
+| T1-011 | `source_accept_rate_cumulative` | ratio | 截至时点（`created_at <= dayEnd`）累计 ACCEPTED raw 记录 | 截至时点累计总 raw 记录 | 按 provider 分层；不读入未来记录，不与 7 日 T1-008 混用 | cumulative/日 | provider_key | ACTIVE（只读+聚合实现） | 与 T1-008 分列对账 |
 
 ### 3.3 T2 可触达（联系人）
 
@@ -240,6 +243,7 @@ week（ISO week，UTC 周一起）
 | T2-008 | `contacts_per_matched_account` | ratio | 联系人总数（去重） | match 账户 | 去重 | 周 | 默认 | ACTIVE | ≥2.0 |
 | T2-009 | `verification_freshness_ratio` | ratio | 90/180 天内验证的已验证点 | 已验证点 | — | 周 | 默认+channel | ACTIVE | ≥90% |
 | T2-010 | `cost_per_valid_contact` | usd | 富化+验证+人工成本 | VALID 联系人数 | 含失败成本 | 月 | 默认 | DRAFT | 报告；目标 ≤$0.80 |
+| T2-011 | `valid_personal_contact_points` | count | 匹配账户决策人名下的有效个人联系点总数（按 `contact_point.id` 去重，拆分 `email`/`phone`） | — | 排除职能邮箱、公司通道及过期/未来验证点；与公司覆盖率（T0-003/004）和每千家人数密度（T0-001/002）分开命名 | snapshot/日 | workspace_id+channel | ACTIVE（引擎侧） | 点级计数独立展示 |
 
 ### 3.4 T3 互动（触达后；P4 前全部 DRAFT）
 

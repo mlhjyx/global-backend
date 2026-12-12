@@ -15,8 +15,10 @@
 | `acceptedRecords / rejectedRecords / quarantinedRecords` | 按 `ingest_status` 拆 | 同上 |
 | `acceptRate / rejectRate` | accepted（或 rejected）÷ raw | — |
 | `rejectReasons` / `rejectReasonsShare` | 被拒+隔离记录按 `disposition_code` 拆分 | 必须命中 [reject-reasons.v1.json](schemas/reject-reasons.v1.json)；未登记码报 `UNKNOWN_DISPOSITION_CODE` 漂移信号 |
-| `companiesCreated` | 该 provider 归因到 canonical 公司数 | `identity_link`（全量累计） |
-| `uniqueContribution` | 仅该 provider 见过的公司数 | 同上；当前每公司恰 1 个 provider，≈公司数 |
+| `firstDiscoveryCompanies` / `companiesCreated` | 按首发现归因到该 provider 的独立公司数（两来源共同命中一家时主体按首发现只算一次，各源求和等于独立公司总数） | `identity_link` + `raw_source_record.created_at` |
+| `uniqueContribution` | 仅该 provider 见过的公司数（单源独有） | 同上 |
+| `corroboratedCompanies` | 与其他来源共同命中的公司数（多源互证，双方补证均可见） | 同上 |
+| `companiesTouched` | 该 provider 涉及的公司总数（`uniqueContribution + corroboratedCompanies`） | 同上 |
 | `domainResolved` | 归因公司中有域名的数 | `canonical_company.domain` |
 | `costCents` | 窗口内 `cost_cents` 求和 | `raw_source_record` |
 | `costPerValidContact` | 成本 ÷ VALID 联系人数 | 当前 VALID=0 → null（不伪造） |

@@ -473,6 +473,48 @@
           "note": "首次定义"
         }
       ]
+    },
+    {
+      "schemaVersion": "metric-definition/v1",
+      "id": "T2-011",
+      "name": "valid_personal_contact_points",
+      "tier": "T2",
+      "unit": "count",
+      "owner": "data-eng",
+      "status": "ACTIVE",
+      "version": 1,
+      "effectiveFrom": "2026-12-12",
+      "exprStatus": "PENDING",
+      "definition": "ICP 匹配账户决策人名下的有效个人联系点总数（按 contact_point.id 去重，按 channel 拆分 email/phone；email 要求 VALID 且非 catch-all 且非 role 且 180 天内验证，phone 要求 VALID 且 90 天内验证，verified_at <= dayEnd）；与公司覆盖比例（T0-003/T0-004）及每千家公司人数密度（T0-001/T0-002）分别命名。",
+      "numerator": {
+        "expr": "count(distinct contact_point.id) filter (where valid_personal_email_or_phone and verified_at <= dayEnd)",
+        "source": "contact_point"
+      },
+      "denominator": null,
+      "exclusions": [
+        "role/generic 职能邮箱与公司级通道不计入个人联系点",
+        "超出 180/90 天有效期或验证时间晚于目标日（verified_at > dayEnd）的点不计入"
+      ],
+      "window": {
+        "type": "snapshot",
+        "cadence": "daily"
+      },
+      "strata": [
+        "channel",
+        "workspace_id",
+        "week"
+      ],
+      "ci": {
+        "method": "none"
+      },
+      "changelog": [
+        {
+          "version": 1,
+          "at": "2026-12-12",
+          "breaking": false,
+          "note": "R01（A07）：独立命名有效个人点数（点级计数），与覆盖公司数（T0-003/004）和每千家公司人数密度（T0-001/002）清晰分离"
+        }
+      ]
     }
   ]
 }

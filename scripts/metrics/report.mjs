@@ -63,10 +63,16 @@ function stratumValue(row) {
   return Object.values(row.stratum ?? {})[0];
 }
 
-/** The ALL/aggregate row of a metric (dimension value "ALL"), else first row. */
+/** The ALL/aggregate row of a metric (dimension value "ALL", without channel split), else first row. */
 export function aggregateRow(rows) {
   if (!rows || rows.length === 0) return null;
-  return rows.find((row) => stratumValue(row) === "ALL") ?? rows[0];
+  return (
+    rows.find(
+      (row) => stratumValue(row) === "ALL" && !("channel" in (row.stratum ?? {})),
+    ) ??
+    rows.find((row) => stratumValue(row) === "ALL") ??
+    rows[0]
+  );
 }
 
 function topBy(rows, pick, direction = "desc", count = 3) {
@@ -87,25 +93,66 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
   const sections = [];
   const missing = [];
 
-  // 1. North star
+  // 1. North star (density count_per_1000 vs company coverage ratio vs valid personal points)
   const strict = aggregateRow(linesFor("T0-001"));
   const plus = aggregateRow(linesFor("T0-002"));
+  const strictCov = aggregateRow(linesFor("T0-003"));
+  const plusCov = aggregateRow(linesFor("T0-004"));
+  const validPoints = aggregateRow(linesFor("T2-011"));
+  const vricScale = (row) => (row.metricVersion >= 2 ? 1 : 1000);
   const northStar = [];
   if (strict) {
-    northStar.push(
-      `- VRIC_1000_STRICT = ${strict.value === null ? "未接线" : (strict.value * 1000).toFixed(1)}（95% CI [${strict.value === null ? "—" : (strict.ci?.low * 1000).toFixed(1)}, ${strict.value === null ? "—" : (strict.ci?.high * 1000).toFixed(1)}]；分子 ${strict.numerator} / 账户 ${strict.denominator}；metric v${strict.metricVersion}）`,
-    );
+    if (strict.value === null) {
+      northStar.push(
+        `- VRIC_1000_STRICT：${strict.status === "NO_DENOMINATOR" ? "无分母（不记为 0）" : "未接线"}（分子 ${strict.numerator} / 账户 ${strict.denominator}；metric v${strict.metricVersion}）`,
+      );
+    } else {
+      const k = vricScale(strict);
+      const ciText =
+        strict.ci && strict.ci.low !== undefined && strict.ci.high !== undefined
+          ? `[${(strict.ci.low * k).toFixed(1)}, ${(strict.ci.high * k).toFixed(1)}]`
+          : "—";
+      northStar.push(
+        `- VRIC_1000_STRICT（每千家公司人数密度）= ${(strict.value * k).toFixed(1)}（95% CI ${ciText}；分子 ${strict.numerator} 人 / 账户 ${strict.denominator} 家；metric v${strict.metricVersion}）`,
+      );
+    }
   } else {
     missing.push("T0-001");
     northStar.push("- VRIC_1000_STRICT：未接线（缺少 T0-001 观测）");
   }
   if (plus) {
-    northStar.push(
-      `- VRIC_1000_PLUS = ${plus.value === null ? "未接线" : (plus.value * 1000).toFixed(1)}（分子 ${plus.numerator} / 账户 ${plus.denominator}；PLUS 为引擎侧上界，见字典 §1.3.1）`,
-    );
+    if (plus.value === null) {
+      northStar.push(
+        `- VRIC_1000_PLUS：${plus.status === "NO_DENOMINATOR" ? "无分母（不记为 0）" : "未接线"}（分子 ${plus.numerator} / 账户 ${plus.denominator}；metric v${plus.metricVersion}）`,
+      );
+    } else {
+      const k = vricScale(plus);
+      northStar.push(
+        `- VRIC_1000_PLUS（每千家公司人数密度）= ${(plus.value * k).toFixed(1)}（分子 ${plus.numerator} 人 / 账户 ${plus.denominator} 家；PLUS 为引擎侧上界，见字典 §1.3.1；metric v${plus.metricVersion}）`,
+      );
+    }
   } else {
     missing.push("T0-002");
     northStar.push("- VRIC_1000_PLUS：未接线（缺少 T0-002 观测）");
+  }
+  if (strictCov) {
+    northStar.push(
+      strictCov.value === null
+        ? `- 覆盖公司比例 STRICT（T0-003）：无分母（${strictCov.numerator}/${strictCov.denominator}）`
+        : `- 覆盖公司比例 STRICT（T0-003）= ${percent(strictCov.value)}（95% CI ${interval(strictCov.ci)}；覆盖 ${strictCov.numerator} 家 / 匹配 ${strictCov.denominator} 家；metric v${strictCov.metricVersion}）`,
+    );
+  }
+  if (plusCov) {
+    northStar.push(
+      plusCov.value === null
+        ? `- 覆盖公司比例 PLUS（T0-004）：无分母（${plusCov.numerator}/${plusCov.denominator}）`
+        : `- 覆盖公司比例 PLUS（T0-004）= ${percent(plusCov.value)}（95% CI ${interval(plusCov.ci)}；覆盖 ${plusCov.numerator} 家 / 匹配 ${plusCov.denominator} 家；metric v${plusCov.metricVersion}）`,
+    );
+  }
+  if (validPoints) {
+    northStar.push(
+      `- 有效个人点数（T2-011）= ${validPoints.value ?? "—"}（点级去重计数；metric v${validPoints.metricVersion}）`,
+    );
   }
   sections.push({ title: "1. 北极星", lines: northStar });
 
@@ -172,21 +219,27 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
   ];
   sections.push({ title: "4. 质量门", lines: gates });
 
-  // 5. Sources
+  // 5. Sources (T1-008 rolling 7d separated from T1-011 cumulative)
   const sourceLines = [];
   const acceptRows = linesFor("T1-008").filter((row) => stratumValue(row) !== "ALL" && row.value !== null);
   if (acceptRows.length > 0) {
     const worst = topBy(linesFor("T1-008"), (row) => row.value, "asc", 3);
     const best = topBy(linesFor("T1-008"), (row) => row.value, "desc", 3);
     sourceLines.push(
-      `- 源接受率最好：${best.map((row) => `${stratumValue(row)} ${percent(row.value)}`).join(" / ")}`,
+      `- 7 日滚动源接受率最好（T1-008）：${best.map((row) => `${stratumValue(row)} ${percent(row.value)}（${row.numerator}/${row.denominator}）`).join(" / ")}`,
     );
     sourceLines.push(
-      `- 源接受率最差：${worst.map((row) => `${stratumValue(row)} ${percent(row.value)}`).join(" / ")}`,
+      `- 7 日滚动源接受率最差（T1-008）：${worst.map((row) => `${stratumValue(row)} ${percent(row.value)}（${row.numerator}/${row.denominator}）`).join(" / ")}`,
     );
   } else {
     missing.push("T1-008");
-    sourceLines.push("- 源接受率：未接线（缺少 T1-008 观测）");
+    sourceLines.push("- 7 日滚动源接受率（T1-008）：未接线或窗口内无分母");
+  }
+  const cumAll = aggregateRow(linesFor("T1-011"));
+  if (cumAll && cumAll.value !== null) {
+    sourceLines.push(
+      `- 全历史累计源接受率（T1-011）：${percent(cumAll.value)}（${cumAll.numerator}/${cumAll.denominator}；独立累计口径，不与 T1-008 混用）`,
+    );
   }
   const rejection = linesFor("T1-009").filter(
     (row) => stratumValue(row) !== "ALL" && row.value !== null,

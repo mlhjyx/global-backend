@@ -14,8 +14,8 @@
 | `GET /api/v1/metrics/catalog` | `metric_definition`（平台工件，app_user 只读） | 指标 ID/版本/口径/状态/负责人；字典同步前为空数组 |
 | `GET /api/v1/metrics/observations` | `metric_observation`（RLS：本 workspace） | `metricId`/`from`/`to`/`cursor`/`limit`（默认 100，最大 500）；按 `window_end` 倒序 keyset 分页；数值列 double，stratum 原样 JSON |
 | `GET /api/v1/metrics/rollups` | `metric_rollup_daily` / `metric_rollup_weekly`（RLS：`stratum->>'workspace_id'`） | 另有 `granularity=daily|weekly`（默认 daily）；按桶倒序 + 指标/维度 keyset 分页 |
-| `GET /api/v1/metrics/vric` | 同上两张 rollup 表（RLS 同 rollups） | VRIC 成对序列：同一 bucket + stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排；桶**升序**、返回最近 `limit` 个桶（默认 30，最大 180）；某侧无数据为 `null`，不以 0 冒充；`page.has_more=true` 表示窗口被截断（如需更早数据显式给 from/to） |
-| `GET /api/v1/metrics/source-yield` | `source_yield_ledger`（本 workspace） | 按日或 ISO 周（`granularity=day\|week`，默认 `week`）与 `providerKey` 聚合来源产出；无游标，`page.has_more=true` 表示达到 `limit` 截断（默认 100，最大 500） |
+| `GET /api/v1/metrics/vric` | 同上两张 rollup 表（RLS 同 rollups） | VRIC 成对序列：同一 bucket + stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排；桶**升序**、返回最近 `limit` 个桶（默认 30，最大 180）；某侧无数据为 `null`，不以 0 冒充；`coveredCompanyCount` 仅在存在同桶同层 T0-003/T0-004 独立公司覆盖口径时返回，缺失或通道拆分行一律为 `null`（不用人数推断）；`page.has_more=true` 表示窗口被截断（如需更早数据显式给 from/to） |
+| `GET /api/v1/metrics/source-yield` | `source_yield_ledger` + 归属与采纳明细（本 workspace） | 按日或 ISO 周（`granularity=day\|week`，默认 `week`）与 `providerKey` 聚合来源产出，将新增匹配（`newQualifiedCount`）与来源人工采纳（`manualAdoptedCount`）分开返回；历史缺归属证据的桶 `manualAdoptedCount` 为 `null`，证据充分时给数且防重复归因与跨时窗串入；沿用既有成本列，不新增每采纳成本或新金额字段；无游标，`page.has_more=true` 表示达到 `limit` 截断（默认 100，最大 500） |
 
 ## 1. 数据可见性
 
@@ -31,7 +31,7 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts --dry-run
 node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 ```
 
-数据源是 `docs/metrics/dictionary/*.json`（44 指标）；可用 `node scripts/metrics/metrics-lint.mjs` 校验自洽。
+数据源是 `docs/metrics/dictionary/*.json`（48 指标，含 R01 拆出的公司覆盖率 T0-003/004、累计接受率 T1-011 与有效个人点数 T2-011）；可用 `node scripts/metrics/metrics-lint.mjs` 校验自洽。
 未同步时 catalog 返回空数组（`has_more=false`）而不是 404——数据未就绪与路由不存在是两件事。
 
 ## 3. 分页游标

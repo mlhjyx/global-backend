@@ -1,40 +1,47 @@
 # 度量聚合与回填
 
 > 文档 ID：`METRICS-ROLLUP-001`
-> 版本：`v1.0`（2026-11-09）
+> 版本：`v1.1`（2026-12-12）
 > 生命周期：`GUIDE`
 > 状态：`GUIDE`
 
 `measurementRollupWorkflow`（`apps/api/src/temporal/measurement.workflow.ts`）按传入的 UTC 日窗口处理：
-采集首批核心指标 → 写 `metric_observation`（append-only、`computation_hash` 幂等）→ 刷新
+采集核心指标 → 写 `metric_observation`（append-only、`computation_hash` 幂等）→ 按 UTC 刷新
 `metric_rollup_daily` / `metric_rollup_weekly`（按主键 upsert）。活动实现只有一处
 （`apps/api/src/measurement/run.ts`），工作流与本地命令共用，保证「回填与实时一致」。
 
-## 1. 首批指标（10 个登记，8 个当日常算）
+## 1. 已登记聚合指标（14 个登记，12 个当日常算）
 
-| 指标 | 窗口 | CI | 备注 |
-| --- | --- | --- | --- |
-| T0-001 vric_1000_strict | snapshot | Wilson | 按 workspace + 平台 ALL 行 |
-| T0-002 vric_1000_plus | snapshot | Wilson | email/phone 任一 VALID；另出 email_only / phone_only / both 通道拆分行（字典 §1.3.1 要求） |
-| T1-008 source_accept_rate | rolling 7d | Wilson | 按 provider + ALL |
-| T1-009 rejection_reason_distribution | rolling 7d | Wilson | 按 disposition_code（分母=窗口内有码记录） |
-| T2-001 email_coverage_rate | snapshot | Wilson | workspace × country + 平台 ALL |
-| T2-005 phone_fill_rate | snapshot | Wilson | 同上 |
-| T2-007 contact_role_coverage | snapshot | Wilson | 同上 |
-| T2-008 contacts_per_matched_account | snapshot | 参数化 bootstrap | 比率型计数 |
-| T2-002 email_valid_rate | — | — | 登记但跳过：`NO_ADJUDICATED_VERDICTS`（无邮箱级裁决） |
-| T2-009 verification_freshness_ratio | — | — | 登记但跳过：`EMPTY_VALID_DENOMINATOR`（VALID=0） |
+| 指标 | 版本 | 窗口 | 口径类型 / CI | 备注 |
+| --- | --- | --- | --- | --- |
+| T0-001 `vric_1000_strict` | v2 | snapshot | 密度 `count_per_1000` / 参数化 bootstrap | 每千家匹配公司可达决策人数（允许 > 1,000），按 workspace + 平台 ALL；旧 v1 行保持可查 |
+| T0-002 `vric_1000_plus` | v2 | snapshot | 密度 `count_per_1000` / 参数化 bootstrap | email/phone 任一 VALID；另出 `email_only` / `phone_only` / `both` 通道拆分行（字典 §1.3.1） |
+| T0-003 `vric_strict_account_coverage_rate` | v1 | snapshot | 比例 `[0, 1]` / Wilson | 公司级覆盖率（至少 1 位 STRICT 可达决策人的匹配公司占比），与密度和点数分开 |
+| T0-004 `vric_plus_account_coverage_rate` | v1 | snapshot | 比例 `[0, 1]` / Wilson | 公司级覆盖率（至少 1 位 PLUS 可达决策人的匹配公司占比），严格不越界 |
+| T1-008 `source_accept_rate` | v1 | rolling 7d | 比例 `[0, 1]` / Wilson | 严格 `[dayStart-6d, dayEnd]`，按 provider + ALL，离线快照与后台同口径 |
+| T1-011 `source_accept_rate_cumulative` | v1 | cumulative | 比例 `[0, 1]` / Wilson | 截至 `dayEnd` 的全历史累计接受率（`created_at <= dayEnd`），与 7 日滚动独立标识 |
+| T1-009 `rejection_reason_distribution` | v1 | rolling 7d | 比例 `[0, 1]` / none | 按 `disposition_code`（分母=窗口内有码记录） |
+| T2-001 `email_coverage_rate` | v1 | snapshot | 比例 `[0, 1]` / Wilson | workspace × country + 平台 ALL |
+| T2-005 `phone_fill_rate` | v1 | snapshot | 比例 `[0, 1]` / Wilson | 同上 |
+| T2-007 `contact_role_coverage` | v1 | snapshot | 比例 `[0, 1]` / Wilson | 同上 |
+| T2-008 `contacts_per_matched_account` | v1 | snapshot | 比率型计数 / 参数化 bootstrap | 按 `canonical_contact.dedupe_key` 去重 |
+| T2-011 `valid_personal_contact_points` | v1 | snapshot | 计数 `count` / none | 有效个人点数（`email`/`phone` 拆分 + 汇总），与覆盖公司数和每千家人数分开 |
+| T2-002 `email_valid_rate` | v1 | — | — | 登记但跳过：`NO_ADJUDICATED_VERDICTS`（无邮箱级裁决） |
+| T2-009 `verification_freshness_ratio` | v1 | — | — | 登记但跳过：`EMPTY_VALID_DENOMINATOR`（VALID=0） |
 
-跳过是**显式结果**（运行结果 `skipped[]`），不是静默缺行；分母补齐后去掉 `skipReason` 即自动纳入。
+跳过（`skipped[]`）、空分母（`noDenominator[]`）与执行失败（`failed[]`）均为**显式结果**，与真实零（分母 > 0 且分子 = 0）严格区分：
+- 空分母（`denominator <= 0` 或比率/密度缺分母）保留 `value = null`，**不以 0 写入观测或 rollup 表**；
+- 比例指标越界（`numerator > denominator`）直接抛 `METRIC_PROPORTION_OUT_OF_BOUNDS`，Wilson 对越界或空分母返回 `null`（永不产生 `NaN`）；
+- 单指标 SQL/计算失败时，其余健康指标照常入库并刷新 rollup；失败指标记录 `metricId`、`metricVersion`、`errorCode`、`errorMessage`、`failedAt` 以及数据库里最近一次成功的 `lastSuccessWindowEnd` / `lastSuccessComputedAt`，绝不为失败指标写入当天假值，也不刷新其历史周桶的 `refreshed_at`，默认抛出带完整 `result` 的 `MeasurementRollupError` 供运维和 Temporal 立即定位。
 
-## 2. 幂等与迟到/乱序
+## 2. 幂等、时区与历史回填边界
 
 - 观测唯一键 = `(metric_id, metric_version, stratum_key, window_start, window_end, computation_hash)`；
   `INSERT … ON CONFLICT DO NOTHING`，同一输入重跑不重复插入。
-- 重跑历史日：写入该日自己的 window 行（append-only 不覆盖历史）；该日的日/周 rollup 按主键
-  upsert 重算。迟到数据由「重跑该日」修正归因，不回写更早的观测行。
-- rollup 口径：取截止该日 `window_end ≤ dayEnd` 的「每 (metric, version, stratum) 最新一条观测」，
-  桶 = `date_trunc('day'|'week', window_end)`（ISO 周、周一起，UTC）。
+- 日/周 rollup 统一使用 `AT TIME ZONE 'UTC'` 归桶，避免受 PostgreSQL 会话时区影响；周桶更新窗口以上界覆盖整周，回填周内较早日期不会把周桶倒退为旧观测。
+- **历史回填区分当时可见与当前重算**：
+  - `raw_source_record`（`T1-008`/`T1-009`/`T1-011`）和 `contact_point.verified_at`（`T0-001`–`T0-004`、`T2-011`）均带 `<= dayEnd` 上界，历史日期不会读入日后新增的接收或验证记录；
+  - `canonical_company` / `lead` / `canonical_contact` / `contact_point.status` 属于可变现态表，重跑历史日是对当前状态的重新计算，旧 `metric_observation` 快照行保持 append-only 不被回写；迟到结果允许更新当前解释，不覆盖历史快照。
 
 ## 3. 运行与回填
 

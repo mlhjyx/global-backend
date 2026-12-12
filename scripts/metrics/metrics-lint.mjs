@@ -40,7 +40,7 @@ const UNITS = new Set([
 ]);
 const OWNERS = new Set(["data-eng", "backend", "gtm-ops", "product"]);
 const STATUSES = new Set(["ACTIVE", "DRAFT", "DEPRECATED", "RETIRED"]);
-const WINDOW_TYPES = new Set(["snapshot", "rolling", "cohort"]);
+const WINDOW_TYPES = new Set(["snapshot", "rolling", "cohort", "cumulative"]);
 const CADENCES = new Set(["daily", "weekly", "monthly", "quarterly"]);
 const STRATA = new Set([
   "country",
@@ -237,6 +237,8 @@ export function validateMetric(metric, { fileTier, registry }) {
     issues.push(issue("WINDOW_INVALID", `${where}.window.days`, "cohort window requires days > 0"));
   } else if (window.type === "snapshot" && !CADENCES.has(window.cadence)) {
     issues.push(issue("WINDOW_INVALID", `${where}.window.cadence`, "snapshot window requires a cadence"));
+  } else if (window.type === "cumulative" && !CADENCES.has(window.cadence)) {
+    issues.push(issue("WINDOW_INVALID", `${where}.window.cadence`, "cumulative window requires a cadence"));
   }
   if (!Array.isArray(metric?.strata) || metric.strata.length === 0) {
     issues.push(issue("STRATA_INVALID", `${where}.strata`, "strata must be a non-empty array"));
@@ -248,7 +250,14 @@ export function validateMetric(metric, { fileTier, registry }) {
   const method = metric?.ci?.method;
   if (!CI_METHODS.has(method)) {
     issues.push(issue("CI_INVALID", `${where}.ci.method`, `unknown ci method: ${method}`));
-  } else if (metric.unit === "ratio" || metric.unit === "count_per_1000") {
+  } else if (metric.unit === "count_per_1000") {
+    // Density per 1,000 accounts can exceed 1,000; Wilson is only valid for [0, 1] proportions.
+    if (method !== "bootstrap") {
+      issues.push(
+        issue("CI_INVALID", `${where}.ci.method`, "count_per_1000 density metrics must use bootstrap (wilson is invalid above 1.0)"),
+      );
+    }
+  } else if (metric.unit === "ratio") {
     // Guardrail ratios like suppression_hit_rate are all-or-nothing checks, so
     // ci=none is allowed for GUARDRAIL tier only.
     if (method === "none" && metric.tier !== "GUARDRAIL") {

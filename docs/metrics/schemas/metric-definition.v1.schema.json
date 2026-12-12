@@ -67,7 +67,7 @@
       "additionalProperties": false,
       "required": ["type"],
       "properties": {
-        "type": { "enum": ["snapshot", "rolling", "cohort"] },
+        "type": { "enum": ["snapshot", "rolling", "cohort", "cumulative"] },
         "days": { "type": "integer", "minimum": 1 },
         "cadence": { "enum": ["daily", "weekly", "monthly", "quarterly"] }
       }

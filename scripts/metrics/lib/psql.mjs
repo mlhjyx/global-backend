@@ -83,17 +83,27 @@ export function ratio(numerator, denominator) {
 }
 
 /**
- * Wilson score interval for a binomial proportion (z = 1.96).
- * Returns null when n = 0; the interval is clamped to [0, 1].
+ * Wilson score interval for a binomial proportion in [0, 1] (z = 1.96).
+ * Returns null when denominator <= 0 or numerator is out of [0, denominator] (never NaN).
  */
 export function wilson(numerator, denominator, z = 1.96) {
-  if (denominator <= 0) return null;
+  if (
+    !Number.isFinite(numerator) ||
+    !Number.isFinite(denominator) ||
+    denominator <= 0 ||
+    numerator < 0 ||
+    numerator > denominator
+  ) {
+    return null;
+  }
   const p = numerator / denominator;
   const z2 = z * z;
+  const radicand = Math.max(
+    0,
+    (p * (1 - p)) / denominator + z2 / (4 * denominator * denominator),
+  );
   const centre = (p + z2 / (2 * denominator)) / (1 + z2 / denominator);
-  const half =
-    (z * Math.sqrt((p * (1 - p)) / denominator + z2 / (4 * denominator * denominator))) /
-    (1 + z2 / denominator);
+  const half = (z * Math.sqrt(radicand)) / (1 + z2 / denominator);
   return {
     low: Math.max(0, centre - half),
     high: Math.min(1, centre + half),
