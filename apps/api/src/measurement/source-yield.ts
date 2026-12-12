@@ -122,6 +122,7 @@ export class SourceYieldService {
                   AND sa.run_id = l.run_id
                   AND sa.provider_key = l.provider_key
                   AND sa.query_key = l.query_key
+                  AND (${to}::timestamptz IS NULL OR sa.created_at <= ${to}::timestamptz)
               )
               OR EXISTS (
                 SELECT 1
@@ -130,6 +131,7 @@ export class SourceYieldService {
                   AND mo.run_id = l.run_id
                   AND mo.provider_key = l.provider_key
                   AND mo.query_key = l.query_key
+                  AND (${to}::timestamptz IS NULL OR mo.created_at <= ${to}::timestamptz)
               )
             ) AS attribution_known
           FROM source_yield_ledger l
@@ -165,7 +167,9 @@ export class SourceYieldService {
            AND d.action = 'accept'
            AND (${to}::timestamptz IS NULL OR (d.created_at AT TIME ZONE 'UTC') <= ${to}::timestamptz)
           WHERE ld.workspace_id = ${input.workspaceId}::uuid
-            AND ld.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')
+            -- 显式截止只统计当时的人工裁决。当前状态没有历史，后续拒绝不能改写此前的采纳。
+            -- 未指定截止的实时口径仍要求线索当前有效，不能用历史采纳恢复当前资格。
+            AND (${to}::timestamptz IS NOT NULL OR ld.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED'))
           GROUP BY ld.workspace_id, ld.icp_id, ld.canonical_company_id
         ),
         first_source AS (
@@ -194,6 +198,7 @@ export class SourceYieldService {
              AND y.run_id = s.run_id
              AND y.provider_key = s.provider_key
              AND y.query_key = s.query_key
+             AND (${to}::timestamptz IS NULL OR y.computed_at <= ${to}::timestamptz)
             WHERE s.created_at <= (a.first_accepted_at AT TIME ZONE 'UTC')
             ORDER BY r.created_at, s.query_ordinal, s.record_index, s.provider_key, s.run_id
             LIMIT 1

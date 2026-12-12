@@ -25,6 +25,7 @@ import { WebsiteCandidatesService } from './website-candidates';
 import { UnderstandingPreviewService } from './understanding-preview.service';
 import { OnboardingFactsService } from './onboarding-facts.service';
 import { CompanyUnderstandingRecomputeService } from './company-understanding-recompute.service';
+import { ContentEvidenceService } from './content-evidence.service';
 import { CreateCompanyDto } from './dto/create-company.dto';
 import { UpdateCompanyDto } from './dto/update-company.dto';
 import { RetryUnderstandingDto } from './dto/retry-understanding.dto';
@@ -33,6 +34,10 @@ import {
   RecomputeUnderstandingDto,
   RecomputeUnderstandingResponseDto,
 } from './dto/recompute-understanding.dto';
+import {
+  ContentEvidenceRequestDto,
+  ContentEvidenceResponseDto,
+} from './dto/content-evidence.dto';
 import { CompanyDto, OfferingDto } from './dto/company.dto';
 import { asExecutionBudgetHttpBoundary } from '../execution-budget/execution-budget-grant.decorator';
 
@@ -48,6 +53,7 @@ export class CompanyController {
     private readonly understandingPreview: UnderstandingPreviewService,
     private readonly onboardingFacts: OnboardingFactsService,
     private readonly understandingRecompute: CompanyUnderstandingRecomputeService,
+    private readonly contentEvidence: ContentEvidenceService,
   ) {}
 
   @Post()
@@ -418,5 +424,25 @@ export class CompanyController {
   ): Promise<Enveloped<OfferingDto[]>> {
     const rows = await this.companies.listOfferings(ctx, companyId);
     return envelope(rows.map(OfferingDto.from));
+  }
+
+  @Post(':companyId/content-evidence')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: '产品事实确定性取材与文稿发前复核（邮件 / WhatsApp / 社媒 / 独立站）',
+    description:
+      '按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，' +
+      '确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、' +
+      '资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。' +
+      '零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。',
+  })
+  @ApiBody({ type: ContentEvidenceRequestDto })
+  @ApiEnvelope(ContentEvidenceResponseDto)
+  async evaluateContentEvidence(
+    @Ctx() ctx: RequestContext,
+    @Param('companyId', ParseUUIDPipe) companyId: string,
+    @Body() dto: ContentEvidenceRequestDto,
+  ): Promise<Enveloped<ContentEvidenceResponseDto>> {
+    return envelope(await this.contentEvidence.evaluate(ctx, companyId, dto));
   }
 }
