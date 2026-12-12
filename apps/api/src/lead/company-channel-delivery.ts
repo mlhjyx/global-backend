@@ -16,9 +16,6 @@ export type DeliveryCompanyChannel = {
   value: string;
   status: string;
   source_url: string | null;
-  review?: 'PENDING';
-  review_reason?: 'IMAGE_OCR';
-  source?: 'image_ocr';
 };
 
 export function isCompanyMailbox(value: string, branchPage?: unknown): boolean {
@@ -120,7 +117,6 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
     value: string,
     status: string,
     source: string | null,
-    meta?: Pick<DeliveryCompanyChannel, 'review' | 'review_reason' | 'source'>,
   ) {
     if (!DELIVERY_CHANNEL_STATUSES.some((s) => s === status) || !validCompanyChannelValue(channel, value, source))
       return;
@@ -131,13 +127,14 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
         value,
         status,
         source_url: isCompanyChannelUrl(source) ? source : null,
-        ...(meta?.review ? { review: meta.review } : {}),
-        ...(meta?.review_reason ? { review_reason: meta.review_reason } : {}),
-        ...(meta?.source ? { source: meta.source } : {}),
       });
     }
   }
   for (const row of input.company_channels) {
+    // Pending evidence belongs to the review view. Reject it before deduplication so
+    // the same number from an independent verified source can still be delivered.
+    if (row.review === 'PENDING' || row.review_reason === 'IMAGE_OCR' ||
+        (row.source === 'image_ocr' && row.status !== 'VALID')) continue;
     if (row.suppression?.suppressed || row.subject_verified === false) continue;
     // N5 B1（2026-12-09 晚负责人决定）：零个人信息事件快照（LeadQualified / LeadQualifiedContactsRefreshed）
     // 绝不携带任何号码型 WhatsApp 或其他号码型 IM；仅放行安全职能邮箱、表单和可证明安全的非手机公司固话。
@@ -172,11 +169,7 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
       value = canonicalizeSuppressionValue('phone', classified.e164);
     }
     if (value) {
-      add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url, {
-        ...(row.review ? { review: row.review } : {}),
-        ...(row.review_reason ? { review_reason: row.review_reason } : {}),
-        ...(row.source ? { source: row.source } : {}),
-      });
+      add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url);
     }
   }
   for (const point of input.contact_points) {

@@ -30,8 +30,8 @@ import {
  *  - 先按 suppression 同一规范化（小写、trim）canonicalize，再用确定性 `encryptPii`
  *    在 `contact_point.value`（密文）上做等值匹配——密文相等即同邮箱；
  *  - 只返回 `emailHash`（sha256(canonical)，与 DNC 端点同口径），不回传明文邮箱/姓名；
- *  - 未找到 → `found=false, state=UNKNOWN`（调用方必须 fail closed）；
- *  - 同一邮箱命中多条点时取**最强状态**（VALID > CATCH_ALL_RISKY > UNKNOWN > INVALID）——
+ *  - 未找到 → `found=false, state=UNKNOWN`，不得视为已核实的个人联系点。指定 ID 时只匹配该点。
+ *  - 未指定联系点时，同一邮箱命中多条点取最强状态（VALID > CATCH_ALL_RISKY > UNKNOWN > INVALID）——
  *    发送面对的是地址本身，任一 VALID 观测即证明地址可达；
  *  - `catchAllPolicy`：全市场按送达风险控量（默认 `mode=LIMITED`、评分 ≥40、同收件域 1 封/天、
  *    单信箱 5 封/天，env 可调或置 `OFF` 停发）；最终能否外发仍叠加 D3 法域同意门（如 DE/AT/CH/CA/AE/SA
@@ -117,7 +117,11 @@ export class ContactEligibilityService {
    * 批量查询（≤50，与 DNC 同上限）。workspace 由调用方（服务令牌端点）显式给出；
    * 查询走 withWorkspace → RLS 强制租户隔离。
    */
-  async check(workspaceId: string, emails: readonly unknown[]): Promise<ContactEligibilityResult[]> {
+  async check(
+    workspaceId: string,
+    emails: readonly unknown[],
+    target: { contactPointId?: string; hasExplicitConsent?: boolean } = {},
+  ): Promise<ContactEligibilityResult[]> {
     if (!Array.isArray(emails)) {
       invalid('OUTREACH_ELIGIBILITY_INVALID_BATCH', 'emails must be an array');
     }
@@ -126,6 +130,10 @@ export class ContactEligibilityService {
         'OUTREACH_ELIGIBILITY_BATCH_TOO_LARGE',
         `at most ${CONTACT_ELIGIBILITY_MAX_EMAILS} emails per check`,
       );
+    }
+    const point = target.contactPointId?.toLowerCase();
+    if ((target.hasExplicitConsent !== undefined && !point) || (point && emails.length !== 1)) {
+      invalid('OUTREACH_ELIGIBILITY_AMBIGUOUS_TARGET', 'a single address and a bound contact point are required');
     }
     const canonical = [...new Set(emails.map((email) => this.canonicalEmail(email)))];
     if (canonical.length === 0) return [];
@@ -179,6 +187,8 @@ export class ContactEligibilityService {
       }
     >();
     for (const row of rows) {
+      // Never use an unrelated contact's stronger state for a bound recipient.
+      if (point && row.id !== point) continue;
       const email = ciphertextToEmail.get(row.value);
       if (!email) continue; // 理论不可达：查询按密文集过滤
       const state = row.verification_state as EmailVerificationState;
@@ -208,6 +218,7 @@ export class ContactEligibilityService {
               country: hit.companyCountry,
               companyName: hit.companyName ?? '',
               isPersonalEmail,
+              hasExplicitConsent: !!point && target.hasExplicitConsent === true,
             })
           : null;
       const d3Policy: ContactEligibilityD3Policy | null = d3Decision

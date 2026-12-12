@@ -63,7 +63,7 @@ import {
 } from './web-origin';
 import { SourceDomainHealthTracker } from './source-domain-health';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
-import type { CanonicalCompany, Prisma } from '@prisma/client';
+import { Prisma, type CanonicalCompany } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
@@ -72,6 +72,12 @@ import {
   platformContactProjectionEnabled,
   projectPlatformContactsForCompany,
 } from './platform-contact-projection';
+import { ContactWrites } from './contact-write-delta';
+import { readProductIntent } from './product-intent';
+import { readSelectionMarker } from '../company/offering-selection';
+import {
+  isExploratoryOfferingRecord, normalizeCaseFoldOfferingName, offeringCoreDigest, readFrozenProductScope,
+} from '../icp/product-selection-scope';
 import { persistDiscoveredContacts } from './contact-persist';
 import {
   extractSharedStaffNumbersFromPublishedInputs,
@@ -173,6 +179,11 @@ export interface ContactDiscoveryCoreDeps {
 export type ContactDiscoveryCoreBinding = Pick<ExecutionBudgetBinding, 'authorityId' | 'scopeKey' | 'accountKey'>;
 
 export interface ContactDiscoveryCoreInput {
+  /** Optional caller-local accumulator. Never included in transport or audit records. */
+  writes?: ContactWrites;
+  /** Only trusted internal callers may pass an ICP directly. HTTP binds via a tenant lead. */
+  icpId?: string;
+  leadId?: string;
   workspaceId: string;
   companyId: string;
   /** Already stamped with actor + timestamp by the caller (HTTP path or run activity). */
@@ -275,6 +286,7 @@ function enrichDeterministicContactRoles(
 }
 
 export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClient, input: {
+  writes?: ContactWrites;
   workspaceId: string;
   company: Pick<CanonicalCompany, 'id' | 'dedupeKey' | 'name' | 'domain' | 'country' | 'attributes'>;
   adapterKey: string;
@@ -314,6 +326,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   }
   for (const batch of batches) {
     const batchRes = await persistDiscoveredContacts(tx, {
+      writes: input.writes,
       workspaceId: input.workspaceId,
       company: {
         id: input.company.id,
@@ -546,6 +559,114 @@ function extractTargetRolesFromIcp(
     : [...DEFAULT_TARGET_BUYING_ROLES];
 }
 
+/** Load the seller for the actual job or lead. No context means a generic company search,
+ * never the most recently edited profile of an unrelated product or seller. */
+export async function resolveContactSellerContext(
+  tx: Prisma.TransactionClient,
+  input: Pick<ContactDiscoveryCoreInput, 'workspaceId' | 'companyId' | 'leadId' | 'icpId'>,
+  runId?: string,
+): Promise<ContactDiscoveryContext> {
+  const { workspaceId, companyId, leadId } = input;
+  const mismatch = () => new ConflictException({
+    error: { code: 'CONTACT_DISCOVERY_SCOPE_MISMATCH', message: 'Contact discovery context is no longer available' },
+  });
+  let icpId = input.icpId;
+  let products: readonly string[] = [];
+  if (runId) {
+    const run = await tx.discoveryRun.findFirst({
+      where: { id: runId, workspaceId },
+      select: { icpId: true, executionPlanQueries: true },
+    });
+    if (!run || (icpId && run.icpId !== icpId)) throw mismatch();
+    icpId = run.icpId;
+    if (Array.isArray(run.executionPlanQueries)) {
+      const names = run.executionPlanQueries.flatMap(query =>
+        query && typeof query === 'object' && !Array.isArray(query)
+          ? readProductIntent(query.filters).confirmed_products
+          : [],
+      );
+      products = [...new Set(names)];
+    }
+  }
+  if (leadId) {
+    const lead = await tx.lead.findFirst({
+      where: { id: leadId, workspaceId, canonicalCompanyId: companyId },
+      select: { icpId: true },
+    });
+    if (!lead || (icpId && lead.icpId !== icpId)) throw mismatch();
+    icpId = lead.icpId;
+  }
+  if (!icpId) return { targetRoles: [...DEFAULT_TARGET_BUYING_ROLES] };
+  const icp = await tx.icpDefinition.findFirst({
+    where: { workspaceId, id: icpId, company: { deletedAt: null } },
+    select: {
+      companyId: true, companyAttributes: true,
+      company: { select: { name: true } },
+      roles: { select: { title: true, role: true }, orderBy: { id: 'asc' }, take: 12 },
+    },
+  });
+  if (!icp) throw mismatch();
+  // Market roles (installer, distributor, etc.) are not job titles. Keep the
+  // actual committee roles bound to this ICP, including for a frozen selection.
+  const roles = extractTargetRolesFromIcp(icp);
+  const live = await tx.offering.findMany({
+    where: { workspaceId, companyId: icp.companyId },
+    select: { id: true, name: true, description: true, attributes: true },
+  });
+  const scope = readFrozenProductScope(icp.companyAttributes, icp.companyId, live.length);
+  if (scope.sellerCompanyId !== icp.companyId || scope.selectionMode === 'unsupported_version' ||
+      scope.selectionMode === 'explicit_empty' || scope.selectionMode === 'profile_canceled') throw mismatch();
+  const selected = new Map<string, string>();
+  for (const item of scope.confirmedItems) {
+    const normalized = normalizeCaseFoldOfferingName(item.name);
+    const matches = live.filter(row => item.offeringId ? row.id === item.offeringId
+      : normalizeCaseFoldOfferingName(row.name) === normalized);
+    const row = matches[0];
+    if (!row || matches.length !== 1 || normalizeCaseFoldOfferingName(row.name) !== normalized ||
+        readSelectionMarker(row.attributes)?.selectedByUser === false || isExploratoryOfferingRecord(row) ||
+        (item.coreDigest && offeringCoreDigest({ ...row, companyId: icp.companyId }) !== item.coreDigest)) throw mismatch();
+    selected.set(normalized, row.name);
+  }
+  // A frozen plan is allowed to narrow an explicit selection. A legacy or
+  // unscoped job cannot turn a search term into a confirmed seller product.
+  if (products.length && selected.size) {
+    const keys = new Set(products.map(normalizeCaseFoldOfferingName));
+    if ([...keys].some(key => !selected.has(key))) throw mismatch();
+    products = [...keys].map(key => selected.get(key)!);
+  } else {
+    products = [...selected.values()];
+  }
+  return {
+    seller: icp.company.name,
+    ...(products.length ? { offering: products.join(' / ').slice(0, 240) } : {}),
+    targetRoles: roles,
+  };
+}
+
+const CONTACT_COMMIT_STAGE = 'contact_write_delta_v1';
+
+/** A worker can stop after writing contacts but before the L2 job's final
+ * progress update. Restore its committed delta, never recompute it from stock. */
+export async function readL2ContactDelta(
+  tx: Prisma.TransactionClient, workspaceId: string, runId: string, companyId: string,
+) {
+  const receipt = await tx.runEvent.findFirst({
+    where: { workspaceId, runId, type: 'company_enrichment_observed', AND: [
+      { payload: { path: ['stage'], equals: CONTACT_COMMIT_STAGE } },
+      { payload: { path: ['companyId'], equals: companyId } },
+    ] },
+    orderBy: { seq: 'asc' }, select: { payload: true },
+  });
+  if (!receipt) return null;
+  const delta = (receipt.payload as Prisma.JsonObject | null)?.writeDelta;
+  const keys = ['created', 'merged', 'modified', 'newChannels', 'existingOnly', 'visible'] as const;
+  if (!delta || typeof delta !== 'object' || Array.isArray(delta) ||
+      !keys.every(k => typeof delta[k] === 'number' && Number.isSafeInteger(delta[k]) && delta[k] >= 0)) {
+    throw new Error('INVALID_CONTACT_WRITE_RECEIPT');
+  }
+  return delta as unknown as import('./contact-write-delta').ContactWriteDelta;
+}
+
 export async function discoverContactsCore(
   deps: ContactDiscoveryCoreDeps,
   input: ContactDiscoveryCoreInput,
@@ -560,7 +681,7 @@ export function discoverRunContactsCore(
   input: Omit<ContactDiscoveryCoreInput, 'binding'> & { context: DiscoveryExecutionContext; l2?: L2ContactAttempt },
 ) {
   return discoverCompanyContacts(deps, input, input.workspaceId, input.context.runId, () =>
-    assertActiveDiscoveryContext(input.context, input.workspaceId), input.l2);
+    assertActiveDiscoveryContext(input.context, input.workspaceId), input.l2, input.context.runId);
 }
 
 async function discoverCompanyContacts(
@@ -570,6 +691,7 @@ async function discoverCompanyContacts(
   operationId: string,
   attest: () => unknown,
   l2?: L2ContactAttempt,
+  runId?: string,
 ) {
     const loaded = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       const company = await tx.canonicalCompany.findUnique({
@@ -604,30 +726,7 @@ async function discoverCompanyContacts(
       }
       // 单邮箱禁联仅拦发信，不拦联系人发现、样本学习与入库。
       const suppressedEmails = new Set<string>();
-      let sellerCtx: ContactDiscoveryContext = { targetRoles: [...DEFAULT_TARGET_BUYING_ROLES] };
-      if (typeof tx.icpDefinition?.findFirst === 'function') {
-        const activeIcp = await tx.icpDefinition
-          .findFirst({
-            where: { status: 'ACTIVE' },
-            orderBy: { updatedAt: 'desc' },
-            select: {
-              name: true,
-              companyAttributes: true,
-              company: { select: { name: true, summary: true } },
-              roles: { select: { title: true, role: true }, take: 12 },
-            },
-          })
-          .catch(() => null);
-        sellerCtx = {
-          ...(activeIcp?.company?.name ? { seller: activeIcp.company.name } : {}),
-          ...(activeIcp?.company?.summary
-            ? { offering: activeIcp.company.summary.slice(0, 240) }
-            : activeIcp?.name
-              ? { offering: activeIcp.name }
-              : {}),
-          targetRoles: extractTargetRolesFromIcp(activeIcp),
-        };
-      }
+      let sellerCtx = await resolveContactSellerContext(tx, input, runId);
       if (typeof (tx as { companyContactChannel?: { findMany?: unknown } }).companyContactChannel?.findMany === 'function') {
         const phoneChannels = await (tx as unknown as {
           companyContactChannel: {
@@ -1362,38 +1461,40 @@ async function discoverCompanyContacts(
       }
     }
 
-    let platformSkippedSuppressed = 0;
-    if (platformContactProjectionEnabled() && !suppressed) {
-      // S2：独立短事务执行平台联系人投影，失败隔离不影响主联系人发现持久化事务。
-      try {
-        const platformRes = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
-          if (
-            typeof tx.$queryRaw !== 'function' ||
-            typeof tx.suppressionRecord?.findMany !== 'function'
-          ) {
-            return null;
-          }
-          return projectPlatformContactsForCompany(tx, {
+    const writes = new ContactWrites();
+    const persisted = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+      let platformSkippedSuppressed = 0;
+      if (runId && l2) {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'contact-result:' + runId + ':' + input.companyId}, 0))::text AS locked`;
+        const prior = await readL2ContactDelta(tx, input.workspaceId, runId, input.companyId);
+        if (prior) {
+          const contacts = await readAndAuditContactDiscovery(tx, input);
+          return { contacts, writeDelta: prior, skippedSuppressed: 0, skippedInvalid: 0 };
+        }
+      }
+      // A savepoint isolates optional source failures while keeping successful
+      // projections, access audit and the commit receipt in one transaction.
+      if (platformContactProjectionEnabled() && !suppressed) {
+        const platformWrites = new ContactWrites();
+        await tx.$executeRaw(Prisma.sql`SAVEPOINT contact_platform_projection`);
+        try {
+          const projected = await projectPlatformContactsForCompany(tx, {
+            writes: platformWrites,
             workspaceId: input.workspaceId,
-            company: {
-              id: loaded.company.id,
-              dedupeKey: loaded.company.dedupeKey,
-              name: loaded.company.name,
-              domain: loaded.company.domain,
-              country: loaded.company.country,
-            },
+            company: loaded.company,
             includeSourceEntities: true,
             includeChannelCatalog: true,
             lawfulBasis: input.lawfulBasis,
           });
-        });
-        if (platformRes) platformSkippedSuppressed = platformRes.contactsSuppressed;
-      } catch {
-        // Fail-safe: do not abort website/adapter contact persistence when platform projection errors.
+          platformSkippedSuppressed = projected.contactsSuppressed;
+          writes.append(platformWrites);
+        } catch (error) {
+          if (isExecutionControlError(error) || isActivityCancelledError(error)) throw error;
+          await tx.$executeRaw(Prisma.sql`ROLLBACK TO SAVEPOINT contact_platform_projection`);
+          adapterDiagnostics.platformProjectionFailed = 1;
+        }
+        await tx.$executeRaw(Prisma.sql`RELEASE SAVEPOINT contact_platform_projection`);
       }
-    }
-
-    const persisted = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       // 回执按适配器分批确认（对齐 signals 阶段的 ack-split 先例，2026-10-21）：部分重试会天然
       // 出现「上一 attempt 已确认过的适配器（REPLAYED）」与「本 attempt 首次成功的适配器
       // （APPLIED）」并存在一个批次里；全部回执塞一个批次会抛 DOMAIN_ACK_MIXED_REPLAY_STATE
@@ -1409,6 +1510,7 @@ async function discoverCompanyContacts(
         // 同一 tx 内顺序 persist：后一 adapter 的 resolve 看得到前一 adapter 刚插入的行 →
         // 同一人经 resolvePersonIdentity 合并（decision_maker 的 email + CH 的 officer_id 落同一条）。
         const res = await persistContactDiscoveryAdapter(transaction, {
+          writes,
           workspaceId: input.workspaceId,
           company: loaded.company,
           adapterKey: pa.key,
@@ -1504,13 +1606,22 @@ async function discoverCompanyContacts(
         });
       }
       const contacts = await readAndAuditContactDiscovery(tx, { ...input, companyId: loaded.company.id });
+      const writeDelta = writes.summary(contacts.length);
+      if (runId && l2) {
+        await appendRunEvent(tx as never, {
+          workspaceId: input.workspaceId, runId, type: 'company_enrichment_observed',
+          payload: { stage: CONTACT_COMMIT_STAGE, companyId: input.companyId, writeDelta },
+        });
+      }
       return {
         contacts,
+        writeDelta,
         skippedSuppressed,
         skippedInvalid,
         ...(Object.keys(adapterDiagnostics).length ? { diagnostics: adapterDiagnostics } : {}),
       };
     });
+    input.writes?.append(writes);
     return persisted;
   }
 

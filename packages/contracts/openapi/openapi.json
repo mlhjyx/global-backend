@@ -4649,7 +4649,7 @@
     },
     "/api/v1/outreach/contact-eligibility": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
         "operationId": "ContactEligibilityController_check_v1",
         "parameters": [
           {
@@ -11977,8 +11977,52 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "联系人发现结果（新建联系人/联系点计数）",
+                      "description": "当前可见联系人与本次实际写入的差异",
                       "properties": {
+                        "writeDelta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "created",
+                            "merged",
+                            "modified",
+                            "newChannels",
+                            "existingOnly",
+                            "visible"
+                          ],
+                          "properties": {
+                            "created": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "本次新增的可见人员"
+                            },
+                            "merged": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "按身份归并且资料发生变化的已有人员"
+                            },
+                            "modified": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "其他发生变化的已有人员"
+                            },
+                            "newChannels": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "已有人员新增加的渠道数，不能与人数相加"
+                            },
+                            "existingOnly": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "重复观测到且业务资料不变的人员"
+                            },
+                            "visible": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "当前可读人数，包含未在本轮观测到的存量"
+                            }
+                          }
+                        },
                         "contacts": {
                           "type": "array",
                           "items": {
@@ -24672,6 +24716,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "contactPointId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "仅限一个地址，严格匹配已选联系点"
+          },
+          "hasExplicitConsent": {
+            "type": "boolean",
+            "description": "仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断"
           }
         },
         "required": [
@@ -26729,6 +26782,11 @@
       "DiscoverContactsDto": {
         "type": "object",
         "properties": {
+          "leadId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。"
+          },
           "lawfulBasis": {
             "type": "string",
             "enum": [

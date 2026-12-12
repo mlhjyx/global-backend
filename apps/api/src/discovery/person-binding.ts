@@ -713,7 +713,9 @@ export async function recordRegistryObservation(tx: Prisma.TransactionClient, ws
 export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, contactId?: string) {
   const rows = await tx.canonicalContact.findMany({
     where: { workspaceId, companyId, id: contactId },
-    select: { id: true, fullName: true, title: true, primarySourceUrl: true, contactPoints: { select: {
+    select: { id: true, fullName: true, title: true, primarySourceUrl: true,
+      department: true, seniority: true, buyingRole: true, affiliationStatus: true, roleStatus: true,
+      contactPoints: { select: {
       id: true, type: true, value: true, sourceType: true, status: true, verificationState: true,
       catchAllClass: true, verifiedAt: true, emailType: true, phoneType: true, phoneExt: true,
       verificationMethod: true, sourceUrl: true,

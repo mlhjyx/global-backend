@@ -45,13 +45,13 @@ export interface CompanyContactObservedPoint {
 export interface CompanyContactObservation {
   readonly points: readonly CompanyContactObservedPoint[];
   readonly checkedKinds: readonly CompanyContactPointKind[];
+  readonly checkedFormUrl?: string;
 }
 
 /**
  * The provider's contact paths as points. Links come from the homepage, so the link
  * kinds count as looked at only when the homepage text was complete (not cut at the
- * fetch cap); the form only when the contact page could be read, or when a complete
- * homepage links no contact page at all.
+ * fetch cap). A missing form is conclusive only on the specific page we read.
  */
 export function companyContactObservation(paths: CompanyContactPaths): CompanyContactObservation {
   const candidates: ReadonlyArray<[CompanyContactPointKind, string | null, CompanyContactSourceKind]> = [
@@ -64,9 +64,10 @@ export function companyContactObservation(paths: CompanyContactPaths): CompanyCo
   ];
   return {
     points: candidates.flatMap(([kind, value, sourceKind]) => (value ? [{ kind, value, sourceKind }] : [])),
+    ...(paths.contactFormChecked && paths.contactPage ? { checkedFormUrl: paths.contactPage } : {}),
     checkedKinds: [
       ...(paths.linksChecked ? COMPANY_CONTACT_LINK_KINDS : []),
-      ...(paths.contactFormChecked ? (['contact_form'] as const) : []),
+      ...(paths.contactFormChecked && paths.contactPage ? (['contact_form'] as const) : []),
     ],
   };
 }
@@ -362,7 +363,7 @@ export async function persistCompanyContactPoints(
         updatedBy: null,
         status: row.status,
         statusReason: row.statusReason,
-        lastSeenAt: { lte: args.seenAt },
+        lastSeenAt: revive ? { lt: args.seenAt } : { lte: args.seenAt },
       },
       data: {
         lastSeenAt: args.seenAt,
@@ -379,6 +380,7 @@ export async function persistCompanyContactPoints(
       (row) =>
         automatic(row) &&
         checkedKinds.has(row.kind) &&
+        (row.kind !== 'contact_form' || row.value === args.observation.checkedFormUrl) &&
         row.status !== 'INVALID' &&
         !observed.has(pointKey(row.kind, row.value)),
     )
@@ -395,7 +397,8 @@ export async function persistCompanyContactPoints(
         status: { not: 'INVALID' },
         lastSeenAt: { lt: args.seenAt },
       },
-      data: { status: 'INVALID', statusReason: REMOVED_FROM_SITE },
+      // A confirmed absence is also an observation. Older positive reads must not revive it.
+      data: { status: 'INVALID', statusReason: REMOVED_FROM_SITE, lastSeenAt: args.seenAt },
     });
     removed = result.count;
   }

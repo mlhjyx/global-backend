@@ -98,6 +98,11 @@ class VerifyContactPointDto {
  * development or policy-override bypass on this endpoint.
  */
 export class DiscoverContactsDto {
+  @ApiPropertyOptional({ format: 'uuid', description: '从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。' })
+  @IsOptional()
+  @IsUUID()
+  leadId?: string;
+
   @ApiPropertyOptional({
     enum: LAWFUL_BASIS_KINDS,
     description:
@@ -705,8 +710,21 @@ export class DiscoveryController {
     {
       type: 'object',
       additionalProperties: true,
-      description: '联系人发现结果（新建联系人/联系点计数）',
+      description: '当前可见联系人与本次实际写入的差异',
       properties: {
+        writeDelta: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['created', 'merged', 'modified', 'newChannels', 'existingOnly', 'visible'],
+          properties: {
+            created: { type: 'integer', minimum: 0, description: '本次新增的可见人员' },
+            merged: { type: 'integer', minimum: 0, description: '按身份归并且资料发生变化的已有人员' },
+            modified: { type: 'integer', minimum: 0, description: '其他发生变化的已有人员' },
+            newChannels: { type: 'integer', minimum: 0, description: '已有人员新增加的渠道数，不能与人数相加' },
+            existingOnly: { type: 'integer', minimum: 0, description: '重复观测到且业务资料不变的人员' },
+            visible: { type: 'integer', minimum: 0, description: '当前可读人数，包含未在本轮观测到的存量' },
+          },
+        },
         contacts: {
           type: 'array',
           items: CANONICAL_CONTACT_SCHEMA,
@@ -733,6 +751,7 @@ export class DiscoveryController {
                   note: dto.lawfulBasisNote,
                 }
               : undefined,
+            leadId: dto?.leadId,
             attemptId: dto?.attemptId,
           },
         ),

@@ -283,13 +283,13 @@ export function defaultD3OutreachPostureForCountry(countryCode: string): MarketD
       complianceTag: `${cc}:CONSENT_REQUIRED`,
     };
   }
-  if (cc === "GB") {
+  if (["GB", "UK", "KP", "IR", "SY", "CU"].includes(cc)) {
     return {
-      emailPolicy: "LEGITIMATE_INTEREST_STRICT",
+      emailPolicy: "REVIEW_REQUIRED",
       requiresArticle14Notice: true,
       requiresLiaRecord: true,
       manualOutboundWhatsappAllowed: false,
-      complianceTag: "GB:B2B_LI+ART14",
+      complianceTag: `${cc === "UK" ? "GB" : cc}:REVIEW_REQUIRED`,
     };
   }
   if (STRICT_DACH_OPT_IN_CODES.has(cc)) {

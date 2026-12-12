@@ -22,7 +22,7 @@ import type { ExecutionBroker } from '../tools/tool-contract';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
-import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
+import { discoverRunContactsCore, readL2ContactDelta } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
@@ -930,7 +930,9 @@ export function createStreamingDiscoveryActivities(deps: {
                 workspaceId: args.workspaceId,
                 runId: args.runId,
               });
-              const discovered = await discoverRunContactsCore(
+              const previous = await deps.prisma.withWorkspace(args.workspaceId, tx =>
+                readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId));
+              const discovered = previous ? { writeDelta: previous } : await discoverRunContactsCore(
                 { prisma: deps.prisma, providers: deps.providers },
                 {
                   workspaceId: args.workspaceId,
@@ -947,7 +949,7 @@ export function createStreamingDiscoveryActivities(deps: {
                   },
                 },
               );
-              contactsCreated = discovered.contacts.length;
+              contactsCreated = discovered.writeDelta.created;
               try {
                 throwIfActivityCancelled();
                 await verifyDirectlyScrapedCompanyEmails(

@@ -116,7 +116,7 @@
                 "properties": {
                   "emailPolicy": {
                     "type": "string",
-                    "enum": ["ALLOWED_WITH_FOOTER", "LEGITIMATE_INTEREST_STRICT", "CONSENT_REQUIRED"]
+                    "enum": ["ALLOWED_WITH_FOOTER", "LEGITIMATE_INTEREST_STRICT", "CONSENT_REQUIRED", "REVIEW_REQUIRED"]
                   },
                   "strictPersonalEmailConsent": { "type": "boolean" },
                   "requiresArticle14Notice": { "type": "boolean" },

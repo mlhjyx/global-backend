@@ -107,7 +107,8 @@ export type MarketRegion = "EU" | "EUROPE_NON_EU" | "NORTH_AMERICA" | "LATAM" | 
 export type MarketEmailPolicy =
   | "ALLOWED_WITH_FOOTER"
   | "LEGITIMATE_INTEREST_STRICT"
-  | "CONSENT_REQUIRED";
+  | "CONSENT_REQUIRED"
+  | "REVIEW_REQUIRED";
 
 export interface MarketD3OutreachPosture {
   readonly emailPolicy: MarketEmailPolicy;
