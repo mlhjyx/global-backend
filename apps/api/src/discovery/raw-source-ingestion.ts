@@ -412,10 +412,11 @@ function bySpecificity(
  *    parent domain of it, whatever its review status or purpose.
  * 2. Otherwise, for a public_web / model_web_search record whose source host is the
  *    record's own domain, the company-site policy.
- * 3. Otherwise none.
+ * 3. For registry_frame only, the reserved key of the exact approved dataset URL.
+ * 4. Otherwise none.
  */
 export function governingPolicy(
-  provenance: { host: string | null; hostname: string | null },
+  provenance: { host: string | null; hostname: string | null; sourceUrl?: string | null },
   providerKey: string,
   recordDomain: unknown,
   policies: readonly RawSourcePolicySnapshot[],
@@ -428,7 +429,7 @@ export function governingPolicy(
     .filter(({ key }) => key === hostname || hostname.endsWith(`.${key}`))
     .sort(bySpecificity)[0]?.policy;
   if (site) return site;
-  const fallbackDomain = fallbackSourcePolicyDomain(providerKey, host, hostname, recordDomain);
+  const fallbackDomain = fallbackSourcePolicyDomain(providerKey, host, hostname, recordDomain, provenance.sourceUrl);
   return fallbackDomain
     ? policies.find((candidate) => candidate.domain === fallbackDomain)
     : undefined;

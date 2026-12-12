@@ -1,3 +1,4 @@
+import { REGISTRY_FRAME_KEYS, registryFrameContract } from "../registry/raw-contract";
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { createHash } from "node:crypto";
 import { readDirectoryAddress } from "./directory-address-contract";
@@ -89,6 +90,7 @@ export type RawJsonRecord = Record<string, unknown>;
 
 const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> =
   Object.freeze({
+    registry_frame: REGISTRY_FRAME_KEYS,
     registry: [
       "attributes",
       "country",
@@ -1276,6 +1278,46 @@ function normalizeGooglePlacesAttributes(input: RawJsonRecord): RawJsonRecord | 
   };
 }
 
+// The query also returns importer metadata and secondary identifiers. Check
+// their shape, but keep only the primary corporate facts in the tenant Raw row.
+function normalizeRegistryFrameAttributes(input: RawJsonRecord): RawJsonRecord | null {
+  const reg = record(input.registry);
+  // Replays already carry the governed projection. Never coerce mixed shapes.
+  // The payload validator still checks every field and the source bindings.
+  if (exactKeys(input, ["registry"]) && reg && keysWithin(reg, [
+    "scheme", "reg_number", "status", "legal_form", "nace", "nace_version", "frame_key", "snapshot_id",
+  ])) return input;
+  if (!exactKeys(input, ["registry"]) || !reg || !exactKeys(reg, [
+    "scheme", "regNumber", "status", "legalForm", "nace", "naceVersion",
+    "employeeBand", "identifiers", "sourceAttributes", "frameKey", "snapshotId",
+  ])) return null;
+  const contract = registryFrameContract(reg.scheme);
+  if (!contract || reg.employeeBand !== null) return null;
+  if (reg.identifiers !== null) {
+    if (reg.scheme !== "au_abn" || !Array.isArray(reg.identifiers) || reg.identifiers.length !== 1) return null;
+    const acn = record(reg.identifiers[0]);
+    if (!acn || !exactKeys(acn, ["scheme", "value"]) || acn.scheme !== "au_acn" ||
+        typeof acn.value !== "string" || !/^[0-9]{9}$/u.test(acn.value)) return null;
+  }
+  if (reg.sourceAttributes !== null) {
+    const source = record(reg.sourceAttributes);
+    if (!source || !keysWithin(source, contract.sourceKeys) ||
+        Object.values(source).some(v => typeof v !== "string" || v.length > 120)) return null;
+  }
+  return {
+    registry: {
+      scheme: reg.scheme,
+      reg_number: reg.regNumber,
+      status: reg.status,
+      ...(reg.legalForm === null ? {} : { legal_form: reg.legalForm }),
+      ...(reg.nace === null ? {} : { nace: reg.nace }),
+      nace_version: reg.naceVersion,
+      frame_key: reg.frameKey,
+      snapshot_id: reg.snapshotId,
+    },
+  };
+}
+
 function normalizeRegistryMetadataObject(value: unknown): RawJsonRecord | undefined | null {
   const reg = record(value);
   if (!reg) return undefined;
@@ -2128,6 +2170,7 @@ const DELEGATED_ATTRIBUTE_NORMALIZERS: Readonly<
   channel_catalog: normalizeChannelCatalogAttributes,
   companies_house_registry: normalizeCompaniesHouseRegistryAttributes,
   google_places: normalizeGooglePlacesAttributes,
+  registry_frame: normalizeRegistryFrameAttributes,
   registry: normalizeRegistryAttributes,
   directory: normalizeDirectoryAttributes,
   trade_fair: normalizeTradeFairAttributes,
@@ -2259,6 +2302,7 @@ export function normalizeRawSourceProviderPayload(
       ["name", input.name],
       ["domain", input.domain],
       ["country", input.country],
+      ["region", providerKey === "registry_frame" ? input.region : undefined],
       ["industry", industry],
       ["employeeCount", employeeCount],
       ["revenueUsd", revenueUsd],

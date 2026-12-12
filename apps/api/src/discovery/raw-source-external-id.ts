@@ -24,6 +24,8 @@ export function validExternalId(providerKey: string, value: unknown, monitored =
   // An exact company observation digest can contain a long run of digits.
   if (providerKey === "trade_fair" && monitored) return /^monitored:[0-9a-f]{64}$/u.test(value);
   switch (providerKey) {
+    case "registry_frame":
+      return /^(?:au_abn:[0-9]{11}|br_cnpj:[0-9]{14})$/u.test(value);
     case "wikidata":
       return /^wikidata:Q[1-9]\d{0,15}$/u.test(value);
     case "openstreetmap":

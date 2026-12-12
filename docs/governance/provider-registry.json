@@ -27,13 +27,11 @@
         "tool_broker",
         "country_scope"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/companies-house.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/companies-house.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/companies-house.provider.spec.ts"
         }
       ]
     },
@@ -61,22 +59,31 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/website-profile/contact-paths.spec.ts",
-        "apps/api/src/discovery/providers/website-profile-contact-paths.spec.ts",
-        "apps/api/src/discovery/providers/website-profile-contact-subject.spec.ts",
-        "apps/api/src/discovery/company-contact-points.spec.ts",
-        "apps/api/src/discovery/company-contact-point.migration.spec.ts",
-        "apps/api/src/discovery/company-contact-point.postgres.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/website-profile/contact-paths.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/website-profile/contact-paths.spec.ts"
         },
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/company-contact-point.postgres.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/website-profile-contact-paths.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/website-profile-contact-subject.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/company-contact-points.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/company-contact-point.migration.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/company-contact-point.postgres.spec.ts"
         }
       ]
     },
@@ -105,13 +112,11 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/decision-maker.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/decision-maker.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/decision-maker.provider.spec.ts"
         }
       ]
     },
@@ -139,13 +144,11 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/digital-footprint.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/digital-footprint.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/digital-footprint.provider.spec.ts"
         }
       ]
     },
@@ -173,13 +176,11 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/directory.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/directory.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/directory.provider.spec.ts"
         }
       ]
     },
@@ -207,14 +208,15 @@
         "candidate_budget",
         "smtp_self"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/email-guesser.spec.ts",
-        "apps/api/src/discovery/email-guess-persist.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/email-guesser.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/email-guesser.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/email-guess-persist.spec.ts"
         }
       ]
     },
@@ -243,13 +245,11 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/verification/emailable.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/verification/emailable.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/verification/emailable.provider.spec.ts"
         }
       ]
     },
@@ -278,14 +278,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/finders/findymail.provider.spec.ts",
-        "apps/api/src/enrichment/finders/finder-pool.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/finders/findymail.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/findymail.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/finder-pool.spec.ts"
         }
       ]
     },
@@ -314,14 +315,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/finders/hunter.provider.spec.ts",
-        "apps/api/src/enrichment/finders/finder-pool.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/finders/hunter.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/hunter.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/finder-pool.spec.ts"
         }
       ]
     },
@@ -350,14 +352,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/finders/prospeo.provider.spec.ts",
-        "apps/api/src/enrichment/finders/finder-pool.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/finders/prospeo.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/prospeo.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/finder-pool.spec.ts"
         }
       ]
     },
@@ -386,14 +389,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/finders/apollo.provider.spec.ts",
-        "apps/api/src/enrichment/finders/finder-pool.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/finders/apollo.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/apollo.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/finder-pool.spec.ts"
         }
       ]
     },
@@ -422,14 +426,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/finders/pdl.provider.spec.ts",
-        "apps/api/src/enrichment/finders/finder-pool.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/finders/pdl.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/pdl.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/finders/finder-pool.spec.ts"
         }
       ]
     },
@@ -457,13 +462,11 @@
         "tool_broker",
         "identity_match_threshold"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/gleif.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/gleif.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/gleif.provider.spec.ts"
         }
       ]
     },
@@ -492,19 +495,19 @@
         "tool_broker",
         "identity_match_threshold"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/vies.provider.spec.ts",
-        "apps/api/src/adapters/vies.spec.ts",
-        "apps/api/src/tools/vies-tools.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/vies.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/vies.provider.spec.ts"
         },
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/adapters/vies.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/adapters/vies.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/tools/vies-tools.spec.ts"
         }
       ]
     },
@@ -536,18 +539,15 @@
         "per_query_call_cap",
         "api_key"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/google-places.provider.spec.ts",
-        "apps/api/src/tools/daily-call-quota.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/google-places.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/google-places.provider.spec.ts"
         },
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/tools/daily-call-quota.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/tools/daily-call-quota.spec.ts"
         }
       ]
     },
@@ -604,13 +604,11 @@
         "tool_broker",
         "country_scope"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/inpi-rne.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/inpi-rne.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/inpi-rne.provider.spec.ts"
         }
       ]
     },
@@ -639,14 +637,15 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/verification/millionverifier.provider.spec.ts",
-        "apps/api/src/enrichment/verification/verification-policy.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/verification/millionverifier.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/verification/millionverifier.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/verification/verification-policy.spec.ts"
         }
       ]
     },
@@ -674,14 +673,15 @@
         "tool_broker",
         "product_code_scope"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/openfda.provider.spec.ts",
-        "apps/api/src/intent/openfda-intent-projection.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/openfda.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/openfda.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/intent/openfda-intent-projection.spec.ts"
         }
       ]
     },
@@ -713,18 +713,15 @@
         "provider_env_switch",
         "api_subscription"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/opencorporates.provider.spec.ts",
-        "apps/api/src/adapters/opencorporates-api.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/opencorporates.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/opencorporates.provider.spec.ts"
         },
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/adapters/opencorporates-api.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/adapters/opencorporates-api.spec.ts"
         }
       ]
     },
@@ -754,13 +751,11 @@
         "provider_env_switch",
         "api_key"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/companies-house-registry.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/companies-house-registry.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/companies-house-registry.provider.spec.ts"
         }
       ]
     },
@@ -787,13 +782,11 @@
         "data_provider_status",
         "provider_env_switch"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/channel-catalog.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/channel-catalog.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/channel-catalog.provider.spec.ts"
         }
       ]
     },
@@ -820,13 +813,11 @@
         "source_policy",
         "tool_broker"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/governed-purpose.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/governed-purpose.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/governed-purpose.spec.ts"
         }
       ]
     },
@@ -855,20 +846,23 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/public-web-contacts.spec.ts",
-        "apps/api/src/discovery/providers/public-web-raw-governance.spec.ts",
-        "apps/api/src/discovery/raw-source-company-site-policy.migration.spec.ts",
-        "apps/api/src/discovery/raw-source-company-site-policy.postgres.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/public-web-contacts.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/public-web-contacts.spec.ts"
         },
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/raw-source-company-site-policy.postgres.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/public-web-raw-governance.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/raw-source-company-site-policy.migration.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/raw-source-company-site-policy.postgres.spec.ts"
         }
       ]
     },
@@ -895,14 +889,15 @@
         "data_provider_status",
         "governed_lineage_pending_local_query"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/registry-frame.provider.spec.ts",
-        "apps/api/src/discovery/provider.registry.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/registry-frame.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/registry-frame.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/provider.registry.spec.ts"
         }
       ]
     },
@@ -931,14 +926,15 @@
         "naics_scope",
         "user_pilot_authorization"
       ],
-      "test_paths": [
-        "apps/api/src/adapters/sam-api.spec.ts",
-        "apps/api/src/temporal/external-intent.activities.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/adapters/sam-api.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/adapters/sam-api.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/temporal/external-intent.activities.spec.ts"
         }
       ]
     },
@@ -967,14 +963,15 @@
         "ssrf_guard",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/email-verify.provider.spec.ts",
-        "apps/api/src/discovery/compliance/email-verification-gate.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/email-verify.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/email-verify.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/compliance/email-verification-gate.spec.ts"
         }
       ]
     },
@@ -1002,13 +999,11 @@
         "lawful_basis",
         "tool_broker"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/social-presence.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/social-presence.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/social-presence.provider.spec.ts"
         }
       ]
     },
@@ -1036,13 +1031,11 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/structured-harvest.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/structured-harvest.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/structured-harvest.provider.spec.ts"
         }
       ]
     },
@@ -1070,14 +1063,15 @@
         "tool_broker",
         "cpv_scope"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/ted.provider.spec.ts",
-        "apps/api/src/intent/ted-intent-projection.service.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/ted.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/ted.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/intent/ted-intent-projection.service.spec.ts"
         }
       ]
     },
@@ -1105,13 +1099,11 @@
         "tool_broker",
         "registered_template"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/trade-fairs.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/trade-fairs.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/trade-fairs.spec.ts"
         }
       ]
     },
@@ -1139,13 +1131,11 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/verification/truelist.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/verification/truelist.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/verification/truelist.provider.spec.ts"
         }
       ]
     },
@@ -1174,13 +1164,11 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/intent/website-watch.service.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/intent/website-watch.service.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/intent/website-watch.service.spec.ts"
         }
       ]
     },
@@ -1209,14 +1197,15 @@
         "tool_broker",
         "egress_guard"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/website-profile.provider.spec.ts",
-        "apps/api/src/discovery/website-profile/website-profile.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/website-profile.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/website-profile.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/website-profile/website-profile.spec.ts"
         }
       ]
     },
@@ -1244,14 +1233,15 @@
         "source_policy",
         "tool_broker"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/governed-purpose.spec.ts",
-        "apps/api/src/discovery/providers/wikidata-enrich.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/governed-purpose.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/governed-purpose.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/wikidata-enrich.provider.spec.ts"
         }
       ]
     },
@@ -1279,13 +1269,11 @@
         "api_credentials",
         "attempt_budget"
       ],
-      "test_paths": [
-        "apps/api/src/enrichment/verification/zerobounce.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/enrichment/verification/zerobounce.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/enrichment/verification/zerobounce.provider.spec.ts"
         }
       ]
     },
@@ -1314,13 +1302,11 @@
         "tool_broker",
         "country_scope"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/model-web-search.provider.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/providers/model-web-search.provider.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/model-web-search.provider.spec.ts"
         }
       ]
     },
@@ -1351,14 +1337,15 @@
         "artifact_subject",
         "durable_receipt"
       ],
-      "test_paths": [
-        "apps/api/src/discovery/providers/manufacturer-network.provider.spec.ts",
-        "apps/api/src/discovery/manufacturer-network.postgres.spec.ts"
-      ],
+      "test_paths": [],
       "evidence_refs": [
         {
-          "kind": "TEST_ANCHOR",
-          "path": "apps/api/src/discovery/manufacturer-network.postgres.spec.ts"
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/providers/manufacturer-network.provider.spec.ts"
+        },
+        {
+          "kind": "HISTORICAL_EVIDENCE",
+          "path": "c96815c768d8ea469f465acfc16abc1693d4923f:apps/api/src/discovery/manufacturer-network.postgres.spec.ts"
         }
       ]
     }

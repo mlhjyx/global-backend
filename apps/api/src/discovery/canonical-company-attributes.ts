@@ -649,6 +649,11 @@ function sanitizeSpecialPath(
   value: unknown,
   state: SanitizeState,
 ): { value: unknown } | null {
+  if (matchesPropertyPath(path, "registry", "snapshot_id")) {
+    // UUIDs can end with a phone-shaped digit run. Only allow this exact path and shape.
+    return { value: typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value)
+      ? value : undefined };
+  }
   if (matchesPropertyPath(path, "structured_harvest", "site_sections")) {
     const sections = sanitizeStructuredHarvestSiteSections(value);
     state.remaining -= sections ? Object.keys(sections).length : 0;
@@ -1173,6 +1178,7 @@ const TIER_TRACKED_FIELDS: ReadonlySet<string> = new Set<string>([
 
 const SOURCE_AUTHORITY_TIERS: Readonly<Record<string, number>> = Object.freeze({
   registry: 4,
+  registry_frame: 4,
   companies_house_registry: 4,
   companies_house: 4,
   ch_registry: 4,
