@@ -100,6 +100,12 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
   published: boolean;
   registryValues: string[];
   companySharedNumbers?: ReadonlySet<string>;
+  sourcePages?: readonly (string | null | undefined)[];
+  /**
+   * 仅当入参携带同一精确单人卡片的多条个人邮箱（primary + additionalEmails）时传入；
+   * 仅在同页精确同名且严格覆盖已有全部个人邮箱（含已验邮箱）时允许补挂该卡额外邮箱，绝不放宽跨卡或异箱冲突守卫。
+   */
+  sameCardEmailGroup?: readonly string[];
 }): Promise<{ hit: PersonResolveHit | null; ambiguous: boolean }> {
   const people = input.people;
   const sharedNumbers = new Set<string>();
@@ -144,8 +150,47 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     const candidate = people.find(p => p.id === contactId)!;
     const idConflict = new Set([...registryIds(candidate), ...input.registryValues]).size > 1;
     const bound = verifiedChannels(candidate);
-    const pointConflict = input.channels.some(c => bound.some(p => p.type === c.type) &&
-      !bound.some(p => sameChannel(p, c)));
+    const sameCardEmails = new Set(
+      (input.sameCardEmailGroup ?? [])
+        .map((v) => normalizedChannel('email', v))
+        .filter((v): v is string => v !== null && isPersonalMailbox(v)),
+    );
+    const incomingPages = new Set(
+      (input.sourcePages ?? [])
+        .map((page) => normalizeSourcePageKey(page))
+        .filter((v): v is string => Boolean(v)),
+    );
+    const candidatePages = personObservedPages(candidate);
+    const samePage =
+      incomingPages.size > 0 && [...incomingPages].some((page) => candidatePages.has(page));
+    const boundEmails = bound.filter((p) => p.type === 'email');
+    const candidatePersonalEmails = observedPersonalEmails(candidate);
+    const incomingNormalizedEmails = input.channels
+      .filter((c) => c.type === 'email')
+      .map((c) => normalizedChannel('email', c.value))
+      .filter((v): v is string => v !== null);
+    const canExpandVerifiedEmailWithSameCardGroup =
+      sameCardEmails.size >= 2 &&
+      samePage &&
+      normalizePersonName(candidate.fullName) === normalizePersonName(input.fullName) &&
+      boundEmails.length > 0 &&
+      boundEmails.every((be) => input.channels.some((ic) => sameChannel(be, ic))) &&
+      candidatePersonalEmails.length > 0 &&
+      candidatePersonalEmails.every((pe) => incomingNormalizedEmails.includes(pe)) &&
+      incomingNormalizedEmails.length > boundEmails.length &&
+      incomingNormalizedEmails.every((ie) => sameCardEmails.has(ie));
+    const pointConflict = input.channels.some((c) => {
+      if (!bound.some((p) => p.type === c.type) || bound.some((p) => sameChannel(p, c))) {
+        return false;
+      }
+      if (canExpandVerifiedEmailWithSameCardGroup && c.type === 'email') {
+        const normEmail = normalizedChannel('email', c.value);
+        if (normEmail && sameCardEmails.has(normEmail)) {
+          return false;
+        }
+      }
+      return true;
+    });
     const phoneExtConflict = hasPhoneExtensionConflict(
       collectIncomingPhoneExtensions(input.channels),
       observedPhoneExtensions(candidate),
@@ -170,6 +215,11 @@ export interface SameCompanyNamedResolveInput {
    * 与本公司总机或公司官方 WhatsApp 相同的号码一律不作为个人独占渠道参与冲突、占用或佐证。
    */
   companySharedNumbers?: ReadonlySet<string>;
+  /**
+   * 仅当入参携带同一精确单人卡片的多条个人邮箱（primary + additionalEmails）时传入；
+   * 仅在同页精确同名且严格覆盖已有全部个人邮箱时允许补挂该卡额外邮箱，绝不放宽通用异箱冲突守卫。
+   */
+  sameCardEmailGroup?: readonly string[];
 }
 
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -317,6 +367,11 @@ export function resolveSameCompanyNamedPerson(
         .filter((v): v is string => v !== null && isPersonalMailbox(v)),
     ),
   ];
+  const sameCardEmails = new Set(
+    (input.sameCardEmailGroup ?? [])
+      .map((v) => normalizedChannel('email', v))
+      .filter((v): v is string => v !== null && isPersonalMailbox(v)),
+  );
   const rawIncomingWhatsApps = [
     ...new Set(
       input.channels
@@ -564,10 +619,20 @@ export function resolveSameCompanyNamedPerson(
     const hasStrongCorroboration =
       sharedLinkedin || sharedXing || sharedPersonalEmail || sharedPersonalMobile || sharedWhatsApp;
 
-    // 明确不同身份证据 → 绝不合并
+    // 明确不同身份证据 → 绝不合并；仅当同页精确同名的同卡多邮箱严格超集覆盖已有全部个人邮箱时允许补挂额外邮箱
+    const sameCardEmailSupersetAllowed =
+      sameCardEmails.size >= 2 &&
+      exactSameName &&
+      samePage &&
+      sharedPersonalEmail &&
+      personPersonalEmails.length > 0 &&
+      incomingPersonalEmails.length > personPersonalEmails.length &&
+      personPersonalEmails.every((email) => incomingPersonalEmails.includes(email)) &&
+      incomingPersonalEmails.every((email) => sameCardEmails.has(email));
     const emailConflict =
       incomingPersonalEmails.length > 0 &&
       personPersonalEmails.length > 0 &&
+      !sameCardEmailSupersetAllowed &&
       !incomingPersonalEmails.every((email) => personPersonalEmails.includes(email));
     let socialProfileConflict = false;
     for (const [platform, handles] of incomingSocialHandles) {
@@ -616,9 +681,23 @@ export function resolveSameCompanyNamedPerson(
       incomingExclusiveDirectDigits.size > 0 &&
       personExclusiveDirectDigits.size > 0 &&
       !directDigitSetsOverlap(incomingExclusiveDirectDigits, personExclusiveDirectDigits);
-    const verifiedPointConflict = input.channels.some(
-      (ch) => bound.some((bp) => bp.type === ch.type) && !bound.some((bp) => sameChannel(bp, ch)),
-    );
+    const boundEmails = bound.filter((bp) => bp.type === 'email');
+    const canExpandVerifiedEmails =
+      sameCardEmailSupersetAllowed &&
+      boundEmails.length > 0 &&
+      boundEmails.every((be) => input.channels.some((ic) => sameChannel(be, ic)));
+    const verifiedPointConflict = input.channels.some((ch) => {
+      if (!bound.some((bp) => bp.type === ch.type) || bound.some((bp) => sameChannel(bp, ch))) {
+        return false;
+      }
+      if (canExpandVerifiedEmails && ch.type === 'email') {
+        const normEmail = normalizedChannel('email', ch.value);
+        if (normEmail && sameCardEmails.has(normEmail)) {
+          return false;
+        }
+      }
+      return true;
+    });
     const claimedByOther = [...claimedBy].some((id) => id !== person.id);
 
     if (

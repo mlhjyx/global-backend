@@ -175,6 +175,8 @@ export type PersonAdditionalPointType = Exclude<
 export interface StructuredPersonCard {
   readonly fullName: string;
   readonly title?: string;
+  /** 当职位来自同容器栏目/部门标题（非单人卡片显式直写）时为 true，供持久化记为 CONTEXT_INFERRED。 */
+  readonly titleFromSectionContext?: boolean;
   readonly email?: string;
   readonly phone?: string;
   readonly phoneType?: ContactPhoneType;

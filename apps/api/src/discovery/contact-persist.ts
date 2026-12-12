@@ -684,6 +684,10 @@ export async function persistDiscoveredContacts(
         const em = canonicalizeSuppressionValue('email', cand.email);
         if (em && classifyContactEmail(em).emailType !== 'role') candEmails.add(em);
       }
+      for (const extraEmail of cand.additionalEmails ?? []) {
+        const em = canonicalizeSuppressionValue('email', extraEmail);
+        if (em && classifyContactEmail(em).emailType !== 'role') candEmails.add(em);
+      }
       if (cand.linkedin) {
         const sc = normalizedChannel('linkedin', cand.linkedin);
         if (sc) candSocials.add(`linkedin:${sc}`);
@@ -1002,11 +1006,24 @@ export async function persistDiscoveredContacts(
       skippedSuppressed += 1;
       continue;
     }
+    const additionalEmails: string[] = [];
+    const seenAdditionalEmails = new Set<string>(email ? [email] : []);
+    for (const rawExtraEmail of c.additionalEmails ?? []) {
+      const extraEmail = canonicalizeSuppressionValue('email', rawExtraEmail);
+      if (!extraEmail || seenAdditionalEmails.has(extraEmail)) continue;
+      const extraDomain = canonicalizeSuppressionValue('domain', extraEmail.split('@')[1]);
+      if (args.suppressedEmails.has(extraEmail) || (extraDomain && suppressedDomains.has(extraDomain))) {
+        continue;
+      }
+      seenAdditionalEmails.add(extraEmail);
+      additionalEmails.push(extraEmail);
+    }
     // 解析前置：本公司是否已有同一人（同 companyId 内分层匹配）？
     // externalIds（待办 3：CH officer id…）→ Tier 0 精确并（同一董事跨源/跨时间稳定命中）。
     const registryValues = registryPointValues(args.adapterKey, c.externalIds);
     const channels: PersonalChannel[] = [
       ...(email ? [{ type: 'email' as const, value: email }] : []),
+      ...additionalEmails.map((value) => ({ type: 'email' as const, value })),
       ...(c.phone
         ? [
             {
@@ -1028,6 +1045,8 @@ export async function persistDiscoveredContacts(
       ...(c.xing ? [{ type: 'xing' as const, value: c.xing }] : []),
       ...additionalPoints,
     ];
+    const sameCardEmailGroup =
+      email && additionalEmails.length > 0 ? [email, ...additionalEmails] : undefined;
     const { hit: candidateHit, ambiguous } = await resolvePersonIdentity(tx, {
       people,
       workspaceId: args.workspaceId,
@@ -1036,6 +1055,12 @@ export async function persistDiscoveredContacts(
       channels,
       registryValues,
       companySharedNumbers,
+      ...(sameCardEmailGroup
+        ? {
+            sourcePages: [c.sourcePage, c.emailSourcePage],
+            sameCardEmailGroup,
+          }
+        : {}),
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
         ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain, verifiedOriginsOpt)) ||
           (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled())) ||
@@ -1090,6 +1115,7 @@ export async function persistDiscoveredContacts(
       rawLabel?: string;
     }[] = [
       { type: 'email', value: email },
+      ...additionalEmails.map((value) => ({ type: 'email', value })),
       {
         type: 'phone',
         value: c.phone,
@@ -1246,7 +1272,7 @@ export async function persistDiscoveredContacts(
                 verificationMethod:
                   c.expectedContactId && args.adapterKey === 'directory'
                     ? 'import'
-                    : c.emailOcrVerification?.method === 'smtp_rcpt'
+                    : p.value === email && c.emailOcrVerification?.method === 'smtp_rcpt'
                       ? 'smtp_rcpt'
                       : 'provider_reported',
                 ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
@@ -1288,7 +1314,7 @@ export async function persistDiscoveredContacts(
           ? { contactId: officialMatch.contactId, matchRule: officialMatch.matchRule }
           : null);
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
-    const observation = observationKey(args, c, email);
+    const observation = observationKey(args, c, email, additionalEmails);
     const sourceUrl = safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
     const profileSourceUrl = safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
     const clusterKey = computePersonClusterKey({
@@ -1336,6 +1362,7 @@ export async function persistDiscoveredContacts(
           sourcePages: [c.sourcePage, c.emailSourcePage],
           sameRunContactIds: runContactIds,
           companySharedNumbers,
+          ...(sameCardEmailGroup ? { sameCardEmailGroup } : {}),
         })
       : null;
     const effectiveHit = hit ?? namedHit;
@@ -1396,7 +1423,7 @@ export async function persistDiscoveredContacts(
           dataClass,
         },
       });
-      if (p.type === 'email' && c.emailOcrVerification) {
+      if (p.type === 'email' && p.value === email && c.emailOcrVerification) {
         // M3：OCR 阶段已完成的邮箱验证同步落事件账并推进联系点为 VALID，防止后续统一验证重复付费。
         const verification = c.emailOcrVerification;
         const cpDelegate = (tx as { contactPoint?: { findFirst?: unknown; update?: unknown } }).contactPoint;
@@ -1470,7 +1497,7 @@ export async function persistDiscoveredContacts(
           }
         }
       }
-      if (p.type === 'email' && c.emailOcrEvidence) {
+      if (p.type === 'email' && p.value === email && c.emailOcrEvidence) {
         // M4：个人邮箱的 OCR 原文属于个人数据，落库前经 PII 加密（与 field_evidence.email 同纪律）。
         const evidenceValue = {
           ...c.emailOcrEvidence,
@@ -1612,7 +1639,12 @@ export async function persistDiscoveredContacts(
   return { created, merged, skippedSuppressed, skippedInvalid, writeDelta: changes.summary() };
 }
 
-function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {
+function observationKey(
+  args: PersistDiscoveredContactsArgs,
+  c: ProviderContactRecord,
+  email?: string,
+  additionalEmails?: readonly string[],
+) {
   const parts: unknown[] = [
     'observation/v1',
     args.company.id,
@@ -1632,10 +1664,12 @@ function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactR
     c.isTargetRole,
     c.personalData,
   ];
+  const extraEmails = additionalEmails && additionalEmails.length > 0 ? additionalEmails : undefined;
   if (
     c.phoneExt ||
     c.whatsapp ||
     c.xing ||
+    extraEmails ||
     (c.additionalPhones && c.additionalPhones.length > 0) ||
     (c.additionalPoints && c.additionalPoints.length > 0)
   ) {
@@ -1645,6 +1679,7 @@ function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactR
       c.xing ?? null,
       c.additionalPoints ?? null,
       ...(c.additionalPhones && c.additionalPhones.length > 0 ? [c.additionalPhones] : []),
+      ...(extraEmails ? [extraEmails] : []),
     );
   }
   return JSON.stringify(parts);

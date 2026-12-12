@@ -189,6 +189,8 @@ export interface ProviderContactRecord {
   seniority?: string;
   department?: string;
   email?: string;
+  /** 同一人的其他已核实个人邮箱（同一精确单人卡片印有两条该员工个人邮箱时同条保留，不拆两条人）。 */
+  additionalEmails?: readonly string[];
   /** Actual source of a published email when the contact identity came from another page. */
   emailSourcePage?: string;
   /** Website-derived candidate. Never enters identity resolution or counts as verified. */

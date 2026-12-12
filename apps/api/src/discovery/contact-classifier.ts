@@ -90,6 +90,12 @@ export function isRecruitmentMailbox(value: string): boolean {
   return /(?:^|[._-])(?:hr|jobs?|careers?|recruit(?:ment|ing|er)?|bewerbung(?:en)?|karriere|vacancies|curriculum|cv|resumes?|hiring|personnel|talentacquisition)(?:$|[._-])/u.test(local);
 }
 
+/** 隐私告知受理邮箱归公司，但不向客户提供为业务联络入口。 */
+export function isPrivacyNoticeMailbox(value: string): boolean {
+  const local = value.trim().toLowerCase().split('@')[0]!.split('+')[0]!;
+  return /^aviso[._-]?(?:de[._-]?)?privacidad$/u.test(local);
+}
+
 const BUSINESS_MAILBOXES = new Set([
   'team', 'inquiries', 'orders', 'spares', 'reception', 'salesoffice', 'technical',
   'technicalsupport', 'technicalenquiries', 'customerservice', 'technicalsales', 'salesdesk',
@@ -106,6 +112,10 @@ export function classifyContactEmail(email: string): ContactEmailClassification 
   if (!match) return classification('other');
   // local-part 归一：去 +tag。
   const localPart = match[1]!.split('+')[0]!;
+  // 只匹配完整部门名。单独的 vendor、registration 或混入人名的组合仍按原规则处理。
+  if (/^(?:vendor|supplier)[._-]?registration$/u.test(localPart) ||
+      isPrivacyNoticeMailbox(email)) return classification('role');
+  if (localPart === 'logistique') return classification('support');
   // ① 整词词表（cleanEmail 口径）：sales2 / info-eu / einkauf-2 这类「职能词+数字/地区尾缀」。
   const bare = localPart.replace(TRAILING_DIGITS, '').replace(REGION_SUFFIX, '');
   const wholeWord = VOCAB_LOOKUP.get(bare);

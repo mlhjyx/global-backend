@@ -711,11 +711,19 @@ export class DecisionMakerProvider {
 
       const explicitTitle =
         cleanDiscoveredContactTitle(p.title, name) ??
-        cleanDiscoveredContactTitle(outcomeCard?.title, name);
-      const contextTitle =
-        !explicitTitle && parserVersion !== STATUTORY_PARSER_VERSION
-          ? inferTitleFromPageContext(name, text, company)
+        (!outcomeCard?.titleFromSectionContext
+          ? cleanDiscoveredContactTitle(outcomeCard?.title, name)
+          : undefined);
+      const sectionContextTitle =
+        !explicitTitle && outcomeCard?.titleFromSectionContext
+          ? cleanDiscoveredContactTitle(outcomeCard.title, name)
           : undefined;
+      const contextTitle = !explicitTitle
+        ? sectionContextTitle ??
+          (parserVersion !== STATUTORY_PARSER_VERSION
+            ? inferTitleFromPageContext(name, text, company)
+            : undefined)
+        : undefined;
       const rawTitle = explicitTitle ?? contextTitle;
 
       // N2M 方式 A：所有电话/分机/WhatsApp/IM 仅从已核对的 `outcomeCard` 挂载（绝不读 deepseek-flash `p.phone`）
@@ -889,7 +897,11 @@ export class DecisionMakerProvider {
         contentHash,
         observationRef: JSON.stringify([sourcePage, contentHash, cardParserVersion, cardIdx, channelDigest]),
         parserVersion: cardParserVersion,
-        roleStatus: cleanedTitle ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH',
+        roleStatus: !cleanedTitle
+          ? 'UNKNOWN_NEEDS_ENRICH'
+          : card.titleFromSectionContext
+            ? 'CONTEXT_INFERRED'
+            : 'CONFIRMED',
       });
     }
   }
@@ -1470,9 +1482,12 @@ export class DecisionMakerProvider {
         acquisitionMethod: isModelVerified ? 'page_model_verified' : 'page_deterministic',
         ...(p.title
           ? {
-              titleSourceMethod: isModelVerified
-                ? ('website_model_verified' as const)
-                : ('website_deterministic' as const),
+              titleSourceMethod:
+                p.roleStatus === 'CONTEXT_INFERRED'
+                  ? ('website_deterministic' as const)
+                  : isModelVerified
+                    ? ('website_model_verified' as const)
+                    : ('website_deterministic' as const),
             }
           : {}),
         identityConfidence: 90,

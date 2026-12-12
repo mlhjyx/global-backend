@@ -1,6 +1,6 @@
 import { isSafePublicHttpsUrl } from '../channels/connector/channel-manifest-drivers';
 import { classifyPhoneFactForRouting } from '../discovery/company-channel-phone-guard';
-import { isBusinessRoleMailbox, isCompanyRoleAlias, isRecruitmentMailbox } from '../discovery/contact-classifier';
+import { isBusinessRoleMailbox, isCompanyRoleAlias, isPrivacyNoticeMailbox, isRecruitmentMailbox } from '../discovery/contact-classifier';
 import { isPhoneNumberBearingChannelValue } from '../discovery/number-attribution';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
@@ -20,7 +20,7 @@ export type DeliveryCompanyChannel = {
 
 export function isCompanyMailbox(value: string, branchPage?: unknown): boolean {
   const email = canonicalizeSuppressionValue('email', value);
-  if (email !== value || value.includes('+') || isRecruitmentMailbox(value)) return false;
+  if (email !== value || value.includes('+') || isRecruitmentMailbox(value) || isPrivacyNoticeMailbox(value)) return false;
   const local = value.split('@')[0]!;
   if (
     isBusinessRoleMailbox(value) ||

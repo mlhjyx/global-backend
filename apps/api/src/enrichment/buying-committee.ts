@@ -322,7 +322,7 @@ export interface DeterministicBuyingRoleResult {
 
 function inferOtherDepartment(text: string): DeterministicContactDepartment | undefined {
   if (!text) return undefined;
-  if (/\b(?:sales|vertrieb\p{L}*|verkauf\p{L}*|commercial\p{L}*|vendite|ventas|ventes|business\s+development|key\s+account|account\s+manager|revenue|growth)\b/iu.test(text)) {
+  if (/(?:(?<!\p{L})(?:sales|vertrieb\p{L}*|verkauf\p{L}*|commercial\p{L}*|vendite|ventas|ventes|business\s+development|key\s+account|account\s+manager|revenue|growth|kinh\s+doanh|b[aá]n\s+h[aà]ng|отдел\s+продаж|продаж\p{L}*)(?!\p{L})|(?:営業|销售))/iu.test(text)) {
     return 'sales';
   }
   if (/\b(?:operations|operazioni|operaciones|betrieb\p{L}*|logistics|logistik\p{L}*|supply\s+chain|warehouse|production|produktion\p{L}*|fertigung\p{L}*|manufacturing)\b/iu.test(text)) {

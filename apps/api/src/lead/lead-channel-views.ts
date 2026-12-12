@@ -1,3 +1,4 @@
+import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import type { Prisma } from '@prisma/client';
 import {
   buildUnifiedCompanyContactMethods,
@@ -405,6 +406,7 @@ export async function loadLeadChannelViews(
             .filter(
               (p) =>
                 p.type === 'email' &&
+                !isPrivacyNoticeMailbox(p.value) &&
                 p.status !== 'INVALID' &&
                 p.verificationState !== 'INVALID' &&
                 permitsEmail(p.value) &&
