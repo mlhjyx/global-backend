@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import { hasValidDocumentClaimApprovalAudit, loadDocumentClaimBindingsInTransaction } from '../claim/document-claim-basis';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { isExcludedUnderstandingPage, siteAuthority } from '../adapters/site-links';
@@ -292,7 +293,7 @@ export class UnderstandingPreviewService {
           )),
         );
 
-        const documents = await this.loadDocumentsSummary(tx, companyId);
+        const documents = await this.loadDocumentsSummary(tx, companyId, ctx.workspaceId);
         const websiteDraft = authority && (evidenceBlocksEnabled() || company.status === 'ENRICHING' || company.status === 'REVIEW')
           ? await this.readWebsiteDraft(tx, companyId, company.website) : undefined;
 
@@ -383,6 +384,7 @@ export class UnderstandingPreviewService {
   private async loadDocumentsSummary(
     tx: Prisma.TransactionClient,
     companyId: string,
+    workspaceId: string,
   ): Promise<UnderstandingPreviewDocumentsSummary> {
     const docClient = (tx as unknown as {
       sellerDocument?: {
@@ -423,19 +425,12 @@ export class UnderstandingPreviewService {
     const filenameByDocId = new Map(rows.map((r) => [r.id, r.filename]));
     const docClaims = await tx.claim.findMany({
       where: { companyId, status: { not: 'REVOKED' }, documentClaimEvidence: { some: {} } },
-      select: {
-        id: true,
-        type: true,
-        statement: true,
-        status: true,
-        documentClaimEvidence: {
-          select: { documentId: true },
-          take: 1,
-        },
-      },
       orderBy: { createdAt: 'desc' },
       take: 30,
     });
+    // 原引用保留供审计。只有当前资料、分块和逐字引文一致才显示，已批项另验审批凭据。
+    const bindings = await loadDocumentClaimBindingsInTransaction(tx, { workspaceId, companyId }, docClaims);
+    const now = Date.now();
     return {
       total: rows.length,
       ready: rows.filter((r) => r.status === 'ready').length,
@@ -450,15 +445,18 @@ export class UnderstandingPreviewService {
         parsedMeta: this.normalizeParsedMeta(r.parsedMeta),
         createdAt: r.createdAt.toISOString(),
       })),
-      extractedClaims: docClaims.map((claim) => {
-        const docId = claim.documentClaimEvidence[0]?.documentId ?? null;
+      extractedClaims: docClaims.flatMap((claim) => {
+        const binding = bindings.get(claim.id);
+        if (!binding || claim.status === 'EXPIRED' || (claim.validUntil && claim.validUntil.getTime() <= now) ||
+            (claim.status === 'APPROVED' && !hasValidDocumentClaimApprovalAudit(claim, binding))) return [];
+        const docId = binding.documentId;
         return {
           claimId: claim.id,
           type: claim.type,
           statement: claim.statement,
           status: claim.status,
           documentId: docId,
-          filename: docId ? (filenameByDocId.get(docId) ?? null) : null,
+          filename: filenameByDocId.get(docId) ?? null,
         };
       }),
     };

@@ -83,7 +83,13 @@ export async function persistVersionedWebsiteClaims(
       const sameQuote = (claim: KnownClaim) => claim.evidence.some(evidence =>
         evidence.sourceUrl === page.url && evidence.snippet && factKey(evidence.snippet) === factKey(snippet));
       const exact = known.filter(claim => factKey(claim.statement) === factKey(fact.statement));
-      const quoted = known.filter(claim => (options.draft || homepageClaim(claim)) && sameQuote(claim));
+      // 完整抽取只复用尚未提升（confidence === null）且处于待审或已撤销状态的首页原句占位；
+      // 已被第一条结构化主张提升的首页记录（confidence !== null）不再吞掉同原句的其它独立主张。
+      const isUnpromotedHomepageDraft = (claim: KnownClaim) =>
+        homepageClaim(claim) &&
+        claim.confidence === null &&
+        (claim.status === 'NEEDS_REVIEW' || claim.status === 'REVOKED');
+      const quoted = known.filter(claim => (options.draft || isUnpromotedHomepageDraft(claim)) && sameQuote(claim));
       const matches = [...exact, ...quoted];
       if (matches.some(claim => claim.status === 'REVOKED')) continue;
 
