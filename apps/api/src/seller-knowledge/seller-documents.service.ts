@@ -584,8 +584,14 @@ export class SellerDocumentsService {
     let vector: number[];
     try {
       const embedded = await this.embeddings.embedQuery(trimmed, 'seller_document', undefined, ctx.workspaceId);
-      if (!Array.isArray(embedded) || embedded.length === 0) {
-        throw new Error('empty embedding');
+      // halfvec 最小正数为 2^-24，半个单位及以下舍入为零。零向量没有余弦距离。
+      if (
+        !Array.isArray(embedded) ||
+        embedded.length !== 1024 ||
+        Array.from(embedded).some((v) => !Number.isFinite(v) || Math.abs(v) > 65504) ||
+        !embedded.some((v) => Math.abs(v) > 2 ** -25)
+      ) {
+        throw new Error('invalid query embedding');
       }
       vector = embedded;
     } catch {
@@ -597,6 +603,38 @@ export class SellerDocumentsService {
     const candidateLimit = Math.min(Math.max(n * 4, 40), 200);
     const embedModel: string = this.embeddings.model;
     const embedVersion: string = this.embeddings.version;
+    // 两路召回共用同一范围。尾页追加会改变整份文档的修订号，按实际分块摘要
+    // 识别仍含失效事实的原文。接口返回完整分块，不能只隐藏其中一条引用。
+    const searchableChunks = Prisma.sql`
+      FROM "seller_document_chunk" c
+      JOIN "seller_document" d
+        ON d."id" = c."document_id" AND d."workspace_id" = c."workspace_id"
+      JOIN "company_profile" p
+        ON p."id" = d."company_id" AND p."workspace_id" = d."workspace_id"
+      WHERE p."deleted_at" IS NULL
+        AND c."workspace_id" = ${ctx.workspaceId}::uuid
+        AND d."company_id" = ${companyId}::uuid
+        AND d."status" = 'ready'
+        AND d."deleted_at" IS NULL
+        AND d."parse_revision" IS NOT NULL
+        AND d."content_hash" IS NOT NULL
+        AND c."seq" >= 0 AND c."seq" < d."chunk_count"
+        AND c."text" ~ '[^[:space:]]'
+        AND c."embedding" IS NOT NULL
+        AND c."embed_model" = ${embedModel}
+        AND c."embed_version" = ${embedVersion}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM "claim_document_evidence" e
+          JOIN "claim" f
+            ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
+           AND f."company_id" = e."company_id"
+          WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
+            AND e."document_id" = d."id" AND e."chunk_seq" = c."seq"
+            AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
+            AND e."chunk_text_sha256" = encode(sha256(convert_to(c."text", 'UTF8')), 'hex')
+        )
+    `;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       if (typeof tx.$executeRaw === 'function') {
         await tx.$executeRaw(Prisma.sql`SET LOCAL hnsw.iterative_scan = relaxed_order`);
@@ -608,16 +646,7 @@ export class SellerDocumentsService {
           SELECT c."id", c."document_id", d."filename", c."seq", c."text",
                  c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) AS dist,
                  c."text_tsv"
-          FROM "seller_document_chunk" c
-          JOIN "seller_document" d
-            ON d."id" = c."document_id" AND d."workspace_id" = c."workspace_id"
-          WHERE c."workspace_id" = ${ctx.workspaceId}::uuid
-            AND d."company_id" = ${companyId}::uuid
-            AND d."status" = 'ready'
-            AND d."deleted_at" IS NULL
-            AND c."embedding" IS NOT NULL
-            AND c."embed_model" = ${embedModel}
-            AND c."embed_version" = ${embedVersion}
+          ${searchableChunks}
           ORDER BY c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) ASC
           LIMIT ${candidateLimit}
         ),
@@ -625,16 +654,7 @@ export class SellerDocumentsService {
           SELECT c."id", c."document_id", d."filename", c."seq", c."text",
                  c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) AS dist,
                  c."text_tsv"
-          FROM "seller_document_chunk" c
-          JOIN "seller_document" d
-            ON d."id" = c."document_id" AND d."workspace_id" = c."workspace_id"
-          WHERE c."workspace_id" = ${ctx.workspaceId}::uuid
-            AND d."company_id" = ${companyId}::uuid
-            AND d."status" = 'ready'
-            AND d."deleted_at" IS NULL
-            AND c."embedding" IS NOT NULL
-            AND c."embed_model" = ${embedModel}
-            AND c."embed_version" = ${embedVersion}
+          ${searchableChunks}
             AND c."text_tsv" @@ plainto_tsquery('simple', ${trimmed})
           ORDER BY ts_rank_cd(c."text_tsv", plainto_tsquery('simple', ${trimmed})) DESC
           LIMIT ${candidateLimit}
@@ -652,7 +672,10 @@ export class SellerDocumentsService {
                0.7 * (1 - "dist")
              + 0.3 * ts_rank_cd("text_tsv", plainto_tsquery('simple', ${trimmed})) AS score
         FROM candidates
-        ORDER BY score DESC NULLS LAST
+        -- 排除零向量的 NaN 距离。无正向余弦且无全文匹配时不拿近邻凑数。
+        WHERE "dist" BETWEEN 0 AND 2
+          AND ("dist" < 1 OR "text_tsv" @@ plainto_tsquery('simple', ${trimmed}))
+        ORDER BY score DESC NULLS LAST, "id"
         LIMIT ${n}
       `);
     }).then((rows) =>

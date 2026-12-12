@@ -131,6 +131,37 @@ export function selectHighSignalChunks(
   return picked;
 }
 
+const BROCHURE_SECTION_NOISE = new Set([
+  '目录', '总目录', '产品目录', '产品手册', '选型手册', '选型指南', '公司概况', '企业概况',
+  '企业文化', '发展历程', '荣誉资质', '资质证书', '质量保证', '品质保证', '规格参数', '技术参数',
+  '订购信息', '安装指南', '装箱清单', '保修政策', '售后服务', '应用领域', '工程案例', '关于公司',
+  'contents', 'table of contents', 'catalog', 'catalogue', 'product catalog', 'product catalogue',
+  'company profile', 'company overview', 'company introduction', 'corporate profile', 'our company',
+  'about company', 'certifications', 'certificates', 'quality assurance', 'quality control',
+  'technical specifications', 'technical parameters', 'specifications', 'parameters',
+  'ordering information', 'order guide', 'selection guide', 'installation guide', 'packing list',
+  'warranty', 'applications', 'application areas', 'after-sales service', 'after sales service',
+]);
+
+const SECTION_PREFIX_RE =
+  /^(?:(?:chapter|section|part)\s+\d+(?:\.\d+)*\s*[:：.\-–—]?\s*|第[一二三四五六七八九十\d]+[章节部分]\s*[:：.\-–—]?\s*|\d{1,2}(?:\.\d{1,2})*\s*[、.:：\-–—]?\s+)/iu;
+
+function isBrochureNoiseProductName(rawName: string): boolean {
+  const normalized = rawName
+    .normalize('NFKC')
+    .trim()
+    .replace(/[.!。！:：]+$/u, '')
+    .replace(/\s+/gu, ' ');
+  if (isNavigationNoiseOffering(normalized)) return true;
+  if (BROCHURE_SECTION_NOISE.has(normalized.toLowerCase())) return true;
+  const withoutPrefix = normalized.replace(SECTION_PREFIX_RE, '').trim();
+  if (withoutPrefix && withoutPrefix !== normalized) {
+    if (isNavigationNoiseOffering(withoutPrefix)) return true;
+    if (BROCHURE_SECTION_NOISE.has(withoutPrefix.toLowerCase())) return true;
+  }
+  return false;
+}
+
 function cleanProducts(rawProducts: readonly SellerDocumentAiProduct[] | undefined): SellerDocumentAiProduct[] {
   if (!Array.isArray(rawProducts)) return [];
   const seen = new Set<string>();
@@ -138,7 +169,7 @@ function cleanProducts(rawProducts: readonly SellerDocumentAiProduct[] | undefin
   for (const item of rawProducts) {
     if (!item || typeof item.name !== 'string') continue;
     const name = item.name.trim().replace(/\s+/g, ' ');
-    if (name.length < 2 || name.length > 120 || isNavigationNoiseOffering(name)) continue;
+    if (name.length < 2 || name.length > 120 || isBrochureNoiseProductName(name)) continue;
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);

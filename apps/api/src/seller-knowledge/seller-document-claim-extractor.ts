@@ -16,6 +16,7 @@ import {
   validDocumentClaimStatement,
   validDocumentClaimType,
 } from '../claim/document-claim-basis';
+import { hasValidQuoteBoundaries, isClaimGroundedInQuote } from '../company/claim-evidence-grounding';
 
 export type AssistedDocumentClaimType =
   | 'certification'
@@ -109,7 +110,7 @@ const DETERMINISTIC_RULES: readonly PatternRule[] = Object.freeze([
   },
 ]);
 
-/** 在 chunkText UTF-8 字节流中精确定位 verbatim 原句并通过 S1a 字节边界验证。 */
+/** 在 chunkText UTF-8 字节流中精确定位满足词/数值边界的 verbatim 原句并通过 S1a 字节边界验证。 */
 export function locateQuoteByteRange(
   chunkText: string,
   quote: string,
@@ -119,20 +120,30 @@ export function locateQuoteByteRange(
   const chunkBytes = Buffer.from(chunkText, 'utf8');
   const quoteBytes = Buffer.from(quote, 'utf8');
   if (quoteBytes.length === 0 || minStartByte < 0 || minStartByte >= chunkBytes.length) return null;
-  const start = chunkBytes.indexOf(quoteBytes, minStartByte);
-  if (start < 0) return null;
-  const end = start + quoteBytes.length;
-  try {
-    const verified = documentClaimQuoteBytes(chunkText, start, end);
-    return {
-      quote: verified.quote,
-      quoteStartByte: start,
-      quoteEndByte: end,
-      quoteDigest: verified.quoteDigest,
-    };
-  } catch {
-    return null;
+
+  let searchFrom = minStartByte;
+  while (searchFrom < chunkBytes.length) {
+    const start = chunkBytes.indexOf(quoteBytes, searchFrom);
+    if (start < 0) return null;
+    const end = start + quoteBytes.length;
+    try {
+      const verified = documentClaimQuoteBytes(chunkText, start, end);
+      const startChar = chunkBytes.subarray(0, start).toString('utf8').length;
+      const endChar = startChar + verified.quote.length;
+      if (hasValidQuoteBoundaries(chunkText, startChar, endChar)) {
+        return {
+          quote: verified.quote,
+          quoteStartByte: start,
+          quoteEndByte: end,
+          quoteDigest: verified.quoteDigest,
+        };
+      }
+    } catch {
+      // 当前偏移未落在合法 UTF-8 边界或超出长度上限，继续向后寻找下一处出现
+    }
+    searchFrom = start + 1;
   }
+  return null;
 }
 
 interface RawSegment {
@@ -253,6 +264,22 @@ export function proposeDocumentClaimCandidates(
       continue;
     }
     const statement = normalizeStatement(suggestion.statement);
+    const quoteStartChar = Buffer.from(chunkText, 'utf8')
+      .subarray(0, located.quoteStartByte)
+      .toString('utf8').length;
+    const quoteEndChar = quoteStartChar + located.quote.length;
+    if (
+      !isClaimGroundedInQuote({
+        statement,
+        quote: located.quote,
+        contextText: chunkText,
+        quoteStartChar,
+        quoteEndChar,
+      })
+    ) {
+      droppedModelSuggestions += 1;
+      continue;
+    }
     const dedupKey = `${suggestion.type}:${located.quoteDigest}:${statement.toLowerCase()}`;
     if (seen.has(dedupKey) || candidates.length >= limit) continue;
     seen.add(dedupKey);

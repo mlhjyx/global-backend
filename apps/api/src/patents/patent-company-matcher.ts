@@ -1760,6 +1760,7 @@ function evaluateOfficialIpcNaceAlignment(
   readonly dominantShare: number;
   readonly verified: boolean;
   readonly explicitConflict: boolean;
+  readonly unresolvedSubclass?: boolean;
   readonly matchedLabels: string[];
 } {
   const rawCodes = extracted.officialIndustryCodes;
@@ -1795,6 +1796,11 @@ function evaluateOfficialIpcNaceAlignment(
   let totalWeight = 0;
   let matchedWeight = 0;
   const matchedSet = new Set<string>();
+  // 完整码仅保留高频项。跨行业小类缺大组时，保留分母，但不能据此认定命中或零交集。
+  let missingGroup = false;
+  const hasGroup = (code: string) => /^[A-H]\d{2}[A-Z]\d+\/\d+$/iu.test(code.replace(/\s+/gu, ''));
+  const needsGroup = (pref: string) =>
+    SPLIT_IPC_SUBCLASSES.has(pref) && [...ipcPrefixes].some((p) => p.startsWith(pref));
 
   const prefixMap = candidate.primaryCpcPrefixCounts;
   if (prefixMap && Object.keys(prefixMap).length > 0) {
@@ -1803,20 +1809,20 @@ function evaluateOfficialIpcNaceAlignment(
       if (!Number.isFinite(cnt) || cnt <= 0) continue;
       if (pref.length === 4 && /^[A-H][0-9]{2}[A-Z]$/u.test(pref)) {
         totalWeight += cnt;
-        if (SPLIT_IPC_SUBCLASSES.has(pref)) {
+        if (needsGroup(pref)) {
           const matchingFull = fullCodes.filter((c) =>
             c.replace(/\s+/gu, '').toUpperCase().startsWith(pref),
           );
-          if (matchingFull.length > 0) {
-            const hits = matchingFull.filter((c) =>
-              matchesOfficialIpcPrefixSet(c, ipcPrefixes),
-            );
-            if (hits.length > 0) {
-              matchedWeight += cnt * (hits.length / matchingFull.length);
-              matchedSet.add(pref);
-            }
+          if (matchingFull.length === 0 || !matchingFull.every(hasGroup)) {
+            missingGroup = true;
             continue;
           }
+          const hits = matchingFull.filter((c) => matchesOfficialIpcPrefixSet(c, ipcPrefixes));
+          if (hits.length > 0) {
+            matchedWeight += cnt * (hits.length / matchingFull.length);
+            matchedSet.add(pref);
+          }
+          continue;
         }
         if (matchesOfficialIpcPrefixSet(pref, ipcPrefixes)) {
           matchedWeight += cnt;
@@ -1831,6 +1837,10 @@ function evaluateOfficialIpcNaceAlignment(
       const clean = code.replace(/\s+/gu, '').toUpperCase();
       if (clean.length < 4 || clean.startsWith('Y')) continue;
       totalWeight += 1;
+      if (needsGroup(clean.slice(0, 4)) && !hasGroup(clean)) {
+        missingGroup = true;
+        continue;
+      }
       if (matchesOfficialIpcPrefixSet(clean, ipcPrefixes)) {
         matchedWeight += 1;
         matchedSet.add(clean.slice(0, 4));
@@ -1862,7 +1872,7 @@ function evaluateOfficialIpcNaceAlignment(
 
   const dominantShare = matchedWeight / totalWeight;
   const verified = ipcPrefixes.size > 0 && dominantShare >= MIN_DOMINANT_CPC_DOMAIN_SHARE;
-  const explicitConflict = ipcPrefixes.size > 0 && matchedWeight === 0;
+  const explicitConflict = ipcPrefixes.size > 0 && matchedWeight === 0 && !missingGroup;
   const matchedLabels = [...matchedSet]
     .sort()
     .map((sub) => `IPC_NACE:${recognizedCodes[0]}:${sub}`);
@@ -1873,6 +1883,7 @@ function evaluateOfficialIpcNaceAlignment(
     dominantShare,
     verified,
     explicitConflict,
+    unresolvedSubclass: missingGroup && matchedWeight === 0,
     matchedLabels,
   };
 }
@@ -2468,7 +2479,8 @@ export function matchCanonicalCompanyToPatentAssignees(
       };
     }
 
-    const secTechVerified = secOfficialAlignment.verified || secDirectKwHit;
+    const secTechVerified =
+      secOfficialAlignment.verified || (secDirectKwHit && !secOfficialAlignment.unresolvedSubclass);
     if (!secTechVerified) {
       return {
         status: 'REJECTED_COUNTRY_CONFLICT',
@@ -2830,7 +2842,8 @@ export function matchCanonicalCompanyToPatentAssignees(
     };
   }
 
-  const techAutoVerified = officialAlignment.verified || directKwHit;
+  const techAutoVerified =
+    officialAlignment.verified || (directKwHit && !officialAlignment.unresolvedSubclass);
 
   if (!techAutoVerified) {
     return {
@@ -2843,8 +2856,9 @@ export function matchCanonicalCompanyToPatentAssignees(
       matchedAssigneeCountries: best.candCountries,
       techOverlapDomains: techEvidenceLabels,
       nonCorporateCandidateCount: nonCorporateHits,
-      reason:
-        '缺少强技术证据（官方行业码经 IPC–NACE 对照占比 >= 30%，或产品关键词与代表专利标题/摘要直接重合 >= 2 实词），保留待核验',
+      reason: officialAlignment.unresolvedSubclass
+        ? '专利小类横跨行业，缺少区分行业所需的大组码，保留待核验'
+        : '缺少强技术证据（官方行业码经 IPC–NACE 对照占比 >= 30%，或产品关键词与代表专利标题/摘要直接重合 >= 2 实词），保留待核验',
       evidenceSource: null,
     };
   }

@@ -14,7 +14,7 @@ import {
 } from '../claim/profile-claim-drafts';
 import { resolveIndustrySelection } from './industry-selection';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
-import { lockCompanyProfile } from './understanding-state';
+import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
 
@@ -533,24 +533,14 @@ export class CompanyService {
           },
         });
       }
-      // 失败过的档案直接允许重试；从未失败的档案要防重复启动（10 分钟内的排队事件算已排队）。
-      if (company.understandingFailedAt === null) {
-        const pending = await tx.outboxEvent.findFirst({
-          where: {
-            aggregateId: companyId,
-            eventType: 'CompanyProfileCreated',
-            occurredAt: { gt: new Date(Date.now() - 10 * 60_000) },
+      // 排队时长不能证明工作流已结束。失败写回后才重新开放启动。
+      if ((await readUnderstandingState(tx, company)) === 'queued') {
+        throw new ConflictException({
+          error: {
+            code: 'UNDERSTANDING_ALREADY_PENDING',
+            message: '理解已受理，请刷新预览或通过重算核验任务状态',
           },
-          orderBy: { occurredAt: 'desc' },
         });
-        if (pending) {
-          throw new ConflictException({
-            error: {
-              code: 'UNDERSTANDING_ALREADY_PENDING',
-              message: '理解已排队或正在进行，请稍后刷新状态',
-            },
-          });
-        }
       }
       await tx.outboxEvent.create({
         data: {
@@ -566,7 +556,6 @@ export class CompanyService {
         },
       });
       // 重试已被接受：立刻清掉失败标记，让预览从 failed 变成 queued/then running。
-      // 同时恢复 10 分钟重复启动守卫——失败标记在时该守卫本来被跳过，连点会重复启动。
       const retried = await tx.companyProfile.update({
         where: { id: company.id },
         data: {
