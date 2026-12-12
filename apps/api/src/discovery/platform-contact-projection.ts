@@ -36,6 +36,7 @@ import {
   isRecruitmentMailbox,
   type ContactEmailType,
 } from './contact-classifier';
+import { ContactWrites } from './contact-write-delta';
 import { persistDiscoveredContacts } from './contact-persist';
 import { cleanPersonName, looksLikeOrganizationName } from './providers/contact-extraction';
 import { isJunkContactCandidate, isPlaceholderContact } from './providers/contact-quality-filter';
@@ -649,6 +650,7 @@ export function classifyPlatformContactsForCompany(args: {
 export async function projectNormalizedPlatformContactsToCompany(
   tx: Prisma.TransactionClient,
   args: {
+    readonly writes?: ContactWrites;
     readonly workspaceId: string;
     readonly company: {
       readonly id: string;
@@ -735,8 +737,7 @@ export async function projectNormalizedPlatformContactsToCompany(
     lawfulBasis: args.lawfulBasis,
   });
 
-  let contactsCreated = 0;
-  let contactsMerged = 0;
+  const writes = new ContactWrites();
   let contactsSuppressed = classified.suppressed;
   let companySuppressed = false;
 
@@ -751,6 +752,7 @@ export async function projectNormalizedPlatformContactsToCompany(
       .map(({ sourceType: _sourceType, ...record }) => record);
     if (batch.length === 0) continue;
     const persisted = await persistDiscoveredContacts(tx, {
+      writes,
       workspaceId: args.workspaceId,
       company: { id: company.id, dedupeKey: company.dedupeKey },
       adapterKey: sourceType,
@@ -759,8 +761,6 @@ export async function projectNormalizedPlatformContactsToCompany(
       ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
       ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
     });
-    contactsCreated += persisted.created;
-    contactsMerged += persisted.merged;
     contactsSuppressed += persisted.skippedSuppressed;
     if (persisted.suppressed) {
       companySuppressed = true;
@@ -817,9 +817,11 @@ export async function projectNormalizedPlatformContactsToCompany(
     });
   }
 
+  args.writes?.append(writes);
+  const delta = writes.summary();
   return {
-    contactsCreated,
-    contactsMerged,
+    contactsCreated: delta.created,
+    contactsMerged: delta.merged + delta.modified,
     channelsWritten,
     contactsSuppressed,
     companySuppressed,
@@ -902,6 +904,7 @@ export async function loadMatchedSourceEntityContactInputs(
 export async function projectPlatformContactsForCompany(
   tx: Prisma.TransactionClient,
   args: {
+    readonly writes?: ContactWrites;
     readonly workspaceId: string;
     readonly company: {
       readonly id: string;
@@ -961,6 +964,7 @@ export async function projectPlatformContactsForCompany(
 
   if (items.length === 0) return emptyProjectionResult(false);
   return projectNormalizedPlatformContactsToCompany(tx, {
+    writes: args.writes,
     workspaceId: args.workspaceId,
     company: args.company,
     items,

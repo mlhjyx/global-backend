@@ -51,7 +51,7 @@ export type WorkspaceExecutionBudgetRequest =
       operation: 'POST /canonical-companies/:id/discover-contacts';
       companyId: string;
       /** 每次点击联系人发现生成的幂等键；缺省时请求哈希与旧版一致。 */
-      body?: Readonly<{ attemptId: string }>;
+      body?: Readonly<{ attemptId?: string; leadId?: string }>;
     }>
   | Readonly<{
       operation: 'POST /canonical-companies/:id/guess-emails';
@@ -179,7 +179,7 @@ function requestMaterial(request: WorkspaceExecutionBudgetRequest): JsonValue {
       return {
         operation: request.operation,
         companyId: request.companyId,
-        // 仅当客户端带 attemptId 时才进入哈希，保证旧请求的账户键不变。
+        // 只对本次提供的线索和尝试标识计算哈希，兼容旧请求。
         ...(request.body === undefined
           ? {}
           : { body: request.body as JsonValue }),
@@ -346,13 +346,19 @@ export function guessEmailsExecutionBudgetRequestScope(
 /** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
 export function discoverContactsExecutionBudgetRequestScope(
   companyId: string,
-  body?: { readonly attemptId?: string },
+  body?: { readonly attemptId?: string; readonly leadId?: string },
 ): Readonly<WorkspaceExecutionBudgetScope> {
   const attemptId = body?.attemptId;
+  const leadId = body?.leadId;
   return workspaceExecutionBudgetRequestScope({
     operation: 'POST /canonical-companies/:id/discover-contacts',
     companyId,
-    ...(attemptId === undefined ? {} : { body: { attemptId } }),
+    ...(attemptId === undefined && leadId === undefined ? {} : {
+      body: {
+        ...(attemptId === undefined ? {} : { attemptId }),
+        ...(leadId === undefined ? {} : { leadId }),
+      },
+    }),
   });
 }
 

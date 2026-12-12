@@ -1,3 +1,4 @@
+import { ContactWrites, personDeltaSelect, type ContactWriteDelta } from './contact-write-delta';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
@@ -436,6 +437,8 @@ async function touchContactOnReobservation(
 }
 
 export interface PersistDiscoveredContactsArgs {
+  /** Optional accumulator spanning the adapters in this discovery attempt. */
+  writes?: ContactWrites;
   workspaceId: string;
   company: { id: string; dedupeKey: string };
   adapterKey: string;
@@ -465,7 +468,7 @@ export interface PersistDiscoveredContactsArgs {
 export async function persistDiscoveredContacts(
   tx: Prisma.TransactionClient,
   args: PersistDiscoveredContactsArgs,
-): Promise<{ created: number; merged: number; skippedSuppressed: number;
+): Promise<{ writeDelta: ContactWriteDelta; created: number; merged: number; skippedSuppressed: number;
   skippedInvalid: number;
   /** A1：公司被抑制（SUPPRESSED / suppression 命中）而整批未入库——渠道写入方必须一并放弃。 */
   suppressed?: boolean;
@@ -475,6 +478,7 @@ export async function persistDiscoveredContacts(
     assertProductDiscoveryProvenance({ providerKey: args.adapterKey, license: contact.license });
   }
 
+  const changes = new ContactWrites();
   let created = 0;
   let merged = 0;
   let skippedSuppressed = 0;
@@ -491,6 +495,7 @@ export async function persistDiscoveredContacts(
     return {
       created: 0,
       merged: 0,
+      writeDelta: changes.summary(),
       skippedSuppressed: args.contacts.length,
       skippedInvalid: 0,
       suppressed: true,
@@ -509,6 +514,7 @@ export async function persistDiscoveredContacts(
     return {
       created: 0,
       merged: 0,
+      writeDelta: changes.summary(),
       skippedSuppressed: args.contacts.length,
       skippedInvalid: 0,
       suppressed: true,
@@ -525,6 +531,9 @@ export async function persistDiscoveredContacts(
   const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(locked[0].attributes));
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
+  // The resolver mutates its roster as it processes the batch.
+  const original = new Map(people.map(person => [person.id, { ...person }] as const));
+  const touched = new Map<string, boolean>();
   const companySharedNumbers = await loadCompanySharedPhoneAndWhatsappNumbers(
     tx,
     args.workspaceId,
@@ -843,6 +852,7 @@ export async function persistDiscoveredContacts(
         for (const eq of equivalentE164PhoneValues(item.e164)) convergedE164s.add(eq);
       }
       for (const person of people) {
+        const countBefore = person.contactPoints.length;
         person.contactPoints = person.contactPoints.filter((pt) => {
           if (pt.type !== 'phone' && pt.type !== 'whatsapp' && pt.type !== 'zalo' && pt.type !== 'viber') {
             return true;
@@ -851,6 +861,7 @@ export async function persistDiscoveredContacts(
           const e164 = extractCanonicalE164FromNumberChannel(pt.type, pt.value, companyCountryHint);
           return !e164 || !equivalentE164PhoneValues(e164).some((eq) => convergedE164s.has(eq));
         });
+        if (countBefore !== person.contactPoints.length) touched.set(person.id, false);
       }
     }
   }
@@ -1264,6 +1275,7 @@ export async function persistDiscoveredContacts(
         (!c.phone || carriesChannel(officialMatch.person, { type: 'phone', value: c.phone }));
       if (hasAllChannels) {
         await promoteAndUpsertObservedPoints(officialMatch.contactId);
+        touched.set(officialMatch.contactId, true);
         runContactIds.add(officialMatch.contactId);
         merged += 1;
         continue;
@@ -1306,6 +1318,7 @@ export async function persistDiscoveredContacts(
         clusterKey,
       });
       await promoteAndUpsertObservedPoints(existingObserved.id);
+      if (!touched.has(existingObserved.id)) touched.set(existingObserved.id, false);
       runContactIds.add(existingObserved.id);
       const cached = people.find(person => person.id === existingObserved.id);
       if (cached && !cached.primarySourceUrl && profileSourceUrl) {
@@ -1574,6 +1587,7 @@ export async function persistDiscoveredContacts(
         }
       }
     }
+    touched.set(contactId, touched.get(contactId) === true || (!rosterTarget && effectiveHit?.contactId === contactId));
     runContactIds.add(contactId);
     const [updated] = await loadCompanyPeople(tx, args.workspaceId, args.company.id, contactId);
     if (updated) {
@@ -1584,7 +1598,18 @@ export async function persistDiscoveredContacts(
     if (effectiveHit?.contactId === contactId) merged += 1;
     else created += 1;
   }
-  return { created, merged, skippedSuppressed, skippedInvalid };
+  if (touched.size) {
+    const written = await tx.canonicalContact.findMany({
+      where: { workspaceId: args.workspaceId, companyId: args.company.id, id: { in: [...touched.keys()] } },
+      select: personDeltaSelect,
+    });
+    for (const person of written) {
+      changes.record(original.get(person.id), person, touched.get(person.id) === true);
+    }
+    args.writes?.append(changes);
+  }
+  // The legacy counters count observations. New callers use writeDelta instead.
+  return { created, merged, skippedSuppressed, skippedInvalid, writeDelta: changes.summary() };
 }
 
 function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {

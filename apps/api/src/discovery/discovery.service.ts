@@ -439,7 +439,7 @@ export class DiscoveryService {
   async discoverContacts(
     ctx: RequestContext,
     companyId: string,
-    opts?: { lawfulBasis?: LawfulBasis; attemptId?: string },
+    opts?: { lawfulBasis?: LawfulBasis; attemptId?: string; leadId?: string },
     compactJws?: string,
   ) {
     if (!isValidLawfulBasis(opts?.lawfulBasis)) {
@@ -460,6 +460,7 @@ export class DiscoveryService {
       identity: ctx,
       scope: discoverContactsExecutionBudgetRequestScope(companyId, {
         attemptId: opts.attemptId,
+        leadId: opts.leadId,
       }),
     });
     assertFreshExecutionBudgetBinding(binding);
@@ -469,6 +470,7 @@ export class DiscoveryService {
       {
         workspaceId: ctx.workspaceId,
         companyId,
+        leadId: opts.leadId,
         lawfulBasis: recordedBasis,
         binding,
         runPersonModelBudget,

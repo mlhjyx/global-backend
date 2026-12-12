@@ -40,6 +40,7 @@ import {
   isBusinessRoleMailbox,
   type ContactEmailType,
 } from './contact-classifier';
+import { ContactWrites } from './contact-write-delta';
 import { persistDiscoveredContacts } from './contact-persist';
 import { readDirectoryAddress, type DirectoryAddress } from './directory-address-contract';
 import {
@@ -77,6 +78,9 @@ export interface DirectoryCardDetailMaterializeResult {
   addressesWritten: number;
   contactsCreated: number;
   contactsMerged: number;
+  contactsModified: number;
+  newContactChannels: number;
+  existingOnly: number;
   channelsWritten: number;
   skippedSuppressed: number;
 }
@@ -120,6 +124,9 @@ function emptyMaterializeResult(): DirectoryCardDetailMaterializeResult {
     addressesWritten: 0,
     contactsCreated: 0,
     contactsMerged: 0,
+    contactsModified: 0,
+    newContactChannels: 0,
+    existingOnly: 0,
     channelsWritten: 0,
     skippedSuppressed: 0,
   };
@@ -444,6 +451,9 @@ export async function materializeRunDirectoryCardDetails(
       result.addressesWritten += companyRes.addressesWritten;
       result.contactsCreated += companyRes.contactsCreated;
       result.contactsMerged += companyRes.contactsMerged;
+      result.contactsModified += companyRes.contactsModified;
+      result.newContactChannels += companyRes.newContactChannels;
+      result.existingOnly += companyRes.existingOnly;
       result.channelsWritten += companyRes.channelsWritten;
       result.skippedSuppressed += companyRes.skippedSuppressed;
     } catch (error) {
@@ -471,11 +481,13 @@ export async function materializeCompanyDirectoryCardDetails(
     runId: string;
     companyId: string;
     rawRecordIds: string[];
+    writes?: ContactWrites;
     lawfulBasis?: LawfulBasis;
     policyLock?: SuppressionPolicyLockReceipt;
   },
 ): Promise<DirectoryCardDetailMaterializeResult> {
   const result = emptyMaterializeResult();
+  const writes = new ContactWrites();
   if (args.rawRecordIds.length === 0) return result;
 
   if (args.policyLock) {
@@ -1057,6 +1069,7 @@ export async function materializeCompanyDirectoryCardDetails(
       let companySuppressedDuringPersist = false;
       if (contactRecords.length > 0) {
         const persisted = await persistDiscoveredContacts(tx, {
+          writes,
           workspaceId: args.workspaceId,
           company: { id: company.id, dedupeKey: company.dedupeKey },
           adapterKey: 'directory',
@@ -1065,8 +1078,6 @@ export async function materializeCompanyDirectoryCardDetails(
           ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
           ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
         });
-        result.contactsCreated += persisted.created;
-        result.contactsMerged += persisted.merged;
         result.skippedSuppressed += persisted.skippedSuppressed;
         companySuppressedDuringPersist = persisted.suppressed === true;
       }
@@ -1102,5 +1113,12 @@ export async function materializeCompanyDirectoryCardDetails(
   }
 
   result.companiesProcessed = 1;
+  args.writes?.append(writes);
+  const delta = writes.summary();
+  result.contactsCreated = delta.created;
+  result.contactsMerged = delta.merged;
+  result.contactsModified = delta.modified;
+  result.newContactChannels = delta.newChannels;
+  result.existingOnly = delta.existingOnly;
   return result;
 }

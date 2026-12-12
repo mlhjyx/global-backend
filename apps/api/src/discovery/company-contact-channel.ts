@@ -601,6 +601,27 @@ export async function upsertCompanyContactChannels(
             canonicalizeCompanyChannelPhoneE164(rawRow, args.countryHint) === incomingPhoneE164,
         );
       }
+      // If OCR was first, a later independently attributed public number
+      // can replace the pending OCR observation. Compare the original state
+      // at write time, so this cannot undo a concurrent operator decision.
+      const oldValue = matchedLegacyOtherFormat ?? value;
+      if (existingPhoneMetaByValue.get(oldValue)?.attributionMethod === 'image_ocr_verified' &&
+          resolvedAttributionMethod && ['structured_source_api', 'json_ld_structured', 'dom_explicit_label']
+            .includes(resolvedAttributionMethod) && sourceUrl && resolveSubjectVerified(input) &&
+          input.status !== 'RISKY' && input.acquisitionMethod !== 'image_ocr_verified' &&
+          resolvedPageLocation !== 'image_ocr' && !input.preserveExistingSourceUrl) {
+        await tx.companyContactChannel.updateMany({
+          where: {
+            workspaceId: args.workspaceId, companyId: args.companyId, channel: 'phone', value: oldValue,
+            status: 'RISKY', updatedBy: null, verificationMethod: null, attributionMethod: 'image_ocr_verified',
+          },
+          data: {
+            ...attributionCreateFields, status: 'UNVERIFIED', sourceType: input.sourceType, sourceUrl,
+            acquisitionMethod: input.acquisitionMethod ?? null, subjectVerified: true,
+            rawLabel: resolvedRawLabel ?? null,
+          },
+        });
+      }
       if (matchedLegacyOtherFormat) {
         const existingMeta = existingPhoneMetaByValue.get(matchedLegacyOtherFormat);
         const upgradeLabel =
@@ -686,7 +707,8 @@ export async function upsertCompanyContactChannels(
       // 重复观测：推进 last_seen，单向升级 subjectVerified（false -> true，绝不降级），并补空 phoneType/phoneExt 与 7 项归属列。
       update: {
         lastSeenAt: seenAt,
-        ...(sourceUrl && !input.preserveExistingSourceUrl ? { sourceUrl } : {}),
+        ...(sourceUrl && !input.preserveExistingSourceUrl && input.status !== 'RISKY' &&
+          input.acquisitionMethod !== 'image_ocr_verified' ? { sourceUrl } : {}),
         ...(input.robotsStatus ? { robotsStatus: input.robotsStatus } : {}),
         ...(input.tosStatus ? { tosStatus: input.tosStatus } : {}),
         ...(subjectVerified ? { subjectVerified: true } : {}),

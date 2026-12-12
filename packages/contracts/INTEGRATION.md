@@ -38,7 +38,7 @@
 | **5. 资格判断** | `POST /icps/{icpId}/qualify` 触发评分；`GET /icps/{icpId}/lead-queues` 查各队列计数；`GET /leads` 与 `GET /leads/{leadId}` 查明细和评分依据 | 队列区分 `recommended`、`needs_review`、`rejected`、`suppressed`、`sanctions_hold`；人工复核走 `/judgment-reviews/*` |
 | **6. 联系人补强** | `POST /canonical-companies/{id}/discover-contacts`、`POST /canonical-companies/{id}/enrich-contacts` 或 `POST /canonical-companies/{id}/guess-emails`；邮箱核验 `POST /contact-points/{pointId}/verify` | 发送前确认联系点状态为 `VALID`，`CATCH_ALL_RISKY` 经 `/outreach/contact-eligibility` 评分门槛后按全市场统一的送达风险控量放行（默认同收件域 1 封/天、单信箱 5 封/天，叠加 3% 退信熔断），`UNKNOWN` / `INVALID` 不放行 |
 | **7. 人工采纳** | `POST /leads/{leadId}/accept` 采纳并触发 `LeadQualified` 事件；`POST /leads/{leadId}/reject` 拒绝；`GET /leads/{leadId}/package` 读取交付包 | 命中制裁暂扣的线索需先经 `POST /leads/{leadId}/sanctions-review` 复核；名单陈旧或索引未就绪时采纳返回 `409 SANCTIONS_LIST_STALE`，稍后重试；交付包 `sanctions.status` 是当前核验状态，`historical_clear` / `historical_false_positive` 只是采纳时的历史证据，不代表当前放行。跟进结果由 SaaS 出箱以 `outcome_dispatch` 服务主体经 `POST /icps/outcomes/outreach/v2` 回传（旧 v1 `POST /icps/outcomes/outreach` 已退役）；`POST /leads/{leadId}/outcomes` 用于线索级结果登记 |
-| **8. 触达避让与退信** | 发送前调用 `POST /outreach/contact-eligibility` 与 `POST /outreach/dnc/check`；全局禁联写入 `POST /outreach/dnc/suppress`；投递退信回写 `POST /contact-points/{pointId}/bounce-events` | `contact-eligibility`、`dnc/suppress` 和 `bounce-events` 使用 `x-service-token`；`dnc/check` 需 Bearer 用户令牌与 `compliance:manage`。查询失败或不允许发送时，发送端保守拦截，同时核对 SaaS 自身的退订记录 |
+| **8. 触达避让与退信** | 发送前调用 `POST /outreach/contact-eligibility` 与 `POST /outreach/dnc/check`；本空间退订和投诉写入 `POST /outreach/dnc/workspace/suppress-service`，平台硬退信写入 `POST /outreach/dnc/suppress`；投递退信回写 `POST /contact-points/{pointId}/bounce-events` | `contact-eligibility`、`dnc/workspace/suppress-service`、`dnc/suppress` 和 `bounce-events` 使用 `x-service-token`；`dnc/check` 需 Bearer 用户令牌与 `compliance:manage`。查询失败或不允许发送时，发送端保守拦截，同时核对 SaaS 自身的退订记录 |
 
 运营与数据源状态查询入口包括 `GET /data-providers`、`/source-channels/*`、`GET /ops/provider-health`，工作空间整空间清理走内部接口 `POST /internal/workspaces/{id}/purge`。
 
@@ -86,7 +86,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 1. **拉取**：调用 `GET /events` 按游标拉取待处理事件，按 `event_id` 幂等落入消费方收件箱（at-least-once 语义，重复送达必须安全忽略）。
 2. **按版本解析**：根据 `schema_version` 解析 payload。当前 `LeadQualified` 生产者写入 [v2](events/payloads/lead-qualified.v2.schema.json)，消费端需保留对历史 [v1](events/payloads/lead-qualified.v1.schema.json) 的兼容读取。
-3. **业务投影后确认**：业务投影落库后再调用 `POST /events/ack`；需要排查投递状态时可查 `GET /events/{eventId}/ack-status`。
+3. **持久入箱后确认**。SaaS 对新入箱的待处理事件先尝试投影，再按页调用 `POST /events/ack`。同空间重复件和已入箱的隔离件也可确认，归属无法确认的事件不 ACK。ACK 失败保留游标以便重拉。查 `GET /events/{eventId}/ack-status` 只能确认投递进度。交付须按空间和事件核对 SaaS 的 `event_inbox.projection_status`（`PENDING` 待处理、`QUARANTINED` 隔离、空值无投影证明），即使 `APPLIED` 也需另查合格线索、跟进挂接和实际可见性。
 4. **可选 Webhook 推送**：启用推送通道时，按 [WEBHOOK.md](events/WEBHOOK.md) 校验 HMAC 签名和时间戳窗口。
 
 ## 限额、异常与兼容约束
@@ -94,3 +94,9 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 - **技术限额**：单次寻源查询数、公司处理量、调用速率和超时上限由 [execution-limits](../../apps/api/src/execution-limits/) 控制；超限或上游异常按 `error.code` 处理。
 - **模型上游不可用**：模型返回截断、过滤或网关 429/5xx 时，接口可返回 `502 MODEL_UPSTREAM_UNUSABLE` 并在 `details.reasonCode` 中给出原因码；重试前先读回当前资源状态，避免重复创建。
 - **契约演进**：SaaS 客户端使用的操作登记在 `gain-saas` 仓的 `packages/engine-client/used-operations.json`。下线或变更接口的顺序见 [契约包说明](README.md#变更与兼容性检查)。
+
+## 接手与恢复
+
+[禁联控制器](../../apps/api/src/outreach/outreach-dnc.controller.ts) 的平台接口只为 `hard_bounce` 和 `bounce` 写跨空间记录。旧客户端提交退订、投诉等原因可能收到 `suppressed=true`，平台表不会新增记录，仍须核对本空间回写。换人时以当前联系人和发送前复查为准，历史交付包不能放行。
+
+按[运行核对清单](../../docs/backend/recovery-checks.md)核对版本、恢复和业务产出。SaaS 侧见同版本配套仓的 `docs/engineering/worker-operations.md`。

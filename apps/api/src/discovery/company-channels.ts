@@ -1266,6 +1266,13 @@ export async function loadCompanyContactChannels(
     if (row.channel !== 'phone' || row.status === 'VALID' || !row.companyId) return row;
     const norm = canonicalizeSuppressionValue('phone', row.value) ?? row.value.trim();
     if (!norm || !pendingPhoneKeys.has(`${row.companyId}\n${norm}`)) return row;
+    // A single row represents the normalized number. Pending image evidence
+    // must not displace independently attributed text or structured evidence.
+    // This preserves UNVERIFIED, never grants verification or permission to call.
+    if (row.status === 'UNVERIFIED' && row.subjectVerified === true && row.sourceUrl &&
+        row.acquisitionMethod !== 'image_ocr_verified' && row.pageLocation !== 'image_ocr' &&
+        ['structured_source_api', 'json_ld_structured', 'dom_explicit_label', 'operator_manual']
+          .includes(row.attributionMethod ?? '')) return row;
     return {
       ...row,
       review: CONTACT_IMAGE_OCR_REVIEW_STATUS,
