@@ -13,7 +13,7 @@ import {
   ProviderCompanyRecord,
   SourceClass,
 } from '../provider-contract';
-import type { TedAwardNotice } from '../../adapters/ted-api';
+import { mapTedWinners, sharedTedCountry, type TedAwardNotice } from '../../adapters/ted-api';
 import type { TedSearchInput, TedSearchOutput } from '../../tools/source-tools';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import { companyIdentity, normalizeDomain } from '../identity';
@@ -30,7 +30,7 @@ import {
 import { buildTedBuyerContactBundle } from '../tender-regulatory-contacts';
 import { classifyTedAwardWinner } from './ted-role-classifier';
 
-const PARSER_VERSION = 'ted/v1';
+const PARSER_VERSION = 'ted/v3';
 const NOTICE_DETAIL_BASE = 'https://ted.europa.eu/en/notice/-/detail/';
 // CC BY 4.0 / 2011/833/EU：绿事实可商用但**署名是 license 义务，不可省**（spec §3.1）。
 const TED_ATTRIBUTION = 'Source: TED — © European Union; reused under CC BY 4.0';
@@ -223,7 +223,9 @@ const TED_RELATIONSHIPS_MAX = 50;
 const TED_RELATIONSHIPS_MAX_BUYERS_WHEN_TRUNCATED = 10;
 /** TED 名称里的排版标点换成 ASCII 等价（STRUCTURED_TOKEN 不收 ’ – —）。 */
 const TED_NAME_PUNCTUATION: ReadonlyArray<readonly [RegExp, string]> = [
-  [/[’‘“”"]/gu, "'"],
+  [/[„‟“”"«»]/gu, ' '],
+  [/^[‘‚‛]([^’‘]+)[’‘]/u, '$1 '],
+  [/[’‘‚‛]/gu, "'"],
   [/[–—]/gu, '-'],
   [/\p{Cc}/gu, ' '],
 ];
@@ -234,12 +236,6 @@ export function normalizeTedCompanyName(raw: string): string {
   name = name.replace(/\s+/gu, ' ').trim();
   const words = name.split(' ');
   return words.length > 16 ? words.slice(0, 16).join(' ') : name;
-}
-
-function tedIdentifier(raw?: string): string | undefined {
-  const value = raw?.trim();
-  if (!value) return undefined;
-  return /^[\p{L}\p{N}][\p{L}\p{N} ._:/-]{0,79}$/u.test(value) ? value : undefined;
 }
 
 function dedupeCapped(values: readonly string[] | undefined): string[] | undefined {
@@ -315,24 +311,33 @@ export function mapNoticeToRecords(
   const lotTitles = includeExtended ? dedupeCapped(notice.lotTitles) : undefined;
   const lotDescriptions = includeExtended ? dedupeCapped(notice.lotDescriptions) : undefined;
 
-  const buyerRelationships = notice.buyerNames.map((name, idx) => {
-    const iso2 = toAlpha2(notice.buyerCountries[idx]);
-    return prune({ role: 'buyer', name: name.trim(), country: iso2 });
+  const buyerCountry = toAlpha2(sharedTedCountry(notice.buyerNames, notice.buyerCountries));
+  const buyerRelationships = notice.buyerNames.map(name =>
+    prune({ role: 'buyer', name: name.trim(), country: buyerCountry }),
+  );
+  // 历史 ted-search/v1 回放可能仍带有按位置错配的字段，先统一复核再生成关系和公司。
+  const winners = mapTedWinners({
+    'winner-name': notice.winners.map(w => w.name),
+    'winner-country': notice.winners.some(w => w.country) ? notice.winners.map(w => w.country) : undefined,
+    'winner-identifier': notice.winners.map(w => w.identifier),
+    'winner-internet-address': notice.winners.map(w => w.internetAddress),
+    'winner-city': notice.winners.map(w => w.city),
+    'winner-size': notice.winners.map(w => w.size),
   });
-  const winnerRelationships = notice.winners
+  const winnerRelationships = winners
     .filter((w) => w.name.trim())
     .map((w) =>
       prune({
         role: 'winner',
         name: normalizeTedCompanyName(w.name),
         country: toAlpha2(w.country),
-        identifier: tedIdentifier(w.identifier),
+        identifier: w.identifier,
       }),
     );
 
   const records: ProviderCompanyRecord[] = [];
-  for (let i = 0; i < notice.winners.length; i += 1) {
-    const w = notice.winners[i]!;
+  for (let i = 0; i < winners.length; i += 1) {
+    const w = winners[i]!;
     if (!w.name.trim()) continue;
     const normalizedName = normalizeTedCompanyName(w.name);
     if (isNonCommercialBuyerName(normalizedName)) continue;
@@ -343,7 +348,7 @@ export function mapNoticeToRecords(
       cpvCodes: notice.cpvCodes,
       noticeType: notice.noticeType,
     });
-    const idValue = tedIdentifier(w.identifier);
+    const idValue = w.identifier;
     const country = toAlpha2(w.country);
     const selfRelation = prune({
       role: 'winner',
@@ -400,7 +405,7 @@ export function mapNoticeToRecords(
         sourceUrl: notice.publicationNumber ? `${NOTICE_DETAIL_BASE}${notice.publicationNumber}` : NOTICE_DETAIL_BASE,
         fetchedAt: now,
         contentHash: createHash('sha256')
-          .update(`ted:${notice.publicationNumber ?? ''}:${w.name}:${w.identifier ?? ''}`)
+          .update(`ted:${notice.publicationNumber ?? ''}:${w.name}:${idValue ?? ''}`)
           .digest('hex'),
         parserVersion: PARSER_VERSION,
       },

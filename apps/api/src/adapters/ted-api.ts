@@ -7,7 +7,7 @@
  *  - `POST https://api.ted.europa.eu/v3/notices/search`，body 严格拒未知顶层键；排序写进 query 串。
  *  - expert query：`field OP value ... SORT BY field [DESC]`；日期用相对函数 `today(-N)`（首选）。
  *  - `limit≤250`；超 1.5 万走 `paginationMode:"ITERATION"` 滚动（token 原样回传，query 全程不变）。
- *  - 多语言对象（winner-name/buyer-name/buyer-city/notice-title/title-lot/description-lot）按 lang key 解包（eng 优先）；**缺键即省略 → 当 null**。
+ *  - 多语言对象（winner-name/buyer-name/buyer-city/notice-title/title-lot/description-lot）按 lang key 解包（组织名优先完整语言，同等覆盖 eng 优先）；**缺键即省略 → 当 null**。
  *  - 无限流响应头 → WAF 以 429/403/CAPTCHA 出现 → 自限 ~1 req/s + 4xx 退避。
  *
  * 合规：官方 REST（不爬），绿事实（公司/组织/CPV/日期）可商用但带 CC BY 4.0 署名义务（§3.1）。
@@ -17,6 +17,7 @@
  *  - 采购方邮箱经联系人发现适配器按性质分流写入联系人层或公司渠道（source_type='tender'），不混入 Raw 公司表。
  */
 
+import { isSafeTedNationalIdentifier } from '../discovery/raw-source-field-contract';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
 import { normalizeTedProductTerms } from './ted-product-terms';
 
@@ -193,25 +194,10 @@ function clause(field: string, values: string[]): string {
 
 /**
  * 一条原始 notice（按 field 名投影的对象）→ 归一 TedAwardNotice。
- * 多语言解包 eng 优先；缺键当 null；winner-* 按位或单中标方安全归属（绝不跨公司错配）。
+ * TED Search 的各数组独立聚合，等长也不能用下标关联（如 864078-2026）。
  */
 export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
-  const names = unpackMultilang(raw['winner-name']);
-  const countries = asStringArray(raw['winner-country']);
-  const identifiers = asStringArray(raw['winner-identifier']);
-  const urls = asStringArray(raw['winner-internet-address']);
-  const cities = unpackMultilang(raw['winner-city']);
-  const sizes = asStringArray(raw['winner-size']);
-
-  const uniqueWinnerCount = new Set(names.map((n) => n.trim().toLowerCase()).filter(Boolean)).size;
-  const winners: TedWinner[] = names.map((name, i) => ({
-    name,
-    country: attributePerWinner(countries, names.length, uniqueWinnerCount, i, true),
-    identifier: attributePerWinner(identifiers, names.length, uniqueWinnerCount, i),
-    city: attributePerWinner(cities, names.length, uniqueWinnerCount, i),
-    internetAddress: attributePerWinner(urls, names.length, uniqueWinnerCount, i),
-    size: attributePerWinner(sizes, names.length, uniqueWinnerCount, i),
-  }));
+  const winners = mapTedWinners(raw);
 
   const totalValue = firstNumber(raw['total-value']);
   const totalValueCurrency = firstString(raw['total-value-cur']);
@@ -233,7 +219,7 @@ export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
     ...(noticeTitle ? { noticeTitle } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
-    buyerNames: unpackMultilang(raw['buyer-name']),
+    buyerNames: preferredNames(languageGroups(raw['buyer-name'])),
     buyerCountries: asStringArray(raw['buyer-country']),
     ...(buyerCities.length ? { buyerCities } : {}),
     ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),
@@ -242,28 +228,70 @@ export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
   };
 }
 
-/**
- * 中标方数组字段归属（身份安全，绝不跨公司错配）：
- *  - 数组长度 == winner-name 长度 → 按位对齐；
- *  - 全部 winner-name 实际为同一家公司（如多标段重复出现同一中标方 `['WARBUD S.A.', 'WARBUD S.A.']`）且字段数组为单值/单一去重值 → 取首值；
- *  - 若允许同国别唯一归属（`allowSingleDistinctAcrossWinners`，仅用于 `winner-country`）：
- *    数组去重后仅剩 1 个值（例如全标段中标方同属 `ROU`），也可安全归属；
- *  - 其余（多家不同中标方且数组长度不一致）→ 宁缺勿错，返回 undefined。
- */
-function attributePerWinner(
-  values: string[],
-  winnerCount: number,
-  uniqueWinnerCount: number,
-  i: number,
-  allowSingleDistinctAcrossWinners = false,
-): string | undefined {
-  if (!values.length) return undefined;
-  if (values.length === winnerCount) return values[i]?.trim() || undefined;
-  if (uniqueWinnerCount === 1 || allowSingleDistinctAcrossWinners) {
-    const distinct = dedupeNonEmpty(values);
-    if (distinct.length === 1) return distinct[0];
+/** 保留所有语言用于判断归属，避免只看英文时把多家公司误判成一家。 */
+function languageGroups(value: unknown): unknown[][] {
+  if (!value || Array.isArray(value) || typeof value !== 'object') return [asValues(value)];
+  return Object.entries(value)
+    .sort(([a], [b]) => languageRank(a) - languageRank(b))
+    .map(([, group]) => asValues(group));
+}
+
+function languageRank(key: string): number {
+  const rank = LANG_PREFERENCE.indexOf(key);
+  return rank < 0 ? LANG_PREFERENCE.length : rank;
+}
+
+function asValues(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [value];
+}
+
+function uniqueFact(values: unknown[]): string | undefined {
+  const first = values[0];
+  if (typeof first !== 'string' || !first.trim()) return undefined;
+  return values.every(v => typeof v === 'string' && v.trim() === first.trim()) ? first.trim() : undefined;
+}
+
+/** 取覆盖名称最多的语言，避免将同一组织的译名物化为额外公司。 */
+function preferredNames(groups: unknown[][]): string[] {
+  let best: string[] = [];
+  let coverage = 0;
+  for (const group of groups) {
+    const names = group.filter((v): v is string => typeof v === 'string' && !!v.trim());
+    const count = new Set(names.map(name => name.trim())).size;
+    if (count > coverage) {
+      best = names;
+      coverage = count;
+    }
   }
-  return undefined;
+  return best;
+}
+
+/** 只认覆盖所有不同名称且一致的共同国别，绝不按位置归属。 */
+export function sharedTedCountry(names: readonly unknown[], countries: unknown[]): string | undefined {
+  const distinctNames = new Set(names.map(v => typeof v === 'string' ? v.trim() : ''));
+  if (!distinctNames.size || distinctNames.has('') || countries.length < distinctNames.size) return undefined;
+  return uniqueFact(countries);
+}
+
+export function mapTedWinners(raw: Record<string, unknown>): TedWinner[] {
+  const groups = languageGroups(raw['winner-name']);
+  const names = preferredNames(groups);
+  const allNames = groups.flat();
+  const country = sharedTedCountry(allNames, asValues(raw['winner-country']));
+  if (!uniqueFact(allNames) || (raw['winner-country'] != null && !country)) {
+    return names.map(name => ({ name, country }));
+  }
+
+  // 在持久化查询结果之前使用 Raw 的同一守卫，不拼接或纠正疑似电话号码。
+  const identifier = uniqueFact(asValues(raw['winner-identifier']));
+  const common = {
+    country,
+    identifier: isSafeTedNationalIdentifier(identifier) ? identifier : undefined,
+    internetAddress: uniqueFact(asValues(raw['winner-internet-address'])),
+    city: uniqueFact(languageGroups(raw['winner-city']).flat()),
+    size: uniqueFact(asValues(raw['winner-size'])),
+  };
+  return names.map(name => ({ name, ...common }));
 }
 
 /**
@@ -350,7 +378,7 @@ export function mapContractNotice(raw: Record<string, unknown>): TedContractNoti
     ...(noticeTitle ? { noticeTitle } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
-    buyerNames: unpackMultilang(raw['buyer-name']),
+    buyerNames: preferredNames(languageGroups(raw['buyer-name'])),
     buyerCountries: asStringArray(raw['buyer-country']),
     ...(buyerCities.length ? { buyerCities } : {}),
     ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),

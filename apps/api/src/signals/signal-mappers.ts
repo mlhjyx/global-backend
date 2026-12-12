@@ -1,4 +1,4 @@
-import type { TedContractNotice } from '../adapters/ted-api';
+import { sharedTedCountry, type TedContractNotice } from '../adapters/ted-api';
 import { OPENFDA_LICENSE, type Fda510kClearance } from '../adapters/openfda-api';
 import type { SamSourcesSought } from '../adapters/sam-api';
 import { companyIdentity } from '../discovery/identity';
@@ -83,7 +83,7 @@ export type MapOutcome = { row: SignalDraft; skip?: undefined } | { row?: undefi
 export function mapTedNotice(n: TedContractNotice, observedAt: Date): MapOutcome {
   const name = n.buyerNames[0]?.trim();
   if (!name) return { skip: 'no_buyer' };
-  const country = toAlpha2(n.buyerCountries[0]);
+  const country = toAlpha2(sharedTedCountry(n.buyerNames, n.buyerCountries));
   if (!country) return { skip: 'no_country' };
   const occurredAt = n.publicationDateIso ? new Date(n.publicationDateIso) : undefined;
   if (!occurredAt || !Number.isFinite(occurredAt.getTime())) return { skip: 'no_date' };
