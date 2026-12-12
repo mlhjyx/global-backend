@@ -341,8 +341,13 @@ export interface SentenceSpan {
  * 不误切小数点（如 `0.5 mbar`、`EUR 18.50`）或缩写。
  */
 export function splitSentencesWithOffsets(text: string): SentenceSpan[] {
+  // Generated drafts and HTTP inputs share the same bound. Never truncate
+  // a draft before checking it or trust a caller-supplied length property.
+  if (typeof text !== 'string' || text.length > 20_000) {
+    throw new RangeError('CONTENT_EVIDENCE_TEXT_INVALID');
+  }
   const spans: SentenceSpan[] = [];
-  const len = text.length;
+  const len = Math.min(text.length, 20_000);
   let segStart = 0;
 
   const pushTrimmed = (rawStart: number, rawEnd: number) => {
