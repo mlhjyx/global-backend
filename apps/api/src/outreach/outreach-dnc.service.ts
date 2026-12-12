@@ -421,6 +421,29 @@ export class OutreachDncService {
     });
   }
 
+  /** The internal messaging path only needs a stop bit. It must not
+   * expose the suppression list, reasons, owners, or another workspace's data. */
+  async isWhatsAppSuppressed(workspaceId: string, phoneE164: string): Promise<boolean> {
+    const phone = this.canonicalChannelValue('phone', phoneE164);
+    const whatsapp = this.canonicalChannelValue('whatsapp', phoneE164);
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId }, select: { id: true },
+      });
+      if (!workspace) {
+        throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: 'workspace not found' } });
+      }
+      const match = await tx.suppressionRecord.findFirst({
+        where: {
+          workspaceId, revokedAt: null,
+          OR: [{ type: 'phone', value: phone }, { type: 'whatsapp', value: whatsapp }],
+        },
+        select: { id: true },
+      });
+      return match !== null;
+    });
+  }
+
   /** 多通道外联前禁联检查（email / phone / whatsapp），仅计入未撤回本空间记录与全局硬退信。 */
   async checkChannels(
     workspaceId: string,
