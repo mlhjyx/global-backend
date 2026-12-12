@@ -61,3 +61,9 @@ node --import tsx apps/api/scripts/measurement-rollup.mts --backfill-days 180
 
 - 工作流已在客户 Worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows.ts` 导出），但未加入 `SweepSchedulerService` 自动定时调度。
 - 运维按需使用上面的本地命令手动运行汇总或回填。
+
+### 来源指标返回 42501 时
+
+客户 Worker 使用受限的 `runtime_customer_worker_ops` 角色。T1-008、T1-009 和 T1-011 查询原始记录时，行级策略会同时检查 `raw_source_governance_disposition`。需要能读取受限行的 `workspace_id`、`raw_record_id`、`effect` 三列，才能在所有空间排除受处理限制的记录。只给列权限却缺行策略会漏掉限制。禁止通过关闭行级隔离或改用超级用户来修复 Worker。
+
+出现部分失败时先查迁移 `20261213033000_measurement_disposition_read` 及进程角色，再按原窗口核对三项执行结果。日表和周表有值只能证明已有汇总，不能据此判断最近一次后台执行全部成功。
