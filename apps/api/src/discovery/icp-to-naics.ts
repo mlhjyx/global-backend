@@ -9,6 +9,11 @@ const US_MARKET: ReadonlySet<string> = new Set([
   'us', 'usa', 'united states', 'united states of america', 'america', '美国', '美国市场', 'u.s.', 'u.s.a.',
 ]);
 
+/** 目标市场里是否明确写了美国（查询计划阶段的 NAICS 精修只对明确面向美国的 ICP 发起）。 */
+export function includesUsMarket(targetCountries: readonly string[]): boolean {
+  return targetCountries.some((t) => typeof t === 'string' && US_MARKET.has(t.trim().toLowerCase()));
+}
+
 /** resolveIcpToNaics 依赖的最小 taxonomy 面（结构化 —— 真 TaxonomyResolver 天然满足，便于单测替身）。 */
 export interface NaicsTaxonomyPort {
   resolveMany(kind: TaxonomyKind, terms: string[], opts?: { allowLlm?: boolean; workspaceId?: string }): Promise<CanonicalNode[]>;

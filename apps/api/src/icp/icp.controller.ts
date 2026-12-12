@@ -349,7 +349,7 @@ export class IcpController {
     return envelope(
       QueryPlanDto.from(
         await asModelUpstreamHttpBoundary(() =>
-          this.icps.generateQueryPlan(ctx, icpId, dto?.attemptId),
+          this.icps.generateQueryPlanForRequest(ctx, icpId, dto?.attemptId),
         ),
       ),
     );

@@ -11,6 +11,21 @@ import { BudgetExceededError } from '../tools/budget-store';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
+import {
+  buildNaicsRefinePrompt,
+  buildNaicsRefineRequestSchema,
+  isNaicsReferenceCode,
+  longestNaicsCandidateAncestor,
+  naicsReferenceAncestors,
+} from '../ai-tasks/taxonomy-naics-refine';
+
+/** taxonomy.refine_naics 的一次精修结果（不落任何平台表，由调用方记进本空间的查询计划）。 */
+export interface NaicsOfficialRefinement {
+  /** 模型选出的官方原始码；不在对照码表或模型返回 null 时为 null。 */
+  officialCode: string | null;
+  /** 原始码在产品子树平台节点里的最长现存祖先；子树外或无法核实时为 null。 */
+  code: string | null;
+}
 
 export type TaxonomyKind = 'industry' | 'country' | 'product';
 export type TaxonomyResolveOptions = {
@@ -356,6 +371,80 @@ export class TaxonomyResolver {
       this.logger.warn(`naics refine failed for "${product}": ${String(e).slice(0, 120)}`);
       return null;
     }
+  }
+
+  /**
+   * NAICS 产品精修的官方原始码路径（taxonomy.refine_naics）。唯一调用方是查询计划生成
+   * （../discovery/naics-plan-refinement.ts：工作空间白名单、美国市场、SAM.gov 已启用、冻结的单一确认产品、
+   * 行业有确定性 NAICS 子树且平台别名未命中时才调用；同空间操作账本去重）。
+   *
+   * - 不查也不写 TermAlias，不做 domain ack：结果由调用方记进本空间的查询计划。
+   * - 子树内没有任何平台节点、没有真实租户上下文或产品词为空时不调用模型，返回 null。
+   * - 模型从 NAICS 2022 制造业对照投影（含其他制造行业的竞争分类）里选原始码；code 为它在子树内的最长现存祖先
+   *   （见 mapNaicsOfficialCode）。原始码不在码表、子树外或模型返回 null 时 code 为 null。
+   * - 所有错误都上抛，由调用方区分执行控制错误与普通失败。
+   */
+  async refineNaicsOfficialLeaf(
+    product: string,
+    subtreePrefixes: string[],
+    opts: { workspaceId: string; runId?: string; correlationId?: string },
+  ): Promise<NaicsOfficialRefinement | null> {
+    if (!norm(product) || !opts?.workspaceId) return null;
+    if (!(await this.naicsSubtreeHasNode(subtreePrefixes))) return null;
+    const request = this.naicsRefineRequest(product);
+    if (!request) return null;
+    const result = await this.executeModelTask<{ code: string | null }>(
+      request,
+      opts.workspaceId,
+      opts.runId,
+      opts.correlationId,
+    );
+    const raw = result.data?.code;
+    const officialCode = isNaicsReferenceCode(raw) ? raw : null;
+    return { officialCode, code: await this.mapNaicsOfficialCode(officialCode, subtreePrefixes) };
+  }
+
+  /** 精修请求（与 2026-12-13 网关比对通过的请求逐字一致）；任务未登记时返回 null。 */
+  naicsRefineRequest(product: string): Parameters<ModelGateway['generateStructured']>[0] | null {
+    const contract = getTask('taxonomy.refine_naics');
+    if (!contract) return null;
+    return {
+      task: contract.id,
+      system: contract.description,
+      model: contract.model,
+      schema: buildNaicsRefineRequestSchema(),
+      prompt: buildNaicsRefinePrompt(product),
+    };
+  }
+
+  /** 产品子树内是否至少有一个平台 NAICS 节点（没有时不值得调用模型）。 */
+  async naicsSubtreeHasNode(subtreePrefixes: string[]): Promise<boolean> {
+    const prefixes = productAnchors('naics', subtreePrefixes);
+    if (!prefixes.length) return false;
+    const node = await this.prisma.canonicalTaxonomy.findFirst({
+      where: { kind: 'naics', OR: prefixes.map((p) => ({ code: { startsWith: p } })) },
+      select: { code: true },
+    });
+    return Boolean(node);
+  }
+
+  /**
+   * 官方原始码在产品子树内的最长现存祖先（含自身）：按祖先精确查平台 canonical_taxonomy，只取落在子树内的。
+   * 原始码不在码表或子树内没有现存祖先时返回 null。计划阶段与后台复核共用，词表补了更深节点后旧结果会被识别为过宽。
+   */
+  async mapNaicsOfficialCode(officialCode: string | null, subtreePrefixes: string[]): Promise<string | null> {
+    const prefixes = productAnchors('naics', subtreePrefixes);
+    const ancestors = naicsReferenceAncestors(officialCode);
+    if (!prefixes.length || !ancestors.length) return null;
+    const rows = await this.prisma.canonicalTaxonomy.findMany({
+      where: { kind: 'naics', code: { in: ancestors } },
+      select: { code: true },
+    });
+    const mapped = longestNaicsCandidateAncestor(
+      officialCode,
+      rows.map((row) => row.code).filter((candidate) => inProductSubtree('naics', candidate, prefixes)),
+    );
+    return inProductSubtree('naics', mapped, prefixes) ? mapped : null;
   }
 
   /**

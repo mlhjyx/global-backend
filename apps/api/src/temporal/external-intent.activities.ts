@@ -3,7 +3,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TaxonomyResolver } from '../discovery/taxonomy-resolver';
 import { resolveIcpToCpv, boundedTargetCountries, collectIndustryTerms, PlanQueryShape } from '../discovery/icp-to-cpv';
 import { resolveIcpToFda } from '../discovery/icp-to-fda';
+import { readFrozenProductScope } from '../icp/product-selection-scope';
 import { resolveIcpToNaics } from '../discovery/icp-to-naics';
+import {
+  checkPlanNaicsRefinement,
+  naicsPlanRefineAllowed,
+  type NaicsPlanRefinementCheck,
+} from '../discovery/naics-plan-refinement';
 import { TedIntentProjectionService, ProjectTendersResult } from '../intent/ted-intent-projection.service';
 import { OpenFdaIntentProjectionService, ProjectClearancesResult } from '../intent/openfda-intent-projection.service';
 import { SamIntentProjectionService, ProjectSourcesSoughtResult } from '../intent/sam-intent-projection.service';
@@ -25,6 +31,8 @@ export interface ResolvedIntentTarget extends ExternalIntentTarget {
   buyerCountries: string[]; // ISO-3（TED 查询格式；投影端归 alpha-2）
   fdaProductCodes: string[];
   naicsCodes: string[]; // SAM.gov（美国联邦市场，无国别维）
+  /** 白名单空间在只读别名无码时的核对结果（applied 时 naicsCodes 取自冻结产品的别名或已确认计划里的精修结果）。 */
+  naicsPlanRefinement?: NaicsPlanRefinementCheck;
   error?: string;
 }
 
@@ -34,6 +42,7 @@ export interface ExternalIntentIcpResult {
   cpvCodes: number;
   fdaProductCodes: number;
   naicsCodes: number;
+  naicsPlanRefinement?: NaicsPlanRefinementCheck;
   tenders?: ProjectTendersResult;
   clearances?: ProjectClearancesResult;
   sourcesSought?: ProjectSourcesSoughtResult;
@@ -118,12 +127,12 @@ export function createExternalIntentActivities(deps: {
 
       const icp = await deps.ownerDb.icpDefinition.findUnique({
         where: { id: args.icpId },
-        select: { companyAttributes: true, targetMarkets: true },
+        select: { workspaceId: true, version: true, companyAttributes: true, targetMarkets: true },
       });
-      if (!icp) return out;
+      if (!icp || icp.workspaceId !== args.workspaceId) return out;
 
       const plan = await deps.ownerDb.discoveryQueryPlan.findFirst({
-        where: { icpId: args.icpId },
+        where: { icpId: args.icpId, workspaceId: args.workspaceId },
         orderBy: { updatedAt: 'desc' },
         select: { queries: true },
       });
@@ -156,15 +165,49 @@ export function createExternalIntentActivities(deps: {
       } catch (err) {
         out.error = `${out.error ? out.error + '; ' : ''}fda: ${String(err).slice(0, 120)}`;
       }
-      try {
-        const naics = await resolveIcpToNaics(
-          deps.taxonomy,
-          { industryTerms, product, targetCountries },
-          { allowLlm: false, workspaceId: args.workspaceId },
-        );
-        out.naicsCodes = naics.naicsCodes;
-      } catch (err) {
-        out.error = `${out.error ? out.error + '; ' : ''}naics: ${String(err).slice(0, 120)}`;
+      // 试点中有冻结选品时，不能先用可编辑的 product 命中旧别名或回退整个行业。
+      const pilot = naicsPlanRefineAllowed(args.workspaceId);
+      if (!pilot || !readFrozenProductScope(icp.companyAttributes).isExplicitScope) {
+        try {
+          const naics = await resolveIcpToNaics(
+            deps.taxonomy,
+            { industryTerms, product, targetCountries },
+            { allowLlm: false, workspaceId: args.workspaceId },
+          );
+          out.naicsCodes = naics.naicsCodes;
+        } catch (err) {
+          out.error = `${out.error ? out.error + '; ' : ''}naics: ${String(err).slice(0, 120)}`;
+          return out;
+        }
+      }
+      // 只读别名没有得到码时，白名单空间才继续：SAM.gov 开启且 ICP 属于本空间时，读本空间该 ICP 最新一份已确认计划，
+      // 先按冻结的单一确认产品只读核对平台别名，再核对计划里的精修结果。只读、不调用模型、不回写计划；
+      // 核对失败或读取异常都保持上面只读别名的结果，也不置 error（不影响 TED/FDA 复算）。
+      if (!out.naicsCodes.length && pilot) {
+        try {
+          const live = await liveEnabled();
+          const plan = live.samgov && icp.workspaceId === args.workspaceId
+            ? await deps.ownerDb.discoveryQueryPlan.findFirst({
+                where: { workspaceId: args.workspaceId, icpId: args.icpId, status: { in: ['READY', 'EXECUTED'] } },
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                select: { id: true, workspaceId: true, icpId: true, status: true, queries: true },
+              })
+            : null;
+          const check = await checkPlanNaicsRefinement(deps.taxonomy, {
+            workspaceId: args.workspaceId,
+            samgovEnabled: live.samgov,
+            icp: {
+              id: args.icpId, workspaceId: icp.workspaceId, version: icp.version,
+              companyAttributes: icp.companyAttributes, targetMarkets: icp.targetMarkets,
+            },
+            plan,
+          });
+          out.naicsPlanRefinement = check;
+          if (check.status === 'applied') out.naicsCodes = [check.code];
+        } catch {
+          out.naicsPlanRefinement = { status: 'rejected', reason: 'read_failed' };
+          console.warn('[external-intent] naics plan refinement read failed');
+        }
       }
       return out;
     },
@@ -242,6 +285,7 @@ export function createExternalIntentActivities(deps: {
       const out: ExternalIntentIcpResult = {
         workspaceId: args.workspaceId, icpId: args.icpId,
         cpvCodes: args.cpvCodes.length, fdaProductCodes: args.fdaProductCodes.length, naicsCodes: args.naicsCodes?.length ?? 0,
+        ...(args.naicsPlanRefinement ? { naicsPlanRefinement: args.naicsPlanRefinement } : {}),
         ...(args.error ? { error: args.error } : {}),
       };
 

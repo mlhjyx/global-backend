@@ -1006,6 +1006,11 @@ export class DiscoveryProviderRegistry {
     return this.signalEnrichers.filter((a) => enabled.has(a.key));
   }
 
+  /** 某个数据源当前是否 ENABLED（data_provider.status；平台表只读）。 */
+  async providerEnabled(db: ProviderDb, key: string): Promise<boolean> {
+    return (await this.enabledKeys(db)).has(key);
+  }
+
   private async enabledKeys(db: ProviderDb): Promise<Set<string>> {
     const rows = await db.dataProvider.findMany({ where: { status: 'ENABLED' }, select: { key: true } });
     return new Set(rows.map((r) => r.key));

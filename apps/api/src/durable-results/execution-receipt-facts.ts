@@ -44,6 +44,7 @@ export const RECEIPT_FACT_MODEL_TASK_IDS = Object.freeze([
   "icp.design",
   "discovery.query_plan",
   "taxonomy.normalize",
+  "taxonomy.refine_naics",
   "discovery.qualify_fit",
   "discovery.extract_company",
   "discovery.extract_list",
