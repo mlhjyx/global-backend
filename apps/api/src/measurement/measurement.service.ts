@@ -506,47 +506,58 @@ export class MeasurementService {
       stratum_key: string;
       numerator: number;
       denominator: number | null;
+      covered_company_count: number | null;
       value: number;
       ci_low: number | null;
       ci_high: number | null;
       sample_n: number | null;
       refreshed_at: Date;
     }
-    const columns = Prisma.sql`metric_id, metric_version, stratum_key,
-             numerator::float8 AS numerator, denominator::float8 AS denominator,
-             value::float8 AS value, ci_low::float8 AS ci_low,
-             ci_high::float8 AS ci_high, sample_n, refreshed_at`;
+    const rollup = weekly
+      ? Prisma.sql`SELECT week AS bucket, * FROM metric_rollup_weekly`
+      : Prisma.sql`SELECT day AS bucket, * FROM metric_rollup_daily`;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const rows: VricRow[] = weekly
-        ? await tx.$queryRaw<VricRow[]>(Prisma.sql`
-            SELECT week::text AS bucket, ${columns}
-            FROM metric_rollup_weekly
-            WHERE metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
-              AND week >= ${fromDay}::date AND week <= ${toDay}::date
-            ORDER BY week, metric_version, stratum_key`)
-        : await tx.$queryRaw<VricRow[]>(Prisma.sql`
-            SELECT day::text AS bucket, ${columns}
-            FROM metric_rollup_daily
-            WHERE metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
-              AND day >= ${fromDay}::date AND day <= ${toDay}::date
-            ORDER BY day, metric_version, stratum_key`);
+      // 单项失败时，同周两个指标可能停在不同日期。refreshed_at 还会随回填改变，
+      // 必须回查生成该桶的原始观测。缺证只隐藏覆盖数，保留密度和历史版本。
+      const rows = await tx.$queryRaw<VricRow[]>(Prisma.sql`
+        WITH series AS (
+          SELECT r.*, o.window_start, o.window_end
+          FROM (${rollup}) r
+          LEFT JOIN LATERAL (
+            SELECT window_start, window_end, stratum, numerator, denominator, value
+            FROM metric_observation
+            WHERE workspace_id = ${ctx.workspaceId}::uuid
+              AND metric_id = r.metric_id AND metric_version = r.metric_version
+              AND stratum_key = r.stratum_key
+              AND window_end >= (r.bucket::timestamp AT TIME ZONE 'UTC')
+              AND window_end < ((r.bucket + ${weekly ? 7 : 1}::int)::timestamp AT TIME ZONE 'UTC')
+              AND computed_at <= r.refreshed_at
+            ORDER BY window_end DESC, computed_at DESC
+            LIMIT 1
+          ) o ON o.stratum = r.stratum AND o.numerator = r.numerator
+             AND o.denominator = r.denominator AND o.value = r.value
+          WHERE r.metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
+            AND r.bucket BETWEEN ${fromDay}::date AND ${toDay}::date
+            AND r.stratum->>'workspace_id' = ${ctx.workspaceId}::text
+        )
+        SELECT d.bucket::text, d.metric_id, d.metric_version, d.stratum_key,
+               d.numerator::float8, d.denominator::float8, d.value::float8,
+               d.ci_low::float8, d.ci_high::float8, d.sample_n, d.refreshed_at,
+               c.numerator::float8 AS covered_company_count
+        FROM series d
+        LEFT JOIN series c ON c.bucket = d.bucket AND c.stratum_key = d.stratum_key
+          AND c.stratum = d.stratum AND NOT jsonb_exists(d.stratum, 'channel')
+          AND c.metric_id = CASE d.metric_id WHEN 'T0-001' THEN 'T0-003' ELSE 'T0-004' END
+          AND c.metric_version = 1 AND d.metric_version = 2
+          AND c.window_start = d.window_start AND c.window_end = d.window_end
+          AND c.denominator = d.denominator AND d.denominator > 0
+          AND c.numerator BETWEEN 0 AND c.denominator
+        WHERE d.metric_id IN ('T0-001', 'T0-002')
+        ORDER BY d.bucket, d.metric_version, d.stratum_key
+      `);
       const byKey = new Map<string, VricBucketItem>();
-      const strictCoveredByKey = new Map<string, { version: number; count: number | null }>();
-      const plusCoveredByKey = new Map<string, { version: number; count: number | null }>();
       for (const row of rows) {
         const key = `${row.bucket}\u0000${row.stratum_key}`;
-        if (row.metric_id === "T0-003" || row.metric_id === "T0-004") {
-          const target = row.metric_id === "T0-003" ? strictCoveredByKey : plusCoveredByKey;
-          const prev = target.get(key);
-          const count =
-            row.denominator !== null && row.denominator > 0 && Number.isFinite(row.numerator)
-              ? row.numerator
-              : null;
-          if (!prev || row.metric_version >= prev.version) {
-            target.set(key, { version: row.metric_version, count });
-          }
-          continue;
-        }
         let entry = byKey.get(key);
         if (!entry) {
           entry = { bucket: row.bucket, stratumKey: row.stratum_key, strict: null, plus: null };
@@ -558,7 +569,7 @@ export class MeasurementService {
           numerator: row.numerator,
           denominator: row.denominator,
           value: measured.value,
-          coveredCompanyCount: null,
+          coveredCompanyCount: row.covered_company_count,
           ciLow: measured.ciLow,
           ciHigh: measured.ciHigh,
           sampleN: row.sample_n,
@@ -568,14 +579,6 @@ export class MeasurementService {
           if (!entry.strict || value.metricVersion >= entry.strict.metricVersion) entry.strict = value;
         } else if (row.metric_id === "T0-002") {
           if (!entry.plus || value.metricVersion >= entry.plus.metricVersion) entry.plus = value;
-        }
-      }
-      for (const [key, entry] of byKey) {
-        if (entry.strict) {
-          entry.strict.coveredCompanyCount = strictCoveredByKey.get(key)?.count ?? null;
-        }
-        if (entry.plus) {
-          entry.plus.coveredCompanyCount = plusCoveredByKey.get(key)?.count ?? null;
         }
       }
       const items = [...byKey.values()].sort(
