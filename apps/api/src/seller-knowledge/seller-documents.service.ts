@@ -21,6 +21,11 @@ import {
   SellerDocumentsStorage,
 } from './seller-documents.storage';
 import { SellerDocumentCleanupService } from './seller-document-cleanup.service';
+import {
+  buildSearchQueryPlan,
+  verifyAndRankSearchCandidates,
+  type SearchCandidateRow,
+} from './seller-document-search-verifier';
 
 /** 允许的资料类型 → kind 与单文件上限（字节）。HTML/SVG/可执行类永不入列。 */
 const MIME_KIND: Record<string, { kind: string; maxBytes: number }> = {
@@ -600,93 +605,206 @@ export class SellerDocumentsService {
       });
     }
     const literal = `[${vector.join(',')}]`;
-    const candidateLimit = Math.min(Math.max(n * 4, 40), 200);
+    const plan = buildSearchQueryPlan(trimmed);
+    const vecLimit = Math.min(Math.max(n * 4, 40), 120);
+    const lexLimit = Math.min(Math.max(n * 2, 20), 60);
+    const idLimit = Math.min(Math.max(n * 2, 20), 50);
+    const outerLimit = Math.min(Math.max(n * 6, 60), 150);
     const embedModel: string = this.embeddings.model;
     const embedVersion: string = this.embeddings.version;
-    // 两路召回共用同一范围。尾页追加会改变整份文档的修订号，按实际分块摘要
-    // 识别仍含失效事实的原文。接口返回完整分块，不能只隐藏其中一条引用。
-    const searchableChunks = Prisma.sql`
-      FROM "seller_document_chunk" c
-      JOIN "seller_document" d
-        ON d."id" = c."document_id" AND d."workspace_id" = c."workspace_id"
-      JOIN "company_profile" p
-        ON p."id" = d."company_id" AND p."workspace_id" = d."workspace_id"
-      WHERE p."deleted_at" IS NULL
-        AND c."workspace_id" = ${ctx.workspaceId}::uuid
-        AND d."company_id" = ${companyId}::uuid
-        AND d."status" = 'ready'
-        AND d."deleted_at" IS NULL
-        AND d."parse_revision" IS NOT NULL
-        AND d."content_hash" IS NOT NULL
-        AND c."seq" >= 0 AND c."seq" < d."chunk_count"
-        AND c."text" ~ '[^[:space:]]'
-        AND c."embedding" IS NOT NULL
-        AND c."embed_model" = ${embedModel}
-        AND c."embed_version" = ${embedVersion}
-        AND NOT EXISTS (
-          SELECT 1
-          FROM "claim_document_evidence" e
-          JOIN "claim" f
-            ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
-           AND f."company_id" = e."company_id"
-          WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
-            AND e."document_id" = d."id" AND e."chunk_seq" = c."seq"
-            AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
-            AND e."chunk_text_sha256" = encode(sha256(convert_to(c."text", 'UTF8')), 'hex')
-        )
-    `;
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+
+    const lexicalUnionSql = plan.lexicalTsQuery
+      ? Prisma.sql`
+          UNION ALL
+          (
+            SELECT vc."id", vc."document_id", vc."filename", vc."seq", vc."text", vc."meta",
+                   (vc."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024))::float8 AS dist,
+                   ts_rank_cd(vc."text_tsv", to_tsquery('simple', ${plan.lexicalTsQuery}))::float8 AS lex_rank,
+                   TRUE AS lex_hit,
+                   FALSE AS id_hit
+            FROM valid_chunks vc
+            WHERE vc."text_tsv" @@ to_tsquery('simple', ${plan.lexicalTsQuery})
+            ORDER BY lex_rank DESC, vc."id" ASC
+            LIMIT ${lexLimit}
+          )`
+      : Prisma.empty;
+
+    const identifierUnionSql =
+      plan.identifierPatterns.length > 0
+        ? Prisma.sql`
+            UNION ALL
+            (
+              SELECT vc."id", vc."document_id", vc."filename", vc."seq", vc."text", vc."meta",
+                     (vc."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024))::float8 AS dist,
+                     0::float8 AS lex_rank,
+                     FALSE AS lex_hit,
+                     TRUE AS id_hit
+              FROM valid_chunks vc
+              CROSS JOIN (SELECT ARRAY[${Prisma.join(plan.identifierPatterns)}]::text[] AS pats) ip
+              WHERE (vc."filename" ILIKE ANY(ip.pats) OR vc."text" ILIKE ANY(ip.pats))
+              ORDER BY vc."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) ASC, vc."id" ASC
+              LIMIT ${idLimit}
+            )`
+        : Prisma.empty;
+
+    // Keep chunk eligibility and inherited document metadata on the same revision.
+    const candidateRows = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       if (typeof tx.$executeRaw === 'function') {
         await tx.$executeRaw(Prisma.sql`SET LOCAL hnsw.iterative_scan = relaxed_order`);
       }
-      return tx.$queryRaw<
-        Array<{ document_id: string; filename: string; seq: number; text: string; score: number }>
+      // 第一步：有界候选分块召回（统一事实撤回保护、零 meta::text 全表扫描、外层硬 LIMIT）
+      const chunks = await tx.$queryRaw<
+        Array<{
+          id: string;
+          document_id: string;
+          filename: string;
+          seq: number;
+          text: string;
+          meta: unknown;
+          dist: number;
+          lex_rank: number;
+        }>
       >(Prisma.sql`
-        WITH vector_candidates AS (
-          SELECT c."id", c."document_id", d."filename", c."seq", c."text",
-                 c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) AS dist,
-                 c."text_tsv"
-          ${searchableChunks}
-          ORDER BY c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) ASC
-          LIMIT ${candidateLimit}
+        WITH valid_chunks AS NOT MATERIALIZED (
+          SELECT c."id", c."document_id", d."filename", c."seq", c."text", c."meta",
+                 c."embedding", c."text_tsv"
+          FROM "seller_document_chunk" c
+          JOIN "seller_document" d
+            ON d."id" = c."document_id" AND d."workspace_id" = c."workspace_id"
+          JOIN "company_profile" p
+            ON p."id" = d."company_id" AND p."workspace_id" = d."workspace_id"
+          WHERE p."deleted_at" IS NULL
+            AND c."workspace_id" = ${ctx.workspaceId}::uuid
+            AND d."company_id" = ${companyId}::uuid
+            AND d."status" = 'ready'
+            AND d."deleted_at" IS NULL
+            AND d."parse_revision" IS NOT NULL
+            AND d."content_hash" IS NOT NULL
+            AND c."seq" >= 0 AND c."seq" < d."chunk_count"
+            AND c."text" ~ '[^[:space:]]'
+            AND c."embedding" IS NOT NULL
+            AND c."embed_model" = ${embedModel}
+            AND c."embed_version" = ${embedVersion}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM "claim_document_evidence" e
+              JOIN "claim" f
+                ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
+               AND f."company_id" = e."company_id"
+              WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
+                AND e."document_id" = d."id" AND e."chunk_seq" = c."seq"
+                AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
+                AND e."chunk_text_sha256" = encode(sha256(convert_to(c."text", 'UTF8')), 'hex')
+            )
         ),
-        lexical_candidates AS (
-          SELECT c."id", c."document_id", d."filename", c."seq", c."text",
-                 c."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) AS dist,
-                 c."text_tsv"
-          ${searchableChunks}
-            AND c."text_tsv" @@ plainto_tsquery('simple', ${trimmed})
-          ORDER BY ts_rank_cd(c."text_tsv", plainto_tsquery('simple', ${trimmed})) DESC
-          LIMIT ${candidateLimit}
+        raw_union AS (
+          (
+            SELECT vc."id", vc."document_id", vc."filename", vc."seq", vc."text", vc."meta",
+                   (vc."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024))::float8 AS dist,
+                   0::float8 AS lex_rank,
+                   FALSE AS lex_hit,
+                   FALSE AS id_hit
+            FROM valid_chunks vc
+            ORDER BY vc."embedding"::halfvec(1024) <=> ${literal}::halfvec(1024) ASC
+            LIMIT ${vecLimit}
+          )
+          ${lexicalUnionSql}
+          ${identifierUnionSql}
         ),
-        candidates AS (
-          SELECT DISTINCT ON ("id") "id", "document_id", "filename", "seq", "text", "dist", "text_tsv"
-          FROM (
-            SELECT * FROM vector_candidates
-            UNION ALL
-            SELECT * FROM lexical_candidates
-          ) u
-          ORDER BY "id", "dist" ASC
+        agg_flags AS (
+          SELECT "id",
+                 MIN("dist") AS dist,
+                 MAX("lex_rank") AS lex_rank,
+                 BOOL_OR("lex_hit") AS lex_hit,
+                 BOOL_OR("id_hit") AS id_hit
+          FROM raw_union
+          GROUP BY "id"
+        ),
+        deduped AS (
+          SELECT DISTINCT ON (u."id")
+                 u."id", u."document_id", u."filename", u."seq", u."text", u."meta",
+                 a."dist", a."lex_rank", a."lex_hit", a."id_hit"
+          FROM raw_union u
+          JOIN agg_flags a ON a."id" = u."id"
+          ORDER BY u."id"
         )
-        SELECT "document_id", "filename", "seq", "text",
-               0.7 * (1 - "dist")
-             + 0.3 * ts_rank_cd("text_tsv", plainto_tsquery('simple', ${trimmed})) AS score
-        FROM candidates
-        -- 排除零向量的 NaN 距离。无正向余弦且无全文匹配时不拿近邻凑数。
+        SELECT "id", "document_id", "filename", "seq", "text", "meta", "dist", "lex_rank"
+        FROM deduped
         WHERE "dist" BETWEEN 0 AND 2
-          AND ("dist" < 1 OR "text_tsv" @@ plainto_tsquery('simple', ${trimmed}))
-        ORDER BY score DESC NULLS LAST, "id"
-        LIMIT ${n}
+          AND ("dist" < 1 OR "lex_hit" OR "id_hit")
+        ORDER BY "id_hit" DESC, "lex_hit" DESC, "dist" ASC, "id" ASC
+        LIMIT ${outerLimit}
       `);
-    }).then((rows) =>
-      rows.map((row) => ({
-        documentId: row.document_id,
-        filename: row.filename,
-        seq: Number(row.seq),
-        text: row.text,
-        score: Number(row.score),
-      })),
-    );
+
+      if (chunks.length === 0) return [] as SearchCandidateRow[];
+
+      // 第二步：按去重后的命中文档 ID 一次性点查 parsed_meta 与通过完整撤回/版本校验的有效 seq=0 头
+      const docIds = [...new Set(chunks.map((r) => r.document_id))];
+      const docHeads = await tx.$queryRaw<
+        Array<{
+          document_id: string;
+          parsed_meta: unknown;
+          doc_head_text: string | null;
+          doc_head_meta: unknown;
+        }>
+      >(Prisma.sql`
+        SELECT d."id" AS document_id,
+               d."parsed_meta",
+               h."text" AS doc_head_text,
+               h."meta" AS doc_head_meta
+        FROM "seller_document" d
+        JOIN "company_profile" p
+          ON p."id" = d."company_id" AND p."workspace_id" = d."workspace_id"
+        LEFT JOIN "seller_document_chunk" h
+          ON h."workspace_id" = d."workspace_id"
+         AND h."document_id" = d."id"
+         AND h."seq" = 0
+         AND h."seq" < d."chunk_count"
+         AND h."text" ~ '[^[:space:]]'
+         AND h."embedding" IS NOT NULL
+         AND h."embed_model" = ${embedModel}
+         AND h."embed_version" = ${embedVersion}
+         AND NOT EXISTS (
+           SELECT 1
+           FROM "claim_document_evidence" e
+           JOIN "claim" f
+             ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
+            AND f."company_id" = e."company_id"
+           WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
+             AND e."document_id" = d."id" AND e."chunk_seq" = h."seq"
+             AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
+             AND e."chunk_text_sha256" = encode(sha256(convert_to(h."text", 'UTF8')), 'hex')
+         )
+        WHERE p."deleted_at" IS NULL
+          AND d."workspace_id" = ${ctx.workspaceId}::uuid
+          AND d."company_id" = ${companyId}::uuid
+          AND d."id" IN (${Prisma.join(docIds.map((id) => Prisma.sql`${id}::uuid`))})
+          AND d."status" = 'ready'
+          AND d."deleted_at" IS NULL
+          AND d."parse_revision" IS NOT NULL
+          AND d."content_hash" IS NOT NULL
+      `);
+
+      const headByDocId = new Map(docHeads.map((h) => [h.document_id, h]));
+      return chunks.filter(c => headByDocId.has(c.document_id)).map((c): SearchCandidateRow => {
+        const head = headByDocId.get(c.document_id);
+        return {
+          id: c.id,
+          documentId: c.document_id,
+          filename: c.filename,
+          parsedMeta: head?.parsed_meta ?? null,
+          seq: Number(c.seq),
+          text: c.text,
+          meta: c.meta ?? null,
+          dist: Number(c.dist),
+          lexRank: Number(c.lex_rank ?? 0),
+          docHeadText: head?.doc_head_text ?? null,
+          docHeadMeta: head?.doc_head_meta ?? null,
+        };
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+
+    return verifyAndRankSearchCandidates(plan, candidateRows, n);
   }
 
   async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
