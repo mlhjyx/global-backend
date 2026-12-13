@@ -6,6 +6,7 @@ import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
 import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, supplementarySearchAnchors } from '../product-intent';
+import { isGooglePlacesNonCompanyDomain } from './google-places-grid';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -2338,7 +2339,14 @@ export function collectPublicWebCandidateHits(
     candidates.set(domain, hits);
   }
 
-  const selected = new Map([...candidates.entries()].slice(0, MAX_PUBLIC_WEB_DOMAINS_PER_QUERY));
+  // Keep directories as fallback evidence. Only when slots are scarce, let
+  // company sites go first, preserving the fused search order in each group.
+  const ranked = [...candidates.entries()];
+  if (ranked.length > MAX_PUBLIC_WEB_DOMAINS_PER_QUERY) {
+    const platforms = new Set([...candidates.keys()].filter(isGooglePlacesNonCompanyDomain));
+    ranked.sort(([a], [b]) => Number(platforms.has(a)) - Number(platforms.has(b)));
+  }
+  const selected = new Map(ranked.slice(0, MAX_PUBLIC_WEB_DOMAINS_PER_QUERY));
   for (const item of observed ?? []) {
     if (!item.ruleCode && item.domain && !selected.has(item.domain)) item.ruleCode = 'PUBLIC_WEB_DOMAIN_LIMIT';
   }
