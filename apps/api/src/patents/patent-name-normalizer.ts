@@ -2971,6 +2971,18 @@ export interface ShellPenetrationAssigneeInput {
   readonly rawNameVariants?: ReadonlyArray<string>;
   readonly totalPubCount?: number;
   readonly familyCount?: number;
+  /**
+   * 仅当本次无法读取工商主档（如 42501 缺权限 / 42P01 缺表）时由装载器传入已有历史工商匹配，
+   * 用于区分「无法读取（保留与当前推断国别或 R3 本土前提仍相容的历史关联）」与「核对后确无匹配（清空过期关联）」。
+   */
+  readonly existingRegistryMatch?: {
+    readonly inferredOperatingCountry: string | null;
+    readonly secondaryOperatingCountry?: string | null;
+    readonly shellPenetrationMethod?: ShellPenetrationMethod | null;
+    readonly jurisdiction: string | null;
+    readonly entityName: string | null;
+    readonly city: string | null;
+  } | null;
 }
 
 export interface GroupOperatingCountrySummary {
@@ -2979,12 +2991,114 @@ export interface GroupOperatingCountrySummary {
   readonly totalPubCount: number;
 }
 
+/**
+ * `public.registry_entity.scheme` 与 `patent.assignee_dict.matched_registry_jurisdiction`
+ * 统一字符宽度上限（按 PostgreSQL `char_length` 字符数计，绝不静默截短）。
+ */
+export const PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH = 40;
+
+const VALID_REGISTRY_SCHEME_RE = /^[a-z0-9_]{2,40}$/u;
+const EXCLUDED_NON_REGISTRY_SCHEME_RE =
+  /^(?:assoc|directory|trade_fair|exhibitor|member)(?:_|$)/u;
+
+/** 判断 scheme 是否为合法且符合法定企业登记册口径的标识（排除协会/名录目录及超宽标识）。 */
+export function isEligibleCorporateRegistryScheme(scheme: string | null | undefined): boolean {
+  if (!scheme) return false;
+  const normalized = scheme.trim().toLowerCase();
+  if (!VALID_REGISTRY_SCHEME_RE.test(normalized)) return false;
+  if (Array.from(normalized).length > PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH) {
+    return false;
+  }
+  return !EXCLUDED_NON_REGISTRY_SCHEME_RE.test(normalized);
+}
+
 export interface RegistryEntityCandidate {
+  /** 登记体系标识（对应 `public.registry_entity.scheme`，最长 40 字符）。 */
   readonly jurisdiction: string;
   readonly name: string;
   readonly nameNorm: string;
   readonly country: string;
   readonly city: string | null;
+  /** 可选官方登记号（与 jurisdiction 联合用于同实体去重与多法人歧义判定）。 */
+  readonly regNumber?: string | null;
+}
+
+export interface ResolveShellPenetrationsOptions {
+  /**
+   * 本次是否已完成对平台工商主档的有效读取（默认 true）。
+   * 为 false 时保留与当前推断国别或 R3 本土前提仍相容的历史工商关联，不因缺权限/缺表静默抹空。
+   */
+  readonly registryLookupAvailable?: boolean;
+  /**
+   * 因单桶超过候选上限而无法证明唯一性的 `${country}|${groupBrandStem}` 键集合；
+   * 命中时按 fail-closed 原则不自动填入。
+   */
+  readonly truncatedRegistryBuckets?: ReadonlySet<string>;
+}
+
+export interface ShellRegistryLookupTarget {
+  readonly country: string;
+  readonly groupBrandStem: string;
+  readonly stemFolded: string;
+  readonly matchTokens: readonly string[];
+  readonly isCjk: boolean;
+}
+
+export interface NormalizedRegistryCandidateName {
+  readonly stripped: string;
+  readonly folded: string;
+}
+
+// 只转换原名确实带变音符的位置，不能把普通英文或荷兰文的 oe/ae/ue 当成变音符。
+function withoutRegistryUmlauts(raw: string): string {
+  return raw.replace(/[äöü]/giu, (letter) => letter.normalize('NFD')[0]!);
+}
+
+function shellRegistryAlternates(shell: ShellPenetrationAssigneeInput): Set<string> {
+  const alternatives = new Set<string>();
+  const options = { countryCode: shell.resolvedCountry };
+  for (const variant of shell.rawNameVariants ?? []) {
+    const raw = variant.normalize('NFC');
+    const plain = withoutRegistryUmlauts(raw);
+    if (plain === raw || normalizePatentAssignee(raw, options).groupBrandStem !== shell.groupBrandStem) continue;
+    const stem = normalizePatentAssignee(plain, options).groupBrandStem;
+    if (stem && stem !== shell.groupBrandStem) alternatives.add(stem);
+  }
+  return alternatives;
+}
+
+/**
+ * 工商名称与专利词干跨语种精确对齐用 ASCII 辅键：
+ * 除 `foldAsciiSimple` 的辅音后 ae/oe/ue 折叠外，同步折叠词首变音展开（如 `oesterreich` ↔ `osterreich`），
+ * 仅用于 SQL 预过滤召回，不能证明归属。
+ */
+export function foldRegistryComparisonKey(input: string): string {
+  return foldAsciiSimple(input)
+    .replace(/(^|\s)(ae|oe|ue)/gu, (_, lead: string, pair: string) => `${lead}${pair[0]}`)
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * 以与专利申请人一致的多语种展开 + 分国别法定前后缀剥离规则规范化工商登记名称：
+ *  1. 优先规范化原始登记名 `name`（避免 `frame-normalize` 预剥后缀导致 `The ` 未剥，或
+ *     `raw-entity-envelope` 预先丢失德语变音符 `ü→u` 导致与 `mueller` 失配）；仅 `name` 为空时回退 `nameNorm`；
+ *  2. 传入 `countryCode` 调用 `stripLegalForms`，确保法语 `SAS/SARL/...`、爱尔兰 `DAC` 等按法域剥离；
+ *  3. 对法人登记名统一剥离句首冠词 `The `（与专利壳侧对称）。
+ */
+export function normalizeRegistryCandidateName(
+  name: string,
+  nameNorm: string,
+  countryCode: string,
+): NormalizedRegistryCandidateName {
+  const rawSource = (name.trim() || nameNorm.trim()).normalize('NFC');
+  const strip = (raw: string): string => {
+    const expanded = cleanPunctuationToSpaces(expandMultiLangChars(raw));
+    return stripLegalForms(expanded, countryCode).stripped.replace(/^the\s+(?=\S{3,})/u, '').trim();
+  };
+  const stripped = strip(rawSource);
+  const plain = withoutRegistryUmlauts(rawSource);
+  return { stripped, folded: plain === rawSource ? '' : strip(plain) };
 }
 
 export interface ShellPenetrationResult {
@@ -3546,8 +3660,11 @@ export function resolveShellPenetrations(
   assignees: ReadonlyArray<ShellPenetrationAssigneeInput>,
   registryCandidates: ReadonlyArray<RegistryEntityCandidate> = [],
   _unusedGroupOperatingSummaries: ReadonlyArray<GroupOperatingCountrySummary> = [],
+  options: ResolveShellPenetrationsOptions = {},
 ): Map<number, ShellPenetrationResult> {
   void _unusedGroupOperatingSummaries;
+  const registryLookupAvailable = options.registryLookupAvailable !== false;
+  const truncatedRegistryBuckets = options.truncatedRegistryBuckets;
   const byStemCorp = new Map<string, ShellPenetrationAssigneeInput[]>();
   const shells: ShellPenetrationAssigneeInput[] = [];
   const shellsByCanonicalKey = new Map<string, ShellPenetrationAssigneeInput[]>();
@@ -3578,33 +3695,89 @@ export function resolveShellPenetrations(
     }
   }
 
-  // 预索引工商主档候选（供 R3 同国同词干实体佐证与第三步城市补齐共用）
-  const registryByCountry = new Map<
-    string,
-    Array<{ readonly reg: RegistryEntityCandidate; readonly stripped: string }>
-  >();
+  // 预索引工商主档候选（供 R3 同国同词干实体佐证与第三步城市补齐共用）：
+  // 统一口径：
+  //  1) 仅接受合法法定企业登记册 scheme（拦截 assoc_member 等非工商目录及超 40 字符值）；
+  //  2) 按原始登记名 + 目标国别做与专利侧一致的变音展开、法语/英文前后缀与法定形式剥离；
+  //  3) 仅当词干具强区分度、同国精确匹配唯一且未因单桶截断丧失唯一性证明时才命中，
+  //     拒绝泛词、拒绝仅前缀匹配、拒绝同名不唯一时任选第一家。
+  interface IndexedRegistryEntry {
+    readonly reg: RegistryEntityCandidate;
+    readonly entityKey: string;
+    readonly stripped: string;
+    readonly folded: string;
+  }
+  const registryByCountry = new Map<string, IndexedRegistryEntry[]>();
+  const seenEntityByCountry = new Map<string, Set<string>>();
   for (const reg of registryCandidates) {
     const regCc = normalizeIso2CountryCode(reg.country);
     if (!regCc) continue;
-    const regNorm = cleanPunctuationToSpaces(expandMultiLangChars(reg.nameNorm || reg.name));
-    const { stripped } = stripLegalForms(regNorm);
+    const normalizedJurisdiction = reg.jurisdiction.trim().toLowerCase();
+    if (!isEligibleCorporateRegistryScheme(normalizedJurisdiction)) continue;
+    const { stripped, folded } = normalizeRegistryCandidateName(reg.name, reg.nameNorm, regCc);
     if (!stripped) continue;
+
+    const regNumNorm = reg.regNumber?.trim().toUpperCase() ?? '';
+    const entityKey = regNumNorm
+      ? `${normalizedJurisdiction}|${regNumNorm}`
+      : `${normalizedJurisdiction}|${reg.name.trim()}|${(reg.city ?? '').trim()}`;
+    let seen = seenEntityByCountry.get(regCc);
+    if (!seen) {
+      seen = new Set<string>();
+      seenEntityByCountry.set(regCc, seen);
+    }
+    if (seen.has(entityKey)) continue;
+    seen.add(entityKey);
+
     let list = registryByCountry.get(regCc);
     if (!list) {
       list = [];
       registryByCountry.set(regCc, list);
     }
-    list.push({ reg, stripped });
+    list.push({
+      reg:
+        normalizedJurisdiction === reg.jurisdiction
+          ? reg
+          : { ...reg, jurisdiction: normalizedJurisdiction },
+      entityKey,
+      stripped,
+      folded,
+    });
   }
 
-  const findRegistryHit = (country: string, groupBrandStem: string): RegistryEntityCandidate | null => {
+  const hasCompatibleHistoricalRegistryMatch = (
+    shell: ShellPenetrationAssigneeInput,
+    targetCountry: string,
+  ): boolean => {
+    const prev = shell.existingRegistryMatch;
+    if (!prev?.entityName || !isEligibleCorporateRegistryScheme(prev.jurisdiction)) return false;
+    const prevCc = normalizeIso2CountryCode(prev.inferredOperatingCountry ?? '');
+    if (prevCc !== targetCountry) return false;
+    if (!isDistinctiveGroupStem(shell.groupBrandStem)) return false;
+    const { stripped, folded } = normalizeRegistryCandidateName(prev.entityName, '', targetCountry);
+    return stripped === shell.groupBrandStem || folded === shell.groupBrandStem ||
+      shellRegistryAlternates(shell).has(stripped);
+  };
+
+  const findRegistryHit = (
+    country: string,
+    groupBrandStem: string,
+    shell: ShellPenetrationAssigneeInput,
+  ): RegistryEntityCandidate | null => {
+    const targetStem = groupBrandStem.trim();
+    if (!targetStem || !isDistinctiveGroupStem(targetStem)) return null;
+    if (truncatedRegistryBuckets?.has(`${country}|${targetStem}`)) return null;
     const list = registryByCountry.get(country);
     if (!list || list.length === 0) return null;
-    const hit = list.find(
-      ({ stripped }) =>
-        stripped === groupBrandStem || stripped.startsWith(`${groupBrandStem} `),
+
+    const exact = list.filter((entry) => entry.stripped === targetStem);
+    if (exact.length > 0) return exact.length === 1 ? exact[0]!.reg : null;
+
+    const alternatives = shellRegistryAlternates(shell);
+    const matches = list.filter((entry) =>
+      entry.folded === targetStem || alternatives.has(entry.stripped),
     );
-    return hit ? hit.reg : null;
+    return matches.length === 1 ? matches[0]!.reg : null;
   };
 
   const results = new Map<number, ShellPenetrationResult>();
@@ -3793,12 +3966,15 @@ export function resolveShellPenetrations(
       (ownInv.total === 0 || (ownInv.ranked.length === 1 && ownInv.ranked[0]!.country === ownCc))
     ) {
       const domesticCount = pooledInv.byCountry.get(ownCc) ?? 0;
+      const hasDomesticRegistryEvidence = registryLookupAvailable
+        ? findRegistryHit(ownCc, shell.groupBrandStem, shell) !== null
+        : hasCompatibleHistoricalRegistryMatch(shell, ownCc);
       const hasDomesticCorpOrRegistryPeer =
         hasDistinctiveStem &&
         ((byStemCorp.get(shell.groupBrandStem) ?? []).some(
           (corp) => normalizeIso2CountryCode(corp.resolvedCountry) === ownCc,
         ) ||
-          findRegistryHit(ownCc, shell.groupBrandStem) !== null);
+          hasDomesticRegistryEvidence);
 
       const domesticBuyerDirectOk =
         TARGET_BUYER_COUNTRIES.has(ownCc) &&
@@ -4002,12 +4178,20 @@ export function resolveShellPenetrations(
     let matchedName: string | null = null;
     let matchedCity: string | null = null;
 
-    if (state.inferredCountry && registryCandidates.length > 0) {
-      const regHit = findRegistryHit(state.inferredCountry, shell.groupBrandStem);
-      if (regHit) {
-        matchedJurisdiction = regHit.jurisdiction;
-        matchedName = regHit.name;
-        matchedCity = regHit.city;
+    if (state.inferredCountry) {
+      if (!registryLookupAvailable) {
+        if (hasCompatibleHistoricalRegistryMatch(shell, state.inferredCountry)) {
+          matchedJurisdiction = shell.existingRegistryMatch?.jurisdiction ?? null;
+          matchedName = shell.existingRegistryMatch?.entityName ?? null;
+          matchedCity = shell.existingRegistryMatch?.city ?? null;
+        }
+      } else if (registryCandidates.length > 0 && isDistinctiveGroupStem(shell.groupBrandStem)) {
+        const regHit = findRegistryHit(state.inferredCountry, shell.groupBrandStem, shell);
+        if (regHit) {
+          matchedJurisdiction = regHit.jurisdiction;
+          matchedName = regHit.name;
+          matchedCity = regHit.city;
+        }
       }
     }
 
@@ -4026,4 +4210,60 @@ export function resolveShellPenetrations(
   }
 
   return results;
+}
+
+/**
+ * 预先计算本次壳穿透可能查询的精确 `(country, groupBrandStem)` 目标清单（仅含强区分度词干），
+ * 供装载器按国别与词干分桶查询 `public.registry_entity`，消除全局 `LIMIT 5000` 截断与泛词噪音。
+ */
+export function collectShellRegistryLookupTargets(
+  assignees: ReadonlyArray<ShellPenetrationAssigneeInput>,
+): ShellRegistryLookupTarget[] {
+  const baseline = resolveShellPenetrations(assignees, []);
+  const dedup = new Map<string, ShellRegistryLookupTarget>();
+
+  const addTarget = (country: string | null, groupBrandStem: string): void => {
+    if (!country) return;
+    const cc = normalizeIso2CountryCode(country);
+    if (!cc || SHELL_JURISDICTIONS_STRICT.has(cc)) return;
+    const stem = groupBrandStem.trim();
+    if (!stem || !isDistinctiveGroupStem(stem)) return;
+    const key = `${cc}|${stem}`;
+    if (dedup.has(key)) return;
+
+    const stemFolded = foldRegistryComparisonKey(stem);
+    const firstExpanded = stem.split(' ').filter(Boolean)[0] ?? '';
+    const firstFolded = stemFolded.split(' ').filter(Boolean)[0] ?? '';
+    const matchTokens = [
+      ...new Set([firstExpanded, firstFolded].filter((tok) => tok.length > 0)),
+    ];
+    if (matchTokens.length === 0) return;
+
+    dedup.set(key, {
+      country: cc,
+      groupBrandStem: stem,
+      stemFolded,
+      matchTokens,
+      isCjk: HAS_CJK_RE.test(stem),
+    });
+  };
+
+  for (const a of assignees) {
+    if (!(a.entityKind === 'ip_holding_shell' || a.isShellCandidate)) continue;
+    if (!isDistinctiveGroupStem(a.groupBrandStem)) continue;
+    const baseRes = baseline.get(a.id);
+    if (baseRes?.inferredOperatingCountry) {
+      addTarget(baseRes.inferredOperatingCountry, a.groupBrandStem);
+    }
+    const ownCc = normalizeIso2CountryCode(a.resolvedCountry);
+    if (ownCc && !SHELL_JURISDICTIONS_STRICT.has(ownCc) && !hasHomeCountryConflict(a, ownCc)) {
+      addTarget(ownCc, a.groupBrandStem);
+    }
+  }
+
+  return [...dedup.values()].sort(
+    (a, b) =>
+      compareCodeUnit(a.country, b.country) ||
+      compareCodeUnit(a.groupBrandStem, b.groupBrandStem),
+  );
 }

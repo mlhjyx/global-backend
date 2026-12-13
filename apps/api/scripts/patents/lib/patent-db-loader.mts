@@ -23,9 +23,11 @@ import {
 import {
   NAME_ONLY_NATURAL_PERSON_HIGH_VOLUME_THRESHOLD,
   PATENT_COMMERCIAL_LEGAL_CODES,
+  PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH,
   PATENT_NONPROFIT_PUBLIC_LEGAL_CODES,
   SHELL_JURISDICTIONS_HOLDING,
   SHELL_JURISDICTIONS_STRICT,
+  collectShellRegistryLookupTargets,
   computeCanonicalShellKey,
   computeGroupBrandAcronym,
   detectCommercialLegalFormFromVariants,
@@ -34,6 +36,7 @@ import {
   harmonizePersonPatentName,
   isCommercialLegalFormCode,
   isDistinctiveGroupStem,
+  isEligibleCorporateRegistryScheme,
   isNonCorporateAssigneeCandidate,
   matchesPreparedAssigneeWordSet,
   normalizePatentAssignee,
@@ -47,6 +50,8 @@ import {
   type ShellFamilyCountryCount,
   type ShellInventorFamilySummary,
   type ShellPenetrationAssigneeInput,
+  type ShellPenetrationMethod,
+  type ShellRegistryLookupTarget,
 } from '../../../src/patents/patent-name-normalizer';
 import { warmupCjkReadingsIndex } from '../../../src/patents/patent-cjk-readings';
 import { warmupRorNonCompanyIndex } from '../../../src/patents/patent-ror-index';
@@ -3173,6 +3178,512 @@ async function aggregateOneStep8ChunkInTx(
   }
 }
 
+const REGISTRY_LOOKUP_TARGET_BATCH_SIZE = 250;
+const REGISTRY_PER_TARGET_CANDIDATE_CAP = 50;
+const REGISTRY_LOOKUP_TX_TIMEOUT_MS = 30_000;
+const NON_CORPORATE_REGISTRY_SCHEME_SQL_RE =
+  '^(?:assoc|directory|trade_fair|exhibitor|member)(?:_|$)';
+const REGISTRY_TRANSLATE_FROM = 'äöüáàâãåéèêëíìîïóòôõøúùûýÿñçčćđðłńřšśťžźżı';
+const REGISTRY_TRANSLATE_TO = 'aouaaaaaeeeeiiiiooooouuuyyncccddlnrsstzzzi';
+const REGISTRY_SQL_UMLAUT_RE = '([bcdfghjklmnpqrstvwxyz])([aou])e';
+const REGISTRY_SQL_INITIAL_UMLAUT_RE = '(^|[[:space:]])([aou])e';
+const REGISTRY_SQL_BACKREF_12 = '\\1\\2';
+const REGISTRY_SQL_APOSTROPHE_SPLIT_RE =
+  "(^|[^[:alnum:]])(l|d|c|j|n|s|t|qu|dell|all|nell|sull|dall)['’`]([[:alpha:]])";
+const REGISTRY_SQL_APOSTROPHE_SPLIT_REPL = '\\1\\2 \\3';
+const REGISTRY_SQL_APOSTROPHE_STRIP_RE = "['’`]";
+const REGISTRY_SQL_NON_ALNUM_RE = '[^[:alnum:]]+';
+const REGISTRY_SQL_WHITESPACE_RE = '[[:space:]]+';
+
+type RegistryLookupFailureReason =
+  | 'missing_table'
+  | 'permission_denied'
+  | 'query_timeout'
+  | 'query_error';
+
+function extractPgSqlState(err: unknown): string | null {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; meta?: { code?: unknown } };
+    if (typeof rec.meta?.code === 'string' && /^[0-9A-Z]{5}$/u.test(rec.meta.code)) {
+      return rec.meta.code;
+    }
+    if (typeof rec.code === 'string' && /^[0-9A-Z]{5}$/u.test(rec.code) && !rec.code.startsWith('P')) {
+      return rec.code;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/Code:\s*`([0-9A-Z]{5})`/u);
+  return match?.[1] ?? null;
+}
+
+function classifyRegistryLookupError(err: unknown): {
+  readonly sqlState: string | null;
+  readonly reason: RegistryLookupFailureReason;
+} {
+  const sqlState = extractPgSqlState(err);
+  if (sqlState === '42P01') return { sqlState, reason: 'missing_table' };
+  if (sqlState === '42501') return { sqlState, reason: 'permission_denied' };
+  if (sqlState === '57014') return { sqlState, reason: 'query_timeout' };
+  return { sqlState, reason: 'query_error' };
+}
+
+/**
+ * 工商只读事务封装：沿用外层连接身份（不扩大 `patent_import_writer` 权限），
+ * 强制只读与单工作进程内存/超时上限，并在独立事务内隔离 `42P01`/`42501` 防止污染写事务（25P02）。
+ */
+async function runRegistryReadOnlyTransaction<T>(
+  db: PrismaClient,
+  fn: (tx: PrismaTx) => Promise<T>,
+  timeoutMs = REGISTRY_LOOKUP_TX_TIMEOUT_MS,
+): Promise<T> {
+  const boundedTimeoutMs = Math.max(Math.floor(timeoutMs), 5_000);
+  return db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET TRANSACTION READ ONLY`);
+      await tx.$executeRaw(Prisma.sql`
+        SELECT
+          set_config('lock_timeout', '5s', true),
+          set_config('statement_timeout', ${`${boundedTimeoutMs}ms`}, true),
+          set_config('work_mem', '32MB', true),
+          set_config('max_parallel_workers_per_gather', '0', true)
+      `);
+      return fn(tx);
+    },
+    { maxWait: 15_000, timeout: boundedTimeoutMs + 5_000 },
+  );
+}
+
+export interface RegistryJurisdictionPreflightResult {
+  readonly targetMaxLength: number | null;
+  readonly targetFormattedType: string;
+  readonly checkedSource: boolean;
+  readonly maxActiveSchemeLength: number;
+  readonly unavailableReason?: RegistryLookupFailureReason;
+}
+
+async function inspectMatchedRegistryJurisdictionMaxLength(db: PrismaClient): Promise<{
+  readonly maxLength: number | null;
+  readonly formattedType: string;
+}> {
+  const rows = await db.$queryRaw<
+    Array<{ max_char_length: number | null; formatted_type: string }>
+  >(Prisma.sql`
+    SELECT
+      CASE
+        WHEN a.atttypid IN ('character varying'::regtype, 'character'::regtype) AND a.atttypmod > 4
+          THEN (a.atttypmod - 4)::int
+        ELSE NULL::int
+      END AS max_char_length,
+      format_type(a.atttypid, a.atttypmod) AS formatted_type
+    FROM pg_attribute a
+    WHERE a.attrelid = 'patent.assignee_dict'::regclass
+      AND a.attname = 'matched_registry_jurisdiction'
+      AND NOT a.attisdropped
+  `);
+  const row = rows[0];
+  if (!row) {
+    throw new Error(
+      'PATENT_ASSIGNEE_DICT_REGISTRY_COLUMN_MISSING: patent.assignee_dict.matched_registry_jurisdiction not found',
+    );
+  }
+  return {
+    maxLength: row.max_char_length === null ? null : Number(row.max_char_length),
+    formattedType: row.formatted_type,
+  };
+}
+
+/**
+ * R09 P0-02 工商登记标识宽度与旧库兼容预检（在清表之前执行）：
+ *  - 新库（VARCHAR(40)）直接与 `public.registry_entity.scheme VARCHAR(40)` 对齐；
+ *  - 未迁移旧库（如仍为 VARCHAR(16)）若检测到活跃有效法定工商帧/实体含超过目标列宽度的 scheme，
+ *    立刻在清表前报错中止（绝不静默截短标识、绝不先 TRUNCATE 再崩溃）；
+ *  - 旧库若活跃有效 scheme 均在目标列宽度内，打印兼容告警并放行；
+ *  - 若缺工商表（42P01）或无读取权限（42501），按可降级场景放行并由 Step 8 保留历史关联。
+ */
+export async function preflightRegistryJurisdictionWidth(
+  db: PrismaClient,
+): Promise<RegistryJurisdictionPreflightResult> {
+  const col = await inspectMatchedRegistryJurisdictionMaxLength(db);
+  const effectiveLimit = col.maxLength ?? PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH;
+
+  let sourceCheck: {
+    readonly maxLen: number;
+    readonly offendingCount: number;
+    readonly offendingSample: string | null;
+  };
+  try {
+    sourceCheck = await runRegistryReadOnlyTransaction(db, async (tx) => {
+      // 先探测三张工商表的存在性与 SELECT 权限（零全表扫描）
+      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM public.registry_entity LIMIT 0`);
+      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM public.registry_snapshot LIMIT 0`);
+      const rows = await tx.$queryRaw<
+        Array<{
+          max_len: number;
+          offending_count: number;
+          offending_sample: string | null;
+        }>
+      >(Prisma.sql`
+        WITH active_frames AS (
+          SELECT f.scheme
+          FROM public.registry_frame f
+          WHERE f.status = 'ACTIVE'
+            AND lower(f.scheme) ~ '^[a-z0-9_]{2,40}$'
+            AND lower(f.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
+            AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
+            AND COALESCE(f.config->>'category', '') <> 'association'
+        )
+        SELECT
+          COALESCE(MAX(char_length(scheme)), 0)::int AS max_len,
+          COUNT(*) FILTER (WHERE char_length(scheme) > ${effectiveLimit})::int AS offending_count,
+          MIN(scheme) FILTER (WHERE char_length(scheme) > ${effectiveLimit}) AS offending_sample
+        FROM active_frames
+      `);
+      const r = rows[0];
+      return {
+        maxLen: Number(r?.max_len ?? 0),
+        offendingCount: Number(r?.offending_count ?? 0),
+        offendingSample: r?.offending_sample ?? null,
+      };
+    });
+  } catch (err) {
+    const classified = classifyRegistryLookupError(err);
+    if (classified.reason === 'missing_table' || classified.reason === 'permission_denied') {
+      if (col.maxLength !== null && col.maxLength < PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH) {
+        console.warn(
+          JSON.stringify({
+            event: 'PATENT_REGISTRY_SCHEMA_WIDTH_COMPAT_WARN',
+            targetColumnType: col.formattedType,
+            expectedWidth: PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH,
+            sourceChecked: false,
+            reason: classified.reason,
+            sqlState: classified.sqlState,
+          }),
+        );
+      }
+      return {
+        targetMaxLength: col.maxLength,
+        targetFormattedType: col.formattedType,
+        checkedSource: false,
+        maxActiveSchemeLength: 0,
+        unavailableReason: classified.reason,
+      };
+    }
+    throw err;
+  }
+
+  if (sourceCheck.offendingCount > 0) {
+    throw new Error(
+      `PATENT_REGISTRY_SCHEME_WIDTH_INCOMPATIBLE: patent.assignee_dict.matched_registry_jurisdiction is ${col.formattedType} (max=${effectiveLimit} chars), ` +
+        `but public.registry_frame contains ${sourceCheck.offendingCount} active corporate scheme(s) exceeding ${effectiveLimit} chars ` +
+        `(max=${sourceCheck.maxLen}, sample=${sourceCheck.offendingSample ?? 'unknown'}); ` +
+        `apply the forward migration widening matched_registry_jurisdiction to VARCHAR(${PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH}) before retrying`,
+    );
+  }
+
+  if (col.maxLength !== null && col.maxLength < PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH) {
+    console.warn(
+      JSON.stringify({
+        event: 'PATENT_REGISTRY_SCHEMA_WIDTH_COMPAT_WARN',
+        targetColumnType: col.formattedType,
+        expectedWidth: PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH,
+        sourceChecked: true,
+        maxActiveSchemeLength: sourceCheck.maxLen,
+      }),
+    );
+  }
+
+  return {
+    targetMaxLength: col.maxLength,
+    targetFormattedType: col.formattedType,
+    checkedSource: true,
+    maxActiveSchemeLength: sourceCheck.maxLen,
+  };
+}
+
+interface VerifiedRegistryCandidateFetchResult {
+  readonly available: boolean;
+  readonly reason?: RegistryLookupFailureReason;
+  readonly sqlState?: string | null;
+  readonly candidates: RegistryEntityCandidate[];
+  readonly truncatedBuckets: Set<string>;
+}
+
+/**
+ * 按精确 `(country, groupBrandStem)` 目标分批查询有效工商主档候选：
+ *  - 来源有效性：强制 JOIN `registry_frame(status='ACTIVE', scheme一致)` 与 `registry_snapshot(status='PARSED', frame_id一致)`，
+ *    校验单国帧国别一致（全球 LEI / `XX` 帧允许跨国实体），排除 `assoc_member` 等非工商目录；
+ *  - 规范化对齐：基于 `normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFC)` 折叠变音符、标点与撇号，
+ *    在前 5 个词元中匹配目标词干首词（覆盖法语 `SAS`、英语 `The`、德语变音符等前缀与拼写差异），CJK 目标走子串匹配；
+ *  - 消除全局 5000 截断：按 `(target_country, target_stem)` 分桶排序并单桶封顶；若单桶超限则记录告警并标记该桶 fail-closed，
+ *    绝不挤压其他国家或其他壳的候选；
+ *  - 区分「无法读取」与「核对后确无匹配」：遇到 `42501`/`42P01`/超时/查询错误返回 `available: false` 供调用方保留历史关联。
+ */
+async function fetchVerifiedRegistryCandidatesForShells(
+  db: PrismaClient,
+  targets: ReadonlyArray<ShellRegistryLookupTarget>,
+): Promise<VerifiedRegistryCandidateFetchResult> {
+  const candidatesByEntity = new Map<string, RegistryEntityCandidate>();
+  const truncatedBuckets = new Set<string>();
+
+  // 即使目标列表为空，也需探测表可读性以准确区分「核对后确无候选」与「无权限/缺表」
+  if (targets.length === 0) {
+    try {
+      await runRegistryReadOnlyTransaction(db, async (tx) => {
+        await tx.$queryRaw(Prisma.sql`SELECT 1 FROM public.registry_entity LIMIT 0`);
+        await tx.$queryRaw(Prisma.sql`SELECT 1 FROM public.registry_frame LIMIT 0`);
+        await tx.$queryRaw(Prisma.sql`SELECT 1 FROM public.registry_snapshot LIMIT 0`);
+      });
+      return { available: true, candidates: [], truncatedBuckets };
+    } catch (regErr) {
+      const classified = classifyRegistryLookupError(regErr);
+      console.warn(
+        JSON.stringify({
+          event: 'PATENT_REGISTRY_LOOKUP_WARN',
+          reason: classified.reason,
+          sqlState: classified.sqlState,
+          preservingHistoricalRegistryMatches: true,
+          errorType: regErr instanceof Error ? regErr.name : 'unknown',
+        }),
+      );
+      return {
+        available: false,
+        reason: classified.reason,
+        sqlState: classified.sqlState,
+        candidates: [],
+        truncatedBuckets,
+      };
+    }
+  }
+
+  try {
+    for (let offset = 0; offset < targets.length; offset += REGISTRY_LOOKUP_TARGET_BATCH_SIZE) {
+      const batch = targets.slice(offset, offset + REGISTRY_LOOKUP_TARGET_BATCH_SIZE);
+      const batchCountries = [...new Set(batch.map((t) => t.country))].sort();
+      const batchLatinTokens = [
+        ...new Set(batch.filter((t) => !t.isCjk).flatMap((t) => t.matchTokens)),
+      ].sort();
+      const hasCjkTargets = batch.some((t) => t.isCjk);
+      const targetsPayload = JSON.stringify(
+        batch.map((t) => ({
+          country: t.country,
+          stem_key: t.groupBrandStem,
+          stem_folded: t.stemFolded,
+          match_tokens: t.matchTokens,
+          is_cjk: t.isCjk,
+        })),
+      );
+
+      const rows = await runRegistryReadOnlyTransaction(db, async (tx) =>
+        tx.$queryRaw<
+          Array<{
+            target_country: string;
+            target_stem: string;
+            scheme: string;
+            reg_number: string;
+            name: string;
+            name_norm: string;
+            country: string;
+            city: string | null;
+            bucket_total: number;
+          }>
+        >(Prisma.sql`
+          WITH targets AS (
+            SELECT
+              t.country,
+              t.stem_key,
+              t.stem_folded,
+              t.match_tokens,
+              t.is_cjk
+            FROM jsonb_to_recordset(${targetsPayload}::jsonb) AS t(
+              country text,
+              stem_key text,
+              stem_folded text,
+              match_tokens text[],
+              is_cjk boolean
+            )
+          ),
+          valid_entities AS MATERIALIZED (
+            SELECT
+              e.scheme,
+              e.reg_number,
+              e.name,
+              e.name_norm,
+              btrim(e.country) AS country,
+              e.city,
+              btrim(
+                regexp_replace(
+                  regexp_replace(
+                    regexp_replace(
+                      regexp_replace(
+                        regexp_replace(
+                          translate(
+                            replace(
+                              replace(
+                                replace(
+                                  replace(
+                                    lower(normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFC)),
+                                    'ß', 'ss'
+                                  ),
+                                  'æ', 'ae'
+                                ),
+                                'œ', 'oe'
+                              ),
+                              'þ', 'th'
+                            ),
+                            ${REGISTRY_TRANSLATE_FROM},
+                            ${REGISTRY_TRANSLATE_TO}
+                          ),
+                          ${REGISTRY_SQL_UMLAUT_RE},
+                          ${REGISTRY_SQL_BACKREF_12},
+                          'g'
+                        ),
+                        ${REGISTRY_SQL_INITIAL_UMLAUT_RE},
+                        ${REGISTRY_SQL_BACKREF_12},
+                        'g'
+                      ),
+                      ${REGISTRY_SQL_APOSTROPHE_SPLIT_RE},
+                      ${REGISTRY_SQL_APOSTROPHE_SPLIT_REPL},
+                      'g'
+                    ),
+                    ${REGISTRY_SQL_APOSTROPHE_STRIP_RE},
+                    '',
+                    'g'
+                  ),
+                  ${REGISTRY_SQL_NON_ALNUM_RE},
+                  ' ',
+                  'g'
+                )
+              ) AS folded_name
+            FROM public.registry_entity e
+            JOIN public.registry_frame f
+              ON f.id = e.source_frame_id
+             AND f.scheme = e.scheme
+            JOIN public.registry_snapshot s
+              ON s.id = e.last_snapshot_id
+             AND s.frame_id = f.id
+            WHERE e.status = 'ACTIVE'
+              AND e.withdrawn_at IS NULL
+              AND f.status = 'ACTIVE'
+              AND s.status = 'PARSED'
+              AND (f.scheme = 'lei' OR f.country = 'XX' OR f.country = e.country)
+              AND btrim(e.country) = ANY(${batchCountries}::text[])
+              AND lower(e.scheme) ~ '^[a-z0-9_]{2,40}$'
+              AND lower(e.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
+              AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
+              AND COALESCE(f.config->>'category', '') <> 'association'
+          ),
+          tokenized_entities AS MATERIALIZED (
+            SELECT
+              ve.*,
+              regexp_split_to_array(ve.folded_name, ${REGISTRY_SQL_WHITESPACE_RE}) AS folded_tokens
+            FROM valid_entities ve
+            WHERE ve.folded_name <> ''
+          ),
+          filtered_entities AS (
+            SELECT te.*
+            FROM tokenized_entities te
+            WHERE ${hasCjkTargets}
+               OR te.folded_tokens[1:5] && ${batchLatinTokens}::text[]
+          ),
+          matched AS (
+            SELECT
+              t.country AS target_country,
+              t.stem_key AS target_stem,
+              fe.scheme,
+              fe.reg_number,
+              fe.name,
+              fe.name_norm,
+              fe.country,
+              fe.city,
+              ROW_NUMBER() OVER (
+                PARTITION BY t.country, t.stem_key
+                ORDER BY
+                  CASE WHEN fe.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
+                  char_length(fe.folded_name) ASC,
+                  fe.name_norm ASC,
+                  fe.reg_number ASC
+              ) AS bucket_rn,
+              COUNT(*) OVER (
+                PARTITION BY t.country, t.stem_key
+              )::int AS bucket_total
+            FROM targets t
+            JOIN filtered_entities fe
+              ON fe.country = t.country
+             AND (
+               (NOT t.is_cjk AND fe.folded_tokens[1:5] && t.match_tokens)
+               OR (t.is_cjk AND position(t.stem_folded in fe.folded_name) > 0)
+             )
+          )
+          SELECT
+            target_country,
+            target_stem,
+            scheme,
+            reg_number,
+            name,
+            name_norm,
+            country,
+            city,
+            bucket_total
+          FROM matched
+          WHERE bucket_rn <= ${REGISTRY_PER_TARGET_CANDIDATE_CAP}
+          ORDER BY target_country ASC, target_stem ASC, bucket_rn ASC
+        `),
+      );
+
+      for (const r of rows) {
+        const bucketKey = `${r.target_country}|${r.target_stem}`;
+        if (Number(r.bucket_total) > REGISTRY_PER_TARGET_CANDIDATE_CAP && !truncatedBuckets.has(bucketKey)) {
+          truncatedBuckets.add(bucketKey);
+          console.warn(
+            JSON.stringify({
+              event: 'PATENT_REGISTRY_BUCKET_TRUNCATED_WARN',
+              country: r.target_country,
+              totalInBucket: Number(r.bucket_total),
+              cap: REGISTRY_PER_TARGET_CANDIDATE_CAP,
+            }),
+          );
+        }
+        const normalizedScheme = r.scheme.trim().toLowerCase();
+        if (!isEligibleCorporateRegistryScheme(normalizedScheme)) continue;
+        const entityKey = `${normalizedScheme}|${r.reg_number.trim().toUpperCase()}`;
+        if (!candidatesByEntity.has(entityKey)) {
+          candidatesByEntity.set(entityKey, {
+            jurisdiction: normalizedScheme,
+            name: r.name,
+            nameNorm: r.name_norm,
+            country: r.country.trim().toUpperCase(),
+            city: r.city,
+            regNumber: r.reg_number,
+          });
+        }
+      }
+    }
+    return {
+      available: true,
+      candidates: [...candidatesByEntity.values()],
+      truncatedBuckets,
+    };
+  } catch (regErr) {
+    const classified = classifyRegistryLookupError(regErr);
+    console.warn(
+      JSON.stringify({
+        event: 'PATENT_REGISTRY_LOOKUP_WARN',
+        reason: classified.reason,
+        sqlState: classified.sqlState,
+        preservingHistoricalRegistryMatches: true,
+        errorType: regErr instanceof Error ? regErr.name : 'unknown',
+      }),
+    );
+    return {
+      available: false,
+      reason: classified.reason,
+      sqlState: classified.sqlState,
+      candidates: [],
+      truncatedBuckets: new Set<string>(),
+    };
+  }
+}
+
 /**
  * Step 8（8a-1 ～ 8d）按主体独立分段聚合 + 全表确定性壳分类与三步穿透：
  *  1) 按 publication_assignee 权重把 assignee_dict.id 切成均衡区间段（每段默认 ~350k 行，使 Hash Join 单批常驻 32MB work_mem）；
@@ -3916,6 +4427,13 @@ export async function runStep8AssigneeDictAggregation(
             total_pub_count: number;
             family_count: number;
             inventor_countries: unknown;
+            inferred_operating_country: string | null;
+            secondary_operating_country: string | null;
+            shell_penetration_method: ShellPenetrationMethod | null;
+            shell_unresolved: boolean;
+            matched_registry_jurisdiction: string | null;
+            matched_registry_entity_name: string | null;
+            matched_registry_city: string | null;
           }>
         >(Prisma.sql`
           WITH shell_stems AS (
@@ -3934,7 +4452,14 @@ export async function runStep8AssigneeDictAggregation(
             d.raw_name_variants,
             d.total_pub_count,
             d.family_count,
-            d.inventor_countries
+            d.inventor_countries,
+            d.inferred_operating_country,
+            d.secondary_operating_country,
+            d.shell_penetration_method,
+            d.shell_unresolved,
+            d.matched_registry_jurisdiction,
+            d.matched_registry_entity_name,
+            d.matched_registry_city
           FROM patent.assignee_dict d
           WHERE d.entity_kind = 'ip_holding_shell'
              OR d.is_shell_candidate = true
@@ -4630,55 +5155,6 @@ export async function runStep8AssigneeDictAggregation(
         await refreshSyncRunHeartbeat(db, syncRunId);
       }
 
-      const shellFirstTokens = [
-        ...new Set(
-          shellRowsOnly
-            .map((r) => r.group_brand_stem.split(' ')[0]!)
-            .filter(Boolean),
-        ),
-      ].sort();
-
-      let registryCandidates: RegistryEntityCandidate[] = [];
-      if (shellFirstTokens.length > 0) {
-        try {
-          const regRows = await db.$queryRaw<
-            Array<{
-              scheme: string;
-              name: string;
-              name_norm: string;
-              country: string;
-              city: string | null;
-            }>
-          >(Prisma.sql`
-            SELECT scheme, name, name_norm, country, city
-            FROM public.registry_entity
-            WHERE status = 'ACTIVE'
-              AND withdrawn_at IS NULL
-              AND lower(split_part(name_norm, ' ', 1)) = ANY(${shellFirstTokens}::text[])
-            ORDER BY country ASC, name_norm ASC, reg_number ASC
-            LIMIT 5000
-          `);
-          registryCandidates = regRows.map((r) => ({
-            jurisdiction: r.scheme,
-            name: r.name,
-            nameNorm: r.name_norm,
-            country: r.country.trim().toUpperCase(),
-            city: r.city,
-          }));
-        } catch (regErr) {
-          console.warn(
-            JSON.stringify({
-              event: 'PATENT_REGISTRY_LOOKUP_WARN',
-              message:
-                regErr instanceof Error
-                  ? regErr.message.slice(0, 300)
-                  : String(regErr).slice(0, 300),
-            }),
-          );
-          registryCandidates = [];
-        }
-      }
-
       const shellInputs: ShellPenetrationAssigneeInput[] = shellAndPeerRows.map((r) => {
         const id = Number(r.id);
         const isShellRow = r.entity_kind === 'ip_holding_shell' || r.is_shell_candidate;
@@ -4694,6 +5170,13 @@ export async function runStep8AssigneeDictAggregation(
           : undefined;
         const famCcCounts = isShellRow ? shellFamCcById.get(id) : undefined;
         const distinctKeys = isShellRow ? shellDistinctKeysById.get(id) : undefined;
+        const hasExistingRegistryMatch =
+          isShellRow &&
+          Boolean(
+            r.matched_registry_jurisdiction ||
+              r.matched_registry_entity_name ||
+              r.matched_registry_city,
+          );
         return {
           id,
           nameNorm: r.name_norm,
@@ -4708,15 +5191,46 @@ export async function runStep8AssigneeDictAggregation(
           ...(invSummary !== undefined ? { inventorFamilySummary: invSummary } : {}),
           ...(famCcCounts !== undefined ? { familyCountryCounts: famCcCounts } : {}),
           ...(distinctKeys !== undefined ? { distinctInventorKeys: distinctKeys } : {}),
+          ...(hasExistingRegistryMatch
+            ? {
+                existingRegistryMatch: {
+                  inferredOperatingCountry: r.inferred_operating_country,
+                  secondaryOperatingCountry: r.secondary_operating_country,
+                  shellPenetrationMethod: r.shell_penetration_method,
+                  jurisdiction: r.matched_registry_jurisdiction,
+                  entityName: r.matched_registry_entity_name,
+                  city: r.matched_registry_city,
+                },
+              }
+            : {}),
           rawNameVariants: Array.isArray(r.raw_name_variants) ? r.raw_name_variants : [],
           totalPubCount: Number(r.total_pub_count ?? 0),
           familyCount: Number(r.family_count ?? 0),
         };
       });
 
+      const jurisdictionCol = await inspectMatchedRegistryJurisdictionMaxLength(db);
+      const lookupTargets = collectShellRegistryLookupTargets(shellInputs);
+      const registryLookup = await fetchVerifiedRegistryCandidatesForShells(db, lookupTargets);
+
+      // 旧库预检与实际回写之间，来源可能刚启用。本批无法完整保存时停用
+      // 工商佐证，不截短标识，也不能在主数据已清空后因辅助信息失败。
+      const width = jurisdictionCol.maxLength ?? PATENT_MATCHED_REGISTRY_JURISDICTION_MAX_LENGTH;
+      const tooWide = registryLookup.candidates.some(c => Array.from(c.jurisdiction).length > width);
+      if (tooWide) {
+        console.warn(JSON.stringify({
+          event: 'PATENT_REGISTRY_WIDTH_CHANGED_AFTER_PREFLIGHT',
+          maxLength: width,
+        }));
+      }
       const penetrations = resolveShellPenetrations(
         shellInputs,
-        registryCandidates,
+        tooWide ? [] : registryLookup.candidates,
+        [],
+        {
+          registryLookupAvailable: registryLookup.available && !tooWide,
+          truncatedRegistryBuckets: registryLookup.truncatedBuckets,
+        },
       );
       const penEntries = [...penetrations.values()];
       for (const pen of penEntries) {
@@ -4763,7 +5277,7 @@ export async function runStep8AssigneeDictAggregation(
               shell_unresolved boolean,
               operating_assignee_dict_id bigint,
               co_assignee_dict_ids bigint[],
-              matched_registry_jurisdiction varchar(16),
+              matched_registry_jurisdiction varchar(40),
               matched_registry_entity_name text,
               matched_registry_city text
             )
@@ -4903,6 +5417,9 @@ export async function loadSnapshotsIntoDatabase(
       `PATENT_IMPORT_PRINCIPAL_CANNOT_MANAGE_INDEXES: clearsUnloggedData=true requires patent schema/table owner or superuser (session_user=${connInfo[0].session_user})`,
     );
   }
+
+  // 2.2 R09 P0-02 工商登记标识宽度与旧库兼容预检（必须在清表前拒绝不兼容的超宽 scheme，绝不静默截短）
+  await preflightRegistryJurisdictionWidth(db);
 
   // 2.5 S1 互斥锁：在专用非事务单连接上持有会话级 pg_try_advisory_lock 直到整次运行（含 catch 恢复）结束
   const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
