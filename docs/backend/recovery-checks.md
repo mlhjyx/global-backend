@@ -33,4 +33,15 @@
 1. [流式终态](../../apps/api/src/temporal/discovery.streaming.activities.ts)发出 DiscoveryRunCompleted 后，仅在 evaluated 大于零时同事务写入 QualifyRequested。检查 L1 处理数、失败数、超时数和 queryLoss。完成信号本身不能证明已评分或已有买家。原包定义见[集成合同](../../packages/contracts/INTEGRATION.md)。
 2. 交付后到 [SaaS 作业排查](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/worker-operations.md)核对入箱、投影、交付与界面队列。本机双仓可直接从 SaaS 文档索引进入。新采购在同一买家下分别编号，跟进档案里的画像 ID 不能当作每笔采购的主键。
 3. 核对判据时按实际运行路径选择[流式 fit-v3](../../apps/api/src/discovery/streaming/fit-v3.ts)或[五项 fit-v2](../../apps/api/src/discovery/judgment/fit-rubric.ts)，检查原请求的版本、适用场景和模型回执。两者与[线索的六维计分](../../apps/api/src/lead/scoring.ts)分别记录。执行重判之前先看[既有规则与人工裁决保护](judgment-rejudge-batch.md)。
-4. 专利数据的 researchEvidence 为 linked 时只表示确认至少一条同号且研究同步时间不早于文献同步的记录。unknown 表示尚无足够证据，blocked 表示研究同步还在进行或上次失败。恢复后核对全部八张表和最新成功记录的标识、快照标签、完成时间，不能只看同步账目或一条标杆记录。
+4. 专利研究数据按下方的同步记录、覆盖率和新鲜度单独验收。主数据恢复后仍需核对全部八张表和最新成功记录的标识、快照标签、完成时间。
+
+## 专利研究数据的恢复判定
+
+主数据的六张业务表和代次标记可从主快照恢复。研究附表 `patent.publication_research` 使用独立快照。数据库备份跳过无日志表的数据，恢复后须先查持久的 `patent.sync_run`，再按 `RESEARCH_SYNC` 的时间和状态分辨下列情况。
+
+- 表空且没有研究同步账目，登记为没有装载记录。不能推断主文献不存在。
+- 表空且有成功导入记录，核对成功行数。如曾写入非零行，检查崩溃和还原记录，先恢复同批主数据，再恢复独立研究快照。不要自动重跑云端查询。
+- 只有表内行但缺少同步账目，或行时间落在最近一次同步窗口以外，不能作为有效研究证据。最近一次同步在途、失败、未完成或未导入任何行时，研究结果暂停提供。
+- 以当前文献数为分母，核对同号、研究同步时间不早于主文献且位于最近一次成功同步起止时间内的行数。另记有效技术词和相似文献的非空覆盖，保留源表版本、许可、校验摘要和实际扫描量。
+
+读取服务的 `researchEvidence=linked` 仅表示探针至少找到一条符合上述时间条件的关联。没有命中为 `unknown`，同步受阻为 `blocked`。只有 `linked` 会设置 `researchReady=true`。恢复验收还须全量核对，不能用一次探针代替。来源为 Google Patents Public Datasets 的 [Google Patents Research](https://console.cloud.google.com/bigquery?p=patents-public-data&d=google_patents_research&t=publications&page=table) 时，保留 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名、提取日期及字段裁剪说明。

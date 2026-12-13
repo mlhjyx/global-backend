@@ -239,10 +239,20 @@ const RESEARCH_PROBE_LIMIT = 64;
 // 研究补数没有指向主表代次的外键。补数中或失败时不能透传部分写入的结果。
 // 在业务 SQL 内重复检查，避免旧缓存跨过研究任务启动或失败。
 const researchSyncBlocked = Prisma.sql`COALESCE((
-  SELECT status <> 'SUCCEEDED' FROM patent.sync_run
+  SELECT status <> 'SUCCEEDED' OR finished_at IS NULL OR imported_row_count < 1 FROM patent.sync_run
   WHERE job_kind = 'RESEARCH_SYNC'
   ORDER BY started_at DESC, id DESC LIMIT 1
 ), false)`;
+
+// 研究行必须落在最近一次成功同步的写入时段内。单纯同号且比主文献新，不能排除
+// 未登记写入或上次同步遗留的行。每次业务查询独立读取账目，不借用可用性缓存。
+const researchSyncWindow = Prisma.sql`(
+  SELECT CASE WHEN status = 'SUCCEEDED' AND finished_at >= started_at
+      AND imported_row_count > 0 AND target_scope = 'publication_research'
+    THEN tstzrange(started_at, finished_at, '[]') END
+  FROM patent.sync_run WHERE job_kind = 'RESEARCH_SYNC'
+  ORDER BY started_at DESC, id DESC LIMIT 1
+)`;
 const ALERT_COOLDOWN_MS = 60_000;
 const MAX_CANDIDATE_MATCH_FETCH = 40;
 const MAX_REP_PATENTS_PER_CANDIDATE = 5;
@@ -580,7 +590,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
             // 增量只刷新发生变化的主表行，故用文献自身的 synced_at，不用整库发布时间。
             const sample = await tx.$queryRaw<Array<{ publication_number: string; linked: boolean }>>(
               Prisma.sql`
-                SELECT r.publication_number, COALESCE(p.synced_at <= r.synced_at, false) AS linked
+                SELECT r.publication_number, COALESCE(p.synced_at <= r.synced_at AND r.synced_at <@ ${researchSyncWindow}, false) AS linked
                 FROM (
                   SELECT publication_number, synced_at FROM patent.publication_research
                   WHERE publication_number >= ${this.researchProbeStart}
@@ -739,7 +749,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
       ? Prisma.sql`
           LEFT JOIN patent.publication_research pr2
             ON pr2.publication_number = sub.publication_number
-           AND pr2.synced_at >= sub.synced_at AND NOT ${researchSyncBlocked}
+           AND pr2.synced_at >= sub.synced_at AND pr2.synced_at <@ ${researchSyncWindow}
         `
       : Prisma.empty;
 
@@ -1161,7 +1171,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
         ? Prisma.sql`
             LEFT JOIN patent.publication_research pr
               ON pr.publication_number = p.publication_number
-             AND pr.synced_at >= p.synced_at AND NOT ${researchSyncBlocked}
+             AND pr.synced_at >= p.synced_at AND pr.synced_at <@ ${researchSyncWindow}
           `
         : Prisma.empty;
 
@@ -1710,7 +1720,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
       ? Prisma.sql`
           LEFT JOIN patent.publication_research pr
             ON pr.publication_number = sub.publication_number
-           AND pr.synced_at >= sub.synced_at AND NOT ${researchSyncBlocked}
+           AND pr.synced_at >= sub.synced_at AND pr.synced_at <@ ${researchSyncWindow}
         `
       : Prisma.empty;
 
