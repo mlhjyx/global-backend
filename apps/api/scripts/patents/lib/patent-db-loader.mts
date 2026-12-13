@@ -3583,18 +3583,22 @@ async function fetchVerifiedRegistryCandidatesForShells(
           ),
           -- 先展开再连接，避免规划器按国家连接后才为每个目标重复展开。
           latin_entities AS MATERIALIZED (
-            SELECT country, scheme, reg_number, unnest(folded_tokens[1:5]) AS token
+            SELECT country, scheme, reg_number, name, name_norm, city, folded_name,
+                   unnest(folded_tokens[1:5]) AS token
             FROM tokenized_entities
           ),
           latin_hits AS (
-            SELECT DISTINCT t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number
+            SELECT DISTINCT ON (t.country, t.stem_key, fe.scheme, fe.reg_number)
+              t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
+              fe.name, fe.name_norm, fe.city, fe.folded_name
             FROM latin_entities fe
             JOIN latin_targets t ON t.country = fe.country AND t.token = fe.token
           ),
           hits AS (
             SELECT * FROM latin_hits
             UNION ALL
-            SELECT t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number
+            SELECT t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
+                   fe.name, fe.name_norm, fe.city, fe.folded_name
             FROM targets t JOIN tokenized_entities fe ON t.country = fe.country
             WHERE t.is_cjk AND position(t.stem_folded in fe.folded_name) > 0
           ),
@@ -3602,26 +3606,24 @@ async function fetchVerifiedRegistryCandidatesForShells(
             SELECT
               t.country AS target_country,
               t.stem_key AS target_stem,
-              fe.scheme,
-              fe.reg_number,
-              fe.name,
-              fe.name_norm,
-              fe.country,
-              fe.city,
+              t.scheme,
+              t.reg_number,
+              t.name,
+              t.name_norm,
+              t.country,
+              t.city,
               ROW_NUMBER() OVER (
                 PARTITION BY t.country, t.stem_key
                 ORDER BY
-                  CASE WHEN fe.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
-                  char_length(fe.folded_name) ASC,
-                  fe.name_norm ASC,
-                  fe.reg_number ASC
+                  CASE WHEN t.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
+                  char_length(t.folded_name) ASC,
+                  t.name_norm ASC,
+                  t.reg_number ASC
               ) AS bucket_rn,
               COUNT(*) OVER (
                 PARTITION BY t.country, t.stem_key
               )::int AS bucket_total
             FROM hits t
-            JOIN tokenized_entities fe
-              ON fe.country = t.country AND fe.scheme = t.scheme AND fe.reg_number = t.reg_number
           )
           SELECT
             target_country,
