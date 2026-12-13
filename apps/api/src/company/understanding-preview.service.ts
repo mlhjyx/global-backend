@@ -4,7 +4,7 @@ import { hasValidDocumentClaimApprovalAudit, loadDocumentClaimBindingsInTransact
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { isExcludedUnderstandingPage, siteAuthority } from '../adapters/site-links';
-import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
+import { hasReviewableWebsiteOfferingEvidence } from './website-claim-evidence';
 import { isNonManufacturingIndustry, suggestEquipmentIndustry } from './understanding-industry';
 import { compileMarketCountryAliases, extractWebsiteMarkets, type MarketEvidence } from './understanding-markets';
 import {
@@ -273,7 +273,10 @@ export class UnderstandingPreviewService {
           .filter((row) =>
             belongsToSite(row.sourceUrl, authority) &&
             (!row.sourceUrl || row.source === 'manual' || row.source === 'onboarding' ||
-              (!isExcludedUnderstandingPage(row.sourceUrl) && !isWebsiteOfferingNoise(row.name, row.evidence))),
+              (!isExcludedUnderstandingPage(row.sourceUrl) && hasReviewableWebsiteOfferingEvidence(
+                { name: row.name, evidence: row.evidence ?? undefined },
+                { sourceUrl: row.sourceUrl, website: company.website, companyName: company.name },
+              ))),
           )
           .slice(0, 24)
           .map((row) => ({
