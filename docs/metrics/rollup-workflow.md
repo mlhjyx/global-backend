@@ -59,8 +59,8 @@ node --import tsx apps/api/scripts/measurement-rollup.mts --backfill-days 180
 
 ## 4. 触发与排期
 
-- 工作流已在客户 Worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows.ts` 导出），但未加入 `SweepSchedulerService` 自动定时调度。
-- 运维按需使用上面的本地命令手动运行汇总或回填。
+- 工作流已在客户 Worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows.ts` 导出），由 API 的 `SweepSchedulerService` 在启动和周期检查时为最近一个已结束的 UTC 日派发一次。工作流 ID 为 `measurement-rollup-YYYY-MM-DD`，日期与业务窗口一致，Temporal 拒绝重复启动。
+- 可用 `MEASUREMENT_ROLLUP_ENABLED=off` 暂停。多日停机不会自动重算更早日期，按需使用上面的命令补算并注明执行时点。当前状态可能已经改变，重算值不等于原日现场记录。已启动的任务失败时需检查执行记录并单独处理。
 
 ### 来源指标返回 42501 时
 

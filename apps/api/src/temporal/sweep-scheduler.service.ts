@@ -13,7 +13,6 @@ import { WorkflowIdReusePolicy } from '@temporalio/client';
 import { TemporalClient } from './temporal.client';
 import {
   BACKLOG_SWEEP_SCHEDULE_ID,
-  BACKLOG_SWEEP_WORKFLOW,
   CONTACT_REVERIFY_SWEEP_SCHEDULE_ID,
   CONTACT_REVERIFY_SWEEP_WORKFLOW,
   CONTACT_WEEKLY_REPORT_SCHEDULE_ID,
@@ -34,14 +33,15 @@ import {
 interface SweepDefinition {
   scheduleId: string;
   workflowType: string;
-  everyEnv: string;
+  everyEnv?: string;
   everyDefault: string;
   args: unknown[];
   workflowExecutionTimeout?: string;
 }
 
 export const CUSTOMER_SWEEPS: readonly SweepDefinition[] = Object.freeze([
-  { scheduleId: BACKLOG_SWEEP_SCHEDULE_ID, workflowType: BACKLOG_SWEEP_WORKFLOW, everyEnv: 'BACKLOG_SWEEP_EVERY', everyDefault: '24h', args: [{}] },
+  // Backlog execution requires a platform authority binding that is not available yet.
+  { scheduleId: 'measurement-rollup', workflowType: 'measurementRollupWorkflow', everyDefault: '24h', args: [{}], workflowExecutionTimeout: '30 minutes' },
   { scheduleId: EXTERNAL_INTENT_SWEEP_SCHEDULE_ID, workflowType: EXTERNAL_INTENT_SWEEP_WORKFLOW, everyEnv: 'EXTERNAL_INTENT_SWEEP_EVERY', everyDefault: '6h', args: [{}] },
   { scheduleId: RAW_RETENTION_SWEEP_SCHEDULE_ID, workflowType: RAW_RETENTION_SWEEP_WORKFLOW, everyEnv: 'RAW_RETENTION_SWEEP_EVERY', everyDefault: '24h', args: [{}] },
   { scheduleId: SANCTIONS_REFRESH_SCHEDULE_ID, workflowType: SANCTIONS_REFRESH_WORKFLOW, everyEnv: 'SANCTIONS_REFRESH_EVERY', everyDefault: '24h', args: [], workflowExecutionTimeout: '2 hours' },
@@ -64,7 +64,8 @@ export function parseSweepDuration(text: string | undefined): number | null {
   const unit = match[2]!.toLowerCase();
   const factor =
     unit === 'ms' ? 1 : unit === 's' ? 1_000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
-  return value > 0 ? value * factor : null;
+  const ms = value * factor;
+  return ms > 0 && Number.isSafeInteger(ms) ? ms : null;
 }
 
 function schedulerEnabled(): boolean {
@@ -83,6 +84,7 @@ export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
       console.log('[sweep-scheduler] disabled by SWEEP_SCHEDULER_ENABLED');
       return;
     }
+    console.warn(`[sweep-scheduler] ${BACKLOG_SWEEP_SCHEDULE_ID} blocked: EXECUTION_BUDGET_PLATFORM_AUTHORITY_REQUIRED`);
     // 启动补跑：错过周期桶的 sweep 立刻补一次（workflowId 去重保证不会与在跑实例叠跑）。
     await this.tick();
     const tickMs = Math.max(parseSweepDuration(process.env.SWEEP_SCHEDULER_TICK) ?? 60_000, 5_000);
@@ -112,10 +114,15 @@ export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async startPeriodBucket(sweep: SweepDefinition, now: Date): Promise<void> {
-    const everyMs = parseSweepDuration(process.env[sweep.everyEnv]) ?? parseSweepDuration(sweep.everyDefault);
+    const daily = sweep.scheduleId === 'measurement-rollup';
+    if (daily && /^(0|false|off|no)$/i.test(process.env.MEASUREMENT_ROLLUP_ENABLED?.trim() ?? '')) return;
+    const everyMs = parseSweepDuration(sweep.everyEnv ? process.env[sweep.everyEnv] : undefined)
+      ?? parseSweepDuration(sweep.everyDefault);
     if (!everyMs) return;
     const period = Math.floor(now.getTime() / everyMs);
-    const workflowId = `${sweep.scheduleId}-${period}`;
+    // The reporting window and the idempotency key must refer to the same complete UTC day.
+    const day = daily ? new Date((period - 1) * everyMs).toISOString().slice(0, 10) : undefined;
+    const workflowId = `${sweep.scheduleId}-${day ?? period}`;
     try {
       // 以工作流类型名字符串启动（与 relay 的 startWorkflowIdempotent 同一 API）；sweep 的
       // 输入/超时是按调度定义的动态值，SDK 的静态泛型在这里收窄不了，故按契约形状传入。
@@ -123,7 +130,7 @@ export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
         taskQueue: UNDERSTANDING_TASK_QUEUE,
         workflowId,
         workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-        args: sweep.args,
+        args: day ? [{ day }] : sweep.args,
         ...(sweep.workflowExecutionTimeout
           ? { workflowExecutionTimeout: sweep.workflowExecutionTimeout }
           : {}),

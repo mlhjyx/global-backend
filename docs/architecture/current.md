@@ -133,7 +133,7 @@ Relay 默认按单写者运行；如部署多副本，需先确认数据库支�
 
 引擎的平台 Worker 已退役，客户侧周期任务由 API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 驱动：按周期分桶生成 `workflowId`，通过 `StartWorkflowExecution` + `REJECT_DUPLICATE` 交给客户 Temporal Worker 执行，天然防叠跑。当前托管 8 类周期任务：
 
-- `backlog-sweep`（默认 24h）
+- `measurement-rollup` 每天汇总最近一个已结束的 UTC 业务日，并刷新对应周表。可用 `MEASUREMENT_ROLLUP_ENABLED=off` 单独暂停。
 - `external-intent-sweep`（默认 6h）
 - `raw-retention-sweep`（默认 24h）
 - `sanctions-refresh`（默认 24h）
@@ -141,6 +141,8 @@ Relay 默认按单写者运行；如部署多副本，需先确认数据库支�
 - `seller-document-pending-cleanup`（默认 1h）
 - `contact-reverify-sweep`（默认 24h，可通过 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 单独暂停）
 - `contact-weekly-report`（默认 168h）
+
+`backlog-sweep` 缺少平台预算授权绑定，已从周期调度移除。启动日志记录 `EXECUTION_BUDGET_PLATFORM_AUTHORITY_REQUIRED`，活动仍保留预算检查。
 
 如需临时关闭全部周期调度，可设置 `SWEEP_SCHEDULER_ENABLED=off`。
 
