@@ -3459,10 +3459,6 @@ async function fetchVerifiedRegistryCandidatesForShells(
     for (let offset = 0; offset < targets.length; offset += REGISTRY_LOOKUP_TARGET_BATCH_SIZE) {
       const batch = targets.slice(offset, offset + REGISTRY_LOOKUP_TARGET_BATCH_SIZE);
       const batchCountries = [...new Set(batch.map((t) => t.country))].sort();
-      const batchLatinTokens = [
-        ...new Set(batch.filter((t) => !t.isCjk).flatMap((t) => t.matchTokens)),
-      ].sort();
-      const hasCjkTargets = batch.some((t) => t.isCjk);
       const targetsPayload = JSON.stringify(
         batch.map((t) => ({
           country: t.country,
@@ -3579,40 +3575,55 @@ async function fetchVerifiedRegistryCandidatesForShells(
             FROM valid_entities ve
             WHERE ve.folded_name <> ''
           ),
-          filtered_entities AS (
-            SELECT te.*
-            FROM tokenized_entities te
-            WHERE ${hasCjkTargets}
-               OR te.folded_tokens[1:5] && ${batchLatinTokens}::text[]
+          -- 按国别与词元做等值连接，避免同国每个主体逐行比较整批数组。
+          -- 以登记体系与注册号去重，同一登记项重复命中同一目标只计一次。
+          latin_targets AS (
+            SELECT country, stem_key, stem_folded, unnest(match_tokens) AS token
+            FROM targets WHERE NOT is_cjk
+          ),
+          -- 先展开再连接，避免规划器按国家连接后才为每个目标重复展开。
+          latin_entities AS MATERIALIZED (
+            SELECT country, scheme, reg_number, name, name_norm, city, folded_name,
+                   unnest(folded_tokens[1:5]) AS token
+            FROM tokenized_entities
+          ),
+          latin_hits AS (
+            SELECT DISTINCT ON (t.country, t.stem_key, fe.scheme, fe.reg_number)
+              t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
+              fe.name, fe.name_norm, fe.city, fe.folded_name
+            FROM latin_entities fe
+            JOIN latin_targets t ON t.country = fe.country AND t.token = fe.token
+          ),
+          hits AS (
+            SELECT * FROM latin_hits
+            UNION ALL
+            SELECT t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
+                   fe.name, fe.name_norm, fe.city, fe.folded_name
+            FROM targets t JOIN tokenized_entities fe ON t.country = fe.country
+            WHERE t.is_cjk AND position(t.stem_folded in fe.folded_name) > 0
           ),
           matched AS (
             SELECT
               t.country AS target_country,
               t.stem_key AS target_stem,
-              fe.scheme,
-              fe.reg_number,
-              fe.name,
-              fe.name_norm,
-              fe.country,
-              fe.city,
+              t.scheme,
+              t.reg_number,
+              t.name,
+              t.name_norm,
+              t.country,
+              t.city,
               ROW_NUMBER() OVER (
                 PARTITION BY t.country, t.stem_key
                 ORDER BY
-                  CASE WHEN fe.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
-                  char_length(fe.folded_name) ASC,
-                  fe.name_norm ASC,
-                  fe.reg_number ASC
+                  CASE WHEN t.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
+                  char_length(t.folded_name) ASC,
+                  t.name_norm ASC,
+                  t.reg_number ASC
               ) AS bucket_rn,
               COUNT(*) OVER (
                 PARTITION BY t.country, t.stem_key
               )::int AS bucket_total
-            FROM targets t
-            JOIN filtered_entities fe
-              ON fe.country = t.country
-             AND (
-               (NOT t.is_cjk AND fe.folded_tokens[1:5] && t.match_tokens)
-               OR (t.is_cjk AND position(t.stem_folded in fe.folded_name) > 0)
-             )
+            FROM hits t
           )
           SELECT
             target_country,
