@@ -192,6 +192,19 @@ function clause(field: string, values: string[]): string {
   return values.length === 1 ? `${field}=${values[0]}` : `${field} IN (${values.join(' ')})`;
 }
 
+// Align narrative fields with the durable TED schema before persisting the batch.
+// Never shorten identifiers, addresses or party lists to manufacture a unique match.
+function noticeText(value: string, limit: number): string {
+  const text = value.replace(/\0/gu, '').normalize('NFC');
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}
+
+function lotText(value: unknown, limit: number): string[] {
+  return dedupeNonEmpty(unpackMultilang(value).map(text => noticeText(text, limit))).slice(0, 32);
+}
+
 /**
  * 一条原始 notice（按 field 名投影的对象）→ 归一 TedAwardNotice。
  * TED Search 的各数组独立聚合，等长也不能用下标关联（如 864078-2026）。
@@ -202,8 +215,8 @@ export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
   const totalValue = firstNumber(raw['total-value']);
   const totalValueCurrency = firstString(raw['total-value-cur']);
   const noticeTitle = firstString(raw['notice-title']);
-  const lotTitles = dedupeNonEmpty(unpackMultilang(raw['title-lot']));
-  const lotDescriptions = dedupeNonEmpty(unpackMultilang(raw['description-lot']));
+  const lotTitles = lotText(raw['title-lot'], 500);
+  const lotDescriptions = lotText(raw['description-lot'], 2000);
   const buyerCities = dedupeNonEmpty(unpackMultilang(raw['buyer-city']));
   const buyerInternetAddresses = dedupeNonEmpty(asStringArray(raw['buyer-internet-address']));
   const buyerEmails = dedupeNonEmpty(asStringArray(raw['buyer-email']));
@@ -213,10 +226,10 @@ export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
     publicationDate: firstString(raw['publication-date']),
     noticeType: firstString(raw['notice-type']),
     formType: firstString(raw['form-type']),
-    cpvCodes: asStringArray(raw['classification-cpv']),
-    ...(totalValue !== undefined ? { totalValue } : {}),
+    cpvCodes: dedupeNonEmpty(asStringArray(raw['classification-cpv'])).slice(0, 64),
+    ...(totalValue !== undefined && totalValue >= 0 && totalValue <= 1e15 ? { totalValue } : {}),
     ...(totalValueCurrency ? { totalValueCurrency } : {}),
-    ...(noticeTitle ? { noticeTitle } : {}),
+    ...(noticeTitle ? { noticeTitle: noticeText(noticeTitle, 2000) } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
     buyerNames: organizationNameSlots(languageGroups(raw['buyer-name'])),
@@ -382,8 +395,8 @@ export function mapContractNotice(raw: Record<string, unknown>): TedContractNoti
   const totalValue = firstNumber(raw['total-value']);
   const totalValueCurrency = firstString(raw['total-value-cur']);
   const noticeTitle = firstString(raw['notice-title']);
-  const lotTitles = dedupeNonEmpty(unpackMultilang(raw['title-lot']));
-  const lotDescriptions = dedupeNonEmpty(unpackMultilang(raw['description-lot']));
+  const lotTitles = lotText(raw['title-lot'], 500);
+  const lotDescriptions = lotText(raw['description-lot'], 2000);
   const buyerCities = dedupeNonEmpty(unpackMultilang(raw['buyer-city']));
   const buyerInternetAddresses = dedupeNonEmpty(asStringArray(raw['buyer-internet-address']));
   const buyerEmails = dedupeNonEmpty(asStringArray(raw['buyer-email']));
@@ -393,10 +406,10 @@ export function mapContractNotice(raw: Record<string, unknown>): TedContractNoti
     publicationDate,
     publicationDateIso: tedDateToIso(publicationDate),
     noticeType: firstString(raw['notice-type']),
-    cpvCodes: asStringArray(raw['classification-cpv']),
-    ...(totalValue !== undefined ? { totalValue } : {}),
+    cpvCodes: dedupeNonEmpty(asStringArray(raw['classification-cpv'])).slice(0, 64),
+    ...(totalValue !== undefined && totalValue >= 0 && totalValue <= 1e15 ? { totalValue } : {}),
     ...(totalValueCurrency ? { totalValueCurrency } : {}),
-    ...(noticeTitle ? { noticeTitle } : {}),
+    ...(noticeTitle ? { noticeTitle: noticeText(noticeTitle, 2000) } : {}),
     ...(lotTitles.length ? { lotTitles } : {}),
     ...(lotDescriptions.length ? { lotDescriptions } : {}),
     buyerNames: organizationNameSlots(languageGroups(raw['buyer-name'])),
