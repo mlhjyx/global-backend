@@ -50,7 +50,6 @@ import {
   type ShellFamilyCountryCount,
   type ShellInventorFamilySummary,
   type ShellPenetrationAssigneeInput,
-  type ShellPenetrationMethod,
   type ShellRegistryLookupTarget,
 } from '../../../src/patents/patent-name-normalizer';
 import { warmupCjkReadingsIndex } from '../../../src/patents/patent-cjk-readings';
@@ -3182,7 +3181,27 @@ const REGISTRY_LOOKUP_TARGET_BATCH_SIZE = 250;
 const REGISTRY_PER_TARGET_CANDIDATE_CAP = 50;
 const REGISTRY_LOOKUP_TX_TIMEOUT_MS = 30_000;
 const NON_CORPORATE_REGISTRY_SCHEME_SQL_RE =
-  '^(?:assoc|directory|trade_fair|exhibitor|member)(?:_|$)';
+  '(^|_)(assoc|association|directory|trade_fair|exhibitor|member|leis?|gleif[a-z0-9]*|candidates?|subset|partial)(_|$)';
+
+// ACTIVE 仅表示可以使用该帧。专利归属另需整国来源及本次快照分别明确准入。
+// 只忽略已知的描述性字段，缺失、未知范围标记及字符串形式的布尔值均拒收。
+const ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL = Prisma.sql`
+  AND f.country <> 'XX'
+  AND CASE WHEN jsonb_typeof(f.config) = 'object' THEN
+      COALESCE(jsonb_typeof(f.config->'fileNamePattern'), 'string') = 'string' AND
+      COALESCE(jsonb_typeof(f.config->'encoding'), 'string') = 'string' AND
+      COALESCE(jsonb_typeof(f.config->'attribution'), 'string') = 'string' AND
+      (f.config - ARRAY['fileNamePattern','encoding','attribution']) =
+        '{"scope":"full_registry","fullCountryCoverage":true,"patentAttribution":true}'::jsonb
+    ELSE false END
+  AND CASE WHEN jsonb_typeof(s.manifest) = 'object' THEN
+      COALESCE(jsonb_typeof(s.manifest->'attribution'), 'string') = 'string' AND
+      COALESCE(jsonb_typeof(s.manifest->'sha256'), 'string') = 'string' AND
+      COALESCE(jsonb_typeof(s.manifest->'publishedAt'), 'string') = 'string' AND
+      (s.manifest - ARRAY['attribution','sha256','publishedAt']) =
+        '{"scope":"full_registry","fullCountryCoverage":true,"patentAttribution":true}'::jsonb
+    ELSE false END
+`;
 const REGISTRY_TRANSLATE_FROM = 'äöüáàâãåéèêëíìîïóòôõøúùûýÿñçčćđðłńřšśťžźżı';
 const REGISTRY_TRANSLATE_TO = 'aouaaaaaeeeeiiiiooooouuuyyncccddlnrsstzzzi';
 const REGISTRY_SQL_UMLAUT_RE = '([bcdfghjklmnpqrstvwxyz])([aou])e';
@@ -3298,7 +3317,7 @@ async function inspectMatchedRegistryJurisdictionMaxLength(db: PrismaClient): Pr
  *  - 未迁移旧库（如仍为 VARCHAR(16)）若检测到活跃有效法定工商帧/实体含超过目标列宽度的 scheme，
  *    立刻在清表前报错中止（绝不静默截短标识、绝不先 TRUNCATE 再崩溃）；
  *  - 旧库若活跃有效 scheme 均在目标列宽度内，打印兼容告警并放行；
- *  - 若缺工商表（42P01）或无读取权限（42501），按可降级场景放行并由 Step 8 保留历史关联。
+ *  - 若缺工商表（42P01）或无读取权限（42501），按可降级场景放行，Step 8 不再沿用无来源标识的历史关联。
  */
 export async function preflightRegistryJurisdictionWidth(
   db: PrismaClient,
@@ -3326,11 +3345,11 @@ export async function preflightRegistryJurisdictionWidth(
         WITH active_frames AS (
           SELECT f.scheme
           FROM public.registry_frame f
+          JOIN public.registry_snapshot s ON s.frame_id = f.id AND s.status = 'PARSED'
           WHERE f.status = 'ACTIVE'
             AND lower(f.scheme) ~ '^[a-z0-9_]{2,40}$'
             AND lower(f.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
-            AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
-            AND COALESCE(f.config->>'category', '') <> 'association'
+            ${ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL}
         )
         SELECT
           COALESCE(MAX(char_length(scheme)), 0)::int AS max_len,
@@ -3400,7 +3419,7 @@ export async function preflightRegistryJurisdictionWidth(
   };
 }
 
-interface VerifiedRegistryCandidateFetchResult {
+export interface VerifiedRegistryCandidateFetchResult {
   readonly available: boolean;
   readonly reason?: RegistryLookupFailureReason;
   readonly sqlState?: string | null;
@@ -3410,13 +3429,13 @@ interface VerifiedRegistryCandidateFetchResult {
 
 /**
  * 按精确 `(country, groupBrandStem)` 目标分批查询有效工商主档候选：
- *  - 来源有效性：强制 JOIN `registry_frame(status='ACTIVE', scheme一致)` 与 `registry_snapshot(status='PARSED', frame_id一致)`，
- *    校验单国帧国别一致（全球 LEI / `XX` 帧允许跨国实体），排除 `assoc_member` 等非工商目录；
+ *  - 来源有效性：强制 JOIN `registry_frame(status='ACTIVE', scheme一致, 单国完整法定登记帧)` 与 `registry_snapshot(status='PARSED', frame_id一致)`，
+ *    要求 `f.country = e.country`（拒绝 `lei`/`gleif*`/`XX` 对齐源、`config.scope='patent_name_candidates'`、非完整投影及 `assoc_member` 等非工商目录）；
  *  - 规范化对齐：基于 `normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFC)` 折叠变音符、标点与撇号，
- *    在前 5 个词元中匹配目标词干首词（覆盖法语 `SAS`、英语 `The`、德语变音符等前缀与拼写差异），CJK 目标走子串匹配；
+ *    匹配目标词干首词，多词时同时校验末词（覆盖法语 `SAS`、英语 `The`、德语变音符等前缀与拼写差异），CJK 目标走子串匹配；
  *  - 消除全局 5000 截断：按 `(target_country, target_stem)` 分桶排序并单桶封顶；若单桶超限则记录告警并标记该桶 fail-closed，
  *    绝不挤压其他国家或其他壳的候选；
- *  - 区分「无法读取」与「核对后确无匹配」：遇到 `42501`/`42P01`/超时/查询错误返回 `available: false` 供调用方保留历史关联。
+ *  - 区分「无法读取」与「核对后确无匹配」：遇到 `42501`/`42P01`/超时/查询错误返回 `available: false` 供调用方停用工商佐证。
  */
 async function fetchVerifiedRegistryCandidatesForShells(
   db: PrismaClient,
@@ -3441,7 +3460,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
           event: 'PATENT_REGISTRY_LOOKUP_WARN',
           reason: classified.reason,
           sqlState: classified.sqlState,
-          preservingHistoricalRegistryMatches: true,
+          registryEvidenceAvailable: false,
           errorType: regErr instanceof Error ? regErr.name : 'unknown',
         }),
       );
@@ -3480,6 +3499,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
             name_norm: string;
             country: string;
             city: string | null;
+            legal_form: string | null;
             bucket_total: number;
           }>
         >(Prisma.sql`
@@ -3506,6 +3526,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
               e.name_norm,
               btrim(e.country) AS country,
               e.city,
+              e.legal_form,
               btrim(
                 regexp_replace(
                   regexp_replace(
@@ -3517,7 +3538,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
                               replace(
                                 replace(
                                   replace(
-                                    lower(normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFC)),
+                                    replace(lower(normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFKC)), 'å', 'aa'),
                                     'ß', 'ss'
                                   ),
                                   'æ', 'ae'
@@ -3559,14 +3580,17 @@ async function fetchVerifiedRegistryCandidatesForShells(
              AND s.frame_id = f.id
             WHERE e.status = 'ACTIVE'
               AND e.withdrawn_at IS NULL
+              AND COALESCE(e.nace, '') !~ '^(64[.]?[23]0|77[.]?40)'
+              AND lower(COALESCE(e.legal_form, '')) !~ '(guarantee|non[ _-]?profit|sole[ _-]?(prop|trad)|individual|entrepreneur individuel|(^|_)(clg|sicav|trust|fund|foundation|association)(_|$))'
               AND f.status = 'ACTIVE'
               AND s.status = 'PARSED'
-              AND (f.scheme = 'lei' OR f.country = 'XX' OR f.country = e.country)
+              AND f.country = e.country
+              AND f.country = ANY(${batchCountries}::bpchar[])
+              AND e.country = ANY(${batchCountries}::bpchar[])
               AND btrim(e.country) = ANY(${batchCountries}::text[])
               AND lower(e.scheme) ~ '^[a-z0-9_]{2,40}$'
               AND lower(e.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
-              AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
-              AND COALESCE(f.config->>'category', '') <> 'association'
+              ${ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL}
           ),
           tokenized_entities AS MATERIALIZED (
             SELECT
@@ -3583,22 +3607,28 @@ async function fetchVerifiedRegistryCandidatesForShells(
           ),
           -- 先展开再连接，避免规划器按国家连接后才为每个目标重复展开。
           latin_entities AS MATERIALIZED (
-            SELECT country, scheme, reg_number, name, name_norm, city, folded_name,
-                   unnest(folded_tokens[1:5]) AS token
+            SELECT country, scheme, reg_number, name, name_norm, city, legal_form, folded_name,
+                   unnest(folded_tokens) AS token
             FROM tokenized_entities
           ),
           latin_hits AS (
             SELECT DISTINCT ON (t.country, t.stem_key, fe.scheme, fe.reg_number)
               t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
-              fe.name, fe.name_norm, fe.city, fe.folded_name
+              fe.name, fe.name_norm, fe.city, fe.legal_form, fe.folded_name
             FROM latin_entities fe
-            JOIN latin_targets t ON t.country = fe.country AND t.token = fe.token
+            -- Å 可转写为 a 或 aa。仅在召回时扩展候选，是否同名仍由原始登记名判定。
+            JOIN latin_targets t ON t.country = fe.country
+              AND replace(t.token, 'aa', 'a') = replace(fe.token, 'aa', 'a')
+            -- 多词目标还要包含末词，避免常见首词的无关法人挤满整个桶。
+            WHERE position(' ' in t.stem_folded) = 0
+               OR position(' ' || replace(split_part(t.stem_folded, ' ', -1), 'aa', 'a') || ' '
+                           in ' ' || replace(fe.folded_name, 'aa', 'a') || ' ') > 0
           ),
           hits AS (
             SELECT * FROM latin_hits
             UNION ALL
             SELECT t.country, t.stem_key, t.stem_folded, fe.scheme, fe.reg_number,
-                   fe.name, fe.name_norm, fe.city, fe.folded_name
+                   fe.name, fe.name_norm, fe.city, fe.legal_form, fe.folded_name
             FROM targets t JOIN tokenized_entities fe ON t.country = fe.country
             WHERE t.is_cjk AND position(t.stem_folded in fe.folded_name) > 0
           ),
@@ -3612,13 +3642,14 @@ async function fetchVerifiedRegistryCandidatesForShells(
               t.name_norm,
               t.country,
               t.city,
+              t.legal_form,
               ROW_NUMBER() OVER (
                 PARTITION BY t.country, t.stem_key
                 ORDER BY
                   CASE WHEN t.folded_name = t.stem_folded THEN 0 ELSE 1 END ASC,
                   char_length(t.folded_name) ASC,
                   t.name_norm ASC,
-                  t.reg_number ASC
+                  t.reg_number ASC, t.scheme ASC
               ) AS bucket_rn,
               COUNT(*) OVER (
                 PARTITION BY t.country, t.stem_key
@@ -3634,6 +3665,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
             name_norm,
             country,
             city,
+            legal_form,
             bucket_total
           FROM matched
           WHERE bucket_rn <= ${REGISTRY_PER_TARGET_CANDIDATE_CAP}
@@ -3654,12 +3686,15 @@ async function fetchVerifiedRegistryCandidatesForShells(
             }),
           );
         }
+        if (truncatedBuckets.has(bucketKey)) continue;
         const normalizedScheme = r.scheme.trim().toLowerCase();
         if (!isEligibleCorporateRegistryScheme(normalizedScheme)) continue;
-        const entityKey = `${normalizedScheme}|${r.reg_number.trim().toUpperCase()}`;
+        const entityKey = JSON.stringify([r.target_country, r.target_stem, r.scheme, r.reg_number]);
         if (!candidatesByEntity.has(entityKey)) {
           candidatesByEntity.set(entityKey, {
             jurisdiction: normalizedScheme,
+            legalForm: r.legal_form,
+            targetStem: r.target_stem,
             name: r.name,
             nameNorm: r.name_norm,
             country: r.country.trim().toUpperCase(),
@@ -3681,7 +3716,7 @@ async function fetchVerifiedRegistryCandidatesForShells(
         event: 'PATENT_REGISTRY_LOOKUP_WARN',
         reason: classified.reason,
         sqlState: classified.sqlState,
-        preservingHistoricalRegistryMatches: true,
+        registryEvidenceAvailable: false,
         errorType: regErr instanceof Error ? regErr.name : 'unknown',
       }),
     );
@@ -4438,13 +4473,6 @@ export async function runStep8AssigneeDictAggregation(
             total_pub_count: number;
             family_count: number;
             inventor_countries: unknown;
-            inferred_operating_country: string | null;
-            secondary_operating_country: string | null;
-            shell_penetration_method: ShellPenetrationMethod | null;
-            shell_unresolved: boolean;
-            matched_registry_jurisdiction: string | null;
-            matched_registry_entity_name: string | null;
-            matched_registry_city: string | null;
           }>
         >(Prisma.sql`
           WITH shell_stems AS (
@@ -4463,14 +4491,7 @@ export async function runStep8AssigneeDictAggregation(
             d.raw_name_variants,
             d.total_pub_count,
             d.family_count,
-            d.inventor_countries,
-            d.inferred_operating_country,
-            d.secondary_operating_country,
-            d.shell_penetration_method,
-            d.shell_unresolved,
-            d.matched_registry_jurisdiction,
-            d.matched_registry_entity_name,
-            d.matched_registry_city
+            d.inventor_countries
           FROM patent.assignee_dict d
           WHERE d.entity_kind = 'ip_holding_shell'
              OR d.is_shell_candidate = true
@@ -5181,13 +5202,6 @@ export async function runStep8AssigneeDictAggregation(
           : undefined;
         const famCcCounts = isShellRow ? shellFamCcById.get(id) : undefined;
         const distinctKeys = isShellRow ? shellDistinctKeysById.get(id) : undefined;
-        const hasExistingRegistryMatch =
-          isShellRow &&
-          Boolean(
-            r.matched_registry_jurisdiction ||
-              r.matched_registry_entity_name ||
-              r.matched_registry_city,
-          );
         return {
           id,
           nameNorm: r.name_norm,
@@ -5202,18 +5216,6 @@ export async function runStep8AssigneeDictAggregation(
           ...(invSummary !== undefined ? { inventorFamilySummary: invSummary } : {}),
           ...(famCcCounts !== undefined ? { familyCountryCounts: famCcCounts } : {}),
           ...(distinctKeys !== undefined ? { distinctInventorKeys: distinctKeys } : {}),
-          ...(hasExistingRegistryMatch
-            ? {
-                existingRegistryMatch: {
-                  inferredOperatingCountry: r.inferred_operating_country,
-                  secondaryOperatingCountry: r.secondary_operating_country,
-                  shellPenetrationMethod: r.shell_penetration_method,
-                  jurisdiction: r.matched_registry_jurisdiction,
-                  entityName: r.matched_registry_entity_name,
-                  city: r.matched_registry_city,
-                },
-              }
-            : {}),
           rawNameVariants: Array.isArray(r.raw_name_variants) ? r.raw_name_variants : [],
           totalPubCount: Number(r.total_pub_count ?? 0),
           familyCount: Number(r.family_count ?? 0),
