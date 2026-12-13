@@ -10,7 +10,9 @@ import { inferCountryFromCcTld } from '../domain-country';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { findDomainCircuitBlockedError } from '../../adapters/robots-allowlist';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import {
   classifyHttpGetHealthOutcome,
   isBreakerDomainBlockSignal,
@@ -43,7 +45,7 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
 export type GuessedPageProbeResult =
   | { kind: 'text'; text: string; html?: string }
   | { kind: 'skip_not_found' }
-  | { kind: 'blocked'; blockSignal?: BreakerDomainBlockReason }
+  | { kind: 'blocked'; blockSignal?: BreakerDomainBlockReason | 'rate_limit' }
   | { kind: 'fallback_browser'; finalUrl?: string };
 
 /**
@@ -130,6 +132,10 @@ export async function probeSitemapPeopleUrls(
       html: res.data?.text,
       url: res.data?.finalUrl || sitemapUrl,
     });
+    if (outcome.blockSignal === 'rate_limit') {
+      options?.domainHealth?.recordAttempt(domain, outcome);
+      return [];
+    }
     if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
       options?.domainHealth?.recordAttempt(domain, outcome);
       options?.onBlocked?.(outcome.blockSignal);
@@ -143,6 +149,10 @@ export async function probeSitemapPeopleUrls(
       options?.verifiedOrigins,
     );
   } catch (err) {
+    if (isCrawlRateLimitDeferredError(err)) {
+      options?.domainHealth?.recordRateLimit(domain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+      return [];
+    }
     if (findDomainCircuitBlockedError(err)) return [];
     if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return [];
@@ -185,6 +195,10 @@ export async function probeGuessedPeoplePageHttpFirst(
       html: res.data?.text,
       url: res.data?.finalUrl || url,
     });
+    if (outcome.blockSignal === 'rate_limit') {
+      options?.domainHealth?.recordAttempt(targetDomain, outcome);
+      return { kind: 'blocked', blockSignal: 'rate_limit' };
+    }
     if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
       options?.domainHealth?.recordAttempt(targetDomain, outcome);
       options?.onBlocked?.(outcome.blockSignal);
@@ -231,8 +245,15 @@ export async function probeGuessedPeoplePageHttpFirst(
     }
     return { kind: 'fallback_browser' };
   } catch (err) {
+    if (isCrawlRateLimitDeferredError(err)) {
+      options?.domainHealth?.recordRateLimit(targetDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+      return { kind: 'blocked', blockSignal: 'rate_limit' };
+    }
     if (findDomainCircuitBlockedError(err)) {
       return { kind: 'blocked', blockSignal: options?.domainHealth?.domainBlockReason(targetDomain) };
+    }
+    if (err instanceof ToolPolicyDenied) {
+      return { kind: 'skip_not_found' };
     }
     if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return { kind: 'fallback_browser' };

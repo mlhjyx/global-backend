@@ -263,6 +263,8 @@ interface PageFetchOutcome {
   readonly robotsBlocked: boolean;
   readonly failureReason: string | null;
   readonly blockSignal?: SourceDomainBlockSignal;
+  readonly subpageBlockSignal?: SourceDomainBlockSignal;
+  readonly subpageHttpStatus?: number;
 }
 
 function shouldRethrowBrokerError(error: unknown): boolean {
@@ -452,7 +454,7 @@ async function fetchSinglePageHtml(
               : raw.output?.status === 403
                 ? 'http_403'
                 : raw.output?.status === 429
-                  ? 'http_429'
+                  ? 'rate_limit'
                   : raw.output?.status === 451
                     ? 'waf'
                     : raw.output?.blocked === 'robots_disallowed'
@@ -758,9 +760,8 @@ function derivePassiveReResolveTrigger(page: PageFetchOutcome): PassiveReResolve
   if (page.httpStatus === 403 || page.blockSignal === 'http_403') {
     return { kind: 'http_403', httpStatus: 403 };
   }
-  if (page.httpStatus === 429 || page.blockSignal === 'http_429') {
-    return { kind: 'http_429', httpStatus: 429 };
-  }
+  // A temporary rate limit is handled by the crawl retry fence, not the persisted WAF block.
+  if (page.blockSignal === 'rate_limit' || page.blockSignal === 'http_429') return null;
   if (page.blockSignal === 'waf' || page.blockSignal === 'captcha' || page.blockSignal === 'login_wall') {
     return { kind: 'waf_blocked', detail: `waf_${page.blockSignal}` };
   }
@@ -797,37 +798,62 @@ async function fetchHomepage(
   if (evidence.decision !== RENDER_REASON && (evidence.visible.length >= 200 || evidence.substantive)) return home;
 
   const origin = new URL(home.finalUrl).origin;
-  let sitemapBlockedSignal: BreakerDomainBlockReason | undefined;
+  let sitemapBlockedSignal: SourceDomainBlockSignal | undefined;
   let sitemapBlockedStatus: number | undefined;
   const candidate = await bounded(8_000, async scoped => {
-    const navigation = readSalesPageLinks(home.html, home.finalUrl, true).find(link =>
-      new URL(link.url).origin === origin && link.url !== home.finalUrl && highValuePage(link.url));
-    const target = navigation?.url ?? await sitemapEvidenceUrl(origin, cachedSitemaps(origin), async sitemap => {
-      const result = await scoped.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-        { url: sitemap, respectRobots: true, timeoutMs: 3_000 }, toolCtx(scoped, 'home:sitemap'));
-      if ([401, 403, 429].includes(result.data.status)) {
-        sitemapBlockedStatus = result.data.status;
-        sitemapBlockedSignal =
-          result.data.status === 401 ? 'http_401' : result.data.status === 429 ? 'http_429' : 'http_403';
-        return null;
+    try {
+      const navigation = readSalesPageLinks(home.html, home.finalUrl, true).find(link =>
+        new URL(link.url).origin === origin && link.url !== home.finalUrl && highValuePage(link.url));
+      const target = navigation?.url ?? await sitemapEvidenceUrl(origin, cachedSitemaps(origin), async sitemap => {
+        const result = await scoped.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
+          { url: sitemap, respectRobots: true, timeoutMs: 3_000 }, toolCtx(scoped, 'home:sitemap'));
+        if ([401, 403, 429].includes(result.data.status)) {
+          sitemapBlockedStatus = result.data.status;
+          sitemapBlockedSignal =
+            result.data.blocked === 'waf_captcha' ? 'captcha' :
+            result.data.blocked === 'waf_login_wall' ? 'login_wall' :
+            result.data.blocked === 'waf_js_challenge' ? 'waf' :
+            result.data.status === 401 ? 'http_401' : result.data.status === 429 ? 'rate_limit' : 'http_403';
+          return null;
+        }
+        if (result.data.blocked) throw new EgressBlockedError('sitemap_denied');
+        return result.data.ok && new URL(result.data.finalUrl ?? sitemap).origin === origin ? result.data.text : null;
+      });
+      if (sitemapBlockedSignal) {
+        return {
+          ...emptyPage(home.finalUrl, 'HTTP_ACCESS_DENIED'),
+          ...(sitemapBlockedStatus ? { httpStatus: sitemapBlockedStatus } : {}),
+          blockSignal: sitemapBlockedSignal,
+          secondaryPage: true,
+        };
       }
-      if (result.data.blocked) throw new EgressBlockedError('sitemap_denied');
-      return result.data.ok && new URL(result.data.finalUrl ?? sitemap).origin === origin ? result.data.text : null;
-    });
-    if (sitemapBlockedSignal) {
-      return {
-        ...emptyPage(home.finalUrl, 'HTTP_ACCESS_DENIED'),
-        ...(sitemapBlockedStatus ? { httpStatus: sitemapBlockedStatus } : {}),
-        blockSignal: sitemapBlockedSignal,
-        secondaryPage: true,
-      };
+      if (!target || target === home.finalUrl) return emptyPage(url, 'SITEMAP_EMPTY');
+      const page = await fetchSinglePageHtml(scoped, target, 'home:sitemap-page', false);
+      return { ...page, secondaryPage: true };
+    } catch (error) {
+      if (isCrawlRateLimitDeferredError(error) && evidence.decision !== RENDER_REASON) {
+        return {
+          ...emptyPage(home.finalUrl, 'RATE_LIMIT_DEFERRED'),
+          httpStatus: error.httpStatus,
+          blockSignal: 'rate_limit',
+          secondaryPage: true,
+        };
+      }
+      throw error;
     }
-    if (!target || target === home.finalUrl) return emptyPage(url, 'SITEMAP_EMPTY');
-    const page = await fetchSinglePageHtml(scoped, target, 'home:sitemap-page', false);
-    return { ...page, secondaryPage: true };
   });
-  // A refused child is terminal. Only an empty/transport miss can return to the parent's shell.
-  if (candidate.robotsBlocked || candidate.failureReason && !['HTTP_EMPTY', 'HTTP_FETCH_FAILED', 'SITEMAP_EMPTY', 'FETCH_DEADLINE'].includes(candidate.failureReason)) return candidate;
+  // Policy denial is always terminal. For a JS shell (RENDER_REASON), a refused child is terminal
+  // so it never falls through to crawl4ai.render (#1300). For an already-valid 200 OK static homepage,
+  // a refused/rate-limited child preserves the homepage and pauses further subpage requests.
+  if (candidate.failureReason === 'TOOL_POLICY_DENIED') return candidate;
+  if (candidate.robotsBlocked || candidate.failureReason && !['HTTP_EMPTY', 'HTTP_FETCH_FAILED', 'SITEMAP_EMPTY', 'FETCH_DEADLINE'].includes(candidate.failureReason)) {
+    if (evidence.decision === RENDER_REASON) return candidate;
+    return {
+      ...home,
+      subpageBlockSignal: candidate.blockSignal ?? (candidate.robotsBlocked ? 'robots' : undefined),
+      ...(typeof candidate.httpStatus === 'number' ? { subpageHttpStatus: candidate.httpStatus } : {}),
+    };
+  }
   if (candidate.html && assessStaticPage(candidate.html, candidate.finalUrl).decision === 'static') return candidate;
   if (evidence.decision !== RENDER_REASON) return home;
 
@@ -1390,6 +1416,7 @@ async function extractCompanyWebsiteStreamingDirect(
       succeeded: Boolean(page.html),
       denied: isBreakerDomainBlockSignal(signal) || signal === 'robots',
       blockSignal: signal,
+      ...(typeof page.httpStatus === 'number' ? { httpStatus: page.httpStatus } : {}),
     };
     domainHealth.recordAttempt(targetUrl, outcome);
     const currentVerified = collectVerifiedWebOrigins(activeWebOrigins);
@@ -1405,6 +1432,10 @@ async function extractCompanyWebsiteStreamingDirect(
         }
         if (!observedOwnSiteBlock) {
           observedOwnSiteBlock = { reason: signal, scope };
+        }
+      } else if (signal === 'rate_limit') {
+        if (normalizeDomain(targetUrl) !== normalizeDomain(input.domain)) {
+          domainHealth.recordAttempt(input.domain, outcome);
         }
       }
     }
@@ -1447,7 +1478,7 @@ async function extractCompanyWebsiteStreamingDirect(
         }).catch(() => null),
   ]);
   let home = initialHome;
-  // 命中缓存入口后若遭遇 404/410/连接失败，按规格触发最多 1 次被动重解析；遭遇 401/403/429/WAF 则直接转 HTTP_BLOCKED 停手。
+  // 命中缓存入口后若遭遇 404/410/连接失败，按规格触发最多 1 次被动重解析；遭遇 401/403/WAF 则直接转 HTTP_BLOCKED 停手。
   if (usedCachedWebOrigin && useWebOriginResolution && !home.html) {
     const trigger = derivePassiveReResolveTrigger(home);
     if (trigger) {
@@ -1493,6 +1524,18 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   }
   recordPageOutcome(home.finalUrl || initialUrl, home, home.secondaryPage ? 'subpage' : 'homepage');
+  if (home.html && home.subpageBlockSignal) {
+    recordPageOutcome(
+      home.finalUrl || initialUrl,
+      {
+        ...emptyPage(home.finalUrl || initialUrl, 'HTTP_ACCESS_DENIED'),
+        blockSignal: home.subpageBlockSignal,
+        robotsBlocked: home.subpageBlockSignal === 'robots',
+        ...(typeof home.subpageHttpStatus === 'number' ? { httpStatus: home.subpageHttpStatus } : {}),
+      },
+      'subpage',
+    );
+  }
   if (!home.html) {
     await persistObservedOwnSiteBlock();
     return buildSkippedExtraction({
@@ -1676,6 +1719,17 @@ async function extractCompanyWebsiteStreamingDirect(
       recordPageOutcome(page.finalUrl || url, page, 'subpage');
       return page;
     } catch (error) {
+      if (isCrawlRateLimitDeferredError(error)) {
+        domainHealth.recordRateLimit(url, error.nextRetryAtMs, error.httpStatus, error.attempt);
+        const currentVerified = collectVerifiedWebOrigins(activeWebOrigins);
+        if (
+          isCompanyWebsitePageUrl(url, input.domain, currentVerified.length ? currentVerified : undefined) &&
+          normalizeDomain(url) !== normalizeDomain(input.domain)
+        ) {
+          domainHealth.recordRateLimit(input.domain, error.nextRetryAtMs, error.httpStatus, error.attempt);
+        }
+        return null;
+      }
       if (error instanceof WebsiteDeadline || (input.signal?.aborted && !shouldRethrowBrokerError(error))) return null;
       throw error;
     }

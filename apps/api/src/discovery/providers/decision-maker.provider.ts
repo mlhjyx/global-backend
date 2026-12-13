@@ -4,6 +4,7 @@ import {
   remainingContactSourceBudgetMs,
   withContactRenderBudget,
 } from '../../execution-limits/contact-source-clock';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import { collectWebsitePersonalEmails, matchWebsiteMailboxWithTier } from './website-mailbox';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
@@ -327,10 +328,7 @@ export class DecisionMakerProvider {
       return [];
     }
     const domainHealth = sellerContext?.websiteDomainHealth ?? new SourceDomainHealthTracker();
-    if (domainHealth.isDomainBlocked(company.domain)) {
-      this.log(`skip ${company.domain}: domain circuit already blocked`);
-      return [];
-    }
+    let liveWebsiteAllowed = !domainHealth.isDomainBlocked(company.domain);
     const notifyBlocked = (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => {
       sellerContext?.onWebsiteBlocked?.(blockSignalToPassiveReResolveTrigger(signal, scope));
     };
@@ -346,19 +344,22 @@ export class DecisionMakerProvider {
     };
 
     // 统一读取或经 ToolBroker (`web_origin.resolve`) 解析公司规范网站入口；
-    // 非 LIVE（含 ROBOTS_DISALLOWED / HTTP_BLOCKED / 死站冷却）零请求短路。
-    let originEntry: WebOriginEntry;
-    let activeWebOrigins: CompanyWebOriginsAttribute;
+    // 非 LIVE 或域熔断时绝不发实时出网请求，但允许在合规前提下消费已有首页预取或缓存正文（ROBOTS_DISALLOWED / 禁联 / 策略拒绝除外）。
+    let originEntry: WebOriginEntry | undefined;
+    let activeWebOrigins: CompanyWebOriginsAttribute | undefined = sellerContext?.webOrigins ?? undefined;
     let prefetchedHomepage = sellerContext?.prefetchedHomepage;
+    let ownSiteCacheAllowed = (domainHealth.entryFor(company.domain)?.blocks.robots ?? 0) === 0;
     const cachedView = getCompanyWebOriginReadView(sellerContext?.webOrigins);
     if (cachedView?.fresh) {
-      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
-        this.log(`skip ${company.domain}: web_origin ${cachedView.entry.status}`);
-        return [];
-      }
       originEntry = cachedView.entry;
       activeWebOrigins = cachedView.webOrigins;
-    } else {
+      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
+        liveWebsiteAllowed = false;
+        if (cachedView.entry.status === 'ROBOTS_DISALLOWED') {
+          ownSiteCacheAllowed = false;
+        }
+      }
+    } else if (liveWebsiteAllowed) {
       try {
         const resolved = await resolveWebOriginViaBroker({
           broker: this.deps.broker,
@@ -367,52 +368,100 @@ export class DecisionMakerProvider {
           existingWebOrigins: sellerContext?.webOrigins,
           prefetchHomepageHtml: true,
         });
-        if (
-          resolved.kind !== 'resolved' ||
-          resolved.entry.status !== 'LIVE' ||
-          !resolved.entry.entryUrl ||
-          !resolved.entry.canonicalOrigin
-        ) {
-          this.log(
-            `skip ${company.domain}: web_origin ${resolved.kind === 'resolved' ? resolved.entry.status : 'suppressed'}`,
-          );
+        if (resolved.kind === 'suppressed') {
+          this.log(`skip ${company.domain}: web_origin suppressed`);
           return [];
         }
         originEntry = resolved.entry;
         activeWebOrigins = resolved.webOrigins;
-        prefetchedHomepage ??= resolved.prefetchedHomepage;
+        if (
+          resolved.entry.status !== 'LIVE' ||
+          !resolved.entry.entryUrl ||
+          !resolved.entry.canonicalOrigin
+        ) {
+          liveWebsiteAllowed = false;
+          if (resolved.entry.status === 'ROBOTS_DISALLOWED') {
+            ownSiteCacheAllowed = false;
+          }
+        } else {
+          prefetchedHomepage ??= resolved.prefetchedHomepage;
+        }
       } catch (error) {
         if (isExecutionControlError(error)) throw error;
-        if (error instanceof ToolPolicyDenied) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          domainHealth.recordRateLimit(company.domain, error.nextRetryAtMs, error.httpStatus, error.attempt);
+          liveWebsiteAllowed = false;
+        } else if (error instanceof ToolPolicyDenied) {
           this.log(`skip ${company.domain}: policy denied`);
           return [];
+        } else {
+          liveWebsiteAllowed = false;
         }
-        this.log(`skip ${company.domain}: web_origin resolution failed`);
-        return [];
       }
     }
 
-    const base = originEntry.entryUrl!;
-    const canonicalOrigin = originEntry.canonicalOrigin!;
     const verifiedOrigins = collectVerifiedWebOrigins(activeWebOrigins);
     const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
     const robotDeps = this.robotDepsFor(ctx, beforePhysicalWire);
 
-    // 1) 选人物页：直接从规范入口出发，首页链接按 people-pattern 打分 + 匹配国别语种的固定路径兜底
-    const selection = await this.selectPeoplePages(
-      company.domain,
-      base,
-      canonicalOrigin,
-      originEntry,
-      verifiedOriginsOpt,
-      prefetchedHomepage,
-      pageCtx,
-      company.country,
-      domainHealth,
-      notifyBlocked,
-      beforePhysicalWire,
-    );
-    if (domainHealth.isDomainBlocked(company.domain)) return [];
+    let selection: { pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null; homeHtml: string | null };
+    if (liveWebsiteAllowed && originEntry?.entryUrl && originEntry.canonicalOrigin) {
+      // 1) 选人物页：直接从规范入口出发，首页链接按 people-pattern 打分 + 匹配国别语种的固定路径兜底
+      selection = await this.selectPeoplePages(
+        company.domain,
+        originEntry.entryUrl,
+        originEntry.canonicalOrigin,
+        originEntry,
+        verifiedOriginsOpt,
+        prefetchedHomepage,
+        pageCtx,
+        company.country,
+        domainHealth,
+        notifyBlocked,
+        beforePhysicalWire,
+      );
+      if (domainHealth.isDomainBlocked(company.domain) && !hasPeopleText(selection.homeText)) return [];
+    } else {
+      if (!ownSiteCacheAllowed) {
+        this.log(`skip ${company.domain}: web_origin non-live and cache reuse disallowed`);
+        return [];
+      }
+      if (peopleToolCtx.authorizeExternalAction && !(await peopleToolCtx.authorizeExternalAction())) {
+        return [];
+      }
+      const policy = await this.deps.broker.checkSourcePolicy('http.get', company.domain, peopleToolCtx.purpose);
+      if (!policy.allowed) {
+        return [];
+      }
+      const fallbackHomeUrl = originEntry?.entryUrl ?? originEntry?.seedUrl ?? `https://${company.domain}/`;
+      let homeUrl = fallbackHomeUrl;
+      let homeText: string | null = null;
+      let homeHtml: string | null = null;
+      if (
+        prefetchedHomepage?.html &&
+        isCompanyWebsitePageUrl(prefetchedHomepage.finalUrl, company.domain, verifiedOriginsOpt)
+      ) {
+        homeUrl = prefetchedHomepage.finalUrl || fallbackHomeUrl;
+        const text = stripHtmlToVisibleText(prefetchedHomepage.html.slice(0, MAX_STATUTORY_HTML_CHARS));
+        if (hasPeopleText(text)) {
+          homeText = text;
+          if (/<(?:html|body|head|!doctype)\b/iu.test(prefetchedHomepage.html)) {
+            homeHtml = prefetchedHomepage.html.slice(0, 3_000_000);
+          }
+        }
+      } else if (ctx.artifactSubject) {
+        try {
+          const cached = await this.cachedContactText(fallbackHomeUrl, { ...peopleToolCtx, beforePhysicalWire: undefined });
+          if (hasPeopleText(cached)) {
+            homeText = cached;
+          }
+        } catch (err) {
+          if (isExecutionControlError(err)) throw err;
+        }
+      }
+      if (!hasPeopleText(homeText)) return [];
+      selection = { pages: [], homeUrl, homeText, homeHtml };
+    }
     if (!selection.pages.length && !hasPeopleText(selection.homeText)) return [];
 
     const runPagePersonModel = async (
@@ -597,15 +646,17 @@ export class DecisionMakerProvider {
       const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
       const resolvedHomeHtml =
         selection.homeHtml ??
-        (await this.fetchOptionalPageHtml(
-          selection.homeUrl,
-          company.domain,
-          ctx,
-          peopleToolCtx,
-          verifiedOriginsOpt,
-          domainHealth,
-          notifyBlocked,
-        ));
+        (liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain)
+          ? await this.fetchOptionalPageHtml(
+              selection.homeUrl,
+              company.domain,
+              ctx,
+              peopleToolCtx,
+              verifiedOriginsOpt,
+              domainHealth,
+              notifyBlocked,
+            )
+          : undefined);
       const homeOutcome = await runPagePersonModel(
         resolvedHomeHtml ?? undefined,
         selection.homeUrl,
@@ -924,6 +975,10 @@ export class DecisionMakerProvider {
         html: data.text,
         url: data.finalUrl || url,
       });
+      if (outcome.blockSignal === 'rate_limit') {
+        domainHealth?.recordAttempt(domain, outcome);
+        return null;
+      }
       if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
         domainHealth?.recordAttempt(domain, outcome);
         notifyBlocked?.(outcome.blockSignal, 'subpage');
@@ -935,6 +990,10 @@ export class DecisionMakerProvider {
       if (final?.kind !== 'impressum') return null;
       return { html: data.text.slice(0, MAX_STATUTORY_HTML_CHARS), url: final.url };
     } catch (error) {
+      if (isCrawlRateLimitDeferredError(error)) {
+        domainHealth?.recordRateLimit(domain, error.nextRetryAtMs, error.httpStatus, error.attempt);
+        return null;
+      }
       if (findDomainCircuitBlockedError(error)) return null;
       if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
       const sig = resolveBlockSignalFromError(error);
@@ -976,6 +1035,10 @@ export class DecisionMakerProvider {
         html: data.text,
         url: data.finalUrl || url,
       });
+      if (outcome.blockSignal === 'rate_limit') {
+        domainHealth?.recordAttempt(companyDomain, outcome);
+        return undefined;
+      }
       if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
         domainHealth?.recordAttempt(companyDomain, outcome);
         notifyBlocked?.(outcome.blockSignal, 'subpage');
@@ -993,6 +1056,10 @@ export class DecisionMakerProvider {
       }
       return data.text.slice(0, 3_000_000);
     } catch (err) {
+      if (isCrawlRateLimitDeferredError(err)) {
+        domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+        return undefined;
+      }
       if (findDomainCircuitBlockedError(err)) return undefined;
       if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
       const sig = resolveBlockSignalFromError(err);
@@ -1076,6 +1143,10 @@ export class DecisionMakerProvider {
               }));
             if (observedFetch) {
               const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+              if (fetchOutcome.blockSignal === 'rate_limit') {
+                domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+                return { text: '', blocked: true };
+              }
               if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
                 domainHealth?.recordAttempt(companyDomain, fetchOutcome);
                 notifyBlocked?.(fetchOutcome.blockSignal, 'subpage');
@@ -1087,12 +1158,20 @@ export class DecisionMakerProvider {
               if (hasPeopleText(crawledText)) return { text: crawledText, html: rawHtml };
             }
           } catch (crawlErr) {
+            if (isCrawlRateLimitDeferredError(crawlErr)) {
+              domainHealth?.recordRateLimit(companyDomain, crawlErr.nextRetryAtMs, crawlErr.httpStatus, crawlErr.attempt);
+              return { text: '', blocked: true };
+            }
             if (findDomainCircuitBlockedError(crawlErr)) return { text: '', blocked: true };
             if (isExecutionControlError(crawlErr)) throw crawlErr;
           }
           return null;
         }
       } catch (err) {
+        if (isCrawlRateLimitDeferredError(err)) {
+          domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+          return { text: '', blocked: true };
+        }
         if (findDomainCircuitBlockedError(err)) return { text: '', blocked: true };
         if (isExecutionControlError(err)) throw err;
         if (err instanceof ToolPolicyDenied) return null;
@@ -1115,6 +1194,10 @@ export class DecisionMakerProvider {
         }));
       if (observedFetch) {
         const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+        if (fetchOutcome.blockSignal === 'rate_limit') {
+          domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+          return { text: '', blocked: true };
+        }
         if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
           domainHealth?.recordAttempt(companyDomain, fetchOutcome);
           notifyBlocked?.(fetchOutcome.blockSignal, 'subpage');
@@ -1129,6 +1212,10 @@ export class DecisionMakerProvider {
         : undefined;
       return { text, ...(html ? { html } : {}) };
     } catch (err) {
+      if (isCrawlRateLimitDeferredError(err)) {
+        domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+        return { text: '', blocked: true };
+      }
       if (findDomainCircuitBlockedError(err)) return { text: '', blocked: true };
       if (isExecutionControlError(err)) throw err;
       const sig = resolveBlockSignalFromError(err);
@@ -1162,6 +1249,10 @@ export class DecisionMakerProvider {
         }));
       if (observedFetch) {
         const fetchOutcome = classifyFetchHealthOutcome(observedFetch);
+        if (fetchOutcome.blockSignal === 'rate_limit') {
+          domainHealth?.recordAttempt(companyDomain, fetchOutcome);
+          return { text: null, url: entryUrl, denied: true };
+        }
         if (isBreakerDomainBlockSignal(fetchOutcome.blockSignal)) {
           domainHealth?.recordAttempt(companyDomain, fetchOutcome);
           notifyBlocked?.(fetchOutcome.blockSignal, 'homepage');
@@ -1170,6 +1261,10 @@ export class DecisionMakerProvider {
       }
       return { text: home.data.text ?? null, url: entryUrl };
     } catch (err) {
+      if (isCrawlRateLimitDeferredError(err)) {
+        domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+        return { text: null, url: entryUrl, denied: true };
+      }
       if (findDomainCircuitBlockedError(err)) return { text: null, url: entryUrl, denied: true };
       if (isExecutionControlError(err)) throw err;
       if (err instanceof ToolPolicyDenied) return { text: null, url: entryUrl, denied: true };
@@ -1196,7 +1291,7 @@ export class DecisionMakerProvider {
     toolCtx: ToolContext,
     domainHealth?: SourceDomainHealthTracker,
     notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
-  ): Promise<{ raw: HttpGetOutput; usedBase: string; denied?: false } | { denied: true } | null> {
+  ): Promise<{ raw: HttpGetOutput; usedBase: string; denied?: false } | { denied: true; policyOrRobots?: boolean } | null> {
     if (domainHealth?.isDomainBlocked(companyDomain)) return { denied: true };
     try {
       const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>(
@@ -1211,13 +1306,20 @@ export class DecisionMakerProvider {
         html: raw.data.text,
         url: raw.data.finalUrl || entryUrl,
       });
+      if (outcome.blockSignal === 'rate_limit') {
+        domainHealth?.recordAttempt(companyDomain, outcome);
+        return { denied: true };
+      }
       if (isBreakerDomainBlockSignal(outcome.blockSignal)) {
         domainHealth?.recordAttempt(companyDomain, outcome);
         notifyBlocked?.(outcome.blockSignal, 'homepage');
         return { denied: true };
       }
       if (outcome.denied) {
-        return { denied: true };
+        return {
+          denied: true,
+          policyOrRobots: outcome.blockSignal === 'robots' || outcome.blockSignal === 'policy_denied',
+        };
       }
       if (
         ctx.signal &&
@@ -1229,9 +1331,13 @@ export class DecisionMakerProvider {
       }
       return { raw: raw.data, usedBase: entryUrl };
     } catch (err) {
+      if (isCrawlRateLimitDeferredError(err)) {
+        domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
+        return { denied: true };
+      }
       if (findDomainCircuitBlockedError(err)) return { denied: true };
       if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
-      if (err instanceof ToolPolicyDenied) return { denied: true };
+      if (err instanceof ToolPolicyDenied) return { denied: true, policyOrRobots: true };
       const signal = resolveBlockSignalFromError(err);
       if (isBreakerDomainBlockSignal(signal)) {
         domainHealth?.recordAttempt(companyDomain, outcomeFromBlockSignal(signal));
@@ -1239,7 +1345,7 @@ export class DecisionMakerProvider {
         return { denied: true };
       }
       if (signal === 'robots') {
-        return { denied: true };
+        return { denied: true, policyOrRobots: true };
       }
       return null;
     }
@@ -1305,7 +1411,12 @@ export class DecisionMakerProvider {
       }
       rawHome = await this.fetchHomeRawHtml(entryUrl, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked);
       if (rawHome?.denied) {
-        return { pages: [], homeUrl: entryUrl, homeText: null, homeHtml: null };
+        return {
+          pages: [],
+          homeUrl: entryUrl,
+          homeText: rawHome.policyOrRobots ? null : (homeFetched?.text ?? null),
+          homeHtml: null,
+        };
       }
       if (!homeFetched && rawHome?.raw.text) {
         const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
@@ -1314,7 +1425,12 @@ export class DecisionMakerProvider {
     } else if (ctx.artifactSubject) {
       rawHome = await this.fetchHomeRawHtml(entryUrl, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked);
       if (rawHome?.denied) {
-        return { pages: [], homeUrl: entryUrl, homeText: null, homeHtml: null };
+        return {
+          pages: [],
+          homeUrl: entryUrl,
+          homeText: rawHome.policyOrRobots ? null : (homeFetched?.text ?? null),
+          homeHtml: null,
+        };
       }
       if (rawHome?.raw.text) {
         const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
@@ -1324,7 +1440,12 @@ export class DecisionMakerProvider {
 
     homeFetched ??= await this.fetchHomeMarkdown(entryUrl, domain, ctx, toolCtx, domainHealth, notifyBlocked);
     if (homeFetched.denied || domainHealth?.isDomainBlocked(domain)) {
-      return { pages: [], homeUrl: homeFetched.url, homeText: null, homeHtml: null };
+      return {
+        pages: [],
+        homeUrl: homeFetched.url,
+        homeText: homeFetched.denied ? null : homeFetched.text,
+        homeHtml: null,
+      };
     }
     const homeText = homeFetched.text;
     let fixedHost = new URL(canonicalOrigin).host;
@@ -1364,7 +1485,10 @@ export class DecisionMakerProvider {
           ? await this.fetchHomeRawHtml(anchorBase, domain, verifiedOrigins, ctx, toolCtx, domainHealth, notifyBlocked)
           : rawHome;
       if (htmlFetched?.denied || domainHealth?.isDomainBlocked(domain)) {
-        return { pages: [], homeUrl: anchorBase, homeText: null, homeHtml: null };
+        if (htmlFetched?.denied && htmlFetched.policyOrRobots) {
+          return { pages: [], homeUrl: anchorBase, homeText: null, homeHtml: null };
+        }
+        return { pages: [], homeUrl: homeFetched.url, homeText, homeHtml };
       }
       if (htmlFetched) {
         if (

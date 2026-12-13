@@ -1,6 +1,7 @@
 import { recordSearchMarketStatus } from '../../adapters/search-market-wire';
 import { canonicalSearchJudgeUrl, liveSearchJudgeEvidence, searchJudgeEvidenceEnabled, type SearchJudgeSnippet } from '../../tools/search-judge-snippets';
 import { withContactRenderBudget } from '../../execution-limits/contact-source-clock';
+import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
@@ -739,9 +740,7 @@ export class PublicWebDiscoveryProvider
     if (!company.domain) return { contacts: [], costCents: 0 };
     if (!this.deps.broker) return { contacts: [], costCents: 0 }; // fail-closed：无闸门不出网
     const domainHealth = context?.websiteDomainHealth ?? new SourceDomainHealthTracker();
-    if (domainHealth.isDomainBlocked(company.domain)) {
-      return { contacts: [], costCents: 0 };
-    }
+    let liveWebsiteAllowed = !domainHealth.isDomainBlocked(company.domain);
     const recordOwnDomainAttempt = (
       outcome: ReturnType<typeof classifyHttpGetHealthOutcome>,
       scope: 'homepage' | 'subpage' = 'subpage',
@@ -764,19 +763,32 @@ export class PublicWebDiscoveryProvider
     };
 
     // 统一读取或经 ToolBroker (`web_origin.resolve`) 解析公司规范网站入口；
-    // 非 LIVE（含 ROBOTS_DISALLOWED / HTTP_BLOCKED / 死站冷却）零请求短路。
-    let originEntry: WebOriginEntry;
-    let activeWebOrigins: CompanyWebOriginsAttribute;
+    // 非 LIVE 或域熔断时绝不发实时出网请求，但仍复用已过闸的缓存页（ROBOTS_DISALLOWED / 禁联 / 策略拒绝除外）。
+    const cached = context?.cachedPages;
+    let originEntry: WebOriginEntry | undefined;
+    let activeWebOrigins: CompanyWebOriginsAttribute | undefined = context?.webOrigins ?? undefined;
     let prefetchedHomepage = context?.prefetchedHomepage;
     let entryLiveProbed = Boolean(prefetchedHomepage);
+    let ownSiteCacheAllowed = (domainHealth.entryFor(company.domain)?.blocks.robots ?? 0) === 0;
+    const hasAnyCachedSource = () =>
+      Boolean(
+        (cached?.directoryPages?.length ?? 0) > 0 ||
+          (ownSiteCacheAllowed && ((cached?.companyPages?.length ?? 0) > 0 || prefetchedHomepage?.html)),
+      );
     const cachedView = getCompanyWebOriginReadView(context?.webOrigins);
     if (cachedView?.fresh) {
-      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
-        return { contacts: [], costCents: 0 };
-      }
       originEntry = cachedView.entry;
       activeWebOrigins = cachedView.webOrigins;
-    } else {
+      if (!cachedView.usable || !cachedView.entryUrl || !cachedView.canonicalOrigin) {
+        liveWebsiteAllowed = false;
+        if (cachedView.entry.status === 'ROBOTS_DISALLOWED') {
+          ownSiteCacheAllowed = false;
+        }
+        if (!hasAnyCachedSource()) {
+          return { contacts: [], costCents: 0 };
+        }
+      }
+    } else if (liveWebsiteAllowed) {
       try {
         const resolved = await resolveWebOriginViaBroker({
           broker: this.deps.broker,
@@ -785,27 +797,71 @@ export class PublicWebDiscoveryProvider
           existingWebOrigins: context?.webOrigins,
           prefetchHomepageHtml: true,
         });
-        if (
-          resolved.kind !== 'resolved' ||
-          resolved.entry.status !== 'LIVE' ||
-          !resolved.entry.entryUrl ||
-          !resolved.entry.canonicalOrigin
-        ) {
+        if (resolved.kind === 'suppressed') {
           return { contacts: [], costCents: 0 };
         }
         originEntry = resolved.entry;
         activeWebOrigins = resolved.webOrigins;
-        prefetchedHomepage ??= resolved.prefetchedHomepage;
-        entryLiveProbed =
-          resolved.source === 'live_probe' || Boolean(prefetchedHomepage);
+        if (
+          resolved.entry.status !== 'LIVE' ||
+          !resolved.entry.entryUrl ||
+          !resolved.entry.canonicalOrigin
+        ) {
+          liveWebsiteAllowed = false;
+          if (resolved.entry.status === 'ROBOTS_DISALLOWED') {
+            ownSiteCacheAllowed = false;
+          }
+          if (!hasAnyCachedSource()) {
+            return { contacts: [], costCents: 0 };
+          }
+        } else {
+          prefetchedHomepage ??= resolved.prefetchedHomepage;
+          entryLiveProbed =
+            resolved.source === 'live_probe' || Boolean(prefetchedHomepage);
+        }
       } catch (error) {
-        if (findDomainCircuitBlockedError(error)) return { contacts: [], costCents: 0 };
         if (isExecutionControlError(error)) throw error;
+        if (isCrawlRateLimitDeferredError(error)) {
+          domainHealth.recordRateLimit(company.domain, error.nextRetryAtMs, error.httpStatus, error.attempt);
+          liveWebsiteAllowed = false;
+        } else if (error instanceof ToolPolicyDenied) {
+          if (
+            error.reason === 'suppression_action_gate' ||
+            error.reason === 'GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE'
+          ) {
+            return { contacts: [], costCents: 0 };
+          }
+          liveWebsiteAllowed = false;
+          ownSiteCacheAllowed = false;
+        } else if (findDomainCircuitBlockedError(error)) {
+          liveWebsiteAllowed = false;
+        } else {
+          liveWebsiteAllowed = false;
+        }
+        if (!hasAnyCachedSource()) {
+          return { contacts: [], costCents: 0 };
+        }
+      }
+    } else if (!hasAnyCachedSource()) {
+      return { contacts: [], costCents: 0 };
+    }
+
+    if (!liveWebsiteAllowed) {
+      if (toolCtx.authorizeExternalAction && !(await toolCtx.authorizeExternalAction())) {
+        return { contacts: [], costCents: 0 };
+      }
+      if (ownSiteCacheAllowed) {
+        const policy = await this.deps.broker.checkSourcePolicy('crawl4ai.fetch', company.domain, toolCtx.purpose);
+        if (!policy.allowed) {
+          ownSiteCacheAllowed = false;
+        }
+      }
+      if (!hasAnyCachedSource()) {
         return { contacts: [], costCents: 0 };
       }
     }
 
-    const base = originEntry.entryUrl!;
+    const base = originEntry?.entryUrl ?? `https://${company.domain}/`;
     const verifiedOrigins = collectVerifiedWebOrigins(activeWebOrigins);
     const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
     const crawl = async (
@@ -815,9 +871,9 @@ export class PublicWebDiscoveryProvider
     ): Promise<{ data: CrawlResult; costCents: number }> => {
       if (contactCacheOnly) {
         return this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
-          'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal: ctx.signal });
+          'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, beforePhysicalWire: undefined, signal: ctx.signal });
       }
-      if (domainHealth.isDomainBlocked(company.domain!)) {
+      if (!liveWebsiteAllowed || domainHealth.isDomainBlocked(company.domain!)) {
         return { data: { url, text: '' }, costCents: 0 };
       }
       let observedFetch: DirectoryPageFetch | undefined;
@@ -839,6 +895,10 @@ export class PublicWebDiscoveryProvider
         );
         return res;
       } catch (error) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          domainHealth.recordRateLimit(company.domain!, error.nextRetryAtMs, error.httpStatus, error.attempt);
+          return { data: { url, text: '' }, costCents: 0 };
+        }
         if (findDomainCircuitBlockedError(error)) {
           return { data: { url, text: '' }, costCents: 0 };
         }
@@ -864,7 +924,7 @@ export class PublicWebDiscoveryProvider
       preResolved = false,
       scope: 'homepage' | 'subpage' = 'subpage',
     ) => {
-      if (domainHealth.isDomainBlocked(company.domain!)) {
+      if (!liveWebsiteAllowed || domainHealth.isDomainBlocked(company.domain!)) {
         return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
       }
       try {
@@ -897,6 +957,10 @@ export class PublicWebDiscoveryProvider
         }
         return res;
       } catch (error) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          domainHealth.recordRateLimit(company.domain!, error.nextRetryAtMs, error.httpStatus, error.attempt);
+          return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
+        }
         if (findDomainCircuitBlockedError(error)) {
           return { data: { url, html: '', robotsBlocked: false }, costCents: 0 };
         }
@@ -910,18 +974,22 @@ export class PublicWebDiscoveryProvider
     const channelPages: ImpressumPage[] = [];
     const directoryEvidence: Array<{ url: string; text: string }> = [];
     const observedLinks = new Set<string>();
-    const cached = context?.cachedPages;
     try {
-    for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
-      if (ctx.signal?.aborted) break;
-      const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
-      try {
-        const result = await crawl(url, true);
-        if (result.data.text && (!result.data.url || isCompanyWebsitePageUrl(result.data.url, company.domain!, verifiedOriginsOpt))) {
-          channelPages.push({ url, kind, text: result.data.text });
+    if (ownSiteCacheAllowed) {
+      for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
+        if (ctx.signal?.aborted) break;
+        const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
+        try {
+          const result = await crawl(url, true);
+          if (result.data.text && (!result.data.url || isCompanyWebsitePageUrl(result.data.url, company.domain!, verifiedOriginsOpt))) {
+            channelPages.push({ url, kind, text: result.data.text });
+            if (!liveWebsiteAllowed) {
+              pages.push({ url, text: result.data.text.slice(0, 40_000) });
+            }
+          }
+        } catch (error) {
+          if (isExecutionControlError(error)) throw error;
         }
-      } catch (error) {
-        if (isExecutionControlError(error)) throw error;
       }
     }
     for (const url of (cached?.directoryPages ?? []).slice(0, 4)) {
@@ -938,7 +1006,7 @@ export class PublicWebDiscoveryProvider
     const officialByUrl = new Map<string, ReturnType<typeof officialContactPage>>();
     const readOfficial = async (url: string, scope: 'homepage' | 'subpage' = 'subpage') => {
       attemptedOfficial.add(url);
-      if (domainHealth.isDomainBlocked(company.domain!)) {
+      if (!liveWebsiteAllowed || domainHealth.isDomainBlocked(company.domain!)) {
         missing.add(url);
         return null;
       }
@@ -964,6 +1032,11 @@ export class PublicWebDiscoveryProvider
           return page;
         }
       } catch (error) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          domainHealth.recordRateLimit(company.domain!, error.nextRetryAtMs, error.httpStatus, error.attempt);
+          missing.add(url);
+          return null;
+        }
         if (findDomainCircuitBlockedError(error)) {
           missing.add(url);
           return null;
@@ -990,6 +1063,7 @@ export class PublicWebDiscoveryProvider
       let homeText = cachedHome?.text ?? '';
       let homePage: ReturnType<typeof officialContactPage> | null = null;
       if (
+        ownSiteCacheAllowed &&
         prefetchedHomepage?.html &&
         isCompanyWebsitePageUrl(prefetchedHomepage.finalUrl, company.domain!, verifiedOriginsOpt) &&
         /<(?:html|body|head|!doctype)\b/iu.test(prefetchedHomepage.html)
@@ -1007,10 +1081,11 @@ export class PublicWebDiscoveryProvider
         } else {
           homePage = null;
         }
-      } else if (!domainHealth.isDomainBlocked(company.domain!)) {
+      }
+      if (!homePage && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
         homePage = await readOfficial(homeUrl, 'homepage');
       }
-      if (!ctx.signal && !homePage && !homeText && !missing.has(homeUrl) && !domainHealth.isDomainBlocked(company.domain!)) {
+      if (!ctx.signal && !homePage && !homeText && !missing.has(homeUrl) && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
         const homeCrawl = await crawl(homeUrl, undefined, 'homepage');
         if (!homeCrawl.data.url || isCompanyWebsitePageUrl(homeCrawl.data.url, company.domain!, verifiedOriginsOpt)) {
           homeText = homeCrawl.data.text;
@@ -1021,10 +1096,12 @@ export class PublicWebDiscoveryProvider
         pages.push(homePage);
         if (!homeText) homeText = homePage.text;
       }
-      pages.push({ url: homeUrl, text: homeText.slice(0, 40_000) });
+      if (homeText) {
+        pages.push({ url: homeUrl, text: homeText.slice(0, 40_000) });
+      }
       // Same-company technical floor: once the homepage is denied (401/403/429/captcha/login_wall/WAF)
       // or robots disallows subpages, stop immediately and do not request contact/impressum pages or renders.
-      if (!domainHealth.isDomainBlocked(company.domain!) && originEntry.robotsSummary?.subpagesAllowed !== false) {
+      if (liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!) && originEntry?.robotsSummary?.subpagesAllowed !== false) {
       for (const link of extractSameSiteLinks(homeText, homePage?.url ?? homeUrl)) observedLinks.add(link);
       const legal = legalPageCandidates(homePage?.url ?? homeUrl, [...observedLinks], {
         maxPages: MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
@@ -1201,7 +1278,7 @@ export class PublicWebDiscoveryProvider
       if (isExecutionControlError(error)) throw error;
     }
     for (const url of linkedCompanyPdfs([...observedLinks], company.domain, verifiedOriginsOpt)) {
-      if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain!)) break;
+      if (ctx.signal?.aborted || !liveWebsiteAllowed || domainHealth.isDomainBlocked(company.domain!)) break;
       try {
         const result = await crawl(url);
         if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });
@@ -1236,7 +1313,7 @@ export class PublicWebDiscoveryProvider
     }
 
     let ocrDiagnostics: Record<string, number> | undefined;
-    if (contactImageOcrEnabled() && !domainHealth.isDomainBlocked(company.domain!)) {
+    if (contactImageOcrEnabled() && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
       const htmlPagesForOcr = channelPages
         .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && isCompanyWebsitePageUrl(page.url, company.domain!, verifiedOriginsOpt)))
         .map((page) => {
