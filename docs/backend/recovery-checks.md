@@ -55,3 +55,19 @@
 - 以当前文献数为分母，核对同号、研究同步时间不早于主文献且位于最近一次成功同步起止时间内的行数。另记有效技术词和相似文献的非空覆盖，保留源表版本、许可、校验摘要和实际扫描量。
 
 读取服务的 `researchEvidence=linked` 仅表示探针至少找到一条符合上述时间条件的关联。没有命中为 `unknown`，同步受阻为 `blocked`。只有 `linked` 会设置 `researchReady=true`。恢复验收还须全量核对，不能用一次探针代替。来源为 Google Patents Public Datasets 的 [Google Patents Research](https://console.cloud.google.com/bigquery?p=patents-public-data&d=google_patents_research&t=publications&page=table) 时，保留 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名、提取日期及字段裁剪说明。
+
+## 专利重建失锁与接管
+
+同一数据库只允许一个装载进程持有导入锁。先核对进程、运行账目和数据库实际持锁状态。进程退出后，锁可能已经释放，旧账目仍显示重建中。新运行完成全量发布时会把更早、仍在重建的全量装载记为失败，保留其用量与恢复记录。
+
+- `PATENT_IMPORT_ALREADY_RUNNING` 表示已有持锁者或上一任务的写事务仍在执行。等该事务结束后再从已校验的本地快照重跑。不要强行解锁或手工改代次。
+- `PATENT_IMPORT_LOCK_LOST` 表示旧进程已无权继续写入或清理。先查新运行的账目，再核对新代次、文献样本、索引和自动清理设置。旧任务的清理错误不能单独证明当前数据有问题。
+- `PATENT_IMPORT_LOCK_RELEASE_NOT_HELD` 或 `PATENT_IMPORT_LOCK_RELEASE_FAILED` 表示收尾未能确认正常解锁。结合前面的失锁记录与已发布代次判断，不要仅因告警重灌主库。
+
+切换装载器版本前先排空使用旧版本的装载进程。旧进程不具备新版本的事务保护。更换 API 镜像不等于更新宿主机上正在执行的离线脚本。
+
+### 研究同步与主库重建并发
+
+研究同步和本地恢复应在写入事务开始时调用装载器的 `lockPatentResearchSync(tx)`。SQL 客户端须在同一事务依次用 `pg_try_advisory_xact_lock` 独占两组整数键，先取 `(1346458693,1178947139)`（PATE、FENC），再取 `(1346458693,1280262468)`（PATE、LOAD）。任一失败立即回滚，不要在另一连接上检查后再写入。只取 LOAD 无法排除上一会话断线时仍在运行的写事务。
+
+分析表和清理表的维护操作也会阻止接管，直至操作结束。确认失锁后，旧任务应停止恢复索引和自动清理设置，交给有写入权的接管任务处理。研究账目不参与全量清表任务的新旧排序。
