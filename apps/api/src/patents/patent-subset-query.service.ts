@@ -787,18 +787,24 @@ export class PatentSubsetQueryService implements OnModuleInit {
           'research_top_terms', '{}'::text[],
           'research_similar_pubs', '{}'::text[]
         `;
-    // 研究行只按主键逐条查代表专利（最多 fetchLimit × 6 条）；限制每次查询最多返回一条。
-    // 同步窗口仍在本条 SQL 内读账目，条件与原来一致。
+    // 代表文献会跨候选重复。先按公开号去重并排序，一次读入同一同步窗口的研究行。
+    // 只对研究行去重，原候选计数及每家的代表文献顺序不变。
+    const researchRowsSql = state.researchTableExists
+      ? Prisma.sql`
+          rep_research AS MATERIALIZED (
+            SELECT pr.publication_number, pr.top_terms, pr.similar_pub_numbers, pr.synced_at
+            FROM patent.publication_research pr
+            WHERE pr.publication_number = ANY(
+              ARRAY(SELECT DISTINCT publication_number FROM rep_rows ORDER BY publication_number)
+            )
+              AND pr.synced_at <@ ${researchSyncWindow}
+          ),
+        `
+      : Prisma.empty;
     const researchJoinSql = state.researchTableExists
       ? Prisma.sql`
-          LEFT JOIN LATERAL (
-            SELECT pr.top_terms, pr.similar_pub_numbers
-            FROM patent.publication_research pr
-            WHERE pr.publication_number = sub.publication_number
-              AND pr.synced_at >= sub.synced_at
-              AND pr.synced_at <@ ${researchSyncWindow}
-            LIMIT 1
-          ) pr2 ON true
+          LEFT JOIN rep_research pr2 ON pr2.publication_number = sub.publication_number
+            AND pr2.synced_at >= sub.synced_at
         `
       : Prisma.empty;
 
@@ -893,6 +899,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
               ) ranked
               WHERE ranked.rn <= ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
             ),
+            ${researchRowsSql}
             reps AS (
               SELECT
                 sub.assignee_dict_id AS assignee_id,
