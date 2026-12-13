@@ -181,6 +181,8 @@ export interface WebsiteProfileInput {
   /** 可选租户事务端口，未命中 `web_origins` 时将解析结果原子落库。 */
   readonly webOriginPrisma?: WorkspacePrismaPort;
   readonly seedUrl?: string | null;
+  /** Optional callback notified when a shared legal page lists conflicting HRB/HRA register numbers. */
+  readonly onConflictingRegisterNumbers?: () => void;
 }
 
 /**
@@ -269,7 +271,10 @@ export class WebsiteProfileProvider {
     const combinedLegalText = impressum ? `${impressum}\n${home}` : home;
     // A shared legal page with several HRB (or several HRA) numbers cannot
     // safely attach any one company's identity, role or project to this domain.
-    if (hasConflictingRegisterNumbers(combinedLegalText)) return null;
+    if (hasConflictingRegisterNumbers(combinedLegalText)) {
+      input.onConflictingRegisterNumbers?.();
+      return null;
+    }
     const parseHint = { domain: input.domain, countryHint: input.homeCountry };
     const homeParsed = parseImpressum(home, parseHint);
     const legalParsed = impressum ? parseImpressum(impressum, parseHint) : null;

@@ -401,6 +401,7 @@ export function buildStrongFitEvidence(candidate: MicroBatchFitCandidate): FitV3
 export function limitWebsiteFit(result: FitV3Result, basis: EvidenceLimit): FitV3Result {
   const reasons: Record<EvidenceLimit, string> = {
     DOMAIN_UNRESOLVED: '未解析到独立公司官网', SHARED_FACTS_FALLBACK: '官网抓取失败，仅参考共享池公司事实',
+    STORED_EVIDENCE_FALLBACK: '官网抓取受限，仅参考已有核验档案或空间缓存证据',
     SEARCH_SUMMARY: '官网抓取失败，仅参考同域搜索结果摘要', WEBSITE_UNAVAILABLE: '未取得可判定的官网或替代证据',
     REGISTRY_INACTIVE: '工商主体已休眠、注销或停止经营', REGISTRY_UNVERIFIED: '未能按官网或已有注册号核实经营主体', IDENTITY_CONFLICT: '官网与登记主体冲突或主体未经营',
   };

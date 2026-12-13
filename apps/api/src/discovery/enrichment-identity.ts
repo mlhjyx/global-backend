@@ -1,3 +1,5 @@
+import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from './web-origin';
 import countries from 'world-countries';
 import { normalizeCountryValue } from './company-normalization';
 import { normalizeDomain } from './identity';
@@ -53,10 +55,31 @@ export function enrichmentIdentityConflicts(
 export function scopeIndependentEnrichment(
   company: { country: string | null; domain: string | null; attributes: unknown },
 ): unknown {
-  const attributes = object(company.attributes);
+  let attributes = object(company.attributes);
   if (!attributes) return company.attributes;
+  // Streaming stores French SIREN and NAF under registry, while Run2 uses inpi_rne.
+  const registry = object(attributes.registry);
+  if (!attributes.inpi_rne && registry && countryIso(company.country) === 'FR') {
+    if (registry.source === 'inpi_rne' && registry.etat_administratif === 'A') {
+      attributes = { ...attributes, inpi_rne: registry };
+    } else if (registry.jurisdiction === 'FR' && registry.status === 'active' &&
+      typeof registry.reg_number === 'string' && /^\d{9}$/u.test(registry.reg_number) &&
+      registry.reg_number === attributes.registration_number && Array.isArray(registry.sic_codes) &&
+      registry.sic_codes.length === 1 && typeof registry.sic_codes[0] === 'string' &&
+      /^\d{2}\.?\d{2}[A-Z]$/u.test(registry.sic_codes[0])) {
+      attributes = { ...attributes, inpi_rne: {
+        siren: registry.reg_number, naf_code: registry.sic_codes[0], entity_status: registry.status,
+      } };
+    }
+  }
   const conflicts = INDEPENDENT_SOURCES.filter((key) =>
     Object.hasOwn(attributes, key) && enrichmentIdentityConflicts(company, key, attributes[key]));
-  if (!conflicts.length) return company.attributes;
+  const page = object(attributes.website_profile)?.source_url;
+  if (typeof page === 'string' && (!company.domain ||
+    !isCompanyWebsitePageUrl(page, company.domain, collectVerifiedWebOrigins(readCompanyWebOrigins(attributes))))) {
+    return Object.fromEntries(Object.entries(attributes).filter(([key]) =>
+      key !== 'website_profile' && !conflicts.some(source => source === key)));
+  }
+  if (!conflicts.length) return attributes;
   return Object.fromEntries(Object.entries(attributes).filter(([key]) => !conflicts.includes(key as (typeof INDEPENDENT_SOURCES)[number])));
 }

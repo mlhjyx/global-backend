@@ -62,6 +62,7 @@ import {
   type PassiveReResolveTrigger,
 } from './web-origin';
 import { SourceDomainHealthTracker } from './source-domain-health';
+import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { Prisma, type CanonicalCompany } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
@@ -821,6 +822,7 @@ async function discoverCompanyContacts(
     const needsWebsiteContactOrigin =
       Boolean(loaded.company.domain) &&
       loaded.adapters.some((adapter) => adapter.key === 'decision_maker' || adapter.key === 'public_web');
+    let preResolveRateLimit: { nextRetryAtMs: number; httpStatus: number; attempt: number } | null = null;
     if (needsWebsiteContactOrigin && brokerForWebOrigin && loaded.company.domain) {
       const companyAttrs =
         loaded.company.attributes &&
@@ -868,7 +870,13 @@ async function discoverCompanyContacts(
       } catch (error) {
         l2?.cancellation?.throwIfAborted();
         if (isExecutionControlError(error)) throw error;
-        if (!(error instanceof ToolPolicyDenied)) {
+        if (isCrawlRateLimitDeferredError(error)) {
+          preResolveRateLimit = {
+            nextRetryAtMs: error.nextRetryAtMs,
+            httpStatus: error.httpStatus,
+            attempt: error.attempt,
+          };
+        } else if (!(error instanceof ToolPolicyDenied)) {
           // 规范入口单次预解失败时保持 fail-safe，不阻断非官网联系人源。
         }
       }
@@ -878,6 +886,14 @@ async function discoverCompanyContacts(
     // M5：同一家公司在 L2 并发官网联系人适配器（decision_maker / public_web）间共用一个拦截记录器，
     // 并在扇出结束后将观测到的本公司 401/403/429/WAF 拦截回写本空间 `web_origins`（3 天，子页不进共享缓存）。
     const websiteDomainHealth = new SourceDomainHealthTracker();
+    if (preResolveRateLimit && loaded.company.domain) {
+      websiteDomainHealth.recordRateLimit(
+        loaded.company.domain,
+        preResolveRateLimit.nextRetryAtMs,
+        preResolveRateLimit.httpStatus,
+        preResolveRateLimit.attempt,
+      );
+    }
     let observedWebsiteBlockTrigger: PassiveReResolveTrigger | null = null;
     // N2M + M6：同公司生命周期内共享的内存单飞去重缓存与公司/运行级预算（未显式传入运行预算时默认挂载单次调用上限）。
     const pageContactModelMemo = new Map<string, Promise<PageContactExtractionOutcome>>();

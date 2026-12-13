@@ -1,3 +1,5 @@
+import { companyWebsiteMatchAllowed } from '../website-profile/company-overview';
+import { hasConflictingRegisterNumbers } from '../website-profile/impressum';
 import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { withAcquisitionTarget } from '../../runtime/acquisition-call-observation';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,7 +11,18 @@ import type { Tier2CompanyContext } from '../../adapters/crawl-tier2-fallback';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../web-origin';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
-import { companyRegistration, hasRegistrationEvidence } from './qualification-evidence';
+import {
+  companyRegistration,
+  hasRegistrationEvidence,
+  inactiveRegisteredCompany,
+  readWebsiteIdentity,
+  websiteIdentityConflicts,
+} from './qualification-evidence';
+import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
+import { normalizeCountryValue } from '../company-normalization';
+import { scopeIndependentEnrichment } from '../enrichment-identity';
+import { entriesFromStoredAttributes } from '../evidence-bundle';
+import { scrubModelInputText } from './objective-company-extractor';
 import { L1StageTimeout, type L1Stages } from './l1-stages';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
@@ -575,13 +588,162 @@ export async function resolveMissingCompanyDomain(input: {
     : { domain: null, source: outcome === 'conflict' ? 'conflict' : 'none' };
 }
 
-export type EvidenceLimit = 'DOMAIN_UNRESOLVED' | 'SHARED_FACTS_FALLBACK' | 'SEARCH_SUMMARY' | 'WEBSITE_UNAVAILABLE' | 'REGISTRY_UNVERIFIED' | 'REGISTRY_INACTIVE' | 'IDENTITY_CONFLICT';
+export type EvidenceLimit =
+  | 'DOMAIN_UNRESOLVED'
+  | 'SHARED_FACTS_FALLBACK'
+  | 'STORED_EVIDENCE_FALLBACK'
+  | 'SEARCH_SUMMARY'
+  | 'WEBSITE_UNAVAILABLE'
+  | 'REGISTRY_UNVERIFIED'
+  | 'REGISTRY_INACTIVE'
+  | 'IDENTITY_CONFLICT';
 
 /** Only fallbacks with attributable company evidence enter the fit judge. */
 export function l1UnjudgedReason(basis?: EvidenceLimit, domainLookupTimedOut?: boolean): string | null {
   if (domainLookupTimedOut) return L1_DOMAIN_LOOKUP_TIMEOUT;
-  if (!basis || basis === 'SEARCH_SUMMARY' || basis === 'SHARED_FACTS_FALLBACK') return null;
+  if (!basis || basis === 'SEARCH_SUMMARY' || basis === 'SHARED_FACTS_FALLBACK' || basis === 'STORED_EVIDENCE_FALLBACK') return null;
   return 'L1_' + basis;
+}
+
+const SUBSTANTIVE_STORED_FACT_KEYS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  companies_house: ['sic_codes'],
+  inpi_rne: ['naf_code'],
+  ted: ['cpv_prefixes'],
+  fda: ['product_codes'],
+  wikidata: ['industry_labels', 'wikidata_products'],
+  samgov: ['naics_codes', 'agency'],
+  google_patents: ['cpc_codes', 'ipc_codes'],
+  website_profile: ['trade_role'],
+});
+
+function buildStoredEvidenceFallbackText(
+  company: {
+    readonly name: string;
+    readonly domain: string | null;
+    readonly country: string | null;
+    readonly industry?: string | null;
+    readonly attributes: unknown;
+  },
+  options: {
+    readonly effectiveDomain: string | null;
+    readonly verifiedOrigins?: readonly string[];
+    readonly allowWebsiteProfile: boolean;
+  },
+): string {
+  if (inactiveRegisteredCompany(company.attributes)) return '';
+  const scoped = scopeIndependentEnrichment({
+    country: company.country,
+    domain: options.effectiveDomain ?? company.domain,
+    attributes: company.attributes,
+  });
+  const scopedObj = isPlainRecord(scoped) ? scoped : null;
+  if (!scopedObj) return '';
+
+  const entries = entriesFromStoredAttributes(scopedObj);
+  const parts: string[] = [];
+  let hasSubstantive = false;
+
+  for (const entry of entries) {
+    if (entry.source_key === 'digital_footprint' || entry.source_key === 'structured_harvest') continue;
+    if (entry.source_key === 'website_profile') {
+      if (!options.allowWebsiteProfile || !options.effectiveDomain) continue;
+      const wp = isPlainRecord(scopedObj.website_profile) ? scopedObj.website_profile : null;
+      const sourceUrl = typeof wp?.source_url === 'string' ? wp.source_url : entry.source_page;
+      if (!sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, options.effectiveDomain, options.verifiedOrigins)) {
+        continue;
+      }
+      const evidenceLines = Array.isArray(wp?.evidence)
+        ? wp.evidence
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0 && !isWafOrStubWebsiteSummary(item))
+            .slice(0, 3)
+        : [];
+      const brands = Array.isArray(wp?.carried_brands)
+        ? wp.carried_brands
+            .map((b) => (isPlainRecord(b) && typeof b.name === 'string' ? b.name : typeof b === 'string' ? b : ''))
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+      const tradeRole = typeof entry.facts.trade_role === 'string' ? entry.facts.trade_role : '';
+      if (!tradeRole && evidenceLines.length === 0 && brands.length === 0) continue;
+      hasSubstantive = true;
+      const pieces = [
+        tradeRole ? `trade_role=${tradeRole}` : '',
+        brands.length ? `brands=${brands.join(',')}` : '',
+        evidenceLines.length ? `evidence=${evidenceLines.join('; ')}` : '',
+      ].filter(Boolean);
+      parts.push(`[website_profile] ${pieces.join(' | ')}`);
+      continue;
+    }
+
+    const substantiveKeys = SUBSTANTIVE_STORED_FACT_KEYS[entry.source_key];
+    if (substantiveKeys?.some((k) => entry.facts[k] !== undefined)) {
+      hasSubstantive = true;
+    } else if ((entry.source_key === 'gleif' || entry.source_key === 'vies') && company.industry?.trim()) {
+      hasSubstantive = true;
+    }
+
+    const factItems = Object.entries(entry.facts)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(',') : String(value)}`)
+      .slice(0, 6);
+    if (factItems.length > 0) {
+      parts.push(`[${entry.source_key}] ${factItems.join(' ')}`);
+    }
+  }
+
+  if (!hasSubstantive || parts.length === 0) return '';
+  if (company.industry?.trim() && isContactFreeText(company.industry.trim())) {
+    parts.push(`[industry] ${company.industry.trim()}`);
+  }
+  const combined = scrubModelInputText(parts.join(' ; ')).trim();
+  return combined.length >= 20 ? combined.slice(0, 1_000) : '';
+}
+
+async function readWorkspaceCacheFallbackText(input: {
+  readonly cache?: HttpFirstCachePort;
+  readonly mayMatch: (url: string) => Promise<boolean>;
+  readonly workspaceId: string;
+  readonly effectiveDomain: string;
+  readonly candidateUrls: readonly (string | null | undefined)[];
+  readonly verifiedOrigins?: readonly string[];
+  readonly company: { readonly country: string | null; readonly attributes: unknown };
+}): Promise<string> {
+  if (!input.cache) return '';
+  const urls = [
+    ...new Set(
+      [
+        ...input.candidateUrls,
+        `https://${input.effectiveDomain}/`,
+        `https://www.${input.effectiveDomain}/`,
+      ].filter(
+        (u): u is string =>
+          typeof u === 'string' &&
+          u.startsWith('https://') &&
+          isCompanyWebsitePageUrl(u, input.effectiveDomain, input.verifiedOrigins),
+      ),
+    ),
+  ];
+  for (const url of urls) {
+    if (!(await input.mayMatch(url))) continue;
+    for (const recipe of [COMPANY_NAVIGATION_RECIPE, undefined] as const) {
+      try {
+        const hit = await input.cache.get(input.workspaceId, url, recipe);
+        const markdown = hit?.markdown?.trim() ?? '';
+        if (markdown.length < 80 || isWafOrStubWebsiteSummary(markdown)) continue;
+        if (hasConflictingRegisterNumbers(markdown) || websiteIdentityConflicts(input.company, readWebsiteIdentity(markdown))) continue;
+        return scrubModelInputText(markdown).slice(0, 1_500);
+      } catch {
+        // Best-effort local workspace cache read; never fail L1 resolution.
+      }
+    }
+  }
+  return '';
+}
+
+function sharedFactCountryConflicts(companyCountry: string | null, factCountry: string | null | undefined): boolean {
+  const expected = normalizeCountryValue(companyCountry);
+  const actual = normalizeCountryValue(factCountry);
+  return Boolean(expected && actual && expected !== actual);
 }
 
 export async function resolveL1ExtractionWithSharedFacts(input: {
@@ -708,7 +870,28 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     if (input.stages && timing) input.stages.domainLookup = timing;
   }
   const effectiveDomain = resolved.domain;
-  if (!effectiveDomain) return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'DOMAIN_UNRESOLVED' };
+  if (!effectiveDomain) {
+    if (
+      resolved.source !== 'conflict' &&
+      !inactiveRegisteredCompany(input.company.attributes) &&
+      (await authorizeExternalAction())
+    ) {
+      const storedFallbackText = buildStoredEvidenceFallbackText(input.company, {
+        effectiveDomain: null,
+        allowWebsiteProfile: false,
+      });
+      if (storedFallbackText) {
+        return {
+          ...empty,
+          domain: null,
+          domainResolutionSource: resolved.source,
+          evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
+          fallbackText: storedFallbackText,
+        };
+      }
+    }
+    return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'DOMAIN_UNRESOLVED' };
+  }
   const discard = async () => {
     if (effectiveDomain && resolved.source === 'existing') {
       await input.prisma.withWorkspace(input.workspaceId, (tx) => tx.canonicalCompany.updateMany({
@@ -829,6 +1012,28 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       extraction.jsonLd.descriptions.some(description => description.trim().length >= 80)
     );
     if ((verifyProposedDomain || needsFreshEvidence) && !usable) {
+      if (
+        verifyProposedDomain &&
+        !needsFreshEvidence &&
+        !inactiveRegisteredCompany(input.company.attributes) &&
+        (await authorizeExternalAction())
+      ) {
+        // Never bind an unverified proposed domain or read shared/cached data for it;
+        // only fall back to the company's own already-bound non-website T1/T2 attributes.
+        const storedFallbackText = buildStoredEvidenceFallbackText(input.company, {
+          effectiveDomain: null,
+          allowWebsiteProfile: false,
+        });
+        if (storedFallbackText) {
+          return {
+            ...empty,
+            domain: null,
+            domainResolutionSource: resolved.source,
+            evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
+            fallbackText: storedFallbackText,
+          };
+        }
+      }
       return {
         ...empty,
         domain: verifyProposedDomain ? null : effectiveDomain,
@@ -852,9 +1057,85 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     }
     boundCompany = registration.company;
     if (!extraction || !usable) {
+      const canRetainDomain = resolved.source === 'existing' || resolved.source === 'verified_resolution';
+      if (!(await authorizeExternalAction())) {
+        return {
+          ...empty,
+          domain: canRetainDomain ? effectiveDomain : null,
+          domainResolutionSource: resolved.source,
+          boundCompany,
+          evidenceLimit: 'WEBSITE_UNAVAILABLE',
+        };
+      }
+      const ownSiteReusePermitted =
+        canRetainDomain &&
+        !extraction?.robotsBlocked &&
+        extraction?.failureReason !== 'TOOL_POLICY_DENIED' &&
+        (await input.broker.checkSourcePolicy('http.get', effectiveDomain, 'discovery')).allowed;
+      const mayMatch = (url: string) => input.prisma.withWorkspace(input.workspaceId, tx => companyWebsiteMatchAllowed(tx, url));
       const summary = preFetch.fallbackSummary ?? preFetch.fact?.websiteSummary;
-      if (resolved.source === 'existing' && summary && !isWafOrStubWebsiteSummary(summary)) return { ...empty, domain: effectiveDomain, domainResolutionSource: resolved.source,
-        evidenceLimit: 'SHARED_FACTS_FALLBACK', fallbackText: summary, boundCompany, sharedFactHit: true };
+      if (
+        ownSiteReusePermitted &&
+        summary &&
+        !hasConflictingRegisterNumbers(summary) &&
+        (await mayMatch(`https://${effectiveDomain}/`)) &&
+        !isWafOrStubWebsiteSummary(summary) &&
+        !sharedFactCountryConflicts(input.company.country, cachedFact?.country)
+      ) {
+        return {
+          ...empty,
+          domain: effectiveDomain,
+          domainResolutionSource: resolved.source,
+          evidenceLimit: 'SHARED_FACTS_FALLBACK',
+          fallbackText: summary,
+          boundCompany,
+          sharedFactHit: true,
+        };
+      }
+      const effectiveCompany = boundCompany ?? input.company;
+      if (ownSiteReusePermitted && input.urlContentCache) {
+        const cachedMarkdown = await readWorkspaceCacheFallbackText({
+          mayMatch,
+          cache: input.urlContentCache,
+          workspaceId: input.workspaceId,
+          effectiveDomain,
+          candidateUrls: [
+            extraction?.homepageUrl,
+            extraction?.webOrigin?.entryUrl,
+            existingWebOrigins?.primary?.entryUrl,
+          ],
+          verifiedOrigins: verifiedOriginsOpt,
+          company: effectiveCompany,
+        });
+        if (cachedMarkdown) {
+          return {
+            ...empty,
+            domain: effectiveDomain,
+            domainResolutionSource: resolved.source,
+            boundCompany,
+            evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
+            fallbackText: cachedMarkdown,
+          };
+        }
+      }
+      const storedFallbackText = buildStoredEvidenceFallbackText(effectiveCompany, {
+        effectiveDomain: canRetainDomain ? effectiveDomain : null,
+        verifiedOrigins: verifiedOriginsOpt,
+        allowWebsiteProfile: ownSiteReusePermitted && isPlainRecord(effectiveCompany.attributes) &&
+          isPlainRecord(effectiveCompany.attributes.website_profile) &&
+          typeof effectiveCompany.attributes.website_profile.source_url === 'string' &&
+          await mayMatch(effectiveCompany.attributes.website_profile.source_url),
+      });
+      if (storedFallbackText) {
+        return {
+          ...empty,
+          domain: canRetainDomain ? effectiveDomain : null,
+          domainResolutionSource: resolved.source,
+          boundCompany,
+          evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
+          fallbackText: storedFallbackText,
+        };
+      }
       let text = '';
       try {
         const summaryBudgetMs = withinWebsiteBudget(4_000);

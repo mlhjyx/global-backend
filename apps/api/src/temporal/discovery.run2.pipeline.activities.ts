@@ -91,7 +91,9 @@ import {
   sumReceiptMicrousd,
 } from '../discovery/run2/company-job-cost';
 import { corroborateCompanyBeforeFit } from '../discovery/run2/corroboration-enrichment';
+import { entriesFromStoredAttributes } from '../discovery/evidence-bundle';
 import { scopeIndependentEnrichment } from '../discovery/enrichment-identity';
+import { inactiveRegisteredCompany } from '../discovery/streaming/qualification-evidence';
 import type { FailureStage } from '../discovery/judgment/failure-codes';
 import { withClassifiedFailure } from './pipeline-failure-activity';
 import {
@@ -372,6 +374,7 @@ export function createRun2PipelineActivities(deps: {
       checkpoint('profile_fetch');
       const durableReceipts: Array<{ producerId: string; receipt: DurableExecutionReceipt }> = [];
       let profile: WebsiteProfile | null = null;
+      let conflictingWebsiteIdentity = false;
       try {
         profile = await provider.profile(
           {
@@ -382,6 +385,9 @@ export function createRun2PipelineActivities(deps: {
             ...(setup.projectUrl ? { projectUrl: setup.projectUrl } : {}),
             webOrigins: readCompanyWebOrigins(setup.company.attributes),
             webOriginPrisma: deps.prisma,
+            onConflictingRegisterNumbers: () => {
+              conflictingWebsiteIdentity = true;
+            },
           },
           {
             workspaceId: args.workspaceId,
@@ -486,6 +492,42 @@ export function createRun2PipelineActivities(deps: {
 
       await runCorroboration();
       if (profile === null) {
+        if (!conflictingWebsiteIdentity && (await mayUse(args.workspaceId, args.companyId))) {
+          const reloaded = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+            tx.canonicalCompany.findUnique({
+              where: { id: args.companyId },
+              select: { country: true, domain: true, status: true, attributes: true },
+            }),
+          );
+          if (reloaded && reloaded.status !== 'SUPPRESSED' && !inactiveRegisteredCompany(reloaded.attributes)) {
+            const scoped = scopeIndependentEnrichment(reloaded);
+            // A failed website cannot serve as independent proof for its own fallback.
+            const entries = entriesFromStoredAttributes(scoped).filter(entry => entry.tier !== 'T3');
+            const hasVerifiedT1OrT2 = entries.some((entry) => entry.tier === 'T1' || entry.tier === 'T2');
+            const isCorroborated = new Set(entries.map((entry) => entry.tier)).size >= 2;
+            const hasSubstantiveT1OrT2 = entries.some(
+              (entry) =>
+                (entry.tier === 'T1' || entry.tier === 'T2') &&
+                (entry.facts.sic_codes !== undefined ||
+                  entry.facts.naf_code !== undefined ||
+                  entry.facts.cpv_prefixes !== undefined ||
+                  entry.facts.product_codes !== undefined ||
+                  entry.facts.industry_labels !== undefined ||
+                  entry.facts.wikidata_products !== undefined ||
+                  entry.facts.naics_codes !== undefined ||
+                  entry.facts.cpc_codes !== undefined ||
+                  entry.facts.ipc_codes !== undefined),
+            );
+            if (hasVerifiedT1OrT2 && (isCorroborated || hasSubstantiveT1OrT2)) {
+              return {
+                profiled: false,
+                matched: false,
+                unclassified: false,
+                reason: 'fallback_corroborated',
+              };
+            }
+          }
+        }
         return {
           profiled: false,
           matched: false,

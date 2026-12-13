@@ -185,6 +185,17 @@ export function classifyFetchHealthOutcome(
   if (fetch.reason === 'domain_blocked' || fetch.reason === 'not_dispatched') {
     return { succeeded: false, denied: false, blockSignal: 'none' };
   }
+  if (fetch.status === 'error' && fetch.reason === 'rate_limit') {
+    if (typeof fetch.httpStatus === 'number') {
+      return {
+        succeeded: false,
+        denied: false,
+        blockSignal: 'rate_limit',
+        httpStatus: fetch.httpStatus,
+      };
+    }
+    return { succeeded: false, denied: false, blockSignal: 'policy_denied' };
+  }
   if (fetch.httpStatus === 401) {
     return { succeeded: false, denied: true, blockSignal: 'http_401' };
   }
