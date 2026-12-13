@@ -198,8 +198,8 @@
       "registeredOnly": false
     },
     "discovery.classify_trade_role": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "8d9fe6ce9b38d1e3e74dc03503290944e08efc47a4c79844ec56b60a2ff43547",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "2b69f49617cfb6f957f6679097c5d62c02bfed39591885f95156ce630d31f7e1",
       "promptSources": [
         "apps/api/src/discovery/providers/website-profile.provider.ts#profile",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionSystemPrompt",
@@ -992,7 +992,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1018,7 +1018,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1045,7 +1045,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
