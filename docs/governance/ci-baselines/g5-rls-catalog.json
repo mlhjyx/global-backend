@@ -133,6 +133,12 @@
       "expiresAt": "2027-01-31",
       "reason": "平台级 CC BY 4.0 专利前后向引证关系边表（UNLOGGED，无 workspace_id，仅存公开号与引证分类，app_user 仅 SELECT）"
     },
+    "patent.corporate_publication_recall": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 企业与已穿透控股壳专利召回按国别聚簇窄切片表（UNLOGGED，无 workspace_id、零自然人行、零宽文本与住址列，与 data_generation 代次绑定，app_user 仅 SELECT）"
+    },
     "patent.data_generation": {
       "class": "platform_table",
       "owner": "backend-platform",

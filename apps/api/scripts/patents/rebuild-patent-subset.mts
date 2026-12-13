@@ -17,9 +17,11 @@ import {
   DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
   inspectSnapshotOrder,
   loadSnapshotsIntoDatabase,
+  refreshCorporatePublicationRecallSlice,
   resolvePatentImportDatabaseUrl,
   sanitizeExecutedBy,
   type LoadSnapshotsSummary,
+  type RefreshCorporateRecallSliceSummary,
 } from './lib/patent-db-loader.mts';
 import { readSnapshotManifestMeta } from './lib/patent-parquet.mts';
 
@@ -33,6 +35,7 @@ export interface RebuildCliArgs {
   readonly presortDir?: string | null;
   readonly checkOrderOnly?: boolean;
   readonly checkOrderRows?: number;
+  readonly refreshRecallSliceOnly?: boolean;
   readonly databaseUrlFile: string | null;
   readonly allowPooledPort: boolean;
 }
@@ -81,17 +84,32 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   let presortDir: string | null = null;
   let checkOrderOnly = false;
   let checkOrderRows = 500_000;
+  let refreshRecallSliceOnly = false;
   let databaseUrlFile: string | null =
     process.env.PATENT_IMPORT_DATABASE_URL_FILE?.trim() || null;
   let allowPooledPort = false;
 
+  const requirePathArg = (flag: string, val: string | undefined): string => {
+    const trimmed = (val ?? '').trim();
+    if (!trimmed || trimmed.startsWith('--')) {
+      throw new Error(`PATENT_REBUILD_MISSING_ARG_VALUE: ${flag} requires a path value`);
+    }
+    return resolve(trimmed);
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--snapshot-dir') snapshotDir = resolve(argv[++i]!);
-    else if (arg === '--snapshots-root') snapshotsRoot = resolve(argv[++i]!);
-    else if (arg === '--benchmark-dir') benchmarkSnapshotDir = resolve(argv[++i]!);
+    if (arg === '--snapshot-dir') snapshotDir = requirePathArg(arg, argv[++i]);
+    else if (arg === '--snapshots-root') snapshotsRoot = requirePathArg(arg, argv[++i]);
+    else if (arg === '--benchmark-dir') benchmarkSnapshotDir = requirePathArg(arg, argv[++i]);
     else if (arg === '--latest') useLatest = true;
-    else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
+    else if (arg === '--executed-by') {
+      const raw = (argv[++i] ?? '').trim();
+      if (!raw) {
+        throw new Error('PATENT_REBUILD_MISSING_ARG_VALUE: --executed-by requires an identifier');
+      }
+      executedBy = raw;
+    }
     else if (arg === '--batch-size') {
       const raw = argv[++i] ?? '';
       const parsed = Number(raw);
@@ -127,7 +145,9 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
         );
       }
       checkOrderRows = parsed;
-    } else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
+    } else if (arg === '--refresh-recall-slice-only' || arg === '--backfill-recall-slice-only') {
+      refreshRecallSliceOnly = true;
+    } else if (arg === '--database-url-file') databaseUrlFile = requirePathArg(arg, argv[++i]);
     else if (arg === '--database-url' || arg.startsWith('--database-url=')) {
       throw new Error(
         'PATENT_DATABASE_URL_CLI_ARG_FORBIDDEN: pass --database-url-file <0600-path> instead of exposing credentials on CLI argv',
@@ -146,11 +166,34 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   --presort-dir <dir>              Optional temp directory to external-sort publication/citation_edge Parquet by PK before DB load
   --check-order                    Read-only sample of Parquet PK ordering (no DB connection), then exit
   --check-order-rows <n>           Max rows per table to sample for --check-order (default: 500000)
+  --refresh-recall-slice-only      Rebuild & publish patent.corporate_publication_recall from live READY DB under import lock
   --executed-by <id>               Operator/script identifier (default: parquet-rebuild-cli)`);
       process.exit(0);
     } else {
       throw new Error(`PATENT_REBUILD_UNKNOWN_ARG: ${arg}`);
     }
+  }
+
+  if (refreshRecallSliceOnly) {
+    if (checkOrderOnly || snapshotDir || useLatest || benchmarkSnapshotDir || presortDir) {
+      throw new Error(
+        'PATENT_REBUILD_CONFLICTING_MODE: --refresh-recall-slice-only cannot be combined with Parquet snapshot or --check-order options',
+      );
+    }
+    return {
+      snapshotDir: '',
+      benchmarkSnapshotDir: null,
+      snapshotTag: '',
+      executedBy: sanitizeExecutedBy(executedBy),
+      batchSize,
+      dictCacheSize,
+      presortDir: null,
+      checkOrderOnly: false,
+      checkOrderRows,
+      refreshRecallSliceOnly: true,
+      databaseUrlFile,
+      allowPooledPort,
+    };
   }
 
   const resolvedMainDir =
@@ -187,9 +230,40 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     presortDir,
     checkOrderOnly,
     checkOrderRows,
+    refreshRecallSliceOnly: false,
     databaseUrlFile,
     allowPooledPort,
   };
+}
+
+export async function executeRecallSliceRefresh(
+  args: Pick<RebuildCliArgs, 'databaseUrlFile' | 'allowPooledPort' | 'executedBy'>,
+  deps?: { db?: PrismaClient },
+): Promise<RefreshCorporateRecallSliceSummary> {
+  const ownDb = !deps?.db;
+  const resolvedDbUrl = ownDb
+    ? resolvePatentImportDatabaseUrl({
+        databaseUrlFile: args.databaseUrlFile,
+        allowPooledPort: args.allowPooledPort,
+      })
+    : null;
+  const db =
+    deps?.db ??
+    new PrismaClient({
+      datasourceUrl: resolvedDbUrl!,
+    });
+
+  try {
+    return await refreshCorporatePublicationRecallSlice({
+      db,
+      lockDatabaseUrl: resolvedDbUrl,
+      executedBy: args.executedBy,
+    });
+  } finally {
+    if (ownDb) {
+      await db.$disconnect();
+    }
+  }
 }
 
 export async function executeParquetRebuild(
@@ -253,17 +327,33 @@ if (isMainModule) {
     console.log(JSON.stringify({ event: 'patent_snapshot_order_check', ...report }, null, 2));
     process.exit(0);
   }
-  executeParquetRebuild(cliArgs)
-    .then((summary) => {
-      console.log(
-        JSON.stringify({
-          event: 'patent_subset_parquet_rebuild_succeeded',
-          ...summary,
-        }),
-      );
-    })
-    .catch((err) => {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
-    });
+  if (cliArgs.refreshRecallSliceOnly) {
+    executeRecallSliceRefresh(cliArgs)
+      .then((summary) => {
+        console.log(
+          JSON.stringify({
+            event: 'patent_corporate_recall_slice_refreshed',
+            ...summary,
+          }),
+        );
+      })
+      .catch((err) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      });
+  } else {
+    executeParquetRebuild(cliArgs)
+      .then((summary) => {
+        console.log(
+          JSON.stringify({
+            event: 'patent_subset_parquet_rebuild_succeeded',
+            ...summary,
+          }),
+        );
+      })
+      .catch((err) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      });
+  }
 }
