@@ -41,6 +41,21 @@ const NEGATED_SALES =
   /\b(?:do not|does not|no longer|plans? to|intends? to|will begin to) (?:export|sell|distribute|supply)\b|尚未出口|暂不出口|计划出口/iu;
 const DOMESTIC_TRADE = /\bdomestic\s+(?:market|customers?|sales|distribution|branches|operations)\b|国内(?:市场|客户|销售|分销|分公司)/iu;
 const EVENTS = /\b(?:exhibitions?|trade\s+(?:shows?|fairs?)|tradefair|expo|messe|booth|conferences?)\b|展会|参展|展位|博览会|展览会/iu;
+const EVENT_ANNOUNCEMENT =
+  /\b(?:exhibit(?:s|ed|ing)?\s+(?:our|at|in)|salon\s+professionnel|foire\s+(?:de|internationale)|fiera|fiere|conferenza|mostra\s+industriale|feria|congreso|expondr[aá]n?|exhibir[aá]|exhibiremos|aussteller|fachmesse)\b|\bparticipaci[oó]n\s+en\b.{1,75}\b20\d{2}\b|\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b.{0,90}\bpresenta\b|\bpresenta\b.{0,90}\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b/iu;
+const LOCATION_CONTROL =
+  /^(?:find|locate|search(?: for)?|select|choose)\s+(?:(?:a|an|our|your|the|nearest|local|regional|sales|service)\s+)*(?:offices?|dealers?|distributors?|branches|partners?|representatives?)[.!?]?$/iu;
+const LOCALIZED_SALES =
+  /\b(?:mercato|mercati|mercado|mercados|marché|marchés|absatzmarkt)\s+\p{L}{2,}|\b(?:exportamos|vendemos|distribuimos|exportons|livrons|exportieren|liefern|esportiamo|vendiamo|distribuiamo)\b|(?:销售至|销往|出口到|出口至)/iu;
+
+/** A trade show location or office finder alone does not establish a sales market. */
+export function isMarketEvidenceOnlyEventOrControl(quote: string): boolean {
+  const text = quote.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  if (LOCATION_CONTROL.test(text)) return true;
+  if (!EVENTS.test(text) && !EVENT_ANNOUNCEMENT.test(text)) return false;
+  return !SALES_PATTERNS.some(pattern => pattern.test(text)) && !LOCALIZED_SALES.test(text);
+}
+
 const DOMESTIC_COUNTRY =
   /\b(?:headquarters?(?:\s+(?:is|are))?|headquartered|head office|registered office|registered|based|founded)\s+(?:is\s+)?(?:in|at)\s+([^.!?;]{1,100})|(?:总部|注册地|总公司|母公司|总部位于)(?:位于|设在|坐落于|在|[:：])?\s*([^。；！？;]{1,60})/giu;
 
@@ -171,7 +186,7 @@ function marketGeography(sentence: string, sourceUrl: string | null): { text: st
   if (HOME_OFFICE_LABEL.test(sentence)) return null;
   const label = FIELD_SALES_AREAS.exec(sentence);
   const sale = salesContext(label ? sentence.slice(label.index) : sentence);
-  if (!sale || DOMESTIC_TRADE.test(sale) || EVENTS.test(sale) || NEGATED_SALES.test(sentence)) return null;
+  if (!sale || DOMESTIC_TRADE.test(sale) || EVENTS.test(sale) || isMarketEvidenceOnlyEventOrControl(sale) || NEGATED_SALES.test(sentence)) return null;
   if (label && sale.startsWith(label[0])) return { text: sale.slice(label[0].length) };
   const selling = SALES_PATTERNS.some((pattern) => pattern.test(sale)) || OFFICE_LOCATION.test(sale);
   if (selling && !ADDRESS_LINE.test(sale)) {
