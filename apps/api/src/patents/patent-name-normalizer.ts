@@ -3049,21 +3049,28 @@ export interface NormalizedRegistryCandidateName {
   readonly folded: string;
 }
 
-const REGISTRY_UMLAUT_FOLD_COUNTRIES = new Set<string>([
-  'DE', 'AT', 'CH', 'LI', 'LU', 'NL', 'DK', 'SE', 'NO', 'FI',
-]);
+// 只转换原名确实带变音符的位置，不能把普通英文或荷兰文的 oe/ae/ue 当成变音符。
+function withoutRegistryUmlauts(raw: string): string {
+  return raw.replace(/[äöü]/giu, (letter) => letter.normalize('NFD')[0]!);
+}
 
-function hasNonAsciiChars(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) > 0x7f) return true;
+function shellRegistryAlternates(shell: ShellPenetrationAssigneeInput): Set<string> {
+  const alternatives = new Set<string>();
+  const options = { countryCode: shell.resolvedCountry };
+  for (const variant of shell.rawNameVariants ?? []) {
+    const raw = variant.normalize('NFC');
+    const plain = withoutRegistryUmlauts(raw);
+    if (plain === raw || normalizePatentAssignee(raw, options).groupBrandStem !== shell.groupBrandStem) continue;
+    const stem = normalizePatentAssignee(plain, options).groupBrandStem;
+    if (stem && stem !== shell.groupBrandStem) alternatives.add(stem);
   }
-  return false;
+  return alternatives;
 }
 
 /**
  * 工商名称与专利词干跨语种精确对齐用 ASCII 辅键：
  * 除 `foldAsciiSimple` 的辅音后 ae/oe/ue 折叠外，同步折叠词首变音展开（如 `oesterreich` ↔ `osterreich`），
- * 仅用于精确匹配与 SQL 预过滤召回，不放宽为前缀匹配。
+ * 仅用于 SQL 预过滤召回，不能证明归属。
  */
 export function foldRegistryComparisonKey(input: string): string {
   return foldAsciiSimple(input)
@@ -3084,20 +3091,14 @@ export function normalizeRegistryCandidateName(
   nameNorm: string,
   countryCode: string,
 ): NormalizedRegistryCandidateName {
-  const rawSource = name.trim() || nameNorm.trim();
-  if (!rawSource) return { stripped: '', folded: '' };
-  const expanded = cleanPunctuationToSpaces(expandMultiLangChars(rawSource));
-  let { stripped } = stripLegalForms(expanded, countryCode);
-  if (/^the\s+\S{3,}/u.test(stripped)) {
-    stripped = stripped.replace(/^the\s+/u, '').trim();
-  }
-  const foldedCleaned = cleanPunctuationToSpaces(foldRegistryComparisonKey(rawSource));
-  let { stripped: foldedStripped } = stripLegalForms(foldedCleaned, countryCode);
-  if (/^the\s+\S{3,}/u.test(foldedStripped)) {
-    foldedStripped = foldedStripped.replace(/^the\s+/u, '').trim();
-  }
-  const folded = foldRegistryComparisonKey(stripped) || foldedStripped;
-  return { stripped, folded };
+  const rawSource = (name.trim() || nameNorm.trim()).normalize('NFC');
+  const strip = (raw: string): string => {
+    const expanded = cleanPunctuationToSpaces(expandMultiLangChars(raw));
+    return stripLegalForms(expanded, countryCode).stripped.replace(/^the\s+(?=\S{3,})/u, '').trim();
+  };
+  const stripped = strip(rawSource);
+  const plain = withoutRegistryUmlauts(rawSource);
+  return { stripped, folded: plain === rawSource ? '' : strip(plain) };
 }
 
 export interface ShellPenetrationResult {
@@ -3705,7 +3706,6 @@ export function resolveShellPenetrations(
     readonly entityKey: string;
     readonly stripped: string;
     readonly folded: string;
-    readonly hasNonAscii: boolean;
   }
   const registryByCountry = new Map<string, IndexedRegistryEntry[]>();
   const seenEntityByCountry = new Map<string, Set<string>>();
@@ -3742,33 +3742,27 @@ export function resolveShellPenetrations(
       entityKey,
       stripped,
       folded,
-      hasNonAscii: hasNonAsciiChars(reg.name || reg.nameNorm),
     });
   }
-
-  const hasNonAsciiShellName = (shell: ShellPenetrationAssigneeInput): boolean => {
-    if (hasNonAsciiChars(shell.nameNorm) || hasNonAsciiChars(shell.groupBrandStem)) return true;
-    for (const variant of shell.rawNameVariants ?? []) {
-      if (hasNonAsciiChars(variant)) return true;
-    }
-    return false;
-  };
 
   const hasCompatibleHistoricalRegistryMatch = (
     shell: ShellPenetrationAssigneeInput,
     targetCountry: string,
   ): boolean => {
     const prev = shell.existingRegistryMatch;
-    if (!prev) return false;
+    if (!prev?.entityName || !isEligibleCorporateRegistryScheme(prev.jurisdiction)) return false;
     const prevCc = normalizeIso2CountryCode(prev.inferredOperatingCountry ?? '');
     if (prevCc !== targetCountry) return false;
-    return Boolean(prev.jurisdiction || prev.entityName || prev.city);
+    if (!isDistinctiveGroupStem(shell.groupBrandStem)) return false;
+    const { stripped, folded } = normalizeRegistryCandidateName(prev.entityName, '', targetCountry);
+    return stripped === shell.groupBrandStem || folded === shell.groupBrandStem ||
+      shellRegistryAlternates(shell).has(stripped);
   };
 
   const findRegistryHit = (
     country: string,
     groupBrandStem: string,
-    shellHasNonAscii: boolean,
+    shell: ShellPenetrationAssigneeInput,
   ): RegistryEntityCandidate | null => {
     const targetStem = groupBrandStem.trim();
     if (!targetStem || !isDistinctiveGroupStem(targetStem)) return null;
@@ -3776,23 +3770,14 @@ export function resolveShellPenetrations(
     const list = registryByCountry.get(country);
     if (!list || list.length === 0) return null;
 
-    const targetFolded = foldRegistryComparisonKey(targetStem);
-    const allowGeneralFoldedMatch =
-      REGISTRY_UMLAUT_FOLD_COUNTRIES.has(country) || shellHasNonAscii;
-    const exactMatches: IndexedRegistryEntry[] = [];
-    for (const entry of list) {
-      if (entry.stripped === targetStem) {
-        exactMatches.push(entry);
-      } else if (
-        targetFolded &&
-        entry.folded === targetFolded &&
-        (allowGeneralFoldedMatch || entry.hasNonAscii)
-      ) {
-        exactMatches.push(entry);
-      }
-    }
-    // 严格保守：仅唯一精确法人匹配才自动填入；0 命中、仅前缀命中或多法人并列均返回 null
-    return exactMatches.length === 1 ? exactMatches[0]!.reg : null;
+    const exact = list.filter((entry) => entry.stripped === targetStem);
+    if (exact.length > 0) return exact.length === 1 ? exact[0]!.reg : null;
+
+    const alternatives = shellRegistryAlternates(shell);
+    const matches = list.filter((entry) =>
+      entry.folded === targetStem || alternatives.has(entry.stripped),
+    );
+    return matches.length === 1 ? matches[0]!.reg : null;
   };
 
   const results = new Map<number, ShellPenetrationResult>();
@@ -3982,7 +3967,7 @@ export function resolveShellPenetrations(
     ) {
       const domesticCount = pooledInv.byCountry.get(ownCc) ?? 0;
       const hasDomesticRegistryEvidence = registryLookupAvailable
-        ? findRegistryHit(ownCc, shell.groupBrandStem, hasNonAsciiShellName(shell)) !== null
+        ? findRegistryHit(ownCc, shell.groupBrandStem, shell) !== null
         : hasCompatibleHistoricalRegistryMatch(shell, ownCc);
       const hasDomesticCorpOrRegistryPeer =
         hasDistinctiveStem &&
@@ -4201,11 +4186,7 @@ export function resolveShellPenetrations(
           matchedCity = shell.existingRegistryMatch?.city ?? null;
         }
       } else if (registryCandidates.length > 0 && isDistinctiveGroupStem(shell.groupBrandStem)) {
-        const regHit = findRegistryHit(
-          state.inferredCountry,
-          shell.groupBrandStem,
-          hasNonAsciiShellName(shell),
-        );
+        const regHit = findRegistryHit(state.inferredCountry, shell.groupBrandStem, shell);
         if (regHit) {
           matchedJurisdiction = regHit.jurisdiction;
           matchedName = regHit.name;
