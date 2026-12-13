@@ -1,3 +1,4 @@
+import { hasValidQuoteBoundaries } from '../company/claim-evidence-grounding';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -21,6 +22,7 @@ import {
   proposeDocumentClaimCandidates,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
+import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
 
 export interface SuggestedDocumentClaimItem {
   readonly reference: DocumentClaimSourceRef;
@@ -61,6 +63,13 @@ function contextMeta(meta: unknown): Record<string, unknown> | null {
     return null;
   }
 }
+function assertQuoteBoundary(text: string, startByte: number, quote: string): void {
+  const start = Buffer.from(text).subarray(0, startByte).toString('utf8').length;
+  if (!hasValidQuoteBoundaries(text, start, start + quote.length)) {
+    throw new DocumentClaimBasisError('INVALID_DOCUMENT_CLAIM_REF');
+  }
+}
+
 function basisError(error: unknown): never {
   if (error instanceof DocumentClaimBasisError) {
     const status =
@@ -185,10 +194,11 @@ export class SellerDocumentClaimsService {
         if (candidates.length >= maxCandidates) break;
         const remaining = maxCandidates - candidates.length;
         const chunkTextHash = sha256(chunk.text);
+        const headingPath = readChunkHeadingPath(chunk.meta);
         const proposal = proposeDocumentClaimCandidates(
           chunk.text,
           opts.modelSuggestionsByChunk?.get(chunk.seq) ?? [],
-          { maxCandidates: remaining },
+          { maxCandidates: remaining, ...(headingPath ? { headingPath } : {}) },
         );
         droppedModelSuggestions += proposal.droppedModelSuggestions;
         for (const cand of proposal.candidates) {
@@ -334,6 +344,7 @@ export class SellerDocumentClaimsService {
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
       verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);
     }
@@ -425,6 +436,7 @@ export class SellerDocumentClaimsService {
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
       verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);
     }

@@ -15,7 +15,12 @@ import {
   offeringSnapshotDigest,
   parseExplicitOfferingId,
 } from '../icp/product-selection-scope';
-import { extractModelCodes, isClaimGroundedInQuote } from './claim-evidence-grounding';
+import {
+  extractModelCodes,
+  hasValidQuoteBoundaries,
+  isClaimGroundedInQuote,
+  readChunkHeadingPath,
+} from './claim-evidence-grounding';
 import { readSelectionMarker } from './offering-selection';
 import {
   buildDeterministicDraft,
@@ -415,6 +420,11 @@ export class ContentEvidenceService {
           return { inScope: false, offeringId: null };
         }
         const stmt = claim.statement.trim();
+        const selectedNames = selectedOfferingRows.map((o) => o.name);
+        const mention = analyzeProductMentions(stmt, selectedNames, allExcludedOfferingNames);
+        if (mention.mentionsExcluded) {
+          return { inScope: false, offeringId: null };
+        }
         const profileMatch = PROFILE_PRODUCT_CLAIM_RE.exec(stmt);
         if (profileMatch?.[1]) {
           const declaredNorm = normalizeCaseFoldOfferingName(profileMatch[1]);
@@ -456,11 +466,6 @@ export class ContentEvidenceService {
           }
         }
 
-        const selectedNames = selectedOfferingRows.map((o) => o.name);
-        const mention = analyzeProductMentions(stmt, selectedNames, allExcludedOfferingNames);
-        if (mention.mentionsExcluded) {
-          return { inScope: false, offeringId: null };
-        }
         if (mention.mentionsSelected) {
           const hitOfferings = selectedOfferingRows.filter(
             (o) => analyzeProductMentions(stmt, [o.name], []).mentionsSelected,
@@ -693,22 +698,33 @@ export class ContentEvidenceService {
           const chunk = chunkByDocAndSeq.get(
             `${verifiedDocBinding.documentId}:${verifiedDocBinding.chunkSeq}`,
           );
-          const charStart =
-            primaryEvidence?.quoteStart ??
-            (chunk ? chunk.text.indexOf(verifiedDocBinding.quote) : -1);
+          const charStart = chunk
+            ? Buffer.from(chunk.text, 'utf8')
+                .subarray(0, verifiedDocBinding.quoteStartByte)
+                .toString('utf8').length
+            : (primaryEvidence?.quoteStart ?? -1);
           const charEnd =
             charStart >= 0 ? charStart + verifiedDocBinding.quote.length : undefined;
-          const grounded = isClaimGroundedInQuote({
-            statement: claim.statement,
-            quote: verifiedDocBinding.quote,
-            ...(chunk && charStart >= 0
-              ? {
-                  contextText: chunk.text,
-                  quoteStartChar: charStart,
-                  quoteEndChar: charEnd,
-                }
-              : {}),
-          });
+          const headingPath = chunk ? readChunkHeadingPath(chunk.meta) : undefined;
+          const boundariesOk =
+            !chunk ||
+            charStart < 0 ||
+            charEnd === undefined ||
+            hasValidQuoteBoundaries(chunk.text, charStart, charEnd);
+          const grounded =
+            boundariesOk &&
+            isClaimGroundedInQuote({
+              statement: claim.statement,
+              quote: verifiedDocBinding.quote,
+              ...(chunk && charStart >= 0
+                ? {
+                    contextText: chunk.text,
+                    quoteStartChar: charStart,
+                    quoteEndChar: charEnd,
+                  }
+                : {}),
+              ...(headingPath ? { headingPath } : {}),
+            });
           if (!grounded) {
             claimEvalById.set(claim.id.toLowerCase(), {
               kind: 'inactive',

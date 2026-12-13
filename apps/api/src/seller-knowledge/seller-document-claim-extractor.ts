@@ -16,7 +16,7 @@ import {
   validDocumentClaimStatement,
   validDocumentClaimType,
 } from '../claim/document-claim-basis';
-import { hasValidQuoteBoundaries, isClaimGroundedInQuote } from '../company/claim-evidence-grounding';
+import { extractModelCodes, hasValidQuoteBoundaries, isClaimGroundedInQuote } from '../company/claim-evidence-grounding';
 
 export type AssistedDocumentClaimType =
   | 'certification'
@@ -93,7 +93,7 @@ const DETERMINISTIC_RULES: readonly PatternRule[] = Object.freeze([
   {
     type: 'param',
     pattern:
-      /\b(?:\d{2,4}(?:\.\d+)?\s*(?:[-–~]\s*\d{2,4}(?:\.\d+)?)?\s*(?:Wp?|kW|MW|V|kV|A|Hz|bar|MPa|mm|kg|RPM|lm\/W)|(?:efficiency|bifaciality|degradation|temperature\s+coefficient|warranty|IP6[5-9])\b[^\n]{0,40}\d+(?:\.\d+)?\s*(?:%|years?|yr|℃|°C))/iu,
+      /\b(?:(?:\d{1,3}(?:[, \u00A0\u2007\u2009\u202F]\d{3})+|\d{1,4})(?:\.\d+)?\s*(?:[-–~]\s*(?:\d{1,3}(?:[, \u00A0\u2007\u2009\u202F]\d{3})+|\d{1,4})(?:\.\d+)?)?\s*(?:Wp|kW|MW|kV|Hz|bar|mbar|MPa|kPa|mm|kg|RPM|lm\/W|kVA|HP|kWh|MWh|m³\/h|L\/min)|(?:\d{1,3}(?:[, \u00A0\u2007\u2009\u202F]\d{3})+|\d{2,4})(?:\.\d+)?\s*(?:[-–~]\s*(?:\d{1,3}(?:[, \u00A0\u2007\u2009\u202F]\d{3})+|\d{2,4})(?:\.\d+)?)?\s*(?:W|V|A)|(?:efficiency|bifaciality|degradation|temperature\s+coefficient|warranty|IP6[5-9])\b[^\n]{0,40}\d+(?:\.\d+)?\s*(?:%|years?|yr|℃|°C))/iu,
     confidence: 0.84,
   },
   {
@@ -159,6 +159,23 @@ function splitVerbatimSegments(chunkText: string): RawSegment[] {
   while ((lineMatch = lineRe.exec(chunkText)) !== null) {
     const lineText = lineMatch[0];
     const lineStartChar = lineMatch.index;
+    // Markdown 表格行保持整行原样，不按单元格内分号/句点拦腰拆断型号与参数
+    if (lineText.trimStart().startsWith('|')) {
+      const leadingWs = /^\s*/u.exec(lineText)?.[0].length ?? 0;
+      const trimmed = lineText.trim();
+      if (trimmed.length >= MIN_SEGMENT_CHARS) {
+        const clamped =
+          Array.from(trimmed).length > MAX_DOCUMENT_CLAIM_QUOTE_CHARS
+            ? Array.from(trimmed).slice(0, MAX_DOCUMENT_CLAIM_QUOTE_CHARS).join('').trim()
+            : trimmed;
+        if (clamped.length >= MIN_SEGMENT_CHARS) {
+          const charIndex = lineStartChar + leadingWs;
+          const byteOffset = Buffer.byteLength(chunkText.slice(0, charIndex), 'utf8');
+          out.push({ text: clamped, byteOffset });
+        }
+      }
+      continue;
+    }
     const sentenceRe = /[^。！？!?;；]+(?:[。！？!?;；]|(?=\.\s+[A-Z\u4e00-\u9fff])|$)/gu;
     let sentMatch: RegExpExecArray | null;
     while ((sentMatch = sentenceRe.exec(lineText)) !== null) {
@@ -216,6 +233,13 @@ export function extractDeterministicDocumentClaims(
     if (!located) continue;
     const statement = normalizeStatement(located.quote);
     if (!validDocumentClaimStatement(statement)) continue;
+    if (located.quote.includes('|')) {
+      const quoteStartChar = Buffer.from(chunkText).subarray(0, located.quoteStartByte).toString('utf8').length;
+      const quoteEndChar = quoteStartChar + located.quote.length;
+      const cells = located.quote.split('|').filter(cell => /\d/u.test(cell));
+      if (cells.length > 1 && !extractModelCodes(statement).size) continue;
+      if (!isClaimGroundedInQuote({ statement, quote: located.quote, contextText: chunkText, quoteStartChar, quoteEndChar })) continue;
+    }
     const dedupKey = `${matched.type}:${located.quoteDigest}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -246,50 +270,56 @@ function clampConfidence(raw?: number): number {
 export function proposeDocumentClaimCandidates(
   chunkText: string,
   modelSuggestions: readonly ModelClaimSuggestion[] = [],
-  opts?: { maxCandidates?: number },
+  opts?: { maxCandidates?: number; headingPath?: readonly string[] },
 ): ProposalResult {
   const limit = clampMaxCandidates(opts?.maxCandidates);
   const seen = new Set<string>();
   const candidates: ExtractedDocumentClaimCandidate[] = [];
   let droppedModelSuggestions = 0;
+  const chunkBytes = Buffer.from(chunkText, 'utf8');
 
   for (const suggestion of modelSuggestions) {
     if (!validDocumentClaimType(suggestion.type) || !validDocumentClaimStatement(suggestion.statement)) {
       droppedModelSuggestions += 1;
       continue;
     }
-    const located = locateQuoteByteRange(chunkText, suggestion.quote);
-    if (!located) {
-      droppedModelSuggestions += 1;
-      continue;
-    }
     const statement = normalizeStatement(suggestion.statement);
-    const quoteStartChar = Buffer.from(chunkText, 'utf8')
-      .subarray(0, located.quoteStartByte)
-      .toString('utf8').length;
-    const quoteEndChar = quoteStartChar + located.quote.length;
-    if (
-      !isClaimGroundedInQuote({
-        statement,
-        quote: located.quote,
-        contextText: chunkText,
-        quoteStartChar,
-        quoteEndChar,
-      })
-    ) {
+    let groundedLocation: LocatedQuoteRange | null = null;
+    let searchFrom = 0;
+    while (searchFrom < chunkBytes.length) {
+      const located = locateQuoteByteRange(chunkText, suggestion.quote, searchFrom);
+      if (!located) break;
+      const quoteStartChar = chunkBytes.subarray(0, located.quoteStartByte).toString('utf8').length;
+      const quoteEndChar = quoteStartChar + located.quote.length;
+      if (
+        isClaimGroundedInQuote({
+          statement,
+          quote: located.quote,
+          contextText: chunkText,
+          quoteStartChar,
+          quoteEndChar,
+          ...(opts?.headingPath ? { headingPath: opts.headingPath } : {}),
+        })
+      ) {
+        groundedLocation = located;
+        break;
+      }
+      searchFrom = located.quoteStartByte + 1;
+    }
+    if (!groundedLocation) {
       droppedModelSuggestions += 1;
       continue;
     }
-    const dedupKey = `${suggestion.type}:${located.quoteDigest}:${statement.toLowerCase()}`;
+    const dedupKey = `${suggestion.type}:${groundedLocation.quoteDigest}:${statement.toLowerCase()}`;
     if (seen.has(dedupKey) || candidates.length >= limit) continue;
     seen.add(dedupKey);
     candidates.push({
       type: suggestion.type,
       statement,
-      quote: located.quote,
-      quoteStartByte: located.quoteStartByte,
-      quoteEndByte: located.quoteEndByte,
-      quoteDigest: located.quoteDigest,
+      quote: groundedLocation.quote,
+      quoteStartByte: groundedLocation.quoteStartByte,
+      quoteEndByte: groundedLocation.quoteEndByte,
+      quoteDigest: groundedLocation.quoteDigest,
       confidence: clampConfidence(suggestion.confidence),
       extractionSource: 'model_verified',
     });
