@@ -89,6 +89,18 @@ export async function reconcileStreamingL1Jobs(
   nowDate: Date,
 ) {
   const interrupted = reportedStatus === 'CANCELLED';
+  if (reportedStatus === 'DONE' || reportedStatus === 'PARTIAL') {
+    await tx.discoveryCompanyJob.updateMany({
+      where: { ...jobs, verdictDeep: null, stage: { in: ['queued', 'profiling'] },
+        lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' },
+      data: { stage: 'skipped', finishedAt: nowDate },
+    });
+  } else {
+    await tx.discoveryCompanyJob.updateMany({
+      where: { ...jobs, verdictDeep: null, stage: 'skipped', lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' },
+      data: { lastErrorCode: interrupted ? 'STREAMING_STOPPED' : 'L1_INCOMPLETE', finishedAt: nowDate },
+    });
+  }
   await tx.discoveryCompanyJob.updateMany({
     where: { ...jobs, verdictDeep: null, stage: { in: ['queued', 'profiling', 'fitting', 'signals', 'contacts'] },
       lastErrorCode: 'L1_TIMEOUT' },

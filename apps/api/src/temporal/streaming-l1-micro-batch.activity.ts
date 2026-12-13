@@ -175,10 +175,13 @@ async function lockRunRow(
 
 async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
   companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source' | 'l1_buyer_prefetch',
-  priority = false): Promise<boolean> {
+  priority = false, allowFinalizedRetry = false): Promise<boolean> {
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
   await lockRunRow(tx, workspaceId, runId);
-  if (!(await tx.discoveryRun.count({ where: { id: runId, workspaceId, status: 'RUNNING' } }))) return false;
+  const allowedStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = allowFinalizedRetry
+    ? ['RUNNING', 'DONE', 'PARTIAL']
+    : ['RUNNING'];
+  if (!(await tx.discoveryRun.count({ where: { id: runId, workspaceId, status: { in: allowedStatuses } } }))) return false;
   const limit = stage === 'l1_sales_search' ? L1_SALES_SEARCHES_PER_RUN : BUYER_SOURCE_CHECKS_PER_RUN;
   const reservations = await tx.runEvent.findMany({
     where: { workspaceId, runId, type: 'company_entered_stage', payload: { path: ['stage'], equals: stage } },
@@ -361,6 +364,10 @@ interface PreparedCompanyForFit {
   readonly candidate: MicroBatchFitCandidate;
 }
 
+function isDeferredRetry(nonce?: string): boolean {
+  return /^async-[1-3]$/u.test(nonce ?? '');
+}
+
 async function extractSingleCompanyForMicroBatch(params: {
   readonly deps: MicroBatchActivityDeps;
   readonly workspaceId: string;
@@ -400,10 +407,13 @@ async function extractSingleCompanyForMicroBatch(params: {
     observeAcquisitionCall('queue', 'l1_fetch_slot', () => fetchGate.acquire()));
   try {
     deps.throwIfCancelled();
-    await deps.prisma.withWorkspace(workspaceId, tx => tx.discoveryCompanyJob.updateMany({
-      where: { runId, canonicalCompanyId: company.id, verdictDeep: null },
-      data: { stage: 'profiling', startedAt: new Date() },
+    const asyncRetry = isDeferredRetry(params.attemptNonce);
+    const admitted = await deps.prisma.withWorkspace(workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+      where: { runId, canonicalCompanyId: company.id, verdictDeep: null,
+        ...(asyncRetry ? { lastErrorCode: 'L1_RATE_LIMIT_DEFERRED', stage: { in: ['queued', 'skipped', 'profiling'] } } : {}) },
+      data: { stage: 'profiling', startedAt: new Date(), finishedAt: null },
     }));
+    if (asyncRetry && !admitted.count) return null;
     let resolved: Awaited<ReturnType<typeof resolveL1ExtractionWithSharedFacts>>;
     try {
       resolved = await resolveL1ExtractionWithSharedFacts({
@@ -581,7 +591,14 @@ export async function processStreamingL1MicroBatchHelper(
   }
   deps.throwIfCancelled();
 
+  const isAsyncRateLimitRetry = isDeferredRetry(args.attemptNonce);
+  const allowedRunStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = isAsyncRateLimitRetry
+    ? ['RUNNING', 'DONE', 'PARTIAL']
+    : ['RUNNING'];
+
   const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, icpId: true } });
+    if (!run || run.icpId !== args.icpId || !allowedRunStatuses.some(status => status === run.status)) return null;
     const companyIds = await registryJobTargets(tx, args.runId, args.companyIds);
     const icp = await tx.icpDefinition.findUnique({ where: { id: args.icpId } });
     const companies = await tx.canonicalCompany.findMany({
@@ -620,6 +637,14 @@ export async function processStreamingL1MicroBatchHelper(
         continue;
       }
       if (previous.has(companyId)) continue;
+      if (isAsyncRateLimitRetry) {
+        const pending = await tx.discoveryCompanyJob.findFirst({
+          where: { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: companyId },
+          select: { stage: true, lastErrorCode: true, verdictDeep: true },
+        });
+        if (!pending || pending.verdictDeep !== null || pending.lastErrorCode !== 'L1_RATE_LIMIT_DEFERRED' ||
+          !['queued', 'profiling', 'skipped'].includes(pending.stage)) continue;
+      }
       const isImportedBuyer = await deps.detectImportedBuyer(tx, companyId, company.attributes);
       allowedEntries.push({ company, isImportedBuyer });
     }
@@ -642,6 +667,7 @@ export async function processStreamingL1MicroBatchHelper(
     return { icp, allowedEntries, runNames, runDomains, previous: [...previous.values()] };
   });
 
+  if (!loaded) return { results: [], failedCount: 0, cacheHits: 0, escalatedCount: 0 };
   if (!loaded.icp) throw new Error('STREAMING_L1_ICP_MISSING');
   if (loaded.allowedEntries.length === 0) {
     return { results: loaded.previous, failedCount: 0, cacheHits: 0, escalatedCount: 0 };
@@ -711,6 +737,30 @@ export async function processStreamingL1MicroBatchHelper(
 
     const writebackStarted = performance.now();
     const committed = await prep.stages.measure('writeback', () => deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      await lockRunRow(tx, args.workspaceId, args.runId);
+      const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
+      if (!run || run.icpId !== args.icpId) return false;
+      if (!allowedRunStatuses.some(status => status === run.status)) {
+        if (isAsyncRateLimitRetry && (run.status === 'CANCELLED' || run.status === 'FAILED')) {
+          await tx.discoveryCompanyJob.updateMany({
+            where: { runId: args.runId, canonicalCompanyId: prep.company.id, stage: 'profiling',
+              verdictDeep: null, lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' },
+            data: { stage: 'skipped', finishedAt: new Date(),
+              lastErrorCode: run.status === 'CANCELLED' ? 'STREAMING_STOPPED' : 'L1_INCOMPLETE' },
+          });
+        }
+        return false;
+      }
+      const claim = await tx.discoveryCompanyJob.updateMany({
+        where: {
+          runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null,
+          ...(isAsyncRateLimitRetry
+            ? { stage: { in: ['profiling', 'skipped'] }, lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' }
+            : { stage: 'profiling' }),
+        },
+        data: { stage: 'fitting' },
+      });
+      if (!claim.count) return false;
       if (extraction && extraction.pagesFetched.length > 0) {
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
           shared: prep.sharedWebsiteFact,
@@ -718,14 +768,6 @@ export async function processStreamingL1MicroBatchHelper(
           objectiveProfile: !prep.sharedFactHit ? prep.candidate.profile : undefined,
         });
       }
-      const claim = await tx.discoveryCompanyJob.updateMany({
-        where: { runId: args.runId, canonicalCompanyId: prep.company.id, stage: 'profiling', verdictDeep: null },
-        data: { stage: 'fitting' },
-      });
-      if (!claim.count) return false;
-      await lockRunRow(tx, args.workspaceId, args.runId);
-      const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-      if (!run || run.status !== 'RUNNING') return false;
       const buyerSource = fit.evidenceAudit?.buyerSource;
       const independentSupplyEvidence = fit.evidenceAudit?.independentSupplyEvidence;
       const country = preferredCompanyCountry([...prep.candidate.locationEvidence ?? [], ...buyerSource?.locations ?? []]);
@@ -865,6 +907,21 @@ export async function processStreamingL1MicroBatchHelper(
           cooldownFlagged: prep.cooldownFlagged,
         },
       });
+      if (isAsyncRateLimitRetry && run.status !== 'RUNNING' && (fit.verdict === 'match' || fit.verdict === 'weak')) {
+        await tx.outboxEvent.create({
+          data: {
+            workspaceId: args.workspaceId,
+            eventType: 'QualifyRequested',
+            aggregateType: 'ICP',
+            aggregateId: args.icpId,
+            payload: {
+              runId: args.runId,
+              source: 'discovery_streaming_rate_limit_retry',
+              companyId: prep.company.id,
+            },
+          },
+        });
+      }
       return true;
     }));
     if (!committed) return;
@@ -962,7 +1019,7 @@ export async function processStreamingL1MicroBatchHelper(
       const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
         registrationNumber: companyRegistration(company.attributes) } };
       const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
-        tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_sales_search'));
+        tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_sales_search', false, isAsyncRateLimitRetry));
       const buyer = { name: candidate.profile.legalName ?? company.name, displayName: company.name,
         country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
         partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
@@ -972,7 +1029,7 @@ export async function processStreamingL1MicroBatchHelper(
         [...loaded.runDomains.get(root) ?? []].some(host => host !== effectiveDomain);
       const priority = hints.priority || sameDomainBranch;
       const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
-        Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
+        Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: { in: allowedRunStatuses } } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       if (distributorIcp && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
         const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
@@ -990,7 +1047,7 @@ export async function processStreamingL1MicroBatchHelper(
             verifyGroup: hints.priority, fetchCompanyPages: priority || !candidate.page,
             retainedPages: extraction?.buyerPages, verifyLegal,
             reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
-              reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
+              reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source', false, isAsyncRateLimitRetry)),
             terms: qualificationTerms ?? [], mayMatchUrl, early, onProgress,
           })),
         });
@@ -998,7 +1055,7 @@ export async function processStreamingL1MicroBatchHelper(
         if (priority || verifyLegal) {
           prefetch = deps.prisma.withWorkspace(args.workspaceId, tx =>
             reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
-              'l1_buyer_prefetch', priority)).then(allowed => {
+              'l1_buyer_prefetch', priority, isAsyncRateLimitRetry)).then(allowed => {
             if (allowed && !admission.aborted) review.startEarly();
           }).catch((error: unknown) => { stopOnControlError(error); });
         }
@@ -1101,7 +1158,7 @@ export async function processStreamingL1MicroBatchHelper(
           const targets = await registryJobTargets(tx, args.runId, [company.id]);
           await tx.discoveryCompanyJob.updateMany({
             where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
-            data: { lastErrorCode: 'L1_RATE_LIMIT_DEFERRED' },
+            data: { stage: 'skipped', lastErrorCode: 'L1_RATE_LIMIT_DEFERRED', finishedAt: new Date() },
           });
         }).catch(() => undefined);
         return;
