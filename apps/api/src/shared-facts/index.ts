@@ -85,9 +85,16 @@ export {
 export {
   buildEntityGraphEmbeddingText,
   buildProductTagLikePatterns,
+  buildProductTagSqlMatchers,
+  escapeSqlLike,
   extractRecallProductTokens,
+  foldRecallText,
   HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+  isRankOnlyQueryEmbedding,
+  matchesRecallProductToken,
   productTagOverlapRatio,
+  RANK_ONLY_EMBEDDING_MODELS,
+  type ProductTagSqlMatchers,
 } from './entity-graph-recall-matching';
 
 export {

@@ -31,7 +31,7 @@ export function assessSharedPoolEvidence(fact: EntityGraphFact | GreenCompanyFac
   const family = productFamilyVerificationTerms(scope.productIntent);
   const productMatch = direct.length === 0 || tags.some((text) => hasProductTerm(text, direct))
     ? 'direct' : tags.some((text) => hasProductTerm(text, family)) ? 'family' : 'none';
-  const countries = scope.countries ?? [];
+  const countries = (scope.countries ?? []).map((c) => c.trim().toUpperCase()).filter(Boolean);
   // A cached summary can point to a location conflict. Re-read the site before using it as proof.
   const locations = current && countries.length && fact.websiteSummary && graph?.fieldProvenance.country?.tier !== 1
     ? websiteLocationEvidence({ url: fact.homepageUrl, fetchedAt: graph?.lastVerifiedAt ?? fact.observedAt, text: fact.websiteSummary }, fact.domain, fact.legalName)

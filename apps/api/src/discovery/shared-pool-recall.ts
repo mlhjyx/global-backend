@@ -3,6 +3,7 @@ import { assessSharedPoolEvidence, sharedFactCurrent } from './shared-pool-evide
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
 import {
   classifyFreshnessTier,
+  foldRecallText,
   isFactCompleteForSkipCrawl,
   productTagOverlapRatio,
   projectEntityGraphToObjectiveProfile,
@@ -94,12 +95,14 @@ function round4(value: number): number {
 
 function overlapRatio(haystack: readonly string[], needles: readonly string[] | undefined): number {
   if (!needles || needles.length === 0 || haystack.length === 0) return 0;
-  const set = new Set(haystack.map((v) => v.toLowerCase()));
+  const cleanNeedles = needles.map((n) => foldRecallText(n)).filter(Boolean);
+  if (cleanNeedles.length === 0) return 0;
+  const set = new Set(haystack.map((v) => foldRecallText(v)).filter(Boolean));
   let hits = 0;
-  for (const needle of needles) {
-    if (set.has(needle.toLowerCase())) hits += 1;
+  for (const needle of cleanNeedles) {
+    if (set.has(needle)) hits += 1;
   }
-  return hits / needles.length;
+  return hits / cleanNeedles.length;
 }
 
 function trustTierBonus(tier: 1 | 2 | 3 | 4): number {
@@ -131,7 +134,11 @@ function computeStructuredRelevance(fact: EntityGraphFact, query: SharedPoolReca
   bonus += overlapRatio(fact.certifications, query.certifications) * 0.12;
   bonus += productTagOverlapRatio([...fact.productCategories, ...fact.techSpecTags], query.productTags) * 0.12;
   bonus += overlapRatio(fact.applicationSegments, query.applicationSegments) * 0.08;
-  if (query.tradeRoles && query.tradeRoles.length > 0 && query.tradeRoles.includes(fact.tradeRole)) {
+  if (
+    query.tradeRoles &&
+    query.tradeRoles.length > 0 &&
+    query.tradeRoles.some((r) => foldRecallText(r) === foldRecallText(fact.tradeRole))
+  ) {
     bonus += 0.08;
   }
   if (fact.roleEmailBuckets.procurement.length > 0 || fact.supplierPortalUrl) {
@@ -238,7 +245,7 @@ export function rankSharedPoolCandidates(input: {
     const tierA = a.profile.sourceTrustTier ?? 4;
     const tierB = b.profile.sourceTrustTier ?? 4;
     if (tierA !== tierB) return tierA - tierB;
-    return a.profile.domain.localeCompare(b.profile.domain);
+    return a.profile.domain < b.profile.domain ? -1 : a.profile.domain > b.profile.domain ? 1 : 0;
   });
 
   return {

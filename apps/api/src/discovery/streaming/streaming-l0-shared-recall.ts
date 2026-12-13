@@ -1,4 +1,5 @@
 import { directProductTerms, readProductIntent } from '../product-intent';
+import { normalizeMarketIsos } from '../judgment/gates';
 import type { Prisma } from '@prisma/client';
 import { companyIdentity } from '../identity';
 import { lockWorkspaceSuppressionPolicy } from '../suppression-policy-lock';
@@ -52,31 +53,6 @@ const VALID_TRADE_ROLES: ReadonlySet<string> = new Set<ObjectiveTradeRole>([
   'unknown',
 ]);
 
-const COUNTRY_NAME_TO_ISO: Readonly<Record<string, string>> = Object.freeze({
-  germany: 'DE',
-  deutschland: 'DE',
-  austria: 'AT',
-  switzerland: 'CH',
-  italy: 'IT',
-  italia: 'IT',
-  france: 'FR',
-  spain: 'ES',
-  netherlands: 'NL',
-  belgium: 'BE',
-  poland: 'PL',
-  uk: 'GB',
-  'united kingdom': 'GB',
-  usa: 'US',
-  'united states': 'US',
-  canada: 'CA',
-  australia: 'AU',
-  brazil: 'BR',
-  mexico: 'MX',
-  turkey: 'TR',
-  malaysia: 'MY',
-  japan: 'JP',
-});
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -98,10 +74,23 @@ function asStringList(value: unknown, cap = 20): string[] {
   return out;
 }
 
-function normalizeCountryCode(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (/^[A-Za-z]{2}$/u.test(trimmed)) return trimmed.toUpperCase();
-  return COUNTRY_NAME_TO_ISO[trimmed.toLowerCase()] ?? null;
+function extractExcludedPeerDomains(companyAttributes: unknown): string[] {
+  const attrs = isPlainRecord(companyAttributes) ? companyAttributes : {};
+  const peer = isPlainRecord(attrs.peer_exclusions) ? attrs.peer_exclusions : {};
+  return [
+    ...new Set(
+      asStringList(peer.excluded_domains, 50)
+        .map((d) => normalizeCompanyDomain(d))
+        .filter((d): d is string => d !== null),
+    ),
+  ];
+}
+
+function isExcludedPeerDomain(domain: string | null | undefined, excludedDomains: readonly string[]): boolean {
+  if (!domain || excludedDomains.length === 0) return false;
+  const normalized = normalizeCompanyDomain(domain);
+  if (!normalized) return false;
+  return excludedDomains.some((d) => normalized === d || normalized.endsWith(`.${d}`));
 }
 
 function extractTradeRoles(raw: readonly string[]): ObjectiveTradeRole[] {
@@ -128,13 +117,7 @@ export function buildSharedPoolRecallQueryFromIcp(
   icp: L0IcpRecallDescriptor,
   limit: number,
 ): SharedPoolRecallQuery {
-  const countries = [
-    ...new Set(
-      asStringList(icp.targetMarkets, 30)
-        .map(normalizeCountryCode)
-        .filter((c): c is string => c !== null),
-    ),
-  ];
+  const countries = normalizeMarketIsos(asStringList(icp.targetMarkets, 30));
   const attrs = isPlainRecord(icp.companyAttributes) ? icp.companyAttributes : {};
   const buyerSpec = isPlainRecord(attrs.buyer_spec) ? attrs.buyer_spec : {};
 
@@ -213,7 +196,11 @@ export async function recallSharedPoolCandidatesForL0(params: {
   if (!params.sharedFacts.isEnabled() || !params.icp || remainingSlots === 0) {
     return [];
   }
-  const baseQuery = buildSharedPoolRecallQueryFromIcp(params.icp, remainingSlots);
+  const excludedDomains = extractExcludedPeerDomains(params.icp.companyAttributes);
+  const fetchSlots = excludedDomains.length > 0
+    ? Math.min(200, remainingSlots + excludedDomains.length)
+    : remainingSlots;
+  const baseQuery = buildSharedPoolRecallQueryFromIcp(params.icp, fetchSlots);
   let queryEmbedding = baseQuery.queryEmbedding ?? null;
   if (!queryEmbedding && typeof params.sharedFacts.embedQueryText === 'function') {
     const embedText = buildSharedPoolRecallEmbeddingText(params.icp, baseQuery);
@@ -225,7 +212,12 @@ export async function recallSharedPoolCandidatesForL0(params: {
     ? { ...baseQuery, queryEmbedding }
     : baseQuery;
   const recallResult = await params.sharedFacts.recallCandidates(recallQuery).catch(() => null);
-  return recallResult?.candidates ?? [];
+  const candidates = recallResult?.candidates ?? [];
+  return excludedDomains.length > 0
+    ? candidates
+        .filter((candidate) => !isExcludedPeerDomain(candidate.profile.domain, excludedDomains))
+        .slice(0, remainingSlots)
+    : candidates.slice(0, remainingSlots);
 }
 
 /**
