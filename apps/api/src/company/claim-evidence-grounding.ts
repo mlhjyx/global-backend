@@ -634,7 +634,7 @@ function mergeUnitSpecs(a: readonly UnitSpec[], b: readonly UnitSpec[]): UnitSpe
   return out;
 }
 
-function quantitiesMatch(a: NormalizedQuantity, b: NormalizedQuantity): boolean {
+export function quantitiesMatch(a: NormalizedQuantity, b: NormalizedQuantity): boolean {
   if (a.dimension !== b.dimension) return false;
   if (a.value === 0 && b.value === 0) return true;
   if ((a.value < 0) !== (b.value < 0)) return false;
@@ -1422,6 +1422,25 @@ function findMarkdownTableScope(
     quotedRows,
     tableStartChar: structure.tableStartChar,
     structure,
+  };
+}
+
+export function readCachedPageLines(fullText: string) {
+  const { lineOffsets } = getOrBuildContextCache(fullText);
+  return {
+    lines: lineOffsets,
+    rangeOf: (startChar: number, endChar: number) => findOverlappingLineRange(lineOffsets, startChar, endChar),
+    isTableSep: isMarkdownTableSeparator,
+    tableSpan: (startChar: number, endChar: number) => {
+      const r = findOverlappingLineRange(lineOffsets, startChar, endChar);
+      if (!r || lineOffsets.slice(r[0], r[1] + 1).some((l) => !l.text.includes('|'))) return null;
+      const scope = findMarkdownTableScope(fullText, startChar, endChar);
+      if (scope) return { startChar: scope.tableStartChar, endChar: lineOffsets[scope.structure.tableEnd]!.end, inDataRow: true };
+      if (r[0] !== r[1] || !isMarkdownTableSeparator(lineOffsets[r[0] + 1]?.text ?? '')) return null;
+      let endIdx = r[0] + 1;
+      while (endIdx + 1 < lineOffsets.length && lineOffsets[endIdx + 1]!.text.includes('|') && !isMarkdownTableSeparator(lineOffsets[endIdx + 1]!.text)) endIdx++;
+      return endIdx >= r[0] + 2 ? { startChar: lineOffsets[r[0]]!.start, endChar: lineOffsets[endIdx]!.end, inDataRow: false } : null;
+    },
   };
 }
 
