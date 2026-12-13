@@ -137,7 +137,7 @@ export async function extractWebsitePages(input: {
         return;
       }
       result.offerings = await capture('extract', () => activities.extractOfferings({
-        ...authority, deadlineAt, text: source.modelText ?? source.text, guided: true,
+        ...authority, deadlineAt, text: source.modelText ?? source.text, sourceUrl: source.url, guided: true,
       }), result === home);
     };
     await Promise.all([claims, offerings()]);

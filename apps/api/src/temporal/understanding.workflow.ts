@@ -175,7 +175,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         const extractOfferings = async (page: typeof home) => ({
           url: page.url,
           ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
-          ...await extractions.extractOfferings({ ...authority, ...timing, text: page.text, guided: true }),
+          ...await extractions.extractOfferings({ ...authority, ...timing, text: page.text, sourceUrl: page.url, guided: true }),
         });
         const homeClaims = interactive ? extractClaims(home) : undefined;
         const homeOfferings = interactive ? extractOfferings(home) : undefined;
@@ -273,7 +273,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           offeringSourcePages.map(async (p) => ({
             url: p.url,
             ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
-            ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, ...command }),
+            ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, sourceUrl: p.url, ...command }),
           })),
         ),
       ]);

@@ -1,3 +1,5 @@
+import { isIndustryQuestionTitleOnly } from './website-subject-grounding';
+
 export interface MarketEvidence {
   evidence: string;
   sourceUrl: string | null;
@@ -56,8 +58,19 @@ export function isMarketEvidenceOnlyEventOrControl(quote: string): boolean {
   return !SALES_PATTERNS.some(pattern => pattern.test(text)) && !LOCALIZED_SALES.test(text);
 }
 
+// Current headquarters/domicile only: founding/origin place alone must not infer current home country.
 const DOMESTIC_COUNTRY =
-  /\b(?:headquarters?(?:\s+(?:is|are))?|headquartered|head office|registered office|registered|based|founded)\s+(?:is\s+)?(?:in|at)\s+([^.!?;]{1,100})|(?:总部|注册地|总公司|母公司|总部位于)(?:位于|设在|坐落于|在|[:：])?\s*([^。；！？;]{1,60})/giu;
+  /\b(?:headquarters?(?:\s+(?:is|are))?|headquartered|head office|registered office|registered|based)\s+(?:is\s+)?(?:in|at)\s+([^.!?;]{1,100})|(?:总部|注册地|总公司|母公司|总部位于)(?:位于|设在|坐落于|在|[:：])?\s*([^。；！？;]{1,60})/giu;
+
+const NON_MARKET_ORIGIN_OR_HOME =
+  /\b(?:headquarters?(?:\s+(?:is|are))?|headquartered|head office|registered office|registered|based|founded|established|originated|born)\s+(?:is\s+)?(?:in|at)\s+([^.!?;]{1,100})|(?:总部|注册地|总公司|母公司|总部位于|创立|始创|创办|发源|起源|成立|诞生)(?:位于|设在|坐落于|于|在|[:：])?\s*([^。；！？;]{1,60})/giu;
+
+function stripNonMarketClause(match: string): string {
+  const afterConjunction = match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' ');
+  if (afterConjunction) return afterConjunction;
+  const salesClause = /[,，]\s*(?:(?:(?:we|our|the\s+company|company)\b|我司|本公司|公司|产品)?[^,，]{0,24}(?:\b(?:export|sell|sold|deliver|distribut|suppl|serv)\w*\b|出口|远销|外销|销往|销至|销售))/iu.exec(match);
+  return salesClause ? match.slice(salesClause.index + 1) : '';
+}
 
 const COUNTRY_ABBREVIATIONS = [
   { code: 'GB', pattern: /(?<![\p{Script=Latin}\p{N}])(?:UK|U\.K\.)(?![\p{Script=Latin}\p{N}])/u },
@@ -183,7 +196,7 @@ function salesContext(sentence: string): string | null {
 }
 
 function marketGeography(sentence: string, sourceUrl: string | null): { text: string; office?: true } | null {
-  if (HOME_OFFICE_LABEL.test(sentence)) return null;
+  if (HOME_OFFICE_LABEL.test(sentence) || isIndustryQuestionTitleOnly(sentence)) return null;
   const label = FIELD_SALES_AREAS.exec(sentence);
   const sale = salesContext(label ? sentence.slice(label.index) : sentence);
   if (!sale || DOMESTIC_TRADE.test(sale) || EVENTS.test(sale) || isMarketEvidenceOnlyEventOrControl(sale) || NEGATED_SALES.test(sentence)) return null;
@@ -192,8 +205,7 @@ function marketGeography(sentence: string, sourceUrl: string | null): { text: st
   if (selling && !ADDRESS_LINE.test(sale)) {
     return {
       text: sale.replace(/\bexport(?:s|ed|ing)?\s+from\s+[^;]+?\s+to\b/giu, 'export to')
-        .replace(DOMESTIC_COUNTRY, (match) =>
-          match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' ')),
+        .replace(NON_MARKET_ORIGIN_OR_HOME, stripNonMarketClause),
     };
   }
   if (!MARKET_PAGE.test(marketPagePath(sourceUrl)) || ADDRESS_LINE.test(sentence) ||

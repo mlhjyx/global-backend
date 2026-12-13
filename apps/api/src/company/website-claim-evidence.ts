@@ -4,6 +4,15 @@ import {
   extractModelCodes, extractQuantities, hasValidQuoteBoundaries, isClaimGroundedInQuote,
   quantitiesMatch, readCachedPageLines, type NormalizedQuantity,
 } from './claim-evidence-grounding';
+import {
+  isDatedTopic,
+  isIndustryQuestionTitleOnly,
+  isOriginOnlyClaimUnsupported,
+  isThirdPartySubjectAttribution,
+  type WebsiteEvidenceSiteContext,
+} from './website-subject-grounding';
+
+export type { WebsiteEvidenceSiteContext };
 
 export interface ExtractedWebsiteClaim { type: string; statement: string; evidence?: string; confidence: number; }
 export interface ExtractedWebsiteOffering { name: string; description?: string; attributes?: Record<string, unknown>; evidence?: string; }
@@ -393,20 +402,53 @@ function isWebsiteOfferingOwned(offering: ExtractedWebsiteOffering, pageText: st
   return allQs.every(q => primaryQs.some(a => quantitiesMatch(q, a)));
 }
 
-export function resolveWebsiteOfferingEvidence(offering: ExtractedWebsiteOffering, pageText: string) {
+function allowedOfferingQuote(
+  offering: ExtractedWebsiteOffering,
+  quote: string,
+  context?: WebsiteEvidenceSiteContext,
+): boolean {
+  const cleanQuote = quote.replace(INVISIBLE, '').trim();
+  if (!cleanQuote) return true;
+  if (isWebsiteOfferingNoise(offering.name, cleanQuote.replace(/\s+/gu, ' '))) return false;
+  if (isIndustryQuestionTitleOnly(cleanQuote)) return false;
+  if (isThirdPartySubjectAttribution(offering.name, cleanQuote, context, { kind: 'offering' })) return false;
+  return true;
+}
+
+export function hasReviewableWebsiteOfferingEvidence(
+  offering: ExtractedWebsiteOffering,
+  context?: WebsiteEvidenceSiteContext,
+): boolean {
+  if (!offering.name?.trim()) return false;
+  const quote = offering.evidence?.replace(INVISIBLE, '').trim() ?? '';
+  if (!quote) return !isWebsiteOfferingNoise(offering.name, offering.evidence);
+  return allowedOfferingQuote(offering, quote, context);
+}
+
+export function resolveWebsiteOfferingEvidence(
+  offering: ExtractedWebsiteOffering,
+  pageText: string,
+  context?: WebsiteEvidenceSiteContext,
+) {
   const original = offering.evidence?.trim();
   if (!original) return null;
+  const siteContext: WebsiteEvidenceSiteContext = { ...context, pageText };
   for (const span of matches(pageText, original, Boolean(offering.name.trim()) && original.includes(offering.name))) {
-    if (!isWebsiteOfferingNoise(offering.name, span.rawQuote.replace(INVISIBLE, '').replace(/\s+/gu, ' ')) &&
+    if (allowedOfferingQuote(offering, span.rawQuote, siteContext) &&
         isWebsiteOfferingOwned(offering, pageText, span.startChar, span.endChar, span.rawQuote)) return span;
   }
   return null;
 }
 
-export function resolveWebsiteClaimEvidence(claim: ExtractedWebsiteClaim, pageText: string) {
+export function resolveWebsiteClaimEvidence(
+  claim: ExtractedWebsiteClaim,
+  pageText: string,
+  context?: WebsiteEvidenceSiteContext,
+) {
   const statement = claim.statement.trim();
   const evidence = claim.evidence?.trim();
   if (!evidence) return null;
+  const siteContext: WebsiteEvidenceSiteContext = { ...context, pageText };
   for (const span of matches(pageText, evidence)) {
     if (span.rawQuote !== evidence && /[\r\n]/u.test(span.rawQuote)) {
       // Flattened lists of events or neighbouring cards cannot prove a single claim.
@@ -415,14 +457,14 @@ export function resolveWebsiteClaimEvidence(claim: ExtractedWebsiteClaim, pageTe
         !/^\s*\p{Ll}/u.test(line))) continue;
     }
     const quote = evidence.replace(INVISIBLE, '');
-    if (allowedClaim(claim, quote) && isClaimGroundedInQuote({
+    if (allowedClaim(claim, quote, siteContext) && isClaimGroundedInQuote({
       statement, quote, contextText: pageText, quoteStartChar: span.startChar, quoteEndChar: span.endChar,
     }) && (claim.type !== 'param' || isWebsiteParamOwned(statement, quote, pageText, span.startChar, span.endChar))) return span;
   }
   return null;
 }
 
-function allowedClaim(claim: ExtractedWebsiteClaim, quote: string) {
+function allowedClaim(claim: ExtractedWebsiteClaim, quote: string, context?: WebsiteEvidenceSiteContext) {
   const statement = claim.statement.trim();
   if (
     !quote ||
@@ -439,6 +481,10 @@ function allowedClaim(claim: ExtractedWebsiteClaim, quote: string) {
   if (claim.type === 'market' && isMarketEvidenceOnlyEventOrControl(quote)) return false;
   if (claim.type === 'value_prop' && SLOGAN_DESCRIPTION.test(statement)) return false;
   if (claim.type === 'capability' && SITE_FEEDBACK_DESCRIPTION.test(statement)) return false;
+  if (claim.type === 'capability' && isDatedTopic(quote, context?.pageText)) return false;
+  if (claim.type !== 'case' && claim.type !== 'forbidden_expression_candidate' && isIndustryQuestionTitleOnly(quote)) return false;
+  if (isOriginOnlyClaimUnsupported(claim, quote)) return false;
+  if (isThirdPartySubjectAttribution(statement, quote, context, { kind: 'claim', claimType: claim.type })) return false;
 
   return true;
 }
@@ -446,11 +492,12 @@ function allowedClaim(claim: ExtractedWebsiteClaim, quote: string) {
 export function hasReviewableWebsiteEvidence(
   claim: ExtractedWebsiteClaim,
   pageText?: string,
+  context?: WebsiteEvidenceSiteContext,
 ): claim is ExtractedWebsiteClaim & { evidence: string } {
-  if (pageText !== undefined) return resolveWebsiteClaimEvidence(claim, pageText) !== null;
+  if (pageText !== undefined) return resolveWebsiteClaimEvidence(claim, pageText, context) !== null;
   // Earlier completed extraction activities replay without the original page.
   const quote = claim.evidence?.replace(INVISIBLE, '').trim() ?? '';
   const statement = claim.statement.trim();
-  return allowedClaim(claim, quote) && isClaimGroundedInQuote({ statement, quote }) &&
+  return allowedClaim(claim, quote, context) && isClaimGroundedInQuote({ statement, quote }) &&
     (claim.type !== 'param' || isWebsiteParamOwned(statement, quote, quote, 0, quote.length));
 }

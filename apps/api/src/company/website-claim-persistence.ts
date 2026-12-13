@@ -7,7 +7,7 @@ export interface WebsiteClaimPage {
   claims: ExtractedWebsiteClaim[];
 }
 
-type WebsiteAuthority = { workspaceId: string; companyId: string; commandId?: string };
+type WebsiteAuthority = { workspaceId: string; companyId: string; commandId?: string; website?: string };
 
 const selectClaim = {
   id: true, type: true, statement: true, status: true, confidence: true, originKey: true, factKey: true,
@@ -71,7 +71,10 @@ export async function persistVersionedWebsiteClaims(
   let conflictBudget = 20;
 
   for (const page of pages) {
-    const claims = page.claims.filter(claim => hasReviewableWebsiteEvidence(claim));
+    const claims = page.claims.filter(claim => hasReviewableWebsiteEvidence(claim, undefined, {
+      sourceUrl: page.url,
+      website: authority.website,
+    }));
     if (!claims.length) continue;
     const ingestKey = options.draft ? draftKey : `${options.runId}:${page.url}`;
     const where = { companyId_ingestKey: { companyId, ingestKey } };

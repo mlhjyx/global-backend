@@ -67,11 +67,11 @@ import {
 } from '../company/offering-selection';
 import {
   hasReviewableWebsiteEvidence,
+  hasReviewableWebsiteOfferingEvidence,
   resolveWebsiteClaimEvidence,
   resolveWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from '../company/website-claim-evidence';
-import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,
@@ -887,8 +887,11 @@ export function createUnderstandingActivities(deps: {
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
+        const siteContext = {
+          sourceUrl: args.sourceUrl,
+        };
         const claims = fromModel.flatMap(claim => {
-          const span = resolveWebsiteClaimEvidence(claim, args.text);
+          const span = resolveWebsiteClaimEvidence(claim, args.text, siteContext);
           return span ? [{ ...claim, evidence: span.rawQuote }] : [];
         });
         if (args.sourceUrl) {
@@ -898,7 +901,7 @@ export function createUnderstandingActivities(deps: {
             for (const snippet of snippets) {
               if (seen.has(snippet)) continue;
               const claim = { type, statement: snippet, evidence: snippet, confidence: 1 };
-              if (hasReviewableWebsiteEvidence(claim, args.text)) {
+              if (hasReviewableWebsiteEvidence(claim, args.text, siteContext)) {
                 claims.push(claim);
                 seen.add(snippet);
               }
@@ -929,7 +932,7 @@ export function createUnderstandingActivities(deps: {
       await persistWebsiteProfile(args);
     },
 
-    async extractOfferings(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; guided?: true }): Promise<{
+    async extractOfferings(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; sourceUrl?: string; guided?: true }): Promise<{
       offerings: ExtractedOffering[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
@@ -959,9 +962,12 @@ export function createUnderstandingActivities(deps: {
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
+        const siteContext = {
+          sourceUrl: args.sourceUrl,
+        };
         return {
           offerings: fromModel.flatMap(offering => {
-            const span = resolveWebsiteOfferingEvidence(offering, args.text);
+            const span = resolveWebsiteOfferingEvidence(offering, args.text, siteContext);
             return span ? [{ ...offering, evidence: span.rawQuote }] : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
@@ -1033,7 +1039,10 @@ export function createUnderstandingActivities(deps: {
         let conflictBudget = 20; // 防洪：单次运行最多报 20 组冲突
         const byStatement = new Map<string, string>(); // normalized statement → claim id
         for (const page of args.pages) {
-          const claims = page.claims.filter((claim) => hasReviewableWebsiteEvidence(claim));
+          const claims = page.claims.filter((claim) => hasReviewableWebsiteEvidence(claim, undefined, {
+            sourceUrl: page.url,
+            website: args.website,
+          }));
           if (!claims.length) continue;
           const ingestKey = `${runId}:${page.url}`;
           const existing = await transaction.knowledgeSource.findFirst({
@@ -1132,7 +1141,7 @@ export function createUnderstandingActivities(deps: {
       for (const page of args.pages) {
         if (!isOfferingPage(page.url, args.website, args.guided ? isEligibleSellerOfferingUrl : undefined)) continue;
         for (const o of page.offerings) {
-          if (!o.name?.trim() || isWebsiteOfferingNoise(o.name, o.evidence)) continue;
+          if (!hasReviewableWebsiteOfferingEvidence(o, { sourceUrl: page.url, website: args.website })) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
           const existing = merged.get(key);
           if (!existing || (o.confidence ?? 0) > (existing.confidence ?? 0)) {
