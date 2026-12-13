@@ -554,7 +554,12 @@ async function main(): Promise<void> {
       ...createDomainResolutionActivities({ prisma }),
       ...createRecallAuditActivities({ prisma }),
       // 外部源 intent sweep（TED 招标 + openFDA 510k 清关 → ACTIVE ICP 投影，externalIntentSweepWorkflow 调度）
-      ...createSanctionsRefreshActivities({ sourcePolicy: broker, screening: sanctionsScreening }),
+      ...createSanctionsRefreshActivities({
+        sourcePolicy: broker,
+        screening: sanctionsScreening,
+        prisma,
+        ownerDb: workerOpsDb,
+      }),
       ...createExternalIntentActivities({
         prisma,
         taxonomy,

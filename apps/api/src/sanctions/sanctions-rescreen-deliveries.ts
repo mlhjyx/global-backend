@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
+import type { PrismaService } from '../prisma/prisma.service';
 import { qualifiedDeliveryCompany } from '../lead/lead-package-sanctions';
 import { coversCurrentSanctionsLists, loadSanctionsWatermarks, recordSanctionsEvidence } from './sanctions-evidence';
 import { loadSanctionsReview, lockSanctionsReview, recordSanctionsHit, reviewStateForScreen } from './sanctions-review-store';
@@ -7,6 +9,13 @@ import { storedScreeningBlocks, type SanctionsScreeningService } from './sanctio
 export interface RescreenScope {
   workspaceId: string;
   deliveryEventIds: string[];
+}
+
+export interface RescreenOptions {
+  /** Which SaaS outbox delivery statuses qualify as delivered (defaults to ['ACKED'] for manual backfill). */
+  deliveryStatuses?: readonly ('PENDING' | 'ACKED')[];
+  /** Include company.version in executionKey so version bumps under the same watermark are never skipped. */
+  includeCompanyVersion?: boolean;
 }
 
 export function emptyRescreenCounts() {
@@ -34,8 +43,10 @@ export async function rescreenDeliveries(
   scope: RescreenScope,
   batchId: string,
   execute: boolean,
+  options: RescreenOptions = {},
 ): Promise<Counts> {
   if (!execute) await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+  const deliveryStatuses = options.deliveryStatuses?.length ? [...options.deliveryStatuses] : ['ACKED'];
   const counts = emptyRescreenCounts();
   counts.requestedDeliveries = scope.deliveryEventIds.length;
   const events = await tx.outboxEvent.findMany({
@@ -44,7 +55,7 @@ export async function rescreenDeliveries(
       eventId: { in: scope.deliveryEventIds },
       eventType: 'LeadQualified',
       aggregateType: 'Lead',
-      deliveries: { some: { workspaceId: scope.workspaceId, sink: 'saas', status: 'ACKED' } },
+      deliveries: { some: { workspaceId: scope.workspaceId, sink: 'saas', status: { in: deliveryStatuses } } },
     },
     select: { eventId: true, aggregateId: true, payload: true },
   });
@@ -72,8 +83,21 @@ export async function rescreenDeliveries(
   const quarantinedByIcp = new Map<string, number>();
   for (const [companyId, deliveries] of [...buyers].sort(([a], [b]) => a.localeCompare(b))) {
     if (execute) await lockSanctionsReview(tx, scope.workspaceId, companyId);
+    if (execute) await tx.$queryRaw`SELECT id FROM canonical_company WHERE id = ${companyId}::uuid FOR SHARE`;
+    const company = await tx.canonicalCompany.findUnique({
+      where: { id: companyId, workspaceId: scope.workspaceId },
+      select: { id: true, name: true, country: true, version: true },
+    });
+    if (!company) {
+      counts.inconclusive++;
+      continue;
+    }
+
     const targets = deliveries.map((delivery) => ({
-      ...delivery, executionKey: `backfill:${batchId}:${delivery.eventId}`,
+      ...delivery,
+      executionKey: options.includeCompanyVersion
+        ? `auto:${batchId}:v${company.version}:${delivery.eventId}`
+        : `backfill:${batchId}:${delivery.eventId}`,
     }));
     const recorded = await tx.sanctionsScreeningEvidence.findMany({
       where: { workspaceId: scope.workspaceId, executionKey: { in: targets.map((target) => target.executionKey) } },
@@ -87,11 +111,6 @@ export async function rescreenDeliveries(
       continue;
     }
 
-    if (execute) await tx.$queryRaw`SELECT id FROM canonical_company WHERE id = ${companyId}::uuid FOR SHARE`;
-    const company = await tx.canonicalCompany.findUnique({
-      where: { id: companyId, workspaceId: scope.workspaceId },
-      select: { id: true, name: true, country: true, version: true },
-    });
     const visibleLeads = await tx.lead.count({
       where: {
         workspaceId: scope.workspaceId,
@@ -100,7 +119,7 @@ export async function rescreenDeliveries(
         status: { in: [...DELIVERED_STATUSES] },
       },
     });
-    if (!company || visibleLeads !== new Set(pending.map((target) => target.leadId)).size) {
+    if (visibleLeads !== new Set(pending.map((target) => target.leadId)).size) {
       counts.inconclusive++;
       continue;
     }
@@ -173,4 +192,107 @@ export async function rescreenDeliveries(
 
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(value);
+}
+
+const AUTO_RESCREEN_PAGE_SIZE = 100;
+const AUTO_RESCREEN_DELIVERY_STATUSES = ['PENDING', 'ACKED'] as const;
+
+/** Deterministic batch id for a sanctions watermark + rule snapshot so retries stay idempotent. */
+export function autoRescreenBatchId(
+  watermarks: Record<string, string>,
+  ruleVersion: string,
+): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify({ ruleVersion, watermarks: Object.entries(watermarks).sort() }))
+    .digest('hex')
+    .slice(0, 16);
+  return `auto-${digest}`;
+}
+
+/**
+ * Rescreen all delivered buyers in a workspace using stable outbox_event.id cursor pagination,
+ * committing each page in its own short withWorkspace RLS transaction so large workspaces neither
+ * hold long locks nor roll back already-committed pages on transient failures.
+ * Includes both PENDING and ACKED SaaS deliveries so leads accepted just before refresh whose ACK
+ * arrives later are still covered, and binds execution keys to company.version so version bumps
+ * under the same watermark are never skipped.
+ */
+export async function rescreenWorkspaceDeliveredBuyers(
+  prisma: Pick<PrismaService, 'withWorkspace'>,
+  screening: SanctionsScreeningService,
+  workspaceId: string,
+  batchId: string,
+  options: {
+    pageSize?: number;
+    txTimeoutMs?: number;
+    onPage?: (cursor: string) => void;
+  } = {},
+): Promise<Counts> {
+  const pageSize = Math.max(1, options.pageSize ?? AUTO_RESCREEN_PAGE_SIZE);
+  const txTimeoutMs = options.txTimeoutMs ?? 60_000;
+  const totals = emptyRescreenCounts();
+  let cursorId: bigint | undefined;
+
+  while (true) {
+    options.onPage?.(cursorId !== undefined ? String(cursorId) : 'start');
+    const page = await prisma.withWorkspace(
+      workspaceId,
+      async (tx) => {
+        const events = await tx.outboxEvent.findMany({
+          where: {
+            workspaceId,
+            eventType: 'LeadQualified',
+            aggregateType: 'Lead',
+            ...(cursorId !== undefined ? { id: { gt: cursorId } } : {}),
+            deliveries: {
+              some: { workspaceId, sink: 'saas', status: { in: [...AUTO_RESCREEN_DELIVERY_STATUSES] } },
+            },
+          },
+          select: { id: true, eventId: true, aggregateId: true, payload: true },
+          orderBy: { id: 'asc' },
+          take: pageSize,
+        });
+        if (events.length === 0) {
+          return { nextCursor: null as bigint | null, counts: emptyRescreenCounts() };
+        }
+        const nextCursor = events.length === pageSize ? events[events.length - 1]!.id : null;
+        const candidateLeadIds = [...new Set(events.map((event) => event.aggregateId).filter(isUuid))];
+        const leads = candidateLeadIds.length > 0
+          ? await tx.lead.findMany({
+              where: { workspaceId, id: { in: candidateLeadIds }, status: { in: [...DELIVERED_STATUSES] } },
+              select: { id: true, canonicalCompanyId: true },
+            })
+          : [];
+        const leadCompanies = new Map(leads.map((lead) => [lead.id, lead.canonicalCompanyId]));
+        const eligibleEventIds: string[] = [];
+        for (const event of events) {
+          const companyId = qualifiedDeliveryCompany(event.payload, event.aggregateId);
+          if (companyId && leadCompanies.get(event.aggregateId) === companyId) {
+            eligibleEventIds.push(event.eventId);
+          }
+        }
+        if (eligibleEventIds.length === 0) {
+          return { nextCursor, counts: emptyRescreenCounts() };
+        }
+        const counts = await rescreenDeliveries(
+          tx,
+          screening,
+          { workspaceId, deliveryEventIds: eligibleEventIds },
+          batchId,
+          true,
+          { deliveryStatuses: AUTO_RESCREEN_DELIVERY_STATUSES, includeCompanyVersion: true },
+        );
+        return { nextCursor, counts };
+      },
+      { timeout: txTimeoutMs },
+    );
+
+    for (const key of Object.keys(totals) as (keyof Counts)[]) {
+      totals[key] += page.counts[key];
+    }
+    if (page.nextCursor === null) break;
+    cursorId = page.nextCursor;
+  }
+
+  return totals;
 }
