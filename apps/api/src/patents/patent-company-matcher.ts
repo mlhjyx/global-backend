@@ -28,6 +28,8 @@
  */
 
 import { parse as parseDomain } from 'tldts';
+import { normalizeCountryValue } from '../discovery/company-normalization';
+import { mapCountryToQid } from '../discovery/vocab';
 import { normalizeDomain } from '../discovery/identity';
 import type { ReviewedManufacturerLegalName } from '../discovery/manufacturer-network-identity';
 import { trigramDice } from '../registry/merge';
@@ -111,6 +113,8 @@ export interface ExtractedCompanyPatentEvidenceInputs {
   readonly conflictTexts: string[];
   readonly verifiedLegalNames: string[];
   readonly unverifiedAliasNames: string[];
+  /** 同国工商记录明确注销/休眠/长期逾期/海外分支或跨源注册号冲突时为 true，阻断升级 MATCHED_AUTO */
+  readonly registryHygieneBlocked?: boolean;
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {
@@ -151,6 +155,15 @@ function pushIndustryCodeValues(target: string[], value: unknown): void {
   }
 }
 
+export interface ExtractPatentEvidenceOptions {
+  /** 可选校验基准时间戳（毫秒），用于离线确定性核验 30d/180d 新鲜度与过期时间；未传取当前时间 */
+  readonly nowMs?: number;
+}
+
+const REGISTRY_EVIDENCE_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+const STREAMING_EXTRACTION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MIN_VERIFIED_SOURCE_CONFIDENCE = 0.9;
+
 const NACE_FAMILY_VERSION_RE =
   /^(?:nace|naf|ape|wz|ateco|sbi|cnae|uk-?sic|sic-?2007|br-?cnae)/iu;
 const ISIC_VERSION_RE = /^isic(?:[-:\s_.]*rev\.?\s*4|[-:\s_.]*4)?$/iu;
@@ -163,6 +176,10 @@ const NACE_FAMILY_REGISTRY_SCHEMES = new Set<string>([
   'de-hrb',
   'uk-ch',
   'gb-ch',
+  'gb-crn',
+  'uk-crn',
+  'gb-companies-house',
+  'ch-company-number',
   'it-ri',
   'nl-kvk',
   'es-rm',
@@ -171,9 +188,215 @@ const NACE_FAMILY_REGISTRY_SCHEMES = new Set<string>([
   'se-bolagsverket',
   'at-fb',
   'ch-zefix',
+  'ch-uid',
+  'ie-cro',
 ]);
 const EXPLICIT_OFFICIAL_CODE_PREFIX_RE =
   /^(?:nace|naf|ape|isic|uk-?sic|sic|wz|ateco|sbi|cnae)[-:\s_.]/iu;
+
+const ACTIVE_REGISTRY_STATUS_RE =
+  /^(?:active|a|actif|registered|open|valid|live|normal|good-standing|in-good-standing)$/u;
+const UK_DOMESTIC_JURISDICTION_RE =
+  /^(?:gb|uk|united-kingdom|great-britain|england-wales|england-and-wales|england|wales|scotland|northern-ireland)$/u;
+const UK_FOREIGN_OR_BRANCH_CRN_PREFIX_RE = /^(?:FC|SF|NF|OE|BR)/u;
+
+const REGISTRY_SCHEME_PREFIX_TO_COUNTRY: Readonly<Record<string, string>> = {
+  gb: 'GB',
+  uk: 'GB',
+  fr: 'FR',
+  de: 'DE',
+  it: 'IT',
+  nl: 'NL',
+  es: 'ES',
+  be: 'BE',
+  pl: 'PL',
+  se: 'SE',
+  at: 'AT',
+  ie: 'IE',
+  au: 'AU',
+  br: 'BR',
+  us: 'US',
+};
+
+// Additional jurisdiction labels used by registries but missing from the discovery vocabulary.
+const REGISTRY_COUNTRY_ALIASES = new Map([
+  ['united states of america', 'US'],
+  ['great britain', 'GB'],
+  ['england', 'GB'],
+  ['scotland', 'GB'],
+  ['wales', 'GB'],
+  ['northern ireland', 'GB'],
+  ['the netherlands', 'NL'],
+  ['luxembourg', 'LU'],
+]);
+
+function isFreshOptionalTimestamp(raw: unknown, nowMs: number, ttlMs: number): boolean {
+  return raw === undefined || raw === null || isFreshRequiredTimestamp(raw, nowMs, ttlMs);
+}
+
+function isFreshRequiredTimestamp(raw: unknown, nowMs: number, ttlMs: number): boolean {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms <= nowMs && nowMs - ms <= ttlMs;
+}
+
+function isUnexpiredOptionalExpiry(raw: unknown, nowMs: number): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > nowMs;
+}
+
+function hasValidOptionalConfidence(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= MIN_VERIFIED_SOURCE_CONFIDENCE;
+}
+
+function normalizeUkCrn(value: unknown): { id: string; isForeignOrBranch: boolean } | null {
+  let rawStr: string;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return null;
+    rawStr = String(value);
+  } else if (typeof value === 'string') {
+    rawStr = value.trim().replace(/\s+/gu, '').toUpperCase();
+  } else {
+    return null;
+  }
+  if (!rawStr) return null;
+  if (/^\d{1,8}$/u.test(rawStr)) {
+    return { id: rawStr.padStart(8, '0'), isForeignOrBranch: false };
+  }
+  if (/^[A-Z]{2}\d{1,6}$/u.test(rawStr)) {
+    const prefix = rawStr.slice(0, 2);
+    const digits = rawStr.slice(2).padStart(6, '0');
+    return {
+      id: `${prefix}${digits}`,
+      isForeignOrBranch: UK_FOREIGN_OR_BRANCH_CRN_PREFIX_RE.test(prefix),
+    };
+  }
+  if (/^[A-Z0-9]{1,12}$/u.test(rawStr)) {
+    return {
+      id: rawStr,
+      isForeignOrBranch: UK_FOREIGN_OR_BRANCH_CRN_PREFIX_RE.test(rawStr),
+    };
+  }
+  return null;
+}
+
+function normalizeFrSiren(value: unknown): string | null {
+  let rawStr: string;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return null;
+    rawStr = String(value);
+  } else if (typeof value === 'string') {
+    rawStr = value.trim().replace(/[\s.-]+/gu, '');
+  } else {
+    return null;
+  }
+  if (!rawStr) return null;
+  if (/^\d{1,9}$/u.test(rawStr)) {
+    return rawStr.padStart(9, '0');
+  }
+  if (/^\d{14}$/u.test(rawStr)) {
+    return rawStr.slice(0, 9);
+  }
+  return null;
+}
+
+function isValidUkDomesticJurisdiction(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw !== 'string') return false;
+  const norm = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_&]+/gu, '-')
+    .replace(/-+/gu, '-');
+  if (!norm) return false;
+  return UK_DOMESTIC_JURISDICTION_RE.test(norm);
+}
+
+function evaluateRegistryRecordActiveState(
+  rec: Record<string, unknown>,
+): 'active' | 'inactive' | 'unknown' {
+  if (
+    typeof rec.last_accounts_type === 'string' &&
+    rec.last_accounts_type.trim().toLowerCase() === 'dormant'
+  ) {
+    return 'inactive';
+  }
+  if (rec.long_overdue_accounts === true || rec.active === false || rec.is_active === false) {
+    return 'inactive';
+  }
+  for (const cessationVal of [
+    rec.withdrawnAt,
+    rec.withdrawn_at,
+    rec.dissolved_on,
+    rec.date_of_cessation,
+    rec.cessation_date,
+  ]) {
+    if (
+      (typeof cessationVal === 'string' && cessationVal.trim().length > 0) ||
+      (typeof cessationVal === 'number' && Number.isFinite(cessationVal))
+    ) {
+      return 'inactive';
+    }
+  }
+  let sawActiveStatus = false;
+  for (const statusField of [
+    rec.company_status,
+    rec.status,
+    rec.entity_status,
+    rec.etat_administratif,
+    rec.registration_status,
+  ]) {
+    if (statusField === undefined || statusField === null) continue;
+    if (typeof statusField !== 'string') return 'inactive';
+    const trimmed = statusField.trim();
+    if (!trimmed) continue;
+    const norm = trimmed.toLowerCase().replace(/[\s_]+/gu, '-');
+    if (!ACTIVE_REGISTRY_STATUS_RE.test(norm)) {
+      return 'inactive';
+    }
+    sawActiveStatus = true;
+  }
+  return sawActiveStatus ? 'active' : 'unknown';
+}
+
+function normalizeCountryOrNameToIso(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const folded = expandMultiLangChars(trimmed).replace(/\s+/gu, ' ').trim();
+  return normalizeIsoCountryCode(trimmed) ?? normalizeCountryValue(trimmed) ??
+    REGISTRY_COUNTRY_ALIASES.get(folded) ?? null;
+}
+
+function registrySchemeCountry(reg: Record<string, unknown>): string | null {
+  if (typeof reg.scheme === 'string' && reg.scheme.trim()) {
+    const normScheme = reg.scheme.trim().toLowerCase().replace(/[\s_]+/gu, '-');
+    if (normScheme === 'ch-uid' || normScheme === 'ch-zefix') return 'CH';
+    if (normScheme === 'ch-company-number') return 'GB';
+    const prefix = normScheme.split('-')[0] ?? '';
+    if (Object.hasOwn(REGISTRY_SCHEME_PREFIX_TO_COUNTRY, prefix)) {
+      return REGISTRY_SCHEME_PREFIX_TO_COUNTRY[prefix] ?? null;
+    }
+  }
+  return null;
+}
+
+function sanitizeStreamingProductLabels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw.slice(0, 50)) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > 100) continue;
+    if (/[<>\p{Cc}\p{Cf}]|:\/\//u.test(trimmed)) continue;
+    if (/\S+@\S+\.\S+/u.test(trimmed) || /\d{7,}/u.test(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
+}
 
 function pushRegistryNaceWithVersion(
   target: string[],
@@ -199,7 +422,8 @@ function pushRegistryNaceWithVersion(
       // 不认识的码制（如 AU-ABN-KW、NAICS 等）一律不混入 NACE 对照表
       return;
     }
-    const scheme = typeof rawScheme === 'string' ? rawScheme.trim().toLowerCase() : '';
+    const scheme =
+      typeof rawScheme === 'string' ? rawScheme.trim().toLowerCase().replace(/[\s_]+/gu, '-') : '';
     if (
       NACE_FAMILY_REGISTRY_SCHEMES.has(scheme) ||
       EXPLICIT_OFFICIAL_CODE_PREFIX_RE.test(trimmed)
@@ -219,28 +443,41 @@ function pushRegistryNaceWithVersion(
 
 /**
  * 从候选公司及 F1 `canonical_company.attributes` 中统一抽取专利匹配所需证据输入：
- *  - `officialIndustryCodes`（仅路径 ① 官方 IPC–NACE 对照，M6）：读取显式行业码、UK Companies House `ch_registry.sic_codes`、
- *    本地工商主档 `registry.nace`（按 `registry.naceVersion` 核验码制，不认识的码制不用）及 INPI / 存量重抓 PR-1 落库字段
- *    `registry.{naf_code,naf_codes,activite_principale,sic_codes,nace_code,nace_codes,wz_code,wz_codes}` 与
- *    `evidence_bundle.sources.{companies_house,inpi_rne}`；严禁混入自由文本推断的 `industry_normalization`；
+ *  - `officialIndustryCodes`（仅路径 ① 官方 IPC–NACE 对照，M6）：读取显式行业码、UK Companies House
+ *    `ch_registry.sic_codes` 与顶层 `companies_house.sic_codes`、法国顶层 `inpi_rne.{naf_code,naf_codes,activite_principale}`、
+ *    本地工商主档 `registry.nace`（兼容下划线与连字符 `registry.scheme`，按 `registry.naceVersion` 核验码制，不认识的码制不用）、
+ *    `registry.{naf_code,naf_codes,activite_principale,sic_codes,nace_code,nace_codes,wz_code,wz_codes}`、
+ *    v1 `evidence_bundle.entries[]`（`tier='T1'`、`evidence_kind='registry_entry'`）以及旧形态 `evidence_bundle.sources`；
+ *    对全部工商与证据包来源统一强制同主体、国别/法域、在营状态（注销/清算/休眠/长期逾期/撤回拦截并阻断旧包复活）、
+ *    海外分支前缀（`FC/SF/NF/OE/BR`）排除、置信度（>=0.90）、新鲜度（<=180d）与跨源注册号/NACE 二位大类冲突 fail-closed；
+ *    严禁混入自由文本推断的 `industry_normalization` 或采购信号（`samgov` NAICS / `ted` CPV）；
  *  - `directEvidenceTexts`（仅路径 ② 代表专利标题/摘要直接整词重合，B1）：严格限定为产品级字段（`productKeywords`、`products`、
- *    `product_details[].name`、`wikidata.products`、`digital_footprint.structured_products[].name`）；
- *    `description`、`business_text`、`descriptions_by_source`、`company_website_overview`、`website_profile.evidence`、
- *    `certifications`、`served_industries`、`fair_categories`、`wikidata.industries` 一律不计入强证据；
+ *    `product_details[].name`、经同主体校验的 `wikidata.products`、`digital_footprint.structured_products[].name`、
+ *    以及经同域 HTTPS + 30d `profileObservedAt` + `websiteIdentity` 无冲突核验的 `streaming_extraction.mainProducts`）；
+ *    `description`、`business_text`、`descriptions_by_source`、`company_website_overview`、`streaming_extraction.partnerBrands`、
+ *    `website_profile.evidence`、`certifications`、`served_industries`、`fair_categories`、`wikidata.industries` 一律不计入强证据；
  *  - `verifiedLegalNames`（M4）：仅接受调用方已核验的 `legalNames` 与 `reviewedLegalNames`（经 `loadReviewedManufacturerLegalNames`）；
  *  - `unverifiedAliasNames`（M4）：原始 `attributes.{website_profile,gleif,vies}.legal_name` 仅作普通别名，绝不授予 `exactIdentity`。
  */
 export function extractCompanyPatentEvidenceInputs(
   company: CandidateCompanyForPatentMatch,
+  options?: ExtractPatentEvidenceOptions,
 ): ExtractedCompanyPatentEvidenceInputs {
+  const effectiveNowMs =
+    typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+
   const officialCodesRaw: string[] = [];
+  const callerOfficialCodesRaw: string[] = [];
   const directTextsRaw: string[] = [];
   const conflictTextsRaw: string[] = [];
   const verifiedLegalNamesRaw: string[] = [];
   const unverifiedAliasNamesRaw: string[] = [];
+  let registryHygieneBlocked = false;
 
-  pushNonEmptyString(officialCodesRaw, company.industryCode);
-  pushStringList(officialCodesRaw, company.industryCodes);
+  pushNonEmptyString(callerOfficialCodesRaw, company.industryCode);
+  pushStringList(callerOfficialCodesRaw, company.industryCodes);
 
   // B1：路径 ② 仅认产品级字段（productKeywords / products / product_details[].name）
   pushStringList(directTextsRaw, company.productKeywords);
@@ -259,47 +496,559 @@ export function extractCompanyPatentEvidenceInputs(
     pushNonEmptyString(verifiedLegalNamesRaw, reviewed?.value);
   }
 
+  const domainCheck = validateCorporateDomain(company.domain);
+  const explicitCountry = normalizeIsoCountryCode(company.country);
+  const effectiveCountry = explicitCountry ?? domainCheck.inferredCountry;
+
+  const verifiedIdentityProbes = [...new Set([company.name, ...verifiedLegalNamesRaw])]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((raw) => ({
+      raw,
+      hasDiacritic: hasDiacriticOrUmlaut(raw),
+      norm: normalizePatentAssignee(raw, { countryCode: effectiveCountry }),
+    }));
+
+  const matchesCompanyVerifiedIdentityName = (rawName: unknown): boolean => {
+    if (typeof rawName !== 'string' || !rawName.trim()) return false;
+    const trimmed = rawName.trim();
+    const candHasDiacritic = hasDiacriticOrUmlaut(trimmed);
+    const candNorm = normalizePatentAssignee(trimmed, { countryCode: effectiveCountry });
+    if (!candNorm.nameNorm) return false;
+    const candAscii = candNorm.nameNormAsciiFold ?? candNorm.nameNorm;
+    return verifiedIdentityProbes.some((probe) => {
+      const qAscii = probe.norm.nameNormAsciiFold ?? probe.norm.nameNorm;
+      return evaluatePatentNameMatch(
+        probe.norm.nameNorm,
+        qAscii,
+        candNorm.nameNorm,
+        candAscii,
+        { allowAsciiExact: probe.hasDiacritic || candHasDiacritic },
+      ).exactIdentity;
+    });
+  };
+
+  const hasMatchingOptionalRecordName = (rec: Record<string, unknown>): boolean => {
+    for (const nameField of [rec.legal_name, rec.denomination, rec.company_name, rec.title]) {
+      if (nameField === undefined || nameField === null) continue;
+      if (typeof nameField !== 'string' || !nameField.trim()) return false;
+      if (!matchesCompanyVerifiedIdentityName(nameField)) return false;
+    }
+    return true;
+  };
+
   const attrs = asPlainRecord(company.attributes);
   if (attrs) {
-    // M6 路径 ①：官方工商来源行业码
     const chRegistry = asPlainRecord(attrs.ch_registry);
-    if (chRegistry) {
-      pushIndustryCodeValues(officialCodesRaw, chRegistry.sic_codes);
-    }
-    const registry = asPlainRecord(attrs.registry);
-    if (registry) {
-      // 仓内真实写入字段（registry/query.ts:321-322）：registry.nace + registry.naceVersion
-      pushRegistryNaceWithVersion(
-        officialCodesRaw,
-        registry.nace,
-        registry.naceVersion ?? registry.nace_version,
-        registry.scheme,
-      );
-      // 兼容存量重抓 PR-1 落库的 INPI NAF / SIC / NACE / WZ 命名
-      pushIndustryCodeValues(officialCodesRaw, registry.naf_code);
-      pushIndustryCodeValues(officialCodesRaw, registry.naf_codes);
-      pushIndustryCodeValues(officialCodesRaw, registry.activite_principale);
-      pushIndustryCodeValues(officialCodesRaw, registry.sic_codes);
-      pushIndustryCodeValues(officialCodesRaw, registry.nace_code);
-      pushIndustryCodeValues(officialCodesRaw, registry.nace_codes);
-      pushIndustryCodeValues(officialCodesRaw, registry.wz_code);
-      pushIndustryCodeValues(officialCodesRaw, registry.wz_codes);
-    }
-    const evidenceBundle = asPlainRecord(attrs.evidence_bundle);
-    const bundleSources = asPlainRecord(evidenceBundle?.sources);
-    if (bundleSources) {
-      const chFacts = asPlainRecord(asPlainRecord(bundleSources.companies_house)?.facts);
-      if (chFacts) {
-        pushIndustryCodeValues(officialCodesRaw, chFacts.sic_codes);
+    const companiesHouseTop = asPlainRecord(attrs.companies_house);
+    const inpiRneTop = asPlainRecord(attrs.inpi_rne);
+    // A contradictory registry row cannot vouch for a company, even when its first country field agrees.
+    const rawRegistry = asPlainRecord(attrs.registry);
+    const registryCountries = new Set<string>();
+    if (rawRegistry) {
+      for (const field of [rawRegistry.country, rawRegistry.registered_country, rawRegistry.jurisdiction]) {
+        const iso = normalizeCountryOrNameToIso(field) ?? (typeof field === 'string' && isValidUkDomesticJurisdiction(field) ? 'GB' : null);
+        if (iso) registryCountries.add(iso);
       }
-      const inpiFacts = asPlainRecord(asPlainRecord(bundleSources.inpi_rne)?.facts);
-      if (inpiFacts) {
-        pushIndustryCodeValues(officialCodesRaw, inpiFacts.naf_code);
-        pushIndustryCodeValues(officialCodesRaw, inpiFacts.activite_principale);
+      const schemeCountry = registrySchemeCountry(rawRegistry);
+      if (schemeCountry) registryCountries.add(schemeCountry);
+    }
+    const registry = registryCountries.size > 1 ? null : rawRegistry;
+    const registryCountry = registryCountries.size === 1 ? [...registryCountries][0]! : null;
+    if (registryCountries.size > 1) registryHygieneBlocked = true;
+    const evidenceBundle = asPlainRecord(attrs.evidence_bundle);
+    const opencorporates = asPlainRecord(attrs.opencorporates);
+    const streamingExtraction = asPlainRecord(attrs.streaming_extraction);
+    const websiteProfile = asPlainRecord(attrs.website_profile);
+
+    // 1. 预扫公司全局注册号、跨国冲突与在案注销状态，供跨源冲突 fail-closed 与阻断旧证据包复活使用
+    const observedUkCrns = new Set<string>();
+    const verifiedTopUkCrns = new Set<string>();
+    const observedFrSirens = new Set<string>();
+    const verifiedTopFrSirens = new Set<string>();
+    const inactiveCountries = new Set<string>();
+    const observedOfficialCountries = new Set<string>();
+
+    const countryMatchesCompany = (sourceCountry: string | null): boolean =>
+      sourceCountry === null || effectiveCountry === null || sourceCountry === effectiveCountry;
+
+    if (effectiveCountry === 'GB' && attrs.registration_number !== undefined) {
+      const topCrn = normalizeUkCrn(attrs.registration_number);
+      if (topCrn) observedUkCrns.add(topCrn.id);
+    }
+    if (effectiveCountry === 'FR' && attrs.registration_number !== undefined) {
+      const topSiren = normalizeFrSiren(attrs.registration_number);
+      if (topSiren) observedFrSirens.add(topSiren);
+    }
+
+    if (opencorporates && typeof opencorporates.jurisdiction_code === 'string') {
+      const ocPrefix = opencorporates.jurisdiction_code.trim().toLowerCase().split('_')[0] ?? '';
+      if ((ocPrefix === 'gb' || ocPrefix === 'uk') && countryMatchesCompany('GB')) {
+        const ocCrn = normalizeUkCrn(opencorporates.company_number);
+        if (ocCrn) observedUkCrns.add(ocCrn.id);
+        if (evaluateRegistryRecordActiveState(opencorporates) === 'inactive') {
+          inactiveCountries.add('GB');
+        }
+      } else if (ocPrefix === 'fr' && countryMatchesCompany('FR')) {
+        const ocSiren = normalizeFrSiren(opencorporates.company_number);
+        if (ocSiren) observedFrSirens.add(ocSiren);
+        if (evaluateRegistryRecordActiveState(opencorporates) === 'inactive') {
+          inactiveCountries.add('FR');
+        }
       }
     }
 
-    // B1 路径 ②：仅取 F1 产品级字段（products / product_keywords / product_details[].name / wikidata.products / structured_products[].name）
+    for (const ukTop of [chRegistry, companiesHouseTop]) {
+      if (!ukTop) continue;
+      observedOfficialCountries.add('GB');
+      if (!countryMatchesCompany('GB')) continue;
+      const crn = normalizeUkCrn(ukTop.company_number ?? ukTop.registry_company_no);
+      if (crn) {
+        observedUkCrns.add(crn.id);
+        if (
+          !crn.isForeignOrBranch &&
+          evaluateRegistryRecordActiveState(ukTop) !== 'inactive' &&
+          isValidUkDomesticJurisdiction(ukTop.jurisdiction) &&
+          hasValidOptionalConfidence(ukTop.match_confidence ?? ukTop.confidence) &&
+          isFreshOptionalTimestamp(ukTop._ts ?? ukTop.captured_at, effectiveNowMs, REGISTRY_EVIDENCE_TTL_MS) &&
+          hasMatchingOptionalRecordName(ukTop)
+        ) {
+          verifiedTopUkCrns.add(crn.id);
+        }
+      }
+      if (evaluateRegistryRecordActiveState(ukTop) === 'inactive') {
+        inactiveCountries.add('GB');
+      }
+    }
+
+    if (inpiRneTop) {
+      observedOfficialCountries.add('FR');
+      if (countryMatchesCompany('FR')) {
+        const siren = normalizeFrSiren(inpiRneTop.siren ?? inpiRneTop.siret ?? inpiRneTop.registry_siren);
+        if (siren) {
+          observedFrSirens.add(siren);
+          if (
+            evaluateRegistryRecordActiveState(inpiRneTop) !== 'inactive' &&
+            hasValidOptionalConfidence(inpiRneTop.match_confidence ?? inpiRneTop.confidence) &&
+            isFreshOptionalTimestamp(inpiRneTop._ts ?? inpiRneTop.captured_at, effectiveNowMs, REGISTRY_EVIDENCE_TTL_MS) &&
+            hasMatchingOptionalRecordName(inpiRneTop)
+          ) {
+            verifiedTopFrSirens.add(siren);
+          }
+        }
+        if (evaluateRegistryRecordActiveState(inpiRneTop) === 'inactive') {
+          inactiveCountries.add('FR');
+        }
+      }
+    }
+
+    if (registry) {
+      if (registryCountry) observedOfficialCountries.add(registryCountry);
+      if (countryMatchesCompany(registryCountry)) {
+        const targetCc = registryCountry ?? effectiveCountry;
+        if (targetCc === 'GB') {
+          const crn = normalizeUkCrn(
+            registry.company_number ?? registry.reg_number ?? registry.registration_number,
+          );
+          if (crn) {
+            observedUkCrns.add(crn.id);
+            if (!crn.isForeignOrBranch && evaluateRegistryRecordActiveState(registry) !== 'inactive') {
+              verifiedTopUkCrns.add(crn.id);
+            }
+          }
+        } else if (targetCc === 'FR') {
+          const siren = normalizeFrSiren(
+            registry.siren ?? registry.reg_number ?? registry.registration_number,
+          );
+          if (siren) {
+            observedFrSirens.add(siren);
+            if (evaluateRegistryRecordActiveState(registry) !== 'inactive') {
+              verifiedTopFrSirens.add(siren);
+            }
+          }
+        }
+        if (evaluateRegistryRecordActiveState(registry) === 'inactive' && targetCc) {
+          inactiveCountries.add(targetCc);
+        }
+      }
+    }
+
+    const webIdentity = asPlainRecord(streamingExtraction?.websiteIdentity);
+    if (webIdentity) {
+      if (Array.isArray(webIdentity.registrationNumbers)) {
+        for (const item of webIdentity.registrationNumbers) {
+          const crn = normalizeUkCrn(item);
+          if (crn) observedUkCrns.add(crn.id);
+        }
+      }
+      for (const frArr of [webIdentity.sirens, webIdentity.sirets]) {
+        if (!Array.isArray(frArr)) continue;
+        for (const item of frArr) {
+          const siren = normalizeFrSiren(item);
+          if (siren) observedFrSirens.add(siren);
+        }
+      }
+    }
+
+    // 核验 evidence_bundle 包级新鲜度与 subject 一致性
+    let bundleEnvelopeValid = false;
+    let bundleHasVerifiedSubject = false;
+    if (evidenceBundle) {
+      const bundleFresh =
+        isFreshOptionalTimestamp(evidenceBundle.built_at, effectiveNowMs, REGISTRY_EVIDENCE_TTL_MS) &&
+        isUnexpiredOptionalExpiry(evidenceBundle.expires_at ?? evidenceBundle.expiresAt, effectiveNowMs);
+      const subject = asPlainRecord(evidenceBundle.subject);
+      if (bundleFresh) {
+        if (subject) {
+          const nameOk = matchesCompanyVerifiedIdentityName(subject.name);
+          let domainOk = true;
+          if (subject.domain !== undefined && subject.domain !== null) {
+            if (typeof subject.domain !== 'string' || !subject.domain.trim()) {
+              domainOk = false;
+            } else if (domainCheck.normalizedDomain) {
+              const subjDom = validateCorporateDomain(subject.domain);
+              domainOk = subjDom.valid && subjDom.normalizedDomain === domainCheck.normalizedDomain;
+            }
+          }
+          let countryOk = true;
+          if (subject.country !== undefined && subject.country !== null) {
+            const subjCc = normalizeIsoCountryCode(
+              typeof subject.country === 'string' ? subject.country : null,
+            );
+            countryOk = subjCc !== null && (effectiveCountry === null || subjCc === effectiveCountry);
+          }
+          if (nameOk && domainOk && countryOk) {
+            bundleEnvelopeValid = true;
+            bundleHasVerifiedSubject = true;
+          }
+        } else {
+          // 缺失 subject 时：旧形态 sources 允许回退同国校验；v1 entries[] 仅在同主体法定名或已核注册号互证时放行
+          bundleEnvelopeValid = true;
+          bundleHasVerifiedSubject = false;
+        }
+      }
+    }
+
+    // 将包级 subject 合法的 evidence_bundle 注册号与注销状态一并纳入跨源冲突检测
+    if (evidenceBundle && bundleEnvelopeValid) {
+      const registerBundleFactsForConflict = (
+        sourceKey: string,
+        facts: Record<string, unknown> | null,
+      ): void => {
+        if (!facts) return;
+        if (sourceKey === 'companies_house' && countryMatchesCompany('GB')) {
+          observedOfficialCountries.add('GB');
+          const crn = normalizeUkCrn(facts.registry_company_no ?? facts.company_number);
+          if (crn) observedUkCrns.add(crn.id);
+          if (evaluateRegistryRecordActiveState(facts) === 'inactive') {
+            inactiveCountries.add('GB');
+          }
+        } else if (sourceKey === 'inpi_rne' && countryMatchesCompany('FR')) {
+          observedOfficialCountries.add('FR');
+          const siren = normalizeFrSiren(facts.registry_siren ?? facts.siren ?? facts.siret);
+          if (siren) observedFrSirens.add(siren);
+          if (evaluateRegistryRecordActiveState(facts) === 'inactive') {
+            inactiveCountries.add('FR');
+          }
+        }
+      };
+
+      if (Array.isArray(evidenceBundle.entries)) {
+        for (const rawEntry of evidenceBundle.entries) {
+          const entry = asPlainRecord(rawEntry);
+          if (!entry || entry.tier !== 'T1' || entry.evidence_kind !== 'registry_entry') continue;
+          const sk = typeof entry.source_key === 'string' ? entry.source_key : '';
+          registerBundleFactsForConflict(sk, asPlainRecord(entry.facts));
+        }
+      }
+      const bundleSources = asPlainRecord(evidenceBundle.sources);
+      if (bundleSources) {
+        registerBundleFactsForConflict(
+          'companies_house',
+          asPlainRecord(asPlainRecord(bundleSources.companies_house)?.facts),
+        );
+        registerBundleFactsForConflict(
+          'inpi_rne',
+          asPlainRecord(asPlainRecord(bundleSources.inpi_rne)?.facts),
+        );
+      }
+    }
+
+    const hasMultiCountryOfficialConflict =
+      effectiveCountry === null && observedOfficialCountries.size > 1;
+    const hasUkCrnConflict = observedUkCrns.size > 1;
+    const hasFrSirenConflict = observedFrSirens.size > 1;
+    const hasSameCountryForeignUkBranchOnly =
+      effectiveCountry === 'GB' &&
+      observedUkCrns.size === 1 &&
+      UK_FOREIGN_OR_BRANCH_CRN_PREFIX_RE.test([...observedUkCrns][0]!);
+    const hasSameCountryInactive =
+      (effectiveCountry !== null && inactiveCountries.has(effectiveCountry)) ||
+      (effectiveCountry === null &&
+        inactiveCountries.size > 0 &&
+        observedOfficialCountries.size <= 1);
+    const hasSameCountryRegIdConflict =
+      hasMultiCountryOfficialConflict ||
+      ((effectiveCountry === null || effectiveCountry === 'GB') && hasUkCrnConflict) ||
+      ((effectiveCountry === null || effectiveCountry === 'FR') && hasFrSirenConflict);
+
+    if (
+      hasSameCountryInactive ||
+      hasSameCountryRegIdConflict ||
+      hasSameCountryForeignUkBranchOnly
+    ) {
+      registryHygieneBlocked = true;
+    }
+
+    // 2. M6 路径 ①：逐源校验官方工商行业码，并执行跨源二位 NACE 大类互斥拦截
+    const verifiedOfficialSourceBuckets: Array<{
+      readonly sourceId: string;
+      readonly codes: string[];
+    }> = [];
+
+    const tryAcceptUkRecord = (
+      sourceId: string,
+      rec: Record<string, unknown>,
+      metaContainer?: Record<string, unknown>,
+      requireCorroborationWithoutSubject = false,
+    ): void => {
+      if (hasMultiCountryOfficialConflict || hasUkCrnConflict) return;
+      if (!countryMatchesCompany('GB') || inactiveCountries.has('GB')) return;
+      if (evaluateRegistryRecordActiveState(rec) === 'inactive') return;
+      if (!isValidUkDomesticJurisdiction(rec.jurisdiction)) return;
+      const conf =
+        metaContainer?.confidence ??
+        metaContainer?.match_confidence ??
+        rec.match_confidence ??
+        rec.confidence;
+      if (!hasValidOptionalConfidence(conf)) return;
+      const ts =
+        metaContainer?.captured_at ?? metaContainer?._ts ?? rec._ts ?? rec.captured_at;
+      if (!isFreshOptionalTimestamp(ts, effectiveNowMs, REGISTRY_EVIDENCE_TTL_MS)) return;
+      if (
+        !isUnexpiredOptionalExpiry(
+          metaContainer?.expires_at ??
+            metaContainer?.expiresAt ??
+            rec.expires_at ??
+            rec.expiresAt,
+          effectiveNowMs,
+        )
+      ) {
+        return;
+      }
+      if (!hasMatchingOptionalRecordName(rec)) return;
+      const crn = normalizeUkCrn(rec.company_number ?? rec.registry_company_no);
+      if (crn && crn.isForeignOrBranch) return;
+      if (requireCorroborationWithoutSubject) {
+        const corroboratedByCrn = crn !== null && verifiedTopUkCrns.has(crn.id);
+        const corroboratedByName =
+          typeof rec.legal_name === 'string' && matchesCompanyVerifiedIdentityName(rec.legal_name);
+        if (!corroboratedByCrn && !corroboratedByName) return;
+      }
+      const codes: string[] = [];
+      pushIndustryCodeValues(codes, rec.sic_codes);
+      if (codes.length > 0) {
+        verifiedOfficialSourceBuckets.push({ sourceId, codes });
+      }
+    };
+
+    const tryAcceptFrRecord = (
+      sourceId: string,
+      rec: Record<string, unknown>,
+      metaContainer?: Record<string, unknown>,
+      requireCorroborationWithoutSubject = false,
+    ): void => {
+      if (hasMultiCountryOfficialConflict || hasFrSirenConflict) return;
+      if (!countryMatchesCompany('FR') || inactiveCountries.has('FR')) return;
+      if (evaluateRegistryRecordActiveState(rec) === 'inactive') return;
+      for (const cField of [rec.country, rec.registered_country, rec.jurisdiction]) {
+        if (cField !== undefined && cField !== null) {
+          if (normalizeCountryOrNameToIso(cField) !== 'FR') return;
+        }
+      }
+      const conf =
+        metaContainer?.confidence ??
+        metaContainer?.match_confidence ??
+        rec.match_confidence ??
+        rec.confidence;
+      if (!hasValidOptionalConfidence(conf)) return;
+      const ts =
+        metaContainer?.captured_at ?? metaContainer?._ts ?? rec._ts ?? rec.captured_at;
+      if (!isFreshOptionalTimestamp(ts, effectiveNowMs, REGISTRY_EVIDENCE_TTL_MS)) return;
+      if (
+        !isUnexpiredOptionalExpiry(
+          metaContainer?.expires_at ??
+            metaContainer?.expiresAt ??
+            rec.expires_at ??
+            rec.expiresAt,
+          effectiveNowMs,
+        )
+      ) {
+        return;
+      }
+      if (!hasMatchingOptionalRecordName(rec)) return;
+      const siren = normalizeFrSiren(rec.siren ?? rec.siret ?? rec.registry_siren);
+      if (requireCorroborationWithoutSubject) {
+        const corroboratedBySiren = siren !== null && verifiedTopFrSirens.has(siren);
+        const corroboratedByName =
+          (typeof rec.legal_name === 'string' &&
+            matchesCompanyVerifiedIdentityName(rec.legal_name)) ||
+          (typeof rec.denomination === 'string' &&
+            matchesCompanyVerifiedIdentityName(rec.denomination));
+        if (!corroboratedBySiren && !corroboratedByName) return;
+      }
+      const codes: string[] = [];
+      pushIndustryCodeValues(codes, rec.naf_code);
+      pushIndustryCodeValues(codes, rec.naf_codes);
+      pushIndustryCodeValues(codes, rec.activite_principale);
+      if (codes.length > 0) {
+        verifiedOfficialSourceBuckets.push({ sourceId, codes });
+      }
+    };
+
+    if (chRegistry) {
+      tryAcceptUkRecord('ch_registry', chRegistry);
+    }
+    if (companiesHouseTop) {
+      tryAcceptUkRecord('companies_house', companiesHouseTop);
+    }
+    if (inpiRneTop) {
+      tryAcceptFrRecord('inpi_rne', inpiRneTop);
+    }
+
+    if (registry && !hasMultiCountryOfficialConflict && countryMatchesCompany(registryCountry)) {
+      const effRegCc = registryCountry ?? effectiveCountry;
+      const regBlockedByInactive = effRegCc !== null && inactiveCountries.has(effRegCc);
+      const regBlockedByIdConflict =
+        (effRegCc === 'GB' && hasUkCrnConflict) || (effRegCc === 'FR' && hasFrSirenConflict);
+      const regUkCrn =
+        effRegCc === 'GB'
+          ? normalizeUkCrn(
+              registry.company_number ?? registry.reg_number ?? registry.registration_number,
+            )
+          : null;
+      const regUkJurisdictionOk =
+        effRegCc !== 'GB' ||
+        registry.jurisdiction === undefined ||
+        registry.jurisdiction === null ||
+        isValidUkDomesticJurisdiction(registry.jurisdiction);
+
+      if (
+        !regBlockedByInactive &&
+        !regBlockedByIdConflict &&
+        !(regUkCrn && regUkCrn.isForeignOrBranch) &&
+        regUkJurisdictionOk &&
+        evaluateRegistryRecordActiveState(registry) !== 'inactive' &&
+        hasValidOptionalConfidence(registry.match_confidence ?? registry.confidence) &&
+        isFreshOptionalTimestamp(
+          registry._ts ?? registry.captured_at,
+          effectiveNowMs,
+          REGISTRY_EVIDENCE_TTL_MS,
+        ) &&
+        isUnexpiredOptionalExpiry(registry.expires_at ?? registry.expiresAt, effectiveNowMs) &&
+        hasMatchingOptionalRecordName(registry)
+      ) {
+        const regCodes: string[] = [];
+        // 仓内真实写入字段（registry/query.ts:321-322）：registry.nace + registry.naceVersion
+        pushRegistryNaceWithVersion(
+          regCodes,
+          registry.nace,
+          registry.naceVersion ?? registry.nace_version,
+          registry.scheme,
+        );
+        // 兼容存量重抓 PR-1 落库的 INPI NAF / SIC / NACE / WZ 命名
+        pushIndustryCodeValues(regCodes, registry.naf_code);
+        pushIndustryCodeValues(regCodes, registry.naf_codes);
+        pushIndustryCodeValues(regCodes, registry.activite_principale);
+        pushIndustryCodeValues(regCodes, registry.sic_codes);
+        pushIndustryCodeValues(regCodes, registry.nace_code);
+        pushIndustryCodeValues(regCodes, registry.nace_codes);
+        pushIndustryCodeValues(regCodes, registry.wz_code);
+        pushIndustryCodeValues(regCodes, registry.wz_codes);
+        if (regCodes.length > 0) {
+          verifiedOfficialSourceBuckets.push({ sourceId: 'registry', codes: regCodes });
+        }
+      }
+    }
+
+    if (evidenceBundle && bundleEnvelopeValid) {
+      // v1 证据包落库形态：evidence_bundle.entries[]（tier='T1' && evidence_kind='registry_entry'）
+      if (Array.isArray(evidenceBundle.entries)) {
+        const needCorroboration = !bundleHasVerifiedSubject;
+        for (let idx = 0; idx < evidenceBundle.entries.length; idx += 1) {
+          const entry = asPlainRecord(evidenceBundle.entries[idx]);
+          if (!entry || entry.tier !== 'T1' || entry.evidence_kind !== 'registry_entry') continue;
+          const facts = asPlainRecord(entry.facts);
+          if (!facts) continue;
+          if (entry.source_key === 'companies_house') {
+            tryAcceptUkRecord(
+              `evidence_bundle.entries[${idx}]:companies_house`,
+              facts,
+              entry,
+              needCorroboration,
+            );
+          } else if (entry.source_key === 'inpi_rne') {
+            tryAcceptFrRecord(
+              `evidence_bundle.entries[${idx}]:inpi_rne`,
+              facts,
+              entry,
+              needCorroboration,
+            );
+          }
+        }
+      }
+
+      // 兼容旧形态：evidence_bundle.sources.{companies_house,inpi_rne}
+      const bundleSources = asPlainRecord(evidenceBundle.sources);
+      if (bundleSources) {
+        const chSource = asPlainRecord(bundleSources.companies_house);
+        const chFacts = asPlainRecord(chSource?.facts);
+        if (chSource && chFacts) {
+          tryAcceptUkRecord('evidence_bundle.sources:companies_house', chFacts, chSource, false);
+        }
+        const inpiSource = asPlainRecord(bundleSources.inpi_rne);
+        const inpiFacts = asPlainRecord(inpiSource?.facts);
+        if (inpiSource && inpiFacts) {
+          tryAcceptFrRecord('evidence_bundle.sources:inpi_rne', inpiFacts, inpiSource, false);
+        }
+      }
+    }
+
+    // 跨源二位 NACE 大类互斥检测：不同官方属性源给出零交集的二位行业大类时绝不强行并集（fail-closed）
+    const bucketsWithDivisions = verifiedOfficialSourceBuckets
+      .map((b) => ({
+        ...b,
+        divisions: new Set(
+          lookupOfficialIpcPrefixesForIndustryCodes(b.codes)
+            .recognizedCodes.map((code) => code.replace(/\D/gu, '').slice(0, 2))
+            .filter((div) => div.length === 2),
+        ),
+      }))
+      .filter((b) => b.divisions.size > 0);
+
+    let hasDisjointOfficialDivisionConflict = false;
+    for (let i = 0; i < bucketsWithDivisions.length; i += 1) {
+      for (let j = i + 1; j < bucketsWithDivisions.length; j += 1) {
+        const a = bucketsWithDivisions[i]!;
+        const b = bucketsWithDivisions[j]!;
+        const overlaps = [...a.divisions].some((div) => b.divisions.has(div));
+        if (!overlaps) {
+          hasDisjointOfficialDivisionConflict = true;
+          break;
+        }
+      }
+      if (hasDisjointOfficialDivisionConflict) break;
+    }
+
+    if (!hasDisjointOfficialDivisionConflict) {
+      for (const bucket of verifiedOfficialSourceBuckets) {
+        for (const code of bucket.codes) {
+          officialCodesRaw.push(code);
+        }
+      }
+    }
+
+    // 3. B1 路径 ②：仅取受控产品级字段（绝不读取 company_website_overview / partnerBrands / description / website_profile.evidence）
     pushStringList(directTextsRaw, attrs.product_keywords);
     pushStringList(directTextsRaw, attrs.products);
     pushStringList(conflictTextsRaw, attrs.products);
@@ -312,10 +1061,179 @@ export function extractCompanyPatentEvidenceInputs(
       }
     }
 
+    // 流式绿色事实产品证据：attributes.streaming_extraction.mainProducts（同域安全 HTTPS + 30d 新鲜度 + websiteIdentity 无冲突）
+    if (streamingExtraction && domainCheck.valid && domainCheck.normalizedDomain) {
+      let streamingValid = false;
+      if (
+        typeof streamingExtraction.homepageUrl === 'string' &&
+        streamingExtraction.homepageUrl.length <= 2048 &&
+        !/[?#\\\s\p{Cc}\p{Cf}]/u.test(streamingExtraction.homepageUrl) &&
+        isFreshRequiredTimestamp(
+          streamingExtraction.profileObservedAt,
+          effectiveNowMs,
+          STREAMING_EXTRACTION_TTL_MS,
+        ) &&
+        isUnexpiredOptionalExpiry(
+          streamingExtraction.expiresAt ?? streamingExtraction.expires_at,
+          effectiveNowMs,
+        )
+      ) {
+        try {
+          const parsedHome = new URL(streamingExtraction.homepageUrl);
+          if (
+            parsedHome.protocol === 'https:' &&
+            !parsedHome.username &&
+            !parsedHome.password
+          ) {
+            const homeDomainCheck = validateCorporateDomain(parsedHome.hostname);
+            if (
+              homeDomainCheck.valid &&
+              homeDomainCheck.normalizedDomain === domainCheck.normalizedDomain
+            ) {
+              streamingValid = true;
+            }
+          }
+        } catch {
+          streamingValid = false;
+        }
+      }
+
+      if (streamingValid && webIdentity) {
+        if (
+          webIdentity.linkedBrandDomain !== undefined &&
+          webIdentity.linkedBrandDomain !== null &&
+          String(webIdentity.linkedBrandDomain).trim().length > 0
+        ) {
+          streamingValid = false;
+        }
+        if (
+          streamingValid &&
+          Array.isArray(webIdentity.registeredCountries) &&
+          webIdentity.registeredCountries.length > 0
+        ) {
+          const webCountries = webIdentity.registeredCountries
+            .map((c) => (typeof c === 'string' ? normalizeIsoCountryCode(c) : null))
+            .filter((c): c is string => c !== null);
+          if (
+            webCountries.length === 0 ||
+            (effectiveCountry !== null && !webCountries.includes(effectiveCountry)) ||
+            (observedOfficialCountries.size === 1 &&
+              !webCountries.includes([...observedOfficialCountries][0]!))
+          ) {
+            streamingValid = false;
+          }
+        }
+        if (streamingValid && Array.isArray(webIdentity.registrationNumbers) && webIdentity.registrationNumbers.length > 0) {
+          if (hasUkCrnConflict) streamingValid = false;
+        }
+        if (
+          streamingValid &&
+          ((Array.isArray(webIdentity.sirens) && webIdentity.sirens.length > 0) ||
+            (Array.isArray(webIdentity.sirets) && webIdentity.sirets.length > 0))
+        ) {
+          if (hasFrSirenConflict) streamingValid = false;
+        }
+        if (
+          streamingValid &&
+          Array.isArray(webIdentity.germanRegisterKeys) &&
+          webIdentity.germanRegisterKeys.length > 0 &&
+          typeof websiteProfile?.register_key === 'string' &&
+          websiteProfile.register_key.trim().length > 0 &&
+          !webIdentity.germanRegisterKeys.includes(websiteProfile.register_key.trim())
+        ) {
+          streamingValid = false;
+        }
+        if (
+          streamingValid &&
+          Array.isArray(webIdentity.germanRegisters) &&
+          webIdentity.germanRegisters.length > 0 &&
+          opencorporates &&
+          typeof opencorporates.jurisdiction_code === 'string' &&
+          opencorporates.jurisdiction_code.trim().toLowerCase().split('_')[0] === 'de' &&
+          typeof opencorporates.company_number === 'string'
+        ) {
+          const ocDeReg = opencorporates.company_number.replace(/\s/gu, '').toUpperCase();
+          if (/^HR[AB]\d{1,6}[A-Z]{0,2}$/u.test(ocDeReg)) {
+            const webDeRegs = webIdentity.germanRegisters
+              .filter((v): v is string => typeof v === 'string')
+              .map((v) => v.replace(/\s/gu, '').toUpperCase());
+            if (webDeRegs.length > 0 && !webDeRegs.includes(ocDeReg)) {
+              streamingValid = false;
+            }
+          }
+        }
+        if (
+          streamingValid &&
+          (registryHygieneBlocked || hasUkCrnConflict || hasFrSirenConflict)
+        ) {
+          streamingValid = false;
+        }
+      } else if (streamingValid && registryHygieneBlocked) {
+        streamingValid = false;
+      }
+
+      if (streamingValid) {
+        const cleanMainProducts = sanitizeStreamingProductLabels(streamingExtraction.mainProducts);
+        for (const prod of cleanMainProducts) {
+          directTextsRaw.push(prod);
+          conflictTextsRaw.push(prod);
+        }
+      }
+    }
+
     const wikidata = asPlainRecord(attrs.wikidata);
     if (wikidata) {
-      pushStringList(directTextsRaw, wikidata.products);
+      let wikidataSameEntity =
+        hasValidOptionalConfidence(wikidata.match_confidence ?? wikidata.confidence) &&
+        isFreshOptionalTimestamp(
+          wikidata._ts ?? wikidata.captured_at,
+          effectiveNowMs,
+          REGISTRY_EVIDENCE_TTL_MS,
+        );
+
+      if (wikidataSameEntity && typeof wikidata.website === 'string' && wikidata.website.trim()) {
+        const wikiDom =
+          validateCorporateDomain(wikidata.website).normalizedDomain ??
+          normalizeDomain(wikidata.website);
+        const compDom = domainCheck.normalizedDomain ?? normalizeDomain(company.domain);
+        if (!wikiDom || (compDom && wikiDom !== compDom)) {
+          wikidataSameEntity = false;
+        }
+      }
+
+      if (wikidataSameEntity && effectiveCountry !== null) {
+        const rawWikiCountry = wikidata.country;
+        if (typeof rawWikiCountry === 'string' && rawWikiCountry.trim()) {
+          const trimmedWc = rawWikiCountry.trim();
+          if (/^Q\d+$/u.test(trimmedWc)) {
+            const expectedQid = effectiveCountry === 'LU' ? 'Q32' : mapCountryToQid(effectiveCountry);
+            if (!expectedQid || trimmedWc !== expectedQid) {
+              wikidataSameEntity = false;
+            }
+          } else {
+            const wikiIso = normalizeCountryOrNameToIso(trimmedWc);
+            if (!wikiIso || wikiIso !== effectiveCountry) {
+              wikidataSameEntity = false;
+            }
+          }
+        }
+        if (
+          wikidataSameEntity &&
+          typeof wikidata.country_qid === 'string' &&
+          wikidata.country_qid.trim()
+        ) {
+          const expectedQid = effectiveCountry === 'LU' ? 'Q32' : mapCountryToQid(effectiveCountry);
+          if (!expectedQid || wikidata.country_qid.trim() !== expectedQid) {
+            wikidataSameEntity = false;
+          }
+        }
+      }
+
+      if (wikidataSameEntity) {
+        pushStringList(directTextsRaw, wikidata.products);
+      }
     }
+
     const digitalFootprint = asPlainRecord(attrs.digital_footprint);
     if (digitalFootprint && Array.isArray(digitalFootprint.structured_products)) {
       for (const item of digitalFootprint.structured_products) {
@@ -331,7 +1249,6 @@ export function extractCompanyPatentEvidenceInputs(
     }
 
     // M4：attributes 中未经 FieldEvidence 核验的 legal_name 仅作为普通别名，绝不授予 exactIdentity
-    const websiteProfile = asPlainRecord(attrs.website_profile);
     if (websiteProfile) {
       pushNonEmptyString(unverifiedAliasNamesRaw, websiteProfile.legal_name);
     }
@@ -342,6 +1259,12 @@ export function extractCompanyPatentEvidenceInputs(
     const vies = asPlainRecord(attrs.vies);
     if (vies) {
       pushNonEmptyString(unverifiedAliasNamesRaw, vies.legal_name);
+    }
+  }
+
+  if (!registryHygieneBlocked) {
+    for (const c of callerOfficialCodesRaw) {
+      officialCodesRaw.unshift(c);
     }
   }
 
@@ -358,6 +1281,7 @@ export function extractCompanyPatentEvidenceInputs(
     conflictTexts: [...new Set(conflictTextsRaw)],
     verifiedLegalNames: [...new Set(verifiedLegalNamesRaw)],
     unverifiedAliasNames,
+    ...(registryHygieneBlocked ? { registryHygieneBlocked: true } : {}),
   };
 }
 
@@ -411,6 +1335,10 @@ export interface PatentMatchOptions {
    * 候选检索结果因条数上限被截断时为 true：封顶 PENDING_DOMAIN_TECH_VERIFY 防止漏看次佳候选导致 margin 虚高。
    */
   readonly candidatesTruncated?: boolean;
+  /**
+   * 可选校验基准时间戳（毫秒），用于确定性验证 30d/180d 新鲜度与过期时间；未传取当前时间。
+   */
+  readonly nowMs?: number;
 }
 
 export interface GooglePatentsEvidenceSourcePayload {
@@ -2021,19 +2949,21 @@ function tokenizeNonStopwordTerms(text: string): Set<string> {
 export function hasDirectKeywordOverlap(
   company: CandidateCompanyForPatentMatch,
   candidate: AssigneeCandidateForMatch,
+  options?: ExtractPatentEvidenceOptions,
 ): boolean {
-  return findDirectKeywordOverlapTerms(company, candidate).length >= 2;
+  return findDirectKeywordOverlapTerms(company, candidate, undefined, options).length >= 2;
 }
 
 function findDirectKeywordOverlapTerms(
   company: CandidateCompanyForPatentMatch,
   candidate: AssigneeCandidateForMatch,
   extracted?: ExtractedCompanyPatentEvidenceInputs,
+  options?: ExtractPatentEvidenceOptions,
 ): string[] {
   const repPatents = candidate.representativePatents ?? [];
   if (repPatents.length === 0) return [];
 
-  const inputs = extracted ?? extractCompanyPatentEvidenceInputs(company);
+  const inputs = extracted ?? extractCompanyPatentEvidenceInputs(company, options);
   const companyTermSet = new Set<string>();
   for (const text of inputs.directEvidenceTexts) {
     for (const term of tokenizeNonStopwordTerms(text)) {
@@ -2229,7 +3159,7 @@ export function matchCanonicalCompanyToPatentAssignees(
     };
   }
 
-  const extractedInputs = extractCompanyPatentEvidenceInputs(company);
+  const extractedInputs = extractCompanyPatentEvidenceInputs(company, { nowMs: options.nowMs });
   const queryNames = [...new Set([company.name, ...extractedInputs.verifiedLegalNames])]
     .map((n) => n.trim())
     .filter(Boolean);
@@ -2863,6 +3793,22 @@ export function matchCanonicalCompanyToPatentAssignees(
     };
   }
 
+  if (extractedInputs.registryHygieneBlocked) {
+    return {
+      status: 'PENDING_DOMAIN_TECH_VERIFY',
+      matchedAssigneeId: best.cand.id,
+      matchedApplicantName: best.cand.rawNameVariants[0] ?? best.cand.nameNorm,
+      nameScore: best.score,
+      margin,
+      resolvedCompanyCountry,
+      matchedAssigneeCountries: best.candCountries,
+      techOverlapDomains: techEvidenceLabels,
+      nonCorporateCandidateCount: nonCorporateHits,
+      reason: '公司工商记录存在注销/休眠/逾期/海外分支、法域或跨源注册号冲突，阻断自动匹配并保留待核验',
+      evidenceSource: null,
+    };
+  }
+
   const techAutoVerified =
     officialAlignment.verified || (directKwHit && !officialAlignment.unresolvedSubclass);
 
@@ -2888,6 +3834,11 @@ export function matchCanonicalCompanyToPatentAssignees(
     ? `官方 IPC–NACE 对照核验通过（占比 ${(officialAlignment.dominantShare * 100).toFixed(1)}%）`
     : `产品关键词与代表专利标题/摘要直接重合（${directKwTerms.slice(0, 5).join(', ')}）`;
 
+  const capturedAtIso =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? new Date(options.nowMs).toISOString()
+      : undefined;
+
   return {
     status: 'MATCHED_AUTO',
     matchedAssigneeId: best.cand.id,
@@ -2899,6 +3850,6 @@ export function matchCanonicalCompanyToPatentAssignees(
     techOverlapDomains: techEvidenceLabels,
     nonCorporateCandidateCount: nonCorporateHits,
     reason: `名称精确一致、国别双向一致、官网域名有效且${evidenceSummary}`,
-    evidenceSource: buildGooglePatentsEvidencePayload(best.cand, best.score),
+    evidenceSource: buildGooglePatentsEvidencePayload(best.cand, best.score, capturedAtIso),
   };
 }

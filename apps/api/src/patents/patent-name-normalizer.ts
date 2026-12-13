@@ -141,9 +141,9 @@ const DBA_TAIL_RE = /\s+(?:d\s+b\s+a|dba|doing\s+business\s+as|trading\s+as)\s+(
 const SERIES_LLC_TAIL_RE =
   /\b(llc|l\s+l\s+c|limited\s+liability\s+company|lp|l\s+p|limited\s+partnership)\s+series\s+[a-z0-9]{1,8}$/u;
 
-// 商业法人法定后缀之后附带的 ISO-2 国家码尾缀（如 `Doco International B.V. NL`）
+// 商业法人法定后缀之后附带的 ISO-2 国家码尾缀（如 `Doco International B.V. NL`、`... GmbH & Co. KG DE`）
 const TRAILING_COUNTRY_AFTER_LEGAL_RE =
-  /\b(gmbh|ag|kgaa|se|b\s+v|bv|n\s+v|nv|s\s+a\s+r\s+l|sarl|s\s+a\s+s|sas|s\s+p\s+a|spa|s\s+r\s+l|srl|s\s+a|sa|s\s+l|sl|s\s+l\s+u|slu|ltd|limited|inc|incorporated|corp|corporation|llc|l\s+l\s+c|plc|ab|oy|oyj|aps|sagl|dac|clg|ulc|sp\s+z\s+o\s+o|d\s+o\s+o|doo)\s+(?:nl|de|ch|us|uk|gb|fr|it|es|be|at|se|lu|ie|ca|jp|au|sg|kr|cn|tw|pl|mx|dk|no|fi|cz|sk|hu|pt|il|br|in|rs|hr|si)$/u;
+  /\b(gmbh|mbh|ag|kgaa|kg|ohg|se|b\s+v|bv|n\s+v|nv|s\s+a\s+r\s+l|sarl|s\s+a\s+s|sas|s\s+p\s+a|spa|s\s+r\s+l|srl|s\s+a|sa|s\s+l|sl|s\s+l\s+u|slu|ltd|limited|inc|incorporated|corp|corporation|llc|l\s+l\s+c|plc|ab|oy|oyj|aps|sagl|dac|clg|ulc|sp\s+z\s+o\s+o|d\s+o\s+o|doo)\s+(?:nl|de|ch|us|uk|gb|fr|it|es|be|at|se|lu|ie|ca|jp|au|sg|kr|cn|tw|pl|mx|dk|no|fi|cz|sk|hu|pt|il|br|in|rs|hr|si)$/u;
 
 // 意大利人合公司法定结构（Codice Civile art. 2314：`... S.A.S. DI <合伙人> & C.` / `... S.N.C. DI <合伙人>`）
 const ITALIAN_PARTNERSHIP_DI_TAIL_RE =
@@ -153,13 +153,22 @@ const ITALIAN_PARTNERSHIP_DI_TAIL_RE =
 const FRENCH_PURPOSE_POUR_TAIL_RE =
   /\b(societe\s+anonyme|societe\s+par\s+actions\s+simplifiee|societe\s+a\s+responsabilite\s+limitee)\s+pour\s+.+$/u;
 
-// 德语复合两合公司带业务限定词结构（如 `GmbH & Co. Betrieb KG`、`GmbH & Co. Verwaltungs KG`）
-const GERMAN_COMPOUND_CO_MODIFIER_KG_RE =
-  /\b(?:gmbh|ag|se|ug)\s*(?:&|und|u)\s*co\s+(?:[a-z]+\s+){1,2}(?:kgaa|kg|ohg)$/u;
+// 德语/欧陆复合两合公司结构（含正序 `GmbH & Co. KG` / `SE + Co. KG` / `SE and Co. KG` / `Ltd. & Co. KG`
+// 与专利局著录倒序 `& Co. KG GmbH` / `KG, GmbH & Co.`，由 matchCompoundPartnershipLegalSuffix 统一解析）
+const COMPOUND_PARTNERSHIP_TAIL_SRC =
+  '(?:kgaa|kommanditgesellschaft\\s+auf\\s+aktien|kg|kommanditgesellschaft|ohg|o\\s+h\\s+g|offene\\s+handelsgesellschaft)';
+const COMPOUND_NONPROFIT_GP_SRC =
+  '(?:ggmbh|(?:gemeinnuetzige|gemeinnutzige|gem|g)\\s+(?:gmbh|g\\s+m\\s+b\\s+h|ges\\s+m\\s+b\\s+h|ges\\s+mit\\s+beschra(?:e)?nkter\\s+haftung|gesellschaft\\s+mit\\s+beschra(?:e)?nkter\\s+haftung)|gug(?:\\s+haftungsbeschra(?:e)?nkt)?|(?:gemeinnuetzige|gemeinnutzige)\\s+(?:ug(?:\\s+haftungsbeschra(?:e)?nkt)?|unternehmergesellschaft(?:\\s+haftungsbeschra(?:e)?nkt)?))';
+const COMPOUND_COMMERCIAL_GP_GMBH_SRC =
+  '(?:gmbh|g\\s+m\\s+b\\s+h|ges\\s+m\\s+b\\s+h|ges\\s+mit\\s+beschra(?:e)?nkter\\s+haftung|gesellschaft\\s+mit\\s+beschra(?:e)?nkter\\s+haftung|mbh|ug(?:\\s+haftungsbeschra(?:e)?nkt)?|unternehmergesellschaft(?:\\s+haftungsbeschra(?:e)?nkt)?)';
+const COMPOUND_COMMERCIAL_GP_AG_SRC = '(?:ag|aktiengesellschaft)';
+const COMPOUND_COMMERCIAL_GP_SE_SRC = '(?:se|societas\\s+europa(?:e)?a)';
+const COMPOUND_COMMERCIAL_GP_FOREIGN_SRC = '(?:ltd|limited|plc|bv|b\\s+v|sarl|s\\s+a\\s+r\\s+l)';
+const COMPOUND_COMMERCIAL_GP_SRC = `(?:${COMPOUND_COMMERCIAL_GP_GMBH_SRC}|${COMPOUND_COMMERCIAL_GP_AG_SRC}|${COMPOUND_COMMERCIAL_GP_SE_SRC}|${COMPOUND_COMMERCIAL_GP_FOREIGN_SRC})`;
 
 // 商业法人法定后缀之后附带的内部知识产权/专利部门尾缀（如 `EMS CHEMIE AG INTELLECTUAL PROPERTY MAN`）
 const TRAILING_IP_DEPARTMENT_AFTER_LEGAL_RE =
-  /\b(gmbh\s*(?:&|und|u)\s*co\s+kg|gmbh|ag|kgaa|se|ltd|limited|inc|incorporated|corp|corporation|llc|plc|b\s*v|bv|n\s*v|nv|s\s*a\s*s|sas|s\s*a\s*r\s*l|sarl|s\s*p\s*a|spa|s\s*r\s*l|srl|s\s*a|sa|ab|oy|oyj|k\s*k|kk)\s+(?:intellectual\s+property(?:\s+(?:man(?:agement)?|dept|department|rights?|division|group|office|services?))?|ip\s+(?:dept|department|division|management|office)|patents?\s+(?:dept|department|division|office|management)|patentabteilung|gewerblicher\s+rechtsschutz)$/u;
+  /\b((?:gmbh|ag|se|ug)\s*(?:(?:&|und|u|and)\s+|\s+)co\s+(?:kgaa|kg|ohg)|(?:(?:&|und|u|and)\s+)?co\s+(?:kgaa|kg|ohg)\s+(?:gmbh|ag|se|ug|mbh)|gmbh|ag|kgaa|se|ltd|limited|inc|incorporated|corp|corporation|llc|plc|b\s*v|bv|n\s*v|nv|s\s*a\s*s|sas|s\s*a\s*r\s*l|sarl|s\s*p\s*a|spa|s\s*r\s*l|srl|s\s*a|sa|ab|oy|oyj|k\s*k|kk)\s+(?:intellectual\s+property(?:\s+(?:man(?:agement)?|dept|department|rights?|division|group|office|services?))?|ip\s+(?:dept|department|division|management|office)|patents?\s+(?:dept|department|division|office|management)|patentabteilung|gewerblicher\s+rechtsschutz)$/u;
 
 const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
@@ -952,6 +961,128 @@ function isValidStrippedRemainder(candidate: string, allowSingleCharBrand = fals
   return candidate.length >= 2 || HAS_CJK_RE.test(candidate);
 }
 
+const COMPOUND_NONPROFIT_PATTERNS: ReadonlyArray<RegExp> = [
+  new RegExp(
+    `(?:^|\\s)(?<gp>${COMPOUND_NONPROFIT_GP_SRC})(?:\\s+(?:&|und|u|and|et))?\\s+(?:co|cie)(?:\\s+(?:[a-z]+\\s+){0,2}${COMPOUND_PARTNERSHIP_TAIL_SRC})?$`,
+    'u',
+  ),
+  new RegExp(
+    `(?:^|\\s)(?:(?:&|und|u|and|et)\\s+)?(?:co|cie)\\s+(?:(?:[a-z]+\\s+){1,2})?${COMPOUND_PARTNERSHIP_TAIL_SRC}\\s+(?<gp>${COMPOUND_NONPROFIT_GP_SRC})$`,
+    'u',
+  ),
+  new RegExp(
+    `(?:^|\\s)${COMPOUND_PARTNERSHIP_TAIL_SRC}\\s+(?<gp>${COMPOUND_NONPROFIT_GP_SRC})(?:\\s+(?:&|und|u|and|et))?\\s+(?:co|cie)$`,
+    'u',
+  ),
+];
+
+const COMPOUND_COMMERCIAL_PATTERNS: ReadonlyArray<RegExp> = [
+  // 1. 正序 `<GP> [&|+|und|u|and|et] Co/Cie [<1-2 词修饰语>] <KG|KGaA|OHG>`
+  new RegExp(
+    `(?:^|\\s)(?<gp>${COMPOUND_COMMERCIAL_GP_SRC})(?:\\s+(?:&|und|u|and|et))?\\s+(?:co|cie)\\s+(?:(?:[a-z]+\\s+){1,2})?(?<part>${COMPOUND_PARTNERSHIP_TAIL_SRC})$`,
+    'u',
+  ),
+  // 2. 专利著录倒序 `[&|und|u|and|et] Co/Cie <KG|KGaA|OHG> <GP>`（如 `Kieback & Peter & Co KG GmbH`）
+  new RegExp(
+    `(?:^|\\s)(?:(?:&|und|u|and|et)\\s+)?(?:co|cie)\\s+(?<part>${COMPOUND_PARTNERSHIP_TAIL_SRC})\\s+(?<gp>${COMPOUND_COMMERCIAL_GP_SRC})$`,
+    'u',
+  ),
+  // 3. 专利著录倒序带显式连词与业务修饰词 `& Co/Cie <1-2 词修饰语> <KG|KGaA|OHG> <GP>`
+  new RegExp(
+    `(?:^|\\s)(?:&|und|u|and|et)\\s+(?:co|cie)\\s+(?:[a-z]+\\s+){1,2}(?<part>${COMPOUND_PARTNERSHIP_TAIL_SRC})\\s+(?<gp>${COMPOUND_COMMERCIAL_GP_SRC})$`,
+    'u',
+  ),
+  // 4. 逗号倒置 `<KG|KGaA|OHG>, <GP> & Co.`（去标点后为 `<KG|KGaA|OHG> <GP> [&|und|u|and|et] Co/Cie`）
+  new RegExp(
+    `(?:^|\\s)(?<part>${COMPOUND_PARTNERSHIP_TAIL_SRC})\\s+(?<gp>${COMPOUND_COMMERCIAL_GP_SRC})(?:\\s+(?:&|und|u|and|et))?\\s+(?:co|cie)$`,
+    'u',
+  ),
+  // 5. 正序无尾缀两合简写 `<GP> <&|und|u|and|et> Co/Cie`（如 `GmbH & Co.`、`AG & Co.`，必须带显式连词）
+  new RegExp(
+    `(?:^|\\s)(?<gp>${COMPOUND_COMMERCIAL_GP_SRC})\\s+(?:&|und|u|and|et)\\s+(?:co|cie)$`,
+    'u',
+  ),
+];
+
+const COMPOUND_NONPROFIT_TRAILING_QUALIFIER_RE = /(?:^|\s)(?:gemeinnuetzige|gemeinnutzige|gem)$/u;
+const COMPOUND_AG_EXACT_RE = new RegExp(`^${COMPOUND_COMMERCIAL_GP_AG_SRC}$`, 'u');
+const COMPOUND_SE_EXACT_RE = new RegExp(`^${COMPOUND_COMMERCIAL_GP_SE_SRC}$`, 'u');
+const COMPOUND_FOREIGN_EXACT_RE = new RegExp(`^${COMPOUND_COMMERCIAL_GP_FOREIGN_SRC}$`, 'u');
+
+function resolveCommercialCompoundLegalCode(gpText: string, partText?: string): string {
+  const partKind = !partText
+    ? null
+    : partText.startsWith('kgaa') || partText.endsWith('aktien')
+      ? 'kgaa'
+      : partText.startsWith('ohg') || partText.startsWith('o h g') || partText.startsWith('offene')
+        ? 'ohg'
+        : 'kg';
+
+  if (COMPOUND_AG_EXACT_RE.test(gpText)) {
+    if (partKind === 'kgaa') return 'ag & co. kgaa';
+    if (partKind === 'ohg') return 'ag & co. ohg';
+    if (partKind === 'kg') return 'ag & co. kg';
+    return 'ag';
+  }
+  if (COMPOUND_SE_EXACT_RE.test(gpText)) {
+    if (partKind === 'kgaa') return 'se & co. kgaa';
+    if (partKind === 'ohg') return 'ohg';
+    if (partKind === 'kg') return 'se & co. kg';
+    return 'se';
+  }
+  if (COMPOUND_FOREIGN_EXACT_RE.test(gpText)) {
+    if (partKind === 'kgaa') return 'kgaa';
+    if (partKind === 'ohg') return 'ohg';
+    if (partKind === 'kg') return 'kg';
+    return 'co.';
+  }
+  if (partKind === 'kgaa') return 'gmbh & co. kgaa';
+  if (partKind === 'ohg') return 'gmbh & co. ohg';
+  if (partKind === 'kg') return 'gmbh & co. kg';
+  return 'gmbh';
+}
+
+function matchCompoundPartnershipLegalSuffix(text: string): {
+  readonly remainder: string;
+  readonly code: string;
+  readonly category: 'commercial' | 'nonprofit_public';
+} | null {
+  for (let i = 0; i < COMPOUND_NONPROFIT_PATTERNS.length; i += 1) {
+    const m = text.match(COMPOUND_NONPROFIT_PATTERNS[i]!);
+    if (!m || m.index === undefined) continue;
+    const remainder = text
+      .slice(0, m.index)
+      .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+    if (!isValidStrippedRemainder(remainder)) continue;
+    const gp = m.groups?.gp ?? '';
+    const code = /(?:^|\s)(?:gug|ug|unternehmergesellschaft)(?:\s|$)/u.test(gp) ? 'gug' : 'ggmbh';
+    return { remainder, code, category: 'nonprofit_public' };
+  }
+
+  for (let i = 0; i < COMPOUND_COMMERCIAL_PATTERNS.length; i += 1) {
+    const m = text.match(COMPOUND_COMMERCIAL_PATTERNS[i]!);
+    if (!m || m.index === undefined) continue;
+    const rawPrefix = text.slice(0, m.index).trim();
+    if (COMPOUND_NONPROFIT_TRAILING_QUALIFIER_RE.test(rawPrefix)) continue;
+    const remainder = rawPrefix
+      .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+    if (!isValidStrippedRemainder(remainder)) continue;
+    const gp = m.groups?.gp ?? 'gmbh';
+    const part = m.groups?.part;
+    return {
+      remainder,
+      code: resolveCommercialCompoundLegalCode(gp, part),
+      category: 'commercial',
+    };
+  }
+
+  return null;
+}
+
 interface StripLegalFormsResult {
   readonly stripped: string;
   readonly legalFormCode: string | null;
@@ -1056,18 +1187,12 @@ function stripLegalForms(cleaned: string, countryCode?: string): StripLegalForms
   for (let pass = 0; pass < 4; pass += 1) {
     let matchedInPass = false;
 
-    // A. 德语复合 `GmbH & Co. <业务修饰词> KG`
-    if (GERMAN_COMPOUND_CO_MODIFIER_KG_RE.test(current)) {
-      const candidate = current
-        .replace(GERMAN_COMPOUND_CO_MODIFIER_KG_RE, ' ')
-        .replace(/^(?:&|und|and)\s+|\s+(?:&|und|and)$/gu, '')
-        .replace(/\s+/gu, ' ')
-        .trim();
-      if (isValidStrippedRemainder(candidate)) {
-        current = candidate;
-        recordMatch('gmbh & co. kg', 'commercial', true);
-        continue;
-      }
+    // A. 德语/欧陆复合两合公司正序及专利著录倒序后缀（`GmbH & Co. KG` / `SE + Co. KG` / `& Co KG GmbH` 等）
+    const compoundHit = matchCompoundPartnershipLegalSuffix(current);
+    if (compoundHit) {
+      current = compoundHit.remainder;
+      recordMatch(compoundHit.code, compoundHit.category, true);
+      continue;
     }
 
     // B. O(1) 尾部词组查表（最长优先，覆盖全部 ISO 20275 ELF 法定形式及韩/日/俄/阿文转写）
@@ -3166,11 +3291,15 @@ const REGISTRY_ESTATE_EXECUTOR_PREFIX_RE =
 
 // 德国商事两合实业形态（如 `Diehl Stiftung & Co. KG`），需与纯民法基金会 `Stiftung` 区分。
 const REGISTRY_GERMAN_COMMERCIAL_STIFTUNG_CO_KG_RE =
-  /\bstiftung\s*(?:&|und|u)\s*co\s+(?:kgaa|kg|ohg)$/u;
+  /\bstiftung\s*(?:(?:&|und|u|and)\s+|\s+)co\s+(?:kgaa|kg|ohg)$/u;
 
-// 在 `stripLegalForms` 剥离之前拦截德国复合两合中的持股/管理/IP/金融载体（保留 Betrieb/Maschinenbau KG 等实业两合）。
-const REGISTRY_GERMAN_COMPOUND_NON_OPERATING_KG_RE =
-  /\b(?:gmbh|ag|se|ug)\s*(?:&|und|u)\s*co\s+(?:[a-z]+\s+){0,1}(?:holdings?|holdco|ip|ipco|patents?|patente|patentverwertungs?\w*|lizenz\w*|licen[cs]\w*|royalt\w*|verwaltungs?\w*|beteiligungs?\w*|vermoegens\w*|treuhand\w*|finanz\w*|invest\w*|fonds?\w*|kapital\w*|stiftungs?\w*|besitz\w*)(?:\s+[a-z]+)?\s+(?:kgaa|kg|ohg)$/u;
+// 在 `stripLegalForms` 剥离之前拦截德国复合两合中的持股/管理/IP/金融载体（保留 Betrieb/Maschinenbau KG 等实业两合，覆盖正序与倒序）。
+const REGISTRY_GERMAN_COMPOUND_NON_OPERATING_MODIFIER_SRC =
+  '(?:[a-z]+\\s+){0,1}(?:holdings?|holdco|ip|ipco|patents?|patente|patentverwertungs?\\w*|lizenz\\w*|licen[cs]\\w*|royalt\\w*|verwaltungs?\\w*|beteiligungs?\\w*|vermoegens\\w*|treuhand\\w*|finanz\\w*|invest\\w*|fonds?\\w*|kapital\\w*|stiftungs?\\w*|besitz\\w*)(?:\\s+[a-z]+)?';
+const REGISTRY_GERMAN_COMPOUND_NON_OPERATING_KG_RE = new RegExp(
+  `(?:\\b(?:gmbh|ag|se|ug|mbh)\\s*(?:(?:&|und|u|and)\\s+|\\s+)co\\s+${REGISTRY_GERMAN_COMPOUND_NON_OPERATING_MODIFIER_SRC}\\s+(?:kgaa|kg|ohg)|(?:^|\\s)(?:(?:&|und|u|and)\\s+)?co\\s+${REGISTRY_GERMAN_COMPOUND_NON_OPERATING_MODIFIER_SRC}\\s+(?:kgaa|kg|ohg)\\s+(?:gmbh|ag|se|ug|mbh))$`,
+  'u',
+);
 
 // 在 `stripLegalForms` 剥离之前拦截 ELF 映射为 commercial 但实际为担保/基金/非营利/集体投资的法定形式。
 const REGISTRY_PRE_STRIP_NON_OPERATING_LEGAL_FORM_RE =
