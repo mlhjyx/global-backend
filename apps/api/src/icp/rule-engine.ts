@@ -129,8 +129,12 @@ export function isSafeRegexPattern(pattern: string): boolean {
 }
 
 function evaluateRegexMatch(attrArr: unknown[], rawPattern: unknown): RuleOutcome {
-  const pattern = String(rawPattern ?? '');
-  if (!isSafeRegexPattern(pattern)) return 'unknown';
+  const raw = String(rawPattern ?? '');
+  // 历史画像可能带 PCRE 的全局忽略大小写前缀。保留原始长度限制，只接受开头的单个标记。
+  if (raw.length > MAX_REGEX_PATTERN_CHARS) return 'unknown';
+  const inline = raw.startsWith('(?i)');
+  const pattern = inline ? raw.slice(4) : raw;
+  if ((inline && !pattern.trim()) || !isSafeRegexPattern(pattern)) return 'unknown';
   try {
     const re = new RegExp(pattern, 'i');
     return attrArr.some((x) => re.test(String(x).slice(0, MAX_REGEX_INPUT_CHARS))) ? 'pass' : 'fail';
