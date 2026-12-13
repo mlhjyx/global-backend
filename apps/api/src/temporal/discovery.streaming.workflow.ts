@@ -172,11 +172,12 @@ async function runStreamingL1Stage(params: {
       }
     }
     if (deferredByCompany.size > 0 && patched('streaming-l1-rate-limit-requeue-v1')) {
+      const nonBlockingRequeue = patched('streaming-l1-nonblocking-rate-limit-v1');
       const nowMs = Date.now();
       const shortItems: StreamingRateLimitDeferredCompany[] = [];
       const longItems = new Map<string, StreamingRateLimitDeferredCompany>();
       for (const item of deferredByCompany.values()) {
-        if (item.nextRetryAtMs - nowMs <= STREAMING_L1_SHORT_RATE_LIMIT_WAIT_MAX_MS) {
+        if (!nonBlockingRequeue && item.nextRetryAtMs - nowMs <= STREAMING_L1_SHORT_RATE_LIMIT_WAIT_MAX_MS) {
           shortItems.push(item);
         } else {
           longItems.set(item.companyId, item);
