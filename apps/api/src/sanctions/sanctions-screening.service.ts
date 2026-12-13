@@ -27,6 +27,7 @@ import {
   toSanctionsGateFreshness,
   type SanctionsGateFreshness,
 } from '../discovery/judgment/gate-chain';
+import { coversCurrentSanctionsLists, loadSanctionsCoverage } from './sanctions-evidence';
 
 /**
  * 制裁筛查服务（Qualify 第五门的匹配引擎）。进程内内存索引（从 sanctions_entity 建，init + 刷新后重建），
@@ -68,6 +69,7 @@ export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy 
   private active = false;
   private listWatermarks: Record<string, string> = {};
   private timer?: ReturnType<typeof setInterval>;
+  private pendingRebuild?: Promise<void>;
   /**
    * P3 J07：重建索引时缓存的 ENABLED 源行（screen() 是同步热路径，鲜度阈值随时钟变化，
    * 用缓存行 + 当前时钟现算四态，不额外查库）。每小时重建顺带刷新。
@@ -98,15 +100,55 @@ export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy 
 
   private async rebuildIndexSafe(): Promise<void> {
     try {
-      await this.rebuildIndex();
+      await this.rebuildIndexSingleFlight();
     } catch (err) {
       // 索引构建失败 → active=false（fail-open：门标 not_screened，不阻断 qualify 管线）
       this.logger.warn(`sanctions index build failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  /** 从 ENABLED 源 + 未撤下实体重建进程内索引（刷新后调）。 */
+  private async rebuildIndexSingleFlight(): Promise<void> {
+    if (!this.pendingRebuild) {
+      this.pendingRebuild = this.performRebuildIndex().finally(() => {
+        this.pendingRebuild = undefined;
+      });
+    }
+    return this.pendingRebuild;
+  }
+
+  /**
+   * Ensure this process's in-memory sanctions index covers the database's current watermarks.
+   * Prevents the 1-hour periodic rebuild gap right after the daily worker sanctions refresh.
+   * Re-checks after awaiting an in-flight rebuild in case it joined a pre-commit snapshot (at most 1 follow-up).
+   */
+  async ensureCurrentIndex(): Promise<void> {
+    try {
+      const coverage = await loadSanctionsCoverage(this.prisma);
+      if (!coverage.active || !coverage.watermarks) return;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const stale = this.cachedFreshness(new Date()) !== 'fresh';
+        if (
+          this.active &&
+          coversCurrentSanctionsLists(
+            { listStale: stale, listVersions: this.listVersions, listWatermarks: this.listWatermarks },
+            coverage.watermarks,
+          )
+        ) {
+          return;
+        }
+        await this.rebuildIndexSingleFlight();
+      }
+    } catch (err) {
+      this.logger.warn(`sanctions index catch-up failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** 从 ENABLED 源 + 未撤下实体重建进程内索引（刷新后调，统一走单飞锁避免并发重复重建）。 */
   async rebuildIndex(): Promise<void> {
+    await this.rebuildIndexSingleFlight();
+  }
+
+  private async performRebuildIndex(): Promise<void> {
     // Refresh writes sources and entities together. Read both from the same database snapshot.
     const { sources, entities } = await this.prisma.$transaction(async (tx) => {
       const sources = await tx.sanctionsSource.findMany({

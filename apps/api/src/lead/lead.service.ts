@@ -533,6 +533,9 @@ export class LeadService {
         },
       });
     }
+    if (action === 'accept') {
+      await this.sanctions.ensureCurrentIndex();
+    }
     const result = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       if (action === 'accept') await lockWorkspaceSuppressionPolicy(tx, ctx.workspaceId);
       const observed = await tx.lead.findUnique({ where: { id: leadId } });
