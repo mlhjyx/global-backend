@@ -96,6 +96,14 @@ export interface DownstreamOemRecallInput {
   readonly statementTimeoutMs?: number;
 }
 
+// 各分类命中量悬殊，按实际参数规划。仅在当前只读事务增加位图预读，保留实例更高设置。
+async function configurePatentBitmapRead(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$queryRaw(Prisma.sql`
+    SELECT set_config('plan_cache_mode', 'force_custom_plan', true),
+           set_config('effective_io_concurrency', GREATEST(current_setting('effective_io_concurrency')::int, 128)::text, true)
+  `);
+}
+
 export interface DownstreamOemCandidateItem {
   readonly assigneeDictId: number;
   readonly assigneeName: string;
@@ -894,15 +902,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
             LEFT JOIN reps ON reps.assignee_id = tc.assignee_id
             ORDER BY tc.matched_family_count DESC, tc.matched_pub_count DESC, tc.recent_pub_count DESC, tc.assignee_id ASC
           `),
-        // Prisma 复用命名预备语句，同一条 SQL 在一个连接上执行满 5 次后 PostgreSQL 可能改用不看参数值的通用计划；
-        // 不同国家和分类前缀的命中量差几个数量级，本条查询按实际参数规划。
-        // 位图扫描需要读取大量分散的文献页，仅在本次只读事务内增加预读，保留实例已有的更高设置。
-        async (tx) => {
-          await tx.$queryRaw(Prisma.sql`
-            SELECT set_config('plan_cache_mode', 'force_custom_plan', true),
-                   set_config('effective_io_concurrency', GREATEST(current_setting('effective_io_concurrency')::int, 128)::text, true)
-          `);
-        },
+        configurePatentBitmapRead,
       );
 
       const filteredRows = rows.filter(
@@ -1090,19 +1090,25 @@ export class PatentSubsetQueryService implements OnModuleInit {
           const famSet = new Set<string>();
 
           if (assigneeBigInts.length > 0) {
-            const cpcPubFilter =
-              cpcPrefixes.length > 0
-                ? Prisma.sql`AND (p.cpc_prefixes && ${cpcPrefixes}::text[] OR p.ipc_prefixes && ${cpcPrefixes}::text[])`
-                : Prisma.empty;
-
+            // 先去重标杆的公开号。限制分类时独立筛选文献，避免对每条关联随机回查主表。
+            // 未限制分类时保留按主键查文献的路径，不物化全部文献。
+            const publications = cpcPrefixes.length > 0
+              ? Prisma.sql`(
+                  SELECT publication_number, family_id FROM patent.publication
+                  WHERE cpc_prefixes && ${cpcPrefixes}::text[] OR ipc_prefixes && ${cpcPrefixes}::text[]
+                  OFFSET 0
+                )`
+              : Prisma.sql`patent.publication`;
             const mainPubs = await tx.$queryRaw<
               Array<{ publication_number: string; family_id: string | null }>
             >(Prisma.sql`
-              SELECT DISTINCT p.publication_number, p.family_id
-              FROM patent.publication_assignee pa
-              JOIN patent.publication p ON p.publication_number = pa.publication_number
-              WHERE pa.assignee_dict_id = ANY(${assigneeBigInts}::bigint[])
-                ${cpcPubFilter}
+              WITH selected AS MATERIALIZED (
+                SELECT DISTINCT publication_number
+                FROM patent.publication_assignee
+                WHERE assignee_dict_id = ANY(${assigneeBigInts}::bigint[])
+              )
+              SELECT p.publication_number, p.family_id
+              FROM selected JOIN ${publications} p USING (publication_number)
               ORDER BY p.publication_number DESC
               LIMIT ${maxPubs + 1}
             `);
@@ -1153,6 +1159,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
             familyIds: [...famSet],
           };
         },
+        cpcPrefixes.length ? configurePatentBitmapRead : undefined,
       );
     } catch (err) {
       this.logRateLimitedQueryError('locateBenchmarkBrandPool', err);
