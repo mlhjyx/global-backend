@@ -46,7 +46,8 @@ const BROAD_COMPRESSOR_TERMS = [
   ...SCREW_COMPRESSOR_FAMILY, 'rotary screw air compressor', 'screw compressor', 'industrial air compressor',
   'compressed air equipment', '空气压缩机', '螺杆空压机',
 ] as const;
-const EAST_ASIAN_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const EAST_ASIAN_SCRIPT =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 function isOilInjectedScrewCompressor(product: string): boolean {
   const text = normalizedText(product);
@@ -107,7 +108,13 @@ export function readProductIntent(value: unknown): ProductIntent {
 }
 
 function normalizedText(value: string): string {
-  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return value
+    .normalize('NFKC')
+    .replace(/\u0130/gu, 'i')
+    .toLowerCase()
+    .replace(/\u0307/gu, '')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
+    .trim();
 }
 
 function sameProductPhrase(left: string, right: string): boolean {

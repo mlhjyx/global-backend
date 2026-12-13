@@ -31,8 +31,11 @@ import {
 } from './entity-graph-model';
 import type { GreenFactSourceKind, ObjectiveTradeRole } from './green-company-fact';
 import {
-  buildProductTagLikePatterns,
+  buildProductTagSqlMatchers,
+  escapeSqlLike,
+  foldRecallText,
   HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+  isRankOnlyQueryEmbedding,
 } from './entity-graph-recall-matching';
 import type { PlatformSharedSqlClient } from './postgres-shared-fact.repository';
 import { applyHealthSuppressionSignal, mergeEntityGraphFacts } from './trust-tier-merge';
@@ -288,14 +291,18 @@ export function formatPgVectorLiteral(embedding: readonly number[] | null | unde
 
 function normalizeNullableLowerList(values: readonly string[] | undefined): string[] | null {
   if (!values || values.length === 0) return null;
-  const cleaned = [...new Set(values.map((v) => v.trim().toLowerCase()).filter(Boolean))];
+  const cleaned = [...new Set(values.map((v) => foldRecallText(v)).filter(Boolean))];
   return cleaned.length > 0 ? cleaned : null;
 }
 
 function normalizeNullableUpperList(values: readonly string[] | undefined): string[] | null {
   if (!values || values.length === 0) return null;
-  const cleaned = [...new Set(values.map((v) => v.trim().toUpperCase()).filter(Boolean))];
+  const cleaned = [...new Set(values.map((v) => v.normalize('NFKC').trim().toUpperCase()).filter(Boolean))];
   return cleaned.length > 0 ? cleaned : null;
+}
+
+function sqlFoldedText(expr: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`replace(lower(btrim(regexp_replace(normalize(${expr}, NFKC), '[[:space:]]+', ' ', 'g'))), chr(775), '')`;
 }
 
 /**
@@ -570,23 +577,48 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     const excludedTradeRoles = normalizeNullableLowerList(filter.excludedTradeRoles);
     const partnerBrands = normalizeNullableLowerList(filter.partnerBrands);
     const certifications = normalizeNullableLowerList(filter.certifications);
-    const productTagPatterns = buildProductTagLikePatterns(filter.productTags);
+    const { likePatterns: productTagLikePatterns, regexPatterns: productTagRegexPatterns } =
+      buildProductTagSqlMatchers(filter.productTags);
+    const hasProductTagFilter = Boolean(productTagLikePatterns || productTagRegexPatterns);
     const directPatterns = directProductPhrasePatterns(filter.directProductTerms);
+    const foldedSummary = sqlFoldedText(Prisma.sql`COALESCE(website_summary, '')`);
+    const foldedSearchText = sqlFoldedText(Prisma.sql`search_text`);
     const directProductFilter = directPatterns ? Prisma.sql`(
-      normalize(COALESCE(website_summary, ''), NFKC) ~* ANY(${directPatterns}::text[])
+      ${foldedSummary} ~* ANY(${directPatterns}::text[])
       OR EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS item
-        WHERE normalize(item, NFKC) ~* ANY(${directPatterns}::text[])
+        WHERE ${sqlFoldedText(Prisma.sql`item`)} ~* ANY(${directPatterns}::text[])
       )
     )` : undefined;
-    const taggedProduct = Prisma.sql`EXISTS (
-      SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
-      WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
-    ) OR search_text ILIKE ANY(${productTagPatterns}::text[])`;
+    const taggedProductClauses: Prisma.Sql[] = [];
+    if (productTagLikePatterns) {
+      taggedProductClauses.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
+        WHERE ${sqlFoldedText(Prisma.sql`pt`)} LIKE ANY(${productTagLikePatterns}::text[])
+      ) OR search_text ILIKE ANY(${productTagLikePatterns}::text[])
+        OR ${foldedSearchText} LIKE ANY(${productTagLikePatterns}::text[])
+        OR ${foldedSummary} LIKE ANY(${productTagLikePatterns}::text[])`);
+    }
+    if (productTagRegexPatterns) {
+      taggedProductClauses.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
+        WHERE ${sqlFoldedText(Prisma.sql`pt`)} ~* ANY(${productTagRegexPatterns}::text[])
+      ) OR ${foldedSearchText} ~* ANY(${productTagRegexPatterns}::text[])
+        OR ${foldedSummary} ~* ANY(${productTagRegexPatterns}::text[])`);
+    }
+    const taggedProduct = taggedProductClauses.length > 0
+      ? Prisma.sql`(${Prisma.join(taggedProductClauses, ' OR ')})`
+      : Prisma.sql`FALSE`;
     const segments = normalizeNullableLowerList(filter.applicationSegments);
-    const kwPatterns = filter.keywords?.map((k) => k.trim().toLowerCase()).filter(Boolean).map((k) => `%${k}%`) ?? [];
+    const kwPatterns =
+      filter.keywords?.map((k) => foldRecallText(k)).filter(Boolean).map((k) => `%${escapeSqlLike(k)}%`) ?? [];
     const keywordPatterns = kwPatterns.length > 0 ? kwPatterns : null;
+    const keywordClause = Prisma.sql`(${keywordPatterns}::text[] IS NULL
+      OR search_text ILIKE ANY(${keywordPatterns}::text[])
+      OR ${foldedSearchText} LIKE ANY(${keywordPatterns}::text[])
+      OR ${foldedSummary} LIKE ANY(${keywordPatterns}::text[]))`;
     const queryEmbedding = filter.queryEmbedding;
+    const rankOnly = isRankOnlyQueryEmbedding(queryEmbedding);
     const vecLiteral = formatPgVectorLiteral(queryEmbedding?.vector);
 
     const rows = queryEmbedding && vecLiteral
@@ -606,11 +638,16 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
                  embed_model, embed_version, similarity_score
           FROM platform_shared.company_fact
           CROSS JOIN LATERAL (
-            SELECT CASE WHEN embedding IS NOT NULL
-                   AND embed_model = ${queryEmbedding.model}
-                   AND embed_version = ${queryEmbedding.version}
-                   THEN 1.0 - ((embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024))
+            SELECT CASE WHEN raw_dist IS NOT NULL AND raw_dist <> 'NaN'::double precision
+                   THEN 1.0 - raw_dist
                  END AS similarity_score
+            FROM (
+              SELECT CASE WHEN embedding IS NOT NULL
+                     AND embed_model = ${queryEmbedding.model}
+                     AND embed_version = ${queryEmbedding.version}
+                     THEN (embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024)
+                   END AS raw_dist
+            ) AS dist_calc
           ) AS vector_match
           WHERE health_status = 'live'
             AND operating_status IN ('active', 'unknown')
@@ -620,18 +657,20 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${tradeRoles}::text[] IS NULL OR trade_role = ANY(${tradeRoles}::text[]))
             AND (${excludedTradeRoles}::text[] IS NULL OR NOT (trade_role = ANY(${excludedTradeRoles}::text[])))
             AND (${partnerBrands}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(partner_brands) AS pb WHERE lower(pb) = ANY(${partnerBrands}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(partner_brands) AS pb WHERE ${sqlFoldedText(Prisma.sql`pb`)} = ANY(${partnerBrands}::text[])
             ))
             AND (${certifications}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE ${sqlFoldedText(Prisma.sql`ct`)} = ANY(${certifications}::text[])
             ))
-            AND ${directProductFilter ?? Prisma.sql`(${productTagPatterns}::text[] IS NULL OR ${taggedProduct}
-              OR (${!queryEmbedding.rankOnly} AND similarity_score >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD}))`}
+            AND ${directProductFilter ?? (hasProductTagFilter
+              ? Prisma.sql`(${taggedProduct}
+              OR (${!rankOnly} AND similarity_score >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD}))`
+              : Prisma.sql`TRUE`)}
             AND (${segments}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE ${sqlFoldedText(Prisma.sql`sg`)} = ANY(${segments}::text[])
             ))
-            AND (${keywordPatterns}::text[] IS NULL OR search_text ILIKE ANY(${keywordPatterns}::text[]))
-          ORDER BY similarity_score DESC NULLS LAST, last_verified_at DESC
+            AND ${keywordClause}
+          ORDER BY similarity_score DESC NULLS LAST, last_verified_at DESC, domain ASC
           LIMIT ${limit}
         `
       : await this.reader.$queryRaw<EntityGraphDbRow[]>`
@@ -658,17 +697,17 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${tradeRoles}::text[] IS NULL OR trade_role = ANY(${tradeRoles}::text[]))
             AND (${excludedTradeRoles}::text[] IS NULL OR NOT (trade_role = ANY(${excludedTradeRoles}::text[])))
             AND (${partnerBrands}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(partner_brands) AS pb WHERE lower(pb) = ANY(${partnerBrands}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(partner_brands) AS pb WHERE ${sqlFoldedText(Prisma.sql`pb`)} = ANY(${partnerBrands}::text[])
             ))
             AND (${certifications}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE ${sqlFoldedText(Prisma.sql`ct`)} = ANY(${certifications}::text[])
             ))
-            AND ${directProductFilter ?? Prisma.sql`(${productTagPatterns}::text[] IS NULL OR ${taggedProduct})`}
+            AND ${directProductFilter ?? (hasProductTagFilter ? taggedProduct : Prisma.sql`TRUE`)}
             AND (${segments}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
+              SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE ${sqlFoldedText(Prisma.sql`sg`)} = ANY(${segments}::text[])
             ))
-            AND (${keywordPatterns}::text[] IS NULL OR search_text ILIKE ANY(${keywordPatterns}::text[]))
-          ORDER BY source_trust_tier ASC, last_verified_at DESC
+            AND ${keywordClause}
+          ORDER BY source_trust_tier ASC, last_verified_at DESC, domain ASC
           LIMIT ${limit}
         `;
 

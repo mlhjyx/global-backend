@@ -1,13 +1,17 @@
-import { hasProductTerm } from '../discovery/product-intent';
+import { directProductPhrasePatterns, hasProductTerm } from '../discovery/product-intent';
 import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
   classifyFreshnessTier,
+  EMBEDDING_DIMENSIONS,
   type EntityGraphFact,
 } from './entity-graph-model';
 import {
   extractRecallProductTokens,
+  foldRecallText,
   HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+  isRankOnlyQueryEmbedding,
+  matchesRecallProductToken,
 } from './entity-graph-recall-matching';
 import type {
   EntityGraphGetOptions,
@@ -19,8 +23,16 @@ import type {
 } from './postgres-entity-graph.repository';
 import { applyHealthSuppressionSignal, mergeEntityGraphFacts } from './trust-tier-merge';
 
+function isValidEmbeddingVector(vec: readonly number[] | null | undefined): vec is readonly number[] {
+  return (
+    Array.isArray(vec) &&
+    vec.length === EMBEDDING_DIMENSIONS &&
+    vec.every((v) => typeof v === 'number' && Number.isFinite(v))
+  );
+}
+
 function cosineSimilarity(a: readonly number[], b: readonly number[]): number | null {
-  if (a.length !== b.length || a.length === 0) return null;
+  if (!isValidEmbeddingVector(a) || !isValidEmbeddingVector(b)) return null;
   let dot = 0;
   let normA = 0;
   let normB = 0;
@@ -32,13 +44,38 @@ function cosineSimilarity(a: readonly number[], b: readonly number[]): number | 
     normB += vb * vb;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? Math.max(-1, Math.min(1, dot / denom)) : null;
+  if (!Number.isFinite(denom) || denom <= 0) return null;
+  const sim = dot / denom;
+  return Number.isFinite(sim) ? Math.max(-1, Math.min(1, sim)) : null;
+}
+
+function compareCodePointAsc(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareVerifiedDesc(aIso: string, bIso: string): number {
+  const ta = Date.parse(aIso);
+  const tb = Date.parse(bIso);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+  return 0;
+}
+
+function normalizeFilterValues(values: readonly string[] | undefined, upper = false): string[] {
+  if (!values || values.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    const clean = upper ? raw.normalize('NFKC').trim().toUpperCase() : foldRecallText(raw);
+    if (!clean) continue;
+    out.push(clean);
+  }
+  return out;
 }
 
 function listMatchesAny(haystack: readonly string[], needles: readonly string[] | undefined): boolean {
-  if (!needles || needles.length === 0) return true;
-  const haySet = new Set(haystack.map((s) => s.toLowerCase()));
-  return needles.some((n) => haySet.has(n.toLowerCase()));
+  const normalizedNeedles = normalizeFilterValues(needles);
+  if (normalizedNeedles.length === 0) return true;
+  const haySet = new Set(haystack.map((s) => foldRecallText(s)).filter(Boolean));
+  return normalizedNeedles.some((n) => haySet.has(n));
 }
 
 function matchesFreshnessAndGovernance(
@@ -48,7 +85,7 @@ function matchesFreshnessAndGovernance(
 ): boolean {
   if (fact.healthStatus !== 'live') return false;
   if (fact.operatingStatus !== 'active' && fact.operatingStatus !== 'unknown') return false;
-  if (fact.sanctionsStatus === 'potential_match' || fact.sanctionsStatus === 'confirmed_hit') return false;
+  if (fact.sanctionsStatus !== 'clear' && fact.sanctionsStatus !== 'unscreened') return false;
   const tier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
   if (tier === 'warm' && filter.includeWarm === false) return false;
   if (tier === 'cold' && filter.includeCold !== true) return false;
@@ -56,19 +93,20 @@ function matchesFreshnessAndGovernance(
 }
 
 function searchableFactBlob(fact: EntityGraphFact): string {
-  return [
-    fact.domain,
-    fact.legalName ?? '',
-    ...fact.legalAliases,
-    ...fact.partnerBrands,
-    ...fact.productCategories,
-    ...fact.techSpecTags,
-    ...fact.applicationSegments,
-    ...fact.certifications,
-    fact.websiteSummary ?? '',
-  ]
-    .join(' ')
-    .toLowerCase();
+  return foldRecallText(
+    [
+      fact.domain,
+      fact.legalName ?? '',
+      ...fact.aliasDomains,
+      ...fact.legalAliases,
+      ...fact.partnerBrands,
+      ...fact.productCategories,
+      ...fact.techSpecTags,
+      ...fact.applicationSegments,
+      ...fact.certifications,
+      fact.websiteSummary ?? '',
+    ].join(' '),
+  );
 }
 
 function matchesProductTagsHybrid(
@@ -81,12 +119,12 @@ function matchesProductTagsHybrid(
   if (similarityScore !== null && similarityScore >= HYBRID_VECTOR_SIMILARITY_THRESHOLD) {
     return true;
   }
-  const tagText = [...fact.productCategories, ...fact.techSpecTags].map((s) => s.toLowerCase());
-  if (tokens.some((token) => tagText.some((tag) => tag.includes(token)))) {
+  const tagText = [...fact.productCategories, ...fact.techSpecTags].map((s) => foldRecallText(s));
+  if (tokens.some((token) => tagText.some((tag) => matchesRecallProductToken(tag, token)))) {
     return true;
   }
   const blob = searchableFactBlob(fact);
-  return tokens.some((token) => blob.includes(token));
+  return tokens.some((token) => matchesRecallProductToken(blob, token));
 }
 
 function matchesTaxonomyFilters(
@@ -94,18 +132,24 @@ function matchesTaxonomyFilters(
   filter: EntityGraphRecallFilter,
   similarityScore: number | null,
 ): boolean {
-  if (filter.countries && filter.countries.length > 0) {
-    const set = new Set(filter.countries.map((c) => c.trim().toUpperCase()));
-    if (!fact.country || !set.has(fact.country.toUpperCase())) return false;
+  const countries = normalizeFilterValues(filter.countries, true);
+  if (countries.length > 0) {
+    const set = new Set(countries);
+    if (!fact.country || !set.has(fact.country.trim().toUpperCase())) return false;
   }
-  if (filter.tradeRoles && filter.tradeRoles.length > 0 && !filter.tradeRoles.includes(fact.tradeRole)) {
+  const tradeRoles = normalizeFilterValues(filter.tradeRoles);
+  if (tradeRoles.length > 0 && !tradeRoles.includes(foldRecallText(fact.tradeRole))) {
     return false;
   }
-  if (filter.excludedTradeRoles && filter.excludedTradeRoles.includes(fact.tradeRole)) return false;
+  const excludedTradeRoles = normalizeFilterValues(filter.excludedTradeRoles);
+  if (excludedTradeRoles.length > 0 && excludedTradeRoles.includes(foldRecallText(fact.tradeRole))) {
+    return false;
+  }
   if (!listMatchesAny(fact.partnerBrands, filter.partnerBrands)) return false;
   if (!listMatchesAny(fact.certifications, filter.certifications)) return false;
   const direct = filter.directProductTerms;
-  const productMatches = direct?.length
+  const hasDirectTerms = Boolean(directProductPhrasePatterns(direct));
+  const productMatches = hasDirectTerms && direct
     ? [...fact.productCategories, ...fact.techSpecTags, fact.websiteSummary ?? ''].some(term => hasProductTerm(term, direct))
     : matchesProductTagsHybrid(fact, filter.productTags, similarityScore);
   if (!productMatches) return false;
@@ -114,9 +158,10 @@ function matchesTaxonomyFilters(
 }
 
 function matchesKeywords(fact: EntityGraphFact, keywords: readonly string[] | undefined): boolean {
-  if (!keywords || keywords.length === 0) return true;
+  const normalizedKeywords = normalizeFilterValues(keywords);
+  if (normalizedKeywords.length === 0) return true;
   const blob = searchableFactBlob(fact);
-  return keywords.some((kw) => kw.trim().length > 0 && blob.includes(kw.trim().toLowerCase()));
+  return normalizedKeywords.some((kw) => blob.includes(kw));
 }
 
 function factMatchesRecallFilter(
@@ -213,18 +258,36 @@ export class InMemoryEntityGraphRepository implements EntityGraphRepository {
     const nowMs = filter.nowMs ?? Date.now();
     const limit = Math.min(500, Math.max(1, filter.limit ?? 200));
     const queryEmbedding = filter.queryEmbedding;
+    const hasQueryVector = Boolean(queryEmbedding && isValidEmbeddingVector(queryEmbedding.vector));
     const matched: EntityGraphRecallRow[] = [];
     for (const fact of this.entries.values()) {
-      const similarityScore = queryEmbedding && fact.embedding &&
+      const similarityScore = hasQueryVector && queryEmbedding && fact.embedding &&
         fact.embedModel === queryEmbedding.model && fact.embedVersion === queryEmbedding.version
         ? cosineSimilarity(queryEmbedding.vector, fact.embedding)
         : null;
-      const productSimilarity = queryEmbedding?.rankOnly ? null : similarityScore;
+      const productSimilarity = isRankOnlyQueryEmbedding(queryEmbedding) ? null : similarityScore;
       if (!factMatchesRecallFilter(fact, filter, nowMs, productSimilarity)) continue;
       matched.push({ fact, similarityScore });
     }
+    if (hasQueryVector) {
+      return matched
+        .sort((a, b) => {
+          if (a.similarityScore === null && b.similarityScore !== null) return 1;
+          if (a.similarityScore !== null && b.similarityScore === null) return -1;
+          if (a.similarityScore !== null && b.similarityScore !== null && b.similarityScore !== a.similarityScore) {
+            return b.similarityScore - a.similarityScore;
+          }
+          return compareVerifiedDesc(a.fact.lastVerifiedAt, b.fact.lastVerifiedAt) ||
+            compareCodePointAsc(a.fact.domain, b.fact.domain);
+        })
+        .slice(0, limit);
+    }
     return matched
-      .sort((a, b) => (b.similarityScore ?? -1) - (a.similarityScore ?? -1) || a.fact.domain.localeCompare(b.fact.domain))
+      .sort((a, b) =>
+        a.fact.sourceTrustTier - b.fact.sourceTrustTier ||
+        compareVerifiedDesc(a.fact.lastVerifiedAt, b.fact.lastVerifiedAt) ||
+        compareCodePointAsc(a.fact.domain, b.fact.domain),
+      )
       .slice(0, limit);
   }
 
