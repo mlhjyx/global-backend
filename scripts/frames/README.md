@@ -84,3 +84,16 @@ node scripts/frames/recall-audit.mjs \
 ```
 
 可选参数 `--baseline <上期报告.json>` 输出逐层环比（变化绝对值 `>= 5pp` 标记告警），`--verdicts <裁决.json>`（元素形如 `{ scheme, regNumber, missReason }`）统计漏召原因 Top-5 与未归因条数。
+
+## 批量核对企业登记身份
+
+销售线索和专利持权人需要核对登记号时，可直接查经过复核的本机 SQLite 索引。运行环境需要 Python 3.11 以上和标准库 sqlite3。一次打开一批来源，逐行读写 JSONL，不连接业务库。每行只传两位大写国家代码和企业查询条件。
+
+```sh
+python3 scripts/frames/identity-lookup.py "$REGISTRY_CATALOG" < queries.jsonl > results.jsonl
+```
+
+- 按登记号传 `{"country":"GB","scheme":"gb_crn","regNumber":"00123456"}`，保留前导零。按名称传 `{"country":"GB","name":"Example Ltd"}`，可选指定 scheme。名称只做 NFC、大小写折叠与空白归一。
+- 每行输出 status 和 matches，保留来源、署名、快照日期和内容摘要。登记号命中为 number_found，唯一同名为 name_candidate，多条为 ambiguous，查无结果为 not_found。未收录不代表企业不存在。同名不证明同一法人、集团控制、经营状态或采购意向。输出不自动改写记录或授予联系许可。
+- 运维管理独立只读目录。清单是以 scheme 为键的 JSON 对象，每项含 directory（不可变版本目录）、snapshot（日期）、source（HTTPS 数据集地址）、attribution（含必要署名）、sha256（索引输入摘要）、indexSha256（索引文件摘要）、checked 和 correct（按登记表完成独立复核后的抽查数与正确数）。只发布完成抽查的版本，先校验再原子替换清单，回退时切回原清单。不得用查询输入指定索引路径或自行填报抽查结果。
+- 每个目录下 companies.sqlite 的 metadata(k,v) 保存 input_sha256，company 表提供 country、scheme、reg_number、legal_name、legal_form、city、name_key，主键为 (scheme,reg_number)，按 (country,name_key) 建索引。运行前核对两个摘要及抽查数，拒绝未发布的登记体系。批处理中途报错时丢弃部分输出，修正输入后重跑。
