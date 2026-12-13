@@ -86,6 +86,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 1. **拉取**：调用 `GET /events` 按游标拉取待处理事件，按 `event_id` 幂等落入消费方收件箱（at-least-once 语义，重复送达必须安全忽略）。
 2. **按版本解析**：根据 `schema_version` 解析 payload。当前 `LeadQualified` 生产者写入 [v2](events/payloads/lead-qualified.v2.schema.json)，消费端需保留对历史 [v1](events/payloads/lead-qualified.v1.schema.json) 的兼容读取。
+   - v2 可选字段 `discovery_source_ref` 仅指本次评分对应发现运行内该企业的首个来源。核对工作空间、画像、企业、运行和评分时点后写入运行编号、来源代码、查询序号和记录下标。缺失表示没有可靠引用，不能推断为自然获客、零贡献或最近一次发现。消费者先兼容此字段，生产者后启用。历史快照不重写。
 3. **持久入箱后确认**。SaaS 对新入箱的待处理事件先尝试投影，再按页调用 `POST /events/ack`。同空间重复件和已入箱的隔离件也可确认，归属无法确认的事件不 ACK。ACK 失败保留游标以便重拉。查 `GET /events/{eventId}/ack-status` 只能确认投递进度。交付须按空间和事件核对 SaaS 的 `event_inbox.projection_status`（`PENDING` 待处理、`QUARANTINED` 隔离、空值无投影证明），即使 `APPLIED` 也需另查合格线索、跟进挂接和实际可见性。
 4. **可选 Webhook 推送**：启用推送通道时，按 [WEBHOOK.md](events/WEBHOOK.md) 校验 HMAC 签名和时间戳窗口。
 

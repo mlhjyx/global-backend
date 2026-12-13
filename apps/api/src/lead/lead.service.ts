@@ -1,3 +1,4 @@
+import { lookupDiscoverySource } from './discovery-source-ref';
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import { loadManufacturerProofExpiries } from './manufacturer-proof-validity';
 import {
@@ -886,7 +887,9 @@ export class LeadService {
           },
           validUntil: computeValidUntil(evidence, effectiveCompany.attributes, manufacturerProofExpiresAt),
         });
+        const discoverySourceRef = await lookupDiscoverySource(tx, lead, leadCandidateBatchRef(lead.scoreDetail));
         const snapshot = buildLeadQualifiedSnapshot({
+          discoverySourceRef,
           lead,
           humanRejected,
           company: effectiveCompany,

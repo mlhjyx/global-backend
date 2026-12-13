@@ -1,3 +1,4 @@
+import { validDiscoverySource } from '../lead/discovery-source-ref';
 import { MEMORY_OUTREACH_OUTCOME_EVENT } from '../memory/memory.contracts';
 import { DELIVERY_CHANNEL_STATUSES, isCompanyChannelUrl, isCompanyProfile, validCompanyChannelValue } from '../lead/company-channel-delivery';
 import { hasVersionedDiscoveryCompletion, matchesDiscoveryCompletionV3 } from '../runtime/discovery-completion-contract';
@@ -163,6 +164,8 @@ export function matchesLeadQualifiedPayload(ev: PayloadEvent): boolean {
     payload &&
       (ev.schemaVersion === 1 || ev.schemaVersion === 2) &&
       hasRequiredKeys(payload, LEAD_QUALIFIED_REQUIRED) &&
+      (payload.discovery_source_ref === undefined ||
+        (ev.schemaVersion === 2 && validDiscoverySource(payload.discovery_source_ref, payload.candidate_batch_ref))) &&
       payload.snapshot_version === ev.schemaVersion &&
       payload.workspace_id === ev.workspaceId &&
       typeof payload.lead_id === "string" &&
