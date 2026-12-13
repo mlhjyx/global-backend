@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Verifies that runtime service principals connect cleanly with exact
 # NOSUPERUSER/NOBYPASSRLS/single-group-membership invariants and that
-# app_user has zero write/delete/truncate privileges on the 16 public + up to 9 patent
+# app_user has zero write/delete/truncate privileges on the 16 public + up to 10 patent
 # un-RLS'd platform tables (gracefully reporting skip when run pre-migration).
 
 for var in OUTBOX_RELAY_DATABASE_URL MEMORY_OUTBOX_DATABASE_URL CUSTOMER_WORKER_OPS_DATABASE_URL; do
@@ -160,6 +160,7 @@ DECLARE
   schema_owner_oid OID;
   writer_rec pg_roles%ROWTYPE;
   research_migration_applied BOOLEAN := false;
+  recall_migration_applied BOOLEAN := false;
 BEGIN
   SELECT n.nspowner INTO STRICT schema_owner_oid
   FROM pg_namespace n
@@ -202,26 +203,41 @@ BEGIN
         AND finished_at IS NOT NULL
         AND rolled_back_at IS NULL
     ) INTO research_migration_applied;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM public._prisma_migrations
+      WHERE migration_name = '20261214040000_patent_corporate_recall_slice'
+        AND finished_at IS NOT NULL
+        AND rolled_back_at IS NULL
+    ) INTO recall_migration_applied;
   END IF;
 
   IF research_migration_applied AND to_regclass('patent.publication_research') IS NULL THEN
     RAISE EXCEPTION 'PATENT_PUBLICATION_RESEARCH_MISSING_POST_MIGRATION';
   END IF;
 
+  IF recall_migration_applied AND to_regclass('patent.corporate_publication_recall') IS NULL THEN
+    RAISE EXCEPTION 'PATENT_CORPORATE_PUBLICATION_RECALL_MISSING_POST_MIGRATION';
+  END IF;
+
   FOR tbl_spec IN
     SELECT * FROM (VALUES
-      ('patent.assignee_dict',        'u'::"char"),
-      ('patent.benchmark_anchor',     'u'::"char"),
-      ('patent.citation_edge',        'u'::"char"),
-      ('patent.data_generation',      'u'::"char"),
-      ('patent.publication',          'u'::"char"),
-      ('patent.publication_assignee', 'u'::"char"),
-      ('patent.publication_inventor', 'u'::"char"),
-      ('patent.publication_research', 'u'::"char"),
-      ('patent.sync_run',             'p'::"char")
+      ('patent.assignee_dict',                'u'::"char"),
+      ('patent.benchmark_anchor',             'u'::"char"),
+      ('patent.citation_edge',                'u'::"char"),
+      ('patent.corporate_publication_recall', 'u'::"char"),
+      ('patent.data_generation',              'u'::"char"),
+      ('patent.publication',                  'u'::"char"),
+      ('patent.publication_assignee',         'u'::"char"),
+      ('patent.publication_inventor',         'u'::"char"),
+      ('patent.publication_research',         'u'::"char"),
+      ('patent.sync_run',                     'p'::"char")
     ) AS s(tbl_name, expected_persistence)
-    WHERE s.tbl_name <> 'patent.publication_research'
-       OR to_regclass('patent.publication_research') IS NOT NULL
+    WHERE (s.tbl_name <> 'patent.publication_research'
+           OR to_regclass('patent.publication_research') IS NOT NULL)
+      AND (s.tbl_name <> 'patent.corporate_publication_recall'
+           OR to_regclass('patent.corporate_publication_recall') IS NOT NULL)
   LOOP
     tbl_oid := tbl_spec.tbl_name::regclass;
     SELECT c.relowner, c.relpersistence

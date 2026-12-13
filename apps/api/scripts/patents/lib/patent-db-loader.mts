@@ -1242,7 +1242,22 @@ export interface LoadSnapshotsSummary {
   readonly shellsPenetrated: number;
   readonly shellsUnresolved: number;
   readonly staleRunsClosed: number;
+  readonly corporateRecallRowsBuilt?: number;
   readonly perfMetrics?: LoadSnapshotsPerfMetrics;
+}
+
+export interface RefreshCorporateRecallSliceOptions {
+  readonly db: PrismaClient;
+  readonly lockDatabaseUrl?: string | null;
+  readonly executedBy?: string;
+}
+
+export interface RefreshCorporateRecallSliceSummary {
+  readonly syncRunId: string;
+  readonly snapshotTag: string;
+  readonly corporateRecallRowsBuilt: number;
+  readonly staleRunsClosed: number;
+  readonly durationMs: number;
 }
 
 function safeJsonParseArray<T>(raw: unknown): T[] {
@@ -1931,6 +1946,381 @@ async function hasPublicationPctNumberColumn(db: PrismaClient): Promise<boolean>
     ) AS present
   `);
   return Boolean(rows[0]?.present);
+}
+
+const CORPORATE_RECALL_INDEX_NAMES: ReadonlySet<string> = new Set([
+  'corporate_publication_recall_country_idx',
+  'corporate_publication_recall_prefixes_gin_idx',
+]);
+
+async function hasCorporatePublicationRecallSchema(db: PrismaClient): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ present: boolean }>>(Prisma.sql`
+    SELECT (
+      to_regclass('patent.corporate_publication_recall') IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM pg_attribute a
+        WHERE a.attrelid = to_regclass('patent.data_generation')
+          AND a.attname = 'recall_ready_sync_run_id'
+          AND NOT a.attisdropped
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM pg_attribute a
+        WHERE a.attrelid = to_regclass('patent.data_generation')
+          AND a.attname = 'recall_published_at'
+          AND NOT a.attisdropped
+      )
+    ) AS present
+  `);
+  return Boolean(rows[0]?.present);
+}
+
+async function dropCorporateRecallIndexes(db: PrismaClient): Promise<void> {
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '15s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      await assertPatentImportFence(tx);
+      await tx.$executeRaw(
+        Prisma.sql`DROP INDEX IF EXISTS patent.corporate_publication_recall_country_idx`,
+      );
+      await tx.$executeRaw(
+        Prisma.sql`DROP INDEX IF EXISTS patent.corporate_publication_recall_prefixes_gin_idx`,
+      );
+    },
+    { maxWait: 15_000, timeout: 90_000 },
+  );
+}
+
+async function ensureCorporateRecallIndexes(
+  db: PrismaClient,
+  lockTimeoutSec = 30,
+): Promise<void> {
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(
+        Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutSec}s`}, true)`,
+      );
+      await assertPatentImportFence(tx);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '3600s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL maintenance_work_mem = '256MB'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL max_parallel_maintenance_workers = 0`);
+      await tx.$executeRaw(Prisma.sql`
+        CREATE INDEX IF NOT EXISTS corporate_publication_recall_country_idx
+          ON patent.corporate_publication_recall (effective_country)
+      `);
+      await tx.$executeRaw(Prisma.sql`
+        CREATE INDEX IF NOT EXISTS corporate_publication_recall_prefixes_gin_idx
+          ON patent.corporate_publication_recall USING gin (all_prefixes)
+          WITH (fastupdate = off)
+      `);
+    },
+    { maxWait: 15_000, timeout: 3_600_000 },
+  );
+}
+
+async function rebuildCorporatePublicationRecallSlice(opts: {
+  readonly db: PrismaClient;
+  readonly lockDatabaseUrl?: string | null;
+  readonly activeSyncId: string | null;
+  readonly advisoryLock: PatentImportAdvisoryLockHandle;
+}): Promise<number> {
+  const { db, lockDatabaseUrl, activeSyncId, advisoryLock } = opts;
+  const hbKeeper = await startOutOfBandHeartbeat(db, lockDatabaseUrl, activeSyncId);
+  try {
+    await dropCorporateRecallIndexes(db);
+
+    const insertedRows = await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        // singleWorker=true 已设定 work_mem='32MB'、maintenance_work_mem='256MB'、max_parallel_workers_per_gather='0'
+        // （严守 2 GiB 容器与 64 MiB /dev/shm 红线）；此处仅补充禁用大连接嵌套循环。
+        await tx.$executeRaw(Prisma.sql`SELECT set_config('enable_nestloop', 'off', true)`);
+        await tx.$executeRaw(Prisma.sql`TRUNCATE TABLE patent.corporate_publication_recall`);
+        const affected = await tx.$executeRaw(Prisma.sql`
+          INSERT INTO patent.corporate_publication_recall (
+            effective_country,
+            assignee_dict_id,
+            assignee_seq,
+            recent_pub_count,
+            pa_filing_date,
+            pa_publication_date,
+            pub_filing_date,
+            pub_publication_date,
+            publication_number,
+            family_key,
+            all_prefixes
+          )
+          SELECT
+            s.effective_country,
+            s.assignee_dict_id,
+            s.assignee_seq,
+            s.recent_pub_count,
+            s.pa_filing_date,
+            s.pa_publication_date,
+            s.pub_filing_date,
+            s.pub_publication_date,
+            s.publication_number,
+            s.family_key,
+            s.all_prefixes
+          FROM (
+            SELECT
+              COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
+              pa.assignee_dict_id,
+              pa.assignee_seq,
+              d.recent_pub_count,
+              pa.filing_date AS pa_filing_date,
+              pa.publication_date AS pa_publication_date,
+              p.filing_date AS pub_filing_date,
+              p.publication_date AS pub_publication_date,
+              pa.publication_number,
+              COALESCE(NULLIF(btrim(p.family_id), ''), pa.publication_number) AS family_key,
+              ARRAY(
+                SELECT DISTINCT pref
+                FROM unnest(p.cpc_prefixes || p.ipc_prefixes) AS pref
+                WHERE pref IS NOT NULL AND pref <> ''
+                ORDER BY pref
+              ) AS all_prefixes
+            FROM patent.publication_assignee pa
+            JOIN patent.assignee_dict d
+              ON d.id = pa.assignee_dict_id
+            JOIN patent.publication p
+              ON p.publication_number = pa.publication_number
+            WHERE d.entity_kind IN ('corporate', 'ip_holding_shell')
+              AND d.is_natural_person = false
+              AND d.shell_unresolved = false
+              AND COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) ~ '^[A-Z]{2,4}$'
+              AND (cardinality(p.cpc_prefixes) > 0 OR cardinality(p.ipc_prefixes) > 0)
+          ) s
+          WHERE cardinality(s.all_prefixes) > 0
+          ORDER BY
+            s.effective_country ASC,
+            s.assignee_dict_id ASC,
+            s.pa_filing_date DESC NULLS LAST,
+            s.pa_publication_date DESC NULLS LAST,
+            s.publication_number DESC,
+            s.assignee_seq ASC
+        `);
+        return Number(affected);
+      },
+      { timeoutMs: 3_600_000, singleWorker: true },
+    );
+
+    await ensureCorporateRecallIndexes(db, 30);
+    await hbKeeper.pulseNow();
+    await advisoryLock.vacuum(
+      Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0) patent.corporate_publication_recall`,
+    );
+    await runOwnerTableAnalyze(
+      db,
+      Prisma.sql`ANALYZE patent.corporate_publication_recall`,
+    );
+
+    const idxVerify = await db.$queryRaw<Array<{ valid_cnt: number }>>(Prisma.sql`
+      SELECT COUNT(*)::int AS valid_cnt
+      FROM pg_index ix
+      JOIN pg_class i ON i.oid = ix.indexrelid
+      WHERE ix.indrelid = 'patent.corporate_publication_recall'::regclass
+        AND ix.indisvalid
+        AND i.relname IN (
+          'corporate_publication_recall_country_idx',
+          'corporate_publication_recall_prefixes_gin_idx'
+        )
+    `);
+    if ((idxVerify[0]?.valid_cnt ?? 0) !== 2) {
+      throw new Error(
+        `PATENT_CORPORATE_RECALL_INDEXES_INVALID: expected 2 valid indexes on patent.corporate_publication_recall, got ${idxVerify[0]?.valid_cnt ?? 0}`,
+      );
+    }
+
+    return insertedRows;
+  } finally {
+    await hbKeeper.stop();
+  }
+}
+
+/**
+ * 独立受导入锁保护的离线窄切片刷新入口（供纯 DDL 迁移落地后或增量导入完成后按需构建/刷新）：
+ *  1) 复用 `acquirePatentImportAdvisoryLock` 独占 `(PATE, FENC)/(PATE, LOAD)`，与在途重建/增量/研究同步互斥；
+ *  2) 先将 `data_generation.recall_ready_sync_run_id` 置为 `NULL` 提交，使在线读侧无锁切回基表回退路径；
+ *  3) 按 `work_mem='32MB'`、`max_parallel_workers_per_gather='0'`、`enable_nestloop='off'` 聚簇重灌，
+ *     重建 2 座紧凑索引并执行 `VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0)` 与 `ANALYZE`；
+ *  4) 仅在 `data_generation.sync_run_id` 未变时原子绑定 `recall_ready_sync_run_id` 与 `recall_published_at`。
+ */
+export async function refreshCorporatePublicationRecallSlice(
+  opts: RefreshCorporateRecallSliceOptions,
+): Promise<RefreshCorporateRecallSliceSummary> {
+  const { db } = opts;
+  const startedMs = Date.now();
+  const executedBy = sanitizeExecutedBy(opts.executedBy ?? 'recall-slice-refresh-cli');
+
+  const connInfo = await db.$queryRaw<
+    Array<{
+      session_user: string;
+      can_set_writer: boolean;
+      can_manage_ddl: boolean;
+    }>
+  >(Prisma.sql`
+    SELECT
+      session_user::text AS session_user,
+      (
+        pg_has_role(session_user, 'patent_import_writer', 'USAGE')
+        OR (SELECT rolsuper FROM pg_roles WHERE rolname = session_user)
+      ) AS can_set_writer,
+      (
+        (SELECT rolsuper FROM pg_roles WHERE rolname = session_user)
+        OR (
+          pg_has_role(session_user, (SELECT relowner FROM pg_class WHERE oid = 'patent.publication'::regclass), 'USAGE')
+          AND pg_has_role(session_user, (SELECT nspowner FROM pg_namespace WHERE nspname = 'patent'), 'USAGE')
+        )
+      ) AS can_manage_ddl
+  `);
+  if (!connInfo[0] || connInfo[0].session_user === 'app_user' || !connInfo[0].can_set_writer) {
+    throw new Error(
+      `PATENT_IMPORT_PRINCIPAL_CANNOT_ASSUME_WRITER: session_user=${connInfo[0]?.session_user ?? 'unknown'}`,
+    );
+  }
+  if (!connInfo[0].can_manage_ddl) {
+    throw new Error(
+      `PATENT_IMPORT_PRINCIPAL_CANNOT_MANAGE_INDEXES: recall slice refresh requires patent schema/table owner or superuser (session_user=${connInfo[0].session_user})`,
+    );
+  }
+  if (!(await hasCorporatePublicationRecallSchema(db))) {
+    throw new Error(
+      'PATENT_CORPORATE_RECALL_SCHEMA_MISSING: apply migration 20261214040000_patent_corporate_recall_slice before refreshing recall slice',
+    );
+  }
+
+  const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
+  try {
+    return await patentImportFenceStorage.run(advisoryLock.fence, async () => {
+      const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
+
+      const readyRows = await db.$queryRaw<
+        Array<{
+          ready_ok: boolean;
+          sync_run_id: string | null;
+          snapshot_tag: string | null;
+        }>
+      >(Prisma.sql`
+        WITH latest_ready_run AS (
+          SELECT id, finished_at, snapshot_tag
+          FROM patent.sync_run
+          WHERE status = 'SUCCEEDED' AND data_ready = true
+          ORDER BY finished_at DESC NULLS LAST, started_at DESC
+          LIMIT 1
+        ),
+        active_mutating_run AS (
+          SELECT id
+          FROM patent.sync_run
+          WHERE status IN ('RUNNING', 'REBUILDING')
+            AND job_kind IN ('INITIAL_FULL', 'PARQUET_REBUILD', 'MONTHLY_INCREMENTAL')
+            AND heartbeat_at >= clock_timestamp() - interval '30 minutes'
+          LIMIT 1
+        ),
+        valid_sentinel AS (
+          SELECT g.sync_run_id::text AS sync_run_id, g.snapshot_tag
+          FROM patent.data_generation g
+          JOIN latest_ready_run r ON r.id = g.sync_run_id
+          WHERE g.singleton = true
+            AND g.snapshot_tag = r.snapshot_tag
+            AND btrim(g.snapshot_tag) <> ''
+            AND r.finished_at IS NOT NULL
+        ),
+        base_tables_nonempty AS (
+          SELECT (
+            EXISTS (SELECT 1 FROM patent.publication LIMIT 1)
+            AND EXISTS (SELECT 1 FROM patent.publication_assignee LIMIT 1)
+            AND EXISTS (SELECT 1 FROM patent.publication_inventor LIMIT 1)
+            AND EXISTS (SELECT 1 FROM patent.assignee_dict LIMIT 1)
+            AND EXISTS (SELECT 1 FROM patent.citation_edge LIMIT 1)
+            AND EXISTS (SELECT 1 FROM patent.benchmark_anchor LIMIT 1)
+          ) AS ok
+        )
+        SELECT
+          (
+            NOT EXISTS (SELECT 1 FROM active_mutating_run)
+            AND EXISTS (SELECT 1 FROM valid_sentinel)
+            AND (SELECT ok FROM base_tables_nonempty)
+          ) AS ready_ok,
+          (SELECT sync_run_id FROM valid_sentinel LIMIT 1) AS sync_run_id,
+          (SELECT snapshot_tag FROM valid_sentinel LIMIT 1) AS snapshot_tag
+      `);
+
+      const targetSyncRunId = readyRows[0]?.sync_run_id ?? null;
+      const targetSnapshotTag = readyRows[0]?.snapshot_tag ?? null;
+      if (!readyRows[0]?.ready_ok || !targetSyncRunId || !targetSnapshotTag) {
+        throw new Error(
+          'PATENT_CORPORATE_RECALL_SOURCE_NOT_READY: base patent subset must be in a valid READY state without active mutating runs before refreshing corporate_publication_recall',
+        );
+      }
+
+      // 先解绑代次并提交，确保在线读侧在窄片删建索引与 TRUNCATE 期间全部无锁走基表回退路径
+      await runAsPatentImportWriter(db, async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.data_generation
+          SET recall_ready_sync_run_id = NULL,
+              recall_published_at = NULL
+          WHERE singleton = true
+            AND (recall_ready_sync_run_id IS NOT NULL OR recall_published_at IS NOT NULL)
+        `);
+      });
+
+      let corporateRecallRowsBuilt = 0;
+      try {
+        corporateRecallRowsBuilt = await rebuildCorporatePublicationRecallSlice({
+          db,
+          lockDatabaseUrl: opts.lockDatabaseUrl,
+          activeSyncId: null,
+          advisoryLock,
+        });
+      } catch (buildErr) {
+        if (!advisoryLock.fence.lost) {
+          await runAsPatentImportWriter(db, async (tx) => {
+            await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '5s'`);
+            await tx.$executeRaw(Prisma.sql`
+              UPDATE patent.data_generation
+              SET recall_ready_sync_run_id = NULL,
+                  recall_published_at = NULL
+              WHERE singleton = true
+            `);
+            await tx.$executeRaw(Prisma.sql`TRUNCATE TABLE patent.corporate_publication_recall`);
+          }).catch(() => undefined);
+          await ensureCorporateRecallIndexes(db, 5).catch(() => undefined);
+        }
+        throw buildErr;
+      }
+
+      await runAsPatentImportWriter(db, async (tx) => {
+        const updated = await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.data_generation
+          SET recall_ready_sync_run_id = ${targetSyncRunId}::uuid,
+              recall_published_at = clock_timestamp()
+          WHERE singleton = true
+            AND sync_run_id = ${targetSyncRunId}::uuid
+            AND snapshot_tag = ${targetSnapshotTag}
+        `);
+        if (Number(updated) !== 1) {
+          await tx.$executeRaw(Prisma.sql`TRUNCATE TABLE patent.corporate_publication_recall`);
+          throw new Error(
+            `PATENT_CORPORATE_RECALL_GENERATION_CHANGED: data_generation changed during slice refresh (expected sync_run_id=${targetSyncRunId})`,
+          );
+        }
+      });
+      await runOwnerTableAnalyze(db, Prisma.sql`ANALYZE patent.data_generation`);
+
+      return {
+        syncRunId: targetSyncRunId,
+        snapshotTag: targetSnapshotTag,
+        corporateRecallRowsBuilt,
+        staleRunsClosed,
+        durationMs: Date.now() - startedMs,
+      };
+    });
+  } finally {
+    await advisoryLock.release();
+  }
 }
 
 export function getFilteredBaselineSecondaryIndexes(
@@ -5441,6 +5831,8 @@ export async function loadSnapshotsIntoDatabase(
   // 3. 先收口历史超时孤儿行，抓取/恢复目标二级索引清单与 autovacuum 设置清单并持久化进 sync_run.notes
   const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
   const pctNumberPresent = await hasPublicationPctNumberColumn(db);
+  const corporateRecallSchemaPresent = await hasCorporatePublicationRecallSchema(db);
+  const canManageDdl = Boolean(connInfo[0]?.can_manage_ddl);
   const resolvedIndexPlan = await resolveTargetSecondaryIndexes(
     db,
     opts.existingSyncRunId ?? null,
@@ -5449,8 +5841,10 @@ export async function loadSnapshotsIntoDatabase(
   );
   const targetSecondaryIndexes = resolvedIndexPlan.targetIndexes;
 
-  // S3 启动预检：开跑前（TRUNCATE 之前）即拦截受管表上不会被本次重建清理的无效索引，避免装载数小时后在发布前才报错
-  const managedStartupArray = [...MANAGED_PATENT_DATA_TABLE_LIST];
+  // S3 启动预检：开跑前（TRUNCATE 之前）即拦截受管表（及企业召回窄片表）上不会被本次重建清理的无效索引
+  const managedStartupArray = corporateRecallSchemaPresent
+    ? [...MANAGED_PATENT_DATA_TABLE_LIST, 'corporate_publication_recall']
+    : [...MANAGED_PATENT_DATA_TABLE_LIST];
   const startupInvalidRows = await db.$queryRaw<
     Array<{ tablename: string; indexname: string }>
   >(Prisma.sql`
@@ -5469,7 +5863,9 @@ export async function loadSnapshotsIntoDatabase(
   if (startupInvalidRows.length > 0) {
     const targetNameSet = new Set(targetSecondaryIndexes.map((s) => s.indexname));
     const blockingInvalid = opts.clearsUnloggedData
-      ? startupInvalidRows.filter((r) => !targetNameSet.has(r.indexname))
+      ? startupInvalidRows.filter(
+          (r) => !targetNameSet.has(r.indexname) && !CORPORATE_RECALL_INDEX_NAMES.has(r.indexname),
+        )
       : startupInvalidRows;
     if (blockingInvalid.length > 0) {
       throw new Error(
@@ -5592,6 +5988,9 @@ export async function loadSnapshotsIntoDatabase(
 
     if (opts.clearsUnloggedData) {
       await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+      if (corporateRecallSchemaPresent) {
+        await tx.$executeRaw(Prisma.sql`TRUNCATE TABLE patent.corporate_publication_recall`);
+      }
       await tx.$executeRaw(Prisma.sql`
         TRUNCATE TABLE
           patent.publication_inventor,
@@ -5604,6 +6003,16 @@ export async function loadSnapshotsIntoDatabase(
       await tx.$executeRaw(
         Prisma.sql`SELECT setval('patent.assignee_dict_id_seq', 1, false)`,
       );
+    } else if (corporateRecallSchemaPresent) {
+      // P0-2：增量模式在改写任何基表前立刻解绑 recall_ready_sync_run_id（零在线删索引、零 TRUNCATE 长排他锁），
+      // 在线读侧自动走基表回退查询，彻底防止 Steps 4~8 期间或失败后读到与基表分叉的旧代窄片。
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE patent.data_generation
+        SET recall_ready_sync_run_id = NULL,
+            recall_published_at = NULL
+        WHERE singleton = true
+          AND (recall_ready_sync_run_id IS NOT NULL OR recall_published_at IS NOT NULL)
+      `);
     }
   });
 
@@ -8290,6 +8699,26 @@ export async function loadSnapshotsIntoDatabase(
     }
     stepDurationsMs.vacuum_and_analyze = Date.now() - step9StartMs;
 
+    let corporateRecallRowsBuilt: number | undefined;
+    if (opts.clearsUnloggedData && corporateRecallSchemaPresent) {
+      const recallStartMs = Date.now();
+      corporateRecallRowsBuilt = await rebuildCorporatePublicationRecallSlice({
+        db,
+        lockDatabaseUrl: opts.lockDatabaseUrl,
+        activeSyncId,
+        advisoryLock,
+      });
+      stepDurationsMs.build_corporate_recall_slice = Date.now() - recallStartMs;
+      await refreshSyncRunHeartbeat(db, activeSyncId);
+      lastHeartbeatMs = Date.now();
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'build_corporate_recall_slice',
+        rowsBuilt: corporateRecallRowsBuilt,
+        durationSec: Number((stepDurationsMs.build_corporate_recall_slice / 1000).toFixed(2)),
+      });
+    }
+
     if (opts.clearsUnloggedData) {
       const avRestoreStartMs = Date.now();
       await restoreAutovacuumSettingsStrict(db, targetAutovacuumSettings, 30);
@@ -8483,10 +8912,31 @@ export async function loadSnapshotsIntoDatabase(
         `);
       }
       await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
-      await tx.$executeRaw(Prisma.sql`
-        INSERT INTO patent.data_generation (singleton, sync_run_id, snapshot_tag, published_at)
-        VALUES (true, ${activeSyncId}::uuid, ${opts.snapshotTag}, clock_timestamp())
-      `);
+      if (opts.clearsUnloggedData && corporateRecallSchemaPresent) {
+        await tx.$executeRaw(Prisma.sql`
+          INSERT INTO patent.data_generation (
+            singleton,
+            sync_run_id,
+            recall_ready_sync_run_id,
+            recall_published_at,
+            snapshot_tag,
+            published_at
+          )
+          VALUES (
+            true,
+            ${activeSyncId}::uuid,
+            ${activeSyncId}::uuid,
+            clock_timestamp(),
+            ${opts.snapshotTag},
+            clock_timestamp()
+          )
+        `);
+      } else {
+        await tx.$executeRaw(Prisma.sql`
+          INSERT INTO patent.data_generation (singleton, sync_run_id, snapshot_tag, published_at)
+          VALUES (true, ${activeSyncId}::uuid, ${opts.snapshotTag}, clock_timestamp())
+        `);
+      }
       if (succeededNotes !== undefined) {
         await tx.$executeRaw(Prisma.sql`
           UPDATE patent.sync_run
@@ -8569,6 +9019,7 @@ export async function loadSnapshotsIntoDatabase(
       shellsPenetrated,
       shellsUnresolved,
       staleRunsClosed,
+      ...(corporateRecallRowsBuilt !== undefined ? { corporateRecallRowsBuilt } : {}),
       perfMetrics,
     };
   } catch (err) {
@@ -8594,6 +9045,11 @@ export async function loadSnapshotsIntoDatabase(
             `);
             if (latestCheck[0]?.is_latest) {
               await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+              if (corporateRecallSchemaPresent) {
+                await tx.$executeRaw(
+                  Prisma.sql`TRUNCATE TABLE patent.corporate_publication_recall`,
+                );
+              }
               await tx.$executeRaw(Prisma.sql`
                 TRUNCATE TABLE
                   patent.publication_inventor,
@@ -8700,6 +9156,15 @@ export async function loadSnapshotsIntoDatabase(
         failedNotes = formatSyncRunNotesWithManifests(baseNotes, {
           indexManifest: indexManifestForFailure,
           autovacuumManifest: avManifestForFailure,
+        });
+      }
+      if (!advisoryLock.fence.lost && corporateRecallSchemaPresent && canManageDdl) {
+        await ensureCorporateRecallIndexes(db, 5).catch((recallIdxErr) => {
+          if (patentImportFenceStorage.getStore()?.lost) throw recallIdxErr;
+          const recallIdxMsg = (
+            recallIdxErr instanceof Error ? recallIdxErr.message : String(recallIdxErr)
+          ).slice(0, 240);
+          cleanupDiagParts.push(`CLEANUP_RECALL_INDEX_RESTORE_FAILED: ${recallIdxMsg}`);
         });
       }
     } catch (cleanupError) {
