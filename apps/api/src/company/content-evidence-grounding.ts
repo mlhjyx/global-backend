@@ -568,11 +568,19 @@ export function reviewContentText(input: {
   // a number, never another number in the surrounding evidence excerpt.
   const factsByModel = new Map(input.activeFacts.map(fact => {
     const codes = extractModelCodes(fact.statement);
-    if (codes.size === 0 && fact.offeringId) {
+    const quantities = extractMultilingualQuantities(fact.statement);
+    // A range without a model cannot establish which value belongs to the selected model.
+    const values = new Map<string, number>();
+    const multipleValues = quantities.some(q => {
+      const prior = values.get(q.dimension);
+      values.set(q.dimension, q.value);
+      return prior !== undefined && prior !== q.value;
+    });
+    if (codes.size === 0 && fact.offeringId && !multipleValues) {
       const product = input.selectedOfferings.find(row => row.id === fact.offeringId);
       for (const code of product?.modelCodes ?? []) codes.add(code);
     }
-    return [fact.id, { codes, quantities: extractMultilingualQuantities(fact.statement) }];
+    return [fact.id, { codes, quantities }];
   }));
   const allowedCerts = new Set<string>();
   const activePhraseSet = new Set<string>();

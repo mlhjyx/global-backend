@@ -104,14 +104,99 @@ function splitLongText(text: string): string[] {
 }
 
 const TABLE_SEPARATOR_RE = /^\|[\s:|-]+\|?$/;
+const SUBHEADER_MODEL_LABEL_RE =
+  /^(?:model|models|type|types|parameter|parameters|item|spec|specification|unit|units|型号|产品型号|机型|参数|技术参数|单位)$/iu;
+const UNIT_SUBHEADER_LABEL_RE = /^(?:unit|units|uom|单位|einheit|unit[ée])$/iu;
+const PURE_NUMERIC_TABLE_CELL_RE =
+  /^[-−+±]?(?:\d{1,3}(?:[,\s\u00A0\u2007\u2009\u202F]\d{3})+|\d+)(?:[.,]\d+)?(?:\s*(?:[~–—\-/×x*]|to|至|到)\s*[-−+±]?(?:\d{1,3}(?:[,\s\u00A0\u2007\u2009\u202F]\d{3})+|\d+)(?:[.,]\d+)?)*$/iu;
+const QTY_TABLE_CELL_RE =
+  /\d\s*(?:W|kW|MW|GW|Wp|kWp|V|VAC|VDC|kV|mV|A|mA|kA|Hz|kHz|MHz|mm|cm|m|km|kg|g|mg|ton(?:ne)?s?|RPM|rpm|r\/min|bar|mbar|Pa|kPa|MPa|psi|°C|℃|°F|℉|%|％|dB(?:\(A\))?|dBA|L\/min|L\/h|m³\/h|m3\/h|kVA|VA|HP|hp|kWh|MWh|Wh|N[·.-]?m|Nm|hours?|hrs?|mins?|sec|days?|weeks?|months?|years?)\b/iu;
 
-/** 超长表格按行切到 MAX_CHARS 内，每段重复表头以保持语义自洽；短表格保持原子。 */
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/u, '').replace(/\|$/u, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function isUnitSubHeaderRow(expectedColCount: number, line: string): boolean {
+  const bodyCells = splitTableCells(line);
+  if (expectedColCount < 2 || bodyCells.length !== expectedColCount) return false;
+  const firstBodyCell = bodyCells[0] ?? '';
+  if (firstBodyCell !== '' && !UNIT_SUBHEADER_LABEL_RE.test(firstBodyCell)) return false;
+  const tailCells = bodyCells.slice(1).filter((c) => c !== '' && !/^[-—–/]+$/u.test(c));
+  if (tailCells.length === 0) return false;
+  return tailCells.every(
+    (c) =>
+      c.length <= 24 &&
+      !PURE_NUMERIC_TABLE_CELL_RE.test(c) &&
+      !QTY_TABLE_CELL_RE.test(c) &&
+      !/\d{2,}/u.test(c) &&
+      !/[A-Za-z]-\d/u.test(c) &&
+      /[A-Za-z°℃℉%％µμΩ\u4e00-\u9fff]/u.test(c) &&
+      /^[A-Za-z°℃℉%％µμΩ/·²³⁻¹⁰\-\s()（）[\]\u4e00-\u9fff0-9.]+$/u.test(c),
+  );
+}
+
+function isRepeatableSubHeaderRow(headerLine: string, firstBodyLine: string): boolean {
+  const headerCells = splitTableCells(headerLine);
+  const bodyCells = splitTableCells(firstBodyLine);
+  if (headerCells.length < 2 || bodyCells.length !== headerCells.length) return false;
+  if (isUnitSubHeaderRow(headerCells.length, firstBodyLine)) return true;
+
+  const nonEmptyHeader = headerCells.filter(Boolean);
+  const isBanner =
+    nonEmptyHeader.length === 0 ||
+    headerCells.slice(1).every((c) => !c) ||
+    (nonEmptyHeader.length === headerCells.length &&
+      nonEmptyHeader.every((c) => c.toLowerCase() === nonEmptyHeader[0]!.toLowerCase()));
+  const firstBodyCell = bodyCells[0] ?? '';
+  const tailCells = bodyCells.slice(1);
+  const distinctBodyTail = new Set(tailCells.map((c) => c.toLowerCase()).filter(Boolean));
+  if (isBanner && distinctBodyTail.size >= 2) {
+    const isExplicitLabel =
+      SUBHEADER_MODEL_LABEL_RE.test(firstBodyCell) && !UNIT_SUBHEADER_LABEL_RE.test(firstBodyCell);
+    const hasNumericOrQtyData = tailCells.some(
+      (c) => PURE_NUMERIC_TABLE_CELL_RE.test(c) || QTY_TABLE_CELL_RE.test(c),
+    );
+    if (isExplicitLabel || !hasNumericOrQtyData) return true;
+    return false;
+  }
+  if (
+    (firstBodyCell === '' || SUBHEADER_MODEL_LABEL_RE.test(firstBodyCell)) &&
+    distinctBodyTail.size >= 1 &&
+    tailCells.every((c) => c === '' || !QTY_TABLE_CELL_RE.test(c))
+  ) {
+    // 双行表头中的型号子行（| Model | M1 | M2 |）
+    const looksLikeModelHeader =
+      /^(?:model|models|type|types|型号|产品型号|机型)$/iu.test(firstBodyCell) && distinctBodyTail.size >= 2;
+    return looksLikeModelHeader;
+  }
+  return false;
+}
+
+/** 超长表格按行切到 MAX_CHARS 内，每段重复表头（含通栏下的型号/列名子行及紧随其后的单位子行）以保持语义自洽；短表格保持原子。 */
 function splitLongTable(text: string): string[] {
   if (text.length <= MAX_CHARS) return [text];
   const lines = text.split('\n');
   const hasHeader = lines.length >= 2 && TABLE_SEPARATOR_RE.test(lines[1].trim());
-  const header = hasHeader ? `${lines[0]}\n${lines[1]}` : '';
-  const bodyLines = hasHeader ? lines.slice(2) : lines;
+  const headerColCount = hasHeader ? splitTableCells(lines[0]).length : 0;
+  let header = hasHeader ? `${lines[0]}\n${lines[1]}` : '';
+  let bodyLines = hasHeader ? lines.slice(2) : lines;
+  if (hasHeader && bodyLines.length >= 2 && isRepeatableSubHeaderRow(lines[0], bodyLines[0])) {
+    const firstWasUnitRow = isUnitSubHeaderRow(headerColCount, bodyLines[0]);
+    const extendedHeader = `${header}\n${bodyLines[0]}`;
+    if (extendedHeader.length < MAX_CHARS - 80) {
+      header = extendedHeader;
+      bodyLines = bodyLines.slice(1);
+      // 通栏三行表头：型号/列名子行后紧跟单位子行（如 | Unit | kW | RPM | kg |）时一并重复
+      if (!firstWasUnitRow && bodyLines.length >= 2 && isUnitSubHeaderRow(headerColCount, bodyLines[0])) {
+        const withUnitHeader = `${header}\n${bodyLines[0]}`;
+        if (withUnitHeader.length < MAX_CHARS - 80) {
+          header = withUnitHeader;
+          bodyLines = bodyLines.slice(1);
+        }
+      }
+    }
+  }
   if (bodyLines.length === 0) return splitLongText(text);
 
   const pieces: string[] = [];
