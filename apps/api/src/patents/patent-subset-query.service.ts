@@ -697,7 +697,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
   }
 
   /**
-   * §6.2 能力 1：下游整机分类 + 零件关键词召回（先按国别/主体性质过滤，聚合排序 LIMIT 后再 LATERAL 按申请日/公开日取前 5 件代表专利）。
+   * §6.2 能力 1：下游整机分类 + 零件关键词召回（先按分类前缀与关键词一次筛出文献，再套国家、主体与日期条件聚合排序 LIMIT；
+   * 代表专利从同一命中集合按申请日/公开日取前 5 件，不再按企业回扫主表，研究行按主键查这些代表专利）。
    * 调用约定：仅限 Temporal activity 等异步路径调用；默认语句超时 30s，超时平稳降级。
    */
   async recallDownstreamOemCandidates(input: DownstreamOemRecallInput): Promise<{
@@ -729,11 +730,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
     const fetchLimit = Math.min(limit + 25, 250);
     const tsQuery = buildSimpleTsQueryString(input.partKeywords ?? []);
 
-    const keywordClauseMain = tsQuery
+    const keywordClause = tsQuery
       ? Prisma.sql`AND to_tsvector('simple'::regconfig, coalesce(p.title_text, '') || ' ' || coalesce(p.title_original_text, '') || ' ' || coalesce(p.abstract_snippet, '')) @@ to_tsquery('simple'::regconfig, ${tsQuery})`
-      : Prisma.empty;
-    const keywordClauseLateral = tsQuery
-      ? Prisma.sql`AND to_tsvector('simple'::regconfig, coalesce(p2.title_text, '') || ' ' || coalesce(p2.title_original_text, '') || ' ' || coalesce(p2.abstract_snippet, '')) @@ to_tsquery('simple'::regconfig, ${tsQuery})`
       : Prisma.empty;
 
     const researchFieldsSql = state.researchTableExists
@@ -745,11 +743,18 @@ export class PatentSubsetQueryService implements OnModuleInit {
           'research_top_terms', '{}'::text[],
           'research_similar_pubs', '{}'::text[]
         `;
+    // 研究行只按主键逐条查代表专利（最多 fetchLimit × 6 条）；限制每次查询最多返回一条。
+    // 同步窗口仍在本条 SQL 内读账目，条件与原来一致。
     const researchJoinSql = state.researchTableExists
       ? Prisma.sql`
-          LEFT JOIN patent.publication_research pr2
-            ON pr2.publication_number = sub.publication_number
-           AND pr2.synced_at >= sub.synced_at AND pr2.synced_at <@ ${researchSyncWindow}
+          LEFT JOIN LATERAL (
+            SELECT pr.top_terms, pr.similar_pub_numbers
+            FROM patent.publication_research pr
+            WHERE pr.publication_number = sub.publication_number
+              AND pr.synced_at >= sub.synced_at
+              AND pr.synced_at <@ ${researchSyncWindow}
+            LIMIT 1
+          ) pr2 ON true
         `
       : Prisma.empty;
 
@@ -774,28 +779,102 @@ export class PatentSubsetQueryService implements OnModuleInit {
               rep_pubs: unknown;
             }>
           >(Prisma.sql`
-            WITH top_candidates AS (
+            WITH pub_hits AS MATERIALIZED (
+              -- 先按分类前缀（和关键词）一次筛出文献：允许按命中的堆页做位图扫描。
+              -- 主表日期条件只记成标记：计数照旧要求它成立，代表专利照旧只看关联表日期（与原 LATERAL 口径一致）。
               SELECT
-                pa.assignee_dict_id AS assignee_id,
-                d.recent_pub_count,
-                COUNT(DISTINCT p.publication_number)::int AS matched_pub_count,
-                COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), p.publication_number))::int AS matched_family_count
+                p.publication_number,
+                p.family_id,
+                p.synced_at,
+                p.title_text,
+                COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]) AS primary_cpc,
+                p.entity_status,
+                p.pct_number,
+                COALESCE(p.filing_date >= ${minDate} OR (p.filing_date IS NULL AND p.publication_date >= ${minDate}), false) AS pub_date_ok
               FROM patent.publication p
+              WHERE (p.cpc_prefixes && ${downstreamPrefixes}::text[] OR p.ipc_prefixes && ${downstreamPrefixes}::text[])
+                ${keywordClause}
+            ),
+            matched AS MATERIALIZED (
+              -- 命中文献 × 申请人，一次套用关联表日期、国家和主体条件；候选聚合与代表专利都从这里取，不再按企业回扫大表。
+              SELECT
+                pa.assignee_dict_id,
+                d.recent_pub_count,
+                pa.filing_date,
+                pa.publication_date,
+                h.publication_number,
+                h.family_id,
+                h.synced_at,
+                h.title_text,
+                h.primary_cpc,
+                h.entity_status,
+                h.pct_number,
+                h.pub_date_ok
+              FROM pub_hits h
               JOIN patent.publication_assignee pa
-                ON pa.publication_number = p.publication_number
+                ON pa.publication_number = h.publication_number
               JOIN patent.assignee_dict d
                 ON d.id = pa.assignee_dict_id
-              WHERE (p.filing_date >= ${minDate} OR (p.filing_date IS NULL AND p.publication_date >= ${minDate}))
-                AND (pa.filing_date >= ${minDate} OR (pa.filing_date IS NULL AND pa.publication_date >= ${minDate}))
-                AND (p.cpc_prefixes && ${downstreamPrefixes}::text[] OR p.ipc_prefixes && ${downstreamPrefixes}::text[])
-                ${keywordClauseMain}
+              WHERE (pa.filing_date >= ${minDate} OR (pa.filing_date IS NULL AND pa.publication_date >= ${minDate}))
                 AND COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) = ANY(${countries}::text[])
                 AND d.entity_kind IN ('corporate', 'ip_holding_shell')
                 AND d.is_natural_person = false
                 AND d.shell_unresolved = false
-              GROUP BY pa.assignee_dict_id, d.recent_pub_count
-              ORDER BY matched_family_count DESC, matched_pub_count DESC, d.recent_pub_count DESC, pa.assignee_dict_id ASC
+            ),
+            top_candidates AS (
+              SELECT
+                m.assignee_dict_id AS assignee_id,
+                m.recent_pub_count,
+                (COUNT(DISTINCT m.publication_number) FILTER (WHERE m.pub_date_ok))::int AS matched_pub_count,
+                (COUNT(DISTINCT COALESCE(NULLIF(m.family_id, ''), m.publication_number)) FILTER (WHERE m.pub_date_ok))::int AS matched_family_count
+              FROM matched m
+              GROUP BY m.assignee_dict_id, m.recent_pub_count
+              HAVING bool_or(m.pub_date_ok)
+              ORDER BY matched_family_count DESC, matched_pub_count DESC, m.recent_pub_count DESC, m.assignee_dict_id ASC
               LIMIT ${fetchLimit}
+            ),
+            rep_rows AS (
+              -- 代表专利：每家候选按关联表申请日、公开日、公开号倒序取前 6 条（第 6 条只用于判断截断）。
+              SELECT ranked.*
+              FROM (
+                SELECT
+                  m.assignee_dict_id,
+                  m.publication_number,
+                  m.synced_at,
+                  m.title_text,
+                  m.filing_date,
+                  m.publication_date,
+                  m.primary_cpc,
+                  m.entity_status,
+                  m.pct_number,
+                  row_number() OVER (
+                    PARTITION BY m.assignee_dict_id
+                    ORDER BY m.filing_date DESC NULLS LAST, m.publication_date DESC NULLS LAST, m.publication_number DESC
+                  ) AS rn
+                FROM matched m
+                WHERE m.assignee_dict_id IN (SELECT tc.assignee_id FROM top_candidates tc)
+              ) ranked
+              WHERE ranked.rn <= ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
+            ),
+            reps AS (
+              SELECT
+                sub.assignee_dict_id AS assignee_id,
+                jsonb_agg(
+                  jsonb_build_object(
+                    'publication_number', sub.publication_number,
+                    'title_text', sub.title_text,
+                    'filing_date', sub.filing_date,
+                    'publication_date', sub.publication_date,
+                    'primary_cpc', sub.primary_cpc,
+                    'entity_status', sub.entity_status,
+                    'pct_number', sub.pct_number,
+                    ${researchFieldsSql}
+                  )
+                  ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
+                ) AS rep_pubs
+              FROM rep_rows sub
+              ${researchJoinSql}
+              GROUP BY sub.assignee_dict_id
             )
             SELECT
               d.id AS assignee_id,
@@ -812,43 +891,18 @@ export class PatentSubsetQueryService implements OnModuleInit {
               COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
             FROM top_candidates tc
             JOIN patent.assignee_dict d ON d.id = tc.assignee_id
-            LEFT JOIN LATERAL (
-              SELECT jsonb_agg(
-                jsonb_build_object(
-                  'publication_number', sub.publication_number,
-                  'title_text', sub.title_text,
-                  'filing_date', sub.filing_date,
-                  'publication_date', sub.publication_date,
-                  'primary_cpc', sub.primary_cpc,
-                  'entity_status', sub.entity_status,
-                  'pct_number', sub.pct_number,
-                  ${researchFieldsSql}
-                )
-                ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
-              ) AS rep_pubs
-              FROM (
-                SELECT
-                  p2.publication_number,
-                  p2.synced_at,
-                  p2.title_text,
-                  pa2.filing_date,
-                  pa2.publication_date,
-                  COALESCE(p2.primary_cpc_codes[1], p2.cpc_codes[1]) AS primary_cpc,
-                  p2.entity_status,
-                  p2.pct_number
-                FROM patent.publication_assignee pa2
-                JOIN patent.publication p2 ON p2.publication_number = pa2.publication_number
-                WHERE pa2.assignee_dict_id = tc.assignee_id
-                  AND (pa2.filing_date >= ${minDate} OR (pa2.filing_date IS NULL AND pa2.publication_date >= ${minDate}))
-                  AND (p2.cpc_prefixes && ${downstreamPrefixes}::text[] OR p2.ipc_prefixes && ${downstreamPrefixes}::text[])
-                  ${keywordClauseLateral}
-                ORDER BY pa2.filing_date DESC NULLS LAST, pa2.publication_date DESC NULLS LAST
-                LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
-              ) sub
-              ${researchJoinSql}
-            ) reps ON true
+            LEFT JOIN reps ON reps.assignee_id = tc.assignee_id
             ORDER BY tc.matched_family_count DESC, tc.matched_pub_count DESC, tc.recent_pub_count DESC, tc.assignee_id ASC
           `),
+        // Prisma 复用命名预备语句，同一条 SQL 在一个连接上执行满 5 次后 PostgreSQL 可能改用不看参数值的通用计划；
+        // 不同国家和分类前缀的命中量差几个数量级，本条查询按实际参数规划。
+        // 位图扫描需要读取大量分散的文献页，仅在本次只读事务内增加预读，保留实例已有的更高设置。
+        async (tx) => {
+          await tx.$queryRaw(Prisma.sql`
+            SELECT set_config('plan_cache_mode', 'force_custom_plan', true),
+                   set_config('effective_io_concurrency', GREATEST(current_setting('effective_io_concurrency')::int, 128)::text, true)
+          `);
+        },
       );
 
       const filteredRows = rows.filter(
