@@ -11,6 +11,8 @@
  *     `sync_run(status='SUCCEEDED', data_ready=true)`（附完整水位线）。
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
@@ -81,6 +83,10 @@ export const DEFAULT_MAX_BOUNDED_DICT_ID_CACHE = 3_000_000;
 export const DEFAULT_LOAD_BATCH_SIZE = 2_000;
 export const PATENT_IMPORT_ADVISORY_LOCK_NS = 0x50415445; // 'PATE' (1346458693)
 export const PATENT_IMPORT_ADVISORY_LOCK_ID = 0x4c4f4144; // 'LOAD' (1280262468)
+// 写入栅栏键：导入写事务先持共享锁再核对所有权；新持锁者接管时若旧写事务仍在途则拒绝启动
+export const PATENT_IMPORT_FENCE_LOCK_ID = 0x46454e43; // 'FENC' (1178947139)
+// 持锁会话代次键：每次运行在持锁会话上另持一把随机键，PID 被复用也无法冒认
+export const PATENT_IMPORT_GENERATION_LOCK_NS = 0x5047454e; // 'PGEN' (1346848078)
 const DEFERRED_INDEX_MANIFEST_TAG = '[deferred-index-manifest-v1] ';
 const DEFERRED_AUTOVACUUM_MANIFEST_TAG = '[deferred-autovacuum-manifest-v1] ';
 const SAFE_PG_BOOL_RELOPT_RE = /^[a-z0-9]+$/iu;
@@ -1024,6 +1030,65 @@ type PrismaTx = Omit<
 export interface WriterTransactionOptions {
   readonly timeoutMs?: number;
   readonly singleWorker?: boolean;
+  /** 仅供失败收尾改本次 sync_run 自身状态：失锁也放行，事务内写共享数据前须自行 probePatentImportFence */
+  readonly ownRowOnly?: boolean;
+}
+
+interface PatentImportFence {
+  readonly backendPid: number;
+  readonly generation: number;
+  lost: boolean;
+}
+
+// 导入运行期间的持锁身份；loadSnapshotsIntoDatabase 内的写事务与 DDL 事务据此核对所有权
+const patentImportFenceStorage = new AsyncLocalStorage<PatentImportFence>();
+
+/** 研究补数或本地恢复在同一个写事务内调用。失败必须回滚，不能只检查导入会话锁。 */
+export async function lockPatentResearchSync(tx: PrismaTx): Promise<void> {
+  const [guard] = await tx.$queryRaw<Array<{ acquired: boolean }>>(Prisma.sql`
+    SELECT CASE WHEN pg_try_advisory_xact_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_FENCE_LOCK_ID}::int4)
+      THEN pg_try_advisory_xact_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4)
+      ELSE false END AS acquired
+  `);
+  if (!guard?.acquired) throw new Error('PATENT_IMPORT_ALREADY_RUNNING: another writer is active');
+}
+
+/**
+ * 写入栅栏：事务内先持栅栏共享锁（到事务结束才释放），再核对导入锁仍由本次运行的同一持锁会话
+ * （PID + 本次随机代次键）持有。新持锁者接管时独占探测栅栏键，旧事务在途即拒绝启动，
+ * 所以通过核对的事务不会与新运行的写入交错。不在导入运行内时直接放行。
+ */
+async function probePatentImportFence(tx: PrismaTx): Promise<boolean> {
+  const fence = patentImportFenceStorage.getStore();
+  if (!fence) return true;
+  if (fence.lost) return false;
+  await tx.$executeRaw(Prisma.sql`
+    SELECT pg_advisory_xact_lock_shared(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_FENCE_LOCK_ID}::int4)
+  `);
+  const rows = await tx.$queryRaw<Array<{ owned: boolean }>>(Prisma.sql`
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_locks o
+      JOIN pg_locks g ON g.pid = o.pid AND g.database = o.database
+      WHERE o.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        AND o.pid = ${fence.backendPid}::int4
+        AND o.locktype = 'advisory' AND o.mode = 'ExclusiveLock' AND o.granted AND o.objsubid = 2
+        AND o.classid = ${PATENT_IMPORT_ADVISORY_LOCK_NS}::int8::oid
+        AND o.objid = ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int8::oid
+        AND g.locktype = 'advisory' AND g.mode = 'ExclusiveLock' AND g.granted AND g.objsubid = 2
+        AND g.classid = ${PATENT_IMPORT_GENERATION_LOCK_NS}::int8::oid
+        AND g.objid = ${fence.generation}::int8::oid
+    ) AS owned
+  `);
+  if (rows[0]?.owned !== true) fence.lost = true;
+  return !fence.lost;
+}
+
+async function assertPatentImportFence(tx: PrismaTx): Promise<void> {
+  if (await probePatentImportFence(tx)) return;
+  throw new Error(
+    `PATENT_IMPORT_LOCK_LOST: lock session pid=${patentImportFenceStorage.getStore()?.backendPid ?? 'unknown'} no longer holds the import advisory lock; refusing further writes from this run`,
+  );
 }
 
 async function applyImportWriterSessionSettings(
@@ -1051,6 +1116,9 @@ async function applyImportWriterSessionSettings(
         set_config('maintenance_work_mem', '256MB', true),
         set_config('work_mem', '32MB', true)
     `);
+  }
+  if (!options.ownRowOnly) {
+    await assertPatentImportFence(tx);
   }
   await tx.$executeRaw(Prisma.sql`SET LOCAL ROLE patent_import_writer`);
 }
@@ -1614,6 +1682,8 @@ function buildAutovacuumRestoreDdls(spec: CapturedTableAutovacuumSetting): strin
 
 interface PatentImportAdvisoryLockHandle {
   readonly backendPid: number;
+  readonly fence: PatentImportFence;
+  readonly vacuum: (statement: Prisma.Sql) => Promise<void>;
   readonly release: () => Promise<void>;
 }
 
@@ -1660,36 +1730,87 @@ async function acquirePatentImportAdvisoryLock(
     );
   }
   const ClientCtor = db.constructor as new (args: { datasourceUrl: string }) => PrismaClient;
+  const lockUrl = new URL(buildSingleConnectionLockUrl(baseUrl));
+  // 持锁连接禁止连接池按空闲或寿命回收：换成新连接后不再持锁，解锁会落空
+  lockUrl.searchParams.set('max_idle_connection_lifetime', '0');
+  lockUrl.searchParams.set('max_connection_lifetime', '0');
   const lockClient = new ClientCtor({
-    datasourceUrl: buildSingleConnectionLockUrl(baseUrl),
+    datasourceUrl: lockUrl.toString(),
   });
   await lockClient.$connect();
   try {
-    const rows = await lockClient.$queryRaw<Array<{ locked: boolean; pid: number }>>(Prisma.sql`
-      SELECT
-        pg_try_advisory_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4) AS locked,
-        pg_backend_pid()::int AS pid
+    // 先阻止新旧写事务交错，再在同一条语句内锁定本次会话和代次。
+    const generation = randomInt(1, 0x7fffffff);
+    const [guard] = await lockClient.$queryRaw<
+      Array<{ pid: number; drained: boolean; locked: boolean; generation_locked: boolean }>
+    >(Prisma.sql`
+      WITH barrier AS MATERIALIZED (
+        SELECT pg_try_advisory_xact_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_FENCE_LOCK_ID}::int4) AS drained
+      ), owner AS MATERIALIZED (
+        SELECT drained, CASE WHEN drained THEN pg_try_advisory_lock(
+          ${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4
+        ) ELSE false END AS locked FROM barrier
+      )
+      SELECT pg_backend_pid()::int AS pid, drained, locked,
+        CASE WHEN locked THEN pg_try_advisory_lock(
+          ${PATENT_IMPORT_GENERATION_LOCK_NS}::int4, ${generation}::int4
+        ) ELSE false END AS generation_locked
+      FROM owner
     `);
-    const acquired = Boolean(rows[0]?.locked);
-    const backendPid = Number(rows[0]?.pid ?? 0);
-    if (!acquired) {
-      await lockClient.$disconnect().catch(() => undefined);
+    if (!guard?.locked || !guard.generation_locked || !guard.pid) {
       throw new Error(
-        `PATENT_IMPORT_ALREADY_RUNNING: another patent import/rebuild process already holds session advisory lock (${PATENT_IMPORT_ADVISORY_LOCK_NS}, ${PATENT_IMPORT_ADVISORY_LOCK_ID}); refusing concurrent run`,
+        `PATENT_IMPORT_ALREADY_RUNNING: ${guard?.drained === false ? 'a writer transaction of the previous lock holder is still in flight' : 'another patent import holds the lock'}`,
       );
     }
+    const backendPid = guard.pid;
     let released = false;
     return {
       backendPid,
+      fence: { backendPid, generation, lost: false },
+      // VACUUM 不能在事务内执行。独占一条不回收的连接，事务内先验证所有权，
+      // 再将共享锁延续到事务外，维护完成或连接断开即释放，不占用主连接池。
+      vacuum: async (statement) => {
+        const maintenance = new ClientCtor({ datasourceUrl: lockUrl.toString() });
+        try {
+          await maintenance.$transaction(async (tx) => {
+            await assertPatentImportFence(tx);
+            await tx.$executeRaw(Prisma.sql`
+              SELECT pg_advisory_lock_shared(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_FENCE_LOCK_ID}::int4)
+            `);
+          });
+          await maintenance.$executeRaw(statement);
+        } finally {
+          await maintenance.$disconnect();
+        }
+      },
       release: async () => {
         if (released) return;
         released = true;
         try {
-          await lockClient.$queryRaw(Prisma.sql`
-            SELECT pg_advisory_unlock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4)
+          const unlockRows = await lockClient.$queryRaw<
+            Array<{ unlocked: boolean; generation_unlocked: boolean }>
+          >(Prisma.sql`
+            SELECT
+              pg_advisory_unlock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4) AS unlocked,
+              pg_advisory_unlock(${PATENT_IMPORT_GENERATION_LOCK_NS}::int4, ${generation}::int4) AS generation_unlocked
           `);
-        } catch {
-          // ignore unlock error on disconnect
+          if (unlockRows[0]?.unlocked !== true || unlockRows[0]?.generation_unlocked !== true) {
+            console.error(
+              JSON.stringify({
+                event: 'PATENT_IMPORT_LOCK_RELEASE_NOT_HELD',
+                backendPid,
+                detail: 'lock session was replaced or terminated before release; writes after the loss were refused by the fence',
+              }),
+            );
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: 'PATENT_IMPORT_LOCK_RELEASE_FAILED',
+              backendPid,
+              error: err instanceof Error ? err.name : 'unknown',
+            }),
+          );
         } finally {
           await lockClient.$disconnect().catch(() => undefined);
         }
@@ -1710,6 +1831,7 @@ async function pauseAutovacuumOnManagedTables(
     async (tx) => {
       await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '10s'`);
       await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      await assertPatentImportFence(tx);
       for (const spec of specs) {
         if (!MANAGED_PATENT_DATA_TABLES.has(spec.tablename)) {
           throw new Error(`PATENT_AUTOVACUUM_TABLE_FORBIDDEN: ${spec.tablename}`);
@@ -1735,6 +1857,7 @@ async function restoreOneTableAutovacuum(
         Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutSec}s`}, true)`,
       );
       await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      await assertPatentImportFence(tx);
       for (const ddl of ddls) {
         await tx.$executeRaw(Prisma.sql`SELECT set_config('patent.ddl', ${ddl}, true)`);
         await tx.$executeRaw(Prisma.sql`DO $$ BEGIN EXECUTE current_setting('patent.ddl'); END $$`);
@@ -1763,6 +1886,7 @@ async function restoreAutovacuumSettingsBestEffort(
     try {
       await restoreOneTableAutovacuum(db, spec, 5);
     } catch (err) {
+      if (patentImportFenceStorage.getStore()?.lost) throw err;
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
       failures.push({ tablename: spec.tablename, error: msg });
     }
@@ -2076,6 +2200,7 @@ async function dropCapturedBulkIndexes(
     async (tx) => {
       await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '10s'`);
       await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      await assertPatentImportFence(tx);
       for (const spec of specs) {
         validateCapturedIndexSpec(spec);
         const dropDdl = `DROP INDEX IF EXISTS patent.${spec.indexname}`;
@@ -2098,6 +2223,7 @@ async function buildOneCapturedIndex(
       await tx.$executeRaw(
         Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutSec}s`}, true)`,
       );
+      await assertPatentImportFence(tx);
       await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '3600s'`);
       await tx.$executeRaw(Prisma.sql`SET LOCAL maintenance_work_mem = '256MB'`);
       await tx.$executeRaw(Prisma.sql`SET LOCAL max_parallel_maintenance_workers = 0`);
@@ -2145,6 +2271,7 @@ async function restoreCapturedBulkIndexesBestEffort(
     try {
       await buildOneCapturedIndex(db, spec, 5);
     } catch (err) {
+      if (patentImportFenceStorage.getStore()?.lost) throw err;
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
       failures.push({ name: spec.indexname, error: msg });
     }
@@ -2546,6 +2673,7 @@ async function runOwnerTableAnalyze(
     async (tx) => {
       await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '30s'`);
       await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '1800s'`);
+      await assertPatentImportFence(tx);
       await tx.$executeRaw(analyzeSql);
     },
     { maxWait: 15_000, timeout: 1_800_000 },
@@ -4778,6 +4906,7 @@ export async function loadSnapshotsIntoDatabase(
 
   // 2.5 S1 互斥锁：在专用非事务单连接上持有会话级 pg_try_advisory_lock 直到整次运行（含 catch 恢复）结束
   const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
+  return patentImportFenceStorage.run(advisoryLock.fence, async (): Promise<LoadSnapshotsSummary> => {
   try {
   // 3. 先收口历史超时孤儿行，抓取/恢复目标二级索引清单与 autovacuum 设置清单并持久化进 sync_run.notes
   const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
@@ -7321,7 +7450,7 @@ export async function loadSnapshotsIntoDatabase(
       for (let i = 0; i < preAggTables.length; i += 1) {
         const item = preAggTables[i]!;
         const t0 = Date.now();
-        await db.$executeRaw(item.sql);
+        await advisoryLock.vacuum(item.sql);
         await refreshSyncRunHeartbeat(db, activeSyncId);
         lastHeartbeatMs = Date.now();
         emitLoadProgress({
@@ -7553,7 +7682,7 @@ export async function loadSnapshotsIntoDatabase(
     //     回收 assignee_dict 多轮全表 UPDATE 死元组，再逐条恢复 Stage B 二级索引并刷新心跳
     if (opts.clearsUnloggedData) {
       const vacDictStartMs = Date.now();
-      await db.$executeRaw(Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
+      await advisoryLock.vacuum(Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
       stepDurationsMs.vacuum_assignee_dict_pre_stage_b = Date.now() - vacDictStartMs;
       await refreshSyncRunHeartbeat(db, activeSyncId);
       lastHeartbeatMs = Date.now();
@@ -7599,7 +7728,7 @@ export async function loadSnapshotsIntoDatabase(
       for (let i = 0; i < vacTables.length; i += 1) {
         const item = vacTables[i]!;
         const t0 = Date.now();
-        await db.$executeRaw(item.sql);
+        await advisoryLock.vacuum(item.sql);
         await refreshSyncRunHeartbeat(db, activeSyncId);
         lastHeartbeatMs = Date.now();
         emitLoadProgress({
@@ -7807,6 +7936,22 @@ export async function loadSnapshotsIntoDatabase(
         );
       }
 
+      // 接管后旧进程可能已退出，无法将自己记为失败。仅在新全量装载成功发布的
+      // 同一事务中收口更早的清表任务，保留其用量和恢复信息，不触及抽取或研究同步。
+      if (opts.clearsUnloggedData) {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run AS prior
+          SET status = 'FAILED', finished_at = GREATEST(clock_timestamp(), prior.started_at),
+              heartbeat_at = GREATEST(clock_timestamp(), prior.started_at),
+              error_detail = COALESCE(prior.error_detail, 'PATENT_IMPORT_SUPERSEDED: replaced by a completed full load')
+          FROM patent.sync_run AS current_run
+          WHERE current_run.id = ${activeSyncId}::uuid
+            AND prior.id <> current_run.id
+            AND prior.job_kind IN ('PARQUET_REBUILD', 'INITIAL_FULL')
+            AND prior.clears_unlogged_data AND prior.status = 'REBUILDING'
+            AND prior.target_scope = 'all' AND NOT prior.data_ready
+        `);
+      }
       await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
       await tx.$executeRaw(Prisma.sql`
         INSERT INTO patent.data_generation (singleton, sync_run_id, snapshot_tag, published_at)
@@ -7901,137 +8046,143 @@ export async function loadSnapshotsIntoDatabase(
     const cleanupDiagParts: string[] = [];
     let failedNotes: string | undefined;
 
-    if (opts.clearsUnloggedData) {
-      // M1 + S3 修复：
-      //  1) 仅当本次 sync_run 仍是最新运行记录时才尝试 TRUNCATE，防止残留子进程清空后续新运行的数据；
-      //  2) TRUNCATE 失败必须打结构化错误日志并记入诊断，绝不静默吞错；
-      //  3) 二级索引与 autovacuum 设置逐项独立尽力恢复（单个失败记录后继续恢复后续项），未恢复清单写入日志与 sync_run.error_detail。
-      try {
-        await runAsPatentImportWriter(db, async (tx) => {
-          await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '5s'`);
-          await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
-          const latestCheck = await tx.$queryRaw<Array<{ is_latest: boolean }>>(Prisma.sql`
-            SELECT (
-              (SELECT s.id FROM patent.sync_run s ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
-            ) AS is_latest
-          `);
-          if (latestCheck[0]?.is_latest) {
-            await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
-            await tx.$executeRaw(Prisma.sql`
-              TRUNCATE TABLE
-                patent.publication_inventor,
-                patent.publication_assignee,
-                patent.citation_edge,
-                patent.benchmark_anchor,
-                patent.publication,
-                patent.assignee_dict
+    // 一旦已失锁就退出整段恢复流程，旧任务只可更新自己的未完成账目。
+    try {
+      if (opts.clearsUnloggedData && !advisoryLock.fence.lost) {
+        // M1 + S3 修复：
+        //  1) 仅当本次 sync_run 仍是最新运行记录时才尝试 TRUNCATE，防止残留子进程清空后续新运行的数据；
+        //  2) TRUNCATE 失败必须打结构化错误日志并记入诊断，绝不静默吞错；
+        //  3) 二级索引与 autovacuum 设置逐项独立尽力恢复（单个失败记录后继续恢复后续项），未恢复清单写入日志与 sync_run.error_detail。
+        try {
+          await runAsPatentImportWriter(db, async (tx) => {
+            await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '5s'`);
+            await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+            const latestCheck = await tx.$queryRaw<Array<{ is_latest: boolean }>>(Prisma.sql`
+              SELECT (
+                (SELECT s.id FROM patent.sync_run s WHERE s.clears_unlogged_data AND s.target_scope = 'all' ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
+              ) AS is_latest
             `);
-          } else {
-            console.warn(
-              JSON.stringify({
-                event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_SKIPPED_NEWER_RUN',
-                syncRunId: activeSyncId,
-              }),
-            );
-          }
+            if (latestCheck[0]?.is_latest) {
+              await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+              await tx.$executeRaw(Prisma.sql`
+                TRUNCATE TABLE
+                  patent.publication_inventor,
+                  patent.publication_assignee,
+                  patent.citation_edge,
+                  patent.benchmark_anchor,
+                  patent.publication,
+                  patent.assignee_dict
+              `);
+            } else {
+              console.warn(
+                JSON.stringify({
+                  event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_SKIPPED_NEWER_RUN',
+                  syncRunId: activeSyncId,
+                }),
+              );
+            }
+          });
+        } catch (truncErr) {
+          if (advisoryLock.fence.lost) throw truncErr;
+          const truncMsg = (
+            truncErr instanceof Error ? truncErr.message : String(truncErr)
+          ).slice(0, 240);
+          cleanupDiagParts.push(`CLEANUP_TRUNCATE_FAILED: ${truncMsg}`);
+          console.error(
+            JSON.stringify({
+              event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_FAILED',
+              syncRunId: activeSyncId,
+              error: truncMsg,
+            }),
+          );
+        }
+
+        const restoreFailures = await restoreCapturedBulkIndexesBestEffort(
+          db,
+          targetSecondaryIndexes,
+        );
+        const indexManifestForFailure: DeferredIndexManifest =
+          restoreFailures.length > 0
+            ? {
+                version: 1,
+                capturedFrom: resolvedIndexPlan.capturedFrom,
+                restored: false,
+                indexes: targetSecondaryIndexes,
+                unrestoredIndexes: restoreFailures.map((f) => f.name),
+              }
+            : {
+                version: 1,
+                capturedFrom: resolvedIndexPlan.capturedFrom,
+                restored: true,
+                indexes: targetSecondaryIndexes,
+              };
+        if (restoreFailures.length > 0) {
+          const unrestoredNames = restoreFailures.map((f) => f.name);
+          cleanupDiagParts.unshift(
+            `UNRESTORED_INDEXES(${unrestoredNames.length}): ${unrestoredNames.join(',')}`,
+          );
+          console.error(
+            JSON.stringify({
+              event: 'PATENT_IMPORT_INDEX_RESTORE_INCOMPLETE',
+              syncRunId: activeSyncId,
+              unrestoredCount: restoreFailures.length,
+              unrestoredIndexes: unrestoredNames,
+              failures: restoreFailures,
+            }),
+          );
+        }
+
+        const avRestoreFailures = await restoreAutovacuumSettingsBestEffort(
+          db,
+          targetAutovacuumSettings,
+        );
+        const avManifestForFailure: DeferredAutovacuumManifest =
+          avRestoreFailures.length > 0
+            ? {
+                version: 1,
+                capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+                restored: false,
+                tables: targetAutovacuumSettings,
+                unrestoredTables: avRestoreFailures.map((f) => f.tablename),
+              }
+            : {
+                version: 1,
+                capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+                restored: true,
+                tables: targetAutovacuumSettings,
+              };
+        if (avRestoreFailures.length > 0) {
+          const unrestoredTables = avRestoreFailures.map((f) => f.tablename);
+          cleanupDiagParts.push(
+            `UNRESTORED_AUTOVACUUM(${unrestoredTables.length}): ${unrestoredTables.join(',')}`,
+          );
+          console.error(
+            JSON.stringify({
+              event: 'PATENT_IMPORT_AUTOVACUUM_RESTORE_INCOMPLETE',
+              syncRunId: activeSyncId,
+              unrestoredCount: avRestoreFailures.length,
+              unrestoredTables,
+              failures: avRestoreFailures,
+            }),
+          );
+        }
+
+        failedNotes = formatSyncRunNotesWithManifests(baseNotes, {
+          indexManifest: indexManifestForFailure,
+          autovacuumManifest: avManifestForFailure,
         });
-      } catch (truncErr) {
-        const truncMsg = (
-          truncErr instanceof Error ? truncErr.message : String(truncErr)
-        ).slice(0, 240);
-        cleanupDiagParts.push(`CLEANUP_TRUNCATE_FAILED: ${truncMsg}`);
-        console.error(
-          JSON.stringify({
-            event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_FAILED',
-            syncRunId: activeSyncId,
-            error: truncMsg,
-          }),
-        );
       }
-
-      const restoreFailures = await restoreCapturedBulkIndexesBestEffort(
-        db,
-        targetSecondaryIndexes,
-      );
-      const indexManifestForFailure: DeferredIndexManifest =
-        restoreFailures.length > 0
-          ? {
-              version: 1,
-              capturedFrom: resolvedIndexPlan.capturedFrom,
-              restored: false,
-              indexes: targetSecondaryIndexes,
-              unrestoredIndexes: restoreFailures.map((f) => f.name),
-            }
-          : {
-              version: 1,
-              capturedFrom: resolvedIndexPlan.capturedFrom,
-              restored: true,
-              indexes: targetSecondaryIndexes,
-            };
-      if (restoreFailures.length > 0) {
-        const unrestoredNames = restoreFailures.map((f) => f.name);
-        cleanupDiagParts.unshift(
-          `UNRESTORED_INDEXES(${unrestoredNames.length}): ${unrestoredNames.join(',')}`,
-        );
-        console.error(
-          JSON.stringify({
-            event: 'PATENT_IMPORT_INDEX_RESTORE_INCOMPLETE',
-            syncRunId: activeSyncId,
-            unrestoredCount: restoreFailures.length,
-            unrestoredIndexes: unrestoredNames,
-            failures: restoreFailures,
-          }),
-        );
-      }
-
-      const avRestoreFailures = await restoreAutovacuumSettingsBestEffort(
-        db,
-        targetAutovacuumSettings,
-      );
-      const avManifestForFailure: DeferredAutovacuumManifest =
-        avRestoreFailures.length > 0
-          ? {
-              version: 1,
-              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
-              restored: false,
-              tables: targetAutovacuumSettings,
-              unrestoredTables: avRestoreFailures.map((f) => f.tablename),
-            }
-          : {
-              version: 1,
-              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
-              restored: true,
-              tables: targetAutovacuumSettings,
-            };
-      if (avRestoreFailures.length > 0) {
-        const unrestoredTables = avRestoreFailures.map((f) => f.tablename);
-        cleanupDiagParts.push(
-          `UNRESTORED_AUTOVACUUM(${unrestoredTables.length}): ${unrestoredTables.join(',')}`,
-        );
-        console.error(
-          JSON.stringify({
-            event: 'PATENT_IMPORT_AUTOVACUUM_RESTORE_INCOMPLETE',
-            syncRunId: activeSyncId,
-            unrestoredCount: avRestoreFailures.length,
-            unrestoredTables,
-            failures: avRestoreFailures,
-          }),
-        );
-      }
-
-      failedNotes = formatSyncRunNotesWithManifests(baseNotes, {
-        indexManifest: indexManifestForFailure,
-        autovacuumManifest: avManifestForFailure,
-      });
+    } catch (cleanupError) {
+      if (!advisoryLock.fence.lost) throw cleanupError;
     }
 
     const normalizedBaseErr = baseErrMsg.replace(/\s+/gu, ' ').trim();
-    const combinedErrDetail = [...cleanupDiagParts, normalizedBaseErr].join('; ').slice(0, 1_500);
+    const combinedErrDetail = [normalizedBaseErr, ...cleanupDiagParts].join('; ').slice(0, 1_500);
     await runAsPatentImportWriter(db, async (tx) => {
-      if (opts.clearsUnloggedData) {
+      if (opts.clearsUnloggedData && !advisoryLock.fence.lost && (await probePatentImportFence(tx))) {
         const latestCheck = await tx.$queryRaw<Array<{ is_latest: boolean }>>(Prisma.sql`
           SELECT (
-            (SELECT s.id FROM patent.sync_run s ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
+            (SELECT s.id FROM patent.sync_run s WHERE s.clears_unlogged_data AND s.target_scope = 'all' ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
           ) AS is_latest
         `);
         if (latestCheck[0]?.is_latest) {
@@ -8046,7 +8197,7 @@ export async function loadSnapshotsIntoDatabase(
               notes = ${failedNotes},
               heartbeat_at = clock_timestamp(),
               finished_at = clock_timestamp()
-          WHERE id = ${activeSyncId}::uuid
+          WHERE id = ${activeSyncId}::uuid AND status IN ('RUNNING', 'REBUILDING')
         `);
       } else {
         await tx.$executeRaw(Prisma.sql`
@@ -8055,10 +8206,10 @@ export async function loadSnapshotsIntoDatabase(
               error_detail = ${combinedErrDetail},
               heartbeat_at = clock_timestamp(),
               finished_at = clock_timestamp()
-          WHERE id = ${activeSyncId}::uuid
+          WHERE id = ${activeSyncId}::uuid AND status IN ('RUNNING', 'REBUILDING')
         `);
       }
-    }).catch((updateErr) => {
+    }, { ownRowOnly: true }).catch((updateErr) => {
       console.error(
         JSON.stringify({
           event: 'PATENT_IMPORT_SYNC_RUN_FAIL_UPDATE_ERROR',
@@ -8072,6 +8223,7 @@ export async function loadSnapshotsIntoDatabase(
   } finally {
     await advisoryLock.release();
   }
+  });
 }
 
 /**
