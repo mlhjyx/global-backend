@@ -1,3 +1,4 @@
+import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import { hasValidQuoteBoundaries, isClaimGroundedInQuote } from './claim-evidence-grounding';
 
 export interface ExtractedWebsiteClaim {
@@ -64,12 +65,89 @@ function spanLinesAreClean(pageText: string, start: number, end: number): boolea
   return true;
 }
 
-/** Website facts need relevant evidence even when the model is confident in its label. */
-export function hasReviewableWebsiteEvidence(
-  claim: ExtractedWebsiteClaim,
-  pageText?: string,
-): claim is ExtractedWebsiteClaim & { evidence: string } {
-  const quote = claim.evidence?.trim();
+const INVISIBLE = /[\u00ad\u200b\u2060\ufeff]/gu;
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}，。；：、]/u;
+
+function projectCharacters(text: string) {
+  const positions: number[] = [];
+  let visible = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (/[\s\u00ad\u200b\u2060\ufeff]/u.test(char)) continue;
+    positions.push(i);
+    visible += char;
+  }
+  return { visible, positions };
+}
+
+// Locate a continuous run of characters. Whitespace changes must not join distinct words or digits.
+function* matches(text: string, evidence: string, catalogue = false) {
+  const quote = evidence.trim();
+  if (!quote || /(?:\.{3}|\s…)\s*\S/u.test(quote)) return;
+  const clean = text.replace(INVISIBLE, '');
+  const page = projectCharacters(text);
+  const target = projectCharacters(quote);
+  if (!target.visible) return;
+  outer: for (let at = page.visible.indexOf(target.visible); at >= 0; at = page.visible.indexOf(target.visible, at + 1)) {
+    for (let i = 1; i < target.visible.length; i++) {
+      const a = page.positions[at + i - 1] + 1;
+      const b = page.positions[at + i];
+      const c = target.positions[i - 1] + 1;
+      const d = target.positions[i];
+      if (a === b && c === d) continue;
+      const raw = text.slice(a, b);
+      const space = /\s/u.test(raw);
+      const expected = /\s/u.test(quote.slice(c, d));
+      if (space === expected) continue;
+      const pair = target.visible.slice(i - 1, i + 1);
+      if (space && CJK.test(pair)) continue;
+      if (!space && raw.includes('\u200b') && (!/^\d\d$/u.test(pair) || /[A-Za-z]-\d+$/u.test(quote.slice(0, c)))) continue;
+      continue outer;
+    }
+    const startChar = page.positions[at];
+    const endChar = page.positions[at + target.visible.length - 1] + 1;
+    const rawQuote = text.slice(startChar, endChar);
+    const start = clean === text ? startChar : text.slice(0, startChar).replace(INVISIBLE, '').length;
+    const end = start + rawQuote.replace(INVISIBLE, '').length;
+    // Preserve exact catalogue entries that already include the complete name.
+    // Newly recovered excerpts must also pass the original character boundaries.
+    const exactCatalogue = catalogue && rawQuote === quote && clean === text;
+    if ((!exactCatalogue && !hasValidQuoteBoundaries(clean, start, end)) || isInPageNavigationSection(clean, start) ||
+        !spanLinesAreClean(clean, start, end) || /\n\s*(?:#{1,6}\s|---)/u.test(rawQuote)) continue;
+    const startByte = Buffer.byteLength(text.slice(0, startChar));
+    yield { startChar, endChar, startByte, endByte: startByte + Buffer.byteLength(rawQuote), rawQuote };
+  }
+}
+
+export function resolveWebsiteOfferingEvidence(offering: { name: string; evidence?: string }, pageText: string) {
+  const original = offering.evidence?.trim();
+  if (!original) return null;
+  for (const span of matches(pageText, original, Boolean(offering.name.trim()) && original.includes(offering.name))) {
+    if (!isWebsiteOfferingNoise(offering.name, span.rawQuote.replace(INVISIBLE, '').replace(/\s+/gu, ' '))) return span;
+  }
+  return null;
+}
+
+export function resolveWebsiteClaimEvidence(claim: ExtractedWebsiteClaim, pageText: string) {
+  const statement = claim.statement.trim();
+  const evidence = claim.evidence?.trim();
+  if (!evidence) return null;
+  for (const span of matches(pageText, evidence)) {
+    if (span.rawQuote !== evidence && /[\r\n]/u.test(span.rawQuote)) {
+      // Flattened lists of events or neighbouring cards cannot prove a single claim.
+      if (claim.type === 'market' || span.rawQuote.split(/\r?\n/u).some((line, i, lines) =>
+        i && !/[:：,，;；]$/u.test(lines[i - 1].replace(INVISIBLE, '').trim()) && !CJK.test(line.trim()[0] ?? '') &&
+        !/^\s*\p{Ll}/u.test(line))) continue;
+    }
+    const quote = evidence.replace(INVISIBLE, '');
+    if (allowedClaim(claim, quote) && isClaimGroundedInQuote({
+      statement, quote, contextText: pageText, quoteStartChar: span.startChar, quoteEndChar: span.endChar,
+    })) return span;
+  }
+  return null;
+}
+
+function allowedClaim(claim: ExtractedWebsiteClaim, quote: string) {
   const statement = claim.statement.trim();
   if (
     !quote ||
@@ -86,29 +164,15 @@ export function hasReviewableWebsiteEvidence(
   if (claim.type === 'value_prop' && SLOGAN_DESCRIPTION.test(statement)) return false;
   if (claim.type === 'capability' && SITE_FEEDBACK_DESCRIPTION.test(statement)) return false;
 
-  // Earlier completed extraction activities replay without their page text at the write step.
-  if (pageText === undefined) {
-    return isClaimGroundedInQuote({ statement, quote });
-  }
+  return true;
+}
 
-  let index = pageText.indexOf(quote);
-  while (index >= 0) {
-    const end = index + quote.length;
-    if (
-      hasValidQuoteBoundaries(pageText, index, end) &&
-      !isInPageNavigationSection(pageText, index) &&
-      spanLinesAreClean(pageText, index, end) &&
-      isClaimGroundedInQuote({
-        statement,
-        quote,
-        contextText: pageText,
-        quoteStartChar: index,
-        quoteEndChar: end,
-      })
-    ) {
-      return true;
-    }
-    index = pageText.indexOf(quote, index + 1);
-  }
-  return false;
+export function hasReviewableWebsiteEvidence(
+  claim: ExtractedWebsiteClaim,
+  pageText?: string,
+): claim is ExtractedWebsiteClaim & { evidence: string } {
+  if (pageText !== undefined) return resolveWebsiteClaimEvidence(claim, pageText) !== null;
+  // Earlier completed extraction activities replay without the original page.
+  const quote = claim.evidence?.replace(INVISIBLE, '').trim() ?? '';
+  return allowedClaim(claim, quote) && isClaimGroundedInQuote({ statement: claim.statement.trim(), quote });
 }

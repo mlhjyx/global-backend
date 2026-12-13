@@ -67,6 +67,8 @@ import {
 } from '../company/offering-selection';
 import {
   hasReviewableWebsiteEvidence,
+  resolveWebsiteClaimEvidence,
+  resolveWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from '../company/website-claim-evidence';
 import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
@@ -885,7 +887,10 @@ export function createUnderstandingActivities(deps: {
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
-        const claims = fromModel.filter((claim) => hasReviewableWebsiteEvidence(claim, args.text));
+        const claims = fromModel.flatMap(claim => {
+          const span = resolveWebsiteClaimEvidence(claim, args.text);
+          return span ? [{ ...claim, evidence: span.rawQuote }] : [];
+        });
         if (args.sourceUrl) {
           const evidence = websiteMarketEvidenceSnippets(args.text, args.sourceUrl);
           const seen = new Set(claims.map((claim) => claim.evidence));
@@ -954,11 +959,10 @@ export function createUnderstandingActivities(deps: {
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
-        const normalizedText = args.text.replace(/\s+/gu, ' ');
         return {
-          offerings: fromModel.filter((offering) => {
-            const quote = offering.evidence?.trim().replace(/\s+/gu, ' ');
-            return !!quote && normalizedText.includes(quote) && !isWebsiteOfferingNoise(offering.name, quote);
+          offerings: fromModel.flatMap(offering => {
+            const span = resolveWebsiteOfferingEvidence(offering, args.text);
+            return span ? [{ ...offering, evidence: span.rawQuote }] : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
