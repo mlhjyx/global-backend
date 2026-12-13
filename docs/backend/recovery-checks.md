@@ -35,6 +35,16 @@
 3. 核对判据时按实际运行路径选择[流式 fit-v3](../../apps/api/src/discovery/streaming/fit-v3.ts)或[五项 fit-v2](../../apps/api/src/discovery/judgment/fit-rubric.ts)，检查原请求的版本、适用场景和模型回执。两者与[线索的六维计分](../../apps/api/src/lead/scoring.ts)分别记录。执行重判之前先看[既有规则与人工裁决保护](judgment-rejudge-batch.md)。
 4. 专利研究数据按下方的同步记录、覆盖率和新鲜度单独验收。主数据恢复后仍需核对全部八张表和最新成功记录的标识、快照标签、完成时间。
 
+## 专利控股主体的工商佐证
+
+先确认 `patent.assignee_dict.matched_registry_jurisdiction` 已扩至 40 字符。升级前若检测到超出旧列宽的在用登记体系，装载器会在清表前拒绝。若宽标识在预检后才启用，本批暂停使用工商佐证并记录 `PATENT_REGISTRY_WIDTH_CHANGED_AFTER_PREFLIGHT`。请完成前向迁移后再核对，不要截短登记体系标识。
+
+同一国家和有区分度的企业词干只有一个精确匹配时才可采用。名称前缀、多个法人、仅有协会目录或候选过多都不能证明归属。按登记来源、当前快照、在营状态和撤销时间核实候选。工商信息可以佐证本土运营国判断，不能用登记地直接替代运营国。
+
+- `PATENT_REGISTRY_LOOKUP_WARN` 表示查询无法完成。检查读取连接权限、相关表及查询超时。增量时保留与当前运营国相容的已有信息，不能由此推定登记仍然有效。全量重建没有可继承的旧行。
+- `PATENT_REGISTRY_BUCKET_TRUNCATED_WARN` 表示局部候选过多，不能证明唯一性。其余候选组仍可核对。
+- 真正查到注销或停用时不得继续沿用其关联。核对历史记录时区分最近一次完整核对与读取失败。
+
 ## 专利研究数据的恢复判定
 
 主数据的六张业务表和代次标记可从主快照恢复。研究附表 `patent.publication_research` 使用独立快照。数据库备份跳过无日志表的数据，恢复后须先查持久的 `patent.sync_run`，再按 `RESEARCH_SYNC` 的时间和状态分辨下列情况。
