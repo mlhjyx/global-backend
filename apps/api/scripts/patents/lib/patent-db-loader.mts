@@ -3182,7 +3182,30 @@ const REGISTRY_LOOKUP_TARGET_BATCH_SIZE = 250;
 const REGISTRY_PER_TARGET_CANDIDATE_CAP = 50;
 const REGISTRY_LOOKUP_TX_TIMEOUT_MS = 30_000;
 const NON_CORPORATE_REGISTRY_SCHEME_SQL_RE =
-  '^(?:assoc|directory|trade_fair|exhibitor|member)(?:_|$)';
+  '^(?:assoc|directory|trade_fair|exhibitor|member|lei|gleif)(?:_|$)|_lei$';
+
+// 预检及取数共用同一条件。即使帧被意外设为 ACTIVE，
+// 凡 `config.scope=patent_name_candidates`、非全国完备覆盖、目标裁剪投影、仅对齐/参考源或跨国聚合帧（XX）一律禁止进入正式专利归属。
+const ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL = Prisma.sql`
+  AND f.country <> 'XX'
+  AND jsonb_typeof(f.config) = 'object'
+  AND COALESCE(lower(btrim(f.config->>'sourceKind')), '') NOT IN (
+    'public_directory',
+    'alignment_only',
+    'reference_only',
+    'partial_projection'
+  )
+  AND COALESCE(lower(btrim(f.config->>'category')), '') <> 'association'
+  AND COALESCE(lower(btrim(f.config->>'scope')), '') IN ('', 'full', 'full_registry')
+  AND COALESCE(lower(btrim(f.config->>'lookupScope')), '') IN ('', 'full', 'full_registry')
+  AND COALESCE(lower(btrim(f.config->>'completeness')), '') IN ('', 'full', 'complete')
+  AND COALESCE(lower(btrim(f.config->>'projection')), '') IN ('', 'full', 'complete')
+  AND (NOT (f.config ? 'fullCountryCoverage') OR lower(btrim(f.config->>'fullCountryCoverage')) IN ('true','1','yes'))
+  AND (NOT (f.config ? 'partial') OR lower(btrim(f.config->>'partial')) IN ('false','0','no'))
+  AND (NOT (f.config ? 'isComplete') OR lower(btrim(f.config->>'isComplete')) IN ('true','1','yes'))
+  AND (NOT (f.config ? 'patentAttribution') OR lower(btrim(f.config->>'patentAttribution')) IN ('true','1','yes','enabled'))
+  AND NOT (f.config ?| ARRAY['targetsSha256','projectedRows'])
+`;
 const REGISTRY_TRANSLATE_FROM = 'äöüáàâãåéèêëíìîïóòôõøúùûýÿñçčćđðłńřšśťžźżı';
 const REGISTRY_TRANSLATE_TO = 'aouaaaaaeeeeiiiiooooouuuyyncccddlnrsstzzzi';
 const REGISTRY_SQL_UMLAUT_RE = '([bcdfghjklmnpqrstvwxyz])([aou])e';
@@ -3329,8 +3352,7 @@ export async function preflightRegistryJurisdictionWidth(
           WHERE f.status = 'ACTIVE'
             AND lower(f.scheme) ~ '^[a-z0-9_]{2,40}$'
             AND lower(f.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
-            AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
-            AND COALESCE(f.config->>'category', '') <> 'association'
+            ${ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL}
         )
         SELECT
           COALESCE(MAX(char_length(scheme)), 0)::int AS max_len,
@@ -3400,7 +3422,7 @@ export async function preflightRegistryJurisdictionWidth(
   };
 }
 
-interface VerifiedRegistryCandidateFetchResult {
+export interface VerifiedRegistryCandidateFetchResult {
   readonly available: boolean;
   readonly reason?: RegistryLookupFailureReason;
   readonly sqlState?: string | null;
@@ -3410,13 +3432,13 @@ interface VerifiedRegistryCandidateFetchResult {
 
 /**
  * 按精确 `(country, groupBrandStem)` 目标分批查询有效工商主档候选：
- *  - 来源有效性：强制 JOIN `registry_frame(status='ACTIVE', scheme一致)` 与 `registry_snapshot(status='PARSED', frame_id一致)`，
- *    校验单国帧国别一致（全球 LEI / `XX` 帧允许跨国实体），排除 `assoc_member` 等非工商目录；
+ *  - 来源有效性：强制 JOIN `registry_frame(status='ACTIVE', scheme一致, 单国完整法定登记帧)` 与 `registry_snapshot(status='PARSED', frame_id一致)`，
+ *    要求 `f.country = e.country`（拒绝 `lei`/`gleif*`/`XX` 对齐源、`config.scope='patent_name_candidates'`、非完整投影及 `assoc_member` 等非工商目录）；
  *  - 规范化对齐：基于 `normalize(COALESCE(NULLIF(btrim(e.name), ''), e.name_norm), NFC)` 折叠变音符、标点与撇号，
  *    在前 5 个词元中匹配目标词干首词（覆盖法语 `SAS`、英语 `The`、德语变音符等前缀与拼写差异），CJK 目标走子串匹配；
  *  - 消除全局 5000 截断：按 `(target_country, target_stem)` 分桶排序并单桶封顶；若单桶超限则记录告警并标记该桶 fail-closed，
  *    绝不挤压其他国家或其他壳的候选；
- *  - 区分「无法读取」与「核对后确无匹配」：遇到 `42501`/`42P01`/超时/查询错误返回 `available: false` 供调用方保留历史关联。
+ *  - 区分「无法读取」与「核对后确无匹配」：遇到 `42501`/`42P01`/超时/查询错误返回 `available: false` 供调用方保留合规历史关联。
  */
 async function fetchVerifiedRegistryCandidatesForShells(
   db: PrismaClient,
@@ -3561,12 +3583,13 @@ async function fetchVerifiedRegistryCandidatesForShells(
               AND e.withdrawn_at IS NULL
               AND f.status = 'ACTIVE'
               AND s.status = 'PARSED'
-              AND (f.scheme = 'lei' OR f.country = 'XX' OR f.country = e.country)
+              AND f.country = e.country
+              AND f.country = ANY(${batchCountries}::bpchar[])
+              AND e.country = ANY(${batchCountries}::bpchar[])
               AND btrim(e.country) = ANY(${batchCountries}::text[])
               AND lower(e.scheme) ~ '^[a-z0-9_]{2,40}$'
               AND lower(e.scheme) !~ ${NON_CORPORATE_REGISTRY_SCHEME_SQL_RE}
-              AND COALESCE(f.config->>'sourceKind', '') <> 'public_directory'
-              AND COALESCE(f.config->>'category', '') <> 'association'
+              ${ELIGIBLE_COMPLETE_CORPORATE_REGISTRY_FRAME_SQL}
           ),
           tokenized_entities AS MATERIALIZED (
             SELECT
