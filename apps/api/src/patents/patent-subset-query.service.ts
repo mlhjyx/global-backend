@@ -104,6 +104,21 @@ async function configurePatentBitmapRead(tx: Prisma.TransactionClient): Promise<
   `);
 }
 
+interface DownstreamRecallRow {
+  assignee_id: bigint;
+  name_norm: string;
+  raw_name_variants: string[];
+  effective_country: string;
+  entity_kind: PatentEntityKind;
+  total_pub_count: number;
+  a1_pub_count: number;
+  top_cpc_codes: string[];
+  primary_cpc_prefix_counts: unknown;
+  matched_pub_count: number;
+  matched_family_count: number;
+  rep_pubs: unknown;
+}
+
 export interface DownstreamOemCandidateItem {
   readonly assigneeDictId: number;
   readonly assigneeName: string;
@@ -390,6 +405,7 @@ function resolveEffectiveStatementTimeoutMs(
 @Injectable()
 export class PatentSubsetQueryService implements OnModuleInit {
   private readonly logger = new Logger(PatentSubsetQueryService.name);
+  private readonly pendingDownstreamReads = new Map<string, Promise<DownstreamRecallRow[]>>();
   private cachedAvailability: {
     expiresAt: number;
     snapshot: PatentSubsetAvailabilitySnapshot;
@@ -412,6 +428,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
 
   clearAvailabilityCache(): void {
     this.cachedAvailability = null;
+    this.pendingDownstreamReads.clear();
   }
 
   private logRateLimitedQueryError(opName: string, err: unknown): void {
@@ -469,6 +486,8 @@ export class PatentSubsetQueryService implements OnModuleInit {
     ) {
       return this.cachedAvailability.snapshot;
     }
+    // 可用性刷新后，新调用不能复用刷新前开始的研究证据读取。
+    if (this.cachedAvailability || options?.bypassCache) this.clearAvailabilityCache();
 
     try {
       const result = await this.runReadOnlyTx(
@@ -704,6 +723,23 @@ export class PatentSubsetQueryService implements OnModuleInit {
     }
   }
 
+  /** 仅合并本实例正在执行的同条件读取，不跨查询完成时间复用结果或错误。 */
+  private async readDownstreamRows(
+    key: string,
+    read: () => Promise<DownstreamRecallRow[]>,
+  ): Promise<DownstreamRecallRow[]> {
+    const pending = this.pendingDownstreamReads.get(key);
+    if (pending) return structuredClone(await pending);
+
+    const started = read();
+    this.pendingDownstreamReads.set(key, started);
+    try {
+      return await started;
+    } finally {
+      if (this.pendingDownstreamReads.get(key) === started) this.pendingDownstreamReads.delete(key);
+    }
+  }
+
   /**
    * §6.2 能力 1：下游整机分类 + 零件关键词召回（先按分类前缀与关键词一次筛出文献，再套国家、主体与日期条件聚合排序 LIMIT；
    * 代表专利从同一命中集合按申请日/公开日取前 5 件，不再按企业回扫主表，研究行按主键查这些代表专利）。
@@ -767,26 +803,19 @@ export class PatentSubsetQueryService implements OnModuleInit {
       : Prisma.empty;
 
     try {
-      const rows = await this.runReadOnlyTx(
+      const timeoutMs = resolveEffectiveStatementTimeoutMs(
+        PATENT_QUERY_TIMEOUTS_MS.downstreamRecall, input.statementTimeoutMs,
+      );
+      // 共享的只有公共专利原始行。同行占比等调用方派生字段在各自的映射阶段计算。
+      const key = JSON.stringify([
+        state.dictionaryBuiltAtIso, state.researchTableExists, state.researchEvidence,
+        [...countries].sort(), [...downstreamPrefixes].sort(), minDate, fetchLimit, tsQuery, timeoutMs,
+      ]);
+      const rows = await this.readDownstreamRows(key, () => this.runReadOnlyTx(
         PATENT_QUERY_TIMEOUTS_MS.downstreamRecall,
-        input.statementTimeoutMs,
+        timeoutMs,
         (tx) =>
-          tx.$queryRaw<
-            Array<{
-              assignee_id: bigint;
-              name_norm: string;
-              raw_name_variants: string[];
-              effective_country: string;
-              entity_kind: PatentEntityKind;
-              total_pub_count: number;
-              a1_pub_count: number;
-              top_cpc_codes: string[];
-              primary_cpc_prefix_counts: unknown;
-              matched_pub_count: number;
-              matched_family_count: number;
-              rep_pubs: unknown;
-            }>
-          >(Prisma.sql`
+          tx.$queryRaw<DownstreamRecallRow[]>(Prisma.sql`
             WITH pub_hits AS MATERIALIZED (
               -- 先按分类前缀（和关键词）一次筛出文献：允许按命中的堆页做位图扫描。
               -- 主表日期条件只记成标记：计数照旧要求它成立，代表专利照旧只看关联表日期（与原 LATERAL 口径一致）。
@@ -903,7 +932,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
             ORDER BY tc.matched_family_count DESC, tc.matched_pub_count DESC, tc.recent_pub_count DESC, tc.assignee_id ASC
           `),
         configurePatentBitmapRead,
-      );
+      ));
 
       const filteredRows = rows.filter(
         (r) =>
