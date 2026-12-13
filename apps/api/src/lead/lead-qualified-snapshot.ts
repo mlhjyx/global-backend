@@ -1,3 +1,4 @@
+import type { DiscoverySourceRef } from './discovery-source-ref';
 /**
  * LeadQualified 快照 v2（收口③；M2 步 10 升 v2）：decide(accept) 当刻的**事实不可变副本**，
  * 之后 lead/company 变化不回写。v2 契约：packages/contracts/events/payloads/lead-qualified.v2.schema.json
@@ -69,6 +70,7 @@ interface LeadScoresJson {
 
 export interface LeadQualifiedSnapshotV1 {
   snapshot_version: number;
+  discovery_source_ref?: DiscoverySourceRef;
   /** v2：该 lead 最近一次评分所属候选批次（`qualify:<runRef>:<batchNo>`）；未评分/旧数据 → null。 */
   candidate_batch_ref: string | null;
   /** v2：accept 当刻资格证据材料的 SHA-256（hex）；同一行数据重算一致。 */
@@ -152,6 +154,7 @@ export interface LeadQualifiedSnapshotV1 {
 }
 
 export interface LeadQualifiedSnapshotInput {
+  discoverySourceRef?: DiscoverySourceRef;
   lead: {
     id: string;
     workspaceId: string;
@@ -383,6 +386,7 @@ export function buildLeadQualifiedSnapshot(input: LeadQualifiedSnapshotInput): L
   const contactRefs = qualifiedContactRefs(company.contacts);
   return {
     snapshot_version: LEAD_QUALIFIED_SCHEMA_VERSION,
+    ...(input.discoverySourceRef ? { discovery_source_ref: input.discoverySourceRef } : {}),
     candidate_batch_ref: leadCandidateBatchRef(lead.scoreDetail),
     evidence_digest: leadEvidenceDigest(lead),
     lead_id: lead.id,

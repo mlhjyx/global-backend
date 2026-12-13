@@ -5,6 +5,7 @@
   "description": "LeadQualified payload v2 (收口③): immutable snapshot taken inside the decide(accept) transaction. company_ref carries green-zone company facts only; contact_refs carry refs + role metadata and MUST NOT embed full_name/email (GDPR minimization — SaaS fetches details by contact_id via the governed API). Consumers dedupe on the envelope event_id. v2 (M2 step 10, 2026-11-08): adds two OPTIONAL fields — candidate_batch_ref (the qualify batch `qualify:<runRef>:<batchNo>` that last scored this lead, from lead.score_detail.candidateBatchRef) and evidence_digest (SHA-256 hex of the qualification evidence material at accept time). Older consumers can ignore both.",
   "type": "object",
   "additionalProperties": false,
+  "dependentRequired": { "discovery_source_ref": ["candidate_batch_ref"] },
   "required": [
     "snapshot_version",
     "lead_id",
@@ -29,6 +30,18 @@
       "type": "integer",
       "const": 2,
       "description": "Snapshot contract version. v2 (M2 step 10) adds the optional candidate_batch_ref and evidence_digest fields."
+    },
+    "discovery_source_ref": {
+      "type": "object",
+      "description": "First company source within the exact discovery run of this score. Optional. Missing does not mean organic. The run must match candidate_batch_ref.",
+      "additionalProperties": false,
+      "required": ["run_id", "provider_key", "query_ordinal", "record_index"],
+      "properties": {
+        "run_id": { "type": "string", "format": "uuid" },
+        "provider_key": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,127}$" },
+        "query_ordinal": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+        "record_index": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+      }
     },
     "candidate_batch_ref": {
       "type": [
