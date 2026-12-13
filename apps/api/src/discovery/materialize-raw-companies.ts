@@ -10,7 +10,7 @@ import { loadMaterializableCompanyState } from './company-suppression-gate';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { partitionGovernedRawRecords } from './raw-source-governance';
 import {
-  canonicalCompanyAttributesEqual, mergeCanonicalCompanyAttributes,
+  canonicalCompanyAttributesEqual, companyAttributeSourceTier, mergeCanonicalCompanyAttributes,
   sanitizeCanonicalCompanyAttributes, sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
 import { touchCanonicalCompanyLastSeenAt } from './company-freshness';
@@ -100,6 +100,17 @@ export async function materializeRawCompanies(
     candidates,
     new Set(restricted.map((row) => row.rawRecordId)),
   );
+  // 首次建档确定名称，后续来源只补缺。同批按现有字段权威等级、来源和内容稳定排序。
+  raws.sort((a, b) => {
+    const tier = companyAttributeSourceTier(b.providerKey) - companyAttributeSourceTier(a.providerKey);
+    if (tier) return tier;
+    for (const key of ['providerKey', 'externalId', 'payloadHash', 'ingestKey', 'id'] as const) {
+      const left = a[key] ?? '';
+      const right = b[key] ?? '';
+      if (left !== right) return left < right ? -1 : 1;
+    }
+    return 0;
+  });
   const suppressions = await tx.suppressionRecord.findMany({
     where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
   });
