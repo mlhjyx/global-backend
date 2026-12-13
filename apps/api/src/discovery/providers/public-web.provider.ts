@@ -957,6 +957,7 @@ export class PublicWebDiscoveryProvider
         if (!outcome.denied && data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!, verifiedOriginsOpt) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           const page = officialContactPage(data.text, data.finalUrl, company.domain!, verifiedOriginsOpt);
+          if (!page.confirmedOfficialPage) return null;
           officialByUrl.set(url, page);
           officialByUrl.set(page.url, page);
           for (const link of page.links) observedLinks.add(link);
@@ -999,9 +1000,13 @@ export class PublicWebDiscoveryProvider
           company.domain!,
           verifiedOriginsOpt,
         );
-        officialByUrl.set(homeUrl, homePage);
-        officialByUrl.set(homePage.url, homePage);
-        for (const link of homePage.links) observedLinks.add(link);
+        if (homePage.confirmedOfficialPage) {
+          officialByUrl.set(homeUrl, homePage);
+          officialByUrl.set(homePage.url, homePage);
+          for (const link of homePage.links) observedLinks.add(link);
+        } else {
+          homePage = null;
+        }
       } else if (!domainHealth.isDomainBlocked(company.domain!)) {
         homePage = await readOfficial(homeUrl, 'homepage');
       }
