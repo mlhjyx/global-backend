@@ -487,6 +487,8 @@ async function main(): Promise<void> {
     namespace: workerRuntime.namespace,
     workflowsPath: require.resolve("./customer-workflows"),
     ...workerConcurrencyOptions(),
+    // Keep the 5s dispatch timeout, but leave room for brief event-loop stalls.
+    maxHeartbeatThrottleInterval: "1 second" as const,
     ...WORKER_SHUTDOWN_OPTIONS,
     activities: {
       ...createUnderstandingActivities({
