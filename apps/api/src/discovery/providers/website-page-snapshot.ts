@@ -826,7 +826,6 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     }
     if (pendingTextRun) {
       if (flushTextRun(pendingTextRun, el)) hasEmailOrLink = true;
-      pendingTextRun = '';
     }
     if (isCell) insideCellDepth -= 1;
 
