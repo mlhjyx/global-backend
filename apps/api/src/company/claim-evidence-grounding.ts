@@ -161,14 +161,49 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['%/K', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   ['％/°C', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   ['％/℃', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
-  // 光效 / 流量 / 转速 / 线速度（复合单位优先）
+  // 光效 / 流量 / 质量流量 / 转速 / 线速度（复合单位优先）
   ['lm/W', { dimension: 'luminance_eff', factor: 1, requiresUnitInEvidence: true }],
+  ['tonnes/hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tonnes/hr', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tonnes/h', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons/hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons/hr', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons/h', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['ton/h', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['t/hr', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['t/h', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['吨/小时', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['kgs/hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kg/hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kgs/hr', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kg/hr', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kgs/h', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kg/h', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['Kg/h', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['KG/H', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kg/小时', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['千克/小时', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['公斤/小时', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kgs/min', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['kg/min', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['kg/分钟', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['公斤/分钟', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
   ['Nm³/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['Nm3/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['m³/min', { dimension: 'flow', factor: 60, requiresUnitInEvidence: true }],
   ['m3/min', { dimension: 'flow', factor: 60, requiresUnitInEvidence: true }],
   ['m³/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['m3/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['litres/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['liters/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litre/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['liter/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litres/hr', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['liters/hr', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litres/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['liters/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['升/小时', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['升/分钟', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
   ['L/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
   ['l/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
   ['L/hr', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
@@ -346,7 +381,11 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['tonne', { dimension: 'mass', factor: 1e6, requiresUnitInEvidence: true }],
   ['tons', { dimension: 'mass', factor: 1e6, requiresUnitInEvidence: true }],
   ['ton', { dimension: 'mass', factor: 1e6, requiresUnitInEvidence: true }],
+  ['kgs', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
+  ['Kgs', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
+  ['KGS', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
   ['kg', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
+  ['Kg', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
   ['KG', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
   ['mg', { dimension: 'mass', factor: 1e-3, requiresUnitInEvidence: true }],
   ['lbs', { dimension: 'mass_lb', factor: 1, requiresUnitInEvidence: true }],
@@ -377,6 +416,24 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['ms', { dimension: 'time_sec', factor: 1e-3, requiresUnitInEvidence: true }],
   ['µs', { dimension: 'time_sec', factor: 1e-6, requiresUnitInEvidence: true }],
   ['μs', { dimension: 'time_sec', factor: 1e-6, requiresUnitInEvidence: true }],
+  // 周年 / 年份（周年必须在周之前，避免 50 周年被解析为 50 周）
+  ['° anniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['º aniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANNIVERSARIO', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Anniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANNIVERSAIRE', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Anniversaire', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anniversaire', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANNIVERSARY', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Anniversary', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anniversary', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANIVERSARIO', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Aniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['aniversario', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['JUBILÄUM', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Jubiläum', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['周年', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   ['weeks', { dimension: 'time_day', factor: 7, requiresUnitInEvidence: true }],
   ['week', { dimension: 'time_day', factor: 7, requiresUnitInEvidence: true }],
   ['days', { dimension: 'time_day', factor: 1, requiresUnitInEvidence: true }],
@@ -386,9 +443,40 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['months', { dimension: 'time_month', factor: 1, requiresUnitInEvidence: true }],
   ['month', { dimension: 'time_month', factor: 1, requiresUnitInEvidence: true }],
   ['years', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Years', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['YEARS', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   ['year', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Year', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['YEAR', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   ['yrs', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Yrs', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   ['yr', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Yr', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['años', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Años', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['AÑOS', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['año', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Año', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anni', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Anni', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANNI', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anno', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Anno', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['années', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['année', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ans', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Ans', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ANS', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Jahren', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['jahren', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Jahre', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['jahre', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['Jahr', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['jahr', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['jaren', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['jaar', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['anos', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
+  ['ano', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   ['个月', { dimension: 'time_month', factor: 1, requiresUnitInEvidence: true }],
   ['年', { dimension: 'time_month', factor: 12, requiresUnitInEvidence: true }],
   // 循环寿命
@@ -417,13 +505,19 @@ function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-const UNIT_PATTERN = UNIT_SPECS.map(([token]) => escapeRegex(token)).join('|');
+const UNIT_PATTERN = [...UNIT_SPECS]
+  .sort((a, b) => b[0].length - a[0].length)
+  .map(([token]) => escapeRegex(token))
+  .join('|');
 const COMMA_GROUPED_INT = '\\d{1,3}(?:,\\d{3})+(?!\\d)';
+const DOT_MULTI_GROUPED_INT = '[1-9]\\d{0,2}(?:\\.\\d{3}){2,}(?!\\d)';
+const DOT_EU_DEC_GROUPED_INT = '[1-9]\\d{0,2}(?:\\.\\d{3})+,\\d+(?!\\d)';
 const SPACE_GROUPED_INT = `[1-9]\\d{0,2}(?:${THOUSANDS_SPACE_CLASS}\\d{3})+(?!\\d)`;
-const NUM_CORE = `(?:${COMMA_GROUPED_INT}(?:\\.\\d+)?|${SPACE_GROUPED_INT}(?:[.,]\\d+)?|\\d+(?:\\.\\d+|,\\d{1,2}(?!\\d))?)(?:[万亿])?`;
-const RANGE_CONNECTOR = '(?:~|–|—|to|至|到|×|x|\\*|(?<!-)-(?!-)|\\/(?=\\s*\\d{2,})|(?<=\\s)\\/(?=\\s))';
+const NUM_CORE = `(?:${DOT_EU_DEC_GROUPED_INT}|${DOT_MULTI_GROUPED_INT}|${COMMA_GROUPED_INT}(?:\\.\\d+)?|${SPACE_GROUPED_INT}(?:[.,]\\d+)?|\\d+(?:\\.\\d+|,\\d{1,2}(?!\\d))?)(?:[万亿])?`;
+const RANGE_CONNECTOR = '(?:~|–|—|to|(?<=\\s)(?:a|à|bis)(?=\\s)|至|到|×|x|\\*|(?<!-)-(?!-)|\\/(?=\\s*\\d{2,})|(?<=\\s)\\/(?=\\s))';
+const GLUED_METRIC_UNIT = '(?:mm²|cm²|m²|mm³|cm³|m³|mm|cm|µm|μm|nm)';
 const RANGE_CHAIN_RE = new RegExp(
-  `(?<![A-Za-z0-9.,])(?:([-−+±])?(${NUM_CORE})(?:\\s*${RANGE_CONNECTOR}\\s*([-−+])?(${NUM_CORE}))?(?:\\s*[×x*/]\\s*(${NUM_CORE}))?)(?:\\s*|-(?=(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|tons?|tonnes?|pieces?|units?|sets?)\\b))(${UNIT_PATTERN})(?![A-Za-z0-9°℃%])`,
+  `(?:(?<![A-Za-z0-9.,])|(?<=${GLUED_METRIC_UNIT}))(?:([-−+±])?(${NUM_CORE})(?:\\s*${RANGE_CONNECTOR}\\s*([-−+])?(${NUM_CORE}))?(?:\\s*[×x*/]\\s*(${NUM_CORE}))?)(?:\\+\\s+|\\s*|-(?=(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|tons?|tonnes?|pieces?|units?|sets?)\\b))(${UNIT_PATTERN})(?![\\p{Script=Latin}°℃%²³]|\\d(?!\\d*(?:[.,]\\d+)?\\s*${GLUED_METRIC_UNIT}))`,
   'gu',
 );
 
@@ -432,11 +526,20 @@ const BARE_SIGNED_NUMBER_RE = new RegExp(
   'gu',
 );
 
+const EU_DOT_THOUSANDS_CONTEXT_RE =
+  /[äöüßáéíóúñçàèìòù]|\b(?:para|hasta|sobre|piezas|volteo|desde|más|años|für|über|bis|mit|von|varianten|baugrößen|jahre|per|fino|con|anni|pour|jusqu|avec|ans|voor|van|jaar|kilogramm|kilogramos)\b/iu;
+
+function isContinentalEuropeanDotThousandsContext(text: string): boolean {
+  if (/\d\.\d{1,2}(?!\d)/u.test(text)) return false;
+  return /\d,\d{1,2}(?!\d)/u.test(text) || EU_DOT_THOUSANDS_CONTEXT_RE.test(text);
+}
+
 function parseNumberCore(
   core: string,
   sign: string | undefined,
   text: string,
   matchIndex: number,
+  euDotThousands = isContinentalEuropeanDotThousandsContext(text),
 ): number | null {
   let multiplier = 1;
   let digits = core;
@@ -449,9 +552,18 @@ function parseNumberCore(
   }
   const hasSpaceGrouping = THOUSANDS_SPACE_GLOBAL_RE.test(digits);
   THOUSANDS_SPACE_GLOBAL_RE.lastIndex = 0;
-  const cleaned = hasSpaceGrouping || /^\d+,\d{1,2}$/u.test(digits)
-    ? digits.replace(THOUSANDS_SPACE_GLOBAL_RE, '').replace(/,/gu, '.')
-    : digits.replace(/,/gu, '');
+  let cleaned: string;
+  if (/^[1-9]\d{0,2}(?:\.\d{3})+,\d+$/u.test(digits)) {
+    cleaned = digits.replace(/\./gu, '').replace(/,/gu, '.');
+  } else if (/^[1-9]\d{0,2}(?:\.\d{3}){2,}$/u.test(digits)) {
+    cleaned = digits.replace(/\./gu, '');
+  } else if (/^[1-9]\d{0,2}\.\d{3}$/u.test(digits) && euDotThousands) {
+    cleaned = digits.replace(/\./gu, '');
+  } else if (hasSpaceGrouping || /^\d+,\d{1,2}$/u.test(digits)) {
+    cleaned = digits.replace(THOUSANDS_SPACE_GLOBAL_RE, '').replace(/,/gu, '.');
+  } else {
+    cleaned = digits.replace(/,/gu, '');
+  }
   const n = Number(cleaned);
   if (!Number.isFinite(n)) return null;
   let negative = false;
@@ -471,6 +583,7 @@ function findFirstSpaceSeparatorIndex(core: string): number {
 
 function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
   const out: QuantityMatch[] = [];
+  const euDotThousands = isContinentalEuropeanDotThousandsContext(text);
   RANGE_CHAIN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = RANGE_CHAIN_RE.exec(text)) !== null) {
@@ -510,11 +623,11 @@ function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
 
     const start = m.index;
     const end = m.index + m[0].length;
-    const v1 = parseNumberCore(core1, sign, text, m.index);
+    const v1 = parseNumberCore(core1, sign, text, m.index, euDotThousands);
     if (v1 !== null) {
-      // 跳过中文公元年份（如 2012年、2026年），避免误当成 2012 年质保/年限时长
+      // 跳过中文公元年份（如 1812年、2012年、2026年），避免误当成 1812/2012 年质保/年限时长
       const isChineseCalendarYear =
-        unitToken === '年' && !m[4] && Number.isInteger(v1) && v1 >= 1900 && v1 <= 2099;
+        unitToken === '年' && !m[4] && Number.isInteger(v1) && v1 >= 1500 && v1 <= 2099;
       if (!isChineseCalendarYear) {
         out.push({ dimension: spec.dimension, value: v1 * spec.factor, raw: m[0], start, end });
       }
@@ -523,13 +636,13 @@ function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
       // 第二个数若是 -40 ~ -10 形式，保留紧邻的负号；若是 500-600 形式，横杠已被消费为连接符故 m[3] 为空
       const secondSign = m[3];
       const secondNeg = secondSign === '-' || secondSign === '−';
-      const v2 = parseNumberCore(m[4], secondNeg ? '-' : undefined, ' ' + m[4], 1);
+      const v2 = parseNumberCore(m[4], secondNeg ? '-' : undefined, ' ' + m[4], 1, euDotThousands);
       if (v2 !== null) {
         out.push({ dimension: spec.dimension, value: v2 * spec.factor, raw: m[0], start, end });
       }
     }
     if (m[5]) {
-      const v3 = parseNumberCore(m[5], undefined, ' ' + m[5], 1);
+      const v3 = parseNumberCore(m[5], undefined, ' ' + m[5], 1, euDotThousands);
       if (v3 !== null) {
         out.push({ dimension: spec.dimension, value: v3 * spec.factor, raw: m[0], start, end });
       }
