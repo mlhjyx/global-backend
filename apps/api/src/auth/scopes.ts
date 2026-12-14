@@ -2,6 +2,9 @@ import type { RuntimeMode } from '../runtime/runtime-environment';
 import { OUTREACH_OUTCOME_ROLE, OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
 import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
 
+export const DNC_READER_ROLE = 'saas-outreach-reader';
+export const DNC_READ_SCOPE = 'outreach:dnc:read';
+
 export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
   'acquisition:read',
   'acquisition:write',
@@ -19,6 +22,7 @@ export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
   // the event stream or lead detail.
   'contact-discovery:read',
   'compliance:manage',
+  DNC_READ_SCOPE,
   'ops:read',
   // 平台渠道治理（数据源归属 P3）：平台级渠道注册/治理/启停/试跑只属于运营身份（saas-ops），
   // 租户的 acquisition:write 不再隐含平台写权限。详见 implementation-records P3。
@@ -103,6 +107,10 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
           `AUTH_ROLE_SCOPE_MAP_JSON contains unknown authorization scope for role: ${role}`,
         );
       }
+      if ((role === DNC_READER_ROLE && scope !== DNC_READ_SCOPE) ||
+          (scope === DNC_READ_SCOPE && ![DNC_READER_ROLE, 'saas-admin', 'saas-member'].includes(role))) {
+        throw new Error('invalid outreach DNC reader role mapping');
+      }
       if ((scope === OUTREACH_OUTCOME_SCOPE) !== (role === OUTREACH_OUTCOME_ROLE)) {
         throw new Error('outreach:outcome:write and saas-outcome-writer are exclusive to each other');
       }
@@ -135,6 +143,7 @@ function policy(roleScopeMap: RoleScopeMap): RolesToScopesPolicy {
         if (!scopes) continue;
         for (const scope of scopes) granted.add(scope);
       }
+      if (granted.has('compliance:manage')) granted.add(DNC_READ_SCOPE);
       return Object.freeze(
         AUTHORIZATION_SCOPES.filter((scope) => granted.has(scope)),
       );

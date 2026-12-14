@@ -13,7 +13,7 @@ import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './dis
 import { REQUIRED_SCOPES_METADATA } from './require-scopes.decorator';
 import { DISCOVERY_TASK_CLAIM_ROUTE } from './discovery-task-claim.decorator';
 import {
-  ROLES_TO_SCOPES_POLICY,
+  DNC_READER_ROLE, DNC_READ_SCOPE, ROLES_TO_SCOPES_POLICY,
   type RolesToScopesPolicy,
 } from './scopes';
 
@@ -46,6 +46,10 @@ export class AuthGuard implements CanActivate {
       });
     }
     const verified = await this.verifier.verify(token);
+    if (verified.roles.includes(DNC_READER_ROLE) && (req.method !== 'POST' ||
+        !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(DNC_READ_SCOPE))) {
+      throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to DNC checks' } });
+    }
     if (verified.discoveryV3Task &&
         (req.method !== 'POST' || Reflect.getMetadata(DISCOVERY_TASK_CLAIM_ROUTE, context.getHandler()) !== true)) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to discovery execution' } });

@@ -105,3 +105,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 ### WhatsApp 回复前的禁联复核
 
 控制面通过与退订同步相同的服务端认证调用 `POST /api/v1/outreach/dnc/workspace/check-whatsapp-service`。工作空间来自经核对的会话或作业，号码来自当前设备的服务端会话映射。单次只查一个 E.164 号码在该空间生效的电话与 WhatsApp 禁联。返回 `data.suppressed` 布尔值，不提供记录、操作人或理由，也不向浏览器提供代理路由。受理、命令提交和设备投递前都重新检查。只有成功收到明确的未禁联结果且账号、世代、收件对象与任务一致时才可继续。接口不可用、状态不明或收件对象改变时停止交接。历史读取不依赖此接口。
+
+## 外联禁联查询
+
+`POST /outreach/dnc/check` 和 `POST /outreach/dnc/workspace/check-channels` 接受 `outreach:dnc:read`。已有 `compliance:manage` 仍可查询和管理。部署时在 `AUTH_ROLE_SCOPE_MAP_JSON` 的 `saas-member` 增加只读权限，另登记 `"saas-outreach-reader":["outreach:dnc:read"]`。该服务角色只允许单角色 RS256，主体为发信服务 UUID，`service_kind=outreach_send`，有效期最长 60 秒，空间来自已验证的 JWT。仅允许上述两条 POST，不得借请求体指定其他空间。只读响应按输入摘要匹配，不披露操作人和时间，不授予撤回权。资格查询沿用现有服务端点，禁联写入及撤回权限不变。
