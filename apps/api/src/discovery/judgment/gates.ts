@@ -58,6 +58,30 @@ import {
   isGateReasonCode,
   type GateReasonCode,
 } from './failure-codes';
+import {
+  MIN_INDEPENDENT_EVIDENCE_WITHOUT_DOMAIN,
+  SIZE_ESTIMATE_TOLERANCE,
+  evaluateSizeRuleWithTolerance,
+  extractOperatingMarketEvidence,
+  independentEnterpriseEvidenceSources,
+  isEstimatedCompanySize,
+  isHardSizeCondition,
+  isMustHaveSizeRule,
+} from './gate-relaxation';
+
+export {
+  MIN_INDEPENDENT_EVIDENCE_WITHOUT_DOMAIN,
+  SIZE_ESTIMATE_TOLERANCE,
+  extractOperatingMarketEvidence,
+  independentEnterpriseEvidenceSources,
+  isEstimatedCompanySize,
+};
+
+/** 属于「放宽转人工复核」而非「缺数待补」的门原因码（不写 gate_enrichment_task）。 */
+export const GATE_REVIEW_REASON_CODES: ReadonlySet<GateReasonCode> = new Set([
+  'GATE_COUNTRY_CONFLICT_REVIEW',
+  'GATE_SIZE_BORDERLINE_REVIEW',
+]);
 
 export const GATE_SET_VERSION = 'gates-v1' as const;
 
@@ -84,9 +108,9 @@ export const GATE_VERSIONS: Readonly<Record<GateId, string>> = Object.freeze({
   G_SANCTIONS: 'sanctions-gate/v1',
   G_SUPPRESSION: 'suppression-gate/v1',
   G_ICP_EXCLUSION: 'icp-exclusion-gate/v1',
-  G_COUNTRY: 'country-gate/v1',
-  G_SIZE: 'size-gate/v1',
-  G_DOMAIN: 'domain-gate/v1',
+  G_COUNTRY: 'country-gate/v2',
+  G_SIZE: 'size-gate/v2',
+  G_DOMAIN: 'domain-gate/v2',
 });
 
 export const GATE_VERDICTS = ['PASS', 'FAIL', 'UNKNOWN', 'NOT_APPLICABLE'] as const;
@@ -181,6 +205,14 @@ function gateConfig(gateId: GateId): Record<string, unknown> {
       return {
         fresh_max_hours: SANCTIONS_FRESH_MAX_HOURS,
         yellow_max_hours: SANCTIONS_YELLOW_MAX_HOURS,
+      };
+    case 'G_SIZE':
+      return {
+        estimate_tolerance: SIZE_ESTIMATE_TOLERANCE,
+      };
+    case 'G_DOMAIN':
+      return {
+        min_independent_evidence: MIN_INDEPENDENT_EVIDENCE_WITHOUT_DOMAIN,
       };
     default:
       return {};
@@ -633,20 +665,37 @@ export interface CountryFacts {
   readonly companyCountry: string | null;
   /** ICP 声明的市场词（targetMarkets + MUST_HAVE country/region 规则的操作数）。 */
   readonly marketTerms: readonly string[];
+  /** E-121：公司除总部/注册国之外的经营/税务/分支/注册地证据国家（可选，默认空）。 */
+  readonly operatingCountries?: readonly string[];
+  /** E-121：经营证据来源列表（供复核审计）。 */
+  readonly operatingEvidenceSources?: readonly string[];
 }
 
 /**
- * G3 决策：公司国家 ∈ 市场集合 → PASS；∉ → FAIL；公司国家缺失/无法归一 → UNKNOWN；
- * ICP 未声明市场 → NOT_APPLICABLE。两边都先归一成 ISO alpha-2 再比较
- * （`德国` 与 `DE` 并存是现场事实，见设计 §4.3.2.4）。
+ * G3 决策（v2 / E-121）：
+ *  - 公司国家 ∈ 市场集合 → PASS；
+ *  - 公司国家 ∉ 市场集合，但存在目标市场经营证据（operatingCountries ∩ markets 非空）→ UNKNOWN（GATE_COUNTRY_CONFLICT_REVIEW，转复核）；
+ *  - 公司国家 ∉ 市场集合且无目标市场经营证据 → FAIL（GATE_COUNTRY_MISMATCH）；
+ *  - 公司国家缺失/无法归一 → UNKNOWN（GATE_COUNTRY_UNKNOWN）；
+ *  - ICP 未声明市场 → NOT_APPLICABLE。
  */
 export function decideCountryGate(facts: CountryFacts): GateDecision {
   const markets = normalizeMarketIsos(facts.marketTerms);
   const companyCountryIso = normalizeCountryIso(facts.companyCountry);
+  const operatingCountries = normalizeMarketIsos(facts.operatingCountries ?? []);
+  const matchedOperatingMarkets = operatingCountries.filter((iso) => markets.includes(iso));
+  const operatingEvidenceSources = [...new Set(facts.operatingEvidenceSources ?? [])].sort();
   const decisionFacts: Record<string, unknown> = {
     company_country: facts.companyCountry,
     company_country_iso: companyCountryIso,
     markets,
+    ...(operatingCountries.length > 0
+      ? {
+          operating_countries: operatingCountries,
+          matched_operating_markets: matchedOperatingMarkets,
+          operating_evidence_sources: operatingEvidenceSources,
+        }
+      : {}),
   };
   if (markets.length === 0) {
     return makeDecision('G_COUNTRY', 'NOT_APPLICABLE', null, decisionFacts);
@@ -656,6 +705,9 @@ export function decideCountryGate(facts: CountryFacts): GateDecision {
   }
   if (markets.includes(companyCountryIso)) {
     return makeDecision('G_COUNTRY', 'PASS', null, decisionFacts);
+  }
+  if (matchedOperatingMarkets.length > 0) {
+    return makeDecision('G_COUNTRY', 'UNKNOWN', 'GATE_COUNTRY_CONFLICT_REVIEW', decisionFacts);
   }
   return makeDecision('G_COUNTRY', 'FAIL', 'GATE_COUNTRY_MISMATCH', decisionFacts);
 }
@@ -667,29 +719,35 @@ export interface SizeFacts {
   readonly employeeBand: string | null;
   /** ICP 的 MUST_HAVE 规模规则（employee_count/employees/employee_band 的 gte/lte/in）。 */
   readonly rules: readonly RuleLike[];
+  /** E-122：公司规模是否为估算值（范围带 / 非官方估算来源）。未传时仅在仅有 employeeBand 时按估算处理。 */
+  readonly sizeEstimated?: boolean;
+  /** E-122：ICP 是否声明为明确硬条件（true 时不做 20% 宽容）。 */
+  readonly strictSizeGate?: boolean;
 }
 
-const SIZE_RULE_FIELDS: ReadonlySet<string> = new Set([
-  'employeecount',
-  'employees',
-  'employeeband',
-]);
-
 export function isSizeRule(rule: RuleLike): boolean {
-  return rule.kind === 'MUST_HAVE' && SIZE_RULE_FIELDS.has(normFieldName(rule.field));
+  return isMustHaveSizeRule(rule);
 }
 
 /**
- * G4 决策：在范围内 → PASS；明确越界 → FAIL；employeeCount 与 employee_band
- * 均缺失 → UNKNOWN；ICP 无规模条件 → NOT_APPLICABLE。规则值不可解析时该规则记
- * unknown（不静默当通过）。
+ * G4 决策（v2 / E-122）：
+ *  - 在范围内 → PASS；
+ *  - 估算值越界 ≤20% 且规则非明确硬条件 → UNKNOWN（GATE_SIZE_BORDERLINE_REVIEW，转复核）；
+ *  - 明确硬条件 / 非估算核实值 / 越界超过 20% → FAIL（GATE_SIZE_OUT_OF_RANGE）；
+ *  - employeeCount 与 employee_band 均缺失 → UNKNOWN（GATE_SIZE_UNKNOWN）；
+ *  - ICP 无规模条件 → NOT_APPLICABLE。
  */
 export function decideSizeGate(facts: SizeFacts): GateDecision {
+  const sizeEstimated = facts.sizeEstimated ?? (facts.employeeCount === null && facts.employeeBand !== null);
+  const strictSizeGate = facts.strictSizeGate === true;
   if (facts.rules.length === 0) {
     return makeDecision('G_SIZE', 'NOT_APPLICABLE', null, {
       employee_count: facts.employeeCount,
       employee_band: facts.employeeBand,
+      size_estimated: sizeEstimated,
+      strict_size_gate: strictSizeGate,
       failed_rule_ids: [],
+      borderline_rule_ids: [],
       unknown_rule_ids: [],
     });
   }
@@ -702,62 +760,39 @@ export function decideSizeGate(facts: SizeFacts): GateDecision {
   const decisionFacts: Record<string, unknown> = {
     employee_count: facts.employeeCount,
     employee_band: facts.employeeBand,
+    size_estimated: sizeEstimated,
+    strict_size_gate: strictSizeGate,
     failed_rule_ids: [] as string[],
+    borderline_rule_ids: [] as string[],
     unknown_rule_ids: [] as string[],
   };
   if (companyRange === null) {
     return makeDecision('G_SIZE', 'UNKNOWN', 'GATE_SIZE_UNKNOWN', decisionFacts);
   }
   const failedRuleIds: string[] = [];
+  const borderlineRuleIds: string[] = [];
   const unknownRuleIds: string[] = [];
   facts.rules.forEach((rule, index) => {
     const ruleId = rule.id ?? null;
-    const outcome = evaluateSizeRule(rule, companyRange);
+    const allowBorderline = sizeEstimated && !isHardSizeCondition(rule, strictSizeGate);
+    const outcome = evaluateSizeRuleWithTolerance(rule, companyRange, allowBorderline);
     if (outcome === 'fail') failedRuleIds.push(ruleId ?? `#${index}`);
+    else if (outcome === 'borderline') borderlineRuleIds.push(ruleId ?? `#${index}`);
     else if (outcome === 'unknown' && ruleId) unknownRuleIds.push(ruleId);
   });
   decisionFacts.failed_rule_ids = failedRuleIds.sort();
+  decisionFacts.borderline_rule_ids = borderlineRuleIds.sort();
   decisionFacts.unknown_rule_ids = unknownRuleIds.sort();
   if (failedRuleIds.length > 0) {
     return makeDecision('G_SIZE', 'FAIL', 'GATE_SIZE_OUT_OF_RANGE', decisionFacts);
+  }
+  if (borderlineRuleIds.length > 0) {
+    return makeDecision('G_SIZE', 'UNKNOWN', 'GATE_SIZE_BORDERLINE_REVIEW', decisionFacts);
   }
   if (unknownRuleIds.length > 0) {
     return makeDecision('G_SIZE', 'UNKNOWN', 'GATE_SIZE_UNKNOWN', decisionFacts);
   }
   return makeDecision('G_SIZE', 'PASS', null, decisionFacts);
-}
-
-function evaluateSizeRule(
-  rule: RuleLike,
-  companyRange: [number, number],
-): 'pass' | 'fail' | 'unknown' {
-  const values = Array.isArray(rule.value) ? rule.value : [rule.value];
-  switch (rule.operator) {
-    case 'gte': {
-      const threshold = parseNumberRange(values[0]);
-      if (!threshold) return 'unknown';
-      return companyRange[1] >= threshold[0] ? 'pass' : 'fail';
-    }
-    case 'lte': {
-      const threshold = parseNumberRange(values[0]);
-      if (!threshold) return 'unknown';
-      return companyRange[0] <= threshold[0] ? 'pass' : 'fail';
-    }
-    case 'in':
-    case 'eq': {
-      const bands = values
-        .map((value) => parseNumberRange(value))
-        .filter((value): value is [number, number] => value !== null);
-      if (bands.length === 0) return 'unknown';
-      return bands.some(
-        (band) => companyRange[0] >= band[0] && companyRange[1] <= band[1],
-      )
-        ? 'pass'
-        : 'fail';
-    }
-    default:
-      return 'unknown';
-  }
 }
 
 // ── G5 域名/可验证性门 ──────────────────────────────────────────────────────
@@ -766,20 +801,31 @@ export interface DomainFacts {
   readonly domain: string | null;
   readonly domainStatus: 'ALIVE' | 'DEAD' | 'UNKNOWN' | null;
   readonly allowDomainless: boolean;
+  /** E-123：去重后的非合成独立企业证据来源（无域名/死站时剔除官网自身）。≥2 份时可先判，官网仍继续补。 */
+  readonly independentEvidenceSources?: readonly string[];
 }
 
 /**
- * G5 决策（设计 §4.3.2.6）：有域名且存活校验非 DEAD → PASS；无域名或 DEAD → UNKNOWN
- * （`GATE_DOMAIN_MISSING` / `GATE_DOMAIN_DEAD`，进域名补数队列，**不进 LLM judge**）；
- * ICP 显式允许无官网渠道（companyAttributes.allow_domainless=true）→ NOT_APPLICABLE。
+ * G5 决策（v2 / E-123）：
+ *  - 有域名且存活校验非 DEAD → PASS；
+ *  - 无域名或 DEAD → 仍记 UNKNOWN（GATE_DOMAIN_MISSING / GATE_DOMAIN_DEAD），继续进域名补数队列；
+ *    但当独立企业证据 ≥2 份时标记 `can_judge_without_domain=true`，允许先进入资格判定（官网继续补）；
+ *  - ICP 显式允许无官网渠道（companyAttributes.allow_domainless=true）→ NOT_APPLICABLE。
  */
 export function decideDomainGate(facts: DomainFacts): GateDecision {
   const normalized = normalizeDomain(facts.domain);
+  const independentSources = [...new Set(facts.independentEvidenceSources ?? [])].sort();
+  const canJudgeWithoutDomain =
+    independentSources.length >= MIN_INDEPENDENT_EVIDENCE_WITHOUT_DOMAIN;
   const decisionFacts: Record<string, unknown> = {
     domain: facts.domain,
     domain_normalized: normalized,
     domain_status: facts.domainStatus,
     allow_domainless: facts.allowDomainless,
+    independent_evidence_count: independentSources.length,
+    independent_evidence_sources: independentSources,
+    can_judge_without_domain: canJudgeWithoutDomain,
+    ...(canJudgeWithoutDomain ? { review_reason_code: 'GATE_DOMAINLESS_MULTI_SOURCE_REVIEW' } : {}),
   };
   if (facts.allowDomainless) {
     return makeDecision('G_DOMAIN', 'NOT_APPLICABLE', null, decisionFacts);
@@ -869,7 +915,7 @@ export async function evaluateGates(
     },
   });
 
-  const [screening, sources, suppressions] = await Promise.all([
+  const [screening, sources, suppressions, fieldEvidenceRows] = await Promise.all([
     tx.sanctionsScreeningResult.findUnique({
       where: {
         workspaceId_canonicalCompanyId: {
@@ -891,6 +937,16 @@ export async function evaluateGates(
       },
       select: { id: true, type: true, value: true },
     }),
+    typeof tx.fieldEvidence?.findMany === 'function'
+      ? tx.fieldEvidence.findMany({
+          where: {
+            workspaceId: ctx.workspaceId,
+            entityType: 'company',
+            entityId: ctx.canonicalCompanyId,
+          },
+          select: { field: true, providerKey: true, sourceUrl: true, license: true },
+        })
+      : Promise.resolve([]),
   ]);
 
   const attributes = jsonObject(company.attributes);
@@ -927,6 +983,31 @@ export async function evaluateGates(
         ? rawEmployeeBand
         : null;
   const sizeRules = rules.filter((rule) => isSizeRule(rule));
+  const operatingEvidence = extractOperatingMarketEvidence(attributes);
+  const sizeEvidenceProviders = fieldEvidenceRows
+    .filter((row) => {
+      const normalizedField = normFieldName(row.field);
+      return (
+        normalizedField === 'employeecount' ||
+        normalizedField === 'employees' ||
+        normalizedField === 'employeeband'
+      );
+    })
+    .map((row) => row.providerKey);
+  const sizeEstimated = isEstimatedCompanySize({
+    employeeCount: company.employeeCount,
+    employeeBand,
+    attributes,
+    fieldEvidenceProviders: sizeEvidenceProviders,
+  });
+  const strictSizeGate =
+    icpAttributes.strict_size_gate === true || icpAttributes.hard_size_gate === true;
+  const domainMissingOrDead = normalizeDomain(company.domain) === null || ctx.domainStatus === 'DEAD';
+  const independentEvidenceSources = independentEnterpriseEvidenceSources({
+    attributes,
+    fieldEvidence: fieldEvidenceRows,
+    excludeWebsite: domainMissingOrDead,
+  });
 
   const evaluators: Record<GateId, () => GateDecision> = {
     G_SANCTIONS: () =>
@@ -946,18 +1027,23 @@ export async function evaluateGates(
           company.country ??
           (typeof attributes.country === 'string' ? attributes.country : null),
         marketTerms: [...targetMarkets, ...countryRuleTerms],
+        operatingCountries: operatingEvidence.countries,
+        operatingEvidenceSources: operatingEvidence.sources,
       }),
     G_SIZE: () =>
       decideSizeGate({
         employeeCount: company.employeeCount,
         employeeBand,
         rules: sizeRules,
+        sizeEstimated,
+        strictSizeGate,
       }),
     G_DOMAIN: () =>
       decideDomainGate({
         domain: company.domain,
         domainStatus: ctx.domainStatus ?? null,
         allowDomainless,
+        independentEvidenceSources,
       }),
   };
 
@@ -991,7 +1077,8 @@ export async function evaluateGates(
       (decision) =>
         decision.verdict === 'UNKNOWN' &&
         ENRICHMENT_GATE_IDS.has(decision.gateId) &&
-        decision.reasonCode !== null,
+        decision.reasonCode !== null &&
+        !GATE_REVIEW_REASON_CODES.has(decision.reasonCode),
     )
     .map((decision) => ({
       workspaceId: ctx.workspaceId,

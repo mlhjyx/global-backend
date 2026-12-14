@@ -22,6 +22,8 @@ import type { ExecutionBroker } from '../tools/tool-contract';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { companyMatchesSuppression } from '../discovery/suppression-value';
+import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
 import { discoverRunContactsCore, readL2ContactDelta } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
@@ -816,16 +818,63 @@ export function createStreamingDiscoveryActivities(deps: {
       runId: string; icpId: string; companyIds: string[];
     }): Promise<string[]> {
       await requireRun(args);
-      if (args.companyIds.length > MAX_STREAMING_L1_COMPANIES) throw new Error('L2_CANDIDATE_LIMIT');
-      const leads = await deps.prisma.withWorkspace(args.workspaceId, tx => tx.lead.findMany({
-        where: {
-          workspaceId: args.workspaceId, icpId: args.icpId, canonicalCompanyId: { in: args.companyIds },
-          status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] },
-          decisions: { some: { action: 'accept', workspaceId: args.workspaceId } },
-        },
-        select: { canonicalCompanyId: true },
-      }));
-      return leads.map(lead => lead.canonicalCompanyId);
+      const uniqueIds = [...new Set(args.companyIds)];
+      if (uniqueIds.length === 0) return [];
+      if (uniqueIds.length > MAX_STREAMING_L1_COMPANIES) throw new Error('L2_CANDIDATE_LIMIT');
+      return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const [leads, suppressions, sanctionsHits] = await Promise.all([
+          tx.lead.findMany({
+            where: {
+              workspaceId: args.workspaceId,
+              icpId: args.icpId,
+              canonicalCompanyId: { in: uniqueIds },
+              status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] },
+              queue: { notIn: ['suppressed', 'sanctions_hold'] },
+              decisions: { some: { action: 'accept', workspaceId: args.workspaceId } },
+            },
+            select: {
+              canonicalCompanyId: true,
+              canonicalCompany: { select: { id: true, name: true, domain: true, status: true } },
+              decisions: {
+                where: { workspaceId: args.workspaceId },
+                orderBy: { createdAt: 'desc' },
+                take: 1,
+                select: { action: true },
+              },
+            },
+          }),
+          tx.suppressionRecord.findMany({
+            where: {
+              workspaceId: args.workspaceId,
+              type: { in: ['domain', 'company_name'] },
+              revokedAt: null,
+            },
+            select: { type: true, value: true },
+          }),
+          tx.sanctionsScreeningResult.findMany({
+            where: {
+              workspaceId: args.workspaceId,
+              canonicalCompanyId: { in: uniqueIds },
+              status: 'potential_match',
+            },
+            select: { canonicalCompanyId: true, status: true, reviewState: true },
+          }),
+        ]);
+        const blockedBySanctions = new Set(
+          sanctionsHits.filter(storedScreeningBlocks).map((row) => row.canonicalCompanyId),
+        );
+        const allowed: string[] = [];
+        for (const lead of leads) {
+          if (blockedBySanctions.has(lead.canonicalCompanyId)) continue;
+          const company = lead.canonicalCompany;
+          if (!company || company.status === 'SUPPRESSED') continue;
+          if (companyMatchesSuppression(suppressions, company)) continue;
+          const latestDecision = lead.decisions[0];
+          if (latestDecision && latestDecision.action !== 'accept') continue;
+          allowed.push(lead.canonicalCompanyId);
+        }
+        return allowed;
+      });
     },
 
     async startStreamingL2Stage(
