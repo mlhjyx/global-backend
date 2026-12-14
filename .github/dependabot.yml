@@ -50,12 +50,6 @@ updates:
           - "minio"
           - "pg"
         update-types: [minor, patch]
-      ai-model-runtime:
-        applies-to: version-updates
-        patterns:
-          - "@ai-sdk/*"
-          - "ai"
-        update-types: [minor, patch]
       contracts-tooling:
         applies-to: version-updates
         patterns:
