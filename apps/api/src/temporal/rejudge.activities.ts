@@ -48,7 +48,7 @@ import {
   type FitJudgeCompany,
 } from '../discovery/fit-judge';
 import { judgeContractMode } from '../discovery/fit-judge-v2';
-import { deepJudgeGateBlock, evaluateL0Gates } from '../discovery/judgment/gate-chain';
+import { applyGateReviewToJudgment, deepJudgeGateBlock, evaluateL0Gates } from '../discovery/judgment/gate-chain';
 import { needsWebsiteProfileV2Refresh } from '../discovery/judgment/rejudge-candidates';
 import {
   corroborateCompanyForRejudge,
@@ -480,6 +480,7 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
             failedSoft: true,
           });
         }
+        applyGateReviewToJudgment(judgment, gate);
         if (gate.sanctions.staleMarker) {
           judgment.sanctionsStale = gate.sanctions.staleMarker;
         }

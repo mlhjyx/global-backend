@@ -150,7 +150,7 @@ export function createRun2Activities(deps: {
       await requireRun(args);
       const limit = Math.min(Math.max(args.limit ?? QUICK_SCAN_POOL_LIMIT, 1), QUICK_SCAN_POOL_LIMIT);
 
-      const { rules, poolSize, companies, requiresProcurementSearch } = await deps.prisma.withWorkspace(
+      const { rules, poolSize, companies, requiresProcurementSearch, strictSizeGate } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
           return loadQuickScanPool(tx, args, limit);
@@ -167,7 +167,7 @@ export function createRun2Activities(deps: {
         const chunk = companies.slice(start, start + CHUNK);
         const decisions = chunk.map((company) => ({
           company,
-          decision: prefilterCompany(rules, company as PrefilterCompany),
+          decision: prefilterCompany(rules, company as PrefilterCompany, { strictSizeGate }),
         }));
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           for (const { company, decision } of decisions) {

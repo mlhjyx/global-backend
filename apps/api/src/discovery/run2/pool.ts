@@ -102,8 +102,20 @@ export async function loadQuickScanPool(
   const scenario = readBuyerScenarioFromPlan(plan?.queries);
   const requiresProcurementSearch = scenario === 'factory_direct' || scenario === 'equipment_integration';
   if (requiresProcurementSearch && !args.afterProcurementSearch) {
-    return { rules: [], poolSize: 0, companies: [], requiresProcurementSearch };
+    return { rules: [], poolSize: 0, companies: [], requiresProcurementSearch, strictSizeGate: false };
   }
+  const icp =
+    typeof tx.icpDefinition?.findUnique === 'function'
+      ? await tx.icpDefinition.findUnique({
+          where: { id: args.icpId },
+          select: { companyAttributes: true },
+        })
+      : null;
+  const icpAttrs =
+    icp?.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
+      ? (icp.companyAttributes as Record<string, unknown>)
+      : {};
+  const strictSizeGate = icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true;
   const rules = await tx.qualificationRule.findMany({
     where: { icpId: args.icpId },
     select: { id: true, kind: true, field: true, operator: true, value: true, weight: true },
@@ -139,5 +151,5 @@ export async function loadQuickScanPool(
       attributes: true,
     },
   });
-  return { rules, poolSize, companies, requiresProcurementSearch };
+  return { rules, poolSize, companies, requiresProcurementSearch, strictSizeGate };
 }
