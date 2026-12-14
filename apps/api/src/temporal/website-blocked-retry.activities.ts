@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { enqueueRecoveryRejudge } from './website-recovery-rejudge';
 import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -330,6 +331,7 @@ export function createWebsiteBlockedRetryActivities(
                   workspaceId: input.workspaceId,
                   canonicalCompanyId: input.companyId,
                   ...(input.icpId ? { icpId: input.icpId } : {}),
+                  AND: representativeLeadWhere(),
                   status: { notIn: ['REJECTED', 'SUPPRESSED'] },
                   queue: { not: 'suppressed' },
                   OR: [

@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import {
@@ -748,7 +749,7 @@ export function createRun2Activities(deps: {
     }> {
       const { leads, jobs } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const leads = await tx.lead.findMany({
-          where: { icpId: args.icpId, fitVerdict: { not: null } },
+          where: { icpId: args.icpId, fitVerdict: { not: null }, AND: representativeLeadWhere() },
           select: { canonicalCompanyId: true, fitVerdict: true, fitReasons: true },
         });
         const jobs = await tx.discoveryCompanyJob.findMany({

@@ -1,3 +1,4 @@
+import { REPRESENTATIVE_LEAD_SQL } from '../../lead/lead-query-hygiene';
 import type { PrismaClient } from '@prisma/client';
 
 /**
@@ -132,8 +133,8 @@ export async function computeContactMetrics(
       // 2) valid_email_company_coverage：有 ≥1 VALID email 的 match 公司 ÷ match 公司（当前快照）。
       runner.query<{ match_total: unknown; match_with_valid: unknown }>(
         `WITH match_companies AS (
-           SELECT DISTINCT canonical_company_id AS company_id FROM lead
-            WHERE fit_verdict = 'match'${ws === null ? '' : ' AND workspace_id = $1'}
+           SELECT DISTINCT canonical_company_id AS company_id FROM lead l
+            WHERE fit_verdict = 'match' AND ${REPRESENTATIVE_LEAD_SQL.text}${ws === null ? '' : ' AND workspace_id = $1'}
          ), valid_companies AS (
            SELECT DISTINCT c.company_id FROM contact_point p
              JOIN canonical_contact c ON c.id = p.contact_id

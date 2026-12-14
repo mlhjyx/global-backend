@@ -798,65 +798,11 @@ export async function processStreamingL1MicroBatchHelper(
           }
         }
       }
-      const duplicate = prep.effectiveDomain && (fit.verdict === 'match' || (distributorIcp && buyerSource && fit.verdict === 'weak')) ?
-        await recordBuyerBranches(tx, args.workspaceId, args.runId, {
-          ...prep.company, domain: prep.effectiveDomain, country: displayCountry,
-        }, buyerSource, fit.verdict, distributorIcp) : undefined;
-      if (duplicate && fit.verdict === 'match') {
-        await tx.discoveryCompanyJob.updateMany({ where: { runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null },
-          data: { stage: 'skipped', lastErrorCode: 'L1_DUPLICATE_BUYER', finishedAt: new Date() } });
-        return false;
-      }
-      await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, fit);
+      const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
+      await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons });
       await tx.discoveryCompanyJob.updateMany({
         where: { runId: args.runId, canonicalCompanyId: prep.company.id },
-        data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: duplicate ? 'L1_DUPLICATE_BUYER' : null, finishedAt: new Date() },
-      });
-      const nextStats = mergeProgressSnapshot(run.stats, run, (current, now) => {
-        const l1 = current.stages.l1ExtractFit;
-        return {
-          ...current,
-          updatedAt: now,
-          stages: {
-            ...current.stages,
-            l1ExtractFit: {
-              ...l1,
-              processed: l1.processed + 1,
-              rawHttpHits: l1.rawHttpHits + (fetchMethod === 'raw_http' ? 1 : 0),
-              crawl4aiFallbacks: l1.crawl4aiFallbacks + (extraction?.usedCrawl4aiFallback ? 1 : 0),
-              pdfSkipped: l1.pdfSkipped + (extraction?.pdfSkipped ? 1 : 0),
-              wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
-              sharedFactHits: (l1.sharedFactHits ?? 0) + (prep.sharedFactHit ? 1 : 0),
-              cooldownFlagged: (l1.cooldownFlagged ?? 0) + (prep.cooldownFlagged ? 1 : 0),
-              cacheHits: (l1.cacheHits ?? 0) + (item.source === 'cache' ? 1 : 0),
-              escalatedCount: (l1.escalatedCount ?? 0) + (item.escalated ? 1 : 0),
-              fitMatch: l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
-              fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
-              fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
-            },
-          },
-          recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
-            companyId: prep.company.id,
-            name: prep.company.name,
-            domain: prep.effectiveDomain,
-            country: displayCountry,
-            stage: 'l1_scored',
-            fitVerdict: fit.verdict,
-            fitScore: fit.score,
-            fetchMethod,
-            channelsFound,
-            ...(prep.sharedFactHit ? { sharedFactHit: true } : {}),
-            ...(prep.cooldownFlagged
-              ? { cooldownFlagged: true, cooldownRetryAfterDays: prep.cooldownRetryAfterDays }
-              : {}),
-            reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
-            updatedAt: now,
-          }),
-        };
-      });
-      await tx.discoveryRun.update({
-        where: { id: args.runId },
-        data: { stats: nextStats as unknown as Prisma.InputJsonValue },
+        data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
       });
       await appendRunEvent(tx as never, {
         workspaceId: args.workspaceId,
@@ -871,6 +817,9 @@ export async function processStreamingL1MicroBatchHelper(
           channelsCount, pdfSkipped: extraction?.pdfSkipped ?? false, usedWwwRetry: extraction?.usedWwwRetry ?? false,
           usedCrawl4aiFallback: extraction?.usedCrawl4aiFallback ?? false,
           evidenceBasis: prep.candidate.evidenceLimit ?? (prep.sharedFactHit ? 'shared_facts' : 'website'),
+          buyerDomain: prep.effectiveDomain,
+          tradeRole: prep.candidate.profile.tradeRole,
+          distributorIcp,
           fitSource: item.source,
           icpVersionHash: item.icpVersionHash, factVersionHash: item.factVersionHash,
           ...(fit.evidenceAudit ? {
@@ -907,7 +856,60 @@ export async function processStreamingL1MicroBatchHelper(
           cooldownFlagged: prep.cooldownFlagged,
         },
       });
-      if (isAsyncRateLimitRetry && run.status !== 'RUNNING' && (fit.verdict === 'match' || fit.verdict === 'weak')) {
+      const selection = fit.verdict === 'match' || (distributorIcp && fit.verdict === 'weak')
+        ? await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId, prep.company.id, distributorIcp)
+        : undefined;
+      const nextStats = mergeProgressSnapshot(run.stats, run, (current, now) => {
+        const l1 = current.stages.l1ExtractFit;
+        return {
+          ...current,
+          updatedAt: now,
+          stages: {
+            ...current.stages,
+            l1ExtractFit: {
+              ...l1,
+              processed: l1.processed + 1,
+              rawHttpHits: l1.rawHttpHits + (fetchMethod === 'raw_http' ? 1 : 0),
+              crawl4aiFallbacks: l1.crawl4aiFallbacks + (extraction?.usedCrawl4aiFallback ? 1 : 0),
+              pdfSkipped: l1.pdfSkipped + (extraction?.pdfSkipped ? 1 : 0),
+              wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
+              sharedFactHits: (l1.sharedFactHits ?? 0) + (prep.sharedFactHit ? 1 : 0),
+              cooldownFlagged: (l1.cooldownFlagged ?? 0) + (prep.cooldownFlagged ? 1 : 0),
+              cacheHits: (l1.cacheHits ?? 0) + (item.source === 'cache' ? 1 : 0),
+              escalatedCount: (l1.escalatedCount ?? 0) + (item.escalated ? 1 : 0),
+              fitMatch: selection?.matches ?? l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
+              fitWeak: selection?.weak ?? l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
+              fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
+            },
+          },
+          recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
+            companyId: prep.company.id,
+            name: prep.company.name,
+            domain: prep.effectiveDomain,
+            country: displayCountry,
+            stage: 'l1_scored',
+            fitVerdict: fit.verdict,
+            fitScore: fit.score,
+            fetchMethod,
+            channelsFound,
+            ...(prep.sharedFactHit ? { sharedFactHit: true } : {}),
+            ...(prep.cooldownFlagged
+              ? { cooldownFlagged: true, cooldownRetryAfterDays: prep.cooldownRetryAfterDays }
+              : {}),
+            reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
+            updatedAt: now,
+          }).filter(item => !selection?.duplicates.has(item.companyId)).map(item => {
+            const notice = selection?.reviews.get(item.companyId);
+            return notice ? { ...item, reasonSummary: notice } : item;
+          }),
+        };
+      });
+      await tx.discoveryRun.update({
+        where: { id: args.runId },
+        data: { stats: nextStats as unknown as Prisma.InputJsonValue },
+      });
+      if (isAsyncRateLimitRetry && run.status !== 'RUNNING' && !selection?.duplicates.has(prep.company.id) &&
+          (fit.verdict === 'match' || fit.verdict === 'weak')) {
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,

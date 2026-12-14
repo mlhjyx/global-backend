@@ -1,3 +1,4 @@
+import { duplicateBuyerWhere } from '../../lead/lead-query-hygiene';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { scopeIndependentEnrichment } from '../enrichment-identity';
@@ -102,6 +103,8 @@ export async function selectRejudgeCandidates(
     where: {
       workspaceId: input.workspaceId,
       status: { not: 'SUPPRESSED' },
+      // Applies to explicit ids and to candidates found only through judgment history.
+      leads: { none: { workspaceId: input.workspaceId, icpId: input.icpId, ...duplicateBuyerWhere() } },
       ...(input.companyIds
         ? { id: { in: [...input.companyIds] } }
         : {

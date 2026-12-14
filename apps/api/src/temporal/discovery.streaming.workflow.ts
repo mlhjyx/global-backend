@@ -542,7 +542,12 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
     const l2MatchOnly = patched('streaming-l2-match-only-v1');
     const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
-    const eligible = selectTopKStreamingCompanies(l1Results, priorityPool ? l1Results.length : topKCap, {
+    // Earlier micro-batches may have returned a representative that later evidence replaced.
+    const duplicates = patched('streaming-buyer-representatives-v1') && l1Results.length
+      ? new Set(await streamingActivities.readDuplicateBuyerIds({ ...authority, runId: input.runId, icpId: input.icpId }))
+      : new Set<string>();
+    const representatives = l1Results.filter(item => !duplicates.has(item.companyId));
+    const eligible = selectTopKStreamingCompanies(representatives, priorityPool ? representatives.length : topKCap, {
       includeWeak: !l2MatchOnly,
     });
     // An accepted company below the ordinary score cut must also reach the child.

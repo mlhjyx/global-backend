@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import {
   ConflictException,
   Inject,
@@ -104,7 +105,7 @@ export class OutreachDraftService {
 
     const loaded = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const lead = await tx.lead.findUnique({
-        where: { id: leadId },
+        where: { id: leadId, AND: representativeLeadWhere() },
         select: {
           id: true,
           icpId: true,

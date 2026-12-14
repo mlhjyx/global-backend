@@ -46,7 +46,7 @@ import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
-import { buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter } from './lead-query-hygiene';
+import { isDuplicateBuyer, representativeLeadWhere, buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter } from './lead-query-hygiene';
 
 /** 列表/详情行的队列依据探针：只取一条 reject 裁决（有界），不把裁决历史拉进行。 */
 const REJECT_DECISION_PROBE = { where: { action: 'reject' }, select: { id: true }, take: 1 } as const;
@@ -362,7 +362,7 @@ export class LeadService {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       // 鲜度按联系人 ID 查证据；公司渠道与人员联系点重合时，交付前另作排除。
       const lead = await tx.lead.findUnique({
-        where: { id: leadId },
+        where: { id: leadId, AND: representativeLeadWhere() },
         include: { canonicalCompany: { include: { contacts: { select: { id: true } } } } },
       });
       if (!lead) {
@@ -570,6 +570,9 @@ export class LeadService {
             message: `lead is ${lead.status}; already past decision`,
           },
         });
+      }
+      if (isDuplicateBuyer(lead.fitReasons, lead.status)) {
+        throw new ConflictException({ error: { code: 'INVALID_STATE', message: '该分支已归并，请刷新后复核当前采购代表。' } });
       }
       this.assertLeadAcceptFitEligible(action, lead);
       const status = action === 'accept' ? 'QUALIFIED' : 'REJECTED';
@@ -953,11 +956,11 @@ export class LeadService {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const rows = await tx.lead.groupBy({
         by: ['queue', 'status'],
-        where: { icpId, ...reviewable },
+        where: { icpId, AND: representativeLeadWhere(), ...reviewable },
         _count: { _all: true, totalScore: true },
       });
       const humanRejected = await tx.lead.aggregate({
-        where: { icpId, status: 'REJECTED', ...reviewable, decisions: { some: { action: 'reject' } } },
+        where: { icpId, status: 'REJECTED', AND: representativeLeadWhere(), ...reviewable, decisions: { some: { action: 'reject' } } },
         _count: { _all: true, totalScore: true },
       });
       return summarizeLeadQueues(rows, humanRejected._count);
