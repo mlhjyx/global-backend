@@ -853,6 +853,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       if (typeof payload.website !== "string" || !payload.website) {
         throw new NonRetryableOutboxCommandError("UNDERSTANDING_OUTBOX_COMMAND_INVALID");
       }
+      const stage = payload.stage === "deep" ? ("deep" as const) : undefined;
       await this.startWorkflowIdempotent(
         UNDERSTANDING_WORKFLOW,
         {
@@ -862,6 +863,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           args: [{
             workspaceId: ev.workspaceId, companyId: ev.aggregateId, website: payload.website,
             executionContractVersion: CUSTOMER_COMMAND_VERSION, commandId: ev.eventId,
+            ...(stage ? { stage } : {}),
           }],
         },
         `understanding workflow for company ${ev.aggregateId}`,

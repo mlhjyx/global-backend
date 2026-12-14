@@ -27,6 +27,7 @@ import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-s
 import {
   cancelRunningUnderstandingStageRuns,
   FAST_OFFERING_SOURCE,
+  isUnderstandingTwoStageEnabled,
   lockCompanyProfile,
   normalizeWebsiteUrl,
   readLatestDeepStageRun,
@@ -544,7 +545,8 @@ export class CompanyService {
    * Queue another understanding attempt:
    * - 默认 full：DRAFT 期启动/重试；若同网址深度分析正在看门狗窗口内运行，拦截返回 409 UNDERSTANDING_DEEP_IN_PROGRESS；
    * - 传入新 website（DRAFT 或 REVIEW 期）：取消上一轮在途 stage_run 与 Temporal 工作流，清理上一站未勾选快抽产品并重跑；
-   * - 传入 stage='deep'：E1 阶段中继与工作流尚未接入两段式深度重试，先显式返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED，待 E2 放开。
+   * - 传入 stage='deep'（REVIEW 或 ACTIVE 期）：仅在最新同站深度分析已失败或超过看门狗超时时放行，
+   *   取消超时旧任务、预插 deep=running、发带 stage='deep' 的 outbox 命令，不修改 company_profile.status。
    */
   async retryUnderstanding(
     ctx: RequestContext,
@@ -553,17 +555,6 @@ export class CompanyService {
     options?: { stage?: 'full' | 'deep'; website?: string },
   ): Promise<{ company: CompanyRowWithDeepState }> {
     const requestedStage = options?.stage ?? 'full';
-    // 1) E1 阶段 outbox-relay 与 understandingWorkflow 尚未识别 stage='deep'，必须先 fail-closed 拒绝，
-    //    避免把 REVIEW 打回 ENRICHING 或在 ACTIVE 上留下卡死的 deep=running 行；待 E2 接线后放开。
-    if (requestedStage === 'deep') {
-      throw new ConflictException({
-        error: {
-          code: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
-          message: '两段式后台深度分析工作流尚未开启，暂不支持单独重试深度阶段',
-        },
-      });
-    }
-
     const requestedWebsite = options?.website?.trim() || undefined;
     if (requestedWebsite !== undefined) {
       await this.assertProfileWebsite(requestedWebsite);
@@ -592,6 +583,96 @@ export class CompanyService {
       const currentNorm = normalizeWebsiteUrl(company.website);
       const requestedNorm = normalizeWebsiteUrl(requestedWebsite);
       const isWebsiteChanged = Boolean(requestedWebsite && requestedNorm !== currentNorm);
+
+      // 1) 仅重试后台深度分析（stage === 'deep'）：受 UNDERSTANDING_TWO_STAGE_ENABLED 控制，
+      //    不改档案状态，仅放行失败或超看门狗的同站深度轮次
+      if (requestedStage === 'deep') {
+        if (!isUnderstandingTwoStageEnabled()) {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
+              message: '两段式深度分析暂未开启，无法单独重试后台深度分析',
+            },
+          });
+        }
+        if (isWebsiteChanged) {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_RETRY_NOT_ALLOWED',
+              message: '更换官网需执行全量理解，不能仅重试深度分析',
+            },
+          });
+        }
+        if (company.status !== 'REVIEW' && company.status !== 'ACTIVE') {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_RETRY_NOT_ALLOWED',
+              message: '仅在 REVIEW 或 ACTIVE 档案上允许单独重试深度分析',
+            },
+          });
+        }
+        if (!company.website) {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_WEBSITE_REQUIRED',
+              message: '先补企业官网，才能启动深度分析',
+            },
+          });
+        }
+        if (latestDeep && latestDeep.effectiveState === 'running') {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_DEEP_IN_PROGRESS',
+              message: '官网深度分析正在进行中，无需重复发起',
+            },
+          });
+        }
+        if (!latestDeep || latestDeep.effectiveState !== 'failed') {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_DEEP_RETRY_NOT_ALLOWED',
+              message: '当前没有失败或超时的后台深度分析可重试',
+            },
+          });
+        }
+
+        const cancelledCommandIds = latestDeep.staleTimedOut
+          ? (
+              await cancelRunningUnderstandingStageRuns(tx, {
+                workspaceId: ctx.workspaceId,
+                companyId: company.id,
+              })
+            ).cancelledCommandIds
+          : [];
+
+        const event = await tx.outboxEvent.create({
+          data: {
+            workspaceId: ctx.workspaceId,
+            eventType: 'CompanyProfileCreated',
+            schemaVersion: CUSTOMER_COMMAND_VERSION,
+            aggregateType: 'CompanyProfile',
+            aggregateId: company.id,
+            payload: {
+              website: company.website,
+              attemptId,
+              stage: 'deep',
+            },
+          },
+          select: { eventId: true },
+        });
+        await upsertUnderstandingStageRunStarted(tx, {
+          workspaceId: ctx.workspaceId,
+          companyId: company.id,
+          commandId: event.eventId,
+          website: company.website,
+          stage: 'deep',
+        });
+
+        return {
+          company: { ...company, understandingDeepState: 'running' as const },
+          cancelledCommandIds,
+        };
+      }
 
       // 2) 深度分析中或 DRAFT 期更换官网重跑：取消旧任务、清理上一站未勾选快抽产品草稿、重置为 DRAFT
       if (isWebsiteChanged && requestedWebsite) {

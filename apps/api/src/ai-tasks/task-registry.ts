@@ -63,6 +63,23 @@ const TAXONOMY_NORMALIZE_MODEL =
  */
 const TAXONOMY_NAICS_REFINE_MODEL =
   process.env.MODEL_TAXONOMY_NAICS_REFINE_MODEL?.trim() || 'claude-opus-5-5';
+/**
+ * 卖家官网两段式建档专用模型常量与时限（B1-7 PR-E2）：
+ * - WEBSITE_UNDERSTANDING_MODEL：开启两段式后的首屏简介与后台深度终稿，默认 gpt-6.2-sol；
+ * - WEBSITE_UNDERSTANDING_FAST_MODEL：开启两段式后的首屏快速产品与事实草稿，默认 deepseek-flash；
+ * 均不受通用 MODEL_ACQUISITION_MODEL（线上为 gpt-6-luna）影响，仍支持 MODEL_ACQUISITION_TASK_MODELS 任务级覆盖。
+ * 开关 UNDERSTANDING_TWO_STAGE_ENABLED 默认关闭时，AI_TASKS 注册合同维持原单段路由（ACQUISITION_FLASH_TIER_MODEL + 18s 首尝试）。
+ */
+const WEBSITE_UNDERSTANDING_MODEL =
+  process.env.MODEL_WEBSITE_UNDERSTANDING_MODEL?.trim() || 'gpt-6.2-sol';
+const WEBSITE_UNDERSTANDING_FAST_MODEL =
+  process.env.MODEL_WEBSITE_UNDERSTANDING_FAST_MODEL?.trim() || 'deepseek-flash';
+
+export const WEBSITE_UNDERSTANDING_DEEP_PRIMARY_TIMEOUT_MS = {
+  'company_understanding.extract_claims': 125_000,
+  'company_understanding.extract_offerings': 125_000,
+  'company_understanding.extract_profile': 30_000,
+} as const;
 
 /**
  * Optional per-task override: `MODEL_ACQUISITION_TASK_MODELS` is a JSON object
@@ -129,6 +146,33 @@ const acquisitionModel = (taskId: string, tierModel: string): string => {
   }
   return override;
 };
+
+/** 两段式深度阶段及首屏简介模型解析，不受 MODEL_ACQUISITION_MODEL 影响。 */
+export function websiteUnderstandingDeepModel(
+  taskId:
+    | 'company_understanding.extract_claims'
+    | 'company_understanding.extract_profile'
+    | 'company_understanding.extract_offerings',
+): string {
+  return acquisitionModel(taskId, WEBSITE_UNDERSTANDING_MODEL);
+}
+
+/** 两段式首屏快速抽取（extract_claims / extract_offerings）模型解析，不受 MODEL_ACQUISITION_MODEL 影响。 */
+export function websiteUnderstandingFastModel(
+  taskId: 'company_understanding.extract_claims' | 'company_understanding.extract_offerings',
+): string {
+  return acquisitionModel(taskId, WEBSITE_UNDERSTANDING_FAST_MODEL);
+}
+
+/** 开关关闭或历史单段工作流兼容路由：沿用原 ACQUISITION_FLASH_TIER_MODEL。 */
+export function legacyWebsiteUnderstandingModel(
+  taskId:
+    | 'company_understanding.extract_claims'
+    | 'company_understanding.extract_profile'
+    | 'company_understanding.extract_offerings',
+): string {
+  return acquisitionModel(taskId, ACQUISITION_FLASH_TIER_MODEL);
+}
 
 /** 启动日志用：被忽略的终判任务 override（空数组 = 无）。 */
 export function judgeModelOverrideRejections(): readonly JudgeOverrideRejection[] {
@@ -236,7 +280,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         confidence: boundedNumber(0, 1),
       }, ['type', 'statement', 'evidence', 'confidence'])),
     }, ['claims']),
-    // 抽取是高频、结构化任务：属 flash 档；获客网关暂无真 flash，见 ACQUISITION_FLASH_TIER_MODEL。
+    // 开关关闭时的默认单段路由（跟随 MODEL_ACQUISITION_MODEL）；开启两段式后分别由 websiteUnderstandingFastModel / websiteUnderstandingDeepModel 解析。
     model: acquisitionModel('company_understanding.extract_claims', ACQUISITION_FLASH_TIER_MODEL),
     acceptsModelSubstitute: true,
     risk: 'medium',
@@ -296,7 +340,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         confidence: boundedNumber(0, 1),
       }, ['name', 'description', 'evidence', 'confidence'])),
     }, ['offerings']),
-    // 与 Claim 抽取同为高频结构化任务：flash 档，见 ACQUISITION_FLASH_TIER_MODEL。
+    // 开关关闭时的默认单段路由（跟随 MODEL_ACQUISITION_MODEL）；开启两段式后分别由 websiteUnderstandingFastModel / websiteUnderstandingDeepModel 解析。
     model: acquisitionModel('company_understanding.extract_offerings', ACQUISITION_FLASH_TIER_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low', // 只进结构化知识库，不直接对外

@@ -57,7 +57,7 @@
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "acquisition-flash",
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 18000,
@@ -81,7 +81,7 @@
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "acquisition-flash",
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 18000,
@@ -108,7 +108,7 @@
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "acquisition-flash",
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 18000,
@@ -552,7 +552,7 @@
       "taskId": "company_understanding.extract_claims",
       "name": "company_understanding.extract_claims（卖家官网取事实）",
       "code": "apps/api/src/temporal/understanding.activities.ts",
-      "purpose": "从卖家官网页面抽取带原文引句的企业事实（能力、认证、产能、市场等）",
+      "purpose": "开关 UNDERSTANDING_TWO_STAGE_ENABLED 关闭（默认）时的单段官网事实抽取，仍跟随 MODEL_ACQUISITION_MODEL（线上 gpt-6-luna）与原预判跳过逻辑；开关开启后改走两段式首屏（id=49）与后台深度（id=51）独立路由",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -572,14 +572,14 @@
         "个人数据"
       ],
       "cacheable": true,
-      "timingNotes": "引导总限 32 秒；交互首尝试 29 秒、总限最多 44 秒。"
+      "timingNotes": "开关关闭态（默认）：首尝试 18 秒、交互窗口 44 秒（含 luna 剩余预算不足直接跳 flash，亦显式保留 18 秒首尝试）。"
     },
     {
       "id": 2,
       "taskId": "company_understanding.extract_offerings",
       "name": "company_understanding.extract_offerings（卖家官网取产品）",
       "code": "apps/api/src/temporal/understanding.activities.ts",
-      "purpose": "从卖家官网提取产品/服务名称、简述、参数与逐字依据",
+      "purpose": "开关 UNDERSTANDING_TWO_STAGE_ENABLED 关闭（默认）时的单段官网产品抽取，仍跟随 MODEL_ACQUISITION_MODEL（线上 gpt-6-luna）与原预判跳过逻辑；开关开启后改走两段式首屏（id=50）与后台深度（id=52）独立路由",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -599,14 +599,14 @@
         "个人数据"
       ],
       "cacheable": true,
-      "timingNotes": "引导总限 32 秒；交互首尝试 29 秒、总限最多 44 秒。"
+      "timingNotes": "开关关闭态（默认）：首尝试 18 秒、交互窗口 44 秒（含 luna 剩余预算不足直接跳 flash，亦显式保留 18 秒首尝试）。"
     },
     {
       "id": 3,
       "taskId": "company_understanding.extract_profile",
       "name": "company_understanding.extract_profile（卖家官网公司简介）",
       "code": "apps/api/src/temporal/understanding.activities.ts",
-      "purpose": "提炼卖家主营行业、经营性质与 80–150 字中文简介",
+      "purpose": "开关 UNDERSTANDING_TWO_STAGE_ENABLED 关闭（默认）时的单段官网简介抽取，仍跟随 MODEL_ACQUISITION_MODEL（线上 gpt-6-luna）与原预判跳过逻辑；开关开启后改走两段式独立路由（id=53）",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -626,7 +626,7 @@
         "个人数据"
       ],
       "cacheable": true,
-      "timingNotes": "引导总限 32 秒；交互首尝试 22 秒、总限最多 44 秒。"
+      "timingNotes": "开关关闭态（默认）：首尝试 18 秒、交互窗口 44 秒（含 luna 剩余预算不足直接跳 flash，亦显式保留 18 秒首尝试）。"
     },
     {
       "id": 4,
@@ -1838,6 +1838,137 @@
       "cacheable": false,
       "timingNotes": "白名单默认为空即关闭。当前租户通路走工作空间预算旁路，没有持久回执、Domain ACK 与 maxCostCents 拦截；去重由本空间 execution_operation 承担：同一 ICP 同一请求成功一次后复用，在途不重发，失败或结果不明最多共 3 次。行业与别名只走确定性路径，不触发 taxonomy.normalize 等其他任务。外部意图定时任务固定 allowLlm=false，只读别名与已确认计划，不调用模型。不接受替身模型，跨通道兜底对本任务硬关闭。",
       "cacheNotes": "不开模型结果缓存（cacheable=false），不写平台 TermAlias。原始码与映射结果记在本空间 execution_operation（resultSchema naics-refine-call/v1，不含产品原文）供同一 ICP 同一请求复用，复用时按当前平台节点重算最长现存祖先；计划首条查询的 naics_refinement 记 ICP 编号与版本、产品摘要、方法指纹、来源、行业子树、原始码与平台码；跨空间不共享。"
+    },
+    {
+      "id": 49,
+      "taskId": "company_understanding.extract_claims",
+      "name": "company_understanding.extract_claims（卖家官网两段式首屏快速取事实）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，首屏 48 秒交互窗口内快速抽取企业事实草稿（ingestKey 前缀 fast:），待后台深度终稿（id=51）按同页归一化相似度原子升级或淘汰",
+      "route": "stage-fast",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_WEBSITE_UNDERSTANDING_FAST_MODEL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 44000,
+      "primaryAttemptTimeoutMs": 22000,
+      "promptVersion": "prompt-v3",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "受首屏 48 秒总窗口约束，单次上限 min(44s, 剩余时间)，首尝试 22 秒；不受 MODEL_ACQUISITION_MODEL 影响，不走 luna 预判跳过；与后台 gpt-6.2-sol 缓存键按 model 天然隔离。"
+    },
+    {
+      "id": 50,
+      "taskId": "company_understanding.extract_offerings",
+      "name": "company_understanding.extract_offerings（卖家官网两段式首屏快速取产品）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，首屏 48 秒交互窗口内快速抽取产品草稿（source=understanding_fast），待后台深度终稿（id=52）保护人工勾选后原子升级或清理噪音",
+      "route": "stage-fast",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_WEBSITE_UNDERSTANDING_FAST_MODEL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 44000,
+      "primaryAttemptTimeoutMs": 22000,
+      "promptVersion": "prompt-v3",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "受首屏 48 秒总窗口约束，单次上限 min(44s, 剩余时间)，首尝试 22 秒；不受 MODEL_ACQUISITION_MODEL 影响，不走 luna 预判跳过；与后台 gpt-6.2-sol 缓存键按 model 天然隔离。"
+    },
+    {
+      "id": 51,
+      "taskId": "company_understanding.extract_claims",
+      "name": "company_understanding.extract_claims（卖家官网两段式后台深度取事实）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，后台单槽批处理活动以独立常量 WEBSITE_UNDERSTANDING_MODEL（默认 gpt-6.2-sol，开兜底时备 claude-sonnet-5-5）抽取终稿企业事实并按同页规则替换首屏草稿",
+      "route": "stage-deep",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_WEBSITE_UNDERSTANDING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 125000,
+      "promptVersion": "prompt-v3",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "单页首尝试 125 秒、总限 180 秒；单槽批处理站内并发上限 4、185s 软截止停止派新页、205s 硬返回已完成页、活动上限 220s/240s、工作流总限 240s；不受 MODEL_ACQUISITION_MODEL 影响。"
+    },
+    {
+      "id": 52,
+      "taskId": "company_understanding.extract_offerings",
+      "name": "company_understanding.extract_offerings（卖家官网两段式后台深度取产品）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，后台单槽批处理活动以独立常量 WEBSITE_UNDERSTANDING_MODEL（默认 gpt-6.2-sol，开兜底时备 claude-sonnet-5-5）抽取终稿产品并保护人工勾选完成替换",
+      "route": "stage-deep",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_WEBSITE_UNDERSTANDING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 125000,
+      "promptVersion": "prompt-v3",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "单页首尝试 125 秒、总限 180 秒；单槽批处理站内并发上限 4、185s 软截止停止派新页、205s 硬返回已完成页、活动上限 220s/240s、工作流总限 240s；不受 MODEL_ACQUISITION_MODEL 影响。"
+    },
+    {
+      "id": 53,
+      "taskId": "company_understanding.extract_profile",
+      "name": "company_understanding.extract_profile（卖家官网两段式公司简介）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，首屏并发及后台补跑均以独立常量 WEBSITE_UNDERSTANDING_MODEL（默认 gpt-6.2-sol，开兜底时备 claude-sonnet-5-5）生成行业与中文简介，避免快抽编造总部国家",
+      "route": "stage-deep",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_WEBSITE_UNDERSTANDING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v3",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "首屏并发首尝试 20 秒、总限 35 秒（受 48 秒交互总窗口约束）；后台补跑首尝试 30 秒、总限 120 秒；不受 MODEL_ACQUISITION_MODEL 影响，不走 luna 预判跳过。"
     }
   ]
 }

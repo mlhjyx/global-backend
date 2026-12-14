@@ -7,9 +7,13 @@ import {
   isCancellation,
   patched,
   proxyActivities,
+  sleep,
 } from '@temporalio/workflow';
-import type { UnderstandingActivities } from './understanding.activities';
-import { isOfferingSubpage } from '../adapters/site-links';
+import type {
+  DeepExtractionPageInput,
+  UnderstandingActivities,
+} from './understanding.activities';
+import { isOfferingSubpage, sellerWebsiteUrlKey } from '../adapters/site-links';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -69,10 +73,37 @@ const dbActs = proxyActivities<UnderstandingActivities>({
   retry: { maximumAttempts: 3 },
 });
 
+// 两段式后台深度抽取：单个批处理活动仅占租户 1 个并发槽，站内并发上限 4，每 10 秒心跳。
+// 活动内部在 185s 软截止不再派发新页、205s 回收已完成页，startToClose 220s 与软截止对齐，
+// scheduleToClose 240s 与工作流总预算对齐；最多 2 次尝试防 Worker 重启/早期瞬时失败。
+const deepModelActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '220 seconds',
+  scheduleToCloseTimeout: '240 seconds',
+  heartbeatTimeout: '30 seconds',
+  retry: {
+    maximumAttempts: 2,
+    initialInterval: '5 seconds',
+    backoffCoefficient: 2,
+  },
+});
+
+// 仅重试深度阶段（stage='deep'）装载历史页面专用预算：<= 60s（加上 240s 深度抽取 + 180s 落库 = 480s < 540s 看门狗）。
+const deepRetryCrawlActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '60 seconds',
+  scheduleToCloseTimeout: '75 seconds',
+  heartbeatTimeout: '30 seconds',
+  retry: {
+    maximumAttempts: 2,
+    initialInterval: '2 seconds',
+  },
+});
+
 export interface UnderstandingWorkflowInput extends CustomerCommand {
   workspaceId: string;
   companyId: string;
   website: string;
+  /** full（缺省）走全流程；deep 仅重试失败/超时的后台深度阶段，不改档案状态。 */
+  stage?: 'full' | 'deep';
 }
 
 /** A stage failure returns the profile to DRAFT with the failure recorded before the workflow fails. */
@@ -81,8 +112,12 @@ const GUIDED_WEBSITE_EXTRACTION_PATCH = 'understanding-guided-catalogs-parallel-
 const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extraction-deadline-v1';
 const PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH = 'understanding-partial-page-extraction-v1';
 export const MERGE_CLAIMS_INTO_OFFERINGS_PATCH = 'understanding-merge-claims-offerings-v1';
+export const TWO_STAGE_SOL_UNDERSTANDING_PATCH = 'understanding-two-stage-sol-v1';
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
+const DEEP_EXTRACTION_MS = 240_000;
+const DEEP_RETRY_LOAD_MS = 60_000;
+const DEEP_PAGE_TEXT_MAX_CHARS = 12_000;
 const HOME_DRAFT_PATCH = 's2-home-checkpoint-v1';
 const checkpointActs = proxyActivities<UnderstandingActivities>({
   scheduleToCloseTimeout: '6 seconds',
@@ -106,6 +141,111 @@ function invalidCustomerCommand(): never {
 }
 
 /**
+ * 纯函数裁剪后台深度阶段入参文本（保留前 75% + 后 25%，与 websiteModelText 12,000 字符口径一致），
+ * 不依赖 Node 内置模块，确保 Temporal Workflow 沙箱确定性重放。
+ */
+function trimWorkflowDeepPageText(text: string, maxChars = DEEP_PAGE_TEXT_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const marker = `\n...[truncated ${text.length - maxChars} chars]...\n`;
+  const budget = Math.max(256, maxChars - marker.length);
+  const headChars = Math.floor(budget * 0.75);
+  const tailChars = budget - headChars;
+  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`;
+}
+
+/**
+ * 区分「工作流自身预算到点」与「外层工作流被取消」：
+ * 若仅本预算计时器触发（外层作用域未被取消），抛不可重试 TimeoutError（记为 failed，允许 stage='deep' 重试）；
+ * 仅当外层工作流本身被取消（如换站或新重试抢占）时才原样抛出 CancelledFailure（记为 cancelled）。
+ */
+async function runWithWorkflowBudget<T>(budgetMs: number, fn: () => Promise<T>): Promise<T> {
+  const outerScope = CancellationScope.current();
+  const workScope = new CancellationScope();
+  const timerScope = new CancellationScope();
+  let budgetExpired = false;
+  void timerScope.run(() => sleep(budgetMs)).then(
+    () => {
+      budgetExpired = true;
+      workScope.cancel();
+    },
+    () => {
+      /* 任务提前结束或外层取消时正常清理计时器 */
+    },
+  );
+  try {
+    return await workScope.run(fn);
+  } catch (error) {
+    if (budgetExpired && !outerScope.consideredCancelled) {
+      throw ApplicationFailure.nonRetryable('UNDERSTANDING_DEEP_BUDGET_TIMEOUT', 'TimeoutError');
+    }
+    throw error;
+  } finally {
+    if (!timerScope.consideredCancelled) {
+      timerScope.cancel();
+    }
+  }
+}
+
+async function runDeepUnderstandingStage(input: {
+  authority: {
+    workspaceId: string;
+    companyId: string;
+    website: string;
+    executionContractVersion: CustomerCommand['executionContractVersion'];
+    commandId: CustomerCommand['commandId'];
+    evidenceVersion?: 1;
+  };
+  pages: DeepExtractionPageInput[];
+  needProfile: boolean;
+  mergeClaimsIntoOfferings: boolean;
+  fastCommandId?: string;
+}): Promise<void> {
+  let deepStage: UnderstandingStage = 'extract';
+  const outerScope = CancellationScope.current();
+  try {
+    const extraction = await runWithWorkflowBudget(DEEP_EXTRACTION_MS, () =>
+      deepModelActs.runDeepWebsiteExtraction({
+        ...input.authority,
+        pages: input.pages,
+        needProfile: input.needProfile,
+        guided: true,
+      }),
+    );
+    deepStage = 'persistClaims';
+    await dbActs.persistDeepUnderstanding({
+      ...input.authority,
+      claimPages: extraction.claimPages,
+      offeringPages: extraction.offeringPages,
+      pageTexts: input.pages.map((page) => ({ url: page.url, text: page.text })),
+      processedClaimPageUrls: extraction.processedClaimPageUrls,
+      processedOfferingPageUrls: extraction.processedOfferingPageUrls,
+      ...(input.fastCommandId ? { fastCommandId: input.fastCommandId } : {}),
+      mergeClaimsIntoOfferings: input.mergeClaimsIntoOfferings,
+      guided: true,
+      ...(extraction.profile ? { profile: extraction.profile } : {}),
+      model: extraction.model,
+      partialPages: extraction.partialPages,
+    });
+  } catch (deepError) {
+    if (!(deepError instanceof TemporalFailure) && !isCancellation(deepError)) {
+      throw deepError;
+    }
+    const workflowCancelled = outerScope.consideredCancelled && isCancellation(deepError);
+    try {
+      await CancellationScope.nonCancellable(() =>
+        dbActs.recordDeepUnderstandingFailure({
+          ...input.authority,
+          failure: describeUnderstandingFailure(deepStage, deepError),
+          cancelled: workflowCancelled,
+        }),
+      );
+    } catch {
+      /* 后台失败回写自身异常不得把首屏已可用档案打回 DRAFT */
+    }
+  }
+}
+
+/**
  * Durable orchestration of 企业理解 (PRD 5.2). Business state (CompanyProfile
  * status, Claims, Offerings) lives in PostgreSQL — the workflow only sequences
  * steps, survives failures, and retries activities.
@@ -122,6 +262,67 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     executionContractVersion: input.executionContractVersion,
     commandId: input.commandId,
   };
+
+  // 仅重试后台深度阶段（stage === 'deep'）：受两段式开关控制，不把档案打回 ENRICHING，
+  // 装载页面（<=60s）+ 深度抽取（<=240s）+ 落库（<=180s）总计 <=480s < 540s 看门狗；
+  // 失败只在 understanding_stage_run 记 deep=failed，原样保留首屏结果与 REVIEW/ACTIVE 状态。
+  if (input.stage === 'deep') {
+    patched(TWO_STAGE_SOL_UNDERSTANDING_PATCH);
+    const mergeClaimsIntoOfferings = patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH);
+    const deepAuthority = { workspaceId, companyId, website, ...command };
+    const outerScope = CancellationScope.current();
+    let loadStage: UnderstandingStage = 'crawlPages';
+    try {
+      const twoStageEnabled = await dbActs.isTwoStageUnderstandingEnabled();
+      if (!twoStageEnabled) {
+        await CancellationScope.nonCancellable(() =>
+          dbActs.recordDeepUnderstandingFailure({
+            ...deepAuthority,
+            failure: {
+              stage: 'extract',
+              errorType: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
+              control: false,
+            },
+            cancelled: false,
+          }),
+        );
+        return;
+      }
+      const loadDeadlineAt = Date.now() + DEEP_RETRY_LOAD_MS;
+      const loaded = await runWithWorkflowBudget(DEEP_RETRY_LOAD_MS, () =>
+        deepRetryCrawlActs.loadPagesForDeepRetry({
+          ...deepAuthority,
+          deadlineAt: loadDeadlineAt,
+        }),
+      );
+      loadStage = 'extract';
+      await runDeepUnderstandingStage({
+        authority: deepAuthority,
+        pages: loaded.pages,
+        needProfile: loaded.needProfile,
+        mergeClaimsIntoOfferings,
+        ...(loaded.fastCommandId ? { fastCommandId: loaded.fastCommandId } : {}),
+      });
+    } catch (deepError) {
+      if (!(deepError instanceof TemporalFailure) && !isCancellation(deepError)) {
+        throw deepError;
+      }
+      const workflowCancelled = outerScope.consideredCancelled && isCancellation(deepError);
+      try {
+        await CancellationScope.nonCancellable(() =>
+          dbActs.recordDeepUnderstandingFailure({
+            ...deepAuthority,
+            failure: describeUnderstandingFailure(loadStage, deepError),
+            cancelled: workflowCancelled,
+          }),
+        );
+      } catch {
+        /* 后台失败保底 */
+      }
+    }
+    return;
+  }
+
   const startedAt = Date.now();
   const evidenceMode = await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
   const evidenceVersion = evidenceMode === 1 && patched(HOME_DRAFT_PATCH) ? 1 as const : undefined;
@@ -129,9 +330,28 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   let stage: UnderstandingStage = 'crawlWebsite';
   let partial: boolean | undefined;
+  let twoStageFastPending:
+    | {
+        authority: {
+          workspaceId: string;
+          companyId: string;
+          website: string;
+          executionContractVersion: CustomerCommand['executionContractVersion'];
+          commandId: CustomerCommand['commandId'];
+          evidenceVersion?: 1;
+        };
+        pages: DeepExtractionPageInput[];
+        needProfile: boolean;
+        mergeClaimsIntoOfferings: boolean;
+        partialPages: number;
+      }
+    | undefined;
   try {
     if (patched(PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, website, ...command, ...evidence };
+      const twoStageEnabled = patched(TWO_STAGE_SOL_UNDERSTANDING_PATCH)
+        ? await dbActs.isTwoStageUnderstandingEnabled()
+        : false;
       const result = await extractWebsitePages({
         website: authority,
         deadlineAt: startedAt + INTERACTIVE_EXTRACTION_MS,
@@ -139,17 +359,23 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         selectSubpages: interactiveActs.selectWebsiteSubpages,
         setStage: (current) => { stage = current; },
         ...(evidenceVersion ? { saveHomepage: page => checkpointActs.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
+        ...(twoStageEnabled ? { twoStageFast: true } : {}),
       });
       partial = result.partial;
       stage = 'persistClaims';
       if (result.progress) await dbActs.persistWebsiteProgress({ ...authority, pages: result.progress });
-      await dbActs.persistClaims({ ...authority, pages: result.claims });
+      await dbActs.persistClaims({
+        ...authority,
+        pages: result.claims,
+        ...(twoStageEnabled ? { stage: 'fast' as const } : {}),
+      });
       stage = 'persistOfferings';
       const mergeClaimsIntoOfferings = patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH);
       await dbActs.persistOfferings({
         ...authority,
         pages: result.offerings,
         guided: true,
+        ...(twoStageEnabled ? { stage: 'fast' as const } : {}),
         ...(mergeClaimsIntoOfferings
           ? {
               claimPages: result.claims.map(({ url, claims }) => ({ url, claims })),
@@ -162,6 +388,45 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       if (result.profile) {
         stage = 'extractProfile';
         await dbActs.persistWebsiteProfile({ ...authority, ...result.profile });
+      }
+      if (twoStageEnabled) {
+        let homeKey: string | undefined;
+        try {
+          homeKey = sellerWebsiteUrlKey(result.homeUrl);
+        } catch {
+          homeKey = undefined;
+        }
+        const deepPages: DeepExtractionPageInput[] = [];
+        for (let idx = 0; idx < result.pages.length; idx += 1) {
+          const page = result.pages[idx];
+          const rawText = page.modelText ?? page.text;
+          const trimmed = trimWorkflowDeepPageText(rawText, DEEP_PAGE_TEXT_MAX_CHARS);
+          if (!trimmed.trim()) continue;
+          let isHome = idx === 0;
+          if (homeKey) {
+            try {
+              isHome = sellerWebsiteUrlKey(page.url) === homeKey;
+            } catch {
+              isHome = idx === 0;
+            }
+          }
+          deepPages.push({
+            url: page.url,
+            text: trimmed,
+            forOfferings: isHome || Boolean(page.productRole),
+            ...(isHome ? { isHomepage: true } : {}),
+          });
+        }
+        const needProfile =
+          !result.profile?.profile?.industry?.trim() ||
+          !result.profile?.profile?.summary?.trim();
+        twoStageFastPending = {
+          authority,
+          pages: deepPages,
+          needProfile,
+          mergeClaimsIntoOfferings,
+          partialPages: result.partialPages,
+        };
       }
     } else if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, ...command };
@@ -328,6 +593,25 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       }
     }
     throw error;
+  }
+
+  if (twoStageFastPending) {
+    // 两段式首屏落 REVIEW 并记录 fast=completed（以及开启时的 deep=running），随后在独立块内跑后台深度终稿。
+    const { runDeepStage } = await dbActs.completeFastUnderstandingStage({
+      ...twoStageFastPending.authority,
+      ...(partial === undefined ? {} : { partial }),
+      partialPages: twoStageFastPending.partialPages,
+      hasDeepPages: twoStageFastPending.pages.length > 0,
+    });
+    if (runDeepStage && twoStageFastPending.pages.length > 0) {
+      await runDeepUnderstandingStage({
+        authority: twoStageFastPending.authority,
+        pages: twoStageFastPending.pages,
+        needProfile: twoStageFastPending.needProfile,
+        mergeClaimsIntoOfferings: twoStageFastPending.mergeClaimsIntoOfferings,
+      });
+    }
+    return;
   }
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
