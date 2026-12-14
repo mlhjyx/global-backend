@@ -17,8 +17,12 @@
 解析逻辑实现在 [apps/api/src/discovery/taxonomy-resolver.ts](../../apps/api/src/discovery/taxonomy-resolver.ts)：
 
 1. 先规范化输入词并查 `TermAlias`；命中直接返回规范节点（零模型调用、零出网，覆盖全部国家词和高频行业词）。
-2. 未命中且调用方允许模型回填（`allowLlm=true`）时，调用 `taxonomy.normalize` 任务从当前词表标准码集合中受约束选择，校验返回值确实存在于 `CanonicalTaxonomy` 后写回 `TermAlias` 沉淀，供后续确定性复用。
+2. 未命中且调用方允许模型回填时，调用 taxonomy.normalize。每次至多读取 500 个节点并完整展示，输出枚举使用同一批码，允许返回 null。校验有效结果存在于 CanonicalTaxonomy 后写回 TermAlias，供后续确定性复用。
 3. 在发现热路径里，只有路由到了声明 `consumesResolvedTaxonomy` 的数据源（如 `wikidata`、`openstreetmap`）时才允许调用模型归一；只路由不消费词表结果的源时只查确定性别名。若单条查询的模型归一调用失败，自动回退各源内置词表继续执行，并在运行统计中记录 `taxonomyFallback` / `taxonomyModelSkipped`。
+
+## FDA 产品精修与专科检索
+
+产品精修为空时，openFDA 仍可按行业锚定的专科进行宽网检索。新计划的 product_code 保存实际检索范围，fda_refined_product_code 记录确认的产品码，fda_panel_fallback_codes 记录因精修无结果而放宽的专科产品码。定时复算的结果也汇总宽网码数量。
 
 ## NAICS 产品精修
 

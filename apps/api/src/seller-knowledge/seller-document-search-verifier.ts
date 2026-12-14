@@ -1,8 +1,14 @@
 /**
  * 卖家资料检索轻量校验与重排：
- * 只核验跨语种通用的结构化标识符（型号/系列、标准/协议号、显式版本/年份）与文档生命周期事实，
- * 不设统一分数硬阈值、不按大写词拦专名、不绑定行业属性词表或字面词干重合门槛，保留多语种稠密语义检索。
+ * 核验结构化标识符、文档生命周期，以及已识别的属性问题是否有正文证据。
  */
+
+import {
+  documentEvidenceClauses,
+  hasDocumentAttributeValue,
+  requestedDocumentAttributes,
+  type SellerDocumentAttribute,
+} from './seller-document-attribute-evidence';
 
 export interface ModelMention {
   raw: string; compact: string; baseCompact: string; tier: string | null; isSeries: boolean;
@@ -16,6 +22,8 @@ export interface VersionMention {
 export interface SearchQueryPlan {
   rawQuery: string; models: ModelMention[]; standards: StandardMention[]; standardsDisjunctive: boolean;
   versions: VersionMention[]; years: number[]; queryTerms: string[]; lexicalTsQuery: string | null; identifierPatterns: string[];
+  attributes: SellerDocumentAttribute[];
+  namedProduct: string | null;
 }
 export interface SearchCandidateRow {
   id: string; documentId: string; filename: string; parsedMeta: unknown; seq: number; text: string;
@@ -239,8 +247,13 @@ export function buildSearchQueryPlan(query: string): SearchQueryPlan {
     pushPat(std.baseNum ? `${std.org} ${std.baseNum}${std.letterSuffix}` : std.org);
     if (std.baseNum) pushPat(`${std.org}${std.baseNum}${std.letterSuffix}`);
   }
+  const attributes = requestedDocumentAttributes(trimmed, models.map((model) => model.raw));
+  // An explicit named product in an English value question needs name evidence even without a SKU.
+  const namedProduct = models.length === 0 && attributes.length > 0
+    ? trimmed.match(/\b(?:of|for)\s+([A-Z][a-z][A-Za-z0-9-]*)\s+(?:[a-z][a-z-]*\s+){1,3}[a-z][a-z-]*[?？]?$/u)?.[1] ?? null
+    : null;
   return {
-    rawQuery: trimmed, models, standards, versions, years, queryTerms, identifierPatterns,
+    rawQuery: trimmed, models, standards, versions, years, queryTerms, identifierPatterns, attributes, namedProduct,
     standardsDisjunctive: standards.length > 1 && /\b(?:or|either)\b|或者|还是/iu.test(trimmed),
     lexicalTsQuery: tsTokens.length > 0 ? tsTokens.map((t) => `'${t}'`).join(' | ') : null,
   };
@@ -395,7 +408,10 @@ export function verifyAndRankSearchCandidates(
   const knownExactModels = new Set<string>();
   for (const c of surviving) for (const m of c.effectiveModels) if (!m.isSeries) knownExactModels.add(m.compact);
 
-  const verified: Array<VerifiedSearchResult & { id: string }> = [];
+  const namedProductPattern = plan.namedProduct
+    ? new RegExp(`(?<![A-Za-z0-9-])${plan.namedProduct.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![A-Za-z0-9-])`, 'iu')
+    : null;
+  const verified: Array<VerifiedSearchResult & { id: string; attributes: SellerDocumentAttribute[] }> = [];
   for (const cand of surviving) {
     let modelBonus = 0;
     if (plan.models.length > 0) {
@@ -427,6 +443,31 @@ export function verifyAndRankSearchCandidates(
       if (!plan.years.every((yr) => coversYear(cand.combinedText, yr))) continue;
       verBonus += 0.06;
     }
+    if (namedProductPattern &&
+        !namedProductPattern.test(`${cand.row.text}\n${cand.headingText}\n${cand.row.filename}`)) continue;
+
+    let attributes: SellerDocumentAttribute[] = [];
+    if (plan.attributes.length > 0) {
+      let clauses = documentEvidenceClauses(cand.row.text);
+      if (plan.models.length > 0 && cand.effectiveModels.filter((model) => !model.isSeries).length > 1) {
+        let modelInScope = false;
+        clauses = clauses.filter((clause) => {
+          const { spans: standards } = extractStandards(clause);
+          const { spans: versions } = extractVersions(clause, true);
+          const explicit = extractModels(clause, [...standards, ...versions]).filter((model) => !model.isSeries);
+          if (explicit.length > 0) {
+            modelInScope = explicit.length === 1 &&
+              plan.models.some((requested) => modelMatches(requested, explicit[0], knownExactModels) !== null);
+          }
+          return modelInScope;
+        });
+      }
+      attributes = plan.attributes.filter((attribute) =>
+        clauses.some((clause) => hasDocumentAttributeValue(clause, attribute)),
+      );
+      if (attributes.length === 0) continue;
+    }
+
     const bodyForTerms = `${cand.row.text} ${cand.headingText}`;
     const termHits = plan.queryTerms.reduce(
       (acc, term) => acc + (new RegExp(`(?<![A-Za-z0-9])${term.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'iu').test(bodyForTerms) ? 1 : 0),
@@ -437,8 +478,30 @@ export function verifyAndRankSearchCandidates(
     const cosine = Math.max(0, Math.min(1, 1 - cand.row.dist));
     const lexScore = Math.min(Math.max(cand.row.lexRank, 0), 1.5) * 0.3;
     const score = 0.7 * cosine + lexScore + modelBonus + stdBonus + verBonus + softTermBonus;
-    verified.push({ id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename, seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)) });
+    verified.push({ id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename, seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)), attributes });
   }
   verified.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  return verified.slice(0, limit).map(({ id: _id, ...rest }) => rest);
+  let hits = verified.slice(0, limit);
+  const missing = new Set(plan.attributes);
+  for (const hit of hits) for (const attribute of hit.attributes) missing.delete(attribute);
+
+  if (missing.size > 0) {
+    // A lower-ranked chunk may be the only evidence for one part of the question.
+    const required = new Set(plan.attributes);
+    const selected = new Set<(typeof verified)[number]>();
+    for (const hit of verified) {
+      if (!hit.attributes.some((attribute) => required.has(attribute))) continue;
+      selected.add(hit);
+      for (const attribute of hit.attributes) required.delete(attribute);
+      if (required.size === 0 || selected.size === limit) break;
+    }
+    if (required.size > 0) return [];
+    hits = verified.filter((hit) => {
+      if (selected.has(hit)) return true;
+      if (selected.size === limit) return false;
+      selected.add(hit);
+      return true;
+    });
+  }
+  return hits.map(({ id: _id, attributes: _attributes, ...result }) => result);
 }
