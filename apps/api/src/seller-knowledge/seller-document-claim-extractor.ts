@@ -348,6 +348,73 @@ interface RawSegment {
   readonly byteOffset: number;
 }
 
+function hasClosingBracketAhead(text: string, fromIdx: number): boolean {
+  for (let i = fromIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === ')' || ch === '）' || ch === ']' || ch === '】') return true;
+  }
+  return false;
+}
+
+/**
+ * 按顶层分号/换行拆分多参数条目：括号 `(...)` / `（...）` / `[...]` / `【...】` 内的分号不拆分，
+ * 避免将 `Repeatability: ±5 µm (±2 µm optional; dependent on feedback option)` 误拆出 `dependent on feedback option)` 残片；
+ * 行边界自动重置括号深度，防止脏数据里单个未闭合左括号吞掉后续行。
+ */
+export function splitTopLevelAttributeClauses(text: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === '(' || ch === '（' || ch === '[' || ch === '【') {
+      depth += 1;
+    } else if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      if (depth > 0) depth -= 1;
+    } else if (ch === '\n' || (depth === 0 && (ch === ';' || ch === '；'))) {
+      const piece = text.slice(start, i).trim();
+      if (piece) out.push(piece);
+      start = i + 1;
+      if (ch === '\n') depth = 0;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function splitLineVerbatimSentences(lineText: string): Array<{ readonly text: string; readonly start: number }> {
+  const spans: Array<{ readonly text: string; readonly start: number }> = [];
+  let depth = 0;
+  let segStart = 0;
+  for (let i = 0; i < lineText.length; i += 1) {
+    const ch = lineText[i]!;
+    if (ch === '(' || ch === '（' || ch === '[' || ch === '【') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    const isHardEnd = ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?';
+    const isTopSemi = (ch === ';' || ch === '；') && (depth === 0 || !hasClosingBracketAhead(lineText, i + 1));
+    if (isHardEnd || isTopSemi) {
+      spans.push({ text: lineText.slice(segStart, i + 1), start: segStart });
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === '.' && depth === 0 && /^\.\s+[A-Z\u4e00-\u9fff]/u.test(lineText.slice(i))) {
+      spans.push({ text: lineText.slice(segStart, i), start: segStart });
+      segStart = i;
+    }
+  }
+  if (segStart < lineText.length) {
+    spans.push({ text: lineText.slice(segStart), start: segStart });
+  }
+  return spans;
+}
+
 /** 将分块拆成保留原字符的子句/行/列表项，返回每个片段在原文本中的精确 UTF-8 起始字节。 */
 function splitVerbatimSegments(chunkText: string): RawSegment[] {
   const out: RawSegment[] = [];
@@ -373,10 +440,8 @@ function splitVerbatimSegments(chunkText: string): RawSegment[] {
       }
       continue;
     }
-    const sentenceRe = /[^。！？!?;；]+(?:[。！？!?;；]|(?=\.\s+[A-Z\u4e00-\u9fff])|$)/gu;
-    let sentMatch: RegExpExecArray | null;
-    while ((sentMatch = sentenceRe.exec(lineText)) !== null) {
-      const raw = sentMatch[0];
+    for (const sent of splitLineVerbatimSentences(lineText)) {
+      const raw = sent.text;
       const leadingWs = /^\s*/u.exec(raw)?.[0].length ?? 0;
       const trimmed = raw.trim();
       if (trimmed.length < MIN_SEGMENT_CHARS) continue;
@@ -385,7 +450,7 @@ function splitVerbatimSegments(chunkText: string): RawSegment[] {
           ? Array.from(trimmed).slice(0, MAX_DOCUMENT_CLAIM_QUOTE_CHARS).join('').trim()
           : trimmed;
       if (clamped.length < MIN_SEGMENT_CHARS) continue;
-      const charIndex = lineStartChar + sentMatch.index + leadingWs;
+      const charIndex = lineStartChar + sent.start + leadingWs;
       const byteOffset = Buffer.byteLength(chunkText.slice(0, charIndex), 'utf8');
       out.push({ text: clamped, byteOffset });
     }
@@ -499,6 +564,7 @@ interface FlatDimClaimSpec {
   readonly colKey: string;
   readonly rawValue: string;
   readonly unit?: string;
+  readonly looseSpace?: boolean;
 }
 
 interface FlatCellSpan {
@@ -507,17 +573,24 @@ interface FlatCellSpan {
   readonly end: number;
 }
 
+const RAW_MERGED_ROW_MARKER = '原始规格表行（含合并列待人工核对）';
 const FLAT_DIM_COL_SPLIT_RE = /[ \t]{2,}/gu;
 const FOOTNOTE_STRIP_RE = /[➀-➉①-⑩*†‡]+$/gu;
-const SINGLE_LETTER_DIM_CLAIM_RE =
-  /(?:^|[:：]\s*)(?:Dimension\s+)?([A-Z])\s*[:：=]\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;.)）])/u;
-const ZH_SINGLE_LETTER_DIM_CLAIM_RE =
-  /的\s*([A-Z])\s*尺寸(?:为|是|:|：)\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?/u;
-const BEFORE_DIM_CLAIM_RE =
-  /(?:^|[:：]\s*)(Tube\s*OD|Weld\s*Size|Socket\s*Weld(?:\s*Size)?|OD)\s*[:：=]\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;.)）])/iu;
+// 通用单字母表头列（支持可选括号/破折号说明，如 `E (minimum nominal opening): 7/16 in.`、`E（最小公称开口）: 7/16 in.`、`A = 1.39 in.`）
+const SINGLE_LETTER_DIM_SEP_GLOBAL_RE =
+  /(?:^|[:：,;，；、([（]\s*)(?:Dimension\s+)?([A-Z])(?:\s*(?:\([^)]{1,60}\)|（[^）]{1,60}）|[-–—]\s*[A-Za-z\u4e00-\u9fff][^:：=;\n]{1,50}))?\s*[:：=]\s*([-−–+±]?\d+(?:[ -]\d+\/\d+|\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;，；、.)）])/gu;
+// 通用中文表头字母列陈述（如 `的 A 尺寸为 1.13 in.`、`接头 A 尺寸为 1.42 in.`、`，D 为 0.50 in.`、`，E（最小开口）为 0.09 in.`）
+const ZH_SINGLE_LETTER_DIM_GLOBAL_RE =
+  /(?:(?:^|[:：,;，；、([（]\s*|的\s*)([A-Z])(?:\s*(?:\([^)]{1,60}\)|（[^）]{1,60}）))?\s*(?:尺寸)?\s*(?:为|是)|[\u4e00-\u9fff]\s*([A-Z])(?:\s*(?:\([^)]{1,60}\)|（[^）]{1,60}）))?\s*尺寸\s*(?:为|是))\s*([-−–+±]?\d+(?:[ -]\d+\/\d+|\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;，；、。.)）])/gu;
+// 显式声明中的无冒号空格列绑定（如 `，A 1.08 in.，D 0.60 in.，E 9/16 in.`），要求前接字段分隔符且后接标点或句尾，避免误伤普通英文冠词或原表行
+const SPACE_SINGLE_LETTER_DIM_GLOBAL_RE =
+  /(?:[:：,;，；、]\s*)(?:Dimension\s+)?([A-Z])(?:\s*(?:\([^)]{1,60}\)|（[^）]{1,60}）))?\s+([-−–+±]?\d+(?:[ -]\d+\/\d+|\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s*(?:$|[,;，；、。.)）]))/gu;
+// 订货号前列的管径/焊口列（支持 `: / = / 为 / 是` 或空格分隔，如 `Tube OD 1/4 in.`、`Tube OD 为 1/8 in.`、`Weld Size 1/8 in.`）
+const BEFORE_DIM_CLAIM_GLOBAL_RE =
+  /(?:^|(?:[:：,;，；、([（]|的)\s*)(Tube\s*OD|Socket\s*Weld(?:\s*Size)?|Weld\s*Size|OD)(?:\s*(?:\([^)]{1,45}\)|（[^）]{1,45}）))?(?:\s*(?:[:：=]|为|是)\s*|\s+(?=[-−–+±]?\d))([-−–+±]?\d+(?:[ -]\d+\/\d+|\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;，；、。.)）])/giu;
 const FLAT_DIM_ANCHOR_HDR_RE = /^(?:number|ordering\s*number|part\s*number|part\s*no\.?|model|code)$/iu;
 const FLAT_DIM_UNIT_BANNER_RE = /\bDimensions\s*,\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)\b/iu;
-const FLAT_DIM_VALUE_CELL_RE = /^[-−–+±]?\d+(?:\/\d+|\.\d+)?(?:-\d+\/\d+)?$/u;
+const FLAT_DIM_VALUE_CELL_RE = /^[-−–+±]?\d+(?:\/\d+|\.\d+)?(?:[ -]\d+\/\d+)?$/u;
 const FLAT_DIM_CALLOUT_CELL_RE = /^[A-Z]$/u;
 
 function splitFlatDimCells(line: string): FlatCellSpan[] {
@@ -551,7 +624,7 @@ function normalizeDimUnit(raw?: string): string | undefined {
 
 function parseDimNumeric(raw: string): number | null {
   const cleaned = raw.trim().replace(/[−–]/gu, '-');
-  const mixed = /^(-?\d+)-(\d+)\/(\d+)$/u.exec(cleaned);
+  const mixed = /^(-?\d+)[ -](\d+)\/(\d+)$/u.exec(cleaned);
   if (mixed) {
     const den = Number(mixed[3]);
     if (!den) return null;
@@ -576,37 +649,64 @@ function dimValuesMatch(claimedRaw: string, cellRaw: string): boolean {
   return Math.abs(a - b) <= Math.max(1e-6, Math.abs(b) * 1e-4);
 }
 
-function extractFlatDimensionFieldClaim(statement: string): FlatDimClaimSpec | null {
-  const beforeMatch = BEFORE_DIM_CLAIM_RE.exec(statement);
-  if (beforeMatch) {
-    const rawLabel = beforeMatch[1]!.toLowerCase().replace(/\s+/gu, ' ');
+/** 提取陈述中全部扁平尺寸表列绑定（支持单字段、多字段复合句、字母列加括号/破折号说明、中文列陈述及空格分隔列绑定）。 */
+export function extractFlatDimensionFieldClaims(statement: string): FlatDimClaimSpec[] {
+  if (!statement || statement.includes(RAW_MERGED_ROW_MARKER)) return [];
+  const specs: FlatDimClaimSpec[] = [];
+  const seen = new Set<string>();
+  const add = (spec: FlatDimClaimSpec) => {
+    const key = `${spec.kind}|${spec.colKey}|${spec.rawValue.trim()}|${spec.unit ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    specs.push(spec);
+  };
+
+  BEFORE_DIM_CLAIM_GLOBAL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BEFORE_DIM_CLAIM_GLOBAL_RE.exec(statement)) !== null) {
+    const rawLabel = m[1]!.toLowerCase().replace(/\s+/gu, ' ');
     const colKey = rawLabel.includes('weld') ? 'size' : 'od';
-    return {
+    add({
       kind: 'before',
       colKey,
-      rawValue: beforeMatch[2]!,
-      unit: normalizeDimUnit(beforeMatch[3]),
-    };
+      rawValue: m[2]!,
+      unit: normalizeDimUnit(m[3]),
+    });
   }
-  const zhMatch = ZH_SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
-  if (zhMatch) {
-    return {
+
+  SINGLE_LETTER_DIM_SEP_GLOBAL_RE.lastIndex = 0;
+  while ((m = SINGLE_LETTER_DIM_SEP_GLOBAL_RE.exec(statement)) !== null) {
+    add({
       kind: 'after',
-      colKey: zhMatch[1]!.toUpperCase(),
-      rawValue: zhMatch[2]!,
-      unit: normalizeDimUnit(zhMatch[3]),
-    };
+      colKey: m[1]!.toUpperCase(),
+      rawValue: m[2]!,
+      unit: normalizeDimUnit(m[3]),
+    });
   }
-  const enMatch = SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
-  if (enMatch) {
-    return {
+
+  ZH_SINGLE_LETTER_DIM_GLOBAL_RE.lastIndex = 0;
+  while ((m = ZH_SINGLE_LETTER_DIM_GLOBAL_RE.exec(statement)) !== null) {
+    const letter = (m[1] ?? m[2])!.toUpperCase();
+    add({
       kind: 'after',
-      colKey: enMatch[1]!.toUpperCase(),
-      rawValue: enMatch[2]!,
-      unit: normalizeDimUnit(enMatch[3]),
-    };
+      colKey: letter,
+      rawValue: m[3]!,
+      unit: normalizeDimUnit(m[4]),
+    });
   }
-  return null;
+
+  SPACE_SINGLE_LETTER_DIM_GLOBAL_RE.lastIndex = 0;
+  while ((m = SPACE_SINGLE_LETTER_DIM_GLOBAL_RE.exec(statement)) !== null) {
+    add({
+      kind: 'after',
+      colKey: m[1]!.toUpperCase(),
+      rawValue: m[2]!,
+      unit: normalizeDimUnit(m[3]),
+      looseSpace: true,
+    });
+  }
+
+  return specs;
 }
 
 function findFlatDimensionHeaderAbove(
@@ -688,10 +788,12 @@ export function verifyFlatDimensionColumnClaim(input: {
   readonly quoteEndChar: number;
 }): { readonly status: 'verified' | 'rejected' | 'ambiguous_merged_row' | 'not_applicable' } {
   const { statement, quote, contextText, quoteStartChar } = input;
-  if (!contextText || quote.includes('|')) return { status: 'not_applicable' };
+  if (!contextText || quote.includes('|') || statement.includes(RAW_MERGED_ROW_MARKER)) {
+    return { status: 'not_applicable' };
+  }
 
-  const spec = extractFlatDimensionFieldClaim(statement);
-  if (!spec) return { status: 'not_applicable' };
+  const rawSpecs = extractFlatDimensionFieldClaims(statement);
+  if (rawSpecs.length === 0) return { status: 'not_applicable' };
 
   const lines = contextText.split('\n');
   let offset = 0;
@@ -709,10 +811,12 @@ export function verifyFlatDimensionColumnClaim(input: {
   const header = findFlatDimensionHeaderAbove(lines, quoteLineIdx);
   if (!header) return { status: 'not_applicable' };
 
-  // 单位冲突直接拒绝（如 Dimensions, in. 表被写成 mm）
-  if (header.tableUnit && spec.unit && header.tableUnit !== spec.unit) {
-    return { status: 'rejected' };
-  }
+  const headerAfterLetters = new Set(header.afterHeaders.map((h) => h.letter));
+  // 空格分隔的宽松列绑定仅在命中当前表头字母列或带长度单位时纳入核对，防止无关正文词被误拦
+  const specs = rawSpecs.filter(
+    (s) => !s.looseSpace || s.kind === 'before' || headerAfterLetters.has(s.colKey) || s.unit !== undefined,
+  );
+  if (specs.length === 0) return { status: 'not_applicable' };
 
   const rowLine = lines[quoteLineIdx]!;
   const stmtIds = extractProductIdentifiers(statement);
@@ -733,91 +837,141 @@ export function verifyFlatDimensionColumnClaim(input: {
     return { status: 'rejected' };
   }
 
-  if (spec.kind === 'before') {
-    const rawBefore = rowCells.slice(0, rowAnchorIdx);
-    const valueBefore = rawBefore.filter(
-      (c) => !FLAT_DIM_CALLOUT_CELL_RE.test(c.text) && FLAT_DIM_VALUE_CELL_RE.test(c.text),
-    );
-    if (header.beforeHeaders.length === 0 || valueBefore.length !== header.beforeHeaders.length) {
-      return { status: 'ambiguous_merged_row' };
-    }
-    const targetIdx = header.beforeHeaders.indexOf(spec.colKey);
-    if (targetIdx < 0 || targetIdx >= valueBefore.length) return { status: 'rejected' };
-    return dimValuesMatch(spec.rawValue, valueBefore[targetIdx]!.text)
-      ? { status: 'verified' }
-      : { status: 'rejected' };
-  }
-
-  // afterHeaders: A / B / D / E / F / J ...
-  const targetColPos = header.afterHeaders.findIndex((h) => h.letter === spec.colKey);
-  if (targetColPos < 0) return { status: 'rejected' };
-
+  const valueBefore = rowCells
+    .slice(0, rowAnchorIdx)
+    .filter((c) => !FLAT_DIM_CALLOUT_CELL_RE.test(c.text) && FLAT_DIM_VALUE_CELL_RE.test(c.text));
   const afterCells = rowCells
     .slice(rowAnchorIdx + 1)
     .filter((c) => FLAT_DIM_VALUE_CELL_RE.test(c.text));
 
-  if (afterCells.length === header.afterHeaders.length) {
-    return dimValuesMatch(spec.rawValue, afterCells[targetColPos]!.text)
-      ? { status: 'verified' }
-      : { status: 'rejected' };
-  }
-
-  if (afterCells.length > header.afterHeaders.length) {
-    return { status: 'rejected' };
-  }
-
   // 缺列（合并单元格）场景：仅当表头与数据行保留真实水平宽空白（如 pdftotext -layout，最大列间距 ≥ 4 空格）时按水平列坐标精确对齐
-  let maxHeaderGap = 0;
-  for (let i = 1; i < header.afterHeaders.length; i += 1) {
-    maxHeaderGap = Math.max(
-      maxHeaderGap,
-      header.afterHeaders[i]!.span.start - header.afterHeaders[i - 1]!.span.end,
-    );
+  let alignedCollapsedMap: Map<number, FlatCellSpan> | null | undefined;
+  const resolveCollapsedMap = (): Map<number, FlatCellSpan> | null => {
+    if (alignedCollapsedMap !== undefined) return alignedCollapsedMap;
+    let maxHeaderGap = 0;
+    for (let i = 1; i < header.afterHeaders.length; i += 1) {
+      maxHeaderGap = Math.max(
+        maxHeaderGap,
+        header.afterHeaders[i]!.span.start - header.afterHeaders[i - 1]!.span.end,
+      );
+    }
+    let maxRowGap = 0;
+    for (let i = 1; i < afterCells.length; i += 1) {
+      maxRowGap = Math.max(maxRowGap, afterCells[i]!.start - afterCells[i - 1]!.end);
+    }
+    if (maxHeaderGap < 4 || maxRowGap < 4) {
+      alignedCollapsedMap = null;
+      return null;
+    }
+    const mappedByCol = new Map<number, FlatCellSpan>();
+    let minHeaderIdx = 0;
+    for (const cell of afterCells) {
+      const cellCenter = (cell.start + cell.end) / 2;
+      let bestH = -1;
+      let bestDist = Infinity;
+      for (let h = minHeaderIdx; h < header.afterHeaders.length; h += 1) {
+        const hSpan = header.afterHeaders[h]!.span;
+        const hCenter = (hSpan.start + hSpan.end) / 2;
+        const dist = Math.abs(cellCenter - hCenter);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestH = h;
+        }
+      }
+      if (bestH < 0) {
+        alignedCollapsedMap = null;
+        return null;
+      }
+      const prevGap =
+        bestH > 0
+          ? header.afterHeaders[bestH]!.span.start - header.afterHeaders[bestH - 1]!.span.end
+          : 10;
+      const nextGap =
+        bestH + 1 < header.afterHeaders.length
+          ? header.afterHeaders[bestH + 1]!.span.start - header.afterHeaders[bestH]!.span.end
+          : 10;
+      const tolerance = Math.max(5, Math.min(prevGap, nextGap) * 0.65);
+      if (bestDist > tolerance) {
+        alignedCollapsedMap = null;
+        return null;
+      }
+      mappedByCol.set(bestH, cell);
+      minHeaderIdx = bestH + 1;
+    }
+    alignedCollapsedMap = mappedByCol;
+    return mappedByCol;
+  };
+
+  let hasAmbiguous = false;
+  for (const spec of specs) {
+    // 单位冲突直接拒绝（如 Dimensions, in. 表被写成 mm）
+    if (header.tableUnit && spec.unit && header.tableUnit !== spec.unit) {
+      return { status: 'rejected' };
+    }
+
+    if (spec.kind === 'before') {
+      if (header.beforeHeaders.length === 0 || valueBefore.length !== header.beforeHeaders.length) {
+        hasAmbiguous = true;
+        continue;
+      }
+      const targetIdx = header.beforeHeaders.indexOf(spec.colKey);
+      if (targetIdx < 0 || targetIdx >= valueBefore.length) return { status: 'rejected' };
+      if (!dimValuesMatch(spec.rawValue, valueBefore[targetIdx]!.text)) {
+        return { status: 'rejected' };
+      }
+      continue;
+    }
+
+    // afterHeaders: A / B / D / E / F / J ...
+    const targetColPos = header.afterHeaders.findIndex((h) => h.letter === spec.colKey);
+    if (targetColPos < 0) return { status: 'rejected' };
+
+    if (afterCells.length === header.afterHeaders.length) {
+      if (!dimValuesMatch(spec.rawValue, afterCells[targetColPos]!.text)) {
+        return { status: 'rejected' };
+      }
+      continue;
+    }
+
+    if (afterCells.length > header.afterHeaders.length) {
+      return { status: 'rejected' };
+    }
+
+    const mapped = resolveCollapsedMap();
+    if (!mapped) {
+      hasAmbiguous = true;
+      continue;
+    }
+    const matchedCell = mapped.get(targetColPos);
+    if (!matchedCell || !dimValuesMatch(spec.rawValue, matchedCell.text)) {
+      return { status: 'rejected' };
+    }
   }
-  let maxRowGap = 0;
-  for (let i = 1; i < afterCells.length; i += 1) {
-    maxRowGap = Math.max(maxRowGap, afterCells[i]!.start - afterCells[i - 1]!.end);
-  }
-  if (maxHeaderGap < 4 || maxRowGap < 4) {
+
+  if (hasAmbiguous) {
     return { status: 'ambiguous_merged_row' };
   }
 
-  // 保留了水平坐标的宽空白排版：单调将每个单元格映射到水平中心最接近且在容差内的表头列
-  const mappedByCol = new Map<number, FlatCellSpan>();
-  let minHeaderIdx = 0;
-  for (const cell of afterCells) {
-    const cellCenter = (cell.start + cell.end) / 2;
-    let bestH = -1;
-    let bestDist = Infinity;
-    for (let h = minHeaderIdx; h < header.afterHeaders.length; h += 1) {
-      const hSpan = header.afterHeaders[h]!.span;
-      const hCenter = (hSpan.start + hSpan.end) / 2;
-      const dist = Math.abs(cellCenter - hCenter);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestH = h;
-      }
+  // 防多子句夹带幻觉数值/单位（如合法尺寸后私自拼接 `999 V` 或不存在的英寸值）
+  if (!inchValuesMatchQuote(statement, quote)) {
+    return { status: 'rejected' };
+  }
+  const stmtQs = extractQuantities(statement);
+  if (stmtQs.length > 0) {
+    const quoteQs = extractQuantities(quote, contextText);
+    const verifiedLengthQs = specs
+      .flatMap((sp) => {
+        const u = sp.unit ?? header.tableUnit;
+        return u ? extractQuantities(`${sp.rawValue} ${u}`) : [];
+      });
+    for (const sq of stmtQs) {
+      if (quoteQs.some((qq) => quantitiesMatch(sq, qq))) continue;
+      if (sq.dimension === 'length' && verifiedLengthQs.some((vq) => quantitiesMatch(sq, vq))) continue;
+      return { status: 'rejected' };
     }
-    if (bestH < 0) return { status: 'ambiguous_merged_row' };
-    const prevGap =
-      bestH > 0
-        ? header.afterHeaders[bestH]!.span.start - header.afterHeaders[bestH - 1]!.span.end
-        : 10;
-    const nextGap =
-      bestH + 1 < header.afterHeaders.length
-        ? header.afterHeaders[bestH + 1]!.span.start - header.afterHeaders[bestH]!.span.end
-        : 10;
-    const tolerance = Math.max(5, Math.min(prevGap, nextGap) * 0.65);
-    if (bestDist > tolerance) return { status: 'ambiguous_merged_row' };
-    mappedByCol.set(bestH, cell);
-    minHeaderIdx = bestH + 1;
   }
 
-  const matchedCell = mappedByCol.get(targetColPos);
-  if (!matchedCell) return { status: 'rejected' };
-  return dimValuesMatch(spec.rawValue, matchedCell.text)
-    ? { status: 'verified' }
-    : { status: 'rejected' };
+  return { status: 'verified' };
 }
 
 const INCH_VALUE_IN_STATEMENT_RE =
@@ -886,8 +1040,9 @@ function extractExplicitFieldLabelForDedup(statement: string, models: ReadonlySe
   const firstSep =
     colonIdx >= 0 && cnColonIdx >= 0 ? Math.min(colonIdx, cnColonIdx) : Math.max(colonIdx, cnColonIdx);
   if (firstSep < 0) {
-    const zhDim = ZH_SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
-    if (zhDim) return `dim:${zhDim[1]!.toLowerCase()}`;
+    ZH_SINGLE_LETTER_DIM_GLOBAL_RE.lastIndex = 0;
+    const zhDim = ZH_SINGLE_LETTER_DIM_GLOBAL_RE.exec(statement);
+    if (zhDim) return `dim:${(zhDim[1] ?? zhDim[2])!.toLowerCase()}`;
     return '';
   }
   const rest = statement.slice(firstSep + 1).trim();
@@ -919,6 +1074,16 @@ export function computeClaimCandidateSemanticKey(input: {
 }): string {
   const sourceTag = input.sourceKind ?? 'text_layer';
   const models = [...extractProductIdentifiers(input.statement)].sort();
+  const rawRowMarkerIdx = input.statement.indexOf(RAW_MERGED_ROW_MARKER);
+  if (rawRowMarkerIdx >= 0) {
+    const tail = input.statement
+      .slice(rawRowMarkerIdx + RAW_MERGED_ROW_MARKER.length)
+      .replace(/^[:：\s]+/u, '')
+      .toLowerCase()
+      .replace(/[\s\u00A0]+/gu, ' ')
+      .trim();
+    return `rawrow|${sourceTag}|${models.join(',')}|${tail}`;
+  }
   const conds = extractConditionTokens(input.statement);
   const fieldLabel = extractExplicitFieldLabelForDedup(input.statement, new Set(models));
   const qs = extractQuantities(input.statement);
@@ -929,11 +1094,23 @@ export function computeClaimCandidateSemanticKey(input: {
       .join(',');
     return `q|${sourceTag}|${input.type}|${models.join(',')}|${fieldLabel}|${conds.join(',')}|${qtySig}`;
   }
-  const dimSpec = extractFlatDimensionFieldClaim(input.statement);
-  if (dimSpec) {
+  const dimSpecs = extractFlatDimensionFieldClaims(input.statement);
+  if (dimSpecs.length === 1) {
+    const dimSpec = dimSpecs[0]!;
     const num = parseDimNumeric(dimSpec.rawValue);
     const valSig = num !== null ? String(Number(num.toPrecision(6))) : dimSpec.rawValue;
     return `d|${sourceTag}|${input.type}|${models.join(',')}|${dimSpec.colKey}|${dimSpec.unit ?? ''}|${valSig}`;
+  }
+  if (dimSpecs.length > 1) {
+    const multiSig = dimSpecs
+      .map((ds) => {
+        const num = parseDimNumeric(ds.rawValue);
+        const valSig = num !== null ? String(Number(num.toPrecision(6))) : ds.rawValue;
+        return `${ds.colKey}:${ds.unit ?? ''}:${valSig}`;
+      })
+      .sort()
+      .join(';');
+    return `dm|${sourceTag}|${input.type}|${models.join(',')}|${multiSig}`;
   }
   const normText = input.statement
     .toLowerCase()
@@ -1054,6 +1231,17 @@ export function proposeDocumentClaimCandidates(
   const headingOrderingCodes = opts?.headingPath
     ? extractCatalogOrderingCodes(opts.headingPath.join(' '))
     : new Set<string>();
+  const ambiguousMergedRows = new Map<
+    string,
+    {
+      readonly located: LocatedQuoteRange;
+      readonly modelLabel: string;
+      readonly confidence?: number;
+      readonly sourceKind?: ChunkSourceKind;
+      readonly pageNumber?: number;
+      readonly pageImageSha256?: string;
+    }
+  >();
 
   for (const suggestion of modelSuggestions) {
     if (!validDocumentClaimType(suggestion.type) || !validDocumentClaimStatement(suggestion.statement)) {
@@ -1063,6 +1251,7 @@ export function proposeDocumentClaimCandidates(
     const statement = normalizeStatement(suggestion.statement);
     const stmtOrderingCodes = extractCatalogOrderingCodes(statement);
     let groundedLocation: LocatedQuoteRange | null = null;
+    let ambiguousLocation: { readonly located: LocatedQuoteRange; readonly lineIdx: number } | null = null;
     let searchFrom = 0;
     while (searchFrom < chunkBytes.length) {
       const located = locateQuoteByteRange(chunkText, suggestion.quote, searchFrom);
@@ -1087,7 +1276,7 @@ export function proposeDocumentClaimCandidates(
       }
 
       if (orderingOk) {
-        // 2) 扁平尺寸规格表列位置与单位确定性核验（拦截合并单元格错列如 Swagelok p24 E/F 互换与孤立行 D 0.09）
+        // 2) 扁平尺寸规格表列位置与单位确定性核验（拦截合并单元格错列与孤立无主行）
         const flatDimCheck = verifyFlatDimensionColumnClaim({
           statement,
           quote: located.quote,
@@ -1099,7 +1288,11 @@ export function proposeDocumentClaimCandidates(
           groundedLocation = located;
           break;
         }
-        if (
+        if (flatDimCheck.status === 'ambiguous_merged_row') {
+          if (!ambiguousLocation || located.quote.length > ambiguousLocation.located.quote.length) {
+            ambiguousLocation = { located, lineIdx: lineIndexAtChar(chunkText, quoteStartChar) };
+          }
+        } else if (
           flatDimCheck.status === 'not_applicable' &&
           inchValuesMatchQuote(statement, located.quote) &&
           isClaimGroundedInQuote({
@@ -1119,6 +1312,26 @@ export function proposeDocumentClaimCandidates(
     }
     if (!groundedLocation) {
       droppedModelSuggestions += 1;
+      if (ambiguousLocation) {
+        const rowKey = `L${ambiguousLocation.lineIdx}`;
+        const prev = ambiguousMergedRows.get(rowKey);
+        if (!prev || ambiguousLocation.located.quote.length > prev.located.quote.length) {
+          const anchorCellText = splitFlatDimCells(ambiguousLocation.located.quote).find(
+            (c) => extractProductIdentifiers(c.text).size > 0,
+          )?.text;
+          const orderingIds = [...extractCatalogOrderingCodes(ambiguousLocation.located.quote)];
+          const stmtIds = [...extractProductIdentifiers(statement)];
+          const modelLabel = anchorCellText ?? orderingIds[0] ?? stmtIds[0] ?? '';
+          ambiguousMergedRows.set(rowKey, {
+            located: ambiguousLocation.located,
+            modelLabel,
+            confidence: suggestion.confidence,
+            sourceKind: suggestion.sourceKind ?? opts?.sourceKind,
+            pageNumber: suggestion.pageNumber ?? opts?.pageNumber,
+            pageImageSha256: suggestion.pageImageSha256 ?? opts?.pageImageSha256,
+          });
+        }
+      }
       continue;
     }
     const effectiveSourceKind = suggestion.sourceKind ?? opts?.sourceKind;
@@ -1150,6 +1363,44 @@ export function proposeDocumentClaimCandidates(
       ...(effectiveSourceKind ? { sourceKind: effectiveSourceKind } : {}),
       ...(effectivePageNumber !== undefined ? { pageNumber: effectivePageNumber } : {}),
       ...(effectiveImageSha ? { pageImageSha256: effectiveImageSha } : {}),
+    });
+  }
+
+  // 显式声明命中折叠合并单元格行时，同样保留去重后的原表行待人工核对（绝不放行不确定的列绑定）
+  for (const row of ambiguousMergedRows.values()) {
+    if (candidates.length >= limit) break;
+    const rawRowStatement = normalizeStatement(
+      row.modelLabel
+        ? `${row.modelLabel}: ${RAW_MERGED_ROW_MARKER}: ${row.located.quote}`
+        : `${RAW_MERGED_ROW_MARKER}: ${row.located.quote}`,
+    );
+    if (!validDocumentClaimStatement(rawRowStatement)) continue;
+    const dedupKey = `param:${row.located.quoteDigest}:${rawRowStatement.toLowerCase()}`;
+    const semanticKey = computeClaimCandidateSemanticKey({
+      type: 'param',
+      statement: rawRowStatement,
+      sourceKind: row.sourceKind,
+    });
+    if (seen.has(dedupKey) || seenSemantic.has(semanticKey)) continue;
+    seen.add(dedupKey);
+    seenSemantic.add(semanticKey);
+    const { extractionSource, confidence } = resolveExtractionSourceAndConfidence(
+      row.sourceKind,
+      'model_verified',
+      row.confidence,
+    );
+    candidates.push({
+      type: 'param',
+      statement: rawRowStatement,
+      quote: row.located.quote,
+      quoteStartByte: row.located.quoteStartByte,
+      quoteEndByte: row.located.quoteEndByte,
+      quoteDigest: row.located.quoteDigest,
+      confidence,
+      extractionSource,
+      ...(row.sourceKind ? { sourceKind: row.sourceKind } : {}),
+      ...(row.pageNumber !== undefined ? { pageNumber: row.pageNumber } : {}),
+      ...(row.pageImageSha256 ? { pageImageSha256: row.pageImageSha256 } : {}),
     });
   }
 
@@ -2606,10 +2857,7 @@ function filterGroundedAttributeValue(
     if (isProductClauseGrounded(ctx, trimmed, doc, docModels).grounded) {
       return trimmed;
     }
-    const parts = trimmed
-      .split(/[;；\n]+/u)
-      .map((p) => p.trim())
-      .filter(Boolean);
+    const parts = splitTopLevelAttributeClauses(trimmed);
     const kept: string[] = [];
     for (const part of parts) {
       const cleaned = filterGroundedClauseText(ctx, part, doc, docModels);
@@ -2918,10 +3166,7 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
         const claimType = PRODUCT_ATTR_TO_CLAIM_TYPE[attrKey];
         if (!claimType) continue;
         for (const valText of formatAttributeValues(rawVal)) {
-          const clauses = valText
-            .split(/[;；\n]+/u)
-            .map((s) => s.trim())
-            .filter(Boolean);
+          const clauses = splitTopLevelAttributeClauses(valText);
           for (const clause of clauses) {
             const found = findVerifiedSuggestionAnchor(ctx, clause, doc, docModels);
             if (!found) continue;
@@ -2986,7 +3231,7 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
     for (const rawRowAnchor of ctx.ambiguousMergedRowAnchors.values()) {
       if (added >= maxPerProduct) break;
       const rawRowStatement = normalizeStatement(
-        `${groundedProduct.name}: 原始规格表行（含合并列待人工核对）: ${rawRowAnchor.located.quote}`,
+        `${groundedProduct.name}: ${RAW_MERGED_ROW_MARKER}: ${rawRowAnchor.located.quote}`,
       );
       push(
         rawRowAnchor.chunk.seq,
