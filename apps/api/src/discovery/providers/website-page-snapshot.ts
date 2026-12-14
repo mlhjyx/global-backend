@@ -108,6 +108,11 @@ export interface EmailOccurrence {
   readonly ancestors: readonly EmailAncestorBlock[];
 }
 
+export interface RenderedSegment {
+  readonly quote: string;
+  readonly names: string;
+}
+
 export interface WebsitePageSnapshot {
   readonly url: string;
   readonly digest: string;
@@ -118,10 +123,12 @@ export interface WebsitePageSnapshot {
   readonly normalizedQuoteText: string;
   readonly normalizedWords: string;
   readonly normalizedNoEmailNames: string;
+  readonly renderedSegments: readonly RenderedSegment[];
   readonly allEmails: readonly string[];
   readonly anchorConflicts: ReadonlySet<string>;
   readonly sameAnchorAliasPairs: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pageHrefs: ReadonlySet<string>;
+  readonly footerHrefs: ReadonlySet<string>;
   readonly emailOccurrences: ReadonlyMap<string, readonly EmailOccurrence[]>;
   readonly blocks: readonly PageBlock[];
   readonly publishedAt?: string;
@@ -539,6 +546,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
   const anchorConflicts = new Set<string>();
   const sameAnchorAliasPairs = new Map<string, Set<string>>();
   const pageHrefs = new Set<string>();
+  const footerHrefs = new Set<string>();
   const anchorAnnotation = new Map<Element, string>();
   const mailtoAnchors: Array<{ anchor: Element; emails: string[] }> = [];
 
@@ -599,6 +607,9 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
       if (resolved.protocol === 'https:' || resolved.protocol === 'http:') {
         const hrefStr = resolved.toString();
         pageHrefs.add(hrefStr);
+        if (a.closest('footer,nav')) {
+          footerHrefs.add(hrefStr);
+        }
         if (PROCUREMENT_HREF_RE.test(hrefStr) || PROCUREMENT_HREF_RE.test(a.textContent ?? '')) {
           anchorAnnotation.set(a, ` (${hrefStr})`);
         }
@@ -733,7 +744,8 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
 
     if (isCard) pushCard();
     else if (isLine) pushLine();
-    else if (insideCellDepth > 0 && (tag === 'BR' || tag === 'P' || tag === 'DIV')) pushText(' ');
+    else if (insideCellDepth > 0 && tag === 'BR') pushText(' / ');
+    else if (insideCellDepth > 0 && (tag === 'P' || tag === 'DIV' || tag === 'LI' || isHead)) pushText(' ');
     if (isHead) pushText('## ');
 
     let textLen = 0;
@@ -834,6 +846,9 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     if (isCell) pushText(' | ');
     else if (isCard) pushCard();
     else if (isLine) pushLine();
+    else if (insideCellDepth > 0 && (isHead || tag === 'P' || tag === 'DIV' || tag === 'LI' || tag === 'ADDRESS')) {
+      pushText(' ');
+    }
 
     // Collect compact single-person candidate blocks using O(1) bottom-up subtree metadata
     // (no per-element querySelectorAll scans and no 12,000-element cutoff that drops 2.95MB cards!)
@@ -1044,6 +1059,15 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     if (truncatedChars > 0) nextOffset = 30_000;
   }
 
+  const renderedSegments: RenderedSegment[] = renderedText
+    .split(/\n{2,}/u)
+    .map((seg) => seg.trim())
+    .filter(Boolean)
+    .map((seg) => ({
+      quote: foldForQuoteMatch(seg),
+      names: normEvalName(stripEmailsFromText(seg)),
+    }));
+
   const snapshot: WebsitePageSnapshot = {
     url,
     digest,
@@ -1053,11 +1077,13 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     ...(nextOffset !== undefined ? { nextOffset } : {}),
     normalizedQuoteText: foldForQuoteMatch(renderedText),
     normalizedWords: foldWords(renderedText),
-    normalizedNoEmailNames: normEvalName(renderedText.replace(EMAIL_IN_TEXT_RE, ' ')),
+    normalizedNoEmailNames: normEvalName(stripEmailsFromText(renderedText)),
+    renderedSegments,
     allEmails: [...allEmailsSet],
     anchorConflicts,
     sameAnchorAliasPairs,
     pageHrefs,
+    footerHrefs,
     emailOccurrences,
     blocks,
     ...(publishedAt ? { publishedAt } : {}),

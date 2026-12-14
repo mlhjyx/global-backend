@@ -391,11 +391,34 @@ export function bindWebsitePeople<T extends Person>(
   const visible = snapshot?.normalizedNoEmailNames ?? normEvalName(page.text.replace(/\S+@\S+/gu, ' '));
   const fallbackWords = snapshot?.normalizedWords ?? foldWords(page.text);
   const fallbackQuoteHaystack = snapshot?.normalizedQuoteText ?? foldForQuoteMatch(page.text);
+  const renderedSegments = snapshot?.renderedSegments ?? [
+    { quote: fallbackQuoteHaystack, names: visible },
+  ];
+
+  const quoteChunksMatchContainer = (quote: string | undefined, containerQuote: string): boolean => {
+    if (!quote || !containerQuote) return false;
+    const folded = foldForQuoteMatch(quote);
+    if (folded.length < 3) return false;
+    if (containerQuote.includes(folded)) return true;
+    const parts = quote
+      .split(/\r?\n+|(?:\s*(?:\.{3}|…)\s*)+/u)
+      .map((part) => foldForQuoteMatch(part))
+      .filter((part) => part.length >= 2);
+    if (parts.length < 2 || parts.length > 10) return false;
+    let pos = 0;
+    for (const part of parts) {
+      const hit = containerQuote.indexOf(part, pos);
+      if (hit < 0) return false;
+      pos = hit + part.length;
+    }
+    return true;
+  };
 
   const quoteInText = (quote: string | undefined): boolean => {
     if (!quote) return false;
     const folded = foldForQuoteMatch(quote);
-    return folded.length >= 3 && fallbackQuoteHaystack.includes(folded);
+    if (folded.length >= 3 && fallbackQuoteHaystack.includes(folded)) return true;
+    return renderedSegments.some((seg) => quoteChunksMatchContainer(quote, seg.quote));
   };
 
   return people.flatMap((p) => {
@@ -416,17 +439,40 @@ export function bindWebsitePeople<T extends Person>(
     if (isModelDirect && ms) {
       const empStatus = ms.employment_status ?? 'unknown';
       const empQuote = ms.employment_quote?.trim() || ms.evidence?.trim() || '';
-      const empGrounded = quoteInText(empQuote);
+      const hasOtherPerson = (nameText: string): boolean =>
+        names.some((other) => other !== key && containsWholePhraseTokens(nameText, other));
+      const ownBlocksForSafety = blocks.filter(
+        (b) => !b.isFooter && containsWholePhraseTokens(b.nameText, key) && !hasOtherPerson(b.nameText),
+      );
+      const empGrounded =
+        quoteInText(empQuote) ||
+        ownBlocksForSafety.some((b) => quoteChunksMatchContainer(empQuote, foldForQuoteMatch(b.text)));
       const titleFold = foldWords(p.title ?? '');
       const titleGrounded = Boolean(titleFold && containsWholePhraseTokens(fallbackWords, titleFold));
       const datedNews = (news || isAnnouncementUrl) && Boolean(published || isAnnouncementUrl);
+      const hasActiveContactClaim = (ms.channels ?? []).some(
+        (ch) => (ch.owner_scope ?? 'personal') === 'personal' && Boolean(ch.value?.trim()),
+      );
+      const hasStaleOldAppointment =
+        !hasActiveContactClaim &&
+        (ownBlocksForSafety.some(
+          (b) => /\b(?:appointed|named as)\b/iu.test(b.text) && titleHasClosedPastYear(b.text),
+        ) ||
+          (/\b(?:appointed|named as)\b/iu.test(empQuote) && titleHasClosedPastYear(empQuote)));
+      const hasCrossGroupOrProxy =
+        hasCorporateGroupOrProxySignal(empQuote, company.name) ||
+        ownBlocksForSafety.some(
+          (b) =>
+            hasCorporateGroupOrProxySignal(b.text, company.name) ||
+            isThirdPartyCompanyAttribution({ title: p.title, evidence: b.text }, company),
+        );
 
       let affiliationStatus: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY' = 'PENDING_VERIFY';
       let reason = 'unconfirmed';
-      if (empStatus === 'historical' || datedNews) {
+      if (empStatus === 'historical' || datedNews || hasStaleOldAppointment) {
         affiliationStatus = 'FORMER_SUSPECTED';
         reason = 'historical';
-      } else if (empStatus === 'other_employer' || isIrSubdomain) {
+      } else if (empStatus === 'other_employer' || isIrSubdomain || hasCrossGroupOrProxy) {
         affiliationStatus = 'PENDING_VERIFY';
         reason = 'other_employer';
       } else if (empStatus === 'current' && empGrounded && titleGrounded && Boolean(p.title)) {
@@ -463,36 +509,44 @@ export function bindWebsitePeople<T extends Person>(
       const pendingSocial: string[] = [];
 
       const verifySinglePersonQuote = (quote: string): boolean => {
-        if (!quoteInText(quote)) return false;
+        if (!quote) return false;
         const qNames = normEvalName(quote.replace(EMAIL_STRIP_RE, ' '));
-        if (!containsWholePhraseTokens(qNames, key)) return false;
-        if (names.some((other) => other !== key && containsWholePhraseTokens(qNames, other))) return false;
-        return true;
+        if (!containsWholePhraseTokens(qNames, key) || hasOtherPerson(qNames)) return false;
+        // Must match inside a SINGLE card/section segment (never spanning across `\n\n` into footer or sibling cards)
+        // OR inside a single non-footer atomic block (e.g. a single <td> inside a two-person <tr> like CE11).
+        const inSingleSegment = renderedSegments.some(
+          (seg) =>
+            containsWholePhraseTokens(seg.names, key) &&
+            !hasOtherPerson(seg.names) &&
+            quoteChunksMatchContainer(quote, seg.quote),
+        );
+        if (inSingleSegment) return true;
+        return ownBlocksForSafety.some((b) => quoteChunksMatchContainer(quote, foldForQuoteMatch(b.text)));
       };
 
       const verifyWholePageEmailOwnership = (cleanedEmail: string): boolean => {
         if (!snapshot) return true;
         if (snapshot.anchorConflicts.has(cleanedEmail)) return false;
         const occs = snapshot.emailOccurrences.get(cleanedEmail);
-        if (!occs || occs.length === 0) return false;
-        if (occs.length > 32) return false;
+        if (!occs || occs.length === 0 || occs.length > 32) return false;
+        if (normEvalName(matcher.match(cleanedEmail, page.url)?.fullName ?? '') === key) return true;
         // Every occurrence of this email across the ENTIRE page (all tags, any length) must belong
         // to this same person (never appearing in a footer, >450-char bio of another exec, or another card).
         for (const occ of occs) {
           if (occ.isFooter) return false;
-          const hasSelf = containsWholePhraseTokens(occ.normNoEmail, key);
-          if (!hasSelf) return false;
-          if (names.some((other) => other !== key && containsWholePhraseTokens(occ.normNoEmail, other))) {
-            // Allow single-cell isolation inside a multi-person <tr> when this cell only mentions this person
-            const ownCell = occ.ancestors.find(
-              (a) =>
-                (a.tag === 'td' || a.tag === 'th') &&
-                containsWholePhraseTokens(a.normNoEmail, key) &&
-                !names.some((other) => other !== key && containsWholePhraseTokens(a.normNoEmail, other)),
-            );
-            if (!ownCell) return false;
+          if (occ.isLongUnstructured) {
+            if (!containsWholePhraseTokens(occ.normNoEmail, key) || hasOtherPerson(occ.normNoEmail)) {
+              return false;
+            }
+            continue;
           }
-          if (occ.isLongUnstructured && !containsWholePhraseTokens(occ.normNoEmail, key)) return false;
+          const hasOwnAncestor = occ.ancestors.some(
+            (a) =>
+              (!a.crossedCardBoundary || a.tag === 'td' || a.tag === 'th') &&
+              containsWholePhraseTokens(a.normNoEmail, key) &&
+              !hasOtherPerson(a.normNoEmail),
+          );
+          if (!hasOwnAncestor) return false;
         }
         return true;
       };
@@ -558,7 +612,20 @@ export function bindWebsitePeople<T extends Person>(
           continue;
         }
 
-        if (!verifySinglePersonQuote(quote)) {
+        const quoteOk = verifySinglePersonQuote(quote);
+        const emailSameCardFallback =
+          !quoteOk &&
+          kind === 'email' &&
+          (() => {
+            const cleaned = cleanEmail(rawVal)?.value?.toLowerCase();
+            return Boolean(
+              cleaned &&
+                quoteInText(quote) &&
+                quote.toLowerCase().includes(cleaned) &&
+                normEvalName(matcher.match(cleaned, page.url)?.fullName ?? '') === key,
+            );
+          })();
+        if (!quoteOk && !emailSameCardFallback) {
           if (kind === 'email') pendingEmails.push(rawVal.toLowerCase());
           if (kind === 'linkedin' || kind === 'xing') pendingSocial.push(kind);
           rejected.push(kind);
@@ -661,6 +728,7 @@ export function bindWebsitePeople<T extends Person>(
         const lowVal = rawVal.toLowerCase();
         const urlPresent =
           quote.toLowerCase().includes(lowVal) &&
+          !snapshot?.footerHrefs.has(rawVal) &&
           (!snapshot || snapshot.pageHrefs.has(rawVal) || snapshot.renderedText.toLowerCase().includes(lowVal));
         if (!urlPresent || (modelChannelCiters.get(`${kind}:${lowVal}`)?.size ?? 0) > 1) {
           if (kind === 'linkedin' || kind === 'xing') pendingSocial.push(kind);
