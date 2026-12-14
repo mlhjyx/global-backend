@@ -212,7 +212,7 @@ const SELLER_CONTACT =
 const SELLER_ABOUT =
   /\/(?:company|quienes-somos|qui[eé]nes-somos|sobre-nosotros|chi-siamo|azienda|il-gruppo|a-propos(?:-de-[^/]+)?|qui-sommes-nous|[uü]ber-uns|ueber-uns|quem-somos|sobre-nos|sobre-n[oó]s|会社概要|会社情報|企業情報|公司简介)(?=$|[/.])/iu;
 const SELLER_CATALOG =
-  /(?:^|\/)(?:(?:nos|notre|nossos|nuestros|i-nostri|unsere)[-_])?(?:productos?|produkte?|prodott[oi]|produits?|produtos?|cat[aá]logos?|catalogues?|katalog|sortiment|製品(?:情報|一覧|紹介)?|商品(?:情報|一覧)?|製品カタログ|商品カタログ|seihin|shohin|製品案内|产品目录|centros-de-mecanizado)(?=$|[/._-])/iu;
+  /(?:^|\/)(?:(?:nos|notre|nossos|nuestros|i-nostri|unsere)[-_])?(?:productos?|produkte?|prodott[oi]|produits?|produtos?|cat[aá]logos?|catalogues?|katalog|sortiment|製品(?:情報|一覧|紹介)?|商品(?:情報|一覧)?|製品カタログ|商品カタログ|seihin|shohin|製品案内|产品目录)(?=$|[/._-])/iu;
 
 // Equipment names are also common in article titles. Only short section
 // slugs count as categories, never a long headline sharing the first noun.
