@@ -19,6 +19,7 @@ import { createSellerDocumentPendingCleanupActivities } from './seller-document-
 import type { SellerDocumentClaimsService } from './seller-document-claims.service';
 import {
   groundDocumentProductsWithSuggestions,
+  locateQuoteByteRange,
   normalizePdfPuaAscii,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
@@ -41,10 +42,10 @@ const MAX_CHUNKS = 512;
 const DEFAULT_EMBED_BATCH = 8;
 const MAX_EMBED_BATCH = 32;
 const HEARTBEAT_INTERVAL_MS = 5_000;
-const AUTO_ASSISTED_MAX_CHUNKS = 50;
-const AUTO_ASSISTED_MAX_CANDIDATES = 40;
+const AUTO_ASSISTED_MAX_CHUNKS = 120;
+const AUTO_ASSISTED_MAX_CANDIDATES = 60;
 /** 单份画册（首阶段 + 尾页合计）自动写入 NEEDS_REVIEW 待审队列上限，防止长画册淹没审批队列。 */
-export const AUTO_ASSISTED_MAX_TOTAL_CANDIDATES_PER_DOC = 80;
+export const AUTO_ASSISTED_MAX_TOTAL_CANDIDATES_PER_DOC = 120;
 
 export const PRIORITY_PDF_PAGES = 15;
 export const TAIL_PDF_PAGE_BATCH = 15;
@@ -339,7 +340,12 @@ export function injectVisionMarkdownIntoPages(
     else hasUnattributedText = true;
   };
   if (targetPages.length === 1) {
-    appendPage(targetPages[0]!, trimmed);
+    const onlyPage = targetPages[0]!;
+    const strippedSingle = trimmed.replace(
+      new RegExp(`^<!--\\s*doc-page:${onlyPage}\\s*-->\\s*\\r?\\n?`, 'u'),
+      '',
+    );
+    appendPage(onlyPage, strippedSingle);
     return { populatedPages, hasUnattributedText };
   }
 
@@ -388,6 +394,50 @@ export function injectVisionMarkdownIntoPages(
   // 多页转写缺少明确分页标记时，不凭空归属到首个目标页，改存未知页槽位
   appendPage(UNKNOWN_DOC_PAGE, trimmed);
   return { populatedPages, hasUnattributedText };
+}
+
+function readChunkPageNumber(meta: unknown): number | undefined {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+  const raw = (meta as { pageNumber?: unknown; page_number?: unknown }).pageNumber
+    ?? (meta as { pageNumber?: unknown; page_number?: unknown }).page_number;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 ? raw : undefined;
+}
+
+/**
+ * 将视觉路径按页码产出的结构化事实建议映射到分块后的实际 `chunk.seq`：
+ * 优先落到该页内能精确定位 `quote` 的分块；同页分块均未命中时挂到该页首块交由下游原句复核计入丢弃统计。
+ */
+export function mapPageSuggestionsToChunks(
+  claimsByPage: ReadonlyMap<number, readonly ModelClaimSuggestion[]> | undefined,
+  chunks: ReadonlyArray<{ seq: number; text: string; meta?: unknown }>,
+): Map<number, ModelClaimSuggestion[]> {
+  const out = new Map<number, ModelClaimSuggestion[]>();
+  if (!claimsByPage || claimsByPage.size === 0 || chunks.length === 0) return out;
+  const chunksByPage = new Map<number, Array<{ seq: number; text: string }>>();
+  for (const ch of chunks) {
+    const pageNo = readChunkPageNumber(ch.meta);
+    if (pageNo === undefined) continue;
+    const list = chunksByPage.get(pageNo) ?? [];
+    list.push(ch);
+    chunksByPage.set(pageNo, list);
+  }
+  for (const [pageNo, suggestions] of claimsByPage.entries()) {
+    const pageChunks = chunksByPage.get(pageNo);
+    if (!pageChunks || pageChunks.length === 0) continue;
+    for (const suggestion of suggestions) {
+      let targetSeq = pageChunks[0]!.seq;
+      for (const ch of pageChunks) {
+        if (locateQuoteByteRange(ch.text, suggestion.quote)) {
+          targetSeq = ch.seq;
+          break;
+        }
+      }
+      const list = out.get(targetSeq) ?? [];
+      list.push(suggestion);
+      out.set(targetSeq, list);
+    }
+  }
+  return out;
 }
 
 function summarizePrimaryPageCoverage(
@@ -585,6 +635,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         tailPagesPending: boolean;
         visionUsed: boolean;
         visionProducts: SellerDocumentAiProduct[];
+        visionClaimsByPage: Map<number, ModelClaimSuggestion[]>;
       }
     | { ok: false; code: string; terminal: boolean }
   > {
@@ -595,6 +646,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         tailPagesPending: false,
         visionUsed: false,
         visionProducts: [],
+        visionClaimsByPage: new Map(),
       };
     }
 
@@ -673,6 +725,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
 
     let visionUsed = false;
     let visionProducts: SellerDocumentAiProduct[] = [];
+    const visionClaimsByPage = new Map<number, ModelClaimSuggestion[]>();
 
     // L3 逐页按需兜底：基于 do_ocr=false 的原始文本层密度精准识别纯扫描件及混排扫描页；
     // 6 页上限只用于识图成本控制；其余未覆及或识图未恢复的稀疏页全部走 CPU force_ocr，绝不静默丢页。
@@ -741,6 +794,11 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           if (vision.visionUsed) {
             visionUsed = true;
             visionProducts = vision.products;
+            for (const [pageNo, list] of vision.modelSuggestionsByChunk.entries()) {
+              if (list.length > 0) {
+                visionClaimsByPage.set(pageNo, [...list]);
+              }
+            }
             // 严禁把模型自述产品摘要当成独立原文落入分块，避免循环自证
             const extraMd = vision.transcribedMarkdown?.trim() ?? '';
             if (extraMd) {
@@ -846,6 +904,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       tailPagesPending,
       visionUsed,
       visionProducts,
+      visionClaimsByPage,
     };
   }
 
@@ -889,6 +948,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     chunks: ReadonlyArray<{ seq: number; text: string; meta?: unknown }>;
     chunkSeqs?: readonly number[];
     visionProducts?: readonly SellerDocumentAiProduct[];
+    visionClaimsByPage?: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
     existingClaimsCount?: number;
     correlationSuffix?: string;
     pulse: (stage: string) => void;
@@ -896,10 +956,24 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
   }): Promise<{ aiProductsCount: number; aiClaimsCount: number }> {
     let aiClaimsCount = 0;
     const allProducts: SellerDocumentAiProduct[] = [...(args.visionProducts ?? [])];
-    const modelSuggestionsByChunk = new Map<number, ModelClaimSuggestion[]>();
+    const modelSuggestionsByChunk = mapPageSuggestionsToChunks(args.visionClaimsByPage, args.chunks);
+    const visionCoveredPages = new Set<number>();
+    if (args.visionClaimsByPage) {
+      for (const [pageNo, list] of args.visionClaimsByPage.entries()) {
+        if (list.length > 0) visionCoveredPages.add(pageNo);
+      }
+    }
 
-    // L2 轻量文本 AI 抽取：在有网关时运行，缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态
-    if (deps.gateway && args.chunks.length > 0) {
+    // L2 文本分批并发 AI 抽取：跳过视觉路径已产出结构化事实的页，混排文档的文字页与未覆盖页照常分析；
+    // 缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态。
+    const textChunksToAnalyze =
+      visionCoveredPages.size > 0
+        ? args.chunks.filter((ch) => {
+            const pageNo = readChunkPageNumber(ch.meta);
+            return pageNo === undefined || !visionCoveredPages.has(pageNo);
+          })
+        : args.chunks;
+    if (deps.gateway && textChunksToAnalyze.length > 0) {
       args.pulse('ai_analyze');
       const analyzed = await analyzeSellerDocumentTextChunks({
         gateway: deps.gateway,
@@ -907,21 +981,22 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         workspaceId: args.input.workspaceId,
         documentId: args.input.documentId,
         filename: args.filename,
-        chunks: args.chunks,
+        chunks: textChunksToAnalyze,
         correlationSuffix: args.correlationSuffix,
         signal: args.signal,
       });
       if (!analyzed.skipped) {
         allProducts.push(...analyzed.products);
         for (const [seq, list] of analyzed.modelSuggestionsByChunk.entries()) {
-          modelSuggestionsByChunk.set(seq, [...list]);
+          const existing = modelSuggestionsByChunk.get(seq) ?? [];
+          modelSuggestionsByChunk.set(seq, [...existing, ...list]);
         }
       }
     }
 
     // 单遍构建分块索引：确定性过滤跨型号错绑/倍率错，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
     const { groundedProducts, suggestionsByChunk: productSuggestionsByChunk } =
-      groundDocumentProductsWithSuggestions(allProducts, args.chunks);
+      groundDocumentProductsWithSuggestions(allProducts, args.chunks, 12);
     const aiProductsCount = new Set(groundedProducts.map(({ name }) => name)).size;
     for (const [seq, list] of productSuggestionsByChunk.entries()) {
       const existing = modelSuggestionsByChunk.get(seq) ?? [];
@@ -1113,6 +1188,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           filename,
           chunks,
           visionProducts: parsed.visionProducts,
+          visionClaimsByPage: parsed.visionClaimsByPage,
           correlationSuffix: `rev${published}`,
           pulse,
           signal,

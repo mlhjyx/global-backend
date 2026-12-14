@@ -19,7 +19,9 @@ import {
   type DocumentClaimSourceRef,
 } from '../claim/document-claim-basis';
 import {
+  extractDeterministicDocumentClaims,
   proposeDocumentClaimCandidates,
+  type ExtractedDocumentClaimCandidate,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
 import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
@@ -45,9 +47,9 @@ export interface SuggestDocumentClaimsOptions {
   readonly modelSuggestionsByChunk?: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
 }
 
-const MAX_ASSISTED_CHUNKS = 50;
+const MAX_ASSISTED_CHUNKS = 120;
 const DEFAULT_ASSISTED_CHUNKS = 20;
-const MAX_ASSISTED_CANDIDATES = 40;
+const MAX_ASSISTED_CANDIDATES = 80;
 const DEFAULT_ASSISTED_CANDIDATES = 20;
 
 type Tx = Prisma.TransactionClient;
@@ -190,68 +192,110 @@ export class SellerDocumentClaimsService {
       });
       const candidates: SuggestedDocumentClaimItem[] = [];
       let droppedModelSuggestions = 0;
+      const chunkHashes = new Map<number, string>();
+      const getChunkHash = (seq: number, text: string) => {
+        let h = chunkHashes.get(seq);
+        if (!h) {
+          h = sha256(text);
+          chunkHashes.set(seq, h);
+        }
+        return h;
+      };
+      const seenOriginKey = new Set<string>();
+      const appendVerified = (
+        chunk: (typeof chunks)[number],
+        cand: ExtractedDocumentClaimCandidate,
+      ) => {
+        const dedupKey = `${chunk.seq}:${cand.type}:${cand.quoteDigest}:${cand.statement.toLowerCase()}`;
+        if (seenOriginKey.has(dedupKey)) return;
+        seenOriginKey.add(dedupKey);
+        const chunkTextHash = getChunkHash(chunk.seq, chunk.text);
+        const reference: DocumentClaimSourceRef = Object.freeze({
+          documentId: document.id,
+          documentContentHash: document.contentHash!,
+          parseRevision: document.parseRevision!,
+          chunkSeq: chunk.seq,
+          chunkTextHash,
+          quoteStartByte: cand.quoteStartByte,
+          quoteEndByte: cand.quoteEndByte,
+        });
+        const verified = verifyDocumentClaimReference({
+          document,
+          chunk,
+          evidenceSnippet: null,
+          reference,
+          context: { workspaceId: ctx.workspaceId, companyId },
+        });
+        const statementDigest = documentClaimStatementDigest(cand.statement);
+        const bindingHash = documentClaimBindingHash({
+          documentId: reference.documentId,
+          documentContentHash: reference.documentContentHash,
+          parseRevision: reference.parseRevision,
+          chunkSeq: reference.chunkSeq,
+          chunkTextHash: verified.chunkTextHash,
+          quoteStartByte: reference.quoteStartByte,
+          quoteEndByte: reference.quoteEndByte,
+          quoteDigest: verified.quoteDigest,
+          type: cand.type,
+          statementDigest,
+        });
+        const requestDigest = documentClaimRequestDigest({
+          workspaceId: ctx.workspaceId,
+          companyId,
+          requesterId: ctx.userId,
+          reference,
+          type: cand.type,
+          statement: cand.statement,
+        });
+        candidates.push({
+          reference,
+          type: cand.type,
+          statement: cand.statement,
+          quote: verified.quote,
+          quoteDigest: verified.quoteDigest,
+          statementDigest,
+          bindingHash,
+          requestDigest,
+          confidence: cand.confidence,
+          extractionSource: cand.extractionSource,
+          context: contextMeta(chunk.meta),
+        });
+      };
+
+      // 两段式预算分配：优先把跨页经原句复核的 model_verified 结构化事实纳入待审队列，
+      // 剩余预算再由确定性抽取按 chunk 顺序补齐，避免首页零散确定性行吃满配额导致后页核心规格被饿死。
+      const hasModelSuggestions = Boolean(opts.modelSuggestionsByChunk && opts.modelSuggestionsByChunk.size > 0);
+      if (hasModelSuggestions) {
+        for (const chunk of chunks) {
+          if (candidates.length >= maxCandidates) break;
+          const sugList = opts.modelSuggestionsByChunk?.get(chunk.seq);
+          if (!sugList || sugList.length === 0) continue;
+          const remaining = maxCandidates - candidates.length;
+          const headingPath = readChunkHeadingPath(chunk.meta);
+          const proposal = proposeDocumentClaimCandidates(chunk.text, sugList, {
+            maxCandidates: remaining,
+            skipDeterministic: true,
+            ...(headingPath ? { headingPath } : {}),
+          });
+          droppedModelSuggestions += proposal.droppedModelSuggestions;
+          for (const cand of proposal.candidates) {
+            if (candidates.length >= maxCandidates) break;
+            appendVerified(chunk, cand);
+          }
+        }
+      }
+
       for (const chunk of chunks) {
         if (candidates.length >= maxCandidates) break;
         const remaining = maxCandidates - candidates.length;
-        const chunkTextHash = sha256(chunk.text);
         const headingPath = readChunkHeadingPath(chunk.meta);
-        const proposal = proposeDocumentClaimCandidates(
-          chunk.text,
-          opts.modelSuggestionsByChunk?.get(chunk.seq) ?? [],
-          { maxCandidates: remaining, ...(headingPath ? { headingPath } : {}) },
-        );
-        droppedModelSuggestions += proposal.droppedModelSuggestions;
-        for (const cand of proposal.candidates) {
-          const reference: DocumentClaimSourceRef = Object.freeze({
-            documentId: document.id,
-            documentContentHash: document.contentHash!,
-            parseRevision: document.parseRevision!,
-            chunkSeq: chunk.seq,
-            chunkTextHash,
-            quoteStartByte: cand.quoteStartByte,
-            quoteEndByte: cand.quoteEndByte,
-          });
-          const verified = verifyDocumentClaimReference({
-            document,
-            chunk,
-            evidenceSnippet: null,
-            reference,
-            context: { workspaceId: ctx.workspaceId, companyId },
-          });
-          const statementDigest = documentClaimStatementDigest(cand.statement);
-          const bindingHash = documentClaimBindingHash({
-            documentId: reference.documentId,
-            documentContentHash: reference.documentContentHash,
-            parseRevision: reference.parseRevision,
-            chunkSeq: reference.chunkSeq,
-            chunkTextHash: verified.chunkTextHash,
-            quoteStartByte: reference.quoteStartByte,
-            quoteEndByte: reference.quoteEndByte,
-            quoteDigest: verified.quoteDigest,
-            type: cand.type,
-            statementDigest,
-          });
-          const requestDigest = documentClaimRequestDigest({
-            workspaceId: ctx.workspaceId,
-            companyId,
-            requesterId: ctx.userId,
-            reference,
-            type: cand.type,
-            statement: cand.statement,
-          });
-          candidates.push({
-            reference,
-            type: cand.type,
-            statement: cand.statement,
-            quote: verified.quote,
-            quoteDigest: verified.quoteDigest,
-            statementDigest,
-            bindingHash,
-            requestDigest,
-            confidence: cand.confidence,
-            extractionSource: cand.extractionSource,
-            context: contextMeta(chunk.meta),
-          });
+        const detList = extractDeterministicDocumentClaims(chunk.text, {
+          maxCandidates: remaining,
+          ...(headingPath ? { headingPath } : {}),
+        });
+        for (const cand of detList) {
+          if (candidates.length >= maxCandidates) break;
+          appendVerified(chunk, cand);
         }
       }
       return {
