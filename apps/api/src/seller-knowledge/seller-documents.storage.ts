@@ -38,6 +38,20 @@ function isLoopbackEndpoint(raw: string): boolean {
   }
 }
 
+export class SellerDocumentPayloadTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`document stream exceeded ${maxBytes} bytes`);
+    this.name = 'SellerDocumentPayloadTooLargeError';
+  }
+}
+
+export class SellerDocumentSizeMismatchError extends Error {
+  constructor(readonly expectedBytes: number, readonly actualBytes: number) {
+    super(`document stream size mismatch: expected ${expectedBytes}, got ${actualBytes}`);
+    this.name = 'SellerDocumentSizeMismatchError';
+  }
+}
+
 export function isS3NotFoundError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const err = error as { name?: unknown; $metadata?: { httpStatusCode?: unknown } };
@@ -172,6 +186,210 @@ export class SellerDocumentsStorage {
     );
   }
 
+  /**
+   * 持久化 canonical 资产对象（例如渲染后的 PDF 页图）：不打 staging 过期标签，
+   * 生命周期与所属文档绑定（文档物理清理或整空间注销时一并删除）。
+   */
+  async putCanonicalObject(key: string, body: Buffer, mime: string): Promise<void> {
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: body,
+        ContentType: mime,
+        ContentLength: body.byteLength,
+      }),
+    );
+  }
+
+  /**
+   * 流式写入暂存对象（不把 200 MiB 文件整段读进 API 内存）：
+   * - expectedBytes ≤ 5 MiB：有界读取单片并直写 PutObject；
+   * - expectedBytes > 5 MiB：自动按 5 MiB 滚动切片流式写入 S3 Multipart，每片落盘后立即释放内存；
+   * - 超限立即中止流并清理未完成分片，严控内存峰值在单片量级（~5–10 MiB）。
+   */
+  async putObjectStream(
+    key: string,
+    stream: Readable,
+    mime: string,
+    options: { expectedBytes: number; maxBytes: number },
+  ): Promise<{ bytesWritten: number }> {
+    const { expectedBytes, maxBytes } = options;
+    if (expectedBytes <= 0 || expectedBytes > maxBytes) {
+      stream.pause();
+      throw new SellerDocumentPayloadTooLargeError(maxBytes);
+    }
+
+    if (expectedBytes <= SELLER_DOCUMENT_MULTIPART_PART_SIZE) {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let ended = false;
+        const cleanup = () => {
+          stream.off('data', onData);
+          stream.off('end', onEnd);
+          stream.off('error', onError);
+          stream.off('close', onClose);
+        };
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          stream.pause();
+          cleanup();
+          reject(err);
+        };
+        const onData = (rawChunk: unknown) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxBytes) {
+            fail(new SellerDocumentPayloadTooLargeError(maxBytes));
+            return;
+          }
+          if (totalBytes > expectedBytes) {
+            fail(new SellerDocumentSizeMismatchError(expectedBytes, totalBytes));
+            return;
+          }
+          chunks.push(buf);
+        };
+        const onEnd = () => {
+          ended = true;
+          if (settled) return;
+          if (totalBytes !== expectedBytes) {
+            fail(new SellerDocumentSizeMismatchError(expectedBytes, totalBytes));
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onError = (err: unknown) => fail(err);
+        const onClose = () => {
+          if (!ended && !settled) fail(new Error('upload stream closed prematurely'));
+        };
+        stream.on('data', onData);
+        stream.on('end', onEnd);
+        stream.on('error', onError);
+        stream.on('close', onClose);
+      });
+      await this.putObject(key, Buffer.concat(chunks, totalBytes), mime);
+      return { bytesWritten: totalBytes };
+    }
+
+    const { uploadId } = await this.createMultipartUpload(key, mime);
+    const completedParts: Array<{ partNumber: number; etag: string }> = [];
+    let partNumber = 1;
+    let totalBytes = 0;
+    let pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
+
+    const flushSlice = async (sliceBytes: number): Promise<void> => {
+      const combined = Buffer.concat(pendingChunks, pendingBytes);
+      const partBody = sliceBytes === pendingBytes ? combined : combined.subarray(0, sliceBytes);
+      const remainder = sliceBytes === pendingBytes ? null : combined.subarray(sliceBytes);
+      pendingChunks = remainder && remainder.byteLength > 0 ? [Buffer.from(remainder)] : [];
+      pendingBytes = remainder ? remainder.byteLength : 0;
+      const uploaded = await this.uploadPart(key, uploadId, partNumber, partBody);
+      completedParts.push(uploaded);
+      partNumber += 1;
+    };
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let ended = false;
+        let flushing = false;
+        let drainChain: Promise<void> = Promise.resolve();
+        const cleanup = () => {
+          stream.off('data', onData);
+          stream.off('end', onEnd);
+          stream.off('error', onError);
+          stream.off('close', onClose);
+        };
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          stream.pause();
+          cleanup();
+          reject(err);
+        };
+        const scheduleFlush = () => {
+          if (flushing || settled) return;
+          flushing = true;
+          stream.pause();
+          drainChain = drainChain
+            .then(async () => {
+              while (!settled && pendingBytes >= SELLER_DOCUMENT_MULTIPART_PART_SIZE) {
+                await flushSlice(SELLER_DOCUMENT_MULTIPART_PART_SIZE);
+              }
+            })
+            .then(() => {
+              flushing = false;
+              if (!settled && !ended) {
+                stream.resume();
+              }
+            })
+            .catch((err) => {
+              flushing = false;
+              fail(err);
+            });
+        };
+        const onData = (rawChunk: unknown) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+          if (buf.byteLength === 0) return;
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxBytes) {
+            fail(new SellerDocumentPayloadTooLargeError(maxBytes));
+            return;
+          }
+          if (totalBytes > expectedBytes) {
+            fail(new SellerDocumentSizeMismatchError(expectedBytes, totalBytes));
+            return;
+          }
+          pendingChunks.push(buf);
+          pendingBytes += buf.byteLength;
+          if (pendingBytes >= SELLER_DOCUMENT_MULTIPART_PART_SIZE) {
+            scheduleFlush();
+          }
+        };
+        const onEnd = () => {
+          ended = true;
+          if (settled) return;
+          drainChain
+            .then(async () => {
+              if (settled) return;
+              if (totalBytes !== expectedBytes) {
+                fail(new SellerDocumentSizeMismatchError(expectedBytes, totalBytes));
+                return;
+              }
+              if (pendingBytes > 0) {
+                await flushSlice(pendingBytes);
+              }
+              settled = true;
+              cleanup();
+              resolve();
+            })
+            .catch((err) => fail(err));
+        };
+        const onError = (err: unknown) => fail(err);
+        const onClose = () => {
+          if (!ended && !settled) fail(new Error('upload stream closed prematurely'));
+        };
+        stream.on('data', onData);
+        stream.on('end', onEnd);
+        stream.on('error', onError);
+        stream.on('close', onClose);
+      });
+      await this.completeMultipartUpload(key, uploadId, completedParts);
+      return { bytesWritten: totalBytes };
+    } catch (error) {
+      await this.abortMultipartUpload(key, uploadId).catch(() => undefined);
+      throw error;
+    }
+  }
+
   /** 初始化 S3 Multipart 分片上传（staging 对象带生命周期 tag，中断未合并也会由对象存储自动清理）。 */
   async createMultipartUpload(key: string, mime: string): Promise<{ uploadId: string }> {
     const res = await this.client.send(
@@ -244,7 +462,7 @@ export class SellerDocumentsStorage {
   /** 流式读取对象内容（不整段缓冲进内存，供服务端鉴权代理下载）。 */
   async getObjectStream(
     key: string,
-  ): Promise<{ stream: Readable; contentLength?: number; contentType?: string }> {
+  ): Promise<{ stream: Readable; contentLength?: number; contentType?: string; etag?: string }> {
     const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
     const stream = res.Body as Readable | undefined;
     if (!stream) throw new Error(`empty object body: ${key}`);
@@ -252,6 +470,7 @@ export class SellerDocumentsStorage {
       stream,
       contentLength: typeof res.ContentLength === 'number' ? res.ContentLength : undefined,
       contentType: res.ContentType ?? undefined,
+      etag: res.ETag?.trim() || undefined,
     };
   }
 

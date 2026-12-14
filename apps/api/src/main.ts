@@ -40,22 +40,39 @@ const SELLER_DOCUMENT_CONTENT_MAX_BYTES = 200 * 1024 * 1024;
 const SELLER_DOCUMENT_PART_MAX_BYTES = 6 * 1024 * 1024;
 
 /**
- * 把资料上传路由（整文件 PUT 与分片 PUT）的请求体读成 Buffer（raw 监听，不经 JSON 解析器）。
- * 与 CSV 读取同构：只碰这两类路由，超限立即 413，不缓冲到底。
+ * 资料上传路由请求体守卫：
+ * - 整文件 PUT .../content（≤200 MiB）不再整包缓冲进内存，直接保留原始 Readable 流由控制器/服务层流式写入对象存储；
+ *   仅在请求显式声明 Content-Length 超限时立即返回 413。
+ * - 分片 PUT .../parts/:partNumber（≤6 MiB）保持有界 Buffer 读取，超限立即 413。
  */
 function installSellerDocumentContentBodyReader(app: { use: (handler: (req: IncomingMessage, res: ServerResponse, next: () => void) => void) => void }): void {
   app.use((req, res, next) => {
     const path = req.url?.split('?', 1)[0] ?? '';
-    const maxBytes =
-      req.method === 'PUT' && SELLER_DOCUMENT_PART_ROUTE.test(path)
-        ? SELLER_DOCUMENT_PART_MAX_BYTES
-        : req.method === 'PUT' && SELLER_DOCUMENT_CONTENT_ROUTE.test(path)
-          ? SELLER_DOCUMENT_CONTENT_MAX_BYTES
-          : 0;
-    if (maxBytes === 0) {
+    if (req.method === 'PUT' && SELLER_DOCUMENT_CONTENT_ROUTE.test(path)) {
+      const rawLength = req.headers['content-length'];
+      const declared = typeof rawLength === 'string' && rawLength.trim() !== '' ? Number(rawLength) : Number.NaN;
+      if (Number.isFinite(declared) && declared > SELLER_DOCUMENT_CONTENT_MAX_BYTES) {
+        res.statusCode = 413;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'PAYLOAD_TOO_LARGE',
+              message: `document body must not exceed ${SELLER_DOCUMENT_CONTENT_MAX_BYTES} bytes`,
+            },
+          }),
+        );
+        req.destroy();
+        return;
+      }
       next();
       return;
     }
+    if (req.method !== 'PUT' || !SELLER_DOCUMENT_PART_ROUTE.test(path)) {
+      next();
+      return;
+    }
+    const maxBytes = SELLER_DOCUMENT_PART_MAX_BYTES;
     const chunks: Buffer[] = [];
     let bytes = 0;
     let settled = false;
@@ -294,7 +311,11 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  await app.listen(runtimeSettings.port, runtimeSettings.bindHost);
+  const server = await app.listen(runtimeSettings.port, runtimeSettings.bindHost);
+  // 对齐 200 MiB 流式上传链路超时（10 分钟），避免低速链路在默认 5 分钟时被 Node HTTP 服务器提前断开。
+  if (typeof server?.requestTimeout === 'number') {
+    server.requestTimeout = Math.max(server.requestTimeout, 600_000);
+  }
    
   console.log(
     `[api] listening on http://${runtimeSettings.bindHost}:${runtimeSettings.port}/api  (docs: /api/docs)`,

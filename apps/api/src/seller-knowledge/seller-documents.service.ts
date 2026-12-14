@@ -1,11 +1,13 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   Inject,
   Injectable,
   Logger,
   NotFoundException,
+  PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -20,6 +22,8 @@ import { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import {
   isS3NotFoundError,
   SELLER_DOCUMENT_MULTIPART_PART_SIZE,
+  SellerDocumentPayloadTooLargeError,
+  SellerDocumentSizeMismatchError,
   SellerDocumentsStorage,
 } from './seller-documents.storage';
 import { SellerDocumentCleanupService } from './seller-document-cleanup.service';
@@ -76,6 +80,21 @@ const SIZE_TOLERANCE = 1.05;
 const SIZE_SLACK_BYTES = 1024;
 export const SELLER_DOCUMENT_MAX_PART_BYTES = 6 * 1024 * 1024;
 export const SELLER_DOCUMENT_MAX_PARTS = 100;
+/** 单页渲染图写入对象存储的上限（1 MiB），防止异常超大页占满存储。 */
+export const SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES = 1024 * 1024;
+/** 单份文档所有渲染页图总容量上限（默认 100 MiB，env 可调）。 */
+export const DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+
+export function resolveSellerDocumentPageImagesMaxTotalBytes(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES?.trim();
+  if (!raw) return DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES
+    ? parsed
+    : DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES;
+}
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -109,10 +128,45 @@ export function sellerDocumentCanonicalKey(
   return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/${sha256}.${ext}`;
 }
 
+export function sellerDocumentPageImagesPrefix(
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+): string {
+  return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/pages/`;
+}
+
+export function sellerDocumentPageImageKey(
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+  pageNumber: number,
+): string {
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > 10_000) {
+    throw new BadRequestException({
+      error: { code: 'INVALID_PAGE_NUMBER', message: '页码须为 1–10000 的正整数' },
+    });
+  }
+  return `${sellerDocumentPageImagesPrefix(workspaceId, companyId, documentId)}p${pageNumber}.jpg`;
+}
+
 /** ingest 工作流启动器（2b 接 Temporal；本 PR 用占位实现，文档停在 queued）。 */
 export const SELLER_DOCUMENTS_INGEST_LAUNCHER = Symbol('SELLER_DOCUMENTS_INGEST_LAUNCHER');
 export interface SellerDocumentsIngestLauncher {
-  launchIngest(input: { resumePage?: number; workspaceId: string; companyId: string; documentId: string }): Promise<void>;
+  launchIngest(input: {
+    resumePage?: number;
+    workspaceId: string;
+    companyId: string;
+    documentId: string;
+    failIfAlreadyStarted?: boolean;
+  }): Promise<void>;
+  launchFailedPagesRecovery?(input: {
+    workspaceId: string;
+    companyId: string;
+    documentId: string;
+    preclaimedLeaseToken: string;
+    expectedParseRevision?: number;
+  }): Promise<void>;
 }
 
 type SellerDocumentRow = Prisma.SellerDocumentGetPayload<Record<string, never>>;
@@ -351,16 +405,16 @@ export class SellerDocumentsService {
   }
 
   /**
-   * 浏览器直传中转（2026-11-03）：浏览器到不了对象存储（presign 主机是引擎侧的
-   * 127.0.0.1:9000），所以文件先经 BFF→引擎，由引擎按 presign 时的 staging key 写入。
-   * 校验：pending_upload、MIME 与 presign 一致、字节数与申报大小相等（不静默截断）。
+   * 浏览器直传中转（流式写入对象存储，不把 200 MiB 文件整段读进 API 内存）：
+   * 校验 pending_upload、MIME 与 presign 一致、字节数与申报大小相等（超限立即 413，不静默截断）。
    */
   async uploadContent(
     ctx: RequestContext,
     companyId: string,
     documentId: string,
-    body: Buffer,
+    bodyOrStream: Buffer | Readable,
     contentType: string,
+    contentLengthHeader?: string,
   ): Promise<SellerDocumentRow> {
     const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
@@ -376,22 +430,58 @@ export class SellerDocumentsService {
         error: { code: 'SELLER_DOCUMENT_TYPE_MISMATCH', message: '上传内容类型与申报不一致' },
       });
     }
-    // 显式运行时护栏：请求体只能按二进制字节处理（CodeQL 类型混淆门也依赖这一层）。
-    const bytes = body instanceof Uint8Array ? body : null;
-    if (!bytes || bytes.byteLength === 0 || BigInt(bytes.byteLength) !== row.sizeBytes) {
-      throw new BadRequestException({
-        error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
-      });
-    }
     const spec = MIME_KIND[row.mime];
-    if (!spec || bytes.byteLength > spec.maxBytes) {
+    const expectedBytes = Number(row.sizeBytes);
+    if (!spec || !Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > spec.maxBytes) {
       throw new BadRequestException({
         error: { code: 'DOCUMENT_TOO_LARGE', message: '文件超过该类型上限' },
       });
     }
+
+    if (contentLengthHeader !== undefined && contentLengthHeader.trim() !== '') {
+      const declaredLength = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLength) && declaredLength > spec.maxBytes) {
+        throw new PayloadTooLargeException({
+          error: { code: 'PAYLOAD_TOO_LARGE', message: `上传文件不能超过 ${Math.floor(spec.maxBytes / 1024 / 1024)}MB` },
+        });
+      }
+      if (Number.isSafeInteger(declaredLength) && BigInt(declaredLength) !== row.sizeBytes) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
+    }
+
+    if (bodyOrStream instanceof Uint8Array) {
+      if (bodyOrStream.byteLength === 0 || BigInt(bodyOrStream.byteLength) !== row.sizeBytes) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
+      try {
+        await this.storage.putObject(row.objectKey, Buffer.from(bodyOrStream), row.mime);
+      } catch {
+        throw storageUnavailable();
+      }
+      return row;
+    }
+
     try {
-      await this.storage.putObject(row.objectKey, body, row.mime);
-    } catch {
+      await this.storage.putObjectStream(row.objectKey, bodyOrStream, row.mime, {
+        expectedBytes,
+        maxBytes: spec.maxBytes,
+      });
+    } catch (error) {
+      if (error instanceof SellerDocumentPayloadTooLargeError) {
+        throw new PayloadTooLargeException({
+          error: { code: 'PAYLOAD_TOO_LARGE', message: `上传文件不能超过 ${Math.floor(spec.maxBytes / 1024 / 1024)}MB` },
+        });
+      }
+      if (error instanceof SellerDocumentSizeMismatchError) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
       throw storageUnavailable();
     }
     return row;
@@ -564,6 +654,35 @@ export class SellerDocumentsService {
       if (isS3NotFoundError(error)) {
         throw new NotFoundException({
           error: { code: 'NOT_FOUND', message: 'document object not found' },
+        });
+      }
+      throw storageUnavailable();
+    }
+  }
+
+  /**
+   * 流式读取已渲染的 PDF 页图（严格按 workspaceId RLS + 未软删校验，跨租户或软删均返回 404）。
+   * 绝不接受客户端传入对象键，始终按服务端查出的 (workspaceId, companyId, documentId, pageNumber) 组装键。
+   */
+  async openPageImageStream(
+    ctx: RequestContext,
+    documentId: string,
+    pageNumber: number,
+  ): Promise<{ stream: Readable; mime: 'image/jpeg'; contentLength?: number; etag?: string }> {
+    const row = await this.get(ctx, documentId);
+    const key = sellerDocumentPageImageKey(ctx.workspaceId, row.companyId, row.id, pageNumber);
+    try {
+      const obj = await this.storage.getObjectStream(key);
+      return {
+        stream: obj.stream,
+        mime: 'image/jpeg',
+        contentLength: obj.contentLength,
+        etag: obj.etag,
+      };
+    } catch (error) {
+      if (isS3NotFoundError(error)) {
+        throw new NotFoundException({
+          error: { code: 'NOT_FOUND', message: 'page image not found' },
         });
       }
       throw storageUnavailable();
@@ -835,9 +954,20 @@ export class SellerDocumentsService {
     }));
   }
 
-  async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
+  async retry(
+    ctx: RequestContext,
+    documentId: string,
+    options?: { mode?: 'failed_pages' | 'full_reparse' },
+  ): Promise<SellerDocumentRow> {
     const row = await this.get(ctx, documentId);
     if (row.status === 'ready' && row.mime === 'application/pdf') {
+      const isAdminOrReviewer =
+        Boolean(ctx.scopes?.includes('claims:review:formal')) || Boolean(ctx.roles?.includes('admin'));
+      if (!isAdminOrReviewer) {
+        throw new ForbiddenException({
+          error: { code: 'FORBIDDEN', message: '仅管理员可执行已就绪资料的重读或重新解析' },
+        });
+      }
       const claimResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
         const locked = await tx.$queryRaw<
           Array<{
@@ -845,12 +975,13 @@ export class SellerDocumentsService {
             status: string;
             mime: string;
             company_id: string;
+            parse_revision: number | null;
             lease_until: Date | null;
             parsed_meta: unknown;
             updated_at: Date;
           }>
         >(Prisma.sql`
-          SELECT "id", "status", "mime", "company_id", "lease_until", "parsed_meta", "updated_at"
+          SELECT "id", "status", "mime", "company_id", "parse_revision", "lease_until", "parsed_meta", "updated_at"
           FROM "seller_document"
           WHERE "id" = ${documentId}::uuid
             AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -873,21 +1004,49 @@ export class SellerDocumentsService {
             : null;
         const activeLease = Boolean(cur.lease_until && cur.lease_until.getTime() > now);
         const activeTailFallback =
-          meta?.fullParsePending === true && !cur.lease_until && cur.updated_at.getTime() > now - 10 * 60_000;
+          (meta?.fullParsePending === true || meta?.recoveryInProgress === true) &&
+          !cur.lease_until &&
+          cur.updated_at.getTime() > now - 10 * 60_000;
         if (activeLease || activeTailFallback) {
           throw new ConflictException({
             error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
           });
         }
+        const failedPages = meta
+          ? [...new Set(
+              ['failedPages', 'failedExtractionPages', 'skippedExtractionPages'].flatMap((key) =>
+                Array.isArray(meta[key])
+                  ? (meta[key] as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n))
+                  : [],
+              ),
+            )].sort((a, b) => a - b)
+          : [];
         const next = meta?.nextUnprocessedPage;
         const resumePage = typeof next === 'number' && Number.isSafeInteger(next) && next > 1 ? next : 1;
+        const effectiveMode: 'failed_pages' | 'full_reparse' =
+          options?.mode === 'full_reparse'
+            ? 'full_reparse'
+            : options?.mode === 'failed_pages'
+              ? 'failed_pages'
+              : failedPages.length > 0 && resumePage === 1
+                ? 'failed_pages'
+                : 'full_reparse';
+        if (effectiveMode === 'failed_pages' && failedPages.length === 0) {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_NO_FAILED_PAGES', message: '当前资料没有失败页，无需补读' },
+          });
+        }
         const reparseLeaseToken = randomUUID();
         const leaseUntil = new Date(now + 10 * 60_000);
+        const metaPatch =
+          effectiveMode === 'failed_pages'
+            ? { recoveryInProgress: true, autoRecoveryPending: false, autoRecoveryAt: null }
+            : { fullParsePending: true, recoveryInProgress: false, autoRecoveryPending: false, autoRecoveryAt: null };
         await tx.$executeRaw(Prisma.sql`
           UPDATE "seller_document"
           SET "lease_token" = ${reparseLeaseToken},
               "lease_until" = ${leaseUntil},
-              "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":true}'::jsonb,
+              "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify(metaPatch)}::jsonb,
               "updated_at" = now()
           WHERE "id" = ${documentId}::uuid
             AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -897,23 +1056,27 @@ export class SellerDocumentsService {
         const updatedRow = await tx.sellerDocument.findFirstOrThrow({
           where: { id: documentId, workspaceId: ctx.workspaceId, deletedAt: null },
         });
-        return { updatedRow, resumePage, reparseLeaseToken, companyId: cur.company_id };
+        return {
+          updatedRow,
+          effectiveMode,
+          resumePage: effectiveMode === 'full_reparse' && options?.mode === 'full_reparse' ? 1 : resumePage,
+          reparseLeaseToken,
+          parseRevision: cur.parse_revision,
+          companyId: cur.company_id,
+        };
       });
-      try {
-        await this.launcher.launchIngest({
-          workspaceId: ctx.workspaceId,
-          companyId: claimResult.companyId,
-          documentId,
-          resumePage: claimResult.resumePage,
-        });
-      } catch (error) {
+      const rollbackClaim = async () => {
+        const rollbackPatch =
+          claimResult.effectiveMode === 'failed_pages'
+            ? { recoveryInProgress: false }
+            : { fullParsePending: false };
         await this.prisma
           .withWorkspace(ctx.workspaceId, (tx) =>
             tx.$executeRaw(Prisma.sql`
               UPDATE "seller_document"
               SET "lease_token" = NULL,
                   "lease_until" = NULL,
-                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":false}'::jsonb,
+                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify(rollbackPatch)}::jsonb,
                   "updated_at" = now()
               WHERE "id" = ${documentId}::uuid
                 AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -921,6 +1084,37 @@ export class SellerDocumentsService {
             `),
           )
           .catch(() => undefined);
+      };
+      try {
+        if (
+          claimResult.effectiveMode === 'failed_pages' &&
+          typeof this.launcher.launchFailedPagesRecovery === 'function'
+        ) {
+          await this.launcher.launchFailedPagesRecovery({
+            workspaceId: ctx.workspaceId,
+            companyId: claimResult.companyId,
+            documentId,
+            preclaimedLeaseToken: claimResult.reparseLeaseToken,
+            ...(typeof claimResult.parseRevision === 'number'
+              ? { expectedParseRevision: claimResult.parseRevision }
+              : {}),
+          });
+        } else {
+          await this.launcher.launchIngest({
+            workspaceId: ctx.workspaceId,
+            companyId: claimResult.companyId,
+            documentId,
+            resumePage: claimResult.resumePage,
+            failIfAlreadyStarted: true,
+          });
+        }
+      } catch (error) {
+        await rollbackClaim();
+        if (error instanceof Error && error.name === 'SellerDocumentWorkflowAlreadyStartedError') {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
+          });
+        }
         throw error;
       }
       return claimResult.updatedRow;

@@ -142,11 +142,26 @@ export interface CatalogCitationChunk extends Chunk {
   meta: ChunkMeta & { catalogRun: string };
 }
 
+export interface CatalogPagePreview {
+  page: number;
+  topic: string;
+  summary?: string;
+  hasTextLayer: boolean;
+  productsCount: number;
+  factsCount: number;
+  sampleModels: string[];
+  sampleFacts: string[];
+  hasImage?: boolean;
+  status: 'done' | 'failed';
+  failureReason?: string;
+}
+
 export interface CatalogStageChunk extends Chunk {
   meta: ChunkMeta & {
     catalogStage: string;
     segmentStart: number;
     productRows: CatalogProductRow[];
+    factRows?: CatalogFactRow[];
     pageLayers?: Record<string, string>;
   };
 }
@@ -1480,8 +1495,10 @@ function dedupeDocumentInfo(info: CatalogDocumentInfo): CatalogDocumentInfo {
 export function mergeCatalogMeta(
   prev: CatalogMetaSummary | undefined,
   next: CatalogMetaSummary,
+  options?: { resolvedPages?: readonly number[]; appendProductsAndConflicts?: boolean },
 ): CatalogMetaSummary {
   if (!prev) return next;
+  const resolvedSet = new Set(options?.resolvedPages ?? []);
   const pageMap = new Map<number, CatalogPageSummary>();
   for (const p of prev.pages ?? []) pageMap.set(p.page, p);
   for (const p of next.pages ?? []) pageMap.set(p.page, p);
@@ -1491,8 +1508,50 @@ export function mergeCatalogMeta(
   for (const v of next.staged?.visualPages ?? []) visualMap.set(v.page, v);
 
   const spotCheckMap = new Map<number, CatalogManualSpotCheckPage>();
-  for (const m of prev.staged?.manualSpotCheckPages ?? []) spotCheckMap.set(m.page, m);
+  for (const m of prev.staged?.manualSpotCheckPages ?? []) {
+    if (!resolvedSet.has(m.page)) spotCheckMap.set(m.page, m);
+  }
   for (const m of next.staged?.manualSpotCheckPages ?? []) spotCheckMap.set(m.page, m);
+
+  let mergedProducts = next.products.length > 0 ? next.products : (prev.products ?? []);
+  let mergedConflicts = next.conflicts.length > 0 ? next.conflicts : (prev.conflicts ?? []);
+  if (options?.appendProductsAndConflicts) {
+    const prodByKey = new Map<string, CatalogProductSummary>();
+    for (const prod of prev.products ?? []) {
+      prodByKey.set(modelMergeKey(prod.model) || prod.model.toLowerCase(), prod);
+    }
+    for (const prod of next.products ?? []) {
+      const k = modelMergeKey(prod.model) || prod.model.toLowerCase();
+      const existing = prodByKey.get(k);
+      if (existing) {
+        prodByKey.set(k, {
+          ...existing,
+          pages: [...new Set([...existing.pages, ...prod.pages])].sort((a, b) => a - b),
+          attributeCount: Math.max(existing.attributeCount, prod.attributeCount),
+          conflictCount: existing.conflictCount + prod.conflictCount,
+          visual: existing.visual || prod.visual,
+        });
+      } else {
+        prodByKey.set(k, prod);
+      }
+    }
+    mergedProducts = [...prodByKey.values()];
+
+    const conflictByKey = new Map<string, CatalogConflictSummary>();
+    for (const c of [...(prev.conflicts ?? []), ...(next.conflicts ?? [])]) {
+      const k = `${modelMergeKey(c.model) || c.model.toLowerCase()}|${documentFactKey(c.field)}`;
+      const existing = conflictByKey.get(k);
+      if (existing) {
+        conflictByKey.set(k, {
+          ...existing,
+          values: [...new Set([...existing.values, ...c.values])],
+        });
+      } else {
+        conflictByKey.set(k, c);
+      }
+    }
+    mergedConflicts = [...conflictByKey.values()];
+  }
 
   return {
     documentInfo: dedupeDocumentInfo({
@@ -1513,8 +1572,8 @@ export function mergeCatalogMeta(
         ...next.buyerClues.targetMarkets,
       ]),
     },
-    products: next.products.length > 0 ? next.products : (prev.products ?? []),
-    conflicts: next.conflicts.length > 0 ? next.conflicts : (prev.conflicts ?? []),
+    products: mergedProducts,
+    conflicts: mergedConflicts,
     staged: {
       contacts: dedupeByQuoteOrValue([...(prev.staged?.contacts ?? []), ...next.staged.contacts]),
       names: dedupeByQuoteOrValue([...(prev.staged?.names ?? []), ...next.staged.names]),
@@ -1526,6 +1585,161 @@ export function mergeCatalogMeta(
     },
     pages: [...pageMap.values()].sort((a, b) => a.page - b.page),
   };
+}
+
+function stripPageRefsForDedup(text: string): string {
+  return clean(text.replace(/\s*\(第[0-9、]+页\)/gu, ''));
+}
+
+function parseStatementAttributeMap(
+  statement: string,
+): { modelLine: string; attrs: Map<string, { label: string; rawValues: string[]; numSigs: Set<string> }> } {
+  const lines = statement.split('\n').map((l) => l.trim()).filter(Boolean);
+  const modelLine = lines[0] ?? '';
+  const attrs = new Map<string, { label: string; rawValues: string[]; numSigs: Set<string> }>();
+  for (const line of lines.slice(1)) {
+    const body = line.replace(/^\[冲突待核\]\s*/u, '');
+    const colonIdx = body.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const label = clean(body.slice(0, colonIdx));
+    const valPart = clean(body.slice(colonIdx + 1));
+    if (!label || !valPart) continue;
+    const labelKey = documentFactKey(label);
+    const valNoPages = stripPageRefsForDedup(valPart);
+    const nums = parseNumTokens(valNoPages);
+    const sig = nums.length > 0 ? nums.map((n) => `${n.negative ? '-' : ''}${Number(n.value.toFixed(6))}`).join(',') : '';
+    let entry = attrs.get(labelKey);
+    if (!entry) {
+      entry = { label, rawValues: [], numSigs: new Set() };
+      attrs.set(labelKey, entry);
+    }
+    entry.rawValues.push(valPart);
+    if (sig) entry.numSigs.add(sig);
+  }
+  return { modelLine, attrs };
+}
+
+/**
+ * 增量补页时，将新补出的待审与已有 NEEDS_REVIEW / APPROVED 事实去重并检测同型号跨页数值冲突：
+ * - 事实语句（忽略页码注记）已存在，或同型号下全部属性均已被已有事实覆盖：跳过不重复生成；
+ * - 同型号存在数值冲突的属性行：加上 `[冲突待核]` 前缀并输出到 conflicts 汇总，供人工核对。
+ */
+export function reconcileIncrementalCatalogDrafts(
+  drafts: readonly CatalogDraftSpec[],
+  existingClaims: ReadonlyArray<{ type: string; statement: string }>,
+): { drafts: CatalogDraftSpec[]; conflicts: CatalogConflictSummary[]; foldedDuplicatesCount: number } {
+  const existingFactKeys = new Set<string>();
+  const existingProductsByModel = new Map<
+    string,
+    Map<string, { label: string; rawValues: string[]; numSigs: Set<string> }>
+  >();
+
+  for (const claim of existingClaims) {
+    existingFactKeys.add(`${claim.type}:${documentFactKey(stripPageRefsForDedup(claim.statement))}`);
+    if (claim.type === 'param') {
+      const parsed = parseStatementAttributeMap(claim.statement);
+      const mKey = modelMergeKey(parsed.modelLine);
+      if (!mKey) continue;
+      let modelAttrs = existingProductsByModel.get(mKey);
+      if (!modelAttrs) {
+        modelAttrs = new Map();
+        existingProductsByModel.set(mKey, modelAttrs);
+      }
+      for (const [aKey, aVal] of parsed.attrs) {
+        const cur = modelAttrs.get(aKey);
+        if (!cur) {
+          modelAttrs.set(aKey, {
+            label: aVal.label,
+            rawValues: [...aVal.rawValues],
+            numSigs: new Set(aVal.numSigs),
+          });
+        } else {
+          cur.rawValues.push(...aVal.rawValues);
+          for (const s of aVal.numSigs) cur.numSigs.add(s);
+        }
+      }
+    }
+  }
+
+  const outDrafts: CatalogDraftSpec[] = [];
+  const conflicts: CatalogConflictSummary[] = [];
+  let foldedDuplicatesCount = 0;
+
+  for (const spec of drafts) {
+    const exactKey = `${spec.type}:${documentFactKey(stripPageRefsForDedup(spec.statement))}`;
+    if (existingFactKeys.has(exactKey)) {
+      foldedDuplicatesCount += 1;
+      continue;
+    }
+
+    if (spec.type === 'param') {
+      const parsed = parseStatementAttributeMap(spec.statement);
+      const mKey = modelMergeKey(parsed.modelLine);
+      const priorModelAttrs = mKey ? existingProductsByModel.get(mKey) : undefined;
+      if (priorModelAttrs && parsed.attrs.size > 0) {
+        let hasNewOrConflicting = false;
+        const specConflicts = new Set<string>(spec.conflicts);
+        const rawLines = spec.statement.split('\n');
+        const nextLines: string[] = [rawLines[0] ?? parsed.modelLine];
+        for (const rawLine of rawLines.slice(1)) {
+          const trimmed = rawLine.trim();
+          const body = trimmed.replace(/^\[冲突待核\]\s*/u, '');
+          const colonIdx = body.indexOf(':');
+          if (colonIdx <= 0) {
+            nextLines.push(rawLine);
+            continue;
+          }
+          const label = clean(body.slice(0, colonIdx));
+          const valPart = clean(body.slice(colonIdx + 1));
+          const aKey = documentFactKey(label);
+          const priorAttr = priorModelAttrs.get(aKey);
+          if (!priorAttr) {
+            hasNewOrConflicting = true;
+            nextLines.push(rawLine);
+            continue;
+          }
+          const valNoPages = stripPageRefsForDedup(valPart);
+          const nums = parseNumTokens(valNoPages);
+          const sig = nums.length > 0 ? nums.map((n) => `${n.negative ? '-' : ''}${Number(n.value.toFixed(6))}`).join(',') : '';
+          const priorMatchesNorm = priorAttr.rawValues.some(
+            (pv) => normForMatch(stripPageRefsForDedup(pv)) === normForMatch(valNoPages),
+          );
+          if (sig && priorAttr.numSigs.size > 0 && !priorAttr.numSigs.has(sig)) {
+            hasNewOrConflicting = true;
+            const marked = trimmed.startsWith('[冲突待核]') ? trimmed : `[冲突待核] ${trimmed}`;
+            nextLines.push(marked);
+            specConflicts.add(marked);
+            conflicts.push({
+              model: parsed.modelLine,
+              field: label,
+              values: [...new Set([...priorAttr.rawValues, valPart])],
+            });
+          } else if (!priorMatchesNorm) {
+            hasNewOrConflicting = true;
+            nextLines.push(rawLine);
+          } else {
+            nextLines.push(rawLine);
+          }
+        }
+        if (!hasNewOrConflicting) {
+          foldedDuplicatesCount += 1;
+          continue;
+        }
+        existingFactKeys.add(exactKey);
+        outDrafts.push({
+          ...spec,
+          statement: nextLines.join('\n'),
+          conflicts: [...specConflicts],
+        });
+        continue;
+      }
+    }
+
+    existingFactKeys.add(exactKey);
+    outDrafts.push(spec);
+  }
+
+  return { drafts: outDrafts, conflicts, foldedDuplicatesCount };
 }
 
 interface PendingDraft {
@@ -2103,9 +2317,101 @@ function packCitationChunks(
   return { chunks, drafts };
 }
 
+export function buildCatalogPagePreview(
+  p: CatalogPage,
+  options: { hasImage?: boolean } = {},
+): CatalogPagePreview {
+  const layer = p.layer ?? '';
+  const hasTextLayer = layer.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
+  const models: string[] = [];
+  const seenModels = new Set<string>();
+  let productsCount = 0;
+  for (const table of p.products ?? []) {
+    for (const row of table.rows ?? []) {
+      const name = Array.isArray(row) ? clean(String(row[0] ?? '')) : '';
+      if (!name) continue;
+      productsCount += 1;
+      const key = name.toLowerCase();
+      if (!seenModels.has(key) && models.length < 6) {
+        seenModels.add(key);
+        models.push(clipUtf8(name, 80, 200));
+      }
+    }
+  }
+  const facts: string[] = [];
+  let factsCount = 0;
+  for (const rawFact of p.company_facts ?? []) {
+    if (!Array.isArray(rawFact) || rawFact.length < 2) continue;
+    const kind = String(rawFact[0] ?? '');
+    if (kind === 'name' || kind === 'contact') continue;
+    const fact = clean(String(rawFact[1] ?? ''));
+    if (!fact) continue;
+    factsCount += 1;
+    if (facts.length < 4) {
+      const label = FACT_LABEL[kind] ?? kind;
+      facts.push(clipUtf8(`[${label}] ${fact}`, 120, 320));
+    }
+  }
+  const topic = clipUtf8(clean(p.topic || ''), 160, 400);
+  const summary = p.summary ? clipUtf8(clean(p.summary), 240, 600) : undefined;
+  return {
+    page: p.page,
+    topic: topic || `第 ${p.page} 页`,
+    ...(summary ? { summary } : {}),
+    hasTextLayer,
+    productsCount,
+    factsCount,
+    sampleModels: models,
+    sampleFacts: facts,
+    ...(options.hasImage !== undefined ? { hasImage: options.hasImage } : {}),
+    status: 'done',
+  };
+}
+
+/**
+ * Derive a clean grouping series key & display label for a document claim:
+ * - For `param` product claims: line 0 stripped of `[orderingCode]` and `(discriminator)`,
+ *   grouping variants of the same family (e.g. `VGU [065B0791]` -> `VGU`, `CA2F (50)` -> `CA2F`).
+ * - For company / market facts: grouped by human-readable category.
+ */
+export function extractProductSeriesInfo(
+  statement: string | null | undefined,
+  type: string,
+): { seriesKey: string; seriesLabel: string } {
+  const normType = (type || '').trim().toLowerCase();
+  if (normType !== 'param') {
+    const labelMap: Record<string, string> = {
+      market: '目标市场与行业线索',
+      certification: '资质与认证',
+      capability: '产能、研发与服务能力',
+      case: '客户与合作案例',
+      moq: '起订量与贸易条款',
+      lead_time: '交期与交付条款',
+      company_fact: '公司概况与事实',
+    };
+    const label = labelMap[normType] ?? '公司事实';
+    return { seriesKey: `category:${normType || 'company_fact'}`, seriesLabel: label };
+  }
+  const firstLine = clean((statement ?? '').split('\n', 1)[0] ?? '');
+  if (!firstLine) return { seriesKey: 'series:other', seriesLabel: '其他产品' };
+  const stripped = clean(
+    firstLine
+      .replace(/\s*\[[^\]]{1,48}\]\s*$/u, '')
+      .replace(/\s*\([^)]{1,48}\)\s*$/u, '')
+      .replace(/\s*\[[^\]]{1,48}\]\s*$/u, ''),
+  );
+  const label = stripped || firstLine;
+  const key = modelMergeKey(label) || documentFactKey(label) || label.toLowerCase();
+  return {
+    seriesKey: `series:${key}`,
+    seriesLabel: clipUtf8(label, 80, 200),
+  };
+}
+
 export function buildCatalogSegmentArtifacts(args: {
   pages: CatalogPage[];
   priorProductRows?: CatalogProductRow[];
+  priorFactRows?: CatalogFactRow[];
   priorPageLayers?: Readonly<Record<string, string>>;
   includeProducts: boolean;
   runId: string;
@@ -2123,6 +2429,7 @@ export function buildCatalogSegmentArtifacts(args: {
   const mergeStarted = Date.now();
   const extracted = extractCatalogSegment(args.pages, args.metrics);
   const allProductRows = [...(args.priorProductRows ?? []), ...extracted.productRows];
+  const allFactRows = [...(args.priorFactRows ?? []), ...extracted.factRows];
   const allPageLayers: Record<string, string> = {
     ...(args.priorPageLayers ?? {}),
     ...extracted.pageLayers,
@@ -2157,7 +2464,12 @@ export function buildCatalogSegmentArtifacts(args: {
   }
   extracted.meta.pages.sort((a, b) => a.page - b.page);
 
-  const factPending = buildMergedFactDrafts(extracted.factRows, allPageLayers, args.metrics);
+  // Formal NEEDS_REVIEW drafts (both products AND company facts) are materialized ONLY after
+  // the full read finishes (`includeProducts === true`). Non-final segments stage rows and only
+  // publish read-only page previews & catalog metadata.
+  const factPending = args.includeProducts
+    ? buildMergedFactDrafts(allFactRows, allPageLayers, args.metrics)
+    : [];
   const productResult = args.includeProducts
     ? buildMergedProductDrafts(allProductRows, allPageLayers, args.metrics)
     : {
@@ -2166,13 +2478,15 @@ export function buildCatalogSegmentArtifacts(args: {
         conflicts: [],
       };
 
-  const pending = [...productResult.drafts, ...factPending];
+  const pending = args.includeProducts ? [...productResult.drafts, ...factPending] : [];
   const { chunks: citationChunks, drafts } = packCitationChunks(pending, args.runId, args.baseSeq);
 
   let stageChunk: CatalogStageChunk | undefined;
-  if (!args.includeProducts && extracted.productRows.length > 0) {
-    // Only stage page layers needed by verified product rows from this segment
-    const neededPages = new Set(extracted.productRows.filter((r) => !r.visual).map((r) => String(r.page)));
+  if (!args.includeProducts && (extracted.productRows.length > 0 || extracted.factRows.length > 0)) {
+    const neededPages = new Set([
+      ...extracted.productRows.filter((r) => !r.visual).map((r) => String(r.page)),
+      ...extracted.factRows.filter((r) => !r.visual).map((r) => String(r.page)),
+    ]);
     const stagedLayers: Record<string, string> = {};
     for (const pKey of neededPages) {
       if (extracted.pageLayers[pKey]) stagedLayers[pKey] = extracted.pageLayers[pKey]!;
@@ -2186,6 +2500,7 @@ export function buildCatalogSegmentArtifacts(args: {
         catalogStage: args.runId,
         segmentStart: args.segmentStart,
         productRows: extracted.productRows,
+        ...(extracted.factRows.length > 0 ? { factRows: extracted.factRows } : {}),
         ...(Object.keys(stagedLayers).length > 0 ? { pageLayers: stagedLayers } : {}),
       },
     };
@@ -2211,14 +2526,16 @@ export function readStageProductRows(chunks: readonly { meta: unknown }[], runId
 export function readStageCatalogData(
   chunks: readonly { meta: unknown }[],
   runId: string,
-): { productRows: CatalogProductRow[]; pageLayers: Record<string, string> } {
+): { productRows: CatalogProductRow[]; factRows: CatalogFactRow[]; pageLayers: Record<string, string> } {
   const rows: CatalogProductRow[] = [];
+  const factRows: CatalogFactRow[] = [];
   const pageLayers: Record<string, string> = {};
   for (const ch of chunks) {
     if (!ch.meta || typeof ch.meta !== 'object' || Array.isArray(ch.meta)) continue;
     const obj = ch.meta as {
       catalogStage?: unknown;
       productRows?: unknown;
+      factRows?: unknown;
       pageLayers?: unknown;
     };
     if (obj.catalogStage !== runId) continue;
@@ -2229,13 +2546,20 @@ export function readStageCatalogData(
         }
       }
     }
+    if (Array.isArray(obj.factRows)) {
+      for (const f of obj.factRows) {
+        if (f && typeof f === 'object' && typeof (f as CatalogFactRow).fact === 'string') {
+          factRows.push(f as CatalogFactRow);
+        }
+      }
+    }
     if (obj.pageLayers && typeof obj.pageLayers === 'object' && !Array.isArray(obj.pageLayers)) {
       for (const [k, v] of Object.entries(obj.pageLayers as Record<string, unknown>)) {
         if (typeof v === 'string') pageLayers[k] = v;
       }
     }
   }
-  return { productRows: rows, pageLayers };
+  return { productRows: rows, factRows, pageLayers };
 }
 
 /**

@@ -98,7 +98,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'POST /api/v1/companies/{companyId}/seller-documents/presign':
     '为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。',
   'PUT /api/v1/companies/{companyId}/seller-documents/{documentId}/content':
-    '浏览器直传中转：把文件原始字节经引擎写入 presign 时的暂存对象（浏览器访问不到对象存储内网地址时使用）。仅 pending_upload 可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小；超限 413。写入后照常调 commit 校验并入队。',
+    '浏览器直传流式中转：把文件原始字节以 5 MiB 滚动分片流式经引擎写入 presign 时的暂存对象（API 不将整份文件读入内存；浏览器访问不到对象存储内网地址时使用）。仅 pending_upload 可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小；超限（PDF >200MB）立即返回 413。写入后照常调 commit 校验并入队。',
   'POST /api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/init':
     '初始化资料 S3 Multipart 分片上传（仅 pending_upload 可用），返回 uploadId 与推荐分片大小 partSizeBytes（默认 5 MiB，符合对象存储非末片最小体积要求）。',
   'PUT /api/v1/companies/{companyId}/seller-documents/{documentId}/parts/{partNumber}':
@@ -117,6 +117,8 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '返回 10 分钟有效的 presigned GET；尚未上传完成（pending_upload/committing）或已被拒绝时返回 409。',
   'GET /api/v1/seller-documents/{documentId}/content':
     '流式代理下载资料原文件：校验 workspace 隔离与状态（ready/queued/processing；未完成返回 409 SELLER_DOCUMENT_NOT_READY，缺失或跨租户 404，对象存储不可用 503），不暴露内网 MinIO 地址。需要 acquisition:read。',
+  'GET /api/v1/seller-documents/{documentId}/pages/{pageNumber}/image':
+    '按页流式读取已渲染存档的 PDF 原页图片（image/jpeg），供成组审核与已完成页预览对照原页使用。强制校验 workspace 隔离、文档未软删及页码范围（跨租户、已删除或该页未存档均返回 404，非法页码返回 400），文档删除后随清理管线一并物理擦除。需要 acquisition:read。',
   'POST /api/v1/seller-documents/{documentId}/retry':
     '重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。',
   'DELETE /api/v1/seller-documents/{documentId}':
@@ -131,6 +133,8 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   // ── Claims ────────────────────────────────────────────────────────────────
   'GET /api/v1/companies/{companyId}/claims':
     '列出该企业的事实（Claim），可用 ?status=NEEDS_REVIEW 过滤；每条带来源与状态。',
+  'GET /api/v1/companies/{companyId}/claims/groups':
+    '按页（groupBy=page，默认）或按产品系列/事实分类（groupBy=series）成组返回企业事实，附带原页图接口引用、是否已存档可用与组内识图待核条目数；支持 ?status=NEEDS_REVIEW 等过滤，非法 groupBy 返回 400 VALIDATION_ERROR。需要 acquisition:read。',
   'POST /api/v1/companies/{companyId}/claims':
     '手工录入一条企业事实（KNW-001 手工路径）。它与自动抽取的事实走同一套审批生命周期，初始状态为待审。',
   'POST /api/v1/companies/{companyId}/claim-drafts':
