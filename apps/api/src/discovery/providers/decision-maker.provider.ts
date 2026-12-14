@@ -85,6 +85,7 @@ import {
   ExecutionContext,
 } from '../provider-contract';
 import {
+  DECISION_MAKER_EXTRACT_CONCURRENCY,
   MAX_CONTACTS_PER_DISCOVERY_ADAPTER,
   MAX_DECISION_MAKER_PAGES,
 } from '../execution-envelope';
@@ -589,10 +590,57 @@ export class DecisionMakerProvider {
       return outcome;
     };
 
-    // 2) 逐页抓取 + LLM 抽取分类，按人名去重合并
+    // 2) 礼貌顺序抓页 + 并行 LLM 抽取（最多 4 页、并发 <= DECISION_MAKER_EXTRACT_CONCURRENCY），
+    // 按原页序确定性合流；单源超时触发时保留已完成页面的全部结果。
     const observations: DecisionMakerContact[] = [];
+    const pagesToProcess = selection.pages.slice(0, MAX_DECISION_MAKER_PAGES);
+    interface CompletedPageSlot {
+      readonly observations: DecisionMakerContact[];
+      readonly publishedNumbers: PublishedNumberWriteInput[];
+      readonly companyChannels: CompanyChannelInput[];
+      readonly companyEvidence: CompanyProcurementEvidenceInput[];
+    }
+    const completedSlots = new Array<CompletedPageSlot | undefined>(pagesToProcess.length);
+    const pendingExtractTasks: Promise<void>[] = [];
+    let activeExtractCount = 0;
+    const extractWaiters: Array<() => void> = [];
+    const acquireExtractSlot = async (): Promise<void> => {
+      if (activeExtractCount < DECISION_MAKER_EXTRACT_CONCURRENCY) {
+        activeExtractCount += 1;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        extractWaiters.push(resolve);
+      });
+      activeExtractCount += 1;
+    };
+    const releaseExtractSlot = (): void => {
+      activeExtractCount = Math.max(0, activeExtractCount - 1);
+      const next = extractWaiters.shift();
+      if (next) next();
+    };
+    let fatalError: unknown = undefined;
+
+    const launchPageTask = (work: () => Promise<void>): void => {
+      const task = (async () => {
+        await acquireExtractSlot();
+        try {
+          if (ctx.signal?.aborted) return;
+          await work();
+        } catch (err) {
+          if (!isContactSourceTimeout(err, ctx.signal)) {
+            fatalError ??= err;
+          }
+        } finally {
+          releaseExtractSlot();
+        }
+      })();
+      pendingExtractTasks.push(task);
+    };
+
     try {
-      for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
+      for (let pageIndex = 0; pageIndex < pagesToProcess.length; pageIndex += 1) {
+        const page = pagesToProcess[pageIndex]!;
         if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain)) break;
         let robotsAllowed = false;
         try {
@@ -615,36 +663,50 @@ export class DecisionMakerProvider {
             );
             if (domainHealth.isDomainBlocked(company.domain)) break;
             if (disclosure) {
-              const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
-                .map((entry) => {
-                  const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
-                  return {
-                    full_name: entry.name,
-                    title: entry.role,
-                    seniority: roleCls.seniority,
-                    buying_role: roleCls.buyingRole,
-                    is_target_role: roleCls.isTargetRole,
-                  };
-                });
-              const disclosureOutcome = await runPagePersonModel(
-                disclosure.html,
-                disclosure.url,
-                'impressum',
-                statutory.length,
-              );
-              this.collectPeople(
-                observations,
-                statutory,
-                disclosure.url,
-                disclosure.html,
-                company,
-                STATUTORY_PARSER_VERSION,
-                disclosure.html,
-                verifiedOriginsOpt,
-                disclosureOutcome,
-                sellerContext?.personModelCollector?.publishedNumbers,
-                sellerContext?.personModelCollector?.companyChannels,
-              );
+              const slotIdx = pageIndex;
+              launchPageTask(async () => {
+                const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
+                  .map((entry) => {
+                    const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
+                    return {
+                      full_name: entry.name,
+                      title: entry.role,
+                      seniority: roleCls.seniority,
+                      buying_role: roleCls.buyingRole,
+                      is_target_role: roleCls.isTargetRole,
+                    };
+                  });
+                const disclosureOutcome = await runPagePersonModel(
+                  disclosure.html,
+                  disclosure.url,
+                  'impressum',
+                  statutory.length,
+                );
+                const slotObs: DecisionMakerContact[] = [];
+                const slotPublished: PublishedNumberWriteInput[] = [];
+                const slotChannels: CompanyChannelInput[] = [];
+                const slotEvidence: CompanyProcurementEvidenceInput[] = [];
+                this.collectPeople(
+                  slotObs,
+                  statutory,
+                  disclosure.url,
+                  disclosure.html,
+                  company,
+                  STATUTORY_PARSER_VERSION,
+                  disclosure.html,
+                  verifiedOriginsOpt,
+                  disclosureOutcome,
+                  sellerContext?.personModelCollector ? slotPublished : undefined,
+                  sellerContext?.personModelCollector ? slotChannels : undefined,
+                  sellerContext?.personModelCollector ? slotEvidence : undefined,
+                );
+                completedSlots[slotIdx] = {
+                  observations: slotObs,
+                  publishedNumbers: slotPublished,
+                  companyChannels: slotChannels,
+                  companyEvidence: slotEvidence,
+                };
+              });
             }
           }
           continue;
@@ -667,40 +729,70 @@ export class DecisionMakerProvider {
           diagnostics.people_text_truncated_chars = (diagnostics.people_text_truncated_chars ?? 0) + fetched.truncatedChars;
           diagnostics.people_text_next_offset = fetched.nextOffset ?? fetched.text.length;
         }
-        let pageMeta: ExtractedWebsitePageMetadata | undefined;
-        const people = await this.extract(sourceUrl, fetched.text, ctx, sellerContext, company, (meta) => {
-          pageMeta = meta;
-        });
+        const slotIdx = pageIndex;
         const subpageKind = /\/(?:contact(?:-us)?|kontakt|contacto|contato|contatti|nous-contacter|iletisim)(?:\/|$|[.?#])/iu.test(
           sourceUrl,
         )
           ? 'contact_page'
           : 'team_page';
-        const pageOutcome = await runPagePersonModel(
-          fetched.html,
-          sourceUrl,
-          subpageKind,
-          people.length,
-        );
-        this.collectPeople(
-          observations,
-          people,
-          sourceUrl,
-          fetched.text,
-          company,
-          PARSER_VERSION,
-          fetched.html,
-          verifiedOriginsOpt,
-          pageOutcome,
-          sellerContext?.personModelCollector?.publishedNumbers,
-          sellerContext?.personModelCollector?.companyChannels,
-          sellerContext?.personModelCollector?.companyEvidence,
-          pageMeta,
-        );
+        launchPageTask(async () => {
+          let pageMeta: ExtractedWebsitePageMetadata | undefined;
+          const people = await this.extract(sourceUrl, fetched.text, ctx, sellerContext, company, (meta) => {
+            pageMeta = meta;
+          });
+          if (ctx.signal?.aborted && people.length === 0) return;
+          const pageOutcome = await runPagePersonModel(
+            fetched.html,
+            sourceUrl,
+            subpageKind,
+            people.length,
+          );
+          const slotObs: DecisionMakerContact[] = [];
+          const slotPublished: PublishedNumberWriteInput[] = [];
+          const slotChannels: CompanyChannelInput[] = [];
+          const slotEvidence: CompanyProcurementEvidenceInput[] = [];
+          this.collectPeople(
+            slotObs,
+            people,
+            sourceUrl,
+            fetched.text,
+            company,
+            PARSER_VERSION,
+            fetched.html,
+            verifiedOriginsOpt,
+            pageOutcome,
+            sellerContext?.personModelCollector ? slotPublished : undefined,
+            sellerContext?.personModelCollector ? slotChannels : undefined,
+            sellerContext?.personModelCollector ? slotEvidence : undefined,
+            pageMeta,
+          );
+          completedSlots[slotIdx] = {
+            observations: slotObs,
+            publishedNumbers: slotPublished,
+            companyChannels: slotChannels,
+            companyEvidence: slotEvidence,
+          };
+        });
       }
     } catch (error) {
-      if (!isContactSourceTimeout(error, ctx.signal)) throw error;
+      if (!isContactSourceTimeout(error, ctx.signal)) {
+        fatalError ??= error;
+      }
+    } finally {
+      if (pendingExtractTasks.length > 0) {
+        await Promise.allSettled(pendingExtractTasks);
+      }
+      for (const slot of completedSlots) {
+        if (!slot) continue;
+        observations.push(...slot.observations);
+        if (sellerContext?.personModelCollector) {
+          sellerContext.personModelCollector.publishedNumbers.push(...slot.publishedNumbers);
+          sellerContext.personModelCollector.companyChannels?.push(...slot.companyChannels);
+          sellerContext.personModelCollector.companyEvidence?.push(...slot.companyEvidence);
+        }
+      }
     }
+    if (fatalError !== undefined) throw fatalError;
     // 2b) 兜底：小站把团队/决策人直接铺在首页（M5：jaeckel-ohg.de 的 geschäftsführende
     // Gesellschafter 只在首页团队区块出现，Impressum 反倒没有具名人）。选定的人物页
     // 一个人都没抽到时，抽取已抓到的首页文本本身。

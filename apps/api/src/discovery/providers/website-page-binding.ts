@@ -192,10 +192,55 @@ function addUniqueCompanyEvidence(
   list.push(entry);
 }
 
+const INLINE_PAREN_HREF_RE = /\s*\((https?:\/\/[^\s()]+)\)/giu;
+
+function buildVerifiedHrefLookup(pageHrefs?: ReadonlySet<string>): ReadonlySet<string> {
+  const out = new Set<string>();
+  if (!pageHrefs || pageHrefs.size === 0) return out;
+  for (const href of pageHrefs) {
+    const low = href.trim().toLowerCase();
+    if (!low) continue;
+    out.add(low);
+    const noSlash = low.replace(/\/+$/u, '');
+    if (noSlash) out.add(noSlash);
+  }
+  return out;
+}
+
+/**
+ * Normalize model-facing `promptText` and verification block text with the exact same rule:
+ * strip inline ` (https://...)` annotations ONLY when the URL is a real href in `snapshot.pageHrefs`
+ * (e.g., `<a href=".../contact.vcf">Name</a>` rendered as `Name (https://.../contact.vcf)` in promptText).
+ * Fabricated URLs not present in `snapshot.pageHrefs` are never stripped and keep failing verification.
+ */
+function stripVerifiedInlinePageHrefs(text: string, verifiedHrefLookup: ReadonlySet<string>): string {
+  if (!text || verifiedHrefLookup.size === 0 || !text.includes('(http')) return text;
+  return text.replace(INLINE_PAREN_HREF_RE, (match, rawUrl: string) => {
+    const trimmed = rawUrl.replace(/[),.;:]+$/u, '');
+    const low = trimmed.toLowerCase();
+    if (verifiedHrefLookup.has(low) || verifiedHrefLookup.has(low.replace(/\/+$/u, ''))) return '';
+    try {
+      const canonical = new URL(trimmed).toString().toLowerCase();
+      if (verifiedHrefLookup.has(canonical) || verifiedHrefLookup.has(canonical.replace(/\/+$/u, ''))) {
+        return '';
+      }
+    } catch {
+      /* ignore malformed URL */
+    }
+    return match;
+  });
+}
+
 function verifyQuoteOnPage(snapshot: WebsitePageSnapshot, quote: string | undefined): boolean {
   if (!quote) return false;
   const folded = foldForQuoteMatch(quote);
-  return folded.length >= 3 && snapshot.normalizedQuoteText.includes(folded);
+  if (folded.length >= 3 && snapshot.normalizedQuoteText.includes(folded)) return true;
+  const hrefLookup = buildVerifiedHrefLookup(snapshot.pageHrefs);
+  if (hrefLookup.size === 0) return false;
+  const normQuote = foldForQuoteMatch(stripVerifiedInlinePageHrefs(quote, hrefLookup));
+  if (normQuote.length < 3) return false;
+  const normPage = foldForQuoteMatch(stripVerifiedInlinePageHrefs(snapshot.renderedText, hrefLookup));
+  return normPage.includes(normQuote);
 }
 
 function isPersonalSocialOrImUrl(rawUrl: string): boolean {
@@ -563,15 +608,40 @@ export function bindWebsitePeople<T extends Person>(
   });
 
   const blocks = snapshot?.blocks ?? [];
+  const verifiedHrefLookup = buildVerifiedHrefLookup(snapshot?.pageHrefs);
+  const normalizeForQuoteCompare = (text: string): string =>
+    stripVerifiedInlinePageHrefs(text, verifiedHrefLookup);
   const visible = snapshot?.normalizedNoEmailNames ?? normEvalName(page.text.replace(/\S+@\S+/gu, ' '));
   const fallbackWords = snapshot?.normalizedWords ?? foldWords(page.text);
   const fallbackQuoteHaystack = snapshot?.normalizedQuoteText ?? foldForQuoteMatch(page.text);
-  const renderedSegments = snapshot?.renderedSegments ?? [
-    { raw: page.text, quote: fallbackQuoteHaystack, names: visible },
-  ];
+  const normalizedFallbackQuoteHaystack = foldForQuoteMatch(
+    normalizeForQuoteCompare(snapshot?.renderedText ?? page.text),
+  );
+  const renderedSegments = (
+    snapshot?.renderedSegments ?? [
+      { raw: page.text, quote: fallbackQuoteHaystack, names: visible },
+    ]
+  ).map((seg) => {
+    const rawNorm = normalizeForQuoteCompare(seg.raw);
+    return {
+      ...seg,
+      rawNorm,
+      quoteNorm: rawNorm === seg.raw ? seg.quote : foldForQuoteMatch(rawNorm),
+    };
+  });
+  const blockQuoteCache = new Map<string, { rawNorm: string; quoteNorm: string }>();
+  const getNormalizedBlockQuote = (b: { readonly id: string; readonly text: string }): { rawNorm: string; quoteNorm: string } => {
+    const cached = blockQuoteCache.get(b.id);
+    if (cached) return cached;
+    const rawNorm = normalizeForQuoteCompare(b.text);
+    const computed = { rawNorm, quoteNorm: foldForQuoteMatch(rawNorm) };
+    blockQuoteCache.set(b.id, computed);
+    return computed;
+  };
 
   // Strict quote chunk matcher: newline splits ONLY (never ellipsis stitching!), bounded inter-chunk gap
   // that cannot jump over another person's name or an unindexed sibling card name (Blocking 1 + Suggestion 2).
+  // Both model quote and container text pass through the exact same verified inline `(https://...)` normalization.
   const quoteChunksMatchContainer = (
     quote: string | undefined,
     containerQuote: string,
@@ -580,15 +650,16 @@ export function bindWebsitePeople<T extends Person>(
     maxGapChars = 160,
   ): boolean => {
     if (!quote || !containerQuote) return false;
-    if (/(?:\.{3}|…)/u.test(quote)) {
+    const normQuote = normalizeForQuoteCompare(quote);
+    if (/(?:\.{3}|…)/u.test(normQuote)) {
       // Only allow literal ellipsis if it actually appears verbatim inside the container
-      const folded = foldForQuoteMatch(quote);
+      const folded = foldForQuoteMatch(normQuote);
       return folded.length >= 3 && containerQuote.includes(folded);
     }
-    const folded = foldForQuoteMatch(quote);
+    const folded = foldForQuoteMatch(normQuote);
     if (folded.length < 3) return false;
     if (containerQuote.includes(folded)) return true;
-    const parts = quote
+    const parts = normQuote
       .split(/\r?\n+/u)
       .map((part) => foldForQuoteMatch(part))
       .filter((part) => part.length >= 2);
@@ -634,9 +705,16 @@ export function bindWebsitePeople<T extends Person>(
 
   const quoteInText = (quote: string | undefined): boolean => {
     if (!quote) return false;
-    const folded = foldForQuoteMatch(quote);
-    if (folded.length >= 3 && fallbackQuoteHaystack.includes(folded)) return true;
-    return renderedSegments.some((seg) => quoteChunksMatchContainer(quote, seg.quote, seg.raw));
+    const folded = foldForQuoteMatch(normalizeForQuoteCompare(quote));
+    if (folded.length >= 3 && normalizedFallbackQuoteHaystack.includes(folded)) return true;
+    if (renderedSegments.some((seg) => quoteChunksMatchContainer(quote, seg.quoteNorm, seg.rawNorm))) {
+      return true;
+    }
+    return blocks.some((b) => {
+      if (b.isFooter) return false;
+      const nb = getNormalizedBlockQuote(b);
+      return quoteChunksMatchContainer(quote, nb.quoteNorm, nb.rawNorm);
+    });
   };
 
   return people.flatMap((p) => {
@@ -667,11 +745,14 @@ export function bindWebsitePeople<T extends Person>(
       );
       const empGrounded =
         empQuoteHasSelfName &&
-        (ownBlocksForSafety.some((b) => quoteChunksMatchContainer(empQuote, foldForQuoteMatch(b.text), b.text, key, 600)) ||
+        (ownBlocksForSafety.some((b) => {
+          const nb = getNormalizedBlockQuote(b);
+          return quoteChunksMatchContainer(empQuote, nb.quoteNorm, nb.rawNorm, key, 600);
+        }) ||
           renderedSegments.some(
             (seg) =>
               containsWholePhraseTokens(seg.names, key) &&
-              quoteChunksMatchContainer(empQuote, seg.quote, seg.raw, key),
+              quoteChunksMatchContainer(empQuote, seg.quoteNorm, seg.rawNorm, key),
           ) ||
           (ownBlocksForSafety.length === 0 && quoteInText(empQuote)));
       const titleFold = foldWords(p.title ?? '');
@@ -781,14 +862,19 @@ export function bindWebsitePeople<T extends Person>(
         // Must match inside a single non-footer atomic block (e.g. a single <td> inside a two-person <tr> like CE11,
         // or a single-person card with a bio paragraph between name and email like P14)
         // OR inside a single card/section segment without skipping over another person's name.
-        if (ownBlocksForSafety.some((b) => quoteChunksMatchContainer(quote, foldForQuoteMatch(b.text), b.text, key, 600))) {
+        if (
+          ownBlocksForSafety.some((b) => {
+            const nb = getNormalizedBlockQuote(b);
+            return quoteChunksMatchContainer(quote, nb.quoteNorm, nb.rawNorm, key, 600);
+          })
+        ) {
           return true;
         }
         return renderedSegments.some(
           (seg) =>
             containsWholePhraseTokens(seg.names, key) &&
             !hasOtherPerson(seg.names) &&
-            quoteChunksMatchContainer(quote, seg.quote, seg.raw, key),
+            quoteChunksMatchContainer(quote, seg.quoteNorm, seg.rawNorm, key),
         );
       };
 

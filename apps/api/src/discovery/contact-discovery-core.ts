@@ -1003,8 +1003,8 @@ async function discoverCompanyContacts(
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
       const startedAt = new Date().toISOString();
       const useModelSourceClock =
-        personContactModelExtractEnabled() &&
-        (adapter.key === 'public_web' || adapter.key === 'decision_maker');
+        adapter.key === 'decision_maker' ||
+        (personContactModelExtractEnabled() && adapter.key === 'public_web');
       const clock = l2
         ? new ContactSourceClock(
             useModelSourceClock ? L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS : L2_CONTACT_SOURCE_TIMEOUT_MS,
