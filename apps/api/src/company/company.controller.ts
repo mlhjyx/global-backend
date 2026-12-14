@@ -102,7 +102,7 @@ export class CompanyController {
   @ApiOperation({
     summary: '启动或重试企业官网理解（支持更换官网；stage=deep 预留待两段式工作流开启后放开）',
     description:
-      '默认对 DRAFT 档案重新入队理解工作流；传入新 website 时可在 DRAFT/REVIEW 期更换官网并取消上一轮在途深度分析；' +
+      '默认对 DRAFT 档案重新入队；ENRICHING 超过看门狗时限且核实工作流已结束或历史不存在时也可重试或换站；REVIEW 换站会取消上一轮在途深度分析；' +
       'stage=deep 为两段式后台深度重试预留字段，工作流未开启前返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。',
   })
   @ApiEnvelope(CompanyDto, { status: 202 })

@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { hasValidDocumentClaimApprovalAudit, loadDocumentClaimBindingsInTransaction } from '../claim/document-claim-basis';
+import { readStuckUnderstanding } from './understanding-recovery';
+import { TemporalClient } from '../temporal/temporal.client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { isExcludedUnderstandingPage } from '../adapters/site-links';
@@ -26,7 +28,7 @@ import {
 
 /**
  * 理解预览（注册即建档第 1 步，2026-11-10）：读取理解状态和已落库的候选。
- * **只读**：不新增 AI Task、不出网、不消费预算，
+ * **只读**：超时后仅核验 Temporal 状态，不新增 AI Task、不抓取官网、不消费预算，
  * 因此不触 execution-authority 的封闭清单。
  *
  * 数据来源：
@@ -190,7 +192,7 @@ const TAXONOMY_TTL_MS = 60_000;
 
 @Injectable()
 export class UnderstandingPreviewService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly temporal: TemporalClient) {}
 
   private taxonomyCache:
     | {
@@ -242,6 +244,7 @@ export class UnderstandingPreviewService {
             take: 200,
           }),
         ]);
+        const recovery = await readStuckUnderstanding(tx, this.temporal, company);
         const { industryNodes, industryAliases } = taxonomy;
         // 换官网重试时旧站点的理解结果仍在库里（run 的落库数据不按站点清理）：
         // 只保留与当前官网同站的溯源，避免把 A 站的产品/市场混进 B 站的预览。
@@ -297,8 +300,8 @@ export class UnderstandingPreviewService {
           websiteChannel: classifySellerWebsiteChannel(company.website),
           summary: company.summary ?? null,
           status: company.status,
-          state,
-          failure: parseUnderstandingFailure(company.understandingLastError),
+          state: recovery ? 'failed' : state,
+          failure: recovery?.failure ?? parseUnderstandingFailure(company.understandingLastError),
           deepAnalysis: toDeepAnalysisProjection(latestDeep),
           ...(state === 'ready' && company.understandingPartial ? { partial: true } : {}),
           pagesAnalyzed,

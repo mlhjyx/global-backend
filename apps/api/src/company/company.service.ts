@@ -21,6 +21,7 @@ import {
   synthesizeProfileClaimDrafts,
 } from '../claim/profile-claim-drafts';
 import { resolveIndustrySelection } from './industry-selection';
+import { readStuckUnderstanding } from './understanding-recovery';
 import { readSelectionMarker } from './offering-selection';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
 import {
@@ -575,6 +576,18 @@ export class CompanyService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
 
+      const recovery = await readStuckUnderstanding(tx, this.temporal, company);
+      if (recovery) {
+        // 与新命令同事务提交。旧活动也在本行锁下检查最新命令，不能覆盖新一轮。
+        await tx.understandingStageRun.updateMany({
+          where: { workspaceId: ctx.workspaceId, companyId, commandId: recovery.commandId, state: 'running' },
+          data: {
+            state: recovery.failure.code === 'CANCELLED' ? 'cancelled' : 'failed',
+            errorCode: `workflow:${recovery.failure.code}`,
+            finishedAt: new Date(),
+          },
+        });
+      }
       const latestDeep = await readLatestDeepStageRun(tx, company);
       const currentNorm = normalizeWebsiteUrl(company.website);
       const requestedNorm = normalizeWebsiteUrl(requestedWebsite);
@@ -582,11 +595,11 @@ export class CompanyService {
 
       // 2) 深度分析中或 DRAFT 期更换官网重跑：取消旧任务、清理上一站未勾选快抽产品草稿、重置为 DRAFT
       if (isWebsiteChanged && requestedWebsite) {
-        if (company.status !== 'REVIEW' && company.status !== 'DRAFT') {
+        if (!recovery && company.status !== 'REVIEW' && company.status !== 'DRAFT') {
           throw new ConflictException({
             error: {
               code: 'UNDERSTANDING_RETRY_NOT_ALLOWED',
-              message: '仅在 DRAFT 或 REVIEW 档案上允许更换官网重新分析',
+              message: '仅草稿、待确认或已核实停止的超时档案可更换官网',
             },
           });
         }
@@ -666,11 +679,11 @@ export class CompanyService {
         });
       }
 
-      if (company.status !== 'DRAFT') {
+      if (!recovery && company.status !== 'DRAFT') {
         throw new ConflictException({
           error: {
             code: 'UNDERSTANDING_RETRY_NOT_ALLOWED',
-            message: '只在 DRAFT 档案上允许启动/重试理解',
+            message: '仅草稿或已核实停止的超时档案可重试',
           },
         });
       }
@@ -708,6 +721,7 @@ export class CompanyService {
       const retried = await tx.companyProfile.update({
         where: { id: company.id },
         data: {
+          status: 'DRAFT',
           understandingFailedAt: null,
           understandingLastError: null,
           version: { increment: 1 },
