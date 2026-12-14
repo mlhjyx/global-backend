@@ -11,6 +11,7 @@
  *  - cumulative（T1-011）：窗口 = [epoch, dayEnd]，截至目标日的全历史累计（与 7 日滚动拆开标识）。
  * T2-009 按实际验证时间分通道计算。T2-002 未接入裁决分母，运行结果显式 skipped。
  */
+import { REPRESENTATIVE_LEAD_SQL } from "../lead/lead-query-hygiene";
 import { Prisma } from "@prisma/client";
 import type { MetricValueKind } from "./rollup";
 
@@ -52,7 +53,7 @@ const matchAccounts = (dayEnd: Date) => Prisma.sql`
     and exists (
       select 1 from lead l
       where l.canonical_company_id = c.id and l.workspace_id = c.workspace_id
-        and l.fit_verdict = 'match' and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
+        and l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL} and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     )`;
 
 /** Accounts eligible for T0 VRIC & valid-personal-point metrics (deduplicated per company). */
@@ -60,7 +61,7 @@ const vricAccounts = (dayEnd: Date) => Prisma.sql`
   select distinct c.workspace_id, c.id cid
   from canonical_company c
   join lead l on l.canonical_company_id = c.id and l.workspace_id = c.workspace_id
-  where l.fit_verdict = 'match' and l.status <> 'REJECTED'
+  where l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL} and l.status <> 'REJECTED'
     and c.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     and c.status in ('NEW', 'ENRICHED')`;

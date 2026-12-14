@@ -131,6 +131,11 @@ export async function reconcileStreamingL1Jobs(
   };
   for (const row of rows) {
     const count = row._count._all;
+    if (row.lastErrorCode === 'L1_DUPLICATE_BUYER') {
+      excluded += count;
+      reasons.L1_DUPLICATE_BUYER += count;
+      continue;
+    }
     if (row.verdictDeep === 'match') match += count;
     else if (row.verdictDeep === 'weak') weak += count;
     else if (row.verdictDeep === 'mismatch') mismatch += count;
@@ -139,7 +144,6 @@ export async function reconcileStreamingL1Jobs(
       const code = isReboundCode(row.lastErrorCode) ? 'L1_REGISTRY_REBOUND' : row.lastErrorCode;
       switch (code) {
         case 'L1_REGISTRY_REBOUND':
-        case 'L1_DUPLICATE_BUYER':
         case 'L1_IDENTITY_CONFLICT':
           excluded += count;
           reasons[code] += count;

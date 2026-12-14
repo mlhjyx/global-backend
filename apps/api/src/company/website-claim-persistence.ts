@@ -26,7 +26,10 @@ import {
   hasReviewableWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from './website-claim-evidence';
-import { mergeWebsiteClaimsIntoOfferings } from './website-offering-merge';
+import {
+  mergeWebsiteClaimsIntoOfferings,
+  shouldPreferMergedWebsiteOffering,
+} from './website-offering-merge';
 
 export interface WebsiteClaimPage {
   url: string;
@@ -71,8 +74,10 @@ export interface ReplaceFastWebsiteArtifactsWithDeepInput {
   processedOfferingPageUrls?: readonly string[];
   /** 仅重试深度分析时关联的首屏草稿命令号；缺省自动从 understanding_stage_run (stage='fast', state='completed') 关联。 */
   fastCommandId?: string;
-  /** 仅当首屏 extract_profile 超时缺失时才传入。 */
+  /** 后台深度多页简介结果（缺失时回填；若当前档案仍为未修改的首屏快抽快照且非 ACTIVE/无 PENDING 建议则升级）。 */
   profile?: DeepReplacementProfile | null;
+  /** 本轮首屏写入的 profile 快照，用于在不覆盖人工修改的前提下安全升级终稿简介。 */
+  fastProfileSnapshot?: DeepReplacementProfile | null;
   /** 本次深度抽取实际作答模型名（如主模型或兜底模型），写入淘汰证明；不可硬编码。 */
   model?: string;
   partialPages?: number;
@@ -439,12 +444,12 @@ export async function replaceFastWebsiteArtifactsWithDeep(
   const supersededOfferings: SupersededOfferingSnapshot[] = [];
   let profileUpdated = false;
 
-  // ── 1. CompanyProfile（仅当首屏 extract_profile 缺失才传入，且严格保护既有列与 PENDING 建议）
+  // ── 1. CompanyProfile（ACTIVE 时仅允许回填原空字段、绝不改已有值；非 ACTIVE 且无 PENDING 建议时可安全升级未人工改动的快读简介，写入带版本与原值条件防并发覆盖）
   if (input.profile && (input.profile.industry?.trim() || input.profile.summary?.trim())) {
     const [current, pendingSuggestions] = await Promise.all([
       tx.companyProfile.findUnique({
         where: { id: companyId },
-        select: { industry: true, industryCode: true, summary: true },
+        select: { status: true, version: true, industry: true, industryCode: true, summary: true },
       }),
       tx.companyProfileSuggestion.findMany({
         where: { workspaceId, companyId, status: 'PENDING' },
@@ -452,48 +457,90 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       }),
     ]);
 
-    let hasPendingIndustry = false;
-    let hasPendingSummary = false;
-    for (const suggestion of pendingSuggestions) {
-      if (!isPlainRecord(suggestion.patch)) continue;
-      if (suggestion.patch.industry !== undefined || suggestion.patch.industryCode !== undefined) {
-        hasPendingIndustry = true;
+    if (current) {
+      let hasPendingIndustry = false;
+      let hasPendingSummary = false;
+      for (const suggestion of pendingSuggestions) {
+        if (!isPlainRecord(suggestion.patch)) continue;
+        if (suggestion.patch.industry !== undefined || suggestion.patch.industryCode !== undefined) {
+          hasPendingIndustry = true;
+        }
+        if (suggestion.patch.productDescription !== undefined || suggestion.patch.summary !== undefined) {
+          hasPendingSummary = true;
+        }
       }
-      if (suggestion.patch.productDescription !== undefined || suggestion.patch.summary !== undefined) {
-        hasPendingSummary = true;
+
+      const canUpgradeExistingProfile = current.status !== 'ACTIVE';
+      const fastIndustryWritten = input.fastProfileSnapshot?.industry?.trim()
+        ? describeWebsiteIndustry(
+            input.fastProfileSnapshot.industry,
+            input.fastProfileSnapshot.businessActivity,
+          )
+        : undefined;
+      const fastSummaryWritten = input.fastProfileSnapshot?.summary?.trim();
+
+      const profilePatch: Prisma.CompanyProfileUpdateManyMutationInput = {};
+      const updateWhere: Prisma.CompanyProfileWhereInput = {
+        id: companyId,
+        workspaceId,
+        version: current.version,
+      };
+      let requiresNonActive = false;
+
+      if (
+        input.profile.industry?.trim() &&
+        !current.industryCode?.trim() &&
+        !hasPendingIndustry
+      ) {
+        const nextIndustry = describeWebsiteIndustry(
+          input.profile.industry,
+          input.profile.businessActivity,
+        );
+        const curIndustry = current.industry?.trim() ?? '';
+        const untouchedFastIndustry =
+          canUpgradeExistingProfile &&
+          Boolean(fastIndustryWritten) &&
+          curIndustry === fastIndustryWritten &&
+          nextIndustry !== curIndustry;
+        if (!curIndustry || untouchedFastIndustry) {
+          profilePatch.industry = nextIndustry;
+          updateWhere.industry = current.industry;
+          if (curIndustry) requiresNonActive = true;
+        }
       }
-    }
+      if (
+        input.profile.summary?.trim() &&
+        !hasPendingSummary
+      ) {
+        const nextSummary = input.profile.summary.trim();
+        const curSummary = current.summary?.trim() ?? '';
+        const untouchedFastSummary =
+          canUpgradeExistingProfile &&
+          Boolean(fastSummaryWritten) &&
+          curSummary === fastSummaryWritten &&
+          nextSummary !== curSummary;
+        if (!curSummary || untouchedFastSummary) {
+          profilePatch.summary = nextSummary;
+          updateWhere.summary = current.summary;
+          if (curSummary) requiresNonActive = true;
+        }
+      }
 
-    const profilePatch: Prisma.CompanyProfileUpdateInput = {};
-    if (
-      input.profile.industry?.trim() &&
-      !current?.industry?.trim() &&
-      !current?.industryCode?.trim() &&
-      !hasPendingIndustry
-    ) {
-      profilePatch.industry = describeWebsiteIndustry(
-        input.profile.industry,
-        input.profile.businessActivity,
-      );
-    }
-    if (
-      input.profile.summary?.trim() &&
-      !current?.summary?.trim() &&
-      !hasPendingSummary
-    ) {
-      profilePatch.summary = input.profile.summary.trim();
-    }
+      if (requiresNonActive) {
+        updateWhere.status = { not: 'ACTIVE' };
+      }
 
-    // 仅实际修改了业务列才递增 version，避免无故把待审建议打成 PROFILE_SUGGESTION_STALE。
-    if (Object.keys(profilePatch).length > 0) {
-      await tx.companyProfile.update({
-        where: { id: companyId },
-        data: {
-          ...profilePatch,
-          version: { increment: 1 },
-        },
-      });
-      profileUpdated = true;
+      // 仅实际修改了业务列才递增 version，并以 version + 原值条件防并发覆盖用户刚保存的内容。
+      if (Object.keys(profilePatch).length > 0) {
+        const updated = await tx.companyProfile.updateMany({
+          where: updateWhere,
+          data: {
+            ...profilePatch,
+            version: { increment: 1 },
+          },
+        });
+        profileUpdated = updated.count > 0;
+      }
     }
   }
 
@@ -534,8 +581,9 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       const key = normalizeOfferingKey(offering.name);
       if (!key) continue;
       const prior = mergedDeepOfferings.get(key);
-      if (!prior || (offering.confidence ?? 0) > (prior.confidence ?? 0)) {
-        mergedDeepOfferings.set(key, { ...offering, sourceUrl: url });
+      const candidate = { ...offering, sourceUrl: url };
+      if (shouldPreferMergedWebsiteOffering(candidate, prior, website)) {
+        mergedDeepOfferings.set(key, candidate);
       }
     }
   };

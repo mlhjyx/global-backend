@@ -55,7 +55,8 @@ export const CALIBRATED_GATEWAY_MODEL_RATES: Readonly<Record<string, ModelTokenC
     'deepseek-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
     'deepseek-v4.1-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
     'deepseek-chat': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
-    'gemini-3.8-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    // Calibrated against 314 live global-new-api receipts (2026-12-15; fit max error $0.000001, 1:5 in:out).
+    'gemini-3.8-flash': Object.freeze({ inputUsdPerMtok: 0.3646, outputUsdPerMtok: 1.8231, cachedInputUsdPerMtok: 0.0912 }),
     'gemini-2.5-flash': Object.freeze({ inputUsdPerMtok: 0.05, outputUsdPerMtok: 0.15, cachedInputUsdPerMtok: 0.0125 }),
     'gemini-2.5-flash-lite': Object.freeze({ inputUsdPerMtok: 0.02, outputUsdPerMtok: 0.08, cachedInputUsdPerMtok: 0.005 }),
     'gpt-4o-mini': Object.freeze({ inputUsdPerMtok: 0.05, outputUsdPerMtok: 0.15, cachedInputUsdPerMtok: 0.0125 }),

@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
@@ -638,7 +639,7 @@ export async function resolveContactSellerContext(
   }
   if (leadId) {
     const lead = await tx.lead.findFirst({
-      where: { id: leadId, workspaceId, canonicalCompanyId: companyId },
+      where: { id: leadId, workspaceId, canonicalCompanyId: companyId, AND: representativeLeadWhere() },
       select: { icpId: true },
     });
     if (!lead || (icpId && lead.icpId !== icpId)) throw mismatch();

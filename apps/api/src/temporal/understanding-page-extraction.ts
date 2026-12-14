@@ -4,12 +4,14 @@ import {
   CancellationScope,
   TimeoutFailure,
   isCancellation,
+  patched,
 } from '@temporalio/workflow';
 import {
   hasSellerCatalogProductLinks,
   selectSellerWebsiteFollowups,
   sellerWebsiteFollowupGroup,
   sellerWebsiteUrlKey,
+  shouldExtractOfferingsForWebsitePage,
   type SellerWebsiteLink,
 } from '../adapters/site-links';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
@@ -98,6 +100,16 @@ export async function extractWebsitePages(input: {
   const workflowScope = CancellationScope.current();
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) throw understandingTimeout();
+  const widenEligibleOfferings = patched('understanding-eligible-subpage-offerings-v1');
+  const pageExpectsOfferings = (entry: PageProgress, page: CrawledPage): boolean =>
+    entry === home ||
+    Boolean(page.productRole) ||
+    (widenEligibleOfferings &&
+      shouldExtractOfferingsForWebsitePage({
+        url: page.url,
+        homepage: website,
+        productRole: page.productRole,
+      }));
 
   const deferred = new Map<string, SellerWebsiteLink>();
   const followed: ('product' | 'market')[] = [];
@@ -151,7 +163,7 @@ export async function extractWebsitePages(input: {
       ...(twoStageFast ? { stage: 'fast' as const } : {}),
     }), result === home).then((value) => { result.claims = value; });
     const offerings = async () => {
-      if (result !== home && !page.productRole) return;
+      if (!pageExpectsOfferings(result, page)) return;
       let source = page;
       if (renderCatalog && !catalogRenderStarted && !hasSellerCatalogProductLinks(page)) {
         if (deadlineAt - Date.now() >= CATALOG_RENDER_MS + EXTRACTION_RESERVE_MS) {
@@ -331,7 +343,7 @@ export async function extractWebsitePages(input: {
   }
   const partialPages = pages.filter((entry) => {
     if (!entry.page) return true;
-    const expectsOfferings = entry === home || Boolean(entry.page.productRole);
+    const expectsOfferings = pageExpectsOfferings(entry, entry.page);
     return !entry.claims || (expectsOfferings && !entry.offerings);
   }).length;
   return {

@@ -517,7 +517,13 @@ function isWebsiteParamOwned(statement: string, quote: string, pageText: string,
   return !isOwnerMismatch(stmtModels, quoteModels, hit.scopes);
 }
 
-function isWebsiteOfferingOwned(offering: ExtractedWebsiteOffering, pageText: string, startChar: number, endChar: number, rawQuote: string): boolean {
+function isWebsiteOfferingOwned(
+  offering: ExtractedWebsiteOffering,
+  pageText: string,
+  startChar: number,
+  endChar: number,
+  rawQuote: string,
+): boolean {
   const quote = rawQuote.replace(INVISIBLE, '');
   const extraText = [offering.description ?? '', offeringAttrText(offering.attributes)].filter(Boolean).join(' ; ');
   const summary = [offering.name, extraText].filter(Boolean).join(' ; ');
@@ -575,11 +581,40 @@ function isWebsiteOfferingOwned(offering: ExtractedWebsiteOffering, pageText: st
   if (quoteQs.length) {
     const alternatives = quote.replace(/(\d)\s+or\s+(?=\d)/giu, '$1 / ');
     if (isClaimGroundedInQuote({ statement: summary, quote: alternatives, contextText: pageText, quoteStartChar: startChar, quoteEndChar: endChar })) return true;
+    const stated = new Set(quoteQs.map(q => q.dimension));
+    // Never allow contradiction against any dimension already stated inside the quoted excerpt.
+    if (allQs.some(q => stated.has(q.dimension) && !quoteQs.some(a => quantitiesMatch(q, a)))) return false;
+    // Allow a primary product heading (no model code) to inherit unstated dimensions ONLY from a
+    // directly nested technical section immediately under that heading before any sibling/sub-product.
+    if (nameModels.size === 0 && quoteModels.size === 0 && allModels.size === 0 && hit.scopes.length === 1) {
+      const primaryScope = hit.scopes[0]!;
+      const titleLine = pageLines.lines[primaryScope.start]!.text.trim();
+      const nextScope = hit.index.scopes[hit.index.scopes.indexOf(primaryScope) + 1];
+      const headingLevel = /^#+/u.exec(titleLine)?.[0].length;
+      if (
+        headingLevel &&
+        nextScope &&
+        nextScope.start === primaryScope.end + 1 &&
+        !nextScope.ownerModels.size &&
+        nextScope.ambiguousStart === Infinity
+      ) {
+        const subHeading = /^(#+)\s+(.+)$/u.exec(pageLines.lines[nextScope.start]!.text.trim());
+        if (
+          subHeading &&
+          subHeading[1]!.length > headingLevel &&
+          /^(?:(?:technical|product)\s+)?(?:data|specifications?|specs|parameters|information)|^技术(?:规格|参数)|^technische\s+daten|^caract[ée]ristiques\s+techniques|^caracter[íi]sticas\s+t[ée]cnicas|^specifiche\s+tecniche/iu.test(subHeading[2]!)
+        ) {
+          const nestedQs = pageLines.lines
+            .slice(nextScope.start, nextScope.end + 1)
+            .flatMap((l) => extractQuantities(l.text.replace(INVISIBLE, '')));
+          const combinedPool = [...quoteQs, ...nestedQs.filter((q) => !stated.has(q.dimension))];
+          if (allQs.every((q) => combinedPool.some((a) => quantitiesMatch(q, a)))) return true;
+        }
+      }
+    }
     // An excerpt may omit another attribute of the same explicitly identified model.
     if (nameModels.size !== 1 || quoteModels.size !== 1 || !modelsSubset(nameModels, quoteModels) ||
         !modelsSubset(allModels, quoteModels) || hit.scopes.length !== 1) return false;
-    const stated = new Set(quoteQs.map(q => q.dimension));
-    if (allQs.some(q => stated.has(q.dimension) && !quoteQs.some(a => quantitiesMatch(q, a)))) return false;
     const own = hit.scopes[0]!;
     if (own.groups.some(g => !modelsSubset(g.models, quoteModels))) return false;
   }
@@ -627,12 +662,20 @@ const SEGMENT_CARD_TITLE_STOPWORDS = new Set([
 ]);
 
 const GENERIC_TECH_SUBHEADING_RE =
-  /^(?:technical\s+information|materials?\s+of\s+construction|motor\s+specifications?|interchangeable\s+workheads?|inlet\s+and\s+outlet\s+connections?|download\s+printable\s+version(?:\s*\(pdf\))?|specifications?|technical\s+(?:data|specs|details|parameters)|features?|options?|benefits?|applications?|dimensions?|overview|summary|how\s+it\s+works|technische\s+daten|spezifikationen|eigenschaften|vorteile|anwendungen|abmessungen|caract[ée]ristiques(?:\s+techniques)?|donn[ée]es\s+techniques|caracter[íi]sticas(?:\s+t[ée]cnicas)?|datos\s+t[ée]cnicos|specifiche\s+tecniche|dati\s+tecnici)$/iu;
+  /^(?:technical\s+information|materials?\s+of\s+construction|motor\s+specifications?|specifications?|technical\s+(?:data|specs|details|parameters)|features?|options?|benefits?|applications?|dimensions?|overview|summary|how\s+it\s+works|technische\s+daten|spezifikationen|eigenschaften|vorteile|anwendungen|abmessungen|caract[ée]ristiques(?:\s+techniques)?|donn[ée]es\s+techniques|caracter[íi]sticas(?:\s+t[ée]cnicas)?|datos\s+t[ée]cnicos|specifiche\s+tecniche|dati\s+tecnici)$/iu;
 
 const DANGLING_ELLIPSIS_SEG_END_RE =
   /\s+(?:f[üu]r|mit|von|zu|und|oder|wie|auch|for|with|of|to|and|or|from|pour|avec|de|du|des|et|ou|para|con|por|y|per|di|da|e)$/iu;
 
 const MENU_BULLET_LINE_RE = /^(?:--+|[-*•·])\s+\S/u;
+
+/** Reject document/drawing download link titles and specification legal disclaimers from params. */
+const NON_SPEC_DOWNLOAD_OR_DISCLAIMER_RE =
+  /(?:[-–—|]\s*(?:dimensions?\s+in\s+(?:millimetres?|millimeters?|inches?|mm)|data\s*sheet|brochure|catalog(?:ue)?|spec(?:ification)?\s+sheet|technical\s+drawing|drawing|pdf)\b|\b(?:download\s+(?:printable\s+version|pdf|brochure|catalog(?:ue)?|datasheet|data\s*sheet|drawing)|printable\s+version\s*\(?pdf\)?|reserve\s+the\s+right\s+to\s+(?:alter|change|modify)|subject\s+to\s+change\s+without\s+(?:prior\s+)?notice|without\s+(?:prior\s+)?notice|(?:dimensions?|specifications?|data|figures?)\s+(?:shown|given|listed)\s+(?:are|is)\s+(?:approximate|indicative|for\s+guidance)|for\s+(?:illustration|reference|guidance)\s+purposes?\s+only|[äa]nderungen\s+vorbehalten|sous\s+r[ée]serve\s+de\s+modifications?|sujeto\s+a\s+cambios?\s+sin\s+previo\s+aviso|con\s+riserva\s+di\s+modifiche)\b)/iu;
+
+export function isDownloadLinkOrSpecDisclaimer(text: string): boolean {
+  return NON_SPEC_DOWNLOAD_OR_DISCLAIMER_RE.test(text.replace(INVISIBLE, '').trim());
+}
 
 const DOC_PACKAGE_CERT_CLAUSE_RE =
   /\b(?:data\s+dossier|documentation\s+packages?|document\s+packages?|regulatory\s+documentation|dossier\s+de\s+documentation|dokumentationspaket(?:e|en)?|documentaci[óo]n\s+reglamentaria|pacchetti?\s+di\s+documentazione)\b/iu;
@@ -744,7 +787,6 @@ function hasInterveningCompetingProductBoundary(
   prev: WebsiteEvidenceSpan,
   cand: WebsiteEvidenceSpan,
   pageText: string,
-  context?: WebsiteEvidenceSiteContext,
 ): boolean {
   const pageLines = readCachedPageLines(pageText);
   const prevRange = pageLines.rangeOf(prev.startChar, prev.endChar);
@@ -756,17 +798,6 @@ function hasInterveningCompetingProductBoundary(
   const offeringCardTokens = extractCardTitleTokens(offering.name);
   const candModels = extractModelCodes(cand.rawQuote);
   const candCardTokens = extractCardTitleTokens(cand.rawQuote);
-
-  // If the primary page product transitions into an explicit generic technical section
-  // (e.g. Technical Information / Materials of Construction / Motor Specifications), allow it.
-  if (offeringModels.size === 0 && candModels.size === 0 && isPrimaryPageProduct(offering, pageText, context)) {
-    for (let i = intervening.length - 1; i >= 0; i--) {
-      const t = intervening[i]!.text.replace(INVISIBLE, '').trim();
-      if (!t) continue;
-      if (GENERIC_TECH_SUBHEADING_RE.test(t)) return false;
-      if (!/[.。!！?？:：;；]$/u.test(t) && t.length <= 95) break;
-    }
-  }
 
   let hasPriorBodyLine = false;
   let lastCompetingLine: string | null = null;
@@ -961,6 +992,7 @@ export function sanitizeWebsiteOfferingAttributes(
   if ('params' in next && next.params != null) {
     const res = sanitizeAttributeListValue(next.params, (entry) => {
       if (isBareValuelessSpecLabel(entry, groundedLines)) return false;
+      if (isDownloadLinkOrSpecDisclaimer(entry)) return false;
       if (!strict) return true;
       const entryQs = extractQuantities(entry);
       if (entryQs.length > 0) {
@@ -1060,7 +1092,7 @@ function extractSubjectAnchorTokens(text: string): Set<string> {
   return out;
 }
 
-function isPrimaryPageProduct(offering: ExtractedWebsiteOffering, pageText: string, context?: WebsiteEvidenceSiteContext): boolean {
+export function isPrimaryPageProduct(offering: ExtractedWebsiteOffering, pageText: string, context?: WebsiteEvidenceSiteContext): boolean {
   const nameTokens = extractSubjectAnchorTokens(offering.name);
   if (nameTokens.size === 0) return false;
   const titleLines = pageText
@@ -1107,18 +1139,9 @@ function segmentAllowedAtExtendedGap(
   for (const tok of offeringTokens) {
     if (segTokens.has(tok)) return true;
   }
-  // Option 2: page's primary product linking to an unscoped general spec block,
-  // or a general section explicitly re-anchored to the offering's family name with no sub-model code in between.
+  // Option 2: page's primary product linking to an unscoped general spec block (zero owner models).
   if (segModels.size === 0 && isPrimaryPageProduct(offering, pageText, context)) {
     if (!segHit || segHit.scopes.every((s) => s.ownerModels.size === 0)) return true;
-    const leadWindow = pageText.slice(Math.max(0, seg.startChar - 450), seg.startChar);
-    if (extractModelCodes(leadWindow).size === 0) {
-      const leadTokens = extractSubjectAnchorTokens(leadWindow);
-      const nameTokens = extractSubjectAnchorTokens(offering.name);
-      for (const tok of nameTokens) {
-        if (leadTokens.has(tok)) return true;
-      }
-    }
   }
   return false;
 }
@@ -1207,7 +1230,7 @@ function splitOfferingEvidenceSegments(original: string, pageText: string): { se
   if (original.length > MAX_SEGMENTED_EVIDENCE_CHARS) return null;
   if (hasInternalEllipsis(original)) {
     const parts = splitByEllipsis(original);
-    if (parts.length < 2 || parts.length > 5) return null;
+    if (parts.length < 2 || parts.length > 12) return null;
     // Reject truncated prepositional/conjunction cutoffs before an ellipsis (e.g. "Komplettlösungen für ...").
     for (let i = 0; i < parts.length - 1; i++) {
       if (DANGLING_ELLIPSIS_SEG_END_RE.test(parts[i]!)) return null;
@@ -1216,8 +1239,8 @@ function splitOfferingEvidenceSegments(original: string, pageText: string): { se
   }
   if (!/[\r\n]/u.test(original)) return null;
   const rawLines = original.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
-  if (rawLines.length < 2 || rawLines.length > 10) return null;
-  // Greedily merge consecutive lines into the longest verbatim-matching blocks (max 3 blocks).
+  if (rawLines.length < 2 || rawLines.length > 16) return null;
+  // Greedily merge consecutive lines into the longest verbatim-matching blocks (max 12 blocks).
   const blocks: string[] = [];
   let cursor = 0;
   while (cursor < rawLines.length) {
@@ -1232,15 +1255,15 @@ function splitOfferingEvidenceSegments(original: string, pageText: string): { se
     if (bestEnd < 0) return null;
     blocks.push(rawLines.slice(cursor, bestEnd).join('\n'));
     cursor = bestEnd;
-    if (blocks.length > 3) return null;
+    if (blocks.length > 12) return null;
   }
   if (blocks.length < 2) return null;
   // Reject non-adjacent menu heading + bullet list splits (e.g. "HIGH PRECISION MACHINES\n-- Cutting Tools").
   if (blocks.some((b) => MENU_BULLET_LINE_RE.test(b) && b.length < 80 && !/[.。!！?？]$/u.test(b))) {
     return null;
   }
-  // Require substantive descriptive prose or numeric specifications in multiline block splits.
-  if (!blocks.some((b) => b.length >= 60 || extractQuantities(b).length > 0)) {
+  // Require substantive descriptive prose, numeric specifications, or model series codes in multiline block splits.
+  if (!blocks.some((b) => b.length >= 60 || extractQuantities(b).length > 0 || extractModelCodes(b).size > 0)) {
     return null;
   }
   return { segments: blocks, explicitEllipsis: false };
@@ -1310,6 +1333,23 @@ function evaluateSegmentedOfferingOwnership(
   if (isClaimGroundedInQuote({ statement: summary, quote: ownAlternatives })) {
     return { ok: true, ...(sanitized.changed ? { sanitizedAttributes: effectiveAttributes } : {}) };
   }
+  // When an offering explicitly names a model (e.g. FMX50) and one segment is a shared-accessory line
+  // naming sibling models ("for models FMX25 & FMX50" with no numbers), verify all numbers against
+  // the offering's strictly own-model segments so the shared accessory line does not create false ambiguity.
+  if (nameModels.size > 0) {
+    const strictlyOwnSegs = chain
+      .map((s) => s.rawQuote.replace(INVISIBLE, ''))
+      .filter((q) => {
+        const m = extractModelCodes(q);
+        return m.size === 0 || modelsSubset(m, nameModels);
+      });
+    if (strictlyOwnSegs.length > 0 && strictlyOwnSegs.length < chain.length) {
+      const strictText = strictlyOwnSegs.join('\n').replace(/(\d)\s+or\s+(?=\d)/giu, '$1 / ');
+      if (isClaimGroundedInQuote({ statement: summary, quote: strictText })) {
+        return { ok: true, ...(sanitized.changed ? { sanitizedAttributes: effectiveAttributes } : {}) };
+      }
+    }
+  }
   // Only a dedicated page's primary product family may inherit unscoped general specs from its own page scope;
   // individual sub-models (e.g. Genius on a multi-model series page) must never inherit series-wide numbers.
   if (!primaryFamily) return { ok: false };
@@ -1334,7 +1374,15 @@ function resolveSegmentedOfferingEvidence(
   for (const seg of segments) {
     const visibleLen = projectCharacters(seg).visible.length;
     const minLen = explicitEllipsis ? 10 : 15;
-    if (visibleLen < minLen && !(explicitEllipsis && visibleLen >= 4 && (extractQuantities(seg).length > 0 || extractModelCodes(seg).size > 0 || /^\d+\s+[\p{L}]{3,}$/u.test(seg)))) {
+    if (
+      visibleLen < minLen &&
+      !(
+        visibleLen >= 4 &&
+        (extractQuantities(seg).length > 0 ||
+          extractModelCodes(seg).size > 0 ||
+          (explicitEllipsis && /^\d+\s+[\p{L}]{3,}$/u.test(seg)))
+      )
+    ) {
       return null;
     }
     const found: WebsiteEvidenceSpan[] = [];
@@ -1348,46 +1396,68 @@ function resolveSegmentedOfferingEvidence(
     candidateLists.push(found);
   }
   const maxTightGap = explicitEllipsis ? 1_200 : 1_100;
-  const maxExtendedGap = explicitEllipsis ? 6_500 : 1_100;
-  let bestChain: WebsiteEvidenceSpan[] | null = null;
-  let bestSanitizedAttributes: Record<string, unknown> | undefined;
-  let bestHasSanitized = false;
-  let bestTotalGap = Infinity;
+  const maxExtendedGap = 6_500;
 
-  const search = (depth: number, current: WebsiteEvidenceSpan[], totalGap: number) => {
-    if (totalGap >= bestTotalGap) return;
-    if (depth === candidateLists.length) {
-      if (!explicitEllipsis && current[current.length - 1]!.endChar - current[0]!.startChar > 2_000) return;
-      const evalRes = evaluateSegmentedOfferingOwnership(offering, current, pageText, siteContext);
-      if (evalRes.ok) {
-        bestChain = [...current];
-        bestHasSanitized = 'sanitizedAttributes' in evalRes;
-        bestSanitizedAttributes = evalRes.sanitizedAttributes;
-        bestTotalGap = totalGap;
+  const findBestChain = (lists: WebsiteEvidenceSpan[][]) => {
+    let bestChain: WebsiteEvidenceSpan[] | null = null;
+    let bestSanitizedAttributes: Record<string, unknown> | undefined;
+    let bestHasSanitized = false;
+    let bestTotalGap = Infinity;
+    let visitedNodes = 0;
+
+    const search = (depth: number, current: WebsiteEvidenceSpan[], totalGap: number) => {
+      if (visitedNodes > 2_000 || totalGap >= bestTotalGap) return;
+      visitedNodes += 1;
+      if (depth === lists.length) {
+        if (!explicitEllipsis && current[current.length - 1]!.endChar - current[0]!.startChar > 8_500) return;
+        const evalRes = evaluateSegmentedOfferingOwnership(offering, current, pageText, siteContext);
+        if (evalRes.ok) {
+          bestChain = [...current];
+          bestHasSanitized = 'sanitizedAttributes' in evalRes;
+          bestSanitizedAttributes = evalRes.sanitizedAttributes;
+          bestTotalGap = totalGap;
+        }
+        return;
       }
-      return;
-    }
-    const prev = depth > 0 ? current[depth - 1]! : null;
-    const anchor = depth > 0 ? current[0]! : null;
-    for (const cand of candidateLists[depth]!) {
-      if (prev) {
-        const gap = cand.startChar - prev.endChar;
-        if (gap < 0 || gap > maxExtendedGap) continue;
-        if (hasInterveningCompetingProductBoundary(offering, prev, cand, pageText, siteContext)) continue;
-        if (gap > maxTightGap && !segmentAllowedAtExtendedGap(offering, anchor!, cand, pageText, siteContext)) continue;
-        current.push(cand);
-        search(depth + 1, current, totalGap + gap);
-        current.pop();
-      } else {
-        current.push(cand);
-        search(depth + 1, current, 0);
-        current.pop();
+      const prev = depth > 0 ? current[depth - 1]! : null;
+      const anchor = depth > 0 ? current[0]! : null;
+      for (const cand of lists[depth]!) {
+        if (prev) {
+          const gap = cand.startChar - prev.endChar;
+          if (gap < 0 || gap > maxExtendedGap) continue;
+          if (hasInterveningCompetingProductBoundary(offering, prev, cand, pageText)) continue;
+          if (gap > maxTightGap && !segmentAllowedAtExtendedGap(offering, anchor!, cand, pageText, siteContext)) continue;
+          current.push(cand);
+          search(depth + 1, current, totalGap + gap);
+          current.pop();
+        } else {
+          current.push(cand);
+          search(depth + 1, current, 0);
+          current.pop();
+        }
       }
-    }
+    };
+    search(0, [], 0);
+    return bestChain
+      ? { chosen: bestChain as WebsiteEvidenceSpan[], bestHasSanitized, bestSanitizedAttributes }
+      : null;
   };
-  search(0, [], 0);
-  if (!bestChain) return null;
-  const chosen: WebsiteEvidenceSpan[] = bestChain;
+
+  let foundChain = findBestChain(candidateLists);
+  // Models quoting >= 3 verbatim lines from a dedicated product page sometimes put the overview sentence
+  // before bullet highlights that appeared higher on the page; allow document-order matching ONLY for
+  // multi-section primary-product quotes (never 2-line reversed cards) under the exact same guards.
+  if (
+    !foundChain &&
+    !explicitEllipsis &&
+    candidateLists.length >= 3 &&
+    isPrimaryPageProduct(offering, pageText, siteContext)
+  ) {
+    const docOrdered = [...candidateLists].sort((a, b) => a[0]!.startChar - b[0]!.startChar);
+    foundChain = findBestChain(docOrdered);
+  }
+  if (!foundChain) return null;
+  const { chosen, bestHasSanitized, bestSanitizedAttributes } = foundChain;
   return {
     ...chosen[0]!,
     segments: chosen,

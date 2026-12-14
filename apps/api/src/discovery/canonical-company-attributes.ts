@@ -1,3 +1,4 @@
+import { placeDetails } from './google-place-details';
 import { readManufacturerNetworkEvidence } from './manufacturer-network-evidence';
 import { readDirectoryAddress } from './directory-address-contract';
 import { isDeepStrictEqual } from "node:util";
@@ -69,7 +70,7 @@ const RETAINED_TOP_LEVEL_KEYS = new Set([
   "fda_applicant",
   "founded_year",
   "gleif",
-  // Google Maps Places API（仅留存 place_id 与 source_class，严格遵循 Maps Terms §3.2.3）。
+  // Google Places business details and provider identifier.
   "google_places",
   "government_buyer",
   "hall",
@@ -626,7 +627,7 @@ function sanitizeManufacturerNamespace(value: unknown): unknown {
   return evidence ? {evidence} : undefined;
 }
 
-/** Google Maps Platform Terms §3.2.3: Canonical 层仅允许保留 place_id 与 source_class，其余字段一律拦截。 */
+/** Only bounded Places fields are copied into the company namespace. */
 function sanitizeGooglePlacesNamespace(value: unknown): unknown {
   const input = record(value);
   if (!input) return undefined;
@@ -637,7 +638,7 @@ function sanitizeGooglePlacesNamespace(value: unknown): unknown {
     : undefined;
   if (!placeId) return undefined;
   return input.source_class === "industry_data"
-    ? { place_id: placeId, source_class: "industry_data" }
+    ? { place_id: placeId, source_class: "industry_data", ...placeDetails(input) }
     : { place_id: placeId };
 }
 

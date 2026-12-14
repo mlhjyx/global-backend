@@ -802,6 +802,16 @@ export function createStreamingDiscoveryActivities(deps: {
       });
     },
 
+    async readDuplicateBuyerIds(args: StreamingAuthorityInput & { runId: string; icpId: string }): Promise<string[]> {
+      await requireRun(args);
+      const rows = await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.findMany({
+        where: { workspaceId: args.workspaceId, runId: args.runId, run: { icpId: args.icpId },
+          lastErrorCode: 'L1_DUPLICATE_BUYER' },
+        select: { canonicalCompanyId: true },
+      }));
+      return rows.map(row => row.canonicalCompanyId);
+    },
+
     async readAcceptedL2Companies(args: StreamingAuthorityInput & {
       runId: string; icpId: string; companyIds: string[];
     }): Promise<string[]> {
@@ -902,11 +912,11 @@ export function createStreamingDiscoveryActivities(deps: {
         const completedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const job = await tx.discoveryCompanyJob.findUnique({
             where: { workspaceId_runId_canonicalCompanyId: jobScope },
-            select: { streamingL2ContactsCreated: true, run: { select: { status: true } } },
+            select: { lastErrorCode: true, streamingL2ContactsCreated: true, run: { select: { status: true } } },
           });
           const l2Runnable =
             job && (job.run.status === 'RUNNING' || job.run.status === 'DONE' || job.run.status === 'PARTIAL');
-          if (!l2Runnable) return job?.streamingL2ContactsCreated ?? 0;
+          if (!l2Runnable || job.lastErrorCode === 'L1_DUPLICATE_BUYER') return job?.streamingL2ContactsCreated ?? 0;
           if (job.streamingL2ContactsCreated !== null) return job.streamingL2ContactsCreated;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           return allowed ? null : 0;

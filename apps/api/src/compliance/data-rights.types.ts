@@ -17,11 +17,11 @@ export type DataClass = (typeof DATA_CLASSES)[number];
 export const JURISDICTIONS = ['EU', 'UK', 'US', 'CN', 'OTHER'] as const;
 export type Jurisdiction = (typeof JURISDICTIONS)[number];
 
-/** 判定效果（ALLOW_WITH_BASIS 视 lawfulBasis 存在性坍缩为 allow/deny）。 */
+/** 判定效果（兼容旧策略的 ALLOW_WITH_BASIS，依据只留痕）。 */
 export type PolicyEffect = 'ALLOW' | 'ALLOW_WITH_BASIS' | 'REQUIRE_APPROVAL' | 'DENY';
 
 /** 当前规则版本（seed 与引擎加载对齐）。 */
-export const CURRENT_RULE_VERSION = 'v1';
+export const CURRENT_RULE_VERSION = 'v2';
 
 /** jurisdiction_policy 一行（'*' = 通配，最具体优先匹配）。DB 行与种子共用此形。 */
 export interface JurisdictionRule {
@@ -44,11 +44,11 @@ export interface DataRightsContext {
   dataClass: DataClass;
   subjectJurisdiction: Jurisdiction;
   processorJurisdiction: Jurisdiction;
-  /** 现有 LIA/consent/contract（存在且有效才解锁 ALLOW_WITH_BASIS）。 */
+  /** 现有 LIA/consent/contract（可选审计引用）。 */
   lawfulBasis?: LawfulBasis | null;
   /** 禁联命中（对外动作第一道检查，永远最先）。 */
   suppressed?: boolean;
-  /** 证据先行红线：显式 false 时 DERIVE/EXPORT 拒（undefined=未断言，不拦）。 */
+  /** 派生和导出记录证据状态，undefined 表示未断言。 */
   hasEvidence?: boolean;
 }
 

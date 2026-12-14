@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import type { Prisma } from '@prisma/client';
 import { QUALIFICATION_BATCH_SCORED_EVENT } from './run2/run-events';
 
@@ -139,7 +140,7 @@ export async function buildRunResultView(
   });
   if (!run) return null;
 
-  const [total, jobs] = await Promise.all([
+  const [total, jobs, duplicateJobs] = await Promise.all([
     tx.discoveryCompanyJob.count({ where: { runId: run.id } }),
     tx.discoveryCompanyJob.findMany({
       where: { runId: run.id },
@@ -153,7 +154,21 @@ export async function buildRunResultView(
         lastErrorCode: true,
       },
     }),
+    // Scoring snapshots can contain companies outside the truncated candidate page.
+    tx.discoveryCompanyJob.findMany({
+      where: { runId: run.id, lastErrorCode: 'L1_DUPLICATE_BUYER' },
+      select: { canonicalCompanyId: true },
+    }),
   ]);
+  const duplicates = new Set(duplicateJobs.map(job => job.canonicalCompanyId));
+  if (duplicates.size) {
+    const accepted = await tx.lead.findMany({
+      where: { icpId: run.icpId, canonicalCompanyId: { in: [...duplicates] },
+        status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] } },
+      select: { canonicalCompanyId: true },
+    });
+    for (const lead of accepted) duplicates.delete(lead.canonicalCompanyId);
+  }
   const candidateIds = jobs.map((job) => job.canonicalCompanyId);
 
   const [companies, scoringEvents] = await Promise.all([
@@ -182,7 +197,7 @@ export async function buildRunResultView(
       thisRun.set(item.companyId, { ...item, scoredAt: item.scoredAt ?? at });
     }
   }
-  const thisRunItems = [...thisRun.values()];
+  const thisRunItems = [...thisRun.values()].filter(item => !duplicates.has(item.companyId));
 
   // 最新评分：lead 是 ICP 级最新投影，单列展示；覆盖对象 = 本 run 候选 ∪ 本轮评分涉及的公司。
   // F9 卫生过滤：默认排除历史未判定（fit_verdict IS NULL）脏线索，仅在显式 includeUnjudged=true 时返回。
@@ -192,6 +207,7 @@ export async function buildRunResultView(
         where: {
           icpId: run.icpId,
           canonicalCompanyId: { in: latestIds },
+          AND: representativeLeadWhere(),
           ...(args.includeUnjudged === true ? {} : { fitVerdict: { not: null } }),
         },
         select: {
@@ -239,8 +255,8 @@ export async function buildRunResultView(
         available: scoringEvents.length > 0,
         label: scoringEvents.length > 0 ? 'this_run' : 'not_scored_in_run',
         batches: scoringEvents.length,
-        scoredCompanies: thisRun.size,
-        truncated: thisRun.size > RUN_RESULT_VIEW_LIMIT,
+        scoredCompanies: thisRunItems.length,
+        truncated: thisRunItems.length > RUN_RESULT_VIEW_LIMIT,
         scoredAt,
         items: thisRunItems.slice(0, RUN_RESULT_VIEW_LIMIT),
       },
@@ -248,7 +264,7 @@ export async function buildRunResultView(
         label: 'latest_not_necessarily_this_run',
         items: latestIds.flatMap((companyId) => {
           const lead = leadByCompany.get(companyId);
-          if (!lead) return [];
+          if (!lead || duplicates.has(companyId)) return [];
           return [
             {
               companyId,

@@ -1,3 +1,4 @@
+import { publicSourceActive } from './public-source-policy';
 import { normalizeDomain } from './identity';
 import { governingPolicy, type RawSourcePolicySnapshot, type RawSourceDispositionCode } from './raw-source-ingestion';
 import { sourceDomainBlocklist } from './source-policy-domain';
@@ -30,8 +31,8 @@ export function directorySourcePolicyDecision(
   }
   const policy = governingPolicy({ host, hostname: host }, 'directory', undefined, policies);
   if (!policy) return { allowed: false, reasonCode: 'SOURCE_POLICY_MISSING' };
-  if (policy.reviewStatus !== 'APPROVED') return { allowed: false, reasonCode: 'SOURCE_POLICY_SUSPENDED' };
-  if (!sourcePolicyAllowsDiscovery(policy.allowedPurpose)) {
+  if (!publicSourceActive(policy.reviewStatus, policy.accessMode)) return { allowed: false, reasonCode: 'SOURCE_POLICY_SUSPENDED' };
+  if (policy.accessMode !== 'crawl' && !sourcePolicyAllowsDiscovery(policy.allowedPurpose)) {
     return { allowed: false, reasonCode: 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED' };
   }
   return { allowed: true };

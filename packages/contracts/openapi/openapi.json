@@ -3611,6 +3611,7 @@
                               "personal-data:read",
                               "contact-discovery:read",
                               "compliance:manage",
+                              "outreach:dnc:read",
                               "ops:read",
                               "ops:write"
                             ]
@@ -3856,7 +3857,7 @@
     },
     "/api/v1/outreach/dnc/check": {
       "post": {
-        "description": "任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。",
+        "description": "任一命中即 suppressed=true；调用方必须 fail closed。需 outreach:dnc:read 或 compliance:manage，空间仅取自签名。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。",
         "operationId": "OutreachDncController_check_v1",
         "parameters": [],
         "requestBody": {
@@ -3911,7 +3912,7 @@
           "Outreach"
         ],
         "x-required-scopes": [
-          "compliance:manage"
+          "outreach:dnc:read"
         ]
       }
     },
@@ -4590,7 +4591,7 @@
     },
     "/api/v1/outreach/dnc/workspace/check-channels": {
       "post": {
-        "description": "检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。",
+        "description": "检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），需 outreach:dnc:read 或 compliance:manage。只读身份仅返回匹配摘要、命中与原因，操作人和时间置空，不可撤回。",
         "operationId": "OutreachDncController_checkChannels_v1",
         "parameters": [],
         "requestBody": {
@@ -4701,7 +4702,7 @@
           "Outreach"
         ],
         "x-required-scopes": [
-          "compliance:manage"
+          "outreach:dnc:read"
         ]
       }
     },
@@ -24776,9 +24777,50 @@
       }
     },
     "schemas": {
+      "BoundRecipientDto": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "contactId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "contactPointId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "department": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "companyId",
+          "contactId",
+          "contactPointId"
+        ]
+      },
       "CheckOutreachDncDto": {
         "type": "object",
         "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "可选空间断言，必须与签名空间相同"
+          },
+          "binding": {
+            "description": "仅后台发信主体校验单封已绑定收件人，身份变化按禁联返回",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BoundRecipientDto"
+              }
+            ]
+          },
           "emails": {
             "maxItems": 50,
             "description": "待检查的收件邮箱（≤50，调用方必须是已审批的 outreach 批次）",
@@ -24964,6 +25006,11 @@
       "CheckWorkspaceChannelsDto": {
         "type": "object",
         "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "可选空间断言，必须与签名空间相同"
+          },
           "channels": {
             "maxItems": 50,
             "description": "待检查的多通道联系方式（email / phone / whatsapp，≤50）",

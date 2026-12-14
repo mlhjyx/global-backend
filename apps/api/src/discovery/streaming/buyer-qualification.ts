@@ -31,6 +31,7 @@ export interface BuyerSourceEvidence {
   readonly locations?: readonly CompanyLocationEvidence[];
   readonly purchasingGroup?: PurchasingGroupEvidence;
   readonly independentPurchasing?: boolean;
+  readonly procurementResponsibility?: SourcedCompanyFact;
   readonly groupCheckUnavailable?: boolean;
   readonly websiteCheck?: 'retained' | 'fetched' | 'unavailable' | 'deadline';
   readonly websitePages?: readonly { url: string; observedAt: string }[];
@@ -347,6 +348,14 @@ export function preferredCompanyCountry(locations: readonly CompanyLocationEvide
 const EXPLICIT_BRANCH = /(?:^|[.!?]\s+)([\p{Lu}][\p{L}\d&' -]{2,75}?) (?:was (?:established|founded)|started|opened|has (?:grown|expanded)|expanded)\b[^.!?]{0,220}?\b(?:with|and (?:now )?(?:has|operates)) (?:its |our )?(?:own )?branches? (?:in|across|at)\b[^.!?]{2,80}/gu;
 const OPERATES_BRANCH = /\b(?:we are|is|operates as) (?:a |an |the )?(?:local |regional |operating )?branch of ([\p{Lu}][\p{L}\d&' .-]{2,75}?)(?=[,.;]|\s(?:which|and|with|based|in)\b|$)/gu;
 const INDEPENDENT_PURCHASING = /\b(?:our|this|the) (?:branch|subsidiary|company) (?:manages|handles|conducts|runs) (?:its|our) own (?:independent )?(?:purchasing|procurement)\b|\b(?:independent|separate) (?:purchasing|procurement) (?:team|function|decisions)\b/iu;
+
+/** Only an explicit first-party statement can identify the group's purchasing office. */
+export function groupProcurementResponsibility(page: CompanyOverviewPage, domain: string): SourcedCompanyFact | undefined {
+  if (!companyWebsiteSource(page.url, domain)) return undefined;
+  const statement = /(?:^|[.!?]\s+)(we (?:manage|handle|coordinate|centralise|centralize) (?:all )?(?:procurement|purchasing) for (?:the|our) (?:entire )?group)[.!?](?:\s|$)/iu
+    .exec(page.text.normalize('NFKC').replace(/\s+/gu, ' '))?.[1];
+  return statement ? proof(page, statement) : undefined;
+}
 
 export function websitePurchasingEvidence(page: CompanyOverviewPage, company: {
   name: string; domain: string; country: string | null;

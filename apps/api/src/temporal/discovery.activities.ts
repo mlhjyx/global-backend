@@ -1,3 +1,5 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { observeDiscoveryActivity } from './discovery-call-observations';
 import { buyerSegment } from '../discovery/buyer-segments';
@@ -807,7 +809,7 @@ async function fitStageJudged(
   const companyIds = await mergeRun2JudgedCompanyIds(tx, run.runId, links.map((link) => link.canonicalId));
   if (!companyIds.length) return false;
   const judged = await tx.lead.findFirst({
-    where: { icpId: run.icpId, canonicalCompanyId: { in: companyIds }, fitVerdict: { not: null } },
+    where: { AND: representativeLeadWhere(), icpId: run.icpId, canonicalCompanyId: { in: companyIds }, fitVerdict: { not: null } },
     select: { id: true },
   });
   return judged !== null;
@@ -1135,6 +1137,7 @@ export function createDiscoveryActivities(deps: {
           domain: true,
           sourceType: true,
           retentionDays: true,
+          accessMode: true,
           ...(captureDirectoryPages ? { crawlDelayMs: true } : {}),
           reviewStatus: true,
           allowedPurpose: true,
@@ -1165,7 +1168,7 @@ export function createDiscoveryActivities(deps: {
             }
           : {}),
       };
-      const blockedDomains = sourcePolicies
+      const blockedDomains = !enforceSourceSuspensions() ? [] : sourcePolicies
         .filter((policy) => policy.reviewStatus === 'SUSPENDED')
         .map((policy) => policy.domain);
       // Search overlap between a plan's queries is heavy: a site found by an earlier source
@@ -2064,7 +2067,7 @@ export function createDiscoveryActivities(deps: {
           where: {
             id: { in: ids },
             status: { not: 'SUPPRESSED' },
-            leads: { some: { icpId: args.icpId, fitVerdict: 'match' } },
+            leads: { some: { icpId: args.icpId, fitVerdict: 'match', AND: representativeLeadWhere() } },
           },
           select: {
             id: true,
@@ -2627,7 +2630,7 @@ export function createDiscoveryActivities(deps: {
         };
 
       // DAT-011：SUSPENDED 域名黑名单（平台级 source_policy，富集侧同样遵守 —— 富集也会抓这些域名）
-      const suspended = new Set(
+      const suspended = new Set(!enforceSourceSuspensions() ? [] :
         (
           await deps.prisma.sourcePolicy.findMany({
             where: { reviewStatus: 'SUSPENDED' },
@@ -2660,7 +2663,7 @@ export function createDiscoveryActivities(deps: {
             id: { in: ids },
             status: { not: 'SUPPRESSED' },
             domain: { not: null },
-            leads: { some: { icpId: args.icpId, fitVerdict: 'match' } },
+            leads: { some: { icpId: args.icpId, fitVerdict: 'match', AND: representativeLeadWhere() } },
           },
           // 固定顺序：重试的活动按同样的顺序、同样的上限截断遇到同一批公司。
           orderBy: { id: 'asc' },
@@ -2908,7 +2911,7 @@ export function createDiscoveryActivities(deps: {
         ];
         if (!ids.length) return [];
         const leads = await tx.lead.findMany({
-          where: { icpId: args.icpId, canonicalCompanyId: { in: ids }, fitVerdict: 'match' },
+          where: { AND: representativeLeadWhere(), icpId: args.icpId, canonicalCompanyId: { in: ids }, fitVerdict: 'match' },
           orderBy: [{ totalScore: 'desc' }, { id: 'asc' }],
           take: limit,
           select: { canonicalCompanyId: true },
@@ -3153,7 +3156,7 @@ export function createDiscoveryActivities(deps: {
             id: { in: ids },
             status: { not: 'SUPPRESSED' },
             domain: { not: null },
-            leads: { some: { icpId: args.icpId, fitVerdict: 'match' } },
+            leads: { some: { icpId: args.icpId, fitVerdict: 'match', AND: representativeLeadWhere() } },
           },
           select: { id: true, name: true, domain: true, region: true },
         });

@@ -59,12 +59,12 @@ import { describeWebsiteIndustry } from '../company/understanding-industry';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../tools/tool-contract';
 import { resolveWebOriginViaBroker, WebOriginCallerPolicyError } from '../discovery/web-origin';
-import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS } from '../execution-limits/redis-rate-limit-store';
-import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import {
   extractSameSiteLinks,
   extractSellerWebsiteLinks,
   isEligibleSellerOfferingUrl,
+  isSellerProfileContextSubpage,
   hasSellerCatalogProductLinks,
   isOfferingPage,
   sellerWebsiteFollowupGroup,
@@ -72,6 +72,7 @@ import {
   selectSellerWebsiteFollowups,
   selectSellerWebsiteSubpages,
   sellerWebsiteUrlKey,
+  shouldExtractOfferingsForWebsitePage,
   type SellerWebsiteLink,
 } from '../adapters/site-links';
 import { websiteMarketEvidenceSnippets } from '../company/understanding-markets';
@@ -101,7 +102,10 @@ import {
   resolveWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from '../company/website-claim-evidence';
-import { mergeWebsiteClaimsIntoOfferings } from '../company/website-offering-merge';
+import {
+  mergeWebsiteClaimsIntoOfferings,
+  shouldPreferMergedWebsiteOffering,
+} from '../company/website-offering-merge';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,
@@ -190,7 +194,7 @@ function cachedHomepagePlan(website: string): DeferredHomepage | undefined {
   const url = URL.parse(website);
   if (!url || classifySellerWebsiteChannel(website) !== 'official_website') return undefined;
   const delayMs = cachedAllowedDelay(url);
-  if (!delayMs || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS) return undefined;
+  if (!delayMs || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS) return undefined;
   if (delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
     throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
   }
@@ -202,7 +206,7 @@ function delayedHomepage(error: unknown, website: string): DeferredHomepage | un
       error.reason !== 'crawl_delay_budget_exceeded') return undefined;
   const rule = cachedRobotsRule(error.robotsOrigin);
   const delayMs = rule?.crawlDelayMs ?? 0;
-  if (!rule || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS) return undefined;
+  if (!rule || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS) return undefined;
   if (delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
     throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
   }
@@ -551,7 +555,7 @@ export function createUnderstandingActivities(deps: {
     } catch (error) {
       if (error instanceof ApplicationFailure ||
           (error instanceof WebOriginCallerPolicyError && error.robotsOrigin &&
-            (cachedRobotsRule(error.robotsOrigin)?.crawlDelayMs ?? 0) > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) throw error;
+            (cachedRobotsRule(error.robotsOrigin)?.crawlDelayMs ?? 0) > HOMEPAGE_DEFER_THRESHOLD_MS)) throw error;
       const denied = policyDenialFailure(error);
       if (denied) throw denied;
       if (isExecutionControlError(error) || isHttpFirstFatalError(error) || signal?.aborted) {
@@ -1045,7 +1049,10 @@ export function createUnderstandingActivities(deps: {
                 pages.push({
                   url: crawled.url,
                   text: body,
-                  forOfferings: isOfferingPage(crawled.url, args.website, isEligibleSellerOfferingUrl),
+                  forOfferings: shouldExtractOfferingsForWebsitePage({
+                    url: crawled.url,
+                    homepage: args.website,
+                  }),
                 });
               } catch (error) {
                 if (isExecutionControlError(error) || signal?.aborted) throw error;
@@ -1282,13 +1289,18 @@ export function createUnderstandingActivities(deps: {
           }
 
           if (args.needProfile && homePage) {
+            const profileInputText = buildWebsiteProfileInputText(
+              args.pages,
+              args.website,
+              DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+            );
             tasks.push({
               pageUrl: homePage.url,
               run: async () => {
                 const extracted = await extractWebsiteProfile(
                   {
                     ...args,
-                    text: websiteModelText(homePage.text, true),
+                    text: profileInputText,
                     stage: 'deep',
                   },
                   accountKey,
@@ -1393,6 +1405,7 @@ export function createUnderstandingActivities(deps: {
       mergeClaimsIntoOfferings?: boolean;
       guided?: boolean;
       profile?: DeepReplacementProfile | null;
+      fastProfileSnapshot?: DeepReplacementProfile | null;
       model?: string;
       partialPages?: number;
     }): Promise<{ delta: DeepUnderstandingDelta; profileUpdated: boolean }> {
@@ -1429,6 +1442,7 @@ export function createUnderstandingActivities(deps: {
             mergeClaimsIntoOfferings: args.mergeClaimsIntoOfferings,
             guided: args.guided,
             profile: args.profile,
+            fastProfileSnapshot: args.fastProfileSnapshot,
             model: args.model,
             partialPages: args.partialPages,
             similarity: jaccard,
@@ -1647,7 +1661,7 @@ export function createUnderstandingActivities(deps: {
         const url = args.link?.url ?? args.deferred.url;
         const authority = websiteAuthority(args.website);
         if (!authority || !belongsToSite(url, authority) || classifySellerWebsiteChannel(args.website) !== 'official_website' ||
-            !Number.isSafeInteger(delayMs) || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS ||
+            !Number.isSafeInteger(delayMs) || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS ||
             delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS || !Number.isSafeInteger(readyAt) || Date.now() < readyAt) {
           throw ApplicationFailure.nonRetryable('ROBOTS_DISALLOWED', 'ROBOTS_DISALLOWED');
         }
@@ -2225,8 +2239,9 @@ export function createUnderstandingActivities(deps: {
           if (!hasReviewableWebsiteOfferingEvidence(o, { sourceUrl: url, website: args.website })) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
           const existing = merged.get(key);
-          if (!existing || (o.confidence ?? 0) > (existing.confidence ?? 0)) {
-            merged.set(key, { ...o, sourceUrl: url });
+          const candidate = { ...o, sourceUrl: url };
+          if (shouldPreferMergedWebsiteOffering(candidate, existing, args.website)) {
+            merged.set(key, candidate);
           }
         }
       };
@@ -2394,6 +2409,75 @@ function jaccard(a: string, b: string): number {
   let inter = 0;
   for (const w of wa) if (wb.has(w)) inter += 1;
   return inter / (wa.size + wb.size - inter);
+}
+
+const PROFILE_HQ_PARAGRAPH_RE =
+  /\b(?:headquarter(?:s|ed)?|head\s+office|registered\s+office|based\s+in|located\s+in|founded\s+in|sede\s+(?:central|legale|sociale)|oficinas?\s+centrales?|si[èe]ge\s+social|hauptsitz|zentrale|stammhaus|stammsitz|sitz\s+in|made\s+in|manufacturing\s+plant|factory|f[áa]brica|stabilimento|werk|spain|españa|germany|deutschland|italy|italia|france|sweden|sverige|united\s+kingdom|england|japan|china|united\s+states|usa|switzerland|austria|netherlands|belgium|poland|portugal)\b|总部|总公司|位于|创立于|成立于|本社|所在地/iu;
+
+function extractPriorityProfileExcerpt(text: string, budget: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= budget) return trimmed;
+  const paragraphs = trimmed.split(/\n{2,}/u).map((p) => p.trim()).filter(Boolean);
+  const hqParas = paragraphs.filter((p) => PROFILE_HQ_PARAGRAPH_RE.test(p));
+  if (hqParas.length > 0) {
+    const hqSection = hqParas.join('\n\n').slice(0, Math.floor(budget * 0.55));
+    const remBudget = Math.max(400, budget - hqSection.length - 16);
+    const headTail = compactWorkflowPageText(trimmed, remBudget).text;
+    if (!headTail.includes(hqParas[0]!.slice(0, 60))) {
+      return `${headTail}\n\n${hqSection}`.slice(0, budget);
+    }
+  }
+  return compactWorkflowPageText(trimmed, budget).text;
+}
+
+/**
+ * Assemble a bounded multi-page context for deep-stage `extract_profile`:
+ * preserves homepage head + footer address signals, prioritizes about/company/contact/legal
+ * subpages (where HQ country is frequently stated), and includes concise product context.
+ */
+export function buildWebsiteProfileInputText(
+  pages: readonly Pick<DeepExtractionPageInput, 'url' | 'text' | 'isHomepage'>[],
+  website: string,
+  maxChars = DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+): string {
+  const valid = pages.filter((p) => p.text?.trim());
+  if (valid.length === 0) return '';
+  if (valid.length === 1) {
+    return compactWorkflowPageText(valid[0]!.text, maxChars).text;
+  }
+  const home = valid.find((p) => p.isHomepage) ?? valid[0]!;
+  const others = valid.filter((p) => p !== home);
+  const profileSubpages = others.filter((p) => isSellerProfileContextSubpage(p.url));
+  const productSubpages = others.filter((p) => !profileSubpages.includes(p));
+
+  const sections: string[] = [];
+  const homeBudget = profileSubpages.length > 0 ? Math.floor(maxChars * 0.45) : Math.floor(maxChars * 0.65);
+  sections.push(`[Page: ${home.url}]\n${extractPriorityProfileExcerpt(home.text, homeBudget)}`);
+
+  let used = sections[0]!.length;
+  if (profileSubpages.length > 0) {
+    const subTotal = Math.min(maxChars - used - 200, Math.floor(maxChars * 0.42));
+    const perSub = Math.max(800, Math.floor(subTotal / profileSubpages.length));
+    for (const sub of profileSubpages) {
+      const rem = maxChars - used - 32;
+      if (rem < 400) break;
+      const chunk = `[Page: ${sub.url}]\n${extractPriorityProfileExcerpt(sub.text, Math.min(perSub, rem))}`;
+      sections.push(chunk);
+      used += chunk.length + 2;
+    }
+  }
+  if (productSubpages.length > 0 && maxChars - used > 500) {
+    const prodBudget = maxChars - used - 32;
+    const perProd = Math.max(400, Math.floor(prodBudget / Math.min(productSubpages.length, 3)));
+    for (const prod of productSubpages.slice(0, 3)) {
+      const rem = maxChars - used - 32;
+      if (rem < 350) break;
+      const chunk = `[Page: ${prod.url}]\n${extractPriorityProfileExcerpt(prod.text, Math.min(perProd, rem))}`;
+      sections.push(chunk);
+      used += chunk.length + 2;
+    }
+  }
+  return sections.join('\n\n').slice(0, maxChars);
 }
 
 function buildWebsiteProfilePrompt(website: string | undefined, text: string): string {

@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { scopeIndependentEnrichment } from '../discovery/enrichment-identity';
@@ -11,7 +12,7 @@ type Tx = Prisma.TransactionClient;
 
 export async function recoveryLead(tx: Tx, scope: Scope) {
   const lead = await tx.lead.findFirst({
-    where: { workspaceId: scope.workspaceId, canonicalCompanyId: scope.companyId, icpId: scope.icpId },
+    where: { AND: representativeLeadWhere(), workspaceId: scope.workspaceId, canonicalCompanyId: scope.companyId, icpId: scope.icpId },
     select: {
       id: true, status: true, queue: true, fitVerdict: true,
       decisions: { where: { action: 'reject' }, select: { action: true }, take: 1 },
