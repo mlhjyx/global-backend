@@ -13,7 +13,8 @@ import type {
   DeepExtractionPageInput,
   UnderstandingActivities,
 } from './understanding.activities';
-import { isOfferingSubpage, sellerWebsiteUrlKey } from '../adapters/site-links';
+import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isOfferingSubpage, sellerWebsiteUrlKey, type SellerWebsiteLink } from '../adapters/site-links';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -115,6 +116,9 @@ export const MERGE_CLAIMS_INTO_OFFERINGS_PATCH = 'understanding-merge-claims-off
 export const TWO_STAGE_SOL_UNDERSTANDING_PATCH = 'understanding-two-stage-sol-v1';
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
+// Stop optional subpages 18s before the end of extraction within the existing 48s window.
+const FAST_SUBPAGE_CRAWL_MS = 30_000;
+const BOUNDED_CRAWL_PATCH = 'understanding-bounded-crawl-v1';
 const DEEP_EXTRACTION_MS = 240_000;
 const DEEP_RETRY_LOAD_MS = 60_000;
 const DEEP_PAGE_TEXT_MAX_CHARS = 12_000;
@@ -199,10 +203,43 @@ async function runDeepUnderstandingStage(input: {
   needProfile: boolean;
   mergeClaimsIntoOfferings: boolean;
   fastCommandId?: string;
+  deferred?: SellerWebsiteLink[];
 }): Promise<void> {
   let deepStage: UnderstandingStage = 'extract';
   const outerScope = CancellationScope.current();
   try {
+    let missed = 0;
+    if (input.deferred?.length) {
+      deepStage = 'crawlPages';
+      const deadlineAt = Date.now() + DEEP_RETRY_LOAD_MS;
+      // Use the existing deep page-load allowance. Sequential requests avoid
+      // competing for the same domain reservation on crawl-delay sites.
+      await CancellationScope.withTimeout(DEEP_RETRY_LOAD_MS, async () => {
+        for (const link of input.deferred ?? []) {
+          if (Date.now() >= deadlineAt || CancellationScope.current().consideredCancelled) {
+            missed++;
+            continue;
+          }
+          try {
+            const page = await interactiveActs.crawlWebsitePage({ ...input.authority, link, deadlineAt });
+            const text = page && trimWorkflowDeepPageText(page.modelText ?? page.text);
+            if (!page || !text?.trim()) {
+              missed++;
+              continue;
+            }
+            if (!input.pages.some(p => sellerWebsiteUrlKey(p.url) === sellerWebsiteUrlKey(page.url))) {
+              input.pages.push({ url: page.url, text, forOfferings: Boolean(link.productRole) });
+            }
+          } catch (error) {
+            if (outerScope.consideredCancelled || isExecutionControlError(error) ||
+                (!(error instanceof ActivityFailure) && !isCancellation(error))) throw error;
+            missed++;
+          }
+        }
+      });
+      if (outerScope.consideredCancelled) await outerScope.cancelRequested;
+      deepStage = 'extract';
+    }
     const extraction = await runWithWorkflowBudget(DEEP_EXTRACTION_MS, () =>
       deepModelActs.runDeepWebsiteExtraction({
         ...input.authority,
@@ -224,7 +261,7 @@ async function runDeepUnderstandingStage(input: {
       guided: true,
       ...(extraction.profile ? { profile: extraction.profile } : {}),
       model: extraction.model,
-      partialPages: extraction.partialPages,
+      partialPages: missed ? extraction.partialPages + missed : extraction.partialPages,
     });
   } catch (deepError) {
     if (!(deepError instanceof TemporalFailure) && !isCancellation(deepError)) {
@@ -344,6 +381,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         needProfile: boolean;
         mergeClaimsIntoOfferings: boolean;
         partialPages: number;
+        deferred?: SellerWebsiteLink[];
       }
     | undefined;
   try {
@@ -360,6 +398,8 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         setStage: (current) => { stage = current; },
         ...(evidenceVersion ? { saveHomepage: page => checkpointActs.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
         ...(twoStageEnabled ? { twoStageFast: true } : {}),
+        ...(twoStageEnabled && patched(BOUNDED_CRAWL_PATCH)
+          ? { crawlDeadlineAt: startedAt + FAST_SUBPAGE_CRAWL_MS } : {}),
       });
       partial = result.partial;
       stage = 'persistClaims';
@@ -426,6 +466,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           needProfile,
           mergeClaimsIntoOfferings,
           partialPages: result.partialPages,
+          deferred: result.deferred,
         };
       }
     } else if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
@@ -607,6 +648,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       await runDeepUnderstandingStage({
         authority: twoStageFastPending.authority,
         pages: twoStageFastPending.pages,
+        deferred: twoStageFastPending.deferred,
         needProfile: twoStageFastPending.needProfile,
         mergeClaimsIntoOfferings: twoStageFastPending.mergeClaimsIntoOfferings,
       });

@@ -1,3 +1,4 @@
+import { cachedRobotsRule } from '../adapters/robots';
 import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
 import { createHash } from 'node:crypto';
@@ -175,6 +176,7 @@ export interface CrawledPage extends SellerWebsiteLink {
   modelText?: string;
   /** 抓取侧解析确认的规范站点 origin（只用于证据归属，不改 profile.website 命令校验）。 */
   verifiedOrigin?: string;
+  crawlDelayMs?: number;
 }
 
 export interface DeepExtractionPageInput {
@@ -390,7 +392,7 @@ export function createUnderstandingActivities(deps: {
     companyId: string,
     accountKey: string,
     signal = activityCancellationSignal(),
-  ): Promise<{ targetUrl: string; verifiedOrigin?: string; preResolved?: boolean }> => {
+  ): Promise<{ targetUrl: string; verifiedOrigin?: string; crawlDelayMs?: number; preResolved?: boolean }> => {
     // M4：Alibaba/1688 等平台店铺链接不做官网入口解析，原样保留卖家店铺路径。
     if (classifySellerWebsiteChannel(website) !== 'official_website') {
       return { targetUrl: website };
@@ -431,6 +433,7 @@ export function createUnderstandingActivities(deps: {
         return {
           targetUrl,
           verifiedOrigin: resolved.entry.canonicalOrigin,
+          crawlDelayMs: resolved.entry.robotsSummary?.crawlDelayMs,
           // S2：仅在本次 live_probe 且未改回原路径时传 preResolvedRenderUrl。
           preResolved:
             !hasNonRootPathOrQuery &&
@@ -523,7 +526,7 @@ export function createUnderstandingActivities(deps: {
     );
     const targetWebsite = resolvedOrigin.targetUrl;
     const verifiedOrigin = resolvedOrigin.verifiedOrigin;
-    const originMeta = verifiedOrigin ? { verifiedOrigin } : {};
+    const originMeta = verifiedOrigin ? { verifiedOrigin, crawlDelayMs: resolvedOrigin.crawlDelayMs } : {};
 
     if (evidenceVersion === 1) {
       const page = await crawlViaBroker(workspaceId, companyId, targetWebsite, accountKey, true, signal, evidenceVersion);
@@ -1445,14 +1448,20 @@ export function createUnderstandingActivities(deps: {
     },
 
     async crawlWebsite(
-      args: UnderstandingInput & InteractiveExtractionTiming,
+      args: UnderstandingInput & InteractiveExtractionTiming & { reportDelay?: true },
     ): Promise<CrawledPage> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const signal = websiteDeadlineSignal(args.deadlineAt);
         const crawled = await fetchHomepage(args, accountKey, signal)
           .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+        // Scheduling hint only. The broker still enforces robots on every physical request.
+        const delay = args.reportDelay ? Math.max(
+          crawled.crawlDelayMs ?? 0,
+          cachedRobotsRule(new URL(crawled.url).origin)?.crawlDelayMs ?? 0,
+        ) : 0;
         return {
+          ...(delay > 0 ? { crawlDelayMs: delay } : {}),
           url: args.evidenceVersion === 1 ? crawled.url : args.website,
           text: compactWorkflowPageText(crawled.text, maxChars).text,
           ...(crawled.modelText !== undefined ? { modelText: crawled.modelText } : {}),

@@ -30,6 +30,7 @@ interface PageProgress {
 }
 
 interface WebsitePageExtraction {
+  deferred?: SellerWebsiteLink[];
   partial: boolean;
   partialPages: number;
   homeUrl: string;
@@ -70,6 +71,7 @@ export async function extractWebsitePages(input: {
   setStage: (stage: UnderstandingStage) => void;
   saveHomepage?: (page: CrawledPage) => Promise<boolean>;
   twoStageFast?: boolean;
+  crawlDeadlineAt?: number;
 }): Promise<WebsitePageExtraction> {
   const {
     website: authority,
@@ -79,12 +81,34 @@ export async function extractWebsitePages(input: {
     setStage,
     saveHomepage,
     twoStageFast = false,
+    crawlDeadlineAt,
   } = input;
   const website = authority.website;
   const workflowScope = CancellationScope.current();
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) throw understandingTimeout();
 
+  const deferred = new Map<string, SellerWebsiteLink>();
+  // Bound only the network work. Model calls launched from completed pages
+  // live in the outer scope and keep their original interactive deadline.
+  const boundedCrawl = <T>(execute: () => Promise<T>, until = crawlDeadlineAt): Promise<T> => {
+    if (until === undefined) return execute();
+    const left = until - Date.now();
+    if (left <= 0) return Promise.reject(understandingTimeout());
+    return CancellationScope.withTimeout(left, execute).catch((error: unknown) => {
+      if (isCancellation(error) && !workflowScope.consideredCancelled) throw understandingTimeout();
+      throw error;
+    });
+  };
+  const loadHome = (until: number) => {
+    if (crawlDeadlineAt === undefined) return activities.crawlWebsite({ ...authority, deadlineAt: until });
+    // The homepage is mandatory. Allow two legal 15s intervals (robots,
+    // origin probe) plus transport, while still reserving extraction time.
+    const homeDeadline = Math.min(until, deadlineAt - EXTRACTION_RESERVE_MS);
+    return boundedCrawl(() => activities.crawlWebsite({
+      ...authority, deadlineAt: homeDeadline, reportDelay: true,
+    }), homeDeadline);
+  };
   const home: PageProgress = {};
   const progress = new Map<string, PageProgress>([[sellerWebsiteUrlKey(website), home]]);
   const scheduledUrls = new Map<string, string>([[sellerWebsiteUrlKey(website), website]]);
@@ -133,11 +157,11 @@ export async function extractWebsitePages(input: {
       if (result !== home && !page.productRole) return;
       let source = page;
       if (renderCatalog && !catalogRenderStarted && !hasSellerCatalogProductLinks(page)) {
-        if (deadlineAt - Date.now() >= CATALOG_RENDER_MS + EXTRACTION_RESERVE_MS) {
+        if ((crawlDeadlineAt ?? deadlineAt - EXTRACTION_RESERVE_MS) - Date.now() >= CATALOG_RENDER_MS) {
           catalogRenderStarted = true;
-          const rendered = await capture('crawlPages', () => activities.renderInteractiveWebsiteCatalog({
-            ...authority, page, deadlineAt: deadlineAt - EXTRACTION_RESERVE_MS,
-          }));
+          const rendered = await capture('crawlPages', () => boundedCrawl(() => activities.renderInteractiveWebsiteCatalog({
+            ...authority, page, deadlineAt: crawlDeadlineAt ?? deadlineAt - EXTRACTION_RESERVE_MS,
+          })));
           if (!rendered || rendered.incomplete) partial = true;
           if (rendered?.page) {
             result.rendered = rendered.page;
@@ -165,9 +189,7 @@ export async function extractWebsitePages(input: {
 
   // Let the homepage write finish before a subpage or model call can use the
   // remaining extraction budget. The outer workflow can still cancel the write.
-  const firstPage = saveHomepage && await activities.crawlWebsite({
-    ...authority, deadlineAt: deadlineAt - 7_000,
-  });
+  const firstPage = saveHomepage && await loadHome(deadlineAt - 7_000);
   if (firstPage && saveHomepage && websiteDraftQuotes(firstPage.modelText ?? '').length) {
     setStage('persistClaims');
     try {
@@ -183,7 +205,7 @@ export async function extractWebsitePages(input: {
   }
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.
-    const page = firstPage || await activities.crawlWebsite({ ...authority, deadlineAt });
+    const page = firstPage || await loadHome(deadlineAt);
     setStage('extract');
     const homepage = analyze(home, page, false);
     const profileWork = page.modelText === '' ? Promise.resolve() : capture('extractProfile', () => activities.extractWebsiteProfile({
@@ -206,9 +228,23 @@ export async function extractWebsitePages(input: {
         const entry: PageProgress = {};
         progress.set(key, entry);
         scheduledUrls.set(key, link.url);
-        const loaded = capture('crawlPages', () => activities.crawlWebsitePage({
-          ...authority, link, deadlineAt: optional ? deadlineAt - EXTRACTION_RESERVE_MS : deadlineAt,
-        }));
+        const loaded = capture('crawlPages', () => {
+          if (crawlDeadlineAt === undefined) {
+            return activities.crawlWebsitePage({
+              ...authority, link, deadlineAt: optional ? deadlineAt - EXTRACTION_RESERVE_MS : deadlineAt,
+            });
+          }
+          if (page.crawlDelayMs || Date.now() >= crawlDeadlineAt) {
+            deferred.set(key, link);
+            return Promise.resolve(null);
+          }
+          return boundedCrawl(() => activities.crawlWebsitePage({
+            ...authority, link, deadlineAt: crawlDeadlineAt,
+          })).catch((error: unknown) => {
+            if (deadlineExhausted(error)) deferred.set(key, link);
+            throw error;
+          });
+        });
         const analyzed = loaded.then(async (crawled) => {
           if (!crawled) {
             partial = true;
@@ -231,7 +267,7 @@ export async function extractWebsitePages(input: {
           sellerWebsiteFollowupGroup(link) === group).map(({ loaded }) => loaded));
         const [link] = selectSellerWebsiteFollowups(sources.flatMap((source) => source ? [source] : []), scheduled);
         if (!link) return;
-        if (deadlineAt - Date.now() < FOLLOWUP_CRAWL_MS + EXTRACTION_RESERVE_MS) {
+        if (crawlDeadlineAt === undefined && deadlineAt - Date.now() < FOLLOWUP_CRAWL_MS + EXTRACTION_RESERVE_MS) {
           partial = true;
           return;
         }
@@ -273,6 +309,7 @@ export async function extractWebsitePages(input: {
     return !entry.claims || (expectsOfferings && !entry.offerings);
   }).length;
   return {
+    ...(deferred.size ? { deferred: [...deferred.values()] } : {}),
     partial,
     partialPages,
     homeUrl: (home.rendered ?? home.page)?.url ?? website,
