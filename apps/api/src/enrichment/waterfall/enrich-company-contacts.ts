@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../../lead/lead-query-hygiene';
 import type { FinderDispatch, FinderStop } from '../finders/finder-dispatch';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis } from '../../discovery/provider-contract';
@@ -130,6 +131,7 @@ export async function loadCompanyContactEnrichmentTier(
     tx.lead.findFirst({
       where: {
         canonicalCompanyId: input.companyId,
+        AND: representativeLeadWhere(),
         totalScore: { gte: A_TIER_SCORE_THRESHOLD },
       },
       select: { id: true },

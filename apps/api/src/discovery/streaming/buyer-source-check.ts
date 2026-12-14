@@ -6,7 +6,7 @@ import { rankLegalPageLinks } from '../impressum/find-legal-pages';
 import { findContactPaths } from '../website-profile/contact-paths';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
 import type { DohAnswerCache } from '../../adapters/net-guard';
-import { websiteBuyerLocations, websitePurchasingEvidence, type BuyerSourceEvidence, type BuyerWebsitePage,
+import { groupProcurementResponsibility, websiteBuyerLocations, websitePurchasingEvidence, type BuyerSourceEvidence, type BuyerWebsitePage,
   type BuyerSourceStep, type BuyerSourceStepTiming } from './buyer-qualification';
 import { controlledBrand, websiteGroupAffiliation, websiteGroupMaker, websiteGroupBrandForReview,
   type BuyerGroupInput, type ControlLink } from './buyer-group';
@@ -149,6 +149,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
       products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
     };
     const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name)).slice(0, 16);
+    const procurementResponsibility = pages.map(page => groupProcurementResponsibility(page, source.domain)).find(Boolean);
     const branchFacts = pages.map(page => websitePurchasingEvidence(page, buyer));
     const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
     const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
@@ -159,7 +160,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const groupAffiliation = foreignSignificantControl ? websiteGroupAffiliation(pages, buyer, purchasingGroup) : undefined;
     const websiteGroupEvidence = groupAffiliation || purchasingGroup || groupManufacturing || groupBrandForReview;
     const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
-    const hasEvidence = locations.length || purchasingGroup || groupManufacturing || groupBrandForReview ||
+    const hasEvidence = locations.length || procurementResponsibility || purchasingGroup || groupManufacturing || groupBrandForReview ||
       chain.length || operator || foreignSignificantControl;
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
@@ -167,7 +168,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
         : hasEvidence ? 'verified'
         : registry === 'no_unique_majority' ? 'checked_no_majority'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
-      locations, purchasingGroup, independentPurchasing, groupManufacturing, groupBrandForReview, groupCheckUnavailable,
+      locations, purchasingGroup, procurementResponsibility, independentPurchasing, groupManufacturing, groupBrandForReview, groupCheckUnavailable,
       websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })), websiteCheck, controllerCheck: registry,
       ...(foreignSignificantControl ? { foreignSignificantControl } : {}),
       ...(groupAffiliation ? { websiteGroupAffiliation: groupAffiliation } : {}),

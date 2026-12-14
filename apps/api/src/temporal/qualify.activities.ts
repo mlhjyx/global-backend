@@ -4,6 +4,7 @@ import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { isDuplicateBuyer, representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { scoreLead } from '../lead/scoring';
 import { leadCandidateBatchRef, QUALIFICATION_RULE_VERSION } from '../lead/lead-qualified-snapshot';
 import { RuleLike } from '../icp/rule-engine';
@@ -327,6 +328,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             });
             // Run 2.0 预筛淘汰、快扫/深判 mismatch、L0 门控拦截或 NOT_FIT 判定未建 Lead 的公司，
             // 评分阶段绝不得把它们复活进 needs_review。
+            if (isDuplicateBuyer(existing?.fitReasons, existing?.status)) continue;
             if (existing === null && (companyId || eliminatedCompanyIds.has(c.id))) continue;
             if (target && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
                 !Array.isArray(existing.scoreDetail) && existing.scoreDetail[target.marker] === args.discoveryRunId) continue;
@@ -541,7 +543,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         select: { id: true },
       });
       return job ? tx.lead.findFirst({
-        where: { icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
+        where: { AND: representativeLeadWhere(), icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
       }) : null;
     });
     if (!lead) return;

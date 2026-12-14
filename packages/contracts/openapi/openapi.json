@@ -7002,7 +7002,8 @@
                           "filename",
                           "seq",
                           "text",
-                          "score"
+                          "score",
+                          "answerabilityVerified"
                         ],
                         "properties": {
                           "documentId": {
@@ -7020,6 +7021,10 @@
                           },
                           "score": {
                             "type": "number"
+                          },
+                          "answerabilityVerified": {
+                            "type": "boolean",
+                            "description": "false 表示智能核对暂不可用，仅供人工查阅原文。"
                           }
                         }
                       }

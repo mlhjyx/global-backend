@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../../lead/lead-query-hygiene';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleepDelay } from 'node:timers/promises';
 import { domainToASCII } from 'node:url';
@@ -1473,7 +1474,7 @@ export class CompanyRecrawlService {
     const eligible = async (tx: Prisma.TransactionClient) =>
       (!leadFilter && !target.leadId && !target.icpId) || !!await tx.canonicalCompany.findFirst({
       where: { id: target.companyId, workspaceId: target.workspaceId,
-        leads: { some: { ...leadFilter?.leads.some, ...lead } } }, select: { id: true },
+        leads: { some: { AND: representativeLeadWhere(), ...leadFilter?.leads.some, ...lead } } }, select: { id: true },
     });
 
     // Step 1: Workspace-scoped precheck inside `withWorkspace` (`app_user` + `FORCE RLS`).

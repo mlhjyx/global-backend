@@ -12,6 +12,7 @@ import {
   type FrCompanyHit,
 } from '../../adapters/inpi-rne';
 import type { PrismaService } from '../../prisma/prisma.service';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
 import type { CompanyAttributesPatch, ProviderCompanyRecord } from '../provider-contract';
@@ -423,7 +424,7 @@ export function verifyProposedUkDomain(company: Pick<Company, 'country' | 'attri
 
 export type RegistryUnverifiedReason =
   | 'website_identity_missing' | 'profile_deadline' | 'profile_absent_or_wrong_number'
-  | 'profile_rate_limited' | 'profile_access_denied' | 'profile_request_failed'
+  | 'profile_circuit_open' | 'profile_rate_limited' | 'profile_access_denied' | 'profile_request_failed'
   | 'company_changed';
 
 export async function reconcileWebsiteRegistry(input: {
@@ -459,6 +460,10 @@ export async function reconcileWebsiteRegistry(input: {
     } catch (error) {
       input.signal?.throwIfAborted();
       if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
+      if (error instanceof ToolPolicyDenied && error.reason.startsWith('recrawl_domain_circuit_open:')) {
+        lookupFailure = 'profile_circuit_open';
+        return undefined;
+      }
       const message = error instanceof Error ? error.message : '';
       const status = /^companies-house (\d{3}):/u.exec(message)?.[1];
       lookupFailure = error instanceof WebsiteDeadline || (error instanceof Error && error.name === 'TimeoutError')

@@ -1,3 +1,4 @@
+import { duplicateBuyerWhere, lockBuyerProjection } from '../lead/lead-query-hygiene';
 import { createHash } from 'node:crypto';
 import { recoveryEventId, recoveryLead, recoverySnapshot } from './website-recovery-rejudge';
 import { readCustomerCommand } from './customer-command.repository';
@@ -289,6 +290,14 @@ async function refreshWebsiteProfileStep(
   });
 }
 
+async function mergedWhileQueued(tx: Prisma.TransactionClient, input: RejudgeCompanyActivityInput) {
+  return tx.lead.findFirst({
+    where: { workspaceId: input.workspaceId, icpId: input.icpId, canonicalCompanyId: input.companyId,
+      ...duplicateBuyerWhere() },
+    select: { id: true },
+  });
+}
+
 // Re-read under the same policy and row locks as the write. The user can reject
 // while the workflow is queued or while the model is running.
 async function recoveryStillCurrent(tx: Prisma.TransactionClient, input: RejudgeCompanyActivityInput) {
@@ -315,6 +324,8 @@ async function applyL0BlockPreservingHumanDecisions(
   return prisma.withWorkspace(input.workspaceId, async (tx) => {
     const previous = websiteRecovery ? await recoveryStillCurrent(tx, input) : null;
     if (websiteRecovery && !previous) return { leadUpdated: false };
+    const projection = await lockBuyerProjection(tx, input.workspaceId, input.icpId, input.companyId);
+    if (projection.duplicate) return { leadUpdated: false };
     const leadRepo = tx.lead as
       | { updateMany?: (args: unknown) => Promise<{ count?: number } | undefined> }
       | undefined;
@@ -329,6 +340,7 @@ async function applyL0BlockPreservingHumanDecisions(
       data: {
         fitVerdict: 'mismatch',
         fitReasons: {
+          ...projection.metadata,
           source: 'l0_gate',
           gateId: blocked.gateId,
           reasonCode: blocked.reasonCode,
@@ -347,11 +359,6 @@ async function applyL0BlockPreservingHumanDecisions(
 }
 
 export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
-  const mayUse = (workspaceId: string, companyId: string): Promise<boolean> =>
-    deps.prisma.withWorkspace(workspaceId, (tx) =>
-      companyMayUseExternalProcessing(tx, workspaceId, companyId),
-    );
-
   return {
     async rejudgeCompanyOnce(input: RejudgeCompanyActivityInput): Promise<RejudgeCompanyOutcome> {
       const command = await readCustomerCommand(deps.prisma, input, 'LeadRejudgeRequested');
@@ -374,7 +381,9 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
         ? deps.prisma.withWorkspace(input.workspaceId, async (tx) =>
           await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
           (await recoveryLead(tx, input)).reason === 'eligible')
-        : mayUse(input.workspaceId, input.companyId);
+        : deps.prisma.withWorkspace(input.workspaceId, async tx =>
+          !await mergedWhileQueued(tx, input) &&
+          companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId));
       if (!(await authorizeCompany())) {
         return emptyOutcome();
       }
@@ -478,10 +487,12 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
         const committed = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
           const previous = websiteRecovery ? await recoveryStillCurrent(tx, input) : null;
           if (websiteRecovery && !previous) return null;
+          const projection = await lockBuyerProjection(tx, input.workspaceId, input.icpId, input.companyId);
+          if (projection.duplicate) return null;
           // 2) Do NOT pass runId to persistJudgmentRecordInTransaction -> run_id = NULL (avoids discovery_run FK violation).
           await persistJudgmentRecordInTransaction(tx, input.icpId, judgment);
           // upsertLeadFit only writes fitVerdict / fitReasons / version on update, preserving human QUALIFIED/CONTACTED/CONVERTED status & queue.
-          await upsertLeadFit(tx, input.workspaceId, input.icpId, input.companyId, judgment);
+          await upsertLeadFit(tx, input.workspaceId, input.icpId, input.companyId, judgment, projection);
           return previous ? { verdictChanged: previous.fitVerdict !== judgment.verdict } : {};
         });
         if (!committed) return emptyOutcome({ refreshedProfile, viesMatched });

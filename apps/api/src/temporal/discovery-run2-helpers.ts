@@ -25,7 +25,7 @@ export async function mergeRun2JudgedCompanyIds(
   if (typeof reader?.findMany === 'function') {
     const jobs = await reader.findMany({
       where: options.deepMatchOnly
-        ? { runId, verdictDeep: 'match' }
+        ? { runId, verdictDeep: 'match', OR: [{ lastErrorCode: null }, { lastErrorCode: { not: 'L1_DUPLICATE_BUYER' } }] }
         : { runId, OR: [{ verdictQuick: { not: null } }, { verdictDeep: { not: null } }] },
       select: { canonicalCompanyId: true },
     });

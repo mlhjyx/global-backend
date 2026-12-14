@@ -1,3 +1,4 @@
+import { REPRESENTATIVE_LEAD_SQL } from '../lead/lead-query-hygiene';
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { marketRunJoin, sourceYieldMarkets } from './source-yield-markets';
@@ -296,6 +297,7 @@ export async function loadFinalLeadAlignedSourceYields(
        AND l.canonical_company_id = fs.canonical_company_id
        AND (${scope.icpId ?? null}::uuid IS NULL OR l.icp_id = ${scope.icpId ?? null}::uuid)
        AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+       AND ${REPRESENTATIVE_LEAD_SQL}
        AND (l.queue = 'recommended' OR l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED'))
       GROUP BY fs.provider_key
     )
@@ -1115,6 +1117,7 @@ export async function loadBanditSourceYieldArms(
       SELECT fs.provider_key, COUNT(DISTINCT l.canonical_company_id)::bigint AS matched_companies
       FROM exclusive_source fs JOIN lead l ON l.workspace_id = ${scope.workspaceId}::uuid AND l.canonical_company_id = fs.canonical_company_id
         AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+        AND ${REPRESENTATIVE_LEAD_SQL}
         AND (l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED') OR (
           l.fit_verdict = 'match' AND EXISTS (
             SELECT 1 FROM field_evidence fe
@@ -1187,6 +1190,7 @@ export async function loadBanditSourceYieldArms(
       WHERE l.workspace_id = ${scope.workspaceId}::uuid
         AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid)
         AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+        AND ${REPRESENTATIVE_LEAD_SQL}
         AND (l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED') OR (
           l.fit_verdict = 'match' AND EXISTS (
             SELECT 1 FROM field_evidence fe
