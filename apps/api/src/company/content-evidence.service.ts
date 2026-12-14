@@ -477,6 +477,9 @@ export class ContentEvidenceService {
         }
 
         const normType = claim.type.trim().toLowerCase();
+        if (normType === 'manual_spot_check') {
+          return { inScope: false, offeringId: null };
+        }
         if (COMPANY_WIDE_CLAIM_TYPES.has(normType)) {
           return { inScope: true, offeringId: null };
         }

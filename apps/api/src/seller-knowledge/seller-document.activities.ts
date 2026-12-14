@@ -6,7 +6,8 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import { chunkMarkdown } from '../common/chunker';
-import type { CatalogPage } from '../common/catalog-page';
+import type { CatalogOutput, CatalogPage } from '../common/catalog-page';
+import { getTask } from '../ai-tasks/task-registry';
 import {
   withDocument,
   newMetrics,
@@ -17,11 +18,14 @@ import {
 } from '../common/document-reader';
 import { readOffice } from '../common/office-reader';
 import {
+  buildCatalogPageCacheChunk,
   buildCatalogSegmentArtifacts,
   mergeCatalogMeta,
-  readStageProductRows,
+  readCatalogPageCache,
+  readStageCatalogData,
   type CatalogDraftSpec,
   type CatalogMetaSummary,
+  type CatalogPageCacheEntry,
 } from './catalog-drafts';
 import type { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import type { SellerDocumentsStorage } from './seller-documents.storage';
@@ -181,6 +185,7 @@ function mergePreviousMetrics(metrics: Metrics, previous: Record<string, unknown
   }
   for (const k of [
     'visionPages',
+    'cachedVisionPages',
     'failedPages',
     'skippedVisionPages',
     'reviewPages',
@@ -382,6 +387,19 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         `);
     });
   }
+  async function loadDocumentPageCache(
+    workspaceId: string,
+    documentId: string,
+    promptVersion: string,
+  ): Promise<Map<string, CatalogPageCacheEntry>> {
+    const existingChunks = await deps.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.sellerDocumentChunk.findMany({
+        where: { workspaceId, documentId },
+        select: { meta: true },
+      }),
+    );
+    return readCatalogPageCache(existingChunks, promptVersion);
+  }
   async function parseSegment(
     input: SellerDocumentIngestInput,
     key: string,
@@ -390,6 +408,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     metrics: Metrics,
     signal?: AbortSignal,
     lease?: string,
+    pageCache?: ReadonlyMap<string, CatalogOutput>,
   ): Promise<{
     markdown: string;
     catalog?: CatalogPage[];
@@ -424,12 +443,15 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         const markdown = await readPages(file, start, parsedPages, {
           ...options,
           catalog,
+          ...(pageCache && pageCache.size > 0 ? { pageCache } : {}),
           progress: async () => {
             const completed = start - 1 + ++done - metrics.failedPages.length;
             if (!lease) {
               await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
                 tx.$executeRaw(Prisma.sql`
-            UPDATE seller_document SET parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) ||
+            UPDATE seller_document SET
+              lease_until = now() + interval '10 minutes',
+              parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) ||
               ${JSON.stringify({ totalPages, completedPages: completed, fullParsePending: true })}::jsonb
             WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
               AND company_id = ${input.companyId}::uuid AND status = 'ready' AND deleted_at IS NULL
@@ -750,9 +772,26 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         const metrics = newMetrics();
         pulse('parse');
         await recordStage(input, leaseToken, 'parse');
+        const promptVersion = getTask('seller_document.analyze')?.promptVersion ?? 'prompt-v4';
+        const priorCacheEntries =
+          row.mime === 'application/pdf'
+            ? await loadDocumentPageCache(input.workspaceId, input.documentId, promptVersion)
+            : new Map<string, CatalogPageCacheEntry>();
+        const pageCacheMap = new Map<string, CatalogOutput>(
+          [...priorCacheEntries.entries()].map(([sha, entry]) => [sha, entry.output]),
+        );
         let parsed;
         try {
-          parsed = await parseSegment(input, row.object_key, row.mime, 1, metrics, signal, leaseToken);
+          parsed = await parseSegment(
+            input,
+            row.object_key,
+            row.mime,
+            1,
+            metrics,
+            signal,
+            leaseToken,
+            pageCacheMap,
+          );
         } catch (error) {
           signal?.throwIfAborted();
           const invalid = error instanceof InvalidDocument;
@@ -786,12 +825,26 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               metrics,
             })
           : undefined;
-        const unembeddedChunks = catalogArtifacts
+        const baseUnembedded = catalogArtifacts
           ? [
               ...catalogArtifacts.citationChunks,
               ...(catalogArtifacts.stageChunk ? [catalogArtifacts.stageChunk] : []),
             ]
           : [];
+        const pageCacheChunk =
+          parsed.catalog
+            ? buildCatalogPageCacheChunk({
+                pages: parsed.catalog,
+                failedPages: metrics.failedPages,
+                preservedEntries: priorCacheEntries,
+                promptVersion,
+                seq: chunks.length + baseUnembedded.length,
+              })
+            : undefined;
+        const unembeddedChunks = [
+          ...baseUnembedded,
+          ...(pageCacheChunk ? [pageCacheChunk] : []),
+        ];
         const totalPersistedChunks = chunks.length + unembeddedChunks.length;
         if (!totalPersistedChunks && !parsed.tailPagesPending) {
           const failed = await fail(input, leaseToken, attempt, 'DOCUMENT_NO_CONTENT', {
@@ -824,12 +877,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           fullParsePending: parsed.tailPagesPending,
           ...compactMetricsForMeta(metrics),
           ...(catalogArtifacts ? { catalog: catalogArtifacts.meta } : {}),
-          visionUsed: metrics.visionPages.length > 0,
+          visionUsed: metrics.visionPages.length > 0 || metrics.cachedVisionPages.length > 0,
           completedPages: parsed.parsedPages - metrics.failedPages.length,
           started,
           extractionPending: true,
         };
         const persistStarted = Date.now();
+        const nextTailLeaseUntil = parsed.tailPagesPending ? new Date(Date.now() + 10 * 60_000) : null;
         const published = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
@@ -842,7 +896,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                   "processing_stage" = NULL,
                   "processing_error_code" = NULL,
                   "lease_token" = NULL,
-                  "lease_until" = NULL,
+                  "lease_until" = ${nextTailLeaseUntil},
                   "retry_at" = NULL,
                   "updated_at" = now()
               WHERE "id" = ${input.documentId}::uuid
@@ -982,6 +1036,39 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         ? setInterval(() => activity.heartbeat({ documentId: input.documentId, stage }), HEARTBEAT_INTERVAL_MS)
         : undefined;
       heartbeatTimer?.unref();
+      const tailLeaseRenewal = activity
+        ? setInterval(() => {
+            if (!signal?.aborted) {
+              void deps.prisma
+                .withWorkspace(input.workspaceId, (tx) =>
+                  tx.$executeRaw(Prisma.sql`
+                    UPDATE "seller_document"
+                    SET "lease_until" = now() + interval '10 minutes', "updated_at" = now()
+                    WHERE "id" = ${input.documentId}::uuid
+                      AND "workspace_id" = ${input.workspaceId}::uuid
+                      AND "status" = 'ready'
+                      AND "deleted_at" IS NULL
+                  `),
+                )
+                .catch(() => undefined);
+            }
+          }, 120_000)
+        : undefined;
+      tailLeaseRenewal?.unref();
+      const releaseTailLease = async () => {
+        await deps.prisma
+          .withWorkspace(input.workspaceId, (tx) =>
+            tx.$executeRaw(Prisma.sql`
+              UPDATE "seller_document"
+              SET "lease_token" = NULL, "lease_until" = NULL, "updated_at" = now()
+              WHERE "id" = ${input.documentId}::uuid
+                AND "workspace_id" = ${input.workspaceId}::uuid
+                AND "status" = 'ready'
+                AND "deleted_at" IS NULL
+            `),
+          )
+          .catch(() => undefined);
+      };
       try {
         const doc = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
           tx.sellerDocument.findFirst({
@@ -1003,6 +1090,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           }),
         );
         if (!doc || doc.mime !== 'application/pdf') {
+          await releaseTailLease();
           return { documentId: input.documentId, appendedChunks: 0, parsedPages: input.startPage - 1, partial: false };
         }
         const previous = (doc.parsedMeta ?? {}) as Record<string, unknown>;
@@ -1034,7 +1122,21 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         const started = restart || typeof previous.started !== 'number' ? Date.now() : previous.started;
         const segmentStarted = Date.now();
         const filename = resolveDocumentFilename(input.documentId, doc.filename, doc.mime);
-        const segment = await parseSegment(input, doc.objectKey, doc.mime, input.startPage, metrics, signal);
+        const promptVersion = getTask('seller_document.analyze')?.promptVersion ?? 'prompt-v4';
+        const priorCacheEntries = await loadDocumentPageCache(input.workspaceId, input.documentId, promptVersion);
+        const pageCacheMap = new Map<string, CatalogOutput>(
+          [...priorCacheEntries.entries()].map(([sha, entry]) => [sha, entry.output]),
+        );
+        const segment = await parseSegment(
+          input,
+          doc.objectKey,
+          doc.mime,
+          input.startPage,
+          metrics,
+          signal,
+          undefined,
+          pageCacheMap,
+        );
         const lastParsedPage = segment.parsedPages;
         const isFinalSegment =
           !segment.tailPagesPending || lastParsedPage >= (input.resumePage ?? 1) + MAX_PDF_PAGES_PER_RUN - 1;
@@ -1052,36 +1154,39 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             fullParsePending: false,
             tailParsePartial: true,
           });
+          await releaseTailLease();
           return { documentId: input.documentId, appendedChunks: 0, parsedPages: lastParsedPage, partial: true };
         }
         pulse('tail_merge');
-        const { baseSeq, priorChunkCount, priorStageRows } = await deps.prisma.withWorkspace(
-          input.workspaceId,
-          async (tx) => {
-            const agg = await tx.sellerDocumentChunk.aggregate({
-              where: { documentId: input.documentId },
-              _max: { seq: true },
-              _count: { _all: true },
+        const { baseSeq, priorChunkCount, priorStageRows, priorPageLayers } = restart
+          ? { baseSeq: 0, priorChunkCount: 0, priorStageRows: [], priorPageLayers: {} as Record<string, string> }
+          : await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+              const agg = await tx.sellerDocumentChunk.aggregate({
+                where: { documentId: input.documentId },
+                _max: { seq: true },
+                _count: { _all: true },
+              });
+              const stageChunks =
+                segment.catalog && isFinalSegment
+                  ? await tx.sellerDocumentChunk.findMany({
+                      where: { workspaceId: input.workspaceId, documentId: input.documentId },
+                      select: { meta: true },
+                    })
+                  : [];
+              const staged = readStageCatalogData(stageChunks, effectiveRunId);
+              return {
+                baseSeq: (agg._max.seq ?? -1) + 1,
+                priorChunkCount: agg._count._all ?? 0,
+                priorStageRows: staged.productRows,
+                priorPageLayers: staged.pageLayers,
+              };
             });
-            const stageChunks =
-              segment.catalog && isFinalSegment
-                ? await tx.sellerDocumentChunk.findMany({
-                    where: { workspaceId: input.workspaceId, documentId: input.documentId },
-                    select: { meta: true },
-                  })
-                : [];
-            return {
-              baseSeq: (agg._max.seq ?? -1) + 1,
-              priorChunkCount: agg._count._all ?? 0,
-              priorStageRows: readStageProductRows(stageChunks, effectiveRunId),
-            };
-          },
-        );
 
         const catalogArtifacts = segment.catalog
           ? buildCatalogSegmentArtifacts({
               pages: segment.catalog,
               priorProductRows: priorStageRows,
+              priorPageLayers,
               includeProducts: isFinalSegment,
               runId: effectiveRunId,
               segmentStart: input.startPage,
@@ -1090,19 +1195,49 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               metrics,
             })
           : undefined;
-        const unembeddedTailChunks = catalogArtifacts
+        const baseUnembeddedTail = catalogArtifacts
           ? [
               ...catalogArtifacts.citationChunks,
               ...(catalogArtifacts.stageChunk ? [catalogArtifacts.stageChunk] : []),
             ]
           : [];
+        // On restart, carry forward cached entries for all pages (including > parsedPages) so later segments also hit cache.
+        // On non-restart tail segments, only persist newly parsed uncached pages to avoid duplicating cache chunks.
+        const newUncachedPages = (segment.catalog ?? []).filter((p) => !priorCacheEntries.has(p.sha256));
+        const pageCacheChunk = segment.catalog
+          ? buildCatalogPageCacheChunk({
+              pages: restart ? segment.catalog : newUncachedPages,
+              failedPages: metrics.failedPages,
+              ...(restart ? { preservedEntries: priorCacheEntries } : {}),
+              promptVersion,
+              seq: baseSeq + rawTailChunks.length + baseUnembeddedTail.length,
+            })
+          : undefined;
+        const unembeddedTailChunks = [
+          ...baseUnembeddedTail,
+          ...(pageCacheChunk ? [pageCacheChunk] : []),
+        ];
 
         pulse('tail_persist');
         const appendedSeqs: number[] = [];
         const persistStarted = Date.now();
+        const nextTailLeaseUntil = isFinalSegment ? null : new Date(Date.now() + 10 * 60_000);
         const persistedTail = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
+            const locked = await tx.$queryRaw<Array<{ parse_revision: number | null; chunk_count: number }>>(Prisma.sql`
+              SELECT "parse_revision", "chunk_count"
+              FROM "seller_document"
+              WHERE "id" = ${input.documentId}::uuid
+                AND "workspace_id" = ${input.workspaceId}::uuid
+                AND "status" = 'ready'
+                AND "deleted_at" IS NULL
+                AND "parse_revision" IS NOT DISTINCT FROM ${doc.parseRevision}
+                AND "chunk_count" = ${doc.chunkCount}
+              FOR UPDATE
+            `);
+            if (locked.length !== 1) throw new Error('DOCUMENT_SUPERSEDED');
+
             const totalChunks = priorChunkCount + rawTailChunks.length + unembeddedTailChunks.length;
             const prevMeta =
               !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
@@ -1121,7 +1256,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               completedPages: lastParsedPage - metrics.failedPages.length,
               extractionComplete: false,
               extractionPending: true,
-              visionUsed: metrics.visionPages.length > 0,
+              visionUsed: metrics.visionPages.length > 0 || metrics.cachedVisionPages.length > 0,
               chunks: totalChunks,
               mode: 'full',
               parsedPages: lastParsedPage,
@@ -1130,6 +1265,10 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               nextUnprocessedPage: segment.tailPagesPending ? lastParsedPage + 1 : null,
               tailParsePartial: partial,
             };
+            // On restart (re-parse from page 1), atomically replace ALL old chunks (including old Docling chunks)
+            if (restart) {
+              await tx.sellerDocumentChunk.deleteMany({ where: { documentId: input.documentId } });
+            }
             for (const [index, chunk] of rawTailChunks.entries()) {
               const nextSeq = baseSeq + index;
               appendedSeqs.push(nextSeq);
@@ -1157,11 +1296,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               UPDATE "seller_document"
               SET "chunk_count" = ${totalChunks},
                   "parsed_meta" = ${JSON.stringify(nextMeta)}::jsonb,
+                  "parse_revision" = CASE WHEN ${restart} THEN COALESCE("parse_revision", 0) + 1 ELSE "parse_revision" END,
+                  "lease_token" = CASE WHEN ${isFinalSegment} THEN NULL ELSE "lease_token" END,
+                  "lease_until" = ${nextTailLeaseUntil},
                   "updated_at" = now()
               WHERE "id" = ${input.documentId}::uuid
                 AND "workspace_id" = ${input.workspaceId}::uuid
-                AND "status" = 'ready' AND "deleted_at" IS NULL AND "parse_revision" IS NOT DISTINCT FROM ${doc.parseRevision}
-                AND "chunk_count" = ${doc.chunkCount}
+                AND "status" = 'ready' AND "deleted_at" IS NULL
               RETURNING "parse_revision"
             `);
             if (!rows.length) throw new Error('DOCUMENT_SUPERSEDED');
@@ -1279,13 +1420,22 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               select: { seq: true, meta: true },
             });
             const maxSeq = chunks.reduce((m, c) => Math.max(m, c.seq), -1);
-            return { doc: d, runId: rid, baseSeq: maxSeq + 1, count: chunks.length, rows: readStageProductRows(chunks, rid) };
+            const staged = readStageCatalogData(chunks, rid);
+            return {
+              doc: d,
+              runId: rid,
+              baseSeq: maxSeq + 1,
+              count: chunks.length,
+              rows: staged.productRows,
+              pageLayers: staged.pageLayers,
+            };
           });
           if (docNow && docNow.rows.length > 0 && deps.claims?.createCatalogDrafts) {
             const flushMetrics = newMetrics();
             const flushed = buildCatalogSegmentArtifacts({
               pages: [],
               priorProductRows: docNow.rows,
+              priorPageLayers: docNow.pageLayers,
               includeProducts: true,
               runId: docNow.runId,
               segmentStart: input.startPage,
@@ -1341,8 +1491,10 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           extractionPending: false,
           tailParsePartial: true,
         });
+        await releaseTailLease();
         return { documentId: input.documentId, appendedChunks: 0, parsedPages: input.startPage - 1, partial: true };
       } finally {
+        if (tailLeaseRenewal) clearInterval(tailLeaseRenewal);
         if (heartbeatTimer) clearInterval(heartbeatTimer);
       }
     },

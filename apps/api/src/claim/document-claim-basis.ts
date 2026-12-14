@@ -613,6 +613,7 @@ export async function effectiveApprovedClaimsInTransaction(
       workspaceId: context.workspaceId,
       companyId,
       status: 'APPROVED',
+      type: { not: 'manual_spot_check' },
       ...(selection.claimIds === undefined ? {} : { id: { in: [...selection.claimIds] } }),
       OR: [{ validUntil: null }, { validUntil: { gt: now } }],
     },

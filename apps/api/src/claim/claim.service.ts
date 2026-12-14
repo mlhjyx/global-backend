@@ -208,6 +208,14 @@ export class ClaimService {
       let documentDependency: { referenceId: string; bindingHash: string } | null = null;
       let verificationProof: unknown;
       if (target === 'APPROVED') {
+        if (claim.type === 'manual_spot_check') {
+          throw new BadRequestException({
+            error: {
+              code: 'CLAIM_TYPE_NOT_APPROVABLE',
+              message: 'manual_spot_check is a document-level status, not an approvable fact',
+            },
+          });
+        }
         if (documentClaim) {
           const binding = await loadDocumentClaimBindingInTransaction(
             tx,

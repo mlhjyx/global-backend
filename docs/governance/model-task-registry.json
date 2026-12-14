@@ -125,7 +125,7 @@
     },
     "seller_document.analyze": {
       "promptVersion": "prompt-v4",
-      "promptTemplateHash": "e151298f32ea8704e16ccb0e780b926d3b3a3bd77eeab3f54f6a7bd2d41d65d1",
+      "promptTemplateHash": "93827c2240af38f1b0e495a40da1ca8f1af5202bc7c481bdb3decf3f4d63d333",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",

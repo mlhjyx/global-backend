@@ -189,6 +189,7 @@ export function newMetrics() {
     outputTokens: 0,
     cachedInputTokens: 0,
     visionPages: [] as number[],
+    cachedVisionPages: [] as number[],
     failedPages: [] as number[],
     skippedVisionPages: [] as number[],
     reviewPages: [] as number[],
@@ -210,6 +211,8 @@ export interface ReaderOptions {
   metrics: Metrics;
   webBudget?: { reserve: () => Promise<boolean> };
   catalog?: CatalogPage[];
+  /** Per-page cached outputs keyed by page image sha256 (already scoped to active promptVersion). */
+  pageCache?: ReadonlyMap<string, CatalogOutput>;
   progress?: (page: number) => Promise<void>;
 }
 
@@ -398,6 +401,36 @@ export async function transcribe(
   internal?: { pdfFile?: string },
 ) {
   const { workspaceId, documentId, metrics, gateway, signal } = opts;
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const hasRichTextLayer = text.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
+
+  // Reuse cached per-page vision result keyed by (pageImageSha256, promptVersion) with 0 model calls / $0 cost
+  if (opts.catalog) {
+    const cached = opts.pageCache?.get(sha256);
+    if (cached && cached.topic?.trim()) {
+      metrics.cachedVisionPages.push(page);
+      const summary = [...(cached.summary?.trim() || cached.topic.trim())]
+        .slice(0, 300)
+        .join('')
+        .replace(/<!--/gu, '&lt;!--');
+      opts.catalog.push({
+        ...cached,
+        summary: hasRichTextLayer ? undefined : summary,
+        page,
+        sha256,
+        layer: text,
+      });
+      return (
+        formatDocPageMarker(
+          page,
+          hasRichTextLayer ? { sourceKind: 'text_layer' } : { sourceKind: 'vision_ocr', pageImageSha256: sha256 },
+        ) +
+        '\n' +
+        (hasRichTextLayer ? text : summary)
+      );
+    }
+  }
+
   if (!gateway || !workspaceId) {
     if (opts.webBudget) {
       metrics.skippedVisionPages.push(page);
@@ -405,8 +438,6 @@ export async function transcribe(
     }
     throw new Error('VISION_UNAVAILABLE');
   }
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const hasRichTextLayer = text.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
 
   const attemptVision = async (args: {
     imgBytes: Buffer;
@@ -707,6 +738,15 @@ export async function readPages(file: string, start: number, end: number, opts: 
         }
         const renderedBytes = bytes;
         bytes = undefined;
+        // Fast-path cache hit before waiting for vision semaphore slot
+        if (opts.catalog && opts.pageCache && opts.pageCache.size > 0) {
+          const sha = createHash('sha256').update(renderedBytes).digest('hex');
+          if (opts.pageCache.has(sha)) {
+            const cachedOut = await transcribe(renderedBytes, page, text, opts, { pdfFile: file });
+            await opts.progress?.(page);
+            return cachedOut;
+          }
+        }
         return await inDocumentQueue(opts, async () => {
           const v0 = Date.now();
           firstVisionStart = Math.min(firstVisionStart, v0);
@@ -726,10 +766,16 @@ export async function readPages(file: string, start: number, end: number, opts: 
         opts.signal?.throwIfAborted();
         if ((error as { code?: unknown })?.code === 'TENANT_CONCURRENCY_TIMEOUT') {
           opts.metrics.failedPages.push(page);
+          if (opts.catalog && !opts.metrics.manualSpotCheckPages.includes(page)) {
+            opts.metrics.manualSpotCheckPages.push(page);
+          }
           opts.metrics.pageFailures[page] = 'queue_timeout';
           return text ? marker + '\n' + text : '';
         }
         opts.metrics.failedPages.push(page);
+        if (opts.catalog && !opts.metrics.manualSpotCheckPages.includes(page)) {
+          opts.metrics.manualSpotCheckPages.push(page);
+        }
         opts.metrics.pageFailures[page] ??= 'read_or_render';
         await opts.progress?.(page);
         return text ? marker + '\n' + text : '';

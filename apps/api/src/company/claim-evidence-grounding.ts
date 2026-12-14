@@ -3196,6 +3196,7 @@ const FLAT_LINE_QUANTITY_DEPS: FlatLineQuantityDeps = {
   extractModelCodes,
   isModelNumber,
   isPrecededByClassifierForAsciiSpace,
+  parseHeaderUnits,
 };
 
 const FLAT_TABLE_VERIFY_DEPS: FlatTableVerifyDeps = {

@@ -830,15 +830,101 @@ export class SellerDocumentsService {
   async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
     const row = await this.get(ctx, documentId);
     if (row.status === 'ready' && row.mime === 'application/pdf') {
-      const meta = row.parsedMeta as Record<string,unknown> | null;
-      const next = meta?.nextUnprocessedPage;
-      const resumePage = typeof next === 'number' && Number.isSafeInteger(next) && next > 1 ? next : 1;
-      await this.launcher.launchIngest({workspaceId:ctx.workspaceId,companyId:row.companyId,documentId,resumePage});
-      return row;
+      const claimResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+        const locked = await tx.$queryRaw<
+          Array<{
+            id: string;
+            status: string;
+            mime: string;
+            company_id: string;
+            lease_until: Date | null;
+            parsed_meta: unknown;
+            updated_at: Date;
+          }>
+        >(Prisma.sql`
+          SELECT "id", "status", "mime", "company_id", "lease_until", "parsed_meta", "updated_at"
+          FROM "seller_document"
+          WHERE "id" = ${documentId}::uuid
+            AND "workspace_id" = ${ctx.workspaceId}::uuid
+            AND "deleted_at" IS NULL
+          FOR UPDATE
+        `);
+        if (locked.length !== 1) {
+          throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
+        }
+        const cur = locked[0]!;
+        if (cur.status !== 'ready' || cur.mime !== 'application/pdf') {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
+          });
+        }
+        const now = Date.now();
+        const meta =
+          cur.parsed_meta && typeof cur.parsed_meta === 'object' && !Array.isArray(cur.parsed_meta)
+            ? (cur.parsed_meta as Record<string, unknown>)
+            : null;
+        const activeLease = Boolean(cur.lease_until && cur.lease_until.getTime() > now);
+        const activeTailFallback =
+          meta?.fullParsePending === true && !cur.lease_until && cur.updated_at.getTime() > now - 10 * 60_000;
+        if (activeLease || activeTailFallback) {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
+          });
+        }
+        const next = meta?.nextUnprocessedPage;
+        const resumePage = typeof next === 'number' && Number.isSafeInteger(next) && next > 1 ? next : 1;
+        const reparseLeaseToken = randomUUID();
+        const leaseUntil = new Date(now + 10 * 60_000);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "seller_document"
+          SET "lease_token" = ${reparseLeaseToken},
+              "lease_until" = ${leaseUntil},
+              "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":true}'::jsonb,
+              "updated_at" = now()
+          WHERE "id" = ${documentId}::uuid
+            AND "workspace_id" = ${ctx.workspaceId}::uuid
+            AND "status" = 'ready'
+            AND "deleted_at" IS NULL
+        `);
+        const updatedRow = await tx.sellerDocument.findFirstOrThrow({
+          where: { id: documentId, workspaceId: ctx.workspaceId, deletedAt: null },
+        });
+        return { updatedRow, resumePage, reparseLeaseToken, companyId: cur.company_id };
+      });
+      try {
+        await this.launcher.launchIngest({
+          workspaceId: ctx.workspaceId,
+          companyId: claimResult.companyId,
+          documentId,
+          resumePage: claimResult.resumePage,
+        });
+      } catch (error) {
+        await this.prisma
+          .withWorkspace(ctx.workspaceId, (tx) =>
+            tx.$executeRaw(Prisma.sql`
+              UPDATE "seller_document"
+              SET "lease_token" = NULL,
+                  "lease_until" = NULL,
+                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":false}'::jsonb,
+                  "updated_at" = now()
+              WHERE "id" = ${documentId}::uuid
+                AND "workspace_id" = ${ctx.workspaceId}::uuid
+                AND "lease_token" = ${claimResult.reparseLeaseToken}
+            `),
+          )
+          .catch(() => undefined);
+        throw error;
+      }
+      return claimResult.updatedRow;
     }
     const expiredProcessing =
       row.status === 'processing' &&
       (!row.leaseUntil || row.leaseUntil.getTime() <= Date.now());
+    if (row.status === 'processing' && !expiredProcessing) {
+      throw new ConflictException({
+        error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
+      });
+    }
     if (row.status !== 'failed_terminal' && row.status !== 'queued' && !expiredProcessing) {
       throw new ConflictException({
         error: { code: 'SELLER_DOCUMENT_NOT_RETRYABLE', message: '只有失败、排队中或租约过期的资料可以重试' },

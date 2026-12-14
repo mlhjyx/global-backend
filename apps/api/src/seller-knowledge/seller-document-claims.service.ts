@@ -690,7 +690,18 @@ export class SellerDocumentClaimsService {
         select: { documentId: true, seq: true, text: true, meta: true },
       });
       const existing = await tx.claim.findMany({
-        where: { workspaceId: ctx.workspaceId, companyId, documentClaimEvidence: { some: {} } },
+        where: {
+          workspaceId: ctx.workspaceId,
+          companyId,
+          documentClaimEvidence: {
+            some: {
+              OR: [
+                { documentId: { not: documentId } },
+                { parseRevision: doc.parseRevision! },
+              ],
+            },
+          },
+        },
         select: { type: true, statement: true },
       });
       return {
@@ -709,6 +720,7 @@ export class SellerDocumentClaimsService {
     let duplicates = 0;
 
     for (const spec of draftSpecs) {
+      if (spec.type === 'manual_spot_check') continue;
       const k = dedupKey(spec);
       if (seen.has(k)) {
         duplicates += 1;
@@ -767,7 +779,7 @@ export class SellerDocumentClaimsService {
   }
 
   private parseReference(documentId: string, input: { reference: unknown; type: string; statement: string }): DocumentClaimSourceRef {
-    if (!validDocumentClaimType(input.type)) throw new BadRequestException({
+    if (!validDocumentClaimType(input.type) || input.type === 'manual_spot_check') throw new BadRequestException({
       error: { code: 'INVALID_DOCUMENT_CLAIM_TYPE', message: 'claim type must be 1-50 chars of letters/digits/._:-' },
     });
     if (!validDocumentClaimStatement(input.statement)) throw new BadRequestException({
