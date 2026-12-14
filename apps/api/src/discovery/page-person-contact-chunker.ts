@@ -90,7 +90,7 @@ export interface PageChunkingResult {
 
 export const DEFAULT_PERSON_CONTACT_MAX_CHUNK_CHARS = 3_600;
 export const DEFAULT_PERSON_CONTACT_MAX_BLOCKS_PER_CHUNK = 16;
-const MAX_CHUNKER_HTML_CHARS = 2_500_000;
+const MAX_CHUNKER_HTML_CHARS = 3_000_000;
 /** 防止极端病态超大 DOM 阻塞 Worker 事件循环的安全遍历节点上限（远高于正常真实网页）。 */
 const MAX_CHUNKER_DECOMPOSE_VISITS = 50_000;
 

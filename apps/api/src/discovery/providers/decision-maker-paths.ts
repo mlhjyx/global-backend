@@ -1,4 +1,4 @@
-import { chunkPageHtml } from '../page-person-contact-chunker';
+import { prepareWebsitePage } from './website-page-snapshot';
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { extractHttpFirstPageFromHtml } from '../../adapters/http-first-fetch';
 /**
@@ -45,25 +45,24 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
 
 // Keep a cursor into the assembled text. HTML byte offsets cannot be used to resume decoded text.
 export function peoplePageText(html: string, url: string, markdown = '') {
-  const bounded = html.slice(0, 3_000_000).replace(/[ \t]{128,}/gu, ' ');
-  const visible = stripHtmlToVisibleText(bounded);
-  const sections = new Set<string>();
-  try {
-    const { atomicBlocks } = chunkPageHtml({ pageId: 'page', pageUrl: url, html: bounded });
-    for (const b of atomicBlocks) {
-      if (b.isDocumentFooter || (!b.nameElementTexts?.length && !b.tableHeader &&
-          !b.signalSummary.hasEmail && !b.signalSummary.hasPhoneOrExt && !b.blockKind.includes('json'))) continue;
-      const text = [b.tableHeader, b.verbatimText].filter(Boolean).join('\n');
-      if (!visible.includes(text) || visible.length > 30_000) sections.add(text);
-    }
-  } catch { /* Preserve the original readable page when structured extraction fails. */ }
-  if (visible) sections.add(visible);
-  if (markdown && !visible.includes(markdown)) sections.add(markdown);
-  const assembled = [...sections].join('\n\n');
+  const snapshot = prepareWebsitePage(html, url);
+  let assembled = snapshot.renderedText;
+  if (markdown && !assembled.includes(markdown)) {
+    assembled = assembled ? `${assembled}\n\n${markdown}` : markdown;
+  }
+  if (snapshot.truncatedChars > 0) {
+    const extra = markdown && !snapshot.renderedText.includes(markdown) ? markdown.length + 2 : 0;
+    return {
+      text: snapshot.promptText,
+      truncatedChars: snapshot.truncatedChars + extra,
+      ...(snapshot.nextOffset !== undefined ? { nextOffset: snapshot.nextOffset } : {}),
+    };
+  }
+  const truncatedChars = Math.max(0, assembled.length - 30_000);
   return {
     text: assembled.slice(0, 30_000),
-    truncatedChars: Math.max(0, assembled.length - 30_000),
-    ...(assembled.length > 30_000 ? { nextOffset: 30_000 } : {}),
+    truncatedChars,
+    ...(truncatedChars > 0 ? { nextOffset: 30_000 } : {}),
   };
 }
 

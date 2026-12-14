@@ -8,12 +8,14 @@ import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate
 import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
 import { isBusinessRoleMailbox, classifyContactEmail } from '../contact-classifier';
 import type { CompanyChannelInput } from '../company-contact-channel';
-import { collectWebsitePersonalEmails, extractWebsiteEmailsFromHtml } from './website-mailbox';
+import { collectWebsitePersonalEmails } from './website-mailbox';
+import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
 import {
   ExtractedPerson,
+  type ExtractedWebsitePageMetadata,
   extractPeopleFromPage,
   looksLikeOrganizationName,
 } from './contact-extraction';
@@ -76,6 +78,7 @@ import {
   type BreakerDomainBlockReason,
 } from '../source-domain-health';
 import {
+  type CompanyProcurementEvidenceInput,
   ContactDiscoveryAdapter,
   ContactDiscoveryContext,
   ContactDiscoveryResult,
@@ -206,10 +209,17 @@ export function sameRegistrableHost(a: string, b: string): boolean {
 /** 人物页优先级打分（纯函数，可测）：岗位与组织图优先，0 表示无人物页信号。 */
 export function scorePeoplePageUrl(url: string, label = '', targetRoles: readonly string[] = []): number {
   if (isStatutoryDisclosurePageUrl(url)) return 100;
+  let parsed: URL;
   let segments: string[];
   try {
-    segments = new URL(url, 'https://company.invalid').pathname.split('/').filter(Boolean).map(segment =>
-      decodeURIComponent(segment).replace(/\.(?:html?|php|aspx?)$/iu, '').replace(/[-_]+/gu, ' ').toLowerCase());
+    parsed = new URL(url, 'https://company.invalid');
+    segments = parsed.pathname.split('/').filter(Boolean).map((segment) =>
+      decodeURIComponent(segment)
+        .replace(/\.(?:html?|php|aspx?)$/iu, '')
+        .replace(/([a-z\p{Ll}])([A-Z\p{Lu}])/gu, '$1 $2')
+        .replace(/[-_]+/gu, ' ')
+        .toLowerCase(),
+    );
   } catch { return 0; }
   if (segments.some(segment => /^(?:products?|product categor(?:y|ies)|catalog(?:ue)?|collections?|shop|services?|industries|careers?|privacy)$/u.test(segment))) return 0;
   const texts = [segments.at(-1) ?? '', label.replace(/\s+/gu, ' ').trim()];
@@ -218,13 +228,27 @@ export function scorePeoplePageUrl(url: string, label = '', targetRoles: readonl
     return !targetRoles.length || targetRoles.some(t => classifyContactBuyingRole(t).department === 'procurement' ||
       /procurement|purchas|sourcing|采购/iu.test(t)) ? 110 : 86;
   }
-  if (texts.some(t => /^(?:org(?:ani[sz]ation(?:al)?)? chart|organigramm(?:a(?: aziendale)?|e)?|組織図)$/iu.test(t))) return 105;
-  if (texts.some(t => /^(?:contact info|contacts|yhteyshenkilöt|yhteyshenkilot|leadershipteam|operations)$/iu.test(t))) return 81;
+  if (texts.some(t => /\b(?:org(?:ani[sz]ation(?:al)?)?\s*chart|organigramm\p{L}*)\b|组织图|組織図/iu.test(t))) return 105;
+  if (texts.some(t => /^(?:contact info(?:rmation)?|contacts|contact persons?|yhteyshenkil[öo]t)$/iu.test(t))) return 81;
+  if (texts.some(t => /^(?:operations|operating|supply chain)$/iu.test(t))) {
+    const hasContactOrCompanyParent = segments.slice(0, -1).some((s) =>
+      /^(?:contact(?:s| us)?|kontakt|contatti|contacto|contato|team|people|company|about(?: us)?|unternehmen|azienda)$/iu.test(s),
+    );
+    const wantsOps = targetRoles.some((t) => {
+      const dept = classifyContactBuyingRole(t).department;
+      return dept === 'procurement' || dept === 'operations' || dept === 'engineering' ||
+        /operation|supply|purchas|procure|manufactur|采购|生产|运营/iu.test(t);
+    });
+    return wantsOps || hasContactOrCompanyParent ? 81 : 0;
+  }
   if (texts.some(t => /^(?:engineering|technical (?:team|contacts?))$/iu.test(t)) &&
       targetRoles.some(t => /engineering|technical|技术/iu.test(t))) return 106;
   const base = PEOPLE_PATTERNS.find(({ re }) => texts.some(text => re.test(text)))?.w ?? 0;
   if (base) return base;
-  return /^(?:en|english)$/iu.test(texts[1]!) && /(?:\/en\/?$|[?]lang=en$)/iu.test(url) ? 45 : 0;
+  const isEnglishSwitch =
+    parsed.searchParams.get('lang')?.toLowerCase() === 'en' ||
+    /\/en\/?$/iu.test(parsed.pathname);
+  return /^(?:en|english)$/iu.test(texts[1]!) && isEnglishSwitch ? 45 : 0;
 }
 
 
@@ -232,9 +256,12 @@ export interface DecisionMakerContact {
   pageBinding?: import('../provider-contract').WebsitePageBinding;
   affiliationStatus?: import('../contact-provenance').ContactAffiliationStatus;
   sourcePublishedAt?: string;
+  appointedOn?: string;
+  modelSource?: ExtractedPerson;
   fullName: string;
   title?: string;
   email?: string;
+  additionalEmails?: readonly string[];
   emailSourcePage?: string;
   phone?: string;
   phoneType?: ContactPhoneType;
@@ -338,6 +365,7 @@ export class DecisionMakerProvider {
         claimedChannelKeys: Set<string>;
         publishedNumbers: PublishedNumberWriteInput[];
         companyChannels?: CompanyChannelInput[];
+        companyEvidence?: CompanyProcurementEvidenceInput[];
         diagnostics: Record<string, number>;
       };
     },
@@ -639,7 +667,10 @@ export class DecisionMakerProvider {
           diagnostics.people_text_truncated_chars = (diagnostics.people_text_truncated_chars ?? 0) + fetched.truncatedChars;
           diagnostics.people_text_next_offset = fetched.nextOffset ?? fetched.text.length;
         }
-        const people = await this.extract(sourceUrl, fetched.text, ctx, sellerContext, company);
+        let pageMeta: ExtractedWebsitePageMetadata | undefined;
+        const people = await this.extract(sourceUrl, fetched.text, ctx, sellerContext, company, (meta) => {
+          pageMeta = meta;
+        });
         const subpageKind = /\/(?:contact(?:-us)?|kontakt|contacto|contato|contatti|nous-contacter|iletisim)(?:\/|$|[.?#])/iu.test(
           sourceUrl,
         )
@@ -663,6 +694,8 @@ export class DecisionMakerProvider {
           pageOutcome,
           sellerContext?.personModelCollector?.publishedNumbers,
           sellerContext?.personModelCollector?.companyChannels,
+          sellerContext?.personModelCollector?.companyEvidence,
+          pageMeta,
         );
       }
     } catch (error) {
@@ -689,7 +722,10 @@ export class DecisionMakerProvider {
           : undefined);
       const pageText = resolvedHomeHtml
         ? peoplePageText(resolvedHomeHtml, selection.homeUrl, homeText).text : homeText.slice(0, 30_000);
-      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
+      let homeMeta: ExtractedWebsitePageMetadata | undefined;
+      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company, (meta) => {
+        homeMeta = meta;
+      });
       const homeOutcome = await runPagePersonModel(
         resolvedHomeHtml ?? undefined,
         selection.homeUrl,
@@ -708,6 +744,8 @@ export class DecisionMakerProvider {
         homeOutcome,
         sellerContext?.personModelCollector?.publishedNumbers,
         sellerContext?.personModelCollector?.companyChannels,
+        sellerContext?.personModelCollector?.companyEvidence,
+        homeMeta,
       );
     }
     this.log(
@@ -738,14 +776,12 @@ export class DecisionMakerProvider {
     pageOutcome?: PageContactExtractionOutcome,
     published?: PublishedNumberWriteInput[],
     companyChannels?: CompanyChannelInput[],
+    companyEvidence?: CompanyProcurementEvidenceInput[],
+    pageMeta?: ExtractedWebsitePageMetadata,
   ): void {
     const pagePeople: DecisionMakerContact[] = [];
     const contentHash = createHash('sha256').update(html || text).digest('hex');
 
-    // N2M 红线（取舍 #1/#3）：
-    //  1) 彻底废弃 `deepseek-flash` 纯文本 `p.phone` 与规则 `domCards` 电话/IM 直写；
-    //  2) 人员电话、分机、WhatsApp 与 IM 100% 仅从 `pageOutcome.people`（经模型识别 + R0–R5 核对）挂载；
-    //  3) 使用 Unicode-safe `normEvalName` 与 `hasInPagePersonChannelConflict` 防同名不同人页内强并。
     const outcomeCards: readonly StructuredPersonCard[] = pageOutcome?.people ?? [];
     const cardsByName = new Map<string, Array<{ readonly idx: number; readonly card: StructuredPersonCard }>>();
     for (let idx = 0; idx < outcomeCards.length; idx += 1) {
@@ -770,8 +806,9 @@ export class DecisionMakerProvider {
     );
     const sourceUrl = safePageUrl(sourcePage);
     if (companyChannels && sourceUrl && html && isCompanyWebsitePageUrl(sourcePage, company.domain, verifiedOrigins)) {
-      for (const value of extractWebsiteEmailsFromHtml(html, sourcePage, company.domain)) {
-        if (!isBusinessRoleMailbox(value) || companyChannels.some(c => c.value === value)) continue;
+      const snapshot = prepareWebsitePage(html, sourcePage, company.domain);
+      for (const value of snapshot.allEmails) {
+        if (!isBusinessRoleMailbox(value) || snapshot.anchorConflicts.has(value) || companyChannels.some(c => c.value === value)) continue;
         const { emailType } = classifyContactEmail(value);
         if (emailType === 'personal') continue;
         companyChannels.push({ channel: 'email', value, emailType: emailType === 'other' ? 'role' : emailType,
@@ -782,7 +819,10 @@ export class DecisionMakerProvider {
       const name = p.full_name?.trim();
       if (!name) continue;
       const nameKey = normEvalName(name);
-      const claimedEmail = p.email?.trim().toLowerCase();
+      const modelPersonalEmail = p.channels?.find(
+        (ch) => ch.kind === 'email' && (ch.owner_scope ?? 'personal') === 'personal' && ch.value,
+      )?.value?.trim().toLowerCase();
+      const claimedEmail = p.email?.trim().toLowerCase() ?? modelPersonalEmail;
       const bucket = nameKey ? cardsByName.get(nameKey) : undefined;
       const matchedEntry = bucket?.find(
         (entry) =>
@@ -812,21 +852,23 @@ export class DecisionMakerProvider {
         : undefined;
       const rawTitle = explicitTitle ?? contextTitle;
 
-      // N2M 方式 A：所有电话/分机/WhatsApp/IM 仅从已核对的 `outcomeCard` 挂载（绝不读 deepseek-flash `p.phone`）
+      // N2M 方式 A：所有电话/分机/WhatsApp/IM 从已核对 `outcomeCard` 或 `prompt-v2` 带引文核验的 `modelSource.channels` 挂载
       const primaryPhone = outcomeCard?.phone;
       const primaryPhoneType = outcomeCard?.phone ? outcomeCard.phoneType : undefined;
       const primaryPhoneExt = outcomeCard?.phone ? outcomeCard.phoneExt : undefined;
       const additionalPhones: StructuredPersonPhone[] = [...(outcomeCard?.additionalPhones ?? [])];
+      const hasModelChannelSignal = Boolean(p.channels?.some((ch) => Boolean(ch.value?.trim())));
 
       if (isJunkContactCandidate({
         fullName: name,
         title: rawTitle,
         email,
-        phone: primaryPhone ?? outcomeCard?.whatsapp,
+        phone: primaryPhone ?? outcomeCard?.whatsapp ?? (hasModelChannelSignal ? 'channel' : undefined),
         requireSignalOrTitle: true,
       })) continue;
       if (
         parserVersion !== STATUTORY_PARSER_VERSION &&
+        !p.employment_status &&
         isThirdPartyCompanyAttribution(
           { title: rawTitle, evidence: p.evidence, email: p.email },
           company,
@@ -835,7 +877,9 @@ export class DecisionMakerProvider {
         continue;
       }
       if (matchedEntry) matchedCardIndices.add(matchedEntry.idx);
-      const deterministicRole = classifyContactBuyingRole(rawTitle);
+      const deterministicRole = classifyContactBuyingRole(
+        [rawTitle, p.business_scope].filter(Boolean).join(' '),
+      );
       // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
       const cleanedTitle =
         rawTitle && deterministicRole.track === 'other' && looksLikeOrganizationName(rawTitle)
@@ -853,6 +897,7 @@ export class DecisionMakerProvider {
       const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
       const effectiveDepartment = (agrees && p.department) || deterministicRole.department || undefined;
       pagePeople.push({
+        modelSource: parserVersion === STATUTORY_PARSER_VERSION ? undefined : p,
         fullName: outcomeCard && outcomeCard.fullName.length > name.length ? outcomeCard.fullName : name,
         title: cleanedTitle,
         email,
@@ -992,11 +1037,27 @@ export class DecisionMakerProvider {
             : 'CONFIRMED',
       });
     }
+    const isStatutory = parserVersion === STATUTORY_PARSER_VERSION;
     const bound = bindWebsitePeople(
-      { url: sourcePage, text, html }, pagePeople, company, verifiedOrigins, parserVersion === STATUTORY_PARSER_VERSION, addresses,
+      { url: sourcePage, text, html },
+      pagePeople,
+      company,
+      verifiedOrigins,
+      isStatutory,
+      addresses,
+      {
+        companyChannels,
+        publishedNumbers: published,
+        companyEvidence,
+        companyEntries: pageMeta?.companyEntries,
+        pageUpdatedAt: pageMeta?.pageUpdatedAt,
+        pageUpdatedQuote: pageMeta?.pageUpdatedQuote,
+        sourceType: isStatutory ? 'impressum' : 'team_page',
+        channelSourceType: isStatutory ? 'impressum' : 'contact_page',
+      },
     );
     if (published) retainUnassignedNumbers(published, outcomeCards, bound, sourcePage,
-      parserVersion === STATUTORY_PARSER_VERSION ? 'impressum' : 'team_page');
+      isStatutory ? 'impressum' : 'team_page');
     observations.push(...bound);
   }
 
@@ -1616,12 +1677,14 @@ export class DecisionMakerProvider {
         pageBinding: p.pageBinding,
         affiliationStatus: p.affiliationStatus,
         sourcePublishedAt: p.sourcePublishedAt,
+        ...(p.appointedOn ? { appointedOn: p.appointedOn } : {}),
         externalId: `${p.sourcePage}#${p.fullName.toLowerCase().replace(/\s+/g, '-')}${channelSalt}`,
         fullName: p.fullName,
         title: p.title,
         seniority: p.seniority,
         department: p.department,
         email: p.email,
+        ...(p.additionalEmails?.length ? { additionalEmails: p.additionalEmails } : {}),
         emailSourcePage: p.emailSourcePage,
         phone: p.phone,
         ...(p.phoneType ? { phoneType: p.phoneType } : {}),
@@ -1682,6 +1745,7 @@ export class DecisionMakerProvider {
       offering?: string;
     },
     company?: { domain: string; name?: string },
+    onPageMetadata?: (meta: ExtractedWebsitePageMetadata) => void,
   ): Promise<NonNullable<ExtractedPeople['people']>> {
     try {
       // 与 social_presence 共用的抽取入口（contact-extraction.ts）：prompt 骨架/durable schema
@@ -1699,6 +1763,7 @@ export class DecisionMakerProvider {
         ctx,
         sellerContext,
         this.deps.runtimeTelemetry,
+        onPageMetadata,
       );
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
@@ -1733,6 +1798,7 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
       claimedChannelKeys: new Set<string>(),
       publishedNumbers: [] as PublishedNumberWriteInput[],
       companyChannels: [] as CompanyChannelInput[],
+      companyEvidence: [] as CompanyProcurementEvidenceInput[],
       diagnostics: {} as Record<string, number>,
     };
     const people = await this.inner.findDecisionMakers(
@@ -1760,6 +1826,7 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
       contacts: DecisionMakerProvider.toContactRecords(people),
       costCents: 0,
       ...(personModelCollector.companyChannels.length ? { companyChannels: personModelCollector.companyChannels } : {}),
+      ...(personModelCollector.companyEvidence.length ? { companyEvidence: personModelCollector.companyEvidence } : {}),
       ...(personModelCollector.publishedNumbers.length > 0
         ? { publishedNumbers: personModelCollector.publishedNumbers }
         : {}),

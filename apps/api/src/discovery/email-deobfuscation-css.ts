@@ -588,6 +588,26 @@ function consolidateEmailInTextSegments(
   }
 }
 
+const LEADING_INLINE_LABEL_RE =
+  /^(?:e-?\s*mail(?:\s*address)?|mail|contact|kontakt|contacto|contatti|contato|correo|courriel|adresse)$/iu;
+
+function collectOwnVisibleText(el: Element, hiddenClasses: ReadonlySet<string>, depth = 0): string {
+  if (depth > 12) return '';
+  let out = '';
+  for (const child of Array.from(el.childNodes ?? [])) {
+    if (child.nodeType === 3) {
+      out += child.nodeValue ?? '';
+    } else if (child.nodeType === 1) {
+      const childEl = child as Element;
+      const tag = (childEl.tagName ?? '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') continue;
+      if (isCandidateHiddenDecoy(childEl, hiddenClasses)) continue;
+      out += collectOwnVisibleText(childEl, hiddenClasses, depth + 1);
+    }
+  }
+  return out;
+}
+
 /**
  * 仅在给定容器内的邮箱片段内部剔除内联隐藏干扰字（display:none / visibility:hidden / hidden）
  * 与切分邮箱的 HTML 注释节点。整块隐藏区域绝对保留。
@@ -656,6 +676,29 @@ export function stripInlineHiddenDecoysInContainer(
               pos: visibleCursor,
               text: el.textContent ?? '',
             });
+            continue;
+          }
+          const ownText = (el.textContent ?? '').trim();
+          if ((tag === 'LABEL' && !ownText.includes('@')) || (el.children.length === 0 && LEADING_INLINE_LABEL_RE.test(ownText))) {
+            pushBreak();
+            continue;
+          }
+          // 若子内联容器自身已包含子标签（如嵌套分拆 span 或内含隐藏干扰字）且其自身可见文本
+          // 已经构成完整邮箱，则作为独立 run 边界处理，避免前置兄弟标签（如 <span>Email</span>）无缝粘连。
+          const currentRun = runs[runs.length - 1]!;
+          const prevSeg = currentRun[currentRun.length - 1];
+          const prevGlued =
+            prevSeg?.kind === 'hidden' ||
+            (prevSeg?.kind === 'text' && /[._+-]$/u.test(prevSeg.text));
+          if (
+            !prevGlued &&
+            el.children.length > 0 &&
+            (el.textContent ?? '').includes('@') &&
+            findValidEmailSpans(collectOwnVisibleText(el, hiddenClasses)).length > 0
+          ) {
+            pushBreak();
+            walkInline(el, depth + 1);
+            pushBreak();
             continue;
           }
           walkInline(el, depth + 1);

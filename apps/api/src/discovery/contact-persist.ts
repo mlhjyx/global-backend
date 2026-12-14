@@ -26,6 +26,7 @@ import {
 } from './contact-channel-types';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
+  decryptPii,
   encryptPii,
   blindContactKey,
   blindContactKeyCandidates,
@@ -536,6 +537,14 @@ export async function persistDiscoveredContacts(
   const contacts = args.contacts.filter(c => {
     if (!website || c.emailOcrEvidence) return true;
     const binding = c.pageBinding;
+    if (
+      c.inferredEmail &&
+      (c.affiliationStatus === 'FORMER_SUSPECTED' ||
+        c.affiliationStatus === 'PENDING_VERIFY' ||
+        (binding && (binding.status !== 'CURRENT' || binding.rejected.includes('email'))))
+    ) {
+      return false;
+    }
     const hasPoints = Boolean(c.email || c.phone || c.whatsapp || c.linkedin || c.xing ||
       c.additionalEmails?.length || c.additionalPhones?.length || c.additionalPoints?.length);
     if (!hasPoints && !binding) return true;
@@ -544,8 +553,12 @@ export async function persistDiscoveredContacts(
       isCompanyWebsitePageUrl(c.sourcePage!, locked[0].domain, verifiedOriginsOpt) &&
       (!hasPoints || (binding.status === 'CURRENT' && !!binding.block && c.roleStatus === 'CONFIRMED' &&
         (!c.email || (c.emailSourcePage === c.sourcePage && !!binding.points.email)) &&
-        (!c.phone || !!binding.points.phone) && (!c.whatsapp || !!binding.points.whatsapp) &&
-        (!c.linkedin || !!binding.points.linkedin) && (!c.xing || !!binding.points.xing)));
+        (c.additionalEmails ?? []).every((_, i) => !!binding.points['email' + i]) &&
+        (!c.phone || !!binding.points.phone) &&
+        (c.additionalPhones ?? []).every((_, i) => !!binding.points['phone' + i]) &&
+        (!c.whatsapp || !!binding.points.whatsapp) &&
+        (!c.linkedin || !!binding.points.linkedin) && (!c.xing || !!binding.points.xing) &&
+        (c.additionalPoints ?? []).every((pt, i) => !!binding.points[pt.type + i])));
   });
   skippedInvalid += args.contacts.length - contacts.length;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
@@ -1213,15 +1226,44 @@ export async function persistDiscoveredContacts(
             type: p.type, value: p.value, extension: p.phoneExt, hotline: p.alsoCompanyHotline,
           })),
         };
-        await tx.fieldEvidence.create({ data: {
-          workspaceId: args.workspaceId, entityType: 'contact', entityId: targetContactId,
-          field: 'person.page_binding',
-          value: encryptPii(JSON.stringify(observation), {
-            workspaceId: args.workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
-          }),
-          providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
-          sourceUrl: profileSourceUrl, fetchedAt: observedAt, allowedActions: ['display', 'match'], dataClass: 'red',
-        } });
+        const serializedObs = JSON.stringify(observation);
+        let duplicateBindingEvidence = false;
+        const feDelegate = (tx as { fieldEvidence?: { findFirst?: unknown } }).fieldEvidence;
+        if (typeof feDelegate?.findFirst === 'function') {
+          const latest = await tx.fieldEvidence.findFirst({
+            where: {
+              workspaceId: args.workspaceId,
+              entityType: 'contact',
+              entityId: targetContactId,
+              field: 'person.page_binding',
+              sourceUrl: profileSourceUrl,
+            },
+            orderBy: { fetchedAt: 'desc' },
+            select: { value: true },
+          });
+          if (typeof latest?.value === 'string') {
+            try {
+              const prevPlain = decryptPii(latest.value, {
+                workspaceId: args.workspaceId,
+                purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+              });
+              duplicateBindingEvidence = prevPlain === serializedObs;
+            } catch {
+              duplicateBindingEvidence = false;
+            }
+          }
+        }
+        if (!duplicateBindingEvidence) {
+          await tx.fieldEvidence.create({ data: {
+            workspaceId: args.workspaceId, entityType: 'contact', entityId: targetContactId,
+            field: 'person.page_binding',
+            value: encryptPii(serializedObs, {
+              workspaceId: args.workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+            }),
+            providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
+            sourceUrl: profileSourceUrl, fetchedAt: observedAt, allowedActions: ['display', 'match'], dataClass: 'red',
+          } });
+        }
       }
       const numberPointsForPromotion = points
         .filter((p): p is typeof p & { value: string } => Boolean(p.value) && isNumberChannelKind(p.type))
@@ -1632,8 +1674,18 @@ export async function persistDiscoveredContacts(
         },
       });
     }
-    const inferred = !email && (!effectiveAmbiguous || !!rosterTarget) && c.inferredEmail && args.lawfulBasis
-      ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
+    const inferredAllowed =
+      !binding || (binding.status === 'CURRENT' && !binding.rejected.includes('email'));
+    const inferred =
+      !email &&
+      (!effectiveAmbiguous || !!rosterTarget) &&
+      c.inferredEmail &&
+      args.lawfulBasis &&
+      inferredAllowed &&
+      provenance.affiliationStatus !== 'FORMER_SUSPECTED' &&
+      provenance.affiliationStatus !== 'PENDING_VERIFY'
+        ? canonicalizeSuppressionValue('email', c.inferredEmail)
+        : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
     let storedInference: string | undefined;
     if (inferred && inferredDomain &&

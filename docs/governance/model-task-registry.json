@@ -252,7 +252,7 @@
       "registeredOnly": false
     },
     "contact.find_decision_makers": {
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "promptTemplateHash": "4c204ee330ea8bdc710673df128f104944181d3462885f2576251f13e8454a72",
       "promptSources": [
         "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
@@ -1266,7 +1266,7 @@
       "taskId": "contact.find_decision_makers",
       "name": "contact.find_decision_makers（官网找决策人）",
       "code": "apps/api/src/discovery/providers/decision-maker.provider.ts",
-      "purpose": "从目标公司 Impressum/团队/管理层/联系页抽具名人员、职务、邮箱/电话与购买角色",
+      "purpose": "从目标公司 Impressum/团队/管理层/联系页抽具名人员、任职状态与原句、业务范围/物料组/地点/语言/汇报/任期、带归属与原文片段的渠道以及公司级采购入口",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -1279,7 +1279,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "具名联系人",
@@ -1307,7 +1307,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "具名联系人",

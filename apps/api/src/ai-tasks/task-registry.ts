@@ -583,7 +583,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'contact.find_decision_makers': {
     id: 'contact.find_decision_makers',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     // DecisionMaker/public_web 联系人路径以本契约身份经 Broker 搜索/抓取（收口②）。
     // social.search/social.fetch：社媒索引与档案/直抓层（personalData 独立工具，D1/M2b）；
     // crawl4ai.fetch：官网人物页；http.get：选页回退时抓官网首页原始 HTML
@@ -597,7 +597,15 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     timeoutMs: 120000,
     primaryAttemptTimeoutMs: 30_000,
     description:
-      '从企业的 Impressum/法律声明/团队/管理层/联系页文本里抽取**具名的人**及其职务与联系方式，并按买家委员会角色分类。铁律：只抽取页面文本中**明确出现**且**明确隶属于目标公司本体**的人名/职务/邮箱/电话（员工、管理层或法定代表人），严禁抽取第三方客户证言/案例访谈/合作伙伴引用人物（如客户公司总经理、合作安装商负责人）；禁止编造或推断未写出的邮箱；抽不到就返回空数组。德国 Impressum 依法列 Geschäftsführer（总经理）——优先抽取。给定卖方 ICP 的目标买家角色时，标注每个人是否命中目标角色。所有具名人属个人数据。',
+      '从企业官网或公开档案页直接抽取具名决策人及其任职、业务范围、联系方式与公司级采购入口，全部字段必须忠实于页面原文、严禁编造或跨人拼接。' +
+      '1) 人员按采购、技术选型、生产、质量、管理、销售优先排序，最多返回前 20 位最相关人员（严禁超过 25 人），德国 Impressum 法定 Geschäftsführer 优先；缺失字段直接省略。' +
+      '2) 任职状态 employment_status：current=明确隶属目标公司的现任员工/管理层/法定代表人（现任简历提及“Previously/曾任”等过往经历仍为 current；公司内部物料组如 Electronics Product Group/Purchasing Group 仍属本公司 current）；' +
+      'historical=前任/已离任/退休/封闭过去任期（如 Ex/Former/Ancien/im Ruhestand/元…退任/2018-2023），或仅是带发布日期的任命/入职新闻稿无当前员工页佐证；' +
+      'other_employer=第三方客户证言、合作方、集团或投资者关系页高管未证明直属目标子公司（例如履历描述跨集团 "within <X> Group" 而目标公司名非该集团），或法定代表由另一法人代理（如 represented by X GmbH / vertreten durch Y SE）；' +
+      'unknown=无法确认。employment_quote 摘抄支持该判断的最短连续原文（含姓名与职位）。' +
+      '3) 每个渠道写入 channels[]：owner_scope 严格区分 personal（本人独有直达）/department（部门或多人共用）/switchboard（公司总机）/hotline（公司热线）；' +
+      'quote 必须直接连续摘抄自输入文本（禁止省略号拼接），同时含该人姓名与该渠道原始字符串，严禁跨卡片把他人渠道挂给本人；见 mailto-conflict 不要标 personal。' +
+      '4) 页面明示时提取 business_scope、material_groups、location、languages、reports_to、appointed_at/departed_at/tenure_quote、company_entries（供应商注册门户/采购表单/供应商资质要求/招标公告/部门箱/总机/热线）与 page_updated_at/page_updated_quote。所有具名人属个人数据。',
     outputSchema: closedObject({
       people: {
         ...boundedArray(MAX_CONTACTS_PER_DISCOVERY_ADAPTER, closedObject({
@@ -605,8 +613,37 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           title: boundedString(500, {
             description: '职务原文（如 Geschäftsführer / Head of Production）',
           }),
-          email: boundedString(320, { description: '仅当页面明确出现该人邮箱' }),
-          phone: boundedString(80, { description: '仅当页面明确出现' }),
+          employment_status: boundedString(24, {
+            enum: ['current', 'historical', 'other_employer', 'unknown'],
+            description: '是否现任：current/historical/other_employer/unknown',
+          }),
+          employment_quote: boundedString(400, {
+            description: '支持现任/离任/异主体判断的最短连续原文（含姓名与职位）',
+          }),
+          business_scope: boundedString(240, { description: '负责的业务范围原文' }),
+          material_groups: boundedArray(10, boundedString(100)),
+          location: boundedString(160, { description: '所在地点或分支' }),
+          languages: boundedArray(6, boundedString(40)),
+          reports_to: boundedString(160, { description: '汇报关系或所属层级' }),
+          appointed_at: boundedString(40, { description: '任命或入职日期' }),
+          departed_at: boundedString(40, { description: '离任或退休日期' }),
+          tenure_quote: boundedString(300, { description: '含任命或离任日期的连续原文' }),
+          channels: boundedArray(8, closedObject({
+            kind: boundedString(24, {
+              enum: ['email', 'phone', 'whatsapp', 'linkedin', 'xing', 'other_social'],
+            }),
+            value: boundedString(512, { description: '原始邮箱、电话或链接 URL' }),
+            ext: boundedString(32, { description: '电话分机号（仅明示时填写）' }),
+            owner_scope: boundedString(24, {
+              enum: ['personal', 'department', 'switchboard', 'hotline'],
+              description: '归属：personal/department/switchboard/hotline',
+            }),
+            purpose: boundedString(180, { description: '原文明示用途' }),
+            quote: boundedString(400, { description: '同时含该人姓名与该渠道值的连续原文片段' }),
+          }, ['kind', 'value', 'owner_scope', 'quote'])),
+          email: boundedString(320, { description: '仅社媒页或兼容场景使用；官网页请填 channels' }),
+          phone: boundedString(80, { description: '仅社媒页或兼容场景使用；官网页请填 channels' }),
+          phone_ext: boundedString(32, { description: '分机号' }),
           department: boundedString(80, {
             description: 'management/production/procurement/engineering/sales/finance/other',
           }),
@@ -617,10 +654,31 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
             description: 'decision_maker/economic_buyer/technical_buyer/influencer/user/gatekeeper/unknown',
           }),
           is_target_role: { type: 'boolean', description: '是否命中卖方 ICP 的目标买家角色' },
-          evidence: boundedString(2000, { description: '支持判断的原文片段' }),
+          evidence: boundedString(1200, { description: '支持判断的原文片段' }),
         }, ['full_name'])),
         description: '页面明确出现的具名人员（去重）',
       },
+      company_entries: {
+        ...boundedArray(20, closedObject({
+          kind: boundedString(32, {
+            enum: [
+              'supplier_portal',
+              'procurement_form',
+              'supplier_requirements',
+              'tender_notice',
+              'department_email',
+              'switchboard',
+              'hotline',
+            ],
+          }),
+          value: boundedString(1024, { description: '入口 URL、部门邮箱或总机/热线号码' }),
+          purpose: boundedString(180, { description: '原文明示用途或说明' }),
+          quote: boundedString(400, { description: '含该入口或渠道的连续原文片段' }),
+        }, ['kind', 'value', 'quote'])),
+        description: '公司级采购入口与部门/总机/热线渠道',
+      },
+      page_updated_at: boundedString(40, { description: '页面更新日期（仅页面明示时填写）' }),
+      page_updated_quote: boundedString(240, { description: '含页面更新日期的连续原文片段' }),
     }, ['people']),
     // flash 档，见 ACQUISITION_FLASH_TIER_MODEL。
     model: acquisitionModel('contact.find_decision_makers', ACQUISITION_FLASH_TIER_MODEL),

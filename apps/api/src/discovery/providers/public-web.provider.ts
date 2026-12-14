@@ -12,6 +12,7 @@ import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
 import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
+import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
 import { resolveMx } from 'node:dns/promises';
 import {
@@ -88,7 +89,7 @@ import {
   type PersonChannelComparable,
 } from '../page-person-contact-verifier';
 import { remainingContactSourceBudgetMs } from '../../execution-limits/contact-source-clock';
-import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
+import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import {
   blockSignalToPassiveReResolveTrigger,
   collectVerifiedWebOrigins,
@@ -1997,7 +1998,16 @@ export function buildPublicContacts(
     list.push(comparable);
   };
 
+  const anchorConflictsByPage = new Map<string, ReadonlySet<string>>();
+  for (const page of mergedPages) {
+    if (page.html) {
+      anchorConflictsByPage.set(page.url, prepareWebsitePage(page.html, page.url, companyDomain).anchorConflicts);
+    }
+  }
+
   for (const item of validEntries) {
+    const conflicts = anchorConflictsByPage.get(item.rawSourceUrl);
+    if (conflicts?.has(item.email.toLowerCase())) continue;
     const matched =
       matchWebsitePersonalEmailWithIndex({
         email: item.email,
@@ -2269,7 +2279,7 @@ export function buildPublicContacts(
 
   const bound = mergedPages.flatMap(page => {
     const records = verifiedContacts.filter(c => c.sourcePage === page.url && !c.emailOcrEvidence);
-    return bindWebsitePeople(page, records, companyInfo, options?.verifiedOrigins).map(record => ({
+    return bindWebsitePeople(page, records, companyInfo, options?.verifiedOrigins, isStatutoryDisclosurePageUrl(page.url)).map(record => ({
       ...record, sourcePage: provenanceUrl(page.url) ?? undefined,
       emailSourcePage: record.email ? provenanceUrl(page.url) ?? undefined : undefined,
     }));

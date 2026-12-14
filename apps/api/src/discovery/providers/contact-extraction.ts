@@ -31,18 +31,69 @@ export async function withL2ContactModelSlot<T>(
   return signal ? l2ModelSlots.withTenantSlot(workspaceId, fn, signal) : fn();
 }
 
+export type ExtractedEmploymentStatus = 'current' | 'historical' | 'other_employer' | 'unknown';
+
+export type ExtractedChannelKind = 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing' | 'other_social';
+export type ExtractedChannelOwnerScope = 'personal' | 'department' | 'switchboard' | 'hotline';
+
+export interface ExtractedPersonChannel {
+  kind?: ExtractedChannelKind;
+  value?: string;
+  ext?: string;
+  owner_scope?: ExtractedChannelOwnerScope;
+  purpose?: string;
+  quote?: string;
+}
+
+export type ExtractedCompanyEntryKind =
+  | 'supplier_portal'
+  | 'procurement_form'
+  | 'supplier_requirements'
+  | 'tender_notice'
+  | 'department_email'
+  | 'switchboard'
+  | 'hotline';
+
+export interface ExtractedCompanyEntry {
+  kind?: ExtractedCompanyEntryKind;
+  value?: string;
+  purpose?: string;
+  quote?: string;
+}
+
+export interface ExtractedWebsitePageMetadata {
+  readonly companyEntries: readonly ExtractedCompanyEntry[];
+  readonly pageUpdatedAt?: string;
+  readonly pageUpdatedQuote?: string;
+}
+
 interface ExtractedPeople {
   people?: {
     full_name?: string;
     title?: string;
+    employment_status?: ExtractedEmploymentStatus;
+    employment_quote?: string;
+    business_scope?: string;
+    material_groups?: string[];
+    location?: string;
+    languages?: string[];
+    reports_to?: string;
+    appointed_at?: string;
+    departed_at?: string;
+    tenure_quote?: string;
+    channels?: ExtractedPersonChannel[];
     email?: string;
     phone?: string;
+    phone_ext?: string;
     department?: string;
     seniority?: string;
     buying_role?: string;
     is_target_role?: boolean;
     evidence?: string;
   }[];
+  company_entries?: ExtractedCompanyEntry[];
+  page_updated_at?: string;
+  page_updated_quote?: string;
 }
 
 export type ExtractedPerson = NonNullable<ExtractedPeople['people']>[number];
@@ -128,6 +179,7 @@ export async function extractPeopleFromPage(
   ctx: ExecutionContext,
   sellerContext?: ContactSellerContext,
   telemetry?: RuntimeTelemetry,
+  onPageMetadata?: (meta: ExtractedWebsitePageMetadata) => void,
 ): Promise<ExtractedPerson[]> {
   const targetCompanyLine =
     page.companyName || page.companyDomain
@@ -136,6 +188,13 @@ export async function extractPeopleFromPage(
           ...(page.companyDomain ? { domain: page.companyDomain } : {}),
         })}\n`
       : '';
+  const websiteDirectInstructions = page.companyDomain
+    ? `官网抽取要求：按采购、技术选型、生产、质量、管理、销售优先，最多返回前 20 人（严禁超 25 人）；` +
+      `每人写明 employment_status（current/historical/other_employer/unknown）与最短连续原文 employment_quote，` +
+      `有明示时补齐 business_scope、material_groups、location、languages、reports_to、appointed_at/departed_at/tenure_quote；` +
+      `所有联系方式写入 channels[]（标清 owner_scope=personal/department/switchboard/hotline、purpose、ext 与同时含姓名和渠道值的连续原文 quote，不要重复填顶层 email/phone/evidence，见 mailto-conflict 不标 personal）；` +
+      `公司级采购入口（供应商门户/采购表单/资质要求/招标公告/部门箱/总机/热线）写入 company_entries，页面更新日期写 page_updated_at/page_updated_quote；缺失字段省略。\n`
+    : '';
   const extract = () => executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,
     {
@@ -143,6 +202,7 @@ export async function extractPeopleFromPage(
       task: contract?.id ?? 'contact.find_decision_makers',
       prompt:
         `${targetCompanyLine}` +
+        `${websiteDirectInstructions}` +
         `职位抽取要求：若人物位于部门/管理层分组标题（如 ## Geschäftsführung / ## Vertrieb / ## Einkauf / ## Procurement / ## Sales）或卡片副标题下，必须将该具体职位或部门名称写入 title，不要留空。\n` +
         `卖方/ICP 上下文（用于判断谁是目标买家角色；禁止照抄进字段）：${JSON.stringify(
           sellerContext ?? {},
@@ -156,6 +216,13 @@ export async function extractPeopleFromPage(
     { telemetry },
   );
   const result = ctx.signal ? await l2ModelSlots.withTenantSlot(ctx.workspaceId, extract, ctx.signal) : await extract();
+  if (page.companyDomain && onPageMetadata) {
+    onPageMetadata({
+      companyEntries: result.data?.company_entries ?? [],
+      ...(result.data?.page_updated_at ? { pageUpdatedAt: result.data.page_updated_at } : {}),
+      ...(result.data?.page_updated_quote ? { pageUpdatedQuote: result.data.page_updated_quote } : {}),
+    });
+  }
   const people: ExtractedPerson[] = [];
   for (const person of result.data?.people ?? []) {
     const name = cleanPersonName(person.full_name ?? '', page.companyDomain
