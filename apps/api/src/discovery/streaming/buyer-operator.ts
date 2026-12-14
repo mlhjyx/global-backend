@@ -50,7 +50,7 @@ function registration(scheme: unknown, number: unknown): OperatorRegistration | 
   return undefined;
 }
 
-function boundRegistration(attributes: unknown): OperatorRegistration | undefined {
+export function boundRegistration(attributes: unknown): OperatorRegistration | undefined {
   const ch = registration('ch', companyRegistration(attributes));
   const oc = record(record(attributes).opencorporates);
   return ch ?? (oc.jurisdiction_code === 'fr' ? registration('siren', oc.company_number) : undefined);

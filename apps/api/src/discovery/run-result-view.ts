@@ -139,7 +139,7 @@ export async function buildRunResultView(
   });
   if (!run) return null;
 
-  const [total, jobs] = await Promise.all([
+  const [total, jobs, duplicateJobs] = await Promise.all([
     tx.discoveryCompanyJob.count({ where: { runId: run.id } }),
     tx.discoveryCompanyJob.findMany({
       where: { runId: run.id },
@@ -153,7 +153,13 @@ export async function buildRunResultView(
         lastErrorCode: true,
       },
     }),
+    // Scoring snapshots can contain companies outside the truncated candidate page.
+    tx.discoveryCompanyJob.findMany({
+      where: { runId: run.id, lastErrorCode: 'L1_DUPLICATE_BUYER' },
+      select: { canonicalCompanyId: true },
+    }),
   ]);
+  const duplicates = new Set(duplicateJobs.map(job => job.canonicalCompanyId));
   const candidateIds = jobs.map((job) => job.canonicalCompanyId);
 
   const [companies, scoringEvents] = await Promise.all([
@@ -182,7 +188,7 @@ export async function buildRunResultView(
       thisRun.set(item.companyId, { ...item, scoredAt: item.scoredAt ?? at });
     }
   }
-  const thisRunItems = [...thisRun.values()];
+  const thisRunItems = [...thisRun.values()].filter(item => !duplicates.has(item.companyId));
 
   // 最新评分：lead 是 ICP 级最新投影，单列展示；覆盖对象 = 本 run 候选 ∪ 本轮评分涉及的公司。
   // F9 卫生过滤：默认排除历史未判定（fit_verdict IS NULL）脏线索，仅在显式 includeUnjudged=true 时返回。
@@ -248,7 +254,7 @@ export async function buildRunResultView(
         label: 'latest_not_necessarily_this_run',
         items: latestIds.flatMap((companyId) => {
           const lead = leadByCompany.get(companyId);
-          if (!lead) return [];
+          if (!lead || duplicates.has(companyId)) return [];
           return [
             {
               companyId,

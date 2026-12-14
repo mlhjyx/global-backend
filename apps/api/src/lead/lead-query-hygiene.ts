@@ -50,11 +50,20 @@ export function buildLeadCandidatesWhere(opts: {
   };
 }
 
+export function isDuplicateBuyer(reasons: unknown, status: unknown): boolean {
+  // A subsequent explicit human choice supersedes the last automatic grouping.
+  if (status === 'QUALIFIED' || status === 'CONTACTED' || status === 'CONVERTED') return false;
+  if (!reasons || typeof reasons !== 'object' || !('buyerRepresentative' in reasons)) return false;
+  const decision = reasons.buyerRepresentative;
+  return Boolean(decision && typeof decision === 'object' && 'duplicate' in decision && decision.duplicate === true);
+}
+
 export function isLeadRowVisibleInDefaultView(
   lead: { readonly fitVerdict?: string | null },
   includeUnjudged?: boolean,
 ): boolean {
   if (includeUnjudged === true) return true;
+  if ('fitReasons' in lead && isDuplicateBuyer(lead.fitReasons, 'status' in lead ? lead.status : undefined)) return false;
   if (!('fitVerdict' in lead)) return true;
   return lead.fitVerdict !== null && lead.fitVerdict !== undefined;
 }
