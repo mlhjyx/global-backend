@@ -34,10 +34,14 @@ const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/u;
 export const DEFAULT_CROSS_CHANNEL_FALLBACKS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'claude-sonnet-5-5': Object.freeze(['gpt-6.2-sol', 'deepseek-flash']),
   'claude-sonnet-4-6': Object.freeze(['gpt-6.2-sol', 'deepseek-flash']),
-  'gpt-6.2-sol': Object.freeze(['claude-fable-5-2', 'claude-sonnet-5-5']),
+  'gpt-6.2-sol': Object.freeze(['claude-sonnet-5-5']),
   'gpt-6-luna': Object.freeze(['deepseek-flash', 'gpt-6.2-sol']),
   'gemini-4-argon': Object.freeze(['gpt-6.2-sol', 'claude-sonnet-5-5']),
 });
+
+// Fable 5.2 is verified for vendor search, but rejects Chat JSON response_format
+// and timed out on a structured Messages probe. Keep it off the text route.
+const SOL_VENDOR_SEARCH_FALLBACKS = Object.freeze(['claude-fable-5-2', 'claude-sonnet-5-5']);
 
 function parseEnvFallbackMap(raw: string | undefined): Record<string, readonly string[]> | null {
   if (!raw || !raw.trim()) return null;
@@ -99,7 +103,10 @@ export function resolveCrossChannelFallbackModels(
       .filter(model => model !== primary && isAcquisitionWebSearchModel(model))
       .slice(0, MAX_FALLBACK_CANDIDATES);
   }
-  const rawList = custom?.[primary] ?? DEFAULT_CROSS_CHANNEL_FALLBACKS[primary] ?? [];
+  const defaults = primary === 'gpt-6.2-sol' && options?.requireVendorWebSearch
+    ? SOL_VENDOR_SEARCH_FALLBACKS
+    : DEFAULT_CROSS_CHANNEL_FALLBACKS[primary];
+  const rawList = custom?.[primary] ?? defaults ?? [];
   if (rawList.length === 0) return [];
 
   const enforceJudgeAllowlist = isJudgeFinalVerdictTask(taskId) && !judgeAllowsFlash(env);
