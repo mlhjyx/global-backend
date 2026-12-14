@@ -1,3 +1,4 @@
+import { cachedRobotsRule } from '../adapters/robots';
 import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
 import { createHash } from 'node:crypto';
@@ -176,6 +177,7 @@ export interface CrawledPage extends SellerWebsiteLink {
   modelText?: string;
   /** 抓取侧解析确认的规范站点 origin（只用于证据归属，不改 profile.website 命令校验）。 */
   verifiedOrigin?: string;
+  crawlDelayMs?: number;
 }
 
 export interface DeepExtractionPageInput {
@@ -228,6 +230,8 @@ const FAST_PROFILE_TOTAL_MS = 35_000;
 const FAST_PROFILE_PRIMARY_ATTEMPT_MS = 20_000;
 const FAST_EXTRACTION_PRIMARY_ATTEMPT_MS = 22_000;
 const DEEP_EXTRACTION_CONCURRENCY = 4;
+// Keep non-v1 retry metadata out of the S2 preview query.
+const BACKFILL_SOURCE_PREFIX = 'website-backfill/v1:';
 const DEEP_EXTRACTION_HEARTBEAT_MS = 10_000;
 /** 后台批处理软截止：到点后不再派发新子任务，已启动的子任务在硬返回点前收尾，返回已完成页面并把未完成页记入 partialPages。 */
 const DEEP_EXTRACTION_SOFT_DEADLINE_MS = 185_000;
@@ -391,7 +395,7 @@ export function createUnderstandingActivities(deps: {
     companyId: string,
     accountKey: string,
     signal = activityCancellationSignal(),
-  ): Promise<{ targetUrl: string; verifiedOrigin?: string; preResolved?: boolean }> => {
+  ): Promise<{ targetUrl: string; verifiedOrigin?: string; crawlDelayMs?: number; preResolved?: boolean }> => {
     // M4：Alibaba/1688 等平台店铺链接不做官网入口解析，原样保留卖家店铺路径。
     if (classifySellerWebsiteChannel(website) !== 'official_website') {
       return { targetUrl: website };
@@ -432,6 +436,7 @@ export function createUnderstandingActivities(deps: {
         return {
           targetUrl,
           verifiedOrigin: resolved.entry.canonicalOrigin,
+          crawlDelayMs: resolved.entry.robotsSummary?.crawlDelayMs,
           // S2：仅在本次 live_probe 且未改回原路径时传 preResolvedRenderUrl。
           preResolved:
             !hasNonRootPathOrQuery &&
@@ -524,7 +529,7 @@ export function createUnderstandingActivities(deps: {
     );
     const targetWebsite = resolvedOrigin.targetUrl;
     const verifiedOrigin = resolvedOrigin.verifiedOrigin;
-    const originMeta = verifiedOrigin ? { verifiedOrigin } : {};
+    const originMeta = verifiedOrigin ? { verifiedOrigin, crawlDelayMs: resolvedOrigin.crawlDelayMs } : {};
 
     if (evidenceVersion === 1) {
       const page = await crawlViaBroker(workspaceId, companyId, targetWebsite, accountKey, true, signal, evidenceVersion);
@@ -826,7 +831,26 @@ export function createUnderstandingActivities(deps: {
                 select: { commandId: true, website: true },
               }),
             ]);
-            return { profile, sources, latestFast };
+            const progress = latestFast && siteAuth && matchesStageRunWebsite(latestFast.website, args.website)
+              ? await tx.knowledgeSource.findMany({
+                  where: {
+                    workspaceId: args.workspaceId, companyId: args.companyId, type: 'website_progress',
+                    OR: [BACKFILL_SOURCE_PREFIX, WEBSITE_PROGRESS_SOURCE_PREFIX].map(prefix => ({
+                      ingestKey: { startsWith: `${prefix}${latestFast.commandId}:` },
+                    })),
+                  },
+                  orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                  select: { uri: true, status: true },
+                  take: MAX_UNDERSTANDING_SUBPAGES + 1,
+                })
+              : [];
+            // An unfinished page has no website claims yet. Reserve its place
+            // before older sources can fill the six-page allowance.
+            return { profile, latestFast, hasProgress: progress.length > 0, sources: [
+              ...progress.filter(page => page.status === 'UNFINISHED'),
+              ...progress.filter(page => page.status !== 'UNFINISHED'),
+              ...sources,
+            ] };
           });
 
           const homeKey = sellerWebsiteUrlKey(args.website);
@@ -847,8 +871,10 @@ export function createUnderstandingActivities(deps: {
           }
 
           const pages: DeepExtractionPageInput[] = [];
+          let delayMs = 0;
           try {
             const home = await fetchHomepage(args, accountKey, signal);
+            delayMs = home.crawlDelayMs ?? cachedRobotsRule(new URL(home.url).origin)?.crawlDelayMs ?? 0;
             const homeText = compactWorkflowPageText(
               home.modelText ?? home.text,
               DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
@@ -874,11 +900,16 @@ export function createUnderstandingActivities(deps: {
             );
           }
 
+          // Leave time to return already loaded pages before the 60s retry
+          // timer. Only the local page timeout can degrade to partial success.
+          const pageSignal = loadedMeta.hasProgress && args.deadlineAt !== undefined
+            ? withTaskTimeoutSignal(signal, Math.max(1, args.deadlineAt - Date.now() - 1_500))
+            : signal;
           await runWithConcurrencyLimit(
             subpageUrls,
-            DEEP_EXTRACTION_CONCURRENCY,
+            loadedMeta.hasProgress && delayMs > 0 ? 1 : DEEP_EXTRACTION_CONCURRENCY,
             async (url) => {
-              if (signal?.aborted) return;
+              if (pageSignal?.aborted) return;
               try {
                 const crawled = await crawlViaBroker(
                   args.workspaceId,
@@ -886,7 +917,7 @@ export function createUnderstandingActivities(deps: {
                   url,
                   accountKey,
                   true,
-                  signal,
+                  pageSignal,
                   args.evidenceVersion,
                 );
                 const body = compactWorkflowPageText(
@@ -901,6 +932,7 @@ export function createUnderstandingActivities(deps: {
                 });
               } catch (error) {
                 if (isExecutionControlError(error) || signal?.aborted) throw error;
+                if (pageSignal?.aborted) return;
                 console.warn(
                   `[understanding-deep] retry subpage load failed ${url}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
                 );
@@ -908,8 +940,8 @@ export function createUnderstandingActivities(deps: {
             },
           );
 
+          signal?.throwIfAborted();
           if (pages.length === 0) {
-            signal?.throwIfAborted();
             throw ApplicationFailure.nonRetryable(
               'The homepage has no admitted website content for deep retry',
               'EMPTY_HOMEPAGE_CONTENT',
@@ -1348,12 +1380,16 @@ export function createUnderstandingActivities(deps: {
       });
     },
 
-    async persistWebsiteProgress(args: UnderstandingInput & { pages: WebsiteProgressPage[] }): Promise<void> {
-      if (args.evidenceVersion !== 1) return;
+    async persistWebsiteProgress(args: UnderstandingInput & {
+      pages: WebsiteProgressPage[];
+      backfill?: true;
+    }): Promise<void> {
+      if (args.evidenceVersion !== 1 && !args.backfill) return;
+      const prefix = args.evidenceVersion === 1 ? WEBSITE_PROGRESS_SOURCE_PREFIX : BACKFILL_SOURCE_PREFIX;
       await withUnderstandingWrite(args, async tx => {
         for (const page of args.pages) {
           const urlHash = createHash('sha256').update(page.url).digest('hex').slice(0, 24);
-          const ingestKey = `${WEBSITE_PROGRESS_SOURCE_PREFIX}${args.commandId}:${urlHash}`;
+          const ingestKey = `${prefix}${args.commandId}:${urlHash}`;
           await tx.knowledgeSource.upsert({
             where: { companyId_ingestKey: { companyId: args.companyId, ingestKey } },
             update: { status: page.status },
@@ -1361,7 +1397,7 @@ export function createUnderstandingActivities(deps: {
               type: 'website_progress', uri: page.url, status: page.status },
           });
         }
-      });
+      }, { allowActive: args.backfill });
     },
 
     /**
@@ -1438,14 +1474,20 @@ export function createUnderstandingActivities(deps: {
     },
 
     async crawlWebsite(
-      args: UnderstandingInput & InteractiveExtractionTiming,
+      args: UnderstandingInput & InteractiveExtractionTiming & { reportDelay?: true },
     ): Promise<CrawledPage> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const signal = websiteDeadlineSignal(args.deadlineAt);
         const crawled = await fetchHomepage(args, accountKey, signal)
           .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+        // Scheduling hint only. The broker still enforces robots on every physical request.
+        const delay = args.reportDelay ? Math.max(
+          crawled.crawlDelayMs ?? 0,
+          cachedRobotsRule(new URL(crawled.url).origin)?.crawlDelayMs ?? 0,
+        ) : 0;
         return {
+          ...(delay > 0 ? { crawlDelayMs: delay } : {}),
           url: args.evidenceVersion === 1 ? crawled.url : args.website,
           text: compactWorkflowPageText(crawled.text, maxChars).text,
           ...(crawled.modelText !== undefined ? { modelText: crawled.modelText } : {}),
