@@ -6,13 +6,24 @@ import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
 import { parseSourcePublishedAt } from '../contact-provenance';
 import {
   buildDomDeobfuscationContext,
+  decodeEebEncEmail,
+  decodeJoomlaHiddenMail,
   decodeObfuscatedEmails,
-  extractDeobfuscatedEmailsFromHtml,
+  decodeTypo3Mailto,
+  extractCfEmails,
+  extractEmbeddedJsonEmails,
+  extractJsObfuscatedEmails,
   restoreCfEmailsInDocument,
   restoreCssAndDomEmailsInContainer,
 } from '../email-deobfuscation';
-import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent } from '../email-deobfuscation-primitives';
+import {
+  detectTypo3ScriptOffset,
+  extractJoomlaCloakFromScript,
+  extractSimpleConcatEmailsFromScript,
+} from '../email-deobfuscation-js';
+import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent, toSafeHrefEmail } from '../email-deobfuscation-primitives';
 import { normEvalName } from '../page-person-contact-verifier';
+import { classifyPersonalSocialOrImUrl } from '../shared-contact-channel-extractor';
 
 const SNAPSHOT_MAX_HTML_CHARS = Math.max(MAX_HTML_SCAN_CHARS, 3_000_000);
 const SNAPSHOT_CACHE_MAX_ENTRIES = 4;
@@ -71,6 +82,30 @@ const CJK_SHORT_NAME_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana
 const SEMANTIC_CARD_CLASS_RE =
   /(?:^|[\s_-])(?:card|member|person|staff|profile|employee|team|contact|item|entry|box|tile)(?:$|[\s_-])/iu;
 const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
+const PHONE_CANDIDATE_RE = /(?:\+|00)?\d[\d\s().\-–—/]{5,}\d/u;
+const PURE_YEAR_RANGE_ONLY_RE = /^\s*(?:19|20)\d{2}\s*[-–—/]\s*(?:19|20)\d{2}\s*$/u;
+const LITERAL_SOCIAL_URL_RE = /https?:\/\/[^\s<>"')]+(?:linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\/|wa\.me\/|t\.me\/)[^\s<>"')]+/giu;
+const TYPO3_HREF_CALL_RE =
+  /\blinkTo_UnCryptMailto\s*\(\s*(?:"([^"\\]{6,512})"|'([^'\\]{6,512})')(?:\s*,\s*(-?\d{1,2}))?\s*\)/iu;
+const EAE_HREF_CALL_RE =
+  /\b(?:__eae_open|__eae_decode)\s*\(\s*(?:"([^"\\]{5,512})"|'([^'\\]{5,512})')\s*\)/iu;
+const EEB_ROT13_HINT_RE =
+  /(?:email-encoder|eeb[_-]|__eae_decode|str_rot13|\brot13\b|charCodeAt\s*\(\s*0\s*\)\s*\+\s*13)/iu;
+const MAX_PHONE_LEAF_NODES = 250;
+const MAX_SOCIAL_LEAF_NODES = 200;
+
+export function canonicalizeSocialUrlForLookup(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase().replace(/^www\./u, '');
+    const pathname = u.pathname.replace(/\/+$/u, '').toLowerCase();
+    return `${host}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase().replace(/^https?:\/\/(?:www\.)?/u, '').replace(/[?#].*$/u, '').replace(/\/+$/u, '');
+  }
+}
 
 export interface PageBlock {
   readonly id: string;
@@ -108,7 +143,34 @@ export interface EmailOccurrence {
   readonly ancestors: readonly EmailAncestorBlock[];
 }
 
+export interface PhoneOccurrence {
+  readonly rawText: string;
+  readonly telHref?: string;
+  readonly blockId: string;
+  readonly tag: string;
+  readonly text: string;
+  readonly normNoEmail: string;
+  readonly isFooter: boolean;
+  readonly isJsonLd: boolean;
+  readonly isLongUnstructured: boolean;
+  readonly ancestors: readonly EmailAncestorBlock[];
+}
+
+export interface SocialOccurrence {
+  readonly url: string;
+  readonly canonicalUrl: string;
+  readonly blockId: string;
+  readonly tag: string;
+  readonly text: string;
+  readonly normNoEmail: string;
+  readonly isFooter: boolean;
+  readonly isJsonLd: boolean;
+  readonly isLongUnstructured: boolean;
+  readonly ancestors: readonly EmailAncestorBlock[];
+}
+
 export interface RenderedSegment {
+  readonly raw: string;
   readonly quote: string;
   readonly names: string;
 }
@@ -130,6 +192,8 @@ export interface WebsitePageSnapshot {
   readonly pageHrefs: ReadonlySet<string>;
   readonly footerHrefs: ReadonlySet<string>;
   readonly emailOccurrences: ReadonlyMap<string, readonly EmailOccurrence[]>;
+  readonly phoneOccurrences: readonly PhoneOccurrence[];
+  readonly socialOccurrences: ReadonlyMap<string, readonly SocialOccurrence[]>;
   readonly blocks: readonly PageBlock[];
   readonly publishedAt?: string;
   readonly updatedAt?: string;
@@ -277,7 +341,7 @@ function stripContactArtifacts(raw: string): string {
     .trim();
 }
 
-function textLooksLikeUnindexedPersonName(raw: string): boolean {
+export function textLooksLikeUnindexedPersonName(raw: string): boolean {
   const cleaned = stripContactArtifacts(raw);
   if (!cleaned || cleaned.length < 2 || PURE_CONTACT_LABEL_RE.test(cleaned)) return false;
   if (INITIAL_NAME_RE.test(cleaned)) return true;
@@ -421,8 +485,10 @@ function crossesSiblingCardBoundary(prevChild: Element, parent: Element): boolea
 function extractJsonLdPeople(doc: Document): Array<{
   readonly line: string;
   readonly emails: readonly string[];
+  readonly telephones: readonly string[];
+  readonly socialUrls: readonly string[];
 }> {
-  const out: Array<{ line: string; emails: string[] }> = [];
+  const out: Array<{ line: string; emails: string[]; telephones: string[]; socialUrls: string[] }> = [];
   for (const script of Array.from(doc.querySelectorAll('script[type="application/ld+json"]'))) {
     const raw = (script.textContent ?? '').trim();
     if (!raw || raw.length > 200_000) continue;
@@ -448,6 +514,8 @@ function extractJsonLdPeople(doc: Document): Array<{
         const parts = [`[JSON-LD Person] ${rec.name.trim()}`];
         if (typeof rec.jobTitle === 'string' && rec.jobTitle.trim()) parts.push(rec.jobTitle.trim());
         const emails: string[] = [];
+        const telephones: string[] = [];
+        const socialUrls: string[] = [];
         if (typeof rec.email === 'string') {
           const e = cleanEmail(rec.email.replace(/^mailto:/iu, ''))?.value;
           if (e) {
@@ -455,12 +523,23 @@ function extractJsonLdPeople(doc: Document): Array<{
             emails.push(e.toLowerCase());
           }
         }
-        if (typeof rec.telephone === 'string' && rec.telephone.trim()) parts.push(rec.telephone.trim());
-        if (typeof rec.sameAs === 'string' && rec.sameAs.trim()) parts.push(rec.sameAs.trim());
-        else if (Array.isArray(rec.sameAs)) {
-          for (const s of rec.sameAs) if (typeof s === 'string' && s.trim()) parts.push(s.trim());
+        if (typeof rec.telephone === 'string' && rec.telephone.trim()) {
+          parts.push(rec.telephone.trim());
+          telephones.push(rec.telephone.trim());
         }
-        out.push({ line: parts.join(' | '), emails });
+        const pushSameAs = (s: string): void => {
+          const trimmed = s.trim();
+          if (!trimmed) return;
+          parts.push(trimmed);
+          if (classifyPersonalSocialOrImUrl(trimmed) || /linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\//iu.test(trimmed)) {
+            socialUrls.push(trimmed);
+          }
+        };
+        if (typeof rec.sameAs === 'string' && rec.sameAs.trim()) pushSameAs(rec.sameAs);
+        else if (Array.isArray(rec.sameAs)) {
+          for (const s of rec.sameAs) if (typeof s === 'string' && s.trim()) pushSameAs(s);
+        }
+        out.push({ line: parts.join(' | '), emails, telephones, socialUrls });
       }
       for (const val of Object.values(rec)) {
         if (val && typeof val === 'object') queue.push(val);
@@ -472,19 +551,25 @@ function extractJsonLdPeople(doc: Document): Array<{
 
 const snapshotCache = new Map<string, WebsitePageSnapshot>();
 
-function snapshotCacheKey(url: string, html: string): string {
-  const len = html.length;
-  const sample =
-    len <= 1024
-      ? html
-      : `${html.slice(0, 384)}|${html.slice(len >> 1, (len >> 1) + 256)}|${html.slice(-384)}`;
-  const h = createHash('sha256').update(sample).digest('hex').slice(0, 20);
-  return `${url}|${len}|${h}`;
+function resolveSnapshotDomain(url: string, companyDomain?: string): string | undefined {
+  const explicit = companyDomain?.trim().toLowerCase().replace(/^www\./u, '');
+  if (explicit) return explicit;
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./u, '') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotCacheKey(url: string, effectiveDomain: string | undefined, bounded: string): string {
+  const fullHash = createHash('sha256').update(bounded).digest('hex');
+  return `${url}|${effectiveDomain ?? ''}|${bounded.length}|${fullHash}`;
 }
 
 export function prepareWebsitePage(html: string, url: string, companyDomain?: string): WebsitePageSnapshot {
   const bounded = (html ?? '').slice(0, SNAPSHOT_MAX_HTML_CHARS).replace(/[ \t]{128,}/gu, ' ');
-  const cacheKey = snapshotCacheKey(url, bounded);
+  const effectiveDomain = resolveSnapshotDomain(url, companyDomain);
+  const cacheKey = snapshotCacheKey(url, effectiveDomain, bounded);
   const cached = snapshotCache.get(cacheKey);
   if (cached) {
     // Refresh LRU order
@@ -493,7 +578,6 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     return cached;
   }
 
-  const digest = createHash('sha256').update(html ?? '').digest('hex');
   const { document: rawDoc } = parseHTML(bounded.trim() ? bounded : '<html><body></body></html>');
   const doc = rawDoc as unknown as Document;
 
@@ -512,7 +596,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
 
   const jsonLdPeople = extractJsonLdPeople(doc);
 
-  // Single-pass DOM email deobfuscation (with fixed B4 inline-label isolation!)
+  // Single-pass DOM email deobfuscation (CF + CSS/DOM + in-place TYPO3/Joomla/EAE/EEB/inline-script + linear JS/JSON)
   const allEmailsSet = new Set<string>();
   const pushEmail = (raw: string): void => {
     const cleaned = cleanEmail(raw)?.value;
@@ -531,15 +615,127 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
       /* ignore partial CSS parse */
     }
   }
-  // Also run non-DOM script/SPA deobfuscation only when explicit CF/JS/SPA hints exist in raw HTML
-  if (/data-cfemail|__NEXT_DATA__|__NUXT__|String\.fromCharCode|atob\(|rot13|spamspan/iu.test(bounded)) {
-    for (const e of extractDeobfuscatedEmailsFromHtml(bounded, {
-      cap: 200,
-      domain: companyDomain,
-      excludeJsonLdPerson: false,
-    })) {
-      pushEmail(e);
+
+  // In-place TYPO3 / Joomla / WordPress EAE / EEB restoration on the already-parsed DOM (zero second parseHTML!)
+  if (root) {
+    const hasTypo3Hint = /linkTo_UnCryptMailto|data-mailto-token|decryptString/iu.test(bounded);
+    const scriptOffsetHint = hasTypo3Hint ? detectTypo3ScriptOffset(bounded) : null;
+    if (hasTypo3Hint) {
+      for (const a of Array.from(root.querySelectorAll('a[href]'))) {
+        if (a.closest('script,style,template,noscript')) continue;
+        const href = decodeHtmlEntities(a.getAttribute('href') ?? '').trim();
+        const m = TYPO3_HREF_CALL_RE.exec(href);
+        if (!m) continue;
+        const encoded = m[1] ?? m[2] ?? '';
+        const explicitOffset = m[3] ? Number.parseInt(m[3], 10) : null;
+        const decoded = decodeTypo3Mailto(encoded, explicitOffset, scriptOffsetHint);
+        const safe = decoded ? toSafeHrefEmail(decoded) : null;
+        if (!safe) continue;
+        a.setAttribute('href', `mailto:${safe}`);
+        pushEmail(safe);
+      }
+      for (const node of Array.from(root.querySelectorAll('[data-mailto-token]'))) {
+        if (node.closest('script,style,template,noscript')) continue;
+        const token = node.getAttribute('data-mailto-token') ?? '';
+        const vecRaw = node.getAttribute('data-mailto-vector');
+        const vec = vecRaw ? Number.parseInt(vecRaw, 10) : null;
+        const decoded = decodeTypo3Mailto(token, vec, scriptOffsetHint);
+        const safe = decoded ? toSafeHrefEmail(decoded) : null;
+        if (!safe) continue;
+        if ((node.tagName ?? '').toUpperCase() === 'A') {
+          node.setAttribute('href', `mailto:${safe}`);
+        } else {
+          node.textContent = `${(node.textContent ?? '').trim()} ${safe}`.trim();
+        }
+        pushEmail(safe);
+      }
     }
+
+    if (/data-enc-email|__eae_open|__eae_decode/iu.test(bounded)) {
+      const hasRot13Hint = EEB_ROT13_HINT_RE.test(bounded);
+      for (const node of Array.from(root.querySelectorAll('[data-enc-email]'))) {
+        if (node.closest('script,style,template,noscript')) continue;
+        const decoded = decodeEebEncEmail(node.getAttribute('data-enc-email') ?? '', hasRot13Hint);
+        const safe = decoded ? toSafeHrefEmail(decoded) : null;
+        if (!safe) continue;
+        if ((node.tagName ?? '').toUpperCase() === 'A' && !/^mailto:/iu.test(node.getAttribute('href') ?? '')) {
+          node.setAttribute('href', `mailto:${safe}`);
+        } else {
+          node.textContent = `${(node.textContent ?? '').trim()} ${safe}`.trim();
+        }
+        pushEmail(safe);
+      }
+      for (const a of Array.from(root.querySelectorAll('a[href]'))) {
+        if (a.closest('script,style,template,noscript')) continue;
+        const href = decodeHtmlEntities(a.getAttribute('href') ?? '').trim();
+        const m = EAE_HREF_CALL_RE.exec(href);
+        if (!m) continue;
+        const decoded = decodeEebEncEmail(m[1] ?? m[2] ?? '', true);
+        const safe = decoded ? toSafeHrefEmail(decoded) : null;
+        if (!safe) continue;
+        a.setAttribute('href', `mailto:${safe}`);
+        pushEmail(safe);
+      }
+    }
+
+    if (/joomla-hidden-mail/iu.test(bounded)) {
+      for (const node of Array.from(root.querySelectorAll('joomla-hidden-mail'))) {
+        const first = node.getAttribute('first') ?? '';
+        const last = node.getAttribute('last') ?? '';
+        const decoded = decodeJoomlaHiddenMail(first, last);
+        const safe = decoded ? toSafeHrefEmail(decoded) : null;
+        if (!safe) continue;
+        node.textContent = safe;
+        pushEmail(safe);
+      }
+    }
+
+    if (/<script\b/iu.test(bounded)) {
+      for (const scriptEl of Array.from(root.querySelectorAll('script'))) {
+        if (scriptEl.hasAttribute('src')) continue;
+        const type = (scriptEl.getAttribute('type') ?? '').trim().toLowerCase();
+        if (type === 'application/json' || type === 'application/ld+json') continue;
+        const body = scriptEl.textContent ?? '';
+        if (!body || body.length > 64_000) continue;
+
+        const placedInPlace = new Set<string>();
+        const unplaced: string[] = [];
+        if (/\baddy[A-Za-z0-9_$]*/u.test(body)) {
+          const joomla = extractJoomlaCloakFromScript(body);
+          for (const [cloakId, email] of joomla.byElementId.entries()) {
+            const target = doc.getElementById(cloakId);
+            if (target) {
+              target.textContent = email;
+              placedInPlace.add(email);
+              pushEmail(email);
+            }
+          }
+          for (const email of joomla.emails) {
+            if (!placedInPlace.has(email) && !unplaced.includes(email)) unplaced.push(email);
+          }
+        }
+        for (const email of extractSimpleConcatEmailsFromScript(body, 15)) {
+          if (!placedInPlace.has(email) && !unplaced.includes(email)) unplaced.push(email);
+        }
+        if (unplaced.length > 0 && scriptEl.parentNode) {
+          const span = doc.createElement('span');
+          span.textContent = ` ${unplaced.join(' ')} `;
+          scriptEl.parentNode.insertBefore(span, scriptEl);
+          for (const email of unplaced) pushEmail(email);
+        }
+      }
+    }
+  }
+
+  // Unconditional linear non-DOM scanners (CF + 2A JS templates + 4B embedded JSON — zero extra DOM parse, full main parity!)
+  for (const e of extractCfEmails(bounded, 200)) pushEmail(e);
+  for (const e of extractJsObfuscatedEmails(bounded, 200)) pushEmail(e);
+  for (const e of extractEmbeddedJsonEmails(bounded, {
+    domain: effectiveDomain,
+    cap: 200,
+    excludeJsonLdPerson: false,
+  })) {
+    pushEmail(e);
   }
 
   // Anchor mailto vs display text conflict index + href index (B3!)
@@ -549,6 +745,8 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
   const footerHrefs = new Set<string>();
   const anchorAnnotation = new Map<Element, string>();
   const mailtoAnchors: Array<{ anchor: Element; emails: string[] }> = [];
+  const telAnchors: Array<{ anchor: Element; num: string; rawText: string }> = [];
+  const socialAnchorNodes: Array<{ anchor: Element; url: string; canonicalUrl: string }> = [];
 
   for (const a of Array.from(doc.querySelectorAll('a[href]'))) {
     if (a.closest('script,style,template,noscript')) continue;
@@ -597,8 +795,11 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
       const num = safeDecodeURIComponent(rawHref.replace(/^tel:\s*/iu, '')).trim();
       const txtDigits = (a.textContent ?? '').replace(/\D/gu, '');
       const numDigits = num.replace(/\D/gu, '');
-      if (numDigits.length >= 6 && !txtDigits.includes(numDigits.slice(-6))) {
-        anchorAnnotation.set(a, ` (${num})`);
+      if (numDigits.length >= 6) {
+        telAnchors.push({ anchor: a, num, rawText: `${a.textContent ?? ''} ${num}`.trim() });
+        if (!txtDigits.includes(numDigits.slice(-6))) {
+          anchorAnnotation.set(a, ` (${num})`);
+        }
       }
       continue;
     }
@@ -609,6 +810,26 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
         pageHrefs.add(hrefStr);
         if (a.closest('footer,nav')) {
           footerHrefs.add(hrefStr);
+        }
+        const classifiedSocial = classifyPersonalSocialOrImUrl(hrefStr);
+        if (
+          classifiedSocial ||
+          /linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\//iu.test(hrefStr)
+        ) {
+          if (socialAnchorNodes.length < MAX_SOCIAL_LEAF_NODES) {
+            socialAnchorNodes.push({
+              anchor: a,
+              url: hrefStr,
+              canonicalUrl: canonicalizeSocialUrlForLookup(hrefStr),
+            });
+          }
+          if (classifiedSocial?.type === 'whatsapp' && telAnchors.length < MAX_PHONE_LEAF_NODES) {
+            telAnchors.push({
+              anchor: a,
+              num: classifiedSocial.value,
+              rawText: `${a.textContent ?? ''} ${classifiedSocial.value} ${hrefStr}`.trim(),
+            });
+          }
         }
         if (PROCUREMENT_HREF_RE.test(hrefStr) || PROCUREMENT_HREF_RE.test(a.textContent ?? '')) {
           anchorAnnotation.set(a, ` (${hrefStr})`);
@@ -649,7 +870,10 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
 
   const blocks: PageBlock[] = [];
   const emailLeafNodes: Array<{ email: string; el: Element }> = [];
+  const phoneLeafByEl = new Map<Element, { rawText: string; telHref?: string }>();
+  const socialLeafNodes: Array<{ url: string; canonicalUrl: string; el: Element }> = [];
   const leafSeen = new Set<string>();
+  const socialLeafSeen = new Set<string>();
   const elIdMap = new Map<Element, string>();
   let nextElId = 0;
   const idOf = (el: Element): string => {
@@ -660,6 +884,18 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     }
     return id;
   };
+  const recordPhoneLeaf = (el: Element, rawText: string, telHref?: string): void => {
+    const existing = phoneLeafByEl.get(el);
+    if (existing) {
+      if (existing.rawText.length < 600 && !existing.rawText.includes(rawText)) {
+        existing.rawText = `${existing.rawText} ${rawText}`.slice(0, 600);
+      }
+      if (!existing.telHref && telHref) existing.telHref = telHref;
+      return;
+    }
+    if (phoneLeafByEl.size >= MAX_PHONE_LEAF_NODES) return;
+    phoneLeafByEl.set(el, { rawText: rawText.slice(0, 600), ...(telHref ? { telHref } : {}) });
+  };
 
   for (const { anchor, emails } of mailtoAnchors) {
     for (const email of emails) {
@@ -668,6 +904,16 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
         leafSeen.add(k);
         emailLeafNodes.push({ email, el: anchor });
       }
+    }
+  }
+  for (const { anchor, num, rawText } of telAnchors) {
+    recordPhoneLeaf(anchor, rawText, num);
+  }
+  for (const { anchor, url: sUrl, canonicalUrl } of socialAnchorNodes) {
+    const k = `${canonicalUrl}|${idOf(anchor)}`;
+    if (!socialLeafSeen.has(k)) {
+      socialLeafSeen.add(k);
+      socialLeafNodes.push({ url: sUrl, canonicalUrl, el: anchor });
     }
   }
 
@@ -790,6 +1036,20 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
               leafSeen.add(k);
               emailLeafNodes.push({ email: cleaned, el: ownerEl });
             }
+          }
+        }
+      }
+      if (PHONE_CANDIDATE_RE.test(run) && !PURE_YEAR_RANGE_ONLY_RE.test(run)) {
+        recordPhoneLeaf(ownerEl, run);
+      }
+      if (/linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\/|wa\.me\/|t\.me\//iu.test(run)) {
+        for (const m of run.matchAll(LITERAL_SOCIAL_URL_RE)) {
+          const sUrl = m[0]!;
+          const canonicalUrl = canonicalizeSocialUrlForLookup(sUrl);
+          const k = `${canonicalUrl}|${idOf(ownerEl)}`;
+          if (canonicalUrl && !socialLeafSeen.has(k) && socialLeafNodes.length < MAX_SOCIAL_LEAF_NODES) {
+            socialLeafSeen.add(k);
+            socialLeafNodes.push({ url: sUrl, canonicalUrl, el: ownerEl });
           }
         }
       }
@@ -952,8 +1212,20 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     }
   }
 
-  // 2) DOM leaf occurrences (every tag including th/td/p/section/dt/figcaption/h1-h6/blockquote, any length!)
-  for (const { email, el } of emailLeafNodes) {
+  // Shared memoized ancestor builder for email, phone/WhatsApp, and social link occurrences
+  interface BuiltLeafContext {
+    readonly blockId: string;
+    readonly tag: string;
+    readonly text: string;
+    readonly normNoEmail: string;
+    readonly isFooter: boolean;
+    readonly isLongUnstructured: boolean;
+    readonly ancestors: readonly EmailAncestorBlock[];
+  }
+  const leafContextCache = new Map<Element, BuiltLeafContext>();
+  const buildLeafContext = (el: Element): BuiltLeafContext => {
+    const cachedCtx = leafContextCache.get(el);
+    if (cachedCtx) return cachedCtx;
     const isFooter = Boolean(el.closest('footer,nav'));
     const leafInfo = extractElementTextWithLines(el, 2_000);
     const ancestors: EmailAncestorBlock[] = [];
@@ -1009,17 +1281,122 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
       leafInfo.text;
     const enclosingNorm = normEvalName(stripEmailsFromText(enclosingText));
     const isLongUnstructured = leafInfo.text.length > 450;
-
-    addOccurrence({
-      email,
+    const built: BuiltLeafContext = {
       blockId: idOf(el),
       tag: (el.tagName ?? '').toLowerCase(),
       text: enclosingText,
       normNoEmail: enclosingNorm,
       isFooter,
-      isJsonLd: false,
       isLongUnstructured,
       ancestors,
+    };
+    leafContextCache.set(el, built);
+    return built;
+  };
+
+  // 2) DOM leaf occurrences (every tag including th/td/p/section/dt/figcaption/h1-h6/blockquote, any length!)
+  for (const { email, el } of emailLeafNodes) {
+    const ctx = buildLeafContext(el);
+    addOccurrence({
+      email,
+      blockId: ctx.blockId,
+      tag: ctx.tag,
+      text: ctx.text,
+      normNoEmail: ctx.normNoEmail,
+      isFooter: ctx.isFooter,
+      isJsonLd: false,
+      isLongUnstructured: ctx.isLongUnstructured,
+      ancestors: ctx.ancestors,
+    });
+  }
+
+  // Build whole-page phoneOccurrences and socialOccurrences (same DOM boundary protection as emails!)
+  const phoneOccurrences: PhoneOccurrence[] = [];
+  const socialOccurrences = new Map<string, SocialOccurrence[]>();
+  const addSocialOcc = (occ: SocialOccurrence): void => {
+    const arr = socialOccurrences.get(occ.canonicalUrl) ?? [];
+    arr.push(occ);
+    socialOccurrences.set(occ.canonicalUrl, arr);
+  };
+
+  for (let i = 0; i < jsonLdPeople.length; i += 1) {
+    const jp = jsonLdPeople[i]!;
+    const normNoEmail = normEvalName(jp.line.replace(EMAIL_IN_TEXT_RE, ' '));
+    const jsonLdAnc: EmailAncestorBlock[] = [
+      {
+        blockId: `jsonld-${i}`,
+        tag: 'jsonld',
+        text: jp.line,
+        lines: [jp.line],
+        normNoEmail,
+        blockEmails: jp.emails,
+        hasMailto: false,
+        isTightMultiEmailTag: true,
+        crossedCardBoundary: false,
+        branchHasUnindexedHeadingOrPerson: false,
+      },
+    ];
+    for (const tel of jp.telephones) {
+      phoneOccurrences.push({
+        rawText: tel,
+        telHref: tel,
+        blockId: `jsonld-${i}`,
+        tag: 'jsonld',
+        text: jp.line,
+        normNoEmail,
+        isFooter: false,
+        isJsonLd: true,
+        isLongUnstructured: false,
+        ancestors: jsonLdAnc,
+      });
+    }
+    for (const sUrl of jp.socialUrls) {
+      const canonicalUrl = canonicalizeSocialUrlForLookup(sUrl);
+      if (!canonicalUrl) continue;
+      addSocialOcc({
+        url: sUrl,
+        canonicalUrl,
+        blockId: `jsonld-${i}`,
+        tag: 'jsonld',
+        text: jp.line,
+        normNoEmail,
+        isFooter: false,
+        isJsonLd: true,
+        isLongUnstructured: false,
+        ancestors: jsonLdAnc,
+      });
+    }
+  }
+
+  for (const [el, { rawText, telHref }] of phoneLeafByEl.entries()) {
+    const ctx = buildLeafContext(el);
+    phoneOccurrences.push({
+      rawText,
+      ...(telHref ? { telHref } : {}),
+      blockId: ctx.blockId,
+      tag: ctx.tag,
+      text: ctx.text,
+      normNoEmail: ctx.normNoEmail,
+      isFooter: ctx.isFooter,
+      isJsonLd: false,
+      isLongUnstructured: ctx.isLongUnstructured,
+      ancestors: ctx.ancestors,
+    });
+  }
+
+  for (const { url: sUrl, canonicalUrl, el } of socialLeafNodes) {
+    const ctx = buildLeafContext(el);
+    addSocialOcc({
+      url: sUrl,
+      canonicalUrl,
+      blockId: ctx.blockId,
+      tag: ctx.tag,
+      text: ctx.text,
+      normNoEmail: ctx.normNoEmail,
+      isFooter: ctx.isFooter,
+      isJsonLd: false,
+      isLongUnstructured: ctx.isLongUnstructured,
+      ancestors: ctx.ancestors,
     });
   }
 
@@ -1036,6 +1413,8 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     .trim();
 
   const renderedText = [...metaLines, ...jsonLdPeople.map((j) => j.line), bodyText].filter(Boolean).join('\n\n');
+  // Semantic visible-content digest: unaffected by hidden CSRF tokens, script nonces, or HTML comments (R3-10).
+  const digest = createHash('sha256').update(renderedText).digest('hex');
 
   // Assemble bounded 30,000-char promptText, prioritizing person/contact/table/procurement sections when >30,000 chars
   let promptText = renderedText;
@@ -1064,6 +1443,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     .map((seg) => seg.trim())
     .filter(Boolean)
     .map((seg) => ({
+      raw: seg,
       quote: foldForQuoteMatch(seg),
       names: normEvalName(stripEmailsFromText(seg)),
     }));
@@ -1085,6 +1465,8 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     pageHrefs,
     footerHrefs,
     emailOccurrences,
+    phoneOccurrences,
+    socialOccurrences,
     blocks,
     ...(publishedAt ? { publishedAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),

@@ -21,18 +21,25 @@ import { isThirdPartyCompanyAttribution } from './contact-quality-filter';
 import { isPreviousRoleTitleText } from './team-context-title';
 import { companyEmailDomain } from './website-mailbox';
 import {
+  canonicalizeSocialUrlForLookup,
   containsWholePhraseTokens,
   foldForQuoteMatch,
   foldWords,
   prepareWebsitePage,
+  textLooksLikeUnindexedPersonName,
   type WebsitePageSnapshot,
 } from './website-page-snapshot';
-import { buildSameCardEmailMatcher } from './website-person-card-evidence';
+import {
+  buildSameCardEmailMatcher,
+  emailAlignsWithSameCardPerson,
+} from './website-person-card-evidence';
 import {
   emailMatchesPersonV3,
+  emailMatchesPersonV5,
   isCompanyFunctionalMailbox,
   isPlaceholderPersonalEmail,
   type WebsitePageInput,
+  type WebsitePersonCandidate,
 } from './website-personal-email';
 
 type Person = Pick<
@@ -109,17 +116,44 @@ function hasCorporateGroupOrProxySignal(text: string, companyName?: string): boo
 }
 const OPEN_TENURE_PREFIX_RE = /\b(?:since|seit|ab|from|depuis|dal|desde)\s*(?:19|20)\d{2}\b/iu;
 const OPEN_TENURE_SUFFIX_RE = /(?:19|20)\d{2}\s*[-–—]\s*(?:present|now|heute|aktuell|current|oggi|aujourd)/iu;
+const CLOSED_YEAR_RANGE_RE = /(?:^|[^\d])(19\d{2}|20\d{2})\s*[-–—]\s*(19\d{2}|20\d{2})(?:$|[^\d])/gu;
 const PAST_YEAR_RE = /(?:^|[^\d])(19\d{2}|20\d{2})(?:$|[^\d])/gu;
 const EMAIL_STRIP_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu;
+const PERSONAL_SOCIAL_URL_RE =
+  /https?:\/\/[^\s<>"')]+(?:linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\/|wa\.me\/|t\.me\/)[^\s<>"')]*/giu;
+const PHONE_IN_COMPANY_ENTRY_RE = /(?:\+|00)\d[\d\s().\-–—/]{5,}\d|\b\d{3,5}[-–—]\d{2,5}\b/gu;
+const LATIN_OR_CYRILLIC_RE = /[\p{Script=Latin}\p{Script=Cyrillic}]/u;
+
+function buildCompanyWordsForAlignment(name?: string, domain?: string): Set<string> {
+  const words = new Set<string>();
+  const add = (raw?: string): void => {
+    if (!raw) return;
+    for (const tok of foldWords(raw).split(/\s+/u)) {
+      if (tok.length >= 3) words.add(tok);
+    }
+  };
+  add(name);
+  if (domain) {
+    const root = domain.toLowerCase().replace(/^www\./u, '').split('.')[0] ?? '';
+    add(root.replace(/[-_]+/gu, ' '));
+  }
+  return words;
+}
 
 function titleHasClosedPastYear(raw: string | undefined): boolean {
   if (!raw) return false;
-  const cleaned = raw
+  const noUrlOrEmail = raw
     .replace(EMAIL_STRIP_RE, ' ')
-    .replace(/https?:\/\/\S+/giu, ' ')
-    .replace(/\+?\d[\d\s().\-–—/]{6,}\d/gu, ' ');
-  if (OPEN_TENURE_PREFIX_RE.test(cleaned) || OPEN_TENURE_SUFFIX_RE.test(cleaned)) return false;
+    .replace(/https?:\/\/\S+/giu, ' ');
+  if (OPEN_TENURE_PREFIX_RE.test(noUrlOrEmail) || OPEN_TENURE_SUFFIX_RE.test(noUrlOrEmail)) return false;
   const currentYear = new Date().getUTCFullYear();
+  for (const m of noUrlOrEmail.matchAll(CLOSED_YEAR_RANGE_RE)) {
+    const startYear = Number.parseInt(m[1]!, 10);
+    const endYear = Number.parseInt(m[2]!, 10);
+    if (startYear >= 1970 && endYear >= startYear && endYear < currentYear) return true;
+  }
+  // Strip explicit international/long phone numbers WITHOUT eating 8-digit year ranges like "2015–2023".
+  const cleaned = noUrlOrEmail.replace(/(?:\+|00|\(0)\d[\d\s().\-–—/]{6,}\d|\b\d[\d\s().\-–—/]{9,}\d\b/gu, ' ');
   for (const m of cleaned.matchAll(PAST_YEAR_RE)) {
     const year = Number.parseInt(m[1]!, 10);
     if (year >= 1970 && year < currentYear) return true;
@@ -164,9 +198,19 @@ function verifyQuoteOnPage(snapshot: WebsitePageSnapshot, quote: string | undefi
   return folded.length >= 3 && snapshot.normalizedQuoteText.includes(folded);
 }
 
+function isPersonalSocialOrImUrl(rawUrl: string): boolean {
+  if (classifyPersonalSocialOrImUrl(rawUrl) !== null) return true;
+  return /linkedin\.com\/(?:in|pub)\/|xing\.com\/profile\/|wa\.me\/|t\.me\//iu.test(rawUrl);
+}
+
 /**
  * Deterministic verification of company-level procurement entries & page update date
  * extracted by the decision-maker model (`prompt-v2`).
+ *
+ * Personal data red line (Blocking 3): company entries are persisted as plaintext `green`/`amber`
+ * evidence and MUST NEVER contain person names, personal emails, phone numbers, or personal
+ * social/IM profile URLs. URL entries only accept real hrefs present on the page (never synthesized
+ * from ordinary prose).
  */
 export function verifyWebsiteCompanyEntries(
   snapshot: WebsitePageSnapshot,
@@ -174,6 +218,7 @@ export function verifyWebsiteCompanyEntries(
   company: { domain: string; name?: string; country?: string },
   url: string,
   outputs?: BindWebsitePeopleOutputs,
+  indexedPersonNames: readonly string[] = [],
 ): void {
   const sourceUrl = safeNonSocialSourceUrl(url);
   if (!sourceUrl || !outputs) return;
@@ -181,19 +226,108 @@ export function verifyWebsiteCompanyEntries(
   const numberSourceType: NumberSourceType = outputs.sourceType ?? 'team_page';
   const countryHint = normalizePhoneCountryHint(company.country);
 
+  const pageHrefsByNorm = new Map<string, string>();
+  for (const href of snapshot.pageHrefs) {
+    const low = href.trim().toLowerCase();
+    if (!low) continue;
+    pageHrefsByNorm.set(low, href);
+    const noSlash = low.replace(/\/+$/u, '');
+    if (noSlash && !pageHrefsByNorm.has(noSlash)) pageHrefsByNorm.set(noSlash, href);
+  }
+
+  const resolveVerifiedPageHref = (rawVal: string): string | undefined => {
+    const trimmed = rawVal.trim();
+    if (!trimmed) return undefined;
+    // Only consider explicit URLs or rooted paths — never turn plain text into a synthetic URL.
+    if (!/^(?:https?:\/\/|\/)/iu.test(trimmed)) return undefined;
+    try {
+      const parsed = new URL(trimmed, url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+      const str = parsed.toString();
+      const matched =
+        pageHrefsByNorm.get(str.toLowerCase()) ??
+        pageHrefsByNorm.get(str.toLowerCase().replace(/\/+$/u, ''));
+      if (!matched) return undefined;
+      if (isPersonalSocialOrImUrl(matched)) return undefined;
+      return matched;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const indexedNameKeys = [
+    ...new Set(indexedPersonNames.map((n) => normEvalName(n)).filter((k) => k.length >= 3)),
+  ];
+
+  const hasNonRoleEmail = (text: string, allowRoleEmail: boolean): boolean => {
+    for (const m of text.matchAll(EMAIL_STRIP_RE)) {
+      const e = cleanEmail(m[0]!)?.value?.toLowerCase();
+      if (!e) continue;
+      if (!allowRoleEmail || !isBusinessRoleMailbox(e)) return true;
+    }
+    return false;
+  };
+
+  const hasPhoneLikeData = (text: string): boolean => {
+    if (findPhoneNumbersInText(text, countryHint ?? undefined).length > 0) return true;
+    // Strip ISO standard codes (e.g. "ISO 9001:2015", "ISO 14001") and ISO dates ("2026-09-02") before checking phone digits
+    const withoutDatesAndStd = text
+      .replace(/\b(?:19|20)\d{2}-\d{2}-\d{2}\b/gu, ' ')
+      .replace(/\bISO\s*\d{3,5}(?:[-:]\d{2,5})?\b/giu, ' ');
+    return PHONE_IN_COMPANY_ENTRY_RE.test(withoutDatesAndStd);
+  };
+
+  const hasIndexedPersonName = (text: string): boolean => {
+    if (!indexedNameKeys.length) return false;
+    const norm = normEvalName(text.replace(EMAIL_STRIP_RE, ' '));
+    return indexedNameKeys.some((nk) => containsWholePhraseTokens(norm, nk));
+  };
+
+  const hasUnindexedContactPerson = (text: string): boolean =>
+    /\b(?:contact|reach|call|email|write(?:\s+to)?|ask|ansprechpartner|kontakt)\s+(?:mr\.?|mrs\.?|ms\.?|dr\.?|herr|frau)?\s*\p{Lu}\p{Ll}+\s+\p{Lu}[\p{L}]+/u.test(
+      text,
+    );
+
+  const clauseContainsPersonalData = (clause: string, allowRoleEmail: boolean): boolean =>
+    hasIndexedPersonName(clause) ||
+    hasNonRoleEmail(clause, allowRoleEmail) ||
+    hasPhoneLikeData(clause) ||
+    PERSONAL_SOCIAL_URL_RE.test(clause) ||
+    hasUnindexedContactPerson(clause);
+
+  const sanitizeCompanyText = (raw: string | undefined, allowRoleEmail: boolean): string | undefined => {
+    if (!raw) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (!clauseContainsPersonalData(trimmed, allowRoleEmail)) return trimmed;
+
+    // Drop any sentence/clause that carries personal data while keeping clean non-personal company clauses.
+    const keptClauses = trimmed
+      .split(/(?<=[.!?])\s+|\s*[:;|\n]+\s*/u)
+      .map((part) => part.trim())
+      .filter((part) => part.length >= 2 && !clauseContainsPersonalData(part, allowRoleEmail));
+    const joined = keptClauses.join('; ').replace(/^[,;:\-\s]+|[,;:\-\s]+$/gu, '').trim();
+    if (!joined) return undefined;
+    if (clauseContainsPersonalData(joined, allowRoleEmail)) return undefined;
+    return joined;
+  };
+
   const verifiedPageUpdatedAt =
     outputs.pageUpdatedAt && (!outputs.pageUpdatedQuote || verifyQuoteOnPage(snapshot, outputs.pageUpdatedQuote))
       ? outputs.pageUpdatedAt.trim()
       : snapshot.updatedAt;
 
   if (verifiedPageUpdatedAt && outputs.pageUpdatedQuote && verifyQuoteOnPage(snapshot, outputs.pageUpdatedQuote)) {
-    addUniqueCompanyEvidence(outputs.companyEvidence, {
-      kind: 'page_updated',
-      value: verifiedPageUpdatedAt,
-      quote: outputs.pageUpdatedQuote.trim(),
-      sourceUrl,
-      pageUpdatedAt: verifiedPageUpdatedAt,
-    });
+    const cleanUpdatedQuote = sanitizeCompanyText(outputs.pageUpdatedQuote, true);
+    if (cleanUpdatedQuote) {
+      addUniqueCompanyEvidence(outputs.companyEvidence, {
+        kind: 'page_updated',
+        value: verifiedPageUpdatedAt,
+        quote: cleanUpdatedQuote,
+        sourceUrl,
+        pageUpdatedAt: verifiedPageUpdatedAt,
+      });
+    }
   }
 
   for (const entry of entries) {
@@ -205,10 +339,11 @@ export function verifyWebsiteCompanyEntries(
     const valueOnPage =
       quote!.toLowerCase().includes(rawValue.toLowerCase()) ||
       snapshot.pageHrefs.has(rawValue) ||
+      Boolean(resolveVerifiedPageHref(rawValue)) ||
       snapshot.normalizedQuoteText.includes(foldForQuoteMatch(rawValue));
     if (!valueOnPage) continue;
 
-    const purpose = entry.purpose?.trim() || undefined;
+    const rawPurpose = entry.purpose?.trim() || undefined;
     if (kind === 'department_email') {
       const cleaned = cleanEmail(rawValue)?.value?.toLowerCase();
       if (!cleaned || !companyEmailDomain(cleaned, company.domain)) continue;
@@ -222,12 +357,14 @@ export function verifyWebsiteCompanyEntries(
         sourceUrl,
         sourceType: channelSourceType,
       });
-      if (purpose) {
+      const cleanPurpose = sanitizeCompanyText(rawPurpose, true);
+      const cleanQuote = sanitizeCompanyText(quote, true);
+      if (cleanPurpose) {
         addUniqueCompanyEvidence(outputs.companyEvidence, {
           kind,
           value: cleaned,
-          purpose,
-          quote,
+          purpose: cleanPurpose,
+          ...(cleanQuote ? { quote: cleanQuote } : {}),
           sourceUrl,
           ...(verifiedPageUpdatedAt ? { pageUpdatedAt: verifiedPageUpdatedAt } : {}),
         });
@@ -240,6 +377,7 @@ export function verifyWebsiteCompanyEntries(
       const e164 = parsed?.number?.number;
       if (!e164) continue;
       const ext = parsed?.number?.ext;
+      const cleanLabel = sanitizeCompanyText(rawPurpose, false);
       addUniquePublishedNumber(outputs.publishedNumbers, {
         channel: 'phone',
         value: e164,
@@ -248,8 +386,8 @@ export function verifyWebsiteCompanyEntries(
         sourceUrl,
         phoneType: 'landline',
         attributionScope: 'COMPANY_HOTLINE',
-        labelStatus: purpose ? 'explicit_label' : 'no_label_on_page',
-        ...(purpose ? { rawLabel: purpose.slice(0, 120) } : {}),
+        labelStatus: cleanLabel ? 'explicit_label' : 'no_label_on_page',
+        ...(cleanLabel ? { rawLabel: cleanLabel.slice(0, 120) } : {}),
         pageLocation: 'branch_or_dept_block',
         attributionMethod: 'model_verified',
         credibilityTier: 'HIGH',
@@ -258,38 +396,43 @@ export function verifyWebsiteCompanyEntries(
       continue;
     }
 
-    // URL-based procurement entries: supplier_portal, procurement_form, supplier_requirements, tender_notice
-    let resolvedUrl: string | undefined;
-    try {
-      const parsedUrl = new URL(rawValue, url);
-      if (parsedUrl.protocol === 'https:') resolvedUrl = parsedUrl.toString();
-    } catch {
-      resolvedUrl = undefined;
-    }
-
-    if (kind === 'supplier_portal' && resolvedUrl && resolvedUrl.length >= 8 && !/[#\s]/u.test(resolvedUrl)) {
+    const verifiedHref = resolveVerifiedPageHref(rawValue);
+    if (kind === 'supplier_portal' || kind === 'procurement_form') {
+      // URL-only procurement channels: MUST be a real non-personal https href present on the page.
+      if (!verifiedHref || !verifiedHref.startsWith('https://') || verifiedHref.length < 8) continue;
+      if (kind === 'supplier_portal' && /[#\s]/u.test(verifiedHref)) continue;
+      if (kind === 'procurement_form' && /[?#\s]/u.test(verifiedHref)) continue;
       addUniqueCompanyChannel(outputs.companyChannels, {
-        channel: 'supplier_portal',
-        value: resolvedUrl,
+        channel: kind === 'supplier_portal' ? 'supplier_portal' : 'form_url',
+        value: verifiedHref,
         subjectVerified: true,
         sourceUrl,
         sourceType: channelSourceType,
       });
-    } else if (kind === 'procurement_form' && resolvedUrl && resolvedUrl.length >= 8 && !/[?#\s]/u.test(resolvedUrl)) {
-      addUniqueCompanyChannel(outputs.companyChannels, {
-        channel: 'form_url',
-        value: resolvedUrl,
-        subjectVerified: true,
+      const cleanPurpose = sanitizeCompanyText(rawPurpose, true);
+      const cleanQuote = sanitizeCompanyText(quote, true);
+      addUniqueCompanyEvidence(outputs.companyEvidence, {
+        kind,
+        value: verifiedHref,
+        ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
+        ...(cleanQuote ? { quote: cleanQuote } : {}),
         sourceUrl,
-        sourceType: channelSourceType,
+        ...(verifiedPageUpdatedAt ? { pageUpdatedAt: verifiedPageUpdatedAt } : {}),
       });
+      continue;
     }
 
+    // supplier_requirements / tender_notice: accept a real verified href OR clean non-PII plain text (never fabricate URLs)
+    if (isPersonalSocialOrImUrl(rawValue)) continue;
+    const storedValue = verifiedHref ?? sanitizeCompanyText(rawValue, true);
+    if (!storedValue) continue;
+    const cleanPurpose = sanitizeCompanyText(rawPurpose, true);
+    const cleanQuote = sanitizeCompanyText(quote, true);
     addUniqueCompanyEvidence(outputs.companyEvidence, {
       kind,
-      value: resolvedUrl ?? rawValue,
-      ...(purpose ? { purpose } : {}),
-      quote,
+      value: storedValue,
+      ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
+      ...(cleanQuote ? { quote: cleanQuote } : {}),
       sourceUrl,
       ...(verifiedPageUpdatedAt ? { pageUpdatedAt: verifiedPageUpdatedAt } : {}),
     });
@@ -323,12 +466,13 @@ export function bindWebsitePeople<T extends Person>(
       .update(html || page.text)
       .digest('hex');
 
+  const names = [...new Set(people.map((p) => normEvalName(p.fullName)).filter(Boolean))];
+  const rawPersonNames = [...new Set(people.map((p) => p.fullName.trim()).filter(Boolean))];
   if (snapshot && outputs?.companyEntries?.length) {
-    verifyWebsiteCompanyEntries(snapshot, outputs.companyEntries, company, page.url, outputs);
+    verifyWebsiteCompanyEntries(snapshot, outputs.companyEntries, company, page.url, outputs, rawPersonNames);
   }
   if (!people.length) return [];
 
-  const names = [...new Set(people.map((p) => normEvalName(p.fullName)).filter(Boolean))];
   const countryHint = normalizePhoneCountryHint(company.country);
   const sourceUrl = safeNonSocialSourceUrl(page.url);
   const published = snapshot?.publishedAt;
@@ -342,7 +486,7 @@ export function bindWebsitePeople<T extends Person>(
       ? outputs.pageUpdatedAt.trim()
       : snapshot?.updatedAt;
 
-  // Cross-person citation index for model-direct channels (catches shared channels across people[])
+  // Cross-person citation index for model-direct channels (catches shared channels across people[], with E.164 normalization for phone & WhatsApp!)
   const modelChannelCiters = new Map<string, Set<string>>();
   const addCiter = (channelKey: string, nameKey: string): void => {
     const set = modelChannelCiters.get(channelKey) ?? new Set<string>();
@@ -363,21 +507,29 @@ export function bindWebsitePeople<T extends Person>(
         const e164 = parsed?.number?.number ?? val.replace(/\s+/gu, '');
         const ext = (ch.ext ?? parsed?.number?.ext ?? '').replace(/\D/gu, '');
         addCiter(`phone:${e164}#${ext}`, key);
+      } else if (ch.kind === 'whatsapp') {
+        const parsedWa = findPhoneNumbersInText(ch.value ?? '', countryHint ?? undefined)[0];
+        const e164 = parsedWa?.number?.number ?? val.replace(/[^\d+]+/gu, '');
+        addCiter(`whatsapp:${e164 || val}`, key);
+      } else if (ch.kind === 'linkedin' || ch.kind === 'xing' || ch.kind === 'other_social') {
+        addCiter(`${ch.kind}:${canonicalizeSocialUrlForLookup(ch.value ?? '') || val}`, key);
       } else {
         addCiter(`${ch.kind}:${val}`, key);
       }
     }
   }
 
-  // Lazy same-card matcher (reuses the cached single-pass snapshot; zero extra DOM parse!)
+  // Lazy same-card matcher + alignment candidates (reuses the cached single-pass snapshot; zero extra DOM parse!)
+  const samePageCandidates: WebsitePersonCandidate[] = names.map((name) => ({
+    fullName: people.find((p) => normEvalName(p.fullName) === name)!.fullName,
+    sourcePage: page.url,
+    fromModelVerified: true,
+  }));
+  const companyWords = buildCompanyWordsForAlignment(company.name, company.domain);
   const matcher = buildSameCardEmailMatcher({
     pages: [page],
     company,
-    people: names.map((name) => ({
-      fullName: people.find((p) => normEvalName(p.fullName) === name)!.fullName,
-      sourcePage: page.url,
-      fromModelVerified: true,
-    })),
+    people: samePageCandidates,
   });
   const byOwner = new Map<string, string[]>();
   for (const email of addresses) {
@@ -389,28 +541,92 @@ export function bindWebsitePeople<T extends Person>(
     byOwner.set(name, group);
   }
 
+  // Pre-parse snapshot phoneOccurrences once per bindWebsitePeople call with company countryHint
+  const parsedPhoneOccs = (snapshot?.phoneOccurrences ?? []).map((occ) => {
+    const parsedNums = [
+      ...findPhoneNumbersInText(occ.rawText, countryHint ?? undefined),
+      ...(occ.telHref ? findPhoneNumbersInText(occ.telHref, countryHint ?? undefined) : []),
+    ];
+    const entries: Array<{ e164: string; ext: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const item of parsedNums) {
+      const e164 = item.number?.number;
+      if (!e164) continue;
+      const ext = (item.number?.ext ?? '').replace(/\D/gu, '');
+      const k = `${e164}#${ext}`;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        entries.push({ e164, ext });
+      }
+    }
+    return { occ, entries };
+  });
+
   const blocks = snapshot?.blocks ?? [];
   const visible = snapshot?.normalizedNoEmailNames ?? normEvalName(page.text.replace(/\S+@\S+/gu, ' '));
   const fallbackWords = snapshot?.normalizedWords ?? foldWords(page.text);
   const fallbackQuoteHaystack = snapshot?.normalizedQuoteText ?? foldForQuoteMatch(page.text);
   const renderedSegments = snapshot?.renderedSegments ?? [
-    { quote: fallbackQuoteHaystack, names: visible },
+    { raw: page.text, quote: fallbackQuoteHaystack, names: visible },
   ];
 
-  const quoteChunksMatchContainer = (quote: string | undefined, containerQuote: string): boolean => {
+  // Strict quote chunk matcher: newline splits ONLY (never ellipsis stitching!), bounded inter-chunk gap
+  // that cannot jump over another person's name or an unindexed sibling card name (Blocking 1 + Suggestion 2).
+  const quoteChunksMatchContainer = (
+    quote: string | undefined,
+    containerQuote: string,
+    containerRaw?: string,
+    selfNameKey?: string,
+    maxGapChars = 160,
+  ): boolean => {
     if (!quote || !containerQuote) return false;
+    if (/(?:\.{3}|…)/u.test(quote)) {
+      // Only allow literal ellipsis if it actually appears verbatim inside the container
+      const folded = foldForQuoteMatch(quote);
+      return folded.length >= 3 && containerQuote.includes(folded);
+    }
     const folded = foldForQuoteMatch(quote);
     if (folded.length < 3) return false;
     if (containerQuote.includes(folded)) return true;
     const parts = quote
-      .split(/\r?\n+|(?:\s*(?:\.{3}|…)\s*)+/u)
+      .split(/\r?\n+/u)
       .map((part) => foldForQuoteMatch(part))
       .filter((part) => part.length >= 2);
     if (parts.length < 2 || parts.length > 10) return false;
     let pos = 0;
-    for (const part of parts) {
+    const rawLines = containerRaw ? containerRaw.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean) : [];
+    const rawFoldedLines = rawLines.map((l) => foldForQuoteMatch(l));
+    let lastRawLineIdx = -1;
+    for (let pi = 0; pi < parts.length; pi += 1) {
+      const part = parts[pi]!;
       const hit = containerQuote.indexOf(part, pos);
       if (hit < 0) return false;
+      if (pi > 0) {
+        const skipped = containerQuote.slice(pos, hit).trim();
+        if (skipped.length > maxGapChars) return false;
+        if (
+          selfNameKey &&
+          names.some((other) => other !== selfNameKey && containsWholePhraseTokens(skipped, other))
+        ) {
+          return false;
+        }
+      }
+      if (rawFoldedLines.length > 0 && selfNameKey) {
+        const lineIdx = rawFoldedLines.findIndex((fl, idx) => idx >= Math.max(0, lastRawLineIdx) && fl.includes(part));
+        if (lineIdx >= 0 && lastRawLineIdx >= 0 && lineIdx > lastRawLineIdx + 1) {
+          for (let mid = lastRawLineIdx + 1; mid < lineIdx; mid += 1) {
+            const midRaw = rawLines[mid]!;
+            const midNorm = normEvalName(midRaw.replace(EMAIL_STRIP_RE, ' '));
+            if (
+              !containsWholePhraseTokens(midNorm, selfNameKey) &&
+              textLooksLikeUnindexedPersonName(midRaw)
+            ) {
+              return false;
+            }
+          }
+        }
+        if (lineIdx >= 0) lastRawLineIdx = lineIdx;
+      }
       pos = hit + part.length;
     }
     return true;
@@ -420,7 +636,7 @@ export function bindWebsitePeople<T extends Person>(
     if (!quote) return false;
     const folded = foldForQuoteMatch(quote);
     if (folded.length >= 3 && fallbackQuoteHaystack.includes(folded)) return true;
-    return renderedSegments.some((seg) => quoteChunksMatchContainer(quote, seg.quote));
+    return renderedSegments.some((seg) => quoteChunksMatchContainer(quote, seg.quote, seg.raw));
   };
 
   return people.flatMap((p) => {
@@ -446,12 +662,32 @@ export function bindWebsitePeople<T extends Person>(
       const ownBlocksForSafety = blocks.filter(
         (b) => !b.isFooter && containsWholePhraseTokens(b.nameText, key) && !hasOtherPerson(b.nameText),
       );
+      const empQuoteHasSelfName = Boolean(
+        empQuote && containsWholePhraseTokens(normEvalName(empQuote.replace(EMAIL_STRIP_RE, ' ')), key),
+      );
       const empGrounded =
-        quoteInText(empQuote) ||
-        ownBlocksForSafety.some((b) => quoteChunksMatchContainer(empQuote, foldForQuoteMatch(b.text)));
+        empQuoteHasSelfName &&
+        (ownBlocksForSafety.some((b) => quoteChunksMatchContainer(empQuote, foldForQuoteMatch(b.text), b.text, key, 600)) ||
+          renderedSegments.some(
+            (seg) =>
+              containsWholePhraseTokens(seg.names, key) &&
+              quoteChunksMatchContainer(empQuote, seg.quote, seg.raw, key),
+          ) ||
+          (ownBlocksForSafety.length === 0 && quoteInText(empQuote)));
       const titleFold = foldWords(p.title ?? '');
       const titleGrounded = Boolean(titleFold && containsWholePhraseTokens(fallbackWords, titleFold));
       const datedNews = (news || isAnnouncementUrl) && Boolean(published || isAnnouncementUrl);
+      const titleLineClosedPast =
+        titleHasClosedPastYear(p.title) ||
+        ownBlocksForSafety.some((b) =>
+          b.lines.some(
+            (line) =>
+              line.length <= 120 &&
+              !/\.\s+[A-Z]/u.test(line) &&
+              containsWholePhraseTokens(foldWords(line), titleFold) &&
+              titleHasClosedPastYear(line),
+          ),
+        );
       const hasActiveContactClaim = (ms.channels ?? []).some(
         (ch) => (ch.owner_scope ?? 'personal') === 'personal' && Boolean(ch.value?.trim()),
       );
@@ -478,7 +714,7 @@ export function bindWebsitePeople<T extends Person>(
 
       let affiliationStatus: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY' = 'PENDING_VERIFY';
       let reason = 'unconfirmed';
-      if (empStatus === 'historical' || datedNews || hasStaleOldAppointment) {
+      if (empStatus === 'historical' || datedNews || hasStaleOldAppointment || titleLineClosedPast) {
         affiliationStatus = 'FORMER_SUSPECTED';
         reason = 'historical';
       } else if (empStatus === 'other_employer' || isIrSubdomain || hasCrossGroupOrProxy) {
@@ -517,47 +753,158 @@ export function bindWebsitePeople<T extends Person>(
       const pendingEmails: string[] = [];
       const pendingSocial: string[] = [];
 
+      const selfCandidate: WebsitePersonCandidate =
+        samePageCandidates.find((cand) => normEvalName(cand.fullName) === key) ?? {
+          fullName: p.fullName,
+          sourcePage: page.url,
+          fromModelVerified: true,
+        };
+      const otherCandidates = samePageCandidates.filter((cand) => normEvalName(cand.fullName) !== key);
+
+      const candidateAlignsWithEmail = (cleanedEmail: string, candidate: WebsitePersonCandidate): boolean =>
+        normEvalName(matcher.match(cleanedEmail, page.url)?.fullName ?? '') === normEvalName(candidate.fullName) ||
+        emailAlignsWithSameCardPerson({
+          email: cleanedEmail,
+          person: candidate,
+          samePagePeople: samePageCandidates,
+          companyWords,
+          companyDomain: company.domain,
+          companyName: company.name,
+        }) ||
+        emailMatchesPersonV3(cleanedEmail, candidate.fullName, company.name, company.domain) ||
+        emailMatchesPersonV5(cleanedEmail, candidate.fullName, company.name, company.domain, { scope: 'same_page' });
+
       const verifySinglePersonQuote = (quote: string): boolean => {
         if (!quote) return false;
         const qNames = normEvalName(quote.replace(EMAIL_STRIP_RE, ' '));
         if (!containsWholePhraseTokens(qNames, key) || hasOtherPerson(qNames)) return false;
-        // Must match inside a SINGLE card/section segment (never spanning across `\n\n` into footer or sibling cards)
-        // OR inside a single non-footer atomic block (e.g. a single <td> inside a two-person <tr> like CE11).
-        const inSingleSegment = renderedSegments.some(
+        // Must match inside a single non-footer atomic block (e.g. a single <td> inside a two-person <tr> like CE11,
+        // or a single-person card with a bio paragraph between name and email like P14)
+        // OR inside a single card/section segment without skipping over another person's name.
+        if (ownBlocksForSafety.some((b) => quoteChunksMatchContainer(quote, foldForQuoteMatch(b.text), b.text, key, 600))) {
+          return true;
+        }
+        return renderedSegments.some(
           (seg) =>
             containsWholePhraseTokens(seg.names, key) &&
             !hasOtherPerson(seg.names) &&
-            quoteChunksMatchContainer(quote, seg.quote),
+            quoteChunksMatchContainer(quote, seg.quote, seg.raw, key),
         );
-        if (inSingleSegment) return true;
-        return ownBlocksForSafety.some((b) => quoteChunksMatchContainer(quote, foldForQuoteMatch(b.text)));
+      };
+
+      const occBelongsExclusivelyToSelf = (occ: {
+        readonly isFooter: boolean;
+        readonly isLongUnstructured: boolean;
+        readonly normNoEmail: string;
+        readonly ancestors: readonly {
+          readonly tag: string;
+          readonly normNoEmail: string;
+          readonly crossedCardBoundary: boolean;
+        }[];
+      }): boolean => {
+        if (occ.isFooter) return false;
+        if (occ.isLongUnstructured) {
+          return containsWholePhraseTokens(occ.normNoEmail, key) && !hasOtherPerson(occ.normNoEmail);
+        }
+        return occ.ancestors.some(
+          (a) =>
+            (!a.crossedCardBoundary || a.tag === 'td' || a.tag === 'th') &&
+            containsWholePhraseTokens(a.normNoEmail, key) &&
+            !hasOtherPerson(a.normNoEmail),
+        );
       };
 
       const verifyWholePageEmailOwnership = (cleanedEmail: string): boolean => {
         if (!snapshot) return true;
         if (snapshot.anchorConflicts.has(cleanedEmail)) return false;
+        const matchedOwner = matcher.match(cleanedEmail, page.url);
+        if (matchedOwner) {
+          return normEvalName(matchedOwner.fullName) === key;
+        }
         const occs = snapshot.emailOccurrences.get(cleanedEmail);
         if (!occs || occs.length === 0 || occs.length > 32) return false;
-        if (normEvalName(matcher.match(cleanedEmail, page.url)?.fullName ?? '') === key) return true;
         // Every occurrence of this email across the ENTIRE page (all tags, any length) must belong
         // to this same person (never appearing in a footer, >450-char bio of another exec, or another card).
         for (const occ of occs) {
-          if (occ.isFooter) return false;
-          if (occ.isLongUnstructured) {
-            if (!containsWholePhraseTokens(occ.normNoEmail, key) || hasOtherPerson(occ.normNoEmail)) {
-              return false;
-            }
-            continue;
-          }
-          const hasOwnAncestor = occ.ancestors.some(
-            (a) =>
-              (!a.crossedCardBoundary || a.tag === 'td' || a.tag === 'th') &&
-              containsWholePhraseTokens(a.normNoEmail, key) &&
-              !hasOtherPerson(a.normNoEmail),
-          );
-          if (!hasOwnAncestor) return false;
+          if (!occBelongsExclusivelyToSelf(occ)) return false;
         }
         return true;
+      };
+
+      const verifyWholePagePhoneOwnership = (
+        targetE164: string,
+        targetExt: string,
+      ): { status: 'owned' | 'shared_company' | 'not_owned'; baseIsShared: boolean } => {
+        if (!snapshot) return { status: 'owned', baseIsShared: false };
+        let exactOwn = 0;
+        let exactOther = 0;
+        let exactFooter = false;
+        let baseOwn = 0;
+        let baseOther = 0;
+        let baseFooter = false;
+
+        for (const { occ, entries } of parsedPhoneOccs) {
+          const matchesExact = entries.some((e) => e.e164 === targetE164 && e.ext === targetExt);
+          const matchesBase = entries.some((e) => e.e164 === targetE164);
+          if (!matchesExact && !matchesBase) continue;
+          const isOwn = occBelongsExclusivelyToSelf(occ);
+          if (matchesBase) {
+            if (occ.isFooter) baseFooter = true;
+            else if (isOwn) baseOwn += 1;
+            else baseOther += 1;
+          }
+          if (matchesExact) {
+            if (occ.isFooter) exactFooter = true;
+            else if (isOwn) exactOwn += 1;
+            else exactOther += 1;
+          }
+        }
+
+        const baseIsShared = baseFooter || (baseOther > 0 && (baseOwn > 0 || baseOther >= 2));
+        if (exactOwn === 0) {
+          if (exactFooter || exactOther >= 2) {
+            return { status: 'shared_company', baseIsShared: true };
+          }
+          return { status: 'not_owned', baseIsShared };
+        }
+        if (exactFooter || exactOther > 0) {
+          return { status: 'shared_company', baseIsShared: true };
+        }
+        return { status: 'owned', baseIsShared };
+      };
+
+      const verifyWholePageSocialOwnership = (rawUrl: string): boolean => {
+        if (!snapshot) return true;
+        const canonical = canonicalizeSocialUrlForLookup(rawUrl);
+        if (!canonical) return false;
+        const occs = snapshot.socialOccurrences.get(canonical);
+        if (!occs || occs.length === 0 || occs.length > 16) return false;
+        for (const occ of occs) {
+          if (!occBelongsExclusivelyToSelf(occ)) return false;
+        }
+        return true;
+      };
+
+      const demoteSharedNumberToCompany = (
+        channel: 'phone' | 'whatsapp',
+        e164: string,
+        purpose?: string,
+      ): void => {
+        if (!sourceUrl) return;
+        addUniquePublishedNumber(outputs?.publishedNumbers, {
+          channel,
+          value: e164,
+          sourceType: outputs?.sourceType ?? 'team_page',
+          sourceUrl,
+          ...(channel === 'phone' ? { phoneType: 'landline' } : {}),
+          attributionScope: 'COMPANY_HOTLINE',
+          labelStatus: purpose ? 'explicit_label' : 'no_label_on_page',
+          ...(purpose ? { rawLabel: purpose.slice(0, 120) } : {}),
+          pageLocation: 'person_card',
+          attributionMethod: 'model_verified',
+          credibilityTier: 'HIGH',
+          confidence: 80,
+        });
       };
 
       const rawChannels = ms.channels ?? [];
@@ -565,7 +912,7 @@ export function bindWebsitePeople<T extends Person>(
         const kind = ch.kind;
         const scope = ch.owner_scope ?? 'personal';
         const rawVal = ch.value?.trim();
-        const quote = ch.quote?.trim() ?? '';
+        const quote = ch.quote?.trim() || empQuote;
         const purpose = ch.purpose?.trim() || undefined;
         if (!kind || !rawVal) continue;
 
@@ -592,20 +939,7 @@ export function bindWebsitePeople<T extends Person>(
           const e164 = parsed?.number?.number;
           const ext = (ch.ext ?? parsed?.number?.ext ?? '').replace(/\D/gu, '');
           if (e164 && sourceUrl && quoteInText(quote)) {
-            addUniquePublishedNumber(outputs?.publishedNumbers, {
-              channel: kind === 'whatsapp' ? 'whatsapp' : 'phone',
-              value: e164,
-              sourceType: outputs?.sourceType ?? 'team_page',
-              sourceUrl,
-              ...(kind !== 'whatsapp' ? { phoneType: 'landline' } : {}),
-              attributionScope: 'COMPANY_HOTLINE',
-              labelStatus: purpose ? 'explicit_label' : 'no_label_on_page',
-              ...(purpose ? { rawLabel: purpose.slice(0, 120) } : {}),
-              pageLocation: 'person_card',
-              attributionMethod: 'model_verified',
-              credibilityTier: 'HIGH',
-              confidence: 80,
-            });
+            demoteSharedNumberToCompany(kind === 'whatsapp' ? 'whatsapp' : 'phone', e164, purpose);
           }
           // Company switchboard/hotline can attach to a person ONLY with a verified personal extension!
           if (!ext || kind !== 'phone') {
@@ -643,17 +977,37 @@ export function bindWebsitePeople<T extends Person>(
 
         if (kind === 'email') {
           const cleaned = cleanEmail(rawVal)?.value?.toLowerCase();
+          const selfAligned = cleaned ? candidateAlignsWithEmail(cleaned, selfCandidate) : false;
+          const isFunctionalRole = Boolean(
+            cleaned &&
+              (isBusinessRoleMailbox(cleaned) ||
+                (isCompanyFunctionalMailbox(cleaned, company.domain, company.name) && !selfAligned)),
+          );
+          const ownedByAnotherIndexed = Boolean(
+            cleaned &&
+              !selfAligned &&
+              otherCandidates.some((other) => candidateAlignsWithEmail(cleaned, other)),
+          );
+          const requiresNameAlignment = LATIN_OR_CYRILLIC_RE.test(p.fullName);
           if (
             !cleaned ||
             !companyEmailDomain(cleaned, company.domain) ||
-            isBusinessRoleMailbox(cleaned) ||
+            isFunctionalRole ||
             isRecruitmentMailbox(cleaned) ||
             isPlaceholderPersonalEmail(cleaned) ||
+            ownedByAnotherIndexed ||
+            (requiresNameAlignment && !selfAligned) ||
             !quote.toLowerCase().includes(cleaned) ||
             (modelChannelCiters.get(`email:${cleaned}`)?.size ?? 0) > 1 ||
             !verifyWholePageEmailOwnership(cleaned)
           ) {
-            if (cleaned && isBusinessRoleMailbox(cleaned) && sourceUrl && !snapshot?.anchorConflicts.has(cleaned)) {
+            if (
+              cleaned &&
+              isFunctionalRole &&
+              companyEmailDomain(cleaned, company.domain) &&
+              sourceUrl &&
+              !snapshot?.anchorConflicts.has(cleaned)
+            ) {
               const { emailType } = classifyContactEmail(cleaned);
               addUniqueCompanyChannel(outputs?.companyChannels, {
                 channel: 'email',
@@ -687,15 +1041,26 @@ export function bindWebsitePeople<T extends Person>(
             targetE164 &&
               numsInQuote.some(({ number }) => number.number === targetE164 && (number.ext ?? '') === targetExt),
           );
+          const citersCount = targetE164 ? (modelChannelCiters.get(`phone:${targetE164}#${targetExt}`)?.size ?? 0) : 0;
+          const ownership = targetE164
+            ? verifyWholePagePhoneOwnership(targetE164, targetExt)
+            : { status: 'not_owned' as const, baseIsShared: false };
           if (
             !targetE164 ||
             !matchedInQuote ||
-            (modelChannelCiters.get(`phone:${targetE164}#${targetExt}`)?.size ?? 0) > 1
+            citersCount > 1 ||
+            ownership.status !== 'owned'
           ) {
+            if (targetE164 && (ownership.status === 'shared_company' || citersCount > 1) && !targetExt) {
+              demoteSharedNumberToCompany('phone', targetE164, purpose);
+            }
             rejected.push('phone');
             continue;
           }
-          const isHotline = scope === 'switchboard' || scope === 'hotline';
+          const isHotline = scope === 'switchboard' || scope === 'hotline' || (Boolean(targetExt) && ownership.baseIsShared);
+          if (isHotline && ownership.baseIsShared) {
+            demoteSharedNumberToCompany('phone', targetE164, purpose);
+          }
           if (!verifiedPhones.some((vp) => vp.value === targetE164 && (vp.phoneExt ?? '') === targetExt)) {
             const label = verifiedPhones.length === 0 ? 'phone' : `phone${verifiedPhones.length - 1}`;
             verifiedPhones.push({
@@ -715,10 +1080,18 @@ export function bindWebsitePeople<T extends Person>(
         if (kind === 'whatsapp') {
           const parsedWa = findPhoneNumbersInText(rawVal, countryHint ?? undefined)[0];
           const targetWa = parsedWa?.number?.number ?? rawVal;
+          const targetWaKey = parsedWa?.number?.number ?? rawVal.toLowerCase().replace(/[^\d+]+/gu, '');
           const inQuote =
             quote.toLowerCase().includes(rawVal.toLowerCase()) ||
             Boolean(parsedWa && findPhoneNumbersInText(quote, countryHint ?? undefined).some(({ number }) => number.number === targetWa));
-          if (!inQuote || (modelChannelCiters.get(`whatsapp:${rawVal.toLowerCase()}`)?.size ?? 0) > 1) {
+          const citersCount = modelChannelCiters.get(`whatsapp:${targetWaKey || rawVal.toLowerCase()}`)?.size ?? 0;
+          const ownership = parsedWa?.number?.number
+            ? verifyWholePagePhoneOwnership(parsedWa.number.number, '')
+            : { status: 'owned' as const, baseIsShared: false };
+          if (!inQuote || citersCount > 1 || ownership.status !== 'owned') {
+            if (parsedWa?.number?.number && (ownership.status === 'shared_company' || citersCount > 1)) {
+              demoteSharedNumberToCompany('whatsapp', parsedWa.number.number, purpose);
+            }
             rejected.push('whatsapp');
             continue;
           }
@@ -733,13 +1106,16 @@ export function bindWebsitePeople<T extends Person>(
           continue;
         }
 
-        // linkedin, xing, other_social
+        // linkedin, xing, other_social — whole-page ownership & single-card grounding (Blocking 1)
         const lowVal = rawVal.toLowerCase();
+        const canonicalSocial = canonicalizeSocialUrlForLookup(rawVal);
         const urlPresent =
-          quote.toLowerCase().includes(lowVal) &&
+          (quote.toLowerCase().includes(lowVal) ||
+            (Boolean(canonicalSocial) && quote.toLowerCase().includes(canonicalSocial))) &&
           !snapshot?.footerHrefs.has(rawVal) &&
           (!snapshot || snapshot.pageHrefs.has(rawVal) || snapshot.renderedText.toLowerCase().includes(lowVal));
-        if (!urlPresent || (modelChannelCiters.get(`${kind}:${lowVal}`)?.size ?? 0) > 1) {
+        const socialCitersCount = modelChannelCiters.get(`${kind}:${canonicalSocial || lowVal}`)?.size ?? 0;
+        if (!urlPresent || socialCitersCount > 1 || !verifyWholePageSocialOwnership(rawVal)) {
           if (kind === 'linkedin' || kind === 'xing') pendingSocial.push(kind);
           rejected.push(kind);
           continue;
@@ -767,6 +1143,28 @@ export function bindWebsitePeople<T extends Person>(
             points[label] = 'model-quote';
             quotes[label] = quote;
             if (purpose) channelPurposes[label] = purpose;
+          }
+        }
+      }
+
+      // Deterministic same-card email binding when the model verified a CURRENT person on the page
+      // without repeating their card's email (e.g. TYPO3/Joomla restored mailto, R3-12) and did not reject it.
+      if (current && verifiedEmails.length === 0 && !rejected.includes('email')) {
+        const owned = byOwner.get(key);
+        if (owned?.length === 1) {
+          const candidateEmail = cleanEmail(owned[0]!)?.value?.toLowerCase();
+          if (
+            candidateEmail &&
+            companyEmailDomain(candidateEmail, company.domain) &&
+            !isBusinessRoleMailbox(candidateEmail) &&
+            !isRecruitmentMailbox(candidateEmail) &&
+            !isPlaceholderPersonalEmail(candidateEmail) &&
+            !snapshot?.anchorConflicts.has(candidateEmail) &&
+            (modelChannelCiters.get(`email:${candidateEmail}`)?.size ?? 0) <= 1 &&
+            verifyWholePageEmailOwnership(candidateEmail)
+          ) {
+            verifiedEmails.push(candidateEmail);
+            points.email = 'same-card';
           }
         }
       }

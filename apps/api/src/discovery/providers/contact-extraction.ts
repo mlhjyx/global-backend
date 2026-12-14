@@ -189,11 +189,7 @@ export async function extractPeopleFromPage(
         })}\n`
       : '';
   const websiteDirectInstructions = page.companyDomain
-    ? `官网抽取要求：按采购、技术选型、生产、质量、管理、销售优先，最多返回前 20 人（严禁超 25 人）；` +
-      `每人写明 employment_status（current/historical/other_employer/unknown）与最短连续原文 employment_quote，` +
-      `有明示时补齐 business_scope、material_groups、location、languages、reports_to、appointed_at/departed_at/tenure_quote；` +
-      `所有联系方式写入 channels[]（标清 owner_scope=personal/department/switchboard/hotline、purpose、ext 与同时含姓名和渠道值的连续原文 quote，不要重复填顶层 email/phone/evidence，见 mailto-conflict 不标 personal）；` +
-      `公司级采购入口（供应商门户/采购表单/资质要求/招标公告/部门箱/总机/热线）写入 company_entries，页面更新日期写 page_updated_at/page_updated_quote；缺失字段省略。\n`
+    ? `官网抽取：严格遵守系统提示，最多返回前 20 人；官网页不要重复填顶层 email/phone/evidence，缺失字段省略。\n`
     : '';
   const extract = () => executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,

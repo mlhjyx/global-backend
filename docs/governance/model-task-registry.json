@@ -255,7 +255,7 @@
     },
     "contact.find_decision_makers": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "633e2b15f04421bac96e9e58e497f3687c121f510477e56e6307078782ae6bce",
+      "promptTemplateHash": "4251d29cfef767f9818802ed5e186c6897ceeabaad73f66724e1a2b6a0683108",
       "promptSources": [
         "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
         "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",

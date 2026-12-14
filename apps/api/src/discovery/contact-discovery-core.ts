@@ -476,11 +476,35 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         : {}),
     });
   }
-  // 公司级采购入口与页面更新等非个人证据落入 company FieldEvidence（去重写入）。
+  // 公司级采购入口与页面更新等非个人证据落入 company FieldEvidence（按条目语义 (sourceUrl, kind, value) 去重，不因模型换说法或页内动态令牌重复追加）。
   if (input.companyEvidence?.length && res.suppressed !== true) {
-    const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findFirst?: unknown } }).fieldEvidence;
+    const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findMany?: unknown; findFirst?: unknown } }).fieldEvidence;
     if (typeof feDelegate?.create === 'function') {
+      const normalizeEntryKey = (sourceUrl: string, kind: unknown, value: unknown): string =>
+        `${sourceUrl}|${String(kind ?? '')}|${String(value ?? '').trim().toLowerCase().replace(/\s+/gu, ' ')}`;
+      const sourceUrls = [...new Set(input.companyEvidence.slice(0, 32).map((i) => i.sourceUrl))];
+      const existingKeys = new Set<string>();
+      if (typeof feDelegate.findMany === 'function') {
+        const prevRows = await tx.fieldEvidence.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            entityType: 'company',
+            entityId: input.company.id,
+            field: 'company.procurement_entries',
+            sourceUrl: { in: sourceUrls },
+          },
+          select: { sourceUrl: true, value: true },
+        });
+        for (const row of prevRows) {
+          const val = row.value as Record<string, unknown> | null;
+          if (val && typeof val === 'object' && row.sourceUrl) {
+            existingKeys.add(normalizeEntryKey(row.sourceUrl, val.kind, val.value));
+          }
+        }
+      }
       for (const item of input.companyEvidence.slice(0, 32)) {
+        const entryKey = normalizeEntryKey(item.sourceUrl, item.kind, item.value);
+        if (existingKeys.has(entryKey)) continue;
         const evidenceValue = {
           kind: item.kind,
           value: item.value,
@@ -489,7 +513,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
           ...(item.pageUpdatedAt ? { page_updated_at: item.pageUpdatedAt } : {}),
         } as unknown as Prisma.InputJsonValue;
         const existing =
-          typeof feDelegate.findFirst === 'function'
+          typeof feDelegate.findMany !== 'function' && typeof feDelegate.findFirst === 'function'
             ? await tx.fieldEvidence.findFirst({
                 where: {
                   workspaceId: input.workspaceId,
@@ -517,6 +541,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
               dataClass: item.kind === 'department_email' ? 'amber' : 'green',
             },
           });
+          existingKeys.add(entryKey);
         }
       }
     }

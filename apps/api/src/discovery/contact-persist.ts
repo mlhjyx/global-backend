@@ -17,7 +17,13 @@ import {
   similarNames,
   type PersonalChannel,
 } from './person-binding';
-import { hasSufficientNameForNameOnlyMerge, resolvePersonIdentity, resolveSameCompanyNamedPerson, PersonResolveHit } from './person-identity';
+import {
+  hasSufficientNameForNameOnlyMerge,
+  resolvePersonIdentity,
+  resolveSameCompanyNamedPerson,
+  resolveWebsiteDepartureDowngradeTarget,
+  PersonResolveHit,
+} from './person-identity';
 import {
   isContactPointPiiType,
   normalizeContactPhoneExt,
@@ -106,7 +112,14 @@ const NAME_ONLY_MERGE_RULES: ReadonlySet<PersonResolveHit['matchRule']> = new Se
   'name_title_missing',
   'name_same_page',
   'name_same_run',
+  'website_departure_downgrade',
 ]);
+
+/** Semantic comparison projection for `person.page_binding`: ignores whole-page HTML digest so CSRF/nonce churn never duplicates evidence. */
+function semanticPageBindingFingerprint(raw: Record<string, unknown>): string {
+  const { digest: _digest, observationDigest: _obsDigest, ...rest } = raw;
+  return JSON.stringify(rest);
+}
 
 /**
  * 事务内同一次运行（同一 tx + workspace + company）已观测/写入的联系人 ID 集合：
@@ -393,6 +406,10 @@ async function touchContactOnReobservation(
     const acq = operatorLocked ? null : (p.acquisitionMethod ?? null);
     const conf = operatorLocked ? null : (p.identityConfidence ?? null);
     const aff = operatorLocked ? null : (p.affiliationStatus ?? null);
+    const downgradeToFormer =
+      !operatorLocked &&
+      args.candidate.pageBinding?.status === 'FORMER_SUSPECTED' &&
+      p.affiliationStatus === 'FORMER_SUSPECTED';
     // S4：仅在当前行职位与本次观测一致，或两者均无职位时，才用本次观测补空职位相关列，
     // 防止重见旧观测把不同职位的 role_status / buying_role / title_source_method 错写进当前职位。
     const canBackfillRoleFields = !operatorLocked && (sameTitle || (!existingTitleKey && !incomingTitleKey));
@@ -420,8 +437,16 @@ async function touchContactOnReobservation(
           acquisition_method = COALESCE(acquisition_method, ${acq}::varchar),
           title_source_method = COALESCE(title_source_method, ${titleSourceMethod}::varchar),
           identity_confidence = COALESCE(identity_confidence, ${conf}::smallint),
-          affiliation_status = COALESCE(affiliation_status, ${aff}::varchar),
-          role_status = COALESCE(role_status, ${roleStatus}::varchar),
+          affiliation_status = CASE
+            WHEN ${downgradeToFormer}::boolean AND (affiliation_status IS NULL OR affiliation_status IN ('CURRENT', 'PENDING_VERIFY'))
+              THEN 'FORMER_SUSPECTED'
+            ELSE COALESCE(affiliation_status, ${aff}::varchar)
+          END,
+          role_status = CASE
+            WHEN ${downgradeToFormer}::boolean AND role_status = 'CONFIRMED'
+              THEN 'CONTEXT_INFERRED'
+            ELSE COALESCE(role_status, ${roleStatus}::varchar)
+          END,
           buying_role = COALESCE(buying_role, ${buyingRole}::varchar)
       WHERE id = ${args.contactId}::uuid
         AND workspace_id = ${args.workspaceId}::uuid
@@ -432,6 +457,7 @@ async function touchContactOnReobservation(
           OR (title_source_method IS NULL AND ${titleSourceMethod}::varchar IS NOT NULL)
           OR (identity_confidence IS NULL AND ${conf}::smallint IS NOT NULL)
           OR (affiliation_status IS NULL AND ${aff}::varchar IS NOT NULL)
+          OR (${downgradeToFormer}::boolean AND affiliation_status IN ('CURRENT', 'PENDING_VERIFY'))
           OR (role_status IS NULL AND ${roleStatus}::varchar IS NOT NULL)
           OR (buying_role IS NULL AND ${buyingRole}::varchar IS NOT NULL)
         )
@@ -1227,6 +1253,7 @@ export async function persistDiscoveredContacts(
           })),
         };
         const serializedObs = JSON.stringify(observation);
+        const semanticObsKey = semanticPageBindingFingerprint(observation as Record<string, unknown>);
         let duplicateBindingEvidence = false;
         const feDelegate = (tx as { fieldEvidence?: { findFirst?: unknown } }).fieldEvidence;
         if (typeof feDelegate?.findFirst === 'function') {
@@ -1247,7 +1274,14 @@ export async function persistDiscoveredContacts(
                 workspaceId: args.workspaceId,
                 purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
               });
-              duplicateBindingEvidence = prevPlain === serializedObs;
+              if (prevPlain === serializedObs) {
+                duplicateBindingEvidence = true;
+              } else {
+                const prevParsed = JSON.parse(prevPlain) as Record<string, unknown>;
+                duplicateBindingEvidence =
+                  Boolean(prevParsed && typeof prevParsed === 'object') &&
+                  semanticPageBindingFingerprint(prevParsed) === semanticObsKey;
+              }
             } catch {
               duplicateBindingEvidence = false;
             }
@@ -1473,7 +1507,19 @@ export async function persistDiscoveredContacts(
           ...(sameCardEmailGroup ? { sameCardEmailGroup } : {}),
         })
       : null;
-    const effectiveHit = hit ?? namedHit;
+    const departureHit =
+      !hit && !namedHit && website
+        ? resolveWebsiteDepartureDowngradeTarget({
+            people,
+            fullName: c.fullName,
+            title: c.title,
+            pageBinding: binding,
+            channels,
+            registryValues,
+            sourcePages: [c.sourcePage, c.emailSourcePage],
+          })
+        : null;
+    const effectiveHit = hit ?? namedHit ?? departureHit;
     const effectiveAmbiguous = effectiveHit ? false : ambiguous;
     const contactId = rosterTarget
       ? (await touchContactOnReobservation(tx, {
@@ -1999,15 +2045,29 @@ async function mergeIntoContact(
           patch.identityConfidence = candidateConfidence;
         }
       }
+      const isWebsiteDepartureDowngrade =
+        (args.adapterKey === 'decision_maker' || args.adapterKey === 'public_web') &&
+        ((c.pageBinding?.status === 'FORMER_SUSPECTED' &&
+          meta.provenance.affiliationStatus === 'FORMER_SUSPECTED') ||
+          (hit.matchRule === 'website_departure_downgrade' &&
+            c.pageBinding?.status === 'PENDING_VERIFY' &&
+            c.pageBinding?.reason === 'other_employer' &&
+            meta.provenance.affiliationStatus === 'PENDING_VERIFY'));
       if (
         meta.provenance.affiliationStatus &&
         existing.affiliationStatus !== 'FORMER_SUSPECTED' &&
         existing.affiliationStatus !== 'CONCURRENT' &&
         (existing.affiliationStatus === null ||
           (existing.affiliationStatus === 'PENDING_VERIFY' &&
-            meta.provenance.affiliationStatus === 'CURRENT'))
+            meta.provenance.affiliationStatus === 'CURRENT') ||
+          (isWebsiteDepartureDowngrade &&
+            (existing.affiliationStatus === 'CURRENT' ||
+              existing.affiliationStatus === 'PENDING_VERIFY')))
       ) {
         patch.affiliationStatus = meta.provenance.affiliationStatus;
+        if (isWebsiteDepartureDowngrade && existing.roleStatus === 'CONFIRMED') {
+          patch.roleStatus = 'CONTEXT_INFERRED';
+        }
       }
     }
     if (!existing.primarySourceUrl && meta.profileSourceUrl) {

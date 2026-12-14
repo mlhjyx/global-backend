@@ -864,7 +864,10 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     const person = pickCandidatePerson(people, candidate.fullName);
     if (!person) return null;
     const clean = (value?: string): string | undefined => value?.trim() || undefined;
-    const rawPageEmail = cleanEmail(person.email)?.value;
+    const channelEmail = person.channels?.find(
+      (ch) => ch.kind === 'email' && (ch.owner_scope ?? 'personal') === 'personal' && ch.value?.trim(),
+    )?.value;
+    const rawPageEmail = cleanEmail(person.email ?? channelEmail)?.value;
     const pageEmail =
       rawPageEmail &&
       company.domain &&
@@ -880,7 +883,10 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
         .map((p) => p.replace(/\D+/gu, ''))
         .filter((digits) => digits.length >= 7),
     );
-    const rawPagePhone = cleanPhone(person.phone);
+    const channelPhone = person.channels?.find(
+      (ch) => ch.kind === 'phone' && (ch.owner_scope ?? 'personal') === 'personal' && ch.value?.trim(),
+    )?.value;
+    const rawPagePhone = cleanPhone(person.phone ?? channelPhone);
     const pagePhone =
       rawPagePhone && !companyPhoneKeys.has(rawPagePhone.replace(/\D+/gu, ''))
         ? rawPagePhone
