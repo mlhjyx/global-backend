@@ -214,7 +214,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_claims': {
     id: 'company_understanding.extract_claims',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     // 理解管线的页面抓取以本契约身份经 Broker（understanding.activities）——白名单收口②填实。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get', 'web_origin.resolve'],
     maxCostCents: 20,
@@ -246,7 +246,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_profile': {
     id: 'company_understanding.extract_profile',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -271,7 +271,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_offerings': {
     id: 'company_understanding.extract_offerings',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -442,7 +442,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.classify_trade_role': {
     id: 'discovery.classify_trade_role',
-    promptVersion: 'prompt-v4',
+    promptVersion: 'prompt-v5',
     // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get / web_origin.resolve。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get', 'web_origin.resolve'],
     maxCostCents: 3,
@@ -703,7 +703,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
    */
   'discovery.quick_judge': {
     id: 'discovery.quick_judge',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -730,7 +730,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
-    promptVersion: 'prompt-v3',
+    promptVersion: 'prompt-v4',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
