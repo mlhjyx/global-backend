@@ -5,7 +5,14 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import { chunkMarkdown, formatDocPageMarker, formatDocPageUnknownMarker } from '../common/chunker';
+import {
+  chunkMarkdown,
+  formatDocPageMarker,
+  formatDocPageUnknownMarker,
+  formatDocSourceMarker,
+  type ChunkSourceKind,
+  type DocPageMarkerOptions,
+} from '../common/chunker';
 import type { DoclingAsyncOptions, DoclingClient, DoclingPageImage } from '../infra-clients/docling.client';
 import type { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import { KbIngestError } from '../infra-clients/kb-errors';
@@ -27,6 +34,7 @@ import { computePdfPageBatches, countPdfPages } from './pdf-page-utils';
 import {
   analyzeSellerDocumentTextChunks,
   analyzeSellerDocumentVisionPages,
+  type SellerDocumentAiBatchStats,
   type SellerDocumentAiProduct,
 } from './seller-document-ai-analyzer';
 
@@ -126,6 +134,15 @@ type ParsedMetaState = {
   aiProductsCount?: number;
   aiClaimsCount?: number;
   visionUsed?: boolean;
+  extractionComplete?: boolean;
+  extractionPending?: boolean;
+  extractedPages?: number[];
+  skippedExtractionPages?: number[];
+  failedExtractionPages?: number[];
+  truncatedProductsCount?: number;
+  truncatedCandidatesCount?: number;
+  foldedDuplicatesCount?: number;
+  coveredClaimPages?: number[];
 };
 
 function backoffSeconds(attempt: number): number {
@@ -228,14 +245,43 @@ export function splitDoclingPagesToMap(
   return map;
 }
 
-export function assembleAnnotatedPageMarkdown(pageMap: ReadonlyMap<number, string>): string {
+const INLINE_DOC_SOURCE_LINE_RE =
+  /^<!--\s*doc-source:(?:source=)?(text_layer|vision_ocr|ocr_force)(?:\s+image_sha256=([0-9a-f]{64}))?\s*-->\s*\r?\n?/u;
+
+function stripInlineDocSource(text: string): { readonly body: string; readonly inlineMeta?: DocPageMarkerOptions } {
+  const m = INLINE_DOC_SOURCE_LINE_RE.exec(text);
+  if (!m) return { body: text };
+  return {
+    body: text.slice(m[0].length),
+    inlineMeta: {
+      sourceKind: m[1] as ChunkSourceKind,
+      ...(m[2] ? { pageImageSha256: m[2] } : {}),
+    },
+  };
+}
+
+export function assembleAnnotatedPageMarkdown(
+  pageMap: ReadonlyMap<number, string>,
+  pageMetaMap?: ReadonlyMap<number, DocPageMarkerOptions>,
+): string {
   const entries = [...pageMap.entries()]
     .filter(([, text]) => text.trim().length > 0)
     .sort((a, b) => a[0] - b[0]);
   return entries
-    .map(([pageNo, text]) =>
-      `${pageNo >= 1 ? formatDocPageMarker(pageNo) : formatDocPageUnknownMarker()}\n${text.trim()}`,
-    )
+    .map(([pageNo, rawText]) => {
+      const { body, inlineMeta } = stripInlineDocSource(rawText.trim());
+      const explicitMeta = pageMetaMap?.get(pageNo);
+      const mergedMeta: DocPageMarkerOptions | undefined =
+        explicitMeta || inlineMeta
+          ? {
+              ...(inlineMeta ?? {}),
+              ...(explicitMeta ?? {}),
+            }
+          : undefined;
+      const marker =
+        pageNo >= 1 ? formatDocPageMarker(pageNo, mergedMeta) : formatDocPageUnknownMarker(mergedMeta);
+      return `${marker}\n${body.trim()}`;
+    })
     .join('\n\n');
 }
 
@@ -320,6 +366,9 @@ export interface InjectVisionMarkdownResult {
   readonly hasUnattributedText: boolean;
 }
 
+const VISION_PAGE_COMMENT_RE =
+  /^<!--\s*doc-page:(\d+)(?:\s+source=(text_layer|vision_ocr|ocr_force))?(?:\s+image_sha256=([0-9a-f]{64}))?\s*-->$/u;
+
 export function injectVisionMarkdownIntoPages(
   pageMap: Map<number, string>,
   targetPages: readonly number[],
@@ -331,34 +380,64 @@ export function injectVisionMarkdownIntoPages(
   if (!trimmed || targetPages.length === 0) {
     return { populatedPages, hasUnattributedText };
   }
-  const appendPage = (pageNo: number, body: string) => {
+  const appendPage = (pageNo: number, body: string, meta?: DocPageMarkerOptions) => {
     const cleaned = body.trim();
     if (!cleaned) return;
+    const prefix = meta && (meta.sourceKind || meta.pageImageSha256) ? `${formatDocSourceMarker(meta)}\n` : '';
     const existing = pageMap.get(pageNo)?.trim() ?? '';
-    pageMap.set(pageNo, existing ? `${existing}\n\n${cleaned}` : cleaned);
+    if (existing) {
+      pageMap.set(pageNo, `${existing}\n\n${prefix}${cleaned}`);
+    } else {
+      pageMap.set(pageNo, `${prefix}${cleaned}`);
+    }
     if (pageNo >= 1) populatedPages.add(pageNo);
     else hasUnattributedText = true;
   };
   if (targetPages.length === 1) {
     const onlyPage = targetPages[0]!;
-    const strippedSingle = trimmed.replace(
-      new RegExp(`^<!--\\s*doc-page:${onlyPage}\\s*-->\\s*\\r?\\n?`, 'u'),
-      '',
-    );
-    appendPage(onlyPage, strippedSingle);
+    const firstLineBreak = trimmed.indexOf('\n');
+    const firstLine = (firstLineBreak >= 0 ? trimmed.slice(0, firstLineBreak) : trimmed).trim();
+    const commentMatch = VISION_PAGE_COMMENT_RE.exec(firstLine);
+    if (commentMatch && Number(commentMatch[1]) === onlyPage) {
+      const rest = firstLineBreak >= 0 ? trimmed.slice(firstLineBreak + 1) : '';
+      const meta: DocPageMarkerOptions | undefined =
+        commentMatch[2] || commentMatch[3]
+          ? {
+              ...(commentMatch[2] ? { sourceKind: commentMatch[2] as ChunkSourceKind } : {}),
+              ...(commentMatch[3] ? { pageImageSha256: commentMatch[3] } : {}),
+            }
+          : undefined;
+      appendPage(onlyPage, rest, meta);
+      return { populatedPages, hasUnattributedText };
+    }
+    appendPage(onlyPage, trimmed);
     return { populatedPages, hasUnattributedText };
   }
 
   const targetSet = new Set(targetPages);
-  // 优先识别显式 `<!-- doc-page:N -->` 或单页标题（如 `# Page 6`、`## ISM330DHCX — page 10/167`、`## PDF 第 4 页`），跳过 `## Pages 6, 7` 汇总壳标题
+  // 优先识别显式 `<!-- doc-page:N ... -->` 或单页标题（如 `# Page 6`、`## ISM330DHCX — page 10/167`、`## PDF 第 4 页`），跳过 `## Pages 6, 7` 汇总壳标题
   const lines = trimmed.split('\n');
-  const markers: Array<{ readonly lineIdx: number; readonly pageNo: number; readonly keepLine: boolean }> = [];
+  const markers: Array<{
+    readonly lineIdx: number;
+    readonly pageNo: number;
+    readonly keepLine: boolean;
+    readonly meta?: DocPageMarkerOptions;
+  }> = [];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim();
-    const commentMatch = /^<!--\s*doc-page:(\d+)\s*-->$/u.exec(line);
+    const commentMatch = VISION_PAGE_COMMENT_RE.exec(line);
     if (commentMatch) {
       const pageNo = Number(commentMatch[1]);
-      if (targetSet.has(pageNo)) markers.push({ lineIdx: i, pageNo, keepLine: false });
+      if (targetSet.has(pageNo)) {
+        const meta: DocPageMarkerOptions | undefined =
+          commentMatch[2] || commentMatch[3]
+            ? {
+                ...(commentMatch[2] ? { sourceKind: commentMatch[2] as ChunkSourceKind } : {}),
+                ...(commentMatch[3] ? { pageImageSha256: commentMatch[3] } : {}),
+              }
+            : undefined;
+        markers.push({ lineIdx: i, pageNo, keepLine: false, ...(meta ? { meta } : {}) });
+      }
       continue;
     }
     if (!/^#{1,3}\s+/u.test(line)) continue;
@@ -386,7 +465,7 @@ export function injectVisionMarkdownIntoPages(
       const startLine = cur.keepLine ? cur.lineIdx : cur.lineIdx + 1;
       const endLine = i + 1 < markers.length ? markers[i + 1]!.lineIdx : lines.length;
       const body = lines.slice(startLine, endLine).join('\n').trim();
-      appendPage(cur.pageNo, body);
+      appendPage(cur.pageNo, body, cur.meta);
     }
     return { populatedPages, hasUnattributedText };
   }
@@ -636,6 +715,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         visionUsed: boolean;
         visionProducts: SellerDocumentAiProduct[];
         visionClaimsByPage: Map<number, ModelClaimSuggestion[]>;
+        visionStructuredCompletePages: ReadonlySet<number>;
+        visionBatchStats?: SellerDocumentAiBatchStats;
       }
     | { ok: false; code: string; terminal: boolean }
   > {
@@ -647,6 +728,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         visionUsed: false,
         visionProducts: [],
         visionClaimsByPage: new Map(),
+        visionStructuredCompletePages: new Set(),
       };
     }
 
@@ -721,11 +803,21 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     const pageMap = isPdf
       ? splitDoclingPagesToMap(rawMarkdown, 1, parsedPages ?? doclingPageCount)
       : new Map<number, string>();
+    const pageMetaMap = new Map<number, DocPageMarkerOptions>();
+    if (isPdf) {
+      for (const [pageNo, pageText] of pageMap.entries()) {
+        if (pageText.trim().length > 0) {
+          pageMetaMap.set(pageNo, { sourceKind: 'text_layer' });
+        }
+      }
+    }
     let markdown = isPdf ? normalizePdfPuaAscii(rawMarkdown) : rawMarkdown;
 
     let visionUsed = false;
     let visionProducts: SellerDocumentAiProduct[] = [];
     const visionClaimsByPage = new Map<number, ModelClaimSuggestion[]>();
+    const visionStructuredCompletePages = new Set<number>();
+    let visionBatchStats: SellerDocumentAiBatchStats | undefined;
 
     // L3 逐页按需兜底：基于 do_ocr=false 的原始文本层密度精准识别纯扫描件及混排扫描页；
     // 6 页上限只用于识图成本控制；其余未覆及或识图未恢复的稀疏页全部走 CPU force_ocr，绝不静默丢页。
@@ -794,6 +886,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           if (vision.visionUsed) {
             visionUsed = true;
             visionProducts = vision.products;
+            visionBatchStats = vision.batchStats;
+            if (vision.fullyStructuredPages) {
+              for (const pageNo of vision.fullyStructuredPages) {
+                visionStructuredCompletePages.add(pageNo);
+              }
+            }
             for (const [pageNo, list] of vision.modelSuggestionsByChunk.entries()) {
               if (list.length > 0) {
                 visionClaimsByPage.set(pageNo, [...list]);
@@ -807,11 +905,17 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               if (injected.populatedPages.size > 0) {
                 for (const pageNo of injected.populatedPages) {
                   visionRecoveredPages.add(pageNo);
+                  const prov = vision.pageProvenance?.get(pageNo);
+                  pageMetaMap.set(pageNo, {
+                    sourceKind: 'vision_ocr',
+                    ...(prov?.pageImageSha256 ? { pageImageSha256: prov.pageImageSha256 } : {}),
+                  });
                 }
               } else if (injected.hasUnattributedText) {
                 for (const pageNo of targetPageNos) {
                   visionRecoveredPages.add(pageNo);
                 }
+                pageMetaMap.set(UNKNOWN_DOC_PAGE, { sourceKind: 'vision_ocr' });
               }
             }
           }
@@ -861,6 +965,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               const existing = pageMap.get(pageNo) ?? '';
               if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
                 pageMap.set(pageNo, pageText);
+                pageMetaMap.set(pageNo, { sourceKind: 'ocr_force' });
               }
             }
           } catch (ocrError) {
@@ -892,7 +997,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     }
 
     if (isPdf) {
-      const assembled = assembleAnnotatedPageMarkdown(pageMap);
+      const assembled = assembleAnnotatedPageMarkdown(pageMap, pageMetaMap);
       markdown = assembled;
     }
 
@@ -905,6 +1010,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       visionUsed,
       visionProducts,
       visionClaimsByPage,
+      visionStructuredCompletePages,
+      ...(visionBatchStats ? { visionBatchStats } : {}),
     };
   }
 
@@ -949,28 +1056,46 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     chunkSeqs?: readonly number[];
     visionProducts?: readonly SellerDocumentAiProduct[];
     visionClaimsByPage?: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
+    visionStructuredCompletePages?: ReadonlySet<number>;
+    visionBatchStats?: SellerDocumentAiBatchStats;
     existingClaimsCount?: number;
     correlationSuffix?: string;
     pulse: (stage: string) => void;
     signal?: AbortSignal;
-  }): Promise<{ aiProductsCount: number; aiClaimsCount: number }> {
+  }): Promise<{
+    aiProductsCount: number;
+    aiClaimsCount: number;
+    extractionComplete: boolean;
+    extractedPages: number[];
+    skippedExtractionPages: number[];
+    failedExtractionPages: number[];
+    truncatedProductsCount: number;
+    truncatedCandidatesCount: number;
+    foldedDuplicatesCount: number;
+    coveredClaimPages: number[];
+  }> {
     let aiClaimsCount = 0;
+    let truncatedCandidatesCount = 0;
+    let foldedDuplicatesCount = 0;
+    let coveredClaimPages: number[] = [];
     const allProducts: SellerDocumentAiProduct[] = [...(args.visionProducts ?? [])];
     const modelSuggestionsByChunk = mapPageSuggestionsToChunks(args.visionClaimsByPage, args.chunks);
-    const visionCoveredPages = new Set<number>();
-    if (args.visionClaimsByPage) {
-      for (const [pageNo, list] of args.visionClaimsByPage.entries()) {
-        if (list.length > 0) visionCoveredPages.add(pageNo);
-      }
-    }
+    // 仅跳过视觉二段已完整结构化（零失败/零截断）的页，绝不因某页已有 1 条建议就跳过整页文本抽取
+    const visionFullyStructuredPages = args.visionStructuredCompletePages ?? new Set<number>();
 
-    // L2 文本分批并发 AI 抽取：跳过视觉路径已产出结构化事实的页，混排文档的文字页与未覆盖页照常分析；
-    // 缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态。
+    const extractedPageSet = new Set<number>(args.visionBatchStats?.coveredPages ?? []);
+    const skippedPageSet = new Set<number>(args.visionBatchStats?.skippedPages ?? []);
+    const failedPageSet = new Set<number>(args.visionBatchStats?.failedPages ?? []);
+    let truncatedProductsCount = args.visionBatchStats?.truncatedProductsCount ?? 0;
+    let extractionComplete = args.visionBatchStats ? args.visionBatchStats.extractionComplete : true;
+
+    // L2 文本分批并发 AI 抽取：仅跳过视觉已完整结构化的页，混排文字页及视觉未完整结构化页照常分析；
+    // 缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态，但必须如实记录未覆盖页。
     const textChunksToAnalyze =
-      visionCoveredPages.size > 0
+      visionFullyStructuredPages.size > 0
         ? args.chunks.filter((ch) => {
             const pageNo = readChunkPageNumber(ch.meta);
-            return pageNo === undefined || !visionCoveredPages.has(pageNo);
+            return pageNo === undefined || !visionFullyStructuredPages.has(pageNo);
           })
         : args.chunks;
     if (deps.gateway && textChunksToAnalyze.length > 0) {
@@ -985,6 +1110,23 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         correlationSuffix: args.correlationSuffix,
         signal: args.signal,
       });
+      if (analyzed.batchStats) {
+        for (const p of analyzed.batchStats.coveredPages) {
+          extractedPageSet.add(p);
+          skippedPageSet.delete(p);
+          failedPageSet.delete(p);
+        }
+        for (const p of analyzed.batchStats.skippedPages) skippedPageSet.add(p);
+        for (const p of analyzed.batchStats.failedPages) failedPageSet.add(p);
+        truncatedProductsCount += analyzed.batchStats.truncatedProductsCount;
+        if (!analyzed.batchStats.extractionComplete) extractionComplete = false;
+      } else if (analyzed.skipped) {
+        extractionComplete = false;
+        for (const ch of textChunksToAnalyze) {
+          const p = readChunkPageNumber(ch.meta);
+          if (p !== undefined) skippedPageSet.add(p);
+        }
+      }
       if (!analyzed.skipped) {
         allProducts.push(...analyzed.products);
         for (const [seq, list] of analyzed.modelSuggestionsByChunk.entries()) {
@@ -992,9 +1134,15 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           modelSuggestionsByChunk.set(seq, [...existing, ...list]);
         }
       }
+    } else if (!deps.gateway && textChunksToAnalyze.length > 0) {
+      extractionComplete = false;
+      for (const ch of textChunksToAnalyze) {
+        const p = readChunkPageNumber(ch.meta);
+        if (p !== undefined && !extractedPageSet.has(p)) skippedPageSet.add(p);
+      }
     }
 
-    // 单遍构建分块索引：确定性过滤跨型号错绑/倍率错，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
+    // 单遍构建分块索引：确定性过滤跨型号错绑/合并列错位/前缀幻觉，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
     const { groundedProducts, suggestionsByChunk: productSuggestionsByChunk } =
       groundDocumentProductsWithSuggestions(allProducts, args.chunks, 12);
     const aiProductsCount = new Set(groundedProducts.map(({ name }) => name)).size;
@@ -1029,6 +1177,15 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           },
         );
         aiClaimsCount = Array.isArray(res?.drafts) ? res.drafts.length : 0;
+        if (typeof res?.truncatedCandidatesCount === 'number') {
+          truncatedCandidatesCount = res.truncatedCandidatesCount;
+        }
+        if (typeof res?.foldedDuplicatesCount === 'number') {
+          foldedDuplicatesCount = res.foldedDuplicatesCount;
+        }
+        if (Array.isArray(res?.coveredPages)) {
+          coveredClaimPages = res.coveredPages;
+        }
       } catch (extractError) {
         log.warn(
           `seller document assisted claim extraction skipped (${args.input.documentId}): ${
@@ -1038,7 +1195,26 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       }
     }
 
-    return { aiProductsCount, aiClaimsCount };
+    for (const p of failedPageSet) extractedPageSet.delete(p);
+    for (const p of skippedPageSet) extractedPageSet.delete(p);
+    const skippedExtractionPages = [...skippedPageSet].sort((a, b) => a - b);
+    const failedExtractionPages = [...failedPageSet].sort((a, b) => a - b);
+    if (skippedExtractionPages.length > 0 || failedExtractionPages.length > 0) {
+      extractionComplete = false;
+    }
+
+    return {
+      aiProductsCount,
+      aiClaimsCount,
+      extractionComplete,
+      extractedPages: [...extractedPageSet].sort((a, b) => a - b),
+      skippedExtractionPages,
+      failedExtractionPages,
+      truncatedProductsCount,
+      truncatedCandidatesCount,
+      foldedDuplicatesCount,
+      coveredClaimPages,
+    };
   }
 
   return {
@@ -1189,16 +1365,36 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           chunks,
           visionProducts: parsed.visionProducts,
           visionClaimsByPage: parsed.visionClaimsByPage,
+          visionStructuredCompletePages: parsed.visionStructuredCompletePages,
+          visionBatchStats: parsed.visionBatchStats,
           correlationSuffix: `rev${published}`,
           pulse,
           signal,
         });
-        if (enriched.aiProductsCount > 0 || enriched.aiClaimsCount > 0) {
-          await updateParsedMeta(input, {
-            aiProductsCount: enriched.aiProductsCount,
-            aiClaimsCount: enriched.aiClaimsCount,
-          });
-        }
+        const overallExtractionComplete = !parsed.tailPagesPending && enriched.extractionComplete;
+        await updateParsedMeta(input, {
+          ...(enriched.aiProductsCount > 0 ? { aiProductsCount: enriched.aiProductsCount } : {}),
+          ...(enriched.aiClaimsCount > 0 ? { aiClaimsCount: enriched.aiClaimsCount } : {}),
+          extractionComplete: overallExtractionComplete,
+          extractionPending: !overallExtractionComplete,
+          extractedPages: enriched.extractedPages,
+          ...(enriched.skippedExtractionPages.length > 0
+            ? { skippedExtractionPages: enriched.skippedExtractionPages }
+            : {}),
+          ...(enriched.failedExtractionPages.length > 0
+            ? { failedExtractionPages: enriched.failedExtractionPages }
+            : {}),
+          ...(enriched.truncatedProductsCount > 0
+            ? { truncatedProductsCount: enriched.truncatedProductsCount }
+            : {}),
+          ...(enriched.truncatedCandidatesCount > 0
+            ? { truncatedCandidatesCount: enriched.truncatedCandidatesCount }
+            : {}),
+          ...(enriched.foldedDuplicatesCount > 0
+            ? { foldedDuplicatesCount: enriched.foldedDuplicatesCount }
+            : {}),
+          ...(enriched.coveredClaimPages.length > 0 ? { coveredClaimPages: enriched.coveredClaimPages } : {}),
+        });
 
         return {
           documentId: input.documentId,
@@ -1302,6 +1498,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               batchStart,
               converted.pageCount ?? batchEnd - batchStart + 1,
             );
+            const batchPageMetaMap = new Map<number, DocPageMarkerOptions>();
+            for (const [pageNo, pageText] of batchPageMap.entries()) {
+              if (pageText.trim().length > 0) {
+                batchPageMetaMap.set(pageNo, { sourceKind: 'text_layer' });
+              }
+            }
             const batchSparsePages = detectSparsePdfPages({
               pageTextChars: converted.pageTextChars,
               pageMap: batchPageMap,
@@ -1339,6 +1541,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                           UNKNOWN_DOC_PAGE,
                           existing ? `${existing}\n\n${pageText.trim()}` : pageText.trim(),
                         );
+                        batchPageMetaMap.set(UNKNOWN_DOC_PAGE, { sourceKind: 'ocr_force' });
                       }
                       continue;
                     }
@@ -1346,6 +1549,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                     const existing = batchPageMap.get(pageNo) ?? '';
                     if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
                       batchPageMap.set(pageNo, pageText);
+                      batchPageMetaMap.set(pageNo, { sourceKind: 'ocr_force' });
                     }
                   }
                 } catch (tailOcrErr) {
@@ -1359,7 +1563,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 }
               }
             }
-            const annotatedBatch = assembleAnnotatedPageMarkdown(batchPageMap);
+            const annotatedBatch = assembleAnnotatedPageMarkdown(batchPageMap, batchPageMetaMap);
             if (annotatedBatch) {
               tailMarkdownParts.push(annotatedBatch);
             }
@@ -1496,18 +1700,47 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           pulse,
           signal,
         });
-        if (enriched.aiProductsCount > 0 || enriched.aiClaimsCount > 0) {
-          const prevMeta =
-            doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
-              ? (doc.parsedMeta as Record<string, unknown>)
-              : {};
-          const prevProducts = typeof prevMeta.aiProductsCount === 'number' ? prevMeta.aiProductsCount : 0;
-          const prevClaims = typeof prevMeta.aiClaimsCount === 'number' ? prevMeta.aiClaimsCount : 0;
-          await updateParsedMeta(input, {
-            aiProductsCount: prevProducts + enriched.aiProductsCount,
-            aiClaimsCount: prevClaims + enriched.aiClaimsCount,
-          });
-        }
+        const prevMeta =
+          doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
+            ? (doc.parsedMeta as Record<string, unknown>)
+            : {};
+        const prevProducts = typeof prevMeta.aiProductsCount === 'number' ? prevMeta.aiProductsCount : 0;
+        const prevClaims = typeof prevMeta.aiClaimsCount === 'number' ? prevMeta.aiClaimsCount : 0;
+        const readNumArray = (v: unknown): number[] =>
+          Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number' && Number.isSafeInteger(x)) : [];
+        const mergedExtractedPages = [
+          ...new Set([...readNumArray(prevMeta.extractedPages), ...enriched.extractedPages]),
+        ].sort((a, b) => a - b);
+        const mergedSkippedPages = [
+          ...new Set([...readNumArray(prevMeta.skippedExtractionPages), ...enriched.skippedExtractionPages]),
+        ].sort((a, b) => a - b);
+        const mergedFailedPages = [
+          ...new Set([...readNumArray(prevMeta.failedExtractionPages), ...enriched.failedExtractionPages]),
+        ].sort((a, b) => a - b);
+        const mergedCoveredClaimPages = [
+          ...new Set([...readNumArray(prevMeta.coveredClaimPages), ...enriched.coveredClaimPages]),
+        ].sort((a, b) => a - b);
+        const prevTruncProducts = typeof prevMeta.truncatedProductsCount === 'number' ? prevMeta.truncatedProductsCount : 0;
+        const prevTruncCands = typeof prevMeta.truncatedCandidatesCount === 'number' ? prevMeta.truncatedCandidatesCount : 0;
+        const prevFolded = typeof prevMeta.foldedDuplicatesCount === 'number' ? prevMeta.foldedDuplicatesCount : 0;
+        const extractionComplete =
+          !partial &&
+          enriched.extractionComplete &&
+          mergedSkippedPages.length === 0 &&
+          mergedFailedPages.length === 0;
+        await updateParsedMeta(input, {
+          aiProductsCount: prevProducts + enriched.aiProductsCount,
+          aiClaimsCount: prevClaims + enriched.aiClaimsCount,
+          extractionComplete,
+          extractionPending: !extractionComplete,
+          extractedPages: mergedExtractedPages,
+          skippedExtractionPages: mergedSkippedPages,
+          failedExtractionPages: mergedFailedPages,
+          truncatedProductsCount: prevTruncProducts + enriched.truncatedProductsCount,
+          truncatedCandidatesCount: prevTruncCands + enriched.truncatedCandidatesCount,
+          foldedDuplicatesCount: prevFolded + enriched.foldedDuplicatesCount,
+          coveredClaimPages: mergedCoveredClaimPages,
+        });
 
         return {
           documentId: input.documentId,

@@ -123,7 +123,7 @@
     },
     "seller_document.analyze": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "8da1f21e84ddb17b8000bfc30562c97d3266153e613a4eb9f9ceff44632a4f76",
+      "promptTemplateHash": "8acf724f51aa30930ac6e9a551b8899c11d6c3ffd66bfdb6861a212b3ced98b7",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_VISION_TRANSCRIBE_SYSTEM",

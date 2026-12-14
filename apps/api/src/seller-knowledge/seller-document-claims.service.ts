@@ -18,13 +18,23 @@ import {
   verifyDocumentClaimReference,
   type DocumentClaimSourceRef,
 } from '../claim/document-claim-basis';
+import type { ChunkSourceKind } from '../common/chunker';
 import {
+  computeClaimCandidateSemanticKey,
   extractDeterministicDocumentClaims,
   proposeDocumentClaimCandidates,
+  readChunkProvenance,
+  type DocumentClaimExtractionSource,
   type ExtractedDocumentClaimCandidate,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
 import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
+
+export interface AdditionalClaimEvidenceRef {
+  readonly chunkSeq: number;
+  readonly pageNumber?: number;
+  readonly quoteDigest: string;
+}
 
 export interface SuggestedDocumentClaimItem {
   readonly reference: DocumentClaimSourceRef;
@@ -36,8 +46,21 @@ export interface SuggestedDocumentClaimItem {
   readonly bindingHash: string;
   readonly requestDigest: string;
   readonly confidence: number;
-  readonly extractionSource: 'deterministic' | 'model_verified';
+  readonly extractionSource: DocumentClaimExtractionSource;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
+  readonly additionalSources?: readonly AdditionalClaimEvidenceRef[];
   readonly context: Record<string, unknown> | null;
+}
+
+export interface CreateDocumentClaimDraftProvenance {
+  readonly confidence?: number;
+  readonly extractionSource?: DocumentClaimExtractionSource;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
+  readonly additionalChunkSeqs?: readonly number[];
 }
 
 export interface SuggestDocumentClaimsOptions {
@@ -51,6 +74,91 @@ const MAX_ASSISTED_CHUNKS = 120;
 const DEFAULT_ASSISTED_CHUNKS = 20;
 const MAX_ASSISTED_CANDIDATES = 80;
 const DEFAULT_ASSISTED_CANDIDATES = 20;
+const VISION_DRAFT_CONFIDENCE_CAP = 0.75;
+const OCR_DRAFT_CONFIDENCE_CAP = 0.72;
+const AUTOMATED_TEXT_DRAFT_CONFIDENCE_CAP = 0.95;
+
+function buildDocumentEvidenceProvenanceUri(args: {
+  readonly documentId: string;
+  readonly parseRevision: number;
+  readonly chunkSeq: number;
+  readonly pageNumber?: number;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly extractionSource?: DocumentClaimExtractionSource | 'manual';
+  readonly pageImageSha256?: string;
+  readonly additionalChunkSeqs?: readonly number[];
+}): string {
+  const parts = [`rev${args.parseRevision}`, `chunk${args.chunkSeq}`];
+  if (args.pageNumber !== undefined) parts.push(`p${args.pageNumber}`);
+  if (args.sourceKind) parts.push(`src=${args.sourceKind}`);
+  if (args.extractionSource) parts.push(`via=${args.extractionSource}`);
+  if (args.pageImageSha256 && /^[0-9a-f]{64}$/u.test(args.pageImageSha256)) {
+    parts.push(`img=${args.pageImageSha256}`);
+  }
+  if (args.additionalChunkSeqs && args.additionalChunkSeqs.length > 0) {
+    const extras = [...new Set(args.additionalChunkSeqs.filter((s) => s !== args.chunkSeq))]
+      .sort((a, b) => a - b)
+      .slice(0, 8);
+    if (extras.length > 0) parts.push(`refs=${extras.join(',')}`);
+  }
+  return `seller-document:${args.documentId}#${parts.join(':')}`;
+}
+
+function resolveDraftProvenanceAndConfidence(
+  chunkMeta: unknown,
+  hint?: CreateDocumentClaimDraftProvenance,
+): {
+  readonly sourceKind: ChunkSourceKind;
+  readonly extractionSource: DocumentClaimExtractionSource | 'manual';
+  readonly confidence: number;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
+} {
+  const chunkProv = readChunkProvenance(chunkMeta);
+  const sourceKind: ChunkSourceKind = chunkProv.sourceKind ?? hint?.sourceKind ?? 'text_layer';
+  const pageNumber = chunkProv.pageNumber ?? hint?.pageNumber;
+  const pageImageSha256 = chunkProv.pageImageSha256 ?? hint?.pageImageSha256;
+  const rawConf =
+    typeof hint?.confidence === 'number' && Number.isFinite(hint.confidence)
+      ? Math.max(0.1, Math.min(1, hint.confidence))
+      : undefined;
+
+  // 识图/OCR 派生分块绝不可标成与文字层同等的 model_verified，也不得把置信度写为 1
+  if (sourceKind === 'vision_ocr') {
+    return {
+      sourceKind,
+      extractionSource: hint?.extractionSource ? 'vision_transcribed' : 'manual',
+      confidence: Math.min(rawConf ?? 0.7, VISION_DRAFT_CONFIDENCE_CAP),
+      ...(pageNumber !== undefined ? { pageNumber } : {}),
+      ...(pageImageSha256 ? { pageImageSha256 } : {}),
+    };
+  }
+  if (sourceKind === 'ocr_force') {
+    return {
+      sourceKind,
+      extractionSource: hint?.extractionSource ? 'ocr_transcribed' : 'manual',
+      confidence: Math.min(rawConf ?? 0.65, OCR_DRAFT_CONFIDENCE_CAP),
+      ...(pageNumber !== undefined ? { pageNumber } : {}),
+      ...(pageImageSha256 ? { pageImageSha256 } : {}),
+    };
+  }
+  if (hint?.extractionSource) {
+    return {
+      sourceKind,
+      extractionSource: hint.extractionSource,
+      confidence: Math.min(rawConf ?? 0.85, AUTOMATED_TEXT_DRAFT_CONFIDENCE_CAP),
+      ...(pageNumber !== undefined ? { pageNumber } : {}),
+      ...(pageImageSha256 ? { pageImageSha256 } : {}),
+    };
+  }
+  return {
+    sourceKind,
+    extractionSource: 'manual',
+    confidence: rawConf ?? 1,
+    ...(pageNumber !== undefined ? { pageNumber } : {}),
+    ...(pageImageSha256 ? { pageImageSha256 } : {}),
+  };
+}
 
 type Tx = Prisma.TransactionClient;
 
@@ -128,7 +236,13 @@ export class SellerDocumentClaimsService {
     ctx: RequestContext,
     companyId: string,
     documentId: string,
-    input: { reference: unknown; type: string; statement: string; requestDigest: string },
+    input: {
+      reference: unknown;
+      type: string;
+      statement: string;
+      requestDigest: string;
+      provenance?: CreateDocumentClaimDraftProvenance;
+    },
   ) {
     const reference = this.parseReference(documentId, input);
     const requestDigest = documentClaimRequestDigest({
@@ -146,7 +260,16 @@ export class SellerDocumentClaimsService {
     }
     try {
       return await this.prisma.withWorkspace(ctx.workspaceId, async (tx) =>
-        this.createInTransaction(tx, ctx, companyId, reference, input.type, input.statement, requestDigest),
+        this.createInTransaction(
+          tx,
+          ctx,
+          companyId,
+          reference,
+          input.type,
+          input.statement,
+          requestDigest,
+          input.provenance,
+        ),
       );
     } catch (error) {
       if ((error as { code?: string }).code !== 'P2002') throw basisError(error);
@@ -158,8 +281,8 @@ export class SellerDocumentClaimsService {
   }
 
   /**
-   * S2 辅助抽取候选（纯只读）：遍历当前 ready 文档分块，提取并经服务端字节边界复核的
-   * 候选 Claim，附带完整 S1a reference / bindingHash / requestDigest，绝不写库或绕过人审。
+   * S2 辅助抽取候选（纯只读）：遍历当前 ready 文档分块，按型号/字段/条件/值跨分块折叠重复并保留多份出处，
+   * 按页轮转分配待审配额（防止前几页挤占全册额度），附带完整 S1a reference / bindingHash / requestDigest 与逐条来源溯源，绝不写库或绕过人审。
    */
   async suggestClaimCandidates(
     ctx: RequestContext,
@@ -171,6 +294,9 @@ export class SellerDocumentClaimsService {
     parseRevision: number;
     scannedChunks: number;
     droppedModelSuggestions: number;
+    foldedDuplicatesCount: number;
+    truncatedCandidatesCount: number;
+    coveredPages: number[];
     candidates: SuggestedDocumentClaimItem[];
   }> {
     const maxChunks = Math.max(1, Math.min(opts.maxChunks ?? DEFAULT_ASSISTED_CHUNKS, MAX_ASSISTED_CHUNKS));
@@ -190,8 +316,8 @@ export class SellerDocumentClaimsService {
         orderBy: { seq: 'asc' },
         take: maxChunks,
       });
-      const candidates: SuggestedDocumentClaimItem[] = [];
       let droppedModelSuggestions = 0;
+      let foldedDuplicatesCount = 0;
       const chunkHashes = new Map<number, string>();
       const getChunkHash = (seq: number, text: string) => {
         let h = chunkHashes.get(seq);
@@ -201,14 +327,22 @@ export class SellerDocumentClaimsService {
         }
         return h;
       };
-      const seenOriginKey = new Set<string>();
-      const appendVerified = (
-        chunk: (typeof chunks)[number],
-        cand: ExtractedDocumentClaimCandidate,
-      ) => {
-        const dedupKey = `${chunk.seq}:${cand.type}:${cand.quoteDigest}:${cand.statement.toLowerCase()}`;
-        if (seenOriginKey.has(dedupKey)) return;
-        seenOriginKey.add(dedupKey);
+
+      type ChunkRow = (typeof chunks)[number];
+      interface FoldedEntry {
+        readonly semanticKey: string;
+        chunk: ChunkRow;
+        cand: ExtractedDocumentClaimCandidate;
+        readonly pageKey: string;
+        readonly pageSort: number;
+        readonly additionalSources: AdditionalClaimEvidenceRef[];
+      }
+
+      const sourceRank = (src?: ChunkSourceKind): number =>
+        src === 'text_layer' || src === undefined ? 2 : src === 'vision_ocr' ? 1 : 0;
+
+      const buildItem = (entry: FoldedEntry): SuggestedDocumentClaimItem => {
+        const { chunk, cand, additionalSources } = entry;
         const chunkTextHash = getChunkHash(chunk.seq, chunk.text);
         const reference: DocumentClaimSourceRef = Object.freeze({
           documentId: document.id,
@@ -247,7 +381,27 @@ export class SellerDocumentClaimsService {
           type: cand.type,
           statement: cand.statement,
         });
-        candidates.push({
+        const chunkProv = readChunkProvenance(chunk.meta);
+        const sourceKind = cand.sourceKind ?? chunkProv.sourceKind;
+        const pageNumber = cand.pageNumber ?? chunkProv.pageNumber;
+        const pageImageSha256 = cand.pageImageSha256 ?? chunkProv.pageImageSha256;
+        const baseCtx = contextMeta(chunk.meta);
+        const mergedCtx: Record<string, unknown> | null =
+          baseCtx || additionalSources.length > 0 || sourceKind || pageImageSha256
+            ? {
+                ...(baseCtx ?? {}),
+                ...(sourceKind ? { sourceKind } : {}),
+                ...(pageNumber !== undefined ? { pageNumber } : {}),
+                ...(pageImageSha256 ? { pageImageSha256 } : {}),
+                ...(additionalSources.length > 0
+                  ? {
+                      additionalSources,
+                      evidenceCount: 1 + additionalSources.length,
+                    }
+                  : {}),
+              }
+            : null;
+        return {
           reference,
           type: cand.type,
           statement: cand.statement,
@@ -258,51 +412,188 @@ export class SellerDocumentClaimsService {
           requestDigest,
           confidence: cand.confidence,
           extractionSource: cand.extractionSource,
-          context: contextMeta(chunk.meta),
-        });
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(pageNumber !== undefined ? { pageNumber } : {}),
+          ...(pageImageSha256 ? { pageImageSha256 } : {}),
+          ...(additionalSources.length > 0 ? { additionalSources } : {}),
+          context: mergedCtx,
+        };
       };
 
-      // 两段式预算分配：优先把跨页经原句复核的 model_verified 结构化事实纳入待审队列，
-      // 剩余预算再由确定性抽取按 chunk 顺序补齐，避免首页零散确定性行吃满配额导致后页核心规格被饿死。
+      const foldIntoMap = (
+        targetMap: Map<string, FoldedEntry>,
+        excludeSemanticKeys: ReadonlySet<string>,
+        chunk: ChunkRow,
+        cand: ExtractedDocumentClaimCandidate,
+      ) => {
+        const chunkProv = readChunkProvenance(chunk.meta);
+        const effectiveSourceKind = cand.sourceKind ?? chunkProv.sourceKind;
+        const effectivePage = cand.pageNumber ?? chunkProv.pageNumber;
+        const semanticKey = computeClaimCandidateSemanticKey({
+          type: cand.type,
+          statement: cand.statement,
+          sourceKind: effectiveSourceKind,
+        });
+        if (excludeSemanticKeys.has(semanticKey)) {
+          foldedDuplicatesCount += 1;
+          return;
+        }
+        const existing = targetMap.get(semanticKey);
+        if (!existing) {
+          targetMap.set(semanticKey, {
+            semanticKey,
+            chunk,
+            cand,
+            pageKey: effectivePage !== undefined ? `p:${effectivePage}` : `s:${chunk.seq}`,
+            pageSort: effectivePage ?? 100_000 + chunk.seq,
+            additionalSources: [],
+          });
+          return;
+        }
+        foldedDuplicatesCount += 1;
+        const existingSrcRank = sourceRank(existing.cand.sourceKind ?? readChunkProvenance(existing.chunk.meta).sourceKind);
+        const incomingSrcRank = sourceRank(effectiveSourceKind);
+        const preferIncoming =
+          incomingSrcRank > existingSrcRank ||
+          (incomingSrcRank === existingSrcRank && cand.confidence > existing.cand.confidence);
+        if (preferIncoming) {
+          const prevPage = existing.cand.pageNumber ?? readChunkProvenance(existing.chunk.meta).pageNumber;
+          if (
+            !existing.additionalSources.some(
+              (r) => r.chunkSeq === existing.chunk.seq && r.quoteDigest === existing.cand.quoteDigest,
+            )
+          ) {
+            existing.additionalSources.push({
+              chunkSeq: existing.chunk.seq,
+              ...(prevPage !== undefined ? { pageNumber: prevPage } : {}),
+              quoteDigest: existing.cand.quoteDigest,
+            });
+          }
+          existing.chunk = chunk;
+          existing.cand = cand;
+        } else if (
+          (existing.chunk.seq !== chunk.seq || existing.cand.quoteDigest !== cand.quoteDigest) &&
+          !existing.additionalSources.some(
+            (r) => r.chunkSeq === chunk.seq && r.quoteDigest === cand.quoteDigest,
+          )
+        ) {
+          existing.additionalSources.push({
+            chunkSeq: chunk.seq,
+            ...(effectivePage !== undefined ? { pageNumber: effectivePage } : {}),
+            quoteDigest: cand.quoteDigest,
+          });
+        }
+      };
+
+      const selectRoundRobinByPage = (entries: FoldedEntry[], limit: number): FoldedEntry[] => {
+        if (limit <= 0 || entries.length === 0) return [];
+        if (entries.length <= limit) return entries;
+        const byPage = new Map<string, { pageSort: number; list: FoldedEntry[] }>();
+        for (const entry of entries) {
+          let bucket = byPage.get(entry.pageKey);
+          if (!bucket) {
+            bucket = { pageSort: entry.pageSort, list: [] };
+            byPage.set(entry.pageKey, bucket);
+          }
+          bucket.list.push(entry);
+        }
+        const orderedBuckets = [...byPage.values()].sort((a, b) => a.pageSort - b.pageSort);
+        const typePriority = (t: string): number =>
+          t === 'param' ? 3 : t === 'certification' ? 2 : t === 'moq' || t === 'lead_time' ? 2 : 1;
+        for (const bucket of orderedBuckets) {
+          bucket.list.sort(
+            (a, b) =>
+              b.cand.confidence - a.cand.confidence ||
+              typePriority(b.cand.type) - typePriority(a.cand.type) ||
+              a.chunk.seq - b.chunk.seq,
+          );
+        }
+        const picked: FoldedEntry[] = [];
+        let round = 0;
+        while (picked.length < limit) {
+          let addedInRound = 0;
+          for (const bucket of orderedBuckets) {
+            if (picked.length >= limit) break;
+            if (round < bucket.list.length) {
+              picked.push(bucket.list[round]!);
+              addedInRound += 1;
+            }
+          }
+          if (addedInRound === 0) break;
+          round += 1;
+        }
+        picked.sort((a, b) => a.pageSort - b.pageSort || a.chunk.seq - b.chunk.seq);
+        return picked;
+      };
+
+      // 阶段 1：收集并折叠全部模型/识图建议（跨分块去重并保留多份出处），按页轮转分配代表事实配额
+      const modelFoldedMap = new Map<string, FoldedEntry>();
       const hasModelSuggestions = Boolean(opts.modelSuggestionsByChunk && opts.modelSuggestionsByChunk.size > 0);
       if (hasModelSuggestions) {
+        const emptyExclude = new Set<string>();
         for (const chunk of chunks) {
-          if (candidates.length >= maxCandidates) break;
           const sugList = opts.modelSuggestionsByChunk?.get(chunk.seq);
           if (!sugList || sugList.length === 0) continue;
-          const remaining = maxCandidates - candidates.length;
           const headingPath = readChunkHeadingPath(chunk.meta);
+          const chunkProv = readChunkProvenance(chunk.meta);
           const proposal = proposeDocumentClaimCandidates(chunk.text, sugList, {
-            maxCandidates: remaining,
+            maxCandidates: MAX_ASSISTED_CANDIDATES,
             skipDeterministic: true,
             ...(headingPath ? { headingPath } : {}),
+            ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
+            ...(chunkProv.pageNumber !== undefined ? { pageNumber: chunkProv.pageNumber } : {}),
+            ...(chunkProv.pageImageSha256 ? { pageImageSha256: chunkProv.pageImageSha256 } : {}),
           });
           droppedModelSuggestions += proposal.droppedModelSuggestions;
           for (const cand of proposal.candidates) {
-            if (candidates.length >= maxCandidates) break;
-            appendVerified(chunk, cand);
+            foldIntoMap(modelFoldedMap, emptyExclude, chunk, cand);
           }
         }
       }
 
-      for (const chunk of chunks) {
-        if (candidates.length >= maxCandidates) break;
-        const remaining = maxCandidates - candidates.length;
-        const headingPath = readChunkHeadingPath(chunk.meta);
-        const detList = extractDeterministicDocumentClaims(chunk.text, {
-          maxCandidates: remaining,
-          ...(headingPath ? { headingPath } : {}),
-        });
-        for (const cand of detList) {
-          if (candidates.length >= maxCandidates) break;
-          appendVerified(chunk, cand);
+      const modelEntries = [...modelFoldedMap.values()];
+      const selectedModelEntries = selectRoundRobinByPage(modelEntries, maxCandidates);
+      let truncatedCandidatesCount = Math.max(0, modelEntries.length - selectedModelEntries.length);
+
+      // 阶段 2：若尚有余额，收集确定性候选（排除已入选语义键）并按页轮转补齐
+      const remainingBudget = Math.max(0, maxCandidates - selectedModelEntries.length);
+      let selectedDetEntries: FoldedEntry[] = [];
+      if (remainingBudget > 0) {
+        const modelKeys = new Set(modelFoldedMap.keys());
+        const detFoldedMap = new Map<string, FoldedEntry>();
+        for (const chunk of chunks) {
+          const headingPath = readChunkHeadingPath(chunk.meta);
+          const chunkProv = readChunkProvenance(chunk.meta);
+          const detList = extractDeterministicDocumentClaims(chunk.text, {
+            maxCandidates: 12,
+            ...(headingPath ? { headingPath } : {}),
+            ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
+            ...(chunkProv.pageNumber !== undefined ? { pageNumber: chunkProv.pageNumber } : {}),
+            ...(chunkProv.pageImageSha256 ? { pageImageSha256: chunkProv.pageImageSha256 } : {}),
+          });
+          for (const cand of detList) {
+            foldIntoMap(detFoldedMap, modelKeys, chunk, cand);
+          }
         }
+        const detEntries = [...detFoldedMap.values()];
+        selectedDetEntries = selectRoundRobinByPage(detEntries, remainingBudget);
+        truncatedCandidatesCount += Math.max(0, detEntries.length - selectedDetEntries.length);
       }
+
+      const candidates = [...selectedModelEntries, ...selectedDetEntries].map(buildItem);
+      const coveredPagesSet = new Set<number>();
+      for (const c of candidates) {
+        if (c.pageNumber !== undefined) coveredPagesSet.add(c.pageNumber);
+      }
+
       return {
         documentId: document.id,
         parseRevision: document.parseRevision!,
         scannedChunks: chunks.length,
         droppedModelSuggestions,
+        foldedDuplicatesCount,
+        truncatedCandidatesCount,
+        coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
         candidates,
       };
     });
@@ -310,7 +601,7 @@ export class SellerDocumentClaimsService {
 
   /**
    * S2 辅助批量落库：每条经复核的候选严格走 S1a `createInTransaction` 创建 `NEEDS_REVIEW` 草稿，
-   * 同 origin 并发安全幂等重放，绝不自动批准或绕过 proof v4 人审门。
+   * 完整传递来源（文字层/识图转写）、页码、页图摘要与真实置信度（绝不写死 1），同 origin 并发安全幂等重放，绝不自动批准或绕过 proof v4 人审门。
    */
   async createAssistedDrafts(
     ctx: RequestContext,
@@ -327,6 +618,16 @@ export class SellerDocumentClaimsService {
           type: candidate.type,
           statement: candidate.statement,
           requestDigest: candidate.requestDigest,
+          provenance: {
+            confidence: candidate.confidence,
+            extractionSource: candidate.extractionSource,
+            ...(candidate.sourceKind ? { sourceKind: candidate.sourceKind } : {}),
+            ...(candidate.pageNumber !== undefined ? { pageNumber: candidate.pageNumber } : {}),
+            ...(candidate.pageImageSha256 ? { pageImageSha256: candidate.pageImageSha256 } : {}),
+            ...(candidate.additionalSources?.length
+              ? { additionalChunkSeqs: candidate.additionalSources.map((s) => s.chunkSeq) }
+              : {}),
+          },
         }),
       );
     }
@@ -335,6 +636,9 @@ export class SellerDocumentClaimsService {
       parseRevision: suggested.parseRevision,
       scannedChunks: suggested.scannedChunks,
       droppedModelSuggestions: suggested.droppedModelSuggestions,
+      foldedDuplicatesCount: suggested.foldedDuplicatesCount,
+      truncatedCandidatesCount: suggested.truncatedCandidatesCount,
+      coveredPages: suggested.coveredPages,
       drafts: created,
     };
   }
@@ -457,6 +761,7 @@ export class SellerDocumentClaimsService {
     type: string,
     statement: string,
     requestDigest: string,
+    provenanceHint?: CreateDocumentClaimDraftProvenance,
   ) {
     // Lock order: company -> document -> claim/reference.
     const company = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -475,7 +780,7 @@ export class SellerDocumentClaimsService {
     const document = await this.loadDocument(tx, ctx, companyId, reference.documentId, true);
     const chunk = await tx.sellerDocumentChunk.findFirst({
       where: { workspaceId: ctx.workspaceId, documentId: reference.documentId, seq: reference.chunkSeq },
-      select: { documentId: true, seq: true, text: true },
+      select: { documentId: true, seq: true, text: true, meta: true },
     });
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
@@ -497,12 +802,23 @@ export class SellerDocumentClaimsService {
       type,
       statementDigest,
     });
+    const resolvedProv = resolveDraftProvenanceAndConfidence(chunk?.meta ?? null, provenanceHint);
+    const provenanceUri = buildDocumentEvidenceProvenanceUri({
+      documentId: document.id,
+      parseRevision: reference.parseRevision,
+      chunkSeq: reference.chunkSeq,
+      pageNumber: resolvedProv.pageNumber,
+      sourceKind: resolvedProv.sourceKind,
+      extractionSource: resolvedProv.extractionSource,
+      pageImageSha256: resolvedProv.pageImageSha256,
+      additionalChunkSeqs: provenanceHint?.additionalChunkSeqs,
+    });
     const source = await tx.knowledgeSource.create({
       data: {
         workspaceId: ctx.workspaceId,
         companyId,
         type: document.kind,
-        uri: `seller-document:${document.id}#rev${reference.parseRevision}:chunk${reference.chunkSeq}`,
+        uri: provenanceUri,
         status: 'PARSED',
         ingestKey: `document-claim:${originKey}`,
       },
@@ -518,7 +834,7 @@ export class SellerDocumentClaimsService {
         type,
         statement,
         status: 'NEEDS_REVIEW',
-        confidence: 1,
+        confidence: resolvedProv.confidence,
       },
       select: { id: true, version: true, status: true },
     });
@@ -531,12 +847,12 @@ export class SellerDocumentClaimsService {
         workspaceId: ctx.workspaceId,
         claimId: claim.id,
         originKey,
-        sourceUrl: null,
+        sourceUrl: provenanceUri,
         sourceContentHash: reference.documentContentHash,
         snippet: verified.quote,
         quoteStart: charStart,
         quoteEnd: charStart + Array.from(verified.quote).length,
-        confidence: 1,
+        confidence: resolvedProv.confidence,
         fetchedAt: new Date(),
       },
       select: { id: true },
