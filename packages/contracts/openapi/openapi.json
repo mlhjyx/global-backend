@@ -26342,9 +26342,9 @@
             }
           },
           "products": {
-            "description": "主营产品关键词 1~5 个（落 Offering，source=onboarding）",
+            "description": "主营产品关键词 1~20 个（落 Offering，source=onboarding）",
             "minItems": 1,
-            "maxItems": 5,
+            "maxItems": 20,
             "type": "array",
             "items": {
               "type": "string"
@@ -26476,9 +26476,9 @@
             }
           },
           "products": {
-            "description": "主营产品关键词 0~5 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。",
+            "description": "主营产品关键词 0~20 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。",
             "minItems": 0,
-            "maxItems": 5,
+            "maxItems": 20,
             "type": "array",
             "items": {
               "type": "string"

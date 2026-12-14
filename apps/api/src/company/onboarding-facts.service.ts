@@ -11,6 +11,7 @@ import {
   buildProfileClaimDraftSpecs,
   synthesizeProfileClaimDrafts,
 } from '../claim/profile-claim-drafts';
+import { MAX_ONBOARDING_PRODUCTS } from './dto/create-company.dto';
 import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
 import { withSelectionMarker } from './offering-selection';
@@ -114,7 +115,7 @@ export class OnboardingFactsService {
             sellerCompanyId: companyId,
             allowWithdrawnRebind: true,
             treatUnmatchedAsNewOnboardingOffering: true,
-            maxItems: Math.max(dto.products.length, 10),
+            maxItems: Math.max(dto.products.length, MAX_ONBOARDING_PRODUCTS),
           },
         );
         // 空白项≠「取消全部」：显式 [] 才是取消全部，空白名称是客户端输入错误。
