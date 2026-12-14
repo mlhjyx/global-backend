@@ -49,6 +49,7 @@ export interface FlatLineQuantityDeps {
   readonly extractModelCodes: (text: string) => ReadonlySet<string>;
   readonly isModelNumber: (text: string, start: number) => boolean;
   readonly isPrecededByClassifierForAsciiSpace: (fullText: string, numStart: number, sepChar: string) => boolean;
+  readonly parseHeaderUnits?: (label: string) => FlatUnitSpec[];
 }
 
 export interface FlatTableVerifyDeps {
@@ -115,7 +116,11 @@ const METRIC_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   operating: ['operating', 'working', '工作'],
 };
 
-/** 单型号扁平规格行末尾共享单位（如 `1.71  1.8  3.6  V` 或 `3 / 5 / 7 / 10 meter`）；排除 `Drawing 42  8 mm` 等标号列。 */
+const LEADING_ROW_LABEL_UNIT_RE =
+  /^([^\n|]{2,64}?(?:\([^)\n]{1,24}\)|\[[^\]\n]{1,24}\]|（[^）\n]{1,24}）))\s+(.+)$/u;
+const PURE_SIGNED_NUM_TOKEN_RE = /^[-−–+±]?\d+(?:[.,]\d+)?$/u;
+
+/** 单型号扁平规格行末尾共享单位（如 `1.71  1.8  3.6  V` 或 `3 / 5 / 7 / 10 meter`）与单行前缀括号单位（如 `Maximum Power(Pmax/W)  730  735`）；排除 `Drawing 42  8 mm` 等标号列。 */
 export function extractFlatTabularLineQuantities(
   quote: string,
   deps: FlatLineQuantityDeps,
@@ -128,7 +133,38 @@ export function extractFlatTabularLineQuantities(
     for (const qm of qtySpans) {
       out.push({ dimension: qm.dimension, value: qm.value, raw: qm.raw });
     }
-    if (qtySpans.length === 0 || line.includes('|') || deps.extractModelCodes(line).size >= 2) {
+    if (line.includes('|') || deps.extractModelCodes(line).size >= 2) {
+      continue;
+    }
+    // 单参数横排值行（如 `Maximum Power(Pmax/W)  730  735  740`、`kVS value (m3/h)  4.0  6.3`）：仅当左侧标签带显式括号单位且右侧全为独立纯数值时绑定该单位
+    if (qtySpans.length === 0 && deps.parseHeaderUnits) {
+      const m = LEADING_ROW_LABEL_UNIT_RE.exec(line.trim());
+      if (m) {
+        const labelPart = m[1]!.trim();
+        const tailPart = m[2]!.trim();
+        const labelUnits = deps.parseHeaderUnits(labelPart);
+        const dims = new Set(labelUnits.map((u) => u.dimension));
+        if (labelUnits.length > 0 && dims.size === 1) {
+          const tailTokens = tailPart.split(/\s+/u).filter(Boolean);
+          if (tailTokens.length >= 1 && tailTokens.every((t) => PURE_SIGNED_NUM_TOKEN_RE.test(t))) {
+            const unitSpec = labelUnits[0]!;
+            const tailStart = line.indexOf(tailPart);
+            const bareSpans = deps.extractBareSignedNumbersWithSpans(tailPart, contextText);
+            for (const bm of bareSpans) {
+              const absStart = tailStart >= 0 ? tailStart + bm.start : bm.start;
+              if (deps.isModelNumber(line, absStart)) continue;
+              out.push({
+                dimension: unitSpec.dimension,
+                value: bm.value * unitSpec.factor,
+                raw: `${tailPart.slice(bm.start, bm.end)} (${unitSpec.dimension})`,
+              });
+            }
+            continue;
+          }
+        }
+      }
+    }
+    if (qtySpans.length === 0) {
       continue;
     }
     const bareSpans = deps
@@ -205,13 +241,20 @@ function isFlatNumericDataRow(cells: readonly FlatCellSpan[], deps: FlatTableVer
   if (cells.length < 2) return false;
   let bareNumericCount = 0;
   let headerUnitCount = 0;
+  let hasCodeCell = false;
   for (const cell of cells) {
     if (deps.pureNumericCellRe.test(cell.text)) bareNumericCount++;
     else if (deps.parseHeaderUnits(cell.text).length > 0 && deps.extractQuantities(cell.text).length === 0) {
       headerUnitCount++;
     }
+    if (
+      deps.extractModelCodes(cell.text).size > 0 ||
+      /^(?=.*\d)(?=.*[A-Za-z-])[A-Za-z0-9][A-Za-z0-9._/-]{3,}$/u.test(cell.text)
+    ) {
+      hasCodeCell = true;
+    }
   }
-  return bareNumericCount >= 2 && headerUnitCount === 0;
+  return headerUnitCount === 0 && (bareNumericCount >= 2 || (bareNumericCount >= 1 && cells.length >= 3 && hasCodeCell));
 }
 
 /** 识别非表头/非数据的普通小节标题行（如 "Mechanical dimensions"），阻止向上跨表继承旧表头。 */
@@ -328,7 +371,8 @@ export function verifyFlatSeparatedHeaderTable(
   let headerLineIdx = -1;
   let headerCells: FlatCellSpan[] = [];
   let blankRun = 0;
-  for (let i = quotedDataRows[0]!.lineIdx - 1; i >= Math.max(0, quotedDataRows[0]!.lineIdx - 40); i--) {
+  const subHeaderLinesBelow: FlatCellSpan[][] = [];
+  for (let i = quotedDataRows[0]!.lineIdx - 1; i >= Math.max(0, quotedDataRows[0]!.lineIdx - 65); i--) {
     const raw = lineOffsets[i]!.text;
     const trimmed = raw.trim();
     if (!trimmed) {
@@ -338,11 +382,12 @@ export function verifyFlatSeparatedHeaderTable(
     }
     const cols = splitFlatColumnsWithSpans(raw);
     if (isSectionHeadingBarrierLine(trimmed, cols, deps)) break;
-    if (isFlatNumericDataRow(cols, deps)) {
+    if (isFlatNumericDataRow(cols, deps) || (cols.length >= maxDataCols && cols.some((c) => /^(?=.*\d)(?=.*[A-Za-z-])[A-Za-z0-9][A-Za-z0-9._/-]{4,}$/u.test(c.text)))) {
       blankRun = 0;
+      subHeaderLinesBelow.length = 0;
       continue;
     }
-    const hasHeaderSignal =
+    const hasOwnHeaderSignal =
       cols.length >= maxDataCols &&
       cols.some(
         (c) =>
@@ -350,12 +395,25 @@ export function verifyFlatSeparatedHeaderTable(
           deps.extractQuantities(c.text, contextText).length > 0 ||
           deps.extractModelCodes(c.text).size > 0,
       );
-    if (hasHeaderSignal) {
+    const hasSubHeaderUnitSignal =
+      cols.length >= maxDataCols &&
+      subHeaderLinesBelow.length > 0 &&
+      subHeaderLinesBelow.some((subCols) =>
+        subCols.some(
+          (sc) =>
+            extractFlatHeaderMetricUnits(sc.text, deps).length > 0 &&
+            cols.some((hc) => sc.start < hc.end && sc.end > hc.start),
+        ),
+      );
+    if (hasOwnHeaderSignal || hasSubHeaderUnitSignal) {
       headerLineIdx = i;
       headerCells = cols;
       break;
     }
     if (cols.length >= maxDataCols) break;
+    if (subHeaderLinesBelow.length < 4) {
+      subHeaderLinesBelow.push(cols);
+    }
     blankRun = 0;
   }
   if (headerLineIdx < 0) return null;
@@ -364,6 +422,20 @@ export function verifyFlatSeparatedHeaderTable(
   const colCondQs: FlatNormalizedQuantity[][] = headerCells.map((c) => deps.extractQuantities(c.text, contextText));
   const colModels: Array<ReadonlySet<string>> = headerCells.map((c) => deps.extractModelCodes(c.text));
   const colKeywords: string[][] = headerCells.map((c) => extractHeaderLabelKeywords(c.text));
+
+  // 合并紧跟在表头下方、首数据行之前的换行子表头单位（严格按水平字符列区间相交，如 Danfoss 3 行表头 `[°C]`/`[mm]`）
+  for (const subCols of subHeaderLinesBelow) {
+    for (const span of subCols) {
+      const units = extractFlatHeaderMetricUnits(span.text, deps);
+      if (units.length === 0) continue;
+      for (let c = 0; c < headerCells.length; c++) {
+        const hc = headerCells[c]!;
+        if (span.start < hc.end && span.end > hc.start) {
+          colUnits[c] = deps.mergeUnitSpecs(colUnits[c]!, units);
+        }
+      }
+    }
+  }
 
   // 回溯紧邻列标题上方最多 3 行分组总表头（如 "Line count" 覆盖 "20 µm pitch" / "40 µm pitch"，允许表头内换行片段如 "through c/bore"）
   for (let i = headerLineIdx - 1; i >= Math.max(0, headerLineIdx - 3); i--) {

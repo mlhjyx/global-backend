@@ -75,7 +75,6 @@ import { createMeasurementActivities } from "./measurement.activities";
 import { createSanctionsRefreshActivities } from "./sanctions-refresh.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { EmbeddingsClient } from "../infra-clients/embeddings.client";
-import { DoclingClient } from "../infra-clients/docling.client";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
 import { sourcePolicyReaderFrom } from "../tools/tool-broker.factory";
 import { createManagedContactEnrichmentSafety } from "../enrichment/safety/contact-enrichment-safety.composition";
@@ -395,7 +394,7 @@ async function main(): Promise<void> {
   // 收口②：**唯一执行闸门**——全部原始出网（搜索/抓取/结构化 API/SMTP）经同一个 ToolBroker
   // （allowedTools 白名单 + source_policy fail-closed + 预算 reserve-settle + 限流 + Trace）。
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
-  const safetyComposition = createManagedContactEnrichmentSafety({ prisma, budgetStore, sourcePolicyReader });
+  const safetyComposition = createManagedContactEnrichmentSafety({ gateway, prisma, budgetStore, sourcePolicyReader });
   const broker = safetyComposition.broker;
   const taxonomy = new TaxonomyResolver(
     prisma,
@@ -413,15 +412,12 @@ async function main(): Promise<void> {
   } catch {
     await holdPlatformNotReady("SANCTIONS_INDEX_UNAVAILABLE");
   }
-  // S3：知识库解析与官网联系图片 OCR 共用同一 DoclingClient 实例及其租户/全局并发信号量。
-  const sharedDocling = new DoclingClient();
   // prisma（app_user）供本地注册库/渠道目录及制造商网络富集只读查询。
   const providers = new DiscoveryProviderRegistry({
     gateway,
     broker,
     prisma,
     runtimeTelemetry: runtimeTelemetry.telemetry,
-    docling: sharedDocling,
   });
 
   if (!releaseIdentity.attested)
@@ -582,7 +578,6 @@ async function main(): Promise<void> {
       ...createSellerDocumentActivities({
         prisma,
         storage: new SellerDocumentsStorage(),
-        docling: sharedDocling,
         embeddings: sharedEmbeddings,
         claims: new SellerDocumentClaimsService(prisma),
         gateway,

@@ -24,7 +24,7 @@ import {
 } from './image-fetch';
 import { extractAndValidateOcrPhones } from './phone-validate';
 import {
-  cleanDoclingOcrOutput,
+  cleanOcrOutput,
   preprocessContactImageForOcr,
   type PreprocessContactImageOptions,
 } from './preprocess';
@@ -165,7 +165,7 @@ function ocrFilenameForCandidate(candidate: ContactImageCandidate): string {
  *  2) 单公司维度 URL 去重，确保每张图只请求一次；
  *  3) 校验安全下载 / SVG 白名单 / 解压炸弹 / 实际像素尺寸；
  *  4) 按 1→4 优先级评估时效，早于阈值直接丢弃（不浪费 OCR 算力）；
- *  5) 预处理后调用 Docling Tesseract OCR；
+ *  5) 预处理后调用 注入的 OCR 回调；
  *  6) 邮箱经严格易混字符纠偏（最多 4 个候选，不跨 TLD）+ 同主域/严格关联域过滤 + 预检可落库性
  *     + 既有邮箱验证（仅 VALID 入库，命中 catch-all 立即短路，受配额与熔断控制）；
  *  7) 电话经 `libphonenumber-js/max` 按公司国别校验（排除传真缩写与银行账号/IBAN/BLZ）并标 `review: PENDING`、`reason: IMAGE_OCR`。
@@ -300,7 +300,7 @@ export async function runContactImageOcrForPages(
         diagnostics.imageOcrFreshnessUnknown += 1;
       }
 
-      // 3) 预处理 + Docling Tesseract OCR
+      // 3) 预处理 + 注入的 OCR 回调
       let preprocessed: Awaited<ReturnType<typeof preprocessContactImageForOcr>>;
       try {
         preprocessed = await preprocessContactImageForOcr(
@@ -336,7 +336,7 @@ export async function runContactImageOcrForPages(
         break;
       }
 
-      const ocrText = cleanDoclingOcrOutput(rawOcr ?? '');
+      const ocrText = cleanOcrOutput(rawOcr ?? '');
       if (!ocrText) {
         diagnostics.imageOcrOcrEmpty += 1;
         continue;

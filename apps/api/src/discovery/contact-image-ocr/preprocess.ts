@@ -8,8 +8,8 @@ import { isSafeRasterizableSvg } from './svg-text';
  *     否则直接铺白底；
  *  2) 暗底浅字自动反相：检测全图/边缘平均亮度，暗底（< 115）自动 `.negate()` 转为白底黑字；
  *  3) 自适应放大：网页联系图常见 11–18px 小字，按原始高度 2×–4× Lanczos3 放大至 ~90–140px 行高；
- *  4) 灰度 + 对比度拉伸（normalize upper=90 把浅灰底压到纯白，避免与白底画布接缝被 Docling 误判成图片框）+
- *     可选二值化（threshold）+ 四周白边留白 + 顶部非数字锚点行，避免 Docling 布局检测跳过或误判纯数字 TSV。
+ *  4) 灰度 + 对比度拉伸（normalize upper=90 把浅灰底压到纯白，避免与白底画布接缝被 旧版 OCR 误判成图片框）+
+ *     可选二值化（threshold）+ 四周白边留白 + 顶部非数字锚点行，避免 旧版 OCR 布局检测跳过或误判纯数字 TSV。
  */
 
 export interface PreprocessContactImageOptions {
@@ -17,7 +17,7 @@ export interface PreprocessContactImageOptions {
   readonly binarize?: boolean;
   /** 二值化阈值（仅 `binarize: true` 时生效，默认 175）。 */
   readonly threshold?: number;
-  /** 四周留白像素（默认 72px，确保 Docling 布局模型把窄条识别为文本行）。 */
+  /** 四周留白像素（默认 72px，确保 旧版 OCR 布局模型把窄条识别为文本行）。 */
   readonly paddingPx?: number;
   /** 最大输出宽/高保护。 */
   readonly maxOutputWidth?: number;
@@ -156,7 +156,7 @@ export async function preprocessContactImageForOcr(
   }
 
   // upper=90：白底黑字联系条的背景占 75%–95%，把第 90 百分位映射到纯白 255，
-  // 既拉高灰底低对比度 JPEG 的文字对比度，又消除条图边缘与纯白画布的色差接缝（防止 Docling 误判为 <!-- image -->）。
+  // 既拉高灰底低对比度 JPEG 的文字对比度，又消除条图边缘与纯白画布的色差接缝（防止 旧版 OCR 误判为 <!-- image -->）。
   pipeline = pipeline.normalize({ lower: 1, upper: 90 });
 
   if (opts.binarize) {
@@ -164,10 +164,10 @@ export async function preprocessContactImageForOcr(
   }
 
   // 注意：
-  // 1) 不写 300 DPI 元数据——Docling 会按 72/DPI 缩放 PNG 到 PDF 坐标，写 300 DPI 会把小图反缩 4.17× 导致漏识；
-  // 2) 顶部合成非数字锚点行 "CONTACT"——避免纯数字电话图（如 "+33 1 42 68 53 00"）触发 Docling
+  // 1) 不写 300 DPI 元数据——旧版 OCR 会按 72/DPI 缩放 PNG 到 PDF 坐标，写 300 DPI 会把小图反缩 4.17× 导致漏识；
+  // 2) 顶部合成非数字锚点行 "CONTACT"——避免纯数字电话图（如 "+33 1 42 68 53 00"）触发 旧版 OCR
   //    Tesseract CLI 解析器用 pandas 读取 TSV 时将 text 列误判为 float64（如 "33.0 1.0 0.0"）。
-  //    锚点词在 cleanDoclingOcrOutput 中被剥离，不污染业务抽取。
+  //    锚点词在 cleanOcrOutput 中被剥离，不污染业务抽取。
   const stripBuf = await pipeline.png({ compressionLevel: 6 }).toBuffer();
   const headerH = 56;
   const canvasW = targetW + paddingPx * 2;
@@ -188,8 +188,8 @@ export async function preprocessContactImageForOcr(
   };
 }
 
-/** 清理 Docling Markdown 输出里的占位注释、前处理锚点行、标题符号与 Markdown 转义，还原纯文本供抽取器解析。 */
-export function cleanDoclingOcrOutput(markdown: string): string {
+/** 清理 旧版 OCR Markdown 输出里的占位注释、前处理锚点行、标题符号与 Markdown 转义，还原纯文本供抽取器解析。 */
+export function cleanOcrOutput(markdown: string): string {
   if (!markdown) return '';
   return markdown
     .replace(/<!--[\s\S]*?-->/gu, ' ')

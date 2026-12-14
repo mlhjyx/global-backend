@@ -96,7 +96,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
 
   // ── SellerDocuments（模块 02 · Phase 2）──────────────────────────────────────
   'POST /api/v1/companies/{companyId}/seller-documents/presign':
-    '为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF/Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。',
+    '为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。',
   'PUT /api/v1/companies/{companyId}/seller-documents/{documentId}/content':
     '浏览器直传中转：把文件原始字节经引擎写入 presign 时的暂存对象（浏览器访问不到对象存储内网地址时使用）。仅 pending_upload 可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小；超限 413。写入后照常调 commit 校验并入队。',
   'POST /api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/init':
@@ -118,7 +118,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/seller-documents/{documentId}/content':
     '流式代理下载资料原文件：校验 workspace 隔离与状态（ready/queued/processing；未完成返回 409 SELLER_DOCUMENT_NOT_READY，缺失或跨租户 404，对象存储不可用 503），不暴露内网 MinIO 地址。需要 acquisition:read。',
   'POST /api/v1/seller-documents/{documentId}/retry':
-    '重试解析：仅 failed_terminal 或 queued 状态可调用，重置错误码后重新入队（202）。需要 acquisition:write。',
+    '重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。',
   'DELETE /api/v1/seller-documents/{documentId}':
     '软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。',
   'GET /api/v1/companies/{companyId}/seller-documents/{documentId}/chunks/{seq}':

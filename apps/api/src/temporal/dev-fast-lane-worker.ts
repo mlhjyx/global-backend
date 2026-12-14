@@ -25,7 +25,6 @@ import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createQualifyActivities } from "./qualify.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
-import { DoclingClient } from "../infra-clients/docling.client";
 import {
   buildToolBroker,
   sourcePolicyReaderFrom,
@@ -176,6 +175,7 @@ export async function runDevFastLaneWorker(
   const agentTraces = new PrismaAgentDecisionTraceStore(prisma);
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
   const broker = buildToolBroker({
+    gateway,
     sourcePolicyReader,
     budgetStore,
     prisma,
@@ -191,13 +191,11 @@ export async function runDevFastLaneWorker(
   } catch {
     await holdLaneNotReady("SANCTIONS_INDEX_UNAVAILABLE");
   }
-  const sharedDocling = new DoclingClient();
   const providers = new DiscoveryProviderRegistry({
     gateway,
     broker,
     prisma,
     runtimeTelemetry: runtimeTelemetry.telemetry,
-    docling: sharedDocling,
   });
 
   const connection = await NativeConnection.connect({

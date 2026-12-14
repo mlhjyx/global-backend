@@ -163,12 +163,14 @@ export function createFailClosedSafetyExecutor(reasonCode: string): SafetyResult
 }
 /** Shared API and worker composition for the stateless contact waterfall. */
 export function createManagedContactEnrichmentSafety(input: {
+  gateway?: import("../../model-gateway/model-gateway").ModelGateway;
   prisma: PrismaService;
   env?: NodeJS.ProcessEnv;
   budgetStore: BudgetStore;
   sourcePolicyReader?: ReturnType<typeof sourcePolicyReaderFrom>;
 }): ManagedContactEnrichmentSafety {
   const broker = buildToolBroker({
+    gateway: input.gateway,
     prisma: input.prisma,
     budgetStore: input.budgetStore,
     sourcePolicyReader: input.sourcePolicyReader ?? sourcePolicyReaderFrom(input.prisma),

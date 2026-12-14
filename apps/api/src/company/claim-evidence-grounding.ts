@@ -1426,7 +1426,7 @@ function parseTableStructure(
   let headers = rawHeaders;
   let dataStartLineIdx = sepLineIdx + 1;
 
-  // 提升 Docling 常见的通栏标题行 / 双行表头中的真实型号或列名行（排除通栏键值表的首条数据行）
+  // 提升 文档中常见的通栏标题行 / 双行表头中的真实型号或列名行（排除通栏键值表的首条数据行）
   if (dataStartLineIdx + 1 <= tableEnd) {
     const firstBodyCells = splitMarkdownTableRow(lineOffsets[dataStartLineIdx]!.text);
     const firstBodyDistinct = new Set(
@@ -3196,6 +3196,7 @@ const FLAT_LINE_QUANTITY_DEPS: FlatLineQuantityDeps = {
   extractModelCodes,
   isModelNumber,
   isPrecededByClassifierForAsciiSpace,
+  parseHeaderUnits,
 };
 
 const FLAT_TABLE_VERIFY_DEPS: FlatTableVerifyDeps = {

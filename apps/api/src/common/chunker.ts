@@ -1,6 +1,6 @@
 /**
  * 结构感知切块（02 §12）：按标题分节（headingPath 入 meta）、表格原子块、
- * 长段落按目标大小切分、碎段合并。纯函数，Docling markdown 输出为主要输入。
+ * 长段落按目标大小切分、碎段合并。纯函数，资料转写的 Markdown 输出为主要输入。
  */
 
 export type ChunkSourceKind = 'text_layer' | 'vision_ocr' | 'ocr_force';

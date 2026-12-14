@@ -3605,7 +3605,7 @@ model AssetVariant {
   @@map("asset_variant")
 }
 
-/// 知识库文档（02 §12）：Docling 解析 → 结构感知切块 → 向量化。删除=chunk 级联（分租户护栏②）。
+/// 知识库文档（02 §12）：本机读取与逐页转写 → 结构感知切块 → 向量化。删除=chunk 级联（分租户护栏②）。
 model KbDocument {
   id          String   @id @default(uuid()) @db.Uuid
   workspaceId String   @map("workspace_id") @db.Uuid
@@ -3615,7 +3615,7 @@ model KbDocument {
   title       String
   lang        String?
   status      String   @default("queued") // queued | parsing | chunking | embedding | ready | failed
-  parsedMeta  Json?    @map("parsed_meta") // Docling 结构摘要（页/表格/标题树）
+  parsedMeta  Json?    @map("parsed_meta") // 解析进度与结构摘要（页/表格/标题树）
   chunkCount  Int      @default(0) @map("chunk_count")
   error       String?
   createdAt   DateTime @default(now()) @map("created_at")

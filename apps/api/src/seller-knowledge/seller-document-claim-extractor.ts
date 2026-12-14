@@ -1121,7 +1121,8 @@ export function computeClaimCandidateSemanticKey(input: {
 
 function clampMaxCandidates(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) return DEFAULT_MAX_CANDIDATES;
-  return Math.min(raw, HARD_MAX_CANDIDATES);
+  // Internal automatic ingestion explicitly requests all grounded facts in this bounded chunk.
+  return raw === Number.MAX_SAFE_INTEGER ? raw : Math.min(raw, HARD_MAX_CANDIDATES);
 }
 
 /** 零幻觉确定性抽取：仅产出可由服务端 UTF-8 字节边界 100% 复核的候选 Claim。 */
@@ -1248,7 +1249,14 @@ export function proposeDocumentClaimCandidates(
       droppedModelSuggestions += 1;
       continue;
     }
-    const statement = normalizeStatement(suggestion.statement);
+    // A translated organization name can point at another company even when every
+    // number matches. Keep the quoted original when no Han spelling is attested.
+    const keepOriginal = suggestion.type === 'company_fact'
+      && /\p{Script=Han}/u.test(suggestion.statement)
+      && !/\p{Script=Han}/u.test(suggestion.quote)
+      && /\b[A-Z][A-Za-z&.-]+(?:\s+[A-Z][A-Za-z&.-]+){0,4}\s+(?:Technology|Technologies|Group|Corporation|Limited|Inc|Ltd|GmbH)\b/u.test(suggestion.quote)
+      && validDocumentClaimStatement(suggestion.quote);
+    const statement = normalizeStatement(keepOriginal ? suggestion.quote : suggestion.statement);
     const stmtOrderingCodes = extractCatalogOrderingCodes(statement);
     let groundedLocation: LocatedQuoteRange | null = null;
     let ambiguousLocation: { readonly located: LocatedQuoteRange; readonly lineIdx: number } | null = null;
@@ -3276,4 +3284,37 @@ export function buildProductClaimSuggestions(
   maxPerProduct = 6,
 ): Map<number, ModelClaimSuggestion[]> {
   return groundDocumentProductsWithSuggestions(products, chunks, maxPerProduct).suggestionsByChunk;
+}
+
+/** Ground against every source page of the product, including sibling chunks
+ * with table headers. Never borrow a matching number from an unrelated page. */
+export async function groundSourcePageProducts<T extends GroundedDocumentProductInput>(
+  products: readonly T[],
+  chunks: readonly GroundedDocumentChunkInput[],
+  signal?: AbortSignal,
+) {
+  const bySeq = new Map(chunks.map(chunk => [chunk.seq, readChunkProvenance(chunk.meta).pageNumber]));
+  const groups = new Map<string, { items: T[]; source: readonly GroundedDocumentChunkInput[] }>();
+  for (const product of products) {
+    const seqs = new Set(product.sourceChunkSeqs);
+    const pages = new Set([...seqs].map(seq => bySeq.get(seq)).filter((n): n is number => n !== undefined));
+    if (product.pageNumber) pages.add(product.pageNumber);
+    const source = pages.size ? chunks.filter(chunk => pages.has(bySeq.get(chunk.seq) ?? -1))
+      : seqs.size ? chunks.filter(chunk => seqs.has(chunk.seq)) : chunks;
+    const key = source.map(chunk => chunk.seq).join(',');
+    const group = groups.get(key) ?? { items: [] as T[], source };
+    group.items.push(product);
+    groups.set(key, group);
+  }
+  const groundedProducts: T[] = [];
+  const suggestionsByChunk = new Map<number, ModelClaimSuggestion[]>();
+  for (const {items, source} of groups.values()) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    signal?.throwIfAborted();
+    const result = groundDocumentProductsWithSuggestions(items, source, Number.MAX_SAFE_INTEGER);
+    groundedProducts.push(...result.groundedProducts);
+    for (const [seq, list] of result.suggestionsByChunk)
+      suggestionsByChunk.set(seq, [...(suggestionsByChunk.get(seq) ?? []), ...list]);
+  }
+  return {groundedProducts, suggestionsByChunk};
 }

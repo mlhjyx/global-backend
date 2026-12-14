@@ -1,5 +1,6 @@
 import { types as utilTypes } from 'node:util';
 import {
+  type VisionReviewImage,
   type ReviewVisionInput,
 } from './types';
 
@@ -209,7 +210,7 @@ function captureVisionReviewInput(input: ReviewVisionInput): ReviewVisionInput {
         image,
         'mimeType',
         'VISION_REVIEW_IMAGE_INVALID',
-      ) as 'image/png',
+      ) as VisionReviewImage['mimeType'],
       bytes: ownDataValue(
         image,
         'bytes',
@@ -478,11 +479,13 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
       !SHA256.test(image.sha256) ||
-      image.mimeType !== 'image/png' ||
+      (image.mimeType !== 'image/png' && image.mimeType !== 'image/jpeg') ||
       !isClosedUint8Array(image.bytes) ||
       intrinsicUint8ArrayByteLength(image.bytes) < PNG_SIGNATURE.length ||
       intrinsicUint8ArrayByteLength(image.bytes) > MAX_VISION_IMAGE_BYTES ||
-      PNG_SIGNATURE.some((byte, index) => image.bytes[index] !== byte) ||
+      (image.mimeType === 'image/jpeg'
+        ? image.bytes[0] !== 255 || image.bytes[1] !== 216 || image.bytes[2] !== 255
+        : PNG_SIGNATURE.some((byte, index) => image.bytes[index] !== byte)) ||
       !image.target ||
       !hasOnlyAllowedEnumerableKeys(
         image.target as unknown as Record<string, unknown>,
