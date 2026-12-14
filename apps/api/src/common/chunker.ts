@@ -3,10 +3,14 @@
  * 长段落按目标大小切分、碎段合并。纯函数，Docling markdown 输出为主要输入。
  */
 
+export type ChunkSourceKind = 'text_layer' | 'vision_ocr' | 'ocr_force';
+
 export interface ChunkMeta {
   headingPath: string[];
   kind: 'text' | 'table';
   pageNumber?: number;
+  sourceKind?: ChunkSourceKind;
+  pageImageSha256?: string;
 }
 
 export interface Chunk {
@@ -15,14 +19,43 @@ export interface Chunk {
   meta: ChunkMeta;
 }
 
-/** 构造可供 `chunkMarkdown` 识别的显式分页标记（落块时剥离正文并写入 `meta.pageNumber`）。 */
-export function formatDocPageMarker(pageNumber: number): string {
-  return `<!-- doc-page:${pageNumber} -->`;
+export interface DocPageMarkerOptions {
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageImageSha256?: string;
+}
+
+/** 构造可供 `chunkMarkdown` 识别的显式分页标记（落块时剥离正文并写入 `meta.pageNumber` 及可选来源/页图摘要）。 */
+export function formatDocPageMarker(pageNumber: number, opts?: DocPageMarkerOptions): string {
+  const parts: string[] = [];
+  if (opts?.sourceKind) parts.push(`source=${opts.sourceKind}`);
+  if (opts?.pageImageSha256 && /^[0-9a-f]{64}$/u.test(opts.pageImageSha256)) {
+    parts.push(`image_sha256=${opts.pageImageSha256}`);
+  }
+  return parts.length > 0
+    ? `<!-- doc-page:${pageNumber} ${parts.join(' ')} -->`
+    : `<!-- doc-page:${pageNumber} -->`;
 }
 
 /** 构造可供 `chunkMarkdown` 识别的未知页码重置标记（落块时清空 `meta.pageNumber`，避免凭空归属到前页或第 1 页）。 */
-export function formatDocPageUnknownMarker(): string {
-  return '<!-- doc-page:unknown -->';
+export function formatDocPageUnknownMarker(opts?: DocPageMarkerOptions): string {
+  const parts: string[] = [];
+  if (opts?.sourceKind) parts.push(`source=${opts.sourceKind}`);
+  if (opts?.pageImageSha256 && /^[0-9a-f]{64}$/u.test(opts.pageImageSha256)) {
+    parts.push(`image_sha256=${opts.pageImageSha256}`);
+  }
+  return parts.length > 0
+    ? `<!-- doc-page:unknown ${parts.join(' ')} -->`
+    : '<!-- doc-page:unknown -->';
+}
+
+/** 构造页面来源内联标记（用于仅传递纯页正文映射时保留视觉/OCR 来源与页图 SHA-256，落块时自动剥离进 `meta`）。 */
+export function formatDocSourceMarker(opts: DocPageMarkerOptions): string {
+  const parts: string[] = [];
+  if (opts.sourceKind) parts.push(`source=${opts.sourceKind}`);
+  if (opts.pageImageSha256 && /^[0-9a-f]{64}$/u.test(opts.pageImageSha256)) {
+    parts.push(`image_sha256=${opts.pageImageSha256}`);
+  }
+  return parts.length > 0 ? `<!-- doc-source:${parts.join(' ')} -->` : '';
 }
 
 const TARGET_CHARS = 1200; // 目标块大小（BGE-M3 上限远高于此，取检索友好粒度）
@@ -34,6 +67,8 @@ interface Block {
   headingPath: string[];
   kind: 'text' | 'table';
   pageNumber?: number;
+  sourceKind?: ChunkSourceKind;
+  pageImageSha256?: string;
 }
 
 function isTableLine(line: string): boolean {
@@ -41,7 +76,10 @@ function isTableLine(line: string): boolean {
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.*)$/;
-const DOC_PAGE_MARKER_RE = /^<!--\s*doc-page:(\d+|unknown)\s*-->$/;
+const DOC_PAGE_MARKER_RE =
+  /^<!--\s*doc-page:(\d+|unknown)(?:\s+source=(text_layer|vision_ocr|ocr_force))?(?:\s+image_sha256=([0-9a-f]{64}))?\s*-->$/u;
+const DOC_SOURCE_MARKER_RE =
+  /^<!--\s*doc-source:(?:source=)?(text_layer|vision_ocr|ocr_force)(?:\s+image_sha256=([0-9a-f]{64}))?\s*-->$/u;
 
 /** 第一遍：按标题/分页标记/表格/空行切出结构块（跨页保留 headingPath 以支持跨页归属）。 */
 function toBlocks(markdown: string): Block[] {
@@ -50,9 +88,15 @@ function toBlocks(markdown: string): Block[] {
   let paragraph: string[] = [];
   let table: string[] = [];
   let currentPage: number | undefined;
+  let currentSourceKind: ChunkSourceKind | undefined;
+  let currentPageImageSha256: string | undefined;
 
   const path = () => headingStack.map((h) => h.title);
-  const pageField = () => (currentPage !== undefined ? { pageNumber: currentPage } : {});
+  const pageField = () => ({
+    ...(currentPage !== undefined ? { pageNumber: currentPage } : {}),
+    ...(currentSourceKind !== undefined ? { sourceKind: currentSourceKind } : {}),
+    ...(currentPageImageSha256 !== undefined ? { pageImageSha256: currentPageImageSha256 } : {}),
+  });
   const flushParagraph = () => {
     const text = paragraph.join(' ').trim();
     paragraph = [];
@@ -78,6 +122,16 @@ function toBlocks(markdown: string): Block[] {
           currentPage = parsedPage;
         }
       }
+      currentSourceKind = pageMarker[2] as ChunkSourceKind | undefined;
+      currentPageImageSha256 = pageMarker[3] || undefined;
+      continue;
+    }
+    const sourceMarker = DOC_SOURCE_MARKER_RE.exec(line.trim());
+    if (sourceMarker) {
+      flushParagraph();
+      flushTable();
+      currentSourceKind = sourceMarker[1] as ChunkSourceKind;
+      currentPageImageSha256 = sourceMarker[2] || undefined;
       continue;
     }
     const heading = HEADING_RE.exec(line);
@@ -261,9 +315,21 @@ function mergeSmall(blocks: Block[]): Block[] {
     const prev = merged[merged.length - 1];
     const samePath = prev && prev.headingPath.join(' ') === block.headingPath.join(' ');
     const samePage = prev && prev.pageNumber === block.pageNumber;
+    const sameProvenance =
+      prev &&
+      prev.sourceKind === block.sourceKind &&
+      prev.pageImageSha256 === block.pageImageSha256;
     const bothText = prev && prev.kind === 'text' && block.kind === 'text';
     const fits = prev && prev.text.length + block.text.length + 1 <= TARGET_CHARS;
-    if (prev && samePath && samePage && bothText && fits && (prev.text.length < MIN_CHARS || block.text.length < MIN_CHARS)) {
+    if (
+      prev &&
+      samePath &&
+      samePage &&
+      sameProvenance &&
+      bothText &&
+      fits &&
+      (prev.text.length < MIN_CHARS || block.text.length < MIN_CHARS)
+    ) {
       merged[merged.length - 1] = { ...prev, text: `${prev.text}\n${block.text}` };
     } else {
       merged.push(block);
@@ -286,6 +352,8 @@ export function chunkMarkdown(markdown: string): Chunk[] {
           headingPath: block.headingPath,
           kind: block.kind,
           ...(block.pageNumber !== undefined ? { pageNumber: block.pageNumber } : {}),
+          ...(block.sourceKind !== undefined ? { sourceKind: block.sourceKind } : {}),
+          ...(block.pageImageSha256 !== undefined ? { pageImageSha256: block.pageImageSha256 } : {}),
         },
       });
     }

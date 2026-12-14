@@ -122,10 +122,13 @@
       "registeredOnly": false
     },
     "seller_document.analyze": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "724f24d6cdd368a8a487bcc1868dea28c6fd43f9ac5e4f267fd7cd4a4605b1d0",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "8acf724f51aa30930ac6e9a551b8899c11d6c3ffd66bfdb6861a212b3ced98b7",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_VISION_TRANSCRIBE_SYSTEM",
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_VISION_TRANSCRIBE_OUTPUT_SCHEMA",
+        "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentVisionPages",
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA"
@@ -633,7 +636,7 @@
       "taskId": "seller_document.analyze",
       "name": "seller_document.analyze（卖家画册文本分析）",
       "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
-      "purpose": "对高信号文本分块（≤12k 字符）提取产品建议、带 chunkSeq 与原句的事实草稿",
+      "purpose": "按页/小批（≤3600 字、高密度页单批、每阶段最多 16 批、并发 ≤3）完整抽取规格表产品与带 chunkSeq/原句的事实草稿，含 Schema 失败 1 次修复重试与多块拆批兜底",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -646,7 +649,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "文件",
@@ -659,7 +662,7 @@
       "taskId": "seller_document.analyze",
       "name": "seller_document.analyze（卖家稀疏 PDF 识图）",
       "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
-      "purpose": "扫描件/转曲印刷画册稀疏时，将最多 6 页压缩 PNG（每批 3 张）转写为 Markdown 并抽产品",
+      "purpose": "扫描件/转曲印刷画册稀疏时，将最多 6 页压缩 PNG 按单页并发（每批 1 张、并发 ≤3）忠实转写为纯 Markdown（带页码标记），再经文本路径基于精确转写抽取完整产品与逐页结构化事实，含 Schema 失败 1 次修复重试",
       "route": "vision",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -671,7 +674,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -679,7 +682,7 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "每个图像批次共享任务总限。",
+      "timingNotes": "每页单张并发（≤3），单次调用共享任务总限。",
       "fallbackWhenEnabled": [
         "claude-sonnet-5-5"
       ]

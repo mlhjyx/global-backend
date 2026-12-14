@@ -9,6 +9,7 @@
  *  3. 行业泛化：覆盖光伏/储能/工业机电/精密制造/电子/通用 B2B 出口核心事实维度
  *     （认证、量化规格参数、产能与工艺能力、起订量、交期、出口市场、企业概况）。
  */
+import type { ChunkSourceKind } from '../common/chunker';
 import {
   documentClaimQuoteBytes,
   MAX_DOCUMENT_CLAIM_QUOTE_CHARS,
@@ -37,6 +38,12 @@ export type AssistedDocumentClaimType =
   | 'market'
   | 'company_fact';
 
+export type DocumentClaimExtractionSource =
+  | 'deterministic'
+  | 'model_verified'
+  | 'vision_transcribed'
+  | 'ocr_transcribed';
+
 export interface LocatedQuoteRange {
   readonly quote: string;
   readonly quoteStartByte: number;
@@ -49,6 +56,9 @@ export interface ModelClaimSuggestion {
   readonly statement: string;
   readonly quote: string;
   readonly confidence?: number;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
 }
 
 export interface ExtractedDocumentClaimCandidate {
@@ -59,7 +69,10 @@ export interface ExtractedDocumentClaimCandidate {
   readonly quoteEndByte: number;
   readonly quoteDigest: string;
   readonly confidence: number;
-  readonly extractionSource: 'deterministic' | 'model_verified';
+  readonly extractionSource: DocumentClaimExtractionSource;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
 }
 
 export interface ProposalResult {
@@ -72,7 +85,13 @@ export interface GroundedDocumentProductInput {
   readonly description?: string;
   readonly attributes?: Record<string, unknown>;
   readonly evidence?: string;
+  readonly evidences?: readonly string[];
   readonly confidence: number;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageNumber?: number;
+  readonly pageImageSha256?: string;
+  readonly sourceChunkSeqs?: readonly number[];
+  readonly conflicts?: readonly string[];
 }
 
 export interface GroundedDocumentChunkInput {
@@ -82,7 +101,7 @@ export interface GroundedDocumentChunkInput {
 }
 
 const DEFAULT_MAX_CANDIDATES = 12;
-const HARD_MAX_CANDIDATES = 40;
+const HARD_MAX_CANDIDATES = 80;
 const MIN_SEGMENT_CHARS = 12;
 const PUA_ASCII_CHAR_RE = /[\uF020-\uF07E]/gu;
 const PUA_ASCII_RUN_RE = /[\uF020-\uF07E]{4,}/gu;
@@ -391,6 +410,538 @@ function classifySegment(segment: string): PatternRule | null {
   return null;
 }
 
+const VISION_CONFIDENCE_CAP = 0.75;
+const OCR_FORCE_CONFIDENCE_CAP = 0.72;
+
+export interface ChunkProvenanceMeta {
+  readonly pageNumber?: number;
+  readonly sourceKind?: ChunkSourceKind;
+  readonly pageImageSha256?: string;
+}
+
+export function readChunkProvenance(meta: unknown): ChunkProvenanceMeta {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+  const obj = meta as Record<string, unknown>;
+  const rawPage = obj.pageNumber ?? obj.page_number;
+  const pageNumber =
+    typeof rawPage === 'number' && Number.isSafeInteger(rawPage) && rawPage >= 1 ? rawPage : undefined;
+  const rawSource = obj.sourceKind ?? obj.source_kind;
+  const sourceKind: ChunkSourceKind | undefined =
+    rawSource === 'text_layer' || rawSource === 'vision_ocr' || rawSource === 'ocr_force'
+      ? rawSource
+      : undefined;
+  const rawSha = obj.pageImageSha256 ?? obj.page_image_sha256;
+  const pageImageSha256 =
+    typeof rawSha === 'string' && /^[0-9a-f]{64}$/u.test(rawSha) ? rawSha : undefined;
+  return {
+    ...(pageNumber !== undefined ? { pageNumber } : {}),
+    ...(sourceKind !== undefined ? { sourceKind } : {}),
+    ...(pageImageSha256 !== undefined ? { pageImageSha256 } : {}),
+  };
+}
+
+function resolveExtractionSourceAndConfidence(
+  sourceKind: ChunkSourceKind | undefined,
+  defaultSource: 'deterministic' | 'model_verified',
+  rawConfidence?: number,
+): { readonly extractionSource: DocumentClaimExtractionSource; readonly confidence: number } {
+  const base = clampConfidence(rawConfidence);
+  if (sourceKind === 'vision_ocr') {
+    return { extractionSource: 'vision_transcribed', confidence: Math.min(base, VISION_CONFIDENCE_CAP) };
+  }
+  if (sourceKind === 'ocr_force') {
+    return { extractionSource: 'ocr_transcribed', confidence: Math.min(base, OCR_FORCE_CONFIDENCE_CAP) };
+  }
+  return { extractionSource: defaultSource, confidence: base };
+}
+
+/**
+ * 识别工业画册中的订货号/零件号（含连字符开头的基础订货号如 `-200-1-0157`、`-6M0-7-2RP`、`-6M0-1-M10X1.0RS`
+ * 及带材质/系列前缀的完整订货号如 `SS-6M0-7-2RP`）；保留精确前缀不做截断，防止 `SS-6M0-7-2RP` 误匹配 `-6M0-7-2RP`。
+ */
+const CATALOG_ORDERING_CODE_RE =
+  /(?<![A-Za-z0-9])(?:[A-Za-z]{1,5}-|(?<=^|[\s(|,:;/[\]—–])-)(\d+[A-Za-z0-9.]*(?:-[A-Za-z0-9.]+)+)(?![A-Za-z0-9-])/gu;
+const STANDARD_ORDERING_PREFIX_RE =
+  /^(?:ISO|IEC|UL|EN|BS|DIN|GB|ASTM|ASME|ANSI|IEEE|IATF|CNS|BIS|KSC|CISPR|CSA|EAC|TS)-/iu;
+
+export function extractCatalogOrderingCodes(text: string): Set<string> {
+  const out = new Set<string>();
+  if (!text || !text.includes('-')) return out;
+  CATALOG_ORDERING_CODE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CATALOG_ORDERING_CODE_RE.exec(text)) !== null) {
+    const raw = m[0]!;
+    const body = m[1]!;
+    if (STANDARD_ORDERING_PREFIX_RE.test(raw)) continue;
+    const hasAlphaPrefix = /^[A-Za-z]/u.test(raw);
+    const innerHyphens = (body.match(/-/gu) ?? []).length;
+    const bodyHasLetter = /[A-Za-z]/u.test(body);
+    // 排除纯数字范围（如 `-40-85`）：要求至少两段连字符，或带字母前缀/段内含字母
+    if (!hasAlphaPrefix && innerHyphens < 2 && !bodyHasLetter) continue;
+    // 仅在通用 `extractModelCodes` 未单独提取（如 `-200-1-0157`、`-6M0-7-2RP`、`SS-6M0-7-2RP`）或带明确材质/系列前缀多段号时纳入
+    if (hasAlphaPrefix && innerHyphens < 2 && extractModelCodes(raw).size > 0) continue;
+    out.add(raw.toUpperCase());
+  }
+  return out;
+}
+
+/** 合并通用型号码与画册订货号（仅用于卖家文档抽取消歧，不影响官网 `claim-evidence-grounding`）。 */
+export function extractProductIdentifiers(text: string): Set<string> {
+  const out = new Set<string>(extractModelCodes(text));
+  for (const code of extractCatalogOrderingCodes(text)) {
+    out.add(code);
+  }
+  return out;
+}
+
+interface FlatDimClaimSpec {
+  readonly kind: 'before' | 'after';
+  readonly colKey: string;
+  readonly rawValue: string;
+  readonly unit?: string;
+}
+
+interface FlatCellSpan {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+const FLAT_DIM_COL_SPLIT_RE = /[ \t]{2,}/gu;
+const FOOTNOTE_STRIP_RE = /[➀-➉①-⑩*†‡]+$/gu;
+const SINGLE_LETTER_DIM_CLAIM_RE =
+  /(?:^|[:：]\s*)(?:Dimension\s+)?([A-Z])\s*[:：=]\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;.)）])/u;
+const ZH_SINGLE_LETTER_DIM_CLAIM_RE =
+  /的\s*([A-Z])\s*尺寸(?:为|是|:|：)\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?/u;
+const BEFORE_DIM_CLAIM_RE =
+  /(?:^|[:：]\s*)(Tube\s*OD|Weld\s*Size|Socket\s*Weld(?:\s*Size)?|OD)\s*[:：=]\s*([-−–+±]?\d+(?:\/\d+|\.\d+)?)\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)?(?=\s|$|[,;.)）])/iu;
+const FLAT_DIM_ANCHOR_HDR_RE = /^(?:number|ordering\s*number|part\s*number|part\s*no\.?|model|code)$/iu;
+const FLAT_DIM_UNIT_BANNER_RE = /\bDimensions\s*,\s*(in\.?|inch(?:es)?|mm|cm|µm|μm|um)\b/iu;
+const FLAT_DIM_VALUE_CELL_RE = /^[-−–+±]?\d+(?:\/\d+|\.\d+)?(?:-\d+\/\d+)?$/u;
+const FLAT_DIM_CALLOUT_CELL_RE = /^[A-Z]$/u;
+
+function splitFlatDimCells(line: string): FlatCellSpan[] {
+  const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+  const cells: FlatCellSpan[] = [];
+  const push = (s0: number, e0: number) => {
+    let s = s0;
+    let e = e0;
+    while (s < e && /\s/u.test(clean[s] ?? '')) s += 1;
+    while (e > s && /\s/u.test(clean[e - 1] ?? '')) e -= 1;
+    if (e > s) cells.push({ text: clean.slice(s, e), start: s, end: e });
+  };
+  FLAT_DIM_COL_SPLIT_RE.lastIndex = 0;
+  let lastEnd = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FLAT_DIM_COL_SPLIT_RE.exec(clean)) !== null) {
+    push(lastEnd, m.index);
+    lastEnd = m.index + m[0].length;
+  }
+  push(lastEnd, clean.length);
+  return cells;
+}
+
+function normalizeDimUnit(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase().replace(/\.$/u, '');
+  if (lower === 'in' || lower === 'inch' || lower === 'inches') return 'in';
+  if (lower === 'µm' || lower === 'μm' || lower === 'um') return 'um';
+  return lower;
+}
+
+function parseDimNumeric(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[−–]/gu, '-');
+  const mixed = /^(-?\d+)-(\d+)\/(\d+)$/u.exec(cleaned);
+  if (mixed) {
+    const den = Number(mixed[3]);
+    if (!den) return null;
+    const whole = Number(mixed[1]);
+    const frac = Number(mixed[2]) / den;
+    return whole < 0 ? whole - frac : whole + frac;
+  }
+  const frac = /^(-?\d+)\/(\d+)$/u.exec(cleaned);
+  if (frac) {
+    const den = Number(frac[2]);
+    return den ? Number(frac[1]) / den : null;
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function dimValuesMatch(claimedRaw: string, cellRaw: string): boolean {
+  if (claimedRaw.trim() === cellRaw.trim()) return true;
+  const a = parseDimNumeric(claimedRaw);
+  const b = parseDimNumeric(cellRaw);
+  if (a === null || b === null) return false;
+  return Math.abs(a - b) <= Math.max(1e-6, Math.abs(b) * 1e-4);
+}
+
+function extractFlatDimensionFieldClaim(statement: string): FlatDimClaimSpec | null {
+  const beforeMatch = BEFORE_DIM_CLAIM_RE.exec(statement);
+  if (beforeMatch) {
+    const rawLabel = beforeMatch[1]!.toLowerCase().replace(/\s+/gu, ' ');
+    const colKey = rawLabel.includes('weld') ? 'size' : 'od';
+    return {
+      kind: 'before',
+      colKey,
+      rawValue: beforeMatch[2]!,
+      unit: normalizeDimUnit(beforeMatch[3]),
+    };
+  }
+  const zhMatch = ZH_SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
+  if (zhMatch) {
+    return {
+      kind: 'after',
+      colKey: zhMatch[1]!.toUpperCase(),
+      rawValue: zhMatch[2]!,
+      unit: normalizeDimUnit(zhMatch[3]),
+    };
+  }
+  const enMatch = SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
+  if (enMatch) {
+    return {
+      kind: 'after',
+      colKey: enMatch[1]!.toUpperCase(),
+      rawValue: enMatch[2]!,
+      unit: normalizeDimUnit(enMatch[3]),
+    };
+  }
+  return null;
+}
+
+function findFlatDimensionHeaderAbove(
+  lines: readonly string[],
+  quoteLineIdx: number,
+): {
+  readonly headerLineIdx: number;
+  readonly headerCells: readonly FlatCellSpan[];
+  readonly anchorIdx: number;
+  readonly beforeHeaders: readonly string[];
+  readonly afterHeaders: readonly { readonly letter: string; readonly span: FlatCellSpan }[];
+  readonly tableUnit?: string;
+} | null {
+  let blankRun = 0;
+  let tableUnit: string | undefined;
+  for (let i = quoteLineIdx - 1; i >= Math.max(0, quoteLineIdx - 25); i -= 1) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      blankRun += 1;
+      if (blankRun > 1) break;
+      continue;
+    }
+    blankRun = 0;
+    const unitMatch = FLAT_DIM_UNIT_BANNER_RE.exec(trimmed);
+    if (unitMatch && !tableUnit) {
+      tableUnit = normalizeDimUnit(unitMatch[1]);
+      continue;
+    }
+    const cells = splitFlatDimCells(raw);
+    if (cells.length < 4) continue;
+    const anchorIdx = cells.findIndex((c) => FLAT_DIM_ANCHOR_HDR_RE.test(c.text.replace(FOOTNOTE_STRIP_RE, '').trim()));
+    if (anchorIdx < 0) continue;
+    const afterRaw = cells.slice(anchorIdx + 1);
+    const afterHeaders: Array<{ readonly letter: string; readonly span: FlatCellSpan }> = [];
+    let allAfterDimLetters = afterRaw.length >= 2;
+    for (const c of afterRaw) {
+      const cleaned = c.text.replace(FOOTNOTE_STRIP_RE, '').trim();
+      if (/^[A-Z]$/u.test(cleaned)) {
+        afterHeaders.push({ letter: cleaned, span: c });
+      } else {
+        allAfterDimLetters = false;
+        break;
+      }
+    }
+    if (!allAfterDimLetters) continue;
+    const beforeHeaders: string[] = [];
+    for (const c of cells.slice(0, anchorIdx)) {
+      const cleaned = c.text.replace(FOOTNOTE_STRIP_RE, '').trim().toLowerCase();
+      if (/^[a-z]$/u.test(cleaned)) continue; // 跳过左侧 CAD 图示单字母标注（如 J）
+      if (cleaned === 'od' || cleaned.includes('od')) beforeHeaders.push('od');
+      else if (cleaned === 'size' || cleaned.includes('weld')) beforeHeaders.push('size');
+      else beforeHeaders.push(cleaned);
+    }
+    return {
+      headerLineIdx: i,
+      headerCells: cells,
+      anchorIdx,
+      beforeHeaders,
+      afterHeaders,
+      tableUnit,
+    };
+  }
+  return null;
+}
+
+/**
+ * 扁平尺寸规格表（含单字母列头 A/B/D/E/F/J 及合并单元格）的列位置与单位确定性核验：
+ * - 完整行（数据列数 === 列头数）：按列一一核对，错列直接拒；
+ * - 缺列/合并行（数据列数 < 列头数）：仅在保留真实水平列间距（如 layout 文本）且能唯一对齐表头列中心时放行；
+ *   若上游已折叠多空格导致列归属无法证明，则拒绝不确定的列绑定（由上层保留原表行作为待核对证据）。
+ * 返回 `null` 表示非此类扁平尺寸表陈述，交由常规核验链路继续处理。
+ */
+export function verifyFlatDimensionColumnClaim(input: {
+  readonly statement: string;
+  readonly quote: string;
+  readonly contextText: string;
+  readonly quoteStartChar: number;
+  readonly quoteEndChar: number;
+}): { readonly status: 'verified' | 'rejected' | 'ambiguous_merged_row' | 'not_applicable' } {
+  const { statement, quote, contextText, quoteStartChar } = input;
+  if (!contextText || quote.includes('|')) return { status: 'not_applicable' };
+
+  const spec = extractFlatDimensionFieldClaim(statement);
+  if (!spec) return { status: 'not_applicable' };
+
+  const lines = contextText.split('\n');
+  let offset = 0;
+  let quoteLineIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineEnd = offset + lines[i]!.length;
+    if (quoteStartChar >= offset && quoteStartChar <= lineEnd) {
+      quoteLineIdx = i;
+      break;
+    }
+    offset = lineEnd + 1;
+  }
+  if (quoteLineIdx < 0) return { status: 'not_applicable' };
+
+  const header = findFlatDimensionHeaderAbove(lines, quoteLineIdx);
+  if (!header) return { status: 'not_applicable' };
+
+  // 单位冲突直接拒绝（如 Dimensions, in. 表被写成 mm）
+  if (header.tableUnit && spec.unit && header.tableUnit !== spec.unit) {
+    return { status: 'rejected' };
+  }
+
+  const rowLine = lines[quoteLineIdx]!;
+  const stmtIds = extractProductIdentifiers(statement);
+  const rowIds = extractProductIdentifiers(rowLine);
+  const quoteIds = extractProductIdentifiers(quote);
+  if (stmtIds.size > 0) {
+    for (const id of stmtIds) {
+      if (!rowIds.has(id) || !quoteIds.has(id)) {
+        return { status: 'rejected' };
+      }
+    }
+  }
+
+  const rowCells = splitFlatDimCells(rowLine);
+  const rowAnchorIdx = rowCells.findIndex((c) => extractProductIdentifiers(c.text).size > 0);
+  if (rowAnchorIdx < 0) {
+    // 孤立合并值行（如 `D  0.09`）缺乏本行订货号归属，禁止放行确定字段绑定
+    return { status: 'rejected' };
+  }
+
+  if (spec.kind === 'before') {
+    const rawBefore = rowCells.slice(0, rowAnchorIdx);
+    const valueBefore = rawBefore.filter(
+      (c) => !FLAT_DIM_CALLOUT_CELL_RE.test(c.text) && FLAT_DIM_VALUE_CELL_RE.test(c.text),
+    );
+    if (header.beforeHeaders.length === 0 || valueBefore.length !== header.beforeHeaders.length) {
+      return { status: 'ambiguous_merged_row' };
+    }
+    const targetIdx = header.beforeHeaders.indexOf(spec.colKey);
+    if (targetIdx < 0 || targetIdx >= valueBefore.length) return { status: 'rejected' };
+    return dimValuesMatch(spec.rawValue, valueBefore[targetIdx]!.text)
+      ? { status: 'verified' }
+      : { status: 'rejected' };
+  }
+
+  // afterHeaders: A / B / D / E / F / J ...
+  const targetColPos = header.afterHeaders.findIndex((h) => h.letter === spec.colKey);
+  if (targetColPos < 0) return { status: 'rejected' };
+
+  const afterCells = rowCells
+    .slice(rowAnchorIdx + 1)
+    .filter((c) => FLAT_DIM_VALUE_CELL_RE.test(c.text));
+
+  if (afterCells.length === header.afterHeaders.length) {
+    return dimValuesMatch(spec.rawValue, afterCells[targetColPos]!.text)
+      ? { status: 'verified' }
+      : { status: 'rejected' };
+  }
+
+  if (afterCells.length > header.afterHeaders.length) {
+    return { status: 'rejected' };
+  }
+
+  // 缺列（合并单元格）场景：仅当表头与数据行保留真实水平宽空白（如 pdftotext -layout，最大列间距 ≥ 4 空格）时按水平列坐标精确对齐
+  let maxHeaderGap = 0;
+  for (let i = 1; i < header.afterHeaders.length; i += 1) {
+    maxHeaderGap = Math.max(
+      maxHeaderGap,
+      header.afterHeaders[i]!.span.start - header.afterHeaders[i - 1]!.span.end,
+    );
+  }
+  let maxRowGap = 0;
+  for (let i = 1; i < afterCells.length; i += 1) {
+    maxRowGap = Math.max(maxRowGap, afterCells[i]!.start - afterCells[i - 1]!.end);
+  }
+  if (maxHeaderGap < 4 || maxRowGap < 4) {
+    return { status: 'ambiguous_merged_row' };
+  }
+
+  // 保留了水平坐标的宽空白排版：单调将每个单元格映射到水平中心最接近且在容差内的表头列
+  const mappedByCol = new Map<number, FlatCellSpan>();
+  let minHeaderIdx = 0;
+  for (const cell of afterCells) {
+    const cellCenter = (cell.start + cell.end) / 2;
+    let bestH = -1;
+    let bestDist = Infinity;
+    for (let h = minHeaderIdx; h < header.afterHeaders.length; h += 1) {
+      const hSpan = header.afterHeaders[h]!.span;
+      const hCenter = (hSpan.start + hSpan.end) / 2;
+      const dist = Math.abs(cellCenter - hCenter);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestH = h;
+      }
+    }
+    if (bestH < 0) return { status: 'ambiguous_merged_row' };
+    const prevGap =
+      bestH > 0
+        ? header.afterHeaders[bestH]!.span.start - header.afterHeaders[bestH - 1]!.span.end
+        : 10;
+    const nextGap =
+      bestH + 1 < header.afterHeaders.length
+        ? header.afterHeaders[bestH + 1]!.span.start - header.afterHeaders[bestH]!.span.end
+        : 10;
+    const tolerance = Math.max(5, Math.min(prevGap, nextGap) * 0.65);
+    if (bestDist > tolerance) return { status: 'ambiguous_merged_row' };
+    mappedByCol.set(bestH, cell);
+    minHeaderIdx = bestH + 1;
+  }
+
+  const matchedCell = mappedByCol.get(targetColPos);
+  if (!matchedCell) return { status: 'rejected' };
+  return dimValuesMatch(spec.rawValue, matchedCell.text)
+    ? { status: 'verified' }
+    : { status: 'rejected' };
+}
+
+const INCH_VALUE_IN_STATEMENT_RE =
+  /(?<![A-Za-z0-9./-])(\d+(?:-\d+\/\d+|\/\d+|\.\d+)?)\s*(?:in\.?|inch(?:es)?)(?=$|[\s,.;:)\]）】。，；、])/giu;
+const NUMERIC_OR_FRAC_TOKEN_RE = /(?<![A-Za-z0-9./-])\d+(?:-\d+\/\d+|\/\d+|\.\d+)?(?![A-Za-z0-9./-])/gu;
+
+/** 核验陈述中显式带英寸单位（`in.` / `inch`）的数值/分数是否在所引原文中逐个存在，补齐通用量纲库不含 `in` 时的缺口。 */
+function inchValuesMatchQuote(statement: string, quote: string): boolean {
+  INCH_VALUE_IN_STATEMENT_RE.lastIndex = 0;
+  const claimed: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = INCH_VALUE_IN_STATEMENT_RE.exec(statement)) !== null) {
+    claimed.push(m[1]!);
+  }
+  if (claimed.length === 0) return true;
+  const quoteTokens = quote.match(NUMERIC_OR_FRAC_TOKEN_RE) ?? [];
+  if (quoteTokens.length === 0) return false;
+  return claimed.every((val) => quoteTokens.some((qt) => dimValuesMatch(val, qt)));
+}
+
+function lineIndexAtChar(text: string, charOffset: number): number {
+  let lineIdx = 0;
+  const limit = Math.min(charOffset, text.length);
+  for (let i = 0; i < limit; i += 1) {
+    if (text.charCodeAt(i) === 10) lineIdx += 1;
+  }
+  return lineIdx;
+}
+
+function recordAmbiguousMergedRowAnchor(
+  collector: Map<string, ProductEvidenceAnchor> | undefined,
+  anchor: ProductEvidenceAnchor,
+): void {
+  if (!collector) return;
+  const lineIdx = lineIndexAtChar(anchor.chunk.text, anchor.quoteStartChar);
+  const key = `${anchor.chunk.seq}:L${lineIdx}`;
+  const prev = collector.get(key);
+  if (!prev || anchor.located.quote.length > prev.located.quote.length) {
+    collector.set(key, anchor);
+  }
+}
+
+const CONDITION_TOKENS_RE =
+  /\b(input|output|operating|storage|ambient|continuous|peak|surge|nominal|typical|min|max|minimum|maximum|primary|secondary|ac|dc|rms|idle|standby|no-?load|full-?load|pitch)\b|输入|输出|工作|存储|储存|连续|峰值|标称|典型|最小|最大/giu;
+const EXPLICIT_FIELD_LABEL_RE =
+  /^(?:[^:：]{1,80}[:：]\s*)?([A-Za-z][A-Za-z0-9\s/()._-]{0,40}|[\u4e00-\u9fff]{2,20})\s*[:：=]\s*(.+)$/u;
+const FILLER_FIELD_WORDS_RE = /^(?:rated|rating|spec|specification|value|param|parameter)$/iu;
+
+function extractConditionTokens(text: string): string[] {
+  const hits = text.toLowerCase().match(CONDITION_TOKENS_RE) ?? [];
+  const norm = hits.map((h) => {
+    if (h === '输入') return 'input';
+    if (h === '输出') return 'output';
+    if (h === '工作') return 'operating';
+    if (h === '存储' || h === '储存') return 'storage';
+    if (h === 'minimum') return 'min';
+    if (h === 'maximum') return 'max';
+    return h.replace(/\s+/gu, '');
+  });
+  return [...new Set(norm)].sort();
+}
+
+function extractExplicitFieldLabelForDedup(statement: string, models: ReadonlySet<string>): string {
+  const colonIdx = statement.indexOf(':');
+  const cnColonIdx = statement.indexOf('：');
+  const firstSep =
+    colonIdx >= 0 && cnColonIdx >= 0 ? Math.min(colonIdx, cnColonIdx) : Math.max(colonIdx, cnColonIdx);
+  if (firstSep < 0) {
+    const zhDim = ZH_SINGLE_LETTER_DIM_CLAIM_RE.exec(statement);
+    if (zhDim) return `dim:${zhDim[1]!.toLowerCase()}`;
+    return '';
+  }
+  const rest = statement.slice(firstSep + 1).trim();
+  const secondMatch = EXPLICIT_FIELD_LABEL_RE.exec(rest);
+  if (secondMatch) {
+    const label = secondMatch[1]!.trim().toLowerCase().replace(/\s+/gu, ' ');
+    if (label && !FILLER_FIELD_WORDS_RE.test(label) && !models.has(label.toUpperCase())) {
+      return label;
+    }
+  }
+  const prefix = statement.slice(0, firstSep).trim();
+  const prefixModels = extractProductIdentifiers(prefix);
+  if (prefixModels.size === 0 && !FILLER_FIELD_WORDS_RE.test(prefix)) {
+    const cleaned = prefix.toLowerCase().replace(/\s+/gu, ' ');
+    if (cleaned.length <= 40) return cleaned;
+  }
+  return '';
+}
+
+/**
+ * 候选事实跨分块语义去重键：按 `(sourceKind, type, 型号集合, 显式参数名, 条件词, 规范化数值集合)` 折叠同义重复
+ * （如同一页多块或同块内 `ZX100 rated 12 V` 与 `ZX100: 12 V` 折叠为 1 条），同时绝不误折叠不同字段（Tube OD vs Weld Size）
+ * 或不同条件（input 12 V vs output 24 V）。
+ */
+export function computeClaimCandidateSemanticKey(input: {
+  readonly type: string;
+  readonly statement: string;
+  readonly sourceKind?: ChunkSourceKind;
+}): string {
+  const sourceTag = input.sourceKind ?? 'text_layer';
+  const models = [...extractProductIdentifiers(input.statement)].sort();
+  const conds = extractConditionTokens(input.statement);
+  const fieldLabel = extractExplicitFieldLabelForDedup(input.statement, new Set(models));
+  const qs = extractQuantities(input.statement);
+  if (qs.length > 0) {
+    const qtySig = qs
+      .map((q) => `${q.dimension}:${Number(q.value.toPrecision(6))}`)
+      .sort()
+      .join(',');
+    return `q|${sourceTag}|${input.type}|${models.join(',')}|${fieldLabel}|${conds.join(',')}|${qtySig}`;
+  }
+  const dimSpec = extractFlatDimensionFieldClaim(input.statement);
+  if (dimSpec) {
+    const num = parseDimNumeric(dimSpec.rawValue);
+    const valSig = num !== null ? String(Number(num.toPrecision(6))) : dimSpec.rawValue;
+    return `d|${sourceTag}|${input.type}|${models.join(',')}|${dimSpec.colKey}|${dimSpec.unit ?? ''}|${valSig}`;
+  }
+  const normText = input.statement
+    .toLowerCase()
+    .replace(/[\s\u00A0]+/gu, ' ')
+    .trim();
+  return `t|${sourceTag}|${input.type}|${models.join(',')}|${normText}`;
+}
+
 function clampMaxCandidates(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) return DEFAULT_MAX_CANDIDATES;
   return Math.min(raw, HARD_MAX_CANDIDATES);
@@ -399,7 +950,13 @@ function clampMaxCandidates(raw?: number): number {
 /** 零幻觉确定性抽取：仅产出可由服务端 UTF-8 字节边界 100% 复核的候选 Claim。 */
 export function extractDeterministicDocumentClaims(
   chunkText: string,
-  opts?: { maxCandidates?: number; headingPath?: readonly string[] },
+  opts?: {
+    maxCandidates?: number;
+    headingPath?: readonly string[];
+    sourceKind?: ChunkSourceKind;
+    pageNumber?: number;
+    pageImageSha256?: string;
+  },
 ): ExtractedDocumentClaimCandidate[] {
   const limit = clampMaxCandidates(opts?.maxCandidates);
   const segments = splitVerbatimSegments(chunkText);
@@ -421,7 +978,7 @@ export function extractDeterministicDocumentClaims(
       const cells = located.quote.split('|').filter((cell) => /\d/u.test(cell));
       if (
         cells.length > 1 &&
-        !extractModelCodes(statement).size &&
+        !extractProductIdentifiers(statement).size &&
         isMultiModelMarkdownTableQuote(chunkText, quoteStartChar, quoteEndChar)
       ) {
         continue;
@@ -442,6 +999,11 @@ export function extractDeterministicDocumentClaims(
     const dedupKey = `${matched.type}:${located.quoteDigest}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
+    const { extractionSource, confidence } = resolveExtractionSourceAndConfidence(
+      opts?.sourceKind,
+      'deterministic',
+      matched.confidence,
+    );
     out.push({
       type: matched.type,
       statement,
@@ -449,8 +1011,11 @@ export function extractDeterministicDocumentClaims(
       quoteStartByte: located.quoteStartByte,
       quoteEndByte: located.quoteEndByte,
       quoteDigest: located.quoteDigest,
-      confidence: matched.confidence,
-      extractionSource: 'deterministic',
+      confidence,
+      extractionSource,
+      ...(opts?.sourceKind ? { sourceKind: opts.sourceKind } : {}),
+      ...(opts?.pageNumber !== undefined ? { pageNumber: opts.pageNumber } : {}),
+      ...(opts?.pageImageSha256 ? { pageImageSha256: opts.pageImageSha256 } : {}),
     });
   }
   return out;
@@ -463,19 +1028,32 @@ function clampConfidence(raw?: number): number {
 
 /**
  * 合并可选模型建议与确定性抽取候选；
- * 所有模型建议必须通过 type/statement 契约与 `locateQuoteByteRange` 服务端原句字节复核，
- * 未锚定在原文中的建议一律丢弃并计入 `droppedModelSuggestions`。
+ * 所有模型建议必须通过 type/statement 契约、`locateQuoteByteRange` 服务端原句字节复核、
+ * 订货号/扁平尺寸表列归属核验及来源隔离（识图转写标为 `vision_transcribed` 而非 `model_verified`），
+ * 未锚定在原文或列归属不确定的建议一律丢弃并计入 `droppedModelSuggestions`。
  */
 export function proposeDocumentClaimCandidates(
   chunkText: string,
   modelSuggestions: readonly ModelClaimSuggestion[] = [],
-  opts?: { maxCandidates?: number; headingPath?: readonly string[] },
+  opts?: {
+    maxCandidates?: number;
+    headingPath?: readonly string[];
+    skipDeterministic?: boolean;
+    sourceKind?: ChunkSourceKind;
+    pageNumber?: number;
+    pageImageSha256?: string;
+  },
 ): ProposalResult {
   const limit = clampMaxCandidates(opts?.maxCandidates);
   const seen = new Set<string>();
+  const seenSemantic = new Set<string>();
   const candidates: ExtractedDocumentClaimCandidate[] = [];
   let droppedModelSuggestions = 0;
   const chunkBytes = Buffer.from(chunkText, 'utf8');
+  const chunkOrderingCodes = extractCatalogOrderingCodes(chunkText);
+  const headingOrderingCodes = opts?.headingPath
+    ? extractCatalogOrderingCodes(opts.headingPath.join(' '))
+    : new Set<string>();
 
   for (const suggestion of modelSuggestions) {
     if (!validDocumentClaimType(suggestion.type) || !validDocumentClaimStatement(suggestion.statement)) {
@@ -483,6 +1061,7 @@ export function proposeDocumentClaimCandidates(
       continue;
     }
     const statement = normalizeStatement(suggestion.statement);
+    const stmtOrderingCodes = extractCatalogOrderingCodes(statement);
     let groundedLocation: LocatedQuoteRange | null = null;
     let searchFrom = 0;
     while (searchFrom < chunkBytes.length) {
@@ -490,18 +1069,51 @@ export function proposeDocumentClaimCandidates(
       if (!located) break;
       const quoteStartChar = chunkBytes.subarray(0, located.quoteStartByte).toString('utf8').length;
       const quoteEndChar = quoteStartChar + located.quote.length;
-      if (
-        isClaimGroundedInQuote({
+
+      // 1) 订货号隔离：声明含特定订货号（如 -200-1-0157 / SS-6M0-7-2RP）时，若分块存在多订货号或前缀未出现，引文必须命中该精确订货号
+      let orderingOk = true;
+      if (stmtOrderingCodes.size > 0) {
+        const quoteOrderingCodes = extractCatalogOrderingCodes(located.quote);
+        for (const code of stmtOrderingCodes) {
+          if (!chunkOrderingCodes.has(code) && !headingOrderingCodes.has(code)) {
+            orderingOk = false;
+            break;
+          }
+          if (chunkOrderingCodes.size >= 2 && !quoteOrderingCodes.has(code) && !headingOrderingCodes.has(code)) {
+            orderingOk = false;
+            break;
+          }
+        }
+      }
+
+      if (orderingOk) {
+        // 2) 扁平尺寸规格表列位置与单位确定性核验（拦截合并单元格错列如 Swagelok p24 E/F 互换与孤立行 D 0.09）
+        const flatDimCheck = verifyFlatDimensionColumnClaim({
           statement,
           quote: located.quote,
           contextText: chunkText,
           quoteStartChar,
           quoteEndChar,
-          ...(opts?.headingPath ? { headingPath: opts.headingPath } : {}),
-        })
-      ) {
-        groundedLocation = located;
-        break;
+        });
+        if (flatDimCheck.status === 'verified') {
+          groundedLocation = located;
+          break;
+        }
+        if (
+          flatDimCheck.status === 'not_applicable' &&
+          inchValuesMatchQuote(statement, located.quote) &&
+          isClaimGroundedInQuote({
+            statement,
+            quote: located.quote,
+            contextText: chunkText,
+            quoteStartChar,
+            quoteEndChar,
+            ...(opts?.headingPath ? { headingPath: opts.headingPath } : {}),
+          })
+        ) {
+          groundedLocation = located;
+          break;
+        }
       }
       searchFrom = located.quoteStartByte + 1;
     }
@@ -509,9 +1121,23 @@ export function proposeDocumentClaimCandidates(
       droppedModelSuggestions += 1;
       continue;
     }
+    const effectiveSourceKind = suggestion.sourceKind ?? opts?.sourceKind;
+    const effectivePageNumber = suggestion.pageNumber ?? opts?.pageNumber;
+    const effectiveImageSha = suggestion.pageImageSha256 ?? opts?.pageImageSha256;
     const dedupKey = `${suggestion.type}:${groundedLocation.quoteDigest}:${statement.toLowerCase()}`;
-    if (seen.has(dedupKey) || candidates.length >= limit) continue;
+    const semanticKey = computeClaimCandidateSemanticKey({
+      type: suggestion.type,
+      statement,
+      sourceKind: effectiveSourceKind,
+    });
+    if (seen.has(dedupKey) || seenSemantic.has(semanticKey) || candidates.length >= limit) continue;
     seen.add(dedupKey);
+    seenSemantic.add(semanticKey);
+    const { extractionSource, confidence } = resolveExtractionSourceAndConfidence(
+      effectiveSourceKind,
+      'model_verified',
+      suggestion.confidence,
+    );
     candidates.push({
       type: suggestion.type,
       statement,
@@ -519,20 +1145,34 @@ export function proposeDocumentClaimCandidates(
       quoteStartByte: groundedLocation.quoteStartByte,
       quoteEndByte: groundedLocation.quoteEndByte,
       quoteDigest: groundedLocation.quoteDigest,
-      confidence: clampConfidence(suggestion.confidence),
-      extractionSource: 'model_verified',
+      confidence,
+      extractionSource,
+      ...(effectiveSourceKind ? { sourceKind: effectiveSourceKind } : {}),
+      ...(effectivePageNumber !== undefined ? { pageNumber: effectivePageNumber } : {}),
+      ...(effectiveImageSha ? { pageImageSha256: effectiveImageSha } : {}),
     });
   }
 
-  for (const det of extractDeterministicDocumentClaims(chunkText, {
-    maxCandidates: limit,
-    ...(opts?.headingPath ? { headingPath: opts.headingPath } : {}),
-  })) {
-    if (candidates.length >= limit) break;
-    const dedupKey = `${det.type}:${det.quoteDigest}:${det.statement.toLowerCase()}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    candidates.push(det);
+  if (!opts?.skipDeterministic) {
+    for (const det of extractDeterministicDocumentClaims(chunkText, {
+      maxCandidates: limit,
+      ...(opts?.headingPath ? { headingPath: opts.headingPath } : {}),
+      ...(opts?.sourceKind ? { sourceKind: opts.sourceKind } : {}),
+      ...(opts?.pageNumber !== undefined ? { pageNumber: opts.pageNumber } : {}),
+      ...(opts?.pageImageSha256 ? { pageImageSha256: opts.pageImageSha256 } : {}),
+    })) {
+      if (candidates.length >= limit) break;
+      const dedupKey = `${det.type}:${det.quoteDigest}:${det.statement.toLowerCase()}`;
+      const semanticKey = computeClaimCandidateSemanticKey({
+        type: det.type,
+        statement: det.statement,
+        sourceKind: det.sourceKind,
+      });
+      if (seen.has(dedupKey) || seenSemantic.has(semanticKey)) continue;
+      seen.add(dedupKey);
+      seenSemantic.add(semanticKey);
+      candidates.push(det);
+    }
   }
 
   return { candidates, droppedModelSuggestions };
@@ -551,22 +1191,87 @@ interface IndexedChunkLine {
   readonly startChar: number;
   readonly endChar: number;
   readonly isTableLine: boolean;
+  readonly hasDigit: boolean;
+  readonly hasMultiSpace: boolean;
+  readonly hasSlash: boolean;
+  readonly isPureBareNum: boolean;
+  readonly hasLetterSpaced: boolean;
   readonly lineModels: ReadonlySet<string>;
+  directQuantities?: readonly NormalizedQuantity[];
+  directDimensions?: ReadonlySet<string>;
+  bareNumbers?: readonly number[];
+}
+
+interface ParsedNumericSpecTableRow {
+  readonly directQs: readonly NormalizedQuantity[];
+  readonly bare: readonly number[];
+  readonly synthCols: ReadonlyArray<{
+    readonly synthQs: readonly NormalizedQuantity[];
+    readonly condQs: readonly NormalizedQuantity[];
+    readonly condBare: readonly number[];
+  }>;
+}
+
+interface ParsedNumericSpecTable {
+  readonly rows: readonly ParsedNumericSpecTableRow[];
 }
 
 interface IndexedChunk {
   readonly chunk: GroundedDocumentChunkInput;
   readonly headingPath?: readonly string[];
   readonly headingText: string;
+  readonly headingKey: string;
+  readonly isSeriesHeading: boolean;
   readonly lowerFullText: string;
   readonly headingModels: ReadonlySet<string>;
   readonly chunkModels: ReadonlySet<string>;
   readonly allModels: ReadonlySet<string>;
   readonly lines: readonly IndexedChunkLine[];
+  readonly hasPipe: boolean;
+  readonly hasLetterSpacedLine: boolean;
+  readonly hasPureBareNumLine: boolean;
+  readonly euroCommaContext: boolean;
+  readonly resolvedDrawingUnit: string | null;
+  chunkBytes?: Buffer;
+  numericSpecTables?: readonly ParsedNumericSpecTable[];
+}
+
+interface IndexedDocument {
+  readonly chunks: readonly IndexedChunk[];
+  readonly chunksByHeadingKey: ReadonlyMap<string, readonly IndexedChunk[]>;
+  readonly verticalSeqChunks: readonly IndexedChunk[];
+  readonly letterSpacedChunks: readonly IndexedChunk[];
+  readonly pipeChunks: readonly IndexedChunk[];
+  readonly drawingUnitChunks: readonly IndexedChunk[];
+  readonly multiLineChunks: readonly IndexedChunk[];
+  readonly lineQtyCache: Map<string, readonly NormalizedQuantity[]>;
+  readonly lineBareCache: Map<string, readonly number[]>;
+  readonly lineModelCache: Map<string, ReadonlySet<string>>;
+}
+
+interface ProductGroundingContext {
+  readonly productName: string;
+  readonly pModels: ReadonlySet<string>;
+  readonly pModelsArr: readonly string[];
+  readonly evidenceAnchors: readonly ProductEvidenceAnchor[];
+  readonly primaryEvidenceLocated: boolean;
+  readonly locatedEvidences: readonly string[];
+  readonly conflictingChunks: ReadonlySet<IndexedChunk>;
+  readonly sharedSectionChunks: ReadonlySet<IndexedChunk>;
+  readonly ambiguousMergedRowAnchors: Map<string, ProductEvidenceAnchor>;
+  readonly clauseCache: Map<
+    string,
+    { readonly grounded: boolean; readonly anchor: ProductEvidenceAnchor | null; readonly rejectedByFlatDim?: boolean }
+  >;
 }
 
 const MARKDOWN_SEP_LINE_RE = /^[\s|:-]+$/u;
 const SERIES_HEADING_RE = /\bseries\b|系列|共用/iu;
+const HAS_DIGIT_RE = /\d/u;
+const HAS_MULTI_SPACE_RE = /[ \t]{2,}/u;
+const EURO_COMMA_DOC_LANG_RE =
+  /[äöüßÄÖÜ]|\b(?:Breite|Länge|Laenge|Höhe|Hoehe|Tiefe|Durchmesser|Gewicht|Genauigkeit|Toleranz|Messbereich|Auflösung|Teilung|Steigung|Leistung|Spannung|Strom|Drehzahl|Temperatur|Druck|Klasse|Bereich|Abmessung|Präzision|Ausführung|largeur|longueur|hauteur|diamètre|précision|poids)\b/iu;
+const EURO_COMMA_UNAMBIG_RE = /(?:^|[^\d,])(?:0,\d+|\d+,\d{1,2})(?!\d)/u;
 const PRODUCT_NAME_STOP_WORDS = new Set([
   'series', 'family', 'accessories', 'accessory', 'type', 'model', 'models', 'system', 'systems',
   'unit', 'units', 'product', 'products', 'the', 'and', 'for', 'with', 'from', 'ring', 'rings',
@@ -574,15 +1279,91 @@ const PRODUCT_NAME_STOP_WORDS = new Set([
   'switch', 'switching', 'ac', 'dc', 'industrial', 'digital', 'analog', 'linear', 'rotary',
 ]);
 
-function indexDocumentChunks(chunks: readonly GroundedDocumentChunkInput[]): IndexedChunk[] {
-  return chunks.map((chunk) => {
+function isEuroCommaChunkText(text: string): boolean {
+  if (/\d\.\d/u.test(text)) return false;
+  return EURO_COMMA_UNAMBIG_RE.test(text) || EURO_COMMA_DOC_LANG_RE.test(text);
+}
+
+function getChunkBytes(ic: IndexedChunk): Buffer {
+  if (!ic.chunkBytes) {
+    ic.chunkBytes = Buffer.from(ic.chunk.text, 'utf8');
+  }
+  return ic.chunkBytes;
+}
+
+function getLineQuantities(
+  doc: IndexedDocument,
+  ic: IndexedChunk,
+  line: IndexedChunkLine,
+): readonly NormalizedQuantity[] {
+  if (line.directQuantities !== undefined) return line.directQuantities;
+  if (!line.hasDigit) {
+    line.directQuantities = [];
+    return line.directQuantities;
+  }
+  const key = `${ic.euroCommaContext ? '1' : '0'}:${line.text}`;
+  let cached = doc.lineQtyCache.get(key);
+  if (cached === undefined) {
+    cached = extractQuantities(line.text, ic.chunk.text);
+    doc.lineQtyCache.set(key, cached);
+  }
+  line.directQuantities = cached;
+  return cached;
+}
+
+function getLineDimensions(
+  doc: IndexedDocument,
+  ic: IndexedChunk,
+  line: IndexedChunkLine,
+): ReadonlySet<string> {
+  if (line.directDimensions !== undefined) return line.directDimensions;
+  const qs = getLineQuantities(doc, ic, line);
+  const dims = new Set<string>();
+  for (const q of qs) dims.add(q.dimension);
+  line.directDimensions = dims;
+  return dims;
+}
+
+function getLineBareNumbers(
+  doc: IndexedDocument,
+  ic: IndexedChunk,
+  line: IndexedChunkLine,
+): readonly number[] {
+  if (line.bareNumbers !== undefined) return line.bareNumbers;
+  if (!line.hasDigit) {
+    line.bareNumbers = [];
+    return line.bareNumbers;
+  }
+  const key = `${ic.euroCommaContext ? '1' : '0'}:${line.text}`;
+  let cached = doc.lineBareCache.get(key);
+  if (cached === undefined) {
+    cached = extractBareSignedNumbers(line.text, ic.chunk.text);
+    doc.lineBareCache.set(key, cached);
+  }
+  line.bareNumbers = cached;
+  return cached;
+}
+
+function indexDocumentChunks(chunks: readonly GroundedDocumentChunkInput[]): IndexedDocument {
+  const lineModelCache = new Map<string, ReadonlySet<string>>();
+  const lineQtyCache = new Map<string, readonly NormalizedQuantity[]>();
+  const lineBareCache = new Map<string, readonly number[]>();
+  const headingPrefixUnit = new Map<string, string>();
+  const rawDrawingUnits: Array<string | null> = [];
+  const indexed: IndexedChunk[] = [];
+
+  for (const chunk of chunks) {
     const headingPath = readChunkHeadingPath(chunk.meta);
     const headingText = headingPath?.join(' ') ?? '';
-    const headingModels = extractModelCodes(headingText);
-    const chunkModels = extractModelCodes(chunk.text);
-    const allModels = new Set<string>([...headingModels, ...chunkModels]);
+    const headingKey = headingPath ? headingPath.join('\u0000') : '';
+    const headingModels = headingText ? extractProductIdentifiers(headingText) : new Set<string>();
+    const chunkModels = new Set<string>();
     const lines: IndexedChunkLine[] = [];
+    let hasPipe = false;
+    let hasLetterSpacedLine = false;
+    let hasPureBareNumLine = false;
     let offset = 0;
+
     for (const rawLine of chunk.text.split('\n')) {
       const lineLen = rawLine.length;
       const lineText = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
@@ -591,64 +1372,218 @@ function indexDocumentChunks(chunks: readonly GroundedDocumentChunkInput[]): Ind
         const leadingWs = lineText.indexOf(trimmed);
         const startChar = offset + (leadingWs >= 0 ? leadingWs : 0);
         const endChar = startChar + trimmed.length;
+        const isTableLine = trimmed.includes('|');
+        const hasDigit = HAS_DIGIT_RE.test(trimmed);
+        const hasMultiSpace = HAS_MULTI_SPACE_RE.test(trimmed);
+        const hasSlash = trimmed.includes('/');
+        const isPureBareNum = !isTableLine && hasDigit && PURE_BARE_NUM_LINE_RE.test(trimmed);
+        const hasLetterSpaced = !isTableLine && LETTER_SPACED_RUN_RE.test(trimmed);
+        if (isTableLine) hasPipe = true;
+        if (isPureBareNum) hasPureBareNumLine = true;
+        if (hasLetterSpaced) hasLetterSpacedLine = true;
+
+        let lineModels: ReadonlySet<string>;
+        if (!hasDigit) {
+          lineModels = EMPTY_MODEL_SET;
+        } else {
+          const cached = lineModelCache.get(trimmed);
+          if (cached !== undefined) {
+            lineModels = cached;
+          } else {
+            lineModels = extractProductIdentifiers(trimmed);
+            lineModelCache.set(trimmed, lineModels);
+          }
+        }
+        for (const m of lineModels) chunkModels.add(m);
+
         lines.push({
           text: trimmed,
           startChar,
           endChar,
-          isTableLine: trimmed.includes('|'),
-          lineModels: extractModelCodes(trimmed),
+          isTableLine,
+          hasDigit,
+          hasMultiSpace,
+          hasSlash,
+          isPureBareNum,
+          hasLetterSpaced,
+          lineModels,
         });
       }
       offset += lineLen + 1;
     }
-    return {
+
+    const allModels = headingModels.size === 0 ? chunkModels : new Set<string>([...headingModels, ...chunkModels]);
+    const directDrawMatch = DRAWING_MM_UNIT_DECLARATION_RE.exec(chunk.text);
+    const directDrawUnit = directDrawMatch ? directDrawMatch[1]! : null;
+    rawDrawingUnits.push(directDrawUnit);
+    if (directDrawUnit && headingKey) {
+      headingPrefixUnit.set(headingKey, directDrawUnit);
+    }
+
+    indexed.push({
       chunk,
       ...(headingPath ? { headingPath } : {}),
       headingText,
+      headingKey,
+      isSeriesHeading: SERIES_HEADING_RE.test(headingText),
       lowerFullText: `${headingText}\n${chunk.text}`.toLowerCase(),
       headingModels,
       chunkModels,
       allModels,
       lines,
-    };
-  });
+      hasPipe: hasPipe || chunk.text.includes('|'),
+      hasLetterSpacedLine,
+      hasPureBareNumLine,
+      euroCommaContext: isEuroCommaChunkText(chunk.text),
+      resolvedDrawingUnit: directDrawUnit,
+    });
+  }
+
+  const chunksByHeadingKey = new Map<string, IndexedChunk[]>();
+  const verticalSeqChunks: IndexedChunk[] = [];
+  const letterSpacedChunks: IndexedChunk[] = [];
+  const pipeChunks: IndexedChunk[] = [];
+  const drawingUnitChunks: IndexedChunk[] = [];
+  const multiLineChunks: IndexedChunk[] = [];
+
+  for (let i = 0; i < indexed.length; i += 1) {
+    const ic = indexed[i]!;
+    if (ic.headingKey) {
+      const list = chunksByHeadingKey.get(ic.headingKey) ?? [];
+      list.push(ic);
+      chunksByHeadingKey.set(ic.headingKey, list);
+    }
+    if (ic.hasPureBareNumLine) verticalSeqChunks.push(ic);
+    if (ic.hasLetterSpacedLine) letterSpacedChunks.push(ic);
+    if (ic.hasPipe) pipeChunks.push(ic);
+    if (ic.lines.length >= 2) multiLineChunks.push(ic);
+
+    let resolvedUnit = rawDrawingUnits[i]!;
+    if (!resolvedUnit && headingPrefixUnit.size > 0 && ic.headingPath) {
+      for (let len = ic.headingPath.length; len >= 1; len -= 1) {
+        const found = headingPrefixUnit.get(ic.headingPath.slice(0, len).join('\u0000'));
+        if (found) {
+          resolvedUnit = found;
+          break;
+        }
+      }
+    }
+    if (resolvedUnit) {
+      (ic as { resolvedDrawingUnit: string | null }).resolvedDrawingUnit = resolvedUnit;
+      drawingUnitChunks.push(ic);
+    }
+  }
+
+  return {
+    chunks: indexed,
+    chunksByHeadingKey,
+    verticalSeqChunks,
+    letterSpacedChunks,
+    pipeChunks,
+    drawingUnitChunks,
+    multiLineChunks,
+    lineQtyCache,
+    lineBareCache,
+    lineModelCache,
+  };
 }
+
+const EMPTY_MODEL_SET: ReadonlySet<string> = new Set();
 
 function locateProductEvidenceAnchors(
   product: GroundedDocumentProductInput,
-  chunks: readonly GroundedDocumentChunkInput[],
-): ProductEvidenceAnchor[] {
-  const quote = product.evidence?.trim();
-  if (!quote) return [];
+  indexedChunks: readonly IndexedChunk[],
+): {
+  readonly anchors: ProductEvidenceAnchor[];
+  readonly primaryEvidenceLocated: boolean;
+  readonly locatedEvidences: string[];
+} {
+  const rawQuotes: string[] = [];
+  const seenQuotes = new Set<string>();
+  const addQuote = (q?: string) => {
+    const trimmed = q?.trim();
+    if (!trimmed || seenQuotes.has(trimmed)) return;
+    seenQuotes.add(trimmed);
+    rawQuotes.push(trimmed);
+  };
+  addQuote(product.evidence);
+  if (Array.isArray(product.evidences)) {
+    for (const ev of product.evidences) addQuote(ev);
+  }
+  if (rawQuotes.length === 0) {
+    return { anchors: [], primaryEvidenceLocated: false, locatedEvidences: [] };
+  }
+
   const anchors: ProductEvidenceAnchor[] = [];
-  for (const chunk of chunks) {
-    const chunkBytes = Buffer.from(chunk.text, 'utf8');
-    let searchFrom = 0;
-    while (searchFrom < chunkBytes.length) {
-      const located = locateQuoteByteRange(chunk.text, quote, searchFrom);
-      if (!located) break;
-      const quoteStartChar = chunkBytes.subarray(0, located.quoteStartByte).toString('utf8').length;
-      const quoteEndChar = quoteStartChar + located.quote.length;
-      const headingPath = readChunkHeadingPath(chunk.meta);
-      anchors.push({
-        chunk,
-        located,
-        quoteStartChar,
-        quoteEndChar,
-        ...(headingPath ? { headingPath } : {}),
-      });
-      searchFrom = located.quoteStartByte + 1;
-      if (anchors.length >= 6) return anchors;
+  const seenAnchorKeys = new Set<string>();
+  const locatedEvidences: string[] = [];
+  let primaryEvidenceLocated = false;
+  const primaryTrimmed = product.evidence?.trim();
+
+  for (const quote of rawQuotes) {
+    const firstToken = quote.split(/\s+/u)[0] ?? '';
+    const canPrefilter = firstToken.length > 0 && !DASH_MINUS_CHAR_RE.test(firstToken);
+    let matchedThisQuote = false;
+    for (const ic of indexedChunks) {
+      if (canPrefilter && !ic.chunk.text.includes(firstToken)) continue;
+      const chunkBytes = getChunkBytes(ic);
+      let searchFrom = 0;
+      while (searchFrom < chunkBytes.length) {
+        const located = locateQuoteByteRange(ic.chunk.text, quote, searchFrom);
+        if (!located) break;
+        matchedThisQuote = true;
+        const anchorKey = `${ic.chunk.seq}:${located.quoteStartByte}:${located.quoteEndByte}`;
+        if (!seenAnchorKeys.has(anchorKey)) {
+          seenAnchorKeys.add(anchorKey);
+          const quoteStartChar = chunkBytes.subarray(0, located.quoteStartByte).toString('utf8').length;
+          const quoteEndChar = quoteStartChar + located.quote.length;
+          anchors.push({
+            chunk: ic.chunk,
+            located,
+            quoteStartChar,
+            quoteEndChar,
+            ...(ic.headingPath ? { headingPath: ic.headingPath } : {}),
+          });
+        }
+        searchFrom = located.quoteStartByte + 1;
+        if (anchors.length >= 12) break;
+      }
+      if (anchors.length >= 12) break;
+    }
+    if (matchedThisQuote) {
+      locatedEvidences.push(quote);
+      if (quote === primaryTrimmed) primaryEvidenceLocated = true;
     }
   }
-  return anchors;
+  return { anchors, primaryEvidenceLocated, locatedEvidences };
 }
 
 function isStatementGroundedInAnyAnchor(
   statement: string,
   anchors: readonly ProductEvidenceAnchor[],
-): ProductEvidenceAnchor | null {
+  ambiguousCollector?: Map<string, ProductEvidenceAnchor>,
+): { readonly anchor: ProductEvidenceAnchor | null; readonly rejectedByFlatDim: boolean } {
+  let rejectedByFlatDim = false;
   for (const anchor of anchors) {
+    const flatDimCheck = verifyFlatDimensionColumnClaim({
+      statement,
+      quote: anchor.located.quote,
+      contextText: anchor.chunk.text,
+      quoteStartChar: anchor.quoteStartChar,
+      quoteEndChar: anchor.quoteEndChar,
+    });
+    if (flatDimCheck.status === 'verified') {
+      return { anchor, rejectedByFlatDim: false };
+    }
+    if (flatDimCheck.status === 'ambiguous_merged_row') {
+      rejectedByFlatDim = true;
+      recordAmbiguousMergedRowAnchor(ambiguousCollector, anchor);
+      continue;
+    }
+    if (flatDimCheck.status === 'rejected') {
+      rejectedByFlatDim = true;
+      continue;
+    }
     if (
       isClaimGroundedInQuote({
         statement,
@@ -659,17 +1594,18 @@ function isStatementGroundedInAnyAnchor(
         ...(anchor.headingPath ? { headingPath: anchor.headingPath } : {}),
       })
     ) {
-      return anchor;
+      return { anchor, rejectedByFlatDim: false };
     }
   }
-  return null;
+  return { anchor: null, rejectedByFlatDim };
 }
 
 function makeLineAnchor(ic: IndexedChunk, line: IndexedChunkLine): ProductEvidenceAnchor | null {
+  const chunkBytes = getChunkBytes(ic);
   const startByteHint = Buffer.byteLength(ic.chunk.text.slice(0, line.startChar), 'utf8');
   const located = locateQuoteByteRange(ic.chunk.text, line.text, startByteHint);
   if (!located) return null;
-  const quoteStartChar = Buffer.from(ic.chunk.text, 'utf8').subarray(0, located.quoteStartByte).toString('utf8').length;
+  const quoteStartChar = chunkBytes.subarray(0, located.quoteStartByte).toString('utf8').length;
   return {
     chunk: ic.chunk,
     located,
@@ -761,69 +1697,113 @@ function isNonCompetingStandardCode(code: string, docModels: ReadonlySet<string>
   return !docModels.has(code) && NON_COMPETING_STANDARD_CODE_RE.test(code);
 }
 
-function chunkHasConflictingSiblingModels(
-  ic: IndexedChunk,
-  pModels: ReadonlySet<string>,
+function buildProductGroundingContext(
+  product: GroundedDocumentProductInput,
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
-): boolean {
-  if (pModels.size === 0) return false;
-  const isSeriesHeading = SERIES_HEADING_RE.test(ic.headingText);
-  const isSeriesPrefix = (code: string) =>
-    isSeriesHeading && [...pModels].some((pm) => pm.startsWith(code) && pm.length > code.length);
-  const conflictingDocSibling = [...ic.chunkModels].some(
-    (cm) => !pModels.has(cm) && docModels.has(cm) && !isSeriesPrefix(cm),
-  );
-  if (conflictingDocSibling) return true;
-  const hasOwnFlatLine = ic.lines.some(
-    (l) => !l.isTableLine && [...pModels].some((pm) => l.lineModels.has(pm)),
-  );
-  if (!hasOwnFlatLine) return false;
-  return ic.lines.some(
-    (l) =>
-      !l.isTableLine &&
-      extractQuantities(l.text).length > 0 &&
-      [...l.lineModels].some(
-        (lm) => !pModels.has(lm) && !isSeriesPrefix(lm) && !isNonCompetingStandardCode(lm, docModels),
-      ),
-  );
+): ProductGroundingContext {
+  const pModels = extractProductIdentifiers(product.name);
+  const pModelsArr = [...pModels];
+  const { anchors: evidenceAnchors, primaryEvidenceLocated, locatedEvidences } =
+    locateProductEvidenceAnchors(product, doc.chunks);
+  const conflictingChunks = new Set<IndexedChunk>();
+  const sharedSectionChunks = new Set<IndexedChunk>();
+
+  if (pModelsArr.length > 0) {
+    for (const ic of doc.chunks) {
+      const isSeriesPrefix = (code: string) =>
+        ic.isSeriesHeading && pModelsArr.some((pm) => pm.startsWith(code) && pm.length > code.length);
+      const hasOwnModelInChunk = pModelsArr.some((pm) => ic.allModels.has(pm));
+      let conflicting = false;
+      for (const cm of ic.chunkModels) {
+        if (
+          !pModels.has(cm) &&
+          !isSeriesPrefix(cm) &&
+          (docModels.has(cm) || (!hasOwnModelInChunk && !isNonCompetingStandardCode(cm, docModels)))
+        ) {
+          conflicting = true;
+          break;
+        }
+      }
+      if (!conflicting) {
+        const hasOwnFlatLine = ic.lines.some(
+          (l) => !l.isTableLine && pModelsArr.some((pm) => l.lineModels.has(pm)),
+        );
+        if (hasOwnFlatLine) {
+          conflicting = ic.lines.some(
+            (l) =>
+              !l.isTableLine &&
+              l.lineModels.size > 0 &&
+              [...l.lineModels].some(
+                (lm) => !pModels.has(lm) && !isSeriesPrefix(lm) && !isNonCompetingStandardCode(lm, docModels),
+              ) &&
+              (getLineQuantities(doc, ic, l).length > 0 || l.hasMultiSpace),
+          );
+        }
+      }
+      if (conflicting) conflictingChunks.add(ic);
+
+      if (ic.chunkModels.size === 0 && ic.headingPath && ic.headingPath.length >= 2) {
+        const siblings = doc.chunksByHeadingKey.get(ic.headingKey);
+        if (
+          siblings &&
+          siblings.some((other) => other !== ic && pModelsArr.every((pm) => other.chunkModels.has(pm)))
+        ) {
+          sharedSectionChunks.add(ic);
+        }
+      }
+    }
+  }
+
+  return {
+    productName: product.name,
+    pModels,
+    pModelsArr,
+    evidenceAnchors,
+    primaryEvidenceLocated,
+    locatedEvidences,
+    conflictingChunks,
+    sharedSectionChunks,
+    ambiguousMergedRowAnchors: new Map(),
+    clauseCache: new Map(),
+  };
 }
 
-function isSharedSectionConditionChunk(
-  ic: IndexedChunk,
-  pModels: ReadonlySet<string>,
-  indexedChunks: readonly IndexedChunk[],
-): boolean {
-  if (pModels.size === 0 || ic.chunkModels.size > 0 || !ic.headingPath || ic.headingPath.length < 2) {
-    return false;
+function extractRequiredBareWords(strippedClause: string): string[] {
+  const words: string[] = [];
+  NUM_FOLLOWED_BY_WORD_RE.lastIndex = 0;
+  let wm: RegExpExecArray | null;
+  while ((wm = NUM_FOLLOWED_BY_WORD_RE.exec(strippedClause)) !== null) {
+    const word = wm[1]!.toLowerCase();
+    if (!GENERIC_AFTER_NUM_WORDS.has(word)) words.push(word);
   }
-  const key = ic.headingPath.join('\u0000');
-  return indexedChunks.some(
-    (other) =>
-      other !== ic &&
-      other.headingPath &&
-      other.headingPath.join('\u0000') === key &&
-      [...pModels].every((pm) => other.chunkModels.has(pm)),
-  );
+  return words;
 }
 
 function findSingleLineAnchorInChunks(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  indexedChunks: readonly IndexedChunk[],
+  clauseQs: readonly NormalizedQuantity[],
+  clauseBareNums: readonly number[],
+  strippedClause: string,
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
   opts?: { readonly requireLexicalForQualitative?: boolean },
-): ProductEvidenceAnchor | null {
+): { readonly anchor: ProductEvidenceAnchor | null; readonly rejectedByFlatDim: boolean } {
+  const { productName, pModelsArr, conflictingChunks, sharedSectionChunks } = ctx;
   const statement = normalizeStatement(`${productName}: ${clause}`);
-  const hasClauseNumsOrQs =
-    extractQuantities(clause).length > 0 ||
-    extractBareSignedNumbers(stripAlnumCodeTokens(clause)).length > 0;
-  for (const ic of indexedChunks) {
-    const isSeriesHeading = SERIES_HEADING_RE.test(ic.headingText);
+  const hasClauseNumsOrQs = clauseQs.length > 0 || clauseBareNums.length > 0;
+  const hasClauseComma = clause.includes(',');
+  const requiredBareWords = clauseQs.length === 0 && clauseBareNums.length > 0 ? extractRequiredBareWords(strippedClause) : [];
+  const checkDims = clauseQs.filter((cq) => cq.dimension !== 'count' && cq.dimension !== 'time_month');
+  let rejectedByFlatDim = false;
+
+  for (const ic of doc.chunks) {
+    const isSeriesHeading = ic.isSeriesHeading;
     const isSeriesPrefix = (code: string) =>
-      isSeriesHeading && [...pModels].some((pm) => pm.startsWith(code) && pm.length > code.length);
-    const conflictingFlat = chunkHasConflictingSiblingModels(ic, pModels, docModels);
-    const sharedSectionCond = isSharedSectionConditionChunk(ic, pModels, indexedChunks);
+      isSeriesHeading && pModelsArr.some((pm) => pm.startsWith(code) && pm.length > code.length);
+    const conflictingFlat = conflictingChunks.has(ic);
+    const sharedSectionCond = sharedSectionChunks.has(ic);
 
     for (const line of ic.lines) {
       let stmtToCheck = statement;
@@ -832,37 +1812,82 @@ function findSingleLineAnchorInChunks(
           isNonCompetingStandardCode(lm, docModels),
         );
         const sharedSeriesTable =
-          pModels.size > 0 &&
+          pModelsArr.length > 0 &&
           isSeriesHeading &&
           ic.headingModels.size > 0 &&
           lineOnlyStandardCodes &&
           [...ic.headingModels].every(isSeriesPrefix) &&
           !isMultiModelMarkdownTableQuote(ic.chunk.text, line.startChar, line.endChar);
         if (sharedSeriesTable) stmtToCheck = normalizeStatement(clause);
-      } else if (pModels.size > 0) {
-        if (line.lineModels.size > 0) {
-          const matchesProduct = [...pModels].every((pm) => line.lineModels.has(pm));
-          if (!matchesProduct) {
-            // 单品规格页里行内含安装轨/标准编号（如 TS-35/15、JS-001、CNS14336-1）而非竞争型号时，不误当成跨型号行跳过
-            const hasCompetingModel =
-              conflictingFlat ||
-              [...line.lineModels].some(
-                (lm) => !isSeriesPrefix(lm) && !isNonCompetingStandardCode(lm, docModels),
-              );
-            if (hasCompetingModel) continue;
+      } else {
+        if (hasClauseNumsOrQs && !line.hasDigit) continue;
+        if (pModelsArr.length > 0) {
+          if (line.lineModels.size > 0) {
+            const matchesProduct = pModelsArr.every((pm) => line.lineModels.has(pm));
+            if (!matchesProduct) {
+              // 单品规格页里行内含安装轨/标准编号（如 TS-35/15、JS-001、CNS14336-1）而非竞争型号时，不误当成跨型号行跳过
+              const hasCompetingModel =
+                conflictingFlat ||
+                [...line.lineModels].some(
+                  (lm) => !isSeriesPrefix(lm) && !isNonCompetingStandardCode(lm, docModels),
+                );
+              if (hasCompetingModel) continue;
+              stmtToCheck = normalizeStatement(clause);
+            }
+          } else if (sharedSectionCond) {
+            // 同标题下的共享测试条件段（正文无任何型号代码，如 TMP117/TMP117M/TMP117N 共享 6.5 测试条件说明）
             stmtToCheck = normalizeStatement(clause);
+          } else if (conflictingFlat) {
+            continue;
           }
-        } else if (sharedSectionCond) {
-          // 同标题下的共享测试条件段（正文无任何型号代码，如 TMP117/TMP117M/TMP117N 共享 6.5 测试条件说明）
-          stmtToCheck = normalizeStatement(clause);
-        } else if (conflictingFlat) {
-          continue;
         }
       }
 
-      if (!bareNumbersAndUnitsMatchQuote(clause, line.text, ic.chunk.text)) {
-        continue;
+      if (clauseQs.length === 0) {
+        if (clauseBareNums.length > 0) {
+          if (ic.euroCommaContext && hasClauseComma) {
+            if (!bareNumbersAndUnitsMatchQuote(clause, line.text, ic.chunk.text)) continue;
+          } else {
+            const quoteNums = getLineBareNumbers(doc, ic, line);
+            if (quoteNums.length === 0) continue;
+            let allBareOk = true;
+            for (const cn of clauseBareNums) {
+              if (!quoteNums.some((qn) => Math.abs(qn - cn) <= Math.max(1e-6, Math.abs(cn) * 1e-4))) {
+                allBareOk = false;
+                break;
+              }
+            }
+            if (!allBareOk) continue;
+            if (requiredBareWords.length > 0) {
+              const lowerLine = line.text.toLowerCase();
+              if (requiredBareWords.some((w) => !lowerLine.includes(w))) continue;
+            }
+          }
+        }
+      } else if (!line.isTableLine && !line.hasMultiSpace && checkDims.length > 0) {
+        // 无管道且无多空格列分隔的普通正文行：不触发 Markdown 表与扁平分离表头，可复用行级缓存物理量快速剪枝
+        const lineDims = getLineDimensions(doc, ic, line);
+        let dimOk = true;
+        for (const cq of checkDims) {
+          if (!lineDims.has(cq.dimension)) {
+            dimOk = false;
+            break;
+          }
+        }
+        if (!dimOk) continue;
+        if (!line.hasSlash && line.lineModels.size < 2) {
+          const lineQs = getLineQuantities(doc, ic, line);
+          let valOk = true;
+          for (const cq of checkDims) {
+            if (!lineQs.some((eq) => quantitiesMatch(cq, eq))) {
+              valOk = false;
+              break;
+            }
+          }
+          if (!valOk) continue;
+        }
       }
+
       if (
         !hasClauseNumsOrQs &&
         opts?.requireLexicalForQualitative &&
@@ -871,7 +1896,26 @@ function findSingleLineAnchorInChunks(
         continue;
       }
 
+      const flatDimCheck = verifyFlatDimensionColumnClaim({
+        statement: stmtToCheck,
+        quote: line.text,
+        contextText: ic.chunk.text,
+        quoteStartChar: line.startChar,
+        quoteEndChar: line.endChar,
+      });
+      if (flatDimCheck.status === 'ambiguous_merged_row') {
+        rejectedByFlatDim = true;
+        const rawAnchor = makeLineAnchor(ic, line);
+        if (rawAnchor) recordAmbiguousMergedRowAnchor(ctx.ambiguousMergedRowAnchors, rawAnchor);
+        continue;
+      }
+      if (flatDimCheck.status === 'rejected') {
+        rejectedByFlatDim = true;
+        continue;
+      }
+
       if (
+        flatDimCheck.status === 'verified' ||
         isClaimGroundedInQuote({
           statement: stmtToCheck,
           quote: line.text,
@@ -882,11 +1926,11 @@ function findSingleLineAnchorInChunks(
         })
       ) {
         const anchor = makeLineAnchor(ic, line);
-        if (anchor) return anchor;
+        if (anchor) return { anchor, rejectedByFlatDim: false };
       }
     }
   }
-  return null;
+  return { anchor: null, rejectedByFlatDim };
 }
 
 /**
@@ -894,36 +1938,35 @@ function findSingleLineAnchorInChunks(
  * 仅在无竞争多型号的单品分块内生效，要求全部目标量纲一致且精确命中连续数字列中的裸数值。
  */
 function isGroundedInSingleModelVerticalSequence(
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clauseQuantities: readonly NormalizedQuantity[],
-  indexedChunks: readonly IndexedChunk[],
-  docModels: ReadonlySet<string>,
+  doc: IndexedDocument,
 ): boolean {
-  if (clauseQuantities.length === 0) return false;
+  if (clauseQuantities.length === 0 || doc.verticalSeqChunks.length === 0) return false;
   const dims = new Set(clauseQuantities.map((q) => q.dimension));
   if (dims.size !== 1) return false;
   const targetDim = clauseQuantities[0]!.dimension;
 
-  for (const ic of indexedChunks) {
-    if (chunkHasConflictingSiblingModels(ic, pModels, docModels)) continue;
+  for (const ic of doc.verticalSeqChunks) {
+    if (ctx.conflictingChunks.has(ic)) continue;
     const lines = ic.lines;
     for (let i = 0; i < lines.length; i += 1) {
       const unitLine = lines[i]!;
-      if (unitLine.isTableLine) continue;
+      if (unitLine.isTableLine || !unitLine.hasDigit) continue;
       const hasAdjacentBareNum =
-        (i > 0 && PURE_BARE_NUM_LINE_RE.test(lines[i - 1]!.text)) ||
-        (i + 1 < lines.length && PURE_BARE_NUM_LINE_RE.test(lines[i + 1]!.text));
+        (i > 0 && lines[i - 1]!.isPureBareNum) ||
+        (i + 1 < lines.length && lines[i + 1]!.isPureBareNum);
       if (!hasAdjacentBareNum) continue;
-      const unitQs = extractQuantities(unitLine.text, ic.chunk.text).filter((q) => q.dimension === targetDim);
+      const unitQs = getLineQuantities(doc, ic, unitLine).filter((q) => q.dimension === targetDim);
       if (unitQs.length === 0) continue;
       // 向上/向下收集紧邻的纯数字行（遇到非纯数字行或超过 12 行停止）
       const blockLines: IndexedChunkLine[] = [unitLine];
       for (let up = i - 1; up >= Math.max(0, i - 12); up -= 1) {
-        if (!PURE_BARE_NUM_LINE_RE.test(lines[up]!.text)) break;
+        if (!lines[up]!.isPureBareNum) break;
         blockLines.push(lines[up]!);
       }
       for (let dn = i + 1; dn <= Math.min(lines.length - 1, i + 12); dn += 1) {
-        if (!PURE_BARE_NUM_LINE_RE.test(lines[dn]!.text)) break;
+        if (!lines[dn]!.isPureBareNum) break;
         blockLines.push(lines[dn]!);
       }
       if (blockLines.length < 3) continue;
@@ -933,7 +1976,7 @@ function isGroundedInSingleModelVerticalSequence(
       const factor = unitBare && Math.abs(unitBare) > 1e-12 ? unitQs[0]!.value / unitBare : 1;
       const allVals: number[] = [];
       for (const bl of blockLines) {
-        for (const n of extractBareSignedNumbers(bl.text, ic.chunk.text)) {
+        for (const n of getLineBareNumbers(doc, ic, bl)) {
           allVals.push(n * factor);
         }
       }
@@ -948,17 +1991,16 @@ function isGroundedInSingleModelVerticalSequence(
 
 /** 单品分块内 PDF 字符等距拉伸行（如 `9 0 V A C t o 2 6 4 V A C`）的只读属性核验（不用于生成 verbatim 引文）。 */
 function isGroundedInLetterSpacedLine(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  indexedChunks: readonly IndexedChunk[],
-  docModels: ReadonlySet<string>,
+  doc: IndexedDocument,
 ): boolean {
-  const statement = normalizeStatement(`${productName}: ${clause}`);
-  for (const ic of indexedChunks) {
-    if (chunkHasConflictingSiblingModels(ic, pModels, docModels)) continue;
+  if (doc.letterSpacedChunks.length === 0) return false;
+  const statement = normalizeStatement(`${ctx.productName}: ${clause}`);
+  for (const ic of doc.letterSpacedChunks) {
+    if (ctx.conflictingChunks.has(ic)) continue;
     for (const line of ic.lines) {
-      if (line.isTableLine || !LETTER_SPACED_RUN_RE.test(line.text)) continue;
+      if (!line.hasLetterSpaced) continue;
       const collapsed = collapsePdfLetterSpacing(line.text);
       if (collapsed === line.text) continue;
       if (
@@ -972,18 +2014,9 @@ function isGroundedInLetterSpacedLine(
   return false;
 }
 
-/**
- * 单品数值主键 Markdown 规格表逐行核验（如 RESR 外径表 `| Nominal external diameter (mm) | Line count: 20 μm pitch | ... |`）：
- * 仅用于无竞争多型号的单品表，严格要求子句内全部物理量与裸数字来自**同一数据行**，禁止跨行混拼或千倍截断。
- */
-function isGroundedInSingleModelNumericSpecTable(
-  pModels: ReadonlySet<string>,
-  clause: string,
-  clauseQuantities: readonly NormalizedQuantity[],
-  indexedChunks: readonly IndexedChunk[],
-  docModels: ReadonlySet<string>,
-): boolean {
-  if (clauseQuantities.length === 0) return false;
+function getNumericSpecTables(ic: IndexedChunk): readonly ParsedNumericSpecTable[] {
+  if (ic.numericSpecTables !== undefined) return ic.numericSpecTables;
+  const tables: ParsedNumericSpecTable[] = [];
   const splitCells = (line: string) =>
     line
       .trim()
@@ -992,79 +2025,124 @@ function isGroundedInSingleModelNumericSpecTable(
       .split('|')
       .map((c) => c.trim());
 
-  for (const ic of indexedChunks) {
-    if (!ic.chunk.text.includes('|')) continue;
-    if (chunkHasConflictingSiblingModels(ic, pModels, docModels)) continue;
+  const rawLines = ic.chunk.text.split('\n');
+  for (let i = 0; i + 2 < rawLines.length; i += 1) {
+    const hdrLine = rawLines[i]!.trim();
+    const sepLine = rawLines[i + 1]!.trim();
+    if (!hdrLine.startsWith('|') || !/^\|[\s:|-]+\|?$/u.test(sepLine)) continue;
+    const headers = splitCells(hdrLine);
+    if (headers.length < 2) continue;
+    // 仅针对第 0 列表头自带物理单位（如 "(mm)"）且数据行第 0 列为纯数值的规格表
+    const col0HeaderUnitMatch = /\((mm|cm|m|in|kg|g|V|A|W|kW|Hz|kHz|MHz|°C|℃|bar|MPa)\)/iu.exec(
+      headers[0] ?? '',
+    );
+    if (!col0HeaderUnitMatch) continue;
+    const dataRows: string[][] = [];
+    let endIdx = i + 2;
+    while (endIdx < rawLines.length && rawLines[endIdx]!.trimStart().startsWith('|')) {
+      const cells = splitCells(rawLines[endIdx]!);
+      if (cells.length === headers.length) dataRows.push(cells);
+      endIdx += 1;
+    }
+    if (dataRows.length === 0 || !dataRows.every((r) => /^\d+(?:[.,]\d+)?$/u.test(r[0] ?? ''))) {
+      i = endIdx - 1;
+      continue;
+    }
+
+    const colUnits = headers.map((h) => {
+      if (/\bline\s*counts?\b/iu.test(h)) return { unitToken: 'lines', condQs: extractQuantities(h) };
+      if (/\bcycle\s*counts?\b/iu.test(h)) return { unitToken: 'cycles', condQs: extractQuantities(h) };
+      const um = /\((mm|cm|m|µm|μm|in|kg|g|V|A|W|kW|Hz|kHz|MHz|°C|℃|bar|MPa|°)\)/iu.exec(h);
+      return { unitToken: um ? um[1]! : null, condQs: [] as NormalizedQuantity[] };
+    });
+
+    const parsedRows: ParsedNumericSpecTableRow[] = [];
+    for (const row of dataRows) {
+      const directQs: NormalizedQuantity[] = [];
+      const bare: number[] = [];
+      const synthCols: Array<{
+        readonly synthQs: readonly NormalizedQuantity[];
+        readonly condQs: readonly NormalizedQuantity[];
+        readonly condBare: readonly number[];
+      }> = [];
+      for (let c = 0; c < row.length; c += 1) {
+        const cell = row[c]!;
+        const cellDirectQs = extractQuantities(cell, ic.chunk.text);
+        directQs.push(...cellDirectQs);
+        const cellBare = extractBareSignedNumbers(cell, ic.chunk.text);
+        bare.push(...cellBare);
+        const cu = colUnits[c]!;
+        if (cu.unitToken && cellBare.length > 0 && cellDirectQs.length === 0) {
+          const synthQs = cellBare.flatMap((n) => extractQuantities(`${n} ${cu.unitToken}`));
+          const condBare =
+            cu.condQs.length > 0
+              ? cu.condQs.flatMap((cq) => extractBareSignedNumbers(cq.raw, ic.chunk.text))
+              : [];
+          synthCols.push({ synthQs, condQs: cu.condQs, condBare });
+        }
+      }
+      parsedRows.push({ directQs, bare, synthCols });
+    }
+    tables.push({ rows: parsedRows });
+    i = endIdx - 1;
+  }
+
+  ic.numericSpecTables = tables;
+  return tables;
+}
+
+/**
+ * 单品数值主键 Markdown 规格表逐行核验（如 RESR 外径表 `| Nominal external diameter (mm) | Line count: 20 μm pitch | ... |`）：
+ * 仅用于无竞争多型号的单品表，严格要求子句内全部物理量与裸数字来自**同一数据行**，禁止跨行混拼或千倍截断。
+ */
+function isGroundedInSingleModelNumericSpecTable(
+  ctx: ProductGroundingContext,
+  clause: string,
+  clauseQuantities: readonly NormalizedQuantity[],
+  strippedClause: string,
+  doc: IndexedDocument,
+  docModels: ReadonlySet<string>,
+): boolean {
+  if (clauseQuantities.length === 0 || doc.pipeChunks.length === 0) return false;
+  const clauseBareDefault = extractBareSignedNumbers(strippedClause);
+  const hasClauseComma = clause.includes(',');
+
+  for (const ic of doc.pipeChunks) {
+    if (ctx.conflictingChunks.has(ic)) continue;
     if (
-      pModels.size === 0 &&
+      ctx.pModelsArr.length === 0 &&
       [...ic.chunkModels].some((cm) => docModels.has(cm))
     ) {
       continue;
     }
-    const rawLines = ic.chunk.text.split('\n');
-    for (let i = 0; i + 2 < rawLines.length; i += 1) {
-      const hdrLine = rawLines[i]!.trim();
-      const sepLine = rawLines[i + 1]!.trim();
-      if (!hdrLine.startsWith('|') || !/^\|[\s:|-]+\|?$/u.test(sepLine)) continue;
-      const headers = splitCells(hdrLine);
-      if (headers.length < 2) continue;
-      // 仅针对第 0 列表头自带物理单位（如 "(mm)"）且数据行第 0 列为纯数值的规格表
-      const col0HeaderUnitMatch = /\((mm|cm|m|in|kg|g|V|A|W|kW|Hz|kHz|MHz|°C|℃|bar|MPa)\)/iu.exec(
-        headers[0] ?? '',
-      );
-      if (!col0HeaderUnitMatch) continue;
-      const dataRows: string[][] = [];
-      let endIdx = i + 2;
-      while (endIdx < rawLines.length && rawLines[endIdx]!.trimStart().startsWith('|')) {
-        const cells = splitCells(rawLines[endIdx]!);
-        if (cells.length === headers.length) dataRows.push(cells);
-        endIdx += 1;
-      }
-      if (dataRows.length === 0) continue;
-      if (!dataRows.every((r) => /^\d+(?:[.,]\d+)?$/u.test(r[0] ?? ''))) continue;
+    const tables = getNumericSpecTables(ic);
+    if (tables.length === 0) continue;
+    const clauseBare =
+      ic.euroCommaContext && hasClauseComma
+        ? extractBareSignedNumbers(strippedClause, ic.chunk.text)
+        : clauseBareDefault;
 
-      const colUnits = headers.map((h) => {
-        if (/\bline\s*counts?\b/iu.test(h)) return { unitToken: 'lines', condQs: extractQuantities(h) };
-        if (/\bcycle\s*counts?\b/iu.test(h)) return { unitToken: 'cycles', condQs: extractQuantities(h) };
-        const um = /\((mm|cm|m|µm|μm|in|kg|g|V|A|W|kW|Hz|kHz|MHz|°C|℃|bar|MPa|°)\)/iu.exec(h);
-        return { unitToken: um ? um[1]! : null, condQs: [] as NormalizedQuantity[] };
-      });
-
-      for (const row of dataRows) {
-        const rowQs: NormalizedQuantity[] = [];
-        const rowBare: number[] = [];
-        for (let c = 0; c < row.length; c += 1) {
-          const cell = row[c]!;
-          const directQs = extractQuantities(cell, ic.chunk.text);
-          rowQs.push(...directQs);
-          const bare = extractBareSignedNumbers(cell, ic.chunk.text);
-          rowBare.push(...bare);
-          const cu = colUnits[c]!;
-          if (cu.unitToken && bare.length > 0 && directQs.length === 0) {
-            const synthQs = bare.flatMap((n) => extractQuantities(`${n} ${cu.unitToken}`));
-            rowQs.push(...synthQs);
-            if (
-              cu.condQs.length > 0 &&
-              synthQs.some((sq) => clauseQuantities.some((cq) => quantitiesMatch(sq, cq)))
-            ) {
-              rowQs.push(...cu.condQs);
-              for (const cq of cu.condQs) {
-                for (const bn of extractBareSignedNumbers(cq.raw, ic.chunk.text)) {
-                  rowBare.push(bn);
-                }
-              }
-            }
+    for (const table of tables) {
+      for (const row of table.rows) {
+        const rowQs: NormalizedQuantity[] = [...row.directQs];
+        const rowBare: number[] = [...row.bare];
+        for (const sc of row.synthCols) {
+          rowQs.push(...sc.synthQs);
+          if (
+            sc.condQs.length > 0 &&
+            sc.synthQs.some((sq) => clauseQuantities.some((cq) => quantitiesMatch(sq, cq)))
+          ) {
+            rowQs.push(...sc.condQs);
+            rowBare.push(...sc.condBare);
           }
         }
         const allQsOk = clauseQuantities.every((cq) => rowQs.some((rq) => quantitiesMatch(cq, rq)));
         if (!allQsOk) continue;
-        const clauseBare = extractBareSignedNumbers(stripAlnumCodeTokens(clause), ic.chunk.text);
         const allBareOk = clauseBare.every((n) =>
           rowBare.some((rn) => Math.abs(rn - n) <= Math.max(1e-6, Math.abs(n) * 1e-4)),
         );
         if (allBareOk) return true;
       }
-      i = endIdx - 1;
     }
   }
   return false;
@@ -1075,56 +2153,36 @@ function isGroundedInSingleModelNumericSpecTable(
  * 仅在无竞争多型号或目标行专属该型号时生效，要求全部长度物理量严格对应图纸行上的裸数字（按声明单位换算）。
  */
 function isGroundedInDrawingUnitChunk(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
   clauseQuantities: readonly NormalizedQuantity[],
-  indexedChunks: readonly IndexedChunk[],
+  clauseBare: readonly number[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): boolean {
-  const clauseBare = extractBareSignedNumbers(stripAlnumCodeTokens(clause));
+  if (doc.drawingUnitChunks.length === 0) return false;
   if (clauseQuantities.length === 0 && clauseBare.length === 0) return false;
-  const headingPrefixUnit = new Map<string, string>();
-  let anyDrawingChunk = false;
-  for (const ic of indexedChunks) {
-    const m = DRAWING_MM_UNIT_DECLARATION_RE.exec(ic.chunk.text);
-    if (!m) continue;
-    anyDrawingChunk = true;
-    if (ic.headingPath && ic.headingPath.length > 0) {
-      headingPrefixUnit.set(ic.headingPath.join('\u0000'), m[1]!);
-    }
-  }
-  if (!anyDrawingChunk) return false;
-  const resolveDrawingUnit = (ic: IndexedChunk): string | null => {
-    const direct = DRAWING_MM_UNIT_DECLARATION_RE.exec(ic.chunk.text);
-    if (direct) return direct[1]!;
-    if (!ic.headingPath) return null;
-    for (let len = ic.headingPath.length; len >= 1; len -= 1) {
-      const key = ic.headingPath.slice(0, len).join('\u0000');
-      const found = headingPrefixUnit.get(key);
-      if (found) return found;
-    }
-    return null;
-  };
+  const { productName, pModels, pModelsArr } = ctx;
+  const lowerProductName = productName.toLowerCase();
 
-  for (const ic of indexedChunks) {
-    const unitToken = resolveDrawingUnit(ic);
+  for (const ic of doc.drawingUnitChunks) {
+    const unitToken = ic.resolvedDrawingUnit;
     if (!unitToken) continue;
     const ownsChunk =
-      pModels.size === 0
-        ? ic.lowerFullText.includes(productName.toLowerCase())
-        : [...pModels].every((pm) => ic.allModels.has(pm));
+      pModelsArr.length === 0
+        ? ic.lowerFullText.includes(lowerProductName)
+        : pModelsArr.every((pm) => ic.allModels.has(pm));
     if (!ownsChunk) continue;
     const clauseMentionsUnit = new RegExp(`(?:^|[^A-Za-z])${unitToken.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?:$|[^A-Za-z])`, 'iu').test(clause);
     for (const line of ic.lines) {
-      if (line.isTableLine) continue;
+      if (line.isTableLine || !line.hasDigit) continue;
       // 含其他竞争型号的绘图行：若行内同时写明本产品变体（如 "11.3 (for RGH20 variant F)"）仅对本变体放行
       const lineCompeting = [...line.lineModels].filter(
         (lm) => !pModels.has(lm) && docModels.has(lm) && !isNonCompetingStandardCode(lm, docModels),
       );
-      if (lineCompeting.length > 0 && pModels.size > 0 && ![...pModels].some((pm) => line.lineModels.has(pm))) {
-        const ownedByHeading = [...pModels].every((pm) => ic.headingModels.has(pm));
-        const variantSuffix = [...pModels].some((pm) => {
+      if (lineCompeting.length > 0 && pModelsArr.length > 0 && !pModelsArr.some((pm) => line.lineModels.has(pm))) {
+        const ownedByHeading = pModelsArr.every((pm) => ic.headingModels.has(pm));
+        const variantSuffix = pModelsArr.some((pm) => {
           const m = /^([A-Z]+\d+)([A-Z])$/u.exec(pm);
           return (
             m &&
@@ -1134,7 +2192,7 @@ function isGroundedInDrawingUnitChunk(
         });
         if (!variantSuffix && !ownedByHeading) continue;
       }
-      const lineDirectQs = extractQuantities(line.text, ic.chunk.text);
+      const lineDirectQs = getLineQuantities(doc, ic, line);
       const lineBare = extractBareSignedNumbers(stripAlnumCodeTokens(line.text), ic.chunk.text);
       if (clauseQuantities.length === 0) {
         if (
@@ -1163,12 +2221,13 @@ function isGroundedInDrawingUnitChunk(
  * 2) 多型号分块内仅对专属目标型号行拼接无型号的紧邻下一行，或拼接带明确续行符（上一行以 `-` 结尾或以 `/` 开头）的上方无型号断行单元格（如 `1.18-\n1.57 Nm`），严格阻止跨型号错绑。
  */
 function isGroundedInWrappedLines(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): boolean {
+  if (doc.multiLineChunks.length === 0) return false;
+  const { productName, pModels, pModelsArr, conflictingChunks } = ctx;
   const statement = normalizeStatement(`${productName}: ${clause}`);
   const clauseOnly = normalizeStatement(clause);
   const clauseDigitHints = (clause.match(/\d+(?:\.\d+)?/gu) ?? []).slice(0, 3);
@@ -1181,12 +2240,12 @@ function isGroundedInWrappedLines(
   const hasAnyRealModel = (line: IndexedChunkLine) =>
     [...line.lineModels].some((lm) => !isNonCompetingStandardCode(lm, docModels));
 
-  for (const ic of indexedChunks) {
+  for (const ic of doc.multiLineChunks) {
     if (clauseDigitHints.length > 0 && !pairHasHint(ic.chunk.text)) continue;
-    const isSeriesHeading = SERIES_HEADING_RE.test(ic.headingText);
+    const isSeriesHeading = ic.isSeriesHeading;
     const isSeriesPrefix = (code: string) =>
-      isSeriesHeading && [...pModels].some((pm) => pm.startsWith(code) && pm.length > code.length);
-    const conflictingFlat = chunkHasConflictingSiblingModels(ic, pModels, docModels);
+      isSeriesHeading && pModelsArr.some((pm) => pm.startsWith(code) && pm.length > code.length);
+    const conflictingFlat = conflictingChunks.has(ic);
     const lines = ic.lines;
 
     if (!conflictingFlat) {
@@ -1227,11 +2286,11 @@ function isGroundedInWrappedLines(
       continue;
     }
 
-    if (pModels.size === 0) continue;
+    if (pModelsArr.length === 0 || !pModelsArr.every((pm) => ic.chunkModels.has(pm))) continue;
     for (let i = 0; i < lines.length; i += 1) {
       const cur = lines[i]!;
       if (cur.isTableLine) continue;
-      if (![...pModels].every((pm) => cur.lineModels.has(pm))) continue;
+      if (!pModelsArr.every((pm) => cur.lineModels.has(pm))) continue;
       if (hasCompetingOnLine(cur, isSeriesPrefix)) continue;
 
       // (a) 紧邻下一行无型号续行（如 PSB24-060-3 下行尺寸、RGI34 下行 FPC 长度）
@@ -1297,11 +2356,9 @@ function formatQuantityProbe(q: NormalizedQuantity): string {
 }
 
 function areAllQuantitiesGroundedAcrossChunks(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clauseQuantities: readonly NormalizedQuantity[],
-  evidenceAnchors: readonly ProductEvidenceAnchor[],
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): boolean {
   if (clauseQuantities.length < 2) return false;
@@ -1316,17 +2373,21 @@ function areAllQuantitiesGroundedAcrossChunks(
       .filter((c) => c.dimension !== q.dimension && c.dimension !== 'line_count' && c.dimension !== 'cycle_count')
       .map(formatQuantityProbe);
     const probeClause = [...conds, formatQuantityProbe(q)].join(' ');
-    const probeStmt = normalizeStatement(`${productName}: ${probeClause}`);
-    if (isStatementGroundedInAnyAnchor(probeStmt, evidenceAnchors)) continue;
-    if (findSingleLineAnchorInChunks(productName, pModels, probeClause, indexedChunks, docModels)) continue;
+    const probeStmt = normalizeStatement(`${ctx.productName}: ${probeClause}`);
+    if (isStatementGroundedInAnyAnchor(probeStmt, ctx.evidenceAnchors).anchor) continue;
+    const probeQs = extractQuantities(probeClause);
+    const probeStripped = stripAlnumCodeTokens(probeClause);
+    const probeBare = extractBareSignedNumbers(probeStripped);
+    if (findSingleLineAnchorInChunks(ctx, probeClause, probeQs, probeBare, probeStripped, doc, docModels).anchor) continue;
     // 若同时携带条件失败（如条件与值分属不同子句/行），仅在目标量非 line_count/cycle_count 时退回无条件探测
     if (conds.length > 0 && q.dimension !== 'line_count' && q.dimension !== 'cycle_count') {
       const bareClause = formatQuantityProbe(q);
-      const bareStmt = normalizeStatement(`${productName}: ${bareClause}`);
-      if (
-        isStatementGroundedInAnyAnchor(bareStmt, evidenceAnchors) ||
-        findSingleLineAnchorInChunks(productName, pModels, bareClause, indexedChunks, docModels)
-      ) {
+      const bareStmt = normalizeStatement(`${ctx.productName}: ${bareClause}`);
+      if (isStatementGroundedInAnyAnchor(bareStmt, ctx.evidenceAnchors).anchor) continue;
+      const bareQs = extractQuantities(bareClause);
+      const bareStripped = stripAlnumCodeTokens(bareClause);
+      const bareNums = extractBareSignedNumbers(bareStripped);
+      if (findSingleLineAnchorInChunks(ctx, bareClause, bareQs, bareNums, bareStripped, doc, docModels).anchor) {
         continue;
       }
     }
@@ -1336,18 +2397,30 @@ function areAllQuantitiesGroundedAcrossChunks(
 }
 
 function isProductClauseGrounded(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  evidenceAnchors: readonly ProductEvidenceAnchor[],
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
-): { grounded: boolean; anchor: ProductEvidenceAnchor | null } {
+): { readonly grounded: boolean; readonly anchor: ProductEvidenceAnchor | null; readonly rejectedByFlatDim?: boolean } {
   const trimmed = clause.trim();
   if (!trimmed) return { grounded: false, anchor: null };
+  const cached = ctx.clauseCache.get(trimmed);
+  if (cached !== undefined) return cached;
+
+  const store = (res: {
+    readonly grounded: boolean;
+    readonly anchor: ProductEvidenceAnchor | null;
+    readonly rejectedByFlatDim?: boolean;
+  }) => {
+    ctx.clauseCache.set(trimmed, res);
+    return res;
+  };
+
+  const { productName, pModelsArr, evidenceAnchors } = ctx;
   const statement = normalizeStatement(`${productName}: ${trimmed}`);
   const clauseQs = extractQuantities(trimmed);
-  const clauseBareNums = extractBareSignedNumbers(stripAlnumCodeTokens(trimmed));
+  const strippedClause = stripAlnumCodeTokens(trimmed);
+  const clauseBareNums = extractBareSignedNumbers(strippedClause);
 
   // 1) 纯定性非数值描述（含仅出现标准/部件编号而无独立裸数的中文描述）：英文/拉丁定性词须在原文中出现（防 Material: titanium 幻觉）
   if (clauseQs.length === 0 && clauseBareNums.length === 0) {
@@ -1355,96 +2428,107 @@ function isProductClauseGrounded(
     const codeTokens = trimmed.match(ALNUM_CODE_TOKEN_RE) ?? [];
     if (
       codeTokens.length > 0 &&
-      !codeTokens.every((tok) => indexedChunks.some((ic) => ic.lowerFullText.includes(tok.toLowerCase())))
+      !codeTokens.every((tok) => doc.chunks.some((ic) => ic.lowerFullText.includes(tok.toLowerCase())))
     ) {
-      return { grounded: false, anchor: null };
+      return store({ grounded: false, anchor: null });
     }
-    const directAnchor = isStatementGroundedInAnyAnchor(statement, evidenceAnchors);
-    if (directAnchor && hasLexicalEvidenceInText(trimmed, productName, directAnchor.located.quote)) {
-      return { grounded: true, anchor: directAnchor };
+    const directRes = isStatementGroundedInAnyAnchor(statement, evidenceAnchors, ctx.ambiguousMergedRowAnchors);
+    if (directRes.anchor && hasLexicalEvidenceInText(trimmed, productName, directRes.anchor.located.quote)) {
+      return store({ grounded: true, anchor: directRes.anchor });
     }
-    const lineAnchor = findSingleLineAnchorInChunks(productName, pModels, trimmed, indexedChunks, docModels, {
-      requireLexicalForQualitative: true,
-    });
-    if (lineAnchor) {
-      return { grounded: true, anchor: lineAnchor };
+    const lineRes = findSingleLineAnchorInChunks(
+      ctx,
+      trimmed,
+      clauseQs,
+      clauseBareNums,
+      strippedClause,
+      doc,
+      docModels,
+      { requireLexicalForQualitative: true },
+    );
+    if (lineRes.anchor) {
+      return store({ grounded: true, anchor: lineRes.anchor });
     }
     if (!hasCjk) {
-      const hasAnyLexical = indexedChunks.some((ic) => hasLexicalEvidenceInText(trimmed, productName, ic.lowerFullText));
-      return { grounded: hasAnyLexical, anchor: null };
+      const hasAnyLexical = doc.chunks.some((ic) => hasLexicalEvidenceInText(trimmed, productName, ic.lowerFullText));
+      return store({ grounded: hasAnyLexical, anchor: null });
     }
-    return { grounded: true, anchor: null };
+    return store({ grounded: true, anchor: null });
   }
 
-  // 2) 先核对 product.evidence 锚点（必须同时通过物理量与裸数字/未登记单位核验）
-  const anchorFromEvidence = isStatementGroundedInAnyAnchor(statement, evidenceAnchors);
+  // 2) 先核对 product.evidence / evidences 锚点（必须同时通过扁平列位置、物理量与裸数字/未登记单位核验）
+  const evRes = isStatementGroundedInAnyAnchor(statement, evidenceAnchors, ctx.ambiguousMergedRowAnchors);
   if (
-    anchorFromEvidence &&
-    bareNumbersAndUnitsMatchQuote(trimmed, anchorFromEvidence.located.quote, anchorFromEvidence.chunk.text)
+    evRes.anchor &&
+    bareNumbersAndUnitsMatchQuote(trimmed, evRes.anchor.located.quote, evRes.anchor.chunk.text)
   ) {
-    return { grounded: true, anchor: anchorFromEvidence };
+    return store({ grounded: true, anchor: evRes.anchor });
   }
 
   // 3) 核对全文分块中的合法单行 / 表行
-  const lineAnchor = findSingleLineAnchorInChunks(productName, pModels, trimmed, indexedChunks, docModels);
-  if (lineAnchor) {
-    return { grounded: true, anchor: lineAnchor };
+  const lineRes = findSingleLineAnchorInChunks(
+    ctx,
+    trimmed,
+    clauseQs,
+    clauseBareNums,
+    strippedClause,
+    doc,
+    docModels,
+  );
+  if (lineRes.anchor) {
+    return store({ grounded: true, anchor: lineRes.anchor });
+  }
+
+  // 若该条已被扁平尺寸表列归属核验明确拒绝（含合并单元格缺列错位），严禁由下方宽松兜底路径绕过
+  if (evRes.rejectedByFlatDim || lineRes.rejectedByFlatDim) {
+    return store({ grounded: false, anchor: null, rejectedByFlatDim: true });
   }
 
   // 4) 无物理量但含独立裸数字：仅允许本产品单行/紧邻断行/图纸默认单位/标题编号匹配（严禁任意裸数 999 / 24 / 24 furlongs 通过）
   if (clauseQs.length === 0) {
     if (
-      isGroundedInWrappedLines(productName, pModels, trimmed, indexedChunks, docModels) ||
-      isGroundedInDrawingUnitChunk(productName, pModels, trimmed, clauseQs, indexedChunks, docModels)
+      isGroundedInWrappedLines(ctx, trimmed, doc, docModels) ||
+      isGroundedInDrawingUnitChunk(ctx, trimmed, clauseQs, clauseBareNums, doc, docModels)
     ) {
-      return { grounded: true, anchor: null };
+      return store({ grounded: true, anchor: null });
     }
     // 仅当中文描述里的独立序号（如“选件 1 / 2 / 4”）命中含本产品编号的章节标题时保留产品描述
-    if (/[\u4e00-\u9fff]/u.test(trimmed) && pModels.size > 0) {
-      const matchedHeading = indexedChunks.some(
+    if (/[\u4e00-\u9fff]/u.test(trimmed) && pModelsArr.length > 0) {
+      const matchedHeading = doc.chunks.some(
         (ic) =>
-          [...pModels].every((pm) => ic.headingModels.has(pm)) &&
+          pModelsArr.every((pm) => ic.headingModels.has(pm)) &&
           bareNumbersAndUnitsMatchQuote(trimmed, ic.headingText, ic.headingText),
       );
-      if (matchedHeading) return { grounded: true, anchor: null };
+      if (matchedHeading) return store({ grounded: true, anchor: null });
     }
-    return { grounded: false, anchor: null };
+    return store({ grounded: false, anchor: null });
   }
 
   // 5) 单品连续纯数字列、字符拉伸行、数值主键规格表、图纸默认单位行、合法断行续接（均仅用于属性保留）
   if (
-    isGroundedInSingleModelVerticalSequence(pModels, clauseQs, indexedChunks, docModels) ||
-    isGroundedInLetterSpacedLine(productName, pModels, trimmed, indexedChunks, docModels) ||
-    isGroundedInSingleModelNumericSpecTable(pModels, trimmed, clauseQs, indexedChunks, docModels) ||
-    isGroundedInDrawingUnitChunk(productName, pModels, trimmed, clauseQs, indexedChunks, docModels) ||
-    isGroundedInWrappedLines(productName, pModels, trimmed, indexedChunks, docModels)
+    isGroundedInSingleModelVerticalSequence(ctx, clauseQs, doc) ||
+    isGroundedInLetterSpacedLine(ctx, trimmed, doc) ||
+    isGroundedInSingleModelNumericSpecTable(ctx, trimmed, clauseQs, strippedClause, doc, docModels) ||
+    isGroundedInDrawingUnitChunk(ctx, trimmed, clauseQs, clauseBareNums, doc, docModels) ||
+    isGroundedInWrappedLines(ctx, trimmed, doc, docModels)
   ) {
-    return { grounded: true, anchor: null };
+    return store({ grounded: true, anchor: null });
   }
 
   // 6) 跨行范围/多参数复合句（如 "52 mm to 550 mm"）：每个物理量都须在原文合法行独立核验通过
-  const allOk = areAllQuantitiesGroundedAcrossChunks(
-    productName,
-    pModels,
-    clauseQs,
-    evidenceAnchors,
-    indexedChunks,
-    docModels,
-  );
-  return { grounded: allOk, anchor: null };
+  const allOk = areAllQuantitiesGroundedAcrossChunks(ctx, clauseQs, doc, docModels);
+  return store({ grounded: allOk, anchor: null });
 }
 
 function filterGroundedClauseText(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  evidenceAnchors: readonly ProductEvidenceAnchor[],
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): string | null {
   const trimmed = clause.trim();
   if (!trimmed) return null;
-  if (isProductClauseGrounded(productName, pModels, trimmed, evidenceAnchors, indexedChunks, docModels).grounded) {
+  if (isProductClauseGrounded(ctx, trimmed, doc, docModels).grounded) {
     return trimmed;
   }
 
@@ -1459,9 +2543,7 @@ function filterGroundedClauseText(
       .filter(Boolean);
     if (items.length >= 2) {
       const kept = items.filter(
-        (item) =>
-          isProductClauseGrounded(productName, pModels, `${prefix} ${item}`, evidenceAnchors, indexedChunks, docModels)
-            .grounded,
+        (item) => isProductClauseGrounded(ctx, `${prefix} ${item}`, doc, docModels).grounded,
       );
       if (kept.length === items.length) return trimmed;
       if (kept.length > 0) return `${prefix} ${kept.join(', ')}`;
@@ -1482,7 +2564,7 @@ function filterGroundedClauseText(
         const probe = i > 0 && prefixMetric && !/line\s+counts?|cycle\s+counts?/iu.test(sub)
           ? `${prefixMetric} ${sub}`
           : sub;
-        if (isProductClauseGrounded(productName, pModels, probe, evidenceAnchors, indexedChunks, docModels).grounded) {
+        if (isProductClauseGrounded(ctx, probe, doc, docModels).grounded) {
           kept.push(probe);
         }
       }
@@ -1513,17 +2595,15 @@ function formatAttributeValues(raw: unknown): string[] {
 }
 
 function filterGroundedAttributeValue(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   raw: unknown,
-  evidenceAnchors: readonly ProductEvidenceAnchor[],
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): unknown {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (!trimmed) return undefined;
-    if (isProductClauseGrounded(productName, pModels, trimmed, evidenceAnchors, indexedChunks, docModels).grounded) {
+    if (isProductClauseGrounded(ctx, trimmed, doc, docModels).grounded) {
       return trimmed;
     }
     const parts = trimmed
@@ -1532,14 +2612,7 @@ function filterGroundedAttributeValue(
       .filter(Boolean);
     const kept: string[] = [];
     for (const part of parts) {
-      const cleaned = filterGroundedClauseText(
-        productName,
-        pModels,
-        part,
-        evidenceAnchors,
-        indexedChunks,
-        docModels,
-      );
+      const cleaned = filterGroundedClauseText(ctx, part, doc, docModels);
       if (cleaned) kept.push(cleaned);
     }
     if (kept.length === parts.length && parts.every((p, idx) => kept[idx] === p)) {
@@ -1549,29 +2622,16 @@ function filterGroundedAttributeValue(
   }
   if (raw === null) return null;
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return isProductClauseGrounded(productName, pModels, String(raw), evidenceAnchors, indexedChunks, docModels)
-      .grounded
-      ? raw
-      : undefined;
+    return isProductClauseGrounded(ctx, String(raw), doc, docModels).grounded ? raw : undefined;
   }
   if (Array.isArray(raw)) {
     const kept: Array<string | number> = [];
     for (const item of raw) {
       if (typeof item === 'string' && item.trim()) {
-        const cleaned = filterGroundedAttributeValue(
-          productName,
-          pModels,
-          item,
-          evidenceAnchors,
-          indexedChunks,
-          docModels,
-        );
+        const cleaned = filterGroundedAttributeValue(ctx, item, doc, docModels);
         if (typeof cleaned === 'string' && cleaned) kept.push(cleaned);
       } else if (typeof item === 'number' && Number.isFinite(item)) {
-        if (
-          isProductClauseGrounded(productName, pModels, String(item), evidenceAnchors, indexedChunks, docModels)
-            .grounded
-        ) {
+        if (isProductClauseGrounded(ctx, String(item), doc, docModels).grounded) {
           kept.push(item);
         }
       }
@@ -1585,11 +2645,20 @@ function productNameAppearsInChunks(
   productName: string,
   indexedChunks: readonly IndexedChunk[],
 ): boolean {
-  const models = extractModelCodes(productName);
+  const models = extractProductIdentifiers(productName);
   const lowerName = productName.toLowerCase();
   if (models.size > 0) {
     const allDirect = [...models].every((m) => indexedChunks.some((ic) => ic.allModels.has(m)));
     if (allDirect) return true;
+    // 带完整订货号（如 SS-6M0-7-2RP）绝不退化为松散词块重叠，仅允许连字符空白差异的完整边界匹配
+    const orderingCodes = extractCatalogOrderingCodes(productName);
+    if (orderingCodes.size > 0) {
+      return [...orderingCodes].every((code) => {
+        const escaped = code.toLowerCase().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        const boundedRe = new RegExp(`(?<![a-z0-9-])${escaped}(?![a-z0-9-])`, 'u');
+        return indexedChunks.some((ic) => boundedRe.test(ic.lowerFullText));
+      });
+    }
     const compactName = lowerName.replace(/\s*-\s*/gu, '-');
     return indexedChunks.some((ic) => ic.lowerFullText.replace(/\s*-\s*/gu, '-').includes(compactName));
   }
@@ -1605,7 +2674,7 @@ function productNameAppearsInChunks(
 
 /**
  * 确定性过滤模型抽取的产品与属性：
- * 拦截跨型号参数错绑（如 SDSSA13 挂 200W/400W/750W）、空格千分位截断倍率错（如 8 192 读成 8）及未在原分块出现的虚构型号；
+ * 拦截跨型号参数错绑（如 SDSSA13 挂 200W/400W/750W）、合并单元格错列、擅自补材质前缀、空格千分位截断倍率错及未在原分块出现的虚构型号；
  * 同时基于全文分块与章节标题核验有效规格，避免因 product.evidence 仅摘录表头而误删有效产品与参数。
  */
 const PRODUCT_ATTR_TO_CLAIM_TYPE: Readonly<Record<string, AssistedDocumentClaimType>> = Object.freeze({
@@ -1617,44 +2686,147 @@ const PRODUCT_ATTR_TO_CLAIM_TYPE: Readonly<Record<string, AssistedDocumentClaimT
 });
 
 function findVerifiedSuggestionAnchor(
-  productName: string,
-  pModels: ReadonlySet<string>,
+  ctx: ProductGroundingContext,
   clause: string,
-  evidenceAnchors: readonly ProductEvidenceAnchor[],
-  indexedChunks: readonly IndexedChunk[],
+  doc: IndexedDocument,
   docModels: ReadonlySet<string>,
 ): { readonly anchor: ProductEvidenceAnchor; readonly statement: string } | null {
   const trimmed = clause.trim();
   if (!trimmed) return null;
+  const { productName } = ctx;
   const fullStatement = normalizeStatement(`${productName}: ${trimmed}`);
-  const hasNumsOrQs =
-    extractQuantities(trimmed).length > 0 ||
-    extractBareSignedNumbers(stripAlnumCodeTokens(trimmed)).length > 0;
+  const clauseQs = extractQuantities(trimmed);
+  const strippedClause = stripAlnumCodeTokens(trimmed);
+  const clauseBareNums = extractBareSignedNumbers(strippedClause);
+  const hasNumsOrQs = clauseQs.length > 0 || clauseBareNums.length > 0;
 
-  const evAnchor = isStatementGroundedInAnyAnchor(fullStatement, evidenceAnchors);
-  if (
-    evAnchor &&
-    bareNumbersAndUnitsMatchQuote(trimmed, evAnchor.located.quote, evAnchor.chunk.text) &&
-    (hasNumsOrQs || hasLexicalEvidenceInText(trimmed, productName, evAnchor.located.quote))
-  ) {
-    return { anchor: evAnchor, statement: fullStatement };
+  let chosenAnchor: ProductEvidenceAnchor | null;
+  const cached = ctx.clauseCache.get(trimmed);
+  if (cached !== undefined) {
+    if (cached.rejectedByFlatDim) return null;
+    chosenAnchor = cached.anchor;
+  } else {
+    const evRes = isStatementGroundedInAnyAnchor(fullStatement, ctx.evidenceAnchors, ctx.ambiguousMergedRowAnchors);
+    if (
+      evRes.anchor &&
+      bareNumbersAndUnitsMatchQuote(trimmed, evRes.anchor.located.quote, evRes.anchor.chunk.text) &&
+      (hasNumsOrQs || hasLexicalEvidenceInText(trimmed, productName, evRes.anchor.located.quote))
+    ) {
+      chosenAnchor = evRes.anchor;
+    } else {
+      const lineRes = findSingleLineAnchorInChunks(
+        ctx,
+        trimmed,
+        clauseQs,
+        clauseBareNums,
+        strippedClause,
+        doc,
+        docModels,
+        { requireLexicalForQualitative: true },
+      );
+      if (evRes.rejectedByFlatDim || lineRes.rejectedByFlatDim) return null;
+      chosenAnchor = lineRes.anchor;
+    }
   }
 
-  const lineAnchor = findSingleLineAnchorInChunks(productName, pModels, trimmed, indexedChunks, docModels, {
-    requireLexicalForQualitative: true,
-  });
-  if (!lineAnchor) return null;
-  if (!bareNumbersAndUnitsMatchQuote(trimmed, lineAnchor.located.quote, lineAnchor.chunk.text)) {
+  if (!chosenAnchor) return null;
+  if (!bareNumbersAndUnitsMatchQuote(trimmed, chosenAnchor.located.quote, chosenAnchor.chunk.text)) {
     return null;
   }
-  if (!hasNumsOrQs && !hasLexicalEvidenceInText(trimmed, productName, lineAnchor.located.quote)) {
+  if (!hasNumsOrQs && !hasLexicalEvidenceInText(trimmed, productName, chosenAnchor.located.quote)) {
     return null;
   }
-  const statement = isStatementGroundedInAnyAnchor(fullStatement, [lineAnchor])
-    ? fullStatement
-    : normalizeStatement(trimmed);
-  if (!isStatementGroundedInAnyAnchor(statement, [lineAnchor])) return null;
-  return { anchor: lineAnchor, statement };
+
+  // 若产品名为无具体型号的通名（如 Pump），且锚定原文行存在单一具体型号（如 ZX100），必须在建议陈述中显式绑定该型号
+  let effectiveProductName = productName;
+  if (ctx.pModels.size === 0) {
+    const quoteIds = [...extractProductIdentifiers(chosenAnchor.located.quote)].filter(
+      (id) => !isNonCompetingStandardCode(id, docModels),
+    );
+    if (quoteIds.length === 1 && !productName.toUpperCase().includes(quoteIds[0]!)) {
+      effectiveProductName = `${productName} (${quoteIds[0]!})`;
+    }
+  }
+  const scopedStatement = normalizeStatement(`${effectiveProductName}: ${trimmed}`);
+  const statement = isStatementGroundedInAnyAnchor(scopedStatement, [chosenAnchor]).anchor
+    ? scopedStatement
+    : isStatementGroundedInAnyAnchor(fullStatement, [chosenAnchor]).anchor
+      ? fullStatement
+      : normalizeStatement(trimmed);
+  if (!isStatementGroundedInAnyAnchor(statement, [chosenAnchor]).anchor) return null;
+  return { anchor: chosenAnchor, statement };
+}
+
+interface PendingProductSuggestionEntry {
+  readonly attrKey: string;
+  readonly claimType: AssistedDocumentClaimType;
+  readonly rawClause: string;
+  statement: string;
+  readonly anchor: ProductEvidenceAnchor;
+  readonly quantities: readonly NormalizedQuantity[];
+  readonly lineConditions: readonly string[];
+  readonly stmtConditions: readonly string[];
+}
+
+function resolveCrossClauseConditionsAndConflicts(
+  productName: string,
+  entries: PendingProductSuggestionEntry[],
+): { readonly conflicts: string[]; readonly clauseReplacements: Map<string, string> } {
+  const conflicts: string[] = [];
+  const clauseReplacements = new Map<string, string>();
+  const byDim = new Map<string, PendingProductSuggestionEntry[]>();
+  for (const entry of entries) {
+    if (entry.claimType !== 'param' || entry.quantities.length !== 1) continue;
+    const dim = entry.quantities[0]!.dimension;
+    const list = byDim.get(dim) ?? [];
+    list.push(entry);
+    byDim.set(dim, list);
+  }
+
+  for (const [dim, list] of byDim.entries()) {
+    if (list.length < 2) continue;
+    // 检查是否存在明显不同的数值（同型号同量纲多值）
+    const distinctValues: number[] = [];
+    for (const item of list) {
+      const v = item.quantities[0]!.value;
+      if (!distinctValues.some((d) => Math.abs(d - v) <= Math.max(1e-6, Math.abs(v) * 1e-4))) {
+        distinctValues.push(v);
+      }
+    }
+    if (distinctValues.length < 2) continue;
+
+    // 1) 若各条目所引原文行带不同条件词（如 input vs output）且陈述尚未写明，则自动补回适用条件
+    const distinctLineCondSigs = new Set(list.map((it) => it.lineConditions.join(',')));
+    const allHaveLineCond = list.every((it) => it.lineConditions.length > 0);
+    if (allHaveLineCond && distinctLineCondSigs.size >= 2) {
+      for (const item of list) {
+        const missingConds = item.lineConditions.filter((c) => !item.stmtConditions.includes(c));
+        if (missingConds.length > 0) {
+          const suffix = ` (${missingConds.join('/')})`;
+          item.statement = normalizeStatement(`${item.statement}${suffix}`);
+          clauseReplacements.set(item.rawClause, `${item.rawClause}${suffix}`);
+        }
+      }
+      continue;
+    }
+
+    // 2) 若跨不同分块对同型号同量纲给出不同数值、且无显式字段名或条件词区分，则并列保留并标注冲突待核对
+    const distinctChunks = new Set(list.map((it) => it.anchor.chunk.seq));
+    const distinctFields = new Set(
+      list.map((it) => extractExplicitFieldLabelForDedup(it.statement, extractProductIdentifiers(it.statement))),
+    );
+    const distinctStmtConds = new Set(list.map((it) => it.stmtConditions.join(',')));
+    if (distinctChunks.size >= 2 && distinctFields.size <= 1 && distinctStmtConds.size <= 1) {
+      const summary = list
+        .map((it) => `${it.quantities[0]!.raw} (chunk ${it.anchor.chunk.seq})`)
+        .join(' vs ');
+      conflicts.push(`${productName} ${dim} 跨块冲突待核对: ${summary}`);
+      for (const item of list) {
+        item.statement = normalizeStatement(`${item.statement} [跨块冲突待核对]`);
+      }
+    }
+  }
+  return { conflicts, clauseReplacements };
 }
 
 /**
@@ -1672,10 +2844,10 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
   if (products.length === 0 || chunks.length === 0) {
     return { groundedProducts: [], suggestionsByChunk: byChunk };
   }
-  const indexedChunks = indexDocumentChunks(chunks);
+  const doc = indexDocumentChunks(chunks);
   const docModels = new Set<string>();
   for (const product of products) {
-    for (const m of extractModelCodes(product.name)) docModels.add(m);
+    for (const m of extractProductIdentifiers(product.name)) docModels.add(m);
   }
 
   const seen = new Set<string>();
@@ -1688,22 +2860,35 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
     byChunk.set(seq, list);
   };
 
+  const makeSuggestionFromAnchor = (
+    product: T,
+    claimType: AssistedDocumentClaimType,
+    statement: string,
+    anchor: ProductEvidenceAnchor,
+  ): ModelClaimSuggestion => {
+    const chunkProv = readChunkProvenance(anchor.chunk.meta);
+    const sourceKind = chunkProv.sourceKind ?? product.sourceKind;
+    const pageNumber = chunkProv.pageNumber ?? product.pageNumber;
+    const pageImageSha256 = chunkProv.pageImageSha256 ?? product.pageImageSha256;
+    return {
+      type: claimType,
+      statement,
+      quote: anchor.located.quote,
+      confidence: product.confidence,
+      ...(sourceKind ? { sourceKind } : {}),
+      ...(pageNumber !== undefined ? { pageNumber } : {}),
+      ...(pageImageSha256 ? { pageImageSha256 } : {}),
+    };
+  };
+
   const groundedProducts: T[] = [];
   for (const product of products) {
-    if (!productNameAppearsInChunks(product.name, indexedChunks)) continue;
-    const pModels = extractModelCodes(product.name);
-    const evidenceAnchors = locateProductEvidenceAnchors(product, chunks);
+    if (!productNameAppearsInChunks(product.name, doc.chunks)) continue;
+    const ctx = buildProductGroundingContext(product, doc, docModels);
 
     const filteredDescription =
       typeof product.description === 'string' && product.description.trim()
-        ? isProductClauseGrounded(
-            product.name,
-            pModels,
-            product.description.trim(),
-            evidenceAnchors,
-            indexedChunks,
-            docModels,
-          ).grounded
+        ? isProductClauseGrounded(ctx, product.description.trim(), doc, docModels).grounded
           ? product.description.trim()
           : undefined
         : undefined;
@@ -1712,14 +2897,7 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
     if (product.attributes && typeof product.attributes === 'object' && !Array.isArray(product.attributes)) {
       const nextAttrs: Record<string, unknown> = {};
       for (const [key, val] of Object.entries(product.attributes)) {
-        const kept = filterGroundedAttributeValue(
-          product.name,
-          pModels,
-          val,
-          evidenceAnchors,
-          indexedChunks,
-          docModels,
-        );
+        const kept = filterGroundedAttributeValue(ctx, val, doc, docModels);
         if (kept !== undefined) {
           nextAttrs[key] = kept;
         }
@@ -1729,64 +2907,101 @@ export function groundDocumentProductsWithSuggestions<T extends GroundedDocument
       }
     }
 
-    const groundedProduct: T = {
-      ...product,
-      ...(filteredDescription !== undefined ? { description: filteredDescription } : { description: undefined }),
-      ...(filteredAttributes !== undefined ? { attributes: filteredAttributes } : { attributes: undefined }),
-    };
-    groundedProducts.push(groundedProduct);
+    // 剔除未在原文逐字命中的改写 evidence（防止如 SS-6M0-7-2RP 这类改写引文残留）
+    const verifiedEvidence = ctx.primaryEvidenceLocated
+      ? product.evidence
+      : ctx.locatedEvidences[0];
 
-    let added = 0;
-    if (groundedProduct.attributes) {
-      for (const [attrKey, rawVal] of Object.entries(groundedProduct.attributes)) {
-        if (added >= maxPerProduct) break;
+    const pendingEntries: PendingProductSuggestionEntry[] = [];
+    if (filteredAttributes) {
+      for (const [attrKey, rawVal] of Object.entries(filteredAttributes)) {
         const claimType = PRODUCT_ATTR_TO_CLAIM_TYPE[attrKey];
         if (!claimType) continue;
         for (const valText of formatAttributeValues(rawVal)) {
-          if (added >= maxPerProduct) break;
           const clauses = valText
             .split(/[;；\n]+/u)
             .map((s) => s.trim())
             .filter(Boolean);
           for (const clause of clauses) {
-            if (added >= maxPerProduct) break;
-            const found = findVerifiedSuggestionAnchor(
-              groundedProduct.name,
-              pModels,
-              clause,
-              evidenceAnchors,
-              indexedChunks,
-              docModels,
-            );
+            const found = findVerifiedSuggestionAnchor(ctx, clause, doc, docModels);
             if (!found) continue;
-            push(found.anchor.chunk.seq, {
-              type: claimType,
+            pendingEntries.push({
+              attrKey,
+              claimType,
+              rawClause: clause,
               statement: found.statement,
-              quote: found.anchor.located.quote,
-              confidence: groundedProduct.confidence,
+              anchor: found.anchor,
+              quantities: extractQuantities(clause, found.anchor.chunk.text),
+              lineConditions: extractConditionTokens(found.anchor.located.quote),
+              stmtConditions: extractConditionTokens(found.statement),
             });
-            added += 1;
           }
         }
       }
     }
 
-    if (added === 0 && typeof groundedProduct.description === 'string' && groundedProduct.description.trim()) {
-      const found = findVerifiedSuggestionAnchor(
-        groundedProduct.name,
-        pModels,
-        groundedProduct.description.trim(),
-        evidenceAnchors,
-        indexedChunks,
-        docModels,
+    const { conflicts, clauseReplacements } = resolveCrossClauseConditionsAndConflicts(
+      product.name,
+      pendingEntries,
+    );
+
+    // 若自动补回了适用条件（如 input/output），同步更新过滤后的产品属性以保留适用范围
+    if (filteredAttributes && clauseReplacements.size > 0) {
+      for (const [k, v] of Object.entries(filteredAttributes)) {
+        if (typeof v === 'string' && clauseReplacements.has(v)) {
+          filteredAttributes[k] = clauseReplacements.get(v)!;
+        } else if (Array.isArray(v)) {
+          filteredAttributes[k] = v.map((item) =>
+            typeof item === 'string' && clauseReplacements.has(item)
+              ? clauseReplacements.get(item)!
+              : item,
+          );
+        }
+      }
+    }
+
+    const groundedProduct: T = {
+      ...product,
+      ...(verifiedEvidence !== undefined ? { evidence: verifiedEvidence } : { evidence: undefined }),
+      ...(ctx.locatedEvidences.length > 0 ? { evidences: ctx.locatedEvidences } : {}),
+      ...(filteredDescription !== undefined ? { description: filteredDescription } : { description: undefined }),
+      ...(filteredAttributes !== undefined ? { attributes: filteredAttributes } : { attributes: undefined }),
+      ...(conflicts.length > 0 ? { conflicts } : {}),
+    };
+    groundedProducts.push(groundedProduct);
+
+    if (maxPerProduct <= 0) continue;
+
+    let added = 0;
+    for (const entry of pendingEntries) {
+      if (added >= maxPerProduct) break;
+      push(
+        entry.anchor.chunk.seq,
+        makeSuggestionFromAnchor(groundedProduct, entry.claimType, entry.statement, entry.anchor),
       );
+      added += 1;
+    }
+
+    // 若因合并单元格缺列拒绝了不确定的单列绑定，保留原表行作为待人工核对证据（绝不凭空编造列名）
+    for (const rawRowAnchor of ctx.ambiguousMergedRowAnchors.values()) {
+      if (added >= maxPerProduct) break;
+      const rawRowStatement = normalizeStatement(
+        `${groundedProduct.name}: 原始规格表行（含合并列待人工核对）: ${rawRowAnchor.located.quote}`,
+      );
+      push(
+        rawRowAnchor.chunk.seq,
+        makeSuggestionFromAnchor(groundedProduct, 'param', rawRowStatement, rawRowAnchor),
+      );
+      added += 1;
+    }
+
+    if (added === 0 && typeof groundedProduct.description === 'string' && groundedProduct.description.trim()) {
+      const found = findVerifiedSuggestionAnchor(ctx, groundedProduct.description.trim(), doc, docModels);
       if (found) {
-        push(found.anchor.chunk.seq, {
-          type: 'capability',
-          statement: found.statement,
-          quote: found.anchor.located.quote,
-          confidence: groundedProduct.confidence,
-        });
+        push(
+          found.anchor.chunk.seq,
+          makeSuggestionFromAnchor(groundedProduct, 'capability', found.statement, found.anchor),
+        );
       }
     }
   }
