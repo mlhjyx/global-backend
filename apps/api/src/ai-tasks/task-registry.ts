@@ -305,14 +305,14 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_profile': {
     id: 'company_understanding.extract_profile',
-    promptVersion: 'prompt-v3',
+    promptVersion: 'prompt-v4',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
     primaryAttemptTimeoutMs: 18_000,
     description:
-      '从企业官网首页与可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据文本，无法确认时留空或标 unknown。简介保留文本明确的总部国家与出口销售，但不得推测国家。',
+      '从企业官网首页、关于/联系页、页脚地址及可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据给定原文，无法确认时留空或标 unknown。简介需写清公司是谁及主营业务；只要原文（含页脚地址、注册信息、关于页或联系页）明确点名总部/总公司/注册地所在国家，就必须在简介中明确写出总部国家（如「总部位于XX」）；若原文仅出现域名后缀、网页语言、无国名的城市名、海外分支或参展地而未明确写出总部所在国家，严禁推测或补全国家。简介如实保留原文明确的出口与销售区域。',
     outputSchema: closedObject({
       industry: boundedString(500, { description: '主行业，如「激光切割设备制造」或「激光切割加工服务」' }),
       businessActivity: boundedString(16, {

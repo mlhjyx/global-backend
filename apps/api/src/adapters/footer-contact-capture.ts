@@ -62,6 +62,22 @@ const MAX_JSONLD_FIELD_VALUES = 4;
 
 const EMAIL_IN_TEXT_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu;
 const INTL_PHONE_RE = /\+[0-9][0-9 ()\-./]{6,18}[0-9]/gu;
+const FOOTER_ADDRESS_CUE_RE =
+  /(?:\b(?:headquarters?|head\s+office|registered\s+office|sede\s+(?:central|legale|sociale)|oficinas?\s+centrales?|si[èe]ge\s+social|hauptsitz|zentrale|stammhaus|via\s+[\p{L}]|viale\s+[\p{L}]|corso\s+[\p{L}]|piazza\s+[\p{L}]|calle\s+[\p{L}]|avda\.?|avenida|pol[íi]gono|apdo\.?|rue\s+[\p{L}]|avenue\s+[\p{L}]|boulevard\s+[\p{L}]|[\p{L}]+str(?:\.|aße|asse)\s*\d|straße|strasse|weg\s+\d|platz\s+\d|road\b|street\b|lane\b|drive\b|industrial\s+(?:estate|park)|business\s+park|p\.?o\.?\s*box)\b|本社|所在地|总部|地址)/iu;
+const POSTAL_CODE_CUE_RE =
+  /(?:^|[\s,(-])(?:[A-Z]{1,2}-)?\d{4,6}(?:-\d{3,4})?(?=[\s,)-]+[\p{L}]|$)|\b[A-Z]{1,2}\d[A-Z\d]?\s+\d[A-Z]{2}\b/u;
+const PERSONAL_CARD_TEXT_RE =
+  /\b(?:ceo|cto|cfo|coo|founder|co-founder|director|manager|sales\s+rep|account\s+executive|mr\.|mrs\.|ms\.|dr\.)\b/iu;
+const JSONLD_ORG_TYPE_RE = /(?:^|[:/#])(?:Organization|Corporation|Manufacturer)$/iu;
+const JSONLD_NON_SITE_ADDR_CONTAINER_TYPE_RE =
+  /(?:^|[:/#])(?:Event|ExhibitionEvent|BusinessEvent|Offer|AggregateOffer|Product|Service|Place|LocalBusiness|Store|PostalAddress|Person)$/iu;
+const JSONLD_NON_SITE_ADDR_EDGE_KEYS = new Set([
+  'location', 'seller', 'provider', 'offers', 'subOrganization', 'department', 'branchOf',
+  'member', 'sponsor', 'organizer', 'brand', 'manufacturer', 'performer', 'attendee',
+  'author', 'creator', 'contributor', 'itemReviewed',
+]);
+const JSONLD_NON_HQ_ORG_NAME_RE =
+  /\b(?:service\s+center|branch|regional\s+office|sales\s+office|distributor|dealer|subsidiary|filial[ea]?|niederlassung|succursale)\b/iu;
 const JSONLD_TYPE_RE = /^\s*application\/ld\+json(?:\s*;|$)/iu;
 const ITALIAN_LOCALE_RE = /^it(?:[-_]it)?$/iu;
 const WORD_CHAR_END_RE = /[\p{L}\p{N}]$/u;
@@ -298,33 +314,116 @@ function pushJsonLdTaxField(
   }
 }
 
+function sanitizeCompanyAddressText(raw: string): string {
+  const cleaned = raw
+    .replace(EMAIL_IN_TEXT_RE, ' ')
+    .replace(INTL_PHONE_RE, ' ')
+    .replace(/\b(?:tel|t|tfno|phone|fax|f)\.?\s*[:：]?\s*\d[\d\s().\-/]{6,18}\d\b/giu, ' ')
+    .replace(/\b(?:scroll\s+top|ver\s+mapa|view\s+map|open\s+map|contactar|contact\s+us|privacy\s+policy|cookie\s+policy|terms\s+of\s+use)\b/giu, ' ')
+    .replace(/\s+/gu, ' ')
+    .replace(/^[\s,;|·•\-–—]+|[\s,;|·•\-–—]+$/gu, '')
+    .trim();
+  EMAIL_IN_TEXT_RE.lastIndex = 0;
+  INTL_PHONE_RE.lastIndex = 0;
+  return cleaned.slice(0, MAX_ADDRESS_CHARS).trim();
+}
+
+function isJsonLdOrgType(type: unknown): boolean {
+  const match = (value: unknown): boolean => typeof value === 'string' && JSONLD_ORG_TYPE_RE.test(value);
+  return match(type) || (Array.isArray(type) && type.some(match));
+}
+
+function formatJsonLdAddress(address: unknown): string | null {
+  if (typeof address === 'string') {
+    const cleaned = sanitizeCompanyAddressText(address);
+    return cleaned.length >= 8 && !PERSONAL_CARD_TEXT_RE.test(cleaned) ? cleaned : null;
+  }
+  if (!address || typeof address !== 'object' || Array.isArray(address)) return null;
+  const obj = address as Record<string, unknown>;
+  const countryRaw = obj.addressCountry;
+  const country =
+    typeof countryRaw === 'string'
+      ? countryRaw.trim()
+      : countryRaw && typeof countryRaw === 'object' && !Array.isArray(countryRaw) &&
+          typeof (countryRaw as Record<string, unknown>).name === 'string'
+        ? String((countryRaw as Record<string, unknown>).name).trim()
+        : '';
+  const parts = [
+    obj.streetAddress,
+    obj.postalCode,
+    obj.addressLocality,
+    obj.addressRegion,
+    country,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+  if (parts.length < 2) return null;
+  const cleaned = sanitizeCompanyAddressText(parts.join(', '));
+  return cleaned.length >= 8 && !PERSONAL_CARD_TEXT_RE.test(cleaned) ? cleaned : null;
+}
+
+function pushJsonLdAddress(rawField: unknown, addresses: string[]): void {
+  const candidates = Array.isArray(rawField) ? rawField.slice(0, MAX_JSONLD_FIELD_VALUES) : [rawField];
+  for (const item of candidates) {
+    if (addresses.length >= MAX_ADDRESSES) break;
+    const formatted = formatJsonLdAddress(item);
+    if (formatted) addUnique(addresses, formatted, MAX_ADDRESSES);
+  }
+}
+
 function jsonLdTraversalExhausted(
   vatIds: readonly string[],
+  addresses: readonly string[],
   state: { visited: number },
   depth: number,
 ): boolean {
   return (
-    vatIds.length >= MAX_VAT_IDS ||
+    (vatIds.length >= MAX_VAT_IDS && addresses.length >= MAX_ADDRESSES) ||
     depth > MAX_JSONLD_DEPTH ||
     state.visited >= MAX_JSONLD_NODES
   );
 }
 
-function walkJsonLdForVats(
+function isJsonLdNonSiteAddressContainer(type: unknown): boolean {
+  const match = (value: unknown): boolean => typeof value === 'string' && JSONLD_NON_SITE_ADDR_CONTAINER_TYPE_RE.test(value);
+  return match(type) || (Array.isArray(type) && type.some(match));
+}
+
+function isJsonLdNodeOwnedBySite(obj: Record<string, unknown>, companyDomain: string | null | undefined): boolean {
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (name && JSONLD_NON_HQ_ORG_NAME_RE.test(name)) return false;
+  if (!companyDomain) return true;
+  for (const field of [obj.url, obj['@id']]) {
+    if (typeof field !== 'string') continue;
+    const raw = field.trim();
+    if (!/^https?:\/\//iu.test(raw)) continue;
+    try {
+      const hostDomain = canonicalizeSuppressionValue('domain', new URL(raw).hostname);
+      if (hostDomain && hostDomain !== companyDomain) return false;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return true;
+}
+
+function walkJsonLdForOrgSignals(
   node: unknown,
   vatIds: string[],
+  addresses: string[],
   vatOpts: ExtractEuVatOptions,
   state: { visited: number },
   depth: number,
+  allowAddress: boolean,
 ): void {
-  if (jsonLdTraversalExhausted(vatIds, state, depth) || !node || typeof node !== 'object') {
+  if (jsonLdTraversalExhausted(vatIds, addresses, state, depth) || !node || typeof node !== 'object') {
     return;
   }
   state.visited += 1;
   if (Array.isArray(node)) {
     for (const item of node) {
-      walkJsonLdForVats(item, vatIds, vatOpts, state, depth + 1);
-      if (jsonLdTraversalExhausted(vatIds, state, depth)) return;
+      walkJsonLdForOrgSignals(item, vatIds, addresses, vatOpts, state, depth + 1, allowAddress);
+      if (jsonLdTraversalExhausted(vatIds, addresses, state, depth)) return;
     }
     return;
   }
@@ -336,23 +435,34 @@ function walkJsonLdForVats(
       : vatOpts;
   pushJsonLdTaxField(obj.vatID, vatIds, nodeOpts);
   pushJsonLdTaxField(obj.taxID, vatIds, nodeOpts);
+  const nextAllowAddress = allowAddress && !isJsonLdNonSiteAddressContainer(obj['@type']);
+  if (
+    nextAllowAddress &&
+    obj.address &&
+    isJsonLdOrgType(obj['@type']) &&
+    isJsonLdNodeOwnedBySite(obj, vatOpts.domain)
+  ) {
+    pushJsonLdAddress(obj.address, addresses);
+  }
   for (const [key, value] of Object.entries(obj)) {
-    if (key === '@context' || key === 'vatID' || key === 'taxID') continue;
+    if (key === '@context' || key === 'vatID' || key === 'taxID' || key === 'address') continue;
     if (!value || typeof value !== 'object') continue;
-    walkJsonLdForVats(value, vatIds, nodeOpts, state, depth + 1);
-    if (jsonLdTraversalExhausted(vatIds, state, depth)) return;
+    const childAllowAddress = nextAllowAddress && !JSONLD_NON_SITE_ADDR_EDGE_KEYS.has(key);
+    walkJsonLdForOrgSignals(value, vatIds, addresses, nodeOpts, state, depth + 1, childAllowAddress);
+    if (jsonLdTraversalExhausted(vatIds, addresses, state, depth)) return;
   }
 }
 
-function extractJsonLdVatIds(
+function extractJsonLdOrgSignals(
   document: Document,
   vatIds: string[],
+  addresses: string[],
   vatOpts: ExtractEuVatOptions,
 ): void {
   let processed = 0;
   const state = { visited: 0 };
   for (const script of Array.from(document.querySelectorAll('script[type]'))) {
-    if (processed >= MAX_JSONLD_SCRIPTS || vatIds.length >= MAX_VAT_IDS) break;
+    if (processed >= MAX_JSONLD_SCRIPTS || (vatIds.length >= MAX_VAT_IDS && addresses.length >= MAX_ADDRESSES)) break;
     if (!JSONLD_TYPE_RE.test(script.getAttribute('type') ?? '')) continue;
     if (script.closest('template,noscript')) continue;
     processed += 1;
@@ -364,7 +474,7 @@ function extractJsonLdVatIds(
     } catch {
       continue;
     }
-    walkJsonLdForVats(parsed, vatIds, vatOpts, state, 0);
+    walkJsonLdForOrgSignals(parsed, vatIds, addresses, vatOpts, state, 0, true);
   }
 }
 
@@ -421,6 +531,57 @@ function collectAnchorSignals(
   }
 }
 
+function collectFooterAddresses(container: Element, acc: FooterSignalAccumulator): void {
+  if (acc.addresses.length >= MAX_ADDRESSES) return;
+  const looksLikePostalAddress = (candidate: string): boolean => {
+    if (candidate.length < 12 || candidate.length > MAX_ADDRESS_CHARS) return false;
+    if (PERSONAL_CARD_TEXT_RE.test(candidate)) return false;
+    const hasPostal = POSTAL_CODE_CUE_RE.test(candidate);
+    const hasAddressCue = FOOTER_ADDRESS_CUE_RE.test(candidate);
+    // Require postal code + address/HQ/city cue, or explicit HQ/street cue with digits/location.
+    return (hasPostal && /[\p{L}]{3,}/u.test(candidate)) && (hasAddressCue || /\b(?:spain|españa|italy|italia|germany|deutschland|france|sweden|uk|united kingdom|england|usa|united states|japan|china|switzerland|austria|netherlands|belgium|poland|portugal|canada|australia|india|korea|taiwan|mexico|brazil|czech|denmark|finland|norway)\b/iu.test(candidate));
+  };
+
+  if (container.tagName.toLowerCase() === 'address') {
+    const addrText = sanitizeCompanyAddressText(cleanElementText(container));
+    if (addrText.length >= 8 && !PERSONAL_CARD_TEXT_RE.test(addrText)) {
+      addUnique(acc.addresses, addrText, MAX_ADDRESSES);
+    }
+    return;
+  }
+
+  // Prefer tightest leaf/column block inside footer so navigation links aren't mixed in.
+  const blocks = Array.from(container.querySelectorAll('p, div, section, li, address'));
+  const candidateTexts: string[] = [];
+  for (const el of blocks) {
+    if (el.closest('script,style,template,noscript,nav')) continue;
+    if (el.querySelectorAll('a[href]').length > 3) continue;
+    const raw = cleanElementText(el);
+    if (raw.length < 15 || raw.length > 360) continue;
+    const cleaned = sanitizeCompanyAddressText(raw);
+    if (looksLikePostalAddress(cleaned)) {
+      candidateTexts.push(cleaned);
+    }
+  }
+  // Prefer the most concise matching block (avoids outer wrappers duplicating inner address blocks).
+  candidateTexts.sort((a, b) => a.length - b.length);
+  for (const cand of candidateTexts) {
+    if (acc.addresses.length >= MAX_ADDRESSES) break;
+    if (acc.addresses.some((existing) => existing.includes(cand) || cand.includes(existing))) continue;
+    addUnique(acc.addresses, cand, MAX_ADDRESSES);
+  }
+  // Fallback: if the whole footer is tiny (<= 360 chars, e.g. a compact single-block footer), scan container itself.
+  if (acc.addresses.length === 0) {
+    const whole = cleanElementText(container);
+    if (whole.length >= 15 && whole.length <= 360) {
+      const cleaned = sanitizeCompanyAddressText(whole);
+      if (looksLikePostalAddress(cleaned)) {
+        addUnique(acc.addresses, cleaned, MAX_ADDRESSES);
+      }
+    }
+  }
+}
+
 function collectContainerSignals(
   container: Element,
   ctx: FooterBaseContext,
@@ -460,13 +621,7 @@ function collectContainerSignals(
   for (const vat of extractAllEuVats(text, vatOpts)) {
     addUnique(acc.vatIds, vat, MAX_VAT_IDS);
   }
-  if (container.tagName.toLowerCase() === 'address') {
-    const addrText = text.slice(0, MAX_ADDRESS_CHARS);
-    if (addrText.length >= 8 && !EMAIL_IN_TEXT_RE.test(addrText)) {
-      addUnique(acc.addresses, addrText, MAX_ADDRESSES);
-    }
-    EMAIL_IN_TEXT_RE.lastIndex = 0;
-  }
+  collectFooterAddresses(container, acc);
 }
 
 /**
@@ -494,8 +649,8 @@ export function extractFooterContactsFromDocument(
     countryHint: detectDocumentCountryHint(document),
   };
 
-  // 先于脚本剥离提取组织级 JSON-LD vatID / taxID（绝不抽取个人 PII）。
-  extractJsonLdVatIds(document, acc.vatIds, vatOpts);
+  // 先于脚本剥离提取组织级 JSON-LD vatID / taxID / address（绝不抽取个人 PII）。
+  extractJsonLdOrgSignals(document, acc.vatIds, acc.addresses, vatOpts);
 
   // B5：页脚只认文档级页脚，`<address>` 排除人员名片（vcard/含人名或职位词），与统一抽取器阶段 0 共用同一判定。
   const containers = Array.from(
