@@ -3,7 +3,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import type { RequestContext } from '../auth/request-context';
 import { hasValidClaimApprovalAudit } from '../claim/claim-verification';
 import {
+  archivedSellerDocumentChunkOriginalSeq,
+  archivedSellerDocumentChunkParseRevision,
   hasValidDocumentClaimApprovalAudit,
+  isArchivedSellerDocumentChunk,
   loadDocumentClaimBindingsInTransaction,
   type VerifiedDocumentClaimBinding,
 } from '../claim/document-claim-basis';
@@ -395,9 +398,19 @@ export class ContentEvidenceService {
           : [[], []];
 
       const sellerDocById = new Map(sellerDocs.map((d) => [d.id, d]));
-      const chunkByDocAndSeq = new Map(
-        docChunks.map((ch) => [`${ch.documentId}:${ch.seq}`, ch]),
-      );
+      const activeChunkByDocAndSeq = new Map<string, (typeof docChunks)[number]>();
+      const archivedChunkByDocRevSeq = new Map<string, (typeof docChunks)[number]>();
+      for (const ch of docChunks) {
+        if (ch.seq < 0 && isArchivedSellerDocumentChunk(ch.meta)) {
+          const rev = archivedSellerDocumentChunkParseRevision(ch.meta);
+          const origSeq = archivedSellerDocumentChunkOriginalSeq(ch.meta);
+          if (rev !== null && origSeq !== null) {
+            archivedChunkByDocRevSeq.set(`${ch.documentId}:${rev}:${origSeq}`, ch);
+          }
+        } else if (ch.seq >= 0) {
+          activeChunkByDocAndSeq.set(`${ch.documentId}:${ch.seq}`, ch);
+        }
+      }
 
       // 补充从档案产品 Claim 中声明的未选产品名
       const extraExcludedNames = [...excludedOfferingNames];
@@ -559,6 +572,21 @@ export class ContentEvidenceService {
           continue;
         }
 
+        const currentDocForRef = docRef
+          ? sellerDocById.get(docRef.documentId ?? docRef.sourceDocumentId)
+          : undefined;
+        // 重解析自动作废的旧版未审草稿（EXPIRED + 未经人工审批 + parseRevision 落后）不是证书过期，直接静默跳过。
+        if (
+          docRef &&
+          claim.status === 'EXPIRED' &&
+          claim.verifiedBy === null &&
+          currentDocForRef &&
+          currentDocForRef.parseRevision !== null &&
+          docRef.parseRevision < currentDocForRef.parseRevision
+        ) {
+          continue;
+        }
+
         const isExpired =
           claim.status === 'EXPIRED' ||
           (claim.validUntil !== null && claim.validUntil.getTime() <= nowMs);
@@ -698,9 +726,17 @@ export class ContentEvidenceService {
         const sourceType = normalizeSourceType(Boolean(docRef), claim.source?.type);
         const primaryEvidence = claim.evidence[0] ?? null;
         if (verifiedDocBinding) {
-          const chunk = chunkByDocAndSeq.get(
-            `${verifiedDocBinding.documentId}:${verifiedDocBinding.chunkSeq}`,
-          );
+          const currentDocForBinding = sellerDocById.get(verifiedDocBinding.documentId);
+          const chunk =
+            currentDocForBinding &&
+            currentDocForBinding.parseRevision !== null &&
+            verifiedDocBinding.parseRevision < currentDocForBinding.parseRevision
+              ? archivedChunkByDocRevSeq.get(
+                  `${verifiedDocBinding.documentId}:${verifiedDocBinding.parseRevision}:${verifiedDocBinding.chunkSeq}`,
+                )
+              : activeChunkByDocAndSeq.get(
+                  `${verifiedDocBinding.documentId}:${verifiedDocBinding.chunkSeq}`,
+                );
           const charStart = chunk
             ? Buffer.from(chunk.text, 'utf8')
                 .subarray(0, verifiedDocBinding.quoteStartByte)

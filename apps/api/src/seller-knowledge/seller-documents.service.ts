@@ -685,6 +685,7 @@ export class SellerDocumentsService {
             AND d."parse_revision" IS NOT NULL
             AND d."content_hash" IS NOT NULL
             AND c."seq" >= 0 AND c."seq" < d."chunk_count"
+            AND COALESCE(c."meta"->>'archived', 'false') <> 'true'
             AND c."text" ~ '[^[:space:]]'
             AND c."embedding" IS NOT NULL
             AND c."embed_model" = ${embedModel}
@@ -696,8 +697,9 @@ export class SellerDocumentsService {
                 ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
                AND f."company_id" = e."company_id"
               WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
-                AND e."document_id" = d."id" AND e."chunk_seq" = c."seq"
+                AND e."document_id" = d."id"
                 AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
+                AND NOT (f."status" = 'EXPIRED' AND f."verified_by" IS NULL AND e."parse_revision" < d."parse_revision")
                 AND e."chunk_text_sha256" = encode(sha256(convert_to(c."text", 'UTF8')), 'hex')
             )
         ),
@@ -759,26 +761,32 @@ export class SellerDocumentsService {
         FROM "seller_document" d
         JOIN "company_profile" p
           ON p."id" = d."company_id" AND p."workspace_id" = d."workspace_id"
-        LEFT JOIN "seller_document_chunk" h
-          ON h."workspace_id" = d."workspace_id"
-         AND h."document_id" = d."id"
-         AND h."seq" = 0
-         AND h."seq" < d."chunk_count"
-         AND h."text" ~ '[^[:space:]]'
-         AND h."embedding" IS NOT NULL
-         AND h."embed_model" = ${embedModel}
-         AND h."embed_version" = ${embedVersion}
-         AND NOT EXISTS (
-           SELECT 1
-           FROM "claim_document_evidence" e
-           JOIN "claim" f
-             ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
-            AND f."company_id" = e."company_id"
-           WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
-             AND e."document_id" = d."id" AND e."chunk_seq" = h."seq"
-             AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
-             AND e."chunk_text_sha256" = encode(sha256(convert_to(h."text", 'UTF8')), 'hex')
-         )
+        LEFT JOIN LATERAL (
+          SELECT h."seq", h."text", h."meta"
+          FROM "seller_document_chunk" h
+          WHERE h."workspace_id" = d."workspace_id"
+            AND h."document_id" = d."id"
+            AND h."seq" >= 0
+            AND h."seq" < d."chunk_count"
+            AND COALESCE(h."meta"->>'archived', 'false') <> 'true'
+            AND h."text" ~ '[^[:space:]]'
+            AND h."embedding" IS NOT NULL
+            AND h."embed_model" = ${embedModel}
+            AND h."embed_version" = ${embedVersion}
+          ORDER BY h."seq" ASC
+          LIMIT 1
+        ) h ON NOT EXISTS (
+          SELECT 1
+          FROM "claim_document_evidence" e
+          JOIN "claim" f
+            ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
+           AND f."company_id" = e."company_id"
+          WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
+            AND e."document_id" = d."id"
+            AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
+            AND NOT (f."status" = 'EXPIRED' AND f."verified_by" IS NULL AND e."parse_revision" < d."parse_revision")
+            AND e."chunk_text_sha256" = encode(sha256(convert_to(h."text", 'UTF8')), 'hex')
+        )
         WHERE p."deleted_at" IS NULL
           AND d."workspace_id" = ${ctx.workspaceId}::uuid
           AND d."company_id" = ${companyId}::uuid

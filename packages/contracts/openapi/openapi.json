@@ -27514,6 +27514,15 @@
             "additionalProperties": true,
             "nullable": true
           },
+          "retiredDraftCount": {
+            "type": "number",
+            "description": "最近一次重新解析作废并由新结果替换的旧版待审条数"
+          },
+          "retiredDraftNotice": {
+            "type": "string",
+            "nullable": true,
+            "description": "重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」）"
+          },
           "factsExtractedAt": {
             "type": "string",
             "format": "date-time",

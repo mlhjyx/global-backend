@@ -12,6 +12,7 @@ import {
   documentClaimRequestDigest,
   documentClaimStatementDigest,
   DocumentClaimBasisError,
+  isArchivedSellerDocumentChunk,
   loadDocumentClaimBindingInTransaction,
   parseDocumentClaimSourceRef,
   validDocumentClaimStatement,
@@ -80,6 +81,62 @@ const DEFAULT_ASSISTED_CANDIDATES = 20;
 const VISION_DRAFT_CONFIDENCE_CAP = 0.75;
 const OCR_DRAFT_CONFIDENCE_CAP = 0.72;
 const AUTOMATED_TEXT_DRAFT_CONFIDENCE_CAP = 0.95;
+const MODEL_GENERATED_PROVENANCE_RE =
+  /:via=(?:model_verified|vision_transcribed|ocr_transcribed|rule)(?::|$)/u;
+
+/** 区分模型/管线自动生成的文档草稿与用户手写摘录草稿（:via=manual）；重解析只作废前者。 */
+export function isModelGeneratedDocumentEvidenceUrl(sourceUrl: string | null | undefined): boolean {
+  return typeof sourceUrl === 'string' && MODEL_GENERATED_PROVENANCE_RE.test(sourceUrl);
+}
+
+/**
+ * 重解析生成新版待审时，在同一事务内（或新草稿全部写入成功后）仅作废旧版模型生成的 NEEDS_REVIEW 草稿：
+ * - 不碰已批准事实（APPROVED）、不碰用户手写摘录草稿（:via=manual）；
+ * - 不自动关闭任何未决知识冲突（KnowledgeConflict 保持 OPEN，避免解除已批准事实的冲突暂停）。
+ */
+export async function retireSupersededModelDraftsInTransaction(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+  newParseRevision: number,
+): Promise<number> {
+  const staleRefs = await tx.claimDocumentEvidence.findMany({
+    where: {
+      workspaceId,
+      companyId,
+      documentId,
+      parseRevision: { lt: newParseRevision },
+      claim: { status: 'NEEDS_REVIEW', verifiedBy: null },
+    },
+    select: {
+      claimId: true,
+      evidence: { select: { sourceUrl: true } },
+    },
+  });
+  const modelClaimIds = [
+    ...new Set(
+      staleRefs
+        .filter((ref) => isModelGeneratedDocumentEvidenceUrl(ref.evidence?.sourceUrl))
+        .map((ref) => ref.claimId),
+    ),
+  ];
+  if (modelClaimIds.length === 0) return 0;
+  const retired = await tx.claim.updateMany({
+    where: {
+      id: { in: modelClaimIds },
+      workspaceId,
+      companyId,
+      status: 'NEEDS_REVIEW',
+      verifiedBy: null,
+    },
+    data: {
+      status: 'EXPIRED',
+      version: { increment: 1 },
+    },
+  });
+  return retired.count;
+}
 
 function buildDocumentEvidenceProvenanceUri(args: {
   readonly documentId: string;
@@ -210,7 +267,8 @@ export class SellerDocumentClaimsService {
         where: { workspaceId: ctx.workspaceId, documentId, seq },
         select: { seq: true, text: true, meta: true },
       });
-      if (!chunk) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'chunk not found' } });
+      if (!chunk || isArchivedSellerDocumentChunk(chunk.meta))
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'chunk not found' } });
       return {
         documentId,
         documentContentHash: document.contentHash!,
@@ -309,16 +367,17 @@ export class SellerDocumentClaimsService {
     );
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const document = await this.loadDocument(tx, ctx, companyId, documentId, true);
-      const chunks = await tx.sellerDocumentChunk.findMany({
+      const allChunks = await tx.sellerDocumentChunk.findMany({
         where: {
           workspaceId: ctx.workspaceId,
           documentId,
-          ...(opts.chunkSeqs?.length ? { seq: { in: [...opts.chunkSeqs] } } : {}),
+          ...(opts.chunkSeqs?.length ? { seq: { in: [...opts.chunkSeqs] } } : { seq: { gte: 0 } }),
         },
         select: { documentId: true, seq: true, text: true, meta: true },
         orderBy: { seq: 'asc' },
-        ...(maxChunks ? { take: maxChunks } : {}),
       });
+      const activeChunks = allChunks.filter((c) => !isArchivedSellerDocumentChunk(c.meta));
+      const chunks = maxChunks ? activeChunks.slice(0, maxChunks) : activeChunks;
       return {document,chunks};
     }).then(async ({document,chunks}) => {
       // Release the tenant transaction before CPU-bound work. Every draft write
@@ -366,6 +425,7 @@ export class SellerDocumentClaimsService {
           evidenceSnippet: null,
           reference,
           context: { workspaceId: ctx.workspaceId, companyId },
+          allowArchivedRevision: false,
         });
         const statementDigest = documentClaimStatementDigest(cand.statement);
         const bindingHash = documentClaimBindingHash({
@@ -622,8 +682,20 @@ export class SellerDocumentClaimsService {
     const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
     const prior = opts.automatic ? await this.prisma.withWorkspace(ctx.workspaceId, tx =>
       tx.claim.findMany({
-        where: {workspaceId:ctx.workspaceId,companyId,documentClaimEvidence:{some:{}}},
-        select:{type:true,statement:true},
+        where: {
+          workspaceId: ctx.workspaceId,
+          companyId,
+          documentClaimEvidence: { some: {} },
+          // 排除因文档重解析自动作废的旧版未审草稿，避免阻断新版重建；已批准事实仍在去重集合内不重复出待审。
+          NOT: {
+            status: 'EXPIRED',
+            verifiedBy: null,
+            documentClaimEvidence: {
+              some: { documentId, parseRevision: { lt: suggested.parseRevision } },
+            },
+          },
+        },
+        select: { type: true, statement: true },
       })) : [];
     const key = (claim: {type:string;statement:string}) => claim.type + ':' + documentFactKey(claim.statement);
     const seen = new Set(prior.map(key));
@@ -664,118 +736,167 @@ export class SellerDocumentClaimsService {
 
   /**
    * Direct catalog draft persistence: writes merged per-product (with parameter table)
-   * and per-company-fact `NEEDS_REVIEW` drafts through the exact S1a `createDraft` path,
-   * preserving UTF-8 byte offsets, `bindingHash`, `sourceKind`, page number, and image SHA-256.
+   * and per-company-fact `NEEDS_REVIEW` drafts through the exact S1a `createInTransaction` path
+   * inside one ACID transaction; when `retireSupersededBeforeRevision` is given, retires prior
+   * model-generated `NEEDS_REVIEW` drafts in the same transaction so a write failure never wipes
+   * existing pending claims.
    */
   async createCatalogDrafts(
     ctx: RequestContext,
     companyId: string,
     documentId: string,
     draftSpecs: readonly CatalogDraftSpec[],
+    options?: { retireSupersededBeforeRevision?: number },
   ) {
+    const retireBefore = options?.retireSupersededBeforeRevision;
     if (draftSpecs.length === 0) {
+      let retiredDraftCount = 0;
+      if (typeof retireBefore === 'number' && Number.isSafeInteger(retireBefore) && retireBefore > 1) {
+        retiredDraftCount = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
+          retireSupersededModelDraftsInTransaction(tx, ctx.workspaceId, companyId, documentId, retireBefore),
+        );
+      }
       return {
         documentId,
         parseRevision: 0,
         foldedDuplicatesCount: 0,
         coveredPages: [] as number[],
         drafts: [] as Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>>,
+        retiredDraftCount,
       };
     }
-    const seqs = [...new Set(draftSpecs.map((d) => d.chunkSeq))];
-    const { document, chunkBySeq, prior } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const doc = await this.loadDocument(tx, ctx, companyId, documentId, true);
-      const chunks = await tx.sellerDocumentChunk.findMany({
-        where: { workspaceId: ctx.workspaceId, documentId, seq: { in: seqs } },
-        select: { documentId: true, seq: true, text: true, meta: true },
-      });
-      const existing = await tx.claim.findMany({
-        where: {
-          workspaceId: ctx.workspaceId,
-          companyId,
-          documentClaimEvidence: {
-            some: {
-              OR: [
-                { documentId: { not: documentId } },
-                { parseRevision: doc.parseRevision! },
-              ],
-            },
+    const seqs = [...new Set(draftSpecs.map((d) => d.chunkSeq).filter((s) => Number.isSafeInteger(s) && s >= 0))];
+    return this.prisma.withWorkspace(
+      ctx.workspaceId,
+      async (tx) => {
+        const document = await this.loadDocument(tx, ctx, companyId, documentId, true);
+        const chunks = await tx.sellerDocumentChunk.findMany({
+          where: { workspaceId: ctx.workspaceId, documentId, seq: { in: seqs } },
+          select: { documentId: true, seq: true, text: true, meta: true },
+        });
+        const prior = await tx.claim.findMany({
+          where: {
+            workspaceId: ctx.workspaceId,
+            companyId,
+            OR: [
+              {
+                documentClaimEvidence: {
+                  some: {
+                    OR: [
+                      { documentId: { not: documentId } },
+                      { parseRevision: document.parseRevision! },
+                    ],
+                  },
+                },
+              },
+              // 同文档旧版本已批准的事实仍有效（走存档分块核验），重解析不得再次生成重复待审草稿。
+              {
+                status: 'APPROVED',
+                documentClaimEvidence: {
+                  some: { documentId },
+                },
+              },
+              // 同文档用户手写摘录草稿（:via=manual）重解析不作废，避免生成重复待审。
+              {
+                status: 'NEEDS_REVIEW',
+                documentClaimEvidence: {
+                  some: {
+                    documentId,
+                    evidence: { sourceUrl: { contains: ':via=manual' } },
+                  },
+                },
+              },
+            ],
           },
-        },
-        select: { type: true, statement: true },
-      });
-      return {
-        document: doc,
-        chunkBySeq: new Map(chunks.map((c) => [c.seq, c])),
-        prior: existing,
-      };
-    });
+          select: { type: true, statement: true },
+        });
 
-    const chunkHashes = new Map<number, string>();
-    const dedupKey = (claim: { type: string; statement: string }) =>
-      claim.type + ':' + documentFactKey(claim.statement);
-    const seen = new Set(prior.map(dedupKey));
-    const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
-    const coveredPagesSet = new Set<number>();
-    let duplicates = 0;
+        const chunkBySeq = new Map(
+          chunks.filter((c) => c.seq >= 0 && !isArchivedSellerDocumentChunk(c.meta)).map((c) => [c.seq, c]),
+        );
+        const chunkHashes = new Map<number, string>();
+        const dedupKey = (claim: { type: string; statement: string }) =>
+          claim.type + ':' + documentFactKey(claim.statement);
+        const seen = new Set(prior.map(dedupKey));
+        const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
+        const coveredPagesSet = new Set<number>();
+        let duplicates = 0;
 
-    for (const spec of draftSpecs) {
-      if (spec.type === 'manual_spot_check') continue;
-      const k = dedupKey(spec);
-      if (seen.has(k)) {
-        duplicates += 1;
-        continue;
-      }
-      const chunk = chunkBySeq.get(spec.chunkSeq);
-      if (!chunk) continue;
-      let chunkTextHash = chunkHashes.get(chunk.seq);
-      if (!chunkTextHash) {
-        chunkTextHash = sha256(chunk.text);
-        chunkHashes.set(chunk.seq, chunkTextHash);
-      }
-      const reference: DocumentClaimSourceRef = Object.freeze({
-        documentId: document.id,
-        documentContentHash: document.contentHash!,
-        parseRevision: document.parseRevision!,
-        chunkSeq: chunk.seq,
-        chunkTextHash,
-        quoteStartByte: spec.quoteStartByte,
-        quoteEndByte: spec.quoteEndByte,
-      });
-      const requestDigest = documentClaimRequestDigest({
-        workspaceId: ctx.workspaceId,
-        companyId,
-        requesterId: ctx.userId,
-        reference,
-        type: spec.type,
-        statement: spec.statement,
-      });
-      seen.add(k);
-      created.push(
-        await this.createDraft(ctx, companyId, documentId, {
-          reference,
-          type: spec.type,
-          statement: spec.statement,
-          requestDigest,
-          provenance: {
-            confidence: spec.confidence,
-            extractionSource: spec.extractionSource,
-            sourceKind: spec.sourceKind,
-            pageNumber: spec.pageNumber,
-            ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
-          },
-        }),
-      );
-      for (const p of spec.pages) coveredPagesSet.add(p);
-    }
+        for (const spec of draftSpecs) {
+          if (spec.type === 'manual_spot_check') continue;
+          const k = dedupKey(spec);
+          if (seen.has(k)) {
+            duplicates += 1;
+            continue;
+          }
+          const chunk = chunkBySeq.get(spec.chunkSeq);
+          if (!chunk) continue;
+          let chunkTextHash = chunkHashes.get(chunk.seq);
+          if (!chunkTextHash) {
+            chunkTextHash = sha256(chunk.text);
+            chunkHashes.set(chunk.seq, chunkTextHash);
+          }
+          const reference: DocumentClaimSourceRef = Object.freeze({
+            documentId: document.id,
+            documentContentHash: document.contentHash!,
+            parseRevision: document.parseRevision!,
+            chunkSeq: chunk.seq,
+            chunkTextHash,
+            quoteStartByte: spec.quoteStartByte,
+            quoteEndByte: spec.quoteEndByte,
+          });
+          const requestDigest = documentClaimRequestDigest({
+            workspaceId: ctx.workspaceId,
+            companyId,
+            requesterId: ctx.userId,
+            reference,
+            type: spec.type,
+            statement: spec.statement,
+          });
+          seen.add(k);
+          created.push(
+            await this.createInTransaction(
+              tx,
+              ctx,
+              companyId,
+              reference,
+              spec.type,
+              spec.statement,
+              requestDigest,
+              {
+                confidence: spec.confidence,
+                extractionSource: spec.extractionSource,
+                sourceKind: spec.sourceKind,
+                pageNumber: spec.pageNumber,
+                ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
+              },
+            ),
+          );
+          for (const p of spec.pages) coveredPagesSet.add(p);
+        }
 
-    return {
-      documentId: document.id,
-      parseRevision: document.parseRevision!,
-      foldedDuplicatesCount: duplicates,
-      coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
-      drafts: created,
-    };
+        let retiredDraftCount = 0;
+        if (typeof retireBefore === 'number' && Number.isSafeInteger(retireBefore) && retireBefore > 1) {
+          retiredDraftCount = await retireSupersededModelDraftsInTransaction(
+            tx,
+            ctx.workspaceId,
+            companyId,
+            documentId,
+            retireBefore,
+          );
+        }
+
+        return {
+          documentId: document.id,
+          parseRevision: document.parseRevision!,
+          foldedDuplicatesCount: duplicates,
+          coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
+          drafts: created,
+          retiredDraftCount,
+        };
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
   }
 
   private parseReference(documentId: string, input: { reference: unknown; type: string; statement: string }): DocumentClaimSourceRef {
@@ -826,7 +947,14 @@ export class SellerDocumentClaimsService {
     });
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
-      verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      verified = verifyDocumentClaimReference({
+        document,
+        chunk,
+        evidenceSnippet: null,
+        reference,
+        context: { workspaceId: ctx.workspaceId, companyId },
+        allowArchivedRevision: false,
+      });
       assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);
@@ -919,7 +1047,14 @@ export class SellerDocumentClaimsService {
     });
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
-      verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      verified = verifyDocumentClaimReference({
+        document,
+        chunk,
+        evidenceSnippet: null,
+        reference,
+        context: { workspaceId: ctx.workspaceId, companyId },
+        allowArchivedRevision: false,
+      });
       assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);

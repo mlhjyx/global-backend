@@ -235,14 +235,38 @@ interface ChunkLike {
   documentId: string;
   seq: number;
   text: string;
+  meta?: unknown;
 }
-/** Server-side re-read of the exact current document/chunk; no client hash or offset trusted. */
+/** Returns true when a chunk row is an archived snapshot preserved for prior-revision APPROVED claims. */
+export function isArchivedSellerDocumentChunk(meta: unknown): boolean {
+  return isRecord(meta) && meta.archived === true;
+}
+/** Returns the parseRevision an archived chunk belongs to, or null if not validly archived. */
+export function archivedSellerDocumentChunkParseRevision(meta: unknown): number | null {
+  if (!isArchivedSellerDocumentChunk(meta)) return null;
+  const raw = (meta as Record<string, unknown>).archivedParseRevision;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 ? raw : null;
+}
+/** Returns the original non-negative seq an archived chunk occupied in its parseRevision, or null if missing. */
+export function archivedSellerDocumentChunkOriginalSeq(meta: unknown): number | null {
+  if (!isArchivedSellerDocumentChunk(meta)) return null;
+  const raw = (meta as Record<string, unknown>).archivedOriginalSeq;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+}
+/** Server-side re-read of the exact current (or archived APPROVED-revision) document/chunk; no client hash or offset trusted. */
 export function verifyDocumentClaimReference(input: {
   document: DocumentLike | null;
   chunk: ChunkLike | null;
   evidenceSnippet: string | null;
   reference: DocumentClaimSourceRef;
   context: { workspaceId: string; companyId: string };
+  /**
+   * Whether an archived prior-revision chunk (same contentHash, seq < 0, parseRevision < document.parseRevision,
+   * meta.archived === true && meta.archivedParseRevision === reference.parseRevision &&
+   * meta.archivedOriginalSeq === reference.chunkSeq) is accepted.
+   * Fail-closed by default (false): ONLY APPROVED claim binding verification explicitly enables this.
+   */
+  allowArchivedRevision?: boolean;
 }): { quote: string; quoteDigest: string; chunkTextHash: string } {
   const { document, chunk, reference, context } = input;
   if (
@@ -254,10 +278,26 @@ export function verifyDocumentClaimReference(input: {
     document.status !== 'ready' ||
     document.deletedAt !== null ||
     document.contentHash !== reference.documentContentHash ||
-    document.parseRevision !== reference.parseRevision ||
-    chunk.documentId !== document.id ||
-    chunk.seq !== reference.chunkSeq
+    document.parseRevision === null ||
+    chunk.documentId !== document.id
   )
+    return fail('DOCUMENT_CLAIM_SOURCE_UNAVAILABLE');
+  const chunkArchived = isArchivedSellerDocumentChunk(chunk.meta);
+  const archivedRev = archivedSellerDocumentChunkParseRevision(chunk.meta);
+  const archivedOrigSeq = archivedSellerDocumentChunkOriginalSeq(chunk.meta);
+  const matchesCurrentRevision =
+    document.parseRevision === reference.parseRevision &&
+    !chunkArchived &&
+    chunk.seq >= 0 &&
+    chunk.seq === reference.chunkSeq;
+  const matchesArchivedRevision =
+    input.allowArchivedRevision === true &&
+    chunkArchived &&
+    chunk.seq < 0 &&
+    reference.parseRevision < document.parseRevision &&
+    archivedRev === reference.parseRevision &&
+    archivedOrigSeq === reference.chunkSeq;
+  if (!matchesCurrentRevision && !matchesArchivedRevision)
     return fail('DOCUMENT_CLAIM_SOURCE_UNAVAILABLE');
   const chunkTextHash = sha(chunk.text);
   if (chunkTextHash !== reference.chunkTextHash) return fail('DOCUMENT_CLAIM_SOURCE_CHANGED');
@@ -390,7 +430,13 @@ export interface ClaimDocumentEvidenceRow {
   bindingSha256: string;
 }
 
-type ClaimBindingCandidate = { id: string; companyId: string; statement: string | null; type: string };
+type ClaimBindingCandidate = {
+  id: string;
+  companyId: string;
+  statement: string | null;
+  type: string;
+  status?: string;
+};
 
 function referenceMatchesClaim(
   reference: ClaimDocumentEvidenceRow,
@@ -433,6 +479,7 @@ function verifyLoadedDocumentClaimBinding(
         quoteEndByte: reference.quoteEndByte,
       },
       context,
+      allowArchivedRevision: claim.status === 'APPROVED',
     });
   } catch {
     return null;
@@ -504,18 +551,39 @@ export async function loadDocumentClaimBindingInTransaction(
   if (typeof claim.statement !== 'string') return null;
   const reference = await tx.claimDocumentEvidence.findUnique({ where: { claimId: claim.id } });
   if (!reference || !referenceMatchesClaim(reference, context, claim)) return null;
-  const [document, chunk, evidence] = await Promise.all([
+  const [document, evidence] = await Promise.all([
     tx.sellerDocument.findFirst({
       where: { id: reference.documentId, workspaceId: context.workspaceId, companyId: context.companyId, deletedAt: null },
     }),
-    tx.sellerDocumentChunk.findFirst({ where: { documentId: reference.documentId, seq: reference.chunkSeq } }),
     tx.evidence.findFirst({ where: { id: reference.evidenceId, claimId: claim.id } }),
   ]);
+  if (!document || !evidence) return null;
+  let chunk: ChunkLike | null = null;
+  if (document.parseRevision === reference.parseRevision) {
+    chunk = await tx.sellerDocumentChunk.findFirst({
+      where: { documentId: reference.documentId, seq: reference.chunkSeq },
+    });
+  } else if (
+    claim.status === 'APPROVED' &&
+    document.parseRevision !== null &&
+    reference.parseRevision < document.parseRevision &&
+    typeof (tx as unknown as { sellerDocumentChunk?: { findMany?: unknown } }).sellerDocumentChunk?.findMany === 'function'
+  ) {
+    const archivedRows = await tx.sellerDocumentChunk.findMany({
+      where: { workspaceId: context.workspaceId, documentId: reference.documentId, seq: { lt: 0 } },
+    });
+    chunk =
+      archivedRows.find(
+        (row) =>
+          archivedSellerDocumentChunkParseRevision(row.meta) === reference.parseRevision &&
+          archivedSellerDocumentChunkOriginalSeq(row.meta) === reference.chunkSeq,
+      ) ?? null;
+  }
   return verifyLoadedDocumentClaimBinding(context, claim, reference, document, chunk, evidence);
 }
 
 /**
- * Constant-query (≤4 findMany) batch verification for document-backed claims inside a transaction.
+ * Constant-query (≤5 findMany) batch verification for document-backed claims inside a transaction.
  * Falls back to single-claim loading only for minimal unit-test mocks lacking findMany delegates.
  */
 export async function loadDocumentClaimBindingsInTransaction(
@@ -547,32 +615,62 @@ export async function loadDocumentClaimBindingsInTransaction(
   const documentIds = [...new Set(candidates.map((ref) => ref.documentId))];
   const evidenceIds = [...new Set(candidates.map((ref) => ref.evidenceId))];
   const candidateClaimIds = [...new Set(candidates.map((ref) => ref.claimId))];
-  const chunkKeyMap = new Map<string, { documentId: string; seq: number }>();
-  for (const ref of candidates) {
-    chunkKeyMap.set(`${ref.documentId}:${ref.chunkSeq}`, { documentId: ref.documentId, seq: ref.chunkSeq });
-  }
-  const [documents, chunks, evidences] = await Promise.all([
+  const [documents, evidences] = await Promise.all([
     tx.sellerDocument.findMany({
       where: { id: { in: documentIds }, workspaceId: context.workspaceId, companyId: context.companyId, deletedAt: null },
-    }),
-    tx.sellerDocumentChunk.findMany({
-      where: { workspaceId: context.workspaceId, OR: [...chunkKeyMap.values()] },
     }),
     tx.evidence.findMany({
       where: { id: { in: evidenceIds }, claimId: { in: candidateClaimIds } },
     }),
   ]);
   const docById = new Map(documents.map((doc) => [doc.id, doc]));
-  const chunkByKey = new Map(chunks.map((chunk) => [`${chunk.documentId}:${chunk.seq}`, chunk]));
+  const activeChunkKeyMap = new Map<string, { documentId: string; seq: number }>();
+  const archivedDocIdSet = new Set<string>();
+  for (const ref of candidates) {
+    const doc = docById.get(ref.documentId);
+    if (!doc || doc.parseRevision === null) continue;
+    const claim = claimById.get(ref.claimId)!;
+    if (ref.parseRevision === doc.parseRevision) {
+      activeChunkKeyMap.set(`${ref.documentId}:${ref.chunkSeq}`, { documentId: ref.documentId, seq: ref.chunkSeq });
+    } else if (claim.status === 'APPROVED' && ref.parseRevision < doc.parseRevision) {
+      archivedDocIdSet.add(ref.documentId);
+    }
+  }
+  const [activeChunks, archivedChunks] = await Promise.all([
+    activeChunkKeyMap.size > 0
+      ? tx.sellerDocumentChunk.findMany({
+          where: { workspaceId: context.workspaceId, OR: [...activeChunkKeyMap.values()] },
+        })
+      : Promise.resolve([]),
+    archivedDocIdSet.size > 0
+      ? tx.sellerDocumentChunk.findMany({
+          where: { workspaceId: context.workspaceId, documentId: { in: [...archivedDocIdSet] }, seq: { lt: 0 } },
+        })
+      : Promise.resolve([]),
+  ]);
+  const activeChunkByKey = new Map(activeChunks.map((chunk) => [`${chunk.documentId}:${chunk.seq}`, chunk]));
+  const archivedChunkByKey = new Map<string, (typeof archivedChunks)[number]>();
+  for (const chunk of archivedChunks) {
+    const rev = archivedSellerDocumentChunkParseRevision(chunk.meta);
+    const origSeq = archivedSellerDocumentChunkOriginalSeq(chunk.meta);
+    if (rev !== null && origSeq !== null) {
+      archivedChunkByKey.set(`${chunk.documentId}:${rev}:${origSeq}`, chunk);
+    }
+  }
   const evidenceByKey = new Map(evidences.map((ev) => [`${ev.id}:${ev.claimId}`, ev]));
   for (const ref of candidates) {
     const claim = claimById.get(ref.claimId)!;
+    const doc = docById.get(ref.documentId);
+    const chunk =
+      doc && doc.parseRevision !== null && ref.parseRevision < doc.parseRevision
+        ? archivedChunkByKey.get(`${ref.documentId}:${ref.parseRevision}:${ref.chunkSeq}`)
+        : activeChunkByKey.get(`${ref.documentId}:${ref.chunkSeq}`);
     const binding = verifyLoadedDocumentClaimBinding(
       context,
       claim,
       ref,
-      docById.get(ref.documentId),
-      chunkByKey.get(`${ref.documentId}:${ref.chunkSeq}`),
+      doc,
+      chunk,
       evidenceByKey.get(`${ref.evidenceId}:${claim.id}`),
     );
     if (binding) out.set(claim.id, binding);
@@ -623,6 +721,7 @@ export async function effectiveApprovedClaimsInTransaction(
       companyId: true,
       type: true,
       statement: true,
+      status: true,
       version: true,
       validUntil: true,
       createdAt: true,
@@ -677,6 +776,7 @@ const DEPENDENCY_RECHECK_SELECT = {
   originKey: true,
   statement: true,
   type: true,
+  status: true,
   version: true,
   validUntil: true,
   verifiedBy: true,
@@ -777,7 +877,7 @@ export async function documentReferencedClaimIds(
 export async function currentDocumentClaimDependencies(
   tx: Prisma.TransactionClient,
   context: { workspaceId: string; companyId: string },
-  claims: ReadonlyArray<{ id: string; workspaceId: string; companyId: string; sourceId: string | null; originKey: string | null; statement: string | null; type: string; version: number; validUntil: Date | null; verifiedBy: string | null; verifiedAt: Date | null; verificationMethod: string | null; verificationProof: unknown }>,
+  claims: ReadonlyArray<{ id: string; workspaceId: string; companyId: string; sourceId: string | null; originKey: string | null; statement: string | null; type: string; status?: string; version: number; validUntil: Date | null; verifiedBy: string | null; verifiedAt: Date | null; verificationMethod: string | null; verificationProof: unknown }>,
 ): Promise<ReadonlyMap<string, DocumentClaimDependency>> {
   const referenced = await documentReferencedClaimIds(tx, context, claims.map((claim) => claim.id));
   const nowMs = Date.now();
