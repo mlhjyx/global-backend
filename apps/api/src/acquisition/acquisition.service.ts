@@ -166,7 +166,7 @@ export class AcquisitionService {
     await lockMonitoredSource(database, sourceId);
     const now = new Date();
     const url = monitoredSourceUrl(source);
-    const retention = await resolveSourceEntityRetention(database, url ? new URL(url).hostname : null);
+    const retention = await resolveSourceEntityRetention(database, url ? new URL(url).hostname : null, now);
     // Serialize comparison and contact writes with DSR, including when a row is removed.
     const observingContacts = source.providerKey === 'trade_fair'
       && cleaned.some((entity) => Object.values(entity.contact).some(Boolean));
@@ -248,7 +248,7 @@ export class AcquisitionService {
       if (previous && !contact.comparisonCandidates.some((value) => value.split(':')[2] === previous.split(':')[2])) {
         throw new Error('SOURCE_ENTITY_CONTACT_COMPARISON_KEY_UNAVAILABLE');
       }
-      const written = await putSourceContact(database, id, contact, now, new Date(now.getTime() + retention.contacts));
+      const written = await putSourceContact(database, id, contact, now, retention.contacts);
       const priorEntity = existingByExt.get(externalId);
       if (written && priorEntity && !priorEntity.withdrawnAt &&
           (previous === undefined || !contact.comparisonCandidates.includes(previous))) {
@@ -258,7 +258,7 @@ export class AcquisitionService {
     }
     if (changes.length) await database.sourceEntityChange.createMany({
       data: changes.map((change) => ({
-        ...change, createdAt: now, expiresAt: new Date(now.getTime() + retention.events),
+        ...change, createdAt: now, expiresAt: retention.events,
       })),
     });
     const companyUpdates = new Set(toUpdate.map(({ id }) => id));

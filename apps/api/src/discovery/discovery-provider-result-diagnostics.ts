@@ -128,7 +128,7 @@ export async function writeDiscoveryProviderResults(
       console.warn(`[discovery-provider-results] capture limit query=${query.queryOrdinal} items=${observations.length}`);
     }
     const scope = { workspaceId: query.workspaceId, runId: query.runId, queryOrdinal: query.queryOrdinal, providerKey };
-    const expiry = capturedAt.getTime() + (providerKey === 'google_places' ? 1 : 14) * DAY_MS;
+    const expiry = capturedAt.getTime() + 14 * DAY_MS;
     const parent = await tx.discoveryProviderResultCapture.createMany({
       data: {
         ...scope,
@@ -180,10 +180,8 @@ export async function writeDiscoveryProviderResults(
         ruleCode: registryRule,
         rawRecordId: disposition?.rawRecordId ?? null,
         rawInserted: disposition?.rawInserted ?? false,
-        // Supplemental public-web results can derive from Google Places.
         expiresAt: new Date(Math.min(
           expiry,
-          item.requestSource === 'supplementary' ? capturedAt.getTime() + DAY_MS : expiry,
           disposition?.expiresAt?.getTime() ?? expiry,
           facts ? capturedAt.getTime() + facts.retentionDays * DAY_MS : expiry,
         )),

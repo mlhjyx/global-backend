@@ -1,3 +1,4 @@
+import { PLACE_DETAIL_KEYS, validPlaceDetails } from './google-place-details';
 import { REGISTRY_FRAME_KEYS, registryFrameContract } from "../registry/raw-contract";
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { createHash } from "node:crypto";
@@ -1259,22 +1260,19 @@ function normalizeCompaniesHouseRegistryAttributes(input: RawJsonRecord): RawJso
 }
 
 function normalizeGooglePlacesAttributes(input: RawJsonRecord): RawJsonRecord | null {
-  // Google Maps Terms §3.2.3：只保留 place_id 与内部 source_class，拒绝地址/电话/评论等 Places 内容。
   if (!exactKeys(input, ["google_places"])) return null;
   const gp = record(input.google_places);
   if (
     !gp ||
-    !exactKeys(gp, ["place_id", "source_class"]) ||
+    !keysWithin(gp, ["place_id", "source_class", ...PLACE_DETAIL_KEYS]) ||
+    !validPlaceDetails(gp) ||
     typeof gp.place_id !== "string" ||
     gp.source_class !== "industry_data"
   ) {
     return null;
   }
   return {
-    google_places: {
-      place_id: gp.place_id,
-      source_class: gp.source_class,
-    },
+    google_places: gp,
   };
 }
 

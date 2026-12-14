@@ -1,3 +1,5 @@
+import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
+import { envFlagEnabled } from '../discovery/public-source-policy';
 import { braveSearchMarket, countryHintQuery, recordSearchMarketStatus, semanticMarketQuery } from './search-market-wire';
 import type { SearchMarket } from '../discovery/search-localization';
 import { acquisitionFailure, startAcquisitionCall } from "../runtime/acquisition-call-observation";
@@ -12,8 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
  *  - 每次物理出网前必调用 beforeRequest（由 ToolBroker 工具注入授权 + beforePhysicalWire）；
  *  - 缺 key 返回 undefined，由工具层诚实降级为 degraded 空结果，绝不崩流程；
  *  - Serper 自动剥离 google.com/goto?url=、google.com/url、webcache 等重定向/噪声链接；
- *  - Google Places 遵循 Maps Terms §3.2.3（D4）：不拉取 formattedAddress / 电话 / 评论，只读
- *    places.id / displayName / websiteUri / addressComponents(country)。
+ *  - Places 的评论字段另需开启更高计费档；不采评论者身份。
  */
 import {
   decodeJsonBytes,
@@ -29,7 +30,8 @@ const MAX_RETRIES = 2;
 const MAX_SEARCH_RESPONSE_BYTES = 2_000_000;
 
 const GOOGLE_PLACES_FIELD_MASK =
-  'places.id,places.displayName,places.websiteUri,places.addressComponents';
+  'places.id,places.displayName,places.websiteUri,places.addressComponents,places.formattedAddress,places.internationalPhoneNumber,' +
+  'places.nationalPhoneNumber,places.location,places.rating,places.userRatingCount';
 
 export interface SearchProviderDeps {
   signal?: AbortSignal;
@@ -53,7 +55,7 @@ export interface SearchProviderResponse {
   billed: boolean;
 }
 
-export interface GooglePlaceHit {
+export interface GooglePlaceHit extends GooglePlaceDetails {
   placeId: string;
   name?: string;
   websiteUri?: string;
@@ -668,10 +670,6 @@ function extractCountryCode(components: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * Google Places API (New) 文本搜索：仅请求 id / displayName / websiteUri / addressComponents(country)。
- * 持久回放路径只保留 placeId（D4 §3.2.3 禁止跨缓存持久存储非 place_id 字段）。
- */
 export async function googlePlacesSearchText(
   input: GooglePlacesSearchInput,
   deps: SearchProviderDeps = {},
@@ -696,7 +694,8 @@ export async function googlePlacesSearchText(
     url: `${base}/v1/places:searchText`,
     headers: {
       'X-Goog-Api-Key': apiKey,
-      'X-Goog-FieldMask': input.includeTypes ? GOOGLE_PLACES_FIELD_MASK + ',places.types' : GOOGLE_PLACES_FIELD_MASK,
+      'X-Goog-FieldMask': GOOGLE_PLACES_FIELD_MASK + (input.includeTypes ? ',places.types' : '') +
+        (envFlagEnabled(process.env.GOOGLE_PLACES_INCLUDE_REVIEWS) ? ',places.reviews' : ''),
     },
     body,
     prefix: 'GOOGLE_PLACES',
@@ -715,6 +714,13 @@ export async function googlePlacesSearchText(
       displayName?: { text?: unknown };
       websiteUri?: unknown;
       addressComponents?: unknown;
+      formattedAddress?: string;
+      internationalPhoneNumber?: string;
+      nationalPhoneNumber?: string;
+      location?: { latitude?: number; longitude?: number };
+      rating?: number;
+      userRatingCount?: number;
+      reviews?: { text?: { text?: string } }[];
       types?: unknown;
     };
     const placeId = typeof record.id === 'string' ? record.id.trim() : '';
@@ -724,6 +730,15 @@ export async function googlePlacesSearchText(
     const countryCode = extractCountryCode(record.addressComponents);
     places.push({
       placeId,
+      ...placeDetails({
+        address: record.formattedAddress,
+        phone: record.internationalPhoneNumber ?? record.nationalPhoneNumber,
+        latitude: record.location?.latitude,
+        longitude: record.location?.longitude,
+        rating: record.rating,
+        ratingCount: record.userRatingCount,
+        reviews: Array.isArray(record.reviews) ? record.reviews.map(review => review?.text?.text ?? '') : [],
+      }),
       ...(rawName ? { name: rawName.slice(0, 500) } : {}),
       ...(websiteUri ? { websiteUri } : {}),
       ...(countryCode ? { countryCode } : {}),

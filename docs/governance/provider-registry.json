@@ -517,7 +517,7 @@
       "source_classes": [
         "industry_data"
       ],
-      "purpose": "Discover B2B companies (such as solar PV installers, EPC contractors, and electrical distributors) via Google Maps Places API (New) Text Search by target-country key cities and localized industry categories. Admits only merchant entities with a valid first-party website so downstream website_profile crawls the company's own site as the authoritative fact source.",
+      "purpose": "Discover B2B companies (such as solar PV installers, EPC contractors, and electrical distributors) via Google Maps Places API (New) Text Search by target-country key cities and localized industry categories. Merchant identity uses the place ID even if there is no first-party website. Verify the website when available.",
       "taxonomy": [
         "target-country key cities",
         "localized industry category",
@@ -525,10 +525,10 @@
         "first-party website domain"
       ],
       "license": {
-        "classification": "GOOGLE_MAPS_PLACE_ID_ONLY",
-        "note": "Google Maps Platform Terms of Service §3.2.3 prohibits long-term caching/storage of Places content (displayName, address, phone, ratings, reviews) and allows indefinite retention of place_id only. FieldMask excludes reviews, ratings, phones, and street addresses; durable replay retains placeId only; raw_source_record enforces retentionDays=1 while downstream website_profile establishes company facts from the official website. source_compliance_matrix row stays unapproved until ops/legal sign-off."
+        "classification": "GOOGLE_MAPS_PLACES",
+        "note": "Places content is subject to Google Maps terms. Verify storage rights before activation. Raw defaults to 365 days. Reviews require a separate higher-tier request option. Reviewer identities are excluded."
       },
-      "personal_data_class": "COMPANY_ONLY",
+      "personal_data_class": "RESTRICTED_POSSIBLE",
       "default_enablement": "DISABLED",
       "call_gates": [
         "data_provider_status",
