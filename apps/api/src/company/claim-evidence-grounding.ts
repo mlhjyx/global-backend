@@ -7,6 +7,13 @@
  *    保留等价 SI 换算、双语单位等价、表头/单位列/单位子行、章节标题下无型号句及定性事实，避免一刀切误杀。
  */
 
+import {
+  extractFlatTabularLineQuantities,
+  verifyFlatSeparatedHeaderTable,
+  type FlatLineQuantityDeps,
+  type FlatTableVerifyDeps,
+} from './flat-table-grounding';
+
 export interface NormalizedQuantity {
   readonly dimension: string;
   readonly value: number;
@@ -16,6 +23,7 @@ export interface NormalizedQuantity {
 interface QuantityMatch extends NormalizedQuantity {
   readonly start: number;
   readonly end: number;
+  readonly factor: number;
 }
 
 interface BareNumberMatch {
@@ -36,7 +44,7 @@ const THOUSANDS_SPACE_CLASS = '[ \\u00A0\\u2007\\u2009\\u202F]';
 const THOUSANDS_SPACE_CHAR_RE = /^[ \u00A0\u2007\u2009\u202F]$/u;
 const THOUSANDS_SPACE_GLOBAL_RE = /[ \u00A0\u2007\u2009\u202F]/gu;
 const CLASSIFIER_WORD_BEFORE_NUM_RE =
-  /(?:^|[^A-Za-z0-9])(?:pn|dn|ip|ik|ul|en|gb|iso|iec|din|astm|sae|nema|awg|tier|phase|class|stage|type|grade|level|mode|group|zone|model|series|gen|step|table|fig\.?|figure|page|section|chapter|part|item|no\.?|ver\.?|rev\.?|mk)\s+$/iu;
+  /(?:^|[^A-Za-z0-9])(?:pn|dn|ip|ik|ul|en|gb|iso|iec|din|astm|sae|nema|awg|tier|phase|class|stage|type|grade|level|mode|group|zone|model|series|gen|step|table|fig\.?|figure|drawing|dwg\.?|detail|sheet|note|ref\.?|pin|port|channel|slot|pos\.?|case|page|section|chapter|part|item|no\.?|ver\.?|rev\.?|mk)\s+$/iu;
 
 function isModelNumber(text: string, start: number): boolean {
   return start >= 2 && text[start - 1] === '-' && ASCII_ALNUM_RE.test(text[start - 2]!);
@@ -115,7 +123,7 @@ export function hasValidQuoteBoundaries(
     if ((prevChar === '.' || prevChar === ',') && ASCII_DIGIT_RE.test(prevPrevChar)) {
       return false;
     }
-    if (prevChar === '-' || prevChar === '−') {
+    if (prevChar === '-' || prevChar === '−' || (prevChar === '–' && !ASCII_ALNUM_RE.test(prevPrevChar))) {
       return false;
     }
     // 防止从空格千分位数字中间截断（如 "1 500 W" 被截为 "500 W"）
@@ -155,7 +163,24 @@ export function hasValidQuoteBoundaries(
  * 键按正则匹配时先长后短排列。
  */
 const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
-  // 温度系数（必须在 % 和 °C 之前）
+  // 温度系数 / 传感器分辨率与热阻（必须在 %、°C 和 mg 之前）
+  ['%RH/year', { dimension: 'humidity_drift', factor: 1, requiresUnitInEvidence: true }],
+  ['%RH/yr', { dimension: 'humidity_drift', factor: 1, requiresUnitInEvidence: true }],
+  ['%RH', { dimension: 'humidity_rh', factor: 1, requiresUnitInEvidence: true }],
+  ['%rh', { dimension: 'humidity_rh', factor: 1, requiresUnitInEvidence: true }],
+  ['°C/bit', { dimension: 'temp_res', factor: 1, requiresUnitInEvidence: true }],
+  ['℃/bit', { dimension: 'temp_res', factor: 1, requiresUnitInEvidence: true }],
+  ['°C/WATT', { dimension: 'thermal_res', factor: 1, requiresUnitInEvidence: true }],
+  ['°C/W', { dimension: 'thermal_res', factor: 1, requiresUnitInEvidence: true }],
+  ['℃/W', { dimension: 'thermal_res', factor: 1, requiresUnitInEvidence: true }],
+  ['mg/°C', { dimension: 'accel_temp_drift', factor: 1, requiresUnitInEvidence: true }],
+  ['mg/℃', { dimension: 'accel_temp_drift', factor: 1, requiresUnitInEvidence: true }],
+  ['mg/LSB', { dimension: 'accel_sens', factor: 1, requiresUnitInEvidence: true }],
+  ['mdps/LSB', { dimension: 'gyro_sens', factor: 1, requiresUnitInEvidence: true }],
+  ['LSB/°C', { dimension: 'temp_sens', factor: 1, requiresUnitInEvidence: true }],
+  ['LSB/℃', { dimension: 'temp_sens', factor: 1, requiresUnitInEvidence: true }],
+  ['m°C/V', { dimension: 'temp_psrr', factor: 1, requiresUnitInEvidence: true }],
+  ['Pa/K', { dimension: 'pressure_temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   ['%/°C', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   ['%/℃', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   ['%/K', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
@@ -196,6 +221,8 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['gpm', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
   ['CFM', { dimension: 'flow_cfm', factor: 1, requiresUnitInEvidence: true }],
   ['cfm', { dimension: 'flow_cfm', factor: 1, requiresUnitInEvidence: true }],
+  ['dps', { dimension: 'angular_rate', factor: 1, requiresUnitInEvidence: true }],
+  ['°/s', { dimension: 'angular_rate', factor: 1, requiresUnitInEvidence: true }],
   ['min⁻¹', { dimension: 'speed', factor: 1, requiresUnitInEvidence: true }],
   ['r/min', { dimension: 'speed', factor: 1, requiresUnitInEvidence: true }],
   ['1/min', { dimension: 'speed', factor: 1, requiresUnitInEvidence: true }],
@@ -239,6 +266,10 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['KW', { dimension: 'power', factor: 1e3, requiresUnitInEvidence: true }],
   ['mW', { dimension: 'power', factor: 1e-3, requiresUnitInEvidence: true }],
   ['Wp', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
+  ['Watts', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
+  ['Watt', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
+  ['watts', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
+  ['watt', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
   ['W', { dimension: 'power', factor: 1, requiresUnitInEvidence: true }],
   ['吉瓦', { dimension: 'power', factor: 1e9, requiresUnitInEvidence: true }],
   ['兆瓦', { dimension: 'power', factor: 1e6, requiresUnitInEvidence: true }],
@@ -249,6 +280,10 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['mAh', { dimension: 'charge', factor: 1e-3, requiresUnitInEvidence: true }],
   ['Ah', { dimension: 'charge', factor: 1, requiresUnitInEvidence: true }],
   ['AH', { dimension: 'charge', factor: 1, requiresUnitInEvidence: true }],
+  ['mVp-p', { dimension: 'voltage', factor: 1e-3, requiresUnitInEvidence: true }],
+  ['mVpp', { dimension: 'voltage', factor: 1e-3, requiresUnitInEvidence: true }],
+  ['VRMS', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
+  ['Vrms', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['VAC', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['VDC', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['Vac', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
@@ -256,6 +291,10 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['kV', { dimension: 'voltage', factor: 1e3, requiresUnitInEvidence: true }],
   ['KV', { dimension: 'voltage', factor: 1e3, requiresUnitInEvidence: true }],
   ['mV', { dimension: 'voltage', factor: 1e-3, requiresUnitInEvidence: true }],
+  ['Volts', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
+  ['Volt', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
+  ['volts', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
+  ['volt', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['V', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['伏', { dimension: 'voltage', factor: 1, requiresUnitInEvidence: true }],
   ['kA', { dimension: 'current', factor: 1e3, requiresUnitInEvidence: true }],
@@ -263,6 +302,10 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['µA', { dimension: 'current', factor: 1e-6, requiresUnitInEvidence: true }],
   ['μA', { dimension: 'current', factor: 1e-6, requiresUnitInEvidence: true }],
   ['uA', { dimension: 'current', factor: 1e-6, requiresUnitInEvidence: true }],
+  ['Amps', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
+  ['Amp', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
+  ['amps', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
+  ['amp', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
   ['A', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
   ['安培', { dimension: 'current', factor: 1, requiresUnitInEvidence: true }],
   // 压力
@@ -312,6 +355,7 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['GHz', { dimension: 'frequency', factor: 1e9, requiresUnitInEvidence: true }],
   ['MHz', { dimension: 'frequency', factor: 1e6, requiresUnitInEvidence: true }],
   ['kHz', { dimension: 'frequency', factor: 1e3, requiresUnitInEvidence: true }],
+  ['KHz', { dimension: 'frequency', factor: 1e3, requiresUnitInEvidence: true }],
   ['Hz', { dimension: 'frequency', factor: 1, requiresUnitInEvidence: true }],
   // 体积（必须在面积/长度之前，且不放单字母 L 避免误识型号后缀）
   ['m³', { dimension: 'volume', factor: 1e3, requiresUnitInEvidence: true }],
@@ -353,6 +397,10 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['μm', { dimension: 'length', factor: 1e-6, requiresUnitInEvidence: true }],
   ['um', { dimension: 'length', factor: 1e-6, requiresUnitInEvidence: true }],
   ['nm', { dimension: 'length', factor: 1e-9, requiresUnitInEvidence: true }],
+  ['meters', { dimension: 'length', factor: 1, requiresUnitInEvidence: true }],
+  ['meter', { dimension: 'length', factor: 1, requiresUnitInEvidence: true }],
+  ['metres', { dimension: 'length', factor: 1, requiresUnitInEvidence: true }],
+  ['metre', { dimension: 'length', factor: 1, requiresUnitInEvidence: true }],
   ['m', { dimension: 'length', factor: 1, requiresUnitInEvidence: true }],
   ['毫米', { dimension: 'length', factor: 1e-3, requiresUnitInEvidence: true }],
   ['厘米', { dimension: 'length', factor: 1e-2, requiresUnitInEvidence: true }],
@@ -376,6 +424,8 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['公斤', { dimension: 'mass', factor: 1e3, requiresUnitInEvidence: true }],
   ['克', { dimension: 'mass', factor: 1, requiresUnitInEvidence: true }],
   // 温度 / 百分比
+  ['m°C', { dimension: 'temperature', factor: 1e-3, requiresUnitInEvidence: true }],
+  ['m℃', { dimension: 'temperature', factor: 1e-3, requiresUnitInEvidence: true }],
   ['°C', { dimension: 'temperature', factor: 1, requiresUnitInEvidence: true }],
   ['℃', { dimension: 'temperature', factor: 1, requiresUnitInEvidence: true }],
   ['°F', { dimension: 'temperature_f', factor: 1, requiresUnitInEvidence: true }],
@@ -437,6 +487,7 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   // 循环寿命
   ['lines', { dimension: 'line_count', factor: 1, requiresUnitInEvidence: true }],
   ['条线', { dimension: 'line_count', factor: 1, requiresUnitInEvidence: true }],
+  ['线', { dimension: 'line_count', factor: 1, requiresUnitInEvidence: true }],
   ['cycles', { dimension: 'cycle_count', factor: 1, requiresUnitInEvidence: true }],
   ['cycle', { dimension: 'cycle_count', factor: 1, requiresUnitInEvidence: true }],
   // 商业计数单位（允许匹配原句中的无单位同值数字，例如 MOQ: 100 -> 100 pcs）
@@ -464,22 +515,37 @@ const UNIT_PATTERN = [...UNIT_SPECS]
   .sort((a, b) => b[0].length - a[0].length)
   .map(([token]) => escapeRegex(token))
   .join('|');
-const COMMA_GROUPED_INT = '\\d{1,3}(?:,\\d{3})+(?!\\d)';
+const COMMA_GROUPED_INT = '[1-9]\\d{0,2}(?:,\\d{3})+(?!\\d)';
+const ZERO_COMMA_DEC = '0,\\d{1,6}(?!\\d)';
 const DOT_MULTI_GROUPED_INT = '[1-9]\\d{0,2}(?:\\.\\d{3}){2,}(?!\\d)';
 const DOT_EU_DEC_GROUPED_INT = '[1-9]\\d{0,2}(?:\\.\\d{3})+,\\d+(?!\\d)';
 const SPACE_GROUPED_INT = `[1-9]\\d{0,2}(?:${THOUSANDS_SPACE_CLASS}\\d{3})+(?!\\d)`;
-const NUM_CORE = `(?:${DOT_EU_DEC_GROUPED_INT}|${DOT_MULTI_GROUPED_INT}|${COMMA_GROUPED_INT}(?:\\.\\d+)?|${SPACE_GROUPED_INT}(?:[.,]\\d+)?|\\d+(?:\\.\\d+|,\\d{1,2}(?!\\d))?)(?:[万亿])?`;
-const RANGE_CONNECTOR = '(?:~|–|—|to|(?<=\\s)(?:a|à|bis)(?=\\s)|至|到|×|x|\\*|(?<!-)-(?!-)|\\/(?=\\s*\\d{2,})|(?<=\\s)\\/(?=\\s))';
+const NUM_CORE = `(?:${DOT_EU_DEC_GROUPED_INT}|${DOT_MULTI_GROUPED_INT}|${COMMA_GROUPED_INT}(?:\\.\\d+)?|${SPACE_GROUPED_INT}(?:[.,]\\d+)?|${ZERO_COMMA_DEC}|\\d+(?:\\.\\d+|,\\d{1,2}(?!\\d))?)(?:[万亿])?`;
+const RANGE_CONNECTOR = '(?:~|–|—|…+\\.?|\\.\\.(?:\\.)?|\\.\\s+\\.\\s+\\.|to|(?<=\\s)(?:a|à|bis)(?=\\s)|至|到|×|x|\\\\?\\*|(?<!-)-(?!-)|\\/(?=\\s*\\d{2,})|(?<=\\s)\\/(?=\\s))';
 const GLUED_METRIC_UNIT = '(?:mm²|cm²|m²|mm³|cm³|m³|mm|cm|µm|μm|nm)';
 const RANGE_CHAIN_RE = new RegExp(
-  `(?:(?<![A-Za-z0-9.,])|(?<=${GLUED_METRIC_UNIT}))(?:([-−+±])?(${NUM_CORE})(?:\\s*${RANGE_CONNECTOR}\\s*([-−+])?(${NUM_CORE}))?(?:\\s*[×x*/]\\s*(${NUM_CORE}))?)(?:\\+\\s+|\\s*|-(?=(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|tons?|tonnes?|pieces?|units?|sets?)\\b))(${UNIT_PATTERN})(?![\\p{Script=Latin}°℃%²³]|\\d(?!\\d*(?:[.,]\\d+)?\\s*${GLUED_METRIC_UNIT}))`,
+  `(?:(?<![A-Za-z0-9.,])|(?<=${GLUED_METRIC_UNIT}))(?:([-−–+±])?(${NUM_CORE})(?:\\s*${RANGE_CONNECTOR}\\s*([-−–+])?(${NUM_CORE}))?(?:\\s*(?:[×x/]|\\\\?\\*)\\s*(${NUM_CORE}))?)(?:\\+\\s+|\\s*|-(?=(?:Hz|kHz|MHz|years?|yrs?|months?|weeks?|days?|hours?|hrs?|tons?|tonnes?|pieces?|units?|sets?)\\b))(${UNIT_PATTERN})(?![\\p{Script=Latin}°℃%²³]|\\d(?!\\d*(?:[.,]\\d+)?\\s*${GLUED_METRIC_UNIT}))`,
   'gu',
 );
 
 const BARE_SIGNED_NUMBER_RE = new RegExp(
-  `(?<![A-Za-z0-9.,])([-−+±])?(${NUM_CORE})(?![A-Za-z0-9])(?![.,]\\d)`,
+  `(?<![A-Za-z0-9.,])([-−–+±])?(${NUM_CORE})(?![A-Za-z0-9])(?![.,]\\d)`,
   'gu',
 );
+
+const PREFIX_COUNT_METRIC_RE = new RegExp(
+  `\\b(line\\s+counts?|cycle\\s+counts?)\\b[ \\t]*(?:(?:from|of|is|are|[:：=])[ \\t]*)?(?:([-−–+±])?(${NUM_CORE})(?:[ \\t]*${RANGE_CONNECTOR}[ \\t]*([-−–+])?(${NUM_CORE}))?)`,
+  'giu',
+);
+
+const EURO_DECIMAL_LANG_RE =
+  /[äöüßÄÖÜ]|\b(?:Breite|Länge|Laenge|Höhe|Hoehe|Tiefe|Durchmesser|Gewicht|Genauigkeit|Toleranz|Messbereich|Auflösung|Teilung|Steigung|Leistung|Spannung|Strom|Drehzahl|Temperatur|Druck|Klasse|Bereich|Abmessung|Präzision|Ausführung|largeur|longueur|hauteur|diamètre|précision|poids)\b/iu;
+const UNAMBIGUOUS_COMMA_DEC_RE = /(?:^|[^\d,])(?:0,\d+|\d+,\d{1,2})(?!\d)/u;
+
+function isEuropeanDecimalCommaContext(sample: string): boolean {
+  if (/\d\.\d/u.test(sample)) return false;
+  return UNAMBIGUOUS_COMMA_DEC_RE.test(sample) || EURO_DECIMAL_LANG_RE.test(sample);
+}
 
 const EU_DECIMAL_COMMA_RE = /\d,\d{1,2}(?!\d)/u;
 const ENGLISH_DECIMAL_DOT_RE = /\d\.(?:\d{1,2}|\d{4,})(?!\d)/u;
@@ -510,6 +576,7 @@ function parseNumberCore(
   sign: string | undefined,
   text: string,
   matchIndex: number,
+  euroDecimalComma = false,
   euDotThousands = false,
 ): number | null {
   let multiplier = 1;
@@ -523,6 +590,10 @@ function parseNumberCore(
   }
   const hasSpaceGrouping = THOUSANDS_SPACE_GLOBAL_RE.test(digits);
   THOUSANDS_SPACE_GLOBAL_RE.lastIndex = 0;
+  const isCommaDecimal =
+    /^0,\d+$/u.test(digits) ||
+    /^\d+,\d{1,2}$/u.test(digits) ||
+    (euroDecimalComma && /^[1-9]\d{0,2},\d{3}$/u.test(digits));
   let cleaned: string;
   if (/^[1-9]\d{0,2}(?:\.\d{3})+,\d+$/u.test(digits)) {
     cleaned = digits.replace(/\./gu, '').replace(/,/gu, '.');
@@ -530,7 +601,7 @@ function parseNumberCore(
     cleaned = digits.replace(/\./gu, '');
   } else if (/^[1-9]\d{0,2}\.\d{3}$/u.test(digits) && euDotThousands) {
     cleaned = digits.replace(/\./gu, '');
-  } else if (hasSpaceGrouping || /^\d+,\d{1,2}$/u.test(digits)) {
+  } else if (hasSpaceGrouping || isCommaDecimal) {
     cleaned = digits.replace(THOUSANDS_SPACE_GLOBAL_RE, '').replace(/,/gu, '.');
   } else {
     cleaned = digits.replace(/,/gu, '');
@@ -538,7 +609,7 @@ function parseNumberCore(
   const n = Number(cleaned);
   if (!Number.isFinite(n)) return null;
   let negative = false;
-  if (sign === '-' || sign === '−') {
+  if (sign === '-' || sign === '−' || sign === '–') {
     const beforeSign = matchIndex > 0 ? text[matchIndex - 1] : '';
     negative = !ASCII_ALNUM_RE.test(beforeSign);
   }
@@ -552,8 +623,9 @@ function findFirstSpaceSeparatorIndex(core: string): number {
   return -1;
 }
 
-function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
+function extractQuantitiesWithSpans(text: string, contextText?: string): QuantityMatch[] {
   const out: QuantityMatch[] = [];
+  const euroComma = isEuropeanDecimalCommaContext(contextText ?? text);
   RANGE_CHAIN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = RANGE_CHAIN_RE.exec(text)) !== null) {
@@ -593,28 +665,76 @@ function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
 
     const start = m.index;
     const end = m.index + m[0].length;
-    const v1 = parseNumberCore(core1, sign, text, m.index, isProvenEuSingleDotThousands(core1, text, spec));
+    // "3 × 16 A" / "3 x 400 VAC" 中的前置 "3 ×" 表示相数或数量倍率，仅长度量纲（如 63*125.2*113.5mm）允许向乘数左端分发单位
+    const afterCore1 = (sign?.length ?? 0) + core1.length;
+    const m4Pos = m[4] ? m[0].indexOf(m[4], afterCore1) : -1;
+    const between12 = m4Pos >= afterCore1 ? m[0].slice(afterCore1, m4Pos).replace(/[-−–+]\s*$/u, '') : '';
+    const isNonLengthMultiplierPrefix =
+      Boolean(m[4]) &&
+      spec.dimension !== 'length' &&
+      /^\s*(?:[×x]|\\?\*)\s*$/u.test(between12);
+    const v1 = isNonLengthMultiplierPrefix
+      ? null
+      : parseNumberCore(core1, sign, text, m.index, euroComma, isProvenEuSingleDotThousands(core1, text, spec));
     if (v1 !== null) {
       // 跳过中文公元年份（如 1812年、2012年、2026年），避免误当成 1812/2012 年质保/年限时长
       const isChineseCalendarYear =
         unitToken === '年' && !m[4] && Number.isInteger(v1) && v1 >= 1500 && v1 <= 2099;
       if (!isChineseCalendarYear) {
-        out.push({ dimension: spec.dimension, value: v1 * spec.factor, raw: m[0], start, end });
+        out.push({ dimension: spec.dimension, value: v1 * spec.factor, raw: m[0], start, end, factor: spec.factor });
       }
     }
     if (m[4]) {
       // 第二个数若是 -40 ~ -10 形式，保留紧邻的负号；若是 500-600 形式，横杠已被消费为连接符故 m[3] 为空
       const secondSign = m[3];
-      const secondNeg = secondSign === '-' || secondSign === '−';
-      const v2 = parseNumberCore(m[4], secondNeg ? '-' : undefined, ' ' + m[4], 1, isProvenEuSingleDotThousands(m[4], text, spec));
+      const secondNeg = secondSign === '-' || secondSign === '−' || secondSign === '–';
+      const v2 = parseNumberCore(
+        m[4],
+        secondNeg ? '-' : undefined,
+        ' ' + m[4],
+        1,
+        euroComma,
+        isProvenEuSingleDotThousands(m[4], text, spec),
+      );
       if (v2 !== null) {
-        out.push({ dimension: spec.dimension, value: v2 * spec.factor, raw: m[0], start, end });
+        out.push({ dimension: spec.dimension, value: v2 * spec.factor, raw: m[0], start, end, factor: spec.factor });
       }
     }
     if (m[5]) {
-      const v3 = parseNumberCore(m[5], undefined, ' ' + m[5], 1, isProvenEuSingleDotThousands(m[5], text, spec));
+      const v3 = parseNumberCore(
+        m[5],
+        undefined,
+        ' ' + m[5],
+        1,
+        euroComma,
+        isProvenEuSingleDotThousands(m[5], text, spec),
+      );
       if (v3 !== null) {
-        out.push({ dimension: spec.dimension, value: v3 * spec.factor, raw: m[0], start, end });
+        out.push({ dimension: spec.dimension, value: v3 * spec.factor, raw: m[0], start, end, factor: spec.factor });
+      }
+    }
+  }
+  // 识别前缀写法（如 "line counts from 8 to 86,400"），跳过已被后缀单位覆盖的区间（如 "Line count  20 µm"）
+  PREFIX_COUNT_METRIC_RE.lastIndex = 0;
+  let pm: RegExpExecArray | null;
+  while ((pm = PREFIX_COUNT_METRIC_RE.exec(text)) !== null) {
+    const dim = /^line/iu.test(pm[1]!) ? 'line_count' : 'cycle_count';
+    const core1 = pm[3];
+    if (!core1) continue;
+    const matchEnd = pm.index + pm[0].length;
+    const numOffset = pm[0].indexOf(core1);
+    const numStart = pm.index + (numOffset >= 0 ? numOffset : 0);
+    if (out.some((q) => numStart < q.end && matchEnd > q.start)) continue;
+    const v1 = parseNumberCore(core1, pm[2], text, numStart, euroComma);
+    if (v1 !== null) {
+      out.push({ dimension: dim, value: v1, raw: pm[0], start: pm.index, end: matchEnd, factor: 1 });
+    }
+    if (pm[5]) {
+      const s2 = pm[4];
+      const neg2 = s2 === '-' || s2 === '−' || s2 === '–';
+      const v2 = parseNumberCore(pm[5], neg2 ? '-' : undefined, ' ' + pm[5], 1, euroComma);
+      if (v2 !== null) {
+        out.push({ dimension: dim, value: v2, raw: pm[0], start: pm.index, end: matchEnd, factor: 1 });
       }
     }
   }
@@ -622,16 +742,17 @@ function extractQuantitiesWithSpans(text: string): QuantityMatch[] {
 }
 
 /** 从文本提取带符号、归一化到基准量纲的数值+单位集合。 */
-export function extractQuantities(text: string): NormalizedQuantity[] {
-  return extractQuantitiesWithSpans(text).map(({ dimension, value, raw }) => ({
+export function extractQuantities(text: string, contextText?: string): NormalizedQuantity[] {
+  return extractQuantitiesWithSpans(text, contextText).map(({ dimension, value, raw }) => ({
     dimension,
     value,
     raw,
   }));
 }
 
-function extractBareSignedNumbersWithSpans(text: string): BareNumberMatch[] {
+function extractBareSignedNumbersWithSpans(text: string, contextText?: string): BareNumberMatch[] {
   const out: BareNumberMatch[] = [];
+  const euroComma = isEuropeanDecimalCommaContext(contextText ?? text);
   BARE_SIGNED_NUMBER_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = BARE_SIGNED_NUMBER_RE.exec(text)) !== null) {
@@ -643,7 +764,7 @@ function extractBareSignedNumbersWithSpans(text: string): BareNumberMatch[] {
       if (isPrecededByClassifierForAsciiSpace(text, numStart, core[firstSep]!)) {
         // 拆出分类词后的序号，再继续匹配后面的真实数值
         const headCore = core.slice(0, firstSep);
-        const headVal = parseNumberCore(headCore, sign, text, m.index);
+        const headVal = parseNumberCore(headCore, sign, text, m.index, euroComma);
         if (headVal !== null) {
           out.push({ value: headVal, start: m.index, end: numStart + firstSep });
         }
@@ -651,7 +772,7 @@ function extractBareSignedNumbersWithSpans(text: string): BareNumberMatch[] {
         continue;
       }
     }
-    const val = parseNumberCore(core, sign, text, m.index);
+    const val = parseNumberCore(core, sign, text, m.index, euroComma);
     if (val !== null) {
       out.push({ value: val, start: m.index, end: m.index + m[0].length });
     }
@@ -660,8 +781,8 @@ function extractBareSignedNumbersWithSpans(text: string): BareNumberMatch[] {
 }
 
 /** 从文本提取裸数值（含负号与空格千分位，供表头带单位单元格或无单位计数回溯使用）。 */
-function extractBareSignedNumbers(text: string): number[] {
-  return extractBareSignedNumbersWithSpans(text).map((item) => item.value);
+export function extractBareSignedNumbers(text: string, contextText?: string): number[] {
+  return extractBareSignedNumbersWithSpans(text, contextText).map((item) => item.value);
 }
 
 const HEADER_UNIT_RE = new RegExp(`(?:[(（\\[/]|\\s)(${UNIT_PATTERN})(?:[)）\\]]|\\s|$)`, 'gu');
@@ -961,6 +1082,8 @@ const STRICT_MODEL_HEADER_RE =
 const MODEL_HEADER_RE =
   /^(?:model|models|model\s*(?:no\.?|number|name|code)?|type|types|sku|part\s*(?:no\.?|number)|code|product|products|variant|variants|series|version|item\s*(?:no\.?|code)|型号|产品型号|机型|规格型号|款式|产品名称|类型|modell|typ|artikel(?:nr\.?)?|mod[èe]le)$/iu;
 const UNIT_HEADER_RE = /^(?:unit|units|uom|单位|einheit|unit[ée])$/iu;
+const STAT_SPEC_COL_HEADER_RE =
+  /^(?:symbol|sym\.?|condition|conditions|test\s+conditions?|parameter|description|(?:(?:fast|standard|high|low|normal|full)[-\s]+mode\s+)?(?:min\.?|minimum|typ\.?|typical|nom\.?|nominal|max\.?|maximum)|unit|units|notes?|remarks?|comment|comments|limit|limits|rating|ratings|value|values|spec|specification|typical\s+value|最小值?|典型值?|最大值?|条件|测试条件|符号|单位|备注|说明)(?:\s*(?:\(\d+\)|\[\d+\]|[*†‡]+))?$/iu;
 const INDEX_HEADER_RE = /^(?:no\.?|#|id|seq|序号|编号)$/iu;
 const LOOKS_LIKE_PARAM_HEADER_RE =
   /\b(?:power|voltage|current|speed|weight|mass|temp(?:erature)?|pressure|vacuum|efficiency|capacity|flow|dimension|size|length|width|height|frequency|noise|torque|moq|warranty|efficiency|load|output|input|life(?:time)?|ratio|level|class|rate|range)\b|功率|电压|电流|转速|重量|尺寸|温度|压力|真空|效率|流量|频率|噪音|噪声|扭矩|容量|起订量|质保|寿命/iu;
@@ -1313,6 +1436,16 @@ function parseTableStructure(
     return rowDimHomogeneousCount > 0 && [...dimsByCol.values()].some((set) => set.size >= 2);
   };
 
+  const allValueHeadersAreStatSpec =
+    headerModelCols.length === 0 &&
+    !col0IsModelHeader &&
+    !getCol0HasModelCodes() &&
+    valueColIndices.some((c) => STAT_SPEC_COL_HEADER_RE.test((headers[c] ?? '').trim())) &&
+    valueColIndices.every((c) => {
+      const h = (headers[c] ?? '').trim();
+      return h === '' || STAT_SPEC_COL_HEADER_RE.test(h);
+    });
+
   let orientation: 'transposed' | 'horizontal' | 'key_value';
   if (valueColIndices.length === 1) {
     if (headerModelCols.length === 1) {
@@ -1322,6 +1455,8 @@ function parseTableStructure(
     } else {
       orientation = 'key_value';
     }
+  } else if (allValueHeadersAreStatSpec) {
+    orientation = 'key_value';
   } else {
     if (headerModelCols.length >= 1) {
       orientation = 'transposed';
@@ -1506,6 +1641,17 @@ function findMarkdownTableScope(
     tableStartChar: structure.tableStartChar,
     structure,
   };
+}
+
+export function isMultiModelMarkdownTableQuote(
+  contextText: string,
+  quoteStartChar: number,
+  quoteEndChar: number,
+): boolean {
+  const scope = findMarkdownTableScope(contextText, quoteStartChar, quoteEndChar);
+  if (!scope || scope.orientation === 'key_value') return false;
+  if (scope.orientation === 'horizontal') return scope.structure.horizontalNonEmptyModelCount >= 2;
+  return scope.valueColIndices.length >= 2;
 }
 
 export function readCachedPageLines(fullText: string) {
@@ -1969,9 +2115,10 @@ function extractResidualDimensionlessNumbers(
     cleaned = cleaned.replace(regex, ' ');
   }
   cleaned = cleaned
+    .replace(STANDARD_NUMBER_RE, ' ')
+    .replace(/\b[A-Za-z]{1,6}\d{2,6}-\d+\b/gu, ' ')
     .replace(HYPHEN_MODEL_RE, ' ')
     .replace(COMPACT_MODEL_RE, ' ')
-    .replace(STANDARD_NUMBER_RE, ' ')
     .replace(DESCRIPTIVE_HYPHEN_NUM_RE, ' ');
   return extractBareSignedNumbers(cleaned).filter((n) => !(Number.isInteger(n) && n >= 1900 && n <= 2099));
 }
@@ -2841,27 +2988,35 @@ export function isClaimGroundedInQuote(input: ClaimGroundingInput): boolean {
   if (tableScope && tableScope.orientation === 'key_value') {
     if (tableScope.quotedRows.some((r) => !r.aligned)) return false;
 
-    const valueCol = tableScope.valueColIndices[0]!;
     const evidenceQuantities: NormalizedQuantity[] = [];
     const evidenceBareNumbers: number[] = [];
     const quotedCellModels = new Set<string>();
     let hasNumericCell = false;
     for (const row of tableScope.quotedRows) {
-      if (!row.overlappingCols.includes(valueCol)) continue;
       const unitFromCol0 = parseHeaderUnits(row.cells[0] ?? '');
       const unitFromUnitCol =
         tableScope.unitColIdx !== null
           ? parseStandaloneCellUnits(row.cells[tableScope.unitColIdx] ?? '')
           : [];
       const rowUnits = mergeUnitSpecs(unitFromCol0, unitFromUnitCol);
-      const cell = row.cells[valueCol] ?? '';
-      evidenceQuantities.push(...quantitiesFromCellWithHeaderUnits(cell, rowUnits));
-      evidenceQuantities.push(...extractQuantities(row.cells[0] ?? ''));
-      for (const code of extractModelCodes(cell)) quotedCellModels.add(code);
-      for (const code of extractModelCodes(row.cells[0] ?? '')) quotedCellModels.add(code);
-      const bare = extractBareSignedNumbers(cell);
-      if (bare.length > 0) hasNumericCell = true;
-      evidenceBareNumbers.push(...bare);
+      let rowHadOverlap = false;
+      for (const valueCol of tableScope.valueColIndices) {
+        if (!row.overlappingCols.includes(valueCol)) continue;
+        rowHadOverlap = true;
+        const colUnits = tableScope.columnUnits[valueCol] ?? [];
+        const effectiveUnits = colUnits.length > 0 ? colUnits : rowUnits;
+        const cell = row.cells[valueCol] ?? '';
+        evidenceQuantities.push(...quantitiesFromCellWithHeaderUnits(cell, effectiveUnits));
+        evidenceQuantities.push(...extractQuantities(tableScope.headers[valueCol] ?? ''));
+        for (const code of extractModelCodes(cell)) quotedCellModels.add(code);
+        const bare = extractBareSignedNumbers(cell);
+        if (bare.length > 0) hasNumericCell = true;
+        evidenceBareNumbers.push(...bare);
+      }
+      if (rowHadOverlap) {
+        evidenceQuantities.push(...extractQuantities(row.cells[0] ?? ''));
+        for (const code of extractModelCodes(row.cells[0] ?? '')) quotedCellModels.add(code);
+      }
     }
 
     if (stmtModels.size > 0) {
@@ -2912,11 +3067,43 @@ export function isClaimGroundedInQuote(input: ClaimGroundingInput): boolean {
 
   if (stmtQuantities.length === 0) return true;
 
+  // 先执行扁平分离表头结构校验：命中表结构时直接以表行列隔离结论为准，避免普通行兜底漏放跨列/跨型号
+  const flatVerdict = verifyFlatSeparatedHeaderTable(
+    input,
+    stmtModels,
+    stmtQuantities,
+    FLAT_TABLE_VERIFY_DEPS,
+  );
+  if (flatVerdict !== null) return flatVerdict;
+
   if (quoteModels.size >= 2 && stmtModels.size > 0) {
     return verifyNonTableMultiModelQuote(statement, stmtModels, stmtQuantities, quote);
   }
 
-  const evidenceQuantities = extractQuantities(quote);
-  const evidenceBareNumbers = extractBareSignedNumbers(quote);
+  const evidenceQuantities = extractFlatTabularLineQuantities(quote, FLAT_LINE_QUANTITY_DEPS, contextText);
+  const evidenceBareNumbers = extractBareSignedNumbers(quote, contextText);
   return quantitiesSatisfiedByEvidence(stmtQuantities, evidenceQuantities, evidenceBareNumbers, quote);
 }
+
+const FLAT_LINE_QUANTITY_DEPS: FlatLineQuantityDeps = {
+  extractQuantitiesWithSpans,
+  extractBareSignedNumbersWithSpans,
+  extractModelCodes,
+  isModelNumber,
+  isPrecededByClassifierForAsciiSpace,
+};
+
+const FLAT_TABLE_VERIFY_DEPS: FlatTableVerifyDeps = {
+  getLineOffsets: (contextText) => getOrBuildContextCache(contextText).lineOffsets,
+  findOverlappingLineRange,
+  parseHeaderUnits,
+  mergeUnitSpecs,
+  quantitiesFromCellWithHeaderUnits,
+  extractQuantities,
+  extractBareSignedNumbers,
+  extractModelCodes,
+  anyModelCompatible,
+  quantitiesMatch,
+  quantitiesSatisfiedByEvidence,
+  pureNumericCellRe: PURE_NUMERIC_CELL_RE,
+};
