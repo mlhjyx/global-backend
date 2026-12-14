@@ -351,20 +351,23 @@
         "apps/api/src/discovery/taxonomy-resolver.ts#llmResolve",
         "apps/api/src/discovery/taxonomy-resolver.ts#taxonomyCatalog"
       ],
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "reasoning",
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_TAXONOMY_NORMALIZE_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
-      "registeredOnly": false
+      "registeredOnly": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     "taxonomy.refine_naics": {
       "promptVersion": "prompt-v1",
@@ -787,11 +790,11 @@
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
       "purpose": "别名表未命中时，从 canonical_taxonomy 候选中选唯一标准码或返回 null",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_TAXONOMY_NORMALIZE_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
@@ -802,7 +805,10 @@
       "inputDataCategories": [
         "公司资料"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 11,
@@ -811,11 +817,11 @@
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
       "purpose": "将产品词精修到 CPV 子树前缀内的单个 8 位码",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_TAXONOMY_NORMALIZE_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
@@ -826,7 +832,10 @@
       "inputDataCategories": [
         "公司资料"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 12,
@@ -835,11 +844,11 @@
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
       "purpose": "将产品词精修到 NAICS 子树内的单个行业/产品码",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_TAXONOMY_NORMALIZE_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
@@ -850,7 +859,10 @@
       "inputDataCategories": [
         "公司资料"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 13,
@@ -859,11 +871,11 @@
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
       "purpose": "在已锚定医疗专科 Panel 下挑选 3 字母 FDA product code",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_TAXONOMY_NORMALIZE_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
@@ -874,7 +886,10 @@
       "inputDataCategories": [
         "公司资料"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 14,
