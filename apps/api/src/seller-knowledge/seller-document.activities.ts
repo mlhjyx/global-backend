@@ -6,6 +6,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import { chunkMarkdown } from '../common/chunker';
+import type { CatalogPage } from '../common/catalog-page';
 import {
   withDocument,
   newMetrics,
@@ -15,6 +16,13 @@ import {
   type Metrics,
 } from '../common/document-reader';
 import { readOffice } from '../common/office-reader';
+import {
+  buildCatalogSegmentArtifacts,
+  mergeCatalogMeta,
+  readStageProductRows,
+  type CatalogDraftSpec,
+  type CatalogMetaSummary,
+} from './catalog-drafts';
 import type { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import type { SellerDocumentsStorage } from './seller-documents.storage';
 import {
@@ -65,7 +73,8 @@ export interface SellerDocumentActivityDeps {
   storage: SellerDocumentsStorage;
   embeddings: EmbeddingsClient;
   /** 可选 S2 自动要点草稿抽取器：文档置 ready 后尽力生成带字节原句证据的 NEEDS_REVIEW 草稿。 */
-  claims?: Pick<SellerDocumentClaimsService, 'createAssistedDrafts'>;
+  claims?: Pick<SellerDocumentClaimsService, 'createAssistedDrafts'> &
+    Partial<Pick<SellerDocumentClaimsService, 'createCatalogDrafts'>>;
   /** 可选模型网关：用于 L2 轻量产品/要点结构化提取与 L3 扫描件多模态视觉兜底。 */
   gateway?: ModelGateway;
   runtimeTelemetry?: RuntimeTelemetry;
@@ -100,7 +109,103 @@ type ParsedMetaState = {
   truncatedCandidatesCount?: number;
   foldedDuplicatesCount?: number;
   coveredClaimPages?: number[];
+  catalog?: CatalogMetaSummary;
 };
+
+function summarizeModelStats(metrics: Metrics) {
+  const byModel: Record<
+    string,
+    {
+      calls: number;
+      ok: number;
+      errors: number;
+      inputTokens: number;
+      outputTokens: number;
+      costMicrousd: number;
+      totalMs: number;
+    }
+  > = {};
+  for (const a of metrics.attempts) {
+    const entry = (byModel[a.model] ??= {
+      calls: 0,
+      ok: 0,
+      errors: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      costMicrousd: 0,
+      totalMs: 0,
+    });
+    entry.calls += 1;
+    if (a.reason === 'ok') entry.ok += 1;
+    else entry.errors += 1;
+    entry.inputTokens += a.usage?.inputTokens ?? 0;
+    entry.outputTokens += a.usage?.outputTokens ?? 0;
+    entry.costMicrousd += a.costMicrousd ?? 0;
+    entry.totalMs += a.ms;
+  }
+  const out: Record<string, Record<string, number>> = {};
+  for (const [model, s] of Object.entries(byModel)) {
+    out[model] = {
+      calls: s.calls,
+      ok: s.ok,
+      errors: s.errors,
+      inputTokens: s.inputTokens,
+      outputTokens: s.outputTokens,
+      costMicrousd: s.costMicrousd,
+      avgMs: s.calls > 0 ? Math.round(s.totalMs / s.calls) : 0,
+    };
+  }
+  return out;
+}
+
+function compactMetricsForMeta(metrics: Metrics) {
+  const { attempts: _attempts, ...rest } = metrics;
+  const modelStats = summarizeModelStats(metrics);
+  return {
+    ...rest,
+    ...(Object.keys(modelStats).length > 0 ? { modelStats } : {}),
+  };
+}
+
+function mergePreviousMetrics(metrics: Metrics, previous: Record<string, unknown>) {
+  for (const k of [
+    'modelCalls',
+    'fallbackCalls',
+    'costMicrousd',
+    'unknownCosts',
+    'inputTokens',
+    'outputTokens',
+    'cachedInputTokens',
+  ] as const) {
+    if (typeof previous[k] === 'number') metrics[k] = previous[k];
+  }
+  for (const k of ['visionPages', 'failedPages', 'skippedVisionPages', 'reviewPages'] as const) {
+    if (Array.isArray(previous[k])) metrics[k] = previous[k].filter(Number.isSafeInteger);
+  }
+  if (previous.pageFailures && typeof previous.pageFailures === 'object' && !Array.isArray(previous.pageFailures)) {
+    for (const [pageKey, reason] of Object.entries(previous.pageFailures as Record<string, unknown>)) {
+      const p = Number(pageKey);
+      if (Number.isSafeInteger(p) && typeof reason === 'string') metrics.pageFailures[p] = reason;
+    }
+  }
+  if (previous.timings && typeof previous.timings === 'object' && !Array.isArray(previous.timings)) {
+    const prevT = previous.timings as Record<string, unknown>;
+    for (const k of [
+      'renderMs',
+      'renderWallMs',
+      'visionQueueWaitMs',
+      'visionCallMs',
+      'visionWallMs',
+      'mergeMs',
+      'draftWriteMs',
+      'embedMs',
+      'persistMs',
+      'peakVisionConcurrency',
+    ] as const) {
+      if (typeof prevT[k] === 'number' && Number.isFinite(prevT[k])) metrics.timings[k] = prevT[k];
+    }
+  }
+}
 function backoffSeconds(attempt: number): number {
   return Math.min(60 * 2 ** Math.max(attempt - 1, 0), MAX_SELLER_DOCUMENT_RETRY_SECONDS);
 }
@@ -277,7 +382,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     metrics: Metrics,
     signal?: AbortSignal,
     lease?: string,
-  ) {
+  ): Promise<{
+    markdown: string;
+    catalog?: CatalogPage[];
+    parsedPages: number;
+    totalPages: number;
+    tailPagesPending: boolean;
+  }> {
     if (TEXT_MIMES.has(mime)) {
       const content = await deps.storage.getBufferBounded(key, 10 * 1024 * 1024);
       return { markdown: content.toString('utf8'), parsedPages: 1, totalPages: 1, tailPagesPending: false };
@@ -300,9 +411,11 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         const totalPages = await pdfPages(file, signal);
         const parsedPages = Math.min(totalPages, start + PRIORITY_PDF_PAGES - 1);
+        const catalog: CatalogPage[] = [];
         let done = 0;
         const markdown = await readPages(file, start, parsedPages, {
           ...options,
+          catalog,
           progress: async () => {
             const completed = start - 1 + ++done - metrics.failedPages.length;
             if (!lease) {
@@ -320,7 +433,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             }
             await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
               tx.$executeRaw(Prisma.sql`
-          UPDATE seller_document SET parsed_meta = ${JSON.stringify({ totalPages, completedPages: completed, ...metrics })}::jsonb
+          UPDATE seller_document SET parsed_meta = ${JSON.stringify({ totalPages, completedPages: completed, ...compactMetricsForMeta(metrics) })}::jsonb
           WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
           AND lease_token = ${lease} AND status = 'processing'
           AND COALESCE((parsed_meta->>'completedPages')::integer,0) <= ${completed}
@@ -328,7 +441,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             );
           },
         });
-        return { markdown, totalPages, parsedPages, tailPagesPending: parsedPages < totalPages };
+        return { markdown, catalog, totalPages, parsedPages, tailPagesPending: parsedPages < totalPages };
       },
       signal,
     );
@@ -512,6 +625,67 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       coveredClaimPages,
     };
   }
+  async function persistCatalogDrafts(args: {
+    input: SellerDocumentIngestInput;
+    uploadedBy?: string | null;
+    drafts: readonly CatalogDraftSpec[];
+    productCount: number;
+    extractedPages: readonly number[];
+    failedPages: readonly number[];
+    metrics: Metrics;
+    pulse: (stage: string) => void;
+  }): Promise<Awaited<ReturnType<typeof runPostPublishEnrichment>>> {
+    const failedSet = new Set(args.failedPages);
+    const extractedPages = [...new Set(args.extractedPages.filter((p) => !failedSet.has(p)))].sort((a, b) => a - b);
+    const failedExtractionPages = [...failedSet].sort((a, b) => a - b);
+    let aiClaimsCount = 0;
+    let foldedDuplicatesCount = 0;
+    let coveredClaimPages: number[] = [];
+    let extractionComplete = failedExtractionPages.length === 0;
+
+    if (deps.claims?.createCatalogDrafts && args.drafts.length > 0) {
+      args.pulse('extract_claims');
+      const writeStarted = Date.now();
+      try {
+        const res = await deps.claims.createCatalogDrafts(
+          {
+            workspaceId: args.input.workspaceId,
+            userId: args.uploadedBy?.trim() || args.input.workspaceId,
+            roles: [],
+            scopes: [],
+          },
+          args.input.companyId,
+          args.input.documentId,
+          args.drafts,
+        );
+        aiClaimsCount = res.drafts.length;
+        foldedDuplicatesCount = res.foldedDuplicatesCount;
+        coveredClaimPages = res.coveredPages;
+      } catch (extractError) {
+        extractionComplete = false;
+        log.warn(
+          `seller document catalog draft persistence skipped (${args.input.documentId}): ${
+            extractError instanceof Error ? extractError.message : String(extractError)
+          }`,
+        );
+      } finally {
+        args.metrics.timings.draftWriteMs += Date.now() - writeStarted;
+      }
+    }
+
+    return {
+      aiProductsCount: args.productCount,
+      aiClaimsCount,
+      extractionComplete,
+      extractedPages,
+      skippedExtractionPages: [],
+      failedExtractionPages,
+      truncatedProductsCount: 0,
+      truncatedCandidatesCount: 0,
+      foldedDuplicatesCount,
+      coveredClaimPages,
+    };
+  }
   return {
     ...createSellerDocumentPendingCleanupActivities({
       prisma: deps.prisma,
@@ -583,7 +757,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           );
           return { documentId: input.documentId, ...failed };
         }
-        if (!parsed.markdown.trim() && !parsed.tailPagesPending) {
+        if (!parsed.markdown.trim() && !parsed.tailPagesPending && !parsed.catalog?.length) {
           const failed = await fail(input, leaseToken, attempt, 'DOCUMENT_NO_CONTENT', {
             terminal: !metrics.failedPages.length,
           });
@@ -591,7 +765,26 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         pulse('chunk');
         const chunks = chunkMarkdown(parsed.markdown);
-        if (!chunks.length && !parsed.tailPagesPending) {
+        const runId = activity?.info.workflowExecution?.runId || randomUUID();
+        const isFinalSegment = !parsed.tailPagesPending;
+        const catalogArtifacts = parsed.catalog
+          ? buildCatalogSegmentArtifacts({
+              pages: parsed.catalog,
+              includeProducts: isFinalSegment,
+              runId,
+              segmentStart: 1,
+              baseSeq: chunks.length,
+              metrics,
+            })
+          : undefined;
+        const unembeddedChunks = catalogArtifacts
+          ? [
+              ...catalogArtifacts.citationChunks,
+              ...(catalogArtifacts.stageChunk ? [catalogArtifacts.stageChunk] : []),
+            ]
+          : [];
+        const totalPersistedChunks = chunks.length + unembeddedChunks.length;
+        if (!totalPersistedChunks && !parsed.tailPagesPending) {
           const failed = await fail(input, leaseToken, attempt, 'DOCUMENT_NO_CONTENT', {
             terminal: true,
           });
@@ -599,7 +792,9 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         pulse('embed');
         await recordStage(input, leaseToken, 'embed');
+        const embedStarted = Date.now();
         const embedded = await embedChunks(chunks, input.workspaceId, pulse, signal);
+        metrics.timings.embedMs += Date.now() - embedStarted;
         if (!embedded.ok) {
           const failed = await fail(input, leaseToken, attempt, embedded.code, {
             terminal: embedded.terminal,
@@ -610,27 +805,29 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         await recordStage(input, leaseToken, 'persist');
         signal?.throwIfAborted();
         const parsedMeta: ParsedMetaState = {
-          segmentRunId: activity?.info.workflowExecution?.runId,
+          segmentRunId: runId,
           draftFailure: true,
-          chunks: chunks.length,
+          chunks: totalPersistedChunks,
           ...(parsed.tailPagesPending ? { nextUnprocessedPage: parsed.parsedPages + 1 } : {}),
           mode: parsed.tailPagesPending ? 'priority_pages' : 'full',
           ...(parsed.parsedPages !== undefined ? { parsedPages: parsed.parsedPages } : {}),
           ...(parsed.totalPages !== undefined ? { totalPages: parsed.totalPages } : {}),
           fullParsePending: parsed.tailPagesPending,
-          ...metrics,
+          ...compactMetricsForMeta(metrics),
+          ...(catalogArtifacts ? { catalog: catalogArtifacts.meta } : {}),
           visionUsed: metrics.visionPages.length > 0,
           completedPages: parsed.parsedPages - metrics.failedPages.length,
           started,
           extractionPending: true,
         };
+        const persistStarted = Date.now();
         const published = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
               UPDATE "seller_document"
               SET "status" = 'ready',
-                  "chunk_count" = ${chunks.length},
+                  "chunk_count" = ${totalPersistedChunks},
                   "parsed_meta" = ${JSON.stringify(parsedMeta)}::jsonb,
                   "parse_revision" = COALESCE("parse_revision", 0) + 1,
                   "processing_stage" = NULL,
@@ -658,30 +855,55 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                    ${deps.embeddings.model}, ${deps.embeddings.version}, ${vector}::vector)
               `);
             }
+            for (const chunk of unembeddedChunks) {
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO "seller_document_chunk"
+                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+                VALUES
+                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
+                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   NULL, NULL, NULL)
+              `);
+            }
             return rows[0].parse_revision;
           },
           { maxWait: 10_000, timeout: 15_000 },
         );
+        metrics.timings.persistMs += Date.now() - persistStarted;
         if (published === null) {
           log.warn(`seller document finalize lost lease (${input.documentId})`);
           return { documentId: input.documentId, outcome: 'not_due' };
         }
         leaseToken = undefined;
         const filename = resolveDocumentFilename(input.documentId, row.filename, row.mime);
-        const enriched = await runPostPublishEnrichment({
-          input,
-          uploadedBy: row.uploaded_by,
-          filename,
-          metrics,
-          chunks,
-          correlationSuffix: `rev${published}`,
-          pulse,
-          signal,
-        });
+        let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
+        if (catalogArtifacts) {
+          enriched = await persistCatalogDrafts({
+            input,
+            uploadedBy: row.uploaded_by,
+            drafts: catalogArtifacts.drafts,
+            productCount: catalogArtifacts.productCount,
+            extractedPages: parsed.catalog!.map((p) => p.page),
+            failedPages: metrics.failedPages,
+            metrics,
+            pulse,
+          });
+        } else {
+          enriched = await runPostPublishEnrichment({
+            input,
+            uploadedBy: row.uploaded_by,
+            filename,
+            metrics,
+            chunks,
+            correlationSuffix: `rev${published}`,
+            pulse,
+            signal,
+          });
+        }
         const overallExtractionComplete =
           !parsed.tailPagesPending && !metrics.failedPages.length && enriched.extractionComplete;
         await updateParsedMeta(input, {
-          ...metrics,
+          ...compactMetricsForMeta(metrics),
           elapsedMs: Date.now() - started,
           aiProductsCount: enriched.aiProductsCount,
           ...(enriched.aiClaimsCount > 0 ? { aiClaimsCount: enriched.aiClaimsCount } : {}),
@@ -796,21 +1018,24 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         const metrics = newMetrics();
         if (!restart) {
-          for (const k of ['modelCalls', 'fallbackCalls', 'costMicrousd', 'unknownCosts'] as const)
-            if (typeof previous[k] === 'number') metrics[k] = previous[k];
-          for (const k of ['visionPages', 'failedPages', 'reviewPages'] as const)
-            if (Array.isArray(previous[k])) metrics[k] = previous[k].filter(Number.isSafeInteger);
+          mergePreviousMetrics(metrics, previous);
         }
+        const effectiveRunId =
+          runId || (typeof previous.segmentRunId === 'string' ? previous.segmentRunId : randomUUID());
         const started = restart || typeof previous.started !== 'number' ? Date.now() : previous.started;
         const segmentStarted = Date.now();
         const filename = resolveDocumentFilename(input.documentId, doc.filename, doc.mime);
         const segment = await parseSegment(input, doc.objectKey, doc.mime, input.startPage, metrics, signal);
         const lastParsedPage = segment.parsedPages;
+        const isFinalSegment =
+          !segment.tailPagesPending || lastParsedPage >= (input.resumePage ?? 1) + MAX_PDF_PAGES_PER_RUN - 1;
         const partial = metrics.failedPages.length > 0 || segment.tailPagesPending;
         const rawTailChunks = chunkMarkdown(segment.markdown);
 
         pulse('tail_embed');
+        const embedStarted = Date.now();
         const embedded = await embedChunks(rawTailChunks, input.workspaceId, pulse, signal);
+        metrics.timings.embedMs += Date.now() - embedStarted;
         if (!embedded.ok) {
           await updateParsedMeta(input, {
             mode: 'full',
@@ -820,9 +1045,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           });
           return { documentId: input.documentId, appendedChunks: 0, parsedPages: lastParsedPage, partial: true };
         }
-        pulse('tail_persist');
-        const appendedSeqs: number[] = [];
-        const persistedTail = await deps.prisma.withWorkspace(
+        pulse('tail_merge');
+        const { baseSeq, priorChunkCount, priorStageRows } = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
             const agg = await tx.sellerDocumentChunk.aggregate({
@@ -830,17 +1054,59 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               _max: { seq: true },
               _count: { _all: true },
             });
-            const baseSeq = (agg._max.seq ?? -1) + 1;
-            const totalChunks = (agg._count._all ?? 0) + rawTailChunks.length;
+            const stageChunks =
+              segment.catalog && isFinalSegment
+                ? await tx.sellerDocumentChunk.findMany({
+                    where: { workspaceId: input.workspaceId, documentId: input.documentId },
+                    select: { meta: true },
+                  })
+                : [];
+            return {
+              baseSeq: (agg._max.seq ?? -1) + 1,
+              priorChunkCount: agg._count._all ?? 0,
+              priorStageRows: readStageProductRows(stageChunks, effectiveRunId),
+            };
+          },
+        );
+
+        const catalogArtifacts = segment.catalog
+          ? buildCatalogSegmentArtifacts({
+              pages: segment.catalog,
+              priorProductRows: priorStageRows,
+              includeProducts: isFinalSegment,
+              runId: effectiveRunId,
+              segmentStart: input.startPage,
+              baseSeq: baseSeq + rawTailChunks.length,
+              metrics,
+            })
+          : undefined;
+        const unembeddedTailChunks = catalogArtifacts
+          ? [
+              ...catalogArtifacts.citationChunks,
+              ...(catalogArtifacts.stageChunk ? [catalogArtifacts.stageChunk] : []),
+            ]
+          : [];
+
+        pulse('tail_persist');
+        const appendedSeqs: number[] = [];
+        const persistStarted = Date.now();
+        const persistedTail = await deps.prisma.withWorkspace(
+          input.workspaceId,
+          async (tx) => {
+            const totalChunks = priorChunkCount + rawTailChunks.length + unembeddedTailChunks.length;
             const prevMeta =
               !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
                 ? (doc.parsedMeta as Record<string, unknown>)
                 : {};
+            const mergedCatalogMeta = catalogArtifacts
+              ? mergeCatalogMeta(prevMeta.catalog as CatalogMetaSummary | undefined, catalogArtifacts.meta)
+              : undefined;
             const nextMeta: Record<string, unknown> = {
               ...prevMeta,
-              ...metrics,
+              ...compactMetricsForMeta(metrics),
+              ...(mergedCatalogMeta ? { catalog: mergedCatalogMeta } : {}),
               started,
-              segmentRunId: runId,
+              segmentRunId: effectiveRunId,
               draftFailure: true,
               completedPages: lastParsedPage - metrics.failedPages.length,
               extractionComplete: false,
@@ -850,8 +1116,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               mode: 'full',
               parsedPages: lastParsedPage,
               totalPages: segment.totalPages,
-              fullParsePending:
-                segment.tailPagesPending && lastParsedPage < (input.resumePage ?? 1) + MAX_PDF_PAGES_PER_RUN - 1,
+              fullParsePending: !isFinalSegment,
               nextUnprocessedPage: segment.tailPagesPending ? lastParsedPage + 1 : null,
               tailParsePartial: partial,
             };
@@ -866,6 +1131,16 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                   (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
                    ${nextSeq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
                    ${deps.embeddings.model}, ${deps.embeddings.version}, ${vector}::vector)
+              `);
+            }
+            for (const chunk of unembeddedTailChunks) {
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO "seller_document_chunk"
+                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+                VALUES
+                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
+                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   NULL, NULL, NULL)
               `);
             }
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
@@ -884,22 +1159,37 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           },
           { maxWait: 10_000, timeout: 15_000 },
         );
+        metrics.timings.persistMs += Date.now() - persistStarted;
         const tailChunksWithSeq = rawTailChunks.map((chunk, idx) => ({
           seq: persistedTail.baseSeq + idx,
           text: chunk.text,
           meta: chunk.meta,
         }));
-        const enriched = await runPostPublishEnrichment({
-          input,
-          uploadedBy: doc.uploadedBy,
-          filename,
-          chunks: tailChunksWithSeq,
-          chunkSeqs: appendedSeqs,
-          metrics,
-          correlationSuffix: `tail-rev${persistedTail.parseRevision}-seq${persistedTail.baseSeq}`,
-          pulse,
-          signal,
-        });
+        let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
+        if (catalogArtifacts) {
+          enriched = await persistCatalogDrafts({
+            input,
+            uploadedBy: doc.uploadedBy,
+            drafts: catalogArtifacts.drafts,
+            productCount: catalogArtifacts.productCount,
+            extractedPages: segment.catalog!.map((p) => p.page),
+            failedPages: metrics.failedPages,
+            metrics,
+            pulse,
+          });
+        } else {
+          enriched = await runPostPublishEnrichment({
+            input,
+            uploadedBy: doc.uploadedBy,
+            filename,
+            chunks: tailChunksWithSeq,
+            chunkSeqs: appendedSeqs,
+            metrics,
+            correlationSuffix: `tail-rev${persistedTail.parseRevision}-seq${persistedTail.baseSeq}`,
+            pulse,
+            signal,
+          });
+        }
         const prevMeta =
           !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
             ? (doc.parsedMeta as Record<string, unknown>)
@@ -932,12 +1222,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           mergedSkippedPages.length === 0 &&
           mergedFailedPages.length === 0;
         await updateParsedMeta(input, {
-          ...metrics,
+          ...compactMetricsForMeta(metrics),
           elapsedMs: (typeof prevMeta.elapsedMs === 'number' ? prevMeta.elapsedMs : 0) + Date.now() - segmentStarted,
-          aiProductsCount: prevProducts + enriched.aiProductsCount,
+          aiProductsCount: catalogArtifacts ? enriched.aiProductsCount : prevProducts + enriched.aiProductsCount,
           aiClaimsCount: prevClaims + enriched.aiClaimsCount,
           extractionComplete,
-          extractionPending: segment.tailPagesPending,
+          extractionPending: !isFinalSegment,
           tailParsePartial: !extractionComplete,
           draftFailure: prevMeta.draftFailure === true || !enriched.extractionComplete,
           extractedPages: mergedExtractedPages,
@@ -950,7 +1240,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         });
         return {
           documentId: input.documentId,
-          appendedChunks: rawTailChunks.length,
+          appendedChunks: rawTailChunks.length + unembeddedTailChunks.length,
           parsedPages: lastParsedPage,
           totalPages: segment.totalPages,
           partial,
@@ -962,10 +1252,83 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             error instanceof Error ? error.message : String(error)
           }`,
         );
+        // Best-effort flush of already-staged product rows from earlier succeeded segments of this run.
+        try {
+          const fallbackRunId = activity?.info.workflowExecution?.runId;
+          const docNow = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+            const d = await tx.sellerDocument.findFirst({
+              where: { id: input.documentId, companyId: input.companyId, deletedAt: null, status: 'ready' },
+              select: { uploadedBy: true, parseRevision: true, chunkCount: true, parsedMeta: true },
+            });
+            if (!d) return null;
+            const meta = (d.parsedMeta ?? {}) as Record<string, unknown>;
+            const rid = fallbackRunId || (typeof meta.segmentRunId === 'string' ? meta.segmentRunId : '');
+            if (!rid) return null;
+            const chunks = await tx.sellerDocumentChunk.findMany({
+              where: { workspaceId: input.workspaceId, documentId: input.documentId },
+              select: { seq: true, meta: true },
+            });
+            const maxSeq = chunks.reduce((m, c) => Math.max(m, c.seq), -1);
+            return { doc: d, runId: rid, baseSeq: maxSeq + 1, count: chunks.length, rows: readStageProductRows(chunks, rid) };
+          });
+          if (docNow && docNow.rows.length > 0 && deps.claims?.createCatalogDrafts) {
+            const flushMetrics = newMetrics();
+            const flushed = buildCatalogSegmentArtifacts({
+              pages: [],
+              priorProductRows: docNow.rows,
+              includeProducts: true,
+              runId: docNow.runId,
+              segmentStart: input.startPage,
+              baseSeq: docNow.baseSeq,
+              metrics: flushMetrics,
+            });
+            if (flushed.citationChunks.length > 0) {
+              const total = docNow.count + flushed.citationChunks.length;
+              const ok = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+                for (const chunk of flushed.citationChunks) {
+                  await tx.$executeRaw(Prisma.sql`
+                    INSERT INTO "seller_document_chunk"
+                      ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+                    VALUES
+                      (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
+                       ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                       NULL, NULL, NULL)
+                  `);
+                }
+                const updated = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
+                  UPDATE "seller_document"
+                  SET "chunk_count" = ${total}, "updated_at" = now()
+                  WHERE "id" = ${input.documentId}::uuid AND "workspace_id" = ${input.workspaceId}::uuid
+                    AND "status" = 'ready' AND "deleted_at" IS NULL
+                    AND "parse_revision" IS NOT DISTINCT FROM ${docNow.doc.parseRevision}
+                    AND "chunk_count" = ${docNow.doc.chunkCount}
+                  RETURNING "parse_revision"
+                `);
+                return updated.length === 1;
+              });
+              if (ok) {
+                await deps.claims.createCatalogDrafts(
+                  {
+                    workspaceId: input.workspaceId,
+                    userId: docNow.doc.uploadedBy?.trim() || input.workspaceId,
+                    roles: [],
+                    scopes: [],
+                  },
+                  input.companyId,
+                  input.documentId,
+                  flushed.drafts,
+                );
+              }
+            }
+          }
+        } catch {
+          // Best-effort flush must never hide the soft tail failure update below.
+        }
         await updateParsedMeta(input, {
           mode: 'full',
           nextUnprocessedPage: input.startPage,
           fullParsePending: false,
+          extractionPending: false,
           tailParsePartial: true,
         });
         return { documentId: input.documentId, appendedChunks: 0, parsedPages: input.startPage - 1, partial: true };

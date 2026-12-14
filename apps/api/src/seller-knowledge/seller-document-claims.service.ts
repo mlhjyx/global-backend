@@ -29,6 +29,7 @@ import {
   type ExtractedDocumentClaimCandidate,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
+import type { CatalogDraftSpec } from './catalog-drafts';
 import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
 
 export interface AdditionalClaimEvidenceRef {
@@ -657,6 +658,110 @@ export class SellerDocumentClaimsService {
       foldedDuplicatesCount: suggested.foldedDuplicatesCount + duplicates,
       truncatedCandidatesCount: suggested.truncatedCandidatesCount,
       coveredPages: suggested.coveredPages,
+      drafts: created,
+    };
+  }
+
+  /**
+   * Direct catalog draft persistence: writes merged per-product (with parameter table)
+   * and per-company-fact `NEEDS_REVIEW` drafts through the exact S1a `createDraft` path,
+   * preserving UTF-8 byte offsets, `bindingHash`, `sourceKind`, page number, and image SHA-256.
+   */
+  async createCatalogDrafts(
+    ctx: RequestContext,
+    companyId: string,
+    documentId: string,
+    draftSpecs: readonly CatalogDraftSpec[],
+  ) {
+    if (draftSpecs.length === 0) {
+      return {
+        documentId,
+        parseRevision: 0,
+        foldedDuplicatesCount: 0,
+        coveredPages: [] as number[],
+        drafts: [] as Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>>,
+      };
+    }
+    const seqs = [...new Set(draftSpecs.map((d) => d.chunkSeq))];
+    const { document, chunkBySeq, prior } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const doc = await this.loadDocument(tx, ctx, companyId, documentId, true);
+      const chunks = await tx.sellerDocumentChunk.findMany({
+        where: { workspaceId: ctx.workspaceId, documentId, seq: { in: seqs } },
+        select: { documentId: true, seq: true, text: true, meta: true },
+      });
+      const existing = await tx.claim.findMany({
+        where: { workspaceId: ctx.workspaceId, companyId, documentClaimEvidence: { some: {} } },
+        select: { type: true, statement: true },
+      });
+      return {
+        document: doc,
+        chunkBySeq: new Map(chunks.map((c) => [c.seq, c])),
+        prior: existing,
+      };
+    });
+
+    const chunkHashes = new Map<number, string>();
+    const dedupKey = (claim: { type: string; statement: string }) =>
+      claim.type + ':' + documentFactKey(claim.statement);
+    const seen = new Set(prior.map(dedupKey));
+    const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
+    const coveredPagesSet = new Set<number>();
+    let duplicates = 0;
+
+    for (const spec of draftSpecs) {
+      const k = dedupKey(spec);
+      if (seen.has(k)) {
+        duplicates += 1;
+        continue;
+      }
+      const chunk = chunkBySeq.get(spec.chunkSeq);
+      if (!chunk) continue;
+      let chunkTextHash = chunkHashes.get(chunk.seq);
+      if (!chunkTextHash) {
+        chunkTextHash = sha256(chunk.text);
+        chunkHashes.set(chunk.seq, chunkTextHash);
+      }
+      const reference: DocumentClaimSourceRef = Object.freeze({
+        documentId: document.id,
+        documentContentHash: document.contentHash!,
+        parseRevision: document.parseRevision!,
+        chunkSeq: chunk.seq,
+        chunkTextHash,
+        quoteStartByte: spec.quoteStartByte,
+        quoteEndByte: spec.quoteEndByte,
+      });
+      const requestDigest = documentClaimRequestDigest({
+        workspaceId: ctx.workspaceId,
+        companyId,
+        requesterId: ctx.userId,
+        reference,
+        type: spec.type,
+        statement: spec.statement,
+      });
+      seen.add(k);
+      created.push(
+        await this.createDraft(ctx, companyId, documentId, {
+          reference,
+          type: spec.type,
+          statement: spec.statement,
+          requestDigest,
+          provenance: {
+            confidence: spec.confidence,
+            extractionSource: spec.extractionSource,
+            sourceKind: spec.sourceKind,
+            pageNumber: spec.pageNumber,
+            ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
+          },
+        }),
+      );
+      for (const p of spec.pages) coveredPagesSet.add(p);
+    }
+
+    return {
+      documentId: document.id,
+      parseRevision: document.parseRevision!,
+      foldedDuplicatesCount: duplicates,
+      coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
       drafts: created,
     };
   }

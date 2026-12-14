@@ -122,15 +122,17 @@
       "registeredOnly": false
     },
     "seller_document.analyze": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "e2d4962ec6fb7ccd9a9f7e5590735235d21936c8e0716f9f1eac974b627d3bbb",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "5cfb974fcf25fadc8c8cd035af331eb30b3cca6a2ffc081fd5afd78dc1f1d810",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA",
         "apps/api/src/common/document-reader.ts#pagePrompt",
-        "apps/api/src/common/document-reader.ts#transcribe"
+        "apps/api/src/common/document-reader.ts#transcribe",
+        "apps/api/src/common/catalog-page.ts#CATALOG_PAGE_SYSTEM",
+        "apps/api/src/common/catalog-page.ts#CATALOG_PAGE_SCHEMA"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -657,7 +659,7 @@
       "taskId": "seller_document.analyze",
       "name": "seller_document.analyze（卖家画册文本分析）",
       "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
-      "purpose": "按页/小批（≤3600 字、高密度页单批、并发 ≤3）完整抽取规格表产品与带 chunkSeq/原句的事实草稿，含 Schema 失败 1 次修复重试与多块拆批兜底",
+      "purpose": "用于 Office 与纯文本卖家资料的按页/小批（≤3600 字、高密度页单批、并发 ≤3）产品与带 chunkSeq/原句事实抽取，含 Schema 失败 1 次修复重试与多块拆批兜底；卖家 PDF 已改由识图直出结构化 JSON，不再经本任务二次转写",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -670,7 +672,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "文件",
@@ -683,7 +685,7 @@
       "taskId": "seller_document.analyze",
       "name": "卖家 PDF 逐页及 Office 内嵌图片转写",
       "code": "apps/api/src/common/document-reader.ts",
-      "purpose": "JPEG 加本页文字层转写 Markdown，保留表格、页码及图片摘要，再由文字任务抽取",
+      "purpose": "卖家 PDF 每页由 JPEG 加本页文字层单次直接输出 6 类结构化 JSON（文档信息、产品表、公司事实、买方线索、质量标记与无文字层页 <=300 字检索摘要），经代码跨页合并、文字层核验与冲突标注后按产品及公司事实直写候选；Office 内嵌图片仍沿用转写 Markdown",
       "route": "vision",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [
@@ -696,8 +698,8 @@
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
-      "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v3",
+      "primaryAttemptTimeoutMs": 75000,
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -705,7 +707,7 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "每进程独立排队，默认最多 8 页并发。每次尝试 60 秒，限流或超时切换备用。"
+      "timingNotes": "每进程独立排队，渲染并发 3、识图默认并发 8。PDF 目录模式普通页 75 秒、超密页（>=6000 字符）90 秒，Office 60 秒；429 立即切换备用并冷却 10 秒，超时/无效输出/5xx 自动切备用。"
     },
     {
       "id": 6,
@@ -1602,14 +1604,14 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "文件",
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "每进程独立排队，默认最多 8 页并发。每次尝试 60 秒，限流或超时切换备用。"
+      "timingNotes": "每进程独立排队，默认最多 8 页并发。每次尝试 60 秒，限流或超时切换备用，429 冷却 10 秒。"
     },
     {
       "id": 43,

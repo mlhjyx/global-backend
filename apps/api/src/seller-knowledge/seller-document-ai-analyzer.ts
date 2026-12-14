@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
-import {microusdFromTokens} from "../model-gateway/model-token-cost";
+import { recordModelUsage } from '../common/catalog-page';
+import type { ModelUsage } from '../model-gateway/types';
 import type {Metrics} from "../common/document-reader";
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import { checkAgainstSchema } from '../model-gateway/schema-validate';
@@ -914,34 +915,46 @@ export async function analyzeSellerDocumentTextChunks(
     const invokeOnce = async (promptText: string, corrId: string): Promise<SellerDocumentAiOutput> =>
       limiter.run(async () => {
         totalCalls += 1;
-        if (args.metrics) { args.metrics.modelCalls++; args.metrics.unknownCosts++; }
-        const res = await executeStructuredTaskWithRuntime<SellerDocumentAiOutput>(
-          args.gateway!,
-          {
-            task: contract.id,
-            prompt: promptText,
-            system: contract.description,
-            model: contract.model,
-            schema: contract.outputSchema,
-            signal: args.signal,
-          },
-          {
-            workspaceId: args.workspaceId,
-            correlationId: corrId,
-            durableResultSchema: 'seller-document-analyze/v1',
-          },
-          { telemetry: args.runtimeTelemetry },
-        );
-        if (args.metrics) {
-          const cost = res.usage && microusdFromTokens(res.usage,{model:res.model});
-          args.metrics.modelCalls += (res.callCount ?? 1)-1;
-          if (typeof cost === "number") { args.metrics.costMicrousd += cost; args.metrics.unknownCosts--; }
+        let recorded = false;
+        try {
+          const res = await executeStructuredTaskWithRuntime<SellerDocumentAiOutput>(
+            args.gateway!,
+            {
+              task: contract.id,
+              prompt: promptText,
+              system: contract.description,
+              model: contract.model,
+              schema: contract.outputSchema,
+              signal: args.signal,
+            },
+            {
+              workspaceId: args.workspaceId,
+              correlationId: corrId,
+              durableResultSchema: 'seller-document-analyze/v1',
+            },
+            { telemetry: args.runtimeTelemetry },
+          );
+          if (args.metrics) {
+            recordModelUsage(args.metrics, res, res.model || contract.model);
+            recorded = true;
+          }
+          const validation = checkAgainstSchema(contract.outputSchema, res.data);
+          if (!validation.valid) {
+            throw new Error(`output invalid: ${(validation.errors ?? []).join('; ')}`);
+          }
+          return res.data;
+        } catch (err) {
+          if (args.metrics && !recorded) {
+            const e = (err ?? {}) as { usage?: ModelUsage; callCount?: number; model?: string; status?: number };
+            const unbilled =
+              !e.usage &&
+              (e.callCount === 0 ||
+                (typeof e.status === 'number' && e.status !== 504 && e.status !== 524) ||
+                isGracefulSkipError(err));
+            recordModelUsage(args.metrics, e, e.model || contract.model, { unbilled });
+          }
+          throw err;
         }
-        const validation = checkAgainstSchema(contract.outputSchema, res.data);
-        if (!validation.valid) {
-          throw new Error(`output invalid: ${(validation.errors ?? []).join('; ')}`);
-        }
-        return res.data;
       });
 
     const toSucceededOutcome = (out: SellerDocumentAiOutput): BatchOutcome => {
