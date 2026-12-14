@@ -49,7 +49,7 @@ export interface RateLimitSpec {
  *  - required：受治理**数据源**（TED/openFDA/GLEIF/Wikidata/Algolia…）。未登记、无 reader、
  *    提不出治理域 → 一律拒（fail-closed）。数据源必须先过合规审查登记才可直连。
  *  - advisory：**标的站点**类工具（抓任意公司官网 / SMTP 探测任意邮箱域）。要求预登记会杀死
- *    发现引擎——未登记放行（工具仍须处理 robots/DAT-011），但**登记即强制**（SUSPENDED/用途门）。
+ *    发现引擎——未登记放行（工具仍须处理 robots/DAT-011），暂停域名可配置拦截，公开网页来源用途不匹配只记录。
  *    source_policy 不是 SSRF 防线；抓取出站校验由独立 egress gate 负责（R1-safety）。
  *  - none：自托管基座（searxng），无外部源治理对象。
  */
@@ -153,7 +153,7 @@ export interface ToolContext {
   };
   /**
    * 本次调用的用途（'discovery' | 'enrichment' | 'intent' …，可多值=任一允许即放行）。
-   * source_policy 用途门优先按它判（须在工具声明集内 + 域策略允许其一）；
+   * source_policy 用途门优先按它判（须在工具声明集内，公开网页仅记录来源用途差异）；
    * 缺省退回工具声明的 allowedPurpose 任一交集（多用途工具如 smtp.rcpt_probe 的既有语义）。
    */
   purpose?: string | string[];

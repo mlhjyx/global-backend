@@ -105,7 +105,7 @@ const MAX_CRAWL4AI_FETCH_CHARS = 100_000;
 
 /**
  * crawl4ai.fetch 的限速/并发（主计划 §3.5b PR-A：env 可调，默认即生产目标值）。
- * env：CRAWL4AI_FETCH_RPS（4）/ CRAWL4AI_FETCH_CONCURRENCY（6）/ CRAWL4AI_FETCH_DOMAIN_DELAY_MS（2000）。
+ * env：CRAWL4AI_FETCH_RPS（4）/ CRAWL4AI_FETCH_CONCURRENCY（6）/ CRAWL4AI_FETCH_DOMAIN_DELAY_MS（1500）。
  */
 export function readCrawl4aiFetchLimits(env: NodeJS.ProcessEnv = process.env): {
   rps: number;
@@ -120,7 +120,7 @@ export function readCrawl4aiFetchLimits(env: NodeJS.ProcessEnv = process.env): {
   return {
     rps: int(env.CRAWL4AI_FETCH_RPS, 4, 1),
     concurrency: int(env.CRAWL4AI_FETCH_CONCURRENCY, 6, 1),
-    perDomainCrawlDelayMs: int(env.CRAWL4AI_FETCH_DOMAIN_DELAY_MS, 2_000, 0),
+    perDomainCrawlDelayMs: int(env.CRAWL4AI_FETCH_DOMAIN_DELAY_MS, 1_500, 0),
   };
 }
 
@@ -602,7 +602,7 @@ export function createCrawl4aiFetchTool(
     // 实际执行结算为零，工作区报价对 external:false 工具按零成本计价。
     cost: { unit: "page", estimatedCents: 1, external: false },
     rateLimit: readCrawl4aiFetchLimits(),
-    // advisory：标的=任意公司官网（未登记放行，登记即强制 SUSPENDED/用途门）；robots 在 execute 内强制。
+    // advisory：标的=任意公司官网（首次登记，暂停可配置，来源用途差异留痕）；robots 在 execute 内强制。
     compliance: {
       sourcePolicy: "advisory",
       respectsRobots: true,

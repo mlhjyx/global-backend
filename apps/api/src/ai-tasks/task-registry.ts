@@ -14,6 +14,10 @@ import {
   TAXONOMY_NAICS_REFINE_OUTPUT_SCHEMA,
   TAXONOMY_NAICS_REFINE_SYSTEM_PROMPT,
 } from './taxonomy-naics-refine';
+import {
+  TAXONOMY_NORMALIZE_OUTPUT_SCHEMA,
+  TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
+} from './taxonomy-normalize-decision';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
@@ -716,16 +720,17 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
-    promptVersion: 'prompt-v4',
-    description:
-      '把输入归一到候选表里唯一适用的标准码。先判断对象、经营活动或产品用途，再从含义确实覆盖输入的条目中选最具体的一项。细类准确对应时必须选细类，不退到父类。若对应细类缺失，沿真实分类层级逐级上溯，选表中最近的现存祖先，不能用含义不同的兄弟细类或相邻行业代替。行业按 ISIC Rev.4 判断，先在心中识别实际活动所属的四位类，再看表内该码、三位组、两位大类或门类；制造业第10至33大类归入 C。区分制造、销售、安装、维修和使用，区分成品、部件和制造设备。CPV 按分类层级判断，FDA 器械码和国家码不按字符前缀推断层级。同专科的其他器械不能代替目标器械。若没有适用的条目、信息不足或有多个同样合理的归属，返回 null。只能返回表中已有的 code 或 null。',
-    outputSchema: closedObject({
-      code: { type: ['string', 'null'], maxLength: 80 },
-    }, ['code']),
+    promptVersion: 'prompt-v5',
+    description: TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
+    outputSchema: TAXONOMY_NORMALIZE_OUTPUT_SCHEMA,
     allowedTools: [], // 纯生成，无工具
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
-    timeoutMs: 60000,
+    // 后台任务不卡交互；主用 gpt-6.2-sol 实测 429 次仅 1 次 >60s，跨通道备用 gemini-3.8-flash
+    // 实测 368 次 P95=27.5s、P99=83s、最大 106s（3.0% >60s）。primaryAttemptTimeoutMs=60s 保障
+    // 主用异常时及时切备用，timeoutMs=120s（<=300s 全局上限）覆盖备用尾延迟与冷却余量。
+    timeoutMs: 120_000,
+    primaryAttemptTimeoutMs: 60_000,
     model: acquisitionModel('taxonomy.normalize', TAXONOMY_NORMALIZE_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',

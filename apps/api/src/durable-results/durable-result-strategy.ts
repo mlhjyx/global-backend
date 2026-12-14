@@ -20,6 +20,7 @@ const typedProjectionSchemaValues = [
   "understanding-offerings/v1",
   "seller-document-analyze/v1",
   "taxonomy-code/v1",
+  "taxonomy-code/v2",
   "fit-judgment/v1",
   "quick-judgment/v1",
   "discovery-extract-company/v1",
@@ -109,6 +110,10 @@ const COMPATIBLE_PROJECTION_SCHEMAS: Readonly<
   "inpi-rne-search/v2": Object.freeze([
     "inpi-rne-search/v2",
     "inpi-rne-search/v1",
+  ]),
+  "taxonomy-code/v2": Object.freeze([
+    "taxonomy-code/v2",
+    "taxonomy-code/v1",
   ]),
 });
 
