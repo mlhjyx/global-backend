@@ -70,15 +70,17 @@ const interactiveActs = proxyActivities<UnderstandingActivities>({
 // New full runs only. A missing first delivery must not consume the whole
 // preview window. Keep long operations on their original absolute deadlines.
 const FAST_DISPATCH_PATCH = 'understanding-fast-dispatch-v1';
-const quickActs = proxyActivities<UnderstandingActivities>({
+const quickReadActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '3 seconds',
   scheduleToCloseTimeout: '10 seconds',
   retry: { maximumAttempts: 3, initialInterval: '200 milliseconds', backoffCoefficient: 1 },
 });
-const quickCheckpointActs = proxyActivities<UnderstandingActivities>({
+// A short attempt detects a lost dispatch. A separate retry window lets
+// a contended company lock clear; the transaction receipt serializes replays.
+const quickWriteActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '3 seconds',
-  scheduleToCloseTimeout: '6 seconds',
-  retry: { maximumAttempts: 2, initialInterval: '200 milliseconds' },
+  scheduleToCloseTimeout: '30 seconds',
+  retry: { maximumAttempts: 9, initialInterval: '200 milliseconds', backoffCoefficient: 1 },
 });
 const batchWriteActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '1 minute',
@@ -104,8 +106,8 @@ function recoverDispatch<A extends { deadlineAt?: number }, R>(run: (args: A) =>
       if (!(cause instanceof TimeoutFailure) || cause.timeoutType !== 'HEARTBEAT' ||
           cause.lastHeartbeatDetails != null || CancellationScope.current().consideredCancelled ||
           args.deadlineAt === undefined || args.deadlineAt - Date.now() < 2_000) throw error;
-      // If entry and heartbeat raced, the gateway must see the original
-      // operation identity, not a second independent spending opportunity.
+      // Preserve the original identity where the gateway reserves a budget.
+      // Tenant calls bypass that reservation and can still race the first call.
       return run({ ...args, recoveryOfActivityId: error.activityId });
     }
   };
@@ -406,10 +408,10 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   const startedAt = Date.now();
   const recover = patched(FAST_DISPATCH_PATCH);
-  const quick = recover ? quickActs : dbActs;
+  const shortWrites = recover ? quickWriteActs : dbActs;
   const writes = recover ? batchWriteActs : dbActs;
-  const checkpoint = recover ? quickCheckpointActs : checkpointActs;
-  const evidenceMode = await quick.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
+  const checkpoint = recover ? quickWriteActs : checkpointActs;
+  const evidenceMode = await shortWrites.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
   const evidenceVersion = evidenceMode === 1 && patched(HOME_DRAFT_PATCH) ? 1 as const : undefined;
   const evidence = evidenceVersion ? { evidenceVersion } : {};
 
@@ -436,13 +438,13 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     if (patched(PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, website, ...command, ...evidence };
       const twoStageEnabled = patched(TWO_STAGE_SOL_UNDERSTANDING_PATCH)
-        ? await quick.isTwoStageUnderstandingEnabled()
+        ? await (recover ? quickReadActs : dbActs).isTwoStageUnderstandingEnabled()
         : false;
       const result = await extractWebsitePages({
         website: authority,
         deadlineAt: startedAt + INTERACTIVE_EXTRACTION_MS,
         activities: recover ? recoverableIo : interactiveActs,
-        selectSubpages: recover ? quick.selectWebsiteSubpages : interactiveActs.selectWebsiteSubpages,
+        selectSubpages: recover ? quickReadActs.selectWebsiteSubpages : interactiveActs.selectWebsiteSubpages,
         setStage: (current) => { stage = current; },
         ...(evidenceVersion ? { saveHomepage: page => checkpoint.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
         ...(twoStageEnabled ? { twoStageFast: true } : {}),
@@ -451,7 +453,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       });
       partial = result.partial;
       stage = 'persistClaims';
-      if (result.progress) await quick.persistWebsiteProgress({ ...authority, pages: result.progress });
+      if (result.progress) await shortWrites.persistWebsiteProgress({ ...authority, pages: result.progress });
       else if (result.backfill?.links.length) {
         await checkpoint.persistWebsiteProgress({
           ...authority, backfill: true,
@@ -481,7 +483,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       await writes.persistPublicContacts({ ...authority, pages: result.pages });
       if (result.profile) {
         stage = 'extractProfile';
-        await quick.persistWebsiteProfile({ ...authority, ...result.profile });
+        await shortWrites.persistWebsiteProfile({ ...authority, ...result.profile });
       }
       if (twoStageEnabled) {
         let homeKey: string | undefined;
@@ -674,7 +676,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     ) {
       try {
         await CancellationScope.nonCancellable(() =>
-          quick.recordUnderstandingFailure({
+          shortWrites.recordUnderstandingFailure({
             workspaceId,
             companyId,
             ...command,
@@ -692,7 +694,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   if (twoStageFastPending) {
     // 两段式首屏落 REVIEW 并记录 fast=completed（以及开启时的 deep=running），随后在独立块内跑后台深度终稿。
-    const { runDeepStage } = await quick.completeFastUnderstandingStage({
+    const { runDeepStage } = await shortWrites.completeFastUnderstandingStage({
       ...twoStageFastPending.authority,
       ...(partial === undefined ? {} : { partial }),
       partialPages: twoStageFastPending.partialPages,
@@ -711,7 +713,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   }
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
-  await quick.setStatus({
+  await shortWrites.setStatus({
     companyId, workspaceId, ...command, ...evidence, status: 'REVIEW',
     ...(partial === undefined ? {} : { partial }),
   });
