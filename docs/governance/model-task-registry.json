@@ -549,11 +549,11 @@
       "registeredOnly": false
     },
     "retrieval.answerability": {
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 25000,
+      "timeoutMs": 18000,
       "primaryAttemptTimeoutMs": null,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
@@ -563,11 +563,12 @@
       "promptSources": [
         "apps/api/src/ai-tasks/retrieval-answerability.ts",
         "apps/api/src/discovery/shared-pool-recall.ts#recallCandidates",
-        "apps/api/src/seller-knowledge/seller-documents.service.ts#search"
+        "apps/api/src/seller-knowledge/seller-documents.service.ts#search",
+        "apps/api/src/seller-knowledge/seller-document-search-verifier.ts#verifyAndRankSearchCandidates"
       ],
       "routeTier": "dedicated",
       "registeredOnly": false,
-      "promptTemplateHash": "188bb8d4e75757ce270336100eb4ef09a48f7af7d814e503936c1c147b213550"
+      "promptTemplateHash": "fa5dbdf92a2e9d0e37a58e419d09cafa91ed8df9e3647e1e75baad6a03b12bdf"
     }
   },
   "calls": [
@@ -1997,20 +1998,43 @@
     {
       "id": 54,
       "taskId": "retrieval.answerability",
-      "name": "retrieval.answerability（资料和公司问答证据）",
-      "code": "apps/api/src/ai-tasks/retrieval-answerability.ts",
-      "purpose": "在已授权的候选中核对原问题所需的证据，只返回下标",
+      "name": "retrieval.answerability（卖家资料）",
+      "code": "apps/api/src/seller-knowledge/seller-documents.service.ts",
+      "purpose": "检索卖家分块后核对原问，故障时返回标为未核实的原文供人工查阅",
       "route": "registered",
       "inputDataCategories": [
         "公司资料",
         "文件",
         "个人数据"
       ],
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 25000,
+      "timeoutMs": 18000,
+      "primaryAttemptTimeoutMs": null,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_RETRIEVAL_MODEL"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 55,
+      "taskId": "retrieval.answerability",
+      "name": "retrieval.answerability（公司池）",
+      "code": "apps/api/src/discovery/shared-pool-recall.ts",
+      "purpose": "对公司池显式问题按公司检查证据，缺查询向量或判定失败时降级",
+      "route": "registered",
+      "inputDataCategories": [
+        "公司资料",
+        "用户问题"
+      ],
+      "promptVersion": "prompt-v2",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "reasoningEffort": null,
+      "timeoutMs": 18000,
       "primaryAttemptTimeoutMs": null,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",

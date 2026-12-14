@@ -1,4 +1,4 @@
-import { selectAnswerEvidence, type RetrievalQuestion } from '../ai-tasks/retrieval-answerability';
+import { evidenceWindow, selectAnswerEvidence, type RetrievalQuestion } from '../ai-tasks/retrieval-answerability';
 import { directProductTerms, productFamilyVerificationTerms, type ProductIntent } from './product-intent';
 import { assessSharedPoolEvidence, sharedFactCurrent } from './shared-pool-evidence';
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
@@ -276,9 +276,16 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
   async recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult> {
     const nowMs = query.nowMs ?? Date.now();
     const limit = Math.min(MAX_RECALL_LIMIT, Math.max(1, query.limit ?? DEFAULT_RECALL_LIMIT));
+    const window = query.question ? evidenceWindow(limit) : limit;
+    const vector = query.queryEmbedding?.vector;
+    if (query.question && (!vector || vector.length !== 1024 ||
+        !vector.every((v) => Number.isFinite(v) && Math.abs(v) <= 65504) ||
+        !vector.some((v) => Math.abs(v) > 2 ** -25))) {
+      return { candidates: [], totalScanned: 0, hotCount: 0, warmCount: 0, coldCount: 0, cooledDownCount: 0, degraded: true };
+    }
     const familyTerms = productFamilyVerificationTerms(query.productIntent);
     // Over-fetch slightly so down-ranked/excluded crowded domains still yield full target limit.
-    const scanLimit = Math.min(MAX_RECALL_LIMIT, Math.max(limit, Math.ceil(limit * 1.5)));
+    const scanLimit = Math.min(MAX_RECALL_LIMIT, Math.max(window, Math.ceil(window * 1.5)));
 
     const filter: EntityGraphRecallFilter = {
       countries: query.countries,
@@ -343,7 +350,7 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
       }
     }
 
-    const result = rankSharedPoolCandidates({ rows, cooldownByDomain, query: { ...query, limit }, nowMs });
+    const result = rankSharedPoolCandidates({ rows, cooldownByDomain, query: { ...query, limit: window }, nowMs });
     if (query.question) {
       const candidates = await selectAnswerEvidence(
         query.question, 'company', result.candidates,
@@ -356,7 +363,7 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
           }),
         }),
       );
-      return { ...result, candidates: candidates ?? [], degraded: cooldownDegraded || candidates === null };
+      return { ...result, candidates: candidates?.slice(0, limit) ?? [], degraded: cooldownDegraded || candidates === null };
     }
     return cooldownDegraded ? { ...result, degraded: true } : result;
   }

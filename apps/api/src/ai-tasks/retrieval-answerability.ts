@@ -1,7 +1,17 @@
+import { Logger } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
+import { ProviderOutputError } from '../model-gateway/providers/provider-output-error';
 import { withTaskTimeoutSignal } from '../execution-limits/model-timeout';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { getTask } from './task-registry';
+
+const logger = new Logger('RetrievalAnswerability');
+
+export function evidenceWindow(limit: number): number {
+  return Math.min(50, Math.max(20, limit * 3));
+}
 
 export interface RetrievalQuestion {
   readonly text: string;
@@ -28,6 +38,13 @@ export async function selectAnswerEvidence<T>(
     const { title, verifiedSubject, text } = describe(candidate);
     return { index, verifiedSubject, title: title.slice(0, 200), text: text.slice(0, budget) };
   });
+  // A workspace is not a task. Each search owns one counter, shared with any repair.
+  const runId = randomUUID();
+  const signal = withTaskTimeoutSignal(undefined, task.timeoutMs);
+  const unavailable = (reason: 'limit' | 'timeout' | 'invalid_output' | 'gateway') => {
+    logger.warn({ event: 'retrieval.answerability.failed', corpus, runId, reason });
+    return null;
+  };
   try {
     const { data } = await executeStructuredTaskWithRuntime<{ indices: number[] }>(
       question.gateway,
@@ -38,15 +55,26 @@ export async function selectAnswerEvidence<T>(
         prompt: JSON.stringify({ corpus, query, passages }),
         schema: task.outputSchema,
         maxCostCents: task.maxCostCents,
-        signal: withTaskTimeoutSignal(undefined, task.timeoutMs),
+        signal,
       },
-      { workspaceId: question.workspaceId },
+      { workspaceId: question.workspaceId, runId },
     );
+    if (!Array.isArray(data?.indices)) return unavailable('invalid_output');
     const indices = new Set(data.indices);
     if (indices.size !== data.indices.length ||
-        data.indices.some((i) => !Number.isInteger(i) || i < 0 || i >= candidates.length)) return null;
+        data.indices.some((i) => !Number.isInteger(i) || i < 0 || i >= candidates.length)) {
+      return unavailable('invalid_output');
+    }
     return candidates.filter((_, index) => indices.has(index));
-  } catch {
-    return null;
+  } catch (error) {
+    if (error instanceof TechnicalTaskLimitExceededError) return unavailable('limit');
+    if (signal?.aborted || (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name))) {
+      return unavailable('timeout');
+    }
+    // The structured runtime also rejects schema violations before handing back data.
+    if (error instanceof ProviderOutputError || (error instanceof Error && error.message.startsWith('output invalid:'))) {
+      return unavailable('invalid_output');
+    }
+    return unavailable('gateway');
   }
 }

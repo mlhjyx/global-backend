@@ -151,13 +151,14 @@ export class SellerCompanyDocumentsController {
     type: 'array',
     items: {
       type: 'object',
-      required: ['documentId', 'filename', 'seq', 'text', 'score'],
+      required: ['documentId', 'filename', 'seq', 'text', 'score', 'answerabilityVerified'],
       properties: {
         documentId: { type: 'string', format: 'uuid' },
         filename: { type: 'string' },
         seq: { type: 'integer' },
         text: { type: 'string' },
         score: { type: 'number' },
+        answerabilityVerified: { type: 'boolean', description: 'false 表示智能核对暂不可用，仅供人工查阅原文。' },
       },
     },
   })

@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ModelGateway } from '../model-gateway/model-gateway';
-import { selectAnswerEvidence } from '../ai-tasks/retrieval-answerability';
+import { evidenceWindow, selectAnswerEvidence } from '../ai-tasks/retrieval-answerability';
 import { randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { PrismaService } from '../prisma/prisma.service';
@@ -580,7 +580,7 @@ export class SellerDocumentsService {
     query: string,
     limit: number,
   ): Promise<
-    Array<{ documentId: string; filename: string; seq: number; text: string; score: number }>
+    Array<{ documentId: string; filename: string; seq: number; text: string; score: number; answerabilityVerified: boolean }>
   > {
     const trimmed = query.trim();
     if (trimmed.length < 2 || trimmed.length > 500) {
@@ -591,7 +591,7 @@ export class SellerDocumentsService {
     const n = Math.min(Math.max(limit, 1), 50);
     let vector: number[];
     try {
-      const embedded = await this.embeddings.embedQuery(trimmed, 'seller_document', undefined, ctx.workspaceId);
+      const embedded = await this.embeddings.embedQuery(trimmed, 'seller_document', AbortSignal.timeout(5_000), ctx.workspaceId);
       // halfvec 最小正数为 2^-24，半个单位及以下舍入为零。零向量没有余弦距离。
       if (
         !Array.isArray(embedded) ||
@@ -609,10 +609,11 @@ export class SellerDocumentsService {
     }
     const literal = `[${vector.join(',')}]`;
     const plan = buildSearchQueryPlan(trimmed);
-    const vecLimit = Math.min(Math.max(n * 4, 40), 120);
-    const lexLimit = Math.min(Math.max(n * 2, 20), 60);
-    const idLimit = Math.min(Math.max(n * 2, 20), 50);
-    const outerLimit = Math.min(Math.max(n * 6, 60), 150);
+    const window = evidenceWindow(n);
+    const vecLimit = Math.min(Math.max(window * 4, 40), 120);
+    const lexLimit = Math.min(Math.max(window * 2, 20), 60);
+    const idLimit = Math.min(Math.max(window * 2, 20), 50);
+    const outerLimit = Math.min(Math.max(window * 6, 60), 150);
     const embedModel: string = this.embeddings.model;
     const embedVersion: string = this.embeddings.version;
 
@@ -805,23 +806,25 @@ export class SellerDocumentsService {
           docHeadMeta: head?.doc_head_meta ?? null,
         };
       });
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 1_000, timeout: 4_000 });
 
-    const ranked = verifyAndRankSearchCandidates(plan, candidateRows, n);
+    const ranked = verifyAndRankSearchCandidates(plan, candidateRows, window);
     const hits = await selectAnswerEvidence(
       { text: trimmed, workspaceId: ctx.workspaceId, gateway: this.gateway },
       'seller', ranked, (hit) => ({
         title: hit.filename,
-        verifiedSubject: plan.models.length === 1 ? plan.models[0].raw : undefined,
+        verifiedSubject: hit.verifiedSubject,
         text: hit.text,
       }),
     );
-    if (!hits) {
-      throw new ServiceUnavailableException({
-        error: { code: 'SELLER_DOCUMENT_SEARCH_UNAVAILABLE', message: '资料核对暂时不可用，请稍后重试' },
-      });
-    }
-    return hits;
+    // Manual library search may show eligible originals on a failed check. A verified
+    // empty result stays empty, including when the user requested very few results.
+    const selected = (hits ?? ranked).slice(0, n);
+    if (hits && !plan.attributes.every((attr) => selected.some((hit) => hit.attributes.includes(attr)))) return [];
+    return selected.map(({ verifiedSubject: _subject, attributes: _attributes, ...hit }) => ({
+      ...hit,
+      answerabilityVerified: hits !== null,
+    }));
   }
 
   async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
