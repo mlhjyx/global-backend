@@ -494,7 +494,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
   }
 
   const digest = createHash('sha256').update(html ?? '').digest('hex');
-  const { document: rawDoc } = parseHTML(bounded);
+  const { document: rawDoc } = parseHTML(bounded.trim() ? bounded : '<html><body></body></html>');
   const doc = rawDoc as unknown as Document;
 
   const pubMeta =

@@ -81,6 +81,8 @@ export interface BindWebsitePeopleOutputs {
 
 const ANNOUNCEMENT_URL_RE =
   /\b(?:appoint(?:ed|ment|s)?|joins?|joined|welcomes?|named as|new (?:[\w-]+ ){0,3}(?:manager|director|ceo))\b/iu;
+const CORPORATE_PROXY_ENTITY_RE =
+  /(?:represented by|vertreten durch)\s+[^.,;\n]{1,90}\b(?:gmbh|se|ag|ltd|limited|inc|llc|plc|sarl|sas|bv|nv|kg|management|holding)\b/iu;
 const CORPORATE_GROUP_OR_PROXY_RE =
   /\b(?:group of companies|across (?:the |our )?group|group\s+(?:ceo|cfo|coo|chief|executive|board|management|leadership)|subsidiar(?:y|ies) of)\b|(?:represented by|vertreten durch)\s+[^.,;\n]{1,90}\b(?:gmbh|se|ag|ltd|limited|inc|llc|plc|sarl|sas|bv|nv|kg|management|holding)\b/iu;
 const WITHIN_CORPORATE_GROUP_RE =
@@ -465,6 +467,13 @@ export function bindWebsitePeople<T extends Person>(
           (b) =>
             hasCorporateGroupOrProxySignal(b.text, company.name) ||
             isThirdPartyCompanyAttribution({ title: p.title, evidence: b.text }, company),
+        ) ||
+        blocks.some(
+          (b) =>
+            !b.isFooter &&
+            b.text.length <= 800 &&
+            containsWholePhraseTokens(b.nameText, key) &&
+            CORPORATE_PROXY_ENTITY_RE.test(b.text),
         );
 
       let affiliationStatus: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY' = 'PENDING_VERIFY';
