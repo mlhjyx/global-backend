@@ -878,7 +878,7 @@ export async function processStreamingL1MicroBatchHelper(
               cacheHits: (l1.cacheHits ?? 0) + (item.source === 'cache' ? 1 : 0),
               escalatedCount: (l1.escalatedCount ?? 0) + (item.escalated ? 1 : 0),
               fitMatch: selection?.matches ?? l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
-              fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
+              fitWeak: selection?.weak ?? l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
               fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
             },
           },
@@ -908,7 +908,8 @@ export async function processStreamingL1MicroBatchHelper(
         where: { id: args.runId },
         data: { stats: nextStats as unknown as Prisma.InputJsonValue },
       });
-      if (isAsyncRateLimitRetry && run.status !== 'RUNNING' && (fit.verdict === 'match' || fit.verdict === 'weak')) {
+      if (isAsyncRateLimitRetry && run.status !== 'RUNNING' && !selection?.duplicates.has(prep.company.id) &&
+          (fit.verdict === 'match' || fit.verdict === 'weak')) {
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,

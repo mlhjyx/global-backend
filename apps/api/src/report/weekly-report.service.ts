@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { loadManufacturerProofExpiries } from '../lead/manufacturer-proof-validity';
 import { randomUUID } from 'node:crypto';
 import {
@@ -431,7 +432,7 @@ export class WeeklyReportService {
             icpId,
             OR: [
               { status: { in: [...DELIVERED_LEAD_STATUSES] } },
-              { status: 'REVIEW', fitVerdict: 'match' },
+              { status: 'REVIEW', fitVerdict: 'match', AND: representativeLeadWhere() },
             ],
           }
         : {

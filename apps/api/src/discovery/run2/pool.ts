@@ -1,9 +1,10 @@
+import { representativeLeadWhere } from '../../lead/lead-query-hygiene';
 import type { Prisma } from '@prisma/client';
 import { readBuyerScenarioFromPlan } from '../buyer-procurement-scenarios';
 
 /** Only unjudged or explicitly provisional rows may be changed by a quick pass. */
 export function revisableProvisionalLeadWhere(): Prisma.LeadWhereInput {
-  return { OR: [
+  return { AND: representativeLeadWhere(), OR: [
     { status: 'DISCOVERED', OR: [
       { fitVerdict: null },
       { fitReasons: { path: ['source'], equals: 'quick_scan' } },

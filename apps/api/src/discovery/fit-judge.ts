@@ -1,3 +1,4 @@
+import { lockBuyerProjection } from '../lead/lead-query-hygiene';
 import { Prisma } from '@prisma/client';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import {
@@ -141,7 +142,10 @@ export async function upsertLeadFit(
   icpId: string,
   canonicalCompanyId: string,
   judgment: FitJudgment,
+  projection?: Awaited<ReturnType<typeof lockBuyerProjection>>,
 ): Promise<void> {
+  const grouping = 'buyerRunId' in judgment.fitReasons ? undefined
+    : projection ?? await lockBuyerProjection(tx, workspaceId, icpId, canonicalCompanyId);
   // P3 J07：stale 标记随 fitReasons 落库（lead.fitReasons JSON），供 J20 面板禁止推荐/导出。
   const fitReasons = (
     judgment.sanctionsStale
@@ -160,7 +164,7 @@ export async function upsertLeadFit(
     },
     update: {
       fitVerdict: judgment.verdict,
-      fitReasons,
+      fitReasons: { ...fitReasons as Prisma.InputJsonObject, ...grouping?.metadata },
       version: { increment: 1 },
     },
     create: {

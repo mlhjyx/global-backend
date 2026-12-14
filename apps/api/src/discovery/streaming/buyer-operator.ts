@@ -100,25 +100,12 @@ interface BuyerSide {
   readonly domain: string | null;
   readonly attributes?: unknown;
   readonly operator?: BuyerOperatorEvidence;
-  readonly mergedRegistrations?: readonly OperatorRegistration[];
 }
 
 export interface RegistrableBuyerMatch {
   readonly domain: string;
   readonly registration?: OperatorRegistration;
   readonly sources: readonly { host: string; url?: string; registration?: OperatorRegistration }[];
-}
-
-export function readMergedBuyerRegistrations(value: unknown, domain: string): OperatorRegistration[] {
-  const match = record(value);
-  if (match.domain !== domain || !Array.isArray(match.sources)) return [];
-  return match.sources.slice(0, 2).flatMap(value => {
-    const source = record(value);
-    if (typeof source.host !== 'string' || buyerRegistrableDomain(source.host) !== domain) return [];
-    const key = record(source.registration);
-    const registered = registration(key.scheme, key.number);
-    return registered ? [registered] : [];
-  });
 }
 
 function registryUrl(key: OperatorRegistration): string {
@@ -134,9 +121,7 @@ export function registrableBuyerRelation(left: BuyerSide, right: BuyerSide):
   if (!domain || domain !== buyerRegistrableDomain(right.domain)) return undefined;
 
   const a = boundRegistration(left.attributes) ?? left.operator;
-  const rightRegistration = boundRegistration(right.attributes) ?? right.operator;
-  const mergedRegistration = right.mergedRegistrations?.find(key => key.scheme === a?.scheme);
-  const b = rightRegistration?.scheme === a?.scheme ? rightRegistration : mergedRegistration ?? rightRegistration;
+  const b = boundRegistration(right.attributes) ?? right.operator;
   // Different identifiers in the same register prove different legal entities.
   // Identifiers from different schemes can also be issued to the same entity.
   if (a && b && a.scheme === b.scheme && !sameRegistration(a, b)) return { distinct: true };
@@ -148,6 +133,6 @@ export function registrableBuyerRelation(left: BuyerSide, right: BuyerSide):
   return { match: {
     domain,
     ...(a && b && sameRegistration(a, b) ? { registration: { scheme: a.scheme, number: a.number } } : {}),
-    sources: [evidence(left.domain, left.operator, a), evidence(right.domain, right.operator, rightRegistration)],
+    sources: [evidence(left.domain, left.operator, a), evidence(right.domain, right.operator, b)],
   } };
 }

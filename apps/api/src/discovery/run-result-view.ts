@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import type { Prisma } from '@prisma/client';
 import { QUALIFICATION_BATCH_SCORED_EVENT } from './run2/run-events';
 
@@ -160,6 +161,14 @@ export async function buildRunResultView(
     }),
   ]);
   const duplicates = new Set(duplicateJobs.map(job => job.canonicalCompanyId));
+  if (duplicates.size) {
+    const accepted = await tx.lead.findMany({
+      where: { icpId: run.icpId, canonicalCompanyId: { in: [...duplicates] },
+        status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] } },
+      select: { canonicalCompanyId: true },
+    });
+    for (const lead of accepted) duplicates.delete(lead.canonicalCompanyId);
+  }
   const candidateIds = jobs.map((job) => job.canonicalCompanyId);
 
   const [companies, scoringEvents] = await Promise.all([
@@ -198,6 +207,7 @@ export async function buildRunResultView(
         where: {
           icpId: run.icpId,
           canonicalCompanyId: { in: latestIds },
+          AND: representativeLeadWhere(),
           ...(args.includeUnjudged === true ? {} : { fitVerdict: { not: null } }),
         },
         select: {
@@ -245,8 +255,8 @@ export async function buildRunResultView(
         available: scoringEvents.length > 0,
         label: scoringEvents.length > 0 ? 'this_run' : 'not_scored_in_run',
         batches: scoringEvents.length,
-        scoredCompanies: thisRun.size,
-        truncated: thisRun.size > RUN_RESULT_VIEW_LIMIT,
+        scoredCompanies: thisRunItems.length,
+        truncated: thisRunItems.length > RUN_RESULT_VIEW_LIMIT,
         scoredAt,
         items: thisRunItems.slice(0, RUN_RESULT_VIEW_LIMIT),
       },

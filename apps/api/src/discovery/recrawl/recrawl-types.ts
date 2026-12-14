@@ -1,3 +1,4 @@
+import { representativeLeadWhere } from '../../lead/lead-query-hygiene';
 /**
  * Shared types, explicit free-source/tool whitelists, and PII-free telemetry contracts
  * for existing-company recrawl (`CompanyRecrawlService` + CLI).
@@ -172,7 +173,7 @@ export function recrawlLeadFilter(scope?: RecrawlLeadScope) {
   if (scope.buyerOnly) {
     clauses.push({ fitVerdict: { in: ['match', 'weak'] }, queue: { in: ['recommended', 'needs_review'] } });
   }
-  return clauses.length ? { leads: { some: { AND: clauses } } } : undefined;
+  return clauses.length ? { leads: { some: { AND: [...clauses, representativeLeadWhere()] } } } : undefined;
 }
 
 export interface CompanyRecrawlOptions {

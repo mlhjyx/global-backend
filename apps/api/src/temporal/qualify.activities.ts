@@ -3,7 +3,7 @@ import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { isDuplicateBuyer } from '../lead/lead-query-hygiene';
+import { isDuplicateBuyer, representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { scoreLead } from '../lead/scoring';
 import { leadCandidateBatchRef, QUALIFICATION_RULE_VERSION } from '../lead/lead-qualified-snapshot';
 import { RuleLike } from '../icp/rule-engine';
@@ -507,7 +507,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         select: { id: true },
       });
       return job ? tx.lead.findFirst({
-        where: { icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
+        where: { AND: representativeLeadWhere(), icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
       }) : null;
     });
     if (!lead) return;

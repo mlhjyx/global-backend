@@ -1,3 +1,4 @@
+import { normalizeCountryValue } from '../discovery/company-normalization';
 import type { Prisma } from '@prisma/client';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
 import { samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
@@ -42,7 +43,9 @@ function related(a: Buyer, b: Buyer): boolean {
   const right = boundRegistration(b.attributes) ?? b.operator;
   if (left && right && left.scheme === right.scheme && left.number === right.number) return true;
   if (a.independentPurchasing || b.independentPurchasing) return false;
-  if (a.country && b.country && a.country !== b.country) return false;
+  const countryA = normalizeCountryValue(a.country);
+  const countryB = normalizeCountryValue(b.country);
+  if (countryA && countryB && countryA !== countryB) return false;
   const domain = registrableBuyerRelation(a, b);
   if (domain) return 'match' in domain;
   if (left && right && left.scheme === right.scheme && a.domain && a.domain === b.domain) return false;
@@ -80,6 +83,7 @@ interface BuyerSelection {
   duplicates: Set<string>;
   reviews: Map<string, string>;
   matches: number;
+  weak: number | undefined;
 }
 
 /** The caller has written company_done and holds the run lock until all projections commit. */
@@ -131,7 +135,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
   members.sort((a, b) => Number(b.accepted) - Number(a.accepted) || compareEvidence(a, b));
   const groups: Buyer[][] = [];
   for (const buyer of members) {
-    const group = !buyer.accepted && groups.find(g => g[0]!.verdict === 'match' && g.every(b => related(b, buyer)));
+    const group = !buyer.accepted && groups.find(g => (g[0]!.accepted || g[0]!.verdict === 'match') && g.every(b => related(b, buyer)));
     if (group) group.push(buyer);
     else groups.push([buyer]);
   }
@@ -158,9 +162,17 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
           data: { lastErrorCode: code } });
       }
       if (prior.runId === runId && prior.companyId === winner.id && prior.suggestedCompanyId === decision.suggestedCompanyId) continue;
-      if (lead && reasons.buyerRunId === runId) {
+      // An in-flight retry can cross a rollout. Legacy fits had no buyerRunId.
+      // Do not attach an old group's decision to a newer fit for this ICP.
+      const legacy = lead && reasons.buyerRunId === undefined && prior.runId === undefined
+        ? await tx.discoveryCompanyJob.findFirst({
+            where: { workspaceId, canonicalCompanyId: buyer.id, verdictDeep: { not: null }, run: { icpId } },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { runId: true },
+          })
+        : null;
+      if (lead && (reasons.buyerRunId === runId || legacy?.runId === runId)) {
         await tx.lead.update({ where: { id: lead.id }, data: { version: { increment: 1 },
-          fitReasons: { ...reasons, buyerRepresentative: decision } as Prisma.InputJsonObject } });
+          fitReasons: { ...reasons, buyerRunId: runId, buyerRepresentative: decision } as Prisma.InputJsonObject } });
       }
       if (duplicate || review || job.lastErrorCode !== code) {
         const registration = registrableBuyerRelation(buyer, winner);
@@ -179,5 +191,6 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
     }
   }
   return { duplicates, reviews,
+    weak: includeWeak ? jobs.filter(job => job.verdictDeep === 'weak' && !duplicates.has(job.canonicalCompanyId)).length : undefined,
     matches: jobs.filter(job => job.verdictDeep === 'match' && !duplicates.has(job.canonicalCompanyId)).length };
 }
