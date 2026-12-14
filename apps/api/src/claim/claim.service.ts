@@ -67,28 +67,27 @@ export class ClaimService {
       const hasBatchDelegates =
         referencedClaims.length > 0 &&
         typeof (tx as unknown as { sellerDocument?: { findMany?: unknown } }).sellerDocument?.findMany === 'function';
-      const expiredDocIds =
-        status !== 'EXPIRED' && hasBatchDelegates
-          ? [
-              ...new Set(
-                claims
-                  .filter((c) => c.status === 'EXPIRED' && c.verifiedBy === null)
-                  .map((c) => byClaim.get(c.id)?.documentId)
-                  .filter((id): id is string => typeof id === 'string'),
-              ),
-            ]
-          : [];
-      const expiredDocRevById =
+      const expiredDocIds = hasBatchDelegates
+        ? [
+            ...new Set(
+              claims
+                .filter((c) => c.status === 'EXPIRED' && c.verifiedBy === null)
+                .map((c) => byClaim.get(c.id)?.documentId)
+                .filter((id): id is string => typeof id === 'string'),
+            ),
+          ]
+        : [];
+      const expiredDocById =
         expiredDocIds.length > 0
           ? new Map(
               (
                 await tx.sellerDocument.findMany({
                   where: { id: { in: expiredDocIds }, workspaceId: ctx.workspaceId },
-                  select: { id: true, parseRevision: true },
+                  select: { id: true, parseRevision: true, deletedAt: true },
                 })
-              ).map((d) => [d.id, d.parseRevision]),
+              ).map((d) => [d.id, d]),
             )
-          : new Map<string, number | null>();
+          : new Map<string, { id: string; parseRevision: number | null; deletedAt: Date | null }>();
       const batchedBindings = hasBatchDelegates
         ? await loadDocumentClaimBindingsInTransaction(tx, { workspaceId: ctx.workspaceId, companyId }, referencedClaims)
         : null;
@@ -104,11 +103,17 @@ export class ClaimService {
           out.push({ ...claim, documentSource: null });
           continue;
         }
-        if (status !== 'EXPIRED' && claim.status === 'EXPIRED' && claim.verifiedBy === null && reference.documentId) {
-          const currentRev = expiredDocRevById.get(reference.documentId) ?? null;
-          if (currentRev !== null && reference.parseRevision < currentRev) {
-            continue;
-          }
+        const expiredDoc =
+          claim.status === 'EXPIRED' && claim.verifiedBy === null && reference.documentId
+            ? (expiredDocById.get(reference.documentId) ?? null)
+            : null;
+        const retiredByReparseOnLiveDoc =
+          expiredDoc !== null &&
+          expiredDoc.deletedAt === null &&
+          expiredDoc.parseRevision !== null &&
+          reference.parseRevision < expiredDoc.parseRevision;
+        if (status !== 'EXPIRED' && retiredByReparseOnLiveDoc) {
+          continue;
         }
         const binding = batchedBindings
           ? (batchedBindings.get(claim.id) ?? null)
@@ -120,12 +125,16 @@ export class ClaimService {
         // Source availability is decided by the current binding alone; approval
         // proof validity only governs consumption by APPROVED consumers.
         const sourceCurrent = binding !== null;
+        // 资料未删除且仅为重解析作废的旧版待审，在 EXPIRED 审计列表里保留正文与片段以便核对；
+        // 已删除/软删文档仍按 DSR 要求脱敏为 null，不透出历史正文。
+        const revealSupersededExpiredAudit = status === 'EXPIRED' && retiredByReparseOnLiveDoc;
+        const revealContent = sourceCurrent || revealSupersededExpiredAudit;
         const { statement: claimStatement, evidence: claimEvidence, ...rest } = claim;
         out.push({
           ...rest,
-          // 来源失效/删除时不渲染历史全文、偏移或可能等于原句的 statement；只给准确状态与审计事实。
-          statement: sourceCurrent ? claimStatement : null,
-          evidence: sourceCurrent
+          // 来源失效/删除时不渲染历史全文、偏移或可能等于原句的 statement；重解析作废的未删文档草稿在 EXPIRED 审计视图保留正文。
+          statement: revealContent ? claimStatement : null,
+          evidence: revealContent
             ? claimEvidence
             : claimEvidence.map((evidence) => ({
                 ...evidence,
@@ -139,7 +148,7 @@ export class ClaimService {
           documentSource: {
             status: sourceCurrent ? 'CURRENT' : 'UNAVAILABLE',
             documentId: reference.documentId,
-            parseRevision: binding?.parseRevision ?? null,
+            parseRevision: binding?.parseRevision ?? (revealSupersededExpiredAudit ? reference.parseRevision : null),
           },
         });
       }
@@ -160,8 +169,10 @@ export class ClaimService {
       if (!existing) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'claim not found' } });
       }
-      const [reference] = await tx.$queryRaw<Array<{ id: string; document_id: string | null }>>(Prisma.sql`
-        SELECT r."id"::text, r."document_id"::text
+      const [reference] = await tx.$queryRaw<
+        Array<{ id: string; document_id: string | null; parse_revision: number }>
+      >(Prisma.sql`
+        SELECT r."id"::text, r."document_id"::text, r."parse_revision"
           FROM "claim_document_evidence" r
          WHERE r."workspace_id" = ${ctx.workspaceId}::uuid AND r."claim_id" = ${claimId}::uuid
          LIMIT 2
@@ -217,6 +228,26 @@ export class ClaimService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'claim not found' } });
       }
       if (claim.status !== 'NEEDS_REVIEW') {
+        if (
+          target === 'APPROVED' &&
+          claim.status === 'EXPIRED' &&
+          claim.verifiedBy === null &&
+          documentClaim &&
+          reference.document_id !== null
+        ) {
+          const doc = await tx.sellerDocument.findFirst({
+            where: { id: reference.document_id, workspaceId: ctx.workspaceId, deletedAt: null },
+            select: { parseRevision: true },
+          });
+          if (doc && doc.parseRevision !== null && reference.parse_revision < doc.parseRevision) {
+            throw new ConflictException({
+              error: {
+                code: 'CLAIM_SUPERSEDED_BY_REPARSE',
+                message: '该待审草稿已因资料重新解析而作废并由新结果替换，请刷新后审核新版待审事实',
+              },
+            });
+          }
+        }
         throw new ConflictException({
           error: {
             code: 'INVALID_STATE',
@@ -456,8 +487,10 @@ export class ClaimService {
       if (!existing) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'claim not found' } });
       }
-      const [reference] = await tx.$queryRaw<Array<{ id: string; document_id: string | null }>>(Prisma.sql`
-        SELECT r."id"::text, r."document_id"::text
+      const [reference] = await tx.$queryRaw<
+        Array<{ id: string; document_id: string | null; parse_revision: number }>
+      >(Prisma.sql`
+        SELECT r."id"::text, r."document_id"::text, r."parse_revision"
           FROM "claim_document_evidence" r
          WHERE r."workspace_id" = ${ctx.workspaceId}::uuid AND r."claim_id" = ${claimId}::uuid
          LIMIT 2
@@ -547,11 +580,41 @@ export class ClaimService {
         },
       });
       const byId = new Map(claims.map((c) => [c.id, c]));
-      return conflicts.map((c) => ({
-        ...c,
-        claimA: byId.get(c.claimAId) ?? null,
-        claimB: byId.get(c.claimBId) ?? null,
-      }));
+      const docRefs =
+        claimIds.length > 0
+          ? await tx.claimDocumentEvidence.findMany({
+              where: { workspaceId: ctx.workspaceId, companyId, claimId: { in: claimIds } },
+              select: { claimId: true, documentId: true, parseRevision: true },
+            })
+          : [];
+      const docIds = [...new Set(docRefs.map((r) => r.documentId).filter((id): id is string => typeof id === 'string'))];
+      const docs =
+        docIds.length > 0
+          ? await tx.sellerDocument.findMany({
+              where: { id: { in: docIds }, workspaceId: ctx.workspaceId, deletedAt: null },
+              select: { id: true, parseRevision: true },
+            })
+          : [];
+      const docRevById = new Map(docs.map((d) => [d.id, d.parseRevision]));
+      const reparsedClaimIds = new Set<string>();
+      for (const ref of docRefs) {
+        if (!ref.documentId) continue;
+        const curRev = docRevById.get(ref.documentId) ?? null;
+        if (curRev !== null && ref.parseRevision < curRev) {
+          reparsedClaimIds.add(ref.claimId);
+        }
+      }
+      return conflicts.map((c) => {
+        const sourceReparsedNeedsReview =
+          c.status === 'OPEN' && (reparsedClaimIds.has(c.claimAId) || reparsedClaimIds.has(c.claimBId));
+        return {
+          ...c,
+          claimA: byId.get(c.claimAId) ?? null,
+          claimB: byId.get(c.claimBId) ?? null,
+          sourceReparsedNeedsReview,
+          reviewNotice: sourceReparsedNeedsReview ? '来源已重新解析，需复核' : null,
+        };
+      });
     });
   }
 

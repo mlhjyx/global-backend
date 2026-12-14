@@ -1,5 +1,6 @@
 import {
   hasValidDocumentClaimApprovalAudit,
+  isArchivedSellerDocumentChunk,
   loadDocumentClaimBindingInTransaction,
 } from '../claim/document-claim-basis';
 import { createHash, randomUUID } from 'node:crypto';
@@ -175,7 +176,7 @@ export class MarketCandidateSetsService {
       await tx.$queryRaw`SELECT id FROM seller_document_chunk WHERE id=${id}::uuid FOR SHARE`;
     }
     const row = await tx.sellerDocumentChunk.findUnique({ where: { id } });
-    if (!row || row.documentId !== found.documentId) return null;
+    if (!row || row.documentId !== found.documentId || row.seq < 0 || isArchivedSellerDocumentChunk(row.meta)) return null;
     const parent = await tx.sellerDocument.findUnique({ where: { id: row.documentId } });
     if (!parent || parent.companyId !== companyId || parent.deletedAt || parent.status !== 'ready' || !parent.contentHash) return null;
     const meta = row.meta && typeof row.meta === 'object' && !Array.isArray(row.meta) ? row.meta : {};

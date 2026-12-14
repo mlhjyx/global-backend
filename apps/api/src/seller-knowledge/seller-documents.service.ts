@@ -697,7 +697,7 @@ export class SellerDocumentsService {
                 ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
                AND f."company_id" = e."company_id"
               WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
-                AND e."document_id" = d."id" AND e."chunk_seq" = c."seq"
+                AND e."document_id" = d."id"
                 AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
                 AND NOT (f."status" = 'EXPIRED' AND f."verified_by" IS NULL AND e."parse_revision" < d."parse_revision")
                 AND e."chunk_text_sha256" = encode(sha256(convert_to(c."text", 'UTF8')), 'hex')
@@ -782,7 +782,7 @@ export class SellerDocumentsService {
             ON f."id" = e."claim_id" AND f."workspace_id" = e."workspace_id"
            AND f."company_id" = e."company_id"
           WHERE e."workspace_id" = d."workspace_id" AND e."company_id" = d."company_id"
-            AND e."document_id" = d."id" AND e."chunk_seq" = h."seq"
+            AND e."document_id" = d."id"
             AND (f."status" IN ('REVOKED', 'EXPIRED') OR f."valid_until" <= now())
             AND NOT (f."status" = 'EXPIRED' AND f."verified_by" IS NULL AND e."parse_revision" < d."parse_revision")
             AND e."chunk_text_sha256" = encode(sha256(convert_to(h."text", 'UTF8')), 'hex')

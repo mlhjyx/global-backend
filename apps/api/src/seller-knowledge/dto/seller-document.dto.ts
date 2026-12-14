@@ -154,6 +154,16 @@ export class SellerDocumentDto {
   @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   parsedMeta?: Record<string, unknown> | null;
 
+  @ApiPropertyOptional({ description: '最近一次重新解析作废并由新结果替换的旧版待审条数' })
+  retiredDraftCount?: number;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: '重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」）',
+  })
+  retiredDraftNotice?: string | null;
+
   @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
   factsExtractedAt!: string | null;
 
@@ -201,6 +211,17 @@ export class SellerDocumentDto {
       } : {}),
       processingErrorCode: row.processingErrorCode,
       chunkCount: row.chunkCount,
+      ...(typeof parsedMeta?.retiredDraftCount === 'number' && Number.isSafeInteger(parsedMeta.retiredDraftCount)
+        ? {
+            retiredDraftCount: parsedMeta.retiredDraftCount,
+            retiredDraftNotice:
+              typeof parsedMeta.retiredDraftNotice === 'string' && parsedMeta.retiredDraftNotice.trim().length > 0
+                ? parsedMeta.retiredDraftNotice
+                : parsedMeta.retiredDraftCount > 0
+                  ? `重新解析后 ${parsedMeta.retiredDraftCount} 条旧待审已由新结果替换`
+                  : null,
+          }
+        : {}),
       ...(parsedMeta && (!hasInternalTasks || Object.keys(parsedMeta).length > 0) ? { parsedMeta } : {}),
       factsExtractedAt: row.factsExtractedAt ? row.factsExtractedAt.toISOString() : null,
       createdAt: row.createdAt.toISOString(),
