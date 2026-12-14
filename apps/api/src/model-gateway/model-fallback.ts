@@ -87,6 +87,7 @@ export function resolveCrossChannelFallbackModels(
   if (
     taskId === 'discovery.extract_directory_members' ||
     taskId === 'discovery.extract_page_person_contacts' ||
+    taskId === 'retrieval.answerability' ||
     taskId === 'taxonomy.refine_naics'
   ) {
     return [];
