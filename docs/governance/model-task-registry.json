@@ -24,11 +24,12 @@
   },
   "registrations": {
     "market.candidates.generate": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "04d47ce9a023986ec477ca96f2f57766901e1658322225e287f2bbf9f7f65b54",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "cd333bdbdc0afaea4e4530ed06a67de9d372b9b3904577e2fa6621d8e2578ec9",
       "promptSources": [
         "apps/api/src/market-candidate-generation/generation.service.ts#SYSTEM",
         "apps/api/src/market-candidate-generation/generation.service.ts#PREFIX",
+        "apps/api/src/market-candidate-generation/generation.service.ts#PREVIEW_NOTE",
         "apps/api/src/market-candidate-generation/generation-output.ts#GENERATION_OUTPUT_SCHEMA"
       ],
       "sourceDefaultModel": "deepseek-flash",
@@ -151,8 +152,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "899f15a78dfaeea8f22e6c46a1efc50ed904a74286f3888fcd7277ad5820dc1c",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "0230c1489f764bc430f4fb7a1b7d3f922503f35e26b0a7360bacd9576631e905",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -462,8 +463,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "86a6d373b0c32a347b3f793f1b331dbe04fee2611148382466a89826f3c84fc6",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "bfe5eac2ba4b616ea0cd1aa49cbc354380c4cd709483500a66ccb65a8fd068d6",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -488,10 +489,12 @@
       "registeredOnly": false
     },
     "outreach.first_contact_draft": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "0980c1860158857e688ccd3824c2354c75eac11554d392473ee9de9b7f0794ef",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "169545f35366a3f3cfd4ea2e3a0edd63a93b09443bb24dde322b94e6d541ad86",
       "promptSources": [
-        "apps/api/src/lead/outreach-draft.ts#outreachDraftPrompt"
+        "apps/api/src/lead/outreach-draft.ts#outreachDraftPrompt",
+        "apps/api/src/lead/outreach-draft.ts#outreachTranslationRetryPrompt",
+        "apps/api/src/lead/outreach-draft.ts#OUTREACH_TRANSLATION_RETRY_SCHEMA"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -716,7 +719,7 @@
       "taskId": "market.candidates.generate",
       "name": "market.candidates.generate（市场候选假设）",
       "code": "apps/api/src/market-candidate-generation/generation.service.ts",
-      "purpose": "基于卖方已批结构化依据提出条件性目标市场假设与反证",
+      "purpose": "基于卖方结构化依据提出条件性目标市场假设与反证（正式执行需已批事实，预览路径可读取待审事实且不落库）",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -729,7 +732,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -740,7 +743,7 @@
       "taskId": "icp.design",
       "name": "icp.design（理想客户画像设计）",
       "code": "apps/api/src/icp/icp.service.ts",
-      "purpose": "根据卖方已批事实与产品生成 ICP、买家委员会、排除项与确定性验证规则",
+      "purpose": "根据卖方事实与产品生成 ICP、买家委员会、排除项与确定性验证规则（未审批事实时可生成假设预览，激活与执行仍需已批事实）",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -753,7 +756,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -790,7 +793,7 @@
       "taskId": "discovery.query_plan",
       "name": "discovery.query_plan（多源寻源查询计划）",
       "code": "apps/api/src/icp/icp.service.ts",
-      "purpose": "将 ICP 转为有序多源查询计划、目标市场语种关键词及通用品类名",
+      "purpose": "将 ICP 转为有序多源查询计划、目标市场语种关键词及通用品类名（未激活 ICP 可生成假设预览计划，确认与执行仍需已激活与已批事实）",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -803,7 +806,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -1324,7 +1327,7 @@
       "taskId": "outreach.first_contact_draft",
       "name": "outreach.first_contact_draft（采纳后首封开发信草稿）",
       "code": "apps/api/src/lead/outreach-draft.service.ts",
-      "purpose": "按已核实事实键生成目标语种首封开发信主题、正文与简体中文译文（不含签名页脚）",
+      "purpose": "按已核实事实键生成目标语种首封开发信主题、正文与简体中文译文（支持单条无落库预览、事实更新重拟及译文缺失单次重译）",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -1337,13 +1340,13 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
       ],
       "cacheable": false,
-      "cacheNotes": "已有草稿时返回现有草稿。"
+      "cacheNotes": "已有未过期草稿时返回现有草稿；卖方事实/产品/画像/买方变化后允许重拟新版。"
     },
     {
       "id": 30,

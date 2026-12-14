@@ -284,10 +284,17 @@ const OUTREACH_DRAFT_SCHEMA = {
     language: { type: 'string', description: '目标国语言（BCP-47 主标签）' },
     subject: { type: 'string', description: '主题（目标国语言）' },
     body: { type: 'string', description: '正文（目标国语言），末尾附卖方自己的回复入口' },
-    bodyZh: { type: 'string', description: '中文译文（运营审阅用）' },
+    bodyZh: { type: 'string', description: '中文译文（运营审阅用；重译失败时给出待补占位说明）' },
     usedFacts: { type: 'array', items: { type: 'string' }, description: '草稿引用的事实键' },
     model: { type: 'string', description: '实际产出该草稿的模型身份' },
     createdAt: { type: 'string', format: 'date-time' },
+    translationStatus: { type: 'string', enum: ['ready', 'pending_review'], description: 'E-186：中文译文状态' },
+    stale: { type: 'boolean', description: 'E-184：相关事实已变更或已有更新版本时为 true' },
+    staleReasons: { type: 'array', items: { type: 'string' }, description: 'E-184：草稿过期原因列表' },
+    superseded: { type: 'boolean', description: 'E-184：是否已被新版本替代' },
+    preview: { type: 'boolean', description: 'E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送）' },
+    delivered: { type: 'boolean', description: '预览响应恒为 false' },
+    sent: { type: 'boolean', description: '预览响应恒为 false' },
   },
 } as const;
 
@@ -645,13 +652,55 @@ export class LeadController {
     return envelope(await this.outreachDrafts.latest(ctx, leadId));
   }
 
+  @Get('leads/:leadId/outreach-drafts/history')
+  @RequireScopes('acquisition:read')
+  @ApiOperation({
+    summary: '读取该线索全部开发信草稿版本历史（E-184：旧版本标过期/已替代）',
+  })
+  @ApiEnvelope({ type: 'array', items: OUTREACH_DRAFT_SCHEMA })
+  async listOutreachDrafts(
+    @Ctx() ctx: RequestContext,
+    @Param('leadId', ParseUUIDPipe) leadId: string,
+  ) {
+    return envelope(await this.outreachDrafts.list(ctx, leadId));
+  }
+
+  @Post('leads/:leadId/outreach-drafts/preview')
+  @RequireScopes('acquisition:review')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: '单条手动预览开发信（E-183）：无需先采纳线索，不落库、不交付、不发送',
+    description:
+      '对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
+  })
+  @ApiExecutionBudgetGrant()
+  @ApiModelUpstreamUnusable()
+  @ApiEnvelope(OUTREACH_DRAFT_SCHEMA)
+  async previewOutreachDraft(
+    @Ctx() ctx: RequestContext,
+    @Param('leadId', ParseUUIDPipe) leadId: string,
+    @Body() body?: { attemptId?: string },
+    @ExecutionBudgetGrant() compactJws?: string,
+  ) {
+    return envelope(
+      await asExecutionBudgetHttpBoundary(() =>
+        asModelUpstreamHttpBoundary(() =>
+          this.outreachDrafts.preview(ctx, leadId, compactJws, {
+            operation: 'POST /leads/:leadId/outreach-drafts/preview',
+            attemptId: typeof body?.attemptId === 'string' ? body.attemptId : undefined,
+          }),
+        ),
+      ),
+    );
+  }
+
   @Post('leads/:leadId/outreach-drafts')
   @RequireScopes('acquisition:review')
   @HttpCode(201)
   @ApiOperation({
-    summary: '生成首次联系开发信草稿（BI-15）：目标国语言 + 中文译文，只存储不发送',
+    summary: '生成首次联系开发信草稿（BI-15 / E-183 / E-184 / E-186）：目标国语言 + 中文译文，只存储不发送',
     description:
-      '按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。幂等：该线索已有草稿时直接返回最新一版，不调用模型、不消耗预算授权（浏览器超时/关页后的重试不会重复付费）；读取已有草稿请用 GET 同路径。平台不发送、不提供发送按钮。模型网关结算了调用却没有可用答案时返回 502 MODEL_UPSTREAM_UNUSABLE；草稿引用了未提供的事实键（或主题/正文/译文为空）时返回 422 OUTREACH_DRAFT_UNGROUNDED 并丢弃草稿——这两种情况授权已消耗且当前不提供重新生成，需要重新评估后再调用。',
+      '按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本不消耗授权；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
   })
   @ApiExecutionBudgetGrant({ additionalConflictCodes: ['OUTREACH_DRAFT_VERSION_CONFLICT'] })
   @ApiModelUpstreamUnusable()
@@ -662,7 +711,7 @@ export class LeadController {
   })
   @ApiResponse({
     status: 422,
-    description: '线索尚未被运营接受（最新裁决不是 accept），或草稿引用了未提供的事实键/关键字段为空而被丢弃',
+    description: '线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃',
     schema: leadDecisionErrorSchema([
       'OUTREACH_DRAFT_LEAD_NOT_ACCEPTED',
       'OUTREACH_DRAFT_UNGROUNDED',
@@ -672,12 +721,20 @@ export class LeadController {
   async outreachDraft(
     @Ctx() ctx: RequestContext,
     @Param('leadId', ParseUUIDPipe) leadId: string,
+    @Body() body?: { preview?: boolean; attemptId?: string },
     @ExecutionBudgetGrant() compactJws?: string,
   ) {
+    const opts =
+      body && (body.preview === true || typeof body.attemptId === 'string')
+        ? {
+            ...(body.preview === true ? { preview: true } : {}),
+            ...(typeof body.attemptId === 'string' ? { attemptId: body.attemptId } : {}),
+          }
+        : undefined;
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
         asModelUpstreamHttpBoundary(() =>
-          this.outreachDrafts.generate(ctx, leadId, compactJws),
+          this.outreachDrafts.generate(ctx, leadId, compactJws, opts),
         ),
       ),
     );

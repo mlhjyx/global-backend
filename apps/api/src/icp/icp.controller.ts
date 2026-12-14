@@ -128,14 +128,27 @@ class GenerateIcpDto extends GenerateWithAttemptDto {
   peerExclusionNotes?: string[];
 }
 
+const ICP_ACTIVATE_REPLACE_SCOPES = ['all', 'same_product', 'none'] as const;
+type IcpActivateReplaceScope = (typeof ICP_ACTIVATE_REPLACE_SCOPES)[number];
+
 class ActivateIcpDto {
   @ApiPropertyOptional({
     default: false,
-    description: '为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；默认 false 保持旧单活语义。',
+    description:
+      '为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；未传或 false（且未传 replaceScope）时保持旧单活整体替换语义。',
   })
   @IsOptional()
   @IsBoolean()
   keepExistingActive?: boolean;
+
+  @ApiPropertyOptional({
+    enum: ICP_ACTIVATE_REPLACE_SCOPES,
+    description:
+      '显式指定激活时的旧画像替换范围：all=替换同公司全部已激活 ICP；same_product=仅替换同产品范围旧 ICP、不同产品并行保留（E-259）；none=全部保留。未传时沿用 keepExistingActive 语义。',
+  })
+  @IsOptional()
+  @IsIn(ICP_ACTIVATE_REPLACE_SCOPES)
+  replaceScope?: IcpActivateReplaceScope;
 }
 
 @ApiTags('ICP')
@@ -229,7 +242,10 @@ export class IcpController {
   @Post('icps/:icpId/activate')
   @RequireScopes('acquisition:review')
   @HttpCode(200)
-  @ApiOperation({ summary: '激活 ICP（→ ACTIVE；默认同企业旧 ACTIVE → SUPERSEDED，keepExistingActive=true 支持多 ICP 并行），发 ICPActivated 事件' })
+  @ApiOperation({
+    summary:
+      '激活 ICP（→ ACTIVE；空参或 keepExistingActive=false 保持整体替换，传 replaceScope=same_product 仅替换同产品并允许不同产品并行，keepExistingActive=true/replaceScope=none 保留全部），发 ICPActivated 事件',
+  })
   @ApiBody({ type: ActivateIcpDto, required: false })
   @ApiEnvelope(IcpDto)
   async activate(
@@ -237,13 +253,14 @@ export class IcpController {
     @Param('icpId', ParseUUIDPipe) icpId: string,
     @Body() dto?: ActivateIcpDto,
   ): Promise<Enveloped<IcpDto>> {
-    return envelope(
-      IcpDto.from(
-        dto?.keepExistingActive !== undefined
-          ? await this.icps.activate(ctx, icpId, { keepExistingActive: dto.keepExistingActive })
-          : await this.icps.activate(ctx, icpId),
-      ),
-    );
+    const opts =
+      dto?.keepExistingActive !== undefined || dto?.replaceScope !== undefined
+        ? {
+            ...(dto.keepExistingActive !== undefined ? { keepExistingActive: dto.keepExistingActive } : {}),
+            ...(dto.replaceScope !== undefined ? { replaceScope: dto.replaceScope } : {}),
+          }
+        : undefined;
+    return envelope(IcpDto.from(await this.icps.activate(ctx, icpId, opts)));
   }
 
   @Patch('icps/:icpId')
@@ -330,7 +347,7 @@ export class IcpController {
   @RequireScopes('acquisition:write')
   @HttpCode(201)
   @ApiOperation({
-    summary: '从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）',
+    summary: '从 ICP 生成多源查询计划（AI，DRAFT 状态；未激活 ICP 可生成假设预览计划，确认与执行仍需 ACTIVE + 已核准事实）',
     description:
       '只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。',
   })

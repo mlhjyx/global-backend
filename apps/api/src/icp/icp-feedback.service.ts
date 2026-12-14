@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockLearningProfile } from './outreach-learning-isolation';
+import {
+  loadHumanReferenceOutreachFeedback,
+  type OutreachHumanReferenceSummary,
+} from './outreach-learning-policy';
 import { RequestContext } from '../auth/request-context';
 
 /**
@@ -215,16 +219,18 @@ export class IcpFeedbackService {
     return map.get(companyId) ?? 'unknown';
   }
 
-  /** 建议卡：只给「看起来该改什么」的提示，人工采纳后才改 ICP。 */
+  /** 建议卡：只给「看起来该改什么」的提示，人工采纳后才改 ICP；E-280 同步展示有证据的外联正反反馈供人工参考（自动改画像仍关闭）。 */
   async suggestions(ctx: RequestContext, icpId: string): Promise<{
     rows: IcpFeedbackRow[];
     families: Array<{ queryFamily: string; samples: number; accepted: number; qualityEma: number }>;
     suggestions: IcpSuggestion[];
+    outreachReferences: OutreachHumanReferenceSummary;
   }> {
-    const { rows, families } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const { rows, families, outreachReferences } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const rows = await tx.icpFeedback.findMany({ where: { icpId } });
       const families = await tx.icpQueryPerformance.findMany({ where: { icpId } });
-      return { rows, families };
+      const outreachReferences = await loadHumanReferenceOutreachFeedback(tx, ctx.workspaceId, icpId);
+      return { rows, families, outreachReferences };
     });
     const normalize = (row: (typeof rows)[number]): IcpFeedbackRow => ({
       dimension: row.dimension as IcpFeedbackRow['dimension'],
@@ -277,6 +283,7 @@ export class IcpFeedbackService {
         qualityEma: row.qualityEma,
       })),
       suggestions: suggestions.slice(0, 20),
+      outreachReferences,
     };
   }
 }
