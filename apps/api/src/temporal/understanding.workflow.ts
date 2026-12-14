@@ -15,7 +15,14 @@ import type {
   DeferredHomepage,
   UnderstandingActivities,
 } from './understanding.activities';
-import { hasSellerCatalogProductLinks, isOfferingSubpage, sellerWebsiteUrlKey, type SellerWebsiteLink } from '../adapters/site-links';
+import {
+  hasSellerCatalogProductLinks,
+  isOfferingSubpage,
+  sellerWebsiteUrlKey,
+  shouldExtractOfferingsForWebsitePage,
+  type SellerWebsiteLink,
+} from '../adapters/site-links';
+import type { DeepReplacementProfile } from '../company/website-claim-persistence';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -316,6 +323,7 @@ async function runDeepUnderstandingStage(input: {
   };
   pages: DeepExtractionPageInput[];
   needProfile: boolean;
+  fastProfileSnapshot?: DeepReplacementProfile | null;
   mergeClaimsIntoOfferings: boolean;
   fastCommandId?: string;
   backfill?: WebsiteBackfill;
@@ -335,8 +343,18 @@ async function runDeepUnderstandingStage(input: {
       for (const [index, page] of loaded.pages.entries()) {
         const text = trimWorkflowDeepPageText(page.modelText ?? page.text);
         if (!text.trim()) continue;
-        input.pages.push({ url: page.url, text, isHomepage: index === 0,
-          forOfferings: index === 0 || Boolean(page.productRole) });
+        input.pages.push({
+          url: page.url,
+          text,
+          isHomepage: index === 0,
+          forOfferings:
+            index === 0 ||
+            shouldExtractOfferingsForWebsitePage({
+              url: page.url,
+              homepage: input.authority.website,
+              productRole: page.productRole,
+            }),
+        });
       }
       const home = loaded.pages[0];
       if (home.durableReceipt) homepageReceipt = { url: home.url, receipt: home.durableReceipt };
@@ -371,8 +389,17 @@ async function runDeepUnderstandingStage(input: {
         if (!text.trim()) continue;
         const key = sellerWebsiteUrlKey(page.url);
         const existing = input.pages.find(p => sellerWebsiteUrlKey(p.url) === key);
-        if (!existing) input.pages.push({ url: page.url, text, forOfferings: Boolean(page.productRole) });
-        else if (!existing.isHomepage) existing.text = text;
+        if (!existing) {
+          input.pages.push({
+            url: page.url,
+            text,
+            forOfferings: shouldExtractOfferingsForWebsitePage({
+              url: page.url,
+              homepage: input.authority.website,
+              productRole: page.productRole,
+            }),
+          });
+        } else if (!existing.isHomepage) existing.text = text;
       }
       if (loaded.progress.length) {
         await checkpointActs.persistWebsiteProgress({
@@ -402,6 +429,7 @@ async function runDeepUnderstandingStage(input: {
       mergeClaimsIntoOfferings: input.mergeClaimsIntoOfferings,
       guided: true,
       ...(extraction.profile ? { profile: extraction.profile } : {}),
+      ...(input.fastProfileSnapshot ? { fastProfileSnapshot: input.fastProfileSnapshot } : {}),
       model: extraction.model,
       partialPages: missed ? extraction.partialPages + missed : extraction.partialPages,
     });
@@ -527,6 +555,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         };
         pages: DeepExtractionPageInput[];
         needProfile: boolean;
+        fastProfileSnapshot?: DeepReplacementProfile | null;
         mergeClaimsIntoOfferings: boolean;
         partialPages: number;
         backfill?: WebsiteBackfill;
@@ -624,17 +653,26 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           deepPages.push({
             url: page.url,
             text: trimmed,
-            forOfferings: isHome || Boolean(page.productRole),
+            forOfferings:
+              isHome ||
+              shouldExtractOfferingsForWebsitePage({
+                url: page.url,
+                homepage: authority.website,
+                productRole: page.productRole,
+              }),
             ...(isHome ? { isHomepage: true } : {}),
           });
         }
         const needProfile =
           !result.profile?.profile?.industry?.trim() ||
-          !result.profile?.profile?.summary?.trim();
+          !result.profile?.profile?.summary?.trim() ||
+          deepPages.length > 1 ||
+          Boolean(result.backfill);
         twoStageFastPending = {
           authority,
           pages: deepPages,
           needProfile,
+          ...(result.profile?.profile ? { fastProfileSnapshot: result.profile.profile } : {}),
           mergeClaimsIntoOfferings,
           partialPages: result.partialPages,
           backfill: result.backfill,
@@ -821,6 +859,9 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         pages: twoStageFastPending.pages,
         backfill: twoStageFastPending.backfill,
         needProfile: twoStageFastPending.needProfile,
+        ...(twoStageFastPending.fastProfileSnapshot
+          ? { fastProfileSnapshot: twoStageFastPending.fastProfileSnapshot }
+          : {}),
         mergeClaimsIntoOfferings: twoStageFastPending.mergeClaimsIntoOfferings,
       });
     }

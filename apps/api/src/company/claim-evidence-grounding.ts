@@ -188,10 +188,22 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['％/℃', { dimension: 'temp_coeff', factor: 1, requiresUnitInEvidence: true }],
   // 光效 / 流量 / 质量流量 / 转速 / 线速度（复合单位优先）
   ['lm/W', { dimension: 'luminance_eff', factor: 1, requiresUnitInEvidence: true }],
+  ['tonnes per hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons per hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
   ['tonnes/hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons/hour', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
   ['tonnes/hr', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['tons/hr', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
   ['t/h', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
   ['吨/小时', { dimension: 'mass_flow', factor: 1e3, requiresUnitInEvidence: true }],
+  ['kilogrammes per hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kilograms per hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kgs per hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kg per hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['kgs per minute', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['kg per minute', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['kgs/min', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
+  ['kg/min', { dimension: 'mass_flow', factor: 60, requiresUnitInEvidence: true }],
   ['kgs/hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
   ['kg/hour', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
   ['kgs/hr', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
@@ -199,16 +211,48 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['kgs/h', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
   ['kg/h', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
   ['kg/小时', { dimension: 'mass_flow', factor: 1, requiresUnitInEvidence: true }],
+  ['pounds per hour', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
+  ['lbs per hour', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
+  ['lbs/hour', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
+  ['lb/hour', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
+  ['lbs/hr', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
+  ['lb/hr', { dimension: 'mass_flow', factor: 0.45359237, requiresUnitInEvidence: true }],
   ['Nm³/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['Nm3/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['cubic metres per hour', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['cubic meters per hour', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['m³ per hour', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['m3 per hour', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['m³/min', { dimension: 'flow', factor: 60, requiresUnitInEvidence: true }],
   ['m3/min', { dimension: 'flow', factor: 60, requiresUnitInEvidence: true }],
+  ['m³/hr', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['m3/hr', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['m³/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
   ['m3/h', { dimension: 'flow', factor: 1, requiresUnitInEvidence: true }],
+  ['litres per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['liters per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litre per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['liter per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['L per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['l per hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litres per minute', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['liters per minute', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['litres per min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['liters per min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['L per minute', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['L per min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['litres per second', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
+  ['liters per second', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
   ['litres/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['liters/hour', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['litres/hr', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['liters/hr', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['litres/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['liters/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
+  ['litres/sec', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
+  ['liters/sec', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
+  ['litres/s', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
+  ['liters/s', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
   ['升/小时', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['L/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
   ['l/min', { dimension: 'flow_lpm', factor: 1, requiresUnitInEvidence: true }],
@@ -217,8 +261,17 @@ const UNIT_SPECS: ReadonlyArray<readonly [string, UnitSpec]> = [
   ['l/h', { dimension: 'flow_lpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['L/s', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
   ['l/s', { dimension: 'flow_lpm', factor: 60, requiresUnitInEvidence: true }],
+  ['gallons per minute', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
+  ['gallons/min', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
+  ['gal/min', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
   ['GPM', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
   ['gpm', { dimension: 'flow_gpm', factor: 1, requiresUnitInEvidence: true }],
+  ['gallons per hour', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['gallons/hour', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['gallons/hr', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['gal/hr', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['GPH', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
+  ['gph', { dimension: 'flow_gpm', factor: 1 / 60, requiresUnitInEvidence: true }],
   ['CFM', { dimension: 'flow_cfm', factor: 1, requiresUnitInEvidence: true }],
   ['cfm', { dimension: 'flow_cfm', factor: 1, requiresUnitInEvidence: true }],
   ['dps', { dimension: 'angular_rate', factor: 1, requiresUnitInEvidence: true }],
@@ -682,6 +735,58 @@ function extractQuantitiesWithSpans(text: string, contextText?: string): Quantit
         unitToken === '年' && !m[4] && Number.isInteger(v1) && v1 >= 1500 && v1 <= 2099;
       if (!isChineseCalendarYear) {
         out.push({ dimension: spec.dimension, value: v1 * spec.factor, raw: m[0], start, end, factor: spec.factor });
+        // 识别前置共享单位枚举（如 "40, 100 or 300 litre"、"800 / 900 / 1100 / 1300 mm"）
+        if (!precededByLetterHyphen && !sign) {
+          let cursor = start;
+          for (let step = 0; step < 4 && cursor > 0; step += 1) {
+            const winStart = Math.max(0, cursor - 32);
+            const prefix = text.slice(winStart, cursor);
+            const sepRe =
+              step === 0
+                ? /(?:^|[^\p{L}\d.,_-])(\d+(?:[.,]\d+)?)(?:,?\s+(?:or|and|und|oder|et|ou|y|o|e|或|和|及)\s+|\s*(?:,|、|\/)\s+)$/iu
+                : /(?:^|[^\p{L}\d.,_-])(\d+(?:[.,]\d+)?)\s*(?:,|、|\/)\s+$/u;
+            const lm = sepRe.exec(prefix);
+            if (!lm?.[1]) break;
+            const numCore = lm[1];
+            const numPosInPrefix = prefix.lastIndexOf(numCore, prefix.length - 1);
+            if (numPosInPrefix < 0) break;
+            const absPos = winStart + numPosInPrefix;
+            if (out.some((q) => absPos < q.end && absPos + numCore.length > q.start)) break;
+            if (isModelNumber(text, absPos) || isPrecededByClassifierForAsciiSpace(text, absPos, ' ')) break;
+            const prevVal = parseNumberCore(
+              numCore,
+              undefined,
+              text,
+              absPos,
+              euroComma,
+              isProvenEuSingleDotThousands(numCore, text, spec),
+            );
+            if (prevVal === null) break;
+            // Guard calendar years followed by a comma/conjunction and an unrelated spec (e.g. "Launched in 2024, 150 kW").
+            const isCalendarYearCandidate = Number.isInteger(prevVal) && prevVal >= 1800 && prevVal <= 2099;
+            if (isCalendarYearCandidate) {
+              const beforeNum = text.slice(Math.max(0, absPos - 28), absPos);
+              const isPrecededByYearCue =
+                /(?:\b(?:in|since|from|until|circa|est\.?|founded|established|launched|introduced|updated|revised|copyright|seit|ab|desde|dal|depuis|en|im\s+jahr(?:e)?|anno|año)|©)\s*$/iu.test(
+                  beforeNum,
+                );
+              const sepText = prefix.slice(numPosInPrefix + numCore.length);
+              const isCommaOnlySep = /^\s*,\s+$/u.test(sepText);
+              if (isPrecededByYearCue || (isCommaOnlySep && prevVal >= 1900 && prevVal > Math.max(v1 * 5, 1000))) {
+                break;
+              }
+            }
+            out.push({
+              dimension: spec.dimension,
+              value: prevVal * spec.factor,
+              raw: `${numCore} ${unitToken}`,
+              start: absPos,
+              end,
+              factor: spec.factor,
+            });
+            cursor = absPos;
+          }
+        }
       }
     }
     if (m[4]) {

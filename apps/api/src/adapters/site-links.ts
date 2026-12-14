@@ -130,7 +130,7 @@ export function selectKeySubpages(links: string[], max = 6): string[] {
 // a site's actual product menu and the labels in the catalog it discovers.
 const PRODUCT_UTILITY_PATH =
   /(?:^|[/_-])(?:product[-_](?:query|inquir(?:y|ies)|authentication|verification|substitution|selection|brochure)|downloads?|faqs?|training|video[-_]center|list[-_]\d+|filter[-_][\p{L}\p{N}-]+)(?=$|[/._-])/iu;
-const CASE_OR_SOLUTION_PATH = /(?:^|[/_-])(?:cases?|case[-_]studies|customer[-_]stories|solutions?)(?=$|[/._-])/iu;
+const CASE_STUDY_PATH = /(?:^|[/_-])(?:cases?|case[-_]studies|customer[-_]stories|succes[s]?[-_]stories)(?=$|[/._-])/iu;
 const PRODUCT_INDEX_PATH =
   /(?:^|\/)(?:products?|product[-_]?(?:center|list)|catalog(?:ue)?s?)(?:\.[a-z]+)?\/?$/iu;
 const OFFICE_NETWORK_PATH =
@@ -138,6 +138,16 @@ const OFFICE_NETWORK_PATH =
 const CONTACT_PATH = /\/(?:contact(?:[-_]us)?|kontakt)(?=$|[/.])/iu;
 const DEALER_PATH = /\/(?:distributors?|dealers?|partners)(?=$|[/.])/iu;
 const ABOUT_VARIANT_PATH = /\/about[-_][\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*(?=$|[/.])/iu;
+
+/**
+ * Whole-segment multilingual non-product path filter for page-level offering eligibility.
+ * Matches only complete path segments (`/` boundaries) so hyphenated product nouns like
+ * `/products/non-contact-displacement-sensors`, `/products/live-roller-conveyors`,
+ * `/products/contact-angle-meters`, `/products/multi-story-parking-systems`, or
+ * `/products/company-car-chargers` are never falsely excluded.
+ */
+const NON_OFFERING_SEGMENT_PATH_RE =
+  /(?:^|\/)(?:news(?:room)?|press|media|blogs?|articles?|insights?|events?|live|actualidad|actualit[eé]s?|aktuelles|notizie|noticias(?:[-_]corporativas)?|neuigkeiten|ferias|agenda|veranstaltungen|about(?:[-_]us)?|company|corporate|unternehmen|azienda|quienes[-_]somos|qui[eé]nes[-_]somos|sobre[-_][\p{L}]+|a[-_]propos(?:[-_]de[-_][\p{L}]+)?|qui[-_]sommes[-_]nous|(?:u|ue|ü)ber[-_][\p{L}]+|chi[-_]siamo|(?:il|el|le|the)[-_]?(?:gruppo|grupo|groupe|group)|(?:la[-_])?nostra[-_]storia|history|story|geschichte|histoire|historia|sostenibilit[aà]|sostenibilidad|sustainability|nachhaltigkeit|durabilit[eé]|esg|csr|investors?|careers?|jobs?|karriere|carrieres|recrutement|lavora[-_]con[-_]noi|trabaja[-_]con[-_]nosotros|empleo|contact(?:[-_]us)?|contacto(?:s)?|contatti|contattaci|kontakt(?:[-_]ansprechpartner)?|contato|legal|privacy|privacidad|confidentialit[eé]|datenschutz|impressum|imprint|aviso[-_]legal|mentions[-_]legales|store[-_]locator|新闻|资讯|关于|公司简介|招聘|联系|会社概要|会社情報|企業情報|採用情報|お問い合わせ)(?=$|\/|\.[a-z]+$)/iu;
 
 export type SellerProductRole = 'index' | 'catalog' | 'detail';
 export interface SellerWebsiteLink {
@@ -153,9 +163,32 @@ export function sellerWebsiteUrlKey(url: string): string {
 export function isEligibleSellerOfferingUrl(url: string): boolean {
   const path = pagePath(url);
   return path !== null && !EXCLUDE_PATTERN.test(path) && !PRODUCT_UTILITY_PATH.test(path) &&
-    !CASE_OR_SOLUTION_PATH.test(path) && !CONTACT_PATH.test(path) &&
+    !CASE_STUDY_PATH.test(path) && !NON_OFFERING_SEGMENT_PATH_RE.test(path) && !CONTACT_PATH.test(path) &&
     !ABOUT_PATH.test(path) && !ABOUT_VARIANT_PATH.test(path) && !OFFICE_NETWORK_PATH.test(path) &&
-    !DEALER_PATH.test(path);
+    !DEALER_PATH.test(path) && !SELLER_EXCLUDED_PATH.test(path) && !SELLER_CONTACT.test(path) &&
+    !SELLER_ABOUT.test(path);
+}
+
+/**
+ * Determine whether a crawled seller website page should run offering extraction.
+ * Homepage and any same-site non-excluded eligible subpage enter offering extraction
+ * even when the site's product URLs use industry nouns rather than literal "products".
+ */
+export function shouldExtractOfferingsForWebsitePage(input: {
+  url: string;
+  homepage: string;
+  productRole?: SellerProductRole;
+}): boolean {
+  return isOfferingPage(input.url, input.homepage, isEligibleSellerOfferingUrl);
+}
+
+/** Match about/company/contact/legal pages that frequently carry company identity and HQ country. */
+export function isSellerProfileContextSubpage(url: string): boolean {
+  const path = pagePath(url);
+  if (!path) return false;
+  return ABOUT_PATH.test(path) || ABOUT_VARIANT_PATH.test(path) || SELLER_ABOUT.test(path) ||
+    CONTACT_PATH.test(path) || SELLER_CONTACT.test(path) || OFFICE_NETWORK_PATH.test(path) ||
+    /(?:^|\/)(?:impressum|imprint|legal|aviso[-_]legal|mentions[-_]legales|corporate|company|history|story|la[-_]nostra[-_]storia|sobre[-_][\p{L}]+|a[-_]propos(?:[-_]de[-_][\p{L}]+)?|ueber[-_][\p{L}]+|chi[-_]siamo|le[-_]groupe|il[-_]gruppo)(?=$|\/|\.[a-z]+$)/iu.test(path);
 }
 
 export function isSellerProductIndex(url: string): boolean {
@@ -210,13 +243,14 @@ const SELLER_EXCLUDED_PATH =
 const SELLER_CONTACT =
   /\/(?:contacto(?:s)?|contactar|contactenos|cont[aá]ctanos|contatti|contattaci|contatto|contactez-nous|nous-contacter|kontakt(?:-ansprechpartner)?|kontaktieren-sie-uns|contato|contacte-nos|fale-conosco|fale-connosco|お問い合わせ|お問合せ|問い合わせ|toiawase|联系我们)(?=$|[/.])/iu;
 const SELLER_ABOUT =
-  /\/(?:company|quienes-somos|qui[eé]nes-somos|sobre-nosotros|chi-siamo|azienda|il-gruppo|a-propos(?:-de-[^/]+)?|qui-sommes-nous|[uü]ber-uns|ueber-uns|quem-somos|sobre-nos|sobre-n[oó]s|会社概要|会社情報|企業情報|公司简介)(?=$|[/.])/iu;
+  /\/(?:company|corporate|quienes-somos|qui[eé]nes-somos|sobre-nosotros|sobre-[\p{L}]+|chi-siamo|azienda|il-gruppo|le-groupe|la-nostra-storia|a-propos(?:-de-[^/]+)?|qui-sommes-nous|[uü]ber-uns|ueber-[\p{L}]+|quem-somos|sobre-nos|sobre-n[oó]s|会社概要|会社情報|企業情報|公司简介)(?=$|[/.])/iu;
 const SELLER_CATALOG =
-  /(?:^|\/)(?:(?:nos|notre|nossos|nuestros|i-nostri|unsere)[-_])?(?:productos?|produkte?|prodott[oi]|produits?|produtos?|cat[aá]logos?|catalogues?|katalog|sortiment|製品(?:情報|一覧|紹介)?|商品(?:情報|一覧)?|製品カタログ|商品カタログ|seihin|shohin|製品案内|产品目录)(?=$|[/._-])/iu;
+  /(?:^|\/)(?:(?:nos|notre|nossos|nuestros|i-nostri|unsere|our)[-_])?(?:productos?|produkte?|prodott[oi]|produits?|produtos?|cat[aá]logos?|catalogues?|katalog|sortiment|activit[eé]s?|activities|offerings?|soluciones|soluzioni|l[öo]sungen|製品(?:情報|一覧|紹介)?|商品(?:情報|一覧)?|製品カタログ|商品カタログ|seihin|shohin|製品案内|产品目录)(?=$|[/._-])/iu;
 
 // Equipment names are also common in article titles. Only short section
 // slugs count as categories, never a long headline sharing the first noun.
-const EQUIPMENT_SECTION = /\/(?:maschinen|macchine|m[aá]quinas|maquinaria|machines|equipamentos|equipos)(?:-[\p{L}\p{N}]+){0,3}(?=$|\/)/iu;
+const EQUIPMENT_SECTION =
+  /\/(?:(?:maschinen|macchine|m[aá]quinas|maquinaria|machines|equipamentos|equipos|systems?|sistemas?|sistemi)(?:-[\p{L}\p{N}]+){0,3}|(?:[\p{L}\p{N}]+-){1,3}(?:maschinen|macchine|m[aá]quinas|machines|equipment|systems?|solutions?|soluciones))(?=$|\/)/iu;
 
 export function sellerNavigationRole(url: string, inMenu = false): SellerProductRole | undefined {
   const path = pagePath(url);

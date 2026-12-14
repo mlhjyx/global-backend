@@ -71,10 +71,11 @@
       "registeredOnly": false
     },
     "company_understanding.extract_profile": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "c0812d06a08089efa604ca48e4748bdc9987c8c4dca16cb6b1cb427bf5af20b5",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "a483f09d482571b6ee98e67dac264fd0fa696bc13e0fe70526684ba539a6d833",
       "promptSources": [
         "apps/api/src/temporal/understanding.activities.ts#buildWebsiteProfilePrompt",
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteProfileInputText",
         "apps/api/src/model-gateway/untrusted-content.ts",
         "apps/api/src/adapters/page-evidence-blocks.ts",
         "apps/api/src/company/understanding-website-draft.ts#sellerWebsiteModelText"
@@ -644,7 +645,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 18000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1973,7 +1974,7 @@
       "taskId": "company_understanding.extract_profile",
       "name": "company_understanding.extract_profile（卖家官网两段式公司简介）",
       "code": "apps/api/src/temporal/understanding.activities.ts",
-      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，首屏并发及后台补跑均以独立常量 WEBSITE_UNDERSTANDING_MODEL（默认 gpt-6.2-sol，开兜底时备 claude-sonnet-5-5）生成行业与中文简介，避免快抽编造总部国家",
+      "purpose": "开启 UNDERSTANDING_TWO_STAGE_ENABLED 后，首屏并发基于首页生成草稿简介，后台深度阶段汇总首页、页脚地址及关于/联系/产品子页以 WEBSITE_UNDERSTANDING_MODEL（默认 gpt-6.2-sol，开兜底时备 claude-sonnet-5-5）刷新并保护性升级未经人工修改的简介与总部国家",
       "route": "stage-deep",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -1986,7 +1987,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "整页",
