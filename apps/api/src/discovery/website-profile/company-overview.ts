@@ -79,7 +79,7 @@ export async function companyWebsiteMatchAllowed(db: Pick<Prisma.TransactionClie
   return rows.every(policy => {
     const allow = approvedPaths(policy.allowedPaths);
     const deny = approvedPaths(policy.disallowedPaths);
-    return publicSourceActive(policy.reviewStatus) && policy.termsStatus !== 'REVIEWED_RESTRICTED' &&
+    return publicSourceActive(policy.reviewStatus, policy.accessMode) && policy.termsStatus !== 'REVIEWED_RESTRICTED' &&
       (policy.accessMode === 'crawl' || policy.allowedPurpose === null || (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('discovery'))) &&
       allow !== null && deny !== null && (!allow.length || allow.some(prefix => site.pathname.startsWith(prefix))) &&
       !deny.some(prefix => site.pathname.startsWith(prefix));

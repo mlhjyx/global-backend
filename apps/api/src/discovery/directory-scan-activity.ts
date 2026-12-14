@@ -11,7 +11,7 @@ import {
   stageDirectoryScanPage, type DirectoryScanLease,
 } from './directory-scan-lease';
 
-type ScopedPolicy = { id: string; domain: string; reviewStatus: string; sourceType: string };
+type ScopedPolicy = { id: string; domain: string; reviewStatus: string; accessMode: string; sourceType: string };
 
 function normalized(values: unknown): string[] {
   return [...new Set(productTerms(values).map(value => value.normalize('NFKC').toLowerCase()))].sort();
@@ -63,7 +63,7 @@ export function createDirectoryScanActivity(args: {
   const prepare: NonNullable<DiscoveryOptions['prepareAssociationDirectoryScan']> = async (entry: DirectoryApprovedScanEntry) => {
     const policy = args.policyFor(entry.url);
     if (!policy || policy.domain !== entry.domain || policy.sourceType !== 'association' ||
-      !publicSourceActive(policy.reviewStatus) || !args.isApproved(entry.url)) return;
+      !publicSourceActive(policy.reviewStatus, policy.accessMode) || !args.isApproved(entry.url)) return;
     const root = new URL(entry.url);
     if (root.protocol !== 'https:' || root.search || root.hash || root.username || root.password || root.port) return;
 

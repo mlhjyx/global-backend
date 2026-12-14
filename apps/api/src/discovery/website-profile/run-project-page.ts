@@ -48,7 +48,7 @@ export async function loadRunProjectPage(tx: Prisma.TransactionClient, scope: Pr
   for (const { url, policyId } of usable) {
     const host = new URL(url).hostname;
     const policy = governingPolicy({ host, hostname: host.replace(/^www\./u, '') }, 'public_web', domain, policies);
-    if (policy?.id === policyId && publicSourceActive(policy.reviewStatus) && (policy.accessMode === 'crawl' ||
+    if (policy?.id === policyId && publicSourceActive(policy.reviewStatus, policy.accessMode) && (policy.accessMode === 'crawl' ||
         (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('enrichment')))) return url;
   }
   return undefined;

@@ -1,6 +1,7 @@
 import {
   Inject,
   Injectable,
+  Logger,
   Module,
   type OnModuleInit,
   type OnModuleDestroy,
@@ -87,6 +88,7 @@ export async function assertExecutionBudgetPlatformWriterPrincipal(
 
 @Injectable()
 export class ExecutionBudgetPlatformWriterDatabase implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(ExecutionBudgetPlatformWriterDatabase.name);
   private stopRetention?: () => void;
   constructor(
     @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE)
@@ -95,8 +97,26 @@ export class ExecutionBudgetPlatformWriterDatabase implements OnModuleInit, OnMo
 
   async onModuleInit(): Promise<void> {
     if (!this.client || !sourceEntityRetentionEnabled()) return;
-    await assertExecutionBudgetPlatformWriterPrincipal(this.client, 'source entity retention');
-    this.stopRetention = startSourceEntityRetentionSweep(this.client);
+    const client = this.client;
+    let principalReady = false;
+    try {
+      await assertExecutionBudgetPlatformWriterPrincipal(client, 'source entity retention');
+      principalReady = true;
+    } catch (error) {
+      const detail =
+        error instanceof ScopedDatabasePrincipalError
+          ? error.code
+          : error instanceof Error
+            ? error.name
+            : 'unknown';
+      this.logger.error(
+        `source entity retention principal check failed during startup (${detail}) — keeping process alive for health diagnostics`,
+      );
+    }
+    this.stopRetention = startSourceEntityRetentionSweep(client, {
+      beforeTick: () => assertExecutionBudgetPlatformWriterPrincipal(client, 'source entity retention'),
+      runImmediately: principalReady,
+    });
   }
 
   async onModuleDestroy(): Promise<void> {

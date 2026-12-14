@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import { envFlagEnabled } from '../discovery/public-source-policy';
 import { matchSourcePolicyDomains } from '../discovery/source-policy-domain';
 
 export async function lockMonitoredSource(tx: Pick<Prisma.TransactionClient, '$queryRaw'>, sourceId: string) {
@@ -7,7 +8,7 @@ export async function lockMonitoredSource(tx: Pick<Prisma.TransactionClient, '$q
 }
 
 export function sourceEntityRetentionEnabled(): boolean {
-  return process.env.SOURCE_ENTITY_RETENTION_ENABLED?.trim().toLowerCase() === 'true';
+  return envFlagEnabled(process.env.SOURCE_ENTITY_RETENTION_ENABLED);
 }
 
 function configuredDays(name: string, fallback: number): number {
@@ -60,7 +61,13 @@ export async function sweepSourceEntityRetention(database: RetentionDb, batchSiz
 }
 
 /** Runs independently of Temporal acquisition schedules. Each batch commits separately. */
-export function startSourceEntityRetentionSweep(database: RetentionDb): () => void {
+export function startSourceEntityRetentionSweep(
+  database: RetentionDb,
+  options?: {
+    beforeTick?: () => Promise<void>;
+    runImmediately?: boolean;
+  },
+): () => void {
   if (!sourceEntityRetentionEnabled()) return () => {};
   let stopped = false;
   let running = false;
@@ -68,6 +75,7 @@ export function startSourceEntityRetentionSweep(database: RetentionDb): () => vo
     if (running || stopped) return;
     running = true;
     try {
+      await options?.beforeTick?.();
       const size = 256;
       for (let batch = 0; batch < 32 && !stopped; batch += 1) {
         const { contacts, events } = await sweepSourceEntityRetention(database, size);
@@ -79,7 +87,7 @@ export function startSourceEntityRetentionSweep(database: RetentionDb): () => vo
       running = false;
     }
   };
-  void tick();
+  if (options?.runImmediately !== false) void tick();
   const timer = setInterval(() => void tick(), 60 * 60 * 1000);
   timer.unref();
   return () => {

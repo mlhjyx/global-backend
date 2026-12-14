@@ -1,4 +1,5 @@
 import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
+import { envFlagEnabled } from '../discovery/public-source-policy';
 import { braveSearchMarket, countryHintQuery, recordSearchMarketStatus, semanticMarketQuery } from './search-market-wire';
 import type { SearchMarket } from '../discovery/search-localization';
 import { acquisitionFailure, startAcquisitionCall } from "../runtime/acquisition-call-observation";
@@ -694,7 +695,7 @@ export async function googlePlacesSearchText(
     headers: {
       'X-Goog-Api-Key': apiKey,
       'X-Goog-FieldMask': GOOGLE_PLACES_FIELD_MASK + (input.includeTypes ? ',places.types' : '') +
-        (process.env.GOOGLE_PLACES_INCLUDE_REVIEWS === 'true' ? ',places.reviews' : ''),
+        (envFlagEnabled(process.env.GOOGLE_PLACES_INCLUDE_REVIEWS) ? ',places.reviews' : ''),
     },
     body,
     prefix: 'GOOGLE_PLACES',

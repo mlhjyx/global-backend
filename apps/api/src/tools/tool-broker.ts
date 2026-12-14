@@ -1,4 +1,4 @@
-import { enforceSourceSuspensions } from '../discovery/public-source-policy';
+import { publicSourceActive } from '../discovery/public-source-policy';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { cachedRobotsRule } from '../adapters/robots';
@@ -252,7 +252,7 @@ export class ToolBroker implements ExecutionBroker {
         : { allowed: true };
     }
     if (policy.suspended) {
-      if (mode === "required" || policy.accessMode === "api" || enforceSourceSuspensions()) return { allowed: false, reason: "suspended" };
+      if (mode === "required" || !publicSourceActive("SUSPENDED", policy.accessMode)) return { allowed: false, reason: "suspended" };
       console.info("[source-policy] suspended website observed", { toolId, domain });
     }
     if (

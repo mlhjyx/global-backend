@@ -127,6 +127,7 @@ export function deriveSourcePolicyDrafts(
 
 export interface ChannelPolicyRow {
   readonly domain: string;
+  readonly accessMode?: string;
   readonly reviewStatus: string;
   readonly termsStatus: string;
   readonly robotsStatus: string;
@@ -164,7 +165,7 @@ export function evaluateChannelSourcePolicyGate(input: {
       violations.push({ host: domain, reason: 'POLICY_MISSING' });
       continue;
     }
-    if (input.mode === 'crawl' ? !publicSourceActive(policy.reviewStatus) : policy.reviewStatus !== 'APPROVED') {
+    if (input.mode === 'crawl' ? !publicSourceActive(policy.reviewStatus, policy.accessMode) : policy.reviewStatus !== 'APPROVED') {
       violations.push({ host: domain, reason: 'POLICY_SUSPENDED' });
       continue;
     }

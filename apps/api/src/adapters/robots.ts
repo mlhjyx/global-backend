@@ -14,6 +14,7 @@ import type {
   CrawlRateLimitFence,
 } from '../execution-limits/crawl-rate-limit-fence';
 import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { envFlagEnabled } from '../discovery/public-source-policy';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
@@ -480,7 +481,7 @@ function isPathDisallowedInGroup(
 
 /** 严格联合校验：`*` 与 `GlobalBot` 任一组禁止即拒绝（防 `*` 的 `Allow: /` 覆盖 `GlobalBot` 的 `Disallow: /`）；合成拦截规则始终拒绝。 */
 function enforceDisallow(): boolean {
-  return process.env.ROBOTS_DISALLOW_ENFORCED?.trim().toLowerCase() === 'true';
+  return envFlagEnabled(process.env.ROBOTS_DISALLOW_ENFORCED);
 }
 
 function observeDisallow(url: URL): boolean {

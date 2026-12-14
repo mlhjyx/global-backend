@@ -451,7 +451,7 @@ export class ChannelService {
     if (domains.length === 0) return [];
     const policies = await tx.sourcePolicy.findMany({
       where: { domain: { in: domains } },
-      select: { domain: true, reviewStatus: true, termsStatus: true, robotsStatus: true },
+      select: { domain: true, accessMode: true, reviewStatus: true, termsStatus: true, robotsStatus: true },
     } as never);
     return evaluateChannelSourcePolicyGate({ mode: current.mode, hosts, policies });
   }
@@ -493,7 +493,7 @@ export class ChannelService {
           : await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
               tx.sourcePolicy.findMany({
                 where: { domain: { in: domains } },
-                select: { domain: true, reviewStatus: true, termsStatus: true, robotsStatus: true },
+                select: { domain: true, accessMode: true, reviewStatus: true, termsStatus: true, robotsStatus: true },
               } as never),
             );
       sourcePolicy = {

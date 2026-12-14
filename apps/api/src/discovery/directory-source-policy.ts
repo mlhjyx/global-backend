@@ -31,7 +31,7 @@ export function directorySourcePolicyDecision(
   }
   const policy = governingPolicy({ host, hostname: host }, 'directory', undefined, policies);
   if (!policy) return { allowed: false, reasonCode: 'SOURCE_POLICY_MISSING' };
-  if (!publicSourceActive(policy.reviewStatus)) return { allowed: false, reasonCode: 'SOURCE_POLICY_SUSPENDED' };
+  if (!publicSourceActive(policy.reviewStatus, policy.accessMode)) return { allowed: false, reasonCode: 'SOURCE_POLICY_SUSPENDED' };
   if (policy.accessMode !== 'crawl' && !sourcePolicyAllowsDiscovery(policy.allowedPurpose)) {
     return { allowed: false, reasonCode: 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED' };
   }

@@ -93,7 +93,7 @@ export async function listContactEvidencePages(
     const policy = governingPolicy({ host: pageHost, hostname: pageHostname }, 'directory', undefined, policies) as
       (typeof policies)[number] | undefined;
     if (!policy || !DIRECTORY_CONTACT_CACHE_SOURCE_TYPES.has(policy.sourceType) ||
-        !publicSourceActive(policy.reviewStatus) ||
+        !publicSourceActive(policy.reviewStatus, policy.accessMode) ||
         (policy.accessMode !== 'crawl' && (!Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')))) continue;
     const matchesPath = (prefix: unknown) => typeof prefix === 'string' && prefix.startsWith('/') &&
       (page.pathname === prefix || page.pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`));

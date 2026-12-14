@@ -672,7 +672,7 @@ export function prepareRawSourceBatch(args: {
     } else if (policy.missing) {
       ingestStatus = "QUARANTINED";
       dispositionCode = "SOURCE_POLICY_MISSING";
-    } else if (policy.snapshot.reviewStatus !== "APPROVED" && !(publicPage && publicSourceActive(policy.snapshot.reviewStatus))) {
+    } else if (policy.snapshot.reviewStatus !== "APPROVED" && !(publicPage && publicSourceActive(policy.snapshot.reviewStatus, source?.accessMode))) {
       // Before the purpose: a suspended site reads as suspended whatever purpose its row lists.
       ingestStatus = "QUARANTINED";
       dispositionCode = "SOURCE_POLICY_SUSPENDED";
