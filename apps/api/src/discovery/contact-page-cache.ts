@@ -1,3 +1,4 @@
+import { publicSourceActive } from './public-source-policy';
 import type { Prisma } from '@prisma/client';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import {
@@ -71,6 +72,7 @@ export async function listContactEvidencePages(
       id: true,
       domain: true,
       sourceType: true,
+      accessMode: true,
       retentionDays: true,
       reviewStatus: true,
       allowedPurpose: true,
@@ -91,8 +93,8 @@ export async function listContactEvidencePages(
     const policy = governingPolicy({ host: pageHost, hostname: pageHostname }, 'directory', undefined, policies) as
       (typeof policies)[number] | undefined;
     if (!policy || !DIRECTORY_CONTACT_CACHE_SOURCE_TYPES.has(policy.sourceType) ||
-        policy.reviewStatus !== 'APPROVED' ||
-        !Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')) continue;
+        !publicSourceActive(policy.reviewStatus) ||
+        (policy.accessMode !== 'crawl' && (!Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')))) continue;
     const matchesPath = (prefix: unknown) => typeof prefix === 'string' && prefix.startsWith('/') &&
       (page.pathname === prefix || page.pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`));
     if ((policy.allowedPaths !== null && (!Array.isArray(policy.allowedPaths) || !policy.allowedPaths.some(matchesPath))) ||

@@ -1,3 +1,4 @@
+import { publicSourceActive } from './public-source-policy';
 import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDigest } from '../model-runtime/context-engine';
 import { ExecutionControlError } from '../execution-budget/execution-control-error';
@@ -62,7 +63,7 @@ export function createDirectoryScanActivity(args: {
   const prepare: NonNullable<DiscoveryOptions['prepareAssociationDirectoryScan']> = async (entry: DirectoryApprovedScanEntry) => {
     const policy = args.policyFor(entry.url);
     if (!policy || policy.domain !== entry.domain || policy.sourceType !== 'association' ||
-      policy.reviewStatus !== 'APPROVED' || !args.isApproved(entry.url)) return;
+      !publicSourceActive(policy.reviewStatus) || !args.isApproved(entry.url)) return;
     const root = new URL(entry.url);
     if (root.protocol !== 'https:' || root.search || root.hash || root.username || root.password || root.port) return;
 

@@ -2,8 +2,10 @@ import {
   Inject,
   Injectable,
   Module,
+  type OnModuleInit,
   type OnModuleDestroy,
 } from "@nestjs/common";
+import { sourceEntityRetentionEnabled, startSourceEntityRetentionSweep } from '../acquisition/source-entity-retention';
 import { PrismaClient } from "@prisma/client";
 import {
   assertScopedDatabasePrincipal,
@@ -84,13 +86,21 @@ export async function assertExecutionBudgetPlatformWriterPrincipal(
 }
 
 @Injectable()
-export class ExecutionBudgetPlatformWriterDatabase implements OnModuleDestroy {
+export class ExecutionBudgetPlatformWriterDatabase implements OnModuleInit, OnModuleDestroy {
+  private stopRetention?: () => void;
   constructor(
     @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE)
     readonly client: PlatformWriterPrismaClient | null,
   ) {}
 
+  async onModuleInit(): Promise<void> {
+    if (!this.client || !sourceEntityRetentionEnabled()) return;
+    await assertExecutionBudgetPlatformWriterPrincipal(this.client, 'source entity retention');
+    this.stopRetention = startSourceEntityRetentionSweep(this.client);
+  }
+
   async onModuleDestroy(): Promise<void> {
+    this.stopRetention?.();
     await this.client?.$disconnect();
   }
 }

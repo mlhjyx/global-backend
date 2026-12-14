@@ -1,3 +1,4 @@
+import { placeDetails } from '../google-place-details';
 import { industrialRetailFilter } from '../streaming/retail-prefilter';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { createHash } from 'node:crypto';
@@ -35,9 +36,9 @@ import {
   isGooglePlacesNonCompanyDomain,
 } from './google-places-grid';
 
-export const GOOGLE_PLACES_PARSER_VERSION = 'google_places/v1' as const;
+export const GOOGLE_PLACES_PARSER_VERSION = 'google_places/v2' as const;
 export const GOOGLE_PLACES_SEARCH_URL = 'https://places.googleapis.com/v1/places:searchText' as const;
-export const GOOGLE_PLACES_LICENSE = 'GOOGLE_MAPS_PLACE_ID_ONLY' as const;
+export const GOOGLE_PLACES_LICENSE = 'GOOGLE_MAPS_PLACES' as const;
 export const GOOGLE_PLACES_ID_SCHEME = 'google-place-id' as const;
 const GOOGLE_PLACE_ID_RE = /^[A-Za-z0-9_-]{1,256}$/u;
 const GOOGLE_PLACES_PER_CALL_RESULT_CAP = 20;
@@ -60,14 +61,6 @@ export function resolveMaxGooglePlacesDiscoverQueries(
   return Math.min(parsed, MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY);
 }
 
-/**
- * 严格遵循 Google Maps Platform Terms §3.2.3 的公司发现映射：
- *  1) 仅准入携带有效企业自有官网（websiteUri → domain，剔除社媒/黄页/平台站）的商家实体，
- *     下游由 website_profile 抓取企业官网作为公司事实权威来源；
- *  2) 长期标识仅留存 place_id（Maps Service Specific Terms 豁免长期保存）与内部路由 source_class，
- *     不采集、不落库街道地址、电话、评分、营业时间、坐标或任何用户评论/个人数据；
- *  3) Raw 记录经 source_policy (places.googleapis.com) 强制 retentionDays=1 自动过期。
- */
 export function mapGooglePlaceHitToRecord(
   place: GooglePlaceHit,
   opts: Readonly<{ fetchedAt: string; fallbackCountry?: string; sourceClass?: SourceClass }>,
@@ -75,8 +68,9 @@ export function mapGooglePlaceHitToRecord(
   const placeId = place.placeId.trim();
   if (!placeId || !GOOGLE_PLACE_ID_RE.test(placeId)) return null;
 
-  const domain = place.websiteUri ? normalizeDomain(place.websiteUri) : null;
-  if (!domain || isGooglePlacesNonCompanyDomain(domain)) return null;
+  const site = place.websiteUri ? normalizeDomain(place.websiteUri) : null;
+  const domain = site && !isGooglePlacesNonCompanyDomain(site) ? site : undefined;
+  const details = placeDetails(place);
 
   const rawName = (place.name ?? '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
   const safeName = rawName && rawName.length <= 160 && isProviderCompanyName(rawName) ? rawName : '';
@@ -88,7 +82,7 @@ export function mapGooglePlaceHitToRecord(
   return {
     externalId: `google_places:${sha256(placeId)}`,
     name: safeName,
-    domain,
+    ...(domain ? { domain } : {}),
     ...(country ? { country } : {}),
     identifier: {
       scheme: GOOGLE_PLACES_ID_SCHEME,
@@ -98,13 +92,14 @@ export function mapGooglePlaceHitToRecord(
     attributes: {
       google_places: {
         place_id: placeId,
+        ...details,
         source_class: opts.sourceClass ?? 'industry_data',
       },
     },
     provenance: {
       sourceUrl: GOOGLE_PLACES_SEARCH_URL,
       fetchedAt: opts.fetchedAt,
-      contentHash: sha256(`google_places:${placeId}:${domain}`),
+      contentHash: sha256(JSON.stringify({ placeId, domain, safeName, country, details })),
       parserVersion: GOOGLE_PLACES_PARSER_VERSION,
     },
   };
@@ -131,7 +126,7 @@ function invokeGooglePlacesDiscover(
  * 治理与合规护栏：
  *  - `data_provider.google_places` seed 默认 DISABLED，由运维开启；
  *  - 紧急环境开关 `GOOGLE_PLACES_PROVIDER=off` 可立即摘除血缘声明与路由；
- *  - 工具层强制 `sourcePolicy: 'required'` (`places.googleapis.com`, `retentionDays=1`)、
+ *  - 工具层强制 `sourcePolicy: 'required'` (`places.googleapis.com`)、
  *    `sourceKey: 'google_places'`（source_compliance_matrix）以及每日调用上限；
  *  - 单次查询上限 3 次调用，接入 ToolBroker 成本记账与受治理公司血缘。
  */
@@ -288,8 +283,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (!rec) {
           observation.ruleCode = !GOOGLE_PLACE_ID_RE.test(place.placeId.trim())
             ? 'PLACES_INVALID_PLACE_ID'
-            : !observation.domain || isGooglePlacesNonCompanyDomain(observation.domain)
-              ? 'PLACES_NO_COMPANY_DOMAIN' : 'PLACES_INVALID_COMPANY_NAME';
+            : 'PLACES_INVALID_COMPANY_NAME';
           continue;
         }
         if (rec.domain && blocked.has(rec.domain)) {

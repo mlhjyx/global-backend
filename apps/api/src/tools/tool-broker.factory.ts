@@ -19,16 +19,20 @@ import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
 import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
+import { canonicalDomain } from "../discovery/canonical-domain";
+import { isLocalOrNonPublicHostName } from "../adapters/same-site-redirect";
+import { PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN } from "../discovery/source-policy-scope";
 import { sourcePolicyDomainSuffixes } from "../discovery/source-policy-domain";
 import { rateLimitStoreFromEnvironment } from "../execution-limits/rate-limit-runtime";
 
 /** source_policy 表的最小客户端面（PrismaClient 或事务客户端皆可）。 */
-type SourcePolicyDb = { sourcePolicy: PrismaClient["sourcePolicy"] };
+type SourcePolicyDb = Pick<PrismaClient, "sourcePolicy" | "$executeRaw">;
 
 /** Broker 用的 source_policy 读取器：按域名查（SUSPENDED + 用途）。未登记 → null（无策略）。 */
 export type SourcePolicyReader = (
   domain: string,
-) => Promise<{ suspended: boolean; allowedPurpose?: string[] } | null>;
+  publicPage?: boolean,
+) => Promise<{ suspended: boolean; accessMode: string; allowedPurpose?: string[] } | null>;
 
 /** 源合规矩阵（source_compliance_matrix，平台表无 RLS）的最小读取面。 */
 type SourceComplianceDb = {
@@ -55,30 +59,40 @@ export function sourceComplianceReaderFrom(
 
 /**
  * prisma 支持的 source_policy 读取。source_policy 是**平台级、无 RLS** 的治理表
- * （app_user 有 SELECT）——直接读，不进 withWorkspace。reviewStatus=SUSPENDED → 拒；
+ * （app_user 有 SELECT）——直接读，不进 withWorkspace。reviewStatus=SUSPENDED 交由 Broker 按开关判断；
  * allowedPurpose 交由 Broker 与工具声明的 allowedPurpose 求交集。
  */
 export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
-  return async (domain: string) => {
+  return async (domain: string, publicPage = false) => {
     const suffixes = sourcePolicyDomainSuffixes(domain);
     const policies = await db.sourcePolicy.findMany({
       where: {
         OR: [
           { domain },
+          ...(publicPage ? [{ domain: PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN }] : []),
           {
             reviewStatus: "SUSPENDED",
             domain: { in: suffixes.flatMap((host) => [host, `www.${host}`]), mode: "insensitive" },
           },
         ],
       },
-      select: { domain: true, reviewStatus: true, allowedPurpose: true },
+      select: { domain: true, reviewStatus: true, accessMode: true, allowedPurpose: true },
     });
-    // A suspended parent covers all subdomains, even one with its own approval.
-    // Positive permissions still come only from the exact host's policy.
-    const p = policies.find((policy) => policy.reviewStatus === "SUSPENDED") ??
-      policies.find((policy) => policy.domain === domain);
+    // The generic website policy never authorizes a credentialed tool or
+    // replaces a site-specific suspension. Keep Raw policy identities stable.
+    const site = policies.find(row => row.domain !== PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN &&
+      row.reviewStatus === "SUSPENDED") ?? policies.find(row => row.domain === domain);
+    const p = site ?? policies.find(row => row.domain === PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN);
+    if (publicPage && !site && p?.reviewStatus !== "SUSPENDED") {
+      const host = canonicalDomain(domain);
+      if (host && !isLocalOrNonPublicHostName(host)) {
+        await db.$executeRaw`INSERT INTO public.public_website_registration (domain)
+          VALUES (${host}) ON CONFLICT DO NOTHING`;
+      }
+    }
     if (!p) return null;
     return {
+      accessMode: p.accessMode,
       suspended: p.reviewStatus === "SUSPENDED",
       allowedPurpose: Array.isArray(p.allowedPurpose)
         ? (p.allowedPurpose as string[])
@@ -150,7 +164,7 @@ export function buildToolBroker(deps?: {
     registry,
     budgetStore,
     limiter: deps?.limiter ?? rateLimitStoreFromEnvironment(),
-    sourcePolicyReader: deps?.sourcePolicyReader,
+    sourcePolicyReader: deps?.sourcePolicyReader ?? (deps?.prisma ? sourcePolicyReaderFrom(deps.prisma) : undefined),
     sourceComplianceReader,
     traceRecorder,
     artifactSubjectAdmission,

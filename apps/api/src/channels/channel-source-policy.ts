@@ -1,3 +1,4 @@
+import { publicSourceActive } from '../discovery/public-source-policy';
 import type { ChannelManifestDocument } from '@global/contracts';
 
 /**
@@ -143,7 +144,7 @@ export interface ChannelPolicyViolation {
 }
 
 /**
- * 启用闸门（只读判定）：allowedHosts 逐域必须有行且未 SUSPENDED；
+ * 启用闸门（只读判定）：allowedHosts 逐域必须有行，公开站点暂停按开关判断；
  * crawl 形态检查 robotsStatus=ALLOWS。官方开放数据域豁免（无需行）。
  * 产品负责人 2026-12-07 决定：不再以条款未审（TERMS_UNREVIEWED）拦阻渠道启用。
  */
@@ -163,7 +164,7 @@ export function evaluateChannelSourcePolicyGate(input: {
       violations.push({ host: domain, reason: 'POLICY_MISSING' });
       continue;
     }
-    if (policy.reviewStatus !== 'APPROVED') {
+    if (input.mode === 'crawl' ? !publicSourceActive(policy.reviewStatus) : policy.reviewStatus !== 'APPROVED') {
       violations.push({ host: domain, reason: 'POLICY_SUSPENDED' });
       continue;
     }

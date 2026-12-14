@@ -6,6 +6,10 @@ export async function lockMonitoredSource(tx: Pick<Prisma.TransactionClient, '$q
   await tx.$queryRaw`SELECT id FROM public.monitored_source WHERE id = ${sourceId}::uuid FOR NO KEY UPDATE`;
 }
 
+export function sourceEntityRetentionEnabled(): boolean {
+  return process.env.SOURCE_ENTITY_RETENTION_ENABLED?.trim().toLowerCase() === 'true';
+}
+
 function configuredDays(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined) return fallback;
@@ -19,7 +23,13 @@ function configuredDays(name: string, fallback: number): number {
 export async function resolveSourceEntityRetention(
   tx: Pick<Prisma.TransactionClient, 'sourcePolicy'>,
   host: string | null,
+  observedAt: Date,
 ) {
+  // expires_at is required and is read by RLS and projections, not only the sweep.
+  if (!sourceEntityRetentionEnabled()) {
+    const indefinite = new Date('9999-12-31T00:00:00.000Z');
+    return { contacts: indefinite, events: indefinite };
+  }
   const normalizedHost = canonicalDomain(host);
   const labels = normalizedHost?.split('.') ?? [];
   const suffixes = labels.slice(0, -1).map((_, index) => labels.slice(index).join('.'));
@@ -33,14 +43,15 @@ export async function resolveSourceEntityRetention(
   );
   const dayMs = 86_400_000;
   return {
-    contacts: Math.min(sourceDays, configuredDays('SOURCE_ENTITY_CONTACT_RETENTION_DAYS', 180)) * dayMs,
-    events: Math.min(sourceDays, configuredDays('SOURCE_ENTITY_EVENT_RETENTION_DAYS', 90)) * dayMs,
+    contacts: new Date(observedAt.getTime() + Math.min(sourceDays, configuredDays('SOURCE_ENTITY_CONTACT_RETENTION_DAYS', 180)) * dayMs),
+    events: new Date(observedAt.getTime() + Math.min(sourceDays, configuredDays('SOURCE_ENTITY_EVENT_RETENTION_DAYS', 90)) * dayMs),
   };
 }
 
 type RetentionDb = Pick<Prisma.TransactionClient, '$queryRaw'>;
 
 export async function sweepSourceEntityRetention(database: RetentionDb, batchSize = 256) {
+  if (!sourceEntityRetentionEnabled()) return { contacts: 0, events: 0 };
   const [result] = await database.$queryRaw<{ contacts: number; events: number }[]>`
     SELECT contacts, events FROM public.sweep_source_entity_retention_v1(${batchSize}::integer)
   `;
@@ -50,6 +61,7 @@ export async function sweepSourceEntityRetention(database: RetentionDb, batchSiz
 
 /** Runs independently of Temporal acquisition schedules. Each batch commits separately. */
 export function startSourceEntityRetentionSweep(database: RetentionDb): () => void {
+  if (!sourceEntityRetentionEnabled()) return () => {};
   let stopped = false;
   let running = false;
   const tick = async () => {

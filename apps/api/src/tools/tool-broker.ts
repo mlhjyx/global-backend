@@ -1,5 +1,6 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
-import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { cachedRobotsRule } from '../adapters/robots';
 import {
   matchedRobotsExceptionDomain,
@@ -144,7 +145,8 @@ export interface BrokerDeps {
   /** 查某域名的 source_policy（返回 null=未登记；{suspended, allowedPurpose,...}）。 */
   sourcePolicyReader?: (
     domain: string,
-  ) => Promise<{ suspended: boolean; allowedPurpose?: string[] } | null>;
+    publicPage?: boolean,
+  ) => Promise<{ suspended: boolean; accessMode?: string; allowedPurpose?: string[] } | null>;
   /** 查源合规矩阵（source_compliance_matrix，按 sourceKey；返回 null=未登记）。 */
   sourceComplianceReader?: (
     sourceKey: string,
@@ -209,21 +211,14 @@ export class ToolBroker implements ExecutionBroker {
    */
   async sourcePolicy(
     domain: string,
-  ): Promise<{ suspended: boolean; allowedPurpose?: string[] } | null> {
+  ): Promise<{ suspended: boolean; accessMode?: string; allowedPurpose?: string[] } | null> {
     if (!this.deps.sourcePolicyReader) return null;
     return this.deps.sourcePolicyReader(domain);
   }
 
   /**
-   * source_policy 判定（**SUSPENDED + 用途门 + 未登记 fail-closed**），**不执行工具**。
-   * invoke 的合规门与调用方「昂贵前置（DNS/网络）前主动跳过」共用同一判定（单点真相）。
-   * 收口②语义分层（见 SourcePolicyMode）：
-   *  - required：无 reader → policy_unavailable；未登记 → unregistered（一律拒，fail-closed）。
-   *  - advisory：无 reader / 未登记 → 放行（由工具自己的 robots/DAT-011 合规处理）；**登记即强制**。
-   *    这不是 SSRF 兜底；抓取 egress 由已落地的 R1-safety 独立出口门负责。
-   *  - none：不查。
-   * 用途门：传了 purpose（本次调用用途）→ 域策略必须允许**该用途**（且工具须声明它）；
-   * 缺省 → 工具声明集任一交集（多用途工具的既有语义，避免只登记单用途的域被误拒）。
+   * API registration and tool declarations stay mandatory. Public website
+   * source-purpose mismatches are observational. Website suspensions are configurable.
    */
   async checkSourcePolicy(
     toolId: string,
@@ -247,19 +242,27 @@ export class ToolBroker implements ExecutionBroker {
         ? { allowed: false, reason: "policy_unavailable" }
         : { allowed: true };
     }
-    const policy = await this.sourcePolicy(domain);
+    const publicPage = !tool?.compliance.authRequired && !tool?.compliance.policyDomain &&
+      ["crawl4ai.fetch", "crawl4ai.render", "web_origin.resolve", "http.get"].includes(toolId);
+    const policy = await this.deps.sourcePolicyReader(domain, publicPage);
     httpScope?.observePolicy(domain, JSON.stringify(policy ? [policy.suspended, [...policy.allowedPurpose ?? []].sort()] : null));
     if (!policy) {
       return mode === "required"
         ? { allowed: false, reason: "unregistered" }
         : { allowed: true };
     }
-    if (policy.suspended) return { allowed: false, reason: "suspended" };
+    if (policy.suspended) {
+      if (mode === "required" || policy.accessMode === "api" || enforceSourceSuspensions()) return { allowed: false, reason: "suspended" };
+      console.info("[source-policy] suspended website observed", { toolId, domain });
+    }
     if (
       policy.allowedPurpose &&
       !policy.allowedPurpose.some((p) => effective.includes(p))
     ) {
-      return { allowed: false, reason: "purpose_not_allowed" };
+      if (!publicPage || policy.accessMode !== "crawl") {
+        return { allowed: false, reason: "purpose_not_allowed" };
+      }
+      console.info("[source-policy] public purpose mismatch", { toolId, domain, purposes: effective });
     }
     return { allowed: true };
   }
@@ -601,7 +604,7 @@ export class ToolBroker implements ExecutionBroker {
               ctx.taskContractId !== 'company_understanding.extract_claims' ||
               !(toolId === 'crawl4ai.render' || (toolId === 'crawl4ai.fetch' &&
                 (input as { sellerHomepage?: boolean }).sellerHomepage)) ||
-              !Number.isSafeInteger(requested) || requested <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS ||
+              !Number.isSafeInteger(requested) || requested <= HOMEPAGE_DEFER_THRESHOLD_MS ||
               requested > MAX_DEFERRED_HOMEPAGE_DELAY_MS) throw new RateLimitStoreUnavailableError();
           cooldown = requested;
           deferredOrigin = url.origin;

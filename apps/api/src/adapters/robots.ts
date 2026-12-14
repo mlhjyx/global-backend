@@ -1,7 +1,5 @@
 /**
- * 轻量 robots.txt 检查（DAT-011 / 10.7.3）：抓取任意公开来源前，确认目标路径
- * 未被该域名的 robots.txt 对通配 UA 禁止。这是我方侧的第一道合规闸门——
- * 红线是「不绕过访问控制」，被 Disallow 的路径直接放弃，不换 UA 硬闯。
+ * 公开页面的 Disallow 默认记录，可配置为拦截。访问控制、限速、网络错误独立处理。
  *
  * 安全边界：目标 URL 与 robots redirect 每跳均过公网解析；连接固定到已校验 IP，
  * 响应体有 100 KiB 硬上限。安全拒绝 fail-closed，普通网络不可达保持历史降级语义。
@@ -15,7 +13,7 @@ import type {
   CrawlRateLimitDecision,
   CrawlRateLimitFence,
 } from '../execution-limits/crawl-rate-limit-fence';
-import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
@@ -440,7 +438,7 @@ function parseBotRules(robotsText: string) {
       seenRuleInGroup = true;
       if (field === 'crawl-delay' && (inStar || inGlobalBot) && value) {
         const seconds = Number(value);
-        crawlDelayMs = Math.max(crawlDelayMs, Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : Infinity);
+        crawlDelayMs = Math.max(crawlDelayMs, Number.isFinite(seconds) && seconds >= 0 ? Math.min(DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, Math.ceil(seconds * 1000)) : Infinity);
       }
       if (field === 'disallow' && value) {
         if (inStar) disallow.push(value);
@@ -481,6 +479,17 @@ function isPathDisallowedInGroup(
 }
 
 /** 严格联合校验：`*` 与 `GlobalBot` 任一组禁止即拒绝（防 `*` 的 `Allow: /` 覆盖 `GlobalBot` 的 `Disallow: /`）；合成拦截规则始终拒绝。 */
+function enforceDisallow(): boolean {
+  return process.env.ROBOTS_DISALLOW_ENFORCED?.trim().toLowerCase() === 'true';
+}
+
+function observeDisallow(url: URL): boolean {
+  const enforced = enforceDisallow();
+  // Do not log query strings, path segments or credentials.
+  console.info('[robots] disallow', { host: url.hostname, enforced });
+  return enforced;
+}
+
 function isPathDisallowedByRule(rule: RobotsRule, path: string): boolean {
   const synthetic = Boolean(rule.blockReason);
   if (isPathDisallowedInGroup(rule.disallow, rule.allow, path, synthetic)) return true;
@@ -512,7 +521,7 @@ export function cachedRobotsRule(origin: string, nowMs = Date.now()) {
 export function cachedAllowedDelay(url: URL): number | undefined {
   const rule = cachedRobotsRule(url.origin);
   if (!rule?.known || rule.robotsBasis !== '200_allowed' || rule.homepageOnly ||
-      isPathDisallowedByRule(rule, url.pathname + url.search)) return undefined;
+      (enforceDisallow() && isPathDisallowedByRule(rule, url.pathname + url.search))) return undefined;
   return rule.crawlDelayMs;
 }
 
@@ -526,7 +535,7 @@ export function renderRobotsHeader(url: string): Record<string, string> {
   if (matchedRobotsExceptionDomain(parsed.hostname)) return {};
   const rule = cachedRobotsRule(parsed.origin);
   if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
-  const combinedDisallow = [...rule.disallow, ...(rule.globalBotDisallow ?? [])];
+  const combinedDisallow = enforceDisallow() ? [...rule.disallow, ...(rule.globalBotDisallow ?? [])] : [];
   const hasAllowOverrides =
     combinedDisallow.length > 0 &&
     ((rule.allow && rule.allow.length > 0) || (rule.globalBotAllow && rule.globalBotAllow.length > 0));
@@ -686,7 +695,9 @@ export async function evaluateRobotsAccess(
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     }), requestFailed, dependencies.directoryCooldown);
     dependencies.signal?.throwIfAborted();
-    const decision = directoryRobotsPathDecision(policy, path, disallowsPath);
+    const pathDecision = directoryRobotsPathDecision(policy, path, disallowsPath);
+    const decision = pathDecision.reason === 'disallow' && !observeDisallow(u)
+      ? { decision: 'allowed', reason: 'rules' } as const : pathDecision;
     dependencies.onDirectoryDecision({ ...decision, cache, ...(policy.httpStatus ? { httpStatus: policy.httpStatus } : {}) });
     if (decision.decision !== 'allowed') {
       return {
@@ -786,7 +797,7 @@ export async function evaluateRobotsAccess(
         crawlDelayMs: rule.crawlDelayMs ?? 0,
       };
     }
-    if (isPathDisallowedByRule(rule, path)) {
+    if (isPathDisallowedByRule(rule, path) && (!rule.known || rule.blockReason || observeDisallow(u))) {
       const reason: RobotsDenyReason =
         rule.egressCode === 'suppression_action_gate'
           ? 'action_denied'
@@ -830,7 +841,7 @@ export async function evaluateRobotsAccess(
     // An unexpired rule is sufficient; a freshly acquired rule starts a new interval.
     const waited = dependencies.deferredSellerHomepage && !dependencies.onDirectoryDecision &&
       robotsExplicitlyAllowed && robotsBasis === '200_allowed' &&
-      delay > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
+      delay > HOMEPAGE_DEFER_THRESHOLD_MS && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
       (dependencies.now ?? Date.now)() >= fetchedAt + delay;
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
     if (dependencies.deferredSellerHomepage && !waited && delay > 0 && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&

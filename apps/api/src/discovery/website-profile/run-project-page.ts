@@ -1,3 +1,4 @@
+import { publicSourceActive } from '../public-source-policy';
 import type { Prisma } from '@prisma/client';
 import { governingPolicy } from '../raw-source-ingestion';
 import { readBuyerScenarioFromPlan } from '../buyer-procurement-scenarios';
@@ -42,13 +43,13 @@ export async function loadRunProjectPage(tx: Prisma.TransactionClient, scope: Pr
   // Apply the existing ingestion precedence: a newly blocked site overrides a historical
   // generic policy. Require the current governing policy to be the recorded policy too.
   const policies = await tx.sourcePolicy.findMany({
-    select: { id: true, domain: true, reviewStatus: true, allowedPurpose: true, retentionDays: true, updatedAt: true },
+    select: { id: true, domain: true, reviewStatus: true, accessMode: true, allowedPurpose: true, retentionDays: true, updatedAt: true },
   });
   for (const { url, policyId } of usable) {
     const host = new URL(url).hostname;
     const policy = governingPolicy({ host, hostname: host.replace(/^www\./u, '') }, 'public_web', domain, policies);
-    if (policy?.id === policyId && policy.reviewStatus === 'APPROVED' && Array.isArray(policy.allowedPurpose) &&
-        policy.allowedPurpose.includes('enrichment')) return url;
+    if (policy?.id === policyId && publicSourceActive(policy.reviewStatus) && (policy.accessMode === 'crawl' ||
+        (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('enrichment')))) return url;
   }
   return undefined;
 }

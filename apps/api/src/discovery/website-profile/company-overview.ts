@@ -1,3 +1,4 @@
+import { publicSourceActive } from '../public-source-policy';
 import type { PageEvidence } from '../../adapters/page-evidence-blocks';
 import { streamingWebsiteUrl } from '../streaming/stored-extraction';
 import { STREAMING_PROFILE_FIELD } from '../../lead/company-profile';
@@ -74,12 +75,12 @@ export async function companyWebsiteMatchAllowed(db: Pick<Prisma.TransactionClie
   const site = new URL(url);
   const apex = site.hostname.replace(/^www\./u, '');
   const rows = await db.sourcePolicy.findMany({ where: { domain: { in: [apex, 'www.' + apex] } },
-    select: { reviewStatus: true, termsStatus: true, allowedPurpose: true, allowedPaths: true, disallowedPaths: true } });
+    select: { reviewStatus: true, termsStatus: true, accessMode: true, allowedPurpose: true, allowedPaths: true, disallowedPaths: true } });
   return rows.every(policy => {
     const allow = approvedPaths(policy.allowedPaths);
     const deny = approvedPaths(policy.disallowedPaths);
-    return policy.reviewStatus !== 'SUSPENDED' && policy.termsStatus !== 'REVIEWED_RESTRICTED' &&
-      (policy.allowedPurpose === null || (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('discovery'))) &&
+    return publicSourceActive(policy.reviewStatus) && policy.termsStatus !== 'REVIEWED_RESTRICTED' &&
+      (policy.accessMode === 'crawl' || policy.allowedPurpose === null || (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('discovery'))) &&
       allow !== null && deny !== null && (!allow.length || allow.some(prefix => site.pathname.startsWith(prefix))) &&
       !deny.some(prefix => site.pathname.startsWith(prefix));
   });
