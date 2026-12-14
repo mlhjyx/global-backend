@@ -6,12 +6,18 @@
 export interface ChunkMeta {
   headingPath: string[];
   kind: 'text' | 'table';
+  pageNumber?: number;
 }
 
 export interface Chunk {
   seq: number;
   text: string;
   meta: ChunkMeta;
+}
+
+/** 构造可供 `chunkMarkdown` 识别的显式分页标记（落块时剥离正文并写入 `meta.pageNumber`）。 */
+export function formatDocPageMarker(pageNumber: number): string {
+  return `<!-- doc-page:${pageNumber} -->`;
 }
 
 const TARGET_CHARS = 1200; // 目标块大小（BGE-M3 上限远高于此，取检索友好粒度）
@@ -22,6 +28,7 @@ interface Block {
   text: string;
   headingPath: string[];
   kind: 'text' | 'table';
+  pageNumber?: number;
 }
 
 function isTableLine(line: string): boolean {
@@ -29,28 +36,41 @@ function isTableLine(line: string): boolean {
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const DOC_PAGE_MARKER_RE = /^<!--\s*doc-page:(\d+)\s*-->$/;
 
-/** 第一遍：按标题/表格/空行切出结构块。 */
+/** 第一遍：按标题/分页标记/表格/空行切出结构块（跨页保留 headingPath 以支持跨页归属）。 */
 function toBlocks(markdown: string): Block[] {
   const blocks: Block[] = [];
   const headingStack: { level: number; title: string }[] = [];
   let paragraph: string[] = [];
   let table: string[] = [];
+  let currentPage: number | undefined;
 
   const path = () => headingStack.map((h) => h.title);
+  const pageField = () => (currentPage !== undefined ? { pageNumber: currentPage } : {});
   const flushParagraph = () => {
     const text = paragraph.join(' ').trim();
     paragraph = [];
-    if (text) blocks.push({ text, headingPath: path(), kind: 'text' });
+    if (text) blocks.push({ text, headingPath: path(), kind: 'text', ...pageField() });
   };
   const flushTable = () => {
     const text = table.join('\n').trim();
     table = [];
-    if (text) blocks.push({ text, headingPath: path(), kind: 'table' });
+    if (text) blocks.push({ text, headingPath: path(), kind: 'table', ...pageField() });
   };
 
   for (const rawLine of markdown.split('\n')) {
     const line = rawLine.trimEnd();
+    const pageMarker = DOC_PAGE_MARKER_RE.exec(line.trim());
+    if (pageMarker) {
+      flushParagraph();
+      flushTable();
+      const parsedPage = Number(pageMarker[1]);
+      if (Number.isSafeInteger(parsedPage) && parsedPage >= 1) {
+        currentPage = parsedPage;
+      }
+      continue;
+    }
     const heading = HEADING_RE.exec(line);
     if (heading) {
       flushParagraph();
@@ -225,15 +245,16 @@ function splitLongTable(text: string): string[] {
   return pieces.length > 0 ? pieces : [text.slice(0, MAX_CHARS)];
 }
 
-/** 相邻同节碎块合并到 MIN_CHARS 以上（表格不参与合并）。 */
+/** 相邻同节同页碎块合并到 MIN_CHARS 以上（表格与跨页块不参与合并）。 */
 function mergeSmall(blocks: Block[]): Block[] {
   const merged: Block[] = [];
   for (const block of blocks) {
     const prev = merged[merged.length - 1];
     const samePath = prev && prev.headingPath.join(' ') === block.headingPath.join(' ');
+    const samePage = prev && prev.pageNumber === block.pageNumber;
     const bothText = prev && prev.kind === 'text' && block.kind === 'text';
     const fits = prev && prev.text.length + block.text.length + 1 <= TARGET_CHARS;
-    if (prev && samePath && bothText && fits && (prev.text.length < MIN_CHARS || block.text.length < MIN_CHARS)) {
+    if (prev && samePath && samePage && bothText && fits && (prev.text.length < MIN_CHARS || block.text.length < MIN_CHARS)) {
       merged[merged.length - 1] = { ...prev, text: `${prev.text}\n${block.text}` };
     } else {
       merged.push(block);
@@ -252,7 +273,11 @@ export function chunkMarkdown(markdown: string): Chunk[] {
       chunks.push({
         seq: chunks.length,
         text,
-        meta: { headingPath: block.headingPath, kind: block.kind },
+        meta: {
+          headingPath: block.headingPath,
+          kind: block.kind,
+          ...(block.pageNumber !== undefined ? { pageNumber: block.pageNumber } : {}),
+        },
       });
     }
   }

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import { chunkMarkdown } from '../common/chunker';
+import { chunkMarkdown, formatDocPageMarker } from '../common/chunker';
 import type { DoclingAsyncOptions, DoclingClient, DoclingPageImage } from '../infra-clients/docling.client';
 import type { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import { KbIngestError } from '../infra-clients/kb-errors';
@@ -17,6 +17,12 @@ import {
 } from './seller-document-ingest-policy';
 import { createSellerDocumentPendingCleanupActivities } from './seller-document-pending-cleanup.activities';
 import type { SellerDocumentClaimsService } from './seller-document-claims.service';
+import {
+  buildProductClaimSuggestions,
+  filterGroundedDocumentProducts,
+  normalizePdfPuaAscii,
+  type ModelClaimSuggestion,
+} from './seller-document-claim-extractor';
 import { computePdfPageBatches, countPdfPages } from './pdf-page-utils';
 import {
   analyzeSellerDocumentTextChunks,
@@ -36,8 +42,10 @@ const MAX_CHUNKS = 512;
 const DEFAULT_EMBED_BATCH = 8;
 const MAX_EMBED_BATCH = 32;
 const HEARTBEAT_INTERVAL_MS = 5_000;
-const AUTO_ASSISTED_MAX_CHUNKS = 25;
-const AUTO_ASSISTED_MAX_CANDIDATES = 20;
+const AUTO_ASSISTED_MAX_CHUNKS = 50;
+const AUTO_ASSISTED_MAX_CANDIDATES = 40;
+/** 单份画册（首阶段 + 尾页合计）自动写入 NEEDS_REVIEW 待审队列上限，防止长画册淹没审批队列。 */
+export const AUTO_ASSISTED_MAX_TOTAL_CANDIDATES_PER_DOC = 80;
 
 export const PRIORITY_PDF_PAGES = 15;
 export const TAIL_PDF_PAGE_BATCH = 15;
@@ -46,6 +54,7 @@ const LARGE_UNKNOWN_PDF_BYTES = 10 * 1024 * 1024;
 const SPARSE_PDF_MIN_TOTAL_CHARS = 300;
 const SPARSE_PDF_MIN_CHARS_PER_PAGE = 150;
 const VISION_FALLBACK_MAX_PAGES = 6;
+const DOCLING_PAGE_BREAK_PLACEHOLDER = '<!-- DOC_PAGE_BREAK -->';
 
 function resolveEmbedBatchSize(): number {
   const raw = process.env.SELLER_DOCUMENTS_EMBED_BATCH;
@@ -171,6 +180,147 @@ function isSparsePdfText(markdown: string, pageCount: number): boolean {
   const compactLen = markdown.replace(/\s+/g, '').length;
   const pages = Math.max(1, pageCount);
   return compactLen < SPARSE_PDF_MIN_TOTAL_CHARS || compactLen / pages < SPARSE_PDF_MIN_CHARS_PER_PAGE;
+}
+
+const DOCLING_IMAGE_PLACEHOLDER_RE = /<!--\s*image\s*-->/gu;
+
+function stripDoclingImagePlaceholders(text: string): string {
+  return text.replace(DOCLING_IMAGE_PLACEHOLDER_RE, '').trim();
+}
+
+/** 按 Docling 分页占位符拆分每页正文并解码 PDF 私有区字体，返回 1-based 页码映射。 */
+export function splitDoclingPagesToMap(
+  rawMarkdown: string,
+  startPage: number,
+  expectedPageCount?: number,
+): Map<number, string> {
+  const normalized = normalizePdfPuaAscii(rawMarkdown);
+  const parts = normalized.split(DOCLING_PAGE_BREAK_PLACEHOLDER);
+  const map = new Map<number, string>();
+  const totalSlots = Math.max(parts.length, expectedPageCount ?? 0);
+  for (let i = 0; i < totalSlots; i += 1) {
+    const content = stripDoclingImagePlaceholders(parts[i] ?? '');
+    map.set(startPage + i, content);
+  }
+  return map;
+}
+
+export function assembleAnnotatedPageMarkdown(pageMap: ReadonlyMap<number, string>): string {
+  const entries = [...pageMap.entries()]
+    .filter(([, text]) => text.trim().length > 0)
+    .sort((a, b) => a[0] - b[0]);
+  return entries.map(([pageNo, text]) => `${formatDocPageMarker(pageNo)}\n${text.trim()}`).join('\n\n');
+}
+
+/**
+ * 逐页稀疏检测（同时覆盖纯扫描件与文字+扫描混排 PDF）：
+ * 优先按 Docling JSON 原始文本层 `pageTextChars` 逐页判断（<150 非空白字即判稀疏）；
+ * 无逐页统计时回退到页切片文本密度或整文档 `isSparsePdfText`。
+ */
+export function detectSparsePdfPages(args: {
+  readonly pageTextChars?: Readonly<Record<number, number>>;
+  readonly pageMap: ReadonlyMap<number, string>;
+  readonly rawMarkdown: string;
+  readonly parsedPages: number;
+  readonly startPage?: number;
+}): number[] {
+  const startPage = args.startPage ?? 1;
+  if (args.pageTextChars && Object.keys(args.pageTextChars).length > 0) {
+    return Object.entries(args.pageTextChars)
+      .map(([k, count]) => ({ pageNo: Number(k), count }))
+      .filter((entry) => Number.isSafeInteger(entry.pageNo) && entry.pageNo >= 1)
+      .sort((a, b) => a.pageNo - b.pageNo)
+      .filter((entry) => entry.count < SPARSE_PDF_MIN_CHARS_PER_PAGE)
+      .map((entry) => entry.pageNo);
+  }
+  const hasExplicitPageBreaks = args.rawMarkdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER);
+  if (hasExplicitPageBreaks && args.pageMap.size > 0) {
+    return [...args.pageMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, text]) => text.replace(/\s+/gu, '').length < SPARSE_PDF_MIN_CHARS_PER_PAGE)
+      .map(([pageNo]) => pageNo);
+  }
+  if (!isSparsePdfText(args.rawMarkdown, args.parsedPages)) return [];
+  const pages: number[] = [];
+  for (let p = startPage; p < startPage + Math.max(1, args.parsedPages); p += 1) {
+    pages.push(p);
+  }
+  return pages;
+}
+
+/** 将有序页码列表合并为最小闭区间段，避免混排文档重复渲染非稀疏文本页。 */
+export function groupContiguousPageRanges(pages: readonly number[]): Array<readonly [number, number]> {
+  const sorted = [...new Set(pages.filter((p) => Number.isSafeInteger(p) && p >= 1))].sort((a, b) => a - b);
+  if (sorted.length === 0) return [];
+  const ranges: Array<readonly [number, number]> = [];
+  let start = sorted[0]!;
+  let prev = sorted[0]!;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      ranges.push([start, prev]);
+      start = cur;
+      prev = cur;
+    }
+  }
+  ranges.push([start, prev]);
+  return ranges;
+}
+
+export function injectVisionMarkdownIntoPages(
+  pageMap: Map<number, string>,
+  targetPages: readonly number[],
+  visionMarkdown: string,
+): void {
+  const trimmed = visionMarkdown.trim();
+  if (!trimmed || targetPages.length === 0) return;
+  const appendPage = (pageNo: number, body: string) => {
+    const cleaned = body.trim();
+    if (!cleaned) return;
+    const existing = pageMap.get(pageNo)?.trim() ?? '';
+    pageMap.set(pageNo, existing ? `${existing}\n\n${cleaned}` : cleaned);
+  };
+  if (targetPages.length === 1) {
+    appendPage(targetPages[0]!, trimmed);
+    return;
+  }
+
+  const targetSet = new Set(targetPages);
+  // 优先识别显式 `<!-- doc-page:N -->` 或单页标题（如 `# Page 6`、`## ISM330DHCX — page 10/167`、`## PDF 第 4 页`），跳过 `## Pages 6, 7` 汇总壳标题
+  const lines = trimmed.split('\n');
+  const markers: Array<{ readonly lineIdx: number; readonly pageNo: number; readonly keepLine: boolean }> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    const commentMatch = /^<!--\s*doc-page:(\d+)\s*-->$/u.exec(line);
+    if (commentMatch) {
+      const pageNo = Number(commentMatch[1]);
+      if (targetSet.has(pageNo)) markers.push({ lineIdx: i, pageNo, keepLine: false });
+      continue;
+    }
+    if (!/^#{1,3}\s+/u.test(line)) continue;
+    if (/\bpages\s+\d+\s*,/iu.test(line)) continue;
+    const headingPageMatch = /(?:\bpage\s+(\d+)\b|第\s*(\d+)\s*页)/iu.exec(line);
+    if (!headingPageMatch) continue;
+    const pageNo = Number(headingPageMatch[1] ?? headingPageMatch[2]);
+    if (targetSet.has(pageNo)) {
+      markers.push({ lineIdx: i, pageNo, keepLine: true });
+    }
+  }
+
+  if (markers.length > 0) {
+    for (let i = 0; i < markers.length; i += 1) {
+      const cur = markers[i]!;
+      const startLine = cur.keepLine ? cur.lineIdx : cur.lineIdx + 1;
+      const endLine = i + 1 < markers.length ? markers[i + 1]!.lineIdx : lines.length;
+      const body = lines.slice(startLine, endLine).join('\n').trim();
+      appendPage(cur.pageNo, body);
+    }
+    return;
+  }
+
+  appendPage(targetPages[0]!, trimmed);
 }
 
 function summarizePrimaryPageCoverage(
@@ -412,8 +562,9 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       ((detectedPages !== null && detectedPages > PRIORITY_PDF_PAGES) ||
         (detectedPages === null && content.byteLength > LARGE_UNKNOWN_PDF_BYTES));
 
-    let markdown: string;
+    let rawMarkdown: string;
     let doclingPageCount: number | undefined;
+    let pageTextChars: Readonly<Record<number, number>> | undefined;
     try {
       const converted = await deps.docling.convertToMarkdown(
         filename,
@@ -423,16 +574,25 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         usePriorityWindow
           ? {
               pageRange: [1, PRIORITY_PDF_PAGES],
+              doOcr: false,
               returnPageCount: true,
+              mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
               allowEmptyMarkdown: true,
               localAsync: localAsync('primary'),
             }
           : isPdf
-            ? { allowEmptyMarkdown: true, localAsync: localAsync('primary') }
+            ? {
+                doOcr: false,
+                returnPageCount: true,
+                mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
+                allowEmptyMarkdown: true,
+                localAsync: localAsync('primary'),
+              }
             : undefined,
       );
-      markdown = converted.markdown;
+      rawMarkdown = converted.markdown;
       doclingPageCount = converted.pageCount;
+      pageTextChars = converted.pageTextChars;
     } catch (error) {
       if (signal?.aborted) throw error;
       if (isTerminalIngestError(error)) {
@@ -447,63 +607,145 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       usePriorityWindow,
     );
 
+    const hasPageStructure =
+      isPdf && (rawMarkdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER) || pageTextChars !== undefined);
+    const pageMap = isPdf
+      ? splitDoclingPagesToMap(rawMarkdown, 1, parsedPages ?? doclingPageCount)
+      : new Map<number, string>();
+    let markdown = isPdf ? normalizePdfPuaAscii(rawMarkdown) : rawMarkdown;
+
     let visionUsed = false;
     let visionProducts: SellerDocumentAiProduct[] = [];
 
-    // L3 按需兜底：仅当 PDF 文本密度极稀疏（典型为转曲印刷画册/扫描件）时触发 force_ocr + 视觉模型
-    if (isPdf && isSparsePdfText(markdown, parsedPages ?? 1)) {
+    // L3 逐页按需兜底：基于 do_ocr=false 的原始文本层密度精准识别纯扫描件及混排扫描页；
+    // 有模型网关时先渲染扫描页 PNG 走视觉识图，仅当无网关或视觉失败/无图时回退 CPU force_ocr。
+    const sparsePages = isPdf
+      ? detectSparsePdfPages({
+          pageTextChars,
+          pageMap,
+          rawMarkdown: markdown,
+          parsedPages: parsedPages ?? doclingPageCount ?? 1,
+        }).slice(0, VISION_FALLBACK_MAX_PAGES)
+      : [];
+
+    if (isPdf && sparsePages.length > 0) {
       pulse('parse_ocr_vision');
-      const fallbackEndPage = Math.min(parsedPages ?? VISION_FALLBACK_MAX_PAGES, VISION_FALLBACK_MAX_PAGES);
-      let pageImages: readonly DoclingPageImage[] = [];
-      try {
-        const ocrResult = await deps.docling.convertToMarkdown(
-          filename,
-          content,
-          signal,
-          input.workspaceId,
-          {
-            pageRange: [1, fallbackEndPage],
-            forceOcr: true,
-            includePageImages: Boolean(deps.gateway),
-            imagesScale: 1.0,
-            allowEmptyMarkdown: true,
-            localAsync: localAsync('ocr'),
-          },
-        );
-        if (ocrResult.markdown.replace(/\s+/g, '').length > markdown.replace(/\s+/g, '').length) {
-          markdown = ocrResult.markdown;
+      const sparseSet = new Set(sparsePages);
+      const sparseRanges = groupContiguousPageRanges(sparsePages);
+      let visionSucceeded = false;
+
+      if (deps.gateway) {
+        const renderedImages: DoclingPageImage[] = [];
+        let renderFailedRetryable = false;
+        for (const [idx, range] of sparseRanges.entries()) {
+          try {
+            const renderResult = await deps.docling.convertToMarkdown(
+              filename,
+              content,
+              signal,
+              input.workspaceId,
+              {
+                pageRange: range,
+                doOcr: false,
+                includePageImages: true,
+                imagesScale: 1.5,
+                allowEmptyMarkdown: true,
+                ...(idx === 0 && sparseRanges.length === 1 ? { localAsync: localAsync('ocr') } : {}),
+              },
+            );
+            for (const img of renderResult.pageImages ?? []) {
+              if (sparseSet.has(img.pageNo) && renderedImages.length < VISION_FALLBACK_MAX_PAGES) {
+                renderedImages.push(img);
+              }
+            }
+          } catch (renderError) {
+            if (signal?.aborted) throw renderError;
+            if (renderError instanceof KbIngestError && renderError.disposition === 'retryable') {
+              renderFailedRetryable = true;
+            }
+            log.warn(
+              `seller document page image render skipped (${input.documentId}, range=${range[0]}-${range[1]})`,
+            );
+          }
         }
-        pageImages = ocrResult.pageImages ?? [];
-      } catch (ocrError) {
-        if (signal?.aborted) throw ocrError;
-        const retryable = ocrError instanceof KbIngestError && ocrError.disposition === 'retryable';
-        // Docling clears confirmed missing tasks before throwing. Empty scans still need OCR on retry.
-        if (deps.docling.backendMode === 'local' && (doclingTasks.ocr || (!markdown.trim() && retryable))) {
+
+        if (renderedImages.length > 0) {
+          const vision = await analyzeSellerDocumentVisionPages({
+            gateway: deps.gateway,
+            workspaceId: input.workspaceId,
+            documentId: input.documentId,
+            filename,
+            pageImages: renderedImages,
+            resizePng: deps.resizeVisionPng,
+            signal,
+          });
+          if (vision.visionUsed) {
+            visionUsed = true;
+            visionProducts = vision.products;
+            const extraMd =
+              vision.transcribedMarkdown?.trim() || buildSyntheticMarkdownFromProducts(vision.products);
+            if (extraMd) {
+              visionSucceeded = true;
+              if (hasPageStructure) {
+                injectVisionMarkdownIntoPages(
+                  pageMap,
+                  renderedImages.map((img) => img.pageNo),
+                  extraMd,
+                );
+              } else {
+                markdown = markdown.trim() ? `${markdown.trim()}\n\n${extraMd}` : extraMd;
+              }
+            }
+          }
+        } else if (renderFailedRetryable && deps.docling.backendMode === 'local' && !markdown.trim()) {
           return { ok: false, code: 'DOCUMENT_PARSE_UNAVAILABLE', terminal: false };
         }
-        log.warn(`seller document force_ocr fallback skipped (${input.documentId})`);
       }
 
-      if (deps.gateway && pageImages.length > 0 && isSparsePdfText(markdown, fallbackEndPage)) {
-        const vision = await analyzeSellerDocumentVisionPages({
-          gateway: deps.gateway,
-          workspaceId: input.workspaceId,
-          documentId: input.documentId,
-          filename,
-          pageImages,
-          resizePng: deps.resizeVisionPng,
-          signal,
-        });
-        if (vision.visionUsed) {
-          visionUsed = true;
-          visionProducts = vision.products;
-          const extraMd =
-            vision.transcribedMarkdown?.trim() || buildSyntheticMarkdownFromProducts(vision.products);
-          if (extraMd) {
-            markdown = markdown.trim() ? `${markdown.trim()}\n\n${extraMd}` : extraMd;
+      if (!visionSucceeded) {
+        for (const [idx, range] of sparseRanges.entries()) {
+          try {
+            const ocrResult = await deps.docling.convertToMarkdown(
+              filename,
+              content,
+              signal,
+              input.workspaceId,
+              {
+                pageRange: range,
+                forceOcr: true,
+                mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
+                allowEmptyMarkdown: true,
+                ...(idx === 0 && sparseRanges.length === 1 ? { localAsync: localAsync('ocr') } : {}),
+              },
+            );
+            const ocrMd = normalizePdfPuaAscii(ocrResult.markdown);
+            if (hasPageStructure) {
+              const ocrMap = splitDoclingPagesToMap(ocrMd, range[0], range[1] - range[0] + 1);
+              for (const [pageNo, pageText] of ocrMap.entries()) {
+                if (!sparseSet.has(pageNo)) continue;
+                const existing = pageMap.get(pageNo) ?? '';
+                if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
+                  pageMap.set(pageNo, pageText);
+                }
+              }
+            } else if (ocrMd.replace(/\s+/gu, '').length > markdown.replace(/\s+/gu, '').length) {
+              markdown = ocrMd;
+            }
+          } catch (ocrError) {
+            if (signal?.aborted) throw ocrError;
+            const retryable = ocrError instanceof KbIngestError && ocrError.disposition === 'retryable';
+            if (deps.docling.backendMode === 'local' && (doclingTasks.ocr || (!markdown.trim() && retryable))) {
+              return { ok: false, code: 'DOCUMENT_PARSE_UNAVAILABLE', terminal: false };
+            }
+            log.warn(`seller document force_ocr fallback skipped (${input.documentId}, range=${range[0]}-${range[1]})`);
           }
         }
       }
+    }
+
+    if (isPdf && hasPageStructure) {
+      const assembled = assembleAnnotatedPageMarkdown(pageMap);
+      if (assembled) markdown = assembled;
     }
 
     return {
@@ -557,13 +799,14 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     chunks: ReadonlyArray<{ seq: number; text: string; meta?: unknown }>;
     chunkSeqs?: readonly number[];
     visionProducts?: readonly SellerDocumentAiProduct[];
+    existingClaimsCount?: number;
     correlationSuffix?: string;
     pulse: (stage: string) => void;
     signal?: AbortSignal;
   }): Promise<{ aiProductsCount: number; aiClaimsCount: number }> {
     let aiClaimsCount = 0;
     const allProducts: SellerDocumentAiProduct[] = [...(args.visionProducts ?? [])];
-    let modelSuggestionsByChunk = new Map<number, Array<{ type: string; statement: string; quote: string; confidence?: number }>>();
+    const modelSuggestionsByChunk = new Map<number, ModelClaimSuggestion[]>();
 
     // L2 轻量文本 AI 抽取：在有网关时运行，缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态
     if (deps.gateway && args.chunks.length > 0) {
@@ -580,15 +823,28 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       });
       if (!analyzed.skipped) {
         allProducts.push(...analyzed.products);
-        modelSuggestionsByChunk = analyzed.modelSuggestionsByChunk;
+        for (const [seq, list] of analyzed.modelSuggestionsByChunk.entries()) {
+          modelSuggestionsByChunk.set(seq, [...list]);
+        }
       }
     }
 
-    // 画册解析只保留抽取数量与带出处的待审事实，正式档案和产品不从上传链路回填。
-    const aiProductsCount = new Set(allProducts.map(({ name }) => name)).size;
+    // 确定性过滤跨型号错绑/倍率错，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
+    const groundedProducts = filterGroundedDocumentProducts(allProducts, args.chunks);
+    const aiProductsCount = new Set(groundedProducts.map(({ name }) => name)).size;
+    const productSuggestionsByChunk = buildProductClaimSuggestions(groundedProducts, args.chunks);
+    for (const [seq, list] of productSuggestionsByChunk.entries()) {
+      const existing = modelSuggestionsByChunk.get(seq) ?? [];
+      modelSuggestionsByChunk.set(seq, [...existing, ...list]);
+    }
 
-    // S2 确定性 + 模型原句字节核验要点草稿（严格 NEEDS_REVIEW，零幻觉）：
-    if (deps.claims) {
+    // S2 确定性 + 模型原句字节核验要点草稿（严格 NEEDS_REVIEW，零幻觉，受单文档总量上限保护）：
+    const alreadyCreated = Math.max(0, args.existingClaimsCount ?? 0);
+    const candidateBudget = Math.min(
+      AUTO_ASSISTED_MAX_CANDIDATES,
+      Math.max(0, AUTO_ASSISTED_MAX_TOTAL_CANDIDATES_PER_DOC - alreadyCreated),
+    );
+    if (deps.claims && candidateBudget > 0) {
       args.pulse('extract_claims');
       try {
         const res = await deps.claims.createAssistedDrafts(
@@ -603,7 +859,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           {
             ...(args.chunkSeqs?.length ? { chunkSeqs: args.chunkSeqs } : {}),
             maxChunks: AUTO_ASSISTED_MAX_CHUNKS,
-            maxCandidates: AUTO_ASSISTED_MAX_CANDIDATES,
+            maxCandidates: candidateBudget,
             ...(modelSuggestionsByChunk.size > 0 ? { modelSuggestionsByChunk } : {}),
           },
         );
@@ -869,12 +1125,68 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               input.workspaceId,
               {
                 pageRange: [batchStart, batchEnd],
+                doOcr: false,
                 returnPageCount: true,
+                mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
                 allowEmptyMarkdown: true,
               },
             );
-            if (converted.markdown.trim()) {
-              tailMarkdownParts.push(converted.markdown.trim());
+            const batchPageMap = splitDoclingPagesToMap(
+              converted.markdown,
+              batchStart,
+              converted.pageCount,
+            );
+            const batchHasPageStructure =
+              converted.markdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER) ||
+              converted.pageTextChars !== undefined;
+            const batchSparsePages = detectSparsePdfPages({
+              pageTextChars: converted.pageTextChars,
+              pageMap: batchPageMap,
+              rawMarkdown: normalizePdfPuaAscii(converted.markdown),
+              parsedPages: converted.pageCount ?? batchEnd - batchStart + 1,
+              startPage: batchStart,
+            }).slice(0, VISION_FALLBACK_MAX_PAGES);
+            if (batchSparsePages.length > 0) {
+              const batchSparseSet = new Set(batchSparsePages);
+              for (const range of groupContiguousPageRanges(batchSparsePages)) {
+                try {
+                  const ocrBatch = await deps.docling.convertToMarkdown(
+                    filename,
+                    content,
+                    signal,
+                    input.workspaceId,
+                    {
+                      pageRange: range,
+                      forceOcr: true,
+                      mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
+                      allowEmptyMarkdown: true,
+                    },
+                  );
+                  const ocrMap = splitDoclingPagesToMap(
+                    ocrBatch.markdown,
+                    range[0],
+                    range[1] - range[0] + 1,
+                  );
+                  for (const [pageNo, pageText] of ocrMap.entries()) {
+                    if (!batchSparseSet.has(pageNo)) continue;
+                    const existing = batchPageMap.get(pageNo) ?? '';
+                    if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
+                      batchPageMap.set(pageNo, pageText);
+                    }
+                  }
+                } catch (tailOcrErr) {
+                  if (signal?.aborted) throw tailOcrErr;
+                  log.warn(
+                    `seller document tail force_ocr fallback skipped (${input.documentId}, range=${range[0]}-${range[1]})`,
+                  );
+                }
+              }
+            }
+            const annotatedBatch = batchHasPageStructure
+              ? assembleAnnotatedPageMarkdown(batchPageMap)
+              : normalizePdfPuaAscii(converted.markdown).trim();
+            if (annotatedBatch) {
+              tailMarkdownParts.push(annotatedBatch);
             }
             const returnedCount = converted.pageCount;
             if (returnedCount !== undefined && returnedCount === 0) {
@@ -984,12 +1296,19 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           text: chunk.text,
           meta: chunk.meta,
         }));
+        const prevMetaBeforeTail =
+          doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
+            ? (doc.parsedMeta as Record<string, unknown>)
+            : {};
+        const prevClaimsBeforeTail =
+          typeof prevMetaBeforeTail.aiClaimsCount === 'number' ? prevMetaBeforeTail.aiClaimsCount : 0;
         const enriched = await runPostPublishEnrichment({
           input,
           uploadedBy: doc.uploadedBy,
           filename,
           chunks: tailChunksWithSeq,
           chunkSeqs: appendedSeqs,
+          existingClaimsCount: prevClaimsBeforeTail,
           correlationSuffix: `tail-rev${persistedTail.parseRevision}`,
           pulse,
           signal,
