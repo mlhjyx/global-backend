@@ -506,8 +506,8 @@
       "registeredOnly": false
     },
     "engage.reply_classify": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "07c51a7f1e406ce76766f8ae63ec86bfa1bed0ba715dd768fde26f077dd39fed",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "ae9fe1d887b42bd52c72190e2c8d3eba55748022178bf9d1e36624b6de7c8f59",
       "promptSources": [
         "apps/api/src/ai-tasks/reply-intents.ts#REPLY_INTENTS"
       ],
@@ -1361,7 +1361,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "具名联系人",
         "个人数据"

@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -22,7 +21,6 @@ import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
-  IsDateString,
   IsIn,
   IsOptional,
   IsString,
@@ -192,16 +190,11 @@ class SuppressWorkspaceChannelServiceDto {
   value!: string;
 
   @ApiProperty({
-    enum: [...WORKSPACE_SERVICE_SUPPRESSION_REASONS, 'reply_cooldown'],
-    description: '退订和投诉永久停发，reply_cooldown 仅暂缓邮件至 cooldownUntil',
+    enum: WORKSPACE_SERVICE_SUPPRESSION_REASONS,
+    description: '原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）',
   })
-  @IsIn([...WORKSPACE_SERVICE_SUPPRESSION_REASONS, 'reply_cooldown'])
-  reason!: WorkspaceServiceSuppressionReason | 'reply_cooldown';
-
-  @ApiPropertyOptional({ format: 'date-time', description: '仅 reply_cooldown 必填，UTC 截止时间' })
-  @IsOptional()
-  @IsDateString({ strict: true })
-  cooldownUntil?: string;
+  @IsIn(WORKSPACE_SERVICE_SUPPRESSION_REASONS)
+  reason!: WorkspaceServiceSuppressionReason;
 
   @ApiProperty({ format: 'uuid', description: '目标工作空间 ID（服务令牌端点显式传入并校验存在）' })
   @IsUUID()
@@ -345,9 +338,9 @@ export class OutreachDncController {
     description: 'gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）',
   })
   @ApiOperation({
-    summary: '服务间写入本空间退订、投诉或拒绝回信冷却',
+    summary: '服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）',
     description:
-      '服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。reply_cooldown 按邮箱独立到期，不改变已有禁联。',
+      '服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -355,13 +348,6 @@ export class OutreachDncController {
     properties: { suppression: WORKSPACE_SUPPRESSION_ITEM_SCHEMA },
   })
   async suppressWorkspaceByService(@Body() dto: SuppressWorkspaceChannelServiceDto) {
-    if (dto.reason === 'reply_cooldown') {
-      if (dto.type !== 'email' || !dto.cooldownUntil?.endsWith('Z')) {
-        throw new BadRequestException('reply_cooldown requires email and UTC cooldownUntil');
-      }
-      return envelope({ suppression: await this.dnc.coolDownEmail(dto.workspaceId, dto.value, new Date(dto.cooldownUntil)) });
-    }
-    if (dto.cooldownUntil != null) throw new BadRequestException('unexpected cooldownUntil');
     const suppression = await this.dnc.suppressWorkspaceByService(dto.workspaceId, {
       type: dto.type,
       value: dto.value,

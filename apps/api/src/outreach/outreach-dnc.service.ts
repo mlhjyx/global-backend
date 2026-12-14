@@ -290,44 +290,6 @@ export class OutreachDncService {
     private readonly platformWriter?: PrismaClient | null,
   ) {}
 
-  // Independent of consent and legal records. Neither expiry nor late delivery can revoke them.
-  private async coolingEmails(tx: Prisma.TransactionClient, workspaceId: string, emails: readonly string[]) {
-    const keys = new Map<string, string>();
-    for (const email of emails) {
-      for (const key of this.storageEmailHashCandidates(`cooldown:${workspaceId.toLowerCase()}:${email}`)) {
-        keys.set(key, email);
-      }
-    }
-    if (!keys.size) return new Set<string>();
-    const rows = await tx.outreachReplyCooldown.findMany({
-      where: { workspaceId, addressKey: { in: [...keys.keys()] }, until: { gt: new Date() } },
-      select: { addressKey: true },
-    });
-    return new Set(rows.map(row => keys.get(row.addressKey)!));
-  }
-
-  async coolDownEmail(workspaceId: string, value: string, until: Date): Promise<WorkspaceSuppressionView> {
-    const email = this.canonicalChannelValue('email', value);
-    const addressKey = this.storageEmailHash(`cooldown:${workspaceId.toLowerCase()}:${email}`);
-    return this.prisma.withWorkspace(workspaceId, async tx => {
-      if (!await tx.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } })) {
-        throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: 'workspace not found' } });
-      }
-      await lockWorkspaceSuppressionPolicy(tx, workspaceId);
-      const where = { workspaceId_addressKey: { workspaceId, addressKey } };
-      const previous = await tx.outreachReplyCooldown.findUnique({ where });
-      const row = previous && previous.until >= until ? previous : await tx.outreachReplyCooldown.upsert({
-        where, create: { workspaceId, addressKey, until }, update: { until },
-      });
-      return {
-        id: row.id, type: 'email', value: email, reason: 'reply_cooldown', protectionClass: 'PREFERENCE',
-        actorId: 'service:gain-saas:reply', createdAt: row.createdAt.toISOString(),
-        updatedAt: row.updatedAt.toISOString(), suppressedAt: row.updatedAt.toISOString(),
-        revokedAt: null, revokedBy: null, active: row.until > new Date(), revocable: false,
-      };
-    });
-  }
-
   canonicalEmail(raw: unknown): string {
     if (typeof raw !== 'string') {
       invalid('OUTREACH_DNC_INVALID_EMAIL', 'email must be a string');
@@ -419,14 +381,13 @@ export class OutreachDncService {
       storageHashesByEmail.set(email, hashesForEmail);
     }
 
-    const [[tenantRows, sanctionsHeld, cooling], globalRows] = await Promise.all([
+    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
       this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
         tx.suppressionRecord.findMany({
           where: { type: 'email', value: { in: canonical }, revokedAt: null },
           select: { value: true, reason: true },
         }),
         sanctionsHeldEmails(tx, workspaceId, canonical),
-        this.coolingEmails(tx, workspaceId, canonical),
       ])),
       this.prisma.outreachGlobalSuppression.findMany({
         where: {
@@ -453,7 +414,6 @@ export class OutreachDncService {
       }
       const reasons = [
         ...(tenant.has(email) ? [`tenant:${tenant.get(email)}`] : []),
-        ...(cooling.has(email) ? ['tenant:reply_cooldown'] : []),
         ...(sanctionsHeld.has(email) ? ['tenant:sanctions_hold'] : []),
         ...globalReasons,
       ];
@@ -538,7 +498,7 @@ export class OutreachDncService {
     if (phoneValues.length) orClauses.push({ type: 'phone', value: { in: phoneValues } });
     if (whatsappValues.length) orClauses.push({ type: 'whatsapp', value: { in: whatsappValues } });
 
-    const [[tenantRows, sanctionsHeld, cooling], globalRows] = await Promise.all([
+    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
       this.prisma.withWorkspace(workspaceId, (tx) =>
         Promise.all([
           tx.suppressionRecord.findMany({
@@ -554,7 +514,6 @@ export class OutreachDncService {
             },
           }),
           emailValues.length ? sanctionsHeldEmails(tx, workspaceId, emailValues) : Promise.resolve(new Set<string>()),
-          this.coolingEmails(tx, workspaceId, emailValues),
         ]),
       ),
       allStorageHashes.length
@@ -586,11 +545,9 @@ export class OutreachDncService {
           }
         }
       }
-      const cooldownHit = type === 'email' && cooling.has(value);
       const sanctionsHit = type === 'email' && sanctionsHeld.has(value);
       const reasons = [
         ...(tenantHit ? [`tenant:${tenantHit.reason ?? 'manual'}`] : []),
-        ...(cooldownHit ? ['tenant:reply_cooldown'] : []),
         ...(sanctionsHit ? ['tenant:sanctions_hold'] : []),
         ...globalReasons,
       ];
@@ -625,11 +582,11 @@ export class OutreachDncService {
         valueHash: this.valueHash(value),
         suppressed: reasons.length > 0,
         reasons,
-        reason: sanctionsHit ? 'sanctions_hold' : cooldownHit ? 'reply_cooldown' : null,
+        reason: sanctionsHit ? 'sanctions_hold' : null,
         actorId: null,
         suppressedAt: null,
         revocable: false,
-        scope: sanctionsHit || cooldownHit ? ('workspace' as const) : null,
+        scope: sanctionsHit ? ('workspace' as const) : null,
       };
     });
   }
