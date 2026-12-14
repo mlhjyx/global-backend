@@ -1,3 +1,4 @@
+import { Context } from '@temporalio/activity';
 import type { CustomerCommand } from './customer-command';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
@@ -114,6 +115,39 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
   }
 }
 
+// The relay can reuse runRef for later refreshes of the same discovery run.
+// Only retries of the same scheduled activity may consume its committed pages.
+function scoringAttempt(args: QualifyRunInput): string | undefined {
+  let info: Context['info'];
+  try {
+    info = Context.current().info;
+  } catch {
+    return undefined; // Direct, non-Temporal invocations have no retry identity.
+  }
+  return info.workflowExecution && JSON.stringify([info.workflowExecution.runId, info.activityId, args.icpId]);
+}
+
+type ScoredPage = { lastId: string; final: boolean; count: number; queues: Record<string, number> };
+
+function scoreOnce<T extends ScoredPage | { complete: true }>(
+  prisma: PrismaService, workspaceId: string, attempt: string | undefined,
+  step: number | 'complete', write: (tx: Prisma.TransactionClient) => Promise<T | null>,
+): Promise<T | null> {
+  if (!attempt) return scoreBatchTransaction(prisma, workspaceId, write);
+  return scoreBatchTransaction(prisma, workspaceId, async (tx) => {
+    const identity = { workspaceId, endpoint: 'qualify/score/v1', key: JSON.stringify([attempt, step]) };
+    const receipt = await tx.idempotencyKey.findUnique({
+      where: { workspaceId_endpoint_key: identity }, select: { response: true },
+    });
+    if (receipt) return (receipt.response as { result: T | null }).result;
+    const result = await write(tx);
+    // This unique insert and the scoring/outbox writes share the same transaction.
+    // A concurrent loser rolls back and rereads the winner in scoreBatchTransaction.
+    await tx.idempotencyKey.create({ data: { ...identity, response: { result } } });
+    return result;
+  });
+}
+
 /**
  * Qualify 处理链（PRD 5.6）：canonical 候选 → 确定性评分 → Lead + 四队列。
  * 幂等：lead 按 (workspace, icp, company) upsert，重跑刷新分数不重复建。
@@ -128,6 +162,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
     }> {
       const companyId = target?.companyId;
       const batchSize = args.batchSize ?? 100;
+      const attempt = companyId ? undefined : scoringAttempt(args);
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
       const { icpForScoring, discoveryRunId } = await deps.prisma.withWorkspace(
@@ -178,7 +213,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
       let batchNo = 0;
       const queues: Record<string, number> = { recommended: 0, needs_review: 0, rejected: 0, suppressed: 0, sanctions_hold: 0 };
       for (;;) {
-        const page = await scoreBatchTransaction(deps.prisma, args.workspaceId, async (tx) => {
+        const page = await scoreOnce<ScoredPage>(deps.prisma, args.workspaceId, attempt, batchNo, async (tx) => {
           const companies = await tx.canonicalCompany.findMany({
             take: batchSize,
             ...(companyId ? { where: { id: companyId } } : cursor ? { where: { id: { gt: cursor } } } : {}),
@@ -460,7 +495,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         cursor = page.lastId;
       }
       if (companyId) return { scored, queues };
-      await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      await scoreOnce<{ complete: true }>(deps.prisma, args.workspaceId, attempt, 'complete', async (tx) => {
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,
@@ -491,6 +526,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             },
           });
         }
+        return { complete: true };
       });
       return { scored, queues };
     },
