@@ -4164,7 +4164,7 @@
     },
     "/api/v1/outreach/dnc/workspace/suppress-service": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。reply_cooldown 按邮箱独立到期，不改变已有禁联。",
         "operationId": "OutreachDncController_suppressWorkspaceByService_v1",
         "parameters": [
           {
@@ -4288,7 +4288,7 @@
             }
           }
         },
-        "summary": "服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）",
+        "summary": "服务间写入本空间退订、投诉或拒绝回信冷却",
         "tags": [
           "Outreach"
         ]
@@ -24894,9 +24894,15 @@
             "enum": [
               "unsubscribe_link",
               "unsubscribe",
-              "complaint"
+              "complaint",
+              "reply_cooldown"
             ],
-            "description": "原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）"
+            "description": "退订和投诉永久停发，reply_cooldown 仅暂缓邮件至 cooldownUntil"
+          },
+          "cooldownUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "仅 reply_cooldown 必填，UTC 截止时间"
           },
           "workspaceId": {
             "type": "string",

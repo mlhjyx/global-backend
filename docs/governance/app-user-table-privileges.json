@@ -546,6 +546,11 @@
       "SELECT",
       "UPDATE"
     ],
+    "outreach_reply_cooldown": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "outreach_learning_repair": [],
     "outreach_legacy_outcome_link": [
       "SELECT"
