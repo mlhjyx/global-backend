@@ -75,7 +75,9 @@ function skillUnavailable(error: unknown): boolean {
 export async function extractWebsitePages(input: {
   website: Omit<UnderstandingWorkflowInput, 'stage'> & { evidenceVersion?: 1 };
   deadlineAt: number;
-  activities: UnderstandingActivities;
+  activities: Pick<UnderstandingActivities,
+    'crawlWebsite' | 'crawlWebsitePage' | 'renderInteractiveWebsiteCatalog' |
+    'extractClaims' | 'extractOfferings' | 'extractWebsiteProfile'>;
   selectSubpages: UnderstandingActivities['selectWebsiteSubpages'];
   setStage: (stage: UnderstandingStage) => void;
   saveHomepage?: (page: CrawledPage) => Promise<boolean>;

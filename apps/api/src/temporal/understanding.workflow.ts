@@ -67,6 +67,59 @@ const interactiveActs = proxyActivities<UnderstandingActivities>({
   retry: { maximumAttempts: 1 },
 });
 
+// New full runs only. A missing first delivery must not consume the whole
+// preview window. Keep long operations on their original absolute deadlines.
+const FAST_DISPATCH_PATCH = 'understanding-fast-dispatch-v1';
+const quickActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '3 seconds',
+  scheduleToCloseTimeout: '10 seconds',
+  retry: { maximumAttempts: 3, initialInterval: '200 milliseconds', backoffCoefficient: 1 },
+});
+const quickCheckpointActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '3 seconds',
+  scheduleToCloseTimeout: '6 seconds',
+  retry: { maximumAttempts: 2, initialInterval: '200 milliseconds' },
+});
+const batchWriteActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '1 minute',
+  heartbeatTimeout: '5 seconds',
+  retry: { maximumAttempts: 3, initialInterval: '200 milliseconds', backoffCoefficient: 1 },
+});
+const fastIoActs = proxyActivities<UnderstandingActivities>({
+  scheduleToCloseTimeout: '48 seconds',
+  startToCloseTimeout: '46 seconds',
+  heartbeatTimeout: '5 seconds',
+  retry: { maximumAttempts: 1 },
+});
+
+// Don't retry an ordinary model/provider failure or a task that already
+// reported entry. A new delivery is useful only before the original cutoff.
+function recoverDispatch<A extends { deadlineAt?: number }, R>(run: (args: A) => Promise<R>) {
+  return async (args: A): Promise<R> => {
+    try {
+      return await run(args);
+    } catch (error) {
+      if (!(error instanceof ActivityFailure) || !error.activityId) throw error;
+      const cause = error.cause;
+      if (!(cause instanceof TimeoutFailure) || cause.timeoutType !== 'HEARTBEAT' ||
+          cause.lastHeartbeatDetails != null || CancellationScope.current().consideredCancelled ||
+          args.deadlineAt === undefined || args.deadlineAt - Date.now() < 2_000) throw error;
+      // If entry and heartbeat raced, the gateway must see the original
+      // operation identity, not a second independent spending opportunity.
+      return run({ ...args, recoveryOfActivityId: error.activityId });
+    }
+  };
+}
+
+const recoverableIo = {
+  crawlWebsite: recoverDispatch(fastIoActs.crawlWebsite),
+  crawlWebsitePage: recoverDispatch(fastIoActs.crawlWebsitePage),
+  renderInteractiveWebsiteCatalog: recoverDispatch(fastIoActs.renderInteractiveWebsiteCatalog),
+  extractClaims: recoverDispatch(fastIoActs.extractClaims),
+  extractOfferings: recoverDispatch(fastIoActs.extractOfferings),
+  extractWebsiteProfile: recoverDispatch(fastIoActs.extractWebsiteProfile),
+};
+
 // DB writes are fast and idempotent enough for quick retries.
 const dbActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '1 minute',
@@ -352,7 +405,11 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   }
 
   const startedAt = Date.now();
-  const evidenceMode = await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
+  const recover = patched(FAST_DISPATCH_PATCH);
+  const quick = recover ? quickActs : dbActs;
+  const writes = recover ? batchWriteActs : dbActs;
+  const checkpoint = recover ? quickCheckpointActs : checkpointActs;
+  const evidenceMode = await quick.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
   const evidenceVersion = evidenceMode === 1 && patched(HOME_DRAFT_PATCH) ? 1 as const : undefined;
   const evidence = evidenceVersion ? { evidenceVersion } : {};
 
@@ -379,36 +436,36 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     if (patched(PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, website, ...command, ...evidence };
       const twoStageEnabled = patched(TWO_STAGE_SOL_UNDERSTANDING_PATCH)
-        ? await dbActs.isTwoStageUnderstandingEnabled()
+        ? await quick.isTwoStageUnderstandingEnabled()
         : false;
       const result = await extractWebsitePages({
         website: authority,
         deadlineAt: startedAt + INTERACTIVE_EXTRACTION_MS,
-        activities: interactiveActs,
-        selectSubpages: interactiveActs.selectWebsiteSubpages,
+        activities: recover ? recoverableIo : interactiveActs,
+        selectSubpages: recover ? quick.selectWebsiteSubpages : interactiveActs.selectWebsiteSubpages,
         setStage: (current) => { stage = current; },
-        ...(evidenceVersion ? { saveHomepage: page => checkpointActs.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
+        ...(evidenceVersion ? { saveHomepage: page => checkpoint.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
         ...(twoStageEnabled ? { twoStageFast: true } : {}),
         ...(twoStageEnabled && patched(BOUNDED_CRAWL_PATCH)
           ? { subpageTargetAt: startedAt + FAST_SUBPAGE_CRAWL_MS } : {}),
       });
       partial = result.partial;
       stage = 'persistClaims';
-      if (result.progress) await dbActs.persistWebsiteProgress({ ...authority, pages: result.progress });
+      if (result.progress) await quick.persistWebsiteProgress({ ...authority, pages: result.progress });
       else if (result.backfill?.links.length) {
-        await checkpointActs.persistWebsiteProgress({
+        await checkpoint.persistWebsiteProgress({
           ...authority, backfill: true,
           pages: result.backfill.links.map(({ url }) => ({ url, status: 'UNFINISHED' as const })),
         });
       }
-      await dbActs.persistClaims({
+      await writes.persistClaims({
         ...authority,
         pages: result.claims,
         ...(twoStageEnabled ? { stage: 'fast' as const } : {}),
       });
       stage = 'persistOfferings';
       const mergeClaimsIntoOfferings = patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH);
-      await dbActs.persistOfferings({
+      await writes.persistOfferings({
         ...authority,
         pages: result.offerings,
         guided: true,
@@ -421,10 +478,10 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           : {}),
       });
       stage = 'persistPublicContacts';
-      await dbActs.persistPublicContacts({ ...authority, pages: result.pages });
+      await writes.persistPublicContacts({ ...authority, pages: result.pages });
       if (result.profile) {
         stage = 'extractProfile';
-        await dbActs.persistWebsiteProfile({ ...authority, ...result.profile });
+        await quick.persistWebsiteProfile({ ...authority, ...result.profile });
       }
       if (twoStageEnabled) {
         let homeKey: string | undefined;
@@ -617,7 +674,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     ) {
       try {
         await CancellationScope.nonCancellable(() =>
-          dbActs.recordUnderstandingFailure({
+          quick.recordUnderstandingFailure({
             workspaceId,
             companyId,
             ...command,
@@ -635,7 +692,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   if (twoStageFastPending) {
     // 两段式首屏落 REVIEW 并记录 fast=completed（以及开启时的 deep=running），随后在独立块内跑后台深度终稿。
-    const { runDeepStage } = await dbActs.completeFastUnderstandingStage({
+    const { runDeepStage } = await quick.completeFastUnderstandingStage({
       ...twoStageFastPending.authority,
       ...(partial === undefined ? {} : { partial }),
       partialPages: twoStageFastPending.partialPages,
@@ -654,7 +711,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   }
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
-  await dbActs.setStatus({
+  await quick.setStatus({
     companyId, workspaceId, ...command, ...evidence, status: 'REVIEW',
     ...(partial === undefined ? {} : { partial }),
   });

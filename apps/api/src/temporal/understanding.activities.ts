@@ -2,6 +2,7 @@ import { cachedRobotsRule } from '../adapters/robots';
 import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '../durable-results/canonical-json';
 import type { Prisma } from '@prisma/client';
 import { collectAcquisitionCalls, observationDomain, recordAcquisitionDeadline } from '../runtime/acquisition-call-observation';
 import { readCustomerCommand, withCustomerCommand } from './customer-command.repository';
@@ -138,9 +139,12 @@ export function modelOperationCorrelationId(info: {
   return `${runId}:${info.activityId}:a${info.attempt}`;
 }
 
-function attemptCorrelationId(): string | undefined {
+function attemptCorrelationId(recoveryOfActivityId?: string): string | undefined {
   try {
-    return modelOperationCorrelationId(Context.current().info);
+    const info = Context.current().info;
+    return modelOperationCorrelationId(recoveryOfActivityId
+      ? { workflowExecution: info.workflowExecution, activityId: recoveryOfActivityId, attempt: 1 }
+      : info);
   } catch {
     return undefined;
   }
@@ -152,7 +156,7 @@ type UnderstandingAuthorityInput = Readonly<Partial<CustomerCommand> & {
   evidenceVersion?: 1;
 }>;
 
-type InteractiveExtractionTiming = { deadlineAt?: number };
+type InteractiveExtractionTiming = { deadlineAt?: number; recoveryOfActivityId?: string };
 
 export interface UnderstandingInput extends UnderstandingAuthorityInput {
   website: string;
@@ -219,7 +223,7 @@ function crawlProducer(receipt: DurableExecutionReceipt): string {
 const MAX_PAGE_CHARS = 40_000;
 const WEBSITE_MODEL_TOTAL_MS = 32_000;
 const INTERACTIVE_MODEL_TOTAL_MS = 44_000;
-const INTERACTIVE_MODEL_HEARTBEAT_MS = 2_000;
+const INTERACTIVE_MODEL_HEARTBEAT_MS = 1_000;
 // A real fallback took over 11s after the primary timed out. Reserve room
 // for gateway latency and the bounded repair before choosing the primary.
 const WEBSITE_MODEL_FALLBACK_RESERVE_MS = 14_000;
@@ -349,6 +353,60 @@ export function createUnderstandingActivities(deps: {
       const profile = await requireCurrentCommand(tx, args, options);
       return write(tx, profile);
     });
+
+  // The company lock serializes concurrent attempts. Bind the receipt to
+  // the current customer command *before* reading it, and commit it together
+  // with every domain write (including outbox events and durable ACKs).
+  const withFastWrite = <T extends number | boolean | void | { runDeepStage: boolean }>(
+    operation: 'status-ENRICHING' | 'status-REVIEW' | 'status-ACTIVE' | 'complete' | 'failure' |
+      'home-draft' | 'progress' | 'backfill' | 'claims' | 'offerings' | 'contacts' | 'profile',
+    args: UnderstandingAuthorityInput & { website?: string },
+    write: (tx: Prisma.TransactionClient, profile: Awaited<ReturnType<typeof requireCurrentCommand>>) => Promise<T>,
+  ): Promise<T> => {
+    const requestHash = createHash('sha256').update(canonicalJson(JSON.parse(JSON.stringify(args)))).digest('hex');
+    const execute = () => withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async tx => {
+      const profile = await requireCurrentCommand(tx, args, { allowActive: true });
+      const identity = {
+        workspaceId: args.workspaceId,
+        endpoint: `understanding/fast/v1/${operation}`,
+        key: `${args.companyId}:${args.commandId}`,
+      };
+      const prior = await tx.idempotencyKey.findUnique({
+        where: { workspaceId_endpoint_key: identity },
+        select: { requestHash: true, response: true },
+      });
+      if (prior) {
+        if (prior.requestHash !== requestHash) {
+          throw ApplicationFailure.nonRetryable('UNDERSTANDING_WRITE_CONFLICT', 'UNDERSTANDING_WRITE_CONFLICT');
+        }
+        const { value } = prior.response as { value: T | null };
+        return (value === null ? undefined : value) as T;
+      }
+      const fast = await tx.understandingStageRun.findFirst({
+        where: { workspaceId: args.workspaceId, companyId: args.companyId, commandId: args.commandId, stage: 'fast' },
+        select: { state: true },
+      });
+      // A website change may pre-create a running row before setStatus.
+      // Never let a late first attempt reopen a terminal stage or downgrade
+      // an approved profile. Only progress from deep backfill may follow REVIEW.
+      const canStart = operation === 'status-ENRICHING' || operation === 'failure';
+      const allowed = operation === 'backfill'
+        ? fast?.state === 'completed' && (profile.status === 'REVIEW' || profile.status === 'ACTIVE')
+        : profile.status !== 'ACTIVE' && (!fast || fast.state === 'running') &&
+          (canStart || (fast && profile.status === 'ENRICHING'));
+      if (!allowed) {
+        throw ApplicationFailure.nonRetryable('UNDERSTANDING_STAGE_CLOSED', 'UNDERSTANDING_STAGE_CLOSED');
+      }
+      const result = await write(tx, profile);
+      await tx.idempotencyKey.create({
+        data: { ...identity, requestHash, response: { value: result ?? null } },
+      });
+      return result;
+    });
+    return operation === 'claims' || operation === 'offerings' || operation === 'contacts'
+      ? withActivityHeartbeat(INTERACTIVE_MODEL_HEARTBEAT_MS, execute)
+      : execute();
+  };
 
   const withCompanyAttempt = async <T>(
     args: UnderstandingAuthorityInput & { website?: string },
@@ -591,23 +649,6 @@ export function createUnderstandingActivities(deps: {
     return { url: targetWebsite, text, durableReceipt: raw.durableReceipt, ...originMeta };
   };
 
-  const acknowledgeProfileNoop = async (
-    workspaceId: string,
-    companyId: string,
-    durableReceipt: DurableExecutionReceipt | undefined,
-  ): Promise<void> => {
-    await deps.prisma.withWorkspace(workspaceId, async (transaction) => {
-      await applyDomainAckConsumerTransaction({
-        transaction,
-        producerId: 'company_understanding.extract_profile',
-        receipt: durableReceipt,
-        domainAckKey: companyId,
-        domainRevision: durableReceipt?.resultDigest ?? 'noop',
-        apply: async () => undefined,
-      });
-    });
-  };
-
   const extractWebsiteProfile = async (
     args: UnderstandingInput & InteractiveExtractionTiming & { text: string; stage?: 'fast' | 'deep' },
     accountKey: string,
@@ -638,7 +679,7 @@ export function createUnderstandingActivities(deps: {
       {
         workspaceId: args.workspaceId,
         runId: accountKey,
-        correlationId: attemptCorrelationId(),
+        correlationId: attemptCorrelationId(args.recoveryOfActivityId),
         durableResultSchema: 'understanding-profile/v1',
         ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
       },
@@ -658,11 +699,18 @@ export function createUnderstandingActivities(deps: {
     args: UnderstandingInput & WebsiteProfileExtraction,
   ): Promise<void> => {
     const { profile, durableReceipt } = args;
-    if (!profile?.industry && !profile?.summary) {
-      await acknowledgeProfileNoop(args.workspaceId, args.companyId, durableReceipt);
-      return;
-    }
-    await withUnderstandingWrite(args, async (tx) => {
+    await withFastWrite('profile', args, async (tx) => {
+      if (!profile?.industry && !profile?.summary) {
+        await applyDomainAckConsumerTransaction({
+          transaction: tx,
+          producerId: 'company_understanding.extract_profile',
+          receipt: durableReceipt,
+          domainAckKey: args.companyId,
+          domainRevision: durableReceipt?.resultDigest ?? 'noop',
+          apply: async () => undefined,
+        });
+        return;
+      }
       await applyDomainAckConsumerTransaction({
         transaction: tx,
         producerId: 'company_understanding.extract_profile',
@@ -695,8 +743,7 @@ export function createUnderstandingActivities(deps: {
     }): Promise<void | 1> {
       const evidenceVersion = args.evidenceVersion ??
         (args.status === 'ENRICHING' && evidenceBlocksEnabled() ? 1 : undefined);
-      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
-        const profile = await requireCurrentCommand(tx, args);
+      return withFastWrite(`status-${args.status}`, args, async (tx, profile) => {
         await tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
@@ -736,8 +783,8 @@ export function createUnderstandingActivities(deps: {
             });
           }
         }
+        if (args.status === 'ENRICHING' && evidenceVersion === 1) return 1 as const;
       });
-      if (args.status === 'ENRICHING' && evidenceVersion === 1) return 1;
     },
 
     /**
@@ -758,7 +805,7 @@ export function createUnderstandingActivities(deps: {
       hasDeepPages?: boolean;
     }): Promise<{ runDeepStage: boolean }> {
       const runDeepStage = isUnderstandingTwoStageEnabled() && args.hasDeepPages !== false;
-      await withUnderstandingWrite(args, async (tx, profile) => {
+      return withFastWrite('complete', args, async (tx, profile) => {
         const now = new Date();
         await tx.companyProfile.update({
           where: { id: args.companyId },
@@ -789,8 +836,8 @@ export function createUnderstandingActivities(deps: {
             });
           }
         }
+        return { runDeepStage };
       });
-      return { runDeepStage };
     },
 
     /**
@@ -1373,7 +1420,7 @@ export function createUnderstandingActivities(deps: {
       const sourceUrl = publicEvidenceSourceUrl(page.url);
       const verifiedOrigins = page.verifiedOrigin ? [page.verifiedOrigin] : undefined;
       if (!quotes.length || !sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname, verifiedOrigins)) return false;
-      return withUnderstandingWrite(args, async tx => {
+      return withFastWrite('home-draft', args, async tx => {
         const claims = quotes.map(quote => ({ type: 'company_fact', statement: quote, evidence: quote, confidence: 1 }));
         const result = await persistVersionedWebsiteClaims(tx, args, [{ url: sourceUrl, claims }], { draft: true });
         return result.citations > 0;
@@ -1386,7 +1433,13 @@ export function createUnderstandingActivities(deps: {
     }): Promise<void> {
       if (args.evidenceVersion !== 1 && !args.backfill) return;
       const prefix = args.evidenceVersion === 1 ? WEBSITE_PROGRESS_SOURCE_PREFIX : BACKFILL_SOURCE_PREFIX;
-      await withUnderstandingWrite(args, async tx => {
+      // Non-v1 also checkpoints an all-UNFINISHED batch before REVIEW.
+      // Parallel loaders can return the same set in a different order.
+      const pending = args.backfill && args.evidenceVersion !== 1 &&
+        args.pages.every(page => page.status === 'UNFINISHED');
+      const operation = args.backfill && !pending ? 'backfill' : 'progress';
+      const request = pending ? { ...args, pages: [...args.pages].sort((a, b) => a.url < b.url ? -1 : a.url > b.url ? 1 : 0) } : args;
+      await withFastWrite(operation, request, async tx => {
         for (const page of args.pages) {
           const urlHash = createHash('sha256').update(page.url).digest('hex').slice(0, 24);
           const ingestKey = `${prefix}${args.commandId}:${urlHash}`;
@@ -1397,7 +1450,7 @@ export function createUnderstandingActivities(deps: {
               type: 'website_progress', uri: page.url, status: page.status },
           });
         }
-      }, { allowActive: args.backfill });
+      });
     },
 
     /**
@@ -1418,8 +1471,7 @@ export function createUnderstandingActivities(deps: {
         );
       }
       // Reserve one connection for both authorization and the status write.
-      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
-        const profile = await requireCurrentCommand(tx, args);
+      await withFastWrite('failure', args, async (tx, profile) => {
         const cancelled = args.failure.errorType === 'CancelledFailure';
         if (args.evidenceVersion === 1) {
           const saved = await tx.knowledgeSource.findUnique({
@@ -1662,7 +1714,7 @@ export function createUnderstandingActivities(deps: {
           {
             workspaceId: args.workspaceId,
             runId: accountKey,
-            correlationId: attemptCorrelationId(),
+            correlationId: attemptCorrelationId(args.recoveryOfActivityId),
             durableResultSchema: 'understanding-claims/v1',
             ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
@@ -1723,7 +1775,6 @@ export function createUnderstandingActivities(deps: {
     },
 
     async persistWebsiteProfile(args: UnderstandingInput & WebsiteProfileExtraction): Promise<void> {
-      await requireCommand(args);
       await persistWebsiteProfile(args);
     },
 
@@ -1759,7 +1810,7 @@ export function createUnderstandingActivities(deps: {
           {
             workspaceId: args.workspaceId,
             runId: accountKey,
-            correlationId: attemptCorrelationId(),
+            correlationId: attemptCorrelationId(args.recoveryOfActivityId),
             durableResultSchema: 'understanding-offerings/v1',
             ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
@@ -1796,12 +1847,11 @@ export function createUnderstandingActivities(deps: {
         }[];
       },
     ): Promise<{ claimCount: number }> {
-      await requireCommand(args);
       // 幂等（PRD 11.16）：at-least-once 的活动重试不得重复写入。
       // 每页的 source+claims 在同一事务里原子落库，ingestKey = runId+页URL（两段式首屏为 fast:<commandId>:<url>）；
       // 已存在则整页跳过。
       const runId = Context.current().info.workflowExecution?.runId ?? Context.current().info.activityId;
-      const claimCount = await withUnderstandingWrite(args, async (tx) => {
+      const claimCount = await withFastWrite('claims', args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) => [
@@ -1967,7 +2017,6 @@ export function createUnderstandingActivities(deps: {
         pageTexts?: { url: string; text: string }[];
       },
     ): Promise<{ offeringCount: number }> {
-      await requireCommand(args);
       const claimsByUrlKey = new Map<string, ExtractedWebsiteClaim[]>();
       for (const claimPage of args.claimPages ?? []) {
         try {
@@ -2016,7 +2065,7 @@ export function createUnderstandingActivities(deps: {
         if (seenOfferingPageKeys.has(urlKey)) continue;
         mergePageOfferings(claimPage.url, []);
       }
-      const offeringCount = await withUnderstandingWrite(args, async (tx) => {
+      const offeringCount = await withFastWrite('offerings', args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) => [
@@ -2101,7 +2150,6 @@ export function createUnderstandingActivities(deps: {
     async persistPublicContacts(
       args: UnderstandingInput & { pages: CrawledPage[] },
     ): Promise<{ contactCount: number }> {
-      await requireCommand(args);
       const verifiedOrigins = [
         ...new Set(
           args.pages
@@ -2120,7 +2168,7 @@ export function createUnderstandingActivities(deps: {
             ? readSellerPublicContacts(page.text, sourceUrl) : [];
         }).map(contact => [`${contact.type}:${contact.value.toLowerCase()}`, contact])).values()].slice(0, 30)
         : extractPublicContacts(args.pages);
-      const contactCount = await withUnderstandingWrite(args, async (tx) => {
+      const contactCount = await withFastWrite('contacts', args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) =>
@@ -2397,10 +2445,11 @@ function activityCancellationSignal(): AbortSignal | undefined {
 async function withActivityHeartbeat<T>(intervalMs: number, run: () => Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
-    Context.current();
+    const context = Context.current();
+    context.heartbeat('started');
     timer = setInterval(() => {
       try {
-        Context.current().heartbeat();
+        context.heartbeat('started');
       } catch {
         /* 活动上下文已结束 */
       }
