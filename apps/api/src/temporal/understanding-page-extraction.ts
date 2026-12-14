@@ -14,7 +14,7 @@ import {
 } from '../adapters/site-links';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { websiteDraftQuotes, type WebsiteProgressPage } from '../company/understanding-website-draft';
-import type { CrawledPage, UnderstandingActivities } from './understanding.activities';
+import type { CrawledPage, DeferredHomepage, UnderstandingActivities } from './understanding.activities';
 import type { UnderstandingStage } from './understanding.run-failure';
 import type { UnderstandingWorkflowInput } from './understanding.workflow';
 
@@ -83,7 +83,7 @@ export async function extractWebsitePages(input: {
   saveHomepage?: (page: CrawledPage) => Promise<boolean>;
   twoStageFast?: boolean;
   subpageTargetAt?: number;
-}): Promise<WebsitePageExtraction> {
+}): Promise<WebsitePageExtraction | { deferredHomepage: DeferredHomepage }> {
   const {
     website: authority,
     deadlineAt,
@@ -190,6 +190,7 @@ export async function extractWebsitePages(input: {
   const firstPage = saveHomepage && await activities.crawlWebsite({
     ...authority, deadlineAt: deadlineAt - 7_000, ...delayHint,
   });
+  if (firstPage?.deferredHomepage) return { deferredHomepage: firstPage.deferredHomepage };
   if (firstPage && saveHomepage && websiteDraftQuotes(firstPage.modelText ?? '').length) {
     setStage('persistClaims');
     try {
@@ -203,9 +204,14 @@ export async function extractWebsitePages(input: {
       // The final writer can still persist the same facts within the normal command flow.
     }
   }
+  let deferredHomepage: DeferredHomepage | undefined;
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.
     const page = firstPage || await activities.crawlWebsite({ ...authority, deadlineAt, ...delayHint });
+    if (page.deferredHomepage) {
+      deferredHomepage = page.deferredHomepage;
+      return;
+    }
     setStage('extract');
     const homepage = analyze(home, page, false);
     const profileWork = page.modelText === '' ? Promise.resolve() : capture('extractProfile', () => activities.extractWebsiteProfile({
@@ -313,6 +319,7 @@ export async function extractWebsitePages(input: {
     partial = true;
   }
 
+  if (deferredHomepage) return { deferredHomepage };
   const websiteProfile = profile?.profile;
   const pages = [...progress.values()];
   const hasUsableResult = Boolean(pages.some(({ claims, offerings }) =>

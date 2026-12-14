@@ -1,4 +1,5 @@
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
+import { MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { cachedRobotsRule } from '../adapters/robots';
 import {
   matchedRobotsExceptionDomain,
@@ -591,7 +592,15 @@ export class ToolBroker implements ExecutionBroker {
         }
         const rule = !directoryPage && url && governedPage
           ? cachedRobotsRule(url.origin) : undefined;
-        if (url && rule?.crawlDelayMs && rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) {
+        // After the workflow timer reserve the full interval exactly once,
+        // rather than first taking a short generic slot on the same domain.
+        const delayedSeller = ctx.deferredSellerHomepage && toolId === 'crawl4ai.fetch' &&
+          ctx.taskContractId === 'company_understanding.extract_claims' &&
+          (input as { sellerHomepage?: boolean }).sellerHomepage && rule?.robotsBasis === '200_allowed' &&
+          rule.crawlDelayMs && rule.crawlDelayMs > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS &&
+          rule.crawlDelayMs <= MAX_DEFERRED_HOMEPAGE_DELAY_MS && now() >= rule.fetchedAt + rule.crawlDelayMs;
+        if (url && rule?.crawlDelayMs &&
+            (delayedSeller || rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS))) {
           prepaid = { url: url.href, at: rule.fetchedAt };
           try { await reserve(url.href, rule.crawlDelayMs, rule.fetchedAt); }
           catch (error) {

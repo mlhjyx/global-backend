@@ -726,6 +726,11 @@ export function createCrawl4aiFetchTool(
         throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       }
 
+      const deferred = ctx.deferredSellerHomepage && input.sellerHomepage &&
+        ctx.taskContractId === 'company_understanding.extract_claims';
+      if (deferred && (!ctx.reserveRobotsDelay || isPdfDocumentUrl(input.url))) {
+        throw new ToolPolicyDenied('crawl4ai.fetch', 'ROBOTS_DISALLOWED');
+      }
       const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
       let sitemapRoots: readonly string[] = [];
       const directoryPage = ctx.taskContractId === 'discovery.extract_list' ? ctx.directoryPage : undefined;
@@ -750,6 +755,7 @@ export function createCrawl4aiFetchTool(
         if (directoryPage && pdfRedirect) await ctx.admitPageNavigation!(url);
         let allowedByRules = false;
         const allowed = await dependencies.isAllowedByRobots(url, {
+          ...(deferred ? { deferredSellerHomepage: true } : {}),
           onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
           scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
           ...(!directoryPage && ctx.crawlRateLimitFence ? { crawlRateLimitFence: ctx.crawlRateLimitFence } : {}),
@@ -881,7 +887,7 @@ export function createCrawl4aiFetchTool(
             profileTextRevision: input.profileTextRevision,
             captureProfileText: captureManufacturerProfileText,
           } : {}),
-          checkRedirectAllowed: ctx.admitPageNavigation ? async url => {
+          checkRedirectAllowed: !deferred && ctx.admitPageNavigation ? async url => {
             await ctx.admitPageNavigation!(url);
             return checkRobots(url);
           } : async () => false,
@@ -924,7 +930,7 @@ export function createCrawl4aiFetchTool(
         if (pdfNotRenderable) emitFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
         ctx.signal?.throwIfAborted();
         if (result?.kind === 'denied' && result.cause) throw result.cause;
-        if (input.sellerEvidence === 1 && result?.kind === 'denied') {
+        if ((deferred || input.sellerEvidence === 1) && result?.kind === 'denied') {
           throw new ToolPolicyDenied('crawl4ai.fetch', result.reason === 'robots' ? 'ROBOTS_DISALLOWED' : 'PUBLIC_PAGE_DENIED');
         }
         if (pdfNotRenderable) return emptyCrawl4aiFetchResult(input.url, true);
@@ -962,7 +968,7 @@ export function createCrawl4aiFetchTool(
         renderUrl = result.canonicalUrl;
       }
       // Exact provenance must never fall back to the renderer (or a cached redirect).
-      if (exact) return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
+      if (exact || deferred) return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
       if (!evidenceRenderEnabled()) {
         emitFetch({ status: 'empty', reason: 'render_disabled', url: renderUrl });
         return emptyCrawl4aiFetchResult(input.url);

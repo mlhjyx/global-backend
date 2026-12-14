@@ -11,6 +11,7 @@ import {
 } from '@temporalio/workflow';
 import type {
   DeepExtractionPageInput,
+  DeferredHomepage,
   UnderstandingActivities,
 } from './understanding.activities';
 import { isOfferingSubpage, sellerWebsiteUrlKey } from '../adapters/site-links';
@@ -19,6 +20,7 @@ import {
   type UnderstandingStage,
 } from './understanding.run-failure';
 import { isCustomerCommand, type CustomerCommand } from './customer-command';
+import { MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { backfillWebsitePages, extractWebsitePages, type WebsiteBackfill } from './understanding-page-extraction';
 
 // Crawling can be slow (headless browser per page) — generous timeout, few retries.
@@ -69,6 +71,7 @@ const interactiveActs = proxyActivities<UnderstandingActivities>({
 
 // New full runs only. A missing first delivery must not consume the whole
 // preview window. Keep long operations on their original absolute deadlines.
+const DEFERRED_HOMEPAGE_PATCH = 'understanding-deferred-homepage-v1';
 const FAST_DISPATCH_PATCH = 'understanding-fast-dispatch-v1';
 const quickReadActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '3 seconds',
@@ -258,10 +261,27 @@ async function runDeepUnderstandingStage(input: {
   mergeClaimsIntoOfferings: boolean;
   fastCommandId?: string;
   backfill?: WebsiteBackfill;
+  deferredHomepage?: DeferredHomepage;
 }): Promise<void> {
   let deepStage: UnderstandingStage = 'extract';
   const outerScope = CancellationScope.current();
   try {
+    let homepageReceipt: Parameters<UnderstandingActivities['persistDeepUnderstanding']>[0]['homepageReceipt'];
+    if (input.deferredHomepage) {
+      deepStage = 'crawlWebsite';
+      const deferred = input.deferredHomepage;
+      const wait = deferred.readyAt - Date.now();
+      if (wait > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
+        throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
+      }
+      if (wait > 0) await sleep(wait);
+      const page = await recoverDispatch(fastIoActs.crawlDeferredHomepage)({
+        ...input.authority, deferred, deadlineAt: Date.now() + INTERACTIVE_EXTRACTION_MS,
+      });
+      input.pages.push({ url: page.url, text: page.text, isHomepage: true, forOfferings: true });
+      if (page.durableReceipt) homepageReceipt = { url: page.url, receipt: page.durableReceipt };
+      deepStage = 'extract';
+    }
     let missed = 0;
     const plan = input.backfill;
     if (plan) {
@@ -297,6 +317,7 @@ async function runDeepUnderstandingStage(input: {
     deepStage = 'persistClaims';
     await dbActs.persistDeepUnderstanding({
       ...input.authority,
+      ...(homepageReceipt ? { homepageReceipt } : {}),
       claimPages: extraction.claimPages,
       offeringPages: extraction.offeringPages,
       pageTexts: input.pages.map((page) => ({ url: page.url, text: page.text })),
@@ -382,6 +403,8 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       await runDeepUnderstandingStage({
         authority: deepAuthority,
         pages: loaded.pages,
+        ...(loaded.deferredHomepage && patched(DEFERRED_HOMEPAGE_PATCH)
+          ? { deferredHomepage: loaded.deferredHomepage } : {}),
         needProfile: loaded.needProfile,
         mergeClaimsIntoOfferings,
         ...(loaded.fastCommandId ? { fastCommandId: loaded.fastCommandId } : {}),
@@ -451,6 +474,23 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         ...(twoStageEnabled && patched(BOUNDED_CRAWL_PATCH)
           ? { subpageTargetAt: startedAt + FAST_SUBPAGE_CRAWL_MS } : {}),
       });
+      if ('deferredHomepage' in result) {
+        if (!twoStageEnabled || !patched(DEFERRED_HOMEPAGE_PATCH)) {
+          throw ApplicationFailure.nonRetryable('ROBOTS_DISALLOWED', 'ROBOTS_DISALLOWED');
+        }
+        // Publish REVIEW + deep running atomically before sleeping. No empty
+        // fast claims, products, contacts or profile writes on this path.
+        const { runDeepStage } = await shortWrites.completeFastUnderstandingStage({
+          ...authority, deferredHomepage: true,
+        });
+        if (runDeepStage) {
+          await runDeepUnderstandingStage({
+            authority, pages: [], needProfile: true, deferredHomepage: result.deferredHomepage,
+            mergeClaimsIntoOfferings: patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH),
+          });
+        }
+        return;
+      }
       partial = result.partial;
       stage = 'persistClaims';
       if (result.progress) await shortWrites.persistWebsiteProgress({ ...authority, pages: result.progress });

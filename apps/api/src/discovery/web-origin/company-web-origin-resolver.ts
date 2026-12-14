@@ -155,6 +155,7 @@ export class WebOriginCallerPolicyError extends Error {
     readonly reason: 'crawl_delay_budget_exceeded' | 'caller_deadline_exceeded',
     message?: string,
     options?: { cause?: unknown },
+    readonly robotsOrigin?: string,
   ) {
     super(message ?? `web_origin_caller_policy:${reason}`, options);
     this.name = 'WebOriginCallerPolicyError';
@@ -1227,6 +1228,11 @@ export async function resolveWebOriginFromSeed(
           buildRobotsSummary(robots, robots.finalOrigin ?? candidateOrigin, false),
           robots.rateLimitDecision,
         );
+      }
+      // Preserve which initial candidate supplied the rule. A redirect
+      // denial must never authorize a new attempt at the redirect target.
+      if (robots.reason === 'crawl_delay') {
+        throw new WebOriginCallerPolicyError('crawl_delay_budget_exceeded', undefined, undefined, candidateOrigin);
       }
       const mapped = mapRobotsDenialToResolution(robots, candidateOrigin);
       if (mapped.wwwRetryable) {
