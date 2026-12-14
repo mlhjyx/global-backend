@@ -179,7 +179,15 @@ function mergePreviousMetrics(metrics: Metrics, previous: Record<string, unknown
   ] as const) {
     if (typeof previous[k] === 'number') metrics[k] = previous[k];
   }
-  for (const k of ['visionPages', 'failedPages', 'skippedVisionPages', 'reviewPages'] as const) {
+  for (const k of [
+    'visionPages',
+    'failedPages',
+    'skippedVisionPages',
+    'reviewPages',
+    'splitRetryPages',
+    'splitRetrySucceededPages',
+    'manualSpotCheckPages',
+  ] as const) {
     if (Array.isArray(previous[k])) metrics[k] = previous[k].filter(Number.isSafeInteger);
   }
   if (previous.pageFailures && typeof previous.pageFailures === 'object' && !Array.isArray(previous.pageFailures)) {
@@ -773,6 +781,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               includeProducts: isFinalSegment,
               runId,
               segmentStart: 1,
+              segmentEnd: parsed.parsedPages,
               baseSeq: chunks.length,
               metrics,
             })
@@ -1076,6 +1085,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               includeProducts: isFinalSegment,
               runId: effectiveRunId,
               segmentStart: input.startPage,
+              segmentEnd: segment.parsedPages,
               baseSeq: baseSeq + rawTailChunks.length,
               metrics,
             })

@@ -45,6 +45,14 @@ export interface CatalogPageSummary {
   visuals?: ('photo' | 'diagram' | 'certificate')[];
   hasTextLayer: boolean;
   sha256: string;
+  manualSpotCheck?: boolean;
+  failureReason?: string;
+}
+
+export interface CatalogManualSpotCheckPage {
+  page: number;
+  reason: string;
+  note: string;
 }
 
 export interface CatalogDocumentInfo {
@@ -88,6 +96,7 @@ export interface CatalogMetaSummary {
     uncertain: { page: number; text: string }[];
     promotions: { page: number; text: string }[];
     visualPages: { page: number; visuals: ('photo' | 'diagram' | 'certificate')[]; sha256: string }[];
+    manualSpotCheckPages: CatalogManualSpotCheckPage[];
   };
   pages: CatalogPageSummary[];
 }
@@ -333,8 +342,23 @@ function parseColumnMeta(rawColumn: string): { base: string; unit?: string; cond
   return { base: rest, ...(unit ? { unit } : {}), ...(condition ? { condition } : {}) };
 }
 
+const UNICODE_FRACTIONS: Record<string, string> = {
+  '¼': '1/4',
+  '½': '1/2',
+  '¾': '3/4',
+  '⅛': '1/8',
+  '⅜': '3/8',
+  '⅝': '5/8',
+  '⅞': '7/8',
+  '⅓': '1/3',
+  '⅔': '2/3',
+};
+
+const normalizeFractions = (s: string) =>
+  s.replace(/[¼½¾⅛⅜⅝⅞⅓⅔]/gu, (ch) => UNICODE_FRACTIONS[ch] ?? ch);
+
 function normalizeCellValueForDedup(value: string, unit?: string): string {
-  let v = clean(value).replace(/[−]/gu, '-');
+  let v = normalizeFractions(clean(value)).replace(/[−]/gu, '-');
   if (unit) {
     const escaped = unit.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     v = v.replace(new RegExp(`\\s*${escaped}$`, 'iu'), '').trim();
@@ -347,22 +371,24 @@ function formatAttributeLine(
   displayField: string,
   variants: Map<string, Set<number>>,
 ): { line: string; label: string; compactValue: string; compactEvidence: string; conflict: boolean } {
-  const { base, unit, condition } = parseColumnMeta(displayField);
+  const { base, unit, condition } = parseColumnMeta(normalizeFractions(displayField));
   const label = condition ? `${base} (${condition})` : base;
   const conflict = variants.size > 1;
   const formatVal = (val: string) => {
-    if (!unit) return val;
-    const lowerVal = val.toLowerCase();
+    const cleanVal = normalizeFractions(val);
+    if (!unit) return cleanVal;
+    const lowerVal = cleanVal.toLowerCase();
     const lowerUnit = unit.toLowerCase();
-    if (unit === '%' && val.includes('%')) return val;
-    if (lowerVal.endsWith(lowerUnit)) return val;
+    if (unit === '%' && cleanVal.includes('%')) return cleanVal;
+    if (lowerVal.endsWith(lowerUnit)) return cleanVal;
     const escaped = lowerUnit.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    if (new RegExp(`(?:^|[\\d\\s])${escaped}(?:\\+|\\b|$)`, 'iu').test(lowerVal)) return val;
-    return `${val} ${unit}`;
+    if (new RegExp(`(?:^|[\\d\\s])${escaped}(?:\\+|\\b|$)`, 'iu').test(lowerVal)) return cleanVal;
+    return `${cleanVal} ${unit}`;
   };
   const parts = [...variants].map(([val, pages]) => {
     const sortedPages = [...pages].sort((a, b) => a - b);
-    return `${formatVal(val)} (第${sortedPages.join(',')}页)`;
+    // Use Chinese enumeration comma (`、`) instead of `,` so European decimal-comma detection never misparses `23,39` as `23.39`.
+    return `${formatVal(val)} (第${sortedPages.join('、')}页)`;
   });
   const line = `${conflict ? '[冲突待核] ' : ''}${label}: ${parts.join(' / ')}`;
   const compactValue = [...variants].map(([val]) => formatVal(val)).join(' / ');
@@ -598,6 +624,7 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
         uncertain: dedupePageTexts(uncertain),
         promotions: dedupePageTexts(promotions),
         visualPages,
+        manualSpotCheckPages: [],
       },
       pages: pageSummaries,
     },
@@ -675,6 +702,10 @@ export function mergeCatalogMeta(
   for (const v of prev.staged?.visualPages ?? []) visualMap.set(v.page, v);
   for (const v of next.staged?.visualPages ?? []) visualMap.set(v.page, v);
 
+  const spotCheckMap = new Map<number, CatalogManualSpotCheckPage>();
+  for (const m of prev.staged?.manualSpotCheckPages ?? []) spotCheckMap.set(m.page, m);
+  for (const m of next.staged?.manualSpotCheckPages ?? []) spotCheckMap.set(m.page, m);
+
   return {
     documentInfo: dedupeDocumentInfo({
       kind: prev.documentInfo?.kind ?? next.documentInfo.kind,
@@ -703,6 +734,7 @@ export function mergeCatalogMeta(
       uncertain: dedupePageTexts([...(prev.staged?.uncertain ?? []), ...next.staged.uncertain]),
       promotions: dedupePageTexts([...(prev.staged?.promotions ?? []), ...next.staged.promotions]),
       visualPages: [...visualMap.values()].sort((a, b) => a.page - b.page),
+      manualSpotCheckPages: [...spotCheckMap.values()].sort((a, b) => a.page - b.page),
     },
     pages: [...pageMap.values()].sort((a, b) => a.page - b.page),
   };
@@ -778,7 +810,7 @@ function buildMergedProductDrafts(
         allConflicts.push({
           model: first.model,
           field: displayField,
-          values: [...variants].map(([v, ps]) => `${v} (第${[...ps].sort((a, b) => a - b).join(',')}页)`),
+          values: [...variants].map(([v, ps]) => `${v} (第${[...ps].sort((a, b) => a - b).join('、')}页)`),
         });
       }
       attrLines.push({
@@ -791,22 +823,28 @@ function buildMergedProductDrafts(
     // Build statement & matching 2-column Markdown key-value citation table strictly bounded so:
     // 1) statement <= MAX_STATEMENT_CHARS (3900)
     // 2) quote <= MAX_QUOTE_CHARS (1850) AND <= MAX_QUOTE_BYTES (7200)
-    // 3) Downstream ContentEvidence `isClaimGroundedInQuote` parses the citation as an isolated
-    //    `key_value` table, accurately validating multi-rating + compatible-accessory product specs.
-    const cleanCell = (s: string) => s.replace(/[\r\n|]+/gu, ' / ').replace(/\s+/gu, ' ').trim();
+    // 3) Col 0 uses fixed non-model labels (`型号与出处`/`来源页`/`规格`) so downstream ContentEvidence
+    //    `isClaimGroundedInQuote` ALWAYS classifies the block as `key_value` (never mistaking attribute
+    //    names containing codes like `TD-H10` or `NBU15` for rows of separate horizontal models), while
+    //    `来源页` carries every page number separated by `、` so unitless tables satisfy bare-number grounding
+    //    without relaxing `extractResidualDimensionlessNumbers`.
+    const cleanCell = (s: string) =>
+      normalizeFractions(s).replace(/[\r\n|]+/gu, ' / ').replace(/\s+/gu, ' ').trim();
     const verbatimQuotes = [...new Set(rows.map((r) => `第${r.page}页: ${r.quote}`))];
     const quotePrefix = clipUtf8(
       `${first.model} [${verbatimQuotes.slice(0, 4).join('; ')}]`,
       420,
       1200,
     );
-    const stmtLines: string[] = [first.model];
+    const pagesText = `第${pages.join('、')}页`;
+    const stmtLines: string[] = [normalizeFractions(first.model)];
     const quoteLines: string[] = [
-      '| 参数 | 数值 |',
+      '| 项 | 详情 |',
       '| --- | --- |',
       `| 型号与出处 | ${cleanCell(quotePrefix)} |`,
+      `| 来源页 | ${pagesText} |`,
     ];
-    let stmtLen = first.model.length;
+    let stmtLen = stmtLines[0]!.length;
     const headerJoined = quoteLines.join('\n');
     let quoteChars = [...headerJoined].length;
     let quoteBytes = Buffer.byteLength(headerJoined, 'utf8');
@@ -814,7 +852,7 @@ function buildMergedProductDrafts(
 
     for (const attr of attrLines) {
       const nextStmtLen = stmtLen + 1 + attr.line.length;
-      const kvRow = `| ${cleanCell(attr.label)} | ${cleanCell(attr.compactValue)} |`;
+      const kvRow = `| 规格 | ${cleanCell(attr.label)}: ${cleanCell(attr.compactValue)} |`;
       const nextQuoteChars = quoteChars + 1 + [...kvRow].length;
       const nextQuoteBytes = quoteBytes + 1 + Buffer.byteLength(kvRow, 'utf8');
       if (
@@ -939,7 +977,7 @@ function packCitationChunks(
       // Separate entries by blank line (`\n\n`) so adjacent Markdown key-value tables stay isolated.
       const text = currentLines.join('\n\n');
       const uniquePages = [...new Set(currentItems.map((i) => i.pageNumber))];
-      const uniqueShas = [...new Set(currentItems.map((i) => i.pageImageSha256))];
+      const uniqueShas = [...new Set(currentItems.map((i) => i.pageImageSha256).filter(Boolean))];
       chunks.push({
         seq,
         text,
@@ -967,7 +1005,7 @@ function packCitationChunks(
           extractionSource: visual ? 'vision_transcribed' : 'model_verified',
           sourceKind,
           pageNumber: item.pageNumber,
-          pageImageSha256: item.pageImageSha256,
+          ...(item.pageImageSha256 ? { pageImageSha256: item.pageImageSha256 } : {}),
           pages: item.pages,
           conflicts: item.conflicts,
         });
@@ -1007,6 +1045,7 @@ export function buildCatalogSegmentArtifacts(args: {
   includeProducts: boolean;
   runId: string;
   segmentStart: number;
+  segmentEnd?: number;
   baseSeq: number;
   metrics: Metrics;
 }): {
@@ -1020,12 +1059,53 @@ export function buildCatalogSegmentArtifacts(args: {
   const extracted = extractCatalogSegment(args.pages, args.metrics);
   const allProductRows = [...(args.priorProductRows ?? []), ...extracted.productRows];
 
+  // Surface pages that still failed after split-half retry in both page metadata and pending review drafts.
+  const segStart = args.segmentStart;
+  const segEnd = args.segmentEnd ?? Number.POSITIVE_INFINITY;
+  const failedInSegment = [...new Set(args.metrics.failedPages)]
+    .filter((p) => p >= segStart && p <= segEnd)
+    .sort((a, b) => a - b);
+  const manualSpotCheckPending: PendingDraft[] = [];
+  const pageSummaryByNo = new Map(extracted.meta.pages.map((p) => [p.page, p]));
+  for (const pno of failedInSegment) {
+    const reason = args.metrics.pageFailures[pno] ?? 'read_failed';
+    const note = `第${pno}页读取未完成（原因：${reason}），该页需人工抽检；本页文字层已保留入知识库检索。`;
+    extracted.meta.staged.manualSpotCheckPages.push({ page: pno, reason, note });
+    const existing = pageSummaryByNo.get(pno);
+    if (existing) {
+      existing.manualSpotCheck = true;
+      existing.failureReason = reason;
+    } else {
+      extracted.meta.pages.push({
+        page: pno,
+        topic: `第${pno}页读取未完成，该页需人工抽检`,
+        hasTextLayer: true,
+        sha256: '',
+        manualSpotCheck: true,
+        failureReason: reason,
+      });
+    }
+    manualSpotCheckPending.push({
+      key: `manual_spot_check:p${pno}`,
+      type: 'manual_spot_check',
+      statement: `[该页需人工抽检] ${note}`,
+      quote: note,
+      confidence: 0.5,
+      visual: true,
+      pageNumber: pno,
+      pageImageSha256: existing?.sha256 ?? '',
+      pages: [pno],
+      conflicts: [],
+    });
+  }
+  extracted.meta.pages.sort((a, b) => a.page - b.page);
+
   const factPending = buildMergedFactDrafts(extracted.factRows);
   const productResult = args.includeProducts
     ? buildMergedProductDrafts(allProductRows)
     : { drafts: [], productSummaries: buildMergedProductDrafts(allProductRows).productSummaries, conflicts: [] };
 
-  const pending = [...productResult.drafts, ...factPending];
+  const pending = [...productResult.drafts, ...factPending, ...manualSpotCheckPending];
   const { chunks: citationChunks, drafts } = packCitationChunks(pending, args.runId, args.baseSeq);
 
   let stageChunk: CatalogStageChunk | undefined;

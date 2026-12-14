@@ -125,7 +125,7 @@
     },
     "seller_document.analyze": {
       "promptVersion": "prompt-v4",
-      "promptTemplateHash": "5cfb974fcf25fadc8c8cd035af331eb30b3cca6a2ffc081fd5afd78dc1f1d810",
+      "promptTemplateHash": "e151298f32ea8704e16ccb0e780b926d3b3a3bd77eeab3f54f6a7bd2d41d65d1",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
@@ -712,7 +712,7 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "每进程独立排队，渲染并发 3、识图默认并发 8。PDF 目录模式普通页 75 秒、超密页（>=6000 字符）90 秒，Office 60 秒；429 立即切换备用并冷却 10 秒，超时/无效输出/5xx 自动切备用。"
+      "timingNotes": "每进程独立排队，渲染并发 3、识图默认并发 8。PDF 目录模式普通页 75 秒、超密页（>=6000 字符）90 秒，Office 60 秒；429 立即切换备用并冷却 10 秒；主模型超时或备用返回非 JSON 时将页面图像与对应文字层切上下两半（10% 重叠）各调一次合并，只重试一次，仍失败标为「该页需人工抽检」并保留文字层入检索。"
     },
     {
       "id": 6,
