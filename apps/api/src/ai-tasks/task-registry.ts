@@ -266,7 +266,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   },
   'market.candidates.generate': {
     id: 'market.candidates.generate',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     description: '仅基于给定卖方结构化依据生成条件性市场候选假设，保留未知与反证；不检索、不产生具名买方或个人、不提升核验等级、不触发后继执行。',
     inputSchema: GENERATION_INPUT_SCHEMA,
     outputSchema: GENERATION_OUTPUT_SCHEMA,
@@ -379,7 +379,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'icp.design': {
     id: 'icp.design',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -884,7 +884,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
-    promptVersion: 'prompt-v3',
+    promptVersion: 'prompt-v4',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -949,7 +949,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   // 周报，正文末尾的回复入口（卖方官网/邮箱/wa.me）由代码追加，模型只写正文与译文。
   'outreach.first_contact_draft': {
     id: 'outreach.first_contact_draft',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,

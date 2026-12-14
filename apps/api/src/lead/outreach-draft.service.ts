@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
+import { companyMatchesSuppression } from '../discovery/suppression-value';
 import {
   ConflictException,
   Inject,
@@ -28,12 +30,16 @@ import {
   domainAggregateIdForReceipt,
 } from '../durable-results/domain-ack-consumer-bindings';
 import {
+  OUTREACH_DRAFT_TRANSLATION_PENDING_TEXT,
+  OUTREACH_TRANSLATION_RETRY_SCHEMA,
   buyerOutreachFacts,
+  evaluateOutreachDraftStaleness,
   findLeakedExcludedProductsInDraft,
   fitOutreachFacts,
   isE164,
   outreachDraftLanguage,
   outreachDraftPrompt,
+  outreachTranslationRetryPrompt,
   prepareScopedSellerOutreachFacts,
   record,
   replyEntryFooter,
@@ -65,6 +71,21 @@ export interface OutreachDraftRow {
   readonly usedFacts: readonly string[];
   readonly model: string;
   readonly createdAt: Date;
+  /** E-186：ready=中文译文可用；pending_review=重译一次仍缺失，正文保留待人工审阅。 */
+  readonly translationStatus?: 'ready' | 'pending_review';
+  /** E-184：事实版本变化或被新版本替代后标记过期。 */
+  readonly stale?: boolean;
+  readonly staleReasons?: readonly string[];
+  readonly superseded?: boolean;
+  /** E-183：单条手动预览标记（未采纳线索可预览，不落库、不交付、不发送）。 */
+  readonly preview?: boolean;
+  readonly delivered?: boolean;
+  readonly sent?: boolean;
+}
+
+export interface GenerateOutreachDraftOptions {
+  readonly preview?: boolean;
+  readonly attemptId?: string;
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -86,126 +107,37 @@ export class OutreachDraftService {
   ) {}
 
   /**
-   * BI-15: generate the next version of a lead's first-contact draft under a workspace
-   * grant. The draft is stored, never sent; a failure leaves the lead untouched.
+   * BI-15 / E-183 / E-184 / E-186:
+   * - 正式生成（preview=false）：要求线索已被采纳（accept），幂等返回未过期草稿；
+   *   当卖方事实/产品/ICP/买家档案变化使最新草稿过期（E-184）时，允许重拟一版（version+1），旧稿保留并标过期。
+   * - 手动预览（preview=true，E-183）：无需先采纳线索，仍严格执行制裁、禁联与事实验证，不写库、不交付、不发送。
+   * - 译文缺失（E-186）：正文通过验证时仅重试翻译一次；若仍失败，保留正文待人工审阅（translationStatus='pending_review'）。
    */
   async generate(
     ctx: RequestContext,
     leadId: string,
     compactJws?: string,
+    opts?: GenerateOutreachDraftOptions,
   ): Promise<OutreachDraftRow> {
+    if (opts?.preview === true) {
+      return this.preview(ctx, leadId, compactJws, {
+        operation: 'POST /leads/:leadId/outreach-drafts',
+        attemptId: opts.attemptId,
+      });
+    }
+
+    const requestBody = opts?.attemptId !== undefined ? { attemptId: opts.attemptId } : undefined;
     const verifiedGrant = await this.authority.verifyWorkspaceGrant({
       compactJws,
       identity: ctx,
       scope: workspaceExecutionBudgetRequestScope({
         operation: 'POST /leads/:leadId/outreach-drafts',
         leadId,
+        ...(requestBody ? { body: requestBody } : {}),
       }),
     });
 
-    const loaded = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const lead = await tx.lead.findUnique({
-        where: { id: leadId, AND: representativeLeadWhere() },
-        select: {
-          id: true,
-          icpId: true,
-          canonicalCompanyId: true,
-          fitVerdict: true,
-          totalScore: true,
-          queue: true,
-          scores: true,
-          scoreDetail: true,
-          decisions: {
-            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take: 1,
-            select: { action: true },
-          },
-        },
-      });
-      if (!lead) return null;
-      if (lead.queue === 'sanctions_hold' ||
-          storedScreeningBlocks(await loadSanctionsReview(tx, ctx.workspaceId, lead.canonicalCompanyId))) {
-        throw new ConflictException({
-          error: {
-            code: 'SANCTIONS_HOLD_UNRESOLVED',
-            message: 'sanctions screening hit — outreach blocked pending human review',
-          },
-        });
-      }
-      const now = new Date();
-      const icp = await tx.icpDefinition.findUnique({
-        where: { id: lead.icpId },
-        select: {
-          id: true,
-          companyId: true,
-          name: true,
-          version: true,
-          status: true,
-          targetMarkets: true,
-          companyAttributes: true,
-        },
-      });
-      const seller = icp
-        ? await tx.companyProfile.findUnique({
-            where: { id: icp.companyId },
-            select: { id: true, name: true, website: true, summary: true, publicContacts: true },
-          })
-        : null;
-      const buyer = await tx.canonicalCompany.findUnique({
-        where: { id: lead.canonicalCompanyId },
-        select: { name: true, domain: true, country: true, attributes: true },
-      });
-      const claims = seller
-        ? await tx.claim.findMany({
-            // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
-            where: {
-              companyId: seller.id,
-              status: 'APPROVED',
-              OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-              documentClaimEvidence: { none: {} },
-            },
-            select: {
-              id: true,
-              companyId: true,
-              type: true,
-              statement: true,
-              status: true,
-              validUntil: true,
-            },
-            orderBy: { createdAt: 'asc' },
-            take: 100,
-          })
-        : [];
-      const offerings = seller
-        ? await tx.offering.findMany({
-            where: { companyId: seller.id },
-            select: {
-              id: true,
-              companyId: true,
-              name: true,
-              description: true,
-              attributes: true,
-            },
-            orderBy: { confidence: 'desc' },
-            take: 200,
-          })
-        : [];
-      const site = seller
-        ? await tx.site.findFirst({
-            where: { companyProfileId: seller.id, profile: { not: Prisma.DbNull } },
-            select: { profile: true },
-            orderBy: { updatedAt: 'desc' },
-          })
-        : null;
-      // 同一个 lead 的草稿已经生成过时，直接返回最新版本；一次性 Grant 不再消耗。
-      // 这覆盖“浏览器超时/关闭页面但后端已写完”的常见重试场景。新版本（重新生成）
-      // 需要先解决预算账户与主体的绑定语义，见 PR 说明，本版不提供。
-      const latestDraft = await tx.leadOutreachDraft.findFirst({
-        where: { leadId },
-        orderBy: { version: 'desc' },
-      });
-      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft };
-    });
+    const loaded = await this.loadDraftContext(ctx, leadId);
     if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
@@ -217,9 +149,6 @@ export class OutreachDraftService {
         },
       });
     }
-    if (loaded.latestDraft) {
-      return toRow(loaded.latestDraft);
-    }
 
     const preparedSeller = prepareScopedSellerOutreachFacts({
       seller: loaded.seller,
@@ -227,6 +156,22 @@ export class OutreachDraftService {
       claims: loaded.claims,
       offerings: loaded.offerings,
     });
+    if (loaded.latestDraft) {
+      const scopedClaimIds = preparedSeller.scoped.ok
+        ? new Set(preparedSeller.scoped.claims.map((c) => c.id))
+        : new Set<string>();
+      const scopedOfferingIds = preparedSeller.scoped.ok
+        ? new Set(preparedSeller.scoped.offerings.map((o) => o.id))
+        : new Set<string>();
+      const staleness = evaluateOutreachDraftStaleness(loaded.latestDraft, {
+        claims: loaded.claims.filter((c) => scopedClaimIds.has(c.id)),
+        offerings: loaded.offerings.filter((o) => scopedOfferingIds.has(o.id)),
+      });
+      if (!staleness.stale) {
+        return toRow(loaded.latestDraft, { stale: false, superseded: false });
+      }
+    }
+
     if (!preparedSeller.scoped.ok) {
       throw new UnprocessableEntityException({
         error: {
@@ -240,86 +185,10 @@ export class OutreachDraftService {
       });
     }
 
-    const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
-    assertFreshExecutionBudgetBinding(binding);
-    const { lead, seller, buyer } = loaded;
-    const buyerFacts = buyerOutreachFacts(buyer);
-    const facts: OutreachFact[] = [
-      ...preparedSeller.facts,
-      ...buyerFacts,
-      ...fitOutreachFacts(lead),
-      ...signalOutreachFacts(buyer.attributes),
-    ];
-    const language = outreachDraftLanguage(buyer.country);
-    const contract = getTask(PRODUCER_ID);
-    if (!contract) {
-      throw new Error('outreach.first_contact_draft task contract is missing');
-    }
-
-    const result = await executeGrantedModelTask<OutreachModelOutput>({
-      budgetStore:
-        this.budgetStore ??
-        new UnavailableBudgetStore('Outreach draft generation requires an authoritative BudgetStore'),
-      binding,
-      durableResultSchema: DURABLE_RESULT_SCHEMA,
-      execute: (budgetContext) =>
-        executeStructuredTaskWithRuntime<OutreachModelOutput>(
-          this.gateway,
-          {
-            task: contract.id,
-            prompt: outreachDraftPrompt(facts, language),
-            system: contract.description,
-            model: contract.model,
-            schema: contract.outputSchema,
-          },
-          { workspaceId: ctx.workspaceId, userId: ctx.userId, ...budgetContext },
-          { telemetry: this.runtimeTelemetry },
-        ),
-    });
-
-    const out = result.data;
-    const subject = out.subject.trim();
-    const draftBody = out.body.trim();
-    const bodyZh = out.body_zh.trim();
-    if (!subject || !draftBody || !bodyZh) {
-      throw new UnprocessableEntityException({
-        error: {
-          code: 'OUTREACH_DRAFT_UNGROUNDED',
-          message: 'draft left the subject, body or translation empty; discarded',
-        },
-      });
-    }
-    const allowedKeys = new Set(facts.map((fact) => fact.key));
-    const ungrounded = ungroundedFacts(out.used_facts, allowedKeys);
-    if (ungrounded.length > 0) {
-      throw new UnprocessableEntityException({
-        error: {
-          code: 'OUTREACH_DRAFT_UNGROUNDED',
-          message: `draft cited facts that were not provided (${ungrounded.slice(0, 3).join(', ')}); discarded`,
-        },
-      });
-    }
-    const leakedProducts = findLeakedExcludedProductsInDraft({
-      draftTexts: [subject, draftBody, bodyZh],
-      buyerContextTexts: buyerFacts.map((fact) => fact.text),
-      selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
-      excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
-    });
-    if (leakedProducts.length > 0) {
-      throw new UnprocessableEntityException({
-        error: {
-          code: 'OUTREACH_DRAFT_UNGROUNDED',
-          message: `draft referenced out-of-scope seller products (${leakedProducts.slice(0, 3).join(', ')}); discarded`,
-        },
-      });
-    }
-    const usedFacts = [...new Set(out.used_facts.map((key) => key.trim()))];
-
-    const footer = replyEntryFooter(sellerReplyContact(seller, loaded.site?.profile));
-    const body = footer ? `${draftBody}\n\n${footer}` : draftBody;
-    const model = result.reportedModel ?? result.model;
-    const draftId = result.durableReceipt
-      ? domainAggregateIdForReceipt(result.durableReceipt, PRODUCER_ID)
+    const generated = await this.runDraftModel(ctx, verifiedGrant, loaded, preparedSeller);
+    const { language, subject, body, bodyZh, usedFacts, model, durableReceipt, translationStatus } = generated;
+    const draftId = durableReceipt
+      ? domainAggregateIdForReceipt(durableReceipt, PRODUCER_ID)
       : undefined;
 
     for (let attempt = 1; ; attempt += 1) {
@@ -328,9 +197,9 @@ export class OutreachDraftService {
           return applyDomainAckConsumerTransaction({
             transaction: tx,
             producerId: PRODUCER_ID,
-            receipt: result.durableReceipt,
+            receipt: durableReceipt,
             domainAckKey: draftId ?? leadId,
-            domainRevision: result.durableReceipt?.resultDigest ?? '1',
+            domainRevision: durableReceipt?.resultDigest ?? '1',
             apply: async (transaction) => {
               const last = await transaction.leadOutreachDraft.findFirst({
                 where: { leadId },
@@ -364,12 +233,12 @@ export class OutreachDraftService {
           if (!existing) {
             throw new Error('replayed outreach draft ack without its draft row');
           }
-          return toRow(existing);
+          return toRow(existing, { stale: false, superseded: false });
         }
         if (!applied.value) {
           throw new Error('outreach draft ack applied without a draft row');
         }
-        return toRow(applied.value);
+        return toRow(applied.value, { stale: false, superseded: false, translationStatus });
       } catch (error) {
         // Two operators drafting the same lead concurrently: recompute the next version.
         if (isUniqueViolation(error)) {
@@ -386,10 +255,378 @@ export class OutreachDraftService {
     }
   }
 
-  /** 最近一版草稿；没有时返回 null，前端据此决定是否显示“生成”按钮。 */
+  /**
+   * E-183：单条手动预览开发信，不需要先采纳线索；不落库、不交付、不发送。
+   * 仍严格校验制裁、禁联、产品事实范围与防串品/防臆造。
+   */
+  async preview(
+    ctx: RequestContext,
+    leadId: string,
+    compactJws?: string,
+    opts?: {
+      operation?: 'POST /leads/:leadId/outreach-drafts' | 'POST /leads/:leadId/outreach-drafts/preview';
+      attemptId?: string;
+    },
+  ): Promise<OutreachDraftRow> {
+    const operation = opts?.operation ?? 'POST /leads/:leadId/outreach-drafts/preview';
+    const scope =
+      operation === 'POST /leads/:leadId/outreach-drafts'
+        ? workspaceExecutionBudgetRequestScope({
+            operation: 'POST /leads/:leadId/outreach-drafts',
+            leadId,
+            body: { preview: true, ...(opts?.attemptId !== undefined ? { attemptId: opts.attemptId } : {}) },
+          })
+        : workspaceExecutionBudgetRequestScope({
+            operation: 'POST /leads/:leadId/outreach-drafts/preview',
+            leadId,
+            ...(opts?.attemptId !== undefined ? { body: { attemptId: opts.attemptId } } : {}),
+          });
+    const verifiedGrant = await this.authority.verifyWorkspaceGrant({
+      compactJws,
+      identity: ctx,
+      scope,
+    });
+
+    const loaded = await this.loadDraftContext(ctx, leadId);
+    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer) {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
+    }
+    const preparedSeller = prepareScopedSellerOutreachFacts({
+      seller: loaded.seller,
+      icp: loaded.icp,
+      claims: loaded.claims,
+      offerings: loaded.offerings,
+    });
+    if (!preparedSeller.scoped.ok) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING',
+          message: `cannot preview outreach draft without verified in-scope product facts (${preparedSeller.scoped.missingReasons.slice(0, 3).join(', ')})`,
+          details: {
+            reasonCode: preparedSeller.scoped.reasonCode,
+            missingReasons: preparedSeller.scoped.missingReasons,
+          },
+        },
+      });
+    }
+
+    const generated = await this.runDraftModel(ctx, verifiedGrant, loaded, preparedSeller);
+    return Object.freeze({
+      id: randomUUID(),
+      leadId,
+      version: (loaded.latestDraft?.version ?? 0) + 1,
+      language: generated.language,
+      subject: generated.subject,
+      body: generated.body,
+      bodyZh: generated.bodyZh,
+      usedFacts: generated.usedFacts,
+      model: generated.model,
+      createdAt: new Date(),
+      translationStatus: generated.translationStatus,
+      stale: false,
+      superseded: false,
+      preview: true,
+      delivered: false,
+      sent: false,
+    });
+  }
+
+  private async loadDraftContext(ctx: RequestContext, leadId: string) {
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const lead = await tx.lead.findUnique({
+        where: { id: leadId, AND: representativeLeadWhere() },
+        select: {
+          id: true,
+          icpId: true,
+          canonicalCompanyId: true,
+          fitVerdict: true,
+          totalScore: true,
+          queue: true,
+          scores: true,
+          scoreDetail: true,
+          decisions: {
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: 1,
+            select: { action: true },
+          },
+        },
+      });
+      if (!lead) return null;
+      if (
+        lead.queue === 'sanctions_hold' ||
+        storedScreeningBlocks(await loadSanctionsReview(tx, ctx.workspaceId, lead.canonicalCompanyId))
+      ) {
+        throw new ConflictException({
+          error: {
+            code: 'SANCTIONS_HOLD_UNRESOLVED',
+            message: 'sanctions screening hit — outreach blocked pending human review',
+          },
+        });
+      }
+      const buyer = await tx.canonicalCompany.findUnique({
+        where: { id: lead.canonicalCompanyId },
+        select: { name: true, domain: true, country: true, status: true, attributes: true, updatedAt: true },
+      });
+      if (buyer) {
+        const suppressions = await tx.suppressionRecord.findMany({
+          where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
+          select: { type: true, value: true },
+        });
+        if (
+          lead.queue === 'suppressed' ||
+          buyer.status === 'SUPPRESSED' ||
+          companyMatchesSuppression(suppressions, buyer)
+        ) {
+          throw new ConflictException({
+            error: {
+              code: 'SUPPRESSED',
+              message: 'company is suppressed — outreach draft blocked',
+            },
+          });
+        }
+      }
+      const now = new Date();
+      const icp = await tx.icpDefinition.findUnique({
+        where: { id: lead.icpId },
+        select: {
+          id: true,
+          companyId: true,
+          name: true,
+          version: true,
+          status: true,
+          targetMarkets: true,
+          companyAttributes: true,
+          updatedAt: true,
+        },
+      });
+      const seller = icp
+        ? await tx.companyProfile.findUnique({
+            where: { id: icp.companyId },
+            select: { id: true, name: true, website: true, summary: true, publicContacts: true, updatedAt: true },
+          })
+        : null;
+      const claims = seller
+        ? await tx.claim.findMany({
+            // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
+            where: {
+              companyId: seller.id,
+              status: 'APPROVED',
+              OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+              documentClaimEvidence: { none: {} },
+            },
+            select: {
+              id: true,
+              companyId: true,
+              type: true,
+              statement: true,
+              status: true,
+              validUntil: true,
+              createdAt: true,
+              updatedAt: true,
+              verifiedAt: true,
+            },
+            orderBy: { createdAt: 'asc' },
+            take: 100,
+          })
+        : [];
+      const offerings = seller
+        ? await tx.offering.findMany({
+            where: { companyId: seller.id },
+            select: {
+              id: true,
+              companyId: true,
+              name: true,
+              description: true,
+              attributes: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+            orderBy: { confidence: 'desc' },
+            take: 200,
+          })
+        : [];
+      const site = seller
+        ? await tx.site.findFirst({
+            where: { companyProfileId: seller.id, profile: { not: Prisma.DbNull } },
+            select: { profile: true },
+            orderBy: { updatedAt: 'desc' },
+          })
+        : null;
+      const latestDraft = await tx.leadOutreachDraft.findFirst({
+        where: { leadId },
+        orderBy: { version: 'desc' },
+      });
+      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft };
+    });
+  }
+
+  private async runDraftModel(
+    ctx: RequestContext,
+    verifiedGrant: Awaited<ReturnType<ExecutionBudgetAuthorityService['verifyWorkspaceGrant']>>,
+    loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
+    preparedSeller: ReturnType<typeof prepareScopedSellerOutreachFacts>,
+  ) {
+    const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
+    assertFreshExecutionBudgetBinding(binding);
+    const { lead, seller, buyer } = loaded;
+    const buyerFacts = buyerOutreachFacts(buyer!);
+    const facts: OutreachFact[] = [
+      ...preparedSeller.facts,
+      ...buyerFacts,
+      ...fitOutreachFacts(lead),
+      ...signalOutreachFacts(buyer!.attributes),
+    ];
+    const language = outreachDraftLanguage(buyer!.country);
+    const contract = getTask(PRODUCER_ID);
+    if (!contract) {
+      throw new Error('outreach.first_contact_draft task contract is missing');
+    }
+
+    const result = await executeGrantedModelTask<OutreachModelOutput>({
+      budgetStore:
+        this.budgetStore ??
+        new UnavailableBudgetStore('Outreach draft generation requires an authoritative BudgetStore'),
+      binding,
+      durableResultSchema: DURABLE_RESULT_SCHEMA,
+      execute: (budgetContext) =>
+        executeStructuredTaskWithRuntime<OutreachModelOutput>(
+          this.gateway,
+          {
+            task: contract.id,
+            prompt: outreachDraftPrompt(facts, language),
+            system: contract.description,
+            model: contract.model,
+            schema: contract.outputSchema,
+          },
+          { workspaceId: ctx.workspaceId, userId: ctx.userId, ...budgetContext },
+          { telemetry: this.runtimeTelemetry },
+        ),
+    });
+
+    const out = result.data;
+    const subject = typeof out.subject === 'string' ? out.subject.trim() : '';
+    const draftBody = typeof out.body === 'string' ? out.body.trim() : '';
+    let bodyZh = typeof out.body_zh === 'string' ? out.body_zh.trim() : '';
+    if (!subject || !draftBody) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_UNGROUNDED',
+          message: 'draft left the subject or body empty; discarded',
+        },
+      });
+    }
+    const allowedKeys = new Set(facts.map((fact) => fact.key));
+    const ungrounded = ungroundedFacts(Array.isArray(out.used_facts) ? out.used_facts : [], allowedKeys);
+    if (ungrounded.length > 0) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_UNGROUNDED',
+          message: `draft cited facts that were not provided (${ungrounded.slice(0, 3).join(', ')}); discarded`,
+        },
+      });
+    }
+    const leakedCore = findLeakedExcludedProductsInDraft({
+      draftTexts: [subject, draftBody],
+      buyerContextTexts: buyerFacts.map((fact) => fact.text),
+      selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
+      excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
+    });
+    if (leakedCore.length > 0) {
+      throw new UnprocessableEntityException({
+        error: {
+          code: 'OUTREACH_DRAFT_UNGROUNDED',
+          message: `draft referenced out-of-scope seller products (${leakedCore.slice(0, 3).join(', ')}); discarded`,
+        },
+      });
+    }
+
+    // E-186：正文已通过事实验证但译文缺失时，仅重试翻译一次；重试仍失败则保留正文待人工审阅，不丢弃草稿。
+    let translationStatus: 'ready' | 'pending_review' = 'ready';
+    if (!bodyZh) {
+      const retried = await this.retryTranslationOnce(ctx, contract, subject, draftBody, language);
+      if (retried) {
+        const leakedTranslation = findLeakedExcludedProductsInDraft({
+          draftTexts: [retried],
+          buyerContextTexts: buyerFacts.map((fact) => fact.text),
+          selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
+          excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
+        });
+        if (leakedTranslation.length === 0) {
+          bodyZh = retried;
+        }
+      }
+      if (!bodyZh) {
+        bodyZh = OUTREACH_DRAFT_TRANSLATION_PENDING_TEXT;
+        translationStatus = 'pending_review';
+      }
+    } else {
+      const leakedZh = findLeakedExcludedProductsInDraft({
+        draftTexts: [bodyZh],
+        buyerContextTexts: buyerFacts.map((fact) => fact.text),
+        selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
+        excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
+      });
+      if (leakedZh.length > 0) {
+        throw new UnprocessableEntityException({
+          error: {
+            code: 'OUTREACH_DRAFT_UNGROUNDED',
+            message: `draft referenced out-of-scope seller products (${leakedZh.slice(0, 3).join(', ')}); discarded`,
+          },
+        });
+      }
+    }
+
+    const usedFacts = [...new Set(out.used_facts.map((key) => key.trim()))];
+    const footer = replyEntryFooter(sellerReplyContact(seller!, loaded.site?.profile));
+    const body = footer ? `${draftBody}\n\n${footer}` : draftBody;
+    const model = result.reportedModel ?? result.model;
+    return {
+      language,
+      subject,
+      body,
+      bodyZh,
+      usedFacts,
+      model,
+      durableReceipt: result.durableReceipt,
+      translationStatus,
+    };
+  }
+
+  /** E-186：单次译文重试（最多一次，异常或空译文不抛错，交由调用方保留正文为待审状态）。 */
+  private async retryTranslationOnce(
+    ctx: RequestContext,
+    contract: NonNullable<ReturnType<typeof getTask>>,
+    subject: string,
+    draftBody: string,
+    language: string,
+  ): Promise<string> {
+    try {
+      const translated = await executeStructuredTaskWithRuntime<{ body_zh?: string }>(
+        this.gateway,
+        {
+          task: contract.id,
+          prompt: outreachTranslationRetryPrompt(subject, draftBody, language),
+          system: '你是专业外贸审校译员，只负责将给定已验证开发信正文忠实翻译为简体中文，不得新增任何事实。',
+          model: contract.model,
+          schema: OUTREACH_TRANSLATION_RETRY_SCHEMA,
+        },
+        { workspaceId: ctx.workspaceId, userId: ctx.userId },
+        { telemetry: this.runtimeTelemetry },
+      );
+      const textZh = typeof translated.data?.body_zh === 'string' ? translated.data.body_zh.trim() : '';
+      return textZh.slice(0, 4000);
+    } catch {
+      return '';
+    }
+  }
+
+  /** 最近一版草稿；没有时返回 null，同时附带 E-184 事实过期状态与 E-186 译文状态。 */
   async latest(ctx: RequestContext, leadId: string): Promise<OutreachDraftRow | null> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const lead = await tx.lead.findUnique({ where: { id: leadId }, select: { id: true } });
+      const lead = await tx.lead.findUnique({
+        where: { id: leadId },
+        select: { id: true, icpId: true, canonicalCompanyId: true },
+      });
       if (!lead) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
       }
@@ -397,7 +634,97 @@ export class OutreachDraftService {
         where: { leadId },
         orderBy: { version: 'desc' },
       });
-      return draft ? toRow(draft) : null;
+      if (!draft) return null;
+      const staleness = await this.computeStalenessInTx(tx, lead, draft);
+      return toRow(draft, {
+        stale: staleness.stale,
+        ...(staleness.reasons.length > 0 ? { staleReasons: staleness.reasons } : {}),
+        superseded: false,
+      });
+    });
+  }
+
+  /** E-184：返回该线索全部历史草稿版本（最新在前），旧版本自动标记 stale=true, superseded=true。 */
+  async list(ctx: RequestContext, leadId: string): Promise<OutreachDraftRow[]> {
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const lead = await tx.lead.findUnique({
+        where: { id: leadId },
+        select: { id: true, icpId: true, canonicalCompanyId: true },
+      });
+      if (!lead) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
+      }
+      const drafts = await tx.leadOutreachDraft.findMany({
+        where: { leadId },
+        orderBy: { version: 'desc' },
+        take: 50,
+      });
+      if (drafts.length === 0) return [];
+      const latestStaleness = await this.computeStalenessInTx(tx, lead, drafts[0]!);
+      return drafts.map((draft, index) =>
+        index === 0
+          ? toRow(draft, {
+              stale: latestStaleness.stale,
+              ...(latestStaleness.reasons.length > 0 ? { staleReasons: latestStaleness.reasons } : {}),
+              superseded: false,
+            })
+          : toRow(draft, {
+              stale: true,
+              staleReasons: ['superseded_by_newer_version'],
+              superseded: true,
+            }),
+      );
+    });
+  }
+
+  private async computeStalenessInTx(
+    tx: Prisma.TransactionClient,
+    lead: { icpId: string; canonicalCompanyId: string },
+    draft: { createdAt: Date; usedFacts: unknown },
+  ) {
+    const now = new Date();
+    const icp = await tx.icpDefinition.findUnique({
+      where: { id: lead.icpId },
+      select: { id: true, companyId: true, version: true, companyAttributes: true },
+    });
+    const seller = icp
+      ? await tx.companyProfile.findUnique({
+          where: { id: icp.companyId },
+          select: { id: true, name: true, website: true, summary: true },
+        })
+      : null;
+    const claims = seller
+      ? await tx.claim.findMany({
+          where: {
+            companyId: seller.id,
+            status: 'APPROVED',
+            OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+            documentClaimEvidence: { none: {} },
+          },
+          select: { id: true, companyId: true, type: true, statement: true, status: true, validUntil: true, createdAt: true, updatedAt: true, verifiedAt: true },
+          take: 100,
+        })
+      : [];
+    const offerings = seller
+      ? await tx.offering.findMany({
+          where: { companyId: seller.id },
+          select: { id: true, companyId: true, name: true, description: true, attributes: true, createdAt: true, updatedAt: true },
+          take: 200,
+        })
+      : [];
+    const prepared =
+      seller && icp
+        ? prepareScopedSellerOutreachFacts({ seller, icp, claims, offerings })
+        : null;
+    const scopedClaimIds = prepared?.scoped.ok
+      ? new Set(prepared.scoped.claims.map((c) => c.id))
+      : new Set<string>();
+    const scopedOfferingIds = prepared?.scoped.ok
+      ? new Set(prepared.scoped.offerings.map((o) => o.id))
+      : new Set<string>();
+    return evaluateOutreachDraftStaleness(draft, {
+      claims: claims.filter((c) => scopedClaimIds.has(c.id)),
+      offerings: offerings.filter((o) => scopedOfferingIds.has(o.id)),
     });
   }
 }
@@ -424,18 +751,29 @@ function sellerReplyContact(
   return { sellerName: seller.name, website, email, whatsapp: whatsapp ?? null };
 }
 
-function toRow(row: {
-  id: string;
-  leadId: string;
-  version: number;
-  language: string;
-  subject: string;
-  body: string;
-  bodyZh: string;
-  usedFacts: unknown;
-  model: string;
-  createdAt: Date;
-}): OutreachDraftRow {
+function toRow(
+  row: {
+    id: string;
+    leadId: string;
+    version: number;
+    language: string;
+    subject: string;
+    body: string;
+    bodyZh: string;
+    usedFacts: unknown;
+    model: string;
+    createdAt: Date;
+  },
+  meta?: {
+    stale?: boolean;
+    staleReasons?: readonly string[];
+    superseded?: boolean;
+    translationStatus?: 'ready' | 'pending_review';
+  },
+): OutreachDraftRow {
+  const translationStatus =
+    meta?.translationStatus ??
+    (row.bodyZh === OUTREACH_DRAFT_TRANSLATION_PENDING_TEXT ? 'pending_review' : 'ready');
   return Object.freeze({
     id: row.id,
     leadId: row.leadId,
@@ -447,5 +785,9 @@ function toRow(row: {
     usedFacts: Array.isArray(row.usedFacts) ? row.usedFacts.filter((item): item is string => typeof item === 'string') : [],
     model: row.model,
     createdAt: row.createdAt,
+    translationStatus,
+    ...(meta?.stale !== undefined ? { stale: meta.stale } : {}),
+    ...(meta?.staleReasons && meta.staleReasons.length > 0 ? { staleReasons: [...meta.staleReasons] } : {}),
+    ...(meta?.superseded !== undefined ? { superseded: meta.superseded } : {}),
   });
 }

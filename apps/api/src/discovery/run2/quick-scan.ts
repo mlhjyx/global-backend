@@ -9,6 +9,7 @@
 import { qualify, type QualifyResult, type RuleLike } from '../../icp/rule-engine';
 import { wrapUntrustedWebContent } from '../../model-gateway/untrusted-content';
 import { ambientProcessEnv, discoveryUncappedEnabled } from '../execution-envelope';
+import { evaluateMustHaveReviewRelaxation } from '../judgment/gate-relaxation';
 import { inferPrefilterCountry } from '../prefilter-country';
 
 /** 一次批量粗判的公司数（设计 R4：8 家/次，失败降级逐家）。 */
@@ -101,6 +102,7 @@ export interface PrefilterDecision {
 export function prefilterCompany(
   rules: readonly RuleLike[],
   company: PrefilterCompany,
+  opts?: { strictSizeGate?: boolean },
 ): PrefilterDecision {
   if (rules.length === 0) {
     return { decision: 'candidate', verdict: 'match', score: null };
@@ -108,11 +110,25 @@ export function prefilterCompany(
   const result = qualify([...rules], prefilterAttributes(company), {
     mirrorExclusionsAdvisory: true,
   });
+  let verdict = result.verdict;
+  // E-121 / E-122：仅当全部失败项都属于「有目标市场经营证据的国家冲突」或「估算规模越界 ≤20%」
+  // 且未命中任何 EXCLUSION 规则时，预筛改为 review 候选，交 L0 门与复核链路继续处理。
+  if (verdict === 'no_match') {
+    const relaxation = evaluateMustHaveReviewRelaxation({
+      rules,
+      evaluations: result.evaluations,
+      company,
+      strictSizeGate: opts?.strictSizeGate,
+    });
+    if (relaxation.softenedToReview) {
+      verdict = 'review';
+    }
+  }
   const decision =
-    result.verdict === 'exclude' || result.verdict === 'no_match'
+    verdict === 'exclude' || verdict === 'no_match'
       ? 'prefiltered_out'
       : 'candidate';
-  return { decision, verdict: result.verdict, score: result.score };
+  return { decision, verdict, score: result.score };
 }
 
 /** 批量粗判的输出 schema（与 parseQuickJudgeBatch 的容错解析配套）。 */

@@ -30,7 +30,7 @@ import { Ctx } from "../auth/ctx.decorator";
 import type { RequestContext } from "../auth/request-context";
 import { ApiEnvelope } from "../common/api-envelope.decorator";
 import { envelope } from "../common/envelope";
-import { normalizeGenerationPrepare } from "./generation-basis";
+import { normalizeGenerationPrepare, normalizeGenerationPreview } from "./generation-basis";
 import {
   MarketCandidateGenerationService,
   type GenerationView,
@@ -39,6 +39,8 @@ import {
   MarketCandidateGenerationDto,
   MarketCandidateGenerationExecuteDto,
   MarketCandidateGenerationPrepareDto,
+  MarketCandidateGenerationPreviewDto,
+  MARKET_CANDIDATE_GENERATION_PREVIEW_RESPONSE_SCHEMA,
   generationExecuteBody,
   generationRecoverBody,
 } from "./dto/market-candidate-generation.dto";
@@ -128,6 +130,33 @@ export class MarketCandidateGenerationsController {
     @Inject(MarketCandidateGenerationService)
     private readonly service: MarketCandidateGenerationService,
   ) {}
+  @Post("companies/:companyId/market-candidate-generations/preview")
+  @HttpCode(200)
+  @RequireScopes("acquisition:write")
+  @ApiOperation({
+    operationId: "MarketCandidateGenerationsController_preview_v1",
+    summary: "预览市场候选假设版本（E-180：未审批事实也可预览，不落库不执行）",
+    description:
+      "基于企业产品与待审批/已审批事实生成即时市场候选假设预览，不写入 market_candidate_generation 或 market_candidate_set。正式准备与落库执行仍需已核准事实。",
+  })
+  @ApiParam({ name: "companyId", schema: { type: "string", format: "uuid" } })
+  @ApiBody({ type: MarketCandidateGenerationPreviewDto, required: false })
+  @ApiEnvelope(MARKET_CANDIDATE_GENERATION_PREVIEW_RESPONSE_SCHEMA)
+  async preview(
+    @Ctx() ctx: RequestContext,
+    @Param("companyId", ParseUUIDPipe) companyId: string,
+    @Body() body?: unknown,
+  ) {
+    return envelope(
+      await generationHttp(() =>
+        this.service.preview(
+          ctx,
+          companyId,
+          normalizeGenerationPreview(body),
+        ),
+      ),
+    );
+  }
   @Post("companies/:companyId/market-candidate-generations")
   @HttpCode(200)
   @RequireScopes("acquisition:write")

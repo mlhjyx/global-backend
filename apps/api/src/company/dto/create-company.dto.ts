@@ -18,6 +18,8 @@ import {
  * - `products` 落 Offering（source=onboarding）；`industry`/`targetMarkets`/`businessEmail` 落 CompanyProfile。
  * - 至少提供 `website` 或 `name`，否则 400 VALIDATION_ERROR。
  */
+export const MAX_ONBOARDING_PRODUCTS = 20;
+
 export class CreateCompanyDto {
   @ApiPropertyOptional({
     example: 'https://acme-tech.com',
@@ -58,14 +60,14 @@ export class CreateCompanyDto {
 
   @ApiPropertyOptional({
     type: [String],
-    description: '主营产品关键词 1~5 个（落 Offering，source=onboarding）',
+    description: '主营产品关键词 1~20 个（落 Offering，source=onboarding）',
     minItems: 1,
-    maxItems: 5,
+    maxItems: MAX_ONBOARDING_PRODUCTS,
   })
   @IsOptional()
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(5)
+  @ArrayMaxSize(MAX_ONBOARDING_PRODUCTS)
   @IsString({ each: true })
   @Length(1, 120, { each: true })
   products?: string[];

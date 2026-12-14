@@ -6,7 +6,11 @@ import {
 import type { Prisma } from '@prisma/client';
 import { RequestContext } from '../auth/request-context';
 import { lockLearningProfile, preserveIsolatedFields } from './outreach-learning-isolation';
-import { outreachLearningDecision } from './outreach-learning-policy';
+import {
+  loadHumanReferenceOutreachFeedback,
+  outreachLearningDecision,
+  type OutreachHumanReferenceSummary,
+} from './outreach-learning-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
   FeedbackOutcome,
@@ -42,7 +46,10 @@ export interface RecordFeedbackResult {
 export class FeedbackLearningService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getSummary(ctx: RequestContext, icpId: string): Promise<IcpFeedbackLearningSummary> {
+  async getSummary(
+    ctx: RequestContext,
+    icpId: string,
+  ): Promise<IcpFeedbackLearningSummary & { outreachReferences: OutreachHumanReferenceSummary }> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
@@ -51,7 +58,11 @@ export class FeedbackLearningService {
       if (!icp) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       }
-      return buildFeedbackLearningSummary(icp);
+      const outreachReferences = await loadHumanReferenceOutreachFeedback(tx, ctx.workspaceId, icpId);
+      return {
+        ...buildFeedbackLearningSummary(icp),
+        outreachReferences,
+      };
     });
   }
 
