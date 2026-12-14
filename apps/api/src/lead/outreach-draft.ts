@@ -87,6 +87,121 @@ export interface SellerReplyContact {
 /** Design §9: the draft is model output and must never read as ready-to-send. */
 export const OUTREACH_DRAFT_LEGAL_NOTE = '草稿，需人工审阅；平台未发送';
 
+/**
+ * E-186：当正文已通过事实验证但中文译文缺失且单次重译仍未成功时，保留正文待人工审阅的占位译文。
+ * 满足 lead_outreach_draft.body_zh 长度 1..4000 约束，无需改表结构。
+ */
+export const OUTREACH_DRAFT_TRANSLATION_PENDING_TEXT =
+  '[中文译文待补：已自动重试翻译一次未成功，原文正文已保留供人工审阅]';
+
+export const OUTREACH_TRANSLATION_RETRY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['body_zh'],
+  properties: {
+    body_zh: { type: 'string', maxLength: 4000 },
+  },
+} as const;
+
+export function outreachTranslationRetryPrompt(
+  subject: string,
+  body: string,
+  language: string,
+): string {
+  const name = LANGUAGE_NAMES[language] ?? language;
+  return [
+    `请将下面这封已核验的 ${name}（${language}）开发信正文忠实翻译为简体中文，输出 JSON 字段 body_zh。`,
+    '严格要求：只做忠实翻译，不得新增、推测或改写任何产品、认证、合作案例、价格、联系人或承诺。',
+    `主题（参考上下文）：${subject}`,
+    `正文：\n${body}`,
+  ].join('\n\n');
+}
+
+export interface OutreachDraftStalenessResult {
+  readonly stale: boolean;
+  readonly reasons: readonly string[];
+}
+
+function maxTimestampMs(dates: ReadonlyArray<Date | null | undefined>): number {
+  let max = -Infinity;
+  for (const date of dates) {
+    if (date instanceof Date) {
+      const ms = date.getTime();
+      if (Number.isFinite(ms) && ms > max) max = ms;
+    }
+  }
+  return max;
+}
+
+/**
+ * E-184：基于草稿生成时间与写信实际引用的事实键（usedFacts），确定性判定既有草稿是否因事实版本变化而过期。
+ * 仅在草稿引用的卖方 Claim / Offering 被撤销、过期、移出产品范围，或其版本/更新时间晚于草稿生成时间时判过期；
+ * 买方公司记录（canonical_company）、ICP 或未引用事实/产品的其他更新不触发过期。
+ */
+export function evaluateOutreachDraftStaleness(
+  draft: {
+    readonly createdAt: Date;
+    readonly usedFacts: unknown;
+  },
+  current: {
+    readonly claims: ReadonlyArray<{
+      readonly id: string;
+      readonly updatedAt?: Date | null;
+      readonly verifiedAt?: Date | null;
+      readonly createdAt?: Date | null;
+    }>;
+    readonly offerings: ReadonlyArray<{
+      readonly id: string;
+      readonly updatedAt?: Date | null;
+      readonly createdAt?: Date | null;
+    }>;
+  },
+): OutreachDraftStalenessResult {
+  const draftMs = draft.createdAt.getTime();
+  if (!Number.isFinite(draftMs)) return { stale: false, reasons: [] };
+  const usedFacts = Array.isArray(draft.usedFacts)
+    ? draft.usedFacts.filter((item): item is string => typeof item === 'string')
+    : [];
+
+  const reasons: string[] = [];
+  const claimsById = new Map(current.claims.map((c) => [c.id, c]));
+  const offeringsById = new Map(current.offerings.map((o) => [o.id, o]));
+
+  let claimRevoked = false;
+  let claimUpdated = false;
+  let offeringRemoved = false;
+  let offeringUpdated = false;
+
+  for (const key of usedFacts) {
+    if (key.startsWith('seller.claim:')) {
+      const claimId = key.slice('seller.claim:'.length).trim();
+      if (!claimId) continue;
+      const matched = claimsById.get(claimId);
+      if (!matched) {
+        claimRevoked = true;
+      } else if (maxTimestampMs([matched.updatedAt, matched.verifiedAt]) > draftMs) {
+        claimUpdated = true;
+      }
+    } else if (key.startsWith('seller.offering:')) {
+      const offeringId = key.slice('seller.offering:'.length).trim();
+      if (!offeringId) continue;
+      const matched = offeringsById.get(offeringId);
+      if (!matched) {
+        offeringRemoved = true;
+      } else if (maxTimestampMs([matched.updatedAt]) > draftMs) {
+        offeringUpdated = true;
+      }
+    }
+  }
+
+  if (claimRevoked) reasons.push('referenced_claim_changed_or_revoked');
+  if (claimUpdated) reasons.push('referenced_claim_updated');
+  if (offeringRemoved) reasons.push('referenced_offering_changed_or_removed');
+  if (offeringUpdated) reasons.push('referenced_offering_updated');
+
+  return { stale: reasons.length > 0, reasons };
+}
+
 const MAX_CLAIM_FACTS = 20;
 const MAX_OFFERING_FACTS = 10;
 const MAX_FACT_TEXT = 800;

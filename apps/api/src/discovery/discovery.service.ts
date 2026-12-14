@@ -1,3 +1,4 @@
+import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
 import { readCanonicalContactMethods } from './published-number-detail';
 import { claimPublishedNumber, type PublishedNumberTarget } from './published-number-claim';
 import { isMergedContactPlaceholder } from './providers/contact-quality-filter';
@@ -150,6 +151,16 @@ export class DiscoveryService {
       });
       if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
+      }
+      // E-179 / E-260：预览与假设阶段放开后，真正执行寻源前仍强制校验至少有 1 条有效已核准事实。
+      const approvedClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, activeIcp.companyId, {}, 'icp');
+      if (approvedClaims.claims.length === 0) {
+        throw new ConflictException({
+          error: {
+            code: 'NO_APPROVED_CLAIMS',
+            message: '执行寻源计划前需至少核准 1 条企业事实',
+          },
+        });
       }
       const active = await tx.discoveryRun.findFirst({
         where: { workspaceId: ctx.workspaceId, planId, status: { notIn: ['DONE', 'PARTIAL', 'FAILED', 'CANCELLED'] } },

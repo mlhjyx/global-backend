@@ -152,6 +152,37 @@ export const FEEDBACK_SUMMARY_SCHEMA = {
         lastRecordedAt: { type: 'string', format: 'date-time', nullable: true },
       },
     },
+    outreachReferences: {
+      type: 'object',
+      description: 'E-280：有证据的明确正反外联反馈（仅人工参考，不含个人 PII，自动改画像保持关闭）',
+      required: ['autoApplyIcpChanges', 'positiveCount', 'negativeCount', 'items'],
+      properties: {
+        autoApplyIcpChanges: { type: 'boolean' },
+        positiveCount: { type: 'integer' },
+        negativeCount: { type: 'integer' },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['eventId', 'eventType', 'sentiment', 'sourceCategory', 'occurredAt', 'evidenceCount', 'companyId', 'companyName', 'domain', 'country', 'industry', 'detailSummary'],
+            properties: {
+              eventId: { type: 'string', format: 'uuid' },
+              eventType: { type: 'string' },
+              sentiment: { type: 'string', enum: ['positive', 'negative'] },
+              sourceCategory: { type: 'string' },
+              occurredAt: { type: 'string', format: 'date-time', nullable: true },
+              evidenceCount: { type: 'integer' },
+              companyId: { type: 'string', format: 'uuid', nullable: true },
+              companyName: { type: 'string', nullable: true },
+              domain: { type: 'string', nullable: true },
+              country: { type: 'string', nullable: true },
+              industry: { type: 'string', nullable: true },
+              detailSummary: { type: 'string', nullable: true },
+            },
+          },
+        },
+      },
+    },
   },
 } as const;
 

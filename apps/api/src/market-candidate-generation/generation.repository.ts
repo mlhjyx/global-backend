@@ -18,6 +18,7 @@ import {
   generationCanonicalJson,
   invalidGenerationInput,
   type GenerationPrepareInput,
+  type GenerationPreviewInput,
   type GenerationBasisRows,
   type PreparedGenerationBasis,
 } from "./generation-basis";
@@ -259,6 +260,82 @@ export class MarketCandidateGenerationRepository {
       const row = await this.readInTransaction(tx, generationId);
       await this.company(tx, ctx, row.companyId);
       return row;
+    });
+  }
+  /** E-180：只读加载市场候选假设预览依据（允许包含未审批 NEEDS_REVIEW 事实，零落库写操作）。 */
+  async loadPreviewBasis(
+    ctx: RequestContext,
+    companyId: string,
+    selection: GenerationPreviewInput,
+  ): Promise<{
+    basis: PreparedGenerationBasis;
+    approvedClaimsCount: number;
+    unapprovedClaimsCount: number;
+  }> {
+    ctx = generationContext(ctx);
+    companyId = generationUuid(companyId);
+    return this.transaction(ctx.workspaceId, async (tx) => {
+      const company = await this.company(tx, ctx, companyId, false);
+      const where = { workspaceId: ctx.workspaceId, companyId };
+      const offerings = await tx.offering.findMany({
+        where: {
+          ...where,
+          ...(selection.offeringIds === undefined
+            ? {}
+            : { id: { in: selection.offeringIds } }),
+        },
+        select: offeringSelect,
+        orderBy: { id: "asc" },
+        take: 201,
+      });
+      const now = new Date();
+      const claims = await tx.claim.findMany({
+        where: {
+          ...where,
+          ...(selection.claimIds === undefined
+            ? {
+                status: { in: ["APPROVED", "NEEDS_REVIEW"] },
+                OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+              }
+            : { id: { in: selection.claimIds } }),
+        },
+        select: claimSelect,
+        orderBy: { id: "asc" },
+        take: 201,
+      });
+      if (
+        selection.offeringIds !== undefined &&
+        offerings.length !== selection.offeringIds.length
+      )
+        invalidGenerationInput();
+      if (
+        selection.claimIds !== undefined &&
+        claims.length !== selection.claimIds.length
+      )
+        invalidGenerationInput();
+      const documentReferenced = await documentReferencedClaimIds(
+        tx,
+        { workspaceId: ctx.workspaceId },
+        claims.map((claim) => claim.id),
+      );
+      const eligibleClaims =
+        selection.claimIds !== undefined
+          ? claims.filter((claim) => {
+              if (documentReferenced.has(claim.id)) invalidGenerationInput();
+              return true;
+            })
+          : claims.filter((claim) => !documentReferenced.has(claim.id));
+      const basis = buildGenerationBasis(
+        { workspaceId: ctx.workspaceId, companyId },
+        { company, offerings, claims: eligibleClaims },
+        now,
+        { allowUnapprovedPreview: true },
+      );
+      return {
+        basis,
+        approvedClaimsCount: eligibleClaims.filter((c) => c.status === "APPROVED").length,
+        unapprovedClaimsCount: eligibleClaims.filter((c) => c.status !== "APPROVED").length,
+      };
     });
   }
   private async selectedRows(
