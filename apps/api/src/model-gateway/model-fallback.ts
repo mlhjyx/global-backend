@@ -98,6 +98,11 @@ export function resolveCrossChannelFallbackModels(
     return options?.requireVendorWebSearch || options?.requireVision ? [] : ['gemini-3.8-flash'];
   }
 
+  // B2-2: 经 52 页同输入三方实测，contact.find_decision_makers 首选 gpt-6.2-sol、开跨通道备用 deepseek-flash。
+  if (taskId === 'contact.find_decision_makers' && primary === 'gpt-6.2-sol') {
+    return options?.requireVendorWebSearch || options?.requireVision ? [] : ['deepseek-flash'];
+  }
+
   const custom = parseEnvFallbackMap(env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV]);
   if (taskId === ACQUISITION_WEB_SEARCH_TASK) {
     return [...new Set([...(custom?.[primary] ?? []), ...ACQUISITION_WEB_SEARCH_MODELS])]

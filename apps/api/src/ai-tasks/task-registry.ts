@@ -62,6 +62,15 @@ const RETRIEVAL_MODEL = process.env.MODEL_RETRIEVAL_MODEL?.trim() || 'gpt-6.2-so
 const TAXONOMY_NORMALIZE_MODEL =
   process.env.MODEL_TAXONOMY_NORMALIZE_MODEL?.trim() || 'gpt-6.2-sol';
 /**
+ * 官网/社媒决策人抽取（contact.find_decision_makers，B2-2 定型）：
+ * 经 52 页同输入三方实测（质量优先），默认首选 gpt-6.2-sol（primaryAttemptTimeoutMs=90s、
+ * timeoutMs=120s），开启跨通道兜底时备用 deepseek-flash（见 model-fallback.ts）。
+ * 不跟随 MODEL_ACQUISITION_MODEL 变动，支持 MODEL_DECISION_MAKERS_MODEL 或
+ * MODEL_ACQUISITION_TASK_MODELS 单独覆盖。
+ */
+const DECISION_MAKERS_MODEL =
+  process.env.MODEL_DECISION_MAKERS_MODEL?.trim() || 'gpt-6.2-sol';
+/**
  * NAICS 官方原始码精修（taxonomy.refine_naics）只在 claude-opus-5-5 上完成过真实网关比对，
  * 默认用它；MODEL_TAXONOMY_NAICS_REFINE_MODEL 或 MODEL_ACQUISITION_TASK_MODELS 可单独覆盖本任务，
  * 不跟随 MODEL_ACQUISITION_MODEL（flash 档）变动，也不影响 taxonomy.normalize 的其他路由。
@@ -599,14 +608,14 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 15,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
-    primaryAttemptTimeoutMs: 30_000,
+    primaryAttemptTimeoutMs: 90_000,
     description:
       '从企业官网或公开档案页直接抽取具名决策人及其任职、业务范围、联系方式与公司级采购入口，全部字段必须忠实于页面原文、严禁编造或跨卡片拼接。' +
       '1) 人员按采购、技术选型、生产、质量、管理、销售优先排序，最多返回前 20 位最相关人员（严禁超过 25 人），德国 Impressum 法定 Geschäftsführer 优先；缺失字段直接省略，官网页不要重复填顶层 email/phone/evidence。' +
       '2) 任职状态 employment_status：current=明确隶属目标公司的现任员工/管理层/法定代表人（现任简历提及“Previously/曾任”等过往经历仍为 current；公司内部物料组如 Electronics Product Group/Purchasing Group 仍属本公司 current）；' +
       'historical=前任/已离任/退休/封闭过去任期（如 Ex/Former/Ancien/im Ruhestand/元…退任/2018-2023），或仅是带发布日期的任命/入职新闻稿无当前员工页佐证；' +
       'other_employer=第三方客户证言、合作方、集团或投资者关系页高管未证明直属目标子公司（例如履历描述跨集团 "within <X> Group" 而目标公司名非该集团），或法定代表由另一法人代理（如 represented by X GmbH / vertreten durch Y SE）；' +
-      'unknown=无法确认。employment_quote 摘抄该人本人卡片的最短连续原文（必须含本人姓名与职位，可一并涵盖该卡片内本人渠道；严禁跨卡拼接或用省略号）。' +
+      'unknown=无法确认。employment_quote 必须包含页面上这个人的全名，摘抄该人本人卡片的最短连续原文（同时含页面上的全名与职位，可一并涵盖该卡片内本人渠道；不要只写职位词或部门名，严禁跨卡拼接或用省略号）。' +
       '3) 每个渠道写入 channels[]：owner_scope 严格区分 personal（仅本人独有直达，职能箱如 purchasing.*/sales.*/info.* 归 department，多张卡片或页脚共用号码归 switchboard/hotline）/department/switchboard/hotline；' +
       '若 employment_quote 已同时含本人姓名与该渠道原始字符串可省略 channels[].quote，否则填同时含本人姓名与该渠道值的连续原文（禁止省略号拼接）；严禁把邻卡同事的电话/邮箱/LinkedIn 挂给本人；见 mailto-conflict 不要标 personal。' +
       '4) 页面明示时提取 business_scope、material_groups、location、languages、reports_to、appointed_at/departed_at/tenure_quote、company_entries（供应商注册门户/采购表单/供应商资质要求/招标公告/部门箱/总机/热线）与 page_updated_at/page_updated_quote。' +
@@ -623,7 +632,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
             description: '是否现任：current/historical/other_employer/unknown',
           }),
           employment_quote: boundedString(500, {
-            description: '本人卡片的最短连续原文（含姓名、职位及同卡本人渠道；禁止省略号）',
+            description: '必须包含页面上这个人的全名；摘抄本人卡片的最短连续原文（含全名、职位及同卡本人渠道；禁止省略号）',
           }),
           business_scope: boundedString(240, { description: '负责的业务范围原文' }),
           material_groups: boundedArray(10, boundedString(100)),
@@ -685,8 +694,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
       page_updated_at: boundedString(40, { description: '页面更新日期（仅页面明示时填写）' }),
       page_updated_quote: boundedString(240, { description: '含页面更新日期的连续原文片段' }),
     }, ['people']),
-    // flash 档，见 ACQUISITION_FLASH_TIER_MODEL。
-    model: acquisitionModel('contact.find_decision_makers', ACQUISITION_FLASH_TIER_MODEL),
+    // 首选 gpt-6.2-sol（90s/120s），开跨通道备用 deepseek-flash，见 DECISION_MAKERS_MODEL。
+    model: acquisitionModel('contact.find_decision_makers', DECISION_MAKERS_MODEL),
     acceptsModelSubstitute: true,
     risk: 'medium', // 涉及个人数据抽取，下游必须过合规门
     humanGate: false,

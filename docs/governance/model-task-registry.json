@@ -255,26 +255,29 @@
     },
     "contact.find_decision_makers": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "4251d29cfef767f9818802ed5e186c6897ceeabaad73f66724e1a2b6a0683108",
+      "promptTemplateHash": "79ca7949db895dfe2eac6166170e1d06f4b40525b475c09ca520675b590cd853",
       "promptSources": [
         "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
         "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
-      "routeTier": "flash",
+      "routeTier": "reasoning",
       "reasoningEffort": null,
       "timeoutMs": 120000,
-      "primaryAttemptTimeoutMs": 30000,
+      "primaryAttemptTimeoutMs": 90000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_DECISION_MAKERS_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
-      "registeredOnly": false
+      "registeredOnly": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     "discovery.extract_list": {
       "promptVersion": "prompt-v1",
@@ -1273,17 +1276,17 @@
       "code": "apps/api/src/discovery/providers/decision-maker.provider.ts",
       "purpose": "从目标公司 Impressum/团队/管理层/联系页抽具名人员、任职状态与原句、业务范围/物料组/地点/语言/汇报/任期、带归属与原文片段的渠道以及公司级采购入口",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_DECISION_MAKERS_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
-      "primaryAttemptTimeoutMs": 30000,
+      "primaryAttemptTimeoutMs": 90000,
       "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
@@ -1292,7 +1295,10 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "另受 L2 活动截止和模型并发限制。"
+      "timingNotes": "另受 L2 活动截止和模型并发限制。",
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 28,
@@ -1301,17 +1307,17 @@
       "code": "apps/api/src/discovery/providers/social-presence.provider.ts",
       "purpose": "从抓回的公开社媒/个人档案页抽取具名联系人归属、岗位与联系线索",
       "route": "registered",
-      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_ACQUISITION_MODEL",
+        "MODEL_DECISION_MAKERS_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
-      "primaryAttemptTimeoutMs": 30000,
+      "primaryAttemptTimeoutMs": 90000,
       "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
@@ -1320,7 +1326,10 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "另受 L2 活动截止和模型并发限制。"
+      "timingNotes": "另受 L2 活动截止和模型并发限制。",
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 29,

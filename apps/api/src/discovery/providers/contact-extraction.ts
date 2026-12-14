@@ -189,7 +189,7 @@ export async function extractPeopleFromPage(
         })}\n`
       : '';
   const websiteDirectInstructions = page.companyDomain
-    ? `官网抽取：严格遵守系统提示，最多返回前 20 人；官网页不要重复填顶层 email/phone/evidence，缺失字段省略。\n`
+    ? `官网抽取：严格遵守系统提示，最多返回前 20 人；每人 employment_quote 必须包含页面上这个人的全名（不要只抄职位）；官网页不要重复填顶层 email/phone/evidence，缺失字段省略。\n`
     : '';
   const extract = () => executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,
