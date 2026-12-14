@@ -22,7 +22,7 @@ export class RetryUnderstandingDto {
   @ApiPropertyOptional({
     format: 'uri',
     maxLength: 2048,
-    description: '更换官网重跑时传入新官网 URL（允许在 DRAFT 或 REVIEW 期更换，自动取消上一轮在途深度分析）',
+    description: '更换官网重跑时传入新官网 URL（适用于 DRAFT、REVIEW 或已核实停止的超时 ENRICHING 档案）',
   })
   @ValidateIf((_, value) => value !== undefined)
   @IsString()
