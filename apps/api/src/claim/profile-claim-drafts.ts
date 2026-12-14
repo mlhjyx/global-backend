@@ -84,7 +84,7 @@ export async function synthesizeProfileClaimDrafts(
   }
 
   const existing = await tx.claim.findMany({
-    where: { companyId: args.companyId, status: { not: 'REVOKED' } },
+    where: { companyId: args.companyId, status: { in: ['NEEDS_REVIEW', 'APPROVED'] } },
     select: { statement: true },
   });
   const seen = new Set(existing.map((row) => normalizeClaimDraftStatement(row.statement)));

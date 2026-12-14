@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -7,16 +13,33 @@ import { CreateCompanyDto } from './dto/create-company.dto';
 import { UpdateCompanyDto } from './dto/update-company.dto';
 import { assertPublicHttpUrl } from '../adapters/url-guard';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
+import { TemporalClient } from '../temporal/temporal.client';
+import { cancelTenantOrLegacyWorkflow } from '../temporal/tenant-workflow-id';
 import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
 import {
   buildProfileClaimDraftSpecs,
   synthesizeProfileClaimDrafts,
 } from '../claim/profile-claim-drafts';
 import { resolveIndustrySelection } from './industry-selection';
+import { readSelectionMarker } from './offering-selection';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
-import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
+import {
+  cancelRunningUnderstandingStageRuns,
+  FAST_OFFERING_SOURCE,
+  lockCompanyProfile,
+  normalizeWebsiteUrl,
+  readLatestDeepStageRun,
+  readLatestDeepStageStateByCompanies,
+  readUnderstandingState,
+  toCompanyDeepState,
+  upsertUnderstandingStageRunStarted,
+  type CompanyUnderstandingDeepState,
+} from './understanding-state';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
+type CompanyRowWithDeepState = CompanyRow & {
+  understandingDeepState?: CompanyUnderstandingDeepState;
+};
 
 function restoreCompany(value: unknown): CompanyRow | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -53,6 +76,7 @@ function idempotencyConflict(): ConflictException {
 export class CompanyService {
   constructor(
     private readonly prisma: PrismaService,
+    @Optional() private readonly temporal?: TemporalClient,
   ) {}
 
   /**
@@ -259,20 +283,30 @@ export class CompanyService {
       });
       const hasMore = rows.length > limit;
       const data = hasMore ? rows.slice(0, limit) : rows;
+      const deepStates = await readLatestDeepStageStateByCompanies(tx, ctx.workspaceId, data);
       return {
-        data,
+        data: data.map((row) => ({
+          ...row,
+          understandingDeepState: deepStates.get(row.id) ?? null,
+        })),
         nextCursor: hasMore ? data[data.length - 1].id : null,
         hasMore,
       };
     });
   }
 
-  async get(ctx: RequestContext, id: string) {
+  async get(ctx: RequestContext, id: string): Promise<CompanyRowWithDeepState> {
     // RLS confines findUnique to this workspace → cross-tenant reads return null → 404.
-    const company = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.companyProfile.findUnique({ where: { id } }),
-    );
-    if (!company || company.deletedAt) {
+    const company = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const row = await tx.companyProfile.findUnique({ where: { id } });
+      if (!row || row.deletedAt) return null;
+      const latestDeep = await readLatestDeepStageRun(tx, row);
+      return {
+        ...row,
+        understandingDeepState: toCompanyDeepState(latestDeep),
+      };
+    });
+    if (!company) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
     }
     return company;
@@ -505,18 +539,133 @@ export class CompanyService {
     });
   }
 
-  /** Queue another understanding attempt for a draft with a website. */
+  /**
+   * Queue another understanding attempt:
+   * - 默认 full：DRAFT 期启动/重试；若同网址深度分析正在看门狗窗口内运行，拦截返回 409 UNDERSTANDING_DEEP_IN_PROGRESS；
+   * - 传入新 website（DRAFT 或 REVIEW 期）：取消上一轮在途 stage_run 与 Temporal 工作流，清理上一站未勾选快抽产品并重跑；
+   * - 传入 stage='deep'：E1 阶段中继与工作流尚未接入两段式深度重试，先显式返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED，待 E2 放开。
+   */
   async retryUnderstanding(
     ctx: RequestContext,
     companyId: string,
     attemptId: string,
-  ): Promise<{ company: CompanyRow }> {
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    options?: { stage?: 'full' | 'deep'; website?: string },
+  ): Promise<{ company: CompanyRowWithDeepState }> {
+    const requestedStage = options?.stage ?? 'full';
+    // 1) E1 阶段 outbox-relay 与 understandingWorkflow 尚未识别 stage='deep'，必须先 fail-closed 拒绝，
+    //    避免把 REVIEW 打回 ENRICHING 或在 ACTIVE 上留下卡死的 deep=running 行；待 E2 接线后放开。
+    if (requestedStage === 'deep') {
+      throw new ConflictException({
+        error: {
+          code: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
+          message: '两段式后台深度分析工作流尚未开启，暂不支持单独重试深度阶段',
+        },
+      });
+    }
+
+    const requestedWebsite = options?.website?.trim() || undefined;
+    if (requestedWebsite !== undefined) {
+      await this.assertProfileWebsite(requestedWebsite);
+    }
+
+    const outcome = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
       if (!company || company.deletedAt) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
+
+      const latestDeep = await readLatestDeepStageRun(tx, company);
+      const currentNorm = normalizeWebsiteUrl(company.website);
+      const requestedNorm = normalizeWebsiteUrl(requestedWebsite);
+      const isWebsiteChanged = Boolean(requestedWebsite && requestedNorm !== currentNorm);
+
+      // 2) 深度分析中或 DRAFT 期更换官网重跑：取消旧任务、清理上一站未勾选快抽产品草稿、重置为 DRAFT
+      if (isWebsiteChanged && requestedWebsite) {
+        if (company.status !== 'REVIEW' && company.status !== 'DRAFT') {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_RETRY_NOT_ALLOWED',
+              message: '仅在 DRAFT 或 REVIEW 档案上允许更换官网重新分析',
+            },
+          });
+        }
+        if (company.status === 'DRAFT' && (await readUnderstandingState(tx, company)) === 'queued') {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_ALREADY_PENDING',
+              message: '理解已受理，请刷新预览或通过重算核验任务状态',
+            },
+          });
+        }
+
+        const { cancelledCommandIds } = await cancelRunningUnderstandingStageRuns(tx, {
+          workspaceId: ctx.workspaceId,
+          companyId: company.id,
+        });
+
+        // 清理上一站未经人工勾选的 source = 'understanding_fast' 产品草稿。
+        const fastOfferings = await tx.offering.findMany({
+          where: { companyId: company.id, source: FAST_OFFERING_SOURCE },
+          select: { id: true, attributes: true },
+        });
+        const removableIds = fastOfferings
+          .filter((row) => readSelectionMarker(row.attributes)?.selectedByUser !== true)
+          .map((row) => row.id);
+        if (removableIds.length > 0) {
+          await tx.offering.deleteMany({
+            where: { companyId: company.id, id: { in: removableIds } },
+          });
+        }
+
+        const updated = await tx.companyProfile.update({
+          where: { id: company.id },
+          data: {
+            website: requestedWebsite,
+            status: 'DRAFT',
+            understandingFailedAt: null,
+            understandingLastError: null,
+            understandingPartial: false,
+            version: { increment: 1 },
+          },
+        });
+        const event = await tx.outboxEvent.create({
+          data: {
+            workspaceId: ctx.workspaceId,
+            eventType: 'CompanyProfileCreated',
+            schemaVersion: CUSTOMER_COMMAND_VERSION,
+            aggregateType: 'CompanyProfile',
+            aggregateId: company.id,
+            payload: {
+              website: requestedWebsite,
+              attemptId,
+            },
+          },
+          select: { eventId: true },
+        });
+        await upsertUnderstandingStageRunStarted(tx, {
+          workspaceId: ctx.workspaceId,
+          companyId: company.id,
+          commandId: event.eventId,
+          website: requestedWebsite,
+          stage: 'fast',
+        });
+        return {
+          company: { ...updated, understandingDeepState: null },
+          cancelledCommandIds,
+        };
+      }
+
+      // 3) 同网址重复发起且后台深度分析在看门狗窗口内运行：直接 409 拦截
+      if (latestDeep && latestDeep.effectiveState === 'running') {
+        throw new ConflictException({
+          error: {
+            code: 'UNDERSTANDING_DEEP_IN_PROGRESS',
+            message: '官网深度分析正在进行中，无需重复发起',
+          },
+        });
+      }
+
       if (company.status !== 'DRAFT') {
         throw new ConflictException({
           error: {
@@ -564,8 +713,24 @@ export class CompanyService {
           version: { increment: 1 },
         },
       });
-      return { company: retried };
+      return {
+        company: { ...retried, understandingDeepState: toCompanyDeepState(latestDeep) },
+        cancelledCommandIds: [] as string[],
+      };
     });
+
+    if (outcome.cancelledCommandIds.length > 0 && this.temporal?.client?.workflow) {
+      for (const oldCommandId of outcome.cancelledCommandIds) {
+        await cancelTenantOrLegacyWorkflow(
+          this.temporal.client.workflow,
+          ctx.workspaceId,
+          'understanding',
+          oldCommandId,
+        ).catch(() => undefined);
+      }
+    }
+
+    return { company: outcome.company };
   }
 
   /** 结构化产品/服务（理解工作流抽取，带溯源）。company 不存在时 404。 */

@@ -627,6 +627,7 @@ model CompanyProfile {
 
   claimDocumentEvidence ClaimDocumentEvidence[]
   profileSuggestions CompanyProfileSuggestion[]
+  understandingStageRuns UnderstandingStageRun[]
 
   directoryScans DirectoryScanState[]
 
@@ -659,6 +660,45 @@ model CompanyProfileSuggestion {
 
   @@index([workspaceId, companyId, status, createdAt, id], map: "company_profile_suggestion_queue_idx")
   @@map("company_profile_suggestion")
+}
+
+enum UnderstandingStageKind {
+  fast
+  deep
+
+  @@map("understanding_stage_kind")
+}
+
+enum UnderstandingStageState {
+  running
+  completed
+  failed
+  cancelled
+
+  @@map("understanding_stage_state")
+}
+
+model UnderstandingStageRun {
+  id                  String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId         String                  @map("workspace_id") @db.Uuid
+  companyId           String                  @map("company_id") @db.Uuid
+  commandId           String                  @map("command_id") @db.Uuid
+  website             String
+  stage               UnderstandingStageKind
+  state               UnderstandingStageState @default(running)
+  errorCode           String?                 @map("error_code") @db.VarChar(120)
+  partialPages        Int                     @default(0) @map("partial_pages")
+  delta               Json?
+  supersededOfferings Json?                   @map("superseded_offerings")
+  startedAt           DateTime                @default(now()) @map("started_at") @db.Timestamptz(3)
+  finishedAt          DateTime?               @map("finished_at") @db.Timestamptz(3)
+  updatedAt           DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  company CompanyProfile @relation(fields: [companyId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction, map: "understanding_stage_run_company_fkey")
+
+  @@unique([companyId, commandId, stage], map: "understanding_stage_run_command_stage_key")
+  @@index([workspaceId, companyId, stage, startedAt(sort: Desc), id(sort: Desc)], map: "understanding_stage_run_company_latest_idx")
+  @@map("understanding_stage_run")
 }
 
 /// 卖家资料库文档（模块 02，Phase 2）：挂公司档案的原始资料。
