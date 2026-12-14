@@ -331,7 +331,7 @@ export function verifyAndRankSearchCandidates(
   rows: SearchCandidateRow[],
   limit: number,
   now: Date = new Date(),
-): VerifiedSearchResult[] {
+): Array<VerifiedSearchResult & { verifiedSubject?: string; attributes: SellerDocumentAttribute[] }> {
   const nowMs = now.getTime();
   const analyzed = rows
     .filter((row) => {
@@ -411,14 +411,16 @@ export function verifyAndRankSearchCandidates(
   const namedProductPattern = plan.namedProduct
     ? new RegExp(`(?<![A-Za-z0-9-])${plan.namedProduct.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![A-Za-z0-9-])`, 'iu')
     : null;
-  const verified: Array<VerifiedSearchResult & { id: string; attributes: SellerDocumentAttribute[] }> = [];
+  const verified: Array<VerifiedSearchResult & { id: string; verifiedSubject?: string; attributes: SellerDocumentAttribute[] }> = [];
   for (const cand of surviving) {
     let modelBonus = 0;
+    const matchedSubjects: string[] = [];
     if (plan.models.length > 0) {
       let best: 'exact' | 'series' | null = null;
       for (const reqM of plan.models) {
         for (const candM of cand.effectiveModels) {
           const res = modelMatches(reqM, candM, knownExactModels);
+          if (res && !matchedSubjects.includes(reqM.raw)) matchedSubjects.push(reqM.raw);
           if (res === 'exact') best = 'exact';
           else if (res === 'series' && best === null) best = 'series';
         }
@@ -465,7 +467,8 @@ export function verifyAndRankSearchCandidates(
       attributes = plan.attributes.filter((attribute) =>
         clauses.some((clause) => hasDocumentAttributeValue(clause, attribute)),
       );
-      if (attributes.length === 0) continue;
+      // A different chunk can supply the rest of a multipart answer (e.g. packaging).
+      // Require the recognized values across the set, not in every individual chunk.
     }
 
     const bodyForTerms = `${cand.row.text} ${cand.headingText}`;
@@ -478,7 +481,7 @@ export function verifyAndRankSearchCandidates(
     const cosine = Math.max(0, Math.min(1, 1 - cand.row.dist));
     const lexScore = Math.min(Math.max(cand.row.lexRank, 0), 1.5) * 0.3;
     const score = 0.7 * cosine + lexScore + modelBonus + stdBonus + verBonus + softTermBonus;
-    verified.push({ id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename, seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)), attributes });
+    verified.push({ verifiedSubject: matchedSubjects.join(', ') || undefined, id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename, seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)), attributes });
   }
   verified.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
   let hits = verified.slice(0, limit);
@@ -503,5 +506,5 @@ export function verifyAndRankSearchCandidates(
       return true;
     });
   }
-  return hits.map(({ id: _id, attributes: _attributes, ...result }) => result);
+  return hits.map(({ id: _id, ...result }) => result);
 }

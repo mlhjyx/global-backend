@@ -314,12 +314,12 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     return this.entityGraphRepo;
   }
 
-  async embedQueryText(text: string): Promise<EntityGraphQueryEmbedding | null> {
+  async embedQueryText(text: string, workspaceId?: string): Promise<EntityGraphQueryEmbedding | null> {
     if (!this.isEnabled() || !this.embeddings) return null;
     const trimmed = text.trim();
     if (!trimmed) return null;
     try {
-      const vec = await this.embeddings.embedQuery(trimmed, 'buyer_company', AbortSignal.timeout(5_000));
+      const vec = await this.embeddings.embedQuery(trimmed, 'buyer_company', AbortSignal.timeout(5_000), workspaceId);
       if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
         return null;
       }
@@ -373,6 +373,10 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         cooledDownCount: 0,
         degraded: false,
       };
+    }
+    if (query.question && query.queryEmbedding === undefined) {
+      const queryEmbedding = await this.embedQueryText(query.question.text, query.question.workspaceId);
+      return this.recallService.recallCandidates({ ...query, queryEmbedding });
     }
     return this.recallService.recallCandidates(query);
   }

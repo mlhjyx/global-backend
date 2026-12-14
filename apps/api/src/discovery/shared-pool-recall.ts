@@ -1,3 +1,4 @@
+import { evidenceWindow, selectAnswerEvidence, type RetrievalQuestion } from '../ai-tasks/retrieval-answerability';
 import { directProductTerms, productFamilyVerificationTerms, type ProductIntent } from './product-intent';
 import { assessSharedPoolEvidence, sharedFactCurrent } from './shared-pool-evidence';
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
@@ -32,6 +33,8 @@ const EMPTY_COOLDOWN: DomainCooldownStatus = Object.freeze({
 });
 
 export interface SharedPoolRecallQuery {
+  /** Explicit knowledge question only. ICP discovery ranks leads that can still need verification. */
+  readonly question?: RetrievalQuestion;
   readonly countries?: readonly string[];
   readonly tradeRoles?: readonly ObjectiveTradeRole[];
   readonly excludedTradeRoles?: readonly ObjectiveTradeRole[];
@@ -185,6 +188,7 @@ export function rankSharedPoolCandidates(input: {
     const { fact, similarityScore } = row;
     const evidence = assessSharedPoolEvidence(fact, { ...input.query, nowMs });
     if (evidence.productMatch === 'none') continue;
+    if (input.query.question && (!evidence.current || evidence.marketNeedsVerification || evidence.productMatch !== 'direct')) continue;
     const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
     const cooldown = input.cooldownByDomain.get(fact.domain) ?? EMPTY_COOLDOWN;
     if (cooldown.cooledDown) cooledDownCount += 1;
@@ -272,9 +276,16 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
   async recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult> {
     const nowMs = query.nowMs ?? Date.now();
     const limit = Math.min(MAX_RECALL_LIMIT, Math.max(1, query.limit ?? DEFAULT_RECALL_LIMIT));
+    const window = query.question ? evidenceWindow(limit) : limit;
+    const vector = query.queryEmbedding?.vector;
+    if (query.question && (!vector || vector.length !== 1024 ||
+        !vector.every((v) => Number.isFinite(v) && Math.abs(v) <= 65504) ||
+        !vector.some((v) => Math.abs(v) > 2 ** -25))) {
+      return { candidates: [], totalScanned: 0, hotCount: 0, warmCount: 0, coldCount: 0, cooledDownCount: 0, degraded: true };
+    }
     const familyTerms = productFamilyVerificationTerms(query.productIntent);
     // Over-fetch slightly so down-ranked/excluded crowded domains still yield full target limit.
-    const scanLimit = Math.min(MAX_RECALL_LIMIT, Math.max(limit, Math.ceil(limit * 1.5)));
+    const scanLimit = Math.min(MAX_RECALL_LIMIT, Math.max(window, Math.ceil(window * 1.5)));
 
     const filter: EntityGraphRecallFilter = {
       countries: query.countries,
@@ -339,7 +350,21 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
       }
     }
 
-    const result = rankSharedPoolCandidates({ rows, cooldownByDomain, query: { ...query, limit }, nowMs });
+    const result = rankSharedPoolCandidates({ rows, cooldownByDomain, query: { ...query, limit: window }, nowMs });
+    if (query.question) {
+      const candidates = await selectAnswerEvidence(
+        query.question, 'company', result.candidates,
+        ({ profile: p }) => ({
+          title: p.legalName ?? p.domain,
+          text: JSON.stringify({
+            country: p.country, role: p.tradeRole, summary: p.summary, products: p.productTags,
+            applications: p.applicationSegments, certifications: p.certifications,
+            brands: p.partnerBrands, markets: p.endMarkets,
+          }),
+        }),
+      );
+      return { ...result, candidates: candidates?.slice(0, limit) ?? [], degraded: cooldownDegraded || candidates === null };
+    }
     return cooldownDegraded ? { ...result, degraded: true } : result;
   }
 }
