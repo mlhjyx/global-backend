@@ -280,11 +280,15 @@ export class ClaimService {
     for (const dto of dtos) {
       const ds = dto.documentSource;
       const isCurrentDoc = ds?.status === 'CURRENT' && Boolean(ds.documentId);
+      const isUnavailableDoc = ds?.status === 'UNAVAILABLE';
       let groupKey: string;
       let label: string;
       let documentId: string | null = null;
       let documentFilename: string | null = null;
-      if (groupBy === 'page') {
+      if (isUnavailableDoc) {
+        groupKey = 'unavailable-document';
+        label = '来源已更新，需重新核对';
+      } else if (groupBy === 'page') {
         if (isCurrentDoc && ds?.pageNumber != null) {
           documentId = ds.documentId;
           documentFilename = ds.documentFilename ?? null;
@@ -401,7 +405,13 @@ export class ClaimService {
    * Human Gate (PRD KNW-003): only NEEDS_REVIEW claims can be approved/rejected.
    * Optimistic-locked; approval appends a ClaimApproved event.
    */
-  async transition(ctx: RequestContext, claimId: string, target: ClaimTarget, expectedVersion?: number) {
+  async transition(
+    ctx: RequestContext,
+    claimId: string,
+    target: ClaimTarget,
+    expectedVersion?: number,
+    options?: { visualReviewConfirmed?: boolean },
+  ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const existing = await tx.claim.findFirst({
         where: { id: claimId, workspaceId: ctx.workspaceId },
@@ -603,6 +613,7 @@ export class ClaimService {
               ...(documentDependency === null
                 ? {}
                 : { documentReferenceId: documentDependency.referenceId, documentBindingHash: documentDependency.bindingHash }),
+              ...(options?.visualReviewConfirmed === true ? { visualReviewConfirmed: true } : {}),
             },
           },
         });

@@ -15,7 +15,6 @@ import { chunkMarkdown, formatDocPageMarker } from '../common/chunker';
 import type { CatalogOutput, CatalogPage } from '../common/catalog-page';
 import { getTask } from '../ai-tasks/task-registry';
 import {
-  documentCommand,
   isTransientPageFailureReason,
   withDocument,
   newMetrics,
@@ -32,6 +31,7 @@ import {
   mergeCatalogMeta,
   readCatalogPageCache,
   readStageCatalogData,
+  reconcileIncrementalCatalogDrafts,
   type CatalogDraftSpec,
   type CatalogMetaSummary,
   type CatalogPageCacheEntry,
@@ -71,6 +71,8 @@ const WORKER_DOC_CACHE_TTL_MS = 60 * 60_000;
 const SPARSE_TEXT_LAYER_CHARS = 40;
 export const PRIORITY_PDF_PAGES = 15;
 export const DEFAULT_TRANSIENT_RECOVERY_DELAY_SECONDS = 600;
+/** 读取过程中逐页落盘的页缓存检查点哨兵序号（不占用 0..N-1 有效分块，不进检索，提交成功后清除）。 */
+export const CATALOG_PAGE_CACHE_CHECKPOINT_SEQ = -1_000_000;
 
 export function resolveTransientRecoveryDelaySeconds(
   env: NodeJS.ProcessEnv = process.env,
@@ -202,7 +204,10 @@ export interface SellerDocumentTailPagesInput extends SellerDocumentIngestInput 
   totalPages?: number;
 }
 export interface SellerDocumentRecoveryInput extends SellerDocumentIngestInput {
+  delaySeconds?: number;
   expectedRunId?: string;
+  expectedParseRevision?: number;
+  preclaimedLeaseToken?: string;
 }
 export interface SellerDocumentActivityDeps {
   prisma: PrismaService;
@@ -526,11 +531,56 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
   ): Promise<Map<string, CatalogPageCacheEntry>> {
     const existingChunks = await deps.prisma.withWorkspace(workspaceId, (tx) =>
       tx.sellerDocumentChunk.findMany({
-        where: { workspaceId, documentId, seq: { gte: 0 } },
+        where: {
+          workspaceId,
+          documentId,
+          OR: [{ seq: { gte: 0 } }, { seq: CATALOG_PAGE_CACHE_CHECKPOINT_SEQ }],
+        },
         select: { meta: true },
       }),
     );
     return readCatalogPageCache(existingChunks, promptVersion);
+  }
+  async function isDocumentAlive(workspaceId: string, documentId: string): Promise<boolean> {
+    const row = await deps.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.sellerDocument.findFirst({
+        where: { id: documentId, workspaceId, deletedAt: null },
+        select: { id: true },
+      }),
+    );
+    return row !== null;
+  }
+  async function upsertDocumentPageCacheCheckpoint(
+    workspaceId: string,
+    documentId: string,
+    promptVersion: string,
+    entriesBySha: ReadonlyMap<string, CatalogPageCacheEntry>,
+  ): Promise<boolean> {
+    const chunk = buildCatalogPageCacheChunk({
+      pages: [],
+      preservedEntries: entriesBySha,
+      promptVersion,
+      seq: CATALOG_PAGE_CACHE_CHECKPOINT_SEQ,
+    });
+    if (!chunk) return true;
+    return deps.prisma.withWorkspace(workspaceId, async (tx) => {
+      const alive = await tx.sellerDocument.findFirst({
+        where: { id: documentId, workspaceId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!alive) return false;
+      await tx.$executeRaw(Prisma.sql`
+        INSERT INTO "seller_document_chunk"
+          ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+        VALUES
+          (${randomUUID()}::uuid, ${workspaceId}::uuid, ${documentId}::uuid,
+           ${CATALOG_PAGE_CACHE_CHECKPOINT_SEQ}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+           NULL, NULL, NULL)
+        ON CONFLICT ("document_id", "seq")
+        DO UPDATE SET "text" = EXCLUDED."text", "meta" = EXCLUDED."meta"
+      `);
+      return true;
+    });
   }
   const MAX_ARCHIVED_CHUNKS_PER_DOC = 500;
   /**
@@ -578,6 +628,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
 
     // 1) 保留仍被 APPROVED 事实引用的既有负数存档块（原样不动，不占用 0..N-1 编号）
     for (const row of existingRows) {
+      if (row.seq === CATALOG_PAGE_CACHE_CHECKPOINT_SEQ) continue;
       if (row.seq < 0 && isArchivedSellerDocumentChunk(row.meta)) {
         if (row.seq < minNegSeq) minNegSeq = row.seq;
         const rev = archivedSellerDocumentChunkParseRevision(row.meta);
@@ -661,6 +712,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     pageCache?: ReadonlyMap<string, CatalogOutput>,
     extra?: {
       runKey?: string;
+      promptVersion?: string;
+      priorCacheEntries?: ReadonlyMap<string, CatalogPageCacheEntry>;
       priorPagePreviews?: readonly CatalogPagePreview[];
       priorStoredPageImages?: readonly number[];
       priorStoredPageImageBytes?: number;
@@ -754,11 +807,22 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       const rangeStart = extra?.onlyPages?.length ? Math.min(...extra.onlyPages) : start;
       const rangeEnd = extra?.onlyPages?.length ? Math.max(...extra.onlyPages) : parsedPages;
 
+      const promptVersion = extra?.promptVersion ?? getTask('seller_document.analyze')?.promptVersion ?? 'prompt-v4';
+      const liveCacheEntries = new Map<string, CatalogPageCacheEntry>(extra?.priorCacheEntries ?? []);
+      let docDeletedMidRead = false;
+      let progressChain = Promise.resolve();
+
       const persistPageImage = async (info: { page: number; sha256: string; bytes: Buffer }): Promise<void> => {
+        if (docDeletedMidRead) return;
         if (typeof deps.storage.putCanonicalObject !== 'function') return;
         if (storedPageImageSet.has(info.page)) return;
         if (pageImagesTruncated || storedPageImageBytes >= maxPageImagesTotalBytes) {
           pageImagesTruncated = true;
+          return;
+        }
+        const aliveBefore = await isDocumentAlive(input.workspaceId, input.documentId).catch(() => false);
+        if (!aliveBefore) {
+          docDeletedMidRead = true;
           return;
         }
         let uploadBytes = info.bytes;
@@ -778,6 +842,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         const imgKey = sellerDocumentPageImageKey(input.workspaceId, input.companyId, input.documentId, info.page);
         await deps.storage.putCanonicalObject(imgKey, uploadBytes, 'image/jpeg');
+        const aliveAfter = await isDocumentAlive(input.workspaceId, input.documentId).catch(() => false);
+        if (!aliveAfter) {
+          docDeletedMidRead = true;
+          await deps.storage.delete(imgKey).catch(() => undefined);
+          return;
+        }
         storedPageImageSet.add(info.page);
         storedPageImageBytes += uploadBytes.byteLength;
       };
@@ -788,71 +858,95 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         ...(extra?.onlyPages?.length ? { onlyPages: extra.onlyPages } : {}),
         ...(pageCache && pageCache.size > 0 ? { pageCache } : {}),
         onPageRendered: persistPageImage,
-        progress: async (pageNo, outcome) => {
-          if (outcome?.ok && outcome.catalogPage) {
-            completedPageSet.add(pageNo);
-            pagePreviewMap.set(
-              pageNo,
-              buildCatalogPagePreview(outcome.catalogPage, { hasImage: storedPageImageSet.has(pageNo) }),
-            );
-          } else if (outcome?.ok) {
-            completedPageSet.add(pageNo);
-          } else if (outcome && !outcome.ok) {
-            completedPageSet.delete(pageNo);
-            pagePreviewMap.set(pageNo, {
-              page: pageNo,
-              topic: `第 ${pageNo} 页读取未完成`,
-              hasTextLayer: true,
-              productsCount: 0,
-              factsCount: 0,
-              sampleModels: [],
-              sampleFacts: [],
-              ...(storedPageImageSet.has(pageNo) ? { hasImage: true } : {}),
-              status: 'failed',
-              failureReason: outcome.failureReason ?? metrics.pageFailures[pageNo] ?? 'read_failed',
-            });
-          }
-          const completed = completedPageSet.size;
-          const sortedPreviews = [...pagePreviewMap.values()].sort((a, b) => a.page - b.page);
-          const sortedStoredImages = [...storedPageImageSet].sort((a, b) => a - b);
-          const progressPatch = {
-            totalPages,
-            completedPages: completed,
-            failedPages: [...new Set(metrics.failedPages)].sort((a, b) => a - b),
-            pageFailures: metrics.pageFailures,
-            pagePreviews: sortedPreviews,
-            storedPageImages: sortedStoredImages,
-            storedPageImageBytes,
-            pageImagesTruncated,
-            fullParsePending: true,
-          };
-          if (!lease) {
-            await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-              tx.$executeRaw(Prisma.sql`
-                UPDATE seller_document SET
-                  lease_until = now() + interval '10 minutes',
-                  parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) || ${JSON.stringify(progressPatch)}::jsonb,
-                  updated_at = now()
-                WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
-                  AND company_id = ${input.companyId}::uuid AND status = 'ready' AND deleted_at IS NULL
-              `),
-            );
-            return;
-          }
-          await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-            tx.$executeRaw(Prisma.sql`
-              UPDATE seller_document SET
-                parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) || ${JSON.stringify({
-                  ...progressPatch,
-                  ...compactMetricsForMeta(metrics),
-                })}::jsonb,
-                updated_at = now()
-              WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
-                AND lease_token = ${lease} AND status = 'processing'
-            `),
-          );
+        progress: (pageNo, outcome) => {
+          progressChain = progressChain
+            .then(async () => {
+              if (docDeletedMidRead) return;
+              if (outcome?.ok && outcome.catalogPage) {
+                completedPageSet.add(pageNo);
+                pagePreviewMap.set(
+                  pageNo,
+                  buildCatalogPagePreview(outcome.catalogPage, { hasImage: storedPageImageSet.has(pageNo) }),
+                );
+                const cp = outcome.catalogPage;
+                if (cp.sha256 && /^[0-9a-f]{64}$/u.test(cp.sha256) && cp.topic?.trim() && !liveCacheEntries.has(cp.sha256)) {
+                  const { page: pno, sha256: psha, layer: _l, ...output } = cp;
+                  liveCacheEntries.set(psha, { page: pno, sha256: psha, output });
+                  const stillAlive = await upsertDocumentPageCacheCheckpoint(
+                    input.workspaceId,
+                    input.documentId,
+                    promptVersion,
+                    liveCacheEntries,
+                  ).catch(() => true);
+                  if (!stillAlive) {
+                    docDeletedMidRead = true;
+                    return;
+                  }
+                }
+              } else if (outcome?.ok) {
+                completedPageSet.add(pageNo);
+              } else if (outcome && !outcome.ok) {
+                completedPageSet.delete(pageNo);
+                pagePreviewMap.set(pageNo, {
+                  page: pageNo,
+                  topic: `第 ${pageNo} 页读取未完成`,
+                  hasTextLayer: true,
+                  productsCount: 0,
+                  factsCount: 0,
+                  sampleModels: [],
+                  sampleFacts: [],
+                  ...(storedPageImageSet.has(pageNo) ? { hasImage: true } : {}),
+                  status: 'failed',
+                  failureReason: outcome.failureReason ?? metrics.pageFailures[pageNo] ?? 'read_failed',
+                });
+              }
+              const completed = completedPageSet.size;
+              const sortedPreviews = [...pagePreviewMap.values()].sort((a, b) => a.page - b.page);
+              const sortedStoredImages = [...storedPageImageSet].sort((a, b) => a - b);
+              const progressPatch = {
+                totalPages,
+                completedPages: completed,
+                failedPages: [...new Set(metrics.failedPages)].sort((a, b) => a - b),
+                pageFailures: metrics.pageFailures,
+                pagePreviews: sortedPreviews,
+                storedPageImages: sortedStoredImages,
+                storedPageImageBytes,
+                pageImagesTruncated,
+                fullParsePending: true,
+              };
+              if (!lease) {
+                const updatedCount = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+                  tx.$executeRaw(Prisma.sql`
+                    UPDATE seller_document SET
+                      lease_until = now() + interval '10 minutes',
+                      parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) || ${JSON.stringify(progressPatch)}::jsonb,
+                      updated_at = now()
+                    WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
+                      AND company_id = ${input.companyId}::uuid AND status = 'ready' AND deleted_at IS NULL
+                  `),
+                );
+                if (Number(updatedCount) === 0) docDeletedMidRead = true;
+                return;
+              }
+              const updatedCount = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+                tx.$executeRaw(Prisma.sql`
+                  UPDATE seller_document SET
+                    parsed_meta = COALESCE(parsed_meta, '{}'::jsonb) || ${JSON.stringify({
+                      ...progressPatch,
+                      ...compactMetricsForMeta(metrics),
+                    })}::jsonb,
+                    updated_at = now()
+                  WHERE id = ${input.documentId}::uuid AND workspace_id = ${input.workspaceId}::uuid
+                    AND lease_token = ${lease} AND status = 'processing' AND deleted_at IS NULL
+                `),
+              );
+              if (Number(updatedCount) === 0) docDeletedMidRead = true;
+            })
+            .catch(() => undefined);
+          return progressChain;
         },
       });
+      await progressChain;
       const tailPagesPending = extra?.onlyPages?.length ? false : parsedPages < totalPages;
       keepFile = Boolean(extra?.keepLocalFileIfTailPending && tailPagesPending);
       return {
@@ -1160,6 +1254,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       hasTransientFailedPages?: boolean;
       transientRecoveryDelaySeconds?: number;
       expectedRunId?: string;
+      expectedParseRevision?: number;
     }> {
       const activity = currentActivityContext();
       const signal = activity?.cancellationSignal;
@@ -1228,6 +1323,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             pageCacheMap,
             {
               runKey: runId,
+              promptVersion,
+              priorCacheEntries,
               keepLocalFileIfTailPending: true,
             },
           );
@@ -1338,6 +1435,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           pageImagesTruncated: parsed.pageImagesTruncated,
           autoRecoveryPending: transientFailedPages.length > 0,
           autoRecoveryAt,
+          recoveryInProgress: false,
           visionUsed: metrics.visionPages.length > 0 || metrics.cachedVisionPages.length > 0,
           completedPages: completedCount,
           started,
@@ -1390,6 +1488,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                    NULL, NULL, NULL)
               `);
             }
+            await tx.sellerDocumentChunk.deleteMany({
+              where: {
+                workspaceId: input.workspaceId,
+                documentId: input.documentId,
+                seq: CATALOG_PAGE_CACHE_CHECKPOINT_SEQ,
+              },
+            });
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
               UPDATE "seller_document"
               SET "status" = 'ready',
@@ -1505,6 +1610,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 hasTransientFailedPages: true,
                 transientRecoveryDelaySeconds,
                 expectedRunId: runId,
+                expectedParseRevision: published.parseRevision,
               }
             : {}),
         };
@@ -1539,6 +1645,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       hasTransientFailedPages?: boolean;
       transientRecoveryDelaySeconds?: number;
       expectedRunId?: string;
+      expectedParseRevision?: number;
     }> {
       const activity = currentActivityContext();
       const signal = activity?.cancellationSignal;
@@ -1668,6 +1775,8 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           pageCacheMap,
           {
             runKey: effectiveRunId,
+            promptVersion,
+            priorCacheEntries,
             priorPagePreviews,
             priorStoredPageImages,
             priorStoredPageImageBytes,
@@ -1823,6 +1932,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               pageImagesTruncated: segment.pageImagesTruncated,
               autoRecoveryPending: transientFailedPages.length > 0,
               autoRecoveryAt,
+              recoveryInProgress: false,
               started,
               segmentRunId: effectiveRunId,
               draftFailure: true,
@@ -1862,6 +1972,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                    NULL, NULL, NULL)
               `);
             }
+            await tx.sellerDocumentChunk.deleteMany({
+              where: {
+                workspaceId: input.workspaceId,
+                documentId: input.documentId,
+                seq: CATALOG_PAGE_CACHE_CHECKPOINT_SEQ,
+              },
+            });
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
               UPDATE "seller_document"
               SET "chunk_count" = ${nextChunkCount},
@@ -1997,6 +2114,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 hasTransientFailedPages: true,
                 transientRecoveryDelaySeconds,
                 expectedRunId: effectiveRunId,
+                expectedParseRevision: persistedTail.parseRevision,
               }
             : {}),
         };
@@ -2108,8 +2226,11 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       }
     },
     /**
-     * 瞬时失败页延时自动恢复：仅重读因 5xx/504/429/timeout/queue_timeout 失败的页；
-     * 已成功页直接复用 (pageImageSha256, promptVersion) 缓存，不重复调视觉模型付费。
+     * 失败页增量补读（延时自动恢复与管理员手动「重读失败页」共用）：
+     * - 仅重读失败页，追加新分块与新待审，绝不删除已有分块、不升 parse_revision、不碰 #1462 负数存档分块；
+     * - 通过行锁原子抢占租约确保「自动重读与手动重读同时触发」至多执行一次、零重复付费；
+     * - 每读完一页即写页缓存检查点（Temporal 重试零重复付费），写入页图前/后校验未软删；
+     * - 新待审与已有 NEEDS_REVIEW / APPROVED 事实按产品或事实去重，同型号数值冲突照常标注 `[冲突待核]`。
      */
     async recoverTransientFailedPages(input: SellerDocumentRecoveryInput): Promise<{
       documentId: string;
@@ -2120,7 +2241,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     }> {
       const activity = currentActivityContext();
       const signal = activity?.cancellationSignal;
-      let stage = 'recovery_load';
+      let stage = 'recovery_claim';
       const pulse = (nextStage: string) => {
         stage = nextStage;
         activity?.heartbeat({ documentId: input.documentId, stage });
@@ -2129,70 +2250,206 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         ? setInterval(() => activity.heartbeat({ documentId: input.documentId, stage }), HEARTBEAT_INTERVAL_MS)
         : undefined;
       heartbeatTimer?.unref();
+      let activeLeaseToken: string | undefined;
+      let recoveryLeaseRenewal: ReturnType<typeof setInterval> | undefined;
+      const releaseRecoveryLease = async (clearAutoPending: boolean) => {
+        if (!activeLeaseToken) return;
+        const token = activeLeaseToken;
+        activeLeaseToken = undefined;
+        const patch = clearAutoPending
+          ? { recoveryInProgress: false, autoRecoveryPending: false, autoRecoveryAt: null }
+          : { recoveryInProgress: false };
+        await deps.prisma
+          .withWorkspace(input.workspaceId, (tx) =>
+            tx.$executeRaw(Prisma.sql`
+              UPDATE "seller_document"
+              SET "lease_token" = NULL,
+                  "lease_until" = NULL,
+                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb,
+                  "updated_at" = now()
+              WHERE "id" = ${input.documentId}::uuid
+                AND "workspace_id" = ${input.workspaceId}::uuid
+                AND "lease_token" = ${token}
+            `),
+          )
+          .catch(() => undefined);
+      };
+
       try {
-        const doc = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-          tx.sellerDocument.findFirst({
-            where: {
-              id: input.documentId,
-              companyId: input.companyId,
-              deletedAt: null,
-              status: 'ready',
+        // 1) 行锁原子抢占租约：保证自动重读与手动重读并发时严格互斥（只执行一次，零重复付费）
+        const claimed = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+          const locked = await tx.$queryRaw<
+            Array<{
+              filename: string;
+              object_key: string;
+              mime: string;
+              uploaded_by: string | null;
+              parse_revision: number | null;
+              chunk_count: number;
+              parsed_meta: unknown;
+              lease_token: string | null;
+              lease_until: Date | null;
+            }>
+          >(Prisma.sql`
+            SELECT "filename", "object_key", "mime", "uploaded_by", "parse_revision",
+                   "chunk_count", "parsed_meta", "lease_token", "lease_until"
+            FROM "seller_document"
+            WHERE "id" = ${input.documentId}::uuid
+              AND "workspace_id" = ${input.workspaceId}::uuid
+              AND "company_id" = ${input.companyId}::uuid
+              AND "deleted_at" IS NULL
+              AND "status" = 'ready'
+            FOR UPDATE
+          `);
+          if (locked.length !== 1) return { skipped: true as const };
+          const cur = locked[0]!;
+          if (cur.mime !== 'application/pdf') return { skipped: true as const };
+
+          const previous =
+            cur.parsed_meta && typeof cur.parsed_meta === 'object' && !Array.isArray(cur.parsed_meta)
+              ? (cur.parsed_meta as Record<string, unknown>)
+              : {};
+          const prevFailures =
+            previous.pageFailures && typeof previous.pageFailures === 'object' && !Array.isArray(previous.pageFailures)
+              ? (previous.pageFailures as Record<string, string>)
+              : {};
+          const prevFailedPages = [
+            ...new Set(
+              ['failedPages', 'failedExtractionPages', 'skippedExtractionPages'].flatMap((key) =>
+                Array.isArray(previous[key])
+                  ? (previous[key] as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n))
+                  : [],
+              ),
+            ),
+          ].sort((a, b) => a - b);
+
+          if (
+            typeof input.expectedParseRevision === 'number' &&
+            cur.parse_revision !== input.expectedParseRevision
+          ) {
+            return { skipped: true as const };
+          }
+
+          const now = Date.now();
+          let tokenToHold: string;
+          let targetPages: number[];
+
+          if (input.preclaimedLeaseToken) {
+            const holdsSameToken = cur.lease_token === input.preclaimedLeaseToken;
+            const retryAfterExpiry =
+              previous.recoveryInProgress === true && (!cur.lease_until || cur.lease_until.getTime() <= now);
+            if (!holdsSameToken && !retryAfterExpiry) {
+              return { skipped: true as const };
+            }
+            targetPages = prevFailedPages;
+            tokenToHold = input.preclaimedLeaseToken;
+            if (targetPages.length === 0) {
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE "seller_document"
+                SET "lease_token" = NULL,
+                    "lease_until" = NULL,
+                    "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"recoveryInProgress":false,"autoRecoveryPending":false,"autoRecoveryAt":null}'::jsonb,
+                    "updated_at" = now()
+                WHERE "id" = ${input.documentId}::uuid
+                  AND "workspace_id" = ${input.workspaceId}::uuid
+              `);
+              return { skipped: true as const, remainingFailedPages: [] as number[] };
+            }
+          } else {
+            // 自动重读：若已被手动处理、正在运行或版本/runId 已变更，直接让位退出
+            if (previous.autoRecoveryPending !== true) return { skipped: true as const };
+            if (previous.recoveryInProgress === true || previous.fullParsePending === true) {
+              return { skipped: true as const };
+            }
+            if (input.expectedRunId && previous.segmentRunId && previous.segmentRunId !== input.expectedRunId) {
+              return { skipped: true as const };
+            }
+            if (cur.lease_until && cur.lease_until.getTime() > now) {
+              return { skipped: true as const };
+            }
+            targetPages = prevFailedPages.filter((p) => isTransientPageFailureReason(prevFailures[String(p)]));
+            if (targetPages.length === 0) {
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE "seller_document"
+                SET "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"autoRecoveryPending":false,"autoRecoveryAt":null}'::jsonb,
+                    "updated_at" = now()
+                WHERE "id" = ${input.documentId}::uuid
+                  AND "workspace_id" = ${input.workspaceId}::uuid
+              `);
+              return { skipped: true as const, remainingFailedPages: prevFailedPages };
+            }
+            tokenToHold = randomUUID();
+          }
+
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE "seller_document"
+            SET "lease_token" = ${tokenToHold},
+                "lease_until" = now() + interval '10 minutes',
+                "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"recoveryInProgress":true,"autoRecoveryPending":false,"autoRecoveryAt":null}'::jsonb,
+                "updated_at" = now()
+            WHERE "id" = ${input.documentId}::uuid
+              AND "workspace_id" = ${input.workspaceId}::uuid
+              AND "status" = 'ready'
+              AND "deleted_at" IS NULL
+          `);
+
+          return {
+            skipped: false as const,
+            leaseToken: tokenToHold,
+            targetPages,
+            prevFailedPages,
+            prevFailures,
+            previous,
+            doc: {
+              filename: cur.filename,
+              objectKey: cur.object_key,
+              uploadedBy: cur.uploaded_by,
+              parseRevision: cur.parse_revision,
+              chunkCount: cur.chunk_count,
             },
-            select: {
-              filename: true,
-              objectKey: true,
-              mime: true,
-              uploadedBy: true,
-              parseRevision: true,
-              chunkCount: true,
-              parsedMeta: true,
-              leaseUntil: true,
-            },
-          }),
-        );
-        if (!doc || doc.mime !== 'application/pdf') {
-          return { documentId: input.documentId, attemptedPages: [], recoveredPages: [], remainingFailedPages: [], skipped: true };
-        }
-        const previous =
-          doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
-            ? (doc.parsedMeta as Record<string, unknown>)
-            : {};
-        // Skip cleanly if user already manually re-parsed or another run superseded this one
-        if (previous.autoRecoveryPending !== true) {
-          return { documentId: input.documentId, attemptedPages: [], recoveredPages: [], remainingFailedPages: [], skipped: true };
-        }
-        if (input.expectedRunId && previous.segmentRunId && previous.segmentRunId !== input.expectedRunId) {
-          return { documentId: input.documentId, attemptedPages: [], recoveredPages: [], remainingFailedPages: [], skipped: true };
-        }
-        if (doc.leaseUntil && doc.leaseUntil.getTime() > Date.now()) {
-          return { documentId: input.documentId, attemptedPages: [], recoveredPages: [], remainingFailedPages: [], skipped: true };
-        }
-        const prevFailures =
-          previous.pageFailures && typeof previous.pageFailures === 'object' && !Array.isArray(previous.pageFailures)
-            ? (previous.pageFailures as Record<string, string>)
-            : {};
-        const prevFailedPages = Array.isArray(previous.failedPages)
-          ? [...new Set((previous.failedPages as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n)))].sort(
-              (a, b) => a - b,
-            )
-          : [];
-        const transientPages = prevFailedPages.filter((p) => isTransientPageFailureReason(prevFailures[String(p)]));
-        if (transientPages.length === 0) {
-          await updateParsedMeta(input, { autoRecoveryPending: false, autoRecoveryAt: null });
+          };
+        });
+
+        if (claimed.skipped) {
           return {
             documentId: input.documentId,
             attemptedPages: [],
             recoveredPages: [],
-            remainingFailedPages: prevFailedPages,
+            remainingFailedPages: claimed.remainingFailedPages ?? [],
             skipped: true,
           };
         }
 
+        activeLeaseToken = claimed.leaseToken;
+        recoveryLeaseRenewal = activity
+          ? setInterval(() => {
+              if (activeLeaseToken && !signal?.aborted) {
+                const token = activeLeaseToken;
+                void deps.prisma
+                  .withWorkspace(input.workspaceId, (tx) =>
+                    tx.$executeRaw(Prisma.sql`
+                      UPDATE "seller_document"
+                      SET "lease_until" = now() + interval '10 minutes', "updated_at" = now()
+                      WHERE "id" = ${input.documentId}::uuid
+                        AND "workspace_id" = ${input.workspaceId}::uuid
+                        AND "lease_token" = ${token}
+                        AND "status" = 'ready'
+                        AND "deleted_at" IS NULL
+                    `),
+                  )
+                  .catch(() => undefined);
+              }
+            }, 120_000)
+          : undefined;
+        recoveryLeaseRenewal?.unref();
+
+        const { targetPages, prevFailedPages, prevFailures, previous, doc } = claimed;
         const promptVersion = getTask('seller_document.analyze')?.promptVersion ?? 'prompt-v4';
         const priorCacheEntries = await loadDocumentPageCache(input.workspaceId, input.documentId, promptVersion);
         const pageCacheMap = new Map<string, CatalogOutput>(
           [...priorCacheEntries.entries()].map(([sha, entry]) => [sha, entry.output]),
         );
+        const liveCacheEntries = new Map<string, CatalogPageCacheEntry>(priorCacheEntries);
 
         const recoveryMetrics = newMetrics();
         const priorPagePreviews: CatalogPagePreview[] = Array.isArray(previous.pagePreviews)
@@ -2219,6 +2476,19 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         let storedPageImageBytes = priorStoredPageImageBytes;
         let pageImagesTruncated = priorPageImagesTruncated;
         const previewByPage = new Map<number, CatalogPagePreview>(priorPagePreviews.map((p) => [p.page, p]));
+        let docDeletedMidRead = false;
+        let cacheWriteChain = Promise.resolve();
+
+        // 按 <300 页跨度分组，避免超大页码跨度触发 readPages DOCUMENT_RANGE 异常
+        const pageSpans: number[][] = [];
+        for (const pno of targetPages) {
+          const last = pageSpans[pageSpans.length - 1];
+          if (!last || pno - last[0]! >= 300) {
+            pageSpans.push([pno]);
+          } else {
+            last.push(pno);
+          }
+        }
 
         const { stream } = await deps.storage.getObjectStream(doc.objectKey);
         const runResult = await withDocument(
@@ -2227,123 +2497,116 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           async (file) => {
             const totalPages = await pdfPages(file, signal);
             const recoveredCatalog: CatalogPage[] = [];
-            const minP = Math.min(...transientPages);
-            const maxP = Math.max(...transientPages);
-            await readPages(file, minP, maxP, {
-              ...input,
-              metrics: recoveryMetrics,
-              signal,
-              gateway: deps.gateway,
-              names: profile ? [profile.name] : [],
-              catalog: recoveredCatalog,
-              pageCache: pageCacheMap,
-              onlyPages: transientPages,
-              onPageRendered: async ({ page, bytes }) => {
-                if (typeof deps.storage.putCanonicalObject !== 'function') return;
-                if (storedPageImageSet.has(page)) return;
-                if (pageImagesTruncated || storedPageImageBytes >= maxPageImagesTotalBytes) {
-                  pageImagesTruncated = true;
-                  return;
-                }
-                let uploadBytes = bytes;
-                if (uploadBytes.byteLength > SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES) {
-                  try {
-                    uploadBytes = await sharp(bytes, { limitInputPixels: 40_000_000 })
-                      .jpeg({ quality: 72 })
-                      .toBuffer();
-                  } catch {
+
+            for (const spanPages of pageSpans) {
+              if (docDeletedMidRead) break;
+              const validSpan = spanPages.filter((p) => p >= 1 && p <= totalPages);
+              if (validSpan.length === 0) continue;
+              const minP = validSpan[0]!;
+              const maxP = validSpan[validSpan.length - 1]!;
+              await readPages(file, minP, maxP, {
+                ...input,
+                metrics: recoveryMetrics,
+                signal,
+                gateway: deps.gateway,
+                names: profile ? [profile.name] : [],
+                catalog: recoveredCatalog,
+                pageCache: pageCacheMap,
+                onlyPages: validSpan,
+                onPageRendered: async ({ page, bytes }) => {
+                  if (docDeletedMidRead) return;
+                  if (typeof deps.storage.putCanonicalObject !== 'function') return;
+                  if (storedPageImageSet.has(page)) return;
+                  if (pageImagesTruncated || storedPageImageBytes >= maxPageImagesTotalBytes) {
+                    pageImagesTruncated = true;
                     return;
                   }
-                  if (uploadBytes.byteLength > SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES) return;
-                }
-                if (storedPageImageBytes + uploadBytes.byteLength > maxPageImagesTotalBytes) {
-                  pageImagesTruncated = true;
-                  return;
-                }
-                const imgKey = sellerDocumentPageImageKey(input.workspaceId, input.companyId, input.documentId, page);
-                await deps.storage.putCanonicalObject(imgKey, uploadBytes, 'image/jpeg');
-                storedPageImageSet.add(page);
-                storedPageImageBytes += uploadBytes.byteLength;
-              },
-            });
+                  const aliveBefore = await isDocumentAlive(input.workspaceId, input.documentId).catch(() => false);
+                  if (!aliveBefore) {
+                    docDeletedMidRead = true;
+                    return;
+                  }
+                  let uploadBytes = bytes;
+                  if (uploadBytes.byteLength > SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES) {
+                    try {
+                      uploadBytes = await sharp(bytes, { limitInputPixels: 40_000_000 })
+                        .jpeg({ quality: 72 })
+                        .toBuffer();
+                    } catch {
+                      return;
+                    }
+                    if (uploadBytes.byteLength > SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES) return;
+                  }
+                  if (storedPageImageBytes + uploadBytes.byteLength > maxPageImagesTotalBytes) {
+                    pageImagesTruncated = true;
+                    return;
+                  }
+                  const imgKey = sellerDocumentPageImageKey(input.workspaceId, input.companyId, input.documentId, page);
+                  await deps.storage.putCanonicalObject(imgKey, uploadBytes, 'image/jpeg');
+                  const aliveAfter = await isDocumentAlive(input.workspaceId, input.documentId).catch(() => false);
+                  if (!aliveAfter) {
+                    docDeletedMidRead = true;
+                    await deps.storage.delete(imgKey).catch(() => undefined);
+                    return;
+                  }
+                  storedPageImageSet.add(page);
+                  storedPageImageBytes += uploadBytes.byteLength;
+                },
+                progress: (_pageNo, outcome) => {
+                  if (outcome?.ok && outcome.catalogPage) {
+                    const cp = outcome.catalogPage;
+                    if (cp.sha256 && /^[0-9a-f]{64}$/u.test(cp.sha256) && cp.topic?.trim() && !liveCacheEntries.has(cp.sha256)) {
+                      const { page: pno, sha256: psha, layer: _l, ...output } = cp;
+                      liveCacheEntries.set(psha, { page: pno, sha256: psha, output });
+                      cacheWriteChain = cacheWriteChain
+                        .then(async () => {
+                          if (docDeletedMidRead) return;
+                          const stillAlive = await upsertDocumentPageCacheCheckpoint(
+                            input.workspaceId,
+                            input.documentId,
+                            promptVersion,
+                            liveCacheEntries,
+                          ).catch(() => true);
+                          if (!stillAlive) docDeletedMidRead = true;
+                        })
+                        .catch(() => undefined);
+                      return cacheWriteChain;
+                    }
+                  }
+                  return Promise.resolve();
+                },
+              });
+            }
+            await cacheWriteChain;
 
             const failedNow = new Set(recoveryMetrics.failedPages);
-            const recoveredMap = new Map<number, CatalogPage>();
+            const recoveredPagesList: CatalogPage[] = [];
             for (const p of recoveredCatalog) {
               if (!failedNow.has(p.page)) {
-                recoveredMap.set(p.page, p);
+                recoveredPagesList.push(p);
                 previewByPage.set(p.page, buildCatalogPagePreview(p, { hasImage: storedPageImageSet.has(p.page) }));
               }
             }
-            const newlyRecoveredPages = [...recoveredMap.keys()].sort((a, b) => a - b);
-            if (newlyRecoveredPages.length === 0) {
-              return { totalPages, newlyRecoveredPages, fullCatalog: [] as CatalogPage[], fullMarkdown: '' };
-            }
-
-            // Reassemble full document pages using cached outputs + local pdftotext (0 extra vision calls!)
-            const cachedByPage = new Map<number, CatalogPageCacheEntry>();
-            for (const entry of priorCacheEntries.values()) {
-              cachedByPage.set(entry.page, entry);
-            }
-            const fullCatalog: CatalogPage[] = [];
-            const mdParts: string[] = [];
-            for (let pno = 1; pno <= totalPages; pno += 1) {
-              signal?.throwIfAborted();
-              const rec = recoveredMap.get(pno);
-              if (rec) {
-                fullCatalog.push(rec);
-                const layer = rec.layer ?? '';
-                const hasRich = layer.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
-                mdParts.push(
-                  formatDocPageMarker(
-                    pno,
-                    hasRich ? { sourceKind: 'text_layer' } : { sourceKind: 'vision_ocr', pageImageSha256: rec.sha256 },
-                  ) +
-                    '\n' +
-                    (hasRich ? layer : (rec.summary ?? rec.topic)),
-                );
-                continue;
-              }
-              const layer = (
-                await documentCommand('pdftotext', ['-layout', '-f', String(pno), '-l', String(pno), file, '-'], signal)
-                  .then((buf) => buf.toString().trim().replace(/<!--/gu, '&lt;!--'))
-                  .catch(() => '')
-              );
-              const cached = cachedByPage.get(pno);
-              if (cached) {
-                const hasRich = layer.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
-                const summary = [...(cached.output.summary?.trim() || cached.output.topic.trim())]
-                  .slice(0, 300)
-                  .join('')
-                  .replace(/<!--/gu, '&lt;!--');
-                fullCatalog.push({
-                  ...cached.output,
-                  summary: hasRich ? undefined : summary,
-                  page: pno,
-                  sha256: cached.sha256,
-                  layer,
-                });
-                mdParts.push(
-                  formatDocPageMarker(
-                    pno,
-                    hasRich ? { sourceKind: 'text_layer' } : { sourceKind: 'vision_ocr', pageImageSha256: cached.sha256 },
-                  ) +
-                    '\n' +
-                    (hasRich ? layer : summary),
-                );
-              } else if (layer) {
-                mdParts.push(formatDocPageMarker(pno, { sourceKind: 'text_layer' }) + '\n' + layer);
-              }
-            }
+            recoveredPagesList.sort((a, b) => a.page - b.page);
             return {
               totalPages,
-              newlyRecoveredPages,
-              fullCatalog,
-              fullMarkdown: mdParts.join('\n\n').trim(),
+              recoveredPagesList,
+              newlyRecoveredPages: recoveredPagesList.map((p) => p.page),
             };
           },
           signal,
         );
+
+        if (docDeletedMidRead || !(await isDocumentAlive(input.workspaceId, input.documentId))) {
+          activeLeaseToken = undefined;
+          return {
+            documentId: input.documentId,
+            attemptedPages: targetPages,
+            recoveredPages: [],
+            remainingFailedPages: prevFailedPages,
+            skipped: true,
+          };
+        }
 
         const recoveredSet = new Set(runResult.newlyRecoveredPages);
         const remainingFailedPages = prevFailedPages.filter((p) => !recoveredSet.has(p));
@@ -2353,40 +2616,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }
         const attemptedAt = new Date().toISOString();
 
-        if (runResult.newlyRecoveredPages.length === 0) {
-          const mergedMetrics = newMetrics();
-          mergePreviousMetrics(mergedMetrics, previous);
-          mergedMetrics.modelCalls += recoveryMetrics.modelCalls;
-          mergedMetrics.fallbackCalls += recoveryMetrics.fallbackCalls;
-          mergedMetrics.costMicrousd += recoveryMetrics.costMicrousd;
-          mergedMetrics.unknownCosts += recoveryMetrics.unknownCosts;
-          mergedMetrics.inputTokens += recoveryMetrics.inputTokens;
-          mergedMetrics.outputTokens += recoveryMetrics.outputTokens;
-          mergedMetrics.cachedInputTokens += recoveryMetrics.cachedInputTokens;
-          mergedMetrics.pageFailures = remainingPageFailures;
-          mergedMetrics.failedPages = remainingFailedPages;
-          await updateParsedMeta(input, {
-            ...compactMetricsForMeta(mergedMetrics),
-            autoRecoveryPending: false,
-            autoRecoveryAt: null,
-            autoRecoveryAttemptedAt: attemptedAt,
-            autoRecoveredPages: [],
-            storedPageImages: [...storedPageImageSet].sort((a, b) => a - b),
-            storedPageImageBytes,
-            pageImagesTruncated,
-            pagePreviews: [...previewByPage.values()].sort((a, b) => a.page - b.page),
-          });
-          return {
-            documentId: input.documentId,
-            attemptedPages: transientPages,
-            recoveredPages: [],
-            remainingFailedPages,
-            skipped: false,
-          };
-        }
-
-        // Rebuild chunks, page cache, and formal claims atomically with bumped parse_revision
-        pulse('recovery_embed');
         const combinedMetrics = newMetrics();
         mergePreviousMetrics(combinedMetrics, previous);
         combinedMetrics.modelCalls += recoveryMetrics.modelCalls;
@@ -2403,80 +2632,175 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           (a, b) => a - b,
         );
         combinedMetrics.cachedVisionPages = [
-          ...new Set([
-            ...combinedMetrics.cachedVisionPages,
-            ...runResult.fullCatalog.filter((p) => !recoveredSet.has(p.page)).map((p) => p.page),
-          ]),
+          ...new Set([...combinedMetrics.cachedVisionPages, ...recoveryMetrics.cachedVisionPages]),
         ].sort((a, b) => a - b);
 
-        const searchChunks = chunkMarkdown(runResult.fullMarkdown);
-        const embedded = await embedChunks(searchChunks, input.workspaceId, pulse, signal);
-        if (!embedded.ok) {
-          await updateParsedMeta(input, {
-            autoRecoveryPending: false,
-            autoRecoveryAt: null,
-            autoRecoveryAttemptedAt: attemptedAt,
-            autoRecoveredPages: [],
-          });
+        if (runResult.newlyRecoveredPages.length === 0) {
+          const token = activeLeaseToken;
+          await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+            tx.$executeRaw(Prisma.sql`
+              UPDATE "seller_document"
+              SET "lease_token" = NULL,
+                  "lease_until" = NULL,
+                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify({
+                    ...compactMetricsForMeta(combinedMetrics),
+                    recoveryInProgress: false,
+                    autoRecoveryPending: false,
+                    autoRecoveryAt: null,
+                    autoRecoveryAttemptedAt: attemptedAt,
+                    storedPageImages: [...storedPageImageSet].sort((a, b) => a - b),
+                    storedPageImageBytes,
+                    pageImagesTruncated,
+                    pagePreviews: [...previewByPage.values()].sort((a, b) => a.page - b.page),
+                  })}::jsonb,
+                  "updated_at" = now()
+              WHERE "id" = ${input.documentId}::uuid
+                AND "workspace_id" = ${input.workspaceId}::uuid
+                AND "lease_token" = ${token}
+                AND "status" = 'ready'
+                AND "deleted_at" IS NULL
+            `),
+          );
+          activeLeaseToken = undefined;
           return {
             documentId: input.documentId,
-            attemptedPages: transientPages,
+            attemptedPages: targetPages,
             recoveredPages: [],
-            remainingFailedPages: prevFailedPages,
+            remainingFailedPages,
             skipped: false,
           };
         }
 
+        // 2) 仅对尚未进入检索的补读页（例如无文字层扫描页）生成增量检索分块，不重复索引已有文字层页
+        const indexedPages = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+          const rows = await tx.$queryRaw<Array<{ page_no: number }>>(Prisma.sql`
+            SELECT DISTINCT (c."meta"->>'pageNumber')::int AS page_no
+            FROM "seller_document_chunk" c
+            WHERE c."workspace_id" = ${input.workspaceId}::uuid
+              AND c."document_id" = ${input.documentId}::uuid
+              AND c."seq" >= 0
+              AND c."embedding" IS NOT NULL
+              AND COALESCE(c."meta"->>'archived', 'false') <> 'true'
+              AND (c."meta"->>'pageNumber') ~ '^[0-9]+$'
+          `);
+          return new Set(rows.map((r) => Number(r.page_no)));
+        });
+        const newSearchMdParts: string[] = [];
+        for (const rec of runResult.recoveredPagesList) {
+          if (indexedPages.has(rec.page)) continue;
+          const layer = rec.layer ?? '';
+          const hasRich = layer.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
+          const body = hasRich ? layer : (rec.summary ?? rec.topic ?? '').trim();
+          if (!body) continue;
+          newSearchMdParts.push(
+            formatDocPageMarker(
+              rec.page,
+              hasRich ? { sourceKind: 'text_layer' } : { sourceKind: 'vision_ocr', pageImageSha256: rec.sha256 },
+            ) +
+              '\n' +
+              body,
+          );
+        }
+        const incrementalSearchChunks = newSearchMdParts.length > 0 ? chunkMarkdown(newSearchMdParts.join('\n\n')) : [];
+        let embeddedVectors: number[][] = [];
+        if (incrementalSearchChunks.length > 0) {
+          pulse('recovery_embed');
+          const embedded = await embedChunks(incrementalSearchChunks, input.workspaceId, pulse, signal);
+          if (!embedded.ok) {
+            await releaseRecoveryLease(true);
+            return {
+              documentId: input.documentId,
+              attemptedPages: targetPages,
+              recoveredPages: [],
+              remainingFailedPages: prevFailedPages,
+              skipped: false,
+            };
+          }
+          embeddedVectors = embedded.vectors;
+        }
+
+        // 3) 加载当前有效分块尾号与本资料已有 APPROVED/NEEDS_REVIEW 事实，构造增量引文块与去重/冲突标注后的待审
+        pulse('recovery_persist');
         const recoveryRunId = activity?.info.workflowExecution?.runId || randomUUID();
-        const catalogArtifacts = buildCatalogSegmentArtifacts({
-          pages: runResult.fullCatalog,
-          includeProducts: true,
-          runId: recoveryRunId,
-          segmentStart: 1,
-          segmentEnd: runResult.totalPages,
-          baseSeq: searchChunks.length,
-          metrics: combinedMetrics,
-        });
-        const pageCacheChunk = buildCatalogPageCacheChunk({
-          pages: runResult.fullCatalog,
-          failedPages: remainingFailedPages,
-          preservedEntries: priorCacheEntries,
-          promptVersion,
-          seq: searchChunks.length + catalogArtifacts.citationChunks.length,
-        });
-        const unembeddedChunks = [
-          ...catalogArtifacts.citationChunks,
-          ...(pageCacheChunk ? [pageCacheChunk] : []),
-        ];
-        const totalChunks = searchChunks.length + unembeddedChunks.length;
+        const prevAutoRecovered = Array.isArray(previous.autoRecoveredPages)
+          ? (previous.autoRecoveredPages as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n))
+          : [];
+        const mergedAutoRecoveredPages = [...new Set([...prevAutoRecovered, ...runResult.newlyRecoveredPages])].sort(
+          (a, b) => a - b,
+        );
         const sortedPreviews = [...previewByPage.values()].sort((a, b) => a.page - b.page);
         const sortedStoredImages = [...storedPageImageSet].sort((a, b) => a - b);
         const completedCount = sortedPreviews.filter((p) => p.status === 'done').length;
 
-        pulse('recovery_persist');
-        await deps.prisma.withWorkspace(
+        const commitResult = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
-            const locked = await tx.$queryRaw<Array<{ parse_revision: number | null }>>(Prisma.sql`
-              SELECT "parse_revision"
+            const locked = await tx.$queryRaw<Array<{ parse_revision: number | null; parsed_meta: unknown }>>(Prisma.sql`
+              SELECT "parse_revision", "parsed_meta"
               FROM "seller_document"
               WHERE "id" = ${input.documentId}::uuid
                 AND "workspace_id" = ${input.workspaceId}::uuid
                 AND "status" = 'ready'
                 AND "deleted_at" IS NULL
+                AND "lease_token" = ${activeLeaseToken}
                 AND "parse_revision" IS NOT DISTINCT FROM ${doc.parseRevision}
               FOR UPDATE
             `);
-            if (locked.length !== 1) throw new Error('DOCUMENT_SUPERSEDED');
-            await tx.sellerDocumentChunk.deleteMany({ where: { documentId: input.documentId } });
-            for (const [index, chunk] of searchChunks.entries()) {
-              const vector = `[${embedded.vectors[index].join(',')}]`;
+            if (locked.length !== 1) return { superseded: true as const };
+
+            const agg = await tx.sellerDocumentChunk.aggregate({
+              where: { workspaceId: input.workspaceId, documentId: input.documentId, seq: { gte: 0 } },
+              _max: { seq: true },
+            });
+            const baseSeq = (agg._max.seq ?? -1) + 1;
+
+            const existingActiveClaims = await tx.claim.findMany({
+              where: {
+                workspaceId: input.workspaceId,
+                companyId: input.companyId,
+                status: { in: ['APPROVED', 'NEEDS_REVIEW'] },
+                documentClaimEvidence: { some: { documentId: input.documentId } },
+              },
+              select: { type: true, statement: true },
+            });
+
+            const minRec = runResult.newlyRecoveredPages[0]!;
+            const maxRec = runResult.newlyRecoveredPages[runResult.newlyRecoveredPages.length - 1]!;
+            const catalogArtifacts = buildCatalogSegmentArtifacts({
+              pages: runResult.recoveredPagesList,
+              includeProducts: true,
+              runId: recoveryRunId,
+              segmentStart: minRec,
+              segmentEnd: maxRec,
+              baseSeq: baseSeq + incrementalSearchChunks.length,
+              metrics: combinedMetrics,
+            });
+            const reconciled = reconcileIncrementalCatalogDrafts(catalogArtifacts.drafts, existingActiveClaims);
+            if (reconciled.conflicts.length > 0) {
+              catalogArtifacts.meta.conflicts = [...catalogArtifacts.meta.conflicts, ...reconciled.conflicts];
+            }
+
+            const pageCacheChunk = buildCatalogPageCacheChunk({
+              pages: runResult.recoveredPagesList,
+              failedPages: remainingFailedPages,
+              promptVersion,
+              seq: baseSeq + incrementalSearchChunks.length + catalogArtifacts.citationChunks.length,
+            });
+            const unembeddedChunks = [
+              ...catalogArtifacts.citationChunks,
+              ...(pageCacheChunk ? [pageCacheChunk] : []),
+            ];
+
+            // 仅追加新分块，绝不删已有分块、绝不改 parse_revision、绝不碰负数存档分块！
+            for (const [index, chunk] of incrementalSearchChunks.entries()) {
+              const nextSeq = baseSeq + index;
+              const vector = `[${embeddedVectors[index]!.join(',')}]`;
               await tx.$executeRaw(Prisma.sql`
                 INSERT INTO "seller_document_chunk"
                   ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
                 VALUES
                   (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
-                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   ${nextSeq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
                    ${deps.embeddings.model}, ${deps.embeddings.version}, ${vector}::vector)
               `);
             }
@@ -2490,31 +2814,52 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                    NULL, NULL, NULL)
               `);
             }
+            await tx.sellerDocumentChunk.deleteMany({
+              where: {
+                workspaceId: input.workspaceId,
+                documentId: input.documentId,
+                seq: CATALOG_PAGE_CACHE_CHECKPOINT_SEQ,
+              },
+            });
+
+            const nextChunkCount = baseSeq + incrementalSearchChunks.length + unembeddedChunks.length;
+            const latestPrevMeta =
+              locked[0]!.parsed_meta && typeof locked[0]!.parsed_meta === 'object' && !Array.isArray(locked[0]!.parsed_meta)
+                ? (locked[0]!.parsed_meta as Record<string, unknown>)
+                : previous;
+            const mergedCatalogMeta = mergeCatalogMeta(
+              latestPrevMeta.catalog as CatalogMetaSummary | undefined,
+              catalogArtifacts.meta,
+              { resolvedPages: runResult.newlyRecoveredPages, appendProductsAndConflicts: true },
+            );
             const nextMeta: Record<string, unknown> = {
-              ...previous,
+              ...latestPrevMeta,
               ...compactMetricsForMeta(combinedMetrics),
-              catalog: catalogArtifacts.meta,
+              catalog: mergedCatalogMeta,
               pagePreviews: sortedPreviews,
               storedPageImages: sortedStoredImages,
               storedPageImageBytes,
               pageImagesTruncated,
               completedPages: completedCount,
-              parsedPages: runResult.totalPages,
+              parsedPages: Math.max(
+                typeof latestPrevMeta.parsedPages === 'number' ? latestPrevMeta.parsedPages : 0,
+                runResult.totalPages,
+              ),
               totalPages: runResult.totalPages,
-              chunks: totalChunks,
+              chunks: nextChunkCount,
               fullParsePending: false,
+              recoveryInProgress: false,
               tailParsePartial: remainingFailedPages.length > 0,
               extractionPending: true,
               autoRecoveryPending: false,
               autoRecoveryAt: null,
               autoRecoveryAttemptedAt: attemptedAt,
-              autoRecoveredPages: runResult.newlyRecoveredPages,
+              autoRecoveredPages: mergedAutoRecoveredPages,
             };
             await tx.$executeRaw(Prisma.sql`
               UPDATE "seller_document"
-              SET "chunk_count" = ${totalChunks},
+              SET "chunk_count" = ${nextChunkCount},
                   "parsed_meta" = ${JSON.stringify(nextMeta)}::jsonb,
-                  "parse_revision" = COALESCE("parse_revision", 0) + 1,
                   "lease_token" = NULL,
                   "lease_until" = NULL,
                   "updated_at" = now()
@@ -2523,44 +2868,135 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 AND "status" = 'ready'
                 AND "deleted_at" IS NULL
             `);
+            return {
+              superseded: false as const,
+              reconciledDrafts: reconciled.drafts,
+              reconciledFolded: reconciled.foldedDuplicatesCount,
+              productCount: mergedCatalogMeta.products.length,
+              latestPrevMeta,
+            };
           },
           { maxWait: 10_000, timeout: 15_000 },
         );
 
+        activeLeaseToken = undefined;
+        if (commitResult.superseded) {
+          return {
+            documentId: input.documentId,
+            attemptedPages: targetPages,
+            recoveredPages: [],
+            remainingFailedPages: prevFailedPages,
+            skipped: true,
+          };
+        }
+
         const enriched = await persistCatalogDrafts({
           input,
           uploadedBy: doc.uploadedBy,
-          drafts: catalogArtifacts.drafts,
-          productCount: catalogArtifacts.productCount,
-          extractedPages: runResult.fullCatalog.map((p) => p.page),
+          drafts: commitResult.reconciledDrafts,
+          productCount: commitResult.productCount,
+          extractedPages: runResult.newlyRecoveredPages,
           failedPages: remainingFailedPages,
           metrics: combinedMetrics,
           pulse,
         });
+        const prevMetaAfter = commitResult.latestPrevMeta;
+        const readNumArray = (v: unknown): number[] =>
+          Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number' && Number.isSafeInteger(x)) : [];
+        const mergedExtractedPages = [
+          ...new Set([...readNumArray(prevMetaAfter.extractedPages), ...enriched.extractedPages]),
+        ].sort((a, b) => a - b);
+        const mergedCoveredClaimPages = [
+          ...new Set([...readNumArray(prevMetaAfter.coveredClaimPages), ...enriched.coveredClaimPages]),
+        ].sort((a, b) => a - b);
+        const prevClaimsCount = typeof prevMetaAfter.aiClaimsCount === 'number' ? prevMetaAfter.aiClaimsCount : 0;
+        const prevFoldedCount = typeof prevMetaAfter.foldedDuplicatesCount === 'number' ? prevMetaAfter.foldedDuplicatesCount : 0;
         const overallComplete = remainingFailedPages.length === 0 && enriched.extractionComplete;
+
         await updateParsedMeta(input, {
           ...compactMetricsForMeta(combinedMetrics),
-          aiProductsCount: enriched.aiProductsCount,
-          aiClaimsCount: enriched.aiClaimsCount,
+          aiProductsCount: commitResult.productCount,
+          aiClaimsCount: prevClaimsCount + enriched.aiClaimsCount,
+          foldedDuplicatesCount: prevFoldedCount + commitResult.reconciledFolded + enriched.foldedDuplicatesCount,
           extractionComplete: overallComplete,
           extractionPending: false,
+          recoveryInProgress: false,
           tailParsePartial: !overallComplete,
           draftFailure: !enriched.extractionComplete,
-          extractedPages: enriched.extractedPages,
+          extractedPages: mergedExtractedPages,
           failedExtractionPages: remainingFailedPages,
-          coveredClaimPages: enriched.coveredClaimPages,
+          skippedExtractionPages: [],
+          coveredClaimPages: mergedCoveredClaimPages,
         });
 
         return {
           documentId: input.documentId,
-          attemptedPages: transientPages,
+          attemptedPages: targetPages,
           recoveredPages: runResult.newlyRecoveredPages,
           remainingFailedPages,
           skipped: false,
         };
+      } catch (error) {
+        await releaseRecoveryLease(false);
+        if (signal?.aborted) throw error;
+        if (error instanceof Error && error.message === 'DOCUMENT_SUPERSEDED') {
+          return {
+            documentId: input.documentId,
+            attemptedPages: [],
+            recoveredPages: [],
+            remainingFailedPages: [],
+            skipped: true,
+          };
+        }
+        log.warn(
+          `seller document incremental recovery error (${input.documentId}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        throw error;
       } finally {
+        if (recoveryLeaseRenewal) clearInterval(recoveryLeaseRenewal);
         if (heartbeatTimer) clearInterval(heartbeatTimer);
       }
+    },
+    /**
+     * 恢复工作流重试耗尽或遇到不可恢复异常时的兜底清理：释放租约并清除 autoRecoveryPending / recoveryInProgress，
+     * 避免文档永久停留在「等待自动补读」或「读取中」。
+     */
+    async clearDocumentRecoveryState(input: SellerDocumentRecoveryInput): Promise<void> {
+      await deps.prisma
+        .withWorkspace(input.workspaceId, async (tx) => {
+          const doc = await tx.sellerDocument.findFirst({
+            where: { id: input.documentId, workspaceId: input.workspaceId, deletedAt: null },
+            select: { parseRevision: true, leaseToken: true, parsedMeta: true },
+          });
+          if (!doc) return;
+          if (
+            typeof input.expectedParseRevision === 'number' &&
+            doc.parseRevision !== input.expectedParseRevision
+          ) {
+            return;
+          }
+          const meta =
+            doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
+              ? (doc.parsedMeta as Record<string, unknown>)
+              : {};
+          if (input.expectedRunId && meta.segmentRunId && meta.segmentRunId !== input.expectedRunId) {
+            return;
+          }
+          const releaseLease = !input.preclaimedLeaseToken || doc.leaseToken === input.preclaimedLeaseToken;
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE "seller_document"
+            SET "lease_token" = CASE WHEN ${releaseLease} THEN NULL ELSE "lease_token" END,
+                "lease_until" = CASE WHEN ${releaseLease} THEN NULL ELSE "lease_until" END,
+                "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"recoveryInProgress":false,"autoRecoveryPending":false,"autoRecoveryAt":null}'::jsonb,
+                "updated_at" = now()
+            WHERE "id" = ${input.documentId}::uuid
+              AND "workspace_id" = ${input.workspaceId}::uuid
+              AND "deleted_at" IS NULL
+          `);
+        })
+        .catch(() => undefined);
     },
     /**
      * 工作流重试循环耗尽后仍处于 queued 的文档收口为 failed_terminal，

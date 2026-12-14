@@ -6718,14 +6718,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "content-length",
-            "required": true,
-            "in": "header",
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "responses": {
@@ -7445,6 +7437,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrySellerDocumentDto"
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "",
@@ -7470,7 +7472,7 @@
             "bearer": []
           }
         ],
-        "summary": "重试失败或排队中的资料解析",
+        "summary": "重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析",
         "tags": [
           "Seller Documents"
         ],
@@ -27759,6 +27761,10 @@
             "format": "date-time",
             "nullable": true
           },
+          "recoveryInProgress": {
+            "type": "boolean",
+            "description": "是否正在执行失败页增量补读"
+          },
           "parsedMeta": {
             "type": "object",
             "additionalProperties": true,
@@ -27873,6 +27879,19 @@
           "uploadId",
           "parts"
         ]
+      },
+      "RetrySellerDocumentDto": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "failed_pages",
+              "full_reparse"
+            ],
+            "description": "已就绪 PDF 的重读模式：failed_pages 仅增量补读失败页（不改动已批准事实与版本）；full_reparse 整份重新解析（保留已批准事实存档，生成新版待审）"
+          }
+        }
       },
       "DocumentChunkViewDto": {
         "type": "object",
@@ -28325,6 +28344,10 @@
             "type": "number",
             "description": "乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本）",
             "minimum": 1
+          },
+          "visualReviewConfirmed": {
+            "type": "boolean",
+            "description": "成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录）"
           }
         }
       },

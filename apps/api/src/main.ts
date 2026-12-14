@@ -311,7 +311,11 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  await app.listen(runtimeSettings.port, runtimeSettings.bindHost);
+  const server = await app.listen(runtimeSettings.port, runtimeSettings.bindHost);
+  // 对齐 200 MiB 流式上传链路超时（10 分钟），避免低速链路在默认 5 分钟时被 Node HTTP 服务器提前断开。
+  if (typeof server?.requestTimeout === 'number') {
+    server.requestTimeout = Math.max(server.requestTimeout, 600_000);
+  }
    
   console.log(
     `[api] listening on http://${runtimeSettings.bindHost}:${runtimeSettings.port}/api  (docs: /api/docs)`,

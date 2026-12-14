@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   Inject,
   Injectable,
@@ -152,7 +153,20 @@ export function sellerDocumentPageImageKey(
 /** ingest 工作流启动器（2b 接 Temporal；本 PR 用占位实现，文档停在 queued）。 */
 export const SELLER_DOCUMENTS_INGEST_LAUNCHER = Symbol('SELLER_DOCUMENTS_INGEST_LAUNCHER');
 export interface SellerDocumentsIngestLauncher {
-  launchIngest(input: { resumePage?: number; workspaceId: string; companyId: string; documentId: string }): Promise<void>;
+  launchIngest(input: {
+    resumePage?: number;
+    workspaceId: string;
+    companyId: string;
+    documentId: string;
+    failIfAlreadyStarted?: boolean;
+  }): Promise<void>;
+  launchFailedPagesRecovery?(input: {
+    workspaceId: string;
+    companyId: string;
+    documentId: string;
+    preclaimedLeaseToken: string;
+    expectedParseRevision?: number;
+  }): Promise<void>;
 }
 
 type SellerDocumentRow = Prisma.SellerDocumentGetPayload<Record<string, never>>;
@@ -654,7 +668,7 @@ export class SellerDocumentsService {
     ctx: RequestContext,
     documentId: string,
     pageNumber: number,
-  ): Promise<{ stream: Readable; mime: 'image/jpeg'; contentLength?: number }> {
+  ): Promise<{ stream: Readable; mime: 'image/jpeg'; contentLength?: number; etag?: string }> {
     const row = await this.get(ctx, documentId);
     const key = sellerDocumentPageImageKey(ctx.workspaceId, row.companyId, row.id, pageNumber);
     try {
@@ -663,6 +677,7 @@ export class SellerDocumentsService {
         stream: obj.stream,
         mime: 'image/jpeg',
         contentLength: obj.contentLength,
+        etag: obj.etag,
       };
     } catch (error) {
       if (isS3NotFoundError(error)) {
@@ -939,9 +954,20 @@ export class SellerDocumentsService {
     }));
   }
 
-  async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
+  async retry(
+    ctx: RequestContext,
+    documentId: string,
+    options?: { mode?: 'failed_pages' | 'full_reparse' },
+  ): Promise<SellerDocumentRow> {
     const row = await this.get(ctx, documentId);
     if (row.status === 'ready' && row.mime === 'application/pdf') {
+      const isAdminOrReviewer =
+        Boolean(ctx.scopes?.includes('claims:review:formal')) || Boolean(ctx.roles?.includes('admin'));
+      if (!isAdminOrReviewer) {
+        throw new ForbiddenException({
+          error: { code: 'FORBIDDEN', message: '仅管理员可执行已就绪资料的重读或重新解析' },
+        });
+      }
       const claimResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
         const locked = await tx.$queryRaw<
           Array<{
@@ -949,12 +975,13 @@ export class SellerDocumentsService {
             status: string;
             mime: string;
             company_id: string;
+            parse_revision: number | null;
             lease_until: Date | null;
             parsed_meta: unknown;
             updated_at: Date;
           }>
         >(Prisma.sql`
-          SELECT "id", "status", "mime", "company_id", "lease_until", "parsed_meta", "updated_at"
+          SELECT "id", "status", "mime", "company_id", "parse_revision", "lease_until", "parsed_meta", "updated_at"
           FROM "seller_document"
           WHERE "id" = ${documentId}::uuid
             AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -977,21 +1004,49 @@ export class SellerDocumentsService {
             : null;
         const activeLease = Boolean(cur.lease_until && cur.lease_until.getTime() > now);
         const activeTailFallback =
-          meta?.fullParsePending === true && !cur.lease_until && cur.updated_at.getTime() > now - 10 * 60_000;
+          (meta?.fullParsePending === true || meta?.recoveryInProgress === true) &&
+          !cur.lease_until &&
+          cur.updated_at.getTime() > now - 10 * 60_000;
         if (activeLease || activeTailFallback) {
           throw new ConflictException({
             error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
           });
         }
+        const failedPages = meta
+          ? [...new Set(
+              ['failedPages', 'failedExtractionPages', 'skippedExtractionPages'].flatMap((key) =>
+                Array.isArray(meta[key])
+                  ? (meta[key] as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n))
+                  : [],
+              ),
+            )].sort((a, b) => a - b)
+          : [];
         const next = meta?.nextUnprocessedPage;
         const resumePage = typeof next === 'number' && Number.isSafeInteger(next) && next > 1 ? next : 1;
+        const effectiveMode: 'failed_pages' | 'full_reparse' =
+          options?.mode === 'full_reparse'
+            ? 'full_reparse'
+            : options?.mode === 'failed_pages'
+              ? 'failed_pages'
+              : failedPages.length > 0 && resumePage === 1
+                ? 'failed_pages'
+                : 'full_reparse';
+        if (effectiveMode === 'failed_pages' && failedPages.length === 0) {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_NO_FAILED_PAGES', message: '当前资料没有失败页，无需补读' },
+          });
+        }
         const reparseLeaseToken = randomUUID();
         const leaseUntil = new Date(now + 10 * 60_000);
+        const metaPatch =
+          effectiveMode === 'failed_pages'
+            ? { recoveryInProgress: true, autoRecoveryPending: false, autoRecoveryAt: null }
+            : { fullParsePending: true, recoveryInProgress: false, autoRecoveryPending: false, autoRecoveryAt: null };
         await tx.$executeRaw(Prisma.sql`
           UPDATE "seller_document"
           SET "lease_token" = ${reparseLeaseToken},
               "lease_until" = ${leaseUntil},
-              "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":true}'::jsonb,
+              "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify(metaPatch)}::jsonb,
               "updated_at" = now()
           WHERE "id" = ${documentId}::uuid
             AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -1001,23 +1056,27 @@ export class SellerDocumentsService {
         const updatedRow = await tx.sellerDocument.findFirstOrThrow({
           where: { id: documentId, workspaceId: ctx.workspaceId, deletedAt: null },
         });
-        return { updatedRow, resumePage, reparseLeaseToken, companyId: cur.company_id };
+        return {
+          updatedRow,
+          effectiveMode,
+          resumePage: effectiveMode === 'full_reparse' && options?.mode === 'full_reparse' ? 1 : resumePage,
+          reparseLeaseToken,
+          parseRevision: cur.parse_revision,
+          companyId: cur.company_id,
+        };
       });
-      try {
-        await this.launcher.launchIngest({
-          workspaceId: ctx.workspaceId,
-          companyId: claimResult.companyId,
-          documentId,
-          resumePage: claimResult.resumePage,
-        });
-      } catch (error) {
+      const rollbackClaim = async () => {
+        const rollbackPatch =
+          claimResult.effectiveMode === 'failed_pages'
+            ? { recoveryInProgress: false }
+            : { fullParsePending: false };
         await this.prisma
           .withWorkspace(ctx.workspaceId, (tx) =>
             tx.$executeRaw(Prisma.sql`
               UPDATE "seller_document"
               SET "lease_token" = NULL,
                   "lease_until" = NULL,
-                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || '{"fullParsePending":false}'::jsonb,
+                  "parsed_meta" = COALESCE("parsed_meta", '{}'::jsonb) || ${JSON.stringify(rollbackPatch)}::jsonb,
                   "updated_at" = now()
               WHERE "id" = ${documentId}::uuid
                 AND "workspace_id" = ${ctx.workspaceId}::uuid
@@ -1025,6 +1084,37 @@ export class SellerDocumentsService {
             `),
           )
           .catch(() => undefined);
+      };
+      try {
+        if (
+          claimResult.effectiveMode === 'failed_pages' &&
+          typeof this.launcher.launchFailedPagesRecovery === 'function'
+        ) {
+          await this.launcher.launchFailedPagesRecovery({
+            workspaceId: ctx.workspaceId,
+            companyId: claimResult.companyId,
+            documentId,
+            preclaimedLeaseToken: claimResult.reparseLeaseToken,
+            ...(typeof claimResult.parseRevision === 'number'
+              ? { expectedParseRevision: claimResult.parseRevision }
+              : {}),
+          });
+        } else {
+          await this.launcher.launchIngest({
+            workspaceId: ctx.workspaceId,
+            companyId: claimResult.companyId,
+            documentId,
+            resumePage: claimResult.resumePage,
+            failIfAlreadyStarted: true,
+          });
+        }
+      } catch (error) {
+        await rollbackClaim();
+        if (error instanceof Error && error.name === 'SellerDocumentWorkflowAlreadyStartedError') {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
+          });
+        }
         throw error;
       }
       return claimResult.updatedRow;

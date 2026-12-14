@@ -4,7 +4,9 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsIn,
   IsInt,
+  IsOptional,
   IsString,
   Length,
   Max,
@@ -107,6 +109,17 @@ export class CompleteSellerDocumentMultipartDto {
   @ValidateNested({ each: true })
   @Type(() => MultipartCompletedPartDto)
   parts!: MultipartCompletedPartDto[];
+}
+
+export class RetrySellerDocumentDto {
+  @ApiPropertyOptional({
+    enum: ['failed_pages', 'full_reparse'],
+    description:
+      '已就绪 PDF 的重读模式：failed_pages 仅增量补读失败页（不改动已批准事实与版本）；full_reparse 整份重新解析（保留已批准事实存档，生成新版待审）',
+  })
+  @IsOptional()
+  @IsIn(['failed_pages', 'full_reparse'])
+  mode?: 'failed_pages' | 'full_reparse';
 }
 
 export class SellerDocumentPagePreviewDto {
@@ -220,6 +233,9 @@ export class SellerDocumentDto {
 
   @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
   autoRecoveryAt?: string | null;
+
+  @ApiPropertyOptional({ description: '是否正在执行失败页增量补读' })
+  recoveryInProgress?: boolean;
 
   @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   parsedMeta?: Record<string, unknown> | null;
@@ -338,7 +354,7 @@ export class SellerDocumentDto {
             pageStatus:
               row.status === 'failed_terminal'
                 ? 'failed'
-                : row.status !== 'ready' || parsedMeta.fullParsePending
+                : row.status !== 'ready' || parsedMeta.fullParsePending || parsedMeta.recoveryInProgress
                   ? 'reading'
                   : parsedMeta.tailParsePartial || failedPages.length > 0
                     ? 'partial'
@@ -357,6 +373,9 @@ export class SellerDocumentDto {
         : {}),
       ...(typeof parsedMeta?.autoRecoveryAt === 'string' || parsedMeta?.autoRecoveryAt === null
         ? { autoRecoveryAt: parsedMeta.autoRecoveryAt as string | null }
+        : {}),
+      ...(typeof parsedMeta?.recoveryInProgress === 'boolean'
+        ? { recoveryInProgress: parsedMeta.recoveryInProgress }
         : {}),
       processingErrorCode: row.processingErrorCode,
       chunkCount: row.chunkCount,

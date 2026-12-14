@@ -16,7 +16,7 @@ import {
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { IncomingMessage } from 'node:http';
 import type { Response } from 'express';
 import { AuthGuard } from '../auth/auth.guard';
@@ -31,6 +31,7 @@ import {
   InitSellerDocumentMultipartResponseDto,
   PresignSellerDocumentDto,
   PresignSellerDocumentResponseDto,
+  RetrySellerDocumentDto,
   SellerDocumentDto,
   UploadSellerDocumentPartResponseDto,
 } from './dto/seller-document.dto';
@@ -86,9 +87,10 @@ export class SellerCompanyDocumentsController {
     @Param('documentId', ParseUUIDPipe) documentId: string,
     @Req() req: IncomingMessage & { body?: unknown },
     @Headers('content-type') contentType?: string,
-    @Headers('content-length') contentLength?: string,
   ): Promise<Enveloped<SellerDocumentDto>> {
     const bodyOrStream = Buffer.isBuffer(req.body) ? req.body : req;
+    const rawContentLength = req.headers['content-length'];
+    const contentLength = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
     const row = await this.documents.uploadContent(
       ctx,
       companyId,
@@ -325,7 +327,10 @@ export class SellerDocumentsController {
     ) {
       response.setHeader('Content-Length', String(content.contentLength));
     }
-    response.setHeader('Cache-Control', 'private, max-age=300');
+    response.setHeader('Cache-Control', 'private, no-cache');
+    if (content.etag) {
+      response.setHeader('ETag', content.etag);
+    }
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.on('close', () => {
       if (!response.writableEnded && !content.stream.destroyed) {
@@ -357,13 +362,15 @@ export class SellerDocumentsController {
   @Post(':documentId/retry')
   @RequireScopes('acquisition:write')
   @HttpCode(202)
-  @ApiOperation({ summary: '重试失败或排队中的资料解析' })
+  @ApiOperation({ summary: '重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析' })
+  @ApiBody({ type: RetrySellerDocumentDto, required: false })
   @ApiEnvelope(SellerDocumentDto, { status: 202 })
   async retry(
     @Ctx() ctx: RequestContext,
     @Param('documentId', ParseUUIDPipe) documentId: string,
+    @Body() dto?: RetrySellerDocumentDto,
   ): Promise<Enveloped<SellerDocumentDto>> {
-    return envelope(SellerDocumentDto.from(await this.documents.retry(ctx, documentId)));
+    return envelope(SellerDocumentDto.from(await this.documents.retry(ctx, documentId, { mode: dto?.mode })));
   }
 
   @Delete(':documentId')

@@ -16,7 +16,10 @@ export { backlogSweepWorkflow } from "./backlog.workflow";
 export { externalIntentSweepWorkflow } from "./external-intent.workflow";
 export { deletionWorkflow } from "./deletion.workflow";
 export { personalArtifactCleanupWorkflow } from "./personal-artifact-cleanup.workflow";
-export { sellerDocumentIngestWorkflow } from "../seller-knowledge/seller-document-ingest.workflow";
+export {
+  sellerDocumentIngestWorkflow,
+  sellerDocumentTransientRecoveryWorkflow,
+} from "../seller-knowledge/seller-document-ingest.workflow";
 export { sellerDocumentPendingCleanupWorkflow } from "./seller-document-pending-cleanup.workflow";
 export { contactReverifySweepWorkflow } from "./contact-reverify.workflow";
 export { contactWeeklyReportWorkflow } from "./contact-weekly-report.workflow";

@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
@@ -42,6 +42,13 @@ class ClaimTransitionDto {
   @IsInt()
   @Min(1)
   expectedVersion?: number;
+
+  @ApiPropertyOptional({
+    description: '成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录）',
+  })
+  @IsOptional()
+  @IsBoolean()
+  visualReviewConfirmed?: boolean;
 }
 
 class ResolveConflictDto {
@@ -122,7 +129,13 @@ export class ClaimController {
     @Param('claimId', ParseUUIDPipe) claimId: string,
     @Body() dto: ClaimTransitionDto,
   ): Promise<Enveloped<ClaimDto>> {
-    return envelope(ClaimDto.from(await this.claims.transition(ctx, claimId, 'APPROVED', dto?.expectedVersion)));
+    return envelope(
+      ClaimDto.from(
+        await this.claims.transition(ctx, claimId, 'APPROVED', dto?.expectedVersion, {
+          visualReviewConfirmed: dto?.visualReviewConfirmed === true,
+        }),
+      ),
+    );
   }
 
   @Post('claims/:claimId/reject')
