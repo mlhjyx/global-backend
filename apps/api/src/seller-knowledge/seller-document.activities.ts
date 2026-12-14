@@ -25,7 +25,7 @@ import {
 } from './seller-document-ingest-policy';
 import { createSellerDocumentPendingCleanupActivities } from './seller-document-pending-cleanup.activities';
 import type { SellerDocumentClaimsService } from './seller-document-claims.service';
-import { groundDocumentProductsWithSuggestions, type ModelClaimSuggestion } from './seller-document-claim-extractor';
+import { groundSourcePageProducts, type ModelClaimSuggestion } from './seller-document-claim-extractor';
 import { analyzeSellerDocumentTextChunks, type SellerDocumentAiProduct } from './seller-document-ai-analyzer';
 // The first segment publishes immediately. Subsequent activities append bounded segments.
 const MAX_DOCUMENT_BYTES = 200 * 1024 * 1024;
@@ -444,11 +444,11 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         if (p !== undefined && !extractedPageSet.has(p)) skippedPageSet.add(p);
       }
     }
-    // 单遍构建分块索引：确定性过滤跨型号错绑/合并列错位/前缀幻觉，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
-    const { groundedProducts, suggestionsByChunk: productSuggestionsByChunk } = groundDocumentProductsWithSuggestions(
+    // 按来源页构建分块索引：确定性过滤跨型号错绑/合并列错位/前缀幻觉，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
+    const { groundedProducts, suggestionsByChunk: productSuggestionsByChunk } = await groundSourcePageProducts(
       allProducts,
       args.chunks,
-      Number.MAX_SAFE_INTEGER,
+      args.signal,
     );
     const aiProductsCount = new Set(groundedProducts.map(({ name }) => name)).size;
     for (const [seq, list] of productSuggestionsByChunk.entries()) {

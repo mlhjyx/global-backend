@@ -3285,3 +3285,36 @@ export function buildProductClaimSuggestions(
 ): Map<number, ModelClaimSuggestion[]> {
   return groundDocumentProductsWithSuggestions(products, chunks, maxPerProduct).suggestionsByChunk;
 }
+
+/** Ground against every source page of the product, including sibling chunks
+ * with table headers. Never borrow a matching number from an unrelated page. */
+export async function groundSourcePageProducts<T extends GroundedDocumentProductInput>(
+  products: readonly T[],
+  chunks: readonly GroundedDocumentChunkInput[],
+  signal?: AbortSignal,
+) {
+  const bySeq = new Map(chunks.map(chunk => [chunk.seq, readChunkProvenance(chunk.meta).pageNumber]));
+  const groups = new Map<string, { items: T[]; source: readonly GroundedDocumentChunkInput[] }>();
+  for (const product of products) {
+    const seqs = new Set(product.sourceChunkSeqs);
+    const pages = new Set([...seqs].map(seq => bySeq.get(seq)).filter((n): n is number => n !== undefined));
+    if (product.pageNumber) pages.add(product.pageNumber);
+    const source = pages.size ? chunks.filter(chunk => pages.has(bySeq.get(chunk.seq) ?? -1))
+      : seqs.size ? chunks.filter(chunk => seqs.has(chunk.seq)) : chunks;
+    const key = source.map(chunk => chunk.seq).join(',');
+    const group = groups.get(key) ?? { items: [] as T[], source };
+    group.items.push(product);
+    groups.set(key, group);
+  }
+  const groundedProducts: T[] = [];
+  const suggestionsByChunk = new Map<number, ModelClaimSuggestion[]>();
+  for (const {items, source} of groups.values()) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    signal?.throwIfAborted();
+    const result = groundDocumentProductsWithSuggestions(items, source, Number.MAX_SAFE_INTEGER);
+    groundedProducts.push(...result.groundedProducts);
+    for (const [seq, list] of result.suggestionsByChunk)
+      suggestionsByChunk.set(seq, [...(suggestionsByChunk.get(seq) ?? []), ...list]);
+  }
+  return {groundedProducts, suggestionsByChunk};
+}

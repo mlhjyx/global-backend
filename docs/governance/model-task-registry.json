@@ -123,12 +123,13 @@
     },
     "seller_document.analyze": {
       "promptVersion": "prompt-v3",
-      "promptTemplateHash": "5de26995b7309e33ff2c545e9a44bdc52930161c6998ee7427d06159e0f6c1f5",
+      "promptTemplateHash": "e2d4962ec6fb7ccd9a9f7e5590735235d21936c8e0716f9f1eac974b627d3bbb",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA",
+        "apps/api/src/common/document-reader.ts#pagePrompt",
         "apps/api/src/common/document-reader.ts#transcribe"
       ],
       "sourceDefaultModel": "deepseek-flash",
