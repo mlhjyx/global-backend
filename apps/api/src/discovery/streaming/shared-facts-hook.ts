@@ -374,6 +374,10 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         degraded: false,
       };
     }
+    if (query.question && query.queryEmbedding === undefined) {
+      const queryEmbedding = await this.embedQueryText(query.question.text);
+      return this.recallService.recallCandidates({ ...query, queryEmbedding });
+    }
     return this.recallService.recallCandidates(query);
   }
 

@@ -9,6 +9,8 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { ModelGateway } from '../model-gateway/model-gateway';
+import { selectAnswerEvidence } from '../ai-tasks/retrieval-answerability';
 import { randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { PrismaService } from '../prisma/prisma.service';
@@ -152,6 +154,7 @@ export class SellerDocumentsService {
     private readonly embeddings: EmbeddingsClient,
     @Inject(SELLER_DOCUMENTS_INGEST_LAUNCHER)
     private readonly launcher: SellerDocumentsIngestLauncher,
+    private readonly gateway: ModelGateway,
   ) {}
 
   async presign(
@@ -804,7 +807,21 @@ export class SellerDocumentsService {
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
-    return verifyAndRankSearchCandidates(plan, candidateRows, n);
+    const ranked = verifyAndRankSearchCandidates(plan, candidateRows, n);
+    const hits = await selectAnswerEvidence(
+      { text: trimmed, workspaceId: ctx.workspaceId, gateway: this.gateway },
+      'seller', ranked, (hit) => ({
+        title: hit.filename,
+        verifiedSubject: plan.models.length === 1 ? plan.models[0].raw : undefined,
+        text: hit.text,
+      }),
+    );
+    if (!hits) {
+      throw new ServiceUnavailableException({
+        error: { code: 'SELLER_DOCUMENT_SEARCH_UNAVAILABLE', message: '资料核对暂时不可用，请稍后重试' },
+      });
+    }
+    return hits;
   }
 
   async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {

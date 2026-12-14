@@ -1,3 +1,4 @@
+import { selectAnswerEvidence, type RetrievalQuestion } from '../ai-tasks/retrieval-answerability';
 import { directProductTerms, productFamilyVerificationTerms, type ProductIntent } from './product-intent';
 import { assessSharedPoolEvidence, sharedFactCurrent } from './shared-pool-evidence';
 import type { EntityGraphQueryEmbedding } from '../shared-facts/entity-graph-types';
@@ -32,6 +33,8 @@ const EMPTY_COOLDOWN: DomainCooldownStatus = Object.freeze({
 });
 
 export interface SharedPoolRecallQuery {
+  /** Explicit knowledge question only. ICP discovery ranks leads that can still need verification. */
+  readonly question?: RetrievalQuestion;
   readonly countries?: readonly string[];
   readonly tradeRoles?: readonly ObjectiveTradeRole[];
   readonly excludedTradeRoles?: readonly ObjectiveTradeRole[];
@@ -185,6 +188,7 @@ export function rankSharedPoolCandidates(input: {
     const { fact, similarityScore } = row;
     const evidence = assessSharedPoolEvidence(fact, { ...input.query, nowMs });
     if (evidence.productMatch === 'none') continue;
+    if (input.query.question && (!evidence.current || evidence.marketNeedsVerification || evidence.productMatch !== 'direct')) continue;
     const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
     const cooldown = input.cooldownByDomain.get(fact.domain) ?? EMPTY_COOLDOWN;
     if (cooldown.cooledDown) cooledDownCount += 1;
@@ -340,6 +344,20 @@ export class SharedPoolRecallService implements SharedPoolRecallPort {
     }
 
     const result = rankSharedPoolCandidates({ rows, cooldownByDomain, query: { ...query, limit }, nowMs });
+    if (query.question) {
+      const candidates = await selectAnswerEvidence(
+        query.question, 'company', result.candidates,
+        ({ profile: p }) => ({
+          title: p.legalName ?? p.domain,
+          text: JSON.stringify({
+            country: p.country, role: p.tradeRole, summary: p.summary, products: p.productTags,
+            applications: p.applicationSegments, certifications: p.certifications,
+            brands: p.partnerBrands, markets: p.endMarkets,
+          }),
+        }),
+      );
+      return { ...result, candidates: candidates ?? [], degraded: cooldownDegraded || candidates === null };
+    }
     return cooldownDegraded ? { ...result, degraded: true } : result;
   }
 }

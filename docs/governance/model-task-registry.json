@@ -547,6 +547,27 @@
       ],
       "cacheable": false,
       "registeredOnly": false
+    },
+    "retrieval.answerability": {
+      "promptVersion": "prompt-v1",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "reasoningEffort": null,
+      "timeoutMs": 25000,
+      "primaryAttemptTimeoutMs": null,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_RETRIEVAL_MODEL"
+      ],
+      "cacheable": false,
+      "promptSources": [
+        "apps/api/src/ai-tasks/retrieval-answerability.ts",
+        "apps/api/src/discovery/shared-pool-recall.ts#recallCandidates",
+        "apps/api/src/seller-knowledge/seller-documents.service.ts#search"
+      ],
+      "routeTier": "dedicated",
+      "registeredOnly": false,
+      "promptTemplateHash": "188bb8d4e75757ce270336100eb4ef09a48f7af7d814e503936c1c147b213550"
     }
   },
   "calls": [
@@ -1972,6 +1993,30 @@
       ],
       "cacheable": true,
       "timingNotes": "首屏并发首尝试 20 秒、总限 35 秒（受 48 秒交互总窗口约束）；后台补跑首尝试 30 秒、总限 120 秒；不受 MODEL_ACQUISITION_MODEL 影响，不走 luna 预判跳过。"
+    },
+    {
+      "id": 54,
+      "taskId": "retrieval.answerability",
+      "name": "retrieval.answerability（资料和公司问答证据）",
+      "code": "apps/api/src/ai-tasks/retrieval-answerability.ts",
+      "purpose": "在已授权的候选中核对原问题所需的证据，只返回下标",
+      "route": "registered",
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "promptVersion": "prompt-v1",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "reasoningEffort": null,
+      "timeoutMs": 25000,
+      "primaryAttemptTimeoutMs": null,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_RETRIEVAL_MODEL"
+      ],
+      "cacheable": false
     }
   ]
 }
