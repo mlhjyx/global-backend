@@ -98,6 +98,7 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
   fullName: string;
   channels: PersonalChannel[];
   published: boolean;
+  pageBinding?: import('./provider-contract').WebsitePageBinding;
   registryValues: string[];
   companySharedNumbers?: ReadonlySet<string>;
   sourcePages?: readonly (string | null | undefined)[];
@@ -137,6 +138,8 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     const owners = people.filter(person => carriesChannel(person, channel));
     owners.forEach(person => claimedBy.add(person.id));
     const [owner] = owners;
+    if (input.pageBinding && (input.pageBinding.status !== 'CURRENT' ||
+        !owner || !normSamePerson(input.fullName, owner.fullName))) continue;
     if (!input.published || owners.length !== 1 || !owner ||
         !verifiedChannels(owner).some(p => sameChannel(p, channel))) continue;
     if (!await otherCompanyClaimsChannel(tx, input.workspaceId, input.companyId, channel, owner))
@@ -202,7 +205,13 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     input.registryValues.length > 1 || people.some(p => similarNames(input.fullName, p.fullName)) };
 }
 
+function normSamePerson(a: string, b: string): boolean {
+  const name = normalizePersonName(a);
+  return Boolean(name && name === normalizePersonName(b));
+}
+
 export interface SameCompanyNamedResolveInput {
+  pageBinding?: import('./provider-contract').WebsitePageBinding;
   people: Awaited<ReturnType<typeof loadCompanyPeople>>;
   fullName: string;
   title?: string;
@@ -715,6 +724,9 @@ export function resolveSameCompanyNamedPerson(
       continue;
     }
 
+    // A claim from a different page or an earlier job cannot inherit points by name alone.
+    if (input.pageBinding && (!exactSameName || input.pageBinding.status !== 'CURRENT' ||
+        (!hasStrongCorroboration && (!samePage || input.channels.length > 0)))) continue;
     if (hasStrongCorroboration) {
       qualified.push({
         contactId: person.id,

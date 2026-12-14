@@ -176,7 +176,20 @@ export interface DiscoveryOptions {
  */
 export const GENERIC_CONTACT_TITLE = 'switchboard';
 
+export interface WebsitePageBinding {
+  observationDigest?: string;
+  claimedTitle?: string;
+  pending?: { email?: string; additionalEmails?: readonly string[]; social: string[] };
+  digest: string;
+  block?: string;
+  status: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY';
+  reason: string;
+  points: Record<string, string>;
+  rejected: string[];
+}
+
 export interface ProviderContactRecord {
+  pageBinding?: WebsitePageBinding;
   /** Immutable provider document and position. Used only to replay that observation. */
   observationRef?: string;
   externalId: string;

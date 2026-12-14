@@ -102,7 +102,7 @@ export function looksLikeOrganizationName(name: string): boolean {
  * 或 `(MBA)`），剥掉名前位置的德语学术称号（`Dr.` / `Dipl.-Wirt.-Ing.` / `Ing.`…，M5 第三轮：
  * 同一人带/不带称号必须落同一存储名与去重键），剩余部分仍带机构特征才丢弃；清洗后至少两个词。
  */
-export function cleanPersonName(raw: string): string | null {
+export function cleanPersonName(raw: string, context?: { title?: string; text: string }): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const stripped = trimmed
@@ -113,7 +113,10 @@ export function cleanPersonName(raw: string): string | null {
   if (looksLikeOrganizationName(base)) return null;
   // 词数按**剥称号前**判定：保留「Dr. Müller」这类只有姓、但在源页上成对出现的条目（旧行为），
   // 落库名仍是剥过称号的形；纯称号（"Dr."）仍按单 token 拒绝。
-  if (base.split(/\s+/u).filter(Boolean).length < 2) return null;
+  if (base.split(/\s+/u).filter(Boolean).length < 2) {
+    if (!/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,8}$/u.test(base) ||
+        !context?.title || context.title.includes(base) || !context.text.includes(base)) return null;
+  }
   const candidate = stripAcademicTitles(base);
   return candidate || null;
 }
@@ -155,7 +158,8 @@ export async function extractPeopleFromPage(
   const result = ctx.signal ? await l2ModelSlots.withTenantSlot(ctx.workspaceId, extract, ctx.signal) : await extract();
   const people: ExtractedPerson[] = [];
   for (const person of result.data?.people ?? []) {
-    const name = cleanPersonName(person.full_name ?? '');
+    const name = cleanPersonName(person.full_name ?? '', page.companyDomain
+      ? { title: person.title ?? undefined, text: page.text } : undefined);
     if (name === null) continue;
     people.push({ ...person, full_name: name });
   }

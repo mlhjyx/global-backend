@@ -13,7 +13,7 @@ import { cleanEmail } from '../../acquisition/clean';
 import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
-import { restoreCfEmailsInDocument } from '../email-deobfuscation';
+import { decodeObfuscatedEmails, restoreObfuscatedEmailsInDocument } from '../email-deobfuscation';
 import { safeDecodeURIComponent } from '../email-deobfuscation-primitives';
 import { normDigits, normEvalName } from '../page-person-contact-verifier';
 import type { StructuredPersonCard } from '../shared-contact-channel-extractor';
@@ -941,6 +941,20 @@ function hasCrossCardBranchBoundary(
   return false;
 }
 
+// Keep decoded addresses on their original leaf. Page-wide recovery from scripts or
+// embedded state has no card locator and must never create a synthetic person association.
+export function restoreCardEmails(doc: Document, html: string): void {
+  restoreObfuscatedEmailsInDocument(doc, { rawHtml: html });
+  doc.querySelectorAll('[data-deobfuscated-emails]').forEach(el => el.remove());
+  for (const el of doc.querySelectorAll('a,span,p,td,li,dd,div')) {
+    if (el.children.length || el.closest('script,style,template,noscript')) continue;
+    const text = el.textContent ?? '';
+    if (text.length > 260 || !/[([]at[)\]]/iu.test(text)) continue;
+    const decoded = decodeObfuscatedEmails(text, 2);
+    if (decoded.length === 1) el.appendChild(doc.createTextNode(' ' + decoded[0]));
+  }
+}
+
 interface ResolvedSameCardEntry {
   readonly candidate: WebsitePersonCandidate;
   readonly cardKey: string;
@@ -1002,7 +1016,7 @@ export function buildSameCardEmailMatcher(args: {
     let doc: Document;
     try {
       doc = parseHTML(page.html.slice(0, MAX_HTML_SCAN_BYTES)).document as unknown as Document;
-      restoreCfEmailsInDocument(doc);
+      restoreCardEmails(doc, page.html);
     } catch {
       return pageMap;
     }
@@ -1037,7 +1051,7 @@ export function buildSameCardEmailMatcher(args: {
     // Also index leaf elements containing plain-text emails (when not wrapped in a mailto anchor)
     const root = doc.body ?? doc.documentElement;
     if (root) {
-      for (const el of Array.from(root.querySelectorAll('p,span,div,td,li,dd,address,a,strong,b,em,small'))) {
+      for (const el of Array.from(root.querySelectorAll('article,p,span,div,td,li,dd,address,a,strong,b,em,small'))) {
         if (el.closest('script,style,template,noscript')) continue;
         const txt = el.textContent ?? '';
         if (!txt.includes('@') || txt.length > MAX_SINGLE_CARD_TEXT_CHARS) continue;
@@ -1061,6 +1075,12 @@ export function buildSameCardEmailMatcher(args: {
     };
 
     for (const [email, nodes] of nodesByEmail.entries()) {
+      // A second staff card may have been missed by the model. Its address is still shared.
+      const containers = new Set(nodes.map(node => node.closest('article,tr,li,[itemtype$="Person"]')).filter(Boolean));
+      if (containers.size > 1) {
+        pageMap.set(email, null);
+        continue;
+      }
       const matchedPeopleKeys = new Set<string>();
       let chosenCandidate: WebsitePersonCandidate | undefined;
       let chosenCardEl: Element | undefined;
@@ -1071,7 +1091,7 @@ export function buildSameCardEmailMatcher(args: {
         for (let depth = 0; depth <= MAX_SINGLE_CARD_WALK_DEPTH && cur; depth += 1) {
           const tag = (cur.localName ?? '').toLowerCase();
           if (STOP_CARD_WALK_TAGS.has(tag)) break;
-          const rawText = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          const rawText = Array.from(cur.childNodes, node => node.textContent).join(' ').replace(/\s+/gu, ' ').trim();
           if (rawText.length > MAX_SINGLE_CARD_TEXT_CHARS) break;
 
           const isAllowedCardTag =

@@ -29,6 +29,8 @@ const DOM_HIDDEN_NEAR_AT_RE =
   /(?:(?:display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b|\bd-none\b|<!--)[^<]{0,80}(?:<\/[a-z]{1,12}>)?(?:<[a-z]{1,12}\b[^<>]{0,80}>)?[^<]{0,40}@|@[^<]{0,64}(?:<\/[a-z]{1,12}>)?<(?:span|i|b|em|strong|small|font|s|u|sup|sub|abbr|bdi|del|ins|mark|label)\b[^<>]{0,160}(?:display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b|\bd-none\b)|@[^<]{0,64}<!--)/iu;
 
 function needsDomCssRestore(html: string): boolean {
+  if (/>\s*(?:@|&#0*64;|&#x0*40;)\s*<\//iu.test(html)) return true;
+  if (/&#(?:0*64|x0*40);/iu.test(html) && /display\s*:\s*none|visibility\s*:\s*hidden|\bhidden\b|d-none|<!--/iu.test(html)) return true;
   if (DOM_EXPLICIT_OBF_HINT_RE.test(html)) return true;
   if (/<style\b/iu.test(html) && DOM_STYLE_PSEUDO_HINT_RE.test(html)) return true;
   if (!html.includes('@')) return false;

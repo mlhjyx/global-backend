@@ -1,3 +1,4 @@
+import { chunkPageHtml } from '../page-person-contact-chunker';
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { extractHttpFirstPageFromHtml } from '../../adapters/http-first-fetch';
 /**
@@ -42,8 +43,32 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
   return Number.isSafeInteger(parsed) && parsed >= 100 && parsed <= 5000 ? parsed : 300;
 }
 
+// Keep a cursor into the assembled text. HTML byte offsets cannot be used to resume decoded text.
+export function peoplePageText(html: string, url: string, markdown = '') {
+  const bounded = html.slice(0, 3_000_000).replace(/[ \t]{128,}/gu, ' ');
+  const visible = stripHtmlToVisibleText(bounded);
+  const sections = new Set<string>();
+  try {
+    const { atomicBlocks } = chunkPageHtml({ pageId: 'page', pageUrl: url, html: bounded });
+    for (const b of atomicBlocks) {
+      if (b.isDocumentFooter || (!b.nameElementTexts?.length && !b.tableHeader &&
+          !b.signalSummary.hasEmail && !b.signalSummary.hasPhoneOrExt && !b.blockKind.includes('json'))) continue;
+      const text = [b.tableHeader, b.verbatimText].filter(Boolean).join('\n');
+      if (!visible.includes(text) || visible.length > 30_000) sections.add(text);
+    }
+  } catch { /* Preserve the original readable page when structured extraction fails. */ }
+  if (visible) sections.add(visible);
+  if (markdown && !visible.includes(markdown)) sections.add(markdown);
+  const assembled = [...sections].join('\n\n');
+  return {
+    text: assembled.slice(0, 30_000),
+    truncatedChars: Math.max(0, assembled.length - 30_000),
+    ...(assembled.length > 30_000 ? { nextOffset: 30_000 } : {}),
+  };
+}
+
 export type GuessedPageProbeResult =
-  | { kind: 'text'; text: string; html?: string }
+  | { kind: 'text'; text: string; html?: string; truncatedChars?: number; nextOffset?: number; finalUrl?: string }
   | { kind: 'skip_not_found' }
   | { kind: 'blocked'; blockSignal?: BreakerDomainBlockReason | 'rate_limit' }
   | { kind: 'fallback_browser'; finalUrl?: string };
@@ -76,7 +101,7 @@ export function extractPeopleUrlsFromSitemapXml(
     try {
       const parsed = new URL(raw);
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
-      parsed.search = '';
+      if (!/^\?lang=[a-z]{2}(?:-[a-z]{2})?$/iu.test(parsed.search)) parsed.search = '';
       parsed.hash = '';
       const cleanUrl = parsed.toString();
       if (!isCompanyWebsitePageUrl(cleanUrl, normalizedRoot, verifiedOrigins)) continue;
@@ -218,18 +243,20 @@ export async function probeGuessedPeoplePageHttpFirst(
         return { kind: 'fallback_browser' };
       }
       const rawHtml = (res.data.text ?? '').slice(0, 3_000_000);
-      const htmlForText = rawHtml.slice(0, 300_000);
+      const htmlForText = rawHtml.replace(/[ \t]{128,}/gu, ' ');
       const isHtml = /<(?:html|body|head|!doctype|div|p|section|article|main|a\b)/iu.test(rawHtml.slice(0, 65_536));
       if (useNavigationRecipe) {
         const page = extractHttpFirstPageFromHtml(htmlForText, res.data.finalUrl, { captureNavigation: captureCompanyContactNavigation });
-        if (page) return { kind: 'text', text: page.markdown.slice(0, 30_000), ...(isHtml ? { html: rawHtml } : {}) };
+        if (page) return { kind: 'text', ...peoplePageText(rawHtml, res.data.finalUrl, page.markdown),
+          finalUrl: res.data.finalUrl, ...(isHtml ? { html: rawHtml } : {}) };
       }
-      const visible = stripHtmlToVisibleText(htmlForText);
+      const prepared = peoplePageText(htmlForText, res.data.finalUrl);
+      const visible = prepared.text;
       if (visible.length >= httpFirstMinChars()) {
         const host = new URL(res.data.finalUrl).hostname.replace(/^www\./iu, '');
         const mailto = websiteHtmlEmailLinks(rawHtml, host).join('\n');
-        const text = mailto ? `${visible.slice(0, 28_000)}\n\n${mailto}` : visible.slice(0, 30_000);
-        return { kind: 'text', text, ...(isHtml ? { html: rawHtml } : {}) };
+        const text = mailto ? (visible + '\n\n' + mailto).slice(0, 30_000) : visible;
+        return { kind: 'text', ...prepared, text, finalUrl: res.data.finalUrl, ...(isHtml ? { html: rawHtml } : {}) };
       }
       const seedParsed = URL.parse(url);
       const finalParsed = URL.parse(res.data.finalUrl);

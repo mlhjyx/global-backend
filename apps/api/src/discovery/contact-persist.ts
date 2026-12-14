@@ -1,3 +1,5 @@
+import { websiteObservationDigest } from './website-observation';
+import { normalizePersonName } from './person-name';
 import { ContactWrites, personDeltaSelect, type ContactWriteDelta } from './contact-write-delta';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
@@ -530,6 +532,22 @@ export async function persistDiscoveredContacts(
     locked[0].country;
   const verifiedOrigins = collectVerifiedWebOrigins(readCompanyWebOrigins(locked[0].attributes));
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+  const website = args.adapterKey === 'decision_maker' || args.adapterKey === 'public_web';
+  const contacts = args.contacts.filter(c => {
+    if (!website || c.emailOcrEvidence) return true;
+    const binding = c.pageBinding;
+    const hasPoints = Boolean(c.email || c.phone || c.whatsapp || c.linkedin || c.xing ||
+      c.additionalEmails?.length || c.additionalPhones?.length || c.additionalPoints?.length);
+    if (!hasPoints && !binding) return true;
+    if (hasPoints && binding?.observationDigest !== websiteObservationDigest(c)) return false;
+    return !!binding && !!locked[0]?.domain && !!safeNonSocialSourceUrl(c.sourcePage) &&
+      isCompanyWebsitePageUrl(c.sourcePage!, locked[0].domain, verifiedOriginsOpt) &&
+      (!hasPoints || (binding.status === 'CURRENT' && !!binding.block && c.roleStatus === 'CONFIRMED' &&
+        (!c.email || (c.emailSourcePage === c.sourcePage && !!binding.points.email)) &&
+        (!c.phone || !!binding.points.phone) && (!c.whatsapp || !!binding.points.whatsapp) &&
+        (!c.linkedin || !!binding.points.linkedin) && (!c.xing || !!binding.points.xing)));
+  });
+  skippedInvalid += args.contacts.length - contacts.length;
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
   // The resolver mutates its roster as it processes the batch.
   const original = new Map(people.map(person => [person.id, { ...person }] as const));
@@ -675,7 +693,7 @@ export async function persistDiscoveredContacts(
       }
     }
     const incomingBatchSharedKeys = new Set<string>();
-    for (const cand of args.contacts) {
+    for (const cand of contacts) {
       if (!cand.fullName?.trim()) continue;
       const candObsDate = safeObservedAt(cand.observedAt) ?? new Date();
       const candEmails = new Set<string>();
@@ -883,18 +901,46 @@ export async function persistDiscoveredContacts(
     rawVal: string | undefined,
     ext?: string | null,
   ): boolean => {
-    if (!rawVal || hardSharedStaffNumbers.size === 0 || !isNumberChannelKind(channel)) return false;
+    if (!rawVal || !isNumberChannelKind(channel)) return false;
     if (normalizeContactPhoneExt(ext)) return false;
     const canonical = canonicalizeNumberValueForKey(channel, rawVal);
-    if (hardSharedStaffNumbers.has(canonical)) return true;
+    if (hardSharedStaffNumbers.has(canonical) || (website && companySharedNumbers.has(canonical))) return true;
     const e164 = extractCanonicalE164FromNumberChannel(channel, rawVal, companyCountryHint);
     if (!e164) return false;
-    return equivalentE164PhoneValues(e164).some((eq) => hardSharedStaffNumbers.has(eq));
+    return equivalentE164PhoneValues(e164).some((eq) => hardSharedStaffNumbers.has(eq) || (website && companySharedNumbers.has(eq)));
   };
 
   const runContactIds = getSameRunContactIds(tx, args.workspaceId, args.company.id);
   let countryBackfillChecked = false;
-  for (const candidate of args.contacts) {
+  for (const originalCandidate of contacts) {
+    const candidate = { ...originalCandidate };
+    const binding = website && candidate.pageBinding
+      ? { ...candidate.pageBinding, rejected: [...candidate.pageBinding.rejected] } : undefined;
+    const pending = binding?.pending;
+    const pendingEmails = [pending?.email, ...(pending?.additionalEmails ?? [])].filter((v): v is string => !!v);
+    if (pendingEmails.some(v => args.suppressedEmails.has(v) || suppressedDomains.has(v.split('@')[1] ?? ''))) {
+      if (candidate.identityReview === 'PENDING') {
+        skippedSuppressed += 1;
+        continue;
+      }
+      if (binding) binding.pending = undefined;
+    }
+    if (binding) {
+      // Conflicting ownership blocks only that channel, never the rest of the observation.
+      const otherOwners = people.filter(p => normalizePersonName(p.fullName) !== normalizePersonName(candidate.fullName));
+      const contested = (type: PersonalChannel['type'], value?: string, phoneExt?: string) => {
+        if (!value || !otherOwners.some(p => carriesChannel(p, { type, value, phoneExt }))) return false;
+        binding.rejected.push(type + '_owner_conflict');
+        return true;
+      };
+      for (const type of ['email', 'whatsapp', 'linkedin', 'xing'] as const) {
+        if (contested(type, candidate[type])) candidate[type] = undefined;
+      }
+      if (contested('phone', candidate.phone, candidate.phoneExt)) candidate.phone = undefined;
+      candidate.additionalPhones = candidate.additionalPhones?.filter(p => !contested('phone', p.value, p.phoneExt));
+      candidate.additionalEmails = candidate.additionalEmails?.filter(v => !contested('email', v));
+      candidate.additionalPoints = candidate.additionalPoints?.filter(p => !contested(p.type, p.value));
+    }
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
     if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
       skippedInvalid += 1;
@@ -1052,6 +1098,7 @@ export async function persistDiscoveredContacts(
       workspaceId: args.workspaceId,
       companyId: args.company.id,
       fullName: c.fullName,
+      pageBinding: binding,
       channels,
       registryValues,
       companySharedNumbers,
@@ -1158,6 +1205,24 @@ export async function persistDiscoveredContacts(
      *  - 带显式 `rawLabel` 时绝不记成 `no_label_on_page`；网页调用方既无位置又无标签时不虚标 HIGH。
      */
     const promoteAndUpsertObservedPoints = async (targetContactId: string): Promise<void> => {
+      if (binding && profileSourceUrl) {
+        const observation = {
+          ...binding, companyId: args.company.id, title: c.title, roleStatus: personRoleStatus,
+          publishedAt: provenance.sourcePublishedAt, method: provenance.acquisitionMethod,
+          channels: points.filter(p => p.value).map(p => ({
+            type: p.type, value: p.value, extension: p.phoneExt, hotline: p.alsoCompanyHotline,
+          })),
+        };
+        await tx.fieldEvidence.create({ data: {
+          workspaceId: args.workspaceId, entityType: 'contact', entityId: targetContactId,
+          field: 'person.page_binding',
+          value: encryptPii(JSON.stringify(observation), {
+            workspaceId: args.workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+          }),
+          providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
+          sourceUrl: profileSourceUrl, fetchedAt: observedAt, allowedActions: ['display', 'match'], dataClass: 'red',
+        } });
+      }
       const numberPointsForPromotion = points
         .filter((p): p is typeof p & { value: string } => Boolean(p.value) && isNumberChannelKind(p.type))
         .map((p) => ({
@@ -1357,6 +1422,7 @@ export async function persistDiscoveredContacts(
           people,
           fullName: c.fullName,
           title: c.title,
+          pageBinding: binding,
           channels,
           registryValues,
           sourcePages: [c.sourcePage, c.emailSourcePage],

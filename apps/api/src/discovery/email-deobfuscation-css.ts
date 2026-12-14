@@ -667,7 +667,7 @@ export function stripInlineHiddenDecoysInContainer(
 
     for (const run of runs) {
       const decoys = run.filter((s): s is InlineRunDecoySeg => s.kind !== 'text');
-      if (decoys.length === 0) continue;
+      if (!decoys.length && run.length < 2) continue;
       const textSegs = run.filter((s): s is InlineRunTextSeg => s.kind === 'text');
       if (textSegs.length === 0) continue;
 
@@ -692,6 +692,14 @@ export function stripInlineHiddenDecoysInContainer(
       if (emailSpans.length === 0) continue;
 
       const triggeredSpans = new Set<number>();
+      // Only join a complete address split inside one inline flow. Never concatenate
+      // a preceding label or another complete address across sibling tags.
+      if (!isReversedMatch) {
+        for (const [i, span] of emailSpans.entries()) {
+          const parts = textSegs.filter(seg => seg.end > span.start && seg.start < span.end);
+          if (parts.length > 1 && parts.some(seg => seg.text.trim() === '@')) triggeredSpans.add(i);
+        }
+      }
       for (const decoy of decoys) {
         let shouldRemove = false;
         for (let si = 0; si < emailSpans.length; si += 1) {
