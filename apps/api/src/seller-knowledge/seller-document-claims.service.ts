@@ -318,6 +318,10 @@ export class SellerDocumentClaimsService {
         orderBy: { seq: 'asc' },
         ...(maxChunks ? { take: maxChunks } : {}),
       });
+      return {document,chunks};
+    }).then(async ({document,chunks}) => {
+      // Release the tenant transaction before CPU-bound work. Every draft write
+      // re-reads the current document and verifies its exact quoted bytes.
       let droppedModelSuggestions = 0;
       let foldedDuplicatesCount = 0;
       const chunkHashes = new Map<number, string>();
@@ -534,6 +538,7 @@ export class SellerDocumentClaimsService {
       if (hasModelSuggestions) {
         const emptyExclude = new Set<string>();
         for (const chunk of chunks) {
+          if (opts.automatic) await new Promise<void>(resolve => setImmediate(resolve));
           const sugList = opts.modelSuggestionsByChunk?.get(chunk.seq);
           if (!sugList || sugList.length === 0) continue;
           const headingPath = readChunkHeadingPath(chunk.meta);
@@ -564,6 +569,7 @@ export class SellerDocumentClaimsService {
         const modelKeys = new Set(modelFoldedMap.keys());
         const detFoldedMap = new Map<string, FoldedEntry>();
         for (const chunk of chunks) {
+          if (opts.automatic) await new Promise<void>(resolve => setImmediate(resolve));
           const headingPath = readChunkHeadingPath(chunk.meta);
           const chunkProv = readChunkProvenance(chunk.meta);
           const detList = extractDeterministicDocumentClaims(chunk.text, {
