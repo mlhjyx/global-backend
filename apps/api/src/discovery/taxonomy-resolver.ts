@@ -18,6 +18,12 @@ import {
   longestNaicsCandidateAncestor,
   naicsReferenceAncestors,
 } from '../ai-tasks/taxonomy-naics-refine';
+import {
+  buildTaxonomyNormalizePrompt,
+  buildTaxonomyNormalizeSchema,
+  resolveVerifiedTaxonomyCode,
+  type TaxonomyNormalizeModelOutput,
+} from '../ai-tasks/taxonomy-normalize-decision';
 
 /** taxonomy.refine_naics 的一次精修结果（不落任何平台表，由调用方记进本空间的查询计划）。 */
 export interface NaicsOfficialRefinement {
@@ -67,34 +73,55 @@ export interface CanonicalNode {
 
 const norm = (s: string): string => s.normalize('NFC').toLowerCase().trim();
 
-function taxonomyEnumSchema(
-  contract: NonNullable<ReturnType<typeof getTask>>,
-  codes: readonly string[],
-  description: string,
-): Record<string, unknown> {
-  const properties = contract.outputSchema.properties as Record<string, Record<string, unknown>>;
-  return {
-    ...contract.outputSchema,
-    properties: {
-      ...properties,
-      code: { ...properties.code, enum: [...codes, null], description },
-    },
-  };
-}
-
 /**
  * CPV 层级前缀：去尾零占位符（'42120000'→'4212'）。CPV 全为 8 位、子码自第一个非零位起分叉，
  * 故对全码做 startsWith 只命中锚自身；取有效前缀才能覆盖子树（42122000/42122130/42123000…）。
  */
 export { cpvSubtreePrefix };
 
-/** Serialize the complete bounded catalog and derive the response enum from the same rows. */
-function taxonomyCatalog(rows: readonly { code: string; labelEn: string; labels: unknown }[]) {
+/** Serialize the complete bounded catalog in sorted one-line-per-code form and derive the response enum from the same rows. */
+function taxonomyCatalog(
+  kind: 'industry' | 'country' | 'product' | 'cpv' | 'naics' | 'fda_product_code',
+  rows: readonly {
+    code: string;
+    parentCode?: string | null;
+    labelEn: string;
+    labels: unknown;
+    crosswalks?: unknown;
+  }[],
+) {
+  const sorted = [...rows].sort((a, b) => {
+    if (kind === 'industry') {
+      const aLetter = /^[A-Z]$/u.test(a.code);
+      const bLetter = /^[A-Z]$/u.test(b.code);
+      if (aLetter !== bLetter) return aLetter ? -1 : 1;
+    }
+    return a.code.localeCompare(b.code, 'en');
+  });
+  const lines = sorted.map(({ code, parentCode, labelEn, labels, crosswalks }) => {
+    const zh = (labels as Record<string, string> | null)?.zh;
+    if (kind === 'fda_product_code') {
+      const cfr = (crosswalks as { regulationNumber?: unknown } | null)?.regulationNumber;
+      const meta = [
+        ...(parentCode ? [`panel ${parentCode}`] : []),
+        ...(typeof cfr === 'string' && cfr ? [`21 CFR ${cfr}`] : []),
+      ];
+      return `${code}${meta.length ? ` [${meta.join(', ')}]` : ''} | ${labelEn}`;
+    }
+    if (kind === 'cpv') {
+      const prefix = cpvSubtreePrefix(code);
+      const meta = [`prefix ${prefix}`, ...(parentCode ? [`parent ${parentCode}`] : [])];
+      return `${code} [${meta.join(', ')}] | ${labelEn}${zh ? ` | ${zh}` : ''}`;
+    }
+    if (kind === 'industry' && code === 'C') {
+      return `${code} [sections 10-33] | ${labelEn}${zh ? ` | ${zh}` : ''}`;
+    }
+    const meta = parentCode ? ` [parent ${parentCode}]` : '';
+    return `${code}${meta} | ${labelEn}${zh ? ` | ${zh}` : ''}`;
+  });
   return {
-    codes: rows.map((row) => row.code),
-    json: JSON.stringify(rows.map(({ code, labelEn, labels }) => ({
-      code, en: labelEn, zh: (labels as Record<string, string> | null)?.zh,
-    }))),
+    codes: sorted.map((row) => row.code),
+    text: lines.join('\n'),
   };
 }
 
@@ -165,29 +192,30 @@ export class TaxonomyResolver {
     if (!contract) return null;
     const nodes = await this.prisma.canonicalTaxonomy.findMany({
       where: { kind },
-      select: { code: true, labelEn: true, labels: true },
+      select: { code: true, parentCode: true, labelEn: true, labels: true },
       take: 500,
     });
     if (!nodes.length) return null;
-    const catalog = taxonomyCatalog(nodes);
+    const catalog = taxonomyCatalog(kind, nodes);
 
-    const schema = taxonomyEnumSchema(
-      contract, catalog.codes, '归一到的标准码；无法归一则 null',
+    const schema = buildTaxonomyNormalizeSchema(
+      catalog.codes, '归一到的标准码；无适用码则 null',
     );
     try {
-      const result = await this.executeModelTask<{ code: string | null }>(
+      const result = await this.executeModelTask<TaxonomyNormalizeModelOutput>(
         {
           task: contract.id,
           system: contract.description,
           model: contract.model,
           schema,
-          prompt: `把词「${term}」归一到下面 ${kind} 标准码表中最匹配的一个 code（只能选表中已有的 code，选不到就返回 null）：\n${catalog.json}`,
+          prompt: buildTaxonomyNormalizePrompt(kind, term, catalog.text),
         },
         opts.workspaceId,
         opts.runId,
         opts.correlationId,
       );
-      const code = result.data?.code;
+      const verified = resolveVerifiedTaxonomyCode(kind, result.data, catalog.codes);
+      const code = verified.code;
       if (typeof code !== 'string' || !catalog.codes.includes(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt, kind, norm(term),
@@ -243,31 +271,32 @@ export class TaxonomyResolver {
     // 有界枚举：仅子树前缀命中的 CPV 码。
     const rows = await this.prisma.canonicalTaxonomy.findMany({
       where: { kind: 'cpv', OR: prefixes.map((p) => ({ code: { startsWith: p } })) },
-      select: { code: true, labelEn: true, labels: true },
+      select: { code: true, parentCode: true, labelEn: true, labels: true },
       take: 500,
     });
     if (!rows.length) return null;
 
     const contract = getTask('taxonomy.normalize');
     if (!contract) return null;
-    const catalog = taxonomyCatalog(rows);
-    const schema = taxonomyEnumSchema(
-      contract, catalog.codes, '子树内最匹配的 CPV 码；无则 null',
+    const catalog = taxonomyCatalog('cpv', rows);
+    const schema = buildTaxonomyNormalizeSchema(
+      catalog.codes, '子树内最匹配的 CPV 码；无适用码则 null',
     );
     try {
-      const result = await this.executeModelTask<{ code: string | null }>(
+      const result = await this.executeModelTask<TaxonomyNormalizeModelOutput>(
         {
           task: contract.id,
           system: contract.description,
           model: contract.model,
           schema,
-          prompt: `把产品「${product}」精修到下面 CPV 子码表中最匹配的一个 code（只能选表中已有 code，选不到返回 null）：\n${catalog.json}`,
+          prompt: buildTaxonomyNormalizePrompt('cpv', product, catalog.text),
         },
         opts.workspaceId,
         opts.runId,
         opts.correlationId,
       );
-      const code = result.data?.code;
+      const verified = resolveVerifiedTaxonomyCode('cpv', result.data, catalog.codes);
+      const code = verified.code;
       if (!inProductSubtree('cpv', code, anchors) || !catalog.codes.includes(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt, 'cpv', term,
@@ -320,31 +349,32 @@ export class TaxonomyResolver {
 
     const rows = await this.prisma.canonicalTaxonomy.findMany({
       where: { kind: 'naics', OR: prefixes.map((p) => ({ code: { startsWith: p } })) },
-      select: { code: true, labelEn: true, labels: true },
+      select: { code: true, parentCode: true, labelEn: true, labels: true },
       take: 500,
     });
     if (!rows.length) return null;
 
     const contract = getTask('taxonomy.normalize');
     if (!contract) return null;
-    const catalog = taxonomyCatalog(rows);
-    const schema = taxonomyEnumSchema(
-      contract, catalog.codes, '子树内最匹配的 NAICS 码；无则 null',
+    const catalog = taxonomyCatalog('naics', rows);
+    const schema = buildTaxonomyNormalizeSchema(
+      catalog.codes, '子树内最匹配的 NAICS 码；无适用码则 null',
     );
     try {
-      const result = await this.executeModelTask<{ code: string | null }>(
+      const result = await this.executeModelTask<TaxonomyNormalizeModelOutput>(
         {
           task: contract.id,
           system: contract.description,
           model: contract.model,
           schema,
-          prompt: `把产品「${product}」精修到下面 NAICS 子码表中最匹配的一个 code（只能选表中已有 code，选不到返回 null）：\n${catalog.json}`,
+          prompt: buildTaxonomyNormalizePrompt('naics', product, catalog.text),
         },
         opts.workspaceId,
         opts.runId,
         opts.correlationId,
       );
-      const code = result.data?.code;
+      const verified = resolveVerifiedTaxonomyCode('naics', result.data, catalog.codes);
+      const code = verified.code;
       if (!inProductSubtree('naics', code, prefixes) || !catalog.codes.includes(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt, 'naics', term,
@@ -474,31 +504,32 @@ export class TaxonomyResolver {
 
     const rows = await this.prisma.canonicalTaxonomy.findMany({
       where: { kind: 'fda_product_code', parentCode: { in: panelCodes } },
-      select: { code: true, labelEn: true, labels: true },
+      select: { code: true, parentCode: true, labelEn: true, labels: true, crosswalks: true },
       take: 500,
     });
     if (!rows.length) return null;
 
     const contract = getTask('taxonomy.normalize');
     if (!contract) return null;
-    const catalog = taxonomyCatalog(rows);
-    const schema = taxonomyEnumSchema(
-      contract, catalog.codes, 'panel 子树内最匹配的 FDA product code；无则 null',
+    const catalog = taxonomyCatalog('fda_product_code', rows);
+    const schema = buildTaxonomyNormalizeSchema(
+      catalog.codes, 'panel 子树内完全等价的 FDA product code；无适用码则 null',
     );
     try {
-      const result = await this.executeModelTask<{ code: string | null }>(
+      const result = await this.executeModelTask<TaxonomyNormalizeModelOutput>(
         {
           task: contract.id,
           system: contract.description,
           model: contract.model,
           schema,
-          prompt: `把医疗器械产品「${product}」精修到下面 FDA product code 表中最匹配的一个 code（只能选表中已有 code，选不到返回 null）：\n${catalog.json}`,
+          prompt: buildTaxonomyNormalizePrompt('fda_product_code', product, catalog.text),
         },
         opts.workspaceId,
         opts.runId,
         opts.correlationId,
       );
-      const code = result.data?.code;
+      const verified = resolveVerifiedTaxonomyCode('fda_product_code', result.data, catalog.codes);
+      const code = verified.code;
       if (typeof code !== 'string' || !catalog.codes.includes(code)) {
         await this.acknowledgeTaxonomyNoop(
           opts.workspaceId, result.durableReceipt,
@@ -553,7 +584,8 @@ export class TaxonomyResolver {
         workspaceId,
         runId,
         ...(correlationId === undefined ? {} : { correlationId }),
-        durableResultSchema: 'taxonomy-code/v1',
+        durableResultSchema:
+          input.task === 'taxonomy.normalize' ? 'taxonomy-code/v2' : 'taxonomy-code/v1',
       },
       { telemetry: this.runtimeTelemetry },
     );

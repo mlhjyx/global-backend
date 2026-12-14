@@ -344,9 +344,10 @@
       "registeredOnly": false
     },
     "taxonomy.normalize": {
-      "promptVersion": "prompt-v4",
-      "promptTemplateHash": "6c1fd676217fc0c2323f11962cc31f72e0d560ab9065b675c130128f22855e77",
+      "promptVersion": "prompt-v5",
+      "promptTemplateHash": "12f4a05ab871757871a0bc11755042dae50912985d03704b019f3af9b61a0f1d",
       "promptSources": [
+        "apps/api/src/ai-tasks/taxonomy-normalize-decision.ts",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveCpvForProduct",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveNaicsForProduct",
@@ -369,7 +370,7 @@
       "cacheable": false,
       "registeredOnly": false,
       "sourceFallbackModelsWhenEnabled": [
-        "deepseek-flash"
+        "gemini-3.8-flash"
       ]
     },
     "taxonomy.refine_naics": {
@@ -813,7 +814,7 @@
       "taskId": "taxonomy.normalize",
       "name": "taxonomy.normalize（国家/行业标准码）",
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
-      "purpose": "别名表未命中时，从 canonical_taxonomy 候选中选唯一标准码或返回 null",
+      "purpose": "别名表未命中时，从 canonical_taxonomy 候选中选唯一标准码或显式拒答留空，并经官方码与祖先规则核验",
       "route": "registered",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -826,13 +827,13 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "deepseek-flash"
+        "gemini-3.8-flash"
       ]
     },
     {
@@ -840,7 +841,7 @@
       "taskId": "taxonomy.normalize",
       "name": "taxonomy.normalize（CPV 采购子码）",
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
-      "purpose": "将产品词精修到 CPV 子树前缀内的单个 8 位码",
+      "purpose": "将产品词精修到 CPV 子树前缀内的单个 8 位码或显式留空，并核验官方 CPV 码前缀祖先",
       "route": "registered",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -853,13 +854,13 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "deepseek-flash"
+        "gemini-3.8-flash"
       ]
     },
     {
@@ -867,7 +868,7 @@
       "taskId": "taxonomy.normalize",
       "name": "taxonomy.normalize（NAICS 子码）",
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
-      "purpose": "将产品词精修到 NAICS 子树内的单个行业/产品码",
+      "purpose": "将产品词精修到 NAICS 子树内的单个行业/产品码或显式留空，并核验官方 NAICS 前缀祖先",
       "route": "registered",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -880,13 +881,13 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "deepseek-flash"
+        "gemini-3.8-flash"
       ]
     },
     {
@@ -894,7 +895,7 @@
       "taskId": "taxonomy.normalize",
       "name": "taxonomy.normalize（FDA 器械产品码）",
       "code": "apps/api/src/discovery/taxonomy-resolver.ts",
-      "purpose": "在已锚定医疗专科 Panel 下挑选 3 字母 FDA product code",
+      "purpose": "在已锚定医疗专科 Panel 下挑选完全等价的 3 字母 FDA product code，不允许相似或上级替代",
       "route": "registered",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
@@ -907,13 +908,13 @@
       "reasoningEffort": null,
       "timeoutMs": 60000,
       "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "deepseek-flash"
+        "gemini-3.8-flash"
       ]
     },
     {

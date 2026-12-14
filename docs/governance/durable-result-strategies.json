@@ -790,7 +790,7 @@
       "taskId": "taxonomy.normalize",
       "callsitePath": "apps/api/src/discovery/taxonomy-resolver.ts",
       "resultStrategy": "typed_projection",
-      "resultSchema": "taxonomy-code/v1",
+      "resultSchema": "taxonomy-code/v2",
       "operationIdentity": "model:taxonomy.normalize:<request-hash>",
       "privacyClass": "PUBLIC_ORGANIZATION",
       "domainAck": {
