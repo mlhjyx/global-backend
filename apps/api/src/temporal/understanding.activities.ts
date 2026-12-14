@@ -90,6 +90,7 @@ import {
   type OfferingSelectionMarker,
 } from '../company/offering-selection';
 import {
+  applySanitizedWebsiteOfferingSpan,
   hasReviewableWebsiteEvidence,
   hasReviewableWebsiteOfferingEvidence,
   resolveWebsiteClaimEvidence,
@@ -1094,7 +1095,7 @@ export function createUnderstandingActivities(deps: {
                     {
                       task: offeringsContract?.id ?? 'company_understanding.extract_offerings',
                       prompt: buildWebsiteExtractionPrompt(page.text, guided),
-                      system: buildWebsiteOfferingSystem(offeringsContract?.description, guided),
+                      system: buildDeepWebsiteOfferingSystem(offeringsContract?.description, guided),
                       model,
                       signal: mergedSignal,
                       schema: offeringsContract?.outputSchema ?? { required: ['offerings'] },
@@ -1116,15 +1117,7 @@ export function createUnderstandingActivities(deps: {
                   const siteContext = { sourceUrl: page.url };
                   const offerings = fromModel.flatMap((offering) => {
                     const span = resolveWebsiteOfferingEvidence(offering, page.text, siteContext);
-                    return span
-                      ? [{
-                          ...offering,
-                          ...(span.sanitizedAttributes !== undefined
-                            ? { attributes: span.sanitizedAttributes }
-                            : {}),
-                          evidence: span.combinedQuote ?? span.rawQuote,
-                        }]
-                      : [];
+                    return span ? [applySanitizedWebsiteOfferingSpan(offering, span)] : [];
                   });
                   offeringPages.push({ url: page.url, offerings });
                   processedOfferingPageUrls.push(page.url);
@@ -1716,7 +1709,9 @@ export function createUnderstandingActivities(deps: {
           {
             task: contract?.id ?? 'company_understanding.extract_offerings',
             prompt: buildWebsiteExtractionPrompt(args.text, Boolean(args.guided)),
-            system: buildWebsiteOfferingSystem(contract?.description, args.guided),
+            system: args.stage === 'deep'
+              ? buildDeepWebsiteOfferingSystem(contract?.description, args.guided)
+              : buildWebsiteOfferingSystem(contract?.description, args.guided),
             model,
             signal,
             schema: contract?.outputSchema ?? { required: ['offerings'] },
@@ -1738,13 +1733,7 @@ export function createUnderstandingActivities(deps: {
         return {
           offerings: fromModel.flatMap(offering => {
             const span = resolveWebsiteOfferingEvidence(offering, args.text, siteContext);
-            return span
-              ? [{
-                  ...offering,
-                  ...(span.sanitizedAttributes !== undefined ? { attributes: span.sanitizedAttributes } : {}),
-                  evidence: span.combinedQuote ?? span.rawQuote,
-                }]
-              : [];
+            return span ? [applySanitizedWebsiteOfferingSpan(offering, span)] : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
@@ -2157,6 +2146,24 @@ function buildWebsiteOfferingSystem(description: string | undefined, guided: boo
   return withUntrustedWebContentGuard(guided
     ? `${description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
     : description);
+}
+
+export const DEEP_WEBSITE_OFFERING_PROMPT_VERSION = 'prompt-v4';
+
+export function buildDeepWebsiteOfferingSystem(
+  description: string | undefined,
+  guided: boolean | undefined,
+): string {
+  const base = guided
+    ? `${description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
+    : (description ?? '');
+  return withUntrustedWebContentGuard(
+    `${base} 严格区分当前对外供应的产品规格与非产品上下文：` +
+      '（1）在设备上测试、试机或展示用的包装/客户/可持续材料（如 PET、HDPE、PLA、PP、铝箔、纸张等测试包材清单）不得写入产品 attributes（包括 materials/params），且纯包装容器/基材名称本身不得作为设备产品收录；' +
+      '（2）企业发展史、创业初期或已成历史的早期业务与样机里程碑，不得写入当前产品的 attributes，仅属历史早期业务且无当前供应依据的条目不得作为当前产品收录；' +
+      '（3）展会演示/亮相配置、新闻列表、月度机型归档、客户中标/案例通稿以及首页转载的新闻标题，不得单独从中抽取或写入产品 attributes（除非该新闻条目明确附有指向具体型号详情页的链接，或页面内存在独立的产品技术参数表/产品正文）。' +
+      '上述测试材料、历史里程碑与参展动态仅适合作为有原文依据的事实（claims），不要混入产品规格属性。',
+  );
 }
 
 function websiteModelText(text: string, bounded: boolean): string {
