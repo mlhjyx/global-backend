@@ -29,8 +29,17 @@ interface PageProgress {
   offerings?: PageOfferings;
 }
 
+export interface WebsiteBackfill {
+  links: SellerWebsiteLink[];
+  scheduled: string[];
+  followed: ('product' | 'market')[];
+  hasDetail: boolean;
+  delayMs: number;
+  catalog?: CrawledPage;
+}
+
 interface WebsitePageExtraction {
-  deferred?: SellerWebsiteLink[];
+  backfill?: WebsiteBackfill;
   partial: boolean;
   partialPages: number;
   homeUrl: string;
@@ -71,7 +80,7 @@ export async function extractWebsitePages(input: {
   setStage: (stage: UnderstandingStage) => void;
   saveHomepage?: (page: CrawledPage) => Promise<boolean>;
   twoStageFast?: boolean;
-  crawlDeadlineAt?: number;
+  subpageTargetAt?: number;
 }): Promise<WebsitePageExtraction> {
   const {
     website: authority,
@@ -81,7 +90,7 @@ export async function extractWebsitePages(input: {
     setStage,
     saveHomepage,
     twoStageFast = false,
-    crawlDeadlineAt,
+    subpageTargetAt,
   } = input;
   const website = authority.website;
   const workflowScope = CancellationScope.current();
@@ -89,26 +98,10 @@ export async function extractWebsitePages(input: {
   if (remaining <= 0) throw understandingTimeout();
 
   const deferred = new Map<string, SellerWebsiteLink>();
-  // Bound only the network work. Model calls launched from completed pages
-  // live in the outer scope and keep their original interactive deadline.
-  const boundedCrawl = <T>(execute: () => Promise<T>, until = crawlDeadlineAt): Promise<T> => {
-    if (until === undefined) return execute();
-    const left = until - Date.now();
-    if (left <= 0) return Promise.reject(understandingTimeout());
-    return CancellationScope.withTimeout(left, execute).catch((error: unknown) => {
-      if (isCancellation(error) && !workflowScope.consideredCancelled) throw understandingTimeout();
-      throw error;
-    });
-  };
-  const loadHome = (until: number) => {
-    if (crawlDeadlineAt === undefined) return activities.crawlWebsite({ ...authority, deadlineAt: until });
-    // The homepage is mandatory. Allow two legal 15s intervals (robots,
-    // origin probe) plus transport, while still reserving extraction time.
-    const homeDeadline = Math.min(until, deadlineAt - EXTRACTION_RESERVE_MS);
-    return boundedCrawl(() => activities.crawlWebsite({
-      ...authority, deadlineAt: homeDeadline, reportDelay: true,
-    }), homeDeadline);
-  };
+  const followed: ('product' | 'market')[] = [];
+  let pendingCatalog: CrawledPage | undefined;
+  let hasDetail = false;
+  const delayHint = subpageTargetAt === undefined ? {} : { reportDelay: true as const };
   const home: PageProgress = {};
   const progress = new Map<string, PageProgress>([[sellerWebsiteUrlKey(website), home]]);
   const scheduledUrls = new Map<string, string>([[sellerWebsiteUrlKey(website), website]]);
@@ -142,6 +135,8 @@ export async function extractWebsitePages(input: {
 
   const analyze = async (result: PageProgress, page: CrawledPage, renderCatalog: boolean): Promise<void> => {
     result.page = page;
+    if (subpageTargetAt !== undefined && renderCatalog && !catalogRenderStarted &&
+        !hasSellerCatalogProductLinks(page)) pendingCatalog ??= page;
     if (deadlineAt - Date.now() < MIN_MODEL_ATTEMPT_MS || page.modelText === '') {
       partial = true;
       return;
@@ -157,12 +152,13 @@ export async function extractWebsitePages(input: {
       if (result !== home && !page.productRole) return;
       let source = page;
       if (renderCatalog && !catalogRenderStarted && !hasSellerCatalogProductLinks(page)) {
-        if ((crawlDeadlineAt ?? deadlineAt - EXTRACTION_RESERVE_MS) - Date.now() >= CATALOG_RENDER_MS) {
+        if (deadlineAt - Date.now() >= CATALOG_RENDER_MS + EXTRACTION_RESERVE_MS) {
           catalogRenderStarted = true;
-          const rendered = await capture('crawlPages', () => boundedCrawl(() => activities.renderInteractiveWebsiteCatalog({
-            ...authority, page, deadlineAt: crawlDeadlineAt ?? deadlineAt - EXTRACTION_RESERVE_MS,
-          })));
+          const rendered = await capture('crawlPages', () => activities.renderInteractiveWebsiteCatalog({
+            ...authority, page, deadlineAt: deadlineAt - EXTRACTION_RESERVE_MS,
+          }));
           if (!rendered || rendered.incomplete) partial = true;
+          if (rendered && (rendered.page || !rendered.incomplete)) pendingCatalog = undefined;
           if (rendered?.page) {
             result.rendered = rendered.page;
             source = rendered.page;
@@ -189,7 +185,9 @@ export async function extractWebsitePages(input: {
 
   // Let the homepage write finish before a subpage or model call can use the
   // remaining extraction budget. The outer workflow can still cancel the write.
-  const firstPage = saveHomepage && await loadHome(deadlineAt - 7_000);
+  const firstPage = saveHomepage && await activities.crawlWebsite({
+    ...authority, deadlineAt: deadlineAt - 7_000, ...delayHint,
+  });
   if (firstPage && saveHomepage && websiteDraftQuotes(firstPage.modelText ?? '').length) {
     setStage('persistClaims');
     try {
@@ -205,7 +203,7 @@ export async function extractWebsitePages(input: {
   }
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.
-    const page = firstPage || await loadHome(deadlineAt);
+    const page = firstPage || await activities.crawlWebsite({ ...authority, deadlineAt, ...delayHint });
     setStage('extract');
     const homepage = analyze(home, page, false);
     const profileWork = page.modelText === '' ? Promise.resolve() : capture('extractProfile', () => activities.extractWebsiteProfile({
@@ -221,27 +219,39 @@ export async function extractWebsitePages(input: {
       }));
       if (!selected) return;
       const scheduled = [website, ...selected.map(({ url }) => url)];
-      const hasDetail = selected.some(({ productRole }) => productRole === 'detail');
-      const crawl = (link: SellerWebsiteLink, optional: boolean) => {
+      // Admit the slots that fit before 30s, without reserving more than the
+      // broker's 15s queue. Keep one opportunity for a late home only when
+      // the next slot still leaves time for a model attempt.
+      // Already admitted requests retain main's deadlines: cancelling at 30s
+      // would drop valid pages and force a duplicate GET in the deep stage.
+      const delay = page.crawlDelayMs ?? 0;
+      const now = Date.now();
+      const slots = subpageTargetAt !== undefined && delay > 0
+        ? Math.max(now + delay + MIN_MODEL_ATTEMPT_MS < deadlineAt ? 1 : 0,
+          Math.floor(Math.min(15_000, subpageTargetAt - now) / delay))
+        : selected.length;
+      hasDetail = selected.some(({ productRole }) => productRole === 'detail');
+      const crawl = (link: SellerWebsiteLink, optional: boolean, postpone = false) => {
         const key = sellerWebsiteUrlKey(link.url);
         if (progress.has(key)) return;
         const entry: PageProgress = {};
         progress.set(key, entry);
         scheduledUrls.set(key, link.url);
         const loaded = capture('crawlPages', () => {
-          if (crawlDeadlineAt === undefined) {
-            return activities.crawlWebsitePage({
-              ...authority, link, deadlineAt: optional ? deadlineAt - EXTRACTION_RESERVE_MS : deadlineAt,
-            });
-          }
-          if (page.crawlDelayMs || Date.now() >= crawlDeadlineAt) {
+          if (postpone) {
             deferred.set(key, link);
             return Promise.resolve(null);
           }
-          return boundedCrawl(() => activities.crawlWebsitePage({
-            ...authority, link, deadlineAt: crawlDeadlineAt,
-          })).catch((error: unknown) => {
-            if (deadlineExhausted(error)) deferred.set(key, link);
+          const request = activities.crawlWebsitePage({
+            ...authority, link, deadlineAt: optional ? deadlineAt - EXTRACTION_RESERVE_MS : deadlineAt,
+          });
+          if (subpageTargetAt === undefined) return request;
+          return request.catch((error: unknown) => {
+            const cause = error instanceof ActivityFailure ? error.cause : error;
+            if (deadlineExhausted(error) || isCancellation(error) ||
+                (cause instanceof ApplicationFailure && cause.type === 'RateLimitAcquireTimeoutError')) {
+              deferred.set(key, link);
+            }
             throw error;
           });
         });
@@ -258,8 +268,13 @@ export async function extractWebsitePages(input: {
         });
         return { link, loaded, analyzed };
       };
-      const initial = selected.flatMap((link) => {
-        const item = crawl(link, false);
+      // A single remaining slot should preserve product evidence even if
+      // the selector returned a company/about link before the catalog.
+      const ranked = slots > 0 && slots < selected.length
+        ? [...selected].sort((a, b) => Number(Boolean(b.productRole)) - Number(Boolean(a.productRole)))
+        : selected;
+      const initial = ranked.flatMap((link, index) => {
+        const item = crawl(link, false, index >= slots);
         return item ? [item] : [];
       });
       const follow = async (group: 'product' | 'market') => {
@@ -267,7 +282,9 @@ export async function extractWebsitePages(input: {
           sellerWebsiteFollowupGroup(link) === group).map(({ loaded }) => loaded));
         const [link] = selectSellerWebsiteFollowups(sources.flatMap((source) => source ? [source] : []), scheduled);
         if (!link) return;
-        if (crawlDeadlineAt === undefined && deadlineAt - Date.now() < FOLLOWUP_CRAWL_MS + EXTRACTION_RESERVE_MS) {
+        followed.push(group);
+        if (deadlineAt - Date.now() < FOLLOWUP_CRAWL_MS + EXTRACTION_RESERVE_MS) {
+          if (subpageTargetAt !== undefined) await crawl(link, true, true)?.analyzed;
           partial = true;
           return;
         }
@@ -309,7 +326,12 @@ export async function extractWebsitePages(input: {
     return !entry.claims || (expectsOfferings && !entry.offerings);
   }).length;
   return {
-    ...(deferred.size ? { deferred: [...deferred.values()] } : {}),
+    ...(subpageTargetAt !== undefined && (deferred.size || pendingCatalog) ? {
+      backfill: {
+        links: [...deferred.values()], scheduled: [...scheduledUrls.values()], followed,
+        hasDetail, delayMs: home.page?.crawlDelayMs ?? 0, catalog: pendingCatalog,
+      },
+    } : {}),
     partial,
     partialPages,
     homeUrl: (home.rendered ?? home.page)?.url ?? website,
@@ -330,4 +352,77 @@ export async function extractWebsitePages(input: {
       ...offerings,
     }] : []),
   };
+}
+
+// Run only after REVIEW. The caller owns the shared 60s load timer; individual
+// pages use the same broker, evidence version and command as the fast stage.
+export async function backfillWebsitePages(
+  authority: Parameters<typeof extractWebsitePages>[0]['website'],
+  plan: WebsiteBackfill,
+  activities: UnderstandingActivities,
+  deadlineAt: number,
+) {
+  const scope = CancellationScope.current();
+  const pages = new Map<string, CrawledPage>();
+  const progress: WebsiteProgressPage[] = [];
+  let missed = 0;
+  const available = () => !scope.consideredCancelled && Date.now() < deadlineAt;
+  const attempt = async <T>(execute: () => Promise<T>) => {
+    if (!available()) return undefined;
+    try {
+      return await execute();
+    } catch (error) {
+      if (isExecutionControlError(error) || skillUnavailable(error) ||
+          (!(error instanceof ActivityFailure) && !isCancellation(error))) throw error;
+      return undefined;
+    }
+  };
+  const load = async (link: SellerWebsiteLink) => {
+    const page = await attempt(() => activities.crawlWebsitePage({ ...authority, link, deadlineAt }));
+    if (page) pages.set(sellerWebsiteUrlKey(link.url), page);
+    if (!page || !(page.modelText ?? page.text).trim()) missed++;
+    progress.push({
+      url: link.url, status: page ? (websiteDraftQuotes(page.modelText ?? '').length
+        ? 'WITH_EVIDENCE' : 'FETCHED') : 'UNFINISHED',
+    });
+  };
+  const batch = async (links: SellerWebsiteLink[]) => {
+    const width = plan.delayMs > 0 ? 1 : 4;
+    for (let index = 0; index < links.length; index += width) {
+      await Promise.all(links.slice(index, index + width).map(load));
+    }
+  };
+  await batch(plan.links);
+  const loaded = plan.links.flatMap(link => pages.get(sellerWebsiteUrlKey(link.url)) ?? []);
+  const followups: SellerWebsiteLink[] = [];
+  const scheduled = [...plan.scheduled];
+  for (const group of ['product', 'market'] as const) {
+    if (plan.followed.includes(group)) continue;
+    const [link] = selectSellerWebsiteFollowups(
+      loaded.filter(page => sellerWebsiteFollowupGroup(page) === group), scheduled,
+    );
+    if (link) {
+      followups.push(link);
+      scheduled.push(link.url);
+    }
+  }
+  await batch(followups);
+  const catalog = plan.catalog ?? [...pages.values()].find(page =>
+    (page.productRole === 'catalog' || (page.productRole === 'index' && !plan.hasDetail)) &&
+    !hasSellerCatalogProductLinks(page) && (followups.some(link => link.url === page.url) ||
+      !selectSellerWebsiteFollowups([page], plan.scheduled).length));
+  if (catalog) {
+    const rendered = await attempt(() => activities.renderInteractiveWebsiteCatalog({
+      ...authority, page: catalog, deadlineAt,
+    }));
+    if (rendered?.page) {
+      const source = [...pages].find(([, page]) => page === catalog)?.[0] ?? sellerWebsiteUrlKey(catalog.url);
+      pages.set(source, rendered.page);
+      const row = progress.find(item => sellerWebsiteUrlKey(item.url) === source);
+      if (row && websiteDraftQuotes(rendered.page.modelText ?? '').length) row.status = 'WITH_EVIDENCE';
+    } else if (!rendered || rendered.incomplete) {
+      missed++;
+    }
+  }
+  return { pages: [...pages.values()], progress, missed };
 }
