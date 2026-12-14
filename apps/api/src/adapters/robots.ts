@@ -821,6 +821,8 @@ export async function evaluateRobotsAccess(
       await dependencies.reserveDelay(u.href, delay, fetchedAt);
     } catch (error) {
       if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
+      // A busy domain is transient. Do not turn a queue timeout into a path disallow.
+      if (dependencies.throwOnGuardFailure && !dependencies.onDirectoryDecision) throw error;
       console.info('[robots] denied reason=crawl_delay_queue');
       return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}), crawlDelayMs: delay };
     }

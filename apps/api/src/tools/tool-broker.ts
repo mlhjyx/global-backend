@@ -553,7 +553,9 @@ export class ToolBroker implements ExecutionBroker {
     const reserve = async (url: string, delay: number, fetchedAt: number) => {
       const earliest = fetchedAt + delay - Date.now();
       if (earliest > 0) await sleepUntil(earliest, undefined, { signal: ctx.signal });
-      const host = directoryPage ? extractToolGovernableDomain({ url }) : new URL(url).hostname;
+      // Cold probes, redirects and cached robots reservations share a domain key.
+      const host = extractToolGovernableDomain({ url });
+      if (!host) throw new RateLimitStoreUnavailableError();
       await waitDomain(host, Math.max(delay, domainDelayMs ?? 0));
     };
     try {
