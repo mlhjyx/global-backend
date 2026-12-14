@@ -12,6 +12,7 @@ import {
   documentClaimRequestDigest,
   documentClaimStatementDigest,
   DocumentClaimBasisError,
+  isArchivedSellerDocumentChunk,
   loadDocumentClaimBindingInTransaction,
   parseDocumentClaimSourceRef,
   validDocumentClaimStatement,
@@ -210,7 +211,8 @@ export class SellerDocumentClaimsService {
         where: { workspaceId: ctx.workspaceId, documentId, seq },
         select: { seq: true, text: true, meta: true },
       });
-      if (!chunk) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'chunk not found' } });
+      if (!chunk || isArchivedSellerDocumentChunk(chunk.meta))
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'chunk not found' } });
       return {
         documentId,
         documentContentHash: document.contentHash!,
@@ -309,7 +311,7 @@ export class SellerDocumentClaimsService {
     );
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const document = await this.loadDocument(tx, ctx, companyId, documentId, true);
-      const chunks = await tx.sellerDocumentChunk.findMany({
+      const allChunks = await tx.sellerDocumentChunk.findMany({
         where: {
           workspaceId: ctx.workspaceId,
           documentId,
@@ -317,8 +319,9 @@ export class SellerDocumentClaimsService {
         },
         select: { documentId: true, seq: true, text: true, meta: true },
         orderBy: { seq: 'asc' },
-        ...(maxChunks ? { take: maxChunks } : {}),
       });
+      const activeChunks = allChunks.filter((c) => !isArchivedSellerDocumentChunk(c.meta));
+      const chunks = maxChunks ? activeChunks.slice(0, maxChunks) : activeChunks;
       return {document,chunks};
     }).then(async ({document,chunks}) => {
       // Release the tenant transaction before CPU-bound work. Every draft write
@@ -366,6 +369,7 @@ export class SellerDocumentClaimsService {
           evidenceSnippet: null,
           reference,
           context: { workspaceId: ctx.workspaceId, companyId },
+          allowArchivedRevision: false,
         });
         const statementDigest = documentClaimStatementDigest(cand.statement);
         const bindingHash = documentClaimBindingHash({
@@ -622,8 +626,20 @@ export class SellerDocumentClaimsService {
     const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
     const prior = opts.automatic ? await this.prisma.withWorkspace(ctx.workspaceId, tx =>
       tx.claim.findMany({
-        where: {workspaceId:ctx.workspaceId,companyId,documentClaimEvidence:{some:{}}},
-        select:{type:true,statement:true},
+        where: {
+          workspaceId: ctx.workspaceId,
+          companyId,
+          documentClaimEvidence: { some: {} },
+          // 排除因文档重解析自动作废的旧版未审草稿，避免阻断新版重建；已批准事实仍在去重集合内不重复出待审。
+          NOT: {
+            status: 'EXPIRED',
+            verifiedBy: null,
+            documentClaimEvidence: {
+              some: { documentId, parseRevision: { lt: suggested.parseRevision } },
+            },
+          },
+        },
+        select: { type: true, statement: true },
       })) : [];
     const key = (claim: {type:string;statement:string}) => claim.type + ':' + documentFactKey(claim.statement);
     const seen = new Set(prior.map(key));
@@ -693,14 +709,25 @@ export class SellerDocumentClaimsService {
         where: {
           workspaceId: ctx.workspaceId,
           companyId,
-          documentClaimEvidence: {
-            some: {
-              OR: [
-                { documentId: { not: documentId } },
-                { parseRevision: doc.parseRevision! },
-              ],
+          OR: [
+            {
+              documentClaimEvidence: {
+                some: {
+                  OR: [
+                    { documentId: { not: documentId } },
+                    { parseRevision: doc.parseRevision! },
+                  ],
+                },
+              },
             },
-          },
+            // 同文档旧版本已批准的事实仍有效（走存档分块核验），重解析不得再次生成重复待审草稿。
+            {
+              status: 'APPROVED',
+              documentClaimEvidence: {
+                some: { documentId },
+              },
+            },
+          ],
         },
         select: { type: true, statement: true },
       });
@@ -826,7 +853,14 @@ export class SellerDocumentClaimsService {
     });
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
-      verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      verified = verifyDocumentClaimReference({
+        document,
+        chunk,
+        evidenceSnippet: null,
+        reference,
+        context: { workspaceId: ctx.workspaceId, companyId },
+        allowArchivedRevision: false,
+      });
       assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);
@@ -919,7 +953,14 @@ export class SellerDocumentClaimsService {
     });
     let verified: { quote: string; quoteDigest: string; chunkTextHash: string };
     try {
-      verified = verifyDocumentClaimReference({ document, chunk, evidenceSnippet: null, reference, context: { workspaceId: ctx.workspaceId, companyId } });
+      verified = verifyDocumentClaimReference({
+        document,
+        chunk,
+        evidenceSnippet: null,
+        reference,
+        context: { workspaceId: ctx.workspaceId, companyId },
+        allowArchivedRevision: false,
+      });
       assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);

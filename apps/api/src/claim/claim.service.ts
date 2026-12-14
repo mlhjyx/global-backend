@@ -60,13 +60,35 @@ export class ClaimService {
       });
       const references = await tx.claimDocumentEvidence.findMany({
         where: { workspaceId: ctx.workspaceId, claimId: { in: claims.map((claim) => claim.id) } },
-        select: { claimId: true, documentId: true },
+        select: { claimId: true, documentId: true, parseRevision: true },
       });
       const byClaim = new Map(references.map((reference) => [reference.claimId, reference]));
       const referencedClaims = claims.filter((claim) => byClaim.has(claim.id));
       const hasBatchDelegates =
         referencedClaims.length > 0 &&
         typeof (tx as unknown as { sellerDocument?: { findMany?: unknown } }).sellerDocument?.findMany === 'function';
+      const expiredDocIds =
+        status !== 'EXPIRED' && hasBatchDelegates
+          ? [
+              ...new Set(
+                claims
+                  .filter((c) => c.status === 'EXPIRED' && c.verifiedBy === null)
+                  .map((c) => byClaim.get(c.id)?.documentId)
+                  .filter((id): id is string => typeof id === 'string'),
+              ),
+            ]
+          : [];
+      const expiredDocRevById =
+        expiredDocIds.length > 0
+          ? new Map(
+              (
+                await tx.sellerDocument.findMany({
+                  where: { id: { in: expiredDocIds }, workspaceId: ctx.workspaceId },
+                  select: { id: true, parseRevision: true },
+                })
+              ).map((d) => [d.id, d.parseRevision]),
+            )
+          : new Map<string, number | null>();
       const batchedBindings = hasBatchDelegates
         ? await loadDocumentClaimBindingsInTransaction(tx, { workspaceId: ctx.workspaceId, companyId }, referencedClaims)
         : null;
@@ -81,6 +103,12 @@ export class ClaimService {
         if (!reference) {
           out.push({ ...claim, documentSource: null });
           continue;
+        }
+        if (status !== 'EXPIRED' && claim.status === 'EXPIRED' && claim.verifiedBy === null && reference.documentId) {
+          const currentRev = expiredDocRevById.get(reference.documentId) ?? null;
+          if (currentRev !== null && reference.parseRevision < currentRev) {
+            continue;
+          }
         }
         const binding = batchedBindings
           ? (batchedBindings.get(claim.id) ?? null)

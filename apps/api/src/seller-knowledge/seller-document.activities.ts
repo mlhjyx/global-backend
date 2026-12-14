@@ -400,6 +400,121 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     );
     return readCatalogPageCache(existingChunks, promptVersion);
   }
+  async function loadPreservedApprovedChunkSeqs(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    documentId: string,
+  ): Promise<{ preservedSeqs: number[]; revBySeq: Map<number, number>; baseSeq: number }> {
+    const approvedRefs = await tx.claimDocumentEvidence.findMany({
+      where: {
+        workspaceId,
+        documentId,
+        claim: { status: 'APPROVED' },
+      },
+      select: { chunkSeq: true, parseRevision: true },
+    });
+    if (approvedRefs.length === 0) {
+      return { preservedSeqs: [], revBySeq: new Map(), baseSeq: 0 };
+    }
+    const revBySeq = new Map<number, number>();
+    for (const ref of approvedRefs) {
+      if (!revBySeq.has(ref.chunkSeq)) revBySeq.set(ref.chunkSeq, ref.parseRevision);
+    }
+    const existing = await tx.sellerDocumentChunk.findMany({
+      where: { workspaceId, documentId, seq: { in: [...revBySeq.keys()] } },
+      select: { seq: true },
+      orderBy: { seq: 'asc' },
+    });
+    const preservedSeqs = existing.map((c) => c.seq);
+    const baseSeq = preservedSeqs.length > 0 ? preservedSeqs[preservedSeqs.length - 1]! + 1 : 0;
+    return { preservedSeqs, revBySeq, baseSeq };
+  }
+  /**
+   * 重解析替换分块时，保留被已批准事实引用的旧分块为存档（清掉向量使其不进检索，保留原 seq/text 不变，
+   * 原 claim_document_evidence 与 v4 审批 proofDigest 持续有效），其余旧分块一律删除。
+   */
+  async function archiveAndPruneDocumentChunks(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    documentId: string,
+    fallbackPrevRevision: number,
+  ): Promise<{ preservedSeqs: number[]; baseSeq: number }> {
+    const { preservedSeqs, revBySeq, baseSeq } = await loadPreservedApprovedChunkSeqs(tx, workspaceId, documentId);
+    for (const seq of preservedSeqs) {
+      const refRev = revBySeq.get(seq) ?? fallbackPrevRevision;
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "seller_document_chunk"
+        SET "embedding" = NULL,
+            "embed_model" = NULL,
+            "embed_version" = NULL,
+            "meta" = COALESCE("meta", '{}'::jsonb) || jsonb_build_object(
+              'archived', true,
+              'archivedParseRevision', COALESCE(("meta"->>'archivedParseRevision')::int, ${refRev}::int)
+            )
+        WHERE "workspace_id" = ${workspaceId}::uuid
+          AND "document_id" = ${documentId}::uuid
+          AND "seq" = ${seq}
+      `);
+    }
+    if (preservedSeqs.length > 0) {
+      await tx.sellerDocumentChunk.deleteMany({
+        where: { workspaceId, documentId, seq: { notIn: preservedSeqs } },
+      });
+    } else {
+      await tx.sellerDocumentChunk.deleteMany({ where: { workspaceId, documentId } });
+    }
+    return { preservedSeqs, baseSeq };
+  }
+  /**
+   * 重解析升版后，把旧版本仍处于 NEEDS_REVIEW 的未审草稿统一置为 EXPIRED（不改审计字段、不碰已批准事实），
+   * 并关闭其未决冲突，防止旧待审与新版待审并存重复。
+   */
+  async function retireSupersededDrafts(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    companyId: string,
+    documentId: string,
+    newParseRevision: number,
+  ): Promise<number> {
+    const staleRefs = await tx.claimDocumentEvidence.findMany({
+      where: {
+        workspaceId,
+        documentId,
+        parseRevision: { lt: newParseRevision },
+        claim: { status: 'NEEDS_REVIEW' },
+      },
+      select: { claimId: true },
+    });
+    const staleClaimIds = [...new Set(staleRefs.map((r) => r.claimId))];
+    if (staleClaimIds.length === 0) return 0;
+    const retired = await tx.claim.updateMany({
+      where: {
+        id: { in: staleClaimIds },
+        workspaceId,
+        companyId,
+        status: 'NEEDS_REVIEW',
+        verifiedBy: null,
+      },
+      data: {
+        status: 'EXPIRED',
+        version: { increment: 1 },
+      },
+    });
+    await tx.knowledgeConflict.updateMany({
+      where: {
+        workspaceId,
+        companyId,
+        status: 'OPEN',
+        OR: [{ claimAId: { in: staleClaimIds } }, { claimBId: { in: staleClaimIds } }],
+      },
+      data: {
+        status: 'RESOLVED',
+        resolution: 'superseded_by_reparse',
+        resolvedAt: new Date(),
+      },
+    });
+    return retired.count;
+  }
   async function parseSegment(
     input: SellerDocumentIngestInput,
     key: string,
@@ -887,11 +1002,53 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         const published = await deps.prisma.withWorkspace(
           input.workspaceId,
           async (tx) => {
+            const locked = await tx.$queryRaw<Array<{ parse_revision: number | null }>>(Prisma.sql`
+              SELECT "parse_revision"
+              FROM "seller_document"
+              WHERE "id" = ${input.documentId}::uuid
+                AND "workspace_id" = ${input.workspaceId}::uuid
+                AND "lease_token" = ${leaseToken}
+                AND "status" = 'processing'
+              FOR UPDATE
+            `);
+            if (locked.length !== 1) return null;
+            const { baseSeq } = await archiveAndPruneDocumentChunks(
+              tx,
+              input.workspaceId,
+              input.documentId,
+              locked[0]!.parse_revision ?? 1,
+            );
+            const nextChunkCount = baseSeq + totalPersistedChunks;
+            const persistedMeta: ParsedMetaState = {
+              ...parsedMeta,
+              chunks: nextChunkCount,
+            };
+            for (const [index, chunk] of chunks.entries()) {
+              const vector = `[${embedded.vectors[index].join(',')}]`;
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO "seller_document_chunk"
+                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+                VALUES
+                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
+                   ${baseSeq + chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   ${deps.embeddings.model}, ${deps.embeddings.version}, ${vector}::vector)
+              `);
+            }
+            for (const chunk of unembeddedChunks) {
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO "seller_document_chunk"
+                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
+                VALUES
+                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
+                   ${baseSeq + chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   NULL, NULL, NULL)
+              `);
+            }
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
               UPDATE "seller_document"
               SET "status" = 'ready',
-                  "chunk_count" = ${totalPersistedChunks},
-                  "parsed_meta" = ${JSON.stringify(parsedMeta)}::jsonb,
+                  "chunk_count" = ${nextChunkCount},
+                  "parsed_meta" = ${JSON.stringify(persistedMeta)}::jsonb,
                   "parse_revision" = COALESCE("parse_revision", 0) + 1,
                   "processing_stage" = NULL,
                   "processing_error_code" = NULL,
@@ -906,29 +1063,15 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               RETURNING "parse_revision"
             `);
             if (rows.length !== 1) return null;
-            await tx.sellerDocumentChunk.deleteMany({ where: { documentId: input.documentId } });
-            for (const [index, chunk] of chunks.entries()) {
-              const vector = `[${embedded.vectors[index].join(',')}]`;
-              await tx.$executeRaw(Prisma.sql`
-                INSERT INTO "seller_document_chunk"
-                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
-                VALUES
-                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
-                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
-                   ${deps.embeddings.model}, ${deps.embeddings.version}, ${vector}::vector)
-              `);
-            }
-            for (const chunk of unembeddedChunks) {
-              await tx.$executeRaw(Prisma.sql`
-                INSERT INTO "seller_document_chunk"
-                  ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
-                VALUES
-                  (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
-                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
-                   NULL, NULL, NULL)
-              `);
-            }
-            return rows[0].parse_revision;
+            const newParseRevision = rows[0]!.parse_revision;
+            await retireSupersededDrafts(
+              tx,
+              input.workspaceId,
+              input.companyId,
+              input.documentId,
+              newParseRevision,
+            );
+            return { parseRevision: newParseRevision, seqShift: baseSeq };
           },
           { maxWait: 10_000, timeout: 15_000 },
         );
@@ -941,10 +1084,14 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         const filename = resolveDocumentFilename(input.documentId, row.filename, row.mime);
         let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
         if (catalogArtifacts) {
+          const shiftedDrafts =
+            published.seqShift === 0
+              ? catalogArtifacts.drafts
+              : catalogArtifacts.drafts.map((d) => ({ ...d, chunkSeq: d.chunkSeq + published.seqShift }));
           enriched = await persistCatalogDrafts({
             input,
             uploadedBy: row.uploaded_by,
-            drafts: catalogArtifacts.drafts,
+            drafts: shiftedDrafts,
             productCount: catalogArtifacts.productCount,
             extractedPages: parsed.catalog!.map((p) => p.page),
             failedPages: metrics.failedPages,
@@ -952,13 +1099,18 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             pulse,
           });
         } else {
+          const shiftedChunks =
+            published.seqShift === 0
+              ? chunks
+              : chunks.map((c) => ({ ...c, seq: c.seq + published.seqShift }));
           enriched = await runPostPublishEnrichment({
             input,
             uploadedBy: row.uploaded_by,
             filename,
             metrics,
-            chunks,
-            correlationSuffix: `rev${published}`,
+            chunks: shiftedChunks,
+            ...(published.seqShift > 0 ? { chunkSeqs: shiftedChunks.map((c) => c.seq) } : {}),
+            correlationSuffix: `rev${published.parseRevision}`,
             pulse,
             signal,
           });
@@ -1158,13 +1310,19 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           return { documentId: input.documentId, appendedChunks: 0, parsedPages: lastParsedPage, partial: true };
         }
         pulse('tail_merge');
-        const { baseSeq, priorChunkCount, priorStageRows, priorPageLayers } = restart
-          ? { baseSeq: 0, priorChunkCount: 0, priorStageRows: [], priorPageLayers: {} as Record<string, string> }
+        const { baseSeq, priorStageRows, priorPageLayers } = restart
+          ? await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+              const plan = await loadPreservedApprovedChunkSeqs(tx, input.workspaceId, input.documentId);
+              return {
+                baseSeq: plan.baseSeq,
+                priorStageRows: [] as ReturnType<typeof readStageCatalogData>['productRows'],
+                priorPageLayers: {} as Record<string, string>,
+              };
+            })
           : await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
               const agg = await tx.sellerDocumentChunk.aggregate({
                 where: { documentId: input.documentId },
                 _max: { seq: true },
-                _count: { _all: true },
               });
               const stageChunks =
                 segment.catalog && isFinalSegment
@@ -1176,7 +1334,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               const staged = readStageCatalogData(stageChunks, effectiveRunId);
               return {
                 baseSeq: (agg._max.seq ?? -1) + 1,
-                priorChunkCount: agg._count._all ?? 0,
                 priorStageRows: staged.productRows,
                 priorPageLayers: staged.pageLayers,
               };
@@ -1219,7 +1376,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         ];
 
         pulse('tail_persist');
-        const appendedSeqs: number[] = [];
         const persistStarted = Date.now();
         const nextTailLeaseUntil = isFinalSegment ? null : new Date(Date.now() + 10 * 60_000);
         const persistedTail = await deps.prisma.withWorkspace(
@@ -1238,7 +1394,21 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             `);
             if (locked.length !== 1) throw new Error('DOCUMENT_SUPERSEDED');
 
-            const totalChunks = priorChunkCount + rawTailChunks.length + unembeddedTailChunks.length;
+            let effectiveBaseSeq = baseSeq;
+            let seqShift = 0;
+            // On restart (re-parse from page 1), preserve chunks referenced by APPROVED claims as non-searchable
+            // archives, delete all other old chunks (including old Docling chunks), and start new chunks after them.
+            if (restart) {
+              const archived = await archiveAndPruneDocumentChunks(
+                tx,
+                input.workspaceId,
+                input.documentId,
+                locked[0]!.parse_revision ?? 1,
+              );
+              effectiveBaseSeq = archived.baseSeq;
+              seqShift = effectiveBaseSeq - baseSeq;
+            }
+            const nextChunkCount = effectiveBaseSeq + rawTailChunks.length + unembeddedTailChunks.length;
             const prevMeta =
               !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
                 ? (doc.parsedMeta as Record<string, unknown>)
@@ -1257,7 +1427,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               extractionComplete: false,
               extractionPending: true,
               visionUsed: metrics.visionPages.length > 0 || metrics.cachedVisionPages.length > 0,
-              chunks: totalChunks,
+              chunks: nextChunkCount,
               mode: 'full',
               parsedPages: lastParsedPage,
               totalPages: segment.totalPages,
@@ -1265,13 +1435,10 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               nextUnprocessedPage: segment.tailPagesPending ? lastParsedPage + 1 : null,
               tailParsePartial: partial,
             };
-            // On restart (re-parse from page 1), atomically replace ALL old chunks (including old Docling chunks)
-            if (restart) {
-              await tx.sellerDocumentChunk.deleteMany({ where: { documentId: input.documentId } });
-            }
+            const txAppendedSeqs: number[] = [];
             for (const [index, chunk] of rawTailChunks.entries()) {
-              const nextSeq = baseSeq + index;
-              appendedSeqs.push(nextSeq);
+              const nextSeq = effectiveBaseSeq + index;
+              txAppendedSeqs.push(nextSeq);
               const vector = `[${embedded.vectors[index].join(',')}]`;
               await tx.$executeRaw(Prisma.sql`
                 INSERT INTO "seller_document_chunk"
@@ -1288,13 +1455,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                   ("id", "workspace_id", "document_id", "seq", "text", "meta", "embed_model", "embed_version", "embedding")
                 VALUES
                   (${randomUUID()}::uuid, ${input.workspaceId}::uuid, ${input.documentId}::uuid,
-                   ${chunk.seq}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
+                   ${chunk.seq + seqShift}, ${chunk.text}, ${JSON.stringify(chunk.meta)}::jsonb,
                    NULL, NULL, NULL)
               `);
             }
             const rows = await tx.$queryRaw<Array<{ parse_revision: number }>>(Prisma.sql`
               UPDATE "seller_document"
-              SET "chunk_count" = ${totalChunks},
+              SET "chunk_count" = ${nextChunkCount},
                   "parsed_meta" = ${JSON.stringify(nextMeta)}::jsonb,
                   "parse_revision" = CASE WHEN ${restart} THEN COALESCE("parse_revision", 0) + 1 ELSE "parse_revision" END,
                   "lease_token" = CASE WHEN ${isFinalSegment} THEN NULL ELSE "lease_token" END,
@@ -1306,7 +1473,17 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               RETURNING "parse_revision"
             `);
             if (!rows.length) throw new Error('DOCUMENT_SUPERSEDED');
-            return { parseRevision: rows[0].parse_revision, baseSeq };
+            const newParseRevision = rows[0]!.parse_revision;
+            if (restart) {
+              await retireSupersededDrafts(
+                tx,
+                input.workspaceId,
+                input.companyId,
+                input.documentId,
+                newParseRevision,
+              );
+            }
+            return { parseRevision: newParseRevision, baseSeq: effectiveBaseSeq, seqShift, appendedSeqs: txAppendedSeqs };
           },
           { maxWait: 10_000, timeout: 15_000 },
         );
@@ -1318,10 +1495,14 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         }));
         let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
         if (catalogArtifacts) {
+          const shiftedDrafts =
+            persistedTail.seqShift === 0
+              ? catalogArtifacts.drafts
+              : catalogArtifacts.drafts.map((d) => ({ ...d, chunkSeq: d.chunkSeq + persistedTail.seqShift }));
           enriched = await persistCatalogDrafts({
             input,
             uploadedBy: doc.uploadedBy,
-            drafts: catalogArtifacts.drafts,
+            drafts: shiftedDrafts,
             productCount: catalogArtifacts.productCount,
             extractedPages: segment.catalog!.map((p) => p.page),
             failedPages: metrics.failedPages,
@@ -1334,7 +1515,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             uploadedBy: doc.uploadedBy,
             filename,
             chunks: tailChunksWithSeq,
-            chunkSeqs: appendedSeqs,
+            chunkSeqs: persistedTail.appendedSeqs,
             metrics,
             correlationSuffix: `tail-rev${persistedTail.parseRevision}-seq${persistedTail.baseSeq}`,
             pulse,
@@ -1443,7 +1624,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               metrics: flushMetrics,
             });
             if (flushed.citationChunks.length > 0) {
-              const total = docNow.count + flushed.citationChunks.length;
+              const total = docNow.baseSeq + flushed.citationChunks.length;
               const ok = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
                 for (const chunk of flushed.citationChunks) {
                   await tx.$executeRaw(Prisma.sql`

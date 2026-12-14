@@ -235,14 +235,32 @@ interface ChunkLike {
   documentId: string;
   seq: number;
   text: string;
+  meta?: unknown;
 }
-/** Server-side re-read of the exact current document/chunk; no client hash or offset trusted. */
+/** Returns true when a chunk row is an archived snapshot preserved for prior-revision APPROVED claims. */
+export function isArchivedSellerDocumentChunk(meta: unknown): boolean {
+  return isRecord(meta) && meta.archived === true;
+}
+/** Returns the parseRevision an archived chunk belongs to, or null if not validly archived. */
+export function archivedSellerDocumentChunkParseRevision(meta: unknown): number | null {
+  if (!isArchivedSellerDocumentChunk(meta)) return null;
+  const raw = (meta as Record<string, unknown>).archivedParseRevision;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 ? raw : null;
+}
+/** Server-side re-read of the exact current (or archived APPROVED-revision) document/chunk; no client hash or offset trusted. */
 export function verifyDocumentClaimReference(input: {
   document: DocumentLike | null;
   chunk: ChunkLike | null;
   evidenceSnippet: string | null;
   reference: DocumentClaimSourceRef;
   context: { workspaceId: string; companyId: string };
+  /**
+   * Whether an archived prior-revision chunk (same contentHash, parseRevision < document.parseRevision,
+   * meta.archived === true && meta.archivedParseRevision === reference.parseRevision) is accepted.
+   * Defaults to true for direct verification of archived chunks; draft creation/preview and non-APPROVED
+   * claim checks MUST pass false so new or unapproved drafts only bind to the current parseRevision.
+   */
+  allowArchivedRevision?: boolean;
 }): { quote: string; quoteDigest: string; chunkTextHash: string } {
   const { document, chunk, reference, context } = input;
   if (
@@ -254,10 +272,19 @@ export function verifyDocumentClaimReference(input: {
     document.status !== 'ready' ||
     document.deletedAt !== null ||
     document.contentHash !== reference.documentContentHash ||
-    document.parseRevision !== reference.parseRevision ||
+    document.parseRevision === null ||
     chunk.documentId !== document.id ||
     chunk.seq !== reference.chunkSeq
   )
+    return fail('DOCUMENT_CLAIM_SOURCE_UNAVAILABLE');
+  const chunkArchived = isArchivedSellerDocumentChunk(chunk.meta);
+  const archivedRev = archivedSellerDocumentChunkParseRevision(chunk.meta);
+  const matchesCurrentRevision = document.parseRevision === reference.parseRevision && !chunkArchived;
+  const matchesArchivedRevision =
+    input.allowArchivedRevision !== false &&
+    reference.parseRevision < document.parseRevision &&
+    archivedRev === reference.parseRevision;
+  if (!matchesCurrentRevision && !matchesArchivedRevision)
     return fail('DOCUMENT_CLAIM_SOURCE_UNAVAILABLE');
   const chunkTextHash = sha(chunk.text);
   if (chunkTextHash !== reference.chunkTextHash) return fail('DOCUMENT_CLAIM_SOURCE_CHANGED');
@@ -390,7 +417,13 @@ export interface ClaimDocumentEvidenceRow {
   bindingSha256: string;
 }
 
-type ClaimBindingCandidate = { id: string; companyId: string; statement: string | null; type: string };
+type ClaimBindingCandidate = {
+  id: string;
+  companyId: string;
+  statement: string | null;
+  type: string;
+  status?: string;
+};
 
 function referenceMatchesClaim(
   reference: ClaimDocumentEvidenceRow,
@@ -433,6 +466,7 @@ function verifyLoadedDocumentClaimBinding(
         quoteEndByte: reference.quoteEndByte,
       },
       context,
+      allowArchivedRevision: claim.status === 'APPROVED',
     });
   } catch {
     return null;
@@ -623,6 +657,7 @@ export async function effectiveApprovedClaimsInTransaction(
       companyId: true,
       type: true,
       statement: true,
+      status: true,
       version: true,
       validUntil: true,
       createdAt: true,
@@ -677,6 +712,7 @@ const DEPENDENCY_RECHECK_SELECT = {
   originKey: true,
   statement: true,
   type: true,
+  status: true,
   version: true,
   validUntil: true,
   verifiedBy: true,
@@ -777,14 +813,18 @@ export async function documentReferencedClaimIds(
 export async function currentDocumentClaimDependencies(
   tx: Prisma.TransactionClient,
   context: { workspaceId: string; companyId: string },
-  claims: ReadonlyArray<{ id: string; workspaceId: string; companyId: string; sourceId: string | null; originKey: string | null; statement: string | null; type: string; version: number; validUntil: Date | null; verifiedBy: string | null; verifiedAt: Date | null; verificationMethod: string | null; verificationProof: unknown }>,
+  claims: ReadonlyArray<{ id: string; workspaceId: string; companyId: string; sourceId: string | null; originKey: string | null; statement: string | null; type: string; status?: string; version: number; validUntil: Date | null; verifiedBy: string | null; verifiedAt: Date | null; verificationMethod: string | null; verificationProof: unknown }>,
 ): Promise<ReadonlyMap<string, DocumentClaimDependency>> {
   const referenced = await documentReferencedClaimIds(tx, context, claims.map((claim) => claim.id));
   const nowMs = Date.now();
   const liveCandidates = claims.filter(
     (claim) => referenced.has(claim.id) && (claim.validUntil === null || claim.validUntil.getTime() > nowMs),
   );
-  const bindings = await loadDocumentClaimBindingsInTransaction(tx, context, liveCandidates);
+  const bindingInputs = liveCandidates.map((claim) => ({
+    ...claim,
+    status: claim.status ?? (claim.verificationMethod === 'human_review' ? 'APPROVED' : undefined),
+  }));
+  const bindings = await loadDocumentClaimBindingsInTransaction(tx, context, bindingInputs);
   const out = new Map<string, DocumentClaimDependency>();
   for (const claim of liveCandidates) {
     const binding = bindings.get(claim.id);

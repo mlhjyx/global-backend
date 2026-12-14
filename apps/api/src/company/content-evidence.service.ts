@@ -559,6 +559,21 @@ export class ContentEvidenceService {
           continue;
         }
 
+        const currentDocForRef = docRef
+          ? sellerDocById.get(docRef.documentId ?? docRef.sourceDocumentId)
+          : undefined;
+        // 重解析自动作废的旧版未审草稿（EXPIRED + 未经人工审批 + parseRevision 落后）不是证书过期，直接静默跳过。
+        if (
+          docRef &&
+          claim.status === 'EXPIRED' &&
+          claim.verifiedBy === null &&
+          currentDocForRef &&
+          currentDocForRef.parseRevision !== null &&
+          docRef.parseRevision < currentDocForRef.parseRevision
+        ) {
+          continue;
+        }
+
         const isExpired =
           claim.status === 'EXPIRED' ||
           (claim.validUntil !== null && claim.validUntil.getTime() <= nowMs);
