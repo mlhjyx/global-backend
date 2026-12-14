@@ -216,7 +216,7 @@ export interface VisionReviewImage {
   workspaceId: string;
   artifactId: string;
   sha256: string;
-  mimeType: 'image/png';
+  mimeType: 'image/png' | 'image/jpeg';
   bytes: Uint8Array;
   target: {
     locale: string;

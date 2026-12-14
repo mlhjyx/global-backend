@@ -2,7 +2,7 @@ import { observeAcquisitionCall } from './acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 /**
  * FIFO-fair per-tenant (+ optional global) concurrency semaphore used to prevent
- * noisy-neighbor exhaustion on shared internal services (`crawl4ai`, `docling`,
+ * noisy-neighbor exhaustion on shared internal services (`crawl4ai`, `documentReader`,
  * `embeddings`, `searxng`) and Temporal worker activities.
  */
 

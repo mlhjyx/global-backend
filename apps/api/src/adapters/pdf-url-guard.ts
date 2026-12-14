@@ -51,7 +51,7 @@ export function isPdfMagicBytes(body: Buffer | undefined): boolean {
   return Boolean(body && body.byteLength >= 5 && body.subarray(0, 5).toString('ascii') === '%PDF-');
 }
 
-/** Derives a safe `.pdf` filename from a URL for Docling conversion requests. */
+/** Derives a safe `.pdf` filename from a URL for DocumentReader conversion requests. */
 export function pdfFilenameFromUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);

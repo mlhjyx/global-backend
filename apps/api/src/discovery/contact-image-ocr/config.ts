@@ -31,7 +31,7 @@ export const MAX_INLINE_SVG_BYTES = 128 * 1024;
 /** 单张图片下载超时（ms）。 */
 export const CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS = 8_000;
 
-/** 单张图片 Docling Tesseract OCR 超时（ms）。 */
+/** 单张图片 OCR 超时（ms）。 */
 export const CONTACT_IMAGE_OCR_TIMEOUT_MS = 15_000;
 
 /** M9：单家公司 OCR 阶段独立墙钟时间预算（ms）；超时仅跳过 OCR，不影响明文结果与已尝试标记。 */
@@ -80,11 +80,6 @@ export function contactImageOcrEnabled(env: NodeJS.ProcessEnv = process.env): bo
   return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
 }
 
-/** M11：是否显式允许把联系图片发送到非本地/托管 Docling（默认 false，fail-closed）。 */
-export function contactImageOcrAllowRemoteDocling(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env.CONTACT_IMAGE_OCR_ALLOW_REMOTE_DOCLING?.trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
-}
 
 export function resolveContactImageMaxAgeYears(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.CONTACT_IMAGE_OCR_MAX_AGE_YEARS?.trim();

@@ -1,3 +1,4 @@
+import { documentFactKey } from '../claim/document-fact-key';
 import { hasValidQuoteBoundaries } from '../company/claim-evidence-grounding';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -28,6 +29,7 @@ import {
   type ExtractedDocumentClaimCandidate,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
+import type { CatalogDraftSpec } from './catalog-drafts';
 import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
 
 export interface AdditionalClaimEvidenceRef {
@@ -65,6 +67,7 @@ export interface CreateDocumentClaimDraftProvenance {
 
 export interface SuggestDocumentClaimsOptions {
   readonly chunkSeqs?: readonly number[];
+  readonly automatic?: boolean;
   readonly maxChunks?: number;
   readonly maxCandidates?: number;
   readonly modelSuggestionsByChunk?: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
@@ -299,8 +302,8 @@ export class SellerDocumentClaimsService {
     coveredPages: number[];
     candidates: SuggestedDocumentClaimItem[];
   }> {
-    const maxChunks = Math.max(1, Math.min(opts.maxChunks ?? DEFAULT_ASSISTED_CHUNKS, MAX_ASSISTED_CHUNKS));
-    const maxCandidates = Math.max(
+    const maxChunks = opts.automatic ? opts.chunkSeqs?.length : Math.max(1, Math.min(opts.maxChunks ?? DEFAULT_ASSISTED_CHUNKS, MAX_ASSISTED_CHUNKS));
+    const maxCandidates = opts.automatic ? Number.MAX_SAFE_INTEGER : Math.max(
       1,
       Math.min(opts.maxCandidates ?? DEFAULT_ASSISTED_CANDIDATES, MAX_ASSISTED_CANDIDATES),
     );
@@ -314,8 +317,12 @@ export class SellerDocumentClaimsService {
         },
         select: { documentId: true, seq: true, text: true, meta: true },
         orderBy: { seq: 'asc' },
-        take: maxChunks,
+        ...(maxChunks ? { take: maxChunks } : {}),
       });
+      return {document,chunks};
+    }).then(async ({document,chunks}) => {
+      // Release the tenant transaction before CPU-bound work. Every draft write
+      // re-reads the current document and verifies its exact quoted bytes.
       let droppedModelSuggestions = 0;
       let foldedDuplicatesCount = 0;
       const chunkHashes = new Map<number, string>();
@@ -532,12 +539,13 @@ export class SellerDocumentClaimsService {
       if (hasModelSuggestions) {
         const emptyExclude = new Set<string>();
         for (const chunk of chunks) {
+          if (opts.automatic) await new Promise<void>(resolve => setImmediate(resolve));
           const sugList = opts.modelSuggestionsByChunk?.get(chunk.seq);
           if (!sugList || sugList.length === 0) continue;
           const headingPath = readChunkHeadingPath(chunk.meta);
           const chunkProv = readChunkProvenance(chunk.meta);
           const proposal = proposeDocumentClaimCandidates(chunk.text, sugList, {
-            maxCandidates: MAX_ASSISTED_CANDIDATES,
+            maxCandidates,
             skipDeterministic: true,
             ...(headingPath ? { headingPath } : {}),
             ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
@@ -562,10 +570,11 @@ export class SellerDocumentClaimsService {
         const modelKeys = new Set(modelFoldedMap.keys());
         const detFoldedMap = new Map<string, FoldedEntry>();
         for (const chunk of chunks) {
+          if (opts.automatic) await new Promise<void>(resolve => setImmediate(resolve));
           const headingPath = readChunkHeadingPath(chunk.meta);
           const chunkProv = readChunkProvenance(chunk.meta);
           const detList = extractDeterministicDocumentClaims(chunk.text, {
-            maxCandidates: 12,
+            maxCandidates: opts.automatic ? Number.MAX_SAFE_INTEGER : 12,
             ...(headingPath ? { headingPath } : {}),
             ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
             ...(chunkProv.pageNumber !== undefined ? { pageNumber: chunkProv.pageNumber } : {}),
@@ -611,7 +620,17 @@ export class SellerDocumentClaimsService {
   ) {
     const suggested = await this.suggestClaimCandidates(ctx, companyId, documentId, opts);
     const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
+    const prior = opts.automatic ? await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+      tx.claim.findMany({
+        where: {workspaceId:ctx.workspaceId,companyId,documentClaimEvidence:{some:{}}},
+        select:{type:true,statement:true},
+      })) : [];
+    const key = (claim: {type:string;statement:string}) => claim.type + ':' + documentFactKey(claim.statement);
+    const seen = new Set(prior.map(key));
+    let duplicates = 0;
     for (const candidate of suggested.candidates) {
+      if (opts.automatic && seen.has(key(candidate))) { duplicates++; continue; }
+      seen.add(key(candidate));
       created.push(
         await this.createDraft(ctx, companyId, documentId, {
           reference: candidate.reference,
@@ -636,15 +655,131 @@ export class SellerDocumentClaimsService {
       parseRevision: suggested.parseRevision,
       scannedChunks: suggested.scannedChunks,
       droppedModelSuggestions: suggested.droppedModelSuggestions,
-      foldedDuplicatesCount: suggested.foldedDuplicatesCount,
+      foldedDuplicatesCount: suggested.foldedDuplicatesCount + duplicates,
       truncatedCandidatesCount: suggested.truncatedCandidatesCount,
       coveredPages: suggested.coveredPages,
       drafts: created,
     };
   }
 
+  /**
+   * Direct catalog draft persistence: writes merged per-product (with parameter table)
+   * and per-company-fact `NEEDS_REVIEW` drafts through the exact S1a `createDraft` path,
+   * preserving UTF-8 byte offsets, `bindingHash`, `sourceKind`, page number, and image SHA-256.
+   */
+  async createCatalogDrafts(
+    ctx: RequestContext,
+    companyId: string,
+    documentId: string,
+    draftSpecs: readonly CatalogDraftSpec[],
+  ) {
+    if (draftSpecs.length === 0) {
+      return {
+        documentId,
+        parseRevision: 0,
+        foldedDuplicatesCount: 0,
+        coveredPages: [] as number[],
+        drafts: [] as Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>>,
+      };
+    }
+    const seqs = [...new Set(draftSpecs.map((d) => d.chunkSeq))];
+    const { document, chunkBySeq, prior } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const doc = await this.loadDocument(tx, ctx, companyId, documentId, true);
+      const chunks = await tx.sellerDocumentChunk.findMany({
+        where: { workspaceId: ctx.workspaceId, documentId, seq: { in: seqs } },
+        select: { documentId: true, seq: true, text: true, meta: true },
+      });
+      const existing = await tx.claim.findMany({
+        where: {
+          workspaceId: ctx.workspaceId,
+          companyId,
+          documentClaimEvidence: {
+            some: {
+              OR: [
+                { documentId: { not: documentId } },
+                { parseRevision: doc.parseRevision! },
+              ],
+            },
+          },
+        },
+        select: { type: true, statement: true },
+      });
+      return {
+        document: doc,
+        chunkBySeq: new Map(chunks.map((c) => [c.seq, c])),
+        prior: existing,
+      };
+    });
+
+    const chunkHashes = new Map<number, string>();
+    const dedupKey = (claim: { type: string; statement: string }) =>
+      claim.type + ':' + documentFactKey(claim.statement);
+    const seen = new Set(prior.map(dedupKey));
+    const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
+    const coveredPagesSet = new Set<number>();
+    let duplicates = 0;
+
+    for (const spec of draftSpecs) {
+      if (spec.type === 'manual_spot_check') continue;
+      const k = dedupKey(spec);
+      if (seen.has(k)) {
+        duplicates += 1;
+        continue;
+      }
+      const chunk = chunkBySeq.get(spec.chunkSeq);
+      if (!chunk) continue;
+      let chunkTextHash = chunkHashes.get(chunk.seq);
+      if (!chunkTextHash) {
+        chunkTextHash = sha256(chunk.text);
+        chunkHashes.set(chunk.seq, chunkTextHash);
+      }
+      const reference: DocumentClaimSourceRef = Object.freeze({
+        documentId: document.id,
+        documentContentHash: document.contentHash!,
+        parseRevision: document.parseRevision!,
+        chunkSeq: chunk.seq,
+        chunkTextHash,
+        quoteStartByte: spec.quoteStartByte,
+        quoteEndByte: spec.quoteEndByte,
+      });
+      const requestDigest = documentClaimRequestDigest({
+        workspaceId: ctx.workspaceId,
+        companyId,
+        requesterId: ctx.userId,
+        reference,
+        type: spec.type,
+        statement: spec.statement,
+      });
+      seen.add(k);
+      created.push(
+        await this.createDraft(ctx, companyId, documentId, {
+          reference,
+          type: spec.type,
+          statement: spec.statement,
+          requestDigest,
+          provenance: {
+            confidence: spec.confidence,
+            extractionSource: spec.extractionSource,
+            sourceKind: spec.sourceKind,
+            pageNumber: spec.pageNumber,
+            ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
+          },
+        }),
+      );
+      for (const p of spec.pages) coveredPagesSet.add(p);
+    }
+
+    return {
+      documentId: document.id,
+      parseRevision: document.parseRevision!,
+      foldedDuplicatesCount: duplicates,
+      coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
+      drafts: created,
+    };
+  }
+
   private parseReference(documentId: string, input: { reference: unknown; type: string; statement: string }): DocumentClaimSourceRef {
-    if (!validDocumentClaimType(input.type)) throw new BadRequestException({
+    if (!validDocumentClaimType(input.type) || input.type === 'manual_spot_check') throw new BadRequestException({
       error: { code: 'INVALID_DOCUMENT_CLAIM_TYPE', message: 'claim type must be 1-50 chars of letters/digits/._:-' },
     });
     if (!validDocumentClaimStatement(input.statement)) throw new BadRequestException({

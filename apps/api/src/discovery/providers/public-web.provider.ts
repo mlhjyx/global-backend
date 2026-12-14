@@ -62,20 +62,11 @@ import type { PublicContact } from '../../adapters/contact-extractor';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ContactDiscoveryContext } from '../provider-contract';
 import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
-import { DoclingClient } from '../../infra-clients/docling.client';
 import {
-  CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
-  CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS,
-  CONTACT_IMAGE_OCR_STAGE_BUDGET_MS,
-  CONTACT_IMAGE_OCR_TIMEOUT_MS,
   contactImageOcrEnabled,
-  type AdmittedImageOcrContact,
   type ImageOcrEmailVerificationRecord,
   type ImageOcrEvidenceMetadata,
 } from '../contact-image-ocr/config';
-import { decodeImageOcrHttpEnvelope } from '../contact-image-ocr/http-envelope';
-import { validateContactImageBytes } from '../contact-image-ocr/image-fetch';
-import { runContactImageOcrForPages } from '../contact-image-ocr/pipeline';
 import {
   extractPageContactsWithModelGate,
   isSourceClockDeadlineAbort,
@@ -262,20 +253,14 @@ export class PublicWebDiscoveryProvider
   readonly classes: SourceClass[] = ['public_intelligence', 'industry_data'];
   readonly companyResultLineage = DISCOVERY_COMPANY_RESULT_LINEAGE_V1;
 
-  private doclingClient?: DoclingClient;
 
   constructor(private readonly deps: {
     gateway: ModelGateway;
     broker?: ExecutionBroker;
     runtimeTelemetry?: RuntimeTelemetry;
-    docling?: DoclingClient;
   },
   ) {}
 
-  private getDocling(): DoclingClient {
-    this.doclingClient ??= this.deps.docling ?? new DoclingClient();
-    return this.doclingClient;
-  }
 
   private log(msg: string): void {
 
@@ -1312,239 +1297,8 @@ export class PublicWebDiscoveryProvider
       }
     }
 
-    let ocrDiagnostics: Record<string, number> | undefined;
-    if (contactImageOcrEnabled() && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
-      const htmlPagesForOcr = channelPages
-        .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && isCompanyWebsitePageUrl(page.url, company.domain!, verifiedOriginsOpt)))
-        .map((page) => {
-          const pageChannels = collectCompanyChannels({
-            domain: company.domain!,
-            country: company.country,
-            companyName: company.name,
-            pages: [page],
-            verifiedOrigins: verifiedOriginsOpt,
-          });
-          const pagePersonalEmails = collectWebsitePersonalEmails(
-            company.domain!, page.url, page.text, page.html, verifiedOriginsOpt,
-          );
-          const existingEmailsCount = new Set([
-            ...pageChannels.filter((c) => c.channel === 'email').map((c) => c.value),
-            ...pagePersonalEmails,
-          ]).size;
-          const existingPhonesCount = pageChannels.filter((c) => c.channel === 'phone').length;
-          return {
-            url: page.url,
-            kind: page.kind,
-            html: page.html,
-            existingEmailsCount,
-            existingPhonesCount,
-          };
-        });
-
-      if (htmlPagesForOcr.length > 0 && !ctx.signal?.aborted) {
-        // M9：进入 OCR 前检查联系人来源时钟剩余预算；余量不足直接跳过 OCR，绝不拖垮整家公司。
-        const remainingClockMs = remainingContactSourceBudgetMs();
-        const ocrBudgetMs =
-          remainingClockMs === undefined
-            ? CONTACT_IMAGE_OCR_STAGE_BUDGET_MS
-            : remainingClockMs < CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS
-              ? 0
-              : Math.min(CONTACT_IMAGE_OCR_STAGE_BUDGET_MS, Math.max(0, Math.floor(remainingClockMs - 5_000)));
-
-        if (ocrBudgetMs <= 0) {
-          ocrDiagnostics = { imageOcrSkippedLowBudget: 1 };
-        } else {
-          const ocrAbort = new AbortController();
-          const onParentAbort = () => ocrAbort.abort(ctx.signal?.reason);
-          ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
-          const ocrTimer = setTimeout(
-            () => ocrAbort.abort(new DOMException('Contact image OCR budget exceeded', 'TimeoutError')),
-            ocrBudgetMs,
-          );
-          ocrTimer.unref?.();
-
-          const ocrToolCtx = {
-            ...this.toolCtx(ctx, 'contact.find_decision_makers'),
-            signal: ocrAbort.signal,
-            purpose: ['discovery', 'enrichment'],
-          };
-          let ocrAttrIndex: WebsiteAttributionIndex | null = null;
-          let ocrResult: Awaited<ReturnType<typeof runContactImageOcrForPages>> | null = null;
-          try {
-            ocrResult = await runContactImageOcrForPages({
-              companyDomain: company.domain,
-              companyName: company.name,
-              country: company.country,
-              workspaceId: ctx.workspaceId,
-              pages: htmlPagesForOcr,
-              signal: ocrAbort.signal,
-              verifyEmail: context?.imageOcrEmailVerifier,
-              // S4：在付费验证前预检可落库性。非 personal 职能邮箱可经 page.ocrContacts 进公司渠道层；
-              // personal 邮箱必须能在官网对上具名人或推导/保留为有效待核个人联系人，否则不消耗付费验证额度。
-              canPersistEmail: (candidateEmail, sourcePageUrl) => {
-                const cleaned = cleanEmail(candidateEmail);
-                if (!cleaned || isRecruitmentMailbox(candidateEmail)) return false;
-                const companyDomain = canonicalizeSuppressionValue('domain', company.domain ?? '');
-                if (!companyDomain || !onCompanyDomain(cleaned.value, companyDomain)) {
-                  return cleaned.kind !== 'personal' && isBusinessRoleMailbox(candidateEmail);
-                }
-                if (cleaned.kind !== 'personal' || isBusinessRoleMailbox(candidateEmail)) {
-                  return true;
-                }
-                const sourcePage = pages.find((p) => p.url === sourcePageUrl);
-                if (
-                  isPlaceholderPersonalEmail(cleaned.value, sourcePage?.text) ||
-                  isCompanyFunctionalMailbox(cleaned.value, companyDomain, company.name)
-                ) {
-                  return false;
-                }
-                if (!ocrAttrIndex) {
-                  const seedEmails = new Set<string>([...emails.keys(), cleaned.value]);
-                  const people = extractWebsitePagePeople(pages, seedEmails, {
-                    name: company.name,
-                    domain: companyDomain,
-                  });
-                  ocrAttrIndex = buildWebsiteAttributionIndex({
-                    people,
-                    pages,
-                    company: { name: company.name, domain: companyDomain },
-                  });
-                }
-                if (
-                  matchWebsitePersonalEmailWithIndex({
-                    email: cleaned.value,
-                    sourceUrl: sourcePageUrl,
-                    index: ocrAttrIndex,
-                    pages,
-                  })
-                ) {
-                  return true;
-                }
-                return Boolean(
-                  derivePendingNameFromPersonalEmail(cleaned.value, companyDomain, company.name, {
-                    visibleText: sourcePage?.text,
-                  }) ||
-                    formatUnassignedPersonalEmailName(
-                      cleaned.value,
-                      companyDomain,
-                      company.name,
-                      sourcePage?.text,
-                    ),
-                );
-              },
-              fetchImage: async (imageUrl, candidate, fetchSignal) => {
-                try {
-                  const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>(
-                    'http.get',
-                    {
-                      url: imageUrl,
-                      respectRobots: true,
-                      imageOcrFetch: true,
-                      timeoutMs: CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
-                    },
-                    { ...ocrToolCtx, signal: fetchSignal ?? ocrAbort.signal },
-                  );
-                  if (data.blocked) {
-                    const reason =
-                      data.blocked === 'invalid_image_content_type'
-                        ? 'invalid_image_content_type'
-                        : data.blocked === 'response_too_large'
-                          ? 'response_too_large'
-                          : 'egress_blocked';
-                    return { ok: false, reason, detail: data.blocked };
-                  }
-                  if (!data.ok || !data.text) {
-                    return { ok: false, reason: 'http_status_not_ok', detail: `status=${data.status}` };
-                  }
-                  const envelope = decodeImageOcrHttpEnvelope(data.text);
-                  if (!envelope) {
-                    return { ok: false, reason: 'invalid_image_magic_bytes', detail: 'malformed_envelope' };
-                  }
-                  const bytes = Buffer.from(envelope.bytesBase64, 'base64');
-                  return await validateContactImageBytes(bytes, envelope.contentType, {
-                    finalUrl: data.finalUrl || imageUrl,
-                    lastModified: envelope.lastModified,
-                    enforceContactDimensions: true,
-                    dimensionTriggeredOnly: candidate.dimensionTriggeredOnly,
-                  });
-                } catch (error) {
-                  // 仅 OCR 阶段预算超时时吞掉并跳过，不抛给主时钟；真正的控制/策略错误仍向上抛出。
-                  if (ocrAbort.signal.aborted && !ctx.signal?.aborted) {
-                    return { ok: false, reason: 'timeout', detail: 'ocr_stage_budget_exceeded' };
-                  }
-                  if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
-                  const msg = error instanceof Error ? error.message : String(error);
-                  return {
-                    ok: false,
-                    reason: msg === 'public_http_timeout' ? 'timeout' : 'egress_blocked',
-                    detail: msg.slice(0, 120),
-                  };
-                }
-              },
-              ocrImage: async ({ filename, pngBytes, workspaceId, signal }) => {
-                try {
-                  return await this.getDocling().ocrImageWithTesseract(filename, pngBytes, {
-                    workspaceId,
-                    signal: signal ?? ocrAbort.signal,
-                    timeoutMs: CONTACT_IMAGE_OCR_TIMEOUT_MS,
-                  });
-                } catch {
-                  return null;
-                }
-              },
-            });
-          } catch (error) {
-            // 仅由 OCR 自身预算中断的错误吞掉并保留明文结果；父级取消或执行控制错误照常传播。
-            if (!(ocrAbort.signal.aborted && !ctx.signal?.aborted)) {
-              if (isExecutionControlError(error)) throw error;
-            }
-            ocrDiagnostics = { imageOcrStageTimedOut: 1 };
-          } finally {
-            clearTimeout(ocrTimer);
-            ctx.signal?.removeEventListener('abort', onParentAbort);
-          }
-
-          if (ocrResult) {
-            const byPage = new Map<string, AdmittedImageOcrContact[]>();
-            for (const item of [...ocrResult.emails, ...ocrResult.phones]) {
-              const list = byPage.get(item.pageUrl) ?? [];
-              list.push(item);
-              byPage.set(item.pageUrl, list);
-            }
-            for (const page of channelPages) {
-              const matched = byPage.get(page.url);
-              if (matched?.length) {
-                page.ocrContacts = [...(page.ocrContacts ?? []), ...matched];
-              }
-            }
-            for (const emailItem of ocrResult.emails) {
-              if (emails.has(emailItem.value)) continue;
-              const cleaned = cleanEmail(emailItem.value);
-              if (
-                cleaned?.kind === 'personal' &&
-                !isBusinessRoleMailbox(emailItem.value) &&
-                !isRecruitmentMailbox(emailItem.value)
-              ) {
-                const sourcePage = pages.find((p) => p.url === emailItem.pageUrl);
-                emails.set(emailItem.value, {
-                  value: emailItem.value,
-                  sourceUrl: emailItem.pageUrl,
-                  visibleText: sourcePage?.text ?? '',
-                  ...(sourcePage?.html ? { html: sourcePage.html } : {}),
-                  ocrEvidence: emailItem.evidence,
-                  ...(emailItem.verificationRecord ? { ocrVerification: emailItem.verificationRecord } : {}),
-                });
-              }
-            }
-            const diagEntries = Object.entries(ocrResult.diagnostics).filter(([, count]) => count > 0);
-            if (diagEntries.length > 0) {
-              ocrDiagnostics = Object.fromEntries(diagEntries);
-            }
-          }
-        }
-      }
-    }
-
+    // Keep ordinary HTML contact discovery active while image recognition is unavailable.
+    const ocrDiagnostics = contactImageOcrEnabled() ? { imageOcrUnavailable: 1 } : undefined;
     // N2M：在同步装配人员与公司渠道之前，对本轮抓回的所有含 HTML 同域页面按 URL 去重，
     // 统一经 `extractPageContactsWithModelGate` 执行按需门控 + 同公司单飞去重（开关关时零模型调用）。
     const precomputedPageExtractions = new Map<string, PageContactExtractionOutcome>();

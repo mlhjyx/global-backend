@@ -19,7 +19,7 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
                          │
           ToolBroker / execution-limits / ModelGateway
                          │
-       外部数据源 · Crawl4AI · SearXNG · Docling · new-api
+       外部数据源 · Crawl4AI · SearXNG · new-api
 ```
 
 ## 核心模块与业务流

@@ -14,11 +14,11 @@ import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observati
 import { COMPANY_NAVIGATION_RECIPE, PAGE_EVIDENCE_CACHE_RECIPE, SELLER_WEBSITE_EVIDENCE_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE, isPageEvidenceRecipe, type CompanyNavigationCapture, type CompanyNavigationRecipe } from './company-navigation';
 import {
   buildPdfMarkdownPage,
-  DOCLING_PDF_PARSER_VERSION,
+  PDF_PARSER_VERSION,
   isPdfHttpResponse,
   PdfNotRenderableError,
   type PdfMarkdownExtractor,
-} from './docling-pdf-fetch';
+} from './pdf-fetch';
 import {
   extractFooterContactsFromDocument,
   formatFooterContactsMarkdown,
@@ -66,8 +66,8 @@ export const DEFAULT_HTTP_FIRST_MIN_CHARS = 200;
 const NAVIGATION_PARSER_VERSION = 'http-first/4';
 export function httpFirstParserVersion(page: HttpFirstPage, exact: boolean): string {
   if (!exact && page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION) return PAGE_EVIDENCE_PARSER_VERSION;
-  if (!exact && page.parserVersion === DOCLING_PDF_PARSER_VERSION) {
-    return DOCLING_PDF_PARSER_VERSION;
+  if (!exact && page.parserVersion === PDF_PARSER_VERSION) {
+    return PDF_PARSER_VERSION;
   }
   return !exact && page.parserVersion === NAVIGATION_PARSER_VERSION ? NAVIGATION_PARSER_VERSION : 'http-first/1';
 }
@@ -119,8 +119,8 @@ export interface HttpFirstPage {
   contentHash: string;
   /** 命中缓存时标记来源（304 条件复用或 6h 新鲜期免出网）；普通抓取不带此字段。 */
   fromCache?: "conditional-304" | "fresh-ttl";
-  /** Only fixed non-default recipes (navigation / Docling PDF) are tagged; legacy pages keep their original shape. */
-  parserVersion?: typeof NAVIGATION_PARSER_VERSION | typeof DOCLING_PDF_PARSER_VERSION | typeof PAGE_EVIDENCE_PARSER_VERSION;
+  /** Only fixed non-default recipes (navigation / DocumentReader PDF) are tagged; legacy pages keep their original shape. */
+  parserVersion?: typeof NAVIGATION_PARSER_VERSION | typeof PDF_PARSER_VERSION | typeof PAGE_EVIDENCE_PARSER_VERSION;
   evidence?: PageEvidence;
 }
 
@@ -216,9 +216,9 @@ export interface HttpFirstOptions {
   /** Fixed server Tool producer only, never selected by Tool input/context. */
   captureNavigation?: CompanyNavigationCapture;
   navigationRecipe?: CompanyNavigationRecipe;
-  /** Optional Docling PDF extractor when a non-exact HTTP response serves `application/pdf`. */
+  /** Optional DocumentReader PDF extractor when a non-exact HTTP response serves `application/pdf`. */
   extractPdf?: PdfMarkdownExtractor;
-  /** Optional workspace scope passed to Docling concurrency/audit headers. */
+  /** Optional workspace scope passed to DocumentReader concurrency/audit headers. */
   workspaceId?: string;
   fetchHtml?: HttpFirstHtmlFetcher;
   minChars?: number;

@@ -36,7 +36,7 @@ const SELLER_DOCUMENT_CONTENT_ROUTE =
   /^\/api\/v1\/companies\/[0-9a-f-]{36}\/seller-documents\/[0-9a-f-]{36}\/content$/u;
 const SELLER_DOCUMENT_PART_ROUTE =
   /^\/api\/v1\/companies\/[0-9a-f-]{36}\/seller-documents\/[0-9a-f-]{36}\/parts\/\d{1,3}$/u;
-const SELLER_DOCUMENT_CONTENT_MAX_BYTES = 51 * 1024 * 1024;
+const SELLER_DOCUMENT_CONTENT_MAX_BYTES = 200 * 1024 * 1024;
 const SELLER_DOCUMENT_PART_MAX_BYTES = 6 * 1024 * 1024;
 
 /**

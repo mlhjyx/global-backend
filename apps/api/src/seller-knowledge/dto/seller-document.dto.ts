@@ -11,7 +11,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { SELLER_DOCUMENT_DOCLING_TASKS_KEY } from '../seller-document-ingest-policy';
+import { LEGACY_PARSER_TASKS_KEY } from '../seller-document-ingest-policy';
 
 export class PresignSellerDocumentDto {
   @ApiProperty({ example: '产品目录-2026.pdf' })
@@ -27,10 +27,10 @@ export class PresignSellerDocumentDto {
   @Length(1, 120)
   mime!: string;
 
-  @ApiProperty({ description: '字节数（≤50MB，txt/md ≤10MB）', minimum: 1, maximum: 52_428_800 })
+  @ApiProperty({ description: '字节数（PDF ≤200MB，Office ≤50MB，txt/md ≤10MB）', minimum: 1, maximum: 209_715_200 })
   @IsInt()
   @Min(1)
-  @Max(52_428_800)
+  @Max(209_715_200)
   size!: number;
 }
 
@@ -139,6 +139,18 @@ export class SellerDocumentDto {
   @ApiProperty()
   chunkCount!: number;
 
+  @ApiPropertyOptional()
+  totalPages?: number;
+
+  @ApiPropertyOptional()
+  completedPages?: number;
+
+  @ApiPropertyOptional({type:[Number]})
+  failedPages?: number[];
+
+  @ApiPropertyOptional({enum:['reading','analyzing','partial','complete','failed']})
+  pageStatus?: string;
+
   @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   parsedMeta?: Record<string, unknown> | null;
 
@@ -166,8 +178,9 @@ export class SellerDocumentDto {
       row.parsedMeta && typeof row.parsedMeta === 'object' && !Array.isArray(row.parsedMeta)
         ? { ...(row.parsedMeta as Record<string, unknown>) }
         : null;
-    const hasInternalTasks = parsedMeta !== null && Object.hasOwn(parsedMeta, SELLER_DOCUMENT_DOCLING_TASKS_KEY);
-    if (hasInternalTasks) delete parsedMeta[SELLER_DOCUMENT_DOCLING_TASKS_KEY];
+    const hasInternalTasks = parsedMeta !== null && Object.hasOwn(parsedMeta, LEGACY_PARSER_TASKS_KEY);
+    if (hasInternalTasks) delete parsedMeta[LEGACY_PARSER_TASKS_KEY];
+    if (parsedMeta) delete parsedMeta.segmentRunId;
     return {
       id: row.id,
       companyId: row.companyId,
@@ -176,6 +189,16 @@ export class SellerDocumentDto {
       sizeBytes: row.sizeBytes.toString(),
       kind: row.kind,
       status: row.status,
+      ...(typeof parsedMeta?.totalPages === 'number' ? {
+        totalPages: parsedMeta.totalPages,
+        completedPages: Number(parsedMeta.completedPages ?? parsedMeta.parsedPages ?? 0),
+        failedPages: [...new Set(['failedPages','failedExtractionPages','skippedExtractionPages'].flatMap(key =>
+          Array.isArray(parsedMeta[key]) ? parsedMeta[key].filter(Number.isSafeInteger) as number[] : []))],
+        pageStatus: row.status === 'failed_terminal' ? 'failed'
+          : row.status !== 'ready' || parsedMeta.fullParsePending ? 'reading'
+          : parsedMeta.tailParsePartial ? 'partial'
+          : parsedMeta.extractionComplete ? 'complete' : parsedMeta.extractionPending ? 'analyzing' : 'partial',
+      } : {}),
       processingErrorCode: row.processingErrorCode,
       chunkCount: row.chunkCount,
       ...(parsedMeta && (!hasInternalTasks || Object.keys(parsedMeta).length > 0) ? { parsedMeta } : {}),

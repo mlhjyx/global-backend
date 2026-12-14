@@ -14,7 +14,7 @@ export class TemporalSellerDocumentsIngestLauncher implements SellerDocumentsIng
 
   constructor(private readonly temporal: TemporalClient) {}
 
-  async launchIngest(input: { workspaceId: string; companyId: string; documentId: string }): Promise<void> {
+  async launchIngest(input: { resumePage?: number; workspaceId: string; companyId: string; documentId: string }): Promise<void> {
     try {
       await this.temporal.client.workflow.start('sellerDocumentIngestWorkflow', {
         taskQueue: resolveCustomerTaskQueue('interactive'),

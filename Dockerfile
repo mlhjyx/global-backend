@@ -24,6 +24,7 @@ RUN echo '766392c21c0baf5fa722cb309dc576b89d9fb3323dd32aa45a939dd575db6d1c  /etc
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
     apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
       ca-certificates \
+      poppler-utils unzip \
       util-linux=2.38.1-5+deb12u3 \
       openssl && \
     rm -rf /var/lib/apt/lists/*

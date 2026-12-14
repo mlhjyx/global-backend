@@ -6631,7 +6631,7 @@
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF/Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。"
+        "description": "为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。"
       }
     },
     "/api/v1/companies/{companyId}/seller-documents/{documentId}/commit": {
@@ -7408,7 +7408,7 @@
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "重试解析：仅 failed_terminal 或 queued 状态可调用，重置错误码后重新入队（202）。需要 acquisition:write。"
+        "description": "重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。"
       }
     },
     "/api/v1/companies/{companyId}/seller-documents/{documentId}/chunks/{seq}": {
@@ -27424,9 +27424,9 @@
           },
           "size": {
             "type": "number",
-            "description": "字节数（≤50MB，txt/md ≤10MB）",
+            "description": "字节数（PDF ≤200MB，Office ≤50MB，txt/md ≤10MB）",
             "minimum": 1,
-            "maximum": 52428800
+            "maximum": 209715200
           }
         },
         "required": [
@@ -27486,6 +27486,28 @@
           },
           "chunkCount": {
             "type": "number"
+          },
+          "totalPages": {
+            "type": "number"
+          },
+          "completedPages": {
+            "type": "number"
+          },
+          "failedPages": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "pageStatus": {
+            "type": "string",
+            "enum": [
+              "reading",
+              "analyzing",
+              "partial",
+              "complete",
+              "failed"
+            ]
           },
           "parsedMeta": {
             "type": "object",
