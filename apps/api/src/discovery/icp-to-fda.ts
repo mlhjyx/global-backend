@@ -32,7 +32,9 @@ export interface IcpToFdaInput {
 }
 
 export interface IcpToFdaResult {
-  productCodes: string[]; // FDA 3 字母 product code
+  productCodes: string[]; // FDA 3 字母码，供检索
+  refinedProductCode: string | null;
+  panelFallbackCodes: string[];
   panels: string[]; // FDA 专科 panel 2 字母码
   importerOnly: boolean; // → registration.initial_importer_flag:Y（§8.1）
   establishmentTypes: string[]; // → establishment_type 过滤（制造商侧）
@@ -58,7 +60,7 @@ export async function resolveIcpToFda(
   // (US 市场门) openFDA 只有在美注册商 → ICP 有明确目标市场且不含美国 → 不注入（绝不静默给 EU-only ICP 塞美国数据）。
   const targets = (input.targetCountries ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
   if (targets.length && !targets.some((t) => US_MARKET.has(t))) {
-    return { productCodes: [], panels: [], importerOnly: true, establishmentTypes: [], warnings: ['icp_fit_warning: openFDA 仅覆盖美国市场，本 ICP 目标市场不含美国 → 跳过 openFDA 注入'] };
+    return { productCodes: [], refinedProductCode: null, panelFallbackCodes: [], panels: [], importerOnly: true, establishmentTypes: [], warnings: ['icp_fit_warning: openFDA 仅覆盖美国市场，本 ICP 目标市场不含美国 → 跳过 openFDA 注入'] };
   }
 
   // (a) 行业 → crosswalk.fdaPanels（+ 直锚 product code）确定性
@@ -67,17 +69,20 @@ export async function resolveIcpToFda(
   const panels = uniq(industryNodes.flatMap((n) => n.crosswalks?.fdaPanels ?? []));
   const directCodes = uniq(industryNodes.flatMap((n) => n.crosswalks?.fdaProductCodes ?? []));
 
-  // (b) panel 侧码：product 精修（枚举限 panel 子树）→ 单码；否则 panel 宽网（整专科）。
-  let panelCodes: string[] = [];
-  if (panels.length) {
-    if (input.product?.trim() && opts?.allowLlm !== false) {
-      const refined = await taxonomy.resolveFdaProductCode(input.product.trim(), panels, opts);
-      if (refined) panelCodes = [refined];
-    }
-    if (!panelCodes.length) panelCodes = await taxonomy.listFdaProductCodes(panels); // 宽网
-  }
-  // 直锚码（窄行业 crosswalk.fdaProductCodes）与 panel 侧码**并集**——两个独立来源，绝不互相覆盖（否则丢租户意图）。
+  const product = input.product?.trim();
+  const refinedProductCode = panels.length && product && opts?.allowLlm !== false
+    ? await taxonomy.resolveFdaProductCode(product, panels, opts)
+    : null;
+  const panelCodes = refinedProductCode
+    ? [refinedProductCode]
+    : panels.length ? await taxonomy.listFdaProductCodes(panels) : [];
+  const panelFallbackCodes = product && !refinedProductCode ? panelCodes : [];
   const productCodes = uniq([...directCodes, ...panelCodes]);
+  if (product && !refinedProductCode && (panels.length || directCodes.length)) {
+    warnings.push(panelFallbackCodes.length
+      ? 'icp_fit_warning: 产品未确认适用的 FDA 产品码，检索使用专科宽网回退'
+      : 'icp_fit_warning: 产品未确认适用的 FDA 产品码');
+  }
 
   if (industryNodes.length && !panels.length && !directCodes.length) {
     warnings.push('icp_seed_gap: 行业已归一但无 FDA panel/product 码 crosswalk（需补 seed-fda）');
@@ -99,6 +104,8 @@ export async function resolveIcpToFda(
 
   return {
     productCodes,
+    refinedProductCode,
+    panelFallbackCodes,
     panels,
     importerOnly,
     // 活值 exact（'Manufacturer' 泛称搜零命中；registrationlisting 主制造商类型 = 'Manufacture Medical Device'）。
@@ -122,6 +129,8 @@ export function buildFdaQuery(fda: IcpToFdaResult, planned: PlanQueryShape[]): P
       source_hint: FDA_QUERY_SOURCE.providerKey,
       product_code: fda.productCodes.join(','),
     };
+    if (fda.refinedProductCode) filters.fda_refined_product_code = fda.refinedProductCode;
+    if (fda.panelFallbackCodes.length) filters.fda_panel_fallback_codes = fda.panelFallbackCodes.join(',');
     if (fda.importerOnly) filters.trade_side = 'importer';
     if (fda.establishmentTypes.length) filters.establishment_type = fda.establishmentTypes.join(',');
     const q: PlanQueryShape = {

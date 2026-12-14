@@ -655,7 +655,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v3',
     description:
       '词表归一（冷路径）：把一个行业/国家自由词归一到给定标准码表中已有的一个 code。只能从候选码表里选，选不到必须返回 null，禁止编造码。',
     outputSchema: closedObject({

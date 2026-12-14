@@ -30,6 +30,7 @@ export interface ResolvedIntentTarget extends ExternalIntentTarget {
   cpvCodes: string[];
   buyerCountries: string[]; // ISO-3（TED 查询格式；投影端归 alpha-2）
   fdaProductCodes: string[];
+  fdaPanelFallbackCodes?: string[];
   naicsCodes: string[]; // SAM.gov（美国联邦市场，无国别维）
   /** 白名单空间在只读别名无码时的核对结果（applied 时 naicsCodes 取自冻结产品的别名或已确认计划里的精修结果）。 */
   naicsPlanRefinement?: NaicsPlanRefinementCheck;
@@ -41,6 +42,7 @@ export interface ExternalIntentIcpResult {
   icpId: string;
   cpvCodes: number;
   fdaProductCodes: number;
+  fdaPanelFallbackCodes?: number;
   naicsCodes: number;
   naicsPlanRefinement?: NaicsPlanRefinementCheck;
   tenders?: ProjectTendersResult;
@@ -162,6 +164,7 @@ export function createExternalIntentActivities(deps: {
           { allowLlm: false, workspaceId: args.workspaceId },
         );
         out.fdaProductCodes = fda.productCodes;
+        if (fda.panelFallbackCodes.length) out.fdaPanelFallbackCodes = fda.panelFallbackCodes;
       } catch (err) {
         out.error = `${out.error ? out.error + '; ' : ''}fda: ${String(err).slice(0, 120)}`;
       }
@@ -285,6 +288,7 @@ export function createExternalIntentActivities(deps: {
       const out: ExternalIntentIcpResult = {
         workspaceId: args.workspaceId, icpId: args.icpId,
         cpvCodes: args.cpvCodes.length, fdaProductCodes: args.fdaProductCodes.length, naicsCodes: args.naicsCodes?.length ?? 0,
+        ...(args.fdaPanelFallbackCodes?.length ? { fdaPanelFallbackCodes: args.fdaPanelFallbackCodes.length } : {}),
         ...(args.naicsPlanRefinement ? { naicsPlanRefinement: args.naicsPlanRefinement } : {}),
         ...(args.error ? { error: args.error } : {}),
       };
