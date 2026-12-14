@@ -1,4 +1,5 @@
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
+import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { cachedRobotsRule } from '../adapters/robots';
 import {
   matchedRobotsExceptionDomain,
@@ -549,6 +550,9 @@ export class ToolBroker implements ExecutionBroker {
       )),
       { signal: ctx.signal, domain: observationDomain(domain) });
     let releaseDomain: (() => Promise<void>) | undefined;
+    let finishRequest: ((ms: number) => Promise<void>) | undefined;
+    let cooldown = 0;
+    let deferredOrigin: string | undefined;
     let prepaid: { url: string; at: number; denied?: RateLimitAcquireTimeoutError } | undefined;
     const reserve = async (url: string, delay: number, fetchedAt: number) => {
       const earliest = fetchedAt + delay - Date.now();
@@ -591,7 +595,20 @@ export class ToolBroker implements ExecutionBroker {
         }
         const rule = !directoryPage && url && governedPage
           ? cachedRobotsRule(url.origin) : undefined;
-        if (url && rule?.crawlDelayMs && rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) {
+        if (ctx.deferredSellerHomepage !== undefined) {
+          const requested = ctx.deferredSellerHomepage;
+          if (!url || !domain || directoryPage || !this.limiter.tryDomainRequest ||
+              ctx.taskContractId !== 'company_understanding.extract_claims' ||
+              !(toolId === 'crawl4ai.render' || (toolId === 'crawl4ai.fetch' &&
+                (input as { sellerHomepage?: boolean }).sellerHomepage)) ||
+              !Number.isSafeInteger(requested) || requested <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS ||
+              requested > MAX_DEFERRED_HOMEPAGE_DELAY_MS) throw new RateLimitStoreUnavailableError();
+          cooldown = requested;
+          deferredOrigin = url.origin;
+          const slot = await this.limiter.tryDomainRequest(domain, requested);
+          if (typeof slot === 'number') throw new DeferredDomainWait(slot);
+          finishRequest = slot;
+        } else if (url && rule?.crawlDelayMs && rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) {
           prepaid = { url: url.href, at: rule.fetchedAt };
           try { await reserve(url.href, rule.crawlDelayMs, rule.fetchedAt); }
           catch (error) {
@@ -610,6 +627,7 @@ export class ToolBroker implements ExecutionBroker {
       }
     } catch (error) {
       await this.releaseLimiterSafely(releaseDomain);
+      if (finishRequest) await finishRequest(cooldown);
       if (reservation) await this.budget.release(reservation);
       throw error;
     }
@@ -707,6 +725,11 @@ export class ToolBroker implements ExecutionBroker {
               ? { crawlRateLimitFence: this.limiter.crawlRateLimitFence }
               : {}),
             reserveRobotsDelay: async (url, ms, at) => {
+              if (finishRequest) {
+                if (new URL(url).origin !== deferredOrigin) throw new RateLimitStoreUnavailableError();
+                cooldown = Math.max(cooldown, ms);
+                return;
+              }
               if (prepaid?.url === url && prepaid.at === at) {
                 const denied = prepaid.denied;
                 prepaid = undefined;
@@ -978,6 +1001,10 @@ export class ToolBroker implements ExecutionBroker {
     } finally {
       await this.releaseLimiterSafely(release);
       await this.releaseLimiterSafely(releaseDomain);
+      if (finishRequest) {
+        const currentDelay = deferredOrigin && cachedRobotsRule(deferredOrigin)?.crawlDelayMs;
+        await finishRequest(Math.max(cooldown, Math.min(currentDelay || 0, MAX_DEFERRED_HOMEPAGE_DELAY_MS)));
+      }
     }
   }
 

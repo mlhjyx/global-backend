@@ -76,6 +76,9 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
+  /** Declared delay in ms for a single governed seller page, never a tool input. */
+  readonly deferredSellerHomepage?: number;
+  readonly onDeferredRedirect?: (url: string) => void;
   /** Server-owned queue class for a lookup blocking L1. Never read from tool input. */
   readonly rateLimitPriority?: import('../execution-limits/rate-limiter').RateLimitPriority;
   /** Directory-only, process-local diagnostics and per-hop policy. Never accepted as Tool input. */

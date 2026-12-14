@@ -15,6 +15,7 @@ import type {
   CrawlRateLimitDecision,
   CrawlRateLimitFence,
 } from '../execution-limits/crawl-rate-limit-fence';
+import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
@@ -175,6 +176,8 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 }
 
 export interface RobotsDependencies {
+  /** Internal seller homepage only. No permission to skip path checks or the shared reservation. */
+  deferredSellerHomepage?: boolean;
   scope?: import('./public-http-pool').PublicHttpScope;
   onDirectoryDecision?: (decision: DirectoryRobotsDecision) => void;
   directoryCooldown?: DirectoryRobotsCooldown;
@@ -505,6 +508,14 @@ export function cachedRobotsRule(origin: string, nowMs = Date.now()) {
   return rule && nowMs - rule.fetchedAt < (rule.ttlMs ?? TTL_MS) ? rule : undefined;
 }
 
+/** Scheduling hint only. The actual request must still pass evaluateRobotsAccess. */
+export function cachedAllowedDelay(url: URL): number | undefined {
+  const rule = cachedRobotsRule(url.origin);
+  if (!rule?.known || rule.robotsBasis !== '200_allowed' || rule.homepageOnly ||
+      isPathDisallowedByRule(rule, url.pathname + url.search)) return undefined;
+  return rule.crawlDelayMs;
+}
+
 export function cachedSitemaps(origin: string): readonly string[] {
   return cachedRobotsRule(origin)?.sitemaps ?? [];
 }
@@ -811,9 +822,22 @@ export async function evaluateRobotsAccess(
     delay = rule.crawlDelayMs ?? 0;
     fetchedAt = rule.fetchedAt;
   }
+  if (dependencies.deferredSellerHomepage && (!dependencies.reserveDelay || !robotsExplicitlyAllowed)) {
+    return { allowed: false, reason: 'disallow' };
+  }
   if ((delay || dependencies.onDirectoryDecision) && dependencies.reserveDelay) {
+    // Re-evaluate the current rule on the worker that will make the GET.
+    // An unexpired rule is sufficient; a freshly acquired rule starts a new interval.
+    const waited = dependencies.deferredSellerHomepage && !dependencies.onDirectoryDecision &&
+      robotsExplicitlyAllowed && robotsBasis === '200_allowed' &&
+      delay > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
+      (dependencies.now ?? Date.now)() >= fetchedAt + delay;
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
-    if (delay > ceiling) {
+    if (dependencies.deferredSellerHomepage && !waited && delay > 0 && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
+        fetchedAt + delay > (dependencies.now ?? Date.now)()) {
+      throw new DeferredDomainWait(delay);
+    }
+    if (!waited && delay > ceiling) {
       console.info('[robots] denied reason=crawl_delay_budget');
       return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}), crawlDelayMs: delay };
     }

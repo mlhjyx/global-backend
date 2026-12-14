@@ -322,12 +322,37 @@ redis.call('PEXPIRE', KEYS[1], math.max(tonumber(ARGV[2]) * 2, 60000))
 return 1
 `;
 
+// Same key as ordinary reservations. The numeric lease token sorts after
+// any timestamp so old workers also decline to enqueue behind an active wire.
+// TTL covers the 48s activity cutoff plus the maximum 60s cooldown on crash.
+const DOMAIN_REQUEST_SCRIPT = `
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local current = redis.call('GET', KEYS[1])
+local cooldown = tonumber(ARGV[3])
+if ARGV[1] == 'finish' then
+  if current ~= ARGV[2] then return -1 end
+  redis.call('PSETEX', KEYS[1], cooldown, now + cooldown)
+  return 0
+end
+local remaining = tonumber(current or 0) - now
+if remaining > 0 then
+  if remaining > 120000 then return cooldown end
+  return remaining
+end
+redis.call('PSETEX', KEYS[1], 120000, ARGV[2])
+return 0
+`;
+
 const DOMAIN_DELAY_SCRIPT = `
 local now = redis.call('TIME')
 local now_ms = now[1] * 1000 + math.floor(now[2] / 1000)
 local delay_ms = tonumber(ARGV[1])
 local max_wait_ms = tonumber(ARGV[2])
 local next_at = tonumber(redis.call('GET', KEYS[1]) or 0)
+-- An active request owns this domain. Return a bounded queue timeout
+-- rather than interpreting the fencing token as a millisecond duration.
+if next_at >= 8000000000000000 then return 120000 end
 local assigned_at = math.max(now_ms, next_at)
 local wait_ms = math.max(0, assigned_at - now_ms)
 if max_wait_ms and max_wait_ms > 0 and wait_ms > max_wait_ms then
@@ -1248,6 +1273,21 @@ export class RedisRateLimitStore implements RateLimitStore {
       }
     },
     };
+  }
+
+  async tryDomainRequest(domain: string, delayMs: number) {
+    const key = `${this.namespace}:domain:${normalizedDomain(domain)}`;
+    const token = String(8_000_000_000_000_000 + Number.parseInt(randomUUID().replaceAll('-', '').slice(0, 12), 16));
+    const run = async (operation: 'begin' | 'finish', ms: number) => {
+      try {
+        const result = await this.client.eval(DOMAIN_REQUEST_SCRIPT, 1, key, operation, token, ms);
+        if (typeof result === 'number' && Number.isSafeInteger(result) && result >= 0) return result;
+      } catch { /* fail closed without leaking Redis diagnostics */ }
+      throw new RateLimitStoreUnavailableError('Redis domain request lease unavailable');
+    };
+    const remaining = await run('begin', delayMs);
+    if (remaining) return remaining;
+    return async (cooldown: number) => { await run('finish', cooldown); };
   }
 
   async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {
