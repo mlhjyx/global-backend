@@ -43,7 +43,7 @@ const CONVERT_TIMEOUT_MS = 300_000; // 首次调用会下载布局模型，放�
 const ASYNC_CONVERT_WAIT_MS = 180_000;
 const ASYNC_POLL_INTERVAL_MS = 2_000;
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const MAX_EXTRACTED_PAGE_IMAGES = 8;
+const MAX_EXTRACTED_PAGE_IMAGES = 15;
 const MAX_RAW_PAGE_IMAGE_BYTES = 8 * 1024 * 1024;
 const PNG_DATA_URI_PREFIX = 'data:image/png;base64,';
 
@@ -52,8 +52,12 @@ export interface DoclingConvertOptions {
   readonly workspaceId?: string;
   /** 1-based 闭区间页码范围（如 [1, 15]），仅对分页文档生效。 */
   readonly pageRange?: readonly [number, number];
+  /** 显式控制是否启用 Docling 内置 OCR（PDF 首次探测传 `false` 以保留原始文本层密度）。 */
+  readonly doOcr?: boolean;
   /** 强制启用 OCR（扫描件 / 转曲印刷 PDF 兜底）。 */
   readonly forceOcr?: boolean;
+  /** 在 Markdown 页间插入的分页占位符（用于下游提取逐页 `pageNumber`）。 */
+  readonly mdPageBreakPlaceholder?: string;
   /** 返回页面渲染 PNG（供 L3 视觉模型解析扫描件/图文表）。 */
   readonly includePageImages?: boolean;
   /** 页面图像缩放比例（默认 1.0）。 */
@@ -92,6 +96,7 @@ export interface DoclingConvertResult {
   readonly markdown: string;
   readonly pageCount?: number;
   readonly pageImages?: readonly DoclingPageImage[];
+  readonly pageTextChars?: Readonly<Record<number, number>>;
 }
 
 interface DoclingPageEntry {
@@ -99,20 +104,55 @@ interface DoclingPageEntry {
   image?: { uri?: unknown };
 }
 
+interface DoclingProvEntry {
+  page_no?: unknown;
+}
+
+interface DoclingTextEntry {
+  text?: unknown;
+  prov?: unknown;
+}
+
+interface DoclingTableCellEntry {
+  text?: unknown;
+}
+
+interface DoclingTableEntry {
+  prov?: unknown;
+  data?: {
+    table_cells?: unknown;
+  };
+}
+
 interface DoclingResponse {
   document?: {
     md_content?: string;
     json_content?: {
       pages?: Record<string, DoclingPageEntry>;
+      texts?: DoclingTextEntry[];
+      tables?: DoclingTableEntry[];
     };
   };
   status?: string;
   errors?: unknown[];
 }
 
+function readFirstProvPageNo(prov: unknown): number | null {
+  if (!Array.isArray(prov) || prov.length === 0) return null;
+  const first = prov[0] as DoclingProvEntry;
+  if (!isRecord(first) || typeof first.page_no !== 'number') return null;
+  return Number.isSafeInteger(first.page_no) && first.page_no >= 1 ? first.page_no : null;
+}
+
+function countCompactChars(text: unknown): number {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  return text.replace(/\s+/gu, '').length;
+}
+
 function extractPagesInfo(jsonContent: unknown): {
   pageCount?: number;
   pageImages: DoclingPageImage[];
+  pageTextChars?: Record<number, number>;
 } {
   if (!isRecord(jsonContent) || !isRecord(jsonContent.pages)) {
     return { pageImages: [] };
@@ -120,6 +160,9 @@ function extractPagesInfo(jsonContent: unknown): {
   const entries = Object.entries(jsonContent.pages);
   const pageCount = entries.length > 0 ? entries.length : undefined;
   const pageImages: DoclingPageImage[] = [];
+  const hasStructuredTextStats =
+    Array.isArray(jsonContent.texts) || Array.isArray(jsonContent.tables);
+  const pageTextChars: Record<number, number> = {};
   const sorted = entries
     .map(([key, value]) => ({
       pageNo: Number(isRecord(value) && typeof value.page_no === 'number' ? value.page_no : key),
@@ -129,7 +172,10 @@ function extractPagesInfo(jsonContent: unknown): {
     .sort((a, b) => a.pageNo - b.pageNo);
 
   for (const entry of sorted) {
-    if (pageImages.length >= MAX_EXTRACTED_PAGE_IMAGES) break;
+    if (hasStructuredTextStats) {
+      pageTextChars[entry.pageNo] = 0;
+    }
+    if (pageImages.length >= MAX_EXTRACTED_PAGE_IMAGES) continue;
     if (!isRecord(entry.value) || !isRecord(entry.value.image)) continue;
     const uri = entry.value.image.uri;
     if (typeof uri !== 'string' || !uri.startsWith(PNG_DATA_URI_PREFIX)) continue;
@@ -140,7 +186,35 @@ function extractPagesInfo(jsonContent: unknown): {
       pageImages.push({ pageNo: entry.pageNo, pngBytes });
     }
   }
-  return { ...(pageCount !== undefined ? { pageCount } : {}), pageImages };
+
+  if (Array.isArray(jsonContent.texts)) {
+    for (const item of jsonContent.texts) {
+      if (!isRecord(item)) continue;
+      const pageNo = readFirstProvPageNo(item.prov);
+      if (pageNo === null) continue;
+      pageTextChars[pageNo] = (pageTextChars[pageNo] ?? 0) + countCompactChars(item.text);
+    }
+  }
+  if (Array.isArray(jsonContent.tables)) {
+    for (const table of jsonContent.tables) {
+      if (!isRecord(table)) continue;
+      const pageNo = readFirstProvPageNo(table.prov);
+      if (pageNo === null) continue;
+      const data = isRecord(table.data) ? table.data : null;
+      const cells = data && Array.isArray(data.table_cells) ? data.table_cells : [];
+      let tableChars = 0;
+      for (const cell of cells) {
+        if (isRecord(cell)) tableChars += countCompactChars((cell as DoclingTableCellEntry).text);
+      }
+      pageTextChars[pageNo] = (pageTextChars[pageNo] ?? 0) + tableChars;
+    }
+  }
+
+  return {
+    ...(pageCount !== undefined ? { pageCount } : {}),
+    pageImages,
+    ...(hasStructuredTextStats && Object.keys(pageTextChars).length > 0 ? { pageTextChars } : {}),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -322,8 +396,15 @@ export class DoclingClient {
         options.page_range = [start, end];
       }
     }
+    if (opts?.doOcr !== undefined) {
+      options.do_ocr = opts.doOcr;
+    }
     if (opts?.forceOcr === true) {
+      options.do_ocr = true;
       options.force_ocr = true;
+    }
+    if (opts?.mdPageBreakPlaceholder) {
+      options.md_page_break_placeholder = opts.mdPageBreakPlaceholder;
     }
     if (opts?.fromFormats && opts.fromFormats.length > 0) {
       options.from_formats = [...opts.fromFormats];
@@ -343,7 +424,8 @@ export class DoclingClient {
     }
     if (opts?.includePageImages === true) {
       options.include_images = true;
-      options.generate_page_images = true;
+      // Docling Serve ConvertDocumentsOptions 使用 include_page_images 返回 pages[*].image.uri
+      options.include_page_images = true;
       options.image_export_mode = 'embedded';
       options.images_scale =
         typeof opts.imagesScale === 'number' && Number.isFinite(opts.imagesScale) && opts.imagesScale > 0
@@ -387,9 +469,10 @@ export class DoclingClient {
       }
       const json = parsed as DoclingResponse;
       const rawMarkdown = json.document?.md_content;
-      const markdown = typeof rawMarkdown === 'string' ? rawMarkdown : '';
-      const pagesInfo = needJson ? extractPagesInfo(json.document?.json_content) : { pageImages: [] };
-      if (markdown.length === 0 && opts?.allowEmptyMarkdown !== true) {
+      const hasValidStatus =
+        json.status === undefined || json.status === 'success' || json.status === 'partial_success';
+      const hasValidDocument = isRecord(json.document) && typeof rawMarkdown === 'string' && hasValidStatus;
+      if (!hasValidDocument || (rawMarkdown.length === 0 && opts?.allowEmptyMarkdown !== true)) {
         const invalidInput = hasDocumentInputFailure(parsed);
         throw new KbIngestError(
           invalidInput ? 'KB_DOCUMENT_INVALID' : 'KB_DOCLING_UNAVAILABLE',
@@ -398,10 +481,13 @@ export class DoclingClient {
           `docling returned no markdown (status=${json.status ?? 'unknown'})`,
         );
       }
+      const markdown = rawMarkdown;
+      const pagesInfo = needJson ? extractPagesInfo(json.document?.json_content) : { pageImages: [] };
       return {
         markdown,
         ...(pagesInfo.pageCount !== undefined ? { pageCount: pagesInfo.pageCount } : {}),
         ...(opts?.includePageImages === true ? { pageImages: pagesInfo.pageImages } : {}),
+        ...(pagesInfo.pageTextChars ? { pageTextChars: pagesInfo.pageTextChars } : {}),
       };
     };
 
