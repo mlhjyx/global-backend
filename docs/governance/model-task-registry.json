@@ -1937,13 +1937,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 125000,
-      "promptVersion": "prompt-v4",
-      "promptVersionSource": "apps/api/src/temporal/understanding.activities.ts#DEEP_WEBSITE_OFFERING_PROMPT_VERSION",
-      "promptSources": [
-        "apps/api/src/temporal/understanding.activities.ts#DEEP_WEBSITE_OFFERING_PROMPT_VERSION",
-        "apps/api/src/temporal/understanding.activities.ts#buildDeepWebsiteOfferingSystem"
-      ],
-      "promptTemplateHash": "a3ea4d7f39635c5dd2b79c58f747694bb49cefda6b8b0bf1dac8d73a849e4c98",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "整页",
