@@ -203,11 +203,48 @@ function sellerPagePriority({ url, productRole }: SellerWebsiteLink): number {
   return 0;
 }
 
+// Only the activity's initial ranking uses these hints. Workflow followup
+// decisions on already recorded pages must retain their original semantics.
+const SELLER_EXCLUDED_PATH =
+  /(?:^|[/_-])(?:notices?-utilisation|manuals?|actualidad|actualit[eé]s?|noticias|not[ií]cias|notizie|neuigkeiten|presse|eventos|eventi|ferias|agenda|veranstaltungen|accueil-presse|recherche|cerca|buscar|suche|carrinho|carrito|carrello|panier|warenkorb|winkelwagen|accedi|connexion|anmelden|iniciar-sesion|datenschutz|impressum|confidentialit[eé]|privacidad|privacidade|mentions-legales|aviso-legal|lavora-con-noi|carrieres|karriere|recrutement|trabaja-con-nosotros|ニュース|カート|ログイン|採用情報|プライバシー(?:ポリシー)?)(?=$|[/._-])/iu;
+const SELLER_CONTACT =
+  /\/(?:contacto(?:s)?|contactar|contactenos|cont[aá]ctanos|contatti|contattaci|contatto|contactez-nous|nous-contacter|kontakt(?:-ansprechpartner)?|kontaktieren-sie-uns|contato|contacte-nos|fale-conosco|fale-connosco|お問い合わせ|お問合せ|問い合わせ|toiawase|联系我们)(?=$|[/.])/iu;
+const SELLER_ABOUT =
+  /\/(?:company|quienes-somos|qui[eé]nes-somos|sobre-nosotros|chi-siamo|azienda|il-gruppo|a-propos(?:-de-[^/]+)?|qui-sommes-nous|[uü]ber-uns|ueber-uns|quem-somos|sobre-nos|sobre-n[oó]s|会社概要|会社情報|企業情報|公司简介)(?=$|[/.])/iu;
+const SELLER_CATALOG =
+  /(?:^|\/)(?:(?:nos|notre|nossos|nuestros|i-nostri|unsere)[-_])?(?:productos?|produkte?|prodott[oi]|produits?|produtos?|cat[aá]logos?|catalogues?|katalog|sortiment|製品(?:情報|一覧|紹介)?|商品(?:情報|一覧)?|製品カタログ|商品カタログ|seihin|shohin|製品案内|产品目录)(?=$|[/._-])/iu;
+
+// Equipment names are also common in article titles. Only short section
+// slugs count as categories, never a long headline sharing the first noun.
+const EQUIPMENT_SECTION = /\/(?:maschinen|macchine|m[aá]quinas|maquinaria|machines|equipamentos|equipos)(?:-[\p{L}\p{N}]+){0,3}(?=$|\/)/iu;
+
+export function sellerNavigationRole(url: string, inMenu = false): SellerProductRole | undefined {
+  const path = pagePath(url);
+  if (!path || SELLER_EXCLUDED_PATH.test(path) || SELLER_CONTACT.test(path) || SELLER_ABOUT.test(path) ||
+      !isEligibleSellerOfferingUrl(url)) return undefined;
+  const catalog = SELLER_CATALOG.exec(path) ?? EQUIPMENT_SECTION.exec(path);
+  if (catalog && !path.slice(catalog.index + catalog[0].length).replace(/\/$/u, '')) return 'index';
+  return sellerProductRole(url, inMenu || Boolean(catalog));
+}
+
+function guidedPriority(link: SellerWebsiteLink): number {
+  const path = pagePath(link.url);
+  if (!path || EXCLUDE_PATTERN.test(path) || PRODUCT_UTILITY_PATH.test(path) || SELLER_EXCLUDED_PATH.test(path)) return 0;
+  if (SELLER_CONTACT.test(path)) return 3;
+  if (SELLER_ABOUT.test(path)) return 2;
+  return sellerPagePriority(link);
+}
+
 /** Reserve slots for a catalog, a product detail, overseas evidence and the seller profile. */
 export function selectSellerWebsiteSubpages<T extends SellerWebsiteLink>(links: readonly T[], max: number): T[] {
   const ranked = links
-    .map((link) => ({ link, priority: sellerPagePriority(link), depth: pagePath(link.url)?.split('/').filter(Boolean).length ?? 0 }))
-    .filter(({ priority, depth }) => priority > 0 && depth <= 4)
+    .map((link) => {
+      const productRole = link.productRole ?? sellerNavigationRole(link.url);
+      return productRole ? { ...link, productRole } : link;
+    })
+    .map((link) => ({ link, priority: guidedPriority(link), depth: pagePath(link.url)?.split('/').filter(Boolean).length ?? 0 }))
+    .filter(({ link, priority, depth }) => priority > 0 &&
+      (depth <= 4 || (depth === 5 && link.productRole && SELLER_CATALOG.test(pagePath(link.url) ?? ''))))
     .sort((a, b) => b.priority - a.priority || a.depth - b.depth);
   const selected = new Set<T>();
   for (const group of [[7, 4], [6], [5, 3, 1], [2]]) {

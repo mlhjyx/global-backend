@@ -2,9 +2,8 @@ import type { CompanyNavigationCapture } from './company-navigation';
 import { captureCompanyContactNavigation } from './company-contact-navigation';
 import {
   extractSameSiteLinks,
-  isSellerProductIndex,
   selectSellerWebsiteSubpages,
-  sellerProductRole,
+  sellerNavigationRole,
   sellerWebsiteUrlKey,
   sharesProductPath,
   type SellerProductRole,
@@ -13,9 +12,9 @@ import {
 import { MAX_UNDERSTANDING_SUBPAGES } from '../discovery/execution-envelope';
 
 const PRODUCT_MENU_LABEL =
-  /^(?:(?:our|all)\s+)?(?:products?|product\s+(?:center|catalog(?:ue)?)|catalog(?:ue)?s?|produkte|productos|produits|产品(?:中心|目录|展示)?|全部产品)$/iu;
+  /^(?:(?:our|all)\s+)?(?:products?|product\s+(?:center|catalog(?:ue)?)|catalog(?:ue)?s?|produkte|productos|produits|prodotti|produtos|製品(?:情報|一覧)?|商品(?:情報|一覧)?|产品(?:中心|目录|展示)?|全部产品)$/iu;
 const GENERIC_ANCHOR =
-  /^(?:(?:learn|read|view|see|show)\s+more|more|details?|view details|了解更多|查看更多|查看详情|更多)[.!>»\s]*$/iu;
+  /^(?:(?:learn|read|view|see|show)\s+more|more|details?|view details|saber m[aá]s|m[aá]s informaci[oó]n|saiba mais|scopri di pi[uù]|en savoir plus|mehr erfahren|詳しくはこちら|了解更多|查看更多|查看详情|更多)[.!>»\s]*$/iu;
 const OTHER_MENU_LABEL =
   /^(?:home|about(?: us)?|contact(?: us)?|news|services?|support|careers?|solutions|首页|关于我们|联系我们|新闻|服务支持)$/iu;
 
@@ -34,21 +33,41 @@ function anchorLabel(node: Element): string {
   return labels.find((label) => label && !GENERIC_ANCHOR.test(label)) ?? labels.find(Boolean) ?? '';
 }
 
+// Generic call-to-action links are often the only anchor in a product
+// card. Require a local heading AND a matching model identifier in its slug.
+function cardTitle(node: Element, url: string): string | undefined {
+  const slug = decodeURIComponent(new URL(url).pathname).split('/').filter(Boolean).at(-1) ?? '';
+  const words = new Set(slug.toLowerCase().split(/[-_+.]/u));
+  let group = node.parentElement;
+  for (let depth = 0; group && depth < 5; depth++, group = group.parentElement) {
+    if (group.matches('body,main,nav,header,footer') || group.querySelectorAll('a[href]').length > 1) break;
+    const heading = group.querySelector('h1,h2,h3,h4,[role="heading"]');
+    if (!heading) continue;
+    const title = anchorLabel(heading);
+    const models = title.match(/\b(?:[A-Z]{2,}\d+[A-Z\d]*|[A-Z]{3,8})\b/gu) ?? [];
+    if (models.some(code => words.has(code.toLowerCase())) && /\p{Ll}/u.test(title)) return title;
+    break;
+  }
+  return undefined;
+}
+
 function productMenuAnchors(
   anchors: ReadonlyMap<Element, SellerAnchor>,
 ): Set<Element> {
   const inMenu = new Set<Element>();
   for (const [trigger, { url, label }] of anchors) {
-    if (!(PRODUCT_MENU_LABEL.test(label) || isSellerProductIndex(url))) continue;
+    if (!(PRODUCT_MENU_LABEL.test(label) || sellerNavigationRole(url) === 'index')) continue;
     if (!trigger.closest('header,nav,[role="navigation"],li')) continue;
-    for (let group = trigger.parentElement; group && !group.matches('body,main,header,nav'); group = group.parentElement) {
-      const siblings = Array.from(group.querySelectorAll('a[href]')).filter((node) => anchors.has(node));
-      if (siblings.length > 80 || siblings.some((node) => OTHER_MENU_LABEL.test(anchors.get(node)?.label ?? ''))) break;
-      if (siblings.length < 2) continue;
-      for (const node of siblings) inMenu.add(node);
-      // Include nested groups and the containing menu item, but stop at sibling menus.
-      if (group.matches('li')) break;
-    }
+    // Only descendants of the product item belong to its menu. Climbing
+    // from a leaf <li> into the shared <ul> turns every peer into a product.
+    const item = trigger.closest('li');
+    const group = item ?? trigger.nextElementSibling;
+    if (!group || group.matches('a,button,header,footer,main')) continue;
+    const siblings = Array.from(group.querySelectorAll('a[href]')).filter((node) => anchors.has(node));
+    if (siblings.length > 80 || siblings.some((node) => OTHER_MENU_LABEL.test(anchors.get(node)?.label ?? ''))) continue;
+    if (!siblings.some(node => node !== trigger)) continue;
+    inMenu.add(trigger);
+    for (const node of siblings) inMenu.add(node);
   }
   return inMenu;
 }
@@ -58,22 +77,27 @@ export const captureSellerWebsiteNavigation: CompanyNavigationCapture = (documen
   const contacts = captureCompanyContactNavigation(document, requestedUrl, responseUrl);
   const base = document.querySelector('base[href]')?.getAttribute('href');
   const anchors = new Map<Element, SellerAnchor>();
-  for (const node of document.querySelectorAll('a[href]')) {
+  for (const node of document.querySelectorAll('a[href],button,[role="link"][data-href]')) {
     if (node.closest('script,style,template,noscript')) continue;
     try {
-      const raw = new URL(node.getAttribute('href') ?? '', new URL(base || responseUrl, responseUrl));
+      const href = node.getAttribute('href') ?? node.getAttribute('data-href');
+      const label = anchorLabel(node);
+      if (!href && !(node.matches('button') && PRODUCT_MENU_LABEL.test(label))) continue;
+      const raw = new URL(href || responseUrl, new URL(base || responseUrl, responseUrl));
       // Keep product-menu triggers that point to the current page, even though they are never crawled again.
       const target = raw.href;
       const [url] = extractSameSiteLinks(`[Link](<${target}>)`, requestedUrl);
       if (!url && sellerWebsiteUrlKey(target) !== sellerWebsiteUrlKey(requestedUrl)) continue;
-      anchors.set(node, { url: url ?? requestedUrl, label: anchorLabel(node) });
+      const title = url && (!label || GENERIC_ANCHOR.test(label)) ? cardTitle(node, url) : undefined;
+      anchors.set(node, { url: url ?? requestedUrl, label: title ?? label,
+        ...(title && sellerNavigationRole(url, true) ? { productRole: 'detail' as const } : {}) });
     } catch {
       // Invalid anchors or an invalid document base do not affect page extraction.
     }
   }
   const menu = productMenuAnchors(anchors);
   const home = sellerWebsiteUrlKey(requestedUrl);
-  const pageRole = sellerProductRole(requestedUrl);
+  const pageRole = sellerNavigationRole(requestedUrl);
   const insideCatalog = pageRole === 'index' || pageRole === 'catalog' ||
     [...menu].some((node) => sellerWebsiteUrlKey(anchors.get(node)!.url) === home);
   const byUrl = new Map<string, SellerAnchor>();
@@ -84,7 +108,7 @@ export const captureSellerWebsiteNavigation: CompanyNavigationCapture = (documen
     const local = !node.closest('header,footer,nav,[role="navigation"]');
     const related = local && insideCatalog && sharesProductPath(requestedUrl, anchor.url);
     const inProductMenu = menu.has(node);
-    let productRole: SellerProductRole | undefined = sellerProductRole(anchor.url, inProductMenu || related);
+    let productRole: SellerProductRole | undefined = anchor.productRole ?? sellerNavigationRole(anchor.url, inProductMenu || related);
     if (productRole === 'catalog' && inProductMenu && node.nextElementSibling) {
       // A link that opens a group of product families is the menu's overview.
       const children = Array.from(node.nextElementSibling.querySelectorAll('a[href]'));
