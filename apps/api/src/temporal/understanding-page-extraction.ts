@@ -368,7 +368,7 @@ export async function extractWebsitePages(input: {
 export async function backfillWebsitePages(
   authority: Parameters<typeof extractWebsitePages>[0]['website'],
   plan: WebsiteBackfill,
-  activities: UnderstandingActivities,
+  activities: Pick<UnderstandingActivities, 'crawlWebsitePage' | 'renderInteractiveWebsiteCatalog'>,
   deadlineAt: number,
 ) {
   const scope = CancellationScope.current();

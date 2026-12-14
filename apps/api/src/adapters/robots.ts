@@ -15,7 +15,7 @@ import type {
   CrawlRateLimitDecision,
   CrawlRateLimitFence,
 } from '../execution-limits/crawl-rate-limit-fence';
-import { MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
@@ -833,6 +833,10 @@ export async function evaluateRobotsAccess(
       delay > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
       (dependencies.now ?? Date.now)() >= fetchedAt + delay;
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
+    if (dependencies.deferredSellerHomepage && !waited && delay > 0 && delay <= MAX_DEFERRED_HOMEPAGE_DELAY_MS &&
+        fetchedAt + delay > (dependencies.now ?? Date.now)()) {
+      throw new DeferredDomainWait(delay);
+    }
     if (!waited && delay > ceiling) {
       console.info('[robots] denied reason=crawl_delay_budget');
       return { allowed: false, reason: 'crawl_delay', ...(finalOrigin ? { finalOrigin } : {}), crawlDelayMs: delay };

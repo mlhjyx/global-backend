@@ -10,11 +10,12 @@ import {
   sleep,
 } from '@temporalio/workflow';
 import type {
+  CrawledPage,
   DeepExtractionPageInput,
   DeferredHomepage,
   UnderstandingActivities,
 } from './understanding.activities';
-import { isOfferingSubpage, sellerWebsiteUrlKey } from '../adapters/site-links';
+import { hasSellerCatalogProductLinks, isOfferingSubpage, sellerWebsiteUrlKey, type SellerWebsiteLink } from '../adapters/site-links';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -247,6 +248,63 @@ async function runWithWorkflowBudget<T>(budgetMs: number, fn: () => Promise<T>):
   }
 }
 
+// Every delayed wire is a separate activity. The workflow owns all waits,
+// including shared-domain contention and a fresh robots read on another worker.
+async function loadDelayedSite(
+  authority: Parameters<typeof backfillWebsitePages>[0],
+  deferred: DeferredHomepage,
+) {
+  // Includes a new robots read and a second full interval after a worker restart.
+  const stopAt = Date.now() + 185_000;
+  let deadlineAt = stopAt;
+  let nextAt = deferred.readyAt;
+  const request = async (initial?: SellerWebsiteLink, render = false): Promise<CrawledPage> => {
+    let link = initial;
+    const visited = new Set([link?.url ?? deferred.url]);
+    while (nextAt < deadlineAt) {
+      const wait = nextAt - Date.now();
+      if (wait > 0) await sleep(wait);
+      if (Date.now() >= deadlineAt) break;
+      const result = await recoverDispatch(fastIoActs.crawlDeferredHomepage)({
+        ...authority, deferred, link, render, ...(initial ? { subpage: true as const } : {}),
+        deadlineAt: Math.min(deadlineAt, Date.now() + INTERACTIVE_EXTRACTION_MS),
+      });
+      nextAt = Date.now() + (result.waitMs ?? deferred.delayMs);
+      if (result.waitMs) continue;
+      if (result.redirect) {
+        if (visited.has(result.redirect) || visited.size >= 6) {
+          throw ApplicationFailure.nonRetryable('REDIRECT_LOOP', 'REDIRECT_LOOP');
+        }
+        visited.add(result.redirect);
+        link = { ...link, url: result.redirect };
+        continue;
+      }
+      if (result.needsRender) {
+        render = true;
+        continue;
+      }
+      return result;
+    }
+    throw ApplicationFailure.nonRetryable('DEFERRED_CRAWL_TIMEOUT', 'DEFERRED_CRAWL_TIMEOUT');
+  };
+  const home = await request();
+  const links = await quickReadActs.selectWebsiteSubpages({ ...authority, markdown: home.text });
+  const plan: WebsiteBackfill = {
+    links, delayMs: deferred.delayMs, scheduled: [home.url, ...links.map(link => link.url)],
+    followed: [], hasDetail: links.some(link => link.productRole === 'detail'),
+  };
+  deadlineAt = Math.min(stopAt, Date.now() + 90_000);
+  const loaded = await backfillWebsitePages(authority, plan, {
+    crawlWebsitePage: async ({ link }) => nextAt < deadlineAt ? request(link) : null,
+    renderInteractiveWebsiteCatalog: async ({ page }) => {
+      if (nextAt >= deadlineAt) return { page: null, incomplete: true };
+      const rendered = await request({ url: page.url, productRole: page.productRole }, true);
+      return { page: hasSellerCatalogProductLinks(rendered) ? rendered : null, incomplete: false };
+    },
+  }, deadlineAt);
+  return { pages: [home, ...loaded.pages], missed: loaded.missed };
+}
+
 async function runDeepUnderstandingStage(input: {
   authority: {
     workspaceId: string;
@@ -267,7 +325,25 @@ async function runDeepUnderstandingStage(input: {
   const outerScope = CancellationScope.current();
   try {
     let homepageReceipt: Parameters<UnderstandingActivities['persistDeepUnderstanding']>[0]['homepageReceipt'];
-    if (input.deferredHomepage) {
+    let missed = 0;
+    if (input.deferredHomepage && patched('understanding-delayed-site-v2')) {
+      deepStage = 'crawlWebsite';
+      const deferred = input.deferredHomepage;
+      if (deferred.evidenceVersion) input.authority = { ...input.authority, evidenceVersion: deferred.evidenceVersion };
+      const loaded = await loadDelayedSite(input.authority, deferred);
+      missed = loaded.missed;
+      for (const [index, page] of loaded.pages.entries()) {
+        const text = trimWorkflowDeepPageText(page.modelText ?? page.text);
+        if (!text.trim()) continue;
+        input.pages.push({ url: page.url, text, isHomepage: index === 0,
+          forOfferings: index === 0 || Boolean(page.productRole) });
+      }
+      const home = loaded.pages[0];
+      if (home.durableReceipt) homepageReceipt = { url: home.url, receipt: home.durableReceipt };
+      deepStage = 'persistPublicContacts';
+      await batchWriteActs.persistPublicContacts({ ...input.authority, pages: loaded.pages, deferred: true });
+      deepStage = 'extract';
+    } else if (input.deferredHomepage) {
       deepStage = 'crawlWebsite';
       const deferred = input.deferredHomepage;
       const wait = deferred.readyAt - Date.now();
@@ -282,7 +358,6 @@ async function runDeepUnderstandingStage(input: {
       if (page.durableReceipt) homepageReceipt = { url: page.url, receipt: page.durableReceipt };
       deepStage = 'extract';
     }
-    let missed = 0;
     const plan = input.backfill;
     if (plan) {
       deepStage = 'crawlPages';

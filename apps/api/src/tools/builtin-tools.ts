@@ -887,7 +887,12 @@ export function createCrawl4aiFetchTool(
             profileTextRevision: input.profileTextRevision,
             captureProfileText: captureManufacturerProfileText,
           } : {}),
-          checkRedirectAllowed: !deferred && ctx.admitPageNavigation ? async url => {
+          // readAdmittedPage has already checked the same-site redirect scope.
+          // End this wire. A separate governed invocation follows after the timer.
+          checkRedirectAllowed: deferred ? async url => {
+            ctx.onDeferredRedirect?.(url);
+            return false;
+          } : ctx.admitPageNavigation ? async url => {
             await ctx.admitPageNavigation!(url);
             return checkRobots(url);
           } : async () => false,

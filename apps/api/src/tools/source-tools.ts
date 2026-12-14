@@ -227,6 +227,7 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
       return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
     }
     const robotsDecision = await evaluateRobotsAccess(input.url, {
+      ...(ctx.deferredSellerHomepage ? { deferredSellerHomepage: true } : {}),
       reserveDelay: ctx.reserveRobotsDelay,
       signal: ctx.signal,
       authorizeExternalAction: ctx.authorizeExternalAction,

@@ -60,7 +60,7 @@ import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/
 import type { ExecutionBroker, ToolContext } from '../tools/tool-contract';
 import { resolveWebOriginViaBroker, WebOriginCallerPolicyError } from '../discovery/web-origin';
 import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS } from '../execution-limits/redis-rate-limit-store';
-import { MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import {
   extractSameSiteLinks,
   extractSellerWebsiteLinks,
@@ -181,6 +181,7 @@ export interface DeferredHomepage {
   url: string;
   readyAt: number;
   delayMs: number;
+  evidenceVersion?: 1;
 }
 
 // A recent GET may still own the shared domain slot. On repeated commands
@@ -396,7 +397,7 @@ export function createUnderstandingActivities(deps: {
   // the current customer command *before* reading it, and commit it together
   // with every domain write (including outbox events and durable ACKs).
   const withFastWrite = <T extends number | boolean | void | { runDeepStage: boolean }>(
-    operation: 'status-ENRICHING' | 'status-REVIEW' | 'status-ACTIVE' | 'complete' | 'failure' |
+    operation: 'deep-contacts' | 'status-ENRICHING' | 'status-REVIEW' | 'status-ACTIVE' | 'complete' | 'failure' |
       'home-draft' | 'progress' | 'backfill' | 'claims' | 'offerings' | 'contacts' | 'profile',
     args: UnderstandingAuthorityInput & { website?: string },
     write: (tx: Prisma.TransactionClient, profile: Awaited<ReturnType<typeof requireCurrentCommand>>) => Promise<T>,
@@ -428,7 +429,13 @@ export function createUnderstandingActivities(deps: {
       // Never let a late first attempt reopen a terminal stage or downgrade
       // an approved profile. Only progress from deep backfill may follow REVIEW.
       const canStart = operation === 'status-ENRICHING' || operation === 'failure';
-      const allowed = operation === 'backfill'
+      const allowed = operation === 'deep-contacts'
+        ? (profile.status === 'REVIEW' || profile.status === 'ACTIVE') && Boolean(await tx.understandingStageRun.findFirst({
+            where: { workspaceId: args.workspaceId, companyId: args.companyId, commandId: args.commandId,
+              stage: 'deep', state: 'running', website: args.website },
+            select: { id: true },
+          }))
+        : operation === 'backfill'
         ? fast?.state === 'completed' && (profile.status === 'REVIEW' || profile.status === 'ACTIVE')
         : profile.status !== 'ACTIVE' && (!fast || fast.state === 'running') &&
           (canStart || (fast && profile.status === 'ENRICHING'));
@@ -441,7 +448,7 @@ export function createUnderstandingActivities(deps: {
       });
       return result;
     });
-    return operation === 'claims' || operation === 'offerings' || operation === 'contacts'
+    return operation === 'claims' || operation === 'offerings' || operation === 'contacts' || operation === 'deep-contacts'
       ? withActivityHeartbeat(INTERACTIVE_MODEL_HEARTBEAT_MS, execute)
       : execute();
   };
@@ -467,7 +474,7 @@ export function createUnderstandingActivities(deps: {
     companyId: string,
     accountKey: string,
     signal = activityCancellationSignal(),
-    extraContext?: Pick<ToolContext, 'preResolvedRenderUrl' | 'deferredSellerHomepage' | 'authorizeExternalAction'>,
+    extraContext?: Pick<ToolContext, 'preResolvedRenderUrl' | 'deferredSellerHomepage' | 'onDeferredRedirect' | 'authorizeExternalAction'>,
   ) => {
     if (!deps.broker) throw new Error('understanding: broker unavailable (fail-closed, no raw egress)');
     const attemptId = attemptCorrelationId();
@@ -557,7 +564,7 @@ export function createUnderstandingActivities(deps: {
   const crawlViaBroker = async (
     workspaceId: string, companyId: string, url: string, accountKey: string, captureNavigation: boolean,
     signal?: AbortSignal, evidenceVersion?: 1,
-    deferred?: Pick<ToolContext, 'deferredSellerHomepage' | 'authorizeExternalAction'>,
+    deferred?: Pick<ToolContext, 'deferredSellerHomepage' | 'onDeferredRedirect' | 'authorizeExternalAction'>,
   ): Promise<CrawledPage> => {
     const result = await invokeCrawl<{ url: string; sellerHomepage?: true; sellerEvidence?: 1 }, CrawlResult>(
       'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}),
@@ -956,7 +963,11 @@ export function createUnderstandingActivities(deps: {
           });
 
           const cachedPlan = cachedHomepagePlan(args.website);
-          if (cachedPlan) return { pages: [], needProfile: true, deferredHomepage: cachedPlan };
+          const retryPlan = (plan: DeferredHomepage) => ({
+            pages: [], needProfile: true,
+            deferredHomepage: { ...plan, ...(evidenceBlocksEnabled() ? { evidenceVersion: 1 as const } : {}) },
+          });
+          if (cachedPlan) return retryPlan(cachedPlan);
           const homeKey = sellerWebsiteUrlKey(args.website);
           const subpageUrls: string[] = [];
           const seenKeys = new Set<string>([homeKey]);
@@ -993,7 +1004,7 @@ export function createUnderstandingActivities(deps: {
             }
           } catch (error) {
             const deferredHomepage = delayedHomepage(error, args.website);
-            if (deferredHomepage) return { pages: [], needProfile: true, deferredHomepage };
+            if (deferredHomepage) return retryPlan(deferredHomepage);
             if (
               isExecutionControlError(error) ||
               isHttpFirstFatalError(error) ||
@@ -1604,8 +1615,8 @@ export function createUnderstandingActivities(deps: {
         try {
           crawled = await fetchHomepage(args, accountKey, signal);
         } catch (error) {
-          const deferredHomepage = delayedHomepage(error, args.website);
-          if (args.reportDelay && deferredHomepage) return { url: args.website, text: '', deferredHomepage };
+          const deferredHomepage = args.reportDelay && delayedHomepage(error, args.website);
+          if (deferredHomepage) return { url: args.website, text: '', deferredHomepage };
           return websiteDeadlineFailure(error, signal, args.deadlineAt);
         }
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
@@ -1628,10 +1639,12 @@ export function createUnderstandingActivities(deps: {
     },
 
     async crawlDeferredHomepage(
-      args: UnderstandingInput & { deferred: DeferredHomepage; deadlineAt: number },
-    ): Promise<CrawledPage> {
+      args: UnderstandingInput & { deferred: DeferredHomepage; deadlineAt: number;
+        link?: SellerWebsiteLink; render?: boolean; subpage?: true },
+    ): Promise<CrawledPage & { waitMs?: number; redirect?: string; needsRender?: true }> {
       return withActivityHeartbeat(INTERACTIVE_MODEL_HEARTBEAT_MS, () => withCompanyAttempt(args, async accountKey => {
-        const { url, readyAt, delayMs } = args.deferred;
+        const { readyAt, delayMs } = args.deferred;
+        const url = args.link?.url ?? args.deferred.url;
         const authority = websiteAuthority(args.website);
         if (!authority || !belongsToSite(url, authority) || classifySellerWebsiteChannel(args.website) !== 'official_website' ||
             !Number.isSafeInteger(delayMs) || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS ||
@@ -1640,7 +1653,8 @@ export function createUnderstandingActivities(deps: {
         }
         const target = new URL(url);
         const seed = new URL(args.website);
-        if (target.pathname !== seed.pathname || target.search !== seed.search ||
+        if ((!args.link && (target.pathname !== seed.pathname || target.search !== seed.search)) ||
+            !['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
             (seed.protocol === 'https:' && target.protocol !== 'https:')) {
           throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
         }
@@ -1660,14 +1674,54 @@ export function createUnderstandingActivities(deps: {
         if ((rule?.crawlDelayMs ?? 0) > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
           throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
         }
-        const page = await crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, true, signal,
-          args.evidenceVersion ?? (evidenceBlocksEnabled() ? 1 : undefined),
-          { deferredSellerHomepage: true, authorizeExternalAction: current });
-        const text = compactWorkflowPageText(page.modelText ?? page.text, DEEP_PAGE_MODEL_TEXT_MAX_CHARS).text;
-        if (!text.trim() || !belongsToSite(page.url, authority)) {
-          throw ApplicationFailure.nonRetryable('EMPTY_HOMEPAGE_CONTENT', 'EMPTY_HOMEPAGE_CONTENT');
+        let redirect: string | undefined;
+        const context = {
+          deferredSellerHomepage: delayMs,
+          authorizeExternalAction: current,
+          onDeferredRedirect: (next: string) => { redirect = next; },
+        };
+        try {
+          let page: CrawledPage;
+          if (args.render) {
+            const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+              'crawl4ai.render', { url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
+              args.workspaceId, args.companyId, accountKey, signal, { ...context, preResolvedRenderUrl: url },
+            );
+            if (rendered.data.robotsBlocked || !belongsToSite(rendered.data.url, authority)) {
+              throw ApplicationFailure.nonRetryable('ROBOTS_DISALLOWED', 'ROBOTS_DISALLOWED');
+            }
+            const text = args.evidenceVersion === 1
+              ? extractHttpFirstPageFromHtml(rendered.data.html, url, {
+                  captureNavigation: captureSellerWebsiteNavigation, navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
+                  evidenceBlocks: true,
+                })?.markdown ?? ''
+              : extractHomepageMarkdown(rendered.data.html, url);
+            page = { url, text, ...(args.evidenceVersion === 1 ? { modelText: sellerWebsiteModelText(text) } : {}),
+              ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}) };
+          } else {
+            page = await crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, true, signal,
+              args.evidenceVersion, context);
+          }
+          if (!belongsToSite(page.url, authority)) {
+            throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
+          }
+          // The home needs a body. Keep concise product and contact pages just
+          // like the normal backfill, including their navigation for followups.
+          const usable = args.subpage ? page.text.trim()
+            : args.evidenceVersion === 1 ? page.modelText?.trim() : hasHomepageBody(page.text);
+          if (!usable && !args.render) return { url, text: '', needsRender: true as const };
+          if (!usable) throw ApplicationFailure.nonRetryable('EMPTY_HOMEPAGE_CONTENT', 'EMPTY_HOMEPAGE_CONTENT');
+          return { ...page, productRole: args.link?.productRole,
+            text: compactWorkflowPageText(page.text, Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars())).text };
+        } catch (error) {
+          if (error instanceof DeferredDomainWait) return { url, text: '', waitMs: error.waitMs };
+          if (redirect && belongsToSite(redirect, authority) && error instanceof ApplicationFailure &&
+              error.type === 'ROBOTS_DISALLOWED') return { url, text: '', redirect };
+          if ((cachedRobotsRule(target.origin)?.crawlDelayMs ?? 0) > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
+            throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
+          }
+          throw error;
         }
-        return { url: page.url, text, ...(page.durableReceipt ? { durableReceipt: page.durableReceipt } : {}) };
       }));
     },
 
@@ -2268,7 +2322,7 @@ export function createUnderstandingActivities(deps: {
      * source page. Buyer Trust 原料 (PRD 7.15).
      */
     async persistPublicContacts(
-      args: UnderstandingInput & { pages: CrawledPage[] },
+      args: UnderstandingInput & { pages: CrawledPage[]; deferred?: true },
     ): Promise<{ contactCount: number }> {
       const verifiedOrigins = [
         ...new Set(
@@ -2288,7 +2342,7 @@ export function createUnderstandingActivities(deps: {
             ? readSellerPublicContacts(page.text, sourceUrl) : [];
         }).map(contact => [`${contact.type}:${contact.value.toLowerCase()}`, contact])).values()].slice(0, 30)
         : extractPublicContacts(args.pages);
-      const contactCount = await withFastWrite('contacts', args, async (tx) => {
+      const contactCount = await withFastWrite(args.deferred ? 'deep-contacts' : 'contacts', args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) =>
@@ -2299,7 +2353,7 @@ export function createUnderstandingActivities(deps: {
               domainRevision: page.durableReceipt.resultDigest,
             }] : []),
           apply: async (transaction) => {
-            if (args.evidenceVersion === 1 && !contacts.length) return 0;
+            if ((args.deferred || args.evidenceVersion === 1) && !contacts.length) return 0;
             await transaction.companyProfile.update({
               where: { id: args.companyId },
               data: { publicContacts: contacts as never, version: { increment: 1 } },

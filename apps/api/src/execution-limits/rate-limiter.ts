@@ -36,6 +36,8 @@ export interface RateLimitStore {
     priority?: RateLimitPriority,
     queuedSignals?: AbortSignal[],
   ): Promise<() => void | Promise<void>>;
+  /** Never sleeps. A running wire holds the domain until finish starts its cooldown. */
+  tryDomainRequest?(domain: string, delayMs: number): Promise<number | ((cooldownMs: number) => Promise<void>)>;
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
   readonly directoryRobotsCooldown?: DirectoryRobotsCooldown;
   readonly crawlRateLimitFence?: CrawlRateLimitFence;
@@ -75,11 +77,31 @@ export class RateLimiter implements RateLimitStore {
     throw new Error(`RATE_LIMIT_ACQUIRE_TIMEOUT: ${toolId}`);
   }
 
+  private readonly nextRequest = new Map<string, number>();
+  private readonly delayedRequests = new Set<string>();
+
+  async tryDomainRequest(domain: string, delayMs: number) {
+    const remaining = (this.nextRequest.get(domain) ?? 0) - Date.now();
+    if (remaining > 0) return Math.min(remaining, delayMs);
+    this.delayedRequests.add(domain);
+    this.nextRequest.set(domain, Infinity);
+    return async (cooldown: number) => {
+      this.nextRequest.set(domain, Date.now() + cooldown);
+      this.lastDomainHit.set(domain, Date.now());
+    };
+  }
+
   /** 每域串行延迟：同一域名两次抓取间至少 delayMs。 */
   async respectDomainDelay(domain: string, delayMs: number, nowMs = Date.now()): Promise<void> {
     if (!delayMs) return;
+    const next = this.nextRequest.get(domain) ?? 0;
+    if (this.delayedRequests.has(domain)) {
+      if (next > nowMs) throw new Error('RATE_LIMIT_ACQUIRE_TIMEOUT: domain');
+      this.delayedRequests.delete(domain);
+    }
     const last = this.lastDomainHit.get(domain) ?? 0;
     const wait = last + delayMs - nowMs;
+    this.nextRequest.set(domain, nowMs + Math.max(0, wait) + delayMs);
     if (wait > 0) await sleep(wait);
     this.lastDomainHit.set(domain, nowMs + Math.max(0, wait));
   }
