@@ -14,19 +14,20 @@ import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { decodeObfuscatedEmails, restoreObfuscatedEmailsInDocument } from '../email-deobfuscation';
-import { safeDecodeURIComponent } from '../email-deobfuscation-primitives';
+import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent } from '../email-deobfuscation-primitives';
 import { normDigits, normEvalName } from '../page-person-contact-verifier';
 import type { StructuredPersonCard } from '../shared-contact-channel-extractor';
 import { looksLikeOrganizationName } from './contact-extraction';
 import { cleanDiscoveredContactTitle } from './team-context-title';
 import {
+  emailMatchesPersonV5,
   isCompanyFunctionalMailbox,
   isPlaceholderPersonalEmail,
   type WebsitePageInput,
   type WebsitePersonCandidate,
 } from './website-personal-email';
 
-const MAX_HTML_SCAN_BYTES = 600_000;
+const MAX_SECTION_HTML_CHARS = 600_000;
 const MAX_SINGLE_CARD_TEXT_CHARS = 450;
 const MAX_MULTI_EMAIL_SINGLE_CARD_TEXT_CHARS = 220;
 const MAX_COMPACT_UL_CARD_TEXT_CHARS = 120;
@@ -535,8 +536,7 @@ export function emailAlignsWithSameCardPerson(args: {
   if (
     isBusinessRoleMailbox(cleaned) ||
     isRecruitmentMailbox(cleaned) ||
-    isPlaceholderPersonalEmail(cleaned) ||
-    isCompanyFunctionalMailbox(cleaned, companyDomain, companyName)
+    isPlaceholderPersonalEmail(cleaned)
   ) {
     return false;
   }
@@ -544,6 +544,20 @@ export function emailAlignsWithSameCardPerson(args: {
   if (atIdx <= 0) return false;
   const rawLocal = cleaned.slice(0, atIdx).toLowerCase().split('+')[0] ?? '';
   if (!rawLocal || rawLocal.length > 80) return false;
+
+  // 去掉分隔符可能把“首字母.姓”拼成公司名称中的词。只有原文明示该格式，
+  // 且排除了职能、地区和域名别名，才允许同卡姓名消除这种歧义。
+  const companyWord = isCompanyFunctionalMailbox(cleaned, companyDomain, companyName);
+  const separatedInitial = /^[a-z][._-][a-z]{3,}$/u.test(rawLocal);
+  if (companyWord && (!separatedInitial || isCompanyFunctionalMailbox(cleaned, companyDomain))) return false;
+  if (separatedInitial || /^[a-z]+$/u.test(rawLocal)) {
+    const matches = (candidate: WebsitePersonCandidate) =>
+      emailMatchesPersonV5(cleaned, candidate.fullName, companyName, companyDomain, { scope: 'cross_page' });
+    if (matches(person)) {
+      return !samePagePeople.some(other => normEvalName(other.fullName) !== normEvalName(person.fullName) && matches(other));
+    }
+  }
+  if (companyWord) return false;
 
   const lpSegs = rawLocal
     .split(/[._-]+/u)
@@ -946,6 +960,11 @@ function hasCrossCardBranchBoundary(
 export function restoreCardEmails(doc: Document, html: string): void {
   restoreObfuscatedEmailsInDocument(doc, { rawHtml: html });
   doc.querySelectorAll('[data-deobfuscated-emails]').forEach(el => el.remove());
+  // textContent 会把换行两侧的电话、个人邮箱或部门邮箱粘在一起。两处核对共用原有行界。
+  for (const el of doc.querySelectorAll('br,p,h1,h2,h3,h4,h5,h6,li,td,th')) {
+    el.before('\n');
+    el.after('\n');
+  }
   for (const el of doc.querySelectorAll('a,span,p,td,li,dd,div')) {
     if (el.children.length || el.closest('script,style,template,noscript')) continue;
     const text = el.textContent ?? '';
@@ -1015,7 +1034,7 @@ export function buildSameCardEmailMatcher(args: {
 
     let doc: Document;
     try {
-      doc = parseHTML(page.html.slice(0, MAX_HTML_SCAN_BYTES)).document as unknown as Document;
+      doc = parseHTML(page.html.slice(0, MAX_HTML_SCAN_CHARS)).document as unknown as Document;
       restoreCardEmails(doc, page.html);
     } catch {
       return pageMap;
@@ -1023,13 +1042,16 @@ export function buildSameCardEmailMatcher(args: {
 
     // Collect candidate email anchor/leaf nodes on this page
     const nodesByEmail = new Map<string, Element[]>();
+    const overflow = new Set<string>();
     const pushNode = (rawEmail: string, el: Element): void => {
       const cleaned = cleanEmail(rawEmail)?.value;
       if (!cleaned) return;
       const key = cleaned.toLowerCase();
       const arr = nodesByEmail.get(key);
       if (arr) {
-        if (arr.length < 16 && !arr.includes(el)) arr.push(el);
+        if (arr.includes(el)) return;
+        if (arr.length >= 16) overflow.add(key);
+        else arr.push(el);
       } else {
         nodesByEmail.set(key, [el]);
       }
@@ -1055,10 +1077,10 @@ export function buildSameCardEmailMatcher(args: {
         if (el.closest('script,style,template,noscript')) continue;
         const txt = el.textContent ?? '';
         if (!txt.includes('@') || txt.length > MAX_SINGLE_CARD_TEXT_CHARS) continue;
-        const hasChildWithAt = Array.from(el.children).some((ch) => (ch.textContent ?? '').includes('@'));
-        if (hasChildWithAt) continue;
+        const childAddresses = new Set(Array.from(el.children).flatMap(ch =>
+          (ch.textContent ?? '').match(EMAIL_IN_TEXT_RE) ?? []));
         for (const m of txt.matchAll(EMAIL_IN_TEXT_RE)) {
-          pushNode(m[0]!, el);
+          if (!childAddresses.has(m[0]!)) pushNode(m[0]!, el);
         }
       }
     }
@@ -1075,12 +1097,9 @@ export function buildSameCardEmailMatcher(args: {
     };
 
     for (const [email, nodes] of nodesByEmail.entries()) {
-      // A second staff card may have been missed by the model. Its address is still shared.
-      const containers = new Set(nodes.map(node => node.closest('article,tr,li,[itemtype$="Person"]')).filter(Boolean));
-      if (containers.size > 1) {
-        pageMap.set(email, null);
-        continue;
-      }
+      // 移动端和桌面端可能重复展示本人。每处都须独立核对，不能仅凭容器数量推断多人共用。
+      if (overflow.has(email)) continue;
+      let resolvedNodes = 0;
       const matchedPeopleKeys = new Set<string>();
       let chosenCandidate: WebsitePersonCandidate | undefined;
       let chosenCardEl: Element | undefined;
@@ -1103,7 +1122,7 @@ export function buildSameCardEmailMatcher(args: {
             continue;
           }
 
-          const blockNorm = unicodeNorm(rawText);
+          const blockNorm = unicodeNorm(rawText.replace(EMAIL_IN_TEXT_RE, ' '));
           const presentPeople = indexedPeople.filter((ip) =>
             personAppearsInNormalizedBlock(blockNorm, ip),
           );
@@ -1161,13 +1180,27 @@ export function buildSameCardEmailMatcher(args: {
             });
             if (!(a1 && a2)) {
               const pairOk = (a1 || a2) && areSameAnchorEmailAliasPair(cur, e1, e2);
-              if (!pairOk) break;
-              sameAnchorAliasTarget.set(e1, onlyPerson.candidate);
-              sameAnchorAliasTarget.set(e2, onlyPerson.candidate);
+              if (pairOk) {
+                sameAnchorAliasTarget.set(e1, onlyPerson.candidate);
+                sameAnchorAliasTarget.set(e2, onlyPerson.candidate);
+              } else {
+                // 单人块另行列出部门箱时只认本人邮箱。另一箱归属不明时，这一处只能
+                // 佐证姓名，必须另有一张同人、同地址、无冲突的卡才能确认。
+                const other = email === e1 ? e2 : e1;
+                const lines = (cur.textContent ?? '').toLowerCase().split(/\n/u).map(line => line.trim());
+                if (!(email === e1 ? a1 : a2) || cur.querySelector('a[href^="mailto:"]') ||
+                    !lines.includes(email) || !lines.includes(other)) break;
+                if (!isBusinessRoleMailbox(other)) {
+                  resolvedNodes += 1;
+                  matchedPeopleKeys.add(onlyPerson.normKey);
+                  break;
+                }
+              }
             }
           }
 
           // Record this person as an owner seen with this email (shared-channel guard checks across all occurrences!)
+          resolvedNodes += 1;
           matchedPeopleKeys.add(onlyPerson.normKey);
           chosenCandidate = onlyPerson.candidate;
           chosenCardEl = cur;
@@ -1176,7 +1209,7 @@ export function buildSameCardEmailMatcher(args: {
       }
 
       // Shared-channel guard: if this email appeared inside cards of >= 2 distinct people, disqualify completely
-      if (matchedPeopleKeys.size !== 1 || !chosenCandidate || !chosenCardEl) {
+      if (resolvedNodes !== nodes.length || matchedPeopleKeys.size !== 1 || !chosenCandidate || !chosenCardEl) {
         pageMap.set(email, null);
         continue;
       }
@@ -1510,7 +1543,7 @@ export function enrichStructuredPeopleTitlesFromHtml(
 
   let doc: Document;
   try {
-    doc = parseHTML(html.slice(0, MAX_HTML_SCAN_BYTES)).document as unknown as Document;
+    doc = parseHTML(html.slice(0, MAX_SECTION_HTML_CHARS)).document as unknown as Document;
   } catch {
     return [...people];
   }
