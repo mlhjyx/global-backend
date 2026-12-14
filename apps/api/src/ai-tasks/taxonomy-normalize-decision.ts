@@ -31,7 +31,6 @@ export interface TaxonomyNormalizeModelOutput {
 export type TaxonomyPostProcessReason =
   | 'accepted_exact'
   | 'accepted_ancestor'
-  | 'projected_official_ancestor'
   | 'rejected_explicit_no_match'
   | 'rejected_match_type'
   | 'rejected_missing_official_code'
@@ -40,6 +39,7 @@ export type TaxonomyPostProcessReason =
   | 'rejected_fda_official_mismatch'
   | 'rejected_country_official_mismatch'
   | 'rejected_no_ancestor_in_catalog'
+  | 'rejected_code_official_mismatch'
   | 'rejected_code_outside_catalog';
 
 export interface VerifiedTaxonomyNormalizeResult {
@@ -105,6 +105,12 @@ export function buildTaxonomyNormalizeSchema(
   };
 }
 
+/**
+ * Per-kind prompt rules for `taxonomy.normalize`.
+ * Maintenance note: the FDA qualifier distinctions reflect the active platform RA catalog
+ * (`IZF`, `IZL`, `JAA`, `KPS`, `LLZ`, `OXO`) and CPV boundary notes reflect official
+ * (EC) No 213/2008 divisions; review these hints whenever platform taxonomy coverage expands.
+ */
 export function buildTaxonomyNormalizePrompt(
   kind: TaxonomyNormalizeKind,
   term: string,
@@ -139,9 +145,9 @@ export function buildTaxonomyNormalizePrompt(
       `标准：欧盟 CPV 2008（8 位数字采购分类码）。只输出一个合法 JSON 对象，不要附加说明文字或代码块标记。\n` +
       `规则：\n` +
       `- 先独立判断输入产品或服务在欧盟 CPV 2008 中的真实 8 位官方码（不含校验位）填入 official_code；信息不足、占位描述或无明确品类时 official_code=null。\n` +
-      `- 严格遵守欧盟 CPV 2008 的大类与中类边界，核对候选码的 parent 分支与完整英文定义：\n` +
-      `  1) 4251 位于 4250（制冷与通风设备）分支下，其下 42514000 仅指气体/空气过滤与净化机械（如空气过滤、除尘设备）；任何液体、水、污水或油类的过滤、净化、筛分与固液分离机械均归入 42912000（液体过滤或净化机械，属 4290 分支），绝不属于 4251；\n` +
-      `  2) 严格区分设备/货物供应、现有设备或基础设施的维修保养服务（50 大类）与新建或改建建筑工程施工（45 大类）：对既有线路、基础设施、建筑或设备的多年期预防性维护、保养、日常检修与部件更换服务属 50 大类（如 5022 轨道与运输设备维护），绝不归入 45 大类；\n` +
+      `- 严格遵守欧盟 CPV 2008（(EC) 213/2008）的大类与中类边界，核对候选码的 parent 分支与完整英文定义：\n` +
+      `  1) 4251 位于 4250（制冷与通风设备）分支下，其子项 42514000 仅指气体过滤或净化机械与装置（Machinery and apparatus for filtering or purifying gases，如烟气除尘/工业气体净化）；机油、燃油与发动机进气滤清器属 42913000，液体过滤或净化机械属 42912000，离心机属 42931000，均在 429 分支而非 4251；\n` +
+      `  2) 严格区分设备/货物供应、维修和保养服务（50 大类：Repair and maintenance services）与建筑工程施工（45 大类：Construction work）：对既有设备、设施或基础设施的维修与保养服务属 50 大类，不归入 45 大类；\n` +
       `  3) 不同大类或中类即使出现相同关键词也互不隶属，不能跨中类或跨大类借用候选码。\n` +
       `- 层级祖先查表规则：候选表每行已标出 [prefix ...]（去尾零后的有效前缀）。若候选表存在精确等于 official_code 的码（match_type="exact"），或存在其 [prefix] 恰好是 official_code 开头且分支语义一致的上级码（match_type="ancestor"），就**必须**设 decision="match" 并选 [prefix] 最长的候选码（不要因为缺更细的 8 位子码而误判 no_applicable_code）。\n` +
       `- 若候选表中没有任何行的 [prefix] 覆盖 official_code 且语义相符，设 match_type="sibling_or_similar" 或 "none"，decision="no_applicable_code"，code=null。\n` +
@@ -279,7 +285,9 @@ export function longestNaicsPrefixAncestor(
 /**
  * Deterministic post-processing gate for `taxonomy.normalize`.
  * Enforces explicit abstention, flat-leaf exactness for FDA, ISO-3166-2→alpha-2 consistency
- * for countries, and official-code ancestor verification / sibling repair for ISIC / CPV / NAICS.
+ * for countries, and official-code ancestor consistency for ISIC / CPV / NAICS.
+ * On contradiction between the model's `code` and `official_code`, fails closed (`null`)
+ * instead of substituting a code the model did not select.
  */
 export function resolveVerifiedTaxonomyCode(
   kind: TaxonomyNormalizeKind,
@@ -356,7 +364,7 @@ export function resolveVerifiedTaxonomyCode(
     if (isCpvAncestorOrEqual(selectedCode, official)) {
       return { code: selectedCode, reason: 'accepted_ancestor', normalizedOfficialCode: official };
     }
-    return { code: longest, reason: 'projected_official_ancestor', normalizedOfficialCode: official };
+    return { code: null, reason: 'rejected_code_official_mismatch', normalizedOfficialCode: official };
   }
 
   if (kind === 'industry') {
@@ -387,7 +395,7 @@ export function resolveVerifiedTaxonomyCode(
     if (isIsicAncestorOrEqual(selectedCode, official)) {
       return { code: selectedCode, reason: 'accepted_ancestor', normalizedOfficialCode: official };
     }
-    return { code: longest, reason: 'projected_official_ancestor', normalizedOfficialCode: official };
+    return { code: null, reason: 'rejected_code_official_mismatch', normalizedOfficialCode: official };
   }
 
   if (kind === 'naics') {
@@ -409,7 +417,7 @@ export function resolveVerifiedTaxonomyCode(
     if (official.startsWith(selectedCode)) {
       return { code: selectedCode, reason: 'accepted_ancestor', normalizedOfficialCode: official };
     }
-    return { code: longest, reason: 'projected_official_ancestor', normalizedOfficialCode: official };
+    return { code: null, reason: 'rejected_code_official_mismatch', normalizedOfficialCode: official };
   }
 
   // Generic 'product' kind: exact match only.

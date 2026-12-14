@@ -726,7 +726,11 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     allowedTools: [], // 纯生成，无工具
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
-    timeoutMs: 60000,
+    // 后台任务不卡交互；主用 gpt-6.2-sol 实测 429 次仅 1 次 >60s，跨通道备用 gemini-3.8-flash
+    // 实测 368 次 P95=27.5s、P99=83s、最大 106s（3.0% >60s）。primaryAttemptTimeoutMs=60s 保障
+    // 主用异常时及时切备用，timeoutMs=120s（<=300s 全局上限）覆盖备用尾延迟与冷却余量。
+    timeoutMs: 120_000,
+    primaryAttemptTimeoutMs: 60_000,
     model: acquisitionModel('taxonomy.normalize', TAXONOMY_NORMALIZE_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',

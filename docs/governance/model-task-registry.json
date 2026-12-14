@@ -345,7 +345,7 @@
     },
     "taxonomy.normalize": {
       "promptVersion": "prompt-v5",
-      "promptTemplateHash": "12f4a05ab871757871a0bc11755042dae50912985d03704b019f3af9b61a0f1d",
+      "promptTemplateHash": "6f8e9000a60babf16f78c2150de51411d812120dd05be5876818b4e192e9c543",
       "promptSources": [
         "apps/api/src/ai-tasks/taxonomy-normalize-decision.ts",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
@@ -359,8 +359,8 @@
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_TAXONOMY_NORMALIZE_MODEL",
@@ -825,8 +825,8 @@
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
       "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
@@ -852,8 +852,8 @@
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
       "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
@@ -879,8 +879,8 @@
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
       "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
@@ -906,8 +906,8 @@
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
       "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
