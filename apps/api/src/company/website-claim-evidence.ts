@@ -11,6 +11,7 @@ import {
   isThirdPartySubjectAttribution,
   type WebsiteEvidenceSiteContext,
 } from './website-subject-grounding';
+import { classifyWebsiteOfferingBlockPurpose } from './website-offering-block-purpose';
 
 export type { WebsiteEvidenceSiteContext };
 
@@ -911,11 +912,23 @@ function sanitizeAttributeListValue(
 export function sanitizeWebsiteOfferingAttributes(
   offering: ExtractedWebsiteOffering,
   groundedText: string,
-  options?: { strictSegmented?: boolean; isPrimaryPageProduct?: boolean },
+  options?: { strictSegmented?: boolean; isPrimaryPageProduct?: boolean; stripSpecAttributes?: boolean },
 ): { attributes: Record<string, unknown> | undefined; changed: boolean; contradicted: boolean } {
   const attrs = offering.attributes;
   if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) {
     return { attributes: attrs, changed: false, contradicted: false };
+  }
+  if (options?.stripSpecAttributes) {
+    const preserved: Record<string, unknown> = {};
+    let changed = false;
+    for (const [key, val] of Object.entries(attrs)) {
+      if (IGNORED_ATTRS.has(key)) {
+        preserved[key] = val;
+      } else {
+        changed = true;
+      }
+    }
+    return { attributes: changed ? preserved : attrs, changed, contradicted: false };
   }
   const cleanGrounded = groundedText.replace(INVISIBLE, '');
   const groundedAlternatives = cleanGrounded.replace(/(\d)\s+or\s+(?=\d)/giu, '$1 / ');
@@ -1246,9 +1259,30 @@ function evaluateSegmentedOfferingOwnership(
     extractModelCodes(combinedQuote),
   ];
   const primaryFamily = nameModels.size === 0 && isPrimaryPageProduct(offering, pageText, siteContext);
+  const segAssessments = chain.map((seg) =>
+    classifyWebsiteOfferingBlockPurpose({
+      offering,
+      pageText,
+      startChar: seg.startChar,
+      endChar: seg.endChar,
+      rawQuote: seg.rawQuote,
+      sourceUrl: siteContext.sourceUrl,
+    }),
+  );
+  if (
+    segAssessments.some((a) => a.rejectAsNonProduct) &&
+    !segAssessments.some((a) => a.purpose === 'news_with_product_link' || a.purpose === 'standalone_tech_table')
+  ) {
+    return { ok: false };
+  }
+  const stripSpecAttributes =
+    segAssessments.every((a) => !a.allowSpecs) ||
+    (segAssessments.some((a) => !a.allowSpecs) &&
+      !segAssessments.some((a) => a.purpose === 'news_with_product_link' || a.purpose === 'standalone_tech_table'));
   const sanitized = sanitizeWebsiteOfferingAttributes(offering, ownGroundedText, {
     strictSegmented: true,
     isPrimaryPageProduct: primaryFamily,
+    stripSpecAttributes,
   });
   if (sanitized.contradicted) return { ok: false };
 
@@ -1410,6 +1444,22 @@ export function hasReviewableWebsiteOfferingEvidence(
   return allowedOfferingQuote(offering, quote, context);
 }
 
+export function applySanitizedWebsiteOfferingSpan<T extends ExtractedWebsiteOffering>(
+  offering: T,
+  span: WebsiteEvidenceSpan,
+): T {
+  const evidence = span.combinedQuote ?? span.rawQuote;
+  if (span.sanitizedAttributes === undefined) {
+    return { ...offering, evidence };
+  }
+  if (Object.keys(span.sanitizedAttributes).length === 0) {
+    const rest = { ...offering, evidence } as T & { attributes?: Record<string, unknown> };
+    delete rest.attributes;
+    return rest;
+  }
+  return { ...offering, attributes: span.sanitizedAttributes, evidence };
+}
+
 export function resolveWebsiteOfferingEvidence(
   offering: ExtractedWebsiteOffering,
   pageText: string,
@@ -1421,14 +1471,37 @@ export function resolveWebsiteOfferingEvidence(
   for (const span of matches(pageText, original, Boolean(offering.name.trim()) && original.includes(offering.name))) {
     if (allowedOfferingQuote(offering, span.rawQuote, siteContext) &&
         isWebsiteOfferingOwned(offering, pageText, span.startChar, span.endChar, span.rawQuote)) {
-      const sanitized = sanitizeWebsiteOfferingAttributes(offering, span.rawQuote);
+      const block = classifyWebsiteOfferingBlockPurpose({
+        offering,
+        pageText,
+        startChar: span.startChar,
+        endChar: span.endChar,
+        rawQuote: span.rawQuote,
+        sourceUrl: siteContext.sourceUrl,
+      });
+      if (block.rejectAsNonProduct) continue;
+      const sanitized = sanitizeWebsiteOfferingAttributes(offering, span.rawQuote, {
+        stripSpecAttributes: !block.allowSpecs,
+      });
       return sanitized.changed ? { ...span, sanitizedAttributes: sanitized.attributes } : span;
     }
   }
   const reversed = matchReversedSpecTitleCard(offering, pageText, siteContext);
   if (reversed) {
-    const sanitized = sanitizeWebsiteOfferingAttributes(offering, reversed.rawQuote);
-    return sanitized.changed ? { ...reversed, sanitizedAttributes: sanitized.attributes } : reversed;
+    const block = classifyWebsiteOfferingBlockPurpose({
+      offering,
+      pageText,
+      startChar: reversed.startChar,
+      endChar: reversed.endChar,
+      rawQuote: reversed.rawQuote,
+      sourceUrl: siteContext.sourceUrl,
+    });
+    if (!block.rejectAsNonProduct) {
+      const sanitized = sanitizeWebsiteOfferingAttributes(offering, reversed.rawQuote, {
+        stripSpecAttributes: !block.allowSpecs,
+      });
+      return sanitized.changed ? { ...reversed, sanitizedAttributes: sanitized.attributes } : reversed;
+    }
   }
   return resolveSegmentedOfferingEvidence(offering, pageText, siteContext);
 }

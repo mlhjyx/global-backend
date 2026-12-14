@@ -91,6 +91,7 @@ import {
   type OfferingSelectionMarker,
 } from '../company/offering-selection';
 import {
+  applySanitizedWebsiteOfferingSpan,
   hasReviewableWebsiteEvidence,
   hasReviewableWebsiteOfferingEvidence,
   resolveWebsiteClaimEvidence,
@@ -1119,15 +1120,7 @@ export function createUnderstandingActivities(deps: {
                   const siteContext = { sourceUrl: page.url };
                   const offerings = fromModel.flatMap((offering) => {
                     const span = resolveWebsiteOfferingEvidence(offering, page.text, siteContext);
-                    return span
-                      ? [{
-                          ...offering,
-                          ...(span.sanitizedAttributes !== undefined
-                            ? { attributes: span.sanitizedAttributes }
-                            : {}),
-                          evidence: span.combinedQuote ?? span.rawQuote,
-                        }]
-                      : [];
+                    return span ? [applySanitizedWebsiteOfferingSpan(offering, span)] : [];
                   });
                   offeringPages.push({ url: page.url, offerings });
                   processedOfferingPageUrls.push(page.url);
@@ -1747,13 +1740,7 @@ export function createUnderstandingActivities(deps: {
         return {
           offerings: fromModel.flatMap(offering => {
             const span = resolveWebsiteOfferingEvidence(offering, args.text, siteContext);
-            return span
-              ? [{
-                  ...offering,
-                  ...(span.sanitizedAttributes !== undefined ? { attributes: span.sanitizedAttributes } : {}),
-                  evidence: span.combinedQuote ?? span.rawQuote,
-                }]
-              : [];
+            return span ? [applySanitizedWebsiteOfferingSpan(offering, span)] : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
