@@ -9,6 +9,7 @@ import {
   Matches,
   MaxLength,
 } from 'class-validator';
+import { MAX_ONBOARDING_PRODUCTS } from './create-company.dto';
 
 /**
  * 注册引导完成（注册即建档第 1 步，2026-11-10）：把客户在理解预览里勾选的事实
@@ -56,13 +57,13 @@ export class OnboardingFactsDto {
   @ApiPropertyOptional({
     type: [String],
     description:
-      '主营产品关键词 0~5 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。',
+      '主营产品关键词 0~20 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。',
     minItems: 0,
-    maxItems: 5,
+    maxItems: MAX_ONBOARDING_PRODUCTS,
   })
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(5)
+  @ArrayMaxSize(MAX_ONBOARDING_PRODUCTS)
   @IsString({ each: true })
   @Length(1, 120, { each: true })
   products?: string[];

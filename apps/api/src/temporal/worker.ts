@@ -527,7 +527,14 @@ async function main(): Promise<void> {
       ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
       ...createWebsiteBlockedRetryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore }),
       ...createRawSourceActivities({ prisma }),
-      ...createQualifyActivities({ prisma, sanctionsScreening, leadService: new LeadService(prisma, rights, sanctionsScreening) }),
+      ...createQualifyActivities({
+        prisma,
+        sanctionsScreening,
+        leadService: new LeadService(prisma, rights, sanctionsScreening),
+        broker,
+        gateway,
+        runtimeTelemetry: runtimeTelemetry.telemetry,
+      }),
       ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),
       ...createBacklogActivities({
         prisma,

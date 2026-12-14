@@ -8,7 +8,12 @@
  * 自由文本仍保留在 lead_decision.reason 与 fit_reasons 里给人看。
  */
 
-import { MISSING_CONTACT_POINT } from './scoring';
+import {
+  DOMAINLESS_MULTI_SOURCE_REVIEW,
+  MISSING_CONTACT_POINT,
+  NEEDS_CONTACT_LOOKUP,
+  TED_DUAL_ROLE_REVIEW,
+} from './scoring';
 
 export const REJECT_REASON_CODES = Object.freeze([
   'NOT_TARGET_ROLE',
@@ -117,7 +122,13 @@ export function deriveFitReasonCodes(input: FitReasonCodeInput): readonly string
 
   const scores = record(input.scores);
   if (scores?.reachability === 0) codes.push(MISSING_CONTACT_POINT);
-  if (array(detail?.reasonCodes).includes(MISSING_CONTACT_POINT)) codes.push(MISSING_CONTACT_POINT);
+  const detailReasonCodes = array(detail?.reasonCodes);
+  if (detailReasonCodes.includes(MISSING_CONTACT_POINT)) codes.push(MISSING_CONTACT_POINT);
+  if (detailReasonCodes.includes(NEEDS_CONTACT_LOOKUP)) codes.push(NEEDS_CONTACT_LOOKUP);
+  if (detailReasonCodes.includes(TED_DUAL_ROLE_REVIEW)) codes.push(TED_DUAL_ROLE_REVIEW);
+  if (detailReasonCodes.includes(DOMAINLESS_MULTI_SOURCE_REVIEW)) codes.push(DOMAINLESS_MULTI_SOURCE_REVIEW);
+  if (detailReasonCodes.includes('GATE_COUNTRY_CONFLICT_REVIEW')) codes.push('GATE_COUNTRY_CONFLICT_REVIEW');
+  if (detailReasonCodes.includes('GATE_SIZE_BORDERLINE_REVIEW')) codes.push('GATE_SIZE_BORDERLINE_REVIEW');
 
   if (text(input.queue) === 'sanctions_hold') codes.push('SANCTIONS_HOLD');
 

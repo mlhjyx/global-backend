@@ -1017,6 +1017,15 @@ model SourcePolicy {
   @@map("source_policy")
 }
 
+/// 首次抓取登记只引用默认官网策略，不创建逐域授权或存储租户、路径。
+model PublicWebsiteRegistration {
+  domain       String   @id
+  policyDomain String   @default("public_web:company_site") @map("policy_domain")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@map("public_website_registration")
+}
+
 /// 源合规矩阵（获客挖掘 vNext W4；平台级治理表，非租户数据，无 RLS）：每个数据源上线前
 /// 登记许可分类/robots/ToS/个人数据分级/保留期/责任人。工具 broker 只读引用——声明了
 /// sourceKey 的新源工具在 SOURCE_COMPLIANCE_GATE=enforce 时要求本表有已批准行

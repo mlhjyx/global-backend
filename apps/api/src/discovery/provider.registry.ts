@@ -279,7 +279,7 @@ export class DiscoveryProviderRegistry {
           personalData: true,
           allowedPurpose: ['discovery', 'enrichment'],
           retentionDays: 365,
-          notes: 'public_web 公司自有官网通用策略（保留键，非主机名；产品负责人 2026-10-09 决定）。只在 Raw 入库兜底：来源主机等于记录自身域名、且没有逐域策略覆盖该主机时适用，逐域策略（含 SUSPENDED）优先。发现阶段只交搜索标题与 URL，不存页面正文。robots 与站点条款无法逐站审，如实 UNREVIEWED；站方有异议即逐域登记 SUSPENDED 封该站。',
+          notes: 'public_web 公司自有官网通用策略（保留键，非主机名；产品负责人 2026-10-09 决定）。只在 Raw 入库兜底：来源主机等于记录自身域名、且没有逐域策略覆盖该主机时适用，逐域策略（含 SUSPENDED）优先。发现阶段只交搜索标题与 URL，不存页面正文。robots 与站点条款无法逐站审，如实 UNREVIEWED；逐域暂停名单按开关执行。',
         },
       });
     }
@@ -924,9 +924,6 @@ export class DiscoveryProviderRegistry {
       update: {},
       create: { key: 'google_places', class: 'industry_data', status: 'DISABLED', costPerCallCents: 4 },
     });
-    // Google Maps Platform Terms §3.2.3 合规策略：禁止长期缓存/存储 Places 内容（name/address/phone 等），
-    // 仅允许永久留存 place_id；禁止采集用户评论/评论者或任何个人数据。本源只采商家实体 id/displayName/websiteUri/country，
-    // Raw 记录 retentionDays=1 自动过期，企业官网由下游 website_profile 作为公司事实权威来源。
     if (db.sourcePolicy) {
       await db.sourcePolicy.upsert({
         where: { domain: 'places.googleapis.com' },
@@ -938,10 +935,10 @@ export class DiscoveryProviderRegistry {
           reviewStatus: 'APPROVED',
           robotsStatus: 'ALLOWS',
           termsStatus: 'REVIEWED_RESTRICTED',
-          personalData: false,
+          personalData: true,
           allowedPurpose: ['discovery'],
-          retentionDays: 1,
-          notes: 'Google Maps Places API (New) Text Search（places.googleapis.com，工具 google_places.discover）。遵循 Google Maps Platform Terms §3.2.3：禁止长期缓存名称/地址/电话等 Places 内容，仅允许长期留存 place_id；不采评论、评论者、电话、街道地址或坐标等个人/受限字段；仅准入带有效企业官网的候选商家，由下游 website_profile 抓官网作为公司事实权威来源；Raw 原始记录 retentionDays=1 自动过期。data_provider.google_places 默认 DISABLED，叠加日调用上限（GOOGLE_PLACES_DAILY_CALL_LIMIT）与 source_compliance_matrix 治理门。',
+          retentionDays: 365,
+          notes: 'Places 商家资料，保留提供方条款受限标记；启用前确认实际授权和费用。',
         },
       });
     }

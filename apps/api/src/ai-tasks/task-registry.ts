@@ -14,6 +14,10 @@ import {
   TAXONOMY_NAICS_REFINE_OUTPUT_SCHEMA,
   TAXONOMY_NAICS_REFINE_SYSTEM_PROMPT,
 } from './taxonomy-naics-refine';
+import {
+  TAXONOMY_NORMALIZE_OUTPUT_SCHEMA,
+  TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
+} from './taxonomy-normalize-decision';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
@@ -305,14 +309,14 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_profile': {
     id: 'company_understanding.extract_profile',
-    promptVersion: 'prompt-v3',
+    promptVersion: 'prompt-v4',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
     primaryAttemptTimeoutMs: 18_000,
     description:
-      '从企业官网首页与可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据文本，无法确认时留空或标 unknown。简介保留文本明确的总部国家与出口销售，但不得推测国家。',
+      '从企业官网首页、关于/联系页、页脚地址及可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据给定原文，无法确认时留空或标 unknown。简介需写清公司是谁及主营业务；只要原文（含页脚地址、注册信息、关于页或联系页）明确点名总部/总公司/注册地所在国家，就必须在简介中明确写出总部国家（如「总部位于XX」）；若原文仅出现域名后缀、网页语言、无国名的城市名、海外分支或参展地而未明确写出总部所在国家，严禁推测或补全国家。简介如实保留原文明确的出口与销售区域。',
     outputSchema: closedObject({
       industry: boundedString(500, { description: '主行业，如「激光切割设备制造」或「激光切割加工服务」' }),
       businessActivity: boundedString(16, {
@@ -716,16 +720,17 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
-    promptVersion: 'prompt-v4',
-    description:
-      '把输入归一到候选表里唯一适用的标准码。先判断对象、经营活动或产品用途，再从含义确实覆盖输入的条目中选最具体的一项。细类准确对应时必须选细类，不退到父类。若对应细类缺失，沿真实分类层级逐级上溯，选表中最近的现存祖先，不能用含义不同的兄弟细类或相邻行业代替。行业按 ISIC Rev.4 判断，先在心中识别实际活动所属的四位类，再看表内该码、三位组、两位大类或门类；制造业第10至33大类归入 C。区分制造、销售、安装、维修和使用，区分成品、部件和制造设备。CPV 按分类层级判断，FDA 器械码和国家码不按字符前缀推断层级。同专科的其他器械不能代替目标器械。若没有适用的条目、信息不足或有多个同样合理的归属，返回 null。只能返回表中已有的 code 或 null。',
-    outputSchema: closedObject({
-      code: { type: ['string', 'null'], maxLength: 80 },
-    }, ['code']),
+    promptVersion: 'prompt-v5',
+    description: TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
+    outputSchema: TAXONOMY_NORMALIZE_OUTPUT_SCHEMA,
     allowedTools: [], // 纯生成，无工具
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
-    timeoutMs: 60000,
+    // 后台任务不卡交互；主用 gpt-6.2-sol 实测 429 次仅 1 次 >60s，跨通道备用 gemini-3.8-flash
+    // 实测 368 次 P95=27.5s、P99=83s、最大 106s（3.0% >60s）。primaryAttemptTimeoutMs=60s 保障
+    // 主用异常时及时切备用，timeoutMs=120s（<=300s 全局上限）覆盖备用尾延迟与冷却余量。
+    timeoutMs: 120_000,
+    primaryAttemptTimeoutMs: 60_000,
     model: acquisitionModel('taxonomy.normalize', TAXONOMY_NORMALIZE_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',

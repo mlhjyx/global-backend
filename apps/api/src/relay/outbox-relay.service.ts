@@ -2,6 +2,10 @@ import { attestDiscoveryOutboxCommand, NonRetryableOutboxCommandError, readCusto
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { dispatchRejudgeCommand } from './rejudge-command';
 import {
+  CONTACT_PATH_LOOKUP_EVENT,
+  dispatchContactPathLookupCommand,
+} from './contact-path-lookup-command';
+import {
   dispatchWebsiteBlockedRetryCommand,
   WEBSITE_BLOCKED_RETRY_EVENT,
 } from './website-blocked-retry-command';
@@ -914,6 +918,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     }
     if (ev.eventType === "LeadRejudgeRequested") await dispatchRejudgeCommand(ev, (w, o, d) => this.startWorkflowIdempotent(w, o, d));
     if (ev.eventType === WEBSITE_BLOCKED_RETRY_EVENT) await dispatchWebsiteBlockedRetryCommand(ev, (w, o, d) => this.startWorkflowIdempotent(w, o, d));
+    if (ev.eventType === CONTACT_PATH_LOOKUP_EVENT) await dispatchContactPathLookupCommand(ev, (w, o, d) => this.startWorkflowIdempotent(w, o, d));
     if (ev.eventType === WEBSITE_WATCH_REGISTER_EVENT) await dispatchWebsiteWatchRegisterCommand({ relayDb: this.requireDb(), platformWriter: this.platformWriter, runState: this.watchRunUpdater, logger: this.logger }, ev);
   }
 }

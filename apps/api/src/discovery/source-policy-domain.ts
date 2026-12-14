@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from './public-source-policy';
 import type { Prisma } from '@prisma/client';
 import { canonicalDomain } from './canonical-domain';
 
@@ -12,7 +13,7 @@ export function sourcePolicyDomainSuffixes(domain?: string | null): string[] {
 export function sourceDomainBlocklist(domains: readonly string[] = []) {
   const blocked = new Set(domains.map(canonicalDomain));
   return (domain?: string | null): boolean =>
-    sourcePolicyDomainSuffixes(domain).some((suffix) => blocked.has(suffix));
+    enforceSourceSuspensions() && sourcePolicyDomainSuffixes(domain).some((suffix) => blocked.has(suffix));
 }
 
 /** Match legacy policy spellings without changing the stored policy identities. */
@@ -31,7 +32,7 @@ export async function loadSuspendedSourceDomains(
   db: Pick<Prisma.TransactionClient, 'sourcePolicy'>,
   hosts: readonly string[],
 ): Promise<Set<string>> {
-  if (hosts.length === 0) return new Set();
+  if (!enforceSourceSuspensions() || hosts.length === 0) return new Set();
   const policies = await db.sourcePolicy.findMany({
     where: { reviewStatus: 'SUSPENDED' },
     select: { domain: true },

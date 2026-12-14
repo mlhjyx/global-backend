@@ -4,5 +4,6 @@ export class DeferredDomainWait extends Error {
   }
 }
 
-// Only the two-stage seller homepage may wait this long, on a workflow timer.
+// Keep the seller homepage workflow timer threshold independent of the queue limit.
+export const HOMEPAGE_DEFER_THRESHOLD_MS = 15_000;
 export const MAX_DEFERRED_HOMEPAGE_DELAY_MS = 60_000;

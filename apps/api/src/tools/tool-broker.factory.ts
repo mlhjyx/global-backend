@@ -19,16 +19,24 @@ import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
 import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
+import { canonicalDomain } from "../discovery/canonical-domain";
+import { isLocalOrNonPublicHostName } from "../adapters/same-site-redirect";
+import {
+  isReservedSourcePolicyDomain,
+  PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN,
+} from "../discovery/source-policy-scope";
 import { sourcePolicyDomainSuffixes } from "../discovery/source-policy-domain";
+import { publicSourceActive } from "../discovery/public-source-policy";
 import { rateLimitStoreFromEnvironment } from "../execution-limits/rate-limit-runtime";
 
 /** source_policy 表的最小客户端面（PrismaClient 或事务客户端皆可）。 */
-type SourcePolicyDb = { sourcePolicy: PrismaClient["sourcePolicy"] };
+type SourcePolicyDb = Pick<PrismaClient, "sourcePolicy" | "$executeRaw">;
 
 /** Broker 用的 source_policy 读取器：按域名查（SUSPENDED + 用途）。未登记 → null（无策略）。 */
 export type SourcePolicyReader = (
   domain: string,
-) => Promise<{ suspended: boolean; allowedPurpose?: string[] } | null>;
+  publicPage?: boolean,
+) => Promise<{ suspended: boolean; accessMode: string; allowedPurpose?: string[] } | null>;
 
 /** 源合规矩阵（source_compliance_matrix，平台表无 RLS）的最小读取面。 */
 type SourceComplianceDb = {
@@ -53,32 +61,106 @@ export function sourceComplianceReaderFrom(
   };
 }
 
+type SourcePolicyLookupRow = {
+  id: string;
+  domain: string;
+  reviewStatus: string;
+  accessMode: string;
+  allowedPurpose: unknown;
+};
+
+function sitePolicyKey(domain: string): string {
+  return domain
+    .replace(/[A-Z]+/gu, (letters) => letters.toLowerCase())
+    .replace(/^www\./u, "");
+}
+
+function compareSitePolicySpecificity(
+  left: SourcePolicyLookupRow,
+  right: SourcePolicyLookupRow,
+): number {
+  const leftKey = sitePolicyKey(left.domain);
+  const rightKey = sitePolicyKey(right.domain);
+  return (
+    rightKey.length - leftKey.length ||
+    Number(left.reviewStatus === "APPROVED") - Number(right.reviewStatus === "APPROVED") ||
+    Number(left.accessMode === "crawl") - Number(right.accessMode === "crawl") ||
+    right.domain.length - left.domain.length ||
+    (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+  );
+}
+
 /**
  * prisma 支持的 source_policy 读取。source_policy 是**平台级、无 RLS** 的治理表
- * （app_user 有 SELECT）——直接读，不进 withWorkspace。reviewStatus=SUSPENDED → 拒；
+ * （app_user 有 SELECT）——直接读，不进 withWorkspace。reviewStatus=SUSPENDED 交由 Broker 按开关判断；
  * allowedPurpose 交由 Broker 与工具声明的 allowedPurpose 求交集。
  */
 export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
-  return async (domain: string) => {
+  return async (domain: string, publicPage = false) => {
     const suffixes = sourcePolicyDomainSuffixes(domain);
+    const candidateDomains = suffixes.flatMap((host) => [host, `www.${host}`]);
     const policies = await db.sourcePolicy.findMany({
       where: {
-        OR: [
-          { domain },
-          {
-            reviewStatus: "SUSPENDED",
-            domain: { in: suffixes.flatMap((host) => [host, `www.${host}`]), mode: "insensitive" },
-          },
-        ],
+        OR: publicPage
+          ? [
+              { domain },
+              { domain: PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN },
+              ...(candidateDomains.length > 0
+                ? [{ domain: { in: candidateDomains, mode: "insensitive" as const } }]
+                : []),
+            ]
+          : [
+              { domain },
+              ...(candidateDomains.length > 0
+                ? [
+                    {
+                      reviewStatus: "SUSPENDED",
+                      domain: { in: candidateDomains, mode: "insensitive" as const },
+                    },
+                  ]
+                : []),
+            ],
       },
-      select: { domain: true, reviewStatus: true, allowedPurpose: true },
+      select: { id: true, domain: true, reviewStatus: true, accessMode: true, allowedPurpose: true },
     });
-    // A suspended parent covers all subdomains, even one with its own approval.
-    // Positive permissions still come only from the exact host's policy.
-    const p = policies.find((policy) => policy.reviewStatus === "SUSPENDED") ??
-      policies.find((policy) => policy.domain === domain);
+    // The generic website policy never authorizes a credentialed tool or
+    // replaces a site-specific policy. Keep Raw policy identities stable.
+    let site: SourcePolicyLookupRow | undefined;
+    if (publicPage) {
+      const sitePolicies = policies.filter((row) => !isReservedSourcePolicyDomain(row.domain));
+      const blockedSuspended = sitePolicies
+        .filter(
+          (row) =>
+            row.reviewStatus === "SUSPENDED" &&
+            !publicSourceActive(row.reviewStatus, row.accessMode),
+        )
+        .sort(compareSitePolicySpecificity)[0];
+      site = blockedSuspended ?? [...sitePolicies].sort(compareSitePolicySpecificity)[0];
+    } else {
+      const suspendedPolicies = policies.filter((row) => row.reviewStatus === "SUSPENDED");
+      const blockedSuspended = suspendedPolicies
+        .filter((row) => !publicSourceActive(row.reviewStatus, row.accessMode))
+        .sort(compareSitePolicySpecificity)[0];
+      site =
+        blockedSuspended ??
+        suspendedPolicies.sort(compareSitePolicySpecificity)[0] ??
+        policies.find((row) => row.domain === domain);
+    }
+    const p =
+      site ??
+      (publicPage
+        ? policies.find((row) => row.domain === PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN)
+        : undefined);
+    if (publicPage && !site && p?.reviewStatus !== "SUSPENDED") {
+      const host = canonicalDomain(domain);
+      if (host && !/^[0-9.]+$/u.test(host) && !isLocalOrNonPublicHostName(host)) {
+        await db.$executeRaw`INSERT INTO public.public_website_registration (domain)
+          VALUES (${host}) ON CONFLICT DO NOTHING`;
+      }
+    }
     if (!p) return null;
     return {
+      accessMode: p.accessMode,
       suspended: p.reviewStatus === "SUSPENDED",
       allowedPurpose: Array.isArray(p.allowedPurpose)
         ? (p.allowedPurpose as string[])
@@ -153,7 +235,7 @@ export function buildToolBroker(deps?: {
     registry,
     budgetStore,
     limiter,
-    sourcePolicyReader: deps?.sourcePolicyReader,
+    sourcePolicyReader: deps?.sourcePolicyReader ?? (deps?.prisma ? sourcePolicyReaderFrom(deps.prisma) : undefined),
     sourceComplianceReader,
     traceRecorder,
     artifactSubjectAdmission,

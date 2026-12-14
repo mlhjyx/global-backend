@@ -79,7 +79,7 @@ export const DOMAIN_ACK_PRODUCT_CONSUMER_BINDINGS = Object.freeze([
   { producerId: 'discovery.query_plan', consumer: 'IcpService.generateQueryPlan', domainAggregateType: 'DiscoveryQueryPlan', identity: 'icp-id', resultStrategy: 'typed_projection', resultSchema: 'icp-query-plan/v1' },
   { producerId: 'icp.design', consumer: 'IcpService.generateFromCompany', domainAggregateType: 'IcpDefinition', identity: 'company-id-and-icp-version', resultStrategy: 'typed_projection', resultSchema: 'icp-design/v1' },
   { producerId: 'outreach.first_contact_draft', consumer: 'OutreachDraftService.generate', domainAggregateType: 'LeadOutreachDraft', identity: 'receipt-derived-draft-id-and-version', resultStrategy: 'typed_projection', resultSchema: 'outreach-first-contact-draft/v1' },
-  { producerId: 'taxonomy.normalize', consumer: 'TaxonomyResolver', domainAggregateType: 'TermAlias', identity: 'taxonomy-kind-and-normalized-term', resultStrategy: 'typed_projection', resultSchema: 'taxonomy-code/v1' },
+  { producerId: 'taxonomy.normalize', consumer: 'TaxonomyResolver', domainAggregateType: 'TermAlias', identity: 'taxonomy-kind-and-normalized-term', resultStrategy: 'typed_projection', resultSchema: 'taxonomy-code/v2' },
   // NAICS 官方原始码精修只在查询计划生成后调用，结果写进本空间这份仍为 DRAFT 的新计划（不写平台 TermAlias）。
   // 仅为与其他任务的登记口径一致而保留：当前租户通路走预算旁路、不产生持久回执，精修不调用 domain ack；
   // 去重由 execution_operation（producer=taxonomy.refine_naics）承担。

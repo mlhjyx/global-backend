@@ -231,7 +231,13 @@ export async function runDevFastLaneWorker(
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },
       }),
-      scoreCandidates: createQualifyActivities({ prisma, sanctionsScreening }).scoreCandidates,
+      ...createQualifyActivities({
+        prisma,
+        sanctionsScreening,
+        broker,
+        gateway,
+        runtimeTelemetry: runtimeTelemetry.telemetry,
+      }),
     },
   }).catch(async () => {
     await connection.close().catch(() => undefined);

@@ -1,3 +1,4 @@
+import { publicSourceActive } from './public-source-policy';
 import { createHash } from "node:crypto";
 import { validateRawSourceProviderPayload } from "./raw-source-provider-schema";
 import {
@@ -43,6 +44,7 @@ export interface RawSourcePolicySnapshot {
   domain: string;
   retentionDays: number;
   reviewStatus: string;
+  accessMode?: string;
   allowedPurpose?: unknown;
   updatedAt: Date;
 }
@@ -646,8 +648,11 @@ export function prepareRawSourceBatch(args: {
     batchBytes += originalPayloadBytes;
     const record = plainRecord(normalizedPayload);
     const provenance = provenanceOf(normalizedPayload);
+    const source = governingPolicy(provenance, args.providerKey, record?.domain, args.policies);
+    const publicPage = source?.accessMode === "crawl" &&
+      ["public_web", "model_web_search", "directory"].includes(args.providerKey);
     const policy = policyFor(
-      governingPolicy(provenance, args.providerKey, record?.domain, args.policies),
+      source,
       sanitized.minimizedFields,
       limits.defaultRetentionDays,
     );
@@ -667,11 +672,11 @@ export function prepareRawSourceBatch(args: {
     } else if (policy.missing) {
       ingestStatus = "QUARANTINED";
       dispositionCode = "SOURCE_POLICY_MISSING";
-    } else if (policy.snapshot.reviewStatus !== "APPROVED") {
+    } else if (policy.snapshot.reviewStatus !== "APPROVED" && !(publicPage && publicSourceActive(policy.snapshot.reviewStatus, source?.accessMode))) {
       // Before the purpose: a suspended site reads as suspended whatever purpose its row lists.
       ingestStatus = "QUARANTINED";
       dispositionCode = "SOURCE_POLICY_SUSPENDED";
-    } else if (!policy.purposeAllowed) {
+    } else if (!policy.purposeAllowed && !publicPage) {
       ingestStatus = "QUARANTINED";
       dispositionCode = "SOURCE_POLICY_PURPOSE_NOT_ALLOWED";
     } else if (originalPayloadBytes > limits.maxRecordBytes) {
