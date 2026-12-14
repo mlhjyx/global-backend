@@ -6,6 +6,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -20,6 +21,8 @@ import { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import {
   isS3NotFoundError,
   SELLER_DOCUMENT_MULTIPART_PART_SIZE,
+  SellerDocumentPayloadTooLargeError,
+  SellerDocumentSizeMismatchError,
   SellerDocumentsStorage,
 } from './seller-documents.storage';
 import { SellerDocumentCleanupService } from './seller-document-cleanup.service';
@@ -76,6 +79,21 @@ const SIZE_TOLERANCE = 1.05;
 const SIZE_SLACK_BYTES = 1024;
 export const SELLER_DOCUMENT_MAX_PART_BYTES = 6 * 1024 * 1024;
 export const SELLER_DOCUMENT_MAX_PARTS = 100;
+/** 单页渲染图写入对象存储的上限（1 MiB），防止异常超大页占满存储。 */
+export const SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES = 1024 * 1024;
+/** 单份文档所有渲染页图总容量上限（默认 100 MiB，env 可调）。 */
+export const DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+
+export function resolveSellerDocumentPageImagesMaxTotalBytes(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES?.trim();
+  if (!raw) return DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= SELLER_DOCUMENT_PAGE_IMAGE_MAX_BYTES
+    ? parsed
+    : DEFAULT_SELLER_DOCUMENT_PAGE_IMAGES_MAX_TOTAL_BYTES;
+}
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -107,6 +125,28 @@ export function sellerDocumentCanonicalKey(
   ext: string,
 ): string {
   return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/${sha256}.${ext}`;
+}
+
+export function sellerDocumentPageImagesPrefix(
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+): string {
+  return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/pages/`;
+}
+
+export function sellerDocumentPageImageKey(
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+  pageNumber: number,
+): string {
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > 10_000) {
+    throw new BadRequestException({
+      error: { code: 'INVALID_PAGE_NUMBER', message: '页码须为 1–10000 的正整数' },
+    });
+  }
+  return `${sellerDocumentPageImagesPrefix(workspaceId, companyId, documentId)}p${pageNumber}.jpg`;
 }
 
 /** ingest 工作流启动器（2b 接 Temporal；本 PR 用占位实现，文档停在 queued）。 */
@@ -351,16 +391,16 @@ export class SellerDocumentsService {
   }
 
   /**
-   * 浏览器直传中转（2026-11-03）：浏览器到不了对象存储（presign 主机是引擎侧的
-   * 127.0.0.1:9000），所以文件先经 BFF→引擎，由引擎按 presign 时的 staging key 写入。
-   * 校验：pending_upload、MIME 与 presign 一致、字节数与申报大小相等（不静默截断）。
+   * 浏览器直传中转（流式写入对象存储，不把 200 MiB 文件整段读进 API 内存）：
+   * 校验 pending_upload、MIME 与 presign 一致、字节数与申报大小相等（超限立即 413，不静默截断）。
    */
   async uploadContent(
     ctx: RequestContext,
     companyId: string,
     documentId: string,
-    body: Buffer,
+    bodyOrStream: Buffer | Readable,
     contentType: string,
+    contentLengthHeader?: string,
   ): Promise<SellerDocumentRow> {
     const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
@@ -376,22 +416,58 @@ export class SellerDocumentsService {
         error: { code: 'SELLER_DOCUMENT_TYPE_MISMATCH', message: '上传内容类型与申报不一致' },
       });
     }
-    // 显式运行时护栏：请求体只能按二进制字节处理（CodeQL 类型混淆门也依赖这一层）。
-    const bytes = body instanceof Uint8Array ? body : null;
-    if (!bytes || bytes.byteLength === 0 || BigInt(bytes.byteLength) !== row.sizeBytes) {
-      throw new BadRequestException({
-        error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
-      });
-    }
     const spec = MIME_KIND[row.mime];
-    if (!spec || bytes.byteLength > spec.maxBytes) {
+    const expectedBytes = Number(row.sizeBytes);
+    if (!spec || !Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > spec.maxBytes) {
       throw new BadRequestException({
         error: { code: 'DOCUMENT_TOO_LARGE', message: '文件超过该类型上限' },
       });
     }
+
+    if (contentLengthHeader !== undefined && contentLengthHeader.trim() !== '') {
+      const declaredLength = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLength) && declaredLength > spec.maxBytes) {
+        throw new PayloadTooLargeException({
+          error: { code: 'PAYLOAD_TOO_LARGE', message: `上传文件不能超过 ${Math.floor(spec.maxBytes / 1024 / 1024)}MB` },
+        });
+      }
+      if (Number.isSafeInteger(declaredLength) && BigInt(declaredLength) !== row.sizeBytes) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
+    }
+
+    if (bodyOrStream instanceof Uint8Array) {
+      if (bodyOrStream.byteLength === 0 || BigInt(bodyOrStream.byteLength) !== row.sizeBytes) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
+      try {
+        await this.storage.putObject(row.objectKey, Buffer.from(bodyOrStream), row.mime);
+      } catch {
+        throw storageUnavailable();
+      }
+      return row;
+    }
+
     try {
-      await this.storage.putObject(row.objectKey, body, row.mime);
-    } catch {
+      await this.storage.putObjectStream(row.objectKey, bodyOrStream, row.mime, {
+        expectedBytes,
+        maxBytes: spec.maxBytes,
+      });
+    } catch (error) {
+      if (error instanceof SellerDocumentPayloadTooLargeError) {
+        throw new PayloadTooLargeException({
+          error: { code: 'PAYLOAD_TOO_LARGE', message: `上传文件不能超过 ${Math.floor(spec.maxBytes / 1024 / 1024)}MB` },
+        });
+      }
+      if (error instanceof SellerDocumentSizeMismatchError) {
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_SIZE_MISMATCH', message: '上传字节数与申报大小不一致' },
+        });
+      }
       throw storageUnavailable();
     }
     return row;
@@ -564,6 +640,34 @@ export class SellerDocumentsService {
       if (isS3NotFoundError(error)) {
         throw new NotFoundException({
           error: { code: 'NOT_FOUND', message: 'document object not found' },
+        });
+      }
+      throw storageUnavailable();
+    }
+  }
+
+  /**
+   * 流式读取已渲染的 PDF 页图（严格按 workspaceId RLS + 未软删校验，跨租户或软删均返回 404）。
+   * 绝不接受客户端传入对象键，始终按服务端查出的 (workspaceId, companyId, documentId, pageNumber) 组装键。
+   */
+  async openPageImageStream(
+    ctx: RequestContext,
+    documentId: string,
+    pageNumber: number,
+  ): Promise<{ stream: Readable; mime: 'image/jpeg'; contentLength?: number }> {
+    const row = await this.get(ctx, documentId);
+    const key = sellerDocumentPageImageKey(ctx.workspaceId, row.companyId, row.id, pageNumber);
+    try {
+      const obj = await this.storage.getObjectStream(key);
+      return {
+        stream: obj.stream,
+        mime: 'image/jpeg',
+        contentLength: obj.contentLength,
+      };
+    } catch (error) {
+      if (isS3NotFoundError(error)) {
+        throw new NotFoundException({
+          error: { code: 'NOT_FOUND', message: 'page image not found' },
         });
       }
       throw storageUnavailable();

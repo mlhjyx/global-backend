@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
@@ -9,7 +9,7 @@ import { ScopesGuard } from '../auth/scopes.guard';
 import { Enveloped, envelope } from '../common/envelope';
 import { ApiEnvelope, ApiListEnvelope } from '../common/api-envelope.decorator';
 import { ClaimService } from './claim.service';
-import { ClaimDto } from './dto/claim.dto';
+import { ClaimDto, ClaimGroupDto } from './dto/claim.dto';
 
 class CreateManualClaimDto {
   @ApiProperty({
@@ -89,6 +89,26 @@ export class ClaimController {
   ): Promise<Enveloped<ClaimDto[]>> {
     const rows = await this.claims.listForCompany(ctx, companyId, status);
     return envelope(rows.map(ClaimDto.from));
+  }
+
+  @Get('companies/:companyId/claims/groups')
+  @ApiOperation({ summary: '按页或按系列分组列出企业事实（附原页图片引用与识图待核计数）' })
+  @ApiQuery({ name: 'groupBy', required: false, enum: ['page', 'series'] })
+  @ApiQuery({ name: 'status', required: false })
+  @ApiListEnvelope(ClaimGroupDto)
+  async listGroups(
+    @Ctx() ctx: RequestContext,
+    @Param('companyId', ParseUUIDPipe) companyId: string,
+    @Query('groupBy') groupBy?: string,
+    @Query('status') status?: string,
+  ): Promise<Enveloped<ClaimGroupDto[]>> {
+    const mode = groupBy ?? 'page';
+    if (mode !== 'page' && mode !== 'series') {
+      throw new BadRequestException({
+        error: { code: 'VALIDATION_ERROR', message: 'groupBy must be page or series' },
+      });
+    }
+    return envelope(await this.claims.listGroupsForCompany(ctx, companyId, mode, status));
   }
 
   @Post('claims/:claimId/approve')

@@ -6,6 +6,7 @@ import {
   Headers,
   HttpCode,
   Param,
+  ParseIntPipe,
   ParseUUIDPipe,
   Post,
   Put,
@@ -15,7 +16,8 @@ import {
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { IncomingMessage } from 'node:http';
 import type { Response } from 'express';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
@@ -73,7 +75,7 @@ export class SellerCompanyDocumentsController {
   @RequireScopes('acquisition:write')
   @HttpCode(200)
   @ApiOperation({
-    summary: '浏览器直传：把文件字节经引擎写入暂存对象（presign 主机对浏览器不可达时的中转）',
+    summary: '浏览器直传：流式写入暂存对象（不把 200MB 文件整段读进 API 内存）',
     description:
       '仅 pending_upload 状态可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小。写入后照常调用 commit 校验并入队。',
   })
@@ -82,11 +84,19 @@ export class SellerCompanyDocumentsController {
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Param('documentId', ParseUUIDPipe) documentId: string,
-    @Req() req: { body?: unknown },
+    @Req() req: IncomingMessage & { body?: unknown },
     @Headers('content-type') contentType?: string,
+    @Headers('content-length') contentLength?: string,
   ): Promise<Enveloped<SellerDocumentDto>> {
-    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    const row = await this.documents.uploadContent(ctx, companyId, documentId, body, (contentType ?? '').split(';', 1)[0]!.trim());
+    const bodyOrStream = Buffer.isBuffer(req.body) ? req.body : req;
+    const row = await this.documents.uploadContent(
+      ctx,
+      companyId,
+      documentId,
+      bodyOrStream,
+      (contentType ?? '').split(';', 1)[0]!.trim(),
+      contentLength,
+    );
     return envelope(SellerDocumentDto.from(row));
   }
 
@@ -258,6 +268,64 @@ export class SellerDocumentsController {
       response.setHeader('Content-Length', String(content.contentLength));
     }
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.on('close', () => {
+      if (!response.writableEnded && !content.stream.destroyed) {
+        content.stream.destroy();
+      }
+    });
+    return new StreamableFile(content.stream)
+      .setErrorHandler((err, res) => {
+        if (!content.stream.destroyed) {
+          content.stream.destroy();
+        }
+        const writable = res as unknown as {
+          destroyed?: boolean;
+          headersSent?: boolean;
+          destroy?: (error?: Error) => void;
+          end?: () => void;
+        };
+        if (!writable.destroyed) {
+          if (writable.headersSent && typeof writable.destroy === 'function') {
+            writable.destroy(err);
+          } else {
+            writable.end?.();
+          }
+        }
+      })
+      .setErrorLogger(() => undefined);
+  }
+
+  @Get(':documentId/pages/:pageNumber/image')
+  @RequireScopes('acquisition:read')
+  @ApiOperation({ summary: '流式读取已渲染的 PDF 原页图片（租户隔离，供成组审核与预览对照）' })
+  @ApiParam({ name: 'documentId', type: 'string', format: 'uuid' })
+  @ApiParam({ name: 'pageNumber', schema: { type: 'integer', minimum: 1, maximum: 10000 } })
+  @ApiProduces('image/jpeg')
+  @ApiResponse({
+    status: 200,
+    description: '渲染后的单页 JPEG 图片字节流',
+    content: { 'image/jpeg': { schema: { type: 'string', format: 'binary' } } },
+  })
+  @ApiResponse({ status: 400, description: '页码不合法（INVALID_PAGE_NUMBER）' })
+  @ApiResponse({ status: 404, description: '资料不存在、已软删、属其他 workspace 或该页未保存图片' })
+  @ApiResponse({ status: 503, description: '对象存储暂时不可用（SELLER_DOCUMENTS_STORAGE_UNAVAILABLE）' })
+  async getPageImage(
+    @Ctx() ctx: RequestContext,
+    @Param('documentId', ParseUUIDPipe) documentId: string,
+    @Param('pageNumber', ParseIntPipe) pageNumber: number,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<StreamableFile> {
+    const content = await this.documents.openPageImageStream(ctx, documentId, pageNumber);
+    response.setHeader('Content-Type', content.mime);
+    if (
+      content.contentLength !== undefined &&
+      Number.isSafeInteger(content.contentLength) &&
+      content.contentLength >= 0
+    ) {
+      response.setHeader('Content-Length', String(content.contentLength));
+    }
+    response.setHeader('Cache-Control', 'private, max-age=300');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.on('close', () => {
       if (!response.writableEnded && !content.stream.destroyed) {

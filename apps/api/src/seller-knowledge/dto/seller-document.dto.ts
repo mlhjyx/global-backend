@@ -109,6 +109,52 @@ export class CompleteSellerDocumentMultipartDto {
   parts!: MultipartCompletedPartDto[];
 }
 
+export class SellerDocumentPagePreviewDto {
+  @ApiProperty({ minimum: 1 })
+  page!: number;
+
+  @ApiProperty()
+  topic!: string;
+
+  @ApiPropertyOptional()
+  summary?: string;
+
+  @ApiProperty()
+  hasTextLayer!: boolean;
+
+  @ApiProperty({ minimum: 0 })
+  productsCount!: number;
+
+  @ApiProperty({ minimum: 0 })
+  factsCount!: number;
+
+  @ApiProperty({ type: [String] })
+  sampleModels!: string[];
+
+  @ApiProperty({ type: [String] })
+  sampleFacts!: string[];
+
+  @ApiPropertyOptional()
+  hasImage?: boolean;
+
+  @ApiProperty({ enum: ['done', 'failed'] })
+  status!: 'done' | 'failed';
+
+  @ApiPropertyOptional()
+  failureReason?: string;
+}
+
+export class SellerDocumentManualSpotCheckPageDto {
+  @ApiProperty({ minimum: 1 })
+  page!: number;
+
+  @ApiProperty()
+  reason!: string;
+
+  @ApiPropertyOptional()
+  note?: string;
+}
+
 export class SellerDocumentDto {
   @ApiProperty({ format: 'uuid' })
   id!: string;
@@ -145,11 +191,35 @@ export class SellerDocumentDto {
   @ApiPropertyOptional()
   completedPages?: number;
 
-  @ApiPropertyOptional({type:[Number]})
+  @ApiPropertyOptional({ type: [Number] })
   failedPages?: number[];
 
-  @ApiPropertyOptional({enum:['reading','analyzing','partial','complete','failed']})
+  @ApiPropertyOptional({ enum: ['reading', 'analyzing', 'partial', 'complete', 'failed'] })
   pageStatus?: string;
+
+  @ApiPropertyOptional({
+    type: [SellerDocumentPagePreviewDto],
+    description: '已完成页的只读抽取预览（非正式待审事实；整份读完后才生成正式待审）',
+  })
+  pagePreviews?: SellerDocumentPagePreviewDto[];
+
+  @ApiPropertyOptional({
+    type: [SellerDocumentManualSpotCheckPageDto],
+    description: '读取失败且需人工抽检的页码及原因（文档级状态，不生成可审批待审事实）',
+  })
+  manualSpotCheckPages?: SellerDocumentManualSpotCheckPageDto[];
+
+  @ApiPropertyOptional({
+    type: [Number],
+    description: '已保存渲染原页图片的页码列表（供预览与成组审核展示）',
+  })
+  storedPageImages?: number[];
+
+  @ApiPropertyOptional({ description: '是否已安排延时自动补读瞬时失败页' })
+  autoRecoveryPending?: boolean;
+
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  autoRecoveryAt?: string | null;
 
   @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   parsedMeta?: Record<string, unknown> | null;
@@ -191,6 +261,67 @@ export class SellerDocumentDto {
     const hasInternalTasks = parsedMeta !== null && Object.hasOwn(parsedMeta, LEGACY_PARSER_TASKS_KEY);
     if (hasInternalTasks) delete parsedMeta[LEGACY_PARSER_TASKS_KEY];
     if (parsedMeta) delete parsedMeta.segmentRunId;
+
+    const failedPages =
+      parsedMeta
+        ? [...new Set(
+            ['failedPages', 'failedExtractionPages', 'skippedExtractionPages'].flatMap((key) =>
+              Array.isArray(parsedMeta[key]) ? (parsedMeta[key].filter(Number.isSafeInteger) as number[]) : [],
+            ),
+          )].sort((a, b) => a - b)
+        : [];
+
+    const rawCatalog =
+      parsedMeta?.catalog && typeof parsedMeta.catalog === 'object' && !Array.isArray(parsedMeta.catalog)
+        ? (parsedMeta.catalog as Record<string, unknown>)
+        : null;
+    const rawStaged =
+      rawCatalog?.staged && typeof rawCatalog.staged === 'object' && !Array.isArray(rawCatalog.staged)
+        ? (rawCatalog.staged as Record<string, unknown>)
+        : null;
+    const pageFailureMap =
+      parsedMeta?.pageFailures && typeof parsedMeta.pageFailures === 'object' && !Array.isArray(parsedMeta.pageFailures)
+        ? (parsedMeta.pageFailures as Record<string, unknown>)
+        : {};
+
+    const spotCheckByPage = new Map<number, SellerDocumentManualSpotCheckPageDto>();
+    if (Array.isArray(rawStaged?.manualSpotCheckPages)) {
+      for (const item of rawStaged.manualSpotCheckPages) {
+        if (item && typeof item === 'object' && typeof (item as { page?: unknown }).page === 'number') {
+          const rec = item as { page: number; reason?: unknown; note?: unknown };
+          spotCheckByPage.set(rec.page, {
+            page: rec.page,
+            reason: typeof rec.reason === 'string' && rec.reason ? rec.reason : 'read_failed',
+            ...(typeof rec.note === 'string' && rec.note ? { note: rec.note } : {}),
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsedMeta?.manualSpotCheckPages)) {
+      for (const p of parsedMeta.manualSpotCheckPages) {
+        if (typeof p === 'number' && Number.isSafeInteger(p) && !spotCheckByPage.has(p)) {
+          const r = pageFailureMap[String(p)];
+          spotCheckByPage.set(p, {
+            page: p,
+            reason: typeof r === 'string' && r ? r : 'read_failed',
+          });
+        }
+      }
+    }
+    const manualSpotCheckPages = [...spotCheckByPage.values()].sort((a, b) => a.page - b.page);
+
+    const storedPageImages = Array.isArray(parsedMeta?.storedPageImages)
+      ? [...new Set((parsedMeta.storedPageImages as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1))].sort(
+          (a, b) => a - b,
+        )
+      : undefined;
+
+    const pagePreviews: SellerDocumentPagePreviewDto[] | undefined = Array.isArray(parsedMeta?.pagePreviews)
+      ? (parsedMeta.pagePreviews as unknown[])
+          .filter((item): item is SellerDocumentPagePreviewDto => Boolean(item && typeof item === 'object' && typeof (item as { page?: unknown }).page === 'number'))
+          .sort((a, b) => a.page - b.page)
+      : undefined;
+
     return {
       id: row.id,
       companyId: row.companyId,
@@ -199,16 +330,34 @@ export class SellerDocumentDto {
       sizeBytes: row.sizeBytes.toString(),
       kind: row.kind,
       status: row.status,
-      ...(typeof parsedMeta?.totalPages === 'number' ? {
-        totalPages: parsedMeta.totalPages,
-        completedPages: Number(parsedMeta.completedPages ?? parsedMeta.parsedPages ?? 0),
-        failedPages: [...new Set(['failedPages','failedExtractionPages','skippedExtractionPages'].flatMap(key =>
-          Array.isArray(parsedMeta[key]) ? parsedMeta[key].filter(Number.isSafeInteger) as number[] : []))],
-        pageStatus: row.status === 'failed_terminal' ? 'failed'
-          : row.status !== 'ready' || parsedMeta.fullParsePending ? 'reading'
-          : parsedMeta.tailParsePartial ? 'partial'
-          : parsedMeta.extractionComplete ? 'complete' : parsedMeta.extractionPending ? 'analyzing' : 'partial',
-      } : {}),
+      ...(typeof parsedMeta?.totalPages === 'number'
+        ? {
+            totalPages: parsedMeta.totalPages,
+            completedPages: Math.max(0, Number(parsedMeta.completedPages ?? parsedMeta.parsedPages ?? 0)),
+            failedPages,
+            pageStatus:
+              row.status === 'failed_terminal'
+                ? 'failed'
+                : row.status !== 'ready' || parsedMeta.fullParsePending
+                  ? 'reading'
+                  : parsedMeta.tailParsePartial || failedPages.length > 0
+                    ? 'partial'
+                    : parsedMeta.extractionComplete
+                      ? 'complete'
+                      : parsedMeta.extractionPending
+                        ? 'analyzing'
+                        : 'partial',
+          }
+        : {}),
+      ...(pagePreviews && pagePreviews.length > 0 ? { pagePreviews } : {}),
+      ...(manualSpotCheckPages.length > 0 ? { manualSpotCheckPages } : {}),
+      ...(storedPageImages && storedPageImages.length > 0 ? { storedPageImages } : {}),
+      ...(typeof parsedMeta?.autoRecoveryPending === 'boolean'
+        ? { autoRecoveryPending: parsedMeta.autoRecoveryPending }
+        : {}),
+      ...(typeof parsedMeta?.autoRecoveryAt === 'string' || parsedMeta?.autoRecoveryAt === null
+        ? { autoRecoveryAt: parsedMeta.autoRecoveryAt as string | null }
+        : {}),
       processingErrorCode: row.processingErrorCode,
       chunkCount: row.chunkCount,
       ...(typeof parsedMeta?.retiredDraftCount === 'number' && Number.isSafeInteger(parsedMeta.retiredDraftCount)

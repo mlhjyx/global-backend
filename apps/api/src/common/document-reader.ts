@@ -113,11 +113,16 @@ async function render(file: string, page: string[], signal?: AbortSignal) {
 }
 
 const limit = Math.min(8, Math.max(1, Math.floor(Number(process.env.SELLER_DOCUMENTS_VISION_CONCURRENCY) || 8)));
+const parsedQueueTimeoutMs = Number(process.env.SELLER_DOCUMENTS_VISION_QUEUE_TIMEOUT_MS);
+const queueAcquireTimeoutMs =
+  Number.isFinite(parsedQueueTimeoutMs) && parsedQueueTimeoutMs >= 100
+    ? Math.min(600_000, Math.floor(parsedQueueTimeoutMs))
+    : 240_000;
 const queue = new TenantConcurrencySemaphore({
   name: 'document-vision',
   perTenantLimit: limit,
   globalLimit: limit,
-  acquireTimeoutMs: 240_000,
+  acquireTimeoutMs: queueAcquireTimeoutMs,
 });
 const renderQueue = new TenantConcurrencySemaphore({
   name: 'document-render',
@@ -177,6 +182,17 @@ export interface VisionAttemptRecord {
   usage?: Pick<ModelUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>;
 }
 
+export function isTransientPageFailureReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  return (
+    reason === 'timeout' ||
+    reason === '429' ||
+    reason === 'queue_timeout' ||
+    reason === 'unavailable' ||
+    /^http_5\d\d$/u.test(reason)
+  );
+}
+
 export function newMetrics() {
   return {
     pageFailures: {} as Record<number, string>,
@@ -196,6 +212,8 @@ export function newMetrics() {
     splitRetryPages: [] as number[],
     splitRetrySucceededPages: [] as number[],
     manualSpotCheckPages: [] as number[],
+    queueTimeoutRetries: 0,
+    queueTimeoutRetryPages: [] as number[],
     timings: newTimings(),
   };
 }
@@ -213,7 +231,14 @@ export interface ReaderOptions {
   catalog?: CatalogPage[];
   /** Per-page cached outputs keyed by page image sha256 (already scoped to active promptVersion). */
   pageCache?: ReadonlyMap<string, CatalogOutput>;
-  progress?: (page: number) => Promise<void>;
+  /** Optional subset of 1-based page numbers to process (used by transient failure auto-recovery). */
+  onlyPages?: readonly number[];
+  /** Optional callback fired once a page JPEG is rendered so callers can persist page images to S3. */
+  onPageRendered?: (info: { page: number; sha256: string; bytes: Buffer }) => Promise<void>;
+  progress?: (
+    page: number,
+    outcome?: { ok: boolean; catalogPage?: CatalogPage; failureReason?: string },
+  ) => Promise<void>;
 }
 
 /** Enforce the gateway limit after escaping, including control characters in PDF fonts. */
@@ -696,12 +721,42 @@ export async function transcribe(
 
 export async function readPages(file: string, start: number, end: number, opts: ReaderOptions) {
   if (start < 1 || end < start || end - start >= 300) throw new InvalidDocument('DOCUMENT_RANGE');
-  const pages = Array.from({ length: end - start + 1 }, (_, i) => start + i);
+  const onlySet = opts.onlyPages ? new Set(opts.onlyPages.filter((p) => Number.isSafeInteger(p) && p >= start && p <= end)) : null;
+  const pages = onlySet
+    ? [...onlySet].sort((a, b) => a - b)
+    : Array.from({ length: end - start + 1 }, (_, i) => start + i);
   let activeVision = 0;
   let firstRenderStart = Number.POSITIVE_INFINITY;
   let lastRenderEnd = 0;
   let firstVisionStart = Number.POSITIVE_INFINITY;
   let lastVisionEnd = 0;
+
+  const findCatalogPage = (pageNo: number): CatalogPage | undefined => {
+    if (!opts.catalog) return undefined;
+    for (let i = opts.catalog.length - 1; i >= 0; i -= 1) {
+      if (opts.catalog[i]!.page === pageNo) return opts.catalog[i];
+    }
+    return undefined;
+  };
+
+  const runVisionWithOneQueueRetry = async <T>(pageNo: number, job: () => Promise<T>): Promise<T> => {
+    for (let queueAttempt = 0; queueAttempt < 2; queueAttempt += 1) {
+      try {
+        return await inDocumentQueue(opts, job);
+      } catch (err) {
+        opts.signal?.throwIfAborted();
+        if (queueAttempt === 0 && (err as { code?: unknown })?.code === 'TENANT_CONCURRENCY_TIMEOUT') {
+          opts.metrics.queueTimeoutRetries += 1;
+          if (!opts.metrics.queueTimeoutRetryPages.includes(pageNo)) {
+            opts.metrics.queueTimeoutRetryPages.push(pageNo);
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('TENANT_CONCURRENCY_TIMEOUT');
+  };
 
   const results = await Promise.allSettled(
     pages.map(async (page) => {
@@ -733,21 +788,22 @@ export async function readPages(file: string, start: number, end: number, opts: 
           opts.signal,
         );
         if (!bytes) {
-          await opts.progress?.(page);
+          await opts.progress?.(page, { ok: true });
           return text;
         }
         const renderedBytes = bytes;
         bytes = undefined;
-        // Fast-path cache hit before waiting for vision semaphore slot
-        if (opts.catalog && opts.pageCache && opts.pageCache.size > 0) {
-          const sha = createHash('sha256').update(renderedBytes).digest('hex');
-          if (opts.pageCache.has(sha)) {
-            const cachedOut = await transcribe(renderedBytes, page, text, opts, { pdfFile: file });
-            await opts.progress?.(page);
-            return cachedOut;
-          }
+        const renderedSha = createHash('sha256').update(renderedBytes).digest('hex');
+        if (opts.onPageRendered) {
+          await opts.onPageRendered({ page, sha256: renderedSha, bytes: renderedBytes }).catch(() => undefined);
         }
-        return await inDocumentQueue(opts, async () => {
+        // Fast-path cache hit before waiting for vision semaphore slot
+        if (opts.catalog && opts.pageCache && opts.pageCache.size > 0 && opts.pageCache.has(renderedSha)) {
+          const cachedOut = await transcribe(renderedBytes, page, text, opts, { pdfFile: file });
+          await opts.progress?.(page, { ok: true, catalogPage: findCatalogPage(page) });
+          return cachedOut;
+        }
+        return await runVisionWithOneQueueRetry(page, async () => {
           const v0 = Date.now();
           firstVisionStart = Math.min(firstVisionStart, v0);
           activeVision += 1;
@@ -755,29 +811,31 @@ export async function readPages(file: string, start: number, end: number, opts: 
             opts.metrics.timings.peakVisionConcurrency = activeVision;
           }
           try {
-            return await transcribe(renderedBytes, page, text, opts, { pdfFile: file });
+            const out = await transcribe(renderedBytes, page, text, opts, { pdfFile: file });
+            await opts.progress?.(page, { ok: true, catalogPage: findCatalogPage(page) });
+            return out;
           } finally {
             activeVision -= 1;
             lastVisionEnd = Math.max(lastVisionEnd, Date.now());
-            await opts.progress?.(page);
           }
         });
       } catch (error) {
         opts.signal?.throwIfAborted();
         if ((error as { code?: unknown })?.code === 'TENANT_CONCURRENCY_TIMEOUT') {
-          opts.metrics.failedPages.push(page);
+          if (!opts.metrics.failedPages.includes(page)) opts.metrics.failedPages.push(page);
           if (opts.catalog && !opts.metrics.manualSpotCheckPages.includes(page)) {
             opts.metrics.manualSpotCheckPages.push(page);
           }
           opts.metrics.pageFailures[page] = 'queue_timeout';
+          await opts.progress?.(page, { ok: false, failureReason: 'queue_timeout' });
           return text ? marker + '\n' + text : '';
         }
-        opts.metrics.failedPages.push(page);
+        if (!opts.metrics.failedPages.includes(page)) opts.metrics.failedPages.push(page);
         if (opts.catalog && !opts.metrics.manualSpotCheckPages.includes(page)) {
           opts.metrics.manualSpotCheckPages.push(page);
         }
-        opts.metrics.pageFailures[page] ??= 'read_or_render';
-        await opts.progress?.(page);
+        const reason = (opts.metrics.pageFailures[page] ??= 'read_or_render');
+        await opts.progress?.(page, { ok: false, failureReason: reason });
         return text ? marker + '\n' + text : '';
       }
     }),

@@ -17,6 +17,15 @@ export interface ClaimDocumentSourceState {
   status: 'CURRENT' | 'UNAVAILABLE';
   documentId: string | null;
   parseRevision: number | null;
+  documentFilename?: string | null;
+  pageNumber?: number | null;
+  pages?: number[];
+  seriesKey?: string | null;
+  seriesLabel?: string | null;
+  sourceKind?: string | null;
+  extractionSource?: string | null;
+  pageImageUrl?: string | null;
+  pageImageAvailable?: boolean;
 }
 interface ClaimRow {
   id: string;
@@ -99,4 +108,42 @@ export class ClaimDto {
       documentSource: c.documentSource ?? null,
     };
   }
+}
+
+export class ClaimGroupDto {
+  @ApiProperty({ description: '稳定分组键（按页或按系列）' })
+  groupKey!: string;
+
+  @ApiProperty({ enum: ['page', 'series'], description: '分组方式' })
+  groupBy!: 'page' | 'series';
+
+  @ApiProperty({ description: '分组显示标题（页码或产品系列/事实分类）' })
+  label!: string;
+
+  @ApiProperty({ type: String, nullable: true, format: 'uuid', description: '来源文档 ID（非文档事实为 null）' })
+  documentId!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, description: '来源文档文件名' })
+  documentFilename!: string | null;
+
+  @ApiProperty({ type: Number, nullable: true, description: '主展示页码（用于加载原页图片）' })
+  pageNumber!: number | null;
+
+  @ApiProperty({ type: [Number], description: '该组涉及的全部页码（升序去重）' })
+  pages!: number[];
+
+  @ApiProperty({ type: String, nullable: true, description: '原页图片接口路径（有存档页图时返回）' })
+  pageImageUrl!: string | null;
+
+  @ApiProperty({ description: '原页图片是否已存档可用' })
+  pageImageAvailable!: boolean;
+
+  @ApiProperty({ description: '组内事实总条数' })
+  totalCount!: number;
+
+  @ApiProperty({ description: '组内识图待核（vision_ocr / vision_transcribed）条目数' })
+  visualCount!: number;
+
+  @ApiProperty({ type: [ClaimDto], description: '组内事实列表' })
+  claims!: ClaimDto[];
 }

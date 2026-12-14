@@ -142,11 +142,26 @@ export interface CatalogCitationChunk extends Chunk {
   meta: ChunkMeta & { catalogRun: string };
 }
 
+export interface CatalogPagePreview {
+  page: number;
+  topic: string;
+  summary?: string;
+  hasTextLayer: boolean;
+  productsCount: number;
+  factsCount: number;
+  sampleModels: string[];
+  sampleFacts: string[];
+  hasImage?: boolean;
+  status: 'done' | 'failed';
+  failureReason?: string;
+}
+
 export interface CatalogStageChunk extends Chunk {
   meta: ChunkMeta & {
     catalogStage: string;
     segmentStart: number;
     productRows: CatalogProductRow[];
+    factRows?: CatalogFactRow[];
     pageLayers?: Record<string, string>;
   };
 }
@@ -2103,9 +2118,101 @@ function packCitationChunks(
   return { chunks, drafts };
 }
 
+export function buildCatalogPagePreview(
+  p: CatalogPage,
+  options: { hasImage?: boolean } = {},
+): CatalogPagePreview {
+  const layer = p.layer ?? '';
+  const hasTextLayer = layer.replace(/\s/gu, '').length >= SPARSE_TEXT_LAYER_CHARS;
+  const models: string[] = [];
+  const seenModels = new Set<string>();
+  let productsCount = 0;
+  for (const table of p.products ?? []) {
+    for (const row of table.rows ?? []) {
+      const name = Array.isArray(row) ? clean(String(row[0] ?? '')) : '';
+      if (!name) continue;
+      productsCount += 1;
+      const key = name.toLowerCase();
+      if (!seenModels.has(key) && models.length < 6) {
+        seenModels.add(key);
+        models.push(clipUtf8(name, 80, 200));
+      }
+    }
+  }
+  const facts: string[] = [];
+  let factsCount = 0;
+  for (const rawFact of p.company_facts ?? []) {
+    if (!Array.isArray(rawFact) || rawFact.length < 2) continue;
+    const kind = String(rawFact[0] ?? '');
+    if (kind === 'name' || kind === 'contact') continue;
+    const fact = clean(String(rawFact[1] ?? ''));
+    if (!fact) continue;
+    factsCount += 1;
+    if (facts.length < 4) {
+      const label = FACT_LABEL[kind] ?? kind;
+      facts.push(clipUtf8(`[${label}] ${fact}`, 120, 320));
+    }
+  }
+  const topic = clipUtf8(clean(p.topic || ''), 160, 400);
+  const summary = p.summary ? clipUtf8(clean(p.summary), 240, 600) : undefined;
+  return {
+    page: p.page,
+    topic: topic || `第 ${p.page} 页`,
+    ...(summary ? { summary } : {}),
+    hasTextLayer,
+    productsCount,
+    factsCount,
+    sampleModels: models,
+    sampleFacts: facts,
+    ...(options.hasImage !== undefined ? { hasImage: options.hasImage } : {}),
+    status: 'done',
+  };
+}
+
+/**
+ * Derive a clean grouping series key & display label for a document claim:
+ * - For `param` product claims: line 0 stripped of `[orderingCode]` and `(discriminator)`,
+ *   grouping variants of the same family (e.g. `VGU [065B0791]` -> `VGU`, `CA2F (50)` -> `CA2F`).
+ * - For company / market facts: grouped by human-readable category.
+ */
+export function extractProductSeriesInfo(
+  statement: string | null | undefined,
+  type: string,
+): { seriesKey: string; seriesLabel: string } {
+  const normType = (type || '').trim().toLowerCase();
+  if (normType !== 'param') {
+    const labelMap: Record<string, string> = {
+      market: '目标市场与行业线索',
+      certification: '资质与认证',
+      capability: '产能、研发与服务能力',
+      case: '客户与合作案例',
+      moq: '起订量与贸易条款',
+      lead_time: '交期与交付条款',
+      company_fact: '公司概况与事实',
+    };
+    const label = labelMap[normType] ?? '公司事实';
+    return { seriesKey: `category:${normType || 'company_fact'}`, seriesLabel: label };
+  }
+  const firstLine = clean((statement ?? '').split('\n', 1)[0] ?? '');
+  if (!firstLine) return { seriesKey: 'series:other', seriesLabel: '其他产品' };
+  const stripped = clean(
+    firstLine
+      .replace(/\s*\[[^\]]{1,48}\]\s*$/u, '')
+      .replace(/\s*\([^)]{1,48}\)\s*$/u, '')
+      .replace(/\s*\[[^\]]{1,48}\]\s*$/u, ''),
+  );
+  const label = stripped || firstLine;
+  const key = modelMergeKey(label) || documentFactKey(label) || label.toLowerCase();
+  return {
+    seriesKey: `series:${key}`,
+    seriesLabel: clipUtf8(label, 80, 200),
+  };
+}
+
 export function buildCatalogSegmentArtifacts(args: {
   pages: CatalogPage[];
   priorProductRows?: CatalogProductRow[];
+  priorFactRows?: CatalogFactRow[];
   priorPageLayers?: Readonly<Record<string, string>>;
   includeProducts: boolean;
   runId: string;
@@ -2123,6 +2230,7 @@ export function buildCatalogSegmentArtifacts(args: {
   const mergeStarted = Date.now();
   const extracted = extractCatalogSegment(args.pages, args.metrics);
   const allProductRows = [...(args.priorProductRows ?? []), ...extracted.productRows];
+  const allFactRows = [...(args.priorFactRows ?? []), ...extracted.factRows];
   const allPageLayers: Record<string, string> = {
     ...(args.priorPageLayers ?? {}),
     ...extracted.pageLayers,
@@ -2157,7 +2265,12 @@ export function buildCatalogSegmentArtifacts(args: {
   }
   extracted.meta.pages.sort((a, b) => a.page - b.page);
 
-  const factPending = buildMergedFactDrafts(extracted.factRows, allPageLayers, args.metrics);
+  // Formal NEEDS_REVIEW drafts (both products AND company facts) are materialized ONLY after
+  // the full read finishes (`includeProducts === true`). Non-final segments stage rows and only
+  // publish read-only page previews & catalog metadata.
+  const factPending = args.includeProducts
+    ? buildMergedFactDrafts(allFactRows, allPageLayers, args.metrics)
+    : [];
   const productResult = args.includeProducts
     ? buildMergedProductDrafts(allProductRows, allPageLayers, args.metrics)
     : {
@@ -2166,13 +2279,15 @@ export function buildCatalogSegmentArtifacts(args: {
         conflicts: [],
       };
 
-  const pending = [...productResult.drafts, ...factPending];
+  const pending = args.includeProducts ? [...productResult.drafts, ...factPending] : [];
   const { chunks: citationChunks, drafts } = packCitationChunks(pending, args.runId, args.baseSeq);
 
   let stageChunk: CatalogStageChunk | undefined;
-  if (!args.includeProducts && extracted.productRows.length > 0) {
-    // Only stage page layers needed by verified product rows from this segment
-    const neededPages = new Set(extracted.productRows.filter((r) => !r.visual).map((r) => String(r.page)));
+  if (!args.includeProducts && (extracted.productRows.length > 0 || extracted.factRows.length > 0)) {
+    const neededPages = new Set([
+      ...extracted.productRows.filter((r) => !r.visual).map((r) => String(r.page)),
+      ...extracted.factRows.filter((r) => !r.visual).map((r) => String(r.page)),
+    ]);
     const stagedLayers: Record<string, string> = {};
     for (const pKey of neededPages) {
       if (extracted.pageLayers[pKey]) stagedLayers[pKey] = extracted.pageLayers[pKey]!;
@@ -2186,6 +2301,7 @@ export function buildCatalogSegmentArtifacts(args: {
         catalogStage: args.runId,
         segmentStart: args.segmentStart,
         productRows: extracted.productRows,
+        ...(extracted.factRows.length > 0 ? { factRows: extracted.factRows } : {}),
         ...(Object.keys(stagedLayers).length > 0 ? { pageLayers: stagedLayers } : {}),
       },
     };
@@ -2211,14 +2327,16 @@ export function readStageProductRows(chunks: readonly { meta: unknown }[], runId
 export function readStageCatalogData(
   chunks: readonly { meta: unknown }[],
   runId: string,
-): { productRows: CatalogProductRow[]; pageLayers: Record<string, string> } {
+): { productRows: CatalogProductRow[]; factRows: CatalogFactRow[]; pageLayers: Record<string, string> } {
   const rows: CatalogProductRow[] = [];
+  const factRows: CatalogFactRow[] = [];
   const pageLayers: Record<string, string> = {};
   for (const ch of chunks) {
     if (!ch.meta || typeof ch.meta !== 'object' || Array.isArray(ch.meta)) continue;
     const obj = ch.meta as {
       catalogStage?: unknown;
       productRows?: unknown;
+      factRows?: unknown;
       pageLayers?: unknown;
     };
     if (obj.catalogStage !== runId) continue;
@@ -2229,13 +2347,20 @@ export function readStageCatalogData(
         }
       }
     }
+    if (Array.isArray(obj.factRows)) {
+      for (const f of obj.factRows) {
+        if (f && typeof f === 'object' && typeof (f as CatalogFactRow).fact === 'string') {
+          factRows.push(f as CatalogFactRow);
+        }
+      }
+    }
     if (obj.pageLayers && typeof obj.pageLayers === 'object' && !Array.isArray(obj.pageLayers)) {
       for (const [k, v] of Object.entries(obj.pageLayers as Record<string, unknown>)) {
         if (typeof v === 'string') pageLayers[k] = v;
       }
     }
   }
-  return { productRows: rows, pageLayers };
+  return { productRows: rows, factRows, pageLayers };
 }
 
 /**

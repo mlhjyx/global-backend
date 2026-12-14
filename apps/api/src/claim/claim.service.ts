@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import type { ClaimStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
-import type { ClaimDocumentSourceState } from './dto/claim.dto';
+import type { ClaimDocumentSourceState, ClaimGroupDto } from './dto/claim.dto';
+import { ClaimDto } from './dto/claim.dto';
+import { extractProductSeriesInfo } from '../seller-knowledge/catalog-drafts';
 import { buildClaimApprovalProof } from './claim-verification';
 import {
   buildDocumentClaimApprovalProof,
@@ -34,6 +36,53 @@ interface LockedClaimForTransition {
   verifiedAt: Date | null;
   verificationMethod: string | null;
   verificationProof: unknown;
+}
+
+interface ParsedDocumentProvenance {
+  pageNumber: number | null;
+  sourceKind: string | null;
+  extractionSource: string | null;
+}
+
+function parseDocumentProvenanceUri(sourceUrl: string | null | undefined): ParsedDocumentProvenance {
+  if (!sourceUrl || !sourceUrl.startsWith('seller-document:')) {
+    return { pageNumber: null, sourceKind: null, extractionSource: null };
+  }
+  const hashIdx = sourceUrl.indexOf('#');
+  if (hashIdx < 0) {
+    return { pageNumber: null, sourceKind: null, extractionSource: null };
+  }
+  let pageNumber: number | null = null;
+  let sourceKind: string | null = null;
+  let extractionSource: string | null = null;
+  for (const part of sourceUrl.slice(hashIdx + 1).split(':')) {
+    if (/^p\d+$/u.test(part)) {
+      const parsed = Number.parseInt(part.slice(1), 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 1) pageNumber = parsed;
+    } else if (part.startsWith('src=')) {
+      sourceKind = part.slice(4) || null;
+    } else if (part.startsWith('via=')) {
+      extractionSource = part.slice(4) || null;
+    }
+  }
+  return { pageNumber, sourceKind, extractionSource };
+}
+
+function readStoredPageImagesSet(parsedMeta: unknown): ReadonlySet<number> {
+  if (!parsedMeta || typeof parsedMeta !== 'object' || Array.isArray(parsedMeta)) return new Set();
+  const raw = (parsedMeta as { storedPageImages?: unknown }).storedPageImages;
+  if (!Array.isArray(raw)) return new Set();
+  return new Set(raw.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1));
+}
+
+function isVisualDocumentSource(source: ClaimDocumentSourceState | null | undefined): boolean {
+  if (!source || source.status !== 'CURRENT') return false;
+  return (
+    source.sourceKind === 'vision_ocr' ||
+    source.sourceKind === 'ocr_force' ||
+    source.extractionSource === 'vision_transcribed' ||
+    source.extractionSource === 'ocr_transcribed'
+  );
 }
 
 @Injectable()
@@ -91,6 +140,26 @@ export class ClaimService {
       const batchedBindings = hasBatchDelegates
         ? await loadDocumentClaimBindingsInTransaction(tx, { workspaceId: ctx.workspaceId, companyId }, referencedClaims)
         : null;
+      const referencedDocIds = [
+        ...new Set(
+          references
+            .map((r) => r.documentId)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0),
+        ),
+      ];
+      const sellerDocs =
+        hasBatchDelegates && referencedDocIds.length > 0
+          ? await tx.sellerDocument.findMany({
+              where: { id: { in: referencedDocIds }, workspaceId: ctx.workspaceId, deletedAt: null },
+              select: { id: true, filename: true, parsedMeta: true },
+            })
+          : [];
+      const docMetaById = new Map(
+        sellerDocs.map((d) => [
+          d.id,
+          { filename: d.filename, storedPageImages: readStoredPageImagesSet(d.parsedMeta) },
+        ]),
+      );
       const out: Array<
         Omit<(typeof claims)[number], 'statement'> & {
           statement: string | null;
@@ -130,6 +199,39 @@ export class ClaimService {
         const revealSupersededExpiredAudit = status === 'EXPIRED' && retiredByReparseOnLiveDoc;
         const revealContent = sourceCurrent || revealSupersededExpiredAudit;
         const { statement: claimStatement, evidence: claimEvidence, ...rest } = claim;
+        let enrichedDocSource: ClaimDocumentSourceState;
+        if (sourceCurrent && reference.documentId) {
+          const docInfo = docMetaById.get(reference.documentId);
+          const primaryUrl = claimEvidence.find((e) => e.sourceUrl?.startsWith('seller-document:'))?.sourceUrl;
+          const prov = parseDocumentProvenanceUri(primaryUrl);
+          const series = extractProductSeriesInfo(claimStatement, claim.type);
+          const pageNumber = prov.pageNumber;
+          const pageImageAvailable =
+            pageNumber !== null && Boolean(docInfo?.storedPageImages.has(pageNumber));
+          enrichedDocSource = {
+            status: 'CURRENT',
+            documentId: reference.documentId,
+            parseRevision: binding.parseRevision,
+            documentFilename: docInfo?.filename ?? null,
+            pageNumber,
+            pages: pageNumber !== null ? [pageNumber] : [],
+            seriesKey: series.seriesKey,
+            seriesLabel: series.seriesLabel,
+            sourceKind: prov.sourceKind,
+            extractionSource: prov.extractionSource,
+            pageImageUrl:
+              pageNumber !== null
+                ? `/api/v1/seller-documents/${reference.documentId}/pages/${pageNumber}/image`
+                : null,
+            pageImageAvailable,
+          };
+        } else {
+          enrichedDocSource = {
+            status: 'UNAVAILABLE',
+            documentId: reference.documentId,
+            parseRevision: revealSupersededExpiredAudit ? reference.parseRevision : null,
+          };
+        }
         out.push({
           ...rest,
           // 来源失效/删除时不渲染历史全文、偏移或可能等于原句的 statement；重解析作废的未删文档草稿在 EXPIRED 审计视图保留正文。
@@ -145,15 +247,154 @@ export class ClaimService {
                 quotePrefix: null,
                 quoteSuffix: null,
               })),
-          documentSource: {
-            status: sourceCurrent ? 'CURRENT' : 'UNAVAILABLE',
-            documentId: reference.documentId,
-            parseRevision: binding?.parseRevision ?? (revealSupersededExpiredAudit ? reference.parseRevision : null),
-          },
+          documentSource: enrichedDocSource,
         });
       }
       return out;
     });
+  }
+
+  /**
+   * 按页或按产品系列聚合企业待审/全部事实，附带原页图引用与识图待核计数，供成组审核视图直接渲染。
+   */
+  async listGroupsForCompany(
+    ctx: RequestContext,
+    companyId: string,
+    groupBy: 'page' | 'series',
+    status?: string,
+  ): Promise<ClaimGroupDto[]> {
+    const rows = await this.listForCompany(ctx, companyId, status);
+    const dtos = rows.map(ClaimDto.from);
+    interface MutableGroup {
+      groupKey: string;
+      groupBy: 'page' | 'series';
+      label: string;
+      documentId: string | null;
+      documentFilename: string | null;
+      pages: Set<number>;
+      imageByPage: Map<number, { url: string; available: boolean }>;
+      visualCount: number;
+      claims: ClaimDto[];
+    }
+    const groups = new Map<string, MutableGroup>();
+    for (const dto of dtos) {
+      const ds = dto.documentSource;
+      const isCurrentDoc = ds?.status === 'CURRENT' && Boolean(ds.documentId);
+      let groupKey: string;
+      let label: string;
+      let documentId: string | null = null;
+      let documentFilename: string | null = null;
+      if (groupBy === 'page') {
+        if (isCurrentDoc && ds?.pageNumber != null) {
+          documentId = ds.documentId;
+          documentFilename = ds.documentFilename ?? null;
+          groupKey = `doc:${ds.documentId}:p${ds.pageNumber}`;
+          label = documentFilename ? `${documentFilename} · 第 ${ds.pageNumber} 页` : `第 ${ds.pageNumber} 页`;
+        } else if (isCurrentDoc) {
+          documentId = ds?.documentId ?? null;
+          documentFilename = ds?.documentFilename ?? null;
+          groupKey = `doc:${ds?.documentId}:unpaged`;
+          label = documentFilename ? `${documentFilename} · 未标注页码` : '文档事实（未标注页码）';
+        } else {
+          groupKey = 'non-document';
+          label = '官网 / 人工录入事实';
+        }
+      } else {
+        const series =
+          isCurrentDoc && ds?.seriesKey && ds.seriesLabel
+            ? { seriesKey: ds.seriesKey, seriesLabel: ds.seriesLabel }
+            : extractProductSeriesInfo(dto.statement, dto.type);
+        if (isCurrentDoc) {
+          documentId = ds?.documentId ?? null;
+          documentFilename = ds?.documentFilename ?? null;
+          groupKey = `doc:${ds?.documentId}:${series.seriesKey}`;
+          label = series.seriesLabel;
+        } else {
+          groupKey = `other:${series.seriesKey}`;
+          label = series.seriesLabel;
+        }
+      }
+      let bucket = groups.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          groupKey,
+          groupBy,
+          label,
+          documentId,
+          documentFilename,
+          pages: new Set<number>(),
+          imageByPage: new Map(),
+          visualCount: 0,
+          claims: [],
+        };
+        groups.set(groupKey, bucket);
+      }
+      if (isCurrentDoc && ds?.pageNumber != null) {
+        bucket.pages.add(ds.pageNumber);
+        if (ds.pageImageUrl) {
+          const prev = bucket.imageByPage.get(ds.pageNumber);
+          if (!prev || (!prev.available && ds.pageImageAvailable)) {
+            bucket.imageByPage.set(ds.pageNumber, {
+              url: ds.pageImageUrl,
+              available: ds.pageImageAvailable === true,
+            });
+          }
+        }
+      }
+      if (isVisualDocumentSource(ds)) {
+        bucket.visualCount += 1;
+      }
+      bucket.claims.push(dto);
+    }
+
+    const out: ClaimGroupDto[] = [];
+    for (const g of groups.values()) {
+      const sortedPages = [...g.pages].sort((a, b) => a - b);
+      // Prefer the first page that actually has a stored image; fall back to the first page number.
+      let primaryPage: number | null = sortedPages[0] ?? null;
+      let pageImageUrl: string | null = null;
+      let pageImageAvailable = false;
+      for (const p of sortedPages) {
+        const img = g.imageByPage.get(p);
+        if (img?.available) {
+          primaryPage = p;
+          pageImageUrl = img.url;
+          pageImageAvailable = true;
+          break;
+        }
+      }
+      if (!pageImageAvailable && primaryPage !== null) {
+        const fallbackImg = g.imageByPage.get(primaryPage);
+        pageImageUrl = fallbackImg?.url ?? null;
+      }
+      out.push({
+        groupKey: g.groupKey,
+        groupBy: g.groupBy,
+        label: g.label,
+        documentId: g.documentId,
+        documentFilename: g.documentFilename,
+        pageNumber: primaryPage,
+        pages: sortedPages,
+        pageImageUrl,
+        pageImageAvailable,
+        totalCount: g.claims.length,
+        visualCount: g.visualCount,
+        claims: g.claims,
+      });
+    }
+    out.sort((a, b) => {
+      if (a.documentId && !b.documentId) return -1;
+      if (!a.documentId && b.documentId) return 1;
+      if (groupBy === 'page') {
+        const docCmp = (a.documentFilename ?? '').localeCompare(b.documentFilename ?? '');
+        if (docCmp !== 0) return docCmp;
+        return (a.pageNumber ?? Number.MAX_SAFE_INTEGER) - (b.pageNumber ?? Number.MAX_SAFE_INTEGER);
+      }
+      const pCmp = (a.pageNumber ?? Number.MAX_SAFE_INTEGER) - (b.pageNumber ?? Number.MAX_SAFE_INTEGER);
+      if (pCmp !== 0) return pCmp;
+      return a.label.localeCompare(b.label);
+    });
+    return out;
   }
 
   /**

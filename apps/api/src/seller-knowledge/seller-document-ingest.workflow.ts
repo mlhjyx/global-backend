@@ -26,6 +26,8 @@ const QUEUED_RETRY_PATCH_ID = 'seller-document-queued-retry-v1';
 const DURABLE_RETRY_PATCH_ID = 'seller-document-durable-retry-v2';
 const FINALIZE_EXHAUSTED_PATCH_ID = 'seller-document-finalize-exhausted-v1';
 const TAIL_PAGES_PATCH_ID = 'seller-document-tail-pages-v1';
+const TRANSIENT_RECOVERY_PATCH_ID = 'seller-document-transient-recovery-v1';
+const DEFAULT_TRANSIENT_RECOVERY_SLEEP_SECONDS = 600;
 const MAX_QUEUED_RETRIES = 3; // 冻结旧历史的重试次数
 const MIN_RETRY_SLEEP_SECONDS = 5;
 const MAX_RETRY_SLEEP_SECONDS = 300; // 冻结旧历史的退避上限
@@ -62,6 +64,9 @@ export async function sellerDocumentIngestWorkflow(
       }
     }
   }
+  let hasTransientFailedPages = current.hasTransientFailedPages === true;
+  let transientRecoveryDelaySeconds = current.transientRecoveryDelaySeconds;
+  let expectedRunId = current.expectedRunId;
   if (
     current.outcome === 'ready' &&
     current.tailPagesPending === true &&
@@ -73,6 +78,9 @@ export async function sellerDocumentIngestWorkflow(
       let startPage = current.nextStartPage;
       while (startPage <= end) {
         const batch = await activities.processSellerDocumentTailPages({ ...input, startPage });
+        hasTransientFailedPages = batch.hasTransientFailedPages === true;
+        transientRecoveryDelaySeconds = batch.transientRecoveryDelaySeconds;
+        expectedRunId = batch.expectedRunId ?? expectedRunId;
         if (!batch.totalPages || batch.parsedPages < startPage || batch.parsedPages >= batch.totalPages) break;
         startPage = batch.parsedPages + 1;
       }
@@ -82,6 +90,23 @@ export async function sellerDocumentIngestWorkflow(
         startPage: current.nextStartPage,
         ...(typeof current.totalPages === 'number' ? { totalPages: current.totalPages } : {}),
       });
+  }
+  if (
+    current.outcome === 'ready' &&
+    hasTransientFailedPages &&
+    !input.isAutoRecovery &&
+    patched(TRANSIENT_RECOVERY_PATCH_ID)
+  ) {
+    const delaySeconds = Math.min(
+      Math.max(transientRecoveryDelaySeconds ?? DEFAULT_TRANSIENT_RECOVERY_SLEEP_SECONDS, 1),
+      3600,
+    );
+    await sleep(delaySeconds * 1000);
+    await activities.recoverTransientFailedPages({
+      ...input,
+      isAutoRecovery: true,
+      ...(expectedRunId ? { expectedRunId } : {}),
+    });
   }
   return current;
 }
