@@ -409,7 +409,7 @@ export function verifyAndRankSearchCandidates(
   for (const c of surviving) for (const m of c.effectiveModels) if (!m.isSeries) knownExactModels.add(m.compact);
 
   const namedProductPattern = plan.namedProduct
-    ? new RegExp(`(?<![A-Za-z0-9-])${plan.namedProduct}(?![A-Za-z0-9-])`, 'iu')
+    ? new RegExp(`(?<![A-Za-z0-9-])${plan.namedProduct.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![A-Za-z0-9-])`, 'iu')
     : null;
   const verified: Array<VerifiedSearchResult & { id: string; attributes: SellerDocumentAttribute[] }> = [];
   for (const cand of surviving) {
