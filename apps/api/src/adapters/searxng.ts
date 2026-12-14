@@ -63,10 +63,151 @@ export interface SearxResponse {
 }
 
 /**
- * 默认通用搜索必须在线的主力网页引擎，须与仓库模板 `infra/searxng/settings.yml`
- * 中启用的主力通用网页引擎保持一致；调用方显式传 `query.engines` 时以传入列表为准。
+ * 通用搜索默认兜底必须在线的主力网页引擎。
+ * 运行时优先读取环境变量 `SEARXNG_REQUIRED_GENERAL_ENGINES`（逗号分隔）；未配置时自动从
+ * `${SEARXNG_URL}/config` 获取实际启用的通用网页引擎（例如关闭 bing 后仅监测 yandex）；
+ * 仅在 `/config` 不可达或解析为空时回退到此默认值。调用方显式传 `query.engines` 时以传入列表为准。
  */
-export const SEARXNG_REQUIRED_GENERAL_ENGINES: readonly string[] = Object.freeze(['bing']);
+export const SEARXNG_REQUIRED_GENERAL_ENGINES: readonly string[] = Object.freeze(['yandex']);
+
+const REQUIRED_GENERAL_ENGINES_CACHE_TTL_MS = 60_000;
+const REQUIRED_GENERAL_ENGINES_ERROR_BACKOFF_MS = 10_000;
+const REQUIRED_GENERAL_ENGINES_FETCH_TIMEOUT_MS = 2_500;
+const NON_WEB_GENERAL_ENGINES: ReadonlySet<string> = new Set([
+  'crowdview',
+  'ddg definitions',
+  'encyclosearch',
+  'tineye',
+  'wikidata',
+  'wikimini',
+  'wikipedia',
+  'wolframalpha',
+]);
+
+interface CachedRequiredGeneralEngines {
+  readonly engines: readonly string[];
+  readonly expiresAtMs: number;
+  readonly isFallback: boolean;
+}
+
+const requiredGeneralEnginesCache = new Map<string, CachedRequiredGeneralEngines>();
+const requiredGeneralEnginesInflight = new Map<string, Promise<readonly string[]>>();
+
+export function resetSearxRequiredGeneralEnginesCacheForTests(): void {
+  requiredGeneralEnginesCache.clear();
+  requiredGeneralEnginesInflight.clear();
+}
+
+export function parseConfiguredRequiredGeneralEngines(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  const raw = env.SEARXNG_REQUIRED_GENERAL_ENGINES;
+  if (typeof raw !== 'string') return undefined;
+  const parsed: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(',')) {
+    const normalized = part.trim().toLowerCase();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    parsed.push(normalized);
+  }
+  return parsed.length > 0 ? Object.freeze(parsed) : undefined;
+}
+
+/**
+ * 从 SearXNG `/config` 响应中提取实际启用的通用网页搜索引擎。
+ * 排除 currency / translate / dictionaries / news / books / wikimedia 等非网页辅助引擎，
+ * 避免它们不参与普通查询却把 `required.length` 拉大、导致主力引擎熔断被静默漏报。
+ */
+export function extractEnabledGeneralWebEngines(configPayload: unknown): string[] {
+  if (!configPayload || typeof configPayload !== 'object') return [];
+  const engines = (configPayload as { engines?: unknown }).engines;
+  if (!Array.isArray(engines)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of engines) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as { name?: unknown; enabled?: unknown; categories?: unknown };
+    if (rec.enabled !== true || typeof rec.name !== 'string') continue;
+    const name = rec.name.trim().toLowerCase();
+    if (!name || seen.has(name) || NON_WEB_GENERAL_ENGINES.has(name)) continue;
+    if (!Array.isArray(rec.categories)) continue;
+    const cats = rec.categories
+      .filter((c): c is string => typeof c === 'string')
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean);
+    if (!cats.includes('general')) continue;
+    if (!cats.every((c) => c === 'general' || c === 'web')) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+export async function resolveSearxRequiredGeneralEngines(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly baseUrl?: string;
+  readonly signal?: AbortSignal;
+  readonly fetcher?: typeof fetch;
+  readonly now?: () => number;
+  readonly ttlMs?: number;
+} = {}): Promise<readonly string[]> {
+  const env = options.env ?? process.env;
+  const configured = parseConfiguredRequiredGeneralEngines(env);
+  if (configured) return configured;
+
+  const normalizedBase = (options.baseUrl ?? env.SEARXNG_URL ?? 'http://localhost:8081').replace(/\/+$/u, '');
+  const nowFn = options.now ?? Date.now;
+  const nowMs = nowFn();
+  const cached = requiredGeneralEnginesCache.get(normalizedBase);
+  if (cached && nowMs < cached.expiresAtMs) {
+    return cached.engines;
+  }
+
+  const inflight = requiredGeneralEnginesInflight.get(normalizedBase);
+  if (inflight) return inflight;
+
+  const fetcher = options.fetcher ?? fetch;
+  const ttlMs = options.ttlMs ?? REQUIRED_GENERAL_ENGINES_CACHE_TTL_MS;
+  const loadPromise = (async (): Promise<readonly string[]> => {
+    const timeout = AbortSignal.timeout(REQUIRED_GENERAL_ENGINES_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetcher(`${normalizedBase}/config`, {
+        signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => undefined);
+        throw new Error(`searxng /config ${res.status}`);
+      }
+      const payload = await res.json();
+      const discovered = extractEnabledGeneralWebEngines(payload);
+      if (discovered.length > 0) {
+        const frozen = Object.freeze(discovered);
+        requiredGeneralEnginesCache.set(normalizedBase, {
+          engines: frozen,
+          expiresAtMs: nowFn() + ttlMs,
+          isFallback: false,
+        });
+        return frozen;
+      }
+    } catch {
+      // Fallback safely below; never break search evaluation when /config is unavailable.
+    }
+    const fallback = cached && !cached.isFallback ? cached.engines : SEARXNG_REQUIRED_GENERAL_ENGINES;
+    requiredGeneralEnginesCache.set(normalizedBase, {
+      engines: fallback,
+      expiresAtMs: nowFn() + REQUIRED_GENERAL_ENGINES_ERROR_BACKOFF_MS,
+      isFallback: true,
+    });
+    return fallback;
+  })().finally(() => {
+    requiredGeneralEnginesInflight.delete(normalizedBase);
+  });
+
+  requiredGeneralEnginesInflight.set(normalizedBase, loadPromise);
+  return loadPromise;
+}
 
 export type SearxngUnavailableKind = 'suspended' | 'transient' | 'unavailable';
 
@@ -131,11 +272,17 @@ export function evaluateSearxRequiredEngines(
   query: Pick<SearxQuery, 'engines' | 'categories'>,
   resultCount: number,
   unresponsiveEngines: readonly SearxUnresponsiveEngine[],
+  requiredGeneralEngines?: readonly string[],
 ): void {
   if (unresponsiveEngines.length === 0) return;
+  if (!query.engines?.length && query.categories?.length && !query.categories.includes('general')) {
+    return;
+  }
   const required = query.engines?.length
     ? query.engines.map((e) => e.trim().toLowerCase()).filter(Boolean)
-    : SEARXNG_REQUIRED_GENERAL_ENGINES;
+    : (requiredGeneralEngines ?? parseConfiguredRequiredGeneralEngines() ?? SEARXNG_REQUIRED_GENERAL_ENGINES)
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean);
   if (required.length === 0) return;
   const byEngine = new Map<string, string>();
   for (const [eng, reason] of unresponsiveEngines) {
@@ -304,7 +451,11 @@ export async function searxSearch(
       const hasResults = results.some(result => typeof result?.url === 'string' && result.url.length > 0);
       finish(hasResults ? 'results' : unresponsiveEngines.length || !Array.isArray(json.results) ? 'error' : 'empty');
     }
-    evaluateSearxRequiredEngines(query, results.length, unresponsiveEngines);
+    const requiredGeneralEngines =
+      unresponsiveEngines.length > 0 && !query.engines?.length
+        ? await resolveSearxRequiredGeneralEngines({ signal })
+        : undefined;
+    evaluateSearxRequiredEngines(query, results.length, unresponsiveEngines, requiredGeneralEngines);
     if (!signal?.aborted) observeLookup?.('local');
     return {
       results,
@@ -386,7 +537,11 @@ export async function searxSearchPageNative(
       observeSearxEngines(json.results, unresponsiveEngines, serverTiming);
       finish(deduped.length ? 'results' : unresponsiveEngines.length ? 'error' : 'empty');
     }
-    evaluateSearxRequiredEngines(query, deduped.length, unresponsiveEngines);
+    const requiredGeneralEngines =
+      unresponsiveEngines.length > 0 && !query.engines?.length
+        ? await resolveSearxRequiredGeneralEngines()
+        : undefined;
+    evaluateSearxRequiredEngines(query, deduped.length, unresponsiveEngines, requiredGeneralEngines);
     return deduped;
   });
 }
