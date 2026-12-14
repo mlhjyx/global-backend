@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { hasValidDocumentClaimApprovalAudit, loadDocumentClaimBindingsInTransaction } from '../claim/document-claim-basis';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
-import { isExcludedUnderstandingPage, siteAuthority } from '../adapters/site-links';
+import { isExcludedUnderstandingPage } from '../adapters/site-links';
 import { hasReviewableWebsiteOfferingEvidence } from './website-claim-evidence';
 import { isNonManufacturingIndustry, suggestEquipmentIndustry } from './understanding-industry';
 import { compileMarketCountryAliases, extractWebsiteMarkets, type MarketEvidence } from './understanding-markets';
@@ -13,7 +13,16 @@ import {
 } from './seller-source-allowlist';
 import { evidenceBlocksEnabled } from '../adapters/page-evidence-blocks';
 import { HOME_DRAFT_SOURCE_PREFIX, WEBSITE_PROGRESS_SOURCE_PREFIX, draftEvidenceId } from './understanding-website-draft';
-import { readUnderstandingState, type UnderstandingState } from './understanding-state';
+import {
+  belongsToSite,
+  parseUnderstandingFailure,
+  readLatestDeepStageRun,
+  readUnderstandingState,
+  toDeepAnalysisProjection,
+  websiteAuthority,
+  type DeepAnalysisProjection,
+  type UnderstandingState,
+} from './understanding-state';
 
 /**
  * 理解预览（注册即建档第 1 步，2026-11-10）：读取理解状态和已落库的候选。
@@ -95,6 +104,7 @@ export interface UnderstandingPreview {
   status: string;
   state: UnderstandingState;
   failure: { stage: string; code: string } | null;
+  deepAnalysis?: DeepAnalysisProjection;
   partial?: true;
   pagesAnalyzed: number;
   websiteDraft?: {
@@ -138,31 +148,6 @@ function industryAliasMention(text: string, alias: string): boolean {
   }
   if (alias.length < 4) return false;
   return new RegExp(`(?<![\\p{Script=Latin}\\p{N}])${escapeRegExp(alias)}(?![\\p{Script=Latin}\\p{N}])`, 'u').test(text);
-}
-
-/** 官网主机与端口使用站内链接的归属规则；无法解析返回 null。 */
-function websiteAuthority(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  try {
-    return siteAuthority(new URL(raw));
-  } catch {
-    return null;
-  }
-}
-
-/** 溯源 URL 与当前官网同站才收；没有溯源（注册引导事实）保留。 */
-function belongsToSite(sourceUrl: string | null | undefined, authority: string | null): boolean {
-  if (!authority) return true;
-  if (!sourceUrl) return true;
-  return websiteAuthority(sourceUrl) === authority;
-}
-
-function parseFailure(lastError: string | null): { stage: string; code: string } | null {
-  if (!lastError) return null;
-  const index = lastError.indexOf(':');
-  return index <= 0
-    ? { stage: lastError, code: 'UNKNOWN' }
-    : { stage: lastError.slice(0, index), code: lastError.slice(index + 1) };
 }
 
 function toOption(node: {
@@ -228,8 +213,9 @@ export class UnderstandingPreviewService {
           });
         }
 
-        const [state, pageRows, taxonomy, offerings, claims] = await Promise.all([
+        const [state, latestDeep, pageRows, taxonomy, offerings, claims] = await Promise.all([
           readUnderstandingState(tx, company),
+          readLatestDeepStageRun(tx, company),
           tx.knowledgeSource.findMany({
             where: { companyId, type: 'website' },
             select: { uri: true },
@@ -243,8 +229,12 @@ export class UnderstandingPreviewService {
             take: 128,
           }),
           tx.claim.findMany({
-            // S1a：理解预览只呈现官网同站溯源；文档来源 Claim 显式排除，不伪装官网事实。
-            where: { companyId, status: { not: 'REVOKED' }, documentClaimEvidence: { none: {} } },
+            // S1a：理解预览只呈现官网同站有效溯源（排除已撤销及后台深度淘汰的 EXPIRED 草稿）；文档来源 Claim 显式排除。
+            where: {
+              companyId,
+              status: { in: ['NEEDS_REVIEW', 'APPROVED'] },
+              documentClaimEvidence: { none: {} },
+            },
             select: {
               evidence: { select: { sourceUrl: true, snippet: true }, take: 4 },
             },
@@ -308,7 +298,8 @@ export class UnderstandingPreviewService {
           summary: company.summary ?? null,
           status: company.status,
           state,
-          failure: parseFailure(company.understandingLastError),
+          failure: parseUnderstandingFailure(company.understandingLastError),
+          deepAnalysis: toDeepAnalysisProjection(latestDeep),
           ...(state === 'ready' && company.understandingPartial ? { partial: true } : {}),
           pagesAnalyzed,
           ...(websiteDraft ? { websiteDraft } : {}),

@@ -100,9 +100,10 @@ export class CompanyController {
   @RequireScopes('profile:write:formal')
   @HttpCode(202)
   @ApiOperation({
-    summary: '重试最近一次失败的企业官网理解',
+    summary: '启动或重试企业官网理解（支持更换官网；stage=deep 预留待两段式工作流开启后放开）',
     description:
-      '只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。',
+      '默认对 DRAFT 档案重新入队理解工作流；传入新 website 时可在 DRAFT/REVIEW 期更换官网并取消上一轮在途深度分析；' +
+      'stage=deep 为两段式后台深度重试预留字段，工作流未开启前返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。',
   })
   @ApiEnvelope(CompanyDto, { status: 202 })
   async retryUnderstanding(
@@ -111,7 +112,10 @@ export class CompanyController {
     @Body() dto: RetryUnderstandingDto,
   ): Promise<Enveloped<CompanyDto>> {
     const { company } = await asExecutionBudgetHttpBoundary(() =>
-      this.companies.retryUnderstanding(ctx, companyId, dto.attemptId),
+      this.companies.retryUnderstanding(ctx, companyId, dto.attemptId, {
+        stage: dto.stage,
+        website: dto.website,
+      }),
     );
     return envelope(CompanyDto.from(company));
   }
@@ -175,6 +179,37 @@ export class CompanyController {
         type: 'object',
         nullable: true,
         properties: { stage: { type: 'string' }, code: { type: 'string' } },
+      },
+      deepAnalysis: {
+        type: 'object',
+        required: ['state', 'startedAt', 'completedAt', 'partialPages', 'failure', 'delta'],
+        properties: {
+          state: {
+            type: 'string',
+            enum: ['not_started', 'running', 'ready', 'failed'],
+            description: '后台深度分析阶段状态（由 understanding_stage_run 与可配置深度看门狗折算）',
+          },
+          startedAt: { type: 'string', format: 'date-time', nullable: true },
+          completedAt: { type: 'string', format: 'date-time', nullable: true },
+          partialPages: { type: 'integer' },
+          failure: {
+            type: 'object',
+            nullable: true,
+            properties: { stage: { type: 'string' }, code: { type: 'string' } },
+          },
+          delta: {
+            type: 'object',
+            nullable: true,
+            properties: {
+              claimsAdded: { type: 'integer' },
+              claimsUpdated: { type: 'integer' },
+              claimsSuperseded: { type: 'integer' },
+              offeringsAdded: { type: 'integer' },
+              offeringsUpdated: { type: 'integer' },
+              offeringsRemoved: { type: 'integer' },
+            },
+          },
+        },
       },
       pagesAnalyzed: { type: 'integer' },
       websiteDraft: {

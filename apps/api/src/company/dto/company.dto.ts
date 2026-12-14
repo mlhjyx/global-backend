@@ -97,6 +97,15 @@ export class CompanyDto {
   })
   understanding?: 'started' | 'not_started';
 
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['running', 'ready', 'failed', null],
+    nullable: true,
+    description:
+      '后台深度分析阶段状态（由 understanding_stage_run 与深度看门狗折算；无同站深度任务或已取消时为 null）',
+  })
+  understandingDeepState?: 'running' | 'ready' | 'failed' | null;
+
   static from(
     c: {
       id: string;
@@ -114,6 +123,7 @@ export class CompanyDto {
       understandingLastError?: string | null;
       createdAt: Date;
       understanding?: 'started' | 'not_started';
+      understandingDeepState?: 'running' | 'ready' | 'failed' | null;
     },
   ): CompanyDto {
     return {
@@ -133,6 +143,7 @@ export class CompanyDto {
       understandingLastError: c.understandingLastError ?? null,
       createdAt: c.createdAt.toISOString(),
       ...(c.understanding === undefined ? {} : { understanding: c.understanding }),
+      ...(c.understandingDeepState === undefined ? {} : { understandingDeepState: c.understandingDeepState }),
     };
   }
 }

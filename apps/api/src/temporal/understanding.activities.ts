@@ -17,9 +17,21 @@ import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { evidenceBlocksEnabled, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
-import { persistVersionedWebsiteClaims } from '../company/website-claim-persistence';
+import {
+  persistVersionedWebsiteClaims,
+  replaceFastWebsiteArtifactsWithDeep,
+  type DeepReplacementOfferingPage,
+  type DeepReplacementProfile,
+  type WebsiteClaimPage,
+} from '../company/website-claim-persistence';
 import { classifySellerWebsiteChannel } from '../company/seller-source-allowlist';
-import { lockCompanyProfile } from '../company/understanding-state';
+import {
+  lockCompanyProfile,
+  markUnderstandingStageCompleted,
+  markUnderstandingStageFailedOrCancelled,
+  upsertUnderstandingStageRunStarted,
+  type DeepUnderstandingDelta,
+} from '../company/understanding-state';
 import {
   HOME_DRAFT_SOURCE_PREFIX,
   WEBSITE_PROGRESS_SOURCE_PREFIX,
@@ -253,7 +265,11 @@ export function createUnderstandingActivities(deps: {
   const requireCommand = (args: UnderstandingAuthorityInput & { website?: string }) =>
     readCustomerCommand(deps.prisma, args, 'CompanyProfileCreated');
 
-  const requireCurrentCommand = async (tx: Prisma.TransactionClient, args: UnderstandingAuthorityInput) => {
+  const requireCurrentCommand = async (
+    tx: Prisma.TransactionClient,
+    args: UnderstandingAuthorityInput & { website?: string },
+    options: { allowActive?: boolean; allowedStatuses?: readonly ('DRAFT' | 'ENRICHING' | 'REVIEW' | 'ACTIVE')[] } = {},
+  ) => {
     await lockCompanyProfile(tx, args.workspaceId, args.companyId);
     const latest = await tx.outboxEvent.findFirst({
       where: { workspaceId: args.workspaceId, aggregateId: args.companyId, eventType: 'CompanyProfileCreated' },
@@ -261,21 +277,33 @@ export function createUnderstandingActivities(deps: {
       select: { eventId: true },
     });
     const profile = await tx.companyProfile.findUnique({
-      where: { id: args.companyId }, select: { status: true, deletedAt: true, website: true },
+      where: { id: args.companyId },
+      select: { status: true, deletedAt: true, website: true },
     });
-    if (latest?.eventId !== args.commandId || !profile || profile.deletedAt || profile.status === 'ACTIVE' ||
-        ('website' in args && args.website !== profile.website)) {
+    const statusBlocked = options.allowedStatuses
+      ? !profile || !options.allowedStatuses.includes(profile.status)
+      : !options.allowActive && profile?.status === 'ACTIVE';
+    if (
+      latest?.eventId !== args.commandId ||
+      !profile ||
+      profile.deletedAt ||
+      statusBlocked ||
+      (args.website !== undefined && args.website !== profile.website)
+    ) {
       throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
     }
+    return profile;
   };
 
-  const withUnderstandingWrite = <T>(args: UnderstandingAuthorityInput, write: (tx: Prisma.TransactionClient) => Promise<T>) =>
-    args.evidenceVersion === 1
-      ? withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async tx => {
-        await requireCurrentCommand(tx, args);
-        return write(tx);
-      })
-      : deps.prisma.withWorkspace(args.workspaceId, write);
+  const withUnderstandingWrite = <T>(
+    args: UnderstandingAuthorityInput & { website?: string },
+    write: (tx: Prisma.TransactionClient, profile: { status: 'DRAFT' | 'ENRICHING' | 'REVIEW' | 'ACTIVE'; deletedAt: Date | null; website: string | null }) => Promise<T>,
+    options: { allowActive?: boolean; allowedStatuses?: readonly ('DRAFT' | 'ENRICHING' | 'REVIEW' | 'ACTIVE')[] } = {},
+  ) =>
+    withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
+      const profile = await requireCurrentCommand(tx, args, options);
+      return write(tx, profile);
+    });
 
   const withCompanyAttempt = async <T>(
     args: UnderstandingAuthorityInput & { website?: string },
@@ -603,11 +631,12 @@ export function createUnderstandingActivities(deps: {
     async setStatus(args: UnderstandingAuthorityInput & {
       status: 'ENRICHING' | 'REVIEW' | 'ACTIVE';
       partial?: boolean;
+      website?: string;
     }): Promise<void | 1> {
       const evidenceVersion = args.evidenceVersion ??
         (args.status === 'ENRICHING' && evidenceBlocksEnabled() ? 1 : undefined);
       await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
-        if (evidenceVersion === 1) await requireCurrentCommand(tx, args);
+        const profile = await requireCurrentCommand(tx, args);
         await tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
@@ -622,8 +651,182 @@ export function createUnderstandingActivities(deps: {
               : {}),
           },
         });
+        if (args.commandId && profile.website) {
+          if (args.status === 'ENRICHING') {
+            await upsertUnderstandingStageRunStarted(tx, {
+              workspaceId: args.workspaceId,
+              companyId: args.companyId,
+              commandId: args.commandId,
+              website: profile.website,
+              stage: 'fast',
+            });
+          } else if (args.status === 'REVIEW') {
+            await tx.understandingStageRun.updateMany({
+              where: {
+                workspaceId: args.workspaceId,
+                companyId: args.companyId,
+                commandId: args.commandId,
+                stage: 'fast',
+                state: 'running',
+              },
+              data: {
+                state: 'completed',
+                finishedAt: new Date(),
+              },
+            });
+          }
+        }
       });
       if (args.status === 'ENRICHING' && evidenceVersion === 1) return 1;
+    },
+
+    /**
+     * 两段式首屏落库出口：同一事务内完成 fast 阶段、置企业档案为 REVIEW，
+     * 并按 UNDERSTANDING_TWO_STAGE_ENABLED 决定是否预先写入 deep=running。
+     */
+    async completeFastUnderstandingStage(args: UnderstandingInput & {
+      partial?: boolean;
+      partialPages?: number;
+    }): Promise<{ runDeepStage: boolean }> {
+      const runDeepStage = process.env.UNDERSTANDING_TWO_STAGE_ENABLED !== 'off';
+      await withUnderstandingWrite(args, async (tx, profile) => {
+        const now = new Date();
+        await tx.companyProfile.update({
+          where: { id: args.companyId },
+          data: {
+            status: 'REVIEW',
+            version: { increment: 1 },
+            ...(args.partial !== undefined ? { understandingPartial: args.partial } : {}),
+          },
+        });
+        if (args.commandId && profile.website) {
+          await markUnderstandingStageCompleted(tx, {
+            workspaceId: args.workspaceId,
+            companyId: args.companyId,
+            commandId: args.commandId,
+            website: profile.website,
+            stage: 'fast',
+            partialPages: args.partialPages ?? 0,
+            finishedAt: now,
+          });
+          if (runDeepStage) {
+            await upsertUnderstandingStageRunStarted(tx, {
+              workspaceId: args.workspaceId,
+              companyId: args.companyId,
+              commandId: args.commandId,
+              website: profile.website,
+              stage: 'deep',
+              startedAt: now,
+            });
+          }
+        }
+      });
+      return { runDeepStage };
+    },
+
+    /**
+     * 两段式后台深度终稿原子落库：在 lockCompanyProfile + 命令代次锁下按 §3 保护人工动作并升级首屏草稿。
+     * 放行 REVIEW 与 ACTIVE 档案（不降级 ACTIVE）。
+     */
+    async persistDeepUnderstanding(args: UnderstandingInput & {
+      claimPages: WebsiteClaimPage[];
+      offeringPages: DeepReplacementOfferingPage[];
+      pageTexts?: { url: string; text: string }[];
+      processedClaimPageUrls?: string[];
+      processedOfferingPageUrls?: string[];
+      fastCommandId?: string;
+      mergeClaimsIntoOfferings?: boolean;
+      guided?: boolean;
+      profile?: DeepReplacementProfile | null;
+      model?: string;
+      partialPages?: number;
+    }): Promise<{ delta: DeepUnderstandingDelta; profileUpdated: boolean }> {
+      return withUnderstandingWrite(
+        args,
+        async (tx) => {
+          if (!args.commandId) {
+            throw ApplicationFailure.nonRetryable(
+              'CUSTOMER_COMMAND_BINDING_INVALID',
+              'CUSTOMER_COMMAND_BINDING_INVALID',
+            );
+          }
+          const result = await replaceFastWebsiteArtifactsWithDeep(tx, {
+            authority: {
+              workspaceId: args.workspaceId,
+              companyId: args.companyId,
+              commandId: args.commandId,
+              website: args.website,
+            },
+            claimPages: args.claimPages,
+            offeringPages: args.offeringPages,
+            pageTexts: args.pageTexts,
+            processedClaimPageUrls: args.processedClaimPageUrls,
+            processedOfferingPageUrls: args.processedOfferingPageUrls,
+            fastCommandId: args.fastCommandId,
+            mergeClaimsIntoOfferings: args.mergeClaimsIntoOfferings,
+            guided: args.guided,
+            profile: args.profile,
+            model: args.model,
+            partialPages: args.partialPages,
+            similarity: jaccard,
+            onConflict: async (claimId, rivalId, claimType) => {
+              await tx.knowledgeConflict.create({
+                data: {
+                  workspaceId: args.workspaceId,
+                  companyId: args.companyId,
+                  claimAId: rivalId,
+                  claimBId: claimId,
+                  claimType,
+                },
+              });
+              await tx.outboxEvent.create({
+                data: {
+                  workspaceId: args.workspaceId,
+                  eventType: 'KnowledgeConflictDetected',
+                  aggregateType: 'CompanyProfile',
+                  aggregateId: args.companyId,
+                  payload: { claimAId: rivalId, claimBId: claimId, type: claimType },
+                },
+              });
+            },
+          });
+          return { delta: result.delta, profileUpdated: result.profileUpdated };
+        },
+        { allowedStatuses: ['REVIEW', 'ACTIVE'] },
+      );
+    },
+
+    /**
+     * 两段式后台深度阶段失败/取消保底：仅更新 understanding_stage_run (stage='deep')，
+     * 绝不修改 company_profile.status、understandingFailedAt 或首屏数据。
+     */
+    async recordDeepUnderstandingFailure(args: UnderstandingInput & {
+      failure: UnderstandingFailure;
+      cancelled?: boolean;
+    }): Promise<void> {
+      const label = understandingFailureLabel(args.failure);
+      if (label === null) {
+        throw ApplicationFailure.nonRetryable(
+          'UNDERSTANDING_FAILURE_INVALID',
+          'UNDERSTANDING_FAILURE_INVALID',
+        );
+      }
+      await withUnderstandingWrite(
+        args,
+        async (tx, profile) => {
+          if (!args.commandId || !profile.website) return;
+          await markUnderstandingStageFailedOrCancelled(tx, {
+            workspaceId: args.workspaceId,
+            companyId: args.companyId,
+            commandId: args.commandId,
+            website: profile.website,
+            stage: 'deep',
+            cancelled: Boolean(args.cancelled || args.failure.errorType === 'CancelledFailure'),
+            errorCode: label,
+          });
+        },
+        { allowedStatuses: ['REVIEW', 'ACTIVE'] },
+      );
     },
 
     async persistWebsiteHomeDraft(args: UnderstandingInput & { page: CrawledPage }): Promise<boolean> {
@@ -675,8 +878,9 @@ export function createUnderstandingActivities(deps: {
       }
       // Reserve one connection for both authorization and the status write.
       await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
+        const profile = await requireCurrentCommand(tx, args);
+        const cancelled = args.failure.errorType === 'CancelledFailure';
         if (args.evidenceVersion === 1) {
-          await requireCurrentCommand(tx, args);
           const saved = await tx.knowledgeSource.findUnique({
             where: { companyId_ingestKey: { companyId: args.companyId, ingestKey: `${HOME_DRAFT_SOURCE_PREFIX}${args.commandId}` } },
             select: { id: true },
@@ -685,11 +889,22 @@ export function createUnderstandingActivities(deps: {
             await tx.companyProfile.update({
               where: { id: args.companyId },
               data: {
-                status: args.failure.errorType === 'CancelledFailure' ? 'DRAFT' : 'REVIEW',
+                status: cancelled ? 'DRAFT' : 'REVIEW',
                 understandingPartial: true, version: { increment: 1 },
                 understandingFailedAt: new Date(), understandingLastError: label,
               },
             });
+            if (args.commandId && profile.website) {
+              await markUnderstandingStageFailedOrCancelled(tx, {
+                workspaceId: args.workspaceId,
+                companyId: args.companyId,
+                commandId: args.commandId,
+                website: profile.website,
+                stage: 'fast',
+                cancelled,
+                errorCode: label,
+              });
+            }
             return;
           }
         }
@@ -703,6 +918,17 @@ export function createUnderstandingActivities(deps: {
             understandingPartial: false,
           },
         });
+        if (args.commandId && profile.website) {
+          await markUnderstandingStageFailedOrCancelled(tx, {
+            workspaceId: args.workspaceId,
+            companyId: args.companyId,
+            commandId: args.commandId,
+            website: profile.website,
+            stage: 'fast',
+            cancelled,
+            errorCode: label,
+          });
+        }
       });
     },
 

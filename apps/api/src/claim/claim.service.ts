@@ -14,6 +14,7 @@ import {
   buildProfileClaimDraftSpecs,
   synthesizeProfileClaimDrafts,
 } from './profile-claim-drafts';
+import { DEEP_UNDERSTANDING_SUPERSEDED_METHOD } from '../company/understanding-state';
 
 type ClaimTarget = 'APPROVED' | 'REVOKED';
 
@@ -42,7 +43,18 @@ export class ClaimService {
   listForCompany(ctx: RequestContext, companyId: string, status?: string) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const claims = await tx.claim.findMany({
-        where: { companyId, ...(status ? { status: status as never } : {}) },
+        where: {
+          companyId,
+          ...(status === 'EXPIRED'
+            ? { status: 'EXPIRED' as const }
+            : {
+                ...(status ? { status: status as never } : {}),
+                OR: [
+                  { verificationMethod: null },
+                  { verificationMethod: { not: DEEP_UNDERSTANDING_SUPERSEDED_METHOD } },
+                ],
+              }),
+        },
         orderBy: { createdAt: 'desc' },
         include: { evidence: true }, // 溯源：来源 URL + 原文片段
       });
