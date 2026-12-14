@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { observeDiscoveryActivity } from './discovery-call-observations';
@@ -1175,6 +1176,7 @@ export function createDiscoveryActivities(deps: {
           domain: true,
           sourceType: true,
           retentionDays: true,
+          accessMode: true,
           ...(captureDirectoryPages ? { crawlDelayMs: true } : {}),
           reviewStatus: true,
           allowedPurpose: true,
@@ -1205,7 +1207,7 @@ export function createDiscoveryActivities(deps: {
             }
           : {}),
       };
-      const blockedDomains = sourcePolicies
+      const blockedDomains = !enforceSourceSuspensions() ? [] : sourcePolicies
         .filter((policy) => policy.reviewStatus === 'SUSPENDED')
         .map((policy) => policy.domain);
       // Search overlap between a plan's queries is heavy: a site found by an earlier source
@@ -2685,7 +2687,7 @@ export function createDiscoveryActivities(deps: {
         };
 
       // DAT-011：SUSPENDED 域名黑名单（平台级 source_policy，富集侧同样遵守 —— 富集也会抓这些域名）
-      const suspended = new Set(
+      const suspended = new Set(!enforceSourceSuspensions() ? [] :
         (
           await deps.prisma.sourcePolicy.findMany({
             where: { reviewStatus: 'SUSPENDED' },

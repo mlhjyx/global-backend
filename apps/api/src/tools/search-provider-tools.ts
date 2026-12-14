@@ -1,3 +1,4 @@
+import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
 import type { SearchMarket } from '../discovery/search-localization';
 import { rememberSearchJudgeEvidence, searchJudgeSourceEnabled, type SearchJudgeSource } from './search-judge-snippets';
 import { consumerRetailReason } from '../discovery/streaming/retail-prefilter';
@@ -5,11 +6,7 @@ import { consumerRetailReason } from '../discovery/streaming/retail-prefilter';
  * serper.search / exa.search / google_places.search —— L0 实时多引擎搜索 ToolBroker 工具。
  *
  * 治理口径（与 deepseek-tools.ts 保持同一执行权威契约）：
- *  - sourcePolicy=none：三者均为固定官方主机的搜索/地点基础设施，非被抓取的标的站点；
- *  - personalData=false：serper.search 与 exa.search 仅输出 url + title 并丢弃个人主页 URL
- *    （与 searxng.search / deepseek.search 同口径）；google_places.search 仅输出企业地点
- *    placeId / name / websiteUri / countryCode，且 durableReplayResult 仅保留 placeId
- *    （遵循 Google Maps Platform Terms §3.2.3 / D4）；
+ *  - Google Places 两个工具都要求来源登记，回放包含已清洗的商家字段。
  *  - 缺 key 时诚实降级返回 degraded=true 空结果、costCents=0，绝不阻断离线/单测或其余源；
  *  - physicalWireObservation="before_each_wire"：每次物理出网前必触发 ctx.beforePhysicalWire。
  */
@@ -110,7 +107,7 @@ export interface GooglePlacesToolInput {
 
 export type GooglePlacesToolOutput = {
   retailFiltered?: number;
-  places: Array<{
+  places: Array<GooglePlaceDetails & {
     placeId: string;
     name?: string;
     websiteUri?: string;
@@ -151,7 +148,7 @@ function durableSearchHits(hits: readonly SearchProviderHit[], judgeSource?: Sea
 }
 
 function durablePlaceHits(places: readonly GooglePlaceHit[]): GooglePlacesToolOutput['places'] {
-  return places
+  const hits = places
     .flatMap((place): GooglePlacesToolOutput['places'] => {
       const placeId = place.placeId.trim();
       if (!placeId || placeId.length > PLACE_ID_MAX_CHARS || !isDurableText(placeId)) {
@@ -173,6 +170,7 @@ function durablePlaceHits(places: readonly GooglePlaceHit[]): GooglePlacesToolOu
       return [
         {
           placeId,
+          ...placeDetails(place),
           ...(name !== null ? { name } : {}),
           ...(websiteUri ? { websiteUri } : {}),
           ...(countryCode ? { countryCode } : {}),
@@ -180,6 +178,13 @@ function durablePlaceHits(places: readonly GooglePlaceHit[]): GooglePlacesToolOu
       ];
     })
     .slice(0, SEARCH_PROVIDER_MAX_RESULTS);
+  // Keep all companies within the 119 KiB projection limit. Drop optional
+  // review text before business details when a very large page is returned.
+  for (const key of ['reviews', 'address', 'websiteUri'] as const) {
+    if (Buffer.byteLength(JSON.stringify(hits)) <= 115 * 1024) break;
+    for (const hit of hits) delete hit[key];
+  }
+  return hits;
 }
 
 function normalizeQueryString(raw: unknown, code: string): string {
@@ -398,9 +403,11 @@ export function createGooglePlacesSearchTool(
     cost: { unit: 'request', estimatedCents: GOOGLE_PLACES_REQUEST_COST_CENTS, external: true },
     rateLimit: { rps: 5, concurrency: 5 },
     compliance: {
-      sourcePolicy: 'none',
+      sourcePolicy: 'required',
+      policyDomain: 'places.googleapis.com',
+      sourceKey: 'google_places',
       respectsRobots: false,
-      personalData: false,
+      personalData: true,
       allowedPurpose: ['discovery'],
       reversible: true,
       authRequired: true,
@@ -412,11 +419,8 @@ export function createGooglePlacesSearchTool(
       kind: "typed_projection",
       schema: CATALOG_RESULT_PROJECTION_SCHEMAS["google_places.search"],
     },
-    // D4 §3.2.3：Google Places 持久回放只保留 placeId（不跨缓存固化名称/网址/地址）。
-    durableReplayResult: (result) => ({
-      data: {
-        places: result.data.places.map((item) => ({ placeId: item.placeId })),
-      },
+    durableReplayResult: result => ({
+      data: { ...result.data, places: durablePlaceHits(result.data.places) },
       costCents: result.costCents,
       ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
     }),
@@ -487,7 +491,7 @@ export function createGooglePlacesDiscoverTool(
       policyDomain: 'places.googleapis.com',
       sourceKey: 'google_places',
       respectsRobots: false,
-      personalData: false,
+      personalData: true,
       allowedPurpose: ['discovery'],
       reversible: true,
       authRequired: true,
@@ -499,9 +503,8 @@ export function createGooglePlacesDiscoverTool(
       kind: "typed_projection",
       schema: CATALOG_RESULT_PROJECTION_SCHEMAS["google_places.discover"],
     },
-    // Google Maps Terms §3.2.3：持久回放仅保留 placeId，绝不长期缓存名称/网址/地址等 Places 内容。
-    durableReplayResult: (result) => ({
-      data: { places: result.data.places.map((item) => ({ placeId: item.placeId })), ...(result.data.retailFiltered ? { retailFiltered: result.data.retailFiltered } : {}) },
+    durableReplayResult: result => ({
+      data: { ...result.data, places: durablePlaceHits(result.data.places) },
       costCents: result.costCents,
       ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
     }),

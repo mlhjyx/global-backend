@@ -621,6 +621,7 @@ async function loadSourcePolicySnapshots(
       id: true,
       domain: true,
       reviewStatus: true,
+      accessMode: true,
       allowedPurpose: true,
       retentionDays: true,
       updatedAt: true,
@@ -630,6 +631,7 @@ async function loadSourcePolicySnapshots(
     id: row.id,
     domain: row.domain,
     reviewStatus: row.reviewStatus,
+    accessMode: row.accessMode,
     allowedPurpose: Array.isArray(row.allowedPurpose)
       ? row.allowedPurpose.filter((v): v is string => typeof v === 'string')
       : [],

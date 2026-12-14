@@ -37,7 +37,7 @@ export const MODEL_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   "seller_document.analyze": "seller-document-analyze/v1",
   "icp.design": "icp-design/v1",
   "discovery.query_plan": "icp-query-plan/v1",
-  "taxonomy.normalize": "taxonomy-code/v1",
+  "taxonomy.normalize": "taxonomy-code/v2",
   "taxonomy.refine_naics": "taxonomy-code/v1",
   "discovery.qualify_fit": "fit-judgment/v1",
   "discovery.quick_judge": "quick-judgment/v1",
@@ -678,6 +678,62 @@ const taxonomyDefinition: TypedProjectionDefinition<unknown, unknown> = {
       model: string;
     };
     return restoreModelResult(result, { code: result.data.code });
+  },
+};
+const taxonomyV2Definition: TypedProjectionDefinition<unknown, unknown> = {
+  schema: "taxonomy-code/v2",
+  jsonSchema: modelResultSchema(
+    objectSchema(
+      {
+        basis: stringSchema(240),
+        officialCode: { type: ["string", "null"], maxLength: 80 },
+        matchType: stringSchema(24, {
+          enum: ["exact", "ancestor", "sibling_or_similar", "none"],
+        }),
+        decision: stringSchema(24, {
+          enum: ["match", "no_applicable_code"],
+        }),
+        code: { type: ["string", "null"], maxLength: 80 },
+      },
+      ["basis", "officialCode", "matchType", "decision", "code"],
+    ),
+  ),
+  project(raw) {
+    const dataKeys = [
+      "basis",
+      "official_code",
+      "match_type",
+      "decision",
+      "code",
+    ] as const;
+    const result = readModelResult(raw, dataKeys, dataKeys);
+    return projectModelResultEnvelope(result, {
+      basis: field(result.data, "basis"),
+      officialCode: field(result.data, "official_code"),
+      matchType: field(result.data, "match_type"),
+      decision: field(result.data, "decision"),
+      code: field(result.data, "code"),
+    });
+  },
+  restore(projected) {
+    const result = projected as {
+      data: {
+        basis: string;
+        officialCode: string | null;
+        matchType: string;
+        decision: string;
+        code: string | null;
+      };
+      provider: string;
+      model: string;
+    };
+    return restoreModelResult(result, {
+      basis: result.data.basis,
+      official_code: result.data.officialCode,
+      match_type: result.data.matchType,
+      decision: result.data.decision,
+      code: result.data.code,
+    });
   },
 };
 const fitDefinition: TypedProjectionDefinition<unknown, unknown> = {
@@ -2582,6 +2638,7 @@ export const MODEL_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   icpDesignDefinition,
   queryPlanDefinition,
   taxonomyDefinition,
+  taxonomyV2Definition,
   fitDefinition,
   quickJudgeDefinition,
   companyDefinition,
