@@ -617,7 +617,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.sellerEvidence === 1 ? `:${PAGE_EVIDENCE_PARSER_VERSION}` : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}` +
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v3" : ""}${i.sellerEvidence === 1 ? `:${PAGE_EVIDENCE_PARSER_VERSION}` : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}` +
       (i.ukRegistrationEvidence ? ':uk-registration-v1' : ''),
     durableResultStrategy: {
       kind: "artifact_reference",
