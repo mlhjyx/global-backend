@@ -5,7 +5,7 @@ import { DISCOVERY_V3_JWT_CLAIM, parseDiscoveryV3TaskClaim } from './discovery-v
 import { RequestContext } from './request-context';
 import { isOutreachOutcomeServiceToken, OUTREACH_OUTCOME_ROLE } from './outreach-outcome-identity';
 import { DISCOVERY_RECONCILER_ROLE, isDiscoveryReconcilerToken } from './discovery-reconciler-identity';
-import { normalizeTokenRoles } from './scopes';
+import { DNC_READER_ROLE, normalizeTokenRoles } from './scopes';
 import {
   normalizeSubjectClaim,
   normalizeWorkspaceClaim,
@@ -171,6 +171,18 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
+      if (roles.includes(DNC_READER_ROLE) || payload.service_kind === 'outreach_send') {
+        const { iat, exp } = payload;
+        if (roles.length !== 1 || roles[0] !== DNC_READER_ROLE || payload.service_kind !== 'outreach_send' ||
+            signingAlgorithm !== 'RS256' || claim !== undefined ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId) ||
+            typeof iat !== 'number' || typeof exp !== 'number' || !Number.isSafeInteger(iat) ||
+            !Number.isSafeInteger(exp) || exp <= iat || exp - iat > 60 ||
+            iat > Math.floor(Date.now() / 1000) + this.clockSkewS) {
+          throw new Error('invalid outreach reader identity');
+        }
+        return { userId, workspaceId, roles };
+      }
       if (userId === DISCOVERY_RECONCILER_ROLE || roles.includes(DISCOVERY_RECONCILER_ROLE)) {
         if (roles.length !== 1 || roles[0] !== DISCOVERY_RECONCILER_ROLE || claim !== undefined ||
             !isDiscoveryReconcilerToken(payload, signingAlgorithm, this.clockSkewS)) {

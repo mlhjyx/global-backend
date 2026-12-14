@@ -17,6 +17,7 @@ import {
 } from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  companyMatchesSuppression,
   canonicalizeSuppressionValue,
   isWorkspaceSuppressionRevocable,
   WORKSPACE_CHANNEL_SUPPRESSION_TYPES,
@@ -289,6 +290,35 @@ export class OutreachDncService {
     @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE)
     private readonly platformWriter?: PrismaClient | null,
   ) {}
+
+  // Do not expose a company directory to the sender. Verify one approved
+  // identity and address, returning the same result for absent and changed rows.
+  async matchesBoundRecipient(workspaceId: string, email: string, binding: {
+    companyId: string; contactId: string; contactPointId: string; title?: string; department?: string;
+  }): Promise<boolean> {
+    const canonical = this.canonicalEmail(email);
+    const normalize = (value?: string | null) => (value ?? '').normalize('NFKC').trim().toLowerCase();
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const point = await tx.contactPoint.findFirst({
+        where: {
+          workspaceId, id: binding.contactPointId, type: 'email', status: 'VALID',
+          contactId: binding.contactId, contact: { workspaceId, companyId: binding.companyId,
+            company: { workspaceId, status: { not: 'SUPPRESSED' } } },
+        },
+        select: { value: true, contact: { select: { title: true, department: true,
+          company: { select: { name: true, domain: true } } } } },
+      });
+      if (!point || canonicalizeSuppressionValue('email', point.value) !== canonical ||
+          (binding.title && normalize(binding.title) !== normalize(point.contact.title)) ||
+          (binding.department && normalize(binding.department) !== normalize(point.contact.department))) return false;
+      const rules = await tx.suppressionRecord.findMany({
+        where: { workspaceId, revokedAt: null, type: { in: ['domain', 'company_name'] } },
+        select: { type: true, value: true },
+      });
+      return !companyMatchesSuppression(rules, point.contact.company) &&
+        !rules.some(row => row.type === 'domain' && normalize(row.value) === canonical.split('@')[1]);
+    });
+  }
 
   canonicalEmail(raw: unknown): string {
     if (typeof raw !== 'string') {
