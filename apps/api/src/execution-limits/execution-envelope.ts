@@ -166,8 +166,8 @@ export const L2_CONTACT_SOURCE_TIMEOUT_MS = 90_000;
 // One Redis admission window for optional rendering, shared across a source’s pages.
 export const L2_CONTACT_RENDER_BUDGET_MS = 30_000;
 export const L2_CONTACT_SOURCE_WALL_MS = 180_000;
-// N2M: 当 PERSON_CONTACT_MODEL_EXTRACT_ENABLED=1 开启时，为 public_web / decision_maker 放宽单源时钟
-// （单公司最多 10 块 / 并发 2 = 最多 5 波次；开关关闭态维持 90_000 / 180_000 不变）。
+// B2-2 / N2M: decision_maker 已定型首选 gpt-6.2-sol（单页首尝试 90s / 总时限 120s，最多 4 页并行抽取），
+// 或开启 PERSON_CONTACT_MODEL_EXTRACT_ENABLED 时，放宽单源时钟至 150_000 / 210_000 以覆盖单页最长耗时加抓取时间。
 export const L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS = 150_000;
 export const L2_CONTACT_SOURCE_MODEL_WALL_MS = 210_000;
 export const L2_CONTACT_MODEL_CONCURRENCY = 4;
@@ -175,6 +175,7 @@ export const L2_CONTACT_MODEL_CONCURRENCY = 4;
 export const MAX_CONTACT_DISCOVERY_ADAPTERS = 7 as const;
 export const MAX_CONTACTS_PER_DISCOVERY_ADAPTER = 25 as const;
 export const MAX_DECISION_MAKER_PAGES = 4 as const;
+export const DECISION_MAKER_EXTRACT_CONCURRENCY = 4 as const;
 /** public_web 联系人路径：首页之外最多再抓的 contact/impressum/about 页数。 */
 export const MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES = 4 as const; // A1：法律页固定路径变体需要多个槽位（/impressum, /kontakt, /impressum/, …）
 /** social_presence 索引层：每家最多发出的社媒 dork 数（buildSocialDorks 上限）。 */

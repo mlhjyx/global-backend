@@ -5,16 +5,21 @@ import {
   withContactRenderBudget,
 } from '../../execution-limits/contact-source-clock';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
-import { collectWebsitePersonalEmails, matchWebsiteMailboxWithTier } from './website-mailbox';
+import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
+import { isBusinessRoleMailbox, classifyContactEmail } from '../contact-classifier';
+import type { CompanyChannelInput } from '../company-contact-channel';
+import { collectWebsitePersonalEmails } from './website-mailbox';
+import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
 import {
   ExtractedPerson,
+  type ExtractedWebsitePageMetadata,
   extractPeopleFromPage,
   looksLikeOrganizationName,
 } from './contact-extraction';
-import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
+import { classifyContactBuyingRole, prioritizeBuyingCommitteeContacts } from '../../enrichment/buying-committee';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, rankLegalPageLinks } from '../impressum/find-legal-pages';
 import {
@@ -73,18 +78,21 @@ import {
   type BreakerDomainBlockReason,
 } from '../source-domain-health';
 import {
+  type CompanyProcurementEvidenceInput,
   ContactDiscoveryAdapter,
   ContactDiscoveryContext,
   ContactDiscoveryResult,
   ExecutionContext,
 } from '../provider-contract';
 import {
+  DECISION_MAKER_EXTRACT_CONCURRENCY,
   MAX_CONTACTS_PER_DISCOVERY_ADAPTER,
   MAX_DECISION_MAKER_PAGES,
 } from '../execution-envelope';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import {
+  peoplePageText,
   fixedPathsForCompany,
   probeGuessedPeoplePageHttpFirst,
   probeSitemapPeopleUrls,
@@ -137,6 +145,7 @@ function peopleNavigation(
   baseUrl: string,
   companyDomain?: string,
   verifiedOrigins?: readonly string[],
+  targetRoles?: readonly string[],
 ) {
   const base = new URL(baseUrl);
   const anchorsByKey = new Map<string, { url: string; w: number }>();
@@ -169,14 +178,14 @@ function peopleNavigation(
         : url.hostname.replace(/^www\./, '') === base.hostname.replace(/^www\./, '');
       if (!admitted) continue;
       url.hash = '';
-      url.search = '';
+      if (!/^\?lang=[a-z]{2}(?:-[a-z]{2})?$/iu.test(url.search)) url.search = '';
       const href = url.toString();
       const key = href.replace(/\/$/, '');
       if (!key || key === baseUrl.replace(/\/$/, '')) continue;
       // 同一页的两种写法都出现时优先带尾斜杠的形态（Map 保持首次出现的顺序）。
       const existing = anchorsByKey.get(key);
       const label = bounded.slice(end + 1, end + 321).split(/<\/a\s*>|<a\s/iu, 1)[0]!.replace(/<[^>]*>/gu, ' ');
-      const w = scorePeoplePageUrl(href, label);
+      const w = scorePeoplePageUrl(href, label, targetRoles);
       const preferred = existing && (!href.endsWith('/') || existing.url.endsWith('/')) ? existing.url : href;
       anchorsByKey.set(key, { url: preferred, w: Math.max(existing?.w ?? 0, w) });
     } catch {
@@ -198,24 +207,62 @@ export function sameRegistrableHost(a: string, b: string): boolean {
   return tail(a) === tail(b);
 }
 
-/** 人物页优先级打分（纯函数，可测）：Impressum > 管理层 > 团队 > 关于 > 联系。0 = 非人物页。 */
-export function scorePeoplePageUrl(url: string, label = ''): number {
+/** 人物页优先级打分（纯函数，可测）：岗位与组织图优先，0 表示无人物页信号。 */
+export function scorePeoplePageUrl(url: string, label = '', targetRoles: readonly string[] = []): number {
   if (isStatutoryDisclosurePageUrl(url)) return 100;
+  let parsed: URL;
   let segments: string[];
   try {
-    segments = new URL(url, 'https://company.invalid').pathname.split('/').filter(Boolean).map(segment =>
-      decodeURIComponent(segment).replace(/\.(?:html?|php|aspx?)$/iu, '').replace(/[-_]+/gu, ' ').toLowerCase());
+    parsed = new URL(url, 'https://company.invalid');
+    segments = parsed.pathname.split('/').filter(Boolean).map((segment) =>
+      decodeURIComponent(segment)
+        .replace(/\.(?:html?|php|aspx?)$/iu, '')
+        .replace(/([a-z\p{Ll}])([A-Z\p{Lu}])/gu, '$1 $2')
+        .replace(/[-_]+/gu, ' ')
+        .toLowerCase(),
+    );
   } catch { return 0; }
   if (segments.some(segment => /^(?:products?|product categor(?:y|ies)|catalog(?:ue)?|collections?|shop|services?|industries|careers?|privacy)$/u.test(segment))) return 0;
   const texts = [segments.at(-1) ?? '', label.replace(/\s+/gu, ' ').trim()];
-  return PEOPLE_PATTERNS.find(({ re }) => texts.some(text => re.test(text)))?.w ?? 0;
+  const procurement = /^(?:(?:for |our |potential )?suppliers?|supplier (?:portal|contact|information)|lieferanten(?:portal|information)?|einkauf|purchasing|procurement|acquisti|fornitori)$/iu;
+  if (texts.some(t => procurement.test(t))) {
+    return !targetRoles.length || targetRoles.some(t => classifyContactBuyingRole(t).department === 'procurement' ||
+      /procurement|purchas|sourcing|采购/iu.test(t)) ? 110 : 86;
+  }
+  if (texts.some(t => /\b(?:org(?:ani[sz]ation(?:al)?)?\s*chart|organigramm\p{L}*)\b|组织图|組織図/iu.test(t))) return 105;
+  if (texts.some(t => /^(?:contact info(?:rmation)?|contacts|contact persons?|yhteyshenkil[öo]t)$/iu.test(t))) return 81;
+  if (texts.some(t => /^(?:operations|operating|supply chain)$/iu.test(t))) {
+    const hasContactOrCompanyParent = segments.slice(0, -1).some((s) =>
+      /^(?:contact(?:s| us)?|kontakt|contatti|contacto|contato|team|people|company|about(?: us)?|unternehmen|azienda)$/iu.test(s),
+    );
+    const wantsOps = targetRoles.some((t) => {
+      const dept = classifyContactBuyingRole(t).department;
+      return dept === 'procurement' || dept === 'operations' || dept === 'engineering' ||
+        /operation|supply|purchas|procure|manufactur|采购|生产|运营/iu.test(t);
+    });
+    return wantsOps || hasContactOrCompanyParent ? 81 : 0;
+  }
+  if (texts.some(t => /^(?:engineering|technical (?:team|contacts?))$/iu.test(t)) &&
+      targetRoles.some(t => /engineering|technical|技术/iu.test(t))) return 106;
+  const base = PEOPLE_PATTERNS.find(({ re }) => texts.some(text => re.test(text)))?.w ?? 0;
+  if (base) return base;
+  const isEnglishSwitch =
+    parsed.searchParams.get('lang')?.toLowerCase() === 'en' ||
+    /\/en\/?$/iu.test(parsed.pathname);
+  return /^(?:en|english)$/iu.test(texts[1]!) && isEnglishSwitch ? 45 : 0;
 }
 
 
 export interface DecisionMakerContact {
+  pageBinding?: import('../provider-contract').WebsitePageBinding;
+  affiliationStatus?: import('../contact-provenance').ContactAffiliationStatus;
+  sourcePublishedAt?: string;
+  appointedOn?: string;
+  modelSource?: ExtractedPerson;
   fullName: string;
   title?: string;
   email?: string;
+  additionalEmails?: readonly string[];
   emailSourcePage?: string;
   phone?: string;
   phoneType?: ContactPhoneType;
@@ -318,6 +365,8 @@ export class DecisionMakerProvider {
         claimedPhoneE164s: Set<string>;
         claimedChannelKeys: Set<string>;
         publishedNumbers: PublishedNumberWriteInput[];
+        companyChannels?: CompanyChannelInput[];
+        companyEvidence?: CompanyProcurementEvidenceInput[];
         diagnostics: Record<string, number>;
       };
     },
@@ -419,6 +468,7 @@ export class DecisionMakerProvider {
         domainHealth,
         notifyBlocked,
         beforePhysicalWire,
+        sellerContext?.target_roles,
       );
       if (domainHealth.isDomainBlocked(company.domain) && !hasPeopleText(selection.homeText)) return [];
     } else {
@@ -540,10 +590,57 @@ export class DecisionMakerProvider {
       return outcome;
     };
 
-    // 2) 逐页抓取 + LLM 抽取分类，按人名去重合并
+    // 2) 礼貌顺序抓页 + 并行 LLM 抽取（最多 4 页、并发 <= DECISION_MAKER_EXTRACT_CONCURRENCY），
+    // 按原页序确定性合流；单源超时触发时保留已完成页面的全部结果。
     const observations: DecisionMakerContact[] = [];
+    const pagesToProcess = selection.pages.slice(0, MAX_DECISION_MAKER_PAGES);
+    interface CompletedPageSlot {
+      readonly observations: DecisionMakerContact[];
+      readonly publishedNumbers: PublishedNumberWriteInput[];
+      readonly companyChannels: CompanyChannelInput[];
+      readonly companyEvidence: CompanyProcurementEvidenceInput[];
+    }
+    const completedSlots = new Array<CompletedPageSlot | undefined>(pagesToProcess.length);
+    const pendingExtractTasks: Promise<void>[] = [];
+    let activeExtractCount = 0;
+    const extractWaiters: Array<() => void> = [];
+    const acquireExtractSlot = async (): Promise<void> => {
+      if (activeExtractCount < DECISION_MAKER_EXTRACT_CONCURRENCY) {
+        activeExtractCount += 1;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        extractWaiters.push(resolve);
+      });
+      activeExtractCount += 1;
+    };
+    const releaseExtractSlot = (): void => {
+      activeExtractCount = Math.max(0, activeExtractCount - 1);
+      const next = extractWaiters.shift();
+      if (next) next();
+    };
+    let fatalError: unknown = undefined;
+
+    const launchPageTask = (work: () => Promise<void>): void => {
+      const task = (async () => {
+        await acquireExtractSlot();
+        try {
+          if (ctx.signal?.aborted) return;
+          await work();
+        } catch (err) {
+          if (!isContactSourceTimeout(err, ctx.signal)) {
+            fatalError ??= err;
+          }
+        } finally {
+          releaseExtractSlot();
+        }
+      })();
+      pendingExtractTasks.push(task);
+    };
+
     try {
-      for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
+      for (let pageIndex = 0; pageIndex < pagesToProcess.length; pageIndex += 1) {
+        const page = pagesToProcess[pageIndex]!;
         if (ctx.signal?.aborted || domainHealth.isDomainBlocked(company.domain)) break;
         let robotsAllowed = false;
         try {
@@ -566,34 +663,50 @@ export class DecisionMakerProvider {
             );
             if (domainHealth.isDomainBlocked(company.domain)) break;
             if (disclosure) {
-              const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
-                .map((entry) => {
-                  const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
-                  return {
-                    full_name: entry.name,
-                    title: entry.role,
-                    seniority: roleCls.seniority,
-                    buying_role: roleCls.buyingRole,
-                    is_target_role: roleCls.isTargetRole,
-                  };
-                });
-              const disclosureOutcome = await runPagePersonModel(
-                disclosure.html,
-                disclosure.url,
-                'impressum',
-                statutory.length,
-              );
-              this.collectPeople(
-                observations,
-                statutory,
-                disclosure.url,
-                disclosure.html,
-                company,
-                STATUTORY_PARSER_VERSION,
-                disclosure.html,
-                verifiedOriginsOpt,
-                disclosureOutcome,
-              );
+              const slotIdx = pageIndex;
+              launchPageTask(async () => {
+                const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
+                  .map((entry) => {
+                    const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
+                    return {
+                      full_name: entry.name,
+                      title: entry.role,
+                      seniority: roleCls.seniority,
+                      buying_role: roleCls.buyingRole,
+                      is_target_role: roleCls.isTargetRole,
+                    };
+                  });
+                const disclosureOutcome = await runPagePersonModel(
+                  disclosure.html,
+                  disclosure.url,
+                  'impressum',
+                  statutory.length,
+                );
+                const slotObs: DecisionMakerContact[] = [];
+                const slotPublished: PublishedNumberWriteInput[] = [];
+                const slotChannels: CompanyChannelInput[] = [];
+                const slotEvidence: CompanyProcurementEvidenceInput[] = [];
+                this.collectPeople(
+                  slotObs,
+                  statutory,
+                  disclosure.url,
+                  disclosure.html,
+                  company,
+                  STATUTORY_PARSER_VERSION,
+                  disclosure.html,
+                  verifiedOriginsOpt,
+                  disclosureOutcome,
+                  sellerContext?.personModelCollector ? slotPublished : undefined,
+                  sellerContext?.personModelCollector ? slotChannels : undefined,
+                  sellerContext?.personModelCollector ? slotEvidence : undefined,
+                );
+                completedSlots[slotIdx] = {
+                  observations: slotObs,
+                  publishedNumbers: slotPublished,
+                  companyChannels: slotChannels,
+                  companyEvidence: slotEvidence,
+                };
+              });
             }
           }
           continue;
@@ -610,40 +723,82 @@ export class DecisionMakerProvider {
         if (fetched?.blocked || domainHealth.isDomainBlocked(company.domain)) break;
         if (!fetched || !hasPeopleText(fetched.text)) continue;
 
-        const people = await this.extract(page.url, fetched.text, ctx, sellerContext, company);
+        const sourceUrl = fetched.finalUrl ?? page.url;
+        const diagnostics = sellerContext?.personModelCollector?.diagnostics;
+        if (diagnostics && fetched.truncatedChars) {
+          diagnostics.people_text_truncated_chars = (diagnostics.people_text_truncated_chars ?? 0) + fetched.truncatedChars;
+          diagnostics.people_text_next_offset = fetched.nextOffset ?? fetched.text.length;
+        }
+        const slotIdx = pageIndex;
         const subpageKind = /\/(?:contact(?:-us)?|kontakt|contacto|contato|contatti|nous-contacter|iletisim)(?:\/|$|[.?#])/iu.test(
-          page.url,
+          sourceUrl,
         )
           ? 'contact_page'
           : 'team_page';
-        const pageOutcome = await runPagePersonModel(
-          fetched.html,
-          page.url,
-          subpageKind,
-          people.length,
-        );
-        this.collectPeople(
-          observations,
-          people,
-          page.url,
-          fetched.text,
-          company,
-          PARSER_VERSION,
-          fetched.html,
-          verifiedOriginsOpt,
-          pageOutcome,
-        );
+        launchPageTask(async () => {
+          let pageMeta: ExtractedWebsitePageMetadata | undefined;
+          const people = await this.extract(sourceUrl, fetched.text, ctx, sellerContext, company, (meta) => {
+            pageMeta = meta;
+          });
+          if (ctx.signal?.aborted && people.length === 0) return;
+          const pageOutcome = await runPagePersonModel(
+            fetched.html,
+            sourceUrl,
+            subpageKind,
+            people.length,
+          );
+          const slotObs: DecisionMakerContact[] = [];
+          const slotPublished: PublishedNumberWriteInput[] = [];
+          const slotChannels: CompanyChannelInput[] = [];
+          const slotEvidence: CompanyProcurementEvidenceInput[] = [];
+          this.collectPeople(
+            slotObs,
+            people,
+            sourceUrl,
+            fetched.text,
+            company,
+            PARSER_VERSION,
+            fetched.html,
+            verifiedOriginsOpt,
+            pageOutcome,
+            sellerContext?.personModelCollector ? slotPublished : undefined,
+            sellerContext?.personModelCollector ? slotChannels : undefined,
+            sellerContext?.personModelCollector ? slotEvidence : undefined,
+            pageMeta,
+          );
+          completedSlots[slotIdx] = {
+            observations: slotObs,
+            publishedNumbers: slotPublished,
+            companyChannels: slotChannels,
+            companyEvidence: slotEvidence,
+          };
+        });
       }
     } catch (error) {
-      if (!isContactSourceTimeout(error, ctx.signal)) throw error;
+      if (!isContactSourceTimeout(error, ctx.signal)) {
+        fatalError ??= error;
+      }
+    } finally {
+      if (pendingExtractTasks.length > 0) {
+        await Promise.allSettled(pendingExtractTasks);
+      }
+      for (const slot of completedSlots) {
+        if (!slot) continue;
+        observations.push(...slot.observations);
+        if (sellerContext?.personModelCollector) {
+          sellerContext.personModelCollector.publishedNumbers.push(...slot.publishedNumbers);
+          sellerContext.personModelCollector.companyChannels?.push(...slot.companyChannels);
+          sellerContext.personModelCollector.companyEvidence?.push(...slot.companyEvidence);
+        }
+      }
     }
+    if (fatalError !== undefined) throw fatalError;
     // 2b) 兜底：小站把团队/决策人直接铺在首页（M5：jaeckel-ohg.de 的 geschäftsführende
     // Gesellschafter 只在首页团队区块出现，Impressum 反倒没有具名人）。选定的人物页
     // 一个人都没抽到时，抽取已抓到的首页文本本身。
     const homeText = selection.homeText;
     if (!ctx.signal?.aborted && observations.length === 0 && hasPeopleText(homeText)) {
-      const pageText = homeText.slice(0, 30_000);
-      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
+
       const resolvedHomeHtml =
         selection.homeHtml ??
         (liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain)
@@ -657,6 +812,12 @@ export class DecisionMakerProvider {
               notifyBlocked,
             )
           : undefined);
+      const pageText = resolvedHomeHtml
+        ? peoplePageText(resolvedHomeHtml, selection.homeUrl, homeText).text : homeText.slice(0, 30_000);
+      let homeMeta: ExtractedWebsitePageMetadata | undefined;
+      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company, (meta) => {
+        homeMeta = meta;
+      });
       const homeOutcome = await runPagePersonModel(
         resolvedHomeHtml ?? undefined,
         selection.homeUrl,
@@ -673,12 +834,25 @@ export class DecisionMakerProvider {
         resolvedHomeHtml ?? undefined,
         verifiedOriginsOpt,
         homeOutcome,
+        sellerContext?.personModelCollector?.publishedNumbers,
+        sellerContext?.personModelCollector?.companyChannels,
+        sellerContext?.personModelCollector?.companyEvidence,
+        homeMeta,
       );
     }
     this.log(
       `✓ ${company.domain}: ${observations.length} named observations (${observations.filter((p) => p.isTargetRole).length} target-role)`,
     );
-    return observations.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
+    const ordered = prioritizeBuyingCommitteeContacts(observations);
+    const seen = new Set<string>();
+    return ordered.sort((a, b) => Number(b.affiliationStatus === 'CURRENT') - Number(a.affiliationStatus === 'CURRENT'))
+      .filter(p => {
+        const key = JSON.stringify([p.sourcePage, p.pageBinding?.block, normEvalName(p.fullName), p.title,
+          p.email, p.phone, p.phoneExt, p.whatsapp, p.linkedin, p.xing, p.additionalPhones, p.additionalPoints]);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
   }
 
   /** 保留每一页的独立观测。身份判定在持久化事务内执行。 */
@@ -692,13 +866,14 @@ export class DecisionMakerProvider {
     html?: string,
     verifiedOrigins?: readonly string[],
     pageOutcome?: PageContactExtractionOutcome,
+    published?: PublishedNumberWriteInput[],
+    companyChannels?: CompanyChannelInput[],
+    companyEvidence?: CompanyProcurementEvidenceInput[],
+    pageMeta?: ExtractedWebsitePageMetadata,
   ): void {
-    const contentHash = createHash('sha256').update(text).digest('hex');
+    const pagePeople: DecisionMakerContact[] = [];
+    const contentHash = createHash('sha256').update(html || text).digest('hex');
 
-    // N2M 红线（取舍 #1/#3）：
-    //  1) 彻底废弃 `deepseek-flash` 纯文本 `p.phone` 与规则 `domCards` 电话/IM 直写；
-    //  2) 人员电话、分机、WhatsApp 与 IM 100% 仅从 `pageOutcome.people`（经模型识别 + R0–R5 核对）挂载；
-    //  3) 使用 Unicode-safe `normEvalName` 与 `hasInPagePersonChannelConflict` 防同名不同人页内强并。
     const outcomeCards: readonly StructuredPersonCard[] = pageOutcome?.people ?? [];
     const cardsByName = new Map<string, Array<{ readonly idx: number; readonly card: StructuredPersonCard }>>();
     for (let idx = 0; idx < outcomeCards.length; idx += 1) {
@@ -721,50 +896,42 @@ export class DecisionMakerProvider {
       html,
       verifiedOrigins,
     );
-    const claims = people.map((person) => {
-      const published = person.email?.trim().toLowerCase();
-      if (published && addresses.includes(published)) {
-        return { email: published, tier: 0 as const };
-      }
-      return matchWebsiteMailboxWithTier(person.full_name ?? '', addresses, company.name);
-    });
-    const bestTierByEmail = new Map<string, { tier: number; count: number }>();
-    for (const claim of claims) {
-      if (!claim) continue;
-      const cur = bestTierByEmail.get(claim.email);
-      if (!cur || claim.tier < cur.tier) {
-        bestTierByEmail.set(claim.email, { tier: claim.tier, count: 1 });
-      } else if (claim.tier === cur.tier) {
-        cur.count += 1;
+    const sourceUrl = safePageUrl(sourcePage);
+    if (companyChannels && sourceUrl && html && isCompanyWebsitePageUrl(sourcePage, company.domain, verifiedOrigins)) {
+      const snapshot = prepareWebsitePage(html, sourcePage, company.domain);
+      for (const value of snapshot.allEmails) {
+        if (!isBusinessRoleMailbox(value) || snapshot.anchorConflicts.has(value) || companyChannels.some(c => c.value === value)) continue;
+        const { emailType } = classifyContactEmail(value);
+        if (emailType === 'personal') continue;
+        companyChannels.push({ channel: 'email', value, emailType: emailType === 'other' ? 'role' : emailType,
+          sourceUrl, sourceType: parserVersion === STATUTORY_PARSER_VERSION ? 'impressum' : 'contact_page' });
       }
     }
     for (const [index, p] of people.entries()) {
       const name = p.full_name?.trim();
       if (!name) continue;
       const nameKey = normEvalName(name);
-      const claim = claims[index];
-      const best = claim ? bestTierByEmail.get(claim.email) : undefined;
-      const claimedEmail =
-        claim && best && claim.tier === best.tier && best.count === 1 ? claim.email : undefined;
-
+      const modelPersonalEmail = p.channels?.find(
+        (ch) => ch.kind === 'email' && (ch.owner_scope ?? 'personal') === 'personal' && ch.value,
+      )?.value?.trim().toLowerCase();
+      const claimedEmail = p.email?.trim().toLowerCase() ?? modelPersonalEmail;
       const bucket = nameKey ? cardsByName.get(nameKey) : undefined;
       const matchedEntry = bucket?.find(
         (entry) =>
           !matchedCardIndices.has(entry.idx) &&
-          !hasInPagePersonChannelConflict({ email: claimedEmail }, entry.card),
+          (bucket.length === 1 || !hasInPagePersonChannelConflict({ email: claimedEmail }, entry.card)),
       );
       const outcomeCard = matchedEntry?.card;
-      if (matchedEntry) matchedCardIndices.add(matchedEntry.idx);
 
       const domEmail =
         outcomeCard?.email && addresses.includes(outcomeCard.email) ? outcomeCard.email : undefined;
-      const email = claimedEmail ?? domEmail;
+      // The claim is only a candidate. The page binder must locate its owner before emission.
+      const email = domEmail ?? (claimedEmail && addresses.includes(claimedEmail) ? claimedEmail : undefined);
 
       const explicitTitle =
-        cleanDiscoveredContactTitle(p.title, name) ??
         (!outcomeCard?.titleFromSectionContext
           ? cleanDiscoveredContactTitle(outcomeCard?.title, name)
-          : undefined);
+          : undefined) ?? cleanDiscoveredContactTitle(p.title, name);
       const sectionContextTitle =
         !explicitTitle && outcomeCard?.titleFromSectionContext
           ? cleanDiscoveredContactTitle(outcomeCard.title, name)
@@ -777,21 +944,23 @@ export class DecisionMakerProvider {
         : undefined;
       const rawTitle = explicitTitle ?? contextTitle;
 
-      // N2M 方式 A：所有电话/分机/WhatsApp/IM 仅从已核对的 `outcomeCard` 挂载（绝不读 deepseek-flash `p.phone`）
+      // N2M 方式 A：所有电话/分机/WhatsApp/IM 从已核对 `outcomeCard` 或 `prompt-v2` 带引文核验的 `modelSource.channels` 挂载
       const primaryPhone = outcomeCard?.phone;
       const primaryPhoneType = outcomeCard?.phone ? outcomeCard.phoneType : undefined;
       const primaryPhoneExt = outcomeCard?.phone ? outcomeCard.phoneExt : undefined;
       const additionalPhones: StructuredPersonPhone[] = [...(outcomeCard?.additionalPhones ?? [])];
+      const hasModelChannelSignal = Boolean(p.channels?.some((ch) => Boolean(ch.value?.trim())));
 
       if (isJunkContactCandidate({
         fullName: name,
         title: rawTitle,
         email,
-        phone: primaryPhone ?? outcomeCard?.whatsapp,
+        phone: primaryPhone ?? outcomeCard?.whatsapp ?? (hasModelChannelSignal ? 'channel' : undefined),
         requireSignalOrTitle: true,
       })) continue;
       if (
         parserVersion !== STATUTORY_PARSER_VERSION &&
+        !p.employment_status &&
         isThirdPartyCompanyAttribution(
           { title: rawTitle, evidence: p.evidence, email: p.email },
           company,
@@ -799,7 +968,10 @@ export class DecisionMakerProvider {
       ) {
         continue;
       }
-      const deterministicRole = classifyContactBuyingRole(rawTitle);
+      if (matchedEntry) matchedCardIndices.add(matchedEntry.idx);
+      const deterministicRole = classifyContactBuyingRole(
+        [rawTitle, p.business_scope].filter(Boolean).join(' '),
+      );
       // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
       const cleanedTitle =
         rawTitle && deterministicRole.track === 'other' && looksLikeOrganizationName(rawTitle)
@@ -811,11 +983,13 @@ export class DecisionMakerProvider {
           : explicitTitle
             ? 'CONFIRMED'
             : 'CONTEXT_INFERRED';
-      const effectiveTargetRole = Boolean(p.is_target_role) || deterministicRole.isTargetRole;
-      const effectiveBuyingRole = p.buying_role || deterministicRole.buyingRole;
-      const effectiveSeniority = p.seniority || deterministicRole.seniority;
-      const effectiveDepartment = p.department || deterministicRole.department || undefined;
-      observations.push({
+      const agrees = !outcomeCard?.title || normEvalName(outcomeCard.title) === normEvalName(p.title ?? '');
+      const effectiveTargetRole = (agrees && Boolean(p.is_target_role)) || deterministicRole.isTargetRole;
+      const effectiveBuyingRole = (agrees && p.buying_role) || deterministicRole.buyingRole;
+      const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
+      const effectiveDepartment = (agrees && p.department) || deterministicRole.department || undefined;
+      pagePeople.push({
+        modelSource: parserVersion === STATUTORY_PARSER_VERSION ? undefined : p,
         fullName: outcomeCard && outcomeCard.fullName.length > name.length ? outcomeCard.fullName : name,
         title: cleanedTitle,
         email,
@@ -886,7 +1060,7 @@ export class DecisionMakerProvider {
       const domEmail =
         card.email && addresses.includes(card.email) ? card.email : undefined;
       const hasChannel = Boolean(
-        domEmail ||
+        card.title || domEmail ||
           card.phone ||
           card.whatsapp ||
           card.linkedin ||
@@ -911,7 +1085,7 @@ export class DecisionMakerProvider {
         .update([k, card.phone ?? '', card.phoneExt ?? '', card.whatsapp ?? '', domEmail ?? ''].join('|'), 'utf8')
         .digest('hex')
         .slice(0, 12);
-      observations.push({
+      pagePeople.push({
         fullName: card.fullName,
         title: cleanedTitle,
         ...(domEmail ? { email: domEmail, emailSourcePage: sourcePage } : {}),
@@ -955,6 +1129,28 @@ export class DecisionMakerProvider {
             : 'CONFIRMED',
       });
     }
+    const isStatutory = parserVersion === STATUTORY_PARSER_VERSION;
+    const bound = bindWebsitePeople(
+      { url: sourcePage, text, html },
+      pagePeople,
+      company,
+      verifiedOrigins,
+      isStatutory,
+      addresses,
+      {
+        companyChannels,
+        publishedNumbers: published,
+        companyEvidence,
+        companyEntries: pageMeta?.companyEntries,
+        pageUpdatedAt: pageMeta?.pageUpdatedAt,
+        pageUpdatedQuote: pageMeta?.pageUpdatedQuote,
+        sourceType: isStatutory ? 'impressum' : 'team_page',
+        channelSourceType: isStatutory ? 'impressum' : 'contact_page',
+      },
+    );
+    if (published) retainUnassignedNumbers(published, outcomeCards, bound, sourcePage,
+      isStatutory ? 'impressum' : 'team_page');
+    observations.push(...bound);
   }
 
   private async fetchStatutoryPage(
@@ -1079,11 +1275,14 @@ export class DecisionMakerProvider {
     verifiedOrigins?: readonly string[],
     domainHealth?: SourceDomainHealthTracker,
     notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
-  ): Promise<{ text: string; html?: string; blocked?: true } | null> {
+  ): Promise<{ text: string; html?: string; blocked?: true; finalUrl?: string; truncatedChars?: number; nextOffset?: number } | null> {
     if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
     if (ctx.signal && ctx.artifactSubject) {
       const cached = await this.cachedContactText(page.url, toolCtx);
-      if (hasPeopleText(cached)) return { text: cached };
+      if (hasPeopleText(cached)) {
+        const html = await this.fetchOptionalPageHtml(page.url, companyDomain, ctx, toolCtx, verifiedOrigins, domainHealth, notifyBlocked);
+        return html ? { ...peoplePageText(html, page.url, cached), html } : { text: cached };
+      }
     }
     const attemptedHttpFirst = Boolean((page.guessed || ctx.signal) && ctx.artifactSubject);
     let probeFinalUrl: string | undefined;
@@ -1102,7 +1301,7 @@ export class DecisionMakerProvider {
       );
       if (probe.kind === 'blocked') return { text: '', blocked: true };
       if (probe.kind === 'skip_not_found') return null;
-      if (probe.kind === 'text') return { text: probe.text, ...(probe.html ? { html: probe.html } : {}) };
+      if (probe.kind === 'text') return probe;
       probeFinalUrl = probe.finalUrl;
     }
     if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
@@ -1128,9 +1327,9 @@ export class DecisionMakerProvider {
         if (!isCrawl4aiRenderEmptyHtml(rendered.data.html) &&
             isCompanyWebsitePageUrl(rendered.data.url, companyDomain, verifiedOrigins)) {
           const rawHtml = rendered.data.html.slice(0, 3_000_000);
-          const visible = stripHtmlToVisibleText(rawHtml.slice(0, 300_000)).slice(0, 30_000);
-          if (hasPeopleText(visible)) return { text: visible, html: rawHtml };
-          const plain = stripHtml(rawHtml.slice(0, 300_000)).slice(0, 30_000);
+          const prepared = peoplePageText(rawHtml, rendered.data.url);
+          if (hasPeopleText(prepared.text)) return { ...prepared, html: rawHtml, finalUrl: rendered.data.url };
+          const plain = stripHtml(rawHtml).slice(0, 30_000);
           if (hasPeopleText(plain)) return { text: plain, html: rawHtml };
           if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
           try {
@@ -1210,7 +1409,8 @@ export class DecisionMakerProvider {
       const html = !attemptedHttpFirst || crawled.data.url !== page.url
         ? await this.fetchOptionalPageHtml(crawled.data.url, companyDomain, ctx, toolCtx, verifiedOrigins, domainHealth, notifyBlocked)
         : undefined;
-      return { text, ...(html ? { html } : {}) };
+      return html ? { ...peoplePageText(html, crawled.data.url, text), html, finalUrl: crawled.data.url }
+        : { text, finalUrl: crawled.data.url };
     } catch (err) {
       if (isCrawlRateLimitDeferredError(err)) {
         domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
@@ -1363,6 +1563,7 @@ export class DecisionMakerProvider {
     domainHealth?: SourceDomainHealthTracker,
     notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
     beforePhysicalWire?: () => Promise<void>,
+    targetRoles?: readonly string[],
   ): Promise<{ pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null; homeHtml: string | null }> {
     const picked: { url: string; w: number; guessed: boolean }[] = [];
     const pickedKeys = new Map<string, (typeof picked)[number]>();
@@ -1474,7 +1675,7 @@ export class DecisionMakerProvider {
     if (homeText) {
       const links = extractSameSiteLinks(homeText, homeFetched.url);
       for (const s of links
-        .map((l) => ({ l, w: scorePeoplePageUrl(l) }))
+        .map((l) => ({ l, w: scorePeoplePageUrl(l, '', targetRoles) }))
         .filter((s) => s.w > 0)) {
         addPicked(s.l, s.w, false);
       }
@@ -1508,18 +1709,19 @@ export class DecisionMakerProvider {
             anchorBase = htmlFetched.raw.finalUrl;
           }
         }
-        for (const page of peopleNavigation(htmlFetched.raw.text ?? '', anchorBase, domain, verifiedOrigins)) {
+        for (const page of peopleNavigation(htmlFetched.raw.text ?? '', anchorBase, domain, verifiedOrigins, targetRoles)) {
           if (page.w > 0) addPicked(page.url, page.w);
         }
       }
-      // 首页未找到高优先级人物页（Impressum/管理层/团队）时，轻量探一次 sitemap，
-      // 直接拿到站点真实人物页 URL（标记 guessed=true 走 HTTP-first 免开无头浏览器）。
-      if (!picked.some((p) => p.w >= 85) && !domainHealth?.isDomainBlocked(domain)) {
+      // 岗位入口缺失时也使用 robots 已声明的站点地图，仍共享同一页数限制。
+
+      if ((!picked.some(p => p.w >= 85) || (originEntry.robotsSummary?.sitemapUrls?.length &&
+          !picked.some(p => p.w > 100))) && !domainHealth?.isDomainBlocked(domain)) {
         const sitemapHits = await probeSitemapPeopleUrls(
           this.deps.broker!,
           canonicalOrigin,
           toolCtx,
-          scorePeoplePageUrl,
+          url => scorePeoplePageUrl(url, '', targetRoles),
           {
             companyDomain: domain,
             sitemapUrls: originEntry.robotsSummary?.sitemapUrls,
@@ -1564,12 +1766,17 @@ export class DecisionMakerProvider {
         (p.parserVersion !== STATUTORY_PARSER_VERSION && p.parserVersion !== DOM_CARD_PARSER_VERSION);
       return {
         observationRef: p.observationRef,
+        pageBinding: p.pageBinding,
+        affiliationStatus: p.affiliationStatus,
+        sourcePublishedAt: p.sourcePublishedAt,
+        ...(p.appointedOn ? { appointedOn: p.appointedOn } : {}),
         externalId: `${p.sourcePage}#${p.fullName.toLowerCase().replace(/\s+/g, '-')}${channelSalt}`,
         fullName: p.fullName,
         title: p.title,
         seniority: p.seniority,
         department: p.department,
         email: p.email,
+        ...(p.additionalEmails?.length ? { additionalEmails: p.additionalEmails } : {}),
         emailSourcePage: p.emailSourcePage,
         phone: p.phone,
         ...(p.phoneType ? { phoneType: p.phoneType } : {}),
@@ -1614,7 +1821,7 @@ export class DecisionMakerProvider {
                     : ('website_deterministic' as const),
             }
           : {}),
-        identityConfidence: 90,
+        identityConfidence: p.affiliationStatus === 'CURRENT' ? 90 : 50,
         roleStatus: p.roleStatus ?? (p.title ? 'CONFIRMED' : 'UNKNOWN_NEEDS_ENRICH'),
       };
     });
@@ -1630,6 +1837,7 @@ export class DecisionMakerProvider {
       offering?: string;
     },
     company?: { domain: string; name?: string },
+    onPageMetadata?: (meta: ExtractedWebsitePageMetadata) => void,
   ): Promise<NonNullable<ExtractedPeople['people']>> {
     try {
       // 与 social_presence 共用的抽取入口（contact-extraction.ts）：prompt 骨架/durable schema
@@ -1647,6 +1855,7 @@ export class DecisionMakerProvider {
         ctx,
         sellerContext,
         this.deps.runtimeTelemetry,
+        onPageMetadata,
       );
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
@@ -1680,6 +1889,8 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
       claimedPhoneE164s: new Set<string>(),
       claimedChannelKeys: new Set<string>(),
       publishedNumbers: [] as PublishedNumberWriteInput[],
+      companyChannels: [] as CompanyChannelInput[],
+      companyEvidence: [] as CompanyProcurementEvidenceInput[],
       diagnostics: {} as Record<string, number>,
     };
     const people = await this.inner.findDecisionMakers(
@@ -1706,6 +1917,8 @@ export class DecisionMakerContactAdapter implements ContactDiscoveryAdapter {
     return {
       contacts: DecisionMakerProvider.toContactRecords(people),
       costCents: 0,
+      ...(personModelCollector.companyChannels.length ? { companyChannels: personModelCollector.companyChannels } : {}),
+      ...(personModelCollector.companyEvidence.length ? { companyEvidence: personModelCollector.companyEvidence } : {}),
       ...(personModelCollector.publishedNumbers.length > 0
         ? { publishedNumbers: personModelCollector.publishedNumbers }
         : {}),

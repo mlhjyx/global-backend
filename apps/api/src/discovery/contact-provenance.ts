@@ -77,8 +77,6 @@ const MAX_FUTURE_CLOCK_SKEW_MS = 7 * 24 * 60 * 60 * 1000;
 const KNOWN_ACTIVE_NON_SOCIAL_ADAPTERS: ReadonlySet<string> = new Set([
   'companies_house',
   'inpi_rne',
-  'decision_maker',
-  'public_web',
   'directory',
   'trade_fair',
   'channel_catalog',
@@ -298,6 +296,7 @@ export function deriveTitleSourceMethod(input: {
 }
 
 export interface ContactProvenanceCandidate {
+  readonly pageBinding?: import('./provider-contract').WebsitePageBinding;
   readonly title?: string;
   readonly buyingRole?: string;
   readonly email?: string;
@@ -331,6 +330,8 @@ export function resolveContactProvenance(
   candidate: ContactProvenanceCandidate,
   now: Date = new Date(),
 ): ResolvedContactProvenance {
+  const website = (adapterKey === 'decision_maker' || adapterKey === 'public_web') &&
+    candidate.acquisitionMethod !== 'image_ocr_verified';
   const isDerivedPending =
     candidate.identityReview === 'PENDING' ||
     candidate.acquisitionMethod === 'email_derived_pending';
@@ -416,7 +417,7 @@ export function resolveContactProvenance(
   let roleStatus: ContactRoleStatus;
   if (!hasTitle) {
     roleStatus = 'UNKNOWN_NEEDS_ENRICH';
-  } else if (isSocial) {
+  } else if (isSocial || (website && candidate.pageBinding?.status !== 'CURRENT')) {
     roleStatus = 'CONTEXT_INFERRED';
   } else if (isContactRoleStatus(candidate.roleStatus)) {
     roleStatus = candidate.roleStatus;
@@ -430,6 +431,8 @@ export function resolveContactProvenance(
   let affiliationStatus: ContactAffiliationStatus | undefined;
   if (isDerivedPending) {
     affiliationStatus = 'PENDING_VERIFY';
+  } else if (website) {
+    affiliationStatus = candidate.pageBinding?.status ?? 'PENDING_VERIFY';
   } else if (isSocial) {
     affiliationStatus =
       candidate.affiliationStatus === 'CURRENT' ? 'CURRENT' : undefined;

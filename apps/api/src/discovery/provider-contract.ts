@@ -176,7 +176,54 @@ export interface DiscoveryOptions {
  */
 export const GENERIC_CONTACT_TITLE = 'switchboard';
 
+export interface WebsitePersonEvidenceDetails {
+  readonly businessScope?: string;
+  readonly materialGroups?: readonly string[];
+  readonly location?: string;
+  readonly languages?: readonly string[];
+  readonly reportsTo?: string;
+  readonly tenure?: {
+    readonly appointedAt?: string;
+    readonly departedAt?: string;
+    readonly quote?: string;
+  };
+  readonly channelPurposes?: Readonly<Record<string, string>>;
+  readonly pageUpdatedAt?: string;
+}
+
+export interface CompanyProcurementEvidenceInput {
+  readonly kind:
+    | 'supplier_portal'
+    | 'procurement_form'
+    | 'supplier_requirements'
+    | 'tender_notice'
+    | 'department_email'
+    | 'switchboard'
+    | 'hotline'
+    | 'page_updated';
+  readonly value: string;
+  readonly purpose?: string;
+  readonly quote?: string;
+  readonly sourceUrl: string;
+  readonly pageUpdatedAt?: string;
+}
+
+export interface WebsitePageBinding {
+  observationDigest?: string;
+  claimedTitle?: string;
+  pending?: { email?: string; additionalEmails?: readonly string[]; social: string[] };
+  digest: string;
+  block?: string;
+  status: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY';
+  reason: string;
+  points: Record<string, string>;
+  rejected: string[];
+  quotes?: Record<string, string>;
+  details?: WebsitePersonEvidenceDetails;
+}
+
 export interface ProviderContactRecord {
+  pageBinding?: WebsitePageBinding;
   /** Immutable provider document and position. Used only to replay that observation. */
   observationRef?: string;
   externalId: string;
@@ -382,6 +429,8 @@ export interface ContactDiscoveryResult {
    *（A4 的写入器与分级纪律）；personal 邮箱由装配层保证不会出现在这里。
    */
   companyChannels?: import('./company-contact-channel').CompanyChannelInput[];
+  /** 公司级采购入口与页面更新等原文证据（供应商资质要求、招标公告、门户/表单用途原句等），落入 company FieldEvidence。 */
+  companyEvidence?: CompanyProcurementEvidenceInput[];
   /**
    * 工商注册/权威身份源在发现联系人时同步拿到的公司登记事实（如 Companies House 的 SIC/成立日/注册地址，
    * INPI 的 NAF/成立日/人数档位/地址）。由 contact-discovery-core 在同一事务内按 F1 4 级权威合并落库。

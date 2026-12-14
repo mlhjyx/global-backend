@@ -51,7 +51,8 @@ export interface PersonResolveHit {
     | 'name_title_equivalent'
     | 'name_title_missing'
     | 'name_same_page'
-    | 'name_same_run';
+    | 'name_same_run'
+    | 'website_departure_downgrade';
 }
 
 function exactMatchRuleForChannel(type: PersonalContactPointType): PersonResolveHit['matchRule'] {
@@ -98,6 +99,7 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
   fullName: string;
   channels: PersonalChannel[];
   published: boolean;
+  pageBinding?: import('./provider-contract').WebsitePageBinding;
   registryValues: string[];
   companySharedNumbers?: ReadonlySet<string>;
   sourcePages?: readonly (string | null | undefined)[];
@@ -137,6 +139,8 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     const owners = people.filter(person => carriesChannel(person, channel));
     owners.forEach(person => claimedBy.add(person.id));
     const [owner] = owners;
+    if (input.pageBinding && (input.pageBinding.status !== 'CURRENT' ||
+        !owner || !normSamePerson(input.fullName, owner.fullName))) continue;
     if (!input.published || owners.length !== 1 || !owner ||
         !verifiedChannels(owner).some(p => sameChannel(p, channel))) continue;
     if (!await otherCompanyClaimsChannel(tx, input.workspaceId, input.companyId, channel, owner))
@@ -202,7 +206,13 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     input.registryValues.length > 1 || people.some(p => similarNames(input.fullName, p.fullName)) };
 }
 
+function normSamePerson(a: string, b: string): boolean {
+  const name = normalizePersonName(a);
+  return Boolean(name && name === normalizePersonName(b));
+}
+
 export interface SameCompanyNamedResolveInput {
+  pageBinding?: import('./provider-contract').WebsitePageBinding;
   people: Awaited<ReturnType<typeof loadCompanyPeople>>;
   fullName: string;
   title?: string;
@@ -715,6 +725,9 @@ export function resolveSameCompanyNamedPerson(
       continue;
     }
 
+    // A claim from a different page or an earlier job cannot inherit points by name alone.
+    if (input.pageBinding && (!exactSameName || input.pageBinding.status !== 'CURRENT' ||
+        (!hasStrongCorroboration && (!samePage || input.channels.length > 0)))) continue;
     if (hasStrongCorroboration) {
       qualified.push({
         contactId: person.id,
@@ -785,6 +798,82 @@ export function resolveSameCompanyNamedPerson(
     if (corroborated.length === 1) {
       return { contactId: corroborated[0]!.contactId, matchRule: corroborated[0]!.matchRule };
     }
+  }
+  return null;
+}
+
+/**
+ * Dedicated website recrawl departure/other-employer downgrade matcher (used explicitly by
+ * `persistDiscoveredContacts` when a previously CURRENT contact is re-observed as FORMER_SUSPECTED
+ * or other_employer with zero incoming personal channels). Keeps `resolveSameCompanyNamedPerson`
+ * strict against name-only history merges while preventing duplicate namesake rows on departure.
+ */
+export function resolveWebsiteDepartureDowngradeTarget(
+  input: Pick<
+    SameCompanyNamedResolveInput,
+    'people' | 'fullName' | 'title' | 'pageBinding' | 'channels' | 'registryValues' | 'sourcePages'
+  >,
+): PersonResolveHit | null {
+  const binding = input.pageBinding;
+  if (!binding || input.channels.length > 0) return null;
+  const isDowngrade =
+    binding.status === 'FORMER_SUSPECTED' ||
+    (binding.status === 'PENDING_VERIFY' && binding.reason === 'other_employer');
+  if (!isDowngrade) return null;
+
+  const incomingNormName = normalizePersonName(input.fullName);
+  if (!incomingNormName || !hasSufficientNameForNameOnlyMerge(input.fullName)) return null;
+
+  const incomingPages = new Set(
+    input.sourcePages
+      .map((page) => normalizeSourcePageKey(page))
+      .filter((v): v is string => Boolean(v)),
+  );
+  const pendingEmails = [
+    binding.pending?.email,
+    ...(binding.pending?.additionalEmails ?? []),
+  ]
+    .map((v) => (v ? normalizedChannel('email', v) : null))
+    .filter((v): v is string => Boolean(v));
+  const incomingTitle = cleanDiscoveredContactTitle(input.title, input.fullName) ?? null;
+  const strippedIncomingTitle = (incomingTitle ?? '')
+    .replace(/^(?:former|ex|retired|past|ancien(?:ne)?|ehemalige[rn]?|ex-)\s+/iu, '')
+    .trim();
+
+  const exactMatches = input.people.filter(
+    (person) =>
+      normalizePersonName(person.fullName) === incomingNormName &&
+      hasSufficientNameForNameOnlyMerge(person.fullName),
+  );
+  if (exactMatches.length === 0) return null;
+
+  const qualified: string[] = [];
+  for (const person of exactMatches) {
+    if (
+      input.registryValues.length > 0 &&
+      registryIds(person).length > 0 &&
+      !registryIds(person).some((id) => input.registryValues.includes(id))
+    ) {
+      continue;
+    }
+    const candidatePages = personObservedPages(person);
+    const samePage =
+      incomingPages.size > 0 && [...incomingPages].some((page) => candidatePages.has(page));
+    const existingEmails = observedPersonalEmails(person);
+    const pendingEmailMatch =
+      pendingEmails.length > 0 && pendingEmails.some((pe) => existingEmails.includes(pe));
+    const existingTitle = cleanDiscoveredContactTitle(person.title, person.fullName) ?? null;
+    const compatibleTitle =
+      !existingTitle ||
+      !strippedIncomingTitle ||
+      areTitlesEquivalent(existingTitle, strippedIncomingTitle) ||
+      !areTitlesClearlyDistinctRoles(existingTitle, strippedIncomingTitle);
+    if (samePage || pendingEmailMatch || (exactMatches.length === 1 && compatibleTitle)) {
+      qualified.push(person.id);
+    }
+  }
+  if (qualified.length === 1) {
+    return { contactId: qualified[0]!, matchRule: 'website_departure_downgrade' };
   }
   return null;
 }

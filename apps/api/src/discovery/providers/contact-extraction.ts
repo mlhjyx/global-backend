@@ -31,18 +31,69 @@ export async function withL2ContactModelSlot<T>(
   return signal ? l2ModelSlots.withTenantSlot(workspaceId, fn, signal) : fn();
 }
 
+export type ExtractedEmploymentStatus = 'current' | 'historical' | 'other_employer' | 'unknown';
+
+export type ExtractedChannelKind = 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'xing' | 'other_social';
+export type ExtractedChannelOwnerScope = 'personal' | 'department' | 'switchboard' | 'hotline';
+
+export interface ExtractedPersonChannel {
+  kind?: ExtractedChannelKind;
+  value?: string;
+  ext?: string;
+  owner_scope?: ExtractedChannelOwnerScope;
+  purpose?: string;
+  quote?: string;
+}
+
+export type ExtractedCompanyEntryKind =
+  | 'supplier_portal'
+  | 'procurement_form'
+  | 'supplier_requirements'
+  | 'tender_notice'
+  | 'department_email'
+  | 'switchboard'
+  | 'hotline';
+
+export interface ExtractedCompanyEntry {
+  kind?: ExtractedCompanyEntryKind;
+  value?: string;
+  purpose?: string;
+  quote?: string;
+}
+
+export interface ExtractedWebsitePageMetadata {
+  readonly companyEntries: readonly ExtractedCompanyEntry[];
+  readonly pageUpdatedAt?: string;
+  readonly pageUpdatedQuote?: string;
+}
+
 interface ExtractedPeople {
   people?: {
     full_name?: string;
     title?: string;
+    employment_status?: ExtractedEmploymentStatus;
+    employment_quote?: string;
+    business_scope?: string;
+    material_groups?: string[];
+    location?: string;
+    languages?: string[];
+    reports_to?: string;
+    appointed_at?: string;
+    departed_at?: string;
+    tenure_quote?: string;
+    channels?: ExtractedPersonChannel[];
     email?: string;
     phone?: string;
+    phone_ext?: string;
     department?: string;
     seniority?: string;
     buying_role?: string;
     is_target_role?: boolean;
     evidence?: string;
   }[];
+  company_entries?: ExtractedCompanyEntry[];
+  page_updated_at?: string;
+  page_updated_quote?: string;
 }
 
 export type ExtractedPerson = NonNullable<ExtractedPeople['people']>[number];
@@ -102,7 +153,7 @@ export function looksLikeOrganizationName(name: string): boolean {
  * 或 `(MBA)`），剥掉名前位置的德语学术称号（`Dr.` / `Dipl.-Wirt.-Ing.` / `Ing.`…，M5 第三轮：
  * 同一人带/不带称号必须落同一存储名与去重键），剩余部分仍带机构特征才丢弃；清洗后至少两个词。
  */
-export function cleanPersonName(raw: string): string | null {
+export function cleanPersonName(raw: string, context?: { title?: string; text: string }): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const stripped = trimmed
@@ -113,7 +164,10 @@ export function cleanPersonName(raw: string): string | null {
   if (looksLikeOrganizationName(base)) return null;
   // 词数按**剥称号前**判定：保留「Dr. Müller」这类只有姓、但在源页上成对出现的条目（旧行为），
   // 落库名仍是剥过称号的形；纯称号（"Dr."）仍按单 token 拒绝。
-  if (base.split(/\s+/u).filter(Boolean).length < 2) return null;
+  if (base.split(/\s+/u).filter(Boolean).length < 2) {
+    if (!/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,8}$/u.test(base) ||
+        !context?.title || context.title.includes(base) || !context.text.includes(base)) return null;
+  }
   const candidate = stripAcademicTitles(base);
   return candidate || null;
 }
@@ -125,6 +179,7 @@ export async function extractPeopleFromPage(
   ctx: ExecutionContext,
   sellerContext?: ContactSellerContext,
   telemetry?: RuntimeTelemetry,
+  onPageMetadata?: (meta: ExtractedWebsitePageMetadata) => void,
 ): Promise<ExtractedPerson[]> {
   const targetCompanyLine =
     page.companyName || page.companyDomain
@@ -133,6 +188,9 @@ export async function extractPeopleFromPage(
           ...(page.companyDomain ? { domain: page.companyDomain } : {}),
         })}\n`
       : '';
+  const websiteDirectInstructions = page.companyDomain
+    ? `官网抽取：严格遵守系统提示，最多返回前 20 人；每人 employment_quote 必须包含页面上这个人的全名（不要只抄职位）；官网页不要重复填顶层 email/phone/evidence，缺失字段省略。\n`
+    : '';
   const extract = () => executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,
     {
@@ -140,6 +198,7 @@ export async function extractPeopleFromPage(
       task: contract?.id ?? 'contact.find_decision_makers',
       prompt:
         `${targetCompanyLine}` +
+        `${websiteDirectInstructions}` +
         `职位抽取要求：若人物位于部门/管理层分组标题（如 ## Geschäftsführung / ## Vertrieb / ## Einkauf / ## Procurement / ## Sales）或卡片副标题下，必须将该具体职位或部门名称写入 title，不要留空。\n` +
         `卖方/ICP 上下文（用于判断谁是目标买家角色；禁止照抄进字段）：${JSON.stringify(
           sellerContext ?? {},
@@ -153,9 +212,17 @@ export async function extractPeopleFromPage(
     { telemetry },
   );
   const result = ctx.signal ? await l2ModelSlots.withTenantSlot(ctx.workspaceId, extract, ctx.signal) : await extract();
+  if (page.companyDomain && onPageMetadata) {
+    onPageMetadata({
+      companyEntries: result.data?.company_entries ?? [],
+      ...(result.data?.page_updated_at ? { pageUpdatedAt: result.data.page_updated_at } : {}),
+      ...(result.data?.page_updated_quote ? { pageUpdatedQuote: result.data.page_updated_quote } : {}),
+    });
+  }
   const people: ExtractedPerson[] = [];
   for (const person of result.data?.people ?? []) {
-    const name = cleanPersonName(person.full_name ?? '');
+    const name = cleanPersonName(person.full_name ?? '', page.companyDomain
+      ? { title: person.title ?? undefined, text: page.text } : undefined);
     if (name === null) continue;
     people.push({ ...person, full_name: name });
   }

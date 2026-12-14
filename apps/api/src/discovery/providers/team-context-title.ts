@@ -48,6 +48,11 @@ const LINKEDIN_BOILERPLATE_RE =
 const PREVIOUS_ROLE_RE =
   /\b(?:former(?:ly)?|previously|ex[-\s]|ehemalig\p{L}*|ancien(?:ne)?|precedentemente|retired)\b/iu;
 
+/** Reuses the existing title-level previous-role marker (for non-model fallback only, never bio prose). */
+export function isPreviousRoleTitleText(raw: string | undefined): boolean {
+  return Boolean(raw && PREVIOUS_ROLE_RE.test(raw));
+}
+
 const EMPLOYER_PREPOSITION_RE = /\s+(?:@|at|bei|chez|presso|en|in\s+der|der|des)\s+/iu;
 const TRAILING_DATE_RANGE_RE = /\((?:\d{4}\s*[-–—]\s*(?:\d{4}|present|heute|now|aktuell)|\d{4})\)$/iu;
 

@@ -97,6 +97,7 @@ import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import {
   type CompanyAttributesPatch,
+  type CompanyProcurementEvidenceInput,
   ContactDiscoveryContext,
   type EmailVerificationAdapter,
   LawfulBasis,
@@ -295,6 +296,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   contacts: ProviderContactRecord[];
   additionalContactBatches?: ProviderContactRecord[][];
   companyChannels?: CompanyChannelInput[];
+  companyEvidence?: CompanyProcurementEvidenceInput[];
   publishedNumbers?: PublishedNumberWriteInput[];
   companyAttributesPatch?: CompanyAttributesPatch;
   suppressedEmails: Set<string>;
@@ -473,6 +475,76 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
           }
         : {}),
     });
+  }
+  // 公司级采购入口与页面更新等非个人证据落入 company FieldEvidence（按条目语义 (sourceUrl, kind, value) 去重，不因模型换说法或页内动态令牌重复追加）。
+  if (input.companyEvidence?.length && res.suppressed !== true) {
+    const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findMany?: unknown; findFirst?: unknown } }).fieldEvidence;
+    if (typeof feDelegate?.create === 'function') {
+      const normalizeEntryKey = (sourceUrl: string, kind: unknown, value: unknown): string =>
+        `${sourceUrl}|${String(kind ?? '')}|${String(value ?? '').trim().toLowerCase().replace(/\s+/gu, ' ')}`;
+      const sourceUrls = [...new Set(input.companyEvidence.slice(0, 32).map((i) => i.sourceUrl))];
+      const existingKeys = new Set<string>();
+      if (typeof feDelegate.findMany === 'function') {
+        const prevRows = await tx.fieldEvidence.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            entityType: 'company',
+            entityId: input.company.id,
+            field: 'company.procurement_entries',
+            sourceUrl: { in: sourceUrls },
+          },
+          select: { sourceUrl: true, value: true },
+        });
+        for (const row of prevRows) {
+          const val = row.value as Record<string, unknown> | null;
+          if (val && typeof val === 'object' && row.sourceUrl) {
+            existingKeys.add(normalizeEntryKey(row.sourceUrl, val.kind, val.value));
+          }
+        }
+      }
+      for (const item of input.companyEvidence.slice(0, 32)) {
+        const entryKey = normalizeEntryKey(item.sourceUrl, item.kind, item.value);
+        if (existingKeys.has(entryKey)) continue;
+        const evidenceValue = {
+          kind: item.kind,
+          value: item.value,
+          ...(item.purpose ? { purpose: item.purpose } : {}),
+          ...(item.quote ? { quote: item.quote } : {}),
+          ...(item.pageUpdatedAt ? { page_updated_at: item.pageUpdatedAt } : {}),
+        } as unknown as Prisma.InputJsonValue;
+        const existing =
+          typeof feDelegate.findMany !== 'function' && typeof feDelegate.findFirst === 'function'
+            ? await tx.fieldEvidence.findFirst({
+                where: {
+                  workspaceId: input.workspaceId,
+                  entityType: 'company',
+                  entityId: input.company.id,
+                  field: 'company.procurement_entries',
+                  sourceUrl: item.sourceUrl,
+                  value: { equals: evidenceValue },
+                },
+                select: { id: true },
+              })
+            : null;
+        if (!existing) {
+          await tx.fieldEvidence.create({
+            data: {
+              workspaceId: input.workspaceId,
+              entityType: 'company',
+              entityId: input.company.id,
+              field: 'company.procurement_entries',
+              value: evidenceValue,
+              providerKey: input.adapterKey,
+              license: 'public',
+              sourceUrl: item.sourceUrl,
+              allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+              dataClass: item.kind === 'department_email' ? 'amber' : 'green',
+            },
+          });
+          existingKeys.add(entryKey);
+        }
+      }
+    }
   }
   // 工商/权威注册源（Companies House / INPI RNE）同步带回的公司登记事实，在同一事务内按 F1 4 级权威合并落库。
   if (
@@ -931,8 +1003,8 @@ async function discoverCompanyContacts(
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
       const startedAt = new Date().toISOString();
       const useModelSourceClock =
-        personContactModelExtractEnabled() &&
-        (adapter.key === 'public_web' || adapter.key === 'decision_maker');
+        adapter.key === 'decision_maker' ||
+        (personContactModelExtractEnabled() && adapter.key === 'public_web');
       const clock = l2
         ? new ContactSourceClock(
             useModelSourceClock ? L2_CONTACT_SOURCE_MODEL_TIMEOUT_MS : L2_CONTACT_SOURCE_TIMEOUT_MS,
@@ -1029,6 +1101,7 @@ async function discoverCompanyContacts(
         hasResults = Boolean(
           resultCount ||
             result.companyChannels?.length ||
+            result.companyEvidence?.length ||
             result.publishedNumbers?.length ||
             result.directoryEvidence?.length ||
             result.companyAttributesPatch,
@@ -1462,8 +1535,22 @@ async function discoverCompanyContacts(
         for (const entry of perAdapter) {
           entry.contacts = entry.contacts.map((contact) => {
             const name = foldRoleText(contact.fullName);
-            if (namesWithEmail.has(name) || isPlaceholderContact(contact) ||
-                !personNameParts(contact.fullName)) return contact;
+            const disqualifiedForInference =
+              contact.affiliationStatus === 'FORMER_SUSPECTED' ||
+              contact.affiliationStatus === 'PENDING_VERIFY' ||
+              Boolean(
+                contact.pageBinding &&
+                  (contact.pageBinding.status !== 'CURRENT' ||
+                    contact.pageBinding.rejected.includes('email')),
+              );
+            if (
+              namesWithEmail.has(name) ||
+              isPlaceholderContact(contact) ||
+              disqualifiedForInference ||
+              !personNameParts(contact.fullName)
+            ) {
+              return contact;
+            }
             const guesses = mx.flatMap((host) => {
               const email = host && inferWebsiteMailbox(contact.fullName, host, [...samples.values()]);
               return email && !loaded.suppressedEmails.has(email) ? [email] : [];
@@ -1534,6 +1621,7 @@ async function discoverCompanyContacts(
           contacts: pa.contacts,
           additionalContactBatches: pa.additionalContactBatches,
           companyChannels: pa.companyChannels,
+          companyEvidence: pa.companyEvidence,
           publishedNumbers: pa.publishedNumbers,
           companyAttributesPatch: pa.companyAttributesPatch,
           suppressedEmails: loaded.suppressedEmails,

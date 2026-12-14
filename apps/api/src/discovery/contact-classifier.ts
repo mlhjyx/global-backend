@@ -69,7 +69,7 @@ const EMAIL_SHAPE = /^([^@\s]+)@([^@\s]+\.[^@\s]+)$/u;
 /** 与 cleanEmail 同口径的尾部归一：sales2 → sales，info-eu → info。 */
 const TRAILING_DIGITS = /[._-]?\d+$/u;
 const REGION_SUFFIX =
-  /[._-](eu|us|de|uk|global|team|nord|sued|sud|ost|west|zentral|central|north|south|east|norte|sur|este|oeste|berlin|hamburg|muenchen|munchen|munich|frankfurt|stuttgart|koeln|koln|lyon|paris|madrid|barcelona|milano|milan|roma|rome|torino|london)$/u;
+  /[._-](eu|us|de|uk|global|team|dept|department|desk|group|office|hq|emea|apac|latam|dach|benelux|nordics|iberia|americas|europe|asia|intl|international|nord|sued|sud|ost|west|zentral|central|north|south|east|norte|sur|este|oeste|berlin|hamburg|muenchen|munchen|munich|frankfurt|stuttgart|koeln|koln|lyon|paris|madrid|barcelona|milano|milan|roma|rome|torino|london)$/u;
 
 export interface ContactEmailClassification {
   emailType: ContactEmailType;

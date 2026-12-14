@@ -11,6 +11,8 @@ import { isGooglePlacesNonCompanyDomain } from './google-places-grid';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
+import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
+import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
 import { resolveMx } from 'node:dns/promises';
 import {
@@ -78,7 +80,7 @@ import {
   type PersonChannelComparable,
 } from '../page-person-contact-verifier';
 import { remainingContactSourceBudgetMs } from '../../execution-limits/contact-source-clock';
-import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
+import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import {
   blockSignalToPassiveReResolveTrigger,
   collectVerifiedWebOrigins,
@@ -1412,6 +1414,7 @@ export class PublicWebDiscoveryProvider
     // 绝不把已对上姓名和职务的实名员工降级塞进 company_contact_channel）；
     // 再把未被联系人层认领的同域非 personal 邮箱、职能邮箱/总机/表单收入 company_contact_channel。
     const allContacts = buildPublicContacts(company.domain, [...emails.values()], {
+      verifiedOrigins: verifiedOriginsOpt,
       companyName: company.name,
       country: company.country,
       pages,
@@ -1435,6 +1438,9 @@ export class PublicWebDiscoveryProvider
       precomputedPageExtractions,
       verifiedOrigins: verifiedOriginsOpt,
     });
+    for (const [url, outcome] of precomputedPageExtractions) {
+      retainUnassignedNumbers(publishedNumbers, outcome.people, allContacts, url, 'contact_page');
+    }
     const firstBatch = allContacts.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
     const additionalContactBatches: ProviderContactRecord[][] = [];
     for (
@@ -1612,6 +1618,7 @@ function isStorableSourceUrl(url: string): boolean {
 export const MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY = 200 as const;
 
 export interface BuildPublicContactsOptions {
+  readonly verifiedOrigins?: readonly string[];
   readonly companyName?: string;
   readonly country?: string;
   readonly pages?: readonly WebsitePageInput[];
@@ -1745,7 +1752,16 @@ export function buildPublicContacts(
     list.push(comparable);
   };
 
+  const anchorConflictsByPage = new Map<string, ReadonlySet<string>>();
+  for (const page of mergedPages) {
+    if (page.html) {
+      anchorConflictsByPage.set(page.url, prepareWebsitePage(page.html, page.url, companyDomain).anchorConflicts);
+    }
+  }
+
   for (const item of validEntries) {
+    const conflicts = anchorConflictsByPage.get(item.rawSourceUrl);
+    if (conflicts?.has(item.email.toLowerCase())) continue;
     const matched =
       matchWebsitePersonalEmailWithIndex({
         email: item.email,
@@ -1780,7 +1796,7 @@ export function buildPublicContacts(
         if (
           !existingRecord.emailOcrEvidence &&
           !existingRecord.emailOcrVerification &&
-          existingRecord.emailSourcePage === item.sourcePage
+          existingRecord.emailSourcePage === item.rawSourceUrl
         ) {
           if (
             existingRecord.email !== item.email &&
@@ -1792,7 +1808,7 @@ export function buildPublicContacts(
         }
       }
       const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
-      const personSourcePage = provenanceUrl(matched.sourcePage) ?? item.sourcePage;
+      const personSourcePage = hasOcrState ? provenanceUrl(matched.sourcePage) ?? item.sourcePage : matched.sourcePage;
       const isSectionTitle = Boolean(
         matched.title &&
           mKey &&
@@ -1839,7 +1855,7 @@ export function buildPublicContacts(
         ...(matched.additionalPoints?.length ? { additionalPoints: matched.additionalPoints } : {}),
         personalData: true,
         sourcePage: personSourcePage,
-        emailSourcePage: item.sourcePage,
+        emailSourcePage: hasOcrState ? item.sourcePage : item.rawSourceUrl,
         observedAt,
         acquisitionMethod: item.ocrEvidence
           ? 'image_ocr_verified'
@@ -1895,7 +1911,13 @@ export function buildPublicContacts(
       observationRef: item.sourcePage + '#' + item.email,
       externalId: `${companyDomain}:${item.email}`,
       fullName: derivedName,
-      email: item.email,
+      ...(item.ocrEvidence ? { email: item.email } : {
+        pageBinding: {
+          digest: createHash('sha256').update(item.visibleText).digest('hex'),
+          status: 'PENDING_VERIFY' as const, reason: 'unbound_email', rejected: ['email'], points: {},
+          pending: { email: item.email, social: [] },
+        },
+      }),
       personalData: true,
       identityReview: 'PENDING',
       sourcePage: item.sourcePage,
@@ -1931,7 +1953,7 @@ export function buildPublicContacts(
       Boolean(person.xing) ||
       Boolean(person.additionalPoints?.length);
     if (!hasPersonalChannel && !person.title) continue;
-    const personSourcePage = provenanceUrl(person.sourcePage);
+    const personSourcePage = provenanceUrl(person.sourcePage) ? person.sourcePage : null;
     if (!personSourcePage) continue;
     recordClaimedPerson(key, person);
 
@@ -2009,7 +2031,16 @@ export function buildPublicContacts(
     });
   }
 
-  const orderedVerified = prioritizeBuyingCommitteeContacts(verifiedContacts, cap);
+  const bound = mergedPages.flatMap(page => {
+    const records = verifiedContacts.filter(c => c.sourcePage === page.url && !c.emailOcrEvidence);
+    return bindWebsitePeople(page, records, companyInfo, options?.verifiedOrigins, isStatutoryDisclosurePageUrl(page.url)).map(record => ({
+      ...record, sourcePage: provenanceUrl(page.url) ?? undefined,
+      emailSourcePage: record.email ? provenanceUrl(page.url) ?? undefined : undefined,
+    }));
+  });
+  const orderedVerified = prioritizeBuyingCommitteeContacts([
+    ...bound, ...verifiedContacts.filter(c => c.emailOcrEvidence),
+  ], cap);
   if (orderedVerified.length >= cap) return orderedVerified;
   return [...orderedVerified, ...pendingContacts.slice(0, cap - orderedVerified.length)];
 }
