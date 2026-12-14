@@ -22,11 +22,12 @@ export interface PolicyDecisionMeta {
 /**
  * 收口⑥ DataRightsService（ADR-010）：确定性存储侧合规判定 + 审计留痕。
  * - 规则来自 jurisdiction_policy（启动 seed，运行时只读加载）；判定走纯引擎 {@link evaluateDataRights}。
- * - **LLM 绝不参与权利判定**。规则未加载/为空 → 引擎对 red 数据 fail-closed（DENY）。
+ * - **LLM 绝不参与权利判定**。无匹配默认允许，加载错误与无匹配分开处理。
  */
 @Injectable()
 export class DataRightsService implements OnModuleInit {
   private readonly logger = new Logger(DataRightsService.name);
+  private loadFailed = false;
   private rules: JurisdictionRule[] = [];
 
   constructor(private readonly prisma: PrismaService) {}
@@ -34,16 +35,17 @@ export class DataRightsService implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     // jurisdiction_policy 由部署期 seed-platform-catalogs 写入；运行时只通过 app_user (this.prisma) 只读加载。
     // 单一产品运行路径：缺 managed dependency 时进程必须能启动做诊断
-    // （readiness 由 database 组件关闭）。规则为空 → 引擎对 red 数据 fail-closed，
+    // （readiness 由 database 组件关闭）。规则加载失败仅限制依赖政策的判断，
     // 绝不允许在这里抛错杀死 bootstrap。
     try {
       await this.loadRules();
       if (this.rules.length === 0) {
         this.logger.error(
-          'jurisdiction_policy is empty — DataRights fail-closed until seed-platform-catalogs runs',
+          'jurisdiction_policy is empty — default policy applies until seed-platform-catalogs runs',
         );
       }
     } catch (err) {
+      this.loadFailed = true;
       this.logger.error(`jurisdiction_policy loadRules FAILED — DataRights fail-closed with zero rules: ${String(err)}`);
     }
   }
@@ -55,6 +57,7 @@ export class DataRightsService implements OnModuleInit {
       orderBy: { id: 'asc' },
     });
     this.rules = rows.map(toRule);
+    this.loadFailed = false;
     return this.rules.length;
   }
 
@@ -65,7 +68,11 @@ export class DataRightsService implements OnModuleInit {
 
   /** 纯判定（不写日志）——预检/无租户上下文场景。 */
   evaluate(ctx: DataRightsContext): DataRightsDecision {
-    return evaluateDataRights(ctx, this.rules);
+    const decision = evaluateDataRights(ctx, this.rules);
+    if (this.loadFailed && decision.reason === 'default_allow') {
+      return { ...decision, allowed: false, effect: 'DENY', reason: 'policy_unavailable' };
+    }
+    return decision;
   }
 
   /** 判定 + 写 policy_decision_log（**自开**租户 RLS 事务，append-only）——预检/无外层事务的场景。 */
@@ -131,7 +138,9 @@ function policyDecisionLogRow(
     processorJurisdiction: ctx.processorJurisdiction,
     effect: decision.effect,
     allowed: decision.allowed,
-    reason: decision.reason,
+    reason: ctx.action === 'DERIVE' || ctx.action === 'EXPORT'
+      ? `${decision.reason}:evidence=${ctx.hasEvidence ?? 'unknown'}`
+      : decision.reason,
     ruleId: decision.ruleId,
     ruleVersion: decision.ruleVersion,
     article14Required: decision.article14NoticeRequired,

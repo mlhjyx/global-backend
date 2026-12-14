@@ -14,7 +14,7 @@ import { PLATFORM_INTENT_PAGES_PER_SOURCE_MAX } from '../platform-authority/plat
 
 import { platformPrivateDigest } from '../compliance/platform-contact-erasure';
 import { contentHashOf } from '../acquisition/clean';
-import { lockMonitoredSource, resolveSourceEntityRetention } from '../acquisition/source-entity-retention';
+import { lockMonitoredSource, resolveSourceEntityRetention, sourceEntityRetentionEnabled } from '../acquisition/source-entity-retention';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 import { isAdmissibleSameSiteRedirect } from '../adapters/same-site-redirect';
@@ -152,7 +152,7 @@ export class WebsiteWatchService {
     const existing = await database.sourceEntity.findMany({ where: { sourceId } });
     const existingById = new Map(existing.map((e) => [e.externalId, e]));
     const now = new Date();
-    const retention = await resolveSourceEntityRetention(database, companyDomain);
+    const retention = await resolveSourceEntityRetention(database, companyDomain, now);
     const changes: Omit<Prisma.SourceEntityChangeCreateManyInput, 'expiresAt'>[] = [];
     const mutations: Array<(database: WebsiteWatchWriteDb) => Promise<void>> = [];
     let pagesFetched = 0, pagesMissed = 0, added = 0, changed = 0;
@@ -245,7 +245,7 @@ export class WebsiteWatchService {
       for (const mutation of mutations) await mutation(database);
       if (changes.length) await database.sourceEntityChange.createMany({
         data: changes.map((change) => ({
-          ...change, createdAt: now, expiresAt: new Date(now.getTime() + retention.events),
+          ...change, createdAt: now, expiresAt: retention.events,
         })),
       });
       await database.sourceFetch.update({
@@ -322,9 +322,9 @@ export class WebsiteWatchService {
     const sources = await prisma.monitoredSource.findMany({ where: { providerKey: WEB_WATCH_KEY }, select: { id: true } });
     if (!sources.length) return { deleted: 0 };
     const sourceIds = sources.map((s) => s.id);
-    const res = await writer.sourceEntityChange.deleteMany({
+    const res = sourceEntityRetentionEnabled() ? await writer.sourceEntityChange.deleteMany({
       where: { sourceId: { in: sourceIds }, createdAt: { lt: cutoff }, expiresAt: { lte: now } },
-    });
+    }) : { count: 0 };
     let reapedFetches = 0;
     if (typeof writer.sourceFetch?.updateMany === 'function') {
       const reaped = await writer.sourceFetch

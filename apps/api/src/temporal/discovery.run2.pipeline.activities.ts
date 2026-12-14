@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 /**
@@ -662,7 +663,7 @@ export function createRun2PipelineActivities(deps: {
         deps.providers.routeSignalEnrichment(tx as never),
       );
       if (!enrichers.length) return { matched: 0, provider: null, skipped: 'no_provider' };
-      const suspended = new Set(
+      const suspended = new Set(!enforceSourceSuspensions() ? [] :
         (
           await deps.prisma.sourcePolicy.findMany({
             where: { reviewStatus: 'SUSPENDED' },

@@ -1,5 +1,6 @@
 import {
   Body,
+  ForbiddenException,
   Controller,
   Get,
   HttpCode,
@@ -29,6 +30,7 @@ import {
   Matches,
   ValidateNested,
 } from 'class-validator';
+import { DNC_READER_ROLE, DNC_READ_SCOPE } from '../auth/scopes';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
@@ -89,7 +91,46 @@ const WORKSPACE_SUPPRESSION_ITEM_SCHEMA = {
   },
 };
 
-class CheckOutreachDncDto {
+class ReadWorkspaceDto {
+  @ApiPropertyOptional({ format: 'uuid', description: '可选空间断言，必须与签名空间相同' })
+  @IsOptional()
+  @IsUUID()
+  workspaceId?: string;
+}
+
+class BoundRecipientDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  companyId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  contactId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  contactPointId!: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  title?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  department?: string;
+}
+
+class CheckOutreachDncDto extends ReadWorkspaceDto {
+  @ApiPropertyOptional({ type: BoundRecipientDto, description: '仅后台发信主体校验单封已绑定收件人，身份变化按禁联返回' })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => BoundRecipientDto)
+  binding?: BoundRecipientDto;
+
   @ApiProperty({
     type: [String],
     maxItems: OUTREACH_DNC_MAX_EMAILS,
@@ -112,7 +153,7 @@ class CheckChannelItemDto {
   value!: string;
 }
 
-class CheckWorkspaceChannelsDto {
+class CheckWorkspaceChannelsDto extends ReadWorkspaceDto {
   @ApiProperty({
     type: [CheckChannelItemDto],
     maxItems: OUTREACH_DNC_MAX_EMAILS,
@@ -239,12 +280,12 @@ export class OutreachDncController {
   @Post('check')
   @HttpCode(200)
   @UseGuards(AuthGuard, ScopesGuard)
-  @RequireScopes('compliance:manage')
+  @RequireScopes(DNC_READ_SCOPE)
   @ApiBearerAuth()
   @ApiOperation({
     summary: '检查邮箱是否命中本空间有效禁联、租户制裁隔离或平台全局硬退信',
     description:
-      '任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。',
+      '任一命中即 suppressed=true；调用方必须 fail closed。需 outreach:dnc:read 或 compliance:manage，空间仅取自签名。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -252,8 +293,17 @@ export class OutreachDncController {
     properties: { results: { type: 'array', items: { type: 'object', additionalProperties: true } } },
   })
   async check(@Ctx() ctx: RequestContext, @Body() dto: CheckOutreachDncDto) {
+    if ((dto.workspaceId && dto.workspaceId.toLowerCase() !== ctx.workspaceId) ||
+        (dto.binding && (!ctx.roles.includes(DNC_READER_ROLE) || dto.emails.length !== 1))) {
+      throw new ForbiddenException('DNC read scope mismatch');
+    }
     const results = await this.dnc.check(ctx.workspaceId, dto.emails);
-    return envelope({ results });
+    if (dto.binding && !await this.dnc.matchesBoundRecipient(ctx.workspaceId, dto.emails[0], dto.binding)) {
+      return envelope({ results: results.map(({ emailHash }) => ({
+        emailHash, suppressed: true, reasons: ['tenant:contact_changed'],
+      })) });
+    }
+    return envelope({ results: dto.binding ? results.map(row => ({ ...row, bindingVerified: true })) : results });
   }
 
   @Post('suppress')
@@ -426,12 +476,12 @@ export class OutreachDncController {
   @Post('workspace/check-channels')
   @HttpCode(200)
   @UseGuards(AuthGuard, ScopesGuard)
-  @RequireScopes('compliance:manage')
+  @RequireScopes(DNC_READ_SCOPE)
   @ApiBearerAuth()
   @ApiOperation({
     summary: '多通道外联前禁联检查（email / phone / whatsapp）',
     description:
-      '检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。',
+      '检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），需 outreach:dnc:read 或 compliance:manage。只读身份仅返回匹配摘要、命中与原因，操作人和时间置空，不可撤回。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -461,7 +511,13 @@ export class OutreachDncController {
     @Ctx() ctx: RequestContext,
     @Body() dto: CheckWorkspaceChannelsDto,
   ) {
+    if (dto.workspaceId && dto.workspaceId.toLowerCase() !== ctx.workspaceId) {
+      throw new ForbiddenException('DNC read scope mismatch');
+    }
     const results = await this.dnc.checkChannels(ctx.workspaceId, dto.channels);
-    return envelope({ results });
+    if (ctx.scopes?.includes('compliance:manage')) return envelope({ results });
+    return envelope({ results: results.map(({ type, valueHash, suppressed, reasons, reason }) => ({
+      type, valueHash, suppressed, reasons, reason, actorId: null, suppressedAt: null, revocable: false, scope: null,
+    })) });
   }
 }

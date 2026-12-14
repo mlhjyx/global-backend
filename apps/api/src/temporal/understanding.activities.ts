@@ -59,8 +59,7 @@ import { describeWebsiteIndustry } from '../company/understanding-industry';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../tools/tool-contract';
 import { resolveWebOriginViaBroker, WebOriginCallerPolicyError } from '../discovery/web-origin';
-import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS } from '../execution-limits/redis-rate-limit-store';
-import { DeferredDomainWait, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
+import { DeferredDomainWait, HOMEPAGE_DEFER_THRESHOLD_MS, MAX_DEFERRED_HOMEPAGE_DELAY_MS } from '../execution-limits/seller-homepage-delay';
 import {
   extractSameSiteLinks,
   extractSellerWebsiteLinks,
@@ -195,7 +194,7 @@ function cachedHomepagePlan(website: string): DeferredHomepage | undefined {
   const url = URL.parse(website);
   if (!url || classifySellerWebsiteChannel(website) !== 'official_website') return undefined;
   const delayMs = cachedAllowedDelay(url);
-  if (!delayMs || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS) return undefined;
+  if (!delayMs || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS) return undefined;
   if (delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
     throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
   }
@@ -207,7 +206,7 @@ function delayedHomepage(error: unknown, website: string): DeferredHomepage | un
       error.reason !== 'crawl_delay_budget_exceeded') return undefined;
   const rule = cachedRobotsRule(error.robotsOrigin);
   const delayMs = rule?.crawlDelayMs ?? 0;
-  if (!rule || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS) return undefined;
+  if (!rule || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS) return undefined;
   if (delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS) {
     throw ApplicationFailure.nonRetryable('ROBOTS_CRAWL_DELAY_EXCEEDED', 'ROBOTS_CRAWL_DELAY_EXCEEDED');
   }
@@ -556,7 +555,7 @@ export function createUnderstandingActivities(deps: {
     } catch (error) {
       if (error instanceof ApplicationFailure ||
           (error instanceof WebOriginCallerPolicyError && error.robotsOrigin &&
-            (cachedRobotsRule(error.robotsOrigin)?.crawlDelayMs ?? 0) > DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) throw error;
+            (cachedRobotsRule(error.robotsOrigin)?.crawlDelayMs ?? 0) > HOMEPAGE_DEFER_THRESHOLD_MS)) throw error;
       const denied = policyDenialFailure(error);
       if (denied) throw denied;
       if (isExecutionControlError(error) || isHttpFirstFatalError(error) || signal?.aborted) {
@@ -1662,7 +1661,7 @@ export function createUnderstandingActivities(deps: {
         const url = args.link?.url ?? args.deferred.url;
         const authority = websiteAuthority(args.website);
         if (!authority || !belongsToSite(url, authority) || classifySellerWebsiteChannel(args.website) !== 'official_website' ||
-            !Number.isSafeInteger(delayMs) || delayMs <= DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS ||
+            !Number.isSafeInteger(delayMs) || delayMs <= HOMEPAGE_DEFER_THRESHOLD_MS ||
             delayMs > MAX_DEFERRED_HOMEPAGE_DELAY_MS || !Number.isSafeInteger(readyAt) || Date.now() < readyAt) {
           throw ApplicationFailure.nonRetryable('ROBOTS_DISALLOWED', 'ROBOTS_DISALLOWED');
         }
