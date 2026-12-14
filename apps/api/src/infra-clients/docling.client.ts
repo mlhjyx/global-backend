@@ -160,6 +160,8 @@ function extractPagesInfo(jsonContent: unknown): {
   const entries = Object.entries(jsonContent.pages);
   const pageCount = entries.length > 0 ? entries.length : undefined;
   const pageImages: DoclingPageImage[] = [];
+  const hasStructuredTextStats =
+    Array.isArray(jsonContent.texts) || Array.isArray(jsonContent.tables);
   const pageTextChars: Record<number, number> = {};
   const sorted = entries
     .map(([key, value]) => ({
@@ -170,7 +172,9 @@ function extractPagesInfo(jsonContent: unknown): {
     .sort((a, b) => a.pageNo - b.pageNo);
 
   for (const entry of sorted) {
-    pageTextChars[entry.pageNo] = 0;
+    if (hasStructuredTextStats) {
+      pageTextChars[entry.pageNo] = 0;
+    }
     if (pageImages.length >= MAX_EXTRACTED_PAGE_IMAGES) continue;
     if (!isRecord(entry.value) || !isRecord(entry.value.image)) continue;
     const uri = entry.value.image.uri;
@@ -209,7 +213,7 @@ function extractPagesInfo(jsonContent: unknown): {
   return {
     ...(pageCount !== undefined ? { pageCount } : {}),
     pageImages,
-    ...(Object.keys(pageTextChars).length > 0 ? { pageTextChars } : {}),
+    ...(hasStructuredTextStats && Object.keys(pageTextChars).length > 0 ? { pageTextChars } : {}),
   };
 }
 
@@ -465,9 +469,10 @@ export class DoclingClient {
       }
       const json = parsed as DoclingResponse;
       const rawMarkdown = json.document?.md_content;
-      const markdown = typeof rawMarkdown === 'string' ? rawMarkdown : '';
-      const pagesInfo = needJson ? extractPagesInfo(json.document?.json_content) : { pageImages: [] };
-      if (markdown.length === 0 && opts?.allowEmptyMarkdown !== true) {
+      const hasValidStatus =
+        json.status === undefined || json.status === 'success' || json.status === 'partial_success';
+      const hasValidDocument = isRecord(json.document) && typeof rawMarkdown === 'string' && hasValidStatus;
+      if (!hasValidDocument || (rawMarkdown.length === 0 && opts?.allowEmptyMarkdown !== true)) {
         const invalidInput = hasDocumentInputFailure(parsed);
         throw new KbIngestError(
           invalidInput ? 'KB_DOCUMENT_INVALID' : 'KB_DOCLING_UNAVAILABLE',
@@ -476,6 +481,8 @@ export class DoclingClient {
           `docling returned no markdown (status=${json.status ?? 'unknown'})`,
         );
       }
+      const markdown = rawMarkdown;
+      const pagesInfo = needJson ? extractPagesInfo(json.document?.json_content) : { pageImages: [] };
       return {
         markdown,
         ...(pagesInfo.pageCount !== undefined ? { pageCount: pagesInfo.pageCount } : {}),

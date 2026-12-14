@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import { chunkMarkdown, formatDocPageMarker } from '../common/chunker';
+import { chunkMarkdown, formatDocPageMarker, formatDocPageUnknownMarker } from '../common/chunker';
 import type { DoclingAsyncOptions, DoclingClient, DoclingPageImage } from '../infra-clients/docling.client';
 import type { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import { KbIngestError } from '../infra-clients/kb-errors';
@@ -18,8 +18,7 @@ import {
 import { createSellerDocumentPendingCleanupActivities } from './seller-document-pending-cleanup.activities';
 import type { SellerDocumentClaimsService } from './seller-document-claims.service';
 import {
-  buildProductClaimSuggestions,
-  filterGroundedDocumentProducts,
+  groundDocumentProductsWithSuggestions,
   normalizePdfPuaAscii,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
@@ -109,7 +108,12 @@ type ClaimedRow = {
   docling_tasks?: unknown;
 };
 
-type DoclingTasks = { primary?: string; ocr?: string };
+/** `pageMap` 中用于存放缺少可信页码归属的正文槽位（输出为 `<!-- doc-page:unknown -->`）。 */
+export const UNKNOWN_DOC_PAGE = 0;
+
+type DoclingTasks = Record<string, string>;
+
+const DOCLING_TASK_KEY_RE = /^(?:primary|render|ocr):[a-z0-9-]+$/u;
 
 type ParsedMetaState = {
   chunks: number;
@@ -129,11 +133,13 @@ function backoffSeconds(attempt: number): number {
 
 function readDoclingTasks(value: unknown): DoclingTasks {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
-  const { primary, ocr } = value as Record<string, unknown>;
-  return {
-    ...(typeof primary === 'string' ? { primary } : {}),
-    ...(typeof ocr === 'string' ? { ocr } : {}),
-  };
+  const tasks: DoclingTasks = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (DOCLING_TASK_KEY_RE.test(key) && typeof entry === 'string' && entry.length > 0) {
+      tasks[key] = entry;
+    }
+  }
+  return tasks;
 }
 
 function stripControlChars(input: string): string {
@@ -188,15 +194,31 @@ function stripDoclingImagePlaceholders(text: string): string {
   return text.replace(DOCLING_IMAGE_PLACEHOLDER_RE, '').trim();
 }
 
-/** 按 Docling 分页占位符拆分每页正文并解码 PDF 私有区字体，返回 1-based 页码映射。 */
+/**
+ * 按 Docling 分页占位符拆分每页正文并解码 PDF 私有区字体，返回页码映射。
+ * 当多页文档缺少显式分页占位符时，非空正文归入 `UNKNOWN_DOC_PAGE (0)`，绝不凭空归属到第 1 页。
+ */
 export function splitDoclingPagesToMap(
   rawMarkdown: string,
   startPage: number,
   expectedPageCount?: number,
 ): Map<number, string> {
   const normalized = normalizePdfPuaAscii(rawMarkdown);
-  const parts = normalized.split(DOCLING_PAGE_BREAK_PLACEHOLDER);
   const map = new Map<number, string>();
+  const hasExplicitBreaks = normalized.includes(DOCLING_PAGE_BREAK_PLACEHOLDER);
+  if (!hasExplicitBreaks && expectedPageCount !== 1) {
+    const stripped = stripDoclingImagePlaceholders(normalized);
+    if (stripped.length > 0) {
+      map.set(UNKNOWN_DOC_PAGE, stripped);
+      return map;
+    }
+    const emptySlots = Math.max(1, expectedPageCount ?? 1);
+    for (let i = 0; i < emptySlots; i += 1) {
+      map.set(startPage + i, '');
+    }
+    return map;
+  }
+  const parts = normalized.split(DOCLING_PAGE_BREAK_PLACEHOLDER);
   const totalSlots = Math.max(parts.length, expectedPageCount ?? 0);
   for (let i = 0; i < totalSlots; i += 1) {
     const content = stripDoclingImagePlaceholders(parts[i] ?? '');
@@ -209,13 +231,17 @@ export function assembleAnnotatedPageMarkdown(pageMap: ReadonlyMap<number, strin
   const entries = [...pageMap.entries()]
     .filter(([, text]) => text.trim().length > 0)
     .sort((a, b) => a[0] - b[0]);
-  return entries.map(([pageNo, text]) => `${formatDocPageMarker(pageNo)}\n${text.trim()}`).join('\n\n');
+  return entries
+    .map(([pageNo, text]) =>
+      `${pageNo >= 1 ? formatDocPageMarker(pageNo) : formatDocPageUnknownMarker()}\n${text.trim()}`,
+    )
+    .join('\n\n');
 }
 
 /**
  * 逐页稀疏检测（同时覆盖纯扫描件与文字+扫描混排 PDF）：
- * 优先按 Docling JSON 原始文本层 `pageTextChars` 逐页判断（<150 非空白字即判稀疏）；
- * 无逐页统计时回退到页切片文本密度或整文档 `isSparsePdfText`。
+ * 按页合并 Docling JSON 原始文本层 `pageTextChars` 与显式页映射字符数（缺页回退补齐，避免部分统计漏检缺页或全零元数据误判已提取正文）；
+ * 两者均无逐页数据时回退到整文档 `isSparsePdfText`。
  */
 export function detectSparsePdfPages(args: {
   readonly pageTextChars?: Readonly<Record<number, number>>;
@@ -225,27 +251,46 @@ export function detectSparsePdfPages(args: {
   readonly startPage?: number;
 }): number[] {
   const startPage = args.startPage ?? 1;
-  if (args.pageTextChars && Object.keys(args.pageTextChars).length > 0) {
-    return Object.entries(args.pageTextChars)
-      .map(([k, count]) => ({ pageNo: Number(k), count }))
-      .filter((entry) => Number.isSafeInteger(entry.pageNo) && entry.pageNo >= 1)
-      .sort((a, b) => a.pageNo - b.pageNo)
-      .filter((entry) => entry.count < SPARSE_PDF_MIN_CHARS_PER_PAGE)
-      .map((entry) => entry.pageNo);
+  const pageCount = Math.max(1, args.parsedPages);
+  const explicitPageMapKeys = [...args.pageMap.keys()].filter((p) => Number.isSafeInteger(p) && p >= 1);
+  const statMap = new Map<number, number>();
+  if (args.pageTextChars) {
+    for (const [k, count] of Object.entries(args.pageTextChars)) {
+      const pageNo = Number(k);
+      if (Number.isSafeInteger(pageNo) && pageNo >= 1 && typeof count === 'number' && Number.isFinite(count)) {
+        statMap.set(pageNo, count);
+      }
+    }
   }
-  const hasExplicitPageBreaks = args.rawMarkdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER);
-  if (hasExplicitPageBreaks && args.pageMap.size > 0) {
-    return [...args.pageMap.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .filter(([, text]) => text.replace(/\s+/gu, '').length < SPARSE_PDF_MIN_CHARS_PER_PAGE)
-      .map(([pageNo]) => pageNo);
+
+  if (statMap.size === 0 && explicitPageMapKeys.length === 0) {
+    if (!isSparsePdfText(args.rawMarkdown, pageCount)) return [];
+    const pages: number[] = [];
+    for (let p = startPage; p < startPage + pageCount; p += 1) {
+      pages.push(p);
+    }
+    return pages;
   }
-  if (!isSparsePdfText(args.rawMarkdown, args.parsedPages)) return [];
-  const pages: number[] = [];
-  for (let p = startPage; p < startPage + Math.max(1, args.parsedPages); p += 1) {
-    pages.push(p);
+
+  const candidatePages = new Set<number>();
+  for (let p = startPage; p < startPage + pageCount; p += 1) {
+    candidatePages.add(p);
   }
-  return pages;
+  for (const p of statMap.keys()) candidatePages.add(p);
+  for (const p of explicitPageMapKeys) candidatePages.add(p);
+
+  return [...candidatePages]
+    .sort((a, b) => a - b)
+    .filter((pageNo) => {
+      const statChars = statMap.get(pageNo);
+      const mapText = args.pageMap.get(pageNo);
+      const mapChars = mapText !== undefined ? mapText.replace(/\s+/gu, '').length : undefined;
+      const effectiveChars =
+        statChars !== undefined && mapChars !== undefined
+          ? Math.max(statChars, mapChars)
+          : (statChars ?? mapChars ?? 0);
+      return effectiveChars < SPARSE_PDF_MIN_CHARS_PER_PAGE;
+    });
 }
 
 /** 将有序页码列表合并为最小闭区间段，避免混排文档重复渲染非稀疏文本页。 */
@@ -269,22 +314,33 @@ export function groupContiguousPageRanges(pages: readonly number[]): Array<reado
   return ranges;
 }
 
+export interface InjectVisionMarkdownResult {
+  readonly populatedPages: ReadonlySet<number>;
+  readonly hasUnattributedText: boolean;
+}
+
 export function injectVisionMarkdownIntoPages(
   pageMap: Map<number, string>,
   targetPages: readonly number[],
   visionMarkdown: string,
-): void {
+): InjectVisionMarkdownResult {
+  const populatedPages = new Set<number>();
+  let hasUnattributedText = false;
   const trimmed = visionMarkdown.trim();
-  if (!trimmed || targetPages.length === 0) return;
+  if (!trimmed || targetPages.length === 0) {
+    return { populatedPages, hasUnattributedText };
+  }
   const appendPage = (pageNo: number, body: string) => {
     const cleaned = body.trim();
     if (!cleaned) return;
     const existing = pageMap.get(pageNo)?.trim() ?? '';
     pageMap.set(pageNo, existing ? `${existing}\n\n${cleaned}` : cleaned);
+    if (pageNo >= 1) populatedPages.add(pageNo);
+    else hasUnattributedText = true;
   };
   if (targetPages.length === 1) {
     appendPage(targetPages[0]!, trimmed);
-    return;
+    return { populatedPages, hasUnattributedText };
   }
 
   const targetSet = new Set(targetPages);
@@ -310,6 +366,15 @@ export function injectVisionMarkdownIntoPages(
   }
 
   if (markers.length > 0) {
+    // 首个分页标记前的正文不得丢弃：保留到未知页槽位（过滤掉仅起壳作用的 `## Pages 2, 5` 标题）
+    const preamble = lines
+      .slice(0, markers[0]!.lineIdx)
+      .filter((l) => !/^#{1,3}\s+.*\bpages\s+\d+\s*,/iu.test(l.trim()))
+      .join('\n')
+      .trim();
+    if (preamble) {
+      appendPage(UNKNOWN_DOC_PAGE, preamble);
+    }
     for (let i = 0; i < markers.length; i += 1) {
       const cur = markers[i]!;
       const startLine = cur.keepLine ? cur.lineIdx : cur.lineIdx + 1;
@@ -317,10 +382,12 @@ export function injectVisionMarkdownIntoPages(
       const body = lines.slice(startLine, endLine).join('\n').trim();
       appendPage(cur.pageNo, body);
     }
-    return;
+    return { populatedPages, hasUnattributedText };
   }
 
-  appendPage(targetPages[0]!, trimmed);
+  // 多页转写缺少明确分页标记时，不凭空归属到首个目标页，改存未知页槽位
+  appendPage(UNKNOWN_DOC_PAGE, trimmed);
+  return { populatedPages, hasUnattributedText };
 }
 
 function summarizePrimaryPageCoverage(
@@ -338,18 +405,6 @@ function summarizePrimaryPageCoverage(
       ? (doclingPageCount ?? PRIORITY_PDF_PAGES) >= PRIORITY_PDF_PAGES
       : totalPages > PRIORITY_PDF_PAGES);
   return { totalPages, parsedPages, tailPagesPending };
-}
-
-function buildSyntheticMarkdownFromProducts(products: readonly SellerDocumentAiProduct[]): string {
-  if (products.length === 0) return '';
-  return products
-    .map((p) => {
-      const lines = [`### ${p.name}`];
-      if (p.description) lines.push(p.description);
-      if (p.evidence) lines.push(`> ${p.evidence}`);
-      return lines.join('\n');
-    })
-    .join('\n\n');
 }
 
 export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps) {
@@ -546,12 +601,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     const filename = resolveDoclingFilename(input.documentId, row.filename, row.mime);
     const isPdf = row.mime === 'application/pdf';
     let doclingTasks = readDoclingTasks(row.docling_tasks);
-    const localAsync = (phase: keyof DoclingTasks): DoclingAsyncOptions => ({
-      taskId: doclingTasks[phase],
+    const localAsync = (taskKey: string): DoclingAsyncOptions => ({
+      taskId: doclingTasks[taskKey],
       saveTaskId: async (taskId) => {
         const next = { ...doclingTasks };
-        if (taskId) next[phase] = taskId;
-        else delete next[phase];
+        if (taskId) next[taskKey] = taskId;
+        else delete next[taskKey];
         await saveDoclingTasks(input, leaseToken, next);
         doclingTasks = next;
       },
@@ -561,6 +616,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       isPdf &&
       ((detectedPages !== null && detectedPages > PRIORITY_PDF_PAGES) ||
         (detectedPages === null && content.byteLength > LARGE_UNKNOWN_PDF_BYTES));
+    const primaryTaskKey = usePriorityWindow ? `primary:1-${PRIORITY_PDF_PAGES}` : 'primary:all';
 
     let rawMarkdown: string;
     let doclingPageCount: number | undefined;
@@ -578,7 +634,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
               returnPageCount: true,
               mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
               allowEmptyMarkdown: true,
-              localAsync: localAsync('primary'),
+              localAsync: localAsync(primaryTaskKey),
             }
           : isPdf
             ? {
@@ -586,7 +642,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 returnPageCount: true,
                 mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
                 allowEmptyMarkdown: true,
-                localAsync: localAsync('primary'),
+                localAsync: localAsync(primaryTaskKey),
               }
             : undefined,
       );
@@ -601,14 +657,15 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       return { ok: false, code: 'DOCUMENT_PARSE_UNAVAILABLE', terminal: false };
     }
 
-    const { totalPages, parsedPages, tailPagesPending } = summarizePrimaryPageCoverage(
+    const coverage = summarizePrimaryPageCoverage(
       detectedPages,
       doclingPageCount,
       usePriorityWindow,
     );
+    const totalPages = coverage.totalPages;
+    let parsedPages = coverage.parsedPages;
+    let tailPagesPending = coverage.tailPagesPending;
 
-    const hasPageStructure =
-      isPdf && (rawMarkdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER) || pageTextChars !== undefined);
     const pageMap = isPdf
       ? splitDoclingPagesToMap(rawMarkdown, 1, parsedPages ?? doclingPageCount)
       : new Map<number, string>();
@@ -618,26 +675,28 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     let visionProducts: SellerDocumentAiProduct[] = [];
 
     // L3 逐页按需兜底：基于 do_ocr=false 的原始文本层密度精准识别纯扫描件及混排扫描页；
-    // 有模型网关时先渲染扫描页 PNG 走视觉识图，仅当无网关或视觉失败/无图时回退 CPU force_ocr。
-    const sparsePages = isPdf
+    // 6 页上限只用于识图成本控制；其余未覆及或识图未恢复的稀疏页全部走 CPU force_ocr，绝不静默丢页。
+    const allSparsePages = isPdf
       ? detectSparsePdfPages({
           pageTextChars,
           pageMap,
           rawMarkdown: markdown,
           parsedPages: parsedPages ?? doclingPageCount ?? 1,
-        }).slice(0, VISION_FALLBACK_MAX_PAGES)
+        })
       : [];
 
-    if (isPdf && sparsePages.length > 0) {
+    if (isPdf && allSparsePages.length > 0) {
       pulse('parse_ocr_vision');
-      const sparseSet = new Set(sparsePages);
-      const sparseRanges = groupContiguousPageRanges(sparsePages);
-      let visionSucceeded = false;
+      const visionTargetPages = allSparsePages.slice(0, VISION_FALLBACK_MAX_PAGES);
+      const visionTargetSet = new Set(visionTargetPages);
+      const visionRanges = groupContiguousPageRanges(visionTargetPages);
+      const visionRecoveredPages = new Set<number>();
 
-      if (deps.gateway) {
+      if (deps.gateway && visionTargetPages.length > 0) {
         const renderedImages: DoclingPageImage[] = [];
         let renderFailedRetryable = false;
-        for (const [idx, range] of sparseRanges.entries()) {
+        for (const range of visionRanges) {
+          const renderTaskKey = `render:${range[0]}-${range[1]}`;
           try {
             const renderResult = await deps.docling.convertToMarkdown(
               filename,
@@ -650,11 +709,11 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 includePageImages: true,
                 imagesScale: 1.5,
                 allowEmptyMarkdown: true,
-                ...(idx === 0 && sparseRanges.length === 1 ? { localAsync: localAsync('ocr') } : {}),
+                localAsync: localAsync(renderTaskKey),
               },
             );
             for (const img of renderResult.pageImages ?? []) {
-              if (sparseSet.has(img.pageNo) && renderedImages.length < VISION_FALLBACK_MAX_PAGES) {
+              if (visionTargetSet.has(img.pageNo) && renderedImages.length < VISION_FALLBACK_MAX_PAGES) {
                 renderedImages.push(img);
               }
             }
@@ -682,28 +741,37 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           if (vision.visionUsed) {
             visionUsed = true;
             visionProducts = vision.products;
-            const extraMd =
-              vision.transcribedMarkdown?.trim() || buildSyntheticMarkdownFromProducts(vision.products);
+            // 严禁把模型自述产品摘要当成独立原文落入分块，避免循环自证
+            const extraMd = vision.transcribedMarkdown?.trim() ?? '';
             if (extraMd) {
-              visionSucceeded = true;
-              if (hasPageStructure) {
-                injectVisionMarkdownIntoPages(
-                  pageMap,
-                  renderedImages.map((img) => img.pageNo),
-                  extraMd,
-                );
-              } else {
-                markdown = markdown.trim() ? `${markdown.trim()}\n\n${extraMd}` : extraMd;
+              const targetPageNos = renderedImages.map((img) => img.pageNo);
+              const injected = injectVisionMarkdownIntoPages(pageMap, targetPageNos, extraMd);
+              if (injected.populatedPages.size > 0) {
+                for (const pageNo of injected.populatedPages) {
+                  visionRecoveredPages.add(pageNo);
+                }
+              } else if (injected.hasUnattributedText) {
+                for (const pageNo of targetPageNos) {
+                  visionRecoveredPages.add(pageNo);
+                }
               }
             }
           }
-        } else if (renderFailedRetryable && deps.docling.backendMode === 'local' && !markdown.trim()) {
+        } else if (
+          renderFailedRetryable &&
+          deps.docling.backendMode === 'local' &&
+          !assembleAnnotatedPageMarkdown(pageMap)
+        ) {
           return { ok: false, code: 'DOCUMENT_PARSE_UNAVAILABLE', terminal: false };
         }
       }
 
-      if (!visionSucceeded) {
-        for (const [idx, range] of sparseRanges.entries()) {
+      const ocrFallbackPages = allSparsePages.filter((p) => !visionRecoveredPages.has(p));
+      if (ocrFallbackPages.length > 0) {
+        const ocrFallbackSet = new Set(ocrFallbackPages);
+        const failedOcrPages = new Set<number>();
+        for (const range of groupContiguousPageRanges(ocrFallbackPages)) {
+          const ocrTaskKey = `ocr:${range[0]}-${range[1]}`;
           try {
             const ocrResult = await deps.docling.convertToMarkdown(
               filename,
@@ -715,37 +783,59 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                 forceOcr: true,
                 mdPageBreakPlaceholder: DOCLING_PAGE_BREAK_PLACEHOLDER,
                 allowEmptyMarkdown: true,
-                ...(idx === 0 && sparseRanges.length === 1 ? { localAsync: localAsync('ocr') } : {}),
+                localAsync: localAsync(ocrTaskKey),
               },
             );
             const ocrMd = normalizePdfPuaAscii(ocrResult.markdown);
-            if (hasPageStructure) {
-              const ocrMap = splitDoclingPagesToMap(ocrMd, range[0], range[1] - range[0] + 1);
-              for (const [pageNo, pageText] of ocrMap.entries()) {
-                if (!sparseSet.has(pageNo)) continue;
-                const existing = pageMap.get(pageNo) ?? '';
-                if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
-                  pageMap.set(pageNo, pageText);
+            const ocrMap = splitDoclingPagesToMap(ocrMd, range[0], range[1] - range[0] + 1);
+            for (const [pageNo, pageText] of ocrMap.entries()) {
+              if (pageNo === UNKNOWN_DOC_PAGE) {
+                if (pageText.trim()) {
+                  const existing = pageMap.get(UNKNOWN_DOC_PAGE)?.trim() ?? '';
+                  pageMap.set(
+                    UNKNOWN_DOC_PAGE,
+                    existing ? `${existing}\n\n${pageText.trim()}` : pageText.trim(),
+                  );
                 }
+                continue;
               }
-            } else if (ocrMd.replace(/\s+/gu, '').length > markdown.replace(/\s+/gu, '').length) {
-              markdown = ocrMd;
+              if (!ocrFallbackSet.has(pageNo)) continue;
+              const existing = pageMap.get(pageNo) ?? '';
+              if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
+                pageMap.set(pageNo, pageText);
+              }
             }
           } catch (ocrError) {
             if (signal?.aborted) throw ocrError;
             const retryable = ocrError instanceof KbIngestError && ocrError.disposition === 'retryable';
-            if (deps.docling.backendMode === 'local' && (doclingTasks.ocr || (!markdown.trim() && retryable))) {
+            const hasRecoveredText = assembleAnnotatedPageMarkdown(pageMap).length > 0;
+            if (deps.docling.backendMode === 'local' && (doclingTasks[ocrTaskKey] || (!hasRecoveredText && retryable))) {
               return { ok: false, code: 'DOCUMENT_PARSE_UNAVAILABLE', terminal: false };
             }
+            for (let p = range[0]; p <= range[1]; p += 1) {
+              if (ocrFallbackSet.has(p)) failedOcrPages.add(p);
+            }
             log.warn(`seller document force_ocr fallback skipped (${input.documentId}, range=${range[0]}-${range[1]})`);
+          }
+        }
+        // 未恢复的尾部稀疏页必须如实缩减 parsedPages 并标记待续，严禁静默丢页却报完成
+        if (failedOcrPages.size > 0) {
+          const earliestFailed = Math.min(...failedOcrPages);
+          if (earliestFailed > 1) {
+            const coveredUntil = earliestFailed - 1;
+            parsedPages = parsedPages !== undefined ? Math.min(parsedPages, coveredUntil) : coveredUntil;
+            tailPagesPending = true;
+            for (const existingPage of [...pageMap.keys()]) {
+              if (existingPage >= earliestFailed) pageMap.delete(existingPage);
+            }
           }
         }
       }
     }
 
-    if (isPdf && hasPageStructure) {
+    if (isPdf) {
       const assembled = assembleAnnotatedPageMarkdown(pageMap);
-      if (assembled) markdown = assembled;
+      markdown = assembled;
     }
 
     return {
@@ -829,10 +919,10 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       }
     }
 
-    // 确定性过滤跨型号错绑/倍率错，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
-    const groundedProducts = filterGroundedDocumentProducts(allProducts, args.chunks);
+    // 单遍构建分块索引：确定性过滤跨型号错绑/倍率错，并将已核验产品参数转为带出处的待审建议（遵守 #1292，不直接写正式 offering）。
+    const { groundedProducts, suggestionsByChunk: productSuggestionsByChunk } =
+      groundDocumentProductsWithSuggestions(allProducts, args.chunks);
     const aiProductsCount = new Set(groundedProducts.map(({ name }) => name)).size;
-    const productSuggestionsByChunk = buildProductClaimSuggestions(groundedProducts, args.chunks);
     for (const [seq, list] of productSuggestionsByChunk.entries()) {
       const existing = modelSuggestionsByChunk.get(seq) ?? [];
       modelSuggestionsByChunk.set(seq, [...existing, ...list]);
@@ -1134,18 +1224,16 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             const batchPageMap = splitDoclingPagesToMap(
               converted.markdown,
               batchStart,
-              converted.pageCount,
+              converted.pageCount ?? batchEnd - batchStart + 1,
             );
-            const batchHasPageStructure =
-              converted.markdown.includes(DOCLING_PAGE_BREAK_PLACEHOLDER) ||
-              converted.pageTextChars !== undefined;
             const batchSparsePages = detectSparsePdfPages({
               pageTextChars: converted.pageTextChars,
               pageMap: batchPageMap,
               rawMarkdown: normalizePdfPuaAscii(converted.markdown),
               parsedPages: converted.pageCount ?? batchEnd - batchStart + 1,
               startPage: batchStart,
-            }).slice(0, VISION_FALLBACK_MAX_PAGES);
+            });
+            const batchFailedOcrPages = new Set<number>();
             if (batchSparsePages.length > 0) {
               const batchSparseSet = new Set(batchSparsePages);
               for (const range of groupContiguousPageRanges(batchSparsePages)) {
@@ -1168,6 +1256,16 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                     range[1] - range[0] + 1,
                   );
                   for (const [pageNo, pageText] of ocrMap.entries()) {
+                    if (pageNo === UNKNOWN_DOC_PAGE) {
+                      if (pageText.trim()) {
+                        const existing = batchPageMap.get(UNKNOWN_DOC_PAGE)?.trim() ?? '';
+                        batchPageMap.set(
+                          UNKNOWN_DOC_PAGE,
+                          existing ? `${existing}\n\n${pageText.trim()}` : pageText.trim(),
+                        );
+                      }
+                      continue;
+                    }
                     if (!batchSparseSet.has(pageNo)) continue;
                     const existing = batchPageMap.get(pageNo) ?? '';
                     if (pageText.replace(/\s+/gu, '').length > existing.replace(/\s+/gu, '').length) {
@@ -1176,15 +1274,16 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
                   }
                 } catch (tailOcrErr) {
                   if (signal?.aborted) throw tailOcrErr;
+                  for (let p = range[0]; p <= range[1]; p += 1) {
+                    if (batchSparseSet.has(p)) batchFailedOcrPages.add(p);
+                  }
                   log.warn(
                     `seller document tail force_ocr fallback skipped (${input.documentId}, range=${range[0]}-${range[1]})`,
                   );
                 }
               }
             }
-            const annotatedBatch = batchHasPageStructure
-              ? assembleAnnotatedPageMarkdown(batchPageMap)
-              : normalizePdfPuaAscii(converted.markdown).trim();
+            const annotatedBatch = assembleAnnotatedPageMarkdown(batchPageMap);
             if (annotatedBatch) {
               tailMarkdownParts.push(annotatedBatch);
             }
@@ -1192,10 +1291,18 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             if (returnedCount !== undefined && returnedCount === 0) {
               break;
             }
-            lastParsedPage =
-              returnedCount !== undefined
-                ? Math.min(batchEnd, batchStart + returnedCount - 1)
-                : batchEnd;
+            if (batchFailedOcrPages.size > 0) {
+              partial = true;
+              const earliestFailed = Math.min(...batchFailedOcrPages);
+              if (earliestFailed > batchStart) {
+                lastParsedPage = Math.max(lastParsedPage, earliestFailed - 1);
+              }
+            } else {
+              lastParsedPage =
+                returnedCount !== undefined
+                  ? Math.min(batchEnd, batchStart + returnedCount - 1)
+                  : batchEnd;
+            }
             if (input.totalPages === undefined && returnedCount !== undefined && returnedCount < batchEnd - batchStart + 1) {
               break;
             }

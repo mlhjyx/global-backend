@@ -20,6 +20,11 @@ export function formatDocPageMarker(pageNumber: number): string {
   return `<!-- doc-page:${pageNumber} -->`;
 }
 
+/** 构造可供 `chunkMarkdown` 识别的未知页码重置标记（落块时清空 `meta.pageNumber`，避免凭空归属到前页或第 1 页）。 */
+export function formatDocPageUnknownMarker(): string {
+  return '<!-- doc-page:unknown -->';
+}
+
 const TARGET_CHARS = 1200; // 目标块大小（BGE-M3 上限远高于此，取检索友好粒度）
 const MAX_CHARS = 1600; // 硬上限（超长段落按句切分的封顶）
 const MIN_CHARS = 200; // 低于此与相邻块合并，避免零碎噪声
@@ -36,7 +41,7 @@ function isTableLine(line: string): boolean {
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.*)$/;
-const DOC_PAGE_MARKER_RE = /^<!--\s*doc-page:(\d+)\s*-->$/;
+const DOC_PAGE_MARKER_RE = /^<!--\s*doc-page:(\d+|unknown)\s*-->$/;
 
 /** 第一遍：按标题/分页标记/表格/空行切出结构块（跨页保留 headingPath 以支持跨页归属）。 */
 function toBlocks(markdown: string): Block[] {
@@ -65,9 +70,13 @@ function toBlocks(markdown: string): Block[] {
     if (pageMarker) {
       flushParagraph();
       flushTable();
-      const parsedPage = Number(pageMarker[1]);
-      if (Number.isSafeInteger(parsedPage) && parsedPage >= 1) {
-        currentPage = parsedPage;
+      if (pageMarker[1] === 'unknown') {
+        currentPage = undefined;
+      } else {
+        const parsedPage = Number(pageMarker[1]);
+        if (Number.isSafeInteger(parsedPage) && parsedPage >= 1) {
+          currentPage = parsedPage;
+        }
       }
       continue;
     }
