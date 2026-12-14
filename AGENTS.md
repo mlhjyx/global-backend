@@ -1,60 +1,29 @@
-# Backend 开发规则
+# Backend 工作指南
 
-本仓是 GainOS 的获客引擎，负责根据卖方资料生成客户画像、规划并执行多源寻源、做资格判断和联系人补强，并在人工采纳后产出不可变的 `LeadQualifiedPackage`。用户账号、页面、邮件触达和商机管理在 `gain-saas`。两仓通过代码导出的 OpenAPI 合同与 Outbox 集成事件协作。SaaS 的实际接口调用记录在 `packages/engine-client/used-operations.json`。
+在 Global 工作区，先读 `/global/AGENTS.md`。即使从独立工作树或子目录启动，也要核实工作区规则和本仓基线。共用的产品原则、权限、派工、审查、合并和宿主操作由工作区维护。本文只说明引擎内的职责、约束和验证。
 
-## 目录地图
+## 按改动找入口
 
-- [apps/api](apps/api/)：NestJS API、客户 Temporal Worker、获客业务模块、数据源适配器与运维脚本。
-- [packages/db](packages/db/)：Prisma schema、前向 SQL 迁移和数据库检查脚本。
-- [packages/contracts](packages/contracts/)：代码导出的 OpenAPI 文档和事件 JSON Schema。
-- [infra](infra/)：运行时 Compose、MinIO 初始化、SearXNG、Langfuse 观测与原生 Temporal 配置。
-- [scripts](scripts/)：Raw SQL 检查、镜像验证、供应链审计、Frame 与度量脚本。
-- [docs](docs/)：产品边界、当前架构、运维操作说明、治理基线和指标字典。
-
-## 开发与检查
-
-开工前先读 `/global/AGENTS.md` 核对目标提交和权限。根 checkout（`/global/backend`）只做 `git pull --ff-only origin main`，日常开发一律在 `/global/.agy-worktrees/backend/<任务>` 下建独立分支和工作树，合入后再清理自己的工作树和本地分支，不动别人的目录。
-
-在工作树根目录常用命令（本地准备配置和启动方式见 [README.md](README.md#本地起步)）：
-
-```bash
-pnpm install --frozen-lockfile
-pnpm --filter @global/contracts build
-pnpm --filter @global/db generate
-pnpm --filter @global/api build          # 含 TypeScript 类型检查
-pnpm --filter @global/api lint
-node scripts/governance-unsafe-raw-sql.mjs verify
-```
-
-改动接口后重导出并核对 OpenAPI 一致性：
-
-```bash
-NODE_ENV=test APP_ENVIRONMENT=test API_BIND_HOST=127.0.0.1 DATA_PROCESSOR_JURISDICTION=EU \
-  node apps/api/dist/main.js --export-openapi
-git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
-```
-
-改动数据库迁移或 schema 后，按 [数据库检查说明](docs/backend/ci-gates.md) 在带 pgvector 的一次性库中核对 Prisma 漂移、迁移完整性和 RLS 目录。
-
-CI 只做基础检查（构建、类型检查、lint、G17、OpenAPI 一致性与 PR 破坏性变更检查、密钥扫描，以及按路径触发的数据库、OCI 镜像和 Temporal Go 编译检查），详见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)。仓库不放测试代码。
-
-引擎运行镜像由运维按 `main` 上的完整提交号在本机构建并冒烟，发布与回退见工作区 `/global/local-config/RUNBOOK.md` §2。
+| 改动 | 起点 | 验收追到哪里 |
+|---|---|---|
+| 卖家资料与产品 | [事实用途与修订](docs/backend/product-evidence.md)、[官网证据](docs/backend/page-evidence-and-home-draft.md) | 从原文到已核准产品，再到实际画像、查询及草稿。撤销后不再使用旧事实 |
+| 画像、寻源与判断 | [画像](apps/api/src/icp/)、[来源与身份](apps/api/src/discovery/)、[流式工作流](apps/api/src/temporal/discovery.streaming.workflow.ts) | 建档、画像、计划、寻源、资格与评分、联系人补强、人工采纳、合格线索。区分来源未调用、失败、空结果和真实反证 |
+| 联系人及触达避让 | [个人数据隔离](docs/product-scope.md#个人数据隔离红线)、[加密与重放](docs/backend/operation-result-pii.md) | 核对人、公司、渠道及空间归属。验证禁联、退订、退信的发前检查和回写 |
+| API 与事件 | [合同](packages/contracts/README.md)、[事件定义](packages/contracts/events/)、[SaaS 接入](packages/contracts/INTEGRATION.md) | 核实真实调用方、出箱事件、重复消费和下游可用结果。人工采纳后交付的 `LeadQualifiedPackage` 保持不可变 |
+| 模型与工具 | [模型治理](docs/backend/model-governance.md)、[来源目录](docs/backend/provider-registry.md) | 核对实际模型、回退与调用回执。提示词、模型、推理档位或主备路由变化同步[模型台账](docs/governance/model-task-registry.json)、变更记录和固定样本对照 |
 
 ## 不能破坏的约束
 
-- **获客主链与触达避让**：保持「建档 → 画像 → 计划 → 寻源 → 资格判断 → 联系人补强 → 人工采纳 → 合格线索」完整可用；发信前对禁联、退订和退信的判断与回写必须继续生效。
-- **租户隔离与行级权限**：用 SaaS 签发的 JWKS 校验用户身份并在服务端执行权限。租户表一律走 `app_user`、事务内 `app.current_workspace_id` 和 FORCE RLS；租户个人数据绝不跨租户去重或复用，全局禁联只用带密钥盲索引阻止联系。
-- **数据库迁移安全**：新增迁移只写前向 SQL，不改已应用的历史迁移，注意锁超时与约束安全。删表、删列、删角色属于高风险改动，按高风险 PR 流程处理。
-- **合同兼容顺序**：删除或破坏性修改 SaaS 在用的接口时，必须先让 `gain-saas` 停止调用并上线，再在引擎 PR 中删改接口并加 `breaking-api` 标签。事件演进见 [事件合同](packages/contracts/events/)。
-- **Temporal 工作流确定性**：Workflow 代码必须可确定性重放，所有网络、数据库等 I/O 留在 Activity 中；影响历史重放的改动要先用 `patched()` 做版本演进或等在途工作流排空。
-- **模型任务登记**：改动提示词、模型、推理档位或主备路由时，同步更新[模型台账](docs/governance/model-task-registry.json)与变更记录，按[模型治理规矩](docs/backend/model-governance.md)完成固定样本对比。
-- **出网与技术限额**：外部抓取与调用遵守 ToolBroker、来源政策和 SSRF 防护，执行次数、并发与超时限额由 [execution-limits](apps/api/src/execution-limits/) 统一控制。
-- **公开仓库与密钥边界**：本仓公开，密钥只从受控环境或密钥存储注入，不读取、不打印、不提交密钥，保留提交与推送时的密钥扫描 hook。
+- 校验 SaaS 签发的令牌，按 JWKS 和服务端权限判断。租户表用 `app_user`，事务内设置 `app.current_workspace_id`，保持 FORCE RLS。租户个人数据不跨租户去重或复用。全局禁联只用带密钥盲索引阻止联系。
+- [数据库](packages/db/)只新增前向 SQL，不改已应用迁移。考虑锁超时和旧版本读取。删表、删列、删角色及其他迁移按高风险流程。
+- Workflow 保持确定性。网络、数据库等 I/O 放入 Activity。影响历史重放的改动使用 `patched()` 演进或在获准窗口排空在途任务。查明未决调用后再重试。
+- 外部访问遵守 ToolBroker、来源政策和 SSRF 防护。次数、并发和超时由[执行限制](apps/api/src/execution-limits/)统一控制。运行时技能与开发工具隔离。
+- 删除或破坏 SaaS 在用接口前，先让 SaaS 停止调用并更新 `packages/engine-client/used-operations.json`，合并且上线后再提交引擎变更，按流程标记 `breaking-api`。标签不能替代下游迁移。
 
-## 合并与 PR
+## 开发与检查
 
-PR 标题格式、三节中文正文、审查级别、squash 合并与自动合并规则以 `/global/AGENTS.md` §1 为准，正文使用 [PR 模板](.github/pull_request_template.md)，不在此重复抄写。
+在 `/global/.agy-worktrees/backend/<任务>` 的独立分支开发。核对 `pwd`、`git rev-parse HEAD`、`git status --short --branch` 与任务基线。根 checkout 只按授权快进同步，不能改文件或覆盖 dist。保留他人的工作。清理前核对归属、未提交内容、独有提交与授权。
 
-## 文档入口
-
-仓内全部文档的分类索引见 [docs/README.md](docs/README.md)。
+- 按[本地起步](README.md#本地起步)准备。例行检查交给 [CI](.github/workflows/ci.yml)，需要复现时可在任务工作树运行 `pnpm --filter @global/api lint`、`node scripts/governance-unsafe-raw-sql.mjs verify`。仓内不保留测试代码，回放证据放受控任务目录。
+- 控制器、DTO 或 Swagger 变化按[导出步骤](packages/contracts/README.md#变更与兼容性检查)重新生成 OpenAPI，审查预期差异并随实现交付，禁止手改生成物。数据库变化按[数据库检查](docs/backend/ci-gates.md)核对漂移、迁移完整性和 RLS，脚本会执行迁移，只可指向获准的一次性 pgvector 库。
+- 本仓公开。保留提交和推送密钥扫描，不读取、输出或提交密钥、令牌和真实个人联系方式。按[贡献指南](CONTRIBUTING.md)及[PR 模板](.github/pull_request_template.md)交付，明确复现、验证范围及未验证项。发布与回退另见[运维说明](docs/backend/ci-merge-automation.md)。
