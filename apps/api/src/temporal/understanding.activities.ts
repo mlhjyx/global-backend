@@ -12,7 +12,11 @@ import {
   withUntrustedWebContentGuard,
   wrapUntrustedWebContent,
 } from '../model-gateway/untrusted-content';
-import { getTask } from '../ai-tasks/task-registry';
+import {
+  getTask,
+  legacyWebsiteUnderstandingModel,
+  websiteUnderstandingFastModel,
+} from '../ai-tasks/task-registry';
 import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { evidenceBlocksEnabled, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
@@ -26,10 +30,16 @@ import {
 } from '../company/website-claim-persistence';
 import { classifySellerWebsiteChannel } from '../company/seller-source-allowlist';
 import {
+  belongsToSite,
+  FAST_OFFERING_SOURCE,
+  FAST_WEBSITE_SOURCE_PREFIX,
+  isUnderstandingTwoStageEnabled,
   lockCompanyProfile,
   markUnderstandingStageCompleted,
   markUnderstandingStageFailedOrCancelled,
+  matchesStageRunWebsite,
   upsertUnderstandingStageRunStarted,
+  websiteAuthority,
   type DeepUnderstandingDelta,
 } from '../company/understanding-state';
 import {
@@ -165,6 +175,23 @@ export interface CrawledPage extends SellerWebsiteLink {
   verifiedOrigin?: string;
 }
 
+export interface DeepExtractionPageInput {
+  url: string;
+  text: string;
+  forOfferings: boolean;
+  isHomepage?: boolean;
+}
+
+export interface DeepWebsiteExtractionResult {
+  claimPages: WebsiteClaimPage[];
+  offeringPages: DeepReplacementOfferingPage[];
+  processedClaimPageUrls: string[];
+  processedOfferingPageUrls: string[];
+  profile?: DeepReplacementProfile | null;
+  partialPages: number;
+  model: string;
+}
+
 interface CatalogRenderResult {
   page: CrawledPage | null;
   incomplete: boolean;
@@ -191,8 +218,15 @@ const INTERACTIVE_MODEL_HEARTBEAT_MS = 2_000;
 // A real fallback took over 11s after the primary timed out. Reserve room
 // for gateway latency and the bounded repair before choosing the primary.
 const WEBSITE_MODEL_FALLBACK_RESERVE_MS = 14_000;
+const LEGACY_WEBSITE_PRIMARY_ATTEMPT_MS = 18_000;
 const LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS = 29_000;
 const LUNA_WEBSITE_PROFILE_ATTEMPT_MS = 22_000;
+const FAST_PROFILE_TOTAL_MS = 35_000;
+const FAST_PROFILE_PRIMARY_ATTEMPT_MS = 20_000;
+const FAST_EXTRACTION_PRIMARY_ATTEMPT_MS = 22_000;
+const DEEP_EXTRACTION_CONCURRENCY = 4;
+const DEEP_EXTRACTION_HEARTBEAT_MS = 10_000;
+const DEEP_PAGE_MODEL_TEXT_MAX_CHARS = 12_000;
 const WEBSITE_CATALOG_RENDER_MS = 8_000;
 const MAX_GUIDED_SUBPAGES = MAX_UNDERSTANDING_SUBPAGES - 2;
 
@@ -563,12 +597,12 @@ export function createUnderstandingActivities(deps: {
   };
 
   const extractWebsiteProfile = async (
-    args: UnderstandingInput & InteractiveExtractionTiming & { text: string },
+    args: UnderstandingInput & InteractiveExtractionTiming & { text: string; stage?: 'fast' | 'deep' },
     accountKey: string,
     bounded: boolean,
-  ): Promise<WebsiteProfileExtraction> => {
+  ): Promise<WebsiteProfileExtraction & { model?: string }> => {
     const contract = getTask('company_understanding.extract_profile', args.evidenceVersion);
-    const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt);
+    const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt, args.stage);
     const result = await executeStructuredTaskWithRuntime(
       deps.gateway,
       {
@@ -591,6 +625,10 @@ export function createUnderstandingActivities(deps: {
     return {
       profile: result.data as WebsiteProfileExtraction['profile'],
       ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
+      model:
+        result.model ||
+        result.runtimeExecution?.gatewayResolvedModel ||
+        result.runtimeExecution?.runtimeResolvedAlias,
     };
   };
 
@@ -681,14 +719,23 @@ export function createUnderstandingActivities(deps: {
     },
 
     /**
+     * 在活动层读取 UNDERSTANDING_TWO_STAGE_ENABLED 开关并记入 Temporal 历史（默认关闭），
+     * 严禁在 Workflow 沙箱直接读 process.env，确保重放确定性。
+     */
+    async isTwoStageUnderstandingEnabled(): Promise<boolean> {
+      return isUnderstandingTwoStageEnabled();
+    },
+
+    /**
      * 两段式首屏落库出口：同一事务内完成 fast 阶段、置企业档案为 REVIEW，
-     * 并按 UNDERSTANDING_TWO_STAGE_ENABLED 决定是否预先写入 deep=running。
+     * 并按 UNDERSTANDING_TWO_STAGE_ENABLED（默认关闭）决定是否预先写入 deep=running。
      */
     async completeFastUnderstandingStage(args: UnderstandingInput & {
       partial?: boolean;
       partialPages?: number;
+      hasDeepPages?: boolean;
     }): Promise<{ runDeepStage: boolean }> {
-      const runDeepStage = process.env.UNDERSTANDING_TWO_STAGE_ENABLED !== 'off';
+      const runDeepStage = isUnderstandingTwoStageEnabled() && args.hasDeepPages !== false;
       await withUnderstandingWrite(args, async (tx, profile) => {
         const now = new Date();
         await tx.companyProfile.update({
@@ -722,6 +769,392 @@ export function createUnderstandingActivities(deps: {
         }
       });
       return { runDeepStage };
+    },
+
+    /**
+     * 仅重试后台深度分析（stage='deep'）时，复用已落库同站 URL 列表与 ToolBroker 24h 缓存，
+     * 不重新探测整站导航，不改动 company_profile.status。
+     */
+    async loadPagesForDeepRetry(args: UnderstandingInput): Promise<{
+      pages: DeepExtractionPageInput[];
+      needProfile: boolean;
+      fastCommandId?: string;
+    }> {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
+        const siteAuth = websiteAuthority(args.website);
+        const loadedMeta = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          const [profile, sources, latestFast] = await Promise.all([
+            tx.companyProfile.findUnique({
+              where: { id: args.companyId },
+              select: { industry: true, industryCode: true, summary: true, website: true },
+            }),
+            tx.knowledgeSource.findMany({
+              where: { companyId: args.companyId, type: 'website' },
+              orderBy: { createdAt: 'desc' },
+              select: { uri: true },
+              take: 40,
+            }),
+            tx.understandingStageRun.findFirst({
+              where: {
+                workspaceId: args.workspaceId,
+                companyId: args.companyId,
+                stage: 'fast',
+                state: 'completed',
+              },
+              orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+              select: { commandId: true, website: true },
+            }),
+          ]);
+          return { profile, sources, latestFast };
+        });
+
+        const homeKey = sellerWebsiteUrlKey(args.website);
+        const subpageUrls: string[] = [];
+        const seenKeys = new Set<string>([homeKey]);
+        for (const src of loadedMeta.sources) {
+          if (subpageUrls.length >= MAX_UNDERSTANDING_SUBPAGES) break;
+          if (!src.uri || !belongsToSite(src.uri, siteAuth)) continue;
+          let key: string;
+          try {
+            key = sellerWebsiteUrlKey(src.uri);
+          } catch {
+            continue;
+          }
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          subpageUrls.push(src.uri);
+        }
+
+        const signal = activityCancellationSignal();
+        const pages: DeepExtractionPageInput[] = [];
+        try {
+          const home = await fetchHomepage(args, accountKey, signal);
+          const homeText = compactWorkflowPageText(
+            home.modelText ?? home.text,
+            DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+          ).text;
+          if (homeText.trim()) {
+            pages.push({
+              url: args.evidenceVersion === 1 ? home.url : args.website,
+              text: homeText,
+              forOfferings: true,
+              isHomepage: true,
+            });
+          }
+        } catch (error) {
+          if (
+            isExecutionControlError(error) ||
+            isHttpFirstFatalError(error) ||
+            signal?.aborted
+          ) {
+            throw error;
+          }
+          console.warn(
+            `[understanding-deep] retry homepage load failed: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+          );
+        }
+
+        await runWithConcurrencyLimit(
+          subpageUrls,
+          DEEP_EXTRACTION_CONCURRENCY,
+          async (url) => {
+            try {
+              const crawled = await crawlViaBroker(
+                args.workspaceId,
+                args.companyId,
+                url,
+                accountKey,
+                true,
+                signal,
+                args.evidenceVersion,
+              );
+              const body = compactWorkflowPageText(
+                crawled.modelText ?? crawled.text,
+                DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+              ).text;
+              if (!body.trim()) return;
+              pages.push({
+                url: crawled.url,
+                text: body,
+                forOfferings: isOfferingPage(crawled.url, args.website, isEligibleSellerOfferingUrl),
+              });
+            } catch (error) {
+              if (isExecutionControlError(error) || signal?.aborted) throw error;
+              console.warn(
+                `[understanding-deep] retry subpage load failed ${url}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+              );
+            }
+          },
+        );
+
+        if (pages.length === 0) {
+          throw ApplicationFailure.nonRetryable(
+            'The homepage has no admitted website content for deep retry',
+            'EMPTY_HOMEPAGE_CONTENT',
+          );
+        }
+
+        const needProfile =
+          !loadedMeta.profile?.industry?.trim() && !loadedMeta.profile?.industryCode?.trim()
+            ? true
+            : !loadedMeta.profile?.summary?.trim();
+        const fastCommandId =
+          loadedMeta.latestFast && matchesStageRunWebsite(loadedMeta.latestFast.website, args.website)
+            ? loadedMeta.latestFast.commandId
+            : undefined;
+
+        return {
+          pages,
+          needProfile,
+          ...(fastCommandId ? { fastCommandId } : {}),
+        };
+      }));
+    },
+
+    /**
+     * 两段式后台深度单槽批处理活动：
+     * - 零网络重抓，直接消费工作流内存中的已抓页面文本；
+     * - 站内并发上限 4、每 10 秒上报心跳；
+     * - 单页失败仅记入 partialPages，不阻断其余页面进入终稿替换；全部失败时抛出让工作流记录 deep=failed（保留首屏）。
+     */
+    async runDeepWebsiteExtraction(args: UnderstandingInput & {
+      pages: DeepExtractionPageInput[];
+      needProfile?: boolean;
+      guided?: boolean;
+    }): Promise<DeepWebsiteExtractionResult> {
+      return withActivityHeartbeat(DEEP_EXTRACTION_HEARTBEAT_MS, () =>
+        withCompanyAttempt(args, async (accountKey) => {
+          const guided = args.guided !== false;
+          const cancellation = activityCancellationSignal();
+          const claimsContract = getTask('company_understanding.extract_claims', args.evidenceVersion);
+          const offeringsContract = getTask('company_understanding.extract_offerings', args.evidenceVersion);
+          const profileContract = getTask('company_understanding.extract_profile', args.evidenceVersion);
+
+          const claimPages: WebsiteClaimPage[] = [];
+          const offeringPages: DeepReplacementOfferingPage[] = [];
+          const processedClaimPageUrls: string[] = [];
+          const processedOfferingPageUrls: string[] = [];
+          const failedPageUrls = new Set<string>();
+          const modelCounts = new Map<string, number>();
+          let profile: DeepReplacementProfile | null | undefined;
+          let succeededTasks = 0;
+          let firstTaskError: unknown;
+
+          const recordAnsweredModel = (name: string | undefined) => {
+            const trimmed = name?.trim();
+            if (!trimmed) return;
+            modelCounts.set(trimmed, (modelCounts.get(trimmed) ?? 0) + 1);
+          };
+
+          type BatchTask = {
+            pageUrl: string;
+            run: () => Promise<void>;
+          };
+          const tasks: BatchTask[] = [];
+          const validPages = args.pages.filter((page) => page.text.trim().length > 0);
+          const homePage = validPages.find((page) => page.isHomepage) ?? validPages[0];
+
+          for (const page of validPages) {
+            tasks.push({
+              pageUrl: page.url,
+              run: async () => {
+                const { model, signal, runtimeOptions } = websiteModelAttempt(
+                  claimsContract,
+                  true,
+                  undefined,
+                  'deep',
+                );
+                const result = await executeSkillWithRuntime(
+                  deps.skills ?? STATIC_SKILL_RESOLVER,
+                  deps.gateway,
+                  'company.understanding.extract',
+                  {
+                    task: claimsContract?.id ?? 'company_understanding.extract_claims',
+                    prompt: buildWebsiteExtractionPrompt(page.text, true),
+                    system: withUntrustedWebContentGuard(claimsContract?.description),
+                    model,
+                    signal,
+                    schema: claimsContract?.outputSchema ?? { required: ['claims'] },
+                  },
+                  {
+                    workspaceId: args.workspaceId,
+                    runId: accountKey,
+                    correlationId: attemptCorrelationId()
+                      ? `${attemptCorrelationId()}:deep-claims:${page.url}`
+                      : `deep-claims:${page.url}`,
+                    durableResultSchema: 'understanding-claims/v1',
+                    ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
+                  },
+                  { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
+                ).catch((error: unknown) => websiteModelFailure(error, signal, undefined));
+
+                const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
+                if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
+                const siteContext = { sourceUrl: page.url };
+                const claims = fromModel.flatMap((claim) => {
+                  const span = resolveWebsiteClaimEvidence(claim, page.text, siteContext);
+                  return span ? [{ ...claim, evidence: span.rawQuote }] : [];
+                });
+                const marketEv = websiteMarketEvidenceSnippets(page.text, page.url);
+                const seen = new Set(claims.map((claim) => claim.evidence));
+                for (const [type, snippets] of [
+                  ['market', marketEv.markets],
+                  ['company_fact', marketEv.home],
+                ] as const) {
+                  for (const snippet of snippets) {
+                    if (seen.has(snippet)) continue;
+                    const claim = { type, statement: snippet, evidence: snippet, confidence: 1 };
+                    if (hasReviewableWebsiteEvidence(claim, page.text, siteContext)) {
+                      claims.push(claim);
+                      seen.add(snippet);
+                    }
+                  }
+                }
+                claimPages.push({ url: page.url, claims });
+                processedClaimPageUrls.push(page.url);
+                recordAnsweredModel(
+                  result.model ||
+                    result.runtimeExecution?.gatewayResolvedModel ||
+                    result.runtimeExecution?.runtimeResolvedAlias,
+                );
+                succeededTasks += 1;
+              },
+            });
+
+            if (page.forOfferings) {
+              tasks.push({
+                pageUrl: page.url,
+                run: async () => {
+                  const { model, signal, runtimeOptions } = websiteModelAttempt(
+                    offeringsContract,
+                    guided,
+                    undefined,
+                    'deep',
+                  );
+                  const result = await executeSkillWithRuntime(
+                    deps.skills ?? STATIC_SKILL_RESOLVER,
+                    deps.gateway,
+                    'company.understanding.extract_offerings',
+                    {
+                      task: offeringsContract?.id ?? 'company_understanding.extract_offerings',
+                      prompt: buildWebsiteExtractionPrompt(page.text, guided),
+                      system: buildWebsiteOfferingSystem(offeringsContract?.description, guided),
+                      model,
+                      signal,
+                      schema: offeringsContract?.outputSchema ?? { required: ['offerings'] },
+                    },
+                    {
+                      workspaceId: args.workspaceId,
+                      runId: accountKey,
+                      correlationId: attemptCorrelationId()
+                        ? `${attemptCorrelationId()}:deep-offerings:${page.url}`
+                        : `deep-offerings:${page.url}`,
+                      durableResultSchema: 'understanding-offerings/v1',
+                      ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
+                    },
+                    { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
+                  ).catch((error: unknown) => websiteModelFailure(error, signal, undefined));
+
+                  const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
+                  if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
+                  const siteContext = { sourceUrl: page.url };
+                  const offerings = fromModel.flatMap((offering) => {
+                    const span = resolveWebsiteOfferingEvidence(offering, page.text, siteContext);
+                    return span
+                      ? [{
+                          ...offering,
+                          ...(span.sanitizedAttributes !== undefined
+                            ? { attributes: span.sanitizedAttributes }
+                            : {}),
+                          evidence: span.combinedQuote ?? span.rawQuote,
+                        }]
+                      : [];
+                  });
+                  offeringPages.push({ url: page.url, offerings });
+                  processedOfferingPageUrls.push(page.url);
+                  recordAnsweredModel(
+                  result.model ||
+                    result.runtimeExecution?.gatewayResolvedModel ||
+                    result.runtimeExecution?.runtimeResolvedAlias,
+                );
+                  succeededTasks += 1;
+                },
+              });
+            }
+          }
+
+          if (args.needProfile && homePage) {
+            tasks.push({
+              pageUrl: homePage.url,
+              run: async () => {
+                const extracted = await extractWebsiteProfile(
+                  {
+                    ...args,
+                    text: websiteModelText(homePage.text, true),
+                    stage: 'deep',
+                  },
+                  accountKey,
+                  true,
+                );
+                profile = extracted.profile;
+                recordAnsweredModel(extracted.model ?? profileContract?.model);
+                succeededTasks += 1;
+              },
+            });
+          }
+
+          await runWithConcurrencyLimit(
+            tasks,
+            DEEP_EXTRACTION_CONCURRENCY,
+            async (task) => {
+              if (cancellation?.aborted) {
+                throw cancellation.reason ?? new Error('DEEP_EXTRACTION_CANCELLED');
+              }
+              try {
+                await task.run();
+              } catch (error) {
+                if (
+                  isExecutionControlError(error) ||
+                  error instanceof SkillUnavailableError ||
+                  (error instanceof ApplicationFailure &&
+                    error.nonRetryable &&
+                    error.type?.startsWith('SKILL_')) ||
+                  cancellation?.aborted
+                ) {
+                  throw error;
+                }
+                failedPageUrls.add(task.pageUrl);
+                firstTaskError ??= error;
+                console.warn(
+                  `[understanding-deep] page subtask failed ${task.pageUrl}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+                );
+              }
+            },
+          );
+
+          if (succeededTasks === 0 && firstTaskError !== undefined) {
+            throw firstTaskError;
+          }
+
+          const rankedModels = [...modelCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .map(([name]) => name);
+          const resolvedModel =
+            rankedModels.length > 0
+              ? rankedModels.join(',').slice(0, 120)
+              : (claimsContract?.model ?? 'unknown');
+
+          return {
+            claimPages,
+            offeringPages,
+            processedClaimPageUrls,
+            processedOfferingPageUrls,
+            ...(profile !== undefined ? { profile } : {}),
+            partialPages: failedPageUrls.size,
+            model: resolvedModel,
+          };
+        }),
+      );
     },
 
     /**
@@ -1084,13 +1517,22 @@ export function createUnderstandingActivities(deps: {
       }));
     },
 
-    async extractClaims(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; sourceUrl?: string }): Promise<{
+    async extractClaims(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & {
+      text: string;
+      sourceUrl?: string;
+      stage?: 'fast' | 'deep';
+    }): Promise<{
       claims: ExtractedWebsiteClaim[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_claims', args.evidenceVersion);
-        const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.sourceUrl), args.deadlineAt);
+        const { model, signal, runtimeOptions } = websiteModelAttempt(
+          contract,
+          Boolean(args.sourceUrl),
+          args.deadlineAt,
+          args.stage,
+        );
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
           deps.gateway,
@@ -1149,9 +1591,21 @@ export function createUnderstandingActivities(deps: {
       }));
     },
 
-    async extractWebsiteProfile(args: UnderstandingInput & InteractiveExtractionTiming & { text: string }): Promise<WebsiteProfileExtraction> {
-      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, (accountKey) =>
-        extractWebsiteProfile({ ...args, text: websiteModelText(args.text, true) }, accountKey, true)));
+    async extractWebsiteProfile(args: UnderstandingInput & InteractiveExtractionTiming & {
+      text: string;
+      stage?: 'fast' | 'deep';
+    }): Promise<WebsiteProfileExtraction> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const extracted = await extractWebsiteProfile(
+          { ...args, text: websiteModelText(args.text, true) },
+          accountKey,
+          true,
+        );
+        return {
+          profile: extracted.profile,
+          ...(extracted.durableReceipt ? { durableReceipt: extracted.durableReceipt } : {}),
+        };
+      }));
     },
 
     async persistWebsiteProfile(args: UnderstandingInput & WebsiteProfileExtraction): Promise<void> {
@@ -1159,13 +1613,23 @@ export function createUnderstandingActivities(deps: {
       await persistWebsiteProfile(args);
     },
 
-    async extractOfferings(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; sourceUrl?: string; guided?: true }): Promise<{
+    async extractOfferings(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & {
+      text: string;
+      sourceUrl?: string;
+      guided?: true;
+      stage?: 'fast' | 'deep';
+    }): Promise<{
       offerings: ExtractedOffering[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_offerings', args.evidenceVersion);
-        const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.guided), args.deadlineAt);
+        const { model, signal, runtimeOptions } = websiteModelAttempt(
+          contract,
+          Boolean(args.guided),
+          args.deadlineAt,
+          args.stage,
+        );
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
           deps.gateway,
@@ -1214,16 +1678,19 @@ export function createUnderstandingActivities(deps: {
      * duplicates collapse into one claim with evidence from each page.
      */
     async persistClaims(
-      args: UnderstandingInput & { pages: {
-        url: string;
-        claims: ExtractedWebsiteClaim[];
-        durableReceipt?: DurableExecutionReceipt;
-        crawlDurableReceipt?: DurableExecutionReceipt;
-      }[] },
+      args: UnderstandingInput & {
+        stage?: 'fast';
+        pages: {
+          url: string;
+          claims: ExtractedWebsiteClaim[];
+          durableReceipt?: DurableExecutionReceipt;
+          crawlDurableReceipt?: DurableExecutionReceipt;
+        }[];
+      },
     ): Promise<{ claimCount: number }> {
       await requireCommand(args);
       // 幂等（PRD 11.16）：at-least-once 的活动重试不得重复写入。
-      // 每页的 source+claims 在同一事务里原子落库，ingestKey = runId+页URL；
+      // 每页的 source+claims 在同一事务里原子落库，ingestKey = runId+页URL（两段式首屏为 fast:<commandId>:<url>）；
       // 已存在则整页跳过。
       const runId = Context.current().info.workflowExecution?.runId ?? Context.current().info.activityId;
       const claimCount = await withUnderstandingWrite(args, async (tx) => {
@@ -1250,7 +1717,9 @@ export function createUnderstandingActivities(deps: {
             return sourceUrl ? [{ url: sourceUrl, claims: page.claims }] : [];
           });
           const result = await persistVersionedWebsiteClaims(transaction, args, pages, {
-            runId, similarity: jaccard,
+            runId,
+            ...(args.stage ? { stage: args.stage } : {}),
+            similarity: jaccard,
             onConflict: async (claimId, rivalId, claimType) => {
               await transaction.knowledgeConflict.create({ data: {
                 workspaceId: args.workspaceId, companyId: args.companyId, claimAId: rivalId, claimBId: claimId, claimType,
@@ -1264,11 +1733,22 @@ export function createUnderstandingActivities(deps: {
           return result.created;
         }
         let appliedClaimCount = 0;
+        const isFastStage = args.stage === 'fast' && Boolean(args.commandId);
         // KNW-004 冲突检测的对照集：本公司既有（其他来源/往次运行）的有效 Claim
         const priorClaims = await transaction.claim.findMany({
           where: { companyId: args.companyId, status: { in: ['APPROVED', 'NEEDS_REVIEW'] } },
           select: { id: true, type: true, statement: true },
         });
+        const revokedStmtKeys = isFastStage
+          ? new Set(
+              (
+                await transaction.claim.findMany({
+                  where: { companyId: args.companyId, status: 'REVOKED' },
+                  select: { statement: true },
+                })
+              ).map((row) => row.statement.toLowerCase().replace(/\s+/g, ' ').trim()),
+            )
+          : undefined;
         let conflictBudget = 20; // 防洪：单次运行最多报 20 组冲突
         const byStatement = new Map<string, string>(); // normalized statement → claim id
         for (const page of args.pages) {
@@ -1277,7 +1757,10 @@ export function createUnderstandingActivities(deps: {
             website: args.website,
           }));
           if (!claims.length) continue;
-          const ingestKey = `${runId}:${page.url}`;
+          const ingestKey = isFastStage
+            ? `${FAST_WEBSITE_SOURCE_PREFIX}${args.commandId}:${page.url}`
+            : `${runId}:${page.url}`;
+          const sourceStatus = isFastStage ? 'PARSED_FAST' : 'PARSED';
           const existing = await transaction.knowledgeSource.findFirst({
             where: { companyId: args.companyId, ingestKey },
             select: { id: true },
@@ -1289,12 +1772,13 @@ export function createUnderstandingActivities(deps: {
               companyId: args.companyId,
               type: 'website',
               uri: page.url,
-              status: 'PARSED',
+              status: sourceStatus,
               ingestKey,
             },
           });
           for (const c of claims) {
             const key = c.statement.toLowerCase().replace(/\s+/g, ' ').trim();
+            if (revokedStmtKeys?.has(key)) continue;
             let claimId = byStatement.get(key);
             if (!claimId) {
               const claim = await transaction.claim.create({
@@ -1364,6 +1848,7 @@ export function createUnderstandingActivities(deps: {
     async persistOfferings(
       args: UnderstandingInput & {
         guided?: true;
+        stage?: 'fast';
         pages: {
           url: string;
           offerings: ExtractedOffering[];
@@ -1439,20 +1924,32 @@ export function createUnderstandingActivities(deps: {
           ]),
           apply: async (transaction) => {
           // 重抽取会整体替换 attributes：先读出用户选择标记，合并回去再写。
+          const isFastStage = args.stage === 'fast';
           const names = [...merged.values()].map((o) => o.name);
           const existing = await transaction.offering.findMany({
             where: { companyId: args.companyId, name: { in: names } },
-            select: { name: true, attributes: true, ...(args.evidenceVersion === 1 ? { source: true } : {}) },
+            select: {
+              name: true,
+              attributes: true,
+              ...(args.evidenceVersion === 1 || isFastStage ? { source: true } : {}),
+            },
           });
           const markers = new Map<string, OfferingSelectionMarker>();
           const protectedNames = new Set<string>();
           for (const row of existing) {
             const marker = readSelectionMarker(row.attributes);
             if (marker) markers.set(row.name, marker);
-            if (marker?.selectedByUser || row.source === 'manual' || row.source === 'onboarding') protectedNames.add(row.name);
+            if (isFastStage) {
+              // 两段式首屏绝不覆盖画册、人工、引导、既有终稿或已勾选产品
+              if (marker?.selectedByUser || row.source !== FAST_OFFERING_SOURCE) {
+                protectedNames.add(row.name);
+              }
+            } else if (marker?.selectedByUser || row.source === 'manual' || row.source === 'onboarding') {
+              protectedNames.add(row.name);
+            }
           }
           for (const o of merged.values()) {
-          if (args.evidenceVersion === 1 && protectedNames.has(o.name)) continue;
+          if ((args.evidenceVersion === 1 || isFastStage) && protectedNames.has(o.name)) continue;
           const attributes = mergeSelectionMarker(o.attributes, markers.get(o.name));
           await transaction.offering.upsert({
             where: { companyId_name: { companyId: args.companyId, name: o.name } },
@@ -1462,6 +1959,7 @@ export function createUnderstandingActivities(deps: {
               sourceUrl: o.sourceUrl,
               evidence: o.evidence ?? null,
               confidence: o.confidence,
+              ...(isFastStage ? { source: FAST_OFFERING_SOURCE } : {}),
             },
             create: {
               workspaceId: args.workspaceId,
@@ -1472,6 +1970,7 @@ export function createUnderstandingActivities(deps: {
               sourceUrl: o.sourceUrl,
               evidence: o.evidence ?? null,
               confidence: o.confidence,
+              ...(isFastStage ? { source: FAST_OFFERING_SOURCE } : {}),
             },
           });
         }
@@ -1628,30 +2127,131 @@ function websiteDeadlineSignal(deadlineAt: number | undefined): AbortSignal | un
   return deadlineAt === undefined ? signal : withTaskTimeoutSignal(signal, websiteRemainingMs(deadlineAt));
 }
 
+function resolveLegacyWebsiteModel(contract: AiTaskContract | undefined): string | undefined {
+  if (!contract) return undefined;
+  if (
+    contract.id === 'company_understanding.extract_claims' ||
+    contract.id === 'company_understanding.extract_profile' ||
+    contract.id === 'company_understanding.extract_offerings'
+  ) {
+    return legacyWebsiteUnderstandingModel(contract.id);
+  }
+  return contract.model;
+}
+
 function websiteModelAttempt(
   contract: AiTaskContract | undefined,
   bounded: boolean,
   deadlineAt: number | undefined,
+  stage?: 'fast' | 'deep',
 ): { model: string | undefined; signal: AbortSignal | undefined; runtimeOptions?: StructuredTaskRuntimeOptions } {
   const cancellation = activityCancellationSignal();
-  const model = contract?.model;
+
+  // 两段式新补丁分支（stage === 'fast' | 'deep'）：
+  // 使用独立官网模型常量，不受 MODEL_ACQUISITION_MODEL 影响，且不走 gpt-6-luna 预判跳过逻辑。
+  if (stage === 'fast') {
+    const model =
+      contract &&
+      (contract.id === 'company_understanding.extract_claims' ||
+        contract.id === 'company_understanding.extract_offerings')
+        ? websiteUnderstandingFastModel(contract.id)
+        : contract?.model;
+    const remaining =
+      deadlineAt !== undefined
+        ? Math.min(INTERACTIVE_MODEL_TOTAL_MS, websiteRemainingMs(deadlineAt))
+        : INTERACTIVE_MODEL_TOTAL_MS;
+    const signal = withTaskTimeoutSignal(cancellation, remaining);
+    return {
+      model,
+      signal,
+      runtimeOptions: { primaryAttemptTimeoutMs: FAST_EXTRACTION_PRIMARY_ATTEMPT_MS },
+    };
+  }
+
+  if (stage === 'deep') {
+    const model = contract?.model;
+    if (deadlineAt !== undefined) {
+      // 首屏阶段并发执行的 extract_profile（gpt-6.2-sol）：受首屏 48s 总截止时间约束，单次上限 35s，首尝试 20s。
+      const remaining = Math.min(FAST_PROFILE_TOTAL_MS, websiteRemainingMs(deadlineAt));
+      const signal = withTaskTimeoutSignal(cancellation, remaining);
+      return {
+        model,
+        signal,
+        runtimeOptions: { primaryAttemptTimeoutMs: FAST_PROFILE_PRIMARY_ATTEMPT_MS },
+      };
+    }
+    // 后台深度批处理阶段：使用任务契约注册的 180s/125s（claims/offerings）或 120s/30s（profile）时限。
+    const signal = withTaskTimeoutSignal(cancellation, contract?.timeoutMs ?? 180_000);
+    return {
+      model,
+      signal,
+      ...(contract?.primaryAttemptTimeoutMs !== undefined
+        ? { runtimeOptions: { primaryAttemptTimeoutMs: contract.primaryAttemptTimeoutMs } }
+        : {}),
+    };
+  }
+
+  // 旧补丁分支与开关关闭态（stage === undefined）：与合入前完全一致（含 MODEL_ACQUISITION_MODEL 与 luna 预判跳过）。
+  const model = resolveLegacyWebsiteModel(contract);
   if (deadlineAt === undefined) {
-    return { model, signal: bounded ? withTaskTimeoutSignal(cancellation, WEBSITE_MODEL_TOTAL_MS) : cancellation };
+    return {
+      model,
+      signal: bounded ? withTaskTimeoutSignal(cancellation, WEBSITE_MODEL_TOTAL_MS) : cancellation,
+      runtimeOptions: { primaryAttemptTimeoutMs: LEGACY_WEBSITE_PRIMARY_ATTEMPT_MS },
+    };
   }
   const remaining = Math.min(INTERACTIVE_MODEL_TOTAL_MS, websiteRemainingMs(deadlineAt));
   const signal = withTaskTimeoutSignal(cancellation, remaining);
-  if (model !== 'gpt-6-luna' || !contract) return { model, signal };
+  if (model !== 'gpt-6-luna' || !contract) {
+    return {
+      model,
+      signal,
+      runtimeOptions: { primaryAttemptTimeoutMs: LEGACY_WEBSITE_PRIMARY_ATTEMPT_MS },
+    };
+  }
 
   // Only skip to the known fast model when the operator already admitted it
   // as this task's first fallback. Other deployments keep their chosen route.
   const [fallback] = resolveCrossChannelFallbackModels(model, contract.id);
-  if (fallback !== 'deepseek-flash') return { model, signal };
+  if (fallback !== 'deepseek-flash') {
+    return {
+      model,
+      signal,
+      runtimeOptions: { primaryAttemptTimeoutMs: LEGACY_WEBSITE_PRIMARY_ATTEMPT_MS },
+    };
+  }
   const primaryAttemptTimeoutMs = contract.id === 'company_understanding.extract_profile'
     ? LUNA_WEBSITE_PROFILE_ATTEMPT_MS
     : LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS;
   return remaining < primaryAttemptTimeoutMs + WEBSITE_MODEL_FALLBACK_RESERVE_MS
     ? { model: fallback, signal, runtimeOptions: { initialFallbackIndex: 1 } }
     : { model, signal, runtimeOptions: { primaryAttemptTimeoutMs } };
+}
+
+async function runWithConcurrencyLimit<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let cursor = 0;
+  let fatalError: unknown;
+  const runners = Array.from({ length: concurrency }, async () => {
+    while (fatalError === undefined) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) break;
+      try {
+        await worker(items[index]);
+      } catch (error) {
+        fatalError ??= error;
+        break;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (fatalError !== undefined) throw fatalError;
 }
 
 /** B5：活动取消信号（单元测试/非活动环境下返回 undefined）。 */

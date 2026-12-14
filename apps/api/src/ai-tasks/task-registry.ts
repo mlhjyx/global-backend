@@ -63,6 +63,16 @@ const TAXONOMY_NORMALIZE_MODEL =
  */
 const TAXONOMY_NAICS_REFINE_MODEL =
   process.env.MODEL_TAXONOMY_NAICS_REFINE_MODEL?.trim() || 'claude-opus-5-5';
+/**
+ * 卖家官网两段式建档专用模型常量（B1-7 PR-E2）：
+ * - WEBSITE_UNDERSTANDING_MODEL：首屏简介与后台深度终稿（三任务主注册模型），默认 gpt-6.2-sol；
+ * - WEBSITE_UNDERSTANDING_FAST_MODEL：首屏快速产品与事实草稿，默认 deepseek-flash；
+ * 均不受通用 MODEL_ACQUISITION_MODEL（线上为 gpt-6-luna）影响，仍支持 MODEL_ACQUISITION_TASK_MODELS 任务级覆盖。
+ */
+const WEBSITE_UNDERSTANDING_MODEL =
+  process.env.MODEL_WEBSITE_UNDERSTANDING_MODEL?.trim() || 'gpt-6.2-sol';
+const WEBSITE_UNDERSTANDING_FAST_MODEL =
+  process.env.MODEL_WEBSITE_UNDERSTANDING_FAST_MODEL?.trim() || 'deepseek-flash';
 
 /**
  * Optional per-task override: `MODEL_ACQUISITION_TASK_MODELS` is a JSON object
@@ -129,6 +139,23 @@ const acquisitionModel = (taskId: string, tierModel: string): string => {
   }
   return override;
 };
+
+/** 两段式首屏快速抽取（extract_claims / extract_offerings）模型解析，不受 MODEL_ACQUISITION_MODEL 影响。 */
+export function websiteUnderstandingFastModel(
+  taskId: 'company_understanding.extract_claims' | 'company_understanding.extract_offerings',
+): string {
+  return acquisitionModel(taskId, WEBSITE_UNDERSTANDING_FAST_MODEL);
+}
+
+/** 开关关闭或历史单段工作流兼容路由：沿用原 ACQUISITION_FLASH_TIER_MODEL。 */
+export function legacyWebsiteUnderstandingModel(
+  taskId:
+    | 'company_understanding.extract_claims'
+    | 'company_understanding.extract_profile'
+    | 'company_understanding.extract_offerings',
+): string {
+  return acquisitionModel(taskId, ACQUISITION_FLASH_TIER_MODEL);
+}
 
 /** 启动日志用：被忽略的终判任务 override（空数组 = 无）。 */
 export function judgeModelOverrideRejections(): readonly JudgeOverrideRejection[] {
@@ -220,7 +247,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 18_000,
+    primaryAttemptTimeoutMs: 125_000,
     description:
       '从企业官网/文档文本中抽取带类型与置信度的企业事实（Claim）。覆盖 KNW-002 全范围：能力、认证、案例、参数、MOQ、交期、市场、企业基本面；发现营销性/绝对化表述时输出 forbidden_expression_candidate 供品牌审核。只抽文本中明确存在的信息。市场事实保留原文点名的国家、大区或全球销售覆盖及其出口、客户、分销、销售或海外服务上下文；总部国家可独立写成 company_fact；总部地址和仅参展地点不能写作销售市场。',
     outputSchema: closedObject({
@@ -236,8 +263,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         confidence: boundedNumber(0, 1),
       }, ['type', 'statement', 'evidence', 'confidence'])),
     }, ['claims']),
-    // 抽取是高频、结构化任务：属 flash 档；获客网关暂无真 flash，见 ACQUISITION_FLASH_TIER_MODEL。
-    model: acquisitionModel('company_understanding.extract_claims', ACQUISITION_FLASH_TIER_MODEL),
+    // 两段式深度终稿主注册模型（独立于 MODEL_ACQUISITION_MODEL）；首屏快抽由 websiteUnderstandingFastModel 解析。
+    model: acquisitionModel('company_understanding.extract_claims', WEBSITE_UNDERSTANDING_MODEL),
     acceptsModelSubstitute: true,
     risk: 'medium',
     humanGate: true, // Claims land as NEEDS_REVIEW; approval before outbound use.
@@ -251,7 +278,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
-    primaryAttemptTimeoutMs: 18_000,
+    primaryAttemptTimeoutMs: 30_000,
     description:
       '从企业官网首页与可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据文本，无法确认时留空或标 unknown。简介保留文本明确的总部国家与出口销售，但不得推测国家。',
     outputSchema: closedObject({
@@ -262,7 +289,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
       }),
       summary: boundedString(8000, { description: '80-150 字中文简介' }),
     }, ['industry', 'summary', 'businessActivity']),
-    model: acquisitionModel('company_understanding.extract_profile', ACQUISITION_FLASH_TIER_MODEL),
+    model: acquisitionModel('company_understanding.extract_profile', WEBSITE_UNDERSTANDING_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',
     humanGate: false, // 画像随 Claim 审批可被人工修正
@@ -276,7 +303,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 18_000,
+    primaryAttemptTimeoutMs: 125_000,
     description:
       '从企业官网页面文本中抽取结构化的产品/服务（Offering）：名称、简述、关键属性（MOQ/交期/参数/认证/材料等，仅当文本中明确出现时才填），并附来源原文片段。禁止编造文本中不存在的属性。只收企业实际对外提供的具体产品或收费业务，排除公司新闻、活动、员工福利、导航入口、宣传口号、售前咨询与泛化服务支持。',
     outputSchema: closedObject({
@@ -296,8 +323,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         confidence: boundedNumber(0, 1),
       }, ['name', 'description', 'evidence', 'confidence'])),
     }, ['offerings']),
-    // 与 Claim 抽取同为高频结构化任务：flash 档，见 ACQUISITION_FLASH_TIER_MODEL。
-    model: acquisitionModel('company_understanding.extract_offerings', ACQUISITION_FLASH_TIER_MODEL),
+    // 两段式深度终稿主注册模型（独立于 MODEL_ACQUISITION_MODEL）；首屏快抽由 websiteUnderstandingFastModel 解析。
+    model: acquisitionModel('company_understanding.extract_offerings', WEBSITE_UNDERSTANDING_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low', // 只进结构化知识库，不直接对外
     humanGate: false,

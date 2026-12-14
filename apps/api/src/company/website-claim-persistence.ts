@@ -26,6 +26,12 @@ import {
   hasReviewableWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from './website-claim-evidence';
+import {
+  normalizeClaimStatement,
+  prepareClaimSignature,
+  scoreSamePageClaimMatch,
+  type PreparedClaimSignature,
+} from './website-claim-matching';
 import { mergeWebsiteClaimsIntoOfferings } from './website-offering-merge';
 
 export interface WebsiteClaimPage {
@@ -170,6 +176,32 @@ function isUntouchedFastDraftClaim(
   if (claim.documentClaimEvidence.length > 0) return false;
   if (conflictKeptClaimIds.has(claim.id)) return false;
   return true;
+}
+
+function claimPageUrlKeys(claim: DeepKnownClaim): Set<string> {
+  const keys = new Set<string>();
+  for (const ev of claim.evidence) {
+    const key = normalizePageUrlKey(ev.sourceUrl);
+    if (key) keys.add(key);
+  }
+  const sourceKey = normalizePageUrlKey(claim.source?.uri);
+  if (sourceKey) keys.add(sourceKey);
+  return keys;
+}
+
+function claimEvidenceSnippetsForPage(
+  claim: DeepKnownClaim,
+  pageUrlKey: string | null,
+): string[] {
+  if (!pageUrlKey) {
+    return claim.evidence.map((ev) => ev.snippet).filter((s): s is string => Boolean(s));
+  }
+  const samePage = claim.evidence
+    .filter((ev) => normalizePageUrlKey(ev.sourceUrl) === pageUrlKey)
+    .map((ev) => ev.snippet)
+    .filter((s): s is string => Boolean(s));
+  if (samePage.length > 0) return samePage;
+  return claim.evidence.map((ev) => ev.snippet).filter((s): s is string => Boolean(s));
 }
 
 function claimAllPagesProcessed(
@@ -726,8 +758,11 @@ export async function replaceFastWebsiteArtifactsWithDeep(
     if (key) processedClaimUrlKeys.add(key);
   }
 
-  const filteredClaimPages: Array<{ url: string; claims: ExtractedWebsiteClaim[] }> = [];
-  const deepFactKeys = new Set<string>();
+  const filteredClaimPages: Array<{
+    url: string;
+    urlKey: string | null;
+    claims: ExtractedWebsiteClaim[];
+  }> = [];
   for (const page of input.claimPages) {
     const sourceUrl = publicEvidenceSourceUrl(page.url);
     if (!sourceUrl) continue;
@@ -735,10 +770,11 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       hasReviewableWebsiteEvidence(claim, undefined, { sourceUrl, website }),
     );
     if (!validClaims.length) continue;
-    filteredClaimPages.push({ url: sourceUrl, claims: validClaims });
-    for (const claim of validClaims) {
-      deepFactKeys.add(factKey(claim.statement));
-    }
+    filteredClaimPages.push({
+      url: sourceUrl,
+      urlKey: normalizePageUrlKey(sourceUrl),
+      claims: validClaims,
+    });
   }
 
   const untouchedFastDrafts = known.filter((claim) =>
@@ -752,20 +788,187 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       .map((claim) => claim.id),
   );
 
-  // 冲突对照集排除即将被本轮终稿淘汰的首屏噪音草稿，保留未处理页和人工裁决保留的草稿。
+  // 为既有活跃事实预建页索引与归一化签名，支持审查第 11 条的「同页归一化 + 相似度」匹配。
+  const existingPageKeysById = new Map<string, Set<string>>();
+  const existingNormStmtById = new Map<string, string>();
+  const existingSigCache = new Map<string, PreparedClaimSignature>();
+  for (const claim of known) {
+    existingPageKeysById.set(claim.id, claimPageUrlKeys(claim));
+    existingNormStmtById.set(claim.id, normalizeClaimStatement(claim.statement));
+  }
+  const getExistingSignature = (
+    claim: DeepKnownClaim,
+    pageUrlKey: string | null,
+  ): PreparedClaimSignature => {
+    const cacheKey = `${claim.id}::${pageUrlKey ?? '*'}`;
+    let sig = existingSigCache.get(cacheKey);
+    if (!sig) {
+      sig = prepareClaimSignature({
+        type: claim.type,
+        statement: claim.statement,
+        evidenceSnippets: claimEvidenceSnippetsForPage(claim, pageUrlKey),
+      });
+      existingSigCache.set(cacheKey, sig);
+    }
+    return sig;
+  };
+
+  const activeClaimRank = (claim: DeepKnownClaim): number => {
+    if (claim.status === 'APPROVED') return 0;
+    if (!untouchedFastDraftIds.has(claim.id)) return 1;
+    return 2;
+  };
+
+  // 预匹配阶段：逐页先精确匹配（含跨页同文与同类型归一化同文），再在同页同类型内做贪心 1 对 1 相似度匹配。
+  // 优先匹配已批准与人工保留事实（只追加证据、不新建近义待审与冲突），未触碰首屏草稿严格 1 对 1 原地升级。
+  const preMatchedByPageFact = new Map<string, DeepKnownClaim>();
+  const blockedFactKeys = new Set<string>();
+  const claimedFastDraftIds = new Set<string>();
+
+  for (let pi = 0; pi < filteredClaimPages.length; pi += 1) {
+    const page = filteredClaimPages[pi];
+    const unmatchedFactIndices: Array<{
+      fi: number;
+      fact: ExtractedWebsiteClaim;
+      snippet: string;
+      sig: PreparedClaimSignature;
+    }> = [];
+
+    for (let fi = 0; fi < page.claims.length; fi += 1) {
+      const fact = page.claims[fi];
+      const mapKey = `${pi}:${fi}`;
+      const snippet = fact.evidence?.trim() ?? '';
+      if (!snippet) {
+        blockedFactKeys.add(mapKey);
+        continue;
+      }
+      const stmtKey = factKey(fact.statement);
+      const normStmt = normalizeClaimStatement(fact.statement);
+      const snippetKey = factKey(snippet);
+      const sameQuote = (claim: DeepKnownClaim) =>
+        claim.evidence.some(
+          (ev) => ev.sourceUrl === page.url && ev.snippet && factKey(ev.snippet) === snippetKey,
+        );
+
+      // 管理员已驳回/撤销的事实绝不复活（含格式归一化同文与同页同原句）。
+      const blockedByRevoked = known.some(
+        (claim) =>
+          claim.status === 'REVOKED' &&
+          (factKey(claim.statement) === stmtKey ||
+            (claim.type === fact.type &&
+              normStmt.length > 0 &&
+              existingNormStmtById.get(claim.id) === normStmt) ||
+            sameQuote(claim)),
+      );
+      if (blockedByRevoked) {
+        blockedFactKeys.add(mapKey);
+        continue;
+      }
+
+      // 优先级 0：跨页/同页精确匹配（含归一化完全相等）
+      const activeExact = known.filter(
+        (claim) =>
+          (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
+          (!untouchedFastDraftIds.has(claim.id) || !claimedFastDraftIds.has(claim.id)) &&
+          (factKey(claim.statement) === stmtKey ||
+            (claim.type === fact.type &&
+              normStmt.length > 0 &&
+              existingNormStmtById.get(claim.id) === normStmt)),
+      );
+      if (activeExact.length > 0) {
+        activeExact.sort((a, b) => activeClaimRank(a) - activeClaimRank(b));
+        const chosen = activeExact[0];
+        preMatchedByPageFact.set(mapKey, chosen);
+        if (untouchedFastDraftIds.has(chosen.id)) {
+          claimedFastDraftIds.add(chosen.id);
+        }
+        continue;
+      }
+
+      if (page.urlKey) {
+        unmatchedFactIndices.push({
+          fi,
+          fact,
+          snippet,
+          sig: prepareClaimSignature({
+            type: fact.type,
+            statement: fact.statement,
+            evidenceSnippets: [snippet],
+          }),
+        });
+      }
+    }
+
+    // 优先级 1：同页同类型归一化 + 相似度匹配（按「已批准优先、同级按相似度降序」贪心分配）
+    if (page.urlKey && unmatchedFactIndices.length > 0) {
+      const samePageCandidates = known.filter(
+        (claim) =>
+          (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
+          !isNonWebsiteProtectedClaim(claim) &&
+          existingPageKeysById.get(claim.id)?.has(page.urlKey!) &&
+          (!untouchedFastDraftIds.has(claim.id) || !claimedFastDraftIds.has(claim.id)),
+      );
+
+      if (samePageCandidates.length > 0) {
+        const candidatePairs: Array<{
+          fi: number;
+          claim: DeepKnownClaim;
+          rank: number;
+          score: number;
+        }> = [];
+        for (const item of unmatchedFactIndices) {
+          for (const existing of samePageCandidates) {
+            if (existing.type !== item.fact.type) continue;
+            const match = scoreSamePageClaimMatch(
+              getExistingSignature(existing, page.urlKey),
+              item.sig,
+            );
+            if (!match) continue;
+            candidatePairs.push({
+              fi: item.fi,
+              claim: existing,
+              rank: activeClaimRank(existing),
+              score: match.score,
+            });
+          }
+        }
+        candidatePairs.sort((a, b) => {
+          if (a.rank !== b.rank) return a.rank - b.rank;
+          return b.score - a.score;
+        });
+
+        const assignedFactIndices = new Set<number>();
+        for (const pair of candidatePairs) {
+          if (assignedFactIndices.has(pair.fi)) continue;
+          if (untouchedFastDraftIds.has(pair.claim.id) && claimedFastDraftIds.has(pair.claim.id)) {
+            continue;
+          }
+          assignedFactIndices.add(pair.fi);
+          preMatchedByPageFact.set(`${pi}:${pair.fi}`, pair.claim);
+          if (untouchedFastDraftIds.has(pair.claim.id)) {
+            claimedFastDraftIds.add(pair.claim.id);
+          }
+        }
+      }
+    }
+  }
+
+  // 冲突对照集排除本轮即将被淘汰的未命中首屏噪音草稿，保留已匹配升级、未处理页和人工裁决保留的事实。
   const rivalClaims = known.filter(
     (claim) =>
       (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
       !(homepageClaim(claim) && claim.confidence === null) &&
       !claim.evidence.some(({ id }) => currentHomeEvidence.has(id)) &&
-      (!supersedableFastDraftIds.has(claim.id) || deepFactKeys.has(factKey(claim.statement))),
+      (!supersedableFastDraftIds.has(claim.id) || claimedFastDraftIds.has(claim.id)),
   );
 
-  const matchedFastClaimIds = new Set<string>();
+  const matchedFastClaimIds = new Set<string>(claimedFastDraftIds);
   const upgradedFastClaimIds = new Set<string>();
+  const createdDeepClaimsByExactKey = new Map<string, DeepKnownClaim>();
   let conflictBudget = 20;
 
-  for (const page of filteredClaimPages) {
+  for (let pi = 0; pi < filteredClaimPages.length; pi += 1) {
+    const page = filteredClaimPages[pi];
     const ingestKey = `${deepPrefix}${page.url}`;
     let sourceId: string | undefined;
     const ensureDeepSourceId = async (): Promise<string> => {
@@ -794,39 +997,17 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       return sourceId;
     };
 
-    for (const fact of page.claims) {
+    for (let fi = 0; fi < page.claims.length; fi += 1) {
+      const mapKey = `${pi}:${fi}`;
+      if (blockedFactKeys.has(mapKey)) continue;
+      const fact = page.claims[fi];
       const stmtKey = factKey(fact.statement);
       const snippet = fact.evidence?.trim() ?? '';
       if (!snippet) continue;
       const snippetKey = factKey(snippet);
-      const sameQuote = (claim: DeepKnownClaim) =>
-        claim.evidence.some(
-          (ev) => ev.sourceUrl === page.url && ev.snippet && factKey(ev.snippet) === snippetKey,
-        );
 
-      // 管理员已驳回/撤销的事实绝不复活。
-      const blockedByRevoked = known.some(
-        (claim) =>
-          claim.status === 'REVOKED' &&
-          (factKey(claim.statement) === stmtKey || sameQuote(claim)),
-      );
-      if (blockedByRevoked) continue;
-
-      const activeExact = known.filter(
-        (claim) =>
-          (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
-          factKey(claim.statement) === stmtKey,
-      );
-      activeExact.sort((a, b) => {
-        const rank = (claim: DeepKnownClaim) => {
-          if (claim.status === 'APPROVED') return 0;
-          if (!untouchedFastDraftIds.has(claim.id)) return 1;
-          return 2;
-        };
-        return rank(a) - rank(b);
-      });
-
-      let claim = activeExact[0];
+      let claim =
+        preMatchedByPageFact.get(mapKey) ?? createdDeepClaimsByExactKey.get(stmtKey);
       if (!claim) {
         const deepSourceId = await ensureDeepSourceId();
         claim = await tx.claim.create({
@@ -843,6 +1024,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
           select: selectDeepClaim,
         });
         known.push(claim);
+        createdDeepClaimsByExactKey.set(stmtKey, claim);
         delta.claimsAdded += 1;
 
         if (input.onConflict && input.similarity && conflictBudget > 0) {
@@ -861,12 +1043,13 @@ export async function replaceFastWebsiteArtifactsWithDeep(
         // 非官网抽取事实（manual / onboarding / 画册 / s2-home-draft）100% 不动。
         continue;
       } else if (claim.status === 'APPROVED') {
-        // 已批准事实保持 APPROVED、version、verificationProof 100% 不变，仅按需追加新页 Evidence。
+        // 已批准事实保持 APPROVED、statement、version、verificationProof 100% 不变，仅按需追加 Evidence。
       } else if (untouchedFastDraftIds.has(claim.id)) {
         matchedFastClaimIds.add(claim.id);
         if (!upgradedFastClaimIds.has(claim.id)) {
           const deepSourceId = await ensureDeepSourceId();
-          // 原地无感升级：保持 claim.id、status='NEEDS_REVIEW' 与 version 不变。
+          // 原地无感升级：保持 claim.id、status='NEEDS_REVIEW' 与 version 不变，
+          // 同步切换 sourceId、置信度与深度终稿表述（消除首屏草稿语种/措辞偏差）。
           const updated = await tx.claim.updateMany({
             where: {
               id: claim.id,
@@ -877,11 +1060,13 @@ export async function replaceFastWebsiteArtifactsWithDeep(
             },
             data: {
               sourceId: deepSourceId,
+              statement: fact.statement,
               confidence: fact.confidence,
             },
           });
           if (updated.count === 1) {
             claim.sourceId = deepSourceId;
+            claim.statement = fact.statement;
             claim.confidence = fact.confidence;
             upgradedFastClaimIds.add(claim.id);
             delta.claimsUpdated += 1;
