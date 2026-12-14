@@ -39,14 +39,17 @@ const IGNORE = 'script,style,noscript,template,svg,nav,[role="navigation"],[hidd
 const PERSONAL = /(?:^|[\s/_-])(?:person(?:al)?|author|byline|team-member|staff|employee|vcard|biography|directors?|managing-director|ceo|founder)(?:[\s/_-]|$)/iu;
 const PERSONAL_TEXT = /(?<!\p{L})(?:contact person|contact name|direct line|mobile|whatsapp|cell phone|founder|ceo|(?:managing )?directors?|director general|board of directors|sole proprietor|gesch[äa]ftsführ(?:er|ung)(?:in)?|vertreten durch|inhaber(?:in)?|vorstand|prokurist(?:in)?|g[ée]rant(?:e)?|pr[ée]sident(?:e)?|amministrat(?:ore|rice)|legale rappresentante|representante legal|administrador(?:a)?|autor|author|born|date of birth)(?!\p{L})|代表取締役|取締役|代表者|担当者|联系人|法定代表人|法人代表|董事(?:长|長)?/iu;
 const CONTACT = /\b(?:contact(?: us)?|enquir(?:y|ies)|inquir(?:y|ies)|email|e-mail|telephone|fax|support team|kontakt|anfragen|contato|contacto|courriel)\b|お問い合わせ|連絡先|联系方式|联系我们/iu;
-const LEGAL = /\b(?:company (?:registration|number|no\b)|registered (?:office|in|number)|registration (?:number|no\b)|companies house|vat(?: id| number| no\b)?|tax id|handelsregister|amtsgericht|HR[AB]\s*\d|ust[-.\s]*id|registernummer|impressum|siret|siren|rcs|cnpj|rfc|partita iva|p\.?\s*iva|gmbh|limited|ltd|sarl|s\.a\.s\.|inc\.|s\.r\.l\.)\b|法人番号|商業登記|统一社会信用代码|有限公司/iu;
+const LEGAL = /\b(?:company (?:registration|number|no\b)|registered (?:office|in|number)|registration (?:number|no\b)|companies house|vat(?: id| number| no\b)?|tax id|handelsregister|amtsgericht|HR[AB]\s*\d+|ust[-.\s]*id|registernummer|impressum|siret|siren|rcs|cnpj|rfc|partita iva|p\.?\s*iva|gmbh|limited|ltd|sarl|s\.a\.s\.|inc\.|s\.r\.l\.)\b|法人番号|商業登記|统一社会信用代码|有限公司/iu;
 const DISTRIBUTION = /\b(?:distribut\p{L}*|dealers?|dealership|resell\p{L}*|stockists?|wholesal\p{L}*|we supply|we (?:stock|sell)|we (?:do not|don.t) (?:sell|distribute)|third.party|vertrieb|fachhändler|großhandel|grossist\p{L}*|revendeur\p{L}*|concessionnaire\p{L}*|atacadista\p{L}*|mayorista\p{L}*)\b|販売代理店|卸売|经销|分销|代理商/iu;
 const PRODUCT = /\b(?:products?|catalogu?e|sku|model(?:s| number)?|part no|series|pumps?|compressors?|motors?|drives?|conveyors?|sensors?|fittings?|packaging|valves?|variable (?:speed|frequency) drives?|cooling systems?|convertitori di frequenza|azionamenti elettrici|compressori?|pompe|motori|kreiselpump\p{L}*|druckluftkompressor\p{L}*|fördergurt\p{L}*|industrie(?:sensor|verpackung)\p{L}*|hydraulikverschraubung\p{L}*|compresseur\p{L}*|compresor\p{L}*|compressor\p{L}*|bomba\p{L}*|pompe\p{L}*|capteur\p{L}*|raccord\p{L}*|embala\p{L}*|correias?|transport(euse|adora)\p{L}*)\b|製品|ポンプ|コンプレッサー|センサー|継手|产品|型号/iu;
-const PRODUCT_PAGE = /(?:^|\/)(?:products?|shop|catalogu?e|produits?|produkte|productos?|produtos?)(?:\/|$)/iu;
+const PRODUCT_PAGE = /(?:^|\/)(?:products?|shop|catalogu?e|produits?|nos-produits|produkte|productos?|produtos?|prodotti|machines?|maschinen|macchine|maquinas|m[aá]quinas|equipment|solutions?|soluciones|l[oö]sungen)(?:\/|$)/iu;
 const SITE_NOISE = /^(?:home|menu|navigation|about(?: us)?|welcome|products?|read more|learn more|click here|privacy policy|terms and conditions|copyright|all rights reserved|accept all|reject all)[\s.!。]*$/iu;
+const SHORT_UI_NOISE = /^(?:home|menu|faq|faqs|pdf|jpg|jpeg|png|svg|webp|new|top|all|more|next|prev|back|info|news|blog|shop|cart|usd|eur|gbp|cny|rmb|ok|yes|no|en|de|fr|es|it|pt|nl|zh|jp|kr|us|uk|eu|ceo|cfo|cto|iso|din|iec|astm|ansi|rohs|reach|atex|ehedg|hra|hrb|b2b|b2c|3d|4g|5g)$/iu;
+const ALNUM_MODEL_LINE = /^(?:[A-Z]{1,6}[- ]?\d{1,5}[A-Z0-9./+-]{0,6}|\d{2,4}[- ]?[A-Z]{2,5}[A-Z0-9-]{0,4})$/u;
+const UPPER_SERIES_HEADING = /^[A-Z]{2,6}(?:[- ][A-Z0-9+]{1,5}){0,2}$/u;
 const PERSONAL_URL = /(?:^|\/)(?:our-team|team|people|staff|authors?|leadership|board-of-directors|management-team|employees?|personal)(?:\/|\.[a-z0-9]+$|$)/iu;
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
-const SPECIFIC_PRODUCT = /\b(?:variable (?:speed|frequency) drives?|air compressors?|centrifugal pumps?|hydraulic fittings?|industrial sensors?|conveyor belts?|servo motors?|cooling systems?|SKU|model(?: number)?|[a-z]{2,8}[- ]?\d{2,}[a-z]{0,6})\b|遠心ポンプ|工業用|Kreiselpump|Druckluftkompressor|Industriesensor|Hydraulikverschraubung/iu;
+const SPECIFIC_PRODUCT = /\b(?:variable (?:speed|frequency) drives?|air compressors?|centrifugal pumps?|hydraulic fittings?|industrial sensors?|conveyor belts?|servo motors?|cooling systems?|SKU|model(?: number)?|[a-z]{2,8}[- ]?\d{1,}[a-z0-9]{0,6})\b|遠心ポンプ|工業用|Kreiselpump|Druckluftkompressor|Industriesensor|Hydraulikverschraubung/iu;
 const NEGATION = /\b(?:not|never|neither|no longer|nicht|kein|pas|sin|sem)\b|取り扱いません|不是|不销售/iu;
 const TOKENLESS_URL = /(?:https?:\/\/|www\.|mailto:|tel:|@|\[redacted[-_])/iu;
 
@@ -105,6 +108,20 @@ function personalElement(node: Element): boolean {
   return false;
 }
 
+function isShortProductModelLine(
+  text: string,
+  node: Element,
+  named: string | null,
+  productPage: boolean,
+): boolean {
+  if (text.length < 2 || text.length > 24 || SHORT_UI_NOISE.test(text) || LEGAL.test(text)) return false;
+  if (named === 'sku' || named === 'model') return true;
+  if (ALNUM_MODEL_LINE.test(text) && !/^(?:(?:19|20)\d{2}|(?:ip|ik)\d{2}[a-z]?|(?:ac|dc)\d+[va])$/iu.test(text.replace(/[- ]+/gu, ''))) {
+    return true;
+  }
+  return productPage && /^h[1-4]$/iu.test(node.localName) && UPPER_SERIES_HEADING.test(text);
+}
+
 /** Extract only from the DOM of a response already admitted by the caller. */
 export function extractPageEvidenceBlocks(
   document: Document, canonicalUrl: string, capturedAt: string,
@@ -146,15 +163,17 @@ export function extractPageEvidenceBlocks(
     if (node.querySelector(childBlocks) || node.closest(IGNORE) || personalElement(node) ||
         node.querySelector('a[href^="mailto:" i],a[href^="tel:" i],[itemtype$="/Person"]')) continue;
     const raw = quoteText(node.textContent ?? '');
-    if (raw.length < 8 || raw.length > 4_000 || CONTACT.test(raw) ||
-        node.closest('address,[itemprop="contactPoint"]')) continue;
     const footerOrHeader = node.closest('footer,header,[role="contentinfo"]') !== null;
     const named = node.getAttribute('itemprop');
+    const shortModelRaw = !footerOrHeader && isShortProductModelLine(raw, node, named, productPage);
+    if ((raw.length < 8 && !shortModelRaw) || raw.length > 4_000 || CONTACT.test(raw) ||
+        node.closest('address,[itemprop="contactPoint"]')) continue;
     const textUnits = raw.length <= 230 ? [raw] : Array.from(sentences.segment(raw), unit => unit.segment.trim());
     for (const text of textUnits) {
-      if (text.length < 8 || !safeQuote(text)) continue;
-      const product = !footerOrHeader && (PRODUCT.test(text) || named === 'sku' || named === 'model' ||
-        (productPage && /^h[1-3]$/iu.test(node.localName)));
+      const shortModel = !footerOrHeader && isShortProductModelLine(text, node, named, productPage);
+      if ((text.length < 8 && !shortModel) || !safeQuote(text)) continue;
+      const product = !footerOrHeader && (shortModel || PRODUCT.test(text) || named === 'sku' || named === 'model' ||
+        (productPage && /^h[1-4]$/iu.test(node.localName)));
       const distribution = !footerOrHeader && DISTRIBUTION.test(text);
       const legal = LEGAL.test(text);
       if (product || distribution || legal) {
@@ -233,7 +252,7 @@ export function extractPageEvidenceBlocks(
 }
 
 function evidencePriority(block: PageEvidenceBlock): number {
-  if (block.kind === 'product') return SPECIFIC_PRODUCT.test(block.text) ? 1 : 0;
+  if (block.kind === 'product') return SPECIFIC_PRODUCT.test(block.text) || ALNUM_MODEL_LINE.test(block.text) ? 1 : 0;
   return block.kind === 'distribution' && NEGATION.test(block.text) ? 1 : 0;
 }
 
