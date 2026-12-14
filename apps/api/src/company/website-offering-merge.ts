@@ -7,6 +7,7 @@ import {
 } from './claim-evidence-grounding';
 import { isMarketEvidenceOnlyEventOrControl } from './understanding-markets';
 import {
+  applySanitizedWebsiteOfferingSpan,
   hasReviewableWebsiteOfferingEvidence,
   resolveProvenSpecCardOwnerLine,
   resolveWebsiteClaimEvidence,
@@ -16,6 +17,7 @@ import {
   type WebsiteEvidenceSiteContext,
   type WebsiteEvidenceSpan,
 } from './website-claim-evidence';
+import { classifyWebsiteOfferingBlockPurpose } from './website-offering-block-purpose';
 import {
   isIndustryQuestionTitleOnly,
   isThirdPartySubjectAttribution,
@@ -272,6 +274,15 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
   }
 
   const attrKey: 'params' | 'certifications' = isCert ? 'certifications' : 'params';
+  const claimBlock = classifyWebsiteOfferingBlockPurpose({
+    offering: { name: claim.statement, evidence: rawQuote },
+    pageText,
+    startChar: span.startChar,
+    endChar: span.endChar,
+    rawQuote,
+    sourceUrl: siteContext.sourceUrl,
+  });
+  if (!claimBlock.allowSpecs) return false;
   const tryCommit = (idx: number, widenedEvidence?: string): boolean => {
     const target = offerings[idx]!;
     if (offeringAlreadyCoversSpec(target, rawQuote)) return false;
@@ -290,11 +301,11 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
     if (!verified || !hasReviewableWebsiteOfferingEvidence(candidate, siteContext)) {
       return false;
     }
-    offerings[idx] = {
-      ...candidate,
-      ...(verified.sanitizedAttributes !== undefined ? { attributes: verified.sanitizedAttributes } : {}),
-      evidence: verified.combinedQuote ?? verified.rawQuote,
-    };
+    const committed = applySanitizedWebsiteOfferingSpan(candidate, verified);
+    if (!committed.attributes || Object.keys(committed.attributes).length === 0) {
+      return false;
+    }
+    offerings[idx] = committed;
     return true;
   };
 
@@ -605,6 +616,15 @@ function tryAttachMachineFeatureToParentOffering<T extends MergeableWebsiteOffer
   if (enclosingIndices.length !== 1) return false;
   const idx = enclosingIndices[0]!;
   const target = offerings[idx]!;
+  const featureBlock = classifyWebsiteOfferingBlockPurpose({
+    offering: target,
+    pageText,
+    startChar: span.startChar,
+    endChar: span.endChar,
+    rawQuote,
+    sourceUrl: siteContext.sourceUrl,
+  });
+  if (!featureBlock.allowSpecs) return false;
   offerings[idx] = {
     ...target,
     attributes: appendAttributeEntry(target.attributes, 'features', rawQuote),
@@ -737,11 +757,7 @@ export function mergeWebsiteClaimsIntoOfferings<
       } as T;
       const verified = resolveWebsiteOfferingEvidence(candidate, pageText, siteContext);
       if (!verified || !hasReviewableWebsiteOfferingEvidence(candidate, siteContext)) continue;
-      result.push({
-        ...candidate,
-        ...(verified.sanitizedAttributes !== undefined ? { attributes: verified.sanitizedAttributes } : {}),
-        evidence: verified.combinedQuote ?? verified.rawQuote,
-      });
+      result.push(applySanitizedWebsiteOfferingSpan(candidate, verified));
       offeringsAdded++;
     }
   }
