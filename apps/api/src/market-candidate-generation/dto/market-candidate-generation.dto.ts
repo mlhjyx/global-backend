@@ -25,6 +25,47 @@ export const GENERATION_REASONS = [
   "RESULT_NOT_FOUND",
   "SAVE_PENDING",
 ] as const;
+export class MarketCandidateGenerationPreviewDto {
+  @ApiPropertyOptional({
+    type: [String],
+    description: "可选 Offering UUID；省略读取当前企业全部合法产品。",
+  })
+  offeringIds?: string[];
+  @ApiPropertyOptional({
+    type: [String],
+    description: "可选 Claim UUID（允许未审批 NEEDS_REVIEW 事实用于假设预览）。",
+  })
+  claimIds?: string[];
+}
+
+export const MARKET_CANDIDATE_GENERATION_PREVIEW_RESPONSE_SCHEMA = {
+  type: "object",
+  required: [
+    "preview",
+    "requiresApprovedClaimsForExecution",
+    "companyId",
+    "inputMaterialDigest",
+    "basisSummary",
+    "draft",
+  ],
+  properties: {
+    preview: { type: "boolean" },
+    requiresApprovedClaimsForExecution: { type: "boolean" },
+    companyId: { type: "string", format: "uuid" },
+    inputMaterialDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+    basisSummary: {
+      type: "object",
+      required: ["offeringsCount", "approvedClaimsCount", "unapprovedClaimsCount"],
+      properties: {
+        offeringsCount: { type: "integer" },
+        approvedClaimsCount: { type: "integer" },
+        unapprovedClaimsCount: { type: "integer" },
+      },
+    },
+    draft: { type: "object", additionalProperties: true },
+  },
+} as const;
+
 export class MarketCandidateGenerationPrepareDto {
   @ApiProperty({
     type: String,

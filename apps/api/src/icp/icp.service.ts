@@ -172,7 +172,7 @@ export class IcpService {
     const confirmedMarkets = confirmedMarketCodes(confirmedTargetMarkets);
     const operationId = attemptId ?? randomUUID();
     let documentDependencies: readonly DocumentClaimDependency[] = [];
-    const { company, claims, allOfferings, dependencyMap } = await this.prisma.withWorkspace(
+    const { company, claims, previewClaims, allOfferings, dependencyMap } = await this.prisma.withWorkspace(
       ctx.workspaceId,
       async (tx) => {
         const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
@@ -181,13 +181,29 @@ export class IcpService {
         }
         const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, companyId, {}, 'icp');
         const claims = effectiveClaims.claims;
+        // E-179：尚无已核准事实时，读取待审（NEEDS_REVIEW）事实用于生成假设预览版画像；正式激活与执行仍需核准事实。
+        const now = new Date();
+        const previewClaims =
+          claims.length === 0
+            ? await tx.claim.findMany({
+                where: {
+                  workspaceId: ctx.workspaceId,
+                  companyId,
+                  status: 'NEEDS_REVIEW',
+                  OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+                },
+                select: { id: true, type: true, statement: true, version: true },
+                orderBy: { createdAt: 'desc' },
+                take: 40,
+              })
+            : [];
         // Fetch enough rows to see selection markers beyond the legacy top-30 window.
         const allOfferings = await tx.offering.findMany({
           where: { companyId },
           orderBy: { confidence: 'desc' },
           take: 200,
         });
-        return { company, claims, allOfferings, dependencyMap: effectiveClaims.dependencies };
+        return { company, claims, previewClaims, allOfferings, dependencyMap: effectiveClaims.dependencies };
       },
     );
 
@@ -237,9 +253,15 @@ export class IcpService {
       });
     }
 
-    if (claims.length === 0) {
+    const isHypothesisPreview = claims.length === 0;
+    const hasPreviewBasis =
+      previewClaims.length > 0 ||
+      productSelection.effectiveOfferings.length > 0 ||
+      Boolean(company.summary?.trim()) ||
+      Boolean(company.industry?.trim());
+    if (isHypothesisPreview && !hasPreviewBasis) {
       throw new BadRequestException({
-        error: { code: 'NO_APPROVED_CLAIMS', message: '先审批一些企业事实(Claim)再生成 ICP' },
+        error: { code: 'NO_APPROVED_CLAIMS', message: '先补充企业简介/产品或审批企业事实(Claim)再生成 ICP' },
       });
     }
 
@@ -247,9 +269,10 @@ export class IcpService {
     const offeringBasis: OfferingSelectionBasis =
       productSelection.confirmedOfferings.length > 0 ? 'selected_products' : 'legacy_all_offerings';
 
+    const rawClaimsForPrompt = isHypothesisPreview ? previewClaims : claims;
     const scopedClaims =
       productSelection.mode !== 'omitted_legacy' && focusedOfferings.length > 0
-        ? filterClaimsForProductScope(claims, {
+        ? filterClaimsForProductScope(rawClaimsForPrompt, {
             selectedOfferings:
               productSelection.confirmedOfferings.length > 0
                 ? productSelection.confirmedOfferings
@@ -266,15 +289,21 @@ export class IcpService {
               .map((row) => row.name),
             strictProductAttribution: false,
           }).claims
-        : [...claims];
+        : [...rawClaimsForPrompt];
 
-    const activeClaimIds = new Set(scopedClaims.map((claim) => claim.id));
+    const activeClaimIds = new Set(isHypothesisPreview ? [] : scopedClaims.map((claim) => claim.id));
     documentDependencies = [...dependencyMap.entries()]
       .filter(([claimId]) => activeClaimIds.has(claimId))
       .map(([, dep]) => dep);
 
     const contract = getTask('icp.design')!;
-    const facts = scopedClaims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
+    const facts = isHypothesisPreview
+      ? [
+          ...(scopedClaims.length > 0
+            ? scopedClaims.map((c) => `- [待核准假设·${c.type}] ${c.statement}`)
+            : ['- [待核准假设·profile] 暂无已审批 Claim，基于企业档案简介与产品列表生成假设预览版画像']),
+        ].join('\n')
+      : scopedClaims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
     const profileMarkets = sellerIsoMarkets(company);
     const prompt = buildIcpGenerationPrompt({ company, facts, offerings: focusedOfferings, offeringBasis, confirmedMarkets, guardrailsEnabled }) + buildMultiIcpPromptFocus(overrides);
 
@@ -333,6 +362,17 @@ export class IcpService {
     if (documentDependencies.length > 0) {
       Object.assign(companyAttributesForIcp as unknown as Record<string, unknown>, {
         documentClaimDependencies: documentDependencies,
+      });
+    }
+    if (isHypothesisPreview) {
+      Object.assign(companyAttributesForIcp as unknown as Record<string, unknown>, {
+        hypothesis_preview: {
+          enabled: true,
+          approved_claims_count: 0,
+          preview_claim_count: scopedClaims.length,
+          requires_approved_claims_for_execution: true,
+          generated_at: new Date().toISOString(),
+        },
       });
     }
 
@@ -434,7 +474,9 @@ export class IcpService {
 
   /**
    * Human Gate: promote to ACTIVE (PRD ICP state machine); emits ICPActivated.
-   * Previous ACTIVE ICPs of the same company become SUPERSEDED (版本演进).
+   * E-179：激活执行前仍要求至少 1 条已核准企业事实（假设预览画像不能跳过核准直接激活执行）。
+   * E-259：默认（keepExistingActive 未显式传参）同企业不同产品的画像并行保留，只将同产品范围的旧 ACTIVE 置为 SUPERSEDED；
+   * 显式传 keepExistingActive=true 保留全部，false 替换全部。
    */
   async activate(ctx: RequestContext, icpId: string, opts?: { keepExistingActive?: boolean }) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -445,15 +487,60 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot activate` },
         });
       }
-      if (!opts?.keepExistingActive) {
+      const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
+      if (effectiveClaims.claims.length === 0) {
+        throw new ConflictException({
+          error: {
+            code: 'NO_APPROVED_CLAIMS',
+            message: '假设预览画像需先核准至少 1 条企业事实后才可激活执行',
+          },
+        });
+      }
+      if (opts?.keepExistingActive === false) {
         await tx.icpDefinition.updateMany({
           where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
           data: { status: 'SUPERSEDED' },
         });
+      } else if (opts?.keepExistingActive === undefined) {
+        // E-259：默认只替换同产品范围的旧 ACTIVE 画像；不同产品的画像默认并行。
+        const activeSiblings = await tx.icpDefinition.findMany({
+          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
+          select: { id: true, companyAttributes: true },
+        });
+        const sameProductIds = activeSiblings
+          .filter((sibling) => icpSharesProductScope(icp.companyAttributes, sibling.companyAttributes))
+          .map((sibling) => sibling.id);
+        if (sameProductIds.length > 0) {
+          await tx.icpDefinition.updateMany({
+            where: { id: { in: sameProductIds } },
+            data: { status: 'SUPERSEDED' },
+          });
+        }
+      }
+      const nextAttrs =
+        icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
+          ? { ...(icp.companyAttributes as Record<string, unknown>) }
+          : null;
+      const hadHypothesisPreview =
+        nextAttrs &&
+        nextAttrs.hypothesis_preview &&
+        typeof nextAttrs.hypothesis_preview === 'object' &&
+        !Array.isArray(nextAttrs.hypothesis_preview) &&
+        (nextAttrs.hypothesis_preview as Record<string, unknown>).enabled === true;
+      if (hadHypothesisPreview && nextAttrs) {
+        nextAttrs.hypothesis_preview = {
+          ...(nextAttrs.hypothesis_preview as Record<string, unknown>),
+          enabled: false,
+          approved_claims_verified_at: new Date().toISOString(),
+        };
       }
       await tx.icpDefinition.update({
         where: { id: icpId },
-        data: { status: 'ACTIVE', version: { increment: 1 } },
+        data: {
+          status: 'ACTIVE',
+          ...(hadHypothesisPreview && nextAttrs ? { companyAttributes: json(nextAttrs) } : {}),
+          version: { increment: 1 },
+        },
       });
       await tx.outboxEvent.create({
         data: {
@@ -704,11 +791,14 @@ export class IcpService {
         return { icp, scenario, enabledSources, trialProviders, verdictFeedback };
       });
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
-    if (icp.status !== 'ACTIVE') {
+    // E-260：未激活/假设期（DRAFT/HYPOTHESIS/VALIDATING）的 ICP 允许生成 DRAFT 假设预览计划；
+    // 终态（SUPERSEDED/ARCHIVED）仍禁止，确认（confirm）与执行（execute）仍要求 ACTIVE ICP + 已核准事实。
+    if (!['ACTIVE', 'DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(icp.status)) {
       throw new ConflictException({
-        error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; query plans require an ACTIVE icp` },
+        error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot generate query plan` },
       });
     }
+    const isHypothesisPreviewPlan = icp.status !== 'ACTIVE';
     assertSupportedBuyerScenario(icp.companyAttributes, icp.targetMarkets, scenario);
     const targets = boundedTargetCountries(icp.targetMarkets);
     const targetCountries = requestedMarkets({ country: targets });
@@ -914,6 +1004,9 @@ export class IcpService {
     const covered = new Set(queries.flatMap(query => requestedMarkets(query.filters)));
     const missing = targetCountries.filter(country => !covered.has(country));
     const notes = [
+      ...(isHypothesisPreviewPlan
+        ? ['[hypothesis_preview] 假设预览计划：对应画像尚未激活或事实尚未核准，仅供预览，确认和执行前需先核准事实并激活画像']
+        : []),
       ...(missing.length ? ['[market_coverage] 来源不可用或名额不足，未覆盖 ' + missing.join(', ')] : []),
       ...unavailable,
     ];
@@ -1014,7 +1107,10 @@ export class IcpService {
     }
   }
 
-  /** Human gate: confirm a DRAFT plan → READY (Discover may execute it). */
+  /**
+   * Human gate: confirm a DRAFT plan → READY (Discover may execute it).
+   * E-260 / E-179：假设预览计划不能直接确认执行——确认前必须保证对应 ICP 已激活（ACTIVE）且企业至少有 1 条已核准事实。
+   */
   async confirmQueryPlan(ctx: RequestContext, planId: string) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId } });
@@ -1022,6 +1118,27 @@ export class IcpService {
       if (plan.status !== 'DRAFT') {
         throw new ConflictException({
           error: { code: 'INVALID_STATE', message: `plan is ${plan.status}; only DRAFT can be confirmed` },
+        });
+      }
+      const icp = await tx.icpDefinition.findUnique({
+        where: { id: plan.icpId },
+        select: { id: true, companyId: true, status: true },
+      });
+      if (!icp || icp.status !== 'ACTIVE') {
+        throw new ConflictException({
+          error: {
+            code: 'INVALID_STATE',
+            message: `icp is ${icp?.status ?? 'MISSING'}; activate the ICP with approved claims before confirming a query plan`,
+          },
+        });
+      }
+      const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
+      if (effectiveClaims.claims.length === 0) {
+        throw new ConflictException({
+          error: {
+            code: 'NO_APPROVED_CLAIMS',
+            message: '确认查询计划前需至少核准 1 条企业事实',
+          },
         });
       }
       return tx.discoveryQueryPlan.update({
@@ -1124,4 +1241,69 @@ export class IcpService {
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
     return icp;
   }
+}
+
+function collectNormalizedProductTerms(value: unknown, out: Set<string>): void {
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase().replace(/\s+/gu, ' ');
+    if (norm) out.add(norm);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        collectNormalizedProductTerms(item, out);
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const obj = item as Record<string, unknown>;
+        if (typeof obj.offeringId === 'string') collectNormalizedProductTerms(`id:${obj.offeringId}`, out);
+        if (typeof obj.id === 'string') collectNormalizedProductTerms(`id:${obj.id}`, out);
+        if (typeof obj.name === 'string') collectNormalizedProductTerms(obj.name, out);
+      }
+    }
+  }
+}
+
+/**
+ * E-259：从 ICP 的 `companyAttributes` 中提取归一化的产品范围键集合。
+ * 空集合表示该画像未限定具体产品（整企业通用画像）。
+ */
+export function extractIcpProductScopeKeys(companyAttributes: unknown): string[] {
+  if (!companyAttributes || typeof companyAttributes !== 'object' || Array.isArray(companyAttributes)) {
+    return [];
+  }
+  const attrs = companyAttributes as Record<string, unknown>;
+  const keys = new Set<string>();
+  const intent = readProductIntent(attrs);
+  collectNormalizedProductTerms(intent.confirmed_products, keys);
+  const scope =
+    attrs.product_scope && typeof attrs.product_scope === 'object' && !Array.isArray(attrs.product_scope)
+      ? (attrs.product_scope as Record<string, unknown>)
+      : null;
+  if (scope) {
+    collectNormalizedProductTerms(scope.confirmed_products, keys);
+    collectNormalizedProductTerms(scope.exploratory_products, keys);
+    collectNormalizedProductTerms(scope.selected_products, keys);
+    collectNormalizedProductTerms(scope.offering_ids, keys);
+  }
+  collectNormalizedProductTerms(attrs.confirmed_products, keys);
+  collectNormalizedProductTerms(attrs.exploratory_products, keys);
+  collectNormalizedProductTerms(attrs.inputProducts, keys);
+  collectNormalizedProductTerms(attrs.productLines, keys);
+  collectNormalizedProductTerms(attrs.product_lines, keys);
+  collectNormalizedProductTerms(attrs.product, keys);
+  return [...keys].sort();
+}
+
+/**
+ * E-259：判断两个同企业 ICP 是否属于同一产品范围。
+ * - 任一方未限定产品范围（空集合）视为整企业范围，默认替换；
+ * - 双方均明确限定产品且有交集 → 同产品，旧版本应被替换（SUPERSEDED）；
+ * - 双方均明确限定产品且无交集 → 不同产品，默认并行保留为 ACTIVE。
+ */
+export function icpSharesProductScope(a: unknown, b: unknown): boolean {
+  const keysA = extractIcpProductScopeKeys(a);
+  const keysB = extractIcpProductScopeKeys(b);
+  if (keysA.length === 0 || keysB.length === 0) return true;
+  const setB = new Set(keysB);
+  return keysA.some((key) => setB.has(key));
 }

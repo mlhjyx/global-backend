@@ -298,9 +298,16 @@ export class ClaimService {
             },
           },
         });
-        // 完整度 Gate（5.2.7）：审批达到最低阈值后企业才可用（REVIEW → ACTIVE）
-        const approved = await tx.claim.count({ where: { companyId: claim.companyId, status: 'APPROVED' } });
-        if (approved >= ACTIVATION_MIN_APPROVED_CLAIMS) {
+        // 完整度 Gate（E-178）：3 条任意事实门槛放宽为至少 1 条未过期的已核核心产品事实 → 企业可用（REVIEW → ACTIVE）
+        const approvedCoreProducts = await tx.claim.count({
+          where: {
+            companyId: claim.companyId,
+            status: 'APPROVED',
+            type: { in: [...CORE_PRODUCT_CLAIM_TYPES] },
+            OR: [{ validUntil: null }, { validUntil: { gt: verifiedAt } }],
+          },
+        });
+        if (approvedCoreProducts >= ACTIVATION_MIN_APPROVED_CORE_PRODUCT_CLAIMS) {
           await tx.companyProfile.updateMany({
             where: { id: claim.companyId, status: 'REVIEW' },
             data: { status: 'ACTIVE' },
@@ -631,5 +638,17 @@ export class ClaimService {
   }
 }
 
-/** 完整度阈值（5.2.7 最低标准）：审批过的事实达到该数量 → 企业可用。 */
-const ACTIVATION_MIN_APPROVED_CLAIMS = 3;
+/** E-178：属于「核心产品事实」的 Claim 类型集合（与引导草稿及官网产品理解产物对齐）。 */
+export const CORE_PRODUCT_CLAIM_TYPES: ReadonlySet<string> = new Set([
+  'product',
+  'offering',
+  'capability',
+  'param',
+]);
+
+export function isCoreProductClaimType(type: string | null | undefined): boolean {
+  return typeof type === 'string' && CORE_PRODUCT_CLAIM_TYPES.has(type.trim().toLowerCase());
+}
+
+/** 完整度阈值（E-178）：至少 1 条未过期的已核核心产品事实 → 企业档案自动激活（REVIEW → ACTIVE）。 */
+export const ACTIVATION_MIN_APPROVED_CORE_PRODUCT_CLAIMS = 1;

@@ -8407,7 +8407,7 @@
             "bearer": []
           }
         ],
-        "summary": "激活 ICP（→ ACTIVE；默认同企业旧 ACTIVE → SUPERSEDED，keepExistingActive=true 支持多 ICP 并行），发 ICPActivated 事件",
+        "summary": "激活 ICP（→ ACTIVE；默认同企业不同产品并行，同产品旧 ACTIVE → SUPERSEDED；keepExistingActive 可显式覆盖），发 ICPActivated 事件",
         "tags": [
           "ICP"
         ],
@@ -8825,7 +8825,7 @@
             "bearer": []
           }
         ],
-        "summary": "从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）",
+        "summary": "从 ICP 生成多源查询计划（AI，DRAFT 状态；未激活 ICP 可生成假设预览计划，确认与执行仍需 ACTIVE + 已核准事实）",
         "tags": [
           "ICP"
         ],
@@ -9370,6 +9370,99 @@
                                   "nullable": true
                                 }
                               }
+                            },
+                            "outreachReferences": {
+                              "type": "object",
+                              "description": "E-280：有证据的明确正反外联反馈（仅人工参考，不含个人 PII，自动改画像保持关闭）",
+                              "required": [
+                                "autoApplyIcpChanges",
+                                "positiveCount",
+                                "negativeCount",
+                                "items"
+                              ],
+                              "properties": {
+                                "autoApplyIcpChanges": {
+                                  "type": "boolean"
+                                },
+                                "positiveCount": {
+                                  "type": "integer"
+                                },
+                                "negativeCount": {
+                                  "type": "integer"
+                                },
+                                "items": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "eventId",
+                                      "eventType",
+                                      "sentiment",
+                                      "sourceCategory",
+                                      "occurredAt",
+                                      "evidenceCount",
+                                      "companyId",
+                                      "companyName",
+                                      "domain",
+                                      "country",
+                                      "industry",
+                                      "detailSummary"
+                                    ],
+                                    "properties": {
+                                      "eventId": {
+                                        "type": "string",
+                                        "format": "uuid"
+                                      },
+                                      "eventType": {
+                                        "type": "string"
+                                      },
+                                      "sentiment": {
+                                        "type": "string",
+                                        "enum": [
+                                          "positive",
+                                          "negative"
+                                        ]
+                                      },
+                                      "sourceCategory": {
+                                        "type": "string"
+                                      },
+                                      "occurredAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "nullable": true
+                                      },
+                                      "evidenceCount": {
+                                        "type": "integer"
+                                      },
+                                      "companyId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "nullable": true
+                                      },
+                                      "companyName": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "domain": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "country": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "industry": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "detailSummary": {
+                                        "type": "string",
+                                        "nullable": true
+                                      }
+                                    }
+                                  }
+                                }
+                              }
                             }
                           }
                         }
@@ -9588,6 +9681,99 @@
                               "type": "string",
                               "format": "date-time",
                               "nullable": true
+                            }
+                          }
+                        },
+                        "outreachReferences": {
+                          "type": "object",
+                          "description": "E-280：有证据的明确正反外联反馈（仅人工参考，不含个人 PII，自动改画像保持关闭）",
+                          "required": [
+                            "autoApplyIcpChanges",
+                            "positiveCount",
+                            "negativeCount",
+                            "items"
+                          ],
+                          "properties": {
+                            "autoApplyIcpChanges": {
+                              "type": "boolean"
+                            },
+                            "positiveCount": {
+                              "type": "integer"
+                            },
+                            "negativeCount": {
+                              "type": "integer"
+                            },
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "eventId",
+                                  "eventType",
+                                  "sentiment",
+                                  "sourceCategory",
+                                  "occurredAt",
+                                  "evidenceCount",
+                                  "companyId",
+                                  "companyName",
+                                  "domain",
+                                  "country",
+                                  "industry",
+                                  "detailSummary"
+                                ],
+                                "properties": {
+                                  "eventId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "eventType": {
+                                    "type": "string"
+                                  },
+                                  "sentiment": {
+                                    "type": "string",
+                                    "enum": [
+                                      "positive",
+                                      "negative"
+                                    ]
+                                  },
+                                  "sourceCategory": {
+                                    "type": "string"
+                                  },
+                                  "occurredAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "evidenceCount": {
+                                    "type": "integer"
+                                  },
+                                  "companyId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "nullable": true
+                                  },
+                                  "companyName": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "domain": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "country": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "industry": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "detailSummary": {
+                                    "type": "string",
+                                    "nullable": true
+                                  }
+                                }
+                              }
                             }
                           }
                         }
@@ -18547,7 +18733,7 @@
                         },
                         "bodyZh": {
                           "type": "string",
-                          "description": "中文译文（运营审阅用）"
+                          "description": "中文译文（运营审阅用；重译失败时给出待补占位说明）"
                         },
                         "usedFacts": {
                           "type": "array",
@@ -18563,6 +18749,41 @@
                         "createdAt": {
                           "type": "string",
                           "format": "date-time"
+                        },
+                        "translationStatus": {
+                          "type": "string",
+                          "enum": [
+                            "ready",
+                            "pending_review"
+                          ],
+                          "description": "E-186：中文译文状态"
+                        },
+                        "stale": {
+                          "type": "boolean",
+                          "description": "E-184：相关事实已变更或已有更新版本时为 true"
+                        },
+                        "staleReasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "E-184：草稿过期原因列表"
+                        },
+                        "superseded": {
+                          "type": "boolean",
+                          "description": "E-184：是否已被新版本替代"
+                        },
+                        "preview": {
+                          "type": "boolean",
+                          "description": "E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送）"
+                        },
+                        "delivered": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
+                        },
+                        "sent": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
                         }
                       },
                       "nullable": true
@@ -18587,7 +18808,7 @@
         ]
       },
       "post": {
-        "description": "按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。幂等：该线索已有草稿时直接返回最新一版，不调用模型、不消耗预算授权（浏览器超时/关页后的重试不会重复付费）；读取已有草稿请用 GET 同路径。平台不发送、不提供发送按钮。模型网关结算了调用却没有可用答案时返回 502 MODEL_UPSTREAM_UNUSABLE；草稿引用了未提供的事实键（或主题/正文/译文为空）时返回 422 OUTREACH_DRAFT_UNGROUNDED 并丢弃草稿——这两种情况授权已消耗且当前不提供重新生成，需要重新评估后再调用。",
+        "description": "按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本不消耗授权；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。",
         "operationId": "LeadController_outreachDraft_v1",
         "parameters": [
           {
@@ -18663,7 +18884,7 @@
                         },
                         "bodyZh": {
                           "type": "string",
-                          "description": "中文译文（运营审阅用）"
+                          "description": "中文译文（运营审阅用；重译失败时给出待补占位说明）"
                         },
                         "usedFacts": {
                           "type": "array",
@@ -18679,6 +18900,41 @@
                         "createdAt": {
                           "type": "string",
                           "format": "date-time"
+                        },
+                        "translationStatus": {
+                          "type": "string",
+                          "enum": [
+                            "ready",
+                            "pending_review"
+                          ],
+                          "description": "E-186：中文译文状态"
+                        },
+                        "stale": {
+                          "type": "boolean",
+                          "description": "E-184：相关事实已变更或已有更新版本时为 true"
+                        },
+                        "staleReasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "E-184：草稿过期原因列表"
+                        },
+                        "superseded": {
+                          "type": "boolean",
+                          "description": "E-184：是否已被新版本替代"
+                        },
+                        "preview": {
+                          "type": "boolean",
+                          "description": "E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送）"
+                        },
+                        "delivered": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
+                        },
+                        "sent": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
                         }
                       }
                     }
@@ -18819,7 +19075,7 @@
             }
           },
           "422": {
-            "description": "线索尚未被运营接受（最新裁决不是 accept），或草稿引用了未提供的事实键/关键字段为空而被丢弃",
+            "description": "线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃",
             "content": {
               "application/json": {
                 "schema": {
@@ -18942,7 +19198,480 @@
             "bearer": []
           }
         ],
-        "summary": "生成首次联系开发信草稿（BI-15）：目标国语言 + 中文译文，只存储不发送",
+        "summary": "生成首次联系开发信草稿（BI-15 / E-183 / E-184 / E-186）：目标国语言 + 中文译文，只存储不发送",
+        "tags": [
+          "Leads"
+        ],
+        "x-required-scopes": [
+          "acquisition:review"
+        ]
+      }
+    },
+    "/api/v1/leads/{leadId}/outreach-drafts/history": {
+      "get": {
+        "operationId": "LeadController_listOutreachDrafts_v1",
+        "parameters": [
+          {
+            "name": "leadId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "leadId",
+                          "version",
+                          "language",
+                          "subject",
+                          "body",
+                          "bodyZh",
+                          "usedFacts",
+                          "model",
+                          "createdAt"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "leadId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "version": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "language": {
+                            "type": "string",
+                            "description": "目标国语言（BCP-47 主标签）"
+                          },
+                          "subject": {
+                            "type": "string",
+                            "description": "主题（目标国语言）"
+                          },
+                          "body": {
+                            "type": "string",
+                            "description": "正文（目标国语言），末尾附卖方自己的回复入口"
+                          },
+                          "bodyZh": {
+                            "type": "string",
+                            "description": "中文译文（运营审阅用；重译失败时给出待补占位说明）"
+                          },
+                          "usedFacts": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "草稿引用的事实键"
+                          },
+                          "model": {
+                            "type": "string",
+                            "description": "实际产出该草稿的模型身份"
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "translationStatus": {
+                            "type": "string",
+                            "enum": [
+                              "ready",
+                              "pending_review"
+                            ],
+                            "description": "E-186：中文译文状态"
+                          },
+                          "stale": {
+                            "type": "boolean",
+                            "description": "E-184：相关事实已变更或已有更新版本时为 true"
+                          },
+                          "staleReasons": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "E-184：草稿过期原因列表"
+                          },
+                          "superseded": {
+                            "type": "boolean",
+                            "description": "E-184：是否已被新版本替代"
+                          },
+                          "preview": {
+                            "type": "boolean",
+                            "description": "E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送）"
+                          },
+                          "delivered": {
+                            "type": "boolean",
+                            "description": "预览响应恒为 false"
+                          },
+                          "sent": {
+                            "type": "boolean",
+                            "description": "预览响应恒为 false"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "读取该线索全部开发信草稿版本历史（E-184：旧版本标过期/已替代）",
+        "tags": [
+          "Leads"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
+      }
+    },
+    "/api/v1/leads/{leadId}/outreach-drafts/preview": {
+      "post": {
+        "description": "对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。",
+        "operationId": "LeadController_previewOutreachDraft_v1",
+        "parameters": [
+          {
+            "name": "leadId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Execution-Budget-Grant",
+            "in": "header",
+            "description": "SaaS signed authority bound to this exact workspace mutation",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "id",
+                        "leadId",
+                        "version",
+                        "language",
+                        "subject",
+                        "body",
+                        "bodyZh",
+                        "usedFacts",
+                        "model",
+                        "createdAt"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "leadId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "language": {
+                          "type": "string",
+                          "description": "目标国语言（BCP-47 主标签）"
+                        },
+                        "subject": {
+                          "type": "string",
+                          "description": "主题（目标国语言）"
+                        },
+                        "body": {
+                          "type": "string",
+                          "description": "正文（目标国语言），末尾附卖方自己的回复入口"
+                        },
+                        "bodyZh": {
+                          "type": "string",
+                          "description": "中文译文（运营审阅用；重译失败时给出待补占位说明）"
+                        },
+                        "usedFacts": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "草稿引用的事实键"
+                        },
+                        "model": {
+                          "type": "string",
+                          "description": "实际产出该草稿的模型身份"
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "translationStatus": {
+                          "type": "string",
+                          "enum": [
+                            "ready",
+                            "pending_review"
+                          ],
+                          "description": "E-186：中文译文状态"
+                        },
+                        "stale": {
+                          "type": "boolean",
+                          "description": "E-184：相关事实已变更或已有更新版本时为 true"
+                        },
+                        "staleReasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "E-184：草稿过期原因列表"
+                        },
+                        "superseded": {
+                          "type": "boolean",
+                          "description": "E-184：是否已被新版本替代"
+                        },
+                        "preview": {
+                          "type": "boolean",
+                          "description": "E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送）"
+                        },
+                        "delivered": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
+                        },
+                        "sent": {
+                          "type": "boolean",
+                          "description": "预览响应恒为 false"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "EXECUTION_BUDGET_GRANT_REUSED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message",
+                        "details"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "MODEL_UPSTREAM_UNUSABLE"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "reasonCode"
+                          ],
+                          "properties": {
+                            "reasonCode": {
+                              "type": "string",
+                              "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+                              "description": "模型网关的原因码，例如 CHAT_COMPLETIONS_CONTENT_FILTERED、STRUCTURED_OUTPUT_TRUNCATED、CHAT_COMPLETIONS_STREAM_TRUNCATED；不含模型文本"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "单条手动预览开发信（E-183）：无需先采纳线索，不落库、不交付、不发送",
         "tags": [
           "Leads"
         ],
@@ -23093,6 +23822,298 @@
         ],
         "x-required-scopes": [
           "acquisition:review"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/market-candidate-generations/preview": {
+      "post": {
+        "description": "基于企业产品与待审批/已审批事实生成即时市场候选假设预览，不写入 market_candidate_generation 或 market_candidate_set。正式准备与落库执行仍需已核准事实。",
+        "operationId": "MarketCandidateGenerationsController_preview_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketCandidateGenerationPreviewDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "preview",
+                        "requiresApprovedClaimsForExecution",
+                        "companyId",
+                        "inputMaterialDigest",
+                        "basisSummary",
+                        "draft"
+                      ],
+                      "properties": {
+                        "preview": {
+                          "type": "boolean"
+                        },
+                        "requiresApprovedClaimsForExecution": {
+                          "type": "boolean"
+                        },
+                        "companyId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "inputMaterialDigest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$"
+                        },
+                        "basisSummary": {
+                          "type": "object",
+                          "required": [
+                            "offeringsCount",
+                            "approvedClaimsCount",
+                            "unapprovedClaimsCount"
+                          ],
+                          "properties": {
+                            "offeringsCount": {
+                              "type": "integer"
+                            },
+                            "approvedClaimsCount": {
+                              "type": "integer"
+                            },
+                            "unapprovedClaimsCount": {
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "draft": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "VALIDATION_ERROR：严格输入、依据或输出合同不合法。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要有效的普通 SaaS 用户身份。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "缺少当前 workspace 读取/写入权限或不是本意图请求者。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "生成意图或公司不存在、已删除或不属于当前 workspace。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "VERSION_CONFLICT 或 IDEMPOTENCY_CONFLICT；保留原账，不覆盖后发意图或反馈。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "运行准入关闭或执行/存储验证暂不可用，不能据此重发模型。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "预览市场候选假设版本（E-180：未审批事实也可预览，不落库不执行）",
+        "tags": [
+          "Market Candidate Generations"
+        ],
+        "x-required-scopes": [
+          "acquisition:write"
         ]
       }
     },
@@ -29131,6 +30152,26 @@
           "expectedRevision",
           "action"
         ],
+        "additionalProperties": false
+      },
+      "MarketCandidateGenerationPreviewDto": {
+        "type": "object",
+        "properties": {
+          "offeringIds": {
+            "description": "可选 Offering UUID；省略读取当前企业全部合法产品。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "claimIds": {
+            "description": "可选 Claim UUID（允许未审批 NEEDS_REVIEW 事实用于假设预览）。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
         "additionalProperties": false
       },
       "MarketCandidateGenerationSetReferenceDto": {

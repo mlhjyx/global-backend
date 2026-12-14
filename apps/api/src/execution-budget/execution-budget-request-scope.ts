@@ -72,6 +72,13 @@ export type WorkspaceExecutionBudgetRequest =
   | Readonly<{
       operation: 'POST /leads/:leadId/outreach-drafts';
       leadId: string;
+      /** 缺省时请求哈希与旧版一致；重拟（E-184）或预览（E-183）传参时纳入哈希。 */
+      body?: Readonly<{ attemptId?: string; preview?: boolean }>;
+    }>
+  | Readonly<{
+      operation: 'POST /leads/:leadId/outreach-drafts/preview';
+      leadId: string;
+      body?: Readonly<{ attemptId?: string }>;
     }>
   | Readonly<{
       operation: 'POST /companies/:companyId/understanding/retry';
@@ -206,7 +213,17 @@ function requestMaterial(request: WorkspaceExecutionBudgetRequest): JsonValue {
         body: (request.body ?? null) as JsonValue,
       };
     case 'POST /leads/:leadId/outreach-drafts':
-      return { operation: request.operation, leadId: request.leadId };
+      return {
+        operation: request.operation,
+        leadId: request.leadId,
+        ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
+      };
+    case 'POST /leads/:leadId/outreach-drafts/preview':
+      return {
+        operation: request.operation,
+        leadId: request.leadId,
+        ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
+      };
     case 'POST /companies/:companyId/understanding/retry':
       return {
         operation: request.operation,
@@ -306,6 +323,7 @@ export function workspaceExecutionBudgetRequestScope(
         requestSha256,
       });
     case 'POST /leads/:leadId/outreach-drafts':
+    case 'POST /leads/:leadId/outreach-drafts/preview':
       return Object.freeze({
         purpose: 'outreach.draft',
         subjectType: 'lead',

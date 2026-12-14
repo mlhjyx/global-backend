@@ -37,8 +37,11 @@ import {
 import {
   assertGenerationInput,
   normalizeGenerationPrepare,
+  normalizeGenerationPreview,
   type GenerationBasisDescriptors,
+  type GenerationPreviewInput,
   GENERATION_INPUT_SCHEMA,
+  GENERATION_PREVIEW_INPUT_SCHEMA,
   generationCanonicalJson,
   invalidGenerationInput,
   type PreparedGenerationBasis,
@@ -57,6 +60,8 @@ const SYSTEM =
   "Produce only bounded market-candidate hypotheses from the supplied structured seller material. Approved seller statements are not independently verified market facts. Preserve unknowns, conflicts, conditions and counter-evidence. Never invent named buyers, people, authoritative facts, approvals, ids, user feedback or rankings. Use only the supplied basis keys. A valid empty result is permitted; unsupported or malformed cards must not be silently dropped.";
 const PREFIX =
   "Generate market-candidate hypotheses using the complete canonical structured material below. Declared target markets are seller preferences, not proof. Return only the registered closed JSON output.\n";
+const PREVIEW_NOTE =
+  "Note: Unapproved seller claims (status=NEEDS_REVIEW) may be present for hypothesis preview only.\n";
 
 function generationTaskInput(
   basis: PreparedGenerationBasis,
@@ -143,6 +148,19 @@ export function prepareGenerationModel(
       modelPolicyDigest,
     },
   };
+}
+
+export interface GenerationPreviewView {
+  preview: true;
+  requiresApprovedClaimsForExecution: boolean;
+  companyId: string;
+  inputMaterialDigest: string;
+  basisSummary: {
+    offeringsCount: number;
+    approvedClaimsCount: number;
+    unapprovedClaimsCount: number;
+  };
+  draft: ReturnType<typeof generationOutputToDraft>;
 }
 
 export interface GenerationView {
@@ -639,6 +657,58 @@ export class MarketCandidateGenerationService {
       },
     });
   }
+  /**
+   * E-180：未审批事实时可预览市场候选假设版本。
+   * 仅作实时假设预览：不写 market_candidate_generation、不写 market_candidate_set、不进入正式执行；
+   * 正式 prepare/execute 仍强制要求已审批 APPROVED Claim。
+   */
+  async preview(
+    ctx: RequestContext,
+    companyId: string,
+    rawSelection?: unknown,
+  ): Promise<GenerationPreviewView> {
+    const selection: GenerationPreviewInput = normalizeGenerationPreview(rawSelection);
+    const { basis, approvedClaimsCount, unapprovedClaimsCount } =
+      await this.repository.loadPreviewBasis(ctx, companyId, selection);
+    const task = getTask("market.candidates.generate");
+    if (!task) unavailable();
+    assertGenerationInput(basis.inputMaterial, GENERATION_PREVIEW_INPUT_SCHEMA);
+    assertModelOutputSchemaCompiles(GENERATION_OUTPUT_SCHEMA);
+    const previewInput: GenerateStructuredInput = {
+      task: task.id,
+      model: task.model,
+      prompt:
+        PREFIX +
+        PREVIEW_NOTE +
+        generationCanonicalJson(basis.inputMaterial),
+      system: SYSTEM,
+      schema: GENERATION_OUTPUT_SCHEMA,
+      maxTokens: task.maxOutputTokens,
+      validateOutput: (value) => {
+        validateGenerationOutput(value, basis.descriptors);
+      },
+    };
+    const result = await executeStructuredTaskWithRuntime<GenerationOutput>(
+      this.gateway,
+      previewInput,
+      { workspaceId: ctx.workspaceId, userId: ctx.userId },
+      { contractVersion: GENERATION_CONTRACT_VERSION },
+    );
+    const output = validateGenerationOutput(result.data, basis.descriptors);
+    return {
+      preview: true,
+      requiresApprovedClaimsForExecution: approvedClaimsCount === 0,
+      companyId: basis.inputMaterial.company.id,
+      inputMaterialDigest: basis.inputMaterialDigest,
+      basisSummary: {
+        offeringsCount: basis.inputMaterial.offerings.length,
+        approvedClaimsCount,
+        unapprovedClaimsCount,
+      },
+      draft: generationOutputToDraft(output, basis.descriptors),
+    };
+  }
+
   async recover(
     ctx: RequestContext,
     generationId: string,

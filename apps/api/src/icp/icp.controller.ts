@@ -229,7 +229,7 @@ export class IcpController {
   @Post('icps/:icpId/activate')
   @RequireScopes('acquisition:review')
   @HttpCode(200)
-  @ApiOperation({ summary: '激活 ICP（→ ACTIVE；默认同企业旧 ACTIVE → SUPERSEDED，keepExistingActive=true 支持多 ICP 并行），发 ICPActivated 事件' })
+  @ApiOperation({ summary: '激活 ICP（→ ACTIVE；默认同企业不同产品并行，同产品旧 ACTIVE → SUPERSEDED；keepExistingActive 可显式覆盖），发 ICPActivated 事件' })
   @ApiBody({ type: ActivateIcpDto, required: false })
   @ApiEnvelope(IcpDto)
   async activate(
@@ -330,7 +330,7 @@ export class IcpController {
   @RequireScopes('acquisition:write')
   @HttpCode(201)
   @ApiOperation({
-    summary: '从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）',
+    summary: '从 ICP 生成多源查询计划（AI，DRAFT 状态；未激活 ICP 可生成假设预览计划，确认与执行仍需 ACTIVE + 已核准事实）',
     description:
       '只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。',
   })

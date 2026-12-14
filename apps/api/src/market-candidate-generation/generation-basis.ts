@@ -93,7 +93,7 @@ export interface GenerationInputMaterial {
     sourceId: string;
     usedFieldsDigest: string;
     version: number;
-    status: "APPROVED";
+    status: "APPROVED" | "NEEDS_REVIEW";
     type: string;
     statement: string;
     validUntil: string | null;
@@ -251,6 +251,36 @@ export const GENERATION_INPUT_SCHEMA = closedObject(
   },
   ["schemaVersion", "company", "offerings", "claims"],
 );
+
+const previewClaimProperties = {
+  ...claimProperties,
+  status: boundedString(16, { enum: ["APPROVED", "NEEDS_REVIEW"] }),
+};
+
+/** E-180：市场候选假设预览输入契约（允许未审批 NEEDS_REVIEW 事实及 0 条事实仅凭产品预览；不进入正式落库执行）。 */
+export const GENERATION_PREVIEW_INPUT_SCHEMA = closedObject(
+  {
+    schemaVersion: boundedString(80, {
+      const: "market-candidate-generation-input/v1",
+    }),
+    company: closedObject(companyProperties, Object.keys(companyProperties)),
+    offerings: {
+      ...boundedArray(
+        200,
+        closedObject(offeringProperties, Object.keys(offeringProperties)),
+      ),
+      minItems: 1,
+    },
+    claims: {
+      ...boundedArray(
+        200,
+        closedObject(previewClaimProperties, Object.keys(previewClaimProperties)),
+      ),
+      minItems: 0,
+    },
+  },
+  ["schemaVersion", "company", "offerings", "claims"],
+);
 function offeringFields(row: GenerationInputMaterial["offerings"][number]) {
   return {
     name: row.name,
@@ -348,11 +378,42 @@ export function normalizeGenerationPrepare(
     invalidGenerationInput();
   return result;
 }
+export interface GenerationPreviewInput {
+  offeringIds?: string[];
+  claimIds?: string[];
+}
+
+export function normalizeGenerationPreview(
+  input: unknown,
+): GenerationPreviewInput {
+  if (input === undefined || input === null) return {};
+  assertDataJson(input);
+  if (typeof input !== "object" || Array.isArray(input)) invalidGenerationInput();
+  const value = input as Record<string, unknown>;
+  if (Object.keys(value).some((k) => !["offeringIds", "claimIds"].includes(k))) {
+    invalidGenerationInput();
+  }
+  const result: GenerationPreviewInput = {};
+  for (const name of ["offeringIds", "claimIds"] as const) {
+    if (Object.hasOwn(value, name) && value[name] !== undefined) {
+      const ids = value[name];
+      if (!Array.isArray(ids)) invalidGenerationInput();
+      result[name] = [...new Set(ids.map(uuid))].sort();
+    }
+  }
+  if ((result.offeringIds?.length ?? 0) + (result.claimIds?.length ?? 0) > 200) {
+    invalidGenerationInput();
+  }
+  return result;
+}
+
 export function buildGenerationBasis(
   context: { workspaceId: string; companyId: string },
   rows: GenerationBasisRows,
   now = new Date(),
+  options?: { allowUnapprovedPreview?: boolean },
 ): PreparedGenerationBasis {
+  const allowUnapprovedPreview = options?.allowUnapprovedPreview === true;
   const workspaceId = uuid(context.workspaceId),
     companyId = uuid(context.companyId),
     company = rows.company;
@@ -369,7 +430,9 @@ export function buildGenerationBasis(
     rows.offerings.length + rows.claims.length > 200
   )
     invalidGenerationInput();
-  if (rows.claims.length < 1) invalidGenerationInput("NO_APPROVED_CLAIMS");
+  if (!allowUnapprovedPreview && rows.claims.length < 1) {
+    invalidGenerationInput("NO_APPROVED_CLAIMS");
+  }
   const offerings = rows.offerings
     .map((row) => {
       if (
@@ -396,17 +459,21 @@ export function buildGenerationBasis(
     .sort((a, b) => a.sourceId.localeCompare(b.sourceId, "en"));
   const claims = rows.claims
     .map((row) => {
+      const allowedStatus = allowUnapprovedPreview
+        ? row.status === "APPROVED" || row.status === "NEEDS_REVIEW"
+        : row.status === "APPROVED";
       if (
         uuid(row.workspaceId) !== workspaceId ||
         uuid(row.companyId) !== companyId ||
-        row.status !== "APPROVED" ||
+        !allowedStatus ||
         (row.validUntil !== null && row.validUntil.getTime() <= now.getTime())
       )
         invalidGenerationInput();
+      const status = row.status as "APPROVED" | "NEEDS_REVIEW";
       const sourceId = uuid(row.id),
         fields = {
           version: row.version,
-          status: "APPROVED" as const,
+          status,
           type: row.type,
           statement: row.statement,
           validUntil: iso(row.validUntil),
@@ -421,21 +488,26 @@ export function buildGenerationBasis(
       };
     })
     .sort((a, b) => a.sourceId.localeCompare(b.sourceId, "en"));
-  const inputMaterial = assertGenerationInput({
-    schemaVersion: "market-candidate-generation-input/v1",
-    company: {
-      id: companyId,
-      version: company.version,
-      name: company.name,
-      website: company.website,
-      industry: company.industry,
-      industryCode: company.industryCode,
-      summary: company.summary,
-      declaredTargetMarkets: company.targetMarkets,
+  const inputMaterial = assertGenerationInput(
+    {
+      schemaVersion: "market-candidate-generation-input/v1",
+      company: {
+        id: companyId,
+        version: company.version,
+        name: company.name,
+        website: company.website,
+        industry: company.industry,
+        industryCode: company.industryCode,
+        summary: company.summary,
+        declaredTargetMarkets: company.targetMarkets,
+      },
+      offerings,
+      claims,
     },
-    offerings,
-    claims,
-  });
+    allowUnapprovedPreview
+      ? GENERATION_PREVIEW_INPUT_SCHEMA
+      : GENERATION_INPUT_SCHEMA,
+  );
   const sources: GenerationBasisSource[] = [
     ...offerings.map((row) => ({
       kind: "OFFERING" as const,
