@@ -74,7 +74,7 @@ function parseRules(raw: string): Rules | undefined {
       hasSitemap = true;
     } else if (group && (field === 'allow' || field === 'disallow' || field === 'crawl-delay')) {
       if (field === 'crawl-delay' && /^(?:\d+(?:\.\d*)?|\.\d+)$/u.test(value)) {
-        const milliseconds = Math.ceil(Number(value) * 1_000);
+        const milliseconds = Math.min(60_000, Math.ceil(Number(value) * 1_000));
         group.crawlDelayMs = Math.max(group.crawlDelayMs, milliseconds);
         sawRule = true;
       } else if (field !== 'crawl-delay' && (!value || /^[/*]/u.test(value))) {

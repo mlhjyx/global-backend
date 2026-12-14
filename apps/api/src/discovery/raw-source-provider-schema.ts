@@ -1,3 +1,4 @@
+import { PLACE_DETAIL_KEYS, validPlaceDetails } from './google-place-details';
 import { matchesDirectoryMemberId } from "./directory-member-id";
 import { REGISTRY_FRAME_CONTRACTS, REGISTRY_FRAME_KEYS, REGISTRY_FRAME_PARSER, registryFrameContract } from "../registry/raw-contract";
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
@@ -103,7 +104,7 @@ const LICENSES_BY_PROVIDER: Readonly<Record<string, ReadonlySet<string>>> =
     registry: new Set(["public", "licensed", "byo"]),
     directory: new Set(["public", "licensed", "byo", "SOURCE_SPECIFIC_RESTRICTED"]),
     channel_catalog: new Set(["public", "licensed", "byo"]),
-    google_places: new Set(["GOOGLE_MAPS_PLACE_ID_ONLY"]),
+    google_places: new Set(["GOOGLE_MAPS_PLACE_ID_ONLY", "GOOGLE_MAPS_PLACES"]),
     wikidata: new Set(["CC0-1.0"]),
     openstreetmap: new Set(["ODbL-1.0"]),
     trade_fair: new Set(["SOURCE_SPECIFIC_RESTRICTED", "public"]),
@@ -1219,11 +1220,10 @@ function validAttributes(providerKey: string, value: unknown): boolean {
   }
 }
 
-/** Google Maps Places 仅留存 place_id 与 source_class（严格遵循 Maps Terms §3.2.3，无地址/电话/评论）。 */
 function validGooglePlacesAttributes(value: JsonRecord): boolean {
   if (!exactKeys(value, ["google_places"])) return false;
   const gp = record(value.google_places);
-  if (!gp || !exactKeys(gp, ["place_id", "source_class"])) return false;
+  if (!gp || !keysWithin(gp, ["place_id", "source_class", ...PLACE_DETAIL_KEYS]) || !validPlaceDetails(gp)) return false;
   return (
     typeof gp.place_id === "string" &&
     /^[A-Za-z0-9_-]{1,128}$/u.test(gp.place_id) &&
@@ -1330,7 +1330,6 @@ function validGooglePlacesBinding(
   return Boolean(
     gp &&
       identifier &&
-      typeof payload.domain === "string" &&
       host === "places.googleapis.com" &&
       path === "/v1/places:searchText" &&
       /^google_places:[0-9a-f]{64}$/u.test(String(payload.externalId)) &&

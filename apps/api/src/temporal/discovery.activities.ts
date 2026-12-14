@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { observeDiscoveryActivity } from './discovery-call-observations';
@@ -169,6 +170,7 @@ import {
   COMPANY_CONTACT_PARSER_MARKER,
   COMPANY_CONTACT_PARSER_VERSION,
   COMPANY_CONTACT_PROVIDER_KEY,
+  CONTACT_PATH_ATTEMPT_MARKER,
   companyContactObservation,
   contactPathAttempt,
   contactPathAttemptCooling,
@@ -178,6 +180,11 @@ import {
   recordContactPathAttempt,
   type ContactPathAttempt,
 } from '../discovery/company-contact-points';
+import {
+  WEBSITE_PROFILE_CHANGE_REFRESH_MARKER,
+  latestWebsiteChangeEvidenceAt,
+} from '../discovery/website-change-evidence';
+import { persistWebsiteProfileMarkerInTransaction } from '../discovery/run2/corroboration-enrichment';
 import { targetCountryCodes } from '../discovery/search-localization';
 import { normalizeDomain } from '../discovery/identity';
 import { resolveGooglePlacesPlanBudget } from '../discovery/providers/google-places-grid';
@@ -674,15 +681,48 @@ export function icpProductContext(companyAttributes: unknown): string {
 /**
  * 画像在 30 天内、且（开关打开时）联系路径已按当前规则读过 → 这家不用再画像。
  * BI-14：开关打开时，30 天内的画像在联系路径按当前规则读过之前仍算过期（每家每个规则版本一次）。
+ * E-68：收到晚于上次画像/上次变更重抓时间的官网变更证据时，立即打破 30 天新鲜期重抓一次。
+ * E-98：确认官网变化晚于上次联系路径尝试时间时，联系路径同样允许立即重试一次。
  */
 export function websiteProfileFreshAndCurrent(
   attributes: unknown, contactPaths: boolean, nowMs: number, opts?: { forceRefreshIfMissingVat?: boolean },
 ): boolean {
   const existing = ((attributes as Record<string, unknown> | null) ?? {})[WEBSITE_PROFILE_PROVIDER_KEY] as
-    | { _ts?: string; vat_id?: string; [COMPANY_CONTACT_PARSER_MARKER]?: string; [WEBSITE_PROFILE_PARSER_MARKER]?: string }
+    | {
+        _ts?: string;
+        vat_id?: string;
+        [COMPANY_CONTACT_PARSER_MARKER]?: string;
+        [WEBSITE_PROFILE_PARSER_MARKER]?: string;
+        [WEBSITE_PROFILE_CHANGE_REFRESH_MARKER]?: string;
+        [CONTACT_PATH_ATTEMPT_MARKER]?: string;
+      }
     | undefined;
-  const fresh = Boolean(existing?._ts) && nowMs - Date.parse(existing!._ts!) < WEBSITE_PROFILE_TTL_MS;
-  const contactPathsCurrent = !contactPaths || existing?.[COMPANY_CONTACT_PARSER_MARKER] === COMPANY_CONTACT_PARSER_VERSION;
+  const tsMs = existing?._ts ? Date.parse(existing._ts) : NaN;
+  const changeRefreshMs = existing?.[WEBSITE_PROFILE_CHANGE_REFRESH_MARKER]
+    ? Date.parse(existing[WEBSITE_PROFILE_CHANGE_REFRESH_MARKER]!)
+    : NaN;
+  const changedMs = latestWebsiteChangeEvidenceAt(attributes);
+  const latestProfileObservedMs = Math.max(
+    Number.isFinite(tsMs) ? tsMs : -Infinity,
+    Number.isFinite(changeRefreshMs) ? changeRefreshMs : -Infinity,
+  );
+  const staleByWebsiteChange =
+    changedMs !== null && (!Number.isFinite(latestProfileObservedMs) || changedMs > latestProfileObservedMs);
+  const fresh = Number.isFinite(tsMs) && nowMs - tsMs < WEBSITE_PROFILE_TTL_MS && !staleByWebsiteChange;
+
+  const parserMatches = existing?.[COMPANY_CONTACT_PARSER_MARKER] === COMPANY_CONTACT_PARSER_VERSION;
+  const attemptMs = existing?.[CONTACT_PATH_ATTEMPT_MARKER]
+    ? Date.parse(existing[CONTACT_PATH_ATTEMPT_MARKER]!)
+    : NaN;
+  const latestContactObservedMs = Math.max(
+    Number.isFinite(attemptMs) ? attemptMs : -Infinity,
+    parserMatches && Number.isFinite(tsMs) ? tsMs : -Infinity,
+  );
+  const contactStaleByWebsiteChange =
+    contactPaths &&
+    changedMs !== null &&
+    (!Number.isFinite(latestContactObservedMs) || changedMs > latestContactObservedMs);
+  const contactPathsCurrent = !contactPaths || (parserMatches && !contactStaleByWebsiteChange);
   const vatCurrent = !opts?.forceRefreshIfMissingVat || existing?.[WEBSITE_PROFILE_PARSER_MARKER] === WEBSITE_PROFILE_PARSER_VERSION || existing?.vat_id != null;
   return fresh && contactPathsCurrent && vatCurrent;
 }
@@ -1136,6 +1176,7 @@ export function createDiscoveryActivities(deps: {
           domain: true,
           sourceType: true,
           retentionDays: true,
+          accessMode: true,
           ...(captureDirectoryPages ? { crawlDelayMs: true } : {}),
           reviewStatus: true,
           allowedPurpose: true,
@@ -1166,7 +1207,7 @@ export function createDiscoveryActivities(deps: {
             }
           : {}),
       };
-      const blockedDomains = sourcePolicies
+      const blockedDomains = !enforceSourceSuspensions() ? [] : sourcePolicies
         .filter((policy) => policy.reviewStatus === 'SUSPENDED')
         .map((policy) => policy.domain);
       // Search overlap between a plan's queries is heavy: a site found by an earlier source
@@ -2487,9 +2528,11 @@ export function createDiscoveryActivities(deps: {
             // 一直失败的公司歇满冷却期再排到从未尝试的公司之后，不再永远占着补读候选的最前面。
             const attempt =
               priorAttempt && setup.runSince ? nextContactPathAttempt(priorAttempt, observedAt, setup.runSince) : null;
+            const websiteChangeMs = latestWebsiteChangeEvidenceAt(c.attributes);
+            const refreshStampAt = new Date(Math.max(nowMs, observedAt.getTime()));
             // 不给被拒主体写任何事实（只记尝试时间）；已产生的回执照常 ACK（apply 为空操作）。
             const hits = profile && !subjectDenied
-              ? [{ key: WEBSITE_PROFILE_PROVIDER_KEY, result: websiteProfileEnrichment(profile, new Date(nowMs)) }]
+              ? [{ key: WEBSITE_PROFILE_PROVIDER_KEY, result: websiteProfileEnrichment(profile, refreshStampAt) }]
               : [];
             // BI-14: only while the switch is on; a provider answer for a switched-off run is ignored.
             const contactPaths = profile && !subjectDenied && setup.contactPaths ? profile.contactPaths : undefined;
@@ -2502,7 +2545,20 @@ export function createDiscoveryActivities(deps: {
                 ? recordContactPathAttempt(tx, { workspaceId: args.workspaceId, companyId: c.id, attempt })
                 : Promise.resolve(false);
             if (!hits.length && !durableReceipts.length) {
-              if (attempt) await deps.prisma.withWorkspace(args.workspaceId, stampAttempt);
+              if (attempt || (websiteChangeMs !== null && !subjectDenied)) {
+                await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+                  await stampAttempt(tx);
+                  if (websiteChangeMs !== null && !subjectDenied) {
+                    await persistWebsiteProfileMarkerInTransaction(
+                      tx,
+                      args.workspaceId,
+                      c.id,
+                      WEBSITE_PROFILE_CHANGE_REFRESH_MARKER,
+                      refreshStampAt.toISOString(),
+                    );
+                  }
+                });
+              }
               continue;
             }
             const committed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
@@ -2519,9 +2575,12 @@ export function createDiscoveryActivities(deps: {
                       workspaceId: args.workspaceId,
                       companyId: c.id,
                       hits,
-                      signalTimestamp: new Date(nowMs),
-                      namespaceMarkers: { [WEBSITE_PROFILE_PARSER_MARKER]: WEBSITE_PROFILE_PARSER_VERSION,
-                        ...(contactPaths ? { [COMPANY_CONTACT_PARSER_MARKER]: COMPANY_CONTACT_PARSER_VERSION } : {}) },
+                      signalTimestamp: refreshStampAt,
+                      namespaceMarkers: {
+                        [WEBSITE_PROFILE_PARSER_MARKER]: WEBSITE_PROFILE_PARSER_VERSION,
+                        ...(contactPaths ? { [COMPANY_CONTACT_PARSER_MARKER]: COMPANY_CONTACT_PARSER_VERSION } : {}),
+                        ...(websiteChangeMs !== null ? { [WEBSITE_PROFILE_CHANGE_REFRESH_MARKER]: refreshStampAt.toISOString() } : {}),
+                      },
                     })
                   : Promise.resolve(false),
                 readback: async (transaction) => {
@@ -2628,7 +2687,7 @@ export function createDiscoveryActivities(deps: {
         };
 
       // DAT-011：SUSPENDED 域名黑名单（平台级 source_policy，富集侧同样遵守 —— 富集也会抓这些域名）
-      const suspended = new Set(
+      const suspended = new Set(!enforceSourceSuspensions() ? [] :
         (
           await deps.prisma.sourcePolicy.findMany({
             where: { reviewStatus: 'SUSPENDED' },

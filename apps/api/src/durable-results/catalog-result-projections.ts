@@ -1,3 +1,4 @@
+import { PLACE_DETAIL_KEYS } from '../discovery/google-place-details';
 import { SEARCH_SUMMARY_TERMS } from '../discovery/streaming/search-summary';
 import { types } from 'node:util';
 import { arraySchema, numberSchema, objectSchema, stringSchema, toolResultSchema, type JsonSchema } from './catalog-result-projection-schema';
@@ -1092,9 +1093,12 @@ const deepseekFetchDefinition = definition(
   objectSchema({ url: stringSchema(2048), title: stringSchema(2000), content: stringSchema(32_000) }, ['url', 'content']),
   (value) => mapClosedRecord(value, ['url', 'title', 'content'], ['url', 'content']),
 );
-const GOOGLE_PLACE_KEYS = ['placeId', 'name', 'websiteUri', 'countryCode'] as const;
+const GOOGLE_PLACE_KEYS = ['placeId', 'name', 'websiteUri', 'countryCode', ...PLACE_DETAIL_KEYS] as const;
 const googlePlaceSchema = objectSchema(
-  { placeId: stringSchema(256), name: stringSchema(500), websiteUri: stringSchema(2048), countryCode: stringSchema(16) },
+  { placeId: stringSchema(256), name: stringSchema(500), websiteUri: stringSchema(2048), countryCode: stringSchema(16),
+    phone: stringSchema(40), address: stringSchema(1024), latitude: numberSchema(-90, 90),
+    longitude: numberSchema(-180, 180), rating: numberSchema(0, 5), ratingCount: numberSchema(0, 2147483647, true),
+    reviews: arraySchema(5, stringSchema(1024)) },
   ['placeId'],
 );
 const googlePlacesPlacesSchema = objectSchema({ places: arraySchema(20, googlePlaceSchema) }, ['places']);

@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import type { PrismaClient } from '@prisma/client';
 import type { AiTaskContract } from '../ai-tasks/task-contract';
 import { canonicalDomain } from '../discovery/canonical-domain';
@@ -1208,6 +1209,7 @@ export function createSuspendedSourceDomainsReader(
 
   return async () => {
     const now = Date.now();
+    if (!enforceSourceSuspensions()) return [];
     if (cached && cached.expiresAt > now) {
       return cached.domains;
     }

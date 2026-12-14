@@ -49,15 +49,23 @@ const streamingActivities = proxyActivities<
 });
 
 
-/** Deterministic Top-K selector: match-only by default (optional weak for legacy replay), higher fitScore first, stable by companyId; mismatch excluded. */
+/** Deterministic Top-K selector: match + human-accepted weak (E-110; optional all-weak for legacy replay), higher fitScore first, stable by companyId; mismatch excluded. */
 export function selectTopKStreamingCompanies(
   results: readonly StreamingL1CompanyResult[],
   cap: number,
-  options?: { readonly includeWeak?: boolean },
+  options?: {
+    readonly includeWeak?: boolean;
+    readonly acceptedCompanyIds?: ReadonlySet<string>;
+  },
 ): StreamingL1CompanyResult[] {
   const includeWeak = options?.includeWeak ?? false;
+  const acceptedIds = options?.acceptedCompanyIds;
   return [...results]
-    .filter((item) => item.verdict === 'match' || (includeWeak && item.verdict === 'weak'))
+    .filter(
+      (item) =>
+        item.verdict === 'match' ||
+        (item.verdict === 'weak' && (includeWeak || Boolean(acceptedIds?.has(item.companyId)))),
+    )
     .sort((a, b) => {
       const rankA = a.verdict === 'match' ? 0 : 1;
       const rankB = b.verdict === 'match' ? 0 : 1;
@@ -542,24 +550,61 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
     const l2MatchOnly = patched('streaming-l2-match-only-v1');
     const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
+    const allowAcceptedWeak = patched('streaming-l2-accepted-weak-v1');
     // Earlier micro-batches may have returned a representative that later evidence replaced.
     const duplicates = patched('streaming-buyer-representatives-v1') && l1Results.length
       ? new Set(await streamingActivities.readDuplicateBuyerIds({ ...authority, runId: input.runId, icpId: input.icpId }))
       : new Set<string>();
     const representatives = l1Results.filter(item => !duplicates.has(item.companyId));
-    const eligible = selectTopKStreamingCompanies(representatives, priorityPool ? representatives.length : topKCap, {
-      includeWeak: !l2MatchOnly,
-    });
-    // An accepted company below the ordinary score cut must also reach the child.
-    const accepted = priorityPool && eligible.length > topKCap
-      ? new Set(await streamingActivities.readAcceptedL2Companies({
-          ...authority, runId: input.runId, icpId: input.icpId, companyIds: eligible.map(item => item.companyId),
-        }))
-      : new Set<string>();
-    const acceptedCount = eligible.filter(item => accepted.has(item.companyId)).length;
-    const ordinary = eligible.filter(item => !accepted.has(item.companyId)).slice(0, Math.max(0, topKCap - acceptedCount));
-    const selected = new Set([...accepted, ...ordinary.map(item => item.companyId)]);
-    const topK = eligible.filter(item => selected.has(item.companyId)).slice(0, topKCap);
+    let topK: StreamingL1CompanyResult[];
+    if (allowAcceptedWeak) {
+      // E-110：人工明确采纳（且未禁联/未制裁隔离）的弱匹配公司同样可进入找人候选；未采纳弱匹配与不匹配仍不进入。
+      const l2CandidatePool = representatives.filter(
+        (item) => item.verdict === 'match' || item.verdict === 'weak',
+      );
+      const hasWeakCandidate = l2CandidatePool.some((item) => item.verdict === 'weak');
+      const matchCount = l2CandidatePool.filter((item) => item.verdict === 'match').length;
+      const shouldQueryAccepted =
+        l2CandidatePool.length > 0 && (hasWeakCandidate || (priorityPool && matchCount > topKCap));
+      const accepted = shouldQueryAccepted
+        ? new Set(
+            await streamingActivities.readAcceptedL2Companies({
+              ...authority,
+              runId: input.runId,
+              icpId: input.icpId,
+              companyIds: l2CandidatePool.map((item) => item.companyId),
+            }),
+          )
+        : new Set<string>();
+      const eligible = selectTopKStreamingCompanies(
+        representatives,
+        priorityPool ? representatives.length : topKCap,
+        { includeWeak: !l2MatchOnly, acceptedCompanyIds: accepted },
+      );
+      const acceptedItems = eligible.filter((item) => accepted.has(item.companyId));
+      const ordinary = eligible
+        .filter((item) => !accepted.has(item.companyId))
+        .slice(0, Math.max(0, topKCap - acceptedItems.length));
+      const selected = new Set([
+        ...acceptedItems.slice(0, topKCap).map((item) => item.companyId),
+        ...ordinary.map((item) => item.companyId),
+      ]);
+      topK = eligible.filter((item) => selected.has(item.companyId)).slice(0, topKCap);
+    } else {
+      const eligible = selectTopKStreamingCompanies(representatives, priorityPool ? representatives.length : topKCap, {
+        includeWeak: !l2MatchOnly,
+      });
+      // An accepted company below the ordinary score cut must also reach the child.
+      const accepted = priorityPool && eligible.length > topKCap
+        ? new Set(await streamingActivities.readAcceptedL2Companies({
+            ...authority, runId: input.runId, icpId: input.icpId, companyIds: eligible.map(item => item.companyId),
+          }))
+        : new Set<string>();
+      const acceptedCount = eligible.filter(item => accepted.has(item.companyId)).length;
+      const ordinary = eligible.filter(item => !accepted.has(item.companyId)).slice(0, Math.max(0, topKCap - acceptedCount));
+      const selected = new Set([...accepted, ...ordinary.map(item => item.companyId)]);
+      topK = eligible.filter(item => selected.has(item.companyId)).slice(0, topKCap);
+    }
     l2Selected = topK.length;
     const l2Outcome = await runStreamingL2Stage({
       authority,

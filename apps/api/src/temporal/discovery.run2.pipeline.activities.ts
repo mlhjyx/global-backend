@@ -1,3 +1,4 @@
+import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 /**
@@ -57,6 +58,7 @@ import {
 } from '../discovery/fit-judge';
 import { judgeContractMode } from '../discovery/fit-judge-v2';
 import {
+  applyGateReviewToJudgment,
   deepJudgeGateBlock,
   deepJudgeRunsL0,
   evaluateL0Gates,
@@ -90,7 +92,14 @@ import {
   recordCompanyJobCostCents,
   sumReceiptMicrousd,
 } from '../discovery/run2/company-job-cost';
-import { corroborateCompanyBeforeFit } from '../discovery/run2/corroboration-enrichment';
+import {
+  WEBSITE_PROFILE_CHANGE_REFRESH_MARKER,
+  latestWebsiteChangeEvidenceAt,
+} from '../discovery/website-change-evidence';
+import {
+  corroborateCompanyBeforeFit,
+  persistWebsiteProfileMarkerInTransaction,
+} from '../discovery/run2/corroboration-enrichment';
 import { entriesFromStoredAttributes } from '../discovery/evidence-bundle';
 import { scopeIndependentEnrichment } from '../discovery/enrichment-identity';
 import { inactiveRegisteredCompany } from '../discovery/streaming/qualification-evidence';
@@ -412,7 +421,8 @@ export function createRun2PipelineActivities(deps: {
         profile = null;
       }
 
-      const fetchedAt = new Date(nowMs);
+      const websiteChangeMs = latestWebsiteChangeEvidenceAt(setup.company.attributes);
+      const fetchedAt = new Date(Math.max(nowMs, Date.now()));
       const hits: Array<{ key: string; result: EnrichmentResult }> = profile
         ? [{ key: WEBSITE_PROFILE_PROVIDER_KEY, result: websiteProfileEnrichment(profile, fetchedAt) }]
         : [];
@@ -430,21 +440,35 @@ export function createRun2PipelineActivities(deps: {
             domainAckKey: `${args.companyId}:${receipt.operationId}:website-profile`,
             domainRevision: receipt.resultDigest,
           })),
-          apply: (transaction) =>
-            hits.length
-              ? commitCompanyEnrichmentResults(transaction, {
-                  workspaceId: args.workspaceId,
-                  companyId: args.companyId,
-                  hits,
-                  signalTimestamp: fetchedAt,
-                  namespaceMarkers: {
-                    [WEBSITE_PROFILE_PARSER_MARKER]: WEBSITE_PROFILE_PARSER_VERSION,
-                    ...(setup.contactPaths
-                      ? { [COMPANY_CONTACT_PARSER_MARKER]: COMPANY_CONTACT_PARSER_VERSION }
-                      : {}),
-                  },
-                })
-              : Promise.resolve(false),
+          apply: async (transaction) => {
+            if (hits.length) {
+              return commitCompanyEnrichmentResults(transaction, {
+                workspaceId: args.workspaceId,
+                companyId: args.companyId,
+                hits,
+                signalTimestamp: fetchedAt,
+                namespaceMarkers: {
+                  [WEBSITE_PROFILE_PARSER_MARKER]: WEBSITE_PROFILE_PARSER_VERSION,
+                  ...(setup.contactPaths
+                    ? { [COMPANY_CONTACT_PARSER_MARKER]: COMPANY_CONTACT_PARSER_VERSION }
+                    : {}),
+                  ...(websiteChangeMs !== null
+                    ? { [WEBSITE_PROFILE_CHANGE_REFRESH_MARKER]: fetchedAt.toISOString() }
+                    : {}),
+                },
+              });
+            }
+            if (websiteChangeMs !== null) {
+              await persistWebsiteProfileMarkerInTransaction(
+                transaction,
+                args.workspaceId,
+                args.companyId,
+                WEBSITE_PROFILE_CHANGE_REFRESH_MARKER,
+                fetchedAt.toISOString(),
+              );
+            }
+            return false;
+          },
           readback: async (transaction) => {
             const current = await transaction.canonicalCompany.findUnique({
               where: { id: args.companyId },
@@ -634,6 +658,8 @@ export function createRun2PipelineActivities(deps: {
         },
       );
       if (!judgment) return { judged: false, verdict: null };
+      // E-121 / E-122：命中 L0 复核门（国家冲突有目标市场经营证据 / 估算规模边界 ≤20%）时转复核，不自动推荐。
+      applyGateReviewToJudgment(judgment, gate);
       // P3 J07：yellow/red 不拦截，只把 stale 标记注入判定结果（随 fitReasons 落 Lead）。
       if (gate?.sanctions.staleMarker) {
         judgment.sanctionsStale = gate.sanctions.staleMarker;
@@ -662,7 +688,7 @@ export function createRun2PipelineActivities(deps: {
         deps.providers.routeSignalEnrichment(tx as never),
       );
       if (!enrichers.length) return { matched: 0, provider: null, skipped: 'no_provider' };
-      const suspended = new Set(
+      const suspended = new Set(!enforceSourceSuspensions() ? [] :
         (
           await deps.prisma.sourcePolicy.findMany({
             where: { reviewStatus: 'SUSPENDED' },
