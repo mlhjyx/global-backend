@@ -17190,7 +17190,7 @@
                           },
                           "queue": {
                             "type": "string",
-                            "description": "机器判定队列（recommended|needs_review|rejected|suppressed|sanctions_hold）"
+                            "description": "机器判定队列（recommended|needs_contact|needs_review|rejected|suppressed|sanctions_hold）"
                           },
                           "fit_verdict": {
                             "type": "string",
@@ -17303,6 +17303,10 @@
                         "recommended": {
                           "type": "integer"
                         },
+                        "needs_contact": {
+                          "type": "integer",
+                          "description": "高分但暂无可用联系渠道的候选（待补联系方式）"
+                        },
                         "needs_review": {
                           "type": "integer"
                         },
@@ -17356,7 +17360,7 @@
             "bearer": []
           }
         ],
-        "summary": "五队列计数（推荐/待确认/拒绝/禁联/制裁隔离）+ 队列依据（预置 / 评分 / 人工）",
+        "summary": "队列计数（推荐/待补联系方式/待确认/拒绝/禁联/制裁隔离）+ 队列依据（预置 / 评分 / 人工）",
         "tags": [
           "Leads"
         ],

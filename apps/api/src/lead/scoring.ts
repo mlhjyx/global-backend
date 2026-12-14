@@ -2,6 +2,7 @@ import {
   REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET,
   type ContactOutreachMode,
 } from '../discovery/contact-channel-types';
+import { evaluateMustHaveReviewRelaxation } from '../discovery/judgment/gate-relaxation';
 import type { PublishedNumberSummary } from '../discovery/published-number-summary';
 import { qualify, QualifyResult, RuleLike } from '../icp/rule-engine';
 import { TENDER_PUBLISHED, US_FED_SOURCES_SOUGHT } from '../signals/signal-mappers';
@@ -67,11 +68,14 @@ export interface IcpForScoring {
   rules: RuleLike[];
   triggerSignals: string[];
   committeeRoles: { role: string; title: string | null }[];
+  /** E-122：ICP 声明严格规模硬条件时不做 20% 估算宽容。 */
+  strictSizeGate?: boolean;
 }
 
 export interface LeadScoreResult {
   // 'sanctions_hold'（第五门制裁命中）= 独立隔离队列，压过一切（人工复核前不交付）。
-  queue: 'recommended' | 'needs_review' | 'rejected' | 'suppressed' | 'sanctions_hold';
+  // 'needs_contact'（E-135）= 高分但暂无可用联系渠道的候选，单列待补联系方式并自动查找。
+  queue: 'recommended' | 'needs_contact' | 'needs_review' | 'rejected' | 'suppressed' | 'sanctions_hold';
   totalScore: number;
   scores: {
     fit: number;
@@ -130,6 +134,8 @@ export const REACHABLE_COMPANY_CONTACT_KINDS: ReadonlySet<string> = new Set([
   'supplier_page',
 ]);
 export const MISSING_CONTACT_POINT = 'MISSING_CONTACT_POINT';
+/** E-131：TED 中标方同时存在采购方证据，不直接拒绝而是转人工复核。 */
+export const TED_DUAL_ROLE_REVIEW = 'TED_DUAL_ROLE_REVIEW';
 
 function companyAttributes(c: CompanyForScoring): Record<string, unknown> {
   return {
@@ -173,13 +179,49 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const notes: string[] = [];
   const reasonCodes: string[] = [];
   const attrs = companyAttributes(company);
-  // PR-03b / Batch 1.1-D：TED 记录主体是中标方（供给侧）。默认开启门控，winner-only 记录不进买家队列；
-  // 仅当显式设置 TED_BUYER_ROLE_GATE=off 时回退旧行为；无 self_role 的旧数据不受影响。
+  // PR-03b / E-131：TED 记录主体是中标方（供给侧）。
+  //  - 默认开启门控，纯 winner-only 记录不进买家队列（合规优先级：sanctions_hold / suppressed 仍压过一切）；
+  //  - 若同一主体另有明确采购方证据（hasDualRoleBuyerEvidence），不直接拒绝，跑完六维评分后转 needs_review 复核。
   const tedRoleGate = isTedBuyerRoleGateEnabled();
-  if (tedSupplySideBlocked(attrs, tedRoleGate)) return tedSupplySideResult();
+  const isTedWinner = tedRoleGate && tedSelfRole(attrs) === 'winner';
+  const tedDualRoleReview = isTedWinner && hasDualRoleBuyerEvidence(attrs);
+  if (isTedWinner && !tedDualRoleReview) {
+    if (opts?.sanctionsHold) {
+      return {
+        ...tedSupplySideResult(),
+        queue: 'sanctions_hold',
+        detail: {
+          ...tedSupplySideResult().detail,
+          notes: ['制裁筛查命中 —— 进隔离队列（sanctions_hold），人工复核前不交付（第五门）'],
+        },
+      };
+    }
+    if (company.status === 'SUPPRESSED') {
+      return {
+        ...tedSupplySideResult(),
+        queue: 'suppressed',
+      };
+    }
+    return tedSupplySideResult();
+  }
   const authoritative = opts?.authoritativeFit ?? null;
   // v3：资格门已判 Fit 时，MUST_HAVE 的镜像 EXCLUSION 只记录不排除；其余 EXCLUSION（正向、非镜像否定型）照旧最高优先。
   const fitResult = qualify(icp.rules, attrs, { mirrorExclusionsAdvisory: authoritative !== null });
+  const ruleRelaxation =
+    authoritative === null && fitResult.verdict === 'no_match'
+      ? evaluateMustHaveReviewRelaxation({
+          rules: icp.rules,
+          evaluations: fitResult.evaluations,
+          company: { employeeCount: company.employeeCount, attributes: attrs },
+          strictSizeGate: icp.strictSizeGate,
+        })
+      : { softenedToReview: false, reasonCodes: [] as Array<'GATE_COUNTRY_CONFLICT_REVIEW' | 'GATE_SIZE_BORDERLINE_REVIEW'> };
+  const effectiveRuleVerdict: QualifyResult['verdict'] =
+    ruleRelaxation.softenedToReview ? 'review' : fitResult.verdict;
+  if (ruleRelaxation.softenedToReview) {
+    for (const code of ruleRelaxation.reasonCodes) reasonCodes.push(code);
+    notes.push('国家冲突有目标市场经营证据或估算规模越界在 20% 以内 —— 转人工复核，不直接拒绝');
+  }
 
   // Fit：权威资格门判过 → 用它（只覆盖本维）；否则规则引擎。
   // clamp01（J）：nice-to-have 权重若混入负值，归一化比可超 1 → fit>1 会污染 totalScore 与队列排序
@@ -281,6 +323,11 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   // 此底对**所有会进 recommended 的分支统一生效**（权威 match 与规则引擎老路径皆然），不再只挡权威分支。
   const reachable = reachability > 0;
   const canRecommend = totalScore >= RECOMMEND_THRESHOLD && reachable;
+  // E-135：高分无渠道公司单列「待补联系方式」（needs_contact），不混进普通复核也不丢弃。
+  // 判定口径：总分已达推荐线，或补齐公司级联系渠道（+WEIGHTS.reachability）后可达到推荐线。
+  const highScoreNeedsContact =
+    !reachable &&
+    (totalScore >= RECOMMEND_THRESHOLD || totalScore + WEIGHTS.reachability >= RECOMMEND_THRESHOLD);
   let queue: LeadScoreResult['queue'];
   // 第五门制裁命中 = 最高优先隔离，压过一切（含硬排除/权威 match/阈值）。合规硬停，人工复核前绝不交付。
   if (opts?.sanctionsHold) {
@@ -289,31 +336,48 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   } else if (company.status === 'SUPPRESSED') queue = 'suppressed';
   else if (fitResult.verdict === 'exclude') queue = 'rejected';
   else if (authoritative === 'mismatch') queue = 'rejected';
-  else if (authoritative === 'weak') queue = 'needs_review';
+  else if (tedDualRoleReview) {
+    queue = 'needs_review';
+    reasonCodes.push(TED_DUAL_ROLE_REVIEW);
+    notes.push('TED 中标方同时存在采购方证据 —— 转人工复核（不直接排除也不自动推荐）');
+  } else if (authoritative === 'weak') queue = 'needs_review';
   else if (authoritative === 'match') {
-    queue = canRecommend ? 'recommended' : 'needs_review';
-    if (!reachable) notes.push('资格门 match 但无可达联系方式 —— 先补公司级联系路径，再进推荐');
-  } else if (fitResult.verdict === 'no_match') queue = 'rejected';
-  else if (fitResult.verdict === 'review') queue = 'needs_review';
+    if (canRecommend) {
+      queue = 'recommended';
+    } else if (highScoreNeedsContact) {
+      queue = 'needs_contact';
+      notes.push('资格门 match 且高分，但无可达联系方式 —— 单列「待补联系方式」并自动查找');
+    } else {
+      queue = 'needs_review';
+      if (!reachable) notes.push('资格门 match 但无可达联系方式 —— 先补公司级联系路径，再进推荐');
+    }
+  } else if (effectiveRuleVerdict === 'no_match') queue = 'rejected';
+  else if (effectiveRuleVerdict === 'review') queue = 'needs_review';
   else {
-    queue = canRecommend ? 'recommended' : 'needs_review';
-    if (!reachable && totalScore >= RECOMMEND_THRESHOLD) {
-      notes.push('总分达标但无可达联系方式 —— 先补公司级联系路径，再进推荐');
+    if (canRecommend) {
+      queue = 'recommended';
+    } else if (highScoreNeedsContact) {
+      queue = 'needs_contact';
+      notes.push('总分达标或补全联系路径后达标，但无可达联系方式 —— 单列「待补联系方式」并自动查找');
+    } else {
+      queue = 'needs_review';
     }
   }
-  if (queue === 'needs_review' && !reachable) reasonCodes.push(MISSING_CONTACT_POINT);
+  if ((queue === 'needs_review' || queue === 'needs_contact') && !reachable) {
+    reasonCodes.push(MISSING_CONTACT_POINT);
+  }
 
   return {
     queue,
     totalScore,
     scores,
     detail: {
-      fitVerdict: fitResult.verdict,
+      fitVerdict: effectiveRuleVerdict,
       ruleEvaluations: fitResult.evaluations,
       matchedSignals,
       intentSignals: intentDim.intentSignals,
       missingFields,
-      reasonCodes,
+      reasonCodes: [...new Set(reasonCodes)],
       notes,
     },
   };
@@ -417,9 +481,109 @@ function tedSelfRole(attrs: Record<string, unknown>): string | null {
   return typeof role === 'string' ? role : null;
 }
 
-/** 开关打开且记录只以中标方（供给侧）身份出现 → 不进买家队列。 */
-function tedSupplySideBlocked(attrs: Record<string, unknown>, gateOn: boolean): boolean {
-  return gateOn && tedSelfRole(attrs) === 'winner';
+/** 属于买方/采购侧的官网贸易角色（不含纯制造/同行供货商）。 */
+const BUYER_SIDE_TRADE_ROLES: ReadonlySet<string> = new Set([
+  'distributor',
+  'wholesaler',
+  'importer',
+  'epc',
+  'epc_contractor',
+  'installer_epc',
+  'system_integrator',
+  'oem',
+  'end_user',
+  'buyer',
+  'contractor',
+  'reseller',
+  'dealer',
+  'retailer',
+]);
+
+/**
+ * E-131：判断一个 TED 中标方主体是否同时持有独立的采购方/买方角色证据。
+ * 只认结构化业务证据，不认纯关键词猜测，避免把纯同行制造中标方误放进复核。
+ */
+export function hasDualRoleBuyerEvidence(attrs: Record<string, unknown>): boolean {
+  const ted =
+    attrs.ted !== null && typeof attrs.ted === 'object' && !Array.isArray(attrs.ted)
+      ? (attrs.ted as Record<string, unknown>)
+      : null;
+  if (ted) {
+    if (
+      ted.buyer_role_evidence === true ||
+      ted.dual_role === true ||
+      ted.has_buyer_notices === true
+    ) {
+      return true;
+    }
+    if (Array.isArray(ted.roles) && ted.roles.includes('buyer')) {
+      return true;
+    }
+  }
+
+  const profile =
+    attrs.website_profile !== null &&
+    typeof attrs.website_profile === 'object' &&
+    !Array.isArray(attrs.website_profile)
+      ? (attrs.website_profile as Record<string, unknown>)
+      : null;
+  if (profile) {
+    const tradeRole =
+      typeof profile.trade_role === 'string' ? profile.trade_role.trim().toLowerCase() : '';
+    if (tradeRole && BUYER_SIDE_TRADE_ROLES.has(tradeRole)) {
+      return true;
+    }
+    if (profile.project_evidence != null) {
+      return true;
+    }
+  }
+
+  const buyerSource =
+    attrs.buyer_source !== null &&
+    typeof attrs.buyer_source === 'object' &&
+    !Array.isArray(attrs.buyer_source)
+      ? (attrs.buyer_source as Record<string, unknown>)
+      : null;
+  if (
+    buyerSource &&
+    (buyerSource.purchasingGroup != null ||
+      buyerSource.independentPurchasing === true ||
+      buyerSource.procurementResponsibility != null)
+  ) {
+    return true;
+  }
+
+  if (
+    attrs.sam_market_signal === true ||
+    attrs.government_buyer === true ||
+    (attrs.samgov !== null &&
+      typeof attrs.samgov === 'object' &&
+      !Array.isArray(attrs.samgov) &&
+      Object.keys(attrs.samgov as Record<string, unknown>).length > 0)
+  ) {
+    return true;
+  }
+
+  const intent = attrs.intent as IntentAttrLike | undefined;
+  const events = Array.isArray(intent?.events) ? (intent.events as IntentEventLike[]) : [];
+  for (const event of events) {
+    if (event.evidence == null || typeof event.type !== 'string') continue;
+    if (
+      event.type === 'SOURCING_OPENED' ||
+      event.type === US_FED_SOURCES_SOUGHT ||
+      event.type === 'TENDER_AWARDED'
+    ) {
+      return true;
+    }
+    if (event.type === TENDER_PUBLISHED && typeof event.evidence === 'object' && !Array.isArray(event.evidence)) {
+      const ev = event.evidence as Record<string, unknown>;
+      if (ev.self_role === 'buyer' || ev.role === 'buyer') {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /** 供给侧证据（TED 中标方）不进入买家队列：显式 rejected，不参与任何维度计分。 */

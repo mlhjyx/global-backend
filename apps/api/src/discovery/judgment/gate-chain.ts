@@ -20,6 +20,7 @@ import type { Prisma } from '@prisma/client';
 
 import type { JudgeContractMode } from '../fit-judge-v2';
 import {
+  GATE_REVIEW_REASON_CODES,
   SANCTIONS_FRESH_MAX_HOURS,
   SANCTIONS_YELLOW_MAX_HOURS,
   evaluateGates,
@@ -58,10 +59,14 @@ export interface GateChainSummary {
     readonly staleMarker: 'yellow' | 'red' | null;
     readonly decision: GateDecision | null;
   };
-  /** G5 UNKNOWN（无域名 / DEAD）：快扫据此写补数队列、不送 LLM。 */
+  /** G5 UNKNOWN（无域名 / DEAD）：快扫据此写补数队列、不送 LLM（除非满足 E-123 独立企业证据 ≥2）。 */
   readonly domainUnknown: boolean;
+  /** E-123：无域名或死站但已有 ≥2 份独立企业证据，允许先进入判定（同时仍保留官网补数任务）。 */
+  readonly canJudgeWithoutDomain: boolean;
   readonly domainDecision: GateDecision | null;
-  /** 进补数队列的门（G3/G4/G5 的 UNKNOWN）。 */
+  /** E-121 / E-122：命中放宽复核条件的门（国家冲突有目标市场经营证据、估算规模越界 ≤20%）。 */
+  readonly reviewGates: readonly GateDecision[];
+  /** 进补数队列的门（G3/G4/G5 的缺数类 UNKNOWN，不含转复核门）。 */
   readonly enrichmentGates: readonly GateDecision[];
   /** 本次评估是否真的发出了 stale 告警（false = 非 stale 或去重命中）。 */
   readonly staleAlertEmitted: boolean;
@@ -118,9 +123,21 @@ export async function evaluateL0Gates(
 
   const domainDecision = evaluation.results.find((result) => result.gateId === 'G_DOMAIN') ?? null;
   const domainUnknown = domainDecision?.verdict === 'UNKNOWN';
+  const canJudgeWithoutDomain =
+    domainUnknown && domainDecision?.facts['can_judge_without_domain'] === true;
+
+  const reviewGates = evaluation.results.filter(
+    (result) =>
+      result.verdict === 'UNKNOWN' &&
+      result.reasonCode !== null &&
+      GATE_REVIEW_REASON_CODES.has(result.reasonCode),
+  );
 
   const enrichmentGates = evaluation.results.filter(
-    (result) => result.verdict === 'UNKNOWN' && ENRICHMENT_GATE_IDS.has(result.gateId),
+    (result) =>
+      result.verdict === 'UNKNOWN' &&
+      ENRICHMENT_GATE_IDS.has(result.gateId) &&
+      (result.reasonCode === null || !GATE_REVIEW_REASON_CODES.has(result.reasonCode)),
   );
 
   let staleAlertEmitted = false;
@@ -143,7 +160,9 @@ export async function evaluateL0Gates(
       decision: sanctionsDecision,
     },
     domainUnknown,
+    canJudgeWithoutDomain,
     domainDecision,
+    reviewGates,
     enrichmentGates,
     staleAlertEmitted,
   };
@@ -158,16 +177,17 @@ export interface GateBlock {
 }
 
 /**
- * 快扫在批量判前的拦截规则（W9）：
- *  - G5 UNKNOWN（无域名/DEAD）→ 补数队列，任何模式都不送 LLM（J08 的固定行为）；
- *  - 其余 FAIL（含 G1 制裁命中）→ 仅 enforce 拦截；off/shadow 只记录（shadow 的
- *    L0 结果不改变 v1 产出，PR 说明里写明）。
+ * 快扫在批量判前的拦截规则（W9 / E-123）：
+ *  - G5 UNKNOWN（无域名/DEAD）：无 ≥2 份独立企业证据时拦截不送 LLM；已有 ≥2 份独立企业证据
+ *    （`canJudgeWithoutDomain=true`）时放行进入判定，同时仍保留域名补数任务；
+ *  - 其余 FAIL（含 G1 制裁命中、G2 禁联命中、无经营证据的国家不符、明确硬规模越界）→ 仅 enforce 拦截；
+ *    off/shadow 只记录。
  */
 export function quickScanGateBlock(
   mode: JudgeContractMode,
   summary: GateChainSummary,
 ): GateBlock | null {
-  if (summary.domainUnknown && summary.domainDecision?.reasonCode) {
+  if (summary.domainUnknown && !summary.canJudgeWithoutDomain && summary.domainDecision?.reasonCode) {
     return {
       gateId: 'G_DOMAIN',
       reasonCode: summary.domainDecision.reasonCode,
@@ -182,6 +202,32 @@ export function quickScanGateBlock(
     };
   }
   return null;
+}
+
+/**
+ * E-121 / E-122：L0 命中复核型门（国家冲突但有目标市场经营证据、估算规模越界 ≤20%）时，
+ * 绝不自动放行到 recommended（将 match 降为 weak 进复核），同时把复核原因写入 fitReasons 供人工查看。
+ */
+export function applyGateReviewToJudgment<
+  T extends {
+    verdict: 'match' | 'weak' | 'mismatch';
+    fitReasons: { reasons: string[] };
+  },
+>(judgment: T, summary: GateChainSummary | null): T {
+  if (!summary || summary.reviewGates.length === 0) return judgment;
+  const notes = summary.reviewGates.map((gate) => {
+    if (gate.reasonCode === 'GATE_COUNTRY_CONFLICT_REVIEW') {
+      const matched = factsStringArray(gate.facts, 'matched_operating_markets').join('/');
+      return `L0 国家门转复核（GATE_COUNTRY_CONFLICT_REVIEW）：主体国家与目标市场不一致，但存在目标市场经营证据（${matched || '已记录'}）`;
+    }
+    return 'L0 规模门转复核（GATE_SIZE_BORDERLINE_REVIEW）：估算规模越界在 20% 以内，转人工复核';
+  });
+  if (judgment.verdict === 'match') {
+    judgment.verdict = 'weak';
+  }
+  const existing = Array.isArray(judgment.fitReasons.reasons) ? judgment.fitReasons.reasons : [];
+  judgment.fitReasons.reasons = [...notes, ...existing.filter((line) => !notes.includes(line))];
+  return judgment;
 }
 
 /**

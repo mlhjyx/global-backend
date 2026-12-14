@@ -17,7 +17,24 @@ import {
   loadSanctionsReview, lockSanctionsReview, recordSanctionsHit, reviewStateForScreen,
 } from '../sanctions/sanctions-review-store';
 import { syntheticDiscoveryEntityIds } from '../discovery/evidence-license';
-import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
+import {
+  COMPANY_CONTACT_PROVIDER_KEY,
+  companyContactObservation,
+  contactPathAttempt,
+  contactPathAttemptCooling,
+  nextContactPathAttempt,
+  persistCompanyContactPoints,
+  reachableCompanyContactPoints,
+  recordContactPathAttempt,
+} from '../discovery/company-contact-points';
+import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { WebsiteProfileProvider } from '../discovery/providers/website-profile.provider';
+import { targetCountryCodes } from '../discovery/search-localization';
+import { readCompanyWebOrigins } from '../discovery/web-origin';
+import type { ModelGateway } from '../model-gateway/model-gateway';
+import type { RuntimeTelemetry } from '../model-runtime/types';
+import type { ExecutionBroker } from '../tools/tool-contract';
+import { icpProductContext } from './discovery.activities';
 import { loadCompanyContactChannelsByCompany, reachableChannelsForCompany } from '../discovery/company-channels';
 import { loadPublishedNumberSummaries } from '../discovery/published-number-summary';
 import {
@@ -127,7 +144,13 @@ function scoringAttempt(args: QualifyRunInput): string | undefined {
   return info.workflowExecution && JSON.stringify([info.workflowExecution.runId, info.activityId, args.icpId]);
 }
 
-type ScoredPage = { lastId: string; final: boolean; count: number; queues: Record<string, number> };
+type ScoredPage = {
+  lastId: string;
+  final: boolean;
+  count: number;
+  queues: Record<string, number>;
+  needsContactCompanyIds?: string[];
+};
 
 function scoreOnce<T extends ScoredPage | { complete: true }>(
   prisma: PrismaService, workspaceId: string, attempt: string | undefined,
@@ -152,13 +175,22 @@ function scoreOnce<T extends ScoredPage | { complete: true }>(
  * Qualify 处理链（PRD 5.6）：canonical 候选 → 确定性评分 → Lead + 四队列。
  * 幂等：lead 按 (workspace, icp, company) upsert，重跑刷新分数不重复建。
  */
-export function createQualifyActivities(deps: { prisma: PrismaService; sanctionsScreening?: SanctionsScreeningService; leadService?: LeadService }) {
+export function createQualifyActivities(deps: {
+  prisma: PrismaService;
+  sanctionsScreening?: SanctionsScreeningService;
+  leadService?: LeadService;
+  broker?: ExecutionBroker;
+  gateway?: ModelGateway;
+  runtimeTelemetry?: RuntimeTelemetry;
+  websiteProfile?: WebsiteProfileProvider;
+}) {
   const scoring = {
     async scoreCandidates(args: QualifyRunInput & { batchSize?: number }, target?: {
-      companyId: string; marker: CompanyRefreshMarker;
+      companyId: string; marker?: CompanyRefreshMarker;
     }): Promise<{
       scored: number;
       queues: Record<string, number>;
+      needsContactCompanyIds: string[];
     }> {
       const companyId = target?.companyId;
       const batchSize = args.batchSize ?? 100;
@@ -174,6 +206,10 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
           });
           if (!icp) throw new Error(`icp ${args.icpId} not found`);
           if (icp.status !== 'ACTIVE') throw new Error(`icp is ${icp.status}; qualify requires ACTIVE`);
+          const icpAttrs =
+            icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
+              ? (icp.companyAttributes as Record<string, unknown>)
+              : {};
           // 虚假/跨租户 id 视为未提供：不能让 run_event 的外键把整批评分拖垮。
           return {
             icpForScoring: {
@@ -189,6 +225,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               ),
               triggerSignals: Array.isArray(icp.triggerSignals) ? (icp.triggerSignals as string[]) : [],
               committeeRoles: icp.roles.map((r) => ({ role: r.role, title: r.title })),
+              strictSizeGate: icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true,
             },
             discoveryRunId: await visibleDiscoveryRunId(tx, args.discoveryRunId),
           };
@@ -211,7 +248,15 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
       let cursor: string | undefined;
       let scored = 0;
       let batchNo = 0;
-      const queues: Record<string, number> = { recommended: 0, needs_review: 0, rejected: 0, suppressed: 0, sanctions_hold: 0 };
+      const queues: Record<string, number> = {
+        recommended: 0,
+        needs_contact: 0,
+        needs_review: 0,
+        rejected: 0,
+        suppressed: 0,
+        sanctions_hold: 0,
+      };
+      const needsContactCompanyIds = new Set<string>();
       for (;;) {
         const page = await scoreOnce<ScoredPage>(deps.prisma, args.workspaceId, attempt, batchNo, async (tx) => {
           const companies = await tx.canonicalCompany.findMany({
@@ -241,11 +286,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
           }> = [];
           const batchQueues: Record<string, number> = {
             recommended: 0,
+            needs_contact: 0,
             needs_review: 0,
             rejected: 0,
             suppressed: 0,
             sanctions_hold: 0,
           };
+          const batchNeedsContact: string[] = [];
           // PR-06b：本批的不可变评分快照（只有 run 触发的评分才写入 run_event）。
           const batchScoredItems: Array<Record<string, unknown>> = [];
           // 一批一次：公司 / 域名禁联事实，用于联系路径的读时过滤（公司被禁联 → 无点；被禁联域名覆盖的点剔除）。
@@ -330,7 +377,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             // 评分阶段绝不得把它们复活进 needs_review。
             if (isDuplicateBuyer(existing?.fitReasons, existing?.status)) continue;
             if (existing === null && (companyId || eliminatedCompanyIds.has(c.id))) continue;
-            if (target && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
+            if (target?.marker && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
                 !Array.isArray(existing.scoreDetail) && existing.scoreDetail[target.marker] === args.discoveryRunId) continue;
             const authoritativeFit = (existing?.fitVerdict ?? null) as 'match' | 'weak' | 'mismatch' | null;
 
@@ -381,7 +428,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               ...result.detail,
               fitVerdict: authoritativeFit,
               ruleVersion: QUALIFICATION_RULE_VERSION,
-              ...(target ? { [target.marker]: args.discoveryRunId } : {}),
+              ...(target?.marker ? { [target.marker]: args.discoveryRunId } : {}),
               candidateBatchRef: companyId ? leadCandidateBatchRef(existing?.scoreDetail) : batchRef,
               // ch08 §3.1.12：名单新鲜度审计痕迹（仅筛查门启用时记录）。
               ...(freshness?.active
@@ -435,6 +482,9 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               }
             }
             batchQueues[queue] = (batchQueues[queue] ?? 0) + 1;
+            if (!humanFinal && queue === 'needs_contact' && c.domain) {
+              batchNeedsContact.push(c.id);
+            }
             batchCandidates.push({
               lead_id: scoredLead.id,
               canonical_company_id: c.id,
@@ -454,8 +504,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               scoredAt: scoredAt.toISOString(),
             });
           }
-          const pageResult = { lastId: companies[companies.length - 1].id, final: Boolean(companyId) || companies.length < batchSize,
-            count: batchCandidates.length, queues: batchQueues };
+          const pageResult = {
+            lastId: companies[companies.length - 1].id,
+            final: Boolean(companyId) || companies.length < batchSize,
+            count: batchCandidates.length,
+            queues: batchQueues,
+            needsContactCompanyIds: batchNeedsContact,
+          };
           if (companyId) return pageResult;
           // 每 run 每批一条（设计 2026-11-08 QGO §4.2）：批次产出与判定分布进 outbox，
           // 与 lead upsert 同事务（at-least-once 由事件幂等消费吸收）。载荷无个人数据。
@@ -489,12 +544,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         });
         if (!page) break;
         scored += page.count;
-        for (const [queue, count] of Object.entries(page.queues)) queues[queue] += count;
+        for (const [queue, count] of Object.entries(page.queues)) queues[queue] = (queues[queue] ?? 0) + count;
+        for (const id of page.needsContactCompanyIds ?? []) needsContactCompanyIds.add(id);
         if (page.final) break;
         batchNo += 1;
         cursor = page.lastId;
       }
-      if (companyId) return { scored, queues };
+      if (companyId) return { scored, queues, needsContactCompanyIds: [...needsContactCompanyIds] };
       await scoreOnce<{ complete: true }>(deps.prisma, args.workspaceId, attempt, 'complete', async (tx) => {
         await tx.outboxEvent.create({
           data: {
@@ -528,9 +584,150 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         }
         return { complete: true };
       });
-      return { scored, queues };
+      return { scored, queues, needsContactCompanyIds: [...needsContactCompanyIds] };
     },
   };
+
+  /**
+   * E-135：高分无渠道公司单列「待补联系方式」（needs_contact）后，自动尝试官网公开联系路径查找；
+   * 找到公司级联系路径后立即重评该线索（达标即可升入 recommended）。
+   * 严格遵守禁联、制裁隔离、DSR 撤权和 7 天重试冷却（官网确认变化时按 E-98 允许立即重试一次）。
+   */
+  async function lookupMissingContactsForQualifiedLeads(
+    args: QualifyRunInput & { companyIds: string[] },
+  ): Promise<{ attempted: number; found: number; rescored: number }> {
+    const uniqueIds = [...new Set(args.companyIds)].filter((id) => id.trim().length > 0);
+    if (uniqueIds.length === 0) return { attempted: 0, found: 0, rescored: 0 };
+
+    const provider =
+      deps.websiteProfile ??
+      (deps.broker && deps.gateway
+        ? new WebsiteProfileProvider({
+            gateway: deps.gateway,
+            broker: deps.broker,
+            runtimeTelemetry: deps.runtimeTelemetry,
+          })
+        : null);
+    if (!provider) return { attempted: 0, found: 0, rescored: 0 };
+
+    const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const contactSource = deps.websiteProfile
+        ? { status: 'ENABLED' }
+        : await tx.dataProvider.findUnique({
+            where: { key: COMPANY_CONTACT_PROVIDER_KEY },
+            select: { status: true },
+          });
+      if (contactSource?.status !== 'ENABLED') return null;
+      const icp = await tx.icpDefinition.findUnique({
+        where: { id: args.icpId },
+        select: { companyAttributes: true, targetMarkets: true },
+      });
+      return {
+        icpContext: icpProductContext(icp?.companyAttributes),
+        icpHomeCountry: targetCountryCodes({ filters: { country: icp?.targetMarkets } })[0] ?? '',
+      };
+    });
+    if (!setup) return { attempted: 0, found: 0, rescored: 0 };
+
+    const runSince = new Date();
+    let attempted = 0;
+    let found = 0;
+    let rescored = 0;
+    const authorizeCompany = (companyId: string) => () =>
+      deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+        companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
+      );
+
+    for (const targetCompanyId of uniqueIds) {
+      const candidate = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        if (!(await companyMayUseExternalProcessing(tx, args.workspaceId, targetCompanyId))) {
+          return null;
+        }
+        const sanctionsRow = await tx.sanctionsScreeningResult.findUnique({
+          where: {
+            workspaceId_canonicalCompanyId: {
+              workspaceId: args.workspaceId,
+              canonicalCompanyId: targetCompanyId,
+            },
+          },
+          select: { status: true, reviewState: true },
+        });
+        if (storedScreeningBlocks(sanctionsRow ?? undefined)) return null;
+        const company = await tx.canonicalCompany.findFirst({
+          where: { id: targetCompanyId, workspaceId: args.workspaceId, status: { not: 'SUPPRESSED' } },
+          select: { id: true, domain: true, country: true, attributes: true },
+        });
+        if (!company?.domain) return null;
+        const priorAttempt = contactPathAttempt(company.attributes);
+        if (contactPathAttemptCooling(priorAttempt, runSince)) return null;
+        return { company, priorAttempt };
+      });
+      if (!candidate) continue;
+
+      attempted += 1;
+      const homeCountry =
+        targetCountryCodes({ filters: { country: candidate.company.country } })[0] ?? setup.icpHomeCountry;
+      let profile: Awaited<ReturnType<WebsiteProfileProvider['profile']>> = null;
+      try {
+        profile = await provider.profile(
+          {
+            domain: candidate.company.domain!,
+            homeCountry,
+            icpContext: setup.icpContext,
+            contactPaths: true,
+            webOrigins: readCompanyWebOrigins(candidate.company.attributes),
+            webOriginPrisma: deps.prisma,
+          },
+          {
+            workspaceId: args.workspaceId,
+            runId: args.discoveryRunId ?? args.runRef ?? `qualify-contact:${args.icpId}`,
+            correlationId: `qualify-needs-contact:${args.icpId}:${targetCompanyId}`,
+            authorizeExternalAction: authorizeCompany(targetCompanyId),
+            artifactSubject: { subjectType: 'company', subjectId: targetCompanyId },
+          },
+        );
+      } catch {
+        profile = null;
+      }
+
+      const observedAt = new Date();
+      const nextAttempt = nextContactPathAttempt(candidate.priorAttempt, observedAt, runSince);
+      const written = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        let count = 0;
+        if (profile?.contactPaths) {
+          const persisted = await persistCompanyContactPoints(tx, {
+            workspaceId: args.workspaceId,
+            companyId: targetCompanyId,
+            observation: companyContactObservation(profile.contactPaths),
+            seenAt: observedAt,
+          });
+          count = persisted?.written ?? 0;
+        }
+        await recordContactPathAttempt(tx, {
+          workspaceId: args.workspaceId,
+          companyId: targetCompanyId,
+          attempt: nextAttempt,
+        });
+        return count;
+      });
+      if (written > 0) {
+        found += 1;
+        await scoring.scoreCandidates(
+          {
+            workspaceId: args.workspaceId,
+            icpId: args.icpId,
+            runRef: args.runRef,
+            discoveryRunId: args.discoveryRunId,
+          },
+          { companyId: targetCompanyId },
+        );
+        rescored += 1;
+      }
+    }
+
+    return { attempted, found, rescored };
+  }
+
   async function refreshCompanyLead(args: CompanyRefreshInput, marker: CompanyRefreshMarker) {
     const streaming = marker === 'streamingL2RunId';
     await loadDiscoveryOperationContext(deps.prisma, args, { requireSnapshotMatch: !streaming });
@@ -553,6 +750,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
   }
   return {
     scoreCandidates: (args: QualifyRunInput & { batchSize?: number }) => scoring.scoreCandidates(args),
+    lookupMissingContactsForQualifiedLeads,
     refreshStreamingL2Lead: (args: CompanyRefreshInput) => refreshCompanyLead(args, 'streamingL2RunId'),
     refreshCompanyPipelineLead: (args: CompanyRefreshInput) => refreshCompanyLead(args, 'companyPipelineRunId'),
   };

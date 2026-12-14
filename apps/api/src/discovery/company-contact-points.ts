@@ -12,6 +12,7 @@ import {
   isCompanyContactPointValue,
   type CompanyContactPointKind,
 } from './website-profile/contact-paths';
+import { latestWebsiteChangeEvidenceIso } from './website-change-evidence';
 
 /** data_provider kill switch of the BI-14 contact paths; seeded DISABLED. */
 export const COMPANY_CONTACT_PROVIDER_KEY = 'company_contact' as const;
@@ -127,6 +128,8 @@ export interface ContactPathBackfillCandidate {
 export interface ContactPathAttempt {
   readonly at: string | null;
   readonly previous: string | null;
+  /** E-98：确认来自官网变更证据的最新时间戳；晚于上次尝试时间时允许绕过 7 天冷却立即重试一次。 */
+  readonly websiteChangedAt?: string | null;
 }
 
 function isoTimestamp(value: unknown): string | null {
@@ -146,6 +149,7 @@ export function contactPathAttempt(attributes: unknown): ContactPathAttempt {
   return {
     at: isoTimestamp(profile[CONTACT_PATH_ATTEMPT_MARKER]),
     previous: isoTimestamp(profile[CONTACT_PATH_PREVIOUS_ATTEMPT_MARKER]),
+    websiteChangedAt: latestWebsiteChangeEvidenceIso(attributes),
   };
 }
 
@@ -160,11 +164,23 @@ export function contactPathRetryCutoff(runSince: Date): Date {
 
 /**
  * Whether the backfill should leave this company alone now: it was tried within the cooldown, or
- * since the run began (by this run's earlier activity or a concurrent run). Read again just before
- * profiling a backfill company, so two runs that listed the same companies do not both fetch them.
+ * since the run began (by this run's earlier activity or a concurrent run).
+ * E-98：在 7 天冷却期内，如果确认存在晚于上次尝试时间的官网变更证据（且本次 run 尚未重试过），
+ * 允许立即绕过冷却重试一次；重试后 `_contact_attempt_at` 更新到当前时间，恢复 7 天冷却。
  */
 export function contactPathAttemptCooling(attempt: ContactPathAttempt, runSince: Date): boolean {
-  return attempt.at !== null && Date.parse(attempt.at) >= contactPathRetryCutoff(runSince).getTime();
+  if (attempt.at === null) return false;
+  const attemptMs = Date.parse(attempt.at);
+  if (!Number.isFinite(attemptMs)) return false;
+  if (attemptMs >= runSince.getTime()) return true;
+  if (attemptMs < contactPathRetryCutoff(runSince).getTime()) return false;
+  if (attempt.websiteChangedAt) {
+    const changeMs = Date.parse(attempt.websiteChangedAt);
+    if (Number.isFinite(changeMs) && changeMs > attemptMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -260,6 +276,32 @@ export async function contactPathBackfillCandidates(
         OR (
           COALESCE(attributes #>> '{website_profile,_contact_parser}', '') <> ${COMPANY_CONTACT_PARSER_VERSION}
           AND COALESCE(attributes #>> '{website_profile,_contact_attempt_at}', '') < ${cutoff}
+        )
+        OR (
+          COALESCE(attributes #>> '{website_profile,_contact_attempt_at}', '') < ${since}
+          AND GREATEST(
+            COALESCE(attributes #>> '{website_change_evidence,changed_at}', ''),
+            COALESCE(attributes ->> 'website_changed_at', ''),
+            COALESCE((
+              SELECT MAX(e ->> 'at')
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(attributes #> '{intent,events}') = 'array'
+                    THEN attributes #> '{intent,events}'
+                  ELSE '[]'::jsonb
+                END
+              ) AS e
+              WHERE e ->> 'type' IN ('SOURCING_OPENED', 'HIRING_UP', 'HIRING_DOWN', 'NEW_PRODUCTS', 'NEWS_POSTED', 'PAGE_CHANGED')
+                AND LOWER(COALESCE(e #>> '{evidence,source}', '')) NOT IN ('ted', 'samgov', 'fda', 'openfda', 'gleif', 'vies', 'companies_house', 'inpi_rne')
+            ), '')
+          ) > GREATEST(
+            COALESCE(attributes #>> '{website_profile,_contact_attempt_at}', ''),
+            CASE
+              WHEN COALESCE(attributes #>> '{website_profile,_contact_parser}', '') = ${COMPANY_CONTACT_PARSER_VERSION}
+                THEN COALESCE(attributes #>> '{website_profile,_ts}', '')
+              ELSE ''
+            END
+          )
         )
       )
     ORDER BY
