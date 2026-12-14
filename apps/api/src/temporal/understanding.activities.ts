@@ -15,6 +15,8 @@ import {
 import {
   getTask,
   legacyWebsiteUnderstandingModel,
+  WEBSITE_UNDERSTANDING_DEEP_PRIMARY_TIMEOUT_MS,
+  websiteUnderstandingDeepModel,
   websiteUnderstandingFastModel,
 } from '../ai-tasks/task-registry';
 import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
@@ -226,6 +228,10 @@ const FAST_PROFILE_PRIMARY_ATTEMPT_MS = 20_000;
 const FAST_EXTRACTION_PRIMARY_ATTEMPT_MS = 22_000;
 const DEEP_EXTRACTION_CONCURRENCY = 4;
 const DEEP_EXTRACTION_HEARTBEAT_MS = 10_000;
+/** 后台批处理软截止：到点后不再派发新子任务，已启动的子任务在硬返回点前收尾，返回已完成页面并把未完成页记入 partialPages。 */
+const DEEP_EXTRACTION_SOFT_DEADLINE_MS = 185_000;
+/** 后台批处理硬返回点（留出 15s 余量低于活动 startToClose 220s）：收尾超时慢页并返回已完成页，避免整批作废。 */
+const DEEP_EXTRACTION_HARD_RETURN_MS = 205_000;
 const DEEP_PAGE_MODEL_TEXT_MAX_CHARS = 12_000;
 const WEBSITE_CATALOG_RENDER_MS = 8_000;
 const MAX_GUIDED_SUBPAGES = MAX_UNDERSTANDING_SUBPAGES - 2;
@@ -600,9 +606,19 @@ export function createUnderstandingActivities(deps: {
     args: UnderstandingInput & InteractiveExtractionTiming & { text: string; stage?: 'fast' | 'deep' },
     accountKey: string,
     bounded: boolean,
+    extraSignal?: AbortSignal,
   ): Promise<WebsiteProfileExtraction & { model?: string }> => {
     const contract = getTask('company_understanding.extract_profile', args.evidenceVersion);
-    const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt, args.stage);
+    const { model, signal: baseSignal, runtimeOptions } = websiteModelAttempt(
+      contract,
+      bounded,
+      args.deadlineAt,
+      args.stage,
+    );
+    const signal =
+      extraSignal && baseSignal
+        ? AbortSignal.any([baseSignal, extraSignal])
+        : (extraSignal ?? baseSignal);
     const result = await executeStructuredTaskWithRuntime(
       deps.gateway,
       {
@@ -775,139 +791,147 @@ export function createUnderstandingActivities(deps: {
      * 仅重试后台深度分析（stage='deep'）时，复用已落库同站 URL 列表与 ToolBroker 24h 缓存，
      * 不重新探测整站导航，不改动 company_profile.status。
      */
-    async loadPagesForDeepRetry(args: UnderstandingInput): Promise<{
+    async loadPagesForDeepRetry(
+      args: UnderstandingInput & InteractiveExtractionTiming,
+    ): Promise<{
       pages: DeepExtractionPageInput[];
       needProfile: boolean;
       fastCommandId?: string;
     }> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
-        const siteAuth = websiteAuthority(args.website);
-        const loadedMeta = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          const [profile, sources, latestFast] = await Promise.all([
-            tx.companyProfile.findUnique({
-              where: { id: args.companyId },
-              select: { industry: true, industryCode: true, summary: true, website: true },
-            }),
-            tx.knowledgeSource.findMany({
-              where: { companyId: args.companyId, type: 'website' },
-              orderBy: { createdAt: 'desc' },
-              select: { uri: true },
-              take: 40,
-            }),
-            tx.understandingStageRun.findFirst({
-              where: {
-                workspaceId: args.workspaceId,
-                companyId: args.companyId,
-                stage: 'fast',
-                state: 'completed',
-              },
-              orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
-              select: { commandId: true, website: true },
-            }),
-          ]);
-          return { profile, sources, latestFast };
-        });
-
-        const homeKey = sellerWebsiteUrlKey(args.website);
-        const subpageUrls: string[] = [];
-        const seenKeys = new Set<string>([homeKey]);
-        for (const src of loadedMeta.sources) {
-          if (subpageUrls.length >= MAX_UNDERSTANDING_SUBPAGES) break;
-          if (!src.uri || !belongsToSite(src.uri, siteAuth)) continue;
-          let key: string;
-          try {
-            key = sellerWebsiteUrlKey(src.uri);
-          } catch {
-            continue;
-          }
-          if (seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          subpageUrls.push(src.uri);
-        }
-
-        const signal = activityCancellationSignal();
-        const pages: DeepExtractionPageInput[] = [];
+      return withActivityHeartbeat(DEEP_EXTRACTION_HEARTBEAT_MS, () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
         try {
-          const home = await fetchHomepage(args, accountKey, signal);
-          const homeText = compactWorkflowPageText(
-            home.modelText ?? home.text,
-            DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
-          ).text;
-          if (homeText.trim()) {
-            pages.push({
-              url: args.evidenceVersion === 1 ? home.url : args.website,
-              text: homeText,
-              forOfferings: true,
-              isHomepage: true,
-            });
-          }
-        } catch (error) {
-          if (
-            isExecutionControlError(error) ||
-            isHttpFirstFatalError(error) ||
-            signal?.aborted
-          ) {
-            throw error;
-          }
-          console.warn(
-            `[understanding-deep] retry homepage load failed: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
-          );
-        }
+          const siteAuth = websiteAuthority(args.website);
+          const loadedMeta = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+            const [profile, sources, latestFast] = await Promise.all([
+              tx.companyProfile.findUnique({
+                where: { id: args.companyId },
+                select: { industry: true, industryCode: true, summary: true, website: true },
+              }),
+              tx.knowledgeSource.findMany({
+                where: { companyId: args.companyId, type: 'website' },
+                orderBy: { createdAt: 'desc' },
+                select: { uri: true },
+                take: 40,
+              }),
+              tx.understandingStageRun.findFirst({
+                where: {
+                  workspaceId: args.workspaceId,
+                  companyId: args.companyId,
+                  stage: 'fast',
+                  state: 'completed',
+                },
+                orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+                select: { commandId: true, website: true },
+              }),
+            ]);
+            return { profile, sources, latestFast };
+          });
 
-        await runWithConcurrencyLimit(
-          subpageUrls,
-          DEEP_EXTRACTION_CONCURRENCY,
-          async (url) => {
+          const homeKey = sellerWebsiteUrlKey(args.website);
+          const subpageUrls: string[] = [];
+          const seenKeys = new Set<string>([homeKey]);
+          for (const src of loadedMeta.sources) {
+            if (subpageUrls.length >= MAX_UNDERSTANDING_SUBPAGES) break;
+            if (!src.uri || !belongsToSite(src.uri, siteAuth)) continue;
+            let key: string;
             try {
-              const crawled = await crawlViaBroker(
-                args.workspaceId,
-                args.companyId,
-                url,
-                accountKey,
-                true,
-                signal,
-                args.evidenceVersion,
-              );
-              const body = compactWorkflowPageText(
-                crawled.modelText ?? crawled.text,
-                DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
-              ).text;
-              if (!body.trim()) return;
-              pages.push({
-                url: crawled.url,
-                text: body,
-                forOfferings: isOfferingPage(crawled.url, args.website, isEligibleSellerOfferingUrl),
-              });
-            } catch (error) {
-              if (isExecutionControlError(error) || signal?.aborted) throw error;
-              console.warn(
-                `[understanding-deep] retry subpage load failed ${url}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
-              );
+              key = sellerWebsiteUrlKey(src.uri);
+            } catch {
+              continue;
             }
-          },
-        );
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            subpageUrls.push(src.uri);
+          }
 
-        if (pages.length === 0) {
-          throw ApplicationFailure.nonRetryable(
-            'The homepage has no admitted website content for deep retry',
-            'EMPTY_HOMEPAGE_CONTENT',
+          const pages: DeepExtractionPageInput[] = [];
+          try {
+            const home = await fetchHomepage(args, accountKey, signal);
+            const homeText = compactWorkflowPageText(
+              home.modelText ?? home.text,
+              DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+            ).text;
+            if (homeText.trim()) {
+              pages.push({
+                url: args.evidenceVersion === 1 ? home.url : args.website,
+                text: homeText,
+                forOfferings: true,
+                isHomepage: true,
+              });
+            }
+          } catch (error) {
+            if (
+              isExecutionControlError(error) ||
+              isHttpFirstFatalError(error) ||
+              signal?.aborted
+            ) {
+              throw error;
+            }
+            console.warn(
+              `[understanding-deep] retry homepage load failed: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+            );
+          }
+
+          await runWithConcurrencyLimit(
+            subpageUrls,
+            DEEP_EXTRACTION_CONCURRENCY,
+            async (url) => {
+              if (signal?.aborted) return;
+              try {
+                const crawled = await crawlViaBroker(
+                  args.workspaceId,
+                  args.companyId,
+                  url,
+                  accountKey,
+                  true,
+                  signal,
+                  args.evidenceVersion,
+                );
+                const body = compactWorkflowPageText(
+                  crawled.modelText ?? crawled.text,
+                  DEEP_PAGE_MODEL_TEXT_MAX_CHARS,
+                ).text;
+                if (!body.trim()) return;
+                pages.push({
+                  url: crawled.url,
+                  text: body,
+                  forOfferings: isOfferingPage(crawled.url, args.website, isEligibleSellerOfferingUrl),
+                });
+              } catch (error) {
+                if (isExecutionControlError(error) || signal?.aborted) throw error;
+                console.warn(
+                  `[understanding-deep] retry subpage load failed ${url}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+                );
+              }
+            },
           );
+
+          if (pages.length === 0) {
+            signal?.throwIfAborted();
+            throw ApplicationFailure.nonRetryable(
+              'The homepage has no admitted website content for deep retry',
+              'EMPTY_HOMEPAGE_CONTENT',
+            );
+          }
+
+          const needProfile =
+            !loadedMeta.profile?.industry?.trim() && !loadedMeta.profile?.industryCode?.trim()
+              ? true
+              : !loadedMeta.profile?.summary?.trim();
+          const fastCommandId =
+            loadedMeta.latestFast && matchesStageRunWebsite(loadedMeta.latestFast.website, args.website)
+              ? loadedMeta.latestFast.commandId
+              : undefined;
+
+          return {
+            pages,
+            needProfile,
+            ...(fastCommandId ? { fastCommandId } : {}),
+          };
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
         }
-
-        const needProfile =
-          !loadedMeta.profile?.industry?.trim() && !loadedMeta.profile?.industryCode?.trim()
-            ? true
-            : !loadedMeta.profile?.summary?.trim();
-        const fastCommandId =
-          loadedMeta.latestFast && matchesStageRunWebsite(loadedMeta.latestFast.website, args.website)
-            ? loadedMeta.latestFast.commandId
-            : undefined;
-
-        return {
-          pages,
-          needProfile,
-          ...(fastCommandId ? { fastCommandId } : {}),
-        };
       }));
     },
 
@@ -921,14 +945,38 @@ export function createUnderstandingActivities(deps: {
       pages: DeepExtractionPageInput[];
       needProfile?: boolean;
       guided?: boolean;
+      /** 软截止毫秒（缺省 185s）：到点后不再派发新子任务，已完成的页面正常返回。 */
+      softDeadlineMs?: number;
+      /** 硬返回毫秒（缺省 205s）：对仍在跑的慢页发子任务超时信号，避免活动被 startToClose 整体杀死。 */
+      hardReturnMs?: number;
     }): Promise<DeepWebsiteExtractionResult> {
       return withActivityHeartbeat(DEEP_EXTRACTION_HEARTBEAT_MS, () =>
         withCompanyAttempt(args, async (accountKey) => {
           const guided = args.guided !== false;
           const cancellation = activityCancellationSignal();
+          const softBudgetMs = Math.max(
+            50,
+            Math.min(
+              DEEP_EXTRACTION_SOFT_DEADLINE_MS,
+              args.softDeadlineMs ?? DEEP_EXTRACTION_SOFT_DEADLINE_MS,
+            ),
+          );
+          const hardBudgetMs = Math.max(
+            softBudgetMs + 50,
+            Math.min(
+              DEEP_EXTRACTION_HARD_RETURN_MS,
+              args.hardReturnMs ?? Math.max(softBudgetMs + 20_000, DEEP_EXTRACTION_HARD_RETURN_MS),
+            ),
+          );
+          const startedAt = Date.now();
+          const softCutoffAt = startedAt + softBudgetMs;
+          const softAbort = new AbortController();
+          const hardTimer = setTimeout(() => {
+            softAbort.abort(new DOMException('DEEP_EXTRACTION_SOFT_DEADLINE', 'TimeoutError'));
+          }, hardBudgetMs);
+
           const claimsContract = getTask('company_understanding.extract_claims', args.evidenceVersion);
           const offeringsContract = getTask('company_understanding.extract_offerings', args.evidenceVersion);
-          const profileContract = getTask('company_understanding.extract_profile', args.evidenceVersion);
 
           const claimPages: WebsiteClaimPage[] = [];
           const offeringPages: DeepReplacementOfferingPage[] = [];
@@ -944,6 +992,12 @@ export function createUnderstandingActivities(deps: {
             const trimmed = name?.trim();
             if (!trimmed) return;
             modelCounts.set(trimmed, (modelCounts.get(trimmed) ?? 0) + 1);
+          };
+
+          const subtaskSignal = (baseSignal: AbortSignal | undefined): AbortSignal => {
+            const signals: AbortSignal[] = [softAbort.signal];
+            if (baseSignal) signals.push(baseSignal);
+            return AbortSignal.any(signals);
           };
 
           type BatchTask = {
@@ -964,6 +1018,7 @@ export function createUnderstandingActivities(deps: {
                   undefined,
                   'deep',
                 );
+                const mergedSignal = subtaskSignal(signal);
                 const result = await executeSkillWithRuntime(
                   deps.skills ?? STATIC_SKILL_RESOLVER,
                   deps.gateway,
@@ -973,7 +1028,7 @@ export function createUnderstandingActivities(deps: {
                     prompt: buildWebsiteExtractionPrompt(page.text, true),
                     system: withUntrustedWebContentGuard(claimsContract?.description),
                     model,
-                    signal,
+                    signal: mergedSignal,
                     schema: claimsContract?.outputSchema ?? { required: ['claims'] },
                   },
                   {
@@ -986,7 +1041,7 @@ export function createUnderstandingActivities(deps: {
                     ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
                   },
                   { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
-                ).catch((error: unknown) => websiteModelFailure(error, signal, undefined));
+                ).catch((error: unknown) => websiteModelFailure(error, mergedSignal, undefined));
 
                 const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
                 if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
@@ -1031,6 +1086,7 @@ export function createUnderstandingActivities(deps: {
                     undefined,
                     'deep',
                   );
+                  const mergedSignal = subtaskSignal(signal);
                   const result = await executeSkillWithRuntime(
                     deps.skills ?? STATIC_SKILL_RESOLVER,
                     deps.gateway,
@@ -1040,7 +1096,7 @@ export function createUnderstandingActivities(deps: {
                       prompt: buildWebsiteExtractionPrompt(page.text, guided),
                       system: buildWebsiteOfferingSystem(offeringsContract?.description, guided),
                       model,
-                      signal,
+                      signal: mergedSignal,
                       schema: offeringsContract?.outputSchema ?? { required: ['offerings'] },
                     },
                     {
@@ -1053,7 +1109,7 @@ export function createUnderstandingActivities(deps: {
                       ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
                     },
                     { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
-                  ).catch((error: unknown) => websiteModelFailure(error, signal, undefined));
+                  ).catch((error: unknown) => websiteModelFailure(error, mergedSignal, undefined));
 
                   const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
                   if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
@@ -1073,10 +1129,10 @@ export function createUnderstandingActivities(deps: {
                   offeringPages.push({ url: page.url, offerings });
                   processedOfferingPageUrls.push(page.url);
                   recordAnsweredModel(
-                  result.model ||
-                    result.runtimeExecution?.gatewayResolvedModel ||
-                    result.runtimeExecution?.runtimeResolvedAlias,
-                );
+                    result.model ||
+                      result.runtimeExecution?.gatewayResolvedModel ||
+                      result.runtimeExecution?.runtimeResolvedAlias,
+                  );
                   succeededTasks += 1;
                 },
               });
@@ -1095,45 +1151,68 @@ export function createUnderstandingActivities(deps: {
                   },
                   accountKey,
                   true,
+                  softAbort.signal,
                 );
                 profile = extracted.profile;
-                recordAnsweredModel(extracted.model ?? profileContract?.model);
+                recordAnsweredModel(
+                  extracted.model ?? websiteUnderstandingDeepModel('company_understanding.extract_profile'),
+                );
                 succeededTasks += 1;
               },
             });
           }
 
-          await runWithConcurrencyLimit(
-            tasks,
-            DEEP_EXTRACTION_CONCURRENCY,
-            async (task) => {
-              if (cancellation?.aborted) {
-                throw cancellation.reason ?? new Error('DEEP_EXTRACTION_CANCELLED');
-              }
-              try {
-                await task.run();
-              } catch (error) {
-                if (
-                  isExecutionControlError(error) ||
-                  error instanceof SkillUnavailableError ||
-                  (error instanceof ApplicationFailure &&
-                    error.nonRetryable &&
-                    error.type?.startsWith('SKILL_')) ||
-                  cancellation?.aborted
-                ) {
-                  throw error;
+          try {
+            await runWithConcurrencyLimit(
+              tasks,
+              DEEP_EXTRACTION_CONCURRENCY,
+              async (task) => {
+                if (cancellation?.aborted) {
+                  throw cancellation.reason ?? new Error('DEEP_EXTRACTION_CANCELLED');
                 }
-                failedPageUrls.add(task.pageUrl);
-                firstTaskError ??= error;
-                console.warn(
-                  `[understanding-deep] page subtask failed ${task.pageUrl}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
-                );
-              }
-            },
-          );
+                // 超过软截止后不再派发新子任务，未处理页面记为 partialPages 并保留其首屏结果。
+                if (Date.now() >= softCutoffAt || softAbort.signal.aborted) {
+                  failedPageUrls.add(task.pageUrl);
+                  firstTaskError ??= ApplicationFailure.nonRetryable(
+                    'DEEP_EXTRACTION_SOFT_DEADLINE',
+                    'TimeoutError',
+                  );
+                  return;
+                }
+                try {
+                  await task.run();
+                } catch (error) {
+                  if (
+                    isExecutionControlError(error) ||
+                    error instanceof SkillUnavailableError ||
+                    (error instanceof ApplicationFailure &&
+                      error.nonRetryable &&
+                      error.type?.startsWith('SKILL_')) ||
+                    cancellation?.aborted
+                  ) {
+                    throw error;
+                  }
+                  failedPageUrls.add(task.pageUrl);
+                  firstTaskError ??= softAbort.signal.aborted
+                    ? ApplicationFailure.nonRetryable('DEEP_EXTRACTION_SOFT_DEADLINE', 'TimeoutError')
+                    : error;
+                  console.warn(
+                    `[understanding-deep] page subtask failed ${task.pageUrl}: ${scrubInlinePiiForWorkflowHistory(String(error)).slice(0, 160)}`,
+                  );
+                }
+              },
+            );
+          } finally {
+            clearTimeout(hardTimer);
+          }
 
-          if (succeededTasks === 0 && firstTaskError !== undefined) {
-            throw firstTaskError;
+          if (succeededTasks === 0) {
+            if (softAbort.signal.aborted || Date.now() >= softCutoffAt) {
+              throw ApplicationFailure.nonRetryable('DEEP_EXTRACTION_SOFT_DEADLINE', 'TimeoutError');
+            }
+            if (firstTaskError !== undefined) {
+              throw firstTaskError;
+            }
           }
 
           const rankedModels = [...modelCounts.entries()]
@@ -1142,7 +1221,7 @@ export function createUnderstandingActivities(deps: {
           const resolvedModel =
             rankedModels.length > 0
               ? rankedModels.join(',').slice(0, 120)
-              : (claimsContract?.model ?? 'unknown');
+              : websiteUnderstandingDeepModel('company_understanding.extract_claims');
 
           return {
             claimPages,
@@ -1254,7 +1333,7 @@ export function createUnderstandingActivities(deps: {
             commandId: args.commandId,
             website: profile.website,
             stage: 'deep',
-            cancelled: Boolean(args.cancelled || args.failure.errorType === 'CancelledFailure'),
+            cancelled: Boolean(args.cancelled),
             errorCode: label,
           });
         },
@@ -2169,7 +2248,13 @@ function websiteModelAttempt(
   }
 
   if (stage === 'deep') {
-    const model = contract?.model;
+    const model =
+      contract &&
+      (contract.id === 'company_understanding.extract_claims' ||
+        contract.id === 'company_understanding.extract_profile' ||
+        contract.id === 'company_understanding.extract_offerings')
+        ? websiteUnderstandingDeepModel(contract.id)
+        : contract?.model;
     if (deadlineAt !== undefined) {
       // 首屏阶段并发执行的 extract_profile（gpt-6.2-sol）：受首屏 48s 总截止时间约束，单次上限 35s，首尝试 20s。
       const remaining = Math.min(FAST_PROFILE_TOTAL_MS, websiteRemainingMs(deadlineAt));
@@ -2180,13 +2265,19 @@ function websiteModelAttempt(
         runtimeOptions: { primaryAttemptTimeoutMs: FAST_PROFILE_PRIMARY_ATTEMPT_MS },
       };
     }
-    // 后台深度批处理阶段：使用任务契约注册的 180s/125s（claims/offerings）或 120s/30s（profile）时限。
+    // 后台深度批处理阶段：独立官网深度时限 180s/125s（claims/offerings）或 120s/30s（profile）。
+    const deepPrimaryMs =
+      contract && contract.id in WEBSITE_UNDERSTANDING_DEEP_PRIMARY_TIMEOUT_MS
+        ? WEBSITE_UNDERSTANDING_DEEP_PRIMARY_TIMEOUT_MS[
+            contract.id as keyof typeof WEBSITE_UNDERSTANDING_DEEP_PRIMARY_TIMEOUT_MS
+          ]
+        : contract?.primaryAttemptTimeoutMs;
     const signal = withTaskTimeoutSignal(cancellation, contract?.timeoutMs ?? 180_000);
     return {
       model,
       signal,
-      ...(contract?.primaryAttemptTimeoutMs !== undefined
-        ? { runtimeOptions: { primaryAttemptTimeoutMs: contract.primaryAttemptTimeoutMs } }
+      ...(deepPrimaryMs !== undefined
+        ? { runtimeOptions: { primaryAttemptTimeoutMs: deepPrimaryMs } }
         : {}),
     };
   }
@@ -2224,7 +2315,14 @@ function websiteModelAttempt(
     ? LUNA_WEBSITE_PROFILE_ATTEMPT_MS
     : LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS;
   return remaining < primaryAttemptTimeoutMs + WEBSITE_MODEL_FALLBACK_RESERVE_MS
-    ? { model: fallback, signal, runtimeOptions: { initialFallbackIndex: 1 } }
+    ? {
+        model: fallback,
+        signal,
+        runtimeOptions: {
+          initialFallbackIndex: 1,
+          primaryAttemptTimeoutMs: LEGACY_WEBSITE_PRIMARY_ATTEMPT_MS,
+        },
+      }
     : { model, signal, runtimeOptions: { primaryAttemptTimeoutMs } };
 }
 

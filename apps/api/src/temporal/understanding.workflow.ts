@@ -7,6 +7,7 @@ import {
   isCancellation,
   patched,
   proxyActivities,
+  sleep,
 } from '@temporalio/workflow';
 import type {
   DeepExtractionPageInput,
@@ -73,15 +74,27 @@ const dbActs = proxyActivities<UnderstandingActivities>({
 });
 
 // 两段式后台深度抽取：单个批处理活动仅占租户 1 个并发槽，站内并发上限 4，每 10 秒心跳。
-// 覆盖 gpt-6.2-sol 单页峰值（实测 max 107.4s）与跨通道 claude-sonnet-5-5 兜底，最多 2 次尝试防 Worker 重启。
+// 活动内部在 185s 软截止不再派发新页、205s 回收已完成页，startToClose 220s 与软截止对齐，
+// scheduleToClose 240s 与工作流总预算对齐；最多 2 次尝试防 Worker 重启/早期瞬时失败。
 const deepModelActs = proxyActivities<UnderstandingActivities>({
-  startToCloseTimeout: '210 seconds',
-  scheduleToCloseTimeout: '270 seconds',
+  startToCloseTimeout: '220 seconds',
+  scheduleToCloseTimeout: '240 seconds',
   heartbeatTimeout: '30 seconds',
   retry: {
     maximumAttempts: 2,
     initialInterval: '5 seconds',
     backoffCoefficient: 2,
+  },
+});
+
+// 仅重试深度阶段（stage='deep'）装载历史页面专用预算：<= 60s（加上 240s 深度抽取 + 180s 落库 = 480s < 540s 看门狗）。
+const deepRetryCrawlActs = proxyActivities<UnderstandingActivities>({
+  startToCloseTimeout: '60 seconds',
+  scheduleToCloseTimeout: '75 seconds',
+  heartbeatTimeout: '30 seconds',
+  retry: {
+    maximumAttempts: 2,
+    initialInterval: '2 seconds',
   },
 });
 
@@ -103,6 +116,7 @@ export const TWO_STAGE_SOL_UNDERSTANDING_PATCH = 'understanding-two-stage-sol-v1
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
 const DEEP_EXTRACTION_MS = 240_000;
+const DEEP_RETRY_LOAD_MS = 60_000;
 const DEEP_PAGE_TEXT_MAX_CHARS = 12_000;
 const HOME_DRAFT_PATCH = 's2-home-checkpoint-v1';
 const checkpointActs = proxyActivities<UnderstandingActivities>({
@@ -139,6 +153,39 @@ function trimWorkflowDeepPageText(text: string, maxChars = DEEP_PAGE_TEXT_MAX_CH
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`;
 }
 
+/**
+ * 区分「工作流自身预算到点」与「外层工作流被取消」：
+ * 若仅本预算计时器触发（外层作用域未被取消），抛不可重试 TimeoutError（记为 failed，允许 stage='deep' 重试）；
+ * 仅当外层工作流本身被取消（如换站或新重试抢占）时才原样抛出 CancelledFailure（记为 cancelled）。
+ */
+async function runWithWorkflowBudget<T>(budgetMs: number, fn: () => Promise<T>): Promise<T> {
+  const outerScope = CancellationScope.current();
+  const workScope = new CancellationScope();
+  const timerScope = new CancellationScope();
+  let budgetExpired = false;
+  void timerScope.run(() => sleep(budgetMs)).then(
+    () => {
+      budgetExpired = true;
+      workScope.cancel();
+    },
+    () => {
+      /* 任务提前结束或外层取消时正常清理计时器 */
+    },
+  );
+  try {
+    return await workScope.run(fn);
+  } catch (error) {
+    if (budgetExpired && !outerScope.consideredCancelled) {
+      throw ApplicationFailure.nonRetryable('UNDERSTANDING_DEEP_BUDGET_TIMEOUT', 'TimeoutError');
+    }
+    throw error;
+  } finally {
+    if (!timerScope.consideredCancelled) {
+      timerScope.cancel();
+    }
+  }
+}
+
 async function runDeepUnderstandingStage(input: {
   authority: {
     workspaceId: string;
@@ -154,8 +201,9 @@ async function runDeepUnderstandingStage(input: {
   fastCommandId?: string;
 }): Promise<void> {
   let deepStage: UnderstandingStage = 'extract';
+  const outerScope = CancellationScope.current();
   try {
-    const extraction = await CancellationScope.withTimeout(DEEP_EXTRACTION_MS, () =>
+    const extraction = await runWithWorkflowBudget(DEEP_EXTRACTION_MS, () =>
       deepModelActs.runDeepWebsiteExtraction({
         ...input.authority,
         pages: input.pages,
@@ -182,12 +230,13 @@ async function runDeepUnderstandingStage(input: {
     if (!(deepError instanceof TemporalFailure) && !isCancellation(deepError)) {
       throw deepError;
     }
+    const workflowCancelled = outerScope.consideredCancelled && isCancellation(deepError);
     try {
       await CancellationScope.nonCancellable(() =>
         dbActs.recordDeepUnderstandingFailure({
           ...input.authority,
           failure: describeUnderstandingFailure(deepStage, deepError),
-          cancelled: isCancellation(deepError),
+          cancelled: workflowCancelled,
         }),
       );
     } catch {
@@ -214,15 +263,38 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     commandId: input.commandId,
   };
 
-  // 仅重试后台深度阶段（stage === 'deep'）：不把档案打回 ENRICHING，不重新探测全站导航，
+  // 仅重试后台深度阶段（stage === 'deep'）：受两段式开关控制，不把档案打回 ENRICHING，
+  // 装载页面（<=60s）+ 深度抽取（<=240s）+ 落库（<=180s）总计 <=480s < 540s 看门狗；
   // 失败只在 understanding_stage_run 记 deep=failed，原样保留首屏结果与 REVIEW/ACTIVE 状态。
   if (input.stage === 'deep') {
     patched(TWO_STAGE_SOL_UNDERSTANDING_PATCH);
     const mergeClaimsIntoOfferings = patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH);
     const deepAuthority = { workspaceId, companyId, website, ...command };
+    const outerScope = CancellationScope.current();
     let loadStage: UnderstandingStage = 'crawlPages';
     try {
-      const loaded = await crawlActs.loadPagesForDeepRetry(deepAuthority);
+      const twoStageEnabled = await dbActs.isTwoStageUnderstandingEnabled();
+      if (!twoStageEnabled) {
+        await CancellationScope.nonCancellable(() =>
+          dbActs.recordDeepUnderstandingFailure({
+            ...deepAuthority,
+            failure: {
+              stage: 'extract',
+              errorType: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
+              control: false,
+            },
+            cancelled: false,
+          }),
+        );
+        return;
+      }
+      const loadDeadlineAt = Date.now() + DEEP_RETRY_LOAD_MS;
+      const loaded = await runWithWorkflowBudget(DEEP_RETRY_LOAD_MS, () =>
+        deepRetryCrawlActs.loadPagesForDeepRetry({
+          ...deepAuthority,
+          deadlineAt: loadDeadlineAt,
+        }),
+      );
       loadStage = 'extract';
       await runDeepUnderstandingStage({
         authority: deepAuthority,
@@ -235,12 +307,13 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       if (!(deepError instanceof TemporalFailure) && !isCancellation(deepError)) {
         throw deepError;
       }
+      const workflowCancelled = outerScope.consideredCancelled && isCancellation(deepError);
       try {
         await CancellationScope.nonCancellable(() =>
           dbActs.recordDeepUnderstandingFailure({
             ...deepAuthority,
             failure: describeUnderstandingFailure(loadStage, deepError),
-            cancelled: isCancellation(deepError),
+            cancelled: workflowCancelled,
           }),
         );
       } catch {

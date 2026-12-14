@@ -27,6 +27,7 @@ import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-s
 import {
   cancelRunningUnderstandingStageRuns,
   FAST_OFFERING_SOURCE,
+  isUnderstandingTwoStageEnabled,
   lockCompanyProfile,
   normalizeWebsiteUrl,
   readLatestDeepStageRun,
@@ -583,8 +584,17 @@ export class CompanyService {
       const requestedNorm = normalizeWebsiteUrl(requestedWebsite);
       const isWebsiteChanged = Boolean(requestedWebsite && requestedNorm !== currentNorm);
 
-      // 1) 仅重试后台深度分析（stage === 'deep'）：不改档案状态，仅放行失败或超看门狗的同站深度轮次
+      // 1) 仅重试后台深度分析（stage === 'deep'）：受 UNDERSTANDING_TWO_STAGE_ENABLED 控制，
+      //    不改档案状态，仅放行失败或超看门狗的同站深度轮次
       if (requestedStage === 'deep') {
+        if (!isUnderstandingTwoStageEnabled()) {
+          throw new ConflictException({
+            error: {
+              code: 'UNDERSTANDING_DEEP_RETRY_NOT_ENABLED',
+              message: '两段式深度分析暂未开启，无法单独重试后台深度分析',
+            },
+          });
+        }
         if (isWebsiteChanged) {
           throw new ConflictException({
             error: {
