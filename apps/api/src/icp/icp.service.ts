@@ -181,7 +181,8 @@ export class IcpService {
         }
         const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, companyId, {}, 'icp');
         const claims = effectiveClaims.claims;
-        // E-179：尚无已核准事实时，读取待审（NEEDS_REVIEW）事实用于生成假设预览版画像；正式激活与执行仍需核准事实。
+        // E-179：尚无已核准事实时，读取非上传文档来源的待审（NEEDS_REVIEW）事实用于生成假设预览版画像；
+        // 与 E-180 市场候选预览一致，排除上传文档未审事实；正式激活与执行仍需核准事实。
         const now = new Date();
         const previewClaims =
           claims.length === 0
@@ -191,6 +192,7 @@ export class IcpService {
                   companyId,
                   status: 'NEEDS_REVIEW',
                   OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+                  documentClaimEvidence: { none: {} },
                 },
                 select: { id: true, type: true, statement: true, version: true },
                 orderBy: { createdAt: 'desc' },
@@ -370,6 +372,7 @@ export class IcpService {
           enabled: true,
           approved_claims_count: 0,
           preview_claim_count: scopedClaims.length,
+          preview_claim_ids: scopedClaims.map((claim) => claim.id),
           requires_approved_claims_for_execution: true,
           generated_at: new Date().toISOString(),
         },
@@ -475,10 +478,16 @@ export class IcpService {
   /**
    * Human Gate: promote to ACTIVE (PRD ICP state machine); emits ICPActivated.
    * E-179：激活执行前仍要求至少 1 条已核准企业事实（假设预览画像不能跳过核准直接激活执行）。
-   * E-259：默认（keepExistingActive 未显式传参）同企业不同产品的画像并行保留，只将同产品范围的旧 ACTIVE 置为 SUPERSEDED；
-   * 显式传 keepExistingActive=true 保留全部，false 替换全部。
+   * E-259：兼容 SaaS 现有「保留现有画像」勾选框（取消勾选时请求体省略字段）：
+   * - 省略或 keepExistingActive=false（且未传 replaceScope）维持原行为：替换同企业全部旧 ACTIVE 画像（replaceScope='all'）；
+   * - 显式传 replaceScope='same_product' 时，仅替换同产品范围旧 ACTIVE 画像，同企业不同产品并行保留；
+   * - 显式传 keepExistingActive=true 或 replaceScope='none' 时，保留全部现有 ACTIVE 画像。
    */
-  async activate(ctx: RequestContext, icpId: string, opts?: { keepExistingActive?: boolean }) {
+  async activate(
+    ctx: RequestContext,
+    icpId: string,
+    opts?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'same_product' | 'none' },
+  ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
@@ -496,13 +505,15 @@ export class IcpService {
           },
         });
       }
-      if (opts?.keepExistingActive === false) {
+      const replaceScope: 'all' | 'same_product' | 'none' =
+        opts?.replaceScope ?? (opts?.keepExistingActive === true ? 'none' : 'all');
+      if (replaceScope === 'all') {
         await tx.icpDefinition.updateMany({
           where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
           data: { status: 'SUPERSEDED' },
         });
-      } else if (opts?.keepExistingActive === undefined) {
-        // E-259：默认只替换同产品范围的旧 ACTIVE 画像；不同产品的画像默认并行。
+      } else if (replaceScope === 'same_product') {
+        // E-259：显式按同产品范围替换旧 ACTIVE 画像；同企业不同产品的画像并行保留。
         const activeSiblings = await tx.icpDefinition.findMany({
           where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
           select: { id: true, companyAttributes: true },

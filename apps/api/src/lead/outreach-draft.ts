@@ -134,9 +134,9 @@ function maxTimestampMs(dates: ReadonlyArray<Date | null | undefined>): number {
 }
 
 /**
- * E-184：基于草稿生成时间与引用事实键，确定性判定既有草稿是否因事实版本变化而过期。
- * 事实变化包括：引用的卖方 Claim 被撤销/过期/移除、有效 Claim 发生更新或新增、引用 Offering 移除或更新、
- * 或卖方档案 / ICP / 买家档案在草稿生成之后更新。
+ * E-184：基于草稿生成时间与写信实际引用的事实键（usedFacts），确定性判定既有草稿是否因事实版本变化而过期。
+ * 仅在草稿引用的卖方 Claim / Offering 被撤销、过期、移出产品范围，或其版本/更新时间晚于草稿生成时间时判过期；
+ * 买方公司记录（canonical_company）、ICP 或未引用事实/产品的其他更新不触发过期。
  */
 export function evaluateOutreachDraftStaleness(
   draft: {
@@ -144,9 +144,6 @@ export function evaluateOutreachDraftStaleness(
     readonly usedFacts: unknown;
   },
   current: {
-    readonly sellerUpdatedAt?: Date | null;
-    readonly icpUpdatedAt?: Date | null;
-    readonly buyerUpdatedAt?: Date | null;
     readonly claims: ReadonlyArray<{
       readonly id: string;
       readonly updatedAt?: Date | null;
@@ -167,47 +164,40 @@ export function evaluateOutreachDraftStaleness(
     : [];
 
   const reasons: string[] = [];
-  const currentClaimIds = new Set(current.claims.map((c) => c.id));
-  const currentOfferingIds = new Set(current.offerings.map((o) => o.id));
+  const claimsById = new Map(current.claims.map((c) => [c.id, c]));
+  const offeringsById = new Map(current.offerings.map((o) => [o.id, o]));
+
+  let claimRevoked = false;
+  let claimUpdated = false;
+  let offeringRemoved = false;
+  let offeringUpdated = false;
 
   for (const key of usedFacts) {
     if (key.startsWith('seller.claim:')) {
       const claimId = key.slice('seller.claim:'.length).trim();
-      if (claimId && !currentClaimIds.has(claimId)) {
-        reasons.push('referenced_claim_changed_or_revoked');
-        break;
+      if (!claimId) continue;
+      const matched = claimsById.get(claimId);
+      if (!matched) {
+        claimRevoked = true;
+      } else if (maxTimestampMs([matched.updatedAt, matched.verifiedAt]) > draftMs) {
+        claimUpdated = true;
       }
-    }
-  }
-  for (const key of usedFacts) {
-    if (key.startsWith('seller.offering:')) {
+    } else if (key.startsWith('seller.offering:')) {
       const offeringId = key.slice('seller.offering:'.length).trim();
-      if (offeringId && !currentOfferingIds.has(offeringId)) {
-        reasons.push('referenced_offering_changed_or_removed');
-        break;
+      if (!offeringId) continue;
+      const matched = offeringsById.get(offeringId);
+      if (!matched) {
+        offeringRemoved = true;
+      } else if (maxTimestampMs([matched.updatedAt]) > draftMs) {
+        offeringUpdated = true;
       }
     }
   }
 
-  const latestClaimMs = maxTimestampMs(
-    current.claims.flatMap((c) => [c.updatedAt, c.verifiedAt, c.createdAt]),
-  );
-  if (latestClaimMs > draftMs) reasons.push('seller_claims_updated');
-
-  const latestOfferingMs = maxTimestampMs(
-    current.offerings.flatMap((o) => [o.updatedAt, o.createdAt]),
-  );
-  if (latestOfferingMs > draftMs) reasons.push('seller_offerings_updated');
-
-  if (current.sellerUpdatedAt && current.sellerUpdatedAt.getTime() > draftMs) {
-    reasons.push('seller_profile_updated');
-  }
-  if (current.icpUpdatedAt && current.icpUpdatedAt.getTime() > draftMs) {
-    reasons.push('icp_updated');
-  }
-  if (current.buyerUpdatedAt && current.buyerUpdatedAt.getTime() > draftMs) {
-    reasons.push('buyer_profile_updated');
-  }
+  if (claimRevoked) reasons.push('referenced_claim_changed_or_revoked');
+  if (claimUpdated) reasons.push('referenced_claim_updated');
+  if (offeringRemoved) reasons.push('referenced_offering_changed_or_removed');
+  if (offeringUpdated) reasons.push('referenced_offering_updated');
 
   return { stale: reasons.length > 0, reasons };
 }

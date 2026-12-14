@@ -152,7 +152,7 @@
     },
     "icp.design": {
       "promptVersion": "prompt-v3",
-      "promptTemplateHash": "6e89a5bb5df8dc0a84874b8faa8c9c1bc3904b5a077286c9938c2cff2ce64ad4",
+      "promptTemplateHash": "0230c1489f764bc430f4fb7a1b7d3f922503f35e26b0a7360bacd9576631e905",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",

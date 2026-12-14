@@ -49,14 +49,15 @@ export const EXPLICIT_POSITIVE_OUTREACH_EVENTS: ReadonlySet<string> = new Set([
   'repeat_order',
 ]);
 
-/** 有证据的明确负向外联结果（E-280 人工参考）。 */
+/**
+ * 有证据的明确负向外联结果（E-280 人工参考）。
+ * 退信（bounce_invalid_address / bounce_policy）反映地址或投递策略问题而非买家意向，不归入负向画像反馈。
+ */
 export const EXPLICIT_NEGATIVE_OUTREACH_EVENTS: ReadonlySet<string> = new Set([
   'unsubscribed',
   'complaint',
   'inquiry_rejected',
   'lost',
-  'bounce_invalid_address',
-  'bounce_policy',
 ]);
 
 export function classifyOutreachFeedbackSentiment(

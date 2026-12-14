@@ -157,12 +157,15 @@ export class OutreachDraftService {
       offerings: loaded.offerings,
     });
     if (loaded.latestDraft) {
+      const scopedClaimIds = preparedSeller.scoped.ok
+        ? new Set(preparedSeller.scoped.claims.map((c) => c.id))
+        : new Set<string>();
+      const scopedOfferingIds = preparedSeller.scoped.ok
+        ? new Set(preparedSeller.scoped.offerings.map((o) => o.id))
+        : new Set<string>();
       const staleness = evaluateOutreachDraftStaleness(loaded.latestDraft, {
-        sellerUpdatedAt: loaded.seller.updatedAt,
-        icpUpdatedAt: loaded.icp.updatedAt,
-        buyerUpdatedAt: loaded.buyer.updatedAt,
-        claims: loaded.claims,
-        offerings: preparedSeller.scoped.ok ? preparedSeller.scoped.offerings : loaded.offerings,
+        claims: loaded.claims.filter((c) => scopedClaimIds.has(c.id)),
+        offerings: loaded.offerings.filter((o) => scopedOfferingIds.has(o.id)),
       });
       if (!staleness.stale) {
         return toRow(loaded.latestDraft, { stale: false, superseded: false });
@@ -682,18 +685,14 @@ export class OutreachDraftService {
     const now = new Date();
     const icp = await tx.icpDefinition.findUnique({
       where: { id: lead.icpId },
-      select: { id: true, companyId: true, version: true, companyAttributes: true, updatedAt: true },
+      select: { id: true, companyId: true, version: true, companyAttributes: true },
     });
     const seller = icp
       ? await tx.companyProfile.findUnique({
           where: { id: icp.companyId },
-          select: { id: true, name: true, website: true, summary: true, updatedAt: true },
+          select: { id: true, name: true, website: true, summary: true },
         })
       : null;
-    const buyer = await tx.canonicalCompany.findUnique({
-      where: { id: lead.canonicalCompanyId },
-      select: { updatedAt: true },
-    });
     const claims = seller
       ? await tx.claim.findMany({
           where: {
@@ -713,16 +712,19 @@ export class OutreachDraftService {
           take: 200,
         })
       : [];
-    const scopedOfferings =
+    const prepared =
       seller && icp
         ? prepareScopedSellerOutreachFacts({ seller, icp, claims, offerings })
         : null;
+    const scopedClaimIds = prepared?.scoped.ok
+      ? new Set(prepared.scoped.claims.map((c) => c.id))
+      : new Set<string>();
+    const scopedOfferingIds = prepared?.scoped.ok
+      ? new Set(prepared.scoped.offerings.map((o) => o.id))
+      : new Set<string>();
     return evaluateOutreachDraftStaleness(draft, {
-      sellerUpdatedAt: seller?.updatedAt ?? null,
-      icpUpdatedAt: icp?.updatedAt ?? null,
-      buyerUpdatedAt: buyer?.updatedAt ?? null,
-      claims,
-      offerings: scopedOfferings?.scoped.ok ? scopedOfferings.scoped.offerings : offerings,
+      claims: claims.filter((c) => scopedClaimIds.has(c.id)),
+      offerings: offerings.filter((o) => scopedOfferingIds.has(o.id)),
     });
   }
 }

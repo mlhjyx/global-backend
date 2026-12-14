@@ -8408,7 +8408,7 @@
             "bearer": []
           }
         ],
-        "summary": "激活 ICP（→ ACTIVE；默认同企业不同产品并行，同产品旧 ACTIVE → SUPERSEDED；keepExistingActive 可显式覆盖），发 ICPActivated 事件",
+        "summary": "激活 ICP（→ ACTIVE；空参或 keepExistingActive=false 保持整体替换，传 replaceScope=same_product 仅替换同产品并允许不同产品并行，keepExistingActive=true/replaceScope=none 保留全部），发 ICPActivated 事件",
         "tags": [
           "ICP"
         ],
@@ -28285,7 +28285,16 @@
           "keepExistingActive": {
             "type": "boolean",
             "default": false,
-            "description": "为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；默认 false 保持旧单活语义。"
+            "description": "为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；未传或 false（且未传 replaceScope）时保持旧单活整体替换语义。"
+          },
+          "replaceScope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "same_product",
+              "none"
+            ],
+            "description": "显式指定激活时的旧画像替换范围：all=替换同公司全部已激活 ICP；same_product=仅替换同产品范围旧 ICP、不同产品并行保留（E-259）；none=全部保留。未传时沿用 keepExistingActive 语义。"
           }
         }
       },
