@@ -42,6 +42,17 @@ export function resolveDeepUnderstandingWatchdogMs(
   return Math.min(MAX_DEEP_WATCHDOG_MS, Math.max(MIN_DEEP_WATCHDOG_MS, Math.trunc(parsed)));
 }
 
+/**
+ * 卖家官网两段式建档开关（默认关闭，待 SaaS 页面上线后由主控开启）。
+ * 仅在 Activity 内读取并作为结果记入 Temporal 历史，确保工作流重放确定性。
+ */
+export function isUnderstandingTwoStageEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.UNDERSTANDING_TWO_STAGE_ENABLED?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
+}
+
 export const SUPERSEDED_OFFERINGS_MAX_ITEMS = 32;
 export const SUPERSEDED_OFFERING_EVIDENCE_MAX_CHARS = 240;
 export const DEEP_UNDERSTANDING_SUPERSEDED_METHOD = 'superseded_by_deep_understanding';

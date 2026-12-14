@@ -1,6 +1,6 @@
 # 模型任务登记与改动规则
 
-[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 21 个注册任务及 48 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
+[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 21 个注册任务及 53 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
 
 ## 新增或修改
 
@@ -40,6 +40,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 
 | 变更 | 涉及任务与版本 | 路由与档位 | 验证与回退 |
 | --- | --- | --- | --- |
+| 卖家官网两段式建档编排与路由（B1-7 PR-E2） | `company_understanding.extract_claims` / `extract_profile` / `extract_offerings` 提示词内容未改，沿用 `prompt-v3`；主注册项与调用明细 id=1–3 如实保留开关默认关闭时的单段路由（跟随 `MODEL_ACQUISITION_MODEL`，18s 首尝试），另行登记开关开启后的 5 条调用明细：首屏快抽 id=49–50（`route: "stage-fast"`）与后台深度及首屏简介 id=51–53（`route: "stage-deep"`）。工作流在最新分支末尾挂补丁 `understanding-two-stage-sol-v1`，开关 `UNDERSTANDING_TWO_STAGE_ENABLED` 在活动内读取并记入历史，代码默认关闭。 | 开关关闭（默认）：沿用原单段路由（`MODEL_ACQUISITION_MODEL`，线上为 `gpt-6-luna`）及原 18s 首尝试与 luna 预判跳过（含直跳 flash 分支显式保留 18s 首尝试）。开启两段式后：改用独立常量 `WEBSITE_UNDERSTANDING_MODEL`（默认 `gpt-6.2-sol`，可由 `MODEL_WEBSITE_UNDERSTANDING_MODEL` 覆盖，开兜底时备 `claude-sonnet-5-5`）与 `WEBSITE_UNDERSTANDING_FAST_MODEL`（默认 `deepseek-flash`，可由 `MODEL_WEBSITE_UNDERSTANDING_FAST_MODEL` 覆盖），不受 `MODEL_ACQUISITION_MODEL` 影响；首屏简介走 `gpt-6.2-sol`（20s/35s），首屏产品与事实走 `deepseek-flash`（22s/44s），后台深度单槽批处理（站内并发 4、每 10s 心跳、185s 软截止停止派新页、205s 硬返回已完成页、活动上限 220s/240s、工作流总限 240s）三任务全走 `gpt-6.2-sol`（facts/offerings 125s/180s，profile 30s/120s），且仅重试深度路径（`stage='deep'`）受开关控制并有 60s 装载总预算（总计 <=480s < 540s 看门狗）。 | 已见 12 家（60 页）B1-1 `deepseek_flash` 首屏 + `gpt_6_2_sol` 终稿全流程真库回放（含库内终态产品召回评分）、题包外 23 条反例 0/23 误并、真实超时路径记 `failed` 且可重试、开关关闭态官网回放与 main 一致、全代 Temporal 历史确定性重放、一次性 PG16 真库验证及 `check-model-task-registry.mjs` 全部通过。回退只需置 `UNDERSTANDING_TWO_STAGE_ENABLED=off`（或保持默认关闭），等待在途后台任务排空即可。 |
 | 网页证据块短型号行保留台账同步（#1429） | `company_understanding.extract_claims` / `extract_profile` / `extract_offerings` 由 `prompt-v2` 升为 `prompt-v3`；`discovery.classify_trade_role` 由 `prompt-v4` 升为 `prompt-v5`；`discovery.quick_judge` 由 `prompt-v2` 升为 `prompt-v3`；`discovery.qualify_fit` 由 `prompt-v3` 升为 `prompt-v4`，同步 12 条调用明细与模板哈希。起因是 #1429 修改了 `apps/api/src/adapters/page-evidence-blocks.ts`（在产品页保留短于 8 字符的字母数字型号编码与短型号标题），触发依赖该文件的 6 个任务指纹变化。系统/用户提示词正文未改；当前生产 `global-api` 未设置 `EVIDENCE_BLOCKS_VERSION`（证据块 v1 默认关闭），这 6 个任务运行时不调用 `extractPageEvidenceBlocks`，实际发送的提示词不变，且 `getTask` 会将这 6 个任务的 `promptVersion` 统一回落到 `prompt-v1`，24 小时结果缓存（`llm_extraction_cache`）键不变、不会引发缓存失效。仅在开启 `EVIDENCE_BLOCKS_VERSION=1`（或建档命令锁定 `websiteEvidenceVersion=1`）时才会走新版证据块并按新 `promptVersion` 切换 24 小时缓存键（旧版缓存自然跳过不再复用，到期清理）。 | 默认模型、路由和推理档位均不变 | 运行 `check-model-task-registry.mjs`（对照 `origin/main` 与 `b49fa63a1`）、API 编译与改动文件 ESLint 均通过。回退可撤销本提交（若连同恢复短型号行逻辑，需同步回退 #1429 对 `page-evidence-blocks.ts` 的改动）。 |
 | 结构化任务跨通道兜底 | 市场候选、画像、资格判断、查询计划与 Campaign 计划沿用原提示版本。 | 开启兜底时，gpt-6.2-sol 的通用备用仅保留 claude-sonnet-5-5。联网搜索沿用原链，视觉及任务特例不变。 | 模拟主模型 429，真实网关回放合成资格与画像各 3 条，Schema 通过从 0/6 到 6/6。Fable 5.2 的 Chat 请求被拒，Messages 试跑有超时。回退可撤销本提交。 |
 | 标准码首选模型 | taxonomy.normalize 沿用 prompt-v4，首选 gpt-6.2-sol。任务级覆盖优先使用 MODEL_ACQUISITION_TASK_MODELS，其次为 MODEL_TAXONOMY_NORMALIZE_MODEL。 | 允许跨通道且开启兜底时，该任务的 gpt-6.2-sol 只使用 deepseek-flash 备用，优先于按模型设置的通用列表。原生发现操作作用域和平台出网围栏沿用现有限制。 | 固定生产词表回放中，可答正确从 65/83 提升到 82/83，应空误选均为 5/103。回退可将本任务首选覆盖为 deepseek-flash 或撤销本次合并。 |
@@ -74,7 +75,7 @@ Harrier 在共享库对满足既有产品条件的候选排序。产品仅有上
 
 | 数据类别 | 对应明细 | 执行去向 |
 | --- | --- | --- |
-| 卖方公司资料与业务策略 | 1–4、6–13、29、31、48 | 模型网关。结构化修复沿用父任务路由。 |
+| 卖方公司资料与业务策略 | 1–4、6–13、29、31、48–53 | 模型网关。结构化修复沿用父任务路由。 |
 | 卖方私有文件与整页图片 | 5、39–41 | 图像分析经模型网关。文档解析使用 Docling，源码默认走本地端点。 |
 | 买方公司资料与公开整页 | 14–26、31、42–44 | 文本任务经模型网关，探索轮的搜索工具由 ToolBroker 调用，公开 PDF 经 Docling。 |
 | 具名联系人与个人数据 | 27、28、31、45、46 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45、46 固定关闭结果缓存（`cacheable=false`），分别由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 与 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 控制。 |

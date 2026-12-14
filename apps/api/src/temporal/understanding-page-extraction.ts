@@ -31,6 +31,8 @@ interface PageProgress {
 
 interface WebsitePageExtraction {
   partial: boolean;
+  partialPages: number;
+  homeUrl: string;
   profile?: WebsiteProfile;
   pages: CrawledPage[];
   claims: Parameters<UnderstandingActivities['persistClaims']>[0]['pages'];
@@ -61,14 +63,23 @@ function skillUnavailable(error: unknown): boolean {
 }
 
 export async function extractWebsitePages(input: {
-  website: UnderstandingWorkflowInput;
+  website: Omit<UnderstandingWorkflowInput, 'stage'> & { evidenceVersion?: 1 };
   deadlineAt: number;
   activities: UnderstandingActivities;
   selectSubpages: UnderstandingActivities['selectWebsiteSubpages'];
   setStage: (stage: UnderstandingStage) => void;
   saveHomepage?: (page: CrawledPage) => Promise<boolean>;
+  twoStageFast?: boolean;
 }): Promise<WebsitePageExtraction> {
-  const { website: authority, deadlineAt, activities, selectSubpages, setStage, saveHomepage } = input;
+  const {
+    website: authority,
+    deadlineAt,
+    activities,
+    selectSubpages,
+    setStage,
+    saveHomepage,
+    twoStageFast = false,
+  } = input;
   const website = authority.website;
   const workflowScope = CancellationScope.current();
   const remaining = deadlineAt - Date.now();
@@ -112,7 +123,11 @@ export async function extractWebsitePages(input: {
       return;
     }
     const claims = capture('extract', () => activities.extractClaims({
-      ...authority, deadlineAt, text: page.modelText ?? page.text, sourceUrl: page.url,
+      ...authority,
+      deadlineAt,
+      text: page.modelText ?? page.text,
+      sourceUrl: page.url,
+      ...(twoStageFast ? { stage: 'fast' as const } : {}),
     }), result === home).then((value) => { result.claims = value; });
     const offerings = async () => {
       if (result !== home && !page.productRole) return;
@@ -137,7 +152,12 @@ export async function extractWebsitePages(input: {
         return;
       }
       result.offerings = await capture('extract', () => activities.extractOfferings({
-        ...authority, deadlineAt, text: source.modelText ?? source.text, sourceUrl: source.url, guided: true,
+        ...authority,
+        deadlineAt,
+        text: source.modelText ?? source.text,
+        sourceUrl: source.url,
+        guided: true,
+        ...(twoStageFast ? { stage: 'fast' as const } : {}),
       }), result === home);
     };
     await Promise.all([claims, offerings()]);
@@ -167,7 +187,10 @@ export async function extractWebsitePages(input: {
     setStage('extract');
     const homepage = analyze(home, page, false);
     const profileWork = page.modelText === '' ? Promise.resolve() : capture('extractProfile', () => activities.extractWebsiteProfile({
-      ...authority, deadlineAt, text: page.modelText ?? page.text,
+      ...authority,
+      deadlineAt,
+      text: page.modelText ?? page.text,
+      ...(twoStageFast ? { stage: 'deep' as const } : {}),
     }), true).then((value) => { profile = value; });
 
     const collectSubpages = async () => {
@@ -244,8 +267,15 @@ export async function extractWebsitePages(input: {
     setStage(home.page ? 'extract' : 'crawlWebsite');
     throw firstHomeFailure ?? understandingTimeout();
   }
+  const partialPages = pages.filter((entry) => {
+    if (!entry.page) return true;
+    const expectsOfferings = entry === home || Boolean(entry.page.productRole);
+    return !entry.claims || (expectsOfferings && !entry.offerings);
+  }).length;
   return {
     partial,
+    partialPages,
+    homeUrl: (home.rendered ?? home.page)?.url ?? website,
     ...(saveHomepage ? { progress: [...progress].map(([key, { page, rendered }]): WebsiteProgressPage => {
       const result = rendered ?? page;
       return { url: scheduledUrls.get(key) ?? website, status: result ?
