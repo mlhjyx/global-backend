@@ -969,7 +969,13 @@ export function createUnderstandingActivities(deps: {
         return {
           offerings: fromModel.flatMap(offering => {
             const span = resolveWebsiteOfferingEvidence(offering, args.text, siteContext);
-            return span ? [{ ...offering, evidence: span.combinedQuote ?? span.rawQuote }] : [];
+            return span
+              ? [{
+                  ...offering,
+                  ...(span.sanitizedAttributes !== undefined ? { attributes: span.sanitizedAttributes } : {}),
+                  evidence: span.combinedQuote ?? span.rawQuote,
+                }]
+              : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };

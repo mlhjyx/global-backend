@@ -189,7 +189,7 @@ function offeringAlreadyCoversSpec(offering: ExtractedWebsiteOffering, rawQuote:
 
 function appendAttributeEntry(
   attributes: Record<string, unknown> | undefined,
-  key: 'params' | 'certifications',
+  key: 'params' | 'certifications' | 'features',
   value: string,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = isPlainRecord(attributes) ? { ...attributes } : {};
@@ -262,6 +262,9 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
   const isCert = claim.type === 'certification';
   if (isCert) {
     if (!CERTIFICATION_STANDARD_RE.test(rawQuote)) return false;
+    if (/\b(?:data\s+dossier|documentation\s+packages?|document\s+packages?|regulatory\s+documentation)\b/iu.test(rawQuote)) {
+      return false;
+    }
   } else {
     const qs: NormalizedQuantity[] = extractQuantities(rawQuote);
     if (qs.length === 0 && !TECHNICAL_SPEC_HINT_RE.test(rawQuote)) return false;
@@ -289,6 +292,7 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
     }
     offerings[idx] = {
       ...candidate,
+      ...(verified.sanitizedAttributes !== undefined ? { attributes: verified.sanitizedAttributes } : {}),
       evidence: verified.combinedQuote ?? verified.rawQuote,
     };
     return true;
@@ -357,10 +361,13 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
 }
 
 const CONCRETE_EQUIPMENT_NOUN_RE =
-  /(?<![\p{L}\d])(?:(?:plate\s+)?heat\s+exchangers?|separators?|decanters?|evaporators?|pumps?|control\s+systems?|controllers?|indexers?|mixers?|homogenisers?|homogenizers?|gearboxes?|compressors?|valves?|filters?|chillers?|dryers?|grinders?|lathes?|presses?|sensors?|motors?|boilers?|turbines?|conveyors?|robots?|actuators?|grippers?|chucks?|spindles?|programmiersystem|steuerung|fertigungssystem(?:e)?|achssystem(?:e)?|standardachsen|linearachsen?|linienportale?|raumportale?|werkzeugwechsler|maschinen?|federmaschinen?|komplettl[öo]sung|end\s+of\s+arm\s+toolings?|simulation\s+des\s+[\p{L}-]+|rectificadoras?|centros?\s+de\s+mecanizado|lavadoras?|secadoras?|plegadoras?|planchadoras?|t[úu]nel(?:es)?\s+de\s+lavado|tornos?|mandrinadoras?|macchine(?:\s+automatiche)?|sistemi\s+di\s+[\p{L}\s&]{3,36}|incartatrici|forni|presse|machines?(?:\s+[àa]\s+[\p{L}-]+)?|[ée]quipements?\s+de\s+proc[ée]d[ée]|lignes?\s+de\s+production|s[ée]cateurs?|plateformes?\s+num[ée]riques?)(?![\p{L}\d])|(?:混合机|搅拌机|齿轮箱|减速机|换热器|分离机|蒸发器|控制系统|控制器|磨床|加工中心|洗衣机|折叠机|机器|生产线|传感器|执行器|夹爪|弹簧机|编程系统)/iu;
+  /(?<![\p{L}\d])(?:(?:plate\s+)?heat\s+exchangers?|separators?|decanters?|evaporators?|pumps?|control\s+systems?|controllers?|indexers?|mixers?|homogenisers?|homogenizers?|gearboxes?|compressors?|valves?|filters?|chillers?|dryers?|grinders?|lathes?|presses?|sensors?|motors?|boilers?|turbines?|conveyors?|robots?|actuators?|grippers?|chucks?|spindles?|programmiersystem|steuerung|fertigungssystem(?:e)?|achssystem(?:e)?|standardachsen|linearachsen?|linienportale?|raumportale?|werkzeugwechsler|federmaschinen?|komplettl[öo]sung|end\s+of\s+arm\s+toolings?|rectificadoras?|centros?\s+de\s+mecanizado|lavadoras?|secadoras?|plegadoras?|planchadoras?|t[úu]nel(?:es)?\s+de\s+lavado|tornos?|mandrinadoras?|macchine\s+automatiche|sistemi\s+di\s+[\p{L}\s&]{3,36}|incartatrici|forni|presse|machines?\s+[àa]\s+[\p{L}-]+|s[ée]cateurs?|plateformes?\s+num[ée]riques?)(?![\p{L}\d])|(?:混合机|搅拌机|齿轮箱|减速机|换热器|分离机|蒸发器|控制系统|控制器|磨床|加工中心|洗衣机|折叠机|传感器|执行器|夹爪|弹簧机|编程系统)/iu;
+
+const BARE_GENERIC_OFFERING_NOUN_RE =
+  /^(?:machines?|equipment|products?|systems?|solutions?|lines?|production\s+lines?|process\s+equipment|installations?|maschinen?|anlagen?|produkte?|systeme?|l[öo]sungen?|macchine|impianti|prodotti|sistemi|soluzioni|[ée]quipements?(?:\s+de\s+proc[ée]d[ée])?|lignes?\s+de\s+production|produits?|syst[èe]mes?|m[áa]quinas?|equipos?|l[íi]neas?\s+de\s+producci[óo]n|productos?|sistemas?|机器|设备|产品|系统|生产线)$/iu;
 
 const PORTFOLIO_LIST_RE =
-  /(?:(?:portfolio|range|lineup|selection)\s+of\b[^:.;!?]{0,50}\b(?:equipment|products?|machines?|systems?|solutions?)\s+includes|(?:gama|oferta)\s+(?:de\s+[^:.;!?]{0,40}\s+)?incluye|(?:gamma|offerta)\s+(?:di\s+[^:.;!?]{0,40}\s+)?comprende|conception\s+des\s+installations\s*\()\s*([^.;!?()]{6,180})/iu;
+  /(?:(?:portfolio|range|lineup|selection)\s+of\b[^:.;!?]{0,50}\b(?:equipment|products?|machines?|systems?|solutions?)\s+includes|(?:gama|oferta)\s+(?:de\s+[^:.;!?]{0,40}\s+)?incluye|(?:gamma|offerta)\s+(?:di\s+[^:.;!?]{0,40}\s+)?comprende)\s*([^.;!?()]{6,180})/iu;
 
 const NAMED_SOFTWARE_OR_SYSTEM_RE =
   /(?<![\p{L}\d])((?:Programmiersystem|Steuerung|Software|Platform|Plattform|System|Tool)\s+[A-Z][A-Za-z0-9.+-]{1,12}(?:\s+\d+(?:\.\d+)+)?(?:\s+[A-Z][A-Za-z0-9®+-]{2,20}){0,2}|[a-z]{3,14}\s*®\s*(?:select|\d+[A-Za-z0-9]*))(?![\p{L}\d])/u;
@@ -369,10 +376,15 @@ const SUPPLY_VERB_OFFERING_RE =
   /(?<![\p{L}\d])(?:we\s+can\s+supply|we\s+(?:supply|manufacture|offer|produce|build)|vanta(?:\s+infatti)?\s+un['’]ampia\s+gamma\s+di|ofrece(?:mos)?(?:\s+una\s+amplia\s+gama\s+de)?)\s+([^.!?;]{10,160})/iu;
 
 const LEADING_CONCRETE_SUBJECT_RE =
-  /^(?:Unsere\s+|Our\s+|Nos\s+|Nuestras?\s+|Le\s+nostre\s+)?((?:Standardachsen|Simulation\s+des\s+[\p{L}-]{4,32}|Komplettl[öo]sung\s+inkl\.\s+[^.!?;]{10,145}|Rectificadora\s+[^.!?;]{8,95}|Macchine\s+(?:automatiche\s+)?per\s+[^.!?;]{6,95}|Sistemi\s+di\s+[^.!?;]{6,80}|Universelles?\s+Fertigungssystem\s+[^.!?;]{6,115}))/iu;
+  /^(?:Unsere\s+|Our\s+|Nos\s+|Nuestras?\s+|Le\s+nostre\s+)?((?:Standardachsen|Komplettl[öo]sung\s+inkl\.\s+[^.!?;]{10,145}|Rectificadora\s+[^.!?;]{8,95}|Macchine\s+(?:automatiche\s+)?per\s+[^.!?;]{6,95}|Sistemi\s+di\s+[^.!?;]{6,80}|Universelles?\s+Fertigungssystem\s+[^.!?;]{6,115}))/iu;
 
 const CAPITALIZED_SYSTEM_LINE_RE =
   /(?<![\p{L}\d])((?:Sistemi\s+di\s+[A-Z][\p{L}]{3,}(?:\s*(?:&|e|ed|di)\s*[A-Z][\p{L}]{3,}){1,3}|[A-Z][\p{L}]{3,}(?:\s*(?:&|and)\s*[A-Z][\p{L}]{3,}){1,2}\s+Systems?))(?![\p{L}\d])/u;
+
+const MACHINE_FEATURE_CLAIM_RE =
+  /\b(?:simulation|kollisionskontrolle|collision\s+(?:check|control|detection)|geometrische\s+programmierung|diagnostic(?:s|a)?|predictive\s+maintenance|process\s+monitoring|proze[ßs]s?[üu]berwachung)\b/iu;
+
+const FUNCTIONAL_QUALIFIER_PREP_RE = /\b(?:for|with|para|per|f[üu]r|pour|mit|con|avec)\b/iu;
 
 const TRAILING_DANGLING_WORD_RE = /\s+(?:f[üu]r|bis|und|oder|mit|von|zu|de|del|di|da|per|para|con|et|ou|y|e|a|o|for|of|to|with|and|or|in|on|the|a|an)$/iu;
 
@@ -386,11 +398,12 @@ function cleanCandidateName(raw: string): string {
     .replace(/\s+/gu, ' ')
     .trim();
   if (name.length > 95) {
-    const clauseCut = name.slice(0, 95).replace(/\s+(?:bis\s+hin\s+zu\b.*|varie\s+tipologie\b.*|,[^,]*)$/iu, '').trim();
-    if (clauseCut.length >= 16) {
+    const prefix = name.slice(0, 95);
+    const clauseCut = prefix.replace(/\s+bis\s+hin\s+zu\b.*$/iu, '').trim();
+    if (clauseCut !== prefix && clauseCut.length >= 16) {
       name = clauseCut;
     } else {
-      const wordCut = name.slice(0, 95).replace(/\s+\S*$/u, '').trim();
+      const wordCut = prefix.replace(/\s+\S*$/u, '').trim();
       if (wordCut.length >= 16) name = wordCut;
     }
   }
@@ -403,6 +416,7 @@ function cleanCandidateName(raw: string): string {
 function isEligibleProductCandidateName(name: string, rawQuote: string): boolean {
   if (name.length < 4 || name.length > 95) return false;
   if (/[?？:：]$/u.test(name)) return false;
+  if (BARE_GENERIC_OFFERING_NOUN_RE.test(name)) return false;
   if (NON_PRODUCT_HEADLINE_PREFIX_RE.test(name)) return false;
   if (NEGATED_OR_FEATURE_NAME_RE.test(name)) return false;
   if (isWebsiteOfferingNoise(name, rawQuote)) return false;
@@ -416,8 +430,33 @@ function isEligibleProductCandidateName(name: string, rawQuote: string): boolean
   return true;
 }
 
+function isInsideShortFilterChipCluster(pageText: string, span: WebsiteEvidenceSpan): boolean {
+  const pageLines = readCachedPageLines(pageText);
+  const range = pageLines.rangeOf(span.startChar, span.endChar);
+  if (!range || range[0] !== range[1]) return false;
+  const idx = range[0];
+  const isShortChipLine = (lineIdx: number): boolean => {
+    const line = pageLines.lines[lineIdx];
+    if (!line) return false;
+    const t = line.text.replace(INVISIBLE, '').trim();
+    return Boolean(
+      t.length >= 3 &&
+      t.length <= 45 &&
+      !/[.。!！?？:：]$/u.test(t) &&
+      extractQuantities(t).length === 0 &&
+      t.split(/\s+/u).length <= 6,
+    );
+  };
+  if (!isShortChipLine(idx)) return false;
+  let run = 1;
+  for (let i = idx - 1; i >= 0 && isShortChipLine(i); i--) run++;
+  for (let i = idx + 1; i < pageLines.lines.length && isShortChipLine(i); i++) run++;
+  return run >= 3;
+}
+
 function extractConcreteProductNamesFromCapability(
   claim: ExtractedWebsiteClaim,
+  span: WebsiteEvidenceSpan,
   rawQuote: string,
   pageText: string,
   siteContext: WebsiteEvidenceSiteContext,
@@ -489,9 +528,12 @@ function extractConcreteProductNamesFromCapability(
     // Skip sprawling multi-category marketing lists ("we offer A, B, C, D, and E").
     const commaCount = (phrase.match(/,/gu) ?? []).length;
     if (commaCount <= 2 || /^macchine\s+automatiche\b/iu.test(phrase)) {
-      phrase = phrase
-        .replace(/\s+(?:varie\s+tipologie\s+di\s+confezioni\b.*|under\s+certain\s+operating\s+conditions\b.*|that\s+helps?\b.*|which\s+ensures?\b.*)$/iu, '')
+      const trimmedClause = phrase
+        .replace(/\s+(?:that\s+\w+|which\s+\w+|where\s+\w+|under\s+[^,.;]{6,})\b.*$/iu, '')
         .trim();
+      if (trimmedClause.length >= 16 && CONCRETE_EQUIPMENT_NOUN_RE.test(trimmedClause)) {
+        phrase = trimmedClause;
+      }
       if (CONCRETE_EQUIPMENT_NOUN_RE.test(phrase)) {
         pushUnique(phrase);
       }
@@ -508,19 +550,66 @@ function extractConcreteProductNamesFromCapability(
     return found;
   }
 
-  // Standalone single-line concrete product title (require >= 3 words so 2-word filter chips like "Hollow shaft gearboxes" are skipped).
+  // Standalone single-line product title: never promote bare UI filter chips (e.g. "Hollow shaft gearboxes").
+  // Require either primary page title/slug alignment, an explicit model code, or a descriptive functional clause.
   if (
     !cleanQuote.includes('\n') &&
     cleanQuote.length >= 14 &&
     cleanQuote.length <= 85 &&
     !/[.!。！]$/u.test(cleanQuote) &&
-    cleanQuote.split(/\s+/u).length >= 3 &&
-    CONCRETE_EQUIPMENT_NOUN_RE.test(cleanQuote)
+    CONCRETE_EQUIPMENT_NOUN_RE.test(cleanQuote) &&
+    !isInsideShortFilterChipCluster(pageText, span)
   ) {
-    pushUnique(cleanQuote);
+    const wordCount = cleanQuote.split(/\s+/u).length;
+    const isPrimaryTitle = isPrimaryPageOffering({ name: cleanQuote }, pageText, siteContext);
+    const hasModel = extractModelCodes(cleanQuote).size > 0;
+    const hasFunctionalClause = wordCount >= 6 && FUNCTIONAL_QUALIFIER_PREP_RE.test(cleanQuote);
+    if (isPrimaryTitle || hasModel || hasFunctionalClause) {
+      pushUnique(cleanQuote);
+    }
   }
 
   return found;
+}
+
+function tryAttachMachineFeatureToParentOffering<T extends MergeableWebsiteOffering>(
+  offerings: T[],
+  claim: ExtractedWebsiteClaim,
+  span: WebsiteEvidenceSpan,
+  rawQuote: string,
+  pageText: string,
+  siteContext: WebsiteEvidenceSiteContext,
+): boolean {
+  if (!MACHINE_FEATURE_CLAIM_RE.test(rawQuote)) return false;
+  if (rawQuote.length > 260) return false;
+  if (isCompanyAgeOrCorporateScaleNonSpec(rawQuote) || COMPANY_INTRO_OR_SLOGAN_RE.test(rawQuote)) return false;
+  if (EVENT_OR_NEWS_DISQUALIFIER_RE.test(rawQuote)) return false;
+  if (isThirdPartySubjectAttribution(claim.statement, rawQuote, siteContext, { kind: 'offering' })) return false;
+  const claimModels = extractModelCodes(rawQuote);
+  const enclosingIndices: number[] = [];
+  for (let i = 0; i < offerings.length; i++) {
+    const off = offerings[i]!;
+    if (offeringAlreadyCoversSpec(off, rawQuote)) return false;
+    const offSpan = resolveWebsiteOfferingEvidence(off, pageText, siteContext);
+    if (!offSpan) continue;
+    const start = offSpan.segments ? offSpan.segments[0]!.startChar : offSpan.startChar;
+    const end = offSpan.segments ? offSpan.segments[offSpan.segments.length - 1]!.endChar : offSpan.endChar;
+    if (start <= span.startChar && span.endChar <= end) {
+      const offModels = extractModelCodes(off.name);
+      if (claimModels.size > 0 && offModels.size > 0 && ![...claimModels].every((m) => offModels.has(m))) {
+        continue;
+      }
+      enclosingIndices.push(i);
+    }
+  }
+  if (enclosingIndices.length !== 1) return false;
+  const idx = enclosingIndices[0]!;
+  const target = offerings[idx]!;
+  offerings[idx] = {
+    ...target,
+    attributes: appendAttributeEntry(target.attributes, 'features', rawQuote),
+  };
+  return true;
 }
 
 function isDuplicateOffering(
@@ -625,13 +714,18 @@ export function mergeWebsiteClaimsIntoOfferings<
     }
   }
 
-  // Pass 2: Promote concrete products/models/equipment from verified capability claims.
-  const pageLines = readCachedPageLines(pageText);
-  void pageLines;
+  // Pass 2: Promote concrete products/models/equipment from verified capability claims,
+  // and fold enclosed machine-feature capabilities onto their parent offering instead of inventing standalone products.
   for (const { claim, span } of verifiedClaims) {
     if (claim.type !== 'capability') continue;
     const rawQuote = span.rawQuote.replace(INVISIBLE, '').trim();
-    const candidateNames = extractConcreteProductNamesFromCapability(claim, rawQuote, pageText, siteContext);
+    const candidateNames = extractConcreteProductNamesFromCapability(claim, span, rawQuote, pageText, siteContext);
+    if (candidateNames.length === 0) {
+      if (tryAttachMachineFeatureToParentOffering(result, claim, span, rawQuote, pageText, siteContext)) {
+        specsAttached++;
+      }
+      continue;
+    }
     const isMultiItemPortfolio = candidateNames.length >= 2;
     for (const name of candidateNames) {
       if (isDuplicateOffering(name, rawQuote, result, isMultiItemPortfolio)) continue;
@@ -645,6 +739,7 @@ export function mergeWebsiteClaimsIntoOfferings<
       if (!verified || !hasReviewableWebsiteOfferingEvidence(candidate, siteContext)) continue;
       result.push({
         ...candidate,
+        ...(verified.sanitizedAttributes !== undefined ? { attributes: verified.sanitizedAttributes } : {}),
         evidence: verified.combinedQuote ?? verified.rawQuote,
       });
       offeringsAdded++;
