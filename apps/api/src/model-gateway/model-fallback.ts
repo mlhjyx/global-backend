@@ -93,9 +93,9 @@ export function resolveCrossChannelFallbackModels(
     return [];
   }
 
-  // Only the compared structured-output backup is eligible for taxonomy normalization.
+  // Only the compared cross-channel structured-output backup is eligible for taxonomy normalization.
   if (taskId === 'taxonomy.normalize' && primary === 'gpt-6.2-sol') {
-    return options?.requireVendorWebSearch || options?.requireVision ? [] : ['deepseek-flash'];
+    return options?.requireVendorWebSearch || options?.requireVision ? [] : ['gemini-3.8-flash'];
   }
 
   const custom = parseEnvFallbackMap(env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV]);
