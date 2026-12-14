@@ -72,6 +72,7 @@ import {
   resolveWebsiteOfferingEvidence,
   type ExtractedWebsiteClaim,
 } from '../company/website-claim-evidence';
+import { mergeWebsiteClaimsIntoOfferings } from '../company/website-offering-merge';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,
@@ -968,7 +969,13 @@ export function createUnderstandingActivities(deps: {
         return {
           offerings: fromModel.flatMap(offering => {
             const span = resolveWebsiteOfferingEvidence(offering, args.text, siteContext);
-            return span ? [{ ...offering, evidence: span.rawQuote }] : [];
+            return span
+              ? [{
+                  ...offering,
+                  ...(span.sanitizedAttributes !== undefined ? { attributes: span.sanitizedAttributes } : {}),
+                  evidence: span.combinedQuote ?? span.rawQuote,
+                }]
+              : [];
           }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
@@ -1129,25 +1136,66 @@ export function createUnderstandingActivities(deps: {
 
     /** Merge per-page offerings by name and upsert (idempotent on re-runs). */
     async persistOfferings(
-      args: UnderstandingInput & { guided?: true; pages: {
-        url: string;
-        offerings: ExtractedOffering[];
-        durableReceipt?: DurableExecutionReceipt;
-        crawlDurableReceipt?: DurableExecutionReceipt;
-      }[] },
+      args: UnderstandingInput & {
+        guided?: true;
+        pages: {
+          url: string;
+          offerings: ExtractedOffering[];
+          durableReceipt?: DurableExecutionReceipt;
+          crawlDurableReceipt?: DurableExecutionReceipt;
+        }[];
+        claimPages?: { url: string; claims: ExtractedWebsiteClaim[] }[];
+        pageTexts?: { url: string; text: string }[];
+      },
     ): Promise<{ offeringCount: number }> {
       await requireCommand(args);
+      const claimsByUrlKey = new Map<string, ExtractedWebsiteClaim[]>();
+      for (const claimPage of args.claimPages ?? []) {
+        try {
+          claimsByUrlKey.set(sellerWebsiteUrlKey(claimPage.url), claimPage.claims);
+        } catch { /* ignore invalid URL */ }
+      }
+      const textByUrlKey = new Map<string, string>();
+      for (const pageText of args.pageTexts ?? []) {
+        try {
+          textByUrlKey.set(sellerWebsiteUrlKey(pageText.url), pageText.text);
+        } catch { /* ignore invalid URL */ }
+      }
       const merged = new Map<string, ExtractedOffering & { sourceUrl: string }>();
-      for (const page of args.pages) {
-        if (!isOfferingPage(page.url, args.website, args.guided ? isEligibleSellerOfferingUrl : undefined)) continue;
-        for (const o of page.offerings) {
-          if (!hasReviewableWebsiteOfferingEvidence(o, { sourceUrl: page.url, website: args.website })) continue;
+      const seenOfferingPageKeys = new Set<string>();
+      const mergePageOfferings = (url: string, rawOfferings: readonly ExtractedOffering[]) => {
+        if (!isOfferingPage(url, args.website, args.guided ? isEligibleSellerOfferingUrl : undefined)) return;
+        let urlKey = url;
+        try { urlKey = sellerWebsiteUrlKey(url); } catch { /* fallback to raw url */ }
+        seenOfferingPageKeys.add(urlKey);
+        const pageClaims = claimsByUrlKey.get(urlKey);
+        const pageText = textByUrlKey.get(urlKey);
+        const effectiveOfferings =
+          pageClaims?.length && pageText
+            ? mergeWebsiteClaimsIntoOfferings({
+                offerings: rawOfferings,
+                claims: pageClaims,
+                pageText,
+                context: { sourceUrl: url, website: args.website },
+              }).offerings
+            : rawOfferings;
+        for (const o of effectiveOfferings) {
+          if (!hasReviewableWebsiteOfferingEvidence(o, { sourceUrl: url, website: args.website })) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
           const existing = merged.get(key);
           if (!existing || (o.confidence ?? 0) > (existing.confidence ?? 0)) {
-            merged.set(key, { ...o, sourceUrl: page.url });
+            merged.set(key, { ...o, sourceUrl: url });
           }
         }
+      };
+      for (const page of args.pages) {
+        mergePageOfferings(page.url, page.offerings);
+      }
+      for (const claimPage of args.claimPages ?? []) {
+        let urlKey = claimPage.url;
+        try { urlKey = sellerWebsiteUrlKey(claimPage.url); } catch { /* fallback to raw url */ }
+        if (seenOfferingPageKeys.has(urlKey)) continue;
+        mergePageOfferings(claimPage.url, []);
       }
       const offeringCount = await withUnderstandingWrite(args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({

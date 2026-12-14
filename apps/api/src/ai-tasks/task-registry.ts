@@ -54,6 +54,8 @@ const DIRECTORY_MEMBERS_EXTRACT_MODEL =
   process.env.MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
 const PERSON_CONTACTS_EXTRACT_MODEL =
   process.env.MODEL_PERSON_CONTACTS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
+const TAXONOMY_NORMALIZE_MODEL =
+  process.env.MODEL_TAXONOMY_NORMALIZE_MODEL?.trim() || 'gpt-6.2-sol';
 /**
  * NAICS 官方原始码精修（taxonomy.refine_naics）只在 claude-opus-5-5 上完成过真实网关比对，
  * 默认用它；MODEL_TAXONOMY_NAICS_REFINE_MODEL 或 MODEL_ACQUISITION_TASK_MODELS 可单独覆盖本任务，
@@ -665,7 +667,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 60000,
-    model: acquisitionModel('taxonomy.normalize', ACQUISITION_FLASH_TIER_MODEL), // 高频、冷路径（flash 档）
+    model: acquisitionModel('taxonomy.normalize', TAXONOMY_NORMALIZE_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',
     humanGate: false,

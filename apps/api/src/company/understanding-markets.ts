@@ -44,7 +44,7 @@ const NEGATED_SALES =
 const DOMESTIC_TRADE = /\bdomestic\s+(?:market|customers?|sales|distribution|branches|operations)\b|国内(?:市场|客户|销售|分销|分公司)/iu;
 const EVENTS = /\b(?:exhibitions?|trade\s+(?:shows?|fairs?)|tradefair|expo|messe|booth|conferences?)\b|展会|参展|展位|博览会|展览会/iu;
 const EVENT_ANNOUNCEMENT =
-  /\b(?:exhibit(?:s|ed|ing)?\s+(?:our|at|in)|salon\s+professionnel|foire\s+(?:de|internationale)|fiera|fiere|conferenza|mostra\s+industriale|feria|congreso|expondr[aá]n?|exhibir[aá]|exhibiremos|aussteller|fachmesse)\b|\bparticipaci[oó]n\s+en\b.{1,75}\b20\d{2}\b|\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b.{0,90}\bpresenta\b|\bpresenta\b.{0,90}\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b/iu;
+  /\b(?:exhibit(?:s|ed|ing)?\s+(?:our|at|in)|salon\s+professionnel|foire\s+(?:de|internationale)|fiera|fiere|conferenza|mostra\s+industriale|ferias?|congreso|expondr[aá]n?|exhibir[aá]|exhibiremos|aussteller|fachmesse)\b|\bparticipaci[oó]n\s+en\b.{1,75}\b20\d{2}\b|\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b.{0,90}\bpresenta\b|\bpresenta\b.{0,90}\bdal\s+\d{1,2}\s+al\s+\d{1,2}\b/iu;
 const LOCATION_CONTROL =
   /^(?:find|locate|search(?: for)?|select|choose)\s+(?:(?:a|an|our|your|the|nearest|local|regional|sales|service)\s+)*(?:offices?|dealers?|distributors?|branches|partners?|representatives?)[.!?]?$/iu;
 const LOCALIZED_SALES =

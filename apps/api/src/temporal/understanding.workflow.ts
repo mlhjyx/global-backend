@@ -80,6 +80,7 @@ export const UNDERSTANDING_FAILURE_RECORD_PATCH = 'understanding-failure-record-
 const GUIDED_WEBSITE_EXTRACTION_PATCH = 'understanding-guided-catalogs-parallel-profile-v1';
 const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extraction-deadline-v1';
 const PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH = 'understanding-partial-page-extraction-v1';
+export const MERGE_CLAIMS_INTO_OFFERINGS_PATCH = 'understanding-merge-claims-offerings-v1';
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
 const HOME_DRAFT_PATCH = 's2-home-checkpoint-v1';
@@ -144,7 +145,18 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
       if (result.progress) await dbActs.persistWebsiteProgress({ ...authority, pages: result.progress });
       await dbActs.persistClaims({ ...authority, pages: result.claims });
       stage = 'persistOfferings';
-      await dbActs.persistOfferings({ ...authority, pages: result.offerings, guided: true });
+      const mergeClaimsIntoOfferings = patched(MERGE_CLAIMS_INTO_OFFERINGS_PATCH);
+      await dbActs.persistOfferings({
+        ...authority,
+        pages: result.offerings,
+        guided: true,
+        ...(mergeClaimsIntoOfferings
+          ? {
+              claimPages: result.claims.map(({ url, claims }) => ({ url, claims })),
+              pageTexts: result.pages.map((page) => ({ url: page.url, text: page.modelText ?? page.text })),
+            }
+          : {}),
+      });
       stage = 'persistPublicContacts';
       await dbActs.persistPublicContacts({ ...authority, pages: result.pages });
       if (result.profile) {
