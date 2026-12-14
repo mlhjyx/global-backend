@@ -122,16 +122,14 @@
       "registeredOnly": false
     },
     "seller_document.analyze": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "8acf724f51aa30930ac6e9a551b8899c11d6c3ffd66bfdb6861a212b3ced98b7",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "5de26995b7309e33ff2c545e9a44bdc52930161c6998ee7427d06159e0f6c1f5",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
-        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_VISION_TRANSCRIBE_SYSTEM",
-        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_VISION_TRANSCRIBE_OUTPUT_SCHEMA",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
-        "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentVisionPages",
-        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA"
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA",
+        "apps/api/src/common/document-reader.ts#transcribe"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -658,7 +656,7 @@
       "taskId": "seller_document.analyze",
       "name": "seller_document.analyze（卖家画册文本分析）",
       "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
-      "purpose": "按页/小批（≤3600 字、高密度页单批、每阶段最多 16 批、并发 ≤3）完整抽取规格表产品与带 chunkSeq/原句的事实草稿，含 Schema 失败 1 次修复重试与多块拆批兜底",
+      "purpose": "按页/小批（≤3600 字、高密度页单批、并发 ≤3）完整抽取规格表产品与带 chunkSeq/原句的事实草稿，含 Schema 失败 1 次修复重试与多块拆批兜底",
       "route": "registered",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -671,7 +669,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "文件",
@@ -682,21 +680,23 @@
     {
       "id": 5,
       "taskId": "seller_document.analyze",
-      "name": "seller_document.analyze（卖家稀疏 PDF 识图）",
-      "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
-      "purpose": "扫描件/转曲印刷画册稀疏时，将最多 6 页压缩 PNG 按单页并发（每批 1 张、并发 ≤3）忠实转写为纯 Markdown（带页码标记），再经文本路径基于精确转写抽取完整产品与逐页结构化事实，含 Schema 失败 1 次修复重试",
+      "name": "卖家 PDF 逐页及 Office 内嵌图片转写",
+      "code": "apps/api/src/common/document-reader.ts",
+      "purpose": "JPEG 加本页文字层转写 Markdown，保留表格、页码及图片摘要，再由文字任务抽取",
       "route": "vision",
       "sourceDefaultModel": "gpt-6.2-sol",
-      "sourceDefaultFallbackModels": [],
+      "sourceDefaultFallbackModels": [
+        "gemini-3.8-flash"
+      ],
       "envOverrides": [
         "SELLER_DOCUMENTS_VISION_MODEL",
-        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "SELLER_DOCUMENTS_VISION_FALLBACK_MODEL",
+        "SELLER_DOCUMENTS_VISION_CONCURRENCY"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v2",
+      "primaryAttemptTimeoutMs": 60000,
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -704,10 +704,7 @@
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "每页单张并发（≤3），单次调用共享任务总限。",
-      "fallbackWhenEnabled": [
-        "claude-sonnet-5-5"
-      ]
+      "timingNotes": "每进程独立排队，默认最多 8 页并发。每次尝试 60 秒，限流或超时切换备用。"
     },
     {
       "id": 6,
@@ -1586,112 +1583,32 @@
       "timingNotes": "探针未显式配置请求时限。"
     },
     {
-      "id": 39,
-      "taskId": null,
-      "name": "Docling · 卖方资料初次解析",
-      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
-      "purpose": "解析卖家上传 PDF/DOCX/PPTX 为 Markdown（大 PDF 优先前 15 页）并获取页数",
-      "route": "docling",
-      "sourceDefaultModel": null,
-      "sourceDefaultFallbackModels": [],
-      "envOverrides": [
-        "DOCLING_BACKEND",
-        "DOCLING_URL",
-        "DOCLING_MANAGED_URL"
-      ],
-      "reasoningEffort": null,
-      "timeoutMs": 300000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": null,
-      "inputDataCategories": [
-        "公司资料",
-        "文件",
-        "个人数据"
-      ],
-      "cacheable": true,
-      "timingNotes": "同步单次 300 秒；异步每轮轮询最多 180 秒。",
-      "cacheNotes": "复用本地异步任务 ID。"
-    },
-    {
-      "id": 40,
-      "taskId": null,
-      "name": "Docling · 稀疏 PDF 强制 OCR 与页图导出",
-      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
-      "purpose": "PDF 文本稀疏（扫描件/转曲画册）时，对前 ≤6 页启用 force_ocr 并导出嵌入 PNG 页图",
-      "route": "docling",
-      "sourceDefaultModel": null,
-      "sourceDefaultFallbackModels": [],
-      "envOverrides": [
-        "DOCLING_BACKEND",
-        "DOCLING_URL",
-        "DOCLING_MANAGED_URL"
-      ],
-      "reasoningEffort": null,
-      "timeoutMs": 300000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": null,
-      "inputDataCategories": [
-        "公司资料",
-        "整页",
-        "文件",
-        "个人数据"
-      ],
-      "cacheable": true,
-      "timingNotes": "同步单次 300 秒；异步每轮轮询最多 180 秒。",
-      "cacheNotes": "复用本地异步任务 ID。"
-    },
-    {
-      "id": 41,
-      "taskId": null,
-      "name": "Docling · 长 PDF 尾页分批解析",
-      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
-      "purpose": "对超过 15 页的 PDF，后台按每批 15 页（上限 120 页）同步补全剩余页 Markdown",
-      "route": "docling",
-      "sourceDefaultModel": null,
-      "sourceDefaultFallbackModels": [],
-      "envOverrides": [
-        "DOCLING_BACKEND",
-        "DOCLING_URL",
-        "DOCLING_MANAGED_URL"
-      ],
-      "reasoningEffort": null,
-      "timeoutMs": 300000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": null,
-      "inputDataCategories": [
-        "公司资料",
-        "文件",
-        "个人数据"
-      ],
-      "cacheable": true,
-      "cacheNotes": "从已解析页进度继续。"
-    },
-    {
       "id": 42,
-      "taskId": null,
-      "name": "Docling · 公开 PDF 取证解析",
-      "code": "apps/api/src/adapters/docling-pdf-fetch.ts",
-      "purpose": "受控下载公开 PDF（≤10 MB，默认前 15 页）转 Markdown，避免 Chromium 渲染 PDF 报 502",
-      "route": "docling",
-      "sourceDefaultModel": null,
-      "sourceDefaultFallbackModels": [],
+      "taskId": "seller_document.analyze",
+      "name": "公开 PDF 图片页转写",
+      "code": "apps/api/src/common/document-reader.ts",
+      "purpose": "公开 PDF 前 15 页优先使用文字层，稀疏页按运行预算识图",
+      "route": "vision",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [
+        "gemini-3.8-flash"
+      ],
       "envOverrides": [
-        "DOCLING_BACKEND",
-        "DOCLING_URL",
-        "DOCLING_MANAGED_URL",
-        "DOCLING_PDF_FETCH"
+        "SELLER_DOCUMENTS_VISION_MODEL",
+        "SELLER_DOCUMENTS_VISION_FALLBACK_MODEL",
+        "SELLER_DOCUMENTS_VISION_CONCURRENCY"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 60000,
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "文件",
         "个人数据"
       ],
       "cacheable": false,
-      "timingNotes": "下载 30 秒、解析 60 秒。"
+      "timingNotes": "每进程独立排队，默认最多 8 页并发。每次尝试 60 秒，限流或超时切换备用。"
     },
     {
       "id": 43,

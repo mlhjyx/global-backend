@@ -93,6 +93,7 @@ export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
  * 默认 traceRecorder 对非 OK（DENIED/ERROR）落一条 warn，供出网被拒的审计可见。
  */
 export function buildToolBroker(deps?: {
+  gateway?: import("../model-gateway/model-gateway").ModelGateway;
   /** Enables database-backed caches, policy and artifact services. */
   prisma?: PrismaService;
   budgetStore?: BudgetStore;
@@ -114,7 +115,9 @@ export function buildToolBroker(deps?: {
     deps?.prisma && urlContentCacheEnabled()
       ? createPrismaUrlContentCache(deps.prisma as unknown as UrlContentCacheDb)
       : undefined;
+  const limiter = deps?.limiter ?? rateLimitStoreFromEnvironment();
   const builtins = registerBuiltinTools(new ToolRegistry(), {
+    gateway: deps?.gateway, pdfLimiter: limiter,
     urlContentCache,
   });
   const registry = new ToolRegistry();
@@ -149,7 +152,7 @@ export function buildToolBroker(deps?: {
   return new ToolBroker({
     registry,
     budgetStore,
-    limiter: deps?.limiter ?? rateLimitStoreFromEnvironment(),
+    limiter,
     sourcePolicyReader: deps?.sourcePolicyReader,
     sourceComplianceReader,
     traceRecorder,

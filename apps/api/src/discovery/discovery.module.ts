@@ -7,7 +7,6 @@ import { StreamingProgressController } from './streaming/streaming-progress.cont
 import { RunResultViewController } from './run-result-view.controller';
 import { JudgmentReviewController } from './judgment/judgment-review.controller';
 import { DiscoveryProviderRegistry } from './provider.registry';
-import { DoclingClient } from '../infra-clients/docling.client';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
@@ -34,9 +33,9 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
     },
     {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,
-      useFactory: (prisma: PrismaService, budgetStore: BudgetStore) =>
-        createManagedContactEnrichmentSafety({ prisma, budgetStore }),
-      inject: [PrismaService, TOOL_BUDGET_STORE],
+      useFactory: (prisma: PrismaService, budgetStore: BudgetStore, gateway: ModelGateway) =>
+        createManagedContactEnrichmentSafety({ prisma, budgetStore, gateway }),
+      inject: [PrismaService, TOOL_BUDGET_STORE, ModelGateway],
     },
     {
       provide: TOOL_BROKER,
@@ -55,25 +54,21 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
       provide: CONTACT_ENRICHMENT_RESULTS_PORT,
       useExisting: CONTACT_ENRICHMENT_SAFETY_EXECUTOR,
     },
-    DoclingClient,
     {
       provide: DiscoveryProviderRegistry,
-      // API 侧的联系人发现/邮箱验证走真实 public_web —— 注入全局 ModelGateway 与共享 DoclingClient（S3）。
       useFactory: (
         gateway: ModelGateway,
         prisma: PrismaService,
         runtimeTelemetry: LangfuseRuntimeTelemetryService,
         broker: ExecutionBroker,
-        docling: DoclingClient,
       ) =>
         new DiscoveryProviderRegistry({
           gateway,
           broker,
           prisma, // 专利缓存读/enqueue 闭包（app_user，平台表无 RLS）
           runtimeTelemetry,
-          docling,
         }),
-      inject: [ModelGateway, PrismaService, LangfuseRuntimeTelemetryService, TOOL_BROKER, DoclingClient],
+      inject: [ModelGateway, PrismaService, LangfuseRuntimeTelemetryService, TOOL_BROKER],
     },
     {
       provide: SharedFactsStreamingHook,

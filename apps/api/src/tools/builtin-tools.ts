@@ -32,6 +32,7 @@ import { CATALOG_RESULT_PROJECTION_SCHEMAS } from "../durable-results/catalog-re
 import { SOURCE_RESULT_PROJECTION_SCHEMAS } from "../durable-results/source-result-projections";
 import {
   assertToolExternalActionAuthorized,
+  ExternalToolActionDeniedError,
   Tool,
   ToolContext,
   type ToolResult,
@@ -58,11 +59,11 @@ import {
 import { recordSearxngCooldownError } from "../adapters/searxng-fallback";
 import { crawlHtml, crawlUrl } from "../adapters/web-crawler";
 import {
-  extractPdfMarkdownWithDocling,
-  fetchPdfViaDocling,
+  pdfExtractor,
+  fetchPdfViaDocumentReader,
   PdfNotRenderableError,
   type PdfMarkdownExtractor,
-} from "../adapters/docling-pdf-fetch";
+} from "../adapters/pdf-fetch";
 import { normalizeSellerWebsiteArtifactText } from '../durable-results/artifact/artifact-page-text';
 import { isPdfDocumentUrl } from "../adapters/pdf-url-guard";
 import {
@@ -487,14 +488,16 @@ function personProfileSearxResults(results: readonly SearxResult[]): SearxngSear
 /** crawl4ai.fetch —— 抓单页（需 source_policy + robots）。maxChars 由调用方按任务上下文需求指定
  *  （名录列表页 60k vs 普通页 40k——复审抓到统一 40k 令 directory 抽取静默丢 1/3 上下文）。 */
 export interface Crawl4aiFetchToolDependencies {
+  gateway?: import("../model-gateway/model-gateway").ModelGateway;
+  pdfLimiter?: import("../execution-limits/rate-limiter").RateLimitStore;
   crawlUrl: typeof crawlUrl;
   crawlHtml?: typeof crawlHtml;
   isAllowedByRobots: typeof isAllowedByRobots;
   /** HTTP-first 正文抓取（测试注入点）；默认走受治理的 fetchPageHttpFirst。 */
   fetchHttpFirst?: typeof fetchPageHttpFirst;
-  /** PDF 直链抓取 + Docling 转 Markdown（测试注入点）；默认走 fetchPdfViaDocling。 */
-  fetchPdf?: typeof fetchPdfViaDocling;
-  /** Docling PDF 字节抽取器（供 PDF 直链与非 .pdf URL 返回 application/pdf 共用）。 */
+  /** PDF 直链抓取 + DocumentReader 转 Markdown（测试注入点）；默认走 fetchPdfViaDocumentReader。 */
+  fetchPdf?: typeof fetchPdfViaDocumentReader;
+  /** DocumentReader PDF 字节抽取器（供 PDF 直链与非 .pdf URL 返回 application/pdf 共用）。 */
   extractPdf?: PdfMarkdownExtractor;
   /** PR-B 页面缓存端口；缺省 = 不缓存（单测/未接 DB 的组合根）。 */
   urlContentCache?: HttpFirstCachePort;
@@ -513,7 +516,7 @@ function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Cra
 
 /**
  * 展商名录 PDF 专用路径：严禁把 `.pdf` 送进 Crawl4AI 无头 Chromium `/md`（会触发 502）。
- * 经受治理的公网 HTTP 下载后交 Docling 解析前 15 页；Docling 不可用或空结果时诚实降级空文本。
+ * 经受治理的公网 HTTP 下载后交 DocumentReader 解析前 15 页；DocumentReader 不可用或空结果时诚实降级空文本。
  */
 async function executePdfDocumentFetch(
   input: Crawl4aiFetchInput,
@@ -524,11 +527,11 @@ async function executePdfDocumentFetch(
   if (input.exactHtml === true || input.profileTextRevision) {
     return emptyCrawl4aiFetchResult(input.url);
   }
-  const fetchPdf = dependencies.fetchPdf ?? fetchPdfViaDocling;
+  const fetchPdf = dependencies.fetchPdf ?? fetchPdfViaDocumentReader;
   try {
     const page = await fetchPdf(input.url, {
       workspaceId: ctx.workspaceId,
-      extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
+      extractPdf: dependencies.extractPdf ?? pdfExtractor(dependencies.gateway, ctx.runId ?? ctx.correlationId, dependencies.pdfLimiter, () => assertToolExternalActionAuthorized(ctx)),
       checkRedirectAllowed: async finalUrl => {
         if (checkDirectoryRobots) return checkDirectoryRobots(finalUrl);
         if (!ctx.admitPageNavigation) return false;
@@ -556,7 +559,7 @@ async function executePdfDocumentFetch(
       // The directory redirect gate already reported the decision for the admitted source.
       return emptyCrawl4aiFetchResult(input.url);
     }
-    if (isHttpFirstFatalError(error)) throw error;
+    if (isHttpFirstFatalError(error) || error instanceof ExternalToolActionDeniedError) throw error;
     ctx.directoryPage?.onFetch({ status: 'error', reason: 'broker_error', url: input.url });
     return emptyCrawl4aiFetchResult(input.url, true);
   }
@@ -878,7 +881,7 @@ export function createCrawl4aiFetchTool(
           },
           ...(!exact && !input.profileTextRevision
             ? {
-                extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
+                extractPdf: dependencies.extractPdf ?? pdfExtractor(dependencies.gateway, ctx.runId ?? ctx.correlationId, dependencies.pdfLimiter, () => assertToolExternalActionAuthorized(ctx)),
                 workspaceId: ctx.workspaceId,
               }
             : {}),
@@ -1297,6 +1300,8 @@ export function createSmtpRcptProbeTool(
 export const smtpRcptProbeTool = createSmtpRcptProbeTool();
 
 export interface BuiltinToolDependencies {
+  gateway?: import("../model-gateway/model-gateway").ModelGateway;
+  pdfLimiter?: import("../execution-limits/rate-limiter").RateLimitStore;
   /** PR-B 页面缓存端口（组合根从 PrismaService 注入；未注入 = 不缓存）。 */
   urlContentCache?: HttpFirstCachePort;
 }
@@ -1310,11 +1315,11 @@ export function registerBuiltinTools(
   registry.register(socialSearchTool as Tool);
   registry.register(socialFetchTool as Tool);
   registry.register(
-    (deps?.urlContentCache
+    (deps?.urlContentCache || deps?.gateway
       ? createCrawl4aiFetchTool({
           crawlUrl,
           isAllowedByRobots,
-          urlContentCache: deps.urlContentCache,
+          urlContentCache: deps.urlContentCache, gateway: deps.gateway, pdfLimiter: deps.pdfLimiter,
         })
       : crawl4aiFetchTool) as Tool,
   );

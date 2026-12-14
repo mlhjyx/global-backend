@@ -27,6 +27,7 @@ export interface RateLimitSpec {
 export type RateLimitPriority = 'domain_lookup';
 
 export interface RateLimitStore {
+  reservePdfVision?(workspaceId: string, runId: string): Promise<boolean>;
   configure(toolId: string, rps: number, concurrency: number): void | Promise<void>;
   acquire(
     toolId: string,

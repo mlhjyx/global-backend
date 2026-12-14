@@ -262,11 +262,13 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
       !SHA256.test(image.sha256) ||
-      image.mimeType !== "image/png" ||
+      (image.mimeType !== "image/png" && image.mimeType !== "image/jpeg") ||
       !(image.bytes instanceof Uint8Array) ||
       image.bytes.byteLength < PNG_SIGNATURE.length ||
       image.bytes.byteLength > MAX_VISION_IMAGE_BYTES ||
-      PNG_SIGNATURE.some((byte, index) => image.bytes[index] !== byte) ||
+      (image.mimeType === 'image/jpeg'
+        ? image.bytes[0] !== 255 || image.bytes[1] !== 216 || image.bytes[2] !== 255
+        : PNG_SIGNATURE.some((byte, index) => image.bytes[index] !== byte)) ||
       !image.target ||
       Object.keys(image.target).some(
         (key) => !["locale", "pageId", "breakpoint"].includes(key),
@@ -1335,7 +1337,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       content.push({
         type: "image_url",
         image_url: {
-          url: `data:image/png;base64,${Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength).toString("base64")}`,
+          url: `data:${image.mimeType};base64,${Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength).toString("base64")}`,
           detail: "high",
         },
       });
@@ -1455,7 +1457,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       });
       content.push({
         type: "input_image",
-        image_url: `data:image/png;base64,${Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength).toString("base64")}`,
+        image_url: `data:${image.mimeType};base64,${Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength).toString("base64")}`,
         detail: "high",
       });
     }
@@ -1586,7 +1588,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
           type: "image";
           source: {
             type: "base64";
-            media_type: "image/png";
+            media_type: "image/png" | "image/jpeg";
             data: string;
           };
         }
@@ -1600,7 +1602,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         type: "image",
         source: {
           type: "base64",
-          media_type: "image/png",
+          media_type: image.mimeType,
           data: Buffer.from(
             image.bytes.buffer,
             image.bytes.byteOffset,
@@ -1700,7 +1702,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       | { text: string }
       | {
           inline_data: {
-            mime_type: "image/png";
+            mime_type: "image/png" | "image/jpeg";
             data: string;
           };
         }
@@ -1711,7 +1713,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       });
       parts.push({
         inline_data: {
-          mime_type: "image/png",
+          mime_type: image.mimeType,
           data: Buffer.from(
             image.bytes.buffer,
             image.bytes.byteOffset,

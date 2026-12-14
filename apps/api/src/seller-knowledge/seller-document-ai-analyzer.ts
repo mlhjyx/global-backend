@@ -1,46 +1,29 @@
 import { Logger } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import {microusdFromTokens} from "../model-gateway/model-token-cost";
+import type {Metrics} from "../common/document-reader";
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import { checkAgainstSchema } from '../model-gateway/schema-validate';
-import type { VisionReviewImage } from '../model-gateway/types';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import {
   executeStructuredTaskWithRuntime,
-  executeVisionTaskWithRuntime,
 } from '../model-runtime/structured-task-runtime-bridge';
 import { getTask } from '../ai-tasks/task-registry';
-import {
-  SELLER_DOCUMENT_VISION_TRANSCRIBE_OUTPUT_SCHEMA,
-  SELLER_DOCUMENT_VISION_TRANSCRIBE_SYSTEM,
-} from '../ai-tasks/seller-document-analyze-schema';
-import { formatDocPageMarker, type ChunkSourceKind } from '../common/chunker';
+import { type ChunkSourceKind } from '../common/chunker';
 import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
 import {
   extractProductIdentifiers,
   readChunkProvenance,
   type ModelClaimSuggestion,
 } from './seller-document-claim-extractor';
-import type { DoclingPageImage } from '../infra-clients/docling.client';
 
 const TASK_ID = 'seller_document.analyze' as const;
-const MAX_PROMPT_CHARS = 12_000;
-const MAX_PRODUCTS_PER_DOC = 60;
-const MAX_ATTRIBUTE_ARRAY_ITEMS = 32;
-const MAX_VISION_PAGES = 6;
-const MAX_VISION_BATCH_IMAGES = 1;
-const MAX_VISION_IMAGE_BYTES = 1_500_000;
 export const TEXT_BATCH_CONCURRENCY = 3;
-export const VISION_PAGE_CONCURRENCY = 3;
 export const MAX_TEXT_BATCH_CHARS = 3_600;
 const DENSE_PAGE_SINGLE_BATCH_CHARS = 1_800;
 const TINY_PAGE_MERGE_MAX_CHARS = 600;
 const MAX_TEXT_BATCH_PAGES = 2;
-const MAX_TEXT_BATCH_CHUNKS = 4;
-export const MAX_TEXT_BATCHES_PER_STAGE = 16;
 const MAX_SINGLE_BATCH_PROMPT_CHARS = 8_000;
 const MAX_SCHEMA_REPAIR_RETRIES = 1;
-// 识图质量尚未评测，恢复积压画册时用真实画册评测后再定。
-const DEFAULT_VISION_MODEL = 'gpt-6.2-sol';
 const VALID_CLAIM_TYPES = new Set([
   'capability',
   'certification',
@@ -119,11 +102,6 @@ export interface SellerDocumentAiBatchStats {
   readonly totalCalls: number;
 }
 
-export interface VisionPageProvenance {
-  readonly sourceKind: 'vision_ocr';
-  readonly pageImageSha256: string;
-}
-
 export interface SellerDocumentAiAnalysisResult {
   readonly skipped: boolean;
   readonly visionUsed: boolean;
@@ -133,10 +111,6 @@ export interface SellerDocumentAiAnalysisResult {
   readonly products: SellerDocumentAiProduct[];
   readonly modelSuggestionsByChunk: Map<number, ModelClaimSuggestion[]>;
   readonly batchStats?: SellerDocumentAiBatchStats;
-  /** 仅视觉路径：逐页图像 SHA-256 溯源表。 */
-  readonly pageProvenance?: ReadonlyMap<number, VisionPageProvenance>;
-  /** 仅视觉路径：同时完整通过转写与二段结构化抽取（零失败/零截断）的页码集合。 */
-  readonly fullyStructuredPages?: ReadonlySet<number>;
 }
 
 interface ConcurrencyLimiter {
@@ -177,6 +151,7 @@ function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimiter {
 }
 
 export interface AnalyzeSellerDocumentChunksArgs {
+  readonly metrics?: Metrics;
   readonly gateway?: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
   readonly workspaceId: string;
@@ -185,28 +160,12 @@ export interface AnalyzeSellerDocumentChunksArgs {
   readonly chunks: readonly SellerDocumentChunkInput[];
   readonly correlationSuffix?: string;
   readonly concurrency?: number;
-  readonly maxBatches?: number;
   readonly signal?: AbortSignal;
   /** 内部共享并发限流器（视觉二段复用，确保单次分析全链路并发绝不超过上限）。 */
   readonly _sharedLimiter?: ConcurrencyLimiter;
 }
 
-export interface AnalyzeSellerDocumentVisionArgs {
-  readonly gateway?: ModelGateway;
-  readonly workspaceId: string;
-  readonly documentId: string;
-  readonly filename: string;
-  readonly pageImages: readonly DoclingPageImage[];
-  readonly resizePng?: (pngBytes: Buffer) => Promise<Buffer>;
-  readonly concurrency?: number;
-  readonly signal?: AbortSignal;
-}
-
 const log = new Logger('SellerDocumentAiAnalyzer');
-
-function resolveVisionModel(): string {
-  return process.env.SELLER_DOCUMENTS_VISION_MODEL?.trim() || DEFAULT_VISION_MODEL;
-}
 
 function readChunkPageNo(meta: unknown): number | undefined {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
@@ -214,66 +173,6 @@ function readChunkPageNo(meta: unknown): number | undefined {
   const raw = obj.pageNumber ?? obj.page_number;
   if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
   return undefined;
-}
-
-/** 挑选信息密度最高的分块（保留供兼容调用；长画册分析现使用 `buildTextAnalysisBatches` 按页分批）。 */
-export function selectHighSignalChunks(
-  chunks: readonly SellerDocumentChunkInput[],
-  maxChars = MAX_PROMPT_CHARS,
-): SellerDocumentChunkInput[] {
-  if (chunks.length === 0) return [];
-  const scored = chunks.map((chunk, idx) => {
-    const text = chunk.text.trim();
-    let score = 0;
-    if (idx < 3) score += 25 - idx * 5;
-    if (text.includes('|')) score += 18; // Markdown 参数表
-    if (/\b(ISO|CE|UL|TUV|TÜV|IEC|RoHS|FDA|REACH|SGS|MOQ|OEM|ODM)\b/i.test(text)) score += 16;
-    if (/\d+\s*(W|kW|kWh|V|A|mm|cm|kg|pcs|sets|days|weeks|%|℃)/i.test(text)) score += 14;
-    if (/^#{1,3}\s/m.test(text)) score += 10;
-    if (text.length < 40) score -= 20;
-    return { chunk, score };
-  });
-  scored.sort((a, b) => b.score - a.score || a.chunk.seq - b.chunk.seq);
-
-  const picked: SellerDocumentChunkInput[] = [];
-  let usedChars = 0;
-  for (const item of scored) {
-    const snippetLen = item.chunk.text.length + 32;
-    if (picked.length > 0 && usedChars + snippetLen > maxChars) continue;
-    picked.push(item.chunk);
-    usedChars += snippetLen;
-    if (usedChars >= maxChars) break;
-  }
-  picked.sort((a, b) => a.seq - b.seq);
-  return picked;
-}
-
-const SPEC_DENSITY_RE =
-  /\d+(?:[.,]\d+)?\s*(?:W|kW|MW|mW|V|VAC|VDC|mV|kV|A|mA|µA|μA|Hz|kHz|MHz|GHz|mm|cm|µm|μm|kg|g|°C|℃|Pa|hPa|kPa|MPa|bar|Nm|N·m|%RH|%)/giu;
-const BOILERPLATE_BATCH_RE =
-  /\b(?:table\s+of\s+contents|revision\s+history|important\s+notice|legal\s+disclaimer|all\s+rights\s+reserved)\b/iu;
-
-function scoreTextBatch(batch: SellerDocumentTextBatch, batchOrderIndex: number): number {
-  const joined = batch.chunks.map((c) => c.text).join('\n');
-  let score = 0;
-  if (batchOrderIndex === 0) score += 20;
-  else if (batchOrderIndex === 1) score += 12;
-  if (joined.includes('|')) score += 22;
-  const specHits = joined.match(SPEC_DENSITY_RE)?.length ?? 0;
-  score += Math.min(30, specHits * 2);
-  if (/\b(?:ISO|IEC|CE|UL|TUV|TÜV|RoHS|REACH|CSA|SGS|MOQ|OEM|ODM|lead\s*time|warranty)\b/iu.test(joined)) {
-    score += 14;
-  }
-  if (/\b[A-Z]{2,}[-\s]?\d{2,}[A-Z0-9-]*\b/u.test(joined)) {
-    score += 12;
-  }
-  if (BOILERPLATE_BATCH_RE.test(joined) && specHits < 6) {
-    score -= 25;
-  }
-  if (batch.totalChars < 80) {
-    score -= 20;
-  }
-  return score;
 }
 
 function splitOversizedChunk(
@@ -329,8 +228,6 @@ function buildTextAnalysisBatchPlan(
   opts?: {
     readonly maxBatchChars?: number;
     readonly maxBatchPages?: number;
-    readonly maxBatchChunks?: number;
-    readonly maxBatches?: number;
   },
 ): TextAnalysisBatchPlan {
   const emptyPlan: TextAnalysisBatchPlan = {
@@ -346,8 +243,9 @@ function buildTextAnalysisBatchPlan(
   if (chunks.length === 0) return emptyPlan;
   const maxBatchChars = Math.max(800, opts?.maxBatchChars ?? MAX_TEXT_BATCH_CHARS);
   const maxBatchPages = Math.max(1, opts?.maxBatchPages ?? MAX_TEXT_BATCH_PAGES);
-  const maxBatchChunks = Math.max(1, opts?.maxBatchChunks ?? MAX_TEXT_BATCH_CHUNKS);
-  const maxBatches = Math.max(1, opts?.maxBatches ?? MAX_TEXT_BATCHES_PER_STAGE);
+  // Allow many small chunks without losing their headers to the prompt bound.
+  const maxBatchChunks = Math.max(1, Math.floor((MAX_SINGLE_BATCH_PROMPT_CHARS - maxBatchChars) / 64));
+
 
   const ordered = [...chunks].filter((c) => c.text.trim().length > 0).sort((a, b) => a.seq - b.seq);
   if (ordered.length === 0) return emptyPlan;
@@ -462,57 +360,19 @@ function buildTextAnalysisBatchPlan(
   }
   flush();
 
-  if (rawBatches.length <= maxBatches) {
-    return {
-      selectedBatches: rawBatches,
-      candidateBatches: rawBatches.length,
-      skippedBatches: 0,
-      inputChunks: ordered.length,
-      inputPages,
-      skippedChunkSeqs: [],
-      skippedPages: [],
-      truncatedByBatchCap: false,
-    };
-  }
-
-  const ranked = rawBatches
-    .map((batch, idx) => ({ batch, idx, score: scoreTextBatch(batch, idx) }))
-    .sort((a, b) => b.score - a.score || a.idx - b.idx);
-  const picked = ranked.slice(0, maxBatches).sort((a, b) => a.idx - b.idx);
-  const dropped = ranked.slice(maxBatches);
-
-  const skippedChunkSet = new Set<number>();
-  const skippedPageSet = new Set<number>();
-  for (const entry of dropped) {
-    for (const c of entry.batch.chunks) skippedChunkSet.add(c.seq);
-    for (const p of entry.batch.pageNumbers) skippedPageSet.add(p);
-  }
-
-  return {
-    selectedBatches: picked.map((entry, idx) => ({ ...entry.batch, index: idx })),
-    candidateBatches: rawBatches.length,
-    skippedBatches: dropped.length,
-    inputChunks: ordered.length,
-    inputPages,
-    skippedChunkSeqs: [...skippedChunkSet].sort((a, b) => a - b),
-    skippedPages: [...skippedPageSet].sort((a, b) => a - b),
-    truncatedByBatchCap: true,
-  };
+  return { ...emptyPlan, selectedBatches:rawBatches, candidateBatches:rawBatches.length, inputChunks:ordered.length, inputPages };
 }
 
 /**
  * 按页/小批拆分长画册文本分块（不再一刀切截取前 12k 字符）：
  *  - 先将超长单块按上限切分，再按 `meta.pageNumber`（缺失时按 `chunk.seq`）归组；
  *  - 高密度规格页（≥1800 字）独立成批避免多页打包触发单次超时或输出截断；轻页最多合并 2 页且 ≤3600 字；
- *  - 超长画册单阶段批次超过 `maxBatches`（默认 16 批）时，按规格表/参数/认证密度择优保留并恢复原始页序。
  */
 export function buildTextAnalysisBatches(
   chunks: readonly SellerDocumentChunkInput[],
   opts?: {
     readonly maxBatchChars?: number;
     readonly maxBatchPages?: number;
-    readonly maxBatchChunks?: number;
-    readonly maxBatches?: number;
   },
 ): SellerDocumentTextBatch[] {
   return buildTextAnalysisBatchPlan(chunks, opts).selectedBatches;
@@ -579,7 +439,6 @@ function mergeAttributeValues(existing: unknown, incoming: unknown): unknown {
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(item);
-    if (deduped.length >= MAX_ATTRIBUTE_ARRAY_ITEMS) break;
   }
   if (deduped.length === 0) return existing;
   if (deduped.length === 1 && !Array.isArray(existing) && !Array.isArray(incoming)) {
@@ -652,20 +511,9 @@ function scopeBatchProductsToChunks(
   });
 }
 
-function countProductAttributeRichness(attributes: Record<string, unknown> | undefined): number {
-  if (!attributes) return 0;
-  let count = 0;
-  for (const val of Object.values(attributes)) {
-    if (Array.isArray(val)) count += val.length;
-    else if (val !== undefined && val !== null && String(val).trim().length > 0) count += 1;
-  }
-  return count;
-}
-
 function mergeStringLists(
   a: readonly string[] | undefined,
   b: readonly string[] | undefined,
-  limit = 12,
 ): string[] | undefined {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -676,7 +524,6 @@ function mergeStringLists(
       if (!trimmed || seen.has(trimmed)) continue;
       seen.add(trimmed);
       out.push(trimmed);
-      if (out.length >= limit) return out;
     }
   }
   return out.length > 0 ? out : undefined;
@@ -692,18 +539,12 @@ function mergeNumberLists(
   return set.size > 0 ? [...set].sort((x, y) => x - y) : undefined;
 }
 
-/**
- * 清洗并跨批次合流同名产品：
- * - 先完整合流全部批次的同名产品（保留全部 distinct evidences、sourceChunkSeqs 与较高置信度），再按置信度与参数丰富度择优保留至多 60 款；
- * - 绝不按先后顺序丢弃高置信新型号，并如实返回 `truncatedProductsCount`。
- */
+/** 同名产品保留全部属性和出处，按首次出现的顺序返回。 */
 function cleanProductsWithStats(
   rawProducts: readonly SellerDocumentAiProduct[] | undefined,
-  maxProducts = MAX_PRODUCTS_PER_DOC,
 ): { readonly products: SellerDocumentAiProduct[]; readonly truncatedProductsCount: number } {
   if (!Array.isArray(rawProducts)) return { products: [], truncatedProductsCount: 0 };
-  const byKey = new Map<string, { product: SellerDocumentAiProduct; firstIndex: number }>();
-  let nextIndex = 0;
+  const byKey = new Map<string, { product: SellerDocumentAiProduct }>();
 
   for (const item of rawProducts) {
     if (!item || typeof item.name !== 'string') continue;
@@ -739,7 +580,6 @@ function cleanProductsWithStats(
     const existingEntry = byKey.get(key);
     if (!existingEntry) {
       byKey.set(key, {
-        firstIndex: nextIndex++,
         product: {
           name,
           ...(description ? { description } : {}),
@@ -794,28 +634,7 @@ function cleanProductsWithStats(
     };
   }
 
-  const allEntries = [...byKey.values()];
-  if (allEntries.length <= maxProducts) {
-    allEntries.sort((a, b) => a.firstIndex - b.firstIndex);
-    return { products: allEntries.map((e) => e.product), truncatedProductsCount: 0 };
-  }
-
-  const truncatedProductsCount = allEntries.length - maxProducts;
-  const kept = [...allEntries]
-    .sort((a, b) => {
-      if (b.product.confidence !== a.product.confidence) {
-        return b.product.confidence - a.product.confidence;
-      }
-      const richDiff =
-        countProductAttributeRichness(b.product.attributes) -
-        countProductAttributeRichness(a.product.attributes);
-      if (richDiff !== 0) return richDiff;
-      return a.firstIndex - b.firstIndex;
-    })
-    .slice(0, maxProducts)
-    .sort((a, b) => a.firstIndex - b.firstIndex);
-
-  return { products: kept.map((e) => e.product), truncatedProductsCount };
+  return { products: Array.from(byKey.values(), entry => entry.product), truncatedProductsCount: 0 };
 }
 
 function groupClaimSuggestions(
@@ -964,33 +783,9 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
-async function defaultResizePagePng(pngBytes: Buffer): Promise<Buffer> {
-  try {
-    const sharpMod = await import('sharp');
-    const sharpFn = (sharpMod.default ?? sharpMod) as unknown as (
-      input: Buffer,
-    ) => {
-      resize: (opts: { width: number; withoutEnlargement: boolean }) => {
-        png: (opts: { compressionLevel: number; palette?: boolean }) => { toBuffer: () => Promise<Buffer> };
-      };
-    };
-    const resized = await sharpFn(pngBytes)
-      .resize({ width: 1280, withoutEnlargement: true })
-      .png({ compressionLevel: 8 })
-      .toBuffer();
-    if (resized.byteLength <= MAX_VISION_IMAGE_BYTES) return resized;
-    return sharpFn(pngBytes)
-      .resize({ width: 960, withoutEnlargement: true })
-      .png({ compressionLevel: 9, palette: true })
-      .toBuffer();
-  } catch {
-    return pngBytes;
-  }
-}
-
 /**
- * L2 文本画册分批并发 AI 分析（prompt-v2）：
- * - 按页/小批（≤3600 字、高密度页独立成批，最多 16 批/阶段）以有界并发（默认 3）调用模型，突破 12k 截断与多页打包超时；
+ * L2 文本画册分批并发 AI 分析（prompt-v3）：
+ * - 按页/小批（≤3600 字、高密度页独立成批）以有界并发（默认 3）调用模型，突破 12k 截断与多页打包超时；
  * - Schema 校验失败或 JSON 截断时自动做至多 1 次结构化修复重试，多块批次仍失败时自动拆为单块子批兜底；
  * - 跨批次合并同名产品属性、保留所有成功批次的 products 与带 chunkSeq 原句的 claims（下游统一走待审路径）。
  */
@@ -1008,9 +803,7 @@ export async function analyzeSellerDocumentTextChunks(
   const contract = getTask(TASK_ID);
   if (!contract) return empty;
 
-  const plan = buildTextAnalysisBatchPlan(args.chunks, {
-    ...(args.maxBatches !== undefined ? { maxBatches: args.maxBatches } : {}),
-  });
+  const plan = buildTextAnalysisBatchPlan(args.chunks);
   const batches = plan.selectedBatches;
   if (batches.length === 0) return empty;
 
@@ -1121,6 +914,7 @@ export async function analyzeSellerDocumentTextChunks(
     const invokeOnce = async (promptText: string, corrId: string): Promise<SellerDocumentAiOutput> =>
       limiter.run(async () => {
         totalCalls += 1;
+        if (args.metrics) { args.metrics.modelCalls++; args.metrics.unknownCosts++; }
         const res = await executeStructuredTaskWithRuntime<SellerDocumentAiOutput>(
           args.gateway!,
           {
@@ -1138,6 +932,11 @@ export async function analyzeSellerDocumentTextChunks(
           },
           { telemetry: args.runtimeTelemetry },
         );
+        if (args.metrics) {
+          const cost = res.usage && microusdFromTokens(res.usage,{model:res.model});
+          args.metrics.modelCalls += (res.callCount ?? 1)-1;
+          if (typeof cost === "number") { args.metrics.costMicrousd += cost; args.metrics.unknownCosts--; }
+        }
         const validation = checkAgainstSchema(contract.outputSchema, res.data);
         if (!validation.valid) {
           throw new Error(`output invalid: ${(validation.errors ?? []).join('; ')}`);
@@ -1151,7 +950,7 @@ export async function analyzeSellerDocumentTextChunks(
         status: 'succeeded',
         ...(typeof out.industry === 'string' && out.industry.trim() ? { industry: out.industry.trim().slice(0, 200) } : {}),
         ...(typeof out.summary === 'string' && out.summary.trim() ? { summary: out.summary.trim().slice(0, 2000) } : {}),
-        products: cleanProductsWithStats(scoped, Number.MAX_SAFE_INTEGER).products,
+        products: cleanProductsWithStats(scoped).products,
         claims: groupClaimSuggestions(out.claims, allowedSeqs, undefined, provBySeq),
         coveredSeqs: batchSeqs,
         failedSeqs: [],
@@ -1243,7 +1042,7 @@ export async function analyzeSellerDocumentTextChunks(
             status: allSucceeded ? 'succeeded' : 'partial',
             ...(subIndustry ? { industry: subIndustry } : {}),
             ...(subSummary ? { summary: subSummary } : {}),
-            products: cleanProductsWithStats(subProducts, Number.MAX_SAFE_INTEGER).products,
+            products: cleanProductsWithStats(subProducts).products,
             claims: subClaims,
             coveredSeqs: [...coveredSeqSet].sort((a, b) => a - b),
             failedSeqs: [...failedSeqSet].sort((a, b) => a - b),
@@ -1310,7 +1109,6 @@ export async function analyzeSellerDocumentTextChunks(
 
   const { products: cleanedProducts, truncatedProductsCount } = cleanProductsWithStats(
     mergedProducts,
-    MAX_PRODUCTS_PER_DOC,
   );
   const coveredChunkSeqs = [...coveredSeqSet].sort((a, b) => a - b);
   const failedChunkSeqs = [...failedSeqSet].sort((a, b) => a - b);
@@ -1359,431 +1157,5 @@ export async function analyzeSellerDocumentTextChunks(
     products: cleanedProducts,
     modelSuggestionsByChunk: mergedClaims,
     batchStats,
-  };
-}
-
-/**
- * L3 稀疏页多模态视觉逐页并发兜底（prompt-v2）：
- * - 最多 6 页压缩为 ≤1280px PNG，按单页粒度（每批 1 张、共享并发上限 ≤3）调用视觉模型，消除多页打包超时；
- * - 同步输出带显式 `<!-- doc-page:N source=vision_ocr image_sha256=... -->` 标记的完整 Markdown 转写、
- *   跨页合并产品清单与按页码索引且自带 `sourceKind='vision_ocr'` / `pageImageSha256` 的结构化建议；
- * - 阶段二结构化自动切分超长转写文本（绝不按 8000 字截断），并将转写与结构化两阶段的失败/跳过如实汇总至 `batchStats`。
- */
-export async function analyzeSellerDocumentVisionPages(
-  args: AnalyzeSellerDocumentVisionArgs,
-): Promise<SellerDocumentAiAnalysisResult> {
-  const empty: SellerDocumentAiAnalysisResult = {
-    skipped: true,
-    visionUsed: false,
-    products: [],
-    modelSuggestionsByChunk: new Map(),
-  };
-  if (!args.gateway || args.pageImages.length === 0) return empty;
-  args.signal?.throwIfAborted();
-  const contract = getTask(TASK_ID);
-  if (!contract) return empty;
-
-  const resize = args.resizePng ?? defaultResizePagePng;
-  const sortedInput = [...args.pageImages].sort((a, b) => a.pageNo - b.pageNo);
-  const pages = sortedInput.slice(0, MAX_VISION_PAGES);
-  const cappedPages = sortedInput.slice(MAX_VISION_PAGES).map((p) => p.pageNo);
-  const visionModel = resolveVisionModel();
-  const concurrency = Math.max(1, Math.min(args.concurrency ?? VISION_PAGE_CONCURRENCY, MAX_VISION_PAGES));
-  const sharedLimiter = createConcurrencyLimiter(concurrency);
-
-  // 逐页压缩并构造 VisionReviewImage（每批固定 MAX_VISION_BATCH_IMAGES=1 张，保证页码与图像摘要 100% 精确归属）
-  interface PreparedVisionPage {
-    readonly pageNo: number;
-    readonly imageSha256: string;
-    readonly images: readonly VisionReviewImage[];
-  }
-  const prepared: PreparedVisionPage[] = [];
-  const rejectedPrepPages: number[] = [];
-  for (let i = 0; i < pages.length; i += MAX_VISION_BATCH_IMAGES) {
-    args.signal?.throwIfAborted();
-    const page = pages[i]!;
-    const png = await resize(page.pngBytes);
-    if (png.byteLength < 8 || png.byteLength > MAX_VISION_IMAGE_BYTES) {
-      rejectedPrepPages.push(page.pageNo);
-      continue;
-    }
-    // 校验 PNG 文件头，避免畸形图触碰网关硬拒绝
-    if (png[0] !== 0x89 || png[1] !== 0x50 || png[2] !== 0x4e || png[3] !== 0x47) {
-      rejectedPrepPages.push(page.pageNo);
-      continue;
-    }
-    const bytes = new Uint8Array(png.byteLength);
-    bytes.set(png);
-    const imageSha256 = createHash('sha256').update(bytes).digest('hex');
-    prepared.push({
-      pageNo: page.pageNo,
-      imageSha256,
-      images: [
-        {
-          materialClass: 'workspace_seller_document_page',
-          workspaceId: args.workspaceId,
-          artifactId: `seller-doc-${args.documentId.slice(0, 8)}-p${page.pageNo}`,
-          sha256: imageSha256,
-          mimeType: 'image/png',
-          bytes,
-          target: {
-            locale: 'und',
-            pageId: `page-${page.pageNo}`,
-            breakpoint: 1440,
-          },
-        },
-      ],
-    });
-  }
-  if (prepared.length === 0) return empty;
-
-  let gracefulAborted = false;
-  let totalCalls = 0;
-  let repairRetries = 0;
-
-  interface VisionPageOutcome {
-    readonly ok: boolean;
-    readonly pageNo: number;
-    readonly imageSha256: string;
-    readonly industry?: string;
-    readonly summary?: string;
-    readonly transcribedMarkdown?: string;
-    readonly products: readonly SellerDocumentAiProduct[];
-    readonly claims: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
-  }
-
-  const canRunTextStructuring = typeof args.gateway.generateStructured === 'function';
-
-  const processSinglePage = async (item: PreparedVisionPage): Promise<VisionPageOutcome> => {
-    const failPage = (): VisionPageOutcome => ({
-      ok: false,
-      pageNo: item.pageNo,
-      imageSha256: item.imageSha256,
-      products: [],
-      claims: new Map(),
-    });
-    if (gracefulAborted) return failPage();
-    args.signal?.throwIfAborted();
-    const allowedPageSet = new Set([item.pageNo]);
-    const provBySeq = new Map<number, { sourceKind: ChunkSourceKind; pageNumber: number; pageImageSha256: string }>([
-      [item.pageNo, { sourceKind: 'vision_ocr', pageNumber: item.pageNo, pageImageSha256: item.imageSha256 }],
-    ]);
-
-    const stageSchema = canRunTextStructuring
-      ? SELLER_DOCUMENT_VISION_TRANSCRIBE_OUTPUT_SCHEMA
-      : contract.outputSchema;
-    const stageSystem = canRunTextStructuring
-      ? SELLER_DOCUMENT_VISION_TRANSCRIBE_SYSTEM
-      : contract.description;
-    const basePrompt = canRunTextStructuring
-      ? [
-          `文件名称：${args.filename}（第 ${item.pageNo} 页扫描/印刷页图像）`,
-          '请将本页扫描/印刷图像忠实完整转写为纯 Markdown 并返回紧凑 JSON：',
-          '1. transcribedMarkdown（必填）：完整转写本页全部标题、产品型号、规格参数表（标准纯 Markdown 表格，禁止 <sup>/<sub>/<br> 等 HTML 标签，表头用纯文本 Min. / Typ. / Max. / Unit，单元格换行用空格或 / 代替；保留列头单位、全部行、负号 -/±、空位 —、空格千分位如 20 000、德/欧小数逗号如 0,01 mm）、认证与交期；',
-          '2. products：仅列出本页出现的具体产品/型号名称与置信度（≤25 项）；',
-          '3. 如本页明确包含主行业与企业简介，填 industry / summary；未出现则省略。',
-        ].join('\n')
-      : [
-          `文件名称：${args.filename}（第 ${item.pageNo} 页扫描/印刷页图像）`,
-          '请忠实完整阅读本页画册图像并返回严格符合 JSON Schema 的结构化 JSON：',
-          '1. transcribedMarkdown（完整忠实转写）：把本页全部标题、产品型号、规格参数表（纯 Markdown 表格，禁止 <sup>/<sub>/<br> HTML 标签，保留列头单位、负号/±/空位 —/空格千分位/德欧小数逗号）、认证与交期完整转写；',
-          '2. products：提取本页出现的具体产品型号/名称、简述、attributes（≤25 项），严格按行/列隔离绝不跨型号混绑；',
-          `3. claims：输出本页核心规格行与认证事实（≤25 条），chunkSeq 固定填 ${item.pageNo}，quote 逐字摘抄 transcribedMarkdown 单行/表行；`,
-          '4. 如本页明确包含所属主行业与企业简介，填 industry / summary；未出现则省略。',
-        ].join('\n');
-
-    const invokeOnce = async (promptText: string, corrId: string): Promise<SellerDocumentAiOutput> =>
-      sharedLimiter.run(async () => {
-        totalCalls += 1;
-        const res = await executeVisionTaskWithRuntime<SellerDocumentAiOutput>(
-          args.gateway!,
-          {
-            task: TASK_ID,
-            prompt: promptText,
-            system: stageSystem,
-            model: visionModel,
-            schema: stageSchema,
-            images: [...item.images],
-            maxTokens: Math.min(contract.maxOutputTokens ?? 4096, 8192),
-            maxCostCents: Math.min(contract.maxCostCents ?? 15, 30),
-            signal: args.signal,
-          },
-          {
-            workspaceId: args.workspaceId,
-            correlationId: corrId,
-          },
-        );
-        const validation = checkAgainstSchema(stageSchema, res.data);
-        if (!validation.valid) {
-          throw new Error(`VISION_REVIEW_SCHEMA_INVALID: ${(validation.errors ?? []).join('; ')}`);
-        }
-        return res.data;
-      });
-
-    const toOutcome = (out: SellerDocumentAiOutput): VisionPageOutcome => {
-      const taggedProducts = (out.products ?? []).map((p) => ({
-        ...p,
-        sourceKind: 'vision_ocr' as const,
-        pageNumber: item.pageNo,
-        pageImageSha256: item.imageSha256,
-      }));
-      return {
-        ok: true,
-        pageNo: item.pageNo,
-        imageSha256: item.imageSha256,
-        ...(typeof out.industry === 'string' && out.industry.trim() ? { industry: out.industry.trim().slice(0, 200) } : {}),
-        ...(typeof out.summary === 'string' && out.summary.trim() ? { summary: out.summary.trim().slice(0, 2000) } : {}),
-        ...(typeof out.transcribedMarkdown === 'string' && out.transcribedMarkdown.trim()
-          ? { transcribedMarkdown: out.transcribedMarkdown.trim() }
-          : {}),
-        products: cleanProductsWithStats(taggedProducts, Number.MAX_SAFE_INTEGER).products,
-        claims: groupClaimSuggestions(out.claims, allowedPageSet, item.pageNo, provBySeq),
-      };
-    };
-
-    try {
-      return toOutcome(await invokeOnce(basePrompt, `seller-doc-vision:${args.documentId}:p${item.pageNo}`));
-    } catch (firstErr) {
-      if (args.signal?.aborted) {
-        if (!isTimeoutAbortSignal(args.signal)) throw firstErr;
-        log.warn(`seller document L3 vision page timed out (${args.documentId}, page=${item.pageNo})`);
-        return failPage();
-      }
-      if (isGracefulSkipError(firstErr)) {
-        gracefulAborted = true;
-        log.warn(
-          `seller document L3 vision page skipped (gateway/budget unavailable) (${args.documentId}, page=${item.pageNo}): ${
-            firstErr instanceof Error ? firstErr.message : String(firstErr)
-          }`,
-        );
-        return failPage();
-      }
-
-      let lastErr: unknown = firstErr;
-      if (MAX_SCHEMA_REPAIR_RETRIES > 0 && isRecoverableSchemaOrJsonError(firstErr) && !args.signal?.aborted) {
-        repairRetries += 1;
-        const reason = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        try {
-          return toOutcome(
-            await invokeOnce(
-              buildSchemaRepairPrompt(basePrompt, reason, 'vision'),
-              `seller-doc-vision:${args.documentId}:p${item.pageNo}:repair`,
-            ),
-          );
-        } catch (repairErr) {
-          if (args.signal?.aborted) {
-            if (!isTimeoutAbortSignal(args.signal)) throw repairErr;
-            return failPage();
-          }
-          if (isGracefulSkipError(repairErr)) {
-            gracefulAborted = true;
-            return failPage();
-          }
-          lastErr = repairErr;
-        }
-      }
-
-      log.warn(
-        `seller document L3 vision page skipped (${args.documentId}, page=${item.pageNo}): ${
-          lastErr instanceof Error ? lastErr.message : String(lastErr)
-        }`,
-      );
-      return failPage();
-    }
-  };
-
-  const outcomes = await runWithConcurrency(prepared, concurrency, (item) => processSinglePage(item));
-  outcomes.sort((a, b) => a.pageNo - b.pageNo);
-
-  const mergedProducts: SellerDocumentAiProduct[] = [];
-  const mergedClaims = new Map<number, ModelClaimSuggestion[]>();
-  const pageProvenance = new Map<number, VisionPageProvenance>();
-  const fullyStructuredPages = new Set<number>();
-  const mdSections: string[] = [];
-  const mdChunksForStructuring: SellerDocumentChunkInput[] = [];
-  const failedPagesSet = new Set<number>(rejectedPrepPages);
-  const skippedPagesSet = new Set<number>(cappedPages);
-  let industry: string | undefined;
-  let summary: string | undefined;
-  let succeededTranscriptions = 0;
-
-  for (const outcome of outcomes) {
-    if (!outcome.ok) {
-      failedPagesSet.add(outcome.pageNo);
-      continue;
-    }
-    succeededTranscriptions += 1;
-    pageProvenance.set(outcome.pageNo, {
-      sourceKind: 'vision_ocr',
-      pageImageSha256: outcome.imageSha256,
-    });
-    if (!industry && outcome.industry) industry = outcome.industry;
-    if (!summary && outcome.summary) summary = outcome.summary;
-    if (outcome.transcribedMarkdown) {
-      mdSections.push(
-        `${formatDocPageMarker(outcome.pageNo, {
-          sourceKind: 'vision_ocr',
-          pageImageSha256: outcome.imageSha256,
-        })}\n${outcome.transcribedMarkdown}`,
-      );
-      if (canRunTextStructuring && outcome.claims.size === 0) {
-        mdChunksForStructuring.push({
-          seq: outcome.pageNo,
-          text: outcome.transcribedMarkdown,
-          meta: {
-            pageNumber: outcome.pageNo,
-            sourceKind: 'vision_ocr' as const,
-            pageImageSha256: outcome.imageSha256,
-          },
-        });
-      } else {
-        fullyStructuredPages.add(outcome.pageNo);
-      }
-    }
-    mergedProducts.push(...outcome.products);
-    mergeClaimMaps(mergedClaims, outcome.claims);
-  }
-
-  if (succeededTranscriptions === 0 && args.signal?.aborted) {
-    throw args.signal.reason ?? new Error('The operation was aborted due to timeout');
-  }
-
-  // 阶段二：基于视觉忠实转写的逐页 Markdown，调用轻量文本模型提取完整规格产品与逐字引文 claims（保留 sourceKind='vision_ocr' 与页图 SHA-256）
-  let splitFallbacks = 0;
-  let structPartialBatches = 0;
-  let structTruncatedByBatchCap = false;
-  let structTruncatedChars = 0;
-  let structFailed = false;
-  if (canRunTextStructuring && mdChunksForStructuring.length > 0 && !args.signal?.aborted) {
-    try {
-      const structured = await analyzeSellerDocumentTextChunks({
-        gateway: args.gateway,
-        workspaceId: args.workspaceId,
-        documentId: args.documentId,
-        filename: args.filename,
-        chunks: mdChunksForStructuring,
-        correlationSuffix: 'vision-struct',
-        concurrency,
-        signal: args.signal,
-        _sharedLimiter: sharedLimiter,
-      });
-      if (structured.batchStats) {
-        totalCalls += structured.batchStats.totalCalls;
-        repairRetries += structured.batchStats.repairRetries;
-        splitFallbacks += structured.batchStats.splitFallbacks;
-        structPartialBatches = structured.batchStats.partialBatches;
-        structTruncatedByBatchCap = structured.batchStats.truncatedByBatchCap;
-        structTruncatedChars = structured.batchStats.truncatedChars;
-        for (const p of structured.batchStats.coveredPages) {
-          fullyStructuredPages.add(p);
-        }
-        for (const p of structured.batchStats.skippedPages) {
-          fullyStructuredPages.delete(p);
-          skippedPagesSet.add(p);
-        }
-        for (const p of structured.batchStats.failedPages) {
-          fullyStructuredPages.delete(p);
-          failedPagesSet.add(p);
-        }
-        if (structured.batchStats.failedBatches > 0 || structured.batchStats.partialBatches > 0) {
-          structFailed = true;
-        }
-      }
-      if (!structured.skipped) {
-        if (!industry && structured.industry) industry = structured.industry;
-        if (!summary && structured.summary) summary = structured.summary;
-        // 显式保证二段结构化产出的所有产品与建议均带 sourceKind='vision_ocr' 与对应页图 SHA-256
-        for (const p of structured.products) {
-          const prov = p.pageNumber !== undefined ? pageProvenance.get(p.pageNumber) : undefined;
-          mergedProducts.push({
-            ...p,
-            sourceKind: 'vision_ocr',
-            ...(prov && !p.pageImageSha256 ? { pageImageSha256: prov.pageImageSha256 } : {}),
-          });
-        }
-        for (const [pageNo, list] of structured.modelSuggestionsByChunk.entries()) {
-          const prov = pageProvenance.get(pageNo);
-          const stamped = list.map((item) => ({
-            ...item,
-            sourceKind: 'vision_ocr' as const,
-            pageNumber: item.pageNumber ?? pageNo,
-            ...(prov ? { pageImageSha256: item.pageImageSha256 ?? prov.pageImageSha256 } : {}),
-          }));
-          mergeClaimMaps(mergedClaims, new Map([[pageNo, stamped]]));
-        }
-      } else {
-        structFailed = true;
-        for (const ch of mdChunksForStructuring) {
-          fullyStructuredPages.delete(ch.seq);
-          failedPagesSet.add(ch.seq);
-        }
-      }
-    } catch (structErr) {
-      if (args.signal?.aborted && !isTimeoutAbortSignal(args.signal)) throw structErr;
-      structFailed = true;
-      for (const ch of mdChunksForStructuring) {
-        fullyStructuredPages.delete(ch.seq);
-        failedPagesSet.add(ch.seq);
-      }
-      log.warn(
-        `seller document L3 vision text-structuring degraded (${args.documentId}): ${
-          structErr instanceof Error ? structErr.message : String(structErr)
-        }`,
-      );
-    }
-  }
-
-  const { products: cleanedProducts, truncatedProductsCount } = cleanProductsWithStats(
-    mergedProducts,
-    MAX_PRODUCTS_PER_DOC,
-  );
-  const inputPages = sortedInput.map((p) => p.pageNo);
-  const coveredPages = [...fullyStructuredPages].sort((a, b) => a - b);
-  const failedPages = [...failedPagesSet].sort((a, b) => a - b);
-  const skippedPages = [...skippedPagesSet].sort((a, b) => a - b);
-  const partialPages = outcomes.filter((o) => o.ok && !fullyStructuredPages.has(o.pageNo)).length;
-  const extractionComplete =
-    failedPages.length === 0 &&
-    skippedPages.length === 0 &&
-    partialPages === 0 &&
-    !structFailed &&
-    !structTruncatedByBatchCap &&
-    structTruncatedChars === 0;
-
-  const batchStats: SellerDocumentAiBatchStats = {
-    totalBatches: prepared.length,
-    candidateBatches: sortedInput.length,
-    skippedBatches: cappedPages.length,
-    succeededBatches: coveredPages.length,
-    partialBatches: partialPages + structPartialBatches,
-    failedBatches: prepared.length - succeededTranscriptions,
-    inputChunks: sortedInput.length,
-    coveredChunkSeqs: coveredPages,
-    skippedChunkSeqs: skippedPages,
-    failedChunkSeqs: failedPages,
-    inputPages,
-    coveredPages,
-    skippedPages,
-    failedPages,
-    truncatedByBatchCap: cappedPages.length > 0 || structTruncatedByBatchCap,
-    truncatedChars: structTruncatedChars,
-    truncatedProductsCount,
-    extractionComplete,
-    repairRetries,
-    splitFallbacks,
-    totalCalls,
-  };
-
-  return {
-    skipped: succeededTranscriptions === 0,
-    visionUsed: succeededTranscriptions > 0,
-    ...(industry ? { industry } : {}),
-    ...(summary ? { summary } : {}),
-    ...(mdSections.length > 0 ? { transcribedMarkdown: mdSections.join('\n\n') } : {}),
-    products: cleanedProducts,
-    modelSuggestionsByChunk: mergedClaims,
-    batchStats,
-    pageProvenance,
-    fullyStructuredPages,
   };
 }

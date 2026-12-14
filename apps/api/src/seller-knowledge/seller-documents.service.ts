@@ -31,7 +31,7 @@ import {
 
 /** 允许的资料类型 → kind 与单文件上限（字节）。HTML/SVG/可执行类永不入列。 */
 const MIME_KIND: Record<string, { kind: string; maxBytes: number }> = {
-  'application/pdf': { kind: 'pdf', maxBytes: 50 * 1024 * 1024 },
+  'application/pdf': { kind: 'pdf', maxBytes: 200 * 1024 * 1024 },
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': {
     kind: 'docx',
     maxBytes: 50 * 1024 * 1024,
@@ -112,7 +112,7 @@ export function sellerDocumentCanonicalKey(
 /** ingest 工作流启动器（2b 接 Temporal；本 PR 用占位实现，文档停在 queued）。 */
 export const SELLER_DOCUMENTS_INGEST_LAUNCHER = Symbol('SELLER_DOCUMENTS_INGEST_LAUNCHER');
 export interface SellerDocumentsIngestLauncher {
-  launchIngest(input: { workspaceId: string; companyId: string; documentId: string }): Promise<void>;
+  launchIngest(input: { resumePage?: number; workspaceId: string; companyId: string; documentId: string }): Promise<void>;
 }
 
 type SellerDocumentRow = Prisma.SellerDocumentGetPayload<Record<string, never>>;
@@ -390,7 +390,7 @@ export class SellerDocumentsService {
       });
     }
     try {
-      await this.storage.putObject(row.objectKey, Buffer.from(bytes), row.mime);
+      await this.storage.putObject(row.objectKey, body, row.mime);
     } catch {
       throw storageUnavailable();
     }
@@ -829,6 +829,13 @@ export class SellerDocumentsService {
 
   async retry(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
     const row = await this.get(ctx, documentId);
+    if (row.status === 'ready' && row.mime === 'application/pdf') {
+      const meta = row.parsedMeta as Record<string,unknown> | null;
+      const next = meta?.nextUnprocessedPage;
+      const resumePage = typeof next === 'number' && Number.isSafeInteger(next) && next > 1 ? next : 1;
+      await this.launcher.launchIngest({workspaceId:ctx.workspaceId,companyId:row.companyId,documentId,resumePage});
+      return row;
+    }
     const expiredProcessing =
       row.status === 'processing' &&
       (!row.leaseUntil || row.leaseUntil.getTime() <= Date.now());

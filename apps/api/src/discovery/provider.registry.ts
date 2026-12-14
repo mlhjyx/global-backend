@@ -33,7 +33,6 @@ import { DigitalFootprintProvider } from './providers/digital-footprint.provider
 import { StructuredHarvestProvider } from './providers/structured-harvest.provider';
 import { SelfHostedEmailVerifier } from './providers/email-verify.provider';
 import { ModelGateway } from '../model-gateway/model-gateway';
-import type { DoclingClient } from '../infra-clients/docling.client';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import providerSourceClassManifest from './provider-source-classes.json';
@@ -77,7 +76,6 @@ export class DiscoveryProviderRegistry {
     broker?: ExecutionBroker;
     prisma?: PrismaClient;
     runtimeTelemetry?: RuntimeTelemetry;
-    docling?: DoclingClient;
   }) {
     const broker = deps?.broker;
     this.broker = broker;
@@ -93,7 +91,6 @@ export class DiscoveryProviderRegistry {
         gateway: deps.gateway,
         broker,
         runtimeTelemetry: deps.runtimeTelemetry,
-        docling: deps.docling,
       });
       this.discovery.push(web);
       // 决策人抽取排联系人发现首位，但调用方会 fan-out 全部 ENABLED adapter；顺序只让同 tx 持久化时

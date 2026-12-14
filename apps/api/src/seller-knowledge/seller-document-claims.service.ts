@@ -1,3 +1,4 @@
+import { documentFactKey } from '../claim/document-fact-key';
 import { hasValidQuoteBoundaries } from '../company/claim-evidence-grounding';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -65,6 +66,7 @@ export interface CreateDocumentClaimDraftProvenance {
 
 export interface SuggestDocumentClaimsOptions {
   readonly chunkSeqs?: readonly number[];
+  readonly automatic?: boolean;
   readonly maxChunks?: number;
   readonly maxCandidates?: number;
   readonly modelSuggestionsByChunk?: ReadonlyMap<number, readonly ModelClaimSuggestion[]>;
@@ -299,8 +301,8 @@ export class SellerDocumentClaimsService {
     coveredPages: number[];
     candidates: SuggestedDocumentClaimItem[];
   }> {
-    const maxChunks = Math.max(1, Math.min(opts.maxChunks ?? DEFAULT_ASSISTED_CHUNKS, MAX_ASSISTED_CHUNKS));
-    const maxCandidates = Math.max(
+    const maxChunks = opts.automatic ? opts.chunkSeqs?.length : Math.max(1, Math.min(opts.maxChunks ?? DEFAULT_ASSISTED_CHUNKS, MAX_ASSISTED_CHUNKS));
+    const maxCandidates = opts.automatic ? Number.MAX_SAFE_INTEGER : Math.max(
       1,
       Math.min(opts.maxCandidates ?? DEFAULT_ASSISTED_CANDIDATES, MAX_ASSISTED_CANDIDATES),
     );
@@ -314,7 +316,7 @@ export class SellerDocumentClaimsService {
         },
         select: { documentId: true, seq: true, text: true, meta: true },
         orderBy: { seq: 'asc' },
-        take: maxChunks,
+        ...(maxChunks ? { take: maxChunks } : {}),
       });
       let droppedModelSuggestions = 0;
       let foldedDuplicatesCount = 0;
@@ -537,7 +539,7 @@ export class SellerDocumentClaimsService {
           const headingPath = readChunkHeadingPath(chunk.meta);
           const chunkProv = readChunkProvenance(chunk.meta);
           const proposal = proposeDocumentClaimCandidates(chunk.text, sugList, {
-            maxCandidates: MAX_ASSISTED_CANDIDATES,
+            maxCandidates,
             skipDeterministic: true,
             ...(headingPath ? { headingPath } : {}),
             ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
@@ -565,7 +567,7 @@ export class SellerDocumentClaimsService {
           const headingPath = readChunkHeadingPath(chunk.meta);
           const chunkProv = readChunkProvenance(chunk.meta);
           const detList = extractDeterministicDocumentClaims(chunk.text, {
-            maxCandidates: 12,
+            maxCandidates: opts.automatic ? Number.MAX_SAFE_INTEGER : 12,
             ...(headingPath ? { headingPath } : {}),
             ...(chunkProv.sourceKind ? { sourceKind: chunkProv.sourceKind } : {}),
             ...(chunkProv.pageNumber !== undefined ? { pageNumber: chunkProv.pageNumber } : {}),
@@ -611,7 +613,17 @@ export class SellerDocumentClaimsService {
   ) {
     const suggested = await this.suggestClaimCandidates(ctx, companyId, documentId, opts);
     const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
+    const prior = opts.automatic ? await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+      tx.claim.findMany({
+        where: {workspaceId:ctx.workspaceId,companyId,documentClaimEvidence:{some:{}}},
+        select:{type:true,statement:true},
+      })) : [];
+    const key = (claim: {type:string;statement:string}) => claim.type + ':' + documentFactKey(claim.statement);
+    const seen = new Set(prior.map(key));
+    let duplicates = 0;
     for (const candidate of suggested.candidates) {
+      if (opts.automatic && seen.has(key(candidate))) { duplicates++; continue; }
+      seen.add(key(candidate));
       created.push(
         await this.createDraft(ctx, companyId, documentId, {
           reference: candidate.reference,
@@ -636,7 +648,7 @@ export class SellerDocumentClaimsService {
       parseRevision: suggested.parseRevision,
       scannedChunks: suggested.scannedChunks,
       droppedModelSuggestions: suggested.droppedModelSuggestions,
-      foldedDuplicatesCount: suggested.foldedDuplicatesCount,
+      foldedDuplicatesCount: suggested.foldedDuplicatesCount + duplicates,
       truncatedCandidatesCount: suggested.truncatedCandidatesCount,
       coveredPages: suggested.coveredPages,
       drafts: created,

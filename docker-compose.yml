@@ -181,18 +181,6 @@ services:
       retries: 40
       start_period: 60s
 
-  # Docling parses seller documents and PDFs encountered during acquisition. Dev runs
-  # unprivileged but retains egress because first convert downloads layout models;
-  # production pre-bakes models and disables network.
-  docling:
-    image: ghcr.io/docling-project/docling-serve@sha256:09fc953cbe973b0a3a3db437479949a7290728ca00b2db93d56a53d01e6f7bd0
-    container_name: global-docling
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:5001:5001"
-    environment:
-      - DOCLING_SERVE_ENABLE_UI=0
-
   # Self-hosted meta-search (discovery entry point for public intelligence).
   # Server-to-server only — never expose beyond localhost (limiter is off).
   searxng:

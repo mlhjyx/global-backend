@@ -6,7 +6,7 @@
  *    支撑 Gate 1 试点（琏升科技 HJT 电池与组件）及全球新能源获客。
  *
  * 直抓准入门禁（2026-12-07 口径更新）：
- *  - 通用抽取为主（`crawl4ai.fetch` 渲染 + 翻页 + 名录抽取，PDF 走 Docling）；
+ *  - 通用抽取为主（`crawl4ai.fetch` 渲染 + 翻页 + 名录抽取，PDF 走 本机文档读取器）；
  *  - `status === 'enabled'`、非明确 robots 禁抓（`robotsPolicy !== 'B'`）且有效 `https` 展商网址即可直抓；
  *    网站条款文字（ToS）不再作拦截门槛，运行时继续尊重 robots.txt，遇 401/403/429/验证码/登录墙即停；
  *  - robots 明确禁止或 WAF/CAPTCHA 阻断的站点仍标 `blocked`（绝不绕过反爬/验证码，

@@ -1,11 +1,23 @@
 import { patched, proxyActivities, sleep } from '@temporalio/workflow';
 import type { createSellerDocumentActivities, SellerDocumentIngestInput } from './seller-document.activities';
-import { MAX_SELLER_DOCUMENT_INGEST_ATTEMPTS, MAX_SELLER_DOCUMENT_RETRY_SECONDS } from './seller-document-ingest-policy';
+import {
+  MAX_PDF_PAGES_PER_RUN,
+  MAX_SELLER_DOCUMENT_INGEST_ATTEMPTS,
+  MAX_SELLER_DOCUMENT_RETRY_SECONDS,
+} from './seller-document-ingest-policy';
 
 type SellerDocumentActivities = ReturnType<typeof createSellerDocumentActivities>;
 
-const activities = proxyActivities<SellerDocumentActivities>({
-  startToCloseTimeout: '10 minutes', // Docling 长解析（300s 上限）+ 分批向量化
+const legacyActivities = proxyActivities<SellerDocumentActivities>({
+  startToCloseTimeout: '10 minutes',
+  heartbeatTimeout: '20 seconds',
+  retry: { maximumAttempts: 3 },
+});
+
+// A dense segment can exceed ten minutes during model throttling. Heartbeats
+// still detect worker loss promptly, independently of the wall-clock limit.
+const segmentActivities = proxyActivities<SellerDocumentActivities>({
+  startToCloseTimeout: '45 minutes',
   heartbeatTimeout: '20 seconds',
   retry: { maximumAttempts: 3 },
 });
@@ -30,6 +42,7 @@ export type { SellerDocumentIngestInput };
 export async function sellerDocumentIngestWorkflow(
   input: SellerDocumentIngestInput,
 ): Promise<Awaited<ReturnType<SellerDocumentActivities['processSellerDocument']>>> {
+  const activities = patched('seller-document-segment-timeout-v1') ? segmentActivities : legacyActivities;
   const first = await activities.processSellerDocument(input);
   let current = first;
   if (patched(QUEUED_RETRY_PATCH_ID) && current.outcome === 'queued') {
@@ -38,10 +51,7 @@ export async function sellerDocumentIngestWorkflow(
     const maxSleepSeconds = durableRetry ? MAX_SELLER_DOCUMENT_RETRY_SECONDS : MAX_RETRY_SLEEP_SECONDS;
     for (let retry = 0; retry < maxRetries && current.outcome === 'queued'; retry += 1) {
       const rawWait = current.retryAfterSeconds ?? 60;
-      const waitSeconds = Math.min(
-        Math.max(rawWait, MIN_RETRY_SLEEP_SECONDS),
-        maxSleepSeconds,
-      );
+      const waitSeconds = Math.min(Math.max(rawWait, MIN_RETRY_SLEEP_SECONDS), maxSleepSeconds);
       await sleep((waitSeconds + RETRY_CLOCK_BUFFER_SECONDS) * 1000);
       current = await activities.processSellerDocument(input);
     }
@@ -58,11 +68,20 @@ export async function sellerDocumentIngestWorkflow(
     typeof current.nextStartPage === 'number' &&
     patched(TAIL_PAGES_PATCH_ID)
   ) {
-    await activities.processSellerDocumentTailPages({
-      ...input,
-      startPage: current.nextStartPage,
-      ...(typeof current.totalPages === 'number' ? { totalPages: current.totalPages } : {}),
-    });
+    if (patched('seller-document-page-segments-v2')) {
+      const end = (input.resumePage ?? 1) + MAX_PDF_PAGES_PER_RUN - 1;
+      let startPage = current.nextStartPage;
+      while (startPage <= end) {
+        const batch = await activities.processSellerDocumentTailPages({ ...input, startPage });
+        if (!batch.totalPages || batch.parsedPages < startPage || batch.parsedPages >= batch.totalPages) break;
+        startPage = batch.parsedPages + 1;
+      }
+    } else
+      await activities.processSellerDocumentTailPages({
+        ...input,
+        startPage: current.nextStartPage,
+        ...(typeof current.totalPages === 'number' ? { totalPages: current.totalPages } : {}),
+      });
   }
   return current;
 }

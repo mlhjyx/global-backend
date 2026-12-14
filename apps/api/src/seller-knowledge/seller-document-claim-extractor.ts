@@ -1121,7 +1121,8 @@ export function computeClaimCandidateSemanticKey(input: {
 
 function clampMaxCandidates(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) return DEFAULT_MAX_CANDIDATES;
-  return Math.min(raw, HARD_MAX_CANDIDATES);
+  // Internal automatic ingestion explicitly requests all grounded facts in this bounded chunk.
+  return raw === Number.MAX_SAFE_INTEGER ? raw : Math.min(raw, HARD_MAX_CANDIDATES);
 }
 
 /** 零幻觉确定性抽取：仅产出可由服务端 UTF-8 字节边界 100% 复核的候选 Claim。 */
@@ -1248,7 +1249,14 @@ export function proposeDocumentClaimCandidates(
       droppedModelSuggestions += 1;
       continue;
     }
-    const statement = normalizeStatement(suggestion.statement);
+    // A translated organization name can point at another company even when every
+    // number matches. Keep the quoted original when no Han spelling is attested.
+    const keepOriginal = suggestion.type === 'company_fact'
+      && /\p{Script=Han}/u.test(suggestion.statement)
+      && !/\p{Script=Han}/u.test(suggestion.quote)
+      && /\b[A-Z][A-Za-z&.-]+(?:\s+[A-Z][A-Za-z&.-]+){0,4}\s+(?:Technology|Technologies|Group|Corporation|Limited|Inc|Ltd|GmbH)\b/u.test(suggestion.quote)
+      && validDocumentClaimStatement(suggestion.quote);
+    const statement = normalizeStatement(keepOriginal ? suggestion.quote : suggestion.statement);
     const stmtOrderingCodes = extractCatalogOrderingCodes(statement);
     let groundedLocation: LocatedQuoteRange | null = null;
     let ambiguousLocation: { readonly located: LocatedQuoteRange; readonly lineIdx: number } | null = null;

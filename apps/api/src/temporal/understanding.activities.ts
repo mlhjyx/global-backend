@@ -1,3 +1,4 @@
+import { documentFactKey } from '../claim/document-fact-key';
 import { cachedAllowedDelay, cachedRobotsRule } from '../adapters/robots';
 import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
@@ -338,7 +339,7 @@ function policyDenialFailure(error: unknown): ApplicationFailure | null {
  * Activities do the real (side-effectful) work — DB writes go through
  * withWorkspace so RLS confines them to the tenant. Crawling runs on Crawl4AI
  * (WebCrawlerProvider); extraction runs through the ModelGateway with the model
- * chosen per AI Task Contract. Docling handles UPLOADED documents in a separate
+ * chosen per AI Task Contract. Document ingestion handles UPLOADED documents in a separate
  * ingestion path (KNW-001) — not here.
  */
 export function createUnderstandingActivities(deps: {
@@ -2381,6 +2382,7 @@ export type UnderstandingActivities = ReturnType<typeof createUnderstandingActiv
 
 /** 词集 Jaccard 相似度（确定性冲突启发式，KNW-004）。 */
 function jaccard(a: string, b: string): number {
+  if (/\p{Script=Han}/u.test(a) !== /\p{Script=Han}/u.test(b) && documentFactKey(a) === documentFactKey(b)) return 0;
   const words = (s: string) =>
     new Set(
       s

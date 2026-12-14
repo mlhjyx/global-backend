@@ -1275,6 +1275,24 @@ export class RedisRateLimitStore implements RateLimitStore {
     };
   }
 
+  /** One run across API, workers and retries. Reserve the worst case before the wire. */
+  async reservePdfVision(workspaceId: string, runId: string): Promise<boolean> {
+    if (!workspaceId || !runId) return false;
+    const digest = createHash('sha256').update(JSON.stringify([workspaceId, runId])).digest('hex');
+    try {
+      const allowed = await this.client.eval(`
+        local attempts = redis.call('INCR', KEYS[1])
+        redis.call('EXPIRE', KEYS[1], 604800)
+        if attempts <= 3 then return 1 end
+        return 0
+      `, 1, `${this.namespace}:pdf-vision:${digest}`);
+      return allowed === 1;
+    } catch {
+      // Unknown admission cannot authorize a paid retry. The text layer remains usable.
+      return false;
+    }
+  }
+
   async tryDomainRequest(domain: string, delayMs: number) {
     const key = `${this.namespace}:domain:${normalizedDomain(domain)}`;
     const token = String(8_000_000_000_000_000 + Number.parseInt(randomUUID().replaceAll('-', '').slice(0, 12), 16));
