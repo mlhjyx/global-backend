@@ -4,6 +4,8 @@ import { isExecutionControlError } from "../execution-limits/execution-control-e
 // Reader outages, execution fences and new reasons remain control failures.
 function isSourceDenial(reason: string): boolean {
   if (reason === "not registered" || reason === "no governable domain (required source_policy)") return true;
+  // A known domain breaker stops this source before dispatch, not the other companies.
+  if (/^recrawl_domain_circuit_open:(?:http_401|http_403|http_429|captcha|login_wall|waf)$/u.test(reason)) return true;
   const target = /^domain (\S+) is SUSPENDED$/u.exec(reason)?.[1]
     ?? /^(?:purpose not allowed for |source_policy unregistered: |source compliance (?:unregistered|not approved): )(\S+)$/u.exec(reason)?.[1];
   return target !== undefined && !isExecutionControlError({ code: target });
