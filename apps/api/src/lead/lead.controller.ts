@@ -94,7 +94,7 @@ const LEAD_CANDIDATE_SCHEMA = {
     icp_id: { type: 'string', format: 'uuid' },
     canonical_company_id: { type: 'string', format: 'uuid' },
     company: { type: 'object', nullable: true, additionalProperties: true, description: '公司摘要（name/domain/country/industry/employeeCount）' },
-    queue: { type: 'string', description: '机器判定队列（recommended|needs_contact|needs_review|rejected|suppressed|sanctions_hold）' },
+    queue: { type: 'string', description: '机器判定队列（recommended|needs_review|rejected|suppressed|sanctions_hold）' },
     fit_verdict: { type: 'string', nullable: true },
     total_score: { type: 'number', nullable: true },
     scored_at: { type: 'string', nullable: true, format: 'date-time' },
@@ -514,7 +514,7 @@ export class LeadController {
   }
 
   @Get('icps/:icpId/lead-queues')
-  @ApiOperation({ summary: '队列计数（推荐/待补联系方式/待确认/拒绝/禁联/制裁隔离）+ 队列依据（预置 / 评分 / 人工）' })
+  @ApiOperation({ summary: '五队列计数（推荐/待确认/拒绝/禁联/制裁隔离）+ 队列依据（预置 / 评分 / 人工）' })
   @ApiQuery({
     name: 'includeUnjudged',
     required: false,
@@ -526,7 +526,6 @@ export class LeadController {
     required: ['recommended', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold', 'scored', 'queueBasis'],
     properties: {
       recommended: { type: 'integer' },
-      needs_contact: { type: 'integer', description: '高分但暂无可用联系渠道的候选（待补联系方式）' },
       needs_review: { type: 'integer' },
       rejected: { type: 'integer' },
       suppressed: { type: 'integer' },

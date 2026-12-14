@@ -10,6 +10,7 @@ export { sanctionsRefreshWorkflow } from "./sanctions-refresh.workflow";
 export { staleRunSweepWorkflow } from "./stale-run.workflow";
 export { rawRetentionSweepWorkflow } from "./raw-retention.workflow";
 export { qualifyWorkflow } from "./qualify.workflow";
+export { contactPathLookupWorkflow } from "./contact-path-lookup.workflow";
 export { rejudgeWorkflow } from "./rejudge.workflow";
 export { backlogSweepWorkflow } from "./backlog.workflow";
 export { externalIntentSweepWorkflow } from "./external-intent.workflow";

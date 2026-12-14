@@ -291,8 +291,18 @@ export async function contactPathBackfillCandidates(
                   ELSE '[]'::jsonb
                 END
               ) AS e
-              WHERE e ->> 'type' IN ('SOURCING_OPENED', 'HIRING_UP', 'HIRING_DOWN', 'NEW_PRODUCTS', 'NEWS_POSTED', 'PAGE_CHANGED')
-                AND LOWER(COALESCE(e #>> '{evidence,source}', '')) NOT IN ('ted', 'samgov', 'fda', 'openfda', 'gleif', 'vies', 'companies_house', 'inpi_rne')
+              WHERE e ->> 'type' IN ('SOURCING_OPENED', 'NEW_PRODUCTS', 'PAGE_CHANGED')
+                AND (
+                  LOWER(COALESCE(e #>> '{evidence,source}', '')) IN ('web_watch', 'website_watch', 'changedetection', 'website_change')
+                  OR (
+                    COALESCE(e #>> '{evidence,source}', '') = ''
+                    AND (e ? 'page_kind' OR e ? 'page_url')
+                  )
+                )
+                AND NOT (
+                  e ->> 'type' = 'PAGE_CHANGED'
+                  AND LOWER(COALESCE(e ->> 'page_kind', '')) IN ('news', 'careers', 'jobs')
+                )
             ), '')
           ) > GREATEST(
             COALESCE(attributes #>> '{website_profile,_contact_attempt_at}', ''),

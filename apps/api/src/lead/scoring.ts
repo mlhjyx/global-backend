@@ -74,8 +74,9 @@ export interface IcpForScoring {
 
 export interface LeadScoreResult {
   // 'sanctions_hold'（第五门制裁命中）= 独立隔离队列，压过一切（人工复核前不交付）。
-  // 'needs_contact'（E-135）= 高分但暂无可用联系渠道的候选，单列待补联系方式并自动查找。
-  queue: 'recommended' | 'needs_contact' | 'needs_review' | 'rejected' | 'suppressed' | 'sanctions_hold';
+  queue: 'recommended' | 'needs_review' | 'rejected' | 'suppressed' | 'sanctions_hold';
+  /** E-135：高分但暂无可用联系渠道的候选（留在 needs_review 可见队列并异步自动补查联系路径）。 */
+  readonly needsContactLookup?: boolean;
   totalScore: number;
   scores: {
     fit: number;
@@ -134,8 +135,12 @@ export const REACHABLE_COMPANY_CONTACT_KINDS: ReadonlySet<string> = new Set([
   'supplier_page',
 ]);
 export const MISSING_CONTACT_POINT = 'MISSING_CONTACT_POINT';
+/** E-135：高分但缺少公司级/个人可达联系渠道，留在待确认并自动补查联系路径。 */
+export const NEEDS_CONTACT_LOOKUP = 'NEEDS_CONTACT_LOOKUP';
 /** E-131：TED 中标方同时存在采购方证据，不直接拒绝而是转人工复核。 */
 export const TED_DUAL_ROLE_REVIEW = 'TED_DUAL_ROLE_REVIEW';
+/** E-123：无域名或死站凭 ≥2 份外部独立企业证据先判，不得直接强匹配/推荐。 */
+export const DOMAINLESS_MULTI_SOURCE_REVIEW = 'GATE_DOMAINLESS_MULTI_SOURCE_REVIEW';
 
 function companyAttributes(c: CompanyForScoring): Record<string, unknown> {
   return {
@@ -322,13 +327,25 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   // （下一步动作明确：先补公司级联系路径），**绝不进推荐**——用户点开却无从触达的"推荐"是伪推荐。
   // 此底对**所有会进 recommended 的分支统一生效**（权威 match 与规则引擎老路径皆然），不再只挡权威分支。
   const reachable = reachability > 0;
-  const canRecommend = totalScore >= RECOMMEND_THRESHOLD && reachable;
-  // E-135：高分无渠道公司单列「待补联系方式」（needs_contact），不混进普通复核也不丢弃。
-  // 判定口径：总分已达推荐线，或补齐公司级联系渠道（+WEIGHTS.reachability）后可达到推荐线。
+  // E-123：无域名或死站凭多源独立证据先判的公司，在官网补齐前不得直接进入推荐队列。
+  const domainStatus =
+    typeof attrs.domain_status === 'string'
+      ? attrs.domain_status.trim().toUpperCase()
+      : typeof attrs.domainStatus === 'string'
+        ? attrs.domainStatus.trim().toUpperCase()
+        : null;
+  const domainlessHoldReview =
+    (!company.domain || !company.domain.trim() || domainStatus === 'DEAD') &&
+    attrs.allow_domainless !== true;
+  const canRecommend = totalScore >= RECOMMEND_THRESHOLD && reachable && !domainlessHoldReview;
+  // E-135：高分无渠道公司留在 SaaS 既有可见队列 needs_review（待确认），带 NEEDS_CONTACT_LOOKUP 原因码
+  // 并触发独立后台工作流自动查找联系路径；不新增队列值以保持 CandidateBatchCompleted v1 合同与 SaaS 页签兼容。
   const highScoreNeedsContact =
     !reachable &&
+    !domainlessHoldReview &&
     (totalScore >= RECOMMEND_THRESHOLD || totalScore + WEIGHTS.reachability >= RECOMMEND_THRESHOLD);
   let queue: LeadScoreResult['queue'];
+  let needsContactLookup = false;
   // 第五门制裁命中 = 最高优先隔离，压过一切（含硬排除/权威 match/阈值）。合规硬停，人工复核前绝不交付。
   if (opts?.sanctionsHold) {
     queue = 'sanctions_hold';
@@ -344,9 +361,15 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   else if (authoritative === 'match') {
     if (canRecommend) {
       queue = 'recommended';
+    } else if (domainlessHoldReview) {
+      queue = 'needs_review';
+      reasonCodes.push(DOMAINLESS_MULTI_SOURCE_REVIEW);
+      notes.push('无域名或死站凭多源先判 —— 不得直接进推荐，留待确认并继续补全官网');
     } else if (highScoreNeedsContact) {
-      queue = 'needs_contact';
-      notes.push('资格门 match 且高分，但无可达联系方式 —— 单列「待补联系方式」并自动查找');
+      queue = 'needs_review';
+      needsContactLookup = true;
+      reasonCodes.push(NEEDS_CONTACT_LOOKUP);
+      notes.push('资格门 match 且高分，但无可达联系方式 —— 留在待确认（待补联系方式）并自动查找');
     } else {
       queue = 'needs_review';
       if (!reachable) notes.push('资格门 match 但无可达联系方式 —— 先补公司级联系路径，再进推荐');
@@ -356,19 +379,26 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   else {
     if (canRecommend) {
       queue = 'recommended';
+    } else if (domainlessHoldReview) {
+      queue = 'needs_review';
+      reasonCodes.push(DOMAINLESS_MULTI_SOURCE_REVIEW);
+      notes.push('无域名或死站凭多源先判 —— 不得直接进推荐，留待确认并继续补全官网');
     } else if (highScoreNeedsContact) {
-      queue = 'needs_contact';
-      notes.push('总分达标或补全联系路径后达标，但无可达联系方式 —— 单列「待补联系方式」并自动查找');
+      queue = 'needs_review';
+      needsContactLookup = true;
+      reasonCodes.push(NEEDS_CONTACT_LOOKUP);
+      notes.push('总分达标或补全联系路径后达标，但无可达联系方式 —— 留在待确认（待补联系方式）并自动查找');
     } else {
       queue = 'needs_review';
     }
   }
-  if ((queue === 'needs_review' || queue === 'needs_contact') && !reachable) {
+  if (queue === 'needs_review' && !reachable) {
     reasonCodes.push(MISSING_CONTACT_POINT);
   }
 
   return {
     queue,
+    ...(needsContactLookup ? { needsContactLookup: true } : {}),
     totalScore,
     scores,
     detail: {
@@ -481,7 +511,7 @@ function tedSelfRole(attrs: Record<string, unknown>): string | null {
   return typeof role === 'string' ? role : null;
 }
 
-/** 属于买方/采购侧的官网贸易角色（不含纯制造/同行供货商）。 */
+/** 属于买方/渠道/集成采购侧的官网贸易角色（明确排除纯制造商与笼统的 oem 身份）。 */
 const BUYER_SIDE_TRADE_ROLES: ReadonlySet<string> = new Set([
   'distributor',
   'wholesaler',
@@ -490,7 +520,6 @@ const BUYER_SIDE_TRADE_ROLES: ReadonlySet<string> = new Set([
   'epc_contractor',
   'installer_epc',
   'system_integrator',
-  'oem',
   'end_user',
   'buyer',
   'contractor',
@@ -499,9 +528,23 @@ const BUYER_SIDE_TRADE_ROLES: ReadonlySet<string> = new Set([
   'retailer',
 ]);
 
+const PROJECT_BUYER_ROLES: ReadonlySet<string> = new Set([
+  'buyer',
+  'procuring',
+  'procurement',
+  'subcontractor',
+  'integrator',
+  'system_integrator',
+  'epc',
+  'epc_integrator',
+  'epc_contractor',
+  'general_contractor',
+]);
+
 /**
  * E-131：判断一个 TED 中标方主体是否同时持有独立的采购方/买方角色证据。
- * 只认结构化业务证据，不认纯关键词猜测，避免把纯同行制造中标方误放进复核。
+ * 只认明确采购/分销/集成买方证据；纯制造商参考项目页与单纯 OEM 身份不视为采购方证据，
+ * 避免纯同行制造商从 rejected 误转为 needs_review。
  */
 export function hasDualRoleBuyerEvidence(attrs: Record<string, unknown>): boolean {
   const ted =
@@ -533,8 +576,26 @@ export function hasDualRoleBuyerEvidence(attrs: Record<string, unknown>): boolea
     if (tradeRole && BUYER_SIDE_TRADE_ROLES.has(tradeRole)) {
       return true;
     }
-    if (profile.project_evidence != null) {
-      return true;
+    const projectEvidence =
+      profile.project_evidence !== null &&
+      typeof profile.project_evidence === 'object' &&
+      !Array.isArray(profile.project_evidence)
+        ? (profile.project_evidence as Record<string, unknown>)
+        : null;
+    if (projectEvidence) {
+      const explicitRole =
+        typeof projectEvidence.procurement_role === 'string'
+          ? projectEvidence.procurement_role.trim().toLowerCase()
+          : typeof projectEvidence.role === 'string'
+            ? projectEvidence.role.trim().toLowerCase()
+            : '';
+      if (
+        projectEvidence.is_buyer === true ||
+        projectEvidence.procures_seller_product === true ||
+        (explicitRole && PROJECT_BUYER_ROLES.has(explicitRole))
+      ) {
+        return true;
+      }
     }
   }
 
@@ -570,12 +631,15 @@ export function hasDualRoleBuyerEvidence(attrs: Record<string, unknown>): boolea
     if (event.evidence == null || typeof event.type !== 'string') continue;
     if (
       event.type === 'SOURCING_OPENED' ||
-      event.type === US_FED_SOURCES_SOUGHT ||
-      event.type === 'TENDER_AWARDED'
+      event.type === US_FED_SOURCES_SOUGHT
     ) {
       return true;
     }
-    if (event.type === TENDER_PUBLISHED && typeof event.evidence === 'object' && !Array.isArray(event.evidence)) {
+    if (
+      (event.type === TENDER_PUBLISHED || event.type === 'TENDER_AWARDED') &&
+      typeof event.evidence === 'object' &&
+      !Array.isArray(event.evidence)
+    ) {
       const ev = event.evidence as Record<string, unknown>;
       if (ev.self_role === 'buyer' || ev.role === 'buyer') {
         return true;

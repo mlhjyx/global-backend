@@ -825,6 +825,7 @@ export function decideDomainGate(facts: DomainFacts): GateDecision {
     independent_evidence_count: independentSources.length,
     independent_evidence_sources: independentSources,
     can_judge_without_domain: canJudgeWithoutDomain,
+    ...(canJudgeWithoutDomain ? { review_reason_code: 'GATE_DOMAINLESS_MULTI_SOURCE_REVIEW' } : {}),
   };
   if (facts.allowDomainless) {
     return makeDecision('G_DOMAIN', 'NOT_APPLICABLE', null, decisionFacts);

@@ -171,7 +171,7 @@ export function recrawlLeadFilter(scope?: RecrawlLeadScope) {
     }
   }
   if (scope.buyerOnly) {
-    clauses.push({ fitVerdict: { in: ['match', 'weak'] }, queue: { in: ['recommended', 'needs_contact', 'needs_review'] } });
+    clauses.push({ fitVerdict: { in: ['match', 'weak'] }, queue: { in: ['recommended', 'needs_review'] } });
   }
   return clauses.length ? { leads: { some: { AND: [...clauses, representativeLeadWhere()] } } } : undefined;
 }

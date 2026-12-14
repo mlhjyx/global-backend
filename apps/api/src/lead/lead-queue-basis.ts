@@ -58,7 +58,6 @@ export interface LeadHumanRejectCount {
 
 export interface LeadQueueSummary {
   recommended: number;
-  needs_contact: number;
   needs_review: number;
   rejected: number;
   suppressed: number;
@@ -69,8 +68,8 @@ export interface LeadQueueSummary {
 }
 
 /**
- * 六队列计数 + 按依据的计数。人工裁决的行从评分/预置里扣除，四种依据之和 = lead 总数。
- * 评分阶段的队列值是闭集（lead/scoring.ts），这里只认这六个。
+ * 五队列计数 + 按依据的计数。人工裁决的行从评分/预置里扣除，四种依据之和 = lead 总数。
+ * 评分阶段的队列值是闭集（lead/scoring.ts），这里只认这五个。
  */
 export function summarizeLeadQueues(
   rows: readonly LeadQueueGroupRow[],
@@ -94,7 +93,6 @@ export function summarizeLeadQueues(
   const humanRejectUnscored = humanRejected._all - humanRejected.totalScore;
   return {
     recommended: queues.recommended ?? 0,
-    needs_contact: queues.needs_contact ?? 0,
     needs_review: queues.needs_review ?? 0,
     rejected: queues.rejected ?? 0,
     suppressed: queues.suppressed ?? 0,

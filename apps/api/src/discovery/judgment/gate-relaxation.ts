@@ -36,7 +36,12 @@ const SIZE_RULE_FIELDS: ReadonlySet<string> = new Set([
 const AUTHORITATIVE_SIZE_SOURCES: ReadonlySet<string> = new Set([
   'gleif',
   'companies_house',
+  'companies_house_registry',
+  'opencorporates',
   'inpi_rne',
+  'sirene',
+  'handelsregister',
+  'kvk',
   'vies',
   'manual',
   'verified',
@@ -451,8 +456,68 @@ function canonicalEvidenceSourceKey(rawKey: string): string | null {
 }
 
 /**
- * E-123：汇总一家公司去重后的独立企业证据来源清单（剔除合成/测试来源；无域名或死站时剔除官网本身）。
- * 同一 provider 的多条字段证据或同源转载只算 1 份独立证据。
+ * E-123：允许作为「独立企业证据」的外部企业数据源白名单（登记处、官方招标/监管、名录、展会、地图、贸易/专利等）。
+ * 严格排除引擎内部推算（如 jurisdiction_resolver）及任何官网派生来源（website_profile / streaming_website /
+ * web_watch / digital_footprint / structured_harvest / public_web / model_web_search 等）。
+ */
+export const INDEPENDENT_EXTERNAL_ENTERPRISE_SOURCES: ReadonlySet<string> = new Set([
+  'ted',
+  'eu_ted',
+  'sam_gov',
+  'samgov',
+  'fda_establishment',
+  'openfda',
+  'fda',
+  'gleif',
+  'vies',
+  'companies_house_registry',
+  'companies_house',
+  'uk_ch',
+  'inpi_rne',
+  'sirene',
+  'opencorporates',
+  'handelsregister',
+  'kvk',
+  'registry',
+  'registry_frame',
+  'official_registry',
+  'dnb',
+  'northdata',
+  'creditreform',
+  'wikidata',
+  'osm',
+  'google_places',
+  'directory',
+  'b2b_directory',
+  'trade_fair',
+  'fair',
+  'chamber',
+  'yellow_pages',
+  'customs',
+  'comtrade',
+  'panjiva',
+  'importyeti',
+  'patents',
+  'patent',
+]);
+
+function isIndependentExternalEnterpriseSource(canonicalKey: string): boolean {
+  if (INDEPENDENT_EXTERNAL_ENTERPRISE_SOURCES.has(canonicalKey)) return true;
+  // 支持具体国家/行业登记处与名录适配器前缀，但绝不放行 website/streaming/jurisdiction/web_watch/digital_footprint。
+  if (
+    canonicalKey.endsWith('_registry') ||
+    canonicalKey.startsWith('registry_') ||
+    canonicalKey.startsWith('directory_') ||
+    canonicalKey.startsWith('trade_fair_')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * E-123：汇总一家公司去重后的独立外部企业证据来源清单（采用外部来源白名单，排除合成来源、引擎内部推算
+ * 及官网自身派生来源；同原文 URL 不重复计数）。
  */
 export function independentEnterpriseEvidenceSources(input: {
   readonly attributes: unknown;
@@ -469,6 +534,7 @@ export function independentEnterpriseEvidenceSources(input: {
   for (const entry of entriesFromStoredAttributes(input.attributes)) {
     const key = canonicalEvidenceSourceKey(entry.source_key);
     if (!key) continue;
+    if (!isIndependentExternalEnterpriseSource(key)) continue;
     if (input.excludeWebsite && key === 'website_profile') continue;
     sources.add(key);
     if (entry.source_page) seenUrls.add(entry.source_page.trim().toLowerCase());
@@ -478,6 +544,7 @@ export function independentEnterpriseEvidenceSources(input: {
     if (isSyntheticDiscoveryProvenance(row)) continue;
     const key = canonicalEvidenceSourceKey(row.providerKey);
     if (!key) continue;
+    if (!isIndependentExternalEnterpriseSource(key)) continue;
     if (input.excludeWebsite && key === 'website_profile') continue;
     const normalizedUrl =
       typeof row.sourceUrl === 'string' && row.sourceUrl.trim()

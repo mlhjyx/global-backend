@@ -4,34 +4,30 @@
  * 统一从 `canonical_company.attributes` 中提取**确认来自官网变化**的最新时间戳：
  *  1) `attributes.website_change_evidence.changed_at`（显式写入的官网变更证据）；
  *  2) `attributes.website_changed_at`（轻量时间戳兼容位）；
- *  3) `attributes.intent.events` 中由官网监控（web_watch）投影出的真实页面变化事件
- *     （SOURCING_OPENED / HIRING_UP / HIRING_DOWN / NEW_PRODUCTS / NEWS_POSTED / PAGE_CHANGED），
- *     明确排除外部采购/注册类来源（ted / samgov / fda / openfda / gleif / vies），避免外部公告误触发官网重抓。
+ *  3) `attributes.intent.events` 中由官网监控（web_watch）投影出的实质页面变化事件
+ *     （SOURCING_OPENED / NEW_PRODUCTS / 非新闻招聘页的 PAGE_CHANGED），采用来源白名单校验，
+ *     忽略外部公告/注册表来源及纯新闻、招聘动态，避免非官网或非核心页变动触发整站重抓。
  *
  * 纯函数、零 I/O，供官网画像新鲜度判断（E-68）与联系路径 7 天冷却判断（E-98）共用。
  */
 
-/** 与 intent-projection.service.ts 中 web_watch 的 INTENT_CHANGE_TYPES 保持一致。 */
+/** 触发官网画像/联系路径即时刷新一次的官网页面实质变更事件类型（排除纯新闻/招聘）。 */
 export const WEBSITE_CHANGE_INTENT_TYPES: ReadonlySet<string> = new Set([
   'SOURCING_OPENED',
-  'HIRING_UP',
-  'HIRING_DOWN',
   'NEW_PRODUCTS',
-  'NEWS_POSTED',
   'PAGE_CHANGED',
 ]);
 
-/** 非官网监控来源（外部公告/注册表），即使写入 intent.events 也不算官网页面变化。 */
-const NON_WEBSITE_INTENT_SOURCES: ReadonlySet<string> = new Set([
-  'ted',
-  'samgov',
-  'fda',
-  'openfda',
-  'gleif',
-  'vies',
-  'companies_house',
-  'inpi_rne',
+/** 官网监控来源白名单；携带未知 source 的外部事件一律忽略。 */
+const ALLOWED_WEBSITE_INTENT_SOURCES: ReadonlySet<string> = new Set([
+  'web_watch',
+  'website_watch',
+  'changedetection',
+  'website_change',
 ]);
+
+/** 仅用于新闻/招聘页的 page_kind，发生 PAGE_CHANGED 时不触发整站画像与联系路径重抓。 */
+const NON_CORE_PAGE_KINDS: ReadonlySet<string> = new Set(['news', 'careers', 'jobs']);
 
 /**
  * 写进 `attributes.website_profile` 命名空间的记账键：因官网变更证据而执行重抓的时间戳。
@@ -81,7 +77,15 @@ export function latestWebsiteChangeEvidenceAt(attributes: unknown): number | nul
     }
     const evidence = plainObject(event.evidence);
     const source = typeof evidence?.source === 'string' ? evidence.source.trim().toLowerCase() : '';
-    if (source && NON_WEBSITE_INTENT_SOURCES.has(source)) {
+    const pageKind = typeof event.page_kind === 'string' ? event.page_kind.trim().toLowerCase() : '';
+    const hasWebWatchShape = Boolean(pageKind) || typeof event.page_url === 'string';
+    if (source) {
+      if (!ALLOWED_WEBSITE_INTENT_SOURCES.has(source)) continue;
+    } else if (!hasWebWatchShape) {
+      // 既没有白名单 source，也没有 web_watch 的 page_kind/page_url 字段，不按官网变化处理。
+      continue;
+    }
+    if (event.type === 'PAGE_CHANGED' && pageKind && NON_CORE_PAGE_KINDS.has(pageKind)) {
       continue;
     }
     consider(parseIsoMs(event.at));

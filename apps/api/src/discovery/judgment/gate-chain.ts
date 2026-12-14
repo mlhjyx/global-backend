@@ -205,8 +205,9 @@ export function quickScanGateBlock(
 }
 
 /**
- * E-121 / E-122：L0 命中复核型门（国家冲突但有目标市场经营证据、估算规模越界 ≤20%）时，
- * 绝不自动放行到 recommended（将 match 降为 weak 进复核），同时把复核原因写入 fitReasons 供人工查看。
+ * E-121 / E-122 / E-123：L0 命中复核型门（国家冲突但有目标市场经营证据、估算规模越界 ≤20%、
+ * 无域名/死站凭 ≥2 份外部独立企业证据先判）时，绝不自动放行到强匹配（将 match 降为 weak 进复核），
+ * 同时把复核原因写入 fitReasons 供人工查看。
  */
 export function applyGateReviewToJudgment<
   T extends {
@@ -214,7 +215,7 @@ export function applyGateReviewToJudgment<
     fitReasons: { reasons: string[] };
   },
 >(judgment: T, summary: GateChainSummary | null): T {
-  if (!summary || summary.reviewGates.length === 0) return judgment;
+  if (!summary || (summary.reviewGates.length === 0 && !summary.canJudgeWithoutDomain)) return judgment;
   const notes = summary.reviewGates.map((gate) => {
     if (gate.reasonCode === 'GATE_COUNTRY_CONFLICT_REVIEW') {
       const matched = factsStringArray(gate.facts, 'matched_operating_markets').join('/');
@@ -222,6 +223,14 @@ export function applyGateReviewToJudgment<
     }
     return 'L0 规模门转复核（GATE_SIZE_BORDERLINE_REVIEW）：估算规模越界在 20% 以内，转人工复核';
   });
+  if (summary.canJudgeWithoutDomain) {
+    const sources = summary.domainDecision
+      ? factsStringArray(summary.domainDecision.facts, 'independent_evidence_sources').join('/')
+      : '';
+    notes.push(
+      `L0 域名门先判复核（GATE_DOMAINLESS_MULTI_SOURCE_REVIEW）：无域名或死站凭 ≥2 份外部独立企业证据先判（${sources || '多源'}），不得直接进强匹配，官网继续补全`,
+    );
+  }
   if (judgment.verdict === 'match') {
     judgment.verdict = 'weak';
   }

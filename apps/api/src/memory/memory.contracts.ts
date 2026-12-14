@@ -348,7 +348,7 @@ const DISCOVERY_SUMMARY_FIELDS = [
   'canonicalCount', 'fitEvaluated', 'fitFailed', 'fitTimedOut', 'fitUnjudged',
   'fitExcluded', 'contactsCreated', 'contactsEnriched', 'watchesRegistered',
 ] as const;
-const SCORED_QUEUES = ['recommended', 'needs_contact', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold'] as const;
+const SCORED_QUEUES = ['recommended', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold'] as const;
 
 /** Candidate display details have lower priority than stage and admission summaries. */
 export function* episodePayloadVariants(

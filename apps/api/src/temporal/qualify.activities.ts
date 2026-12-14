@@ -1,5 +1,6 @@
 import { Context } from '@temporalio/activity';
-import type { CustomerCommand } from './customer-command';
+import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
+import { CONTACT_PATH_LOOKUP_EVENT } from './understanding.constants';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
 import { Prisma } from '@prisma/client';
@@ -32,8 +33,13 @@ import { WebsiteProfileProvider } from '../discovery/providers/website-profile.p
 import { targetCountryCodes } from '../discovery/search-localization';
 import { readCompanyWebOrigins } from '../discovery/web-origin';
 import type { ModelGateway } from '../model-gateway/model-gateway';
+import { ExternalActionDeniedError } from '../model-gateway/providers/provider-output-error';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import type { ExecutionBroker } from '../tools/tool-contract';
+import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { artifactSubjectSkipReason } from '../tools/artifact-subject-denial';
+import { BudgetExceededError } from '../tools/budget-store';
+import type { ExecutionBroker, ToolContext, ToolResult } from '../tools/tool-contract';
+import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { icpProductContext } from './discovery.activities';
 import { loadCompanyContactChannelsByCompany, reachableChannelsForCompany } from '../discovery/company-channels';
 import { loadPublishedNumberSummaries } from '../discovery/published-number-summary';
@@ -59,6 +65,104 @@ export interface QualifyRunInput {
    * 手工/删除触发的重评分没有它，绝不伪造 run 级历史归属。
    */
   discoveryRunId?: string;
+}
+
+export interface ContactPathLookupInput extends QualifyRunInput {
+  companyIds: string[];
+  executionContractVersion?: number;
+  commandId?: string;
+}
+
+export interface ContactPathLookupBatchResult {
+  attempted: number;
+  found: number;
+  rescored: number;
+  skippedControlOrPolicy: number;
+  stoppedByControlLimit: boolean;
+}
+
+const MAX_CONTACT_LOOKUP_BATCH_SIZE = 10;
+const MAX_CONTACT_LOOKUP_OUTBOX_COMPANIES = 200;
+
+function safeActivityHeartbeat(details: Record<string, unknown>): void {
+  try {
+    Context.current().heartbeat(details);
+  } catch {
+    // 非 Temporal 活动直接调用（如脚本/离线验证）无活动上下文，忽略心跳。
+  }
+}
+
+/**
+ * 判断错误是否属于「尚未真正发出抓取即被策略/预算/调用上限拦截」的控制类拒绝。
+ * 这类错误绝不能写入 7 天联系路径重试冷却（E-98 / E-135 审查修正）。
+ */
+export function isNonFetchControlOrPolicyError(error: unknown): boolean {
+  if (!error) return false;
+  if (
+    isExecutionControlError(error) ||
+    error instanceof ToolPolicyDenied ||
+    error instanceof BudgetExceededError ||
+    error instanceof ExternalActionDeniedError ||
+    Boolean(artifactSubjectSkipReason(error))
+  ) {
+    return true;
+  }
+  const errObj = error as { code?: unknown; name?: unknown };
+  const code = typeof errObj.code === 'string' ? errObj.code.toUpperCase() : '';
+  const name = typeof errObj.name === 'string' ? errObj.name : '';
+  if (
+    /^(BUDGET_|TOOL_POLICY_|POLICY_|EXECUTION_CONTROL|RATE_LIMIT|CALL_LIMIT|QUOTA_|DOMAIN_SUSPENDED|EXTERNAL_ACTION_DENIED)/u.test(
+      code,
+    ) ||
+    name === 'ToolPolicyDenied' ||
+    name === 'BudgetExceededError' ||
+    name === 'ExternalActionDeniedError' ||
+    name === 'ExecutionControlError'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isRunWideControlLimitError(error: unknown): boolean {
+  if (error instanceof BudgetExceededError || isExecutionControlError(error)) return true;
+  const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+    ? String((error as { code?: unknown }).code).toUpperCase()
+    : '';
+  return /^(BUDGET_|CALL_LIMIT|QUOTA_|RATE_LIMIT)/u.test(code);
+}
+
+/**
+ * 透明包装 broker：精确观测是否真正向网站发出了页面抓取请求（crawl4ai.fetch）。
+ * 若调用在发出抓取前即被预算/上限/策略拦截（ToolPolicyDenied / BudgetExceededError / ExecutionControlError 等），
+ * 绝不标记为已尝试，从而不污染 7 天重试冷却。
+ */
+function createFetchObservingBroker(
+  broker: ExecutionBroker,
+  onActualFetch: () => void,
+  onControlOrPolicyDenial: (error: unknown) => void,
+): ExecutionBroker {
+  return {
+    checkSourcePolicy: (toolId, targetUrl, purpose) =>
+      broker.checkSourcePolicy(toolId, targetUrl, purpose),
+    async invoke<I, O>(toolId: string, input: I, ctx: ToolContext): Promise<ToolResult<O>> {
+      try {
+        const result = await broker.invoke<I, O>(toolId, input, ctx);
+        if (toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render') {
+          onActualFetch();
+        }
+        return result;
+      } catch (error) {
+        if (isNonFetchControlOrPolicyError(error)) {
+          onControlOrPolicyDenial(error);
+        } else if (toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render') {
+          // 目标站点本身网络错误/超时/4xx/5xx 属于已真实发出抓取。
+          onActualFetch();
+        }
+        throw error;
+      }
+    },
+  };
 }
 
 type CompanyRefreshInput = CustomerCommand & { workspaceId: string; runId: string; icpId: string; companyId: string };
@@ -250,7 +354,6 @@ export function createQualifyActivities(deps: {
       let batchNo = 0;
       const queues: Record<string, number> = {
         recommended: 0,
-        needs_contact: 0,
         needs_review: 0,
         rejected: 0,
         suppressed: 0,
@@ -286,7 +389,6 @@ export function createQualifyActivities(deps: {
           }> = [];
           const batchQueues: Record<string, number> = {
             recommended: 0,
-            needs_contact: 0,
             needs_review: 0,
             rejected: 0,
             suppressed: 0,
@@ -482,7 +584,7 @@ export function createQualifyActivities(deps: {
               }
             }
             batchQueues[queue] = (batchQueues[queue] ?? 0) + 1;
-            if (!humanFinal && queue === 'needs_contact' && c.domain) {
+            if (!humanFinal && result.needsContactLookup === true && c.domain) {
               batchNeedsContact.push(c.id);
             }
             batchCandidates.push({
@@ -582,6 +684,24 @@ export function createQualifyActivities(deps: {
             },
           });
         }
+        if (needsContactCompanyIds.size > 0) {
+          await tx.outboxEvent.create({
+            data: {
+              workspaceId: args.workspaceId,
+              eventType: CONTACT_PATH_LOOKUP_EVENT,
+              schemaVersion: CUSTOMER_COMMAND_VERSION,
+              aggregateType: 'ICP',
+              aggregateId: args.icpId,
+              payload: {
+                workspaceId: args.workspaceId,
+                icpId: args.icpId,
+                companyIds: [...needsContactCompanyIds].slice(0, MAX_CONTACT_LOOKUP_OUTBOX_COMPANIES),
+                ...(args.discoveryRunId ? { discoveryRunId: args.discoveryRunId } : {}),
+                ...(args.runRef ? { runRef: args.runRef } : {}),
+              } as unknown as Prisma.InputJsonValue,
+            },
+          });
+        }
         return { complete: true };
       });
       return { scored, queues, needsContactCompanyIds: [...needsContactCompanyIds] };
@@ -589,26 +709,28 @@ export function createQualifyActivities(deps: {
   };
 
   /**
-   * E-135：高分无渠道公司单列「待补联系方式」（needs_contact）后，自动尝试官网公开联系路径查找；
-   * 找到公司级联系路径后立即重评该线索（达标即可升入 recommended）。
-   * 严格遵守禁联、制裁隔离、DSR 撤权和 7 天重试冷却（官网确认变化时按 E-98 允许立即重试一次）。
+   * E-135：高分无渠道公司留在 needs_review（带 NEEDS_CONTACT_LOOKUP 原因码）后，由独立后台工作流
+   * `contactPathLookupWorkflow` 分批自动尝试官网公开联系路径查找；找到公司级联系路径后经既有单公司重评
+   * 路径重评该线索（达标即可升入 recommended）。
+   *  - 每批上限 10 家，每家前后发送 Temporal 心跳；
+   *  - 使用独立预算/调用计数 runId（不与已耗尽的 discoveryRunId 冲突）；
+   *  - 严格遵守禁联、制裁隔离、DSR 撤权和 7 天重试冷却（官网确认变化时按 E-98 允许立即重试一次）；
+   *  - 只有真正发出了抓取才写入 7 天冷却；调用上限、预算、策略拒绝等未真正抓取的错误绝不记冷却。
    */
   async function lookupMissingContactsForQualifiedLeads(
-    args: QualifyRunInput & { companyIds: string[] },
-  ): Promise<{ attempted: number; found: number; rescored: number }> {
-    const uniqueIds = [...new Set(args.companyIds)].filter((id) => id.trim().length > 0);
-    if (uniqueIds.length === 0) return { attempted: 0, found: 0, rescored: 0 };
+    args: ContactPathLookupInput,
+  ): Promise<ContactPathLookupBatchResult> {
+    const uniqueIds = [...new Set(args.companyIds)]
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0)
+      .slice(0, MAX_CONTACT_LOOKUP_BATCH_SIZE);
+    if (uniqueIds.length === 0) {
+      return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 0, stoppedByControlLimit: false };
+    }
 
-    const provider =
-      deps.websiteProfile ??
-      (deps.broker && deps.gateway
-        ? new WebsiteProfileProvider({
-            gateway: deps.gateway,
-            broker: deps.broker,
-            runtimeTelemetry: deps.runtimeTelemetry,
-          })
-        : null);
-    if (!provider) return { attempted: 0, found: 0, rescored: 0 };
+    if (!deps.websiteProfile && !(deps.broker && deps.gateway)) {
+      return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 0, stoppedByControlLimit: false };
+    }
 
     const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
       const contactSource = deps.websiteProfile
@@ -627,18 +749,30 @@ export function createQualifyActivities(deps: {
         icpHomeCountry: targetCountryCodes({ filters: { country: icp?.targetMarkets } })[0] ?? '',
       };
     });
-    if (!setup) return { attempted: 0, found: 0, rescored: 0 };
+    if (!setup) {
+      return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 0, stoppedByControlLimit: false };
+    }
 
     const runSince = new Date();
+    const lookupRunId = `qualify-contact:${args.icpId}:${args.commandId ?? args.runRef ?? 'direct'}`;
     let attempted = 0;
     let found = 0;
     let rescored = 0;
+    let skippedControlOrPolicy = 0;
+    let stoppedByControlLimit = false;
     const authorizeCompany = (companyId: string) => () =>
       deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
       );
 
-    for (const targetCompanyId of uniqueIds) {
+    for (let index = 0; index < uniqueIds.length; index += 1) {
+      const targetCompanyId = uniqueIds[index]!;
+      safeActivityHeartbeat({
+        stage: 'start',
+        index,
+        total: uniqueIds.length,
+        companyId: targetCompanyId,
+      });
       const candidate = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         if (!(await companyMayUseExternalProcessing(tx, args.workspaceId, targetCompanyId))) {
           return null;
@@ -664,9 +798,26 @@ export function createQualifyActivities(deps: {
       });
       if (!candidate) continue;
 
-      attempted += 1;
       const homeCountry =
         targetCountryCodes({ filters: { country: candidate.company.country } })[0] ?? setup.icpHomeCountry;
+      let actualFetchPerformed = false;
+      let deniedByControlOrPolicy: unknown = null;
+      const provider =
+        deps.websiteProfile ??
+        new WebsiteProfileProvider({
+          gateway: deps.gateway!,
+          broker: createFetchObservingBroker(
+            deps.broker!,
+            () => {
+              actualFetchPerformed = true;
+            },
+            (err) => {
+              deniedByControlOrPolicy = err;
+            },
+          ),
+          runtimeTelemetry: deps.runtimeTelemetry,
+        });
+
       let profile: Awaited<ReturnType<WebsiteProfileProvider['profile']>> = null;
       try {
         profile = await provider.profile(
@@ -680,16 +831,46 @@ export function createQualifyActivities(deps: {
           },
           {
             workspaceId: args.workspaceId,
-            runId: args.discoveryRunId ?? args.runRef ?? `qualify-contact:${args.icpId}`,
+            runId: lookupRunId,
             correlationId: `qualify-needs-contact:${args.icpId}:${targetCompanyId}`,
             authorizeExternalAction: authorizeCompany(targetCompanyId),
             artifactSubject: { subjectType: 'company', subjectId: targetCompanyId },
           },
         );
-      } catch {
+        // 注入桩 provider 不经过 broker 代理：返回非空结果或无拒绝的空结果代表真实完成了抓取尝试。
+        if (deps.websiteProfile) {
+          actualFetchPerformed = true;
+        }
+      } catch (error) {
+        if (isNonFetchControlOrPolicyError(error)) {
+          deniedByControlOrPolicy = error;
+          if (!actualFetchPerformed) {
+            skippedControlOrPolicy += 1;
+            if (isRunWideControlLimitError(error)) {
+              stoppedByControlLimit = true;
+              break;
+            }
+            continue;
+          }
+        } else if (deps.websiteProfile) {
+          // 目标站点网络/抓取失败属于真实发出过抓取。
+          actualFetchPerformed = true;
+        }
         profile = null;
       }
 
+      if (!actualFetchPerformed) {
+        if (deniedByControlOrPolicy) {
+          skippedControlOrPolicy += 1;
+          if (isRunWideControlLimitError(deniedByControlOrPolicy)) {
+            stoppedByControlLimit = true;
+            break;
+          }
+        }
+        continue;
+      }
+
+      attempted += 1;
       const observedAt = new Date();
       const nextAttempt = nextContactPathAttempt(candidate.priorAttempt, observedAt, runSince);
       const written = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
@@ -723,9 +904,16 @@ export function createQualifyActivities(deps: {
         );
         rescored += 1;
       }
+      safeActivityHeartbeat({
+        stage: 'done',
+        index: index + 1,
+        total: uniqueIds.length,
+        companyId: targetCompanyId,
+        written,
+      });
     }
 
-    return { attempted, found, rescored };
+    return { attempted, found, rescored, skippedControlOrPolicy, stoppedByControlLimit };
   }
 
   async function refreshCompanyLead(args: CompanyRefreshInput, marker: CompanyRefreshMarker) {
