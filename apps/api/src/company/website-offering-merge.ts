@@ -1,3 +1,4 @@
+import { sellerWebsiteUrlKey } from '../adapters/site-links';
 import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import {
   extractModelCodes,
@@ -9,6 +10,8 @@ import { isMarketEvidenceOnlyEventOrControl } from './understanding-markets';
 import {
   applySanitizedWebsiteOfferingSpan,
   hasReviewableWebsiteOfferingEvidence,
+  isDownloadLinkOrSpecDisclaimer,
+  isPrimaryPageProduct,
   resolveProvenSpecCardOwnerLine,
   resolveWebsiteClaimEvidence,
   resolveWebsiteOfferingEvidence,
@@ -40,11 +43,13 @@ export interface WebsiteOfferingMergeResult<
 const INVISIBLE = /[\u00ad\u200b\u2060\ufeff]/gu;
 
 /**
- * Non-product editorial, corporate, news, live-feed, ESG, history, HR, legal and support paths.
- * Claims on these pages must not be promoted into product offerings or attached as specs.
+ * Editorial, corporate, news, ESG, history, HR, legal and contact path filter
+ * used solely to gate claims-to-offerings merging (kept separate from page-role
+ * URL eligibility in `site-links.ts`, with whole-segment matching so hyphenated
+ * product paths like `/products/non-contact-displacement-sensors` stay eligible).
  */
 const NON_PRODUCT_MERGE_PATH_RE =
-  /(?:^|[/_-])(?:news(?:room)?|press|media|blogs?|articles?|insights?|events?|live|actualit[eé]s?|aktuelles|notizie|noticias(?:[-_]corporativas)?|about(?:[-_]us)?|company|corporate|quienes[-_]somos|sobre[-_][\p{L}]+|a[-_]propos(?:[-_]de[-_][\p{L}]+)?|(?:u|ue|ü)ber[-_][\p{L}]+|chi[-_]siamo|(?:il|el|le|the)[-_]?(?:gruppo|grupo|groupe|group)|(?:la[-_])?nostra[-_]storia|history|story|geschichte|histoire|historia|sostenibilit[aà]|sostenibilidad|sustainability|nachhaltigkeit|durabilit[eé]|esg|csr|investors?|careers?|jobs?|karriere|contact(?:[-_]us)?|contacto|contatti|kontakt|legal|privacy|impressum|customer[-_]care|express[-_]delivery|新闻|资讯|关于|招聘|联系)(?=$|[/._-])/iu;
+  /(?:^|\/)(?:news(?:room)?|press|media|blogs?|articles?|insights?|events?|live|actualidad|actualit[eé]s?|aktuelles|notizie|noticias(?:[-_]corporativas)?|neuigkeiten|ferias|agenda|veranstaltungen|about(?:[-_]us)?|company|corporate|unternehmen|azienda|quienes[-_]somos|qui[eé]nes[-_]somos|sobre[-_][\p{L}]+|a[-_]propos(?:[-_]de[-_][\p{L}]+)?|qui[-_]sommes[-_]nous|(?:u|ue|ü)ber[-_][\p{L}]+|chi[-_]siamo|(?:il|el|le|the)[-_]?(?:gruppo|grupo|groupe|group)|(?:la[-_])?nostra[-_]storia|history|story|geschichte|histoire|historia|sostenibilit[aà]|sostenibilidad|sustainability|nachhaltigkeit|durabilit[eé]|esg|csr|investors?|careers?|jobs?|karriere|carrieres|recrutement|lavora[-_]con[-_]noi|trabaja[-_]con[-_]nosotros|empleo|contact(?:[-_]us)?|contacto(?:s)?|contatti|contattaci|kontakt(?:[-_]ansprechpartner)?|contato|legal|privacy|privacidad|confidentialit[eé]|datenschutz|impressum|imprint|aviso[-_]legal|mentions[-_]legales|store[-_]locator|新闻|资讯|关于|公司简介|招聘|联系|会社概要|会社情報|企業情報|採用情報|お問い合わせ)(?=$|\/|\.[a-z]+$)/iu;
 
 /** Return true when a page URL is eligible for conservative claims-to-offerings merging. */
 export function isEligibleClaimToOfferingMergeUrl(sourceUrl: string | null | undefined): boolean {
@@ -55,6 +60,60 @@ export function isEligibleClaimToOfferingMergeUrl(sourceUrl: string | null | und
   } catch {
     return false;
   }
+}
+
+const TECHNICAL_ATTR_KEYS = ['params', 'certifications', 'materials', 'moq', 'lead_time'] as const;
+
+function countOfferingTechnicalAttrEntries(attributes: Record<string, unknown> | undefined): number {
+  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return 0;
+  let total = 0;
+  for (const key of TECHNICAL_ATTR_KEYS) {
+    const val = attributes[key];
+    if (Array.isArray(val)) {
+      total += val.filter((v) => v !== null && v !== undefined && String(v).trim().length > 0).length;
+    } else if (typeof val === 'string' && val.trim().length > 0) {
+      total += 1;
+    } else if (typeof val === 'number' || typeof val === 'boolean') {
+      total += 1;
+    }
+  }
+  return total;
+}
+
+/**
+ * Richness-aware cross-page offering deduplication tie-breaker shared by fast & deep persistence.
+ * Never lets a bare homepage summary card overwrite a dedicated subpage offering carrying technical specs.
+ */
+export function shouldPreferMergedWebsiteOffering(
+  candidate: { confidence?: number; attributes?: Record<string, unknown>; description?: string; sourceUrl: string },
+  prior: { confidence?: number; attributes?: Record<string, unknown>; description?: string; sourceUrl: string } | undefined,
+  homepageUrl: string,
+): boolean {
+  if (!prior) return true;
+  const candConf = candidate.confidence ?? 0;
+  const priorConf = prior.confidence ?? 0;
+  const candAttrs = countOfferingTechnicalAttrEntries(candidate.attributes);
+  const priorAttrs = countOfferingTechnicalAttrEntries(prior.attributes);
+
+  if (candAttrs > 0 && priorAttrs === 0 && candConf >= priorConf - 0.2) return true;
+  if (priorAttrs > 0 && candAttrs === 0 && priorConf >= candConf - 0.2) return false;
+  if (candAttrs !== priorAttrs && Math.abs(candConf - priorConf) <= 0.15) {
+    return candAttrs > priorAttrs;
+  }
+
+  let homeKey = '';
+  let candKey = '';
+  let priorKey = '';
+  try { homeKey = sellerWebsiteUrlKey(homepageUrl); } catch { /* ignore */ }
+  try { candKey = sellerWebsiteUrlKey(candidate.sourceUrl); } catch { /* ignore */ }
+  try { priorKey = sellerWebsiteUrlKey(prior.sourceUrl); } catch { /* ignore */ }
+  const candIsSubpage = Boolean(homeKey && candKey && candKey !== homeKey);
+  const priorIsSubpage = Boolean(homeKey && priorKey && priorKey !== homeKey);
+  if (candIsSubpage !== priorIsSubpage && Math.abs(candConf - priorConf) <= 0.1) {
+    return candIsSubpage;
+  }
+  if (candConf !== priorConf) return candConf > priorConf;
+  return (candidate.description?.length ?? 0) > (prior.description?.length ?? 0);
 }
 
 const EXPERIENCE_OR_AGE_RE =
@@ -178,6 +237,11 @@ function offeringAlreadyCoversSpec(offering: ExtractedWebsiteOffering, rawQuote:
   const needle = normalizeKey(rawQuote);
   if (!needle) return true;
   if (hay.includes(needle)) return true;
+  // Do not treat an explicit axis/key-labeled spec (e.g. "Eje Z: 1100 mm (Op. 1300 mm)") as already
+  // covered just because the same numeric lengths appeared on another axis (e.g. Eje Y: 1100 mm).
+  if (/\b(?:eje|axis|achse|axe)\s*[xyzabc]\s*[:：]/iu.test(rawQuote)) {
+    return false;
+  }
   const qs = extractQuantities(rawQuote);
   if (qs.length > 0) {
     const offQs = extractQuantities(offeringSerializedText(offering));
@@ -245,6 +309,12 @@ function findMatchingCardOfferingIndex<T extends MergeableWebsiteOffering>(
   return tied ? -1 : bestIdx;
 }
 
+const SUBMODEL_CODE_IN_NAME_RE = /\b[A-Z]{2,6}\d[A-Z0-9]{0,3}\b/u;
+
+function hasModelCodeInOfferingName(name: string): boolean {
+  return extractModelCodes(name).size > 0 || SUBMODEL_CODE_IN_NAME_RE.test(name);
+}
+
 function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
   offerings: T[],
   claim: ExtractedWebsiteClaim,
@@ -268,6 +338,7 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
       return false;
     }
   } else {
+    if (isDownloadLinkOrSpecDisclaimer(rawQuote) || isDownloadLinkOrSpecDisclaimer(claim.statement)) return false;
     const qs: NormalizedQuantity[] = extractQuantities(rawQuote);
     if (qs.length === 0 && !TECHNICAL_SPEC_HINT_RE.test(rawQuote)) return false;
     if (EVENT_OR_NEWS_DISQUALIFIER_RE.test(rawQuote)) return false;
@@ -287,11 +358,23 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
     const target = offerings[idx]!;
     if (offeringAlreadyCoversSpec(target, rawQuote)) return false;
     const nextAttrs = appendAttributeEntry(target.attributes, attrKey, rawQuote);
-    const candidateEvidence =
-      widenedEvidence ??
-      (target.evidence && !normalizeKey(target.evidence).includes(normalizeKey(rawQuote))
-        ? `${target.evidence} ... ${rawQuote}`
-        : target.evidence ?? rawQuote);
+    let candidateEvidence: string;
+    if (widenedEvidence) {
+      candidateEvidence = widenedEvidence;
+    } else if (target.evidence && !normalizeKey(target.evidence).includes(normalizeKey(rawQuote))) {
+      const existingParts = target.evidence.split(/\s*(?:\.{3}|…)\s*/u).map((p) => p.trim()).filter(Boolean);
+      const posOf = (seg: string): number => {
+        const direct = pageText.indexOf(seg);
+        if (direct >= 0) return direct;
+        const firstLine = seg.split(/\r?\n/u)[0]?.trim() ?? '';
+        const linePos = firstLine ? pageText.indexOf(firstLine) : -1;
+        return linePos >= 0 ? linePos : Number.MAX_SAFE_INTEGER;
+      };
+      const ordered = [...existingParts, rawQuote].sort((a, b) => posOf(a) - posOf(b));
+      candidateEvidence = ordered.join(' ... ');
+    } else {
+      candidateEvidence = target.evidence ?? rawQuote;
+    }
     const candidate: T = {
       ...target,
       attributes: nextAttrs,
@@ -342,7 +425,7 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
     const matchedIndices: number[] = [];
     for (let i = 0; i < offerings.length; i++) {
       const off = offerings[i]!;
-      if (extractModelCodes(off.name).size > 0) continue;
+      if (hasModelCodeInOfferingName(off.name)) continue;
       const nameTokens = extractDistinctiveTokens(off.name);
       if (nameTokens.size === 0) continue;
       let hits = 0;
@@ -360,12 +443,37 @@ function attachSpecClaimToOfferings<T extends MergeableWebsiteOffering>(
   const primaryIndices: number[] = [];
   for (let i = 0; i < offerings.length; i++) {
     const off = offerings[i]!;
-    if (extractModelCodes(off.name).size === 0 && isPrimaryPageOffering(off, pageText, siteContext)) {
+    if (!hasModelCodeInOfferingName(off.name) && isPrimaryPageOffering(off, pageText, siteContext)) {
       primaryIndices.push(i);
     }
   }
   if (primaryIndices.length === 1) {
     return tryCommit(primaryIndices[0]!);
+  }
+  if (primaryIndices.length > 1) {
+    const titleLines = pageText
+      .split(/\r?\n/u)
+      .map((l) => l.replace(INVISIBLE, '').replace(/^#+\s*/u, '').trim())
+      .filter(Boolean)
+      .slice(0, 2);
+    const titleHeads = titleLines
+      .map((line) => normalizeKey(line.split(/\s*[|–—]\s*/u)[0] ?? line))
+      .filter((h) => h.length >= 4);
+    const exactTitleIndices = titleHeads.length
+      ? primaryIndices.filter((i) => {
+          const normName = normalizeKey(offerings[i]!.name);
+          return normName.length >= 4 && titleHeads.some((h) => normName === h);
+        })
+      : [];
+    if (exactTitleIndices.length === 1) {
+      return tryCommit(exactTitleIndices[0]!);
+    }
+    const strictPrimary = primaryIndices.filter((i) =>
+      isPrimaryPageProduct(offerings[i]!, pageText, siteContext),
+    );
+    if (strictPrimary.length === 1) {
+      return tryCommit(strictPrimary[0]!);
+    }
   }
 
   return false;
