@@ -49,7 +49,7 @@
 2. **快照**：已装载的登记册数据记在 `registry_frame` 与 `registry_snapshot` 表，召回审计只使用 `PARSED` 快照；清洗、装载与导出步骤见 [Frame 脚本手册](../../scripts/frames/README.md)。
 3. **抽样核验**：每个 frame 首次接入必须做 200 条人工抽样（字段完整率、名称/地址/注册号正确率、状态正确率），低于 95% 不准入。
 4. **对账**：接入必须写「与官方统计口径的差异解释」；注册库 ≠ 市场总体（英国 IDBR 约 270 万 enterprises vs BPE 约 550 万 businesses；德国 Kleingewerbe 不在 Handelsregister）。
-5. **许可与合规**：逐源登记 license/ToS；FR `diffusionCommerciale=false`、BE「个人数据不得直接营销」、DE/IT 邮件事先同意是硬门；抓取前过 robots/ToS 审查；单源 kill switch（`status=PAUSED`）。
+5. **许可与合规**：逐源登记 license/ToS；FR `diffusionCommerciale=false`、BE「个人数据不得直接营销」、意大利邮件事先同意要求见登记文件，德国邮箱另查[发信资格](../architecture/current.md#邮件资格与送达风险2026-12-15)；抓取前过 robots/ToS 审查；单源 kill switch（`status=PAUSED`）。
 6. **不采购**：NL KVK、IT 完整登记簿、NZ 审批、OpenCorporates 等付费/申请路径在本阶段只登记不执行；任何采购需产品负责人逐次批准。
 
 ## 5. 变更流程

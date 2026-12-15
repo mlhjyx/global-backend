@@ -26,8 +26,6 @@ export const EU_EEA_MARKET_CODES: ReadonlySet<string> = new Set([
   "IS", "LI", "NO",
 ]);
 
-export const STRICT_DACH_OPT_IN_CODES: ReadonlySet<string> = new Set(["DE", "AT", "CH"]);
-export const CONSENT_REQUIRED_MARKET_CODES: ReadonlySet<string> = new Set(["CA", "AE", "SA"]);
 export const WARM_MANUAL_WHATSAPP_MARKET_CODES: ReadonlySet<string> = new Set([
   "BR", "MX", "CO", "CL", "PE", "AR", "IN", "ID", "MY", "TH", "VN", "PH", "ZA",
 ]);
@@ -273,16 +271,6 @@ export const TIER0_COUNTRY_BASELINES: readonly Tier0CountryTuple[] = Object.free
 
 export function defaultD3OutreachPostureForCountry(countryCode: string): MarketD3OutreachPosture {
   const cc = countryCode.trim().toUpperCase();
-  if (CONSENT_REQUIRED_MARKET_CODES.has(cc)) {
-    return {
-      emailPolicy: "CONSENT_REQUIRED",
-      strictPersonalEmailConsent: true,
-      requiresArticle14Notice: false,
-      requiresLiaRecord: false,
-      manualOutboundWhatsappAllowed: false,
-      complianceTag: `${cc}:CONSENT_REQUIRED`,
-    };
-  }
   if (["GB", "UK", "KP", "IR", "SY", "CU"].includes(cc)) {
     return {
       emailPolicy: "REVIEW_REQUIRED",
@@ -292,23 +280,13 @@ export function defaultD3OutreachPostureForCountry(countryCode: string): MarketD
       complianceTag: `${cc === "UK" ? "GB" : cc}:REVIEW_REQUIRED`,
     };
   }
-  if (STRICT_DACH_OPT_IN_CODES.has(cc)) {
-    return {
-      emailPolicy: "LEGITIMATE_INTEREST_STRICT",
-      strictPersonalEmailConsent: true,
-      requiresArticle14Notice: true,
-      requiresLiaRecord: true,
-      manualOutboundWhatsappAllowed: false,
-      complianceTag: `${cc}:UWG_STRICT_LINKEDIN_FIRST+ART14`,
-    };
-  }
-  if (EU_EEA_MARKET_CODES.has(cc)) {
+  if (EU_EEA_MARKET_CODES.has(cc) || cc === "CH") {
     return {
       emailPolicy: "LEGITIMATE_INTEREST_STRICT",
       requiresArticle14Notice: true,
       requiresLiaRecord: true,
       manualOutboundWhatsappAllowed: false,
-      complianceTag: `${cc}:GDPR_LI+ART14`,
+      complianceTag: cc === "CH" ? "CH:B2B_LI+ART14" : `${cc}:GDPR_LI+ART14`,
     };
   }
   if (cc === "US") {
