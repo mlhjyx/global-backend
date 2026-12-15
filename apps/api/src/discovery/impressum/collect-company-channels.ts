@@ -581,7 +581,6 @@ export function collectCompanyChannelsAndPublishedNumbers(
     raw: string,
     footer = false,
     ocrEvidence?: ImageOcrEvidenceMetadata,
-    ocrVerificationMethod?: 'provider_reported' | 'smtp_rcpt',
   ): void => {
     const value = raw.trim().toLowerCase();
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
@@ -642,9 +641,8 @@ export function collectCompanyChannelsAndPublishedNumbers(
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
       legalBasis: 'legitimate_interest',
-      // S4：图片 OCR 邮箱已过真实外部验证或 SMTP 验证，记录实际验证方式，不再写成 import。
-      verificationMethod: ocrVerificationMethod ?? 'import',
-      ...(ocrEvidence ? { ocrEvidence } : {}),
+      verificationMethod: 'import',
+      ...(ocrEvidence ? { ocrEvidence, status: 'RISKY' as const, acquisitionMethod: 'image_ocr_verified' as const } : {}),
     });
   };
 
@@ -808,7 +806,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
     // 全号码加密档：手机或混编未知号段严禁落明文 company_contact_channel，分流进加密表 company_contact_number
     if (phoneType === 'mobile' || phoneType === 'unknown') {
       if (!sourceUrl) return;
-      const isWhitelistedCtx = isWhitelistedCompanyPhoneContext(sourceContext);
+      const isWhitelistedCtx = !ocrEvidence && isWhitelistedCompanyPhoneContext(sourceContext);
       const scope = isWhitelistedCtx ? 'COMPANY_HOTLINE' : 'UNVERIFIED';
       const pubMethod: NumberAttributionMethod = isWhitelistedCtx
         ? method
@@ -822,6 +820,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
         phoneType,
         ...(phoneExt ? { phoneExt } : {}),
         attributionScope: scope,
+        ...(ocrEvidence ? { ocrEvidence } : {}),
         unassignedReason: isWhitelistedCtx ? 'corporate_mobile' : 'unlabelled_body_channel',
         labelStatus: attributionMeta?.labelStatus ?? 'no_label_on_page',
         ...(attributionMeta?.labelStatus === 'explicit_label' && attributionMeta.rawLabel
@@ -845,11 +844,9 @@ export function collectCompanyChannelsAndPublishedNumbers(
     });
     if (!verdict.allowed) {
       if (!sourceUrl) return;
-      const isWhitelistedCtx = isWhitelistedCompanyPhoneContext(sourceContext);
+      const isWhitelistedCtx = !ocrEvidence && isWhitelistedCompanyPhoneContext(sourceContext);
       const scope = isWhitelistedCtx ? 'COMPANY_HOTLINE' : 'UNVERIFIED';
-      const pubMethod: NumberAttributionMethod = isWhitelistedCtx
-        ? method
-        : 'whitelist_fallback_quarantine';
+      const pubMethod: NumberAttributionMethod = isWhitelistedCtx || ocrEvidence ? method : 'whitelist_fallback_quarantine';
       const cred = computeCredibilityForScope({ scope, attributionMethod: pubMethod });
       pushPublished({
         channel: 'phone',
@@ -857,6 +854,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
         phoneType,
         ...(phoneExt ? { phoneExt } : {}),
         attributionScope: scope,
+        ...(ocrEvidence ? { ocrEvidence } : {}),
         unassignedReason: isWhitelistedCtx ? 'corporate_mobile' : 'unverified_landline',
         labelStatus: attributionMeta?.labelStatus ?? 'no_label_on_page',
         ...(attributionMeta?.labelStatus === 'explicit_label' && attributionMeta.rawLabel
@@ -1004,7 +1002,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
     if (contactImageOcrEnabled() && page.ocrContacts?.length) {
       for (const item of page.ocrContacts) {
         if (item.kind === 'email') {
-          pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
+          pushEmail(page, item.value, false, item.evidence);
         } else if (item.kind === 'phone') {
           if (excludedPhoneDigits.has(normDigits(item.value))) continue;
           if (!isWhitelistedCompanyPhoneContext(ocrPhoneContext)) {
@@ -1023,6 +1021,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
                 unassignedReason: 'unlabelled_body_channel',
                 labelStatus: 'no_label_on_page',
                 pageLocation: 'image_ocr',
+                ocrEvidence: item.evidence,
                 sourceType: normalizeNumberSourceType(SOURCE_OF_KIND[page.kind]),
                 sourceUrl,
                 attributionMethod: 'image_ocr_verified',

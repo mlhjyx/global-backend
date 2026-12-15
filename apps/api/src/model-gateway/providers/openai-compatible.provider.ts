@@ -1,3 +1,4 @@
+import { assertContactCrop } from '../contact-crop';
 import { observeAcquisitionCall } from "../../runtime/acquisition-call-observation";
 import { createHash } from "node:crypto";
 import { currentDiscoveryV3OperationScope } from "../../durable-results/discovery-v3-operation-scope";
@@ -212,7 +213,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
           "signal",
         ].includes(key),
     ) ||
-    input.task !== "seller_document.analyze" ||
+    (input.task !== 'seller_document.analyze' && input.task !== 'contact.read_image') ||
     !BOUNDED_TOKEN.test(input.task) ||
     !BOUNDED_TOKEN.test(input.model) ||
     typeof input.prompt !== "string" ||
@@ -257,7 +258,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
             "target",
           ].includes(key),
       ) ||
-      image.materialClass !== "workspace_seller_document_page" ||
+      image.materialClass !== (input.task === 'contact.read_image' ? 'website_contact_crop' : 'workspace_seller_document_page') ||
       !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId) ||
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
@@ -283,6 +284,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
     if (actualDigest !== image.sha256) {
       throw new Error("VISION_REVIEW_IMAGE_DIGEST_MISMATCH");
     }
+    if (input.task === 'contact.read_image') assertContactCrop(input.images.length, image);
     artifactIds.add(image.artifactId);
     totalBytes += image.bytes.byteLength;
   }

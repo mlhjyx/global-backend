@@ -93,6 +93,12 @@ export const SOCIAL_PROFILE_ITEM_SCHEMA = {
   },
 } as const;
 
+const IMAGE_REVIEW_PROPERTIES = {
+  review: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review,
+  review_reason: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review_reason,
+  source: COMPANY_CHANNEL_ITEM_SCHEMA.properties.source,
+} as const;
+
 export const UNIFIED_CONTACT_METHOD_SCHEMA = {
   type: 'object',
   required: [
@@ -123,6 +129,7 @@ export const UNIFIED_CONTACT_METHOD_SCHEMA = {
     'outreachMode',
   ],
   properties: {
+    ...IMAGE_REVIEW_PROPERTIES,
     scope: { type: 'string', enum: ['PERSON', 'COMPANY'] },
     companyId: { type: 'string', format: 'uuid' },
     companyName: { type: 'string' },

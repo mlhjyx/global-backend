@@ -1,6 +1,8 @@
 import { sanitizeEvidenceUrl } from '../../common/evidence-ref';
 import type { LegalPageKind } from '../impressum/find-legal-pages';
-import { MAX_RUN_EMAIL_PROBES_PER_COMPANY } from '../execution-envelope';
+import { cleanEmail } from '../../acquisition/clean';
+import { canonicalizeSuppressionValue } from '../suppression-value';
+import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import {
   CONTACT_IMAGE_OCR_REVIEW_REASON,
   CONTACT_IMAGE_OCR_REVIEW_STATUS,
@@ -12,10 +14,9 @@ import {
   resolveContactImageMaxAgeYears,
   type AdmittedImageOcrEmail,
   type AdmittedImageOcrPhone,
-  type ImageOcrEmailVerificationRecord,
   type ImageOcrEvidenceMetadata,
 } from './config';
-import { buildOcrEmailCandidateGroups } from './email-candidates';
+
 import { evaluateContactImageFreshness, extractFooterCopyrightYear } from './freshness';
 import {
   decodeInlineDataImageUri,
@@ -24,7 +25,6 @@ import {
 } from './image-fetch';
 import { extractAndValidateOcrPhones } from './phone-validate';
 import {
-  cleanOcrOutput,
   preprocessContactImageForOcr,
   type PreprocessContactImageOptions,
 } from './preprocess';
@@ -34,27 +34,10 @@ export interface ContactImageOcrPageInput {
   readonly url: string;
   readonly kind: LegalPageKind;
   readonly html: string;
+  readonly liveContactPage?: boolean;
   readonly existingEmailsCount: number;
   readonly existingPhonesCount: number;
 }
-
-export interface ContactImageEmailVerifyResult {
-  readonly status: 'VALID' | 'RISKY' | 'INVALID' | 'BLOCKED';
-  readonly providerKey: string;
-  readonly method?: 'third_party_api' | 'smtp_rcpt';
-  readonly detail?: string;
-  /** M3：命中 catch-all、供应商故障或无可用验证器时立即中止同组剩余变体，避免白花钱。 */
-  readonly stopGroup?: boolean;
-  /** M3：域名级 catch-all 标记，跳过同域名后续所有变体验证。 */
-  readonly domainCatchAll?: boolean;
-  /** M3：完整验证步骤记录（供入库时写验证事件账与 VALID 状态，防止后续重复付费）。 */
-  readonly verificationRecord?: ImageOcrEmailVerificationRecord;
-}
-
-export type ContactImageEmailVerifier = (
-  email: string,
-  signal?: AbortSignal,
-) => Promise<ContactImageEmailVerifyResult>;
 
 export type ContactImageFetcher = (
   url: string,
@@ -63,11 +46,10 @@ export type ContactImageFetcher = (
 ) => Promise<ImageValidationOutcome>;
 
 export type ContactImageOcrRunner = (input: {
-  readonly filename: string;
   readonly pngBytes: Buffer;
   readonly workspaceId?: string;
   readonly signal?: AbortSignal;
-}) => Promise<string | null>;
+}) => Promise<{ emails: string[]; phones: string[] } | null>;
 
 export interface ContactImageOcrDiagnostics {
   imageOcrPagesScanned: number;
@@ -78,11 +60,8 @@ export interface ContactImageOcrDiagnostics {
   imageOcrFreshnessUnknown: number;
   imageOcrOcrCalls: number;
   imageOcrOcrEmpty: number;
-  imageOcrEmailVerifications: number;
-  imageOcrEmailQuotaExhausted: number;
-  imageOcrEmailsSkippedUnpersistable: number;
-  imageOcrDomainCatchAllShortCircuits: number;
-  imageOcrEmailsVerifiedValid: number;
+  imageOcrEmailsAdmitted: number;
+  imageOcrFailures: number;
   imageOcrEmailsRejected: number;
   imageOcrPhonesAdmitted: number;
   imageOcrPhonesRejected: number;
@@ -97,10 +76,6 @@ export interface RunContactImageOcrInput {
   readonly pages: readonly ContactImageOcrPageInput[];
   readonly fetchImage: ContactImageFetcher;
   readonly ocrImage: ContactImageOcrRunner;
-  readonly verifyEmail?: ContactImageEmailVerifier;
-  /** M3：在消耗付费验证前预判该邮箱下游是否会被丢弃（如页面未出现对应人名的个人邮箱）。 */
-  readonly canPersistEmail?: (email: string, pageUrl: string) => boolean;
-  readonly maxEmailVerifications?: number;
   readonly maxImagesPerPage?: number;
   readonly maxImagesPerCompany?: number;
   readonly maxAgeYears?: number;
@@ -117,8 +92,6 @@ export interface RunContactImageOcrResult {
   readonly diagnostics: ContactImageOcrDiagnostics;
 }
 
-const RAW_PHONE_LIKE_RE = /(?:\+|00)?\d[\d\s()\-./]{6,22}\d/gu;
-
 function emptyDiagnostics(): ContactImageOcrDiagnostics {
   return {
     imageOcrPagesScanned: 0,
@@ -129,11 +102,8 @@ function emptyDiagnostics(): ContactImageOcrDiagnostics {
     imageOcrFreshnessUnknown: 0,
     imageOcrOcrCalls: 0,
     imageOcrOcrEmpty: 0,
-    imageOcrEmailVerifications: 0,
-    imageOcrEmailQuotaExhausted: 0,
-    imageOcrEmailsSkippedUnpersistable: 0,
-    imageOcrDomainCatchAllShortCircuits: 0,
-    imageOcrEmailsVerifiedValid: 0,
+    imageOcrEmailsAdmitted: 0,
+    imageOcrFailures: 0,
     imageOcrEmailsRejected: 0,
     imageOcrPhonesAdmitted: 0,
     imageOcrPhonesRejected: 0,
@@ -154,20 +124,14 @@ export function sanitizeContactOcrEvidenceUrl(rawUrl: string): string {
   }
 }
 
-function ocrFilenameForCandidate(candidate: ContactImageCandidate): string {
-  const hash = candidate.key.replace(/[^a-z0-9]/giu, '').slice(-12) || 'contact';
-  return `contact-${hash}.png`;
-}
-
 /**
  * 官网联系图片 OCR 主编排：
  *  1) 逐页筛选候选图（每页 ≤ 3 张、每家公司总数 ≤ 5 张，同类明文满足阈值即跳过）；
  *  2) 单公司维度 URL 去重，确保每张图只请求一次；
  *  3) 校验安全下载 / SVG 白名单 / 解压炸弹 / 实际像素尺寸；
- *  4) 按 1→4 优先级评估时效，早于阈值直接丢弃（不浪费 OCR 算力）；
+ *  4) 按 1→4 优先级评估时效，实时联系页只记录图片年龄，其余页面保持时效限制；
  *  5) 预处理后调用 注入的 OCR 回调；
- *  6) 邮箱经严格易混字符纠偏（最多 4 个候选，不跨 TLD）+ 同主域/严格关联域过滤 + 预检可落库性
- *     + 既有邮箱验证（仅 VALID 入库，命中 catch-all 立即短路，受配额与熔断控制）；
+ *  6) 只接收原样、格式有效且同域或子域的邮箱，不纠错、不付费验证，标为待核；
  *  7) 电话经 `libphonenumber-js/max` 按公司国别校验（排除传真缩写与银行账号/IBAN/BLZ）并标 `review: PENDING`、`reason: IMAGE_OCR`。
  */
 export async function runContactImageOcrForPages(
@@ -181,10 +145,7 @@ export async function runContactImageOcrForPages(
 
   const maxAgeYears = input.maxAgeYears ?? resolveContactImageMaxAgeYears();
   const now = input.now ?? new Date();
-  const maxEmailVerifications = Math.max(
-    0,
-    Math.min(input.maxEmailVerifications ?? MAX_RUN_EMAIL_PROBES_PER_COMPANY, MAX_RUN_EMAIL_PROBES_PER_COMPANY),
-  );
+  const domain = canonicalizeSuppressionValue('domain', input.companyDomain);
   const emailSkipThreshold = input.emailSkipThreshold ?? DEFAULT_PLAINTEXT_EMAIL_SKIP_THRESHOLD;
   const phoneSkipThreshold = input.phoneSkipThreshold ?? DEFAULT_PLAINTEXT_PHONE_SKIP_THRESHOLD;
   const maxImagesPerPage = Math.min(
@@ -198,9 +159,6 @@ export async function runContactImageOcrForPages(
 
   // 单公司内每张图只抓取并识别一次（跨首页/联系页/Impressum 复用的页脚图不重复请求）。
   const processedImageKeys = new Set<string>();
-  const verifyCache = new Map<string, ContactImageEmailVerifyResult>();
-  const catchAllDomains = new Set<string>();
-  let verificationsUsed = 0;
   let companyImagesProcessed = 0;
 
   for (const page of input.pages) {
@@ -272,8 +230,12 @@ export async function runContactImageOcrForPages(
       }
 
       const image = fetched.image;
+      if (candidate.requireTextStrip && (image.height > 100 || image.width < image.height * 2.5)) {
+        diagnostics.imageOcrImagesRejectedFetch += 1;
+        continue;
+      }
 
-      // 2) 时效判断（早于阈值直接丢弃，不送 OCR）
+      // 2) 当前官网联系页仍在展示的静态图，生成时间不代表联系方式已失效
       const freshnessUrl =
         candidate.kind === 'http_img'
           ? (() => {
@@ -292,7 +254,7 @@ export async function runContactImageOcrForPages(
         maxAgeYears,
         now,
       });
-      if (freshness.status === 'stale') {
+      if (freshness.status === 'stale' && !page.liveContactPage) {
         diagnostics.imageOcrDroppedStale += 1;
         continue;
       }
@@ -319,16 +281,21 @@ export async function runContactImageOcrForPages(
       }
 
       diagnostics.imageOcrOcrCalls += 1;
-      let rawOcr: string | null;
+      let rawOcr: Awaited<ReturnType<ContactImageOcrRunner>>;
       try {
         rawOcr = await input.ocrImage({
-          filename: ocrFilenameForCandidate(candidate),
           pngBytes: preprocessed.pngBytes,
           workspaceId: input.workspaceId,
           signal: input.signal,
         });
-      } catch {
-        rawOcr = null;
+      } catch (error) {
+        if (input.signal?.aborted && error === input.signal.reason) {
+          diagnostics.imageOcrStageTimedOut = 1;
+          break;
+        }
+        if (isExecutionControlError(error)) throw error;
+        diagnostics.imageOcrFailures += 1;
+        continue;
       }
 
       if (input.signal?.aborted) {
@@ -336,29 +303,18 @@ export async function runContactImageOcrForPages(
         break;
       }
 
-      const ocrText = cleanOcrOutput(rawOcr ?? '');
-      if (!ocrText) {
+      if (!rawOcr) {
+        diagnostics.imageOcrFailures += 1;
+        continue;
+      }
+      if (!rawOcr.emails.length && !rawOcr.phones.length) {
         diagnostics.imageOcrOcrEmpty += 1;
         continue;
       }
 
       const sanitizedImageUrl = sanitizeContactOcrEvidenceUrl(candidate.imageUrl);
       const sanitizedPageUrl = sanitizeContactOcrEvidenceUrl(page.url);
-      const baseEvidence: Omit<
-        ImageOcrEvidenceMetadata,
-        | 'ocr_raw'
-        | 'ocr_raw_encrypted'
-        | 'domain_corrected'
-        | 'local_corrected'
-        | 'verification_status'
-        | 'verification_provider'
-        | 'verification_method'
-        | 'ocr_variant_index'
-        | 'review'
-        | 'reason'
-        | 'country'
-        | 'phone_type'
-      > = {
+      const baseEvidence: ImageOcrEvidenceMetadata = {
         source: CONTACT_IMAGE_OCR_SOURCE,
         freshness: freshness.status,
         freshness_date: freshness.date,
@@ -374,120 +330,41 @@ export async function runContactImageOcrForPages(
         trigger_reasons: [...candidate.reasons],
       };
 
-      // 4) 邮箱防误识 + 现有验证器（仅 VALID 入库）
-      if (needEmailOnPage) {
-        const emailGroups = buildOcrEmailCandidateGroups(ocrText, input.companyDomain, {
-          companyName: input.companyName,
-        });
-        for (const group of emailGroups) {
-          if (input.signal?.aborted) {
-            diagnostics.imageOcrStageTimedOut = 1;
-            break;
-          }
-          if (!input.verifyEmail) {
+      if (needEmailOnPage && domain) {
+        for (const raw of rawOcr.emails) {
+          const value = raw.trim().toLowerCase();
+          const host = value.slice(value.lastIndexOf('@') + 1);
+          if (cleanEmail(value)?.value !== value || value.indexOf('@') > 64 ||
+              !/^[a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*@/u.test(value) ||
+              !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label)) ||
+              (host !== domain && !host.endsWith('.' + domain))) {
             diagnostics.imageOcrEmailsRejected += 1;
             continue;
           }
-          if (catchAllDomains.has(group.anchoredDomain)) {
-            diagnostics.imageOcrDomainCatchAllShortCircuits += 1;
-            diagnostics.imageOcrEmailsRejected += 1;
-            continue;
-          }
-
-          let admittedForGroup = false;
-          for (let variantIdx = 0; variantIdx < group.candidateEntries.length; variantIdx += 1) {
-            if (input.signal?.aborted) {
-              diagnostics.imageOcrStageTimedOut = 1;
-              break;
-            }
-            const entry = group.candidateEntries[variantIdx]!;
-            const candidateEmail = entry.email;
-            if (seenAdmittedEmails.has(candidateEmail)) {
-              admittedForGroup = true;
-              break;
-            }
-            // M3：下游一定会丢弃的候选（如页面文本里找不到人名的个人邮箱）在验证前直接拦截，不白花钱
-            if (input.canPersistEmail && !input.canPersistEmail(candidateEmail, page.url)) {
-              diagnostics.imageOcrEmailsSkippedUnpersistable += 1;
-              continue;
-            }
-
-            let verdict = verifyCache.get(candidateEmail);
-            if (!verdict) {
-              if (verificationsUsed >= maxEmailVerifications) {
-                diagnostics.imageOcrEmailQuotaExhausted += 1;
-                break;
-              }
-              verificationsUsed += 1;
-              diagnostics.imageOcrEmailVerifications += 1;
-              try {
-                verdict = await input.verifyEmail(candidateEmail, input.signal);
-              } catch {
-                verdict = {
-                  status: 'RISKY',
-                  providerKey: 'error',
-                  detail: 'verify_failed',
-                  stopGroup: true,
-                };
-              }
-              verifyCache.set(candidateEmail, verdict);
-            }
-            if (verdict.status === 'VALID') {
-              seenAdmittedEmails.add(candidateEmail);
-              diagnostics.imageOcrEmailsVerifiedValid += 1;
-              const verificationMethod: AdmittedImageOcrEmail['verificationMethod'] =
-                verdict.method === 'smtp_rcpt' ? 'smtp_rcpt' : 'provider_reported';
-              admittedEmails.push({
-                kind: 'email',
-                value: candidateEmail,
-                pageUrl: page.url,
-                verificationMethod,
-                ...(verdict.verificationRecord ? { verificationRecord: verdict.verificationRecord } : {}),
-                evidence: {
-                  ...baseEvidence,
-                  ocr_raw: group.rawMatch.rawText.slice(0, 160),
-                  domain_corrected: entry.domainCorrected,
-                  local_corrected: entry.localCorrected,
-                  verification_status: 'VALID',
-                  verification_provider: verdict.providerKey,
-                  ...(verdict.method ? { verification_method: verdict.method } : {}),
-                  ocr_variant_index: variantIdx,
-                },
-              });
-              admittedForGroup = true;
-              break;
-            }
-            // M3：同组遇到 catch-all / 域名级 RISKY / 供应商故障，立即停止剩余变体验证
-            if (verdict.domainCatchAll) {
-              catchAllDomains.add(group.anchoredDomain);
-              diagnostics.imageOcrDomainCatchAllShortCircuits += 1;
-              break;
-            }
-            if (verdict.stopGroup) {
-              break;
-            }
-          }
-          if (!admittedForGroup) {
-            diagnostics.imageOcrEmailsRejected += 1;
-          }
+          if (seenAdmittedEmails.has(value)) continue;
+          seenAdmittedEmails.add(value);
+          diagnostics.imageOcrEmailsAdmitted += 1;
+          admittedEmails.push({
+            kind: 'email', value, pageUrl: page.url,
+            evidence: {
+              ...baseEvidence, ocr_raw: raw, domain_relation: host === domain ? 'exact' : 'subdomain',
+              review: CONTACT_IMAGE_OCR_REVIEW_STATUS, reason: CONTACT_IMAGE_OCR_REVIEW_REASON,
+            },
+          });
         }
       }
 
       // 5) 电话防误识（libphonenumber-js/max 按公司国别校验 + 标 image_ocr 与 PENDING/IMAGE_OCR）
       if (needPhoneOnPage) {
-        const validPhones = extractAndValidateOcrPhones(ocrText, {
-          country: input.country,
-          companyName: input.companyName,
-          companyDomain: input.companyDomain,
-          sourceContext: page.kind === 'impressum' ? 'impressum' : 'generic_page_text',
-        });
-        const rawPhoneSpans =
-          ocrText
-            .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, ' ')
-            .match(RAW_PHONE_LIKE_RE) ?? [];
-        if (rawPhoneSpans.length > validPhones.length) {
-          diagnostics.imageOcrPhonesRejected += rawPhoneSpans.length - validPhones.length;
-        }
+        const validPhones = rawOcr.phones.flatMap((number) =>
+          /^[+0-9 ()./–-]+$/u.test(number) ? extractAndValidateOcrPhones(number, {
+            country: input.country,
+            companyName: input.companyName,
+            companyDomain: input.companyDomain,
+            sourceContext: page.kind === 'impressum' ? 'impressum' : 'generic_page_text',
+            maxPhones: 1,
+          }) : []);
+        diagnostics.imageOcrPhonesRejected += rawOcr.phones.length - validPhones.length;
         for (const phone of validPhones) {
           if (seenAdmittedPhones.has(phone.e164)) continue;
           seenAdmittedPhones.add(phone.e164);

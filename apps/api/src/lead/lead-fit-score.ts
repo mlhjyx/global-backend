@@ -1,3 +1,4 @@
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 /**
  * 权威 Fit 细粒度打分与可达性/完整度辅助函数（从 `scoring.ts` 抽出，保持 `scoreLead` 圈复杂度在 G9 预算内）。
  *
@@ -147,6 +148,7 @@ export function effectiveIndustryForDataQuality(
 }
 
 export interface CompanyChannelForReachability {
+  readonly review?: string | null;
   readonly channel: string;
   readonly status: string;
   readonly subjectVerified?: boolean | null;
@@ -162,7 +164,7 @@ export interface CompanyChannelForReachability {
  *    `PROFILE_VIEW_ONLY` / `BLOCKED`、已禁联渠道、`subjectVerified === false` 第三方待核渠道与 `INVALID` / `RISKY`。
  */
 export function isReachableCompanyChannelItem(c: CompanyChannelForReachability): boolean {
-  if (c.suppressed === true) return false;
+  if (c.suppressed === true || isPendingImageContact(c)) return false;
   if (c.subjectVerified === false) return false;
   if (c.outreachMode === 'PROFILE_VIEW_ONLY' || c.outreachMode === 'BLOCKED') return false;
   return REACHABLE_COMPANY_CHANNEL_KIND_SET.has(c.channel) && REACHABLE_STATUSES.has(c.status);

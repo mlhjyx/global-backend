@@ -350,6 +350,7 @@ async function selectCandidates(
     where: {
       type: 'email',
       verificationState: { in: states },
+      AND: [{ OR: [{ pageLocation: { not: 'image_ocr' } }, { status: 'VALID' }] }],
       contact: {
         company: {
           status: { not: 'SUPPRESSED' },

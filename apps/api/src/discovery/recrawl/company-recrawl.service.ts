@@ -150,31 +150,6 @@ const CACHE_EMAIL_ASCII_SHAPE_RE =
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
 const CACHE_PHONE_SHAPE_RE = /^\+?[0-9()/ -]{5,32}$/u;
 
-let activeOcrDisableGuards = 0;
-let savedOcrEnvValue: string | undefined;
-
-function acquireServiceLayerOcrDisableGuard(): () => void {
-  if (activeOcrDisableGuards === 0) {
-    savedOcrEnvValue = process.env.CONTACT_IMAGE_OCR_ENABLED;
-    process.env.CONTACT_IMAGE_OCR_ENABLED = '0';
-  }
-  activeOcrDisableGuards += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeOcrDisableGuards = Math.max(0, activeOcrDisableGuards - 1);
-    if (activeOcrDisableGuards === 0) {
-      if (savedOcrEnvValue === undefined) {
-        delete process.env.CONTACT_IMAGE_OCR_ENABLED;
-      } else {
-        process.env.CONTACT_IMAGE_OCR_ENABLED = savedOcrEnvValue;
-      }
-      savedOcrEnvValue = undefined;
-    }
-  };
-}
-
 interface CompanyFieldSnapshot {
   readonly name: string;
   readonly domain: string | null;
@@ -667,8 +642,6 @@ function resolveLawfulBasisFromEnvOrConfig(
  *  2) Each routed `ContactDiscoveryAdapter.discoverContacts` is observed for REAL per-adapter
  *     outcomes (including swallowed broker/infra errors inside adapters) so `CompanyRecrawlService`
  *     never falsely reports `succeeded: true` when an adapter failed;
- *  3) Belt-and-suspenders M8 guard: strips `sellerCtx.imageOcrEmailVerifier` whenever paid
- *     email verifiers are not explicitly enabled.
  */
 function createWhitelistProviderRegistryProxy(args: {
   readonly inner: DiscoveryProviderRegistry;
@@ -701,16 +674,11 @@ function createWhitelistProviderRegistryProxy(args: {
           ctx.artifactSubject?.subjectType === 'company'
             ? ctx.artifactSubject.subjectId
             : (ctx.correlationId ?? '');
-        const safeSellerCtx =
-          !allowPaidEmailVerifiers && sellerCtx && 'imageOcrEmailVerifier' in sellerCtx
-            ? { ...sellerCtx, imageOcrEmailVerifier: undefined }
-            : sellerCtx;
-
         const list = contactOutcomesByCompany.get(`${ctx.workspaceId}:${companyId}`);
         list?.push({ source: adapter.key, attempted: true, succeeded: false, errorCode: 'contact_receipt_unknown' });
         try {
           const { result: res, stats } = await guardedBroker.observeAdapter(() =>
-            adapter.discoverContacts(company, ctx, safeSellerCtx));
+            adapter.discoverContacts(company, ctx, allowPaidEmailVerifiers ? sellerCtx : { ...sellerCtx, disableContactImageOcr: true }));
           if (list) {
             const producedData =
               res.contacts.length > 0 || !!res.companyAttributesPatch ||
@@ -1012,11 +980,6 @@ export class CompanyRecrawlService {
       });
     }
 
-    // M8 service-layer defense: block OCR paid email verification inside `discoverContactsCore`
-    // whenever paid email verifiers are not explicitly enabled, even for library callers.
-    const releaseOcrGuard =
-      !dryRun && targets.length > 0 && !allowPaidEmailVerifiers ? acquireServiceLayerOcrDisableGuard() : () => undefined;
-
     const pauseCtrl = new RecrawlPauseController(
       pauseFile,
       rawOptions.signal,
@@ -1279,7 +1242,6 @@ export class CompanyRecrawlService {
       const failure = workers.find(result => result.status === 'rejected');
       if (failure) throw failure.reason;
     } finally {
-      releaseOcrGuard();
       pauseCtrl.dispose();
       await lockHandle.release();
     }

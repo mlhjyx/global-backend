@@ -1,3 +1,4 @@
+import { assertContactCrop } from './contact-crop';
 import { types as utilTypes } from 'node:util';
 import {
   type VisionReviewImage,
@@ -430,7 +431,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
       'maxCostCents',
       'signal',
     ]) ||
-    input.task !== 'seller_document.analyze' ||
+    (input.task !== 'seller_document.analyze' && input.task !== 'contact.read_image') ||
     !BOUNDED_TOKEN.test(input.task) ||
     !BOUNDED_TOKEN.test(input.model) ||
     typeof input.prompt !== 'string' ||
@@ -474,7 +475,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
         'bytes',
         'target',
       ]) ||
-      image.materialClass !== 'workspace_seller_document_page' ||
+      image.materialClass !== (input.task === 'contact.read_image' ? 'website_contact_crop' : 'workspace_seller_document_page') ||
       !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId) ||
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
@@ -497,6 +498,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
     ) {
       throw new Error('VISION_REVIEW_IMAGE_INVALID');
     }
+    if (input.task === 'contact.read_image') assertContactCrop(input.images.length, image);
     artifactIds.add(image.artifactId);
     totalBytes += intrinsicUint8ArrayByteLength(image.bytes);
   }

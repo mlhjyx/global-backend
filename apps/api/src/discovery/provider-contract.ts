@@ -320,8 +320,6 @@ export interface ProviderContactRecord {
   identityReview?: 'PENDING';
   /** 仅图片 OCR 产出的个人邮箱携带，由持久化层写入 `field_evidence`（标明 `image_ocr` 与时效）。 */
   emailOcrEvidence?: import('./contact-image-ocr/config').ImageOcrEvidenceMetadata;
-  /** M3：OCR 阶段已完成的邮箱验证步骤与裁决，供 `contact-persist` 同步落账并标 VALID，防止后续统一验证重复付费。 */
-  emailOcrVerification?: import('./contact-image-ocr/config').ImageOcrEmailVerificationRecord;
 }
 
 /**
@@ -451,6 +449,8 @@ export interface ContactDiscoveryResult {
 
 /** 联系人发现的卖方上下文（用于买家角色分类；可选，缺省则通用分类）。 */
 export interface ContactDiscoveryContext {
+  /** Scope an optional OCR opt-out to this run without changing the process-wide feature switch. */
+  disableContactImageOcr?: boolean;
   cachedPages?: { companyPages: string[]; directoryPages: string[] };
   /** 公司已核实或已落库的规范网站入口（`attributes.web_origins`），供官网联系人适配器直接复用。 */
   webOrigins?: import('./web-origin').CompanyWebOriginsAttribute | null;
@@ -465,8 +465,7 @@ export interface ContactDiscoveryContext {
   seller?: string;
   targetRoles?: string[];
   offering?: string;
-  /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时注入：复用的受治理邮箱验证器（用于图片 OCR 邮箱候选 VALID 校验）。 */
-  imageOcrEmailVerifier?: import('./contact-image-ocr/pipeline').ContactImageEmailVerifier;
+
   /** N2M：同公司跨适配器（public_web / decision_maker）内存级 `(canonicalUrl, htmlSha256)` 单飞去重缓存。 */
   pageContactModelMemo?: Map<
     string,

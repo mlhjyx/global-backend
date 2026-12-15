@@ -1,3 +1,4 @@
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { loadManufacturerProofExpiries } from '../lead/manufacturer-proof-validity';
 import { randomUUID } from 'node:crypto';
@@ -497,6 +498,7 @@ export class WeeklyReportService {
             verificationState: true,
             sourceType: true,
             verificationMethod: true,
+            pageLocation: true,
           },
         },
       },
@@ -782,7 +784,7 @@ export class WeeklyReportService {
         fullName: true,
         title: true,
         department: true,
-        contactPoints: { select: { type: true, value: true, status: true } },
+        contactPoints: { select: { type: true, value: true, status: true, pageLocation: true, verificationState: true } },
       },
       orderBy: [{ companyId: 'asc' }, { fullName: 'asc' }],
     });
@@ -878,6 +880,7 @@ export class WeeklyReportService {
     >();
     for (const contact of decisionMakerRows) {
       const points = contact.contactPoints
+        .filter(point => !isPendingImageContact(point))
         .map((point) => {
           if (point.type === 'email') {
             const email = canonicalizeSuppressionValue('email', point.value);
@@ -894,7 +897,7 @@ export class WeeklyReportService {
           }
           return point;
         })
-        .filter((point): point is { type: string; value: string; status: string; suppressed?: boolean; suppressionReason?: string | null } => point !== null);
+        .filter(point => point !== null);
       const list = decisionMakersByCompany.get(contact.companyId) ?? [];
       list.push({
         fullName: contact.fullName,

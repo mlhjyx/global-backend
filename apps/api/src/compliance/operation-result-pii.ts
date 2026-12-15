@@ -14,6 +14,7 @@ import { DISCOVERY_V3_REPAIR_DRAFT_SCHEMA } from '../durable-results/discovery-v
 
 const PII_MODEL_OPERATION_SCHEMAS = Object.freeze([
   'contact-decision-makers/v1',
+  'contact-read-image/v1',
   'discovery-extract-directory-members/v1',
   'discovery-extract-page-person-contacts/v1',
 ] as const);
@@ -38,6 +39,7 @@ const PII_OPERATION_PROJECTION_SCHEMA_SET: ReadonlySet<string> = new Set(
 
 export const PII_MODEL_TASK_IDS = Object.freeze([
   'contact.find_decision_makers',
+  'contact.read_image',
   'discovery.extract_directory_members',
   'discovery.extract_page_person_contacts',
 ] as const);

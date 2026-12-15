@@ -277,6 +277,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           workspaceId: input.workspaceId,
           type: 'email',
           verificationState: 'UNKNOWN',
+          pageLocation: { not: 'image_ocr' }, // 图片邮箱等人工核对，不进自动付费验证。
           OR: [
             { sourceType: { in: [...OFFICIAL_SCRAPED_EMAIL_SOURCES, 'pattern_guess'] } },
             { sourceType: 'directory', sourceUrl: { not: null } },

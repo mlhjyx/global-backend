@@ -1,3 +1,4 @@
+import type { ImageOcrEvidenceMetadata } from './contact-image-ocr/config';
 import { Prisma } from '@prisma/client';
 import {
   blindContactKey,
@@ -57,6 +58,7 @@ import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
  */
 
 export interface PublishedNumberWriteInput {
+  readonly ocrEvidence?: ImageOcrEvidenceMetadata;
   readonly channel: NumberChannelKind;
   readonly value: string;
   readonly phoneType?: ContactPhoneType;
@@ -778,7 +780,7 @@ export async function upsertCompanyPublishedNumbers(
     }
 
     const batchId = input.ingestionBatchId ?? args.ingestionBatchId;
-    await numberDelegate.create({
+    const created = await numberDelegate.create({
       data: {
         workspaceId: args.workspaceId,
         companyId: args.companyId,
@@ -822,6 +824,19 @@ export async function upsertCompanyPublishedNumbers(
         ...(batchId ? { ingestionBatchId: batchId } : {}),
       },
     });
+    if (input.ocrEvidence && validated.pageLocation === 'image_ocr') {
+      // Unassigned numbers stay encrypted. Link by the tenant-local row ID, never duplicate the number in JSON.
+      const { ocr_raw: _raw, ...metadata } = input.ocrEvidence;
+      await tx.fieldEvidence.create({
+        data: {
+          workspaceId: args.workspaceId, entityType: 'company', entityId: args.companyId,
+          field: 'published_number.image_ocr',
+          value: { ...metadata, published_number_id: created.id } as unknown as Prisma.InputJsonValue,
+          providerKey: 'public_web', license: 'public', sourceUrl: metadata.page_url,
+          allowedActions: ['display', 'match'], dataClass: 'red',
+        },
+      });
+    }
     if (isExplicitSharedStaffHotline) {
       await deleteCompanyContactPointsMatchingNumbers(tx, {
         workspaceId: args.workspaceId,

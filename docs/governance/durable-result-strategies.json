@@ -933,6 +933,22 @@
       }
     },
     {
+      "taskId": "contact.read_image",
+      "callsitePath": "apps/api/src/discovery/contact-image-ocr/vision.ts",
+      "resultStrategy": "typed_projection",
+      "resultSchema": "contact-read-image/v1",
+      "operationIdentity": "model:contact.read_image:<request-hash>",
+      "privacyClass": "PERSONAL_DATA",
+      "domainAck": {
+        "mode": "AUTHORITY_BOUND_ACK_REPOSITORY",
+        "consumer": "PublicWebDiscoveryProvider.discoverContacts",
+        "domainAggregateType": "Contact",
+        "identitySource": "source-page-and-image-digest",
+        "subjectRefRequired": true,
+        "personalDataDsrCompatible": true
+      }
+    },
+    {
       "taskId": "contact.find_decision_makers",
       "callsitePath": "apps/api/src/discovery/providers/decision-maker.provider.ts",
       "resultStrategy": "typed_projection",

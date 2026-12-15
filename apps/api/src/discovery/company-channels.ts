@@ -44,6 +44,8 @@ import {
   CONTACT_IMAGE_OCR_REVIEW_STATUS,
   CONTACT_IMAGE_OCR_SOURCE,
   isImageOcrPendingReviewEvidence,
+  isPendingImageContact,
+  PENDING_IMAGE_REVIEW,
 } from './contact-image-ocr/config';
 import {
   classifyPhoneFactForRouting,
@@ -175,7 +177,7 @@ export const NOT_SUPPRESSED_UNIFIED_STATUS: UnifiedContactSuppression = Object.f
   revocable: false,
 });
 
-export interface UnifiedContactMethod {
+export interface UnifiedContactMethod extends Partial<typeof PENDING_IMAGE_REVIEW> {
   readonly scope: 'PERSON' | 'COMPANY';
   readonly companyId: string;
   readonly companyName: string;
@@ -221,6 +223,7 @@ export interface UnifiedContactMethodCompanyInput {
 }
 
 export interface UnifiedContactMethodPointInput {
+  readonly pageLocation?: string | null;
   readonly type: string;
   readonly value: string;
   readonly status?: string | null;
@@ -480,13 +483,14 @@ function isBlindGuessEmailPoint(input: {
 
 /** 计算公司级渠道的 `outreachMode`（遵守 D1=B、D2=A、D3=A）。 */
 export function resolveCompanyChannelOutreachMode(input: {
+  readonly review?: string | null;
   readonly channel: string;
   readonly status?: string | null;
   readonly subjectVerified?: boolean | null;
   readonly suppressed?: boolean | null;
 }): ContactOutreachMode {
   const verification = normalizeUnifiedVerificationState(input.status);
-  if (input.suppressed === true || verification === 'INVALID') return 'BLOCKED';
+  if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
   if (input.subjectVerified === false) return 'PROFILE_VIEW_ONLY';
   if (!isReachableCompanyChannelKind(input.channel)) return 'PROFILE_VIEW_ONLY';
   if (input.channel === 'email') {
@@ -497,6 +501,7 @@ export function resolveCompanyChannelOutreachMode(input: {
 
 /** 计算人级联系点的 `outreachMode`（遵守 D1=B、D2=A）。 */
 export function resolvePersonalPointOutreachMode(input: {
+  readonly pageLocation?: string | null;
   readonly type: string;
   readonly status?: string | null;
   readonly verificationState?: string | null;
@@ -505,7 +510,7 @@ export function resolvePersonalPointOutreachMode(input: {
   readonly suppressed?: boolean | null;
 }): ContactOutreachMode {
   const verification = normalizeUnifiedVerificationState(input.status, input.verificationState);
-  if (input.suppressed === true || verification === 'INVALID') return 'BLOCKED';
+  if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
   if (!isReachablePersonalContactPointType(input.type)) return 'PROFILE_VIEW_ONLY';
   if (input.type === 'email') {
     if (verification === 'VALID') return 'AUTO_EMAIL_ELIGIBLE';
@@ -973,6 +978,7 @@ export function filterReachableCompanyChannels(
     const verificationState = normalizeUnifiedVerificationState(row.status);
     const outreachMode = resolveCompanyChannelOutreachMode({
       channel: row.channel,
+      review: row.review,
       status: row.status,
       subjectVerified,
       suppressed: suppression?.suppressed === true,
@@ -1187,10 +1193,10 @@ export function extractCompanySocialProfiles(
 
 /**
  * M10：批量读取 `field_evidence(entity_type='company', field='contact_channel.image_ocr')`，
- * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话键集合
- * (`${companyId}\n${canonicalPhone}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
+ * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话或邮箱键集合
+ * (`${companyId}\n${channel}\n${canonicalValue}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
  */
-export async function loadImageOcrPendingPhoneKeys(
+export async function loadImageOcrPendingKeys(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
 ): Promise<Set<string>> {
@@ -1214,14 +1220,14 @@ export async function loadImageOcrPendingPhoneKeys(
   for (const row of rows) {
     if (!isImageOcrPendingReviewEvidence(row.value)) continue;
     const rec = row.value as Record<string, unknown>;
-    if (rec.channel !== 'phone' || typeof rec.value !== 'string') continue;
-    const norm = canonicalizeSuppressionValue('phone', rec.value) ?? rec.value.trim();
-    if (norm) pending.add(`${row.entityId}\n${norm}`);
+    if ((rec.channel !== 'phone' && rec.channel !== 'email') || typeof rec.value !== 'string') continue;
+    const norm = canonicalizeSuppressionValue(rec.channel, rec.value) ?? rec.value.trim();
+    if (norm) pending.add(`${row.entityId}\n${rec.channel}\n${norm}`);
   }
   return pending;
 }
 
-/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话待核标记（M10）。 */
+/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话、邮箱待核标记（M10）。 */
 export async function loadCompanyContactChannels(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
@@ -1259,14 +1265,15 @@ export async function loadCompanyContactChannels(
     },
     orderBy: [{ channel: 'asc' }, { value: 'asc' }],
   });
-  const hasPhone = rows.some((row) => row.channel === 'phone' && row.status !== 'VALID');
-  if (!hasPhone) return rows;
-  const pendingPhoneKeys = await loadImageOcrPendingPhoneKeys(tx, companyIds);
-  if (pendingPhoneKeys.size === 0) return rows;
+  if (!rows.some(row => row.status !== 'VALID' && (row.channel === 'phone' ||
+      (row.channel === 'email' && row.acquisitionMethod === 'image_ocr_verified')))) return rows;
+  const pendingKeys = await loadImageOcrPendingKeys(tx, companyIds);
+  if (pendingKeys.size === 0) return rows;
   return rows.map((row) => {
-    if (row.channel !== 'phone' || row.status === 'VALID' || !row.companyId) return row;
-    const norm = canonicalizeSuppressionValue('phone', row.value) ?? row.value.trim();
-    if (!norm || !pendingPhoneKeys.has(`${row.companyId}\n${norm}`)) return row;
+    if ((row.channel !== 'phone' && row.channel !== 'email') || row.status === 'VALID' || !row.companyId) return row;
+    if (row.channel === 'email' && row.acquisitionMethod !== 'image_ocr_verified') return row;
+    const norm = canonicalizeSuppressionValue(row.channel, row.value) ?? row.value.trim();
+    if (!norm || !pendingKeys.has(`${row.companyId}\n${row.channel}\n${norm}`)) return row;
     // A single row represents the normalized number. Pending image evidence
     // must not displace independently attributed text or structured evidence.
     // This preserves UNVERIFIED, never grants verification or permission to call.
@@ -1440,6 +1447,7 @@ export function buildUnifiedCompanyContactMethods(input: {
     const suppression = toUnifiedChannelSuppression(channelSup);
     const outreachMode = resolveCompanyChannelOutreachMode({
       channel: ch.channel,
+      review: ch.review,
       status: ch.status,
       subjectVerified,
       suppressed: suppression.suppressed,
@@ -1458,6 +1466,7 @@ export function buildUnifiedCompanyContactMethods(input: {
     out.push(
       Object.freeze({
         scope: 'COMPANY' as const,
+        ...(isPendingImageContact(ch) ? PENDING_IMAGE_REVIEW : {}),
         companyId: input.company.id,
         companyName: input.company.name,
         companyCountry,
@@ -1537,6 +1546,7 @@ export function buildUnifiedCompanyContactMethods(input: {
         status: point.status,
         verificationState: point.verificationState,
         sourceType: point.sourceType,
+        pageLocation: point.pageLocation,
         verificationMethod: point.verificationMethod,
         suppressed: suppression.suppressed,
       });
@@ -1556,6 +1566,7 @@ export function buildUnifiedCompanyContactMethods(input: {
       personEntries.push(
         Object.freeze({
           scope: 'PERSON' as const,
+          ...(isPendingImageContact(point) ? PENDING_IMAGE_REVIEW : {}),
           companyId: input.company.id,
           companyName: input.company.name,
           companyCountry,
@@ -1622,6 +1633,7 @@ export async function annotateContactsWithSuppression<
       phoneExt?: string | null;
       sourceType?: string | null;
       sourceUrl?: string | null;
+      pageLocation?: string | null;
       verificationMethod?: string | null;
       createdAt?: Date | string | null;
       firstSeenAt?: Date | string | null;
@@ -1719,6 +1731,7 @@ export async function annotateContactsWithSuppression<
         status: point.status,
         verificationState: point.verificationState,
         sourceType: point.sourceType,
+        pageLocation: point.pageLocation,
         verificationMethod: point.verificationMethod,
         suppressed: suppression.suppressed,
       });
