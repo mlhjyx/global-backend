@@ -1,3 +1,4 @@
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import {
   REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET,
   type ContactOutreachMode,
@@ -49,6 +50,7 @@ export interface CompanyForScoring {
       status: string;
       verificationState?: string | null;
       sourceType?: string | null;
+      pageLocation?: string | null;
       verificationMethod?: string | null;
       outreachMode?: ContactOutreachMode | null;
     }[];
@@ -290,6 +292,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
       (p) =>
         REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET.has(p.type) &&
         p.verificationState !== 'INVALID' &&
+        !isPendingImageContact(p) &&
         p.outreachMode !== 'PROFILE_VIEW_ONLY' &&
         p.outreachMode !== 'BLOCKED',
     );

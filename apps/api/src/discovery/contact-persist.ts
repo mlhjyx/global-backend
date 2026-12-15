@@ -47,21 +47,11 @@ import { canonicalizeSuppressionValue, canonicalizeSuppressionValues,
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { assertProductDiscoveryProvenance, resolveEvidenceLicense } from './evidence-license';
 import {
-  legacyCatchAllFromClass,
   nextReverifyAtForState,
   sourceTypeForContactObservation,
-  transitionVerificationState,
-  verifiedAtStateColumns,
-  type CatchAllClass,
-  type EmailVerificationState,
 } from './contact-point-verification-state';
 import {
-  buildVerificationRequestHash,
-  recordContactPointVerificationEvent,
-} from './contact-point-verification-event';
-import {
   deleteCompanyContactPointsMatchingNumbers,
-  setEmailPointState,
   upsertObservedContactPoint,
 } from './contact-point-writer';
 import {
@@ -1411,13 +1401,8 @@ export async function persistDiscoveredContacts(
                     ? 'personal'
                     : classifyContactEmail(p.value).emailType,
                 ...(p.value === email && c.emailOcrEvidence ? { pageLocation: 'image_ocr' as const } : {}),
-                verificationMethod:
-                  p.value === email && c.emailOcrEvidence ? 'import' :
-                  c.expectedContactId && args.adapterKey === 'directory'
-                    ? 'import'
-                    : p.value === email && c.emailOcrVerification?.method === 'smtp_rcpt'
-                      ? 'smtp_rcpt'
-                      : 'provider_reported',
+                verificationMethod: (p.value === email && c.emailOcrEvidence) ||
+                  (c.expectedContactId && args.adapterKey === 'directory') ? 'import' : 'provider_reported',
                 ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
                 ...(autoScheduleEmailReverify
                   ? { nextReverifyAt: nextReverifyAtForState('UNKNOWN', new Date()) ?? undefined }
@@ -1579,80 +1564,6 @@ export async function persistDiscoveredContacts(
           dataClass,
         },
       });
-      if (p.type === 'email' && p.value === email && c.emailOcrVerification) {
-        // M3：OCR 阶段已完成的邮箱验证同步落事件账并推进联系点为 VALID，防止后续统一验证重复付费。
-        const verification = c.emailOcrVerification;
-        const cpDelegate = (tx as { contactPoint?: { findFirst?: unknown; update?: unknown } }).contactPoint;
-        const evDelegate = (tx as { contactPointVerificationEvent?: { create?: unknown } }).contactPointVerificationEvent;
-        if (
-          typeof cpDelegate?.findFirst === 'function' &&
-          typeof cpDelegate?.update === 'function' &&
-          typeof evDelegate?.create === 'function'
-        ) {
-          const pointRow = await tx.contactPoint.findFirst({
-            where: { contactId, type: 'email', value: p.value },
-            select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true },
-          });
-          if (pointRow) {
-            const verifiedAt = new Date(verification.verifiedAtIso);
-            const requestBucket = verifiedAt.toISOString().slice(0, 10);
-            const canonicalSeed = canonicalizeSuppressionValue('email', p.value) ?? p.value.trim().toLowerCase();
-            let lastEventId: string | null = null;
-            for (const step of verification.steps) {
-              const event = await recordContactPointVerificationEvent(tx, {
-                workspaceId: args.workspaceId,
-                contactPointId: pointRow.id,
-                providerKey: step.providerKey,
-                method: step.method,
-                verdict: step.verdict,
-                detail: step.detail,
-                catchAll: step.catchAll,
-                catchAllClass: step.catchAllClass as CatchAllClass,
-                score: step.score,
-                costMicrousd: step.costMicrousd,
-                lawfulBasis: (args.lawfulBasis ?? null) as Record<string, unknown> | null,
-                actorId: 'system:contact_image_ocr',
-                requestHash: buildVerificationRequestHash(
-                  pointRow.id,
-                  step.providerKey,
-                  `${canonicalSeed}|${requestBucket}`,
-                ),
-                latencyMs: step.latencyMs,
-              });
-              if (event.id) lastEventId = event.id;
-            }
-            if (lastEventId && pointRow.verificationState !== 'VALID') {
-              const transition = transitionVerificationState(
-                {
-                  state: pointRow.verificationState as EmailVerificationState,
-                  validSince: pointRow.validSince,
-                  nextReverifyAt: pointRow.nextReverifyAt,
-                },
-                {
-                  verdict: 'valid',
-                  catchAllClass: verification.catchAllClass as CatchAllClass,
-                },
-                verifiedAt,
-              );
-              const columns = verifiedAtStateColumns(transition);
-              await setEmailPointState(tx, {
-                pointId: pointRow.id,
-                state: columns.verificationState,
-                status: columns.status,
-                validSince: columns.validSince,
-                verifiedAt: columns.verifiedAt,
-                nextReverifyAt: columns.nextReverifyAt,
-                confidence: columns.confidence,
-                verificationProvider: verification.providerKey,
-                verificationMethod: verification.method,
-                catchAll: legacyCatchAllFromClass(verification.catchAllClass as CatchAllClass),
-                catchAllClass: verification.catchAllClass,
-                lastVerificationEventId: lastEventId,
-              });
-            }
-          }
-        }
-      }
       if (p.type === 'email' && p.value === email && c.emailOcrEvidence) {
         // M4：个人邮箱的 OCR 原文属于个人数据，落库前经 PII 加密（与 field_evidence.email 同纪律）。
         const evidenceValue = {

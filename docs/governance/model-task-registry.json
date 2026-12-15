@@ -589,7 +589,9 @@
       "primaryAttemptTimeoutMs": 9500,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_CONTACT_IMAGE_MODEL"
+        "MODEL_CONTACT_IMAGE_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
@@ -2007,7 +2009,9 @@
       "primaryAttemptTimeoutMs": 9500,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_CONTACT_IMAGE_MODEL"
+        "MODEL_CONTACT_IMAGE_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
@@ -2023,7 +2027,7 @@
         "联系方式小图",
         "个人数据"
       ],
-      "timingNotes": "单图总限 15 秒，主用失败可转 gemini-3.8-flash，单家公司总限 25 秒。"
+      "timingNotes": "单图总限 15 秒，启用跨通道备用时主用失败可转 gemini-3.8-flash，单家公司总限 25 秒。"
     }
   ]
 }

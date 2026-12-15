@@ -955,6 +955,7 @@ function mapContactsForScoring(
       status: string;
       verificationState?: string | null;
       sourceType?: string | null;
+      pageLocation?: string | null;
       verificationMethod?: string | null;
     }>;
   }>,
@@ -967,6 +968,7 @@ function mapContactsForScoring(
       status: p.status,
       verificationState: p.verificationState ?? null,
       sourceType: p.sourceType ?? null,
+      pageLocation: p.pageLocation,
       verificationMethod: p.verificationMethod ?? null,
     })),
   }));

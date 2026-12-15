@@ -50,6 +50,7 @@ export interface ContactImageCandidate {
   readonly declaredHeight?: number;
   readonly score: number;
   readonly dimensionTriggeredOnly: boolean;
+  readonly requireTextStrip?: boolean;
 }
 
 export interface SelectContactImageCandidatesOptions {
@@ -151,13 +152,42 @@ const GENERIC_CONTACT_ATTR_RE =
 /** 纯传真（Fax）图片/标签排除，避免把 Fax 号码图形当成联系电话去下载和 OCR。 */
 const FAX_MARKER_RE = /(?:^|[/_.\s:-])(?:tele)?(?:fax|faks)(?:$|[/_.\s:-])/iu;
 
+// linkedom retains the original case of attributes on some legacy HTML documents.
+function attr(el: Element, name: string): string | null {
+  const direct = el.getAttribute(name);
+  if (direct !== null) return direct;
+  const key = el.getAttributeNames().find(key => key.toLowerCase() === name.toLowerCase());
+  return key ? el.getAttribute(key) : null;
+}
+
+// Do not restore scripts, text, links, or arbitrary nested content to the page snapshot.
+export function restoreContactImageFallbacks(document: Document, pageUrl: string): void {
+  const base = URL.parse(pageUrl);
+  if (!base) return;
+  for (const img of document.querySelectorAll('noscript > img')) {
+    const parent = img.parentElement!;
+    const src = attr(img, 'src');
+    const alt = attr(img, 'alt') ?? '';
+    if (!src || !/(?:e-?mail|phone|telefon|メールアドレス)/iu.test(alt) || hasCaptchaContext(img, alt)) continue;
+    const target = URL.parse(src, base);
+    if (!target || target.origin !== base.origin || target.username || target.password) continue;
+    const strip = document.createElement('img');
+    strip.setAttribute('src', target.href);
+    for (const key of ['alt', 'width', 'height', 'title', 'style', 'class', 'id', 'hidden']) {
+      const value = attr(img, key);
+      if (value !== null) strip.setAttribute(key, value);
+    }
+    parent.before(strip);
+  }
+}
+
 function isHiddenNode(el: Element): boolean {
   if (el.closest('script,style,template,noscript')) return true;
   let curr: Element | null = el;
   let hops = 0;
   while (curr && hops < 6) {
-    if (curr.hasAttribute('hidden')) return true;
-    const style = curr.getAttribute('style') ?? '';
+    if (attr(curr, 'hidden') !== null) return true;
+    const style = attr(curr, 'style') ?? '';
     if (HIDDEN_STYLE_RE.test(style)) return true;
     curr = curr.parentElement;
     hops += 1;
@@ -175,9 +205,9 @@ function parsePixelDimension(raw: string | null | undefined): number | undefined
 }
 
 function extractDeclaredDimensions(el: Element): { width?: number; height?: number } {
-  let width = parsePixelDimension(el.getAttribute('width'));
-  let height = parsePixelDimension(el.getAttribute('height'));
-  const style = el.getAttribute('style') ?? '';
+  let width = parsePixelDimension(attr(el, 'width'));
+  let height = parsePixelDimension(attr(el, 'height'));
+  const style = attr(el, 'style') ?? '';
   if (width === undefined) {
     const sw = /(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?)\s*px\b/iu.exec(style);
     if (sw) width = Math.round(Number.parseFloat(sw[1]!));
@@ -187,7 +217,7 @@ function extractDeclaredDimensions(el: Element): { width?: number; height?: numb
     if (sh) height = Math.round(Number.parseFloat(sh[1]!));
   }
   if ((width === undefined || height === undefined) && el.tagName.toLowerCase() === 'svg') {
-    const vb = (el.getAttribute('viewBox') ?? el.getAttribute('viewbox') ?? '').trim();
+    const vb = (attr(el, 'viewBox') ?? attr(el, 'viewbox') ?? '').trim();
     const parts = vb.split(/[\s,]+/u).map(Number);
     if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2]! > 0 && parts[3]! > 0) {
       width ??= Math.round(parts[2]!);
@@ -289,12 +319,15 @@ function passesDeclaredDimensionSanity(width?: number, height?: number): boolean
 }
 
 function isLinkToHomeOrExternalSite(el: Element, base: URL, companyDomain: string): boolean {
-  const anchor = el.closest('a[href]');
+  const anchor = el.closest('a');
   if (!anchor) return false;
-  const rawHref = (anchor.getAttribute('href') ?? '').trim();
+  const rawHref = (attr(anchor, 'href') ?? '').trim();
   if (!rawHref) return false;
   // 已带 mailto: 或 tel: 时，联系方式已在明文 href 中，无需 OCR 该图标/图片
-  if (/^(?:mailto|tel):/iu.test(rawHref)) return true;
+  if (/^(?:mailto|tel):/iu.test(rawHref)) {
+    const target = rawHref.split(/[?#]/u, 1)[0]!.replace(/%40/giu, '@');
+    return /^mailto:/iu.test(target) ? /[^:\s@]+@[^\s@]+/u.test(target) : target.replace(/\D/gu, '').length >= 5;
+  }
   try {
     const target = new URL(rawHref, base);
     if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
@@ -316,7 +349,7 @@ function hasCaptchaContext(el: Element, combinedMeta: string): boolean {
   let curr: Element | null = el.parentElement;
   let depth = 0;
   while (curr && depth < 3) {
-    const ctx = `${curr.getAttribute('id') ?? ''} ${curr.getAttribute('class') ?? ''}`;
+    const ctx = `${attr(curr, 'id') ?? ''} ${attr(curr, 'class') ?? ''}`;
     if (CAPTCHA_RE.test(ctx)) return true;
     curr = curr.parentElement;
     depth += 1;
@@ -369,6 +402,7 @@ export function selectContactImageCandidates(
   }
 
   const { document } = parseHTML(html.slice(0, 3_000_000));
+  restoreContactImageFallbacks(document, opts.pageUrl);
   const fullBodyEligible = opts.pageKind === 'contact' || opts.pageKind === 'impressum';
 
   const footerNodes = Array.from(
@@ -410,11 +444,11 @@ export function selectContactImageCandidates(
     // 跳过包裹在 mailto:/tel:/首页 Logo/外域徽章链接里的图片
     if (isLinkToHomeOrExternalSite(el, base, companyDomain)) continue;
 
-    const alt = decodeHtmlEntities(el.getAttribute('alt') ?? '').trim();
-    const title = decodeHtmlEntities(el.getAttribute('title') ?? '').trim();
-    const ariaLabel = decodeHtmlEntities(el.getAttribute('aria-label') ?? '').trim();
-    const elId = (el.getAttribute('id') ?? '').trim();
-    const elClass = (el.getAttribute('class') ?? '').trim();
+    const alt = decodeHtmlEntities(attr(el, 'alt') ?? '').trim();
+    const title = decodeHtmlEntities(attr(el, 'title') ?? '').trim();
+    const ariaLabel = decodeHtmlEntities(attr(el, 'aria-label') ?? '').trim();
+    const elId = (attr(el, 'id') ?? '').trim();
+    const elClass = (attr(el, 'class') ?? '').trim();
 
     if (tag === 'svg') {
       // 含 `<text>` 的内联 SVG 已按明文直接读取，绝不送 OCR。
@@ -481,9 +515,9 @@ export function selectContactImageCandidates(
     }
 
     // `<img>` 元素：若 src 是懒加载占位 data:image/svg+xml（或空占位），优先读取真实 data-src / data-lazy-src。
-    const directSrc = decodeHtmlEntities(el.getAttribute('src') ?? '').trim();
+    const directSrc = decodeHtmlEntities(attr(el, 'src') ?? '').trim();
     const lazySrc = decodeHtmlEntities(
-      el.getAttribute('data-src') ?? el.getAttribute('data-lazy-src') ?? el.getAttribute('data-original') ?? '',
+      attr(el, 'data-src') ?? attr(el, 'data-lazy-src') ?? attr(el, 'data-original') ?? '',
     ).trim();
     const isLazyPlaceholderSrc =
       /^data:image\/svg\+xml\b/iu.test(directSrc) ||
@@ -534,7 +568,13 @@ export function selectContactImageCandidates(
     if (hasCaptchaContext(el, combinedMeta)) continue;
 
     // 显式排除图标/Logo/徽章/社媒/认证/地图等非联系方式文字图
-    const nonContactHit = NON_CONTACT_GRAPHIC_RE.test(combinedMeta);
+    // Only relax the ambiguous staff/client words for explicit email strips.
+    // Logo, product, captcha and all other exclusions still apply.
+    const emailStrip = /e-?mail[ -]?(?:address|adresse)/iu.test(alt + ' ' + title);
+    const graphicMeta = emailStrip
+      ? combinedMeta.replace(/\be-?mail client\b/giu, '').replace(/^staff(?=\.)/iu, '')
+      : combinedMeta;
+    const nonContactHit = NON_CONTACT_GRAPHIC_RE.test(graphicMeta);
     const attrModality = classifyAttributeModality(basename, alt || ariaLabel, title);
     // 例如 `mail-icon.png` 同时命中 `mail` 与 `icon`：必须按非文字图标剔除！
     if (nonContactHit) continue;
@@ -572,6 +612,7 @@ export function selectContactImageCandidates(
     candidates.push({
       kind: isDataUri ? 'data_uri_img' : 'http_img',
       key,
+      ...(graphicMeta !== combinedMeta ? { requireTextStrip: true } : {}),
       imageUrl: isDataUri ? `inline:data_uri#${key.slice(-16)}` : resolvedUrl,
       ...(isDataUri ? { dataUri: rawSrc } : {}),
       pageUrl: opts.pageUrl,

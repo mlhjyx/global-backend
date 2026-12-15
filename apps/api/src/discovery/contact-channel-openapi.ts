@@ -93,6 +93,12 @@ export const SOCIAL_PROFILE_ITEM_SCHEMA = {
   },
 } as const;
 
+const IMAGE_REVIEW_PROPERTIES = {
+  review: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review,
+  review_reason: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review_reason,
+  source: COMPANY_CHANNEL_ITEM_SCHEMA.properties.source,
+} as const;
+
 export const UNIFIED_CONTACT_METHOD_SCHEMA = {
   type: 'object',
   required: [
@@ -123,6 +129,7 @@ export const UNIFIED_CONTACT_METHOD_SCHEMA = {
     'outreachMode',
   ],
   properties: {
+    ...IMAGE_REVIEW_PROPERTIES,
     scope: { type: 'string', enum: ['PERSON', 'COMPANY'] },
     companyId: { type: 'string', format: 'uuid' },
     companyName: { type: 'string' },
@@ -178,17 +185,11 @@ const DETAIL_ATTRIBUTION_PROPERTIES = {
   alsoCompanyHotline: { type: 'boolean' },
 } as const;
 
-const IMAGE_REVIEW_PROPERTIES = {
-  review: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review,
-  review_reason: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review_reason,
-  source: COMPANY_CHANNEL_ITEM_SCHEMA.properties.source,
-} as const;
-
 export const PUBLISHED_NUMBER_SCHEMA = {
   type: 'object',
   required: [...UNIFIED_CONTACT_METHOD_SCHEMA.required, ...Object.keys(DETAIL_ATTRIBUTION_PROPERTIES), 'id'],
   properties: {
-    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES, ...IMAGE_REVIEW_PROPERTIES,
+    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES,
     id: { type: 'string', format: 'uuid' },
     scope: { type: 'string', enum: ['PUBLISHED_NUMBER'] },
     outreachPhoneE164: { type: 'string', nullable: true, pattern: '^\\+[1-9][0-9]{6,14}$', description: '本条号码用于实时停联检查的 E.164 值，纯句柄为 null' },
@@ -207,7 +208,7 @@ export const PUBLISHED_NUMBER_SCHEMA = {
 export const DETAIL_CONTACT_METHOD_SCHEMA = {
   ...UNIFIED_CONTACT_METHOD_SCHEMA,
   properties: {
-    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES, ...IMAGE_REVIEW_PROPERTIES,
+    ...UNIFIED_CONTACT_METHOD_SCHEMA.properties, ...DETAIL_ATTRIBUTION_PROPERTIES,
     id: { type: 'string', format: 'uuid', description: '公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供' },
   },
 } as const;

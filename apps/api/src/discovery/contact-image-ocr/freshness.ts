@@ -16,8 +16,7 @@ import { loadSharp } from './sharp-loader';
  *  4. 页面页脚的版权年份。
  *
  * 规则：
- *  - 任一可靠依据显示早于阈值（默认 3 年，可配置），即判定 `stale` 并丢弃；
- *  - 全部可靠依据均未过期时，采纳最高优先级依据并记 `fresh` + 日期与依据；
+ *  - 只按优先级最高的可靠依据判断图片年龄，其余信号仅作记录；
  *  - 完全没有任何可靠日期依据时照收，记 `unknown`（写入 `field_evidence`）。
  */
 
@@ -389,8 +388,7 @@ export function parseFooterCopyrightFreshness(
 
 /**
  * 按优先级 1→4 评估联系图片的时效性：
- *  - 任一可靠依据早于 `maxAgeYears`（默认 3 年）即判 `stale` 并丢弃（记录命中 stale 的最高优先级依据）；
- *  - 存在依据且全部在有效期内 → 判 `fresh`，采用最高优先级依据；
+ *  - 返回首个可靠依据的年龄状态，保留所有信号供人工查看；
  *  - 无任何依据 → 判 `unknown`（照收，证据记 `freshness: 'unknown'`）。
  */
 export async function evaluateContactImageFreshness(
@@ -428,22 +426,9 @@ export async function evaluateContactImageFreshness(
     };
   }
 
-  // 任一可靠依据显示早于阈值即丢弃；若有多条过期依据，取最高优先级那条作为记录依据。
-  const firstStale = signals.find((signal) => signal.stale);
-  if (firstStale) {
-    return {
-      status: 'stale',
-      basis: firstStale.basis,
-      date: firstStale.date,
-      maxAgeYears,
-      signals,
-    };
-  }
-
-  // 全部依据有效 → 采用最高优先级依据（signals 已按 1→4 顺序压入）。
   const primary = signals[0]!;
   return {
-    status: 'fresh',
+    status: primary.stale ? 'stale' : 'fresh',
     basis: primary.basis as ImageFreshnessBasis,
     date: primary.date,
     maxAgeYears,

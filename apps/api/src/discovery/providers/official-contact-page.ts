@@ -1,3 +1,4 @@
+import { restoreContactImageFallbacks } from '../contact-image-ocr/trigger';
 import { hasBusinessEmailLabel } from '../impressum/collect-company-channels';
 import { parseHTML } from 'linkedom';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
@@ -25,6 +26,7 @@ export function officialContactPage(
     domain,
     rawHtml: boundedHtml,
   });
+  if (contactImageOcrEnabled()) restoreContactImageFallbacks(document, url);
   for (const node of document.querySelectorAll('script:not([type="application/ld+json"]),style,template,noscript')) node.remove();
   if (!document.documentElement) return emptyPage();
   const links = new Set<string>();

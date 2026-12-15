@@ -93,6 +93,11 @@ export function resolveCrossChannelFallbackModels(
     return [];
   }
 
+  if (taskId === 'contact.read_image') {
+    return primary === 'gpt-6.2-sol' && options?.requireVision && !options.requireVendorWebSearch
+      ? ['gemini-3.8-flash'] : [];
+  }
+
   // Only the compared cross-channel structured-output backup is eligible for taxonomy normalization.
   if (taskId === 'taxonomy.normalize' && primary === 'gpt-6.2-sol') {
     return options?.requireVendorWebSearch || options?.requireVision ? [] : ['gemini-3.8-flash'];

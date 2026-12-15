@@ -74,7 +74,6 @@ import {
   CONTACT_IMAGE_OCR_STAGE_BUDGET_MS,
   type AdmittedImageOcrContact,
   contactImageOcrEnabled,
-  type ImageOcrEmailVerificationRecord,
   type ImageOcrEvidenceMetadata,
 } from '../contact-image-ocr/config';
 import {
@@ -134,7 +133,6 @@ import {
   isCompanyFunctionalMailbox,
   isPlaceholderPersonalEmail,
   matchWebsitePersonalEmailWithIndex,
-  type WebsiteAttributionIndex,
   type WebsitePageInput,
 } from './website-personal-email';
 import { buildSameCardEmailMatcher } from './website-person-card-evidence';
@@ -1291,7 +1289,6 @@ export class PublicWebDiscoveryProvider
         visibleText: string;
         html?: string;
         ocrEvidence?: ImageOcrEvidenceMetadata;
-        ocrVerification?: ImageOcrEmailVerificationRecord;
       }
     >();
     for (const page of pages) {
@@ -1308,7 +1305,7 @@ export class PublicWebDiscoveryProvider
     }
 
     let ocrDiagnostics: Record<string, number> | undefined;
-    if (contactImageOcrEnabled() && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
+    if (!context?.disableContactImageOcr && contactImageOcrEnabled() && liveWebsiteAllowed && !domainHealth.isDomainBlocked(company.domain!)) {
       const htmlPagesForOcr = channelPages
         .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && /<(?:img|svg)\b/iu.test(page.html) && isCompanyWebsitePageUrl(page.url, company.domain!, verifiedOriginsOpt)))
         .map((page) => {
@@ -1331,6 +1328,7 @@ export class PublicWebDiscoveryProvider
             url: page.url,
             kind: page.kind,
             html: page.html,
+            liveContactPage: page.kind === 'contact' || page.kind === 'impressum',
             existingEmailsCount,
             existingPhonesCount,
           };
@@ -1460,7 +1458,6 @@ export class PublicWebDiscoveryProvider
                   visibleText: sourcePage?.text ?? '',
                   ...(sourcePage?.html ? { html: sourcePage.html } : {}),
                   ocrEvidence: emailItem.evidence,
-                  ...(emailItem.verificationRecord ? { ocrVerification: emailItem.verificationRecord } : {}),
                 });
               }
             }
@@ -1817,7 +1814,6 @@ export function buildPublicContacts(
       visibleText: string;
       html?: string;
       ocrEvidence?: ImageOcrEvidenceMetadata;
-      ocrVerification?: ImageOcrEmailVerificationRecord;
     }
   >,
   options?: BuildPublicContactsOptions,
@@ -1859,7 +1855,6 @@ export function buildPublicContacts(
     rawSourceUrl: string;
     visibleText: string;
     ocrEvidence?: ImageOcrEvidenceMetadata;
-    ocrVerification?: ImageOcrEmailVerificationRecord;
   }> = [];
   const seenEmails = new Set<string>();
   for (const entry of emails) {
@@ -1875,7 +1870,6 @@ export function buildPublicContacts(
       rawSourceUrl: entry.sourceUrl,
       visibleText: pageByUrl.get(entry.sourceUrl)?.text ?? entry.visibleText,
       ...(entry.ocrEvidence ? { ocrEvidence: entry.ocrEvidence } : {}),
-      ...(entry.ocrVerification ? { ocrVerification: entry.ocrVerification } : {}),
     });
   }
   if (validEntries.length === 0 && mergedPages.length === 0) return [];
@@ -1958,7 +1952,7 @@ export function buildPublicContacts(
       }
       // 仅当两条邮箱都非 OCR 证据/验证、位于同一页面且经 DOM 证明属于同一精确单人卡片元素时，
       // 才合并进同条联系人记录的 additionalEmails；跨页或跨卡命中绝不并入 additionalEmails。
-      const hasOcrState = Boolean(item.ocrEvidence || item.ocrVerification);
+      const hasOcrState = Boolean(item.ocrEvidence);
       const sameCardKey = !hasOcrState
         ? sameCardEmailMatcher.cardKeyFor(item.email, item.rawSourceUrl, matched)
         : undefined;
@@ -1967,7 +1961,6 @@ export function buildPublicContacts(
         const existingRecord = verifiedContacts[existingIdx]!;
         if (
           !existingRecord.emailOcrEvidence &&
-          !existingRecord.emailOcrVerification &&
           existingRecord.emailSourcePage === item.rawSourceUrl
         ) {
           if (
@@ -2054,7 +2047,6 @@ export function buildPublicContacts(
           ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
           : {}),
         ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
-        ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
       });
       if (sameCardKey !== undefined && !hasOcrState) {
         verifiedBySameCardKey.set(sameCardKey, nextIdx);
@@ -2102,7 +2094,6 @@ export function buildPublicContacts(
         ? { sourcePublishedAt: item.ocrEvidence.freshness_date }
         : {}),
       ...(item.ocrEvidence ? { emailOcrEvidence: item.ocrEvidence } : {}),
-      ...(item.ocrVerification ? { emailOcrVerification: item.ocrVerification } : {}),
     });
   }
 

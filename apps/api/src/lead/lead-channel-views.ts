@@ -1,3 +1,5 @@
+import { isUsableOutreachEmailPoint } from '../enrichment/buying-committee';
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import type { Prisma } from '@prisma/client';
 import {
@@ -142,6 +144,8 @@ export async function loadLeadChannelViews(
             phoneExt: true,
             rawLabel: true,
             pageLocation: true,
+            sourceType: true,
+            verificationMethod: true,
             verificationState: true,
           },
         },
@@ -405,7 +409,7 @@ export async function loadLeadChannelViews(
             .flatMap((c) => c.contactPoints)
             .filter(
               (p) =>
-                p.type === 'email' &&
+                isUsableOutreachEmailPoint(p) &&
                 !isPrivacyNoticeMailbox(p.value) &&
                 p.status !== 'INVALID' &&
                 p.verificationState !== 'INVALID' &&
@@ -416,7 +420,7 @@ export async function loadLeadChannelViews(
       // channelSummary 在线索列表卡片上直接用于 mailto:/tel:/外链跳转，无禁联或待核标签位：
       // 必须同时剔除已禁联渠道与第三方来源·待核渠道（subject_verified === false，D3=A）。
       const reachableCompanyChannels = companyChannels.filter(
-        (c) => !c.suppression?.suppressed && c.subject_verified !== false,
+        (c) => !isPendingImageContact(c) && !c.suppression?.suppressed && c.subject_verified !== false,
       );
       const reachableSocialProfiles = socialProfiles.filter(
         (s) => !s.suppression?.suppressed && s.subject_verified !== false,
@@ -447,7 +451,7 @@ export async function loadLeadChannelViews(
           .slice(0, 3)
           .map((c) => c.value),
         phones: reachableCompanyChannels
-          .filter((c) => c.channel === 'phone' && c.review !== 'PENDING')
+          .filter((c) => c.channel === 'phone')
           .slice(0, 2)
           .map((c) => c.value),
         forms: [

@@ -34,6 +34,7 @@ export interface ContactImageOcrPageInput {
   readonly url: string;
   readonly kind: LegalPageKind;
   readonly html: string;
+  readonly liveContactPage?: boolean;
   readonly existingEmailsCount: number;
   readonly existingPhonesCount: number;
 }
@@ -128,7 +129,7 @@ export function sanitizeContactOcrEvidenceUrl(rawUrl: string): string {
  *  1) 逐页筛选候选图（每页 ≤ 3 张、每家公司总数 ≤ 5 张，同类明文满足阈值即跳过）；
  *  2) 单公司维度 URL 去重，确保每张图只请求一次；
  *  3) 校验安全下载 / SVG 白名单 / 解压炸弹 / 实际像素尺寸；
- *  4) 按 1→4 优先级评估时效，早于阈值直接丢弃（不浪费 OCR 算力）；
+ *  4) 按 1→4 优先级评估时效，实时联系页只记录图片年龄，其余页面保持时效限制；
  *  5) 预处理后调用 注入的 OCR 回调；
  *  6) 只接收原样、格式有效且同域或子域的邮箱，不纠错、不付费验证，标为待核；
  *  7) 电话经 `libphonenumber-js/max` 按公司国别校验（排除传真缩写与银行账号/IBAN/BLZ）并标 `review: PENDING`、`reason: IMAGE_OCR`。
@@ -229,8 +230,12 @@ export async function runContactImageOcrForPages(
       }
 
       const image = fetched.image;
+      if (candidate.requireTextStrip && (image.height > 100 || image.width < image.height * 2.5)) {
+        diagnostics.imageOcrImagesRejectedFetch += 1;
+        continue;
+      }
 
-      // 2) 时效判断（早于阈值直接丢弃，不送 OCR）
+      // 2) 当前官网联系页仍在展示的静态图，生成时间不代表联系方式已失效
       const freshnessUrl =
         candidate.kind === 'http_img'
           ? (() => {
@@ -249,7 +254,7 @@ export async function runContactImageOcrForPages(
         maxAgeYears,
         now,
       });
-      if (freshness.status === 'stale') {
+      if (freshness.status === 'stale' && !page.liveContactPage) {
         diagnostics.imageOcrDroppedStale += 1;
         continue;
       }

@@ -1,3 +1,4 @@
+import { resolveCrossChannelFallbackModels } from '../../model-gateway/model-fallback';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -14,7 +15,9 @@ export function contactImageReader(gateway: Pick<ModelGateway, 'reviewVision'>, 
     const sha256 = createHash('sha256').update(pngBytes).digest('hex');
     const deadline = AbortSignal.timeout(task.timeoutMs!);
     const overall = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const models = [...new Set([task.model, 'gemini-3.8-flash'])];
+    const models = [task.model, ...resolveCrossChannelFallbackModels(
+      task.model, task.id, process.env, { requireVision: true },
+    )];
     for (const model of models) {
       overall.throwIfAborted();
       const attempt = model === task.model && models.length > 1

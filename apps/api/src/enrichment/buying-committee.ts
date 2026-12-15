@@ -1,3 +1,4 @@
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 /**
  * 「告别 info@」4 轨决策委员会穿透与领英人机协同副驾（Batch 1.3-A）：
  *
@@ -167,6 +168,7 @@ export function localizedCommitteeXrayQuery(company: {
 }
 
 export interface ContactEmailPointLike {
+  readonly pageLocation?: string | null;
   readonly type: string;
   readonly value?: string | null;
   readonly status?: string | null;
@@ -201,7 +203,7 @@ export function isUsableOutreachEmailPoint(point: ContactEmailPointLike): boolea
   if (point.type !== 'email') return false;
   if (point.value !== undefined && !(point.value ?? '').trim()) return false;
   const state = effectiveEmailVerificationState(point);
-  if (state === 'INVALID') return false;
+  if (state === 'INVALID' || isPendingImageContact(point)) return false;
   const isPatternGuess =
     point.sourceType === 'pattern_guess' || point.verificationMethod === 'pattern_guess';
   return !isPatternGuess || state === 'VALID';

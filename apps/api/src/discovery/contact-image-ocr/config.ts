@@ -12,6 +12,24 @@ export const COMPANY_IMAGE_OCR_EVIDENCE_FIELD = 'contact_channel.image_ocr' as c
 export const CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD = 'email.image_ocr' as const;
 export const IMAGE_OCR_PENDING_DISPLAY_TAG = '图片识别·待核' as const;
 
+export const PENDING_IMAGE_REVIEW = {
+  review: CONTACT_IMAGE_OCR_REVIEW_STATUS,
+  review_reason: CONTACT_IMAGE_OCR_REVIEW_REASON,
+  source: CONTACT_IMAGE_OCR_SOURCE,
+} as const;
+
+/** 图片来源与验真是两件事。显式验真状态优先，UNKNOWN 才回看旧 status。 */
+export function isPendingImageContact(point: {
+  readonly pageLocation?: string | null;
+  readonly review?: string | null;
+  readonly status?: string | null;
+  readonly verificationState?: string | null;
+}): boolean {
+  if (point.pageLocation !== 'image_ocr' && point.review !== 'PENDING') return false;
+  const state = point.verificationState;
+  return point.status === 'INVALID' || (state && state !== 'UNKNOWN' ? state : point.status) !== 'VALID';
+}
+
 /** 每页最多识别的候选图片数。 */
 export const MAX_CONTACT_IMAGES_PER_PAGE = 3 as const;
 
@@ -36,9 +54,6 @@ export const CONTACT_IMAGE_OCR_STAGE_BUDGET_MS = 25_000;
 
 /** M9：进入 OCR 前若联系人来源时钟剩余不足该值（ms），直接跳过 OCR 避免拖垮主时钟。 */
 export const CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS = 10_000;
-
-/** 邮箱防误识：易混字符最多生成的候选变体数。 */
-export const MAX_OCR_EMAIL_VARIANTS = 4 as const;
 
 /**
  * 同类联系方式明文跳过阈值：
@@ -119,7 +134,7 @@ export interface ImageOcrEvidenceFreshnessSignal {
 
 export interface ImageOcrEvidenceMetadata {
   readonly source: typeof CONTACT_IMAGE_OCR_SOURCE;
-  readonly freshness: 'fresh' | 'unknown';
+  readonly freshness: ImageFreshnessStatus;
   readonly freshness_date: string | null;
   readonly freshness_basis: ImageFreshnessBasis;
   readonly max_age_years?: number;
@@ -131,48 +146,16 @@ export interface ImageOcrEvidenceMetadata {
   readonly ocr_raw?: string;
   readonly ocr_raw_encrypted?: boolean;
   readonly domain_relation?: 'exact' | 'subdomain';
-  readonly domain_corrected?: boolean;
-  readonly local_corrected?: boolean;
-  readonly verification_status?: 'VALID';
-  readonly verification_provider?: string;
-  readonly verification_method?: 'third_party_api' | 'smtp_rcpt';
-  readonly ocr_variant_index?: number;
   readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
   readonly reason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
   readonly country?: string;
   readonly phone_type?: string;
 }
 
-/** M3：供个人邮箱入库时一步写入 `contact_point_verification_event` 与 `contact_point` VALID 状态，杜绝后续重复付费。 */
-export interface ImageOcrEmailVerificationStepRecord {
-  readonly providerKey: string;
-  readonly method: 'third_party_api' | 'smtp_rcpt';
-  readonly verdict: 'valid' | 'invalid' | 'catch_all' | 'unknown' | 'error';
-  readonly detail: string;
-  readonly catchAll: 'catch_all' | 'not_catch_all' | 'inconclusive' | 'unknown';
-  readonly catchAllClass: string;
-  readonly score: number;
-  readonly costMicrousd: number;
-  readonly latencyMs: number | null;
-}
-
-export interface ImageOcrEmailVerificationRecord {
-  readonly verifiedAtIso: string;
-  readonly providerKey: string;
-  readonly method: 'third_party_api' | 'smtp_rcpt';
-  readonly catchAll: 'catch_all' | 'not_catch_all' | 'inconclusive' | 'unknown';
-  readonly catchAllClass: string;
-  readonly resolvedReason: string;
-  readonly costMicrousd: number;
-  readonly steps: readonly ImageOcrEmailVerificationStepRecord[];
-}
-
 export interface AdmittedImageOcrEmail {
   readonly kind: 'email';
   readonly value: string;
   readonly pageUrl: string;
-  readonly verificationMethod?: 'provider_reported' | 'smtp_rcpt';
-  readonly verificationRecord?: ImageOcrEmailVerificationRecord;
   readonly evidence: ImageOcrEvidenceMetadata;
 }
 

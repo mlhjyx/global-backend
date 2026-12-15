@@ -44,6 +44,8 @@ import {
   CONTACT_IMAGE_OCR_REVIEW_STATUS,
   CONTACT_IMAGE_OCR_SOURCE,
   isImageOcrPendingReviewEvidence,
+  isPendingImageContact,
+  PENDING_IMAGE_REVIEW,
 } from './contact-image-ocr/config';
 import {
   classifyPhoneFactForRouting,
@@ -175,7 +177,7 @@ export const NOT_SUPPRESSED_UNIFIED_STATUS: UnifiedContactSuppression = Object.f
   revocable: false,
 });
 
-export interface UnifiedContactMethod {
+export interface UnifiedContactMethod extends Partial<typeof PENDING_IMAGE_REVIEW> {
   readonly scope: 'PERSON' | 'COMPANY';
   readonly companyId: string;
   readonly companyName: string;
@@ -221,6 +223,7 @@ export interface UnifiedContactMethodCompanyInput {
 }
 
 export interface UnifiedContactMethodPointInput {
+  readonly pageLocation?: string | null;
   readonly type: string;
   readonly value: string;
   readonly status?: string | null;
@@ -480,13 +483,14 @@ function isBlindGuessEmailPoint(input: {
 
 /** 计算公司级渠道的 `outreachMode`（遵守 D1=B、D2=A、D3=A）。 */
 export function resolveCompanyChannelOutreachMode(input: {
+  readonly review?: string | null;
   readonly channel: string;
   readonly status?: string | null;
   readonly subjectVerified?: boolean | null;
   readonly suppressed?: boolean | null;
 }): ContactOutreachMode {
   const verification = normalizeUnifiedVerificationState(input.status);
-  if (input.suppressed === true || verification === 'INVALID') return 'BLOCKED';
+  if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
   if (input.subjectVerified === false) return 'PROFILE_VIEW_ONLY';
   if (!isReachableCompanyChannelKind(input.channel)) return 'PROFILE_VIEW_ONLY';
   if (input.channel === 'email') {
@@ -497,6 +501,7 @@ export function resolveCompanyChannelOutreachMode(input: {
 
 /** 计算人级联系点的 `outreachMode`（遵守 D1=B、D2=A）。 */
 export function resolvePersonalPointOutreachMode(input: {
+  readonly pageLocation?: string | null;
   readonly type: string;
   readonly status?: string | null;
   readonly verificationState?: string | null;
@@ -505,7 +510,7 @@ export function resolvePersonalPointOutreachMode(input: {
   readonly suppressed?: boolean | null;
 }): ContactOutreachMode {
   const verification = normalizeUnifiedVerificationState(input.status, input.verificationState);
-  if (input.suppressed === true || verification === 'INVALID') return 'BLOCKED';
+  if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
   if (!isReachablePersonalContactPointType(input.type)) return 'PROFILE_VIEW_ONLY';
   if (input.type === 'email') {
     if (verification === 'VALID') return 'AUTO_EMAIL_ELIGIBLE';
@@ -973,6 +978,7 @@ export function filterReachableCompanyChannels(
     const verificationState = normalizeUnifiedVerificationState(row.status);
     const outreachMode = resolveCompanyChannelOutreachMode({
       channel: row.channel,
+      review: row.review,
       status: row.status,
       subjectVerified,
       suppressed: suppression?.suppressed === true,
@@ -1441,6 +1447,7 @@ export function buildUnifiedCompanyContactMethods(input: {
     const suppression = toUnifiedChannelSuppression(channelSup);
     const outreachMode = resolveCompanyChannelOutreachMode({
       channel: ch.channel,
+      review: ch.review,
       status: ch.status,
       subjectVerified,
       suppressed: suppression.suppressed,
@@ -1459,6 +1466,7 @@ export function buildUnifiedCompanyContactMethods(input: {
     out.push(
       Object.freeze({
         scope: 'COMPANY' as const,
+        ...(isPendingImageContact(ch) ? PENDING_IMAGE_REVIEW : {}),
         companyId: input.company.id,
         companyName: input.company.name,
         companyCountry,
@@ -1538,6 +1546,7 @@ export function buildUnifiedCompanyContactMethods(input: {
         status: point.status,
         verificationState: point.verificationState,
         sourceType: point.sourceType,
+        pageLocation: point.pageLocation,
         verificationMethod: point.verificationMethod,
         suppressed: suppression.suppressed,
       });
@@ -1557,6 +1566,7 @@ export function buildUnifiedCompanyContactMethods(input: {
       personEntries.push(
         Object.freeze({
           scope: 'PERSON' as const,
+          ...(isPendingImageContact(point) ? PENDING_IMAGE_REVIEW : {}),
           companyId: input.company.id,
           companyName: input.company.name,
           companyCountry,
@@ -1623,6 +1633,7 @@ export async function annotateContactsWithSuppression<
       phoneExt?: string | null;
       sourceType?: string | null;
       sourceUrl?: string | null;
+      pageLocation?: string | null;
       verificationMethod?: string | null;
       createdAt?: Date | string | null;
       firstSeenAt?: Date | string | null;
@@ -1720,6 +1731,7 @@ export async function annotateContactsWithSuppression<
         status: point.status,
         verificationState: point.verificationState,
         sourceType: point.sourceType,
+        pageLocation: point.pageLocation,
         verificationMethod: point.verificationMethod,
         suppressed: suppression.suppressed,
       });

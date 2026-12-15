@@ -1,3 +1,4 @@
+import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -157,13 +158,15 @@ export class ContactEligibilityService {
           id: string;
           value: string;
           verification_state: string;
+          page_location: string;
+          status: string;
           confidence: number | null;
           company_country?: string | null;
           company_name?: string | null;
           has_linkedin?: boolean | null;
         }>
       >`
-        SELECT cp.id, cp.value, cp.verification_state, cp.confidence,
+        SELECT cp.id, cp.value, cp.verification_state, cp.confidence, cp.page_location, cp.status,
                co.country AS company_country,
                co.name AS company_name,
                EXISTS (
@@ -183,6 +186,7 @@ export class ContactEligibilityService {
         contactPointId: string;
         companyCountry: string | null;
         companyName: string | null;
+        pending: boolean;
         hasLinkedin: boolean;
       }
     >();
@@ -191,11 +195,13 @@ export class ContactEligibilityService {
       if (point && row.id !== point) continue;
       const email = ciphertextToEmail.get(row.value);
       if (!email) continue; // 理论不可达：查询按密文集过滤
+      const pending = isPendingImageContact({ pageLocation: row.page_location, status: row.status, verificationState: row.verification_state });
       const state = row.verification_state as EmailVerificationState;
       const existing = strongest.get(email);
       if (!existing || STATE_RANK[state] > STATE_RANK[existing.state]) {
         strongest.set(email, {
           state,
+          pending,
           score: row.confidence ?? null,
           contactPointId: row.id,
           companyCountry: row.company_country ?? null,
@@ -231,7 +237,7 @@ export class ContactEligibilityService {
           }
         : null;
       let catchAllPolicy: ContactEligibilityPolicy | null = null;
-      if (state === 'CATCH_ALL_RISKY') {
+      if (!hit?.pending && state === 'CATCH_ALL_RISKY') {
         const effectiveScore = hit?.score ?? confidenceForState('CATCH_ALL_RISKY');
         const evalResult = evaluateCatchAllEligibility(
           {
@@ -256,7 +262,7 @@ export class ContactEligibilityService {
           ? ['display', 'match', 'outreach']
           : ALLOWED_ACTIONS[state];
       const allowedActions =
-        d3Policy && !d3Policy.emailAllowedNow
+        hit?.pending || (d3Policy && !d3Policy.emailAllowedNow)
           ? baseActions.filter((action) => action !== 'outreach')
           : [...baseActions];
       const recommendedChannel: ContactRecommendedChannel =

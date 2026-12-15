@@ -1,3 +1,4 @@
+import { isPendingImageContact, PENDING_IMAGE_REVIEW } from './contact-image-ocr/config';
 import type { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { fieldClassesForContacts, recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
@@ -19,8 +20,6 @@ import {
   isNumberChannelKind,
 } from './number-attribution';
 import { buildChannelSuppressionLookup, NOT_SUPPRESSED_CHANNEL_STATUS } from './suppression-value';
-
-const pendingImage = { review: 'PENDING', review_reason: 'IMAGE_OCR', source: 'image_ocr' } as const;
 
 type UnifiedInput = Parameters<typeof buildUnifiedCompanyContactMethods>[0];
 
@@ -135,13 +134,13 @@ export async function readCanonicalContactMethods(
             ? lookupPublishedNumberStop(lookup, row.channel === 'whatsapp' ? 'whatsapp' : 'phone', number)
             : NOT_SUPPRESSED_CHANNEL_STATUS,
         );
-      const outreachMode = suppression.suppressed ? ('BLOCKED' as const) : ('MANUAL_DIRECT' as const);
-      const pending = row.pageLocation === 'image_ocr' && row.attributionMethod === 'image_ocr_verified';
+      const pending = isPendingImageContact(row);
+      const outreachMode = suppression.suppressed || pending ? ('BLOCKED' as const) : ('MANUAL_DIRECT' as const);
       const verificationState = pending ? 'RISKY' as const : 'UNVERIFIED' as const;
       const options = { outreachMode, verificationState, phoneExt: row.phoneExt };
       return {
         id: row.id,
-        ...(pending ? pendingImage : {}),
+        ...(pending ? PENDING_IMAGE_REVIEW : {}),
         scope: 'PUBLISHED_NUMBER' as const,
         publishedCategory: row.attributionScope,
         outreachPhoneE164: number,
@@ -212,14 +211,8 @@ export async function readCanonicalContactMethods(
     const evidence = key
       ? (claimed ?? personEvidence.get(key))
       : companyEvidence.get(JSON.stringify([method.channel, method.value]));
-    const pending = !claimed && method.verificationState !== 'VALID' && (
-      method.contactId
-        ? method.channel === 'email' && evidence?.pageLocation === 'image_ocr'
-        : companyEvidence.get(JSON.stringify([method.channel, method.value]))?.review === 'PENDING'
-    );
     return {
       ...method,
-      ...(pending ? pendingImage : {}),
       ...attribution(isNumberChannelKind(method.channel) ? evidence : undefined),
       roleStatus: method.contactId ? (roleStatusById.get(method.contactId) ?? null) : null,
       publishedCategory: null,
