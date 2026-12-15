@@ -103,6 +103,7 @@ const NAME_ONLY_MERGE_RULES: ReadonlySet<PersonResolveHit['matchRule']> = new Se
   'name_same_page',
   'name_same_run',
   'website_departure_downgrade',
+  'website_before_departure',
 ]);
 
 /** Semantic comparison projection for `person.page_binding`: ignores whole-page HTML digest so CSRF/nonce churn never duplicates evidence. */
@@ -1554,6 +1555,7 @@ export async function persistDiscoveredContacts(
     const departureHit =
       !hit && !namedHit && website
         ? resolveWebsiteDepartureDowngradeTarget({
+            observedAt: observedAtDate ?? null,
             people,
             fullName: c.fullName,
             title: c.title,
@@ -2014,7 +2016,8 @@ async function mergeIntoContact(
     if (!existing.personClusterKey && meta.clusterKey) {
       patch.personClusterKey = meta.clusterKey;
     }
-    if (Object.keys(patch).length > 0) {
+    // A prior employment observation can extend the history but cannot update the current role.
+    if (hit.matchRule !== 'website_before_departure' && Object.keys(patch).length > 0) {
       await tx.canonicalContact.update({ where: { id: contactId }, data: patch });
     }
     await advanceCanonicalContactTimestamps(tx, {
