@@ -781,7 +781,8 @@ const DISCOVERY_DOMAIN_ACK_PRODUCERS = new Set([
   'osm.overpass', 'searxng.search', 'smtp.rcpt_probe', 'ted.search',
   'tradefair.algolia',
   'wikidata.entity', 'wikidata.sparql', 'discovery.extract_company',
-  'discovery.extract_list', 'discovery.extract_directory_members', 'contact.find_decision_makers', 'registry.query',
+  'discovery.extract_list', 'discovery.extract_directory_members', 'contact.find_decision_makers',
+  'contact.read_image', 'registry.query',
   'deepseek.search', 'serper.search', 'brave.search', 'exa.search', 'google_places.search', 'google_places.discover',
   'channel_catalog.query', 'discovery.web_search_candidates', 'vies.check',
 ]);

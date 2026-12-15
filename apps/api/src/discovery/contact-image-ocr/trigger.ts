@@ -71,7 +71,7 @@ const CAPTCHA_RE =
 
 /** 明确不是联系方式文字图的常见网页图像（Logo / 图标 / 社媒 / 认证徽章 / 支付 / 地图 / 像素点）。 */
 const NON_CONTACT_GRAPHIC_RE =
-  /(?:^|[/_.\s-])(?:logo|logotype|wordmark|brand|favicon|icons?\d*|ico|ic|glyph|symbol|sprite|flag|flags|lang|language|social|facebook|fb|linkedin|twitter|instagram|youtube|youtu|xing|whatsapp|tiktok|pinterest|wechat|weibo|vimeo|banner|hero|slider|slide|carousel|bg|background|avatar|portrait|headshot|photo|pic(?:ture)?|team|staff|employee|product|gallery|thumb|thumbnail|cert|certificate|certification|iso\d*|tuv|tuev|din|ce[-_]?mark|rohs|badge|seal|award|winner|partner|sponsor|client|customer|member|payment|credit[-_]?card|visa|mastercard|amex|paypal|stripe|klarna|sepa|dhl|ups|fedex|dpd|map|maps|google[-_]?maps|pin|marker|qr[-_]?code|qrcode|barcode|arrow|chevron|caret|close|menu|hamburger|search|magnifier|spinner|loader|loading|pixel|spacer|blank|placeholder|cookie|gdpr|trustpilot|trusted[-_]?shops|ekomi|provenexpert|kununu|google[-_]?play|app[-_]?store|download|powered[-_]?by|made[-_]?in|btn|button|cta|divider|separator|line|shadow|gradient|wave|pattern|envelope|handset|phone[-_]?ico|mail[-_]?ico|my[-_]?account|wording)(?:$|[/_.\s-])/iu;
+  /(?:^|[/_.\s-])(?:logo|logotype|watermark|wordmark|brand|favicon|icons?\d*|ico|ic|glyph|symbol|sprite|flag|flags|lang|language|social|facebook|fb|linkedin|twitter|instagram|youtube|youtu|xing|whatsapp|tiktok|pinterest|wechat|weibo|vimeo|banner|hero|slider|slide|carousel|bg|background|avatar|portrait|headshot|photo|pic(?:ture)?|team|staff|employee|product|gallery|thumb|thumbnail|cert|certificate|certification|iso\d*|tuv|tuev|din|ce[-_]?mark|rohs|badge|seal|award|winner|partner|sponsor|client|customer|member|payment|credit[-_]?card|visa|mastercard|amex|paypal|stripe|klarna|sepa|dhl|ups|fedex|dpd|map|maps|google[-_]?maps|pin|marker|qr[-_]?code|qrcode|barcode|arrow|chevron|caret|close|menu|hamburger|search|magnifier|spinner|loader|loading|pixel|spacer|blank|placeholder|cookie|gdpr|trustpilot|trusted[-_]?shops|ekomi|provenexpert|kununu|google[-_]?play|app[-_]?store|download|powered[-_]?by|made[-_]?in|btn|button|cta|divider|separator|line|shadow|gradient|wave|pattern|envelope|handset|phone[-_]?ico|mail[-_]?ico|my[-_]?account|wording)(?:$|[/_.\s-])/iu;
 
 const BLOCKED_IMAGE_HOSTS_RE =
   /(?:^|\.)(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|facebook\.com|fbcdn\.net|linkedin\.com|licdn\.com|twitter\.com|twimg\.com|instagram\.com|youtube\.com|ytimg\.com|vimeo\.com|gravatar\.com|trustpilot\.com|trustedshops\.com|w3\.org|shields\.io|cookiebot\.com|onetrust\.com|hubspot\.com|intercom\.io|hotjar\.com|clarity\.ms)$/iu;
@@ -258,7 +258,9 @@ function classifyAttributeModality(
 ): CandidateHintModality | null {
   const combined = `${basename} ${alt} ${title}`.trim();
   if (!combined) return null;
-  const emailHit = EMAIL_ATTR_RE.test(combined);
+  const emailHit = EMAIL_ATTR_RE.test(combined) ||
+    /^mail(?:[0-9]{1,3}|[-_][a-f0-9]{8,})?\./iu.test(basename) ||
+    /メールアドレス/u.test(alt);
   const phoneHit = PHONE_ATTR_RE.test(combined);
   if (emailHit && phoneHit) return 'both';
   if (emailHit) return 'email';

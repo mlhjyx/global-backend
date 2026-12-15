@@ -10,7 +10,7 @@ export const CONTACT_IMAGE_OCR_REVIEW_STATUS = 'PENDING' as const;
 export const CONTACT_IMAGE_OCR_REVIEW_REASON = 'IMAGE_OCR' as const;
 export const COMPANY_IMAGE_OCR_EVIDENCE_FIELD = 'contact_channel.image_ocr' as const;
 export const CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD = 'email.image_ocr' as const;
-export const IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG = '图片识别·待核' as const;
+export const IMAGE_OCR_PENDING_DISPLAY_TAG = '图片识别·待核' as const;
 
 /** 每页最多识别的候选图片数。 */
 export const MAX_CONTACT_IMAGES_PER_PAGE = 3 as const;
@@ -31,23 +31,14 @@ export const MAX_INLINE_SVG_BYTES = 128 * 1024;
 /** 单张图片下载超时（ms）。 */
 export const CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS = 8_000;
 
-/** 单张图片 OCR 超时（ms）。 */
-export const CONTACT_IMAGE_OCR_TIMEOUT_MS = 15_000;
-
 /** M9：单家公司 OCR 阶段独立墙钟时间预算（ms）；超时仅跳过 OCR，不影响明文结果与已尝试标记。 */
 export const CONTACT_IMAGE_OCR_STAGE_BUDGET_MS = 25_000;
 
 /** M9：进入 OCR 前若联系人来源时钟剩余不足该值（ms），直接跳过 OCR 避免拖垮主时钟。 */
 export const CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS = 10_000;
 
-/** M9：单次邮箱验证调用的独立超时上限（ms），可随 OCR 阶段 signal 中断。 */
-export const CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS = 8_000;
-
 /** 邮箱防误识：易混字符最多生成的候选变体数。 */
 export const MAX_OCR_EMAIL_VARIANTS = 4 as const;
-
-/** M3：每个 OCR 邮箱候选在付费验证瀑布里的最大供应商调用次数（与统一验证对齐为 2）。 */
-export const MAX_OCR_EMAIL_VERIFICATION_CALLS_PER_ADDRESS = 2 as const;
 
 /**
  * 同类联系方式明文跳过阈值：
@@ -139,6 +130,7 @@ export interface ImageOcrEvidenceMetadata {
   /** M4：OCR 识别原文片段（个人邮箱在落库 `field_evidence` 时由持久化层加密后写入并标 `ocr_raw_encrypted: true`）。 */
   readonly ocr_raw?: string;
   readonly ocr_raw_encrypted?: boolean;
+  readonly domain_relation?: 'exact' | 'subdomain';
   readonly domain_corrected?: boolean;
   readonly local_corrected?: boolean;
   readonly verification_status?: 'VALID';
@@ -179,7 +171,7 @@ export interface AdmittedImageOcrEmail {
   readonly kind: 'email';
   readonly value: string;
   readonly pageUrl: string;
-  readonly verificationMethod: 'provider_reported' | 'smtp_rcpt';
+  readonly verificationMethod?: 'provider_reported' | 'smtp_rcpt';
   readonly verificationRecord?: ImageOcrEmailVerificationRecord;
   readonly evidence: ImageOcrEvidenceMetadata;
 }
@@ -195,7 +187,7 @@ export interface AdmittedImageOcrPhone {
 
 export type AdmittedImageOcrContact = AdmittedImageOcrEmail | AdmittedImageOcrPhone;
 
-/** 检查一条 field_evidence 的 value 是否属于图片 OCR 电话待核证据（供下游读取/打标）。 */
+/** 检查一条 field_evidence 的 value 是否属于图片 OCR 联系方式待核证据（供下游读取/打标）。 */
 export function isImageOcrPendingReviewEvidence(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const rec = value as Record<string, unknown>;

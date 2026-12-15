@@ -30,6 +30,7 @@ const typedProjectionSchemaValues = [
   "discovery-classify-trade-role/v1",
   "discovery-web-search-candidates/v1",
   "contact-decision-makers/v1",
+  "contact-read-image/v1",
   "ted-search/v1",
   "openfda-search/v1",
   "samgov-search/v1",

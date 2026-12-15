@@ -23,6 +23,7 @@ export const MODEL_RESULT_TASK_IDS = Object.freeze([
   "discovery.extract_directory_members",
   "discovery.extract_page_person_contacts",
   "contact.find_decision_makers",
+  "contact.read_image",
   "discovery.classify_trade_role",
   "discovery.web_search_candidates",
   "outreach.first_contact_draft",
@@ -45,6 +46,7 @@ export const MODEL_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   "discovery.extract_list": "discovery-extract-list/v1",
   "discovery.extract_directory_members": "discovery-extract-directory-members/v1",
   "discovery.extract_page_person_contacts": "discovery-extract-page-person-contacts/v1",
+  "contact.read_image": "contact-read-image/v1",
   "contact.find_decision_makers": "contact-decision-makers/v1",
   "discovery.classify_trade_role": "discovery-classify-trade-role/v1",
   "discovery.web_search_candidates": "discovery-web-search-candidates/v1",
@@ -2078,6 +2080,25 @@ const directoryMembersDefinition: TypedProjectionDefinition<unknown, unknown> = 
     });
   },
 };
+const contactImageDefinition: TypedProjectionDefinition<unknown, unknown> = {
+  schema: "contact-read-image/v1",
+  jsonSchema: modelResultSchema(objectSchema({
+    emails: arraySchema(4, stringSchema(254)),
+    phones: arraySchema(4, stringSchema(48)),
+  }, ["emails", "phones"])),
+  project(raw) {
+    const result = readModelResult(raw, ["emails", "phones"], ["emails", "phones"]);
+    return projectModelResultEnvelope(result, {
+      emails: denseArray(field(result.data, "emails")),
+      phones: denseArray(field(result.data, "phones")),
+    });
+  },
+  restore(projected) {
+    const result = projected as { data: UnknownRecord; provider: string; model: string };
+    return restoreModelResult(result, result.data);
+  },
+};
+
 const peopleDefinition: TypedProjectionDefinition<unknown, unknown> = {
   schema: "contact-decision-makers/v1",
   jsonSchema: modelResultSchema(
@@ -2645,6 +2666,7 @@ export const MODEL_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   listDefinition,
   directoryMembersDefinition,
   pagePersonContactsDefinition,
+  contactImageDefinition,
   peopleDefinition,
   tradeRoleDefinition,
   outreachDraftDefinition,

@@ -8,7 +8,7 @@
 import type { Prisma } from '@prisma/client';
 import { classifyContactEmail } from '../discovery/contact-classifier';
 import { formatDisplayContactName } from '../discovery/contact-name-review';
-import { IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG } from '../discovery/contact-image-ocr/config';
+import { IMAGE_OCR_PENDING_DISPLAY_TAG } from '../discovery/contact-image-ocr/config';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   buildForwardableBlurb,
@@ -458,6 +458,7 @@ function resolveBattleChannels(
   const switchboard = collectSwitchboardChannels(switchboardContacts, lookup, suppressedPhones);
   let companySuppressedEmailReason: string | null = switchboard.firstSuppressedEmailReason;
   const companyEmails: string[] = [];
+  let pendingOcrEmail: string | undefined;
   for (const ch of companyContactChannels) {
     if (ch.channel !== 'email' || ch.status === 'INVALID') continue;
     const sup = resolveEmailSuppression(ch.value, lookup, ch);
@@ -465,7 +466,8 @@ function resolveBattleChannels(
       if (companySuppressedEmailReason === null) companySuppressedEmailReason = sup.reason ?? 'manual';
       continue;
     }
-    companyEmails.push(ch.value);
+    if (ch.review === 'PENDING') pendingOcrEmail ??= ch.value;
+    else companyEmails.push(ch.value);
   }
   for (const pt of companyContactPoints) {
     if (pt.kind !== 'email') continue;
@@ -490,20 +492,22 @@ function resolveBattleChannels(
   const companyPhone =
     nonPendingPhone?.value ??
     switchboard.phones[0] ??
-    (pendingOcrPhone ? `${pendingOcrPhone.value}（${IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG}）` : null);
+    (pendingOcrPhone ? `${pendingOcrPhone.value}（${IMAGE_OCR_PENDING_DISPLAY_TAG}）` : null);
   const pointWhatsapp =
     companyContactPoints.find(
       (p) =>
         p.kind === 'whatsapp' &&
         !isWhatsappChannelSuppressed(p.value, lookup, suppressedPhones),
     )?.value ?? null;
-  const chosenEmail = contactEmailPoint?.value ?? pickCompanyFallbackEmail(companyEmails);
+  const ordinaryEmail = contactEmailPoint?.value ?? pickCompanyFallbackEmail(companyEmails);
+  const chosenEmail = ordinaryEmail ?? pendingOcrEmail ?? null;
   const isContactOwnedEmail = contactEmailPoint !== null;
   const chosenVerificationState = effectiveEmailVerificationState(contactEmailPoint);
   const primarySuppressedEmailReason =
     leadEmailPick.firstSuppressedReason ?? companySuppressedEmailReason;
-  const emailVerificationDisplayState =
-    chosenEmail === null
+  const emailVerificationDisplayState = !ordinaryEmail && pendingOcrEmail
+    ? IMAGE_OCR_PENDING_DISPLAY_TAG
+    : chosenEmail === null
       ? primarySuppressedEmailReason !== null
         ? `禁联：${formatSuppressionReasonLabel(primarySuppressedEmailReason)}`
         : chosenVerificationState

@@ -667,8 +667,6 @@ function resolveLawfulBasisFromEnvOrConfig(
  *  2) Each routed `ContactDiscoveryAdapter.discoverContacts` is observed for REAL per-adapter
  *     outcomes (including swallowed broker/infra errors inside adapters) so `CompanyRecrawlService`
  *     never falsely reports `succeeded: true` when an adapter failed;
- *  3) Belt-and-suspenders M8 guard: strips `sellerCtx.imageOcrEmailVerifier` whenever paid
- *     email verifiers are not explicitly enabled.
  */
 function createWhitelistProviderRegistryProxy(args: {
   readonly inner: DiscoveryProviderRegistry;
@@ -701,16 +699,11 @@ function createWhitelistProviderRegistryProxy(args: {
           ctx.artifactSubject?.subjectType === 'company'
             ? ctx.artifactSubject.subjectId
             : (ctx.correlationId ?? '');
-        const safeSellerCtx =
-          !allowPaidEmailVerifiers && sellerCtx && 'imageOcrEmailVerifier' in sellerCtx
-            ? { ...sellerCtx, imageOcrEmailVerifier: undefined }
-            : sellerCtx;
-
         const list = contactOutcomesByCompany.get(`${ctx.workspaceId}:${companyId}`);
         list?.push({ source: adapter.key, attempted: true, succeeded: false, errorCode: 'contact_receipt_unknown' });
         try {
           const { result: res, stats } = await guardedBroker.observeAdapter(() =>
-            adapter.discoverContacts(company, ctx, safeSellerCtx));
+            adapter.discoverContacts(company, ctx, sellerCtx));
           if (list) {
             const producedData =
               res.contacts.length > 0 || !!res.companyAttributesPatch ||

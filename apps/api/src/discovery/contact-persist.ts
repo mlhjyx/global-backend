@@ -1410,7 +1410,9 @@ export async function persistDiscoveredContacts(
                   c.expectedContactId && args.adapterKey === 'directory'
                     ? 'personal'
                     : classifyContactEmail(p.value).emailType,
+                ...(p.value === email && c.emailOcrEvidence ? { pageLocation: 'image_ocr' as const } : {}),
                 verificationMethod:
+                  p.value === email && c.emailOcrEvidence ? 'import' :
                   c.expectedContactId && args.adapterKey === 'directory'
                     ? 'import'
                     : p.value === email && c.emailOcrVerification?.method === 'smtp_rcpt'

@@ -642,9 +642,8 @@ export function collectCompanyChannelsAndPublishedNumbers(
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
       legalBasis: 'legitimate_interest',
-      // S4：图片 OCR 邮箱已过真实外部验证或 SMTP 验证，记录实际验证方式，不再写成 import。
       verificationMethod: ocrVerificationMethod ?? 'import',
-      ...(ocrEvidence ? { ocrEvidence } : {}),
+      ...(ocrEvidence ? { ocrEvidence, status: 'RISKY' as const, acquisitionMethod: 'image_ocr_verified' as const } : {}),
     });
   };
 
@@ -1023,6 +1022,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
                 unassignedReason: 'unlabelled_body_channel',
                 labelStatus: 'no_label_on_page',
                 pageLocation: 'image_ocr',
+                ocrEvidence: item.evidence,
                 sourceType: normalizeNumberSourceType(SOURCE_OF_KIND[page.kind]),
                 sourceUrl,
                 attributionMethod: 'image_ocr_verified',

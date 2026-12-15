@@ -1,24 +1,9 @@
+import { CONTACT_CROP_HEIGHT, CONTACT_CROP_WIDTH } from '../../model-gateway/contact-crop';
 import { MAX_CONTACT_IMAGE_DIMENSION, MAX_CONTACT_IMAGE_PIXELS } from './config';
 import { loadSharp } from './sharp-loader';
 import { isSafeRasterizableSvg } from './svg-text';
 
-/**
- * 联系图片 OCR 前处理（基于仓内既有 `sharp`）：
- *  1) 透明图智能铺底：若非透明前景像素偏亮（暗色页脚上的白色文字 PNG），铺黑底后反相为白底黑字；
- *     否则直接铺白底；
- *  2) 暗底浅字自动反相：检测全图/边缘平均亮度，暗底（< 115）自动 `.negate()` 转为白底黑字；
- *  3) 自适应放大：网页联系图常见 11–18px 小字，按原始高度 2×–4× Lanczos3 放大至 ~90–140px 行高；
- *  4) 灰度 + 对比度拉伸（normalize upper=90 把浅灰底压到纯白，避免与白底画布接缝被 旧版 OCR 误判成图片框）+
- *     可选二值化（threshold）+ 四周白边留白 + 顶部非数字锚点行，避免 旧版 OCR 布局检测跳过或误判纯数字 TSV。
- */
-
 export interface PreprocessContactImageOptions {
-  /** 是否执行硬阈值二值化（默认 false：灰度+归一化交给 Tesseract 内部 Otsu 二值化，保细笔画）。 */
-  readonly binarize?: boolean;
-  /** 二值化阈值（仅 `binarize: true` 时生效，默认 175）。 */
-  readonly threshold?: number;
-  /** 四周留白像素（默认 72px，确保 旧版 OCR 布局模型把窄条识别为文本行）。 */
-  readonly paddingPx?: number;
   /** 最大输出宽/高保护。 */
   readonly maxOutputWidth?: number;
   readonly maxOutputHeight?: number;
@@ -67,9 +52,8 @@ export async function preprocessContactImageForOcr(
   format: 'png' | 'jpeg' | 'gif' | 'webp' | 'bmp' | 'tiff' | 'svg',
   opts: PreprocessContactImageOptions = {},
 ): Promise<PreprocessedContactImage> {
-  const paddingPx = opts.paddingPx ?? 72;
-  const maxOutW = opts.maxOutputWidth ?? 2400;
-  const maxOutH = opts.maxOutputHeight ?? 800;
+  const maxOutW = Math.min(opts.maxOutputWidth ?? CONTACT_CROP_WIDTH, CONTACT_CROP_WIDTH);
+  const maxOutH = Math.min(opts.maxOutputHeight ?? CONTACT_CROP_HEIGHT, CONTACT_CROP_HEIGHT);
 
   const sharp = await loadSharp();
   let workingBytes = bytes;
@@ -137,67 +121,15 @@ export async function preprocessContactImageForOcr(
     }
   }
 
-  // 自适应放大倍数（小字号网页条图放大至 Tesseract 最佳识别区 90–140px 行高）
-  const desiredScale = origH < 28 ? 4 : origH < 56 ? 3 : origH < 110 ? 2 : 1.5;
-
-  const clampedScale = Math.min(desiredScale, maxOutW / origW, maxOutH / origH);
-  const scaleFactor = Math.max(1, clampedScale);
-  const targetW = Math.max(1, Math.round(origW * scaleFactor));
-  const targetH = Math.max(1, Math.round(origH * scaleFactor));
-
-  let pipeline = sharp(uprightGreyBuf);
-  if (scaleFactor > 1.01) {
-    pipeline = pipeline.resize({
-      width: targetW,
-      height: targetH,
-      kernel: sharp.kernel.lanczos3,
-      fit: 'fill',
-    });
-  }
-
-  // upper=90：白底黑字联系条的背景占 75%–95%，把第 90 百分位映射到纯白 255，
-  // 既拉高灰底低对比度 JPEG 的文字对比度，又消除条图边缘与纯白画布的色差接缝（防止 旧版 OCR 误判为 <!-- image -->）。
-  pipeline = pipeline.normalize({ lower: 1, upper: 90 });
-
-  if (opts.binarize) {
-    pipeline = pipeline.threshold(opts.threshold ?? 175);
-  }
-
-  // 注意：
-  // 1) 不写 300 DPI 元数据——旧版 OCR 会按 72/DPI 缩放 PNG 到 PDF 坐标，写 300 DPI 会把小图反缩 4.17× 导致漏识；
-  // 2) 顶部合成非数字锚点行 "CONTACT"——避免纯数字电话图（如 "+33 1 42 68 53 00"）触发 旧版 OCR
-  //    Tesseract CLI 解析器用 pandas 读取 TSV 时将 text 列误判为 float64（如 "33.0 1.0 0.0"）。
-  //    锚点词在 cleanOcrOutput 中被剥离，不污染业务抽取。
-  const stripBuf = await pipeline.png({ compressionLevel: 6 }).toBuffer();
-  const headerH = 56;
-  const canvasW = targetW + paddingPx * 2;
-  const canvasH = targetH + paddingPx * 2 + headerH;
-  const anchorBgSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${canvasW}" height="${canvasH}"><rect width="100%" height="100%" fill="#ffffff"/><text x="${paddingPx}" y="${paddingPx + 32}" font-family="DejaVu Sans, sans-serif" font-size="32" fill="#000000">CONTACT</text></svg>`;
-
-  const out = await sharp(Buffer.from(anchorBgSvg, 'utf8'))
-    .composite([{ input: stripBuf, left: paddingPx, top: paddingPx + headerH }])
-    .png({ compressionLevel: 6 })
+  // 只输出联系条前景。去边后再缩放，丢弃原图元数据，不合成文字或附带网页。
+  const scaleFactor = Math.min(origH < 32 ? 4 : 2, maxOutW / origW, maxOutH / origH);
+  const out = await sharp(uprightGreyBuf)
+    .trim({ threshold: 8 })
+    .resize({ width: Math.round(origW * scaleFactor), height: Math.round(origH * scaleFactor), fit: 'inside' })
+    .png()
     .toBuffer({ resolveWithObject: true });
-
-  return {
-    pngBytes: out.data,
-    scaleFactor,
-    inverted,
-    width: out.info.width,
-    height: out.info.height,
-  };
-}
-
-/** 清理 旧版 OCR Markdown 输出里的占位注释、前处理锚点行、标题符号与 Markdown 转义，还原纯文本供抽取器解析。 */
-export function cleanOcrOutput(markdown: string): string {
-  if (!markdown) return '';
-  return markdown
-    .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/^\s*#{1,6}\s+/gmu, '')
-    .replace(/^\s*CONTACT\s*$/gmu, '')
-    .replace(/\\([@._+\-()[\]*])/gu, '$1')
-    .replace(/\*\*|__/gu, '')
-    .replace(/[ \t]+/gu, ' ')
-    .replace(/\n{2,}/gu, '\n')
-    .trim();
+  if (out.info.width < out.info.height * 1.6 || out.data.length > 512 * 1024) {
+    throw new Error('invalid_contact_crop');
+  }
+  return { pngBytes: out.data, scaleFactor, inverted, width: out.info.width, height: out.info.height };
 }

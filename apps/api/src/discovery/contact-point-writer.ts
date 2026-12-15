@@ -212,6 +212,7 @@ async function backfillContactPointAttributionFields(
   }
   if (
     incoming.pageLocation &&
+    incoming.pageLocation !== 'image_ocr' &&
     (!current?.pageLocation || current.pageLocation === 'legacy_backfill')
   ) {
     await tx.contactPoint.updateMany({

@@ -212,7 +212,7 @@ export interface GenerateStructuredInput {
 
 export interface VisionReviewImage {
   /** Bounded provenance only; callers pass bytes, never a URL or filesystem path. */
-  materialClass: 'workspace_seller_document_page';
+  materialClass: 'workspace_seller_document_page' | 'website_contact_crop';
   workspaceId: string;
   artifactId: string;
   sha256: string;

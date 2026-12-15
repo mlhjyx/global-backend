@@ -578,6 +578,27 @@
       "routeTier": "dedicated",
       "registeredOnly": false,
       "promptTemplateHash": "fa5dbdf92a2e9d0e37a58e419d09cafa91ed8df9e3647e1e75baad6a03b12bdf"
+    },
+    "contact.read_image": {
+      "promptVersion": "prompt-v1",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 15000,
+      "primaryAttemptTimeoutMs": 9500,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_CONTACT_IMAGE_MODEL"
+      ],
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "gemini-3.8-flash"
+      ],
+      "promptTemplateHash": "fadd9ed4d3630b7d8ce9424f54d8bba6796bc0c3f06821a6dd22197b460783a3",
+      "promptSources": [
+        "apps/api/src/discovery/contact-image-ocr/vision.ts#CONTACT_IMAGE_PROMPT"
+      ]
     }
   },
   "calls": [
@@ -1975,6 +1996,34 @@
         "MODEL_RETRIEVAL_MODEL"
       ],
       "cacheable": false
+    },
+    {
+      "promptVersion": "prompt-v1",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 15000,
+      "primaryAttemptTimeoutMs": 9500,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_CONTACT_IMAGE_MODEL"
+      ],
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "gemini-3.8-flash"
+      ],
+      "id": 56,
+      "taskId": "contact.read_image",
+      "name": "contact.read_image（官网联系方式小图）",
+      "code": "apps/api/src/discovery/contact-image-ocr/vision.ts",
+      "purpose": "抄录清晰可见的邮箱与电话，供人工核对",
+      "route": "registered",
+      "inputDataCategories": [
+        "联系方式小图",
+        "个人数据"
+      ],
+      "timingNotes": "单图总限 15 秒，主用失败可转 gemini-3.8-flash，单家公司总限 25 秒。"
     }
   ]
 }

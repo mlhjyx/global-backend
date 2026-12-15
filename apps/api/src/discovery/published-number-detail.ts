@@ -20,6 +20,8 @@ import {
 } from './number-attribution';
 import { buildChannelSuppressionLookup, NOT_SUPPRESSED_CHANNEL_STATUS } from './suppression-value';
 
+const pendingImage = { review: 'PENDING', review_reason: 'IMAGE_OCR', source: 'image_ocr' } as const;
+
 type UnifiedInput = Parameters<typeof buildUnifiedCompanyContactMethods>[0];
 
 function lookupPublishedNumberStop(
@@ -134,10 +136,12 @@ export async function readCanonicalContactMethods(
             : NOT_SUPPRESSED_CHANNEL_STATUS,
         );
       const outreachMode = suppression.suppressed ? ('BLOCKED' as const) : ('MANUAL_DIRECT' as const);
-      const verificationState = 'UNVERIFIED' as const;
+      const pending = row.pageLocation === 'image_ocr' && row.attributionMethod === 'image_ocr_verified';
+      const verificationState = pending ? 'RISKY' as const : 'UNVERIFIED' as const;
       const options = { outreachMode, verificationState, phoneExt: row.phoneExt };
       return {
         id: row.id,
+        ...(pending ? pendingImage : {}),
         scope: 'PUBLISHED_NUMBER' as const,
         publishedCategory: row.attributionScope,
         outreachPhoneE164: number,
@@ -208,8 +212,14 @@ export async function readCanonicalContactMethods(
     const evidence = key
       ? (claimed ?? personEvidence.get(key))
       : companyEvidence.get(JSON.stringify([method.channel, method.value]));
+    const pending = !claimed && method.verificationState !== 'VALID' && (
+      method.contactId
+        ? method.channel === 'email' && evidence?.pageLocation === 'image_ocr'
+        : companyEvidence.get(JSON.stringify([method.channel, method.value]))?.review === 'PENDING'
+    );
     return {
       ...method,
+      ...(pending ? pendingImage : {}),
       ...attribution(isNumberChannelKind(method.channel) ? evidence : undefined),
       roleStatus: method.contactId ? (roleStatusById.get(method.contactId) ?? null) : null,
       publishedCategory: null,

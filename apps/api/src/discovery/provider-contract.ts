@@ -465,8 +465,7 @@ export interface ContactDiscoveryContext {
   seller?: string;
   targetRoles?: string[];
   offering?: string;
-  /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时注入：复用的受治理邮箱验证器（用于图片 OCR 邮箱候选 VALID 校验）。 */
-  imageOcrEmailVerifier?: import('./contact-image-ocr/pipeline').ContactImageEmailVerifier;
+
   /** N2M：同公司跨适配器（public_web / decision_maker）内存级 `(canonicalUrl, htmlSha256)` 单飞去重缓存。 */
   pageContactModelMemo?: Map<
     string,

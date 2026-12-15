@@ -1187,10 +1187,10 @@ export function extractCompanySocialProfiles(
 
 /**
  * M10：批量读取 `field_evidence(entity_type='company', field='contact_channel.image_ocr')`，
- * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话键集合
- * (`${companyId}\n${canonicalPhone}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
+ * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话或邮箱键集合
+ * (`${companyId}\n${channel}\n${canonicalValue}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
  */
-export async function loadImageOcrPendingPhoneKeys(
+export async function loadImageOcrPendingKeys(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
 ): Promise<Set<string>> {
@@ -1214,14 +1214,14 @@ export async function loadImageOcrPendingPhoneKeys(
   for (const row of rows) {
     if (!isImageOcrPendingReviewEvidence(row.value)) continue;
     const rec = row.value as Record<string, unknown>;
-    if (rec.channel !== 'phone' || typeof rec.value !== 'string') continue;
-    const norm = canonicalizeSuppressionValue('phone', rec.value) ?? rec.value.trim();
-    if (norm) pending.add(`${row.entityId}\n${norm}`);
+    if ((rec.channel !== 'phone' && rec.channel !== 'email') || typeof rec.value !== 'string') continue;
+    const norm = canonicalizeSuppressionValue(rec.channel, rec.value) ?? rec.value.trim();
+    if (norm) pending.add(`${row.entityId}\n${rec.channel}\n${norm}`);
   }
   return pending;
 }
 
-/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话待核标记（M10）。 */
+/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话、邮箱待核标记（M10）。 */
 export async function loadCompanyContactChannels(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
@@ -1259,14 +1259,15 @@ export async function loadCompanyContactChannels(
     },
     orderBy: [{ channel: 'asc' }, { value: 'asc' }],
   });
-  const hasPhone = rows.some((row) => row.channel === 'phone' && row.status !== 'VALID');
-  if (!hasPhone) return rows;
-  const pendingPhoneKeys = await loadImageOcrPendingPhoneKeys(tx, companyIds);
-  if (pendingPhoneKeys.size === 0) return rows;
+  if (!rows.some(row => row.status !== 'VALID' && (row.channel === 'phone' ||
+      (row.channel === 'email' && row.acquisitionMethod === 'image_ocr_verified')))) return rows;
+  const pendingKeys = await loadImageOcrPendingKeys(tx, companyIds);
+  if (pendingKeys.size === 0) return rows;
   return rows.map((row) => {
-    if (row.channel !== 'phone' || row.status === 'VALID' || !row.companyId) return row;
-    const norm = canonicalizeSuppressionValue('phone', row.value) ?? row.value.trim();
-    if (!norm || !pendingPhoneKeys.has(`${row.companyId}\n${norm}`)) return row;
+    if ((row.channel !== 'phone' && row.channel !== 'email') || row.status === 'VALID' || !row.companyId) return row;
+    if (row.channel === 'email' && row.acquisitionMethod !== 'image_ocr_verified') return row;
+    const norm = canonicalizeSuppressionValue(row.channel, row.value) ?? row.value.trim();
+    if (!norm || !pendingKeys.has(`${row.companyId}\n${row.channel}\n${norm}`)) return row;
     // A single row represents the normalized number. Pending image evidence
     // must not displace independently attributed text or structured evidence.
     // This preserves UNVERIFIED, never grants verification or permission to call.
