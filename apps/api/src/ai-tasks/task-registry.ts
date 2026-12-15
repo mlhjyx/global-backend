@@ -270,8 +270,9 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     model: acquisitionModel('retrieval.answerability', RETRIEVAL_MODEL),
     maxOutputTokens: 512,
     maxCostCents: 3,
-    timeoutMs: 32_000,
-    primaryAttemptTimeoutMs: 18_000,
+    // The 30s search request also covers embedding (5s), transaction wait (1s) and query (4s).
+    timeoutMs: 19_000,
+    primaryAttemptTimeoutMs: 12_000,
     allowedTools: [],
     risk: 'low',
     humanGate: false,
@@ -835,7 +836,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
    */
   'taxonomy.refine_naics': {
     id: 'taxonomy.refine_naics',
-    promptVersion: 'prompt-v2',
+    promptVersion: 'prompt-v1',
     description: TAXONOMY_NAICS_REFINE_SYSTEM_PROMPT,
     outputSchema: TAXONOMY_NAICS_REFINE_OUTPUT_SCHEMA,
     allowedTools: [], // 纯生成，无工具

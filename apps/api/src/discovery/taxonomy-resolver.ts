@@ -425,7 +425,7 @@ export class TaxonomyResolver {
     const request = this.naicsRefineRequest(product);
     if (!request) return null;
     const result = await this.executeModelTask<{ code: string | null }>(
-      { ...request, signal: withTaskTimeoutSignal(undefined, getTask(request.task)?.timeoutMs) },
+      request,
       opts.workspaceId,
       opts.runId,
       opts.correlationId,
@@ -580,7 +580,7 @@ export class TaxonomyResolver {
   ) {
     return executeStructuredTaskWithRuntime<Output>(
       this.gateway,
-      input,
+      { ...input, signal: withTaskTimeoutSignal(input.signal, getTask(input.task)?.timeoutMs) },
       {
         workspaceId,
         runId,

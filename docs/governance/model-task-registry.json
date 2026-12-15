@@ -379,8 +379,8 @@
       ]
     },
     "taxonomy.refine_naics": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "c47a23a4763c48858caf1fdbdf7edd88a5eb44ee2a62872d462e587c64b6bde9",
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "65e4496b051caba126d158d93138134344801151789328503b7d74eacb747831",
       "promptSources": [
         "apps/api/src/ai-tasks/taxonomy-naics-refine.ts",
         "apps/api/src/discovery/naics-2022-reference.ts",
@@ -567,8 +567,8 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 32000,
-      "primaryAttemptTimeoutMs": 18000,
+      "timeoutMs": 19000,
+      "primaryAttemptTimeoutMs": 12000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_RETRIEVAL_MODEL",
@@ -1825,7 +1825,7 @@
       "reasoningEffort": null,
       "timeoutMs": 90000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v1",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -1983,8 +1983,8 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 32000,
-      "primaryAttemptTimeoutMs": 18000,
+      "timeoutMs": 19000,
+      "primaryAttemptTimeoutMs": 12000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_RETRIEVAL_MODEL",
@@ -2011,8 +2011,8 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 32000,
-      "primaryAttemptTimeoutMs": 18000,
+      "timeoutMs": 19000,
+      "primaryAttemptTimeoutMs": 12000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_RETRIEVAL_MODEL",
