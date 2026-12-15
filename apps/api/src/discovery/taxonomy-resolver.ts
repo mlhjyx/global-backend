@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { withTaskTimeoutSignal } from '../execution-limits/model-timeout';
 import { getTask } from '../ai-tasks/task-registry';
-import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
+import { executeStructuredTaskWithRuntime, type RuntimeStructuredModelResult } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import { BudgetExceededError } from '../tools/budget-store';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
@@ -130,7 +130,7 @@ function taxonomyCatalog(
  * 词表归一（混合，docs/backend/vocab-taxonomy.md）：
  * 1) 确定性：normKey → TermAlias 命中 → CanonicalTaxonomy 节点（零成本零延迟）。
  * 2) 冷路径 LLM：未命中 → taxonomy.normalize（enum 约束 code 值域，杜绝幻觉）→
- *    校验 code 存在 → 写回 TermAlias(source='llm') 沉淀 → 下次确定性。
+ *    核验编码，仅首选模型结果可写入共享别名。
  * LLM 每词一次：冷路径（ICP 设计 / query-plan 生成），以及发现热路径里路由到了会读归一结果的源
  * （wikidata / openstreetmap）的查询；只路由 public_web 等不读它的源时 executeQuery 传 allowLlm=false。
  * 操作按查询（correlationId）归键，不按 run；调用丢失时 executeQuery 回退内置词表（见其注释）。
@@ -230,10 +230,9 @@ export class TaxonomyResolver {
         );
         return null;
       }
-      // 沉淀：下次该词确定性命中
       await this.persistTermAlias(
         opts.workspaceId,
-        result.durableReceipt,
+        result,
         kind,
         norm(term),
         code,
@@ -313,7 +312,7 @@ export class TaxonomyResolver {
       }
       await this.persistTermAlias(
         opts.workspaceId,
-        result.durableReceipt,
+        result,
         'cpv',
         term,
         code,
@@ -391,7 +390,7 @@ export class TaxonomyResolver {
       }
       await this.persistTermAlias(
         opts.workspaceId,
-        result.durableReceipt,
+        result,
         'naics',
         term,
         code,
@@ -548,7 +547,7 @@ export class TaxonomyResolver {
       }
       await this.persistTermAlias(
         opts.workspaceId,
-        result.durableReceipt,
+        result,
         'fda_product_code',
         term,
         code,
@@ -594,11 +593,18 @@ export class TaxonomyResolver {
 
   private async persistTermAlias(
     workspaceId: string,
-    durableReceipt: DurableExecutionReceipt | undefined,
+    result: RuntimeStructuredModelResult<TaxonomyNormalizeModelOutput>,
     kind: string,
     term: string,
     code: string,
   ): Promise<void> {
+    // A fallback may serve this request, but a shared alias would bypass future verification.
+    const { durableReceipt, runtimeExecution: source } = result;
+    const primary = getTask('taxonomy.normalize')?.model;
+    if (!primary || source?.requestedAlias !== primary || source.runtimeResolvedAlias !== primary ||
+        source.gatewayResolvedModel !== primary) {
+      return this.acknowledgeTaxonomyNoop(workspaceId, durableReceipt, kind, term);
+    }
     await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await applyDomainAckConsumerTransaction({
         transaction: tx,
