@@ -144,7 +144,7 @@ interface BuyerSelection {
 type CurrentEvidence = Record<string, unknown> & { companyId: string; verdict: string };
 
 async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  pending: CurrentEvidence, includeWeak: boolean) {
+  pending: CurrentEvidence, includeWeak: boolean, recheck: boolean) {
   if (pending.verdict !== 'match' && !(includeWeak && pending.verdict === 'weak')) return;
   const jobs = await tx.discoveryCompanyJob.findMany({
     where: { workspaceId, runId, verdictDeep: { in: includeWeak ? ['match', 'weak'] : ['match'] },
@@ -158,7 +158,7 @@ async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string,
   const events = await tx.runEvent.findMany({ where: { workspaceId, runId, type: 'company_done',
     payload: { path: ['stage'], equals: 'l1_extract_fit' } }, orderBy: { seq: 'asc' }, select: { payload: true } });
   const evidence = new Map(events.map(({ payload }) => [record(payload).companyId, record(payload)]));
-  evidence.set(pending.companyId, pending);
+  if (!recheck) evidence.set(pending.companyId, pending);
   const buyers: Buyer[] = companies.flatMap(company => {
     const e = evidence.get(company.id);
     if (!e) return [];
@@ -171,6 +171,14 @@ async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string,
   // Reconsider only the connected component. A missing registration must never
   // bridge two conflicting registrations, even if that company arrived first.
   const component = new Set([current]);
+  if (recheck) {
+    // Also reconsider former peers now separated by verified registry numbers.
+    // The grouping step below still uses related() and cannot merge the two.
+    for (const buyer of buyers) {
+      const relation = registrableBuyerRelation(current, buyer);
+      if (relation && 'distinct' in relation) component.add(buyer);
+    }
+  }
   for (const member of component) {
     for (const other of buyers) if (!component.has(other) && related(member, other)) component.add(other);
   }
@@ -180,11 +188,11 @@ async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string,
 
 /** Caller owns the run and current job. No event may be appended until all group writes finish. */
 export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  icpId: string, pending: CurrentEvidence, includeWeak: boolean, writeFit: () => Promise<void>,
+  icpId: string, pending: CurrentEvidence, includeWeak: boolean, writeFit: (() => Promise<void>) | undefined,
 ): Promise<BuyerSelection | undefined> {
-  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak);
+  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak, !writeFit);
   if (!group) {
-    await writeFit();
+    await writeFit?.();
     return;
   }
   const { jobs, byId, members } = group;
@@ -199,7 +207,8 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
       AND canonical_company_id = ANY(${companies}::uuid[]) ORDER BY canonical_company_id FOR UPDATE`;
   };
   await lockLeads(ids.filter(id => id < companyId));
-  await writeFit();
+  if (writeFit) await writeFit();
+  else await lockLeads([companyId]);
   await lockLeads(ids.filter(id => id > companyId));
   // Re-read human acceptance only after locking the whole component.
   const leads = await tx.lead.findMany({
