@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import type { ModelGateway } from '../model-gateway/model-gateway';
+import { SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS } from '../ai-tasks/seller-document-limits';
 import {
   CATALOG_PAGE_SCHEMA,
   CATALOG_PAGE_SYSTEM,
@@ -531,7 +532,7 @@ export async function transcribe(
           {
             task: 'seller_document.analyze',
             model,
-            maxTokens: opts.catalog ? 12_000 : 8_192,
+            maxTokens: opts.catalog ? SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS : Math.min(8_192, SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS),
             maxCostCents: opts.webBudget ? 2 : 3,
             system: opts.catalog
               ? CATALOG_PAGE_SYSTEM
