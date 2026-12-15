@@ -140,7 +140,7 @@ export async function readCanonicalContactMethods(
       const options = { outreachMode, verificationState, phoneExt: row.phoneExt };
       return {
         id: row.id,
-        ...(pending ? PENDING_IMAGE_REVIEW : {}),
+        ...(pending ? { ...PENDING_IMAGE_REVIEW, imageReviewId: row.id } : {}),
         scope: 'PUBLISHED_NUMBER' as const,
         publishedCategory: row.attributionScope,
         outreachPhoneE164: number,
