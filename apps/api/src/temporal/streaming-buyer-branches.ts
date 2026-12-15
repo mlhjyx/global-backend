@@ -1,7 +1,8 @@
 import { normalizeCountryValue } from '../discovery/company-normalization';
+import { normalizeCompanyName } from '../discovery/identity';
 import type { Prisma } from '@prisma/client';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
-import { samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
+import { companyRegistration, samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
 import { boundRegistration, readBuyerOperator, registrableBuyerRelation } from '../discovery/streaming/buyer-operator';
 import type { RunEventInput } from '../discovery/run2/run-events';
 import { STREAMING_L1_BUYER_PSC_MAX_HOPS } from '../execution-limits/streaming-l1-limits';
@@ -38,6 +39,44 @@ type Buyer = ReturnType<typeof identity> & {
   key: string;
 };
 
+function hasCrossBorderTargetOps(foreign: Buyer, targetCountry: string): boolean {
+  const sites = Array.isArray(foreign.evidence.buyerCountries)
+    ? foreign.evidence.buyerCountries.map(record)
+    : [];
+  const hasLocalRegistration = sites.some(site =>
+    site.kind === 'registration' && normalizeCountryValue(String(site.country ?? '')) === targetCountry);
+  if (hasLocalRegistration) return false;
+  return sites.some(site =>
+    site.kind === 'operations' && site.targetMarket === true &&
+    (site.basis === 'purchasing' || site.basis === 'manufacturing') &&
+    normalizeCountryValue(String(site.country ?? '')) === targetCountry);
+}
+
+/** Explicit corporate group or control-chain proof across countries; never merges from domain alone. */
+function sameCrossBorderGroupProof(a: Buyer, b: Buyer): boolean {
+  const regA = companyRegistration(a.attributes);
+  const regB = companyRegistration(b.attributes);
+  if (a.controlChain.length || b.controlChain.length) {
+    const numbers = (buyer: Buyer, own: string | null) => [
+      own, ...buyer.controlChain.flatMap(link => [link.subjectNumber, link.registrationNumber]),
+    ].filter((n): n is string => Boolean(n));
+    const registered = new Set(numbers(a, regA));
+    if (numbers(b, regB).some(number => registered.has(number))) return true;
+  }
+  const nameA = normalizeCompanyName(a.name);
+  const nameB = normalizeCompanyName(b.name);
+  const matches = (group: PurchasingGroupEvidence | undefined, otherName: string, otherNumber: string | null) => {
+    if (!group) return false;
+    if (group.registrationNumber && otherNumber) return group.registrationNumber === otherNumber;
+    const groupName = normalizeCompanyName(group.name);
+    return Boolean(groupName.length >= 3 && groupName === otherName);
+  };
+  return matches(a.purchasingGroup, nameB, regB) ||
+    matches(b.purchasingGroup, nameA, regA) ||
+    Boolean(a.purchasingGroup && b.purchasingGroup &&
+      matches(a.purchasingGroup, normalizeCompanyName(b.purchasingGroup.name), b.purchasingGroup.registrationNumber ?? null));
+}
+
 function related(a: Buyer, b: Buyer): boolean {
   const left = boundRegistration(a.attributes) ?? a.operator;
   const right = boundRegistration(b.attributes) ?? b.operator;
@@ -45,7 +84,12 @@ function related(a: Buyer, b: Buyer): boolean {
   if (a.independentPurchasing || b.independentPurchasing) return false;
   const countryA = normalizeCountryValue(a.country);
   const countryB = normalizeCountryValue(b.country);
-  if (countryA && countryB && countryA !== countryB) return false;
+  if (countryA && countryB && countryA !== countryB) {
+    if (left && right && left.scheme === right.scheme) return false;
+    const crossBorderTargetMatch =
+      hasCrossBorderTargetOps(a, countryB) || hasCrossBorderTargetOps(b, countryA);
+    return crossBorderTargetMatch && sameCrossBorderGroupProof(a, b);
+  }
   const domain = registrableBuyerRelation(a, b);
   if (domain) return 'match' in domain;
   if (left && right && left.scheme === right.scheme && a.domain && a.domain === b.domain) return false;
@@ -56,12 +100,22 @@ function related(a: Buyer, b: Buyer): boolean {
 function strength(buyer: Buyer): number[] {
   const e = buyer.evidence;
   const citations = Array.isArray(e.fitEvidence) ? e.fitEvidence.map(record) : [];
+  const sites = Array.isArray(e.buyerCountries) ? e.buyerCountries.map(record) : [];
+  const targetPurchasing = sites.some(site => site.targetMarket === true && site.basis === 'purchasing');
+  const buyerCountry = normalizeCountryValue(buyer.country);
+  const foreignOnlyTargetOps = Boolean(buyerCountry) &&
+    sites.some(site => site.targetMarket === true && site.kind === 'operations' &&
+      normalizeCountryValue(String(site.country ?? '')) !== buyerCountry) &&
+    !sites.some(site => site.kind === 'registration' &&
+      normalizeCountryValue(String(site.country ?? '')) !== buyerCountry);
   const direct = citations.some(c => c.source === 'current_page' || c.source === 'verified_shop');
   const channel = ['distributor', 'wholesaler', 'retailer'].includes(String(e.tradeRole));
   return [
     Number(buyer.verdict === 'match'),
     Number(buyer.independentPurchasing),
     Number(typeof record(record(e.buyerSource).procurementResponsibility).quote === 'string'),
+    Number(targetPurchasing),
+    Number(!foreignOnlyTargetOps),
     Number(e.independentSupplyCheck === 'proved'),
     Number(e.distributorIcp === true && channel && direct),
     Number(direct),

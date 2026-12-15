@@ -3,14 +3,25 @@ import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-
 import { hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
-import { enforceFitMarket, limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
+import { limitWebsiteFit, verifySingleCompanyMarketFit } from '../discovery/streaming/micro-batch-fit';
 import { enforceFitProductSubtype } from '../discovery/streaming/fit-evidence';
 import { sharedPoolEvidenceScopeForIcp } from '../discovery/shared-pool-evidence';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import { reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
-import { companyCountryEvidence, inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
-import { websiteLocationEvidence } from '../discovery/streaming/buyer-qualification';
+import {
+  companyCountryEvidence,
+  companyRegistration,
+  companyRegistryCountry,
+  inactiveRegisteredCompany,
+  samePurchasingCompany,
+  targetCountryCodes,
+  type CompanyLocationEvidence,
+} from '../discovery/streaming/qualification-evidence';
+import { marketPageEvidence, preferredCompanyCountry } from '../discovery/streaming/buyer-qualification';
+import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
+import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
+import { recordBuyerBranches } from './streaming-buyer-branches';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -21,14 +32,14 @@ import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
-import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { companyMayBeMaterialized, companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
 import { discoverRunContactsCore, readL2ContactDelta } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
-import { companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed } from '../discovery/website-profile/company-overview';
+import { companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed, companyWebsiteSource } from '../discovery/website-profile/company-overview';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../adapters/searxng';
@@ -75,6 +86,7 @@ import {
   lockDiscoveryRunRow,
   lockStreamingL1Write,
   processStreamingL1MicroBatchHelper,
+  reserveL1Verification,
   type StreamingL1MicroBatchResult,
 } from './streaming-l1-micro-batch.activity';
 
@@ -561,20 +573,77 @@ export function createStreamingDiscoveryActivities(deps: {
               overviewPage,
             },
           }), false);
-          if (resolvedExtraction.marketNeedsVerification || resolvedExtraction.productSubtypeNeedsVerification) {
+          let locationEvidence: readonly CompanyLocationEvidence[] = [];
+          if (fit.verdict === 'match' || resolvedExtraction.productSubtypeNeedsVerification) {
             const captured = extraction?.salesPage;
             const page = captured && await deps.prisma.withWorkspace(args.workspaceId, tx =>
               companyWebsiteMatchAllowed(tx, captured.url)) ? captured : undefined;
             if (resolvedExtraction.productSubtypeNeedsVerification) {
               fit = enforceFitProductSubtype(fit, icp, effectiveDomain, [page]);
             }
-            if (resolvedExtraction.marketNeedsVerification && effectiveDomain) {
-              fit = enforceFitMarket(fit, icp, {
-                profile: { domain: effectiveDomain, legalName: buyer.name, country: buyer.country },
-                marketNeedsVerification: true,
+            if (fit.verdict === 'match' && !resolvedExtraction.evidenceLimit) {
+              const companyWebOrigins = extraction?.webOrigins ?? readCompanyWebOrigins(buyer.attributes);
+              const verifiedOrigins = collectVerifiedWebOrigins(companyWebOrigins);
+              const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+              const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+                await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain, verifiedOriginsOpt)) ||
+                  await companyMayBeMaterialized(tx, args.workspaceId, { name: buyer.name, domain: new URL(url).hostname })));
+              const initialLocations = effectiveDomain ? await marketPageEvidence(
+                page, extraction?.buyerPages, effectiveDomain, buyer.name,
+                url => deps.prisma.withWorkspace(args.workspaceId, tx => companyWebsiteMatchAllowed(tx, url)),
+              ) : [];
+              const targets = targetCountryCodes(icp.targetMarkets);
+              const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+                Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
+                await companyMayUseExternalProcessing(tx, args.workspaceId, companyId));
+              const verified = await verifySingleCompanyMarketFit({
+                fit,
+                icp,
+                workspaceId: args.workspaceId,
+                signal: cancellation,
+                remainingBudgetMs: () => stages.remainingBudgetMs(),
+                remainingStageMs: stages.remainingBudgetMs(),
+                domain: effectiveDomain,
+                legalName: buyer.name,
+                country: buyer.country,
+                marketNeedsVerification: resolvedExtraction.marketNeedsVerification,
+                verifiedRegistryCountry: companyRegistryCountry(buyer.attributes),
                 buyerCountryEvidence: companyCountryEvidence(buyer.attributes),
-                locationEvidence: page ? websiteLocationEvidence(page, effectiveDomain, buyer.name) : [],
+                locationEvidence: initialLocations,
+                isImportedBuyer: loaded.isImportedBuyer,
+                verifyBuyerSource: effectiveDomain ? (signal, onProgress, early) => checkBuyerSources({
+                  source: {
+                    domain: effectiveDomain,
+                    workspaceId: args.workspaceId,
+                    companyId,
+                    runId: context.runId,
+                    broker: deps.broker,
+                    signal,
+                    authorizeExternalAction: authorizeBuyerRead,
+                    ...(companyWebOrigins ? { webOrigins: companyWebOrigins } : {}),
+                    homepageUrl: extraction?.homepageUrl ?? undefined,
+                    urlContentCache: deps.urlContentCache,
+                  },
+                  name: buyer.name,
+                  displayName: buyer.name,
+                  country: buyer.country,
+                  number: companyRegistration(buyer.attributes),
+                  page: page ?? overviewPage,
+                  retainedPages: extraction?.buyerPages,
+                  verifyGroup: false,
+                  fetchCompanyPages: true,
+                  marketTargets: targets,
+                  marketOnly: true,
+                  reserveWebsiteFetch: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+                    reserveL1Verification(tx, args.workspaceId, args.runId, companyId, effectiveDomain, 'l1_buyer_prefetch', false, false, 'market')),
+                  terms: [],
+                  mayMatchUrl,
+                  early,
+                  onProgress,
+                }) : undefined,
               });
+              fit = verified.fit;
+              locationEvidence = verified.locationEvidence;
             }
           }
           return {
@@ -586,6 +655,7 @@ export function createStreamingDiscoveryActivities(deps: {
             cooldownRetryAfterDays,
             overviewPage,
             buyer, evidenceBasis: resolvedExtraction.evidenceLimit,
+            locationEvidence,
             fit: resolvedExtraction.evidenceLimit ? limitWebsiteFit(fit, resolvedExtraction.evidenceLimit) : fit,
           };
         };
@@ -641,6 +711,35 @@ export function createStreamingDiscoveryActivities(deps: {
           await lockStreamingL1Write(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
           if (!run || run.icpId !== args.icpId || run.status !== 'RUNNING') return false;
+          const buyerSource = fit.evidenceAudit?.buyerSource;
+          const country = preferredCompanyCountry(raced.locationEvidence);
+          let displayCountry = raced.buyer.country;
+          if (country && country.country !== displayCountry && companyWebsiteSource(country.url, effectiveDomain)) {
+            const lockedCompany = await tx.canonicalCompany.findUnique({
+              where: { id: companyId }, select: { country: true, domain: true, attributes: true, version: true },
+            });
+            displayCountry = lockedCompany?.country ?? displayCountry;
+            const hasVerifiedLegalLink = lockedCompany && await tx.companyLegalLink.findFirst({
+              where: { workspaceId: args.workspaceId, companyId, matchMethod: 'deterministic', status: 'auto',
+                legalEntity: { scheme: { not: 'vat' } } },
+              select: { id: true },
+            });
+            if (lockedCompany && lockedCompany.domain === effectiveDomain && lockedCompany.country !== country.country &&
+                !companyRegistryCountry(lockedCompany.attributes) && !hasVerifiedLegalLink && await companyWebsiteMatchAllowed(tx, country.url)) {
+              const written = await tx.canonicalCompany.updateMany({
+                where: { id: companyId, workspaceId: args.workspaceId, version: lockedCompany.version },
+                data: { country: country.country, version: { increment: 1 } },
+              });
+              if (written.count) {
+                displayCountry = country.country;
+                await tx.fieldEvidence.create({ data: {
+                  workspaceId: args.workspaceId, entityType: 'company', entityId: companyId,
+                  field: 'country', value: country.country, providerKey: 'streaming_website', sourceUrl: country.url,
+                  fetchedAt: new Date(country.observedAt), license: 'public', dataClass: 'green', allowedActions: ['display', 'match'],
+                } });
+              }
+            }
+          }
           await tx.discoveryCompanyJob.updateMany({
             where: { runId: args.runId, canonicalCompanyId: companyId },
             data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
@@ -648,7 +747,28 @@ export function createStreamingDiscoveryActivities(deps: {
           if (extraction && extraction.pagesFetched.length > 0) {
             await persistStreamingExtractionFacts(tx, args.workspaceId, companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
           }
-          await upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, fit);
+          const companyDone = {
+            companyId,
+            stage: 'l1_extract_fit', evidenceBasis: raced.evidenceBasis ?? (sharedFactHit ? 'shared_facts' : 'website'),
+            buyerDomain: effectiveDomain,
+            verdict: fit.verdict,
+            score: fit.score,
+            fetchMethod,
+            sharedFactHit,
+            cooldownFlagged,
+            ...(buyerSource ? { buyerSource } : {}),
+            ...(fit.evidenceAudit?.buyerCountries?.length ? { buyerCountries: fit.evidenceAudit.buyerCountries } : {}),
+          };
+          const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
+          const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
+            companyDone, false, () => upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, { ...fit, fitReasons }));
+          await appendRunEvent(tx as never, {
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            type: 'company_done',
+            payload: companyDone,
+          });
+          for (const event of selection?.events ?? []) await appendRunEvent(tx as never, event);
           const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => {
             const l1 = current.stages.l1ExtractFit;
             return {
@@ -665,7 +785,7 @@ export function createStreamingDiscoveryActivities(deps: {
                   wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
                   sharedFactHits: (l1.sharedFactHits ?? 0) + (sharedFactHit ? 1 : 0),
                   cooldownFlagged: (l1.cooldownFlagged ?? 0) + (cooldownFlagged ? 1 : 0),
-                  fitMatch: l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
+                  fitMatch: selection?.matches ?? l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
                   fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
                   fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
                 },
@@ -674,7 +794,7 @@ export function createStreamingDiscoveryActivities(deps: {
                 companyId,
                 name: raced.buyer.name,
                 domain: effectiveDomain,
-                country: raced.buyer.country,
+                country: displayCountry,
                 stage: 'l1_scored',
                 fitVerdict: fit.verdict,
                 fitScore: fit.score,
@@ -686,26 +806,15 @@ export function createStreamingDiscoveryActivities(deps: {
                   : {}),
                 reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
                 updatedAt: now,
+              }).filter(item => !selection?.duplicates.has(item.companyId)).map(item => {
+                const notice = selection?.reviews.get(item.companyId);
+                return notice ? { ...item, reasonSummary: notice } : item;
               }),
             };
           });
           await tx.discoveryRun.update({
             where: { id: args.runId },
             data: { stats: nextStats as unknown as Prisma.InputJsonValue },
-          });
-          await appendRunEvent(tx as never, {
-            workspaceId: args.workspaceId,
-            runId: args.runId,
-            type: 'company_done',
-            payload: {
-              companyId,
-              stage: 'l1_extract_fit', evidenceBasis: raced.evidenceBasis ?? (sharedFactHit ? 'shared_facts' : 'website'),
-              verdict: fit.verdict,
-              score: fit.score,
-              fetchMethod,
-              sharedFactHit,
-              cooldownFlagged,
-            },
           });
           return true;
         });

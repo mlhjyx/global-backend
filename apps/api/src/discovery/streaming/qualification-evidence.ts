@@ -3,7 +3,7 @@ export type { WebsiteIdentity } from './website-registration';
 import { iso2FromVat, normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
 import { normalizeMarketIsos } from '../judgment/gates';
-import { inferPrefilterCountry } from '../prefilter-country';
+import { inferCountryFromDomainTld, inferCountryFromLegalSuffix } from '../prefilter-country';
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -31,6 +31,9 @@ export function companyRegistration(attributes: unknown): string | null {
 
 export interface BuyerCountryEvidence {
   readonly kind: 'registration' | 'operations' | 'tax';
+  readonly basis?: 'purchasing' | 'manufacturing';
+  readonly quote?: string;
+  readonly targetMarket?: true;
   readonly country: string;
   readonly source: 'companies_house' | 'opencorporates' | 'gleif' | 'website' | 'vies' | 'vat_prefix';
   readonly url?: string;
@@ -91,8 +94,8 @@ export function readWebsiteIdentity(text: string): WebsiteIdentity {
   const marks = readRegistrationMarks(text);
   const registeredCountries = new Set<string>();
   for (const hit of text.matchAll(/\b(?:registered|incorporated)\s+(?:company\s+)?in\s+(?:the\s+)?([a-z ]{2,42})/giu)) {
-    const before = text.slice(Math.max(0, hit.index - 54), hit.index);
-    if (/\b(?:branch|establishment|representative office)\s+(?:(?:is|was)\s+)?$/iu.test(before)) continue;
+    const clause = text.slice(Math.max(0, hit.index - 120), hit.index).split(/[.!?\n]/u).at(-1) ?? '';
+    if (/\b(?:branch(?:es| offices?)?|establishment|sales (?:offices?|branches?)|representative offices?|regional offices?|liaison offices?|service (?:offices?|cent(?:er|re)s?)|warehouses?|distribution cent(?:er|re)s?)\b/iu.test(clause)) continue;
     const words = hit[1]!.trim().split(/\s+/u);
     for (let length = Math.min(4, words.length); length > 0; length--) {
       const name = words.slice(0, length).join(' ');
@@ -127,6 +130,7 @@ export interface SourcedCompanyFact {
 }
 
 export interface CompanyLocationEvidence extends SourcedCompanyFact {
+  readonly basis?: 'purchasing' | 'manufacturing';
   readonly kind: 'registration' | 'operations';
   readonly country: string;
 }
@@ -179,6 +183,27 @@ export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity)
     Boolean(leftGroup && rightGroup && parentMatches(leftGroup, normalizeCompanyName(rightGroup.name), rightGroup.registrationNumber ?? null));
 }
 
+// The stored ISO column can contain countries outside the label vocabulary.
+export function marketCountry(raw: string | null | undefined): string | null {
+  return normalizeCountryValue(raw) ?? (raw && /^[A-Z]{2}$/u.test(raw) ? raw : null);
+}
+
+/**
+ * High-confidence domicile inference when `canonical_company.country` is NULL:
+ * uses only unambiguous single-country ccTLD or country-exclusive legal suffix
+ * (never phone dial codes or `locations[]`, which can reflect a sales office).
+ * Returns null if ccTLD and legal suffix disagree.
+ */
+export function inferredBuyerCountry(company: {
+  readonly domain?: string | null;
+  readonly legalName?: string | null;
+}): string | null {
+  const fromTld = inferCountryFromDomainTld(company.domain)?.iso ?? null;
+  const fromSuffix = inferCountryFromLegalSuffix(company.legalName)?.iso ?? null;
+  if (fromTld && fromSuffix && fromTld !== fromSuffix) return null;
+  return fromTld ?? fromSuffix;
+}
+
 export function targetCountryCodes(markets: unknown): string[] {
   const terms = Array.isArray(markets) ? markets.flatMap((item) => {
     const obj = record(item);
@@ -186,11 +211,4 @@ export function targetCountryCodes(markets: unknown): string[] {
     return typeof term === 'string' ? [term] : [];
   }) : [];
   return normalizeMarketIsos(terms);
-}
-
-export function hasTargetMarketEvidence(markets: unknown, company: BuyerIdentity, locations: readonly string[], phones: readonly string[]): boolean {
-  const targets = targetCountryCodes(markets);
-  if (!targets.length) return true;
-  const local = inferPrefilterCountry({ ...company, phones });
-  return Boolean(local && targets.includes(local.iso)) || normalizeMarketIsos(locations).some((iso) => targets.includes(iso));
 }

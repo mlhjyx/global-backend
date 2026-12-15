@@ -15,6 +15,7 @@ import {
   companyRegistration,
   hasRegistrationEvidence,
   inactiveRegisteredCompany,
+  marketCountry,
   readWebsiteIdentity,
   websiteIdentityConflicts,
 } from './qualification-evidence';
@@ -919,7 +920,12 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     ? assessSharedPoolEvidence(cachedFact, input.sharedPoolEvidenceScope) : null;
   const productSubtypeNeedsVerification = Boolean(cachedEvidence && cachedEvidence.productMatch !== 'direct' &&
     productFamilyVerificationTerms(input.sharedPoolEvidenceScope?.productIntent).length);
-  const needsFreshEvidence = cachedEvidence?.marketNeedsVerification || productSubtypeNeedsVerification;
+  const companyCountry = marketCountry(input.company.country);
+  const markets = input.sharedPoolEvidenceScope?.countries;
+  const foreignCompany = Boolean(cachedFact && markets?.length && companyCountry && !markets.includes(companyCountry));
+  const marketNeedsVerification = Boolean(cachedEvidence?.marketNeedsVerification) || foreignCompany;
+  const marketConflict = Boolean(cachedEvidence?.marketConflict) || foreignCompany;
+  const needsFreshEvidence = marketNeedsVerification || productSubtypeNeedsVerification;
 
   if (!needsFreshEvidence && preFetch.hit && preFetch.syntheticExtraction && !hasRegistrationEvidence(input.company.attributes) &&
     resolved.source === 'existing') {
@@ -1182,7 +1188,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (outcome !== 'saved') return { domain: null, domainResolutionSource: 'conflict', evidenceLimit: 'IDENTITY_CONFLICT', extraction: null,
         sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
     }
-    if (!input.deferSharedFactsWriteback && !cachedEvidence?.marketNeedsVerification && (!boundCompany || boundCompany.id === input.companyId)) {
+    if (!input.deferSharedFactsWriteback && !marketConflict && (!boundCompany || boundCompany.id === input.companyId)) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,
         legalName: input.company.name,
@@ -1202,7 +1208,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     extraction,
     boundCompany,
     entityFact: preFetch.entityFact,
-    ...(cachedEvidence?.marketNeedsVerification ? { marketNeedsVerification: true as const } : {}),
+    ...(marketConflict ? { marketNeedsVerification: true as const } : {}),
     ...(productSubtypeNeedsVerification ? { productSubtypeNeedsVerification: true as const } : {}),
     sharedFactHit: false,
     cooldownFlagged,
