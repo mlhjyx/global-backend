@@ -466,8 +466,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v4",
-      "promptTemplateHash": "bfe5eac2ba4b616ea0cd1aa49cbc354380c4cd709483500a66ccb65a8fd068d6",
+      "promptVersion": "prompt-v5",
+      "promptTemplateHash": "b9b336a96bf4589b1daf323ec7979bb09f2db9b7120568ccdfac06cbae6ab43e",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -558,7 +558,7 @@
       "registeredOnly": false
     },
     "retrieval.answerability": {
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
@@ -577,7 +577,7 @@
       ],
       "routeTier": "dedicated",
       "registeredOnly": false,
-      "promptTemplateHash": "fa5dbdf92a2e9d0e37a58e419d09cafa91ed8df9e3647e1e75baad6a03b12bdf"
+      "promptTemplateHash": "cccd443902ddadf964ab2a88ffdf6027247a21367d019e22c70fbd63a2affc71"
     },
     "contact.read_image": {
       "promptVersion": "prompt-v1",
@@ -832,7 +832,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -1964,7 +1964,7 @@
         "文件",
         "个人数据"
       ],
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
@@ -1987,7 +1987,7 @@
         "公司资料",
         "用户问题"
       ],
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
