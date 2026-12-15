@@ -129,7 +129,7 @@ const DAY_MS = 86_400_000;
 /**
  * 计入可达性的公司级联系路径 kind（BI-14 设计 §10，2026-10-10 变更）：官网联系页 / Impressum / 联系表单 /
  * 供应商页——任一存在即「存在公司级渠道」记 1.0。公司 LinkedIn / X 页不是联系路径，不计。
- * 「可达」= 官网公开、未验证投递，**不等于发送许可**（UWG §7 由 BI-15 legal_note 提示）。
+ * 这里只统计公开入口，邮件能否发送由发信资格检查决定。
  */
 export const REACHABLE_COMPANY_CONTACT_KINDS: ReadonlySet<string> = new Set([
   'contact_page',

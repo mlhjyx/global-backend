@@ -46,10 +46,8 @@ import {
 } from './platform-contact-projection';
 import { ContactWrites } from './contact-write-delta';
 import { readProductIntent } from './product-intent';
-import { readSelectionMarker } from '../company/offering-selection';
-import {
-  isExploratoryOfferingRecord, normalizeCaseFoldOfferingName, offeringCoreDigest, readFrozenProductScope,
-} from '../icp/product-selection-scope';
+import { loadConfirmedIcpProducts } from '../icp/live-product-scope';
+import { normalizeCaseFoldOfferingName } from '../icp/product-selection-scope';
 import { persistDiscoveredContacts } from './contact-persist';
 import {
   extractSharedStaffNumbersFromPublishedInputs,
@@ -652,24 +650,8 @@ export async function resolveContactSellerContext(
   // Market roles (installer, distributor, etc.) are not job titles. Keep the
   // actual committee roles bound to this ICP, including for a frozen selection.
   const roles = extractTargetRolesFromIcp(icp);
-  const live = await tx.offering.findMany({
-    where: { workspaceId, companyId: icp.companyId },
-    select: { id: true, name: true, description: true, attributes: true },
-  });
-  const scope = readFrozenProductScope(icp.companyAttributes, icp.companyId, live.length);
-  if (scope.sellerCompanyId !== icp.companyId || scope.selectionMode === 'unsupported_version' ||
-      scope.selectionMode === 'explicit_empty' || scope.selectionMode === 'profile_canceled') throw mismatch();
-  const selected = new Map<string, string>();
-  for (const item of scope.confirmedItems) {
-    const normalized = normalizeCaseFoldOfferingName(item.name);
-    const matches = live.filter(row => item.offeringId ? row.id === item.offeringId
-      : normalizeCaseFoldOfferingName(row.name) === normalized);
-    const row = matches[0];
-    if (!row || matches.length !== 1 || normalizeCaseFoldOfferingName(row.name) !== normalized ||
-        readSelectionMarker(row.attributes)?.selectedByUser === false || isExploratoryOfferingRecord(row) ||
-        (item.coreDigest && offeringCoreDigest({ ...row, companyId: icp.companyId }) !== item.coreDigest)) throw mismatch();
-    selected.set(normalized, row.name);
-  }
+  const selected = await loadConfirmedIcpProducts(tx, workspaceId, icp);
+  if (!selected) throw mismatch();
   // A frozen plan is allowed to narrow an explicit selection. A legacy or
   // unscoped job cannot turn a search term into a confirmed seller product.
   if (products.length && selected.size) {

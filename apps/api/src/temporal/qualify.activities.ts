@@ -508,7 +508,7 @@ export function createQualifyActivities(deps: {
                 attributes: c.attributes as Record<string, unknown> | null,
                 status: c.status,
                 contacts: mapContactsForScoring(c.contacts),
-                companyContactPoints: reachableCompanyContactPoints(c.companyContactPoints, suppressions, c).map(
+                companyContactPoints: reachableCompanyContactPoints(c.companyContactPoints, suppressions, c, channelsByCompany.get(c.id)).map(
                   (p) => ({ kind: p.kind, status: p.status }),
                 ),
                 companyContactChannels: reachableChannelsForCompany(channelsByCompany, c, suppressions),

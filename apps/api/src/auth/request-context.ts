@@ -4,6 +4,7 @@ import type { DiscoveryV3TaskClaim } from './discovery-v3-admission-contract';
 /** Resolved from the external platform's token on every authenticated request. */
 export interface RequestContext {
   userId: string;
+  tokenId?: string;
   workspaceId: string;
   roles: string[];
   scopes?: readonly AuthorizationScope[];

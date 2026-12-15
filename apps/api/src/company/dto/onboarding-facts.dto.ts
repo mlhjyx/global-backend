@@ -3,6 +3,8 @@ import {
   ArrayMaxSize,
   IsArray,
   IsEmail,
+  IsInt,
+  Min,
   IsOptional,
   IsString,
   Length,
@@ -19,6 +21,12 @@ import { MAX_ONBOARDING_PRODUCTS } from './create-company.dto';
  * 避免理解回填稍后覆盖客户选择。本端点只写卖家事实，零模型调用，不消费 Grant。
  */
 export class OnboardingFactsDto {
+  @ApiPropertyOptional({ minimum: 1, description: '读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。' })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  expectedVersion?: number;
+
   @ApiPropertyOptional({ minLength: 1, maxLength: 200, description: '企业名称' })
   @IsOptional()
   @IsString()
