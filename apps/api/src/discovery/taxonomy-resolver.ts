@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
+import { withTaskTimeoutSignal } from '../execution-limits/model-timeout';
 import { getTask } from '../ai-tasks/task-registry';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -424,7 +425,7 @@ export class TaxonomyResolver {
     const request = this.naicsRefineRequest(product);
     if (!request) return null;
     const result = await this.executeModelTask<{ code: string | null }>(
-      request,
+      { ...request, signal: withTaskTimeoutSignal(undefined, getTask(request.task)?.timeoutMs) },
       opts.workspaceId,
       opts.runId,
       opts.correlationId,

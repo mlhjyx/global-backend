@@ -375,12 +375,12 @@
       "cacheable": false,
       "registeredOnly": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "deepseek-flash"
       ]
     },
     "taxonomy.refine_naics": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "65e4496b051caba126d158d93138134344801151789328503b7d74eacb747831",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "c47a23a4763c48858caf1fdbdf7edd88a5eb44ee2a62872d462e587c64b6bde9",
       "promptSources": [
         "apps/api/src/ai-tasks/taxonomy-naics-refine.ts",
         "apps/api/src/discovery/naics-2022-reference.ts",
@@ -391,14 +391,19 @@
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 90000,
+      "primaryAttemptTimeoutMs": 60000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_TAXONOMY_NAICS_REFINE_MODEL"
+        "MODEL_TAXONOMY_NAICS_REFINE_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
-      "registeredOnly": false
+      "registeredOnly": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-sol"
+      ]
     },
     "discovery.quick_judge": {
       "promptVersion": "prompt-v3",
@@ -562,11 +567,13 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 18000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 32000,
+      "primaryAttemptTimeoutMs": 18000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_RETRIEVAL_MODEL"
+        "MODEL_RETRIEVAL_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
       "promptSources": [
@@ -577,7 +584,10 @@
       ],
       "routeTier": "dedicated",
       "registeredOnly": false,
-      "promptTemplateHash": "cccd443902ddadf964ab2a88ffdf6027247a21367d019e22c70fbd63a2affc71"
+      "promptTemplateHash": "cccd443902ddadf964ab2a88ffdf6027247a21367d019e22c70fbd63a2affc71",
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     "contact.read_image": {
       "promptVersion": "prompt-v1",
@@ -595,7 +605,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "gpt-6-luna"
       ],
       "promptTemplateHash": "fadd9ed4d3630b7d8ce9424f54d8bba6796bc0c3f06821a6dd22197b460783a3",
       "promptSources": [
@@ -720,7 +730,7 @@
       "route": "vision",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [
-        "gemini-3.8-flash"
+        "gpt-6-luna"
       ],
       "envOverrides": [
         "SELLER_DOCUMENTS_VISION_MODEL",
@@ -862,7 +872,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "deepseek-flash"
       ]
     },
     {
@@ -889,7 +899,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "deepseek-flash"
       ]
     },
     {
@@ -916,7 +926,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "deepseek-flash"
       ]
     },
     {
@@ -943,7 +953,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "deepseek-flash"
       ]
     },
     {
@@ -1631,7 +1641,7 @@
       "route": "vision",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [
-        "gemini-3.8-flash"
+        "gpt-6-luna"
       ],
       "envOverrides": [
         "SELLER_DOCUMENTS_VISION_MODEL",
@@ -1808,18 +1818,23 @@
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_TAXONOMY_NAICS_REFINE_MODEL"
+        "MODEL_TAXONOMY_NAICS_REFINE_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "reasoningEffort": null,
-      "timeoutMs": 60000,
-      "primaryAttemptTimeoutMs": null,
-      "promptVersion": "prompt-v1",
+      "timeoutMs": 90000,
+      "primaryAttemptTimeoutMs": 60000,
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料"
       ],
       "cacheable": false,
-      "timingNotes": "白名单默认为空即关闭。当前租户通路走工作空间预算旁路，没有持久回执、Domain ACK 与 maxCostCents 拦截；去重由本空间 execution_operation 承担：同一 ICP 同一请求成功一次后复用，在途不重发，失败或结果不明最多共 3 次。行业与别名只走确定性路径，不触发 taxonomy.normalize 等其他任务。外部意图定时任务固定 allowLlm=false，只读别名与已确认计划，不调用模型。不接受替身模型，跨通道兜底对本任务硬关闭。",
-      "cacheNotes": "不开模型结果缓存（cacheable=false），不写平台 TermAlias。原始码与映射结果记在本空间 execution_operation（resultSchema naics-refine-call/v1，不含产品原文）供同一 ICP 同一请求复用，复用时按当前平台节点重算最长现存祖先；计划首条查询的 naics_refinement 记 ICP 编号与版本、产品摘要、方法指纹、来源、行业子树、原始码与平台码；跨空间不共享。"
+      "timingNotes": "白名单默认为空即关闭。当前租户通路走工作空间预算旁路，没有持久回执、Domain ACK 与 maxCostCents 拦截；去重由本空间 execution_operation 承担：同一 ICP 同一请求成功一次后复用，在途不重发，失败或结果不明最多共 3 次。行业与别名只走确定性路径，不触发 taxonomy.normalize 等其他任务。外部意图定时任务固定 allowLlm=false，只读别名与已确认计划，不调用模型。不接受替身模型，仅启用跨通道时允许默认主模型转 gpt-6.2-sol。",
+      "cacheNotes": "不开模型结果缓存（cacheable=false），不写平台 TermAlias。原始码与映射结果记在本空间 execution_operation（resultSchema naics-refine-call/v1，不含产品原文）供同一 ICP 同一请求复用，复用时按当前平台节点重算最长现存祖先；计划首条查询的 naics_refinement 记 ICP 编号与版本、产品摘要、方法指纹、来源、行业子树、原始码与平台码；跨空间不共享。",
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-sol"
+      ]
     },
     {
       "id": 49,
@@ -1968,13 +1983,18 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 18000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 32000,
+      "primaryAttemptTimeoutMs": 18000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_RETRIEVAL_MODEL"
+        "MODEL_RETRIEVAL_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "id": 55,
@@ -1991,13 +2011,18 @@
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
-      "timeoutMs": 18000,
-      "primaryAttemptTimeoutMs": null,
+      "timeoutMs": 32000,
+      "primaryAttemptTimeoutMs": 18000,
       "envOverrides": [
         "MODEL_ACQUISITION_TASK_MODELS",
-        "MODEL_RETRIEVAL_MODEL"
+        "MODEL_RETRIEVAL_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "deepseek-flash"
+      ]
     },
     {
       "promptVersion": "prompt-v1",
@@ -2015,7 +2040,7 @@
       ],
       "cacheable": false,
       "sourceFallbackModelsWhenEnabled": [
-        "gemini-3.8-flash"
+        "gpt-6-luna"
       ],
       "id": 56,
       "taskId": "contact.read_image",
@@ -2027,7 +2052,7 @@
         "联系方式小图",
         "个人数据"
       ],
-      "timingNotes": "单图总限 15 秒，启用跨通道备用时主用失败可转 gemini-3.8-flash，单家公司总限 25 秒。"
+      "timingNotes": "单图总限 15 秒，启用跨通道备用时主用失败可转 gpt-6-luna，单家公司总限 25 秒。"
     }
   ]
 }
