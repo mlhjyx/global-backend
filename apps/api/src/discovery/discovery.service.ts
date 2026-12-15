@@ -1,3 +1,4 @@
+import { reviewImageContact } from './image-contact-review';
 import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
 import { readCanonicalContactMethods } from './published-number-detail';
 import { claimPublishedNumber, type PublishedNumberTarget } from './published-number-claim';
@@ -435,6 +436,10 @@ export class DiscoveryService {
         ...detail,
       };
     }, { isolationLevel: 'RepeatableRead' });
+  }
+
+  reviewImageContact(ctx: RequestContext, leadId: string, body: unknown) {
+    return this.prisma.withWorkspace(ctx.workspaceId, tx => reviewImageContact(tx, ctx, leadId, body));
   }
 
   assignPublishedNumberContact(ctx: RequestContext, companyId: string, numberId: string, target: PublishedNumberTarget) {

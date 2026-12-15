@@ -75,6 +75,7 @@ type SuppressionRow = WorkspaceSuppressionFact;
  */
 
 export interface StoredCompanyContactChannel {
+  readonly id?: string;
   readonly companyId?: string;
   readonly channel: string;
   readonly value: string;
@@ -101,6 +102,7 @@ export interface StoredCompanyContactChannel {
 }
 
 export interface LeadPackageCompanyChannel {
+  readonly imageReviewId?: string;
   readonly channel: CompanyContactChannelKind;
   readonly value: string;
   readonly email_type: string | null;
@@ -178,6 +180,7 @@ export const NOT_SUPPRESSED_UNIFIED_STATUS: UnifiedContactSuppression = Object.f
 });
 
 export interface UnifiedContactMethod extends Partial<typeof PENDING_IMAGE_REVIEW> {
+  readonly imageReviewId?: string;
   readonly scope: 'PERSON' | 'COMPANY';
   readonly companyId: string;
   readonly companyName: string;
@@ -223,6 +226,7 @@ export interface UnifiedContactMethodCompanyInput {
 }
 
 export interface UnifiedContactMethodPointInput {
+  readonly id?: string;
   readonly pageLocation?: string | null;
   readonly type: string;
   readonly value: string;
@@ -999,6 +1003,7 @@ export function filterReachableCompanyChannels(
     out.push(
       Object.freeze({
         channel: row.channel,
+        ...(row.id && row.acquisitionMethod === 'image_ocr_verified' ? { imageReviewId: row.id } : {}),
         value,
         email_type: row.emailType ?? null,
         phone_type: phoneType,
@@ -1243,6 +1248,7 @@ export async function loadCompanyContactChannels(
   const rows = await delegate.findMany({
     where: { companyId: { in: [...companyIds] }, ...(includeInvalid ? {} : { status: { not: 'INVALID' } }) },
     select: {
+      id: true,
       companyId: true,
       channel: true,
       value: true,
@@ -1466,6 +1472,7 @@ export function buildUnifiedCompanyContactMethods(input: {
     out.push(
       Object.freeze({
         scope: 'COMPANY' as const,
+        ...(ch.imageReviewId ? { imageReviewId: ch.imageReviewId } : {}),
         ...(isPendingImageContact(ch) ? PENDING_IMAGE_REVIEW : {}),
         companyId: input.company.id,
         companyName: input.company.name,
@@ -1566,6 +1573,8 @@ export function buildUnifiedCompanyContactMethods(input: {
       personEntries.push(
         Object.freeze({
           scope: 'PERSON' as const,
+          ...(point.type === 'email' && point.pageLocation === 'image_ocr' && point.id &&
+            verificationState !== 'INVALID' ? { imageReviewId: point.id } : {}),
           ...(isPendingImageContact(point) ? PENDING_IMAGE_REVIEW : {}),
           companyId: input.company.id,
           companyName: input.company.name,

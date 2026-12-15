@@ -75,6 +75,7 @@ export const COMPANY_CHANNEL_ITEM_SCHEMA = {
       enum: [...CONTACT_OUTREACH_MODES],
     },
     suppression: CHANNEL_SUPPRESSION_STATUS_SCHEMA,
+    imageReviewId: { type: 'string', format: 'uuid', description: '图片渠道复核目标 ID，须同时指定线索及类型' },
     review: { type: 'string', enum: ['PENDING'] },
     review_reason: { type: 'string', enum: ['IMAGE_OCR'] },
     source: { type: 'string', enum: ['image_ocr'] },
@@ -94,6 +95,7 @@ export const SOCIAL_PROFILE_ITEM_SCHEMA = {
 } as const;
 
 const IMAGE_REVIEW_PROPERTIES = {
+  imageReviewId: COMPANY_CHANNEL_ITEM_SCHEMA.properties.imageReviewId,
   review: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review,
   review_reason: COMPANY_CHANNEL_ITEM_SCHEMA.properties.review_reason,
   source: COMPANY_CHANNEL_ITEM_SCHEMA.properties.source,

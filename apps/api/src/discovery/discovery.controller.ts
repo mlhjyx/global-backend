@@ -1,3 +1,4 @@
+import { AllowImageContactReview, REVIEW_KINDS, REVIEW_BASES } from '../auth/image-contact-review';
 import { parsePublishedNumberTarget } from './published-number-claim';
 import {
   Body,
@@ -672,6 +673,33 @@ export class DiscoveryController {
   @ApiEnvelope(CANONICAL_COMPANY_DETAIL_SCHEMA)
   async getCompany(@Ctx() ctx: RequestContext, @Param('id', ParseUUIDPipe) id: string) {
     return envelope(await this.discovery.getCanonicalCompany(ctx, id));
+  }
+
+  @Post('leads/:leadId/image-contacts/review')
+  @RequireScopes('acquisition:write')
+  @AllowImageContactReview()
+  @HttpCode(200)
+  @ApiOperation({ summary: '人工核对本线索公司的图片联系方式，不调用外部验真服务',
+    description: '成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。' })
+  @ApiBody({ schema: {
+    type: 'object', additionalProperties: false, required: ['targetId', 'kind', 'decision', 'expectedStatus', 'basis'],
+    properties: {
+      targetId: { type: 'string', format: 'uuid' },
+      kind: { type: 'string', enum: [...REVIEW_KINDS] },
+      decision: { type: 'string', enum: ['VALID', 'INVALID'] },
+      expectedStatus: { type: 'string', enum: ['PENDING', 'VALID'] },
+      basis: { type: 'string', enum: [...REVIEW_BASES] },
+    },
+  } })
+  @ApiEnvelope({ type: 'object', required: ['status', 'changed'], properties: {
+    status: { type: 'string', enum: ['VALID', 'INVALID'] }, changed: { type: 'boolean' },
+  } })
+  @ApiResponse({ status: 400, description: '复核依据或操作无效' })
+  @ApiResponse({ status: 403, description: '缺少负责人授权或管理权限' })
+  @ApiResponse({ status: 404, description: '线索或同公司图片渠道不存在' })
+  @ApiResponse({ status: 409, description: '渠道状态已变化，请刷新' })
+  reviewImageContact(@Ctx() ctx: RequestContext, @Param('leadId', ParseUUIDPipe) leadId: string, @Body() body: unknown) {
+    return this.discovery.reviewImageContact(ctx, leadId, body).then(result => envelope(result));
   }
 
   @Post('canonical-companies/:id/published-numbers/:numberId/assign-contact')

@@ -1,3 +1,4 @@
+import { IMAGE_CONTACT_REVIEW_ROUTE } from './image-contact-review';
 import { candidateWorkspaceAllowed } from '../runtime/development-candidate';
 import {
   CanActivate,
@@ -50,6 +51,10 @@ export class AuthGuard implements CanActivate {
         !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(DNC_READ_SCOPE))) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to DNC checks' } });
     }
+    if (verified.imageContactReview &&
+        (req.method !== 'POST' || Reflect.getMetadata(IMAGE_CONTACT_REVIEW_ROUTE, context.getHandler()) !== true)) {
+      throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to image contact review' } });
+    }
     if (verified.discoveryV3Task &&
         (req.method !== 'POST' || Reflect.getMetadata(DISCOVERY_TASK_CLAIM_ROUTE, context.getHandler()) !== true)) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to discovery execution' } });
@@ -74,6 +79,7 @@ export class AuthGuard implements CanActivate {
       roles,
       scopes: this.rolesToScopes.resolve(roles),
       ...(verified.outreachOutcomeService ? { outreachOutcomeService: true } : {}),
+      ...(verified.imageContactReview ? { imageContactReview: verified.imageContactReview } : {}),
       ...(verified.discoveryV3Task ? { discoveryV3Task: verified.discoveryV3Task } : {}),
     });
     return true;

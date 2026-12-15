@@ -1,3 +1,4 @@
+import { parseAssignedImageReview } from './image-contact-review';
 import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
 import { authVerificationUnavailable, TokenVerifier } from './token-verifier';
@@ -171,6 +172,18 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
+      if (payload.imageContactReview !== undefined) {
+        const { iat, exp } = payload;
+        const now = Math.floor(Date.now() / 1000);
+        if (signingAlgorithm !== 'RS256' || roles.length !== 1 || roles[0] !== 'saas-member' ||
+            claim !== undefined || payload.service_kind !== undefined ||
+            typeof iat !== 'number' || typeof exp !== 'number' ||
+            !Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
+            iat > now + this.clockSkewS || exp <= now || exp <= iat || exp - iat > 60) {
+          throw new Error('invalid image review identity');
+        }
+        return { userId, workspaceId, roles, imageContactReview: parseAssignedImageReview(payload.imageContactReview, userId) };
+      }
       if (roles.includes(DNC_READER_ROLE) || payload.service_kind === 'outreach_send') {
         const { iat, exp } = payload;
         if (roles.length !== 1 || roles[0] !== DNC_READER_ROLE || payload.service_kind !== 'outreach_send' ||
