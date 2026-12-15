@@ -211,27 +211,40 @@ export async function materializeRawCompanies(
           prior.attributes,
         )
       : true;
-    const regionChanged = Boolean(
-      prior &&
-        typeof rec.region === 'string' &&
-        rec.region !== prior.region,
-    );
-    // 后到的源只补缺，不覆盖已有国别/行业/规模/营收
+    const observedAt = raw.fetchedAt ?? raw.createdAt ?? new Date();
+    // 更新已有非空值前，要求同一来源确实提供过当前值，且新证据更晚。不同来源仍只补缺。
+    const changes = [
+      ['region', prior?.region, rec.region],
+      ['industry', prior?.industry, rec.industry],
+      ['employee_count', prior?.employeeCount, rec.employeeCount],
+    ] as const;
+    const conflicts = changes.filter(([field, current, next]) =>
+      current != null && next != null && current !== next && sanitizeStoredCompanyFieldEvidence(field, next) !== undefined);
+    const latest = prior && conflicts.length ? await tx.fieldEvidence.findMany({
+      where: { workspaceId: args.workspaceId, entityType: 'company', entityId: prior.id,
+        field: { in: conflicts.map(([field]) => field) } },
+      orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }], distinct: ['field'],
+      select: { field: true, providerKey: true, value: true, fetchedAt: true },
+    }) : [];
+    const canRefresh = (field: string) => conflicts.some(([key, current]) => key === field &&
+      latest.some(e => e.field === key && e.value === current && e.providerKey === raw.providerKey &&
+        e.fetchedAt < observedAt));
+    const regionChanged = Boolean(prior && typeof rec.region === 'string' &&
+      (!prior.region || canRefresh('region')));
     const domainBackfilled = (raw.providerKey === 'directory' || identity.dedupeKey.startsWith('directory:')) &&
       prior && !prior.domain && rec.domain;
     const countryBackfilled = Boolean(
       prior && !prior.country && typeof resolvedCountry === 'string',
     );
     const industryBackfilled = Boolean(
-      prior && !prior.industry && typeof rec.industry === 'string',
+      prior && (!prior.industry || canRefresh('industry')) && typeof rec.industry === 'string',
     );
     const employeeCountBackfilled = Boolean(
-      prior && prior.employeeCount == null && typeof rec.employeeCount === 'number',
+      prior && (prior.employeeCount == null || canRefresh('employee_count')) && typeof rec.employeeCount === 'number',
     );
     const revenueUsdBackfilled = Boolean(
       prior && prior.revenueUsd == null && typeof rec.revenueUsd === 'number',
     );
-    const observedAt = raw.fetchedAt ?? raw.createdAt ?? new Date();
     const canonicalChanged =
       !prior ||
       attributesChanged ||
@@ -502,6 +515,7 @@ export async function materializeRawCompanies(
           value: governedValue as Prisma.InputJsonValue,
           providerKey: raw.providerKey,
           rawRecordId: raw.id,
+          fetchedAt: observedAt,
           license: resolveEvidenceLicense(rec.license, raw.providerKey), // §8.5：记录声明许可优先（TED CC BY 4.0），否则回退不变
           allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
         },
