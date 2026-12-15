@@ -1,3 +1,4 @@
+import { hasDepartureSignal } from '../discovery/contact-provenance';
 import {
   BadRequestException,
   ConflictException,
@@ -305,10 +306,10 @@ export class OutreachDncService {
           contactId: binding.contactId, contact: { workspaceId, companyId: binding.companyId,
             company: { workspaceId, status: { not: 'SUPPRESSED' } } },
         },
-        select: { value: true, contact: { select: { title: true, department: true,
+        select: { value: true, contact: { select: { affiliationStatus: true, title: true, department: true,
           company: { select: { name: true, domain: true } } } } },
       });
-      if (!point || canonicalizeSuppressionValue('email', point.value) !== canonical ||
+      if (!point || hasDepartureSignal(point.contact.affiliationStatus) || canonicalizeSuppressionValue('email', point.value) !== canonical ||
           (binding.title && normalize(binding.title) !== normalize(point.contact.title)) ||
           (binding.department && normalize(binding.department) !== normalize(point.contact.department))) return false;
       const rules = await tx.suppressionRecord.findMany({

@@ -52,7 +52,8 @@ export interface PersonResolveHit {
     | 'name_title_missing'
     | 'name_same_page'
     | 'name_same_run'
-    | 'website_departure_downgrade';
+    | 'website_departure_downgrade'
+    | 'website_before_departure';
 }
 
 function exactMatchRuleForChannel(type: PersonalContactPointType): PersonResolveHit['matchRule'] {
@@ -812,14 +813,16 @@ export function resolveWebsiteDepartureDowngradeTarget(
   input: Pick<
     SameCompanyNamedResolveInput,
     'people' | 'fullName' | 'title' | 'pageBinding' | 'channels' | 'registryValues' | 'sourcePages'
-  >,
+  > & { observedAt: Date | null },
 ): PersonResolveHit | null {
   const binding = input.pageBinding;
   if (!binding || input.channels.length > 0) return null;
   const isDowngrade =
     binding.status === 'FORMER_SUSPECTED' ||
     (binding.status === 'PENDING_VERIFY' && binding.reason === 'other_employer');
-  if (!isDowngrade) return null;
+  // A late, channel-free staff page may describe the same employment before departure.
+  // Require a unique name and equivalent title. Never infer a return to work from it.
+  if (!isDowngrade && (binding.status !== 'CURRENT' || !input.observedAt)) return null;
 
   const incomingNormName = normalizePersonName(input.fullName);
   if (!incomingNormName || !hasSufficientNameForNameOnlyMerge(input.fullName)) return null;
@@ -863,6 +866,14 @@ export function resolveWebsiteDepartureDowngradeTarget(
     const pendingEmailMatch =
       pendingEmails.length > 0 && pendingEmails.some((pe) => existingEmails.includes(pe));
     const existingTitle = cleanDiscoveredContactTitle(person.title, person.fullName) ?? null;
+    if (!isDowngrade) {
+      if (exactMatches.length === 1 && person.affiliationStatus === 'FORMER_SUSPECTED' &&
+          input.observedAt && person.lastSeenAt && input.observedAt < person.lastSeenAt &&
+          existingTitle && strippedIncomingTitle && areTitlesEquivalent(existingTitle, strippedIncomingTitle)) {
+        return { contactId: person.id, matchRule: 'website_before_departure' };
+      }
+      continue;
+    }
     const compatibleTitle =
       !existingTitle ||
       !strippedIncomingTitle ||

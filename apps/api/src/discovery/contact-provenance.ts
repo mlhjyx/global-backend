@@ -127,6 +127,11 @@ export function isContactAffiliationStatus(value: unknown): value is ContactAffi
   return typeof value === 'string' && AFFILIATION_STATUS_SET.has(value);
 }
 
+// 已核实的是地址本身，离职证据出现后不能再用它代表原公司。保留历史记录供复核。
+export function hasDepartureSignal(status: string | null | undefined): boolean {
+  return status === 'FORMER_SUSPECTED';
+}
+
 export function isContactRoleStatus(value: unknown): value is ContactRoleStatus {
   return typeof value === 'string' && ROLE_STATUS_SET.has(value);
 }
@@ -442,6 +447,10 @@ export function resolveContactProvenance(
     affiliationStatus = 'CURRENT';
   } else {
     affiliationStatus = undefined;
+  }
+
+  if (hasDepartureSignal(affiliationStatus) && roleStatus === 'CONFIRMED') {
+    roleStatus = 'CONTEXT_INFERRED';
   }
 
   const titleSourceMethod = hasTitle
