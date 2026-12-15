@@ -59,7 +59,7 @@ import {
   type PrefilterCompany,
   type QuickVerdict,
 } from '../discovery/run2/quick-scan';
-import { appendRunEvent } from '../discovery/run2/run-events';
+import { appendRunEvent, type RunEventInput } from '../discovery/run2/run-events';
 import { ExecutionControlError } from '../execution-budget/execution-control-error';
 import { BudgetExceededError, BudgetOperationReplayError } from '../tools/budget-store';
 
@@ -170,6 +170,9 @@ export function createRun2Activities(deps: {
           decision: prefilterCompany(rules, company as PrefilterCompany, { strictSizeGate }),
         }));
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          // Do not hold the event sequence lock while acquiring the next job.
+          const events: RunEventInput[] = [];
+          const rejected: Parameters<typeof rejectProvisionalLeadOnPrefilter>[1][] = [];
           for (const { company, decision } of decisions) {
             await tx.discoveryCompanyJob.upsert({
               where: {
@@ -191,13 +194,13 @@ export function createRun2Activities(deps: {
               candidates += 1;
             } else {
               prefilteredOut += 1;
-              await rejectProvisionalLeadOnPrefilter(tx, {
+              rejected.push({
                 workspaceId: args.workspaceId,
                 icpId: args.icpId,
                 companyId: company.id,
                 verdict: decision.verdict,
               });
-              await appendRunEvent(tx as never, {
+              events.push({
                 workspaceId: args.workspaceId,
                 runId: args.runId,
                 type: 'company_done',
@@ -209,6 +212,10 @@ export function createRun2Activities(deps: {
               });
             }
           }
+          // A scoring page takes lead locks in canonical company order.
+          rejected.sort((a, b) => a.companyId.localeCompare(b.companyId));
+          for (const decision of rejected) await rejectProvisionalLeadOnPrefilter(tx, decision);
+          for (const event of events) await appendRunEvent(tx as never, event);
         });
       }
 
@@ -357,6 +364,8 @@ export function createRun2Activities(deps: {
         outcomes: Map<string, QuickOutcome>,
       ): Promise<void> => {
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          // Do not hold the event sequence lock while acquiring the next job.
+          const events: RunEventInput[] = [];
           for (const { job, company } of batch) {
             const outcome = outcomes.get(company.id);
             if (!outcome) {
@@ -367,7 +376,7 @@ export function createRun2Activities(deps: {
                 where: { id: job.id },
                 data: { attempts: { increment: 1 }, lastErrorCode: failureCode },
               });
-              await appendRunEvent(tx as never, {
+              events.push({
                 workspaceId: args.workspaceId,
                 runId: args.runId,
                 level: 'warn',
@@ -401,7 +410,7 @@ export function createRun2Activities(deps: {
                   finishedAt: new Date(),
                 },
               });
-              await appendRunEvent(tx as never, {
+              events.push({
                 workspaceId: args.workspaceId,
                 runId: args.runId,
                 type: 'company_done',
@@ -431,7 +440,7 @@ export function createRun2Activities(deps: {
                 finishedAt: new Date(),
               },
             });
-            await appendRunEvent(tx as never, {
+            events.push({
               workspaceId: args.workspaceId,
               runId: args.runId,
               type: 'company_done',
@@ -447,6 +456,7 @@ export function createRun2Activities(deps: {
               },
             });
           }
+          for (const event of events) await appendRunEvent(tx as never, event);
         });
       };
 

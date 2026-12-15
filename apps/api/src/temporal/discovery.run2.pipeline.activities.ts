@@ -242,6 +242,9 @@ export function createRun2PipelineActivities(deps: {
             where: { id: job.id },
             data: { stage: 'skipped', lastErrorCode: args.errorCode, finishedAt: new Date() },
           });
+        }
+        // Keep every job update ahead of the sequence lock, including cancellation.
+        for (const job of jobs) {
           await appendRunEvent(tx as never, {
             workspaceId: args.workspaceId,
             runId: args.runId,
