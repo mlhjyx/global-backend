@@ -177,7 +177,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PREFIXED_OFFERING_ID_RE =
   /^offering:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const PROFILE_PRODUCT_CLAIM_RE = /^主营产品\/服务[：:]\s*(.+)$/u;
+export const PROFILE_PRODUCT_CLAIM_RE = /^主营产品\/服务[：:]\s*(.+)$/u;
 const MODEL_TOKEN_RE = /\b(?:[A-Z]{1,6}[-_]\d{2,6}[A-Z0-9-]*|[A-Z]{2,6}\d{2,6}[A-Z0-9-]*)\b/giu;
 
 const COMPANY_WIDE_CLAIM_TYPES = new Set([
