@@ -31,6 +31,8 @@ import {
   loadPublishedNumberSummaries,
   type PublishedNumberSummary,
 } from '../discovery/published-number-summary';
+import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
+import { isBuyerContact, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   buildChannelSuppressionLookup,
@@ -56,6 +58,9 @@ interface Company {
   contactDiscoveryAttemptedAt: Date | null;
 }
 type PersonalPoint = {
+  alsoCompanyHotline?: boolean;
+  sourceType?: string | null;
+  verificationMethod?: string | null;
   type: string;
   value: string;
   status: string;
@@ -66,7 +71,7 @@ type PersonalPoint = {
   pageLocation?: string | null;
   verificationState: string;
 };
-type Contact = { id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
+type Contact = BuyerRoleEvidence & { id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
 type CompanyPoint = { kind: string; value: string; status: string };
 interface LeadChannelView {
   contactPoints: CompanyPoint[];
@@ -79,7 +84,9 @@ interface LeadChannelView {
   projection: ReturnType<typeof companyChannelDelivery>;
   hasCompanyWrittenChannel: boolean | null;
   hasNamedContactEmail: boolean | null;
-  summary: LeadChannelSummary & { published_number_summary?: PublishedNumberSummary };
+  summary: LeadChannelSummary & {
+    actionabilityTier: 'direct_person' | 'verified_procurement' | 'other';
+    published_number_summary?: PublishedNumberSummary };
 }
 
 type Suppression = WorkspaceSuppressionFact;
@@ -111,6 +118,20 @@ export async function loadLeadChannelViews(
   if (!companies.length) return new Map();
   const companyIds = companies.map((c) => c.id);
   const channels = await loadCompanyContactChannels(tx, companyIds, true);
+  // A supplier-looking URL or a department inbox alone proves no inbound purchasing route.
+  const procurement = new Set<string>();
+  const evidence = await tx.fieldEvidence.findMany({
+    where: { workspaceId, entityType: 'company', entityId: { in: companyIds }, field: 'company.procurement_entries' },
+    select: { entityId: true, sourceUrl: true, value: true },
+  });
+  for (const row of evidence) {
+    const entry = row.value;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !row.sourceUrl ||
+        (entry.supplier_access !== 'new_supplier' && entry.supplier_access !== 'purchasing_contact')) continue;
+    const channel = entry.kind === 'department_email' ? 'email' : entry.kind === 'procurement_form' ? 'form_url' :
+      entry.kind === 'supplier_portal' ? 'supplier_portal' : null;
+    if (channel) procurement.add(JSON.stringify([row.entityId, row.sourceUrl, channel, entry.value]));
+  }
   const points = await tx.companyContactPoint.findMany({
     where: { companyId: { in: companyIds } },
     select: {
@@ -133,6 +154,10 @@ export async function loadLeadChannelViews(
         companyId: true,
         fullName: true,
         title: true,
+        affiliationStatus: true,
+        roleStatus: true,
+        department: true,
+        buyingRole: true,
         contactPoints: {
           where: { type: { in: ['phone', 'email', 'whatsapp'] } },
           select: {
@@ -140,6 +165,7 @@ export async function loadLeadChannelViews(
             value: true,
             status: true,
             emailType: true,
+            alsoCompanyHotline: true,
             phoneType: true,
             phoneExt: true,
             rawLabel: true,
@@ -151,6 +177,7 @@ export async function loadLeadChannelViews(
         },
       },
     }));
+  const pendingNames = canReadPersonal ? await loadEmailDerivedNamePendingContactIds(tx, contacts.map(c => c.id)) : new Set<string>();
   const holds = await tx.sanctionsScreeningResult.findMany({
     where: {
       canonicalCompanyId: { in: companyIds },
@@ -445,7 +472,19 @@ export async function loadLeadChannelViews(
           : blocked || observed || persons.length
             ? false
             : null;
+      const direct = canReadPersonal && permittedPersons.some(person => !pendingNames.has(person.id) && isBuyerContact(person) &&
+        person.contactPoints.some(point => {
+          if (!['VALID', 'UNVERIFIED'].includes(point.status) || point.verificationState === 'INVALID' || isPendingImageContact(point) ||
+            point.sourceType === 'pattern_guess' || point.verificationMethod === 'pattern_guess') return false;
+          if (point.type === 'phone') return !point.alsoCompanyHotline && point.pageLocation === 'person_card' &&
+            !lookupChannelSuppression('phone', point.value).suppressed;
+          return point.emailType === 'personal' && personPoints.includes(point) &&
+            !isCompanyMailbox(point.value.toLowerCase()) && !companyEmails.has(point.value.toLowerCase());
+        }));
+      const purchasing = reachableCompanyChannels.some(c => ['VALID', 'UNVERIFIED'].includes(c.status) && c.review !== 'PENDING' &&
+        c.review_reason !== 'IMAGE_OCR' && procurement.has(JSON.stringify([company.id, c.source_url, c.channel, c.value])));
       const summary: LeadChannelView['summary'] = {
+        actionabilityTier: direct ? 'direct_person' : purchasing ? 'verified_procurement' : 'other',
         emails: reachableCompanyChannels
           .filter((c) => c.channel === 'email')
           .slice(0, 3)
@@ -465,7 +504,7 @@ export async function loadLeadChannelViews(
           ]),
         ].slice(0, 2),
         socials: reachableSocialProfiles.slice(0, 6).map(({ platform, url }) => ({ platform, url })),
-        decisionMakerCount: permittedPersons.length,
+        decisionMakerCount: permittedPersons.filter(isBuyerContact).length,
         verifiedEmailCount:
           reachableCompanyChannels.filter((c) => c.channel === 'email' && c.status === 'VALID').length +
           personPoints.filter((p) => p.status === 'VALID').length,

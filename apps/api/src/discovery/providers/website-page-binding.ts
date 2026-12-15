@@ -1,3 +1,4 @@
+import { isBuyerContact } from '../../enrichment/buyer-contact';
 import { createHash } from 'node:crypto';
 import { findPhoneNumbersInText } from 'libphonenumber-js/max';
 import { cleanEmail } from '../../acquisition/clean';
@@ -71,7 +72,7 @@ type Person = Pick<
   | 'sourcePublishedAt'
   | 'pageBinding'
 > & {
-  /** Model-direct structured extraction payload from `contact.find_decision_makers` (prompt-v2). */
+  /** Model-direct structured extraction payload from `contact.find_decision_makers` (prompt-v3). */
   modelSource?: ExtractedPerson;
 };
 
@@ -250,7 +251,7 @@ function isPersonalSocialOrImUrl(rawUrl: string): boolean {
 
 /**
  * Deterministic verification of company-level procurement entries & page update date
- * extracted by the decision-maker model (`prompt-v2`).
+ * extracted by the decision-maker model (`prompt-v3`).
  *
  * Personal data red line (Blocking 3): company entries are persisted as plaintext `green`/`amber`
  * evidence and MUST NEVER contain person names, personal emails, phone numbers, or personal
@@ -404,11 +405,12 @@ export function verifyWebsiteCompanyEntries(
       });
       const cleanPurpose = sanitizeCompanyText(rawPurpose, true);
       const cleanQuote = sanitizeCompanyText(quote, true);
-      if (cleanPurpose) {
+      if (entry.supplier_access === 'purchasing_contact' && cleanQuote?.toLowerCase().includes(cleaned)) {
         addUniqueCompanyEvidence(outputs.companyEvidence, {
           kind,
           value: cleaned,
-          purpose: cleanPurpose,
+          supplierAccess: 'purchasing_contact',
+          ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
           ...(cleanQuote ? { quote: cleanQuote } : {}),
           sourceUrl,
           ...(verifiedPageUpdatedAt ? { pageUpdatedAt: verifiedPageUpdatedAt } : {}),
@@ -443,8 +445,12 @@ export function verifyWebsiteCompanyEntries(
 
     const verifiedHref = resolveVerifiedPageHref(rawValue);
     if (kind === 'supplier_portal' || kind === 'procurement_form') {
+      const access = entry.supplier_access;
+      if (access !== 'new_supplier' && !(kind === 'procurement_form' && access === 'purchasing_contact')) continue;
+      // A quote from a different link on the same page cannot verify this destination.
+      if (!verifiedHref || !quote?.includes(verifiedHref) || /\.pdf$/iu.test(new URL(verifiedHref).pathname)) continue;
       // URL-only procurement channels: MUST be a real non-personal https href present on the page.
-      if (!verifiedHref || !verifiedHref.startsWith('https://') || verifiedHref.length < 8) continue;
+      if (!verifiedHref.startsWith('https://') || verifiedHref.length < 8) continue;
       if (kind === 'supplier_portal' && /[#\s]/u.test(verifiedHref)) continue;
       if (kind === 'procurement_form' && /[?#\s]/u.test(verifiedHref)) continue;
       addUniqueCompanyChannel(outputs.companyChannels, {
@@ -459,6 +465,7 @@ export function verifyWebsiteCompanyEntries(
       addUniqueCompanyEvidence(outputs.companyEvidence, {
         kind,
         value: verifiedHref,
+        supplierAccess: access,
         ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
         ...(cleanQuote ? { quote: cleanQuote } : {}),
         sourceUrl,
@@ -731,7 +738,7 @@ export function bindWebsitePeople<T extends Person>(
     const ms = p.modelSource;
     const isModelDirect = !statutory && Boolean(ms?.employment_status);
 
-    // ── Path 1: Model-Direct Deterministic Verification (prompt-v2, zero historical word lists) ──
+    // ── Path 1: Model-Direct Deterministic Verification (prompt-v3, zero historical word lists) ──
     if (isModelDirect && ms) {
       const empStatus = ms.employment_status ?? 'unknown';
       const empQuote = ms.employment_quote?.trim() || ms.evidence?.trim() || '';
@@ -1325,7 +1332,7 @@ export function bindWebsitePeople<T extends Person>(
         additionalPoints: verifiedAdditionalPoints.length ? verifiedAdditionalPoints : undefined,
         ...(!current
           ? { isTargetRole: false, department: undefined, seniority: undefined, buyingRole: undefined }
-          : {}),
+          : { isTargetRole: isBuyerContact({ ...p, affiliationStatus, roleStatus, isTargetRole: ms.is_target_role }) }),
         ...(published ? { sourcePublishedAt: published } : {}),
         pageBinding: {
           digest,

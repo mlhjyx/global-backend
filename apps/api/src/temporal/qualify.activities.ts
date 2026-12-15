@@ -948,6 +948,10 @@ export type QualifyActivities = ReturnType<typeof createQualifyActivities>;
 
 function mapContactsForScoring(
   contacts: ReadonlyArray<{
+    affiliationStatus: string | null;
+    roleStatus: string;
+    department: string | null;
+    buyingRole: string | null;
     title: string | null;
     seniority: string | null;
     contactPoints: ReadonlyArray<{
@@ -961,6 +965,10 @@ function mapContactsForScoring(
   }>,
 ) {
   return contacts.map((ct) => ({
+    affiliationStatus: ct.affiliationStatus,
+    roleStatus: ct.roleStatus,
+    department: ct.department,
+    buyingRole: ct.buyingRole,
     title: ct.title,
     seniority: ct.seniority,
     contactPoints: ct.contactPoints.map((p) => ({

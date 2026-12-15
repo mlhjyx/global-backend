@@ -984,7 +984,7 @@ export class DecisionMakerProvider {
             ? 'CONFIRMED'
             : 'CONTEXT_INFERRED';
       const agrees = !outcomeCard?.title || normEvalName(outcomeCard.title) === normEvalName(p.title ?? '');
-      const effectiveTargetRole = (agrees && Boolean(p.is_target_role)) || deterministicRole.isTargetRole;
+      const effectiveTargetRole = agrees ? (p.is_target_role ?? deterministicRole.isTargetRole) : deterministicRole.isTargetRole;
       const effectiveBuyingRole = (agrees && p.buying_role) || deterministicRole.buyingRole;
       const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
       const effectiveDepartment = (agrees && p.department) || deterministicRole.department || undefined;
@@ -1806,7 +1806,7 @@ export class DecisionMakerProvider {
         ...(p.linkedin ? { linkedin: p.linkedin } : {}),
         ...(p.xing ? { xing: p.xing } : {}),
         ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
-        buyingRole: p.buyingRole,
+        buyingRole: p.isTargetRole ? p.buyingRole : 'unknown',
         isTargetRole: p.isTargetRole,
         personalData: p.personalData,
         sourcePage: p.sourcePage,

@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
 import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
+import { normalizeCountryValue } from '../company-normalization';
 import { hasTargetMarketEvidence, targetCountryCodes, type BuyerCountryEvidence,
   type CompanyLocationEvidence } from './qualification-evidence';
 import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
@@ -452,6 +453,12 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
     if ([...registration, ...operating].some(country => targets.includes(country))) return audited;
     return channelWeak(audited, '已知法人登记或经营在目标市场之外，未核实其在目标市场有经营主体。');
   }
+  // A search-source country or an untyped locations[] mention can describe an export
+  // destination. Only verified local operations above resolve a conflicting domicile.
+  const domicile = [p.country, candidate.rawEvidence?.country]
+    .map(country => country ? normalizeCountryValue(country) : null)
+    .find(country => country && !targets.includes(country));
+  if (domicile) return channelWeak(audited, `公司所在国 ${domicile} 与目标市场不符，未核实当地经营主体。`);
   const company = { name: p.legalName ?? '', domain: p.domain, country: candidate.rawEvidence?.country ?? p.country };
   if (!candidate.marketNeedsVerification && hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
   return channelWeak(audited, '缺少目标国家的注册或经营证据。');

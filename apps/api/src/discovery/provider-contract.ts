@@ -192,6 +192,7 @@ export interface WebsitePersonEvidenceDetails {
 }
 
 export interface CompanyProcurementEvidenceInput {
+  readonly supplierAccess?: 'new_supplier' | 'purchasing_contact';
   readonly kind:
     | 'supplier_portal'
     | 'procurement_form'

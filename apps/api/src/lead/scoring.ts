@@ -1,3 +1,4 @@
+import { isBuyerContact, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import {
   REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET,
@@ -42,7 +43,7 @@ export interface CompanyForScoring {
   revenueUsd: number | null;
   attributes: Record<string, unknown> | null;
   status: string; // NEW | ENRICHED | SUPPRESSED
-  contacts: {
+  contacts: Array<BuyerRoleEvidence & {
     title: string | null;
     seniority: string | null;
     contactPoints: {
@@ -54,7 +55,7 @@ export interface CompanyForScoring {
       verificationMethod?: string | null;
       outreachMode?: ContactOutreachMode | null;
     }[];
-  }[];
+  }>;
   /**
    * 公司级联系路径（BI-14 `company_contact_point`，#630）：调用方（qualify.activities）已按
    * status ∈ VALID/UNVERIFIED 读取并在读时做禁联过滤；这里再按 kind 与 status 兜底。
@@ -287,6 +288,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
     ? 1
     : 0;
   const points = company.contacts
+    .filter(isBuyerContact)
     .flatMap((c) => c.contactPoints)
     .filter(
       (p) =>
@@ -306,7 +308,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const publishedReachability = (company.publishedNumberSummary?.hotline_count ?? 0) > 0 ? 0.35 : 0;
   const reachability = Math.max(companyReachability, personalReachability, publishedReachability);
   if (reachability === publishedReachability && publishedReachability > 0) notes.push('仅公布热线');
-  if (reachability === 0) notes.push('无可达联系方式（公司级联系路径与个人联系点皆无）');
+  if (reachability === 0) notes.push('未找到可达公司渠道或对口的现任联系人');
 
   const engagement = 0; // 触达/互动未上线
 
