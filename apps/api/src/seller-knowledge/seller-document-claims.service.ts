@@ -84,15 +84,161 @@ const AUTOMATED_TEXT_DRAFT_CONFIDENCE_CAP = 0.95;
 const MODEL_GENERATED_PROVENANCE_RE =
   /:via=(?:model_verified|vision_transcribed|ocr_transcribed|rule)(?::|$)/u;
 
+/**
+ * B1-12 视觉读图直出结构化待审正式上线时间点（UTC）。
+ * 生产库只读核对显示：全部 9 份旧 PDF（10 个修订批次、共 152 条旧链路待审）均创建于 2026-11-27 至 2026-12-11，
+ * 且同文档同修订均为 0.20s–6.85s 内连续批量写入（相邻最大间隔 0.66s，每批 4–19 条）。
+ */
+export const B1_12_LEGACY_DRAFT_CUTOFF = new Date('2026-12-15T02:30:00Z');
+/** 旧链路管线批量写入判据：从该修订最早一条匹配记录起的总时间窗（15 秒，覆盖生产最大 6.85 秒并留约 2.2 倍余量）。 */
+export const LEGACY_PIPELINE_BATCH_WINDOW_MS = 15_000;
+/** 旧链路管线连续写入判据：相邻两条记录的最大时间间隔（3 秒，覆盖生产最大 0.66 秒，排除短暂停顿后的手写摘录）。 */
+export const LEGACY_PIPELINE_MAX_STEP_GAP_MS = 3_000;
+/** 旧链路管线批量写入所需的最小记录数（不少于 2 条；单条或判不准的一律保留）。 */
+export const LEGACY_PIPELINE_MIN_BATCH_SIZE = 2;
+
+export interface RetiredSupersededDraftsResult {
+  readonly totalRetiredCount: number;
+  readonly modelRetiredCount: number;
+  readonly legacyRetiredCount: number;
+}
+
+export interface RetireSupersededScope {
+  /** 整份文档所有页是否全部读取成功且无失败/跳过/未读尾页；仅全部成功且新修订有有效产出时允许整份作废。 */
+  readonly allPagesSucceeded: boolean;
+  /** 当 allPagesSucceeded 为 false 时，本轮确认读取成功且已有新修订覆盖的页码集合；仅作废页码明确落在此集合内的旧待审。 */
+  readonly coveredPages?: readonly number[];
+}
+
 /** 区分模型/管线自动生成的文档草稿与用户手写摘录草稿（:via=manual）；重解析只作废前者。 */
 export function isModelGeneratedDocumentEvidenceUrl(sourceUrl: string | null | undefined): boolean {
   return typeof sourceUrl === 'string' && MODEL_GENERATED_PROVENANCE_RE.test(sourceUrl);
 }
 
+function hasAnyViaProvenanceTag(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.includes(':via=');
+}
+
 /**
- * 重解析生成新版待审时，在同一事务内（或新草稿全部写入成功后）仅作废旧版模型生成的 NEEDS_REVIEW 草稿：
- * - 不碰已批准事实（APPROVED）、不碰用户手写摘录草稿（:via=manual）；
- * - 不自动关闭任何未决知识冲突（KnowledgeConflict 保持 OPEN，避免解除已批准事实的冲突暂停）。
+ * 从文档证据 URI 解析单一确定的页码（`:p<数字>`）。
+ * - 若含 `:refs=`（跨多块/可能跨页合并）或缺少 `:p<数字>`，返回 null（视为页码无法确定，部分页失败时保守保留）。
+ */
+export function parseSinglePageFromDocumentProvenanceUri(
+  uri: string | null | undefined,
+): number | null {
+  if (typeof uri !== 'string' || !uri.startsWith('seller-document:')) return null;
+  const hashIdx = uri.indexOf('#');
+  if (hashIdx < 0) return null;
+  let pageNumber: number | null = null;
+  for (const part of uri.slice(hashIdx + 1).split(':')) {
+    if (part.startsWith('refs=')) return null;
+    if (/^p\d+$/u.test(part)) {
+      const parsed = Number.parseInt(part.slice(1), 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 1) pageNumber = parsed;
+    }
+  }
+  return pageNumber;
+}
+
+/**
+ * 单条结构特征判定：检查是否为 B1-12 上线前旧链路可能由自动管线写入的待审候选。
+ * 必须配合 `selectLegacyPipelineBatchClaimIds` 的「同文档同修订管线批量写入窗口」共同使用，绝不单凭缺标记作废：
+ * - 状态为 NEEDS_REVIEW 且 verifiedBy 为空；
+ * - evidence.sourceUrl 严格为 null（Docling 时代旧管线恒写 null，天然排除 `:via=manual` 及一切新版/自定义 URL）；
+ * - knowledge_source.uri 严格等于旧格式 `seller-document:<docId>#rev<parseRevision>:chunk<chunkSeq>`；
+ * - originKey 不含 `:via=`；
+ * - requesterId 等于管线默认请求者（`document.uploadedBy || workspaceId`，天然排除其他成员手写摘录）；
+ * - createdAt 严格早于 B1_12_LEGACY_DRAFT_CUTOFF（2026-12-15T02:30:00Z）。
+ */
+export function isLegacyPreB112DocumentDraft(input: {
+  readonly documentId: string;
+  readonly parseRevision: number;
+  readonly chunkSeq: number;
+  readonly originKey: string | null | undefined;
+  readonly evidenceSourceUrl: string | null | undefined;
+  readonly sourceUri: string | null | undefined;
+  readonly requesterId: string | null | undefined;
+  readonly expectedPipelineRequesterId: string;
+  readonly createdAt: Date;
+  readonly verifiedBy?: string | null | undefined;
+  readonly status?: string | null | undefined;
+}): boolean {
+  if (input.status !== undefined && input.status !== 'NEEDS_REVIEW') return false;
+  if (input.verifiedBy !== undefined && input.verifiedBy !== null) return false;
+  if (input.evidenceSourceUrl !== null) return false;
+  const expectedLegacyUri = `seller-document:${input.documentId}#rev${input.parseRevision}:chunk${input.chunkSeq}`;
+  if (input.sourceUri !== expectedLegacyUri) return false;
+  if (hasAnyViaProvenanceTag(input.originKey)) return false;
+  if (input.requesterId !== input.expectedPipelineRequesterId) return false;
+  return input.createdAt.getTime() < B1_12_LEGACY_DRAFT_CUTOFF.getTime();
+}
+
+/**
+ * 旧链路管线批量写入筛选器（按 parseRevision 分组）：
+ * - 取该修订最早一条结构匹配记录作为起点 t0；
+ * - 连续纳入满足 `createdAt - t0 <= 15s` 且相邻间隔 `<= 3s` 的初始突发批；
+ * - 仅当该突发批条数 >= 2 时才判定为旧链路自动批量待审，其余（单条、或停顿后再手写的记录）一律保留。
+ */
+export function selectLegacyPipelineBatchClaimIds(
+  candidates: ReadonlyArray<{
+    readonly claimId: string;
+    readonly parseRevision: number;
+    readonly createdAt: Date;
+  }>,
+): Set<string> {
+  const byRevision = new Map<number, Array<{ readonly claimId: string; readonly createdAtMs: number }>>();
+  for (const item of candidates) {
+    let list = byRevision.get(item.parseRevision);
+    if (!list) {
+      list = [];
+      byRevision.set(item.parseRevision, list);
+    }
+    list.push({ claimId: item.claimId, createdAtMs: item.createdAt.getTime() });
+  }
+  const matched = new Set<string>();
+  for (const list of byRevision.values()) {
+    list.sort((a, b) => a.createdAtMs - b.createdAtMs || a.claimId.localeCompare(b.claimId));
+    if (list.length < LEGACY_PIPELINE_MIN_BATCH_SIZE) continue;
+    const t0 = list[0]!.createdAtMs;
+    const burst: string[] = [list[0]!.claimId];
+    for (let i = 1; i < list.length; i += 1) {
+      const cur = list[i]!.createdAtMs;
+      const prev = list[i - 1]!.createdAtMs;
+      if (cur - t0 > LEGACY_PIPELINE_BATCH_WINDOW_MS || cur - prev > LEGACY_PIPELINE_MAX_STEP_GAP_MS) {
+        break;
+      }
+      burst.push(list[i]!.claimId);
+    }
+    if (burst.length >= LEGACY_PIPELINE_MIN_BATCH_SIZE) {
+      for (const id of burst) matched.add(id);
+    }
+  }
+  return matched;
+}
+
+/** 生成重解析作废旧待审的可读提示；含升级前旧版遗留待审时分开注明条数。 */
+export function formatRetiredDraftNotice(
+  retiredDraftCount: number,
+  legacyRetiredDraftCount = 0,
+): string | null {
+  if (!Number.isSafeInteger(retiredDraftCount) || retiredDraftCount <= 0) return null;
+  const legacyCount =
+    Number.isSafeInteger(legacyRetiredDraftCount) && legacyRetiredDraftCount > 0
+      ? Math.min(legacyRetiredDraftCount, retiredDraftCount)
+      : 0;
+  if (legacyCount > 0) {
+    return `重新解析后 ${retiredDraftCount} 条旧待审已由新结果替换，其中 ${legacyCount} 条为升级前旧版待审`;
+  }
+  return `重新解析后 ${retiredDraftCount} 条旧待审已由新结果替换`;
+}
+
+/**
+ * 整份重解析生成有效新版待审时，在同一事务内（或新草稿全部写入成功后）作废旧版未审草稿：
+ * - 新版模型待审（evidence.sourceUrl 含 :via=model_verified|vision_transcribed|ocr_transcribed|rule）；
+ * - 升级前旧链路批量自动待审（满足 `isLegacyPreB112DocumentDraft` 结构特征且落在同修订 15s/3s 连续突发批且 >= 2 条）；
+ * - 当 `scope.allPagesSucceeded` 为 false（部分页失败）时，对新旧两类统一只作废页码可唯一确定且落在 `scope.coveredPages` 内的旧待审，
+ *   页码无法确定或所在页失败的一律保留；
+ * - 绝不碰已批准事实（APPROVED）、绝不碰用户手写摘录草稿（:via=manual 与旧版非批量手写）、不自动关闭未决知识冲突（KnowledgeConflict 保持 OPEN）。
  */
 export async function retireSupersededModelDraftsInTransaction(
   tx: Prisma.TransactionClient,
@@ -100,7 +246,21 @@ export async function retireSupersededModelDraftsInTransaction(
   companyId: string,
   documentId: string,
   newParseRevision: number,
-): Promise<number> {
+  scope: RetireSupersededScope = { allPagesSucceeded: true },
+): Promise<RetiredSupersededDraftsResult> {
+  const coveredPageSet = scope.allPagesSucceeded
+    ? null
+    : new Set((scope.coveredPages ?? []).filter((p) => Number.isSafeInteger(p) && p >= 1));
+  if (coveredPageSet !== null && coveredPageSet.size === 0) {
+    return { totalRetiredCount: 0, modelRetiredCount: 0, legacyRetiredCount: 0 };
+  }
+
+  const doc = await tx.sellerDocument.findFirst({
+    where: { id: documentId, workspaceId, companyId },
+    select: { uploadedBy: true },
+  });
+  const expectedPipelineRequesterId = doc?.uploadedBy?.trim() || workspaceId;
+
   const staleRefs = await tx.claimDocumentEvidence.findMany({
     where: {
       workspaceId,
@@ -111,31 +271,123 @@ export async function retireSupersededModelDraftsInTransaction(
     },
     select: {
       claimId: true,
+      parseRevision: true,
+      chunkSeq: true,
+      requesterId: true,
       evidence: { select: { sourceUrl: true } },
+      claim: {
+        select: {
+          originKey: true,
+          createdAt: true,
+          status: true,
+          verifiedBy: true,
+          source: { select: { uri: true } },
+        },
+      },
     },
   });
-  const modelClaimIds = [
-    ...new Set(
-      staleRefs
-        .filter((ref) => isModelGeneratedDocumentEvidenceUrl(ref.evidence?.sourceUrl))
-        .map((ref) => ref.claimId),
-    ),
-  ];
-  if (modelClaimIds.length === 0) return 0;
-  const retired = await tx.claim.updateMany({
-    where: {
-      id: { in: modelClaimIds },
-      workspaceId,
-      companyId,
-      status: 'NEEDS_REVIEW',
-      verifiedBy: null,
-    },
-    data: {
-      status: 'EXPIRED',
-      version: { increment: 1 },
-    },
-  });
-  return retired.count;
+
+  const pageAllowedByScope = (ref: (typeof staleRefs)[number]): boolean => {
+    if (coveredPageSet === null) return true;
+    const page =
+      parseSinglePageFromDocumentProvenanceUri(ref.evidence?.sourceUrl) ??
+      parseSinglePageFromDocumentProvenanceUri(ref.claim?.source?.uri);
+    return page !== null && coveredPageSet.has(page);
+  };
+
+  const modelClaimIdSet = new Set<string>();
+  const legacyShapeCandidates: Array<{
+    readonly claimId: string;
+    readonly parseRevision: number;
+    readonly createdAt: Date;
+    readonly ref: (typeof staleRefs)[number];
+  }> = [];
+
+  for (const ref of staleRefs) {
+    if (isModelGeneratedDocumentEvidenceUrl(ref.evidence?.sourceUrl)) {
+      if (pageAllowedByScope(ref)) {
+        modelClaimIdSet.add(ref.claimId);
+      }
+      continue;
+    }
+    if (
+      ref.claim &&
+      isLegacyPreB112DocumentDraft({
+        documentId,
+        parseRevision: ref.parseRevision,
+        chunkSeq: ref.chunkSeq,
+        originKey: ref.claim.originKey,
+        evidenceSourceUrl: ref.evidence?.sourceUrl ?? null,
+        sourceUri: ref.claim.source?.uri ?? null,
+        requesterId: ref.requesterId,
+        expectedPipelineRequesterId,
+        createdAt: ref.claim.createdAt,
+        verifiedBy: ref.claim.verifiedBy,
+        status: ref.claim.status,
+      })
+    ) {
+      legacyShapeCandidates.push({
+        claimId: ref.claimId,
+        parseRevision: ref.parseRevision,
+        createdAt: ref.claim.createdAt,
+        ref,
+      });
+    }
+  }
+
+  const legacyBatchIds = selectLegacyPipelineBatchClaimIds(legacyShapeCandidates);
+  const legacyClaimIdSet = new Set<string>();
+  for (const item of legacyShapeCandidates) {
+    if (legacyBatchIds.has(item.claimId) && !modelClaimIdSet.has(item.claimId) && pageAllowedByScope(item.ref)) {
+      legacyClaimIdSet.add(item.claimId);
+    }
+  }
+
+  const modelClaimIds = [...modelClaimIdSet];
+  const legacyClaimIds = [...legacyClaimIdSet];
+  if (modelClaimIds.length === 0 && legacyClaimIds.length === 0) {
+    return { totalRetiredCount: 0, modelRetiredCount: 0, legacyRetiredCount: 0 };
+  }
+  let modelRetiredCount = 0;
+  if (modelClaimIds.length > 0) {
+    const retiredModel = await tx.claim.updateMany({
+      where: {
+        id: { in: modelClaimIds },
+        workspaceId,
+        companyId,
+        status: 'NEEDS_REVIEW',
+        verifiedBy: null,
+      },
+      data: {
+        status: 'EXPIRED',
+        version: { increment: 1 },
+      },
+    });
+    modelRetiredCount = retiredModel.count;
+  }
+  let legacyRetiredCount = 0;
+  if (legacyClaimIds.length > 0) {
+    const retiredLegacy = await tx.claim.updateMany({
+      where: {
+        id: { in: legacyClaimIds },
+        workspaceId,
+        companyId,
+        status: 'NEEDS_REVIEW',
+        verifiedBy: null,
+        createdAt: { lt: B1_12_LEGACY_DRAFT_CUTOFF },
+      },
+      data: {
+        status: 'EXPIRED',
+        version: { increment: 1 },
+      },
+    });
+    legacyRetiredCount = retiredLegacy.count;
+  }
+  return {
+    totalRetiredCount: modelRetiredCount + legacyRetiredCount,
+    modelRetiredCount,
+    legacyRetiredCount,
+  };
 }
 
 function buildDocumentEvidenceProvenanceUri(args: {
@@ -746,23 +998,22 @@ export class SellerDocumentClaimsService {
     companyId: string,
     documentId: string,
     draftSpecs: readonly CatalogDraftSpec[],
-    options?: { retireSupersededBeforeRevision?: number },
+    options?: {
+      retireSupersededBeforeRevision?: number;
+      retireScope?: RetireSupersededScope;
+    },
   ) {
     const retireBefore = options?.retireSupersededBeforeRevision;
+    // 新修订没有任何有效待审输入（如整份只返回 topic 或全部页失败）时，绝不作废任何旧待审。
     if (draftSpecs.length === 0) {
-      let retiredDraftCount = 0;
-      if (typeof retireBefore === 'number' && Number.isSafeInteger(retireBefore) && retireBefore > 1) {
-        retiredDraftCount = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-          retireSupersededModelDraftsInTransaction(tx, ctx.workspaceId, companyId, documentId, retireBefore),
-        );
-      }
       return {
         documentId,
         parseRevision: 0,
         foldedDuplicatesCount: 0,
         coveredPages: [] as number[],
         drafts: [] as Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>>,
-        retiredDraftCount,
+        retiredDraftCount: 0,
+        legacyRetiredDraftCount: 0,
       };
     }
     const seqs = [...new Set(draftSpecs.map((d) => d.chunkSeq).filter((s) => Number.isSafeInteger(s) && s >= 0))];
@@ -808,7 +1059,14 @@ export class SellerDocumentClaimsService {
               },
             ],
           },
-          select: { type: true, statement: true },
+          select: {
+            type: true,
+            statement: true,
+            status: true,
+            documentClaimEvidence: {
+              select: { documentId: true, parseRevision: true },
+            },
+          },
         });
 
         const chunkBySeq = new Map(
@@ -818,18 +1076,43 @@ export class SellerDocumentClaimsService {
         const dedupKey = (claim: { type: string; statement: string }) =>
           claim.type + ':' + documentFactKey(claim.statement);
         const seen = new Set(prior.map(dedupKey));
+        const currentDocReplacementKeys = new Set<string>();
+        let existingCurrentRevDraftCount = 0;
+        for (const p of prior) {
+          const isCurrentRevOnDoc = p.documentClaimEvidence.some(
+            (e) => e.documentId === documentId && e.parseRevision === document.parseRevision,
+          );
+          const isApprovedOnDoc =
+            p.status === 'APPROVED' && p.documentClaimEvidence.some((e) => e.documentId === documentId);
+          if (isCurrentRevOnDoc && p.status === 'NEEDS_REVIEW') {
+            existingCurrentRevDraftCount += 1;
+          }
+          if (isCurrentRevOnDoc || isApprovedOnDoc) {
+            currentDocReplacementKeys.add(dedupKey(p));
+          }
+        }
+
         const created: Array<Awaited<ReturnType<SellerDocumentClaimsService['createDraft']>>> = [];
         const coveredPagesSet = new Set<number>();
+        const effectiveOutputPages = new Set<number>();
+        let effectiveOutputCount = 0;
         let duplicates = 0;
 
         for (const spec of draftSpecs) {
           if (spec.type === 'manual_spot_check') continue;
+          const chunk = chunkBySeq.get(spec.chunkSeq);
           const k = dedupKey(spec);
           if (seen.has(k)) {
             duplicates += 1;
+            if (chunk && currentDocReplacementKeys.has(k)) {
+              effectiveOutputCount += 1;
+              if (Number.isSafeInteger(spec.pageNumber) && spec.pageNumber >= 1) {
+                effectiveOutputPages.add(spec.pageNumber);
+              }
+              for (const p of spec.pages) effectiveOutputPages.add(p);
+            }
             continue;
           }
-          const chunk = chunkBySeq.get(spec.chunkSeq);
           if (!chunk) continue;
           let chunkTextHash = chunkHashes.get(chunk.seq);
           if (!chunkTextHash) {
@@ -872,17 +1155,49 @@ export class SellerDocumentClaimsService {
               },
             ),
           );
-          for (const p of spec.pages) coveredPagesSet.add(p);
+          effectiveOutputCount += 1;
+          if (Number.isSafeInteger(spec.pageNumber) && spec.pageNumber >= 1) {
+            effectiveOutputPages.add(spec.pageNumber);
+          }
+          for (const p of spec.pages) {
+            coveredPagesSet.add(p);
+            effectiveOutputPages.add(p);
+          }
         }
 
-        let retiredDraftCount = 0;
-        if (typeof retireBefore === 'number' && Number.isSafeInteger(retireBefore) && retireBefore > 1) {
-          retiredDraftCount = await retireSupersededModelDraftsInTransaction(
+        let retired: RetiredSupersededDraftsResult = {
+          totalRetiredCount: 0,
+          modelRetiredCount: 0,
+          legacyRetiredCount: 0,
+        };
+        const hasEffectiveReplacement = effectiveOutputCount > 0 || existingCurrentRevDraftCount > 0;
+        if (
+          hasEffectiveReplacement &&
+          typeof retireBefore === 'number' &&
+          Number.isSafeInteger(retireBefore) &&
+          retireBefore > 1
+        ) {
+          const requestedScope = options?.retireScope;
+          let effectiveScope: RetireSupersededScope;
+          if (!requestedScope || requestedScope.allPagesSucceeded) {
+            effectiveScope = { allPagesSucceeded: true };
+          } else {
+            const succeededSet = new Set(
+              (requestedScope.coveredPages ?? []).filter((p) => Number.isSafeInteger(p) && p >= 1),
+            );
+            const confirmedPages =
+              effectiveOutputPages.size > 0
+                ? [...effectiveOutputPages].filter((p) => succeededSet.has(p))
+                : [...succeededSet];
+            effectiveScope = { allPagesSucceeded: false, coveredPages: confirmedPages };
+          }
+          retired = await retireSupersededModelDraftsInTransaction(
             tx,
             ctx.workspaceId,
             companyId,
             documentId,
             retireBefore,
+            effectiveScope,
           );
         }
 
@@ -892,7 +1207,8 @@ export class SellerDocumentClaimsService {
           foldedDuplicatesCount: duplicates,
           coveredPages: [...coveredPagesSet].sort((a, b) => a - b),
           drafts: created,
-          retiredDraftCount,
+          retiredDraftCount: retired.totalRetiredCount,
+          legacyRetiredDraftCount: retired.legacyRetiredCount,
         };
       },
       { maxWait: 10_000, timeout: 30_000 },

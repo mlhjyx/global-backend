@@ -52,7 +52,9 @@ import {
 } from './seller-document-ingest-policy';
 import { createSellerDocumentPendingCleanupActivities } from './seller-document-pending-cleanup.activities';
 import {
+  formatRetiredDraftNotice,
   retireSupersededModelDraftsInTransaction,
+  type RetireSupersededScope,
   type SellerDocumentClaimsService,
 } from './seller-document-claims.service';
 import {
@@ -698,9 +700,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
 
     return { archivedCount: keepIdList.length };
   }
-  function formatRetiredDraftNotice(retiredDraftCount: number): string | null {
-    return retiredDraftCount > 0 ? `重新解析后 ${retiredDraftCount} 条旧待审已由新结果替换` : null;
-  }
   async function parseSegment(
     input: SellerDocumentIngestInput,
     key: string,
@@ -1156,7 +1155,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     metrics: Metrics;
     pulse: (stage: string) => void;
     retireSupersededBeforeRevision?: number;
-  }): Promise<Awaited<ReturnType<typeof runPostPublishEnrichment>> & { retiredDraftCount: number }> {
+    retireScope?: RetireSupersededScope;
+  }): Promise<
+    Awaited<ReturnType<typeof runPostPublishEnrichment>> & {
+      retiredDraftCount: number;
+      legacyRetiredDraftCount: number;
+    }
+  > {
     const failedSet = new Set(args.failedPages);
     const extractedPages = [...new Set(args.extractedPages.filter((p) => !failedSet.has(p)))].sort((a, b) => a - b);
     const failedExtractionPages = [...failedSet].sort((a, b) => a - b);
@@ -1165,6 +1170,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     let coveredClaimPages: number[] = [];
     let extractionComplete = failedExtractionPages.length === 0;
     let retiredDraftCount = 0;
+    let legacyRetiredDraftCount = 0;
     const retireBefore = args.retireSupersededBeforeRevision;
 
     if (deps.claims?.createCatalogDrafts && args.drafts.length > 0) {
@@ -1182,7 +1188,10 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           args.input.documentId,
           args.drafts,
           typeof retireBefore === 'number' && retireBefore > 1
-            ? { retireSupersededBeforeRevision: retireBefore }
+            ? {
+                retireSupersededBeforeRevision: retireBefore,
+                ...(args.retireScope ? { retireScope: args.retireScope } : {}),
+              }
             : undefined,
         );
         aiClaimsCount = res.drafts.length;
@@ -1190,17 +1199,22 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         coveredClaimPages = res.coveredPages;
         if (typeof res.retiredDraftCount === 'number') {
           retiredDraftCount = res.retiredDraftCount;
-        } else if (typeof retireBefore === 'number' && retireBefore > 1) {
-          // 兼容未返回 retiredDraftCount 的外部替身：仅在全部新草稿写入成功后作废旧模型草稿。
-          retiredDraftCount = await deps.prisma.withWorkspace(args.input.workspaceId, (tx) =>
+          legacyRetiredDraftCount =
+            typeof res.legacyRetiredDraftCount === 'number' ? res.legacyRetiredDraftCount : 0;
+        } else if (typeof retireBefore === 'number' && retireBefore > 1 && aiClaimsCount > 0) {
+          // 兼容未返回 retiredDraftCount 的外部替身：仅在确有新草稿写入成功后按覆盖范围作废旧版待审。
+          const retired = await deps.prisma.withWorkspace(args.input.workspaceId, (tx) =>
             retireSupersededModelDraftsInTransaction(
               tx,
               args.input.workspaceId,
               args.input.companyId,
               args.input.documentId,
               retireBefore,
+              args.retireScope ?? { allPagesSucceeded: extractionComplete, coveredPages: coveredClaimPages },
             ),
           );
+          retiredDraftCount = retired.totalRetiredCount;
+          legacyRetiredDraftCount = retired.legacyRetiredCount;
         }
       } catch (extractError) {
         extractionComplete = false;
@@ -1212,16 +1226,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       } finally {
         args.metrics.timings.draftWriteMs += Date.now() - writeStarted;
       }
-    } else if (extractionComplete && typeof retireBefore === 'number' && retireBefore > 1) {
-      retiredDraftCount = await deps.prisma.withWorkspace(args.input.workspaceId, (tx) =>
-        retireSupersededModelDraftsInTransaction(
-          tx,
-          args.input.workspaceId,
-          args.input.companyId,
-          args.input.documentId,
-          retireBefore,
-        ),
-      );
     }
 
     return {
@@ -1236,6 +1240,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       foldedDuplicatesCount,
       coveredClaimPages,
       retiredDraftCount,
+      legacyRetiredDraftCount,
     };
   }
   return {
@@ -1527,8 +1532,17 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         leaseToken = undefined;
         const filename = resolveDocumentFilename(input.documentId, row.filename, row.mime);
         const retireBefore = isFinalSegment && published.parseRevision > 1 ? published.parseRevision : undefined;
+        const firstFailedSet = new Set(metrics.failedPages);
+        const firstSucceededPages = (parsed.catalog ?? [])
+          .map((p) => p.page)
+          .filter((p) => !firstFailedSet.has(p));
+        const firstAllPagesSucceeded =
+          !parsed.tailPagesPending &&
+          firstFailedSet.size === 0 &&
+          parsed.parsedPages >= parsed.totalPages;
         let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
         let retiredDraftCount = 0;
+        let legacyRetiredDraftCount = 0;
         if (catalogArtifacts) {
           const catalogEnriched = await persistCatalogDrafts({
             input,
@@ -1540,9 +1554,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             metrics,
             pulse,
             retireSupersededBeforeRevision: retireBefore,
+            ...(retireBefore !== undefined
+              ? { retireScope: { allPagesSucceeded: firstAllPagesSucceeded, coveredPages: firstSucceededPages } }
+              : {}),
           });
           enriched = catalogEnriched;
           retiredDraftCount = catalogEnriched.retiredDraftCount;
+          legacyRetiredDraftCount = catalogEnriched.legacyRetiredDraftCount;
         } else {
           enriched = await runPostPublishEnrichment({
             input,
@@ -1554,29 +1572,39 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             pulse,
             signal,
           });
-          if (enriched.extractionComplete && retireBefore !== undefined) {
-            retiredDraftCount = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+          if (
+            firstAllPagesSucceeded &&
+            enriched.extractionComplete &&
+            enriched.aiClaimsCount > 0 &&
+            retireBefore !== undefined
+          ) {
+            const retired = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
               retireSupersededModelDraftsInTransaction(
                 tx,
                 input.workspaceId,
                 input.companyId,
                 input.documentId,
                 retireBefore,
+                { allPagesSucceeded: true },
               ),
             );
+            retiredDraftCount = retired.totalRetiredCount;
+            legacyRetiredDraftCount = retired.legacyRetiredCount;
           }
         }
         const overallExtractionComplete =
           !parsed.tailPagesPending && !metrics.failedPages.length && enriched.extractionComplete;
-        const retiredDraftNotice = formatRetiredDraftNotice(retiredDraftCount);
+        const retiredDraftNotice = formatRetiredDraftNotice(retiredDraftCount, legacyRetiredDraftCount);
         await updateParsedMeta(input, {
           ...compactMetricsForMeta(metrics),
           elapsedMs: Date.now() - started,
           aiProductsCount: enriched.aiProductsCount,
           ...(enriched.aiClaimsCount > 0 ? { aiClaimsCount: enriched.aiClaimsCount } : {}),
-          ...(retireBefore !== undefined
-            ? { retiredDraftCount, retiredDraftNotice }
-            : {}),
+          ...(retireBefore !== undefined && retiredDraftCount > 0
+            ? { retiredDraftCount, legacyRetiredDraftCount, retiredDraftNotice }
+            : retireBefore !== undefined && overallExtractionComplete
+              ? { retiredDraftCount: 0, legacyRetiredDraftCount: 0, retiredDraftNotice: null }
+              : {}),
           extractionComplete: overallExtractionComplete,
           extractionPending: parsed.tailPagesPending,
           tailParsePartial: !overallExtractionComplete,
@@ -2003,10 +2031,35 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           text: chunk.text,
           meta: chunk.meta,
         }));
+        const prevMeta =
+          !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
+            ? (doc.parsedMeta as Record<string, unknown>)
+            : {};
+        const readNumArray = (v: unknown): number[] =>
+          Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number' && Number.isSafeInteger(x)) : [];
+        const preDraftFailedSet = new Set<number>([
+          ...readNumArray(prevMeta.failedExtractionPages),
+          ...readNumArray(prevMeta.skippedExtractionPages),
+          ...metrics.failedPages,
+        ]);
+        const preDraftSucceededPages = [
+          ...new Set([
+            ...readNumArray(prevMeta.extractedPages),
+            ...(segment.catalog ?? []).map((p) => p.page),
+          ]),
+        ]
+          .filter((p) => !preDraftFailedSet.has(p))
+          .sort((a, b) => a - b);
+        const tailAllPagesSucceeded =
+          !partial &&
+          preDraftFailedSet.size === 0 &&
+          prevMeta.draftFailure !== true &&
+          lastParsedPage >= segment.totalPages;
         const retireBefore =
           isFinalSegment && persistedTail.parseRevision > 1 ? persistedTail.parseRevision : undefined;
         let enriched: Awaited<ReturnType<typeof runPostPublishEnrichment>>;
         let retiredDraftCount = 0;
+        let legacyRetiredDraftCount = 0;
         if (catalogArtifacts) {
           const catalogEnriched = await persistCatalogDrafts({
             input,
@@ -2018,9 +2071,13 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             metrics,
             pulse,
             retireSupersededBeforeRevision: retireBefore,
+            ...(retireBefore !== undefined
+              ? { retireScope: { allPagesSucceeded: tailAllPagesSucceeded, coveredPages: preDraftSucceededPages } }
+              : {}),
           });
           enriched = catalogEnriched;
           retiredDraftCount = catalogEnriched.retiredDraftCount;
+          legacyRetiredDraftCount = catalogEnriched.legacyRetiredDraftCount;
         } else {
           enriched = await runPostPublishEnrichment({
             input,
@@ -2033,26 +2090,28 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
             pulse,
             signal,
           });
-          if (enriched.extractionComplete && retireBefore !== undefined) {
-            retiredDraftCount = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+          if (
+            tailAllPagesSucceeded &&
+            enriched.extractionComplete &&
+            enriched.aiClaimsCount > 0 &&
+            retireBefore !== undefined
+          ) {
+            const retired = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
               retireSupersededModelDraftsInTransaction(
                 tx,
                 input.workspaceId,
                 input.companyId,
                 input.documentId,
                 retireBefore,
+                { allPagesSucceeded: true },
               ),
             );
+            retiredDraftCount = retired.totalRetiredCount;
+            legacyRetiredDraftCount = retired.legacyRetiredCount;
           }
         }
-        const prevMeta =
-          !restart && doc.parsedMeta && typeof doc.parsedMeta === 'object' && !Array.isArray(doc.parsedMeta)
-            ? (doc.parsedMeta as Record<string, unknown>)
-            : {};
         const prevProducts = typeof prevMeta.aiProductsCount === 'number' ? prevMeta.aiProductsCount : 0;
         const prevClaims = typeof prevMeta.aiClaimsCount === 'number' ? prevMeta.aiClaimsCount : 0;
-        const readNumArray = (v: unknown): number[] =>
-          Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number' && Number.isSafeInteger(x)) : [];
         const mergedExtractedPages = [
           ...new Set([...readNumArray(prevMeta.extractedPages), ...enriched.extractedPages]),
         ].sort((a, b) => a - b);
@@ -2076,15 +2135,17 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           enriched.extractionComplete &&
           mergedSkippedPages.length === 0 &&
           mergedFailedPages.length === 0;
-        const retiredDraftNotice = formatRetiredDraftNotice(retiredDraftCount);
+        const retiredDraftNotice = formatRetiredDraftNotice(retiredDraftCount, legacyRetiredDraftCount);
         await updateParsedMeta(input, {
           ...compactMetricsForMeta(metrics),
           elapsedMs: (typeof prevMeta.elapsedMs === 'number' ? prevMeta.elapsedMs : 0) + Date.now() - segmentStarted,
           aiProductsCount: catalogArtifacts ? enriched.aiProductsCount : prevProducts + enriched.aiProductsCount,
           aiClaimsCount: prevClaims + enriched.aiClaimsCount,
-          ...(retireBefore !== undefined && enriched.extractionComplete
-            ? { retiredDraftCount, retiredDraftNotice }
-            : {}),
+          ...(retireBefore !== undefined && retiredDraftCount > 0
+            ? { retiredDraftCount, legacyRetiredDraftCount, retiredDraftNotice }
+            : retireBefore !== undefined && extractionComplete
+              ? { retiredDraftCount: 0, legacyRetiredDraftCount: 0, retiredDraftNotice: null }
+              : {}),
           extractionComplete,
           extractionPending: !isFinalSegment,
           tailParsePartial: !extractionComplete,
