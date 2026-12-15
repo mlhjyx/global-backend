@@ -1,3 +1,4 @@
+import { hasDepartureSignal } from '../discovery/contact-provenance';
 import type { DiscoverySourceRef } from './discovery-source-ref';
 /**
  * LeadQualified 快照 v2（收口③；M2 步 10 升 v2）：decide(accept) 当刻的**事实不可变副本**，
@@ -206,6 +207,7 @@ export interface LeadQualifiedSnapshotInput {
     status: string;
     attributes: unknown;
     contacts: Array<{
+      affiliationStatus: string | null;
       id: string;
       title: string | null;
       seniority: string | null;
@@ -374,7 +376,7 @@ export function qualifiedContactRefs(contacts: LeadQualifiedSnapshotInput['compa
     title: c.title,
     seniority: c.seniority,
     department: c.department,
-    has_verified_contact_point: c.contactPoints.some((p) =>
+    has_verified_contact_point: !hasDepartureSignal(c.affiliationStatus) && c.contactPoints.some((p) =>
       p.status === 'VALID' && !(p.type === 'email' && isPrivacyNoticeMailbox(p.value)),
     ),
     personal_data: true, // 具名决策人 ref 一律 🔴 personalData（即使只带 id+职务）

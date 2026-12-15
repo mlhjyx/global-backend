@@ -1,3 +1,4 @@
+import { hasDepartureSignal } from '../discovery/contact-provenance';
 import { isUsableOutreachEmailPoint } from '../enrichment/buying-committee';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
@@ -438,6 +439,7 @@ export async function loadLeadChannelViews(
         ? []
         : persons.filter(
             (c) =>
+              !hasDepartureSignal(c.affiliationStatus) &&
               !c.contactPoints.some((p) => p.type === 'email' && !permitsEmail(p.value)),
           );
       const personPoints = canReadPersonal
