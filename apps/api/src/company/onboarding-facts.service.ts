@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -29,6 +30,7 @@ type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
  * 可审批的 Claim 草稿。零模型调用、不出网、不消费 Grant。
  *
  * 状态门：DRAFT（尚未发起理解或理解失败后手填）与 REVIEW（预览就绪）可写。
+ * ACTIVE 仅可按读取版本更新产品选择。
  * 理解排队或运行时拒绝，避免回填覆盖客户选择。
  */
 @Injectable()
@@ -48,7 +50,7 @@ export class OnboardingFactsService {
         });
       }
     }
-    return this.prisma.withWorkspace(
+    const result = await this.prisma.withWorkspace(
       ctx.workspaceId,
       async (tx) => {
       // 与理解重试在同一企业行上串行，先锁住再检查档案和出箱。
@@ -59,12 +61,21 @@ export class OnboardingFactsService {
           error: { code: 'NOT_FOUND', message: 'company not found' },
         });
       }
-      if (company.status !== 'DRAFT' && company.status !== 'REVIEW') {
+      const active = company.status === 'ACTIVE';
+      const productsOnly = Array.isArray(dto.products) && Object.entries(dto).every(
+        ([key, value]) => value === undefined || key === 'products' || key === 'expectedVersion',
+      );
+      if (active ? !productsOnly : company.status !== 'DRAFT' && company.status !== 'REVIEW') {
         throw new ConflictException({
           error: {
             code: 'ONBOARDING_FACTS_NOT_ALLOWED',
-            message: `company is ${company.status}; onboarding facts 只写 DRAFT/REVIEW`,
+            message: `company is ${company.status}; 仅 DRAFT/REVIEW 可写完整档案，ACTIVE 只允许更新产品`,
           },
+        });
+      }
+      if ((active || dto.expectedVersion !== undefined) && company.version !== dto.expectedVersion) {
+        throw new ConflictException({
+          error: { code: 'VERSION_CONFLICT', message: '请刷新卖家档案，核对最新产品后再保存' },
         });
       }
       if ((await readUnderstandingState(tx, company)) === 'queued') {
@@ -203,7 +214,24 @@ export class OnboardingFactsService {
             },
           });
         }
-        offeringNames = [...new Set(selectedNames)];
+        offeringNames = [...selectedNameSet];
+        if (active) {
+          // 仅作废由引导生成且仍待审的旧产品声明，保留同文档案证据与已批准事实。
+          const withdrawn = existing.filter(row => !selectedNameSet.has(row.name));
+          const statements = buildProfileClaimDraftSpecs({
+            offeringNames: withdrawn.map(row => row.name),
+          }).map(spec => spec.statement);
+          if (statements.length) {
+            await tx.claim.updateMany({
+              where: {
+                workspaceId: ctx.workspaceId, companyId, status: 'NEEDS_REVIEW', type: 'capability',
+                source: { companyId, ingestKey: `claim-drafts:${companyId}` },
+                statement: { in: statements },
+              },
+              data: { status: 'EXPIRED', version: { increment: 1 } },
+            });
+          }
+        }
       } else {
         offeringNames = activeOnboardingClaimOfferingNames(existing);
       }
@@ -211,8 +239,7 @@ export class OnboardingFactsService {
       // 与 POST /companies 的 P5 逻辑同源：卖家事实 → NEEDS_REVIEW Claim 草稿，
       // 人工审批后才进入 ICP/寻源，不是自动事实。
       const draftSpecs = buildProfileClaimDraftSpecs({
-        industry: updated.industry,
-        targetMarkets: updated.targetMarkets,
+        ...(!active ? { industry: updated.industry, targetMarkets: updated.targetMarkets } : {}),
         offeringNames,
         ...(dto.productDescription !== undefined ? { summary: updated.summary } : {}),
       });
@@ -227,5 +254,13 @@ export class OnboardingFactsService {
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
+    if (dto.products !== undefined) {
+      Logger.log({
+        action: 'company.products.updated', workspaceId: ctx.workspaceId, companyId,
+        actorId: ctx.userId, previousVersion: result.version - 1, version: result.version,
+        submittedCount: dto.products.length,
+      }, OnboardingFactsService.name);
+    }
+    return result;
   }
 }
