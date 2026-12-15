@@ -170,18 +170,6 @@ type CompanyRefreshInput = CustomerCommand & { workspaceId: string; runId: strin
 type CompanyRefreshMarker = 'streamingL2RunId' | 'companyPipelineRunId';
 
 /** 只有本 workspace 可见的 DiscoveryRun 才接受 run 级评分留痕（外键不能拖垮整批评分）。 */
-async function visibleDiscoveryRunId(
-  tx: Prisma.TransactionClient,
-  candidate: string | undefined,
-): Promise<string | null> {
-  if (!candidate) return null;
-  const run = await tx.discoveryRun.findUnique({
-    where: { id: candidate },
-    select: { id: true },
-  });
-  return run?.id ?? null;
-}
-
 /** PR-06b：每批一条不可变评分快照；无 DiscoveryRun 时 no-op，按 batchRef 去重。 */
 async function recordScoredBatch(
   tx: Prisma.TransactionClient,
@@ -304,7 +292,7 @@ export function createQualifyActivities(deps: {
       const attempt = companyId ? undefined : scoringAttempt(args);
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
-      const { icpForScoring, discoveryRunId } = await deps.prisma.withWorkspace(
+      const { icpForScoring, discoveryRunId, fromJobs } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
           const icp = await tx.icpDefinition.findUnique({
@@ -317,7 +305,13 @@ export function createQualifyActivities(deps: {
             icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
               ? (icp.companyAttributes as Record<string, unknown>)
               : {};
-          // 虚假/跨租户 id 视为未提供：不能让 run_event 的外键把整批评分拖垮。
+          const run = args.discoveryRunId ? await tx.discoveryRun.findUnique({
+            where: { id: args.discoveryRunId, workspaceId: args.workspaceId, icpId: args.icpId },
+            select: { id: true, stats: true, companyJobs: { take: 1, select: { id: true } } },
+          }) : null;
+          // 流式任务即使召回为空也不得回退到整个空间。手工重评和没有任务行的旧流程沿用原范围。
+          if (args.discoveryRunId && !run) throw new Error('QUALIFY_RUN_SCOPE_MISMATCH');
+          const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
           return {
             icpForScoring: {
               rules: icp.rules.map(
@@ -334,7 +328,8 @@ export function createQualifyActivities(deps: {
               committeeRoles: icp.roles.map((r) => ({ role: r.role, title: r.title })),
               strictSizeGate: icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true,
             },
-            discoveryRunId: await visibleDiscoveryRunId(tx, args.discoveryRunId),
+            discoveryRunId: run?.id ?? null,
+            fromJobs: !!streaming || !!run?.companyJobs.length,
           };
         },
       );
@@ -365,9 +360,21 @@ export function createQualifyActivities(deps: {
       const needsContactCompanyIds = new Set<string>();
       for (;;) {
         const page = await scoreOnce<ScoredPage>(deps.prisma, args.workspaceId, attempt, batchNo, async (tx) => {
+          // Job rows can outlive a removed company. Page over surviving companies only.
+          const jobs = !companyId && fromJobs && discoveryRunId
+            ? await tx.$queryRaw<Array<{ id: string }>>`
+                SELECT j.canonical_company_id AS id
+                FROM discovery_company_job j
+                JOIN canonical_company c ON c.workspace_id = j.workspace_id AND c.id = j.canonical_company_id
+                WHERE j.workspace_id = ${args.workspaceId}::uuid AND j.run_id = ${discoveryRunId}::uuid
+                  ${cursor ? Prisma.sql`AND j.canonical_company_id > ${cursor}::uuid` : Prisma.empty}
+                ORDER BY j.canonical_company_id LIMIT ${batchSize}`
+            : null;
+          if (jobs?.length === 0) return null;
+          const pageIds = jobs ? { in: jobs.map(job => job.id) } : cursor ? { gt: cursor } : undefined;
           const companies = await tx.canonicalCompany.findMany({
             take: batchSize,
-            ...(companyId ? { where: { id: companyId } } : cursor ? { where: { id: { gt: cursor } } } : {}),
+            where: { id: companyId ?? pageIds },
             orderBy: { id: 'asc' },
             include: {
               contacts: { include: { contactPoints: true } },
