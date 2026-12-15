@@ -6,7 +6,7 @@ import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSal
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
-import { companyCountryEvidence, companyRegistration, companyRegistryCountry, targetCountryCodes } from '../discovery/streaming/qualification-evidence';
+import { companyCountryEvidence, companyRegistration, companyRegistryCountry, inferredBuyerCountry, marketCountry, targetCountryCodes } from '../discovery/streaming/qualification-evidence';
 import { sharedPoolEvidenceScopeForIcp, type SharedPoolEvidenceScope } from '../discovery/shared-pool-evidence';
 import type { Tier2CompanyContext } from '../adapters/crawl-tier2-fallback';
 import {
@@ -186,9 +186,9 @@ export async function lockStreamingL1Write(tx: Prisma.TransactionClient, workspa
   await lockDiscoveryRunRow(tx, workspaceId, runId);
 }
 
-async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
+export async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
   companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source' | 'l1_buyer_prefetch',
-  priority = false, allowFinalizedRetry = false): Promise<boolean> {
+  priority = false, allowFinalizedRetry = false, operationOverride?: 'market'): Promise<boolean> {
   await lockStreamingL1Write(tx, workspaceId, runId);
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
   const allowedStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = allowFinalizedRetry
@@ -200,7 +200,7 @@ async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: 
     where: { workspaceId, runId, type: 'company_entered_stage', payload: { path: ['stage'], equals: stage } },
     select: { payload: true }, take: limit,
   });
-  const sharedProfileLimit = stage === 'l1_buyer_prefetch' && !priority
+  const sharedProfileLimit = stage === 'l1_buyer_prefetch' && !priority && operationOverride !== 'market'
     ? reservations.filter(({ payload }) => isPlainRecord(payload) && payload.operation === 'shared_profile').length >= limit / 2
     : false;
   if (reservations.length >= limit || sharedProfileLimit ||
@@ -208,7 +208,7 @@ async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: 
   await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage',
     payload: { stage, companyId, domain,
       ...(stage === 'l1_buyer_source' ? { operation: 'corporate_control' } : {}),
-      ...(stage === 'l1_buyer_prefetch' ? { operation: priority ? 'priority' : 'shared_profile' } : {}),
+      ...(stage === 'l1_buyer_prefetch' ? { operation: operationOverride ?? (priority ? 'priority' : 'shared_profile') } : {}),
     } });
   return true;
 }
@@ -1050,10 +1050,12 @@ export async function processStreamingL1MicroBatchHelper(
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: { in: allowedRunStatuses } } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       const targets = targetCountryCodes(icp.targetMarkets);
-      const domicile = candidate.verifiedRegistryCountry ?? candidate.profile.country ?? company.country;
+      const domicile = candidate.verifiedRegistryCountry ?? marketCountry(candidate.profile.country) ??
+        marketCountry(company.country) ??
+        inferredBuyerCountry({ domain: candidate.profile.domain, legalName: candidate.profile.legalName ?? company.name });
       const verifyMarket = Boolean(targets.length && (candidate.marketNeedsVerification ||
-        (domicile && !targets.includes(domicile.toUpperCase()))) &&
-        !candidate.locationEvidence?.some(f => targets.includes(f.country)));
+        !domicile || !targets.includes(domicile)) &&
+        !candidate.locationEvidence?.some(f => targets.includes(f.country) && (f.kind === 'registration' || Boolean(f.basis))));
       if ((distributorIcp || verifyMarket) && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
         const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
           !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
@@ -1072,11 +1074,16 @@ export async function processStreamingL1MicroBatchHelper(
             retainedPages: extraction?.buyerPages, verifyLegal,
             reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
               reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source', false, isAsyncRateLimitRetry)),
+            ...(verifyMarket ? {
+              reserveWebsiteFetch: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+                reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
+                  'l1_buyer_prefetch', false, isAsyncRateLimitRetry, 'market')),
+            } : {}),
             terms: qualificationTerms ?? [], mayMatchUrl, early, onProgress,
           })),
         });
         buyerSourceReview = review;
-        if (priority || verifyLegal) {
+        if (distributorIcp && (priority || verifyLegal)) {
           prefetch = deps.prisma.withWorkspace(args.workspaceId, tx =>
             reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
               'l1_buyer_prefetch', priority, isAsyncRateLimitRetry)).then(allowed => {
@@ -1090,7 +1097,7 @@ export async function processStreamingL1MicroBatchHelper(
         searchSales: (usedUrls, productGap) =>
           stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
             navigation, productGap, qualificationTerms)),
-        ...(buyerSourceReview ? { buyerSourceReview, reviewMarketBeforeFit: verifyMarket } : {}),
+        ...(buyerSourceReview ? { buyerSourceReview, reviewMarketAfterQuick: verifyMarket } : {}),
         confirmSalesPage: async proof => {
           const releaseFetch = await fetchGate.acquire();
           try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }

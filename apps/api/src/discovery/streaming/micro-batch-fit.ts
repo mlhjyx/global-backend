@@ -14,10 +14,10 @@ import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
 import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
-import { marketCountry, targetCountryCodes, type BuyerCountryEvidence,
+import { inferredBuyerCountry, marketCountry, targetCountryCodes, type BuyerCountryEvidence,
   type CompanyLocationEvidence } from './qualification-evidence';
 import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
-  supportsIndependentTargetSale, supportsTargetSale, targetsDistributors } from './buyer-qualification';
+  supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
 import { installationChannelEnabled } from '../buyer-segments';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -96,7 +96,7 @@ export interface MicroBatchFitCandidate {
   readonly productSubtypeNeedsVerification?: true;
   readonly buyerCountryEvidence?: readonly BuyerCountryEvidence[];
   readonly verifyBuyerSource?: ReadBuyerSource;
-  readonly reviewMarketBeforeFit?: boolean;
+  readonly reviewMarketAfterQuick?: boolean;
   readonly buyerSourceReview?: Pick<ReturnType<typeof createBuyerSourceReview>, 'finish' | 'completed'>;
   readonly remainingCompanyBudgetMs?: () => number;
   readonly buyerPage?: import('../website-profile/company-overview').CompanyOverviewPage;
@@ -372,9 +372,10 @@ function toFitV3ResultFromFast(item: FastBatchJudgmentItem): FitV3Result {
 
 export function buildStrongFitEvidence(candidate: MicroBatchFitCandidate): FitV3CompanyEvidence {
   const p = candidate.profile;
+  const localSites = (candidate.locationEvidence ?? []).filter(site => site.basis).slice(0, 4)
+    .map(site => [site.country, site.quote, site.url].join(' '));
   const textParts = [
-    ...(candidate.locationEvidence ?? []).filter(site => site.basis).slice(0, 4)
-      .map(site => [site.country, site.quote, site.url].join(' ')),
+    ...localSites,
     p.summary ? `Summary: ${p.summary}` : '',
     p.tradeRole ? `Previously extracted role (may be incomplete): ${p.tradeRole}` : '',
     p.productTags.length > 0 ? `Products: ${p.productTags.join(', ')}` : '',
@@ -385,6 +386,12 @@ export function buildStrongFitEvidence(candidate: MicroBatchFitCandidate): FitV3
   ].filter(Boolean);
   if (candidate.rawEvidence) return {
     ...candidate.rawEvidence,
+    ...(candidate.rawEvidence.pageEvidence && localSites.length ? {
+      pageEvidence: {
+        ...candidate.rawEvidence.pageEvidence,
+        body: [localSites.join('\n'), candidate.rawEvidence.pageEvidence.body].filter(Boolean).join('\n'),
+      },
+    } : {}),
     visibleText: evidenceBlocksEnabled() && candidate.rawEvidence.pageEvidence ? textParts.join('\n') :
       [textParts.join('\n'), candidate.rawEvidence.visibleText].join('\n'),
   };
@@ -454,13 +461,89 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
   }
   if (localBuying || registration.some(country => targets.includes(country))) return audited;
   const known = [p.country, candidate.rawEvidence?.country].map(marketCountry);
-  if (registration.length || known.some(country => country && !targets.includes(country))) {
+  const inferred = !known.some(Boolean)
+    ? inferredBuyerCountry({ domain: p.domain, legalName: p.legalName })
+    : null;
+  const effectiveCountries = inferred ? [inferred] : known;
+  if (registration.length || effectiveCountries.some(country => country && !targets.includes(country))) {
     return channelWeak(audited, '公司所在国与目标市场不符，未核实当地采购或生产主体。仅销售、代表处或仓储不算。');
   }
   // A phone prefix or a bare country in locations[] can be a sales office or
   // export destination. Keep such leads reviewable until the buyer is bound.
-  if (!candidate.marketNeedsVerification && known.some(country => country && targets.includes(country))) return audited;
+  if (!candidate.marketNeedsVerification && effectiveCountries.some(country => country && targets.includes(country))) return audited;
   return channelWeak(audited, '缺少目标国家的注册或经营证据。');
+}
+
+export async function verifySingleCompanyMarketFit(input: {
+  readonly fit: FitV3Result;
+  readonly icp: FitV3IcpContext;
+  readonly workspaceId: string;
+  readonly signal?: AbortSignal;
+  readonly remainingBudgetMs?: () => number;
+  readonly remainingStageMs: number;
+  readonly domain: string | null;
+  readonly legalName: string;
+  readonly country: string | null;
+  readonly evidenceLimit?: EvidenceLimit;
+  readonly marketNeedsVerification?: true;
+  readonly verifiedRegistryCountry?: string;
+  readonly buyerCountryEvidence?: readonly BuyerCountryEvidence[];
+  readonly locationEvidence: readonly CompanyLocationEvidence[];
+  readonly verifyBuyerSource?: ReadBuyerSource;
+  readonly isImportedBuyer?: boolean;
+}): Promise<{ readonly fit: FitV3Result; readonly locationEvidence: readonly CompanyLocationEvidence[] }> {
+  const baseCandidate: MarketFitCandidate = {
+    profile: { domain: input.domain ?? '', legalName: input.legalName, country: input.country },
+    rawEvidence: { country: input.country },
+    evidenceLimit: input.evidenceLimit,
+    marketNeedsVerification: input.marketNeedsVerification,
+    verifiedRegistryCountry: input.verifiedRegistryCountry,
+    buyerCountryEvidence: input.buyerCountryEvidence,
+    locationEvidence: input.locationEvidence,
+  };
+  const initial = enforceFitMarket(input.fit, input.icp, baseCandidate);
+  if (input.fit.verdict !== 'match' || input.evidenceLimit || input.isImportedBuyer || !input.domain || !input.verifyBuyerSource) {
+    return { fit: initial, locationEvidence: input.locationEvidence };
+  }
+  const targets = targetCountryCodes(input.icp.targetMarkets);
+  const domicile = input.verifiedRegistryCountry ?? marketCountry(input.country) ??
+    inferredBuyerCountry({ domain: input.domain, legalName: input.legalName });
+  const verifyMarket = Boolean(
+    targets.length &&
+    (input.marketNeedsVerification || !domicile || !targets.includes(domicile)) &&
+    !input.locationEvidence.some(f => targets.includes(f.country) && (f.kind === 'registration' || Boolean(f.basis))),
+  );
+  if (!verifyMarket) return { fit: initial, locationEvidence: input.locationEvidence };
+  const review = createBuyerSourceReview({
+    workspaceId: input.workspaceId,
+    signal: input.signal,
+    remainingCompanyBudgetMs: input.remainingBudgetMs,
+    read: input.verifyBuyerSource,
+  });
+  try {
+    const buyerSource = await review.finish(input.remainingStageMs);
+    const mergedLocations = [...input.locationEvidence];
+    for (const site of buyerSource.locations ?? []) {
+      if (!mergedLocations.some(f => f.kind === site.kind && f.url === site.url && f.country === site.country)) {
+        mergedLocations.push(site);
+      }
+    }
+    const revised = enforceFitMarket(input.fit, input.icp, { ...baseCandidate, locationEvidence: mergedLocations });
+    return {
+      locationEvidence: mergedLocations,
+      fit: {
+        ...revised,
+        evidenceAudit: {
+          basis: revised.evidenceAudit?.basis ?? 'current_page',
+          citations: revised.evidenceAudit?.citations ?? [],
+          ...revised.evidenceAudit,
+          buyerSource,
+        },
+      },
+    };
+  } finally {
+    review.cancel();
+  }
 }
 
 export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
@@ -571,7 +654,7 @@ export async function runMicroBatchStreamingFit(
     return qualifier ? [application, qualifier] : [application];
   });
   await runBoundedPool(input.candidates.map((base, i) => async () => {
-    let candidate: MicroBatchFitCandidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
+    const candidate: MicroBatchFitCandidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
 
     const entityKey = candidate.profile.entityId || candidate.profile.domain || candidate.companyId;
     const isPeerDomain = hasPeerDomainExclusion(input.icp, candidate.profile.domain);
@@ -606,19 +689,6 @@ export async function runMicroBatchStreamingFit(
       };
       input.streaming?.onCompanyResolved(resolvedByIndex[i]!);
       return;
-    }
-    // A weak market verdict would skip the late buyer-source check. Only
-    // unresolved cross-border candidates need this bounded read before judging.
-    if (candidate.reviewMarketBeforeFit && candidate.buyerSourceReview) {
-      const evidence = await candidate.buyerSourceReview.finish(STREAMING_L1_BUYER_REVIEW_MS);
-      const locations = [...candidate.locationEvidence ?? []];
-      for (const site of evidence.locations ?? []) {
-        if (!locations.some(f => f.kind === site.kind && f.url === site.url && f.country === site.country)) {
-          locations.push(site);
-        }
-      }
-      candidate = { ...candidate, locationEvidence: locations,
-        buyerSourceReview: { completed: () => evidence, finish: async () => evidence } };
     }
     const factHash = fitCacheFactHash(candidate);
     if (input.cache) {
@@ -831,6 +901,43 @@ export async function runMicroBatchStreamingFit(
         const ownBrandEvidence = installationReview && (ownBrand ||
           salesPages.some(page => statesOwnBrandOnly(page.text, distributionTerms)) ||
           ((p.ownManufacturing === true || manufacturingCodes.length > 0) && hasProductTerm(described, distributionTerms)));
+        let resolvedCandidate = entry.candidate;
+        const hardQuickReject = Boolean(
+          fastItem && !mixedSales && (
+            fastItem.peer_exclusion_hit === true ||
+            fastItem.industry_track_pass === false ||
+            fastItem.buyer_role_pass === false ||
+            fastItem.role_status === 'fail' ||
+            fastItem.business_model_status === 'fail'
+          ),
+        );
+        let marketEvidence: BuyerSourceEvidence | undefined;
+        if (resolvedCandidate.reviewMarketAfterQuick && resolvedCandidate.buyerSourceReview &&
+            !resolvedCandidate.evidenceLimit && !resolvedCandidate.identityConflict && !hardQuickReject) {
+          const targets = targetCountryCodes(input.icp.targetMarkets);
+          const shouldCheckMarket = fastVerdict === 'match' || needsEscalation || !fastItem || fastVerdict === 'mismatch';
+          if (shouldCheckMarket) {
+            marketEvidence = await resolvedCandidate.buyerSourceReview.finish(STREAMING_L1_BUYER_REVIEW_MS);
+            const locations = [...resolvedCandidate.locationEvidence ?? []];
+            for (const site of marketEvidence.locations ?? []) {
+              if (!locations.some(f => f.kind === site.kind && f.url === site.url && f.country === site.country)) {
+                locations.push(site);
+              }
+            }
+            resolvedCandidate = {
+              ...resolvedCandidate,
+              locationEvidence: locations,
+              buyerSourceReview: { completed: () => marketEvidence, finish: async () => marketEvidence! },
+            };
+            const foundTargetSite = Boolean(
+              targets.length &&
+              (marketEvidence.locations ?? []).some(site => targets.includes(site.country) && (site.kind === 'registration' || Boolean(site.basis))),
+            );
+            if (foundTargetSite && escalateBorderline && fastVerdict !== 'match') {
+              needsEscalation = true;
+            }
+          }
+        }
         if (needsEscalation) {
           escalatedCount += 1;
           escalated = true;
@@ -843,11 +950,11 @@ export async function runMicroBatchStreamingFit(
             runtimeTelemetry: input.runtimeTelemetry,
             workspaceId: input.workspaceId,
             runId: input.runId,
-            authorizeExternalAction: entry.candidate.authorizeExternalAction,
+            authorizeExternalAction: resolvedCandidate.authorizeExternalAction,
             icp: input.icp,
             company: {
-              ...buildStrongFitEvidence(entry.candidate), salesCitations: citations,
-              salesPages: [...(search?.page ? [search.page] : []), ...(entry.candidate.rawEvidence?.salesPages ?? [])],
+              ...buildStrongFitEvidence(resolvedCandidate), salesCitations: citations,
+              salesPages: [...(search?.page ? [search.page] : []), ...(resolvedCandidate.rawEvidence?.salesPages ?? [])],
               partnerBrands: p.partnerBrands,
             },
             ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict, verifyIndependentSupply,
@@ -918,20 +1025,24 @@ export async function runMicroBatchStreamingFit(
         } };
         const factHash = entry.factHash;
         const resolvedItem: MicroBatchFitCandidateResult = {
-          companyId: entry.candidate.companyId,
-          domain: entry.candidate.profile.domain,
-          result: await verifyMatch(finalResult, input.icp, entry.candidate, input.workspaceId, input.signal,
+          companyId: resolvedCandidate.companyId,
+          domain: resolvedCandidate.profile.domain,
+          result: await verifyMatch(finalResult, input.icp, resolvedCandidate, input.workspaceId, input.signal,
             STREAMING_L1_STRONG_TOTAL_MS - (performance.now() - verificationStartedAt), escalated, search?.page),
           source,
           escalated,
           icpVersionHash,
           factVersionHash: factHash,
         };
-        // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission
-        // or with mismatch verdicts produced from thin/unclassified (<80-char / WAF stub) profiles.
+        // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission,
+        // incomplete quota-limited market checks, or mismatch verdicts from thin/unclassified profiles.
+        const marketCheckIncomplete = Boolean(
+          marketEvidence && (marketEvidence.status === 'limit' || marketEvidence.status === 'deadline' || marketEvidence.status === 'unavailable'),
+        );
         if (input.cache && (Boolean(fastItem) || escalated) &&
+            (!marketCheckIncomplete || resolvedItem.result.verdict === 'match') &&
             (!search || search.status === 'verified' || (!productGap && search.status === 'no_evidence')) &&
-            !entry.candidate.evidenceLimit && citations.every(citation => companyWebsiteSource(citation.url, p.domain))) {
+            !resolvedCandidate.evidenceLimit && citations.every(citation => companyWebsiteSource(citation.url, p.domain))) {
           const richness = classifyProfileSummaryRichness(entry.candidate.profile);
           if (!(richness.isThinUnclassified && finalResult.verdict === 'mismatch')) {
             const entityKey =

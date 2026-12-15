@@ -1,4 +1,5 @@
 import { buyingSiteEvidence, NON_BUYING_SITE } from './buying-site';
+import { hasConflictingRegisterNumbers, parseRegister } from '../website-profile/impressum';
 import { mapUkSicToNace } from '../../registry/industry-map';
 import { normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
@@ -8,7 +9,7 @@ import { targetCountryCodes as searchCountryCodes } from '../search-localization
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
 import type { FitCitation } from './fit-evidence';
 import type { FitV3IcpContext, FitV3Result } from './fit-v3';
-import { type CompanyLocationEvidence, type PurchasingGroupEvidence, type SourcedCompanyFact } from './qualification-evidence';
+import { inferredBuyerCountry, type CompanyLocationEvidence, type PurchasingGroupEvidence, type SourcedCompanyFact } from './qualification-evidence';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
 import type { ControlLink } from './buyer-group';
@@ -292,7 +293,9 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
     const firstPerson = /\b(?:we|the company|our company)\s+(?:is|are|was|were)\s*$/iu.test(before);
     const companySubject = companyKey.length >= 4 && (' ' + normalizeCompanyName(before) + ' ').includes(' ' + companyKey + ' ') &&
       !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
-    if (NON_BUYING_SITE.test(before.split(/[.!?]/u).at(-1) ?? '') || /\b(?:branch|establishment)\s+(?:(?:is|was)\s+)?$/iu.test(before) ||
+    const clause = before.split(/[.!?\n]/u).at(-1) ?? '';
+    if (NON_BUYING_SITE.test(clause) ||
+        /\b(?:branch(?:es)?|establishment|offices?|subsidiar(?:y|ies))\b/iu.test(clause) ||
         (!startsStatement && !firstPerson && !companySubject)) continue;
     const siteProof = proof(page, hit[0].trim());
     if (!siteProof) continue;
@@ -306,29 +309,64 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
   return [...locations.values()];
 }
 
+const LEGAL_REGISTRATION_STOP = /\b(?:vat|tax|bulstat|company registration|registration authority|registergericht|amtsgericht|hr[ab]\b|ust[-.\s]*id|umsatzsteuer|steuernummer|contact|tel|phone|fax|e-?mail|www\.|https?:)\b|@/iu;
+const LEGAL_CONTINUATION_STOP = /\b(?:branch(?:es)?|zweigniederlassung|niederlassung|offices?|headquarters|hq|subsidiar(?:y|ies)|sales|warehouse|distribution|representative|regional|liaison|service)\b|^\+?[\d(][\d\s().\-/]{6,}$/iu;
+const INLINE_NEXT_SECTION = /\s+(?:[A-Z]{2}\s+)?(?:sales|regional|branch|service|liaison|representative|local|north america|europe|asia|warehouse|distribution)\b[^:\n]{0,36}:/iu;
+
 /** Registered address blocks are useful when explicitly attached to the candidate's legal identity. */
 export function websiteBuyerLocations(page: BuyerWebsitePage, domain: string, legalName: string): CompanyLocationEvidence[] {
   const narrative = websiteLocationEvidence(page, domain, legalName);
   if (!page.legalText || !companyWebsiteSource(page.url, domain)) return narrative;
   const company = normalizeCompanyName(legalName);
   if (company.length < 4) return narrative;
-  const text = page.legalText.normalize('NFKC').replace(/\s+/gu, ' ');
+  const text = page.legalText.normalize('NFKC').replace(/[^\S\n]+/gu, ' ').replace(/\s*\n\s*/gu, '\n');
   const registrations = new Map<string, CompanyLocationEvidence>();
+  const subject = ' ' + company + ' ';
   for (const hit of text.matchAll(/\b(?:registered (?:office(?: address)?|business address|address)|si[eè]ge social|sede legal[e]?|satzungssitz)\s*:\s*/giu)) {
     const start = hit.index + hit[0].length;
     const context = text.slice(Math.max(0, hit.index - 240), hit.index);
     const nearby = ' ' + normalizeCompanyName(context) + ' ';
-    const subject = ' ' + company + ' ';
     const at = nearby.lastIndexOf(subject);
-    const qualifier = nearby.slice(at + subject.length);
+    const qualifier = at >= 0 ? nearby.slice(at + subject.length) : '';
     if (at < 0 || NON_BUYING_SITE.test(qualifier) ||
-        /\b(?:branch|establishment|parent|supplier|customer|affiliate)\b/iu.test(qualifier)) continue;
-    const address = text.slice(start, start + 180).split(/\b(?:vat|tax|bulstat|company registration|registration authority|contact|tel|phone|email)\b/iu)[0]!.trim();
-    const tail = address.split(',').at(-1)?.trim() ?? '';
-    const country = firstCountry(tail.replace(/[.!].*$/u, ''));
-    if (!country || registrations.has(country)) continue;
-    const siteProof = proof(page, hit[0].trim() + ' … ' + country);
-    if (siteProof) registrations.set(country, { ...siteProof, kind: 'registration', country });
+        /\b(?:branch(?:es)?|zweigniederlassung|niederlassung|establishment|offices?|parent|supplier|customer|affiliate|subsidiar(?:y|ies))\b/iu.test(qualifier)) continue;
+    const chunkLines = text.slice(start, start + 220).split('\n').slice(0, 3);
+    for (let lineIdx = 0; lineIdx < chunkLines.length; lineIdx += 1) {
+      let seg = chunkLines[lineIdx]!.trim();
+      if (lineIdx > 0 && (!seg || NON_BUYING_SITE.test(seg) || LEGAL_REGISTRATION_STOP.test(seg) ||
+          LEGAL_CONTINUATION_STOP.test(seg) || /:/u.test(seg))) break;
+      if (!seg) continue;
+      seg = seg.split(LEGAL_REGISTRATION_STOP)[0]!.split(NON_BUYING_SITE)[0]!.split(INLINE_NEXT_SECTION)[0]!.trim();
+      if (!seg) break;
+      const tail = seg.split(',').at(-1)?.trim() ?? '';
+      const country = firstCountry(tail.replace(/[.!].*$/u, ''));
+      if (!country) continue;
+      if (!registrations.has(country)) {
+        const siteProof = proof(page, hit[0].trim() + ' … ' + country);
+        if (siteProof) registrations.set(country, { ...siteProof, kind: 'registration', country });
+      }
+      break;
+    }
+  }
+  if (!registrations.has('DE') && !hasConflictingRegisterNumbers(text)) {
+    const deRegister = parseRegister(text);
+    if (deRegister?.court) {
+      const regMatch = /\bH\s?R\s?[AB]\b\s*(?:Nr\.?|-?Nummer)?\s*[:.]?\s*\d{1,6}(?:\s?[A-Z]{1,2}\b)?/u.exec(text);
+      if (regMatch) {
+        const regWindow = text.slice(Math.max(0, regMatch.index - 160), regMatch.index + regMatch[0].length + 160);
+        const isGermanCourt = /\bAmtsgericht\b/iu.test(regWindow) ||
+          /\b(?:Deutschland|Germany)\b/iu.test(text.slice(Math.max(0, regMatch.index - 320), regMatch.index + regMatch[0].length + 160));
+        const beforeReg = text.slice(Math.max(0, regMatch.index - 400), regMatch.index);
+        const nearby = ' ' + normalizeCompanyName(beforeReg) + ' ';
+        const at = nearby.lastIndexOf(subject);
+        const qualifier = at >= 0 ? nearby.slice(at + subject.length) : '';
+        if (isGermanCourt && at >= 0 && !NON_BUYING_SITE.test(qualifier) &&
+            !/\b(?:branch(?:es)?|zweigniederlassung|niederlassung|establishment|parent|supplier|customer|affiliate|subsidiar(?:y|ies))\b/iu.test(qualifier)) {
+          const siteProof = proof(page, `Amtsgericht ${deRegister.court} ${deRegister.type} ${deRegister.number}`);
+          if (siteProof) registrations.set('DE', { ...siteProof, kind: 'registration', country: 'DE' });
+        }
+      }
+    }
   }
   return [...narrative, ...registrations.values()];
 }
@@ -374,10 +412,12 @@ export function groupProcurementResponsibility(page: CompanyOverviewPage, domain
 export function websitePurchasingEvidence(page: CompanyOverviewPage, company: {
   name: string; domain: string; country: string | null;
 }): Pick<BuyerSourceEvidence, 'purchasingGroup' | 'independentPurchasing'> {
-  const country = normalizeCountryValue(company.country);
-  if (!country || !companyWebsiteSource(page.url, company.domain)) return {};
+  if (!companyWebsiteSource(page.url, company.domain)) return {};
   const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
   if (INDEPENDENT_PURCHASING.test(text)) return { independentPurchasing: true };
+  const country = normalizeCountryValue(company.country) ??
+    inferredBuyerCountry({ domain: company.domain, legalName: company.name });
+  if (!country) return {};
   const name = normalizeCompanyName(company.name);
   const owned = /(?:^|[.!?]\s+)(we are|[\p{Lu}][\p{L}\d &'()-]{2,76}? is) (?:a (?:wholly[- ]owned )?subsidiary of|part of) (?:the )?([\p{Lu}\d][\p{L}\d &'-]{1,65}?)(?: [Gg]roup)\b(?=[,.]|\s+(?:and|along|which)|$)/giu;
   const statements = page.text.normalize('NFKC').replace(/[^\S\n]+/gu, ' ').replace(/\n+/gu, '. ');

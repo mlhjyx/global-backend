@@ -25,7 +25,7 @@ export function readSalesPageLinks(html: string, base: string, includeCompanyPag
     const label = decodeHtmlEntities(link[2]!.replace(/<[^>]*>/gu, ' ')).replace(/\s+/gu, ' ').trim().slice(0, 160);
     const candidate = { url: url.href, label };
     const companyPage = includeCompanyPages && (isBuyerTermsPage(url.href) ||
-      /(?:^|[-_/])[a-z]{2,3}\/?$/iu.test(url.pathname) || /(?:^|\/)(?:about(?:-us)?|(?:the-)?company(?:-profile)?|unternehmen|locations|standorte|purchasing|procurement|einkauf|contact(?:-us)?|kontakt|impressum|legal(?:-notice)?)(?:[./_-]|$)/iu.test(url.pathname));
+      /(?:^|[-_/])[a-z]{2,3}\/?$/iu.test(url.pathname) || /(?:^|\/)(?:about(?:-us)?|(?:the-)?company(?:-profile)?|unternehmen|locations|standorte|purchasing|procurement|einkauf|(?:(?:worldwide|global)[-_])?contacts?(?:-us)?|kontakt|impressum|legal(?:-notice)?)(?:[./_-]|$)/iu.test(url.pathname));
     if (!isContactFreeText(label) || (!companyPage && !isShopLink(candidate) && !STORE_PAGE.test(url.pathname))) continue;
     observed.set(url.href, candidate);
     if (observed.size >= 500) break;

@@ -623,7 +623,7 @@ async function fetchSinglePageHtml(
 
 function boundBuyerLegalText(text: string): string {
   return text.length > BUYER_LEGAL_TEXT_EDGE_CHARS * 2
-    ? text.slice(0, BUYER_LEGAL_TEXT_EDGE_CHARS) + ' ' + text.slice(-BUYER_LEGAL_TEXT_EDGE_CHARS)
+    ? text.slice(0, BUYER_LEGAL_TEXT_EDGE_CHARS) + '\n' + text.slice(-BUYER_LEGAL_TEXT_EDGE_CHARS)
     : text;
 }
 
