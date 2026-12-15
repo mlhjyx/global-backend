@@ -1,11 +1,8 @@
 /**
- * D3 法域合规多通道外联路由与护栏（Batch 1.3-A）：
- *
- * 严格落实 D3 法域分流矩阵（零猜测、确定性规则）：
- *  - CA（CASL）/ AE（阿联酋 PDPL）/ SA（沙特 PDPL）：冷邮一律 `CONSENT_REQUIRED`；
+ * 邮件和 WhatsApp 分别按目标市场的 Market Pack 决定可用渠道。
+ * DE / AT / CH 沿用个人邮箱的通知与记录标记，CA / AE / SA 沿用通用页脚规则。
+ * 这六个市场均不以事先同意为邮件前置条件，仍禁止主动外呼 WhatsApp。
  *  - GB / UK：缺少可核验的收件人及本次用途依据时，营销邮件待核，送达风险另判；
- *  - DE / AT / CH / EU 严格法域：冷邮个人箱需记录 LIA + Art.14 通知（DE/AT 优先建议 A 级职能箱、供应商门户、
- *    领英人工 1:1 破冰与邮件附卖方入站 `wa.me`），**严禁主动外呼 WhatsApp**；
  *  - US（CAN-SPAM）：允许 S 级直邮 + 法定主体/物理地址/退订页脚 + 领英 + 卖方入站 `wa.me`；
  *  - 拉美/亚非拉温热白名单市场（BR/MX/CO/CL/PE/AR/IN/ID/MY/TH/VN/PH/ZA）：
  *    仅在满足 4 重护栏（官网显式公开商务 `wa.me` + 未命中 `phone`/`whatsapp` 抑制 + 含退订句 + 纯人工点击）

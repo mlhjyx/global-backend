@@ -160,6 +160,8 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 本空间 `email` / `phone` / `whatsapp` 禁联改为只拦发信和联系（下游事件 `LeadQualified` / `LeadQualifiedContactsRefreshed`、线索卡片 `channelSummary` 和作战 CSV 可触达列均排除已禁联渠道），不再阻止收录、物化、验证与详情展示，详情读接口返回当前空间的禁联状态（原因、操作人、时间、是否允许撤回），周报与作战 CSV 状态列按原因区分中文标签；其中客户 JWT 端点仅可写入 `recipient_request`（「对方要求不再联系」，支持软撤回 `revoked_at` / `revoked_by`），`unsubscribe_link` / `unsubscribe` / `complaint` 仅经服务令牌端点或系统回调写入（`LEGAL`，不可撤回且元数据不可改）。平台表 `outreach_global_suppression` 读侧仅过滤硬退信（`hard_bounce` / `bounce`），历史非硬退信行保留原状且不再跨空间拦截；SMTP 硬退信仅在增强状态码属于永久邮箱不存在类（`5.1.1` / `5.1.2` / `5.1.3` / `5.1.6` / `5.1.10`）时写平台表，策略拒收（`5.7.x`）与邮箱满等只写本空间；旧全局接口 `/outreach/dnc/suppress` 在兼容过渡期内对非硬退信确认收到但不写平台表，待 `gain-saas` 切换至 `/outreach/dnc/workspace/suppress-service` 后再单独收窄。公司级 `domain` / `company_name` 禁联保持原行为不变；历史旧表暂保留结构，待后续单独迁移清理。
 
-### 英国发信口径简化与全市场 catch-all 送达控量（2026-12-07）
+### 邮件资格与送达风险（2026-12-15）
 
-发信端移除「英国（`GB`/`UK`）需确认收件方为有限公司（`Ltd`/`Limited`/`PLC`/`LLP`）才放行、个体户或法人形式未知禁发」的分叉判定，英国统一按 B2B 合法利益标记为 `GB:B2B_LI+ART14`（`LEGITIMATE_INTEREST_STRICT`），不再校验公司法人后缀。`CATCH_ALL_RISKY` 邮箱在所有非强制同意市场统一按送达风险控量：引擎 `/outreach/contact-eligibility` 默认 `CATCH_ALL_SEND_MODE=LIMITED`、评分阈值 `≥40`、建议单收件域每日 `1` 封 / 单信箱每日 `5` 封（env 可调或置 `OFF` 停发），由 `gain-saas` 发送控制面叠加执行收件域/信箱每日上限与既有 3% 退信熔断；德国、奥地利、瑞士、加拿大、阿联酋、沙特等需事先同意的法域以及退订、禁联规则保持原样。
+引擎通过 [Market Pack](../../apps/api/src/skills/packs/markets/tier0-iso3166-baseline.ts) 选择目标市场规则。德国、奥地利、瑞士、加拿大、阿联酋和沙特的 B2B 邮件资格不以事先同意为前置条件。德奥瑞个人邮箱保留通知与记录标记，加拿大、阿联酋和沙特使用通用页脚规则。英国（`GB` / `UK`）仍需复核。官网建议联系路径只提示入口和送达核验状态。
+
+[发信资格接口](../../apps/api/src/outreach/contact-eligibility.service.ts) 还会检查邮箱状态和图片来源待核标记。`CATCH_ALL_RISKY` 默认按 `CATCH_ALL_SEND_MODE=LIMITED` 控量，评分阈值为 40 分，建议每个收件域每天 1 封、每个信箱每天 5 封。发送端另行检查退订、禁联、每日上限和退信熔断。
