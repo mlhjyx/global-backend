@@ -9,7 +9,7 @@ import {
   Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { type LeadOutreachDraft, Prisma } from '@prisma/client';
 import { ContentEvidenceService } from '../company/content-evidence.service';
 import { RequestContext } from '../auth/request-context';
 import { getTask } from '../ai-tasks/task-registry';
@@ -154,21 +154,8 @@ export class OutreachDraftService {
     }
 
     const preparedSeller = loaded.preparedSeller;
-    if (loaded.latestDraft && preparedSeller.scoped.ok &&
-        !(Array.isArray(loaded.latestDraft.usedFacts) && loaded.latestDraft.usedFacts.includes('seller.summary'))) {
-      const scopedClaimIds = preparedSeller.scoped.ok
-        ? new Set(preparedSeller.scoped.claims.map((c) => c.id))
-        : new Set<string>();
-      const scopedOfferingIds = preparedSeller.scoped.ok
-        ? new Set(preparedSeller.scoped.offerings.map((o) => o.id))
-        : new Set<string>();
-      const staleness = evaluateOutreachDraftStaleness(loaded.latestDraft, {
-        claims: loaded.claims.filter((c) => scopedClaimIds.has(c.id)),
-        offerings: loaded.offerings.filter((o) => scopedOfferingIds.has(o.id)),
-      });
-      if (!staleness.stale) {
-        return toRow(loaded.latestDraft, { stale: false, superseded: false });
-      }
+    if (loaded.latestDraft && !this.draftStaleness(loaded.latestDraft, preparedSeller, loaded).stale) {
+      return toRow(loaded.latestDraft, { stale: false, superseded: false });
     }
 
     if (!preparedSeller.scoped.ok) {
@@ -378,7 +365,7 @@ export class OutreachDraftService {
   ) {
     const scoped = scopeSellerMaterialsForOutreach(input);
     if (!scoped.ok) return { scoped, facts: [] };
-    const eligible = await this.evidence.evaluate(ctx, input.seller.id, {
+    const { result: eligible, withdrawnNames } = await this.evidence.evaluateWithScope(ctx, input.seller.id, {
       offeringIds: scoped.offerings.map(item => item.id), purpose: 'email',
     }, true, tx);
     const byId = new Map(eligible.facts.map(fact => [fact.id, fact]));
@@ -395,7 +382,7 @@ export class OutreachDraftService {
     }
     // Unreviewed descriptions and summaries must not reintroduce excluded claims.
     return formatScopedSellerFacts(input.seller, {
-      ...scoped, claims, summary: null, excludedProductTerms: [],
+      ...scoped, claims, summary: null, excludedProductTerms: withdrawnNames,
       offerings: scoped.offerings.map(item => ({ ...item, description: null })),
     });
   }
@@ -714,7 +701,7 @@ export class OutreachDraftService {
     tx: Prisma.TransactionClient,
     ctx: RequestContext,
     lead: { icpId: string; canonicalCompanyId: string },
-    draft: { createdAt: Date; usedFacts: unknown },
+    draft: Pick<LeadOutreachDraft, 'createdAt' | 'usedFacts' | 'subject' | 'body' | 'bodyZh'>,
   ) {
     const now = new Date();
     const icp = await tx.icpDefinition.findUnique({
@@ -732,11 +719,26 @@ export class OutreachDraftService {
       seller && icp
         ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
         : null;
-    if (prepared?.scoped.missingReasons.includes('no_approved_email_claims') ||
-        (Array.isArray(draft.usedFacts) && draft.usedFacts.includes('seller.summary'))) {
+    return this.draftStaleness(draft, prepared, { claims, offerings });
+  }
+
+  private draftStaleness(
+    draft: Pick<LeadOutreachDraft, 'createdAt' | 'usedFacts' | 'subject' | 'body' | 'bodyZh'>,
+    prepared: ReturnType<typeof formatScopedSellerFacts> | null,
+    { claims, offerings }: Awaited<ReturnType<OutreachDraftService['sellerMaterials']>>,
+  ) {
+    if (Array.isArray(draft.usedFacts) && draft.usedFacts.includes('seller.summary')) {
+      return { stale: true, reasons: ['draft_rules_updated'] };
+    }
+    if (prepared?.scoped.missingReasons.includes('no_approved_email_claims')) {
       return { stale: true, reasons: ['referenced_claim_changed_or_revoked'] };
     }
-    if (prepared && !prepared.scoped.ok) {
+    if (prepared && (!prepared.scoped.ok || findLeakedExcludedProductsInDraft({
+      draftTexts: [draft.subject, draft.body, draft.bodyZh],
+      buyerContextTexts: [],
+      selectedProductTerms: prepared.scoped.selectedProductTerms,
+      excludedProductTerms: prepared.scoped.excludedProductTerms,
+    }).length > 0)) {
       return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
     }
     const scopedClaimIds = prepared?.scoped.ok

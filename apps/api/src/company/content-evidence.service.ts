@@ -33,11 +33,13 @@ import {
   extractCertificationTokens,
   extractDistinctivePhrases,
   extractMultilingualQuantities,
+  FORBIDDEN_EXPRESSION_TYPE,
   isFactCoveringLeadTime,
   isFactCoveringMoq,
   isFactCoveringSpecification,
   isOperatorPlaceholderSnippet,
   isPlainObject,
+  mentionsWithdrawnOffering,
   modelsAreCompatible,
   reviewContentText,
   sanitizeOperatorSnippet,
@@ -179,13 +181,25 @@ export class ContentEvidenceService {
     companyId: string,
     dto: ContentEvidenceRequestDto,
     onlyCheckReferences = false,
-    transaction?: Prisma.TransactionClient,
   ): Promise<ContentEvidenceResponseDto> {
+    const { result } = await this.evaluateWithScope(ctx, companyId, dto, onlyCheckReferences);
+    return result;
+  }
+
+  // Keep the exact withdrawal list from this read for the model output check.
+  // The public response and the evidence fingerprints do not include this list.
+  async evaluateWithScope(
+    ctx: RequestContext,
+    companyId: string,
+    dto: ContentEvidenceRequestDto,
+    onlyCheckReferences = false,
+    transaction?: Prisma.TransactionClient,
+  ) {
     this.validateInput(dto);
     const evaluatedAtDate = new Date();
     const nowMs = evaluatedAtDate.getTime();
 
-    const evaluate = async (tx: Prisma.TransactionClient): Promise<ContentEvidenceResponseDto> => {
+    const evaluate = async (tx: Prisma.TransactionClient) => {
       const company = await tx.companyProfile.findUnique({
         where: { id: companyId },
       });
@@ -354,6 +368,11 @@ export class ContentEvidenceService {
         .map((o) => normalizeExactOfferingName(o.name))
         .filter((name) => Boolean(name) && !selectedNameNormSet.has(normalizeCaseFoldOfferingName(name)));
 
+      const withdrawnNames = dto.purpose === 'email'
+        ? allSellerOfferings.filter(row => readSelectionMarker(row.attributes)?.selectedByUser === false)
+            .map(row => normalizeExactOfferingName(row.name))
+        : [];
+      const selectedNames = selectedOfferingRows.map(row => row.name);
       const selectedModelCodePool = new Set(offeringSummaries.flatMap((o) => o.modelCodes));
       const excludedModelCodes = new Set<string>();
       for (const ex of excludedOfferingRows) {
@@ -457,7 +476,6 @@ export class ContentEvidenceService {
           return { inScope: false, offeringId: null };
         }
         const stmt = claim.statement.trim();
-        const selectedNames = selectedOfferingRows.map((o) => o.name);
         const mention = analyzeProductMentions(stmt, selectedNames, allExcludedOfferingNames);
         if (mention.mentionsExcluded) {
           return { inScope: false, offeringId: null };
@@ -742,7 +760,11 @@ export class ContentEvidenceService {
           continue;
         }
 
-        if (!scope.inScope) {
+        if (!scope.inScope || mentionsWithdrawnOffering(claim.statement, selectedNames, withdrawnNames)) {
+          // A prohibition still applies to pasted text outside the selected product scope.
+          if (claim.type.trim().toLowerCase() === FORBIDDEN_EXPRESSION_TYPE) {
+            registerInactiveForReview('PURPOSE_RESTRICTED');
+          }
           claimEvalById.set(claim.id.toLowerCase(), {
             kind: 'inactive',
             reason: 'OUT_OF_SCOPE',
@@ -1224,7 +1246,7 @@ export class ContentEvidenceService {
           text: textToReview,
           purpose: dto.purpose,
           selectedOfferings: offeringSummaries,
-          excludedOfferingNames: dto.purpose === 'email' ? [] : allExcludedOfferingNames,
+          excludedOfferingNames: dto.purpose === 'email' ? withdrawnNames : allExcludedOfferingNames,
           excludedModelCodes,
           activeFacts,
           inactiveClaims,
@@ -1243,7 +1265,7 @@ export class ContentEvidenceService {
         }
       }
 
-      return {
+      const result: ContentEvidenceResponseDto = {
         companyId: company.id,
         companyName: company.name,
         companyVersion: company.version,
@@ -1265,6 +1287,7 @@ export class ContentEvidenceService {
           attributions,
         },
       };
+      return { result, withdrawnNames };
     };
     return transaction ? evaluate(transaction) : this.prisma.withWorkspace(ctx.workspaceId, evaluate);
   }
