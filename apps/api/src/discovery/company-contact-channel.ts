@@ -57,6 +57,8 @@ export type CompanyChannelSourceType =
   | 'channel_catalog';
 
 export interface CompanyChannelInput {
+  /** Only set by the page binder after matching the inbound offer and its URL. */
+  supplierAccess?: 'new_supplier' | 'purchasing_contact';
   channel: CompanyChannelKind;
   value: string;
   /** `email` 必填（且不得 `personal`）；其余 18 类必须缺省。 */
@@ -426,6 +428,8 @@ export async function upsertCompanyContactChannels(
   }
 
   for (const input of args.channels) {
+    // Raw URL classifiers and objective profiles provide candidates, not supplier applications.
+    if (input.channel === 'supplier_portal' && input.supplierAccess !== 'new_supplier' && input.sourceType !== 'operator') continue;
     const value = validate(input);
     const dedupeKey = `${input.channel}:${input.channel === 'youtube' ? value : value.toLowerCase()}`;
     if (input.channel !== 'phone' && batchWrittenKeys.has(dedupeKey)) {

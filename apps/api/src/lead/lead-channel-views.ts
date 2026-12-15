@@ -71,7 +71,7 @@ type PersonalPoint = {
   pageLocation?: string | null;
   verificationState: string;
 };
-type Contact = BuyerRoleEvidence & { id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
+type Contact = BuyerRoleEvidence & { titleLastSeenAt?: Date | null; id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
 type CompanyPoint = { kind: string; value: string; status: string };
 interface LeadChannelView {
   contactPoints: CompanyPoint[];
@@ -120,17 +120,19 @@ export async function loadLeadChannelViews(
   const channels = await loadCompanyContactChannels(tx, companyIds, true);
   // A supplier-looking URL or a department inbox alone proves no inbound purchasing route.
   const procurement = new Set<string>();
+  const procurementKey = (companyId: string, channel: string, value: string) =>
+    JSON.stringify([companyId, channel, channel === 'email' ? value.trim().toLowerCase() : value.trim()]);
   const evidence = await tx.fieldEvidence.findMany({
     where: { workspaceId, entityType: 'company', entityId: { in: companyIds }, field: 'company.procurement_entries' },
-    select: { entityId: true, sourceUrl: true, value: true },
+    select: { entityId: true, value: true },
   });
   for (const row of evidence) {
     const entry = row.value;
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !row.sourceUrl ||
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.value !== 'string' ||
         (entry.supplier_access !== 'new_supplier' && entry.supplier_access !== 'purchasing_contact')) continue;
     const channel = entry.kind === 'department_email' ? 'email' : entry.kind === 'procurement_form' ? 'form_url' :
       entry.kind === 'supplier_portal' ? 'supplier_portal' : null;
-    if (channel) procurement.add(JSON.stringify([row.entityId, row.sourceUrl, channel, entry.value]));
+    if (channel) procurement.add(procurementKey(row.entityId, channel, entry.value));
   }
   const points = await tx.companyContactPoint.findMany({
     where: { companyId: { in: companyIds } },
@@ -155,6 +157,7 @@ export async function loadLeadChannelViews(
         companyId: true,
         fullName: true,
         title: true,
+        titleLastSeenAt: true,
         affiliationStatus: true,
         roleStatus: true,
         department: true,
@@ -178,6 +181,21 @@ export async function loadLeadChannelViews(
         },
       },
     }));
+  // Keep an explicit model rejection separate from buying_role. Only use the
+  // decision for this exact title observation, never a previous job or employer.
+  const roleObservations = new Map(contacts.map(c => [c.id, c.titleLastSeenAt?.getTime()]));
+  const excludedRoles = new Set<string>();
+  if (contacts.length) {
+    const rejected = await tx.fieldEvidence.findMany({
+      where: { workspaceId, entityType: 'contact', entityId: { in: [...roleObservations.keys()] },
+        providerKey: 'decision_maker', field: 'person.profile', value: { path: ['is_target_role'], equals: false } },
+      select: { entityId: true, fetchedAt: true },
+    });
+    for (const row of rejected) {
+      if (roleObservations.get(row.entityId) === row.fetchedAt.getTime()) excludedRoles.add(row.entityId);
+    }
+  }
+  const eligibleRole = (c: Contact) => !excludedRoles.has(c.id) && isBuyerContact(c);
   const pendingNames = canReadPersonal ? await loadEmailDerivedNamePendingContactIds(tx, contacts.map(c => c.id)) : new Set<string>();
   const holds = await tx.sanctionsScreeningResult.findMany({
     where: {
@@ -367,6 +385,8 @@ export async function loadLeadChannelViews(
                   permitsEmail(c.value) &&
                   !personalEmails.has(c.value.toLowerCase())
                 );
+              if (c.channel === 'supplier_portal' && c.source_type !== 'operator' &&
+                  !procurement.has(procurementKey(company.id, c.channel, c.value))) return false;
               if (c.channel === 'phone') return permitsCompanyPhone(c.value, c.phone_ext);
               if (c.channel === 'whatsapp') return permitsCompanyWhatsapp(c.value);
               return !invalidUrls.has(urlKey(c.value));
@@ -380,7 +400,8 @@ export async function loadLeadChannelViews(
         ? []
         : reachableCompanyContactPoints(
             rawPoints
-              .filter((p) => p.status !== 'INVALID' && !invalidUrls.has(urlKey(p.value)))
+              .filter((p) => p.status !== 'INVALID' && !invalidUrls.has(urlKey(p.value)) &&
+                (p.kind !== 'supplier_page' || procurement.has(procurementKey(company.id, 'supplier_portal', p.value))))
               .map(({ kind, value, status }) => ({ kind, value, status })),
             activeSuppressions,
             company,
@@ -473,7 +494,7 @@ export async function loadLeadChannelViews(
           : blocked || observed || persons.length
             ? false
             : null;
-      const direct = canReadPersonal && permittedPersons.some(person => !pendingNames.has(person.id) && isBuyerContact(person) &&
+      const direct = canReadPersonal && permittedPersons.some(person => !pendingNames.has(person.id) && eligibleRole(person) &&
         person.contactPoints.some(point => {
           if (!['VALID', 'UNVERIFIED'].includes(point.status) || point.verificationState === 'INVALID' || isPendingImageContact(point) ||
             point.sourceType === 'pattern_guess' || point.verificationMethod === 'pattern_guess') return false;
@@ -483,7 +504,7 @@ export async function loadLeadChannelViews(
             !isCompanyMailbox(point.value.toLowerCase()) && !companyEmails.has(point.value.toLowerCase());
         }));
       const purchasing = reachableCompanyChannels.some(c => ['VALID', 'UNVERIFIED'].includes(c.status) && c.review !== 'PENDING' &&
-        c.review_reason !== 'IMAGE_OCR' && procurement.has(JSON.stringify([company.id, c.source_url, c.channel, c.value])));
+        c.review_reason !== 'IMAGE_OCR' && procurement.has(procurementKey(company.id, c.channel, c.value)));
       const summary: LeadChannelView['summary'] = {
         actionabilityTier: direct ? 'direct_person' : purchasing ? 'verified_procurement' : 'other',
         emails: reachableCompanyChannels
@@ -505,7 +526,7 @@ export async function loadLeadChannelViews(
           ]),
         ].slice(0, 2),
         socials: reachableSocialProfiles.slice(0, 6).map(({ platform, url }) => ({ platform, url })),
-        decisionMakerCount: permittedPersons.filter(isBuyerContact).length,
+        decisionMakerCount: permittedPersons.filter(eligibleRole).length,
         verifiedEmailCount:
           reachableCompanyChannels.filter((c) => c.channel === 'email' && c.status === 'VALID').length +
           personPoints.filter((p) => p.status === 'VALID').length,

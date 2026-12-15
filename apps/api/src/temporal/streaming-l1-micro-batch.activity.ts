@@ -484,6 +484,7 @@ async function extractSingleCompanyForMicroBatch(params: {
     };
     let objectiveProfile = resolved.sharedObjectiveProfile;
     let objectiveModel: ObjectiveExtractionOutcome['modelSource'];
+    let operatingSites: ObjectiveExtractionOutcome['operatingSites'];
     if (!objectiveProfile) {
       const outcome = await stages.run('extract', (signal) =>
         extractObjectiveCompanyProfile({ ...objectiveInput, signal }), false).catch((error: unknown) => {
@@ -493,6 +494,7 @@ async function extractSingleCompanyForMicroBatch(params: {
           return extractObjectiveCompanyProfile({ ...objectiveInput, rulesOnly: true });
         });
       objectiveProfile = outcome.profile;
+      operatingSites = outcome.operatingSites;
       objectiveModel = outcome.modelSource;
     }
 
@@ -529,7 +531,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       marketNeedsVerification: resolved.marketNeedsVerification,
       productSubtypeNeedsVerification: resolved.productSubtypeNeedsVerification,
       buyerCountryEvidence: companyCountryEvidence(company.attributes),
-      locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name) : [],
+      locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name, operatingSites) : [],
       rawEvidence: {
         id: company.id,
         name: company.name,

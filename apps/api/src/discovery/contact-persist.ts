@@ -352,7 +352,7 @@ async function advanceCanonicalContactTimestamps(
 /**
  * 同观测重见（`existingObserved` 短路）或名录花名册补邮（`rosterTarget`）时调用：
  * 单调推进 `last_seen_at`，仅在当前职位未变时单调推进 `title_last_seen_at`，并原子补空缺失元数据
- * （绝不覆盖既有非空值或人工核实结论）。
+ * （同职务的新官网模型证据可刷新岗位分类，不覆盖人工核实结论）。
  */
 async function touchContactOnReobservation(
   tx: Prisma.TransactionClient,
@@ -396,6 +396,20 @@ async function touchContactOnReobservation(
     const acq = operatorLocked ? null : (p.acquisitionMethod ?? null);
     const conf = operatorLocked ? null : (p.identityConfidence ?? null);
     const aff = operatorLocked ? null : (p.affiliationStatus ?? null);
+    // Reobserving the identical website card bypasses mergeIntoContact. Refresh
+    // structured role facts only for the same current title and a non-stale observation.
+    if (!operatorLocked && sameTitle && args.candidate.pageBinding?.status === 'CURRENT' &&
+        p.acquisitionMethod === 'page_model_verified' && p.roleStatus === 'CONFIRMED' &&
+        (args.candidate.department || p.buyingRole)) {
+      await tx.canonicalContact.updateMany({
+        where: { id: args.contactId, workspaceId: args.workspaceId, title: existing?.title,
+          titleLastSeenAt: { lte: args.observedAt } },
+        data: {
+          ...(args.candidate.department ? { department: args.candidate.department } : {}),
+          ...(p.buyingRole ? { buyingRole: p.buyingRole } : {}),
+        },
+      });
+    }
     const downgradeToFormer =
       !operatorLocked &&
       args.candidate.pageBinding?.status === 'FORMER_SUSPECTED' &&
@@ -1627,7 +1641,7 @@ export async function persistDiscoveredContacts(
           // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
           license: c.license ?? 'public',
           ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
-          ...(observedAtDate ? { fetchedAt: observedAtDate } : {}),
+          fetchedAt: observedAt,
           allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
           dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
         },
@@ -1917,7 +1931,13 @@ async function mergeIntoContact(
       patch.titleLastSeenAt = titleDecision.setTitleLastSeenAt;
     }
     if (!operatorLocked) {
-      if (titleDecision.shouldRefreshRoleDimensions) {
+      const freshWebsiteRole = titleDecision.outcome === 'unchanged' && args.adapterKey === 'decision_maker' &&
+        c.pageBinding?.status === 'CURRENT' && c.roleStatus === 'CONFIRMED' &&
+        meta.observedAt >= (existing.titleLastSeenAt ?? existing.lastSeenAt ?? existing.createdAt);
+      if (freshWebsiteRole && !titleDecision.shouldRefreshRoleDimensions) {
+        if (c.department) patch.department = c.department;
+        if (meta.provenance.buyingRole) patch.buyingRole = meta.provenance.buyingRole;
+      } else if (titleDecision.shouldRefreshRoleDimensions) {
         const roleCls = c.title ? classifyContactBuyingRole(c.title) : undefined;
         const nextSeniority = c.seniority ?? roleCls?.seniority;
         const nextDepartment = c.department ?? roleCls?.department;

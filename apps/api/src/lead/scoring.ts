@@ -281,7 +281,13 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   //    wechat / telegram / line / zalo / viber / kakao），明确排除消费类社媒（instagram / facebook /
   //    x / tiktok / youtube / vk）、`PROFILE_VIEW_ONLY` / `BLOCKED` 与 `external_id`；
   //    VALID 1.0 / 真实非盲猜 UNVERIFIED 0.5；RISKY 邮箱与 pattern_guess 盲猜不得拿分。
-  const companyReachability = hasReachableCompanyChannel(
+  // A non-buyer can route a request internally. Count that access like a company
+  // inbox without treating the address as public or counting the person as a buyer.
+  const hasReferralEmail = company.contacts.some(c => c.affiliationStatus === 'CURRENT' && !isBuyerContact(c) &&
+    c.contactPoints.some(p => p.type === 'email' && ['VALID', 'UNVERIFIED'].includes(p.status) &&
+      p.verificationState !== 'INVALID' && p.sourceType !== 'pattern_guess' && p.verificationMethod !== 'pattern_guess' &&
+      !isPendingImageContact(p) && p.outreachMode !== 'PROFILE_VIEW_ONLY' && p.outreachMode !== 'BLOCKED'));
+  const companyReachability = hasReferralEmail || hasReachableCompanyChannel(
     company.companyContactPoints,
     company.companyContactChannels,
   )

@@ -9,20 +9,34 @@ export interface BuyerRoleEvidence {
   isTargetRole?: boolean;
 }
 
-/** 职务相关性独立于渠道所有权。模型的明确否定不能被经理头衔覆盖。 */
+const buyingDepartments = new Set(['procurement', 'engineering', 'management', 'production']);
+
+export function normalizeBuyerDepartment(raw?: string | null): string | undefined {
+  const dept = raw?.normalize('NFKC').trim().toLowerCase();
+  if (!dept || buyingDepartments.has(dept)) return dept;
+  if (/^(?:manufacturing|fertigung|produktion)$/u.test(dept)) return 'production';
+  if (/^(?:design|konstruktion|r&d)$/u.test(dept)) return 'engineering';
+  if (/^(?:executive|geschäftsführung)$/u.test(dept)) return 'management';
+  return inferOtherDepartment(dept) ?? dept;
+}
+
+/** A second purchasing or executive responsibility survives a sales/finance title.
+ * A sales engineer's regional remit alone is not group management. */
 export function isBuyerContact(person: BuyerRoleEvidence): boolean {
-  if (!person.title?.trim() || person.affiliationStatus !== 'CURRENT' ||
-    person.roleStatus !== 'CONFIRMED' || person.isTargetRole === false || person.buyingRole === 'unknown') return false;
-  // The legacy title classifier treats CFO and VP Sales as executives, and Sales
-  // Engineer as technical. Do not upgrade them solely on that inferred track.
-  const titleDepartment = inferOtherDepartment(person.title.toLowerCase());
-  if (titleDepartment === 'sales' || titleDepartment === 'finance') return false;
-  const dept = person.department?.trim().toLowerCase();
-  const role = person.buyingRole;
-  if (dept === 'procurement') return true;
-  if (dept === 'engineering') return role === 'technical_buyer' || role === 'technical_evaluator' || role === 'decision_maker';
-  if (dept === 'management' || dept === 'production') return role === 'decision_maker' || role === 'economic_buyer';
-  if (dept) return false;
-  const { track } = classifyContactBuyingRole(person.title);
+  const title = person.title?.normalize('NFKC').trim().toLowerCase();
+  if (!title || person.affiliationStatus !== 'CURRENT' ||
+      person.roleStatus !== 'CONFIRMED' || person.isTargetRole === false) return false;
+  const dept = normalizeBuyerDepartment(person.department);
+  const titleDepartment = inferOtherDepartment(title);
+  const { track } = classifyContactBuyingRole(title);
+  if (titleDepartment === 'sales' || titleDepartment === 'finance') {
+    const purchasing = track === 'sourcing' || /einkauf|beschaffung|innkjøp/u.test(title);
+    const executive = /geschäftsführ|inhaber|\b(?:owner|founder|ceo|general manager|managing director)\b/u.test(title);
+    const commercialDirector = title === 'commercial director' && dept === 'management';
+    if (!purchasing && !commercialDirector && (!executive || /\bsales engineer\b/u.test(title))) return false;
+    if (!dept) return true;
+  }
+  if (dept && buyingDepartments.has(dept)) return true;
+  if (dept && ['sales', 'finance', 'logistics', 'it', 'operations', 'other'].includes(dept)) return false;
   return track === 'sourcing' || track === 'technical' || track === 'executive';
 }

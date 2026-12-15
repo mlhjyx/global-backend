@@ -19,6 +19,7 @@ import {
   extractPeopleFromPage,
   looksLikeOrganizationName,
 } from './contact-extraction';
+import { normalizeBuyerDepartment } from '../../enrichment/buyer-contact';
 import { classifyContactBuyingRole, prioritizeBuyingCommitteeContacts } from '../../enrichment/buying-committee';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, rankLegalPageLinks } from '../impressum/find-legal-pages';
@@ -987,7 +988,7 @@ export class DecisionMakerProvider {
       const effectiveTargetRole = agrees ? (p.is_target_role ?? deterministicRole.isTargetRole) : deterministicRole.isTargetRole;
       const effectiveBuyingRole = (agrees && p.buying_role) || deterministicRole.buyingRole;
       const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
-      const effectiveDepartment = (agrees && p.department) || deterministicRole.department || undefined;
+      const effectiveDepartment = (agrees && normalizeBuyerDepartment(p.department)) || deterministicRole.department || undefined;
       pagePeople.push({
         modelSource: parserVersion === STATUTORY_PARSER_VERSION ? undefined : p,
         fullName: outcomeCard && outcomeCard.fullName.length > name.length ? outcomeCard.fullName : name,
@@ -1806,7 +1807,7 @@ export class DecisionMakerProvider {
         ...(p.linkedin ? { linkedin: p.linkedin } : {}),
         ...(p.xing ? { xing: p.xing } : {}),
         ...(p.additionalPoints?.length ? { additionalPoints: p.additionalPoints } : {}),
-        buyingRole: p.isTargetRole ? p.buyingRole : 'unknown',
+        buyingRole: p.buyingRole,
         isTargetRole: p.isTargetRole,
         personalData: p.personalData,
         sourcePage: p.sourcePage,

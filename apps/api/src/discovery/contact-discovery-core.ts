@@ -246,10 +246,7 @@ function enrichDeterministicContactRoles(
       ...(contact.department ? {} : roleCls.department ? { department: roleCls.department } : {}),
       ...(contact.seniority ? {} : roleCls.seniority ? { seniority: roleCls.seniority } : {}),
       ...(contact.buyingRole ? {} : roleCls.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
-      isTargetRole:
-        contact.isTargetRole !== undefined
-          ? contact.isTargetRole || roleCls.isTargetRole
-          : roleCls.isTargetRole,
+      isTargetRole: contact.isTargetRole ?? roleCls.isTargetRole,
     };
   });
 }

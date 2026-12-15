@@ -405,7 +405,7 @@ export function verifyWebsiteCompanyEntries(
       });
       const cleanPurpose = sanitizeCompanyText(rawPurpose, true);
       const cleanQuote = sanitizeCompanyText(quote, true);
-      if (entry.supplier_access === 'purchasing_contact' && cleanQuote?.toLowerCase().includes(cleaned)) {
+      if (entry.supplier_access === 'purchasing_contact' && quote?.toLowerCase().includes(cleaned)) {
         addUniqueCompanyEvidence(outputs.companyEvidence, {
           kind,
           value: cleaned,
@@ -455,6 +455,7 @@ export function verifyWebsiteCompanyEntries(
       if (kind === 'procurement_form' && /[?#\s]/u.test(verifiedHref)) continue;
       addUniqueCompanyChannel(outputs.companyChannels, {
         channel: kind === 'supplier_portal' ? 'supplier_portal' : 'form_url',
+        supplierAccess: access,
         value: verifiedHref,
         subjectVerified: true,
         sourceUrl,
