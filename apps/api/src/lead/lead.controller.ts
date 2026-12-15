@@ -452,7 +452,11 @@ export class LeadController {
       channelSummary: {
         type: 'object',
         additionalProperties: true,
-        properties: { published_number_summary: PUBLISHED_NUMBER_SUMMARY_SCHEMA },
+        properties: {
+          published_number_summary: PUBLISHED_NUMBER_SUMMARY_SCHEMA,
+          actionabilityTier: { type: 'string', enum: ['direct_person', 'verified_procurement', 'other'],
+            description: '对口个人直达、已核采购入口或其他渠道。此分级不授予外联权限。' },
+        },
       },
     },
   })

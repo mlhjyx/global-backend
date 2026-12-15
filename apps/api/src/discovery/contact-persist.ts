@@ -103,6 +103,7 @@ const NAME_ONLY_MERGE_RULES: ReadonlySet<PersonResolveHit['matchRule']> = new Se
   'name_same_page',
   'name_same_run',
   'website_departure_downgrade',
+  'website_before_departure',
 ]);
 
 /** Semantic comparison projection for `person.page_binding`: ignores whole-page HTML digest so CSRF/nonce churn never duplicates evidence. */
@@ -352,7 +353,7 @@ async function advanceCanonicalContactTimestamps(
 /**
  * 同观测重见（`existingObserved` 短路）或名录花名册补邮（`rosterTarget`）时调用：
  * 单调推进 `last_seen_at`，仅在当前职位未变时单调推进 `title_last_seen_at`，并原子补空缺失元数据
- * （绝不覆盖既有非空值或人工核实结论）。
+ * （同职务的新官网模型证据可刷新岗位分类，不覆盖人工核实结论）。
  */
 async function touchContactOnReobservation(
   tx: Prisma.TransactionClient,
@@ -396,6 +397,20 @@ async function touchContactOnReobservation(
     const acq = operatorLocked ? null : (p.acquisitionMethod ?? null);
     const conf = operatorLocked ? null : (p.identityConfidence ?? null);
     const aff = operatorLocked ? null : (p.affiliationStatus ?? null);
+    // Reobserving the identical website card bypasses mergeIntoContact. Refresh
+    // structured role facts only for the same current title and a non-stale observation.
+    if (!operatorLocked && sameTitle && args.candidate.pageBinding?.status === 'CURRENT' &&
+        p.acquisitionMethod === 'page_model_verified' && p.roleStatus === 'CONFIRMED' &&
+        (args.candidate.department || p.buyingRole)) {
+      await tx.canonicalContact.updateMany({
+        where: { id: args.contactId, workspaceId: args.workspaceId, title: existing?.title,
+          titleLastSeenAt: { lte: args.observedAt } },
+        data: {
+          ...(args.candidate.department ? { department: args.candidate.department } : {}),
+          ...(p.buyingRole ? { buyingRole: p.buyingRole } : {}),
+        },
+      });
+    }
     const downgradeToFormer =
       !operatorLocked &&
       args.candidate.pageBinding?.status === 'FORMER_SUSPECTED' &&
@@ -1450,6 +1465,46 @@ export async function persistDiscoveredContacts(
       registryValues,
       linkedin: c.linkedin,
     });
+    // The same-card shortcut also advances titleLastSeenAt. Keep its role decision
+    // bound to the same observation as on the normal create and merge paths.
+    const writePersonProfile = async (contactId: string) => {
+      await tx.fieldEvidence.create({
+        data: {
+          workspaceId: args.workspaceId,
+          entityType: 'contact',
+          entityId: contactId,
+          field: 'person.profile',
+          value: {
+            personal_data: true,
+            buying_role: c.buyingRole ?? null,
+            is_target_role: c.isTargetRole ?? null,
+            ...(c.occupation ? { occupation: c.occupation } : {}),
+            ...(c.appointedOn ? { appointed_on: c.appointedOn } : {}),
+            source_page: c.sourcePage ?? null,
+            email_source_page: c.emailSourcePage ?? null,
+            observed_at: observedAtIso,
+            lawful_basis: args.lawfulBasis
+              ? {
+                  basis: args.lawfulBasis.basis,
+                  ref: args.lawfulBasis.ref ?? null,
+                  note: args.lawfulBasis.note ?? null,
+                  recorded_by: args.lawfulBasis.recordedBy ?? null,
+                  recorded_at: args.lawfulBasis.recordedAt ?? null,
+                }
+              : null,
+          } as unknown as Prisma.InputJsonValue,
+          providerKey: args.adapterKey,
+          // 身份源署名许可须落到 person.profile（归一名合并源如 inpi_rne=Licence-Ouverte-2.0 /
+          // epo_ops=CC-BY-4.0 不发联系点，person.profile 是新建行的唯一证据——此前硬编码 public 会丢署名）；
+          // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
+          license: c.license ?? 'public',
+          ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
+          fetchedAt: observedAt,
+          allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+          dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
+        },
+      });
+    };
     const existingObserved =
       !hit && observation
         ? await tx.canonicalContact.findFirst({
@@ -1471,6 +1526,9 @@ export async function persistDiscoveredContacts(
         provenance,
         clusterKey,
       });
+      if (c.personalData && args.adapterKey === 'decision_maker' && c.isTargetRole !== undefined) {
+        await writePersonProfile(existingObserved.id);
+      }
       await promoteAndUpsertObservedPoints(existingObserved.id);
       if (!touched.has(existingObserved.id)) touched.set(existingObserved.id, false);
       runContactIds.add(existingObserved.id);
@@ -1497,6 +1555,7 @@ export async function persistDiscoveredContacts(
     const departureHit =
       !hit && !namedHit && website
         ? resolveWebsiteDepartureDowngradeTarget({
+            observedAt: observedAtDate ?? null,
             people,
             fullName: c.fullName,
             title: c.title,
@@ -1594,45 +1653,7 @@ export async function persistDiscoveredContacts(
         });
       }
     }
-    // 🔴 具名人侧写留痕（GDPR：个人数据默认隔离，触达前过 lawful-basis 门）
-    if (c.personalData) {
-      await tx.fieldEvidence.create({
-        data: {
-          workspaceId: args.workspaceId,
-          entityType: 'contact',
-          entityId: contactId,
-          field: 'person.profile',
-          value: {
-            personal_data: true,
-            buying_role: c.buyingRole ?? null,
-            is_target_role: c.isTargetRole ?? null,
-            ...(c.occupation ? { occupation: c.occupation } : {}),
-            ...(c.appointedOn ? { appointed_on: c.appointedOn } : {}),
-            source_page: c.sourcePage ?? null,
-            email_source_page: c.emailSourcePage ?? null,
-            observed_at: observedAtIso,
-            lawful_basis: args.lawfulBasis
-              ? {
-                  basis: args.lawfulBasis.basis,
-                  ref: args.lawfulBasis.ref ?? null,
-                  note: args.lawfulBasis.note ?? null,
-                  recorded_by: args.lawfulBasis.recordedBy ?? null,
-                  recorded_at: args.lawfulBasis.recordedAt ?? null,
-                }
-              : null,
-          } as unknown as Prisma.InputJsonValue,
-          providerKey: args.adapterKey,
-          // 身份源署名许可须落到 person.profile（归一名合并源如 inpi_rne=Licence-Ouverte-2.0 /
-          // epo_ops=CC-BY-4.0 不发联系点，person.profile 是新建行的唯一证据——此前硬编码 public 会丢署名）；
-          // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
-          license: c.license ?? 'public',
-          ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
-          ...(observedAtDate ? { fetchedAt: observedAtDate } : {}),
-          allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
-          dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
-        },
-      });
-    }
+    if (c.personalData) await writePersonProfile(contactId);
     const inferredAllowed =
       !binding || (binding.status === 'CURRENT' && !binding.rejected.includes('email'));
     const inferred =
@@ -1917,7 +1938,13 @@ async function mergeIntoContact(
       patch.titleLastSeenAt = titleDecision.setTitleLastSeenAt;
     }
     if (!operatorLocked) {
-      if (titleDecision.shouldRefreshRoleDimensions) {
+      const freshWebsiteRole = titleDecision.outcome === 'unchanged' && args.adapterKey === 'decision_maker' &&
+        c.pageBinding?.status === 'CURRENT' && c.roleStatus === 'CONFIRMED' &&
+        meta.observedAt >= (existing.titleLastSeenAt ?? existing.lastSeenAt ?? existing.createdAt);
+      if (freshWebsiteRole && !titleDecision.shouldRefreshRoleDimensions) {
+        if (c.department) patch.department = c.department;
+        if (meta.provenance.buyingRole) patch.buyingRole = meta.provenance.buyingRole;
+      } else if (titleDecision.shouldRefreshRoleDimensions) {
         const roleCls = c.title ? classifyContactBuyingRole(c.title) : undefined;
         const nextSeniority = c.seniority ?? roleCls?.seniority;
         const nextDepartment = c.department ?? roleCls?.department;
@@ -1989,7 +2016,8 @@ async function mergeIntoContact(
     if (!existing.personClusterKey && meta.clusterKey) {
       patch.personClusterKey = meta.clusterKey;
     }
-    if (Object.keys(patch).length > 0) {
+    // A prior employment observation can extend the history but cannot update the current role.
+    if (hit.matchRule !== 'website_before_departure' && Object.keys(patch).length > 0) {
       await tx.canonicalContact.update({ where: { id: contactId }, data: patch });
     }
     await advanceCanonicalContactTimestamps(tx, {

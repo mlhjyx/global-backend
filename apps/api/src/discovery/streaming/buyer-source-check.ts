@@ -18,7 +18,7 @@ import { isBuyerTermsPage } from './sales-page-links';
 import { websiteBuyerOperator } from './buyer-operator';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
-import { STREAMING_L1_BUYER_PAGE_MS,
+import { STREAMING_L1_BUYER_PAGE_LIMIT, STREAMING_L1_BUYER_PAGE_MS,
   STREAMING_L1_BUYER_PSC_MAX_HOPS, STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_BUYER_SITE_MS } from '../../execution-limits/streaming-l1-limits';
 
 const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/iu;
@@ -37,11 +37,14 @@ export interface BuyerSourceCheck {
   readonly page?: BuyerWebsitePage;
   readonly retainedPages?: readonly BuyerWebsitePage[];
   readonly verifyLegal?: boolean;
+  readonly marketTargets?: readonly string[];
+  readonly marketOnly?: boolean;
   readonly verifyGroup: boolean;
   readonly fetchCompanyPages?: boolean;
   readonly early?: boolean;
   readonly onProgress?: (snapshot: () => BuyerSourceEvidence) => void;
   readonly reserveRegistry?: () => Promise<boolean>;
+  readonly reserveWebsiteFetch?: () => Promise<boolean>;
   readonly terms: readonly string[];
   readonly displayName?: string;
   readonly partnerBrands?: readonly string[];
@@ -110,6 +113,18 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, evide
   return chain.length ? 'checked' : 'no_unique_majority';
 }
 
+function regionalHome(url: string, targets: readonly string[]): boolean {
+  const suffix = /(?:^|[-_/])([a-z]{2,3})\/?$/iu.exec(new URL(url).pathname)?.[1];
+  return Boolean(suffix && targets.includes(normalizeCountryValue(suffix) ?? ''));
+}
+
+function marketPage(urls: readonly string[], targets: readonly string[]): string | undefined {
+  return urls.find(url => /\/(?:purchasing|procurement|einkauf)(?:[./_-]|$)/iu.test(new URL(url).pathname)) ??
+    urls.find(url => regionalHome(url, targets)) ??
+    urls.find(url => /\/(?:locations|standorte|(?:worldwide|global)[-_]contacts?)(?:[./_-]|$)/iu.test(new URL(url).pathname)) ??
+    urls.find(url => /\/(?:the-company|unternehmen|company|about(?:-us)?)\/?$/iu.test(new URL(url).pathname));
+}
+
 /** At most two first-party page requests. Completed observations survive a deadline in either source. */
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
@@ -134,7 +149,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     }
   };
   let fetched = false;
-  let siteState: 'pending' | 'completed' | 'deadline' | 'unavailable' = 'pending';
+  let siteState: 'pending' | 'completed' | 'deadline' | 'unavailable' | 'limit' = 'pending';
   let controllerCheck: ControllerCheck | 'pending' =
     input.verifyGroup && normalizeCountryValue(input.country) === 'GB' ? 'pending' : 'not_requested';
 
@@ -148,37 +163,59 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const buyer: BuyerGroupInput = { ...input, domain: source.domain,
       products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
     };
-    const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name)).slice(0, 16);
+    const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name))
+      .sort((a, b) => Number(!!input.marketTargets?.includes(b.country)) - Number(!!input.marketTargets?.includes(a.country)))
+      .slice(0, 16);
     const procurementResponsibility = pages.map(page => groupProcurementResponsibility(page, source.domain)).find(Boolean);
     const branchFacts = pages.map(page => websitePurchasingEvidence(page, buyer));
     const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
     const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
+    const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
+    const websitePages = pages.map(page => ({ url: page.url, observedAt: page.fetchedAt }));
+    const mergedTimings = {
+      ...timings,
+      ...Object.fromEntries([...running].map(([step, at]) => [step, { ms: elapsed(at), state: 'deadline' as const }])),
+      resolve: { ms: elapsed(started), state: 'completed' as const },
+    };
+    if (input.marketOnly) {
+      const hasMarketEvidence = Boolean(locations.length || procurementResponsibility || purchasingGroup || independentPurchasing || operator);
+      return {
+        status: websiteCheck === 'deadline' ? 'deadline'
+          : siteState === 'limit' && !hasMarketEvidence ? 'limit'
+          : hasMarketEvidence ? 'verified'
+          : !pages.length || siteState === 'unavailable' ? 'unavailable' : 'no_evidence',
+        locations,
+        ...(purchasingGroup ? { purchasingGroup } : {}),
+        ...(procurementResponsibility ? { procurementResponsibility } : {}),
+        ...(independentPurchasing ? { independentPurchasing } : {}),
+        ...(operator ? { operator } : {}),
+        websitePages,
+        websiteCheck,
+        timings: mergedTimings,
+      };
+    }
     const groupManufacturing = pages.map(page => websiteGroupMaker(page, buyer, input.terms, purchasingGroup, pages)).find(Boolean);
     const brand = controlledBrand(buyer, chain, input.terms);
     const groupBrandForReview = pages.map(page => websiteGroupBrandForReview(page, buyer, input.terms)).find(Boolean);
     const { foreignSignificantControl } = registryEvidence;
     const groupAffiliation = foreignSignificantControl ? websiteGroupAffiliation(pages, buyer, purchasingGroup) : undefined;
     const websiteGroupEvidence = groupAffiliation || purchasingGroup || groupManufacturing || groupBrandForReview;
-    const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
     const hasEvidence = locations.length || procurementResponsibility || purchasingGroup || groupManufacturing || groupBrandForReview ||
       chain.length || operator || foreignSignificantControl;
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
         : foreignSignificantControl && !websiteGroupEvidence ? 'foreign_control_without_website_group'
+        : siteState === 'limit' && !hasEvidence ? 'limit'
         : hasEvidence ? 'verified'
         : registry === 'no_unique_majority' ? 'checked_no_majority'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
       locations, purchasingGroup, procurementResponsibility, independentPurchasing, groupManufacturing, groupBrandForReview, groupCheckUnavailable,
-      websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })), websiteCheck, controllerCheck: registry,
+      websitePages, websiteCheck, controllerCheck: registry,
       ...(foreignSignificantControl ? { foreignSignificantControl } : {}),
       ...(groupAffiliation ? { websiteGroupAffiliation: groupAffiliation } : {}),
       ...(operator ? { operator } : {}),
       ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}),
-      timings: {
-        ...timings,
-        ...Object.fromEntries([...running].map(([step, at]) => [step, { ms: elapsed(at), state: 'deadline' }])),
-        resolve: { ms: elapsed(started), state: 'completed' },
-      },
+      timings: mergedTimings,
     };
   }
 
@@ -190,6 +227,23 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const originView = getCompanyWebOriginReadView(source.webOrigins);
     const readPage = (url: string, tag: 'home' | 'about') =>
       fetchSalesEvidencePage({ ...source, signal }, url, mayMatchUrl, tag, { timeoutMs: STREAMING_L1_BUYER_PAGE_MS, dohCache });
+    let fetchesUsed = 0;
+    let websiteReserved: boolean | undefined;
+    const ensureWebsiteFetchBudget = async (targetUrl: string): Promise<boolean> => {
+      if (fetchesUsed >= STREAMING_L1_BUYER_PAGE_LIMIT) return false;
+      if (!companyWebsiteSource(targetUrl, source.domain, verifiedOriginsOpt) || !await mayMatchUrl(targetUrl)) return false;
+      signal.throwIfAborted();
+      if (!input.early && input.reserveWebsiteFetch) {
+        websiteReserved ??= await input.reserveWebsiteFetch();
+        signal.throwIfAborted();
+        if (!websiteReserved) {
+          siteState = 'limit';
+          return false;
+        }
+      }
+      fetchesUsed += 1;
+      return true;
+    };
     const homeUrl =
       (originView?.usable && originView.entryUrl) ||
       companyWebsiteSource(source.homepageUrl, source.domain, verifiedOriginsOpt) ||
@@ -220,6 +274,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
 
     let home = retained;
     if (!home && !(originView && originView.fresh && !originView.usable)) {
+      if (!await ensureWebsiteFetchBudget(homeUrl)) return;
       try {
         home = await measure('home', () => readPage(homeUrl, 'home')) ?? retained;
         signal.throwIfAborted();
@@ -229,22 +284,51 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
         siteState = 'deadline';
       }
     }
-    if (!input.verifyGroup && !input.verifyLegal && home) return;
+    if (!input.marketTargets && !input.verifyGroup && !input.verifyLegal && home) return;
     const hasRegistration = pages.some(page => websiteBuyerLocations(page, source.domain, input.name)
       .some(fact => fact.kind === 'registration'));
-    if (!input.verifyGroup && hasRegistration) return;
+    if (!input.marketTargets && !input.verifyGroup && hasRegistration) return;
     const seen = new Set(pages.map(page => page.url));
     const urls = (home?.links ?? []).map(link => link.url)
       .filter(url => !seen.has(url) && companyWebsiteSource(url, source.domain, verifiedOriginsOpt));
     const about = urls.find(url => ABOUT_PAGE.test(new URL(url).pathname));
     const legal = rankLegalPageLinks(urls);
     const disclosure = legal.find(page => page.kind === 'impressum')?.url ?? urls.find(isBuyerTermsPage) ?? legal[0]?.url;
-    const next = (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
+    const market = input.marketTargets && marketPage(urls, input.marketTargets);
+    if (input.marketOnly && !market && !about && !disclosure) return;
+    const next = market ?? (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
       new URL(input.verifyGroup ? '/about-us/' : '/contact-us', home?.url ?? homeUrl).href;
     if (seen.has(next)) return;
-    const page = await measure('secondaryPage', () => readPage(next, 'about'));
+    if (!await ensureWebsiteFetchBudget(next)) return;
+    const regional = Boolean(input.marketTargets && regionalHome(next, input.marketTargets));
+    const regionalEntry = Boolean(
+      retained && input.marketTargets && regionalHome(retained.url, input.marketTargets) &&
+      new URL(next).origin === new URL(retained.url).origin &&
+      new URL(next).pathname.startsWith(new URL(retained.url).pathname.replace(/\/?$/u, '/')),
+    );
+    const followLocalSubpage = Boolean(retained && input.marketTargets && (regional || regionalEntry));
+    const page = await measure('secondaryPage', () => readPage(next, followLocalSubpage ? 'home' : 'about'));
     signal.throwIfAborted();
-    if (page) { pages.push(page); fetched = true; }
+    if (!page) return;
+    pages.push(page);
+    fetched = true;
+    // With the main home already retained, the existing two-request allowance
+    // also covers the local company's own about or contacts page. Follow only its own links.
+    if (followLocalSubpage && input.marketTargets && !websiteBuyerLocations(page, source.domain, input.name)
+        .some(site => site.basis && input.marketTargets?.includes(site.country))) {
+      const root = new URL(page.url);
+      const local = (page.links ?? []).map(link => link.url).filter(url => {
+        const link = new URL(url);
+        return link.origin === root.origin && link.pathname.startsWith(root.pathname.replace(/\/?$/u, '/')) &&
+          link.href !== page.url && !seen.has(url);
+      });
+      const detail = marketPage(local, input.marketTargets) ?? local.find(url => ABOUT_PAGE.test(new URL(url).pathname));
+      if (detail && await ensureWebsiteFetchBudget(detail)) {
+        const subpage = await measure('secondaryPage', () => readPage(detail, 'about'));
+        signal.throwIfAborted();
+        if (subpage) pages.push(subpage);
+      }
+    }
   }).then(() => { if (siteState === 'pending') siteState = 'completed'; }, (error: unknown) => {
     siteState = error instanceof WebsiteDeadline ? 'deadline' : 'unavailable';
     throw error;

@@ -18,7 +18,7 @@ import {
   type ContactOutreachMode,
   type ContactPhoneType,
 } from './contact-channel-types';
-import { safeNonSocialSourceUrl } from './contact-provenance';
+import { hasDepartureSignal, safeNonSocialSourceUrl } from './contact-provenance';
 import {
   buildChannelSuppressionLookup,
   canonicalizeSuppressionValue,
@@ -511,6 +511,7 @@ export function resolveCompanyChannelOutreachMode(input: {
 
 /** 计算人级联系点的 `outreachMode`（遵守 D1=B、D2=A）。 */
 export function resolvePersonalPointOutreachMode(input: {
+  readonly affiliationStatus?: string | null;
   readonly pageLocation?: string | null;
   readonly type: string;
   readonly status?: string | null;
@@ -519,6 +520,7 @@ export function resolvePersonalPointOutreachMode(input: {
   readonly verificationMethod?: string | null;
   readonly suppressed?: boolean | null;
 }): ContactOutreachMode {
+  if (hasDepartureSignal(input.affiliationStatus)) return 'BLOCKED';
   const verification = normalizeUnifiedVerificationState(input.status, input.verificationState);
   if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
   if (!isReachablePersonalContactPointType(input.type)) return 'PROFILE_VIEW_ONLY';
@@ -1556,6 +1558,7 @@ export function buildUnifiedCompanyContactMethods(input: {
       }
 
       const outreachMode = resolvePersonalPointOutreachMode({
+        affiliationStatus: contact.affiliationStatus,
         type: point.type,
         status: point.status,
         verificationState: point.verificationState,
@@ -1639,6 +1642,7 @@ export type AnnotatedContactPoint<P> = Omit<
 /** 批量为联系人及各联系点附加当前空间禁联状态（含同号电话/WhatsApp 联动）与交互元数据（不隐藏已退订联系人/渠道）。 */
 export async function annotateContactsWithSuppression<
   C extends {
+    affiliationStatus?: string | null;
     primarySourceUrl?: string | null;
     contactPoints: ReadonlyArray<{
       type: string;
@@ -1743,6 +1747,7 @@ export async function annotateContactsWithSuppression<
       }
       const verificationState = normalizeUnifiedVerificationState(point.status, point.verificationState);
       const outreachMode = resolvePersonalPointOutreachMode({
+        affiliationStatus: contact.affiliationStatus,
         type: point.type,
         status: point.status,
         verificationState: point.verificationState,

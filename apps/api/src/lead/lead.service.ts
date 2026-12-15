@@ -1,3 +1,4 @@
+import { hasDepartureSignal } from '../discovery/contact-provenance';
 import { lookupDiscoverySource } from './discovery-source-ref';
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import { loadManufacturerProofExpiries } from './manufacturer-proof-validity';
@@ -218,7 +219,11 @@ export class LeadService {
                   company: byId.get(lead.canonicalCompanyId) ?? null,
                   hasCompanyWrittenChannel: view?.hasCompanyWrittenChannel ?? null,
                   hasNamedContactEmail: view?.hasNamedContactEmail ?? null,
-                  ...(view ? { channelSummary: view.summary } : {}),
+                  ...(view ? { channelSummary: {
+                    ...view.summary,
+                    actionabilityTier: lead.fitVerdict === 'match' && lead.queue === 'recommended'
+                      ? view.summary.actionabilityTier : 'other',
+                  } } : {}),
                 },
               };
             });
@@ -713,6 +718,7 @@ export class LeadService {
         const unsuppressedContacts = company.contacts.filter((contact) => !suppressedContactIds.has(contact.id));
         const deliverableContacts = unsuppressedContacts.filter((contact) => !isMergedContactPlaceholder(contact));
         const hasDeliverableReachability = deliverableContacts.some((contact) =>
+          !hasDepartureSignal(contact.affiliationStatus) &&
           contact.contactPoints.some(
             (point) =>
               isReachablePersonalContactPointType(point.type) &&

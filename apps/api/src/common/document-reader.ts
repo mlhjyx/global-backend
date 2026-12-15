@@ -376,7 +376,7 @@ function mergeCatalogHalfOutputs(top: CatalogOutput, bottom: CatalogOutput): Cat
 
 export function resolveVisionModels(): { primary: string; models: string[]; swappedByCooldown: boolean } {
   const primary = (process.env.SELLER_DOCUMENTS_VISION_MODEL || 'gpt-6.2-sol').trim();
-  const defaultFallback = primary === 'gemini-3.8-flash' ? 'gpt-6.2-sol' : 'gemini-3.8-flash';
+  const defaultFallback = primary === 'gpt-6-luna' ? 'gpt-6.2-sol' : 'gpt-6-luna';
   const fallback = (process.env.SELLER_DOCUMENTS_VISION_FALLBACK_MODEL || defaultFallback).trim();
   const base = fallback && fallback !== primary ? [primary, fallback] : [primary];
   if (base.length > 1) {

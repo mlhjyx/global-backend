@@ -1,3 +1,4 @@
+import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import { CONTACT_PATH_LOOKUP_EVENT } from './understanding.constants';
@@ -169,18 +170,6 @@ type CompanyRefreshInput = CustomerCommand & { workspaceId: string; runId: strin
 type CompanyRefreshMarker = 'streamingL2RunId' | 'companyPipelineRunId';
 
 /** 只有本 workspace 可见的 DiscoveryRun 才接受 run 级评分留痕（外键不能拖垮整批评分）。 */
-async function visibleDiscoveryRunId(
-  tx: Prisma.TransactionClient,
-  candidate: string | undefined,
-): Promise<string | null> {
-  if (!candidate) return null;
-  const run = await tx.discoveryRun.findUnique({
-    where: { id: candidate },
-    select: { id: true },
-  });
-  return run?.id ?? null;
-}
-
 /** PR-06b：每批一条不可变评分快照；无 DiscoveryRun 时 no-op，按 batchRef 去重。 */
 async function recordScoredBatch(
   tx: Prisma.TransactionClient,
@@ -230,8 +219,10 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
         isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 60_000,
       });
     } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError) ||
-          !['P2034', 'P2002', 'P2025'].includes(error.code) || attempt >= 3) throw error;
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || attempt >= 3) throw error;
+      // A raw SQL deadlock also aborts the entire page (scores, outbox and receipt).
+      const deadlock = error.code === 'P2010' && error.meta?.code === '40P01';
+      if (!deadlock && !['P2034', 'P2002', 'P2025'].includes(error.code)) throw error;
     }
   }
 }
@@ -301,7 +292,7 @@ export function createQualifyActivities(deps: {
       const attempt = companyId ? undefined : scoringAttempt(args);
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
-      const { icpForScoring, discoveryRunId } = await deps.prisma.withWorkspace(
+      const { icpForScoring, discoveryRunId, fromJobs } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
           const icp = await tx.icpDefinition.findUnique({
@@ -314,7 +305,13 @@ export function createQualifyActivities(deps: {
             icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
               ? (icp.companyAttributes as Record<string, unknown>)
               : {};
-          // 虚假/跨租户 id 视为未提供：不能让 run_event 的外键把整批评分拖垮。
+          const run = args.discoveryRunId ? await tx.discoveryRun.findUnique({
+            where: { id: args.discoveryRunId, workspaceId: args.workspaceId, icpId: args.icpId },
+            select: { id: true, stats: true, companyJobs: { take: 1, select: { id: true } } },
+          }) : null;
+          // 流式任务即使召回为空也不得回退到整个空间。手工重评和没有任务行的旧流程沿用原范围。
+          if (args.discoveryRunId && !run) throw new Error('QUALIFY_RUN_SCOPE_MISMATCH');
+          const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
           return {
             icpForScoring: {
               rules: icp.rules.map(
@@ -331,7 +328,8 @@ export function createQualifyActivities(deps: {
               committeeRoles: icp.roles.map((r) => ({ role: r.role, title: r.title })),
               strictSizeGate: icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true,
             },
-            discoveryRunId: await visibleDiscoveryRunId(tx, args.discoveryRunId),
+            discoveryRunId: run?.id ?? null,
+            fromJobs: !!streaming || !!run?.companyJobs.length,
           };
         },
       );
@@ -362,9 +360,21 @@ export function createQualifyActivities(deps: {
       const needsContactCompanyIds = new Set<string>();
       for (;;) {
         const page = await scoreOnce<ScoredPage>(deps.prisma, args.workspaceId, attempt, batchNo, async (tx) => {
+          // Job rows can outlive a removed company. Page over surviving companies only.
+          const jobs = !companyId && fromJobs && discoveryRunId
+            ? await tx.$queryRaw<Array<{ id: string }>>`
+                SELECT j.canonical_company_id AS id
+                FROM discovery_company_job j
+                JOIN canonical_company c ON c.workspace_id = j.workspace_id AND c.id = j.canonical_company_id
+                WHERE j.workspace_id = ${args.workspaceId}::uuid AND j.run_id = ${discoveryRunId}::uuid
+                  ${cursor ? Prisma.sql`AND j.canonical_company_id > ${cursor}::uuid` : Prisma.empty}
+                ORDER BY j.canonical_company_id LIMIT ${batchSize}`
+            : null;
+          if (jobs?.length === 0) return null;
+          const pageIds = jobs ? { in: jobs.map(job => job.id) } : cursor ? { gt: cursor } : undefined;
           const companies = await tx.canonicalCompany.findMany({
             take: batchSize,
-            ...(companyId ? { where: { id: companyId } } : cursor ? { where: { id: { gt: cursor } } } : {}),
+            where: { id: companyId ?? pageIds },
             orderBy: { id: 'asc' },
             include: {
               contacts: { include: { contactPoints: true } },
@@ -423,6 +433,7 @@ export function createQualifyActivities(deps: {
               .filter((companyId): companyId is string => companyId !== undefined),
           );
           const scoredCompanies = companies.filter((company) => !quarantinedCompanyIds.has(company.id));
+          const excludedRoles = await loadExcludedBuyerRoles(tx, args.workspaceId, scoredCompanies.flatMap(c => c.contacts));
           // 第五门制裁筛查（召回优先，内存索引）先对整批算完：这次没有命中的公司，要一次读出库里的命中。
           const screens = new Map(
             scoredCompanies.map((company) => [company.id, deps.sanctionsScreening?.screen(company.name, company.country)]),
@@ -507,7 +518,7 @@ export function createQualifyActivities(deps: {
                 revenueUsd: c.revenueUsd,
                 attributes: c.attributes as Record<string, unknown> | null,
                 status: c.status,
-                contacts: mapContactsForScoring(c.contacts),
+                contacts: mapContactsForScoring(c.contacts, excludedRoles),
                 companyContactPoints: reachableCompanyContactPoints(c.companyContactPoints, suppressions, c, channelsByCompany.get(c.id)).map(
                   (p) => ({ kind: p.kind, status: p.status }),
                 ),
@@ -948,6 +959,11 @@ export type QualifyActivities = ReturnType<typeof createQualifyActivities>;
 
 function mapContactsForScoring(
   contacts: ReadonlyArray<{
+    id: string;
+    affiliationStatus: string | null;
+    roleStatus: string;
+    department: string | null;
+    buyingRole: string | null;
     title: string | null;
     seniority: string | null;
     contactPoints: ReadonlyArray<{
@@ -959,8 +975,14 @@ function mapContactsForScoring(
       verificationMethod?: string | null;
     }>;
   }>,
+  excludedRoles: ReadonlySet<string>,
 ) {
   return contacts.map((ct) => ({
+    isTargetRole: !excludedRoles.has(ct.id),
+    affiliationStatus: ct.affiliationStatus,
+    roleStatus: ct.roleStatus,
+    department: ct.department,
+    buyingRole: ct.buyingRole,
     title: ct.title,
     seniority: ct.seniority,
     contactPoints: ct.contactPoints.map((p) => ({

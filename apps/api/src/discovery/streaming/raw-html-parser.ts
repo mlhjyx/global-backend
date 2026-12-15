@@ -1113,7 +1113,11 @@ function uniqueCapped(values: Iterable<string>, cap = MAX_ARRAY_ITEMS): string[]
 export function websiteLegalText(html: string): string {
   return decodeHtmlEntities(html.replace(/<!--[^]*?-->/gu, ' ')
     .replace(/<(script|style|noscript|template)\b[^>]*>[^]*?<\/\1>/giu, ' ')
-    .replace(/<[^>]+>/gu, ' ')).replace(/\s+/gu, ' ');
+    .replace(/<\/?(?:address|article|aside|blockquote|br|dd|div|dl|dt|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>/giu, '\n')
+    .replace(/<[^>]+>/gu, ' '))
+    .replace(/[^\S\n]+/gu, ' ')
+    .replace(/\s*\n\s*/gu, '\n')
+    .trim();
 }
 
 function cleanedBodyHtml(html: string): string {

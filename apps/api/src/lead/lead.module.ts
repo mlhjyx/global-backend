@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ContentEvidenceService } from '../company/content-evidence.service';
 import { LeadService } from './lead.service';
 import { LeadController } from './lead.controller';
 import { OutreachDraftService } from './outreach-draft.service';
@@ -9,6 +10,6 @@ import { IcpModule } from '../icp/icp.module';
   // ExecutionBudgetModule exports the workspace-grant authority the draft endpoint consumes.
   imports: [ExecutionBudgetModule, IcpModule],
   controllers: [LeadController],
-  providers: [LeadService, OutreachDraftService],
+  providers: [LeadService, OutreachDraftService, ContentEvidenceService],
 })
 export class LeadModule {}

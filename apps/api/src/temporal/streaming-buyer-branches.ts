@@ -1,9 +1,10 @@
 import { normalizeCountryValue } from '../discovery/company-normalization';
+import { normalizeCompanyName } from '../discovery/identity';
 import type { Prisma } from '@prisma/client';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
-import { samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
+import { companyRegistration, samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
 import { boundRegistration, readBuyerOperator, registrableBuyerRelation } from '../discovery/streaming/buyer-operator';
-import { appendRunEvent } from '../discovery/run2/run-events';
+import type { RunEventInput } from '../discovery/run2/run-events';
 import { STREAMING_L1_BUYER_PSC_MAX_HOPS } from '../execution-limits/streaming-l1-limits';
 
 interface Company { id: string; name: string; country: string | null; domain: string | null; attributes: unknown }
@@ -38,6 +39,44 @@ type Buyer = ReturnType<typeof identity> & {
   key: string;
 };
 
+function hasCrossBorderTargetOps(foreign: Buyer, targetCountry: string): boolean {
+  const sites = Array.isArray(foreign.evidence.buyerCountries)
+    ? foreign.evidence.buyerCountries.map(record)
+    : [];
+  const hasLocalRegistration = sites.some(site =>
+    site.kind === 'registration' && normalizeCountryValue(String(site.country ?? '')) === targetCountry);
+  if (hasLocalRegistration) return false;
+  return sites.some(site =>
+    site.kind === 'operations' && site.targetMarket === true &&
+    (site.basis === 'purchasing' || site.basis === 'manufacturing') &&
+    normalizeCountryValue(String(site.country ?? '')) === targetCountry);
+}
+
+/** Explicit corporate group or control-chain proof across countries; never merges from domain alone. */
+function sameCrossBorderGroupProof(a: Buyer, b: Buyer): boolean {
+  const regA = companyRegistration(a.attributes);
+  const regB = companyRegistration(b.attributes);
+  if (a.controlChain.length || b.controlChain.length) {
+    const numbers = (buyer: Buyer, own: string | null) => [
+      own, ...buyer.controlChain.flatMap(link => [link.subjectNumber, link.registrationNumber]),
+    ].filter((n): n is string => Boolean(n));
+    const registered = new Set(numbers(a, regA));
+    if (numbers(b, regB).some(number => registered.has(number))) return true;
+  }
+  const nameA = normalizeCompanyName(a.name);
+  const nameB = normalizeCompanyName(b.name);
+  const matches = (group: PurchasingGroupEvidence | undefined, otherName: string, otherNumber: string | null) => {
+    if (!group) return false;
+    if (group.registrationNumber && otherNumber) return group.registrationNumber === otherNumber;
+    const groupName = normalizeCompanyName(group.name);
+    return Boolean(groupName.length >= 3 && groupName === otherName);
+  };
+  return matches(a.purchasingGroup, nameB, regB) ||
+    matches(b.purchasingGroup, nameA, regA) ||
+    Boolean(a.purchasingGroup && b.purchasingGroup &&
+      matches(a.purchasingGroup, normalizeCompanyName(b.purchasingGroup.name), b.purchasingGroup.registrationNumber ?? null));
+}
+
 function related(a: Buyer, b: Buyer): boolean {
   const left = boundRegistration(a.attributes) ?? a.operator;
   const right = boundRegistration(b.attributes) ?? b.operator;
@@ -45,7 +84,12 @@ function related(a: Buyer, b: Buyer): boolean {
   if (a.independentPurchasing || b.independentPurchasing) return false;
   const countryA = normalizeCountryValue(a.country);
   const countryB = normalizeCountryValue(b.country);
-  if (countryA && countryB && countryA !== countryB) return false;
+  if (countryA && countryB && countryA !== countryB) {
+    if (left && right && left.scheme === right.scheme) return false;
+    const crossBorderTargetMatch =
+      hasCrossBorderTargetOps(a, countryB) || hasCrossBorderTargetOps(b, countryA);
+    return crossBorderTargetMatch && sameCrossBorderGroupProof(a, b);
+  }
   const domain = registrableBuyerRelation(a, b);
   if (domain) return 'match' in domain;
   if (left && right && left.scheme === right.scheme && a.domain && a.domain === b.domain) return false;
@@ -56,12 +100,22 @@ function related(a: Buyer, b: Buyer): boolean {
 function strength(buyer: Buyer): number[] {
   const e = buyer.evidence;
   const citations = Array.isArray(e.fitEvidence) ? e.fitEvidence.map(record) : [];
+  const sites = Array.isArray(e.buyerCountries) ? e.buyerCountries.map(record) : [];
+  const targetPurchasing = sites.some(site => site.targetMarket === true && site.basis === 'purchasing');
+  const buyerCountry = normalizeCountryValue(buyer.country);
+  const foreignOnlyTargetOps = Boolean(buyerCountry) &&
+    sites.some(site => site.targetMarket === true && site.kind === 'operations' &&
+      normalizeCountryValue(String(site.country ?? '')) !== buyerCountry) &&
+    !sites.some(site => site.kind === 'registration' &&
+      normalizeCountryValue(String(site.country ?? '')) !== buyerCountry);
   const direct = citations.some(c => c.source === 'current_page' || c.source === 'verified_shop');
   const channel = ['distributor', 'wholesaler', 'retailer'].includes(String(e.tradeRole));
   return [
     Number(buyer.verdict === 'match'),
     Number(buyer.independentPurchasing),
     Number(typeof record(record(e.buyerSource).procurementResponsibility).quote === 'string'),
+    Number(targetPurchasing),
+    Number(!foreignOnlyTargetOps),
     Number(e.independentSupplyCheck === 'proved'),
     Number(e.distributorIcp === true && channel && direct),
     Number(direct),
@@ -80,15 +134,18 @@ function compareEvidence(a: Buyer, b: Buyer): number {
 }
 
 interface BuyerSelection {
+  events: RunEventInput[];
   duplicates: Set<string>;
   reviews: Map<string, string>;
   matches: number;
   weak: number | undefined;
 }
 
-/** The caller has written company_done and holds the run lock until all projections commit. */
-export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  icpId: string, companyId: string, includeWeak: boolean): Promise<BuyerSelection | undefined> {
+type CurrentEvidence = Record<string, unknown> & { companyId: string; verdict: string };
+
+async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
+  pending: CurrentEvidence, includeWeak: boolean, recheck: boolean) {
+  if (pending.verdict !== 'match' && !(includeWeak && pending.verdict === 'weak')) return;
   const jobs = await tx.discoveryCompanyJob.findMany({
     where: { workspaceId, runId, verdictDeep: { in: includeWeak ? ['match', 'weak'] : ['match'] },
       OR: [{ lastErrorCode: null }, { lastErrorCode: 'L1_DUPLICATE_BUYER' }] },
@@ -101,6 +158,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
   const events = await tx.runEvent.findMany({ where: { workspaceId, runId, type: 'company_done',
     payload: { path: ['stage'], equals: 'l1_extract_fit' } }, orderBy: { seq: 'asc' }, select: { payload: true } });
   const evidence = new Map(events.map(({ payload }) => [record(payload).companyId, record(payload)]));
+  if (!recheck) evidence.set(pending.companyId, pending);
   const buyers: Buyer[] = companies.flatMap(company => {
     const e = evidence.get(company.id);
     if (!e) return [];
@@ -108,20 +166,51 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
     return [{ ...identity({ ...company, domain }, e.buyerSource), evidence: e, accepted: false,
       verdict: byId.get(company.id)!.verdictDeep!, key: company.dedupeKey + ':' + company.id }];
   });
-  const current = buyers.find(b => b.id === companyId);
+  const current = buyers.find(b => b.id === pending.companyId);
   if (!current) return;
   // Reconsider only the connected component. A missing registration must never
   // bridge two conflicting registrations, even if that company arrived first.
   const component = new Set([current]);
+  if (recheck) {
+    // Also reconsider former peers now separated by verified registry numbers.
+    // The grouping step below still uses related() and cannot merge the two.
+    for (const buyer of buyers) {
+      const relation = registrableBuyerRelation(current, buyer);
+      if (relation && 'distinct' in relation) component.add(buyer);
+    }
+  }
   for (const member of component) {
     for (const other of buyers) if (!component.has(other) && related(member, other)) component.add(other);
   }
   if (component.size < 2) return;
-  const members = [...component];
+  return { jobs, byId, members: [...component] };
+}
+
+/** Caller owns the run and current job. No event may be appended until all group writes finish. */
+export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
+  icpId: string, pending: CurrentEvidence, includeWeak: boolean, writeFit: (() => Promise<void>) | undefined,
+): Promise<BuyerSelection | undefined> {
+  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak, !writeFit);
+  if (!group) {
+    await writeFit?.();
+    return;
+  }
+  const { jobs, byId, members } = group;
+  const { companyId } = pending;
   const ids = members.map(b => b.id);
-  // Serialize against a concurrent human acceptance before reading its decision.
-  await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${workspaceId}::uuid AND icp_id = ${icpId}::uuid
-    AND canonical_company_id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`;
+  const events: RunEventInput[] = [];
+  // Match scoreCandidates' canonical company order, including the current upsert.
+  // Locking only existing leads in one pass misses a new row in the middle.
+  const lockLeads = async (companies: string[]) => {
+    if (!companies.length) return;
+    await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${workspaceId}::uuid AND icp_id = ${icpId}::uuid
+      AND canonical_company_id = ANY(${companies}::uuid[]) ORDER BY canonical_company_id FOR UPDATE`;
+  };
+  await lockLeads(ids.filter(id => id < companyId));
+  if (writeFit) await writeFit();
+  else await lockLeads([companyId]);
+  await lockLeads(ids.filter(id => id > companyId));
+  // Re-read human acceptance only after locking the whole component.
   const leads = await tx.lead.findMany({
     where: { workspaceId, icpId, canonicalCompanyId: { in: ids } },
     select: { id: true, canonicalCompanyId: true, status: true, fitReasons: true,
@@ -176,7 +265,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
       }
       if (duplicate || review || job.lastErrorCode !== code) {
         const registration = registrableBuyerRelation(buyer, winner);
-        await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage', payload: {
+        events.push({ workspaceId, runId, type: 'company_entered_stage', payload: {
           stage: duplicate ? 'l1_duplicate_buyer' : review ? 'buyer_representative_review' : 'buyer_representative_changed',
           companyId: buyer.id, matchedCompanyId: winner.id, branchDomain: buyer.domain,
           ...(duplicate && buyer.evidence.buyerSource ? { buyerSource: buyer.evidence.buyerSource } : {}),
@@ -185,12 +274,12 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
         } });
       }
       if (duplicate && buyer.id !== companyId && job.lastErrorCode === null) {
-        await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage',
+        events.push({ workspaceId, runId, type: 'company_entered_stage',
           payload: { stage: 'buyer_representative_changed', companyId: buyer.id, matchedCompanyId: winner.id } });
       }
     }
   }
-  return { duplicates, reviews,
+  return { events, duplicates, reviews,
     weak: includeWeak ? jobs.filter(job => job.verdictDeep === 'weak' && !duplicates.has(job.canonicalCompanyId)).length : undefined,
     matches: jobs.filter(job => job.verdictDeep === 'match' && !duplicates.has(job.canonicalCompanyId)).length };
 }
