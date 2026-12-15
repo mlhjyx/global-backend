@@ -33,7 +33,8 @@ import {
 const ALL_PURPOSES: readonly ContentEvidencePurpose[] = CONTENT_EVIDENCE_PURPOSES;
 const DIRECTED_PURPOSES: readonly ContentEvidencePurpose[] = ['email', 'whatsapp'];
 
-const INTERNAL_ONLY_TYPE_SET = new Set(['internal', 'internal_note', 'operator_note']);
+export const FORBIDDEN_EXPRESSION_TYPE = 'forbidden_expression_candidate';
+const INTERNAL_ONLY_TYPE_SET = new Set(['internal', 'internal_note', 'operator_note', FORBIDDEN_EXPRESSION_TYPE]);
 const CUSTOMER_EXCLUSIVE_TYPE_SET = new Set([
   'customer_quote',
   'customer_price',
@@ -529,6 +530,19 @@ function sentenceMatchesFact(
   return phrases.some((p) => p.length >= 8 && normSent.includes(p));
 }
 
+// The general mention resolver bounds a batch to 100 excluded terms.
+// A seller's explicit withdrawals must be checked even beyond that limit.
+export function mentionsWithdrawnOffering(
+  text: string, selectedNames: readonly string[], withdrawnNames: readonly string[],
+): boolean {
+  for (let start = 0; start < withdrawnNames.length; start += 100) {
+    if (analyzeProductMentions(text, selectedNames, withdrawnNames.slice(start, start + 100)).mentionsExcluded) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function reviewContentText(input: {
   readonly text: string;
   readonly purpose: ContentEvidencePurpose;
@@ -659,12 +673,10 @@ export function reviewContentText(input: {
     }
 
     if (input.excludedOfferingNames.length > 0) {
-      const mentionCheck = analyzeProductMentions(
-        span.sentence,
-        selectedNames,
-        input.excludedOfferingNames,
-      );
-      if (mentionCheck.mentionsExcluded) {
+      const excluded = input.purpose === 'email'
+        ? mentionsWithdrawnOffering(span.sentence, selectedNames, input.excludedOfferingNames)
+        : analyzeProductMentions(span.sentence, selectedNames, input.excludedOfferingNames).mentionsExcluded;
+      if (excluded) {
         pushIssue('OUT_OF_SCOPE_OFFERING_MENTIONED', '句子提及当前未选定或已取消勾选的其他卖家产品');
       }
     }
@@ -679,7 +691,8 @@ export function reviewContentText(input: {
         (c) => !allowedCerts.has(c) && inactive.certTokens.has(c),
       );
       const phraseHit = inactive.distinctivePhrases.some(
-        (p) => !activePhraseSet.has(p) && normSentence.includes(p),
+        (p) => (inactive.type.trim().toLowerCase() === FORBIDDEN_EXPRESSION_TYPE || !activePhraseSet.has(p)) &&
+          normSentence.includes(p),
       );
       if (!certHit && !phraseHit) continue;
       if (certHit) handledCerts.add(certHit);
