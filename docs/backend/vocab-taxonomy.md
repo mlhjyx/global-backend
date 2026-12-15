@@ -17,7 +17,7 @@
 解析逻辑实现在 [apps/api/src/discovery/taxonomy-resolver.ts](../../apps/api/src/discovery/taxonomy-resolver.ts)：
 
 1. 先规范化输入词并查 `TermAlias`；命中直接返回规范节点（零模型调用、零出网，覆盖全部国家词和高频行业词）。
-2. 未命中且调用方允许模型回填时，调用 `taxonomy.normalize`（`prompt-v5`，持久投影 `taxonomy-code/v2`，兼容重放历史 `v1`；`primaryAttemptTimeoutMs=60s`、`timeoutMs=120s`）。每次至多读取 500 个节点并按编码排序逐行展示（CPV 附有效前缀与父码、ISIC 标注制造业 C 覆盖 10-33 大类、FDA 仅展示官方英文器械名与 21 CFR 法规号），输出显式区分 `decision: "match" | "no_applicable_code"`、`match_type` 与独立判断的 `official_code`。后处理（[taxonomy-normalize-decision.ts](../../apps/api/src/ai-tasks/taxonomy-normalize-decision.ts)）按编码标准确定性核验：显式拒答与不匹配类型直接留空，FDA 仅放行精确一致的 3 字母码（禁用祖先回退），国家核验 ISO 3166-1/2 归属，ISIC/CPV/NAICS 核验 `official_code` 在候选表内存在真实前缀祖先且模型所选 `code` 确为其自身或真实祖先（自选码与官方码矛盾时直接失败留空，绝不替模型换码）。核验通过且节点存在于 `CanonicalTaxonomy` 后写回 `TermAlias`，供后续确定性复用。注：FDA 提示规则针对当前平台 RA 候选码编写，未来扩充词表时需同步复核。
+2. 未命中且调用方允许模型回填时，调用 `taxonomy.normalize`（`prompt-v6`，持久投影 `taxonomy-code/v2`，兼容重放历史 `v1`；`primaryAttemptTimeoutMs=60s`、`timeoutMs=120s`）。每次至多读取 500 个节点并按编码排序逐行展示（CPV 附有效前缀与父码、ISIC 标注制造业 C 覆盖 10-33 大类、FDA 仅展示官方英文器械名与 21 CFR 法规号），输出显式区分 `decision: "match" | "no_applicable_code"`、`match_type` 与独立判断的 `official_code`。后处理（[taxonomy-normalize-decision.ts](../../apps/api/src/ai-tasks/taxonomy-normalize-decision.ts)）按编码标准确定性核验：显式拒答与不匹配类型直接留空，FDA 仅放行精确一致的 3 字母码（禁用祖先回退），国家核验 ISO 3166-1/2 归属，ISIC/CPV/NAICS 核验 `official_code` 在候选表内存在真实前缀祖先且模型所选 `code` 确为其自身或真实祖先（自选码与官方码矛盾时直接失败留空，绝不替模型换码）。核验通过且节点存在于 `CanonicalTaxonomy` 后，只有请求、执行和网关解析的模型均为当前首选，才写回 `TermAlias`，供后续确定性复用。注：FDA 提示规则针对当前平台 RA 候选码编写，未来扩充词表时需同步复核。
 3. 在发现热路径里，只有路由到了声明 `consumesResolvedTaxonomy` 的数据源（如 `wikidata`、`openstreetmap`）时才允许调用模型归一；只路由不消费词表结果的源时只查确定性别名。若单条查询的模型归一调用失败，自动回退各源内置词表继续执行，并在运行统计中记录 `taxonomyFallback` / `taxonomyModelSkipped`。
 
 ## FDA 产品精修与专科检索

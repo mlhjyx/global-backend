@@ -813,7 +813,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
-    promptVersion: 'prompt-v5',
+    promptVersion: 'prompt-v6',
     description: TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
     outputSchema: TAXONOMY_NORMALIZE_OUTPUT_SCHEMA,
     allowedTools: [], // 纯生成，无工具
