@@ -770,7 +770,7 @@ export class WeeklyReportService {
       select: { companyId: true, kind: true, value: true, status: true },
       orderBy: [{ kind: 'asc' }, { value: 'asc' }],
     });
-    const companyChannels = await loadCompanyContactChannels(tx, companyIds);
+    const companyChannels = await loadCompanyContactChannels(tx, companyIds, true);
     // M4: named decision makers + their contact points. The PII read extension decrypts fullName
     // and contact_point.value on this transaction; suppressed emails/domains are filtered below.
     const contactRows = await tx.canonicalContact.findMany({
@@ -934,7 +934,8 @@ export class WeeklyReportService {
        * suppressed host (or a parent domain of one) is never exported or suggested.
        */
       reachablePoints: (company: ReportCompany) =>
-        reachableCompanyContactPoints(pointsByCompany.get(company.id) ?? [], suppressions, company),
+        reachableCompanyContactPoints(pointsByCompany.get(company.id) ?? [], suppressions, company,
+          channelsByCompany.get(company.id)),
       reachableChannels: (company: ReportCompany) =>
         filterReachableCompanyChannels(channelsByCompany.get(company.id) ?? [], suppressions, company, globalHardBounces),
       screenings: new Map<string, PriorScreening>(screenings.map((row) => [row.canonicalCompanyId, row])),

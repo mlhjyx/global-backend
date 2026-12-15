@@ -1,3 +1,4 @@
+import { companyChannelDedupeKey } from './contact-channels-backfill';
 import { isReviewableCompanyChannel, loadCompanyContactChannels, mergeLegacyCompanyChannelFallbacks } from './company-channels';
 import { effectiveEmailVerificationState } from '../enrichment/buying-committee';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
@@ -67,10 +68,10 @@ export async function reviewImageContact(tx: Prisma.TransactionClient, ctx: Requ
         AND p.id = ${targetId}::uuid AND p.type = 'email' AND p.page_location = 'image_ocr'
       FOR UPDATE OF c, p`;
     if (!point) missing();
-    previous = point.status;
     const effective = effectiveEmailVerificationState({ ...point, type: 'email' });
     const current = point.status === 'BLOCKED' ? 'BLOCKED'
       : effective === 'UNKNOWN' || !effective ? point.status : effective;
+    previous = current;
     if (!shouldApply(input, current, isPendingImageContact({ ...point, pageLocation: 'image_ocr' }))) return unchanged;
     const verdict = decision === 'VALID' ? 'valid' : 'invalid';
     const columns = verifiedAtStateColumns(transitionVerificationState(
@@ -92,10 +93,13 @@ export async function reviewImageContact(tx: Prisma.TransactionClient, ctx: Requ
     const primary = channels.find(row => row.id === targetId);
     // Older companies may only have a contact_form point. Apply the same precedence
     // as the package so a superseded form cannot override a channel tombstone.
-    const forms = primary ? [] : await tx.companyContactPoint.findMany({
+    const forms = primary && primary.channel !== 'form_url' ? [] : await tx.companyContactPoint.findMany({
       where: { workspaceId, companyId, kind: 'contact_form' },
-      select: { id: true, kind: true, value: true, status: true, sourceKind: true, lastSeenAt: true },
+      select: { id: true, kind: true, value: true, status: true, sourceKind: true, lastSeenAt: true, updatedBy: true },
+      orderBy: [{ value: 'asc' }, { id: 'asc' }],
     });
+    const legacy = forms.find(form => form.id === targetId);
+    if (!primary && legacy?.status === decision) return unchanged;
     const channel = primary ?? mergeLegacyCompanyChannelFallbacks(channels, forms, null).find(row => row.id === targetId);
     if (!channel || !isReviewableCompanyChannel(channel)) missing();
     previous = channel.status;
@@ -108,11 +112,26 @@ export async function reviewImageContact(tx: Prisma.TransactionClient, ctx: Requ
             ...(decision === 'VALID' ? { subjectVerified: true } : {}) },
         })
       : await tx.companyContactPoint.updateMany({
-          where: { ...where, kind: 'contact_form', value: forms.find(form => form.id === targetId)!.value },
+          where: { ...where, kind: 'contact_form', value: legacy!.value },
           data: { status: decision, updatedBy: userId,
             statusReason: decision === 'VALID' ? 'OPERATOR_CONFIRMED' : 'OPERATOR_REJECTED' },
         });
     if (result.count !== 1) conflict();
+    if (channel.channel === 'form_url') {
+      // Keep automatic legacy copies in step with the reviewed form for scoring and exports.
+      const key = companyChannelDedupeKey('form_url', channel.value);
+      for (const form of forms) {
+        if (form.id === targetId || form.status === 'INVALID' || form.status === decision ||
+            companyChannelDedupeKey('form_url', form.value) !== key) continue;
+        const synced = await tx.companyContactPoint.updateMany({
+          where: { workspaceId, companyId, id: form.id, kind: 'contact_form', value: form.value,
+            updatedBy: form.updatedBy, status: form.status },
+          data: { status: decision, updatedBy: userId,
+            statusReason: decision === 'VALID' ? 'OPERATOR_CONFIRMED' : 'OPERATOR_REJECTED' },
+        });
+        if (synced.count !== 1) conflict();
+      }
+    }
   } else {
     // Confirmation uses claimPublishedNumber, which also verifies the person and ownership.
     const where = { id: targetId, workspaceId, companyId, pageLocation: 'image_ocr',

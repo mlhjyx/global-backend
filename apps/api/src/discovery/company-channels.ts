@@ -1308,7 +1308,7 @@ export async function loadCompanyContactChannelsByCompany(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
 ): Promise<Map<string, StoredCompanyContactChannel[]>> {
-  const channels = await loadCompanyContactChannels(tx, companyIds);
+  const channels = await loadCompanyContactChannels(tx, companyIds, true);
   const byCompany = new Map<string, StoredCompanyContactChannel[]>();
   for (const ch of channels) {
     if (!ch.companyId) continue;
@@ -1873,6 +1873,7 @@ export async function loadCanonicalCompanyChannels(
       .map(({ kind, value, status }) => ({ kind, value, status })),
     suppressions,
     company,
+    rawChannels,
   );
   const contactChannels = filterReachableCompanyChannels(
     mergedChannels,

@@ -679,7 +679,7 @@ export class DiscoveryController {
   @RequireScopes('acquisition:write')
   @AllowImageContactReview()
   @HttpCode(200)
-  @ApiOperation({ summary: '人工核对本线索公司的图片联系方式，不调用外部验真服务',
+  @ApiOperation({ summary: '人工核对本线索的公司渠道和图片联系方式，不调用外部验真服务',
     description: '成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。' })
   @ApiBody({ schema: {
     type: 'object', additionalProperties: false, required: ['targetId', 'kind', 'decision', 'expectedStatus', 'basis'],
@@ -696,7 +696,7 @@ export class DiscoveryController {
   } })
   @ApiResponse({ status: 400, description: '复核依据或操作无效' })
   @ApiResponse({ status: 403, description: '缺少负责人授权或管理权限' })
-  @ApiResponse({ status: 404, description: '线索或同公司图片渠道不存在' })
+  @ApiResponse({ status: 404, description: '线索或同公司可复核渠道不存在' })
   @ApiResponse({ status: 409, description: '渠道状态已变化，请刷新' })
   reviewImageContact(@Ctx() ctx: RequestContext, @Param('leadId', ParseUUIDPipe) leadId: string, @Body() body: unknown) {
     return this.discovery.reviewImageContact(ctx, leadId, body).then(result => envelope(result));
