@@ -63,10 +63,27 @@ export interface SearxResponse {
 }
 
 /**
- * 默认通用搜索必须在线的主力网页引擎，须与仓库模板 `infra/searxng/settings.yml`
- * 中启用的主力通用网页引擎保持一致；调用方显式传 `query.engines` 时以传入列表为准。
+ * 默认通用搜索必须在线的主力网页引擎（与当前线上启用的主力通用网页引擎一致）。
+ * 运行时优先读取环境变量 `SEARXNG_REQUIRED_GENERAL_ENGINES`（逗号分隔）；未配置或为空时使用此默认值。
+ * 调用方显式传 `query.engines` 时以传入列表为准。
  */
-export const SEARXNG_REQUIRED_GENERAL_ENGINES: readonly string[] = Object.freeze(['bing']);
+export const SEARXNG_REQUIRED_GENERAL_ENGINES: readonly string[] = Object.freeze(['yandex']);
+
+export function resolveSearxRequiredGeneralEngines(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] {
+  const raw = env.SEARXNG_REQUIRED_GENERAL_ENGINES;
+  if (typeof raw !== 'string') return SEARXNG_REQUIRED_GENERAL_ENGINES;
+  const parsed: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(',')) {
+    const normalized = part.trim().toLowerCase();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    parsed.push(normalized);
+  }
+  return parsed.length > 0 ? Object.freeze(parsed) : SEARXNG_REQUIRED_GENERAL_ENGINES;
+}
 
 export type SearxngUnavailableKind = 'suspended' | 'transient' | 'unavailable';
 
@@ -131,11 +148,15 @@ export function evaluateSearxRequiredEngines(
   query: Pick<SearxQuery, 'engines' | 'categories'>,
   resultCount: number,
   unresponsiveEngines: readonly SearxUnresponsiveEngine[],
+  env: NodeJS.ProcessEnv = process.env,
 ): void {
   if (unresponsiveEngines.length === 0) return;
+  if (!query.engines?.length && query.categories?.length && !query.categories.includes('general')) {
+    return;
+  }
   const required = query.engines?.length
     ? query.engines.map((e) => e.trim().toLowerCase()).filter(Boolean)
-    : SEARXNG_REQUIRED_GENERAL_ENGINES;
+    : resolveSearxRequiredGeneralEngines(env);
   if (required.length === 0) return;
   const byEngine = new Map<string, string>();
   for (const [eng, reason] of unresponsiveEngines) {
