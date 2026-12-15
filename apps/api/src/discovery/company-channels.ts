@@ -1333,11 +1333,13 @@ export function reachableChannelsForCompany(
   outreachMode: ContactOutreachMode;
   suppressed: boolean;
 }> {
-  return filterReachableCompanyChannels(
+  const channels = filterReachableCompanyChannels(
     channelsByCompany.get(company.id) ?? [],
     suppressions,
     company,
-  ).map((ch) => ({
+  );
+  // Detail views keep blocked numbers for verification. Do not pass them to scoring as reachable.
+  return channels.filter(ch => ch.outreach_mode !== 'BLOCKED').map((ch) => ({
     channel: ch.channel,
     status: ch.status,
     subjectVerified: ch.subject_verified !== false,
