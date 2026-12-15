@@ -276,8 +276,15 @@ export function prepareScopedSellerOutreachFacts(input: {
   if (!scoped.ok) {
     return { scoped, facts: [] };
   }
-  const facts: OutreachFact[] = [{ key: 'seller.name', text: clip(input.seller.name) }];
-  if (input.seller.website) facts.push({ key: 'seller.website', text: clip(input.seller.website) });
+  return formatScopedSellerFacts(input.seller, scoped);
+}
+
+export function formatScopedSellerFacts(
+  seller: Pick<OutreachSellerInput, 'name' | 'website'>,
+  scoped: ScopedOutreachMaterialsResult,
+): { scoped: ScopedOutreachMaterialsResult; facts: OutreachFact[] } {
+  const facts: OutreachFact[] = [{ key: 'seller.name', text: clip(seller.name) }];
+  if (seller.website) facts.push({ key: 'seller.website', text: clip(seller.website) });
   if (scoped.summary) facts.push({ key: 'seller.summary', text: clip(scoped.summary) });
   for (const claim of scoped.claims.slice(0, MAX_CLAIM_FACTS)) {
     facts.push({ key: `seller.claim:${claim.id}`, text: clip(`[${claim.type}] ${claim.statement}`) });

@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { RequestContext } from '../auth/request-context';
 import { hasValidClaimApprovalAudit } from '../claim/claim-verification';
@@ -65,6 +66,28 @@ const COMPANY_WIDE_CLAIM_TYPES = new Set([
   'compliance',
   'qualification',
 ]);
+
+// Email scope is an explicit restriction, never a guess from the page,
+// claim type, wording or the number of products in the catalog. A source
+// can limit applicability to several products. Multiple limits intersect.
+function emailOfferingScope(selected: ReadonlySet<string>, sources: readonly unknown[]) {
+  let matches: string[] | undefined;
+  for (const source of sources) {
+    if (!isPlainObject(source)) continue;
+    for (const key of ['offeringId', 'productId', 'offeringIds', 'productIds']) {
+      const value = source[key];
+      const values = Array.isArray(value) ? value : [value];
+      const ids = values.flatMap(raw => typeof raw === 'string' ? parseExplicitOfferingId(raw) ?? [] : []);
+      if (!ids.length) continue;
+      matches = (matches ?? [...selected]).filter(id => ids.includes(id));
+    }
+  }
+  return {
+    inScope: matches === undefined || matches.length > 0,
+    offeringId: matches?.length === 1 ? matches[0] : null,
+    applicableIds: matches,
+  };
+}
 
 function normalizeSourceType(
   hasDocRef: boolean,
@@ -156,12 +179,13 @@ export class ContentEvidenceService {
     companyId: string,
     dto: ContentEvidenceRequestDto,
     onlyCheckReferences = false,
+    transaction?: Prisma.TransactionClient,
   ): Promise<ContentEvidenceResponseDto> {
     this.validateInput(dto);
     const evaluatedAtDate = new Date();
     const nowMs = evaluatedAtDate.getTime();
 
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const evaluate = async (tx: Prisma.TransactionClient): Promise<ContentEvidenceResponseDto> => {
       const company = await tx.companyProfile.findUnique({
         where: { id: companyId },
       });
@@ -538,7 +562,12 @@ export class ContentEvidenceService {
       for (const claim of allClaims) {
         const docRef = docRefByClaimId.get(claim.id) ?? null;
         const docId = docRef ? (docRef.documentId ?? docRef.sourceDocumentId) : null;
-        const scope = resolveOfferingScope(claim);
+        const emailScope = dto.purpose === 'email' && !hasBlockingOfferingError
+          ? emailOfferingScope(selectedIdSet, [
+              ...claim.evidence, docRef, docId ? sellerDocById.get(docId)?.parsedMeta : null,
+            ])
+          : undefined;
+        const scope = emailScope ?? resolveOfferingScope(claim);
 
         const registerInactiveForReview = (
           reason: InactiveSellerClaimRecord['reason'],
@@ -806,14 +835,30 @@ export class ContentEvidenceService {
         const boundOfferingRow = scope.offeringId
           ? sellerOfferingById.get(scope.offeringId.toLowerCase())
           : undefined;
-        const purposeEval = evaluateAllowedPurposes({
+        // An unbound claim still cannot override a selected product's
+        // channel restrictions. Keep the existing document and purpose gates.
+        const restrictions = emailScope
+          ? selectedOfferingRows.filter(o => !emailScope.applicableIds || emailScope.applicableIds.includes(o.id))
+          : [];
+        const evaluatePurpose = (offeringAttributes: unknown) => evaluateAllowedPurposes({
           claimType: claim.type,
           statement: claim.statement,
           snippets: claim.evidence.map((e) => e.snippet),
           documentParsedMeta: docRow?.parsedMeta,
-          offeringAttributes: boundOfferingRow?.attributes,
+          offeringAttributes,
           sellerAllowedEmails: sellerContacts.emails,
         });
+
+        const purposeEval = evaluatePurpose(boundOfferingRow?.attributes);
+        for (const row of restrictions) {
+          if (row === boundOfferingRow) continue;
+          const allowed = evaluatePurpose(row.attributes);
+          if (!allowed.allowedPurposes.includes('email')) {
+            const index = purposeEval.allowedPurposes.indexOf('email');
+            if (index >= 0) purposeEval.allowedPurposes.splice(index, 1);
+            break;
+          }
+        }
 
         if (purposeEval.isCustomerExclusive) {
           claimEvalById.set(claim.id.toLowerCase(), {
@@ -880,9 +925,9 @@ export class ContentEvidenceService {
           factKey: claim.factKey ?? null,
           statement: claim.statement,
           offeringId: scope.offeringId,
-          applicableOfferingIds: scope.offeringId
+          applicableOfferingIds: emailScope?.applicableIds ?? (scope.offeringId
             ? [scope.offeringId]
-            : offeringSummaries.map((o) => o.id),
+            : offeringSummaries.map((o) => o.id)),
           primaryEvidenceId: evidenceItems[0]?.evidenceId ?? null,
           versionedRef: `${claim.id}@v${claim.version}`,
           allowedPurposes: purposeEval.allowedPurposes,
@@ -1179,7 +1224,7 @@ export class ContentEvidenceService {
           text: textToReview,
           purpose: dto.purpose,
           selectedOfferings: offeringSummaries,
-          excludedOfferingNames: allExcludedOfferingNames,
+          excludedOfferingNames: dto.purpose === 'email' ? [] : allExcludedOfferingNames,
           excludedModelCodes,
           activeFacts,
           inactiveClaims,
@@ -1220,6 +1265,7 @@ export class ContentEvidenceService {
           attributions,
         },
       };
-    });
+    };
+    return transaction ? evaluate(transaction) : this.prisma.withWorkspace(ctx.workspaceId, evaluate);
   }
 }

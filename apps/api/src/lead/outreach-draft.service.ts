@@ -10,6 +10,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { ContentEvidenceService } from '../company/content-evidence.service';
 import { RequestContext } from '../auth/request-context';
 import { getTask } from '../ai-tasks/task-registry';
 import { PrismaService } from '../prisma/prisma.service';
@@ -40,7 +41,8 @@ import {
   outreachDraftLanguage,
   outreachDraftPrompt,
   outreachTranslationRetryPrompt,
-  prepareScopedSellerOutreachFacts,
+  formatScopedSellerFacts,
+  scopeSellerMaterialsForOutreach,
   record,
   replyEntryFooter,
   signalOutreachFacts,
@@ -100,6 +102,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 export class OutreachDraftService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly evidence: ContentEvidenceService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
     private readonly authority: ExecutionBudgetAuthorityService,
@@ -138,7 +141,7 @@ export class OutreachDraftService {
     });
 
     const loaded = await this.loadDraftContext(ctx, leadId);
-    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer) {
+    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer || !loaded.preparedSeller) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
     if (loaded.lead.decisions[0]?.action !== 'accept') {
@@ -150,13 +153,9 @@ export class OutreachDraftService {
       });
     }
 
-    const preparedSeller = prepareScopedSellerOutreachFacts({
-      seller: loaded.seller,
-      icp: loaded.icp,
-      claims: loaded.claims,
-      offerings: loaded.offerings,
-    });
-    if (loaded.latestDraft) {
+    const preparedSeller = loaded.preparedSeller;
+    if (loaded.latestDraft && preparedSeller.scoped.ok &&
+        !(Array.isArray(loaded.latestDraft.usedFacts) && loaded.latestDraft.usedFacts.includes('seller.summary'))) {
       const scopedClaimIds = preparedSeller.scoped.ok
         ? new Set(preparedSeller.scoped.claims.map((c) => c.id))
         : new Set<string>();
@@ -288,15 +287,10 @@ export class OutreachDraftService {
     });
 
     const loaded = await this.loadDraftContext(ctx, leadId);
-    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer) {
+    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer || !loaded.preparedSeller) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
-    const preparedSeller = prepareScopedSellerOutreachFacts({
-      seller: loaded.seller,
-      icp: loaded.icp,
-      claims: loaded.claims,
-      offerings: loaded.offerings,
-    });
+    const preparedSeller = loaded.preparedSeller;
     if (!preparedSeller.scoped.ok) {
       throw new UnprocessableEntityException({
         error: {
@@ -328,6 +322,81 @@ export class OutreachDraftService {
       preview: true,
       delivered: false,
       sent: false,
+    });
+  }
+
+  private async sellerMaterials(tx: Prisma.TransactionClient, companyId: string | undefined, now: Date) {
+    const claims = companyId
+      ? await tx.claim.findMany({
+          // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
+          where: {
+            companyId,
+            status: 'APPROVED',
+            OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+            documentClaimEvidence: { none: {} },
+          },
+          select: {
+            id: true,
+            companyId: true,
+            type: true,
+            statement: true,
+            version: true,
+            status: true,
+            validUntil: true,
+            createdAt: true,
+            updatedAt: true,
+            verifiedAt: true,
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          take: 100,
+        })
+      : [];
+    const offerings = companyId
+      ? await tx.offering.findMany({
+          where: { companyId },
+          select: {
+            id: true,
+            companyId: true,
+            name: true,
+            description: true,
+            attributes: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+          orderBy: [{ confidence: 'desc' }, { id: 'asc' }],
+          take: 200,
+        })
+      : [];
+    return { claims, offerings };
+  }
+
+  // Resolve frozen product selection first. The same evaluator used by the
+  // send gate determines claim eligibility before the model input is capped.
+  private async prepareEmailSeller(
+    tx: Prisma.TransactionClient, ctx: RequestContext,
+    input: Parameters<typeof scopeSellerMaterialsForOutreach>[0],
+  ) {
+    const scoped = scopeSellerMaterialsForOutreach(input);
+    if (!scoped.ok) return { scoped, facts: [] };
+    const eligible = await this.evidence.evaluate(ctx, input.seller.id, {
+      offeringIds: scoped.offerings.map(item => item.id), purpose: 'email',
+    }, true, tx);
+    const byId = new Map(eligible.facts.map(fact => [fact.id, fact]));
+    const claims = input.claims.filter(claim => {
+      const fact = byId.get(claim.id);
+      return fact && fact.statement === claim.statement && fact.version === claim.version;
+    }).map(({ id, type, statement }) => ({ id, type, statement }));
+    if (!claims.length) {
+      return {
+        scoped: { ...scoped, ok: false, reasonCode: 'PRODUCT_EVIDENCE_MISSING' as const,
+          missingReasons: ['no_approved_email_claims'], claims: [] },
+        facts: [],
+      };
+    }
+    // Unreviewed descriptions and summaries must not reintroduce excluded claims.
+    return formatScopedSellerFacts(input.seller, {
+      ...scoped, claims, summary: null, excludedProductTerms: [],
+      offerings: scoped.offerings.map(item => ({ ...item, description: null })),
     });
   }
 
@@ -405,46 +474,7 @@ export class OutreachDraftService {
             select: { id: true, name: true, website: true, summary: true, publicContacts: true, updatedAt: true },
           })
         : null;
-      const claims = seller
-        ? await tx.claim.findMany({
-            // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
-            where: {
-              companyId: seller.id,
-              status: 'APPROVED',
-              OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-              documentClaimEvidence: { none: {} },
-            },
-            select: {
-              id: true,
-              companyId: true,
-              type: true,
-              statement: true,
-              status: true,
-              validUntil: true,
-              createdAt: true,
-              updatedAt: true,
-              verifiedAt: true,
-            },
-            orderBy: { createdAt: 'asc' },
-            take: 100,
-          })
-        : [];
-      const offerings = seller
-        ? await tx.offering.findMany({
-            where: { companyId: seller.id },
-            select: {
-              id: true,
-              companyId: true,
-              name: true,
-              description: true,
-              attributes: true,
-              createdAt: true,
-              updatedAt: true,
-            },
-            orderBy: { confidence: 'desc' },
-            take: 200,
-          })
-        : [];
+      const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
       const site = seller
         ? await tx.site.findFirst({
             where: { companyProfileId: seller.id, profile: { not: Prisma.DbNull } },
@@ -456,7 +486,10 @@ export class OutreachDraftService {
         where: { leadId },
         orderBy: { version: 'desc' },
       });
-      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft };
+      const preparedSeller = seller && icp
+        ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
+        : null;
+      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft, preparedSeller };
     });
   }
 
@@ -464,7 +497,7 @@ export class OutreachDraftService {
     ctx: RequestContext,
     verifiedGrant: Awaited<ReturnType<ExecutionBudgetAuthorityService['verifyWorkspaceGrant']>>,
     loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
-    preparedSeller: ReturnType<typeof prepareScopedSellerOutreachFacts>,
+    preparedSeller: ReturnType<typeof formatScopedSellerFacts>,
   ) {
     const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
     assertFreshExecutionBudgetBinding(binding);
@@ -635,7 +668,7 @@ export class OutreachDraftService {
         orderBy: { version: 'desc' },
       });
       if (!draft) return null;
-      const staleness = await this.computeStalenessInTx(tx, lead, draft);
+      const staleness = await this.computeStalenessInTx(tx, ctx, lead, draft);
       return toRow(draft, {
         stale: staleness.stale,
         ...(staleness.reasons.length > 0 ? { staleReasons: staleness.reasons } : {}),
@@ -660,7 +693,7 @@ export class OutreachDraftService {
         take: 50,
       });
       if (drafts.length === 0) return [];
-      const latestStaleness = await this.computeStalenessInTx(tx, lead, drafts[0]!);
+      const latestStaleness = await this.computeStalenessInTx(tx, ctx, lead, drafts[0]!);
       return drafts.map((draft, index) =>
         index === 0
           ? toRow(draft, {
@@ -679,6 +712,7 @@ export class OutreachDraftService {
 
   private async computeStalenessInTx(
     tx: Prisma.TransactionClient,
+    ctx: RequestContext,
     lead: { icpId: string; canonicalCompanyId: string },
     draft: { createdAt: Date; usedFacts: unknown },
   ) {
@@ -693,29 +727,15 @@ export class OutreachDraftService {
           select: { id: true, name: true, website: true, summary: true },
         })
       : null;
-    const claims = seller
-      ? await tx.claim.findMany({
-          where: {
-            companyId: seller.id,
-            status: 'APPROVED',
-            OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-            documentClaimEvidence: { none: {} },
-          },
-          select: { id: true, companyId: true, type: true, statement: true, status: true, validUntil: true, createdAt: true, updatedAt: true, verifiedAt: true },
-          take: 100,
-        })
-      : [];
-    const offerings = seller
-      ? await tx.offering.findMany({
-          where: { companyId: seller.id },
-          select: { id: true, companyId: true, name: true, description: true, attributes: true, createdAt: true, updatedAt: true },
-          take: 200,
-        })
-      : [];
+    const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
     const prepared =
       seller && icp
-        ? prepareScopedSellerOutreachFacts({ seller, icp, claims, offerings })
+        ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
         : null;
+    if (prepared?.scoped.missingReasons.includes('no_approved_email_claims') ||
+        (Array.isArray(draft.usedFacts) && draft.usedFacts.includes('seller.summary'))) {
+      return { stale: true, reasons: ['referenced_claim_changed_or_revoked'] };
+    }
     if (prepared && !prepared.scoped.ok) {
       return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
     }
