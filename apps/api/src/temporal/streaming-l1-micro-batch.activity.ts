@@ -32,7 +32,7 @@ import { recordL1DomainLookup } from './streaming-l1-outcome';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { upsertLeadFit } from '../discovery/fit-judge';
-import { appendRunEvent } from '../discovery/run2/run-events';
+import { appendRunEvent, type RunEventInput } from '../discovery/run2/run-events';
 import {
   companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed, companyWebsiteSource,
   type CompanyOverviewPage,
@@ -637,6 +637,33 @@ export async function processStreamingL1MicroBatchHelper(
         pdfSkipped: payload.pdfSkipped === true, usedWwwRetry: payload.usedWwwRetry === true,
         usedCrawl4aiFallback: payload.usedCrawl4aiFallback === true, channelsCount: Number(payload.channelsCount) || 0,
       });
+    }
+    // A completed fit is still valid on retry. A verified registration can, however,
+    // disprove the previous grouping without another website fetch or model call.
+    const registered = companies.filter(c => previous.has(c.id) && companyRegistration(c.attributes));
+    if (registered.length && run.status === 'RUNNING') {
+      const restored = await tx.discoveryCompanyJob.findMany({
+        where: { workspaceId: args.workspaceId, runId: args.runId, stage: 'profiling',
+          verdictDeep: null, lastErrorCode: null, canonicalCompanyId: { in: registered.map(c => c.id) } },
+        select: { canonicalCompanyId: true }, orderBy: { canonicalCompanyId: 'asc' },
+      });
+      if (restored.length) await lockStreamingL1Write(tx, args.workspaceId, args.runId);
+      const changes: RunEventInput[] = [];
+      for (const { canonicalCompanyId } of restored) {
+        if (!await companyMayUseExternalProcessing(tx, args.workspaceId, canonicalCompanyId)) continue;
+        const prior = previous.get(canonicalCompanyId)!;
+        const reset = await tx.discoveryCompanyJob.updateMany({
+          where: { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId,
+            run: { status: 'RUNNING', icpId: args.icpId }, stage: 'profiling', verdictDeep: null, lastErrorCode: null },
+          data: { stage: 'done', verdictDeep: prior.verdict, finishedAt: new Date() },
+        });
+        if (!reset.count) continue;
+        const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
+          { companyId: canonicalCompanyId, verdict: prior.verdict }, !!icp && targetsDistributors(icp), undefined);
+        if (selection) changes.push(...selection.events);
+      }
+      // Keep lead locks ahead of the event sequence lock, as in normal writeback.
+      for (const event of changes) await appendRunEvent(tx as never, event);
     }
     const byId = new Map(companies.map((c) => [c.id, c]));
     const allowedEntries: Array<{
