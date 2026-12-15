@@ -246,10 +246,7 @@ function enrichDeterministicContactRoles(
       ...(contact.department ? {} : roleCls.department ? { department: roleCls.department } : {}),
       ...(contact.seniority ? {} : roleCls.seniority ? { seniority: roleCls.seniority } : {}),
       ...(contact.buyingRole ? {} : roleCls.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
-      isTargetRole:
-        contact.isTargetRole !== undefined
-          ? contact.isTargetRole || roleCls.isTargetRole
-          : roleCls.isTargetRole,
+      isTargetRole: contact.isTargetRole ?? roleCls.isTargetRole,
     };
   });
 }
@@ -446,8 +443,8 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
   if (input.companyEvidence?.length && res.suppressed !== true) {
     const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findMany?: unknown; findFirst?: unknown } }).fieldEvidence;
     if (typeof feDelegate?.create === 'function') {
-      const normalizeEntryKey = (sourceUrl: string, kind: unknown, value: unknown): string =>
-        `${sourceUrl}|${String(kind ?? '')}|${String(value ?? '').trim().toLowerCase().replace(/\s+/gu, ' ')}`;
+      const normalizeEntryKey = (sourceUrl: string, kind: unknown, value: unknown, access: unknown): string =>
+        `${sourceUrl}|${String(access ?? '')}|${String(kind ?? '')}|${String(value ?? '').trim().toLowerCase().replace(/\s+/gu, ' ')}`;
       const sourceUrls = [...new Set(input.companyEvidence.slice(0, 32).map((i) => i.sourceUrl))];
       const existingKeys = new Set<string>();
       if (typeof feDelegate.findMany === 'function') {
@@ -464,16 +461,17 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         for (const row of prevRows) {
           const val = row.value as Record<string, unknown> | null;
           if (val && typeof val === 'object' && row.sourceUrl) {
-            existingKeys.add(normalizeEntryKey(row.sourceUrl, val.kind, val.value));
+            existingKeys.add(normalizeEntryKey(row.sourceUrl, val.kind, val.value, val.supplier_access));
           }
         }
       }
       for (const item of input.companyEvidence.slice(0, 32)) {
-        const entryKey = normalizeEntryKey(item.sourceUrl, item.kind, item.value);
+        const entryKey = normalizeEntryKey(item.sourceUrl, item.kind, item.value, item.supplierAccess);
         if (existingKeys.has(entryKey)) continue;
         const evidenceValue = {
           kind: item.kind,
           value: item.value,
+          ...(item.supplierAccess ? { supplier_access: item.supplierAccess } : {}),
           ...(item.purpose ? { purpose: item.purpose } : {}),
           ...(item.quote ? { quote: item.quote } : {}),
           ...(item.pageUpdatedAt ? { page_updated_at: item.pageUpdatedAt } : {}),

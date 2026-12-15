@@ -19,6 +19,7 @@ import {
   extractPeopleFromPage,
   looksLikeOrganizationName,
 } from './contact-extraction';
+import { normalizeBuyerDepartment } from '../../enrichment/buyer-contact';
 import { classifyContactBuyingRole, prioritizeBuyingCommitteeContacts } from '../../enrichment/buying-committee';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, rankLegalPageLinks } from '../impressum/find-legal-pages';
@@ -984,10 +985,10 @@ export class DecisionMakerProvider {
             ? 'CONFIRMED'
             : 'CONTEXT_INFERRED';
       const agrees = !outcomeCard?.title || normEvalName(outcomeCard.title) === normEvalName(p.title ?? '');
-      const effectiveTargetRole = (agrees && Boolean(p.is_target_role)) || deterministicRole.isTargetRole;
+      const effectiveTargetRole = agrees ? (p.is_target_role ?? deterministicRole.isTargetRole) : deterministicRole.isTargetRole;
       const effectiveBuyingRole = (agrees && p.buying_role) || deterministicRole.buyingRole;
       const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
-      const effectiveDepartment = (agrees && p.department) || deterministicRole.department || undefined;
+      const effectiveDepartment = (agrees && normalizeBuyerDepartment(p.department)) || deterministicRole.department || undefined;
       pagePeople.push({
         modelSource: parserVersion === STATUTORY_PARSER_VERSION ? undefined : p,
         fullName: outcomeCard && outcomeCard.fullName.length > name.length ? outcomeCard.fullName : name,

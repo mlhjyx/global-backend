@@ -17549,6 +17549,15 @@
                                     "minimum": 0
                                   }
                                 }
+                              },
+                              "actionabilityTier": {
+                                "type": "string",
+                                "enum": [
+                                  "direct_person",
+                                  "verified_procurement",
+                                  "other"
+                                ],
+                                "description": "对口个人直达、已核采购入口或其他渠道。此分级不授予外联权限。"
                               }
                             }
                           }

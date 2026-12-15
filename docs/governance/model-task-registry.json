@@ -255,8 +255,8 @@
       "registeredOnly": false
     },
     "contact.find_decision_makers": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "79ca7949db895dfe2eac6166170e1d06f4b40525b475c09ca520675b590cd853",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "9473220acc7958bc37a55339afb63938a4c9cf01167f56e750509936f1c27ade",
       "promptSources": [
         "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
         "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",
@@ -1310,7 +1310,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 90000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "具名联系人",
@@ -1341,7 +1341,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 90000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "具名联系人",

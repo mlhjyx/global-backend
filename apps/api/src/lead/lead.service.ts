@@ -218,7 +218,11 @@ export class LeadService {
                   company: byId.get(lead.canonicalCompanyId) ?? null,
                   hasCompanyWrittenChannel: view?.hasCompanyWrittenChannel ?? null,
                   hasNamedContactEmail: view?.hasNamedContactEmail ?? null,
-                  ...(view ? { channelSummary: view.summary } : {}),
+                  ...(view ? { channelSummary: {
+                    ...view.summary,
+                    actionabilityTier: lead.fitVerdict === 'match' && lead.queue === 'recommended'
+                      ? view.summary.actionabilityTier : 'other',
+                  } } : {}),
                 },
               };
             });

@@ -56,6 +56,7 @@ export type ExtractedCompanyEntryKind =
 
 export interface ExtractedCompanyEntry {
   kind?: ExtractedCompanyEntryKind;
+  supplier_access?: 'new_supplier' | 'purchasing_contact' | 'other';
   value?: string;
   purpose?: string;
   quote?: string;
