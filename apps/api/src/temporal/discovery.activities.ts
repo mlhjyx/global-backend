@@ -453,11 +453,13 @@ async function lockDiscoveryRunReceiptState(
   transaction: Prisma.TransactionClient,
   args: { runId: string; planId: string },
 ): Promise<LockedDiscoveryRunReceiptState> {
+  // Registry reservations and the stale-run finalizer append events while
+  // holding this lock. Event-only inserts need KEY SHARE on their parent run.
   const rows = await transaction.$queryRaw<LockedDiscoveryRunReceiptState[]>(
     Prisma.sql`SELECT id::text, plan_id::text, stats, status, task_ref, execution_contract_version
       FROM discovery_run
       WHERE id = ${args.runId}::uuid
-      FOR UPDATE`,
+      FOR NO KEY UPDATE`,
   );
   const row = rows[0];
   if (!row || row.id !== args.runId || row.plan_id !== args.planId) {

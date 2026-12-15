@@ -89,7 +89,7 @@ export interface UpsertCompanyPublishedNumbersArgs {
   readonly countryHint?: string | null;
   readonly seenAt?: Date;
   readonly ingestionBatchId?: string;
-  /** 调用方已按规定锁序持有 `lockWorkspaceSuppressionPolicy` + `canonical_company FOR UPDATE` 时传 true。 */
+  /** 调用方已按规定锁序持有 `lockWorkspaceSuppressionPolicy` 和公司行写锁（FOR NO KEY UPDATE 或 FOR UPDATE）时传 true。 */
   readonly locksAlreadyHeld?: boolean;
   /** 可选同事务个人数据物化审计归因；传入且实际写入 > 0 时同事务落 `personal_data_access_audit`。 */
   readonly audit?: {

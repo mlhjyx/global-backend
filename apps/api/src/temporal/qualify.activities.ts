@@ -230,8 +230,10 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
         isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 60_000,
       });
     } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError) ||
-          !['P2034', 'P2002', 'P2025'].includes(error.code) || attempt >= 3) throw error;
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || attempt >= 3) throw error;
+      // A raw SQL deadlock also aborts the entire page (scores, outbox and receipt).
+      const deadlock = error.code === 'P2010' && error.meta?.code === '40P01';
+      if (!deadlock && !['P2034', 'P2002', 'P2025'].includes(error.code)) throw error;
     }
   }
 }
