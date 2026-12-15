@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
@@ -223,6 +224,10 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
       // A raw SQL deadlock also aborts the entire page (scores, outbox and receipt).
       const deadlock = error.code === 'P2010' && error.meta?.code === '40P01';
       if (!deadlock && !['P2034', 'P2002', 'P2025'].includes(error.code)) throw error;
+      // The transaction has rolled back. Let the competing writers finish before
+      // taking another snapshot, and stagger simultaneous scoring retries.
+      const backoffMs = 60 * 2 ** (attempt - 1);
+      await delay(backoffMs + Math.floor(Math.random() * backoffMs));
     }
   }
 }
