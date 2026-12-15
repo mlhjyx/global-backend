@@ -86,6 +86,7 @@ import {
   syncThreeLayerOnIcpPatch,
   type GenerateIcpOverrides,
 } from './icp-three-layer';
+import { assertCurrentIcpProducts } from './live-product-scope';
 import { filterClaimsForProductScope, normalizeCaseFoldOfferingName } from './product-selection-scope';
 import {
   buildIcpGenerationPrompt,
@@ -496,6 +497,7 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot activate` },
         });
       }
+      await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
         throw new ConflictException({
@@ -788,12 +790,21 @@ export class IcpService {
           where: { id: icpId },
           include: { rules: true, company: { select: { website: true } } },
         });
-        const scenario = readBuyerProcurementScenario(icp?.companyAttributes);
+        if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
+        // E-260：未激活/假设期（DRAFT/HYPOTHESIS/VALIDATING）的 ICP 允许生成 DRAFT 假设预览计划；
+        // 终态（SUPERSEDED/ARCHIVED）仍禁止，确认（confirm）与执行（execute）仍要求 ACTIVE ICP + 已核准事实。
+        if (!['ACTIVE', 'DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(icp.status)) {
+          throw new ConflictException({
+            error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot generate query plan` },
+          });
+        }
+        await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
+        const scenario = readBuyerProcurementScenario(icp.companyAttributes);
         const enabledSources = (await this.providers.enabledCompanyDiscoverySources(tx))
           .filter((source) => buyerScenarioSupportsSource(scenario, source.providerKey));
         const providerKeys = [...new Set(enabledSources.map((source) => source.providerKey))];
         const trialProviders = await trialSourceProviders(tx, ctx.workspaceId, providerKeys);
-        const verdictFeedback = icp?.status === 'ACTIVE'
+        const verdictFeedback = icp.status === 'ACTIVE'
           ? await loadQueryPlanVerdictFeedback(tx, {
               workspaceId: ctx.workspaceId, icpId,
               sellerWebsite: icp.company.website, companyAttributes: icp.companyAttributes,
@@ -801,14 +812,6 @@ export class IcpService {
           : { acceptedSeeds: [], families: [] };
         return { icp, scenario, enabledSources, trialProviders, verdictFeedback };
       });
-    if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
-    // E-260：未激活/假设期（DRAFT/HYPOTHESIS/VALIDATING）的 ICP 允许生成 DRAFT 假设预览计划；
-    // 终态（SUPERSEDED/ARCHIVED）仍禁止，确认（confirm）与执行（execute）仍要求 ACTIVE ICP + 已核准事实。
-    if (!['ACTIVE', 'DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(icp.status)) {
-      throw new ConflictException({
-        error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot generate query plan` },
-      });
-    }
     const isHypothesisPreviewPlan = icp.status !== 'ACTIVE';
     assertSupportedBuyerScenario(icp.companyAttributes, icp.targetMarkets, scenario);
     const targets = boundedTargetCountries(icp.targetMarkets);

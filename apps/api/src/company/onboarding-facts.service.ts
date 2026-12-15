@@ -14,7 +14,7 @@ import {
 import { MAX_ONBOARDING_PRODUCTS } from './dto/create-company.dto';
 import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
-import { withSelectionMarker } from './offering-selection';
+import { readSelectionMarker, withSelectionMarker } from './offering-selection';
 import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
 import {
   activeOnboardingClaimOfferingNames,
@@ -29,6 +29,7 @@ type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
  * 可审批的 Claim 草稿。零模型调用、不出网、不消费 Grant。
  *
  * 状态门：DRAFT（尚未发起理解或理解失败后手填）与 REVIEW（预览就绪）可写。
+ * ACTIVE 仅可按读取版本更新产品选择。
  * 理解排队或运行时拒绝，避免回填覆盖客户选择。
  */
 @Injectable()
@@ -59,12 +60,21 @@ export class OnboardingFactsService {
           error: { code: 'NOT_FOUND', message: 'company not found' },
         });
       }
-      if (company.status !== 'DRAFT' && company.status !== 'REVIEW') {
+      const active = company.status === 'ACTIVE';
+      const productsOnly = Array.isArray(dto.products) && Object.entries(dto).every(
+        ([key, value]) => value === undefined || key === 'products' || key === 'expectedVersion',
+      );
+      if (active ? !productsOnly : company.status !== 'DRAFT' && company.status !== 'REVIEW') {
         throw new ConflictException({
           error: {
             code: 'ONBOARDING_FACTS_NOT_ALLOWED',
-            message: `company is ${company.status}; onboarding facts 只写 DRAFT/REVIEW`,
+            message: `company is ${company.status}; 仅 DRAFT/REVIEW 可写完整档案，ACTIVE 只允许更新产品`,
           },
+        });
+      }
+      if ((active || dto.expectedVersion !== undefined) && company.version !== dto.expectedVersion) {
+        throw new ConflictException({
+          error: { code: 'VERSION_CONFLICT', message: '请刷新卖家档案，核对最新产品后再保存' },
         });
       }
       if ((await readUnderstandingState(tx, company)) === 'queued') {
@@ -148,8 +158,7 @@ export class OnboardingFactsService {
         // - 先按卖家和明确 ID 匹配，再处理唯一精确名称，不按子串误带相似产品；
         // - 不改 source、不删除抽取行：理解抽取仍可审计，但不再进入 ICP。
         const at = new Date().toISOString();
-        const selectedExistingIds = new Set<string>();
-        const selectedNames: string[] = [];
+        const selected = new Map<string, string>();
 
         for (const item of selection.items) {
           if (item.status === 'confirmed') {
@@ -157,8 +166,7 @@ export class OnboardingFactsService {
               ? existing.find((row) => row.id === item.offeringId)
               : existing.find((row) => row.name === item.name);
             if (previous) {
-              selectedExistingIds.add(previous.id);
-              selectedNames.push(previous.name);
+              selected.set(previous.id, previous.name);
               await tx.offering.update({
                 where: { id: previous.id },
                 data: {
@@ -174,7 +182,8 @@ export class OnboardingFactsService {
           }
           if (item.status === 'exploratory') {
             const attributes = withSelectionMarker(undefined, true, at) as Prisma.InputJsonValue;
-            await tx.offering.upsert({
+            const added = await tx.offering.upsert({
+              select: { id: true, name: true },
               where: { companyId_name: { companyId, name: item.name } },
               update: { attributes },
               create: {
@@ -185,13 +194,13 @@ export class OnboardingFactsService {
                 attributes,
               },
             });
-            selectedNames.push(item.name);
+            selected.set(added.id, added.name);
           }
         }
 
-        const selectedNameSet = new Set(selectedNames);
+        const selectedNameSet = new Set(selected.values());
         for (const offering of existing) {
-          if (selectedExistingIds.has(offering.id) || selectedNameSet.has(offering.name)) continue;
+          if (selected.has(offering.id)) continue;
           await tx.offering.update({
             where: { id: offering.id },
             data: {
@@ -203,7 +212,45 @@ export class OnboardingFactsService {
             },
           });
         }
-        offeringNames = [...new Set(selectedNames)];
+        // Snapshot IDs and names before deep enrichment can remove obsolete candidate rows.
+        // Unmarked website candidates were never confirmed. Legacy manual entries predate markers.
+        const hasMarkers = existing.some(row => readSelectionMarker(row.attributes) !== null);
+        const previous = existing.filter(row => hasMarkers
+          ? readSelectionMarker(row.attributes)?.selectedByUser === true
+          : row.source === 'onboarding' || row.source === 'manual');
+        const previousIds = new Set(previous.map(row => row.id));
+        const current = [...selected].map(([id, name]) => ({ id, name }));
+        await tx.fieldEvidence.create({
+          data: {
+            workspaceId: ctx.workspaceId, entityType: 'company_profile', entityId: companyId,
+            field: 'company.products.updated', providerKey: 'operator', license: 'byo',
+            dataClass: 'red', allowedActions: ['display'],
+            value: {
+              actorId: ctx.userId, previousVersion: company.version, version: updated.version,
+              addedProducts: current.filter(row => !previousIds.has(row.id)),
+              keptProducts: current.filter(row => previousIds.has(row.id)),
+              withdrawnProducts: previous.filter(row => !selected.has(row.id)).map(({ id, name }) => ({ id, name })),
+            },
+          },
+        });
+        offeringNames = [...selectedNameSet];
+        if (active) {
+          // 仅作废由引导生成且仍待审的旧产品声明，保留同文档案证据与已批准事实。
+          const withdrawn = existing.filter(row => !selectedNameSet.has(row.name));
+          const statements = buildProfileClaimDraftSpecs({
+            offeringNames: withdrawn.map(row => row.name),
+          }).map(spec => spec.statement);
+          if (statements.length) {
+            await tx.claim.updateMany({
+              where: {
+                workspaceId: ctx.workspaceId, companyId, status: 'NEEDS_REVIEW', type: 'capability',
+                source: { companyId, ingestKey: `claim-drafts:${companyId}` },
+                statement: { in: statements },
+              },
+              data: { status: 'EXPIRED', version: { increment: 1 } },
+            });
+          }
+        }
       } else {
         offeringNames = activeOnboardingClaimOfferingNames(existing);
       }
@@ -211,8 +258,7 @@ export class OnboardingFactsService {
       // 与 POST /companies 的 P5 逻辑同源：卖家事实 → NEEDS_REVIEW Claim 草稿，
       // 人工审批后才进入 ICP/寻源，不是自动事实。
       const draftSpecs = buildProfileClaimDraftSpecs({
-        industry: updated.industry,
-        targetMarkets: updated.targetMarkets,
+        ...(!active ? { industry: updated.industry, targetMarkets: updated.targetMarkets } : {}),
         offeringNames,
         ...(dto.productDescription !== undefined ? { summary: updated.summary } : {}),
       });

@@ -80,7 +80,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/companies/{companyId}/understanding-preview':
     '理解预览（注册即建档）：返回理解状态（not_started/queued/running/ready/failed）、失败阶段标签、已分析页数，以及行业/产品/市场候选与受控行业词表。只读，复用一次真实 understanding run 的落库结果：不新增模型调用、不出网、不消费预算。行业候选由 profile.industry 词面归一到 canonical_taxonomy(kind=industry)；市场候选只含官网文本明确提到的国家并附原句。',
   'POST /api/v1/companies/{companyId}/onboarding-facts':
-    '注册引导完成：把客户在理解预览里勾选的卖家事实（名称/行业/目标市场/产品/业务邮箱）写回同一档案，并把事实转成 NEEDS_REVIEW Claim 草稿。industryCode 必须是受控行业词表节点并回填 industry 标签；products 落 Offering(source=onboarding)。零模型调用、不出网、不消费 Grant。只允许 DRAFT/REVIEW；ENRICHING 返回 409 ONBOARDING_FACTS_NOT_ALLOWED。需要 profile:write:formal。',
+    '注册引导完成：把客户在理解预览里勾选的卖家事实（名称/行业/目标市场/产品/业务邮箱）写回同一档案，并把事实转成 NEEDS_REVIEW Claim 草稿。industryCode 必须是受控行业词表节点并回填 industry 标签；products 落 Offering(source=onboarding)。零模型调用、不出网、不消费 Grant。DRAFT/REVIEW 可写完整事实，ACTIVE 只接受 products 和 expectedVersion；ENRICHING 返回 409 ONBOARDING_FACTS_NOT_ALLOWED。需要 profile:write:formal。',
   'POST /api/v1/companies/{companyId}/understanding/recompute':
     '零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓、不消费 Budget Grant，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。',
   'PATCH /api/v1/companies/{companyId}':

@@ -1,4 +1,5 @@
 import { reviewImageContact } from './image-contact-review';
+import { assertCurrentIcpProducts } from '../icp/live-product-scope';
 import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
 import { readCanonicalContactMethods } from './published-number-detail';
 import { claimPublishedNumber, type PublishedNumberTarget } from './published-number-claim';
@@ -153,6 +154,7 @@ export class DiscoveryService {
       if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
       }
+      await assertCurrentIcpProducts(tx, ctx.workspaceId, activeIcp);
       // E-179 / E-260：预览与假设阶段放开后，真正执行寻源前仍强制校验至少有 1 条有效已核准事实。
       const approvedClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, activeIcp.companyId, {}, 'icp');
       if (approvedClaims.claims.length === 0) {
