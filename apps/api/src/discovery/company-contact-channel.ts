@@ -386,6 +386,7 @@ export async function upsertCompanyContactChannels(
     }
   >();
   const unresolvedExistingPhoneValues: string[] = [];
+  const switchboards = new Set<string>();
   const batchWrittenE164 = new Set<string>();
   const batchWrittenKeys = new Set<string>();
   const hasPhoneInputs = args.channels.some((input) => input.channel === 'phone');
@@ -589,6 +590,12 @@ export async function upsertCompanyContactChannels(
     };
 
     if (input.channel === 'phone' && incomingPhoneE164) {
+      if (!resolvedPhoneExt && sourceUrl && OWN_WEBSITE_SOURCE_TYPES.has(input.sourceType) &&
+          resolveSubjectVerified(input) && resolvedAttributionMethod === 'dom_explicit_label' &&
+          resolvedLabelStatus === 'explicit_label' && resolvedPageLocation !== 'image_ocr' &&
+          input.status !== 'RISKY' && input.acquisitionMethod !== 'image_ocr_verified') {
+        switchboards.add(incomingPhoneE164);
+      }
       const batchPhoneKey = `${incomingPhoneE164}|${resolvedPhoneExt ?? ''}`;
       if (batchWrittenE164.has(batchPhoneKey)) {
         dedupedPhones += 1;
@@ -766,6 +773,26 @@ export async function upsertCompanyContactChannels(
       batchWrittenKeys.add(dedupeKey);
     }
     written += 1;
+  }
+  // 官网后补的总机也需要同步到已保存的同号个人点。独立分机保留直达资格。
+  if (switchboards.size) {
+    const scope = {
+      workspaceId: args.workspaceId, contact: { companyId: args.companyId },
+      type: 'phone', phoneExt: null, alsoCompanyHotline: false,
+    };
+    const phones = await tx.contactPoint.findMany({
+      where: scope, select: { id: true, value: true },
+    });
+    const shared = phones.filter(point => {
+      const number = canonicalizeCompanyChannelPhoneE164(point.value, args.countryHint);
+      return number && switchboards.has(number);
+    });
+    if (shared.length) {
+      await tx.contactPoint.updateMany({
+        where: { ...scope, id: { in: shared.map(point => point.id) } },
+        data: { alsoCompanyHotline: true },
+      });
+    }
   }
   if (skippedPhones > 0 || skippedNumberBearingMessaging > 0 || dedupedPhones > 0) {
     console.info(
