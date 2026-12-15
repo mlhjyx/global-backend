@@ -18,6 +18,7 @@ import {
   normalizeExactOfferingName,
   offeringSnapshotDigest,
   parseExplicitOfferingId,
+  PROFILE_PRODUCT_CLAIM_RE,
 } from '../icp/product-selection-scope';
 import {
   extractModelCodes,
@@ -57,7 +58,6 @@ import {
   type ContentEvidenceSourceType,
 } from './dto/content-evidence.dto';
 
-const PROFILE_PRODUCT_CLAIM_RE = /^主营产品\/服务[：:]\s*(.+)$/u;
 const EVIDENCE_REF_TOKEN_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:@v?(\d{1,9}))?$/iu;
 
