@@ -281,21 +281,21 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   //    wechat / telegram / line / zalo / viber / kakao），明确排除消费类社媒（instagram / facebook /
   //    x / tiktok / youtube / vk）、`PROFILE_VIEW_ONLY` / `BLOCKED` 与 `external_id`；
   //    VALID 1.0 / 真实非盲猜 UNVERIFIED 0.5；RISKY 邮箱与 pattern_guess 盲猜不得拿分。
-  // A non-buyer can route a request internally. Count that access like a company
-  // inbox without treating the address as public or counting the person as a buyer.
-  const hasReferralEmail = company.contacts.some(c => c.affiliationStatus === 'CURRENT' && !isBuyerContact(c) &&
-    c.contactPoints.some(p => p.type === 'email' && ['VALID', 'UNVERIFIED'].includes(p.status) &&
-      p.verificationState !== 'INVALID' && p.sourceType !== 'pattern_guess' && p.verificationMethod !== 'pattern_guess' &&
-      !isPendingImageContact(p) && p.outreachMode !== 'PROFILE_VIEW_ONLY' && p.outreachMode !== 'BLOCKED'));
-  const companyReachability = hasReferralEmail || hasReachableCompanyChannel(
+  // Referral email remains a personal point. Apply the same verification scale
+  // without counting the owner as a decision maker or publishing the address.
+  const companyReachability = hasReachableCompanyChannel(
     company.companyContactPoints,
     company.companyContactChannels,
   )
     ? 1
     : 0;
   const points = company.contacts
-    .filter(isBuyerContact)
-    .flatMap((c) => c.contactPoints)
+    .flatMap((c) => {
+      if (isBuyerContact(c)) return c.contactPoints;
+      if (c.affiliationStatus !== 'CURRENT') return [];
+      return c.contactPoints.filter(p => p.type === 'email' &&
+        p.sourceType !== 'pattern_guess' && p.verificationMethod !== 'pattern_guess');
+    })
     .filter(
       (p) =>
         REACHABLE_PERSONAL_CONTACT_POINT_TYPE_SET.has(p.type) &&
@@ -314,7 +314,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const publishedReachability = (company.publishedNumberSummary?.hotline_count ?? 0) > 0 ? 0.35 : 0;
   const reachability = Math.max(companyReachability, personalReachability, publishedReachability);
   if (reachability === publishedReachability && publishedReachability > 0) notes.push('仅公布热线');
-  if (reachability === 0) notes.push('未找到可达公司渠道或对口的现任联系人');
+  if (reachability === 0) notes.push('未找到可达公司渠道、现任对口联系人或转介邮箱');
 
   const engagement = 0; // 触达/互动未上线
 

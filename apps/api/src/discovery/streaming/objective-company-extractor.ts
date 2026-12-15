@@ -121,20 +121,6 @@ const OBJECTIVE_EXTRACTION_OUTPUT_SCHEMA: Record<string, unknown> = {
       maxItems: 10,
       items: { type: 'string', maxLength: 80 },
     },
-    operating_sites: {
-      type: 'array', maxItems: 6,
-      items: {
-        type: 'object', additionalProperties: false,
-        required: ['country', 'country_text', 'kind', 'detail', 'quote'],
-        properties: {
-          country: { type: 'string', maxLength: 2 },
-          country_text: { type: 'string', maxLength: 60 },
-          kind: { type: 'string', enum: ['subsidiary', 'address', 'registration'] },
-          detail: { type: 'string', maxLength: 180 },
-          quote: { type: 'string', maxLength: 300 },
-        },
-      },
-    },
     supplier_portal_url: { type: ['string', 'null'], maxLength: 500 },
     evidence: {
       type: 'array',
@@ -156,7 +142,6 @@ interface MergedObjectiveModelOutput {
   readonly partner_brands: readonly string[];
   readonly application_segments: readonly string[];
   readonly end_markets: readonly string[];
-  readonly operating_sites?: readonly import('./buyer-qualification').OperatingSite[];
   readonly supplier_portal_url?: string | null;
   readonly evidence?: readonly string[];
 }
@@ -184,7 +169,6 @@ export interface ExtractObjectiveCompanyInput {
 }
 
 export interface ObjectiveExtractionOutcome {
-  readonly operatingSites?: MergedObjectiveModelOutput['operating_sites'];
   readonly profile: ObjectiveCompanyProfile;
   readonly source: 'merged_llm' | 'deterministic_rules';
   readonly llmCalled: boolean;
@@ -359,7 +343,6 @@ export function buildObjectiveExtractionSystemPrompt(): string {
       'Describe third-party whole equipment sales, stocked products, brands and new-equipment quotations separately from installation, repair or hire. A business doing both can be a distributor. A serviced brand alone does not establish resale.',
       '3. Classify `trade_role` strictly from the closed enum: distributor | wholesaler | importer | installer_epc | system_integrator | retailer | manufacturer | oem | service_provider | unknown.',
       '4. List concrete `product_tags` (products, specs, categories), `certifications` (ISO/CE/TÜV/UL/MCS/CEC/VDE/INMETRO/etc.), `partner_brands` (third-party distributed/carried brands), `application_segments`, and `end_markets`.',
-      'For operating_sites extract only the company’s own local legal subsidiaries, full street addresses or corporate registration numbers, including multilingual lists. Omit markets served, third parties, destinations and bare office/warehouse claims. Use ISO alpha-2 country, verbatim country_text, and one continuous quote containing both country_text and verbatim detail (subsidiary name or explicit subsidiary designation with city, numbered street address or registration number). No personal data. Return [] if absent.',
       '5. Keep `company_summary` factual, concise (<= 350 chars), and free of marketing hype or PII.',
     ].join('\n'),
   );
@@ -648,7 +631,6 @@ export async function extractObjectiveCompanyProfile(
         endMarkets: sanitizeTagList(out.end_markets, 10),
         supplierPortalUrl: detectSupplierPortalUrl(ext, input.domain, out.supplier_portal_url),
       }),
-      operatingSites: out.operating_sites,
       source: 'merged_llm',
       llmCalled: true,
       ...(result.runtimeExecution.hedgeAlternateStarted !== undefined ? {

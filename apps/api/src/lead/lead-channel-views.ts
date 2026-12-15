@@ -32,7 +32,7 @@ import {
   type PublishedNumberSummary,
 } from '../discovery/published-number-summary';
 import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
-import { isBuyerContact, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
+import { isBuyerContact, loadExcludedBuyerRoles, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   buildChannelSuppressionLookup,
@@ -181,20 +181,7 @@ export async function loadLeadChannelViews(
         },
       },
     }));
-  // Keep an explicit model rejection separate from buying_role. Only use the
-  // decision for this exact title observation, never a previous job or employer.
-  const roleObservations = new Map(contacts.map(c => [c.id, c.titleLastSeenAt?.getTime()]));
-  const excludedRoles = new Set<string>();
-  if (contacts.length) {
-    const rejected = await tx.fieldEvidence.findMany({
-      where: { workspaceId, entityType: 'contact', entityId: { in: [...roleObservations.keys()] },
-        providerKey: 'decision_maker', field: 'person.profile', value: { path: ['is_target_role'], equals: false } },
-      select: { entityId: true, fetchedAt: true },
-    });
-    for (const row of rejected) {
-      if (roleObservations.get(row.entityId) === row.fetchedAt.getTime()) excludedRoles.add(row.entityId);
-    }
-  }
+  const excludedRoles = await loadExcludedBuyerRoles(tx, workspaceId, contacts);
   const eligibleRole = (c: Contact) => !excludedRoles.has(c.id) && isBuyerContact(c);
   const pendingNames = canReadPersonal ? await loadEmailDerivedNamePendingContactIds(tx, contacts.map(c => c.id)) : new Set<string>();
   const holds = await tx.sanctionsScreeningResult.findMany({

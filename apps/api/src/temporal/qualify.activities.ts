@@ -1,3 +1,4 @@
+import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import { CONTACT_PATH_LOOKUP_EVENT } from './understanding.constants';
@@ -425,6 +426,7 @@ export function createQualifyActivities(deps: {
               .filter((companyId): companyId is string => companyId !== undefined),
           );
           const scoredCompanies = companies.filter((company) => !quarantinedCompanyIds.has(company.id));
+          const excludedRoles = await loadExcludedBuyerRoles(tx, args.workspaceId, scoredCompanies.flatMap(c => c.contacts));
           // 第五门制裁筛查（召回优先，内存索引）先对整批算完：这次没有命中的公司，要一次读出库里的命中。
           const screens = new Map(
             scoredCompanies.map((company) => [company.id, deps.sanctionsScreening?.screen(company.name, company.country)]),
@@ -509,7 +511,7 @@ export function createQualifyActivities(deps: {
                 revenueUsd: c.revenueUsd,
                 attributes: c.attributes as Record<string, unknown> | null,
                 status: c.status,
-                contacts: mapContactsForScoring(c.contacts),
+                contacts: mapContactsForScoring(c.contacts, excludedRoles),
                 companyContactPoints: reachableCompanyContactPoints(c.companyContactPoints, suppressions, c, channelsByCompany.get(c.id)).map(
                   (p) => ({ kind: p.kind, status: p.status }),
                 ),
@@ -950,6 +952,7 @@ export type QualifyActivities = ReturnType<typeof createQualifyActivities>;
 
 function mapContactsForScoring(
   contacts: ReadonlyArray<{
+    id: string;
     affiliationStatus: string | null;
     roleStatus: string;
     department: string | null;
@@ -965,8 +968,10 @@ function mapContactsForScoring(
       verificationMethod?: string | null;
     }>;
   }>,
+  excludedRoles: ReadonlySet<string>,
 ) {
   return contacts.map((ct) => ({
+    isTargetRole: !excludedRoles.has(ct.id),
     affiliationStatus: ct.affiliationStatus,
     roleStatus: ct.roleStatus,
     department: ct.department,

@@ -1464,6 +1464,46 @@ export async function persistDiscoveredContacts(
       registryValues,
       linkedin: c.linkedin,
     });
+    // The same-card shortcut also advances titleLastSeenAt. Keep its role decision
+    // bound to the same observation as on the normal create and merge paths.
+    const writePersonProfile = async (contactId: string) => {
+      await tx.fieldEvidence.create({
+        data: {
+          workspaceId: args.workspaceId,
+          entityType: 'contact',
+          entityId: contactId,
+          field: 'person.profile',
+          value: {
+            personal_data: true,
+            buying_role: c.buyingRole ?? null,
+            is_target_role: c.isTargetRole ?? null,
+            ...(c.occupation ? { occupation: c.occupation } : {}),
+            ...(c.appointedOn ? { appointed_on: c.appointedOn } : {}),
+            source_page: c.sourcePage ?? null,
+            email_source_page: c.emailSourcePage ?? null,
+            observed_at: observedAtIso,
+            lawful_basis: args.lawfulBasis
+              ? {
+                  basis: args.lawfulBasis.basis,
+                  ref: args.lawfulBasis.ref ?? null,
+                  note: args.lawfulBasis.note ?? null,
+                  recorded_by: args.lawfulBasis.recordedBy ?? null,
+                  recorded_at: args.lawfulBasis.recordedAt ?? null,
+                }
+              : null,
+          } as unknown as Prisma.InputJsonValue,
+          providerKey: args.adapterKey,
+          // 身份源署名许可须落到 person.profile（归一名合并源如 inpi_rne=Licence-Ouverte-2.0 /
+          // epo_ops=CC-BY-4.0 不发联系点，person.profile 是新建行的唯一证据——此前硬编码 public 会丢署名）；
+          // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
+          license: c.license ?? 'public',
+          ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
+          fetchedAt: observedAt,
+          allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+          dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
+        },
+      });
+    };
     const existingObserved =
       !hit && observation
         ? await tx.canonicalContact.findFirst({
@@ -1485,6 +1525,9 @@ export async function persistDiscoveredContacts(
         provenance,
         clusterKey,
       });
+      if (c.personalData && args.adapterKey === 'decision_maker' && c.isTargetRole !== undefined) {
+        await writePersonProfile(existingObserved.id);
+      }
       await promoteAndUpsertObservedPoints(existingObserved.id);
       if (!touched.has(existingObserved.id)) touched.set(existingObserved.id, false);
       runContactIds.add(existingObserved.id);
@@ -1608,45 +1651,7 @@ export async function persistDiscoveredContacts(
         });
       }
     }
-    // 🔴 具名人侧写留痕（GDPR：个人数据默认隔离，触达前过 lawful-basis 门）
-    if (c.personalData) {
-      await tx.fieldEvidence.create({
-        data: {
-          workspaceId: args.workspaceId,
-          entityType: 'contact',
-          entityId: contactId,
-          field: 'person.profile',
-          value: {
-            personal_data: true,
-            buying_role: c.buyingRole ?? null,
-            is_target_role: c.isTargetRole ?? null,
-            ...(c.occupation ? { occupation: c.occupation } : {}),
-            ...(c.appointedOn ? { appointed_on: c.appointedOn } : {}),
-            source_page: c.sourcePage ?? null,
-            email_source_page: c.emailSourcePage ?? null,
-            observed_at: observedAtIso,
-            lawful_basis: args.lawfulBasis
-              ? {
-                  basis: args.lawfulBasis.basis,
-                  ref: args.lawfulBasis.ref ?? null,
-                  note: args.lawfulBasis.note ?? null,
-                  recorded_by: args.lawfulBasis.recordedBy ?? null,
-                  recorded_at: args.lawfulBasis.recordedAt ?? null,
-                }
-              : null,
-          } as unknown as Prisma.InputJsonValue,
-          providerKey: args.adapterKey,
-          // 身份源署名许可须落到 person.profile（归一名合并源如 inpi_rne=Licence-Ouverte-2.0 /
-          // epo_ops=CC-BY-4.0 不发联系点，person.profile 是新建行的唯一证据——此前硬编码 public 会丢署名）；
-          // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
-          license: c.license ?? 'public',
-          ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
-          fetchedAt: observedAt,
-          allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
-          dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
-        },
-      });
-    }
+    if (c.personalData) await writePersonProfile(contactId);
     const inferredAllowed =
       !binding || (binding.status === 'CURRENT' && !binding.rejected.includes('email'));
     const inferred =

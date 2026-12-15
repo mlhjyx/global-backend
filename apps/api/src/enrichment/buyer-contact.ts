@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { classifyContactBuyingRole, inferOtherDepartment } from './buying-committee';
 
 export interface BuyerRoleEvidence {
@@ -39,4 +40,26 @@ export function isBuyerContact(person: BuyerRoleEvidence): boolean {
   if (dept && buyingDepartments.has(dept)) return true;
   if (dept && ['sales', 'finance', 'logistics', 'it', 'operations', 'other'].includes(dept)) return false;
   return track === 'sourcing' || track === 'technical' || track === 'executive';
+}
+
+/** Only an explicit rejection for this exact title observation applies. A later
+ * job or a newer positive observation must not inherit an old exclusion. */
+export async function loadExcludedBuyerRoles(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  contacts: readonly { id: string; titleLastSeenAt?: Date | null }[],
+): Promise<ReadonlySet<string>> {
+  const roleObservations = new Map(contacts.map(c => [c.id, c.titleLastSeenAt?.getTime()]));
+  const excludedRoles = new Set<string>();
+  if (contacts.length) {
+    const rejected = await tx.fieldEvidence.findMany({
+      where: { workspaceId, entityType: 'contact', entityId: { in: [...roleObservations.keys()] },
+        providerKey: 'decision_maker', field: 'person.profile', value: { path: ['is_target_role'], equals: false } },
+      select: { entityId: true, fetchedAt: true },
+    });
+    for (const row of rejected) {
+      if (roleObservations.get(row.entityId) === row.fetchedAt.getTime()) excludedRoles.add(row.entityId);
+    }
+  }
+  return excludedRoles;
 }
