@@ -188,9 +188,11 @@ const SPARSE_TEXT_LAYER_CHARS = 40;
 
 const clean = (s: string) => s.trim().replace(/\s+/gu, ' ');
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+// Preserve exponent boundaries before NFKC turns 10⁶ into 106.
+const normalizeNumericText = (s: string) =>
+  normalizeFractions(s).replace(/10([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)/gu, '10^$1').normalize('NFKC');
 const normForMatch = (s: string) =>
-  normalizeFractions(s)
-    .normalize('NFKC')
+  normalizeNumericText(s)
     .replace(/[−–—]/gu, '-')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -209,7 +211,12 @@ const UNICODE_FRACTIONS: Record<string, string> = {
 };
 
 const normalizeFractions = (s: string) =>
-  s.replace(/[¼½¾⅛⅜⅝⅞⅓⅔]/gu, (ch) => UNICODE_FRACTIONS[ch] ?? ch);
+  s.replace(/(\p{Nd}?)([¼½¾⅛⅜⅝⅞⅓⅔])/gu, (_, digit: string, fraction: string) =>
+    digit ? `${digit} ${UNICODE_FRACTIONS[fraction]}` : UNICODE_FRACTIONS[fraction]!,
+  );
+
+// NFKC flattens superscripts. Never use a pool of unrelated digits to prove an exponent.
+const exponentRisk = /(?:[×·xX*]\s*10\s*[+−–-]?\d{1,2}(?!\d)|(?<!\d)10\s*(?:\^|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]|[−–-]\d{1,2}(?!\d))|\d[eE][+−-]\d+)/u;
 
 const CONDITION_SUFFIX_RE =
   /^(.*?)(?:\s*[(（[]|\s+[-–—/]?\s*)(STC|NOCT|NMOT|BNPI|PTC|BSTC|AM1\.5G|\d+(?:\.\d+)?\s*(?:W\/m²|°C|℃))\s*[)）\]]?(?:\s+\d+(?:\.\d+)?\s*W)?$/iu;
@@ -339,8 +346,7 @@ function clipUtf8(text: string, maxChars: number, maxBytes: number): string {
 }
 
 function modelMergeKey(model: string): string {
-  return model
-    .normalize('NFKC')
+  return normalizeNumericText(model)
     .trim()
     .replace(/\s+/gu, ' ')
     .replace(/\s*\/\s*/gu, '/')
@@ -368,8 +374,7 @@ interface ParsedNumToken {
 }
 
 function parseNumTokens(text: string): ParsedNumToken[] {
-  const normalized = normalizeFractions(text)
-    .normalize('NFKC')
+  const normalized = normalizeNumericText(text)
     .replace(/[−–]/gu, '-')
     .replace(/(?<=\d)[,\u00A0\u2007\u2009\u202F](?=\d{3}(?!\d))/gu, '');
   const out: ParsedNumToken[] = [];
@@ -1034,10 +1039,9 @@ function enforceOriginalLanguageModel(rawName: string, layerHasHan: boolean, has
 }
 
 function formatAttributeLine(
-  columnKey: string,
   displayField: string,
   variants: Map<string, { displayVal: string; pages: Set<number> }>,
-): { line: string; label: string; compactValue: string; conflict: boolean } {
+) {
   const { base, unit, condition } = parseColumnMeta(normalizeFractions(displayField));
   const label = condition ? `${base} (${condition})` : base;
 
@@ -1068,14 +1072,13 @@ function formatAttributeLine(
     if (new RegExp(`(?:^|[\\d\\s])${escaped}(?:\\+|\\b|$)`, 'iu').test(lowerVal)) return cleanVal;
     return `${cleanVal} ${unit}`;
   };
+  const prefix = `${conflict ? '[冲突待核] ' : ''}${label}: `;
   const parts = entries.map(({ displayVal, pages }) => {
     const sortedPages = [...pages].sort((a, b) => a - b);
-    return `${formatVal(displayVal)} (第${sortedPages.join('、')}页)`;
+    const value = `${formatVal(displayVal)} (第${sortedPages.join('、')}页)`;
+    return { pages: sortedPages, value };
   });
-  const line = `${conflict ? '[冲突待核] ' : ''}${label}: ${parts.join(' / ')}`;
-  const compactValue = entries.map(({ displayVal }) => formatVal(displayVal)).join(' / ');
-  void columnKey;
-  return { line, label, compactValue, conflict };
+  return { prefix, parts, conflict };
 }
 
 function buildProductRow(
@@ -1200,6 +1203,20 @@ export interface ExtractedCatalogSegment {
   pageLayers: Record<string, string>;
 }
 
+function removeRepeatedCatalogRows(rows: CatalogProductRow[]): CatalogProductRow[] {
+  const byModel = new Map<string, Set<string>[]>();
+  const kept = new Set<CatalogProductRow>();
+  for (const row of [...rows].sort((a, b) => b.cells.length - a.cells.length)) {
+    const cells = row.cells.map(([field, value]) => JSON.stringify([field.replace(/\s+\[/gu, '['), value]));
+    const prior = byModel.get(row.model) ?? [];
+    if (prior.some((other) => cells.every((cell) => other.has(cell)))) continue;
+    prior.push(new Set(cells));
+    byModel.set(row.model, prior);
+    kept.add(row);
+  }
+  return rows.filter((row) => kept.has(row));
+}
+
 export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): ExtractedCatalogSegment {
   const productRows: CatalogProductRow[] = [];
   const factRows: CatalogFactRow[] = [];
@@ -1261,7 +1278,7 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
       metrics.pageFailures[p.page] ??= 'invalid_row';
     };
 
-    const pageProductRows: CatalogProductRow[] = [];
+    const extractedRows: CatalogProductRow[] = [];
     for (const table of p.products ?? []) {
       const rows = Array.isArray(table.rows) ? table.rows : [];
       const cols = resolveParamColumns(Array.isArray(table.columns) ? table.columns : [], rows);
@@ -1300,9 +1317,13 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
           if (!row.model) markInvalidRow();
           continue;
         }
-        pageProductRows.push(row);
+        extractedRows.push(row);
       }
     }
+
+    // The overlapping bands can repeat a row with fewer columns. Keep conflicting
+    // or complementary rows, including differently cased units and field names.
+    const pageProductRows = removeRepeatedCatalogRows(extractedRows);
 
     // Disambiguate distinct sub-models sharing the same series/model label on this page BEFORE grounding/merging
     disambiguatePageSiblingRows(pageProductRows);
@@ -1316,6 +1337,7 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
       }
     }
 
+    let reviewExponent = false;
     for (const row of pageProductRows) {
       if (hasTextLayer) {
         const res = groundProductRowInLayer({
@@ -1325,8 +1347,11 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
           rowsOnPage: pageProductRows.length,
           allPageModelCodes,
         });
-        row.visual = !res.verified;
-        if (res.verifiedQuote) row.verifiedQuote = res.verifiedQuote;
+        const suspect = row.cells.some(([field, value]) => exponentRisk.test(field) || exponentRisk.test(value))
+          || exponentRisk.test(res.verifiedQuote ?? row.quote);
+        reviewExponent ||= suspect;
+        row.visual = suspect || !res.verified;
+        if (!row.visual && res.verifiedQuote) row.verifiedQuote = res.verifiedQuote;
         if (res.layerExcerpt) row.layerExcerpt = res.layerExcerpt;
       } else {
         row.visual = true;
@@ -1386,8 +1411,10 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
           layer,
           lines: layerLines,
         });
-        visual = !res.verified;
-        verifiedQuote = res.verifiedQuote;
+        const suspect = exponentRisk.test(fact) || exponentRisk.test(res.verifiedQuote ?? rawQuote);
+        reviewExponent ||= suspect;
+        visual = suspect || !res.verified;
+        verifiedQuote = visual ? undefined : res.verifiedQuote;
         layerExcerpt = res.layerExcerpt;
       }
       if (visual && !metrics.reviewPages.includes(p.page)) {
@@ -1404,6 +1431,9 @@ export function extractCatalogSegment(pages: CatalogPage[], metrics: Metrics): E
         ...(verifiedQuote ? { verifiedQuote } : {}),
         ...(layerExcerpt ? { layerExcerpt } : {}),
       });
+    }
+    if (reviewExponent) {
+      uncertain.push({ page: p.page, text: '文字层可能丢失上标，请对照原图复核指数、正负号和数量级。' });
     }
   }
 
@@ -1841,8 +1871,7 @@ function buildMergedProductDrafts(
   for (const [key, rows] of groups) {
     rows.sort((a, b) => a.page - b.page);
     const first = rows[0]!;
-    const primary = rows.find((r) => r.visual) ?? first;
-    let visual = rows.some((r) => r.visual);
+    let visual = false;
     const pages = [...new Set(rows.map((r) => r.page))].sort((a, b) => a - b);
 
     // Group attributes by normalized field key (case-insensitive value dedup so "Double Acting" == "Double acting")
@@ -1872,11 +1901,13 @@ function buildMergedProductDrafts(
     }
 
     const rowConflicts: string[] = [];
-    const attrLines: { line: string }[] = [];
-    for (const [colKey, { displayField, variants }] of attributes) {
-      const formatted = formatAttributeLine(colKey, displayField, variants);
+    // Each stored claim has one page/image reference. Keep model-wide deduplication
+    // and conflicts, but cite each distinct value on a page that actually contains it.
+    const linesByPage = new Map<number, { line: string; sources: number[] }[]>();
+    for (const { displayField, variants } of attributes.values()) {
+      const formatted = formatAttributeLine(displayField, variants);
       if (formatted.conflict) {
-        rowConflicts.push(formatted.line);
+        rowConflicts.push(formatted.prefix + formatted.parts.map((part) => part.value).join(' / '));
         allConflicts.push({
           model: first.model,
           field: displayField,
@@ -1885,114 +1916,60 @@ function buildMergedProductDrafts(
           ),
         });
       }
-      attrLines.push({ line: formatted.line });
-    }
-
-    const stmtLines: string[] = [normalizeFractions(first.model)];
-    let stmtLen = stmtLines[0]!.length;
-    let omittedAttrs = 0;
-    for (const attr of attrLines) {
-      const nextStmtLen = stmtLen + 1 + attr.line.length;
-      if (nextStmtLen > MAX_STATEMENT_CHARS - 60) {
-        omittedAttrs += 1;
-        continue;
-      }
-      stmtLines.push(attr.line);
-      stmtLen = nextStmtLen;
-    }
-    if (omittedAttrs > 0) {
-      stmtLines.push('（其余部分参数详见原页）');
-    }
-    const statement = stmtLines.join('\n');
-
-    // Construct REAL pdftotext quote (NEVER a synthetic Markdown table!) and run the exact
-    // production `isClaimGroundedInQuote` + `hasValidQuoteBoundaries` gate before granting `text_layer`.
-    let finalQuote = '';
-    let verbatimPageNumber: number | undefined;
-    let verbatimContextText: string | undefined;
-
-    if (!visual) {
-      if (pages.length === 1) {
-        const pno = pages[0]!;
-        const layer = pageLayers[String(pno)] ?? '';
-        const vq = rows[0]!.verifiedQuote;
-        if (layer && vq) {
-          const startChar = layer.indexOf(vq);
-          const endChar = startChar >= 0 ? startChar + vq.length : -1;
-          const ok =
-            startChar >= 0 &&
-            hasValidQuoteBoundaries(layer, startChar, endChar) &&
-            isClaimGroundedInQuote({
-              statement,
-              quote: vq,
-              contextText: layer,
-              quoteStartChar: startChar,
-              quoteEndChar: endChar,
-            });
-          if (ok) {
-            finalQuote = vq;
-            verbatimPageNumber = pno;
-            verbatimContextText = layer;
-          } else {
-            visual = true;
-          }
-        } else {
-          visual = true;
-        }
-      } else {
-        // Multi-page merged concrete model: join ONLY real verbatim pdftotext excerpts from each verified page
-        const realExcerpts = [...new Set(rows.map((r) => r.verifiedQuote).filter((q): q is string => Boolean(q)))];
-        const combined = clipUtf8(realExcerpts.join('\n'), MAX_QUOTE_CHARS, MAX_QUOTE_BYTES);
-        if (
-          combined &&
-          realExcerpts.length === rows.length &&
-          hasValidQuoteBoundaries(combined, 0, combined.length) &&
-          isClaimGroundedInQuote({
-            statement,
-            quote: combined,
-            contextText: combined,
-            quoteStartChar: 0,
-            quoteEndChar: combined.length,
-          })
-        ) {
-          finalQuote = combined;
-          verbatimContextText = combined;
-        } else {
-          visual = true;
-        }
+      for (const { pages: sources, value } of formatted.parts) {
+        const page = sources[0]!;
+        const lines = linesByPage.get(page) ?? [];
+        lines.push({ line: formatted.prefix + value, sources });
+        linesByPage.set(page, lines);
       }
     }
 
-    if (visual) {
-      for (const pno of pages) {
-        if (!metrics.reviewPages.includes(pno)) metrics.reviewPages.push(pno);
+    for (const row of rows) {
+      const lines = linesByPage.get(row.page);
+      if (!lines) continue;
+      const statementLines = [normalizeFractions(row.model)];
+      let length = statementLines[0]!.length;
+      // Equal values may also cover later pages for incremental draft retirement.
+      const coveredPages = new Set([row.page]);
+      for (const { line, sources } of lines) {
+        if (length + 1 + line.length > MAX_STATEMENT_CHARS - 60) continue;
+        for (const page of sources) coveredPages.add(page);
+        statementLines.push(line);
+        length += 1 + line.length;
       }
-      // Prefer the real pdftotext line matching this row if available; else the model's verbatim raw quote.
-      // NEVER synthesize a fake Markdown table or append model output!
-      const realLine =
-        rows.map((r) => r.verifiedQuote ?? r.layerExcerpt).find((q): q is string => Boolean(q && q.trim())) ??
-        rows.map((r) => r.quote).find((q) => Boolean(q && q.trim())) ??
-        first.model;
-      finalQuote = clipUtf8(realLine, MAX_QUOTE_CHARS, MAX_QUOTE_BYTES);
-      verbatimPageNumber = undefined;
-      verbatimContextText = undefined;
+      if (statementLines.length <= lines.length) statementLines.push('（其余部分参数详见原页）');
+      const statement = statementLines.join('\n');
+      const layer = pageLayers[String(row.page)] ?? '';
+      const quote = row.verifiedQuote;
+      const start = quote ? layer.indexOf(quote) : -1;
+      const end = start + (quote?.length ?? 0);
+      const verified = !row.visual && quote && start >= 0 &&
+        hasValidQuoteBoundaries(layer, start, end) &&
+        isClaimGroundedInQuote({
+          statement,
+          quote,
+          contextText: layer,
+          quoteStartChar: start,
+          quoteEndChar: end,
+        });
+      if (!verified) {
+        visual = true;
+        if (!metrics.reviewPages.includes(row.page)) metrics.reviewPages.push(row.page);
+      }
+      drafts.push({
+        key: pages.length > 1 ? `${key}@p${row.page}` : key,
+        type: 'param',
+        statement,
+        quote: clipUtf8(quote || row.layerExcerpt || row.quote || row.model, MAX_QUOTE_CHARS, MAX_QUOTE_BYTES),
+        confidence: Math.min(row.confidence, verified ? 0.95 : 0.75),
+        visual: !verified,
+        pageNumber: row.page,
+        pageImageSha256: row.sha256,
+        pages: [...coveredPages].sort((a, b) => a - b),
+        conflicts: rowConflicts,
+        ...(verified ? { verbatimPageNumber: row.page, verbatimContextText: layer } : {}),
+      });
     }
-
-    const confidence = Math.min(...rows.map((r) => r.confidence), visual ? 0.75 : 0.95);
-    drafts.push({
-      key,
-      type: 'param',
-      statement,
-      quote: finalQuote,
-      confidence,
-      visual,
-      pageNumber: primary.page,
-      pageImageSha256: primary.sha256,
-      pages,
-      conflicts: rowConflicts,
-      ...(verbatimPageNumber !== undefined ? { verbatimPageNumber } : {}),
-      ...(verbatimContextText ? { verbatimContextText } : {}),
-    });
     productSummaries.push({
       model: first.model,
       pages,
@@ -2127,7 +2104,6 @@ function sliceLayerWindow(layer: string, quote: string): { text: string; startBy
  * Packs draft citations into unembedded chunks and computes exact UTF-8 byte offsets:
  * - Single-page verified `text_layer` drafts point directly into the page's REAL verbatim
  *   `pdftotext -layout` chunk (shared across all verified drafts on that page).
- * - Multi-page verified `text_layer` drafts point into verbatim joined `pdftotext` chunks.
  * - Unverified / visual drafts ALWAYS go into `sourceKind: 'vision_ocr'` chunks.
  */
 function packCitationChunks(
@@ -2234,7 +2210,7 @@ function packCitationChunks(
     }
   }
 
-  // 2) Remaining drafts: multi-page verified text_layer excerpts & all vision_ocr drafts
+  // 2) Pack visual excerpts and any fallback citations.
   const remaining = [
     ...pending.filter((d) => d.visual || d.verbatimPageNumber === undefined || !d.verbatimContextText),
     ...fallbackToPack,

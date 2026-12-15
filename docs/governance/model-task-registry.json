@@ -124,8 +124,8 @@
       "registeredOnly": false
     },
     "seller_document.analyze": {
-      "promptVersion": "prompt-v5",
-      "promptTemplateHash": "1e639d3a9ed9d6048719ca570b7f9d335d4f55ee57249c794774be8f28fd7cd3",
+      "promptVersion": "prompt-v6",
+      "promptTemplateHash": "5066b047fd439cd254167eab458406aae4c27696ab03062a33e779aa78b3761a",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#buildSchemaRepairPrompt",
@@ -680,7 +680,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "文件",
@@ -707,7 +707,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 75000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1618,7 +1618,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "文件",

@@ -261,89 +261,59 @@ export function pagePrompt(page: number, names: string[], text: string, part?: s
   return { prompt, partialLayer: layer.length < compact.length };
 }
 
-/**
- * Split a dense page vertically into top 55% and bottom 55% (10% overlap) for both
- * the rendered JPEG and the matching PDF text-layer region.
- */
-async function splitPageHalves(
+/** Crop image and text at the same coordinates, with 10% of a band on either side. */
+async function splitPageBands(
   bytes: Buffer,
   text: string,
   page: number,
   pdfFile?: string,
   signal?: AbortSignal,
-): Promise<Array<{ label: string; tag: string; bytes: Buffer; text: string }> | null> {
-  const meta = await sharp(bytes, { limitInputPixels: 40_000_000 }).metadata();
-  const width = meta.width ?? 0;
-  const height = meta.height ?? 0;
-  if (width < 40 || height < 200) return null;
-
-  const topH = Math.min(height, Math.ceil(height * 0.55));
-  const botTop = Math.floor(height * 0.45);
-  const botH = Math.max(1, height - botTop);
-  const [topBytes, botBytes] = await Promise.all([
-    sharp(bytes, { limitInputPixels: 40_000_000 })
-      .extract({ left: 0, top: 0, width, height: topH })
+  count = 2,
+) {
+  const { width, height } = await sharp(bytes, { limitInputPixels: 40_000_000 }).metadata();
+  if (!width || !height || width < 40 || height < 200) return null;
+  const range = ['-f', String(page), '-l', String(page)];
+  const info = pdfFile && text.trim()
+    ? await documentCommand('pdfinfo', [...range, pdfFile], signal).catch(() => null)
+    : null;
+  const size = /Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)/iu.exec(info?.toString() ?? '');
+  const rot = Number(/Page\s+\d+\s+rot:\s+(\d+)/iu.exec(info?.toString() ?? '')?.[1] ?? 0);
+  const lines = text.split(/\r?\n/u);
+  const parts = [];
+  for (let i = 0; i < count; i++) {
+    signal?.throwIfAborted();
+    const crop = (h: number) => {
+      const top = Math.max(0, Math.floor(h * (i - 0.1) / count));
+      const end = Math.min(h, Math.ceil(h * (i + 1.1) / count));
+      return { top, height: end - top };
+    };
+    const image = await sharp(bytes, { limitInputPixels: 40_000_000 })
+      .extract({ left: 0, width, ...crop(height) })
       .jpeg({ quality: 85 })
-      .toBuffer(),
-    sharp(bytes, { limitInputPixels: 40_000_000 })
-      .extract({ left: 0, top: botTop, width, height: botH })
-      .jpeg({ quality: 85 })
-      .toBuffer(),
-  ]);
-
-  let topText = '';
-  let botText = '';
-  if (pdfFile && text.trim()) {
-    try {
-      const range = ['-f', String(page), '-l', String(page)];
-      const info = (await documentCommand('pdfinfo', [...range, pdfFile], signal)).toString();
-      const sizeMatch = /Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)/iu.exec(info);
-      const rotMatch = /Page\s+\d+\s+rot:\s+(\d+)/iu.exec(info);
-      if (sizeMatch) {
-        const rawW = Number(sizeMatch[1]);
-        const rawH = Number(sizeMatch[2]);
-        const rot = Number(rotMatch?.[1] ?? 0);
-        const effW = rot % 180 === 90 ? rawH : rawW;
-        const effH = rot % 180 === 90 ? rawW : rawH;
-        const W = Math.max(1, Math.ceil(effW));
-        const H = Math.max(1, Math.ceil(effH));
-        const tH = Math.min(H, Math.ceil(H * 0.55));
-        const bY = Math.floor(H * 0.45);
-        const bH = Math.max(1, H - bY);
-        const [tBuf, bBuf] = await Promise.all([
-          documentCommand(
-            'pdftotext',
-            ['-layout', ...range, '-x', '0', '-y', '0', '-W', String(W), '-H', String(tH), pdfFile, '-'],
-            signal,
-          ),
-          documentCommand(
-            'pdftotext',
-            ['-layout', ...range, '-x', '0', '-y', String(bY), '-W', String(W), '-H', String(bH), pdfFile, '-'],
-            signal,
-          ),
-        ]);
-        topText = tBuf.toString().trim().replace(/<!--/gu, '&lt;!--');
-        botText = bBuf.toString().trim().replace(/<!--/gu, '&lt;!--');
-      }
-    } catch {
-      topText = '';
-      botText = '';
+      .toBuffer();
+    let layer: string | undefined;
+    if (pdfFile && size) {
+      const w = Math.ceil(Number(size[rot % 180 === 90 ? 2 : 1]));
+      const band = crop(Math.ceil(Number(size[rot % 180 === 90 ? 1 : 2])));
+      const buf = await documentCommand(
+        'pdftotext',
+        ['-layout', ...range, '-x', '0', '-y', String(band.top), '-W', String(w), '-H', String(band.height), pdfFile, '-'],
+        signal,
+      ).catch(() => null);
+      layer = buf?.toString().trim().replace(/<!--/gu, '&lt;!--');
     }
+    const lineBand = crop(lines.length);
+    parts.push({
+      label: count === 2 ? (i === 0 ? '上半页(1/2)' : '下半页(2/2)') : `第${i + 1}/${count}段`,
+      tag: `h${i + 1}`,
+      bytes: image,
+      text: layer ?? lines.slice(lineBand.top, lineBand.top + lineBand.height).join('\n').trim(),
+    });
   }
-  if (text.trim() && !topText.trim() && !botText.trim()) {
-    const lines = text.split(/\r?\n/u);
-    const tEnd = Math.min(lines.length, Math.max(1, Math.ceil(lines.length * 0.55)));
-    const bStart = Math.floor(lines.length * 0.45);
-    topText = lines.slice(0, tEnd).join('\n').trim();
-    botText = lines.slice(bStart).join('\n').trim();
-  }
-  return [
-    { label: '上半页(1/2)', tag: 'h1', bytes: topBytes, text: topText },
-    { label: '下半页(2/2)', tag: 'h2', bytes: botBytes, text: botText },
-  ];
+  return parts;
 }
 
-function mergeCatalogHalfOutputs(top: CatalogOutput, bottom: CatalogOutput): CatalogOutput {
+function mergeCatalogBandOutputs(top: CatalogOutput, bottom: CatalogOutput): CatalogOutput {
   const topics = [...new Set([top.topic?.trim(), bottom.topic?.trim()].filter(Boolean))];
   const summaries = [...new Set([top.summary?.trim(), bottom.summary?.trim()].filter(Boolean))];
   const visuals = [...new Set([...(top.visuals ?? []), ...(bottom.visuals ?? [])])];
@@ -489,7 +459,7 @@ export async function transcribe(
         metrics.skippedVisionPages.push(page);
         return { ok: false, reason: 'web_budget', error: new Error('WEB_BUDGET_SKIPPED'), triggerSplit: false };
       }
-      const timeoutMs = opts.catalog ? (prompt.length >= 6000 ? 90_000 : 75_000) : 60_000;
+      const timeoutMs = opts.catalog ? (args.part || prompt.length >= 6000 ? 90_000 : 75_000) : 60_000;
       const timeout = AbortSignal.timeout(timeoutMs);
       const started = Date.now();
       if (i === 0) {
@@ -561,7 +531,7 @@ export async function transcribe(
           },
           {
             workspaceId,
-            // 调用次数计数按「文档 + 每 50 页一个区块」隔离（每页最多 6 次调用，区块上限 300 < 1000），
+            // 调用次数计数按「文档 + 每 50 页一个区块」隔离（每页最多 12 次调用，区块上限 600 < 1000），
             // 避免同一工作空间跨文档累计到 model.callsPerTask 被拒（2026-12-15 审查发现）。
             runId: `seller-document:${documentId}:b${Math.floor((page - 1) / 50)}`,
             correlationId: `doc:${documentId}:page:${page}:${args.tagPrefix}:${i}`,
@@ -589,7 +559,7 @@ export async function transcribe(
         lastError = error;
 
         if (opts.catalog) {
-          // Primary timeout immediately triggers one vertical split-half retry; fallback invalid_output/timeout also triggers split-half.
+          // Retry a failed full page as two bands. Never recursively split a band.
           if (args.stopAfterPrimaryTimeout && i === 0 && reason === 'timeout') {
             return { ok: false, reason, error, triggerSplit: true };
           }
@@ -605,22 +575,49 @@ export async function transcribe(
     return { ok: false, reason: lastReason, error: lastError, triggerSplit };
   };
 
-  const full = await attemptVision({
-    imgBytes: bytes,
-    imgSha256: sha256,
-    regionText: text,
-    tagPrefix: 'full',
-    countPage: true,
-    stopAfterPrimaryTimeout: Boolean(opts.catalog),
-  });
+  // Large numeric matrices take much longer to emit row by row. Count table
+  // cells, not text length, so prose and ordinary spec sheets stay single-call.
+  let preparedBands: Awaited<ReturnType<typeof splitPageBands>> = null;
+  if (opts.catalog && text) {
+    const lines = text.split(/\r?\n/u);
+    const counts = lines.map((line) => line.match(/\d+(?:[.,]\d+)?/gu)?.length ?? 0);
+    const dense = counts.filter((count) => count >= 8);
+    const cells = dense.reduce((sum, count) => sum + count, 0);
+    if (dense.length >= 18 && cells >= 400) {
+      // Around 200 numeric entries per crop leaves room for IDs, units and
+      // row quotes. Cap fan-out even on badly flattened or malformed pages.
+      const bandCount = Math.min(6, Math.ceil(cells / 200));
+      preparedBands = await splitPageBands(bytes, text, page, internal?.pdfFile, signal, bandCount)
+        .catch(() => null);
+      if (preparedBands) {
+        metrics.visionPages.push(page);
+        // Keep the units and column headings available below the crop.
+        const header = lines.slice(0, counts.findIndex((count) => count >= 8)).join('\n').trim().slice(-1800);
+        if (header) {
+          for (const band of preparedBands.slice(1)) band.text = header + '\n' + band.text;
+        }
+      }
+    }
+  }
 
-  if (!full.ok && full.reason === 'web_budget') {
+  const full = preparedBands
+    ? null
+    : await attemptVision({
+        imgBytes: bytes,
+        imgSha256: sha256,
+        regionText: text,
+        tagPrefix: 'full',
+        countPage: true,
+        stopAfterPrimaryTimeout: Boolean(opts.catalog),
+      });
+
+  if (full && !full.ok && full.reason === 'web_budget') {
     return text;
   }
 
   let catalogData: CatalogOutput | undefined;
 
-  if (full.ok) {
+  if (full?.ok) {
     if (!opts.catalog) {
       const md = full.data.markdown.trim();
       const numbers = (s: string) => s.match(/[+−-]?\d+(?:[.,]\d+)*|[a-zA-Z]+[-\w]*\d[-\w]*/gu) ?? [];
@@ -637,41 +634,51 @@ export async function transcribe(
       );
     }
     catalogData = full.data;
-  } else if (opts.catalog && full.triggerSplit) {
-    // One-time split-half retry (top 55% + bottom 55% image & matching text layer)
-    const halves = await splitPageHalves(bytes, text, page, internal?.pdfFile, signal).catch(() => null);
-    if (halves) {
+  } else if (opts.catalog && (!full || full.triggerSplit)) {
+    // Proactive split for dense tables, otherwise one split retry after a failed full page.
+    const bands = preparedBands ??
+      (await splitPageBands(bytes, text, page, internal?.pdfFile, signal).catch(() => null));
+    if (bands) {
       metrics.splitRetryPages.push(page);
-      const halfOutputs: CatalogOutput[] = [];
-      let halfFailureReason: string | undefined;
-      let halfFailureError: unknown;
-      for (const half of halves) {
-        signal?.throwIfAborted();
-        const halfSha = createHash('sha256').update(half.bytes).digest('hex');
-        const res = await attemptVision({
-          imgBytes: half.bytes,
-          imgSha256: halfSha,
-          regionText: half.text,
-          part: half.label,
-          tagPrefix: half.tag,
-          countPage: false,
-          stopAfterPrimaryTimeout: false,
-        });
-        if (res.ok) {
-          halfOutputs.push(res.data);
-        } else {
-          halfFailureReason ??= res.reason;
-          halfFailureError ??= res.error;
+      // One slot already belongs to this page. Borrow only immediately free
+      // slots, never queue behind other pages while holding the first slot.
+      const results: Awaited<ReturnType<typeof attemptVision>>[] = [];
+      let next = 0;
+      const readBands = async () => {
+        while (next < bands.length) {
+          signal?.throwIfAborted();
+          const index = next++;
+          const band = bands[index]!;
+          results[index] = await attemptVision({
+            imgBytes: band.bytes,
+            imgSha256: createHash('sha256').update(band.bytes).digest('hex'),
+            regionText: band.text,
+            part: band.label,
+            tagPrefix: band.tag,
+            countPage: false,
+            stopAfterPrimaryTimeout: false,
+          });
         }
+      };
+      const workers = [readBands()];
+      while (workers.length < bands.length && queue.activeCount() < limit) {
+        // acquire reserves synchronously when below the shared tenant/global limit.
+        workers.push(queue.acquire(workspaceId, signal).then((release) => readBands().finally(release)));
       }
-      if (halfOutputs.length === 2) {
-        catalogData = mergeCatalogHalfOutputs(halfOutputs[0]!, halfOutputs[1]!);
+      const settled = await Promise.allSettled(workers);
+      for (const worker of settled) {
+        if (worker.status === 'rejected') throw worker.reason;
+      }
+      const bandOutputs: CatalogOutput[] = results.flatMap((res) => res.ok ? [res.data] : []);
+      const failure = results.find((res) => !res.ok);
+      if (bandOutputs.length === bands.length) {
+        catalogData = bandOutputs.reduce(mergeCatalogBandOutputs);
         metrics.splitRetrySucceededPages.push(page);
         delete metrics.pageFailures[page];
       } else {
-        if (halfOutputs.length === 1) {
+        if (bandOutputs.length > 0) {
           // Preserve partial extracted content while still marking page for manual spot-check
-          const partial = halfOutputs[0]!;
+          const partial = bandOutputs.reduce(mergeCatalogBandOutputs);
           const partialSummary = [...(partial.summary?.trim() || partial.topic.trim())]
             .slice(0, 300)
             .join('')
@@ -685,18 +692,18 @@ export async function transcribe(
           });
         }
         metrics.manualSpotCheckPages.push(page);
-        metrics.pageFailures[page] = halfFailureReason ?? full.reason;
-        throw halfFailureError ?? full.error;
+        metrics.pageFailures[page] = failure?.reason ?? 'invalid_output';
+        throw failure?.error ?? new Error('EMPTY_CATALOG_BAND');
       }
     } else {
       metrics.manualSpotCheckPages.push(page);
-      metrics.pageFailures[page] = full.reason;
-      throw full.error;
+      metrics.pageFailures[page] = full?.reason ?? 'read_failed';
+      throw full?.error ?? new Error('CATALOG_SPLIT_FAILED');
     }
   } else {
     if (opts.catalog) metrics.manualSpotCheckPages.push(page);
-    metrics.pageFailures[page] = full.reason;
-    throw full.error;
+    metrics.pageFailures[page] = full?.reason ?? 'read_failed';
+    throw full?.error ?? new Error('CATALOG_READ_FAILED');
   }
 
   if (opts.catalog && catalogData) {

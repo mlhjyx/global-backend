@@ -379,7 +379,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'seller_document.analyze': {
     id: 'seller_document.analyze',
-    promptVersion: 'prompt-v5',
+    promptVersion: 'prompt-v6',
     description: SELLER_DOCUMENT_ANALYZE_DESCRIPTION,
     outputSchema: SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA,
     model: acquisitionModel('seller_document.analyze', ACQUISITION_FLASH_TIER_MODEL),
