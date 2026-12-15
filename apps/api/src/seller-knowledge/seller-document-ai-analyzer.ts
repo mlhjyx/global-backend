@@ -929,6 +929,8 @@ export async function analyzeSellerDocumentTextChunks(
             },
             {
               workspaceId: args.workspaceId,
+              // 调用次数计数按文档隔离，避免同一工作空间跨文档累计触发 model.callsPerTask。
+              runId: `seller-document:${args.documentId}`,
               correlationId: corrId,
               durableResultSchema: 'seller-document-analyze/v1',
             },

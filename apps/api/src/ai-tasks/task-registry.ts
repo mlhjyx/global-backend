@@ -19,6 +19,7 @@ import {
   TAXONOMY_NORMALIZE_SYSTEM_PROMPT,
 } from './taxonomy-normalize-decision';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
+import { SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS } from './seller-document-limits';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
 import {
@@ -378,11 +379,11 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'seller_document.analyze': {
     id: 'seller_document.analyze',
-    promptVersion: 'prompt-v4',
+    promptVersion: 'prompt-v5',
     description: SELLER_DOCUMENT_ANALYZE_DESCRIPTION,
     outputSchema: SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA,
     model: acquisitionModel('seller_document.analyze', ACQUISITION_FLASH_TIER_MODEL),
-    allowedTools: [], maxCostCents: 15, maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
+    allowedTools: [], maxCostCents: 15, maxOutputTokens: SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000, primaryAttemptTimeoutMs: 100_000, acceptsModelSubstitute: true, risk: 'low', humanGate: true, cacheable: true,
   },
 

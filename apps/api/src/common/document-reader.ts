@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import type { ModelGateway } from '../model-gateway/model-gateway';
+import { SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS } from '../ai-tasks/seller-document-limits';
 import {
   CATALOG_PAGE_SCHEMA,
   CATALOG_PAGE_SYSTEM,
@@ -531,7 +532,7 @@ export async function transcribe(
           {
             task: 'seller_document.analyze',
             model,
-            maxTokens: opts.catalog ? 12_000 : 8_192,
+            maxTokens: opts.catalog ? SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS : Math.min(8_192, SELLER_DOCUMENT_ANALYZE_MAX_OUTPUT_TOKENS),
             maxCostCents: opts.webBudget ? 2 : 3,
             system: opts.catalog
               ? CATALOG_PAGE_SYSTEM
@@ -560,6 +561,9 @@ export async function transcribe(
           },
           {
             workspaceId,
+            // 调用次数计数按「文档 + 每 50 页一个区块」隔离（每页最多 6 次调用，区块上限 300 < 1000），
+            // 避免同一工作空间跨文档累计到 model.callsPerTask 被拒（2026-12-15 审查发现）。
+            runId: `seller-document:${documentId}:b${Math.floor((page - 1) / 50)}`,
             correlationId: `doc:${documentId}:page:${page}:${args.tagPrefix}:${i}`,
             skipGatewayRateLimitBackoff: true,
           },
