@@ -561,6 +561,9 @@ export async function transcribe(
           },
           {
             workspaceId,
+            // 调用次数计数按「文档 + 每 50 页一个区块」隔离（每页最多 6 次调用，区块上限 300 < 1000），
+            // 避免同一工作空间跨文档累计到 model.callsPerTask 被拒（2026-12-15 审查发现）。
+            runId: `seller-document:${documentId}:b${Math.floor((page - 1) / 50)}`,
             correlationId: `doc:${documentId}:page:${page}:${args.tagPrefix}:${i}`,
             skipGatewayRateLimitBackoff: true,
           },
