@@ -2,7 +2,6 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -15,7 +14,7 @@ import {
 import { MAX_ONBOARDING_PRODUCTS } from './dto/create-company.dto';
 import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
-import { withSelectionMarker } from './offering-selection';
+import { readSelectionMarker, withSelectionMarker } from './offering-selection';
 import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
 import {
   activeOnboardingClaimOfferingNames,
@@ -50,7 +49,7 @@ export class OnboardingFactsService {
         });
       }
     }
-    const result = await this.prisma.withWorkspace(
+    return this.prisma.withWorkspace(
       ctx.workspaceId,
       async (tx) => {
       // 与理解重试在同一企业行上串行，先锁住再检查档案和出箱。
@@ -159,8 +158,7 @@ export class OnboardingFactsService {
         // - 先按卖家和明确 ID 匹配，再处理唯一精确名称，不按子串误带相似产品；
         // - 不改 source、不删除抽取行：理解抽取仍可审计，但不再进入 ICP。
         const at = new Date().toISOString();
-        const selectedExistingIds = new Set<string>();
-        const selectedNames: string[] = [];
+        const selected = new Map<string, string>();
 
         for (const item of selection.items) {
           if (item.status === 'confirmed') {
@@ -168,8 +166,7 @@ export class OnboardingFactsService {
               ? existing.find((row) => row.id === item.offeringId)
               : existing.find((row) => row.name === item.name);
             if (previous) {
-              selectedExistingIds.add(previous.id);
-              selectedNames.push(previous.name);
+              selected.set(previous.id, previous.name);
               await tx.offering.update({
                 where: { id: previous.id },
                 data: {
@@ -185,7 +182,8 @@ export class OnboardingFactsService {
           }
           if (item.status === 'exploratory') {
             const attributes = withSelectionMarker(undefined, true, at) as Prisma.InputJsonValue;
-            await tx.offering.upsert({
+            const added = await tx.offering.upsert({
+              select: { id: true, name: true },
               where: { companyId_name: { companyId, name: item.name } },
               update: { attributes },
               create: {
@@ -196,13 +194,13 @@ export class OnboardingFactsService {
                 attributes,
               },
             });
-            selectedNames.push(item.name);
+            selected.set(added.id, added.name);
           }
         }
 
-        const selectedNameSet = new Set(selectedNames);
+        const selectedNameSet = new Set(selected.values());
         for (const offering of existing) {
-          if (selectedExistingIds.has(offering.id) || selectedNameSet.has(offering.name)) continue;
+          if (selected.has(offering.id)) continue;
           await tx.offering.update({
             where: { id: offering.id },
             data: {
@@ -214,6 +212,27 @@ export class OnboardingFactsService {
             },
           });
         }
+        // Snapshot IDs and names before deep enrichment can remove obsolete candidate rows.
+        // Unmarked website candidates were never confirmed. Legacy manual entries predate markers.
+        const hasMarkers = existing.some(row => readSelectionMarker(row.attributes) !== null);
+        const previous = existing.filter(row => hasMarkers
+          ? readSelectionMarker(row.attributes)?.selectedByUser === true
+          : row.source === 'onboarding' || row.source === 'manual');
+        const previousIds = new Set(previous.map(row => row.id));
+        const current = [...selected].map(([id, name]) => ({ id, name }));
+        await tx.fieldEvidence.create({
+          data: {
+            workspaceId: ctx.workspaceId, entityType: 'company_profile', entityId: companyId,
+            field: 'company.products.updated', providerKey: 'operator', license: 'byo',
+            dataClass: 'red', allowedActions: ['display'],
+            value: {
+              actorId: ctx.userId, previousVersion: company.version, version: updated.version,
+              addedProducts: current.filter(row => !previousIds.has(row.id)),
+              keptProducts: current.filter(row => previousIds.has(row.id)),
+              withdrawnProducts: previous.filter(row => !selected.has(row.id)).map(({ id, name }) => ({ id, name })),
+            },
+          },
+        });
         offeringNames = [...selectedNameSet];
         if (active) {
           // 仅作废由引导生成且仍待审的旧产品声明，保留同文档案证据与已批准事实。
@@ -254,13 +273,5 @@ export class OnboardingFactsService {
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
-    if (dto.products !== undefined) {
-      Logger.log({
-        action: 'company.products.updated', workspaceId: ctx.workspaceId, companyId,
-        actorId: ctx.userId, previousVersion: result.version - 1, version: result.version,
-        submittedCount: dto.products.length,
-      }, OnboardingFactsService.name);
-    }
-    return result;
   }
 }
