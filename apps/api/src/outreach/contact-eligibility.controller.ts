@@ -64,7 +64,7 @@ export class ContactEligibilityController {
       'confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。' +
       'CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、' +
       '同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；' +
-      '法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。' +
+      '目标市场规则由 d3Policy 返回，发送端另行检查退订与禁联。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。' +
       '多租户不跨域匹配（RLS 强制）。',
   })
   @ApiEnvelope({

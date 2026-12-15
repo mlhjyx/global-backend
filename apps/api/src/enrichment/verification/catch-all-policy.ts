@@ -4,8 +4,7 @@ import type { EmailVerificationState } from '../../discovery/contact-point-verif
  * catch-all（CATCH_ALL_RISKY）全市场送达风险控量策略——配置 + 纯函数（2026-12-07 统一口径）。
  *
  * 1. 评分分层：**≥70 正常、40–69 灰度、<40 抑制**（`confidenceForState('CATCH_ALL_RISKY') = 55`，默认落灰度档）。
- * 2. 全市场按送达风险控量：不再限定 US/FR 国家白名单，也不对英国额外要求有限公司法人核验；
- *    德国/奥地利/瑞士/加拿大/阿联酋/沙特等需事先同意的国家仍由 D3/法域合规门拦截，不在本模块重复设合规门。
+ * 2. 全市场按送达风险控量。目标市场规则由 D3 单独判断。
  * 3. 保守默认限量（env 可调，置 0 即停发）：
  *    - `domainDailyCap = 1`（`CATCH_ALL_DOMAIN_DAILY_CAP`）：同一收件域名每天最多 1 封 catch-all 首封探路，
  *      防止单个全收域格式失准在同日引发成批异步硬退信；
@@ -141,7 +140,7 @@ export interface CatchAllEligibility {
  *  - UNKNOWN / INVALID 一律不可发（UNKNOWN 必须先验证，INVALID 永不发送）；
  *  - CATCH_ALL_RISKY：mode=OFF/SHADOW 或日上限为 0 时拒发；score < grayMinScore 抑制；
  *    其余所有国家（除非显式配置了 grayCountries 白名单覆盖）均允许进入控量发送，
- *    具体收件域日限、信箱日限与退信熔断由发送控制面叠加执行，德国等法域同意门由 D3 策略独立拦停。
+ *    具体收件域日限、信箱日限与退信熔断由发送控制面叠加执行。
  */
 export function evaluateCatchAllEligibility(
   input: CatchAllEligibilityInput,
