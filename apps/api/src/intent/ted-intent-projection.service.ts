@@ -3,6 +3,7 @@ import type { SourceSignal } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
 import { touchCanonicalCompanyLastSeenAt } from '../discovery/company-freshness';
+import { cpvSubtreePrefix } from '../discovery/product-taxonomy-scope';
 import { toAlpha2 } from '../discovery/providers/ted.provider';
 import { TENDER_PUBLISHED, TENDER_STRENGTH } from '../signals/signal-mappers';
 import { mergeIntent, sameIntent, IntentAttr, IntentEvent } from './intent-projection.service';
@@ -261,13 +262,15 @@ export class TedIntentProjectionService {
 }
 
 /**
- * CPV 子树重叠（去尾零前缀，双向）：ICP 码 '42120000' ↔ 信号键 'cpv:42122130' 视为同子树。
+ * CPV 子树重叠（双向）：ICP 码 '42120000' ↔ 信号键 'cpv:42122130' 视为同子树。
  * 双向前缀（而非仅 ICP→信号）——信号可能带比 ICP 更粗的码，拉取端既按该码检索到，投影端不应反而丢弃。
  */
 export function cpvOverlap(icpCode: string, signalKey: string): boolean {
   if (!signalKey.startsWith('cpv:')) return false;
-  const sig = signalKey.slice(4).replace(/0+$/, '');
-  const icp = icpCode.trim().replace(/0+$/, '');
-  if (!sig || !icp) return false;
+  const raw = signalKey.slice(4).trim().replace(/^(\d{8})-\d$/u, '$1');
+  const code = icpCode.trim();
+  if (![raw, code].every(value => /^(?!0+$)\d{1,8}$/u.test(value))) return false;
+  const sig = cpvSubtreePrefix(raw);
+  const icp = cpvSubtreePrefix(code);
   return sig.startsWith(icp) || icp.startsWith(sig);
 }
