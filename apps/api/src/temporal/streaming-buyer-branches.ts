@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
 import { samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
 import { boundRegistration, readBuyerOperator, registrableBuyerRelation } from '../discovery/streaming/buyer-operator';
-import { appendRunEvent } from '../discovery/run2/run-events';
+import type { RunEventInput } from '../discovery/run2/run-events';
 import { STREAMING_L1_BUYER_PSC_MAX_HOPS } from '../execution-limits/streaming-l1-limits';
 
 interface Company { id: string; name: string; country: string | null; domain: string | null; attributes: unknown }
@@ -80,15 +80,18 @@ function compareEvidence(a: Buyer, b: Buyer): number {
 }
 
 interface BuyerSelection {
+  events: RunEventInput[];
   duplicates: Set<string>;
   reviews: Map<string, string>;
   matches: number;
   weak: number | undefined;
 }
 
-/** The caller has written company_done and holds the run lock until all projections commit. */
-export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  icpId: string, companyId: string, includeWeak: boolean): Promise<BuyerSelection | undefined> {
+type CurrentEvidence = Record<string, unknown> & { companyId: string; verdict: string };
+
+async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
+  pending: CurrentEvidence, includeWeak: boolean) {
+  if (pending.verdict !== 'match' && !(includeWeak && pending.verdict === 'weak')) return;
   const jobs = await tx.discoveryCompanyJob.findMany({
     where: { workspaceId, runId, verdictDeep: { in: includeWeak ? ['match', 'weak'] : ['match'] },
       OR: [{ lastErrorCode: null }, { lastErrorCode: 'L1_DUPLICATE_BUYER' }] },
@@ -101,6 +104,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
   const events = await tx.runEvent.findMany({ where: { workspaceId, runId, type: 'company_done',
     payload: { path: ['stage'], equals: 'l1_extract_fit' } }, orderBy: { seq: 'asc' }, select: { payload: true } });
   const evidence = new Map(events.map(({ payload }) => [record(payload).companyId, record(payload)]));
+  evidence.set(pending.companyId, pending);
   const buyers: Buyer[] = companies.flatMap(company => {
     const e = evidence.get(company.id);
     if (!e) return [];
@@ -108,7 +112,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
     return [{ ...identity({ ...company, domain }, e.buyerSource), evidence: e, accepted: false,
       verdict: byId.get(company.id)!.verdictDeep!, key: company.dedupeKey + ':' + company.id }];
   });
-  const current = buyers.find(b => b.id === companyId);
+  const current = buyers.find(b => b.id === pending.companyId);
   if (!current) return;
   // Reconsider only the connected component. A missing registration must never
   // bridge two conflicting registrations, even if that company arrived first.
@@ -117,11 +121,33 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
     for (const other of buyers) if (!component.has(other) && related(member, other)) component.add(other);
   }
   if (component.size < 2) return;
-  const members = [...component];
+  return { jobs, byId, members: [...component] };
+}
+
+/** Caller owns the run and current job. No event may be appended until all group writes finish. */
+export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
+  icpId: string, pending: CurrentEvidence, includeWeak: boolean, writeFit: () => Promise<void>,
+): Promise<BuyerSelection | undefined> {
+  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak);
+  if (!group) {
+    await writeFit();
+    return;
+  }
+  const { jobs, byId, members } = group;
+  const { companyId } = pending;
   const ids = members.map(b => b.id);
-  // Serialize against a concurrent human acceptance before reading its decision.
-  await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${workspaceId}::uuid AND icp_id = ${icpId}::uuid
-    AND canonical_company_id = ANY(${ids}::uuid[]) ORDER BY id FOR UPDATE`;
+  const events: RunEventInput[] = [];
+  // Match scoreCandidates' canonical company order, including the current upsert.
+  // Locking only existing leads in one pass misses a new row in the middle.
+  const lockLeads = async (companies: string[]) => {
+    if (!companies.length) return;
+    await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${workspaceId}::uuid AND icp_id = ${icpId}::uuid
+      AND canonical_company_id = ANY(${companies}::uuid[]) ORDER BY canonical_company_id FOR UPDATE`;
+  };
+  await lockLeads(ids.filter(id => id < companyId));
+  await writeFit();
+  await lockLeads(ids.filter(id => id > companyId));
+  // Re-read human acceptance only after locking the whole component.
   const leads = await tx.lead.findMany({
     where: { workspaceId, icpId, canonicalCompanyId: { in: ids } },
     select: { id: true, canonicalCompanyId: true, status: true, fitReasons: true,
@@ -176,7 +202,7 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
       }
       if (duplicate || review || job.lastErrorCode !== code) {
         const registration = registrableBuyerRelation(buyer, winner);
-        await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage', payload: {
+        events.push({ workspaceId, runId, type: 'company_entered_stage', payload: {
           stage: duplicate ? 'l1_duplicate_buyer' : review ? 'buyer_representative_review' : 'buyer_representative_changed',
           companyId: buyer.id, matchedCompanyId: winner.id, branchDomain: buyer.domain,
           ...(duplicate && buyer.evidence.buyerSource ? { buyerSource: buyer.evidence.buyerSource } : {}),
@@ -185,12 +211,12 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
         } });
       }
       if (duplicate && buyer.id !== companyId && job.lastErrorCode === null) {
-        await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage',
+        events.push({ workspaceId, runId, type: 'company_entered_stage',
           payload: { stage: 'buyer_representative_changed', companyId: buyer.id, matchedCompanyId: winner.id } });
       }
     }
   }
-  return { duplicates, reviews,
+  return { events, duplicates, reviews,
     weak: includeWeak ? jobs.filter(job => job.verdictDeep === 'weak' && !duplicates.has(job.canonicalCompanyId)).length : undefined,
     matches: jobs.filter(job => job.verdictDeep === 'match' && !duplicates.has(job.canonicalCompanyId)).length };
 }

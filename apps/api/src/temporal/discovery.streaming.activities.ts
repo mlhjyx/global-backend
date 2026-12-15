@@ -73,6 +73,7 @@ import {
 import {
   completeStreamingL2StageHelper,
   lockDiscoveryRunRow,
+  lockStreamingL1Write,
   processStreamingL1MicroBatchHelper,
   type StreamingL1MicroBatchResult,
 } from './streaming-l1-micro-batch.activity';
@@ -636,63 +637,62 @@ export function createStreamingDiscoveryActivities(deps: {
           channelsFound.emails + channelsFound.phones + channelsFound.forms + channelsFound.socials;
         const fetchMethod = extraction?.fetchMethod ?? 'skipped';
 
-        await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          if (extraction && extraction.pagesFetched.length > 0) {
-            await persistStreamingExtractionFacts(tx, args.workspaceId, companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
-          }
-          await upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, fit);
+        const committed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          await lockStreamingL1Write(tx, args.workspaceId, args.runId);
+          const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
+          if (!run || run.icpId !== args.icpId || run.status !== 'RUNNING') return false;
           await tx.discoveryCompanyJob.updateMany({
             where: { runId: args.runId, canonicalCompanyId: companyId },
             data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
           });
-          await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
-          const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-          if (run) {
-            const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => {
-              const l1 = current.stages.l1ExtractFit;
-              return {
-                ...current,
-                updatedAt: now,
-                stages: {
-                  ...current.stages,
-                  l1ExtractFit: {
-                    ...l1,
-                    processed: l1.processed + 1,
-                    rawHttpHits: l1.rawHttpHits + (fetchMethod === 'raw_http' ? 1 : 0),
-                    crawl4aiFallbacks: l1.crawl4aiFallbacks + (extraction?.usedCrawl4aiFallback ? 1 : 0),
-                    pdfSkipped: l1.pdfSkipped + (extraction?.pdfSkipped ? 1 : 0),
-                    wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
-                    sharedFactHits: (l1.sharedFactHits ?? 0) + (sharedFactHit ? 1 : 0),
-                    cooldownFlagged: (l1.cooldownFlagged ?? 0) + (cooldownFlagged ? 1 : 0),
-                    fitMatch: l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
-                    fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
-                    fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
-                  },
-                },
-                recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
-                  companyId,
-                  name: raced.buyer.name,
-                  domain: effectiveDomain,
-                  country: raced.buyer.country,
-                  stage: 'l1_scored',
-                  fitVerdict: fit.verdict,
-                  fitScore: fit.score,
-                  fetchMethod,
-                  channelsFound,
-                  ...(sharedFactHit ? { sharedFactHit: true } : {}),
-                  ...(cooldownFlagged
-                    ? { cooldownFlagged: true, cooldownRetryAfterDays }
-                    : {}),
-                  reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
-                  updatedAt: now,
-                }),
-              };
-            });
-            await tx.discoveryRun.update({
-              where: { id: args.runId },
-              data: { stats: nextStats as unknown as Prisma.InputJsonValue },
-            });
+          if (extraction && extraction.pagesFetched.length > 0) {
+            await persistStreamingExtractionFacts(tx, args.workspaceId, companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
           }
+          await upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, fit);
+          const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => {
+            const l1 = current.stages.l1ExtractFit;
+            return {
+              ...current,
+              updatedAt: now,
+              stages: {
+                ...current.stages,
+                l1ExtractFit: {
+                  ...l1,
+                  processed: l1.processed + 1,
+                  rawHttpHits: l1.rawHttpHits + (fetchMethod === 'raw_http' ? 1 : 0),
+                  crawl4aiFallbacks: l1.crawl4aiFallbacks + (extraction?.usedCrawl4aiFallback ? 1 : 0),
+                  pdfSkipped: l1.pdfSkipped + (extraction?.pdfSkipped ? 1 : 0),
+                  wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
+                  sharedFactHits: (l1.sharedFactHits ?? 0) + (sharedFactHit ? 1 : 0),
+                  cooldownFlagged: (l1.cooldownFlagged ?? 0) + (cooldownFlagged ? 1 : 0),
+                  fitMatch: l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
+                  fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
+                  fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
+                },
+              },
+              recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
+                companyId,
+                name: raced.buyer.name,
+                domain: effectiveDomain,
+                country: raced.buyer.country,
+                stage: 'l1_scored',
+                fitVerdict: fit.verdict,
+                fitScore: fit.score,
+                fetchMethod,
+                channelsFound,
+                ...(sharedFactHit ? { sharedFactHit: true } : {}),
+                ...(cooldownFlagged
+                  ? { cooldownFlagged: true, cooldownRetryAfterDays }
+                  : {}),
+                reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
+                updatedAt: now,
+              }),
+            };
+          });
+          await tx.discoveryRun.update({
+            where: { id: args.runId },
+            data: { stats: nextStats as unknown as Prisma.InputJsonValue },
+          });
           await appendRunEvent(tx as never, {
             workspaceId: args.workspaceId,
             runId: args.runId,
@@ -707,7 +707,9 @@ export function createStreamingDiscoveryActivities(deps: {
               cooldownFlagged,
             },
           });
+          return true;
         });
+        if (!committed) return skipped();
 
         return {
           companyId,
@@ -1022,8 +1024,8 @@ export function createStreamingDiscoveryActivities(deps: {
         }
 
         const committedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          // Match L1 and cancellation lock order: company job before run. Only the first writer
-          // updates both the result and progress; a concurrent completion returns that result.
+          // A late L1 result can change a sibling job while selecting a representative.
+          await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
           const [job] = await tx.$queryRaw<Array<{ id: string; contactsCreated: number | null }>>`
             SELECT id, streaming_l2_contacts_created AS "contactsCreated"
             FROM public.discovery_company_job
@@ -1033,7 +1035,6 @@ export function createStreamingDiscoveryActivities(deps: {
           `;
           if (!job) return contactsCreated;
           if (job.contactsCreated !== null) return job.contactsCreated;
-          await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
           if (!run || (run.status !== 'RUNNING' && run.status !== 'DONE' && run.status !== 'PARTIAL')) {
             return contactsCreated;
@@ -1086,16 +1087,14 @@ export function createStreamingDiscoveryActivities(deps: {
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
-        const current = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true } });
-        if (current?.status !== 'RUNNING') return;
-        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
-          domainLookup, domainLookupDegraded } =
-          await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
-            args.status, args.summary.l1Failed, nowDate);
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         // A completed write and its outbox event commit together. A retry keeps that event's ID.
         if (!run || run.status !== 'RUNNING') return;
+        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
+          domainLookup, domainLookupDegraded } =
+          await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
+            args.status, args.summary.l1Failed, nowDate);
         const stageOutcome =
           status === 'CANCELLED' ? 'cancelled' : status === 'FAILED' ? 'failed' : 'done';
         // When every activity finished, the workflow summary also corrects overcounts from workers

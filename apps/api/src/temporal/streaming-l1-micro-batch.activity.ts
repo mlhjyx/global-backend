@@ -179,11 +179,18 @@ export async function lockDiscoveryRunRow(
   `;
 }
 
+// A suppression check can repair company attributes even when no page was fetched.
+// Take both locks before any such write, then claim jobs and project leads.
+export async function lockStreamingL1Write(tx: Prisma.TransactionClient, workspaceId: string, runId: string) {
+  await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+  await lockDiscoveryRunRow(tx, workspaceId, runId);
+}
+
 async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
   companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source' | 'l1_buyer_prefetch',
   priority = false, allowFinalizedRetry = false): Promise<boolean> {
+  await lockStreamingL1Write(tx, workspaceId, runId);
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
-  await lockDiscoveryRunRow(tx, workspaceId, runId);
   const allowedStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = allowFinalizedRetry
     ? ['RUNNING', 'DONE', 'PARTIAL']
     : ['RUNNING'];
@@ -743,18 +750,7 @@ export async function processStreamingL1MicroBatchHelper(
 
     const writebackStarted = performance.now();
     const committed = await prep.stages.measure('writeback', () => deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-      // Reservations and L0 take suppression before the run. Finalization and L2
-      // lock the company job before the run. Keep both orders, including on retry.
-      const persistFacts = extraction && extraction.pagesFetched.length > 0;
-      if (persistFacts) await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
-      const [pending] = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM public.discovery_company_job
-        WHERE workspace_id = ${args.workspaceId}::uuid AND run_id = ${args.runId}::uuid
-          AND canonical_company_id = ${prep.company.id}::uuid AND verdict_deep IS NULL
-        FOR NO KEY UPDATE
-      `;
-      if (!pending) return false;
-      await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
+      await lockStreamingL1Write(tx, args.workspaceId, args.runId);
       const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
       if (!run || run.icpId !== args.icpId) return false;
       if (!allowedRunStatuses.some(status => status === run.status)) {
@@ -778,7 +774,7 @@ export async function processStreamingL1MicroBatchHelper(
         data: { stage: 'fitting' },
       });
       if (!claim.count) return false;
-      if (persistFacts) {
+      if (extraction && extraction.pagesFetched.length > 0) {
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
           shared: prep.sharedWebsiteFact,
           fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
@@ -815,67 +811,66 @@ export async function processStreamingL1MicroBatchHelper(
           }
         }
       }
-      const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
-      await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons });
       await tx.discoveryCompanyJob.updateMany({
         where: { runId: args.runId, canonicalCompanyId: prep.company.id },
         data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
       });
-      await appendRunEvent(tx as never, {
-        workspaceId: args.workspaceId,
-        runId: args.runId,
-        type: 'company_done',
-        payload: {
-          companyId: prep.company.id,
-          stage: 'l1_extract_fit',
-          verdict: fit.verdict,
-          score: fit.score,
-          fetchMethod,
-          channelsCount, pdfSkipped: extraction?.pdfSkipped ?? false, usedWwwRetry: extraction?.usedWwwRetry ?? false,
-          usedCrawl4aiFallback: extraction?.usedCrawl4aiFallback ?? false,
-          evidenceBasis: prep.candidate.evidenceLimit ?? (prep.sharedFactHit ? 'shared_facts' : 'website'),
-          buyerDomain: prep.effectiveDomain,
-          tradeRole: prep.candidate.profile.tradeRole,
-          distributorIcp,
-          fitSource: item.source,
-          icpVersionHash: item.icpVersionHash, factVersionHash: item.factVersionHash,
-          ...(fit.evidenceAudit ? {
-            fitEvidenceBasis: fit.evidenceAudit.basis, fitPage: fit.evidenceAudit.page ?? null,
-            fitEvidence: fit.evidenceAudit.citations.map(({ source, url, quote, pageHash, observedAt, catalogueCategory }) => ({
-              source, url, pageHash, quoteHash: salesPageHash(quote), observedAt,
-              ...(catalogueCategory ? { categoryDefinitionHash: salesPageHash(catalogueCategory.definition) } : {}),
-            })),
-            fitSearch: fit.evidenceAudit.search ?? null,
-            ...(fit.evidenceAudit.productFacts ? { fitProductFacts: fit.evidenceAudit.productFacts } : {}),
-            ...(fit.evidenceAudit.independentTargetSupply ? { independentTargetSupply: fit.evidenceAudit.independentTargetSupply } : {}),
-            ...(fit.evidenceAudit.modelIndependentTargetSupply ? { modelIndependentTargetSupply: fit.evidenceAudit.modelIndependentTargetSupply } : {}),
-            ...(fit.evidenceAudit.independentSupplyCheck ? { independentSupplyCheck: fit.evidenceAudit.independentSupplyCheck } : {}),
-            ...(fit.evidenceAudit.independentSupplyCheckReason ? { independentSupplyCheckReason: fit.evidenceAudit.independentSupplyCheckReason } : {}),
-            ...(independentSupplyEvidence ? {
-              independentSupplyEvidence: { url: independentSupplyEvidence.url, quoteHash: salesPageHash(independentSupplyEvidence.quote),
-                pageHash: independentSupplyEvidence.pageHash, observedAt: independentSupplyEvidence.observedAt },
-            } : {}),
-            ...(fit.evidenceAudit.installerBusiness ? { installerBusiness: fit.evidenceAudit.installerBusiness } : {}),
-            ...(fit.evidenceAudit.installationCheck ? { installationCheck: fit.evidenceAudit.installationCheck } : {}),
-            ...(fit.evidenceAudit.installationEvidence ? {
-              installationEvidence: { url: fit.evidenceAudit.installationEvidence.url,
-                quoteHash: salesPageHash(fit.evidenceAudit.installationEvidence.quote),
-                pageHash: fit.evidenceAudit.installationEvidence.pageHash,
-                observedAt: fit.evidenceAudit.installationEvidence.observedAt },
-            } : {}),
-            ...(buyerSource ? { buyerSource } : {}),
-            ...(fit.evidenceAudit.buyerCountries?.length ? { buyerCountries: fit.evidenceAudit.buyerCountries } : {}),
+      const companyDone = {
+        companyId: prep.company.id,
+        stage: 'l1_extract_fit',
+        verdict: fit.verdict,
+        score: fit.score,
+        fetchMethod,
+        channelsCount, pdfSkipped: extraction?.pdfSkipped ?? false, usedWwwRetry: extraction?.usedWwwRetry ?? false,
+        usedCrawl4aiFallback: extraction?.usedCrawl4aiFallback ?? false,
+        evidenceBasis: prep.candidate.evidenceLimit ?? (prep.sharedFactHit ? 'shared_facts' : 'website'),
+        buyerDomain: prep.effectiveDomain,
+        tradeRole: prep.candidate.profile.tradeRole,
+        distributorIcp,
+        fitSource: item.source,
+        icpVersionHash: item.icpVersionHash, factVersionHash: item.factVersionHash,
+        ...(fit.evidenceAudit ? {
+          fitEvidenceBasis: fit.evidenceAudit.basis, fitPage: fit.evidenceAudit.page ?? null,
+          fitEvidence: fit.evidenceAudit.citations.map(({ source, url, quote, pageHash, observedAt, catalogueCategory }) => ({
+            source, url, pageHash, quoteHash: salesPageHash(quote), observedAt,
+            ...(catalogueCategory ? { categoryDefinitionHash: salesPageHash(catalogueCategory.definition) } : {}),
+          })),
+          fitSearch: fit.evidenceAudit.search ?? null,
+          ...(fit.evidenceAudit.productFacts ? { fitProductFacts: fit.evidenceAudit.productFacts } : {}),
+          ...(fit.evidenceAudit.independentTargetSupply ? { independentTargetSupply: fit.evidenceAudit.independentTargetSupply } : {}),
+          ...(fit.evidenceAudit.modelIndependentTargetSupply ? { modelIndependentTargetSupply: fit.evidenceAudit.modelIndependentTargetSupply } : {}),
+          ...(fit.evidenceAudit.independentSupplyCheck ? { independentSupplyCheck: fit.evidenceAudit.independentSupplyCheck } : {}),
+          ...(fit.evidenceAudit.independentSupplyCheckReason ? { independentSupplyCheckReason: fit.evidenceAudit.independentSupplyCheckReason } : {}),
+          ...(independentSupplyEvidence ? {
+            independentSupplyEvidence: { url: independentSupplyEvidence.url, quoteHash: salesPageHash(independentSupplyEvidence.quote),
+              pageHash: independentSupplyEvidence.pageHash, observedAt: independentSupplyEvidence.observedAt },
           } : {}),
-          escalated: item.escalated,
-          ...(prep.objectiveModel ? { l1ObjectiveModel: prep.objectiveModel } : {}),
-          l1TimingsMs: { ...prep.stages.ms, writeback: Math.round(performance.now() - writebackStarted) },
-          sharedFactHit: prep.sharedFactHit,
-          cooldownFlagged: prep.cooldownFlagged,
-        },
+          ...(fit.evidenceAudit.installerBusiness ? { installerBusiness: fit.evidenceAudit.installerBusiness } : {}),
+          ...(fit.evidenceAudit.installationCheck ? { installationCheck: fit.evidenceAudit.installationCheck } : {}),
+          ...(fit.evidenceAudit.installationEvidence ? {
+            installationEvidence: { url: fit.evidenceAudit.installationEvidence.url,
+              quoteHash: salesPageHash(fit.evidenceAudit.installationEvidence.quote),
+              pageHash: fit.evidenceAudit.installationEvidence.pageHash,
+              observedAt: fit.evidenceAudit.installationEvidence.observedAt },
+          } : {}),
+          ...(buyerSource ? { buyerSource } : {}),
+          ...(fit.evidenceAudit.buyerCountries?.length ? { buyerCountries: fit.evidenceAudit.buyerCountries } : {}),
+        } : {}),
+        escalated: item.escalated,
+        ...(prep.objectiveModel ? { l1ObjectiveModel: prep.objectiveModel } : {}),
+        l1TimingsMs: { ...prep.stages.ms, writeback: Math.round(performance.now() - writebackStarted) },
+        sharedFactHit: prep.sharedFactHit,
+        cooldownFlagged: prep.cooldownFlagged,
+      };
+      const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
+      const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
+        companyDone, distributorIcp, () => upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons }));
+      // The scoring transaction locks leads before taking the event sequence lock.
+      // Keep the original event order, including when a better representative arrives.
+      await appendRunEvent(tx as never, {
+        workspaceId: args.workspaceId, runId: args.runId, type: 'company_done', payload: companyDone,
       });
-      const selection = fit.verdict === 'match' || (distributorIcp && fit.verdict === 'weak')
-        ? await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId, prep.company.id, distributorIcp)
-        : undefined;
+      for (const event of selection?.events ?? []) await appendRunEvent(tx as never, event);
       const nextStats = mergeProgressSnapshot(run.stats, run, (current, now) => {
         const l1 = current.stages.l1ExtractFit;
         return {

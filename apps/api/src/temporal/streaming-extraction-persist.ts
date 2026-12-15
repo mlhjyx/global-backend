@@ -140,10 +140,12 @@ export async function persistStreamingExtractionFacts(
   },
 ): Promise<StreamingExtractionPersistOutcome> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+  // We update facts, never the company key. A scorer inserting a lead for this
+  // company must be able to check its FK while holding an earlier sibling lead.
   await tx.$queryRaw`
     SELECT id FROM public.canonical_company
     WHERE workspace_id = ${workspaceId}::uuid AND id = ${companyId}::uuid
-    FOR UPDATE
+    FOR NO KEY UPDATE
   `;
   const company = await loadCompanyForSuppressionSafeWrite(tx, workspaceId, companyId);
   if (!company) return EMPTY_STREAMING_PERSIST_OUTCOME;
