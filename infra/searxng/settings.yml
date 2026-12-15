@@ -4,8 +4,8 @@
 #
 # ⚠️ 本机/共享透明代理出口对多数消费级搜索引擎做 SNI/反爬拦截（duckduckgo/brave/google/
 # startpage/qwant/wikipedia 的握手或请求被拒，google cse 报 429 异常流量，mojeek 报 403，
-# marginalia 需额外 API key 且默认 inactive）。故通用分类只保留稳定可达的 bing 与 yandex，
-# 并显式禁用被拦截的默认引擎（参见 apps/api/src/adapters/searxng.ts SEARXNG_REQUIRED_GENERAL_ENGINES）。
+# marginalia 需额外 API key 且默认 inactive，bing 返回诱饵页）。故通用分类只保留稳定可达的 yandex，
+# 并显式禁用被拦截或返回诱饵页的默认引擎（参见 apps/api/src/adapters/searxng.ts SEARXNG_REQUIRED_GENERAL_ENGINES）。
 # 生产换到独立清洁出口后可再评估放开。
 use_default_settings: true
 
@@ -26,11 +26,12 @@ outgoing:
 
 engines:
   # ── 放行侧（可达）：作为主力 ──
-  - name: bing
-    disabled: false
   - name: yandex
     disabled: false
-  # ── 共享代理出口被拦截或未激活：显式禁用，避免每轮搜索重复撞墙或空等超时 ──
+  # ── 共享代理出口被拦截、返回诱饵页或未激活：显式禁用，避免污染结果或空等超时 ──
+  # 代理出口下返回诱饵页，B2-3 实测
+  - name: bing
+    disabled: true
   - name: google cse
     disabled: true
   - name: google cse images
