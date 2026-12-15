@@ -3,9 +3,9 @@
  * P0 专利本地子集离线一键 Parquet 重建脚本（零 BigQuery 依赖、零云端扫描费用）。
  *
  * 适用场景：
- *  - 宿主机断电、PostgreSQL 进程被强杀触发崩溃恢复导致 7 张 UNLOGGED 表被自动清空（读侧探针报
- *    `TRUNCATED_AFTER_CRASH` 或心跳超时 `PATENT_SUBSET_REBUILD_STALE`）；
- *  - 使用 `pg_dump --no-unlogged-table-data` 备份恢复后重灌专利业务表；
+ *  - 从显式使用 --exclude-table-data 排除九张专利表数据的备份恢复后重灌；
+ *  - 有导入历史但核心表为空或发布哨兵无效（兼容状态 truncated_after_crash），核实无在途重建后恢复。
+ *    持久表在正常崩溃恢复后保留已提交数据，无需仅因重启而重灌。全量 COPY 和建索引需预留 WAL 空间；
  *  - 多语种名称归一或壳公司穿透规则升级后，基于本地 `kind=full` 全量快照免重扫云端重建 `patent.*`。
  */
 

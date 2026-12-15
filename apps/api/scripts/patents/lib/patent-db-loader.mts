@@ -7,7 +7,7 @@
  *  3. 仅装载经 SHA256SUMS 校验通过的文件列表（严禁全目录前缀盲扫）；
  *  4. 装载期间仅维护有界字典 ID 缓存（常驻内存恒定），装载完成后通过 SQL 全表 GROUP BY 重算
  *     `assignee_dict` 全部统计指标、跨同族发明人无序词集合自然人标记与三步控股壳穿透，每步刷新 `heartbeat_at`；
- *  5. 仅当 6 张 UNLOGGED 业务数据表全部非空就绪后，才在同一事务内写入 `patent.data_generation` 哨兵与
+ *  5. 仅当 6 张核心业务表全部非空就绪后，才在同一事务内写入 `patent.data_generation` 哨兵与
  *     `sync_run(status='SUCCEEDED', data_ready=true)`（附完整水位线）。
  */
 
@@ -1175,6 +1175,7 @@ export interface LoadSnapshotsOptions {
   readonly benchmarkSnapshotDir?: string | null;
   readonly snapshotTag: string;
   readonly jobKind: 'INITIAL_FULL' | 'MONTHLY_INCREMENTAL' | 'PARQUET_REBUILD';
+  /** 沿用 sync_run.clears_unlogged_data 字段名，表示是否清表重建，与表持久性无关。 */
   readonly clearsUnloggedData: boolean;
   readonly requireKindFull?: boolean;
   readonly executedBy: string;
@@ -8891,7 +8892,7 @@ export async function loadSnapshotsIntoDatabase(
       );
       if (!checkNonEmpty[0]?.all_present) {
         throw new Error(
-          'PATENT_IMPORT_INCOMPLETE_TABLES: one or more of the 6 UNLOGGED data tables is empty; refusing to publish data_generation sentinel',
+          'PATENT_IMPORT_INCOMPLETE_TABLES: one or more of the 6 core data tables is empty; refusing to publish data_generation sentinel',
         );
       }
 

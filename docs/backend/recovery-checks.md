@@ -13,8 +13,14 @@
 
 1. 运行负责人在隔离环境阻断外发、外部调用和自动重试，核对引擎、SaaS、Temporal 各自备份时间、摘要、版本与恢复耗时。分别验证可读、迁移、隔离权限和工作流历史可重放。摘要只验证文件。
 2. 以两库不同时间点和重复投递做反例。先按空间、世代和原业务键核清删除、撤回、退订、投诉与未决外部动作，再看旧事件兼容、重复入箱、投影、交付和跟进。单侧空间与失联运行逐项标注独立验收、演示、归档、同步异常或未知，查清前不删并、不补发。
-3. 专利子集按[初始七表](../../packages/db/prisma/migrations/20261206170000_patent_subset_schema/migration.sql)、[研究表](../../packages/db/prisma/migrations/20261206190000_patent_research_and_status_columns/migration.sql)加[企业召回窄切片表](../../packages/db/prisma/migrations/20261214040000_patent_corporate_recall_slice/migration.sql)核对。在隔离库查 `pg_class` 关联 `pg_namespace`，限定 `nspname='patent'`、`relkind='r'`、`relpersistence='u'`，逐名核对 `assignee_dict`、`publication`、`publication_assignee`、`publication_inventor`、`citation_edge`、`benchmark_anchor`、`data_generation`、`publication_research`、`corporate_publication_recall`。窄切片迁移仅做纯 DDL，存量库或增量导入后执行受导入锁保护的 `rebuild-patent-subset.mts --refresh-recall-slice-only` 完成离线构建并绑定 `recall_ready_sync_run_id`；回退时将 `patent.data_generation.recall_ready_sync_run_id` 置为 `NULL` 即可无锁切回基表查询。
-4. 使用 `--no-unlogged-table-data` 的备份不含这些表的数据。`sync_run` 账目仍在也不能证明代次有效。缺代次按不可用处理，查[读取状态](../../apps/api/src/patents/patent-subset-query.service.ts)与重建进度，不能把降级空结果解释为没有专利。授权后从已核对的 Parquet 快照[重建](../../apps/api/scripts/patents/rebuild-patent-subset.mts)，核对代次与成功账目对应、研究数据就绪和已知样例查询，再记录恢复时间与缺口。
+3. 专利子集按[持久化迁移](../../packages/db/prisma/migrations/20261215160000_patent_subset_logged/migration.sql)逐表核对。隔离库中 `patent` 下的九张表和原有 `sync_run` 均应为 `pg_class.relkind='r'`、`relpersistence='p'`。正常崩溃恢复保留已提交数据。已转换的表跳过 DDL。仍为 UNLOGGED 的表会整表重写、重建索引并持有排他锁至事务结束，大库需安排维护窗口，预留新旧文件及 WAL 空间。全量重建时 TRUNCATE 后的 COPY 和索引重建也会产生大量 WAL。
+4. 日常备份和迁移前备份都要保留结构及 `patent.sync_run` 账目，对下列每个表单独传入 `--exclude-table-data=patent.<表名>`。仅用 `--no-unlogged-table-data` 已无法排除它们。用 `pg_restore -l` 核对这九表没有 TABLE DATA，账目仍有 TABLE DATA。
+
+   `assignee_dict`、`benchmark_anchor`、`citation_edge`、`corporate_publication_recall`、`data_generation`、`publication`、`publication_assignee`、`publication_inventor`、`publication_research`。
+
+   恢复后查[读取状态](../../apps/api/src/patents/patent-subset-query.service.ts)。清表任务心跳有效时为 `rebuilding`。六张核心表非空且哨兵与最新成功代次匹配才为 `ready`。否则有就绪或清表历史时为 `truncated_after_crash`（兼容名称，不能据此断定崩溃），无此历史为 `empty_uninitialized`。查询异常单独降级。不要把不可用解释为没有专利。
+
+   确认没有在途重建后，按授权从已核对的 Parquet 快照[重建](../../apps/api/scripts/patents/rebuild-patent-subset.mts)，核对代次与成功账目、研究数据和已知样例查询，记录恢复时间与缺口。企业召回窄切片单独核对 `recall_ready_sync_run_id`。存量库或增量导入后可在导入锁保护下用 `rebuild-patent-subset.mts --refresh-recall-slice-only` 构建并绑定，回退时将 `patent.data_generation.recall_ready_sync_run_id` 置为 `NULL` 切回基表查询。
 5. 回退先停新写入与新入口，核对旧客户端、旧事件和在途工作流能否读取当前数据，再按 RUNBOOK §2 切回兼容制品。迁移向前修正，禁止用旧备份覆盖后续事实作为常规回退。换版后重查实际制品和上述业务结果。
 
 ## 发现、取证和交付的核对顺序

@@ -30,6 +30,7 @@ import { warmupRorNonCompanyIndex } from './patent-ror-index';
 export type PatentSubsetAvailability =
   | 'ready'
   | 'rebuilding'
+  // 兼容旧状态名。有导入历史但核心表为空或无有效哨兵，无法据此推断原因。
   | 'truncated_after_crash'
   | 'empty_uninitialized'
   | 'degraded_query_error';
@@ -595,7 +596,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
                 AND btrim(g.snapshot_tag) <> ''
                 AND r.finished_at IS NOT NULL
             ),
-            all_unlogged_data_nonempty AS (
+            all_core_tables_nonempty AS (
               SELECT (
                 EXISTS (SELECT 1 FROM patent.publication LIMIT 1)
                 AND EXISTS (SELECT 1 FROM patent.publication_assignee LIMIT 1)
@@ -609,7 +610,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
               SELECT (
                 NOT EXISTS (SELECT 1 FROM active_fresh_rebuild)
                 AND EXISTS (SELECT 1 FROM valid_sentinel)
-                AND (SELECT ok FROM all_unlogged_data_nonempty)
+                AND (SELECT ok FROM all_core_tables_nonempty)
               ) AS ready_ok
             ),
             stale_active_run AS (
@@ -827,7 +828,7 @@ export class PatentSubsetQueryService implements OnModuleInit {
       ) {
         this.lastTruncatedAlertAt = now;
         this.logger.warn(
-          'PATENT_SUBSET_TRUNCATED_AFTER_CRASH: UNLOGGED patent tables or sentinel missing while sync_run history exists; run rebuild-patent-subset.mts',
+          'PATENT_SUBSET_TRUNCATED_AFTER_CRASH: core patent table empty or valid generation sentinel missing despite sync_run history; run rebuild-patent-subset.mts',
         );
       }
 
