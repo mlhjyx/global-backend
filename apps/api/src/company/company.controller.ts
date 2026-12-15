@@ -346,9 +346,9 @@ export class CompanyController {
   @RequireScopes('profile:write:formal')
   @HttpCode(200)
   @ApiOperation({
-    summary: '注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）',
+    summary: '写入建档事实或更新已生效档案的产品选择',
     description:
-      '只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；' +
+      'ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；' +
       'industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。' +
       '官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。',
   })

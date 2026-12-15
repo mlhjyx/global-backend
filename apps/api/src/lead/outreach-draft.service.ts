@@ -716,6 +716,9 @@ export class OutreachDraftService {
       seller && icp
         ? prepareScopedSellerOutreachFacts({ seller, icp, claims, offerings })
         : null;
+    if (prepared && !prepared.scoped.ok) {
+      return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
+    }
     const scopedClaimIds = prepared?.scoped.ok
       ? new Set(prepared.scoped.claims.map((c) => c.id))
       : new Set<string>();

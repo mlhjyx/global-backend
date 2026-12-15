@@ -1,3 +1,4 @@
+import { companyChannelDedupeKey } from './contact-channels-backfill';
 import { Prisma } from '@prisma/client';
 import type { CompanyContactPaths } from './providers/website-profile.provider';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
@@ -101,10 +102,11 @@ export function contactPointHostSuppressed(value: string, suppressedDomains: Rea
  * (its domain or name) has no reachable point; otherwise every point on a suppressed host
  * (or a parent domain of one) is left out.
  */
-export function reachableCompanyContactPoints<T extends { readonly value: string }>(
+export function reachableCompanyContactPoints<T extends { readonly value: string; readonly status?: string }>(
   points: readonly T[],
   suppressions: ReadonlyArray<{ type: string; value: string }>,
   company: { name: string; domain: string | null },
+  channels: readonly { channel: string; status: string; value: string }[] = [],
 ): T[] {
   if (points.length === 0) return [];
   if (companyMatchesSuppression(suppressions, company)) return [];
@@ -112,7 +114,11 @@ export function reachableCompanyContactPoints<T extends { readonly value: string
     'domain',
     suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
-  return points.filter((point) => !contactPointHostSuppressed(point.value, suppressedDomains));
+  const invalidForms = new Set(channels.filter(c => c.channel === 'form_url' && c.status === 'INVALID')
+    .map(c => companyChannelDedupeKey('form_url', c.value)));
+  return points.filter(point => point.status !== 'INVALID' &&
+    (!invalidForms.size || !invalidForms.has(companyChannelDedupeKey('form_url', point.value))) &&
+    !contactPointHostSuppressed(point.value, suppressedDomains));
 }
 
 /** The company columns the website profile reads for one candidate. */
