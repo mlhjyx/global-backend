@@ -35,8 +35,8 @@ import {
  *  - 未指定联系点时，同一邮箱命中多条点取最强状态（VALID > CATCH_ALL_RISKY > UNKNOWN > INVALID）——
  *    发送面对的是地址本身，任一 VALID 观测即证明地址可达；
  *  - `catchAllPolicy`：全市场按送达风险控量（默认 `mode=LIMITED`、评分 ≥40、同收件域 1 封/天、
- *    单信箱 5 封/天，env 可调或置 `OFF` 停发）；最终能否外发仍叠加 D3 法域同意门（如 DE/AT/CH/CA/AE/SA
- *    无同意仍剥离 `outreach`）以及 SaaS 侧退订/禁联、收件域日限与退信熔断。
+ *    单信箱 5 封/天，env 可调或置 `OFF` 停发）；发信资格还要核对目标市场规则，
+ *    发送端另行检查退订、禁联、收件域日限与退信熔断。
  */
 
 export const CONTACT_ELIGIBILITY_MAX_EMAILS = 50;
