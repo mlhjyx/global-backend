@@ -110,12 +110,12 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 `POST /outreach/dnc/check` 和 `POST /outreach/dnc/workspace/check-channels` 接受 `outreach:dnc:read`。已有 `compliance:manage` 仍可查询和管理。部署时在 `AUTH_ROLE_SCOPE_MAP_JSON` 的 `saas-member` 增加只读权限，另登记 `"saas-outreach-reader":["outreach:dnc:read"]`。该服务角色只允许单角色 RS256，主体为发信服务 UUID，`service_kind=outreach_send`，有效期最长 60 秒，空间来自已验证的 JWT。仅允许上述两条 POST，不得借请求体指定其他空间。只读响应按输入摘要匹配，不披露操作人和时间，不授予撤回权。资格查询沿用现有服务端点，禁联写入及撤回权限不变。
 
-## 图片联系方式的人工复核
+## 公司渠道和图片联系方式的人工复核
 
-`POST /leads/{leadId}/image-contacts/review` 使用 `acquisition:write`。只处理本空间该线索所在公司的图片渠道。人工确认不代表获得营销许可，不解除禁联、退订或退信限制。它修改同公司共用的渠道，不修改历史交付快照。
+`POST /leads/{leadId}/image-contacts/review` 使用 `acquisition:write`。处理本空间该线索公司的邮箱、电话、联系表单，以及图片识别的个人邮箱和加密号码。兼容原合同，路径、授权名称与 `imageReviewId` 字段名保持不变。公司 UNVERIFIED、RISKY 均传 PENDING，来源是否为图片只看 review 和来源证据，不能从 ID 推断。人工确认不代表获得营销许可，不解除禁联、退订或退信限制。它修改同公司共用的渠道，不修改历史交付快照。
 
-- 公司邮箱、电话从 `company_channels` 或统一渠道取 `imageReviewId`，作为 `kind=company` 的 `targetId`。有个人数据读取权限的用户从详情中取个人邮箱的 `imageReviewId`，使用 `kind=personal`。加密公布号码用原来的 `id` 和 `kind=published` 标无效，确认时仍由有权用户走原认领接口。
+- 公司邮箱、电话及表单从 `company_channels` 或统一渠道取 `imageReviewId`，作为 `kind=company` 的 `targetId`。有个人数据读取权限的用户从详情中取个人邮箱的 `imageReviewId`，使用 `kind=personal`。加密公布号码用原来的 `id` 和 `kind=published` 标无效，确认时仍由有权用户走原认领接口。
 - 操作前按当前数据传 `expectedStatus=PENDING` 或 `VALID`。确认选择核对原图、独立来源或直接确认的依据。无效可选识别错误或已失效。完整枚举见 OpenAPI。重复提交同一结论返回 `changed=false`，状态冲突返回 409，刷新后再决定。无效记录不能被迟到的确认请求复活。
-- 管理员沿用单一 `saas-admin` 角色。普通 `saas-member` 令牌不能直接写。SaaS 后端在当前空间查活跃成员及线索分配，必须是 `resolveMemberLeadAssignment(..., { leadId }).assigned`，不能以未分配线索也允许读的 `canAccessLead` 替代。每次操作重新检查，禁止转发浏览器提交的角色、负责人或授权对象。不可把管理员凭据用于成员操作，不新增个人数据读取权限。
+- 管理员沿用单一 `saas-admin` 角色，令牌不得带 `imageContactReview`，否则返回 401。个人邮箱复核要求 `personal-data:read` 或 `contact-discovery:read`，公布号码要求 `contact-discovery:read`。当前成员只能复核公司渠道。普通 `saas-member` 令牌不能直接写。SaaS 后端在当前空间查活跃成员及线索分配，必须是 `resolveMemberLeadAssignment(..., { leadId }).assigned`，不能以未分配线索也允许读的 `canAccessLead` 替代。每次操作重新检查，禁止转发浏览器提交的角色、负责人或授权对象。不可把管理员凭据用于成员操作，不新增个人数据读取权限。
 - 成员请求沿用现有签发方、受众、工作空间和用户身份，使用单一 `saas-member` 角色、RS256、整数 `iat` 和 `exp`、不超过 60 秒有效期。签名内的 `imageContactReview` 是扁平对象，含 `ownerUserId`（必须等于 `sub`）、`leadId` 和请求体的五个同名字段 `targetId`、`kind`、`expectedStatus`、`decision`、`basis`。不得与其他专用声明混用，不得返回浏览器或缓存。引擎校验签名、授权对象、路由及当前数据库归属。签发后到请求完成期间的分配变化无法由引擎独立查询，令牌应随签随用。
 - 刷新详情和线索包读取结果。接口不返回邮箱或号码，不触发付费验真、消息发送或批量重新评分。操作人、时间、依据和前后状态随业务更新在同一事务记入 `image_contact.manual_review` 证据，个人邮箱同时追加 operator 验证事件。

@@ -11703,7 +11703,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -11859,7 +11859,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -12164,7 +12164,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -12525,7 +12525,7 @@
             "description": "缺少负责人授权或管理权限"
           },
           "404": {
-            "description": "线索或同公司图片渠道不存在"
+            "description": "线索或同公司可复核渠道不存在"
           },
           "409": {
             "description": "渠道状态已变化，请刷新"
@@ -12536,7 +12536,7 @@
             "bearer": []
           }
         ],
-        "summary": "人工核对本线索公司的图片联系方式，不调用外部验真服务",
+        "summary": "人工核对本线索的公司渠道和图片联系方式，不调用外部验真服务",
         "tags": [
           "Discovery"
         ],
@@ -18298,7 +18298,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -18441,7 +18441,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
