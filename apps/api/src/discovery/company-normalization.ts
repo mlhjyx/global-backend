@@ -19,6 +19,7 @@
  * 不做什么：不改已有非空 industry（自由文本原样保留）；不从域名 TLD 猜国家；不认识的值
  * 只进报告，不落库。
  */
+import { cpvSubtreePrefix } from './product-taxonomy-scope';
 import { ISIC_SEED, type IsicNode } from './isic-seed';
 import { lookupCountryIso } from './vocab';
 import { matchIsicNodesForTerms, type IsicNodeMatch } from '../registry/industry-map';
@@ -197,11 +198,6 @@ export function inferCountryFromAttributes(attributes: unknown): CountryInferenc
     if (iso) return { iso, source: 'vat_id', evidence: vat };
   }
   return null;
-}
-
-/** TED CPV 前缀锚（去尾零：'42120000'→'4212'，覆盖子树 4212xxxx）。 */
-function cpvSubtreePrefix(code: string): string {
-  return code.replace(/0+$/u, '') || code;
 }
 
 function stringArray(value: unknown): string[] {
