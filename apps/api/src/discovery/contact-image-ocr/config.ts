@@ -27,7 +27,7 @@ export function isPendingImageContact(point: {
 }): boolean {
   if (point.pageLocation !== 'image_ocr' && point.review !== 'PENDING') return false;
   const state = point.verificationState;
-  return point.status === 'INVALID' || (state && state !== 'UNKNOWN' ? state : point.status) !== 'VALID';
+  return point.status !== 'INVALID' && state !== 'INVALID' && (state && state !== 'UNKNOWN' ? state : point.status) !== 'VALID';
 }
 
 /** 每页最多识别的候选图片数。 */

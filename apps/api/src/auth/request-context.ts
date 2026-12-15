@@ -8,5 +8,6 @@ export interface RequestContext {
   roles: string[];
   scopes?: readonly AuthorizationScope[];
   outreachOutcomeService?: true;
+  imageContactReview?: import('./image-contact-review').AssignedImageReview;
   discoveryV3Task?: DiscoveryV3TaskClaim;
 }
