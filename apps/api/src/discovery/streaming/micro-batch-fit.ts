@@ -1,6 +1,6 @@
 import { evidenceBlocksEnabled, formatPageEvidence, PAGE_EVIDENCE_PARSER_VERSION } from '../../adapters/page-evidence-blocks';
 import {
-  STREAMING_L1_QUICK_PRIMARY_MS,
+  STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_QUICK_PRIMARY_MS,
   STREAMING_L1_STRONG_PRIMARY_MS, STREAMING_L1_STRONG_TOTAL_MS,
 } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
 import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
-import { hasTargetMarketEvidence, targetCountryCodes, type BuyerCountryEvidence,
+import { marketCountry, targetCountryCodes, type BuyerCountryEvidence,
   type CompanyLocationEvidence } from './qualification-evidence';
 import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
   supportsIndependentTargetSale, supportsTargetSale, targetsDistributors } from './buyer-qualification';
@@ -96,6 +96,7 @@ export interface MicroBatchFitCandidate {
   readonly productSubtypeNeedsVerification?: true;
   readonly buyerCountryEvidence?: readonly BuyerCountryEvidence[];
   readonly verifyBuyerSource?: ReadBuyerSource;
+  readonly reviewMarketBeforeFit?: boolean;
   readonly buyerSourceReview?: Pick<ReturnType<typeof createBuyerSourceReview>, 'finish' | 'completed'>;
   readonly remainingCompanyBudgetMs?: () => number;
   readonly buyerPage?: import('../website-profile/company-overview').CompanyOverviewPage;
@@ -372,6 +373,8 @@ function toFitV3ResultFromFast(item: FastBatchJudgmentItem): FitV3Result {
 export function buildStrongFitEvidence(candidate: MicroBatchFitCandidate): FitV3CompanyEvidence {
   const p = candidate.profile;
   const textParts = [
+    ...(candidate.locationEvidence ?? []).filter(site => site.basis).slice(0, 4)
+      .map(site => [site.country, site.quote, site.url].join(' ')),
     p.summary ? `Summary: ${p.summary}` : '',
     p.tradeRole ? `Previously extracted role (may be incomplete): ${p.tradeRole}` : '',
     p.productTags.length > 0 ? `Products: ${p.productTags.join(', ')}` : '',
@@ -427,8 +430,8 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
   if (!targets.length) return result;
   const countries: BuyerCountryEvidence[] = [
     ...candidate.buyerCountryEvidence ?? [],
-    ...candidate.locationEvidence?.map(({ kind, country, url, observedAt }): BuyerCountryEvidence => ({
-      kind, country, url, observedAt, source: 'website',
+    ...candidate.locationEvidence?.map(({ kind, country, url, observedAt, basis, quote }): BuyerCountryEvidence => ({
+      kind, country, url, observedAt, source: 'website', ...(basis ? { basis, quote, ...(targets.includes(country) ? { targetMarket: true } : {}) } : {}),
     })) ?? [],
   ];
   const recorded = countries.filter((fact, index) => countries.findIndex(other =>
@@ -437,10 +440,11 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
     ...result,
     evidenceAudit: {
       basis: candidate.basis ?? 'current_page', citations: [], ...result.evidenceAudit,
-      buyerCountries: recorded.slice(0, 16),
+      buyerCountries: recorded.sort((a, b) => Number(!!b.targetMarket) - Number(!!a.targetMarket)).slice(0, 16),
     },
   };
-  const operating = countries.filter(fact => fact.kind === 'operations').map(fact => fact.country);
+  const localBuying = countries.some(fact => fact.kind === 'operations' && fact.source === 'website' &&
+    fact.basis && targets.includes(fact.country));
   const filing = countries.filter(fact => fact.kind === 'registration' && fact.source !== 'website').map(fact => fact.country);
   const website = countries.filter(fact => fact.kind === 'registration' && fact.source === 'website').map(fact => fact.country);
   const registration = filing.length ? filing : candidate.verifiedRegistryCountry ? [candidate.verifiedRegistryCountry] : website;
@@ -448,12 +452,14 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
       (registration.length > 0 && website.some(country => !registration.includes(country)))) {
     return channelWeak(audited, '同一买家有冲突的法人登记地，须复核主体及本地分支。');
   }
-  if (registration.length || operating.length) {
-    if ([...registration, ...operating].some(country => targets.includes(country))) return audited;
-    return channelWeak(audited, '已知法人登记或经营在目标市场之外，未核实其在目标市场有经营主体。');
+  if (localBuying || registration.some(country => targets.includes(country))) return audited;
+  const known = [p.country, candidate.rawEvidence?.country].map(marketCountry);
+  if (registration.length || known.some(country => country && !targets.includes(country))) {
+    return channelWeak(audited, '公司所在国与目标市场不符，未核实当地采购或生产主体。仅销售、代表处或仓储不算。');
   }
-  const company = { name: p.legalName ?? '', domain: p.domain, country: candidate.rawEvidence?.country ?? p.country };
-  if (!candidate.marketNeedsVerification && hasTargetMarketEvidence(icp.targetMarkets, company, p.locations ?? [], p.switchboardPhones ?? [])) return audited;
+  // A phone prefix or a bare country in locations[] can be a sales office or
+  // export destination. Keep such leads reviewable until the buyer is bound.
+  if (!candidate.marketNeedsVerification && known.some(country => country && targets.includes(country))) return audited;
   return channelWeak(audited, '缺少目标国家的注册或经营证据。');
 }
 
@@ -565,8 +571,8 @@ export async function runMicroBatchStreamingFit(
     return qualifier ? [application, qualifier] : [application];
   });
   await runBoundedPool(input.candidates.map((base, i) => async () => {
-    const candidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
-    const factHash = fitCacheFactHash(candidate);
+    let candidate: MicroBatchFitCandidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
+
     const entityKey = candidate.profile.entityId || candidate.profile.domain || candidate.companyId;
     const isPeerDomain = hasPeerDomainExclusion(input.icp, candidate.profile.domain);
     const cnVerdict = isPeerDomain
@@ -596,11 +602,25 @@ export async function runMicroBatchStreamingFit(
         source: 'rule_veto',
         escalated: false,
         icpVersionHash,
-        factVersionHash: factHash,
+        factVersionHash: fitCacheFactHash(candidate),
       };
       input.streaming?.onCompanyResolved(resolvedByIndex[i]!);
       return;
     }
+    // A weak market verdict would skip the late buyer-source check. Only
+    // unresolved cross-border candidates need this bounded read before judging.
+    if (candidate.reviewMarketBeforeFit && candidate.buyerSourceReview) {
+      const evidence = await candidate.buyerSourceReview.finish(STREAMING_L1_BUYER_REVIEW_MS);
+      const locations = [...candidate.locationEvidence ?? []];
+      for (const site of evidence.locations ?? []) {
+        if (!locations.some(f => f.kind === site.kind && f.url === site.url && f.country === site.country)) {
+          locations.push(site);
+        }
+      }
+      candidate = { ...candidate, locationEvidence: locations,
+        buyerSourceReview: { completed: () => evidence, finish: async () => evidence } };
+    }
+    const factHash = fitCacheFactHash(candidate);
     if (input.cache) {
       const richness = classifyProfileSummaryRichness(candidate.profile);
       const cached = await input.cache.get({

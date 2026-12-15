@@ -37,6 +37,8 @@ export interface BuyerSourceCheck {
   readonly page?: BuyerWebsitePage;
   readonly retainedPages?: readonly BuyerWebsitePage[];
   readonly verifyLegal?: boolean;
+  readonly marketTargets?: readonly string[];
+  readonly marketOnly?: boolean;
   readonly verifyGroup: boolean;
   readonly fetchCompanyPages?: boolean;
   readonly early?: boolean;
@@ -110,6 +112,18 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, evide
   return chain.length ? 'checked' : 'no_unique_majority';
 }
 
+function regionalHome(url: string, targets: readonly string[]): boolean {
+  const suffix = /(?:^|[-_/])([a-z]{2,3})\/?$/iu.exec(new URL(url).pathname)?.[1];
+  return Boolean(suffix && targets.includes(normalizeCountryValue(suffix) ?? ''));
+}
+
+function marketPage(urls: readonly string[], targets: readonly string[]): string | undefined {
+  return urls.find(url => /\/(?:purchasing|procurement|einkauf)(?:[./_-]|$)/iu.test(new URL(url).pathname)) ??
+    urls.find(url => regionalHome(url, targets)) ??
+    urls.find(url => /\/(?:locations|standorte)(?:[./_-]|$)/iu.test(new URL(url).pathname)) ??
+    urls.find(url => /\/(?:the-company|unternehmen|company|about(?:-us)?)\/?$/iu.test(new URL(url).pathname));
+}
+
 /** At most two first-party page requests. Completed observations survive a deadline in either source. */
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
@@ -148,7 +162,11 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const buyer: BuyerGroupInput = { ...input, domain: source.domain,
       products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
     };
-    const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name)).slice(0, 16);
+    const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name))
+      .sort((a, b) => Number(!!input.marketTargets?.includes(b.country)) - Number(!!input.marketTargets?.includes(a.country)))
+      .slice(0, 16);
+    if (input.marketOnly) return { status: locations.length ? 'verified' : pages.length ? 'no_evidence' : 'unavailable',
+      websiteCheck, locations, timings };
     const procurementResponsibility = pages.map(page => groupProcurementResponsibility(page, source.domain)).find(Boolean);
     const branchFacts = pages.map(page => websitePurchasingEvidence(page, buyer));
     const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
@@ -229,22 +247,44 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
         siteState = 'deadline';
       }
     }
-    if (!input.verifyGroup && !input.verifyLegal && home) return;
+    if (!input.marketTargets && !input.verifyGroup && !input.verifyLegal && home) return;
     const hasRegistration = pages.some(page => websiteBuyerLocations(page, source.domain, input.name)
       .some(fact => fact.kind === 'registration'));
-    if (!input.verifyGroup && hasRegistration) return;
+    if (!input.marketTargets && !input.verifyGroup && hasRegistration) return;
     const seen = new Set(pages.map(page => page.url));
     const urls = (home?.links ?? []).map(link => link.url)
       .filter(url => !seen.has(url) && companyWebsiteSource(url, source.domain, verifiedOriginsOpt));
     const about = urls.find(url => ABOUT_PAGE.test(new URL(url).pathname));
     const legal = rankLegalPageLinks(urls);
     const disclosure = legal.find(page => page.kind === 'impressum')?.url ?? urls.find(isBuyerTermsPage) ?? legal[0]?.url;
-    const next = (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
+    const market = input.marketTargets && marketPage(urls, input.marketTargets);
+    if (input.marketOnly && !market && !about && !disclosure) return;
+    const next = market ?? (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
       new URL(input.verifyGroup ? '/about-us/' : '/contact-us', home?.url ?? homeUrl).href;
     if (seen.has(next)) return;
-    const page = await measure('secondaryPage', () => readPage(next, 'about'));
+    const regional = input.marketTargets && regionalHome(next, input.marketTargets);
+    const page = await measure('secondaryPage', () => readPage(next, regional ? 'home' : 'about'));
     signal.throwIfAborted();
-    if (page) { pages.push(page); fetched = true; }
+    if (!page) return;
+    pages.push(page);
+    fetched = true;
+    // With the main home already retained, the existing two-request allowance
+    // also covers the local company's own about page. Follow only its own links.
+    if (regional && retained && input.marketTargets && !websiteBuyerLocations(page, source.domain, input.name)
+        .some(site => site.basis && input.marketTargets?.includes(site.country))) {
+      const root = new URL(page.url);
+      const local = (page.links ?? []).map(link => link.url).filter(url => {
+        const link = new URL(url);
+        return link.origin === root.origin && link.pathname.startsWith(root.pathname.replace(/\/?$/u, '/')) &&
+          link.href !== page.url && !seen.has(url);
+      });
+      const detail = marketPage(local, []) ?? local.find(url => ABOUT_PAGE.test(new URL(url).pathname));
+      if (detail) {
+        const subpage = await measure('secondaryPage', () => readPage(detail, 'about'));
+        signal.throwIfAborted();
+        if (subpage) pages.push(subpage);
+      }
+    }
   }).then(() => { if (siteState === 'pending') siteState = 'completed'; }, (error: unknown) => {
     siteState = error instanceof WebsiteDeadline ? 'deadline' : 'unavailable';
     throw error;

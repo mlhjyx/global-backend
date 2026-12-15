@@ -1,3 +1,4 @@
+import { buyingSiteEvidence, NON_BUYING_SITE } from './buying-site';
 import { mapUkSicToNace } from '../../registry/industry-map';
 import { normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
@@ -271,12 +272,6 @@ export interface BuyerWebsitePage extends CompanyOverviewPage {
 }
 
 const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;
-const OWN_LOCATIONS = 'offices?|warehouses?|premises|branch(?:es)?|factory|facilities|trade counter|distribution cent(?:er|re)s?';
-const OPERATIONS = new RegExp(
-  '\\b(?:we (?:operate(?: (?:a|an|the|our) (?:' + OWN_LOCATIONS + '))? (?:in|from)|are based in)|' +
-  '(?:our|its own) (?:(?:own|local|registered|main) )?(?:' + OWN_LOCATIONS + ') (?:in|(?:is |are )?(?:located|based) in)) (?:the )?([a-z][a-z ,]{1,62})',
-  'giu',
-);
 const FOREIGN_CLAIM_CONTEXT = /\b(?:not|neither|no|customers?|suppliers?|brands?|vendors?|other companies|manufacturers?|parent company|parent group|trade fair|exhibition)\s*$/iu;
 
 function proof(page: CompanyOverviewPage, quote: string): SourcedCompanyFact | undefined {
@@ -288,27 +283,24 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
   if (!companyWebsiteSource(page.url, domain)) return [];
   const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
   const locations = new Map<string, CompanyLocationEvidence>();
-  for (const [kind, pattern] of [['registration', REGISTRATION], ['operations', OPERATIONS]] as const) {
-    for (const hit of text.matchAll(pattern)) {
-      if (FOREIGN_CLAIM_CONTEXT.test(text.slice(Math.max(0, hit.index - 38), hit.index))) continue;
-      if (kind === 'registration') {
-        const before = text.slice(Math.max(0, hit.index - 170), hit.index);
-        const companyKey = normalizeCompanyName(legalName ?? '');
-        const startsStatement = /^\s*$/u.test(before) || /[.!?]\s*$/u.test(before);
-        const firstPerson = /\b(?:we|the company|our company)\s+(?:is|are|was|were)\s*$/iu.test(before);
-        const companySubject = companyKey.length >= 4 && (' ' + normalizeCompanyName(before) + ' ').includes(' ' + companyKey + ' ') &&
-          !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
-        if (/\b(?:branch|establishment|representative office)\s+(?:(?:is|was)\s+)?$/iu.test(before) ||
-            (!startsStatement && !firstPerson && !companySubject)) continue;
-      }
-      const siteProof = proof(page, hit[0].trim());
-      if (!siteProof) continue;
-      // Keep every country of a listed set ("Germany, the UK and Ireland"), not only the first one. Each comma
-      // part is also read whole first, so names such as "Bosnia and Herzegovina" still match.
-      const parts = hit[1]!.split(',').flatMap(part => [part, ...part.split(/\s(?:and|&)\s/u).slice(1)]);
-      for (const country of new Set(parts.map(part => firstCountry(part.replace(/^\s*the\s+/iu, ''))))) {
-        if (country) locations.set(kind + ':' + country, { ...siteProof, kind, country });
-      }
+  for (const site of buyingSiteEvidence(page, domain)) locations.set('operations:' + site.country, site);
+  for (const hit of text.matchAll(REGISTRATION)) {
+    if (FOREIGN_CLAIM_CONTEXT.test(text.slice(Math.max(0, hit.index - 38), hit.index))) continue;
+    const before = text.slice(Math.max(0, hit.index - 170), hit.index);
+    const companyKey = normalizeCompanyName(legalName ?? '');
+    const startsStatement = /^\s*$/u.test(before) || /[.!?]\s*$/u.test(before);
+    const firstPerson = /\b(?:we|the company|our company)\s+(?:is|are|was|were)\s*$/iu.test(before);
+    const companySubject = companyKey.length >= 4 && (' ' + normalizeCompanyName(before) + ' ').includes(' ' + companyKey + ' ') &&
+      !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
+    if (NON_BUYING_SITE.test(before.split(/[.!?]/u).at(-1) ?? '') || /\b(?:branch|establishment)\s+(?:(?:is|was)\s+)?$/iu.test(before) ||
+        (!startsStatement && !firstPerson && !companySubject)) continue;
+    const siteProof = proof(page, hit[0].trim());
+    if (!siteProof) continue;
+    // Keep every country of a listed set ("Germany, the UK and Ireland"), not only the first one. Each comma
+    // part is also read whole first, so names such as "Bosnia and Herzegovina" still match.
+    const parts = hit[1]!.split(',').flatMap(part => [part, ...part.split(/\s(?:and|&)\s/u).slice(1)]);
+    for (const country of new Set(parts.map(part => firstCountry(part.replace(/^\s*the\s+/iu, ''))))) {
+      if (country) locations.set('registration:' + country, { ...siteProof, kind: 'registration', country });
     }
   }
   return [...locations.values()];
@@ -328,7 +320,9 @@ export function websiteBuyerLocations(page: BuyerWebsitePage, domain: string, le
     const nearby = ' ' + normalizeCompanyName(context) + ' ';
     const subject = ' ' + company + ' ';
     const at = nearby.lastIndexOf(subject);
-    if (at < 0 || /\b(?:branch|establishment|parent|supplier|customer|affiliate)\b/iu.test(nearby.slice(at + subject.length))) continue;
+    const qualifier = nearby.slice(at + subject.length);
+    if (at < 0 || NON_BUYING_SITE.test(qualifier) ||
+        /\b(?:branch|establishment|parent|supplier|customer|affiliate)\b/iu.test(qualifier)) continue;
     const address = text.slice(start, start + 180).split(/\b(?:vat|tax|bulstat|company registration|registration authority|contact|tel|phone|email)\b/iu)[0]!.trim();
     const tail = address.split(',').at(-1)?.trim() ?? '';
     const country = firstCountry(tail.replace(/[.!].*$/u, ''));
@@ -339,9 +333,29 @@ export function websiteBuyerLocations(page: BuyerWebsitePage, domain: string, le
   return [...narrative, ...registrations.values()];
 }
 
+// Both L1 paths use the same admitted pages. Keep the legal text from an
+// already-read home page without treating a second URL as implicitly allowed.
+export async function marketPageEvidence(
+  home: BuyerWebsitePage | undefined,
+  retained: readonly BuyerWebsitePage[] | undefined,
+  domain: string,
+  name: string,
+  mayMatch: (url: string) => Promise<boolean>,
+): Promise<CompanyLocationEvidence[]> {
+  const byUrl = new Map<string, BuyerWebsitePage>();
+  if (home) byUrl.set(home.url, home);
+  for (const page of retained ?? []) byUrl.set(page.url, page);
+  const results: CompanyLocationEvidence[] = [];
+  for (const page of byUrl.values()) {
+    const facts = websiteBuyerLocations(page, domain, name);
+    if (facts.length && (page.url === home?.url || await mayMatch(page.url))) results.push(...facts);
+  }
+  return results;
+}
+
 export function preferredCompanyCountry(locations: readonly CompanyLocationEvidence[]): CompanyLocationEvidence | undefined {
-  const registered = locations.filter(fact => fact.kind === 'registration');
-  const preferred = registered.length ? registered : locations;
+  // A group's buying site may qualify this market without relocating the parent.
+  const preferred = locations.filter(fact => fact.kind === 'registration');
   return new Set(preferred.map(fact => fact.country)).size === 1 ? preferred[0] : undefined;
 }
 

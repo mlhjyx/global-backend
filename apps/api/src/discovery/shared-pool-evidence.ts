@@ -2,7 +2,7 @@ import type { EntityGraphFact } from '../shared-facts/entity-graph-types';
 import type { GreenCompanyFact } from '../shared-facts/green-company-fact';
 import { directProductTerms, hasProductTerm, productFamilyVerificationTerms, readProductIntent, type ProductIntent } from './product-intent';
 import { websiteLocationEvidence } from './streaming/buyer-qualification';
-import { targetCountryCodes } from './streaming/qualification-evidence';
+import { marketCountry, targetCountryCodes } from './streaming/qualification-evidence';
 
 export function sharedFactCurrent(fact: EntityGraphFact | GreenCompanyFact, nowMs: number): boolean {
   return Date.parse(fact.observedAt) <= nowMs && Date.parse(fact.expiresAt) > nowMs &&
@@ -32,12 +32,14 @@ export function assessSharedPoolEvidence(fact: EntityGraphFact | GreenCompanyFac
   const productMatch = direct.length === 0 || tags.some((text) => hasProductTerm(text, direct))
     ? 'direct' : tags.some((text) => hasProductTerm(text, family)) ? 'family' : 'none';
   const countries = (scope.countries ?? []).map((c) => c.trim().toUpperCase()).filter(Boolean);
+  const domicile = marketCountry(fact.country);
+  const foreign = countries.length > 0 && Boolean(domicile && !countries.includes(domicile));
   // A cached summary can point to a location conflict. Re-read the site before using it as proof.
   const locations = current && countries.length && fact.websiteSummary && graph?.fieldProvenance.country?.tier !== 1
     ? websiteLocationEvidence({ url: fact.homepageUrl, fetchedAt: graph?.lastVerifiedAt ?? fact.observedAt, text: fact.websiteSummary }, fact.domain, fact.legalName)
     : [];
   return {
     current, productMatch,
-    marketNeedsVerification: !current || (locations.length > 0 && locations.every(({ country }) => !countries.includes(country))),
+    marketNeedsVerification: !current || foreign || (locations.length > 0 && locations.every(({ country }) => !countries.includes(country))),
   };
 }

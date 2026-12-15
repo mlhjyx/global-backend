@@ -3,7 +3,6 @@ export type { WebsiteIdentity } from './website-registration';
 import { iso2FromVat, normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
 import { normalizeMarketIsos } from '../judgment/gates';
-import { inferPrefilterCountry } from '../prefilter-country';
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -31,6 +30,9 @@ export function companyRegistration(attributes: unknown): string | null {
 
 export interface BuyerCountryEvidence {
   readonly kind: 'registration' | 'operations' | 'tax';
+  readonly basis?: 'purchasing' | 'manufacturing';
+  readonly quote?: string;
+  readonly targetMarket?: true;
   readonly country: string;
   readonly source: 'companies_house' | 'opencorporates' | 'gleif' | 'website' | 'vies' | 'vat_prefix';
   readonly url?: string;
@@ -127,6 +129,7 @@ export interface SourcedCompanyFact {
 }
 
 export interface CompanyLocationEvidence extends SourcedCompanyFact {
+  readonly basis?: 'purchasing' | 'manufacturing';
   readonly kind: 'registration' | 'operations';
   readonly country: string;
 }
@@ -179,6 +182,11 @@ export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity)
     Boolean(leftGroup && rightGroup && parentMatches(leftGroup, normalizeCompanyName(rightGroup.name), rightGroup.registrationNumber ?? null));
 }
 
+// The stored ISO column can contain countries outside the label vocabulary.
+export function marketCountry(raw: string | null | undefined): string | null {
+  return normalizeCountryValue(raw) ?? (raw && /^[A-Z]{2}$/u.test(raw) ? raw : null);
+}
+
 export function targetCountryCodes(markets: unknown): string[] {
   const terms = Array.isArray(markets) ? markets.flatMap((item) => {
     const obj = record(item);
@@ -186,11 +194,4 @@ export function targetCountryCodes(markets: unknown): string[] {
     return typeof term === 'string' ? [term] : [];
   }) : [];
   return normalizeMarketIsos(terms);
-}
-
-export function hasTargetMarketEvidence(markets: unknown, company: BuyerIdentity, locations: readonly string[], phones: readonly string[]): boolean {
-  const targets = targetCountryCodes(markets);
-  if (!targets.length) return true;
-  const local = inferPrefilterCountry({ ...company, phones });
-  return Boolean(local && targets.includes(local.iso)) || normalizeMarketIsos(locations).some((iso) => targets.includes(iso));
 }

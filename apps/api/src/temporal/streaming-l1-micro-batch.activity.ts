@@ -10,7 +10,7 @@ import { companyCountryEvidence, companyRegistration, companyRegistryCountry, ta
 import { sharedPoolEvidenceScopeForIcp, type SharedPoolEvidenceScope } from '../discovery/shared-pool-evidence';
 import type { Tier2CompanyContext } from '../adapters/crawl-tier2-fallback';
 import {
-  preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, websiteLocationEvidence, websiteProductFacts,
+  preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, marketPageEvidence, websiteProductFacts,
 } from '../discovery/streaming/buyer-qualification';
 import { normalizeCompanyName } from '../discovery/identity';
 import { groupCheckHints } from '../discovery/streaming/buyer-group';
@@ -528,6 +528,10 @@ async function extractSingleCompanyForMicroBatch(params: {
       if (await deps.prisma.withWorkspace(workspaceId, tx => companyWebsiteMatchAllowed(tx, url))) approvedHistory.add(url);
     }
     const approvedEvidence = historicalEvidence.filter(e => approvedHistory.has(e.url));
+    const locationEvidence = resolved.evidenceLimit ? [] : await marketPageEvidence(
+      salesPage, extraction?.buyerPages, objectiveProfile.domain, company.name,
+      url => deps.prisma.withWorkspace(workspaceId, tx => companyWebsiteMatchAllowed(tx, url)),
+    );
     const candidate: MicroBatchFitCandidate = {
       buyerPage: salesPage,
       ...(salesPage ? { page: { url: salesPage.url, pageHash: salesPageHash(salesPage.text), observedAt: salesPage.fetchedAt } } : {}),
@@ -542,7 +546,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       marketNeedsVerification: resolved.marketNeedsVerification,
       productSubtypeNeedsVerification: resolved.productSubtypeNeedsVerification,
       buyerCountryEvidence: companyCountryEvidence(company.attributes),
-      locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name) : [],
+      locationEvidence,
       rawEvidence: {
         id: company.id,
         name: company.name,
@@ -1045,7 +1049,12 @@ export async function processStreamingL1MicroBatchHelper(
       const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: { in: allowedRunStatuses } } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
-      if (distributorIcp && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
+      const targets = targetCountryCodes(icp.targetMarkets);
+      const domicile = candidate.verifiedRegistryCountry ?? candidate.profile.country ?? company.country;
+      const verifyMarket = Boolean(targets.length && (candidate.marketNeedsVerification ||
+        (domicile && !targets.includes(domicile.toUpperCase()))) &&
+        !candidate.locationEvidence?.some(f => targets.includes(f.country)));
+      if ((distributorIcp || verifyMarket) && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
         const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
           !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
         const verifyLegal = sameDomainBranch || sharedWithoutLocalEvidence ||
@@ -1058,7 +1067,8 @@ export async function processStreamingL1MicroBatchHelper(
             source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
               homepageUrl: candidate.profile.homepageUrl ?? undefined, urlContentCache: deps.urlContentCache },
             ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
-            verifyGroup: hints.priority, fetchCompanyPages: priority || !candidate.page,
+            verifyGroup: distributorIcp && hints.priority, fetchCompanyPages: verifyMarket || priority || !candidate.page,
+            marketTargets: verifyMarket ? targets : undefined, marketOnly: !distributorIcp,
             retainedPages: extraction?.buyerPages, verifyLegal,
             reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
               reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source', false, isAsyncRateLimitRetry)),
@@ -1080,7 +1090,7 @@ export async function processStreamingL1MicroBatchHelper(
         searchSales: (usedUrls, productGap) =>
           stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
             navigation, productGap, qualificationTerms)),
-        ...(buyerSourceReview ? { buyerSourceReview } : {}),
+        ...(buyerSourceReview ? { buyerSourceReview, reviewMarketBeforeFit: verifyMarket } : {}),
         confirmSalesPage: async proof => {
           const releaseFetch = await fetchGate.acquire();
           try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }

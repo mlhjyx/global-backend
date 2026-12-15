@@ -378,7 +378,7 @@ async function tryBoundedCrawl4aiRender(
   spaMode: boolean,
   preResolved = false,
 ): Promise<
-  | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
+  | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly fetchedAt?: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'robots_blocked' | 'policy_denied' | 'error_page'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'waf_blocked'; readonly blockSignal: 'captcha' | 'login_wall' | 'waf'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'empty'; readonly usedWwwRetry: boolean }
@@ -406,7 +406,11 @@ async function tryBoundedCrawl4aiRender(
       if (assessed.errorPage || isHardErrorPageText(legalHead)) {
         return { kind: 'error_page', finalUrl: primaryUrl, usedWwwRetry };
       }
-      if (!isWafStubHtml(html)) return { kind: 'ok', html, finalUrl: rendered.data.url || primaryUrl, usedWwwRetry };
+      if (!isWafStubHtml(html)) {
+        const finalUrl = rendered.data.url || primaryUrl;
+        return { kind: 'ok', html, finalUrl, usedWwwRetry,
+          fetchedAt: rendered.provenance?.sourceUrl === finalUrl ? rendered.provenance.fetchedAt : undefined };
+      }
     }
   } catch (error) {
     if (shouldRethrowBrokerError(error)) throw error;
@@ -593,6 +597,7 @@ async function fetchSinglePageHtml(
     return {
       html: rendered.html,
       finalUrl: rendered.finalUrl,
+      fetchedAt: rendered.fetchedAt,
       method: 'crawl4ai',
       usedCrawl4aiFallback: true,
       usedWwwRetry: rendered.usedWwwRetry,
@@ -860,7 +865,7 @@ async function fetchHomepage(
   const render = (slow: boolean, ms: number) => bounded(ms, async scoped => {
     const result = await tryBoundedCrawl4aiRender(scoped, home.finalUrl, 'home', home.usedWwwRetry, slow, true);
     if (result.kind === 'ok') return { ...home, html: result.html,
-      method: 'crawl4ai', finalUrl: result.finalUrl, usedCrawl4aiFallback: true } as PageFetchOutcome;
+      method: 'crawl4ai', finalUrl: result.finalUrl, fetchedAt: result.fetchedAt, usedCrawl4aiFallback: true } as PageFetchOutcome;
     return { ...emptyPage(home.finalUrl, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
       robotsBlocked: result.kind === 'robots_blocked',
       ...(result.kind === 'waf_blocked' ? { blockSignal: result.blockSignal } : {}),
@@ -1604,7 +1609,7 @@ async function extractCompanyWebsiteStreamingDirect(
   const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
   const keepBuyerPage = (page: PageFetchOutcome, legalText: string, isHome = false) => {
     if (
-      page.method !== 'raw_http' ||
+      (page.method !== 'raw_http' && page.method !== 'crawl4ai') ||
       !page.fetchedAt ||
       !companyWebsiteSource(page.finalUrl, input.domain, verifiedOriginsOpt)
     ) {

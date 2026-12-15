@@ -10,7 +10,7 @@ import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import { reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import { companyCountryEvidence, inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
-import { websiteLocationEvidence } from '../discovery/streaming/buyer-qualification';
+import { marketPageEvidence } from '../discovery/streaming/buyer-qualification';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -561,19 +561,23 @@ export function createStreamingDiscoveryActivities(deps: {
               overviewPage,
             },
           }), false);
-          if (resolvedExtraction.marketNeedsVerification || resolvedExtraction.productSubtypeNeedsVerification) {
+          if (fit.verdict === 'match' || resolvedExtraction.productSubtypeNeedsVerification) {
             const captured = extraction?.salesPage;
             const page = captured && await deps.prisma.withWorkspace(args.workspaceId, tx =>
               companyWebsiteMatchAllowed(tx, captured.url)) ? captured : undefined;
             if (resolvedExtraction.productSubtypeNeedsVerification) {
               fit = enforceFitProductSubtype(fit, icp, effectiveDomain, [page]);
             }
-            if (resolvedExtraction.marketNeedsVerification && effectiveDomain) {
+            if (fit.verdict === 'match') {
+              const locationEvidence = effectiveDomain ? await marketPageEvidence(
+                page, extraction?.buyerPages, effectiveDomain, buyer.name,
+                url => deps.prisma.withWorkspace(args.workspaceId, tx => companyWebsiteMatchAllowed(tx, url)),
+              ) : [];
               fit = enforceFitMarket(fit, icp, {
-                profile: { domain: effectiveDomain, legalName: buyer.name, country: buyer.country },
-                marketNeedsVerification: true,
+                profile: { domain: effectiveDomain ?? '', legalName: buyer.name, country: buyer.country },
+                marketNeedsVerification: resolvedExtraction.marketNeedsVerification,
                 buyerCountryEvidence: companyCountryEvidence(buyer.attributes),
-                locationEvidence: page ? websiteLocationEvidence(page, effectiveDomain, buyer.name) : [],
+                locationEvidence,
               });
             }
           }

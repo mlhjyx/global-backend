@@ -56,12 +56,15 @@ function related(a: Buyer, b: Buyer): boolean {
 function strength(buyer: Buyer): number[] {
   const e = buyer.evidence;
   const citations = Array.isArray(e.fitEvidence) ? e.fitEvidence.map(record) : [];
+  const sites = Array.isArray(e.buyerCountries) ? e.buyerCountries.map(record) : [];
+  const targetPurchasing = sites.some(site => site.targetMarket === true && site.basis === 'purchasing');
   const direct = citations.some(c => c.source === 'current_page' || c.source === 'verified_shop');
   const channel = ['distributor', 'wholesaler', 'retailer'].includes(String(e.tradeRole));
   return [
     Number(buyer.verdict === 'match'),
     Number(buyer.independentPurchasing),
     Number(typeof record(record(e.buyerSource).procurementResponsibility).quote === 'string'),
+    Number(targetPurchasing),
     Number(e.independentSupplyCheck === 'proved'),
     Number(e.distributorIcp === true && channel && direct),
     Number(direct),
