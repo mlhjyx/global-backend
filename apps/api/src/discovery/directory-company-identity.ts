@@ -1,3 +1,4 @@
+import { companyRegistration } from './streaming/qualification-evidence';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { companyIdentity, normalizeDomain, normalizeIdentifier, type CompanyIdentifier, type IdentityKey } from './identity';
@@ -29,6 +30,7 @@ function facts(rec: DirectorySubject) {
   const number = (kind: string, attr: unknown) =>
     normalizeIdentifier({ scheme: kind, value: text(attr ?? (scheme === kind ? rec.identifier?.value : undefined)) });
   const registration = number('registry-id', attrs.registration_number ?? registry.registration_number ?? registry.reg_number);
+  const uk = companyRegistration(attrs);
   const vat = number('vat-id', attrs.vat_id ?? registry.vat_id);
   const country = text(rec.country);
   const domain = normalizeDomain(rec.domain);
@@ -38,7 +40,8 @@ function facts(rec: DirectorySubject) {
     attrs.address_line_2, attrs.state, attrs.province].map(text);
   return {
     name, country, domain, source, registration, vat, address,
-    evidence: [country, domain, registration, vat, ...address],
+    uk,
+    evidence: [country, domain, registration, vat, ...address, uk],
     invalidScope: !!(scope && country && ['registry-id', 'vat-id'].includes(scheme) && scope !== country),
   };
 }
@@ -83,8 +86,17 @@ export async function directoryCompanyIdentity(
       where: { workspaceId, dedupeKey: { in: [...keys, ...alternatives] } }, select,
     });
   }
-  if (!directory && !existing.some(row => row.dedupeKey.startsWith('directory:') ||
-      object(row.attributes).source_directory)) return legacy;
+  // 同一域名可以由多个法人共用。仅比较同一登记体系内的明确编号。
+  if (!directory && !existing.some(row => {
+    const attrs = object(row.attributes);
+    if (row.dedupeKey.startsWith('directory:') || attrs.source_directory) return true;
+    if (row.dedupeKey !== legacy.dedupeKey) return false;
+    const prior = facts({ name: row.name, attributes: attrs, country: row.country ?? undefined });
+    return (incoming.uk && prior.uk && incoming.uk !== prior.uk) ||
+      (incoming.country && incoming.country === prior.country &&
+        ((registration && prior.registration && registration !== prior.registration) ||
+         (vat && prior.vat && vat !== prior.vat)));
+  })) return legacy;
 
   const matches: IdentityKey[] = [];
   for (const row of existing) {
