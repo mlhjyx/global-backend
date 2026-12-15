@@ -13,7 +13,9 @@
 
 1. 运行负责人在隔离环境阻断外发、外部调用和自动重试，核对引擎、SaaS、Temporal 各自备份时间、摘要、版本与恢复耗时。分别验证可读、迁移、隔离权限和工作流历史可重放。摘要只验证文件。
 2. 以两库不同时间点和重复投递做反例。先按空间、世代和原业务键核清删除、撤回、退订、投诉与未决外部动作，再看旧事件兼容、重复入箱、投影、交付和跟进。单侧空间与失联运行逐项标注独立验收、演示、归档、同步异常或未知，查清前不删并、不补发。
-3. 专利子集按[持久化迁移](../../packages/db/prisma/migrations/20261215160000_patent_subset_logged/migration.sql)逐表核对。隔离库中 `patent` 下的九张表和原有 `sync_run` 均应为 `pg_class.relkind='r'`、`relpersistence='p'`。正常崩溃恢复保留已提交数据。已转换的表跳过 DDL。仍为 UNLOGGED 的表会整表重写、重建索引并持有排他锁至事务结束，大库需安排维护窗口，预留新旧文件及 WAL 空间。全量重建时 TRUNCATE 后的 COPY 和索引重建也会产生大量 WAL。
+3. 专利子集按[持久化迁移](../../packages/db/prisma/migrations/20261215160000_patent_subset_logged/migration.sql)逐表核对。隔离库中 `patent` 下的九张表和原有 `sync_run` 均应为 `pg_class.relkind='r'`、`relpersistence='p'`。正常崩溃恢复保留已提交数据。已转换的表跳过 DDL。仍为 UNLOGGED 的表会整表重写、重建索引并持有排他锁至事务结束，大库需安排维护窗口，预留新旧文件及 WAL 空间。
+
+   手工逐表执行 `SET LOGGED` 时先转父表 `assignee_dict`、`publication`，再转子表 `publication_assignee`、`publication_inventor`，因为持久表的外键不能指向 UNLOGGED 表。若备份早于持久化迁移，恢复后趁专利数据表仍为空先执行迁移，确认十张表均为持久表后再重灌。全量重建时 TRUNCATE 后的 COPY 和索引重建也会产生大量 WAL。
 4. 日常备份和迁移前备份都要保留结构及 `patent.sync_run` 账目，对下列每个表单独传入 `--exclude-table-data=patent.<表名>`。仅用 `--no-unlogged-table-data` 已无法排除它们。用 `pg_restore -l` 核对这九表没有 TABLE DATA，账目仍有 TABLE DATA。
 
    `assignee_dict`、`benchmark_anchor`、`citation_edge`、`corporate_publication_recall`、`data_generation`、`publication`、`publication_assignee`、`publication_inventor`、`publication_research`。
@@ -39,7 +41,7 @@
 1. [流式终态](../../apps/api/src/temporal/discovery.streaming.activities.ts)发出 DiscoveryRunCompleted 后，仅在 evaluated 大于零时同事务写入 QualifyRequested。检查 L1 处理数、失败数、超时数和 queryLoss。完成信号本身不能证明已评分或已有买家。原包定义见[集成合同](../../packages/contracts/INTEGRATION.md)。
 2. 交付后到 [SaaS 作业排查](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/worker-operations.md)核对入箱、投影、交付与界面队列。本机双仓可直接从 SaaS 文档索引进入。新采购在同一买家下分别编号，跟进档案里的画像 ID 不能当作每笔采购的主键。
 3. 核对判据时按实际运行路径选择[流式 fit-v3](../../apps/api/src/discovery/streaming/fit-v3.ts)或[五项 fit-v2](../../apps/api/src/discovery/judgment/fit-rubric.ts)，检查原请求的版本、适用场景和模型回执。两者与[线索的六维计分](../../apps/api/src/lead/scoring.ts)分别记录。执行重判之前先看[既有规则与人工裁决保护](judgment-rejudge-batch.md)。
-4. 专利研究数据按下方的同步记录、覆盖率和新鲜度单独验收。主数据恢复后仍需核对全部九张无日志表和最新成功记录的标识、快照标签、完成时间及 `recall_ready_sync_run_id` 代次绑定状态。
+4. 专利研究数据按下方的同步记录、覆盖率和新鲜度单独验收。主数据恢复后仍需核对八张专利业务表和一张代次哨兵表和最新成功记录的标识、快照标签、完成时间及 `recall_ready_sync_run_id` 代次绑定状态。
 
 ## 专利控股主体的工商佐证
 
@@ -55,7 +57,7 @@
 
 ## 专利研究数据的恢复判定
 
-主数据的六张业务表和代次标记可从主快照恢复。研究附表 `patent.publication_research` 使用独立快照。数据库备份跳过无日志表的数据，恢复后须先查持久的 `patent.sync_run`，再按 `RESEARCH_SYNC` 的时间和状态分辨下列情况。
+主数据的六张业务表和代次标记可从主快照恢复。研究附表 `patent.publication_research` 使用独立快照。数据库备份显式排除上述九张专利表的数据，恢复后须先查持久的 `patent.sync_run`，再按 `RESEARCH_SYNC` 的时间和状态分辨下列情况。
 
 - 表空且没有研究同步账目，登记为没有装载记录。不能推断主文献不存在。
 - 表空且有成功导入记录，核对成功行数。如曾写入非零行，检查崩溃和还原记录，先恢复同批主数据，再恢复独立研究快照。不要自动重跑云端查询。
@@ -65,6 +67,8 @@
 读取服务的 `researchEvidence=linked` 仅表示探针至少找到一条符合上述时间条件的关联。没有命中为 `unknown`，同步受阻为 `blocked`。只有 `linked` 会设置 `researchReady=true`。恢复验收还须全量核对，不能用一次探针代替。来源为 Google Patents Public Datasets 的 [Google Patents Research](https://console.cloud.google.com/bigquery?p=patents-public-data&d=google_patents_research&t=publications&page=table) 时，保留 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名、提取日期及字段裁剪说明。
 
 ## 专利重建失锁与接管
+
+离线全量重建时保留 `--presort-dir`，不要为加速导入临时切回 UNLOGGED，以免崩溃清空数据，转回持久表还需整表重写。若 WAL 触发的频繁检查点拖慢重建，在获准的维护窗口核对磁盘余量、记录原值后，可临时调高实例的 `max_wal_size`（如 `16GB`）。修改配置后执行 `SELECT pg_reload_conf();`，用 `SHOW max_wal_size;` 确认生效，无需重启。该值是软限制，重建期间监测磁盘占用，结束后恢复原值、重新加载并核对。
 
 同一数据库只允许一个装载进程持有导入锁。先核对进程、运行账目和数据库实际持锁状态。进程退出后，锁可能已经释放，旧账目仍显示重建中。新运行完成全量发布时会把更早、仍在重建的全量装载记为失败，保留其用量与恢复记录。
 

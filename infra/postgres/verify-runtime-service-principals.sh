@@ -161,6 +161,8 @@ DECLARE
   writer_rec pg_roles%ROWTYPE;
   research_migration_applied BOOLEAN := false;
   recall_migration_applied BOOLEAN := false;
+  logged_migration_applied BOOLEAN := false;
+  require_logged BOOLEAN;
 BEGIN
   SELECT n.nspowner INTO STRICT schema_owner_oid
   FROM pg_namespace n
@@ -211,29 +213,37 @@ BEGIN
         AND finished_at IS NOT NULL
         AND rolled_back_at IS NULL
     ) INTO recall_migration_applied;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM public._prisma_migrations
+      WHERE migration_name = '20261215160000_patent_subset_logged'
+        AND finished_at IS NOT NULL
+        AND rolled_back_at IS NULL
+    ) INTO logged_migration_applied;
   END IF;
 
-  IF research_migration_applied AND to_regclass('patent.publication_research') IS NULL THEN
+  IF (research_migration_applied OR logged_migration_applied) AND to_regclass('patent.publication_research') IS NULL THEN
     RAISE EXCEPTION 'PATENT_PUBLICATION_RESEARCH_MISSING_POST_MIGRATION';
   END IF;
 
-  IF recall_migration_applied AND to_regclass('patent.corporate_publication_recall') IS NULL THEN
+  IF (recall_migration_applied OR logged_migration_applied) AND to_regclass('patent.corporate_publication_recall') IS NULL THEN
     RAISE EXCEPTION 'PATENT_CORPORATE_PUBLICATION_RECALL_MISSING_POST_MIGRATION';
   END IF;
 
   FOR tbl_spec IN
     SELECT * FROM (VALUES
-      ('patent.assignee_dict',                'u'::"char"),
-      ('patent.benchmark_anchor',             'u'::"char"),
-      ('patent.citation_edge',                'u'::"char"),
-      ('patent.corporate_publication_recall', 'u'::"char"),
-      ('patent.data_generation',              'u'::"char"),
-      ('patent.publication',                  'u'::"char"),
-      ('patent.publication_assignee',         'u'::"char"),
-      ('patent.publication_inventor',         'u'::"char"),
-      ('patent.publication_research',         'u'::"char"),
-      ('patent.sync_run',                     'p'::"char")
-    ) AS s(tbl_name, expected_persistence)
+      ('patent.assignee_dict'),
+      ('patent.benchmark_anchor'),
+      ('patent.citation_edge'),
+      ('patent.corporate_publication_recall'),
+      ('patent.data_generation'),
+      ('patent.publication'),
+      ('patent.publication_assignee'),
+      ('patent.publication_inventor'),
+      ('patent.publication_research'),
+      ('patent.sync_run')
+    ) AS s(tbl_name)
     WHERE (s.tbl_name <> 'patent.publication_research'
            OR to_regclass('patent.publication_research') IS NOT NULL)
       AND (s.tbl_name <> 'patent.corporate_publication_recall'
@@ -245,9 +255,11 @@ BEGIN
     FROM pg_class c
     WHERE c.oid = tbl_oid;
 
-    IF actual_persistence IS DISTINCT FROM tbl_spec.expected_persistence THEN
+    -- 迁移登记完成前允许逐表手工转换，sync_run 始终必须持久化。
+    require_logged := logged_migration_applied OR tbl_spec.tbl_name = 'patent.sync_run';
+    IF actual_persistence NOT IN ('u', 'p') OR (require_logged AND actual_persistence <> 'p') THEN
       RAISE EXCEPTION 'PATENT_TABLE_PERSISTENCE_DRIFT: table=% expected=% actual=%',
-        tbl_spec.tbl_name, tbl_spec.expected_persistence, actual_persistence;
+        tbl_spec.tbl_name, CASE WHEN require_logged THEN 'p' ELSE 'u or p' END, actual_persistence;
     END IF;
 
     FOREACH priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']
