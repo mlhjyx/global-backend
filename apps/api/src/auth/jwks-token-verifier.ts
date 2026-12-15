@@ -171,6 +171,7 @@ export class JwksTokenVerifier extends TokenVerifier {
       const userId = normalizeSubjectClaim(payload.sub);
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
+      const tokenId = typeof payload.jti === 'string' && /^[0-9a-f-]{36}$/iu.test(payload.jti) ? payload.jti : undefined;
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
       if (payload.imageContactReview !== undefined) {
         const { iat, exp } = payload;
@@ -182,7 +183,7 @@ export class JwksTokenVerifier extends TokenVerifier {
             iat > now + this.clockSkewS || exp <= now || exp <= iat || exp - iat > 60) {
           throw new Error('invalid image review identity');
         }
-        return { userId, workspaceId, roles, imageContactReview: parseAssignedImageReview(payload.imageContactReview, userId) };
+        return { userId, workspaceId, roles, tokenId, imageContactReview: parseAssignedImageReview(payload.imageContactReview, userId) };
       }
       if (roles.includes(DNC_READER_ROLE) || payload.service_kind === 'outreach_send') {
         const { iat, exp } = payload;
@@ -210,7 +211,7 @@ export class JwksTokenVerifier extends TokenVerifier {
         }
         return { userId, workspaceId, roles, outreachOutcomeService: true };
       }
-      if (claim === undefined) return { userId, workspaceId, roles };
+      if (claim === undefined) return { userId, workspaceId, roles, tokenId };
       const binding = parseDiscoveryV3TaskClaim(claim);
       if (signingAlgorithm !== 'RS256' || roles.length !== 1 ||
           !binding.admissionMode ||

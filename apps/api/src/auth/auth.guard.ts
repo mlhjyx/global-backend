@@ -75,6 +75,7 @@ export class AuthGuard implements CanActivate {
     const roles = Object.freeze([...verified.roles]);
     req.requestContext = Object.freeze({
       userId: verified.userId,
+      tokenId: verified.tokenId,
       workspaceId: verified.workspaceId,
       roles,
       scopes: this.rolesToScopes.resolve(roles),

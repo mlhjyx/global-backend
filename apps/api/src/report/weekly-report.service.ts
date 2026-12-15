@@ -880,7 +880,8 @@ export class WeeklyReportService {
     >();
     for (const contact of decisionMakerRows) {
       const points = contact.contactPoints
-        .filter(point => !isPendingImageContact(point))
+        .filter(point => !isPendingImageContact(point) &&
+          point.status !== 'INVALID' && point.verificationState !== 'INVALID')
         .map((point) => {
           if (point.type === 'email') {
             const email = canonicalizeSuppressionValue('email', point.value);

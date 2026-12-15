@@ -114,6 +114,7 @@ export async function loadLeadChannelViews(
   const points = await tx.companyContactPoint.findMany({
     where: { companyId: { in: companyIds } },
     select: {
+      id: true,
       companyId: true,
       kind: true,
       value: true,

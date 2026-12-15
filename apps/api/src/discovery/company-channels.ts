@@ -74,6 +74,11 @@ type SuppressionRow = WorkspaceSuppressionFact;
  *     `copyValue`、`outreachMode`、`subjectVerified` 与同号电话/WhatsApp 禁联联动）。
  */
 
+// Only persisted channels and contact forms have stable review targets.
+export function isReviewableCompanyChannel(row: StoredCompanyContactChannel): boolean {
+  return !!row.id && ['email', 'phone', 'form_url'].includes(row.channel);
+}
+
 export interface StoredCompanyContactChannel {
   readonly id?: string;
   readonly companyId?: string;
@@ -209,6 +214,7 @@ export interface UnifiedContactMethod extends Partial<typeof PENDING_IMAGE_REVIE
 }
 
 export interface LegacyCompanyContactPointLike {
+  readonly id?: string;
   readonly kind: string;
   readonly value: string;
   readonly status: string;
@@ -768,6 +774,7 @@ export function mergeLegacyCompanyChannelFallbacks(
           ? 'operator'
           : 'homepage';
     addFallback({
+      ...(pt.kind === 'contact_form' && classified.channel === 'form_url' ? { id: pt.id } : {}),
       channel: classified.channel,
       value: classified.value,
       emailType: null,
@@ -1003,7 +1010,7 @@ export function filterReachableCompanyChannels(
     out.push(
       Object.freeze({
         channel: row.channel,
-        ...(row.id && row.acquisitionMethod === 'image_ocr_verified' ? { imageReviewId: row.id } : {}),
+        ...(isReviewableCompanyChannel(row) ? { imageReviewId: row.id } : {}),
         value,
         email_type: row.emailType ?? null,
         phone_type: phoneType,
@@ -1276,7 +1283,7 @@ export async function loadCompanyContactChannels(
   const pendingKeys = await loadImageOcrPendingKeys(tx, companyIds);
   if (pendingKeys.size === 0) return rows;
   return rows.map((row) => {
-    if ((row.channel !== 'phone' && row.channel !== 'email') || row.status === 'VALID' || !row.companyId) return row;
+    if ((row.channel !== 'phone' && row.channel !== 'email') || row.status === 'VALID' || row.status === 'INVALID' || !row.companyId) return row;
     if (row.channel === 'email' && row.acquisitionMethod !== 'image_ocr_verified') return row;
     const norm = canonicalizeSuppressionValue(row.channel, row.value) ?? row.value.trim();
     if (!norm || !pendingKeys.has(`${row.companyId}\n${row.channel}\n${norm}`)) return row;
