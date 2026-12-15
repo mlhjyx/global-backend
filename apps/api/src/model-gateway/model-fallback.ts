@@ -82,25 +82,26 @@ export function resolveCrossChannelFallbackModels(
   if (!primary || !isCrossChannelFallbackEnabled(env)) return [];
   // PR-B3 / N2M: discovery.extract_directory_members & discovery.extract_page_person_contacts stay on
   // gpt-6.2-sol only (no Claude fallback until Anthropic output_config.format structured-output migration lands).
-  // taxonomy.refine_naics: only the model compared on the fixed samples may answer; an uncompared
-  // fallback answer is never trusted, so no cross-channel candidates even when fallback is enabled.
   if (
     taskId === 'discovery.extract_directory_members' ||
-    taskId === 'discovery.extract_page_person_contacts' ||
-    taskId === 'retrieval.answerability' ||
-    taskId === 'taxonomy.refine_naics'
+    taskId === 'discovery.extract_page_person_contacts'
   ) {
     return [];
   }
 
   if (taskId === 'contact.read_image') {
     return primary === 'gpt-6.2-sol' && options?.requireVision && !options.requireVendorWebSearch
-      ? ['gemini-3.8-flash'] : [];
+      ? ['gpt-6-luna'] : [];
   }
 
-  // Only the compared cross-channel structured-output backup is eligible for taxonomy normalization.
-  if (taskId === 'taxonomy.normalize' && primary === 'gpt-6.2-sol') {
-    return options?.requireVendorWebSearch || options?.requireVision ? [] : ['gemini-3.8-flash'];
+  // Only use the compared text pairs. A primary override cannot silently opt into a new pair.
+  if (taskId === 'taxonomy.refine_naics') {
+    return primary === 'claude-opus-5-5' && !options?.requireVendorWebSearch && !options?.requireVision
+      ? ['gpt-6.2-sol'] : [];
+  }
+  if (taskId === 'retrieval.answerability' || (taskId === 'taxonomy.normalize' && primary === 'gpt-6.2-sol')) {
+    return primary === 'gpt-6.2-sol' && !options?.requireVendorWebSearch && !options?.requireVision
+      ? ['deepseek-flash'] : [];
   }
 
   // B2-2: 经 52 页同输入三方实测，contact.find_decision_makers 首选 gpt-6.2-sol、开跨通道备用 deepseek-flash。

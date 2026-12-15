@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
+import { withTaskTimeoutSignal } from '../execution-limits/model-timeout';
 import { getTask } from '../ai-tasks/task-registry';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -579,7 +580,7 @@ export class TaxonomyResolver {
   ) {
     return executeStructuredTaskWithRuntime<Output>(
       this.gateway,
-      input,
+      { ...input, signal: withTaskTimeoutSignal(input.signal, getTask(input.task)?.timeoutMs) },
       {
         workspaceId,
         runId,
