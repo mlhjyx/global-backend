@@ -30,6 +30,7 @@ import { SearxngLookupUnavailable } from '../adapters/searxng';
 import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
 import { recordL1DomainLookup } from './streaming-l1-outcome';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
+import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import {
@@ -161,7 +162,12 @@ function mergeProgressSnapshot(
   return { ...baseStats, streaming: mutator(current, now) };
 }
 
-async function lockRunRow(
+/**
+ * Serialize progress and reservation writers without blocking the KEY SHARE lock
+ * taken by the run_event foreign key. Event-only writers already hold the
+ * sequence advisory lock that the progress writer needs before it can commit.
+ */
+export async function lockDiscoveryRunRow(
   tx: Prisma.TransactionClient,
   workspaceId: string,
   runId: string,
@@ -169,7 +175,7 @@ async function lockRunRow(
   await tx.$queryRaw`
     SELECT "id" FROM "discovery_run"
     WHERE "id" = ${runId}::uuid AND "workspace_id" = ${workspaceId}::uuid
-    FOR UPDATE
+    FOR NO KEY UPDATE
   `;
 }
 
@@ -177,7 +183,7 @@ async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: 
   companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source' | 'l1_buyer_prefetch',
   priority = false, allowFinalizedRetry = false): Promise<boolean> {
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
-  await lockRunRow(tx, workspaceId, runId);
+  await lockDiscoveryRunRow(tx, workspaceId, runId);
   const allowedStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = allowFinalizedRetry
     ? ['RUNNING', 'DONE', 'PARTIAL']
     : ['RUNNING'];
@@ -737,7 +743,18 @@ export async function processStreamingL1MicroBatchHelper(
 
     const writebackStarted = performance.now();
     const committed = await prep.stages.measure('writeback', () => deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-      await lockRunRow(tx, args.workspaceId, args.runId);
+      // Reservations and L0 take suppression before the run. Finalization and L2
+      // lock the company job before the run. Keep both orders, including on retry.
+      const persistFacts = extraction && extraction.pagesFetched.length > 0;
+      if (persistFacts) await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
+      const [pending] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.discovery_company_job
+        WHERE workspace_id = ${args.workspaceId}::uuid AND run_id = ${args.runId}::uuid
+          AND canonical_company_id = ${prep.company.id}::uuid AND verdict_deep IS NULL
+        FOR NO KEY UPDATE
+      `;
+      if (!pending) return false;
+      await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
       const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
       if (!run || run.icpId !== args.icpId) return false;
       if (!allowedRunStatuses.some(status => status === run.status)) {
@@ -761,7 +778,7 @@ export async function processStreamingL1MicroBatchHelper(
         data: { stage: 'fitting' },
       });
       if (!claim.count) return false;
-      if (extraction && extraction.pagesFetched.length > 0) {
+      if (persistFacts) {
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
           shared: prep.sharedWebsiteFact,
           fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
@@ -1250,7 +1267,7 @@ export async function completeStreamingL2StageHelper(
   },
 ): Promise<void> {
   await prisma.withWorkspace(args.workspaceId, async (tx) => {
-    await lockRunRow(tx, args.workspaceId, args.runId);
+    await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
     const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
     if (!run || run.status === 'CANCELLED') return;
     const nowIso = new Date().toISOString();

@@ -72,6 +72,7 @@ import {
 } from './streaming-extraction-persist';
 import {
   completeStreamingL2StageHelper,
+  lockDiscoveryRunRow,
   processStreamingL1MicroBatchHelper,
   type StreamingL1MicroBatchResult,
 } from './streaming-l1-micro-batch.activity';
@@ -162,19 +163,6 @@ function mergeStreamingProgress(
     nextStats: { ...baseStats, streaming: nextProgress },
     nextProgress,
   };
-}
-
-/** Row-level lock on discovery_run so concurrent L1/L2 activities never clobber stats.streaming. */
-async function lockDiscoveryRunRow(
-  tx: Prisma.TransactionClient,
-  workspaceId: string,
-  runId: string,
-): Promise<void> {
-  await tx.$queryRaw`
-    SELECT "id" FROM "discovery_run"
-    WHERE "id" = ${runId}::uuid AND "workspace_id" = ${workspaceId}::uuid
-    FOR UPDATE
-  `;
 }
 
 function buildL0CandidateSnapshot(
