@@ -21,6 +21,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { compareEffectivePrivileges, EFFECTIVE_PRIVILEGES_SQL } from './check-forward-migrations.mjs';
 import {
   assertDisposableDatabase,
   baselinesDir,
@@ -33,6 +34,8 @@ import {
 
 const GATE = 'g5-rls-catalog';
 const BASELINE_PATH = join(baselinesDir, 'g5-rls-catalog.json');
+
+const MANIFEST_PATH = join(baselinesDir, '..', 'app-user-table-privileges.json');
 
 const RELATIONS_SQL = `
   SELECT
@@ -119,6 +122,7 @@ async function collect(databaseUrl) {
   return withPrismaClient(databaseUrl, async (prisma) => {
     const relations = await prisma.$queryRawUnsafe(RELATIONS_SQL);
     const defaultAcl = await prisma.$queryRawUnsafe(DEFAULT_ACL_SQL);
+    const privileges = await prisma.$queryRawUnsafe(EFFECTIVE_PRIVILEGES_SQL);
     return {
       relations: relations.map((row) => ({
         name: row.relname,
@@ -128,11 +132,12 @@ async function collect(databaseUrl) {
         policies: Number(row.policies ?? 0),
       })),
       defaultAcl: defaultAcl.map((row) => row.entry),
+      privileges: privileges.map((row) => row.entry),
     };
   });
 }
 
-function check({ relations, defaultAcl }) {
+function check({ relations, defaultAcl, privileges }) {
   const baseline = loadBaseline();
   const catalog = baseline.tables ?? {};
   const today = todayIsoDate();
@@ -172,6 +177,22 @@ function check({ relations, defaultAcl }) {
       );
     }
   }
+
+  const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+  if (manifest.schemaVersion !== 'app-user-table-privileges/v1' ||
+      manifest.role !== 'app_user' || manifest.schema !== 'public') {
+    problems.push('权限清单版本或目标不符，预期 public / app_user');
+  }
+  const declaredAcl = manifest.defaultPrivileges.flatMap(rule =>
+    rule.privileges.map(priv => [rule.owner, rule.schema, rule.objectType, manifest.role, priv].join(' ')),
+  ).sort();
+  if (JSON.stringify(declaredAcl) !== JSON.stringify([...EXPECTED_DEFAULT_ACL].sort())) {
+    problems.push('权限清单的默认表或序列权限与迁移约定不一致');
+  }
+  if (!privileges.some(entry => entry.startsWith('relation '))) {
+    problems.push('未读到 public 关系，不能验证权限清单');
+  }
+  for (const finding of compareEffectivePrivileges(privileges, manifest)) problems.push(finding.message);
 
   const actualAcl = [...defaultAcl].sort();
   const expected = [...EXPECTED_DEFAULT_ACL].sort();
@@ -237,7 +258,7 @@ async function main() {
   }
   const tenants = collected.relations.filter((table) => classify(table) === 'workspace_rls').length;
   console.log(
-    `[${GATE}] OK — ${collected.relations.length} 张表：${tenants} 张 workspace RLS 强制，其余均在目录基线内；app_user 默认权限为只读。`,
+    `[${GATE}] OK — ${collected.relations.length} 张表：${tenants} 张 workspace RLS 强制，其余均在目录基线内；app_user 的有效权限及默认授权与清单一致。`,
   );
 }
 

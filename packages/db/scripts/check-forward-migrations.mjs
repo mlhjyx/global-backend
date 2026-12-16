@@ -15,7 +15,7 @@
  *  FM-RLS        新增/变更的带 workspace_id 表必须 ENABLE + FORCE RLS 且至少一条策略；
  *  FM-G5         无 workspace_id 的新表必须在 g5-rls-catalog.json 按真实分类登记；目录只随迁移变化；
  *  FM-PRIV       app-user-table-privileges.json 必须与迁移的 GRANT/REVOKE/默认权限变化一致：
- *                迁移涉及的关系按「基线清单 + 本次授权变化」推算并逐表逐列比对，未涉及的关系清单不许改；
+ *                迁移涉及的关系按「基线清单 + 本次授权变化」推算并逐表逐列比对，未涉及的关系仅可按历史重放及 G5 实查纠偏；
  *  FM-PURGE      新租户表必须纳入整空间清理：purge_workspace_tenant_data_v1 中显式删除，
  *                或经 ON DELETE CASCADE 外键链到已覆盖的表（workspace 行由清理函数删除）；
  *  FM-BASELINE   G2/G5/漂移基线条目必须有 owner、YYYY-MM-DD expiresAt 与非空 reason。
@@ -69,10 +69,15 @@ relation AS (
   JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
 ),
-privilege(p) AS (
+base_privilege(p) AS (
   SELECT unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'])
   UNION ALL
   SELECT 'MAINTAIN' WHERE pg_catalog.current_setting('server_version_num')::int >= 170000
+),
+privilege(p, column_capable) AS (
+  SELECT base.p || opt.suffix, base.p IN ('SELECT','INSERT','UPDATE','REFERENCES')
+  FROM base_privilege AS base
+  CROSS JOIN (VALUES (''), (' WITH GRANT OPTION')) AS opt(suffix)
 ),
 table_level AS (
   SELECT rel.oid, rel.relname, pr.p AS privilege
@@ -86,7 +91,7 @@ column_level AS (
   SELECT rel.relname || '.' || att.attname || ' ' || p.privilege AS entry
   FROM relation AS rel
   JOIN pg_catalog.pg_attribute AS att ON att.attrelid = rel.oid AND att.attnum > 0 AND NOT att.attisdropped
-  CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p(privilege)
+  JOIN privilege AS p(privilege, column_capable) ON p.column_capable
   WHERE NOT EXISTS (SELECT 1 FROM table_level AS t WHERE t.oid = rel.oid AND t.privilege = p.privilege)
     AND EXISTS (SELECT 1 FROM reach AS a WHERE pg_catalog.has_column_privilege(a.oid, rel.oid, att.attnum, p.privilege))
 )
@@ -1078,13 +1083,14 @@ function manifestStructure(manifest) {
   const problems = [];
   if (!manifest || typeof manifest.tables !== 'object') return ['权限清单缺少 tables 对象'];
   for (const [table, privs] of Object.entries(manifest.tables)) {
+    if (table.includes('.')) problems.push(`清单只允许 public 内未限定的关系名：${table}`);
     if (!Array.isArray(privs) || privs.some((p) => !TABLE_PRIVS.includes(p))) problems.push(`清单 ${table} 含非法权限 ${JSON.stringify(privs)}`);
     else if (JSON.stringify(privs) !== JSON.stringify([...new Set(privs)].sort())) problems.push(`清单 ${table} 权限未排序或重复`);
   }
   for (const [table, columns] of Object.entries(manifest.columns ?? {})) {
-    if (!(table in manifest.tables)) problems.push(`清单 columns.${table} 不在 tables 中`);
+    if (!Object.hasOwn(manifest.tables, table)) problems.push(`清单 columns.${table} 不在 tables 中`);
     for (const [column, privs] of Object.entries(columns)) {
-      if (!Array.isArray(privs) || privs.some((p) => !COLUMN_PRIVS.includes(p) || manifest.tables[table]?.includes(p))) {
+      if (!Array.isArray(privs) || !privs.length || privs.some((p) => !COLUMN_PRIVS.includes(p) || manifest.tables[table]?.includes(p))) {
         problems.push(`清单 columns.${table}.${column} 权限非法或与表级重复 ${JSON.stringify(privs)}`);
       }
     }
@@ -1214,6 +1220,8 @@ export function checkAgainstBase(repo, baseRef) {
   for (const [label, value] of Object.entries(files)) {
     if (value === undefined) findings.push({ rule: 'FM-BASELINE', migration: null, line: null, message: `${label} 不是合法 JSON` });
   }
+  // 旧清单会覆盖历史推算值。保留覆盖前的快照，允许用迁移事实纠正未改表的旧登记。
+  const replayed = snapshot(state);
   anchor(state, files.baseManifest, files.baseG5);
   const before = snapshot(state);
   const touched = new Set();
@@ -1271,7 +1279,13 @@ export function checkAgainstBase(repo, baseRef) {
     const a = baseManifest.tables?.[key];
     const b = headManifest.tables?.[key];
     if (!a !== !b || (a && !sameList(a, b)) || !sameCols(baseManifest.columns?.[key], headManifest.columns?.[key])) {
-      findings.push({ rule: 'FM-PRIV', relation: key, migration: null, line: null, message: `${key} 的权限清单被修改但本次迁移未改变其权限 —— 清单只能随 GRANT/REVOKE 迁移变化` });
+      const previous = schemaOf(key) === 'public' ? replayed.get(key) : undefined;
+      // 仅接受完全符合历史重放的更正。清单变更同时触发 CI 一次性库实查（含动态授权）。
+      const matchesReplay = previous
+        ? Array.isArray(b) && sameList(b, previous.privs) && sameCols(headManifest.columns?.[key], previous.cols)
+        : b === undefined;
+      if (matchesReplay) continue;
+      findings.push({ rule: 'FM-PRIV', relation: key, migration: null, line: null, message: `${key} 的清单变更与历史迁移重放不一致，且本次迁移未涉及该关系` });
     }
   }
   if (defaultsChanged && JSON.stringify(baseManifest.defaultPrivileges ?? null) === JSON.stringify(headManifest.defaultPrivileges ?? null)) {
@@ -1371,7 +1385,7 @@ export function compareEffectivePrivileges(entries, manifest) {
   for (const entry of actual) if (!expected.has(entry)) findings.push({ rule: 'FM-PRIV', message: `app_user 有效权限超出清单：${entry}` });
   for (const entry of expected) if (!actual.has(entry)) findings.push({ rule: 'FM-PRIV', message: `清单列出但库中不存在的权限：${entry}` });
   if (relations.size > 0) {
-    for (const relation of relations) if (!(relation in (manifest.tables ?? {}))) findings.push({ rule: 'FM-PRIV', message: `关系未登记在清单：${relation}` });
+    for (const relation of relations) if (!Object.hasOwn(manifest.tables ?? {}, relation)) findings.push({ rule: 'FM-PRIV', message: `关系未登记在清单：${relation}` });
     for (const relation of Object.keys(manifest.tables ?? {})) if (!relations.has(relation)) findings.push({ rule: 'FM-PRIV', message: `清单条目在库中不存在：${relation}` });
   }
   return findings;
