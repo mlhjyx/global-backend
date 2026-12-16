@@ -1,4 +1,4 @@
-import { isMarketEvidenceOnlyEventOrControl } from './understanding-markets';
+import { isMarketEvidenceOnlyEventOrControl, isWebsiteFactLabel } from './understanding-markets';
 import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import {
   extractModelCodes, extractQuantities, hasValidQuoteBoundaries, isClaimGroundedInQuote,
@@ -1670,6 +1670,7 @@ function allowedClaim(claim: ExtractedWebsiteClaim, quote: string, context?: Web
   ) {
     return false;
   }
+  if (isWebsiteFactLabel(claim.type, quote)) return false;
   if (claim.type === 'market' && isMarketEvidenceOnlyEventOrControl(quote)) return false;
   if (claim.type === 'value_prop' && SLOGAN_DESCRIPTION.test(statement)) return false;
   if (claim.type === 'capability' && SITE_FEEDBACK_DESCRIPTION.test(statement)) return false;

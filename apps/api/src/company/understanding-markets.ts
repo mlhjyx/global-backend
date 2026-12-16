@@ -50,6 +50,16 @@ const LOCATION_CONTROL =
 const LOCALIZED_SALES =
   /\b(?:mercato|mercati|mercado|mercados|marché|marchés|absatzmarkt)\s+\p{L}{2,}|\b(?:exportamos|vendemos|distribuimos|exportons|livrons|exportieren|liefern|esportiamo|vendiamo|distribuiamo)\b|(?:销售至|销往|出口到|出口至)/iu;
 
+const FILE_EXPORT = /^(?:export(?: (?:as|to))? (?:pdf|csv|xlsx?|excel|xml|json)|(?:pdf|csv|xlsx?|excel|xml|json) export)$/iu;
+const SALES_TITLE = /^(?:[\p{L}-]+ ){0,3}sales(?: regional)? (?:managers?|directors?|administrators?|representatives?|coordinators?|executives?)$/iu;
+
+/** Only discard standalone controls and contact labels. Keep complete sales statements. */
+export function isWebsiteFactLabel(type: string, quote: string): boolean {
+  const text = quote.normalize('NFKC').replace(/\s+/gu, ' ').trim().replace(/[:.]$/u, '');
+  if (type === 'company_fact') return /^(?:headquarters?|head office|总部|公司总部)$/iu.test(text);
+  return type === 'market' && (FILE_EXPORT.test(text) || SALES_TITLE.test(text) || /^export sales$/iu.test(text));
+}
+
 /** A trade show location or office finder alone does not establish a sales market. */
 export function isMarketEvidenceOnlyEventOrControl(quote: string): boolean {
   const text = quote.normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -196,7 +206,7 @@ function salesContext(sentence: string): string | null {
 }
 
 function marketGeography(sentence: string, sourceUrl: string | null): { text: string; office?: true } | null {
-  if (HOME_OFFICE_LABEL.test(sentence) || isIndustryQuestionTitleOnly(sentence)) return null;
+  if (HOME_OFFICE_LABEL.test(sentence) || isWebsiteFactLabel('market', sentence) || isIndustryQuestionTitleOnly(sentence)) return null;
   const label = FIELD_SALES_AREAS.exec(sentence);
   const sale = salesContext(label ? sentence.slice(label.index) : sentence);
   if (!sale || DOMESTIC_TRADE.test(sale) || EVENTS.test(sale) || isMarketEvidenceOnlyEventOrControl(sale) || NEGATED_SALES.test(sentence)) return null;
@@ -233,7 +243,7 @@ export function websiteMarketEvidenceSnippets(text: string, sourceUrl: string): 
     const quote = sentence.split(/\s*\|\s*(?=[^|]*@)|\s+(?:E-?mail|Phone|Tel|Whatsapp)\s*[:：]/iu)[0].trim();
     if (quote.length > 400 || /\S+@\S+/u.test(quote)) continue;
     const hasHome = HOME_OFFICE_LABEL.test(quote) || /\b(?:headquarters?|headquartered|head office|a Chinese (?:manufacturer|company|brand))\b|总部|中国(?:企业|制造商)/iu.test(quote);
-    if (hasHome && home.size < 4) home.add(quote);
+    if (hasHome && home.size < 4 && !isWebsiteFactLabel('company_fact', quote)) home.add(quote);
     if (markets.size < 12 && marketGeography(quote, sourceUrl)) markets.add(quote);
   }
   return { markets: [...markets], home: [...home] };
