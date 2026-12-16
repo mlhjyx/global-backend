@@ -49,6 +49,7 @@ import { readProductIntent } from './product-intent';
 import { loadConfirmedIcpProducts } from '../icp/live-product-scope';
 import { normalizeCaseFoldOfferingName } from '../icp/product-selection-scope';
 import { persistDiscoveredContacts } from './contact-persist';
+import { websiteObservationDigest } from './website-observation';
 import {
   extractSharedStaffNumbersFromPublishedInputs,
   upsertCompanyPublishedNumbers,
@@ -231,6 +232,7 @@ export async function assertContactDiscoveryCompanyProvenance(tx: Prisma.Transac
 
 function enrichDeterministicContactRoles(
   contacts: readonly ProviderContactRecord[],
+  country?: string | null,
 ): ProviderContactRecord[] {
   return contacts.map((contact) => {
     if (!contact.title?.trim()) return contact;
@@ -240,7 +242,7 @@ function enrichDeterministicContactRoles(
       !contact.buyingRole ||
       contact.isTargetRole === undefined;
     if (!needsRole) return contact;
-    const roleCls = classifyContactBuyingRole(contact.title);
+    const roleCls = classifyContactBuyingRole(contact.title, { country });
     return {
       ...contact,
       ...(contact.department ? {} : roleCls.department ? { department: roleCls.department } : {}),
@@ -300,7 +302,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         dedupeKey: input.company.dedupeKey,
       },
       adapterKey: input.adapterKey,
-      contacts: enrichDeterministicContactRoles(batch),
+      contacts: enrichDeterministicContactRoles(batch, input.company.country),
       suppressedEmails: input.suppressedEmails,
       lawfulBasis: input.lawfulBasis,
       ...(extraCompanySharedNumbers.size > 0 ? { extraCompanySharedNumbers } : {}),
@@ -1305,12 +1307,15 @@ async function discoverCompanyContacts(
           }
 
           // 2026-12-10 第 1 条：仅挨着单人的手机号即使同时用作公司热线也不从该人名下剥离（只剥离共用座机/未知号）
-          const remainingAdditional = (contact.additionalPhones ?? []).filter(
-            (ap) =>
-              Boolean(ap.phoneExt) ||
-              ap.phoneType === 'mobile' ||
-              !companyPhoneKeys.has(ap.value.replace(/\D+/gu, '')),
-          );
+          const remainingAdditionalWithProof = (contact.additionalPhones ?? [])
+            .map((ap, idx) => ({ ap, proof: contact.pageBinding?.points[`phone${idx}`] }))
+            .filter(
+              ({ ap }) =>
+                Boolean(ap.phoneExt) ||
+                ap.phoneType === 'mobile' ||
+                !companyPhoneKeys.has(ap.value.replace(/\D+/gu, '')),
+            );
+          const remainingAdditional = remainingAdditionalWithProof.map(({ ap }) => ap);
           const primaryStripped =
             Boolean(contact.phone) &&
             !contact.phoneExt &&
@@ -1318,9 +1323,13 @@ async function discoverCompanyContacts(
             companyPhoneKeys.has(contact.phone!.replace(/\D+/gu, ''));
 
           let nextContact = contact;
+          const additionalStripped =
+            remainingAdditional.length !== (contact.additionalPhones?.length ?? 0);
           if (primaryStripped) {
-            const [promoted, ...restAdditional] = remainingAdditional;
-            const { phone: _p, phoneType: _pt, phoneExt: _pe, additionalPhones: _ap, ...base } =
+            const [promotedEntry, ...restEntries] = remainingAdditionalWithProof;
+            const promoted = promotedEntry?.ap;
+            const restAdditional = restEntries.map(({ ap }) => ap);
+            const { phone: _p, phoneType: _pt, phoneExt: _pe, phonePageLocation: _loc, additionalPhones: _ap, ...base } =
               contact;
             nextContact = {
               ...base,
@@ -1329,15 +1338,42 @@ async function discoverCompanyContacts(
                     phone: promoted.value,
                     ...(promoted.phoneType ? { phoneType: promoted.phoneType } : {}),
                     ...(promoted.phoneExt ? { phoneExt: promoted.phoneExt } : {}),
+                    ...(promoted.pageLocation ? { phonePageLocation: promoted.pageLocation } : {}),
                   }
                 : {}),
               ...(restAdditional.length > 0 ? { additionalPhones: restAdditional } : {}),
             };
-          } else if (remainingAdditional.length !== (contact.additionalPhones?.length ?? 0)) {
+          } else if (additionalStripped) {
             const { additionalPhones: _ap, ...base } = contact;
             nextContact = {
               ...base,
               ...(remainingAdditional.length > 0 ? { additionalPhones: remainingAdditional } : {}),
+            };
+          }
+
+          // Only carry forward evidence that matched the original observation.
+          const binding = contact.pageBinding;
+          if ((primaryStripped || additionalStripped) && binding &&
+              binding.observationDigest === websiteObservationDigest(contact)) {
+            const points: Record<string, string> = {};
+            for (const [key, proof] of Object.entries(binding.points)) {
+              if ((primaryStripped && key === 'phone') || /^phone\d+$/u.test(key)) continue;
+              points[key] = proof;
+            }
+            remainingAdditionalWithProof.forEach(({ proof }, index) => {
+              const slot = primaryStripped ? index - 1 : index;
+              if (proof) points[slot < 0 ? 'phone' : `phone${slot}`] = proof;
+            });
+            nextContact = {
+              ...nextContact,
+              pageBinding: {
+                ...binding,
+                points,
+                rejected: primaryStripped && !binding.rejected.includes('phone')
+                  ? [...binding.rejected, 'phone']
+                  : binding.rejected,
+                observationDigest: websiteObservationDigest(nextContact),
+              },
             };
           }
 

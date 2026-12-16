@@ -175,6 +175,12 @@ export interface RenderedSegment {
   readonly names: string;
 }
 
+export interface PageHeading {
+  readonly tag: string;
+  readonly normalized: string;
+  readonly nameText: string;
+}
+
 export interface WebsitePageSnapshot {
   readonly url: string;
   readonly digest: string;
@@ -195,6 +201,7 @@ export interface WebsitePageSnapshot {
   readonly phoneOccurrences: readonly PhoneOccurrence[];
   readonly socialOccurrences: ReadonlyMap<string, readonly SocialOccurrence[]>;
   readonly blocks: readonly PageBlock[];
+  readonly headings?: readonly PageHeading[];
   readonly publishedAt?: string;
   readonly updatedAt?: string;
   readonly isNews: boolean;
@@ -202,6 +209,7 @@ export interface WebsitePageSnapshot {
 
 export function foldForQuoteMatch(input: string): string {
   return String(input || '')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]+/gu, '')
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}@+]+/gu, ' ')
@@ -211,6 +219,7 @@ export function foldForQuoteMatch(input: string): string {
 
 export function foldWords(input: string): string {
   return String(input || '')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]+/gu, '')
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
@@ -869,6 +878,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
   };
 
   const blocks: PageBlock[] = [];
+  const headings: PageHeading[] = [];
   const emailLeafNodes: Array<{ email: string; el: Element }> = [];
   const phoneLeafByEl = new Map<Element, { rawText: string; telHref?: string }>();
   const socialLeafNodes: Array<{ url: string; canonicalUrl: string; el: Element }> = [];
@@ -1108,6 +1118,26 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     else if (isLine) pushLine();
     else if (insideCellDepth > 0 && (isHead || tag === 'P' || tag === 'DIV' || tag === 'LI' || tag === 'ADDRESS')) {
       pushText(' ');
+    }
+
+    if (
+      !nextInFooterOrNav &&
+      headings.length < 200 &&
+      (HEADING_TAGS.has(tag) || tag === 'TH' || tag === 'CAPTION' || tag === 'LEGEND') &&
+      textLen >= 2 &&
+      textLen <= 200
+    ) {
+      const rawHead = el.textContent ?? '';
+      const cleanHead = (rawHead.includes('&') ? decodeHtmlEntities(rawHead) : rawHead).replace(/\s+/gu, ' ').trim();
+      const headProse = cleanHead.replace(/(?:https?:\/\/|mailto:)\S+|\S+@\S+/giu, ' ');
+      const headNorm = foldWords(headProse);
+      if (headNorm) {
+        headings.push({
+          tag: tag.toLowerCase(),
+          normalized: headNorm,
+          nameText: normEvalName(headProse),
+        });
+      }
     }
 
     // Collect compact single-person candidate blocks using O(1) bottom-up subtree metadata
@@ -1468,6 +1498,7 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
     phoneOccurrences,
     socialOccurrences,
     blocks,
+    headings,
     ...(publishedAt ? { publishedAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     isNews,

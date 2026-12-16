@@ -258,6 +258,7 @@ const THAI_HONORIFIC_RE = /^(?:คุณ|นาย|นางสาว|นาง)
 
 export function normEvalName(raw: string): string {
   return raw
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]+/gu, '')
     .replace(/\([^)]*\)/gu, ' ')
     .trim()
     .replace(HONORIFIC_RE, '')
@@ -265,6 +266,11 @@ export function normEvalName(raw: string): string {
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/gu, '')
     .toLowerCase()
+    .replace(/ß/gu, 'ss')
+    .replace(/[øœ]/gu, (ch) => (ch === 'ø' ? 'o' : 'oe'))
+    .replace(/ł/gu, 'l')
+    .replace(/đ/gu, 'd')
+    .replace(/ı/gu, 'i')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }

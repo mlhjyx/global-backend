@@ -1,7 +1,12 @@
 import { hasDepartureSignal } from '../discovery/contact-provenance';
 import { isUsableOutreachEmailPoint } from '../enrichment/buying-committee';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
-import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
+import { isPrivacyNoticeMailbox, isRecruitmentMailbox } from '../discovery/contact-classifier';
+import {
+  emailMatchesPersonV3,
+  emailMatchesPersonV5,
+  isCompanyFunctionalMailbox,
+} from '../discovery/providers/website-personal-email';
 import type { Prisma } from '@prisma/client';
 import {
   buildUnifiedCompanyContactMethods,
@@ -471,13 +476,41 @@ export async function loadLeadChannelViews(
           : blocked || observed || rawPoints.length || rawChannels.length
             ? false
             : null;
+      const isDirectPersonalEmailPoint = (
+        point: PersonalPoint,
+        personFullName?: string,
+      ): boolean => {
+        if (point.type !== 'email') return false;
+        if (point.emailType !== 'personal' && point.emailType !== 'other') return false;
+        const lower = point.value.toLowerCase();
+        if (
+          isRecruitmentMailbox(lower) ||
+          isPrivacyNoticeMailbox(lower) ||
+          isCompanyMailbox(lower) ||
+          companyEmails.has(lower)
+        ) {
+          return false;
+        }
+        if (point.emailType === 'other') {
+          // A usable mailbox alone does not establish a personal channel.
+          if (isCompanyFunctionalMailbox(lower, company.domain ?? undefined, company.name)) return false;
+          if (!personFullName) return false;
+          // Use a short numeric disambiguator only for name comparison. All
+          // suppression and verification checks use the original address.
+          const candidate = point.status === 'VALID' ? lower.replace(/(?<=[a-z])\d{1,3}(?=@)/u, '') : lower;
+          return emailMatchesPersonV3(candidate, personFullName, company.name, company.domain ?? undefined) ||
+            emailMatchesPersonV5(candidate, personFullName, company.name, company.domain ?? undefined, {
+              scope: 'same_page',
+            });
+        }
+        return true;
+      };
       const hasNamedContactEmail = !canReadPersonal
         ? null
-        : personPoints.some(
-              (p) =>
-                p.emailType === 'personal' &&
-                !isCompanyMailbox(p.value.toLowerCase()) &&
-                !companyEmails.has(p.value.toLowerCase()),
+        : permittedPersons.some((person) =>
+              person.contactPoints.some(
+                (p) => personPoints.includes(p) && isDirectPersonalEmailPoint(p, person.fullName),
+              ),
             )
           ? true
           : blocked || observed || persons.length
@@ -487,10 +520,11 @@ export async function loadLeadChannelViews(
         person.contactPoints.some(point => {
           if (!['VALID', 'UNVERIFIED'].includes(point.status) || point.verificationState === 'INVALID' || isPendingImageContact(point) ||
             point.sourceType === 'pattern_guess' || point.verificationMethod === 'pattern_guess') return false;
-          if (point.type === 'phone') return !point.alsoCompanyHotline && point.pageLocation === 'person_card' &&
-            !lookupChannelSuppression('phone', point.value).suppressed;
-          return point.emailType === 'personal' && personPoints.includes(point) &&
-            !isCompanyMailbox(point.value.toLowerCase()) && !companyEmails.has(point.value.toLowerCase());
+          if (point.type === 'phone' || point.type === 'whatsapp') {
+            return !point.alsoCompanyHotline && point.pageLocation === 'person_card' &&
+              !lookupChannelSuppression(point.type, point.value).suppressed;
+          }
+          return personPoints.includes(point) && isDirectPersonalEmailPoint(point, person.fullName);
         }));
       const purchasing = reachableCompanyChannels.some(c => ['VALID', 'UNVERIFIED'].includes(c.status) && c.review !== 'PENDING' &&
         c.review_reason !== 'IMAGE_OCR' && procurement.has(procurementKey(company.id, c.channel, c.value)));
