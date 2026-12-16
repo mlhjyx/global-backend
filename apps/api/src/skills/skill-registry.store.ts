@@ -36,7 +36,7 @@ export interface SkillSnapshotWrite {
 
 export interface SkillRegistryStore {
   loadPlatformPackage(workspaceId: string, skillKey: string): Promise<SkillPackageRow | null>;
-  loadCurrentVersion(workspaceId: string, packageId: string): Promise<SkillVersionRow | null>;
+  loadVersion(workspaceId: string, packageId: string, version: string): Promise<SkillVersionRow | null>;
   /** null = 没有覆盖行（跟随平台默认 = 启用）。 */
   loadEnablement(workspaceId: string, packageId: string): Promise<boolean | null>;
   /** 内容寻址、append-only；重复写入静默跳过。 */
@@ -69,7 +69,7 @@ export class PrismaSkillRegistryStore implements SkillRegistryStore {
     });
   }
 
-  async loadCurrentVersion(workspaceId: string, packageId: string): Promise<SkillVersionRow | null> {
+  async loadVersion(workspaceId: string, packageId: string, version: string): Promise<SkillVersionRow | null> {
     return this.prisma.withWorkspace(workspaceId, async (tx: TransactionClient) => {
       const rows = await tx.$queryRaw<
         {
@@ -91,7 +91,7 @@ export class PrismaSkillRegistryStore implements SkillRegistryStore {
                "service_handler" AS "serviceHandler"
         FROM "skill_version"
         WHERE "package_id" = ${packageId}::uuid
-        ORDER BY "created_at" DESC, "id" DESC
+          AND "version" = ${version} AND "workspace_id" IS NULL
         LIMIT 1
       `);
       const row = rows[0];

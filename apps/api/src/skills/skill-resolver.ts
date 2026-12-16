@@ -11,13 +11,8 @@ import {
 } from "./skill-runtime";
 
 /**
- * DB 驱动的解析器（生产）。语义（设计 §5.5）：
- *   1. 平台目录行不存在            → SKILL_NOT_REGISTERED
- *   2. status=DISABLED             → SKILL_PLATFORM_DISABLED
- *   3. 无版本行                    → SKILL_VERSION_MISSING
- *   4. workspace 覆盖 enabled=false → SKILL_WORKSPACE_DISABLED
- *   5. 本构建无对应代码绑定         → SKILL_BINDING_UNAVAILABLE
- *   6. DB 版本与当前构建目录不一致   → SKILL_CONTRACT_DRIFT（fail-closed）
+ * 按当前构建声明的版本解析，允许已登记的多个构建共存。
+ * 平台停用及租户覆盖仍由数据库决定。
  * 解析成功即写不可变快照（内容寻址、ON CONFLICT DO NOTHING）。
  * 解析结果按 (workspace, skillKey, effectiveModel) 缓存 `ttlMs`（默认 30s）：
  * ops 启停在新解析时立即生效，worker 内最迟一个 TTL。
@@ -63,11 +58,6 @@ export function createDbSkillResolver(
     if (pkg.status !== "ACTIVE") {
       throw new SkillUnavailableError("SKILL_PLATFORM_DISABLED", `${skillKey} is disabled for the platform`);
     }
-    const version = await store.loadCurrentVersion(workspaceId, pkg.id);
-    if (!version) {
-      throw new SkillUnavailableError("SKILL_VERSION_MISSING", `${skillKey} has no registered version`);
-    }
-
     const builtin = records.find((record) => record.skillKey === skillKey);
     if (!builtin) {
       throw new SkillUnavailableError(
@@ -76,6 +66,11 @@ export function createDbSkillResolver(
       );
     }
     const manifest = builtin.manifest;
+    const version = await store.loadVersion(workspaceId, pkg.id, manifest.platform.version);
+    if (!version) {
+      throw new SkillUnavailableError("SKILL_VERSION_MISSING", `${skillKey}@${manifest.platform.version} is not registered`);
+    }
+
     const manifestDigest = canonicalDigest(manifest);
     const bindingDrift =
       manifest.platform.skillKind === "service"
@@ -83,6 +78,8 @@ export function createDbSkillResolver(
         : version.taskContractId !== manifest.platform.taskContractId ||
           version.taskContractDigest !== manifest.platform.taskContractDigest;
     if (
+      version.version !== manifest.platform.version ||
+      canonicalDigest(version.manifest) !== manifestDigest ||
       version.manifestDigest !== manifestDigest ||
       bindingDrift ||
       pkg.packType !== manifest.platform.packType
