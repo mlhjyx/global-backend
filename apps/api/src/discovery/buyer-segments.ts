@@ -1,6 +1,6 @@
 import { readBuyerScenarioFromPlan } from './buyer-procurement-scenarios';
 import type { PlanQueryShape } from './icp-to-cpv';
-import { hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, tradeRoleTerms, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
@@ -143,6 +143,41 @@ const RELATION_TERMS: Record<SearchLanguage, readonly [string, string]> = {
   ar: ['معدات', 'مشتريات صناعية'],
 };
 
+const EN_PROCUREMENT_EVIDENCE = /\b(?:procurement|purchasing|buyers?|tenders?|rfqs?|rfps?|sourcing|end[- ]users?)\b/iu;
+const INTERNATIONAL_PROCUREMENT_EVIDENCE = /\b(?:procurement|purchasing|buyers?|rfqs?|rfps?|end[- ]users?)\b/iu;
+
+// Positive recognition of explicit buyer procurement, tender or operator-use wording
+// so dispatch never overwrites explicit buyer-side keywords.
+const BUYER_PROCUREMENT_EVIDENCE: Readonly<Record<SearchLanguage, RegExp>> = Object.freeze({
+  en: EN_PROCUREMENT_EVIDENCE,
+  de: /einkauf|beschaffung|ausschreibung|vergabe|eigenbedarf|betreiber/iu,
+  es: /\b(?:compras?|adquisici[oó]n(?:es)?|licitaci[oó]n(?:es)?|comprador(?:es)?)\b/iu,
+  fr: /\b(?:achats?|approvisionnements?|appels?\s+d['’]offres?|acheteurs?|exploitants?)\b/iu,
+  it: /\b(?:acquist[oi]|approvvigionament[oi]|gar[ae]\s+d['’]appalto|appalt[oi]|acquirent[ei])\b/iu,
+  nl: /inkoop|\b(?:inkopers?|aanbesteding(?:en)?)\b/iu,
+  pl: /\b(?:zakup(?:y|[oó]w)?|zam[oó]wieni[ae]|przetarg(?:i|[oó]w)?|nabywc[ay])\b/iu,
+  zh: /采购|招标|自用|求购/u,
+  ms: /\b(?:perolehan|pembelian|tender)\b/iu,
+  id: /\b(?:pengadaan|pembelian|tender)\b/iu,
+  vi: /(?:^|[^\p{L}\p{N}])(?:mua\s+sắm|thu\s+mua|đấu\s+thầu)(?=$|[^\p{L}\p{N}])/iu,
+  th: /จัดซื้อ|จัดจ้าง|ประมูล/u,
+  ja: /調達|購買|入札/u,
+  ko: /구매|조달|입찰/u,
+  pt: /\b(?:compras?|aquisi[cç](?:[aã]o|[oõ]es)|licita[cç](?:[aã]o|[oõ]es)|comprador(?:es)?)\b/iu,
+  tr: /(?:^|[^\p{L}\p{N}])(?:sat[ıi]n\s+alma|ihale(?:ler)?|al[ıi]c[ıi](?:lar)?)(?=$|[^\p{L}\p{N}])/iu,
+  ar: /مشتريات|مناقصة|مناقصات|شراء/u,
+});
+
+export function buyerProcurementRelationTerm(language: SearchLanguage): string {
+  return RELATION_TERMS[language][1];
+}
+
+export function hasBuyerProcurementEvidence(text: string, language: SearchLanguage): boolean {
+  return hasProductTerm(text, [RELATION_TERMS[language][1]]) ||
+    BUYER_PROCUREMENT_EVIDENCE[language].test(text) ||
+    (language !== 'en' && INTERNATIONAL_PROCUREMENT_EVIDENCE.test(text));
+}
+
 function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applications: string[]): string[] {
   const language = searchLanguageFor(query);
   const [equipment, procurement] = RELATION_TERMS[language];
@@ -174,7 +209,15 @@ const WHOLESALE_TERMS: Record<SearchLanguage, string> = {
 export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): string | undefined {
   const language = searchLanguageFor(query);
   const intent = readProductIntent(query.filters);
-  const product = searchableTerms(intent.confirmed_products, language)[0] ?? productSearchAnchors(query)[0];
+  const categories = query.filters.search_product_language === language
+    ? productCategorySearchTerms(query)
+    : [];
+  const confirmed = searchableTerms(intent.confirmed_products, language)[0];
+  const product =
+    language !== 'en' && language !== 'zh' && categories.length > 0 &&
+    (!confirmed || (!/\d/u.test(confirmed) && !hasProductTerm(confirmed, categories)))
+      ? categories[0]
+      : confirmed ?? productSearchAnchors(query)[0];
   if (!product) return undefined;
   const role = query.filters.trade_side;
   const term = role === 'installer' ? INSTALLER_SEARCH_TERMS[language] ?? 'installer'
