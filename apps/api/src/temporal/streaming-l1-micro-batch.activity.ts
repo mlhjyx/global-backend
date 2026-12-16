@@ -1,3 +1,4 @@
+import { checkL1Policy } from './l1-policy-read';
 import { observationDomain, observeAcquisitionCall, recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { StreamingQuickJudgeQueue } from '../discovery/streaming/streaming-quick-judge-queue';
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
@@ -408,12 +409,10 @@ async function extractSingleCompanyForMicroBatch(params: {
   } = params;
   let { company, isImportedBuyer } = params;
   deps.throwIfCancelled();
-  const authorizeExternalAction = async () => {
-    const allowed = await deps.prisma.withWorkspace(workspaceId, (tx) =>
-      companyMayUseExternalProcessing(tx, workspaceId, company.id));
-    params.admissionSignal.throwIfAborted();
-    return allowed;
-  };
+  const authorizeExternalAction = () => checkL1Policy(
+    deps.prisma, workspaceId, params.admissionSignal,
+    tx => companyMayUseExternalProcessing(tx, workspaceId, company.id),
+  );
 
   const stages = new L1Stages(timeoutMs, deps.cancellation);
   const releaseFetch = await stages.measure('permit', () =>
@@ -1073,7 +1072,7 @@ export async function processStreamingL1MicroBatchHelper(
       const sameDomainBranch = root !== null &&
         [...loaded.runDomains.get(root) ?? []].some(host => host !== effectiveDomain);
       const priority = hints.priority || sameDomainBranch;
-      const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+      const authorizeBuyerRead = () => checkL1Policy(deps.prisma, args.workspaceId, admission, async tx =>
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: { in: allowedRunStatuses } } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       const targets = targetCountryCodes(icp.targetMarkets);
@@ -1139,12 +1138,8 @@ export async function processStreamingL1MicroBatchHelper(
         runId: args.runId,
         icp,
         signal: deps.cancellation,
-        authorizeCompanies: async (ids) => {
-          const allowed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
-            (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length);
-          admission.throwIfAborted();
-          return allowed;
-        },
+        authorizeCompanies: ids => checkL1Policy(deps.prisma, args.workspaceId, admission, async tx =>
+          (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
         candidates: [fitCandidate],
         cache: deps.fitCache,
         streaming: {
