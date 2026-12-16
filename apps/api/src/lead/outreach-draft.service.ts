@@ -1,3 +1,4 @@
+import { PROFILE_PRODUCT_CLAIM_RE } from '../icp/product-selection-scope';
 import { randomUUID } from 'node:crypto';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
@@ -369,7 +370,13 @@ export class OutreachDraftService {
       offeringIds: scoped.offerings.map(item => item.id), purpose: 'email',
     }, true, tx);
     const byId = new Map(eligible.facts.map(fact => [fact.id, fact]));
+    // The profile creates one capability per catalog product without an offering ID.
+    // Preserve the frozen selection for those declarations and keep general company facts.
+    const scopedIds = new Set(scoped.claims.map(claim => claim.id));
     const claims = input.claims.filter(claim => {
+      if (scoped.isExplicitScope && PROFILE_PRODUCT_CLAIM_RE.test(claim.statement.trim()) && !scopedIds.has(claim.id)) {
+        return false;
+      }
       const fact = byId.get(claim.id);
       return fact && fact.statement === claim.statement && fact.version === claim.version;
     }).map(({ id, type, statement }) => ({ id, type, statement }));
