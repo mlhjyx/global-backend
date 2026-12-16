@@ -126,15 +126,21 @@ jobs:
 
       - name: oasdiff breaking
         if: ${{ !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
+        shell: bash
         env:
           OASDIFF_INTERNAL: "1"
-        with:
-          base: openapi-diff/base.json
-          revision: packages/contracts/openapi/openapi.json
-          fail-on: ERR
-          allow-external-refs: "false"
-          review: "false"
+        run: |
+          set -euo pipefail
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/oasdiff.XXXXXXXX")
+          trap 'rm -rf -- "$tool_dir"' EXIT
+          archive="$tool_dir/oasdiff.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 90 --retry 3 --output "$archive" \
+            https://github.com/oasdiff/oasdiff/releases/download/v1.32.1/oasdiff_1.32.1_linux_amd64.tar.gz
+          echo "7c8939fc49b75ee11fec66a5b83b37a2fca6aee109fed85013b1ba2ac2a1ee7f  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" --no-same-owner -C "$tool_dir" oasdiff
+          "$tool_dir/oasdiff" breaking openapi-diff/base.json packages/contracts/openapi/openapi.json \
+            --allow-external-refs=false --composed=false --open=false --fail-on ERR --format githubactions --template=
 
   database:
     name: Database checks
