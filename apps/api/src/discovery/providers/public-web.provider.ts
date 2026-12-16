@@ -15,6 +15,7 @@ import { isGooglePlacesNonCompanyDomain } from './google-places-grid';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
+import { buyerProcurementRelationTerm, hasBuyerProcurementEvidence } from '../buyer-segments';
 import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
 import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
@@ -144,10 +145,12 @@ import {
   isForeignCountryDomain,
   partitionSearchTerms,
   filtersForSearchMarket, planMarketSearches, resolveSearchMarkets, searchMarketContextEnabled,
+  type SearchLanguage,
   type SearchMarket,
   searchCountryName,
   searchLanguageFor,
   searchableTerms,
+  targetCountryCodes,
   targetCountryTlds,
   tradeRoleFor,
   tradeRoleTerms,
@@ -2448,6 +2451,119 @@ function hasSupplementarySeedDiscovery(query: CompanyDiscoveryQuery): boolean {
   return list.some((item) => typeof item === 'string' && item.trim().length > 0);
 }
 
+const NON_SPACE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+
+function normalizeBareTerm(term: string): string {
+  return term
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function bareProductStem(term: string): string {
+  return term.replace(/(?:en|es|[ens])$/u, (suffix) => (term.length - suffix.length >= 3 ? '' : suffix));
+}
+
+function isBareProductQuery(
+  term: string,
+  bareProductTerms: readonly string[],
+  countryNames: readonly string[],
+  countryIsoCodes: readonly string[],
+): boolean {
+  let stripped = normalizeBareTerm(term);
+  if (!stripped) return true;
+  for (const rawName of countryNames) {
+    const name = normalizeBareTerm(rawName);
+    if (!name) continue;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    stripped = ` ${stripped} `.replace(new RegExp(` ${escaped} `, 'gu'), ' ').trim();
+    if (NON_SPACE_SCRIPT.test(name)) {
+      if (stripped.endsWith(name)) stripped = stripped.slice(0, -name.length).trim();
+      if (stripped.startsWith(name)) stripped = stripped.slice(name.length).trim();
+    }
+  }
+  for (const rawCode of countryIsoCodes) {
+    const code = normalizeBareTerm(rawCode);
+    if (code.length !== 2) continue;
+    if (stripped.endsWith(` ${code}`)) stripped = stripped.slice(0, -(code.length + 1)).trim();
+    if (stripped.startsWith(`${code} `)) stripped = stripped.slice(code.length + 1).trim();
+    if (stripped === code) stripped = '';
+  }
+  if (!stripped) return true;
+  const stem = bareProductStem(stripped);
+  return bareProductTerms.some((product) => {
+    const normalizedProduct = normalizeBareTerm(product);
+    return normalizedProduct.length > 0 && (normalizedProduct === stripped || bareProductStem(normalizedProduct) === stem);
+  });
+}
+
+function buildFactoryDirectQueries(input: {
+  keywords: readonly string[];
+  language: SearchLanguage;
+  localProducts: readonly string[];
+  bareProductTerms: readonly string[];
+  countryNames: readonly string[];
+  countryIsoCodes: readonly string[];
+  fallbackProducts: readonly string[];
+}): string[] {
+  const { keywords, language, localProducts, bareProductTerms, countryNames, countryIsoCodes, fallbackProducts } = input;
+  const dedupedKeywords = keywords.filter((kw, index, list) =>
+    list.findIndex((other) => other.toLowerCase() === kw.toLowerCase()) === index,
+  );
+  // Never create a second search for a single application keyword or product.
+  const slots = Math.min(2, dedupedKeywords.length || fallbackProducts.length);
+  const procurementTerm = buyerProcurementRelationTerm(language);
+  const indexed = dedupedKeywords.map((term, index) => ({
+    term,
+    index,
+    isBuyer: hasBuyerProcurementEvidence(term, language),
+    isBare: isBareProductQuery(term, bareProductTerms, countryNames, countryIsoCodes),
+  }));
+  const buyerKeywords = indexed.filter((item) => item.isBuyer);
+  const appKeywords = indexed.filter((item) => !item.isBuyer && !item.isBare);
+  const chosenApp = appKeywords.find((item) => item.term.split(/\s+/u).length <= 8) ?? appKeywords[0];
+  const makeBuyerQuery = (product: string): string =>
+    hasBuyerProcurementEvidence(product, language) ? product : `${product} ${procurementTerm}`;
+
+  // Protect explicit keywords when both an application query and a buyer procurement/self-use query exist.
+  if (indexed[0]?.isBuyer && indexed[1]?.isBuyer) return dedupedKeywords.slice(0, 2);
+  if (chosenApp && buyerKeywords.length > 0) {
+    const chosenBuyer = buyerKeywords[0]!;
+    // When both slots describe the same end-use in long form, keep the
+    // explicit buyer intent and use the other slot for a short local query.
+    const localProduct = localProducts[0];
+    if (localProduct && chosenApp.term.split(/\s+/u).length > 6 &&
+        !hasProductTerm(chosenBuyer.term, [procurementTerm])) {
+      return [chosenBuyer.term, makeBuyerQuery(localProduct)];
+    }
+    return chosenApp.index < chosenBuyer.index
+      ? [chosenApp.term, chosenBuyer.term]
+      : [chosenBuyer.term, chosenApp.term];
+  }
+  // Avoid two synonymous long application sentences that predominantly recall competing sellers:
+  // retain one concrete application query and pair it with a local-product + buyer-procurement query.
+  if (chosenApp) {
+    const localProduct = localProducts[0];
+    return localProduct ? [chosenApp.term, makeBuyerQuery(localProduct)].slice(0, slots) : dedupedKeywords.slice(0, slots);
+  }
+  if (buyerKeywords.length >= 2) {
+    return buyerKeywords.slice(0, 2).map((item) => item.term);
+  }
+  if (buyerKeywords.length === 1) {
+    const firstBuyer = buyerKeywords[0]!;
+    if (dedupedKeywords.length >= 2) {
+      const secondProduct = localProducts.find((product) => !hasProductTerm(firstBuyer.term, [product]));
+      if (secondProduct) return [firstBuyer.term, makeBuyerQuery(secondProduct)];
+    }
+    return [firstBuyer.term];
+  }
+  if (localProducts.length > 0) {
+    return localProducts.slice(0, slots).map(makeBuyerQuery);
+  }
+  return (dedupedKeywords.length ? dedupedKeywords : fallbackProducts).slice(0, 2);
+}
+
 /**
  * 从计划查询构造 ≤3 条搜索串（G3 §4.3）：品类词 × 目标国语言的贸易角色词
  * （分销商 ICP → Großhandel/Händler/Vertrieb）；角色未知时只用品类词，不再硬加
@@ -2473,13 +2589,13 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const applicationSearch = f.buyer_segment === 'application_channel' && anchors.length > 0;
   const channelSearch = applicationSearch || (category && f.buyer_segment === 'product_channel');
   const productNames = new Set(anchors.map((term) => term.toLowerCase()));
-  const keywords = searchableTerms(query.keywords ?? [], language)
+  const allKeywords = searchableTerms(query.keywords ?? [], language)
     .filter((term) => !channelSearch || (
       term.split(/\s+/u).length <= 6 &&
       existingRoles.filter((roleTerm) => hasProductTerm(term, [roleTerm])).length <= 1
     ))
-    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()))
-    .slice(0, 3);
+    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()));
+  const keywords = allKeywords.slice(0, 3);
   const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
@@ -2498,10 +2614,13 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   if (!terms.length) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
   const scenario = readBuyerProcurementScenario(f);
-  const country = category ? searchCountryName(query) : undefined;
+  const resolvedCountry = searchCountryName(query);
+  const country = category ? resolvedCountry : undefined;
   const countryTerm = country === 'United Kingdom' ? 'UK' : country;
   const scopedScenario = f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
     scenario === 'factory_direct' || scenario === 'equipment_integration';
+  const factoryDirectSearch = scenario === 'factory_direct' ||
+    (f.buyer_segment === 'end_user' && String(f.trade_side ?? '').trim().toLowerCase() !== 'developer');
   const categoryKey = (term: string) => term.normalize('NFKC').toLowerCase().replace(/s$/u, '');
   const categorySet = new Set(categories.map(categoryKey));
   const confirmedNames = searchableTerms(readProductIntent(f).confirmed_products, language);
@@ -2513,12 +2632,50 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const variedTerms = !scopedScenario && categories.length >= 2
     ? [...categories.slice(0, 2), ...(specific ? [specific] : [])]
     : [];
+  const searchableProducts = factoryDirectSearch ? searchableTerms(products, language) : [];
+  const localProducts = categories.length > 0
+    ? categories
+    : searchableProducts.filter((term) =>
+        !allKeywords.length ||
+        language === 'en' ||
+        language === 'zh' ||
+        language === 'ja' ||
+        language === 'ko' ||
+        confirmedNames.length === 0 ||
+        allKeywords.some((kw) => hasProductTerm(kw, [term])),
+      );
+  const rawCountryValues = arr(f.country).map((v) => v.trim()).filter(Boolean);
+  const countryNames = [
+    ...(resolvedCountry ? [resolvedCountry] : []),
+    ...(resolvedCountry === 'United Kingdom' ? ['UK'] : []),
+    ...searchableTerms(rawCountryValues, language).filter((v) => v.length > 2),
+  ];
+  const countryIsoCodes = [
+    ...targetCountryCodes(query),
+    ...rawCountryValues.filter((v) => /^[a-z]{2}$/iu.test(v)),
+  ];
+  const bareProductTerms = [
+    ...categories,
+    ...anchors,
+    ...confirmedNames,
+    ...searchableTerms(arr(f.product), language),
+  ];
   const baseQueries = (
     variedTerms.length
       ? variedTerms.map((term, index) => {
           // Adjacent and direct channels share product names but need different searches.
           const roleTerm = roleTerms[(index + Number(applicationSearch)) % roleTerms.length];
           return roleTerm && !hasProductTerm(term, existingRoles) ? `${term} ${roleTerm}` : term;
+        })
+      : factoryDirectSearch
+      ? buildFactoryDirectQueries({
+          keywords: allKeywords,
+          language,
+          localProducts,
+          bareProductTerms,
+          countryNames,
+          countryIsoCodes,
+          fallbackProducts: products,
         })
       : scopedScenario
       ? (keywords.length ? keywords : products).slice(0, 2)
