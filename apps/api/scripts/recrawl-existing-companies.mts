@@ -48,7 +48,6 @@ import {
   isWebOriginDueForBlockedRetry,
   readCompanyWebOrigins,
 } from '../src/discovery/web-origin';
-import { createWorkspaceBudgetStore } from '../src/execution-budget/legacy-execution-budget-mode';
 import {
   closeRedisRateLimitRuntime,
   rateLimitStoreFromEnvironment,
@@ -505,7 +504,7 @@ export async function runRecrawlCli(
     }
     const targets = await resolveTargets(args, appPrisma, opsPrisma);
     if (!args.dryRun && targets.length) assertPiiKeyConfigured();
-    const budgetStore = createWorkspaceBudgetStore();
+
     if (overrides?.gateway) {
       gateway = overrides.gateway;
     } else {
@@ -515,14 +514,13 @@ export async function runRecrawlCli(
       gateway = new RouterModelGateway(
         new ModelRouter(providerRegistry),
         new AiTraceSink(appPrisma),
-        budgetStore,
       );
     }
     broker =
       overrides?.broker ??
       buildToolBroker({
         prisma: appPrisma,
-        budgetStore,
+
         limiter: rateLimitStoreFromEnvironment(),
         sourcePolicyReader: sourcePolicyReaderFrom(appPrisma),
       });
@@ -531,7 +529,6 @@ export async function runRecrawlCli(
       appPrisma,
       gateway,
       broker,
-      budgetStore,
       ...(overrides?.createProviders ? { createProviders: overrides.createProviders } : {}),
       attachProcessSignals: true,
       onCompanySettled: (res, done, total) => {

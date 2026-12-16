@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -11,11 +11,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { judgeContractMode } from '../discovery/fit-judge-v2';
 import { selectRejudgeCandidates } from '../discovery/judgment/rejudge-candidates';
 import { planRejudgeBatches, RejudgePlanError } from '../discovery/judgment/rejudge-plan';
+import { icpRejudgeIdentity } from '../execution-limits/operation-identity';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import {
-  normalizeIcpRejudgeBudgetBody,
+  normalizeIcpRejudgeBody,
   type IcpRejudgeHttpRequestBody,
-} from '../execution-budget/icp-rejudge-budget-request';
+} from '../icp/icp-rejudge-request';
 import {
   toPlainRejudgeRequestBody,
   type RejudgeIcpLeadsDto,
@@ -51,11 +52,28 @@ export class IcpRejudgeService {
       });
     }
 
-    const normalized = normalizeIcpRejudgeBudgetBody(
-      toPlainRejudgeRequestBody(body),
-      badRequest,
-    );
-    const candidates = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const request = toPlainRejudgeRequestBody(body);
+    const normalized = normalizeIcpRejudgeBody(request, badRequest);
+    const { requestSha256 } = icpRejudgeIdentity(icpId.toLowerCase(), request);
+    const identity = {
+      workspaceId: ctx.workspaceId,
+      endpoint: 'POST /icps/:icpId/rejudge',
+      key: createHash('sha256').update(JSON.stringify([icpId.toLowerCase(), normalized.attemptId])).digest('hex'),
+    };
+    const readReceipt = async (tx: Prisma.TransactionClient) => {
+      const prior = await tx.idempotencyKey.findUnique({
+        where: { workspaceId_endpoint_key: identity },
+        select: { requestHash: true, response: true },
+      });
+      if (!prior) return null;
+      if (prior.requestHash !== requestSha256) {
+        throw new ConflictException({
+          error: { code: 'IDEMPOTENCY_CONFLICT', message: 'attemptId already used for a different rejudge request' },
+        });
+      }
+      return prior.response as unknown as RejudgeIcpLeadsResponseDto;
+    };
+    const selection = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
         select: { id: true, status: true },
@@ -73,7 +91,10 @@ export class IcpRejudgeService {
           },
         });
       }
-      return selectRejudgeCandidates(tx, {
+      // A retry may arrive after the original request has already converged.
+      const receipt = await readReceipt(tx);
+      if (receipt) return { receipt, candidates: [] };
+      const candidates = await selectRejudgeCandidates(tx, {
         workspaceId: ctx.workspaceId,
         icpId,
         companyIds: normalized.companyIds,
@@ -81,8 +102,11 @@ export class IcpRejudgeService {
         refreshCorroboration: normalized.refreshCorroboration,
         includeFresh: normalized.includeFresh,
       });
+      // The winner may have committed and its worker finished between these reads.
+      return { candidates, receipt: candidates.length ? null : await readReceipt(tx) };
     });
-
+    if (selection.receipt) return selection.receipt;
+    const { candidates } = selection;
     if (candidates.length === 0) {
       throw new ConflictException({
         error: {
@@ -113,8 +137,19 @@ export class IcpRejudgeService {
       companyIds: batch.candidates.map((candidate) => candidate.canonicalCompanyId),
     }));
 
-    // Stage 2: bind the request and write LeadRejudgeRequested atomically.
-    await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const response = {
+      rejudgeId,
+      icpId,
+      status: 'ACCEPTED' as const,
+      candidateCount: plan.totalCandidates,
+      batchCount: plan.batches.length,
+      estimatedCostMicros: plan.estimatedCostMicros.toString(),
+      refreshCorroboration: normalized.refreshCorroboration,
+      refreshWebsiteProfile: normalized.refreshWebsiteProfile,
+    };
+
+    // Competing requests must win the same unique receipt before publishing an event.
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
         select: { id: true, status: true },
@@ -131,6 +166,15 @@ export class IcpRejudgeService {
             message: `icp is ${icp.status}; rejudge requires ACTIVE`,
           },
         });
+      }
+      const saved = await tx.idempotencyKey.createMany({
+        data: [{ ...identity, requestHash: requestSha256, response }],
+        skipDuplicates: true,
+      });
+      if (!saved.count) {
+        const prior = await readReceipt(tx);
+        if (!prior) throw new Error('REJUDGE_RECEIPT_UNAVAILABLE');
+        return prior;
       }
       await tx.outboxEvent.create({
         data: {
@@ -149,17 +193,7 @@ export class IcpRejudgeService {
           } as unknown as Prisma.InputJsonValue,
         },
       });
+      return response;
     });
-
-    return {
-      rejudgeId,
-      icpId,
-      status: 'ACCEPTED',
-      candidateCount: plan.totalCandidates,
-      batchCount: plan.batches.length,
-      estimatedCostMicros: plan.estimatedCostMicros.toString(),
-      refreshCorroboration: normalized.refreshCorroboration,
-      refreshWebsiteProfile: normalized.refreshWebsiteProfile,
-    };
   }
 }

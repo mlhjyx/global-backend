@@ -1,3 +1,4 @@
+import { isWebsiteClaimType, requiresTypeReview } from './website-claim-types';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { ClaimStatus } from '@prisma/client';
@@ -21,6 +22,7 @@ import { DEEP_UNDERSTANDING_SUPERSEDED_METHOD } from '../company/understanding-s
 type ClaimTarget = 'APPROVED' | 'REVOKED';
 
 interface LockedClaimForTransition {
+  sourceType: string | null;
   id: string;
   workspaceId: string;
   companyId: string;
@@ -105,7 +107,7 @@ export class ClaimService {
               }),
         },
         orderBy: { createdAt: 'desc' },
-        include: { evidence: true }, // 溯源：来源 URL + 原文片段
+        include: { evidence: true, source: { select: { type: true } } },
       });
       const references = await tx.claimDocumentEvidence.findMany({
         where: { workspaceId: ctx.workspaceId, claimId: { in: claims.map((claim) => claim.id) } },
@@ -161,7 +163,9 @@ export class ClaimService {
         ]),
       );
       const out: Array<
-        Omit<(typeof claims)[number], 'statement'> & {
+        Omit<(typeof claims)[number], 'statement' | 'source'> & {
+          requiresTypeReview?: boolean;
+          originalWebsiteType?: string;
           statement: string | null;
           documentSource: ClaimDocumentSourceState | null;
         }
@@ -169,7 +173,15 @@ export class ClaimService {
       for (const claim of claims) {
         const reference = byClaim.get(claim.id);
         if (!reference) {
-          out.push({ ...claim, documentSource: null });
+          const { source, ...row } = claim;
+          const proof = row.verificationProof;
+          out.push({
+            ...row,
+            documentSource: null,
+            requiresTypeReview: requiresTypeReview(source?.type, row.type),
+            ...(source?.type === 'website' && proof && typeof proof === 'object' && !Array.isArray(proof) &&
+              typeof proof.originalWebsiteType === 'string' ? { originalWebsiteType: proof.originalWebsiteType } : {}),
+          });
           continue;
         }
         const expiredDoc =
@@ -410,7 +422,7 @@ export class ClaimService {
     claimId: string,
     target: ClaimTarget,
     expectedVersion?: number,
-    options?: { visualReviewConfirmed?: boolean },
+    options?: { visualReviewConfirmed?: boolean; reviewedType?: string },
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const existing = await tx.claim.findFirst({
@@ -459,6 +471,8 @@ export class ClaimService {
           c."workspace_id" AS "workspaceId",
           c."company_id" AS "companyId",
           c."source_id" AS "sourceId",
+          (SELECT k.type FROM knowledge_source k
+           WHERE k.id=c.source_id AND k.workspace_id=c.workspace_id AND k.company_id=c.company_id) AS "sourceType",
           c."origin_key" AS "originKey",
           c."fact_key" AS "factKey",
           c."type",
@@ -517,7 +531,22 @@ export class ClaimService {
       const verificationMethod = 'human_review' as const;
       let documentDependency: { referenceId: string; bindingHash: string } | null = null;
       let verificationProof: unknown;
+      let approvedType = claim.type;
       if (target === 'APPROVED') {
+        if (requiresTypeReview(claim.sourceType, claim.type)) {
+          if (expectedVersion == null || !isWebsiteClaimType(options?.reviewedType) || documentClaim ||
+              claim.factKey !== null || claim.originKey !== null) {
+            throw new ConflictException({ error: {
+              code: 'WEBSITE_CLAIM_TYPE_REVIEW_REQUIRED',
+              message: 'Review the original evidence and select a registered website fact type.',
+            } });
+          }
+          approvedType = options.reviewedType;
+        } else if (options?.reviewedType !== undefined) {
+          throw new BadRequestException({ error: {
+            code: 'CLAIM_TYPE_CHANGE_NOT_ALLOWED', message: 'Only unclassified website facts can be classified.',
+          } });
+        }
         if (claim.type === 'manual_spot_check') {
           throw new BadRequestException({
             error: {
@@ -572,11 +601,14 @@ export class ClaimService {
               });
             }
           }
-          verificationProof = buildClaimApprovalProof(claim, nextVersion, {
-            verifiedBy: ctx.userId,
-            verifiedAt,
-            verificationMethod,
-          });
+          verificationProof = {
+            ...buildClaimApprovalProof({ ...claim, type: approvedType }, nextVersion, {
+              verifiedBy: ctx.userId,
+              verifiedAt,
+              verificationMethod,
+            }),
+            ...(approvedType === claim.type ? {} : { originalWebsiteType: claim.type }),
+          };
         }
       }
       const transition = await tx.claim.updateMany({
@@ -584,6 +616,7 @@ export class ClaimService {
         data: target === 'APPROVED'
           ? {
               status: target,
+              type: approvedType,
               version: { increment: 1 },
               verifiedBy: ctx.userId,
               verifiedAt,
@@ -609,7 +642,7 @@ export class ClaimService {
             payload: {
               companyId: claim.companyId,
               factKey: claim.factKey,
-              type: claim.type,
+              type: approvedType,
               ...(documentDependency === null
                 ? {}
                 : { documentReferenceId: documentDependency.referenceId, documentBindingHash: documentDependency.bindingHash }),

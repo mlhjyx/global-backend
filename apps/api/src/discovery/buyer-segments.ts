@@ -3,6 +3,8 @@ import type { PlanQueryShape } from './icp-to-cpv';
 import { hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, tradeRoleTerms, type SearchLanguage } from './search-localization';
 
+export { addConfirmedBuyerScenarioDrafts as addNeutralScenarioDrafts } from './buyer-procurement-scenarios';
+
 export const SEGMENT_EVIDENCE = {
   product_channel: '同品类渠道：官网显示经销、批发或代理目标产品。',
   application_channel: '应用行业渠道：官网显示设备商把目标产品作为配件、选件或配套商品出售，或明确列出随设备供货的目标产品。只有同一应用行业、使用或维修该产品不足以通过。',
@@ -15,34 +17,69 @@ export function buyerSegment(value: unknown): BuyerSegment | undefined {
   return typeof value === 'string' && Object.hasOwn(SEGMENT_EVIDENCE, value) ? value as BuyerSegment : undefined;
 }
 
-export function segmentsForSelectedRoles(roles: readonly string[]): BuyerSegment[] {
-  const segments = new Set<BuyerSegment>();
-  for (const raw of roles) {
-    // The six UI choices share the existing evidence categories. Keep the exact
-    // role for query wording below, even when two roles share one category.
-    switch (raw.trim().toLowerCase()) {
-      case 'epc': segments.add('oem_integrator'); continue;
-      case 'installer': segments.add('product_channel'); continue;
-      case 'developer':
-      case 'factory_direct': segments.add('end_user'); continue;
-    }
-    const role = raw.replace(/[_-]/gu, ' ');
-    if (/\b(?:distributors?|resellers?|dealers?|wholesalers?|agents?|importers?)\b|分销|经销|代理|批发|进口商/iu.test(role)) {
-      segments.add('product_channel');
-      segments.add('application_channel');
-    }
-    if (/\b(?:oems?|integrators?|manufacturers?)\b|整机厂|设备制造商|制造商|集成商|配套厂/iu.test(role)) segments.add('oem_integrator');
-    if (/\bend[ _-]?(?:users?|customers?)\b|终端用户|终端客户|终端工厂/iu.test(role)) segments.add('end_user');
+// These are search routes, not proof of a company's purchasing role. Match complete
+// expressions only: a substring such as "非经销商" must never select a distributor.
+const ROLE_ROUTES = {
+  distributor: ['product_channel', 'application_channel'],
+  wholesaler: ['product_channel', 'application_channel'],
+  installer: ['product_channel'],
+  epc: ['oem_integrator'],
+  oem: ['oem_integrator'],
+  developer: ['end_user'],
+  factory_direct: ['end_user'],
+} as const satisfies Record<string, readonly BuyerSegment[]>;
+type SearchRole = keyof typeof ROLE_ROUTES;
+
+const ROLE_ALIASES = new Map<string, SearchRole>();
+function registerRole(role: SearchRole, ...aliases: string[]) {
+  for (const name of [role, ...aliases]) ROLE_ALIASES.set(name, role);
+}
+registerRole('distributor', 'distributors', 'reseller', 'resellers', 'dealer', 'dealers',
+  'importer', 'importers', '分销', '分销商', '经销', '经销商', '代理商', '进口商');
+registerRole('wholesaler', 'wholesalers', '批发', '批发商');
+registerRole('installer', 'installers', '安装商');
+registerRole('epc', 'epc_integrator', 'epc_集成', '工程总包', '工程总包商');
+registerRole('oem', 'oems', 'oem_buyer', 'oem_integrator', 'system_integrator', 'integrator',
+  'integrators', '整机厂', '设备配套', '系统集成商', '集成商', '配套厂');
+registerRole('developer', '项目开发商');
+registerRole('factory_direct', 'end_buyer', 'end_user_factory', 'end_user', 'end_users',
+  'end_customer', 'end_customers', '终端客户', '终端用户', '终端工厂', '工厂直采');
+
+function roleValues(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : [value];
+  return list.filter((item): item is string => typeof item === 'string' && !!item.trim());
+}
+
+function resolveRoles(values: readonly string[]) {
+  const roles = new Set<SearchRole>();
+  const unresolved = new Set<string>();
+  for (const raw of values) {
+    const text = raw.normalize('NFKC').trim().toLowerCase();
+    const parts = text.split('+').map(part => ROLE_ALIASES.get(part.trim().replace(/[\s-]+/gu, '_')));
+    // A mixed phrase containing a negation or an unknown term needs human review.
+    if (!parts.every((part): part is SearchRole => part !== undefined)) unresolved.add(text);
+    else for (const part of parts) roles.add(part);
   }
-  return [...segments];
+  const segments = [...new Set<BuyerSegment>([...roles].flatMap(role => [...ROLE_ROUTES[role]]))];
+  return { roles: [...roles], segments, unresolved: unresolved.size };
+}
+
+export function segmentsForSelectedRoles(roles: readonly string[]): BuyerSegment[] {
+  return resolveRoles(roles).segments;
+}
+
+function profileRoles(attributes: unknown) {
+  const attrs = attributes as { trade_side?: unknown; buyer_spec?: Record<string, unknown> } | null;
+  const buyer = attrs?.buyer_spec;
+  // A new explicit empty selection means exploration, even if a model inferred a trade side.
+  if (Array.isArray(buyer?.selected_roles)) return resolveRoles(roleValues(buyer.selected_roles));
+  // Historical target_roles mixed in guesses. Use the original trade-side expression instead.
+  const inner = roleValues(buyer?.trade_side);
+  return resolveRoles(inner.length ? inner : roleValues(attrs?.trade_side));
 }
 
 export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
-  const buyer = (attributes as { buyer_spec?: Record<string, unknown> } | null)?.buyer_spec;
-  if (!buyer) return [];
-  if (Array.isArray(buyer.selected_roles)) return segmentsForSelectedRoles(productTerms(buyer.selected_roles));
-  // Older ICPs merged inferred roles into target_roles. Only recover their primary channel role.
-  return segmentsForSelectedRoles(productTerms(buyer.trade_side)).filter(s => s === 'product_channel' || s === 'application_channel');
+  return profileRoles(attributes).segments;
 }
 
 /**
@@ -197,8 +234,6 @@ function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applicati
   return productTerms([specific, ...categories, ...anchors]).slice(0, 8);
 }
 
-const SELECTABLE_ROLES = new Set(['distributor', 'wholesaler', 'installer', 'epc', 'developer', 'factory_direct']);
-
 const WHOLESALE_TERMS: Record<SearchLanguage, string> = {
   en: 'wholesaler', de: 'Großhandel', fr: 'grossiste', es: 'mayorista', it: 'grossista', nl: 'groothandel',
   pl: 'hurtownia', zh: '批发商', ms: 'pemborong', id: 'grosir', vi: 'bán buôn', th: 'ค้าส่ง', ja: '卸売業者',
@@ -232,10 +267,14 @@ export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): str
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
 export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
-  const segments = profileBuyerSegments(attributes);
+  const { segments, roles, unresolved } = profileRoles(attributes);
   const intent = readProductIntent(attributes);
-  const buyer = (attributes as { buyer_spec?: { selected_roles?: unknown } } | null)?.buyer_spec;
-  const roles = productTerms(buyer?.selected_roles).map(role => role.toLowerCase()).filter(role => SELECTABLE_ROLES.has(role));
+  if (unresolved && queries.length) {
+    // Put the explanation on a separate line. The UI folds machine codes into technical details.
+    const [first, ...rest] = queries;
+    const note = `有 ${unresolved} 个买家角色无法分配检索方向，请核对原画像。`;
+    queries = [{ ...first!, rationale: `${first!.rationale}\n${note}` }, ...rest];
+  }
   // prepareBuyerScenarioQueries has already scoped these searches and removed conflicting roles.
   const scenario = readBuyerScenarioFromPlan(queries);
   if (scenario || !segments.length || !intent.confirmed_products.length) {
@@ -243,7 +282,7 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       const routed = withProductIntent(query, intent);
       if (index || !roles.length) return routed;
       const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
-      return { ...routed, rationale: `${query.rationale}\n[buyer_roles] ${reason}：${roles.join(', ')}` };
+      return { ...routed, rationale: `${query.rationale}\n${reason}。\n[buyer_roles] ${roles.join(', ')}` };
     });
   }
   const bySource = new Map<string, number>();
@@ -281,7 +320,7 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
     const text = local.filter(slot => slot.textSource);
     const missing: string[] = [];
     for (const role of roles) {
-      const eligible = segmentsForSelectedRoles([role]);
+      const eligible: readonly BuyerSegment[] = ROLE_ROUTES[role];
       const free = text.filter(slot => !slot.role);
       const slot = free.find(item => item.segment === eligible[0])
         ?? free.find(item => eligible.includes(item.segment))
@@ -295,11 +334,11 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       slot.role = role;
     }
     for (const slot of text) {
-      slot.role ??= roles.find(role => segmentsForSelectedRoles([role]).includes(slot.segment));
+      slot.role ??= roles.find(role => ROLE_ROUTES[role].some(segment => segment === slot.segment));
     }
     if (missing.length) {
       const first = local[0]!;
-      first.query = { ...first.query, rationale: `${first.query.rationale}\n[buyer_roles] 本市场可用文本查询位不足：${missing.join(', ')}` };
+      first.query = { ...first.query, rationale: `${first.query.rationale}\n本市场可用文本查询位不足，部分角色未单独检索。\n[buyer_roles] ${missing.join(', ')}` };
     }
   }
   const totals = Object.fromEntries(segments.map(segment =>
@@ -316,7 +355,7 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       ...(channel ? { installation_channel: true } : {}),
     };
     if (role) {
-      filters.trade_side = role;
+      filters.trade_side = role === 'oem' ? 'OEM' : role;
       for (const key of ['business_model', 'establishment_type', 'role']) delete filters[key];
       // A segment disables the provider's native solar installer and EPC category grid.
       if (query.filters.source_hint === 'google_places' && hasSolarProduct(intent.confirmed_products) &&

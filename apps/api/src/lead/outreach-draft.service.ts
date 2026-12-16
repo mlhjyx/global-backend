@@ -1,13 +1,12 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 import { PROFILE_PRODUCT_CLAIM_RE } from '../icp/product-selection-scope';
 import { randomUUID } from 'node:crypto';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import {
   ConflictException,
-  Inject,
   Injectable,
   NotFoundException,
-  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { type LeadOutreachDraft, Prisma } from '@prisma/client';
@@ -20,12 +19,10 @@ import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service'
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
-import { type BudgetStore, TOOL_BUDGET_STORE, UnavailableBudgetStore } from '../tools/budget-store';
 import {
-  assertFreshExecutionBudgetBinding,
   ExecutionBudgetAuthorityService,
 } from '../execution-budget/execution-budget-authority.service';
-import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
+import { operationIdentity } from '../execution-limits/operation-identity';
 import { executeGrantedModelTask } from '../execution-budget/granted-model-task';
 import {
   applyDomainAckConsumerTransaction,
@@ -107,7 +104,6 @@ export class OutreachDraftService {
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
     private readonly authority: ExecutionBudgetAuthorityService,
-    @Optional() @Inject(TOOL_BUDGET_STORE) private readonly budgetStore?: BudgetStore,
   ) {}
 
   /**
@@ -131,10 +127,10 @@ export class OutreachDraftService {
     }
 
     const requestBody = opts?.attemptId !== undefined ? { attemptId: opts.attemptId } : undefined;
-    const verifiedGrant = await this.authority.verifyWorkspaceGrant({
+    const draftScope = this.authority.prepareDraft({
       compactJws,
       identity: ctx,
-      scope: workspaceExecutionBudgetRequestScope({
+      scope: operationIdentity({
         operation: 'POST /leads/:leadId/outreach-drafts',
         leadId,
         ...(requestBody ? { body: requestBody } : {}),
@@ -172,7 +168,7 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, verifiedGrant, loaded, preparedSeller);
+    const generated = await this.runDraftModel(ctx, draftScope, loaded, preparedSeller);
     const { language, subject, body, bodyZh, usedFacts, model, durableReceipt, translationStatus } = generated;
     const draftId = durableReceipt
       ? domainAggregateIdForReceipt(durableReceipt, PRODUCER_ID)
@@ -258,17 +254,17 @@ export class OutreachDraftService {
     const operation = opts?.operation ?? 'POST /leads/:leadId/outreach-drafts/preview';
     const scope =
       operation === 'POST /leads/:leadId/outreach-drafts'
-        ? workspaceExecutionBudgetRequestScope({
+        ? operationIdentity({
             operation: 'POST /leads/:leadId/outreach-drafts',
             leadId,
             body: { preview: true, ...(opts?.attemptId !== undefined ? { attemptId: opts.attemptId } : {}) },
           })
-        : workspaceExecutionBudgetRequestScope({
+        : operationIdentity({
             operation: 'POST /leads/:leadId/outreach-drafts/preview',
             leadId,
             ...(opts?.attemptId !== undefined ? { body: { attemptId: opts.attemptId } } : {}),
           });
-    const verifiedGrant = await this.authority.verifyWorkspaceGrant({
+    const draftScope = this.authority.prepareDraft({
       compactJws,
       identity: ctx,
       scope,
@@ -292,7 +288,7 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, verifiedGrant, loaded, preparedSeller);
+    const generated = await this.runDraftModel(ctx, draftScope, loaded, preparedSeller);
     return Object.freeze({
       id: randomUUID(),
       leadId,
@@ -320,6 +316,7 @@ export class OutreachDraftService {
           where: {
             companyId,
             status: 'APPROVED',
+            AND: eligibleWebsiteType(),
             OR: [{ validUntil: null }, { validUntil: { gt: now } }],
             documentClaimEvidence: { none: {} },
           },
@@ -489,12 +486,11 @@ export class OutreachDraftService {
 
   private async runDraftModel(
     ctx: RequestContext,
-    verifiedGrant: Awaited<ReturnType<ExecutionBudgetAuthorityService['verifyWorkspaceGrant']>>,
+    draftScope: ReturnType<ExecutionBudgetAuthorityService['prepareDraft']>,
     loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
     preparedSeller: ReturnType<typeof formatScopedSellerFacts>,
   ) {
-    const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
-    assertFreshExecutionBudgetBinding(binding);
+    const binding = this.authority.bindDraft(draftScope);
     const { lead, seller, buyer } = loaded;
     const buyerFacts = buyerOutreachFacts(buyer!);
     const facts: OutreachFact[] = [
@@ -510,9 +506,7 @@ export class OutreachDraftService {
     }
 
     const result = await executeGrantedModelTask<OutreachModelOutput>({
-      budgetStore:
-        this.budgetStore ??
-        new UnavailableBudgetStore('Outreach draft generation requires an authoritative BudgetStore'),
+      workspaceId: ctx.workspaceId,
       binding,
       durableResultSchema: DURABLE_RESULT_SCHEMA,
       execute: (budgetContext) =>

@@ -1,10 +1,13 @@
 {
   "schemaVersion": "metric-sources/v1",
-  "asOf": "2026-11-09",
+  "asOf": "2026-12-17",
   "notes": [
     "指标公式只能引用本文件登记的数据源（表/事件/视图）；metrics:lint 对未登记来源判 SOURCE_UNKNOWN。",
-    "existing = 引擎库现有表（global_dev，只读可查）；planned = ch01 拟定新增（PR-02/10/13 等）；saas = gain-saas 库。",
-    "ACTIVE 指标只允许引用 existing；引用 planned/saas 的指标必须是 DRAFT（P4 接线或表落地后再转 ACTIVE）。"
+    "existing = 引擎库现有表；planned = ch01 拟定新增（PR-02/10/13 等）；saas = gain-saas 库；retired = 曾存在、已被迁移删除的表，任何指标（含 DRAFT）不得引用。",
+    "ACTIVE 指标只允许引用 existing；引用 planned/saas 的指标必须是 DRAFT（P4 接线或表落地后再转 ACTIVE）。",
+    "级别以 packages/db/prisma/migrations 依序回放后的现存表为准：existing 必须现存，planned/retired/saas 不得是引擎现存表；metrics:lint 自动比对（SOURCE_EXISTING_NOT_IN_DB 等）。saas 级别可加 --saas-schema 指向 gain-saas 的 schema.prisma 核对。",
+    "2026-12-17：metric_observation、metric_rollup_daily、contact_point_verification_event 已由迁移落表，转 existing；suppression_record、outreach_global_suppression 是引擎库表（gain-saas 无同名表），转 existing；tool_budget_operation 已由 20261202044000_retire_legacy_tool_budget 删除，转 retired。",
+    "contact_cost_input 仅为 T2-010 待接入来源标识，未建表、未取数。"
   ],
   "sources": {
     "existing": [
@@ -20,12 +23,16 @@
       "discovery_company_job",
       "run_event",
       "outbox_event",
-      "tool_budget_operation",
       "icp_backtest",
       "run_shadow_diff",
       "lead_decision",
       "lead_outcome",
-      "icp_feedback"
+      "icp_feedback",
+      "metric_observation",
+      "metric_rollup_daily",
+      "contact_point_verification_event",
+      "suppression_record",
+      "outreach_global_suppression"
     ],
     "planned": [
       "frame_registry",
@@ -33,16 +40,15 @@
       "cr_estimate",
       "golden_label",
       "golden_eval_run",
-      "metric_observation",
-      "metric_rollup_daily",
-      "contact_point_verification_event"
+      "contact_cost_input"
     ],
     "saas": [
       "outreach_send",
       "outreach_reply",
-      "cost_ledger",
-      "suppression_record",
-      "outreach_global_suppression"
+      "cost_ledger"
+    ],
+    "retired": [
+      "tool_budget_operation"
     ]
   }
 }

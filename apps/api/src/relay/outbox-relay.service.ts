@@ -1,3 +1,4 @@
+import { resolveRuntimeMode } from '../runtime/runtime-environment';
 import { attestDiscoveryOutboxCommand, NonRetryableOutboxCommandError, readCustomerOutboxPayload } from './discovery-run-command';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { dispatchRejudgeCommand } from './rejudge-command';
@@ -617,8 +618,8 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       const parsed = new URL(url);
       return (
         parsed.protocol === "https:" ||
-        parsed.hostname === "localhost" ||
-        parsed.hostname === "127.0.0.1"
+        (parsed.protocol === "http:" && resolveRuntimeMode(process.env) === "development" &&
+          (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1"))
       );
     } catch {
       return false; // URL 畸形 → 拒绝启用（onModuleInit 已大声报过配置不完整）

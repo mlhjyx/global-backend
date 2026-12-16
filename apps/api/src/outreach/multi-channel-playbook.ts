@@ -1,7 +1,7 @@
 /**
  * 邮件和 WhatsApp 分别按目标市场的 Market Pack 决定可用渠道。
  * DE / AT / CH 沿用个人邮箱的通知与记录标记，CA / AE / SA 沿用通用页脚规则。
- * 这六个市场均不以事先同意为邮件前置条件，仍禁止主动外呼 WhatsApp。
+ * 德国与奥地利的营销邮件需核实同意。法国来源明确拒绝商业推介时停发。
  *  - GB / UK：缺少可核验的收件人及本次用途依据时，营销邮件待核，送达风险另判；
  *  - US（CAN-SPAM）：允许 S 级直邮 + 法定主体/物理地址/退订页脚 + 领英 + 卖方入站 `wa.me`；
  *  - 拉美/亚非拉温热白名单市场（BR/MX/CO/CL/PE/AR/IN/ID/MY/TH/VN/PH/ZA）：
@@ -19,6 +19,8 @@ export interface MultiChannelOutreachInput {
   readonly companyName: string;
   readonly isPersonalEmail: boolean;
   readonly hasExplicitConsent?: boolean;
+  readonly hasPurposeEvidence?: boolean;
+  readonly diffusionCommerciale?: boolean | null;
   readonly publicBusinessWhatsappUrl?: string | null;
   readonly suppressedPhones?: ReadonlySet<string>;
 }
@@ -76,25 +78,31 @@ export function evaluateMultiChannelOutreachPolicy(
   input: MultiChannelOutreachInput,
 ): MultiChannelOutreachDecision {
   const rawCountry = (input.country ?? '').trim().toUpperCase();
-  const normalizedCode = normalizeMarketCode(rawCountry) ?? rawCountry;
+  const market = normalizeMarketCode(rawCountry);
+  const normalizedCode = market ?? rawCountry;
   const jurisdiction = normalizeJurisdiction(normalizedCode);
   const { d3Posture } = resolveRuntimePacks({
     markets: normalizedCode ? [normalizedCode] : [],
   }).outreachHints;
-  const consent = Boolean(input.hasExplicitConsent);
+  const consent = input.hasExplicitConsent === true;
   const wa = evaluateWhatsappOutbound({
     manualOutboundWhatsappAllowed: d3Posture.manualOutboundWhatsappAllowed,
     publicBusinessWhatsappUrl: input.publicBusinessWhatsappUrl,
     suppressedPhones: input.suppressedPhones,
   });
 
-  if (jurisdiction === 'UK' || d3Posture.emailPolicy === 'REVIEW_REQUIRED' ||
-      ['KP', 'IR', 'SY', 'CU'].includes(normalizedCode)) {
-    // 本入口判断主动外联。布尔同意和公司名都无法把本次内容绑定至对方明确请求的答复。
+  const embargoed = ['KP', 'IR', 'SY', 'CU'].includes(normalizedCode);
+  const refused = input.diffusionCommerciale === false;
+  const needsConsent = normalizedCode === 'DE' || normalizedCode === 'AT';
+  const needsPurpose = jurisdiction === 'UK' || !market;
+  if (refused || embargoed || needsPurpose ||
+      (!needsConsent && d3Posture.emailPolicy === 'REVIEW_REQUIRED')) {
+    // 用途依据由控制面按当次草稿及接收目标复核。普通同意不能替代，禁运和来源拒绝优先。
+    const allowed = needsPurpose && !refused && !embargoed && input.hasPurposeEvidence === true;
     return {
       countryCode: jurisdiction === 'UK' ? 'GB' : normalizedCode,
       emailPolicy: 'REVIEW_REQUIRED',
-      emailAllowedNow: false,
+      emailAllowedNow: allowed,
       requiresArticle14Notice: input.isPersonalEmail,
       requiresLiaRecord: input.isPersonalEmail,
       ukCorporateSubscriberVerified: null,
@@ -102,12 +110,12 @@ export function evaluateMultiChannelOutreachPolicy(
       sellerInboundWhatsappAllowed: true,
       manualOutboundWhatsappAllowed: false,
       outboundWhatsappBlockedReason: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED',
-      recommendedSequence: ['inbound_inquiry_only'],
+      recommendedSequence: allowed ? ['email_with_evidence'] : ['inbound_inquiry_only'],
       complianceTag: jurisdiction === 'UK' ? 'GB:REVIEW_REQUIRED' : `${normalizedCode}:REVIEW_REQUIRED`,
     };
   }
 
-  if (d3Posture.emailPolicy === 'CONSENT_REQUIRED') {
+  if (needsConsent || d3Posture.emailPolicy === 'CONSENT_REQUIRED') {
     return {
       countryCode: normalizedCode || 'OTHER',
       emailPolicy: 'CONSENT_REQUIRED',
@@ -122,7 +130,7 @@ export function evaluateMultiChannelOutreachPolicy(
       recommendedSequence: consent
         ? ['email_consented', 'linkedin_copilot', 'vendor_portal']
         : ['linkedin_copilot', 'vendor_portal', 'inbound_inquiry_only'],
-      complianceTag: d3Posture.complianceTag,
+      complianceTag: needsConsent ? `${normalizedCode}:CONSENT_REQUIRED` : d3Posture.complianceTag,
     };
   }
 

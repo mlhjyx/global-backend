@@ -1,13 +1,10 @@
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { enqueueRecoveryRejudge } from './website-recovery-rejudge';
-import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
-import type { BudgetStore } from '../tools/budget-store';
-import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
@@ -61,7 +58,6 @@ export interface WebsiteBlockedRetryActivitiesDeps {
   readonly providers?: DiscoveryProviderRegistry;
   readonly gateway?: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
-  readonly budgetStore?: BudgetStore;
   readonly sharedCache?: WebOriginSharedCache | null;
   readonly now?: () => number;
 }
@@ -356,17 +352,6 @@ export function createWebsiteBlockedRetryActivities(
               `website-blocked-retry:${input.commandId}`,
               new Date(nowFn()).toISOString(),
             );
-            const budgetStore = deps.budgetStore ?? createWorkspaceBudgetStore();
-            const binding = {
-              authorityId: randomUUID(),
-              scopeKey: input.workspaceId,
-              accountKey: runId,
-            };
-            await budgetStore.open({
-              authorityId: binding.authorityId,
-              scopeKey: binding.scopeKey,
-              accountKey: binding.accountKey,
-            });
             try {
               const beforeIds = await deps.prisma.withWorkspace(
                 input.workspaceId,
@@ -382,14 +367,13 @@ export function createWebsiteBlockedRetryActivities(
                 {
                   prisma: deps.prisma,
                   providers: deps.providers,
-                  budgetStore,
                 },
                 {
                   workspaceId: input.workspaceId,
                   companyId: input.companyId,
                   ...(matchingLeads.length === 1 ? { icpId: input.icpId, leadId: matchingLeads[0]!.id } : {}),
                   lawfulBasis,
-                  binding,
+                  operationId: runId,
                   runPersonModelBudget: createRunPersonContactModelBudget(),
                   ...(ensured.prefetchedHomepage
                     ? { prefetchedHomepage: ensured.prefetchedHomepage }
@@ -405,14 +389,6 @@ export function createWebsiteBlockedRetryActivities(
               contactsCreated = contactRes.contacts.filter((c) => !beforeIds.has(c.id)).length;
             } catch (contactErr) {
               if (isExecutionControlError(contactErr)) throw contactErr;
-            } finally {
-              await budgetStore
-                .close({
-                  workspaceId: input.workspaceId,
-                  accountKey: runId,
-                  force: true,
-                })
-                .catch(() => undefined);
             }
           }
           }

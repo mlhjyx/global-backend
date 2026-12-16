@@ -32,7 +32,6 @@ import {
 import { TaxonomyResolver } from "../discovery/taxonomy-resolver";
 import { startLangfuseRuntimeTelemetry } from "../model-runtime";
 import { assertMigrationRevision } from "../runtime/runtime-process-lease";
-import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import {
   checkGenericArtifactStorageReadiness,
   checkModelGatewayReadiness,
@@ -155,7 +154,6 @@ export async function runDevFastLaneWorker(
     check: () => checkModelGatewayReadiness(process.env),
     onBlocked: dependencyBlocked,
   });
-  const budgetStore = createWorkspaceBudgetStore();
 
   const registry = new ModelProviderRegistry();
   const gatewayProvider = buildGatewayProvider();
@@ -163,7 +161,6 @@ export async function runDevFastLaneWorker(
   const gateway = new RouterModelGateway(
     new ModelRouter(registry),
     new AiTraceSink(prisma),
-    budgetStore,
     createSuspendedSourceDomainsReader(prisma),
   );
   // S0 技能运行时：与 managed worker 同款 DB 解析器（目录由 managed worker/relay 启动期 seed）。
@@ -177,7 +174,6 @@ export async function runDevFastLaneWorker(
   const broker = buildToolBroker({
     gateway,
     sourcePolicyReader,
-    budgetStore,
     prisma,
   });
   const taxonomy = new TaxonomyResolver(

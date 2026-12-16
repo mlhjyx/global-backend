@@ -54,23 +54,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 #### v4 请求摘要与固定向量
 
-对以下数组的紧凑 `JSON.stringify` 结果按 UTF-8 计算 SHA-256，输出小写十六进制。数组顺序固定，缺省位置用 JSON `null` 填充，原请求仍按 POST 的省略规则发出。
-
-```js
-[
-  workspaceId,
-  requestedBy,
-  planId,
-  attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase() ?? null,
-  taskRef?.taskId ?? null,
-  taskRef?.taskRunId ?? null,
-  manufacturerNetworkRevision ?? null,
-]
-```
-
-`workspaceId` 是 JWT 验签后归一成小写的空间 UUID。`requestedBy` 是原发起者的 `sub`，保留原文字。`planId` 和数组最后两个任务引用均保留原 POST 的大小写。仅有效键归一为小写。首跑省略两个键时，引擎可能分配随机存储键，摘要的有效键位置仍为 `null`。这种请求缺少可绑定任务引用。
-
-[v4 固定向量](discovery-execution-request-v4-vectors.json) 放在合同包并随接入文档版本化，SaaS 可以直接读 JSON 对照原参数、有效键、摘要输入和期望值。
+跨端实现用 [v4 固定向量](discovery-execution-request-v4-vectors.json) 逐字节核对原参数、有效尝试键、UTF-8 摘要输入与 SHA-256。不要把整份请求统一转成小写。工作空间和有效尝试键会归一化，发起者、计划和任务引用保留原值。缺省字段的摘要位置为 `null`，POST 仍按接口规则省略。首跑未提供两个键时，服务端分配的存储键不能替代原请求中的空值。
 
 ### 寻源记录的查询损失
 

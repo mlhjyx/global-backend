@@ -9,7 +9,7 @@
 ## 提交与本地检查
 
 - 提交标题用 Conventional Commits（如 `feat`、`fix`、`docs`、`refactor`、`chore`），摘要写清楚改了什么。
-- 例行检查由 CI 运行。按[开发与检查](AGENTS.md#开发与检查)完成改动需要的生成、复现与业务验证。改迁移或 schema 时，按[数据库检查说明](docs/backend/ci-gates.md)在获准的一次性 pgvector 库中验证。
+- 例行检查由 CI 运行。按改动范围复现并验证业务结果。改迁移或 schema 时，按[数据库检查说明](docs/backend/ci-gates.md)在获准的一次性 pgvector 库中验证。
 - 提交和推送时保留密钥扫描 hook，不要绕过检查，也不要提交任何密钥或真实个人联系方式。
 
 ## Pull Request 与合并

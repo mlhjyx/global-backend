@@ -242,7 +242,7 @@ export class OperatorSanctionsDownloads implements ExecutionBroker {
         if (attempt >= DOWNLOAD_ATTEMPTS || !isTransientDownloadFailure(error)) throw error;
         const delay = RETRY_DELAYS_MS[attempt - 1]!;
         this.deps.log?.(
-          `${key}: attempt ${attempt} of ${DOWNLOAD_ATTEMPTS} failed (${(error as Error).message}); retrying in ${delay / 1000} s`,
+          `${key}: attempt ${attempt} of ${DOWNLOAD_ATTEMPTS} failed (${(error as SanctionsOperatorRefreshError).code}); retrying in ${delay / 1000} s`,
         );
         await (this.deps.sleep ?? pause)(delay);
       }

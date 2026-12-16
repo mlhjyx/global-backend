@@ -1,4 +1,5 @@
-import { installationDeliveryLineage, planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
+import { validateStrictBuyerRoles } from '../discovery/buyer-role-scope';
+import { addNeutralScenarioDrafts, installationDeliveryLineage, planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
@@ -42,7 +43,6 @@ import {
 import { withIcpTradeRole } from '../discovery/icp-trade-role';
 import { withIcpSniperAndSeedFilters } from '../discovery/ecosystem-sniper';
 import {
-  addConfirmedBuyerScenarioDrafts,
   assertSupportedBuyerScenario,
   buyerScenarioPlannerNote,
   buyerScenarioSupportsSource,
@@ -169,6 +169,7 @@ export class IcpService {
     confirmedTargetMarkets?: string[],
     overrides?: GenerateIcpOverrides,
   ) {
+    validateStrictBuyerRoles(overrides);
     const guardrailsEnabled = process.env.ICP_INPUT_GUARDRAILS === 'on';
     const confirmedMarkets = confirmedMarketCodes(confirmedTargetMarkets);
     const operationId = attemptId ?? randomUUID();
@@ -356,7 +357,7 @@ export class IcpService {
       ),
     });
     Object.assign(companyAttributesForIcp, installationDeliveryLineage(companyAttributesForIcp));
-    addConfirmedBuyerScenarioDrafts(
+    addNeutralScenarioDrafts(
       companyAttributesForIcp,
       offeringBasis,
       productSelection.confirmedOfferings,
@@ -1125,18 +1126,25 @@ export class IcpService {
    * Human gate: confirm a DRAFT plan → READY (Discover may execute it).
    * E-260 / E-179：假设预览计划不能直接确认执行——确认前必须保证对应 ICP 已激活（ACTIVE）且企业至少有 1 条已核准事实。
    */
-  async confirmQueryPlan(ctx: RequestContext, planId: string) {
+  async confirmQueryPlan(ctx: RequestContext, planId: string, expectedVersion?: number) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId } });
+      await tx.$queryRaw`
+        SELECT id FROM public.discovery_query_plan
+        WHERE id = ${planId}::uuid AND workspace_id = ${ctx.workspaceId}::uuid FOR UPDATE
+      `;
+      const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      if (expectedVersion !== undefined && expectedVersion !== plan.version) {
+        throw new ConflictException({ error: { code: 'VERSION_CONFLICT', message: '计划已更新，请刷新后重新核对' } });
+      }
       if (plan.status !== 'DRAFT') {
         throw new ConflictException({
           error: { code: 'INVALID_STATE', message: `plan is ${plan.status}; only DRAFT can be confirmed` },
         });
       }
       const icp = await tx.icpDefinition.findUnique({
-        where: { id: plan.icpId },
-        select: { id: true, companyId: true, status: true },
+        where: { id: plan.icpId, workspaceId: ctx.workspaceId },
+        select: { id: true, companyId: true, status: true, companyAttributes: true },
       });
       if (!icp || icp.status !== 'ACTIVE') {
         throw new ConflictException({
@@ -1146,6 +1154,7 @@ export class IcpService {
           },
         });
       }
+      await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
         throw new ConflictException({
@@ -1156,7 +1165,7 @@ export class IcpService {
         });
       }
       return tx.discoveryQueryPlan.update({
-        where: { id: planId },
+        where: { id: planId, workspaceId: ctx.workspaceId, version: plan.version, status: 'DRAFT' },
         data: { status: 'READY', version: { increment: 1 } },
       });
     });

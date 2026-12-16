@@ -50,7 +50,7 @@ const RELATIONS_SQL = `
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname IN ('public', 'patent')
-    AND c.relkind = 'r'
+    AND c.relkind IN ('r', 'p')
     AND NOT (n.nspname = 'public' AND c.relname = '_prisma_migrations')
   ORDER BY 1
 `;

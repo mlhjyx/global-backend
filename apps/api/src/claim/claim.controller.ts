@@ -1,3 +1,4 @@
+import { WEBSITE_CLAIM_TYPES, type WebsiteClaimType } from './website-claim-types';
 import { BadRequestException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
@@ -34,6 +35,11 @@ class CreateManualClaimDto {
 }
 
 class ClaimTransitionDto {
+  @ApiPropertyOptional({ enum: [...WEBSITE_CLAIM_TYPES], description: '仅供管理员核对证据后归类未知官网事实，须同时传 expectedVersion。' })
+  @IsOptional()
+  @IsIn([...WEBSITE_CLAIM_TYPES])
+  reviewedType?: WebsiteClaimType;
+
   @ApiPropertyOptional({
     description: '乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本）',
     minimum: 1,
@@ -133,6 +139,7 @@ export class ClaimController {
       ClaimDto.from(
         await this.claims.transition(ctx, claimId, 'APPROVED', dto?.expectedVersion, {
           visualReviewConfirmed: dto?.visualReviewConfirmed === true,
+          reviewedType: dto?.reviewedType,
         }),
       ),
     );
@@ -169,7 +176,7 @@ export class ClaimController {
   @RequireScopes('acquisition:review')
   @HttpCode(200)
   @ApiOperation({
-    summary: '从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等，不消费 Grant）',
+    summary: '从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等）',
   })
   @ApiEnvelope(CLAIM_DRAFTS_SCHEMA, {
     description:

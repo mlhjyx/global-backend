@@ -1,111 +1,153 @@
 #!/usr/bin/env node
 /**
- * G17 Raw SQL 安全约束（2026-11-12，CA-8）：只许收紧。
+ * G17（CA-8）仅允许缩减既有文件额度。v1 包含类型引用，沿用原始 generatedFrom。
+ * 超出历史范围的引用在当行或前三行注明 // unsafe-reason: <理由>，不进基线。
  *
- * `$queryRawUnsafe` / `$executeRawUnsafe` 的能力无法由调用点参数化保证。
- * 基线 `docs/governance/ci-baselines/g17-unsafe-raw-sql.json` 记录当前生产代码
- * 每文件数量；超出基线的新调用必须带 `// unsafe-reason: <常量/白名单/参数化>`
- * 注释（同一行或前 3 行），否则失败。已消失文件的基线条目必须删除。
- *
- * 用法：
- *   node scripts/governance-unsafe-raw-sql.mjs verify
- *   node scripts/governance-unsafe-raw-sql.mjs --write-baseline
+ * node scripts/governance-unsafe-raw-sql.mjs verify [--base HEAD^1]
+ * node scripts/governance-unsafe-raw-sql.mjs --write-baseline [--base <commit>]
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { createSafeGitEnvironment } from './safe-git-environment.mjs';
 
 const GATE = 'g17-unsafe-raw-sql';
-const SCHEMA = 'g17-unsafe-raw-sql/v1';
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BASELINE_PATH = 'docs/governance/ci-baselines/g17-unsafe-raw-sql.json';
-const PATTERN = /\$(?:queryRawUnsafe|executeRawUnsafe)\b/gu;
-const ANNOTATION = 'unsafe-reason:';
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const LEDGER = 'docs/governance/ci-baselines/g17-unsafe-raw-sql.json';
+const PATTERN = /\$(?:queryRawUnsafe|executeRawUnsafe)\b/u;
+const git = (...args) => execFileSync('git', args, {
+  cwd: ROOT, encoding: 'utf8', env: createSafeGitEnvironment(), stdio: ['ignore', 'pipe', 'pipe'],
+}).trimEnd();
+const production = (file) => file.startsWith('apps/api/src/') && file.endsWith('.ts') &&
+  !/\.(spec|test|d)\.ts$/u.test(file) && !file.split('/').includes('..');
+const totalOf = (files) => Object.values(files).reduce((a, b) => a + b, 0);
 
-const files = execFileSync('git', ['ls-files', '-z', 'apps/api/src'], {
-  cwd: repoRoot,
-  encoding: 'utf8',
-})
-  .split('\0')
-  .filter(
-    (path) =>
-      path.endsWith('.ts') &&
-      !/\.(spec|test)\.ts$/u.test(path) &&
-      !path.endsWith('.d.ts'),
-  )
-  .sort();
-
-const counts = new Map();
-const occurrences = new Map();
-for (const file of files) {
-  const lines = readFileSync(join(repoRoot, file), 'utf8').split('\n');
-  const found = [];
-  lines.forEach((line, index) => {
-    const matches = [...line.matchAll(PATTERN)];
-    if (matches.length === 0) return;
-    const annotated = lines
-      .slice(Math.max(0, index - 3), index + 1)
-      .some((candidate) => candidate.includes(ANNOTATION));
-    found.push({ line: index + 1, annotated, count: matches.length });
-  });
-  if (found.length > 0) {
-    counts.set(file, found.reduce((sum, item) => sum + item.count, 0));
-    occurrences.set(file, found);
+function readBaseline(ref) {
+  const value = JSON.parse(ref ? git('show', `${ref}:${LEDGER}`) : readFileSync(join(ROOT, LEDGER), 'utf8'));
+  if (value?.schemaVersion !== 'g17-unsafe-raw-sql/v1' || !/^[a-f0-9]{40}$/.test(value.generatedFrom) ||
+      !value.files || typeof value.files !== 'object' || Array.isArray(value.files) ||
+      Object.entries(value.files).some(([file, n]) => !production(file) || !Number.isSafeInteger(n) || n < 1) ||
+      !Number.isSafeInteger(value.total) || totalOf(value.files) !== value.total) {
+    throw new Error(`invalid baseline at ${ref ?? 'worktree'}`);
   }
+  return value;
 }
 
-if (process.argv[2] === '--write-baseline') {
-  const baseline = {
-    $comment:
-      'G17：apps/api 生产代码 $queryRawUnsafe/$executeRawUnsafe 每文件基线；新增调用须带 unsafe-reason 注释。',
-    schemaVersion: SCHEMA,
-    generatedFrom: execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    }).trim(),
-    total: [...counts.values()].reduce((sum, count) => sum + count, 0),
-    files: Object.fromEntries([...counts.entries()].sort()),
-  };
-  writeFileSync(
-    join(repoRoot, BASELINE_PATH),
-    `${JSON.stringify(baseline, null, 2)}\n`,
-  );
-  console.log(
-    `[${GATE}] baseline written: ${baseline.files ? Object.keys(baseline.files).length : 0} files / ${baseline.total} calls`,
-  );
-  process.exit(0);
+// Preserve v1's type references. Compare actual expressions independently of
+// whitespace, line order and comments, so a deleted call cannot fund its replacement.
+function references(file, text) {
+  if (!PATTERN.test(text)) return [];
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const printer = ts.createPrinter({ removeComments: true });
+  const reasons = new Set();
+  const items = [];
+  const lineAt = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
+  function visit(node) {
+    const children = node.getChildren(source);
+    if (children.length) {
+      children.forEach(visit);
+      return;
+    }
+    for (const comment of [...ts.getLeadingCommentRanges(text, node.pos) ?? [],
+      ...ts.getTrailingCommentRanges(text, node.pos) ?? []]) {
+      if (comment.kind === ts.SyntaxKind.SingleLineCommentTrivia &&
+          /^\/\/\s*unsafe-reason:\s*\S/u.test(text.slice(comment.pos, comment.end))) reasons.add(lineAt(comment.pos));
+    }
+    if (!(ts.isIdentifier(node) || ts.isStringLiteralLike(node)) ||
+        !['$queryRawUnsafe', '$executeRawUnsafe'].includes(node.text)) return;
+    let expr = node;
+    if (ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) expr = node.parent;
+    if (ts.isCallExpression(expr.parent) && expr.parent.expression === expr) expr = expr.parent;
+    items.push({ line: lineAt(node.getStart(source)), key: printer.printNode(ts.EmitHint.Unspecified, expr, source) });
+  }
+  visit(source);
+  for (const item of items) item.explained = [0, 1, 2, 3].some(n => reasons.has(item.line - n));
+  return items;
 }
 
-const baseline = JSON.parse(readFileSync(join(repoRoot, BASELINE_PATH), 'utf8'));
-if (baseline.schemaVersion !== SCHEMA) {
-  console.error(`[${GATE}] baseline schemaVersion must be ${SCHEMA}`);
-  process.exit(1);
+function retained(file, items, rev, cap) {
+  if (!cap) return 0;
+  const historic = references(file, git('show', `${rev}:${file}`));
+  // Unannotated historical sites consume the old slots first. An added comment
+  // may also fall within three lines of a pre-existing reference.
+  const slots = new Map();
+  for (const { key } of historic.sort((a, b) => Number(a.explained) - Number(b.explained)).slice(0, cap)) {
+    slots.set(key, (slots.get(key) ?? 0) + 1);
+  }
+  let matched = 0;
+  for (const item of items) {
+    if (slots.get(item.key) > 0) {
+      slots.set(item.key, slots.get(item.key) - 1);
+      matched++;
+    } else item.added = true;
+  }
+  return matched;
 }
-const allowed = baseline.files ?? {};
-const issues = [];
-for (const [file, found] of occurrences) {
-  const allowance = allowed[file] ?? 0;
-  let seen = 0;
-  for (const item of found) {
-    for (let i = 0; i < item.count; i += 1) {
-      seen += 1;
-      if (seen > allowance && !item.annotated) {
-        issues.push(
-          `${file}:${item.line}: unsafe raw SQL beyond baseline without '// unsafe-reason:' (allowed ${allowance})`,
-        );
+
+function main() {
+  const [mode = 'verify', flag, ref, ...extra] = process.argv.slice(2);
+  if (!['verify', '--write-baseline'].includes(mode) || extra.length || (flag !== undefined && (flag !== '--base' || !ref))) {
+    throw new Error('expected verify or --write-baseline, optionally followed by --base <commit>');
+  }
+  const head = git('rev-parse', 'HEAD');
+  let base;
+  if (ref) base = git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`);
+  else {
+    const upstream = git('branch', '-r', '--list', 'origin/main');
+    base = upstream ? git('merge-base', 'HEAD', 'origin/main') : head;
+  }
+  const limits = [...new Set([base, head])].map(rev => ({ rev, baseline: readBaseline(rev) }));
+  const issues = [];
+  let current;
+  try {
+    current = readBaseline();
+  } catch {
+    console.error(`[${GATE}] invalid working baseline`);
+    return 1;
+  }
+  for (const { baseline, rev } of limits) {
+    if (current.generatedFrom !== baseline.generatedFrom) issues.push('generatedFrom must preserve the original source');
+    for (const [file, count] of Object.entries(current.files)) {
+      if (count > (baseline.files[file] ?? 0)) issues.push(`${file}: baseline cannot grow beyond ${rev}`);
+    }
+  }
+  const paths = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'apps/api/src');
+  const files = new Set([...paths.split('\0').filter(production), ...Object.keys(current.files)]);
+  const next = {};
+  let total = 0;
+  for (const file of [...files].sort()) {
+    const path = join(ROOT, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error(`${file}: expected a regular source file`);
+    const items = stat ? references(file, readFileSync(path, 'utf8')) : [];
+    total += items.length;
+    const allowance = current.files[file] ?? 0;
+    const max = Math.min(allowance, ...limits.map(({ baseline, rev }) => retained(file, items, rev, baseline.files[file])));
+    if (max < allowance && mode === 'verify') issues.push(`${file}: shrink baseline to ${max} (remove zero entries)`);
+    if (max) next[file] = max;
+    let used = 0;
+    for (const item of items) {
+      if (!item.explained && (item.added || ++used > max)) {
+        issues.push(`${file}:${item.line}: new unsafe reference requires // unsafe-reason: <reason>`);
       }
     }
   }
+  if (issues.length) {
+    for (const issue of issues) console.error(`[${GATE}] ${issue}`);
+    return 1;
+  }
+  if (mode === '--write-baseline') {
+    writeFileSync(join(ROOT, LEDGER), JSON.stringify({ ...current, total: totalOf(next), files: next }, null, 2) + '\n');
+  }
+  console.log(`[${GATE}] base=${base} generatedFrom=${current.generatedFrom} references=${total} baseline=${totalOf(next)}`);
+  return 0;
 }
-for (const file of Object.keys(allowed)) {
-  if (!counts.has(file)) issues.push(`${file}: baseline entry exists but file has no unsafe raw SQL; remove it`);
+
+try {
+  process.exitCode = main();
+} catch (error) {
+  console.error(`[${GATE}] ${error instanceof SyntaxError ? 'invalid baseline JSON' : error.message}`);
+  process.exitCode = 2;
 }
-if (issues.length > 0) {
-  for (const issue of issues) console.error(`[${GATE}] ${issue}`);
-  process.exit(1);
-}
-const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-console.log(
-  `[${GATE}] ${total} unsafe raw SQL calls in ${counts.size} production files (baseline ${baseline.total}); no unannotated additions`,
-);

@@ -91,10 +91,32 @@ function normalizeMeasuredValue(row: {
 
 /** VRIC 成对桶：同一 bucket + stratum 下 STRICT/PLUS 并排；缺哪侧哪侧为 null。 */
 export interface VricBucketItem {
+  actionReview: {
+    status: "PENDING";
+    eligible: null;
+    held: number;
+    missingRole: number;
+    missingBasis: number;
+    pendingChecks: number;
+  } | null;
   bucket: string;
   stratumKey: string;
   strict: VricValue | null;
   plus: VricValue | null;
+}
+
+// A daily rollup has no action-bound receipt. Only expose diagnostics that
+// partition the same technical cohort, never an inferred eligible count.
+function readActionReview(
+  raw: unknown, version: number, numerator: number, denominator: number | null,
+): VricBucketItem["actionReview"] {
+  if (version !== 3 || !Number.isSafeInteger(denominator) || (denominator ?? 0) < 10 ||
+      !raw || typeof raw !== "object" || Object.keys(raw).length !== 4) return null;
+  const { held, missing_role, missing_basis, pending_checks } = raw as Record<string, number>;
+  const parts = [held, missing_role, missing_basis, pending_checks];
+  if (parts.some((n) => !Number.isSafeInteger(n) || n < 0) ||
+      parts.reduce((sum, n) => sum + n, 0) !== numerator) return null;
+  return { status: "PENDING", eligible: null, held, missingRole: missing_role, missingBasis: missing_basis, pendingChecks: pending_checks };
 }
 
 /** Opaque keyset cursor (base64url JSON) — validated on decode. */
@@ -507,6 +529,7 @@ export class MeasurementService {
       numerator: number;
       denominator: number | null;
       covered_company_count: number | null;
+      action_review: unknown;
       value: number;
       ci_low: number | null;
       ci_high: number | null;
@@ -535,32 +558,41 @@ export class MeasurementService {
             ORDER BY window_end DESC, computed_at DESC
             LIMIT 1
           ) o ON o.stratum = r.stratum AND o.numerator = r.numerator
-             AND o.denominator = r.denominator AND o.value = r.value
-          WHERE r.metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004')
+             AND o.denominator IS NOT DISTINCT FROM r.denominator AND o.value = r.value
+          WHERE r.metric_id IN ('T0-001', 'T0-002', 'T0-003', 'T0-004', 'T0-005')
             AND r.bucket BETWEEN ${fromDay}::date AND ${toDay}::date
             AND r.stratum->>'workspace_id' = ${ctx.workspaceId}::text
         )
         SELECT d.bucket::text, d.metric_id, d.metric_version, d.stratum_key,
                d.numerator::float8, d.denominator::float8, d.value::float8,
                d.ci_low::float8, d.ci_high::float8, d.sample_n, d.refreshed_at,
-               c.numerator::float8 AS covered_company_count
+               c.numerator::float8 AS covered_company_count, review.action_review
         FROM series d
         LEFT JOIN series c ON c.bucket = d.bucket AND c.stratum_key = d.stratum_key
           AND c.stratum = d.stratum AND NOT jsonb_exists(d.stratum, 'channel')
           AND c.metric_id = CASE d.metric_id WHEN 'T0-001' THEN 'T0-003' ELSE 'T0-004' END
-          AND c.metric_version = 1 AND d.metric_version = 2
+          AND ((c.metric_version = 1 AND d.metric_version = 2)
+            OR (c.metric_version = 2 AND d.metric_version = 3))
           AND c.window_start = d.window_start AND c.window_end = d.window_end
           AND c.denominator = d.denominator AND d.denominator > 0
           AND c.numerator BETWEEN 0 AND c.denominator
+        LEFT JOIN LATERAL (
+          SELECT jsonb_object_agg(r.stratum->>'review_state', r.numerator) AS action_review
+          FROM series r
+          WHERE r.metric_id = 'T0-005' AND r.metric_version = 1 AND r.bucket = d.bucket
+            AND r.stratum->>'review_state' IS NOT NULL AND (r.stratum - 'review_state') = d.stratum
+            AND r.window_start = d.window_start AND r.window_end = d.window_end
+          HAVING count(*) = 4
+        ) review ON d.metric_id = 'T0-002' AND d.metric_version = 3 AND NOT jsonb_exists(d.stratum, 'channel')
         WHERE d.metric_id IN ('T0-001', 'T0-002')
         ORDER BY d.bucket, d.metric_version, d.stratum_key
       `);
       const byKey = new Map<string, VricBucketItem>();
       for (const row of rows) {
-        const key = `${row.bucket}\u0000${row.stratum_key}`;
+        const key = `${row.bucket}\u0000${row.metric_version}\u0000${row.stratum_key}`;
         let entry = byKey.get(key);
         if (!entry) {
-          entry = { bucket: row.bucket, stratumKey: row.stratum_key, strict: null, plus: null };
+          entry = { bucket: row.bucket, stratumKey: row.stratum_key, strict: null, plus: null, actionReview: null };
           byKey.set(key, entry);
         }
         const measured = normalizeMeasuredValue(row);
@@ -578,7 +610,10 @@ export class MeasurementService {
         if (row.metric_id === "T0-001") {
           if (!entry.strict || value.metricVersion >= entry.strict.metricVersion) entry.strict = value;
         } else if (row.metric_id === "T0-002") {
-          if (!entry.plus || value.metricVersion >= entry.plus.metricVersion) entry.plus = value;
+          if (!entry.plus || value.metricVersion >= entry.plus.metricVersion) {
+            entry.plus = value;
+            entry.actionReview = readActionReview(row.action_review, row.metric_version, row.numerator, row.denominator);
+          }
         }
       }
       const items = [...byKey.values()].sort(

@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from './website-claim-types';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
@@ -712,6 +713,7 @@ export async function effectiveApprovedClaimsInTransaction(
       companyId,
       status: 'APPROVED',
       type: { not: 'manual_spot_check' },
+      AND: eligibleWebsiteType(),
       ...(selection.claimIds === undefined ? {} : { id: { in: [...selection.claimIds] } }),
       OR: [{ validUntil: null }, { validUntil: { gt: now } }],
     },

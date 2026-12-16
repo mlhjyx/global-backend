@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 import {
   BadRequestException,
   ConflictException,
@@ -15,7 +16,7 @@ import { assertPublicHttpUrl } from '../adapters/url-guard';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { TemporalClient } from '../temporal/temporal.client';
 import { cancelTenantOrLegacyWorkflow } from '../temporal/tenant-workflow-id';
-import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
+import { operationIdentity } from '../execution-limits/operation-identity';
 import {
   buildProfileClaimDraftSpecs,
   synthesizeProfileClaimDrafts,
@@ -103,7 +104,7 @@ export class CompanyService {
         },
       });
     }
-    const scope = workspaceExecutionBudgetRequestScope({
+    const scope = operationIdentity({
       operation: 'POST /companies',
       body: {
         ...(dto.website !== undefined ? { website: dto.website } : {}),
@@ -318,11 +319,13 @@ export class CompanyService {
    * 编辑公司档案（2026-11-03）：只开放卖家自查事实（D16）与官网；DRAFT 内可改。
    * 补官网后由调用方另取 quote/Grant 调 retry 端点启动理解——PATCH 本身不消费 Grant。
    */
-  async update(ctx: RequestContext, id: string, dto: UpdateCompanyDto) {
+  async update(ctx: RequestContext, id: string, dto: UpdateCompanyDto, expectedVersion?: number) {
     await this.assertProfileWebsite(dto.website);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await lockCompanyProfile(tx, ctx.workspaceId, id);
-      this.assertEditable(await this.findProfile(tx, ctx, id));
+      const company = await this.findProfile(tx, ctx, id);
+      this.assertEditable(company);
+      if (expectedVersion !== undefined) this.assertProfileVersion(company.version, expectedVersion);
       return this.updateProfile(tx, id, dto);
     });
   }
@@ -516,7 +519,7 @@ export class CompanyService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
       const [approved, pending, offerings, conflictsOpen] = await Promise.all([
-        tx.claim.count({ where: { companyId: id, status: 'APPROVED' } }),
+        tx.claim.count({ where: { companyId: id, status: 'APPROVED', AND: eligibleWebsiteType() } }),
         tx.claim.count({ where: { companyId: id, status: 'NEEDS_REVIEW' } }),
         tx.offering.count({ where: { companyId: id } }),
         tx.knowledgeConflict.count({ where: { companyId: id, status: 'OPEN' } }),

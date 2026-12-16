@@ -138,10 +138,12 @@ export function isBorderlinePanelTrigger(aggregation: AggregationResult): boolea
   if (!aggregation.reasonCodes.includes('BORDERLINE_UNKNOWN')) return false;
   if (aggregation.reasonCodes.includes('EVIDENCE_GATE_UNKNOWN')) return false;
   if (aggregation.reasonCodes.includes('PROMPT_INJECTION_DETECTED')) return false;
+  if (aggregation.reasonCodes.includes('CRITERION_CONFLICT_UNKNOWN')) return false;
   if (
     aggregation.gates.hardFail ||
     aggregation.gates.evidenceGate ||
-    aggregation.gates.injection.length > 0
+    aggregation.gates.injection.length > 0 ||
+    aggregation.gates.conflict.length > 0
   ) {
     return false;
   }

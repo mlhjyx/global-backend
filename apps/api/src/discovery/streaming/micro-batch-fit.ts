@@ -1,3 +1,4 @@
+import { FOUR_GATE_VERIFY_VERSION, toGateVerificationRecord, verifyFourGateConsistency } from '../judgment/gate-consistency';
 import { evidenceBlocksEnabled, formatPageEvidence, PAGE_EVIDENCE_PARSER_VERSION } from '../../adapters/page-evidence-blocks';
 import {
   STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_QUICK_PRIMARY_MS,
@@ -34,7 +35,6 @@ import {
   FIT_V3_RUBRIC_VERSION,
   hasPeerDomainExclusion,
   judgeCompanyFitV3,
-  mapFitV3Verdict,
   type FitV3CompanyEvidence,
   type FitV3IcpContext,
   type FitV3Result,
@@ -345,27 +345,31 @@ export function isBorderlineFastJudgment(
 }
 
 function toFitV3ResultFromFast(item: FastBatchJudgmentItem): FitV3Result {
-  const verdict = mapFitV3Verdict({
-    verdict: item.verdict === 'uncertain' ? 'weak' : item.verdict,
-    industry_track_pass: item.industry_track_pass,
-    buyer_role_pass: item.buyer_role_pass && item.role_status !== 'fail' && item.business_model_status !== 'fail',
-    peer_exclusion_hit: item.peer_exclusion_hit,
-    score: item.score,
-  });
+  const gates = {
+    material: item.industry_track_pass ? 'pass: micro-batch industry aligned' : 'fail: industry mismatch',
+    role: item.peer_exclusion_hit ? 'fail: peer exclusion hit'
+      : !item.buyer_role_pass ? 'fail: buyer_role_pass=false' : item.role_status,
+    process: 'not_applicable',
+    business_model: item.peer_exclusion_hit ? 'fail: peer exclusion hit' : item.business_model_status,
+  };
+  const check = verifyFourGateConsistency(gates, item.verdict === 'uncertain' ? 'weak' : item.verdict);
+  const verdict = check.effectiveVerdict;
+  const reasons = item.reason.trim() ? [item.reason.trim()] : [];
   const clamped = Number.isFinite(item.score) ? Math.max(0, Math.min(100, Math.round(item.score))) : 50;
-  const score = verdict === 'mismatch' ? Math.min(clamped, 30) : clamped;
+  const score = verdict === 'mismatch' ? Math.min(clamped, 30)
+    : verdict === 'weak' ? Math.min(clamped, 74) : clamped;
   return {
     rubricVersion: FIT_V3_RUBRIC_VERSION,
     verdict,
     score,
     fitReasons: {
-      material: item.industry_track_pass ? 'pass: micro-batch industry aligned' : 'fail: industry mismatch',
-      role: item.peer_exclusion_hit
-        ? 'fail: peer exclusion hit'
-        : item.role_status,
-      process: 'not_applicable',
-      business_model: item.peer_exclusion_hit ? 'fail: peer exclusion hit' : item.business_model_status,
-      reasons: item.reason.trim() ? [item.reason.trim()] : [],
+      ...gates,
+      gate_verification: toGateVerificationRecord(check),
+      reasons: check.reasonLine ? [check.reasonLine, ...reasons] : reasons,
+      ...(!item.buyer_role_pass || item.peer_exclusion_hit ? {
+        quick_role_flags: { role_status: item.role_status, business_model_status: item.business_model_status,
+          buyer_role_pass: item.buyer_role_pass, peer_exclusion_hit: item.peer_exclusion_hit },
+      } : {}),
     },
   };
 }
@@ -718,6 +722,7 @@ export async function runMicroBatchStreamingFit(
         salesConfirmationSlots.withTenantSlot(input.workspaceId, async () =>
           Boolean(await candidate.confirmSalesPage?.(proof)), input.signal)))).every(Boolean);
       if (cached && verified &&
+          (cached.tier !== 'fast' || cached.result.fitReasons.gate_verification?.version === FOUR_GATE_VERIFY_VERSION) &&
           !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
         cacheHits += 1;
         resolvedByIndex[i] = {
@@ -844,7 +849,8 @@ export async function runMicroBatchStreamingFit(
             }
           }
         }
-        const fastVerdict = fastItem && toFitV3ResultFromFast(fastItem).verdict;
+        const quickFit = fastItem && toFitV3ResultFromFast(fastItem);
+        const fastVerdict = quickFit?.verdict;
         const channelIcp = distributionTerms.length > 0 && targetsDistributors(input.icp);
         const manufacturingCodes = entry.candidate.rawEvidence?.registryManufacturingCodes ?? [];
         const ownBrand = channelIcp && hasOwnBrandSignal(p, distributionTerms, overview?.text);
@@ -967,10 +973,10 @@ export async function runMicroBatchStreamingFit(
               signal => strong(signal, wire + STREAMING_L1_STRONG_TOTAL_MS)) : strong(input.signal))
               .finally(() => input.streaming?.onTiming(entry.candidate.companyId, 'strong', performance.now() - wire));
           }, input.signal);
-        } else if (fastItem) {
+        } else if (quickFit) {
           fastResolved += 1;
           source = 'fast_batch';
-          finalResult = toFitV3ResultFromFast(fastItem);
+          finalResult = quickFit;
         } else {
           // Escalation disabled and fast item missing: conservative weak fallback.
           fastResolved += 1;

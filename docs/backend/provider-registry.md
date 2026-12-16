@@ -18,7 +18,7 @@
 - 机器目录中的 `status`（如 `IMPLEMENTED` / `PARTIAL`）只表示代码实现状态，不代表当前环境已经启用或外部接口健康。
 - 当前仓库不保留测试，`test_paths` 留空。历史测试在 `evidence_refs` 标为 `HISTORICAL_EVIDENCE`，用 `git show <提交号>:<路径>` 阅读删除前的版本。没有提交号的迁移路径直接在本仓查阅。历史文件存在只证明可以追溯，不能据此认定测试通过。
 - 逐个来源按 `key` 核对同一环境、版本和时间窗的实际启用、请求记录、返回及去重后新增买家。默认开关不代替实际配置，返回条数不代替净增。缺记录或无法归因时各项分别记未知。
-- 租户端不再提供数据来源开关页，渠道与数据源的启停统一由管理员在平台侧管理；所有字段落库时必须保留来源标识、采集时间与许可信息，遵守 [产品范围](../product-scope.md#个人数据隔离红线) 中的个人数据隔离与再分发约束。
+- 渠道与数据源由平台管理员统一启停。核对租户可用范围时，分别检查前端入口、服务端权限及实际调用。按字段抽查 Raw、企业与线索投影，反查来源标识、采集时间和许可。缺失或无法关联的字段单列，按[产品范围](../product-scope.md#个人数据隔离红线)核对个人数据隔离与再分发约束。
 
 ## 公开网站与数据保留
 
@@ -34,7 +34,7 @@
 只做应急止血时，可直接将 `SOURCE_SUSPENSION_ENFORCED=true`、`ROBOTS_DISALLOW_ENFORCED=true` 并保持 `GOOGLE_PLACES_INCLUDE_REVIEWS` 关闭，无需改库。若需完整回退至迁移前口径：
 
 1. 先将 API 与 Worker 回退到迁移前版本（旧版代码自动读取保留的 `jurisdiction_policy` v1 规则，不会读写 `public_website_registration`）。
-2. 按前向变更原则，由数据库迁移属主执行下列前向回退 SQL（或放进新的时间戳迁移）。脚本保留 `public.public_website_registration` 表及已落库的原始记录，不删表、不删业务数据；在恢复 24 小时诊断 `CHECK` 约束前，先将运行期间已写入的超 24 小时 `google_places` / `supplementary` 诊断记录截断到 24 小时窗口，避免 `VALIDATE CONSTRAINT` 触发 `23514`，并同步恢复 `places.googleapis.com` 的 `retention_days = 1` 及原校验函数。
+2. 以下是针对该迁移版本的回退示例。先在隔离副本核对目标函数定义、超期记录和约束名称，演练两段事务并验证登记记录及原始记录数量不变。取得迁移授权后由数据库属主执行。脚本保留 `public.public_website_registration` 表及已落库的原始记录，不删表、不删业务数据；在恢复 24 小时诊断 `CHECK` 约束前，先将运行期间已写入的超 24 小时 `google_places` / `supplementary` 诊断记录截断到 24 小时窗口，避免 `VALIDATE CONSTRAINT` 触发 `23514`，并同步恢复 `places.googleapis.com` 的 `retention_days = 1` 及原校验函数。
 
 ```sql
 -- 事务 1：恢复来源期限、处理超期诊断记录、恢复原函数并挂上 NOT VALID 约束

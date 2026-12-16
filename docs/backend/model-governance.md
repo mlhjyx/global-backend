@@ -1,45 +1,39 @@
 # 模型任务登记与改动规则
 
-[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 23 个注册任务及 53 条调用明细，含共用 JSON 修复和向量化。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
+[模型任务台账](../governance/model-task-registry.json)的 `calls` 对应各调用用途，任务契约见 [AI_TASKS](../../apps/api/src/ai-tasks/task-registry.ts)。盲评时可按任务定向提供[改动规则](#新增或修改)和相关台账条目。回信分类已有[只读函数](../../apps/api/src/ai-tasks/reply-advice.ts)，当前仓内未接入发信流程。
+
+核对源码默认路由及可覆盖的变量名，再核对实际路由。跨通道兜底默认关闭。启用后按主模型查兜底表，仍受资格判定白名单和视觉传输限制。
 
 ## 新增或修改
 
 1. 在契约中给出任务 ID、用途、模型和时限、缓存策略以及显式的 `promptVersion`。新任务使用 `prompt-v1`。只有经同题评测批准的新档位才声明 `reasoningEffort`。
-2. 登记任务及全部独立用途或执行分支，记录代码位置、用途、源码模型和兜底顺序、推理档位、时限、输入数据类别与缓存。把实际参与构造提示词的常量、函数和共用模板列进 `promptSources`，格式为仓库相对路径或 `路径#符号`。符号有同名方法时可以用 `路径#var:名称` 指定变量。向量化的 `promptVersion` 为 `null`。
+2. 在台账登记所有独立用途和执行分支。`promptSources` 覆盖提示常量、构造函数与共用模板。用仓库相对路径或 `路径#符号` 定位，同名方法可用 `路径#var:名称` 消歧。字段要求见[登记校验器](../../scripts/check-model-task-registry.mjs)。
 3. 修改 system 提示、用户模板、共用包装或提示所用规则时，将受影响任务的 `promptVersion` 由 `prompt-vN` 升到 `prompt-v(N+1)`，同步更新调用明细。共用 JSON 修复模板单独登记版本。受开关控制并继续使用同一任务的提示分支单列调用明细，用 `promptVersionSource` 指向高于默认的版本常量。开关关闭时继续使用默认版本、模板和请求键。更新登记哈希并在 PR 说明里附旧版和新版、涉及任务及回退方式。
 4. 换模型、改提示词、改推理档、改主备路由或改缓存时，先用相同的固定留出样本和同一份输入对比旧版与新版。记录主指标、硬错误、完成率和兜底情况。缓存改动另做冷、热、跨租户和失效验证。主控在门槛达标、硬错误为零且主要指标未退步后放行。证据不足时沿用旧配置。
 
-在引擎仓根目录运行以下命令。作者或主控手动执行。
+[CI](../../.github/workflows/ci.yml) 按 PR 合并提交的第一父提交校验[台账](../../scripts/check-model-task-registry.mjs)。本地默认比对 `origin/main`，可用 `--base <提交>` 指定基线。模板升版后用 `node scripts/check-model-task-registry.mjs --update-hashes` 更新指纹。引用范围按声明或文件计算，包含的其他逻辑改动也可能触发升版。
 
-```sh
-node scripts/check-model-task-registry.mjs
-node scripts/check-model-task-registry.mjs --update-hashes
-node scripts/check-model-task-registry.mjs --base <基线提交>
-```
-
-脚本核对注册项、默认模型、超时、缓存、推理档、兜底表、调用文件与模板 SHA-256。模板改动须升版，版本号须单调递增。默认用本地 `origin/main` 的登记比对模板变更和版本变化。评审时可用 `--base` 额外对照前一版本的固定提交。已确认变更并更新版本后，用 `--update-hashes` 刷新登记值。检查按声明或文件的语法标记计算，文档注释和模板外的排版可独立调整。涵盖某个符号中的其他执行逻辑时，脚本会保守地要求作者判断影响范围。把模板移到新位置时，同一改动内更新来源定位。把传给网关的外部 Schema 常量、枚举和模板依赖一起登记。
+[运行时目录校验](../../scripts/check-skill-catalogs.mjs) 在 API 构建后执行。先构建 API，再升技能版本并运行 `node scripts/check-skill-catalogs.mjs --generate-skills --base origin/main`，重建后复核。首次升级先单独发布按版本读取技能的兼容构建，确认 API、Worker 和 Relay 全部切换，再用新提交的 `pnpm --filter @global/api seed:platform-catalogs --skills-only` 登记并换版。回退到兼容构建，不回退到仅取最新版本的旧镜像。
 
 ## 运行记录
 
-`ai_trace.meta` 中的四项用于复核一次网关尝试。
+复核单次调用时，按 [ai_trace.meta 的定义](../../apps/api/src/model-gateway/model-prompt-trace.ts)和[实际主备尝试](../../apps/api/src/model-runtime/structured-task-runtime-bridge.ts)核对版本、摘要、档位与位次。动态摘要受租户和密钥轮换影响，缺失时不得用公开哈希替代。比较源码模板请用台账的 `promptTemplateHash`。
 
-| 字段 | 值 |
-| --- | --- |
-| `promptVersion` | 契约声明的任务版本。 |
-| `promptHash` | 终判 v2 复用静态 `PROMPT_HASH`，采购场景复用相应变体。其他任务租户内使用独立用途的带密钥 HMAC-SHA256，计算 system 和渲染后的用户提示，工具对话使用当轮消息。没有合法租户密钥时记 `null`。动态摘要受租户和密钥轮换影响，源码版本比对使用台账里的静态 `promptTemplateHash`。 |
-| `reasoningEffort` | 请求声明的档位，默认省略时记 `null`。视觉路径沿用各传输现有参数。 |
-| `fallbackIndex` | 主选为 `0`，第一和第二兜底依次为 `1` 和 `2`。同模型重试和同路由修复沿用原位次。产生 trace 的缓存结算记 `null`。 |
-
-四项只保存版本、摘要、档位和位次。Native Discovery 将这四项写入原有操作结算 trace。延迟对账和恢复结算保留已记的提示元数据。共用结构修复在普通网关路径沿用调用汇总 trace，在 Native Discovery 的修复结算行记录当次修复提示的摘要。
+[Native Discovery](../../apps/api/src/discovery/discovery-v3-operations.ts) 的延迟对账和恢复须保留原提示元数据。核对结构修复时，普通网关查汇总记录，Native Discovery 查当次修复结算行。
 
 ### 协议与推理档位
 
-`none` 只在确认支持该值的 OpenAI 模型上写入请求。在其他模型上省略推理控制字段，由上游采用默认值。配置为 `xhigh` 时，支持该档位的 OpenAI 和 Claude 模型使用原值。已知支持 `max` 的 Claude 4.6 路径将 `xhigh` 映射为 `max`。能力未经确认的模型和 Chat Completions 工具对话会在发请求前拒绝 `xhigh`。评测须覆盖实际主选与兜底协议。 [OpenAI 推理档位](https://developers.openai.com/api/docs/guides/reasoning) · [Claude 推理档位](https://platform.claude.com/docs/en/build-with-claude/effort)
+评测覆盖实际主选与兜底协议。对照[请求参数映射与拒绝条件](../../apps/api/src/model-gateway/providers/provider-wire-helpers.ts)确认实际发出的档位，区分省略参数、协议转换和发出前拒绝。[OpenAI 推理档位](https://developers.openai.com/api/docs/guides/reasoning) · [Claude 推理档位](https://platform.claude.com/docs/en/build-with-claude/effort)
 
 ## 提示词与路由变更记录
 
 | 变更 | 涉及任务与版本 | 路由与档位 | 验证与回退 |
 | --- | --- | --- | --- |
+| 角色限制与深判待核 | `icp.design` v4 升 v5，`discovery.qualify_fit` v5 升 v6。更新画像与深判指纹，保留不确定证据。 | 沿用原模型和路由 | 离线回归，未跑付费留出样本。回退使用配套代码与台账。 |
+| 统一粗筛规则及场景默认值 | `discovery.quick_judge` v3 升 v4，用户消息删除与系统规则冲突的重复判据。场景草稿统一不预选分销，`discovery.qualify_fit` v4 升 v5 源于整个场景文件纳入指纹。 | 模型与路由不变，深判输入模板未改 | 仅离线比对输入与解析，真实留出样本待验。回退使用配套代码及台账。 |
+| 战役规划移除旧金额存储装配 | `campaign.plan` 由 `prompt-v1` 升至 `prompt-v2`。方法指纹包含调用前的已退役账户检查。 | 沿用原任务绑定、提示、模型和业务营销金额约束 | 任务读取到结果处理的源码一致。未调用模型，回退使用原版本及配套台账。 |
+| 查询计划移除已退役的金额准入说明 | `discovery.query_plan` 由 `prompt-v5` 升至 `prompt-v6`。只改不限产品查询数时的覆盖提示。 | 模型、授权与调用上限不变 | 两模式离线对照，真实模型效果待验。回退需使用原版本及配套台账。 |
+| 新画像的采购场景草稿不预选分销 | `icp.design` 由 `prompt-v3` 升至 `prompt-v4`。指纹覆盖完整生成方法，变化在模型返回后的草稿处理。 | 提示输入、路由与档位不变 | 已比对调用前代码并离线复核草稿，不含模型效果验收。回退使用上一构建和配套台账。 |
 | CPV 采购对象目标、候选展示与空值核验收敛 | `taxonomy.normalize` 由 `prompt-v6` 升至 `prompt-v7`（同步 4 条调用明细与模板哈希）。仅调整 CPV 分支：在用户提示中明确以直接采购标的物本身为准及欧盟 CPV 2008 跨大类/整机与零件/原料/施工/安装服务/维保/软件包与 IT 服务边界，说明局部子树候选与完整官方码表的区别并细化空值与确知上位官方码规则；CPV 候选表改为仅展示官方英文名、按 `#1486` 区分 `exact only` 叶子码与可上溯前缀、以子树内真实前缀祖先修正父码并在缺大类根节点时附法定大类英文名；`code` 枚举说明由“最匹配”收紧为“精确命中或真实前缀祖先”；后处理兼容 `CPV 2008:` 前缀并核验欧盟 45 个法定大类。国家、行业、NAICS 与 FDA 的系统/用户提示词、候选展示、输出 Schema 与后处理均逐字节不变；因任务 `cacheable: false`，升版仅更新 `ai_trace.meta.promptVersion` 与跨重启同 `operationId` 的在途重放计划摘要，不影响已落库别名或持久投影 `taxonomy-code/v2`。 | 默认模型、路由、时限、输出上限与跨通道备用均不变 | 离线合成验证通过（对照官方 `cpv.gc` 9,454 码、71 个平台种子、20 个 ISIC 交叉子树、非 CPV 逐字节不变检查、主备别名写入边界、后处理空值/边界用例、台账校验与 TypeScript 检查）。真实主备模型在固定留出样本上的同口径对照待按 L7 在获准实测环境补验后方可放行合并。回退可撤销本提交（保留版本递增规则）。 |
 | 标准码别名复用限制 | `taxonomy.normalize` 登记的四处调用方法变更，版本升至 `prompt-v6`。提示文字、结构和候选编码未变。 | 仅首选结果写入共享别名。备用结果通过原有核验后仅供当前调用，沿用无写入确认。路由和时限不变。 | 合成首选、备用、网关替换、缺少来源及矛盾编码五组验证。回退时保留原提示版本递增，恢复别名策略。 |
 | B4-7 首选失败后的备用切换 | 精修沿用 prompt-v1 和原模板摘要，保留已确认计划。归一和精修在调用层统一限制主备总时长。 | 开启跨通道时，`taxonomy.normalize` 和 `retrieval.answerability` 从 Sol 转 DeepSeek Flash，检索首选 12 秒、总限 19 秒，另给向量化和数据库预留 10 秒。精修从 Opus 5.5 转 Sol，首选 60 秒、总限 90 秒。`contact.read_image` 和 `seller_document.analyze` 的文档识图从 Sol 转 Luna，文档仍用独立环境覆盖与冷却。 | ISO 国家、NAICS 制造与租赁、公司证据各 3 题，所选备用均 3/3，旧 Gemini 国家题 0/3（503）。Luna 电话与传真 2/2、规格表两种输出 2/2。隔离容器对首选注入 429，真实备用分别返回 CA、333914、唯一匹配的制造商、正确电话与两行产品参数。限固定小样，未验证渠道整体中断。回退撤销本次提交。 |
@@ -83,16 +77,11 @@ Harrier 在共享库对满足既有产品条件的候选排序。产品仅有上
 
 ## 数据去向索引
 
-表中号码对应台账 `calls[].id`。模型调用统一经 New API 网关，实际出口由配置决定。
+按[台账](../governance/model-task-registry.json)中的 `calls[].id` 定位独立用途，核对输入类别、执行时机、缓存和实际出口。模型统一经 New API，结构化修复沿用父任务路由。重点核对以下边界。
 
-| 数据类别 | 对应明细 | 执行去向 |
-| --- | --- | --- |
-| 卖方公司资料与业务策略 | 1–4、6–13、29、31、48–53 | 模型网关。结构化修复沿用父任务路由。 |
-| 卖方私有文件与整页图片 | 5 | 图像分析经模型网关。Poppler 本地读取文字层并渲染 JPEG，卖家 PDF 每页识图，Office 直接读取结构并转写内嵌图片。 |
-| 买方公司资料与公开整页 | 14–26、31、42–44 | 文本任务经模型网关，探索轮的搜索工具由 ToolBroker 调用，公开 PDF 只读前 15 页，文字稀疏时允许同一工作空间与运行在 Redis 中共享最多 3 次识图尝试，7 天无活动后失效，每次预留 2 美分。 |
-| 具名联系人与个人数据 | 27、28、31、45、46 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45、46 固定关闭结果缓存（`cacheable=false`），分别由默认关闭开关 `DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED` 与 `PERSON_CONTACT_MODEL_EXTRACT_ENABLED` 控制。 |
-| 买方回信原文 | 30 | 当前仅登记，启用时须重新核对输入和出口。 |
-| 向量化文本分块与检索词 | 32–38、47 | 源码默认经本机模型网关请求本地嵌入模型。第 38 项传固定探活文本。第 47 项按工作空间更新可检索的画册分块。 |
+- [文档读取](../../apps/api/src/common/document-reader.ts)的本地解析与网关识图分开核对。公开 PDF 识图受工作空间、运行预算和尝试上限约束，探索轮搜索仍经 ToolBroker。
+- 决策人、名录成员和页面个人联系信息任务不缓存明文结果。名录兜底和页面个人联系信息提取开关默认关闭，启用前分别核对数据去向。联系人投影见[加密与重放规则](operation-result-pii.md)。
+- 回信分类接入前核对原文和输出去向。向量化的模型、版本与回退见[本机 Harrier 向量模型](#本机-harrier-向量模型)。
 
 ## 不该用模型的六条规矩
 

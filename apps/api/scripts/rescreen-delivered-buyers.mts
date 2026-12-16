@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { Logger } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -14,7 +14,17 @@ function parseManifest(path: string): RescreenScope[] {
     if (existsSync(join(parent, '.git'))) throw new Error('INVALID_MANIFEST');
     if (parent === dirname(parent)) break;
   }
-  const raw: unknown = JSON.parse(readFileSync(resolved, 'utf8'));
+  const fd = openSync(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let raw: unknown;
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o777) !== 0o600) {
+      throw new Error('INVALID_MANIFEST');
+    }
+    raw = JSON.parse(readFileSync(fd, 'utf8'));
+  } finally {
+    closeSync(fd);
+  }
   if (!Array.isArray(raw) || !raw.length || raw.length > MAX_DELIVERIES) throw new Error('INVALID_MANIFEST');
   const workspaces = new Set<string>();
   const events = new Set<string>();

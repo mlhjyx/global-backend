@@ -36,7 +36,7 @@ export interface IcpRejudgeHttpRequestBody {
   readonly companyIds?: readonly string[];
 }
 
-export interface NormalizedIcpRejudgeBudgetBody {
+export interface NormalizedIcpRejudgeBody {
   readonly attemptId: string;
   readonly maxCompanies: number;
   readonly batchSize: number;
@@ -92,13 +92,13 @@ function normalizeCompanyIds(
 
 /**
  * Shared fail-closed parser & normalizer for POST /icps/:icpId/rejudge used by
- * request scope hashing, technical budget quoting, quote controller, and HTTP service.
+ * request hashing and HTTP admission.
  * Never silently clamps out-of-range inputs.
  */
-export function normalizeIcpRejudgeBudgetBody(
+export function normalizeIcpRejudgeBody(
   raw: unknown,
   onInvalid: () => never,
-): NormalizedIcpRejudgeBudgetBody {
+): NormalizedIcpRejudgeBody {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) onInvalid();
   const prototype = Object.getPrototypeOf(raw);
   if (prototype !== Object.prototype && prototype !== null) onInvalid();
@@ -151,7 +151,7 @@ export function normalizeIcpRejudgeBudgetBody(
 }
 
 export function canonicalIcpRejudgeRequestMaterialBody(
-  normalized: NormalizedIcpRejudgeBudgetBody,
+  normalized: NormalizedIcpRejudgeBody,
 ): IcpRejudgeHttpRequestBody {
   return Object.freeze({
     attemptId: normalized.attemptId,

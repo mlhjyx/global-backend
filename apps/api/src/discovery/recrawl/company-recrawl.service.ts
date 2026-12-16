@@ -14,11 +14,9 @@ import {
 } from '../company-channel-phone-guard';
 import { isNumberChannelKind } from '../number-attribution';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import { createWorkspaceBudgetStore } from '../../execution-budget/legacy-execution-budget-mode';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { isStrictRoleEmail } from '../../shared-facts/green-company-fact';
-import type { BudgetStore } from '../../tools/budget-store';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import type { B2bDirectoryCompany } from '../b2b-directory-parser';
@@ -188,7 +186,6 @@ export interface CompanyRecrawlServiceDeps {
     readonly gateway: ModelGateway;
     readonly broker: ExecutionBroker;
   }) => DiscoveryProviderRegistry;
-  readonly budgetStore?: BudgetStore;
   readonly env?: NodeJS.ProcessEnv;
   /** Attach SIGINT/SIGTERM listeners when invoked from CLI (default false for library calls). */
   readonly attachProcessSignals?: boolean;
@@ -951,7 +948,6 @@ export class CompanyRecrawlService {
       guardedBroker,
       contactOutcomesByCompany,
     });
-    const budgetStore = this.deps.budgetStore ?? createWorkspaceBudgetStore();
 
     // Acquire single-instance PostgreSQL advisory lock when executing (skipped only in dry-run or explicit harness).
     const lockHandle =
@@ -1177,7 +1173,6 @@ export class CompanyRecrawlService {
               contactOutcomesByCompany,
               runPersonModelBudget,
               directoryListingCache,
-              budgetStore,
               costTracker,
               objectiveWebsiteCache,
               objectiveWebsiteInFlight,
@@ -1345,7 +1340,6 @@ export class CompanyRecrawlService {
     readonly contactOutcomesByCompany: Map<string, RecrawlSourceOutcome[]>;
     readonly runPersonModelBudget: RunPersonContactModelBudget;
     readonly directoryListingCache: Map<string, readonly B2bDirectoryCompany[]>;
-    readonly budgetStore: BudgetStore;
     readonly costTracker: RecrawlCostTracker;
     readonly objectiveWebsiteCache: Map<string, CachedObjectiveWebsiteResult>;
     readonly objectiveWebsiteInFlight: Map<string, Promise<CachedObjectiveWebsiteResult | null>>;
@@ -2075,16 +2069,6 @@ export class CompanyRecrawlService {
               return typeof value === 'function' ? value.bind(target) : value;
             },
           });
-          const binding = {
-            authorityId: randomUUID(),
-            scopeKey: target.workspaceId,
-            accountKey: companyRunId,
-          };
-          await ctx.budgetStore.open({
-            authorityId: binding.authorityId,
-            scopeKey: binding.scopeKey,
-            accountKey: binding.accountKey,
-          });
           const contactKey = `${target.workspaceId}:${target.companyId}`;
           ctx.contactOutcomesByCompany.set(contactKey, []);
           try {
@@ -2093,7 +2077,6 @@ export class CompanyRecrawlService {
               {
                 prisma: this.deps.appPrisma,
                 providers,
-                budgetStore: ctx.budgetStore,
               },
               {
                 writes,
@@ -2102,7 +2085,7 @@ export class CompanyRecrawlService {
                 ...(target.leadId ? { leadId: target.leadId } : {}),
                 ...(target.icpId ? { icpId: target.icpId } : {}),
                 lawfulBasis,
-                binding,
+                operationId: companyRunId,
                 ingestionBatchId: batchId,
                 runPersonModelBudget: ctx.runPersonModelBudget,
                 ...(l1PrefetchedHomepage ? { prefetchedHomepage: l1PrefetchedHomepage } : {}),
@@ -2159,9 +2142,6 @@ export class CompanyRecrawlService {
             throw error;
           } finally {
             ctx.contactOutcomesByCompany.delete(contactKey);
-            await ctx.budgetStore
-              .close({ workspaceId: target.workspaceId, accountKey: companyRunId, force: true })
-              .catch(() => undefined);
           }
         }
       }

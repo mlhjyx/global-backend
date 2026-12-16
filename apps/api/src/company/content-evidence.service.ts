@@ -1,3 +1,4 @@
+import { requiresTypeReview } from '../claim/website-claim-types';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -654,7 +655,7 @@ export class ContentEvidenceService {
           continue;
         }
 
-        if (claim.status !== 'APPROVED') {
+        if (claim.status !== 'APPROVED' || requiresTypeReview(claim.source?.type, claim.type)) {
           claimEvalById.set(claim.id.toLowerCase(), {
             kind: 'inactive',
             reason: 'UNAPPROVED',

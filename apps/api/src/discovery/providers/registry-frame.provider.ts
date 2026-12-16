@@ -171,7 +171,7 @@ export class RegistryFrameDiscoveryProvider implements CompanyDiscoveryAdapter {
         ...(emptyOutcome ? { outcome: emptyOutcome } : {}),
       };
     }
-    // local_query 血缘：回执身份来自 run 执行预算绑定；缺失即 fail-closed（空集 + 空血缘），
+    // 历史 local_query 回执沿用原绑定；缺失即 fail-closed（空集 + 空血缘），
     // 绝不产出无法与执行器校验对上的回执。
     const authority = ctx.durableBudgetAuthority;
     const runId = ctx.runId;

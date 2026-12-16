@@ -11,7 +11,7 @@
 
 [ci.yml](../../.github/workflows/ci.yml) 仅在 PR 打开、更新、重新打开、添加或移除标签时运行。
 
-- **每次运行**都会扫描密钥，并在 `API build and contracts` 中冻结安装、构建 `@global/contracts`、生成 Prisma Client、构建 `@global/api`（含 TypeScript 类型检查）、运行 ESLint 与 Raw SQL 检查（G17）、重导出 OpenAPI 并校验零漂移。
+- **每次运行**都会扫描密钥，并在 `API build and contracts` 中冻结安装、构建 `@global/contracts`、生成 Prisma Client、构建 `@global/api`（含 TypeScript 类型检查）、核对模型台账与技能目录，运行 ESLint 与 Raw SQL 检查（G17）、重导出 OpenAPI 并校验零漂移。
 - **PR 接口兼容检查**用 `oasdiff` 对比 PR 合并提交的第一父提交与合并结果中的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。带 `breaking-api` 标签的 PR 跳过此项。
 - **PR 按改动路径触发以下检查**。
   - 改动数据库与迁移路径时，运行 `Database checks`。见 [数据库与安全静态检查](ci-gates.md)。

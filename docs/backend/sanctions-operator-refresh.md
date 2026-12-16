@@ -4,7 +4,7 @@
 
 ## 1. 自动每日刷新（常态运行）
 
-API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 默认每 24 小时按周期分桶启动一次 `sanctionsRefreshWorkflow`（可通过 `SANCTIONS_REFRESH_EVERY` 调整周期，受 `SWEEP_SCHEDULER_ENABLED` 总开关控制），由客户 Temporal Worker 执行，按天刷新三份官方名单。
+API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 默认每 24 小时按周期分桶启动一次 `sanctionsRefreshWorkflow`（可通过 `SANCTIONS_REFRESH_EVERY` 调整周期，受 `SWEEP_SCHEDULER_ENABLED` 总开关控制），由客户 Temporal Worker 执行，仅刷新已启用来源。全部关闭时重建索引后返回零源。开启部分来源时仍要求三源覆盖，无法确认完整水位会报告 `SANCTIONS_COVERAGE_INCOMPLETE`。
 
 ## 2. 手工运营刷新命令
 
@@ -17,7 +17,7 @@ API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-sched
 - **只存企业实体**：OFAC 只保留 `sdnType = Entity`，EU 只保留 `subjectType = enterprise`，个人、船舶和飞机只计数不入库。
 - **官方端点与出网保护**：每个源的 URL 和格式必须与种子里的官方地址完全一致（OFAC 为 `sanctionslistservice.ofac.treas.gov`，EU 为 `webgate.ec.europa.eu`）；经 `checkSourcePolicy` 校验（未登记、`SUSPENDED` 或用途不含 `sanctions_screening` 直接拒绝）；只连公网 IP 且逐跳重解析钉 IP（最多 3 次跳转，最终必须 `https`），单跳超时默认 600 秒（`--timeout-seconds` 可调 30–1800），体积上限 32 MiB，严格校验 XML 媒体类型、UTF-8 与禁用 `DOCTYPE`/实体声明。
 - **瞬时重试与收缩保护**：连接中断、超时、DNS 失败或 HTTP 429/5xx 最多试 4 次（间隔 5、15、45 秒）；解析出 0 条或少于现有活跃行数一半时触发收缩保护并拒绝覆盖。
-- **脱敏输出**：只打印计数、日期和主机名，不打印 URL、预签名参数、连接串或名单内容。
+- 输出包含角色、来源、主机、时间、计数和执行状态。失败只保留受控错误码，禁止记录请求地址、连接串和名单正文。
 
 ### 运行命令
 
@@ -35,8 +35,8 @@ node --import tsx scripts/refresh-sanctions-lists.mts --source=ofac_sdn --timeou
 ```
 
 - `--source` 必填：`all`，或 `ofac_sdn`、`ofac_consolidated`、`eu_fsf` 的逗号组合。
-- 退出码：`0` 全部成功，`1` 有源失败，`2` 参数或校验拒绝。输出末行附一条 `sanctionsOperatorRefresh` JSON 便于留证。
-- 重复跑同一份名单幂等，只推进 `last_seen_at` 与 `last_refreshed_at`。OFAC SDN 体积已接近 32 MiB 上限，若超限报 `SANCTIONS_OPERATOR_DOWNLOAD_TOO_LARGE` 须先评审上限再调整。
+- 退出码：`0` 全部成功，`1` 有源失败，`2` 参数或校验拒绝。已生成报告时末行附 `sanctionsOperatorRefresh` JSON。参数或连接校验提前失败时不保证有报告。
+- 重复导入相同内容时核对实体新增、修改和撤回均为零。脚本仍会更新名单版本、最近见到时间、刷新时间、状态、记录数与来源发布日期。遇到 `SANCTIONS_OPERATOR_DOWNLOAD_TOO_LARGE` 须先评审体积上限。
 
 ## 3. 启用与停用筛查门
 
@@ -44,12 +44,21 @@ node --import tsx scripts/refresh-sanctions-lists.mts --source=ofac_sdn --timeou
 
 ```sql
 BEGIN;
-UPDATE sanctions_source
-   SET status = 'ENABLED', updated_at = now()
- WHERE key IN ('ofac_sdn', 'ofac_consolidated', 'eu_fsf')
-   AND last_fetch_status = 'DONE'
-   AND record_count > 0;
--- 预期影响 3 行；不足 3 行请 ROLLBACK 并先排查 last_fetch_status
+DO $$
+DECLARE
+  changed integer;
+BEGIN
+  UPDATE sanctions_source
+     SET status = 'ENABLED', updated_at = now()
+   WHERE key IN ('ofac_sdn', 'ofac_consolidated', 'eu_fsf')
+     AND last_fetch_status = 'DONE'
+     AND record_count > 0;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 3 THEN
+    RAISE EXCEPTION 'SANCTIONS_SOURCE_COVERAGE_INCOMPLETE';
+  END IF;
+END
+$$;
 SELECT key, status, record_count, publish_date, last_refreshed_at, last_fetch_status
   FROM sanctions_source
  ORDER BY key;
@@ -67,8 +76,8 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 
 ### 新名单何时生效
 
-- **客户 Worker**：启动时建一次内存索引，之后每次 `qualify` 开始时都会重建，刷新后下一次评分即生效，无需重启。
-- **API（`accept` 硬门）**：启动时建索引，之后每 `SANCTIONS_INDEX_REBUILD_MS`（默认 1 小时）重建一次。名单更新后，采纳暂缓到 API 索引追上库内刷新时间，再重试。
+- **客户 Worker** 在启动时建索引，并定期更新。整批 `qualify` 会尝试重建，单公司评分不强制重建。重建失败时不能仅凭评分完成认定已使用新名单。
+- **API** 启动时建索引，按 `SANCTIONS_INDEX_REBUILD_MS` 定期更新，默认一小时。`accept` 还会尝试追赶数据库水位，仍未追上时暂缓采纳。
 
 ## 4. 新鲜度拦截与告警
 

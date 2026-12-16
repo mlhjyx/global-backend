@@ -7,6 +7,7 @@ import {
   Optional,
   Param,
   ParseUUIDPipe,
+  ParseIntPipe,
   Patch,
   Post,
   Query,
@@ -77,7 +78,7 @@ class GenerateWithAttemptDto {
   attemptId?: string;
 }
 
-/** ICP 生成专用：用户显式确认的目标市场与多 ICP 专项聚焦参数（不影响 Grant 哈希）。 */
+/** ICP 生成专用：用户显式确认的目标市场与多 ICP 专项聚焦参数。 */
 class GenerateIcpDto extends GenerateWithAttemptDto {
   @ApiPropertyOptional({
     type: [String],
@@ -110,6 +111,11 @@ class GenerateIcpDto extends GenerateWithAttemptDto {
   @IsString({ each: true })
   @Length(1, 60, { each: true })
   buyerRoles?: string[];
+
+  @ApiPropertyOptional({ type: Boolean, description: '仅将具备所选任一买家角色证据的企业列入正式名单，默认仅作偏好。' })
+  @IsOptional()
+  @IsBoolean()
+  strictBuyerRoles?: boolean;
 
   @ApiPropertyOptional({
     enum: ['distribution', 'factory_direct', 'equipment_integration'],
@@ -186,6 +192,7 @@ export class IcpController {
         (dto.name !== undefined ||
           dto.productLines !== undefined ||
           dto.buyerRoles !== undefined ||
+          dto.strictBuyerRoles !== undefined ||
           dto.procurementScenario !== undefined ||
           dto.peerExclusionNotes !== undefined),
     );
@@ -202,6 +209,7 @@ export class IcpController {
                     name: dto?.name,
                     productLines: dto?.productLines,
                     buyerRoles: dto?.buyerRoles,
+                    strictBuyerRoles: dto?.strictBuyerRoles,
                     procurementScenario: dto?.procurementScenario,
                     peerExclusionNotes: dto?.peerExclusionNotes,
                   },
@@ -378,10 +386,10 @@ export class IcpController {
   @ApiOperation({
     summary: '触发审计合规的存量 Lead 重判（经 Outbox 和 rejudgeWorkflow，保护人工决策）',
     description:
-      '要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。',
+      '要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。同一工作空间和 ICP 下，同一 attemptId 和相同规范化参数返回原受理回执，参数变化返回 409 IDEMPOTENCY_CONFLICT。新请求没有候选时返回 409 NO_REJUDGE_CANDIDATES。有候选时在同一事务内登记受理回执并投递 LeadRejudgeRequested。',
   })
   @ApiConflictResponse({
-    description: 'INVALID_STATE 或 NO_REJUDGE_CANDIDATES',
+    description: 'INVALID_STATE、IDEMPOTENCY_CONFLICT 或 NO_REJUDGE_CANDIDATES',
     schema: ICP_CONFLICT_RESPONSE_SCHEMA,
   })
   @ApiBody({ type: RejudgeIcpLeadsDto })
@@ -478,11 +486,14 @@ export class IcpController {
   @RequireScopes('acquisition:review')
   @HttpCode(200)
   @ApiOperation({ summary: '人工确认查询计划（DRAFT → READY，Discover 可执行）' })
+  @ApiQuery({ name: 'expectedVersion', type: Number, required: false, description: '确认时用户看到的计划版本' })
+  @ApiConflictResponse({ description: '计划版本、状态或已确认的产品发生变化' })
   @ApiEnvelope(QueryPlanDto)
   async confirmQueryPlan(
     @Ctx() ctx: RequestContext,
     @Param('planId', ParseUUIDPipe) planId: string,
+    @Query('expectedVersion', new ParseIntPipe({ optional: true })) expectedVersion?: number,
   ): Promise<Enveloped<QueryPlanDto>> {
-    return envelope(QueryPlanDto.from(await this.icps.confirmQueryPlan(ctx, planId)));
+    return envelope(QueryPlanDto.from(await this.icps.confirmQueryPlan(ctx, planId, expectedVersion)));
   }
 }

@@ -19,7 +19,6 @@ import { createSuspendedSourceDomainsReader } from "../model-gateway/vendor-web-
 import { buildGatewayProvider } from "../model-gateway/model-providers.config";
 import { AiTraceSink } from "../model-gateway/ai-trace.sink";
 import { attachAuxiliaryCustomerWorkers, resolveCustomerWorkerRuntimeSpec } from "./worker-tenant-runtime";
-import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import { createUnderstandingActivities } from "./understanding.activities";
 import { createCampaignPlanningActivities } from "./campaign-planning.activities";
 import { BUILTIN_SKILLS } from "../skills/generated/builtin-skill-catalog";
@@ -187,6 +186,10 @@ async function main(): Promise<void> {
   // continues on the unchanged managed path below.
   const lane = devFastLaneWorkerLane(devFastLane, releaseIdentity, admission);
   if (lane.active && devFastLane.enabled) {
+    if (process.env.NODE_ENV !== 'production' || process.env.APP_ENVIRONMENT !== 'development' ||
+        process.env.RUNTIME_IMAGE_REFERENCE?.trim()) {
+      throw new Error('DEV_FAST_LANE_SOURCE_ENVIRONMENT_INVALID');
+    }
     return runDevFastLaneWorker(devFastLane);
   }
   if (devFastLane.enabled) {
@@ -346,7 +349,7 @@ async function main(): Promise<void> {
     console.error("[worker] customer worker ops principal check failed:", error);
     await holdPlatformNotReady("CUSTOMER_WORKER_OPS_DATABASE_UNAVAILABLE");
   }
-  const budgetStore = createWorkspaceBudgetStore();
+
   // 部署期已通过 seed-platform-catalogs 写入平台目录；worker 启动只经 app_user 做只读就绪校验。
   try {
     const catalogSummary = await verifyPlatformCatalogsReadOnly(prisma, {
@@ -376,7 +379,6 @@ async function main(): Promise<void> {
   const gateway = new RouterModelGateway(
     new ModelRouter(registry),
     new AiTraceSink(prisma),
-    budgetStore,
     createSuspendedSourceDomainsReader(prisma),
   );
   // S0 技能运行时：DB 解析器（ops 启停生效；解析结果写不可变快照）。
@@ -389,9 +391,9 @@ async function main(): Promise<void> {
   const discoveryV3Gateway = await configureDiscoveryV3GatewayWorker(prisma, gateway);
 
   // 收口②：**唯一执行闸门**——全部原始出网（搜索/抓取/结构化 API/SMTP）经同一个 ToolBroker
-  // （allowedTools 白名单 + source_policy fail-closed + 预算 reserve-settle + 限流 + Trace）。
+  // （allowedTools 白名单 + source_policy fail-closed + 调用次数上限 + 限流 + Trace）。
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
-  const safetyComposition = createManagedContactEnrichmentSafety({ gateway, prisma, budgetStore, sourcePolicyReader });
+  const safetyComposition = createManagedContactEnrichmentSafety({ gateway, prisma, sourcePolicyReader });
   const broker = safetyComposition.broker;
   const taxonomy = new TaxonomyResolver(
     prisma,
@@ -496,7 +498,6 @@ async function main(): Promise<void> {
         prisma,
         gateway,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         skills: skillResolver,
       }),
       ...createDiscoveryActivities({
@@ -522,7 +523,7 @@ async function main(): Promise<void> {
       // Run 2.0（M0④）：深挖单公司活动（画像/精判/信号/联系人 + job 状态写回）；Phase 2 方案 B 流式三段漏斗。
       ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
       ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
-      ...createWebsiteBlockedRetryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore }),
+      ...createWebsiteBlockedRetryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry }),
       ...createRawSourceActivities({ prisma }),
       ...createQualifyActivities({
         prisma,
@@ -540,7 +541,6 @@ async function main(): Promise<void> {
         ownerDb: workerOpsDb,
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
       }),
       // P1-19 / DC5a：联系人邮箱再验证（由 API 内 SweepSchedulerService 按 24h 调度，
       // 可通过 CONTACT_REVERIFY_SWEEP_ENABLED=off 单独暂停；前置门与成本/熔断/单飞锁护栏在活动内执行）。

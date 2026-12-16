@@ -62,6 +62,9 @@ export type ContactRecommendedChannel = 'email' | 'linkedin_first' | 'manual_rev
 
 export interface ContactEligibilityResult {
   emailHash: string;
+  buyerCompanyId: string | null;
+  countryCode: string | null;
+  diffusionCommerciale: boolean | null;
   found: boolean;
   state: EmailVerificationState;
   /** contact_point.confidence（0–100；未找到为 null）。 */
@@ -71,7 +74,7 @@ export interface ContactEligibilityResult {
   contactPointId: string | null;
   allowedActions: string[];
   catchAllPolicy: ContactEligibilityPolicy | null;
-  /** D3 法域多通道合规策略（缺公司法域元数据时为 null）。 */
+  /** 查无联系点时为 null。市场不明的已匹配联系点仍需核实本次用途。 */
   d3Policy: ContactEligibilityD3Policy | null;
   /** 推荐首触达通道：D3 需同意 → linkedin_first；允许外发（VALID 或通过送达控量门槛的 CATCH_ALL_RISKY）→ email；其余有领英的 Catch-All → linkedin_first，否则 manual_review。 */
   recommendedChannel: ContactRecommendedChannel;
@@ -121,7 +124,10 @@ export class ContactEligibilityService {
   async check(
     workspaceId: string,
     emails: readonly unknown[],
-    target: { contactPointId?: string; hasExplicitConsent?: boolean } = {},
+    target: {
+      contactPointId?: string; buyerCompanyId?: string;
+      hasExplicitConsent?: boolean; hasPurposeEvidence?: boolean;
+    } = {},
   ): Promise<ContactEligibilityResult[]> {
     if (!Array.isArray(emails)) {
       invalid('OUTREACH_ELIGIBILITY_INVALID_BATCH', 'emails must be an array');
@@ -133,8 +139,10 @@ export class ContactEligibilityService {
       );
     }
     const point = target.contactPointId?.toLowerCase();
-    if ((target.hasExplicitConsent !== undefined && !point) || (point && emails.length !== 1)) {
-      invalid('OUTREACH_ELIGIBILITY_AMBIGUOUS_TARGET', 'a single address and a bound contact point are required');
+    const buyer = target.buyerCompanyId?.toLowerCase();
+    if (((target.hasExplicitConsent !== undefined || target.hasPurposeEvidence !== undefined) && !point && !buyer) ||
+        ((point || buyer) && emails.length !== 1)) {
+      invalid('OUTREACH_ELIGIBILITY_AMBIGUOUS_TARGET', 'a single address and a bound recipient are required');
     }
     const canonical = [...new Set(emails.map((email) => this.canonicalEmail(email)))];
     if (canonical.length === 0) return [];
@@ -161,13 +169,13 @@ export class ContactEligibilityService {
           page_location: string;
           status: string;
           confidence: number | null;
-          company_country?: string | null;
+          company_id: string | null;
           company_name?: string | null;
           has_linkedin?: boolean | null;
         }>
       >`
         SELECT cp.id, cp.value, cp.verification_state, cp.confidence, cp.page_location, cp.status,
-               co.country AS company_country,
+               co.id AS company_id,
                co.name AS company_name,
                EXISTS (
                  SELECT 1 FROM contact_point lp
@@ -176,7 +184,7 @@ export class ContactEligibilityService {
         FROM contact_point cp
         LEFT JOIN canonical_contact cc ON cc.id = cp.contact_id
         LEFT JOIN canonical_company co ON co.id = cc.company_id
-        WHERE cp.type = 'email' AND cp.value IN (${Prisma.join(ciphertexts)})`,
+        WHERE cp.workspace_id = ${workspaceId}::uuid AND cp.type = 'email' AND cp.value IN (${Prisma.join(ciphertexts)})`,
     );
     const strongest = new Map<
       string,
@@ -184,7 +192,7 @@ export class ContactEligibilityService {
         state: EmailVerificationState;
         score: number | null;
         contactPointId: string;
-        companyCountry: string | null;
+        companyId: string | null;
         companyName: string | null;
         pending: boolean;
         hasLinkedin: boolean;
@@ -192,7 +200,7 @@ export class ContactEligibilityService {
     >();
     for (const row of rows) {
       // Never use an unrelated contact's stronger state for a bound recipient.
-      if (point && row.id !== point) continue;
+      if ((point && row.id !== point) || (buyer && row.company_id !== buyer)) continue;
       const email = ciphertextToEmail.get(row.value);
       if (!email) continue; // 理论不可达：查询按密文集过滤
       const pending = isPendingImageContact({ pageLocation: row.page_location, status: row.status, verificationState: row.verification_state });
@@ -204,27 +212,68 @@ export class ContactEligibilityService {
           pending,
           score: row.confidence ?? null,
           contactPointId: row.id,
-          companyCountry: row.company_country ?? null,
+          companyId: row.company_id,
           companyName: row.company_name ?? null,
           hasLinkedin: row.has_linkedin === true,
         });
       }
     }
 
+    // 一个职能邮箱可以没有个人联系点。仅使用本空间已绑定的公司和精确登记号，
+    // 同时覆盖原始 sourceAttributes 与归一化后只保留 reg_number 的来源。
+    const ids = new Set([...strongest.values()].flatMap((hit) => hit.companyId ? [hit.companyId] : []));
+    if (buyer) ids.add(buyer);
+    const policies = ids.size === 0 ? [] : await this.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.$queryRaw<Array<{ id: string; country: string | null; commercial: boolean | null }>>`
+        SELECT co.id, co.country,
+               bool_and(CASE lower(trim(flag.value)) WHEN 'false' THEN false WHEN 'true' THEN true END) AS commercial
+        FROM public.canonical_company co
+        LEFT JOIN LATERAL (
+          SELECT co.attributes #>> '{registry,sourceAttributes,diffusionCommerciale}' AS value
+          UNION ALL
+          SELECT e.attributes ->> 'diffusionCommerciale'
+          FROM (
+            SELECT coalesce(co.attributes #>> '{registry,reg_number}', co.attributes #>> '{registry,regNumber}') AS reg_number
+            WHERE co.attributes #>> '{registry,scheme}' = 'fr_siren'
+            UNION ALL
+            SELECT r.payload #>> '{identifier,value}'
+            FROM public.identity_link l
+            JOIN public.raw_source_record r ON r.id = l.raw_record_id AND r.workspace_id = l.workspace_id
+            WHERE l.workspace_id = co.workspace_id AND l.canonical_type = 'company' AND l.canonical_id = co.id
+              AND r.provider_key = 'registry_frame' AND r.ingest_status = 'ACCEPTED'
+              AND r.payload #>> '{identifier,scheme}' = 'fr_siren'
+          ) refs
+          JOIN public.registry_entity e
+            ON e.scheme = 'fr_siren' AND e.country = 'FR' AND e.reg_number = refs.reg_number
+        ) flag ON true
+        WHERE co.workspace_id = ${workspaceId}::uuid AND co.id IN
+          (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify([...ids])}::jsonb))
+        GROUP BY co.id, co.country
+      `,
+    );
+    const byCompany = new Map(policies.map((company) => [company.id, company]));
     const catchAllConfig = resolveCatchAllSendPolicyFromEnv();
 
     return canonical.map((email) => {
       const hit = strongest.get(email);
+      const company = byCompany.get(buyer ?? hit?.companyId ?? '');
+      const countryCode = company?.country?.trim().toUpperCase() || null;
+      const diffusionCommerciale = company?.commercial ?? null;
       const state = hit?.state ?? 'UNKNOWN';
       const emailType = classifyContactEmail(email).emailType;
       const isPersonalEmail = emailType === 'personal' || emailType === 'other';
       const d3Decision =
-        hit && hit.companyCountry
+        hit
           ? evaluateMultiChannelOutreachPolicy({
-              country: hit.companyCountry,
+              country: countryCode,
               companyName: hit.companyName ?? '',
               isPersonalEmail,
-              hasExplicitConsent: !!point && target.hasExplicitConsent === true,
+              // A company channel has no contactPointId. Require the same buyer
+              // in both the recipient lookup and the scoped company policy.
+              hasExplicitConsent: target.hasExplicitConsent === true &&
+                (!!point || (!!buyer && company?.id === buyer && hit.companyId === buyer)),
+              hasPurposeEvidence: !!(point || buyer) && target.hasPurposeEvidence === true,
+              diffusionCommerciale,
             })
           : null;
       const d3Policy: ContactEligibilityD3Policy | null = d3Decision
@@ -243,7 +292,7 @@ export class ContactEligibilityService {
           {
             state: 'CATCH_ALL_RISKY',
             score: effectiveScore,
-            country: hit?.companyCountry,
+            country: countryCode,
           },
           catchAllConfig,
         );
@@ -275,6 +324,9 @@ export class ContactEligibilityService {
               : 'manual_review';
       return {
         emailHash: this.emailHash(email),
+        buyerCompanyId: company?.id ?? null,
+        countryCode,
+        diffusionCommerciale,
         found: hit !== undefined,
         state,
         score: hit ? hit.score : null,

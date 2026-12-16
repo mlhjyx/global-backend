@@ -56,7 +56,7 @@ export interface ExecutionContext {
     receipt: DurableExecutionReceipt,
   ) => void;
   /**
-   * A 方案（local_query）：run 的执行预算绑定身份。零出网 provider 用它构造确定性
+   * 旧版 local_query 回执的兼容字段。零出网 provider 用它构造确定性
    * durable 回执（authorityId/accountId 必须与执行器最终校验的绑定一致）；
    * 有物理调用的 provider 忽略此字段（回执来自 ToolBroker/网关）。
    */

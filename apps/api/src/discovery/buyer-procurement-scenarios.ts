@@ -232,7 +232,7 @@ export function draftBuyerProcurementScenarios(input: {
         product,
         productLine: product,
         buyerType: SCENARIO_BUYER_TYPES[id],
-        recommended: id === 'distribution',
+        recommended: false,
         rationale: criteria.searchPurpose,
         evidenceRefs,
         ...criteria,

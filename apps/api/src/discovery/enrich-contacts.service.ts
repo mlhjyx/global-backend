@@ -31,7 +31,6 @@ export class ContactEnrichmentService {
       maxProbe?: number;
       attemptId?: string;
     },
-    compactJws?: string,
   ): Promise<EnrichCompanyContactsResult> {
     if (!isValidLawfulBasis(opts?.lawfulBasis)) {
       throw new ForbiddenException({
@@ -60,7 +59,6 @@ export class ContactEnrichmentService {
         ...(opts.maxProbe === undefined ? {} : { maxProbe: opts.maxProbe }),
         ...(opts.attemptId === undefined ? {} : { attemptId: opts.attemptId }),
       },
-      compactJws,
     );
     await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       recordPersonalDataAccess(tx, {

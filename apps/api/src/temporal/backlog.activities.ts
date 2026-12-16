@@ -100,7 +100,6 @@ export interface BacklogActivityDependencies {
   readonly ownerDb: unknown;
   readonly broker?: unknown;
   readonly runtimeTelemetry?: unknown;
-  readonly budgetStore?: unknown;
   readonly platformWriter?: unknown;
   readonly activityRunId?: () => string | undefined;
 }

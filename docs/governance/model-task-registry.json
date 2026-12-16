@@ -32,6 +32,13 @@
         "apps/api/src/market-candidate-generation/generation.service.ts#PREVIEW_NOTE",
         "apps/api/src/market-candidate-generation/generation-output.ts#GENERATION_OUTPUT_SCHEMA"
       ],
+      "schemaDependencies": [
+        "apps/api/src/market-candidate-generation/generation-output.ts#proposalProperties",
+        "apps/api/src/market-candidate-generation/generation-output.ts#statement",
+        "apps/api/src/market-candidate-generation/generation-output.ts#statementProperties",
+        "apps/api/src/market-candidate-generation/generation-output.ts#text"
+      ],
+      "schemaDependencyHash": "d24077c426b0d9de87bd13fe02d3af726fa021157b66ce136ca0bae95aaebbcd",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
@@ -66,7 +73,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
@@ -91,7 +99,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
@@ -118,7 +127,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
@@ -136,6 +146,11 @@
         "apps/api/src/common/catalog-page.ts#CATALOG_PAGE_SYSTEM",
         "apps/api/src/common/catalog-page.ts#CATALOG_PAGE_SCHEMA"
       ],
+      "schemaDependencies": [
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#attributeScalarSchemas",
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#attributeValueSchema"
+      ],
+      "schemaDependencyHash": "c3d787556a346f9dbf106712e45421968561437392c949995818f0c612d39b4a",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
       "routeTier": "flash",
@@ -152,8 +167,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "0230c1489f764bc430f4fb7a1b7d3f922503f35e26b0a7360bacd9576631e905",
+      "promptVersion": "prompt-v5",
+      "promptTemplateHash": "c7c584af9cd2da38a362d78992c3c6bb155c52194b6d8a643a0f73f29e4bfa39",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -224,7 +239,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
@@ -252,7 +268,11 @@
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
       ],
       "cacheable": false,
-      "registeredOnly": false
+      "registeredOnly": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-astra",
+        "gpt-6-luna"
+      ]
     },
     "contact.find_decision_makers": {
       "promptVersion": "prompt-v3",
@@ -262,6 +282,10 @@
         "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
+      "schemaDependencies": [
+        "apps/api/src/execution-limits/execution-envelope.ts#MAX_CONTACTS_PER_DISCOVERY_ADAPTER"
+      ],
+      "schemaDependencyHash": "cb4f4f274cffd1f890ddd3ef45c415b24c00824256100def200720dc65577cdc",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
@@ -312,6 +336,10 @@
         "apps/api/src/ai-tasks/directory-members-extract-schema.ts#buildDirectoryMembersExtractionPrompt",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
+      "schemaDependencies": [
+        "apps/api/src/ai-tasks/directory-members-extract-schema.ts#DIRECTORY_MEMBERS_LIST_KINDS"
+      ],
+      "schemaDependencyHash": "2c0bea852924c7f8ec896ae69e09b431e673fa2ed0f6f4fff82c756db3ec4f9d",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
@@ -335,6 +363,11 @@
         "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#buildPagePersonContactsChunkPrompt",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
+      "schemaDependencies": [
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#PAGE_PERSON_CONTACTS_COMPANY_ITEM_KINDS",
+        "apps/api/src/ai-tasks/page-person-contacts-extract-schema.ts#PAGE_PERSON_CONTACTS_PERSON_ITEM_KINDS"
+      ],
+      "schemaDependencyHash": "0271f91aa5600ac8eed27f8fa5927891c9e841ecd5efb5f6264f197825bc6135",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
@@ -406,8 +439,8 @@
       ]
     },
     "discovery.quick_judge": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "4c661f249adc65c776e63f08ddc2f04573053e4c927d968a18b785f7c1c274ea",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "168ff6750c1ba98af355730d9293546a0821e82d3ccc3dcf6c70d12430a9e2de",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -429,14 +462,15 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
     },
     "discovery.qualify_fit": {
-      "promptVersion": "prompt-v4",
-      "promptTemplateHash": "1ecee93d35791623d30f98629e32f2a83db22b0e8d169f0f3284b60f07a917a5",
+      "promptVersion": "prompt-v6",
+      "promptTemplateHash": "2221dff16e9a9442d7e4e320cb04aaf61e8f37eac93a4356a46f0132e2793a44",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -465,14 +499,15 @@
         "MODEL_ACQUISITION_REASONING_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
-        "JUDGE_ALLOW_FLASH"
+        "JUDGE_ALLOW_FLASH",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "cacheable": true,
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v5",
-      "promptTemplateHash": "b9b336a96bf4589b1daf323ec7979bb09f2db9b7120568ccdfac06cbae6ab43e",
+      "promptVersion": "prompt-v6",
+      "promptTemplateHash": "df55a4b24449bb38b077cf221249460269ca2416d19fed11a695faaf00cc11cd",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -481,6 +516,10 @@
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE",
         "apps/api/src/discovery/source-yield-allocator.ts#formatBanditAllocationNote"
       ],
+      "schemaDependencies": [
+        "apps/api/src/execution-limits/execution-envelope.ts#MAX_QUERY_PLANNER_QUERIES"
+      ],
+      "schemaDependencyHash": "3c1a6daf8e99141b6785e4bb39e6e03b9015477de73a5f03c56968a8f0436c74",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
       "routeTier": "reasoning",
@@ -541,8 +580,8 @@
       "registeredOnly": true
     },
     "campaign.plan": {
-      "promptVersion": "prompt-v1",
-      "promptTemplateHash": "a445f226a1a55a884f592f1daedd29b554659473dd15ee40ec2e4560641bf263",
+      "promptVersion": "prompt-v2",
+      "promptTemplateHash": "fd454660e5e4bef67240e4d131336aa595af6e9e3afb45788c0131af8cb6530e",
       "promptSources": [
         "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
         "apps/api/src/temporal/campaign-planning.activities.ts#campaignPlanReplanPrompt"
@@ -627,7 +666,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
@@ -654,7 +694,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
@@ -681,7 +722,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -792,7 +834,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -817,7 +859,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v1",
+      "promptVersion": "prompt-v2",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -842,7 +884,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -978,7 +1020,11 @@
         "公司资料"
       ],
       "cacheable": false,
-      "timingNotes": "每轮使用任务总限；轮数和工具次数另有限额。"
+      "timingNotes": "每轮使用任务总限；轮数和工具次数另有限额。",
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-astra",
+        "gpt-6-luna"
+      ]
     },
     {
       "id": 15,
@@ -1002,7 +1048,11 @@
         "公司资料",
         "个人数据"
       ],
-      "cacheable": false
+      "cacheable": false,
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-astra",
+        "gpt-6-luna"
+      ]
     },
     {
       "id": 16,
@@ -1069,7 +1119,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1095,7 +1146,8 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1150,12 +1202,13 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1175,12 +1228,13 @@
         "MODEL_ACQUISITION_TASK_MODELS",
         "MODEL_ACQUISITION_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
-        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1203,12 +1257,13 @@
         "MODEL_ACQUISITION_REASONING_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
-        "JUDGE_ALLOW_FLASH"
+        "JUDGE_ALLOW_FLASH",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1230,12 +1285,13 @@
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
         "JUDGE_ALLOW_FLASH",
-        "JUDGE_CONTRACT_MODE"
+        "JUDGE_CONTRACT_MODE",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1264,7 +1320,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1287,12 +1343,13 @@
         "MODEL_ACQUISITION_REASONING_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
-        "JUDGE_ALLOW_FLASH"
+        "JUDGE_ALLOW_FLASH",
+        "EVIDENCE_BLOCKS_VERSION"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1722,7 +1779,11 @@
         "apps/api/src/discovery/providers/model-web-search.provider.ts#describeModelSearchMarkets",
         "apps/api/src/discovery/model-web-search/model-web-search.ts#marketWebSearchTools"
       ],
-      "promptTemplateHash": "7dc0b1b4816c50c4329ae35bc81bc221c545fa2afcf7be167b2a821e6762cac4"
+      "promptTemplateHash": "7dc0b1b4816c50c4329ae35bc81bc221c545fa2afcf7be167b2a821e6762cac4",
+      "sourceFallbackModelsWhenEnabled": [
+        "gpt-6.2-astra",
+        "gpt-6-luna"
+      ]
     },
     {
       "id": 45,

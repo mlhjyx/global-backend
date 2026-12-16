@@ -1,3 +1,4 @@
+import { ensureBuyerRoleForDelivery } from '../discovery/buyer-role-scope';
 import { hasDepartureSignal } from '../discovery/contact-provenance';
 import { lookupDiscoverySource } from './discovery-source-ref';
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
@@ -167,6 +168,7 @@ export class LeadService {
       icpId?: string;
       queue?: string;
       status?: string;
+      buyerRoleStatus?: 'unknown' | 'other';
       limit: number;
       cursor?: string;
       includeUnjudged?: boolean;
@@ -829,9 +831,13 @@ export class LeadService {
         // accept 重试已完成所有当前安全复核；保持原 event/decision 幂等，不产生第二份交棒事实。
         if (alreadyAtTarget) return withQueueBasis(lead, false);
         const icp = await tx.icpDefinition.findUnique({
-          where: { id: lead.icpId },
-          select: { version: true },
+          where: { id: lead.icpId, workspaceId: ctx.workspaceId },
+          select: { version: true, companyAttributes: true },
         });
+        if (!icp) throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'lead profile unavailable' } });
+        await ensureBuyerRoleForDelivery(tx, icp.companyAttributes, {
+          workspaceId: ctx.workspaceId, icpId: lead.icpId, companyId: lead.canonicalCompanyId, domain: company.domain,
+        }, lead.fitReasons);
         // 鲜度模型（L1）：取本公司 + 其联系人 field_evidence **每个字段的最新抓取时刻**算 valid_until
         //（重抓可延长该字段的有效期），字段之间再取最早失效。groupBy 有界（每字段一行，一家公司几十行）；
         // entity_id 全局唯一 uuid + withWorkspace(RLS) 双重作用域。

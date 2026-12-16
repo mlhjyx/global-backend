@@ -4,12 +4,12 @@ description: 对开发信回复做闭集意图分类（7 枚举 + 置信度 + �
 license: Proprietary
 metadata:
   platform.skill-key: engage.reply_classify
-  platform.version: 1.0.1
+  platform.version: 1.0.2
   platform.skill-kind: model_task
   platform.tenant-default: enabled
   platform.pack-type: growth_motion
   platform.task-contract: engage.reply_classify
-  platform.task-contract-digest: "908d945ebd594755710d8cd35d3131866b9c1445c53c9c4877692fb04a13c5dd"
+  platform.task-contract-digest: "2d76673f16fe45cc9b2ee1dcb83256483a2820520403c1cc1427174c06b91bb9"
   platform.risk: low
   platform.human-gate: "false"
   platform.budget-cents: "10"

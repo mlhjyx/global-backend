@@ -118,9 +118,9 @@ export function rollbackPlan(): ReadonlyArray<{
       minutes: 0.5,
     },
     {
-      action: '重启受管进程',
+      action: '重建托管 API 与客户 Worker',
       detail:
-        'sudo bash local-config/global/runtime.sh restart api worker（worker 是判定活动执行者，必须一起重启）',
+        '按已授权的 RUNBOOK 执行 sudo env DOCKER_CONTEXT=default /global/local-config/global/runtime.sh up -d --no-deps --force-recreate api worker',
       minutes: 2,
     },
     {

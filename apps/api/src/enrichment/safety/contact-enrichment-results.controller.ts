@@ -96,7 +96,7 @@ export class ContactEnrichmentResultsController {
     operationId: "listContactEnrichmentResults_v1",
     summary: "读取公司已准入的联系人补强结果",
     description:
-      "固定 page10，createdAt/id keyset；仅原持久元数据，不消费 Grant、不恢复、不结算、不外联。",
+      "固定 page10，createdAt/id keyset；仅原持久元数据、不恢复、不结算、不外联。",
   })
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiQuery({
@@ -160,7 +160,7 @@ export class ContactEnrichmentResultsController {
     operationId: "readContactEnrichmentResult_v1",
     summary: "读取原联系人补强操作结果",
     description:
-      "跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。",
+      "跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。",
   })
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiParam({
@@ -195,7 +195,7 @@ export class ContactEnrichmentResultsController {
     operationId: "recoverContactEnrichmentResult_v1",
     summary: "显式恢复原结果的核对与领域保存",
     description:
-      "仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不要求新 Grant，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。",
+      "仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。",
   })
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiParam({

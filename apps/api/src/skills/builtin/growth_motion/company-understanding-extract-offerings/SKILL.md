@@ -4,12 +4,12 @@ description: 从企业官网页面文本抽取结构化的产品/服务（Offeri
 license: Proprietary
 metadata:
   platform.skill-key: company.understanding.extract_offerings
-  platform.version: 1.1.0
+  platform.version: 1.1.1
   platform.skill-kind: model_task
   platform.tenant-default: enabled
   platform.pack-type: growth_motion
   platform.task-contract: company_understanding.extract_offerings
-  platform.task-contract-digest: c67408bbdf2b8f8e9602a6fb13fafdbc03945a1bd93dc4282ad21c719c7c6227
+  platform.task-contract-digest: 8aefdec7c0b5e7c6db85ea63cdf4be9a6b696e44f3495ed4c2a50b6c7b070640
   platform.risk: low
   platform.human-gate: "false"
   platform.budget-cents: "20"

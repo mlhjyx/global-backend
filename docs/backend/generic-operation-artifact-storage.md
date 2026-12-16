@@ -17,14 +17,14 @@
 
 | 时钟 | 来源 | 典型值 |
 | --- | --- | --- |
-| 清单行 `expires_at` | 调用方（[discovery-v3-artifact.execution.ts](../../apps/api/src/durable-results/artifact/discovery-v3-artifact.execution.ts)）按工具 `ttlSeconds` 从本次写入起算 | `PERSONAL_DATA` 为 1 天 |
+| 清单行 `expires_at` | 调用方（[discovery-v3-artifact.execution.ts](../../apps/api/src/durable-results/artifact/discovery-v3-artifact.execution.ts)）按工具 `ttlSeconds` 从本次写入起算 | `PERSONAL_DATA` 最长 1 天 |
 | 存储桶生命周期 | [generic-operation-artifact-lifecycle.json](../../infra/minio/generic-operation-artifact-lifecycle.json)，按当前版本的 `LastModified` 计算 | `PERSONAL_DATA` 1 天、`CONFIDENTIAL_TENANT` 7 天、`PUBLIC_ORGANIZATION` 30 天 |
 
 由于对象复用不会改变原有对象的 `LastModified`，为避免后续清单尚在有效期内而底层对象已被桶生命周期清理，`promote` 接收 `retainUntil`（即本次清单的 `expiresAt`），按对象响应头 `x-amz-expiration` 公布的到期时间处理：
 
 - 现有版本到期时间 `>= retainUntil`：原样复用，不动对象。
 - 现有版本到期时间 `< retainUntil` 或未公布到期时间：执行自复制 `CopyObject`（保留首写者的元数据、`ContentType`、`artifact-privacy` 标签和 `AES256` 加密），生成新的当前版本以重置 `LastModified`，旧版本变为非当前版本并由 `NoncurrentVersionExpiration` 规则到期清理。复制后再执行一次 `HEAD` 校验对象合同全等，不匹配则报 `GENERIC_OPERATION_ARTIFACT_INVALID`。
-- 复制本身失败时不会阻断当前操作：系统返回已校验过的现有版本，并记录固定告警码 `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED`（日志不含端点、键名和凭据）。未传 `retainUntil` 的调用（如恢复路径）保持纯复用语义。
+- 未传 `retainUntil` 时直接复用。复制失败时，普通调用返回已校验版本并记录 `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED`。V3 写入要求 `requireAcknowledgedWrite`，复制失败或调用已取消时抛出 `GENERIC_OPERATION_ARTIFACT_PROMOTE_ACK_UNKNOWN`，不能把旧版本记为本次已确认写入。
 
 运行账号直连产物桶，IAM 限制正式键必须带匹配的 `artifact-privacy` 标签，且业务路径的删除与分片中止仅限于暂存键；租户隔离由应用层键生成校验、数据库约束和 RLS 共同保证。
 
@@ -34,7 +34,7 @@
 
 1. **标签核对**：先逐版本读取标签，只要发现任一版本不是唯一的 `artifact-privacy=PERSONAL_DATA`，就整键拒绝并报 `PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE` 交由命令重试；读取时版本已消失按已删处理。
 2. **安全删除顺序**：先删非当前版本，再删当前版本，最后删删除标记。这样可以避免删除当前版本时旧版本短暂复活可读；若删除标记下还压着对象版本，则先清对象版本再删标记。
-3. **并发复查与时间片**：删完后再列一次，若并发续期又产生了新版本则继续清扫（最多 3 轮，仍不为空则交持久重试）。单次删除返回 204 但不带 `x-amz-version-id` 时，必须按版本号读回确认 `NoSuchVersion` 才继续。单次尝试时间预算 60 秒（`ERASE_TIME_BUDGET_MS`），超时后停发新请求，通过命令表重试和工作流退避重放接着清扫，避免活动超时卡死。
+3. **并发复查与时间片**：删完后再列一次，若并发续期又产生了新版本则继续清扫（最多 3 轮，仍不为空则交持久重试）。单次删除返回 204 但不带 `x-amz-version-id` 时，按版本号回读。`NoSuchVersion` 或 `NoSuchKey` 可确认已不存在。模糊的 404 还要核对存储桶，无法确认缺失或版本仍存在时转交重试。单次尝试时间预算 60 秒（`ERASE_TIME_BUDGET_MS`），超时后停发新请求，通过命令表重试和工作流退避重放接着清扫，避免活动超时卡死。
 4. **回执与共享围栏**：命令回执只反映该命令所记版本的状态（删到为 `DELETED`，早已被清为 `ABSENT`，两者均代表确认不可读）。多主体指向同一摘要时，只有所有引用主体都已立墓碑才建清理命令（否则保持 `SHARED_OBJECT_STILL_REFERENCED`）；一旦清理命令建立，围栏拒绝任何新主体绑定。
 
 清理专用账号通过 IAM `ForAllValues:StringLike` 与 `Null: false` 限制只能按完整内容寻址前缀列版本；整租户清理按数据库交接的精确键清扫全部版本，v1 共享键在仍有其他租户引用时予以保留。
@@ -44,4 +44,5 @@
 | 错误码 | 位置 | 含义 |
 | --- | --- | --- |
 | `GENERIC_OPERATION_ARTIFACT_OBJECT_MISSING` | `store.read` 遇到 NotFound | 对象已不存在，与合同或字节校验失败区分 |
-| `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED` | `store.promote` 复用续期复制失败（告警） | 操作继续返回现有版本，清单有效期可能长于底层对象 |
+| `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED` | 允许复用旧版本的续期失败 | 清单有效期可能长于底层对象 |
+| `GENERIC_OPERATION_ARTIFACT_PROMOTE_ACK_UNKNOWN` | 要求写入回执却未确认成功 | 核对持久操作状态再恢复 |

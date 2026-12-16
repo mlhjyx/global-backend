@@ -22,7 +22,7 @@ export class MarketRecommendationsController {
 
   @Get(':companyId/market-recommendations')
   @ApiOperation({
-    summary: 'UN Comtrade / HS 贸易流目标国推荐（只读，不消费 Grant，不自动写入确认市场）',
+    summary: 'UN Comtrade / HS 贸易流目标国推荐（只读，不自动写入确认市场）',
     description:
       '按显式 HS 码或卖家已选产品与行业，使用 UN Comtrade 官方同月快照计算进口额、同比和可比申报国份额。只纳入所选各 HS 码在两个期间均有正额申报的国家或地区。接口只读，固定返回 isRecommendationOnly=true。',
   })

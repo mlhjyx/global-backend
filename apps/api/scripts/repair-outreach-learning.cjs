@@ -3,7 +3,7 @@
 'use strict';
 require('reflect-metadata');
 const { spawnSync } = require('node:child_process');
-const { readFileSync, realpathSync } = require('node:fs');
+const { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } = require('node:fs');
 const { resolve, sep } = require('node:path');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { documentHash } = require('../dist/market-candidates/market-candidate-set.document');
@@ -32,12 +32,26 @@ function readPrivateManifest(file) {
   }
   requireMatch(!roots.some(root => path === root || path.startsWith(root + sep)),
     'manifest must live outside repository checkout');
-  return JSON.parse(readFileSync(path, 'utf8'));
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const file = fstatSync(fd);
+    requireMatch(file.isFile() && (file.mode & 0o077) === 0 && file.uid === process.getuid?.(),
+      'manifest must be a private file owned by the operator');
+    return JSON.parse(readFileSync(fd, 'utf8'));
+  } finally {
+    closeSync(fd);
+  }
 }
 function utc(value) {
   requireMatch(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(value)
-    && Number.isFinite(Date.parse(value)), 'invalid UTC timestamp');
+    && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19), 'invalid UTC timestamp');
   return value;
+}
+// Preserve the attested microsecond order instead of rounding both events to milliseconds.
+function utcOrder(value) {
+  const date = utc(value);
+  return date.slice(0, 19) + date.slice(20, -1).padEnd(6, '0');
 }
 function validFamily(row) {
   return row === null || (row && Number.isSafeInteger(row.samples) && row.samples > 0 &&
@@ -105,12 +119,15 @@ async function loadTargets(tx, m) {
 function replay(m, events, excludeTargets) {
   let attrs = structuredClone(m.baseline.attributes);
   let family = structuredClone(m.baseline.family);
-  let last = Date.parse(utc(m.baseline.asOf));
+  const baseline = utcOrder(m.baseline.asOf);
+  let last = baseline;
   for (const step of m.timeline) {
     const target = events.find(e => e.kind === step.kind);
     const at = target ? target.occurredAt.toISOString() : utc(step.at);
-    requireMatch(Date.parse(at) >= last, 'timeline is not in original order');
-    last = Date.parse(at);
+    const order = utcOrder(at);
+    requireMatch(order >= last, 'timeline is not in original order');
+    requireMatch(!target || order > baseline, 'baseline must precede both target events');
+    last = order;
     if (target) {
       if (excludeTargets) continue;
       const p = target.payload;
@@ -134,6 +151,10 @@ function replay(m, events, excludeTargets) {
       } else {
         requireMatch(step.kind === 'feedback' && ['rejected','replied_positive','booked_meeting','opt_out',
           'wrong_contact','bounced'].includes(step.input?.outcome), 'unknown historical observation');
+        const fields = ['outcome', 'rejectionReason', 'domain', 'companyName', 'industry'];
+        requireMatch(Object.keys(step.input).length === fields.length &&
+          fields.every(key => Object.hasOwn(step.input, key) &&
+            (step.input[key] === null || typeof step.input[key] === 'string')), 'invalid historical feedback fields');
         attrs = applyFeedbackEvolutionToAttributes({ ...step.input, existingAttributes: attrs,
           exclusions: [], note: null, recordedAt: at }).nextAttributes;
       }

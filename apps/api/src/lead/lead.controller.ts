@@ -434,6 +434,7 @@ export class LeadController {
   @ApiQuery({ name: 'icpId', required: false })
   @ApiQuery({ name: 'queue', required: false })
   @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'buyerRoleStatus', required: false, enum: ['unknown', 'other'] })
   @ApiQuery({ name: 'limit', required: false, schema: { type: 'integer', default: 20, maximum: 100 },
   })
   @ApiQuery({ name: 'cursor', required: false })
@@ -468,9 +469,14 @@ export class LeadController {
     @Query('limit') limit?: string,
     @Query('cursor') cursor?: string,
     @Query('includeUnjudged') includeUnjudged?: string,
+    @Query('buyerRoleStatus') buyerRoleStatus?: string,
   ) {
+    if (buyerRoleStatus !== undefined && buyerRoleStatus !== 'unknown' && buyerRoleStatus !== 'other') {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'buyerRoleStatus must be unknown or other' } });
+    }
     const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
     const r = await this.leads.list(ctx, {
+      buyerRoleStatus,
       icpId,
       queue,
       status,

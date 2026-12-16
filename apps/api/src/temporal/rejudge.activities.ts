@@ -1,5 +1,4 @@
 import { duplicateBuyerWhere, lockBuyerProjection } from '../lead/lead-query-hygiene';
-import { createHash } from 'node:crypto';
 import { recoveryEventId, recoveryLead, recoverySnapshot } from './website-recovery-rejudge';
 import { readCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
@@ -13,9 +12,6 @@ import {
   BudgetExceededError,
   BudgetOperationReplayError,
 } from '../tools/budget-store';
-import {
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { SkillUnavailableError, type SkillResolver } from '../skills/skill-runtime';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
@@ -125,7 +121,6 @@ function emptyOutcome(overrides: Partial<RejudgeCompanyOutcome> = {}): RejudgeCo
 async function refreshWebsiteProfileStep(
   deps: RejudgeActivitiesDependencies,
   input: RejudgeCompanyActivityInput,
-  binding: ExecutionBudgetBinding,
   authorizeCompany: () => Promise<boolean>,
 ): Promise<boolean> {
   const setup = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
@@ -181,7 +176,7 @@ async function refreshWebsiteProfileStep(
       },
       {
         workspaceId: input.workspaceId,
-        runId: binding.accountKey,
+        runId: input.rejudgeId,
         correlationId: `rejudge:${input.rejudgeId}:${input.companyId}`,
         authorizeExternalAction: authorizeCompany,
         onDurableReceipt: (producerId, receipt) => durableReceipts.push({ producerId, receipt }),
@@ -336,9 +331,12 @@ async function applyL0BlockPreservingHumanDecisions(
         icpId: input.icpId,
         canonicalCompanyId: input.companyId,
         status: { notIn: [...HUMAN_DECIDED_LEAD_STATUSES] },
+        // REJECTED can also be a scoring result. Protect only explicit decisions.
+        decisions: { none: { action: 'reject' } },
       },
       data: {
         fitVerdict: 'mismatch',
+        fitInputHash: null,
         fitReasons: {
           ...projection.metadata,
           source: 'l0_gate',
@@ -363,17 +361,6 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
     async rejudgeCompanyOnce(input: RejudgeCompanyActivityInput): Promise<RejudgeCompanyOutcome> {
       const command = await readCustomerCommand(deps.prisma, input, 'LeadRejudgeRequested');
       const websiteRecovery = command.payload.websiteRecovery === true;
-      const binding: ExecutionBudgetBinding = {
-        authorityId: input.commandId,
-        scopeKey: input.workspaceId,
-        accountKey: input.rejudgeId,
-        purpose: 'icp.rejudge',
-        subjectType: 'icp',
-        subjectId: input.icpId,
-        requestSha256: createHash('sha256').update(input.commandId).digest('hex'),
-        replay: false,
-      };
-
       if (judgeContractMode() !== 'enforce') {
         return emptyOutcome({ processed: true, failedSoft: true });
       }
@@ -393,7 +380,7 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
 
       try {
         if (input.refreshWebsiteProfile) {
-          refreshedProfile = await refreshWebsiteProfileStep(deps, input, binding, authorizeCompany);
+          refreshedProfile = await refreshWebsiteProfileStep(deps, input, authorizeCompany);
         }
         if (input.refreshCorroboration) {
           const corroboration = await corroborateCompanyForRejudge(
@@ -405,7 +392,6 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
               rejudgeId: input.rejudgeId,
               correlationId: `rejudge:${input.rejudgeId}:${input.companyId}`,
             },
-            binding,
           );
           viesMatched = corroboration.viesMatched;
         }
@@ -458,14 +444,14 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
         }
 
         // Three-way runId isolation (#57 Critical #3):
-        // 1) Pass binding.accountKey to judgeFitCompany for RouterModelGateway ledger & PANEL_SEEN isolation.
+        // 1) Pass input.rejudgeId to judgeFitCompany for RouterModelGateway ledger & PANEL_SEEN isolation.
         const judgment = await judgeFitCompany(
           deps.gateway,
           input.workspaceId,
           loaded.icpBrief,
           loaded.company,
           {
-            runId: binding.accountKey,
+            runId: input.rejudgeId,
             runtimeTelemetry: deps.runtimeTelemetry,
             authorizeExternalAction: authorizeCompany,
             skills: deps.skills,

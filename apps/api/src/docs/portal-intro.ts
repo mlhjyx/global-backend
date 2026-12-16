@@ -78,7 +78,7 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 5. \`POST /companies/{id}/icps\` 建 ICP → \`POST /icps/{id}/activate\`
 6. \`POST /icps/{id}/query-plans\` 生成查询计划 → \`POST /query-plans/{id}/confirm\` → \`POST /query-plans/{id}/execute\`
 7. \`GET /discovery-runs/{id}\` 轮询发现进度；\`GET /canonical-companies\` 看规范化后的公司
-8. \`POST /canonical-companies/{id}/discover-contacts\`、\`POST /canonical-companies/{id}/guess-emails\`、\`POST /contact-points/{id}/verify\` 补决策人；需要时 \`POST /canonical-companies/{id}/enrich-contacts\` 走富集瀑布（尝试账/熔断/预算），\`GET /outreach/contact-eligibility\` 查某个联系点是否可触达（发送门前置事实）
+8. \`POST /canonical-companies/{id}/discover-contacts\`、\`POST /canonical-companies/{id}/guess-emails\`、\`POST /contact-points/{id}/verify\` 补决策人；需要时 \`POST /canonical-companies/{id}/enrich-contacts\` 走富集瀑布（调用回执和熔断），\`GET /outreach/contact-eligibility\` 查某个联系点是否可触达（发送门前置事实）
 9. \`POST /icps/{id}/qualify\` 评分 → 人工复核队列：\`GET /judgment-reviews\`、\`POST /judgment-reviews/{id}/claim\`、\`POST /judgment-reviews/{id}/resolve\`；单条与统计：\`GET /judgments/{id}\`、\`GET /judgments/stats\` → \`GET /leads\` / \`GET /leads/{id}/package\` 取交付包
 10. \`POST /leads/{id}/accept\` 或 \`/reject\` 回执；\`GET /reports/weekly\` 周报；度量看 \`GET /metrics/vric\`、\`GET /metrics/observations\`、\`GET /metrics/rollups\`、\`GET /metrics/catalog\`
 
@@ -100,8 +100,7 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 | Campaign | 内部 campaign 计划草稿（服务间） |
 | Reports | 周报与反馈 |
 | Events | 事件投递账本与确认回执 |
-| ExecutionBudget | 平台内部执行预算包络（服务间调用） |
 | PlatformAuthority | 平台权威通道：技术报价、目标查询、撤销（服务间调用） |
 | System | 健康探针与身份（\`/whoami\`） |
 
-> **ExecutionBudget / PlatformAuthority** 两组是 gain-saas 与服务间调用的机器通道，用的是另一套固定用途的服务身份，普通前端不要调用。`;
+> **PlatformAuthority**是 gain-saas 与服务间调用的机器通道，用的是另一套固定用途的服务身份，普通前端不要调用。`;

@@ -120,92 +120,92 @@ async function main(): Promise<number> {
 
   const prisma = new PrismaClient();
   try {
-    const samples: AlertSample[] = [];
-    if (dailyThresholdMetrics.length > 0) {
-      const rows = await prisma.$queryRaw<ThresholdRow[]>`
-        SELECT metric_id, metric_version, stratum, day::text AS bucket,
-               value::float8 AS value, denominator::float8 AS denominator
-        FROM metric_rollup_daily
-        WHERE metric_id = ANY(${dailyThresholdMetrics}::text[])
-          AND day >= ${sinceDay}::date AND day <= ${asOfDay}::date`;
-      for (const row of rows) {
-        samples.push({
-          metricId: row.metric_id,
-          metricVersion: row.metric_version,
-          stratum: row.stratum,
-          bucket: row.bucket,
-          value: row.value,
-          denominator: row.denominator,
-          granularity: "daily",
-        });
-      }
-    }
-    if (weeklyThresholdMetrics.length > 0) {
-      const rows = await prisma.$queryRaw<ThresholdRow[]>`
-        SELECT metric_id, metric_version, stratum, week::text AS bucket,
-               value::float8 AS value, denominator::float8 AS denominator
-        FROM metric_rollup_weekly
-        WHERE metric_id = ANY(${weeklyThresholdMetrics}::text[])
-          AND week >= ${sinceWeek}::date AND week <= ${asOfDay}::date`;
-      for (const row of rows) {
-        samples.push({
-          metricId: row.metric_id,
-          metricVersion: row.metric_version,
-          stratum: row.stratum,
-          bucket: row.bucket,
-          value: row.value,
-          denominator: row.denominator,
-          granularity: "weekly",
-        });
-      }
-    }
-    const observationLatest = new Map<string, Date | null>();
-    for (const metricId of [...thresholdMetricIds, ...observationFreshnessMetrics]) {
-      observationLatest.set(metricId, null);
-    }
-    if (observationFreshnessMetrics.length > 0) {
-      const rows = await prisma.$queryRaw<LatestRow[]>`
-        SELECT metric_id, max(window_end) AS latest
-        FROM metric_observation
-        WHERE metric_id = ANY(${observationFreshnessMetrics}::text[])
-        GROUP BY metric_id`;
-      for (const row of rows) {
-        if (row.latest !== null) observationLatest.set(row.metric_id, new Date(row.latest));
-      }
-    }
-    const rollupLatest = new Map<string, Date | null>();
-    if (rollupFreshnessDaily.length > 0) {
-      const rows = await prisma.$queryRaw<LatestRow[]>`
-        SELECT metric_id, max(day)::text AS latest
-        FROM metric_rollup_daily
-        WHERE metric_id = ANY(${rollupFreshnessDaily}::text[])
-        GROUP BY metric_id`;
-      for (const row of rows) {
-        if (row.latest !== null) {
-          const bucket = String(row.latest).slice(0, 10);
-          rollupLatest.set(rollupKey("daily", row.metric_id), bucketEnd(bucket, "daily"));
+    const input = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const samples: AlertSample[] = [];
+      if (dailyThresholdMetrics.length > 0) {
+        const rows = await tx.$queryRaw<ThresholdRow[]>`
+          SELECT metric_id, metric_version, stratum, day::text AS bucket,
+                 value::float8 AS value, denominator::float8 AS denominator
+          FROM metric_rollup_daily
+          WHERE metric_id = ANY(${dailyThresholdMetrics}::text[])
+            AND day >= ${sinceDay}::date AND day <= ${asOfDay}::date`;
+        for (const row of rows) {
+          samples.push({
+            metricId: row.metric_id,
+            metricVersion: row.metric_version,
+            stratum: row.stratum,
+            bucket: row.bucket,
+            value: row.value,
+            denominator: row.denominator,
+            granularity: "daily",
+          });
         }
       }
-    }
-    if (rollupFreshnessWeekly.length > 0) {
-      const rows = await prisma.$queryRaw<LatestRow[]>`
-        SELECT metric_id, max(week)::text AS latest
-        FROM metric_rollup_weekly
-        WHERE metric_id = ANY(${rollupFreshnessWeekly}::text[])
-        GROUP BY metric_id`;
-      for (const row of rows) {
-        if (row.latest !== null) {
-          const bucket = String(row.latest).slice(0, 10);
-          rollupLatest.set(rollupKey("weekly", row.metric_id), bucketEnd(bucket, "weekly"));
+      if (weeklyThresholdMetrics.length > 0) {
+        const rows = await tx.$queryRaw<ThresholdRow[]>`
+          SELECT metric_id, metric_version, stratum, week::text AS bucket,
+                 value::float8 AS value, denominator::float8 AS denominator
+          FROM metric_rollup_weekly
+          WHERE metric_id = ANY(${weeklyThresholdMetrics}::text[])
+            AND week >= ${sinceWeek}::date AND week <= ${asOfDay}::date`;
+        for (const row of rows) {
+          samples.push({
+            metricId: row.metric_id,
+            metricVersion: row.metric_version,
+            stratum: row.stratum,
+            bucket: row.bucket,
+            value: row.value,
+            denominator: row.denominator,
+            granularity: "weekly",
+          });
         }
       }
-    }
+      const observationLatest = new Map<string, Date | null>();
+      for (const metricId of [...thresholdMetricIds, ...observationFreshnessMetrics]) {
+        observationLatest.set(metricId, null);
+      }
+      if (observationFreshnessMetrics.length > 0) {
+        const rows = await tx.$queryRaw<LatestRow[]>`
+          SELECT metric_id, max(window_end) AS latest
+          FROM metric_observation
+          WHERE metric_id = ANY(${observationFreshnessMetrics}::text[])
+          GROUP BY metric_id`;
+        for (const row of rows) {
+          if (row.latest !== null) observationLatest.set(row.metric_id, new Date(row.latest));
+        }
+      }
+      const rollupLatest = new Map<string, Date | null>();
+      if (rollupFreshnessDaily.length > 0) {
+        const rows = await tx.$queryRaw<LatestRow[]>`
+          SELECT metric_id, max(day)::text AS latest
+          FROM metric_rollup_daily
+          WHERE metric_id = ANY(${rollupFreshnessDaily}::text[])
+          GROUP BY metric_id`;
+        for (const row of rows) {
+          if (row.latest !== null) {
+            const bucket = String(row.latest).slice(0, 10);
+            rollupLatest.set(rollupKey("daily", row.metric_id), bucketEnd(bucket, "daily"));
+          }
+        }
+      }
+      if (rollupFreshnessWeekly.length > 0) {
+        const rows = await tx.$queryRaw<LatestRow[]>`
+          SELECT metric_id, max(week)::text AS latest
+          FROM metric_rollup_weekly
+          WHERE metric_id = ANY(${rollupFreshnessWeekly}::text[])
+          GROUP BY metric_id`;
+        for (const row of rows) {
+          if (row.latest !== null) {
+            const bucket = String(row.latest).slice(0, 10);
+            rollupLatest.set(rollupKey("weekly", row.metric_id), bucketEnd(bucket, "weekly"));
+          }
+        }
+      }
+      return { thresholdSamples: samples, observationLatest, rollupLatest };
+    });
 
-    const evaluations = evaluateAlerts(
-      rules,
-      { thresholdSamples: samples, observationLatest, rollupLatest },
-      asOf,
-    );
+    const evaluations = evaluateAlerts(rules, input, asOf);
     const summary = summarizeAlertEvaluations(evaluations);
     if (json) {
       console.log(JSON.stringify({ asOf: asOf.toISOString(), rules: rules.length, summary, evaluations }, null, 2));

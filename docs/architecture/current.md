@@ -4,7 +4,7 @@
 
 ## 顶层运行形态
 
-引擎采用模块化单体架构，API、客户 Temporal Worker 和 Outbox Relay 共用 PostgreSQL，但各自维护运行租约和数据库连接权限。
+[服务编排](../../infra/backend-runtime.compose.yml)中的 API、客户 Worker 和 Relay 共用数据库，各自维护[进程租约](../../apps/api/src/runtime/runtime-process-lease.ts)和连接权限。
 
 ```text
 GainOS SaaS（界面 / 登录 / 发信 / 商机）
@@ -24,28 +24,19 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 ## 核心模块与业务流
 
-- **建档与卖方知识**：[company](../../apps/api/src/company/) 与 [seller-knowledge](../../apps/api/src/seller-knowledge/) 负责企业档案、官网理解、卖方文档解析和事实审批（Claim）。
-- **目标画像与查询计划**：[icp](../../apps/api/src/icp/) 管理 ICP 版本、评估规则、回测和查询计划。
-- **寻源、判定与线索**：[discovery](../../apps/api/src/discovery/)、[discovery/judgment](../../apps/api/src/discovery/judgment/) 和 [lead](../../apps/api/src/lead/) 负责多源发现、公司身份归一、字段证据留存、资格判定、六维评分（`additive-6dim-v3`）和人工采纳。
-- **联系人补强与触达避让**：[enrichment](../../apps/api/src/enrichment/) 负责联系人查找与邮箱核验；[outreach](../../apps/api/src/outreach/) 为 SaaS 提供发送前的联系资格查询、禁联检查、全局抑制写入与退信回写。
-- **信号、制裁与度量**：[signals](../../apps/api/src/signals/) 与 [intent](../../apps/api/src/intent/) 维护企业意向信号（支持公开源采一次、按租户投影多次）；[sanctions](../../apps/api/src/sanctions/) 负责制裁名单刷新、新鲜度门与筛查；[measurement](../../apps/api/src/measurement/) 提供只读度量查询和汇总逻辑。
-- **执行技术限额**：[execution-limits](../../apps/api/src/execution-limits/) 统一管理单次任务公司数上限、查询数上限、模型输出与超时上限、每日调用配额、Redis 限流和控制类错误分类。
+[公司档案](../../apps/api/src/company/)和[卖方知识](../../apps/api/src/seller-knowledge/)支持[目标画像](../../apps/api/src/icp/)。[寻源](../../apps/api/src/discovery/)保留证据，经[资格判定](../../apps/api/src/discovery/judgment/)形成[线索](../../apps/api/src/lead/)。人工采纳后才交付 SaaS。[联系人核验](../../apps/api/src/enrichment/)与[发送前资格检查](../../apps/api/src/outreach/)分开执行。
+
+公开[意向信号](../../apps/api/src/intent/)可按租户投影。跨流程核对[制裁筛查](../../apps/api/src/sanctions/)、[执行限额](../../apps/api/src/execution-limits/)和[度量](../../apps/api/src/measurement/)。
 
 ### 核心对象状态机
 
-- `CompanyProfile`：`DRAFT → ENRICHING → REVIEW → ACTIVE`
-- `Claim`：`INGESTED → EXTRACTED → NEEDS_REVIEW → APPROVED → EXPIRED | REVOKED`
-- `ICP`：`DRAFT → HYPOTHESIS → VALIDATING → ACTIVE → SUPERSEDED | ARCHIVED`
-- `QueryPlan`：`DRAFT → READY → EXECUTED | SUPERSEDED`
-- `DiscoveryRun`：`RUNNING → DONE | PARTIAL | FAILED | CANCELLED`
-- `Lead`：`DISCOVERED → EVALUATING → NEEDS_REVIEW | QUALIFIED | REJECTED | SUPPRESSED → EXPIRED`（`CONTACTED` / `CONVERTED` 只接受 SaaS 结果回写，不由引擎自行推进）
-- `ContactPoint`：`UNVERIFIED → VALID | RISKY | INVALID → STALE | REVOKED`
+状态枚举和存储字段见 [Prisma 模型](../../packages/db/prisma/schema.prisma)。允许哪些状态转换由[查询计划](../../apps/api/src/icp/icp.service.ts)、[调查](../../apps/api/src/discovery/discovery.service.ts)和[线索](../../apps/api/src/lead/)的操作决定。联系与成交结果由 SaaS 回写，不由引擎推断。
 
 ## 数据平面与最小权限
 
-- **租户数据平面**：所有租户表带 `workspace_id`，启用 `ENABLE + FORCE ROW LEVEL SECURITY`。应用层通过 `app_user` 连接并在事务内设置 `app.current_workspace_id` 访问；`canonical_company` 是工作空间内的公司投影，不是跨租户全局主档。
+- [租户表](../../packages/db/prisma/schema.prisma)按工作空间隔离并强制 RLS。`app_user` 在事务内设置 `app.current_workspace_id`。共享公开事实时仍须在各工作空间分别建立公司投影。
 - **平台共享参考平面**：`canonical_taxonomy`、`data_provider`、`source_policy` 及 `platform_shared` 企业公开事实按平台目录维护，[权限迁移](../../packages/db/prisma/migrations/20261126020000_revoke_app_user_platform_table_writes/migration.sql) 已收回 `app_user` 对指定平台表的写权限，平台目录由独立属主连接或专用写入角色初始化与更新。
-- **个人数据加密与存储**：具名联系人、联系点与渠道联系人字段按租户派生密钥做列级加密和盲索引，见 [PII v2 迁移](../../packages/db/prisma/migrations/20261126093000_pii_crypto_v2_blind_keys/migration.sql) 与 [渠道 PII 加密迁移](../../packages/db/prisma/migrations/20261126100000_encrypt_source_channel_record_pii/migration.sql)。抓取页面、HTTP 响应等大体积产物存入 MinIO 专用桶，规则见 [通用操作产物存储](../backend/generic-operation-artifact-storage.md)。
+- 具名联系人、联系点与渠道联系人按租户派生密钥加密并建立盲索引，见 [PII v2](../../packages/db/prisma/migrations/20261126093000_pii_crypto_v2_blind_keys/migration.sql) 与[渠道加密迁移](../../packages/db/prisma/migrations/20261126100000_encrypt_source_channel_record_pii/migration.sql)。抓取页面及响应的存储权限与清理见[操作产物存储](../backend/generic-operation-artifact-storage.md)。
 
 ## 出网约束
 
@@ -55,36 +46,19 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 ### S6 和页面事实提取的读页契约
 
-服务端调用 `readAdmittedPage(url, admit, options)`。调用方负责在 `admit` 中核验本次授权、来源策略和 robots。普通请求跟随同 origin 的跳转，也可经独立准入访问默认端口的同站裸域/`www` 别名或由 HTTP 升级至 HTTPS；每一跳重新解析公网 IP，跨 origin 不复用连接。`exactUrl` 禁止跳转。规范 URL 保留实际响应路径与查询，去掉片段。缓存命中时结果和 `page` 都带 `canonicalUrl`。[接口与封闭原因码](../../apps/api/src/adapters/http-first-fetch.ts)
+调用 [readAdmittedPage](../../apps/api/src/adapters/http-first-fetch.ts) 时，调用方在 `admit` 中核对本次授权、来源策略和 robots。每次跳转重新解析公网 IP。同站裸域与 `www` 别名、HTTP 升级至 HTTPS 仍须独立准入，跨 origin 不复用连接。`exactUrl` 禁止跳转。页面上的链接只提供线索，跟随外链需重新准入。
 
-| kind | 含义与消费方式 |
-|---|---|
-| `page` | `page.markdown` 和内容指纹来自已准入页面。传 `evidenceBlocks: true` 可取得四类证据块。会员链接使用 `inspectDocument(document, canonicalUrl, hintFor)` 读取同一响应的 DOM，此模式跳过文本缓存。`hintFor(anchor)` 只返回 `sourceUrl` 和 `targetUrl`，跟随外链须发起新的准入。 |
-| `empty` | `no_evidence`、`unsupported_type` 或 `not_found`。404/410 带源状态码。明确 JS 壳且缺证据时才带 `renderReason: "js_shell_missing_evidence"`。 |
-| `denied` | 原因包括 `robots`、`policy`、`http_denied`、`waf`、`egress_blocked`、`redirect_scope` 或 `invalid_url`。停止该目标，非法输入的 `canonicalUrl` 为 `null`。 |
-| `error` | `timeout`、`network`、`upstream_5xx` 或 `http_status`。保留已有草稿和名录游标，按上层预算决定退避；源站返回 HTTP 状态时附 `status`。 |
+结果和原因码见同文件的 `AdmittedPageResult`。空结果保留无证据状态，拒绝时停止该目标，撤销后停止后继读取。遇到错误保留已有草稿和名录游标，按上层预算退避。只有明确的 JavaScript 空壳且缺证据时才考虑渲染。证据提取见[官网证据块与建档首稿](../backend/page-evidence-and-home-draft.md)。
 
-需要预读四类证据或接入名录时，参见[官网证据块与建档首稿](../backend/page-evidence-and-home-draft.md)。
-| `cancelled` | 调用方已撤销，停止后继读取。 |
-
-渲染使用经过鉴权的 `/engine/v2/crawl`，旧镜像缺少此路径时请求失败。浏览器执行 JavaScript，主文档仅限核准种子 URL。同 origin 的必要 GET 资源须通过有效 robots 规则和钉扎代理；跨 origin、后续文档导航、iframe、WebSocket 及重定向子请求被拦截。声明 Crawl-delay 的站点仅开放已经过节流的种子读取。HTML 和 Markdown 使用同一份经过状态与最终 URL 检查的页面。引擎租户缓存承担跨请求的正文复用。[客户端](../../apps/api/src/adapters/web-crawler.ts) · [渲染网络准入](../../infra/crawl4ai/render_network.py)
+[渲染客户端](../../apps/api/src/adapters/web-crawler.ts)调用经鉴权的 `/engine/v2/crawl`，旧镜像缺接口时请求失败。[渲染网络准入](../../infra/crawl4ai/render_network.py)只允许核准的种子文档。同源必要资源须通过 robots 校验与钉扎代理。禁止跨源资源、后续导航、iframe、WebSocket 和重定向子请求。声明 Crawl-delay 的站点只读已节流的种子。HTML 和 Markdown 必须来自同一份经状态和最终地址校验的页面。
 
 ### 名录页回执与 robots 退避
 
-Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run、冻结查询序号、执行尝试和页序号写入 `directory_page_attempt`。回执 JSON 记录脱敏入口和实际页面、页标识、robots 决策及来源、取页状态和原因、正文长度、抽取和拒收数、返回数、最终停止点，以及 Raw 提交后的接收、拒收、隔离和重复数。未提交 Raw 时 `raw` 为 `null`。批准名录的固定入口可显示路径，其他地址只显示 origin，任意查询参数和路径只用于计算页标识。既有结果捕获继续按原合同读写。
+在 Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 启用[页回执](../../apps/api/src/discovery/directory-page-receipts.ts)。批准的固定入口可显示路径，其余地址只显示 origin。查询参数和其他路径仅用于计算页标识。回执不替代 Raw 提交结果，缺少回执也不能证明未尝试读取。
 
-回执沿用诊断的租户事务和定期清理。表以复合外键关联同租户 run，强制 RLS。整空间清理在删除 run 前显式删除页回执，并写入本表的清理计数。保留期取来源许可与 14 天的较短值，无法定位来源时保留 1 天。查询时使用 `app_user`，先在只读事务内设置 `app.current_workspace_id`，再按 `run_id, query_ordinal` 查 `directory_page_attempt`，按 `captured_at, attempt_id, page_ordinal` 排序。进程在写回前中止时，该次未提交回执不可查。
+按[回执表与租户策略](../../packages/db/prisma/migrations/20261206140000_directory_page_attempt/migration.sql)排查时，用 `app_user` 在只读事务内设置 `app.current_workspace_id`，按运行和查询序号定位各次尝试。回执按[来源许可与诊断保留期](../../apps/api/src/discovery/discovery-provider-result-diagnostics.ts)中的较短期限清除，关闭开关不延长保留期。整空间清理先删除回执，再删除运行。
 
-规则使用适用的 GlobalBot 组，缺失时回落到 `*`，以匹配模式的字节长度决定优先级。个别无法解析的行跳过。401、403、407、451 或明文禁止会阻止正文，其他确认不存在可用规则的 4xx 沿用无规则处理。408、429、5xx、读规则超时、网络或无法解析的响应推迟该 origin，包含首页。下次符合条件的采集在 `retryAt` 到期后重查。Redis 以服务端时间维护退避期限和连续失败次数，较短期限不能覆盖较长的有效期限。`Retry-After` 超过 1 小时记为 `retry_after_limit`，本次放弃读正文，后续只在冷却结束后重新查规则。Redis 与同域租约共用现有 RateLimitStore。目录正文、规则探测、跳转和渲染使用 Broker 的来源准入与限频，应用来源间隔和 Crawl-delay。目录渲染仅取已批准主文档。
-
-| 配置 | 默认值 |
-|---|---:|
-| `DIRECTORY_ROBOTS_TEMPORARY_TTL_MS` | 60,000 ms，连续暂时故障按 1、5、15 倍退避 |
-| `DIRECTORY_ROBOTS_RATE_LIMIT_TTL_MS` | 300,000 ms，429 取配置与 Retry-After 的较长值 |
-| `DIRECTORY_ROBOTS_NO_RULES_TTL_MS` | 600,000 ms |
-| `DIRECTORY_ROBOTS_ACCESS_DENIED_TTL_MS` | 3,600,000 ms |
-
-配置值接受 1,000 到 3,600,000 ms。成功规则缓存 1 小时。单次查询的执行尝试最多保存 128 条页回执。关闭开关恢复原读页调用路径，已保存的诊断按到期时间继续清除。
+[robots 策略](../../apps/api/src/adapters/directory-robots-policy.ts)区分明确禁止、无规则与暂时不可用。明确禁止时停止，暂时故障或限流时推迟整个 origin，包括首页。冷却结束后先重查规则。Redis 维护共享退避期限，短期限不能覆盖较长的有效期限。规则探测、正文、跳转和渲染均受来源准入与限频约束，遵守 Crawl-delay。
 
 ### 公网抓取中间证书补全与受限 AIA
 
@@ -96,34 +70,26 @@ Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run
 
 ### 静态 403 第二档浏览器身份兜底（默认关闭）
 
-针对 `robots.txt` 明确放行但仅因 UA/请求头静态黑名单返回 403 的公开企业官网，第二档兜底（`crawl-tier2-fallback.ts`、`crawl-tier2-store.ts`）可在**默认关闭**的前提下受控启用，沿用同一受控 HTTP 栈（`requestPublicHttp`，公网单播 IP 钉扎、严格 TLS 与离线 CCADB/AIA，不篡改 TLS 指纹、不引入伪装浏览器），并以独立短连接（`disableConnectionPool` / `agent: false`）发出标准桌面浏览器导航头（同注册域 HTTPS 跳转保留非凭据导航头，跨站或 HTTP 跳转及敏感头一律剥离）。
+[第二档抓取](../../apps/api/src/adapters/crawl-tier2-fallback.ts)仅用于 robots 明确允许、常规首页请求被静态请求头规则拒绝的公开企业官网。沿用受控 HTTP 栈与证书校验，不改 TLS 指纹。跨站或降级至 HTTP 时剥离导航头，敏感头始终剥离。
 
-- **硬开关与 Fail-Closed**：仅当环境变量 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED=true`（或 `1`）且 Redis 急停键 `crawl:tier2:kill_switch` 为空时才准入；未设置、设为 `false`、Redis 不可达/超时或急停键非空时一律 Fail-Closed，零浏览器身份请求。每次拿到全局并发槽之后、真正发包之前（含第 1 页、第 2 页、同站跳转每一跳及第二档期间未缓存 `/robots.txt`）均再读一次急停键；`crawl:tier2:kill_switch` 的**任何非空值（包括 `0`、`false`）都视为急停生效，解除只能用 `DEL crawl:tier2:kill_switch`**。
-- **三条件同时满足方可准入**：① 诚实 `GlobalBot/1.0` 仅限首页 `/` 或短语种根路径（如 `/en/`、`/de-de/`，严禁带业务子路径或查询串）严格返回 `403` 且归类为 `STATIC_403`；② `/robots.txt` 明确返回非 HTML `200` 或 `404`/`410`，且同时放行 `*` 与 `GlobalBot`（含 `GlobalBot/*`；403/5xx/超时/`homepageOnly`/挑战 robots 一律停手）；③ 响应头与正文零 JS 挑战、验证码或登录墙特征（按类别全量拦截所有第三方验证码脚本域/API（reCAPTCHA v2/v3/Enterprise、hCaptcha、Turnstile、GeeTest、Arkose、FriendlyCaptcha、MTCaptcha、Tencent/Aliyun/AWS WAF Captcha 等）、常见反爬服务商（CF、DDoS-Guard、AWS WAF、Imperva、DataDome、Vercel、Kasada、PerimeterX、Shape/F5、Sucuri、Radware、Qrator、StormWall、Bunny Shield 等）及「脚本写 Cookie 后刷新/自跳」模式；429 绝不换身份）。同时必须通过工作空间 `suppression_record`、`source_policy`、非中国同行与排除名单（含 `CRAWL_TIER2_EXCLUDED_DOMAINS` 与 ICP `peer_exclusions.excluded_domains`）。
-- **硬上限、物理请求限流口径与 Redis 键**：
-  - 同可注册域 7 天最多 1 次：`crawl:tier2:domain:<registrableDomain>`（二次被拦立即延至 14 天，并同步写回 `web_origins` 为 `HTTP_BLOCKED / tier2_secondary_blocked` 14 天；成功救回写 `HTTP_BLOCKED / tier2_rescued_403` 7 天，防止 L2 继续用 `GlobalBot/1.0` 扫子页）。
-  - 单次最多 2 页（首页 + 首页 HTML 发现的最多 1 个同站 `contact` / `impressum` 页，不盲猜不深爬）；第二档抓回的页面与正常页面共用同一抽取和渠道合并入口（自动覆盖 #1360 统一抽取器与后续字段演进）。
-  - **同域间隔与跳转上限**：诚实首页返回 403 后，先等待 `max(5s, robots.crawlDelayMs)` 并接入同一套跨进程共享域间隔时钟（`reserveRobotsDelay` / `respectDomainDelay`）再发第二档第 1 页；跳转每一跳与第 2 页同样遵守 `max(5s, robots.crawlDelayMs)`。第二档跟随同站跳转硬帽最多 **2 跳**（单页最多 3 次物理请求），超 2 跳立即停止，第 1 页超跳按未拿到处理且不发第 2 页。
-  - **限流口径（按物理请求计）**：全局并发 `≤ 2`、全局速率 `≤ 0.2 RPS`（Redis 桶 `tier2.browser_http`）与每日上限均**按物理请求计**（包含第 1/2 页、同站跳转的每一跳以及第二档期间触发的未缓存 `/robots.txt` 物理请求，不按逻辑页计）；每日双硬帽为最多 `200` 个独立域（`crawl:tier2:daily:<UTC YYYY-MM-DD>`）且最多 `400` 次物理请求（`crawl:tier2:daily_requests:<UTC YYYY-MM-DD>`），任一先到即停。
-  - 自动熔断状态键：`crawl:tier2:kill_switch`、`crawl:tier2:health:seq`、`crawl:tier2:health:baseline:{all,major_waf}:{order,status}`、`crawl:tier2:health:window:{all,major_waf}:{order,status}`、`crawl:tier2:health:live_revisit:{order,status}`、`crawl:tier2:stats:domains`。
-- **零 PII 审计日志**：统一输出 `[crawl-tier2-audit]`，仅含 18 个结构化字段（`event`、`registrableDomain`、`workspaceId`、`runId`、`honestStatus`、`wafVendorHint`、`robotsBasis`、`crawlDelayMs`、`pageSlot`、`pageRole`、`httpStatus`、`outcome`、`yieldedCompanyChannelCount`、`yieldedNamedContactCount`、`cooldownDays`、`egressBaselineBlockRate`、`egressWindowBlockRate`、`tier2SecondaryBlockRate`），零正文、零邮箱、零人名、零带参路径。
-- **四条停手线**：
-  - **停手线 1（自动写急停键）**：基线与滑动窗口仅统计常规诚实 `GlobalBot/1.0` 访问**此前未被判拦截**站点的首跳结果（此前已是 `HTTP_BLOCKED`、正在等隔时重试或符合第二档三条件的候选站均不进分子也不进分母；此前已确认 `LIVE` 的站复访新变拦截仍照常统计）。近 100 个去重域名滚动窗口拦截率在全量官网池或主流 WAF 池（`cloudflare`/`akamai`/`cloudfront`/`azure`）较启用前 `≥200` 域基线（冷启动参考锚点 R3 `5.20%`）恶化超过 `+1.0` 个百分点，或此前 `LIVE` 站复访新变 `HTTP_BLOCKED` 达到 `≥ 3%` 且 `≥ 3` 家 → 自动写入 `crawl:tier2:kill_switch` 并告警。金丝雀关闭后再重新打开时，建议先 `DEL crawl:tier2:health:window:* crawl:tier2:health:live_revisit:*` 清理上次残留窗口，并确保统计样本来自有代表性的正常流量。
-  - **停手线 2（自动写急停键）**：第二档累计尝试 `≥ 20` 个去重域名后，二次被封率（第 1 页或第 2 页任一跳遇 401/403/407/429/451、挑战、验证码、登录墙或空壳）超过 `50%` → 自动写入 `crawl:tier2:kill_switch` 并告警。
-  - **停手线 3（金丝雀有效收益下限，人工复盘）**：补抓金丝雀或累计跑满 `200` 个符合三条件的制造业被拦站后，若真正产出有效联系方式或实质企业字段增量的公司折算全样本净新增率 `< 0.5%`（或 200 站中有效联系增量 `< 10` 家），保持默认关闭，不再申请转常开。核查命令：`grep -F '[crawl-tier2-audit]' <worker日志> | sed 's/^.*\[crawl-tier2-audit\] //' | jq -s 'map(select(.event=="page_fetched")) | group_by(.registrableDomain) | map({domain: .[0].registrableDomain, channels: (map(.yieldedCompanyChannelCount)|max), named: (map(.yieldedNamedContactCount)|max)}) | {domains: length, yielded: (map(select(.channels>0 or .named>0))|length)}'`。
-  - **停手线 4（外部投诉零容忍，人工复盘）**：收到任何 `1` 起站方滥用通知（abuse notice）、法务函或机房告警，立即执行下方毫秒级关闭，并将对应域名在 `source_policy` 中置为 `review_status = 'SUSPENDED'`。
-- **三种关闭方法（均可在 1 分钟内止血）**：
-  1. **毫秒级无重启急停（首选）**：向 `global-redis` 写入 `SET crawl:tier2:kill_switch manual_stop`（或附带日期与原因字符串），在跑的 API、Worker 与重抓 CLI 在下一次准入或拿槽发包前立即停用第二档；任何非空值（含 `0`/`false`）均生效，复盘确认前不得 `DEL`，解除只能执行 `DEL crawl:tier2:kill_switch`。
-  2. **环境变量持久化关闭**：将宿主 `.secrets/backend-runtime.env` 中的 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED` 设为 `false`（或移除），按 RUNBOOK 在无在飞 run 窗口重建 `api` 与 `worker` 容器。
-  3. **单站永久豁免 / 定向排除**：将特定域名写入数据库 `source_policy`（`review_status = 'SUSPENDED'`），所有工具立即零出网阻断；也可按需追加 `CRAWL_TIER2_EXCLUDED_DOMAINS` 或写入对应 ICP 的 `peer_exclusions.excluded_domains` / 工作空间 `suppression_record`。
+- **启用前**须显式设置 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED=true`。Redis 失联、超时或急停键非空时停止。每次取得并发槽后、物理请求发出前再次核对急停键。
+- **准入范围**仅限首页或短语种根路径，无查询串，常规请求判为 `STATIC_403`。robots 须明确允许通配组和 GlobalBot，或确认规则文件不存在。遇到挑战、验证码、登录墙、限流或规则不可用时停止。工作空间禁联、来源策略、中国同行和排除名单检查仍生效。
+- **每次只读**首页和从首页发现的一个同站联系页或法律声明页。每跳遵守同域间隔和 Crawl-delay。并发、速率、每日独立域数和物理请求数分别受限，跳转与未缓存的 robots 请求也计数。二次被拦时延长冷却，成功后也暂停后续普通子页抓取。详见[限额、冷却和熔断](../../apps/api/src/execution-limits/crawl-tier2-store.ts)。
+- **审计日志** `[crawl-tier2-audit]` 只记录结构化诊断，不含正文、邮箱、人名或带参路径。
+- **停手条件**
+  - **自动急停**监控常规请求的拦截率、此前正常站点复访时新增的拦截及第二档二次被封率。触线即写入急停键并告警。复核时分开检查基线、滑动窗口和复访记录，确保采样代表正常流量。已被拦截、等待重试或进入第二档候选的站点不计入常规首跳基线。重新启用前核对上次遗留的窗口，具体阈值和键见[熔断实现](../../apps/api/src/execution-limits/crawl-tier2-store.ts)。
+  - 完成补抓金丝雀试验，或累计处理 `200` 个符合准入条件的制造业被拦站后，**人工复盘收益**。若真正产出有效联系方式或实质企业字段增量的公司折算全样本净新增率 `< 0.5%`（或 200 站中有效联系增量 `< 10` 家），保持默认关闭，不再申请转常开。核查命令：`grep -F '[crawl-tier2-audit]' <worker日志> | sed 's/^.*\[crawl-tier2-audit\] //' | jq -s 'map(select(.event=="page_fetched")) | group_by(.registrableDomain) | map({domain: .[0].registrableDomain, channels: (map(.yieldedCompanyChannelCount)|max), named: (map(.yieldedNamedContactCount)|max)}) | {domains: length, yielded: (map(select(.channels>0 or .named>0))|length)}'`。
+  - 收到任何站方滥用通知、法务函或机房告警，**立即按下方步骤急停**，并将对应域名在 `source_policy` 中置为 `review_status = SUSPENDED`。
+- **关闭方法**
+  1. 优先**无重启急停**。向 `global-redis` 写入 `SET crawl:tier2:kill_switch manual_stop`（或附带日期与原因字符串），运行中的 API、Worker 与重抓 CLI 在下一次准入或发包前停用第二档。任何非空值（含 `0`/`false`）均生效，复盘确认前不得 `DEL`，解除只能执行 `DEL crawl:tier2:kill_switch`。
+  2. **持久关闭**时将宿主 `.secrets/backend-runtime.env` 中的 `CRAWL_BROWSER_IDENTITY_FALLBACK_ENABLED` 设为 `false`（或移除），按 RUNBOOK 在无在飞 run 窗口重建 `api` 与 `worker` 容器。
+  3. **定向排除单站**时将特定域名写入数据库 `source_policy`（`review_status = 'SUSPENDED'`），阻止工具访问。也可按需追加 `CRAWL_TIER2_EXCLUDED_DOMAINS` 或写入对应 ICP 的 `peer_exclusions.excluded_domains` / 工作空间 `suppression_record`。
 
 ## 事件交付与 `LeadQualifiedPackage`
 
-Outbox 事件的路由以 [event-registry.ts](../../apps/api/src/relay/event-registry.ts) 为唯一真值：
+[事件注册表](../../apps/api/src/relay/event-registry.ts)决定 Outbox 事件的去向。内部命令由 Relay 幂等启动客户 Temporal 工作流，不对外交付。未登记或未分类的事件停靠并告警。
 
-- **内部命令**（如 `CompanyProfileCreated`、`DiscoveryRunRequested`、`QualifyRequested`、`LeadRejudgeRequested`、`SellerDocumentCleanupRequested`、`PersonalArtifactCleanupRequested`、`WebsiteWatchRegisterRequested`、`WebsiteBlockedRetryScheduled`）：由 Relay 幂等拉起对应的客户 Temporal 工作流，不对外交付。
-- **集成事件**（如 `LeadQualified`、`LeadsScored`、`CandidateBatchCompleted`、`DiscoveryRunCompleted`、`ICPActivated`、`ClaimApproved` / `Revoked` / `Expired`、`KnowledgeConflictDetected`、`SellerDocumentCleanupCompleted`、`CampaignPlanJobFailed`、`SanctionsListStale`）：写入 `outbox_delivery`，供 SaaS 通过 `GET /events` 拉取并 `POST /events/ack` 确认；配置 `SAAS_WEBHOOK_URL` 和 `SAAS_WEBHOOK_SECRET` 后还会通过 [Webhook 通道](../../packages/contracts/events/WEBHOOK.md) 签名推送。
-- **未登记或未分类事件**：Fail-closed，直接停靠（park）并告警，不会静默丢失。
+集成事件写入 `outbox_delivery`。SaaS 通过 `GET /events` 拉取并以 `POST /events/ack` 确认。配置 `SAAS_WEBHOOK_URL` 和 `SAAS_WEBHOOK_SECRET` 后还会通过 [Webhook](../../packages/contracts/events/WEBHOOK.md) 签名推送。
 
 人工采纳线索时，引擎生成不可变的 `LeadQualifiedPackage`：当前生产者写 [v2 schema](../../packages/contracts/events/payloads/lead-qualified.v2.schema.json)，Relay 同时保留 [v1 schema](../../packages/contracts/events/payloads/lead-qualified.v1.schema.json) 校验兼容。事件里的 `contact_refs` 只含联系人引用和职务元数据，姓名与邮箱明文需经受权接口另查；`contact_refs` 非空时事件隐私分级为 `RESTRICTED`，为空时为 `CONFIDENTIAL`（见 [lead-qualified-snapshot.ts](../../apps/api/src/lead/lead-qualified-snapshot.ts)）。
 
@@ -131,16 +97,9 @@ Relay 默认按单写者运行；如部署多副本，需先确认数据库支�
 
 ## 周期任务调度
 
-引擎的平台 Worker 已退役，客户侧周期任务由 API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 驱动：按周期分桶生成 `workflowId`，通过 `StartWorkflowExecution` + `REJECT_DUPLICATE` 交给客户 Temporal Worker 执行，天然防叠跑。当前托管 8 类周期任务：
+API 按周期生成工作流 ID，通过 `REJECT_DUPLICATE` 防止同一周期重复启动，由客户 Temporal Worker 执行。平台 Worker 已退役。任务与周期见 [SweepSchedulerService 的 CUSTOMER_SWEEPS](../../apps/api/src/temporal/sweep-scheduler.service.ts)。
 
-- `measurement-rollup` 每天汇总最近一个已结束的 UTC 业务日，并刷新对应周表。可用 `MEASUREMENT_ROLLUP_ENABLED=off` 单独暂停。
-- `external-intent-sweep`（默认 6h）
-- `raw-retention-sweep`（默认 24h）
-- `sanctions-refresh`（默认 24h）
-- `discovery-stale-run-sweep`（默认 10m）
-- `seller-document-pending-cleanup`（默认 1h）
-- `contact-reverify-sweep`（默认 24h，可通过 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 单独暂停）
-- `contact-weekly-report`（默认 168h）
+[度量汇总](../metrics/rollup-workflow.md)处理最近一个已结束的 UTC 业务日并刷新周表，可用 `MEASUREMENT_ROLLUP_ENABLED=off` 暂停。[联系点复验](../../apps/api/src/temporal/contact-reverify.activities.ts)可用 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 单独暂停。
 
 `backlog-sweep` 缺少平台预算授权绑定，已从周期调度移除。启动日志记录 `EXECUTION_BUDGET_PLATFORM_AUTHORITY_REQUIRED`，活动仍保留预算检查。
 
@@ -162,6 +121,6 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 ### 邮件资格与送达风险（2026-12-15）
 
-引擎通过 [Market Pack](../../apps/api/src/skills/packs/markets/tier0-iso3166-baseline.ts) 选择目标市场规则。德国、奥地利、瑞士、加拿大、阿联酋和沙特的 B2B 邮件资格不以事先同意为前置条件。德奥瑞个人邮箱保留通知与记录标记，加拿大、阿联酋和沙特使用通用页脚规则。英国（`GB` / `UK`）仍需复核。官网建议联系路径只提示入口和送达核验状态。
+发信前按[市场规则解析器](../../apps/api/src/skills/packs/runtime-pack-resolver.ts)核对目标市场，详见[市场专用规则](../../apps/api/src/skills/packs/markets/tier1-global-markets.ts)与[缺省策略](../../apps/api/src/skills/packs/markets/tier0-iso3166-baseline.ts)。[官网联系建议](../../apps/api/src/lead/suggested-contact-path.ts)只提示入口和送达核验状态，不授予发信权限。
 
-[发信资格接口](../../apps/api/src/outreach/contact-eligibility.service.ts) 还会检查邮箱状态和图片来源待核标记。`CATCH_ALL_RISKY` 默认按 `CATCH_ALL_SEND_MODE=LIMITED` 控量，评分阈值为 40 分，建议每个收件域每天 1 封、每个信箱每天 5 封。发送端另行检查退订、禁联、每日上限和退信熔断。
+[联系资格服务](../../apps/api/src/outreach/contact-eligibility.service.ts)检查邮箱状态、图片来源待核标记及通配邮箱风险。发送端还须检查退订、禁联、每日上限和退信熔断。

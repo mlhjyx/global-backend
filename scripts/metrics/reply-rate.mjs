@@ -28,7 +28,7 @@ import { parseArgs, pctInterval, utcStamp } from "./lib/psql.mjs";
 const COUNT_FIELDS = ["sent", "skipped", "internal", "duplicateRetries", "delivered", "unknown", "replies"];
 
 function requireInteger(value, label) {
-  if (!Number.isInteger(value) || value < 0) {
+  if (!Number.isSafeInteger(value) || value < 0) {
     throw new Error(`${label} must be a non-negative integer, got: ${value}`);
   }
 }
@@ -49,7 +49,7 @@ export function computeReplyRates(document) {
     }
     if (stratum.unknown > 0) {
       const eHat = stratum.eHat;
-      if (typeof eHat !== "number" || eHat < 0 || eHat > 1) {
+      if (!Number.isFinite(eHat) || eHat < 0 || eHat > 1) {
         throw new Error(
           `strata[${index}] (${stratum.key}) has unknown deliveries but no eHat in [0,1]; RR3 cannot be computed without ê`,
         );
@@ -64,10 +64,27 @@ export function computeReplyRates(document) {
     if (stratum.replies > stratumEligible) {
       throw new Error(`strata[${index}] (${stratum.key}): replies exceed eligible sends`);
     }
+    if (stratum.delivered + stratum.unknown > stratumEligible) {
+      throw new Error(`strata[${index}]: delivered and unknown exceed eligible sends`);
+    }
     eligible += stratumEligible;
     delivered += stratum.delivered;
     replies += stratum.replies;
   });
+  return {
+    generatedAt: utcStamp(),
+    window: document.window ?? null,
+    strataCount: strata.length,
+    ...summarizeReplyCounts({ eligibleSends: eligible, delivered, adjustedUnknown, uniqueHumanReplies: replies }),
+  };
+}
+
+/** Reconstruct the paired statement from the same denominators as computeReplyRates. */
+export function summarizeReplyCounts({ eligibleSends: eligible, delivered, adjustedUnknown, uniqueHumanReplies: replies }) {
+  requireInteger(eligible, "eligibleSends");
+  requireInteger(delivered, "delivered");
+  requireInteger(replies, "uniqueHumanReplies");
+  if (!Number.isFinite(adjustedUnknown) || adjustedUnknown < 0) throw new Error("invalid adjustedUnknown");
   if (eligible === 0) {
     throw new Error("eligible send attempts is 0; nothing to report");
   }
@@ -75,9 +92,10 @@ export function computeReplyRates(document) {
   if (rr3Denominator <= 0) {
     throw new Error("RR3 denominator (delivered + ê×unknown) is 0; nothing to report");
   }
+  if (rr3Denominator > eligible || replies > rr3Denominator) {
+    throw new Error("reply counts and denominators are inconsistent");
+  }
   return {
-    generatedAt: utcStamp(),
-    window: document.window ?? null,
     eligibleSends: eligible,
     delivered,
     adjustedUnknown,
@@ -86,13 +104,12 @@ export function computeReplyRates(document) {
     rr3: replies / rr3Denominator,
     rr1Ci: pctInterval(replies, eligible),
     rr3Ci: pctInterval(replies, Math.round(rr3Denominator)),
-    strataCount: strata.length,
   };
 }
 
 /** The one-line statement every report must carry (ch01 §1.4 成对报告). */
 export function formatReplyStatement(result) {
-  const unknownPart = result.adjustedUnknown > 0 ? ` + ê×未知 ${result.adjustedUnknown.toFixed(1)}` : "";
+  const unknownPart = result.adjustedUnknown > 0 ? ` + ê×未知 ${result.adjustedUnknown}` : "";
   return `回复率：RR1 ${percent(result.rr1)}（${result.uniqueHumanReplies}/${result.eligibleSends} 发送，Wilson 95% CI ${result.rr1Ci}）；RR3 ${percent(result.rr3)}（${result.uniqueHumanReplies}/${result.delivered} 投递${unknownPart}，Wilson 95% CI ${result.rr3Ci}）`;
 }
 

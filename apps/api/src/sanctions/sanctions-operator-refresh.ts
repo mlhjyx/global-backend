@@ -209,7 +209,8 @@ function configuredUserAgent(config: unknown): string | undefined {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const text = error instanceof SanctionsOperatorRefreshError ? error.code : typeof error === 'string' ? error : '';
+  return /^SANCTIONS_OPERATOR_[A-Z0-9_]{1,80}(?=:|$)/u.exec(text)?.[0] ?? 'SANCTIONS_OPERATOR_REFRESH_FAILED';
 }
 
 async function loadSelectedSources(owner: PrismaClient, keys: readonly string[]): Promise<SelectedSourceRow[]> {
@@ -286,8 +287,8 @@ export async function runSanctionsOperatorRefresh(
         key: summary.sourceKey,
         status: summary.status,
         ...(served ? { download: served.download, census: served.census } : {}),
-        summary,
-        ...(summary.error ? { error: summary.error } : {}),
+        summary: summary.error ? { ...summary, error: errorMessage(summary.error) } : summary,
+        ...(summary.error ? { error: errorMessage(summary.error) } : {}),
       });
     }
   }

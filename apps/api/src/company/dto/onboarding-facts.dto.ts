@@ -18,7 +18,7 @@ import { MAX_ONBOARDING_PRODUCTS } from './create-company.dto';
  * 写回同一份档案。与 CreateCompanyDto 同构，减去 website（官网在预览启动时就已确定）。
  *
  * 允许在 DRAFT（无官网/理解失败后手填）与 REVIEW（预览就绪）写入；ENRICHING 拒绝，
- * 避免理解回填稍后覆盖客户选择。本端点只写卖家事实，零模型调用，不消费 Grant。
+ * 避免理解回填稍后覆盖客户选择。本端点只写卖家事实，零模型调用。
  */
 export class OnboardingFactsDto {
   @ApiPropertyOptional({ minimum: 1, description: '读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。' })

@@ -39,6 +39,7 @@ import { discoverRunContactsCore, readL2ContactDelta } from '../discovery/contac
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
+import { collectBuyerRoleEvidence } from '../discovery/buyer-role-scope';
 import { companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed, companyWebsiteSource } from '../discovery/website-profile/company-overview';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
@@ -655,6 +656,7 @@ export function createStreamingDiscoveryActivities(deps: {
             cooldownRetryAfterDays,
             overviewPage,
             buyer, evidenceBasis: resolvedExtraction.evidenceLimit,
+            identityConflict: resolvedExtraction.domainResolutionSource === 'conflict',
             locationEvidence,
             fit: resolvedExtraction.evidenceLimit ? limitWebsiteFit(fit, resolvedExtraction.evidenceLimit) : fit,
           };
@@ -759,7 +761,16 @@ export function createStreamingDiscoveryActivities(deps: {
             ...(buyerSource ? { buyerSource } : {}),
             ...(fit.evidenceAudit?.buyerCountries?.length ? { buyerCountries: fit.evidenceAudit.buyerCountries } : {}),
           };
-          const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
+          const captured = extraction?.salesPage;
+          const buyerPage = captured && !raced.identityConflict && !raced.evidenceBasis &&
+            await companyWebsiteMatchAllowed(tx, captured.url) ? captured : undefined;
+          const buyerRoleEvidence = collectBuyerRoleEvidence(loaded.icp!.companyAttributes, {
+            workspaceId: args.workspaceId, icpId: args.icpId, runId: args.runId,
+            companyId, domain: effectiveDomain ?? null,
+          }, { buyerPage });
+          const fitReasons = {
+            ...fit.fitReasons, buyerRunId: args.runId, ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
+          };
           const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
             companyDone, false, () => upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, { ...fit, fitReasons }));
           await appendRunEvent(tx as never, {
@@ -1211,6 +1222,8 @@ export function createStreamingDiscoveryActivities(deps: {
         const completed = status === 'DONE';
         // The admission snapshot commits with the L1 jobs, before the L0 progress write.
         const queuedCompanyCount = readL0AdmissionSnapshot(run.stats)?.companyIds.length;
+        const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
+        const childPending = args.l2AsyncDispatched && args.summary.l2Selected > 0 && !phases.l2DoneAt;
         const { nextStats, nextProgress } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
           runStatus: status,
@@ -1236,7 +1249,9 @@ export function createStreamingDiscoveryActivities(deps: {
             },
             l2TopKEnrich: {
               ...current.stages.l2TopKEnrich,
-              status: args.l2AsyncDispatched
+              status: args.l2AsyncDispatched && phases.l2DoneAt
+                ? current.stages.l2TopKEnrich.status
+                : args.l2AsyncDispatched
                 ? args.summary.l2Selected > 0
                   ? 'running'
                   : 'skipped'
@@ -1248,9 +1263,11 @@ export function createStreamingDiscoveryActivities(deps: {
               selected: Math.max(current.stages.l2TopKEnrich.selected, args.summary.l2Selected),
               enriched: completed && !args.l2AsyncDispatched ? args.summary.l2Enriched : Math.max(current.stages.l2TopKEnrich.enriched, args.summary.l2Enriched),
               contactsFound: completed && !args.l2AsyncDispatched ? args.summary.l2ContactsFound : Math.max(current.stages.l2TopKEnrich.contactsFound, args.summary.l2ContactsFound),
-              watchesRegistered: args.summary.watchesRegistered,
-              failed: args.summary.l2Failed,
-              completedAt: args.l2AsyncDispatched && args.summary.l2Selected > 0 ? null : current.stages.l2TopKEnrich.completedAt ?? nowIso,
+              watchesRegistered: args.l2AsyncDispatched
+                ? Math.max(current.stages.l2TopKEnrich.watchesRegistered, args.summary.watchesRegistered)
+                : args.summary.watchesRegistered,
+              failed: args.l2AsyncDispatched && phases.l2DoneAt ? current.stages.l2TopKEnrich.failed : args.summary.l2Failed,
+              completedAt: childPending ? null : current.stages.l2TopKEnrich.completedAt ?? nowIso,
             },
           },
         }));
@@ -1278,14 +1295,13 @@ export function createStreamingDiscoveryActivities(deps: {
           watchesRegistered: args.summary.watchesRegistered,
           ...(args.failure ? { failure: args.failure } : {}),
         };
-        const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
         await tx.discoveryRun.update({
           where: { id: args.runId },
           data: {
             status,
             completedAt: nowDate,
             stats: finalStats as unknown as Prisma.InputJsonValue,
-            phases: { ...phases, l2DoneAt: nowIso } as unknown as Prisma.InputJsonValue,
+            phases: (childPending ? phases : { ...phases, l2DoneAt: phases.l2DoneAt ?? nowIso }) as Prisma.InputJsonValue,
           },
         });
         if (status === 'DONE' || status === 'PARTIAL') {

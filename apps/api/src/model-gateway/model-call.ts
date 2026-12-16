@@ -12,18 +12,13 @@ import type {
   ModelOp,
   ModelResult,
 } from "./types";
-import { paidOperationKey } from "../common/paid-cost-ledger-contract";
-import { serializeVendorWebSearchIdentity } from "./model-budget-operation-identity";
 import {
   assertStatelessModelCallLimits,
   TechnicalTaskLimitExceededError,
 } from "../execution-limits/task-limits";
 import { recordModelCall } from "../execution-limits/task-call-counter";
 
-export { recordModelCall as recordBypassModelCall };
-export { resolveModelTaskTimeoutMs } from "../execution-limits/model-timeout";
-
-export function traceUsageFields(
+function traceUsageFields(
   usage:
     | {
         readonly inputTokens?: number;
@@ -58,31 +53,6 @@ export function traceUsageFields(
   };
 }
 
-export function buildCachedStructuredOperationKey(
-  input: GenerateStructuredInput,
-  context: AiContext,
-  accountKey: string,
-): string {
-  return paidOperationKey([
-    accountKey,
-    "model-cache",
-    "generateStructured",
-    input.task,
-    input.model ?? "",
-    context.correlationId ?? "",
-    input.prompt ?? "",
-    input.system ?? "",
-    input.schema ? JSON.stringify(input.schema) : "",
-    ...(input.vendorWebSearch !== undefined
-      ? [serializeVendorWebSearchIdentity(input.vendorWebSearch)]
-      : []),
-  ]);
-}
-
-export function isWorkspaceModelBudgetBypass(ctx: AiContext): boolean {
-  return !ctx.platformEgress && ctx.workspaceId !== "platform";
-}
-
 export function recordCachedStructuredTrace(
   trace: AiTraceSink | undefined,
   input: GenerateStructuredInput,
@@ -107,7 +77,7 @@ export function recordCachedStructuredTrace(
   });
 }
 
-export async function executeWorkspaceBypassModelCall<T>(params: {
+export async function executeWorkspaceModelCall<T>(params: {
   readonly op: ModelOp;
   readonly promptTrace?: ModelPromptTrace;
   readonly input: {
@@ -159,7 +129,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
   } catch (err) {
     if (err instanceof TechnicalTaskLimitExceededError) {
       params.trace?.record({
-      promptTrace: params.promptTrace,
+        promptTrace: params.promptTrace,
         workspaceId: ctx.workspaceId,
         task: input.task,
         op,

@@ -42,7 +42,6 @@ import {
   closeDefaultWebOriginSharedCache,
   resolveWebOriginViaBroker,
 } from '../apps/api/src/discovery/web-origin';
-import { createWorkspaceBudgetStore } from '../apps/api/src/execution-budget/legacy-execution-budget-mode';
 import { RateLimiter } from '../apps/api/src/execution-limits/rate-limiter';
 import {
   buildToolBroker,
@@ -367,7 +366,6 @@ async function main(): Promise<void> {
   const cliRunId = randomUUID();
   const broker = buildToolBroker({
     limiter: new RateLimiter(),
-    budgetStore: createWorkspaceBudgetStore(),
     sourcePolicyReader: sourcePolicyReaderFrom(db as never),
   });
 

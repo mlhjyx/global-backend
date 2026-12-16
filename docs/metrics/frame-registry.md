@@ -45,7 +45,7 @@
 
 ## 3. 登记与接入规则（机器校验已覆盖部分）
 
-1. **准入条件**：`status=ACTIVE` 必须同时具备 `licenseId` 与 `licenseUrl`（校验器 `ACTIVE_WITHOUT_LICENSE`）；`frame_key` 全局唯一；`sourceUrl` 必须 https；每个 frame 至少登记一条 `pitfalls`。
+1. **准入条件**：`status=ACTIVE` 必须同时具备 `licenseId` 与 `licenseUrl`（校验器 `ACTIVE_WITHOUT_LICENSE`）；`frame_key` 全局唯一；`sourceUrl` 必须 https；每个 frame 至少登记一条 `pitfalls`；未知字段拒收（`UNKNOWN_FIELD`）；本页 §1 总览的 frame_key、法域、优先级与标题法域数须与 JSON 一致（`FRAME_MD_*`）。
 2. **快照**：已装载的登记册数据记在 `registry_frame` 与 `registry_snapshot` 表，召回审计只使用 `PARSED` 快照；清洗、装载与导出步骤见 [Frame 脚本手册](../../scripts/frames/README.md)。
 3. **抽样核验**：每个 frame 首次接入必须做 200 条人工抽样（字段完整率、名称/地址/注册号正确率、状态正确率），低于 95% 不准入。
 4. **对账**：接入必须写「与官方统计口径的差异解释」；注册库 ≠ 市场总体（英国 IDBR 约 270 万 enterprises vs BPE 约 550 万 businesses；德国 Kleingewerbe 不在 Handelsregister）。
@@ -54,4 +54,4 @@
 
 ## 5. 变更流程
 
-frame 新增/状态变更 = 改 JSON 并在 PR 中说明来源与许可；改动后在本地运行校验器确认通过（`node scripts/metrics/frame-registry.mjs`）。删除 frame 用 `status=RETIRED`，不删行。
+frame 新增/状态变更 = 改 JSON 并在 PR 中说明来源与许可；改动后在本地运行校验器确认通过（`node scripts/metrics/frame-registry.mjs`）。删除 frame 用 `status=RETIRED`，不删行；`node scripts/metrics/frame-registry.mjs --base <基线提交>` 对基线中已有的 frame_key 断言不可删除（`FRAME_REMOVED`）且不可改法域复用（`FRAME_KEY_REUSED`）。

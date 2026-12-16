@@ -82,11 +82,11 @@ import { resolveCompanyPhoneCountryHint } from './company-channel-phone-guard';
 import { annotateContactsWithSuppression } from './company-channels';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
 import { companyMayUseExternalProcessing } from './company-suppression-gate';
-import { BudgetOperationReplayError, type BudgetStore } from '../tools/budget-store';
+import { BudgetOperationReplayError } from '../tools/budget-store';
 import { isSyntheticDiscoveryProvenance } from './evidence-license';
 import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-authority.service';
+import { assertBoundedPrintable, isScopeUuid } from '../execution-limits/task-call-scope';
 import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
 import {
   createCompanyPersonContactModelBudget,
@@ -143,10 +143,7 @@ function contactReceiptProducer(producerId: string): producerId is ContactDiscov
 export interface ContactDiscoveryCoreDeps {
   prisma: PrismaService;
   providers: DiscoveryProviderRegistry;
-  budgetStore: BudgetStore;
 }
-
-export type ContactDiscoveryCoreBinding = Pick<ExecutionBudgetBinding, 'authorityId' | 'scopeKey' | 'accountKey'>;
 
 export interface ContactDiscoveryCoreInput {
   /** Optional caller-local accumulator. Never included in transport or audit records. */
@@ -158,7 +155,7 @@ export interface ContactDiscoveryCoreInput {
   companyId: string;
   /** Already stamped with actor + timestamp by the caller (HTTP path or run activity). */
   lawfulBasis: LawfulBasis;
-  binding: ContactDiscoveryCoreBinding;
+  operationId: string;
   /**
    * Q25（2026-11-04）：个人数据访问/物化审计的归因——谁（用户 id 或 discovery-run:<runId>）
    * 在什么用途下访问了这家公司的联系人。
@@ -562,7 +559,7 @@ export async function readAndAuditContactDiscovery(
 
 /**
  * Shared core of named-contact discovery (option B): runs every enabled contact adapter for one
- * company and persists what they return. The HTTP endpoint supplies a consumed workspace grant and
+ * company and persists what they return. The HTTP endpoint supplies a stable operation ID and
  * a caller-provided lawful basis; the discovery run supplies its own run binding and the
  * deployment-level basis from the `decision_maker` provider config.
  */
@@ -695,25 +692,25 @@ export async function discoverContactsCore(
   deps: ContactDiscoveryCoreDeps,
   input: ContactDiscoveryCoreInput,
 ) {
-  const { authorityId, scopeKey, accountKey } = input.binding;
-  return discoverCompanyContacts(deps, input, scopeKey, accountKey, () =>
-    deps.budgetStore.attestAuthorized({ authorityId, scopeKey, accountKey }));
+  assertBoundedPrintable('operationId', input.operationId);
+  if (!isScopeUuid(input.workspaceId)) throw new ExecutionControlError('DISCOVERY_EXECUTION_CONTEXT_INVALID');
+  return discoverCompanyContacts(deps, input, input.workspaceId, input.operationId);
 }
 
 export function discoverRunContactsCore(
-  deps: Omit<ContactDiscoveryCoreDeps, 'budgetStore'>,
-  input: Omit<ContactDiscoveryCoreInput, 'binding'> & { context: DiscoveryExecutionContext; l2?: L2ContactAttempt },
+  deps: ContactDiscoveryCoreDeps,
+  input: Omit<ContactDiscoveryCoreInput, 'operationId'> & { context: DiscoveryExecutionContext; l2?: L2ContactAttempt },
 ) {
   return discoverCompanyContacts(deps, input, input.workspaceId, input.context.runId, () =>
     assertActiveDiscoveryContext(input.context, input.workspaceId), input.l2, input.context.runId);
 }
 
 async function discoverCompanyContacts(
-  deps: Omit<ContactDiscoveryCoreDeps, 'budgetStore'>,
-  input: Omit<ContactDiscoveryCoreInput, 'binding'>,
+  deps: ContactDiscoveryCoreDeps,
+  input: Omit<ContactDiscoveryCoreInput, 'operationId'>,
   workspaceId: string,
   operationId: string,
-  attest: () => unknown,
+  assertActive?: () => unknown,
   l2?: L2ContactAttempt,
   runId?: string,
 ) {
@@ -802,7 +799,7 @@ async function discoverCompanyContacts(
       deps.prisma.withWorkspace(input.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
-    await attest();
+    await assertActive?.();
     let activeWebOrigins: CompanyWebOriginsAttribute | undefined = loaded.sellerCtx.webOrigins ?? undefined;
     const brokerForWebOrigin =
       typeof deps.providers.getBroker === 'function' ? deps.providers.getBroker() : undefined;

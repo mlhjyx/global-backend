@@ -1,9 +1,8 @@
 import type { RequestContext } from "../../auth/request-context";
 import type { PrismaService } from "../../prisma/prisma.service";
-import type { BudgetStore } from "../../tools/budget-store";
 import type { ExecutionBroker } from "../../tools/tool-contract";
 import { buildToolBroker, sourcePolicyReaderFrom } from "../../tools/tool-broker.factory";
-import { createBypassContactEnrichmentSafetyExecutor } from "./contact-enrichment-bypass-executor";
+import { createContactEnrichmentSafetyExecutor } from "./contact-enrichment-executor";
 import type { ContactEnrichmentResultsPort } from "./contact-enrichment-results.controller";
 import { listCompanyEnrichmentHeads } from "./enrichment-execution.repository";
 import type { ContactEnrichmentSafetyOptions, ContactEnrichmentSafetyResult } from "./contact-enrichment-safety.service";
@@ -137,7 +136,7 @@ export interface ManagedContactEnrichmentSafety {
   readonly unavailableReason?: string;
 }
 export type SafetyResultsPort = ContactEnrichmentResultsPort & {
-  executeHttp(context: RequestContext, companyId: string, options: ContactEnrichmentSafetyOptions, compactJws?: string): Promise<ContactEnrichmentSafetyResult>;
+  executeHttp(context: RequestContext, companyId: string, options: ContactEnrichmentSafetyOptions): Promise<ContactEnrichmentSafetyResult>;
   executeRun(input: {
     workspaceId: string;
     companyId: string;
@@ -146,7 +145,7 @@ export type SafetyResultsPort = ContactEnrichmentResultsPort & {
     actorId: string;
   }): Promise<import('./contact-enrichment-safety.service').ContactEnrichmentSafetyResult>;
 };
-export { createBypassContactEnrichmentSafetyExecutor };
+export { createContactEnrichmentSafetyExecutor };
 
 /** Explicit fail-closed executor: no Grant verify/consume, no broker, no legacy lane. */
 export function createFailClosedSafetyExecutor(reasonCode: string): SafetyResultsPort {
@@ -166,17 +165,16 @@ export function createManagedContactEnrichmentSafety(input: {
   gateway?: import("../../model-gateway/model-gateway").ModelGateway;
   prisma: PrismaService;
   env?: NodeJS.ProcessEnv;
-  budgetStore: BudgetStore;
+
   sourcePolicyReader?: ReturnType<typeof sourcePolicyReaderFrom>;
 }): ManagedContactEnrichmentSafety {
   const broker = buildToolBroker({
     gateway: input.gateway,
     prisma: input.prisma,
-    budgetStore: input.budgetStore,
     sourcePolicyReader: input.sourcePolicyReader ?? sourcePolicyReaderFrom(input.prisma),
   });
   return {
     broker,
-    service: createBypassContactEnrichmentSafetyExecutor({ prisma: input.prisma, env: input.env, broker }),
+    service: createContactEnrichmentSafetyExecutor({ prisma: input.prisma, env: input.env, broker }),
   };
 }

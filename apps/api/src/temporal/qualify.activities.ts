@@ -1,3 +1,4 @@
+import { buyerRoleStatus } from '../discovery/buyer-role-scope';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
@@ -297,7 +298,7 @@ export function createQualifyActivities(deps: {
       const attempt = companyId ? undefined : scoringAttempt(args);
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
-      const { icpForScoring, discoveryRunId, fromJobs } = await deps.prisma.withWorkspace(
+      const { icpForScoring, discoveryRunId, fromJobs, icpAttributes } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
           const icp = await tx.icpDefinition.findUnique({
@@ -318,6 +319,7 @@ export function createQualifyActivities(deps: {
           if (args.discoveryRunId && !run) throw new Error('QUALIFY_RUN_SCOPE_MISMATCH');
           const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
           return {
+            icpAttributes: icpAttrs,
             icpForScoring: {
               rules: icp.rules.map(
                 (r): RuleLike => ({
@@ -533,7 +535,12 @@ export function createQualifyActivities(deps: {
               icpForScoring,
               // ICP 资格门（LLM 四门）作为权威 Fit 传入：只覆盖 Fit 维，队列归属由六维总分 +
               // Reachability 硬底决定（此前 match 直接盖整个队列 → 推荐里大半联系不上）。
-              { authoritativeFit, fitReasons: existing?.fitReasons, sanctionsHold },
+              {
+                authoritativeFit, fitReasons: existing?.fitReasons, sanctionsHold,
+                buyerRoleStatus: buyerRoleStatus(icpAttributes, {
+                  workspaceId: args.workspaceId, icpId: args.icpId, companyId: c.id, domain: c.domain,
+                }, existing?.fitReasons),
+              },
             );
             // ch08 §3.1.12：陈旧名单不得自动放行——熔断档全进 sanctions_hold（禁联优先级更高，保留，
             // suppressed 是更强的法律状态）；降级档不得进 recommended。

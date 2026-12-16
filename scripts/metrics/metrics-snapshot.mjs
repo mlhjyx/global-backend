@@ -5,54 +5,55 @@
 //   node scripts/metrics/metrics-snapshot.mjs [--json] [--workspace <uuid>] [--as-of YYYY-MM-DD|ISO] [--out observations.json]
 //
 // Implemented metrics (aligned with apps/api/src/measurement/metric-queries.ts):
-//   T0-001 v2 vric_1000_strict                (density count_per_1000, bootstrap CI, by workspace)
-//   T0-002 v2 vric_1000_plus                  (density count_per_1000, bootstrap CI, by workspace + channel split)
-//   T0-003 v1 vric_strict_account_coverage_rate (company coverage proportion [0, 1], Wilson CI)
-//   T0-004 v1 vric_plus_account_coverage_rate   (company coverage proportion [0, 1], Wilson CI)
+//   T0-001 v3 vric_1000_strict                (density count_per_1000, bootstrap CI, by workspace)
+//   T0-002 v3 vric_1000_plus                  (density count_per_1000, bootstrap CI, by workspace + channel split)
+//   T0-003 v2 vric_strict_account_coverage_rate (company coverage proportion [0, 1], Wilson CI)
+//   T0-004 v2 vric_plus_account_coverage_rate   (company coverage proportion [0, 1], Wilson CI)
+//   T0-005 v1 action_reach_review             (review counts only, no inferred consent)
 //   T1-008 v1 source_accept_rate              (rolling 7d [dayStart-6d, dayEnd], Wilson CI, by provider)
 //   T1-011 v1 source_accept_rate_cumulative   (cumulative <= dayEnd, Wilson CI, by provider — separate from 7d T1-008)
-//   T1-009 v1 rejection_reason_distribution   (rolling 7d, by disposition_code)
-//   T2-001 v1 email_coverage_rate             (by country, Wilson CI)
-//   T2-005 v1 phone_fill_rate                 (by country, Wilson CI)
-//   T2-007 v1 contact_role_coverage           (by country, Wilson CI)
-//   T2-008 v1 contacts_per_matched_account    (ratio of counts, bootstrap CI, by country)
+//   T1-009 v2 rejection_reason_distribution   (rolling 7d, by disposition_code)
+//   T2-001 v2 email_coverage_rate             (by country, Wilson CI)
+//   T2-005 v2 phone_fill_rate                 (by country, Wilson CI)
+//   T2-007 v2 contact_role_coverage           (by country, Wilson CI)
+//   T2-008 v2 contacts_per_matched_account    (ratio of counts, bootstrap CI, by country)
 //   T2-011 v1 valid_personal_contact_points   (point-level count, by workspace + channel)
 //
-// Explicitly skipped (no adjudicated denominator yet): T2-002/003/004/009.
+// T2-002/003/004 v2: rolling 30 UTC days, one decision per email episode.
 // Empty denominators emit value=null, status="NO_DENOMINATOR" (never 0).
 // contact_point.value is never selected.
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { COUNTRY_SQL, PLUS_PHONE_SQL, REPRESENTATIVE_LEAD_SQL } from "./lib/metric-filters.mjs";
 
 import { createRng, quantile } from "./lib/prng.mjs";
 import { assertUuid, parseArgs, queryRows, toInt, utcStamp, wilson } from "./lib/psql.mjs";
 
+// Dictionary §1.7. ci.reps counts only valid draws after skipping zero denominators.
+const BOOTSTRAP_DRAWS = 1_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export const METRIC_SPECS = Object.freeze({
-  "T0-001": { version: 2, valueKind: "density", scale: 1000, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "workspace_id" },
-  "T0-002": { version: 2, valueKind: "density", scale: 1000, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "workspace_id" },
-  "T0-003": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
-  "T0-004": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
+  "T0-001": { version: 3, valueKind: "density", scale: 1000, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "workspace_id" },
+  "T0-002": { version: 3, valueKind: "density", scale: 1000, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "workspace_id" },
+  "T0-003": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
+  "T0-004": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
+  "T0-005": { version: 1, valueKind: "count", scale: 1, ciMethod: "none", windowType: "snapshot", dimensionKey: "workspace_id" },
   "T1-008": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "rolling", rollingDays: 7, dimensionKey: "provider_key" },
   "T1-011": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "cumulative", dimensionKey: "provider_key" },
-  "T1-009": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "none", windowType: "rolling", rollingDays: 7, dimensionKey: "disposition_code" },
-  "T2-001": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
-  "T2-005": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
-  "T2-007": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
-  "T2-008": { version: 1, valueKind: "ratio_of_counts", scale: 1, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "country" },
+  "T1-009": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "none", windowType: "rolling", rollingDays: 7, dimensionKey: "disposition_code" },
+  "T2-002": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "rolling", rollingDays: 30, dimensionKey: "workspace_id" },
+  "T2-003": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "rolling", rollingDays: 30, dimensionKey: "workspace_id" },
+  "T2-004": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "rolling", rollingDays: 30, dimensionKey: "workspace_id" },
+  "T2-001": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
+  "T2-005": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
+  "T2-007": { version: 2, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "country" },
+  "T2-008": { version: 2, valueKind: "ratio_of_counts", scale: 1, ciMethod: "bootstrap", windowType: "snapshot", dimensionKey: "country" },
   "T2-009": { version: 1, valueKind: "proportion", scale: 1, ciMethod: "wilson", windowType: "snapshot", dimensionKey: "workspace_id" },
   "T2-011": { version: 1, valueKind: "count", scale: 1, ciMethod: "none", windowType: "snapshot", dimensionKey: "workspace_id" },
 });
-
-const COUNTRY_NORM = (alias) => `case
-    when ${alias}.country is null or btrim(${alias}.country) = '' then 'UNKNOWN'
-    when btrim(${alias}.country) in ('德国', 'Deutschland', 'GERMANY', 'Germany') then 'DE'
-    when btrim(${alias}.country) ~ '^[A-Za-z]{2}$' then upper(btrim(${alias}.country))
-    else upper(btrim(${alias}.country))
-  end`;
 
 const EMAIL_OK_SQL = `cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
     and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
@@ -89,18 +90,19 @@ export function resolveAsOfWindow(asOf = null) {
   return {
     dayStartIso: dayStart.toISOString(),
     dayEndIso: dayEnd.toISOString(),
+    rolling30StartIso: new Date(dayStart.getTime() - 29 * DAY_MS).toISOString(),
     rolling7StartIso: rolling7Start.toISOString(),
   };
 }
 
 function matchAccountsCte(workspace, win) {
-  return `select c.workspace_id, c.id cid, ${COUNTRY_NORM("c")} country
+  return `select c.workspace_id, c.id cid, ${COUNTRY_SQL} country
   from canonical_company c
   where c.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     and exists (
       select 1 from lead l
       where l.canonical_company_id = c.id and l.workspace_id = c.workspace_id
-        and l.fit_verdict = 'match' and l.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
+        and l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL} and l.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     ) ${scopeClause(workspace)}`;
 }
 
@@ -108,13 +110,95 @@ function vricAccCte(workspace, win) {
   return `select distinct c.workspace_id, c.id cid
   from canonical_company c
   join lead l on l.canonical_company_id = c.id and l.workspace_id = c.workspace_id
-  where l.fit_verdict = 'match' and l.status <> 'REJECTED'
+  where l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL} and l.status <> 'REJECTED'
     and c.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     and l.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     and c.status in ('NEW', 'ENRICHED') ${scopeClause(workspace)}`;
 }
 
 // Each query returns rows: {"dim","channel","numerator","denominator"}.
+// Keep in sync with emailVerdicts in metric-queries.ts. Only aggregate counts leave SQL.
+function emailVerdicts(workspace, win, field) {
+  return `
+with bounds as (
+  select ('${win.rolling30StartIso}'::timestamptz at time zone 'UTC') as since, ('${win.dayEndIso}'::timestamptz at time zone 'UTC') as cutoff
+), identities as (
+  select workspace_id, contact_point_id,
+         case when count(*) = 1 then min(nullif(btrim(email_key), '')) end email_key
+  from public.measurement_email_identity_v1
+  group by 1, 2
+), points as (
+  select cp.workspace_id, cp.id, i.email_key, cp.created_at,
+         coalesce(cp.email_type in ('role','generic_sales','procurement','finance','support'), false) is_role
+  from contact_point cp cross join bounds b
+  left join identities i on i.workspace_id = cp.workspace_id and i.contact_point_id = cp.id
+  where cp.type = 'email' and cp.created_at <= b.cutoff ${scopeClause(workspace, "cp")}
+), addresses as (
+  select workspace_id, email_key, bool_or(is_role) is_role
+  from points group by 1, 2
+), events as (
+  select p.workspace_id, p.email_key, e.created_at, e.attempt_no, e.id, e.verdict, e.catch_all,
+         substring(e.detail from ';resolved=(VALID|INVALID|CATCH_ALL_RISKY|UNKNOWN)/') resolved,
+         (e.provider_key = 'smtp_transport' and e.method = 'import' and e.verdict = 'invalid'
+           and coalesce(e.detail ~ '^bounce_event:hard_bounce(:|$)', false)) hard_bounce
+  from points p join contact_point_verification_event e
+    on e.workspace_id = p.workspace_id and e.contact_point_id = p.id
+  cross join bounds b
+  where e.created_at between greatest(p.created_at, b.since) and b.cutoff
+    and ((e.method in ('smtp_rcpt','third_party_api','operator') and e.verdict <> 'blocked')
+         or (e.provider_key = 'smtp_transport' and e.method = 'import' and e.verdict = 'invalid'
+             and e.detail ~ '^bounce_event:hard_bounce(:|$)'))
+), attempts as (
+  select *, case
+    when resolved is not null then resolved
+    when verdict = 'valid' and catch_all = 'not_catch_all' then 'VALID'
+    when verdict = 'invalid' then 'INVALID'
+    when verdict = 'catch_all' then 'CATCH_ALL_RISKY'
+    when verdict = 'unknown' then 'UNKNOWN'
+  end state
+  from events where not hard_bounce
+), ordered as (
+  select *, lag(created_at) over (partition by workspace_id, email_key order by created_at, id) prev
+  from attempts
+), sessions as (
+  select *, sum(case when prev is null or created_at - prev > interval '7 days' then 1 else 0 end)
+    over (partition by workspace_id, email_key order by created_at, id) episode
+  from ordered
+), latest as (
+  select distinct on (workspace_id, email_key, episode) workspace_id, email_key, episode, state
+  from sessions
+  order by workspace_id, email_key, episode, (state is not null) desc, created_at desc,
+           (resolved is not null) desc, attempt_no desc, id desc
+), bounced as (
+  select distinct workspace_id, email_key from events where hard_bounce
+), samples as (
+  select a.workspace_id, a.email_key, a.is_role, l.episode,
+         case when b.email_key is not null then 'INVALID' else l.state end state
+  from addresses a
+  left join latest l using (workspace_id, email_key)
+  left join bounced b using (workspace_id, email_key)
+), totals as (
+  select coalesce(workspace_id::text, 'ALL') dim,
+         count(*) filter (where episode is not null)::int n,
+         count(*) filter (where episode is null and email_key is not null)::int unverified,
+         bool_or(email_key is null) missing_key,
+         bool_or(episode is not null and state is null) missing_verdict,
+         count(*) filter (where episode is not null and not is_role and state = 'VALID')::int valid_n,
+         count(*) filter (where episode is not null and not is_role and state = 'CATCH_ALL_RISKY')::int catch_n,
+         count(*) filter (where episode is not null and not is_role and state = 'UNKNOWN')::int unknown_n
+  from samples group by grouping sets ((workspace_id), ())
+), results as (
+  select *, case when missing_key then 'INCOMPLETE_EMAIL_IDENTITY'
+                 when missing_verdict then 'INCOMPLETE_EMAIL_VERDICTS'
+                 when n = 0 then 'NO_ADJUDICATED_VERDICTS' end reason
+  from totals
+)
+select dim, '' channel, case when reason is null then ${field} end numerator,
+       case when reason is null then n end denominator,
+       case when not missing_key then unverified end unverified, reason
+from results`;
+}
+
 export const QUERIES = {
   "T0-001": (workspace, win = resolveAsOfWindow()) => `with acc as (
   ${vricAccCte(workspace, win)}
@@ -129,7 +213,6 @@ people as (
   where ${EMAIL_OK_SQL}
     and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
     and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.seniority in ('c_level','vp','director','manager')
 ),
 people_counts as (
   select workspace_id, count(*)::int total_n from people group by 1
@@ -157,7 +240,7 @@ people_points as (
          coalesce(${EMAIL_OK_SQL}
            and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
            and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false) as has_email,
-         coalesce(cp.type = 'phone' and cp.status = 'VALID'
+         coalesce(${PLUS_PHONE_SQL}
            and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
            and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false) as has_phone
   from canonical_contact ct
@@ -165,7 +248,6 @@ people_points as (
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
     and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-  where ct.seniority in ('c_level','vp','director','manager')
 ),
 people as (
   select workspace_id, dedupe_key,
@@ -241,7 +323,6 @@ covered as (
   where ${EMAIL_OK_SQL}
     and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
     and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.seniority in ('c_level','vp','director','manager')
 )
 select a.workspace_id::text dim,
        '' channel,
@@ -268,12 +349,11 @@ covered as (
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
     and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
     and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-  where ct.seniority in ('c_level','vp','director','manager')
     and (
       coalesce(${EMAIL_OK_SQL}
         and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
         and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false)
-      or coalesce(cp.type = 'phone' and cp.status = 'VALID'
+      or coalesce(${PLUS_PHONE_SQL}
         and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
         and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false)
     )
@@ -292,6 +372,54 @@ select 'ALL',
        count(*)::text
 from acc a
 left join covered cov on cov.workspace_id = a.workspace_id and cov.cid = a.cid`,
+
+  "T0-005": (workspace, win = resolveAsOfWindow()) => `with acc as (${vricAccCte(workspace, win)}),
+      candidate as (
+        select a.workspace_id, ct.dedupe_key,
+          exists (
+            select 1 from lead l
+            where l.workspace_id = a.workspace_id and l.canonical_company_id = a.cid
+              and l.fit_verdict = 'match' and l.status <> 'REJECTED' and ${REPRESENTATIVE_LEAD_SQL}
+              and l.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and l.queue in ('suppressed','sanctions_hold')
+          ) or exists (
+            select 1 from suppression_record sr
+            where sr.workspace_id = a.workspace_id
+              and sr.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and (sr.revoked_at is null or sr.revoked_at > ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'))
+              and ((sr.type = 'domain' and sr.value = lower(btrim(c.domain)))
+                or (sr.type = 'company_name' and sr.value = lower(btrim(c.name))))
+          ) as held,
+          coalesce(ct.role_status = 'CONFIRMED'
+            and ct.seniority in ('c_level','vp','director','manager')
+            and nullif(btrim(ct.title),'') is not null and nullif(btrim(ct.department),'') is not null
+            and nullif(btrim(ct.buying_role),'') is not null
+            and ct.affiliation_status in ('CURRENT','CONCURRENT'), false) as role_evidence,
+          nullif(btrim(cp.legal_basis),'') is not null as basis_recorded
+        from acc a
+        join canonical_company c on c.workspace_id = a.workspace_id and c.id = a.cid
+        join canonical_contact ct on ct.workspace_id = a.workspace_id and ct.company_id = a.cid
+        join contact_point cp on cp.workspace_id = a.workspace_id and cp.contact_id = ct.id
+        where cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
+          and ((${EMAIL_OK_SQL} and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days')
+            or (${PLUS_PHONE_SQL} and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'))
+      ),
+      people as (
+        select workspace_id, dedupe_key,
+          case when bool_or(held) then 'held'
+               when not bool_or(role_evidence) then 'missing_role'
+               when not bool_or(basis_recorded) then 'missing_basis'
+               else 'pending_checks' end as review_state
+        from candidate group by 1,2
+      ),
+      counts as (
+        select a.workspace_id, v.state, count(p.dedupe_key)::int as n
+        from (select distinct workspace_id from acc) a
+        cross join (values ('held'), ('missing_role'), ('missing_basis'), ('pending_checks')) as v(state)
+        left join people p on p.workspace_id = a.workspace_id and p.review_state = v.state
+        group by 1,2
+      )
+      select workspace_id::text dim, state channel, n::text numerator, '' denominator from counts
+      union all
+      select 'ALL', state, sum(n)::text, '' from counts group by state`,
 
   // Rolling 7d [dayStart-6d, dayEnd] — matches apps/api/src/measurement/metric-queries.ts T1-008
   "T1-008": (workspace, win = resolveAsOfWindow()) => `select provider_key dim,
@@ -328,19 +456,24 @@ from raw_source_record r
 where created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') ${scopeClause(workspace, "r")}`,
 
   // Rolling 7d [dayStart-6d, dayEnd] — matches apps/api/src/measurement/metric-queries.ts T1-009
-  "T1-009": (workspace, win = resolveAsOfWindow()) => `select disposition_code dim,
-       '' channel,
-       count(*)::text numerator,
-       (select count(*) from raw_source_record r
-        where disposition_code is not null
-          and created_at >= ('${win.rolling7StartIso}'::timestamptz AT TIME ZONE 'UTC')
-          and created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') ${scopeClause(workspace, "r")})::text denominator
-from raw_source_record r
-where disposition_code is not null
-  and created_at >= ('${win.rolling7StartIso}'::timestamptz AT TIME ZONE 'UTC')
-  and created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') ${scopeClause(workspace, "r")}
-group by 1`,
+  "T1-009": (workspace, win = resolveAsOfWindow()) => `with reasons as (
+  select provider_key, disposition_code
+  from raw_source_record r
+  where disposition_code is not null
+    and created_at >= ('${win.rolling7StartIso}'::timestamptz AT TIME ZONE 'UTC')
+    and created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') ${scopeClause(workspace, "r")}
+)
+select disposition_code dim, '' channel, count(*)::text numerator,
+       (sum(count(*)) over ())::text denominator
+from reasons group by disposition_code
+union all
+select disposition_code, provider_key, count(*)::text,
+       (sum(count(*)) over (partition by provider_key))::text
+from reasons group by provider_key, disposition_code`,
 
+  "T2-002": (workspace, win = resolveAsOfWindow()) => emailVerdicts(workspace, win, "valid_n"),
+  "T2-003": (workspace, win = resolveAsOfWindow()) => emailVerdicts(workspace, win, "catch_n"),
+  "T2-004": (workspace, win = resolveAsOfWindow()) => emailVerdicts(workspace, win, "unknown_n"),
   "T2-001": (workspace, win = resolveAsOfWindow()) => `with co as (
   ${matchAccountsCte(workspace, win)}
 ),
@@ -519,11 +652,23 @@ where exists (select 1 from acc)`,
 
 export const QUERY_METRICS = Object.freeze(Object.keys(QUERIES));
 
-export const SKIPPED = Object.freeze([
-  { metricId: "T2-002", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计邮箱验证裁决分母" },
-  { metricId: "T2-003", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计通配判定分母" },
-  { metricId: "T2-004", reason: "NO_ADJUDICATED_VERDICTS", detail: "此脚本未统计未知结论分母" },
-]);
+export const SKIPPED = Object.freeze([]);
+
+function emailRows(metricId, rows, skipped, emailDiagnostics) {
+  if (!/^T2-00[234]$/.test(metricId)) return rows;
+  if (metricId === "T2-002") {
+    for (const row of rows) {
+      emailDiagnostics.push({ workspace: row.dim, reason: row.reason || null,
+        unverified: row.unverified == null || row.unverified === "" ? null : toInt(row.unverified) });
+    }
+  }
+  const measured = rows.filter((row) => !row.reason && Number(row.denominator) > 0 && row.numerator != null && row.numerator !== "");
+  if (!measured.some((row) => row.dim === "ALL")) {
+    skipped.push({ metricId, reason: rows.find((row) => row.dim === "ALL")?.reason || "NO_ADJUDICATED_VERDICTS",
+      detail: "总体缺少完整邮箱身份或裁决，未验证另列" });
+  }
+  return measured;
+}
 
 /** Stable hash over the observation identity + counts (idempotency key). */
 export function computationHash(metricId, version, stratumKey, numerator, denominator) {
@@ -534,7 +679,7 @@ export function computationHash(metricId, version, stratumKey, numerator, denomi
 
 function windowMetadata(spec, win) {
   if (spec.windowType === "rolling") {
-    return { type: "rolling", days: spec.rollingDays ?? 7, start: win.rolling7StartIso, end: win.dayEndIso };
+    return { type: "rolling", days: spec.rollingDays ?? 7, start: spec.rollingDays === 30 ? win.rolling30StartIso : win.rolling7StartIso, end: win.dayEndIso };
   }
   if (spec.windowType === "cumulative") {
     return { type: "cumulative", start: "1970-01-01T00:00:00.000Z", end: win.dayEndIso, asOf: win.dayEndIso };
@@ -545,7 +690,8 @@ function windowMetadata(spec, win) {
 export function makeObservation({ metricId, dim, channel = "", numerator, denominator, window, seed }) {
   const spec = METRIC_SPECS[metricId];
   const version = spec.version;
-  const stratum = channel ? { [spec.dimensionKey]: dim, channel } : { [spec.dimensionKey]: dim };
+  const secondaryKey = metricId === "T0-005" ? "review_state" : metricId === "T1-009" ? "provider_key" : "channel";
+  const stratum = channel ? { [spec.dimensionKey]: dim, [secondaryKey]: channel } : { [spec.dimensionKey]: dim };
   const stratumKey = channel ? `${dim}:${channel}` : dim;
   const normalizedDenominator = spec.valueKind === "count" ? null : denominator;
   const base = {
@@ -578,7 +724,7 @@ export function makeObservation({ metricId, dim, channel = "", numerator, denomi
     // allow values > 1 or > 1,000, and skip degenerate zero-denominator draws.
     const rng = createRng(seed, `${metricId}:${stratumKey}`);
     const values = [];
-    for (let rep = 0; rep < 500; rep += 1) {
+    for (let rep = 0; rep < BOOTSTRAP_DRAWS; rep += 1) {
       const numer = poissonCount(numerator, rng);
       const denom = poissonCount(normalizedDenominator, rng);
       if (denom === 0) continue;
@@ -641,12 +787,14 @@ export function collectSnapshot({ workspace = null, asOf = null, seed = "2026110
   const win = resolveAsOfWindow(asOf);
   const observations = [];
   const failed = [];
+  const skipped = [];
+  const emailDiagnostics = [];
   for (const [metricId, sqlFactory] of Object.entries(QUERIES)) {
     const spec = METRIC_SPECS[metricId];
     const window = windowMetadata(spec, win);
     try {
-      const rows = queryRows(sqlFactory(workspace, win), ["dim", "channel", "numerator", "denominator"]);
-      for (const row of rows) {
+      const rows = queryRows(sqlFactory(workspace, win), ["dim", "channel", "numerator", "denominator", "unverified", "reason"]);
+      for (const row of emailRows(metricId, rows, skipped, emailDiagnostics)) {
         observations.push(
           makeObservation({
             metricId,
@@ -673,7 +821,8 @@ export function collectSnapshot({ workspace = null, asOf = null, seed = "2026110
     asOf: win.dayEndIso,
     workspace,
     observations,
-    skipped: [...SKIPPED],
+    skipped,
+    emailDiagnostics,
     failed,
   };
 }
@@ -688,12 +837,14 @@ export async function collectSnapshotAsync({
   const win = resolveAsOfWindow(asOf);
   const observations = [];
   const failed = [];
+  const skipped = [];
+  const emailDiagnostics = [];
   for (const [metricId, sqlFactory] of Object.entries(QUERIES)) {
     const spec = METRIC_SPECS[metricId];
     const window = windowMetadata(spec, win);
     try {
       const rows = await queryRowsAsync(sqlFactory(workspace, win));
-      for (const row of rows) {
+      for (const row of emailRows(metricId, rows, skipped, emailDiagnostics)) {
         observations.push(
           makeObservation({
             metricId,
@@ -720,7 +871,8 @@ export async function collectSnapshotAsync({
     asOf: win.dayEndIso,
     workspace,
     observations,
-    skipped: [...SKIPPED],
+    skipped,
+    emailDiagnostics,
     failed,
   };
 }
@@ -757,6 +909,9 @@ function renderMarkdown(snapshot) {
     );
   }
   out.push("");
+  for (const row of snapshot.emailDiagnostics) {
+    out.push(`- ${row.workspace} 近 30 日未尝试邮箱：${row.unverified ?? "不可测"}（单列，不计 UNKNOWN）${row.reason ?? ""}`);
+  }
   if (snapshot.failed && snapshot.failed.length > 0) {
     out.push("## 失败的指标（单项定位，不沿用旧值）");
     out.push("");

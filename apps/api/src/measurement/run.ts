@@ -26,6 +26,8 @@ import {
   wilsonInterval,
 } from "./rollup";
 
+// 指标字典 §1.7。零分母抽样仍由 bootstrapRatioInterval 跳过。
+const BOOTSTRAP_DRAWS = 1_000;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -87,6 +89,7 @@ export interface MeasurementRunResult {
   rollupWeeklyRows: number;
   skipped: { metricId: string; reason: string }[];
   noDenominator: MetricNoDenominatorEntry[];
+  emailDiagnostics: { workspace: string; unverified: number | null; reason: string | null }[];
   failed: MetricRunFailure[];
   metricResults: MetricRunItemResult[];
   computedAt: string;
@@ -179,7 +182,7 @@ export function buildMetricObservations(
               numerator,
               denominator ?? 0,
               `${seed}:${stratumKey}`,
-              400,
+              BOOTSTRAP_DRAWS,
               scale,
             )
           : denominator !== null
@@ -261,12 +264,20 @@ export async function refreshRollup(
   dayStart: Date,
   dayEnd: Date,
   metricIds?: readonly string[],
+  versions?: readonly number[],
 ): Promise<number> {
   if (metricIds !== undefined && metricIds.length === 0) {
     return 0;
   }
-  const metricFilter =
-    metricIds !== undefined
+  // Recomputing this week's current definition must not refresh a retired one.
+  if (versions && versions.length !== metricIds?.length) {
+    throw new Error("MEASUREMENT_VERSION_COUNT_MISMATCH");
+  }
+  const metricFilter = metricIds && versions
+    ? Prisma.sql`AND ("metric_id", "metric_version") IN (
+        SELECT * FROM unnest(${[...metricIds]}::text[], ${[...versions]}::int[])
+      )`
+    : metricIds
       ? Prisma.sql`AND "metric_id" = ANY(${[...metricIds]}::text[])`
       : Prisma.empty;
   if (granularity === "day") {
@@ -361,8 +372,8 @@ export async function runMeasurementRollup(
   const noDenominator: MetricNoDenominatorEntry[] = [];
   const failed: MetricRunFailure[] = [];
   const metricResults: MetricRunItemResult[] = [];
+  const emailDiagnostics: MeasurementRunResult["emailDiagnostics"] = [];
   const measurableObservations: MetricObservationInput[] = [];
-  const succeededMetricIds: string[] = [];
 
   for (const metric of queries) {
     if (metric.skipReason) {
@@ -384,9 +395,29 @@ export async function runMeasurementRollup(
       const rows = await db.$queryRaw<MetricQueryRow[]>(
         metric.buildSql(dayStart, dayEnd),
       );
+      if (metric.metricId === "T2-002") {
+        for (const row of rows) {
+          emailDiagnostics.push({
+            workspace: String(row.stratum.workspace_id),
+            unverified: row.unverified ?? null,
+            reason: row.reason ?? null,
+          });
+        }
+      }
+      // Incomplete scopes are diagnostics only. Never turn their null counts into observations.
+      const eligible = rows.filter((row) => !row.reason);
+      if (eligible.length === 0 && /^T2-00[234]$/.test(metric.metricId)) {
+        const reason = rows.find((row) => row.stratum.workspace_id === "ALL")?.reason ?? "NO_ADJUDICATED_VERDICTS";
+        skipped.push({ metricId: metric.metricId, reason });
+        metricResults.push({
+          metricId: metric.metricId, metricVersion: metric.metricVersion, windowMode: metric.windowMode,
+          status: "SKIPPED", rowsRead: rows.length, observationsBuilt: 0, noDenominatorCount: 0, reason,
+        });
+        continue;
+      }
       const built = buildMetricObservations(
         metric,
-        rows,
+        eligible,
         window,
         `${input.day}:${metric.metricId}`,
       );
@@ -409,7 +440,6 @@ export async function runMeasurementRollup(
       }
       measurableObservations.push(...measured);
       if (measured.length > 0) {
-        succeededMetricIds.push(metric.metricId);
         metricResults.push({
           metricId: metric.metricId,
           metricVersion: metric.metricVersion,
@@ -465,20 +495,22 @@ export async function runMeasurementRollup(
   for (const observation of measurableObservations) {
     observationsInserted += await insertObservation(db, observation);
   }
-  const uniqueSucceededIds = [...new Set(succeededMetricIds)];
+  const succeeded = metricResults.filter((item) => item.status === "SUCCEEDED");
+  const ids = succeeded.map((item) => item.metricId);
+  const versions = succeeded.map((item) => item.metricVersion);
   const rollupDailyRows =
-    uniqueSucceededIds.length > 0
-      ? await refreshRollup(db, "day", dayStart, dayEnd, uniqueSucceededIds)
+    succeeded.length > 0
+      ? await refreshRollup(db, "day", dayStart, dayEnd, ids, versions)
       : 0;
   const rollupWeeklyRows =
-    uniqueSucceededIds.length > 0
-      ? await refreshRollup(db, "week", dayStart, dayEnd, uniqueSucceededIds)
+    succeeded.length > 0
+      ? await refreshRollup(db, "week", dayStart, dayEnd, ids, versions)
       : 0;
 
   const status: MeasurementRunResult["status"] =
     failed.length === 0
       ? "SUCCEEDED"
-      : uniqueSucceededIds.length > 0
+      : succeeded.length > 0
         ? "PARTIAL_FAILURE"
         : "FAILED";
 
@@ -490,6 +522,7 @@ export async function runMeasurementRollup(
     rollupDailyRows,
     rollupWeeklyRows,
     skipped,
+    emailDiagnostics,
     noDenominator,
     failed,
     metricResults,

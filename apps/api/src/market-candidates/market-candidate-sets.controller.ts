@@ -94,7 +94,7 @@ export class MarketCandidateSetsController {
   @HttpCode(200)
   @RequireScopes('acquisition:review')
   @ApiOperation({ operationId: 'MarketCandidateSetsController_recordFeedback_v1', summary: '追加市场候选人工反馈',
-    description: 'CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、Grant、计划、run 或发送。' })
+    description: 'CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、计划、run 或发送。' })
   @ApiParam({ name: 'setId', schema: { type: 'string', format: 'uuid' } })
   @ApiParam({ name: 'candidateId', schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'idempotency-key', required: true, schema: { type: 'string', format: 'uuid' }, description: '同一意图重试沿用原 UUID；不同意图使用新 key。' })

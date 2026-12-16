@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -11,10 +12,6 @@ import {
   STATIC_SKILL_RESOLVER,
   type SkillResolver,
 } from '../skills/skill-runtime';
-import {
-  type BudgetStore,
-  UnavailableBudgetStore,
-} from '../tools/budget-store';
 import {
   parseExecutionBudgetBinding,
   type ExecutionBudgetBinding,
@@ -81,6 +78,7 @@ export interface CampaignPlanInputBundle {
   readonly memoryBrief: { readonly text: string; readonly truncated: boolean };
   readonly limits: {
     readonly audienceSizeCap?: number;
+    readonly budgetCapMicros?: number;
     /** M2.2 有界重规划预算（0–2）；规划器必须把它原样写进 decisionPolicy.maxReplans。 */
     readonly maxReplans: number;
   };
@@ -260,6 +258,11 @@ export function campaignPlanSemanticIssues(
       message: `sizeCap 不得超过 ${bundle.limits.audienceSizeCap}`,
     });
   }
+  const cap = plan.budget.capMicros;
+  if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 0 ||
+      bundle.limits.budgetCapMicros === undefined || cap > bundle.limits.budgetCapMicros)) {
+    issues.push({ path: 'budget.capMicros', message: '计划金额必须来自已给出的预算范围，未提供时省略。' });
+  }
   if (plan.decisionPolicy.maxReplans !== bundle.limits.maxReplans) {
     issues.push({
       path: 'decisionPolicy.maxReplans',
@@ -293,17 +296,11 @@ export function createCampaignPlanningActivities(deps: {
   prisma: PrismaService;
   gateway: ModelGateway;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
   /** S0 技能运行时：生产由 worker 注入 DB resolver；缺省为内置目录直通（测试/未接线）。 */
   skills?: SkillResolver;
   memory?: MemoryQueryService;
   controlPlane?: CampaignControlPlane;
 }): CampaignPlanningActivities {
-  const budgets =
-    deps.budgetStore ??
-    new UnavailableBudgetStore(
-      'campaign planning activities require an authoritative BudgetStore',
-    );
   const memory = deps.memory ?? new MemoryQueryService(deps.prisma);
   const controlPlane =
     deps.controlPlane ?? createHttpCampaignControlPlane();
@@ -400,7 +397,7 @@ export function createCampaignPlanningActivities(deps: {
           const [claims, offerings] = await Promise.all([
             tx.claim.findMany({
               // S1a：文档来源 Claim 暂不进入 campaign 规划（显式排除，未验证来源不得裸用）。
-              where: { companyId: company.id, status: 'APPROVED', documentClaimEvidence: { none: {} } },
+              where: { companyId: company.id, status: 'APPROVED', AND: eligibleWebsiteType(), documentClaimEvidence: { none: {} } },
               orderBy: { updatedAt: 'desc' },
               take: MAX_APPROVED_CLAIMS,
               select: { type: true, statement: true },
@@ -482,6 +479,7 @@ export function createCampaignPlanningActivities(deps: {
         memoryBrief: { text: brief.text, truncated: brief.truncated },
         limits: {
           ...(audienceSizeCap !== undefined ? { audienceSizeCap } : {}),
+          ...(args.budgetCapMicros !== undefined ? { budgetCapMicros: args.budgetCapMicros } : {}),
           maxReplans,
         },
       };
@@ -494,11 +492,6 @@ export function createCampaignPlanningActivities(deps: {
         args.workspaceId,
         args.executionBudget,
       );
-      await budgets.attestAuthorized({
-        authorityId: binding.authorityId,
-        scopeKey: binding.scopeKey,
-        accountKey: binding.accountKey,
-      });
       const contract = getTask('campaign.plan');
       if (!contract) throw nonRetryable('CAMPAIGN_PLAN_TASK_NOT_REGISTERED');
       const round = campaignPlanRound(args.round);

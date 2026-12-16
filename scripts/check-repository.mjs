@@ -1,0 +1,94 @@
+import ts from 'typescript';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+const paths = new Set(git('ls-files', '-z', '--cached', '--others', '--exclude-standard'));
+const base = process.argv[2];
+if (!base || !/^[0-9a-f]{40}$/.test(base)) throw new Error('Pass the full baseline commit ID');
+const changed = [
+  ...git('diff', '--name-only', '--no-renames', '-z', base, '--'),
+  ...git('ls-files', '-z', '--others', '--exclude-standard'),
+];
+let links = 0;
+function fail(path, message) {
+  console.error(path + ': ' + message);
+  process.exitCode = 1;
+}
+function checkRuntimeWrites(path, text) {
+  if (/RUNTIME_DEV_FAST_LANE_WORKSPACE_ID\s*['"]?\s*[:=]\s*['"]?[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(text)) {
+    fail(path, 'Use a runtime workspace selection, not a committed value');
+  }
+  if (!path.startsWith('apps/api/src/') || !path.endsWith('.ts')) return;
+  const acquisition = /^apps\/api\/src\/(?:(?:acquisition|company|icp|discovery|market-candidate-generation|enrichment)\/|temporal\/(?:discovery|rejudge|website-blocked-retry|worker|dev-fast-lane-worker)|model-gateway\/|tools\/tool-broker|model-runtime\/structured-task-runtime-bridge)/.test(path);
+  const retired = /^(?:ExecutionBudgetBinding|ExecutionBudgetAuthorityService|ExecutionBudgetModule|TOOL_BUDGET_STORE|BudgetStore|budgetStore|verifyWorkspaceGrant|consumeWorkspaceGrant|consumeVerifiedWorkspaceGrant|isLegacyExecutionBudgetBypass|isWorkspace(?:Model|Tool)BudgetBypass)$/;
+  if (!/outboxEvent|outbox_event/i.test(text) && !(acquisition && /budget|WorkspaceGrant/i.test(text))) return;
+  const ast = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  function member(node) {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
+  }
+  function visit(node) {
+    if (acquisition && ts.isIdentifier(node) && retired.test(node.text)) {
+      fail(path, 'Retired acquisition budget dependency: ' + node.text);
+    }
+    if (ts.isCallExpression(node)) {
+      const method = member(node.expression);
+      if (['update', 'updateMany', 'updateManyAndReturn', 'upsert'].includes(method) &&
+          member(node.expression.expression) === 'outboxEvent') {
+        const arg = node.arguments[0];
+        const key = method === 'upsert' ? 'update' : 'data';
+        const obj = arg && ts.isObjectLiteralExpression(arg) && !arg.properties.some(ts.isSpreadAssignment)
+          ? arg.properties.find(prop => prop.name?.text === key)?.initializer : undefined;
+        if (!obj || !ts.isObjectLiteralExpression(obj) ||
+            obj.properties.some(prop => !['publishedAt', 'parkedAt'].includes(prop.name?.text))) {
+          fail(path, 'Outbox updates may only publish or park a recorded event');
+        }
+      }
+    }
+    if (ts.isTaggedTemplateExpression(node) &&
+        /\bUPDATE\s+(?:public\.)?outbox_event\b[^;]*\bpayload\s*=/i.test(node.template.getText(ast))) {
+      fail(path, 'Recorded outbox payload must not be overwritten');
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(ast);
+}
+
+for (const path of paths) {
+  if (path.startsWith('packages/vben/') && path !== 'packages/vben/VENDOR.md') continue;
+  if (/\.(?:ts|mjs|yaml|yml|json|md|sh|example)$/.test(path) && existsSync(resolve(root, path))) {
+    checkRuntimeWrites(path, readFileSync(resolve(root, path), 'utf8'));
+  }
+  if (/^\.github\/workflows\/.*\.ya?ml$/.test(path)) {
+    const yaml = readFileSync(resolve(root, path), 'utf8');
+    for (const [, ref] of yaml.matchAll(/^\s*(?:-\s*)?uses:\s*['"]?([^'"\s#]+)/gm)) {
+      if (!ref.startsWith('./') && !/@(?:[a-f0-9]{40}|sha256:[a-f0-9]{64})$/i.test(ref)) {
+        fail(path, 'external action is not pinned: ' + ref);
+      }
+    }
+  }
+  if (!path.endsWith('.md') || !existsSync(resolve(root, path))) continue;
+  const body = readFileSync(resolve(root, path), 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '');
+  for (const [, href] of body.matchAll(/\]\(([^)\s]+)\)/g)) {
+    if (/^(?:\w+:|#|\/)/.test(href)) continue;
+    const ref = decodeURIComponent(href.split(/[?#]/)[0]);
+    if (!ref) continue;
+    const target = resolve(root, dirname(path), ref);
+    const rel = target.slice(root.length);
+    if (!target.startsWith(root) || !existsSync(target) ||
+        (!paths.has(rel) && ![...paths].some(p => p.startsWith(rel + '/')))) {
+      fail(path, 'missing tracked reference ' + ref);
+    }
+    links++;
+  }
+}
+for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
+  if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
+    fail(path, 'place regression probes in the task evidence directory');
+  }
+}
+console.log('Verified relative links:', links);
