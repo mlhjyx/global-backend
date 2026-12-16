@@ -195,6 +195,12 @@ export class MeasurementController {
     description: "daily（默认）或 weekly",
     schema: { type: "string", enum: ["daily", "weekly"], default: "daily" },
   })
+  @ApiQuery({
+    name: "versions",
+    required: false,
+    description: "默认只返回窗口内最高版本。支持分版本绘图的客户端可请求全部版本。",
+    schema: { type: "string", enum: ["latest", "all"], default: "latest" },
+  })
   @ApiQuery(pageQuery[1])
   @ApiQuery(pageQuery[2])
   @ApiQuery({
@@ -215,8 +221,9 @@ export class MeasurementController {
     @Query("from") from?: string,
     @Query("to") to?: string,
     @Query("limit") limit?: string,
+    @Query("versions") versions?: string,
   ) {
-    const result = await this.measurements.vric(ctx, { granularity, from, to, limit });
+    const result = await this.measurements.vric(ctx, { granularity, from, to, limit, versions });
     return pageEnvelope(result.items, result.page);
   }
 

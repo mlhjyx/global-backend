@@ -21581,6 +21581,20 @@
               "maximum": 180,
               "default": 30
             }
+          },
+          {
+            "name": "versions",
+            "required": false,
+            "in": "query",
+            "description": "默认只返回窗口内最高版本。支持分版本绘图的客户端可请求全部版本。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "default": "latest"
+            }
           }
         ],
         "responses": {

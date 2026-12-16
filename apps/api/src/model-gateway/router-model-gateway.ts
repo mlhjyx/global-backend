@@ -297,7 +297,7 @@ export class RouterModelGateway extends ModelGateway {
       "generateStructured",
       input,
       ctx,
-      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt) => {
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt, admitRepair) => {
         const scopedInput = withOptionalSignal(
           resolvedWebSearch !== undefined
             ? {
@@ -416,6 +416,7 @@ export class RouterModelGateway extends ModelGateway {
             : {}),
         });
       }
+      admitRepair?.(first);
       try {
         // R3: Do not re-run vendor web search on JSON repair; inject sanitized clues from first.webSearch instead.
         const { vendorWebSearch: _omitRepairWebSearch, readSearchJudgeClues: _omitSearchJudgeClues, ...repairBaseInput } =
@@ -628,6 +629,7 @@ export class RouterModelGateway extends ModelGateway {
       effectiveWebSearchModel?: string,
       reasoningEffort?: ReasoningEffort,
       observeLivePrompt?: (firstInput: GenerateStructuredInput) => void,
+      admitRepair?: (first: ModelResult<T>) => void,
     ) => Promise<ModelResult<T>>,
   ): Promise<ModelResult<T>> {
     assertCandidatePhysicalExecutionAllowed();
@@ -706,8 +708,9 @@ export class RouterModelGateway extends ModelGateway {
       p: ModelProvider,
       runCtx: AiContext,
       signal?: AbortSignal,
+      admitRepair?: (first: ModelResult<T>) => void,
     ) => observeAcquisitionCall('model', p.id, async () => {
-      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt);
+      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt, admitRepair);
       assertAcquisitionWebSearchResponse(input.task, input.model, result);
       const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
       if (searches && Number.isSafeInteger(searches) && searches > 0) {

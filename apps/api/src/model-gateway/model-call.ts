@@ -95,7 +95,8 @@ export async function executeWorkspaceModelCall<T>(params: {
   readonly call: (
     p: ModelProvider,
     runCtx: AiContext,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    admitRepair: (first: ModelResult<T>) => void,
   ) => Promise<ModelResult<T>>;
   readonly trace: AiTraceSink | undefined;
   readonly counts: Map<string, number>;
@@ -114,36 +115,17 @@ export async function executeWorkspaceModelCall<T>(params: {
     | undefined;
 }): Promise<ModelResult<T>> {
   const { op, input, ctx, callCtx, provider, substitutes } = params;
-  try {
-    assertStatelessModelCallLimits({
-      taskId: input.task,
-      maxTokens: input.maxTokens,
-      taskMaxOutputTokens: params.taskMaxOutputTokens,
-    });
+  const admitAttempt = () => {
+    params.taskSignal?.throwIfAborted();
     recordModelCall(
       params.counts,
       ctx.workspaceId,
       params.accountKey,
       params.maxCalls,
     );
-  } catch (err) {
-    if (err instanceof TechnicalTaskLimitExceededError) {
-      params.trace?.record({
-        promptTrace: params.promptTrace,
-        workspaceId: ctx.workspaceId,
-        task: input.task,
-        op,
-        provider: "technical-limit-gate",
-        model: input.model ?? "n/a",
-        status: "ERROR",
-        errorMessage: `technical limit exceeded (DENIED before call): ${err.message.slice(0, 300)}`,
-        latencyMs: 0,
-        correlationId: ctx.correlationId,
-        runId: ctx.runId,
-      });
-    }
-    throw err;
-  }
+  };
+  let admitted = false;
+  let blockedRepair: ModelResult<T> | undefined;
   const substituteAnswers = new Set<string>();
   const dispatchProvider =
     substitutes.length > 0
@@ -158,13 +140,26 @@ export async function executeWorkspaceModelCall<T>(params: {
     beforeModelWire: () => { callCtx.beforeModelWire?.(); wireDispatched = true; },
   } : callCtx;
   try {
+    assertStatelessModelCallLimits({
+      taskId: input.task,
+      maxTokens: input.maxTokens,
+      taskMaxOutputTokens: params.taskMaxOutputTokens,
+    });
     if (ctx.authorizeExternalAction) {
       await params.assertExternalActionAuthorized(ctx);
     }
+    admitAttempt();
+    admitted = true;
     const result = await params.call(
       dispatchProvider,
       dispatchContext,
       params.taskSignal,
+      (first) => {
+        // A denied repair still owes the first answer's usage and provenance.
+        blockedRepair = first;
+        admitAttempt();
+        blockedRepair = undefined;
+      },
     );
     const substitution = params.buildSubstitution(
       input.model,
@@ -191,13 +186,29 @@ export async function executeWorkspaceModelCall<T>(params: {
     });
     return result;
   } catch (err) {
+    if (!admitted && err instanceof TechnicalTaskLimitExceededError) {
+      params.trace?.record({
+        promptTrace: params.promptTrace,
+        workspaceId: ctx.workspaceId,
+        task: input.task,
+        op,
+        provider: "technical-limit-gate",
+        model: input.model ?? "n/a",
+        status: "ERROR",
+        errorMessage: `technical limit exceeded (DENIED before call): ${err.message.slice(0, 300)}`,
+        latencyMs: 0,
+        correlationId: ctx.correlationId,
+        runId: ctx.runId,
+      });
+      throw err;
+    }
     const cancelledHedge = wireDispatched && params.taskSignal?.reason instanceof HedgeLoserCancelled;
     const failedUsage =
-      err instanceof ProviderOutputError ? err.usage : undefined;
+      err instanceof ProviderOutputError ? err.usage : blockedRepair?.usage;
     const failedWebSearch =
-      err instanceof ProviderOutputError ? err.webSearch : undefined;
+      err instanceof ProviderOutputError ? err.webSearch : blockedRepair?.webSearch;
     const failedModel =
-      err instanceof ProviderOutputError ? err.model : undefined;
+      err instanceof ProviderOutputError ? err.model : blockedRepair?.model;
     const failedSubstitution = params.buildSubstitution(
       input.model,
       substituteAnswers,

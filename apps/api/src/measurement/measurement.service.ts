@@ -502,6 +502,7 @@ export class MeasurementService {
     ctx: RequestContext,
     query: {
       granularity?: string;
+      versions?: string;
       from?: string;
       to?: string;
       limit?: string;
@@ -514,6 +515,12 @@ export class MeasurementService {
           code: "VALIDATION_ERROR",
           message: "granularity must be daily or weekly",
         },
+      });
+    }
+    const versions = query.versions ?? "latest";
+    if (versions !== "latest" && versions !== "all") {
+      throw new BadRequestException({
+        error: { code: "VALIDATION_ERROR", message: "versions must be latest or all" },
       });
     }
     const from = assertDay(query.from, "from");
@@ -587,8 +594,11 @@ export class MeasurementService {
         WHERE d.metric_id IN ('T0-001', 'T0-002')
         ORDER BY d.bucket, d.metric_version, d.stratum_key
       `);
+      // Clients without a version picker draw a single line across the whole window.
+      const latest = rows.reduce((max, row) => Math.max(max, row.metric_version), 0);
       const byKey = new Map<string, VricBucketItem>();
       for (const row of rows) {
+        if (versions === "latest" && row.metric_version !== latest) continue;
         const key = `${row.bucket}\u0000${row.metric_version}\u0000${row.stratum_key}`;
         let entry = byKey.get(key);
         if (!entry) {
