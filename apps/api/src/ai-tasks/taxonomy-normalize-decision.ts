@@ -105,6 +105,59 @@ export function buildTaxonomyNormalizeSchema(
   };
 }
 
+export const CPV_DIVISION_LABELS_EN: Readonly<Record<string, string>> = Object.freeze({
+  '03': 'Agricultural, farming, fishing, forestry and related products',
+  '09': 'Petroleum products, fuel, electricity and other sources of energy',
+  '14': 'Mining, basic metals and related products',
+  '15': 'Food, beverages, tobacco and related products',
+  '16': 'Agricultural machinery',
+  '18': 'Clothing, footwear, luggage articles and accessories',
+  '19': 'Leather and textile fabrics, plastic and rubber materials',
+  '22': 'Printed matter and related products',
+  '24': 'Chemical products',
+  '30': 'Office and computing machinery, equipment and supplies except furniture and software packages',
+  '31': 'Electrical machinery, apparatus, equipment and consumables; lighting',
+  '32': 'Radio, television, communication, telecommunication and related equipment',
+  '33': 'Medical equipments, pharmaceuticals and personal care products',
+  '34': 'Transport equipment and auxiliary products to transportation',
+  '35': 'Security, fire-fighting, police and defence equipment',
+  '37': 'Musical instruments, sport goods, games, toys, handicraft, art materials and accessories',
+  '38': 'Laboratory, optical and precision equipments (excl. glasses)',
+  '39': 'Furniture (incl. office furniture), furnishings, domestic appliances (excl. lighting) and cleaning products',
+  '41': 'Collected and purified water',
+  '42': 'Industrial machinery',
+  '43': 'Machinery for mining, quarrying, construction equipment',
+  '44': 'Construction structures and materials; auxiliary products to construction (except electric apparatus)',
+  '45': 'Construction work',
+  '48': 'Software package and information systems',
+  '50': 'Repair and maintenance services',
+  '51': 'Installation services (except software)',
+  '55': 'Hotel, restaurant and retail trade services',
+  '60': 'Transport services (excl. Waste transport)',
+  '63': 'Supporting and auxiliary transport services; travel agencies services',
+  '64': 'Postal and telecommunications services',
+  '65': 'Public utilities',
+  '66': 'Financial and insurance services',
+  '70': 'Real estate services',
+  '71': 'Architectural, construction, engineering and inspection services',
+  '72': 'IT services: consulting, software development, Internet and support',
+  '73': 'Research and development services and related consultancy services',
+  '75': 'Administration, defence and social security services',
+  '76': 'Services related to the oil and gas industry',
+  '77': 'Agricultural, forestry, horticultural, aquacultural and apicultural services',
+  '79': 'Business services: law, marketing, consulting, recruitment, printing and security',
+  '80': 'Education and training services',
+  '85': 'Health and social work services',
+  '90': 'Sewage, refuse, cleaning and environmental services',
+  '92': 'Recreational, cultural and sporting services',
+  '98': 'Other community, social and personal services',
+});
+
+export function cpvDivisionLabelEn(code: string): string | null {
+  if (!/^\d{8}$/u.test(code)) return null;
+  return CPV_DIVISION_LABELS_EN[code.slice(0, 2)] ?? null;
+}
+
 /**
  * Per-kind prompt rules for `taxonomy.normalize`.
  * Maintenance note: the FDA qualifier distinctions reflect the active platform RA catalog
@@ -142,17 +195,20 @@ export function buildTaxonomyNormalizePrompt(
   }
   if (kind === 'cpv') {
     return (
-      `标准：欧盟 CPV 2008（8 位数字采购分类码）。只输出一个合法 JSON 对象，不要附加说明文字或代码块标记。\n` +
-      `规则：\n` +
-      `- 先独立判断输入产品或服务在欧盟 CPV 2008 中的真实 8 位官方码（不含校验位）填入 official_code；信息不足、占位描述或无明确品类时 official_code=null。\n` +
-      `- 严格遵守欧盟 CPV 2008（(EC) 213/2008）的大类与中类边界，核对候选码的 parent 分支与完整英文定义：\n` +
-      `  1) 4251 位于 4250（制冷与通风设备）分支下，其子项 42514000 仅指气体过滤或净化机械与装置（Machinery and apparatus for filtering or purifying gases，如烟气除尘/工业气体净化）；机油、燃油与发动机进气滤清器属 42913000，液体过滤或净化机械属 42912000，离心机属 42931000，均在 429 分支而非 4251；\n` +
-      `  2) 严格区分设备/货物供应、维修和保养服务（50 大类：Repair and maintenance services）与建筑工程施工（45 大类：Construction work）：对既有设备、设施或基础设施的维修与保养服务属 50 大类，不归入 45 大类；\n` +
-      `  3) 不同大类或中类即使出现相同关键词也互不隶属，不能跨中类或跨大类借用候选码。\n` +
-      `- 层级祖先查表规则：候选表每行已标出 [prefix ...]（去尾零后的有效前缀）。若候选表存在精确等于 official_code 的码（match_type="exact"），或存在其 [prefix] 恰好是 official_code 开头且分支语义一致的上级码（match_type="ancestor"），就**必须**设 decision="match" 并选 [prefix] 最长的候选码（不要因为缺更细的 8 位子码而误判 no_applicable_code）。\n` +
-      `- 若候选表中没有任何行的 [prefix] 覆盖 official_code 且语义相符，设 match_type="sibling_or_similar" 或 "none"，decision="no_applicable_code"，code=null。\n` +
+      `标准：欧盟 CPV 2008（(EC) 213/2008，8 位数字公共采购分类码）。只输出一个合法 JSON 对象，不要附加说明文字或代码块标记。\n` +
+      `目标与判断顺序：\n` +
+      `- 先在 basis 中写明本次采购的直接标的物本身（货物整机、专用零部件、原材料/耗材、建筑施工、独立设备安装服务、维修保养服务、工程设计咨询或 IT/软件服务），再独立判断它在完整欧盟 CPV 2008 中的真实大类与 8 位官方码（不含校验位），最后对照候选表核对。\n` +
+      `- 候选表仅为平台按行业截取的局部子树，不包含完整 CPV 2008 码表或多数竞争大类/同级兄弟类；绝不因候选表缺失而改写、凑造 official_code，也不按输入中的行业/用途定语硬套候选。\n` +
+      `官方 CPV 2008 核心对象边界（以英文官方定义与所属大类/上级分支为准）：\n` +
+      `1) 严格区分采购标的形态：货物供应（03–44，其中 44 排除电气装置 except electric apparatus）、建筑与楼宇安装工程施工（45）、成品软件包与信息系统货物（48）、既有设备/设施维修保养服务（50）、非建筑的独立设备安装服务（51）、工程设计/咨询/检验服务（71）与 IT 编程/咨询/支持服务（72），彼此互不替代；\n` +
+      `2) 严格区分整机/成套工程、专用零部件与原料/耗材：若官方 CPV 对零部件设独立分支（如泵/压机零件 42124000 ≠ 泵 42122000，热泵零件 42533000 ≠ 热泵 42511110，发动机及零件 34310000 ≠ 34320000 排除发动机后的机械备件，涡轮转子 31121331 父码为 31121300 而非 31121330），或属初级原料/耗材（如 24500000 初级形态塑料 ≠ 19520000 塑料成品），不可混挂；\n` +
+      `3) 严格遵守大类与中类分界，不按相同关键词跨分支借码：4251 属 4250（制冷通风），其 42514000 仅限气体过滤/净化机械，液体过滤（42912000）、机油/燃油/发动机进气滤清器（42913000）与离心机（42931000）属 429；电动机（31110000）与逆变器（31155000）属 311，不归 4211（机械动力涡轮/马达）或 0933（太阳能）；绝缘电缆（31300000）不归 443（建筑非电气线材）；机床（426）、医疗（33）、实验室/光学/精密仪器（38）、办公计算（30）各自独立。\n` +
+      `official_code、查表与空值规则：\n` +
+      `- official_code 填该标的物在欧盟 CPV 2008 中确知的最具体真实 8 位官方码（不编造无把握的末位数字；确知所属真实官方上位 8 位码且无跨分支歧义时可填该上位码）；若输入信息不足、含糊占位、仅公司角色/标准认证、跨多个不相关品类或无法确定唯一官方归属，则 official_code=null、match_type="none"、decision="no_applicable_code"、code=null。\n` +
+      `- 候选表每行标有 [exact only]（7 位有效数字叶子码，仅当 official_code 与其完全相等时可 exact 命中，不可作其他 8 位码的上级祖先）或 [prefix ...]（仅覆盖以该前缀开头且语义与排除条件均相符的官方下级码）。\n` +
+      `- 当 official_code 在候选表中存在精确相等码（match_type="exact"），或存在 [prefix] 匹配且语义/大类归属完全一致的真实上级码（match_type="ancestor"）时，设 decision="match" 并选最具体（精确码优先，否则 prefix 最长）的候选码；若候选表中无精确码或真实上级祖先（属其他大类/中类或同级兄弟类），设 match_type="sibling_or_similar" 或 "none"、decision="no_applicable_code"、code=null。\n` +
       `输入：${inputJson}\n` +
-      `候选表（每行：代码 [prefix, parent] | 英文 | 中文）：\n${catalogText}`
+      `候选表（每行：代码 [exact only 或 prefix, parent, 缺大类行时附 div] | 官方英文名）：\n${catalogText}`
     );
   }
   if (kind === 'fda_product_code') {
@@ -346,8 +402,11 @@ export function resolveVerifiedTaxonomyCode(
   }
 
   if (kind === 'cpv') {
-    const official = officialRaw.replace(/^CPV\s*/iu, '').replace(/-\d$/u, '').trim();
-    if (!/^\d{8}$/u.test(official) || /^0+$/u.test(official)) {
+    const official = officialRaw
+      .replace(/^CPV(?:\s*2008)?\s*[:#-]?\s*/iu, '')
+      .replace(/-\d$/u, '')
+      .trim();
+    if (!/^\d{8}$/u.test(official) || /^0+$/u.test(official) || !cpvDivisionLabelEn(official)) {
       return { code: null, reason: 'rejected_invalid_official_code', normalizedOfficialCode: official };
     }
     const longest = longestCpvCandidateAncestor(official, catalogCodes);

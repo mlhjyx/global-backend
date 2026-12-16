@@ -22,6 +22,8 @@ import {
 import {
   buildTaxonomyNormalizePrompt,
   buildTaxonomyNormalizeSchema,
+  cpvDivisionLabelEn,
+  longestCpvCandidateAncestor,
   resolveVerifiedTaxonomyCode,
   type TaxonomyNormalizeModelOutput,
 } from '../ai-tasks/taxonomy-normalize-decision';
@@ -75,13 +77,13 @@ export interface CanonicalNode {
 const norm = (s: string): string => s.normalize('NFC').toLowerCase().trim();
 
 /**
- * CPV 层级前缀：去尾零占位符（'42120000'→'4212'）。CPV 全为 8 位、子码自第一个非零位起分叉，
- * 故对全码做 startsWith 只命中锚自身；取有效前缀才能覆盖子树（42122000/42122130/42123000…）。
+ * CPV 层级前缀（遵循欧盟 eForms cpv_2008_core parentCode）：两位大类保留两位，7 位有效数字叶子码保留全 8 位，
+ * 其余 3–6 位有效数字节点去尾零覆盖子树（'42120000'→'4212'）。
  */
 export { cpvSubtreePrefix };
 
 /** Serialize the complete bounded catalog in sorted one-line-per-code form and derive the response enum from the same rows. */
-function taxonomyCatalog(
+export function taxonomyCatalog(
   kind: 'industry' | 'country' | 'product' | 'cpv' | 'naics' | 'fda_product_code',
   rows: readonly {
     code: string;
@@ -99,6 +101,8 @@ function taxonomyCatalog(
     }
     return a.code.localeCompare(b.code, 'en');
   });
+  const sortedCodes = sorted.map((row) => row.code);
+  const sortedCodeSet = new Set(sortedCodes);
   const lines = sorted.map(({ code, parentCode, labelEn, labels, crosswalks }) => {
     const zh = (labels as Record<string, string> | null)?.zh;
     if (kind === 'fda_product_code') {
@@ -111,8 +115,23 @@ function taxonomyCatalog(
     }
     if (kind === 'cpv') {
       const prefix = cpvSubtreePrefix(code);
-      const meta = [`prefix ${prefix}`, ...(parentCode ? [`parent ${parentCode}`] : [])];
-      return `${code} [${meta.join(', ')}] | ${labelEn}${zh ? ` | ${zh}` : ''}`;
+      const scope = prefix === code ? 'exact only' : `prefix ${prefix}`;
+      const inCatalogParent = longestCpvCandidateAncestor(
+        code,
+        sortedCodes.filter((candidate) => candidate !== code),
+      );
+      const displayParent = inCatalogParent ?? parentCode ?? null;
+      const divisionRoot = /^\d{8}$/u.test(code) ? `${code.slice(0, 2)}000000` : null;
+      const divisionLabel =
+        divisionRoot && code !== divisionRoot && !inCatalogParent && !sortedCodeSet.has(divisionRoot)
+          ? cpvDivisionLabelEn(code)
+          : null;
+      const meta = [
+        scope,
+        ...(displayParent ? [`parent ${displayParent}`] : []),
+        ...(divisionLabel ? [`div ${code.slice(0, 2)}: ${divisionLabel}`] : []),
+      ];
+      return `${code} [${meta.join(', ')}] | ${labelEn}`;
     }
     if (kind === 'industry' && code === 'C') {
       return `${code} [sections 10-33] | ${labelEn}${zh ? ` | ${zh}` : ''}`;
@@ -121,7 +140,7 @@ function taxonomyCatalog(
     return `${code}${meta} | ${labelEn}${zh ? ` | ${zh}` : ''}`;
   });
   return {
-    codes: sorted.map((row) => row.code),
+    codes: sortedCodes,
     text: lines.join('\n'),
   };
 }
@@ -280,7 +299,7 @@ export class TaxonomyResolver {
     if (!contract) return null;
     const catalog = taxonomyCatalog('cpv', rows);
     const schema = buildTaxonomyNormalizeSchema(
-      catalog.codes, '子树内最匹配的 CPV 码；无适用码则 null',
+      catalog.codes, '子树内精确命中或真实前缀祖先的 CPV 码；无适用码则 null',
     );
     try {
       const result = await this.executeModelTask<TaxonomyNormalizeModelOutput>(

@@ -349,8 +349,8 @@
       "registeredOnly": false
     },
     "taxonomy.normalize": {
-      "promptVersion": "prompt-v6",
-      "promptTemplateHash": "4740942c943dad13471911916e2ad73e30a71e83925bbbb0e2353efa4dabef68",
+      "promptVersion": "prompt-v7",
+      "promptTemplateHash": "3139419cc399d69d2dc26956b238bfc0df832cd8a59097189181292edffbfd20",
       "promptSources": [
         "apps/api/src/ai-tasks/taxonomy-normalize-decision.ts",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
@@ -866,7 +866,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -893,7 +893,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -920,7 +920,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -947,7 +947,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 60000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料"
       ],
