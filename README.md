@@ -20,7 +20,7 @@
 
 ## 本地起步
 
-在任务工作树根目录操作。Global 宿主使用 `/global/.agy-worktrees/backend/<任务>`，禁止在共享根目录构建。按 [package.json](package.json) 的 `engines` 和 `packageManager` 选择 Node 与 pnpm，不沿用 SaaS 的版本。
+在任务工作树根目录操作。Global 宿主按 `/global/AGENTS.md` 选择工作树。按 [package.json](package.json) 的 `engines` 和 `packageManager` 选择 Node 与 pnpm，不沿用 SaaS 的版本。
 
 ```bash
 pnpm install --frozen-lockfile
