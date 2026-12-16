@@ -1,3 +1,4 @@
+import { offeringPageBodies } from '../company/website-shared-menu';
 import { documentFactKey } from '../claim/document-fact-key';
 import { cachedAllowedDelay, cachedRobotsRule } from '../adapters/robots';
 import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
@@ -1164,6 +1165,7 @@ export function createUnderstandingActivities(deps: {
           };
           const tasks: BatchTask[] = [];
           const validPages = args.pages.filter((page) => page.text.trim().length > 0);
+          const offeringBodies = offeringPageBodies(validPages);
           const homePage = validPages.find((page) => page.isHomepage) ?? validPages[0];
 
           for (const page of validPages) {
@@ -1251,7 +1253,7 @@ export function createUnderstandingActivities(deps: {
                     'company.understanding.extract_offerings',
                     {
                       task: offeringsContract?.id ?? 'company_understanding.extract_offerings',
-                      prompt: buildWebsiteExtractionPrompt(page.text, guided),
+                      prompt: buildWebsiteExtractionPrompt(offeringBodies.get(page.url) ?? page.text, guided),
                       system: buildWebsiteOfferingSystem(offeringsContract?.description, guided),
                       model,
                       signal: mergedSignal,
