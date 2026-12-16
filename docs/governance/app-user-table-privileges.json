@@ -143,6 +143,11 @@
       "SELECT",
       "UPDATE"
     ],
+    "company_profile_suggestion": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "company_signal": [
       "INSERT",
       "SELECT",
@@ -214,6 +219,9 @@
       "INSERT",
       "SELECT"
     ],
+    "directory_scan_member": [],
+    "directory_scan_page": [],
+    "directory_scan_state": [],
     "directory_suppressed_result_link": [],
     "discovered_directory_source": [
       "SELECT"
@@ -319,14 +327,11 @@
       "INSERT",
       "SELECT"
     ],
-    "execution_budget_authority": [
-      "SELECT"
-    ],
-    "execution_budget_authority_revocation": [
-      "INSERT",
-      "SELECT"
-    ],
     "execution_domain_ack": [
+      "SELECT"
+    ],
+    "execution_operation": [
+      "INSERT",
       "SELECT"
     ],
     "field_evidence": [
@@ -588,22 +593,13 @@
       "INSERT",
       "SELECT"
     ],
-    "platform_channel_crawl_egress_attempt": [],
     "platform_contact_erasure_key": [],
     "platform_contact_tombstone": [],
-    "platform_egress_attempt": [],
-    "platform_egress_capability_fence": [],
-    "platform_egress_fence_reopen_receipt": [],
-    "platform_egress_schedule_fence": [],
-    "platform_fence_ack_delivery": [],
-    "platform_revocation_receipt": [],
-    "platform_schedule_config": [
-      "SELECT"
-    ],
     "policy_decision_log": [
       "INSERT",
       "SELECT"
     ],
+    "public_website_registration": [],
     "qualification_rule": [
       "DELETE",
       "INSERT",
@@ -778,13 +774,12 @@
     "term_alias": [
       "SELECT"
     ],
-    "tool_budget_account": [
-      "SELECT"
-    ],
-    "tool_budget_operation": [
-      "SELECT"
-    ],
     "tool_operation_subject": [],
+    "understanding_stage_run": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "url_content_cache": [
       "DELETE",
       "INSERT",
@@ -816,6 +811,20 @@
     "workspace_purge_tx_fence": []
   },
   "columns": {
+    "execution_operation": {
+      "result_digest": [
+        "UPDATE"
+      ],
+      "result_json": [
+        "UPDATE"
+      ],
+      "result_schema": [
+        "UPDATE"
+      ],
+      "state": [
+        "UPDATE"
+      ]
+    },
     "outreach_learning_repair": {
       "workspace_id": ["SELECT"],
       "icp_id": ["SELECT"],
@@ -965,6 +974,11 @@
       ],
       "updated_at": [
         "UPDATE"
+      ]
+    },
+    "public_website_registration": {
+      "domain": [
+        "INSERT"
       ]
     },
     "skill_package": {

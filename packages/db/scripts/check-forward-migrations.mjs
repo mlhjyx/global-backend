@@ -15,7 +15,7 @@
  *  FM-RLS        新增/变更的带 workspace_id 表必须 ENABLE + FORCE RLS 且至少一条策略；
  *  FM-G5         无 workspace_id 的新表必须在 g5-rls-catalog.json 按真实分类登记；目录只随迁移变化；
  *  FM-PRIV       app-user-table-privileges.json 必须与迁移的 GRANT/REVOKE/默认权限变化一致：
- *                迁移涉及的关系按「基线清单 + 本次授权变化」推算并逐表逐列比对，未涉及的关系清单不许改；
+ *                迁移涉及的关系按「基线清单 + 本次授权变化」推算并逐表逐列比对，未涉及的关系仅可按历史重放及 G5 实查纠偏；
  *  FM-PURGE      新租户表必须纳入整空间清理：purge_workspace_tenant_data_v1 中显式删除，
  *                或经 ON DELETE CASCADE 外键链到已覆盖的表（workspace 行由清理函数删除）；
  *  FM-BASELINE   G2/G5/漂移基线条目必须有 owner、YYYY-MM-DD expiresAt 与非空 reason。
@@ -1214,6 +1214,8 @@ export function checkAgainstBase(repo, baseRef) {
   for (const [label, value] of Object.entries(files)) {
     if (value === undefined) findings.push({ rule: 'FM-BASELINE', migration: null, line: null, message: `${label} 不是合法 JSON` });
   }
+  // 旧清单会覆盖历史推算值。保留覆盖前的快照，允许用迁移事实纠正未改表的旧登记。
+  const replayed = snapshot(state);
   anchor(state, files.baseManifest, files.baseG5);
   const before = snapshot(state);
   const touched = new Set();
@@ -1271,7 +1273,13 @@ export function checkAgainstBase(repo, baseRef) {
     const a = baseManifest.tables?.[key];
     const b = headManifest.tables?.[key];
     if (!a !== !b || (a && !sameList(a, b)) || !sameCols(baseManifest.columns?.[key], headManifest.columns?.[key])) {
-      findings.push({ rule: 'FM-PRIV', relation: key, migration: null, line: null, message: `${key} 的权限清单被修改但本次迁移未改变其权限 —— 清单只能随 GRANT/REVOKE 迁移变化` });
+      const previous = replayed.get(key);
+      // 仅接受完全符合历史重放的更正。清单变更同时触发 CI 一次性库实查（含动态授权）。
+      const matchesReplay = previous
+        ? Array.isArray(b) && sameList(b, previous.privs) && sameCols(headManifest.columns?.[key], previous.cols)
+        : b === undefined;
+      if (matchesReplay) continue;
+      findings.push({ rule: 'FM-PRIV', relation: key, migration: null, line: null, message: `${key} 的清单变更与历史迁移重放不一致，且本次迁移未涉及该关系` });
     }
   }
   if (defaultsChanged && JSON.stringify(baseManifest.defaultPrivileges ?? null) === JSON.stringify(headManifest.defaultPrivileges ?? null)) {

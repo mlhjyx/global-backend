@@ -45,6 +45,7 @@ jobs:
           else
             while IFS= read -r -d '' path; do
               case "$path" in
+                docs/governance/app-user-table-privileges.json | docs/governance/ci-baselines/g5-rls-catalog.json | \
                 packages/db/* | infra/postgres/* | apps/api/src/prisma/* | */prisma/schema.prisma | */prisma/migrations/*)
                   run_db=true ;;
               esac
