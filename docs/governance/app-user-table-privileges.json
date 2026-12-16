@@ -508,22 +508,18 @@
       "INSERT",
       "SELECT"
     ],
+    "measurement_email_identity_v1": [],
     "metric_definition": [
       "SELECT"
     ],
     "metric_observation": [
-      "INSERT",
       "SELECT"
     ],
     "metric_rollup_daily": [
-      "INSERT",
-      "SELECT",
-      "UPDATE"
+      "SELECT"
     ],
     "metric_rollup_weekly": [
-      "INSERT",
-      "SELECT",
-      "UPDATE"
+      "SELECT"
     ],
     "monitored_source": [
       "SELECT"

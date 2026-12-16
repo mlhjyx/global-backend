@@ -1,5 +1,5 @@
 /**
- * ch01 PR-03：度量聚合运行/回填命令（owner 连接，平台级服务写者）。
+ * ch01 PR-03：度量聚合运行/回填命令（使用客户 Worker 专用角色）。
  *
  * 运行当日（UTC 昨天，即最近一个完整日）：
  *   node --import tsx apps/api/scripts/measurement-rollup.mts
@@ -12,6 +12,11 @@
  * （metric_observation_identity_key）；rollup 按主键 upsert。回填与实时一致。
  */
 import "dotenv/config";
+import {
+  assertScopedDatabasePrincipal,
+  CUSTOMER_WORKER_OPS_DATABASE_ROLE,
+  inspectScopedDatabaseUrl,
+} from "../src/runtime/scoped-database-principal";
 import { PrismaClient } from "@prisma/client";
 import {
   parseMeasurementDay,
@@ -57,8 +62,12 @@ function dayList(): string[] {
   return [utcYesterday()];
 }
 
-const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
+const datasourceUrl = process.env.CUSTOMER_WORKER_OPS_DATABASE_URL;
+const connection = inspectScopedDatabaseUrl("CUSTOMER_WORKER_OPS_DATABASE_URL", datasourceUrl);
+if (connection.status !== "ok") throw new Error(connection.code);
+const db = new PrismaClient({ datasourceUrl });
 try {
+  await assertScopedDatabasePrincipal(db, CUSTOMER_WORKER_OPS_DATABASE_ROLE, "measurement backfill");
   for (const day of dayList()) {
     const result = await runMeasurementRollup(db, { day });
     console.log(JSON.stringify(result));
