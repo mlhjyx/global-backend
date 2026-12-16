@@ -13,8 +13,6 @@ import {
 import { registerSourceTools } from "./source-tools";
 import { ToolBroker, ToolTrace } from "./tool-broker";
 import type { PrismaService } from "../prisma/prisma.service";
-import type { BudgetStore } from "./budget-store";
-import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
@@ -178,7 +176,7 @@ export function buildToolBroker(deps?: {
   gateway?: import("../model-gateway/model-gateway").ModelGateway;
   /** Enables database-backed caches, policy and artifact services. */
   prisma?: PrismaService;
-  budgetStore?: BudgetStore;
+
   smtpProtocol?: import("./builtin-tools").SmtpRcptProbeToolDependencies;
   limiter?: RateLimitStore;
   sourcePolicyReader?: SourcePolicyReader;
@@ -220,7 +218,7 @@ export function buildToolBroker(deps?: {
           `[tool-broker] ${t.status} ${t.toolId} ${t.reason ?? ""}`.trim(),
         );
     });
-  const budgetStore = deps?.budgetStore ?? createWorkspaceBudgetStore();
+
   const artifactSubjectAdmission =
     deps?.artifactSubjectAdmission ??
     (deps?.prisma
@@ -233,7 +231,7 @@ export function buildToolBroker(deps?: {
       : undefined);
   return new ToolBroker({
     registry,
-    budgetStore,
+
     limiter,
     sourcePolicyReader: deps?.sourcePolicyReader ?? (deps?.prisma ? sourcePolicyReaderFrom(deps.prisma) : undefined),
     sourceComplianceReader,

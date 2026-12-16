@@ -2,7 +2,6 @@ import type { Prisma } from "@prisma/client";
 import type { DiscoveryExecutionContext } from "../../execution-limits/discovery-execution-context";
 import type { ManufacturerNetworkExecutionSnapshot } from "../manufacturer-network-execution";
 import type { PrismaService } from "../../prisma/prisma.service";
-import type { ExecutionBudgetBinding } from "../../execution-budget/execution-budget-binding";
 import {
   isExecutionControlError,
 } from "../../execution-budget/execution-control-error";
@@ -435,7 +434,6 @@ export interface RejudgeCorroborationInput {
 export async function corroborateCompanyForRejudge(
   deps: CorroborationDependencies,
   args: RejudgeCorroborationInput,
-  binding: ExecutionBudgetBinding,
 ): Promise<{ readonly outcomes: readonly CorroborationOutcome[]; readonly viesMatched: boolean }> {
   const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
     if (!(await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId))) {
@@ -476,7 +474,7 @@ export async function corroborateCompanyForRejudge(
       correlationId: args.correlationId,
       skipProvider: async (providerKey) => providerKey === "vies" && skipVies,
     },
-    binding.accountKey,
+    args.rejudgeId,
     setup.company,
     setup.providers,
   );

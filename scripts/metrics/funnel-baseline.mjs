@@ -15,6 +15,7 @@
 // built from metadata columns only. Counts are a single-point snapshot and will
 // drift — rerun before quoting.
 import { pathToFileURL } from "node:url";
+import { COUNTRY_SQL, PLUS_PHONE_SQL, REPRESENTATIVE_LEAD_SQL } from "./lib/metric-filters.mjs";
 
 import {
   assertUuid,
@@ -30,14 +31,6 @@ import {
 const DEFAULT_MAIN_WORKSPACE = "c3584cf9-1a6b-4e7e-9b0c-c1bdcc8258e5";
 const USAGE = `usage: node scripts/metrics/funnel-baseline.mjs [--json] [--show-sql] [--main-workspace <uuid>]`;
 
-// Raw country spellings observed in the wild are folded to ISO-2 here; the
-// dictionary (§1.6) requires DE and 「德国」 to mean the same stratum.
-const COUNTRY_NORM = (alias) => `case
-    when ${alias}.country is null or btrim(${alias}.country) = '' then '(null)'
-    when btrim(${alias}.country) in ('德国', 'Deutschland', 'GERMANY', 'Germany') then 'DE'
-    when btrim(${alias}.country) ~ '^[A-Za-z]{2}$' then upper(btrim(${alias}.country))
-    else btrim(${alias}.country)
-  end`;
 
 // Shared CTE bundle. `dimension` picks the grouping expression; `scope`
 // restricts canonical_company to one workspace (empty = whole database).
@@ -45,7 +38,7 @@ function funnelSql({ dimension, scope }) {
   return `with co as (
   select c.workspace_id, c.id cid,
          (c.domain is not null and btrim(c.domain) <> '') has_domain,
-         ${COUNTRY_NORM("c")} country_norm
+         ${COUNTRY_SQL} country_norm
   from canonical_company c
   where true ${scope}
 ),
@@ -60,7 +53,7 @@ src as (
 ),
 lead_agg as (
   select l.workspace_id, l.canonical_company_id cid,
-         bool_or(l.fit_verdict = 'match') is_match
+         bool_or(l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL}) is_match
   from lead l
   group by 1, 2
 ),
@@ -132,10 +125,11 @@ const TOTALS_SQL = `select
   count(*) filter (where domain is not null and btrim(domain) <> '') with_domain,
   count(*) filter (where industry is not null and btrim(industry) <> '') with_industry,
   count(*) filter (where country is not null and btrim(country) <> '') with_country,
-  count(*) filter (where country in ('德国', 'Deutschland', 'GERMANY', 'Germany')) legacy_country
+  count(*) filter (where country is not null and btrim(country) <> ''
+    and not (country ~ '^[A-Za-z]{2}$' and country = upper(country))) legacy_country
 from canonical_company`;
 
-const COUNTRY_RAW_SQL = `select btrim(country) raw_country, ${COUNTRY_NORM("c")} normalized, count(*) n
+const COUNTRY_RAW_SQL = `select btrim(country) raw_country, ${COUNTRY_SQL} normalized, count(*) n
 from canonical_company c
 where country is not null and btrim(country) <> ''
 group by 1, 2
@@ -158,7 +152,7 @@ function vricSql(scope) {
   select distinct c.workspace_id, c.id cid
   from canonical_company c
   join lead l on l.canonical_company_id = c.id and l.workspace_id = c.workspace_id
-  where l.fit_verdict = 'match' and l.status <> 'REJECTED'
+  where l.fit_verdict = 'match' and ${REPRESENTATIVE_LEAD_SQL} and l.status <> 'REJECTED'
     and c.status in ('NEW', 'ENRICHED')
     ${scope ? `and c.workspace_id = '${scope}'` : ""}
 ),
@@ -170,19 +164,17 @@ people_email as (
   where cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
     and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
          or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
-    and cp.verified_at >= now() - interval '180 days'
+    and cp.verified_at >= now() - interval '180 days' and cp.verified_at <= now()
     and coalesce(cp.email_type, 'other') not in
         ('role', 'generic_sales', 'procurement', 'finance', 'support')
-    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
 ),
 people_phone as (
   select distinct ct.workspace_id, ct.dedupe_key
   from canonical_contact ct
   join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-  where cp.type = 'phone' and cp.status = 'VALID'
-    and cp.verified_at >= now() - interval '90 days'
-    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
+  where ${PLUS_PHONE_SQL}
+    and cp.verified_at >= now() - interval '90 days' and cp.verified_at <= now()
 ),
 people_plus as (
   select workspace_id, dedupe_key from people_email
@@ -216,10 +208,9 @@ strict_covered_accounts as (
   where cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
     and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
          or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
-    and cp.verified_at >= now() - interval '180 days'
+    and cp.verified_at >= now() - interval '180 days' and cp.verified_at <= now()
     and coalesce(cp.email_type, 'other') not in
         ('role', 'generic_sales', 'procurement', 'finance', 'support')
-    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
 ),
 plus_covered_accounts as (
   select workspace_id, cid from strict_covered_accounts
@@ -228,9 +219,8 @@ plus_covered_accounts as (
   from canonical_contact ct
   join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
   join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-  where cp.type = 'phone' and cp.status = 'VALID'
-    and cp.verified_at >= now() - interval '90 days'
-    and ct.seniority in ('c_level', 'vp', 'director', 'manager')
+  where ${PLUS_PHONE_SQL}
+    and cp.verified_at >= now() - interval '90 days' and cp.verified_at <= now()
 ),
 valid_personal_points as (
   select distinct cp.id
@@ -242,10 +232,10 @@ valid_personal_points as (
       (cp.type = 'email' and cp.status = 'VALID' and cp.catch_all = 'not_catch_all'
         and (cp.verification_method in ('smtp_rcpt', 'provider_reported', 'operator')
          or (cp.verification_method = 'third_party_api' and cp.verification_state = 'VALID'))
-        and cp.verified_at >= now() - interval '180 days'
+        and cp.verified_at >= now() - interval '180 days' and cp.verified_at <= now()
         and coalesce(cp.email_type, 'other') not in
             ('role', 'generic_sales', 'procurement', 'finance', 'support'))
-      or (cp.type = 'phone' and cp.status = 'VALID' and cp.verified_at >= now() - interval '90 days')
+      or (cp.type = 'phone' and cp.status = 'VALID' and cp.verified_at >= now() - interval '90 days' and cp.verified_at <= now())
     )
 )
 select (select count(*) from acc) accounts,
@@ -320,7 +310,7 @@ function renderMarkdown(data) {
   out.push(`| 有域名 | ${t.with_domain}（${pct(t.with_domain, t.companies)}） |`);
   out.push(`| 有行业 | ${t.with_industry}（${pct(t.with_industry, t.companies)}） |`);
   out.push(`| 有国家 | ${t.with_country}（${pct(t.with_country, t.companies)}） |`);
-  out.push(`| 国家字段为非 ISO 写法的行 | ${t.legacy_country} |`);
+  out.push(`| 非空国家字段未使用两位大写字母的行 | ${t.legacy_country} |`);
   out.push("");
   out.push("国家字段原始值 → 归一值（只列有值的行）：");
   out.push("");
@@ -387,9 +377,9 @@ function renderMarkdown(data) {
   out.push("");
   out.push(funnelTable(data.sourceMain));
   out.push("");
-  out.push("## 6. VRIC（引擎侧部分）");
+  out.push("## 6. 技术可达 VRIC v3（引擎侧上界）");
   out.push("");
-  out.push("口径：字典 §1.3（STRICT）与 §1.3.1（PLUS 通道拆分）的 1–3、6 条；suppression / OPT_OUT / 合法依据与 phone 的 `line_type`/抽呼校准在 SaaS 库与执行层，本库不可验——PLUS 是引擎侧上界。`verification_method` 取 schema 实际值 `smtp_rcpt | provider_reported | operator | third_party_api（须通过四态核验）`。");
+  out.push("本次可触达人数待核，技术渠道不能证明联系人角色、禁联状态、制裁结果或用途已获准。电话仅纳入有效期内已核实的手机或座机，排除推测号码。季度抽呼校准、禁联及合法依据仍须独立核对，PLUS 是引擎侧上界。`verification_method` 取 schema 实际值 `smtp_rcpt | provider_reported | operator | third_party_api（须通过四态核验）`。");
   out.push("");
   out.push(vricBlock("全库", data.vricAll));
   out.push(vricBlock("主租户", data.vricMain));
@@ -405,7 +395,7 @@ function renderMarkdown(data) {
   out.push("## 8. 口径与限制");
   out.push("");
   out.push("1. 「有邮箱」= 存在任一 `contact_point.type='email'`（任意状态）；「邮箱 VALID」= `status='VALID'`。两者分母不同，见字典 §1.2。");
-  out.push("2. 电话 VALID 在引擎侧只校验状态与新鲜度；`line_type`（mobile/landline）校验在 Twilio/SaaS 侧，未接入。");
+  out.push("2. 技术 PLUS 使用 `phone_type` 核对线路，联系点状态盘点与独立点数沿用各自口径。");
   out.push("3. 来源归因走 `identity_link → raw_source_record.provider_key`；当前每公司恰 1 个 provider，未挂接的公司记 `(unattributed)`。");
   out.push("4. 国家归一在本脚本内完成；入库归一属 P2 数据治理。");
   out.push("5. 单时点快照，数字会漂移；对外引用必须重跑并注明日期。");
@@ -505,6 +495,8 @@ export function collectFunnelBaseline({ mainWorkspace = DEFAULT_MAIN_WORKSPACE, 
     leadByWorkspace,
     contactMeta,
     companyContactChannels,
+    vricVersion: 3,
+    actionReach: { status: "PENDING", eligible: null },
     vricAll: Object.fromEntries(vricColumns.map((column) => [column, toInt(vricAll[column])])),
     vricMain: Object.fromEntries(vricColumns.map((column) => [column, toInt(vricMain[column])])),
     showSql,

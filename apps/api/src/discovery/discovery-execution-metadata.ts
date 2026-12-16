@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { BadRequestException } from "@nestjs/common";
 import {
   manufacturerNetworkExecutionSnapshot,
@@ -42,4 +43,17 @@ export function prepareDiscoveryExecutionMetadata(
     executeBody,
   );
   return { executeBody, executionSnapshot };
+}
+
+/** v4 preserves the submitted IDs except for the canonical workspace and attempt key. */
+export function discoveryExecutionDigest(
+  workspaceId: string, requestedBy: string, planId: string, attemptId: string | undefined,
+  taskRef?: { taskId: string; taskRunId: string }, revision?: string,
+) {
+  const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
+  const requestSha256 = createHash('sha256').update(JSON.stringify([
+    workspaceId, requestedBy, planId, attemptKey ?? null,
+    taskRef?.taskId ?? null, taskRef?.taskRunId ?? null, revision ?? null,
+  ])).digest('hex');
+  return { attemptKey, requestSha256 };
 }

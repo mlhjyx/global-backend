@@ -360,9 +360,9 @@ export class SellerDocumentsController {
   }
 
   @Post(':documentId/retry')
-  @RequireScopes('acquisition:write')
+  @RequireScopes('claims:review:formal')
   @HttpCode(202)
-  @ApiOperation({ summary: '重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析' })
+  @ApiOperation({ summary: '管理员重试失败/排队中的资料解析，或触发已就绪 PDF 的失败页增量补读/整份重解析' })
   @ApiBody({ type: RetrySellerDocumentDto, required: false })
   @ApiEnvelope(SellerDocumentDto, { status: 202 })
   async retry(

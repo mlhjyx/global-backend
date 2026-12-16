@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "metrics-lint-waivers/v1",
+  "notes": [
+    "metrics:lint 已发现、但修复需要改指标口径/状态（须走 metric-dictionary.md §7 变更流程）的已知漂移。只登记，不代表接受。",
+    "匹配规则：code 与 path 完全相等才豁免；漂移消失后豁免未删除会报 WAIVER_STALE 并失败，因此本表只能缩短。",
+    "历史保护、隐私与只读类门禁（METRIC_REMOVED、CALIBER_CHANGED_WITHOUT_VERSION、SENSITIVE_COLUMN_READ、READONLY_SCRIPT_WRITE 等）不可豁免。",
+    "新增条目必须写明原因、决策方与依据；不得为放行新改动而添加。"
+  ],
+  "waivers": []
+}

@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 import {
   hasValidDocumentClaimApprovalAudit,
   isArchivedSellerDocumentChunk,
@@ -118,7 +119,7 @@ export class MarketCandidateSetsService {
   private async claim(tx: Tx, id: string, companyId: string, lock: boolean) {
     // Never wait on a child lock while approval transactions hold it before the parent.
     if (lock) await tx.$queryRaw`SELECT id FROM claim WHERE id=${id}::uuid AND company_id=${companyId}::uuid FOR SHARE NOWAIT`;
-    const claim = await tx.claim.findUnique({ where: { id } });
+    const claim = await tx.claim.findUnique({ where: { id, AND: eligibleWebsiteType() } });
     if (!claim || claim.companyId !== companyId || ['REVOKED','EXPIRED'].includes(claim.status)
       || (claim.validUntil !== null && claim.validUntil.getTime() <= Date.now())) return null;
     const documentReference = await tx.claimDocumentEvidence.findUnique({ where: { claimId: id }, select: { id: true } });

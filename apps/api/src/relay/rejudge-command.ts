@@ -1,7 +1,7 @@
 import { WorkflowIdReusePolicy } from "@temporalio/client";
 import type { Duration } from "@temporalio/common";
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from "../temporal/customer-command";
-import { ICP_REJUDGE_MAX_COMPANIES_LIMIT } from "../execution-budget/icp-rejudge-budget-request";
+import { ICP_REJUDGE_MAX_COMPANIES_LIMIT } from "../execution-limits/rejudge-limits";
 import {
   REJUDGE_EXECUTION_TIMEOUT,
   REJUDGE_WORKFLOW,

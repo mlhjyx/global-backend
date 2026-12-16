@@ -33,8 +33,17 @@ import {
   type JudgmentRecordDraft,
 } from './fit-judge-v2';
 import type { JudgePanelMode } from './judgment/panel';
-import { recordJudgment } from './judgment/judgment-record';
-import { enforceCorroboration, judgeCorroborationMode } from './judgment/corroboration';
+import { judgmentInputDigest, recordJudgment } from './judgment/judgment-record';
+import {
+  enforceCorroboration,
+  judgeCorroborationMode,
+  type JudgeCorroborationMode,
+} from './judgment/corroboration';
+import {
+  toGateVerificationRecord,
+  verifyFourGateConsistency,
+  type GateVerificationRecord,
+} from './judgment/gate-consistency';
 import { loadCompanyForSuppressionSafeWrite } from './company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from './company-freshness';
 import {
@@ -83,6 +92,8 @@ export interface FitJudgment {
     process: string;
     business_model: string;
     reasons: string[];
+    /** 结构化四门分项结论与冲突核验摘要（原文仍保留在四门原字段）。 */
+    gate_verification?: GateVerificationRecord;
   };
   durableReceipt?: DurableExecutionReceipt;
   /**
@@ -118,13 +129,35 @@ export interface FitJudgment {
   evidenceBundle?: EvidenceBundle;
 }
 
-interface FitOutput {
+export interface FitOutput {
   verdict: string;
   material_gate: string;
   role_gate: string;
   process_gate: string;
   business_model_gate: string;
   reasons: string[];
+}
+
+/** Bind the current Lead projection to a verified deep judgment. Fixed field order
+ * survives JSONB key reordering. Independent buyer grouping metadata is not a fit input. */
+export function leadFitProjectionHash(
+  workspaceId: string,
+  icpId: string,
+  companyId: string,
+  record: Pick<JudgmentRecordDraft, 'inputDigest' | 'promptHash' | 'rubricVersion' | 'outputDigest'>,
+  verdict: string | null,
+  reasons: unknown,
+): string | null {
+  if (!record.rubricVersion || !record.outputDigest || !verdict ||
+      !reasons || typeof reasons !== 'object' || Array.isArray(reasons)) return null;
+  const fields = reasons as Record<string, unknown>;
+  const gates = [fields.material, fields.role, fields.process, fields.business_model];
+  if (fields.source || fields.sanctionsStale || !gates.every(value => typeof value === 'string') ||
+      !Array.isArray(fields.reasons) || !fields.reasons.every(value => typeof value === 'string')) return null;
+  return judgmentInputDigest([
+    'lead-fit/v1', workspaceId, icpId, companyId, record.inputDigest, record.promptHash,
+    record.rubricVersion, record.outputDigest, verdict, gates, fields.reasons,
+  ]);
 }
 
 /**
@@ -152,6 +185,12 @@ export async function upsertLeadFit(
       ? { ...judgment.fitReasons, sanctionsStale: judgment.sanctionsStale }
       : judgment.fitReasons
   ) as unknown as Prisma.InputJsonValue;
+  // Non-deep, failed and shadow judgments cannot attest this projection.
+  const record = judgment.judgmentRecord;
+  const fitInputHash = record?.judgeLevel === 2 && record.workspaceId === workspaceId &&
+    record.companyId === canonicalCompanyId && !record.failure && !judgment.judgmentRecordTolerant
+    ? leadFitProjectionHash(workspaceId, icpId, canonicalCompanyId, record, judgment.verdict, fitReasons)
+    : null;
   await applyDomainAckConsumerTransaction({
     transaction: tx,
     producerId: 'discovery.qualify_fit',
@@ -164,6 +203,7 @@ export async function upsertLeadFit(
     },
     update: {
       fitVerdict: judgment.verdict,
+      fitInputHash,
       fitReasons: { ...fitReasons as Prisma.InputJsonObject, ...grouping?.metadata },
       version: { increment: 1 },
     },
@@ -172,6 +212,7 @@ export async function upsertLeadFit(
       icpId,
       canonicalCompanyId,
       fitVerdict: judgment.verdict,
+      fitInputHash,
       fitReasons,
       queue: judgment.verdict === 'mismatch' ? 'rejected' : 'needs_review',
     },
@@ -280,8 +321,9 @@ async function persistEvidenceBundle(
 function applyCorroborationToV1(
   verdict: FitJudgment['verdict'],
   company: FitJudgeCompany,
+  modeOverride?: JudgeCorroborationMode,
 ): { verdict: FitJudgment['verdict']; reasonLine: string | null } {
-  const mode = judgeCorroborationMode();
+  const mode = modeOverride ?? judgeCorroborationMode();
   if (mode === 'off' || verdict === 'weak') return { verdict, reasonLine: null };
   const enforcement = enforceCorroboration({
     verdict,
@@ -344,7 +386,7 @@ const REFUSAL_MARKERS = [
   '抱歉，我无法',
 ] as const;
 
-function refusalExcerpt(out: FitOutput): string | null {
+export function refusalExcerpt(out: FitOutput): string | null {
   const texts = [
     out.material_gate,
     out.role_gate,
@@ -362,6 +404,75 @@ function refusalExcerpt(out: FitOutput): string | null {
 
 export function looksLikeModelRefusal(out: FitOutput): boolean {
   return refusalExcerpt(out) !== null;
+}
+
+/**
+ * v1 深判输出收口：先识别模型拒答（fail-safe 转 weak），再做四门分项结论的结构化记录与冲突核验
+ * （冲突一律转 weak 待核，既不直接推荐也不自动淘汰，保留原文证据），最后仅对无冲突的结论类判定应用跨源佐证门。
+ */
+export function finalizeV1FitJudgment(
+  out: FitOutput,
+  company: FitJudgeCompany,
+  durableReceipt?: DurableExecutionReceipt,
+  opts?: { corroborationMode?: JudgeCorroborationMode },
+): FitJudgment {
+  const refusal = refusalExcerpt(out);
+  if (refusal !== null) {
+    return {
+      verdict: 'weak',
+      fitReasons: {
+        material: 'unclear：模型拒答，未提供实质判定',
+        role: 'unclear：模型拒答，未提供实质判定',
+        process: 'unclear：模型拒答，未提供实质判定',
+        business_model: 'unclear：模型拒答，未提供实质判定',
+        reasons: [
+          'qualify_fit 模型返回拒绝文案，未对该候选做实质判定（疑似上游内容策略拒答）；按 fail-safe 转人工复核，不自动拒绝。',
+          `原文摘录：${refusal}`,
+        ],
+      },
+      ...(durableReceipt ? { durableReceipt } : {}),
+    };
+  }
+  const materialText = typeof out.material_gate === 'string' ? out.material_gate : '';
+  const roleText = typeof out.role_gate === 'string' ? out.role_gate : '';
+  const processText = typeof out.process_gate === 'string' ? out.process_gate : '';
+  const businessModelText =
+    typeof out.business_model_gate === 'string' ? out.business_model_gate : '';
+  const gateCheck = verifyFourGateConsistency(
+    {
+      material: materialText,
+      role: roleText,
+      process: processText,
+      business_model: businessModelText,
+    },
+    out.verdict,
+  );
+  // 跨源佐证门（2026-11-10，默认 enforce）：v1 路径的无冲突结论类判定需 ≥2 个来源分层，
+  // 不足则 fail-closed 降级 weak（可回滚：JUDGE_CORROBORATION_MODE=shadow/off）。
+  // 分项冲突已先行转 weak，避免将门值冲突与跨源佐证降级混为一谈。
+  const gated = applyCorroborationToV1(
+    gateCheck.effectiveVerdict,
+    company,
+    opts?.corroborationMode,
+  );
+  const baseReasons = Array.isArray(out.reasons)
+    ? out.reasons.filter((value): value is string => typeof value === 'string')
+    : [];
+  const prefixLines = [gateCheck.reasonLine, gated.reasonLine].filter(
+    (line): line is string => line !== null,
+  );
+  return {
+    verdict: gated.verdict,
+    fitReasons: {
+      material: materialText,
+      role: roleText,
+      process: processText,
+      business_model: businessModelText,
+      reasons: prefixLines.length > 0 ? [...prefixLines, ...baseReasons].slice(0, 16) : baseReasons,
+      gate_verification: toGateVerificationRecord(gateCheck),
+    },
+    ...(durableReceipt ? { durableReceipt } : {}),
+  };
 }
 
 export interface JudgeFitCompanyOptions {
@@ -524,38 +635,5 @@ async function judgeFitCompanyV1(
     ) throw err;
     return null;
   }
-  const refusal = refusalExcerpt(out);
-  if (refusal !== null) {
-    return {
-      verdict: 'weak',
-      fitReasons: {
-        material: 'unclear：模型拒答，未提供实质判定',
-        role: 'unclear：模型拒答，未提供实质判定',
-        process: 'unclear：模型拒答，未提供实质判定',
-        business_model: 'unclear：模型拒答，未提供实质判定',
-        reasons: [
-          'qualify_fit 模型返回拒绝文案，未对该候选做实质判定（疑似上游内容策略拒答）；按 fail-safe 转人工复核，不自动拒绝。',
-          `原文摘录：${refusal}`,
-        ],
-      },
-      ...(durableReceipt ? { durableReceipt } : {}),
-    };
-  }
-  const rawVerdict = (
-    ['match', 'weak', 'mismatch'].includes(out.verdict) ? out.verdict : 'weak'
-  ) as FitJudgment['verdict'];
-  // 跨源佐证门（2026-11-10，默认 enforce）：v1 路径的结论类判定同样需 ≥2 个来源分层，
-  // 不足则 fail-closed 降级 weak（可回滚：JUDGE_CORROBORATION_MODE=shadow/off）。
-  const gated = applyCorroborationToV1(rawVerdict, company);
-  return {
-    verdict: gated.verdict,
-    fitReasons: {
-      material: out.material_gate,
-      role: out.role_gate,
-      process: out.process_gate,
-      business_model: out.business_model_gate,
-      reasons: gated.reasonLine ? [gated.reasonLine, ...out.reasons].slice(0, 16) : out.reasons,
-    },
-    ...(durableReceipt ? { durableReceipt } : {}),
-  };
+  return finalizeV1FitJudgment(out, company, durableReceipt);
 }

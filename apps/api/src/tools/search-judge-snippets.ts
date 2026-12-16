@@ -1,3 +1,4 @@
+import { isISO8601 } from 'class-validator';
 import { scrubPii } from '../common/pii-scrub';
 import { hasProductTerm } from '../discovery/product-intent';
 import { isContactFreeText } from '../discovery/raw-source-provider-normalizer';
@@ -31,7 +32,8 @@ function activeGrants(): readonly Grant[] {
         // Reject legacy URL grants instead of accidentally expanding them to all publishers.
         if (!Object.keys(row).every(key => ['source', 'domains', 'expiresAt', 'reviewRef', 'purpose'].includes(key))) return [];
         const { source, domains, expiresAt, reviewRef, purpose } = row as Record<string, unknown>;
-        const expires = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+        const expires = typeof expiresAt === 'string' && isISO8601(expiresAt, { strict: true, strictSeparator: true }) &&
+          /T.*(?:Z|[+-]\d\d:?\d\d)$/u.test(expiresAt) ? Date.parse(expiresAt) : NaN;
         if (typeof source !== 'string' || !SOURCES.some(known => known === source) ||
             (domains !== undefined && (!Array.isArray(domains) || !domains.length || domains.length > 100 ||
               !domains.every(domain => typeof domain === 'string' && PUBLISHER_HOST.test(domain)))) ||

@@ -1,8 +1,8 @@
 import {
-  constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync,
+  constants, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync,
   type Stats,
 } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
   isPiiOperationResult,
@@ -148,6 +148,19 @@ async function bindWorkspace(tx: Prisma.TransactionClient) {
   await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
 }
 
+// Apply creates a recovery file containing decryptable historical data. Existing
+// journals must remain readable for rollback even if directory policy changes.
+function newJournalPath(path: string): string {
+  const parent = realpathSync(dirname(path));
+  const resolved = join(parent, basename(path));
+  if (existsSync(resolved)) return resolved;
+  if ((lstatSync(parent).mode & 0o022) !== 0) throw new BackfillError('JOURNAL_PERMISSIONS');
+  for (let dir = parent; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) throw new BackfillError('JOURNAL_PERMISSIONS');
+    if (dir === dirname(dir)) return resolved;
+  }
+}
+
 async function main() {
   if (mode === '--dry-run') {
     return database.$transaction(async (tx) => {
@@ -161,7 +174,7 @@ async function main() {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
-  const path = journalPath!;
+  const path = mode === '--apply' ? newJournalPath(journalPath!) : journalPath!;
   let createdJournal: Stats | undefined;
   let readyToCommit = false;
   try {

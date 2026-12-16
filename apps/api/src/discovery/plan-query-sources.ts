@@ -426,7 +426,7 @@ export function plannerSourcePrompt(
     ),
   ];
   const quota = discoveryUncappedEnabled(env)
-    ? '配额：执行预算按客户可用余额准入（min(估算包络, 余额)），每次调用按实际花费结算、余额耗尽即停——平台不设产品查询配额；请把查询花在覆盖面上，不要重复检索同一目标。'
+    ? '请优先覆盖不同目标，避免重复检索同一目标。'
     : '配额：结构化源每轮各约 ≤100 家公司；public_web 把公司池补到 500；新源前 10 次运行限量试跑。';
   return [
     '可用数据源（当前已启用）。每条查询的 source_class 与 filters.source_hint 必须取下表同一行，不要为表外的数据源出查询，系统会丢弃：',
@@ -619,8 +619,11 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
     const covered = new Set<string>();
     for (const { providerKey } of routes) {
       if (!marketRestricted(providerKey)) {
-        add(providerKey, filters);
-        countries.forEach(country => covered.add(country));
+        const allowed = targets?.length ? countries.filter(country => targets.includes(country)) : countries;
+        if (allowed.length < countries.length) count('SOURCE_MARKET_UNSUPPORTED', countries.length - allowed.length);
+        if (countries.length && !allowed.length) continue;
+        add(providerKey, targets?.length ? filtersForCountries(filters, allowed) : filters);
+        allowed.forEach(country => covered.add(country));
         continue;
       }
       const scope = countries.length ? { ...filters, country: countries } : filters;

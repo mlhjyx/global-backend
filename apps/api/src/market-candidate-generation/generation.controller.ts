@@ -243,7 +243,7 @@ export class MarketCandidateGenerationsController {
     operationId: "MarketCandidateGenerationsController_recover_v1",
     summary: "只恢复原结果及未完成保存",
     description:
-      "当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。无模型 dispatch、Grant 签发或消费能力；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。",
+      "当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。不调用模型；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。",
   })
   @ApiParam({
     name: "generationId",

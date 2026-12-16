@@ -1,55 +1,90 @@
 {
   "schemaVersion": "reject-reasons/v1",
-  "asOf": "2026-11-09",
+  "asOf": "2026-12-17",
   "notes": [
     "source_scorecard 用本字典解释 raw_source_record.disposition_code；出现未登记代码时报告 UNKNOWN_DISPOSITION_CODE 漂移信号（不阻断，但必须登记）。",
-    "代码来源：apps/api/src/discovery/raw-source-ingestion.ts 与线上实际值（2026-11-09 只读核对）。"
+    "代码来源：apps/api/src/discovery/raw-source-ingestion.ts 的 RawSourceDispositionCode 与数据库函数 public.raw_source_nonaccepted_receipt_valid_v2 的最新定义（当前在 20261208010000_raw_source_f1_field_contract_relax）。",
+    "ingestStatus 取自该数据库函数：REJECTED 回执只接受 raw-source/rejected/v1 载荷，QUARANTINED 回执只接受 raw-source/quarantine/v1 载荷。",
+    "metrics:lint 断言本字典键集合与 TS 联合类型、数据库函数三者完全相等且 ingestStatus 一致（REJECT_REASON_MISSING / REJECT_REASON_UNKNOWN / REJECT_REASON_STATUS_MISMATCH / DISPOSITION_CONTRACT_DRIFT）。"
   ],
   "reasons": {
-    "PROVIDER_PAYLOAD_SCHEMA_INVALID": {
-      "description": "供应商载荷未通过 schema 校验（字段缺失/类型错/枚举越界）",
-      "owner": "data-eng",
-      "action": "修适配器映射；若供应商改版，先落 fixture 再改 parser"
-    },
-    "SOURCE_POLICY_MISSING": {
-      "description": "该域名/来源没有已登记的 source_policy（白名单与条款未就绪）",
-      "owner": "gtm-ops",
-      "action": "登记 source_policy（含 ToS/robots 结论）后按治理流程重放"
-    },
-    "PROCESSING_KEY_DRIFT": {
-      "description": "处理键（ingest_key/ingest_version）漂移，历史幂等键与新版本不一致",
-      "owner": "backend",
-      "action": "核对 ingest_version 与重放策略，必要时一次性迁移键"
-    },
-    "SOURCE_POLICY_PURPOSE_NOT_ALLOWED": {
-      "description": "source_policy 存在但用途不被允许（用途门拒绝）",
-      "owner": "gtm-ops",
-      "action": "复核来源用途声明；不得为放行而放宽用途"
-    },
-    "SOURCE_POLICY_SUSPENDED": {
-      "description": "source_policy 已被暂停（合规/条款变化）",
-      "owner": "gtm-ops",
-      "action": "按暂停原因整改后再评估；暂停期间不得重放"
-    },
     "INVALID_JSON": {
       "description": "载荷不是合法 JSON",
       "owner": "data-eng",
-      "action": "查抓取/解析链路的编码与截断"
+      "action": "查抓取/解析链路的编码与截断",
+      "ingestStatus": "REJECTED"
+    },
+    "MALFORMED_PAYLOAD": {
+      "description": "载荷不是对象，或缺少 provider schema 要求的必填字段（如 name）",
+      "owner": "data-eng",
+      "action": "修适配器映射与必填字段注入；若供应商改版，先落 fixture 再改 parser",
+      "ingestStatus": "REJECTED"
+    },
+    "UNKNOWN_PAYLOAD_FIELD": {
+      "description": "载荷含 provider schema 未登记的顶层字段（payload.keys）",
+      "owner": "data-eng",
+      "action": "核对供应商改版；需要的字段先在 provider schema 登记并补 fixture，不得放宽为任意字段",
+      "ingestStatus": "REJECTED"
+    },
+    "UNGOVERNED_PROVIDER_PAYLOAD": {
+      "description": "provider_key 不在已治理的 provider 载荷白名单（provider.allowed）",
+      "owner": "backend",
+      "action": "按治理流程登记 provider schema 与来源政策后再接入；不得绕过白名单写入",
+      "ingestStatus": "REJECTED"
+    },
+    "PROVIDER_PAYLOAD_SCHEMA_INVALID": {
+      "description": "供应商载荷未通过 schema 校验（字段缺失/类型错/枚举越界）",
+      "owner": "data-eng",
+      "action": "修适配器映射；若供应商改版，先落 fixture 再改 parser",
+      "ingestStatus": "REJECTED"
+    },
+    "RAW_SQL_VALIDATION_REJECTED": {
+      "description": "TS 校验放行但 PostgreSQL 独立载荷校验拒绝，SAVEPOINT 回滚后写入确定性 REJECTED 回执",
+      "owner": "backend",
+      "action": "以数据库校验函数为准对齐 TS 校验器，修复后按原幂等键重放；不得放宽数据库校验",
+      "ingestStatus": "REJECTED"
     },
     "INVALID_PROVENANCE": {
       "description": "provenance 字段缺失或不合法（source_url/抓取时间等）",
       "owner": "data-eng",
-      "action": "修采集侧 provenance 注入"
+      "action": "修采集侧 provenance 注入",
+      "ingestStatus": "QUARANTINED"
+    },
+    "SOURCE_POLICY_MISSING": {
+      "description": "该域名/来源没有已登记的 source_policy（白名单与条款未就绪）",
+      "owner": "gtm-ops",
+      "action": "登记 source_policy（含 ToS/robots 结论）后按治理流程重放",
+      "ingestStatus": "QUARANTINED"
+    },
+    "SOURCE_POLICY_PURPOSE_NOT_ALLOWED": {
+      "description": "source_policy 存在但用途不被允许（用途门拒绝）",
+      "owner": "gtm-ops",
+      "action": "复核来源用途声明；不得为放行而放宽用途",
+      "ingestStatus": "QUARANTINED"
+    },
+    "SOURCE_POLICY_SUSPENDED": {
+      "description": "source_policy 已被暂停（合规/条款变化）",
+      "owner": "gtm-ops",
+      "action": "按暂停原因整改后再评估；暂停期间不得重放",
+      "ingestStatus": "QUARANTINED"
     },
     "PAYLOAD_TOO_LARGE": {
       "description": "载荷超过大小上限",
       "owner": "backend",
-      "action": "评估对象存储旁路或上限调整（需评审）"
+      "action": "评估对象存储旁路或上限调整（需评审）",
+      "ingestStatus": "QUARANTINED"
     },
     "BATCH_LIMIT_EXCEEDED": {
       "description": "批次条数超过上限",
       "owner": "backend",
-      "action": "拆分批次；检查 provider 分页逻辑"
+      "action": "拆分批次；检查 provider 分页逻辑",
+      "ingestStatus": "QUARANTINED"
+    },
+    "PROCESSING_KEY_DRIFT": {
+      "description": "处理键（ingest_key/ingest_version）漂移，历史幂等键与新版本不一致",
+      "owner": "backend",
+      "action": "核对 ingest_version 与重放策略，必要时一次性迁移键",
+      "ingestStatus": "QUARANTINED"
     }
   }
 }

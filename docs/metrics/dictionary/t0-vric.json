@@ -10,42 +10,29 @@
       "unit": "count_per_1000",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 2,
-      "effectiveFrom": "2026-12-12",
+      "version": 3,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "每 1,000 个 ICP 匹配账户中，满足「决策人角色 + email VALID 且非 catch-all + 180 天内验证（verified_at <= dayEnd）+ 未 suppression + 有合法依据」的独立人数密度（STRICT，对外口径）；人数密度允许超过 1,000，置信区间采用参数化 Poisson bootstrap，空分母不记为 0。公司级覆盖比例另见 T0-003，有效个人点数另见 T2-011。",
+      "definition": "每千家匹配公司的技术可达人数密度，按工作空间内联系人去重，允许超过 1,000。渠道为已核实的个人邮箱。职务和触达许可独立核对，本指标不代表决策人或本次可触达人数。",
       "numerator": {
-        "expr": "count(distinct canonical_contact.dedupe_key) filter (where contact_point.type='email' and contact_point.status='VALID' and contact_point.catch_all='not_catch_all' and (contact_point.verification_method in ('smtp_rcpt','provider_reported','operator') or (contact_point.verification_method='third_party_api' and contact_point.verification_state='VALID')) and contact_point.verified_at between dayEnd-interval '180 days' and dayEnd and coalesce(contact_point.email_type,'other') not in ('role','generic_sales','procurement','finance','support') and canonical_contact.seniority in ('c_level','vp','director','manager'))",
+        "expr": "count(distinct canonical_contact.dedupe_key) filter (where email_ok)",
         "source": "contact_point"
       },
       "denominator": {
-        "expr": "count(distinct canonical_company.id) / 1000.0 filter (where lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
+        "expr": "count(distinct canonical_company.id) filter (where representative_lead and lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED')) / 1000.0",
         "source": "lead"
       },
       "exclusions": [
-        "role/generic 邮箱不计入分子",
-        "CATCH-ALL-RISKY / UNKNOWN / UNVERIFIED / INVALID 不计入",
-        "pattern_guess 未二次验证不计入",
-        "无 seniority/title 的人不计入",
-        "suppression / OPT_OUT / 制裁 hold 不计入",
-        "SaaS 侧 suppression 与合法依据条件需双库联合计算（字典 §5.1）",
-        "空分母返回 NO_DENOMINATOR，不得以 0 冒充"
+        "排除职能邮箱、catch-all、未核实邮箱及超过 180 天或晚于窗口截止日的邮箱验证",
+        "空分母标为 NO_DENOMINATOR，不以零代替",
+        "工作空间内按公司或联系人去重。禁联、制裁、用途与角色另查，不从技术可达推算许可。"
       ],
       "window": {
         "type": "snapshot",
-        "cadence": "weekly"
+        "cadence": "daily"
       },
       "strata": [
-        "country",
-        "industry",
-        "source_class",
-        "provider_key",
-        "channel",
-        "verifier",
-        "persona_role",
-        "icp_id",
-        "workspace_id",
-        "week"
+        "workspace_id"
       ],
       "ci": {
         "method": "bootstrap"
@@ -66,6 +53,12 @@
           "at": "2026-12-12",
           "breaking": true,
           "note": "R01（A06/A07）：修复 SQL 组装与错误引用；值按每千家公司密度（×1,000，允许 >1,000）输出，置信区间改用参数化 Poisson bootstrap 替代 Wilson，补齐 verified_at <= dayEnd 上界，公司覆盖比例拆至 T0-003"
+        },
+        {
+          "version": 3,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "F：分离技术渠道与本次触达资格。技术可达不使用职级替代决策人核验，旧版本独立保留。"
         }
       ]
     },
@@ -77,40 +70,31 @@
       "unit": "count_per_1000",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 2,
-      "effectiveFrom": "2026-12-12",
+      "version": 3,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "同 T0-001 的账户集合与人级去重，通道改为 email VALID 或 phone VALID（PLUS，内部运营口径）；输出每千家公司可达人数密度（允许 >1,000，Poisson bootstrap CI）及 email_only / phone_only / both 通道拆分；phone 的 line_type 与抽呼校准未接入前是引擎侧上界。公司级覆盖比例另见 T0-004，有效个人点数另见 T2-011。",
+      "definition": "每千家匹配公司的技术可达人数密度，按工作空间内联系人去重，允许超过 1,000。渠道为已核实邮箱或手机、座机。职务和触达许可独立核对，本指标不代表决策人或本次可触达人数。电话尚未接入季度抽呼校准，仅为内部上界。",
       "numerator": {
-        "expr": "count(distinct canonical_contact.dedupe_key) filter (where (email_ok or phone_ok) and canonical_contact.seniority in ('c_level','vp','director','manager'))",
+        "expr": "count(distinct canonical_contact.dedupe_key) filter (where email_ok or phone_ok)",
         "source": "contact_point"
       },
       "denominator": {
-        "expr": "count(distinct canonical_company.id) / 1000.0 filter (where lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
+        "expr": "count(distinct canonical_company.id) filter (where representative_lead and lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED')) / 1000.0",
         "source": "lead"
       },
       "exclusions": [
-        "phone 的 line_type ∈ {mobile, landline} 且 90 天内验证且季度抽呼校准完成才计入 phone_ok",
-        "voip/unknown 线型、pattern_guess 号码不计入",
-        "email 的排除同 T0-001",
-        "对外承诺只能引用 T0-001（STRICT）",
-        "空分母返回 NO_DENOMINATOR，不得以 0 冒充"
+        "排除职能邮箱、catch-all、未核实邮箱及超过 180 天或晚于窗口截止日的邮箱验证",
+        "空分母标为 NO_DENOMINATOR，不以零代替",
+        "工作空间内按公司或联系人去重。禁联、制裁、用途与角色另查，不从技术可达推算许可。",
+        "电话必须 VALID 且属于 mobile 或 landline，验证时间在截止日前 90 天内，排除来源或验证方式为 pattern_guess 的号码。"
       ],
       "window": {
         "type": "snapshot",
-        "cadence": "weekly"
+        "cadence": "daily"
       },
       "strata": [
-        "country",
-        "industry",
-        "source_class",
-        "provider_key",
-        "channel",
-        "verifier",
-        "persona_role",
-        "icp_id",
         "workspace_id",
-        "week"
+        "channel"
       ],
       "ci": {
         "method": "bootstrap"
@@ -131,6 +115,12 @@
           "at": "2026-12-12",
           "breaking": true,
           "note": "R01（A06/A07）：修复 WITH 逗号与 NULL 布尔通道归类；值按每千家公司密度（×1,000，允许 >1,000）输出，置信区间改用参数化 Poisson bootstrap，补齐 verified_at <= dayEnd 上界，公司覆盖比例拆至 T0-004"
+        },
+        {
+          "version": 3,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "F：分离技术渠道与本次触达资格。技术可达不使用职级替代决策人核验，旧版本独立保留。"
         }
       ]
     },
@@ -142,29 +132,29 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-12-12",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "至少拥有 1 位满足 T0-001（STRICT 有效个人邮箱）决策人的 ICP 匹配公司占全部 ICP 匹配公司的比例（公司级覆盖率，严格落在 [0, 1]，Wilson 95% CI）；与每千家公司人数密度 T0-001 和有效个人点数 T2-011 分别命名。",
+      "definition": "具有至少一名技术可达联系人的匹配公司比例。渠道为已核实的个人邮箱。职务和触达许可独立核对，本指标不代表决策人或本次可触达人数。",
       "numerator": {
-        "expr": "count(distinct canonical_company.id) filter (where exists(strict reachable decision-maker))",
+        "expr": "count(distinct canonical_company.id) filter (where exists(technical_strict_contact))",
         "source": "contact_point"
       },
       "denominator": {
-        "expr": "count(distinct canonical_company.id) filter (where lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
+        "expr": "count(distinct canonical_company.id) filter (where representative_lead and lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
         "source": "lead"
       },
       "exclusions": [
-        "同一公司有多位可达决策人只计覆盖 1 家公司",
-        "空分母返回 NO_DENOMINATOR，不得以 0 冒充"
+        "排除职能邮箱、catch-all、未核实邮箱及超过 180 天或晚于窗口截止日的邮箱验证",
+        "空分母标为 NO_DENOMINATOR，不以零代替",
+        "工作空间内按公司或联系人去重。禁联、制裁、用途与角色另查，不从技术可达推算许可。"
       ],
       "window": {
         "type": "snapshot",
         "cadence": "daily"
       },
       "strata": [
-        "workspace_id",
-        "week"
+        "workspace_id"
       ],
       "ci": {
         "method": "wilson"
@@ -175,6 +165,12 @@
           "at": "2026-12-12",
           "breaking": false,
           "note": "R01（A07）：从 T0-001 人数密度拆出独立公司级覆盖比例，保证比例严格不越界 [0, 1]"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "F：分离技术渠道与本次触达资格。技术可达不使用职级替代决策人核验，旧版本独立保留。"
         }
       ]
     },
@@ -186,30 +182,30 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-12-12",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "至少拥有 1 位满足 T0-002（PLUS 有效个人邮箱或电话）决策人的 ICP 匹配公司占全部 ICP 匹配公司的比例（公司级覆盖率，严格落在 [0, 1]，Wilson 95% CI）；与每千家公司人数密度 T0-002 和有效个人点数 T2-011 分别命名。",
+      "definition": "具有至少一名技术可达联系人的匹配公司比例。渠道为已核实邮箱或手机、座机。职务和触达许可独立核对，本指标不代表决策人或本次可触达人数。电话尚未接入季度抽呼校准，仅为内部上界。",
       "numerator": {
-        "expr": "count(distinct canonical_company.id) filter (where exists(plus reachable decision-maker))",
+        "expr": "count(distinct canonical_company.id) filter (where exists(technical_plus_contact))",
         "source": "contact_point"
       },
       "denominator": {
-        "expr": "count(distinct canonical_company.id) filter (where lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
+        "expr": "count(distinct canonical_company.id) filter (where representative_lead and lead.fit_verdict='match' and lead.status <> 'REJECTED' and canonical_company.status in ('NEW','ENRICHED'))",
         "source": "lead"
       },
       "exclusions": [
-        "同一公司有多位可达决策人只计覆盖 1 家公司",
-        "phone 的 line_type 与抽呼校准未接入前为引擎侧上界",
-        "空分母返回 NO_DENOMINATOR，不得以 0 冒充"
+        "排除职能邮箱、catch-all、未核实邮箱及超过 180 天或晚于窗口截止日的邮箱验证",
+        "空分母标为 NO_DENOMINATOR，不以零代替",
+        "工作空间内按公司或联系人去重。禁联、制裁、用途与角色另查，不从技术可达推算许可。",
+        "电话必须 VALID 且属于 mobile 或 landline，验证时间在截止日前 90 天内，排除来源或验证方式为 pattern_guess 的号码。"
       ],
       "window": {
         "type": "snapshot",
         "cadence": "daily"
       },
       "strata": [
-        "workspace_id",
-        "week"
+        "workspace_id"
       ],
       "ci": {
         "method": "wilson"
@@ -220,6 +216,52 @@
           "at": "2026-12-12",
           "breaking": false,
           "note": "R01（A07）：从 T0-002 人数密度拆出独立公司级覆盖比例，保证比例严格不越界 [0, 1]"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "F：分离技术渠道与本次触达资格。技术可达不使用职级替代决策人核验，旧版本独立保留。"
+        }
+      ]
+    },
+    {
+      "schemaVersion": "metric-definition/v1",
+      "id": "T0-005",
+      "name": "action_reach_review",
+      "tier": "T0",
+      "unit": "count",
+      "owner": "data-eng",
+      "status": "ACTIVE",
+      "version": 1,
+      "effectiveFrom": "2026-12-17",
+      "exprStatus": "PENDING",
+      "definition": "同窗口 PLUS 技术可达联系人按暂停信号、缺角色证据、缺用途依据记录、其他待核互斥分层。无本次动作完整核验回执不报已准入人数。",
+      "numerator": {
+        "expr": "count(distinct canonical_contact.dedupe_key) group by workspace_id, review_state",
+        "source": "canonical_contact"
+      },
+      "denominator": null,
+      "exclusions": [
+        "不读取联系方式明文，不以历史许可或未发现拦截推断已获准。"
+      ],
+      "window": {
+        "type": "snapshot",
+        "cadence": "daily"
+      },
+      "strata": [
+        "workspace_id",
+        "review_state"
+      ],
+      "ci": {
+        "method": "none"
+      },
+      "changelog": [
+        {
+          "version": 1,
+          "at": "2026-12-17",
+          "breaking": false,
+          "note": "首次登记技术可达集合的本次触达待核分层。"
         }
       ]
     }

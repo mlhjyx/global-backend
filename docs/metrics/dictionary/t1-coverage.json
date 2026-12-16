@@ -375,8 +375,8 @@
       "unit": "distribution",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
       "definition": "各 disposition_code 的计数分布；分母为带 disposition_code 的记录总数（含 REJECTED 与 QUARANTINED）。2026-11-09：3,663 行有码（2,408 SCHEMA_INVALID / 868 SOURCE_POLICY_MISSING / 387 PROCESSING_KEY_DRIFT）。",
       "numerator": {
@@ -397,7 +397,8 @@
       "strata": [
         "provider_key",
         "source_class",
-        "workspace_id"
+        "workspace_id",
+        "disposition_code"
       ],
       "ci": {
         "method": "none"
@@ -408,6 +409,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": false,
+          "note": "补齐已声明的 provider_key 分层。保留原七日全量分布，每个来源的原因占比以该来源窗口内有码记录为分母。"
         }
       ]
     },

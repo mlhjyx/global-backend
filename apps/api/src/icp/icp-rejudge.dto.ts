@@ -19,13 +19,13 @@ import {
   ICP_REJUDGE_MAX_COMPANIES_DEFAULT,
   ICP_REJUDGE_MAX_COMPANIES_LIMIT,
   type IcpRejudgeHttpRequestBody,
-} from '../execution-budget/icp-rejudge-budget-request';
+} from '../icp/icp-rejudge-request';
 
 export class RejudgeIcpLeadsDto {
   @ApiProperty({
     minLength: 1,
     maxLength: 128,
-    description: '必填幂等键（每次触发生成新值，保证同 ICP 多次重判拥有独立预算账户与防重复扣账）',
+    description: '重判请求的幂等键。重试时沿用原值和请求参数，另发一次重判时使用新值。',
   })
   @IsString()
   @MinLength(1)

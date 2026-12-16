@@ -23,7 +23,7 @@ import { readSelectionMarker } from './offering-selection';
 /**
  * 零成本企业理解重算：把档案字段（industry / targetMarkets / active offerings）与
  * 尚未抽取（或 force=true）的 ready 卖家资料确定性转为 NEEDS_REVIEW Claim 草稿，
- * 并标记 seller_document.facts_extracted_at。不触发网页抓取、不调模型、不消费 Grant，
+ * 并标记 seller_document.facts_extracted_at。不触发网页抓取、不调模型，
  * 且绝不将已激活（ACTIVE）档案降级。
  */
 @Injectable()

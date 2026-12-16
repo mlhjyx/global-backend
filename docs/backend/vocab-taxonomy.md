@@ -4,21 +4,21 @@
 
 ## 编码标准与数据表
 
-模型定义见 [schema.prisma](../../packages/db/prisma/schema.prisma) 中的 `CanonicalTaxonomy` 与 `TermAlias` 两张表：
+模型定义见 [schema.prisma](../../packages/db/prisma/schema.prisma) 中的 `CanonicalTaxonomy` 与 `TermAlias` 两张表。两表以 `id` 为主键，业务唯一键为 `(kind, code)` 和 `(kind, term)`。
 
-- **国家主键**：ISO 3166-1 alpha-2（如 `DE`、`US`、`CN`），全部由种子确定性导入。
-- **行业主键**：ISIC Rev.4，地区标准（NACE、NAICS、GB/T 4754）作为对照关系（`crosswalks`）挂在 ISIC 节点下；Wikidata QID 和 OSM 标签作为下游发现标识保存，不做主键。
+- **国家编码** 使用 ISO 3166-1 alpha-2（如 `DE`、`US`、`CN`），全部由种子确定性导入。
+- **行业编码** 使用 ISIC Rev.4，地区标准（NACE、NAICS、GB/T 4754）作为对照关系（`crosswalks`）挂在 ISIC 节点下；Wikidata QID 和 OSM 标签作为下游发现标识保存，不做主键。
 - **别名表（`TermAlias`）**：按归一化词（NFC + 小写）把多语言别名映射到标准编码，来源标记为 `seed`、`llm` 或 `manual`。
 
-种子初始化入口为 [apps/api/scripts/seed-taxonomy.mjs](../../apps/api/scripts/seed-taxonomy.mjs)（结合 `world-countries` 与 [vocab.ts](../../apps/api/src/discovery/vocab.ts) 的内置别名）。平台表对 `app_user` 只读，初始化或更新种子需经数据库属主连接并按授权执行。
+种子初始化入口为 [apps/api/scripts/seed-taxonomy.mjs](../../apps/api/scripts/seed-taxonomy.mjs)。国家词来自 `world-countries`，行业和 CPV 词来自 [isic-seed.ts](../../apps/api/src/discovery/isic-seed.ts) 和 [cpv-seed.ts](../../apps/api/src/discovery/cpv-seed.ts)。平台表对 `app_user` 只读，初始化或更新种子需经数据库属主连接并按授权执行。
 
 ## 查询归一流程
 
 解析逻辑实现在 [apps/api/src/discovery/taxonomy-resolver.ts](../../apps/api/src/discovery/taxonomy-resolver.ts)：
 
-1. 先规范化输入词并查 `TermAlias`；命中直接返回规范节点（零模型调用、零出网，覆盖全部国家词和高频行业词）。
-2. 未命中且调用方允许模型回填时，调用 `taxonomy.normalize`（`prompt-v7`，持久投影 `taxonomy-code/v2`，兼容重放历史 `v1`；`primaryAttemptTimeoutMs=60s`、`timeoutMs=120s`）。每次至多读取 500 个节点并按编码排序逐行展示（CPV 仅展示官方英文名、区分 `exact only` 叶子码与可上溯前缀、在子树缺大类根节点时附欧盟法定大类英文定义，ISIC 标注制造业 C 覆盖 10-33 大类，FDA 仅展示官方英文器械名与 21 CFR 法规号），输出显式区分 `decision: "match" | "no_applicable_code"`、`match_type` 与独立判断的 `official_code`。后处理（[taxonomy-normalize-decision.ts](../../apps/api/src/ai-tasks/taxonomy-normalize-decision.ts)）按编码标准确定性核验：显式拒答与不匹配类型直接留空，FDA 仅放行精确一致的 3 字母码（禁用祖先回退），国家核验 ISO 3166-1/2 归属，ISIC/CPV/NAICS 核验 `official_code` 在候选表内存在真实前缀祖先且模型所选 `code` 确为其自身或真实祖先（CPV 另核验大类属欧盟 45 个法定大类，自选码与官方码矛盾时直接失败留空，绝不替模型换码）。核验通过且节点存在于 `CanonicalTaxonomy` 后，只有请求、执行和网关解析的模型均为当前首选，才写回 `TermAlias`，供后续确定性复用。注：FDA 提示规则针对当前平台 RA 候选码编写，未来扩充词表时需同步复核。
-3. 在发现热路径里，只有路由到了声明 `consumesResolvedTaxonomy` 的数据源（如 `wikidata`、`openstreetmap`）时才允许调用模型归一；只路由不消费词表结果的源时只查确定性别名。若单条查询的模型归一调用失败，自动回退各源内置词表继续执行，并在运行统计中记录 `taxonomyFallback` / `taxonomyModelSkipped`。
+1. 先规范化输入词并查 `TermAlias`；命中时直接查规范节点，不调用模型。实际覆盖取决于当前平台节点与别名。
+2. 未命中且调用方允许模型回填时，调用 `taxonomy.normalize`（`prompt-v7`，持久投影 `taxonomy-code/v2`，兼容重放历史 `v1`；`primaryAttemptTimeoutMs=60s`、`timeoutMs=120s`）。每次至多读取 500 个节点并按编码排序逐行展示（CPV 仅展示官方英文名、区分 `exact only` 叶子码与可上溯前缀、在子树缺大类根节点时附欧盟法定大类英文定义，ISIC 标注制造业 C 覆盖 10-33 大类，FDA 仅展示官方英文器械名与 21 CFR 法规号），输出显式区分 `decision: "match" | "no_applicable_code"`、`match_type` 与独立判断的 `official_code`。后处理（[taxonomy-normalize-decision.ts](../../apps/api/src/ai-tasks/taxonomy-normalize-decision.ts)）按编码标准确定性核验：显式拒答与不匹配类型直接留空，FDA 仅放行精确一致的 3 字母码（禁用祖先回退），国家核验 ISO 3166-1/2 归属，ISIC/CPV/NAICS 核验 `official_code` 在候选表内存在真实前缀祖先且模型所选 `code` 确为其自身或真实祖先（CPV 另核验大类属欧盟 45 个法定大类，自选码与官方码矛盾时直接失败留空，绝不替模型换码）。核验通过且节点存在于 `CanonicalTaxonomy` 后，只有请求、执行和网关解析的模型均为当前首选，才写回 `TermAlias`，供后续确定性复用。注：FDA 提示规则最初针对 RA 候选码编写，当前种子也有 EN 专科的 QQE。扩充词表时需同步复核。
+3. 在发现热路径里，只有路由到了声明 `consumesResolvedTaxonomy` 的数据源（如 `wikidata`、`openstreetmap`）时才允许调用模型归一；只路由不消费词表结果的源时只查确定性别名。归一调用被判定丢失时，保留已解析项，其余回退到来源词表并记 `taxonomyFallback`。限流和网关拒连会进入重试处理。有待解析词但没有消费方时记 `taxonomyModelSkipped`。
 
 ## FDA 产品精修与专科检索
 
@@ -40,13 +40,13 @@ SAM.gov 意图源按 ICP 行业的 `crosswalks.naics` 锚定子树，再把产�
 - 行业词能经确定性别名落到 NAICS 子树，且子树内有平台节点。
 - 精修产品没有命中平台别名。
 
-**精修产品只认一个。** 有服务端冻结的产品范围时（`product_scope`，或历史的 `confirmed_products` / 已选产品），只认其中的确认产品。`companyAttributes.product` 不参与：三层 ICP 里它是含同义词的数组，并且可以经 PATCH 修改。确认产品多于一个时拒绝精修，并在计划里写明原因。没有冻结范围的历史 ICP 才使用 `companyAttributes.product`，且只接受单个非空字符串，或只含一个字符串的数组。产品范围版本无法识别、类型不符、数组里有多个产品时一律拒绝，数组和对象不会被拼接或强转成字符串。
+**精修产品只认一个。** 有服务端冻结的产品范围时（`product_scope`，或历史的 `confirmed_products` / 已选产品），只认其中的确认产品。`companyAttributes.product` 不参与：三层 ICP 里它是含同义词的数组，并且可以经 PATCH 修改。确认产品多于一个时拒绝精修，并在计划里写明原因。没有冻结范围的历史 ICP 才使用 `companyAttributes.product`，可传非空字符串或全为字符串的数组。数组先去除空白项，再按归一化词去重，必须恰好剩一个有效产品。范围版本未知、类型不符或有多个不同产品时拒绝。
 
 行业词只走确定性别名，不会顺带触发 `taxonomy.normalize` 等其他任务。模型使用 [NAICS 2022 制造业对照投影](../../apps/api/src/discovery/naics-2022-reference.ts)：部门 31–33 的 63 个四位行业组（其他制造行业作为竞争分类），以及 332、333、334、3391 下的 99 个六位细类。代码与英文标题取自美国人口普查局 [2022 NAICS Structure](https://www.census.gov/naics/2022NAICS/2022_NAICS_Structure.xlsx)。模型选出原始码后，取它在子树内的**最长现存平台祖先**（按祖先精确查 `canonical_taxonomy`）。原始码不在码表、子树内没有祖先或模型返回 null 时结果为空，不回退行业大类。
 
 ### 去重与费用
 
-当前租户通路的模型调用走工作空间预算旁路，不产生持久回执，也没有 Domain ACK 与 `maxCostCents` 拦截。`attemptId` 也不会让模型结果重放；同一 `attemptId` 重试时，规划本身会另建一份计划，这是原有行为。
+规划请求将 `attemptId` 用作运行标识。重新生成可能创建新的草稿。精修复用按下述账本的请求摘要判断。当前普通空间调用走工作空间预算旁路，任务声明的成本上限和持久投影不能单独证明本次产生了扣费或消费回执。
 
 精修的去重使用本空间的 `execution_operation` 操作账本（RLS，`producer=taxonomy.refine_naics`，subject 为 ICP，attempt 由请求摘要派生）：
 
@@ -54,7 +54,7 @@ SAM.gov 意图源按 ICP 行业的 `crosswalks.naics` 锚定子树，再把产�
 - 在途（10 分钟内）的同一请求不再发起。并发请求由唯一键保证只有一个能发起，其余计划写明“正在进行”。
 - 在途超过 10 分钟视为中断，记为 `UNKNOWN` 后可再试。失败或结果不明累计 3 次后不再自动调用。
 
-付费结果先写入账本，再单独写计划。所以计划写入失败、被抢先确认或 ICP 被改时，结果都不会丢，下一份计划可以直接复用。
+先将结果写入账本，再更新草稿。只有本次仍在途且成功更新一行才能附上派生码。若超时后已有新尝试接管，旧响应只附失败说明。账本已成功提交后，即使草稿更新失败或画像已变，新计划仍可按相同请求复用原始码，并按当前词表重新映射。
 
 ### 计划里的记录
 

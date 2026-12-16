@@ -1,3 +1,6 @@
+import { buyerRoleStatus } from '../discovery/buyer-role-scope';
+import { fallbackSourcePolicyDomain } from '../discovery/source-policy-scope';
+import { publicSourceActive } from '../discovery/public-source-policy';
 import { Prisma } from '@prisma/client';
 
 /**
@@ -21,6 +24,7 @@ export function judgedLeadWhereFilter(includeUnjudged?: boolean): { fitVerdict?:
 }
 
 export function buildLeadListWhere(opts: {
+  readonly buyerRoleStatus?: 'unknown' | 'other';
   readonly icpId?: string;
   readonly queue?: string;
   readonly status?: string;
@@ -28,6 +32,7 @@ export function buildLeadListWhere(opts: {
 }): Prisma.LeadWhereInput {
   return {
     ...(opts.icpId ? { icpId: opts.icpId } : {}),
+    ...(opts.buyerRoleStatus ? { scoreDetail: { path: ['buyerRoleStatus'], equals: opts.buyerRoleStatus } } : {}),
     ...(opts.queue ? { queue: opts.queue } : {}),
     ...(opts.status ? { status: opts.status as never } : {}),
     AND: representativeLeadWhere(),
@@ -80,6 +85,44 @@ export function duplicateBuyerWhere(): Prisma.LeadWhereInput {
 }
 
 // A fit refresh outside streaming owns the judgment, not the group's identity.
+// Rejudge has no new buyer page. Only carry a bound, still usable observation from this lead.
+async function retainedRoleEvidence(
+  tx: Prisma.TransactionClient, workspaceId: string, icpId: string, companyId: string, fields: Prisma.JsonObject,
+) {
+  const proof = fields.buyerRoleEvidence;
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof) ||
+      typeof proof.sourceUrl !== 'string' || typeof proof.observedAt !== 'string') return;
+  const icp = await tx.icpDefinition.findFirst({ where: { workspaceId, id: icpId }, select: { companyAttributes: true } });
+  const company = await tx.canonicalCompany.findFirst({ where: { workspaceId, id: companyId }, select: { domain: true } });
+  if (!icp || !company?.domain) return;
+  const status = buyerRoleStatus(icp.companyAttributes, { workspaceId, icpId, companyId, domain: company.domain }, fields);
+  if (status !== 'matched' && status !== 'other') return;
+
+  const site = new URL(proof.sourceUrl);
+  const apex = site.hostname.replace(/^www\./u, '');
+  const fallback = fallbackSourcePolicyDomain('public_web', site.hostname, apex, company.domain);
+  const policies = await tx.sourcePolicy.findMany({
+    where: { domain: { in: [apex, 'www.' + apex, ...(fallback ? [fallback] : [])] } },
+    select: { domain: true, reviewStatus: true, accessMode: true, termsStatus: true, allowedPurpose: true,
+      allowedPaths: true, disallowedPaths: true, retentionDays: true },
+  });
+  const specific = policies.filter(row => row.domain !== fallback);
+  const applicable = specific.length ? specific : policies;
+  const age = Date.now() - Date.parse(proof.observedAt);
+  const paths = (value: Prisma.JsonValue) => value === null ? [] :
+    Array.isArray(value) && value.every(v => typeof v === 'string' && v.startsWith('/')) ? value as string[] : null;
+  if (age < 0 || !applicable.length || !applicable.every(row => {
+    const allow = paths(row.allowedPaths);
+    const deny = paths(row.disallowedPaths);
+    return age < row.retentionDays * 86_400_000 && publicSourceActive(row.reviewStatus, row.accessMode) &&
+      row.termsStatus !== 'REVIEWED_RESTRICTED' && (row.accessMode === 'crawl' || row.allowedPurpose === null ||
+        (Array.isArray(row.allowedPurpose) && row.allowedPurpose.includes('discovery'))) &&
+      allow && deny && (!allow.length || allow.some(path => site.pathname.startsWith(path))) &&
+      !deny.some(path => site.pathname.startsWith(path));
+  })) return;
+  return proof;
+}
+
 // Read under lock so an in-flight rejudge cannot undo a later representative decision.
 export async function lockBuyerProjection(
   tx: Prisma.TransactionClient, workspaceId: string, icpId: string, companyId: string,
@@ -91,9 +134,11 @@ export async function lockBuyerProjection(
   `;
   const reasons = lead?.reasons;
   const fields = reasons && typeof reasons === 'object' && !Array.isArray(reasons) ? reasons : {};
+  const buyerRoleEvidence = await retainedRoleEvidence(tx, workspaceId, icpId, companyId, fields);
   return {
     duplicate: isDuplicateBuyer(reasons, lead?.status),
     metadata: {
+      ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
       ...(typeof fields.buyerRunId === 'string' ? { buyerRunId: fields.buyerRunId } : {}),
       ...(fields.buyerRepresentative ? { buyerRepresentative: fields.buyerRepresentative } : {}),
     },

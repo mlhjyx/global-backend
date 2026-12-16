@@ -965,6 +965,11 @@ async function verifyExistingBundle(nowMs: number): Promise<void> {
     readFile(PATHS.crawl4aiSha256, 'utf8'),
   ]);
   const meta = JSON.parse(apiMetaRaw) as CcadbMeta;
+  const notices = await Promise.all([PATHS.apiNotice, PATHS.crawl4aiNotice].map(path => readFile(path, 'utf8')));
+  if (notices.some(text => text !== renderNoticeMarkdown(meta))) throw new Error('CCADB notices do not match metadata');
+  const snapshot = Date.parse(meta.snapshotDateUtc);
+  if (!Number.isFinite(snapshot)) throw new Error('CCADB snapshot date missing');
+  if (nowMs - snapshot > 30 * 86400_000) console.warn('::warning::CCADB snapshot is over 30 days old');
   const actualBundleSha = sha256Hex(apiPem);
   const actualAiaSha = sha256Hex(apiAiaRaw);
   if (actualBundleSha !== meta.bundleSha256) {

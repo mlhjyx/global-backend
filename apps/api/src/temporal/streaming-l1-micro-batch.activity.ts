@@ -13,6 +13,7 @@ import type { Tier2CompanyContext } from '../adapters/crawl-tier2-fallback';
 import {
   preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, marketPageEvidence, websiteProductFacts,
 } from '../discovery/streaming/buyer-qualification';
+import { collectBuyerRoleEvidence } from '../discovery/buyer-role-scope';
 import { normalizeCompanyName } from '../discovery/identity';
 import { groupCheckHints } from '../discovery/streaming/buyer-group';
 import { hasPeerDomainExclusion } from '../discovery/streaming/fit-v3';
@@ -892,7 +893,13 @@ export async function processStreamingL1MicroBatchHelper(
         sharedFactHit: prep.sharedFactHit,
         cooldownFlagged: prep.cooldownFlagged,
       };
-      const fitReasons = { ...fit.fitReasons, buyerRunId: args.runId };
+      const buyerRoleEvidence = collectBuyerRoleEvidence(icpAttrs, {
+        workspaceId: args.workspaceId, icpId: args.icpId, runId: args.runId,
+        companyId: prep.company.id, domain: prep.effectiveDomain ?? null,
+      }, prep.candidate);
+      const fitReasons = {
+        ...fit.fitReasons, buyerRunId: args.runId, ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
+      };
       const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
         companyDone, distributorIcp, () => upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons }));
       // The scoring transaction locks leads before taking the event sequence lock.

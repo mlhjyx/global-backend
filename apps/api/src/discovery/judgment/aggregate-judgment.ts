@@ -35,6 +35,7 @@ export const JUDGMENT_REASON_CODES = [
   'WEIGHTED_NOT_FIT',
   'EVIDENCE_GATE_UNKNOWN',
   'BORDERLINE_UNKNOWN',
+  'CRITERION_CONFLICT_UNKNOWN',
   'SCORE_MISSING',
   'NO_APPLICABLE_CRITERIA',
   'PROMPT_INJECTION_DETECTED',
@@ -46,6 +47,8 @@ const FIT_MIN_WEIGHTED = 7.0;
 const NOT_FIT_MAX_WEIGHTED = 3.5;
 const FIT_MIN_CRITERION_SCORE = 5;
 const HARD_FAIL_MAX_SCORE = 2;
+const PASS_CONFLICT_MAX_SCORE = Math.floor(NOT_FIT_MAX_WEIGHTED);
+const WEAK_CONFLICT_MIN_SCORE = 8;
 const HARD_FAIL_CRITERIA: readonly CriterionId[] = ['C1_MATERIAL', 'C2_ROLE'];
 
 export interface AggregateJudgmentInput {
@@ -57,6 +60,8 @@ export interface AggregateJudgmentInput {
 
 export interface CriterionAggregation {
   applicable: boolean;
+  /** 单项内 applicable / effectiveLabel / score 自相矛盾时置 true（统一转待核 UNKNOWN）。 */
+  conflict: boolean;
   /** R0/R2 之后的生效 label（不覆盖模型原始输出，仅聚合视角）。 */
   effectiveLabel: 'fail' | 'not_applicable' | 'pass' | 'unclear' | 'weak';
   flags: string[];
@@ -70,6 +75,7 @@ export interface CriterionAggregation {
 export interface AggregationResult {
   criteria: CriterionAggregation[];
   gates: {
+    conflict: CriterionId[];
     evidenceGate: boolean;
     hardFail: boolean;
     injection: CriterionId[];
@@ -78,6 +84,30 @@ export interface AggregationResult {
   scoreWeighted: null | number;
   verdict: JudgmentVerdict;
   version: typeof AGGREGATION_VERSION;
+}
+
+/**
+ * 识别适用分项内部的结构化自相矛盾（严格对齐 fit-rubric 现有档位，不开新业务门槛）：
+ *  - applicable=true 且 label=not_applicable；
+ *  - label=fail 却给出 >=5 的通过档分数；
+ *  - label=pass 却给出 <=3 的不匹配档分数；
+ *  - label=weak 却给出 <=2（硬失败档）或 >=8（明确通过档）分数。
+ * 注：已因 R0 注入或 R2 缺证归为 unclear 的分项不在此列，保留原有缺证/注入原因码。
+ */
+function hasCriterionConflict(
+  applicable: boolean,
+  effectiveLabel: CriterionAggregation['effectiveLabel'],
+  score: null | number,
+): boolean {
+  if (!applicable || effectiveLabel === 'unclear') return false;
+  if (effectiveLabel === 'not_applicable') return true;
+  if (score === null) return false;
+  if (effectiveLabel === 'fail') return score >= FIT_MIN_CRITERION_SCORE;
+  if (effectiveLabel === 'pass') return score <= PASS_CONFLICT_MAX_SCORE;
+  if (effectiveLabel === 'weak') {
+    return score <= HARD_FAIL_MAX_SCORE || score >= WEAK_CONFLICT_MIN_SCORE;
+  }
+  return false;
 }
 
 function weightFor(id: CriterionId): number {
@@ -131,6 +161,7 @@ export function aggregateJudgment(
 
   const reasons: JudgmentReasonCode[] = [];
   const injection: CriterionId[] = [];
+  const conflict: CriterionId[] = [];
   const criteria: CriterionAggregation[] = [];
   let evidenceGate = false;
   let hardFail = false;
@@ -160,7 +191,11 @@ export function aggregateJudgment(
       effectiveLabel = 'unclear';
     }
 
+    const criterionConflict = hasCriterionConflict(applicable, effectiveLabel, criterion.score);
+    if (criterionConflict) conflict.push(id);
+
     const criterionHardFail =
+      !criterionConflict &&
       applicable &&
       effectiveLabel !== 'unclear' &&
       effectiveLabel !== 'not_applicable' &&
@@ -173,12 +208,33 @@ export function aggregateJudgment(
     criteria.push({
       id,
       applicable,
+      conflict: criterionConflict,
       effectiveLabel,
       score: criterion.score,
       weight: null,
       flags: [...validation.flags],
       hardFail: criterionHardFail,
     });
+  }
+
+  for (const criterion of criteria) {
+    if (criterion.applicable && criterion.effectiveLabel === 'unclear') {
+      evidenceGate = true;
+    }
+  }
+
+  // 分项结构化冲突先于自动推荐与自动淘汰：统一落入 UNKNOWN 待核，保留原始分项与证据。
+  if (conflict.length > 0) {
+    pushReason(reasons, 'CRITERION_CONFLICT_UNKNOWN');
+    if (evidenceGate) pushReason(reasons, 'EVIDENCE_GATE_UNKNOWN');
+    return {
+      version: AGGREGATION_VERSION,
+      verdict: 'UNKNOWN',
+      scoreWeighted: null,
+      gates: { hardFail: false, evidenceGate, injection, conflict },
+      reasonCodes: reasons,
+      criteria,
+    };
   }
 
   // R1 先于 R2：竞品硬失败不被证据缺口或高加权分救回。
@@ -188,25 +244,20 @@ export function aggregateJudgment(
       version: AGGREGATION_VERSION,
       verdict: 'NOT_FIT',
       scoreWeighted: null,
-      gates: { hardFail, evidenceGate: false, injection },
+      gates: { hardFail, evidenceGate: false, injection, conflict },
       reasonCodes: reasons,
       criteria,
     };
   }
 
   // R2 证据门：任何 applicable criterion unclear（含无有效证据）→ UNKNOWN。
-  for (const criterion of criteria) {
-    if (criterion.applicable && criterion.effectiveLabel === 'unclear') {
-      evidenceGate = true;
-    }
-  }
   if (evidenceGate) {
     pushReason(reasons, 'EVIDENCE_GATE_UNKNOWN');
     return {
       version: AGGREGATION_VERSION,
       verdict: 'UNKNOWN',
       scoreWeighted: null,
-      gates: { hardFail: false, evidenceGate, injection },
+      gates: { hardFail: false, evidenceGate, injection, conflict },
       reasonCodes: reasons,
       criteria,
     };
@@ -220,7 +271,7 @@ export function aggregateJudgment(
       version: AGGREGATION_VERSION,
       verdict: 'UNKNOWN',
       scoreWeighted: null,
-      gates: { hardFail: false, evidenceGate: false, injection },
+      gates: { hardFail: false, evidenceGate: false, injection, conflict },
       reasonCodes: reasons,
       criteria,
     };
@@ -231,7 +282,7 @@ export function aggregateJudgment(
       version: AGGREGATION_VERSION,
       verdict: 'UNKNOWN',
       scoreWeighted: null,
-      gates: { hardFail: false, evidenceGate: false, injection },
+      gates: { hardFail: false, evidenceGate: false, injection, conflict },
       reasonCodes: reasons,
       criteria,
     };
@@ -268,7 +319,7 @@ export function aggregateJudgment(
     version: AGGREGATION_VERSION,
     verdict,
     scoreWeighted: weighted,
-    gates: { hardFail: false, evidenceGate: false, injection },
+    gates: { hardFail: false, evidenceGate: false, injection, conflict },
     reasonCodes: reasons,
     criteria,
   };

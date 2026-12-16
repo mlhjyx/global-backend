@@ -76,7 +76,7 @@
       "type": "array",
       "minItems": 1,
       "items": {
-        "enum": ["country", "industry", "employee_band", "source_class", "provider_key", "channel", "verifier", "persona_role", "icp_id", "workspace_id", "week", "frame_key", "task", "field"]
+        "enum": ["country", "industry", "employee_band", "source_class", "provider_key", "channel", "verifier", "persona_role", "icp_id", "workspace_id", "week", "frame_key", "task", "field", "review_state", "disposition_code"]
       }
     },
     "ci": {

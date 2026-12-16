@@ -2,13 +2,7 @@
 
 本包集中存放引擎与外部消费方（主要是 `gain-saas`）之间的机器合同：REST 接口以代码自动导出的 [openapi/openapi.json](openapi/openapi.json) 为唯一真值，领域事件以 [events/](events/) 下的 JSON Schema 为准。具体业务调用顺序见 [SaaS 接入指南](INTEGRATION.md)。
 
-## 目录内容
-
-- `openapi/openapi.json`：由 NestJS 控制器和 DTO 自动导出的 REST 契约，不要手工编辑。
-- `events/envelope.schema.json`：对外领域事件的统一信封 Schema（字段全 snake_case）。
-- `events/payloads/`：各事件类型的 payload Schema（如 `lead-qualified.v2.schema.json` 与兼容保留的 `lead-qualified.v1.schema.json`）。
-- `events/WEBHOOK.md`：可选 Webhook 推送的 HMAC 验签与重试规范。
-- `src/generated/api.ts`：从 `openapi.json` 生成的 TypeScript 类型定义。
+事件消费先看[信封](events/envelope.schema.json)和[各版本载荷](events/payloads/)。可选推送另见 [Webhook 规范](events/WEBHOOK.md)。
 
 ## 浏览接口与生成类型
 
@@ -23,27 +17,12 @@ pnpm contracts:gen     # 从 openapi/openapi.json 生成 src/generated/api.ts
 ## 通用接口约定
 
 - **基础路径与认证**：用户接口统一挂载在 `/api/v1`，携带 `Authorization: Bearer <token>`。令牌由 SaaS 签发，引擎通过 JWKS 验签并解出用户、工作空间和角色，接口不信任前端传入的租户参数。服务间接口使用各自声明的服务令牌或机器凭证。
-- **统一响应信封**：
-  - 单资源、命令响应或无分页小集合：`{ "data": ... }`
-  - 游标分页列表（`?limit=&cursor=`）：`{ "data": [...], "page": { "next_cursor": "...|null", "has_more": true|false } }`
-  - 错误响应：`{ "error": { "code": "MACHINE_CODE", "message": "...", "details": {} } }`
-  - 例外：`/api/v1/health*` 健康探针与 CSV 导出接口不套 `{ data }` 信封。
-- **字段与基础类型**：协议信封键和事件信封字段使用 snake_case，REST 资源 DTO 字段使用 camelCase。ID 为 UUID，时间为 UTC ISO-8601。
+- **响应格式**见 [OpenAPI](openapi/openapi.json) 和生成类型。健康探针与 CSV 不使用普通资源信封。跨端对接时区分使用 snake_case 的信封键和 camelCase 的资源字段。
 - **并发与幂等**：可变资源带 `version`，更新时可传 `expectedVersion`，冲突返回 `409 VERSION_CONFLICT`；只有在 OpenAPI 中显式声明了 `Idempotency-Key` 请求头的端点才支持幂等键。
 
 ### 常见错误码
 
-消费端按 HTTP 状态码和 `error.code` 做分支处理（`message` 仅供排查阅读）：
-
-| HTTP | 常见 `code` | 说明 |
-| --- | --- | --- |
-| 400 | `VALIDATION_ERROR` | 请求参数或游标格式不合法 |
-| 401 | `UNAUTHORIZED` | 未携带有效令牌、令牌过期或校验失败 |
-| 403 | `FORBIDDEN` | 缺少所需权限范围或被策略拒绝 |
-| 404 | `NOT_FOUND` | 资源不存在或不属于当前工作空间 |
-| 409 | `INVALID_STATE` / `VERSION_CONFLICT` / `SUPPRESSED` | 状态不满足前置条件、版本冲突或对象已禁联 |
-| 502 | `MODEL_UPSTREAM_UNUSABLE` | 模型上游返回不可用结果（截断、过滤、上游 429/5xx 等），原因码见 `details.reasonCode` |
-| 503 | 各功能的 `*_UNAVAILABLE`（如 `OUTREACH_DNC_WRITER_UNAVAILABLE`）、`RUNTIME_ADMISSION_CLOSED` | 依赖服务或运行准入暂不可用，稍后重试 |
+消费端依据 HTTP 状态及 `error.code` 分支，保留 `message` 用于排查。遇到 409 先区分版本冲突、对象状态和禁联。上游结果不可用时检查 `details.reasonCode`。故障恢复前先确认上次请求是否已经生效。
 
 ## 变更与兼容性检查
 

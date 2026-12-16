@@ -1,3 +1,4 @@
+import { isScopeUuid } from '../execution-limits/task-call-scope';
 import { reviewImageContact } from './image-contact-review';
 import { assertCurrentIcpProducts } from '../icp/live-product-scope';
 import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
@@ -9,7 +10,7 @@ import { readStreamingRunProgress } from './streaming/streaming-progress';
 import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
-import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
+import { discoveryExecutionDigest, prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
 import { resolveDiscoveryCrawlProfile } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
@@ -24,9 +25,9 @@ import {
   emailDerivedNamePendingContactIdsFromEvidence,
   loadEmailDerivedNamePendingContactIds,
 } from './contact-name-review';
-import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { DiscoveryProviderRegistry } from './provider.registry';
@@ -71,23 +72,19 @@ import { companyMayUseExternalProcessing, contactMayUseExternalProcessing } from
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import { TemporalClient } from '../temporal/temporal.client';
 import { DISCOVERY_STREAMING_WORKFLOW } from '../temporal/understanding.constants';
-import { type BudgetStore, TOOL_BUDGET_STORE, UnavailableBudgetStore } from '../tools/budget-store';
 import {
   assertProductDiscoveryProvenance,
   isSyntheticDiscoveryProvenance,
 } from './evidence-license';
 import { collectProductReadPage } from './product-read-pagination';
 import {
-  ExecutionBudgetAuthorityService,
-  assertFreshExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-authority.service';
-import {
-  discoverContactsExecutionBudgetRequestScope,
-  guessEmailsExecutionBudgetRequestScope,
-  verifyContactPointExecutionBudgetRequestScope,
+  operationKey,
+  discoverContactsIdentity,
+  guessEmailsIdentity,
+  verifyContactPointIdentity,
   type GuessEmailsHttpRequestBody,
   type VerifyContactPointHttpRequestBody,
-} from '../execution-budget/execution-budget-request-scope';
+} from '../execution-limits/operation-identity';
 import {
   ExecutionControlError,
   isExecutionControlError,
@@ -96,22 +93,31 @@ import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ac
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_VERSION } from './discovery-company-materialization-ctx';
 
+// Stored plans predate typed filters. Never copy credentials into replay snapshots.
+function snapshotFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(snapshotFields);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !/^(?:apiKey|secret|clientSecret|token|accessToken|refreshToken|authorization|password|privateKey)$/i.test(key.replace(/[_-]/g, '')))
+    .map(([key, child]) => [key, snapshotFields(child)]));
+}
+
+function assertContactWorkspace(workspaceId: string) {
+  if (!isScopeUuid(workspaceId)) throw new ForbiddenException({
+    error: { code: 'FORBIDDEN', message: 'invalid workspace' },
+  });
+}
+
 @Injectable()
 export class DiscoveryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly providers: DiscoveryProviderRegistry,
-    private readonly authority: ExecutionBudgetAuthorityService,
-    @Optional() @Inject(TOOL_BUDGET_STORE) private readonly budgetStore?: BudgetStore,
     @Optional() private readonly temporal?: TemporalClient,
   ) {}
 
   getV3PlanContext(ctx: RequestContext, planId: string) {
     return getDiscoveryV3PlanContext(this.prisma, ctx.workspaceId, planId);
-  }
-
-  private budgets(): BudgetStore {
-    return this.budgetStore ?? new UnavailableBudgetStore('DiscoveryService requires an authoritative BudgetStore');
   }
 
   /** Record the attempt and its command in the same tenant transaction. */
@@ -123,11 +129,9 @@ export class DiscoveryService {
     manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
   ) {
     const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId.toLowerCase(), attemptId, manufacturerNetworkRevision, taskRef);
-    const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
-    const requestSha256 = createHash('sha256').update(JSON.stringify([
-      ctx.workspaceId, ctx.userId, planId, attemptKey ?? null,
-      taskRef?.taskId ?? null, taskRef?.taskRunId ?? null, executeBody?.manufacturerNetworkRevision ?? null,
-    ])).digest('hex');
+    const { attemptKey, requestSha256 } = discoveryExecutionDigest(
+      ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, executeBody?.manufacturerNetworkRevision,
+    );
 
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await tx.$queryRaw`
@@ -200,7 +204,7 @@ export class DiscoveryService {
         executionRequestSha256: requestSha256,
         executionRequestedBy: ctx.userId,
         executionExpiresAt: expiresAt,
-        executionPlanQueries: executionQueries as unknown as Prisma.InputJsonArray,
+        executionPlanQueries: snapshotFields(executionQueries) as Prisma.InputJsonArray,
         ...(taskRef ? { taskRef } : {}),
       } });
       await tx.outboxEvent.create({ data: {
@@ -458,7 +462,6 @@ export class DiscoveryService {
     ctx: RequestContext,
     companyId: string,
     opts?: { lawfulBasis?: LawfulBasis; attemptId?: string; leadId?: string },
-    compactJws?: string,
   ) {
     if (!isValidLawfulBasis(opts?.lawfulBasis)) {
       throw new ForbiddenException({
@@ -473,24 +476,20 @@ export class DiscoveryService {
       ctx.userId,
       new Date().toISOString(),
     );
-    const binding = await this.authority.consumeWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: discoverContactsExecutionBudgetRequestScope(companyId, {
-        attemptId: opts.attemptId,
-        leadId: opts.leadId,
-      }),
+    assertContactWorkspace(ctx.workspaceId);
+    const operation = discoverContactsIdentity(companyId, {
+      attemptId: opts.attemptId,
+      leadId: opts.leadId,
     });
-    assertFreshExecutionBudgetBinding(binding);
     const runPersonModelBudget = createRunPersonContactModelBudget();
     return discoverContactsCore(
-      { prisma: this.prisma, providers: this.providers, budgetStore: this.budgets() },
+      { prisma: this.prisma, providers: this.providers },
       {
         workspaceId: ctx.workspaceId,
         companyId,
         leadId: opts.leadId,
         lawfulBasis: recordedBasis,
-        binding,
+        operationId: operationKey(operation),
         runPersonModelBudget,
         audit: {
           actorId: ctx.userId,
@@ -519,21 +518,16 @@ export class DiscoveryService {
       maxContacts?: number;
       maxProbe?: number;
     },
-    compactJws?: string,
     publicRequestBody?: GuessEmailsHttpRequestBody,
   ) {
-    // Controller DTO 不是唯一入口：内部调用也必须在 grant、DB 或 SMTP 之前接受同一上界。
+    // Controller DTO 不是唯一入口：内部调用也必须在 DB 或 SMTP 之前接受同一上界。
     assertEmailGuessContactBound(opts?.maxContacts);
     assertEmailProbeBound(opts?.maxProbe);
-    const binding = await this.authority.consumeWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: guessEmailsExecutionBudgetRequestScope(
-        companyId,
-        publicRequestBody,
-      ),
-    });
-    assertFreshExecutionBudgetBinding(binding);
+    assertContactWorkspace(ctx.workspaceId);
+    const operation = guessEmailsIdentity(
+      companyId,
+      publicRequestBody,
+    );
     const loaded = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const company = await tx.canonicalCompany.findUnique({
         where: { id: companyId },
@@ -610,17 +604,11 @@ export class DiscoveryService {
       result: GuessResult;
       durableReceipts: DurableExecutionReceipt[];
     }[] = [];
-    const accountKey = binding.accountKey;
-    const budgets = this.budgets();
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey,
-    });
+    const operationId = operationKey(operation);
     for (const c of targets) {
         const authorized = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
           contactMayUseExternalProcessing(tx, {
-            workspaceId: binding.scopeKey,
+            workspaceId: ctx.workspaceId,
             contactId: c.contactId,
           }),
         );
@@ -643,7 +631,7 @@ export class DiscoveryService {
           { fullName: c.fullName, domain, knownSamples },
           {
             workspaceId: ctx.workspaceId,
-            runId: accountKey,
+            runId: operationId,
             lawfulBasis: opts?.lawfulBasis,
             allowPersonalWithoutBasis: opts?.allowPersonalWithoutBasis,
             actor: ctx.userId,
@@ -756,18 +744,13 @@ export class DiscoveryService {
     ctx: RequestContext,
     pointId: string,
     opts?: { lawfulBasis?: LawfulBasis; allowPersonalWithoutBasis?: boolean },
-    compactJws?: string,
     publicRequestBody?: VerifyContactPointHttpRequestBody,
   ) {
-    const binding = await this.authority.consumeWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: verifyContactPointExecutionBudgetRequestScope(
-        pointId,
-        publicRequestBody,
-      ),
-    });
-    assertFreshExecutionBudgetBinding(binding);
+    assertContactWorkspace(ctx.workspaceId);
+    const operation = verifyContactPointIdentity(
+      pointId,
+      publicRequestBody,
+    );
     // 短事务①：载入 point + 分级 + 禁联命中 + 选定验证器。**不**在事务内做网络验证——邮箱验证可能经
     // ToolBroker 走 SMTP 出网（含限流等待 + 最长 8s 探测），持 DB 连接跨这段会拖垮连接池/触发事务超时。
     const loaded = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -893,7 +876,7 @@ export class DiscoveryService {
       assertProductDiscoveryProvenance({ providerKey: loaded.adapter.key });
       const verifyCtx: EmailVerifyContext = {
         workspaceId: ctx.workspaceId,
-        runId: binding.accountKey,
+        runId: operationKey(operation),
         kind: loaded.kind,
         lawfulBasis: recordedBasis,
         allowPersonalWithoutBasis: opts?.allowPersonalWithoutBasis,
@@ -908,13 +891,6 @@ export class DiscoveryService {
           ),
         onDurableReceipt: captureSmtpReceipt,
       };
-      const accountKey = binding.accountKey;
-      const budgets = this.budgets();
-      await budgets.attestAuthorized({
-        authorityId: binding.authorityId,
-        scopeKey: binding.scopeKey,
-        accountKey,
-      });
       verdict = await loaded.adapter.verifyEmail(loaded.pointValue, verifyCtx);
       providerKey = loaded.adapter.key;
     }
@@ -1038,7 +1014,7 @@ export class DiscoveryService {
         requestHash: buildVerificationRequestHash(
           pointId,
           committedProviderKey,
-          `${binding.requestSha256}|${attemptedAt.toISOString()}`,
+          `${operation.requestSha256}|${attemptedAt.toISOString()}`,
         ),
       });
       const updated = await setEmailPointState(transaction, {

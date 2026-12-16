@@ -183,7 +183,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Metrics', '度量：指标字典目录、观测与日/周聚合（只读，ch01）')
     .addTag('Outreach', '受控邮件触达：DNC 预检、平台级抑制与联系人可触达性查询（含服务令牌端点）')
     .addTag('Events', '事件投递账本与确认回执')
-    .addTag('ExecutionBudget', '平台内部执行预算包络（服务间调用，普通前端不调用）')
     .addTag('Campaign', 'Campaign 控制面内部入口（服务间调用，普通前端不调用）')
     .addTag('PlatformAuthority', '平台权威通道（服务间调用，普通前端不调用）')
     .addTag('Workspace', '工作空间同步与存储/实体用量全景')
@@ -207,7 +206,7 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     'x-tagGroups': [
       { name: '获客主链路', tags: ['Companies', 'Claims', 'Market Candidates', 'ICP', 'Discovery', 'Leads'] },
       { name: '运营与合规', tags: ['Reports', 'Metrics', 'Events', 'Skills', 'Packs', 'Agents'] },
-      { name: '平台间通道', tags: ['ExecutionBudget', 'PlatformAuthority', 'Campaign'] },
+      { name: '平台间通道', tags: ['PlatformAuthority', 'Campaign'] },
       { name: '系统', tags: ['Workspace', 'System'] },
     ],
   });

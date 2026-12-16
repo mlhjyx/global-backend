@@ -119,7 +119,8 @@ export async function writeDiscoveryProviderResults(
     const supplementalRecordIndexes = new Set<number>();
     for (const item of observations) {
       if (item.requestSource !== 'supplementary') continue;
-      const domain = canonicalDomain(item.domain);
+      const linkedDomain = item.recordIndex === undefined ? undefined : result.records[item.recordIndex]?.domain;
+      const domain = canonicalDomain(item.domain ?? linkedDomain);
       if (domain) supplementalDomains.add(domain);
       if (item.recordIndex !== undefined) supplementalRecordIndexes.add(item.recordIndex);
     }
@@ -136,14 +137,17 @@ export async function writeDiscoveryProviderResults(
         captureStage: result.resultCapture?.stage ?? 'ADAPTER_RECORDS',
         itemCount: observations.length,
         capturedAt,
-        // The governed Places source already has a one-day upper bound.
+        // This is the lifetime of our count, not permission to copy provider fields.
         expiresAt: new Date(expiry),
       },
       skipDuplicates: true,
     });
     if (!parent.count && directoryEvidence) throw new Error('DIRECTORY_RESULT_CAPTURE_DUPLICATE');
-    if (!parent.count || !observations.length) continue;
-    const items: Prisma.DiscoveryProviderResultItemCreateManyInput[] = observations.slice(0, MAX_CAPTURE_ITEMS).map((item, index) => {
+    if (!parent.count || !observations.length || providerKey === 'google_places') continue;
+    const items: Prisma.DiscoveryProviderResultItemCreateManyInput[] = observations.slice(0, MAX_CAPTURE_ITEMS).flatMap((item, index) => {
+      // A supplementary hit can originate in Places. The capture has no item-level
+      // licence allowing a second copy, so retain only the aggregate count.
+      if (item.requestSource === 'supplementary') return [];
       const record = item.recordIndex === undefined ? undefined : result.records[item.recordIndex];
       const disposition = item.recordIndex === undefined ? undefined : dispositions[item.recordIndex];
       const trace = item.recordIndex === undefined ? undefined : result.directoryCardTraces?.[item.recordIndex];
@@ -163,23 +167,22 @@ export async function writeDiscoveryProviderResults(
         ? `${rule}:${registry.companyNumber}:${registry.sicCodes.filter(code => /^\d{5}$/u.test(code)).slice(0, 5).join(',')}`
         : rule;
       // Retain the search-engine ranking without copying a name inferred from mixed evidence.
-      const mixedName = item.requestSource !== 'supplementary' &&
-        ((domain !== null && supplementalDomains.has(domain)) ||
-          (item.recordIndex !== undefined && supplementalRecordIndexes.has(item.recordIndex)));
+      const mixed = (domain !== null && supplementalDomains.has(domain)) ||
+        (item.recordIndex !== undefined && supplementalRecordIndexes.has(item.recordIndex));
       return {
         ...scope,
         itemRank: index + 1,
         requestOrdinal: trace?.pageOrdinal ?? item.requestOrdinal,
         requestRank: item.requestRank,
         requestSource: item.requestSource ?? null,
-        companyName: refused || mixedName ? null : storedCompanyName(record?.name ?? item.name),
-        domain,
-        sourceOrigin: facts ? facts.value.sourceOrigin : !domain && sourceDomain ? `https://${sourceDomain}` : null,
+        companyName: refused || mixed ? null : storedCompanyName(record?.name ?? item.name),
+        domain: mixed ? canonicalDomain(item.domain) : domain,
+        sourceOrigin: mixed ? null : facts ? facts.value.sourceOrigin : !domain && sourceDomain ? `https://${sourceDomain}` : null,
         ...(facts ? { directoryEvidence: facts.value } : {}),
-        country: !refused && country && /^[A-Z]{2}$/u.test(country) ? country : null,
-        ruleCode: registryRule,
-        rawRecordId: disposition?.rawRecordId ?? null,
-        rawInserted: disposition?.rawInserted ?? false,
+        country: !refused && !mixed && country && /^[A-Z]{2}$/u.test(country) ? country : null,
+        ruleCode: mixed ? null : registryRule,
+        rawRecordId: mixed ? null : disposition?.rawRecordId ?? null,
+        rawInserted: !mixed && (disposition?.rawInserted ?? false),
         expiresAt: new Date(Math.min(
           expiry,
           disposition?.expiresAt?.getTime() ?? expiry,
@@ -187,7 +190,7 @@ export async function writeDiscoveryProviderResults(
         )),
       };
     });
-    await tx.discoveryProviderResultItem.createMany({ data: items });
+    if (items.length) await tx.discoveryProviderResultItem.createMany({ data: items });
   }
   return itemCount;
 }
@@ -259,11 +262,16 @@ export async function readDiscoveryProviderResults(
     where: { workspaceId_id: { workspaceId, id: runId } },
     select: { planId: true, status: true, executionPlanQueries: true },
   });
+  const retained = {
+    expiresAt: { gt: now },
+    providerKey: { not: 'google_places' },
+    OR: [{ requestSource: null }, { requestSource: { not: 'supplementary' } }],
+  };
   const captures = await tx.discoveryProviderResultCapture.findMany({
     where: { workspaceId, runId, expiresAt: { gt: now } },
     select: {
       queryOrdinal: true, providerKey: true, sourceClass: true, captureStage: true, itemCount: true, expiresAt: true,
-      _count: { select: { items: { where: { expiresAt: { gt: now } } } } },
+      _count: { select: { items: { where: retained } } },
     },
     orderBy: [{ queryOrdinal: 'asc' }, { providerKey: 'asc' }],
   });
@@ -275,7 +283,7 @@ export async function readDiscoveryProviderResults(
   } as const;
   const itemOrder = [{ queryOrdinal: 'asc' }, { providerKey: 'asc' }, { itemRank: 'asc' }] as const;
   const matches = await tx.discoveryProviderResultItem.findMany({
-    where: { ...activeItems, OR: [{ domain }, { sourceOrigin: { in: [`http://${domain}`, `https://${domain}`] } }] },
+    where: { ...activeItems, AND: retained, OR: [{ domain }, { sourceOrigin: { in: [`http://${domain}`, `https://${domain}`] } }] },
     select: itemFields, orderBy: [...itemOrder],
   });
   const directoryItems = await tx.discoveryProviderResultItem.findMany({

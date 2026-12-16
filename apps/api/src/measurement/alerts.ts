@@ -97,6 +97,24 @@ export interface AlertSummary {
 const SEVERITIES: ReadonlySet<string> = new Set(["WARNING", "CRITICAL"]);
 const KINDS: ReadonlySet<string> = new Set(["threshold", "freshness"]);
 const GRANULARITIES: ReadonlySet<string> = new Set(["daily", "weekly"]);
+// 与 scripts/metrics/metrics-lint.mjs 的 owner 词表和规则字段保持一致。
+const OWNERS: ReadonlySet<string> = new Set(["data-eng", "backend", "gtm-ops", "product"]);
+const BASE_FIELDS = ["id", "metricId", "severity", "kind", "owner", "description"];
+const THRESHOLD_FIELDS = new Set([
+  ...BASE_FIELDS,
+  "comparison",
+  "bound",
+  "granularity",
+  "aggregation",
+  "lookbackBuckets",
+  "minSample",
+  "stratumEquals",
+]);
+const FRESHNESS_FIELDS = new Set([...BASE_FIELDS, "source", "granularity", "maxAgeHours"]);
+
+function isPositiveIntegerAtMost(value: unknown, max: number): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -126,7 +144,11 @@ export function assertAlertRules(document: unknown): AlertRule[] {
     if (typeof raw.metricId !== "string" || raw.metricId === "") fail(`${id}.metricId is required`);
     if (!SEVERITIES.has(raw.severity as string)) fail(`${id}.severity must be WARNING or CRITICAL`);
     if (!KINDS.has(raw.kind as string)) fail(`${id}.kind must be threshold or freshness`);
-    if (typeof raw.owner !== "string" || raw.owner === "") fail(`${id}.owner is required`);
+    const allowed = raw.kind === "threshold" ? THRESHOLD_FIELDS : FRESHNESS_FIELDS;
+    for (const field of Object.keys(raw)) {
+      if (!allowed.has(field)) fail(`${id}.${field} is not allowed for ${raw.kind} rules`);
+    }
+    if (typeof raw.owner !== "string" || !OWNERS.has(raw.owner)) fail(`${id}.owner is invalid`);
     if (typeof raw.description !== "string" || raw.description.trim().length < 10) {
       fail(`${id}.description must be a non-trivial string`);
     }
@@ -139,8 +161,11 @@ export function assertAlertRules(document: unknown): AlertRule[] {
       if (raw.aggregation !== undefined && raw.aggregation !== "latest" && raw.aggregation !== "mean") {
         fail(`${id}.aggregation must be latest or mean`);
       }
-      if (raw.lookbackBuckets !== undefined && (!Number.isInteger(raw.lookbackBuckets) || (raw.lookbackBuckets as number) < 1)) {
-        fail(`${id}.lookbackBuckets must be a positive integer`);
+      if (raw.aggregation === "mean" && raw.lookbackBuckets === undefined) {
+        fail(`${id}.lookbackBuckets is required for mean aggregation`);
+      }
+      if (raw.lookbackBuckets !== undefined && !isPositiveIntegerAtMost(raw.lookbackBuckets, 90)) {
+        fail(`${id}.lookbackBuckets must be an integer in [1, 90]`);
       }
       if (raw.minSample !== undefined && (!Number.isInteger(raw.minSample) || (raw.minSample as number) < 1)) {
         fail(`${id}.minSample must be a positive integer`);
@@ -159,11 +184,11 @@ export function assertAlertRules(document: unknown): AlertRule[] {
       if (raw.source === "rollup" && !GRANULARITIES.has(raw.granularity as string)) {
         fail(`${id}.granularity is required for rollup freshness rules`);
       }
-      if (raw.granularity !== undefined && !GRANULARITIES.has(raw.granularity as string)) {
-        fail(`${id}.granularity must be daily or weekly`);
+      if (raw.source === "observation" && raw.granularity !== undefined) {
+        fail(`${id}.granularity is not allowed for observation freshness rules`);
       }
-      if (!Number.isInteger(raw.maxAgeHours) || (raw.maxAgeHours as number) < 1) {
-        fail(`${id}.maxAgeHours must be a positive integer`);
+      if (!isPositiveIntegerAtMost(raw.maxAgeHours, 8760)) {
+        fail(`${id}.maxAgeHours must be an integer in [1, 8760]`);
       }
     }
     return raw as unknown as AlertRule;

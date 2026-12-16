@@ -1,19 +1,33 @@
 import { createHash } from 'node:crypto';
-import { readManufacturerNetworkExecutionBody, type ManufacturerNetworkExecuteBody } from '../discovery/manufacturer-network-execution';
 import { ExecutionControlError } from './execution-control-error';
-import type { WorkspaceExecutionBudgetScope } from './execution-budget-authority.service';
+import { assertBoundedPrintable } from './task-call-scope';
 import {
   canonicalIcpRejudgeRequestMaterialBody,
-  normalizeIcpRejudgeBudgetBody,
+  normalizeIcpRejudgeBody,
   type IcpRejudgeHttpRequestBody,
-} from './icp-rejudge-budget-request';
+} from '../icp/icp-rejudge-request';
 
-export type { IcpRejudgeHttpRequestBody } from './icp-rejudge-budget-request';
+export type { IcpRejudgeHttpRequestBody } from '../icp/icp-rejudge-request';
 
 type JsonPrimitive = string | number | boolean | null;
 type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
-export type WorkspaceExecutionBudgetRequest =
+export interface OperationIdentity {
+  readonly purpose: 'understanding.run' | 'icp.rejudge' | 'discovery.run' | 'contact.enrich' |
+    'contact.verify' | 'outreach.draft' | 'campaign.plan';
+  readonly subjectType: 'company' | 'icp' | 'contact_point' | 'lead' | 'campaign';
+  readonly subjectId: string;
+  readonly requestSha256: string;
+}
+
+/** Retain the exact keys used by receipts, traces and per-task counters. No monetary authorization. */
+export function operationKey(identity: OperationIdentity): string {
+  const key = [identity.purpose, identity.subjectType, identity.subjectId, identity.requestSha256].join(':');
+  assertBoundedPrintable('operationKey', key);
+  return key;
+}
+
+export type WorkspaceOperationRequest =
   | Readonly<{
       operation: 'POST /companies';
       body: Readonly<{
@@ -26,26 +40,9 @@ export type WorkspaceExecutionBudgetRequest =
       }>;
     }>
   | Readonly<{
-      operation: 'POST /companies/:companyId/icps';
-      companyId: string;
-      /** 「重新生成」的幂等键；缺省时请求哈希与旧版一致（旧 Grant 语义不变）。 */
-      body?: Readonly<{ attemptId: string }>;
-    }>
-  | Readonly<{
-      operation: 'POST /icps/:icpId/query-plans';
-      icpId: string;
-      /** 「重新生成」的幂等键；缺省时请求哈希与旧版一致（旧 Grant 语义不变）。 */
-      body?: Readonly<{ attemptId: string }>;
-    }>
-  | Readonly<{
       operation: 'POST /icps/:icpId/rejudge';
       icpId: string;
       body: Readonly<IcpRejudgeHttpRequestBody>;
-    }>
-  | Readonly<{
-      operation: 'POST /query-plans/:planId/execute';
-      planId: string;
-      body?: Readonly<ManufacturerNetworkExecuteBody>;
     }>
   | Readonly<{
       operation: 'POST /canonical-companies/:id/discover-contacts';
@@ -81,26 +78,10 @@ export type WorkspaceExecutionBudgetRequest =
       body?: Readonly<{ attemptId?: string }>;
     }>
   | Readonly<{
-      operation: 'POST /companies/:companyId/understanding/retry';
-      companyId: string;
-      /** 每次重试点击生成的幂等键；让同一公司的多次重试各用独立请求作用域与预算账户。 */
-      body: Readonly<{ attemptId: string }>;
-    }>
-  | Readonly<{
-      operation: 'POST /site-builder/intake';
-      /** intake 的语义请求哈希；SaaS 用同一 DTO 计算后签发 understanding.run 授权。 */
-      body: Readonly<{ requestHash: string }>;
-    }>
-  | Readonly<{
       operation: 'POST /campaigns/:campaignId/plan-drafts';
       campaignId: string;
       /** 规划 job 的幂等键：一次 Grant 只能用于一个 job（重触发 = 新 jobId + 新 Grant）。 */
       body: Readonly<{ jobId: string }>;
-    }>
-  | Readonly<{
-      operation: 'POST /market-candidate-generations/:generationId/execute';
-      generationId: string;
-      body: Readonly<{ intentDigest: string }>;
     }>;
 
 export interface GuessEmailsHttpRequestBody {
@@ -146,42 +127,18 @@ function canonicalJson(value: unknown): string {
     .join(',')}}`;
 }
 
-function requestMaterial(request: WorkspaceExecutionBudgetRequest): JsonValue {
+function requestMaterial(request: WorkspaceOperationRequest): JsonValue {
   switch (request.operation) {
-    case 'POST /market-candidate-generations/:generationId/execute':
-      return { operation: request.operation, generationId: request.generationId, body: request.body };
     case 'POST /companies':
       return { operation: request.operation, body: request.body } as JsonValue;
-    case 'POST /companies/:companyId/icps':
-      return {
-        operation: request.operation,
-        companyId: request.companyId,
-        // 仅当客户端带 attemptId 时才进入哈希，保证旧请求的账户键不变。
-        ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
-      };
-    case 'POST /icps/:icpId/query-plans':
-      return {
-        operation: request.operation,
-        icpId: request.icpId,
-        ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
-      };
     case 'POST /icps/:icpId/rejudge': {
-      const normalized = normalizeIcpRejudgeBudgetBody(request.body, invalidRequest);
+      const normalized = normalizeIcpRejudgeBody(request.body, invalidRequest);
       return {
         operation: request.operation,
         icpId: request.icpId,
         body: canonicalIcpRejudgeRequestMaterialBody(normalized) as unknown as JsonValue,
       };
     }
-    case 'POST /query-plans/:planId/execute':
-      if (request.body !== undefined) {
-        try { readManufacturerNetworkExecutionBody(request.body); } catch { invalidRequest(); }
-      }
-      return {
-        operation: request.operation,
-        planId: request.planId,
-        ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
-      };
     case 'POST /canonical-companies/:id/discover-contacts':
       return {
         operation: request.operation,
@@ -224,14 +181,6 @@ function requestMaterial(request: WorkspaceExecutionBudgetRequest): JsonValue {
         leadId: request.leadId,
         ...(request.body === undefined ? {} : { body: request.body as JsonValue }),
       };
-    case 'POST /companies/:companyId/understanding/retry':
-      return {
-        operation: request.operation,
-        companyId: request.companyId,
-        body: request.body as JsonValue,
-      };
-    case 'POST /site-builder/intake':
-      return { operation: request.operation, body: request.body };
     case 'POST /campaigns/:campaignId/plan-drafts':
       return {
         operation: request.operation,
@@ -241,16 +190,14 @@ function requestMaterial(request: WorkspaceExecutionBudgetRequest): JsonValue {
   }
 }
 
-export function workspaceExecutionBudgetRequestScope(
-  request: WorkspaceExecutionBudgetRequest,
-): Readonly<WorkspaceExecutionBudgetScope> {
+export function operationIdentity(
+  request: WorkspaceOperationRequest,
+): Readonly<OperationIdentity> {
   const requestSha256 = createHash('sha256')
     .update(canonicalJson(requestMaterial(request)), 'utf8')
     .digest('hex');
 
   switch (request.operation) {
-    case 'POST /market-candidate-generations/:generationId/execute':
-      return Object.freeze({ purpose: 'market.candidates.generate', subjectType: 'market_candidate_generation', subjectId: request.generationId, requestSha256 });
     case 'POST /companies':
       return Object.freeze({
         purpose: 'understanding.run',
@@ -258,46 +205,11 @@ export function workspaceExecutionBudgetRequestScope(
         subjectId: `request:${requestSha256}`,
         requestSha256,
       });
-    case 'POST /companies/:companyId/icps':
-      return Object.freeze({
-        purpose: 'icp.design',
-        subjectType: 'company',
-        subjectId: request.companyId,
-        requestSha256,
-      });
-    case 'POST /companies/:companyId/understanding/retry':
-      return Object.freeze({
-        purpose: 'understanding.run',
-        subjectType: 'company',
-        subjectId: request.companyId,
-        requestSha256,
-      });
-    case 'POST /site-builder/intake':
-      return Object.freeze({
-        purpose: 'understanding.run',
-        subjectType: 'company',
-        subjectId: `request:${requestSha256}`,
-        requestSha256,
-      });
-    case 'POST /icps/:icpId/query-plans':
-      return Object.freeze({
-        purpose: 'icp.query_plan',
-        subjectType: 'icp',
-        subjectId: request.icpId,
-        requestSha256,
-      });
     case 'POST /icps/:icpId/rejudge':
       return Object.freeze({
         purpose: 'icp.rejudge',
         subjectType: 'icp',
         subjectId: request.icpId,
-        requestSha256,
-      });
-    case 'POST /query-plans/:planId/execute':
-      return Object.freeze({
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-        subjectId: `request:${requestSha256}`,
         requestSha256,
       });
     case 'POST /canonical-companies/:id/discover-contacts':
@@ -340,12 +252,12 @@ export function workspaceExecutionBudgetRequestScope(
   }
 }
 
-/** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
-export function guessEmailsExecutionBudgetRequestScope(
+/** Canonical public DTO boundary for stable operation keys. */
+export function guessEmailsIdentity(
   companyId: string,
   body?: GuessEmailsHttpRequestBody,
-): Readonly<WorkspaceExecutionBudgetScope> {
-  return workspaceExecutionBudgetRequestScope({
+): Readonly<OperationIdentity> {
+  return operationIdentity({
     operation: 'POST /canonical-companies/:id/guess-emails',
     companyId,
     body: body
@@ -361,14 +273,14 @@ export function guessEmailsExecutionBudgetRequestScope(
   });
 }
 
-/** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
-export function discoverContactsExecutionBudgetRequestScope(
+/** Canonical public DTO boundary for stable operation keys. */
+export function discoverContactsIdentity(
   companyId: string,
   body?: { readonly attemptId?: string; readonly leadId?: string },
-): Readonly<WorkspaceExecutionBudgetScope> {
+): Readonly<OperationIdentity> {
   const attemptId = body?.attemptId;
   const leadId = body?.leadId;
-  return workspaceExecutionBudgetRequestScope({
+  return operationIdentity({
     operation: 'POST /canonical-companies/:id/discover-contacts',
     companyId,
     ...(attemptId === undefined && leadId === undefined ? {} : {
@@ -380,25 +292,25 @@ export function discoverContactsExecutionBudgetRequestScope(
   });
 }
 
-/** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
-export function enrichContactsExecutionBudgetRequestScope(
+/** Canonical public DTO boundary for stable operation keys. */
+export function enrichContactsIdentity(
   companyId: string,
   body?: { readonly attemptId?: string },
-): Readonly<WorkspaceExecutionBudgetScope> {
+): Readonly<OperationIdentity> {
   const attemptId = body?.attemptId;
-  return workspaceExecutionBudgetRequestScope({
+  return operationIdentity({
     operation: 'POST /canonical-companies/:id/enrich-contacts',
     companyId,
     ...(attemptId === undefined ? {} : { body: { attemptId } }),
   });
 }
 
-/** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
-export function verifyContactPointExecutionBudgetRequestScope(
+/** Canonical public DTO boundary for stable operation keys. */
+export function verifyContactPointIdentity(
   pointId: string,
   body?: VerifyContactPointHttpRequestBody,
-): Readonly<WorkspaceExecutionBudgetScope> {
-  return workspaceExecutionBudgetRequestScope({
+): Readonly<OperationIdentity> {
+  return operationIdentity({
     operation: 'POST /contact-points/:pointId/verify',
     pointId,
     body: body
@@ -412,12 +324,12 @@ export function verifyContactPointExecutionBudgetRequestScope(
   });
 }
 
-/** Canonical public DTO boundary used by both the HTTP adapter and grant issuer. */
-export function icpRejudgeExecutionBudgetRequestScope(
+/** Canonical public DTO boundary for stable operation keys. */
+export function icpRejudgeIdentity(
   icpId: string,
   body: IcpRejudgeHttpRequestBody,
-): Readonly<WorkspaceExecutionBudgetScope> {
-  return workspaceExecutionBudgetRequestScope({
+): Readonly<OperationIdentity> {
+  return operationIdentity({
     operation: 'POST /icps/:icpId/rejudge',
     icpId,
     body,

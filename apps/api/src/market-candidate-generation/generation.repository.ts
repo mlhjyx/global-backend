@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 import type { MarketCandidateGenerationAttempt } from '@prisma/client';
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
 import { Prisma, type MarketCandidateGeneration } from "@prisma/client";
@@ -292,6 +293,7 @@ export class MarketCandidateGenerationRepository {
       const claims = await tx.claim.findMany({
         where: {
           ...where,
+          AND: eligibleWebsiteType(),
           ...(selection.claimIds === undefined
             ? {
                 status: { in: ["APPROVED", "NEEDS_REVIEW"] },
@@ -359,6 +361,7 @@ export class MarketCandidateGenerationRepository {
     const claims = await tx.claim.findMany({
       where: {
         ...where,
+        AND: eligibleWebsiteType(),
         ...(selection.claimIds === undefined
           ? {
               status: "APPROVED" as const,

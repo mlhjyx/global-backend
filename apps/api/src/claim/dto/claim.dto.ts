@@ -28,6 +28,8 @@ export interface ClaimDocumentSourceState {
   pageImageAvailable?: boolean;
 }
 interface ClaimRow {
+  requiresTypeReview?: boolean;
+  originalWebsiteType?: string;
   id: string;
   companyId: string;
   type: string;
@@ -42,6 +44,12 @@ interface ClaimRow {
 }
 
 export class ClaimDto {
+  @ApiPropertyOptional({ description: '未知官网事实须先核对类型，不能直接批准或用于正式材料。' })
+  requiresTypeReview?: boolean;
+
+  @ApiPropertyOptional({ description: '人工归类前的抽取类型' })
+  originalWebsiteType?: string;
+
   @ApiProperty({ format: 'uuid' })
   id!: string;
 
@@ -94,6 +102,8 @@ export class ClaimDto {
       id: c.id,
       companyId: c.companyId,
       type: c.type,
+      requiresTypeReview: c.requiresTypeReview,
+      originalWebsiteType: c.originalWebsiteType,
       factKey: c.factKey,
       statement: c.statement,
       status: c.status,

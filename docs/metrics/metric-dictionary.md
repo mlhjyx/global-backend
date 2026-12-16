@@ -1,14 +1,14 @@
 # GainOS 指标字典 v1
 
 > 文档 ID：`METRICS-DICTIONARY-001`
-> 版本：`v1.3`（2026-11-09；v1.0–v1.2 同日发布）
+> 版本：`v1.4`（2026-12-17，技术可达与本次触达分开）
 > 生命周期：`DRAFT`（人工权威版；机器可读版见 `docs/metrics/dictionary/` + `scripts/metrics/metrics-lint.mjs`）
 > 状态：`DRAFT`
 > 外部基准：逐条标注 URL；未能当日核实的数字标「待核」
 
 本字典是 GainOS 全部效果指标的**唯一口径来源**。任何周报、看板、对外汇报引用的指标必须能在这里找到唯一 ID、版本、分子、分母、排除项、观察窗口与分层方式；口径变更必须升版本并记录机器字典中的 changelog。实现代码、SQL、看板必须引用 `指标 ID + 版本`，禁止裸字符串。
 
-本版为**只读基线版**：定义与现状读数均来自对 `global_dev` 的只读查询（2026-11-08 审计 + 2026-11-09 复核），不改变任何主链行为。
+文中的历史读数来自 2026-11-08 审计与 2026-11-09 复核。技术可达口径自 2026-12-17 独立登记，历史读数不代表新口径的实测结果。
 
 ---
 
@@ -47,52 +47,33 @@ Owner 均为责任角色而非个人：`data-eng`（数据工程）、`backend`�
 
 **「有邮箱」≠「可用邮箱」**：`email_coverage_rate` 统计「存在任一 email 类型联系点（不论状态）」；`email_valid_rate` 只统计「已尝试验证（VALID/INVALID/CATCH_ALL/UNKNOWN 四态已裁决）」中的 VALID。两者分母不同，禁止混用（2026-11-08 审计发现同一「邮箱覆盖率」在代码/文档/汇报中存在三种口径）。
 
-**明确不进入任何可触达分子**（ch01 §1.4）：`pattern_guess` 且无二次验证的地址、`CATCH-ALL-RISKY`、`UNKNOWN`、`UNVERIFIED`、`INVALID`、职能邮箱（`email_type ∈ {role, generic_sales, procurement, finance, support}`）、无姓名/无角色的匿名邮箱、已 bounce/退订/投诉/DNC 的人、仅 LinkedIn URL 未验证的「联系点」。
+未二次验证的推测地址、无效邮箱、仅有未经核实的社媒链接均不能证明技术可达。职能邮箱包含 role、generic_sales、procurement、finance、support。已退订、投诉、禁联或硬退信者不得计入已核实的本次可触达人数。
 
-### 1.3 VRIC 精确口径（T0 北极星）
+### 1.3 技术可达与本次可触达
 
-**名称**：Verified Reachable ICP Contacts per 1,000 ICP accounts（每 1,000 个 ICP 账户的已验证可触达决策人）。
+**技术可达**按工作空间、UTC 截止日统计。分母为至少有一条代表线索匹配 ICP 且未被拒绝的公司，限 NEW 和 ENRICHED，公司去重。每千家人数密度等于工作空间内去重人数除以公司数再乘 1,000。公司覆盖率单独按至少有一位对应联系人的公司计数。
 
-```text
-VRIC_1000(icp, asOf) = 1000 × |V(icp, asOf)| / |A(icp, asOf)|
+- T0-001 v3 仅计有效个人邮箱，T0-002 v3 还计有效电话。邮箱需满足 §1.3.1 的验证方式与 180 天窗口，排除职能邮箱和 catch-all。电话核对线路、来源和 90 天窗口。未来验证不计入。
+- T0-003/004 v2 分别给出两类技术渠道的公司覆盖率。没有职务证据仍可有技术渠道，不能据此称为已核实的决策人。历史密度 v1/v2 与覆盖率 v1 仅按旧版本查阅，不接入新趋势。旧目标不自动转作新口径的业绩门槛。
 
-A（ICP 账户集合）：
-  - canonical_company 属于该 workspace；
-  - 该 ICP 的 lead 存在 fit_verdict = 'match'（Lead.fitVerdict）；
-  - lead.status 不在 REJECTED（并排除 suppression/制裁 hold 的 lead）；
-  - 按 canonical_company_id 去重；
-  - 仅统计公司 status ∈ ('NEW','ENRICHED')（SUPPRESSED 不计）。
+**本次可触达**须核对同一空间、操作者、用途、动作、内容版本、公司、线索、画像、联系人、联系点、渠道和时点的最终核验回执。必须确认技术渠道、在职关系、决策层职级（c_level、vp、director、manager）、职务和部门，核对是否属于该 ICP 的目标角色，逐项核对工作空间禁联、全局抑制、制裁、合法依据、用途和同意决策。拒绝优先，缺少证明、时点或主体不符均待核。没有完整分母时不报本次可触达人数。
 
-V（已验证可触达决策人集合），逐条满足：
-  1) 人属于 A 中某账户（canonical_contact.company_id ∈ A）；
-  2) 决策人角色：seniority ∈ {c_level, vp, director, manager} 且
-     department 命中该 ICP 的 Persona/BuyingCommitteeRole 目标，或 title 命中词表；
-     title/seniority 缺失时不计入（宁可漏，不可错）；
-  3) 至少一条通道已验证：
-     email（STRICT）：status='VALID' AND catch_all='not_catch_all'
-       AND (verification_method ∈ {'smtp_rcpt','provider_reported','operator'} OR (verification_method='third_party_api' AND verification_state='VALID'))
-       AND verified_at ≥ asOf − 180 天；
-     phone（PLUS）：status='VALID' AND line_type ∈ {'mobile','landline'}
-       AND verified_at ≥ asOf − 90 天（phone 的 VALID 需每季度 50–100 通人工抽呼校准）；
-  4) 未被 suppression：不在 workspace suppression / OutreachGlobalSuppression；
-     consent 台账最新状态 ≠ OPT_OUT；
-  5) 有合法依据：contact_point.legal_basis 非空；DE/IT 的 email 触达需要 consent=OPT_IN（P4 执行层校验）；
-  6) 人级去重：按 canonical_contact.dedupe_key。
-```
+T0-005 v1 对技术 PLUS 联系人按以下顺序归入一层，记录本库可证的诊断。它不能替代当次检查。
 
-**两口径**：
+1. `held` 代表线索暂停或制裁待核，或企业域名、公司名命中本空间有效禁联。
+2. `missing_role` 缺必要职级、职务、部门、在职状态、买家角色或角色确认。
+3. `missing_basis` 技术渠道均缺合法依据记录。
+4. `pending_checks` 尚待本次动态核验。仅有依据记录不能证明本次用途已获准。
 
-- `VRIC_1000_STRICT`（T0-001）：只认 email VALID；用于对外承诺与销售口径。
-- `VRIC_1000_PLUS`（T0-002）：email VALID 或 phone VALID；用于内部运营与电话渠道市场。
-- 两口径在看板并列展示；对外只引用 STRICT，且必须带 95% CI、样本量、验证器版本与数据日期。
+日汇总没有统一的最终动作回执，已核实人数保持空值。已有可信回执导出时可用[本次动作汇总](../../scripts/metrics/action-reach.mjs)单独核对，结果不授予发送权限。
 
 **反作弊约束**：每次对外报 VRIC 必须同时报「账户数、分子数、CI、验证器版本、金标 `email_valid_precision`、数据日期」，缺一项视为无效声明；`email_valid_precision < 0.95` 时对外口径降级为「估计值」，不得用于合同/SLA。
 
-**当前基线（2026-11-09 只读复核）**：全库 match 账户 403、STRICT 分子 0 → `VRIC_1000_STRICT = 0`；主租户 match 账户 128、STRICT 分子 0。0 应读作「从未验证 + 写入缺溯源」，不是市场否定判决（ch01 §2.2）。
+**历史基线（2026-11-09 只读复核，旧口径）**：全库 match 账户 403、STRICT 分子 0 → `VRIC_1000_STRICT = 0`；主租户 match 账户 128、STRICT 分子 0。0 应读作「从未验证 + 写入缺溯源」，不是市场否定判决（ch01 §2.2）。
 
 #### 1.3.1 VRIC_1000_PLUS 口径细则（内部运营口径）
 
-`VRIC_1000_PLUS` 与 STRICT 共用账户集合 A 与人级去重（§1.3-6），差别只在「已验证通道」：
+`VRIC_1000_PLUS` 与 STRICT 共用账户集合 A 与人级去重（§1.3），差别只在「已验证通道」：
 
 ```text
 人的通道判定（PLUS）：
@@ -100,7 +81,7 @@ V（已验证可触达决策人集合），逐条满足：
              AND (verification_method ∈ {'smtp_rcpt','provider_reported','operator'} OR (verification_method='third_party_api' AND verification_state='VALID'))
              AND verified_at ≥ asOf − 180 天；
   phone_ok = type='phone' AND status='VALID'
-             AND line_type ∈ {'mobile','landline'}          -- Twilio Lookup；schema 待 P1 加列
+             AND phone_type ∈ {'mobile','landline'}
              AND verified_at ≥ asOf − 90 天
              AND 该国家/市场的季度人工抽呼校准已完成（50–100 通，connect_rate 与 wrong_number_rate 记录在案）；
   人计入 PLUS ⇔ (email_ok OR phone_ok)，同一人只计 1 次；同时有两条通道仍计 1 人。
@@ -110,8 +91,8 @@ V（已验证可触达决策人集合），逐条满足：
 
 - **通道拆分必须同时报告**：`VRIC_PLUS = email_only + phone_only + both`，其中 `phone_only` 是电话线市场价值的直接证据；只报总数视为口径不全。
 - **PLUS 只用于内部运营与电话渠道评估**；对外承诺、合同与 SLA 只能引用 STRICT。
-- **不可用条件**：`line_type` 为 `voip/unknown`、抽呼校准缺失、或号码来源为 `pattern_guess` 的，不计入 `phone_ok`。
-- **引擎侧部分实现**：`scripts/metrics/funnel-baseline.mjs` 目前只能校验 `status/verified_at/seniority`——`line_type` 与抽呼校准在 SaaS/Twilio 侧，未接入前 PLUS 是**上界**，报告必须标「引擎侧」。
+- **不可用条件**：`phone_type` 为 `voip/unknown`、抽呼校准缺失、或号码来源为 `pattern_guess` 的，不计入 `phone_ok`。
+- 引擎已核对线路与推测来源。季度人工抽呼校准未接入，PLUS 仅为引擎侧上界，不得据此认定本次可触达。
 - **当前基线（2026-11-09）**：全库 phone VALID 0 条（30 条 phone 全部 UNVERIFIED，且全在 E2E 租户），`VRIC_1000_PLUS = 0`，通道拆分 0/0/0；PLUS 在 P1 电话验证补齐前无统计意义（n<30 规则）。
 
 ### 1.4 回复口径 RR1 / RR3（强制成对报告）
@@ -156,6 +137,8 @@ channel（email / phone / linkedin / form）
 verifier（zerobounce / millionverifier / emailable / smtp_probe / operator）
 persona_role（c_level / vp / director / manager / unknown）
 icp_id
+review_state（本次触达的诊断分层）
+disposition_code（拒收或隔离原因）
 workspace_id（仅内部；对外聚合去掉）
 week（ISO week，UTC 周一起）
 ```
@@ -190,7 +173,7 @@ week（ISO week，UTC 周一起）
 | 账户/漏斗（T0/T1 部分、T2 覆盖率） | `canonical_company`、`lead`（status/queue/fit_verdict/icp_id）、`canonical_contact`、`contact_point`、`company_contact_channel`、`company_contact_point`、`company_channel_sighting` | — |
 | 来源归因（T1 源指标） | `raw_source_record`（`provider_key`、`source_class`、`ingest_status`、`disposition_code`）、`identity_link`（company ↔ raw，当前每条公司恰 1 个 provider）、`registry_frame`、`registry_snapshot` | 按法域补充外部登记册冻结快照 |
 | 判定质量（T1-005/006、G-004） | `lead.fit_verdict` / `fit_reasons`、`icp_backtest`、`judgment_record`、`judgment_review_task`、`lead_decision`、`lead_outcome`、`icp_feedback` | 独立人工标注样本 |
-| 验证（T2） | `contact_point.status/verified_at/verification_method/catch_all` | `contact_point_verification_event` |
+| 验证（T2） | `contact_point.status/verified_at/verification_method/catch_all`、`contact_point_verification_event`（已落表） | — |
 | 运行与度量（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event`、`metric_definition`、`metric_observation`、`metric_rollup_daily`、`metric_rollup_weekly` | — |
 | 触达/回复（T3/T4） | 不在本库；来自 SaaS 侧触达、回复与商机记录 | 跨库接入按当前报表口径推进 |
 | 召回（T1） | `docs/metrics/frames/frame-registry.v1.json`（19 法域登记，校验器 `scripts/metrics/frame-registry.mjs`）；`scripts/metrics/capture-recapture.mjs`（两源 Chapman + 三源 log-linear）；`registry_frame` / `registry_snapshot` | 按已装载来源核对覆盖并补充 CR 估计落表 |
@@ -200,18 +183,19 @@ week（ISO week，UTC 周一起）
 
 ---
 
-## 3. 指标全集（v1/v2，48 个）
+## 3. 指标全集（v1–v3，49 个）
 
-> 列说明：**分子 / 分母**为口径表达式（表名指向现有表或 §2 拟定表）；**排除项**只写该指标特有部分（§1.2 的通用排除仍然生效）；**窗口**沿用 §1.5 词汇（含 `cumulative` 累计窗口）；**strata** 列只写对 §1.6 默认集的收窄/覆盖。`T0-001`/`T0-002` 于 2026-12-12 升至 v2（每千家密度 + bootstrap CI），其余新指标见各行版本。
+> 列说明：**分子 / 分母**为口径表达式（表名指向现有表或 §2 拟定表）；**排除项**只写该指标特有部分（§1.2 的通用排除仍然生效）；**窗口**沿用 §1.5 词汇（含 `cumulative` 累计窗口）；**strata** 列只写对 §1.6 默认集的收窄/覆盖。`T0-001`/`T0-002` 于 2026-12-12 升至 v2（每千家密度 + bootstrap CI），2026-12-17 升至 v3（技术可达）。
 
 ### 3.1 T0 北极星
 
 | ID | 指标 | 单位 | 分子 | 分母 | 排除项 | 窗口 | strata | 状态 | 目标/基准 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T0-001 (v2) | `vric_1000_strict` | count_per_1000 | 人级 VRIC（email VALID，§1.3，允许每千家 >1,000，bootstrap CI） | ICP match 账户数 / 1,000 | §1.3 全部排除；空分母记 NO_DENOMINATOR | snapshot/周 | 默认 | ACTIVE（引擎侧） | ≥50（P1 首个内部目标） |
-| T0-002 (v2) | `vric_1000_plus` | count_per_1000 | 人级 VRIC（email 或 phone VALID，§1.3/§1.3.1；输出 email_only/phone_only/both 通道拆分，bootstrap CI） | 同上 | 同上 | snapshot/周 | 默认+channel | ACTIVE（引擎侧；phone 上界见 §1.3.1） | ≥80（内部） |
-| T0-003 (v1) | `vric_strict_account_coverage_rate` | ratio | 至少有 1 位 STRICT 可达决策人的 match 公司数 | ICP match 账户数 | 严格 `[0, 1]`，Wilson CI；空分母记 NO_DENOMINATOR | snapshot/日 | workspace_id | ACTIVE（引擎侧） | 与 T0-001 密度并列报告 |
-| T0-004 (v1) | `vric_plus_account_coverage_rate` | ratio | 至少有 1 位 PLUS 可达决策人的 match 公司数 | ICP match 账户数 | 同上；phone 为引擎侧上界 | snapshot/日 | workspace_id | ACTIVE（引擎侧） | 与 T0-002 密度并列报告 |
+| T0-001 (v3) | `vric_1000_strict` | count_per_1000 | 技术可达个人邮箱人数 | 匹配公司数 / 1,000 | §1.3 | snapshot/日 | workspace_id | ACTIVE | 新口径单列 |
+| T0-002 (v3) | `vric_1000_plus` | count_per_1000 | 技术可达邮箱或电话人数，分渠道 | 同上 | §1.3 | snapshot/日 | workspace_id+channel | ACTIVE | 内部上界 |
+| T0-003 (v2) | `vric_strict_account_coverage_rate` | ratio | 有 STRICT 联系人的公司数 | 匹配公司数 | §1.3 | snapshot/日 | workspace_id | ACTIVE | 与 T0-001 v3 同窗 |
+| T0-004 (v2) | `vric_plus_account_coverage_rate` | ratio | 有 PLUS 联系人的公司数 | 匹配公司数 | §1.3 | snapshot/日 | workspace_id | ACTIVE | 与 T0-002 v3 同窗 |
+| T0-005 (v1) | `action_reach_review` | count | 本次触达前各层去重人数 | — | 技术 PLUS 以外不计入 | snapshot/日 | workspace_id+review_state | ACTIVE | 未证实不报准入人数 |
 
 ### 3.2 T1 覆盖与召回（市场分母）
 
@@ -225,7 +209,7 @@ week（ISO week，UTC 周一起）
 | T1-006 | `fit_recall_golden` | ratio | 金标中人工判 match 且模型判 match | 金标中人工判 match | 同上 | 月度 | 默认 | DRAFT | ≥85%（底线 75%） |
 | T1-007 | `source_unique_contribution` | ratio | 仅该源贡献的实体数 | 该源实体数 | 重复/非 ICP | 月度 | provider_key | DRAFT | 低于 5% 降权 |
 | T1-008 | `source_accept_rate` | ratio | ACCEPTED raw 记录（`raw_source_record.ingest_status`） | 近 7 天滚动窗口内总 raw 记录 | 按 provider 分层；与全历史累计 T1-011 独立 | 7 天滚动 | provider_key | ACTIVE（只读+聚合实现） | 目录 ≥90% |
-| T1-009 | `rejection_reason_distribution` | distribution | 各 `disposition_code` 计数 | 7 天窗口内带 `disposition_code` 的记录总数（含 REJECTED 与 QUARANTINED） | — | 7 天滚动 | provider_key | ACTIVE（只读+聚合实现） | 无单一原因 >50% |
+| T1-009 (v2) | `rejection_reason_distribution` | distribution | 各 `disposition_code` 计数 | 7 天窗口内带 `disposition_code` 的记录总数（含 REJECTED 与 QUARANTINED） | — | 7 天滚动 | disposition_code，另按 provider_key 各算本来源分母 | ACTIVE（只读+聚合实现） | 无单一原因 >50% |
 | T1-010 | `frame_freshness_days` | days | asOf − frame 最后更新 | — | — | 日 | frame_key | DRAFT | 核心 frame ≤35 天 |
 | T1-011 | `source_accept_rate_cumulative` | ratio | 截至时点（`created_at <= dayEnd`）累计 ACCEPTED raw 记录 | 截至时点累计总 raw 记录 | 按 provider 分层；不读入未来记录，不与 7 日 T1-008 混用 | cumulative/日 | provider_key | ACTIVE（只读+聚合实现） | 与 T1-008 分列对账 |
 
@@ -233,17 +217,21 @@ week（ISO week，UTC 周一起）
 
 | ID | 指标 | 单位 | 分子 | 分母 | 排除项 | 窗口 | strata | 状态 | 目标/基准 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T2-001 | `email_coverage_rate` | ratio | 有 ≥1 邮箱（任意状态，`contact_point.type='email'`）的 match 账户 | match 账户 | 仅公司通道（`company_contact_channel`）不算「有联系人邮箱」 | 周 | 默认 | ACTIVE | 对标 80%+（Clay 瀑布 85–95%：https://www.clay.com/guides/waterfall-enrichment ）；当前 18.1%（73/403）、0 VALID |
-| T2-002 | `email_valid_rate` | ratio | VALID 邮箱（且非 catch-all） | 已尝试验证邮箱（VALID/INVALID/CATCH_ALL/UNKNOWN 四态已裁决） | role 邮箱出分子留分母；同邮箱 7 天内重复验证按最新裁决去重；bounce 回写视为 INVALID 且优先于验证器 | 30 天滚动 | 默认+verifier | ACTIVE | ≥70%（对照 70–85%，BounceZero：https://bouncezero.io/b2b-contact-database-provider ）；当前 0/274 |
-| T2-003 | `catch_all_rate` | ratio | CATCH-ALL-RISKY | 已尝试验证 | — | 30 天滚动 | 默认+verifier | ACTIVE | 10–30% 为常态；当前 0（全部未验证，非「没有 catch-all」） |
-| T2-004 | `unknown_rate` | ratio | UNKNOWN | 已尝试验证 | — | 30 天滚动 | 默认+verifier | ACTIVE | 越低越好；当前不可测（0 条邮箱级裁决） |
-| T2-005 | `phone_fill_rate` | ratio | 有 phone 联系点的 match 账户 | match 账户 | 公司总机不算（人级 phone 才计入） | 周 | 默认 | ACTIVE | ≥40%（对照 40–65%，Explorium：https://www.explorium.ai/blog/data-for-gtm/b2b-data-api-match-rate-benchmarks/ ）；当前 4/403=1.0% |
+| T2-001 (v2) | `email_coverage_rate` | ratio | 有 ≥1 邮箱（任意状态，`contact_point.type='email'`）的 match 账户 | match 账户 | 仅公司通道（`company_contact_channel`）不算「有联系人邮箱」 | snapshot/日 | 默认 | ACTIVE | 对标 80%+（Clay 瀑布 85–95%：https://www.clay.com/guides/waterfall-enrichment ）；当前 18.1%（73/403）、0 VALID |
+| T2-002 (v2) | `email_valid_rate` | ratio | 非角色邮箱 VALID 且非通配 | 实际尝试邮箱批次 | 硬退信优先，角色邮箱仅入分母，未尝试单列 | 30 天滚动 | workspace_id | ACTIVE | 缺证不可测 |
+| T2-003 (v2) | `catch_all_rate` | ratio | 非角色邮箱 CATCH_ALL_RISKY | 实际尝试邮箱批次 | 硬退信优先，角色邮箱仅入分母，未尝试单列 | 30 天滚动 | workspace_id | ACTIVE | 缺证不可测 |
+| T2-004 (v2) | `unknown_rate` | ratio | 非角色邮箱 UNKNOWN | 实际尝试邮箱批次 | 硬退信优先，角色邮箱仅入分母，未尝试单列 | 30 天滚动 | workspace_id | ACTIVE | 缺证不可测 |
+| T2-005 (v2) | `phone_fill_rate` | ratio | 有 phone 联系点的 match 账户 | match 账户 | 公司总机不算（人级 phone 才计入） | snapshot/日 | 默认 | ACTIVE | ≥40%（对照 40–65%，Explorium：https://www.explorium.ai/blog/data-for-gtm/b2b-data-api-match-rate-benchmarks/ ）；当前 4/403=1.0% |
 | T2-006 | `phone_connect_rate` | ratio | 人工抽呼接通 | 抽呼号码 | 空号/错号单列 | 季度 | 默认 | DRAFT | 报告 |
-| T2-007 | `contact_role_coverage` | ratio | 有决策人角色（seniority ∈ c_level/vp/director/manager 或 title 命中）的 match 账户 | match 账户 | 角色未知不算 | 周 | 默认 | ACTIVE | ≥60% |
-| T2-008 | `contacts_per_matched_account` | ratio | 联系人总数（去重） | match 账户 | 去重 | 周 | 默认 | ACTIVE | ≥2.0 |
+| T2-007 (v2) | `contact_role_coverage` | ratio | 有决策人角色（seniority ∈ c_level/vp/director/manager）的 match 账户 | match 账户 | 角色未知不算 | snapshot/日 | 默认 | ACTIVE | ≥60% |
+| T2-008 (v2) | `contacts_per_matched_account` | ratio | 联系人总数（去重） | match 账户 | 去重 | snapshot/日 | 默认 | ACTIVE | ≥2.0 |
 | T2-009 | `verification_freshness_ratio` | ratio | 90/180 天内验证的已验证点 | 已验证点 | — | 周 | 默认+channel | ACTIVE | ≥90% |
-| T2-010 | `cost_per_valid_contact` | usd | 富化+验证+人工成本 | VALID 联系人数 | 含失败成本 | 月 | 默认 | DRAFT | 报告；目标 ≤$0.80 |
+| T2-010 (v2) | `cost_per_valid_contact` | usd | 富化+验证+人工成本 | VALID 联系人数 | 含失败成本 | 月 | 默认 | DRAFT | 来源待接入，旧预算已退役，不计算 |
 | T2-011 | `valid_personal_contact_points` | count | 匹配账户决策人名下的有效个人联系点总数（按 `contact_point.id` 去重，拆分 `email`/`phone`） | — | 排除职能邮箱、公司通道及过期/未来验证点；与公司覆盖率（T0-003/004）和每千家人数密度（T0-001/002）分开命名 | snapshot/日 | workspace_id+channel | ACTIVE（引擎侧） | 点级计数独立展示 |
+
+T2-001、005、007、008 v2 为当前存量时点值。按 UTC 日独立展示，不累加、不拼接 v1。历史重跑无法还原已修改的角色或匹配状态。
+
+T2-002 至 004 v2 按工作空间和只读视图 `measurement_email_identity_v1` 的匿名邮箱键归组。键仅在单条语句内使用。近 30 个 UTC 日，相邻尝试间隔超过 7 天才另起批次，批内取最新四态裁决。优先采用同次瀑布最终裁决。明确硬退信覆盖窗口内该邮箱的裁决，不独立增加尝试。角色邮箱沿用现有五类排除项。拦截、推测和普通导入不算尝试。没有尝试的邮箱独立统计，只有错误且无裁决的批次或缺失、重复的身份映射使所属空间与总体不可测。其他证据完整的空间独立保留。
 
 ### 3.4 T3 互动（触达后；P4 前全部 DRAFT）
 
@@ -288,13 +276,13 @@ week（ISO week，UTC 周一起）
 
 ## 5. 已知口径限制（必须随报告披露）
 
-1. **VRIC 的 SaaS 侧条件本库不可验**：suppression/OPT_OUT、合法依据路由（DE/IT consent）在 gain-saas 库或执行层；引擎侧只能计算 §1.3 的 1–3/6 条。统计可验证联系点不代表已获准联系。核定实际可行动人数须联合两库核对。
+1. **本次触达须核对完整回执**。引擎可读队列与企业禁联信号。个人渠道退订、制裁结果有效性及具体用途等仍须以同次动作的执行证据核对。
 2. **国家字段未归一**：库内 `DE` 与「德国」并存（2026-11-09：DE 846、德国 72）；脚本内已做归一并单独报告未归一数量，但入库归一属 P2 数据治理。
 3. **来源归因单一化**：`identity_link` 当前每公司恰 1 个 provider；多源同公司会退化为任意一条。source_unique_contribution 在 P2 帧矩阵接入前只作近似。
 4. **初次盘点时的「已尝试验证」分母极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当前读数不具统计意义（n<30 规则适用）。
 5. **`contact_point.value` 是加密列**：本字典所有读数只用元数据列，不解密、不输出任何地址明文。
 6. **测试租户污染**：全库指标必须与主租户并列报告；仅主租户读数可用于业务结论。
-7. **验证方式以实际写入器为准。** 旧数据保留 smtp_rcpt、provider_reported、operator。第三方邮箱验证器写入 third_party_api，需同时满足状态与四态判定均为 VALID、非通配、个人邮箱及其余时效和岗位条件。导入与模式猜测不能直接计入。仅按当前行计算的历史结果不能还原过去所有状态。
+7. **验证方式以实际写入器为准。** 旧数据保留 smtp_rcpt、provider_reported、operator。第三方邮箱验证器写入 third_party_api，需同时满足状态与四态判定均为 VALID、非通配、个人邮箱及时效条件。岗位证据另用于本次核验。导入与模式猜测不能直接计入。仅按当前行计算的历史结果不能还原过去所有状态。
 
 ---
 
@@ -318,8 +306,8 @@ week（ISO week，UTC 周一起）
 2. 任何口径变更（分子/分母/排除项/窗口/分层）必须升 `version` 并在机器字典 changelog 记录 `breaking: true|false`；breaking 变更须附新旧口径 ≥30 天重叠对比。
 3. 变更流程：提出 → 数据工程评审 → 产品确认 → 按工作区规则合入。
 4. 「为提升指标而放宽验证口径」一律按 breaking 变更处理并用人工裁决样本复核；未走流程的口径修改视为缺陷。
-5. **机器化**：`docs/metrics/dictionary/*.json`（`metric-definition/v1`，按 tier 分文件）+ `docs/metrics/schemas/metric-definition.v1.schema.json` + `docs/metrics/schemas/sources.v1.json`；本地校验命令为 `node scripts/metrics/metrics-lint.mjs`（检查字段词表、ID/名称唯一、tier 与 ID 前缀一致、来源登记、changelog 连续性以及 `docs/metrics/alerts/rules.v1.json`）。查询表达式检查状态以 `exprStatus` 字段为准。
-6. 本 markdown 与机器字典必须同步修改：口径变更同时改两处并升版本；`node scripts/metrics/metrics-lint.mjs` 保证机器侧自洽，人工版负责解释与上下文。
+5. **机器化**：`docs/metrics/dictionary/*.json`（`metric-definition/v1`，按 tier 分文件）+ `docs/metrics/schemas/metric-definition.v1.schema.json` + `docs/metrics/schemas/sources.v1.json`；本地校验命令为 `node scripts/metrics/metrics-lint.mjs`（检查字段词表、ID/名称唯一、tier 与 ID 前缀一致、来源登记、changelog 连续性、非「待核」基准必带 https URL 以及 `docs/metrics/alerts/rules.v1.json`）。同一命令还离线核对真实合同：`sources.v1.json` 各级别与迁移回放后的现存表一致，`reject-reasons.v1.json` 与 `RawSourceDispositionCode`、数据库回执函数一致，`metric-queries.ts` / `metrics-snapshot.mjs` 的 ID、版本、窗口、CI、分层与字典一致且每个 ACTIVE 指标有未跳过的实现，度量代码不读 `contact_point.value`。合并前加 `--base <基线提交>` 校验不删行、RETIRED 不复用、口径字段变更必升版本、已发布 changelog 只增不改。已知但待决策的漂移登记在 `docs/metrics/schemas/lint-waivers.v1.json`，修复后必须删除对应豁免。查询表达式检查状态以 `exprStatus` 字段为准。
+6. 本 markdown 与机器字典必须同步修改：口径变更同时改两处并升版本；`node scripts/metrics/metrics-lint.mjs` 校验 §3 表格与 JSON 的 ID、名称、单位、版本、状态和指标总数一致；窗口与 strata 列仍是自由文本，以 JSON 为准，人工版负责解释与上下文。
 
 ---
 

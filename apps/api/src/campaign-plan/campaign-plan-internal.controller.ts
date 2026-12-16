@@ -16,7 +16,7 @@ import {
 } from '@nestjs/swagger';
 import { envelope, type Enveloped } from '../common/envelope';
 import { ExecutionBudgetAuthorityService } from '../execution-budget/execution-budget-authority.service';
-import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
+import { operationIdentity } from '../execution-limits/operation-identity';
 import {
   asExecutionBudgetHttpBoundary,
   EXECUTION_BUDGET_GRANT_HEADER,
@@ -162,7 +162,7 @@ export function parseCampaignPlanDraftBody(value: unknown): CampaignPlanDraftBod
     requestInvalid();
   }
   return Object.freeze({
-    workspaceId: uuid(input.workspaceId),
+    workspaceId: uuid(input.workspaceId).toLowerCase(),
     campaignId: uuid(input.campaignId),
     jobId: uuid(input.jobId),
     objective,
@@ -266,18 +266,18 @@ export class CampaignPlanInternalController {
     @Headers(EXECUTION_BUDGET_GRANT_HEADER.toLowerCase()) grant?: string,
   ): Promise<Enveloped<{ jobId: string }>> {
     const parsed = parseCampaignPlanDraftBody(body);
-    const scope = workspaceExecutionBudgetRequestScope({
+    const scope = operationIdentity({
       operation: 'POST /campaigns/:campaignId/plan-drafts',
       campaignId: parsed.campaignId,
       body: { jobId: parsed.jobId },
     });
     const binding = await asExecutionBudgetHttpBoundary(async () => {
-      const verified = await this.authority.verifyWorkspaceGrant({
+      const verified = this.authority.prepareDraft({
         compactJws: grant,
         identity: { workspaceId: parsed.workspaceId },
         scope,
       });
-      return this.authority.consumeVerifiedWorkspaceGrant(verified);
+      return this.authority.bindDraft(verified);
     });
     await this.launcher.launch({
       ...parsed,

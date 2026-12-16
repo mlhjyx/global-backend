@@ -2,7 +2,7 @@ import { duplicateBuyerWhere } from '../../lead/lead-query-hygiene';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { scopeIndependentEnrichment } from '../enrichment-identity';
-import { loadIcpBrief, type FitJudgeCompany } from '../fit-judge';
+import { leadFitProjectionHash, loadIcpBrief, type FitJudgeCompany } from '../fit-judge';
 import {
   WEBSITE_PROFILE_PARSER_MARKER,
   WEBSITE_PROFILE_PARSER_VERSION,
@@ -87,6 +87,7 @@ export interface SelectRejudgeCandidatesInput {
 
 interface CandidateCompanyRow extends FitJudgeCompany {
   readonly status: string;
+  readonly leads: readonly { fitInputHash: string | null; fitVerdict: string | null; fitReasons: unknown }[];
 }
 
 /**
@@ -126,6 +127,10 @@ export async function selectRejudgeCandidates(
       industry: true,
       status: true,
       attributes: true,
+      leads: {
+        where: { workspaceId: input.workspaceId, icpId: input.icpId },
+        select: { fitInputHash: true, fitVerdict: true, fitReasons: true },
+      },
     },
   })) as CandidateCompanyRow[];
 
@@ -141,52 +146,54 @@ export async function selectRejudgeCandidates(
     }));
   }
 
-  const preparedByCompany = new Map<
-    string,
-    { inputDigest: string; promptHash: string; rubricVersion: string }
-  >();
-  for (const company of activeCompanies) {
-    const scoped: FitJudgeCompany = {
+  // Replaying A after B can reuse the original immutable record for A. A timestamp
+  // (including ties) cannot tell us which result is currently projected on the Lead.
+  const projected = new Map(activeCompanies.flatMap(company => {
+    const lead = company.leads[0];
+    if (!lead?.fitInputHash) return [];
+    const prepared = prepareJudgeCall(icpBrief, {
       ...company,
       attributes: scopeIndependentEnrichment(company),
-    };
-    const prepared = prepareJudgeCall(icpBrief, scoped);
-    preparedByCompany.set(company.id, {
-      inputDigest: prepared.inputDigest,
-      promptHash: prepared.prompt.promptHash,
-      rubricVersion: prepared.prompt.rubricVersion,
     });
-  }
+    return [[company.id, {
+      lead, inputDigest: prepared.inputDigest, promptHash: prepared.prompt.promptHash,
+      rubricVersion: prepared.prompt.rubricVersion,
+    }] as const];
+  }));
 
-  const existingRecords = await tx.judgmentRecord.findMany({
+  const existingRecords = projected.size ? await tx.judgmentRecord.findMany({
     where: {
       workspaceId: input.workspaceId,
       icpId: input.icpId,
       judgeLevel: 2,
-      canonicalCompanyId: { in: activeCompanies.map((company) => company.id) },
+      failureCode: null,
+      canonicalCompanyId: { in: [...projected.keys()] },
     },
     select: {
       canonicalCompanyId: true,
       inputDigest: true,
       promptHash: true,
       rubricVersion: true,
+      outputDigest: true,
     },
-  });
+  }) : [];
 
-  const freshKeys = new Set(
-    existingRecords.map(
-      (row) =>
-        `${row.canonicalCompanyId}\u0000${row.inputDigest}\u0000${row.promptHash}\u0000${row.rubricVersion}`,
-    ),
-  );
+  const fresh = new Set<string>();
+  for (const row of existingRecords) {
+    const expected = projected.get(row.canonicalCompanyId);
+    if (!expected || row.inputDigest !== expected.inputDigest || row.promptHash !== expected.promptHash ||
+        row.rubricVersion !== expected.rubricVersion) continue;
+    const { lead } = expected;
+    if (lead.fitInputHash === leadFitProjectionHash(
+      input.workspaceId, input.icpId, row.canonicalCompanyId, row, lead.fitVerdict, lead.fitReasons,
+    )) fresh.add(row.canonicalCompanyId);
+  }
 
   const selected: RejudgeCandidate[] = [];
   for (const company of activeCompanies) {
     const needsWebV2 = input.refreshWebsiteProfile && needsWebsiteProfileV2Refresh(company);
     const needsVies = input.refreshCorroboration && needsViesBackfill(company.attributes);
-    const expected = preparedByCompany.get(company.id)!;
-    const digestKey = `${company.id}\u0000${expected.inputDigest}\u0000${expected.promptHash}\u0000${expected.rubricVersion}`;
-    const needsDigest = !freshKeys.has(digestKey);
+    const needsDigest = !fresh.has(company.id);
     if (needsWebV2 || needsVies || needsDigest) {
       selected.push({
         canonicalCompanyId: company.id,

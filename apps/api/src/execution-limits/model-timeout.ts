@@ -1,13 +1,7 @@
 import { STATELESS_TASK_HARD_LIMITS } from './task-limits';
 
-export function resolveModelTaskTimeoutMs(
-  registeredTimeoutMs: number | undefined,
-  bypassBudget: boolean,
-): number | undefined {
-  return (
-    registeredTimeoutMs ??
-    (bypassBudget ? STATELESS_TASK_HARD_LIMITS.defaultModelTimeoutMs : undefined)
-  );
+export function resolveModelTaskTimeoutMs(registeredTimeoutMs: number | undefined): number {
+  return registeredTimeoutMs ?? STATELESS_TASK_HARD_LIMITS.defaultModelTimeoutMs;
 }
 
 /**

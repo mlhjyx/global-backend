@@ -1,3 +1,5 @@
+import { AGENT_KEYS } from "./agent-catalog";
+import { AGENT_DECISION_TYPES } from "./agent-runtime";
 import { Prisma } from "@prisma/client";
 import type { PrismaService } from "../prisma/prisma.service";
 
@@ -7,7 +9,7 @@ import type { PrismaService } from "../prisma/prisma.service";
  * - 唯一写入口 `record`：INSERT … ON CONFLICT ("workspace_id", "run_id", "step_type",
  *   "discriminator") DO NOTHING —— 活动重试（同回合重放）不翻行。
  * - 刻意**不提供** UPDATE / DELETE 方法；DB 侧 app_user 也无对应权限（负向测试 4）。
- * - 证据字段只许 URL + 抓取时间 + 支持关系；被否候选只许公司引用 id（PII 红线）。
+ * - 现有写入方只提供聚合、来源码与候选引用，不存原文。
  */
 
 export type AgentStepType = "discovery.query" | "discovery.quick_scan";
@@ -23,11 +25,13 @@ export interface AgentDecisionTraceWrite {
   readonly decisionType: string;
   /** 回合幂等键：source.route 用 queryKey；fit.judge 用批次内容哈希。 */
   readonly discriminator: string;
-  readonly chosenOption?: unknown;
+  readonly chosenOption?:
+    | { sourceClass: string; buyerSegment?: string; sources: readonly string[] }
+    | { batchSize: number; judged: number; verdicts: Readonly<Record<string, number>> };
   readonly score?: number | null;
   readonly reasonCode?: string | null;
-  readonly evidence?: unknown;
-  readonly rejectedCandidates?: unknown;
+  readonly evidence?: readonly never[];
+  readonly rejectedCandidates?: readonly { candidateRef: string; rejectReason: string; revivable: boolean }[];
   readonly costEstimatedMicros?: number | null;
   readonly costActualMicros?: number | null;
 }
@@ -67,7 +71,42 @@ export interface AgentDecisionTraceReader {
 
 type TransactionClient = Pick<Prisma.TransactionClient, "$executeRaw" | "$queryRaw">;
 
-const EMPTY_ARRAY = [] as const;
+// Only the two aggregate payloads produced by discovery may cross this write boundary.
+// Never serialize an arbitrary caller object (including any custom toJSON method).
+function traceData(trace: AgentDecisionTraceWrite) {
+  const invalid = (): never => { throw new TypeError('INVALID_DECISION_TRACE'); };
+  const code = (v: string) => typeof v === 'string' && /^[a-z][a-z0-9_.:-]{0,127}$/i.test(v) ? v : invalid();
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0 ? n : invalid();
+  const route = trace.stepType === 'discovery.query';
+  if (trace.evidence?.length ||
+      trace.workflowId != null && !/^[a-z0-9:_-]{1,160}$/i.test(trace.workflowId) ||
+      trace.reasonCode != null && !code(trace.reasonCode)) invalid();
+  if (route) {
+    if (trace.agentKey !== AGENT_KEYS.sourceScout || trace.decisionType !== AGENT_DECISION_TYPES.sourceRoute ||
+        !/^(?:[a-f0-9]{64}|legacy:[a-f0-9]{40})$/.test(trace.discriminator)) invalid();
+  } else if (trace.stepType !== 'discovery.quick_scan' || trace.agentKey !== AGENT_KEYS.qualifier ||
+      trace.decisionType !== AGENT_DECISION_TYPES.fitJudge ||
+      !/^(?:skill-gate|batch:[a-f0-9]{40})$/.test(trace.discriminator)) invalid();
+  const rejected = Array.from(trace.rejectedCandidates ?? [], row => ({
+    candidateRef: route ? code(row.candidateRef) :
+      (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(row.candidateRef) ? row.candidateRef : invalid()),
+    rejectReason: code(row.rejectReason),
+    revivable: typeof row.revivable === 'boolean' ? row.revivable : invalid(),
+  }));
+  const option = trace.chosenOption;
+  if (!option) return { chosen: null, rejected };
+  if (route && 'sources' in option) {
+    return { chosen: {
+      sourceClass: code(option.sourceClass), sources: Array.from(option.sources, code),
+      ...(option.buyerSegment ? { buyerSegment: code(option.buyerSegment) } : {}),
+    }, rejected };
+  }
+  if (!route && 'verdicts' in option) {
+    const verdicts = Object.fromEntries(Object.entries(option.verdicts).map(([k, n]) => [code(k), count(n)]));
+    return { chosen: { batchSize: count(option.batchSize), judged: count(option.judged), verdicts }, rejected };
+  }
+  return invalid();
+}
 
 export class PrismaAgentDecisionTraceStore
   implements AgentDecisionTraceStore, AgentDecisionTraceReader
@@ -75,8 +114,7 @@ export class PrismaAgentDecisionTraceStore
   constructor(private readonly prisma: Pick<PrismaService, "withWorkspace">) {}
 
   async record(trace: AgentDecisionTraceWrite): Promise<void> {
-    const evidence = trace.evidence ?? EMPTY_ARRAY;
-    const rejected = trace.rejectedCandidates ?? EMPTY_ARRAY;
+    const { chosen, rejected } = traceData(trace);
     await this.prisma.withWorkspace(trace.workspaceId, async (tx: TransactionClient) => {
       await tx.$executeRaw(Prisma.sql`
         INSERT INTO "agent_decision_trace"
@@ -89,9 +127,9 @@ export class PrismaAgentDecisionTraceStore
            ${trace.workflowId ?? null}, ${trace.parentTraceId ?? null}::uuid,
            ${trace.stepType}, ${trace.agentKey}, 'agent', ${trace.attempt ?? 1},
            ${trace.decisionType}, ${trace.discriminator},
-           ${trace.chosenOption === undefined ? null : JSON.stringify(trace.chosenOption)}::jsonb,
+           ${chosen === null ? null : JSON.stringify(chosen)}::jsonb,
            ${trace.score ?? null}, ${trace.reasonCode ?? null},
-           ${JSON.stringify(evidence)}::jsonb, ${JSON.stringify(rejected)}::jsonb,
+           '[]'::jsonb, ${JSON.stringify(rejected)}::jsonb,
            ${trace.costEstimatedMicros ?? null}, ${trace.costActualMicros ?? null})
         ON CONFLICT ("workspace_id", "run_id", "step_type", "discriminator") DO NOTHING
       `);

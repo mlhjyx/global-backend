@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `JUDGE_CONTRACT_MODE` | `off`（默认）/ `shadow` / `enforce` | `off` 走旧 v1 四门判定；`shadow` 双跑（Lead 仍由 v1 决定，v2 容错写 `judgment_record`）；`enforce` 改用 v2 聚合结果驱动 Lead |
 | `JUDGE_PANEL_MODE` | `off`（默认）/ `shadow` / `enforce` | 仅在 v2 路径且结果为 borderline `UNKNOWN`（非证据门/注入/拒答）时触发三模型面板；`shadow` 只记录观察，`enforce` 用多数票定结论 |
-| `JUDGE_CORROBORATION_MODE` | `enforce`（默认）/ `shadow` / `off` | v2 跨源佐证门：结论类判定需至少两层独立证据支撑，不足时在 `enforce` 下自动降级为 `weak` / `UNKNOWN` |
+| `JUDGE_CORROBORATION_MODE` | `enforce`（默认）/ `shadow` / `off` | v1、v2 跨源佐证门：结论类判定需至少两层独立证据支撑，不足时在 `enforce` 下自动降级为 `weak` / `UNKNOWN` |
 
 `JUDGE_CONTRACT_MODE` 与 `JUDGE_PANEL_MODE` 填了非法值时，运行时会安全回落到 `off`，避免拼写错误改变线上判定。
 
@@ -41,13 +41,13 @@ pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts \
 需要 `acquisition:write` 权限，返回 `202 Accepted`：
 
 - **前置条件**：必须处于 `JUDGE_CONTRACT_MODE=enforce` 且目标 ICP 为 `ACTIVE`，否则返回 `409 INVALID_STATE`。
-- **请求限制**：单次 `maxCompanies` 上限 100、`batchSize` 范围 1–25（默认 25），超出直接 `400` 不静默夹取；必填幂等键 `attemptId`；支持通过 `companyIds` 做定向小批验证，`includeFresh: true` 仅允许与 `companyIds` 联用。
+- **请求限制**：单次 `maxCompanies` 上限 100、`batchSize` 范围 1–25（默认 25），超出直接 `400` 不静默夹取；必填幂等键 `attemptId`。同空间、同 ICP 的同键重试会校验规范化请求。参数一致时返回首次受理回执，参数变化时返回 `409 IDEMPOTENCY_CONFLICT`。回执与入队事件在同一事务内写入。支持通过 `companyIds` 做定向小批验证，`includeFresh: true` 仅允许与 `companyIds` 联用。
 - **三条件收敛**：默认 `includeFresh=false` 时，只纳入非 `SUPPRESSED` 且满足以下任一条件的公司：
   1. 开启 `refreshWebsiteProfile`、有域名、尚未写入最新解析版本且缺 `vat_id`；
   2. 开启 `refreshCorroboration`、有非匿名国别的有效欧盟 `vat_id`、尚无 VIES 核验且未命中当前税号尝试标记；
   3. 按当前 ICP 与公司快照算出的 `(inputDigest, promptHash, rubricVersion, judgeLevel=2)` 在 `judgment_record` 中尚不存在。
 
-  全部收敛后再次以相同条件触发会直接返回 `409 NO_REJUDGE_CANDIDATES`。
+  候选全部收敛后，使用新 `attemptId` 发起同样范围的请求会得到 `409 NO_REJUDGE_CANDIDATES`。已受理请求的重试仍需通过模式、权限和画像状态检查。
 - **人工决策保护**：请求写入 Outbox `LeadRejudgeRequested` 并由 `rejudgeWorkflow` 分批执行，末段发 `QualifyRequested` 重算评分。重判只追加 `judgment_record` 并刷新 `fitVerdict` 投影，L0 门和末段评分均保护人工已决定的 `QUALIFIED` / `CONTACTED` / `CONVERTED` 状态。
 
 建议先传 5 家左右的 `companyIds` 小批核对结果（确认 `judgment_record.run_id` 为空、VIES 核验无街道地址泄露、人工既有线索状态未改动），再放量执行。

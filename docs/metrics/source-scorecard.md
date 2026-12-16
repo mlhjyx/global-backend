@@ -35,4 +35,4 @@ node scripts/metrics/source-scorecard.mjs --days 30 --out sc.json
 
 ## 4. 拒收原因码字典
 
-`docs/metrics/schemas/reject-reasons.v1.json` 登记代码、含义、owner 与处置动作（来源：`apps/api/src/discovery/raw-source-ingestion.ts` 与实际线上值）。新增/变更原因码时同步字典，否则记分卡会报漂移信号。
+`docs/metrics/schemas/reject-reasons.v1.json` 登记代码、含义、owner、处置动作与回执状态 `ingestStatus`（来源：`apps/api/src/discovery/raw-source-ingestion.ts` 的 `RawSourceDispositionCode` 与数据库函数 `raw_source_nonaccepted_receipt_valid_v2`）。新增/变更原因码时同步字典：`node scripts/metrics/metrics-lint.mjs` 断言三者键集合与 REJECTED/QUARANTINED 归属完全一致，未同步即失败；线上出现未登记代码时记分卡另报漂移信号。

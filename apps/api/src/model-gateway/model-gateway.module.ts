@@ -5,8 +5,6 @@ import { ModelRouter } from './model-router';
 import { ModelProviderRegistry } from './model-provider.registry';
 import { buildGatewayProvider } from './model-providers.config';
 import { AiTraceSink } from './ai-trace.sink';
-import { TOOL_BUDGET_STORE } from '../tools/budget-store';
-import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   createSuspendedSourceDomainsReader,
@@ -25,10 +23,6 @@ import {
     ModelRouter,
     AiTraceSink,
     {
-      provide: TOOL_BUDGET_STORE,
-      useFactory: createWorkspaceBudgetStore,
-    },
-    {
       provide: SUSPENDED_SOURCE_DOMAINS_READER,
       useFactory: (prisma: PrismaService) =>
         createSuspendedSourceDomainsReader(prisma),
@@ -36,7 +30,7 @@ import {
     },
     { provide: ModelGateway, useClass: RouterModelGateway },
   ],
-  exports: [ModelGateway, TOOL_BUDGET_STORE],
+  exports: [ModelGateway],
 })
 export class ModelGatewayModule implements OnModuleInit {
   private readonly logger = new Logger('ModelGateway');

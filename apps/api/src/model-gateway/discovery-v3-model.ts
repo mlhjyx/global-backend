@@ -16,7 +16,7 @@ import {
 } from '../durable-results/discovery-v3-operation-contract';
 import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscoveryV3WireReceipt } from '../durable-results/discovery-v3-operation-scope';
 import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
-import { assertStatelessModelCallLimits } from '../execution-budget/legacy-execution-budget-mode';
+import { assertStatelessModelCallLimits } from '../execution-limits/task-limits';
 import { definiteModelFailureCode } from './definite-model-failure';
 import { assertAcquisitionWebSearchResponse } from './acquisition-web-search-model';
 import { discoveryV3GatewayReportedCost, type DiscoveryV3GatewayEvidence } from './discovery-v3-gateway-contract';
@@ -29,9 +29,7 @@ import { microusdFromTokens } from './model-token-cost';
 import { boundedModelTokenCount, boundedWebSearchCount } from './model-usage-boundary';
 import { OpenAICompatibleProvider } from './providers/openai-compatible.provider';
 import { ProviderOutputError, ProviderOutputUnresolvedError, ProviderTransportError } from './providers/provider-output-error';
-import {
-  resolveModelTaskTimeoutMs,
-} from './router-model-gateway-bypass';
+import { resolveModelTaskTimeoutMs } from '../execution-limits/model-timeout';
 import { withTaskTimeoutSignal } from './task-timeout';
 import type {
   AiContext,
@@ -232,7 +230,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
 }): Promise<ModelResult<T>> {
   const { context, registeredTask } = options;
   if (context.platformEgress) throw new Error('DISCOVERY_V3_MODEL_SCOPE_CONFLICT');
-  const timeoutMs = resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, true)!;
+  const timeoutMs = resolveModelTaskTimeoutMs(registeredTask?.timeoutMs);
   const signal = withTaskTimeoutSignal(options.signal, timeoutMs);
   const provider = discoveryV3ModelProvider({
     scope: options.scope, context, provider: options.provider, timeoutMs,

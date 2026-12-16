@@ -16,9 +16,11 @@
 3. 专利子集按[持久化迁移](../../packages/db/prisma/migrations/20261215160000_patent_subset_logged/migration.sql)逐表核对。隔离库中 `patent` 下的九张表和原有 `sync_run` 均应为 `pg_class.relkind='r'`、`relpersistence='p'`。正常崩溃恢复保留已提交数据。已转换的表跳过 DDL。仍为 UNLOGGED 的表会整表重写、重建索引并持有排他锁至事务结束，大库需安排维护窗口，预留新旧文件及 WAL 空间。
 
    手工逐表执行 `SET LOGGED` 时先转父表 `assignee_dict`、`publication`，再转子表 `publication_assignee`、`publication_inventor`，因为持久表的外键不能指向 UNLOGGED 表。若备份早于持久化迁移，恢复后趁专利数据表仍为空先执行迁移，确认十张表均为持久表后再重灌。全量重建时 TRUNCATE 后的 COPY 和索引重建也会产生大量 WAL。
-4. 日常备份和迁移前备份都要保留结构及 `patent.sync_run` 账目，对下列每个表单独传入 `--exclude-table-data=patent.<表名>`。仅用 `--no-unlogged-table-data` 已无法排除它们。用 `pg_restore -l` 核对这九表没有 TABLE DATA，账目仍有 TABLE DATA。
+4. 日常备份和迁移前备份都要保留结构及 `patent.sync_run` 账目，对持久化迁移中的九张表逐一传入 `--exclude-table-data=patent.<表名>`。仅用 `--no-unlogged-table-data` 已无法排除它们。用 `pg_restore -l` 核对这九表没有 TABLE DATA，账目仍有 TABLE DATA。
 
-   `assignee_dict`、`benchmark_anchor`、`citation_edge`、`corporate_publication_recall`、`data_generation`、`publication`、`publication_assignee`、`publication_inventor`、`publication_research`。
+   [核对工具](../../scripts/check-discovery-contracts.mjs)从持久化迁移读取表名单。从仓根执行 `pg_restore -l "$DUMP" | node scripts/check-discovery-contracts.mjs --patent-toc`，同时核对管道两端退出码。十张表的结构都应存在，且其中只有账目保留数据条目。目录通过后仍需验证归档可读和实际还原。
+
+   `node scripts/check-discovery-contracts.mjs --patent-catalog-sql` 打印持久化核对查询。经授权在恢复库中执行，结果应为空，缺表或错误类型会逐表返回。
 
    恢复后查[读取状态](../../apps/api/src/patents/patent-subset-query.service.ts)。清表任务心跳有效时为 `rebuilding`。六张核心表非空且哨兵与最新成功代次匹配才为 `ready`。否则有就绪或清表历史时为 `truncated_after_crash`（兼容名称，不能据此断定崩溃），无此历史为 `empty_uninitialized`。查询异常单独降级。不要把不可用解释为没有专利。
 
@@ -28,7 +30,7 @@
 ## 发现、取证和交付的核对顺序
 
 1. 先在卖家档案确认具体产品，再沿画像、计划、运行、线索、采纳包追踪同一单。产品名称相近时优先用产品 ID，名称只接受归一化后的唯一匹配。画像保留当时的 `product_scope`。勾选为空、从未勾选和只有探索词含义不同。找人读取本画像的采购岗位，不能用公司的业务类型代替岗位。撤回、改型号或改动关键证据后，先复核，再为这份订单起草。
-2. 查原始记录和归属时，分清来源观测、公司、成交机会。目录网页的位置变化不能产生新会员。同域多法人和不同地区相同裸登记号都需要独立证据。已有原始关联优先，无法消歧时保留分离。新规则不改写历史主体。工商数据只选可处理的澳大利亚 ABN、巴西 CNPJ 帧，保留当时的快照。物化跳过的过期记录见 `staleRegistryRecords`，重新核验帧状态再处理。
+2. 查原始记录和归属时，分清来源观测、公司、成交机会。分页变化可能改变来源观测编号。用同一会员换页的样本核对公司归属，不能将新增观测直接计成新增买家。同域多法人和不同地区相同裸登记号都需要独立证据。已有原始关联优先，无法消歧时保留分离。新规则不改写历史主体。工商数据只选可处理的澳大利亚 ABN、巴西 CNPJ 帧，保留当时的快照。物化跳过的过期记录见 `staleRegistryRecords`，重新核验帧状态再处理。
 3. 查动作回执。找人的 `visible` 是当前可见人数，`created` 是本轮新增可见人员，`newChannels` 只计旧人新渠道。流式深挖在联系人事务内记 `contact_write_delta_v1`。重试先读这条回执，再核对公司作业终态。资料更新、重判排队和最终判定改变分开看。只有 OCR 待核依据的号码留在核验视图，不能进入四字段交付通道。
 4. 查[指标口径](../metrics/metric-dictionary.md)。引入新版本指标前先同步定义，确认观测时间、数据版本、分母与单项失败。以独立主体和有依据的联系路径核算增量，重复运行、来源补证和已有联系人不能当成新增买家。
 
@@ -64,13 +66,13 @@
 - 只有表内行但缺少同步账目，或行时间落在最近一次同步窗口以外，不能作为有效研究证据。最近一次同步在途、失败、未完成或未导入任何行时，研究结果暂停提供。
 - 以当前文献数为分母，核对同号、研究同步时间不早于主文献且位于最近一次成功同步起止时间内的行数。另记有效技术词和相似文献的非空覆盖，保留源表版本、许可、校验摘要和实际扫描量。
 
-读取服务的 `researchEvidence=linked` 仅表示探针至少找到一条符合上述时间条件的关联。没有命中为 `unknown`，同步受阻为 `blocked`。只有 `linked` 会设置 `researchReady=true`。恢复验收还须全量核对，不能用一次探针代替。来源为 Google Patents Public Datasets 的 [Google Patents Research](https://console.cloud.google.com/bigquery?p=patents-public-data&d=google_patents_research&t=publications&page=table) 时，保留 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名、提取日期及字段裁剪说明。
+读取服务的 `researchEvidence=linked` 仅表示探针至少找到一条符合上述时间条件的关联。没有命中为 `unknown`，同步受阻为 `blocked`。只有 `linked` 会设置 `researchReady=true`。恢复验收还须全量核对。用 `node scripts/check-discovery-contracts.mjs --patent-research-sql` 打印只读聚合查询，在获准的隔离恢复库执行。按 `publications` 核算关联、技术词与相似文献覆盖。当前文献为零时不计算比率。最近同步没有成功完成时，该查询不会回退到旧批次。来源为 Google Patents Public Datasets 的 [Google Patents Research](https://console.cloud.google.com/bigquery?p=patents-public-data&d=google_patents_research&t=publications&page=table) 时，保留 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名、提取日期及字段裁剪说明。
 
 ## 专利重建失锁与接管
 
 离线全量重建时保留 `--presort-dir`，不要为加速导入临时切回 UNLOGGED，以免崩溃清空数据，转回持久表还需整表重写。若 WAL 触发的频繁检查点拖慢重建，在获准的维护窗口核对磁盘余量、记录原值后，可临时调高实例的 `max_wal_size`（如 `16GB`）。修改配置后执行 `SELECT pg_reload_conf();`，用 `SHOW max_wal_size;` 确认生效，无需重启。该值是软限制，重建期间监测磁盘占用，结束后恢复原值、重新加载并核对。
 
-同一数据库只允许一个装载进程持有导入锁。先核对进程、运行账目和数据库实际持锁状态。进程退出后，锁可能已经释放，旧账目仍显示重建中。新运行完成全量发布时会把更早、仍在重建的全量装载记为失败，保留其用量与恢复记录。
+同一数据库只允许一个装载进程持有导入锁。先核对进程、运行账目和数据库实际持锁状态。进程退出后，锁可能已经释放，旧账目仍显示重建中。全量发布会将本次以外仍处于 `REBUILDING`、尚未就绪的全量清表任务标为失败，保留用量与恢复记录。该更新依赖导入锁互斥，未按起始时间过滤。
 
 - `PATENT_IMPORT_ALREADY_RUNNING` 表示已有持锁者或上一任务的写事务仍在执行。等该事务结束后再从已校验的本地快照重跑。不要强行解锁或手工改代次。
 - `PATENT_IMPORT_LOCK_LOST` 表示旧进程已无权继续写入或清理。先查新运行的账目，再核对新代次、文献样本、索引和自动清理设置。旧任务的清理错误不能单独证明当前数据有问题。
@@ -80,6 +82,6 @@
 
 ### 研究同步与主库重建并发
 
-研究同步和本地恢复应在写入事务开始时调用装载器的 `lockPatentResearchSync(tx)`。SQL 客户端须在同一事务依次用 `pg_try_advisory_xact_lock` 独占两组整数键，先取 `(1346458693,1178947139)`（PATE、FENC），再取 `(1346458693,1280262468)`（PATE、LOAD）。任一失败立即回滚，不要在另一连接上检查后再写入。只取 LOAD 无法排除上一会话断线时仍在运行的写事务。
+装载器提供 `lockPatentResearchSync(tx)`。研究同步或本地恢复的写入方须在写入事务开始时调用它，核对实际调用与失败回滚记录。SQL 客户端须在同一事务依次用 `pg_try_advisory_xact_lock` 独占两组整数键，先取 `(1346458693,1178947139)`（PATE、FENC），再取 `(1346458693,1280262468)`（PATE、LOAD）。任一失败立即回滚，不要在另一连接上检查后再写入。只取 LOAD 无法排除上一会话断线时仍在运行的写事务。
 
 分析表和清理表的维护操作也会阻止接管，直至操作结束。确认失锁后，旧任务应停止恢复索引和自动清理设置，交给有写入权的接管任务处理。研究账目不参与全量清表任务的新旧排序。

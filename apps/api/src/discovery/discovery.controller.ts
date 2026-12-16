@@ -44,8 +44,8 @@ import {
 } from './contact-channel-openapi';
 import { CONTACT_OUTREACH_MODES, CONTACT_PHONE_TYPES } from './contact-channel-types';
 import {
+  asExecutionBudgetHttpBoundary as mapExecutionErrors,
   asContactEnrichmentHttpBoundary,
-  asExecutionBudgetHttpBoundary,
   EXECUTION_ERROR_SCHEMA,
 } from '../execution-budget/execution-budget-grant.decorator';
 
@@ -138,8 +138,7 @@ export class DiscoverContactsDto {
 
   @ApiPropertyOptional({
     description:
-      '客户端每次点击生成的幂等键（UUID）。用于把同一公司的多次联系人发现隔离到各自预算账户，' +
-      '避免重复点击触发 EXECUTION_BUDGET_GRANT_REUSED；缺省时保持旧请求哈希。',
+      '每次新尝试使用不同 UUID，同一次请求重试沿用原值。',
     format: 'uuid',
   })
   @IsOptional()
@@ -149,7 +148,7 @@ export class DiscoverContactsDto {
 
 /**
  * P1-10 邮箱富集请求体（body 必填：lawfulBasis 缺失在服务层以
- * CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED 拒绝，且不消耗 Grant）。
+ * CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED 拒绝）。
  */
 export class EnrichContactsDto {
   @ApiProperty({
@@ -218,7 +217,7 @@ export class EnrichContactsDto {
   maxProbe?: number;
 
   @ApiPropertyOptional({
-    description: '客户端每次请求生成的幂等键（UUID），隔离到各自的预算账户与请求哈希',
+    description: '新尝试使用独立 UUID，重试使用原请求的幂等键。',
     format: 'uuid',
   })
   @IsOptional()
@@ -767,7 +766,7 @@ export class DiscoveryController {
     @Body() dto?: DiscoverContactsDto,
   ) {
     return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
+      await mapExecutionErrors(() =>
         this.discovery.discoverContacts(
           ctx,
           id,
@@ -868,7 +867,7 @@ export class DiscoveryController {
     @Body() dto?: VerifyContactPointDto,
   ) {
     return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
+      await mapExecutionErrors(() =>
         this.discovery.verifyContactPoint(
           ctx,
           pointId,
@@ -882,7 +881,6 @@ export class DiscoveryController {
               : undefined,
             allowPersonalWithoutBasis: dto?.allowPersonalWithoutBasis,
           },
-          undefined,
           dto,
         ),
       ),
@@ -911,7 +909,7 @@ export class DiscoveryController {
     @Body() dto?: GuessEmailsDto,
   ) {
     return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
+      await mapExecutionErrors(() =>
         this.discovery.guessEmailsForCompany(
           ctx,
           id,
@@ -927,7 +925,6 @@ export class DiscoveryController {
             maxContacts: dto?.maxContacts,
             maxProbe: dto?.maxProbe,
           },
-          undefined,
           dto,
         ),
       ),

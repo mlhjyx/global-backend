@@ -3,7 +3,7 @@ import { createFinderDispatch } from '../finders/finder-dispatch';
 import { types } from "node:util";
 import { ForbiddenException } from "@nestjs/common";
 import { isCanonicalArtifactUuid } from "../../durable-results/artifact/artifact.types";
-import { enrichContactsExecutionBudgetRequestScope } from "../../execution-budget/execution-budget-request-scope";
+import { enrichContactsIdentity, operationKey } from "../../execution-limits/operation-identity";
 import { isValidLawfulBasis } from "../../discovery/compliance/email-verification-gate";
 import type { LawfulBasis } from "../../discovery/provider-contract";
 import type { PrismaService } from "../../prisma/prisma.service";
@@ -45,7 +45,7 @@ import type {
   ContactEnrichmentSafetyResult,
 } from "./contact-enrichment-safety.service";
 
-function assertBypassSafetyAddress(
+function assertSafetyAddress(
   workspaceId: string,
   companyId: string,
   operationRef?: string,
@@ -58,7 +58,7 @@ function assertBypassSafetyAddress(
   }
 }
 
-function normalizeBypassHttpOptions(
+function normalizeHttpOptions(
   value: ContactEnrichmentSafetyOptions,
 ): ContactEnrichmentSafetyOptions {
   if (
@@ -137,7 +137,7 @@ function normalizeBypassHttpOptions(
  * source policy gates, suppression and DSR checks, and lawful-basis enforcement.
  * Historical execution views read the persisted business snapshots.
  */
-export function createBypassContactEnrichmentSafetyExecutor(deps: {
+export function createContactEnrichmentSafetyExecutor(deps: {
   readonly prisma: PrismaService;
   readonly env?: NodeJS.ProcessEnv;
   readonly broker: ExecutionBroker;
@@ -294,17 +294,12 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
 
   return {
     executeHttp: async (context, companyId, options) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId);
-      const normalized = normalizeBypassHttpOptions(options);
-      const scope = enrichContactsExecutionBudgetRequestScope(companyId, {
+      assertSafetyAddress(context.workspaceId, companyId);
+      const normalized = normalizeHttpOptions(options);
+      const scope = enrichContactsIdentity(companyId, {
         attemptId: normalized.attemptId,
       });
-      const accountKey = [
-        "contact.enrich",
-        scope.subjectType,
-        scope.subjectId,
-        scope.requestSha256,
-      ].join(":");
+      const accountKey = operationKey(scope);
       const { rateLimited: _rateLimited, ...result } = await executeDirect({
         workspaceId: context.workspaceId,
         companyId,
@@ -324,11 +319,11 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       return result;
     },
     executeRun: async (input) => {
-      assertBypassSafetyAddress(input.workspaceId, input.companyId);
+      assertSafetyAddress(input.workspaceId, input.companyId);
       if (!isCanonicalArtifactUuid(input.businessRunId)) {
         throw new EnrichmentSafetyError("INVALID_PLAN");
       }
-      const normalized = normalizeBypassHttpOptions({
+      const normalized = normalizeHttpOptions({
         lawfulBasis: input.lawfulBasis,
       });
       return executeDirect({
@@ -341,7 +336,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       });
     },
     listEnrichmentExecutions: async (context, companyId, parsed) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId);
+      assertSafetyAddress(context.workspaceId, companyId);
       return listContactEnrichmentResults(
         resultsAdapters,
         context,
@@ -350,7 +345,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       );
     },
     readEnrichmentExecution: async (context, companyId, operationRef) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId, operationRef);
+      assertSafetyAddress(context.workspaceId, companyId, operationRef);
       return readContactEnrichmentResult(
         resultsAdapters,
         context,
@@ -359,7 +354,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       );
     },
     listEnrichmentQualityFacts: async (context, companyId, parsed) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId);
+      assertSafetyAddress(context.workspaceId, companyId);
       return listContactEnrichmentQualityFacts(
         resultsAdapters,
         context,
@@ -368,7 +363,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       );
     },
     readEnrichmentQualityFacts: async (context, companyId, operationRef) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId, operationRef);
+      assertSafetyAddress(context.workspaceId, companyId, operationRef);
       return readContactEnrichmentQualityFacts(
         resultsAdapters,
         context,
@@ -377,7 +372,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       );
     },
     recoverEnrichmentExecution: async (context, companyId, operationRef) => {
-      assertBypassSafetyAddress(context.workspaceId, companyId, operationRef);
+      assertSafetyAddress(context.workspaceId, companyId, operationRef);
       const scopes = new Set(context.scopes ?? []);
       if (
         !["acquisition:write", "contact-discovery:read", "compliance:manage"].every(

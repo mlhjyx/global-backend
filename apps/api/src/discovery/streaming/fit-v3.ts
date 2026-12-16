@@ -13,7 +13,12 @@ import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import type { DurableExecutionReceipt } from '../../durable-results/durable-execution-receipt';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
-import type { FitJudgment } from '../fit-judge';
+import { refusalExcerpt, type FitJudgment } from '../fit-judge';
+import {
+  parseStructuredGateStatus,
+  toGateVerificationRecord,
+  verifyFourGateConsistency,
+} from '../judgment/gate-consistency';
 import { currentDiscoveryV3OperationScope } from '../discovery-v3-operation-scope';
 import type { ManufacturerNetworkEvidence } from '../manufacturer-network-evidence';
 import {
@@ -550,7 +555,7 @@ function resolveInstallationBusiness(fit: FitV3Result & { readonly supportedSale
   const installerBusiness: InstallerBusiness = (INSTALLER_BUSINESSES as readonly unknown[]).includes(out.installer_business)
     ? out.installer_business as InstallerBusiness : 'unclear';
   const base: FitV3Result = { ...fit, installerBusiness };
-  if (isPositivePeerExclusionHit(out) || gateLooksFailed(out.material_gate ?? '')) return base;
+  if (isPositivePeerExclusionHit(out) || gateHasStructuredStatus(out.material_gate ?? '', 'fail')) return base;
   const covered = !pages.some(page => installationLanguageMissed(page.text));
   switch (installerBusiness) {
     case 'resale':
@@ -610,8 +615,8 @@ export function mapFitV3Verdict(flags: FitV3DecisionFlags): 'match' | 'weak' | '
   return 'mismatch';
 }
 
-function gateLooksFailed(gateText: string): boolean {
-  return /^(?:fail|no|reject|mismatch|不符合|排除|不通过)\b/iu.test(gateText.trim());
+function gateHasStructuredStatus(gateText: string, expected: 'pass' | 'fail'): boolean {
+  return parseStructuredGateStatus(gateText).status === expected;
 }
 
 const PEER_EXCLUSION_WORD_RE = /同行|竞争对手|peer\s*exclusion|competitor/iu;
@@ -621,24 +626,24 @@ const NEGATED_PEER_EXCLUSION_RE =
 function isPositivePeerExclusionHit(out: LegacyQualifyFitOutput): boolean {
   const roleGate = out.role_gate ?? '';
   const bizGate = out.business_model_gate ?? '';
-  const gateFailed = gateLooksFailed(roleGate) || gateLooksFailed(bizGate);
+  const gateFailed =
+    gateHasStructuredStatus(roleGate, 'fail') || gateHasStructuredStatus(bizGate, 'fail');
   if (!gateFailed) return false;
   const text = `${roleGate} ${bizGate} ${(out.reasons ?? []).join(' ')}`;
   if (!PEER_EXCLUSION_WORD_RE.test(text)) return false;
   return !NEGATED_PEER_EXCLUSION_RE.test(text);
 }
 
-function gateLooksPassed(gateText: string): boolean {
-  return /^(?:pass|yes|match|ok|符合|通过)\b/iu.test(gateText.trim());
-}
-
 function computeFitV3Score(verdict: 'match' | 'weak' | 'mismatch', output: LegacyQualifyFitOutput): number {
   if (verdict === 'mismatch') return 15;
   let score = verdict === 'match' ? 82 : 55;
-  if (gateLooksPassed(output.material_gate)) score += 6;
-  if (gateLooksPassed(output.role_gate)) score += 6;
-  if (gateLooksPassed(output.business_model_gate)) score += 4;
-  if (gateLooksFailed(output.material_gate) || gateLooksFailed(output.role_gate)) {
+  if (gateHasStructuredStatus(output.material_gate ?? '', 'pass')) score += 6;
+  if (gateHasStructuredStatus(output.role_gate ?? '', 'pass')) score += 6;
+  if (gateHasStructuredStatus(output.business_model_gate ?? '', 'pass')) score += 4;
+  if (
+    gateHasStructuredStatus(output.material_gate ?? '', 'fail') ||
+    gateHasStructuredStatus(output.role_gate ?? '', 'fail')
+  ) {
     score = Math.min(score, 35);
   }
   return Math.max(0, Math.min(100, score));
@@ -845,14 +850,40 @@ export async function judgeCompanyFitV3(args: {
   );
 
   const out = result.data;
-  const verdict = mapFitV3Verdict({
-    verdict: out.verdict,
-    industry_track_pass: !gateLooksFailed(out.material_gate ?? ''),
-    buyer_role_pass: !gateLooksFailed(out.role_gate ?? ''),
-    peer_exclusion_hit: isPositivePeerExclusionHit(out),
-  });
+  const refusal = refusalExcerpt(out);
+  if (refusal !== null) {
+    return {
+      rubricVersion: FIT_V3_RUBRIC_VERSION,
+      verdict: 'weak',
+      score: 55,
+      fitReasons: {
+        material: 'unclear：模型拒答，未提供实质判定',
+        role: 'unclear：模型拒答，未提供实质判定',
+        process: 'unclear：模型拒答，未提供实质判定',
+        business_model: 'unclear：模型拒答，未提供实质判定',
+        reasons: [
+          'qualify_fit 模型返回拒绝文案，未对该候选做实质判定（疑似上游内容策略拒答）；按 fail-safe 转人工复核，不自动拒绝。',
+          `原文摘录：${refusal}`,
+        ],
+      },
+      ...(result.durableReceipt ? { durableReceipt: result.durableReceipt as DurableExecutionReceipt } : {}),
+    };
+  }
+  const gateCheck = verifyFourGateConsistency(
+    {
+      material: out.material_gate ?? '',
+      role: out.role_gate ?? '',
+      process: out.process_gate ?? 'not_applicable',
+      business_model: out.business_model_gate ?? '',
+    },
+    out.verdict,
+  );
+  const verdict = gateCheck.effectiveVerdict;
   const score = computeFitV3Score(verdict, out);
   const companyOverview = extractCompanyWebsiteOverview(out.company_overview, page);
+  const baseReasons = Array.isArray(out.reasons)
+    ? out.reasons.filter((r): r is string => typeof r === 'string')
+    : [];
 
   const fit: FitV3Result = {
     rubricVersion: FIT_V3_RUBRIC_VERSION,
@@ -863,7 +894,8 @@ export async function judgeCompanyFitV3(args: {
       role: out.role_gate ?? '',
       process: out.process_gate ?? 'not_applicable',
       business_model: out.business_model_gate ?? '',
-      reasons: Array.isArray(out.reasons) ? out.reasons.filter((r): r is string => typeof r === 'string') : [],
+      reasons: gateCheck.reasonLine ? [gateCheck.reasonLine, ...baseReasons].slice(0, 16) : baseReasons,
+      gate_verification: toGateVerificationRecord(gateCheck),
     },
     ...(companyOverview ? { companyOverview } : {}),
     ...(result.durableReceipt ? { durableReceipt: result.durableReceipt as DurableExecutionReceipt } : {}),

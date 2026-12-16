@@ -959,15 +959,13 @@ export class SellerDocumentsService {
     documentId: string,
     options?: { mode?: 'failed_pages' | 'full_reparse' },
   ): Promise<SellerDocumentRow> {
+    if (!ctx.scopes?.includes('claims:review:formal')) {
+      throw new ForbiddenException({
+        error: { code: 'FORBIDDEN', message: '仅正式审核人员可重试或重新解析资料' },
+      });
+    }
     const row = await this.get(ctx, documentId);
     if (row.status === 'ready' && row.mime === 'application/pdf') {
-      const isAdminOrReviewer =
-        Boolean(ctx.scopes?.includes('claims:review:formal')) || Boolean(ctx.roles?.includes('admin'));
-      if (!isAdminOrReviewer) {
-        throw new ForbiddenException({
-          error: { code: 'FORBIDDEN', message: '仅管理员可执行已就绪资料的重读或重新解析' },
-        });
-      }
       const claimResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
         const locked = await tx.$queryRaw<
           Array<{

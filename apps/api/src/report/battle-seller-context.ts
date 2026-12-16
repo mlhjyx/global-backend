@@ -1,3 +1,4 @@
+import { eligibleWebsiteType } from '../claim/website-claim-types';
 /**
  * Battle CSV 卖方外语上下文与入站回复页脚解析器（Batch 1.8A，修 #96-4）。
  *
@@ -394,7 +395,7 @@ export async function loadBattleSellerContext(
   const claims =
     typeof rawTx.claim?.findMany === 'function'
       ? await rawTx.claim.findMany({
-          where: { companyId: args.companyId, status: { in: ['APPROVED', 'EXTRACTED'] } },
+          where: { companyId: args.companyId, AND: eligibleWebsiteType(), status: { in: ['APPROVED', 'EXTRACTED'] } },
           select: { type: true, statement: true, status: true },
           orderBy: { createdAt: 'asc' },
           take: 20,

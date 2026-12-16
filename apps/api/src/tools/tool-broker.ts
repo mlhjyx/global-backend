@@ -15,21 +15,14 @@ import { closeDefaultWebOriginSharedCache } from '../discovery/web-origin';
 import { destroySharedGenericOperationArtifactStores } from '../durable-results/artifact/generic-operation-artifact.runtime';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
-import { paidOperationKey } from "../common/paid-cost-ledger-contract";
-import { estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
 import {
   acceptedProjectionSchemasFor,
   type TypedProjectionSchema,
 } from "../durable-results/durable-result-strategy";
 import { registerContactEmailVerificationProjections } from "../durable-results/contact-email-verification-projections";
 import { assertCandidateToolExecutionAllowed } from "../runtime/development-candidate";
-import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
-import { createPlatformToolWireDispatcher } from "../platform-authority/platform-tool-wire-dispatcher";
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
-import {
-  enforceBypassToolCallLimit,
-  isWorkspaceToolBudgetBypass,
-} from "./tool-broker-bypass";
+import { assertPlatformEgressPaidContext } from "../platform-authority/platform-egress-operation";
+import { enforceToolCallLimit } from "../execution-limits/task-call-counter";
 import {
   ExecutionBroker,
   ExternalToolActionDeniedError,
@@ -41,19 +34,11 @@ import {
   assertToolExternalActionAuthorized,
 } from "./tool-contract";
 import { ToolRegistry } from "./tool-registry";
-import { isTransientResultScope, type TransientResultScope } from "./transient-result-scope";
 import type {
   ArtifactSubjectAdmissionPort,
   ArtifactSubjectRef,
 } from "./artifact-execution-port";
 import type { RateLimitStore } from "./rate-limiter";
-import {
-  BudgetOperationReplayError,
-  BudgetExceededError,
-  type BudgetReservation,
-  type BudgetStore,
-  UnavailableBudgetStore,
-} from "./budget-store";
 import { RateLimitStoreUnavailableError, UnavailableRateLimitStore } from "./redis-rate-limit-store";
 import {
   projectGenericOperationResult,
@@ -62,7 +47,6 @@ import {
 import { TypedProjectionRegistry } from "../durable-results/typed-projection.registry";
 import { registerCatalogResultProjections } from "../durable-results/catalog-result-projections";
 import { registerSourceResultProjections } from "../durable-results/source-result-projections";
-import { toolExecutionReceiptFacts } from "../durable-results/execution-receipt-facts";
 import { getTask } from "../ai-tasks/task-registry";
 import { assertPlatformEgressFenceAvailable } from "../platform-authority/platform-egress-fence";
 import { currentDiscoveryV3OperationScope } from "../durable-results/discovery-v3-operation-scope";
@@ -110,25 +94,7 @@ function workspaceSubjectBoundArtifactSchema(tool: Tool): string | null {
   return schema && !PLATFORM_HELD_ARTIFACT_SCHEMAS.has(schema) ? schema : null;
 }
 
-/**
- * ToolBroker（PRD 9.2 Tool Registry + Policy 层）——**唯一工具执行入口**，
- * 所有确定性闸门收敛于此（工具内部不自证）。顺序（评审确定）：
- *   allowedTools 白名单 → source_policy/robots/license 合规 → 预算 reserve
- *   → 限流 → 幂等执行 → 预算 settle → Trace 审计。
- *
- * 这是「无超级 Agent」的执行面保证：LLM/Task 永远只能调它在契约里声明的工具，
- * 且每次调用的权限/预算/合规/审计由确定性代码兜底。
- */
-
-/**
- * The physical tool ran, but its result cannot be represented by the approved
- * durable projection (an out-of-contract upstream answer, e.g. LinkedIn's 999
- * status). The operation was settled without a durable result and the caller
- * skips this source. Deliberately NOT an execution-control error: own fields
- * stay within the control classifier's plain-error allowlist (the operation id
- * travels in the message), so a caller that rethrows control errors skips this
- * one, and a replay of the same operation key is absorbed as a remnant.
- */
+/** Retained for existing projection-error classifiers and replayed failures. */
 export class ToolDurableResultProjectionError extends Error {
   readonly code = "TOOL_DURABLE_RESULT_PROJECTION_REJECTED";
 
@@ -140,7 +106,6 @@ export class ToolDurableResultProjectionError extends Error {
 
 export interface BrokerDeps {
   registry: ToolRegistry;
-  budgetStore?: BudgetStore;
   limiter?: RateLimitStore;
   /** 查某域名的 source_policy（返回 null=未登记；{suspended, allowedPurpose,...}）。 */
   sourcePolicyReader?: (
@@ -163,7 +128,7 @@ export interface BrokerDeps {
   /** G3 subject-bound artifact execution. Absent → subject-bound calls stay held. */
   artifactSubjectAdmission?: ArtifactSubjectAdmissionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
-  maxBypassToolCallsPerAccount?: number;
+  maxToolCallsPerTask?: number;
 }
 
 export interface ToolTrace {
@@ -181,10 +146,9 @@ export interface ToolTrace {
 
 export class ToolBroker implements ExecutionBroker {
   private readonly registry: ToolRegistry;
-  private readonly budget: BudgetStore;
   private readonly limiter: RateLimitStore;
   private readonly deps: BrokerDeps;
-  private readonly bypassCallCounts = new Map<string, number>();
+  private readonly toolCallCounts = new Map<string, number>();
   private readonly projectionRegistry = registerContactEmailVerificationProjections(registerSourceResultProjections(
     registerCatalogResultProjections(new TypedProjectionRegistry()),
   ));
@@ -192,11 +156,6 @@ export class ToolBroker implements ExecutionBroker {
   constructor(deps: BrokerDeps) {
     this.deps = deps;
     this.registry = deps.registry;
-    this.budget =
-      deps.budgetStore ??
-      new UnavailableBudgetStore(
-        "ToolBroker was created without an authoritative BudgetStore",
-      );
     this.limiter =
       deps.limiter ??
       new UnavailableRateLimitStore(
@@ -346,8 +305,7 @@ export class ToolBroker implements ExecutionBroker {
       tool.durableResultStrategy.kind === "typed_projection" &&
       !this.projectionRegistry.has(tool.durableResultStrategy.schema)
     ) {
-      // Deployment/config defect (schema never registered): refuse before any wire
-      // or reservation instead of paying for results the projection cannot store.
+      // Reject unregistered projection schemas before any wire.
       throw new ToolPolicyDenied(
         tool.id,
         "durable projection schema not registered",
@@ -396,118 +354,27 @@ export class ToolBroker implements ExecutionBroker {
       });
     }
 
-    const runId = ctx.runId ?? ctx.workspaceId;
-    const bypassWorkspaceBudget = isWorkspaceToolBudgetBypass(ctx);
-    let reservation: BudgetReservation | undefined;
-    let budgetOperationKey: string | undefined;
-    if (bypassWorkspaceBudget) {
-      enforceBypassToolCallLimit({
-        counts: this.bypassCallCounts, workspaceId: ctx.workspaceId, accountKey: runId,
-        maxCalls: this.deps.maxBypassToolCallsPerAccount,
-        onLimitExceeded: (reason) => this.trace(ctx, tool, "DENIED", reason, 0, now() - started),
-      });
-    } else {
-      try {
-        budgetOperationKey = paidOperationKey([
-          runId, "tool-budget", tool.id, tool.version, tool.idempotencyKey(input),
-        ]);
-        reservation = await this.budget.reserve({
-          workspaceId: ctx.workspaceId,
-          accountKey: runId,
-          operationKey: budgetOperationKey,
-          estimatedMicrousd: estimatedToolMicrousd(tool.cost),
-        });
-        if (ctx.platformEgress) assertPlatformEgressReservation(reservation, ctx.workspaceId, runId);
-        // Subject-bound artifact replays are admitted and read below.
-        if (reservation.replay && !subjectBoundArtifactSchema(tool)) {
-          let replay: ToolResult<O> | null;
-          try {
-            replay = this.replayGenericToolProjection(
-              tool,
-              reservation.replayResult?.resultStrategy === "typed_projection"
-                ? reservation.replayResult.projection
-                : undefined,
-            );
-          } catch {
-            throw new BudgetOperationReplayError(reservation.operationId, "remnant");
-          }
-          if (replay) {
-            const returned = reservation.receipt
-              ? { ...replay, durableReceipt: reservation.receipt }
-              : replay;
-            if (returned.durableReceipt) {
-              ctx.onDurableReceipt?.(tool.id, returned.durableReceipt);
-            }
-            return noNewMicroToolReplayCost(returned);
-          }
-          throw new BudgetOperationReplayError(reservation.operationId, "remnant");
-        }
-      } catch (err) {
-        if (
-          err instanceof BudgetExceededError ||
-          (err instanceof Error &&
-            "code" in err &&
-            err.code === "BUDGET_EXCEEDED")
-        ) {
-          this.trace(
-            ctx,
-            tool,
-            "DENIED",
-            `budget exceeded: ${err.message.slice(0, 150)}`,
-            0,
-            now() - started,
-          );
-        }
-        throw err;
-      }
-    }
+    enforceToolCallLimit({
+      counts: this.toolCallCounts,
+      workspaceId: ctx.workspaceId,
+      accountKey: ctx.runId ?? ctx.workspaceId,
+      maxCalls: this.deps.maxToolCallsPerTask,
+      onLimitExceeded: (reason) => this.trace(ctx, tool, "DENIED", reason, 0, now() - started),
+    });
 
-    // The five governed artifact producers must never use ToolBroker's small
-    // typed-projection settlement as a physical fallback. Their approved
-    // PERSONAL_DATA contract requires a real company/contact subject before
-    // object persistence. Decide per call (G3): only an admitted subject may
-    // proceed; otherwise release (execute() has not started) and fail closed.
-    // Declared platform scopes (closed set in transient-result-scope.ts) are the
-    // one reviewed exception: a tool that lists the scope may execute with a
-    // transient result — the physical answer is used and discarded, no
-    // PERSONAL_DATA artifact row is created. Every other combination still holds.
-    let transientScope: TransientResultScope | undefined;
+    // Transient scopes were platform-only. No workspace can request one.
     if (ctx.transientResultScope !== undefined) {
-      const scope = ctx.transientResultScope;
-      const allowed =
-        isTransientResultScope(scope) &&
-        ctx.workspaceId === "platform" &&
-        (tool.transientResultScopes ?? []).includes(scope);
-      if (!allowed) {
-        if (reservation && !reservation.replay) await this.budget.release(reservation);
-        this.trace(ctx, tool, "DENIED", "TRANSIENT_RESULT_SCOPE_DENIED", 0, now() - started);
-        throw new ToolPolicyDenied(toolId, "TRANSIENT_RESULT_SCOPE_DENIED");
-      }
-      transientScope = scope;
-      if (reservation?.replay) {
-        // A transient result is deliberately not persisted, so a settled
-        // operation has nothing to replay; fail closed instead of re-sending.
-        throw new BudgetOperationReplayError(reservation.operationId, "remnant");
-      }
+      this.trace(ctx, tool, "DENIED", "TRANSIENT_RESULT_SCOPE_DENIED", 0, now() - started);
+      throw new ToolPolicyDenied(toolId, "TRANSIENT_RESULT_SCOPE_DENIED");
     }
     let artifactSubject: ArtifactSubjectRef | undefined;
-    if ((reservation || bypassWorkspaceBudget) && subjectBoundArtifactSchema(tool) && !transientScope) {
+    if (subjectBoundArtifactSchema(tool)) {
       const precheck = this.artifactPrecheck(tool, ctx);
       if ("reason" in precheck) {
-        if (reservation && !reservation.replay) await this.budget.release(reservation);
         this.trace(ctx, tool, "DENIED", precheck.reason, 0, now() - started);
         throw new ToolPolicyDenied(toolId, precheck.reason);
       }
       artifactSubject = precheck.subjectRef;
-      if (reservation) {
-        // Platform reservations cannot authorize a tenant-scoped artifact.
-        if (reservation.replay) {
-          throw new BudgetOperationReplayError(reservation.operationId, "remnant");
-        }
-        await this.budget.release(reservation);
-        this.trace(ctx, tool, "DENIED", SUBJECT_BINDING_HOLD, 0, now() - started);
-        throw new ToolPolicyDenied(toolId, SUBJECT_BINDING_HOLD);
-      }
     }
 
     // 4) 限流（先排每域延迟，再拿全局并发槽，避免域延迟排队期间白占并发租约）
@@ -538,7 +405,7 @@ export class ToolBroker implements ExecutionBroker {
       );
     };
     let cached: ToolResult<O> | undefined;
-    if (!directoryPage && bypassWorkspaceBudget && artifactSubject && tool.readCached) {
+    if (!directoryPage && artifactSubject && tool.readCached) {
       await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
       await assertToolExternalActionAuthorized(ctx);
       const readCachedCtx = this.limiter.crawlRateLimitFence
@@ -631,7 +498,6 @@ export class ToolBroker implements ExecutionBroker {
     } catch (error) {
       await this.releaseLimiterSafely(releaseDomain);
       if (finishRequest) await finishRequest(cooldown);
-      if (reservation) await this.budget.release(reservation);
       throw error;
     }
 
@@ -649,7 +515,7 @@ export class ToolBroker implements ExecutionBroker {
       }
     };
 
-    // 5) 执行 + 6) settle + 7) trace
+    // 执行前复核授权，成功后记录实际成本和幂等键。
     try {
       // G3: the subject rights check (tombstone/SUPPRESSED) is linearized here,
       // after limiter and crawl-delay waits, so a DSR committed meanwhile wins.
@@ -668,9 +534,6 @@ export class ToolBroker implements ExecutionBroker {
           authorized = false;
         }
         if (!authorized) {
-          if (reservation) {
-            await this.budget.release(reservation);
-          }
           ctx.signal?.throwIfAborted();
           this.trace(
             ctx,
@@ -684,40 +547,13 @@ export class ToolBroker implements ExecutionBroker {
         }
       }
       let result: ToolResult<O>;
-      let platformWireStarted = false;
-      let platformWireFailed = false;
-      // D13: a Tool that declares physicalWireObservation calls
-      // beforePhysicalWire immediately before each of its workspace wires.
-      let workspaceWireRequested = false;
+      let idempotencyKey: string;
       try {
-        const operationKey = paidOperationKey([
-          ctx.runId ?? ctx.workspaceId,
-          "platform-egress",
-          tool.id,
-          tool.version,
-          tool.idempotencyKey(input),
-        ]);
+        idempotencyKey = tool.idempotencyKey(input);
         let executionContext = ctx;
-        if (ctx.platformEgress) {
-          const operation = createPlatformEgressOperation({ operationKey, budgetOperationKey: budgetOperationKey!, reservation,
-            workspaceId: ctx.workspaceId, accountKey: runId,
-            execution: { kind: "tool", toolId: tool.id, toolVersion: tool.version } });
-          const dispatchWire = createPlatformToolWireDispatcher(operation, ctx.platformEgress);
-          executionContext = { ...ctx, dispatchPhysicalWire: async (wireId, send) => {
-            try {
-              return await dispatchWire(wireId, async () => {
-                platformWireStarted = true;
-                return send();
-              });
-            } catch (error) {
-              platformWireFailed = true;
-              throw error;
-            }
-          } };
-        } else if (tool.physicalWireObservation === "before_each_wire") {
+        if (tool.physicalWireObservation === "before_each_wire") {
           const callerBeforePhysicalWire = ctx.beforePhysicalWire;
           executionContext = { ...ctx, beforePhysicalWire: async () => {
-            workspaceWireRequested = true;
             await callerBeforePhysicalWire?.();
           } };
         }
@@ -755,7 +591,6 @@ export class ToolBroker implements ExecutionBroker {
               : {}),
             beforePhysicalWire: callerBeforeWire ?? (async () => undefined),
             dispatchPhysicalWire: async (wireId, send) => {
-              if (!ctx.platformEgress) workspaceWireRequested = true;
               return callerDispatch ? callerDispatch(wireId, send) : send();
             },
             admitPageNavigation: async (url) => {
@@ -779,7 +614,7 @@ export class ToolBroker implements ExecutionBroker {
             },
           };
         }
-        if (toolId === 'crawl4ai.fetch' && bypassWorkspaceBudget && artifactSubject) {
+        if (toolId === 'crawl4ai.fetch' && artifactSubject) {
           executionContext = { ...executionContext, admitPageNavigation: async url => {
             await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
             if (!directoryPage) await outsideSlot(url, () => waitDomain(extractToolGovernableDomain({ url })));
@@ -787,7 +622,7 @@ export class ToolBroker implements ExecutionBroker {
         }
         if (toolId === 'http.get') {
           const salesHttp = ctx.taskContractId === 'discovery.classify_trade_role' && ctx.allowSalesRedirect !== undefined;
-          const admitContactRedirect = (contactHttp || salesHttp) && bypassWorkspaceBudget && artifactSubject && ctx.signal
+          const admitContactRedirect = (contactHttp || salesHttp) && artifactSubject && ctx.signal
             ? async (url: string) => {
                 if (salesHttp && !await ctx.allowSalesRedirect!(url)) throw new ToolPolicyDenied(toolId, `purpose not allowed for ${new URL(url).hostname}`);
                 await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
@@ -800,16 +635,8 @@ export class ToolBroker implements ExecutionBroker {
         }
         ctx.signal?.throwIfAborted();
         result = cached ?? await tool.execute(input, executionContext);
-        // A producer may catch a transport error and fabricate a fallback result.
-        // It cannot turn an unresolved child send into successful settlement.
-        if (platformWireFailed) throw new ExecutionControlError("PLATFORM_EGRESS_PHYSICAL_WIRE_FAILED");
       } catch (err) {
-        // A later page can be suppressed after an earlier request already ran.
-        // That partial execution is unresolved, never a zero-call release.
-        if (err instanceof ExternalToolActionDeniedError && !platformWireStarted && !platformWireFailed) {
-          if (reservation) {
-            await this.budget.release(reservation);
-          }
+        if (err instanceof ExternalToolActionDeniedError) {
           this.trace(
             ctx,
             tool,
@@ -820,30 +647,6 @@ export class ToolBroker implements ExecutionBroker {
           );
           throw new ToolPolicyDenied(toolId, "suppression_action_gate");
         }
-        // D13: a failure the Broker can prove sent nothing (a Platform Tool
-        // whose dispatcher was never entered, or a declared workspace Tool
-        // that never asked for a wire: DNS/SSRF refusals, unavailable wire
-        // contracts) cost nothing, so it releases like a pre-wire denial and
-        // a retry may reserve the same key again.
-        const noPhysicalWireStarted = ctx.platformEgress
-          ? !platformWireStarted && !platformWireFailed
-          : tool.physicalWireObservation === "before_each_wire" &&
-            !workspaceWireRequested;
-        if (reservation && !reservation.replay && noPhysicalWireStarted) {
-          await this.budget.release(reservation);
-          this.trace(
-            ctx,
-            tool,
-            "ERROR",
-            directoryPage ? "directory_pre_wire_failure" : `released before any physical wire: ${String(err).slice(0, 160)}`,
-            0,
-            now() - started,
-          );
-          throw err;
-        }
-        // For the generic BudgetStore, once execute() starts an upstream request
-        // may have happened even when no result arrived. The reservation therefore
-        // remains RESERVED; releasing it would allow another physical request.
         this.trace(
           ctx,
           tool,
@@ -855,146 +658,14 @@ export class ToolBroker implements ExecutionBroker {
         throw err;
       }
 
-      // The external call succeeded. A settlement failure must not repeat it.
-      if (reservation) {
-        let durableReplay: unknown;
-        try {
-          durableReplay =
-            tool.durableResultStrategy.kind === "typed_projection"
-              ? result
-              : (tool.durableReplayResult?.(result) ?? null);
-          if (
-            tool.durableResultStrategy.kind !== "typed_projection" &&
-            tool.durableReplayResult &&
-            !durableReplay
-          ) {
-            throw new Error("approved durable replay hook returned no result");
-          }
-        } catch {
-          // The replay hook is broker-owned code, not an upstream answer: a hook
-          // that throws or returns nothing is a defect and keeps the operation
-          // fail-closed (control error), unlike an out-of-contract result below.
-          throw new BudgetOperationReplayError(reservation.operationId);
-        }
-        let projection: GenericOperationProjection | undefined;
-        try {
-          projection = durableReplay
-            ? this.projectToolDurableResult(tool, durableReplay as never)
-            : undefined;
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            error.message === "TOOL_DURABLE_RESULT_STRATEGY_MISSING"
-          ) {
-            // Registry/config defect, not an untrusted answer: keep fail-closed.
-            throw new BudgetOperationReplayError(reservation.operationId);
-          }
-          // The physical tool succeeded, but its result cannot satisfy the approved
-          // durable contract (an out-of-contract upstream answer). Charge what was
-          // actually spent and settle without a durable result: leaving the
-          // reservation unresolved would surface as a fail-closed control error on
-          // this call AND on every later replay (2026-11-02 acceptance run 4fe3e874:
-          // LinkedIn's 999 status against a ≤599 projection bound failed the whole
-          // contact stage). The caller sees a definite failure for this source and
-          // skips it; a replay of the same operation key reads back the settled
-          // no-result row and is absorbed as a remnant.
-          this.trace(
-            ctx,
-            tool,
-            "ERROR",
-            "durable projection rejected the tool result",
-            0,
-            now() - started,
-          );
-          try {
-            await this.budget.settle(
-              reservation,
-              observedToolMicrousd(result),
-            );
-          } catch {
-            try {
-              // ACK 丢失：同样的 operation/成本重放一次是安全的。
-              await this.budget.settle(
-                reservation,
-                observedToolMicrousd(result),
-              );
-            } catch (settleError) {
-              // B2/F4：双败同样要把行带离裸 RESERVED——先尽力标 RESULT_UNKNOWN，
-              // 观测按真实结果记录。
-              const markedUnknown =
-                await this.markResultUnknownAfterSettleFailure(reservation);
-              this.trace(
-                ctx,
-                tool,
-                "ERROR",
-                `projection-rejected settlement failed: ${
-                  settleError instanceof Error ? settleError.name : "unknown"
-                }${markedUnknown ? "; result marked unknown" : "; result left RESERVED"}`,
-                0,
-                now() - started,
-              );
-            }
-          }
-          throw new ToolDurableResultProjectionError(reservation.operationId);
-        }
-        const receiptFacts = projection
-          ? toolExecutionReceiptFacts({
-              toolId: tool.id,
-              resultSchema:
-                tool.durableResultStrategy.kind === "no_physical_call"
-                  ? projection.schema
-                  : tool.durableResultStrategy.schema,
-              result: result as ToolResult<unknown>,
-              reservedMicrousd: reservation.estimatedMicrousd,
-              chargedMicrousd: observedToolMicrousd(result),
-            })
-          : undefined;
-        const settlement = [
-          reservation,
-          observedToolMicrousd(result),
-          projection,
-          receiptFacts,
-        ] as const;
-        let settled;
-        try {
-          settled = await this.budget.settle(...settlement);
-        } catch {
-          try {
-            // A lost ACK after commit is safe to retry only with byte-identical
-            // cost and projection. PostgreSQL rejects any settlement drift.
-            settled = await this.budget.settle(...settlement);
-          } catch {
-            // F4（B2）：物理已成功、两次记账都失败——行不能停在裸 RESERVED。
-            // 尽力标 RESULT_UNKNOWN（结果未知、按预留额保守对待），再以确定性错误
-            // 失败：活动边界把它标 nonRetryable，重试不再反复撞同一行。
-            const markedUnknown = await this.markResultUnknownAfterSettleFailure(reservation);
-            this.trace(
-              ctx,
-              tool,
-              "ERROR",
-              markedUnknown
-                ? "settlement failed twice; result marked unknown"
-                : "settlement failed twice; result left RESERVED for reconciliation",
-              0,
-              now() - started,
-            );
-            throw new BudgetOperationReplayError(reservation.operationId);
-          }
-        }
-        if (settled?.receipt) {
-          result = { ...result, durableReceipt: settled.receipt };
-        }
-      }
       this.trace(
         ctx,
         tool,
         "OK",
-        transientScope
-          ? `transient result scope ${transientScope} (no artifact persisted)`
-          : undefined,
+        undefined,
         result.costCents,
         now() - started,
-        tool.idempotencyKey(input),
+        idempotencyKey,
         result.degraded,
       );
       if (result.durableReceipt) {
@@ -1018,8 +689,7 @@ export class ToolBroker implements ExecutionBroker {
     try {
       await release();
     } catch {
-      // Post-settlement Redis release errors must never discard an already-settled
-      // tool result (the Redis lease self-expires after leaseMs).
+      // A Redis lease expires independently. Keep the completed tool result.
     }
   }
 
@@ -1035,24 +705,6 @@ export class ToolBroker implements ExecutionBroker {
       return { reason: "GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE" };
     }
     return { subjectRef: ctx.artifactSubject };
-  }
-
-  /**
-   * settle 失败后的账本兜底（B2/F4）：尽力标 RESULT_UNKNOWN，兜底自身失败只留
-   * RESERVED（由独立清收器按阈值收，B4），绝不掩盖调用方要抛的主错误。
-   * 返回是否真的标记成功——观测（trace）必须说真话。
-   */
-  /** settle/artifact 失败后的账本兜底：尽力标 RESULT_UNKNOWN；返回是否标记成功。 */
-  private async markResultUnknownAfterSettleFailure(
-    reservation: BudgetReservation,
-  ): Promise<boolean> {
-    try {
-      await this.budget.markResultUnknown(reservation);
-      return true;
-    } catch {
-      /* 账本此刻不可用：行留在 RESERVED，交给清收器 */
-      return false;
-    }
   }
 
   /** Recheck tenant subject rights immediately before executing the tool. */

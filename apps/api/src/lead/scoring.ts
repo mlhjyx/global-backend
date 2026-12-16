@@ -1,3 +1,4 @@
+import type { BuyerRoleStatus } from '../discovery/buyer-role-scope';
 import { isBuyerContact, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import {
@@ -107,6 +108,7 @@ export interface LeadScoreResult {
      * 稳定原因码（v3；BI-20 再统一收编为枚举）：`MISSING_CONTACT_POINT` = 零可达且进 needs_review
      *（下一步动作：补公司级联系路径）。给持久痕迹与验收 SQL 用，不替代 notes。
      */
+    buyerRoleStatus?: BuyerRoleStatus;
     reasonCodes: string[];
     notes: string[];
   };
@@ -158,6 +160,7 @@ function companyAttributes(c: CompanyForScoring): Record<string, unknown> {
 }
 
 export interface ScoreLeadOpts {
+  buyerRoleStatus?: BuyerRoleStatus;
   nowMs?: number;
   /**
    * ICP 资格门（LLM 四门）的权威 Fit 判定（Lead.fit_verdict，per ICP×公司）。存在时**只覆盖 Fit 维**——
@@ -261,6 +264,10 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const intent = intentDim.intent;
   const matchedSignals = intentDim.matchedSignals;
   notes.push(intentDim.note);
+  // An empty observation is not evidence that the company has no demand.
+  if (!intentDim.demandProof && !intentDim.intentSignals.some(type => DEMAND_PROOF_EVENT_TYPES.has(type))) {
+    reasonCodes.push('DEMAND_COVERAGE_UNCERTAIN');
+  }
 
   // DataQuality：关键字段完整度（已做过官网画像并落定 trade_role 的公司视为行业/角色已补全）
   const keyFields: [string, unknown][] = [
@@ -403,6 +410,13 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
       queue = 'needs_review';
     }
   }
+  // Strict scope can hold a recommendation for review, never promote a lead or reject it.
+  const roleStatus = opts?.buyerRoleStatus;
+  if (roleStatus === 'unknown' || roleStatus === 'other') {
+    if (queue === 'recommended') queue = 'needs_review';
+    reasonCodes.push(roleStatus === 'other' ? 'BUYER_ROLE_OUT_OF_SCOPE' : 'BUYER_ROLE_UNVERIFIED');
+    notes.push(roleStatus === 'other' ? '已核实为其他角色，保留线索供复核。' : '缺少所选买家角色的证据，保留线索待核。');
+  }
   if (queue === 'needs_review' && !reachable) {
     reasonCodes.push(MISSING_CONTACT_POINT);
   }
@@ -413,6 +427,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
     totalScore,
     scores,
     detail: {
+      ...(roleStatus ? { buyerRoleStatus: roleStatus } : {}),
       fitVerdict: effectiveRuleVerdict,
       ruleEvaluations: fitResult.evaluations,
       matchedSignals,

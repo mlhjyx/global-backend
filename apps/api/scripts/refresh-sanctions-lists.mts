@@ -29,7 +29,7 @@ import { buildToolBroker, sourcePolicyReaderFrom } from '../src/tools/tool-broke
 const PREFIX = '[sanctions-refresh]';
 
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return error instanceof SanctionsOperatorRefreshError ? error.code : 'SANCTIONS_OPERATOR_REFRESH_FAILED';
 }
 
 async function main(): Promise<number> {

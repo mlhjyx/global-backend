@@ -1,3 +1,4 @@
+import { asExecutionBudgetHttpBoundary as mapExecutionErrors } from '../execution-budget/execution-budget-grant.decorator';
 import {
   Body,
   Controller,
@@ -39,7 +40,6 @@ import {
   ContentEvidenceResponseDto,
 } from './dto/content-evidence.dto';
 import { CompanyDto, OfferingDto } from './dto/company.dto';
-import { asExecutionBudgetHttpBoundary } from '../execution-budget/execution-budget-grant.decorator';
 
 @ApiTags('Companies')
 @ApiBearerAuth()
@@ -71,7 +71,7 @@ export class CompanyController {
     @Body() dto: CreateCompanyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<Enveloped<CompanyDto>> {
-    const { company, understanding } = await asExecutionBudgetHttpBoundary(() =>
+    const { company, understanding } = await mapExecutionErrors(() =>
       this.companies.create(
         ctx,
         dto,
@@ -111,7 +111,7 @@ export class CompanyController {
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Body() dto: RetryUnderstandingDto,
   ): Promise<Enveloped<CompanyDto>> {
-    const { company } = await asExecutionBudgetHttpBoundary(() =>
+    const { company } = await mapExecutionErrors(() =>
       this.companies.retryUnderstanding(ctx, companyId, dto.attemptId, {
         stage: dto.stage,
         website: dto.website,
@@ -348,7 +348,7 @@ export class CompanyController {
   @ApiOperation({
     summary: '写入建档事实或更新已生效档案的产品选择',
     description:
-      'ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；' +
+      'ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；' +
       'industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。' +
       '官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。',
   })
@@ -394,11 +394,12 @@ export class CompanyController {
   }
 
   @Patch(':companyId')
+  @ApiHeader({ name: 'x-expected-profile-version', required: false, description: '采纳建议时在档案行锁内核对的版本' })
   @RequireScopes('profile:write:formal')
   @ApiOperation({
     summary: '编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）',
     description:
-      '本接口只保存档案，不触发理解或消费 Grant。' +
+      '本接口只保存档案，不触发理解。' +
       '如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。',
   })
   @ApiEnvelope(CompanyDto)
@@ -406,8 +407,10 @@ export class CompanyController {
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Body() dto: UpdateCompanyDto,
+    @Headers('x-expected-profile-version') version?: string,
   ): Promise<Enveloped<CompanyDto>> {
-    return envelope(CompanyDto.from(await this.companies.update(ctx, companyId, dto)));
+    const expectedVersion = version === undefined ? undefined : /^[1-9]\d*$/.test(version) ? Number(version) : NaN;
+    return envelope(CompanyDto.from(await this.companies.update(ctx, companyId, dto, expectedVersion)));
   }
 
   @Delete(':companyId')
@@ -469,7 +472,7 @@ export class CompanyController {
       '按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，' +
       '确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、' +
       '资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。' +
-      '零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。',
+      '零模型调用、不出网、不写库；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。',
   })
   @ApiBody({ type: ContentEvidenceRequestDto })
   @ApiEnvelope(ContentEvidenceResponseDto)

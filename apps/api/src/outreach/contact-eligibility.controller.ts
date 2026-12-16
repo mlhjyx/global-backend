@@ -32,7 +32,17 @@ class CheckContactEligibilityDto {
   @IsUUID()
   contactPointId?: string;
 
-  @ApiPropertyOptional({ description: '仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断' })
+  @ApiPropertyOptional({ format: 'uuid', description: '仅限一个地址，送达对应交付已绑定的买方公司，用于核对登记来源的商业推介限制' })
+  @IsOptional()
+  @IsUUID()
+  buyerCompanyId?: string;
+
+  @ApiPropertyOptional({ description: '控制面已核实当前草稿用途及依据，仅对指定联系点或买方及单个收件地址生效' })
+  @IsOptional()
+  @IsBoolean()
+  hasPurposeEvidence?: boolean;
+
+  @ApiPropertyOptional({ description: '控制面已核实该收件目标的有效营销同意，不接受普通同意标记' })
   @IsOptional()
   @IsBoolean()
   hasExplicitConsent?: boolean;
@@ -71,12 +81,27 @@ export class ContactEligibilityController {
     type: 'object',
     required: ['results'],
     properties: {
-      results: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      results: {
+        type: 'array',
+        items: {
+          type: 'object', additionalProperties: true,
+          properties: {
+            buyerCompanyId: { type: 'string', format: 'uuid', nullable: true },
+            countryCode: { type: 'string', nullable: true },
+            diffusionCommerciale: {
+              type: 'boolean', nullable: true,
+              description: '法国登记来源明确拒绝商业推介为 false。null 或 true 均不授予发送许可。',
+            },
+          },
+        },
+      },
     },
   })
   async check(@Body() dto: CheckContactEligibilityDto) {
     const results = await this.eligibility.check(dto.workspaceId, dto.emails, {
       contactPointId: dto.contactPointId,
+      buyerCompanyId: dto.buyerCompanyId,
+      hasPurposeEvidence: dto.hasPurposeEvidence,
       hasExplicitConsent: dto.hasExplicitConsent,
     });
     return envelope({ results });

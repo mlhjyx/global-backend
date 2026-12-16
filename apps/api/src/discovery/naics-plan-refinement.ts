@@ -131,8 +131,8 @@ export type NaicsProductInput = { product: string } | { refused: NaicsProductRef
  * 精修用的产品词，只认一个：
  * - 有服务端冻结的产品范围（product_scope 或历史 confirmed_products / selected_products）时，只认其中的确认产品；
  *   companyAttributes.product（三层 ICP 里是含同义词的数组，且 PATCH 可改）不参与。确认产品多于一个时拒绝精修。
- * - 没有冻结范围的历史 ICP，才用 companyAttributes.product，且只接受单个非空字符串（或只含一个字符串的数组）。
- * - 产品范围版本无法识别、类型不符或数组含多个产品时都拒绝，绝不把数组或对象强转成字符串拼接。
+ * - 没有冻结范围的历史 ICP，才用 companyAttributes.product，接受单个非空字符串或去空、归一化去重后仅有一个产品的字符串数组。
+ * - 产品范围版本无法识别、类型不符或数组含多个不同产品时都拒绝，绝不把数组或对象强转成字符串拼接。
  */
 export function naicsRefinementProduct(companyAttributes: unknown): NaicsProductInput {
   const scope = readFrozenProductScope(companyAttributes);
@@ -202,7 +202,7 @@ export type NaicsRefineClaim =
 
 export interface NaicsRefineLedger {
   claim(requestSha256: string): Promise<NaicsRefineClaim>;
-  succeed(operationId: string, result: NaicsOfficialRefinement): Promise<void>;
+  succeed(operationId: string, result: NaicsOfficialRefinement): Promise<boolean>;
   fail(operationId: string): Promise<void>;
 }
 
@@ -303,7 +303,7 @@ export function createNaicsRefineLedger(
     },
     async succeed(operationId, result) {
       const { payload, digest } = operationPayload(result);
-      await run((tx) => tx.executionOperation.updateMany({
+      const written = await run((tx) => tx.executionOperation.updateMany({
         where: { workspaceId, producer: NAICS_REFINE_OPERATION_PRODUCER, subjectId: icpId, id: operationId, state: 'IN_FLIGHT' },
         data: {
           state: 'SUCCEEDED',
@@ -312,6 +312,7 @@ export function createNaicsRefineLedger(
           resultJson: { schema: NAICS_REFINE_OPERATION_RESULT_SCHEMA, digest, ...payload },
         },
       }));
+      return written.count === 1;
     },
     async fail(operationId) {
       await run((tx) => tx.executionOperation.updateMany({
@@ -456,7 +457,10 @@ export async function prepareNaicsPlanRefinement(
     return { outcome: 'no_basis' };
   }
   // 付费结果先落操作账本（单独事务），计划写不成也能被下一份计划复用。
-  await input.ledger.succeed(claim.operationId, refined);
+  if (!await input.ledger.succeed(claim.operationId, refined)) {
+    // A newer attempt may have retired this one while the provider was responding.
+    return { outcome: 'failed', note: NOTES.failed };
+  }
   const refinement = build(refined.officialCode, refined.code);
   return { outcome: refinement.code ? 'refined' : 'refined_empty', refinement, note: noteFor(refinement) };
 }

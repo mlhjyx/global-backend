@@ -10,11 +10,8 @@ import { DiscoveryProviderRegistry } from './provider.registry';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { PrismaService } from '../prisma/prisma.service';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
-import { TOOL_BUDGET_STORE, type BudgetStore } from '../tools/budget-store';
-import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
 import { TOOL_BROKER } from '../tools/tool-broker.tokens';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { ExecutionBudgetModule } from '../execution-budget/execution-budget.module';
 import { createFailClosedSafetyExecutor, createManagedContactEnrichmentSafety } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { ContactEnrichmentResultsController, CONTACT_ENRICHMENT_RESULTS_PORT } from '../enrichment/safety/contact-enrichment-results.controller';
 import { ContactEnrichmentQualityFactsController } from '../enrichment/safety/contact-enrichment-quality-facts.controller';
@@ -24,18 +21,13 @@ const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_
 export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
 
 @Module({
-  imports: [ExecutionBudgetModule],
   controllers: [DiscoveryController, DiscoveryAdmissionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
   providers: [
     {
-      provide: TOOL_BUDGET_STORE,
-      useFactory: createWorkspaceBudgetStore,
-    },
-    {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,
-      useFactory: (prisma: PrismaService, budgetStore: BudgetStore, gateway: ModelGateway) =>
-        createManagedContactEnrichmentSafety({ prisma, budgetStore, gateway }),
-      inject: [PrismaService, TOOL_BUDGET_STORE, ModelGateway],
+      useFactory: (prisma: PrismaService, gateway: ModelGateway) =>
+        createManagedContactEnrichmentSafety({ prisma, gateway }),
+      inject: [PrismaService, ModelGateway],
     },
     {
       provide: TOOL_BROKER,

@@ -9,7 +9,7 @@
  *  - snapshot（T0 / T2）：窗口 = 目标日当天；`verified_at <= dayEnd` 避免历史日期读入未来验证事实。
  *  - rolling（T1-008 / T1-009，7 天）：窗口 = [dayStart-6d, dayEnd]。
  *  - cumulative（T1-011）：窗口 = [epoch, dayEnd]，截至目标日的全历史累计（与 7 日滚动拆开标识）。
- * T2-009 按实际验证时间分通道计算。T2-002 未接入裁决分母，运行结果显式 skipped。
+ * T2-009 按实际验证时间分通道计算。T2-002/003/004 按邮箱事件统计，缺证不写入。
  */
 import { REPRESENTATIVE_LEAD_SQL } from "../lead/lead-query-hygiene";
 import { Prisma } from "@prisma/client";
@@ -38,12 +38,20 @@ const EMAIL_OK = Prisma.sql`cp.type = 'email' and cp.status = 'VALID' and cp.cat
         and coalesce(cp.email_type, 'other') not in
             ('role', 'generic_sales', 'procurement', 'finance', 'support')`;
 
+// PLUS 的线路和猜测来源限制不适用于独立的 T2-011 点级计数。
+// 存量行来源可为空，已知为推测的来源或验证方式都不计入。
+const PLUS_PHONE = Prisma.sql`cp.type = 'phone' and cp.status = 'VALID'
+    and cp.phone_type in ('mobile', 'landline')
+    and cp.source_type is distinct from 'pattern_guess'
+    and cp.verification_method is distinct from 'pattern_guess'
+    and cp.verification_state not in ('INVALID', 'CATCH_ALL_RISKY')`;
+
 const COUNTRY_NORM = Prisma.sql`case
-      when c.country is null or btrim(c.country) = '' then 'UNKNOWN'
-      when btrim(c.country) in ('德国', 'Deutschland', 'GERMANY', 'Germany') then 'DE'
-      when btrim(c.country) ~ '^[A-Za-z]{2}$' then upper(btrim(c.country))
-      else upper(btrim(c.country))
-    end`;
+    when c.country is null or btrim(c.country) = '' then 'UNKNOWN'
+    when upper(btrim(c.country)) in ('德国', 'DEUTSCHLAND', 'GERMANY', 'DEU') then 'DE'
+    when upper(btrim(c.country)) in ('法国', 'FRANCE', 'FRA') then 'FR'
+    else upper(btrim(c.country))
+  end`;
 
 /** Accounts where the given ICP lead exists (fit=match) — shared by T2 coverage queries. */
 const matchAccounts = (dayEnd: Date) => Prisma.sql`
@@ -66,7 +74,87 @@ const vricAccounts = (dayEnd: Date) => Prisma.sql`
     and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     and c.status in ('NEW', 'ENRICHED')`;
 
+// Keep this CTE in sync with emailVerdicts in metrics-snapshot.mjs.
+// The identity view is scoped to one statement. Never return keys or event details.
+const emailVerdicts = (start: Date, end: Date) => Prisma.sql`
+with bounds as (
+  select (${start}::timestamptz at time zone 'UTC') - interval '29 days' as since, (${end}::timestamptz at time zone 'UTC') as cutoff
+), identities as (
+  select workspace_id, contact_point_id,
+         case when count(*) = 1 then min(nullif(btrim(email_key), '')) end email_key
+  from public.measurement_email_identity_v1
+  group by 1, 2
+), points as (
+  select cp.workspace_id, cp.id, i.email_key, cp.created_at,
+         coalesce(cp.email_type in ('role','generic_sales','procurement','finance','support'), false) is_role
+  from contact_point cp cross join bounds b
+  left join identities i on i.workspace_id = cp.workspace_id and i.contact_point_id = cp.id
+  where cp.type = 'email' and cp.created_at <= b.cutoff
+), addresses as (
+  select workspace_id, email_key, bool_or(is_role) is_role
+  from points group by 1, 2
+), events as (
+  select p.workspace_id, p.email_key, e.created_at, e.attempt_no, e.id, e.verdict, e.catch_all,
+         substring(e.detail from ';resolved=(VALID|INVALID|CATCH_ALL_RISKY|UNKNOWN)/') resolved,
+         (e.provider_key = 'smtp_transport' and e.method = 'import' and e.verdict = 'invalid'
+           and coalesce(e.detail ~ '^bounce_event:hard_bounce(:|$)', false)) hard_bounce
+  from points p join contact_point_verification_event e
+    on e.workspace_id = p.workspace_id and e.contact_point_id = p.id
+  cross join bounds b
+  where e.created_at between greatest(p.created_at, b.since) and b.cutoff
+    and ((e.method in ('smtp_rcpt','third_party_api','operator') and e.verdict <> 'blocked')
+         or (e.provider_key = 'smtp_transport' and e.method = 'import' and e.verdict = 'invalid'
+             and e.detail ~ '^bounce_event:hard_bounce(:|$)'))
+), attempts as (
+  select *, case
+    when resolved is not null then resolved
+    when verdict = 'valid' and catch_all = 'not_catch_all' then 'VALID'
+    when verdict = 'invalid' then 'INVALID'
+    when verdict = 'catch_all' then 'CATCH_ALL_RISKY'
+    when verdict = 'unknown' then 'UNKNOWN'
+  end state
+  from events where not hard_bounce
+), ordered as (
+  select *, lag(created_at) over (partition by workspace_id, email_key order by created_at, id) prev
+  from attempts
+), sessions as (
+  select *, sum(case when prev is null or created_at - prev > interval '7 days' then 1 else 0 end)
+    over (partition by workspace_id, email_key order by created_at, id) episode
+  from ordered
+), latest as (
+  select distinct on (workspace_id, email_key, episode) workspace_id, email_key, episode, state
+  from sessions
+  order by workspace_id, email_key, episode, (state is not null) desc, created_at desc,
+           (resolved is not null) desc, attempt_no desc, id desc
+), bounced as (
+  select distinct workspace_id, email_key from events where hard_bounce
+), samples as (
+  select a.workspace_id, a.email_key, a.is_role, l.episode,
+         case when b.email_key is not null then 'INVALID' else l.state end state
+  from addresses a
+  left join latest l using (workspace_id, email_key)
+  left join bounced b using (workspace_id, email_key)
+), totals as (
+  select coalesce(workspace_id::text, 'ALL') dim,
+         count(*) filter (where episode is not null)::int n,
+         count(*) filter (where episode is null and email_key is not null)::int unverified,
+         bool_or(email_key is null) missing_key,
+         bool_or(episode is not null and state is null) missing_verdict,
+         count(*) filter (where episode is not null and not is_role and state = 'VALID')::int valid_n,
+         count(*) filter (where episode is not null and not is_role and state = 'CATCH_ALL_RISKY')::int catch_n,
+         count(*) filter (where episode is not null and not is_role and state = 'UNKNOWN')::int unknown_n
+  from samples group by grouping sets ((workspace_id), ())
+), results as (
+  select *, case when missing_key then 'INCOMPLETE_EMAIL_IDENTITY'
+                 when missing_verdict then 'INCOMPLETE_EMAIL_VERDICTS'
+                 when n = 0 then 'NO_ADJUDICATED_VERDICTS' end reason
+  from totals
+)
+`;
+
 export interface MetricQueryRow {
+  reason?: string | null;
+  unverified?: number | null;
   stratum: Record<string, unknown>;
   numerator: number;
   denominator: number | null;
@@ -75,7 +163,7 @@ export interface MetricQueryRow {
 export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   {
     metricId: "T0-001",
-    metricVersion: 2,
+    metricVersion: 3,
     windowMode: "snapshot",
     valueKind: "density",
     scale: 1000,
@@ -93,7 +181,6 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
         where ${EMAIL_OK}
           and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
           and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.seniority in ('c_level', 'vp', 'director', 'manager')
       ),
       people_counts as (
         select workspace_id, count(*)::int as total_n
@@ -117,7 +204,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T0-002",
-    metricVersion: 2,
+    metricVersion: 3,
     windowMode: "snapshot",
     valueKind: "density",
     scale: 1000,
@@ -131,7 +218,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
                  and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
                  and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
                  as has_email,
-               coalesce(cp.type = 'phone' and cp.status = 'VALID'
+               coalesce(${PLUS_PHONE}
                  and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
                  and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
                  as has_phone
@@ -140,7 +227,6 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
         join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
           and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
           and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-        where ct.seniority in ('c_level', 'vp', 'director', 'manager')
       ),
       people as (
         select workspace_id, dedupe_key,
@@ -201,7 +287,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T0-003",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
@@ -218,7 +304,6 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
         where ${EMAIL_OK}
           and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
           and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.seniority in ('c_level', 'vp', 'director', 'manager')
       )
       select jsonb_build_object('workspace_id', a.workspace_id::text) stratum,
              count(*)::int denominator,
@@ -235,7 +320,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T0-004",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
@@ -249,12 +334,11 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
         join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
           and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
           and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-        where ct.seniority in ('c_level', 'vp', 'director', 'manager')
-          and (
+        where (
             coalesce(${EMAIL_OK}
               and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
               and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
-            or coalesce(cp.type = 'phone' and cp.status = 'VALID'
+            or coalesce(${PLUS_PHONE}
               and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
               and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
           )
@@ -271,6 +355,66 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
              count(cov.cid)::int numerator
       from acc a
       left join covered cov on cov.workspace_id = a.workspace_id and cov.cid = a.cid`,
+  },
+  {
+    // No action-bound authorization receipt exists in the daily source tables.
+    // A present role or legal basis is a review input, never permission to send.
+    metricId: "T0-005",
+    metricVersion: 1,
+    windowMode: "snapshot",
+    valueKind: "count",
+    ciMethod: "none",
+    buildSql: (_dayStart, dayEnd) => Prisma.sql`
+      /* metric:T0-005 */
+      with acc as (${vricAccounts(dayEnd)}),
+      candidate as (
+        select a.workspace_id, ct.dedupe_key,
+          exists (
+            select 1 from lead l
+            where l.workspace_id = a.workspace_id and l.canonical_company_id = a.cid
+              and l.fit_verdict = 'match' and l.status <> 'REJECTED' and ${REPRESENTATIVE_LEAD_SQL}
+              and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and l.queue in ('suppressed','sanctions_hold')
+          ) or exists (
+            select 1 from suppression_record sr
+            where sr.workspace_id = a.workspace_id
+              and sr.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and (sr.revoked_at is null or sr.revoked_at > (${dayEnd}::timestamptz AT TIME ZONE 'UTC'))
+              and ((sr.type = 'domain' and sr.value = lower(btrim(c.domain)))
+                or (sr.type = 'company_name' and sr.value = lower(btrim(c.name))))
+          ) as held,
+          coalesce(ct.role_status = 'CONFIRMED'
+            and ct.seniority in ('c_level','vp','director','manager')
+            and nullif(btrim(ct.title),'') is not null and nullif(btrim(ct.department),'') is not null
+            and nullif(btrim(ct.buying_role),'') is not null
+            and ct.affiliation_status in ('CURRENT','CONCURRENT'), false) as role_evidence,
+          nullif(btrim(cp.legal_basis),'') is not null as basis_recorded
+        from acc a
+        join canonical_company c on c.workspace_id = a.workspace_id and c.id = a.cid
+        join canonical_contact ct on ct.workspace_id = a.workspace_id and ct.company_id = a.cid
+        join contact_point cp on cp.workspace_id = a.workspace_id and cp.contact_id = ct.id
+        where cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
+          and ((${EMAIL_OK} and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days')
+            or (${PLUS_PHONE} and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'))
+      ),
+      people as (
+        select workspace_id, dedupe_key,
+          case when bool_or(held) then 'held'
+               when not bool_or(role_evidence) then 'missing_role'
+               when not bool_or(basis_recorded) then 'missing_basis'
+               else 'pending_checks' end as review_state
+        from candidate group by 1,2
+      ),
+      counts as (
+        select a.workspace_id, v.state, count(p.dedupe_key)::int as n
+        from (select distinct workspace_id from acc) a
+        cross join (values ('held'), ('missing_role'), ('missing_basis'), ('pending_checks')) as v(state)
+        left join people p on p.workspace_id = a.workspace_id and p.review_state = v.state
+        group by 1,2
+      )
+      select jsonb_build_object('workspace_id', workspace_id::text, 'review_state', state) stratum,
+             null::int denominator, n numerator from counts
+      union all
+      select jsonb_build_object('workspace_id', 'ALL', 'review_state', state) stratum,
+             null::int denominator, sum(n)::int numerator from counts group by state`,
   },
   {
     metricId: "T1-008",
@@ -319,28 +463,31 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T1-009",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "rolling",
     rollingDays: 7,
     valueKind: "proportion",
     ciMethod: "none",
     buildSql: (dayStart, dayEnd) => Prisma.sql`
       /* metric:T1-009 */
+      with reasons as (
+        select provider_key, disposition_code
+        from raw_source_record
+        where disposition_code is not null
+          and created_at >= (${dayStart}::timestamptz AT TIME ZONE 'UTC') - interval '6 days'
+          and created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
+      )
       select jsonb_build_object('disposition_code', disposition_code) stratum,
-             (select count(*)::int from raw_source_record
-              where disposition_code is not null
-                and created_at >= (${dayStart}::timestamptz AT TIME ZONE 'UTC') - interval '6 days'
-                and created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')) denominator,
-             count(*)::int numerator
-      from raw_source_record
-      where disposition_code is not null
-        and created_at >= (${dayStart}::timestamptz AT TIME ZONE 'UTC') - interval '6 days'
-        and created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-      group by disposition_code`,
+             (sum(count(*)) over ())::int denominator, count(*)::int numerator
+      from reasons group by disposition_code
+      union all
+      select jsonb_build_object('disposition_code', disposition_code, 'provider_key', provider_key) stratum,
+             (sum(count(*)) over (partition by provider_key))::int denominator, count(*)::int numerator
+      from reasons group by provider_key, disposition_code`,
   },
   {
     metricId: "T2-001",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
@@ -370,7 +517,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T2-005",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
@@ -400,7 +547,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T2-007",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "proportion",
     ciMethod: "wilson",
@@ -428,7 +575,7 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T2-008",
-    metricVersion: 1,
+    metricVersion: 2,
     windowMode: "snapshot",
     valueKind: "ratio_of_counts",
     scale: 1,
@@ -521,12 +668,51 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
   },
   {
     metricId: "T2-002",
-    metricVersion: 1,
-    windowMode: "snapshot",
+    metricVersion: 2,
+    windowMode: "rolling",
+    rollingDays: 30,
     valueKind: "proportion",
     ciMethod: "wilson",
-    skipReason: "NO_ADJUDICATED_VERDICTS",
-    buildSql: () => Prisma.sql`select null::jsonb stratum, 0::int numerator, 0::int denominator where false`,
+    buildSql: (start, end) => Prisma.sql`
+      /* metric:T2-002 */
+      ${emailVerdicts(start, end)}
+      select jsonb_build_object('workspace_id', dim) stratum,
+             case when reason is null then valid_n end numerator,
+             case when reason is null then n end denominator,
+             case when not missing_key then unverified end unverified, reason
+      from results`,
+  },
+  {
+    metricId: "T2-003",
+    metricVersion: 2,
+    windowMode: "rolling",
+    rollingDays: 30,
+    valueKind: "proportion",
+    ciMethod: "wilson",
+    buildSql: (start, end) => Prisma.sql`
+      /* metric:T2-003 */
+      ${emailVerdicts(start, end)}
+      select jsonb_build_object('workspace_id', dim) stratum,
+             case when reason is null then catch_n end numerator,
+             case when reason is null then n end denominator,
+             case when not missing_key then unverified end unverified, reason
+      from results`,
+  },
+  {
+    metricId: "T2-004",
+    metricVersion: 2,
+    windowMode: "rolling",
+    rollingDays: 30,
+    valueKind: "proportion",
+    ciMethod: "wilson",
+    buildSql: (start, end) => Prisma.sql`
+      /* metric:T2-004 */
+      ${emailVerdicts(start, end)}
+      select jsonb_build_object('workspace_id', dim) stratum,
+             case when reason is null then unknown_n end numerator,
+             case when reason is null then n end denominator,
+             case when not missing_key then unverified end unverified, reason
+      from results`,
   },
   {
     metricId: "T2-009",

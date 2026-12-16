@@ -63,7 +63,7 @@ export class ContactEnrichmentQualityFactsController {
     operationId: "listContactEnrichmentQualityFacts_v2",
     summary: "读取公司已准入的完整联系人质量事实",
     description:
-      "固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不消费 Grant、不恢复、不结算、不外联。",
+      "固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不恢复、不结算、不外联。",
   })
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiQuery({
@@ -127,7 +127,7 @@ export class ContactEnrichmentQualityFactsController {
     operationId: "readContactEnrichmentQualityFacts_v2",
     summary: "读取原联系人补强操作的完整质量事实",
     description:
-      "跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。",
+      "跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。",
   })
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiParam({

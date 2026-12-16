@@ -1,7 +1,7 @@
 # 度量只读 API
 
 > 文档 ID：`METRICS-API-001`
-> 版本：`v1.1`（2026-11-09）
+> 版本：`v1.2`（2026-12-17）
 > 生命周期：`GUIDE`
 > 状态：`GUIDE`
 
@@ -14,14 +14,20 @@
 | `GET /api/v1/metrics/catalog` | `metric_definition`（平台工件，app_user 只读） | 指标 ID/版本/口径/状态/负责人；字典同步前为空数组 |
 | `GET /api/v1/metrics/observations` | `metric_observation`（RLS：本 workspace） | `metricId`/`from`/`to`/`cursor`/`limit`（默认 100，最大 500）；按 `window_end` 倒序 keyset 分页；数值列 double，stratum 原样 JSON |
 | `GET /api/v1/metrics/rollups` | `metric_rollup_daily` / `metric_rollup_weekly`（RLS：`stratum->>'workspace_id'`） | 另有 `granularity=daily|weekly`（默认 daily）；按桶倒序 + 指标/维度 keyset 分页 |
-| `GET /api/v1/metrics/vric` | 同上两张 rollup 表（RLS 同 rollups） | VRIC 成对序列：同一 bucket + stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排；桶**升序**、返回最近 `limit` 个桶（默认 30，最大 180）；某侧无数据为 `null`，不以 0 冒充；`coveredCompanyCount` 仅在存在同桶同层 T0-003/T0-004 独立公司覆盖口径时返回，缺失或通道拆分行一律为 `null`（不用人数推断）；`page.has_more=true` 表示窗口被截断（如需更早数据显式给 from/to） |
+| `GET /api/v1/metrics/vric` | 日、周汇总与原始观测（RLS 同上） | VRIC 成对序列：同一 bucket、版本与 stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排；桶**升序**、返回最近 `limit` 个桶（默认 30，最大 180）；某侧无数据为 `null`，不以 0 冒充；`coveredCompanyCount` 仅在存在同桶同层 T0-003/T0-004 独立公司覆盖口径时返回，缺失或通道拆分行一律为 `null`（不用人数推断）；`page.has_more=true` 表示窗口被截断（如需更早数据显式给 from/to） |
 | `GET /api/v1/metrics/source-yield` | `source_yield_ledger` + 归属与采纳明细（本 workspace） | 按日或 ISO 周（`granularity=day\|week`，默认 `week`）与 `providerKey` 聚合来源产出，将新增匹配（`newQualifiedCount`）与来源人工采纳（`manualAdoptedCount`）分开返回；历史缺归属证据的桶 `manualAdoptedCount` 为 `null`，证据充分时给数且防重复归因与跨时窗串入；沿用既有成本列，不新增每采纳成本或新金额字段；无游标，`page.has_more=true` 表示达到 `limit` 截断（默认 100，最大 500） |
 
 ## 1. 数据可见性
 
 - `metric_observation`：租户只见 `workspace_id = 当前 workspace` 的行；平台级行（NULL）对租户不可见。
 - rollup 两表没有 workspace 列，租户过滤走 `stratum->>'workspace_id'`。
-- 写入只属度量作业与字典同步命令（属主连接）；本 API 全部只读。
+- API 端点只读。作业与回填使用[受限 Worker 身份](rollup-workflow.md)，字典同步单独用管理连接。`app_user` 对观测、汇总表的写权由前向迁移收回，目标环境是否已生效须另查授权与迁移回执。
+
+### 1.1 版本与本次触达
+
+密度 v3 统计技术可达，配对覆盖率 v2。旧版密度 v2 仅配对覆盖率 v1。同一天可能返回多个版本，按非空侧的 `metricVersion` 分开绘图，不能跨版补值。
+
+仅当 PLUS v3 总计与 T0-005 v1 同窗同层、公司分母至少 10、四项计数完整且合计等于 PLUS 人数时，返回 `actionReview`。其余情况返回 `null`。日汇总只能说明暂停信号（`held`）、角色待核（`missingRole`）、缺依据记录（`missingBasis`）和其他待核（`pendingChecks`）。缺少同次动作的终态回执时 `status=PENDING`、`eligible=null`，不从四项计数推算可触达人数。
 
 ## 2. 字典同步（让 catalog 有数据）
 
@@ -31,7 +37,7 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts --dry-run
 node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 ```
 
-数据源是 `docs/metrics/dictionary/*.json`（48 指标，含 R01 拆出的公司覆盖率 T0-003/004、累计接受率 T1-011 与有效个人点数 T2-011）；可用 `node scripts/metrics/metrics-lint.mjs` 校验自洽。
+数据源是 `docs/metrics/dictionary/*.json`（49 指标，含 T0-005 待核分层）；可用 `node scripts/metrics/metrics-lint.mjs` 校验自洽。
 未同步时 catalog 返回空数组（`has_more=false`）而不是 404——数据未就绪与路由不存在是两件事。
 
 ## 3. 分页游标
@@ -54,9 +60,9 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 pnpm --filter @global/api exec tsx scripts/discovery-provider-results.mts <workspace-uuid> <run-uuid> <company-domain>
 ```
 
-输出含冻结计划位置（从 0 开始）、来源捕获阶段、捕获和仍留存条数、以及匹配条目的请求内排名（从 1 开始）。公开网页记录各搜索工具投影以及补充召回合并后的条目，独立 Places 记录各网格请求的工具投影，其他来源记录适配器给 L0 的公司结果。原始搜索页、工具投影前的内容和未发出的请求不在覆盖范围。没有匹配时应先看捕获阶段和条数，再看计划是否发出、来源是否成功返回。单来源单查询超出 2,000 条时保留前 2,000 条，输出仍显示原捕获条数。缺少捕获、条目已过期、投影只有 ID 或条目缺域名时，仍无法判断该主体是否被外部返回。
+计划位置从 0 开始，请求内排名从 1 开始。区分捕获条数与仍可查看的条数。单来源单查询最多检查前 2,000 项。独立 Places 和可能混入 Places 的补充结果只返回捕获统计，不返回条目。常规搜索与补充结果重合时保留搜索排名，省去混源字段。
 
-留存最长 14 天，独立 Places 与可能来自 Places 的网页补充结果最长 1 天。同一域名混入补充结果时，常规搜索引擎的诊断行保留排名，但省略混源推断的公司名。原始来源策略有更短期限时从其期限。Worker 启动时及每小时分批删除过期数据，只读命令在条目到期后立即停止返回它。
+没有匹配条目时，应核对计划、执行阶段、来源结果与到期时间。未执行、未捕获、仅有标识、受限或已过期均不能证明外部来源没有该公司。其他诊断条目的数据库上限为 14 天，适用来源期限更短时从其期限。到期立即停止返回，Worker 分批清理。
 
 `source_yield_ledger` 继续按 run、provider、query 记录返回、成本和新增合格数。两种模式都在 run 终结事务里写账本并发送事件。现行公司物化在同一事务写入 `discovery_source_company_attribution`，按冻结查询序号、适配器记录顺序和 provider 给每公司选择首个来源，并标记公司是否由该 run 创建。非流式新增合格按同 run 的 `judgment_record.FIT`，流式按同 run 已完成的 L1 `match`。无来源血缘的共享池公司不归给 L0 供应商。
 

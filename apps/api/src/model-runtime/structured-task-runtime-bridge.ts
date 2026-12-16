@@ -14,7 +14,8 @@ import {
   ProviderOutputError,
   ProviderOutputUnresolvedError,
 } from "../model-gateway/providers/provider-output-error";
-import { isWorkspaceModelBudgetBypass } from "../model-gateway/router-model-gateway-bypass";
+import { assertPlatformEgressPaidContext } from "../platform-authority/platform-egress-operation";
+import { assertPlatformEgressFenceAvailable } from "../platform-authority/platform-egress-fence";
 import { serializeVendorWebSearchIdentity } from "../model-gateway/model-budget-operation-identity";
 import { checkAgainstSchema } from "../model-gateway/schema-validate";
 import { withOptionalSignal, withTaskTimeoutSignal } from "../model-gateway/task-timeout";
@@ -117,14 +118,12 @@ function isAllowedAnswerRejection(
 function crossChannelRetryReason(
   error: unknown,
   isFallbackAttempt: boolean,
-  workspaceBypass: boolean,
   primaryAttemptSignal: AbortSignal | undefined,
   vendorWebSearchActive = false,
 ): string | undefined {
   const definiteFailure = definiteModelFailureCode(error);
   if (definiteFailure) return definiteFailure;
   if (isModelTimeoutError(error)) return "MODEL_ATTEMPT_TIMEOUT";
-  if (!workspaceBypass) return undefined;
   if (
     error instanceof ProviderOutputUnresolvedError &&
     error.reasonCode === "STRUCTURED_OUTPUT_REPAIR_CALL_FAILED"
@@ -338,6 +337,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
   options: StructuredTaskRuntimeOptions = {},
 ): Promise<RuntimeStructuredModelResult<Output>> {
   input.signal?.throwIfAborted();
+  // Cache hits can return before the router is called.
+  assertPlatformEgressPaidContext(context);
+  assertPlatformEgressFenceAvailable(context);
   const { registeredTask, boundedInput, contractVersion, protocol, requestedAlias,
     effort, requestMaterial, refs, envelope } = prepareStructuredTaskRuntimeInput(input, context, options);
   const taskInput = requestMaterial;
@@ -370,8 +372,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
           vendorWebSearchActive ? primaryModel : boundedInput.model,
           ...fallbackModels,
         ];
-  const workspaceBypass = isWorkspaceModelBudgetBypass(context);
-  const plainWorkspace = workspaceBypass && !nativeDiscovery &&
+  const plainWorkspace = !nativeDiscovery &&
     context.durableResultSchema === undefined && context.onDurableReceipt === undefined;
   const configuredHedge = options.useRegisteredHedge ? registeredTask?.hedgedFallback : undefined;
   // R3: Never race concurrent hedged arms when vendorWebSearch is enabled (prevents concurrent double-search).
@@ -415,11 +416,8 @@ export async function executeStructuredTaskWithRuntime<Output>(
     const cachedData = hedge ? provenance?.data : hit?.result;
     const cachedModel = provenance?.gatewayModel ?? registeredModel;
     if (hit && (!hedge || provenance) && cachedResultIsValid(input.schema, cachedData, input.validateOutput)) {
-      // 缓存短路必须留下与真实调用同构的 durable 收据：discovery lineage 把
-      // 「invoked 但无收据」视为未知结果并整条作废。优先由网关落账（0 成本）。
+      // Let the gateway record cached usage for tasks with a declared result schema.
       const settleCached = gateway.settleCachedStructured?.bind(gateway);
-      // durableResultSchema 是收据的同构前提：没有它 projection/receiptFacts 都为
-      // undefined，settle 会产出一条无结果的结算——那等于又一次「无收据成功」。
       const canSettleCached =
         settleCached !== undefined &&
         context.durableResultSchema !== undefined &&
@@ -652,7 +650,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
     const reason = crossChannelRetryReason(
       error,
       idx > 0,
-      workspaceBypass,
       idx === 0 ? primarySignal : undefined,
       vendorWebSearchActive,
     );
@@ -734,7 +731,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
         // Count the cooldown against the next attempt's existing task timeout.
         fallbackSignal = withTaskTimeoutSignal(
           fallbackSignal,
-          resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, workspaceBypass),
+          resolveModelTaskTimeoutMs(registeredTask?.timeoutMs),
         );
         await waitBeforeFallback(delayMs, fallbackSignal);
       }

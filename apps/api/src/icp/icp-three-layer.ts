@@ -121,6 +121,7 @@ export interface GenerateIcpOverrides {
   readonly name?: string;
   readonly productLines?: readonly string[];
   readonly buyerRoles?: readonly string[];
+  readonly strictBuyerRoles?: boolean;
   readonly procurementScenario?: BuyerProcurementScenario;
   readonly peerExclusionNotes?: readonly string[];
 }
@@ -351,7 +352,7 @@ export function buildThreeLayerIcpAttributes(input: {
     overrideRoles[0] ??
     (typeof existingBuyer.trade_side === 'string' && existingBuyer.trade_side.trim()
       ? existingBuyer.trade_side.trim()
-      : resolvedRole ?? (typeof attrs.trade_side === 'string' ? attrs.trade_side : 'distributor'));
+      : resolvedRole ?? (typeof attrs.trade_side === 'string' && attrs.trade_side.trim() ? attrs.trade_side.trim() : 'unknown'));
 
   const intent = readProductIntent(attrs);
   const rawCategories = intent.confirmed_products.length
@@ -391,7 +392,7 @@ export function buildThreeLayerIcpAttributes(input: {
       ? existingBuyer.process_required
       : typeof attrs.process_required === 'boolean'
         ? attrs.process_required
-        : !NON_MANUFACTURING_ROLES.has(tradeSide.toLowerCase());
+        : tradeSide !== 'unknown' && !NON_MANUFACTURING_ROLES.has(tradeSide.toLowerCase());
 
   const scenario =
     input.overrides?.procurementScenario ??
@@ -402,7 +403,7 @@ export function buildThreeLayerIcpAttributes(input: {
   const buyerSpec: IcpBuyerSpecLayer = {
     selected_roles: overrideRoles,
     buyer_segments: segmentsForSelectedRoles(overrideRoles),
-    target_roles: overrideRoles.length ? overrideRoles : targetRoles.length ? targetRoles : [tradeSide],
+    target_roles: overrideRoles.length ? overrideRoles : targetRoles.length || tradeSide === 'unknown' ? targetRoles : [tradeSide],
     trade_side: tradeSide,
     product_categories: productCategories,
     ...intent,
@@ -454,7 +455,7 @@ export function buildThreeLayerIcpAttributes(input: {
       ...(sellerProfile.industry ? [sellerProfile.industry] : []),
     ], 6),
     markets: isoMarkets,
-    motions: [tradeSide === 'distributor' ? 'distributor_discovery' : tradeSide],
+    motions: tradeSide === 'unknown' ? [] : [tradeSide === 'distributor' ? 'distributor_discovery' : tradeSide],
     sellerOfferings: packOfferings,
     autoSynthesizeColdIndustry:
       buyerSpec.industries.length > 0 || Boolean(sellerProfile.industry?.trim()),
@@ -493,7 +494,9 @@ export function buildThreeLayerIcpAttributes(input: {
     ...(intent.confirmed_products.length ? { product: directProductTerms(intent) } : {}),
     process_required: buyerSpec.process_required,
     ...(scenario ? { procurement_scenario: scenario } : {}),
-    product_scope: productScope,
+    product_scope: input.overrides?.strictBuyerRoles === true
+      ? { ...productScope, strictBuyerRoles: true }
+      : productScope,
     seller_profile: sellerProfile,
     buyer_spec: buyerSpec,
     peer_exclusions: peerExclusions,

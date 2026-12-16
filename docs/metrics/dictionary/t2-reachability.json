@@ -10,10 +10,10 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "match 账户中拥有 ≥1 个 email 类型联系点（任意状态）的比例；与 email_valid_rate 分母不同，禁止混用。2026-11-09：全库 73/403=18.1%（Wilson 95% CI [14.7%, 22.2%]）；主租户 9/128=7.0%。",
+      "definition": "match 账户中拥有 ≥1 个 email 类型联系点（任意状态）的比例；与 email_valid_rate 分母不同，禁止混用。当前匹配账户存量按日独立观测，不与 v1 拼接。",
       "numerator": {
         "expr": "count(distinct canonical_company.id) filter (where exists(email contact_point))",
         "source": "contact_point"
@@ -27,8 +27,8 @@
         "测试租户与主租户并列报告"
       ],
       "window": {
-        "type": "rolling",
-        "days": 7
+        "type": "snapshot",
+        "cadence": "daily"
       },
       "strata": [
         "country",
@@ -50,6 +50,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义；明确独立于 email_valid_rate"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "当前匹配账户存量按日独立观测，不与 v1 拼接。"
         }
       ]
     },
@@ -61,32 +67,28 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "已尝试验证的邮箱中判定为 VALID（且非 catch-all）的比例；分母只含已裁决四态的地址。2026-11-09：0/274（全部 RISKY/UNVERIFIED/INVALID，无一条邮箱级验证）。",
+      "definition": "VALID（非通配） 占实际尝试邮箱批次的比例。30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。",
       "numerator": {
-        "expr": "count(distinct email_hash) filter (where status='VALID' and catch_all='not_catch_all')",
-        "source": "contact_point"
+        "expr": "valid_n (non-role only)",
+        "source": "contact_point_verification_event"
       },
       "denominator": {
-        "expr": "count(distinct email_hash) filter (where status in ('VALID','INVALID','RISKY','UNVERIFIED') and verdict_recorded)",
-        "source": "contact_point"
+        "expr": "count(workspace_id, email_key, episode) with complete adjudication",
+        "source": "contact_point_verification_event"
       },
       "exclusions": [
-        "role 邮箱出分子留分母",
-        "同邮箱 7 天内重复验证按最新裁决去重",
-        "bounce 回写视为 INVALID 且优先于验证器"
+        "未尝试、拦截、推测及普通导入不计",
+        "角色邮箱只入分母",
+        "硬退信覆盖窗口内该邮箱裁决，不独立增加分母"
       ],
       "window": {
         "type": "rolling",
         "days": 30
       },
       "strata": [
-        "country",
-        "source_class",
-        "provider_key",
-        "verifier",
         "workspace_id"
       ],
       "ci": {
@@ -102,6 +104,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义；分母从「有邮箱」改为「已尝试验证」"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。"
         }
       ]
     },
@@ -113,29 +121,28 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "已尝试验证邮箱中 CATCH-ALL-RISKY 的比例；当前不可测（0 条邮箱级裁决，0 不代表没有 catch-all）。",
+      "definition": "CATCH_ALL_RISKY 占实际尝试邮箱批次的比例。30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。",
       "numerator": {
-        "expr": "count(distinct email_hash) filter (where catch_all in ('catch_all','catch_all_risky'))",
-        "source": "contact_point"
+        "expr": "catch_n (non-role only)",
+        "source": "contact_point_verification_event"
       },
       "denominator": {
-        "expr": "count(distinct email_hash) filter (where verdict_recorded)",
-        "source": "contact_point"
+        "expr": "count(workspace_id, email_key, episode) with complete adjudication",
+        "source": "contact_point_verification_event"
       },
       "exclusions": [
-        "未验证地址不进分母"
+        "未尝试、拦截、推测及普通导入不计",
+        "角色邮箱只入分母",
+        "硬退信覆盖窗口内该邮箱裁决，不独立增加分母"
       ],
       "window": {
         "type": "rolling",
         "days": 30
       },
       "strata": [
-        "country",
-        "verifier",
-        "provider_key",
         "workspace_id"
       ],
       "ci": {
@@ -151,6 +158,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。"
         }
       ]
     },
@@ -162,29 +175,28 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "已尝试验证邮箱中 UNKNOWN 的比例；越低越好。",
+      "definition": "UNKNOWN 占实际尝试邮箱批次的比例。30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。",
       "numerator": {
-        "expr": "count(distinct email_hash) filter (where verdict='UNKNOWN')",
-        "source": "contact_point"
+        "expr": "unknown_n (non-role only)",
+        "source": "contact_point_verification_event"
       },
       "denominator": {
-        "expr": "count(distinct email_hash) filter (where verdict_recorded)",
-        "source": "contact_point"
+        "expr": "count(workspace_id, email_key, episode) with complete adjudication",
+        "source": "contact_point_verification_event"
       },
       "exclusions": [
-        "未验证地址不进分母"
+        "未尝试、拦截、推测及普通导入不计",
+        "角色邮箱只入分母",
+        "硬退信覆盖窗口内该邮箱裁决，不独立增加分母"
       ],
       "window": {
         "type": "rolling",
         "days": 30
       },
       "strata": [
-        "country",
-        "verifier",
-        "provider_key",
         "workspace_id"
       ],
       "ci": {
@@ -196,6 +208,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "30 个 UTC 日内同空间同邮箱，相邻尝试间隔不超过 7 天取最新裁决。硬退信优先，角色邮箱仅入分母，未尝试单列，缺证不可测。"
         }
       ]
     },
@@ -207,10 +225,10 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "match 账户中拥有人级 phone 联系点的比例。2026-11-09：全库 4/403=1.0%；主租户 0。",
+      "definition": "match 账户中拥有人级 phone 联系点的比例。当前匹配账户存量按日独立观测，不与 v1 拼接。",
       "numerator": {
         "expr": "count(distinct canonical_company.id) filter (where exists(phone contact_point))",
         "source": "contact_point"
@@ -224,8 +242,8 @@
         "LinkedIn URL 不算"
       ],
       "window": {
-        "type": "rolling",
-        "days": 7
+        "type": "snapshot",
+        "cadence": "daily"
       },
       "strata": [
         "country",
@@ -246,6 +264,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "当前匹配账户存量按日独立观测，不与 v1 拼接。"
         }
       ]
     },
@@ -301,12 +325,12 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "match 账户中至少有一个决策人角色联系人的比例（seniority ∈ c_level/vp/director/manager 或 title 命中词表）。",
+      "definition": "match 账户中至少有一个决策人角色联系人的比例（seniority ∈ c_level/vp/director/manager）。当前匹配账户存量按日独立观测，不与 v1 拼接。",
       "numerator": {
-        "expr": "count(distinct canonical_company.id) filter (where exists(decision-maker canonical_contact))",
+        "expr": "count(matched accounts with seniority in ('c_level','vp','director','manager'))",
         "source": "canonical_contact"
       },
       "denominator": {
@@ -318,8 +342,8 @@
         "职能邮箱联系人不可单独构成覆盖"
       ],
       "window": {
-        "type": "rolling",
-        "days": 7
+        "type": "snapshot",
+        "cadence": "daily"
       },
       "strata": [
         "country",
@@ -336,6 +360,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "当前匹配账户存量按日独立观测，不与 v1 拼接。"
         }
       ]
     },
@@ -347,12 +377,12 @@
       "unit": "ratio",
       "owner": "data-eng",
       "status": "ACTIVE",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "match 账户的人均联系人数量（去重）。",
+      "definition": "每个 match 账户的平均联系人数量（账户内按 dedupe_key 去重）。当前匹配账户存量按日独立观测，不与 v1 拼接。",
       "numerator": {
-        "expr": "count(distinct canonical_contact.id)",
+        "expr": "sum(per-company count(distinct canonical_contact.dedupe_key))",
         "source": "canonical_contact"
       },
       "denominator": {
@@ -364,8 +394,8 @@
         "匿名/无姓名联系人不计"
       ],
       "window": {
-        "type": "rolling",
-        "days": 7
+        "type": "snapshot",
+        "cadence": "daily"
       },
       "strata": [
         "country",
@@ -381,6 +411,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "当前匹配账户存量按日独立观测，不与 v1 拼接。"
         }
       ]
     },
@@ -437,13 +473,13 @@
       "unit": "usd",
       "owner": "data-eng",
       "status": "DRAFT",
-      "version": 1,
-      "effectiveFrom": "2026-11-09",
+      "version": 2,
+      "effectiveFrom": "2026-12-17",
       "exprStatus": "PENDING",
-      "definition": "富化+验证+人工成本（tool_budget_operation 实扣口径，含失败成本）除以 VALID 联系人数；目标 ≤$0.80。",
+      "definition": "草案待接入。原预算表已退役，富化、验证及人工实际成本（含失败）缺完整来源，不计算。",
       "numerator": {
-        "expr": "sum(charged_microusd) / 1e6",
-        "source": "tool_budget_operation"
+        "expr": "待接入实际成本，含失败成本，不填估值",
+        "source": "contact_cost_input"
       },
       "denominator": {
         "expr": "count(distinct contact_point.id) filter (where status='VALID')",
@@ -471,6 +507,12 @@
           "at": "2026-11-09",
           "breaking": false,
           "note": "首次定义"
+        },
+        {
+          "version": 2,
+          "at": "2026-12-17",
+          "breaking": true,
+          "note": "草案待接入。原预算表已退役，富化、验证及人工实际成本（含失败）缺完整来源，不计算。"
         }
       ]
     },

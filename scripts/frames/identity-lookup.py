@@ -1,9 +1,17 @@
-"""Batch lookup for reviewed legal-entity snapshots. JSON Lines on stdin/stdout."""
+"""Batch lookup for reviewed legal-entity snapshots. JSON Lines on stdin/stdout.
+
+The whole batch is validated before anything is emitted: if any line fails, the
+process exits non-zero with no result lines on stdout, and with --out the target
+file is left untouched (results are written to a temp file and renamed).
+"""
+import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
+import tempfile
 import unicodedata
 from contextlib import ExitStack, closing
 from datetime import date
@@ -63,10 +71,30 @@ def lookup(query, catalog, indexes):
     return dict(status=status, matches=matches)
 
 
+def write_atomic(target, payload):
+    """Replace `target` with `payload` in one rename; never leaves a partial file."""
+    target = Path(target)
+    fd, temp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
 def main():
-    catalog = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description="Batch lookup; all-or-nothing JSON Lines output.")
+    parser.add_argument("catalog", help="operator-published catalog JSON (scheme -> index entry)")
+    parser.add_argument("--out", help="write results atomically to this file instead of stdout")
+    args = parser.parse_args()
+    catalog = json.loads(Path(args.catalog).read_text(encoding="utf-8"))
     if not catalog:
         raise ValueError("empty catalog")
+    results = []
     with ExitStack() as stack:
         indexes = {name: open_index(stack, entry) for name, entry in catalog.items()}
         for line, raw in enumerate(sys.stdin, 1):
@@ -74,7 +102,12 @@ def main():
                 result = lookup(json.loads(raw), catalog, indexes)
             except (ValueError, TypeError, AttributeError):
                 raise SystemExit(f"Invalid query or unpublished scheme at line {line}") from None
-            print(json.dumps(result, ensure_ascii=False))
+            results.append(json.dumps(result, ensure_ascii=False) + "\n")
+    payload = "".join(results)
+    if args.out:
+        write_atomic(args.out, payload)
+    else:
+        sys.stdout.write(payload)
 
 
 if __name__ == "__main__":
