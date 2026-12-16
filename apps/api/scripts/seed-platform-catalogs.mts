@@ -34,6 +34,10 @@ function assertSeedDatabaseUrl(rawUrl: string | undefined): string {
 }
 
 async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (args.length && (args.length !== 1 || args[0] !== '--skills-only')) {
+    throw new Error('Usage: seed-platform-catalogs [--skills-only]');
+  }
   const databaseUrl = assertSeedDatabaseUrl(process.env.DATABASE_URL);
   const ownerDb = new PrismaClient({ datasourceUrl: databaseUrl });
 
@@ -56,6 +60,11 @@ async function main(): Promise<void> {
       );
     }
 
+    if (args[0] === '--skills-only') {
+      const skills = await seedSkillCatalog(ownerDb);
+      console.log(JSON.stringify({ event: 'skills_seeded', skills }));
+      return;
+    }
     await new DiscoveryProviderRegistry().seed(ownerDb);
     const jurisdictionPolicyRows = await seedJurisdictionPolicy(ownerDb);
     await seedSanctions(ownerDb);

@@ -353,10 +353,7 @@ async function main(): Promise<void> {
       requireJurisdictionPolicy: true,
       expectedProviderKeys: DEFAULT_EXPECTED_PROVIDER_KEYS,
       expectedSanctionsKeys: SANCTIONS_SOURCE_SEEDS.map((s) => s.key),
-      expectedSkillVersions: BUILTIN_SKILLS.map((s) => ({
-        skillKey: s.manifest.platform.skillKey,
-        version: s.manifest.platform.version,
-      })),
+      expectedSkillVersions: BUILTIN_SKILLS,
       expectedPackVersions: BUILTIN_PACKS.map((p) => ({
         packKey: p.manifest.packKey,
         version: p.manifest.version,

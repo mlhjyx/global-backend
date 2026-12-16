@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { canonicalDigest } from '../model-runtime/context-engine';
+import type { BuiltinSkillRecord } from '../skills/skill-manifest';
 import { Prisma, type PrismaClient } from '@prisma/client';
 
 export const DEFAULT_EXPECTED_PROVIDER_KEYS = Object.freeze([
@@ -23,10 +26,7 @@ export interface PlatformCatalogReadinessInput {
   readonly requireJurisdictionPolicy?: boolean;
   readonly expectedProviderKeys?: readonly string[];
   readonly expectedSanctionsKeys?: readonly string[];
-  readonly expectedSkillVersions?: ReadonlyArray<{
-    readonly skillKey: string;
-    readonly version: string;
-  }>;
+  readonly expectedSkillVersions?: readonly BuiltinSkillRecord[];
   readonly expectedPackVersions?: ReadonlyArray<{
     readonly packKey: string;
     readonly version: string;
@@ -45,7 +45,10 @@ export interface PlatformCatalogReadinessSummary {
 
 type KeyRow = { readonly key: string };
 type CountRow = { readonly count: bigint | number };
-type SkillRow = { readonly skill_key: string; readonly version: string };
+type SkillRow = {
+  skill_key: string; version: string; manifest_digest: string; body_digest: string;
+  task_contract_id: string | null; task_contract_digest: string | null; service_handler: string | null;
+};
 type PackRow = { readonly pack_key: string; readonly version: string };
 
 /**
@@ -111,15 +114,28 @@ export async function verifyPlatformCatalogsReadOnly(
 
   if (input.expectedSkillVersions && input.expectedSkillVersions.length > 0) {
     const rows = await db.$queryRaw<SkillRow[]>(Prisma.sql`
-      SELECT sp."skill_key", sv."version"
+      SELECT sp."skill_key", sv."version", sv."manifest_digest", sv."body_digest",
+             sv."task_contract_id", sv."task_contract_digest", sv."service_handler"
       FROM "skill_package" sp
       JOIN "skill_version" sv ON sv."package_id" = sp."id"
-      WHERE sp."workspace_id" IS NULL
+      WHERE sp."workspace_id" IS NULL AND sv."workspace_id" IS NULL
     `);
-    const present = new Set(rows.map((r) => `${r.skill_key}@${r.version}`));
-    const missing = input.expectedSkillVersions
-      .map((s) => `${s.skillKey}@${s.version}`)
-      .filter((k) => !present.has(k));
+    const present = new Map(rows.map(row => [`${row.skill_key}@${row.version}`, row]));
+    const missing: string[] = [];
+    for (const { manifest, body } of input.expectedSkillVersions) {
+      const p = manifest.platform;
+      const key = `${p.skillKey}@${p.version}`;
+      const row = present.get(key);
+      if (!row) {
+        missing.push(key);
+      } else if (row.manifest_digest !== canonicalDigest(manifest) ||
+        row.body_digest !== createHash('sha256').update(body).digest('hex') ||
+        row.task_contract_id !== (p.taskContractId ?? null) ||
+        row.task_contract_digest !== (p.taskContractDigest ?? null) ||
+        row.service_handler !== (p.serviceHandler ?? null)) {
+        throw new PlatformCatalogNotSeededError('SKILL_CONTRACT_DRIFT', `skill catalog differs from build: ${key}`);
+      }
+    }
     skillCount = rows.length;
     if (missing.length > 0) {
       throw new PlatformCatalogNotSeededError(
