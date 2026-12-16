@@ -1,5 +1,13 @@
 import type { Prisma } from '@prisma/client';
-import { classifyContactBuyingRole, inferOtherDepartment } from './buying-committee';
+import {
+  classifyContactBuyingRole,
+  hasProcurementRoleSignal,
+  hasProductionHeadSignal,
+  hasStrongExecutiveSignal,
+  inferOtherDepartment,
+  isFrontlineWorkerTitle,
+  isNonTargetFunctionalTitle,
+} from './buying-committee';
 
 export interface BuyerRoleEvidence {
   title?: string | null;
@@ -12,34 +20,46 @@ export interface BuyerRoleEvidence {
 
 const buyingDepartments = new Set(['procurement', 'engineering', 'management', 'production']);
 
+const MANAGEMENT_DEPT_RE =
+  /(?:(?<!\p{L})(?:executive|leadership|board|general\s+management|gesch[äa]ftsf[üu]hr\p{L}*|gesch[äa]ftsleit\p{L}*|vorstand\p{L}*|direction\s+g[ée]n[ée]rale|direzione\s+generale|direcci[óo]n\s+general|diretoria|directie|zarz[ąa]d\p{L}*)(?!\p{L})|(?:经营|管理层|経営|경영))/iu;
+const DESIGN_DEPT_RE = /(?<!\p{L})design(?!\p{L})/iu;
+
 export function normalizeBuyerDepartment(raw?: string | null): string | undefined {
   const dept = raw?.normalize('NFKC').trim().toLowerCase();
   if (!dept || buyingDepartments.has(dept)) return dept;
-  if (/^(?:manufacturing|fertigung|produktion)$/u.test(dept)) return 'production';
-  if (/^(?:design|konstruktion|r&d)$/u.test(dept)) return 'engineering';
-  if (/^(?:executive|geschäftsführung)$/u.test(dept)) return 'management';
-  return inferOtherDepartment(dept) ?? dept;
+  if (hasProcurementRoleSignal(dept)) return 'procurement';
+  const inferred = inferOtherDepartment(dept);
+  if (inferred) return inferred;
+  if (DESIGN_DEPT_RE.test(dept)) return 'engineering';
+  if (MANAGEMENT_DEPT_RE.test(dept)) return 'management';
+  return dept;
 }
 
-/** A second purchasing or executive responsibility survives a sales/finance title.
- * A sales engineer's regional remit alone is not group management. */
+/** A second purchasing, executive, or production-head responsibility survives a non-target department label.
+ * A sales engineer's regional remit or frontline worker title never qualifies as a target buyer role. */
 export function isBuyerContact(person: BuyerRoleEvidence): boolean {
   const title = person.title?.normalize('NFKC').trim().toLowerCase();
   if (!title || person.affiliationStatus !== 'CURRENT' ||
       person.roleStatus !== 'CONFIRMED' || person.isTargetRole === false) return false;
   const dept = normalizeBuyerDepartment(person.department);
+  const role = classifyContactBuyingRole(title);
+  if (role.isTargetRole && role.department && buyingDepartments.has(role.department)) {
+    return true;
+  }
+  if (isFrontlineWorkerTitle(title)) return false;
   const titleDepartment = inferOtherDepartment(title);
-  const { track } = classifyContactBuyingRole(title);
-  if (titleDepartment === 'sales' || titleDepartment === 'finance') {
-    const purchasing = track === 'sourcing' || /einkauf|beschaffung|innkjøp/u.test(title);
-    const executive = /geschäftsführ|inhaber|\b(?:owner|founder|ceo|general manager|managing director)\b/u.test(title);
+  if (titleDepartment === 'sales' || titleDepartment === 'finance' || isNonTargetFunctionalTitle(title)) {
     const commercialDirector = title === 'commercial director' && dept === 'management';
-    if (!purchasing && !commercialDirector && (!executive || /\bsales engineer\b/u.test(title))) return false;
-    if (!dept) return true;
+    if (commercialDirector) return true;
+    const survivesDualHat =
+      hasProcurementRoleSignal(title) ||
+      hasStrongExecutiveSignal(title) ||
+      (hasProductionHeadSignal(title) && titleDepartment !== 'sales' && titleDepartment !== 'finance');
+    return survivesDualHat;
   }
   if (dept && buyingDepartments.has(dept)) return true;
   if (dept && ['sales', 'finance', 'logistics', 'it', 'operations', 'other'].includes(dept)) return false;
-  return track === 'sourcing' || track === 'technical' || track === 'executive';
+  return role.track === 'sourcing' || role.track === 'technical' || role.track === 'executive';
 }
 
 /** Only an explicit rejection for this exact title observation applies. A later

@@ -972,6 +972,7 @@ export class DecisionMakerProvider {
       if (matchedEntry) matchedCardIndices.add(matchedEntry.idx);
       const deterministicRole = classifyContactBuyingRole(
         [rawTitle, p.business_scope].filter(Boolean).join(' '),
+        { country: company.country },
       );
       // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
       const cleanedTitle =
@@ -984,7 +985,8 @@ export class DecisionMakerProvider {
           : explicitTitle
             ? 'CONFIRMED'
             : 'CONTEXT_INFERRED';
-      const agrees = !outcomeCard?.title || normEvalName(outcomeCard.title) === normEvalName(p.title ?? '');
+      const comparedCardTitle = !outcomeCard?.titleFromSectionContext ? outcomeCard?.title : undefined;
+      const agrees = !comparedCardTitle || normEvalName(comparedCardTitle) === normEvalName(p.title ?? '');
       const effectiveTargetRole = agrees ? (p.is_target_role ?? deterministicRole.isTargetRole) : deterministicRole.isTargetRole;
       const effectiveBuyingRole = (agrees && p.buying_role) || deterministicRole.buyingRole;
       const effectiveSeniority = (agrees && p.seniority) || deterministicRole.seniority;
@@ -1081,7 +1083,7 @@ export class DecisionMakerProvider {
       ) {
         continue;
       }
-      const roleCls = classifyContactBuyingRole(cleanedTitle);
+      const roleCls = classifyContactBuyingRole(cleanedTitle, { country: company.country });
       const channelDigest = createHash('sha256')
         .update([k, card.phone ?? '', card.phoneExt ?? '', card.whatsapp ?? '', domEmail ?? ''].join('|'), 'utf8')
         .digest('hex')

@@ -70,37 +70,101 @@ export interface LinkedInCoPilotPlaybook {
   readonly profileAuditChecklist: readonly string[];
 }
 
-const TRACK_PATTERNS: readonly { track: BuyingCommitteeTrack; priority: number; label: string; pattern: RegExp }[] =
-  Object.freeze([
-    {
-      track: 'sourcing',
-      priority: 1,
-      label: '寻源/采购主轨',
-      pattern:
-        /\b(?:sourcing|procurement|purchasing|buyer|category\s+manager|supply\s+chain|scm|einkauf(?:sleiter|sleitung)?|strategischer\s+eink[äa]ufer|beschaffung|acquisti|compras|suprimentos|achats?|acheteur|inkoop|zakup[óo]w|sat[ıi]n\s*alma|n[áa]kup)\b|(?:調達|購買|采购)/iu,
-    },
-    {
-      track: 'technical',
-      priority: 2,
-      label: '技术定标旁路轨',
-      pattern:
-        /\b(?:technical|engineering|engineer|cto|chief\s+technology|product\s+management|project\s+manager|r&d|photovoltaic|solar\s+engineer|technischer\s+leiter|entwicklung|projektleiter|direttore\s+tecnico|responsabile\s+tecnico|ingenier[íi]a|engenharia|ing[ée]nierie|teknik)\b|(?:技術|技术)/iu,
-    },
-    {
-      track: 'executive',
-      priority: 3,
-      label: '老板/高管直击轨',
-      pattern:
-        /\b(?:owner|founder|co-?founder|ceo|cfo|coo|cmo|cro|chief\s+(?:executive|financial|operating|commercial|revenue)|managing\s+director|president|vice\s+president|vp|board\s+member|gesch[äa]ftsf[üu]hr(?:er(?:in)?|ung)|gesch[äa]ftsleitung|vorstand|prokurist(?:in)?|vertretungsberechtigt\w*|inhaber(?:in)?|gr[üu]nder(?:in)?|gesellschafter(?:in)?|amministratore|titolare|director\s+general|administrador|diretor|s[óo]cio|directeur\s+g[ée]n[ée]ral|g[ée]rant|pdg|directeur|bestuurder|eigenaar|prezes|zarz[ąa]d|genel\s+m[üu]d[üu]r|jednatel|[řr]editel|pengarah)\b|(?:代表取締役|取締役|社長|总经理|董事长)/iu,
-    },
-    {
-      track: 'assistant',
-      priority: 4,
-      label: '助理/执行层破门轨',
-      pattern:
-        /\b(?:referent(?:in)?\s+der\s+einkaufsleitung|executive\s+assistant|assistant|buyer\s+specialist|procurement\s+specialist|purchasing\s+coordinator|coordenador\s+de\s+compras)\b/iu,
-    },
-  ]);
+// Structural multilingual role & non-target classification (Unicode-aware, morphology-based).
+const PROCUREMENT_ROLE_RE =
+  /(?:(?<!\p{L})(?:procur\p{L}*|purchas\p{L}*|sourcing|supply\s+chain|scm|buyer|category\s+manager|vendor\s+management|supplier\s+(?:management|development|quality|relations)|(?:zentral|gesamt|haupt)?eink[äa]uf\p{L}*|beschaffung\p{L}*|materialwirtschaft|achats?|acheteu(?:r|se)s?|approvisionnement\p{L}*|acquist\p{L}*|approvvigionament\p{L}*|compras|comprador\p{L}*|aprovisionamient\p{L}*|suprimentos|inkoop\p{L}*|inkoper\p{L}*|ink[öo]p\p{L}*|indk[øo]b\p{L}*|innkj[øo]p\p{L}*|hankinta\p{L}*|osto(?:p[äa][äa]llikk[öo]|johtaj\p{L}*)|zakup\p{L}*|kupiec|n[áa]kup\p{L}*|sat[ıi]n\s*alma|закупк\p{L}*|снабжен\p{L}*|mua\s+h[àa]ng|thu\s+mua)(?!\p{L})|(?:調達|購買|資材|采购|採購|구매|조달|자재|จัดซื้อ))/iu;
+const MEDIA_BUYER_RE = /(?<!\p{L})media\s+buyer(?!\p{L})/iu;
+
+const SALES_ENGINEER_RE =
+  /(?<!\p{L})(?:sales\s+engineer\p{L}*|vertriebsingenieur\p{L}*|ing[ée]nieur\s+commercial|ingegnere\s+commerciale|ingeniero\s+comercial|technical\s+sales|pre-?sales|angebotsingenieur\p{L}*)(?!\p{L})/iu;
+
+const PRODUCTION_DOMAIN_RE =
+  /(?:(?<!\p{L})(?:production|manufacturing|plant|factory|produktion\p{L}*|fertigung\p{L}*|produzione|stabilimento|producci[óo]n|produ[çc][ãa]o|f[áa]brica|usine|productie|produkcj\p{L}*|v[ýy]rob\p{L}*|tuotanto\p{L}*|produksjon\p{L}*|производств\p{L}*|[üu]retim)(?!\p{L})|(?:製造|生産|工場|生产|制造|厂长|工厂|생산|제조|공장))/iu;
+
+const PRODUCTION_COMPOUND_HEAD_RE =
+  /(?:(?<!\p{L})(?:werks?|betriebs?|produktions?|fertigungs?)(?:leit\p{L}*|direkt\p{L}*|manager\p{L}*|chef\p{L}*|f[üu]hr\p{L}*)|(?:productie|tuotanto|produksjons?)(?:leider|manager|p[äa][äa]llikk[öo]|johtaj\p{L}*|sjef|chef)(?!\p{L})|(?:厂长|副厂长|工場長|공장장|製造部長|生産部長|生产总监|生产经理|生产主管|生产负责人|制造总监|制造经理|생산본부장|생산팀장|생산부장))/iu;
+
+const LEADERSHIP_LEVEL_RE =
+  /(?:(?<!\p{L})(?:head|director|direttore|directeur|directrice|diretor|manager|leiter\p{L}*|leitung|responsable|responsabile|jefe|jefa|gerente|kierownik\p{L}*|dyrektor\p{L}*|chef|sjef|chief|superintendent|vp|vice\s+president|president\p{L}*|pr[ée]sident\p{L}*|p[äa][äa]llikk[öo]|johtaj\p{L}*|m[üu]d[üu]r\p{L}*|начальник\p{L}*|руководитель\p{L}*|директор\p{L}*)(?!\p{L})|(?:总监|经理|主管|负责人|厂长|部長|課長|長|본부장|팀장|부장|실장))/iu;
+
+const FRONTLINE_WORKER_RE =
+  /(?:(?<!\p{L})(?:operator\p{L}*|worker\p{L}*|assembler\p{L}*|labou?rer\p{L}*|helper\p{L}*|apprentice\p{L}*|intern|trainee|schlosser|mechaniker|mechatroniker|operaio|op[ée]rateur|operario|pracownik|technician\p{L}*)(?!\p{L})|(?:mitarbeiter|helfer|arbeiter|monteur|techniker)\p{L}*(?!\p{L})|(?:工人|操作工|作业员|学徒|实习生))/iu;
+
+const ENGINEERING_ROLE_RE =
+  /(?:(?<!\p{L})(?:technical|engineering|engineer\p{L}*|cto|chief\s+technology|product\s+management|project\s+manager|r&d|f&e|i\+d|research\s+(?:and|&)\s+development|forschung\s+(?:und|&)\s+entwicklung|photovoltaic|solar\s+engineer|technik\p{L}*|technisch\p{L}*|ingenieur\p{L}*|konstruktion\p{L}*|konstrukteur\p{L}*|entwicklung\p{L}*|projektleit\p{L}*|ing[ée]nieur\p{L}*|ing[ée]nierie|technique\p{L}*|bureau\s+d['’]?[ée]tudes|ingegner\p{L}*|tecnic[oa]\p{L}*|progettazione|ufficio\s+tecnico|ingenier\p{L}*|t[ée]cnic[oa]\p{L}*|oficina\s+t[ée]cnica|engenh\p{L}*|teknik\p{L}*|teknisk\p{L}*|ingeni[øo]r\p{L}*|ingenj[öo]r\p{L}*|insin[öo][öo]ri|tuotekehitys|in[żz]ynier\p{L}*|techniczn\p{L}*|technick\p{L}*|v[ýy]voj\p{L}*|инженер\p{L}*|конструктор\p{L}*|техническ\p{L}*|m[üu]hendis\p{L}*|ar-?ge)(?!\p{L})|(?:技術|開発|設計|技术|研发|工程|总工|기술|연구개발|설계))/iu;
+
+const STRONG_EXECUTIVE_RE =
+  /(?:(?<!\p{L})(?:owner|founder|co-?founder|ceo|coo|chief\s+(?:executive|operating)|managing\s+director|general\s+manager|managing\s+partner|executive\s+director|chair(?:man|woman|person)|pr[ée]sident\s+directeur\s+g[ée]n[ée]ral|gesch[äa]ftsf[üu]hr\p{L}*|gesch[äa]ftsleit\p{L}*|vorstand\p{L}*|prokurist\p{L}*|vertretungsberechtigt\p{L}*|inhaber\p{L}*|gr[üu]nder\p{L}*|gesellschafter\p{L}*|amministratore|legale\s+rappresentante|rappresentante\s+legale|titolare|direttore\s+generale|fondatore|director[a]?\s+general|gerente\s+general|consejero\s+delegado|administrador(?:a)?\s+(?:[úu]nic[oa]|solidari[oa]|mancomunad[oa]|general|delegad[oa]|gerente)|fundador\p{L}*|s[óo]cio(?:\s+(?:gerente|diretor|administrador))?|diretor\s+geral|directeur\s+g[ée]n[ée]ral|directrice\s+g[ée]n[ée]rale|g[ée]rant(?:e)?|dirigeant(?:e)?|pdg|bestuurder|algemeen\s+directeur|eigenaar|oprichter|verkst[äa]llande\s+direkt[öo]r|administrerende\s+direkt[øo]r|adm\.?\s+direkt[øo]r|daglig\s+leder|toimitusjohtaja|prezes|zarz[ąa]d\p{L}*|dyrektor\s+(?:zarz[ąa]dzaj[ąa]cy|generalny)|w[łl]a[śs]ciciel\p{L}*|genel\s+m[üu]d[üu]r|jednatel|majitel|генеральный\s+директор|pengarah\s+urusan)(?!\p{L})|(?:代表取締役|取締役|代表社員|代表者|社長|总经理|董事长|总裁|法定代表人|대표이사|대표|사장))/iu;
+
+const SENIOR_OPERATIONS_HEAD_RE =
+  /(?:(?<!\p{L})(?:(?:head|director|vp|vice\s+president)\s+(?:of\s+)?operations|operations\s+director|directeur\s+des\s+op[ée]rations|direttore\s+operativo|director\s+de\s+operaciones)(?!\p{L})|(?:运营总监|营运总监))/iu;
+
+const GENERIC_EXECUTIVE_RE =
+  /(?<!\p{L})(?:board\s+member|pr[ée]sident(?:e)?|president|vice\s+president|vp|administrador(?:a)?|directeur|directrice|diretor|[řr]editel|pengarah)(?!\p{L})/iu;
+
+const SWEDISH_VD_RE = /^(?:vd)(?:\s*[,/|&-].*)?$|(?<!\p{L})vd(?!\p{L}|\.)/iu;
+
+const SALES_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:sales|vertrieb\p{L}*|verkauf\p{L}*|com{1,2}ercial\p{L}*|vendite|ventas|ventes|business\s+development|key\s+account|account\s+(?:manager|executive)|inside\s+sales|innendienst|export\p{L}*|revenue|growth|cro|chief\s+(?:commercial|revenue)|quotat\p{L}*|angebots\p{L}*|pre-?sales|after-?sales|kinh\s+doanh|b[aá]n\s+h[aà]ng|отдел\s+продаж|продаж\p{L}*)(?!\p{L})|(?:営業|销售|영업|报价))/iu;
+
+const FINANCE_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:finance|finanz\p{L}*|financial|cfo|chief\s+financial|accounting|accountant|buchhaltung|controlling|controller|treasury|tax|audit\p{L}*|billing|comptabilit\p{L}*|contabilidad|contabilit\p{L}*|financier\p{L}*|financier|financiero|finanziario)(?!\p{L})|(?:财务|経理|財務|재무))/iu;
+
+const HR_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:human\s+resources|hr|rh|personal(?:abteilung|leiter\p{L}*|wesen|referent\p{L}*|manager\p{L}*)|recruit\p{L}*|talent|payroll|risorse\s+umane|recursos\s+humanos|ressources\s+humaines)(?!\p{L})|(?:人事|인사))/iu;
+
+const IT_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:information\s+technology|cio|ciso|informatik\p{L}*|informatique|inform[áa]tica|cyber\s*security|helpdesk|sysadmin|devops|administrador\s+de\s+sistemas|it(?:\s+(?:director|manager|head|lead|engineer|specialist|support|operations|admin|architect|security|infrastructure|systems|department)|-?(?:leiter\p{L}*|leitung|manager|abteilung))|(?:head|director|manager|vp|vice\s+president|leiter\p{L}*|directeur|direttore|responsable|responsabile)\s+(?:of\s+|de\s+|des\s+|d['’]|di\s+)?it)(?!\p{L})|(?:信息技术))/iu;
+
+const MARKETING_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:marketing|cmo|chief\s+marketing|brand|communications?|public\s+relations|social\s+media|media\s+buyer|presse|kommunikation|comunicaci[óo]n|comunicazione)(?!\p{L})|(?:市场营销|市场部|広報|마케팅))/iu;
+
+const LOGISTICS_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:logistics?|logistik\p{L}*|logistique|log[íi]stica|warehouse|lager\p{L}*|versand\p{L}*|shipping|freight|dispatch\p{L}*|fleet|transport\p{L}*|magazzin\p{L}*|almac[ée]n|entrep[ôo]t|spediti\p{L}*)(?!\p{L})|(?:物流|仓储|仓库|물류))/iu;
+
+const SUPPORT_BACKOFFICE_NON_TARGET_RE =
+  /(?:(?<!\p{L})(?:customer\s+(?:service|support|care|success)|kundendienst|service\s+technician|servicetechniker\p{L}*|field\s+service|support\s+engineer|technical\s+support|soporte|assistenza|reception\p{L}*|front\s+desk|empfang|sekretariat|back-?office|office\s+(?:manager|admin\p{L}*|assistant)|sachbearbeiter\p{L}*|auftragsabwicklung|order\s+processing|clerical|clerk|legal\s+counsel|general\s+counsel|datenschutz|privacy|data\s+protection|dpo)(?!\p{L})|(?:客服|售后|前台|内勤|行政|文员))/iu;
+
+const PROC_ASSISTANT_RE =
+  /(?<!\p{L})(?:referent(?:in)?\s+der\s+einkaufsleitung|buyer\s+specialist|procurement\s+specialist|purchasing\s+coordinator|coordenador\s+de\s+compras|buying\s+assistant|einkaufssachbearbeiter\p{L}*|einkaufskoordinator\p{L}*)(?!\p{L})/iu;
+
+const EXEC_ASSISTANT_RE = /(?<!\p{L})executive\s+assistant(?!\p{L})/iu;
+
+export function hasProcurementRoleSignal(text: string): boolean {
+  return Boolean(text) && PROCUREMENT_ROLE_RE.test(text) && !MEDIA_BUYER_RE.test(text);
+}
+
+export function hasProductionHeadSignal(text: string): boolean {
+  if (!text) return false;
+  if (PRODUCTION_COMPOUND_HEAD_RE.test(text)) return true;
+  return PRODUCTION_DOMAIN_RE.test(text) && LEADERSHIP_LEVEL_RE.test(text);
+}
+
+export function hasStrongExecutiveSignal(text: string, country?: string | null): boolean {
+  if (!text || SALES_ENGINEER_RE.test(text) || IT_NON_TARGET_RE.test(text)) return false;
+  if (/영업대표/u.test(text)) return false;
+  if (STRONG_EXECUTIVE_RE.test(text)) return true;
+  if ((country ?? '').trim().toUpperCase() === 'SE' && SWEDISH_VD_RE.test(text)) return true;
+  return /^vd(?:\s*[,/|&-].*)?$/iu.test(text.trim());
+}
+
+export function isNonTargetFunctionalTitle(text: string): boolean {
+  if (!text) return false;
+  return (
+    SALES_NON_TARGET_RE.test(text) ||
+    FINANCE_NON_TARGET_RE.test(text) ||
+    HR_NON_TARGET_RE.test(text) ||
+    IT_NON_TARGET_RE.test(text) ||
+    MARKETING_NON_TARGET_RE.test(text) ||
+    LOGISTICS_NON_TARGET_RE.test(text) ||
+    SUPPORT_BACKOFFICE_NON_TARGET_RE.test(text) ||
+    (FRONTLINE_WORKER_RE.test(text) && !LEADERSHIP_LEVEL_RE.test(text))
+  );
+}
+
+export function isFrontlineWorkerTitle(text: string): boolean {
+  return Boolean(text) && FRONTLINE_WORKER_RE.test(text) && !LEADERSHIP_LEVEL_RE.test(text);
+}
 
 const FUNCTIONAL_A_TIER_TYPES: ReadonlySet<ContactEmailType> = new Set([
   'procurement',
@@ -289,16 +353,37 @@ export function classifyBuyingCommitteeTrack(
   title?: string | null,
   context?: { readonly country?: string | null },
 ): TrackClassification {
-  const text = (title ?? '').trim();
+  const text = (title ?? '').normalize('NFKC').trim();
   if (!text) return { track: 'other', priority: 9, label: '其他岗位' };
   // 若同时含助理/专员与采购词，优先识别欧洲大公司破门助理轨（如 Referent der Einkaufsleitung）
-  if (/\b(?:referent(?:in)?\s+der\s+einkaufsleitung|executive\s+assistant)\b/iu.test(text)) {
+  if (PROC_ASSISTANT_RE.test(text) || EXEC_ASSISTANT_RE.test(text)) {
     return { track: 'assistant', priority: 4, label: '助理/执行层破门轨' };
   }
-  for (const rule of TRACK_PATTERNS) {
-    if (rule.pattern.test(text)) {
-      return { track: rule.track, priority: rule.priority, label: rule.label };
-    }
+  if (hasProcurementRoleSignal(text)) {
+    return { track: 'sourcing', priority: 1, label: '寻源/采购主轨' };
+  }
+  if (hasStrongExecutiveSignal(text, context?.country)) {
+    return { track: 'executive', priority: 3, label: '老板/高管直击轨' };
+  }
+  if (
+    hasProductionHeadSignal(text) &&
+    !SALES_NON_TARGET_RE.test(text) &&
+    !FINANCE_NON_TARGET_RE.test(text) &&
+    !HR_NON_TARGET_RE.test(text) &&
+    !IT_NON_TARGET_RE.test(text) &&
+    !MARKETING_NON_TARGET_RE.test(text) &&
+    !SUPPORT_BACKOFFICE_NON_TARGET_RE.test(text)
+  ) {
+    return { track: 'technical', priority: 2, label: '技术定标旁路轨' };
+  }
+  if (isNonTargetFunctionalTitle(text)) {
+    return { track: 'other', priority: 9, label: '其他岗位' };
+  }
+  if (ENGINEERING_ROLE_RE.test(text)) {
+    return { track: 'technical', priority: 2, label: '技术定标旁路轨' };
+  }
+  if (SENIOR_OPERATIONS_HEAD_RE.test(text) || GENERIC_EXECUTIVE_RE.test(text)) {
+    return { track: 'executive', priority: 3, label: '老板/高管直击轨' };
   }
   const fromPack = matchMarketPackBuyingTrack(text, context?.country);
   if (fromPack) return fromPack;
@@ -309,6 +394,7 @@ export type DeterministicContactDepartment =
   | 'procurement'
   | 'engineering'
   | 'management'
+  | 'production'
   | 'sales'
   | 'operations'
   | 'finance'
@@ -323,21 +409,28 @@ export interface DeterministicBuyingRoleResult {
 }
 
 export function inferOtherDepartment(text: string): DeterministicContactDepartment | undefined {
-  if (!text) return undefined;
-  if (/(?:(?<!\p{L})(?:sales|vertrieb\p{L}*|verkauf\p{L}*|commercial\p{L}*|vendite|ventas|ventes|business\s+development|key\s+account|account\s+manager|revenue|growth|kinh\s+doanh|b[aá]n\s+h[aà]ng|отдел\s+продаж|продаж\p{L}*)(?!\p{L})|(?:営業|销售))/iu.test(text)) {
+  const norm = (text ?? '').normalize('NFKC').trim();
+  if (!norm) return undefined;
+  if (SALES_NON_TARGET_RE.test(norm)) {
     return 'sales';
   }
-  if (/\b(?:operations|operazioni|operaciones|betrieb\p{L}*|logistics|logistik\p{L}*|supply\s+chain|warehouse|production|produktion\p{L}*|fertigung\p{L}*|manufacturing)\b/iu.test(text)) {
-    return 'operations';
-  }
-  if (/\b(?:finance|finanz\p{L}*|financial|cfo|accounting|controlling|treasury)\b/iu.test(text)) {
+  if (FINANCE_NON_TARGET_RE.test(norm)) {
     return 'finance';
   }
-  if (/\b(?:engineer\p{L}*|ingenieur\p{L}*|ingegner\p{L}*|techni\p{L}*|architect|developer|r&d|research)\b/iu.test(text)) {
-    return 'engineering';
+  if (HR_NON_TARGET_RE.test(norm) || IT_NON_TARGET_RE.test(norm) || MARKETING_NON_TARGET_RE.test(norm)) {
+    return 'other';
   }
-  if (/\b(?:procur\p{L}*|purchas\p{L}*|sourcing|buyer|einkauf\p{L}*|beschaffung\p{L}*|acquisti|compras|achats|inkoop)\b/iu.test(text)) {
+  if (hasProcurementRoleSignal(norm)) {
     return 'procurement';
+  }
+  if (PRODUCTION_COMPOUND_HEAD_RE.test(norm) || PRODUCTION_DOMAIN_RE.test(norm)) {
+    return 'production';
+  }
+  if (LOGISTICS_NON_TARGET_RE.test(norm) || /(?<!\p{L})(?:operations|operazioni|operaciones|op[ée]rations|betrieb\p{L}*)(?!\p{L})/iu.test(norm)) {
+    return 'operations';
+  }
+  if (ENGINEERING_ROLE_RE.test(norm)) {
+    return 'engineering';
   }
   return undefined;
 }
@@ -346,19 +439,19 @@ function inferGeneralSeniority(
   text: string,
 ): DeterministicBuyingRoleResult['seniority'] {
   if (!text) return undefined;
-  if (/\b(?:ceo|cfo|cto|coo|cio|cmo|cpo|cro|chief|founder|co-?founder|owner|inhaber\p{L}*|gesellschafter\p{L}*|geschäftsführer\p{L}*|vorstand\p{L}*|managing\s+director|president)\b/iu.test(text)) {
+  if (/(?:(?<!\p{L})(?:ceo|cfo|cto|coo|cio|cmo|cpo|cro|chief|founder|co-?founder|owner|inhaber\p{L}*|gesellschafter\p{L}*|gesch[äa]ftsf[üu]hr\p{L}*|vorstand\p{L}*|managing\s+director|general\s+manager|pr[ée]sident\p{L}*|president|directeur\s+g[ée]n[ée]ral|directrice\s+g[ée]n[ée]rale|direttore\s+generale|director[a]?\s+general|gerente\s+general|algemeen\s+directeur|prezes|toimitusjohtaja|daglig\s+leder)(?!\p{L})|(?:代表取締役|社長|总经理|董事长|总裁|대표이사))/iu.test(text)) {
     return 'c_level';
   }
-  if (/\b(?:vp|svp|evp|vice\s+president|prokurist\p{L}*)\b/iu.test(text)) {
+  if (/(?<!\p{L})(?:vp|svp|evp|vice\s+president|prokurist\p{L}*)(?!\p{L})/iu.test(text)) {
     return 'vp';
   }
-  if (/\b(?:director|direttore|directeur|diretor|head\s+of|leiter\p{L}*|leitung|abteilungsleiter\p{L}*|bereichsleiter\p{L}*|responsabile|responsable)\b/iu.test(text)) {
+  if (/(?:(?<!\p{L})(?:director|direttore|directeur|directrice|diretor|dyrektor\p{L}*|head\s+of|leiter\p{L}*|leitung|abteilungsleiter\p{L}*|bereichsleiter\p{L}*|werksleiter\p{L}*|betriebsleiter\p{L}*|produktionsleiter\p{L}*|fertigungsleiter\p{L}*|responsabile|responsable|chef|sjef|p[äa][äa]llikk[öo]|johtaj\p{L}*)(?!\p{L})|(?:总监|厂长|部長|工場長|본부장|부장))/iu.test(text)) {
     return 'director';
   }
-  if (/\b(?:manager\p{L}*|lead|team\s*lead|projektleiter\p{L}*|gerente|supervisor|koordinator\p{L}*|coordinator)\b/iu.test(text)) {
+  if (/(?:(?<!\p{L})(?:manager\p{L}*|lead|team\s*lead|projektleiter\p{L}*|gerente|jefe|jefa|kierownik\p{L}*|supervisor|superintendent|koordinator\p{L}*|coordinator|m[üu]d[üu]r\p{L}*)(?!\p{L})|(?:经理|主管|负责人|課長|팀장))/iu.test(text)) {
     return 'manager';
   }
-  if (/\b(?:specialist|spezialist\p{L}*|engineer\p{L}*|ingenieur\p{L}*|analyst|consultant|berater\p{L}*|assistant|assistent\p{L}*|referent\p{L}*|associate|buyer|einkäufer\p{L}*|sachbearbeiter\p{L}*)\b/iu.test(text)) {
+  if (/(?<!\p{L})(?:specialist|spezialist\p{L}*|engineer\p{L}*|ingenieur\p{L}*|ing[ée]nieur\p{L}*|ingegner\p{L}*|ingenier\p{L}*|analyst|consultant|berater\p{L}*|assistant|assistent\p{L}*|referent\p{L}*|associate|buyer|eink[äa]ufer\p{L}*|sachbearbeiter\p{L}*)(?!\p{L})/iu.test(text)) {
     return 'staff';
   }
   return undefined;
@@ -370,11 +463,11 @@ export function classifyContactBuyingRole(
   options?: { statutoryExecutive?: boolean; country?: string | null },
 ): DeterministicBuyingRoleResult {
   const cls = classifyBuyingCommitteeTrack(title, { country: options?.country });
-  const text = (title ?? '').trim();
+  const text = (title ?? '').normalize('NFKC').trim();
   if (cls.track === 'sourcing') {
-    const isCLevel = /\b(?:cpo|chief\s+procurement)\b/iu.test(text);
-    const isVp = /\b(?:vp|vice\s+president)\b/iu.test(text);
-    const isDirector = /\b(?:director|leiter|leitung|directeur|direttore|diretor|head)\b/iu.test(text);
+    const isCLevel = /(?<!\p{L})(?:cpo|chief\s+procurement)(?!\p{L})/iu.test(text);
+    const isVp = /(?<!\p{L})(?:vp|vice\s+president)(?!\p{L})/iu.test(text);
+    const isDirector = /(?:(?<!\p{L})(?:director|leiter\p{L}*|leitung|directeur|directrice|direttore|diretor|dyrektor\p{L}*|head|chef|sjef|p[äa][äa]llikk[öo]|johtaj\p{L}*)(?!\p{L})|(?:总监|部長|본부장|부장))/iu.test(text);
     return {
       track: 'sourcing',
       department: 'procurement',
@@ -384,35 +477,40 @@ export function classifyContactBuyingRole(
     };
   }
   if (cls.track === 'technical') {
-    const isCLevel = /\b(?:cto|chief\s+technology)\b/iu.test(text);
-    const isVp = /\b(?:vp|vice\s+president)\b/iu.test(text);
-    const isDirector = /\b(?:director|leiter|head|direttore|diretor|directeur)\b/iu.test(text);
+    const isProdHead =
+      hasProductionHeadSignal(text) &&
+      !SALES_NON_TARGET_RE.test(text) &&
+      !FINANCE_NON_TARGET_RE.test(text);
+    const isCLevel = /(?<!\p{L})(?:cto|chief\s+technology)(?!\p{L})/iu.test(text);
+    const isVp = /(?<!\p{L})(?:vp|vice\s+president)(?!\p{L})/iu.test(text);
+    const isDirector = /(?:(?<!\p{L})(?:director|leiter\p{L}*|leitung|head|direttore|diretor|directeur|directrice|dyrektor\p{L}*|chef|sjef|p[äa][äa]llikk[öo]|johtaj\p{L}*)(?!\p{L})|(?:总监|厂长|部長|工場長|总工|본부장|부장))/iu.test(text);
     return {
       track: 'technical',
-      department: 'engineering',
-      buyingRole: 'technical_evaluator',
+      department: isProdHead ? 'production' : 'engineering',
+      buyingRole: isProdHead ? 'decision_maker' : 'technical_evaluator',
       seniority: isCLevel ? 'c_level' : isVp ? 'vp' : isDirector ? 'director' : 'manager',
       isTargetRole: true,
     };
   }
   if (cls.track === 'executive' || options?.statutoryExecutive) {
-    const isVp = /\b(?:vice\s+president|vp|prokurist(?:in)?)\b/iu.test(text);
+    const isVp = /(?<!\p{L})(?:vice\s+president|vp|prokurist\p{L}*)(?!\p{L})/iu.test(text);
+    const isDirector = !hasStrongExecutiveSignal(text, options?.country) && !options?.statutoryExecutive && SENIOR_OPERATIONS_HEAD_RE.test(text);
     return {
       track: 'executive',
       department: 'management',
       buyingRole: 'decision_maker',
-      seniority: isVp ? 'vp' : 'c_level',
+      seniority: isVp ? 'vp' : isDirector ? 'director' : 'c_level',
       isTargetRole: true,
     };
   }
   if (cls.track === 'assistant') {
-    const isProcAssistant = /\b(?:einkauf\p{L}*|beschaffung\p{L}*|procur\p{L}*|purchas\p{L}*|sourcing|buyer)\b/iu.test(text);
+    const isProcAssistant = hasProcurementRoleSignal(text) || PROC_ASSISTANT_RE.test(text);
     return {
       track: 'assistant',
-      department: isProcAssistant ? 'procurement' : 'management',
+      department: isProcAssistant ? 'procurement' : 'other',
       buyingRole: 'influencer',
       seniority: 'staff',
-      isTargetRole: true,
+      isTargetRole: isProcAssistant,
     };
   }
   const department = inferOtherDepartment(text);

@@ -8,7 +8,7 @@ import type { PublishedNumberWriteInput } from '../company-contact-number';
 import { classifyContactEmail, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { parseSourcePublishedAt, safeNonSocialSourceUrl } from '../contact-provenance';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
-import type { NumberSourceType } from '../number-attribution';
+import type { NumberPageLocation, NumberSourceType } from '../number-attribution';
 import { normEvalName } from '../page-person-contact-verifier';
 import type {
   CompanyProcurementEvidenceInput,
@@ -57,10 +57,12 @@ type Person = Pick<
   | 'phoneType'
   | 'phoneExt'
   | 'phoneAlsoCompanyHotline'
+  | 'phonePageLocation'
   | 'phoneRawLabel'
   | 'additionalPhones'
   | 'whatsapp'
   | 'whatsappAlsoCompanyHotline'
+  | 'whatsappPageLocation'
   | 'whatsappRawLabel'
   | 'linkedin'
   | 'xing'
@@ -85,6 +87,109 @@ export interface BindWebsitePeopleOutputs {
   readonly pageUpdatedQuote?: string;
   readonly sourceType?: NumberSourceType;
   readonly channelSourceType?: CompanyChannelSourceType;
+}
+
+const HAS_CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const TITLE_CONNECTOR_WORDS = new Set([
+  'of', 'the', 'and', 'for', 'in', 'at', 'to', 'de', 'del', 'della', 'delle', 'dei', 'di', 'da',
+  'du', 'des', 'la', 'le', 'les', 'el', 'en', 'y', 'e', 'et', 'und', 'der', 'die', 'das', 'für',
+  'fuer', 'van', 'voor', 'per', 'para', 'por', 'a', 'o', 'os', 'as', 'i', 'w', 'z', 'na', 'do',
+  've', 'och', 'og', 'ja',
+]);
+const SECTION_HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'th', 'caption', 'legend']);
+
+function collapseInlineCjkSpaces(text: string): string {
+  return text.replace(
+    /(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[ \t\u00A0\u3000]+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu,
+    '',
+  );
+}
+
+function matchesPersonNameNorm(haystack: string, nameKey: string): boolean {
+  if (!nameKey || !haystack) return false;
+  if (containsWholePhraseTokens(haystack, nameKey)) return true;
+  if (HAS_CJK_SCRIPT_RE.test(nameKey)) {
+    const compactKey = collapseInlineCjkSpaces(nameKey);
+    if (compactKey.length >= 2 && collapseInlineCjkSpaces(haystack).includes(compactKey)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Match explicit same-line "Surname, Given" directory notation without crossing person boundaries. */
+function hasCommaInvertedNameInRaw(raw: string, nameKey: string): boolean {
+  if (!raw || !nameKey || HAS_CJK_SCRIPT_RE.test(nameKey)) return false;
+  const tokens = nameKey.split(/\s+/u).filter(Boolean);
+  if (tokens.length < 2 || tokens.length > 3) return false;
+  const last = tokens[tokens.length - 1]!;
+  const given = tokens.slice(0, -1).join(' ');
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.includes(',')) continue;
+    for (const seg of line.split(/[|;\t–—]+/u)) {
+      const commaIdx = seg.indexOf(',');
+      if (commaIdx <= 0) continue;
+      const leftRaw = seg.slice(0, commaIdx).trim();
+      const rightRaw = seg.slice(commaIdx + 1).trim();
+      if (!leftRaw || !rightRaw) continue;
+      const leftNorm = normEvalName(leftRaw.replace(/\S+@\S+/gu, ' '));
+      const rightHead = rightRaw.split(/\s*(?:[-:(]|$)/u, 1)[0] ?? '';
+      const rightNorm = normEvalName(rightHead.replace(/\S+@\S+/gu, ' '));
+      if (leftNorm === last && rightNorm === given) return true;
+    }
+  }
+  return false;
+}
+
+function isGroundedTitle(
+  titleFold: string,
+  fallbackWords: string,
+  selfContextWords: string,
+  sectionHeadingWords: string,
+): boolean {
+  if (!titleFold) return false;
+  if (containsWholePhraseTokens(fallbackWords, titleFold)) return true;
+  if (HAS_CJK_SCRIPT_RE.test(titleFold)) {
+    const compactTitle = collapseInlineCjkSpaces(titleFold);
+    if (compactTitle.length >= 2) {
+      if (collapseInlineCjkSpaces(fallbackWords).includes(compactTitle)) return true;
+      if (selfContextWords) {
+        const selfCompact = collapseInlineCjkSpaces(selfContextWords);
+        const allCompact = collapseInlineCjkSpaces(`${selfContextWords} ${sectionHeadingWords}`);
+        for (let i = 1; i < compactTitle.length; i += 1) {
+          const left = compactTitle.slice(0, i);
+          const right = compactTitle.slice(i);
+          const leftOverlap = compactTitle.slice(0, i + 1);
+          const pairMatches = (a: string, b: string): boolean =>
+            a.length >= 2 &&
+            b.length >= 2 &&
+            allCompact.includes(a) &&
+            allCompact.includes(b) &&
+            (selfCompact.includes(a) || selfCompact.includes(b));
+          if (pairMatches(left, right) || pairMatches(leftOverlap, right)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  if (!selfContextWords) return false;
+  const meaningful = titleFold
+    .split(/\s+/u)
+    .filter((tok) => tok.length >= 2 && !TITLE_CONNECTOR_WORDS.has(tok));
+  if (meaningful.length < 1) return false;
+  let selfHits = 0;
+  for (const tok of meaningful) {
+    const inSelf = containsWholePhraseTokens(selfContextWords, tok);
+    if (inSelf) {
+      selfHits += 1;
+      continue;
+    }
+    if (!sectionHeadingWords || !containsWholePhraseTokens(sectionHeadingWords, tok)) {
+      return false;
+    }
+  }
+  return selfHits >= 1;
 }
 
 const ANNOUNCEMENT_URL_RE =
@@ -727,11 +832,14 @@ export function bindWebsitePeople<T extends Person>(
 
   return people.flatMap((p) => {
     const key = normEvalName(p.fullName);
+    const rawPageText = snapshot?.renderedText ?? page.text;
+    const matchesSelfName = (normText: string, rawText?: string): boolean =>
+      matchesPersonNameNorm(normText, key) || (rawText ? hasCommaInvertedNameInRaw(rawText, key) : false);
     if (
       !key ||
       (!statutory &&
-        !containsWholePhraseTokens(visible, key) &&
-        !blocks.some((b) => containsWholePhraseTokens(b.nameText, key)))
+        !matchesSelfName(visible, rawPageText) &&
+        !blocks.some((b) => matchesSelfName(b.nameText, b.text)))
     ) {
       return [];
     }
@@ -744,12 +852,12 @@ export function bindWebsitePeople<T extends Person>(
       const empStatus = ms.employment_status ?? 'unknown';
       const empQuote = ms.employment_quote?.trim() || ms.evidence?.trim() || '';
       const hasOtherPerson = (nameText: string): boolean =>
-        names.some((other) => other !== key && containsWholePhraseTokens(nameText, other));
+        names.some((other) => other !== key && matchesPersonNameNorm(nameText, other));
       const ownBlocksForSafety = blocks.filter(
-        (b) => !b.isFooter && containsWholePhraseTokens(b.nameText, key) && !hasOtherPerson(b.nameText),
+        (b) => !b.isFooter && matchesSelfName(b.nameText, b.text) && !hasOtherPerson(b.nameText),
       );
       const empQuoteHasSelfName = Boolean(
-        empQuote && containsWholePhraseTokens(normEvalName(empQuote.replace(EMAIL_STRIP_RE, ' ')), key),
+        empQuote && matchesSelfName(normEvalName(empQuote.replace(EMAIL_STRIP_RE, ' ')), empQuote),
       );
       const empGrounded =
         empQuoteHasSelfName &&
@@ -759,12 +867,26 @@ export function bindWebsitePeople<T extends Person>(
         }) ||
           renderedSegments.some(
             (seg) =>
-              containsWholePhraseTokens(seg.names, key) &&
+              matchesSelfName(seg.names, seg.raw) &&
               quoteChunksMatchContainer(empQuote, seg.quoteNorm, seg.rawNorm, key),
           ) ||
           (ownBlocksForSafety.length === 0 && quoteInText(empQuote)));
       const titleFold = foldWords(p.title ?? '');
-      const titleGrounded = Boolean(titleFold && containsWholePhraseTokens(fallbackWords, titleFold));
+      const selfContextWords = empGrounded
+        ? [foldWords(empQuote), ...ownBlocksForSafety.map((b) => b.normalized)].filter(Boolean).join(' ')
+        : '';
+      const sectionHeadingWords = empGrounded
+        ? (snapshot?.headings?.length
+            ? snapshot.headings
+                .filter((h) => SECTION_HEADING_TAGS.has(h.tag) && !hasOtherPerson(h.nameText))
+                .map((h) => h.normalized)
+            : (rawPageText.match(/^#{1,3}\s+(.+)$/gmu) ?? [])
+                .map((line) => foldWords(line.replace(/^#{1,3}\s+/u, '')))
+          )
+            .filter(Boolean)
+            .join(' ')
+        : '';
+      const titleGrounded = isGroundedTitle(titleFold, fallbackWords, selfContextWords, sectionHeadingWords);
       const datedNews = (news || isAnnouncementUrl) && Boolean(published || isAnnouncementUrl);
       const titleLineClosedPast =
         titleHasClosedPastYear(p.title) ||
@@ -831,10 +953,12 @@ export function bindWebsitePeople<T extends Person>(
         phoneType?: ProviderContactRecord['phoneType'];
         phoneExt?: string;
         alsoCompanyHotline?: boolean;
+        pageLocation?: NumberPageLocation;
         rawLabel?: string;
       }> = [];
       let verifiedWhatsapp: string | undefined;
       let verifiedWhatsappHotline = false;
+      let verifiedWhatsappPageLocation: NumberPageLocation | undefined;
       let verifiedWhatsappLabel: string | undefined;
       let verifiedLinkedin: string | undefined;
       let verifiedXing: string | undefined;
@@ -866,7 +990,7 @@ export function bindWebsitePeople<T extends Person>(
       const verifySinglePersonQuote = (quote: string): boolean => {
         if (!quote) return false;
         const qNames = normEvalName(quote.replace(EMAIL_STRIP_RE, ' '));
-        if (!containsWholePhraseTokens(qNames, key) || hasOtherPerson(qNames)) return false;
+        if (!matchesSelfName(qNames, quote) || hasOtherPerson(qNames)) return false;
         // Must match inside a single non-footer atomic block (e.g. a single <td> inside a two-person <tr> like CE11,
         // or a single-person card with a bio paragraph between name and email like P14)
         // OR inside a single card/section segment without skipping over another person's name.
@@ -880,7 +1004,7 @@ export function bindWebsitePeople<T extends Person>(
         }
         return renderedSegments.some(
           (seg) =>
-            containsWholePhraseTokens(seg.names, key) &&
+            matchesSelfName(seg.names, seg.raw) &&
             !hasOtherPerson(seg.names) &&
             quoteChunksMatchContainer(quote, seg.quoteNorm, seg.rawNorm, key),
         );
@@ -889,21 +1013,23 @@ export function bindWebsitePeople<T extends Person>(
       const occBelongsExclusivelyToSelf = (occ: {
         readonly isFooter: boolean;
         readonly isLongUnstructured: boolean;
+        readonly text: string;
         readonly normNoEmail: string;
         readonly ancestors: readonly {
           readonly tag: string;
+          readonly text: string;
           readonly normNoEmail: string;
           readonly crossedCardBoundary: boolean;
         }[];
       }): boolean => {
         if (occ.isFooter) return false;
         if (occ.isLongUnstructured) {
-          return containsWholePhraseTokens(occ.normNoEmail, key) && !hasOtherPerson(occ.normNoEmail);
+          return matchesSelfName(occ.normNoEmail, occ.text) && !hasOtherPerson(occ.normNoEmail);
         }
         return occ.ancestors.some(
           (a) =>
             (!a.crossedCardBoundary || a.tag === 'td' || a.tag === 'th') &&
-            containsWholePhraseTokens(a.normNoEmail, key) &&
+            matchesSelfName(a.normNoEmail, a.text) &&
             !hasOtherPerson(a.normNoEmail),
         );
       };
@@ -928,11 +1054,12 @@ export function bindWebsitePeople<T extends Person>(
       const verifyWholePagePhoneOwnership = (
         targetE164: string,
         targetExt: string,
-      ): { status: 'owned' | 'shared_company' | 'not_owned'; baseIsShared: boolean } => {
-        if (!snapshot) return { status: 'owned', baseIsShared: false };
+      ): { status: 'owned' | 'shared_company' | 'not_owned'; baseIsShared: boolean; inPersonCard: boolean } => {
+        if (!snapshot) return { status: 'owned', baseIsShared: false, inPersonCard: false };
         let exactOwn = 0;
         let exactOther = 0;
         let exactFooter = false;
+        let exactInStructuredCard = false;
         let baseOwn = 0;
         let baseOther = 0;
         let baseFooter = false;
@@ -949,22 +1076,26 @@ export function bindWebsitePeople<T extends Person>(
           }
           if (matchesExact) {
             if (occ.isFooter) exactFooter = true;
-            else if (isOwn) exactOwn += 1;
-            else exactOther += 1;
+            else if (isOwn) {
+              exactOwn += 1;
+              if (!occ.isLongUnstructured) exactInStructuredCard = true;
+            } else {
+              exactOther += 1;
+            }
           }
         }
 
         const baseIsShared = baseFooter || (baseOther > 0 && (baseOwn > 0 || baseOther >= 2));
         if (exactOwn === 0) {
           if (exactFooter || exactOther >= 2) {
-            return { status: 'shared_company', baseIsShared: true };
+            return { status: 'shared_company', baseIsShared: true, inPersonCard: false };
           }
-          return { status: 'not_owned', baseIsShared };
+          return { status: 'not_owned', baseIsShared, inPersonCard: false };
         }
         if (exactFooter || exactOther > 0) {
-          return { status: 'shared_company', baseIsShared: true };
+          return { status: 'shared_company', baseIsShared: true, inPersonCard: false };
         }
-        return { status: 'owned', baseIsShared };
+        return { status: 'owned', baseIsShared, inPersonCard: exactInStructuredCard };
       };
 
       const verifyWholePageSocialOwnership = (rawUrl: string): boolean => {
@@ -1138,7 +1269,7 @@ export function bindWebsitePeople<T extends Person>(
           const citersCount = targetE164 ? (modelChannelCiters.get(`phone:${targetE164}#${targetExt}`)?.size ?? 0) : 0;
           const ownership = targetE164
             ? verifyWholePagePhoneOwnership(targetE164, targetExt)
-            : { status: 'not_owned' as const, baseIsShared: false };
+            : { status: 'not_owned' as const, baseIsShared: false, inPersonCard: false };
           if (
             !targetE164 ||
             !matchedInQuote ||
@@ -1162,6 +1293,7 @@ export function bindWebsitePeople<T extends Person>(
               phoneType: 'unknown',
               ...(targetExt ? { phoneExt: targetExt } : {}),
               ...(isHotline ? { alsoCompanyHotline: true } : {}),
+              ...(ownership.inPersonCard ? { pageLocation: 'person_card' as const } : {}),
               ...(purpose ? { rawLabel: purpose.slice(0, 120) } : {}),
             });
             points[label] = 'model-quote';
@@ -1181,7 +1313,7 @@ export function bindWebsitePeople<T extends Person>(
           const citersCount = modelChannelCiters.get(`whatsapp:${targetWaKey || rawVal.toLowerCase()}`)?.size ?? 0;
           const ownership = parsedWa?.number?.number
             ? verifyWholePagePhoneOwnership(parsedWa.number.number, '')
-            : { status: 'owned' as const, baseIsShared: false };
+            : { status: 'owned' as const, baseIsShared: false, inPersonCard: false };
           if (!inQuote || citersCount > 1 || ownership.status !== 'owned') {
             if (parsedWa?.number?.number && (ownership.status === 'shared_company' || citersCount > 1)) {
               demoteSharedNumberToCompany('whatsapp', parsedWa.number.number, purpose);
@@ -1192,6 +1324,7 @@ export function bindWebsitePeople<T extends Person>(
           if (!verifiedWhatsapp) {
             verifiedWhatsapp = targetWa;
             verifiedWhatsappHotline = scope === 'hotline' || scope === 'switchboard';
+            verifiedWhatsappPageLocation = ownership.inPersonCard ? 'person_card' : undefined;
             verifiedWhatsappLabel = purpose?.slice(0, 120);
             points.whatsapp = 'model-quote';
             quotes.whatsapp = quote;
@@ -1323,10 +1456,16 @@ export function bindWebsitePeople<T extends Person>(
         phoneType: primaryPhone?.phoneType,
         phoneExt: primaryPhone?.phoneExt,
         phoneAlsoCompanyHotline: primaryPhone?.alsoCompanyHotline,
+        phonePageLocation: primaryPhone
+          ? (primaryPhone.pageLocation ?? (primaryPhone.value === p.phone ? p.phonePageLocation : undefined))
+          : undefined,
         phoneRawLabel: primaryPhone?.rawLabel,
         additionalPhones: extraPhones.length ? extraPhones : undefined,
         whatsapp: verifiedWhatsapp,
         whatsappAlsoCompanyHotline: verifiedWhatsapp ? verifiedWhatsappHotline || undefined : undefined,
+        whatsappPageLocation: verifiedWhatsapp
+          ? (verifiedWhatsappPageLocation ?? (verifiedWhatsapp === p.whatsapp ? p.whatsappPageLocation : undefined))
+          : undefined,
         whatsappRawLabel: verifiedWhatsapp ? verifiedWhatsappLabel : undefined,
         linkedin: verifiedLinkedin,
         xing: verifiedXing,
