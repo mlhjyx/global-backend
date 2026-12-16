@@ -23,7 +23,7 @@
 引擎是模块化单体。[NestJS API](apps/api/src/main.ts) 受理请求，[Temporal 工作流](apps/api/src/temporal/) 编排异步任务，[出箱转发](apps/api/src/relay/) 衔接后台执行。[Prisma 与 PostgreSQL](packages/db/) 保存业务状态，使用 pgvector 和租户行级隔离。其他依赖包括 Redis、MinIO 与模型网关。
 
 - **接口变更**　[OpenAPI](packages/contracts/openapi/openapi.json) 描述 REST 字段，[JSON Schema](packages/contracts/events/) 描述事件。先查[合同兼容顺序](packages/contracts/README.md#saas-消费兼容顺序)和 SaaS 实际消费方。
-- **模型与工具**　[任务登记](apps/api/src/ai-tasks/)定义模型和时限，[模型网关](apps/api/src/model-gateway/)执行调用。效果排查先对照[实际调用回执](docs/backend/ai-observability.md)和[模型变更要求](docs/backend/model-governance.md)。
+- **模型与工具**　[任务登记](apps/api/src/ai-tasks/)定义模型和时限，[模型网关](apps/api/src/model-gateway/)执行调用。排查效果时先看[运行记录](docs/backend/model-governance.md#运行记录)中的实际模型与回退情况，按需启用[本地观测](docs/backend/ai-observability.md)。
 - **运行与维护**　[infra](infra/) 保存基础设施配置，[scripts](scripts/) 存放检查、度量和数据工具。执行前核对目标环境与副作用。
 
 ### 为什么调查没有结果
@@ -45,7 +45,7 @@ pnpm --filter @global/api build
 
 ### 本地调试与托管运行
 
-- **调试 API**　配置项见 `apps/api/.env.example`。Global 宿主按 `/global/local-config/RUNBOOK.md` 核对环境，获准后可用 `gctl link-env "$PWD"` 与 `gctl up core` 准备依赖。配置就绪后运行 `pnpm api:dev`，访问[接口门户](http://127.0.0.1:3010/api/portal)或 [Swagger UI](http://127.0.0.1:3010/api/docs)。热重载不持运行租约，出箱转发暂停，就绪检查可能返回 503。
+- **调试 API**　配置项见 `apps/api/.env.example`。独立环境未指定 `PORT` 时默认使用 `3000`。Global 宿主的源码调试约定使用 `3010`，按 `/global/local-config/RUNBOOK.md` 核对环境，获准后可用 `gctl link-env "$PWD"` 与 `gctl up core` 准备依赖。运行 `pnpm api:dev` 后，按启动日志中的地址访问接口门户 `/api/portal` 或 Swagger UI `/api/docs`。热重载不持运行租约，出箱转发暂停，就绪检查可能返回 503。
 - **验证完整任务**　托管 API 和客户 Worker 使用同一份带构建证明的 [OCI 镜像](infra/backend-runtime.compose.yml)。源码 Worker 的单空间隔离调试见[开发快速通道](docs/backend/dev-fast-lane.md)。
 - **首次建库**　迁移会写库。确认目标和授权后按手册执行 `pnpm --filter @global/db exec prisma migrate deploy`。另核对[词表](apps/api/scripts/seed-taxonomy.mjs)和平台目录初始化（`pnpm --filter @global/api seed:platform-catalogs`）。日常构建无需重建数据。
 
