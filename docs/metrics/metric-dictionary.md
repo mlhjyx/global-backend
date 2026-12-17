@@ -153,7 +153,7 @@ week（ISO week，UTC 周一起）
 
 - **比例指标**用 Wilson score interval（z=1.96）。±5pp 精度需要：p=0.5 约 384 条，p=0.9 约 141 条。小样本按 §1.6 展示，原始计数与区间留作内部复核，不作达标结论。分层汇总按账户数/实体数加权，禁止把各层比例简单平均。
 - **连续指标**（成本、时长、N̂）用 bootstrap（1,000–10,000 次，按实体/账户重采样）给 95% CI；报告 median 与 IQR；N̂ 的 CI 必须用捕获历史重采样，不能对点估计套正态近似。
-- **实现边界**：密度和人均数快照对聚合计数做 1,000 次泊松抽样尝试，分母为零的抽样跳过，`ci.reps` 为有效次数。多源捕获按拟合模型对捕获格做参数化抽样。两者均不能证明已按实体重采样，亦不包含模型选择的不确定性。
+- **实现边界**　三源 N̂ 按实体重采样须显式指定 `--bootstrap-method entity`（见 §6）。`metrics-snapshot.mjs` 的 bootstrap 仅用于 T0-001、T0-002 和 T2-008，对聚合计数做 1,000 次泊松抽样尝试，跳过分母为零的抽样，`ci.reps` 为有效次数。该快照未接入 N̂、成本或时长的实体或账户重采样。
 - **实验**：<500/arm 不做频率派显著性（改定性复盘/序贯）；500–2,000/arm 用 Bayesian/sequential；>2,000/arm 才用固定窗口频率派。多重比较用 Benjamini–Hochberg 控制 FDR（q=0.1）；主指标预注册。
 - **漂移**：PSI 固定 10 个等频箱；0.1 关注、0.25 告警（经验阈值，需按样本量校准）。
 
@@ -298,7 +298,10 @@ T2-002 至 004 v2 按工作空间和只读视图 `measurement_email_identity_v1`
 - 必须同时报告：每 frame 的 n、两两交集、模型选择、N̂、bootstrap 95% CI、CV、敏感性（去任一 frame 后 N̂ 变化）。
 - **实现（v1.1 起）**：`scripts/metrics/capture-recapture.mjs`
   - 两 frame：确定性键匹配 + Chapman（`--a/--b`）。`m11<5` 不出 N̂；`m11<25` 只报量级。
-  - 三 frame：`--frame A=a.csv --frame B=b.csv --frame C=c.csv` → 键簇捕获矩阵 → 8 个候选 log-linear 模型（独立/单交互×3/双交互×3/饱和）按 G²+2p（AIC）选型，饱和模型因 df=0 不可估而单列；参数化 bootstrap（默认 1,000 次，固定 seed）给 N̂ 的 95% CI、中位数与 IQR；诊断门含两两交集 <5 阻断、<25 警告、模型间跨度 >30% 只报范围。
+  - 三 frame 使用 `--frame A=a.csv --frame B=b.csv --frame C=c.csv` 构建键簇捕获矩阵。8 个候选 log-linear 模型（独立/单交互×3/双交互×3/饱和）按 G²+2p（AIC）选型，饱和模型因 df=0 不可估而单列。观测实体 <10 或最小两两交集 <5 阻断，交集 <25 警告，模型间跨度 >30% 只报范围。
+  - 按 §1.7 计算 N̂ 区间时加 `--bootstrap-method entity`。去重和跨源匹配后，每个实体贡献一条完整捕获历史。每轮从这些历史中等概率有放回抽取 N_obs 条，保留重复抽中的次数，按原选定模型重新拟合缺失格，计算 N_obs + N̂₀。兼容默认值 `parametric` 仍按拟合格独立做泊松抽样，观测总数随抽样变化，仅供对照。
+  - 两种方法均固定匹配结果和模型，`--bootstrap` 为 1,000–10,000 次尝试（默认 1,000），`--seed` 默认 `20261108`。JSON 的 `bootstrap` 记录 `method`、`seed`、尝试次数 `attempts` 和有效次数 `reps`。按有效 N̂ 样本线性插值，`ci95` 取第 2.5 和 97.5 百分位，`median` 取第 50 百分位，`iqr` 为第 75 与第 25 百分位之差。CV 为标准差除以均值。
+  - 实体法遇到模型项的零边际、拟合未收敛或缺失格估计无效时，原样本不报告，重采样则跳过该次并提示可能的偏差。无有效抽样或有效估计全部相同也不报告 N̂ 和区间，不自动切换到参数化法。
   - **第二段概率匹配（v1.3 起）**：`--probabilistic` 启用 Splink 式两段式的简化第二段——blocking（姓名首 token+国家 / 邮编前缀+国家）→ 固定权重 Fellegi–Sunter 形状评分（domain/registry 硬键 ±6、name Jaro–Winkler 0–5、国家/城市/邮编 ±），阈值 auto ≥8 / review 4–8 / reject <4；已由确定性硬键合并的对不重复评分；review 队列供人工复核并计 match precision（ch01 要求 ≥95%）。阈值经 `probabilisticThresholds` 可调，EM 训练属后续。
   - **Chao 下界与留一法敏感性（v1.3 起）**：`N̂_chao = D + f1²/(2·f2)` 作异质性保守下界；三 frame 自动输出留一法表（剔除每个 frame 后的 N̂，k=2 子集用 Chapman），跨度 >40% 降置信（ch01 §3.4.7）。
   - 局限：固定权重非 EM；k>3 与 LCMCR 未实现；bootstrap 未覆盖模型选择不确定性——报告必须携带这些限制。

@@ -1,4 +1,5 @@
 import type { CommunicationRequest } from '@global/contracts';
+import type { CommunicationBilling } from './communication-billing';
 import type { PrismaService } from '../prisma/prisma.service';
 import { fail, HOUR, TIMEOUT, type Identity } from './communication-policy';
 
@@ -9,7 +10,7 @@ function utcDay(now: number) {
 export class CommunicationReceipts {
   constructor(private readonly db: PrismaService) {}
 
-  reserve({ workspaceId, userId }: Identity, req: CommunicationRequest, requestHmac: string) {
+  reserve({ workspaceId, userId }: Identity, req: CommunicationRequest, requestHmac: string, charge?: { billing: CommunicationBilling; model: string }) {
     const { requestId, task, taskVersion } = req;
     return this.db.withWorkspace(workspaceId, async (tx) => {
       // Serialize admission across API instances. Never hold this lock during execution.
@@ -62,6 +63,8 @@ export class CommunicationReceipts {
           createdAt: new Date(now),
         },
       });
+      // No fee can be held without the corresponding quota slot and running receipt.
+      if (charge) await charge.billing.reserve(tx, { workspaceId, userId }, req, requestHmac, charge.model);
       return null;
     });
   }
@@ -72,8 +75,16 @@ export class CommunicationReceipts {
     requestHmac: string,
     status: 'completed' | 'OUTCOME_UNKNOWN' | 'OUTPUT_INVALID',
     ciphertext: string | null = null,
+    revoked?: { billing: CommunicationBilling; model: string; identity: Identity; req: CommunicationRequest },
   ) {
     return this.db.withWorkspace(workspaceId, async (tx) => {
+      if (revoked) {
+        if (status !== 'OUTCOME_UNKNOWN' || revoked.identity.workspaceId !== workspaceId ||
+            revoked.req.requestId !== requestId) fail(409, 'REQUEST_CHANGED');
+      }
+      // The permit UPDATE reads the receipt but only locks the charge. Serialize
+      // every transition out of running with admission and beforeModelWire.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${workspaceId}::text, 12171300))`;
       const now = Date.now();
       const { count } = await tx.communicationReceipt.updateMany({
         where: {
@@ -90,11 +101,32 @@ export class CommunicationReceipts {
         },
       });
       if (count !== 1) fail(409, 'OUTCOME_UNKNOWN');
+      if (revoked) {
+        // A rejected charge update aborts PostgreSQL's transaction. Keep the
+        // terminal receipt and its lock even when the hold must be retained.
+        await tx.$executeRaw`SAVEPOINT communication_release`;
+        try {
+          await revoked.billing.releaseRevoked(tx, revoked.identity, revoked.req, requestHmac, revoked.model);
+        } catch {
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT communication_release`;
+        }
+        await tx.$executeRaw`RELEASE SAVEPOINT communication_release`;
+      }
+    });
+  }
+
+  redact(workspaceId: string, requestId: string, requestHmac: string) {
+    return this.db.withWorkspace(workspaceId, async (tx) => {
+      await tx.communicationReceipt.updateMany({
+        where: { workspaceId, requestId, requestHmac, status: 'completed' },
+        data: { status: 'OUTCOME_UNKNOWN', ciphertext: null, resultExpiresAt: null },
+      });
     });
   }
 
   cleanup(workspaceId: string) {
     return this.db.withWorkspace(workspaceId, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${workspaceId}::text, 12171300))`;
       const now = Date.now();
       await tx.communicationReceipt.updateMany({
         where: {

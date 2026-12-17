@@ -128,6 +128,34 @@ function normalizeMarketTerms(value: unknown): string[] {
   return splitMarketTerms(value).flatMap(expandMarketTerm);
 }
 
+// Extract explicit exclusions before splitting lists: the parentheses may
+// contain their own list. Never strip an unresolved restriction as a preference.
+function currentMarketScope(targets: unknown) {
+  const excluded = new Set<string>();
+  let unresolved = false;
+  const stripExclusions = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(stripExclusions);
+    if (typeof value !== 'string') return value;
+    return value.replace(/[（(]([^（()）]*)[）)]/gu, (group: string, body: string) => {
+      const clause = body.trim();
+      const prefix = /^(?:不包括|不包含|不含|排除|除去|除|except(?:\s+for)?\b|excluding\b|excl\b\.?|without\b)\s*[:：]?\s*/iu;
+      const suffix = /\s*(?:除外|以外|之外|excluded)$/iu;
+      if (!prefix.test(clause) && !suffix.test(clause)) return group;
+      const terms = splitMarketTerms(clause.replace(prefix, '').replace(suffix, '').replace(/\s+(?:or|and)\s+/giu, ','));
+      if (!terms.length) unresolved = true;
+      for (const term of terms) {
+        const codes = channelCatalogTargetCountries({ country: expandMarketTerm(term) });
+        if (!codes.length) unresolved = true;
+        for (const code of codes) excluded.add(code);
+      }
+      return '';
+    });
+  };
+  const allowed = new Set(channelCatalogTargetCountries({ country: normalizeMarketTerms(stripExclusions(targets)) }));
+  for (const code of excluded) allowed.delete(code);
+  return { allowed, restricted: excluded.size > 0, unresolved };
+}
+
 function jurisdictionCountries(value: unknown): string[] {
   const prefixes = splitMarketTerms(value)
     .map((term) => /^([a-z]{2})(?:_[a-z0-9]{1,3})?$/iu.exec(term)?.[1])
@@ -258,10 +286,15 @@ export async function assertCurrentPlanMarkets(
     throw new ConflictException({ error: { code: 'INVALID_STATE', message: '画像已失效，请重新核对' } });
   }
   // 生成时可因来源覆盖只选部分市场。历史无明确国家的画像或查询不据此拒绝。
-  const allowed = new Set(channelCatalogTargetCountries({
-    country: normalizeMarketTerms(current.targetMarkets),
-  }));
-  if (!allowed.size || !Array.isArray(plan.queries)) return;
+  const { allowed, restricted, unresolved } = currentMarketScope(current.targetMarkets);
+  if (unresolved) {
+    throw new ConflictException({ error: {
+      code: 'ICP_MARKET_SCOPE_CHANGED',
+      message: '未能识别画像中明确排除的市场，请核对国家或地区后重试',
+      details: { outsideMarkets: [], targetMarkets: [...allowed] },
+    } });
+  }
+  if ((!allowed.size && !restricted) || !Array.isArray(plan.queries)) return;
   const outside = new Set<string>();
   for (const query of plan.queries) {
     if (!query || typeof query !== 'object' || Array.isArray(query)) continue;

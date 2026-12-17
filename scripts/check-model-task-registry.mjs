@@ -462,11 +462,55 @@ function parseArgs(args) {
   return options;
 }
 
+// Independent of AI_TASKS: a lab definition must never grant a production route.
+function checkIsolatedCommunication(ledger, bases, write) {
+  const dir = 'apps/api/src/communication-ai';
+  const contract = 'packages/contracts/src/communication.ts';
+  const ids = literalValue(findNamed(source(contract), 'COMMUNICATION_TASK_IDS').initializer.arguments[0].expression);
+  const version = property(findNamed(source(contract), 'envelope').initializer, 'taskVersion');
+  const definitions = literalValue(findNamed(source(`${dir}/communication-template-data.ts`),
+    'isolatedTemplates').initializer.expression);
+  const entries = ledger.isolatedCommunication;
+  if (ids.length !== 6 || new Set(ids).size !== 6 ||
+      !isDeepStrictEqual(Object.keys(definitions).sort(), [...ids].sort()) ||
+      !isDeepStrictEqual(Object.keys(entries ?? {}).sort(), [...ids].sort())) {
+    throw new Error('隔离通信须完整登记六项任务');
+  }
+  // The envelope and parser are shared by all six tasks under a single wire version.
+  const shared = templateDigest([contract, ...['communication-template', 'communication-stub-envelope',
+    'communication-stub', 'commitment-stub'].map(name => `${dir}/${name}.ts`)]);
+  for (const id of ids) {
+    const spec = definitions[id];
+    const entry = entries[id];
+    if (ledger.registrations[id] || ledger.calls.some(call => call.taskId === id) ||
+        spec.model !== 'communication-stub-v1' || spec.upstream !== 'global-new-api/stub' ||
+        !spec.template?.trim() || !spec.output?.trim() ||
+        !ts.isStringLiteral(version.arguments[0]) || spec.taskVersion !== version.arguments[0].text ||
+        !/^[1-9]\d*$/.test(spec.taskVersion)) {
+      errors.push(`${id} 隔离身份、模板或合同 taskVersion 不一致`);
+    }
+    const digest = createHash('sha256').update(JSON.stringify([shared, id, spec])).digest('hex');
+    for (const base of bases) {
+      const previous = base.isolatedCommunication?.[id];
+      if (!previous ? spec.taskVersion !== '1' :
+        BigInt(spec.taskVersion) < BigInt(previous.taskVersion) ||
+        (previous.sourceHash !== digest && spec.taskVersion === previous.taskVersion)) {
+        errors.push(`${id} 模板或输出变更须先提升 taskVersion，禁止回退`);
+      }
+    }
+    if (write) entry.sourceHash = digest;
+    if (!isDeepStrictEqual(entry, { ...spec, sourceHash: digest })) {
+      errors.push(`${id} 隔离通信台账或源码指纹不一致`);
+    }
+  }
+}
+
 function main() {
   const options = parseArgs(process.argv.slice(2));
   const write = options.write;
   const bases = [options.base ?? 'origin/main'].map(readBase).filter(Boolean);
   const ledger = JSON.parse(readFileSync(resolve(root, ledgerPath), 'utf8'));
+  checkIsolatedCommunication(ledger, bases, write);
   const fallback = findNamed(source(fallbackPath), 'DEFAULT_CROSS_CHANNEL_FALLBACKS').initializer;
   checkFields('台账', ledger, { sourceFallbackModelsWhenEnabled: literalValue(fallback) });
   const file = source(registryPath);

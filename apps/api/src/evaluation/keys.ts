@@ -7,6 +7,24 @@
  *   计数不变则不追行，计数变化才 append 一行。
  */
 import { createHash } from "node:crypto";
+import { isIso3166Alpha2 } from "../common/iso3166";
+import countryAliases from "../measurement/country-aliases.json";
+
+/** 与指标分层共用别名表。报告 SQL 也使用这份反向索引匹配历史写法。 */
+export const COUNTRY_ALIAS_CODES: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(countryAliases).flatMap(([code, aliases]) =>
+      aliases.map((alias) => [alias, code]),
+    ),
+  ),
+);
+
+/** region 也允许自由文本，未识别的地区沿用原有拼写。 */
+export function evaluationRegion(value: string): string {
+  const region = value.trim();
+  const upper = region.toUpperCase();
+  return COUNTRY_ALIAS_CODES[upper] ?? (isIso3166Alpha2(upper) ? upper : region);
+}
 
 /**
  * 规范化候选身份键：`canonical:<uuid>` | `domain:<小写域名>` | `name:<归一名称>|<国家>`。
@@ -22,7 +40,7 @@ export function candidateKey(entry: {
   if (domain) return `domain:${domain}`;
   const name = entry.name?.trim().replace(/\s+/gu, " ").toLowerCase();
   if (name) {
-    const country = (entry.country ?? "").trim().toUpperCase();
+    const country = evaluationRegion(entry.country ?? "").toUpperCase();
     return `name:${name}|${country}`;
   }
   throw new Error("EVALUATION_LABEL_CANDIDATE_MISSING");
@@ -40,7 +58,7 @@ export function coverageIdentityKey(input: {
 }): string {
   const canonical = [
     "chapman/v1",
-    input.region.trim().toLowerCase(),
+    evaluationRegion(input.region).toLowerCase(),
     input.category.trim().toLowerCase(),
     input.sourceA,
     input.sourceB,
