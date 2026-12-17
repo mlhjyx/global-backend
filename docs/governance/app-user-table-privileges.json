@@ -103,6 +103,18 @@
       "INSERT",
       "SELECT"
     ],
+    "communication_daily_quota": [
+      "DELETE",
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
+    "communication_receipt": [
+      "DELETE",
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "company_channel_sighting": [
       "INSERT",
       "SELECT"
