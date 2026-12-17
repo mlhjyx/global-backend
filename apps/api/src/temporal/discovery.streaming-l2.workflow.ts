@@ -1,7 +1,7 @@
+import { isStreamingCancellation } from './streaming-cancellation';
 import {
   ApplicationFailure,
   CancellationScope,
-  isCancellation,
   patched,
   proxyActivities,
 } from '@temporalio/workflow';
@@ -118,7 +118,7 @@ export async function streamingL2EnrichmentWorkflow(
               enriched++;
               contactsFound += result.contactsCreated;
             }, error => {
-              if (isCancellation(error) || isExecutionControlError(error)) fatal ??= { error };
+              if (isStreamingCancellation(error) || isExecutionControlError(error)) fatal ??= { error };
               else failed++;
             }).finally(() => running.delete(job));
             running.add(job);
@@ -143,7 +143,7 @@ export async function streamingL2EnrichmentWorkflow(
             enriched += 1;
             contactsFound += res.contactsCreated;
           } catch (err) {
-            if (isCancellation(err) || isExecutionControlError(err)) {
+            if (isStreamingCancellation(err) || isExecutionControlError(err)) {
               if (!fatalError) fatalError = err;
               break;
             }
@@ -164,7 +164,7 @@ export async function streamingL2EnrichmentWorkflow(
             enriched += 1;
             contactsFound += item.value.contactsCreated;
           } else {
-            if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+            if (isStreamingCancellation(item.reason) || isExecutionControlError(item.reason)) {
               throw item.reason;
             }
             failed += 1;
@@ -182,7 +182,7 @@ export async function streamingL2EnrichmentWorkflow(
         });
         watchesRegistered = watched.registered;
       } catch (watchError) {
-        if (isCancellation(watchError) || isExecutionControlError(watchError)) {
+        if (isStreamingCancellation(watchError) || isExecutionControlError(watchError)) {
           throw watchError;
         }
       }
@@ -202,7 +202,7 @@ export async function streamingL2EnrichmentWorkflow(
       });
     });
   } catch (error) {
-    const cancelled = isCancellation(error);
+    const cancelled = isStreamingCancellation(error);
     await CancellationScope.nonCancellable(async () => {
       await l2Activities.completeStreamingL2Stage({
         ...authority,

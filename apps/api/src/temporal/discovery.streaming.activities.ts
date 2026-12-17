@@ -238,7 +238,7 @@ export function createStreamingDiscoveryActivities(deps: {
   };
   const requireActive = async (context: DiscoveryExecutionContext, companyId?: string) => {
     if (!await mayContinue(context, companyId)) {
-      throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'CancelledFailure');
+      throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
     }
   };
 
@@ -1031,7 +1031,7 @@ export function createStreamingDiscoveryActivities(deps: {
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         if (!run || !streamingWorkAllowed(run)) {
-          throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'CancelledFailure');
+          throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
         }
         const now = new Date().toISOString();
         const isAsyncPostFinalize = run.status !== 'RUNNING';
@@ -1112,7 +1112,7 @@ export function createStreamingDiscoveryActivities(deps: {
           if (!streamingWorkAllowed(job.run)) {
             const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
             if (delta) return { recovered: delta.created };
-            throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'CancelledFailure');
+            throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
           }
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           return allowed ? null : 0;
