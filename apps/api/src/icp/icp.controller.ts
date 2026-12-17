@@ -14,7 +14,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, Length, Matches } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { OUTREACH_OUTCOME_SCOPE } from '../auth/outreach-outcome-identity';
@@ -138,6 +138,13 @@ const ICP_ACTIVATE_REPLACE_SCOPES = ['all', 'same_product', 'none'] as const;
 type IcpActivateReplaceScope = (typeof ICP_ACTIVATE_REPLACE_SCOPES)[number];
 
 class ActivateIcpDto {
+  @ApiPropertyOptional({ type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: '激活时用户看到的画像版本' })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
+  expectedVersion?: number;
+
   @ApiPropertyOptional({
     default: false,
     description:
@@ -255,6 +262,7 @@ export class IcpController {
       '激活 ICP（→ ACTIVE；空参或 keepExistingActive=false 保持整体替换，传 replaceScope=same_product 仅替换同产品并允许不同产品并行，keepExistingActive=true/replaceScope=none 保留全部），发 ICPActivated 事件',
   })
   @ApiBody({ type: ActivateIcpDto, required: false })
+  @ApiConflictResponse({ description: '画像版本、状态或激活条件已变化' })
   @ApiEnvelope(IcpDto)
   async activate(
     @Ctx() ctx: RequestContext,
@@ -262,8 +270,9 @@ export class IcpController {
     @Body() dto?: ActivateIcpDto,
   ): Promise<Enveloped<IcpDto>> {
     const opts =
-      dto?.keepExistingActive !== undefined || dto?.replaceScope !== undefined
+      dto?.expectedVersion !== undefined || dto?.keepExistingActive !== undefined || dto?.replaceScope !== undefined
         ? {
+            ...(dto.expectedVersion !== undefined ? { expectedVersion: dto.expectedVersion } : {}),
             ...(dto.keepExistingActive !== undefined ? { keepExistingActive: dto.keepExistingActive } : {}),
             ...(dto.replaceScope !== undefined ? { replaceScope: dto.replaceScope } : {}),
           }

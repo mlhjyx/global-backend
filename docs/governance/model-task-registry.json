@@ -2115,5 +2115,55 @@
       ],
       "timingNotes": "单图总限 15 秒，启用跨通道备用时主用失败可转 gpt-6-luna，单家公司总限 25 秒。"
     }
-  ]
+  ],
+  "isolatedCommunication": {
+    "communication.mail_localize": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "按草稿或要点生成本地化邮件。",
+      "output": "localized(subject,body,questions)",
+      "sourceHash": "0919cba0dda40e5d367234f399bd556570534b3d26bae288b194596770c181db"
+    },
+    "communication.mail_analyze": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "按模式翻译原文或提取有原文依据的概览。",
+      "output": "translation | overview(summary,intent,evidence,sourceLanguage,languageState)",
+      "sourceHash": "118b516b34703031e7aca78fc9723b66a53a48f3182ff5040476cd02d14ef143"
+    },
+    "communication.mail_reply": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "根据原信和用户要点起草回复，缺目标语言时提示补充。",
+      "output": "needs_language | draft(body,displayBody,checks,language)",
+      "sourceHash": "dc08765e44c66c28422298f3be95115eaf38f0b2a3810e4961aef18de58144d3"
+    },
+    "communication.whatsapp_translate": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "按原始序号逐条翻译，保留失败项。",
+      "output": "items[key,translated(translation) | failed]",
+      "sourceHash": "d791168c0121c9c870c885e05fcd75ab3042113831cdbe5cc7d59d09a6ac8d88"
+    },
+    "communication.whatsapp_suggest": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "依据对话和用户意图给出建议，缺目标语言时提示补充。",
+      "output": "needs_language | suggestion(reply,displayReply,language)",
+      "sourceHash": "7ec68576b03b6b2694faa7feda2d8c82e2c2307ae54c2f01782d04341049cc99"
+    },
+    "communication.whatsapp_commitment": {
+      "taskVersion": "1",
+      "model": "communication-stub-v1",
+      "upstream": "global-new-api/stub",
+      "template": "仅提取有原文引句的承诺候选及日期提示。",
+      "output": "none | candidate(quote,dateHint)",
+      "sourceHash": "42664dbe7dc9e838bd73c1e4dce745929c591a03197d8c1ec2ccd03674b3ce93"
+    }
+  }
 }

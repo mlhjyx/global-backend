@@ -489,8 +489,12 @@ export class IcpService {
   async activate(
     ctx: RequestContext,
     icpId: string,
-    opts?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'same_product' | 'none' },
+    opts?: { expectedVersion?: number; keepExistingActive?: boolean; replaceScope?: 'all' | 'same_product' | 'none' },
   ) {
+    const expectedVersion = opts?.expectedVersion;
+    if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+      throw new BadRequestException({ error: { code: 'INVALID_ARGUMENT', message: 'expectedVersion must be a positive integer' } });
+    }
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const initialIcp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!initialIcp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
@@ -508,6 +512,12 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot activate` },
         });
       }
+      // 用户确认的版本和产品校验用的快照都必须匹配锁后的画像。
+      if (icp.version !== initialIcp.version || (expectedVersion !== undefined && icp.version !== expectedVersion)) {
+        throw new ConflictException({
+          error: { code: 'VERSION_CONFLICT', message: 'stale version', details: { current: icp.version } },
+        });
+      }
       await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, icp);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
@@ -517,29 +527,6 @@ export class IcpService {
             message: '假设预览画像需先核准至少 1 条企业事实后才可激活执行',
           },
         });
-      }
-      const replaceScope: 'all' | 'same_product' | 'none' =
-        opts?.replaceScope ?? (opts?.keepExistingActive === true ? 'none' : 'all');
-      if (replaceScope === 'all') {
-        await tx.icpDefinition.updateMany({
-          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
-          data: { status: 'SUPERSEDED' },
-        });
-      } else if (replaceScope === 'same_product') {
-        // E-259：显式按同产品范围替换旧 ACTIVE 画像；同企业不同产品的画像并行保留。
-        const activeSiblings = await tx.icpDefinition.findMany({
-          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
-          select: { id: true, companyAttributes: true },
-        });
-        const sameProductIds = activeSiblings
-          .filter((sibling) => icpSharesProductScope(icp.companyAttributes, sibling.companyAttributes))
-          .map((sibling) => sibling.id);
-        if (sameProductIds.length > 0) {
-          await tx.icpDefinition.updateMany({
-            where: { id: { in: sameProductIds } },
-            data: { status: 'SUPERSEDED' },
-          });
-        }
       }
       const nextAttrs =
         icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
@@ -560,7 +547,7 @@ export class IcpService {
       }
       try {
         await tx.icpDefinition.update({
-          where: { id: icpId, workspaceId: ctx.workspaceId, status: icp.status, version: icp.version },
+          where: { id: icpId, workspaceId: ctx.workspaceId, status: icp.status, version: expectedVersion ?? icp.version },
           data: {
             status: 'ACTIVE',
             ...(hadHypothesisPreview && nextAttrs ? { companyAttributes: json(nextAttrs) } : {}),
@@ -584,6 +571,30 @@ export class IcpService {
           });
         }
         throw error;
+      }
+      // 目标画像按状态和版本更新成功后，才能替换同公司的其他画像。
+      const replaceScope: 'all' | 'same_product' | 'none' =
+        opts?.replaceScope ?? (opts?.keepExistingActive === true ? 'none' : 'all');
+      if (replaceScope === 'all') {
+        await tx.icpDefinition.updateMany({
+          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
+          data: { status: 'SUPERSEDED' },
+        });
+      } else if (replaceScope === 'same_product') {
+        // E-259：显式按同产品范围替换旧 ACTIVE 画像；同企业不同产品的画像并行保留。
+        const activeSiblings = await tx.icpDefinition.findMany({
+          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
+          select: { id: true, companyAttributes: true },
+        });
+        const sameProductIds = activeSiblings
+          .filter((sibling) => icpSharesProductScope(icp.companyAttributes, sibling.companyAttributes))
+          .map((sibling) => sibling.id);
+        if (sameProductIds.length > 0) {
+          await tx.icpDefinition.updateMany({
+            where: { id: { in: sameProductIds } },
+            data: { status: 'SUPERSEDED' },
+          });
+        }
       }
       await tx.outboxEvent.create({
         data: {

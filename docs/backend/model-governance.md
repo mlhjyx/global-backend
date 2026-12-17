@@ -6,6 +6,8 @@
 
 隔离通信的[数据合同](../../packages/contracts/src/communication.ts)仅使用[确定性替身](../../apps/api/src/communication-ai/communication-stub.ts)，不占用生产模型路由。通信、回信分类和首封草稿进入[私密任务清单](../../apps/api/src/compliance/operation-result-pii.ts)，禁止进入通用结果缓存。真实模型须另行登记并验收。
 
+隔离通信的[静态模板](../../apps/api/src/communication-ai/communication-template-data.ts)只描述任务和输出，原文及用户要点由替身分开处理。仅在测试环境、通信模式为 stub、`COMMUNICATION_BILLING_LAB=1` 时允许取用，空间准入仍由原服务校验。校验器按基线比较每项定义，并对共用合同、输入分离、封装及替身实现取指纹。当前六项共用同一个合同版本，修改这些共用源码会要求六项同步升版。先更新合同和任务版本，再同步台账及指纹。首次登记没有历史指纹，须从版本 1 开始。
+
 ## 新增或修改
 
 1. 在契约中给出任务 ID、用途、模型和时限、缓存策略以及显式的 `promptVersion`。新任务使用 `prompt-v1`。只有经同题评测批准的新档位才声明 `reasoningEffort`。
@@ -37,6 +39,7 @@
 
 | 变更 | 涉及任务与版本 | 路由与档位 | 验证与回退 |
 | --- | --- | --- | --- |
+| 8579 隔离通信登记 | 邮件本地化、分析、回信及 WhatsApp 翻译、建议、承诺提取首次登记在 `isolatedCommunication`，共同使用合同 `taskVersion=1`。 | 仅 `communication-stub-v1`，`global-new-api/stub` 为本地标识，无推理档、备用、生产路由或费用。 | 合成输入与输出解析离线回归。清除 `COMMUNICATION_BILLING_LAB` 即关闭封装。 |
 | 角色限制与深判待核 | `icp.design` v4 升 v5，`discovery.qualify_fit` v5 升 v6。更新画像与深判指纹，保留不确定证据。 | 沿用原模型和路由 | 离线回归，未跑付费留出样本。回退使用配套代码与台账。 |
 | 统一粗筛规则及场景默认值 | `discovery.quick_judge` v3 升 v4，用户消息删除与系统规则冲突的重复判据。场景草稿统一不预选分销，`discovery.qualify_fit` v4 升 v5 源于整个场景文件纳入指纹。 | 模型与路由不变，深判输入模板未改 | 仅离线比对输入与解析，真实留出样本待验。回退使用配套代码及台账。 |
 | 战役规划移除旧金额存储装配 | `campaign.plan` 由 `prompt-v1` 升至 `prompt-v2`。方法指纹包含调用前的已退役账户检查。 | 沿用原任务绑定、提示、模型和业务营销金额约束 | 任务读取到结果处理的源码一致。未调用模型，回退使用原版本及配套台账。 |

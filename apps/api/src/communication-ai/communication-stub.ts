@@ -17,6 +17,26 @@ export class CommunicationStub {
     return this.dispatch(envelope);
   }
 
+  // Synthetic usage is separate from model content. A test adapter can also report
+  // a billed failure, or an unknown price that must remain reserved.
+  async invokeMetered(
+    req: CommunicationRequest,
+    beforeModelWire: (upstream: string, model: string) => Promise<void>,
+  ): Promise<{
+    result?: unknown;
+    usage: { model: string; costMicros: number } | null;
+    failed?: boolean;
+  }> {
+    if (process.env.NODE_ENV !== 'test' || process.env.COMMUNICATION_MODE !== 'stub' ||
+        process.env.COMMUNICATION_BILLING_LAB !== '1') throw new Error('COMMUNICATION_DISABLED');
+    const envelope = this.separateInput(req);
+    await beforeModelWire('global-new-api/stub', 'communication-stub-v1');
+    return {
+      result: this.dispatch(envelope),
+      usage: { model: 'communication-stub-v1', costMicros: 1 },
+    };
+  }
+
   private dispatch(envelope: StubCommunicationEnvelope): unknown {
     const { systemTask, externalContent } = envelope;
     const language =

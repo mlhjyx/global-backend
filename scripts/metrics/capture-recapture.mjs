@@ -9,8 +9,8 @@
 // required, any subset): name, country, domain, registry_id. Matching is the
 // deterministic first stage of the Splink pipeline described in ch01 §3.4.3:
 // hard keys (domain / registry id) first, normalised name+country as the soft
-// fallback. Use repeated --frame for three or more sources, optionally
-// with --probabilistic. Multi-frame intervals use parametric resampling.
+// fallback. Use repeated --frame for three sources, optionally
+// with --probabilistic. Use --bootstrap-method entity for capture histories.
 //
 // Estimator: Chapman (small-sample Lincoln-Petersen). Two-frame estimates are
 // a sanity check only — ch01 §3.4.4 forbids drawing conclusions from them:
@@ -26,11 +26,12 @@ import { parseArgs } from "./lib/psql.mjs";
 
 const USAGE = `usage:
   node scripts/metrics/capture-recapture.mjs --a <frame-a.csv> --b <frame-b.csv> [--keys domain,registry_id,name_country] [--json] [--sample N]
-  node scripts/metrics/capture-recapture.mjs --frame F1=<a.csv> --frame F2=<b.csv> --frame F3=<c.csv> [--bootstrap N] [--seed <s>] [--probabilistic] [--json]
+  node scripts/metrics/capture-recapture.mjs --frame F1=<a.csv> --frame F2=<b.csv> --frame F3=<c.csv> [--bootstrap-method parametric|entity] [--bootstrap N] [--seed <s>] [--probabilistic] [--json]
 
-Two frames use the Chapman estimator (sanity check only). Three or more frames
+Two frames use the Chapman estimator (sanity check only). Three frames
 use a log-linear model fit (independence / pairwise interactions, G²+AIC model
-selection, parametric bootstrap CI) per ch01 §3.4.4.`;
+selection) per ch01 §3.4.4. Bootstrap: fitted Poisson cells (parametric, default)
+or deduplicated capture histories (entity), 1000–10000 draws, default seed 20261108.`;
 
 const LEGAL_SUFFIXES = new Set([
   "gmbh",
@@ -627,7 +628,7 @@ function renderMarkdown(result, framePaths) {
   out.push("");
   out.push("1. 两源 Chapman 假设两 frame 捕获独立；业务名单常有共享上游，独立性不可检验（ch01 §3.4.1/§3.4.5），两源结果只作 sanity check。");
   out.push("2. 匹配质量未做人工复核；ch01 要求抽样 100 对人工复核、match precision ≥95% 才可进入正式估计。");
-  out.push("3. 三源及以上请重复使用 --frame，按 log-linear 模型做参数化 bootstrap。");
+  out.push("3. 三源请重复使用 --frame，按实体捕获历史重采样需加 --bootstrap-method entity。");
   out.push("4. name+country 兜底匹配只做保守归一（德语变音、法律形式、标点）；同名不同实体可能误配，歧义对数已单列。");
   return out.join("\n");
 }
@@ -749,6 +750,8 @@ export function fitLogLinear(patterns, k, terms) {
   const masks = terms.map((term) => term.reduce((mask, factor) => mask | (1 << factor), 0));
   const fitted = new Float64Array(cells).fill(1);
   const observedTotal = [...patterns.values()].reduce((sum, count) => sum + count, 0);
+  let completeMargins = true;
+  let converged = false;
   for (let iteration = 0; iteration < 1000; iteration += 1) {
     let maxChange = 0;
     terms.forEach((_, termIndex) => {
@@ -759,6 +762,9 @@ export function fitLogLinear(patterns, k, terms) {
         const key = pattern & mask;
         target.set(key, (target.get(key) ?? 0) + observed[pattern]);
       }
+      // A missing margin is skipped by the legacy fit. Treat that boundary
+      // explicitly when evaluating entity bootstrap samples.
+      if (iteration === 0 && target.size < 2 ** terms[termIndex].length) completeMargins = false;
       // Margins are taken over the observable cells only: the structural all-zero
       // cell contributes no likelihood term, so it must not enter the score
       // equations. Its fitted value still accumulates the same multiplicative
@@ -779,7 +785,10 @@ export function fitLogLinear(patterns, k, terms) {
         }
       }
     });
-    if (maxChange < 1e-10) break;
+    if (maxChange < 1e-10) {
+      converged = true;
+      break;
+    }
   }
   let g2 = 0;
   for (let pattern = 1; pattern < cells; pattern += 1) {
@@ -794,6 +803,7 @@ export function fitLogLinear(patterns, k, terms) {
     terms,
     fitted,
     fittedZero: fitted[0],
+    interiorFit: completeMargins && converged && Number.isFinite(fitted[0]) && fitted[0] > 0,
     g2,
     df,
     parameters,
@@ -827,15 +837,83 @@ export function candidateModels(k) {
   return models;
 }
 
+function bootstrapMultiFrame(matrix, chosen, method, attempts, seed) {
+  const rng = createRng(seed, "multi-frame-bootstrap");
+  const cells = 1 << matrix.k;
+  // Each linked cluster contributes one mask. Equal frequency tables replay
+  // identically even if the input rows arrived in a different order.
+  const histories = method === "entity" ? new Uint8Array(matrix.observed) : null;
+  if (histories) {
+    let offset = 0;
+    for (let mask = 1; mask < cells; mask += 1) {
+      const count = matrix.patterns.get(mask) ?? 0;
+      histories.fill(mask, offset, offset + count);
+      offset += count;
+    }
+  }
+  const estimates = [];
+  for (let rep = 0; rep < attempts; rep += 1) {
+    const drawn = new Map();
+    let total = 0;
+    if (histories) {
+      total = histories.length;
+      for (let i = 0; i < total; i += 1) {
+        const mask = histories[Math.floor(rng() * total)];
+        drawn.set(mask, (drawn.get(mask) ?? 0) + 1);
+      }
+    } else {
+      for (let mask = 1; mask < cells; mask += 1) {
+        const count = poisson(chosen.fitted[mask], rng);
+        if (count > 0) {
+          drawn.set(mask, count);
+          total += count;
+        }
+      }
+    }
+    if (total === 0) continue;
+    const fit = fitLogLinear(drawn, matrix.k, chosen.terms);
+    if (histories && !fit.interiorFit) continue;
+    if (Number.isFinite(fit.fittedZero)) estimates.push(total + fit.fittedZero);
+  }
+  estimates.sort((left, right) => left - right);
+  if (!estimates.length || (histories && estimates[0] === estimates.at(-1))) return null;
+  const mean = estimates.reduce((sum, value) => sum + value, 0) / estimates.length;
+  const variance = estimates.reduce((sum, value) => sum + (value - mean) ** 2, 0) / estimates.length;
+  const q25 = quantile(estimates, 0.25);
+  const q75 = quantile(estimates, 0.75);
+  return {
+    method,
+    seed,
+    attempts,
+    reps: estimates.length,
+    mean,
+    median: quantile(estimates, 0.5),
+    q25,
+    q75,
+    iqr: q75 - q25,
+    sd: Math.sqrt(variance),
+    ci95: [quantile(estimates, 0.025), quantile(estimates, 0.975)],
+  };
+}
+
 /**
  * Multi-frame estimate: capture matrix → log-linear model selection → N̂ with
- * parametric bootstrap CI. Only models with df > 0 are estimable; the
+ * bootstrap CI. Only models with df > 0 are estimable; the
  * saturated model is reported but excluded (structural zero makes it
  * unidentified).
  */
 export function estimateMultiFrame(frames, options = {}) {
   const keys = options.keys ?? DEFAULT_KEYS;
   const bootstrapReps = options.bootstrap ?? 1000;
+  const bootstrapMethod = options.bootstrapMethod ?? "parametric";
+  if (!["parametric", "entity"].includes(bootstrapMethod)) {
+    throw new Error("--bootstrap-method must be parametric or entity");
+  }
+  // Preserve the zero-replicate API used by sensitivity fits.
+  if ((bootstrapMethod === "entity" || bootstrapReps !== 0) &&
+      (!Number.isSafeInteger(bootstrapReps) || bootstrapReps < 1000 || bootstrapReps > 10000)) {
+    throw new Error("--bootstrap must be an integer from 1000 to 10000");
+  }
   const seed = options.seed ?? "20261108";
   let probabilistic = options.probabilisticResult ?? null;
   let extraLinks = options.extraLinks ?? null;
@@ -885,6 +963,7 @@ export function estimateMultiFrame(frames, options = {}) {
       estimable: fit.df > 0,
       fittedZero: fit.fittedZero,
       fitted: fit.fitted,
+      interiorFit: fit.interiorFit,
       terms: model.terms,
     };
   });
@@ -925,43 +1004,27 @@ export function estimateMultiFrame(frames, options = {}) {
     });
   }
   const blocked = gates.some((gate) => !gate.ok && ["OBSERVED_TOO_SMALL", "PAIR_TOO_SMALL"].includes(gate.code));
-  const reportable = !blocked && chosen !== null;
+  let reportable = !blocked && chosen !== null;
 
   let bootstrap = null;
   if (reportable && bootstrapReps > 0) {
-    const rng = createRng(seed, "multi-frame-bootstrap");
-    const cells = 1 << matrix.k;
-    const estimates = [];
-    for (let rep = 0; rep < bootstrapReps; rep += 1) {
-      const drawn = new Map();
-      let total = 0;
-      for (let pattern = 1; pattern < cells; pattern += 1) {
-        const value = poisson(chosen.fitted[pattern], rng);
-        if (value > 0) {
-          drawn.set(pattern, value);
-          total += value;
-        }
-      }
-      if (total === 0) continue;
-      const fit = fitLogLinear(drawn, matrix.k, chosen.terms);
-      estimates.push(total + fit.fittedZero);
+    if (bootstrapMethod !== "entity" || chosen.interiorFit) {
+      bootstrap = bootstrapMultiFrame(matrix, chosen, bootstrapMethod, bootstrapReps, seed);
     }
-    estimates.sort((left, right) => left - right);
-    const mean = estimates.reduce((sum, value) => sum + value, 0) / estimates.length;
-    const variance = estimates.reduce((sum, value) => sum + (value - mean) ** 2, 0) / estimates.length;
-    const q25 = quantile(estimates, 0.25);
-    const median = quantile(estimates, 0.5);
-    const q75 = quantile(estimates, 0.75);
-    bootstrap = {
-      reps: estimates.length,
-      mean,
-      median,
-      q25,
-      q75,
-      iqr: q75 - q25,
-      sd: Math.sqrt(variance),
-      ci95: [quantile(estimates, 0.025), quantile(estimates, 0.975)],
-    };
+    if (bootstrapMethod === "entity" && !bootstrap) {
+      reportable = false;
+      gates.push({
+        code: "ENTITY_BOOTSTRAP_DEGENERATE",
+        ok: false,
+        detail: chosen.interiorFit ? "有效抽样不足或估计无变化" : "选定模型存在零边际、未收敛或缺失格估计无效",
+      });
+    } else if (bootstrapMethod === "entity" && bootstrap.reps < bootstrap.attempts) {
+      gates.push({
+        code: "ENTITY_BOOTSTRAP_SKIPPED",
+        ok: false,
+        detail: `有效抽样 ${bootstrap.reps}/${bootstrap.attempts}，区间仅基于有效拟合，跳过退化样本可能引入偏差`,
+      });
+    }
   }
   // Leave-one-frame-out sensitivity (ch01 §3.4.7): refit without each frame
   // and report how N̂ moves. Subsets reuse the same probabilistic links.
@@ -1038,7 +1101,7 @@ export function estimateMultiFrame(frames, options = {}) {
     patterns: [...matrix.patterns.entries()]
       .sort((left, right) => left[0] - right[0])
       .map(([pattern, count]) => ({ pattern: pattern.toString(2).padStart(matrix.k, "0"), count })),
-    models: models.map(({ fitted, terms, ...rest }) => rest),
+    models: models.map(({ fitted, terms, interiorFit, ...rest }) => rest),
     chosen: chosen ? { name: chosen.name, nHat: chosen.nHat, fittedZero: chosen.fittedZero, df: chosen.df, aic: chosen.aic, g2: chosen.g2 } : null,
     nHat: reportable ? chosen.nHat : null,
     coverage: reportable ? matrix.observed / chosen.nHat : null,
@@ -1055,7 +1118,7 @@ function renderMultiMarkdown(result, framePaths) {
   out.push("# capture-recapture 多源试点（log-linear）");
   out.push("");
   out.push(`> frames：${result.labels.map((label, index) => `${label}=${framePaths[index]}`).join("；")}`);
-  out.push("> 模型：分层 log-linear（独立 / 两两交互），G²+AIC 选型；缺失格由拟合值给出 N̂₀；bootstrap 为参数化重采样。");
+  out.push("> 分层 log-linear 模型按 G²+AIC 选型，缺失格由拟合值给出 N̂₀。");
   out.push("");
   out.push("## 1. 捕获计数");
   out.push("");
@@ -1092,8 +1155,10 @@ function renderMultiMarkdown(result, framePaths) {
     out.push(`选定模型：${result.chosen.name}（AIC 最小，df=${result.chosen.df}）`);
     out.push(`N̂ = N_obs + N̂₀ = ${result.counts.observed} + ${result.chosen.fittedZero.toFixed(1)} = ${result.nHat.toFixed(1)}`);
     if (result.bootstrap) {
+      const { method, reps, attempts, seed } = result.bootstrap;
+      const label = method === "entity" ? "实体捕获历史" : "参数化";
       out.push(
-        `参数化 bootstrap 95% CI [${result.bootstrap.ci95[0].toFixed(1)}, ${result.bootstrap.ci95[1].toFixed(1)}]（${result.bootstrap.reps} 次）；中位数 ${result.bootstrap.median.toFixed(1)}，IQR ${result.bootstrap.iqr.toFixed(1)}；CV = ${(result.cv * 100).toFixed(1)}%`,
+        `${label} bootstrap 95% CI [${result.bootstrap.ci95[0].toFixed(1)}, ${result.bootstrap.ci95[1].toFixed(1)}]（有效 ${reps}/${attempts} 次，seed=${seed}），中位数 ${result.bootstrap.median.toFixed(1)}，IQR ${result.bootstrap.iqr.toFixed(1)}，CV = ${(result.cv * 100).toFixed(1)}%`,
       );
     }
     out.push(`覆盖率（N_obs / N̂）= ${(result.coverage * 100).toFixed(1)}%；模型间 N̂ 相对跨度 = ${(result.modelSpread * 100).toFixed(1)}%`);
@@ -1104,7 +1169,7 @@ function renderMultiMarkdown(result, framePaths) {
     }
     out.push("```");
   } else {
-    out.push("不可报告：见诊断门（m11/两两交集不足或观测过少）。");
+    out.push("不可报告，原因见诊断门。");
   }
   out.push("");
   let sectionNumber = 4;
@@ -1153,7 +1218,7 @@ function renderMultiMarkdown(result, framePaths) {
   out.push("");
   out.push("1. log-linear 假设各 frame 捕获概率的交互结构可被两两交互解释；强依赖（共享上游）会让 N̂ 偏低。");
   out.push("2. 概率匹配是固定权重的 Fellegi–Sunter 形状（非 EM 训练）；review 队列必须人工复核并测 match precision（ch01 §3.4.3 要求 ≥95%）。");
-  out.push("3. 参数化 bootstrap 以选定模型为真值重采样，未覆盖模型选择不确定性；模型间跨度与留一法跨度单列。");
+  out.push("3. bootstrap 固定匹配结果和选定模型，未覆盖匹配与模型选择的不确定性。实体法另固定观测实体数，参数化法从拟合格做泊松抽样。");
   out.push("4. Chao 下界假设异质性可由捕获次数分布刻画，只作保守参照，不做点估计。");
   out.push("5. k>3 的模型（含三阶交互）与 LCMCR 未实现。");
   return out.join("\n");
@@ -1196,6 +1261,9 @@ function main() {
     return;
   }
   const keys = parseKeyList(flags);
+  if (flags["bootstrap-method"] !== undefined && frameSpecs.length !== 3) {
+    throw new Error("--bootstrap-method requires three frames");
+  }
   if (frameSpecs.length > 0) {
     if (flags.a || flags.b) throw new Error("use either --a/--b or repeated --frame, not both");
     if (frameSpecs.length < 2) throw new Error("--frame must be given at least twice");
@@ -1224,7 +1292,7 @@ function main() {
       return;
     }
     const bootstrap = flags.bootstrap === undefined ? 1000 : Number(flags.bootstrap);
-    if (!Number.isSafeInteger(bootstrap) || bootstrap < 1000 || bootstrap > 10000) {
+    if (bootstrap === 0) {
       throw new Error("--bootstrap must be an integer from 1000 to 10000");
     }
     const result = estimateMultiFrame(
@@ -1232,6 +1300,7 @@ function main() {
       {
         keys,
         bootstrap,
+        bootstrapMethod: flags["bootstrap-method"],
         seed: flags.seed ?? "20261108",
         probabilistic: Boolean(flags.probabilistic),
       },

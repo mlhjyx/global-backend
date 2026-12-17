@@ -28,7 +28,14 @@ import {
   type ChapmanResult,
 } from "./chapman";
 import { precisionAtK, type EvaluationLabelValue } from "./precision";
-import { candidateKey, coverageIdentityKey } from "./keys";
+import { candidateKey, COUNTRY_ALIAS_CODES, coverageIdentityKey, evaluationRegion } from "./keys";
+
+const countryAliasesJson = JSON.stringify(COUNTRY_ALIAS_CODES);
+
+function countrySql(column: Prisma.Sql): Prisma.Sql {
+  const key = Prisma.sql`upper(btrim(${column}))`;
+  return Prisma.sql`COALESCE(${countryAliasesJson}::jsonb ->> ${key}, ${key})`;
+}
 
 export class EvaluationSetNotFoundError extends Error {}
 export class EvaluationSetExistsError extends Error {}
@@ -187,7 +194,7 @@ export class EvaluationService {
           domain: entry.domain?.trim().toLowerCase() ?? null,
           // 与 candidateKey 的归一一致（压缩内部空白），否则键归一而列不归一会让报告匹配漂移。
           name: entry.name?.trim().replace(/\s+/gu, " ") ?? null,
-          country: entry.country?.trim().toUpperCase() ?? null,
+          country: entry.country == null ? null : evaluationRegion(entry.country).toUpperCase(),
           label: entry.label,
           labeledBy,
           labeledAt: now,
@@ -310,12 +317,14 @@ export class EvaluationService {
                 AND lower(regexp_replace(btrim(el.name), '[[:space:]]+', ' ', 'g'))
                   = lower(regexp_replace(btrim(r.name), '[[:space:]]+', ' ', 'g'))
                 AND (el.country IS NULL OR r.country IS NULL
-                     OR lower(el.country) = lower(r.country))
+                     OR ${countrySql(Prisma.sql`el.country`)} = ${countrySql(Prisma.sql`r.country`)})
               )
             )
           ORDER BY
-            (el.canonical_company_id = r.company_id) DESC,
-            (el.domain IS NOT NULL) DESC
+            (el.canonical_company_id = r.company_id) IS TRUE DESC,
+            (lower(el.domain) = lower(r.domain)) IS TRUE DESC,
+            -- 历史别名键与新键可共存，同级采用最近一次标注。
+            el.labeled_at DESC, el.id
           LIMIT 1
         ) l ON true
         ORDER BY r.score DESC, r.name ASC
@@ -326,7 +335,7 @@ export class EvaluationService {
         canonicalCompanyId: row.company_id,
         name: row.name,
         domain: row.domain,
-        country: row.country,
+        country: row.country == null ? null : evaluationRegion(row.country),
         verdict: row.verdict,
         score: row.score,
         label: (row.label as EvaluationLabelValue | null) ?? null,
@@ -357,7 +366,7 @@ export class EvaluationService {
     input: { sourceA: string; sourceB: string; region: string; category: string },
   ): Promise<CoverageReport> {
     const { sourceA, sourceB } = input;
-    const region = input.region.trim();
+    const region = evaluationRegion(input.region);
     const category = input.category.trim();
     if (!SOURCE_KEY.test(sourceA)) throw new Error("EVALUATION_COVERAGE_SOURCE_INVALID");
     if (!SOURCE_KEY.test(sourceB)) throw new Error("EVALUATION_COVERAGE_SOURCE_INVALID");
@@ -380,7 +389,7 @@ export class EvaluationService {
           WHERE c.workspace_id = ${ctx.workspaceId}::uuid
             AND c.status <> 'SUPPRESSED'
             AND c.country IS NOT NULL
-            AND lower(c.country) = lower(${region}::text)
+            AND ${countrySql(Prisma.sql`c.country`)} = upper(${region}::text)
             AND c.industry IS NOT NULL
             AND lower(c.industry) = lower(${category}::text)
         ),
