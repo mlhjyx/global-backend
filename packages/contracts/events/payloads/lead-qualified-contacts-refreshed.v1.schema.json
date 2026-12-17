@@ -26,7 +26,15 @@
       "minimum": 1
     },
     "contact_refs": {
-      "$ref": "lead-qualified.v2.schema.json#/properties/contact_refs"
+      "$ref": "lead-qualified.v2.schema.json#/properties/contact_refs",
+      "description": "Named contact refreshes always carry personal data. Historical LeadQualified snapshots keep their original schema.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "personal_data": { "const": true }
+        }
+      }
     },
     "canonical_company_id": {
       "type": "string",

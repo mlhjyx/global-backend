@@ -34,6 +34,8 @@ enum RuntimeProcessState {
 // ── Tenancy & infrastructure ──────────────────────────────────────────────
 
 model Workspace {
+  communicationReceipts CommunicationReceipt[]
+  communicationDailyQuotas CommunicationDailyQuota[]
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
 
   manufacturerNetworkEvidence ManufacturerNetworkEvidence[]
@@ -5167,4 +5169,32 @@ model DirectoryScanMember {
   @@unique([workspaceId, scanId, pageKey, pageDigest, cardKey], map: "directory_scan_member_card_key")
   @@index([workspaceId, rawRecordId], map: "directory_scan_member_raw_idx")
   @@map("directory_scan_member")
+}
+
+model CommunicationReceipt {
+  workspaceId String @map("workspace_id") @db.Uuid
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  requestId String @map("request_id") @db.Uuid
+  userId String @map("user_id")
+  task String
+  taskVersion String @map("task_version")
+  requestHmac String @map("request_hmac")
+  status String
+  createdAt DateTime @map("created_at") @db.Timestamptz(3)
+  ciphertext String?
+  resultExpiresAt DateTime? @map("result_expires_at") @db.Timestamptz(3)
+
+  @@id([workspaceId, requestId])
+  @@index([workspaceId, createdAt])
+  @@map("communication_receipt")
+}
+
+model CommunicationDailyQuota {
+  workspaceId String @map("workspace_id") @db.Uuid
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  day DateTime @db.Date
+  requests Int
+
+  @@id([workspaceId, day])
+  @@map("communication_daily_quota")
 }

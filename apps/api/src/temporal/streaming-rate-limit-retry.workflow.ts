@@ -1,6 +1,6 @@
+import { isStreamingCancellation } from './streaming-cancellation';
 import {
   ApplicationFailure,
-  isCancellation,
   proxyActivities,
   sleep,
 } from '@temporalio/workflow';
@@ -116,7 +116,7 @@ export async function streamingRateLimitRetryWorkflow(
           });
         } catch (enrichErr) {
           if (isLeaseExpiredError(enrichErr)) return { recovered, stillDeferred: later.length };
-          if (isCancellation(enrichErr) || isExecutionControlError(enrichErr)) throw enrichErr;
+          if (isStreamingCancellation(enrichErr) || isExecutionControlError(enrichErr)) throw enrichErr;
         }
       }
 
@@ -135,7 +135,7 @@ export async function streamingRateLimitRetryWorkflow(
       if (isLeaseExpiredError(error)) {
         return { recovered, stillDeferred: pending.length };
       }
-      if (isCancellation(error) || isExecutionControlError(error)) {
+      if (isStreamingCancellation(error) || isExecutionControlError(error)) {
         throw error;
       }
       pending = later;

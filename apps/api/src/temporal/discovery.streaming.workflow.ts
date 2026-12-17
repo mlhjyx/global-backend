@@ -1,3 +1,4 @@
+import { isStreamingCancellation } from './streaming-cancellation';
 import type { ExhaustedQuery } from '../discovery/discovery-query-loss';
 import { exhaustedQuery, QUERY_ABANDONMENT_PATCH } from './discovery-query-exhaustion';
 import {
@@ -5,7 +6,6 @@ import {
   CancellationScope,
   ParentClosePolicy,
   WorkflowIdReusePolicy,
-  isCancellation,
   patched,
   proxyActivities,
   sleep,
@@ -158,7 +158,7 @@ async function runStreamingL1Stage(params: {
       });
       const settled = pool
         ? await settleInSlots(wave, params.l1MicroBatchConcurrency, execute,
-          error => isCancellation(error) || isExecutionControlError(error))
+          error => isStreamingCancellation(error) || isExecutionControlError(error))
         : await Promise.allSettled(wave.map(execute));
       for (let idx = 0; idx < settled.length; idx += 1) {
         const item = settled[idx]!;
@@ -172,7 +172,7 @@ async function runStreamingL1Stage(params: {
             }
           }
         } else {
-          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+          if (isStreamingCancellation(item.reason) || isExecutionControlError(item.reason)) {
             throw item.reason;
           }
           l1Failed += wave[idx]?.length ?? 1;
@@ -211,7 +211,7 @@ async function runStreamingL1Stage(params: {
             longItems.set(stillDeferred.companyId, stillDeferred);
           }
         } catch (retryErr) {
-          if (isCancellation(retryErr) || isExecutionControlError(retryErr)) {
+          if (isStreamingCancellation(retryErr) || isExecutionControlError(retryErr)) {
             throw retryErr;
           }
           l1Failed += shortItems.length;
@@ -237,7 +237,7 @@ async function runStreamingL1Stage(params: {
           const alreadyStarted =
             errName === 'WorkflowExecutionAlreadyStartedError' ||
             (childErr instanceof Error && /already started/iu.test(childErr.message));
-          if (!alreadyStarted && (isCancellation(childErr) || isExecutionControlError(childErr))) {
+          if (!alreadyStarted && (isStreamingCancellation(childErr) || isExecutionControlError(childErr))) {
             throw childErr;
           }
         }
@@ -262,7 +262,7 @@ async function runStreamingL1Stage(params: {
       if (item.status === 'fulfilled') {
         params.l1Results.push(item.value);
       } else {
-        if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+        if (isStreamingCancellation(item.reason) || isExecutionControlError(item.reason)) {
           throw item.reason;
         }
         l1Failed += 1;
@@ -328,7 +328,7 @@ async function runStreamingL2Stage(params: {
           errName === 'WorkflowExecutionAlreadyStartedError' ||
           (childErr instanceof Error && /already started/iu.test(childErr.message));
         if (!alreadyStarted) {
-          if (isCancellation(childErr) || isExecutionControlError(childErr)) {
+          if (isStreamingCancellation(childErr) || isExecutionControlError(childErr)) {
             throw childErr;
           }
           l2Failed += 1;
@@ -369,7 +369,7 @@ async function runStreamingL2Stage(params: {
         l2Enriched += 1;
         l2ContactsFound += item.value.contactsCreated;
       } else {
-        if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+        if (isStreamingCancellation(item.reason) || isExecutionControlError(item.reason)) {
           throw item.reason;
         }
         l2Failed += 1;
@@ -387,7 +387,7 @@ async function runStreamingL2Stage(params: {
       });
       watchesRegistered = watched.registered;
     } catch (watchError) {
-      if (isCancellation(watchError) || isExecutionControlError(watchError)) {
+      if (isStreamingCancellation(watchError) || isExecutionControlError(watchError)) {
         throw watchError;
       }
     }
@@ -479,7 +479,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
         });
       const settled = queryPool
         ? await settleInSlots(batch, queryBatchSize, execute, (error, offset) =>
-          isCancellation(error) || (isExecutionControlError(error) && !exhaustedQuery(error, i + offset)))
+          isStreamingCancellation(error) || (isExecutionControlError(error) && !exhaustedQuery(error, i + offset)))
         : await Promise.allSettled(batch.map(execute));
       for (const [offset, item] of settled.entries()) {
         if (item.status === 'fulfilled') {
@@ -500,7 +500,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
           if (errorType === 'MODEL_PROVIDER_HTTP_UNAVAILABLE' || errorType === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED') {
             queriesUpstreamUnavailable += 1;
           }
-          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+          if (isStreamingCancellation(item.reason) || isExecutionControlError(item.reason)) {
             throw item.reason;
           }
           queriesFailed += 1;
@@ -661,7 +661,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       });
     });
   } catch (error) {
-    const cancelled = isCancellation(error);
+    const cancelled = isStreamingCancellation(error);
     const failure = cancelled ? undefined : describeDiscoveryRunFailure(currentStage, error);
     await CancellationScope.nonCancellable(async () => {
       await streamingActivities.finalizeStreamingRun({

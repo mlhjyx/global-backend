@@ -18,11 +18,12 @@
 // RR3 = unique_human_replies / (delivered + Σ eHat × unknown)
 //   eHat = 1 − hard_bounce_rate for the same country × verifier × MX stratum.
 //
-// The two are reported together or not at all: P4 前没有真实发送数据，脚本先作为
-// 周报/看板的唯一实现，禁止手写单口径数字。Pure Node built-ins.
+// Reports use both rates together. The caller supplies attributed counts;
+// this calculator has no access to delivery events.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
+import { HIDDEN_SAMPLE, hideSample, sampleNote } from "./lib/sample-display.mjs";
 import { parseArgs, pctInterval, utcStamp } from "./lib/psql.mjs";
 
 const COUNT_FIELDS = ["sent", "skipped", "internal", "duplicateRetries", "delivered", "unknown", "replies"];
@@ -47,6 +48,7 @@ export function computeReplyRates(document) {
     for (const field of COUNT_FIELDS) {
       requireInteger(stratum[field], `strata[${index}].${field}`);
     }
+    let adjustment = 0;
     if (stratum.unknown > 0) {
       const eHat = stratum.eHat;
       if (!Number.isFinite(eHat) || eHat < 0 || eHat > 1) {
@@ -54,7 +56,8 @@ export function computeReplyRates(document) {
           `strata[${index}] (${stratum.key}) has unknown deliveries but no eHat in [0,1]; RR3 cannot be computed without ê`,
         );
       }
-      adjustedUnknown += eHat * stratum.unknown;
+      adjustment = eHat * stratum.unknown;
+      adjustedUnknown += adjustment;
     }
     const stratumEligible =
       stratum.sent - stratum.skipped - stratum.internal - stratum.duplicateRetries;
@@ -66,6 +69,9 @@ export function computeReplyRates(document) {
     }
     if (stratum.delivered + stratum.unknown > stratumEligible) {
       throw new Error(`strata[${index}]: delivered and unknown exceed eligible sends`);
+    }
+    if (stratum.replies > stratum.delivered + adjustment) {
+      throw new Error(`strata[${index}]: replies exceed adjusted deliveries`);
     }
     eligible += stratumEligible;
     delivered += stratum.delivered;
@@ -103,14 +109,19 @@ export function summarizeReplyCounts({ eligibleSends: eligible, delivered, adjus
     rr1: replies / eligible,
     rr3: replies / rr3Denominator,
     rr1Ci: pctInterval(replies, eligible),
-    rr3Ci: pctInterval(replies, Math.round(rr3Denominator)),
+    rr3Ci: pctInterval(replies, rr3Denominator),
   };
 }
 
 /** The one-line statement every report must carry (ch01 §1.4 成对报告). */
 export function formatReplyStatement(result) {
-  const unknownPart = result.adjustedUnknown > 0 ? ` + ê×未知 ${result.adjustedUnknown}` : "";
-  return `回复率：RR1 ${percent(result.rr1)}（${result.uniqueHumanReplies}/${result.eligibleSends} 发送，Wilson 95% CI ${result.rr1Ci}）；RR3 ${percent(result.rr3)}（${result.uniqueHumanReplies}/${result.delivered} 投递${unknownPart}，Wilson 95% CI ${result.rr3Ci}）`;
+  const pair = summarizeReplyCounts(result);
+  const denominator = pair.delivered + pair.adjustedUnknown;
+  if (hideSample({ denominator })) return `回复率 RR1 与 RR3：${HIDDEN_SAMPLE}`;
+  const note = sampleNote({ denominator });
+  const ci = (value) => note ? "" : `，Wilson 95% CI ${value}`;
+  const unknownPart = pair.adjustedUnknown > 0 ? ` + ê×未知 ${pair.adjustedUnknown}` : "";
+  return `回复率：RR1 ${percent(pair.rr1)}（${pair.uniqueHumanReplies}/${pair.eligibleSends} 发送${ci(pair.rr1Ci)}）；RR3 ${percent(pair.rr3)}（${pair.uniqueHumanReplies}/${pair.delivered} 投递${unknownPart}${ci(pair.rr3Ci)}）${note}`;
 }
 
 function percent(value) {
@@ -122,15 +133,34 @@ function percent(value) {
  * each with a numerator/denominator fraction. Single-caliber statements fail.
  */
 export function validateReplyStatement(text) {
+  const source = String(text ?? "").trim();
   const errors = [];
-  const source = String(text ?? "");
   for (const label of ["RR1", "RR3"]) {
-    const pattern = new RegExp(`${label}\\s*[:：]?\\s*[\\d.]+\\s*%?\\s*[（(]?\\s*[\\d,]+\\s*/\\s*[\\d,]+`);
-    if (!pattern.test(source)) {
-      errors.push(`${label}_MISSING_OR_BARE`);
+    if (!source.includes(label)) errors.push(`${label}_MISSING_OR_BARE`);
+  }
+  if (errors.length) return { ok: false, errors };
+  // Accept one complete pair. Reconstruct the fractions, rates and optional
+  // Wilson intervals so a plausible-looking typo cannot pass the check.
+  const match = /^(?:回复率[：:]\s*)?RR1\s+([\d.]+)%\s*[（(](\d+)\/(\d+)(?: 发送)?(?:，Wilson 95% CI (\[[^\]]+\]))?[）)]\s*[；;]\s*RR3\s+([\d.]+)%\s*[（(](\d+)\/(\d+)(?: 投递)?(?: \+ ê×未知 ([\d.e+-]+))?(?:，Wilson 95% CI (\[[^\]]+\]))?[）)](（样本不足 n<30）)?$/u.exec(source);
+  if (match) {
+    const [, rate1, n1, sent, ci1, rate3, n3, delivered, adjustment, ci3, note] = match;
+    try {
+      const pair = summarizeReplyCounts({
+        uniqueHumanReplies: Number(n1), eligibleSends: Number(sent),
+        delivered: Number(delivered), adjustedUnknown: Number(adjustment ?? 0),
+      });
+      const row = { denominator: pair.delivered + pair.adjustedUnknown };
+      if (n1 === n3 && !hideSample(row) && (note ?? "") === sampleNote(row) &&
+          Number(rate1) === Number(percent(pair.rr1).slice(0, -1)) &&
+          Number(rate3) === Number(percent(pair.rr3).slice(0, -1)) &&
+          ((!ci1 && !ci3) || (!note && ci1 === pair.rr1Ci && ci3 === pair.rr3Ci))) {
+        return { ok: true, errors: [] };
+      }
+    } catch {
+      // Invalid counts are a failed check, not a CLI crash.
     }
   }
-  return { ok: errors.length === 0, errors };
+  return { ok: false, errors: ["INVALID_REPLY_PAIR"] };
 }
 
 export { percent };

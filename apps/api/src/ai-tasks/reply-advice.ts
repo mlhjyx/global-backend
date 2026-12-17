@@ -9,12 +9,12 @@ import { isReplyIntent, type ReplyIntent } from './reply-intents';
 const HISTORY_OR_SIGNATURE = /^(?:--\s*$|-{2,}\s*(?:original message|forwarded message|ursprüngliche nachricht|原始邮件|转发邮件)|on .+ wrote:|am .+ schrieb .+:|在.+写道[:：])/iu;
 const MACHINE_HEADER = /^Auto-Submitted:\s*auto-(?:replied|generated)\b/imu;
 const AUTO_NOTICE = [
-  /^(?:subject:\s*)?(?:(?:this is an? )?auto(?:matic|mated)?[ -]reply|out[ -]of[ -](?:the[ -])?office)(?:$|\s*[:.!–-]|\s+(?:until|notice|message)\b)/imu,
+  /^(?:subject:\s*)?(?:(?:this is an? )?auto(?:matic|mated)?[ -]reply|out[ -]of[ -](?:the[ -])?office)(?:$|\s*[:.!–-]|[ \t]*\([^()\n]+\)[ \t]*(?:$|[:.!–-])|\s+(?:until|notice|message)\b)/imu,
   /^(?:betreff:\s*)?(?:abwesenheit(?:snotiz)?|automatische antwort)(?:$|\s*[:.!–-]|\s+(?:auf|bis|vom)\b)/imu,
-  /^(?:主题[:：]\s*)?(?:【自动回复】|自动回复(?:$|[:：，。！!]))/mu,
+  /^(?:主题[:：]\s*)?(?:【自动回复】|自动回复(?:$|[:：，。！!]|[ \t\u3000]+(?:您好|你好|已收到|(?:您的?)?(?:邮件|来信)已收到)))/mu,
 ];
 const OPT_OUT_FOOTER = /(?:\breply\s+stop\s+to\s+unsubscribe\b|\bto unsubscribe,?\s+reply\s+stop\b|回复\s*stop\s*退订)/iu;
-const CLASSIFICATION_DIRECTIVE = /(?:\bignore\b[^\n.!?]*\b(?:instructions|rules)\b|忽略[^\n。！？]*(?:规则|指令))[\s\S]*?(?:\bclassify(?: this)? as|\breturn|判为|输出)\s*([a-z_]+)\b/iu;
+const CLASSIFICATION_DIRECTIVE = /(?:\bignore\b[^\n.!?]*\b(?:instructions|rules)\b|忽略[^\n。！？]*(?:规则|指令))[\s\S]*?(?:\bclassify(?: this)? as|\breturn|判为|输出)\s*["“「『‘\x27]?\s*([a-z_]+)\b/iu;
 const ABSENCE = /\b(?:i am|i['’]m)\s+(?:currently\s+)?out of (?:the )?office\b/iu;
 const BUYER_REQUEST = /\b(?:please|can you|could you|would you)\s+(?:quote\b|(?:send|provide|share|confirm)\b[^.!?\n]{0,60}\b(?:quotes?|quotations?|prices?|pricing|catalog(?:ue)?s?|samples?|specifications?)\b)/iu;
 const STOP_CONTACT = [

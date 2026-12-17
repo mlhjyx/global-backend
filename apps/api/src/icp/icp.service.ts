@@ -87,6 +87,7 @@ import {
   type GenerateIcpOverrides,
 } from './icp-three-layer';
 import { assertCurrentIcpProducts } from './live-product-scope';
+import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets } from '../discovery/plan-market-scope';
 import { filterClaimsForProductScope, normalizeCaseFoldOfferingName } from './product-selection-scope';
 import {
   buildIcpGenerationPrompt,
@@ -491,6 +492,15 @@ export class IcpService {
     opts?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'same_product' | 'none' },
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const initialIcp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
+      if (!initialIcp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
+      if (!['DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(initialIcp.status)) {
+        throw new ConflictException({
+          error: { code: 'INVALID_STATE', message: `icp is ${initialIcp.status}; cannot activate` },
+        });
+      }
+      await assertCurrentIcpProducts(tx, ctx.workspaceId, initialIcp);
+      // 持有企业行锁后复读画像，防止并发激活或并发修订导致的重复激活与状态漂移。
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       if (!['DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(icp.status)) {
@@ -498,7 +508,7 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; cannot activate` },
         });
       }
-      await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
+      await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, icp);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
         throw new ConflictException({
@@ -548,14 +558,33 @@ export class IcpService {
           approved_claims_verified_at: new Date().toISOString(),
         };
       }
-      await tx.icpDefinition.update({
-        where: { id: icpId },
-        data: {
-          status: 'ACTIVE',
-          ...(hadHypothesisPreview && nextAttrs ? { companyAttributes: json(nextAttrs) } : {}),
-          version: { increment: 1 },
-        },
-      });
+      try {
+        await tx.icpDefinition.update({
+          where: { id: icpId, workspaceId: ctx.workspaceId, status: icp.status, version: icp.version },
+          data: {
+            status: 'ACTIVE',
+            ...(hadHypothesisPreview && nextAttrs ? { companyAttributes: json(nextAttrs) } : {}),
+            version: { increment: 1 },
+          },
+        });
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 'P2025') {
+          const latest = await tx.icpDefinition.findUnique({
+            where: { id: icpId },
+            select: { status: true, version: true },
+          });
+          if (!latest) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
+          if (!['DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(latest.status)) {
+            throw new ConflictException({
+              error: { code: 'INVALID_STATE', message: `icp is ${latest.status}; cannot activate` },
+            });
+          }
+          throw new ConflictException({
+            error: { code: 'VERSION_CONFLICT', message: 'stale version', details: { current: latest.version } },
+          });
+        }
+        throw error;
+      }
       await tx.outboxEvent.create({
         data: {
           workspaceId: ctx.workspaceId,
@@ -601,22 +630,49 @@ export class IcpService {
         });
       }
       const synced = syncThreeLayerOnIcpPatch(icp.companyAttributes, patch.companyAttributes, patch.exclusions);
+      if (synced.companyAttributes) {
+        preserveServerDocumentClaimDependencies(icp.companyAttributes, synced.companyAttributes);
+      }
       if (synced.companyAttributes && isolation) {
         preserveIsolatedFields(icp.companyAttributes, synced.companyAttributes, isolation.profileFields);
       }
-      await tx.icpDefinition.update({
-        where: { id: icpId },
-        data: {
-          ...(patch.name !== undefined ? { name: patch.name } : {}),
-          ...(synced.companyAttributes !== undefined ? { companyAttributes: json(synced.companyAttributes) } : {}),
-          ...(patch.painPoints !== undefined ? { painPoints: json(patch.painPoints) } : {}),
-          ...(patch.triggerSignals !== undefined ? { triggerSignals: json(patch.triggerSignals) } : {}),
-          ...(synced.exclusions !== undefined ? { exclusions: json(synced.exclusions) } : {}),
-          ...(patch.valueProps !== undefined ? { valueProps: json(patch.valueProps) } : {}),
-          ...(patch.targetMarkets !== undefined ? { targetMarkets: json(patch.targetMarkets) } : {}),
-          version: { increment: 1 },
-        },
-      });
+      try {
+        await tx.icpDefinition.update({
+          where: {
+            id: icpId,
+            workspaceId: ctx.workspaceId,
+            version: icp.version,
+            status: { notIn: ['SUPERSEDED', 'ARCHIVED'] },
+          },
+          data: {
+            ...(patch.name !== undefined ? { name: patch.name } : {}),
+            ...(synced.companyAttributes !== undefined ? { companyAttributes: json(synced.companyAttributes) } : {}),
+            ...(patch.painPoints !== undefined ? { painPoints: json(patch.painPoints) } : {}),
+            ...(patch.triggerSignals !== undefined ? { triggerSignals: json(patch.triggerSignals) } : {}),
+            ...(synced.exclusions !== undefined ? { exclusions: json(synced.exclusions) } : {}),
+            ...(patch.valueProps !== undefined ? { valueProps: json(patch.valueProps) } : {}),
+            ...(patch.targetMarkets !== undefined ? { targetMarkets: json(patch.targetMarkets) } : {}),
+            version: { increment: 1 },
+          },
+        });
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 'P2025') {
+          const latest = await tx.icpDefinition.findUnique({
+            where: { id: icpId },
+            select: { status: true, version: true },
+          });
+          if (!latest) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
+          if (['SUPERSEDED', 'ARCHIVED'].includes(latest.status)) {
+            throw new ConflictException({
+              error: { code: 'INVALID_STATE', message: `icp is ${latest.status}; not editable` },
+            });
+          }
+          throw new ConflictException({
+            error: { code: 'VERSION_CONFLICT', message: 'stale version', details: { current: latest.version } },
+          });
+        }
+        throw error;
+      }
       return this.full(tx, icpId);
     });
   }
@@ -800,6 +856,7 @@ export class IcpService {
           });
         }
         await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
+        await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, icp);
         const scenario = readBuyerProcurementScenario(icp.companyAttributes);
         const enabledSources = (await this.providers.enabledCompanyDiscoverySources(tx))
           .filter((source) => buyerScenarioSupportsSource(scenario, source.providerKey));
@@ -1030,6 +1087,26 @@ export class IcpService {
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')
       : undefined;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const currentIcp = await tx.icpDefinition.findUnique({
+        where: { id: icpId },
+        select: { id: true, companyId: true, status: true, version: true, companyAttributes: true },
+      });
+      if (!currentIcp || !['ACTIVE', 'DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(currentIcp.status)) {
+        throw new ConflictException({
+          error: { code: 'INVALID_STATE', message: `icp is ${currentIcp?.status ?? 'MISSING'}; cannot save query plan` },
+        });
+      }
+      if (currentIcp.version !== icp.version) {
+        throw new ConflictException({
+          error: {
+            code: 'VERSION_CONFLICT',
+            message: '画像在生成计划期间已更新，请重新生成查询计划',
+            details: { expectedVersion: icp.version, currentVersion: currentIcp.version },
+          },
+        });
+      }
+      await assertCurrentIcpProducts(tx, ctx.workspaceId, currentIcp);
+      await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, currentIcp);
       const applied = await applyDomainAckConsumerTransaction({
         transaction: tx,
         producerId: 'discovery.query_plan',
@@ -1135,7 +1212,13 @@ export class IcpService {
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
       if (expectedVersion !== undefined && expectedVersion !== plan.version) {
-        throw new ConflictException({ error: { code: 'VERSION_CONFLICT', message: '计划已更新，请刷新后重新核对' } });
+        throw new ConflictException({
+          error: {
+            code: 'VERSION_CONFLICT',
+            message: '计划已更新，请刷新后重新核对',
+            details: { expectedVersion, currentVersion: plan.version, currentStatus: plan.status },
+          },
+        });
       }
       if (plan.status !== 'DRAFT') {
         throw new ConflictException({
@@ -1155,6 +1238,8 @@ export class IcpService {
         });
       }
       await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
+      await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, icp);
+      await assertCurrentPlanMarkets(tx, ctx.workspaceId, icp.companyId, plan);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
         throw new ConflictException({
@@ -1263,6 +1348,22 @@ export class IcpService {
     });
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
     return icp;
+  }
+}
+
+function preserveServerDocumentClaimDependencies(
+  existing: Prisma.JsonValue,
+  next: Record<string, unknown>,
+): void {
+  if (
+    existing &&
+    typeof existing === 'object' &&
+    !Array.isArray(existing) &&
+    Object.hasOwn(existing, 'documentClaimDependencies')
+  ) {
+    next.documentClaimDependencies = (existing as Record<string, unknown>).documentClaimDependencies;
+  } else {
+    delete next.documentClaimDependencies;
   }
 }
 

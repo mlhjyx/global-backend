@@ -1,4 +1,4 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, lstatSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -23,6 +23,7 @@ const validate = new Ajv({ strict: true }).compile(json('docs/governance/provide
 check(validate(registry), JSON.stringify(validate.errors));
 const classes = json('apps/api/src/discovery/provider-source-classes.json');
 const seen = new Set();
+const historical = new Set();
 for (const p of registry.providers) {
   check(!seen.has(p.key), 'duplicate provider ' + p.key);
   seen.add(p.key);
@@ -32,8 +33,22 @@ for (const p of registry.providers) {
       'provider/source classes differ: ' + p.key);
   }
   for (const ref of p.evidence_refs) {
-    if (!/^[0-9a-f]{40}:/.test(ref.path)) check(existsSync(resolve(root, ref.path)), 'missing evidence for ' + p.key);
+    check(ref.kind === 'HISTORICAL_EVIDENCE', 'historical references cannot establish live coverage: ' + p.key);
+    const pinned = /^[0-9a-f]{40}:/.test(ref.path);
+    const file = pinned ? ref.path.slice(41) : ref.path;
+    check(!/[:\r\n\\]/.test(file) && file.split('/').every(part => part && part !== '..' && part !== '.'),
+      'invalid evidence path for ' + p.key);
+    if (pinned) historical.add(ref.path);
+    else check(lstatSync(resolve(root, file), { throwIfNoEntry: false })?.isFile(), 'missing evidence for ' + p.key);
   }
+}
+// Only inspect object types. Historical files are neither loaded nor executed.
+if (historical.size) {
+  const refs = [...historical];
+  const types = execFileSync('git', ['cat-file', '--batch-check=%(objecttype)'], {
+    cwd: root, input: refs.join('\n') + '\n', encoding: 'utf8', env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+  }).trimEnd().split('\n');
+  refs.forEach((ref, i) => check(types[i] === 'blob', 'missing historical evidence in local Git history: ' + ref));
 }
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 

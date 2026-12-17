@@ -836,6 +836,22 @@ function reportDynamic(ctx, stmt) {
 
 const DESTRUCTIVE_LITERAL = /^\s*(DROP\s+(TABLE|SCHEMA)\b|TRUNCATE\b|ALTER\s+TABLE\b[\s\S]*\b(DROP\s+COLUMN|TYPE)\b)/i;
 
+// Recognize only complete, additive DELETE + ROW_COUNT steps in this fixed function.
+// Unrelated statements and dynamic names still require database review.
+function checkedPurgeSteps(body) {
+  const begin = /^\s*DECLARE\s+definition text := pg_get_functiondef\('public\.purge_workspace_tenant_data_v1\(uuid\)'::regprocedure\);\s+anchor text := '  DELETE FROM public\."company_profile" WHERE "workspace_id" = p_workspace_id;';\s+BEGIN\s+IF length\(definition\) - length\(replace\(definition, anchor, ''\)\) <> length\(anchor\) THEN\s+RAISE EXCEPTION 'PURGE_ANCHOR_MISMATCH';\s+END IF;\s+EXECUTE replace\(definition, anchor, \$steps\$/u.exec(body);
+  if (!begin) return null;
+  const input = body.slice(begin[0].length);
+  const step = /\s*DELETE FROM public\."([a-z][a-z0-9_]*)" WHERE "workspace_id" = p_workspace_id;\s+GET DIAGNOSTICS v_rows = ROW_COUNT;\s+IF v_rows > 0 THEN v_counts := v_counts \|\| jsonb_build_object\('\1', v_rows\); END IF;/uy;
+  const tables = [];
+  let consumed = 0;
+  for (let match; (match = step.exec(input));) {
+    tables.push(match[1]);
+    consumed = step.lastIndex;
+  }
+  return tables.length && /^\s*\$steps\$ \|\| anchor\);\s+END\s*$/u.test(input.slice(consumed)) ? tables : null;
+}
+
 function handleDo(state, ctx, stmt, parts) {
   const body = parts.dollars[0] ?? parts.strings[0] ?? '';
   const pieces = splitStatements(body);
@@ -843,7 +859,10 @@ function handleDo(state, ctx, stmt, parts) {
   const inner = mask(code);
   // 只有完整匹配的固定插入语句可免去动态权限复核。
   const purgePatch = /^\s*DECLARE\s+(\w+)\s+text\s*:=\s*pg_get_functiondef\(\s*'public\.purge_workspace_tenant_data_v1\(uuid\)'::regprocedure\s*\)\s*;\s*BEGIN\s+EXECUTE\s+replace\(\s*\1\s*,\s*'BEGIN'\s*,\s*(\$\w*\$)BEGIN\s+DELETE\s+FROM\s+public\.(\w+)\s+WHERE\s+workspace_id\s*=\s*p_workspace_id\s*;\s*\2\s*\)\s*;\s*END\s*$/i.exec(code);
-  if (purgePatch) state.purge.add(normIdent(purgePatch[3]));
+  const checkedSteps = checkedPurgeSteps(body);
+  if (checkedSteps) {
+    for (const table of checkedSteps) state.purge.add(table);
+  } else if (purgePatch) state.purge.add(normIdent(purgePatch[3]));
   else {
     const dynamic = pieces.filter((piece) => hasDynamicExecute(mask(piece.text).masked));
     if (dynamic.length > 0) {

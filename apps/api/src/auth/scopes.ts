@@ -1,3 +1,4 @@
+import { COMMUNICATION_ROLE, COMMUNICATION_SCOPE } from './communication-identity';
 import type { RuntimeMode } from '../runtime/runtime-environment';
 import { OUTREACH_OUTCOME_ROLE, OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
 import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
@@ -31,6 +32,7 @@ export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
 
 export const AUTHORIZATION_SCOPES = Object.freeze([
   ...GENERAL_AUTHORIZATION_SCOPES,
+  COMMUNICATION_SCOPE,
   OUTREACH_OUTCOME_SCOPE,
   DISCOVERY_ADMISSION_READ_SCOPE,
 ] as const);
@@ -110,6 +112,9 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
       if ((role === DNC_READER_ROLE && scope !== DNC_READ_SCOPE) ||
           (scope === DNC_READ_SCOPE && ![DNC_READER_ROLE, 'saas-admin', 'saas-member'].includes(role))) {
         throw new Error('invalid outreach DNC reader role mapping');
+      }
+      if ((scope === COMMUNICATION_SCOPE) !== (role === COMMUNICATION_ROLE)) {
+        throw new Error('invalid dedicated communication scope mapping');
       }
       if ((scope === OUTREACH_OUTCOME_SCOPE) !== (role === OUTREACH_OUTCOME_ROLE)) {
         throw new Error('outreach:outcome:write and saas-outcome-writer are exclusive to each other');

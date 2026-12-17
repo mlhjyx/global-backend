@@ -19,5 +19,7 @@ export const COUNTRY_SQL = `case
     when c.country is null or btrim(c.country) = '' then 'UNKNOWN'
     when upper(btrim(c.country)) in ('德国', 'DEUTSCHLAND', 'GERMANY', 'DEU') then 'DE'
     when upper(btrim(c.country)) in ('法国', 'FRANCE', 'FRA') then 'FR'
+    when upper(btrim(c.country)) in ('美国', 'UNITED STATES', 'USA') then 'US'
+    when upper(btrim(c.country)) in ('中国', 'CHINA', 'CHN') then 'CN'
     else upper(btrim(c.country))
   end`;

@@ -140,9 +140,8 @@ export function isPublicPurpose(purpose: ContentEvidencePurpose): boolean {
  *  2. 德文区间连接词 `bis` 与常见时间/件数单位（Stück/Tage/Wochen/Monate/Jahre/小时）归一；
  *  3. 华氏度转换为摄氏度以便等价温标比对。
  */
-export function extractMultilingualQuantities(rawText: string): NormalizedQuantity[] {
-  if (!rawText.trim()) return [];
-  const normalized = rawText
+function normalizeQuantityText(rawText: string): string {
+  return rawText
     .replace(/\b0,(\d+)\b/gu, '0.$1')
     .replace(/(?<=\d),(\d{1,2})(?![0-9])/gu, '.$1')
     .replace(/(?<=\d(?:\s*(?:°C|℃|K|mbar|bar|Pa|kPa|MPa|W|kW|MW|mm|cm|m|kg|g))?\s+)bis(?=\s+[-−+±]?\d)/giu, 'to')
@@ -151,8 +150,11 @@ export function extractMultilingualQuantities(rawText: string): NormalizedQuanti
     .replace(/\bTag(?:en|e)?\b/giu, 'days')
     .replace(/\bMonat(?:en|e)?\b/giu, 'months')
     .replace(/\bJahr(?:en|e)?\b/giu, 'years');
+}
 
-  const extracted = extractQuantities(normalized);
+export function extractMultilingualQuantities(rawText: string): NormalizedQuantity[] {
+  if (!rawText.trim()) return [];
+  const extracted = extractQuantities(normalizeQuantityText(rawText));
   return extracted.map((q) => {
     if (q.dimension === 'temperature_f') {
       return {
@@ -753,9 +755,29 @@ export function reviewContentText(input: {
       pushIssue('UNVERIFIED_COMMERCIAL_COMMITMENT', '未核对实际附件，请不要声称已随信附上资料');
     }
     if (sentQuantities.length > 0) {
-      const parts = sentModels.size > 1
-        ? span.sentence.split(/(?:\s+(?:and|und)\s+|[，、；;]|,(?![0-9])|以及|和|与)/iu)
-        : [span.sentence];
+      const parts: string[] = [];
+      if (sentModels.size <= 1) {
+        parts.push(span.sentence);
+      } else {
+        for (const clause of span.sentence.split(/[，、；;]|,(?![0-9])/u)) {
+          const fragments = clause.split(/\s+(?:and|und)\s+|以及|和|与/iu);
+          for (const [index, fragment] of fragments.entries()) {
+            // A bare coordinated specification can share one explicit subject.
+            // Never carry it across a clause boundary or into another product description.
+            const previous = parts.at(-1);
+            const values = extractMultilingualQuantities(fragment);
+            const bare = normalizeQuantityText(fragment).trim().replace(/^(?:MOQ|起订量|Mindestbestellmenge)\s*[:：]?\s*/iu, '')
+              .replace(/[.。!?！？]$/u, '').trim();
+            if (index > 0 && previous && values.length === 1 && !extractModelCodes(fragment).size &&
+                extractModelCodes(previous).size === 1 && extractMultilingualQuantities(previous).length &&
+                bare === values[0].raw.trim()) {
+              parts[parts.length - 1] = previous + ' ' + fragment;
+            } else {
+              parts.push(fragment);
+            }
+          }
+        }
+      }
       const allowed = parts.every(part => {
         const quantities = extractMultilingualQuantities(part);
         if (!quantities.length) return true;

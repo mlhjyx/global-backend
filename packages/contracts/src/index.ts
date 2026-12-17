@@ -18,3 +18,5 @@ export * from "./execution-budget";
 export * from "./channels/channel-manifest";
 
 export * from "./manufacturer-network-evidence";
+
+export * from './communication';
