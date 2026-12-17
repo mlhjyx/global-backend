@@ -506,8 +506,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v6",
-      "promptTemplateHash": "df55a4b24449bb38b077cf221249460269ca2416d19fed11a695faaf00cc11cd",
+      "promptVersion": "prompt-v7",
+      "promptTemplateHash": "b4fa9b90f4a476b49531fa1a621047d88366c643e44c44e58e467d2b67d951b1",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -884,7 +884,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料"
       ],

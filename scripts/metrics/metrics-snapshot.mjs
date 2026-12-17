@@ -22,6 +22,8 @@
 // T2-002/003/004 v2: rolling 30 UTC days, one decision per email episode.
 // Empty denominators emit value=null, status="NO_DENOMINATOR" (never 0).
 // contact_point.value is never selected.
+import { utcDate } from "./lib/utc-date.mjs";
+import { HIDDEN_SAMPLE, hideSample, sampleNote } from "./lib/sample-display.mjs";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -79,8 +81,8 @@ export function resolveAsOfWindow(asOf = null) {
     }
     dayEnd = new Date(dayStart.getTime() + DAY_MS - 1);
   } else {
-    const parsed = asOf instanceof Date ? asOf : new Date(String(asOf));
-    if (Number.isNaN(parsed.getTime())) {
+    const parsed = utcDate(asOf);
+    if (!parsed) {
       throw new Error(`--as-of invalid ISO timestamp: ${asOf}`);
     }
     dayStart = new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()));
@@ -662,7 +664,18 @@ function emailRows(metricId, rows, skipped, emailDiagnostics) {
         unverified: row.unverified == null || row.unverified === "" ? null : toInt(row.unverified) });
     }
   }
-  const measured = rows.filter((row) => !row.reason && Number(row.denominator) > 0 && row.numerator != null && row.numerator !== "");
+  const measured = [];
+  for (const row of rows) {
+    if (row.reason) continue;
+    if (row.denominator == null || row.denominator === "") continue;
+    const denom = toInt(row.denominator);
+    if (denom < 0) {
+      throw new Error(`METRIC_INVALID_DENOMINATOR: ${metricId} (${row.dim}) negative denominator ${denom}`);
+    }
+    if (denom > 0 && row.numerator != null && row.numerator !== "") {
+      measured.push(row);
+    }
+  }
   if (!measured.some((row) => row.dim === "ALL")) {
     skipped.push({ metricId, reason: rows.find((row) => row.dim === "ALL")?.reason || "NO_ADJUDICATED_VERDICTS",
       detail: "总体缺少完整邮箱身份或裁决，未验证另列" });
@@ -707,8 +720,18 @@ export function makeObservation({ metricId, dim, channel = "", numerator, denomi
     computedAt: utcStamp(),
     computationHash: computationHash(metricId, version, stratumKey, numerator, normalizedDenominator),
   };
+  if (!Number.isSafeInteger(numerator) || numerator < 0) {
+    throw new Error(
+      `METRIC_INVALID_NUMERATOR: ${metricId} (${stratumKey}) numerator must be a non-negative safe integer, got ${numerator}`,
+    );
+  }
   if (spec.valueKind === "count") {
     return { ...base, value: numerator, ci: null, status: "OK" };
+  }
+  if (normalizedDenominator !== null && (!Number.isSafeInteger(normalizedDenominator) || normalizedDenominator < 0)) {
+    throw new Error(
+      `METRIC_INVALID_DENOMINATOR: ${metricId} (${stratumKey}) denominator must be a non-negative safe integer, got ${normalizedDenominator}`,
+    );
   }
   if (!Number.isFinite(normalizedDenominator) || normalizedDenominator <= 0) {
     return { ...base, value: null, ci: null, status: "NO_DENOMINATOR" };
@@ -783,6 +806,26 @@ function parseDenominator(spec, raw) {
   return toInt(raw);
 }
 
+// A late invalid stratum must not leave a publishable partial metric.
+function appendMetricRows({ metricId, rows, window, seed, observations, skipped, emailDiagnostics }) {
+  const pendingSkips = [];
+  const diagnostics = [];
+  const pending = emailRows(metricId, rows, pendingSkips, diagnostics).map((row) =>
+    makeObservation({
+      metricId,
+      dim: row.dim,
+      channel: row.channel ?? "",
+      numerator: toInt(row.numerator),
+      denominator: parseDenominator(METRIC_SPECS[metricId], row.denominator),
+      window,
+      seed,
+    }),
+  );
+  for (const observation of pending) observations.push(observation);
+  for (const diagnostic of diagnostics) emailDiagnostics.push(diagnostic);
+  skipped.push(...pendingSkips);
+}
+
 export function collectSnapshot({ workspace = null, asOf = null, seed = "20261108" } = {}) {
   const win = resolveAsOfWindow(asOf);
   const observations = [];
@@ -794,19 +837,7 @@ export function collectSnapshot({ workspace = null, asOf = null, seed = "2026110
     const window = windowMetadata(spec, win);
     try {
       const rows = queryRows(sqlFactory(workspace, win), ["dim", "channel", "numerator", "denominator", "unverified", "reason"]);
-      for (const row of emailRows(metricId, rows, skipped, emailDiagnostics)) {
-        observations.push(
-          makeObservation({
-            metricId,
-            dim: row.dim,
-            channel: row.channel ?? "",
-            numerator: toInt(row.numerator),
-            denominator: parseDenominator(spec, row.denominator),
-            window,
-            seed,
-          }),
-        );
-      }
+      appendMetricRows({ metricId, rows, window, seed, observations, skipped, emailDiagnostics });
     } catch (error) {
       failed.push({
         metricId,
@@ -844,19 +875,7 @@ export async function collectSnapshotAsync({
     const window = windowMetadata(spec, win);
     try {
       const rows = await queryRowsAsync(sqlFactory(workspace, win));
-      for (const row of emailRows(metricId, rows, skipped, emailDiagnostics)) {
-        observations.push(
-          makeObservation({
-            metricId,
-            dim: row.dim,
-            channel: row.channel ?? "",
-            numerator: toInt(row.numerator),
-            denominator: parseDenominator(spec, row.denominator),
-            window,
-            seed,
-          }),
-        );
-      }
+      appendMetricRows({ metricId, rows, window, seed, observations, skipped, emailDiagnostics });
     } catch (error) {
       failed.push({
         metricId,
@@ -884,7 +903,7 @@ function formatMetricValue(row, number) {
   return `${(number * 100).toFixed(1)}%`;
 }
 
-function renderMarkdown(snapshot) {
+export function renderMarkdown(snapshot) {
   const out = [];
   out.push("# 指标快照（只读）");
   out.push("");
@@ -896,16 +915,20 @@ function renderMarkdown(snapshot) {
   for (const row of snapshot.observations) {
     const value = row.value === null ? "—" : formatMetricValue(row, row.value);
     const ci =
-      row.ci && row.ci.low !== undefined && row.ci.high !== undefined
+      !sampleNote(row) && row.ci && row.ci.low !== undefined && row.ci.high !== undefined
         ? `[${formatMetricValue(row, row.ci.low)}, ${formatMetricValue(row, row.ci.high)}]`
         : "—";
     const winLabel = row.window?.type === "rolling" ? `rolling ${row.window.days}d` : row.window?.type ?? "snapshot";
     const dim = Object.entries(row.stratum)
       .map(([k, v]) => (k === "channel" ? `channel=${v}` : String(v)))
       .join(" · ");
+    if (hideSample(row)) {
+      out.push(`| ${row.metricId} v${row.metricVersion} | ${winLabel} | ${dim} | — | — | — | ${HIDDEN_SAMPLE} |`);
+      continue;
+    }
     const counts = row.denominator === null ? `${row.numerator}` : `${row.numerator}/${row.denominator}`;
     out.push(
-      `| ${row.metricId} v${row.metricVersion} | ${winLabel} | ${dim} | ${counts} | ${value} | ${ci} | ${row.status} |`,
+      `| ${row.metricId} v${row.metricVersion} | ${winLabel} | ${dim} | ${counts} | ${value} | ${ci} | ${row.status}${sampleNote(row)} |`,
     );
   }
   out.push("");

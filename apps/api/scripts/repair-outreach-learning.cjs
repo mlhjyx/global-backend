@@ -1,17 +1,47 @@
 #!/usr/bin/env node
 // Operator-only. Run from a built checkout. See docs/backend/outreach-learning-repair.md.
 'use strict';
-require('reflect-metadata');
 const { spawnSync } = require('node:child_process');
 const { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } = require('node:fs');
 const { resolve, sep } = require('node:path');
-const { PrismaClient, Prisma } = require('@prisma/client');
-const { documentHash } = require('../dist/market-candidates/market-candidate-set.document');
-const { applyFeedbackEvolutionToAttributes, applyOutreachOutcomeCalibrationToAttributes } = require('../dist/icp/icp-three-layer');
-const { readLearningIsolation } = require('../dist/icp/outreach-learning-isolation');
-const { FEEDBACK_EMA_ALPHA } = require('../dist/icp/icp-feedback.service');
+// Compare the repair entry points with an in-memory emit before loading any
+// built application code. This is a local consistency check, not provenance.
+function verifyRepairBuild(entries) {
+  const ts = require('typescript');
+  const api = resolve(__dirname, '..');
+  const config = ts.readConfigFile(resolve(api, 'tsconfig.build.json'), ts.sys.readFile);
+  const parsed = ts.parseJsonConfigFileContent(config.config ?? {}, ts.sys, api);
+  if (config.error || parsed.errors.length) throw new Error('Invalid repair build configuration');
+  const inputs = entries.map(name => resolve(api, 'src', name + '.ts'));
+  const program = ts.createProgram(inputs, parsed.options);
+  for (const [index, input] of inputs.entries()) {
+    const source = program.getSourceFile(input);
+    const output = resolve(api, 'dist', entries[index] + '.js');
+    let matches = false;
+    if (source) program.emit(source, (file, content) => {
+      if (resolve(file) === output) matches = ts.sys.readFile(output) === content;
+    });
+    if (!matches) throw new Error('Missing or stale repair build: ' + entries[index]);
+  }
+}
 
-const { parseOutreachOutcomePayload } = require('../dist/memory/memory.contracts');
+const entries = [
+  'market-candidates/market-candidate-set.document',
+  'icp/icp-three-layer',
+  'icp/outreach-learning-isolation',
+  'icp/icp-feedback.service',
+  'memory/memory.contracts',
+];
+verifyRepairBuild(entries);
+require('reflect-metadata');
+const { PrismaClient, Prisma } = require('@prisma/client');
+const [
+  { documentHash },
+  { applyFeedbackEvolutionToAttributes, applyOutreachOutcomeCalibrationToAttributes },
+  { readLearningIsolation },
+  { FEEDBACK_EMA_ALPHA },
+  { parseOutreachOutcomePayload },
+] = entries.map(name => require('../dist/' + name + '.js'));
 
 const fields = ['outreach_outcome_calibration', 'feedback_learning_stats', 'fit_positive_examples'];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;

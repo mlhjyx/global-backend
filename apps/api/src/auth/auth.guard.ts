@@ -1,3 +1,4 @@
+import { COMMUNICATION_ROLE, COMMUNICATION_ROUTE, communicationIsolated } from './communication-identity';
 import { IMAGE_CONTACT_REVIEW_ROUTE } from './image-contact-review';
 import { candidateWorkspaceAllowed } from '../runtime/development-candidate';
 import {
@@ -47,6 +48,12 @@ export class AuthGuard implements CanActivate {
       });
     }
     const verified = await this.verifier.verify(token);
+    const communication = verified.roles.includes(COMMUNICATION_ROLE);
+    const protectedRoute = Reflect.getMetadata(COMMUNICATION_ROUTE, context.getHandler()) === true;
+    if (communication !== protectedRoute ||
+        (communication && (req.method !== 'POST' || verified.roles.length !== 1 || !communicationIsolated()))) {
+      throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token cannot access this route' } });
+    }
     if (verified.roles.includes(DNC_READER_ROLE) && (req.method !== 'POST' ||
         !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(DNC_READ_SCOPE))) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to DNC checks' } });

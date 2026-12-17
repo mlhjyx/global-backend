@@ -79,21 +79,23 @@ T0-005 v1 对技术 PLUS 联系人按以下顺序归入一层，记录本库可�
 人的通道判定（PLUS）：
   email_ok = status='VALID' AND catch_all='not_catch_all'
              AND (verification_method ∈ {'smtp_rcpt','provider_reported','operator'} OR (verification_method='third_party_api' AND verification_state='VALID'))
-             AND verified_at ≥ asOf − 180 天；
+             AND 非职能邮箱 AND asOf − 180 天 ≤ verified_at ≤ asOf；
   phone_ok = type='phone' AND status='VALID'
              AND phone_type ∈ {'mobile','landline'}
-             AND verified_at ≥ asOf − 90 天
+             AND source_type 和 verification_method 均未标记 pattern_guess
+             AND verification_state 不属于 INVALID、CATCH_ALL_RISKY
+             AND asOf − 90 天 ≤ verified_at ≤ asOf
              AND 该国家/市场的季度人工抽呼校准已完成（50–100 通，connect_rate 与 wrong_number_rate 记录在案）；
   人计入 PLUS ⇔ (email_ok OR phone_ok)，同一人只计 1 次；同时有两条通道仍计 1 人。
 ```
 
 强制规则：
 
-- **通道拆分必须同时报告**：`VRIC_PLUS = email_only + phone_only + both`，其中 `phone_only` 是电话线市场价值的直接证据；只报总数视为口径不全。
+- **通道拆分必须同时报告**：`VRIC_PLUS = email_only + phone_only + both`，其中 `phone_only` 只表示电话新增覆盖人数，接通与成交另验；只报总数视为口径不全。
 - **PLUS 只用于内部运营与电话渠道评估**；对外承诺、合同与 SLA 只能引用 STRICT。
 - **不可用条件**：`phone_type` 为 `voip/unknown`、抽呼校准缺失、或号码来源为 `pattern_guess` 的，不计入 `phone_ok`。
 - 引擎已核对线路与推测来源。季度人工抽呼校准未接入，PLUS 仅为引擎侧上界，不得据此认定本次可触达。
-- **当前基线（2026-11-09）**：全库 phone VALID 0 条（30 条 phone 全部 UNVERIFIED，且全在 E2E 租户），`VRIC_1000_PLUS = 0`，通道拆分 0/0/0；PLUS 在 P1 电话验证补齐前无统计意义（n<30 规则）。
+- **历史基线（2026-11-09，旧口径）**：全库 phone VALID 0 条（30 条 phone 全部 UNVERIFIED，且全在 E2E 租户），`VRIC_1000_PLUS = 0`，通道拆分 0/0/0；PLUS 在 P1 电话验证补齐前无统计意义（n<30 规则）。
 
 ### 1.4 回复口径 RR1 / RR3（强制成对报告）
 
@@ -112,7 +114,9 @@ RR3 = |unique_human_replies| / ( |delivered| + ê × |unknown_deliverability| )
 
 **成对报告规则（硬性）**：任何回复率数字必须写成 `回复率：RR1 x%（分子/发送）；RR3 y%（分子/投递 + ê×未知）`。只报一个口径视为无效声明。RR1 对标 Belkins 0.45%（unique replies ÷ emails sent），RR3 对标 2–4.5% 平台口径；两者回答的问题不同（每封的端到端效率 vs 到达收件箱后的内容效率）。
 
-**机器实现（唯一入口）**：`scripts/metrics/reply-rate.mjs`——按分层计数（sent/skipped/internal/duplicateRetries/delivered/unknown/replies + 分层 `eHat`）计算 RR1/RR3 并打印成对声明；`unknown>0` 而缺 `eHat` 时拒绝出数（RR3 不可算）。`--check <statement>` 校验任何人工写的回复率声明：缺 RR1 或 RR3、或只有裸百分比没有分数，判失败。周报/看板/导出必须调用它，禁止手写单口径。
+[成对计算器](../../scripts/metrics/reply-rate.mjs)按层扣除跳过、内部和重复发送。未知投递数大于零时必须提供该层 ê。每层和整体均核对回复数与分母。`--check` 接收一条成对声明，按分数重算两位小数百分比，核对共同分子、样本标记和可选区间。原始 JSON 供内部核算，不能直接对外展示。
+
+[周月报](../../scripts/metrics/report.mjs)从同一快照、同一分层的 T3-002/003 及配套计数重算。窗口须一致且为 30 天，全部缺窗口只供内部核对。看板和导出也须成对披露。缺少人级归因、合格发送或分层投递证据时标为不可测，禁止用原始回复事件数除以发送数充当 RR1。
 
 **归因窗口**：回复归因 30 天；跨序列回复归因到最近一次发送；退订/投诉单独计数，不计入回复。
 
@@ -121,14 +125,14 @@ RR3 = |unique_human_replies| / ( |delivered| + ê × |unknown_deliverability| )
 - 时间戳统一 UTC；ISO 周按 `date_trunc('week', ts)`（周一起）。
 - 三类窗口：`snapshot`（时点状态，按周固化，历史快照不重写）、`rolling`（过去 N 天事件聚合，默认 30 天，bounce 用 7 天）、`cohort`（按发送批次/月份跟踪，归因窗口 30/90 天）。
 - 迟到事件：`occurred_at` 与 `received_at` 分开；聚合按 `occurred_at`，允许 72 小时迟到；超过 72 小时的更正走重算任务，不改历史快照。
-- 时区陷阱：德国/法国本地周与 UTC 周不同；对外周报固定 `Europe/Berlin` 展示、UTC 计算，页脚注明。
+- 周报按 UTC 窗口计算，发布日按 `Europe/Berlin` 展示，页脚注明。只有日期时按 UTC 日处理，时间戳须带时区。缺失或跨日的观测不以发布日期补作数据日期。
 
 ### 1.6 分层维度（strata）
 
 所有指标默认支持以下维度，实现上以 `stratum` JSONB 存储（避免宽表爆炸）；指标行里只写收窄/覆盖：
 
 ```text
-country（ISO 3166-1 alpha-2，统一大写；「德国」等本地写法必须在入库/查询时归一为 DE——当前库内 DE 与「德国」并存，直接破坏分层）
+country（ISO 3166-1 alpha-2，统一大写；如「德国」归一为 DE，未识别值保留核查）
 industry（NACE Rev.2 2 位 / SIC 2 位；无值记 UNKNOWN，不丢弃）
 employee_band（1-10 / 11-50 / 51-200 / 201-500 / 501-1000 / 1001-5000 / 5000+）
 source_class（registry / directory / trade_fair / association / public_web / search / wikidata / paid_vendor / import）
@@ -147,8 +151,9 @@ week（ISO week，UTC 周一起）
 
 ### 1.7 置信区间、样本量与显著性
 
-- **比例指标**用 Wilson score interval（z=1.96）。±5pp 精度需要：p=0.5 约 384 条，p=0.9 约 141 条。小样本（n<30）只报区间与原始计数，不做「达标/不达标」结论。分层汇总按账户数/实体数加权，禁止把各层比例简单平均。
+- **比例指标**用 Wilson score interval（z=1.96）。±5pp 精度需要：p=0.5 约 384 条，p=0.9 约 141 条。小样本按 §1.6 展示，原始计数与区间留作内部复核，不作达标结论。分层汇总按账户数/实体数加权，禁止把各层比例简单平均。
 - **连续指标**（成本、时长、N̂）用 bootstrap（1,000–10,000 次，按实体/账户重采样）给 95% CI；报告 median 与 IQR；N̂ 的 CI 必须用捕获历史重采样，不能对点估计套正态近似。
+- **实现边界**：密度和人均数快照对聚合计数做 1,000 次泊松抽样尝试，分母为零的抽样跳过，`ci.reps` 为有效次数。多源捕获按拟合模型对捕获格做参数化抽样。两者均不能证明已按实体重采样，亦不包含模型选择的不确定性。
 - **实验**：<500/arm 不做频率派显著性（改定性复盘/序贯）；500–2,000/arm 用 Bayesian/sequential；>2,000/arm 才用固定窗口频率派。多重比较用 Benjamini–Hochberg 控制 FDR（q=0.1）；主指标预注册。
 - **漂移**：PSI 固定 10 个等频箱；0.1 关注、0.25 告警（经验阈值，需按样本量校准）。
 
@@ -277,9 +282,9 @@ T2-002 至 004 v2 按工作空间和只读视图 `measurement_email_identity_v1`
 ## 5. 已知口径限制（必须随报告披露）
 
 1. **本次触达须核对完整回执**。引擎可读队列与企业禁联信号。个人渠道退订、制裁结果有效性及具体用途等仍须以同次动作的执行证据核对。
-2. **国家字段未归一**：库内 `DE` 与「德国」并存（2026-11-09：DE 846、德国 72）；脚本内已做归一并单独报告未归一数量，但入库归一属 P2 数据治理。
+2. **国家别名**。2026-11-09 盘点有 DE 846、德国 72。快照和漏斗合并已知德法别名，漏斗另列非空且未用两位大写字母的行数。格式检查不能确认 ISO 注册有效性或所有入口已归一。
 3. **来源归因单一化**：`identity_link` 当前每公司恰 1 个 provider；多源同公司会退化为任意一条。source_unique_contribution 在 P2 帧矩阵接入前只作近似。
-4. **初次盘点时的「已尝试验证」分母极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当前读数不具统计意义（n<30 规则适用）。
+4. **初次盘点时的「已尝试验证」分母极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当时读数不具统计意义（n<30 规则适用）。
 5. **`contact_point.value` 是加密列**：本字典所有读数只用元数据列，不解密、不输出任何地址明文。
 6. **测试租户污染**：全库指标必须与主租户并列报告；仅主租户读数可用于业务结论。
 7. **验证方式以实际写入器为准。** 旧数据保留 smtp_rcpt、provider_reported、operator。第三方邮箱验证器写入 third_party_api，需同时满足状态与四态判定均为 VALID、非通配、个人邮箱及时效条件。岗位证据另用于本次核验。导入与模式猜测不能直接计入。仅按当前行计算的历史结果不能还原过去所有状态。

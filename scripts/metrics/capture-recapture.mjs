@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// capture-recapture — two-frame pilot scaffold (deterministic matching + Chapman).
+// capture-recapture — two-frame Chapman pilot and multi-frame log-linear estimates.
 //
 //   node scripts/metrics/capture-recapture.mjs --a frameA.csv --b frameB.csv
 //   node scripts/metrics/capture-recapture.mjs --a a.csv --b b.csv --json
@@ -9,9 +9,8 @@
 // required, any subset): name, country, domain, registry_id. Matching is the
 // deterministic first stage of the Splink pipeline described in ch01 §3.4.3:
 // hard keys (domain / registry id) first, normalised name+country as the soft
-// fallback. Probabilistic scoring (Fellegi–Sunter/EM) and the >=3-frame
-// log-linear / bootstrap work belong to ch01 PR-13 and are intentionally not
-// here.
+// fallback. Use repeated --frame for three or more sources, optionally
+// with --probabilistic. Multi-frame intervals use parametric resampling.
 //
 // Estimator: Chapman (small-sample Lincoln-Petersen). Two-frame estimates are
 // a sanity check only — ch01 §3.4.4 forbids drawing conclusions from them:
@@ -630,7 +629,7 @@ function renderMarkdown(result, framePaths) {
   out.push("");
   out.push("1. 两源 Chapman 假设两 frame 捕获独立；业务名单常有共享上游，独立性不可检验（ch01 §3.4.1/§3.4.5），两源结果只作 sanity check。");
   out.push("2. 匹配质量未做人工复核；ch01 要求抽样 100 对人工复核、match precision ≥95% 才可进入正式估计。");
-  out.push("3. 三源及以上应使用 log-linear / LCMCR + bootstrap（ch01 PR-13），本脚手架不覆盖。");
+  out.push("3. 三源及以上请重复使用 --frame，按 log-linear 模型做参数化 bootstrap。");
   out.push("4. name+country 兜底匹配只做保守归一（德语变音、法律形式、标点）；同名不同实体可能误配，歧义对数已单列。");
   return out.join("\n");
 }
@@ -1219,11 +1218,15 @@ function main() {
       }
       return;
     }
+    const bootstrap = flags.bootstrap === undefined ? 1000 : Number(flags.bootstrap);
+    if (!Number.isSafeInteger(bootstrap) || bootstrap < 1000 || bootstrap > 10000) {
+      throw new Error("--bootstrap must be an integer from 1000 to 10000");
+    }
     const result = estimateMultiFrame(
       loaded.map((entry) => ({ label: entry.label, records: entry.frame.records })),
       {
         keys,
-        bootstrap: flags.bootstrap !== undefined ? Number(flags.bootstrap) : 1000,
+        bootstrap,
         seed: flags.seed ?? "20261108",
         probabilistic: Boolean(flags.probabilistic),
       },

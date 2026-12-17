@@ -1,3 +1,4 @@
+import { COMMUNICATION_TASK_IDS } from '@global/contracts';
 import {
   decryptPii,
   encryptPii,
@@ -38,6 +39,9 @@ const PII_OPERATION_PROJECTION_SCHEMA_SET: ReadonlySet<string> = new Set(
 );
 
 export const PII_MODEL_TASK_IDS = Object.freeze([
+  ...COMMUNICATION_TASK_IDS,
+  'engage.reply_classify',
+  'outreach.first_contact_draft',
   'contact.find_decision_makers',
   'contact.read_image',
   'discovery.extract_directory_members',

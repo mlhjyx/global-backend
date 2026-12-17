@@ -68,14 +68,25 @@ export function segmentsForSelectedRoles(roles: readonly string[]): BuyerSegment
   return resolveRoles(roles).segments;
 }
 
+function strictSelectedRoles(attributes: unknown): string[] | undefined {
+  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return undefined;
+  const scope = (attributes as { product_scope?: unknown }).product_scope;
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return undefined;
+  if ((scope as { strictBuyerRoles?: unknown }).strictBuyerRoles !== true) return undefined;
+  const selected = (scope as { selectedBuyerRoles?: unknown }).selectedBuyerRoles;
+  return Array.isArray(selected) ? roleValues(selected) : [];
+}
+
 function profileRoles(attributes: unknown) {
+  const strictRoles = strictSelectedRoles(attributes);
+  if (strictRoles !== undefined) return { ...resolveRoles(strictRoles), strict: true };
   const attrs = attributes as { trade_side?: unknown; buyer_spec?: Record<string, unknown> } | null;
   const buyer = attrs?.buyer_spec;
   // A new explicit empty selection means exploration, even if a model inferred a trade side.
-  if (Array.isArray(buyer?.selected_roles)) return resolveRoles(roleValues(buyer.selected_roles));
+  if (Array.isArray(buyer?.selected_roles)) return { ...resolveRoles(roleValues(buyer.selected_roles)), strict: false };
   // Historical target_roles mixed in guesses. Use the original trade-side expression instead.
   const inner = roleValues(buyer?.trade_side);
-  return resolveRoles(inner.length ? inner : roleValues(attrs?.trade_side));
+  return { ...resolveRoles(inner.length ? inner : roleValues(attrs?.trade_side)), strict: false };
 }
 
 export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
@@ -147,7 +158,9 @@ export function installationDeliveryLineage(attributes: Record<string, unknown>)
 export function installationChannelEnabled(attributes: unknown): boolean {
   const attrs = (attributes ?? {}) as Record<string, unknown>;
   const products = readProductIntent(attrs).confirmed_products;
-  if (!products.length || hasSolarProduct(products) || !profileBuyerSegments(attrs).includes('product_channel')) return false;
+  const { segments, roles, strict } = profileRoles(attrs);
+  if (!products.length || hasSolarProduct(products) || !segments.includes('product_channel')) return false;
+  if (strict) return roles.includes('installer');
   if (attrs.installation_delivery === 'site_installed_unit') return true;
   const buyer = attrs.buyer_spec as { selected_roles?: unknown } | undefined;
   return productTerms(buyer?.selected_roles).some(role => INSTALLER_ROLE.test(role.replace(/[_-]/gu, ' ')));
@@ -265,9 +278,32 @@ export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): str
   return term ? `${product} ${term}` : undefined;
 }
 
+const STALE_ROLE_FILTER_KEYS = [
+  'trade_side',
+  'buyer_segment',
+  'buyer_segment_counts',
+  'installation_channel',
+  'installation_search',
+  'business_model',
+  'establishment_type',
+  'role',
+] as const;
+
+function stripRoleFilters(query: PlanQueryShape): PlanQueryShape {
+  const filters: Record<string, unknown> = { ...query.filters };
+  let changed = false;
+  for (const key of STALE_ROLE_FILTER_KEYS) {
+    if (key in filters) {
+      delete filters[key];
+      changed = true;
+    }
+  }
+  return changed ? { ...query, filters } : query;
+}
+
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
 export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
-  const { segments, roles, unresolved } = profileRoles(attributes);
+  const { segments, roles, unresolved, strict } = profileRoles(attributes);
   const intent = readProductIntent(attributes);
   if (unresolved && queries.length) {
     // Put the explanation on a separate line. The UI folds machine codes into technical details.
@@ -278,8 +314,9 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
   // prepareBuyerScenarioQueries has already scoped these searches and removed conflicting roles.
   const scenario = readBuyerScenarioFromPlan(queries);
   if (scenario || !segments.length || !intent.confirmed_products.length) {
+    const clearStale = !scenario && (unresolved > 0 || strict || roles.length > 0);
     return queries.map((query, index) => {
-      const routed = withProductIntent(query, intent);
+      const routed = withProductIntent(clearStale ? stripRoleFilters(query) : query, intent);
       if (index || !roles.length) return routed;
       const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
       return { ...routed, rationale: `${query.rationale}\n${reason}。\n[buyer_roles] ${roles.join(', ')}` };
@@ -360,6 +397,11 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       // A segment disables the provider's native solar installer and EPC category grid.
       if (query.filters.source_hint === 'google_places' && hasSolarProduct(intent.confirmed_products) &&
           (role === 'installer' || role === 'epc' || role === 'developer')) delete filters.buyer_segment;
+    } else if (filters.trade_side !== undefined) {
+      const existing = resolveRoles(roleValues(filters.trade_side));
+      if (existing.unresolved > 0 || !existing.roles.length || !existing.roles.every(item => roles.includes(item))) {
+        for (const key of ['trade_side', 'business_model', 'establishment_type', 'role']) delete filters[key];
+      }
     }
     const routed = withProductIntent({ ...query, filters }, intent);
     if (!textSource) return routed;

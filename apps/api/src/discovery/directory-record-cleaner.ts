@@ -206,43 +206,65 @@ export function normalizeDirectoryWebsiteDomain(
   return host;
 }
 
-/** Recover a member-name hyperlink even when the extractor omitted the website.
- * Generic "Visit Website" links need an extractor binding and a host present on the page.
- * An ambiguous name or an email domain alone is never a website.
+/** Named links and local website links stand on their own. For plain text,
+ * require the extractor to corroborate the same member's unique domain.
  */
 export function directoryMemberWebsites(markdown: string, sourceDomain: string, memberNames: readonly string[]) {
   const nameKey = (name: string) => name.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
   const names = new Set(memberNames.map(nameKey));
   const byName = new Map<string, Set<string>>();
-  const seen = new Set<string>();
+  const linked = new Set<string>();
+  function record(key: string, url: string, isLink: boolean) {
+    const domain = normalizeDirectoryWebsiteDomain(url, sourceDomain);
+    if (!domain) return;
+    const matches = byName.get(key) ?? new Set<string>();
+    matches.add(domain);
+    byName.set(key, matches);
+    if (isLink) linked.add(key);
+  }
+
   let card: string | undefined;
-  for (const line of markdown.split('\n')) {
+  for (const raw of markdown.split('\n')) {
+    const line = raw.trim();
     const heading = /^#{1,6}\s+(.+)/u.exec(line)?.[1]?.trim();
-    if (heading && !/^(?:website|contact details)$/iu.test(heading)) {
-      const key = nameKey(heading);
-      card = names.has(key) ? key : undefined;
+    const content = (heading ?? line).replace(/^(?:[-*+]\s+|\|\s*)/u, '').replace(/\s*\|$/u, '');
+    const [title, ...fields] = content.split(/\s*\|\s*|\s+[–—-]\s+|\s+(?=https?:\/\/|\[(?:visit (?:our )?website|website)\]\()/iu);
+    const key = nameKey(title!.replace(/[:：]$/u, '').replace(/^\*\*(.+)\*\*$/u, '$1'));
+    if (names.has(key)) {
+      card = key;
+    } else if (
+      (fields.length && !/^(?:website|web|url|官网)\s*[:：]?$/iu.test(title!)) ||
+      (heading && !/^(?:website|contact details)$/iu.test(heading)) ||
+      /^(?:-{3,}|\*{3,}|_{3,})$/u.test(line) ||
+      (/^(?:[-*+]\s+|\|)/u.test(line) && !/^(?:\[|website\s*[:：]|https?:\/\/)/iu.test(content))
+    ) {
+      card = undefined;
     }
+
     for (const match of line.matchAll(/\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)/giu)) {
-      const domain = normalizeDirectoryWebsiteDomain(match[2], sourceDomain);
-      if (!domain) continue;
-      seen.add(domain);
       const label = nameKey(match[1]!);
-      const key = names.has(label) ? label : /^(?:visit (?:our )?website|website)$/iu.test(label) ? card : undefined;
-      if (!key) continue;
-      const matches = byName.get(key) ?? new Set<string>();
-      matches.add(domain);
-      byName.set(key, matches);
+      if (names.has(label)) {
+        record(label, match[2]!, true);
+        card = label;
+      } else if (card && /^(?:visit (?:our )?website|website)$/iu.test(label)) {
+        record(card, match[2]!, true);
+      } else if (content === match[0]) {
+        // A standalone profile link can introduce a member omitted by the extractor.
+        card = undefined;
+      }
     }
-    for (const match of line.matchAll(/(?<![\w@./-])(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?![\w@.-])/giu)) {
-      const domain = normalizeDirectoryWebsiteDomain(match[1], sourceDomain);
-      if (domain) seen.add(domain);
+    if (!card) continue;
+    for (const field of names.has(key) ? fields : [content]) {
+      const url = /^(?:(?:website|web|url|官网)\s*[:：]\s*)?<?((?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s<>]*)?)>?$/iu.exec(field);
+      if (url) record(card, url[1]!, false);
     }
   }
   return (name: string, extracted?: string): string | undefined => {
-    const links = byName.get(nameKey(name));
-    if (links) return links.size === 1 ? [...links][0] : undefined;
-    const domain = normalizeDirectoryWebsiteDomain(extracted, sourceDomain);
-    return domain && seen.has(domain) ? domain : undefined;
+    const key = nameKey(name);
+    const links = byName.get(key);
+    if (links?.size !== 1) return undefined;
+    const [domain] = links;
+    return linked.has(key) || normalizeDirectoryWebsiteDomain(extracted, sourceDomain) === domain ? domain : undefined;
   };
 }
 
@@ -335,11 +357,26 @@ export function dedupeDirectoryRecords<C>(
   preserveCardFields = false,
 ): readonly DedupeDirectoryRecordItem<C>[] {
   const seen = new Set<string>();
+  const seenPageUrlCards = new Set<string>();
+  const seenPageOrdinalCards = new Set<string>();
   return items.filter(({ record, collector }) => {
     const trace = preserveCardFields
       ? (collector as { cardTrace?: DirectoryCardTrace } | null)?.cardTrace
       : undefined;
     const attrs = record.attributes;
+    // 同页单卡只消费一次：卡模式下即使同卡出现冲突字段，也不允许同一页的同一卡键重复落出。
+    const cardKey = typeof trace?.card?.key === 'string' ? trace.card.key.trim() : '';
+    if (cardKey) {
+      const urlCardKey = JSON.stringify([record.provenance?.sourceUrl, attrs?.source_directory, cardKey]);
+      const ordinalCardKey = typeof trace?.pageOrdinal === 'number'
+        ? JSON.stringify([trace.pageOrdinal, cardKey])
+        : undefined;
+      if (seenPageUrlCards.has(urlCardKey) || (ordinalCardKey !== undefined && seenPageOrdinalCards.has(ordinalCardKey))) {
+        return false;
+      }
+      seenPageUrlCards.add(urlCardKey);
+      if (ordinalCardKey !== undefined) seenPageOrdinalCards.add(ordinalCardKey);
+    }
     // 旧抽取和降级路径没有卡号，仍需区分完整名称（含法人后缀）、分支及来源。
     const key = JSON.stringify([
       record.provenance?.sourceUrl, attrs?.source_directory, trace?.card?.key,

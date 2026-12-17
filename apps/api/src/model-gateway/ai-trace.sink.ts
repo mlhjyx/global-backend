@@ -162,7 +162,11 @@ export class AiTraceSink {
       entry.cachedInputTokens > 0
         ? { cachedInputTokens: entry.cachedInputTokens }
         : undefined;
-    const personalTask = isPiiModelTaskId(entry.task);
+    const isCommunicationTask =
+      typeof entry.task === 'string' &&
+      entry.task.trim().toLowerCase().startsWith('communication.');
+    const promptTrace = isCommunicationTask ? undefined : entry.promptTrace;
+    const personalTask = isPiiModelTaskId(entry.task) || isCommunicationTask;
     const boundedWebSearch =
       entry.webSearch !== undefined
         ? boundWebSearchProvenance(entry.webSearch)
@@ -210,10 +214,10 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              identity || budget || cacheMeta || hedge || webSearchMeta || entry.promptTrace
+              identity || budget || cacheMeta || hedge || webSearchMeta || promptTrace
                 ? ({
                     ...identity,
-                    ...entry.promptTrace,
+                    ...promptTrace,
                     ...budget,
                     ...cacheMeta,
                     ...hedge,
@@ -265,7 +269,13 @@ export class AiTraceSink {
           });
         }
       })
-      .catch((err) => this.logger.warn(`trace write failed: ${String(err).slice(0, 200)}`))
+      .catch((err) =>
+        this.logger.warn(
+          personalTask
+            ? `trace write failed (${entry.task})`
+            : `trace write failed: ${String(err).slice(0, 200)}`,
+        ),
+      )
       .finally(() => {
         this.pending.delete(task);
       });

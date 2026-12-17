@@ -19,6 +19,7 @@
  * 不做什么：不改已有非空 industry（自由文本原样保留）；不从域名 TLD 猜国家；不认识的值
  * 只进报告，不落库。
  */
+import { isIso3166Alpha2 } from '../common/iso3166';
 import { cpvSubtreePrefix } from './product-taxonomy-scope';
 import { ISIC_SEED, type IsicNode } from './isic-seed';
 import { lookupCountryIso } from './vocab';
@@ -45,18 +46,6 @@ const ISO3_TO_ISO2: Readonly<Record<string, string>> = Object.freeze({
   TUR: 'TR',
   AUS: 'AU',
 });
-
-/**
- * 认识的 alpha-2 码集合：词表国家的值 + 常见贸易国。`normalizeCountryIso`（判定链）把任意
- * 两字母大写直接当 ISO——回填侧更保守：只有认识的码才接受，避免把垃圾两字母值固化成国家。
- */
-const KNOWN_ISO2: ReadonlySet<string> = new Set([
-  ...Object.values(ISO3_TO_ISO2),
-  'SE', 'DK', 'FI', 'NO', 'BE', 'LU', 'CZ', 'SK', 'HU', 'RO', 'BG', 'GR', 'PT', 'IE',
-  'CY', 'MT', 'EE', 'LV', 'LT', 'SI', 'HR', 'RS', 'TR', 'UA', 'CA', 'MX', 'BR', 'AU', 'NZ', 'KR',
-  'SG', 'IL', 'AE', 'SA', 'ZA', 'EG', 'MA', 'TN', 'VN', 'TH', 'MY', 'ID', 'PH', 'PK',
-  'BD', 'LK', 'TW', 'HK', 'MO', 'AR', 'CL', 'CO', 'PE',
-]);
 
 const EXPLICIT_COUNTRY_TEXT_MAP: Readonly<Record<string, string>> = Object.freeze({
   'hong kong': 'HK',
@@ -147,7 +136,7 @@ export function normalizeCountryValue(raw: unknown): string | null {
   if (mapped) return mapped;
   if (/^[A-Za-z]{2}$/u.test(trimmed)) {
     const code = trimmed.toUpperCase();
-    return KNOWN_ISO2.has(code) ? code : null;
+    return isIso3166Alpha2(code) ? code : null;
   }
   if (/^[A-Za-z]{3}$/u.test(trimmed)) {
     return ISO3_TO_ISO2[trimmed.toUpperCase()] ?? null;

@@ -31,6 +31,35 @@ function checkRuntimeWrites(path, text) {
     if (ts.isPropertyAccessExpression(node)) return node.name.text;
     if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
   }
+  // Resolve local aliases by lexical binding, so a shadowed name in another
+  // function cannot turn a normal update into an outbox violation.
+  let checker;
+  function isOutbox(node, seen = new Set()) {
+    if (!node || seen.has(node)) return false;
+    seen.add(node);
+    if (member(node) === 'outboxEvent') return true;
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) {
+      return isOutbox(node.expression, seen);
+    }
+    if (!ts.isIdentifier(node)) return false;
+    checker ??= ts.createProgram([path], { noLib: true, noResolve: true }, {
+      ...ts.createCompilerHost({}), getSourceFile: name => name === path ? ast : undefined,
+    }).getTypeChecker();
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!decl) return false;
+    if (ts.isBindingElement(decl)) return (decl.propertyName ?? decl.name).text === 'outboxEvent';
+    return ts.isVariableDeclaration(decl) && isOutbox(decl.initializer, seen);
+  }
+  function checkSql(node) {
+    if (!node || !(ts.isStringLiteralLike(node) || ts.isTemplateExpression(node))) return;
+    const sql = ts.isTemplateExpression(node)
+      ? node.head.text + node.templateSpans.map(span => '?' + span.literal.text).join('')
+      : node.text;
+    for (const match of sql.replaceAll('"', '').matchAll(/\bUPDATE\s+(?:ONLY\s+)?(?:public\s*\.\s*)?outbox_event\b[^;]*?\bSET\s+([^;]+)/gi)) {
+      const assignments = match[1].split(/\b(?:WHERE|FROM|RETURNING)\b/i, 1)[0];
+      if (/\bpayload\s*=/i.test(assignments)) fail(path, 'Recorded outbox payload must not be overwritten');
+    }
+  }
   function visit(node) {
     if (acquisition && ts.isIdentifier(node) && retired.test(node.text)) {
       fail(path, 'Retired acquisition budget dependency: ' + node.text);
@@ -38,7 +67,7 @@ function checkRuntimeWrites(path, text) {
     if (ts.isCallExpression(node)) {
       const method = member(node.expression);
       if (['update', 'updateMany', 'updateManyAndReturn', 'upsert'].includes(method) &&
-          member(node.expression.expression) === 'outboxEvent') {
+          isOutbox(node.expression.expression)) {
         const arg = node.arguments[0];
         const key = method === 'upsert' ? 'update' : 'data';
         const obj = arg && ts.isObjectLiteralExpression(arg) && !arg.properties.some(ts.isSpreadAssignment)
@@ -49,9 +78,9 @@ function checkRuntimeWrites(path, text) {
         }
       }
     }
-    if (ts.isTaggedTemplateExpression(node) &&
-        /\bUPDATE\s+(?:public\.)?outbox_event\b[^;]*\bpayload\s*=/i.test(node.template.getText(ast))) {
-      fail(path, 'Recorded outbox payload must not be overwritten');
+    if (ts.isTaggedTemplateExpression(node)) checkSql(node.template);
+    if (ts.isCallExpression(node) && ['$executeRawUnsafe', '$queryRawUnsafe'].includes(member(node.expression))) {
+      checkSql(node.arguments[0]);
     }
     ts.forEachChild(node, visit);
   }

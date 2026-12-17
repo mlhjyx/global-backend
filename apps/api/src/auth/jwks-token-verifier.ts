@@ -1,3 +1,4 @@
+import { COMMUNICATION_ROLE } from './communication-identity';
 import { parseAssignedImageReview } from './image-contact-review';
 import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
@@ -173,6 +174,19 @@ export class JwksTokenVerifier extends TokenVerifier {
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const tokenId = typeof payload.jti === 'string' && /^[0-9a-f-]{36}$/iu.test(payload.jti) ? payload.jti : undefined;
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
+      if (roles.includes(COMMUNICATION_ROLE) || payload.service_kind === 'communication') {
+        const { iat, exp } = payload;
+        const now = Math.floor(Date.now() / 1000);
+        if (signingAlgorithm !== 'RS256' || roles.length !== 1 || roles[0] !== COMMUNICATION_ROLE ||
+            payload.service_kind !== 'communication' || payload.imageContactReview !== undefined ||
+            claim !== undefined || !tokenId || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(userId) ||
+            typeof iat !== 'number' || typeof exp !== 'number' ||
+            !Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
+            iat > now + this.clockSkewS || exp <= now || exp <= iat || exp - iat > 60) {
+          throw new Error('invalid communication identity');
+        }
+        return { userId, workspaceId, roles, tokenId };
+      }
       if (payload.imageContactReview !== undefined) {
         const { iat, exp } = payload;
         const now = Math.floor(Date.now() / 1000);

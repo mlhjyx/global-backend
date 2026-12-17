@@ -16,6 +16,8 @@
 // Wiring the engine's weekly-report service to these metric implementations
 // still depends on the measurement API (ch01 PR-03/04) and stays out of this
 // script on purpose.
+import { utcDate } from "./lib/utc-date.mjs";
+import { HIDDEN_SAMPLE, hideSample, sampleNote } from "./lib/sample-display.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -28,9 +30,11 @@ function percent(value, digits = 1) {
   return value === null || value === undefined ? "—" : `${(value * 100).toFixed(digits)}%`;
 }
 
-function interval(ci, formatter = percent) {
-  if (!ci || ci.low === undefined) return "—";
-  return `[${formatter(ci.low)}, ${formatter(ci.high)}]`;
+function interval(row, formatter = percent) {
+  if (sampleNote(row)) return "";
+  const ci = row.ci;
+  if (!ci || ci.low === undefined) return "95% CI —；";
+  return `95% CI [${formatter(ci.low)}, ${formatter(ci.high)}]；`;
 }
 
 function formatDate(date, timeZone) {
@@ -42,13 +46,6 @@ function formatDate(date, timeZone) {
   return `${fields.year}-${fields.month}-${fields.day}`;
 }
 
-// Apply dictionary §1.6 only to rendered observations. Keep counts without a
-// denominator and explicit NO_DENOMINATOR / SKIPPED outcomes distinct.
-const HIDDEN_SAMPLE = "样本不足（n<10，不展示）";
-const hideSample = (row) => row.denominator > 0 && row.denominator < 10;
-const sampleNote = (row) => row.denominator >= 10 && row.denominator < 30 ? "（样本不足 n<30）" : "";
-
-/** ISO week label (e.g. 2026-W45) for a date. */
 export function isoWeekLabel(date = new Date()) {
   const target = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
   const day = target.getUTCDay() || 7;
@@ -67,8 +64,15 @@ export function indexObservations(snapshots) {
   const byMetric = new Map();
   const groups = [];
   for (const snapshot of snapshots) {
-    const rows = snapshot.observations ?? [];
-    groups.push(snapshot);
+    // Older snapshots may contain both failed and successful rows for one metric.
+    const failed = new Set((snapshot.failed ?? []).map((row) => row.metricId));
+    const rows = (snapshot.observations ?? []).filter((row) => !failed.has(row.metricId));
+    groups.push({
+      ...snapshot,
+      observations: rows,
+      skipped: (snapshot.skipped ?? []).filter((row) => !failed.has(row.metricId)),
+      emailDiagnostics: failed.has("T2-002") ? [] : snapshot.emailDiagnostics,
+    });
     for (const row of rows) {
       const list = byMetric.get(row.metricId) ?? [];
       list.push(row);
@@ -126,14 +130,7 @@ function plusBreakdown(rows, total) {
 // UTC data windows and the local publication date are separate. Missing or
 // conflicting observation dates cannot be replaced with the rendering time.
 function observationDate(row) {
-  const value = row.window?.asOf ?? row.window?.end;
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T.+(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) return null;
-  const parsed = new Date(value);
-  if (!Number.isFinite(parsed.getTime())) return null;
-  const day = value.slice(0, 10);
-  const midnight = new Date(`${day}T00:00:00Z`);
-  if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(day)) return null;
-  return parsed.toISOString().slice(0, 10);
+  return utcDate(row.window?.asOf ?? row.window?.end)?.toISOString().slice(0, 10) ?? null;
 }
 
 function strictDisclosure(row, validInterval) {
@@ -182,7 +179,10 @@ function replyRateLine(index) {
   if (hasWindow) {
     if (!windows.every((w) => w && w.start === a.window?.start && w.end === a.window?.end &&
         (w.type === undefined || w.type === "rolling") && (w.days === undefined || w.days === 30))) return unknown;
-    const duration = Date.parse(a.window.end) - Date.parse(a.window.start);
+    const start = utcDate(a.window.start);
+    const end = utcDate(a.window.end);
+    if (!start || !end) return unknown;
+    const duration = end.getTime() - start.getTime();
     // Accept a half-open interval or the engine's inclusive day-end timestamp.
     const thirtyDays = 30 * 86_400_000;
     if (duration !== thirtyDays && duration !== thirtyDays - 1) return unknown;
@@ -202,7 +202,7 @@ function replyRateLine(index) {
   const statement = formatReplyStatement(pair);
   if (!validateReplyStatement(statement).ok) return unknown;
   const note = hasWindow ? "" : "（未提供归因窗口，仅供内部核对）";
-  return `- ${statement}${sampleNote(a) || sampleNote(b)}${note}`;
+  return `- ${statement}${note}`;
 }
 
 function actionReviewLine(index, plus) {
@@ -239,10 +239,12 @@ function topBy(rows, pick, direction = "desc", count = 3) {
 export function buildReport({ observations, skipped = [], kind = "weekly", period, generatedAt = null }) {
   const timestamp = generatedAt ?? utcStamp();
   const displayTimeZone = kind === "weekly" ? "Europe/Berlin" : "UTC";
-  const reportDate = formatDate(new Date(timestamp), displayTimeZone);
+  const instant = utcDate(timestamp);
+  if (!instant) throw new Error("Invalid report timestamp or missing timezone");
+  const reportDate = formatDate(instant, displayTimeZone);
   const index = observations instanceof Map ? observations : indexObservations(observations);
   const dates = new Set([...index.values()].flatMap((rows) => rows.map(observationDate)));
-  const dataDate = dates.size === 0 ? reportDate : dates.size === 1 ? [...dates][0] : null;
+  const dataDate = dates.size === 1 ? [...dates][0] : null;
   const periodDate = dataDate ?? reportDate;
   const linesFor = (metricId) => index.get(metricId) ?? [];
   const sections = [];
@@ -282,10 +284,10 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
       const ciText = validInterval
         ? `[${(strict.ci.low * k).toFixed(1)}, ${(strict.ci.high * k).toFixed(1)}]`
         : "—";
-      const disclosure = strictDisclosure(strict, validInterval);
+      const disclosure = strictDisclosure(strict, validInterval && !sampleNote(strict));
       vricDisclosureStatus = disclosure.status;
       northStar.push(
-        `- VRIC_1000_STRICT（每千家公司人数密度）= ${(strict.value * k).toFixed(1)}（95% CI ${ciText}；分子 ${strict.numerator} 人 / 账户 ${strict.denominator} 家；metric v${strict.metricVersion}）${sampleNote(strict)}。${disclosure.text}。`,
+        `- VRIC_1000_STRICT（每千家公司人数密度）= ${(strict.value * k).toFixed(1)}（${sampleNote(strict) ? "" : `95% CI ${ciText}；`}分子 ${strict.numerator} 人 / 账户 ${strict.denominator} 家；metric v${strict.metricVersion}）${sampleNote(strict)}。${disclosure.text}。`,
       );
     }
   } else {
@@ -319,7 +321,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
         ? "- 覆盖公司比例 STRICT（T0-003）：无分母"
         : hideSample(strictCov)
           ? `- 覆盖公司比例 STRICT（T0-003）：${HIDDEN_SAMPLE}`
-          : `- 覆盖公司比例 STRICT（T0-003）= ${percent(strictCov.value)}（95% CI ${interval(strictCov.ci)}；覆盖 ${strictCov.numerator} 家 / 匹配 ${strictCov.denominator} 家；metric v${strictCov.metricVersion}）${sampleNote(strictCov)}`,
+          : `- 覆盖公司比例 STRICT（T0-003）= ${percent(strictCov.value)}（${interval(strictCov)}覆盖 ${strictCov.numerator} 家 / 匹配 ${strictCov.denominator} 家；metric v${strictCov.metricVersion}）${sampleNote(strictCov)}`,
     );
   }
   if (plusCov) {
@@ -328,7 +330,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
         ? "- 覆盖公司比例 PLUS（T0-004）：无分母"
         : hideSample(plusCov)
           ? `- 覆盖公司比例 PLUS（T0-004）：${HIDDEN_SAMPLE}`
-          : `- 覆盖公司比例 PLUS（T0-004）= ${percent(plusCov.value)}（95% CI ${interval(plusCov.ci)}；覆盖 ${plusCov.numerator} 家 / 匹配 ${plusCov.denominator} 家；metric v${plusCov.metricVersion}）${sampleNote(plusCov)}`,
+          : `- 覆盖公司比例 PLUS（T0-004）= ${percent(plusCov.value)}（${interval(plusCov)}覆盖 ${plusCov.numerator} 家 / 匹配 ${plusCov.denominator} 家；metric v${plusCov.metricVersion}）${sampleNote(plusCov)}`,
     );
   }
   if (validPoints) {
@@ -348,8 +350,14 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
 
   // 3. Reachability
   const reachability = [];
-  const skippedById = new Map(skipped.map((row) => [row.metricId, row]));
   const inputs = groupsByIndex.get(index) ?? [];
+  const failedMetricIds = new Set(
+    inputs.flatMap((input) => (input.failed ?? []).map((row) => row.metricId)),
+  );
+  const effectiveSkipped = skipped.filter(
+    (row) => !failedMetricIds.has(row.metricId) || linesFor(row.metricId).length > 0,
+  );
+  const skippedById = new Map(effectiveSkipped.map((row) => [row.metricId, row]));
   const mixedScopes = new Set(inputs.filter((input) =>
     input.observations?.some((row) => row.metricVersion === 2 && /^T2-00[1234578]$/.test(row.metricId)) ||
     input.emailDiagnostics?.length).map((input) => input.workspace ?? "ALL")).size > 1;
@@ -383,7 +391,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
       } else if (hideSample(row)) {
         reachability.push(`${prefix}：${HIDDEN_SAMPLE}`);
       } else {
-        reachability.push(`${prefix} = ${scale(row.value)}（95% CI ${interval(row.ci, scale)}；${row.numerator}/${row.denominator}${sampleNote(row)}）`);
+        reachability.push(`${prefix} = ${scale(row.value)}（${interval(row, scale)}${row.numerator}/${row.denominator}${sampleNote(row)}）`);
       }
     }
   };
@@ -406,7 +414,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
     reachability.push(...diagnostics);
   }
   const reachedIds = new Set(["T2-001", "T2-002", "T2-003", "T2-004", "T2-005", "T2-007", "T2-008"]);
-  for (const row of skipped) {
+  for (const row of effectiveSkipped) {
     if (!reachedIds.has(row.metricId)) {
       reachability.push(`- ${row.metricId}：不可测（${row.reason}：${row.detail}）`);
     }
@@ -505,6 +513,15 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
     lines: ["- （人工填写：本周阻塞、下期动作、需要产品负责人决策的事项）"],
   });
 
+  const failures = inputs.flatMap((input) => input.failed ?? []);
+  if (failures.length) {
+    sections.push({
+      title: "单项计算失败",
+      lines: failures.map((row) =>
+        `- 计算失败：${row.metricId} v${row.metricVersion}（${row.failedAt ?? "时间未知"}），已排除该快照中此指标的观测。`),
+    });
+  }
+
   return {
     schemaVersion: REPORT_VERSION,
     kind,
@@ -580,7 +597,10 @@ function main() {
   }
   const snapshots = snapshotPaths.map((path) => JSON.parse(readFileSync(path, "utf8")));
   const observations = indexObservations(snapshots);
-  const skipped = snapshots.flatMap((snapshot) => snapshot.skipped ?? []);
+  const skipped = snapshots.flatMap((snapshot) => {
+    const failed = new Set((snapshot.failed ?? []).map((row) => row.metricId));
+    return (snapshot.skipped ?? []).filter((row) => !failed.has(row.metricId));
+  });
   const report = buildReport({
     observations,
     skipped,

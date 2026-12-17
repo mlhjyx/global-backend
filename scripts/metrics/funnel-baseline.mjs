@@ -397,7 +397,7 @@ function renderMarkdown(data) {
   out.push("1. 「有邮箱」= 存在任一 `contact_point.type='email'`（任意状态）；「邮箱 VALID」= `status='VALID'`。两者分母不同，见字典 §1.2。");
   out.push("2. 技术 PLUS 使用 `phone_type` 核对线路，联系点状态盘点与独立点数沿用各自口径。");
   out.push("3. 来源归因走 `identity_link → raw_source_record.provider_key`；当前每公司恰 1 个 provider，未挂接的公司记 `(unattributed)`。");
-  out.push("4. 国家归一在本脚本内完成；入库归一属 P2 数据治理。");
+  out.push("4. 国家分层合并已知德法别名。格式异常计数只检查两位大写字母，不验证 ISO 登记或改写原值。");
   out.push("5. 单时点快照，数字会漂移；对外引用必须重跑并注明日期。");
   out.push("");
   if (data.showSql) {

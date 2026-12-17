@@ -1,6 +1,7 @@
 import { isScopeUuid } from '../execution-limits/task-call-scope';
 import { reviewImageContact } from './image-contact-review';
 import { assertCurrentIcpProducts } from '../icp/live-product-scope';
+import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets } from './plan-market-scope';
 import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
 import { readCanonicalContactMethods } from './published-number-detail';
 import { claimPublishedNumber, type PublishedNumberTarget } from './published-number-claim';
@@ -31,19 +32,16 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { DiscoveryProviderRegistry } from './provider.registry';
-import { persistDiscoveredContacts } from './contact-persist';
 import { discoverContactsCore } from './contact-discovery-core';
 import { createRunPersonContactModelBudget } from './page-person-contact-model-extractor';
 import { EmailGuesser, GuessResult } from './email-guesser';
 import { persistGuessedEmail, readbackGuessedEmail } from './email-guess-persist';
 import {
-  assertContactDiscoveryAdapterFanout,
-  assertContactDiscoveryResultBound,
   assertEmailGuessContactBound,
   assertEmailProbeBound,
   buildGuessTargets,
 } from './email-guess-targets';
-import { EmailVerdict, EmailVerifyContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
+import { EmailVerdict, EmailVerifyContext, LawfulBasis } from './provider-contract';
 import { cleanEmail } from '../acquisition/clean';
 import { evaluateEmailGate, isValidLawfulBasis, resolveEmailVerificationPolicy, stampLawfulBasis,
 } from './compliance/email-verification-gate';
@@ -68,7 +66,7 @@ import {
   recordContactPointVerificationEvent,
 } from './contact-point-verification-event';
 import { setEmailPointState } from './contact-point-writer';
-import { companyMayUseExternalProcessing, contactMayUseExternalProcessing } from './company-suppression-gate';
+import { contactMayUseExternalProcessing } from './company-suppression-gate';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import { TemporalClient } from '../temporal/temporal.client';
 import { DISCOVERY_STREAMING_WORKFLOW } from '../temporal/understanding.constants';
@@ -87,7 +85,6 @@ import {
 } from '../execution-limits/operation-identity';
 import {
   ExecutionControlError,
-  isExecutionControlError,
 } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
@@ -159,6 +156,8 @@ export class DiscoveryService {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
       }
       await assertCurrentIcpProducts(tx, ctx.workspaceId, activeIcp);
+      await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, activeIcp);
+      await assertCurrentPlanMarkets(tx, ctx.workspaceId, activeIcp.companyId, plan);
       // E-179 / E-260：预览与假设阶段放开后，真正执行寻源前仍强制校验至少有 1 条有效已核准事实。
       const approvedClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, activeIcp.companyId, {}, 'icp');
       if (approvedClaims.claims.length === 0) {
