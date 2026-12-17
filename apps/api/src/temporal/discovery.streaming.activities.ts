@@ -236,8 +236,8 @@ export function createStreamingDiscoveryActivities(deps: {
     });
     return allowed && !isCurrentActivityCancelled() && context.expiresAtMs > Date.now();
   };
-  const requireActive = async (context: DiscoveryExecutionContext, companyId?: string) => {
-    if (!await mayContinue(context, companyId)) {
+  const requireActive = async (context: DiscoveryExecutionContext) => {
+    if (!await mayContinue(context)) {
       throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
     }
   };
@@ -1127,7 +1127,7 @@ export function createStreamingDiscoveryActivities(deps: {
           process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS, policy?.config,
         );
         if (!completedContacts && lawfulBasis) {
-          await withStreamingL2CompanyScope(
+          const result = await withStreamingL2CompanyScope(
             { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId },
             async () => {
               const stamped = stampLawfulBasis(lawfulBasis, 'streaming-worker', new Date().toISOString());
@@ -1138,7 +1138,12 @@ export function createStreamingDiscoveryActivities(deps: {
               });
               const previous = await deps.prisma.withWorkspace(args.workspaceId, tx =>
                 readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId));
-              if (!previous) await requireActive(context, args.companyId);
+              if (!previous && !await mayContinue(context, args.companyId)) {
+                // A single company may have been suppressed since the initial check.
+                // Only a run-wide stop should cancel the other L2 companies.
+                await requireActive(context);
+                return 'suppressed' as const;
+              }
               const discovered = previous ? { writeDelta: previous } : await discoverRunContactsCore(
                 { prisma: deps.prisma, providers: deps.providers },
                 {
@@ -1182,6 +1187,7 @@ export function createStreamingDiscoveryActivities(deps: {
               }
             },
           );
+          if (result === 'suppressed') return { companyId: args.companyId, contactsCreated: 0 };
         }
 
         const committedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {

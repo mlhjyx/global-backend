@@ -1,0 +1,207 @@
+{
+  "DE": [
+    "德国",
+    "DEUTSCHLAND",
+    "GERMANY",
+    "DEU"
+  ],
+  "FR": [
+    "法国",
+    "FRANCE",
+    "FRA"
+  ],
+  "US": [
+    "美国",
+    "UNITED STATES",
+    "UNITED STATES OF AMERICA",
+    "USA"
+  ],
+  "CN": [
+    "中国",
+    "CHINA",
+    "CHN"
+  ],
+  "GB": [
+    "英国",
+    "UNITED KINGDOM",
+    "UK",
+    "GREAT BRITAIN",
+    "GBR"
+  ],
+  "IT": [
+    "意大利",
+    "ITALY",
+    "ITALIA",
+    "ITA"
+  ],
+  "ES": [
+    "西班牙",
+    "SPAIN",
+    "ESPAÑA",
+    "ESPANA",
+    "ESP"
+  ],
+  "NL": [
+    "荷兰",
+    "NETHERLANDS",
+    "NEDERLAND",
+    "HOLLAND",
+    "NLD"
+  ],
+  "CH": [
+    "瑞士",
+    "SWITZERLAND",
+    "SCHWEIZ",
+    "SUISSE",
+    "SVIZZERA",
+    "CHE"
+  ],
+  "AT": [
+    "奥地利",
+    "AUSTRIA",
+    "ÖSTERREICH",
+    "OESTERREICH",
+    "AUT"
+  ],
+  "BE": [
+    "比利时",
+    "BELGIUM",
+    "BELGIË",
+    "BELGIQUE",
+    "BEL"
+  ],
+  "PL": [
+    "波兰",
+    "POLAND",
+    "POLSKA",
+    "POL"
+  ],
+  "SE": [
+    "瑞典",
+    "SWEDEN",
+    "SVERIGE",
+    "SWE"
+  ],
+  "NO": [
+    "挪威",
+    "NORWAY",
+    "NORGE",
+    "NOR"
+  ],
+  "DK": [
+    "丹麦",
+    "DENMARK",
+    "DANMARK",
+    "DNK"
+  ],
+  "FI": [
+    "芬兰",
+    "FINLAND",
+    "SUOMI",
+    "FIN"
+  ],
+  "CZ": [
+    "捷克",
+    "CZECHIA",
+    "CZECH REPUBLIC",
+    "CZE"
+  ],
+  "IE": [
+    "爱尔兰",
+    "IRELAND",
+    "IRL"
+  ],
+  "PT": [
+    "葡萄牙",
+    "PORTUGAL",
+    "PRT"
+  ],
+  "JP": [
+    "日本",
+    "JAPAN",
+    "JPN"
+  ],
+  "KR": [
+    "韩国",
+    "SOUTH KOREA",
+    "KOREA",
+    "KOR"
+  ],
+  "CA": [
+    "加拿大",
+    "CANADA",
+    "CAN"
+  ],
+  "AU": [
+    "澳大利亚",
+    "AUSTRALIA",
+    "AUS"
+  ],
+  "NZ": [
+    "新西兰",
+    "NEW ZEALAND",
+    "NZL"
+  ],
+  "BR": [
+    "巴西",
+    "BRAZIL",
+    "BRASIL",
+    "BRA"
+  ],
+  "MX": [
+    "墨西哥",
+    "MEXICO",
+    "MÉXICO",
+    "MEX"
+  ],
+  "SG": [
+    "新加坡",
+    "SINGAPORE",
+    "SGP"
+  ],
+  "IN": [
+    "印度",
+    "INDIA",
+    "IND"
+  ],
+  "AE": [
+    "阿联酋",
+    "阿拉伯联合酋长国",
+    "UAE",
+    "UNITED ARAB EMIRATES",
+    "ARE"
+  ],
+  "SA": [
+    "沙特",
+    "沙特阿拉伯",
+    "SAUDI ARABIA",
+    "SAU"
+  ],
+  "ZA": [
+    "南非",
+    "SOUTH AFRICA",
+    "ZAF"
+  ],
+  "TR": [
+    "土耳其",
+    "TURKEY",
+    "TÜRKIYE",
+    "TURKIYE",
+    "TUR"
+  ],
+  "HU": [
+    "匈牙利",
+    "HUNGARY",
+    "HUN"
+  ],
+  "RO": [
+    "罗马尼亚",
+    "ROMANIA",
+    "ROU"
+  ],
+  "GR": [
+    "希腊",
+    "GREECE",
+    "GRC"
+  ]
+}

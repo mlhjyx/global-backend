@@ -36,6 +36,18 @@ function checkCommitmentAccess({ workspaceId }: Identity, req: CommunicationRequ
   }
 }
 
+function validateEngineResult(req: CommunicationRequest, raw: unknown): Record<string, unknown> {
+  const result = parseCommunicationResult(req, raw);
+  if (
+    (req.task === 'communication.mail_reply' || req.task === 'communication.whatsapp_suggest') &&
+    req.input.targetLanguage !== undefined &&
+    result.kind === 'needs_language'
+  ) {
+    throw new Error('OUTPUT_INVALID');
+  }
+  return result;
+}
+
 type Reply = { requestId: string; taskVersion: '1' } & (
   { result: Record<string, unknown> } | { status: 'running' }
 );
@@ -151,7 +163,7 @@ export class CommunicationService implements OnModuleInit, OnModuleDestroy {
         return {
           requestId,
           taskVersion,
-          result: parseCommunicationResult(req, openResult(key, hmac, previous.ciphertext)),
+          result: validateEngineResult(req, openResult(key, hmac, previous.ciphertext)),
         };
       } catch {
         return fail(409, 'OUTCOME_UNKNOWN');
@@ -179,9 +191,21 @@ export class CommunicationService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(timer);
     }
 
+    try {
+      checkCommitmentAccess(identity, req);
+      receiptKey(identity);
+    } catch (error) {
+      try {
+        await this.receipts.finish(workspaceId, requestId, hmac, 'OUTCOME_UNKNOWN');
+      } catch {
+        // Best-effort release of reserved slot without persisting ciphertext after mid-flight revocation.
+      }
+      throw error;
+    }
+
     let result: Record<string, unknown>;
     try {
-      result = parseCommunicationResult(req, raw);
+      result = validateEngineResult(req, raw);
     } catch {
       await this.receipts.finish(workspaceId, requestId, hmac, 'OUTPUT_INVALID');
       return fail(422, 'OUTPUT_INVALID');

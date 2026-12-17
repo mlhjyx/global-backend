@@ -20,6 +20,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
+import { normalizeCountryCode } from "./lib/metric-filters.mjs";
 import { createRng, poisson, quantile } from "./lib/prng.mjs";
 import { parseArgs } from "./lib/psql.mjs";
 
@@ -150,12 +151,9 @@ export function normalizeName(value) {
   return tokens.join(" ");
 }
 
-/** Country hard-ish key: uppercase ISO-2; common aliases folded. */
+/** Country hard-ish key: uppercase ISO-2; shared aliases folded via metric-filters. */
 export function normalizeCountry(value) {
-  if (!value) return "";
-  const text = String(value).trim();
-  if (["德国", "deutschland", "germany"].includes(text.toLowerCase())) return "DE";
-  return /^[a-z]{2}$/i.test(text) ? text.toUpperCase() : text.toUpperCase();
+  return normalizeCountryCode(value);
 }
 
 // ── Probabilistic second stage (Splink-style simplified) ───────────────────
@@ -951,9 +949,16 @@ export function estimateMultiFrame(frames, options = {}) {
     estimates.sort((left, right) => left - right);
     const mean = estimates.reduce((sum, value) => sum + value, 0) / estimates.length;
     const variance = estimates.reduce((sum, value) => sum + (value - mean) ** 2, 0) / estimates.length;
+    const q25 = quantile(estimates, 0.25);
+    const median = quantile(estimates, 0.5);
+    const q75 = quantile(estimates, 0.75);
     bootstrap = {
       reps: estimates.length,
       mean,
+      median,
+      q25,
+      q75,
+      iqr: q75 - q25,
       sd: Math.sqrt(variance),
       ci95: [quantile(estimates, 0.025), quantile(estimates, 0.975)],
     };
@@ -1088,7 +1093,7 @@ function renderMultiMarkdown(result, framePaths) {
     out.push(`N̂ = N_obs + N̂₀ = ${result.counts.observed} + ${result.chosen.fittedZero.toFixed(1)} = ${result.nHat.toFixed(1)}`);
     if (result.bootstrap) {
       out.push(
-        `参数化 bootstrap 95% CI [${result.bootstrap.ci95[0].toFixed(1)}, ${result.bootstrap.ci95[1].toFixed(1)}]（${result.bootstrap.reps} 次）；CV = ${(result.cv * 100).toFixed(1)}%`,
+        `参数化 bootstrap 95% CI [${result.bootstrap.ci95[0].toFixed(1)}, ${result.bootstrap.ci95[1].toFixed(1)}]（${result.bootstrap.reps} 次）；中位数 ${result.bootstrap.median.toFixed(1)}，IQR ${result.bootstrap.iqr.toFixed(1)}；CV = ${(result.cv * 100).toFixed(1)}%`,
       );
     }
     out.push(`覆盖率（N_obs / N̂）= ${(result.coverage * 100).toFixed(1)}%；模型间 N̂ 相对跨度 = ${(result.modelSpread * 100).toFixed(1)}%`);

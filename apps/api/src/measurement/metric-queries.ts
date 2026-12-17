@@ -13,6 +13,7 @@
  */
 import { REPRESENTATIVE_LEAD_SQL } from "../lead/lead-query-hygiene";
 import { Prisma } from "@prisma/client";
+import countryAliases from "./country-aliases.json";
 import type { MetricValueKind } from "./rollup";
 
 export type MetricCiMethod = "wilson" | "bootstrap" | "none";
@@ -48,8 +49,13 @@ const PLUS_PHONE = Prisma.sql`cp.type = 'phone' and cp.status = 'VALID'
 
 const COUNTRY_NORM = Prisma.sql`case
     when c.country is null or btrim(c.country) = '' then 'UNKNOWN'
-    when upper(btrim(c.country)) in ('德国', 'DEUTSCHLAND', 'GERMANY', 'DEU') then 'DE'
-    when upper(btrim(c.country)) in ('法国', 'FRANCE', 'FRA') then 'FR'
+    ${Prisma.join(
+      Object.entries(countryAliases).map(
+        ([code, aliases]) =>
+          Prisma.sql`when upper(btrim(c.country)) in (${Prisma.join(aliases)}) then ${code}::text`,
+      ),
+      " ",
+    )}
     else upper(btrim(c.country))
   end`;
 

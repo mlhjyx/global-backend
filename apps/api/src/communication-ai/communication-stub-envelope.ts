@@ -112,8 +112,15 @@ function optionalString(value: unknown): string | undefined {
 
 function requireTargetLanguage(value: unknown): string {
   const tag = requireNonEmptyString(value);
-  if (tag.trim().toLowerCase() === 'und') invalid();
-  return tag;
+  if (tag !== tag.trim() || tag.length > 64) invalid();
+  let canonical: string | undefined;
+  try {
+    [canonical] = Intl.getCanonicalLocales(tag);
+  } catch {
+    invalid();
+  }
+  if (!canonical || canonical === 'und') invalid();
+  return canonical;
 }
 
 function optionalTargetLanguage(value: unknown): string | null {

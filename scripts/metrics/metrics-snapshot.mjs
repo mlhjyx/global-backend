@@ -759,7 +759,14 @@ export function makeObservation({ metricId, dim, channel = "", numerator, denomi
       value,
       ci:
         values.length > 0
-          ? { low: quantile(values, 0.025), high: quantile(values, 0.975), method: "bootstrap", reps: values.length }
+          ? {
+              low: quantile(values, 0.025),
+              high: quantile(values, 0.975),
+              median: quantile(values, 0.5),
+              iqr: quantile(values, 0.75) - quantile(values, 0.25),
+              method: "bootstrap",
+              reps: values.length,
+            }
           : null,
       status: "OK",
     };
