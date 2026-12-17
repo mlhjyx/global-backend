@@ -1,6 +1,8 @@
 import { isStreamingCancellation } from './streaming-cancellation';
 import {
+  ActivityFailure,
   ApplicationFailure,
+  patched,
   proxyActivities,
   sleep,
 } from '@temporalio/workflow';
@@ -31,6 +33,16 @@ const retryActivities = proxyActivities<
   heartbeatTimeout: '5 minutes',
   retry: { maximumAttempts: 2, initialInterval: '5s', backoffCoefficient: 2 },
 });
+
+// Complete a detached retry with its outstanding count when the database
+// stops the run. Temporal cancellation itself must still propagate.
+function shouldEndRetry(error: unknown): boolean {
+  if (isLeaseExpiredError(error)) return true;
+  const cause = error instanceof ActivityFailure ? error.cause : error;
+  return cause instanceof ApplicationFailure && cause.nonRetryable === true &&
+    (isStreamingCancellation(error) || cause.type === 'DISCOVERY_RUN_LEASE_EXPIRED') &&
+    patched('streaming-retry-stop-result-v1');
+}
 
 function isLeaseExpiredError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -105,21 +117,6 @@ export async function streamingRateLimitRetryWorkflow(
         (item) => item.fetchMethod !== 'skipped' && !item.cooldownFlagged,
       ).length;
 
-      for (const item of batchRes.results) {
-        if (item.verdict !== 'match') continue;
-        try {
-          await retryActivities.enrichStreamingTopKCompany({
-            ...authority,
-            runId: input.runId,
-            icpId: input.icpId,
-            companyId: item.companyId,
-          });
-        } catch (enrichErr) {
-          if (isLeaseExpiredError(enrichErr)) return { recovered, stillDeferred: later.length };
-          if (isStreamingCancellation(enrichErr) || isExecutionControlError(enrichErr)) throw enrichErr;
-        }
-      }
-
       const nextDeferred = batchRes.deferredRateLimits ?? [];
       const merged = new Map<string, StreamingRateLimitDeferredCompany>();
       for (const item of [...later, ...nextDeferred]) {
@@ -130,9 +127,27 @@ export async function streamingRateLimitRetryWorkflow(
           }
         }
       }
+
+      for (const item of batchRes.results) {
+        if (item.verdict !== 'match') continue;
+        try {
+          await retryActivities.enrichStreamingTopKCompany({
+            ...authority,
+            runId: input.runId,
+            icpId: input.icpId,
+            companyId: item.companyId,
+          });
+        } catch (enrichErr) {
+          if (shouldEndRetry(enrichErr)) {
+            return { recovered, stillDeferred: patched('streaming-retry-stop-result-v1') ? merged.size : later.length };
+          }
+          if (isStreamingCancellation(enrichErr) || isExecutionControlError(enrichErr)) throw enrichErr;
+        }
+      }
+
       pending = [...merged.values()].sort((a, b) => a.nextRetryAtMs - b.nextRetryAtMs);
     } catch (error) {
-      if (isLeaseExpiredError(error)) {
+      if (shouldEndRetry(error)) {
         return { recovered, stillDeferred: pending.length };
       }
       if (isStreamingCancellation(error) || isExecutionControlError(error)) {

@@ -282,7 +282,7 @@ T2-002 至 004 v2 按工作空间和只读视图 `measurement_email_identity_v1`
 ## 5. 已知口径限制（必须随报告披露）
 
 1. **本次触达须核对完整回执**。引擎可读队列与企业禁联信号。个人渠道退订、制裁结果有效性及具体用途等仍须以同次动作的执行证据核对。
-2. **国家别名**。2026-11-09 盘点有 DE 846、德国 72。快照和漏斗合并已知德法别名，漏斗另列非空且未用两位大写字母的行数。格式检查不能确认 ISO 注册有效性或所有入口已归一。
+2. **国家别名**。2026-11-09 盘点有 DE 846、德国 72。引擎的 `metric-queries.ts` 和脚本的 `metric-filters.mjs` 共用 `apps/api/src/measurement/country-aliases.json`，在 API 分层、快照、漏斗与 `capture-recapture.mjs` 中合并常见国名与 ISO-3 别名，漏斗另列非空且未用两位大写字母的原始行数。格式检查不能确认 ISO 注册有效性或所有入库入口与历史存量已归一。
 3. **来源归因单一化**：`identity_link` 当前每公司恰 1 个 provider；多源同公司会退化为任意一条。source_unique_contribution 在 P2 帧矩阵接入前只作近似。
 4. **初次盘点时的「已尝试验证」分母极薄**：274 条邮箱中仅 24 条有 `verification_method='pattern_guess'`（非真实验证）、250 条从无验证记录；T2-002/003/004 当时读数不具统计意义（n<30 规则适用）。
 5. **`contact_point.value` 是加密列**：本字典所有读数只用元数据列，不解密、不输出任何地址明文。
@@ -298,7 +298,7 @@ T2-002 至 004 v2 按工作空间和只读视图 `measurement_email_identity_v1`
 - 必须同时报告：每 frame 的 n、两两交集、模型选择、N̂、bootstrap 95% CI、CV、敏感性（去任一 frame 后 N̂ 变化）。
 - **实现（v1.1 起）**：`scripts/metrics/capture-recapture.mjs`
   - 两 frame：确定性键匹配 + Chapman（`--a/--b`）。`m11<5` 不出 N̂；`m11<25` 只报量级。
-  - 三 frame：`--frame A=a.csv --frame B=b.csv --frame C=c.csv` → 键簇捕获矩阵 → 8 个候选 log-linear 模型（独立/单交互×3/双交互×3/饱和）按 G²+2p（AIC）选型，饱和模型因 df=0 不可估而单列；参数化 bootstrap（默认 1,000 次，固定 seed）给 N̂ 的 95% CI；诊断门含两两交集 <5 阻断、<25 警告、模型间跨度 >30% 只报范围。
+  - 三 frame：`--frame A=a.csv --frame B=b.csv --frame C=c.csv` → 键簇捕获矩阵 → 8 个候选 log-linear 模型（独立/单交互×3/双交互×3/饱和）按 G²+2p（AIC）选型，饱和模型因 df=0 不可估而单列；参数化 bootstrap（默认 1,000 次，固定 seed）给 N̂ 的 95% CI、中位数与 IQR；诊断门含两两交集 <5 阻断、<25 警告、模型间跨度 >30% 只报范围。
   - **第二段概率匹配（v1.3 起）**：`--probabilistic` 启用 Splink 式两段式的简化第二段——blocking（姓名首 token+国家 / 邮编前缀+国家）→ 固定权重 Fellegi–Sunter 形状评分（domain/registry 硬键 ±6、name Jaro–Winkler 0–5、国家/城市/邮编 ±），阈值 auto ≥8 / review 4–8 / reject <4；已由确定性硬键合并的对不重复评分；review 队列供人工复核并计 match precision（ch01 要求 ≥95%）。阈值经 `probabilisticThresholds` 可调，EM 训练属后续。
   - **Chao 下界与留一法敏感性（v1.3 起）**：`N̂_chao = D + f1²/(2·f2)` 作异质性保守下界；三 frame 自动输出留一法表（剔除每个 frame 后的 N̂，k=2 子集用 Chapman），跨度 >40% 降置信（ch01 §3.4.7）。
   - 局限：固定权重非 EM；k>3 与 LCMCR 未实现；bootstrap 未覆盖模型选择不确定性——报告必须携带这些限制。

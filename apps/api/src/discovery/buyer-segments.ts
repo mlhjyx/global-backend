@@ -79,14 +79,24 @@ function strictSelectedRoles(attributes: unknown): string[] | undefined {
 
 function profileRoles(attributes: unknown) {
   const strictRoles = strictSelectedRoles(attributes);
-  if (strictRoles !== undefined) return { ...resolveRoles(strictRoles), strict: true };
-  const attrs = attributes as { trade_side?: unknown; buyer_spec?: Record<string, unknown> } | null;
+  if (strictRoles !== undefined) return { ...resolveRoles(strictRoles), strict: true, explicitSelection: true };
+  const attrs = attributes as {
+    trade_side?: unknown;
+    business_model?: unknown;
+    buyer_spec?: Record<string, unknown>;
+  } | null;
   const buyer = attrs?.buyer_spec;
   // A new explicit empty selection means exploration, even if a model inferred a trade side.
-  if (Array.isArray(buyer?.selected_roles)) return { ...resolveRoles(roleValues(buyer.selected_roles)), strict: false };
-  // Historical target_roles mixed in guesses. Use the original trade-side expression instead.
+  if (Array.isArray(buyer?.selected_roles)) {
+    return { ...resolveRoles(roleValues(buyer.selected_roles)), strict: false, explicitSelection: true };
+  }
+  // Historical target_roles mixed in guesses. Use the original trade-side expression instead,
+  // falling back to business_model when trade_side is absent so legacy negated/unknown values
+  // cannot inherit a regex-stamped distributor role silently.
   const inner = roleValues(buyer?.trade_side);
-  return { ...resolveRoles(inner.length ? inner : roleValues(attrs?.trade_side)), strict: false };
+  const top = inner.length ? inner : roleValues(attrs?.trade_side);
+  const legacy = top.length ? top : roleValues(attrs?.business_model);
+  return { ...resolveRoles(legacy), strict: false, explicitSelection: false };
 }
 
 export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
@@ -99,8 +109,6 @@ export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
  * may also select an installer. EPC project delivery uses the integration segment. Solar keeps its own installer and EPC path.
  */
 export const INSTALLATION_CHANNEL_EVIDENCE = '工程安装渠道：本画像的目标产品需要现场安装。官网用第一方原文明确写明供货并安装（或销售）目标品类整机的工程安装公司，属于目标渠道，不要求列出第三方品牌、库存或报价。只写安装、没写供货或销售的，只做维修、保养、升级、应急抢修的，给 weak。以租赁为主、或者目标品类只卖自有品牌整机的，不是目标买家。安装对象必须是确认产品或其直接同义品，用途要一致：同名设备的楼宇暖通或民用版本与工业版本分开判断。本口径优先于画像排除项里对承包商的笼统表述。直接制造同类整机的同行仍按同行排除。';
-
-const INSTALLER_ROLE = /\b(?:installers?|installation|epc|contractors?)\b|安装|工程总包/iu;
 
 // Places role word for installers of the confirmed unit. Only languages with an established trade phrase;
 // other markets keep their current Places terms.
@@ -162,8 +170,7 @@ export function installationChannelEnabled(attributes: unknown): boolean {
   if (!products.length || hasSolarProduct(products) || !segments.includes('product_channel')) return false;
   if (strict) return roles.includes('installer');
   if (attrs.installation_delivery === 'site_installed_unit') return true;
-  const buyer = attrs.buyer_spec as { selected_roles?: unknown } | undefined;
-  return productTerms(buyer?.selected_roles).some(role => INSTALLER_ROLE.test(role.replace(/[_-]/gu, ' ')));
+  return roles.includes('installer') || roles.includes('epc');
 }
 
 const SEGMENT_TRADE_SIDE: Record<BuyerSegment, string> = {
@@ -303,7 +310,7 @@ function stripRoleFilters(query: PlanQueryShape): PlanQueryShape {
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
 export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
-  const { segments, roles, unresolved, strict } = profileRoles(attributes);
+  const { segments, roles, unresolved, strict, explicitSelection } = profileRoles(attributes);
   const intent = readProductIntent(attributes);
   if (unresolved && queries.length) {
     // Put the explanation on a separate line. The UI folds machine codes into technical details.
@@ -314,7 +321,7 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
   // prepareBuyerScenarioQueries has already scoped these searches and removed conflicting roles.
   const scenario = readBuyerScenarioFromPlan(queries);
   if (scenario || !segments.length || !intent.confirmed_products.length) {
-    const clearStale = !scenario && (unresolved > 0 || strict || roles.length > 0);
+    const clearStale = !scenario && (unresolved > 0 || strict || explicitSelection || roles.length > 0);
     return queries.map((query, index) => {
       const routed = withProductIntent(clearStale ? stripRoleFilters(query) : query, intent);
       if (index || !roles.length) return routed;
@@ -397,8 +404,19 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
       // A segment disables the provider's native solar installer and EPC category grid.
       if (query.filters.source_hint === 'google_places' && hasSolarProduct(intent.confirmed_products) &&
           (role === 'installer' || role === 'epc' || role === 'developer')) delete filters.buyer_segment;
-    } else if (filters.trade_side !== undefined) {
-      const existing = resolveRoles(roleValues(filters.trade_side));
+    } else if (
+      filters.trade_side !== undefined ||
+      filters.business_model !== undefined ||
+      filters.establishment_type !== undefined ||
+      filters.role !== undefined
+    ) {
+      const existingValues = [
+        ...roleValues(filters.trade_side),
+        ...roleValues(filters.business_model),
+        ...roleValues(filters.establishment_type),
+        ...roleValues(filters.role),
+      ];
+      const existing = resolveRoles(existingValues);
       if (existing.unresolved > 0 || !existing.roles.length || !existing.roles.every(item => roles.includes(item))) {
         for (const key of ['trade_side', 'business_model', 'establishment_type', 'role']) delete filters[key];
       }

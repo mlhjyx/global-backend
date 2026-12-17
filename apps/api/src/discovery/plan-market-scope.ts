@@ -5,22 +5,87 @@ import {
   lockDocumentClaimDependencies,
   type DocumentClaimDependency,
 } from '../claim/document-claim-basis';
+import { registryFrameContract } from '../registry/raw-contract';
+import { EU_EEA_MARKET_CODES, TIER0_COUNTRY_BASELINES } from '../skills/packs/markets/tier0-iso3166-baseline';
 import { channelCatalogTargetCountries } from './channel-catalog-query';
 import { splitTerms } from './icp-to-cpv';
 import { toAlpha2 } from './providers/ted.provider';
-import { COUNTRY_ISO, COUNTRY_QIDS, expandMarketRegions, lookupRegionOsmArea } from './vocab';
+import { stripMarketQualifier } from './search-localization';
+import { COUNTRY_ISO, COUNTRY_QIDS, lookupMarketRegion, lookupRegionOsmArea, normKey } from './vocab';
 
 const SINGLE_MARKET_PROVIDERS: Readonly<Record<string, string>> = Object.freeze({
   openfda: 'US',
   samgov: 'US',
   companies_house_registry: 'GB',
   companies_house: 'GB',
+  inpi_rne: 'FR',
 });
 
 const OSM_SUBDIVISION_COUNTRIES: Readonly<Record<string, string>> = Object.freeze({
   Bayern: 'DE',
   'Baden-Württemberg': 'DE',
 });
+
+function baselineRegionCountries(region: string): readonly string[] {
+  return Object.freeze(
+    TIER0_COUNTRY_BASELINES.filter((tuple) => tuple[3] === region).map((tuple) => tuple[0]),
+  );
+}
+
+const EU_COUNTRIES = baselineRegionCountries('EU');
+const EUROPE_NON_EU_COUNTRIES = baselineRegionCountries('EUROPE_NON_EU');
+const EUROPE_COUNTRIES: readonly string[] = Object.freeze([...EU_COUNTRIES, ...EUROPE_NON_EU_COUNTRIES]);
+const EU_EEA_COUNTRIES: readonly string[] = Object.freeze([...EU_EEA_MARKET_CODES]);
+const NORTH_AMERICA_COUNTRIES = baselineRegionCountries('NORTH_AMERICA');
+const APAC_COUNTRIES = baselineRegionCountries('APAC');
+const MEA_COUNTRIES = baselineRegionCountries('MEA');
+const EMEA_COUNTRIES: readonly string[] = Object.freeze([...EUROPE_COUNTRIES, ...MEA_COUNTRIES]);
+const NORDICS_COUNTRIES: readonly string[] = Object.freeze([...(lookupMarketRegion('nordics') ?? [])]);
+
+/**
+ * 复用仓内既有 Tier0 195 国区域划分与 EU/EEA 集合，补齐地区词与具体国家混写时的闭集映射
+ * （如「欧洲 + 德国」「EU + DE」「北美 + 美国」「亚太 + 新加坡」），不向未知词或否定词放开范围。
+ */
+const MACRO_MARKET_REGIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  eu: EU_COUNTRIES,
+  eu27: EU_COUNTRIES,
+  'eu-27': EU_COUNTRIES,
+  'eu 27': EU_COUNTRIES,
+  'european union': EU_COUNTRIES,
+  欧盟: EU_COUNTRIES,
+  eea: EU_EEA_COUNTRIES,
+  'eu-eea': EU_EEA_COUNTRIES,
+  'european economic area': EU_EEA_COUNTRIES,
+  欧洲经济区: EU_EEA_COUNTRIES,
+  europe_non_eu: EUROPE_NON_EU_COUNTRIES,
+  'non-eu europe': EUROPE_NON_EU_COUNTRIES,
+  非欧盟欧洲: EUROPE_NON_EU_COUNTRIES,
+  europe: EUROPE_COUNTRIES,
+  european: EUROPE_COUNTRIES,
+  欧洲: EUROPE_COUNTRIES,
+  泛欧: EUROPE_COUNTRIES,
+  'north america': NORTH_AMERICA_COUNTRIES,
+  north_america: NORTH_AMERICA_COUNTRIES,
+  'north-america': NORTH_AMERICA_COUNTRIES,
+  'northern america': NORTH_AMERICA_COUNTRIES,
+  北美: NORTH_AMERICA_COUNTRIES,
+  北美洲: NORTH_AMERICA_COUNTRIES,
+  apac: APAC_COUNTRIES,
+  'asia-pacific': APAC_COUNTRIES,
+  'asia pacific': APAC_COUNTRIES,
+  亚太: APAC_COUNTRIES,
+  mea: MEA_COUNTRIES,
+  'middle east & africa': MEA_COUNTRIES,
+  'middle east and africa': MEA_COUNTRIES,
+  中东非: MEA_COUNTRIES,
+  中东与非洲: MEA_COUNTRIES,
+  中东和非洲: MEA_COUNTRIES,
+  emea: EMEA_COUNTRIES,
+  'northern europe': NORDICS_COUNTRIES,
+  'north europe': NORDICS_COUNTRIES,
+});
+
+const STRIP_MARKET_SUFFIX_RE = /(?:(?:市场|地区|区域)$|\s+(?:markets?|regions?)$)/iu;
 
 const QID_TO_ISO2: ReadonlyMap<string, string> = (() => {
   const map = new Map<string, string>();
@@ -32,6 +97,11 @@ const QID_TO_ISO2: ReadonlyMap<string, string> = (() => {
   return map;
 })();
 
+function lookupMacroMarketRegion(term: string): readonly string[] | undefined {
+  const key = normKey(term);
+  return Object.hasOwn(MACRO_MARKET_REGIONS, key) ? MACRO_MARKET_REGIONS[key] : undefined;
+}
+
 function splitMarketTerms(value: unknown): string[] {
   return splitTerms(value)
     .flatMap((term) => term.split(/[，；]/u))
@@ -39,8 +109,23 @@ function splitMarketTerms(value: unknown): string[] {
     .filter(Boolean);
 }
 
+function expandMarketTerm(raw: string): string[] {
+  const stripped = stripMarketQualifier(raw);
+  if (!stripped) return [];
+  const alpha2 = toAlpha2(stripped) ?? stripped;
+  const direct = lookupMarketRegion(alpha2) ?? lookupMacroMarketRegion(alpha2);
+  if (direct) return [...direct];
+  const base = alpha2.replace(STRIP_MARKET_SUFFIX_RE, '').trim();
+  if (base && base !== alpha2) {
+    const fromBase = lookupMarketRegion(base) ?? lookupMacroMarketRegion(base);
+    if (fromBase) return [...fromBase];
+    return [toAlpha2(base) ?? base];
+  }
+  return [alpha2];
+}
+
 function normalizeMarketTerms(value: unknown): string[] {
-  return expandMarketRegions(splitMarketTerms(value).map((term) => toAlpha2(term) ?? term));
+  return splitMarketTerms(value).flatMap(expandMarketTerm);
 }
 
 function jurisdictionCountries(value: unknown): string[] {
@@ -60,7 +145,7 @@ function qidCountries(value: unknown): string[] {
 function osmAreaCountries(terms: readonly string[]): string[] {
   const resolved = terms
     .map((term) => {
-      const area = lookupRegionOsmArea(term);
+      const area = lookupRegionOsmArea(stripMarketQualifier(term));
       if (!area) return undefined;
       return Object.hasOwn(OSM_SUBDIVISION_COUNTRIES, area) ? OSM_SUBDIVISION_COUNTRIES[area] : area;
     })
@@ -68,10 +153,15 @@ function osmAreaCountries(terms: readonly string[]): string[] {
   return resolved.length ? channelCatalogTargetCountries({ country: normalizeMarketTerms(resolved) }) : [];
 }
 
-function providerImpliedCountries(sourceHint: unknown): string[] {
-  if (typeof sourceHint !== 'string') return [];
-  const key = sourceHint.trim().toLowerCase();
-  return Object.hasOwn(SINGLE_MARKET_PROVIDERS, key) ? [SINGLE_MARKET_PROVIDERS[key]!] : [];
+function providerImpliedCountries(filters: Record<string, unknown>): string[] {
+  const codes: string[] = [];
+  if (typeof filters.source_hint === 'string') {
+    const key = filters.source_hint.trim().toLowerCase();
+    if (Object.hasOwn(SINGLE_MARKET_PROVIDERS, key)) codes.push(SINGLE_MARKET_PROVIDERS[key]!);
+  }
+  const contractCountry = registryFrameContract(filters.scheme)?.country;
+  if (contractCountry) codes.push(contractCountry);
+  return codes;
 }
 
 function queryTargetCountries(filters: Record<string, unknown>): Set<string> {
@@ -92,7 +182,7 @@ function queryTargetCountries(filters: Record<string, unknown>): Set<string> {
     ...osmAreaCountries(regionTerms),
     ...jurisdictionCountries(filters.jurisdiction_code),
     ...qidCountries(filters._countryQid),
-    ...providerImpliedCountries(filters.source_hint),
+    ...providerImpliedCountries(filters),
   ]);
 }
 

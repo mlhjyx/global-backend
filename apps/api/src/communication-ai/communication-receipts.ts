@@ -21,7 +21,9 @@ export class CommunicationReceipts {
       });
       if (previous) {
         if (previous.userId !== userId) fail(404, 'NOT_FOUND');
-        if (previous.requestHmac !== requestHmac) fail(409, 'REQUEST_CHANGED');
+        if (previous.requestHmac !== requestHmac || previous.task !== task || previous.taskVersion !== taskVersion) {
+          fail(409, 'REQUEST_CHANGED');
+        }
         return previous;
       }
       const day = utcDay(now);
