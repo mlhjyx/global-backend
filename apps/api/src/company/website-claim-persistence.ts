@@ -99,6 +99,7 @@ type WebsiteAuthority = { workspaceId: string; companyId: string; commandId?: st
 
 const selectClaim = {
   id: true, type: true, statement: true, status: true, confidence: true, originKey: true, factKey: true,
+  verificationProof: true,
   source: { select: { ingestKey: true, type: true, uri: true } },
   evidence: { select: { id: true, sourceUrl: true, snippet: true } },
 } as const satisfies Prisma.ClaimSelect;
@@ -114,6 +115,7 @@ const selectDeepClaim = {
   verifiedBy: true,
   originKey: true,
   factKey: true,
+  verificationProof: true,
   sourceId: true,
   source: { select: { id: true, type: true, uri: true, ingestKey: true } },
   evidence: { select: { id: true, sourceUrl: true, snippet: true } },
@@ -131,19 +133,16 @@ export function exactClaimStatementKey(text: string): string {
 
 const factKey = exactClaimStatementKey;
 
-/**
- * 仅用于「已驳回/撤销事实不复活」的非数字标点规范化键：
- * - 允许大小写、空白、括号/引号以及不紧跟数字的普通语句标点（如句末句号、顿号、中英文逗号）差异；
- * - 严格保留全部数字与数值符号原样：紧跟数字的 `.` `,` `:`（1.250 vs 1250、0,5 vs 5、ISO 9001:2008 vs 2015）
- *   及全部正负/公差/范围符号（- + ± – — ~ /）和单位一律不做归一，避免撤销 20 °C 误挡 -20 °C。
- */
+/** 官网撤销匹配容许句尾与引文排版、独立普通单词首字母差异，保留型号和数值符号。 */
 export function revokedClaimStatementKey(text: string): string {
   return revokedClaimSourceTextKey(text)
-    .toLowerCase()
-    .replace(/["'“”‘’«»《》「」『』【】()（）[\]]/gu, ' ')
-    .replace(/[.,;:!?。，；：！？、](?!\d)/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
+    .replace(/[!！]$/u, '')
+    .replace(/["“](\p{L}(?:[^"“”]*\p{L})?)["”]/gu, '$1')
+    // 混合大小写、短单位、型号中的连字符、数字后的单位均保留原样。
+    .replace(/(?<![\p{L}\p{N}_+./-])[A-Z][a-z]{3,}(?![\p{L}\p{N}_+./-])/gu,
+      (word, offset: number, statement: string) =>
+        /\p{N}\s*°?\s*$/u.test(statement.slice(0, offset)) ? word : word.toLowerCase())
+    .trimEnd();
 }
 
 function normalizeOfferingKey(name: string): string {
@@ -175,12 +174,63 @@ function normalizePageUrlKey(rawUrl: string | null | undefined): string | null {
 }
 
 function revokedWebsiteSourceKey(url: string): string | null {
-  // 同一官网可以从不同子页复抓；共享平台上的不同店铺不能按主机合并。
-  return isSellerMarketplaceStoreUrl(url).isMarketplace ? normalizeWebsiteUrl(url) : websiteAuthority(url);
+  const store = isSellerMarketplaceStoreUrl(url);
+  const authority = websiteAuthority(url);
+  if (!store.isMarketplace || !authority) return authority;
+  if (!store.validStore) return normalizeWebsiteUrl(url);
+
+  const parsed = new URL(url);
+  const host = parsed.hostname.replace(/^www\./u, '');
+  if (host !== '1688.com' && host !== 'alibaba.com') return authority;
+  // 平台公共主机只有显式带店铺标识的路径才按店铺归并。
+  const segments = parsed.pathname.match(host === '1688.com'
+    ? /^\/(winport|company)\/([^/]+)(?:\/|$)/iu
+    : /^\/(company|supplier)\/([^/]+)(?:\/|$)/iu);
+  if (!segments) return normalizeWebsiteUrl(url);
+  const [, section, slug] = segments;
+  return `${authority}/${section.toLowerCase()}/${slug.replace(/\.html?$/iu, '')}`;
 }
 
 function homepageClaim(claim: { source?: { ingestKey: string | null } | null }): boolean {
   return claim.source?.ingestKey?.startsWith(HOME_DRAFT_SOURCE_PREFIX) ?? false;
+}
+
+function websiteRevocationIndex(claims: readonly KnownClaim[]) {
+  const statementsBySource = new Map<string, Set<string>>();
+  const rejectedHomepageQuotes = new Map<string, Set<string>>();
+  for (const claim of claims) {
+    if (claim.status !== 'REVOKED' || claim.source?.type !== 'website') continue;
+    const statement = revokedClaimStatementKey(claim.statement);
+    const proof = claim.verificationProof;
+    const originalType = isPlainRecord(proof) && typeof proof.originalWebsiteType === 'string'
+      ? proof.originalWebsiteType : null;
+    for (const url of [claim.source.uri, ...claim.evidence.map(ev => ev.sourceUrl)]) {
+      const source = url && revokedWebsiteSourceKey(url);
+      if (!source) continue;
+      let statements = statementsBySource.get(source);
+      if (!statements) statementsBySource.set(source, statements = new Set());
+      statements.add(`${claim.type}:${statement}`);
+      if (originalType) statements.add(`${originalType}:${statement}`);
+    }
+    if (!homepageClaim(claim) || claim.confidence !== null) continue;
+    for (const { sourceUrl, snippet } of claim.evidence) {
+      if (!sourceUrl || !snippet) continue;
+      const source = revokedWebsiteSourceKey(sourceUrl);
+      if (!source) continue;
+      const key = `${source}:${normalizePageUrlKey(sourceUrl)}`;
+      let quotes = rejectedHomepageQuotes.get(key);
+      if (!quotes) rejectedHomepageQuotes.set(key, quotes = new Set());
+      quotes.add(revokedClaimSourceTextKey(snippet));
+    }
+  }
+  return (url: string, pageKey = normalizePageUrlKey(url)) => {
+    const source = revokedWebsiteSourceKey(url);
+    const statements = source ? statementsBySource.get(source) : undefined;
+    const quotes = source ? rejectedHomepageQuotes.get(`${source}:${pageKey}`) : undefined;
+    return (fact: ExtractedWebsiteClaim, snippet: string) =>
+      statements?.has(`${fact.type}:${revokedClaimStatementKey(fact.statement)}`) ||
+      quotes?.has(revokedClaimSourceTextKey(snippet));
+  };
 }
 
 function isNonWebsiteProtectedClaim(claim: DeepKnownClaim): boolean {
@@ -325,19 +375,7 @@ export async function persistVersionedWebsiteClaims(
     orderBy: { createdAt: 'asc' },
   });
   const known = existing.filter(claim => claim.status !== 'REVOKED');
-  const revokedBySource = new Map<string, Set<string>>();
-  for (const claim of existing) {
-    if (claim.status !== 'REVOKED' || claim.source?.type !== 'website') continue;
-    const statement = claim.type + ':' + revokedClaimSourceTextKey(claim.statement);
-    const urls = [claim.source.uri, ...claim.evidence.map(ev => ev.sourceUrl)];
-    for (const url of urls) {
-      const source = url && revokedWebsiteSourceKey(url);
-      if (!source) continue;
-      let statements = revokedBySource.get(source);
-      if (!statements) revokedBySource.set(source, statements = new Set());
-      statements.add(statement);
-    }
-  }
+  const revokedForPage = websiteRevocationIndex(existing);
   const rivalClaims = known.filter(claim => (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
     !(homepageClaim(claim) && claim.confidence === null) &&
     !claim.evidence.some(({ id }) => currentEvidence.has(id)));
@@ -362,12 +400,11 @@ export async function persistVersionedWebsiteClaims(
     const where = { companyId_ingestKey: { companyId, ingestKey } };
     if (!options.draft && await tx.knowledgeSource.findUnique({ where, select: { id: true } })) continue;
 
-    const pageSource = revokedWebsiteSourceKey(page.url);
-    const revoked = pageSource ? revokedBySource.get(pageSource) : undefined;
+    const isRevoked = revokedForPage(page.url);
     let sourceId: string | undefined;
     for (const fact of claims) {
-      if (revoked?.has(fact.type + ':' + revokedClaimSourceTextKey(fact.statement))) continue;
       const snippet = fact.evidence.trim();
+      if (isRevoked(fact, snippet)) continue;
       const sameQuote = (claim: KnownClaim) => claim.evidence.some(evidence =>
         evidence.sourceUrl === page.url && evidence.snippet && factKey(evidence.snippet) === factKey(snippet));
       const exact = known.filter(claim => factKey(claim.statement) === factKey(fact.statement));
@@ -788,7 +825,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       select: { id: true, citations: { select: { locator: true } } },
     }),
     tx.claim.findMany({
-      where: { companyId },
+      where: { workspaceId, companyId },
       select: selectDeepClaim,
       orderBy: { createdAt: 'asc' },
     }),
@@ -853,13 +890,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
       .map((claim) => claim.id),
   );
 
-  // 为已撤销事实预建保留数字原样的非数字标点键，防止仅因句末标点或引号变化导致已驳回事实复活。
-  const revokedKeyById = new Map<string, string>();
-  for (const claim of known) {
-    if (claim.status === 'REVOKED') {
-      revokedKeyById.set(claim.id, revokedClaimStatementKey(claim.statement));
-    }
-  }
+  const revokedForPage = websiteRevocationIndex(known);
 
   const activeClaimRank = (claim: DeepKnownClaim): number => {
     if (claim.status === 'APPROVED') return 0;
@@ -869,7 +900,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
 
   // 预匹配阶段（B1-7S 简化为纯原文一致匹配）：
   // - 终稿事实仅按 exactClaimStatementKey（大小写 + 首尾/连续空白，不做数字/单位/符号归一）匹配既有事实；
-  // - 管理员已驳回/撤销的事实按原文一致、保留数字原样的去标点键、或同页同原句三重拦截，绝不复活；
+  // - 深度与首屏按同一站点、类别和原文口径检查撤销，兼容改类前的官网类别和驳回的首页原句；
   // - 其余未命中的未触碰首屏草稿在步骤 4 照常淘汰，终稿新建 NEEDS_REVIEW 并走原有 rivalClaims 冲突检测。
   const preMatchedByPageFact = new Map<string, DeepKnownClaim>();
   const blockedFactKeys = new Set<string>();
@@ -877,41 +908,16 @@ export async function replaceFastWebsiteArtifactsWithDeep(
 
   for (let pi = 0; pi < filteredClaimPages.length; pi += 1) {
     const page = filteredClaimPages[pi];
+    const isRevoked = revokedForPage(page.url, page.urlKey);
     for (let fi = 0; fi < page.claims.length; fi += 1) {
       const fact = page.claims[fi];
       const mapKey = `${pi}:${fi}`;
       const snippet = fact.evidence?.trim() ?? '';
-      if (!snippet) {
+      if (!snippet || isRevoked(fact, snippet)) {
         blockedFactKeys.add(mapKey);
         continue;
       }
       const stmtKey = factKey(fact.statement);
-      const revokedKey = revokedClaimStatementKey(fact.statement);
-      const snippetKey = factKey(snippet);
-      const sameQuote = (claim: DeepKnownClaim) =>
-        claim.evidence.some(
-          (ev) =>
-            (ev.sourceUrl === page.url ||
-              (page.urlKey !== null && normalizePageUrlKey(ev.sourceUrl) === page.urlKey)) &&
-            ev.snippet &&
-            factKey(ev.snippet) === snippetKey,
-        );
-
-      // 管理员已驳回/撤销的事实绝不复活（原文一致、保留数字原样的去标点同文、或同页同原句）。
-      const blockedByRevoked = known.some(
-        (claim) =>
-          claim.status === 'REVOKED' &&
-          (factKey(claim.statement) === stmtKey ||
-            (claim.type === fact.type &&
-              revokedKey.length > 0 &&
-              revokedKeyById.get(claim.id) === revokedKey) ||
-            sameQuote(claim)),
-      );
-      if (blockedByRevoked) {
-        blockedFactKeys.add(mapKey);
-        continue;
-      }
-
       const activeExact = known.filter(
         (claim) =>
           (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&

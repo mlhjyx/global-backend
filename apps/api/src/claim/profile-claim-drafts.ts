@@ -31,9 +31,9 @@ export function normalizeClaimDraftStatement(statement: string): string {
   return statement.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-/** 同源撤销重放只折叠排版。型号、单位、大小写及数值符号保留；数字后的点可能是小数点。 */
+/** 同源撤销重放只折叠排版，保留型号、单位、大小写及数字内部的标点。 */
 export function revokedClaimSourceTextKey(text: string): string {
-  return text.normalize('NFC').trim().replace(/\s+/gu, ' ').replace(/(?<!\p{N})\.$|。$/u, '').trimEnd();
+  return text.normalize('NFC').trim().replace(/\s+/gu, ' ').replace(/[.。]$/u, '').trimEnd();
 }
 
 /** 档案字段 → 草稿规格（纯函数，顺序稳定：产品 → 行业 → 目标市场）。 */

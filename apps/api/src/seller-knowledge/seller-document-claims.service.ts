@@ -557,6 +557,7 @@ export class SellerDocumentClaimsService {
       requestDigest: string;
       provenance?: CreateDocumentClaimDraftProvenance;
     },
+    automatic = false,
   ) {
     const reference = this.parseReference(documentId, input);
     const requestDigest = documentClaimRequestDigest({
@@ -583,6 +584,7 @@ export class SellerDocumentClaimsService {
           input.statement,
           requestDigest,
           input.provenance,
+          automatic,
         ),
       );
     } catch (error) {
@@ -971,7 +973,7 @@ export class SellerDocumentClaimsService {
             ? { additionalChunkSeqs: candidate.additionalSources.map((s) => s.chunkSeq) }
             : {}),
         },
-      });
+      }, opts.automatic);
       if (draft.status === 'REVOKED') { duplicates++; continue; }
       seen.add(key(candidate));
       created.push(draft);
@@ -1154,6 +1156,7 @@ export class SellerDocumentClaimsService {
               pageNumber: spec.pageNumber,
               ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
             },
+            true,
           );
           // 撤销记录不是重解析有效产出，不能触发旧版待审淘汰。
           if (draft.status === 'REVOKED') { duplicates += 1; continue; }
@@ -1345,6 +1348,7 @@ export class SellerDocumentClaimsService {
     statement: string,
     requestDigest: string,
     provenanceHint?: CreateDocumentClaimDraftProvenance,
+    automatic = false,
   ) {
     // Lock order: company -> document -> claim/reference.
     const company = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -1379,7 +1383,7 @@ export class SellerDocumentClaimsService {
     } catch (error) {
       return basisError(error);
     }
-    // 与 revoke 共用文档行锁。originKey 随解析版本和位置变化，撤销则随同文档原文保留。
+    // 与 revoke 共用文档行锁。自动重解析同一原件时，换页、换块和 OCR 引句变化不改变已撤销事实。
     const revoked = await tx.claimDocumentEvidence.findMany({
       where: {
         workspaceId: ctx.workspaceId,
@@ -1388,22 +1392,35 @@ export class SellerDocumentClaimsService {
         claimType: type,
         claim: { status: 'REVOKED', type },
       },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
       select: {
         id: true,
         claimId: true,
         evidenceId: true,
         bindingSha256: true,
+        parseRevision: true,
+        documentContentSha256: true,
         claim: { select: { statement: true, version: true } },
         evidence: { select: { snippet: true } },
       },
     });
-    const statementKey = revokedClaimSourceTextKey(statement);
+    const statementKey = documentFactKey(statement);
     const quoteKey = revokedClaimSourceTextKey(verified.quote);
-    const previous = revoked.find((row) =>
-      row.evidence.snippet !== null &&
-      revokedClaimSourceTextKey(row.claim.statement) === statementKey &&
-      revokedClaimSourceTextKey(row.evidence.snippet) === quoteKey,
-    );
+    const reparseQuoteKey = documentFactKey(verified.quote);
+    const previous = revoked.find((row) => {
+      if (documentFactKey(row.claim.statement) !== statementKey) return false;
+      const snippet = row.evidence.snippet;
+      if (snippet !== null && revokedClaimSourceTextKey(snippet) === quoteKey) return true;
+      if (row.documentContentSha256 !== reference.documentContentHash || row.parseRevision >= reference.parseRevision) {
+        return false;
+      }
+      if (automatic) return true;
+      if (snippet === null || !reparseQuoteKey) return false;
+      // 直接建稿和重算可沿用同一引句或从原引句截取的完整部分。另行选择的新证据仍可送审。
+      const previousQuote = documentFactKey(snippet);
+      const offset = previousQuote.indexOf(reparseQuoteKey);
+      return hasValidQuoteBoundaries(previousQuote, offset, offset + reparseQuoteKey.length);
+    });
     if (previous) {
       return {
         claimId: previous.claimId,
