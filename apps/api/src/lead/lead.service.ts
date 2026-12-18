@@ -24,6 +24,7 @@ import {
 import { buildLeadPackage, type LeadPackage } from './lead-package';
 import { loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
 import { companyChannelEventsEnabled } from './company-channel-delivery';
+import { observedLeadScores } from './scoring';
 import { loadLeadChannelViews } from './lead-channel-views';
 import { annotateContactsWithSuppression } from '../discovery/company-channels';
 import { isMergedContactPlaceholder } from '../discovery/providers/contact-quality-filter';
@@ -216,6 +217,7 @@ export class LeadService {
                 cursor: lead.id,
                 value: {
                   ...lead,
+                  scores: observedLeadScores(lead.scores, lead.scoreDetail),
                   scored: isLeadScored(lead),
                   queueBasis: leadQueueBasis(lead, Array.isArray(decisions) && decisions.length > 0),
                   company: byId.get(lead.canonicalCompanyId) ?? null,
@@ -269,7 +271,7 @@ export class LeadService {
             })),
           }
         : null;
-      return { ...lead, company: companyWithReviewFlags };
+      return { ...lead, scores: observedLeadScores(lead.scores, lead.scoreDetail), company: companyWithReviewFlags };
     });
   }
 
@@ -501,7 +503,8 @@ export class LeadService {
     reason?: string,
     reasonCodeInput?: string | null,
   ) {
-    return this.applyDecision(ctx, leadId, action, reason, reasonCodeInput);
+    const lead = await this.applyDecision(ctx, leadId, action, reason, reasonCodeInput);
+    return { ...lead, scores: observedLeadScores(lead.scores, lead.scoreDetail) };
   }
 
   /** An L2 refresh can only target a previously emitted human acceptance. */
@@ -944,7 +947,7 @@ export class LeadService {
       const updated = await tx.lead.findUnique({ where: { id: leadId } });
       return withQueueBasis(updated ?? lead, action === 'reject');
     });
-    if (result && 'storageRightsDenied' in result && result.storageRightsDenied) {
+    if ('storageRightsDenied' in result) {
       throw new ConflictException({
         error: {
           code: 'STORAGE_RIGHTS_NOT_GRANTED',

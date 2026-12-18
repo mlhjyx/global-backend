@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { evaluationRegion } from '../evaluation/keys';
 import { recordLegacySourceAttribution } from '../evaluation/discovery-source-attribution';
 import { ApplicationFailure } from '@temporalio/activity';
 import { currentRegistryFrameRecordIds } from '../registry/query';
@@ -168,7 +169,8 @@ export async function materializeRawCompanies(
     } else if (raw.providerKey === 'registry_frame' && !currentFrameIds.has(raw.id)) {
       staleRegistryRecords += 1;
       continue;
-    } else if (raw.providerKey === 'directory' || identity.matchRule !== 'identifier_exact') {
+    } else if (raw.providerKey === 'directory' || identity.matchRule !== 'identifier_exact' ||
+        identity.dedupeKey.startsWith('id:registry-id:')) {
       identity = await directoryCompanyIdentity(
         tx, args.workspaceId, { ...subject, attributes: rec.attributes }, raw.providerKey === 'directory',
       );
@@ -233,8 +235,11 @@ export async function materializeRawCompanies(
       (!prior.region || canRefresh('region')));
     const domainBackfilled = (raw.providerKey === 'directory' || identity.dedupeKey.startsWith('directory:')) &&
       prior && !prior.domain && rec.domain;
+    // Normalize the reporting field only. Keep raw evidence and previous identity bindings intact.
+    const storedCountry = typeof resolvedCountry === 'string' && resolvedCountry.trim()
+      ? evaluationRegion(resolvedCountry) : null;
     const countryBackfilled = Boolean(
-      prior && !prior.country && typeof resolvedCountry === 'string',
+      prior && !prior.country && storedCountry !== null,
     );
     const industryBackfilled = Boolean(
       prior && (!prior.industry || canRefresh('industry')) && typeof rec.industry === 'string',
@@ -265,7 +270,7 @@ export async function materializeRawCompanies(
           update: {
             // 后到的源只补缺，不覆盖已有值（冲突留在 field_evidence 里可见）
             ...(domainBackfilled ? { domain: { set: rec.domain } } : {}),
-            ...(countryBackfilled ? { country: { set: resolvedCountry } } : {}),
+            ...(countryBackfilled ? { country: { set: storedCountry } } : {}),
             ...(industryBackfilled ? { industry: { set: rec.industry } } : {}),
             ...(employeeCountBackfilled ? { employeeCount: { set: rec.employeeCount } } : {}),
             ...(revenueUsdBackfilled ? { revenueUsd: { set: rec.revenueUsd } } : {}),
@@ -282,7 +287,7 @@ export async function materializeRawCompanies(
             workspaceId: args.workspaceId,
             name: rec.name,
             domain: rec.domain ?? null,
-            country: resolvedCountry ?? null,
+            country: storedCountry,
             region: rec.region ?? null,
             industry: rec.industry ?? null,
             employeeCount: rec.employeeCount ?? null,

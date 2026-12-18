@@ -11,7 +11,7 @@ import type { DiscoverySourceRef } from './discovery-source-ref';
 
 import { isPrivacyNoticeMailbox } from '../discovery/contact-classifier';
 import { createHash } from 'node:crypto';
-import { clamp01 } from './scoring';
+import { clamp01, observedLeadScores } from './scoring';
 import { leadQueueBasis, type LeadQueueBasis } from './lead-queue-basis';
 import { companyChannelDelivery, companyChannelEventsEnabled } from './company-channel-delivery';
 import type { LeadPackage } from './lead-package';
@@ -63,7 +63,7 @@ interface LeadScoresJson {
   fit?: number;
   role?: number;
   intent?: number;
-  demandProof?: number; // 收口⑤观测维（旧 lead 无此键 → 快照 null）
+  demandProof?: number | null; // 收口⑤观测维（旧 lead 无此键 → 快照 null）
   dataQuality?: number;
   reachability?: number;
   engagement?: number;
@@ -246,7 +246,7 @@ function mapScores(scores: unknown, totalScore: number | null): LeadQualifiedSna
     fit: dim(s?.fit),
     role: dim(s?.role),
     intent: dim(s?.intent),
-    demand_proof: dim(s?.demandProof), // 收口⑤：一等 Signal 需求证据（旧 lead 未重评 → null，如实）
+    demand_proof: dim(s?.demandProof ?? undefined), // 收口⑤：一等 Signal 需求证据（旧 lead 未重评 → null，如实）
     reachability: dim(s?.reachability),
     data_quality: dim(s?.dataQuality),
     engagement: dim(s?.engagement),
@@ -403,7 +403,7 @@ export function buildLeadQualifiedSnapshot(input: LeadQualifiedSnapshotInput): L
       identifiers: extractIdentifiers(company.attributes),
     },
     contact_refs: contactRefs,
-    scores: mapScores(lead.scores, lead.totalScore),
+    scores: mapScores(observedLeadScores(lead.scores, lead.scoreDetail), lead.totalScore),
     fit_verdict: lead.fitVerdict,
     evidence_refs: {
       score_detail_available: lead.scoreDetail != null,

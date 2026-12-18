@@ -12,8 +12,7 @@ import type { Prisma } from '@prisma/client';
  * - 不调用模型、不出网、零预算；可在建档事务内同批执行；
  * - 草稿不带 originKey/factKey —— 带任一键的 Claim 审批会要求 Site bridge
  *   （claim.service.ts CLAIM_BRIDGE_REQUIRED），草稿必须保持空；
- * - 幂等：按归一化 statement 对公司下未撤销（非 REVOKED）的既有 Claim 去重；
- *   REVOKED 不复活（用户明确拒绝过）。
+ * - 幂等：未撤销的既有 Claim 按 statement 去重；同一档案来源、同类别的已撤销事实不复活。
  */
 
 export interface ClaimDraftSpec {
@@ -30,6 +29,11 @@ export interface ProfileClaimDraftInput {
 
 export function normalizeClaimDraftStatement(statement: string): string {
   return statement.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** 同源撤销重放只折叠排版。型号、单位、大小写及数值符号保留；数字后的点可能是小数点。 */
+export function revokedClaimSourceTextKey(text: string): string {
+  return text.normalize('NFC').trim().replace(/\s+/gu, ' ').replace(/(?<!\p{N})\.$|。$/u, '').trimEnd();
 }
 
 /** 档案字段 → 草稿规格（纯函数，顺序稳定：产品 → 行业 → 目标市场）。 */
@@ -83,15 +87,29 @@ export async function synthesizeProfileClaimDrafts(
     return { created: 0, skipped: 0, createdClaimIds: [] };
   }
 
+  const { workspaceId, companyId } = args;
+  const ingestKey = `claim-drafts:${companyId}`;
   const existing = await tx.claim.findMany({
-    where: { companyId: args.companyId, status: { in: ['NEEDS_REVIEW', 'APPROVED'] } },
-    select: { statement: true },
+    where: {
+      workspaceId,
+      companyId,
+      OR: [
+        { status: { in: ['NEEDS_REVIEW', 'APPROVED'] } },
+        { status: 'REVOKED', source: { workspaceId, companyId, type: 'onboarding', ingestKey } },
+      ],
+    },
+    select: { type: true, statement: true, status: true },
   });
-  const seen = new Set(existing.map((row) => normalizeClaimDraftStatement(row.statement)));
+  const seen = new Set<string>();
+  const revoked = new Set<string>();
+  for (const row of existing) {
+    if (row.status === 'REVOKED') revoked.add(row.type + ':' + revokedClaimSourceTextKey(row.statement));
+    else seen.add(normalizeClaimDraftStatement(row.statement));
+  }
   const pending: ClaimDraftSpec[] = [];
   for (const spec of args.specs) {
     const key = normalizeClaimDraftStatement(spec.statement);
-    if (seen.has(key)) continue;
+    if (seen.has(key) || revoked.has(spec.type + ':' + revokedClaimSourceTextKey(spec.statement))) continue;
     seen.add(key);
     pending.push(spec);
   }
@@ -100,9 +118,8 @@ export async function synthesizeProfileClaimDrafts(
     return { created: 0, skipped, createdClaimIds: [] };
   }
 
-  const ingestKey = `claim-drafts:${args.companyId}`;
   let source = await tx.knowledgeSource.findFirst({
-    where: { companyId: args.companyId, ingestKey },
+    where: { workspaceId, companyId, ingestKey },
     select: { id: true },
   });
   if (!source) {

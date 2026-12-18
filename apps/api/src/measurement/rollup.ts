@@ -194,7 +194,7 @@ export function bootstrapRatioInterval(
   numerator: number,
   denominator: number,
   seed: string,
-  reps = 400,
+  reps = 1_000,
   scale = 1,
 ): { low: number; high: number } | null {
   if (

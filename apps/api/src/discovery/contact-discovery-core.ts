@@ -172,6 +172,7 @@ export interface ContactDiscoveryCoreInput {
 export interface L2ContactAttempt {
   attempt: number;
   cancellation?: AbortSignal;
+  runWorkAllowed?: () => Promise<boolean>;
 }
 
 interface ContactSourceTiming {
@@ -795,10 +796,21 @@ async function discoverCompanyContacts(
       durableReceipts: Array<{ producerId: ContactDiscoveryReceiptProducer; receipt: DurableExecutionReceipt }>;
     };
     const perAdapter: AdapterResult[] = [];
-    const authorizeExternalAction = () =>
-      deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+    let incompleteAttempt = false;
+    let suppressed = false;
+    const externalPermission = async () => {
+      const companyAllowed = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
+      if (!companyAllowed) return 'suppressed' as const;
+      if (l2?.runWorkAllowed && !await l2.runWorkAllowed()) return 'inactive' as const;
+      return 'allowed' as const;
+    };
+    const authorizeExternalAction = async () => {
+      const allowed = (await externalPermission()) === 'allowed';
+      if (!allowed && l2?.runWorkAllowed) incompleteAttempt = true;
+      return allowed;
+    };
     await assertActive?.();
     let activeWebOrigins: CompanyWebOriginsAttribute | undefined = loaded.sellerCtx.webOrigins ?? undefined;
     const brokerForWebOrigin =
@@ -898,8 +910,6 @@ async function discoverCompanyContacts(
         }
       },
     };
-    let incompleteAttempt = false;
-    let suppressed = false;
     const timings: ContactSourceTiming[] = [];
     const group = new AbortController();
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
@@ -919,10 +929,10 @@ async function discoverCompanyContacts(
       let resultCount = 0;
       let hasResults = false;
       try {
-        const allowed = await authorizeExternalAction();
-        if (!allowed) {
-          outcome = 'suppressed';
-          suppressed = true;
+        const permission = await externalPermission();
+        if (permission !== 'allowed') {
+          outcome = permission;
+          if (permission === 'suppressed') suppressed = true;
           incompleteAttempt = true;
           return;
         }

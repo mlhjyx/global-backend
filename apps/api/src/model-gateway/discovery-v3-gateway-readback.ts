@@ -180,7 +180,7 @@ export async function createDiscoveryV3GatewayReadbackRuntimeFromEnv(
     const readerCredential = canonicalGatewayCredential(configuredCredential);
     const dispatchCredential = canonicalGatewayCredential(env.MODEL_GATEWAY_KEY);
     const gatewayBaseUrl = resolveModelGatewayBaseUrl(env);
-    const endpoint = validateModelGatewayEndpoint(gatewayBaseUrl, { allowInternalServiceHttp: true, allowPlainHttpHostnames: true, env });
+    const endpoint = validateModelGatewayEndpoint(gatewayBaseUrl, { allowInternalServiceHttp: true, env });
     const otherCredentials = [dispatchCredential,
       ...parseTenantGatewayKeyMap(env[MODEL_GATEWAY_TENANT_KEYS_ENV]).values()];
     if (!readerCredential || !READER_CREDENTIAL.test(readerCredential) || !dispatchCredential || !endpoint.ok || !endpoint.url ||

@@ -1,7 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { isEligibleSellerOfferingUrl, isOfferingPage, sellerWebsiteUrlKey } from '../adapters/site-links';
+import { revokedClaimSourceTextKey } from '../claim/profile-claim-drafts';
 import { readSelectionMarker, type OfferingSelectionMarker } from './offering-selection';
+import { isSellerMarketplaceStoreUrl } from './seller-source-allowlist';
 import { describeWebsiteIndustry } from './understanding-industry';
 import {
   belongsToSite,
@@ -12,6 +14,7 @@ import {
   FAST_WEBSITE_SOURCE_PREFIX,
   markUnderstandingStageCompleted,
   matchesStageRunWebsite,
+  normalizeWebsiteUrl,
   parseDeepUnderstandingDelta,
   parseSupersededOfferings,
   SUPERSEDED_OFFERINGS_MAX_ITEMS,
@@ -96,7 +99,7 @@ type WebsiteAuthority = { workspaceId: string; companyId: string; commandId?: st
 
 const selectClaim = {
   id: true, type: true, statement: true, status: true, confidence: true, originKey: true, factKey: true,
-  source: { select: { ingestKey: true } },
+  source: { select: { ingestKey: true, type: true, uri: true } },
   evidence: { select: { id: true, sourceUrl: true, snippet: true } },
 } as const satisfies Prisma.ClaimSelect;
 type KnownClaim = Prisma.ClaimGetPayload<{ select: typeof selectClaim }>;
@@ -135,8 +138,7 @@ const factKey = exactClaimStatementKey;
  *   及全部正负/公差/范围符号（- + ± – — ~ /）和单位一律不做归一，避免撤销 20 °C 误挡 -20 °C。
  */
 export function revokedClaimStatementKey(text: string): string {
-  return text
-    .normalize('NFC')
+  return revokedClaimSourceTextKey(text)
     .toLowerCase()
     .replace(/["'“”‘’«»《》「」『』【】()（）[\]]/gu, ' ')
     .replace(/[.,;:!?。，；：！？、](?!\d)/gu, ' ')
@@ -170,6 +172,11 @@ function normalizePageUrlKey(rawUrl: string | null | undefined): string | null {
   } catch {
     return normalized;
   }
+}
+
+function revokedWebsiteSourceKey(url: string): string | null {
+  // 同一官网可以从不同子页复抓；共享平台上的不同店铺不能按主机合并。
+  return isSellerMarketplaceStoreUrl(url).isMarketplace ? normalizeWebsiteUrl(url) : websiteAuthority(url);
 }
 
 function homepageClaim(claim: { source?: { ingestKey: string | null } | null }): boolean {
@@ -312,7 +319,25 @@ export async function persistVersionedWebsiteClaims(
   }
 
   const currentEvidence = new Set(currentDraft?.citations.map(({ locator }) => draftEvidenceId(locator)));
-  const known = await tx.claim.findMany({ where: { companyId }, select: selectClaim, orderBy: { createdAt: 'asc' } });
+  const existing = await tx.claim.findMany({
+    where: { workspaceId, companyId },
+    select: selectClaim,
+    orderBy: { createdAt: 'asc' },
+  });
+  const known = existing.filter(claim => claim.status !== 'REVOKED');
+  const revokedBySource = new Map<string, Set<string>>();
+  for (const claim of existing) {
+    if (claim.status !== 'REVOKED' || claim.source?.type !== 'website') continue;
+    const statement = claim.type + ':' + revokedClaimSourceTextKey(claim.statement);
+    const urls = [claim.source.uri, ...claim.evidence.map(ev => ev.sourceUrl)];
+    for (const url of urls) {
+      const source = url && revokedWebsiteSourceKey(url);
+      if (!source) continue;
+      let statements = revokedBySource.get(source);
+      if (!statements) revokedBySource.set(source, statements = new Set());
+      statements.add(statement);
+    }
+  }
   const rivalClaims = known.filter(claim => (claim.status === 'APPROVED' || claim.status === 'NEEDS_REVIEW') &&
     !(homepageClaim(claim) && claim.confidence === null) &&
     !claim.evidence.some(({ id }) => currentEvidence.has(id)));
@@ -337,21 +362,23 @@ export async function persistVersionedWebsiteClaims(
     const where = { companyId_ingestKey: { companyId, ingestKey } };
     if (!options.draft && await tx.knowledgeSource.findUnique({ where, select: { id: true } })) continue;
 
+    const pageSource = revokedWebsiteSourceKey(page.url);
+    const revoked = pageSource ? revokedBySource.get(pageSource) : undefined;
     let sourceId: string | undefined;
     for (const fact of claims) {
+      if (revoked?.has(fact.type + ':' + revokedClaimSourceTextKey(fact.statement))) continue;
       const snippet = fact.evidence.trim();
       const sameQuote = (claim: KnownClaim) => claim.evidence.some(evidence =>
         evidence.sourceUrl === page.url && evidence.snippet && factKey(evidence.snippet) === factKey(snippet));
       const exact = known.filter(claim => factKey(claim.statement) === factKey(fact.statement));
-      // 完整抽取只复用尚未提升（confidence === null）且处于待审或已撤销状态的首页原句占位；
+      // 完整抽取只复用尚未提升（confidence === null）且处于待审的首页原句占位；
       // 已被第一条结构化主张提升的首页记录（confidence !== null）不再吞掉同原句的其它独立主张。
       const isUnpromotedHomepageDraft = (claim: KnownClaim) =>
         homepageClaim(claim) &&
         claim.confidence === null &&
-        (claim.status === 'NEEDS_REVIEW' || claim.status === 'REVOKED');
+        claim.status === 'NEEDS_REVIEW';
       const quoted = known.filter(claim => (options.draft || isUnpromotedHomepageDraft(claim)) && sameQuote(claim));
       const matches = [...exact, ...quoted];
-      if (matches.some(claim => claim.status === 'REVOKED')) continue;
 
       sourceId ??= (await tx.knowledgeSource.create({
         data: { workspaceId, companyId, uri: page.url, type: 'website', status: sourceStatus, ingestKey },

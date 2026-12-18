@@ -35,7 +35,6 @@ export function buildGatewayProvider(
   if (!baseUrl || !apiKey || requestTimeoutMs === undefined) return null;
   const validated = validateModelGatewayEndpoint(baseUrl, {
     allowInternalServiceHttp: true,
-    allowPlainHttpHostnames: true,
     env,
   });
   if (!validated.ok) return null;

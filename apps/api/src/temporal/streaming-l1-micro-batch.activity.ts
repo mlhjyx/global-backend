@@ -33,6 +33,7 @@ import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
 import { recordL1DomainLookup } from './streaming-l1-outcome';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
+import { streamingWorkAllowed } from '../discovery/discovery-stop';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { appendRunEvent, type RunEventInput } from '../discovery/run2/run-events';
 import {
@@ -193,10 +194,12 @@ export async function reserveL1Verification(tx: Prisma.TransactionClient, worksp
   priority = false, allowFinalizedRetry = false, operationOverride?: 'market'): Promise<boolean> {
   await lockStreamingL1Write(tx, workspaceId, runId);
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
-  const allowedStatuses: ('RUNNING' | 'DONE' | 'PARTIAL')[] = allowFinalizedRetry
-    ? ['RUNNING', 'DONE', 'PARTIAL']
-    : ['RUNNING'];
-  if (!(await tx.discoveryRun.count({ where: { id: runId, workspaceId, status: { in: allowedStatuses } } }))) return false;
+  const run = await tx.discoveryRun.findUnique({
+    where: { id: runId, workspaceId },
+    select: { status: true, phases: true, executionExpiresAt: true },
+  });
+  if (!run || !streamingWorkAllowed(run) || (!allowFinalizedRetry && run.status !== 'RUNNING') ||
+      (run.executionExpiresAt && run.executionExpiresAt.getTime() <= Date.now())) return false;
   const limit = stage === 'l1_sales_search' ? L1_SALES_SEARCHES_PER_RUN : BUYER_SOURCE_CHECKS_PER_RUN;
   const reservations = await tx.runEvent.findMany({
     where: { workspaceId, runId, type: 'company_entered_stage', payload: { path: ['stage'], equals: stage } },
@@ -1292,7 +1295,14 @@ export async function processStreamingL1MicroBatchHelper(
   };
 }
 
-/** Finalizes the decoupled async L2 stage without altering the already-terminal L1 DiscoveryRun status. */
+export function hasCompletedAsyncL2(
+  l2: StreamingRunProgressSnapshot['stages']['l2TopKEnrich'], phases: Record<string, unknown>,
+): boolean {
+  return Boolean(phases.l2DoneAt) && l2.dispatchMode === 'async' &&
+    (l2.status === 'done' || l2.status === 'cancelled' || l2.status === 'failed');
+}
+
+/** Finalizes the decoupled async L2 stage without altering the L1 DiscoveryRun status. */
 export async function completeStreamingL2StageHelper(
   prisma: PrismaService,
   args: {
@@ -1309,8 +1319,19 @@ export async function completeStreamingL2StageHelper(
 ): Promise<void> {
   await prisma.withWorkspace(args.workspaceId, async (tx) => {
     await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
-    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-    if (!run || run.status === 'CANCELLED') return;
+    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId, workspaceId: args.workspaceId } });
+    if (!run) return;
+    const phases = isPlainRecord(run.phases) ? run.phases : {};
+    const l2 = readStreamingRunProgress(run).stages.l2TopKEnrich;
+    // Parent finalization can also set l2DoneAt. Require the persisted async closure.
+    if (hasCompletedAsyncL2(l2, phases)) return;
+    const stats = isPlainRecord(run.stats) ? run.stats : {};
+    const confirmed = {
+      enriched: Math.max(l2.enriched, args.enriched, Number(stats.contactsEnriched ?? 0)),
+      contactsFound: Math.max(l2.contactsFound, args.contactsFound, Number(stats.contactsCreated ?? 0)),
+      watchesRegistered: Math.max(l2.watchesRegistered, args.watchesRegistered, Number(stats.watchesRegistered ?? 0)),
+      failed: args.failed,
+    };
     const nowIso = new Date().toISOString();
     const nextStats = mergeProgressSnapshot(run.stats, run, (current) => ({
       ...current,
@@ -1327,21 +1348,17 @@ export async function completeStreamingL2StageHelper(
           dispatchMode: 'async',
           ...(args.workflowId !== undefined ? { workflowId: args.workflowId } : {}),
           selected: Math.max(current.stages.l2TopKEnrich.selected, args.selected),
-          enriched: Math.max(current.stages.l2TopKEnrich.enriched, args.enriched),
-          contactsFound: Math.max(current.stages.l2TopKEnrich.contactsFound, args.contactsFound),
-          watchesRegistered: Math.max(current.stages.l2TopKEnrich.watchesRegistered, args.watchesRegistered),
-          failed: args.failed,
+          ...confirmed,
           completedAt: nowIso,
         },
       },
     }));
     const finalStats: Record<string, unknown> = {
       ...nextStats,
-      contactsEnriched: Math.max(Number((nextStats as Record<string, unknown>).contactsEnriched ?? 0), args.enriched),
-      contactsCreated: Math.max(Number((nextStats as Record<string, unknown>).contactsCreated ?? 0), args.contactsFound),
-      watchesRegistered: Math.max(Number((nextStats as Record<string, unknown>).watchesRegistered ?? 0), args.watchesRegistered),
+      contactsEnriched: confirmed.enriched,
+      contactsCreated: confirmed.contactsFound,
+      watchesRegistered: confirmed.watchesRegistered,
     };
-    const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
     await tx.discoveryRun.update({
       where: { id: args.runId },
       data: {
@@ -1357,10 +1374,7 @@ export async function completeStreamingL2StageHelper(
         phase: 'l2_topk_enrich',
         dispatchMode: 'async',
         status: args.status,
-        enriched: args.enriched,
-        contactsFound: args.contactsFound,
-        watchesRegistered: args.watchesRegistered,
-        failed: args.failed,
+        ...confirmed,
       },
     });
   });

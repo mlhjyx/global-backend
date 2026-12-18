@@ -27,7 +27,7 @@ import { HIDDEN_SAMPLE, hideSample, sampleNote } from "./lib/sample-display.mjs"
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { COUNTRY_SQL, PLUS_PHONE_SQL, REPRESENTATIVE_LEAD_SQL } from "./lib/metric-filters.mjs";
+import { COUNTRY_SQL, REPRESENTATIVE_LEAD_SQL, VRIC_PEOPLE_SQL } from "./lib/metric-filters.mjs";
 
 import { createRng, quantile } from "./lib/prng.mjs";
 import { assertUuid, parseArgs, queryRows, toInt, utcStamp, wilson } from "./lib/psql.mjs";
@@ -118,6 +118,12 @@ function vricAccCte(workspace, win) {
     and c.status in ('NEW', 'ENRICHED') ${scopeClause(workspace)}`;
 }
 
+function vricCtes(workspace, win) {
+  return `acc as (${vricAccCte(workspace, win)}),
+    bounds as (select ('${win.dayEndIso}'::timestamptz at time zone 'UTC') cutoff),
+    vric_people as (${VRIC_PEOPLE_SQL})`;
+}
+
 // Each query returns rows: {"dim","channel","numerator","denominator"}.
 // Keep in sync with emailVerdicts in metric-queries.ts. Only aggregate counts leave SQL.
 function emailVerdicts(workspace, win, field) {
@@ -202,19 +208,9 @@ from results`;
 }
 
 export const QUERIES = {
-  "T0-001": (workspace, win = resolveAsOfWindow()) => `with acc as (
-  ${vricAccCte(workspace, win)}
-),
+  "T0-001": (workspace, win = resolveAsOfWindow()) => `with ${vricCtes(workspace, win)},
 people as (
-  select distinct ct.workspace_id, ct.dedupe_key
-  from canonical_contact ct
-  join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
-  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-    and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-  where ${EMAIL_OK_SQL}
-    and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-    and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
+  select distinct workspace_id, dedupe_key from vric_people where not personal_hold
 ),
 people_counts as (
   select workspace_id, count(*)::int total_n from people group by 1
@@ -234,30 +230,11 @@ select 'ALL',
        (select coalesce(sum(total_n), 0) from people_counts)::text,
        (select count(distinct cid) from acc)::text`,
 
-  "T0-002": (workspace, win = resolveAsOfWindow()) => `with acc as (
-  ${vricAccCte(workspace, win)}
-),
-people_points as (
-  select ct.workspace_id, ct.dedupe_key,
-         coalesce(${EMAIL_OK_SQL}
-           and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-           and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false) as has_email,
-         coalesce(${PLUS_PHONE_SQL}
-           and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
-           and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false) as has_phone
-  from canonical_contact ct
-  join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
-  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-    and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-),
+  "T0-002": (workspace, win = resolveAsOfWindow()) => `with ${vricCtes(workspace, win)},
 people as (
-  select workspace_id, dedupe_key,
-         bool_or(has_email) as has_email,
-         bool_or(has_phone) as has_phone
-  from people_points
-  group by 1, 2
-  having bool_or(has_email) or bool_or(has_phone)
+  -- Technical phone validity alone cannot evidence quarterly market calibration.
+  select distinct workspace_id, dedupe_key, true as has_email, false as has_phone
+  from vric_people where not personal_hold
 ),
 people_counts as (
   select workspace_id,
@@ -312,19 +289,9 @@ select 'ALL',
        (select count(distinct cid) from acc)::text
 from (values ('email_only'), ('phone_only'), ('both')) as v(channel)`,
 
-  "T0-003": (workspace, win = resolveAsOfWindow()) => `with acc as (
-  ${vricAccCte(workspace, win)}
-),
+  "T0-003": (workspace, win = resolveAsOfWindow()) => `with ${vricCtes(workspace, win)},
 covered as (
-  select distinct a.workspace_id, a.cid
-  from acc a
-  join canonical_contact ct on ct.company_id = a.cid and ct.workspace_id = a.workspace_id
-  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-    and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-  where ${EMAIL_OK_SQL}
-    and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-    and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
+  select distinct workspace_id, cid from vric_people where not personal_hold
 )
 select a.workspace_id::text dim,
        '' channel,
@@ -341,24 +308,9 @@ select 'ALL',
 from acc a
 left join covered cov on cov.workspace_id = a.workspace_id and cov.cid = a.cid`,
 
-  "T0-004": (workspace, win = resolveAsOfWindow()) => `with acc as (
-  ${vricAccCte(workspace, win)}
-),
+  "T0-004": (workspace, win = resolveAsOfWindow()) => `with ${vricCtes(workspace, win)},
 covered as (
-  select distinct a.workspace_id, a.cid
-  from acc a
-  join canonical_contact ct on ct.company_id = a.cid and ct.workspace_id = a.workspace_id
-  join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-    and cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-    and (
-      coalesce(${EMAIL_OK_SQL}
-        and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-        and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false)
-      or coalesce(${PLUS_PHONE_SQL}
-        and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
-        and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'), false)
-    )
+  select distinct workspace_id, cid from vric_people where not personal_hold
 )
 select a.workspace_id::text dim,
        '' channel,
@@ -375,34 +327,25 @@ select 'ALL',
 from acc a
 left join covered cov on cov.workspace_id = a.workspace_id and cov.cid = a.cid`,
 
-  "T0-005": (workspace, win = resolveAsOfWindow()) => `with acc as (${vricAccCte(workspace, win)}),
+  "T0-005": (workspace, win = resolveAsOfWindow()) => `with ${vricCtes(workspace, win)},
       candidate as (
-        select a.workspace_id, ct.dedupe_key,
+        select p.workspace_id, p.dedupe_key,
           exists (
             select 1 from lead l
-            where l.workspace_id = a.workspace_id and l.canonical_company_id = a.cid
+            where l.workspace_id = p.workspace_id and l.canonical_company_id = p.cid
               and l.fit_verdict = 'match' and l.status <> 'REJECTED' and ${REPRESENTATIVE_LEAD_SQL}
               and l.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and l.queue in ('suppressed','sanctions_hold')
           ) or exists (
             select 1 from suppression_record sr
-            where sr.workspace_id = a.workspace_id
+            where sr.workspace_id = p.workspace_id
               and sr.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and (sr.revoked_at is null or sr.revoked_at > ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC'))
               and ((sr.type = 'domain' and sr.value = lower(btrim(c.domain)))
                 or (sr.type = 'company_name' and sr.value = lower(btrim(c.name))))
           ) as held,
-          coalesce(ct.role_status = 'CONFIRMED'
-            and ct.seniority in ('c_level','vp','director','manager')
-            and nullif(btrim(ct.title),'') is not null and nullif(btrim(ct.department),'') is not null
-            and nullif(btrim(ct.buying_role),'') is not null
-            and ct.affiliation_status in ('CURRENT','CONCURRENT'), false) as role_evidence,
-          nullif(btrim(cp.legal_basis),'') is not null as basis_recorded
-        from acc a
-        join canonical_company c on c.workspace_id = a.workspace_id and c.id = a.cid
-        join canonical_contact ct on ct.workspace_id = a.workspace_id and ct.company_id = a.cid
-        join contact_point cp on cp.workspace_id = a.workspace_id and cp.contact_id = ct.id
-        where cp.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and ct.created_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') and cp.verified_at <= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC')
-          and ((${EMAIL_OK_SQL} and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '180 days')
-            or (${PLUS_PHONE_SQL} and cp.verified_at >= ('${win.dayEndIso}'::timestamptz AT TIME ZONE 'UTC') - interval '90 days'))
+          p.role_evidence, p.basis_recorded
+        from vric_people p
+        join canonical_company c on c.workspace_id = p.workspace_id and c.id = p.cid
+        where not p.personal_hold
       ),
       people as (
         select workspace_id, dedupe_key,

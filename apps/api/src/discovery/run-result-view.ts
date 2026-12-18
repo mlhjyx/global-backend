@@ -1,3 +1,4 @@
+import { observedLeadScores } from '../lead/scoring';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import type { Prisma } from '@prisma/client';
 import { QUALIFICATION_BATCH_SCORED_EVENT } from './run2/run-events';
@@ -217,6 +218,7 @@ export async function buildRunResultView(
           queue: true,
           totalScore: true,
           scores: true,
+          scoreDetail: true,
           fitVerdict: true,
           scoredAt: true,
         },
@@ -272,7 +274,7 @@ export async function buildRunResultView(
               status: lead.status,
               queue: lead.queue,
               totalScore: lead.totalScore,
-              scores: scoreRecord(lead.scores),
+              scores: scoreRecord(observedLeadScores(lead.scores, lead.scoreDetail)),
               fitVerdict: lead.fitVerdict,
               scoredAt: lead.scoredAt?.toISOString() ?? null,
             },
