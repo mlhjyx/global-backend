@@ -39,14 +39,6 @@ const EMAIL_OK = Prisma.sql`cp.type = 'email' and cp.status = 'VALID' and cp.cat
         and coalesce(cp.email_type, 'other') not in
             ('role', 'generic_sales', 'procurement', 'finance', 'support')`;
 
-// PLUS 的线路和猜测来源限制不适用于独立的 T2-011 点级计数。
-// 存量行来源可为空，已知为推测的来源或验证方式都不计入。
-const PLUS_PHONE = Prisma.sql`cp.type = 'phone' and cp.status = 'VALID'
-    and cp.phone_type in ('mobile', 'landline')
-    and cp.source_type is distinct from 'pattern_guess'
-    and cp.verification_method is distinct from 'pattern_guess'
-    and cp.verification_state not in ('INVALID', 'CATCH_ALL_RISKY')`;
-
 const COUNTRY_NORM = Prisma.sql`case
     when c.country is null or btrim(c.country) = '' then 'UNKNOWN'
     ${Prisma.join(
@@ -79,6 +71,80 @@ const vricAccounts = (dayEnd: Date) => Prisma.sql`
     and c.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
     and c.status in ('NEW', 'ENRICHED')`;
+
+// Keep in sync with VRIC_PEOPLE_SQL in scripts/metrics/lib/metric-filters.mjs.
+// T0 can qualify email now. The engine has no quarterly market calibration
+// facts, so technical phone validity supplies no PLUS candidate.
+const vricPeople = (dayEnd: Date) => Prisma.sql`
+  with bounds as (select (${dayEnd}::timestamptz at time zone 'UTC') cutoff),
+  delivery_holds as materialized (
+    select distinct p.workspace_id, p.id as contact_point_id, p.contact_id
+    from contact_point_verification_event e
+    join contact_point p on p.workspace_id = e.workspace_id and p.id = e.contact_point_id
+    cross join bounds b
+    where p.type = 'email'
+      and e.workspace_id in (select workspace_id from acc)
+      and e.created_at between p.created_at and b.cutoff
+      and e.provider_key = 'smtp_transport' and e.method = 'import'
+      and ((e.verdict = 'invalid' and e.detail ~ '^bounce_event:hard_bounce(:|$)')
+        or (e.verdict = 'blocked' and e.detail ~ '^bounce_event:complaint(:|$)'))
+  ), email_identities as materialized (
+    -- Scope the view's windows to affected workspaces and compute them once.
+    select workspace_id, contact_point_id, email_key
+    from public.measurement_email_identity_v1
+    where exists (select 1 from delivery_holds)
+      and workspace_id = any(array(select distinct workspace_id from delivery_holds))
+      and email_key is not null
+  ), held_email_keys as (
+    select distinct i.workspace_id, i.email_key
+    from delivery_holds h
+    join email_identities i using (workspace_id, contact_point_id)
+  ), held_contacts as (
+    -- A direct delivery event still holds its contact when identity is unavailable.
+    select workspace_id, contact_id from delivery_holds
+    union
+    select p.workspace_id, p.contact_id
+    from held_email_keys k
+    join email_identities i using (workspace_id, email_key)
+    join contact_point p on p.workspace_id = i.workspace_id and p.id = i.contact_point_id
+    cross join bounds b
+    where p.created_at <= b.cutoff
+  )
+  select a.workspace_id, a.cid, ct.dedupe_key, email.basis_recorded,
+    coalesce(ct.role_status = 'CONFIRMED'
+      and ct.seniority in ('c_level','vp','director','manager')
+      and nullif(btrim(ct.title),'') is not null and nullif(btrim(ct.department),'') is not null
+      and nullif(btrim(ct.buying_role),'') is not null
+      and ct.affiliation_status in ('CURRENT','CONCURRENT'), false) as role_evidence,
+    h.contact_id is not null as personal_hold
+  from acc a
+  cross join bounds b
+  join canonical_contact ct on ct.workspace_id = a.workspace_id and ct.company_id = a.cid
+  -- Compare the pair together so a merge join cannot pair every row in a workspace.
+  left join held_contacts h on array[h.workspace_id, h.contact_id] = array[ct.workspace_id, ct.id]
+  cross join lateral (
+    select bool_or(nullif(btrim(cp.legal_basis),'') is not null) as basis_recorded
+    from contact_point cp
+    where cp.workspace_id = ct.workspace_id and cp.contact_id = ct.id
+      and cp.created_at <= b.cutoff and cp.verified_at between b.cutoff - interval '180 days' and b.cutoff
+      and ${EMAIL_OK} and cp.verification_state = 'VALID'
+    having count(*) > 0
+  ) email
+  where ct.created_at <= b.cutoff
+    and coalesce(ct.title, '') !~* '^[[:space:]]*switchboard[[:space:]]*$'
+    and (
+      coalesce(ct.title ~ '[^[:space:]]', false)
+      or (ct.full_name ~ '[^[:space:]]'
+        -- AES-GCM ciphertext has the same length as its plaintext payload. Empty names have no payload.
+        and ct.full_name !~ '^enc:v2:[A-Za-z0-9_-]{1,32}:[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]{22}==:$'
+        and ct.full_name !~ '^enc:v1:[A-Za-z0-9+/]{38}==$'
+        -- Legacy plaintext placeholder names follow contact-quality-filter.ts.
+        and ct.full_name !~* (
+          '^[[:space:]]*(公开联系点|公开总机|个人邮箱|公司邮箱|企业邮箱|通用邮箱|公开邮箱'
+          || '|company[[:space:]]+switchboard|switchboard|public[[:space:]]+contact([[:space:]]+point)?'
+          || '|general[[:space:]]+contact|(personal|company|corporate|generic)[[:space:]]+email)($|[[:space:](（:：-])'
+        ))
+    )`;
 
 // Keep this CTE in sync with emailVerdicts in metrics-snapshot.mjs.
 // The identity view is scoped to one statement. Never return keys or event details.
@@ -176,17 +242,10 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     ciMethod: "bootstrap",
     buildSql: (_dayStart, dayEnd) => Prisma.sql`
       /* metric:T0-001 */
-      with acc as (${vricAccounts(dayEnd)}),
+      with acc as (${vricAccounts(dayEnd)}), vric_people as (${vricPeople(dayEnd)}),
       people as (
-        select distinct ct.workspace_id, ct.dedupe_key
-        from canonical_contact ct
-        join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
-        join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-          and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-        where ${EMAIL_OK}
-          and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-          and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
+        select distinct workspace_id, dedupe_key
+        from vric_people where not personal_hold
       ),
       people_counts as (
         select workspace_id, count(*)::int as total_n
@@ -217,30 +276,10 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     ciMethod: "bootstrap",
     buildSql: (_dayStart, dayEnd) => Prisma.sql`
       /* metric:T0-002 */
-      with acc as (${vricAccounts(dayEnd)}),
-      people_points as (
-        select ct.workspace_id, ct.dedupe_key,
-               coalesce(${EMAIL_OK}
-                 and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-                 and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
-                 as has_email,
-               coalesce(${PLUS_PHONE}
-                 and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
-                 and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
-                 as has_phone
-        from canonical_contact ct
-        join acc a on a.cid = ct.company_id and a.workspace_id = ct.workspace_id
-        join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-          and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-      ),
+      with acc as (${vricAccounts(dayEnd)}), vric_people as (${vricPeople(dayEnd)}),
       people as (
-        select workspace_id, dedupe_key,
-               bool_or(has_email) as has_email,
-               bool_or(has_phone) as has_phone
-        from people_points
-        group by 1, 2
-        having bool_or(has_email) or bool_or(has_phone)
+        select distinct workspace_id, dedupe_key, true as has_email, false as has_phone
+        from vric_people where not personal_hold
       ),
       people_counts as (
         select workspace_id,
@@ -299,17 +338,9 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     ciMethod: "wilson",
     buildSql: (_dayStart, dayEnd) => Prisma.sql`
       /* metric:T0-003 */
-      with acc as (${vricAccounts(dayEnd)}),
+      with acc as (${vricAccounts(dayEnd)}), vric_people as (${vricPeople(dayEnd)}),
       covered as (
-        select distinct a.workspace_id, a.cid
-        from acc a
-        join canonical_contact ct on ct.company_id = a.cid and ct.workspace_id = a.workspace_id
-        join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-          and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-        where ${EMAIL_OK}
-          and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-          and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
+        select distinct workspace_id, cid from vric_people where not personal_hold
       )
       select jsonb_build_object('workspace_id', a.workspace_id::text) stratum,
              count(*)::int denominator,
@@ -332,22 +363,9 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     ciMethod: "wilson",
     buildSql: (_dayStart, dayEnd) => Prisma.sql`
       /* metric:T0-004 */
-      with acc as (${vricAccounts(dayEnd)}),
+      with acc as (${vricAccounts(dayEnd)}), vric_people as (${vricPeople(dayEnd)}),
       covered as (
-        select distinct a.workspace_id, a.cid
-        from acc a
-        join canonical_contact ct on ct.company_id = a.cid and ct.workspace_id = a.workspace_id
-        join contact_point cp on cp.contact_id = ct.id and cp.workspace_id = ct.workspace_id
-          and cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-        where (
-            coalesce(${EMAIL_OK}
-              and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days'
-              and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
-            or coalesce(${PLUS_PHONE}
-              and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'
-              and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC'), false)
-          )
+        select distinct workspace_id, cid from vric_people where not personal_hold
       )
       select jsonb_build_object('workspace_id', a.workspace_id::text) stratum,
              count(*)::int denominator,
@@ -372,34 +390,25 @@ export const METRIC_QUERIES: readonly MetricQueryDefinition[] = [
     ciMethod: "none",
     buildSql: (_dayStart, dayEnd) => Prisma.sql`
       /* metric:T0-005 */
-      with acc as (${vricAccounts(dayEnd)}),
+      with acc as (${vricAccounts(dayEnd)}), vric_people as (${vricPeople(dayEnd)}),
       candidate as (
-        select a.workspace_id, ct.dedupe_key,
+        select p.workspace_id, p.dedupe_key,
           exists (
             select 1 from lead l
-            where l.workspace_id = a.workspace_id and l.canonical_company_id = a.cid
+            where l.workspace_id = p.workspace_id and l.canonical_company_id = p.cid
               and l.fit_verdict = 'match' and l.status <> 'REJECTED' and ${REPRESENTATIVE_LEAD_SQL}
               and l.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and l.queue in ('suppressed','sanctions_hold')
           ) or exists (
             select 1 from suppression_record sr
-            where sr.workspace_id = a.workspace_id
+            where sr.workspace_id = p.workspace_id
               and sr.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and (sr.revoked_at is null or sr.revoked_at > (${dayEnd}::timestamptz AT TIME ZONE 'UTC'))
               and ((sr.type = 'domain' and sr.value = lower(btrim(c.domain)))
                 or (sr.type = 'company_name' and sr.value = lower(btrim(c.name))))
           ) as held,
-          coalesce(ct.role_status = 'CONFIRMED'
-            and ct.seniority in ('c_level','vp','director','manager')
-            and nullif(btrim(ct.title),'') is not null and nullif(btrim(ct.department),'') is not null
-            and nullif(btrim(ct.buying_role),'') is not null
-            and ct.affiliation_status in ('CURRENT','CONCURRENT'), false) as role_evidence,
-          nullif(btrim(cp.legal_basis),'') is not null as basis_recorded
-        from acc a
-        join canonical_company c on c.workspace_id = a.workspace_id and c.id = a.cid
-        join canonical_contact ct on ct.workspace_id = a.workspace_id and ct.company_id = a.cid
-        join contact_point cp on cp.workspace_id = a.workspace_id and cp.contact_id = ct.id
-        where cp.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and ct.created_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') and cp.verified_at <= (${dayEnd}::timestamptz AT TIME ZONE 'UTC')
-          and ((${EMAIL_OK} and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '180 days')
-            or (${PLUS_PHONE} and cp.verified_at >= (${dayEnd}::timestamptz AT TIME ZONE 'UTC') - interval '90 days'))
+          p.role_evidence, p.basis_recorded
+        from vric_people p
+        join canonical_company c on c.workspace_id = p.workspace_id and c.id = p.cid
+        where not p.personal_hold
       ),
       people as (
         select workspace_id, dedupe_key,

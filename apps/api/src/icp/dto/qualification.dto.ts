@@ -174,6 +174,24 @@ export class BacktestDto {
 
 // ── Query Plan（LED-005）────────────────────────────────────────────────────
 
+export class QueryPlanScopeSummaryDto {
+  @ApiProperty({ format: 'uuid' }) sellerCompanyId!: string;
+  @ApiProperty({ type: [String], description: '确认时仍有效的画像产品。旧画像未限定产品时为空。' })
+  confirmedProducts!: string[];
+  @ApiProperty({ type: [String], description: '从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。' })
+  markets!: string[];
+  @ApiProperty() icpVersion!: number;
+  @ApiProperty() planVersion!: number;
+  @ApiProperty({ type: [String], nullable: true, description: '画像限定的买家角色。未开启限定时为 null。' })
+  buyerRoleLimit!: string[] | null;
+  @ApiProperty({ description: '确认计划中记录的首轮查询条数。' })
+  initialQueryCount!: number;
+  @ApiProperty({ type: Object, nullable: true, description: '未随计划记录追查范围时返回 null。' })
+  followUpScope!: null;
+  @ApiProperty({ type: Number, nullable: true, description: '计划记录的费用估算（美分）。null 表示未知，估算不授予花费权限。' })
+  estimatedCostCents!: number | null;
+}
+
 export class QueryPlanDto {
   @ApiProperty({ format: 'uuid' }) id!: string;
   @ApiProperty({ format: 'uuid' }) icpId!: string;
@@ -183,6 +201,8 @@ export class QueryPlanDto {
   @ApiProperty({ type: Number, nullable: true }) estimatedVolume!: number | null;
   @ApiProperty() version!: number;
   @ApiProperty({ format: 'date-time' }) createdAt!: string;
+  @ApiPropertyOptional({ type: QueryPlanScopeSummaryDto, description: '确认成功时按同一事务所见返回的业务范围。' })
+  scopeSummary?: QueryPlanScopeSummaryDto;
 
   static from(p: {
     id: string;
@@ -192,6 +212,7 @@ export class QueryPlanDto {
     estimatedVolume: number | null;
     version: number;
     createdAt: Date;
+    scopeSummary?: QueryPlanScopeSummaryDto;
   }): QueryPlanDto {
     return {
       id: p.id,
@@ -201,6 +222,7 @@ export class QueryPlanDto {
       estimatedVolume: p.estimatedVolume,
       version: p.version,
       createdAt: p.createdAt.toISOString(),
+      ...(p.scopeSummary ? { scopeSummary: p.scopeSummary } : {}),
     };
   }
 }

@@ -163,7 +163,6 @@ function replyRateLine(index) {
   const rr1 = index.get("T3-002") ?? [];
   const rr3 = index.get("T3-003") ?? [];
   const unknown = "- 回复率 RR1 与 RR3 不可测，缺少可核对的同窗口计数或投递明细。";
-  if (!rr1.length && !rr3.length) return null;
   if (rr1.length !== 1 || rr3.length !== 1) return unknown;
   const a = rr1[0], b = rr3[0];
   const snapshot = groupsByIndex.get(index)?.find((item) => item.observations?.includes(a));
@@ -430,8 +429,10 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
         .join(" / ")}`,
     );
   }
-  const replies = replyRateLine(index);
-  if (replies) reachability.push(replies);
+  for (const metricId of ["T3-002", "T3-003"]) {
+    if (!linesFor(metricId).length) missing.push(metricId);
+  }
+  reachability.push(replyRateLine(index));
   sections.push({ title: "3. 可触达", lines: reachability });
 
   // 4. Quality gates
@@ -556,7 +557,15 @@ export function renderMarkdown(report) {
   if (report.missingMetrics.length > 0) {
     out.push("## 附：缺失观测");
     out.push("");
-    out.push(`本报告缺少以下指标的观测（运行 \`scripts/metrics/metrics-snapshot.mjs\` 补齐）：${report.missingMetrics.join("、")}。`);
+    const isReplyMetric = (id) => id === "T3-002" || id === "T3-003";
+    const missingReplies = report.missingMetrics.filter(isReplyMetric);
+    const otherMissing = report.missingMetrics.filter((id) => !isReplyMetric(id));
+    if (missingReplies.length) {
+      out.push(`回复率缺少观测（${missingReplies.join("、")}），需补齐同窗口回复归因和投递明细。`);
+    }
+    if (otherMissing.length) {
+      out.push(`本报告缺少以下指标的观测（运行 \`scripts/metrics/metrics-snapshot.mjs\` 补齐）：${otherMissing.join("、")}。`);
+    }
     out.push("");
   }
   out.push("---");

@@ -1,6 +1,7 @@
 import { directProductTerms, readProductIntent } from '../product-intent';
 import { normalizeMarketIsos } from '../judgment/gates';
 import type { Prisma } from '@prisma/client';
+import { evaluationRegion } from '../../evaluation/keys';
 import { companyIdentity } from '../identity';
 import { lockWorkspaceSuppressionPolicy } from '../suppression-policy-lock';
 import { companyMatchesSuppression } from '../suppression-value';
@@ -313,7 +314,7 @@ export async function materializeSharedPoolCandidatesInTx(params: {
         workspaceId: params.workspaceId,
         name,
         domain,
-        country,
+        country: country ? evaluationRegion(country) : null,
         dedupeKey,
         status: 'NEW',
         attributes: {

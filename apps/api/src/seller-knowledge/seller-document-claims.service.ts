@@ -1,4 +1,5 @@
 import { documentFactKey } from '../claim/document-fact-key';
+import { revokedClaimSourceTextKey } from '../claim/profile-claim-drafts';
 import { hasValidQuoteBoundaries } from '../company/claim-evidence-grounding';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -556,6 +557,7 @@ export class SellerDocumentClaimsService {
       requestDigest: string;
       provenance?: CreateDocumentClaimDraftProvenance;
     },
+    automatic = false,
   ) {
     const reference = this.parseReference(documentId, input);
     const requestDigest = documentClaimRequestDigest({
@@ -582,6 +584,7 @@ export class SellerDocumentClaimsService {
           input.statement,
           requestDigest,
           input.provenance,
+          automatic,
         ),
       );
     } catch (error) {
@@ -937,6 +940,7 @@ export class SellerDocumentClaimsService {
         where: {
           workspaceId: ctx.workspaceId,
           companyId,
+          status: { not: 'REVOKED' },
           documentClaimEvidence: { some: {} },
           // 排除因文档重解析自动作废的旧版未审草稿，避免阻断新版重建；已批准事实仍在去重集合内不重复出待审。
           NOT: {
@@ -954,25 +958,25 @@ export class SellerDocumentClaimsService {
     let duplicates = 0;
     for (const candidate of suggested.candidates) {
       if (opts.automatic && seen.has(key(candidate))) { duplicates++; continue; }
+      const draft = await this.createDraft(ctx, companyId, documentId, {
+        reference: candidate.reference,
+        type: candidate.type,
+        statement: candidate.statement,
+        requestDigest: candidate.requestDigest,
+        provenance: {
+          confidence: candidate.confidence,
+          extractionSource: candidate.extractionSource,
+          ...(candidate.sourceKind ? { sourceKind: candidate.sourceKind } : {}),
+          ...(candidate.pageNumber !== undefined ? { pageNumber: candidate.pageNumber } : {}),
+          ...(candidate.pageImageSha256 ? { pageImageSha256: candidate.pageImageSha256 } : {}),
+          ...(candidate.additionalSources?.length
+            ? { additionalChunkSeqs: candidate.additionalSources.map((s) => s.chunkSeq) }
+            : {}),
+        },
+      }, opts.automatic);
+      if (draft.status === 'REVOKED') { duplicates++; continue; }
       seen.add(key(candidate));
-      created.push(
-        await this.createDraft(ctx, companyId, documentId, {
-          reference: candidate.reference,
-          type: candidate.type,
-          statement: candidate.statement,
-          requestDigest: candidate.requestDigest,
-          provenance: {
-            confidence: candidate.confidence,
-            extractionSource: candidate.extractionSource,
-            ...(candidate.sourceKind ? { sourceKind: candidate.sourceKind } : {}),
-            ...(candidate.pageNumber !== undefined ? { pageNumber: candidate.pageNumber } : {}),
-            ...(candidate.pageImageSha256 ? { pageImageSha256: candidate.pageImageSha256 } : {}),
-            ...(candidate.additionalSources?.length
-              ? { additionalChunkSeqs: candidate.additionalSources.map((s) => s.chunkSeq) }
-              : {}),
-          },
-        }),
-      );
+      created.push(draft);
     }
     return {
       documentId: suggested.documentId,
@@ -1029,6 +1033,7 @@ export class SellerDocumentClaimsService {
           where: {
             workspaceId: ctx.workspaceId,
             companyId,
+            status: { not: 'REVOKED' },
             OR: [
               {
                 documentClaimEvidence: {
@@ -1136,25 +1141,27 @@ export class SellerDocumentClaimsService {
             type: spec.type,
             statement: spec.statement,
           });
-          seen.add(k);
-          created.push(
-            await this.createInTransaction(
-              tx,
-              ctx,
-              companyId,
-              reference,
-              spec.type,
-              spec.statement,
-              requestDigest,
-              {
-                confidence: spec.confidence,
-                extractionSource: spec.extractionSource,
-                sourceKind: spec.sourceKind,
-                pageNumber: spec.pageNumber,
-                ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
-              },
-            ),
+          const draft = await this.createInTransaction(
+            tx,
+            ctx,
+            companyId,
+            reference,
+            spec.type,
+            spec.statement,
+            requestDigest,
+            {
+              confidence: spec.confidence,
+              extractionSource: spec.extractionSource,
+              sourceKind: spec.sourceKind,
+              pageNumber: spec.pageNumber,
+              ...(spec.pageImageSha256 ? { pageImageSha256: spec.pageImageSha256 } : {}),
+            },
+            true,
           );
+          // 撤销记录不是重解析有效产出，不能触发旧版待审淘汰。
+          if (draft.status === 'REVOKED') { duplicates += 1; continue; }
+          seen.add(k);
+          created.push(draft);
           effectiveOutputCount += 1;
           if (Number.isSafeInteger(spec.pageNumber) && spec.pageNumber >= 1) {
             effectiveOutputPages.add(spec.pageNumber);
@@ -1341,6 +1348,7 @@ export class SellerDocumentClaimsService {
     statement: string,
     requestDigest: string,
     provenanceHint?: CreateDocumentClaimDraftProvenance,
+    automatic = false,
   ) {
     // Lock order: company -> document -> claim/reference.
     const company = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -1374,6 +1382,58 @@ export class SellerDocumentClaimsService {
       assertQuoteBoundary(chunk!.text, reference.quoteStartByte, verified.quote);
     } catch (error) {
       return basisError(error);
+    }
+    // 与 revoke 共用文档行锁。自动重解析同一原件时，换页、换块和 OCR 引句变化不改变已撤销事实。
+    const revoked = await tx.claimDocumentEvidence.findMany({
+      where: {
+        workspaceId: ctx.workspaceId,
+        companyId,
+        documentId: reference.documentId,
+        claimType: type,
+        claim: { status: 'REVOKED', type },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        claimId: true,
+        evidenceId: true,
+        bindingSha256: true,
+        parseRevision: true,
+        documentContentSha256: true,
+        claim: { select: { statement: true, version: true } },
+        evidence: { select: { snippet: true } },
+      },
+    });
+    const statementKey = documentFactKey(statement);
+    const quoteKey = revokedClaimSourceTextKey(verified.quote);
+    const reparseQuoteKey = documentFactKey(verified.quote);
+    const previous = revoked.find((row) => {
+      if (documentFactKey(row.claim.statement) !== statementKey) return false;
+      const snippet = row.evidence.snippet;
+      if (snippet !== null && revokedClaimSourceTextKey(snippet) === quoteKey) return true;
+      if (row.documentContentSha256 !== reference.documentContentHash || row.parseRevision > reference.parseRevision) {
+        return false;
+      }
+      // 尾段续解析和失败页恢复也会在原版本自动抽取。人工另选证据仍需区分。
+      if (automatic) return true;
+      if (row.parseRevision === reference.parseRevision) return false;
+      if (snippet === null || !reparseQuoteKey) return false;
+      // 直接建稿和重算可沿用同一引句或从原引句截取的完整部分。另行选择的新证据仍可送审。
+      const previousQuote = documentFactKey(snippet);
+      const offset = previousQuote.indexOf(reparseQuoteKey);
+      return hasValidQuoteBoundaries(previousQuote, offset, offset + reparseQuoteKey.length);
+    });
+    if (previous) {
+      return {
+        claimId: previous.claimId,
+        evidenceId: previous.evidenceId,
+        referenceId: previous.id,
+        bindingHash: previous.bindingSha256,
+        status: 'REVOKED' as const,
+        claimVersion: previous.claim.version,
+        replayed: true,
+        available: false,
+      };
     }
     const statementDigest = documentClaimStatementDigest(statement);
     const bindingHash = documentClaimBindingHash({
@@ -1535,7 +1595,9 @@ export class SellerDocumentClaimsService {
     });
     if (bindingHash !== ref.bindingSha256)
       throw new ConflictException({ error: { code: 'DOCUMENT_CLAIM_CONFLICT', message: 'stored binding is inconsistent' } });
-    const binding = await loadDocumentClaimBindingInTransaction(tx, { workspaceId: ctx.workspaceId, companyId }, current);
+    const binding = current.status === 'REVOKED'
+      ? null
+      : await loadDocumentClaimBindingInTransaction(tx, { workspaceId: ctx.workspaceId, companyId }, current);
     return {
       claimId: current.id,
       evidenceId: ref.evidenceId,

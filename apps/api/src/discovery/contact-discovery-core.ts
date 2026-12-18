@@ -37,6 +37,7 @@ import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-li
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { Prisma, type CanonicalCompany } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ApplicationFailure } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
@@ -172,6 +173,7 @@ export interface ContactDiscoveryCoreInput {
 export interface L2ContactAttempt {
   attempt: number;
   cancellation?: AbortSignal;
+  runWorkAllowed?: () => Promise<boolean>;
 }
 
 interface ContactSourceTiming {
@@ -795,10 +797,26 @@ async function discoverCompanyContacts(
       durableReceipts: Array<{ producerId: ContactDiscoveryReceiptProducer; receipt: DurableExecutionReceipt }>;
     };
     const perAdapter: AdapterResult[] = [];
-    const authorizeExternalAction = () =>
-      deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+    let incompleteAttempt = false;
+    let suppressed = false;
+    let runInactive = false;
+    const externalPermission = async () => {
+      if (runInactive) return 'inactive' as const;
+      const companyAllowed = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
+      if (!companyAllowed) return 'suppressed' as const;
+      if (l2?.runWorkAllowed && !await l2.runWorkAllowed()) {
+        runInactive = true;
+        return 'inactive' as const;
+      }
+      return 'allowed' as const;
+    };
+    const authorizeExternalAction = async () => {
+      const allowed = (await externalPermission()) === 'allowed';
+      if (!allowed && l2?.runWorkAllowed) incompleteAttempt = true;
+      return allowed;
+    };
     await assertActive?.();
     let activeWebOrigins: CompanyWebOriginsAttribute | undefined = loaded.sellerCtx.webOrigins ?? undefined;
     const brokerForWebOrigin =
@@ -898,8 +916,6 @@ async function discoverCompanyContacts(
         }
       },
     };
-    let incompleteAttempt = false;
-    let suppressed = false;
     const timings: ContactSourceTiming[] = [];
     const group = new AbortController();
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
@@ -919,10 +935,10 @@ async function discoverCompanyContacts(
       let resultCount = 0;
       let hasResults = false;
       try {
-        const allowed = await authorizeExternalAction();
-        if (!allowed) {
-          outcome = 'suppressed';
-          suppressed = true;
+        const permission = await externalPermission();
+        if (permission !== 'allowed') {
+          outcome = permission;
+          if (permission === 'suppressed') suppressed = true;
           incompleteAttempt = true;
           return;
         }
@@ -932,6 +948,7 @@ async function discoverCompanyContacts(
         }
         signal?.throwIfAborted();
         const durableReceipts: AdapterResult['durableReceipts'] = [];
+        let stoppedDuringSource = false;
         const onDurableReceipt = (producerId: string, receipt: DurableExecutionReceipt) => {
           if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
           durableReceipts.push({ producerId, receipt });
@@ -962,7 +979,11 @@ async function discoverCompanyContacts(
           {
             workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,
             signal,
-            authorizeExternalAction,
+            authorizeExternalAction: async () => {
+              const allowed = await authorizeExternalAction();
+              if (!allowed && runInactive) stoppedDuringSource = true;
+              return allowed;
+            },
             onDurableReceipt,
             artifactSubject: { subjectType: 'company', subjectId: input.companyId },
           },
@@ -988,6 +1009,10 @@ async function discoverCompanyContacts(
             result.directoryEvidence?.length ||
             result.companyAttributesPatch,
         );
+        if (stoppedDuringSource && !hasResults && durableReceipts.length === 0 && !(result.costCents > 0)) {
+          outcome = 'inactive';
+          return;
+        }
         return {
           ...result,
           ...(extraBatches.length ? { additionalContactBatches: extraBatches } : {}),
@@ -1481,6 +1506,7 @@ async function discoverCompanyContacts(
       }
     }
 
+    if (l2?.runWorkAllowed && !runInactive) runInactive = !await l2.runWorkAllowed();
     const writes = new ContactWrites();
     const persisted = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       let platformSkippedSuppressed = 0;
@@ -1491,10 +1517,14 @@ async function discoverCompanyContacts(
           const contacts = await readAndAuditContactDiscovery(tx, input);
           return { contacts, writeDelta: prior, skippedSuppressed: 0, skippedInvalid: 0 };
         }
+        // Timing evidence can survive a stop without creating a completed contact receipt.
+        if (runInactive && perAdapter.length === 0) {
+          throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
+        }
       }
       // A savepoint isolates optional source failures while keeping successful
       // projections, access audit and the commit receipt in one transaction.
-      if (platformContactProjectionEnabled() && !suppressed) {
+      if (platformContactProjectionEnabled() && !suppressed && !runInactive) {
         const platformWrites = new ContactWrites();
         await tx.$executeRaw(Prisma.sql`SAVEPOINT contact_platform_projection`);
         try {

@@ -192,7 +192,7 @@ function providerImpliedCountries(filters: Record<string, unknown>): string[] {
   return codes;
 }
 
-function queryTargetCountries(filters: Record<string, unknown>): Set<string> {
+export function queryTargetCountries(filters: Record<string, unknown>): Set<string> {
   const countryTerms = normalizeMarketTerms([
     filters.country,
     filters.iso_country,

@@ -14,7 +14,7 @@ import {
 } from '../discovery/website-profile/company-overview';
 import { streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { describeCompanyRole, storedCompanyProfile, STREAMING_PROFILE_FIELD } from './company-profile';
-import { clamp01 } from './scoring';
+import { clamp01, observedLeadScores } from './scoring';
 import { deriveFitReasonCodes } from './reason-codes';
 import { extractIdentifiers, isoOrNull } from './lead-qualified-snapshot';
 import {
@@ -409,7 +409,7 @@ function evidenceList(
 export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const attributes = record(input.company.attributes);
   const profile = record(attributes.website_profile);
-  const scores = record(input.lead.scores);
+  const scores = record(observedLeadScores(input.lead.scores, input.lead.scoreDetail));
   const fitReasons = record(input.lead.fitReasons);
   const reasons = (Array.isArray(fitReasons.reasons) ? fitReasons.reasons : [])
     .filter((reason): reason is string => typeof reason === 'string' && reason.length > 0)

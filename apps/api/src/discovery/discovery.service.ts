@@ -95,7 +95,11 @@ function snapshotFields(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(snapshotFields);
   if (value === null || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !/^(?:apiKey|secret|clientSecret|token|accessToken|refreshToken|authorization|password|privateKey)$/i.test(key.replace(/[_-]/g, '')))
+    .filter(([key]) => {
+      const field = key.replace(/[\s_-]/g, '').toLowerCase();
+      return !/^(?:apikey|xapikey|apisecret|secret|clientsecret|clientpassword|credentials|accesskeyid|secretaccesskey|serviceaccountkey|signingkey|webhooksecret|privatekey|password)$/.test(field) &&
+        !/^(?:(?:access|refresh|session|id)?token|(?:proxy)?authorization)$/.test(field);
+    })
     .map(([key, child]) => [key, snapshotFields(child)]));
 }
 

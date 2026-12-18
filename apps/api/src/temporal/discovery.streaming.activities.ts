@@ -25,7 +25,7 @@ import { marketPageEvidence, preferredCompanyCountry } from '../discovery/stream
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { recordBuyerBranches } from './streaming-buyer-branches';
-import { loadDiscoveryOperationContext } from './customer-command.repository';
+import { assertActiveDiscoveryContext, loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
@@ -87,6 +87,7 @@ import {
 } from './streaming-extraction-persist';
 import {
   completeStreamingL2StageHelper,
+  hasCompletedAsyncL2,
   lockDiscoveryRunRow,
   lockStreamingL1Write,
   processStreamingL1MicroBatchHelper,
@@ -931,7 +932,7 @@ export function createStreamingDiscoveryActivities(deps: {
         workflowId?: string | null;
       },
     ): Promise<void> {
-      await requireRun(args);
+      await loadDiscoveryOperationContext(deps.prisma, args, { allowExpired: true });
       await completeStreamingL2StageHelper(deps.prisma, {
         workspaceId: args.workspaceId,
         runId: args.runId,
@@ -1033,6 +1034,8 @@ export function createStreamingDiscoveryActivities(deps: {
         if (!run || !streamingWorkAllowed(run)) {
           throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
         }
+        const phases = isPlainRecord(run.phases) ? run.phases : {};
+        if (hasCompletedAsyncL2(readStreamingRunProgress(run).stages.l2TopKEnrich, phases)) return;
         const now = new Date().toISOString();
         const isAsyncPostFinalize = run.status !== 'RUNNING';
         const { nextStats } = mergeStreamingProgress(run.stats, run, (current) => ({
@@ -1061,7 +1064,6 @@ export function createStreamingDiscoveryActivities(deps: {
             },
           },
         }));
-        const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
         await tx.discoveryRun.update({
           where: { id: args.runId },
           data: {
@@ -1098,22 +1100,24 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l2', companyId: args.companyId }, 15_000);
       try {
         throwIfActivityCancelled();
-        const context = await requireRun(args);
+        const { context } = await loadDiscoveryOperationContext(deps.prisma, args, { allowExpired: true });
         const jobScope = { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: args.companyId };
         const completedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const job = await tx.discoveryCompanyJob.findUnique({
             where: { workspaceId_runId_canonicalCompanyId: jobScope },
             select: { lastErrorCode: true, streamingL2ContactsCreated: true, run: { select: { status: true, phases: true } } },
           });
-          const l2Runnable =
-            job && (job.run.status === 'RUNNING' || job.run.status === 'DONE' || job.run.status === 'PARTIAL');
-          if (!l2Runnable || job.lastErrorCode === 'L1_DUPLICATE_BUYER') return job?.streamingL2ContactsCreated ?? 0;
-          if (job.streamingL2ContactsCreated !== null) return job.streamingL2ContactsCreated;
-          if (!streamingWorkAllowed(job.run)) {
+          if (job?.streamingL2ContactsCreated != null) return job.streamingL2ContactsCreated;
+          const run = job?.run ?? await tx.discoveryRun.findUnique({
+            where: { id: args.runId, workspaceId: args.workspaceId }, select: { status: true, phases: true },
+          });
+          if (!streamingWorkAllowed(run) || context.expiresAtMs <= Date.now()) {
             const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
             if (delta) return { recovered: delta.created };
+            assertActiveDiscoveryContext(context, args.workspaceId);
             throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
           }
+          if (!job || job.lastErrorCode === 'L1_DUPLICATE_BUYER') return 0;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           return allowed ? null : 0;
         });
@@ -1152,7 +1156,11 @@ export function createStreamingDiscoveryActivities(deps: {
                   lawfulBasis: stamped,
                   context,
                   runPersonModelBudget,
-                  l2: { attempt: heartbeat.context?.info.attempt ?? 1, cancellation: heartbeat.context?.cancellationSignal },
+                  l2: {
+                    attempt: heartbeat.context?.info.attempt ?? 1,
+                    cancellation: heartbeat.context?.cancellationSignal,
+                    runWorkAllowed: () => mayContinue(context),
+                  },
                   audit: {
                     actorId: 'streaming-worker',
                     actorKind: 'system',
@@ -1203,8 +1211,15 @@ export function createStreamingDiscoveryActivities(deps: {
           if (!job) return contactsCreated;
           if (job.contactsCreated !== null) return job.contactsCreated;
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-          if (!run || (run.status !== 'RUNNING' && run.status !== 'DONE' && run.status !== 'PARTIAL')) {
-            return contactsCreated;
+          if (!run) return contactsCreated;
+          if (!streamingWorkAllowed(run) || context.expiresAtMs <= Date.now()) {
+            // A stop can win the run lock after the contact transaction commits.
+            const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
+            if (!delta) {
+              assertActiveDiscoveryContext(context, args.workspaceId);
+              throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
+            }
+            contactsCreated = delta.created;
           }
           const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => ({
             ...current,
@@ -1270,7 +1285,11 @@ export function createStreamingDiscoveryActivities(deps: {
         // The admission snapshot commits with the L1 jobs, before the L0 progress write.
         const queuedCompanyCount = readL0AdmissionSnapshot(run.stats)?.companyIds.length;
         const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
-        const childPending = args.l2AsyncDispatched && args.summary.l2Selected > 0 && !phases.l2DoneAt;
+        const previousL2 = readStreamingRunProgress(run).stages.l2TopKEnrich;
+        const childCompleted = hasCompletedAsyncL2(previousL2, phases);
+        const asyncL2 = args.l2AsyncDispatched || previousL2.dispatchMode === 'async';
+        const childPending = asyncL2 && args.summary.l2Selected > 0 && !childCompleted;
+        const useInlineTotals = completed && !asyncL2;
         const { nextStats, nextProgress } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
           runStatus: status,
@@ -1296,28 +1315,31 @@ export function createStreamingDiscoveryActivities(deps: {
             },
             l2TopKEnrich: {
               ...current.stages.l2TopKEnrich,
-              status: args.l2AsyncDispatched && phases.l2DoneAt
+              status: childCompleted
                 ? current.stages.l2TopKEnrich.status
-                : args.l2AsyncDispatched
+                : asyncL2
                 ? args.summary.l2Selected > 0
                   ? 'running'
                   : 'skipped'
                 : current.stages.l2TopKEnrich.status === 'running'
                   ? stageOutcome
                   : current.stages.l2TopKEnrich.status,
-              dispatchMode: args.l2AsyncDispatched ? 'async' : 'inline',
-              ...(args.l2WorkflowId !== undefined ? { workflowId: args.l2WorkflowId } : {}),
+              dispatchMode: asyncL2 ? 'async' : 'inline',
+              ...(args.l2WorkflowId !== undefined && (!childCompleted || !current.stages.l2TopKEnrich.workflowId)
+                ? { workflowId: args.l2WorkflowId }
+                : {}),
               selected: Math.max(current.stages.l2TopKEnrich.selected, args.summary.l2Selected),
-              enriched: completed && !args.l2AsyncDispatched ? args.summary.l2Enriched : Math.max(current.stages.l2TopKEnrich.enriched, args.summary.l2Enriched),
-              contactsFound: completed && !args.l2AsyncDispatched ? args.summary.l2ContactsFound : Math.max(current.stages.l2TopKEnrich.contactsFound, args.summary.l2ContactsFound),
-              watchesRegistered: args.l2AsyncDispatched
-                ? Math.max(current.stages.l2TopKEnrich.watchesRegistered, args.summary.watchesRegistered)
-                : args.summary.watchesRegistered,
-              failed: args.l2AsyncDispatched && phases.l2DoneAt ? current.stages.l2TopKEnrich.failed : args.summary.l2Failed,
+              enriched: useInlineTotals ? args.summary.l2Enriched : Math.max(current.stages.l2TopKEnrich.enriched, args.summary.l2Enriched),
+              contactsFound: useInlineTotals ? args.summary.l2ContactsFound : Math.max(current.stages.l2TopKEnrich.contactsFound, args.summary.l2ContactsFound),
+              watchesRegistered: useInlineTotals
+                ? args.summary.watchesRegistered
+                : Math.max(current.stages.l2TopKEnrich.watchesRegistered, args.summary.watchesRegistered),
+              failed: childCompleted ? current.stages.l2TopKEnrich.failed : args.summary.l2Failed,
               completedAt: childPending ? null : current.stages.l2TopKEnrich.completedAt ?? nowIso,
             },
           },
         }));
+        const l2 = nextProgress.stages.l2TopKEnrich;
         const finalStats: Record<string, unknown> = {
           ...nextStats,
           pipelineMode: 'streaming',
@@ -1337,9 +1359,9 @@ export function createStreamingDiscoveryActivities(deps: {
           fitTimedOut: timedOut, fitOtherUnjudged: otherUnjudged, fitExcluded: excluded,
           domainLookup, domainLookupDegraded,
           fit: { evaluated, match, weak, mismatch },
-          contactsEnriched: args.summary.l2Enriched,
-          contactsCreated: args.summary.l2ContactsFound,
-          watchesRegistered: args.summary.watchesRegistered,
+          contactsEnriched: l2.enriched,
+          contactsCreated: l2.contactsFound,
+          watchesRegistered: l2.watchesRegistered,
           ...(args.failure ? { failure: args.failure } : {}),
         };
         await tx.discoveryRun.update({
@@ -1364,7 +1386,12 @@ export function createStreamingDiscoveryActivities(deps: {
           workspaceId: args.workspaceId,
           runId: args.runId,
           type: 'run_finished',
-          payload: { status, pipelineMode: 'streaming', ...args.summary, l1Processed: evaluated, l1Failed: failed, l1TimedOut: timedOut },
+          payload: {
+            status, pipelineMode: 'streaming', ...args.summary,
+            l1Processed: evaluated, l1Failed: failed, l1TimedOut: timedOut,
+            l2Enriched: l2.enriched, l2ContactsFound: l2.contactsFound, l2Failed: l2.failed,
+            watchesRegistered: l2.watchesRegistered,
+          },
         });
         await writeSourceYieldLedger(tx, { workspaceId: args.workspaceId, runId: args.runId, streaming: true });
         await tx.outboxEvent.create({

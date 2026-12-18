@@ -92,7 +92,7 @@ export interface LeadScoreResult {
      *（ADR-010：无 evidence 的字段不得参与评分）。乘法门 Fit^a×(1+DemandProof)×… 待 R2 backtest
      *（人工确认 QGO 标签 ≥50 条）后启用。
      */
-    demandProof: number;
+    demandProof: number | null; // 未观测为 null，有依据且强度为 0 才能报告 0。
     dataQuality: number;
     reachability: number;
     engagement: number;
@@ -265,7 +265,7 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const matchedSignals = intentDim.matchedSignals;
   notes.push(intentDim.note);
   // An empty observation is not evidence that the company has no demand.
-  if (!intentDim.demandProof && !intentDim.intentSignals.some(type => DEMAND_PROOF_EVENT_TYPES.has(type))) {
+  if (intentDim.demandProof === null) {
     reasonCodes.push('DEMAND_COVERAGE_UNCERTAIN');
   }
 
@@ -329,14 +329,14 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
     fit: r4(fit),
     role: r4(role),
     intent: r4(intent),
-    demandProof: r4(intentDim.demandProof),
+    demandProof: intentDim.demandProof === null ? null : r4(intentDim.demandProof),
     dataQuality: r4(dataQuality),
     reachability: r4(reachability),
     engagement,
   };
   // totalScore 只按 WEIGHTS 六键合成——demandProof 是观测维（键不在 WEIGHTS 中，天然不入总分）。
   const totalScore = r4(
-    Object.entries(WEIGHTS).reduce((s, [k, w]) => s + w * scores[k as keyof typeof scores], 0),
+    Object.entries(WEIGHTS).reduce((s, [k, w]) => s + w * scores[k as keyof typeof WEIGHTS], 0),
   );
 
   // 队列（LED-008）：硬排除 > 权威资格门 > 阈值 + Reachability 硬底。
@@ -439,6 +439,22 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   };
 }
 
+// Before the uncertainty reason code existed, scoring still recorded every
+// event type. Missing metadata alone cannot distinguish an observed zero.
+export function observedLeadScores<T>(scores: T, detail: unknown) {
+  if (!scores || typeof scores !== 'object' || Array.isArray(scores) ||
+      !('demandProof' in scores) || scores.demandProof !== 0 ||
+      !detail || typeof detail !== 'object') return scores;
+  const reasons = 'reasonCodes' in detail ? detail.reasonCodes : null;
+  const signals = 'intentSignals' in detail ? detail.intentSignals : null;
+  const unobserved = Array.isArray(reasons) && (
+    reasons.includes('DEMAND_COVERAGE_UNCERTAIN') || reasons.includes('TED_WINNER_SUPPLY_SIDE')
+  );
+  const noDemandEvents = Array.isArray(signals) &&
+    signals.every(type => typeof type === 'string' && !DEMAND_PROOF_EVENT_TYPES.has(type));
+  return unobserved || noDemandEvents ? { ...scores, demandProof: null } : scores;
+}
+
 interface IntentEventLike {
   type?: unknown;
   at?: unknown;
@@ -461,11 +477,11 @@ function intentDimension(
   triggerSignals: string[],
   nowMs: number,
   excludeTedFromKeywordProxy: boolean,
-): { intent: number; demandProof: number; matchedSignals: string[]; intentSignals: string[]; note: string } {
+): { intent: number; demandProof: number | null; matchedSignals: string[]; intentSignals: string[]; note: string } {
   // ① 真实 intent：attributes.intent.events 逐条 strength × 新近度衰减，取最强
   const intentAttr = attrs.intent as IntentAttrLike | undefined;
   let realIntent = 0;
-  let demandProof = 0; // 需求证据维（收口⑤）：仅需求类事件（招标/供应商招募），无代理兜底
+  let demandProof: number | null = null; // 需求证据维（收口⑤）：仅需求类事件（招标/供应商招募），无代理兜底
   const intentSignals: string[] = [];
   if (intentAttr && typeof intentAttr === 'object') {
     const events = Array.isArray(intentAttr.events) ? (intentAttr.events as IntentEventLike[]) : [];
@@ -475,8 +491,9 @@ function intentDimension(
       const decayed = strength * recencyDecay(nowMs - atMs);
       if (decayed > realIntent) realIntent = decayed;
       // evidence 判据强制（ADR-010「无 evidence 的字段不得参与评分或导出」——demand_proof 会进快照导出）
-      if (typeof e.type === 'string' && DEMAND_PROOF_EVENT_TYPES.has(e.type) && e.evidence != null && decayed > demandProof) {
-        demandProof = decayed;
+      if (typeof e.type === 'string' && DEMAND_PROOF_EVENT_TYPES.has(e.type) && e.evidence != null &&
+          Number.isFinite(atMs) && Number.isFinite(e.strength) && strength >= 0) {
+        demandProof = Math.max(demandProof ?? 0, decayed);
       }
       if (typeof e.type === 'string' && !intentSignals.includes(e.type)) intentSignals.push(e.type);
     }
@@ -505,7 +522,7 @@ function intentDimension(
   const note = usedReal
     ? `Intent 由真实网站变更信号驱动（${intentSignals.length ? intentSignals.join('/') : 'intent 概要'}；新近度加权 realIntent=${r4(realIntent)}）`
     : 'Intent 基于关键词代理（无真实意向信号）';
-  return { intent, demandProof: clamp01(demandProof), matchedSignals, intentSignals, note };
+  return { intent, demandProof: demandProof === null ? null : clamp01(demandProof), matchedSignals, intentSignals, note };
 }
 
 const CJK_SCRIPT = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
@@ -681,7 +698,7 @@ function tedSupplySideResult(): LeadScoreResult {
   return {
     queue: 'rejected',
     totalScore: 0,
-    scores: { fit: 0, role: 0, intent: 0, demandProof: 0, dataQuality: 0, reachability: 0, engagement: 0 },
+    scores: { fit: 0, role: 0, intent: 0, demandProof: null, dataQuality: 0, reachability: 0, engagement: 0 },
     detail: {
       fitVerdict: 'no_match',
       ruleEvaluations: [],

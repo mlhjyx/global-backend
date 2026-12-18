@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { lockLearningProfile, preserveIsolatedFields } from './outreach-learning-isolation';
+import { lockCompanyProfile } from '../company/understanding-state';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { RequestContext } from '../auth/request-context';
@@ -86,8 +87,9 @@ import {
   syncThreeLayerOnIcpPatch,
   type GenerateIcpOverrides,
 } from './icp-three-layer';
-import { assertCurrentIcpProducts } from './live-product-scope';
-import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets } from '../discovery/plan-market-scope';
+import { assertCurrentIcpProducts, loadConfirmedIcpProducts } from './live-product-scope';
+import type { QueryPlanScopeSummaryDto } from './dto/qualification.dto';
+import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets, queryTargetCountries } from '../discovery/plan-market-scope';
 import { filterClaimsForProductScope, normalizeCaseFoldOfferingName } from './product-selection-scope';
 import {
   buildIcpGenerationPrompt,
@@ -1236,21 +1238,32 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `plan is ${plan.status}; only DRAFT can be confirmed` },
         });
       }
-      const icp = await tx.icpDefinition.findUnique({
+      const initialIcp = await tx.icpDefinition.findUnique({
         where: { id: plan.icpId, workspaceId: ctx.workspaceId },
-        select: { id: true, companyId: true, status: true, companyAttributes: true },
+        select: { companyId: true, status: true },
       });
-      if (!icp || icp.status !== 'ACTIVE') {
+      if (!initialIcp || initialIcp.status !== 'ACTIVE') {
         throw new ConflictException({
           error: {
             code: 'INVALID_STATE',
-            message: `icp is ${icp?.status ?? 'MISSING'}; activate the ICP with approved claims before confirming a query plan`,
+            message: `icp is ${initialIcp?.status ?? 'MISSING'}; activate the ICP with approved claims before confirming a query plan`,
           },
         });
       }
-      await assertCurrentIcpProducts(tx, ctx.workspaceId, icp);
+      await lockCompanyProfile(tx, ctx.workspaceId, initialIcp.companyId);
+      await assertCurrentPlanMarkets(tx, ctx.workspaceId, initialIcp.companyId, plan);
+      // 市场校验已锁住当前画像。只使用锁内重新读到的修订校验产品和文档、生成响应。
+      const icp = await tx.icpDefinition.findUniqueOrThrow({
+        where: { id: plan.icpId, workspaceId: ctx.workspaceId },
+        select: { companyId: true, companyAttributes: true, version: true },
+      });
+      const products = await loadConfirmedIcpProducts(tx, ctx.workspaceId, icp);
+      if (!products) {
+        throw new ConflictException({
+          error: { code: 'ICP_PRODUCT_SCOPE_INVALIDATED', message: '卖家产品已变更，请重新核对产品并确认画像' },
+        });
+      }
       await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, icp);
-      await assertCurrentPlanMarkets(tx, ctx.workspaceId, icp.companyId, plan);
       const effectiveClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, icp.companyId, {}, 'icp');
       if (effectiveClaims.claims.length === 0) {
         throw new ConflictException({
@@ -1260,10 +1273,31 @@ export class IcpService {
           },
         });
       }
-      return tx.discoveryQueryPlan.update({
+      const confirmed = await tx.discoveryQueryPlan.update({
         where: { id: planId, workspaceId: ctx.workspaceId, version: plan.version, status: 'DRAFT' },
         data: { status: 'READY', version: { increment: 1 } },
       });
+      const queries = Array.isArray(confirmed.queries) ? confirmed.queries : [];
+      const markets = new Set<string>();
+      for (const query of queries) {
+        if (!query || typeof query !== 'object' || Array.isArray(query)) continue;
+        const filters = query.filters;
+        if (!filters || typeof filters !== 'object' || Array.isArray(filters)) continue;
+        for (const market of queryTargetCountries(filters)) markets.add(market);
+      }
+      const estimate = confirmed.estimatedCostCents;
+      const scopeSummary: QueryPlanScopeSummaryDto = {
+        sellerCompanyId: icp.companyId,
+        confirmedProducts: [...products.values()],
+        markets: [...markets].sort(),
+        icpVersion: icp.version,
+        planVersion: confirmed.version,
+        buyerRoleLimit: planBuyerRoleLimit(icp.companyAttributes),
+        initialQueryCount: queries.length,
+        followUpScope: null,
+        estimatedCostCents: estimate !== null && Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null,
+      };
+      return { ...confirmed, scopeSummary };
     });
   }
 
@@ -1360,6 +1394,21 @@ export class IcpService {
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
     return icp;
   }
+}
+
+function planBuyerRoleLimit(attributes: Prisma.JsonValue): string[] | null {
+  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return null;
+  const scope = attributes.product_scope;
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope) || scope.strictBuyerRoles !== true) return null;
+  const roles = scope.selectedBuyerRoles;
+  if (!Array.isArray(roles) || !roles.every((role): role is string => typeof role === 'string')) return [];
+  try {
+    validateStrictBuyerRoles({ strictBuyerRoles: true, buyerRoles: roles });
+  } catch (error) {
+    if (error instanceof BadRequestException) return [];
+    throw error;
+  }
+  return [...new Set(roles)];
 }
 
 function preserveServerDocumentClaimDependencies(
