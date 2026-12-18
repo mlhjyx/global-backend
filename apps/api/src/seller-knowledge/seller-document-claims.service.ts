@@ -1411,10 +1411,12 @@ export class SellerDocumentClaimsService {
       if (documentFactKey(row.claim.statement) !== statementKey) return false;
       const snippet = row.evidence.snippet;
       if (snippet !== null && revokedClaimSourceTextKey(snippet) === quoteKey) return true;
-      if (row.documentContentSha256 !== reference.documentContentHash || row.parseRevision >= reference.parseRevision) {
+      if (row.documentContentSha256 !== reference.documentContentHash || row.parseRevision > reference.parseRevision) {
         return false;
       }
+      // 尾段续解析和失败页恢复也会在原版本自动抽取。人工另选证据仍需区分。
       if (automatic) return true;
+      if (row.parseRevision === reference.parseRevision) return false;
       if (snippet === null || !reparseQuoteKey) return false;
       // 直接建稿和重算可沿用同一引句或从原引句截取的完整部分。另行选择的新证据仍可送审。
       const previousQuote = documentFactKey(snippet);

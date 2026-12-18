@@ -137,11 +137,15 @@ const factKey = exactClaimStatementKey;
 export function revokedClaimStatementKey(text: string): string {
   return revokedClaimSourceTextKey(text)
     .replace(/[!！]$/u, '')
-    .replace(/["“](\p{L}(?:[^"“”]*\p{L})?)["”]/gu, '$1')
-    // 混合大小写、短单位、型号中的连字符、数字后的单位均保留原样。
-    .replace(/(?<![\p{L}\p{N}_+./-])[A-Z][a-z]{3,}(?![\p{L}\p{N}_+./-])/gu,
-      (word, offset: number, statement: string) =>
-        /\p{N}\s*°?\s*$/u.test(statement.slice(0, offset)) ? word : word.toLowerCase())
+    // 只消除独立短语外的成对排版符号，保留尺寸引号、数字分隔符和技术符号。
+    .replace(/(?<!\S)(?:"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)'|\(([^()\n]+)\))(?=[,，]?\s|$)/gu,
+      (original, double, curly, single, parens) => {
+        const phrase = double ?? curly ?? single ?? parens;
+        return /\p{L}/u.test(phrase) ? phrase : original;
+      })
+    .replace(/[,，](?=\s)/gu, '')
+    .replace(/(?<![\p{L}\p{N}_+./-])(?:The|[A-Z][a-z]{3,})(?![\p{L}\p{N}_+./-])/gu,
+      word => word.toLowerCase())
     .trimEnd();
 }
 
@@ -201,6 +205,7 @@ function websiteRevocationIndex(claims: readonly KnownClaim[]) {
   for (const claim of claims) {
     if (claim.status !== 'REVOKED' || claim.source?.type !== 'website') continue;
     const statement = revokedClaimStatementKey(claim.statement);
+    const rejectedPlaceholder = homepageClaim(claim) && claim.confidence === null;
     const proof = claim.verificationProof;
     const originalType = isPlainRecord(proof) && typeof proof.originalWebsiteType === 'string'
       ? proof.originalWebsiteType : null;
@@ -210,9 +215,11 @@ function websiteRevocationIndex(claims: readonly KnownClaim[]) {
       let statements = statementsBySource.get(source);
       if (!statements) statementsBySource.set(source, statements = new Set());
       statements.add(`${claim.type}:${statement}`);
+      // 首页占位草稿尚未分类，同站其他页面可能为同一句话补上类别。
+      if (rejectedPlaceholder) statements.add(`*:${statement}`);
       if (originalType) statements.add(`${originalType}:${statement}`);
     }
-    if (!homepageClaim(claim) || claim.confidence !== null) continue;
+    if (!rejectedPlaceholder) continue;
     for (const { sourceUrl, snippet } of claim.evidence) {
       if (!sourceUrl || !snippet) continue;
       const source = revokedWebsiteSourceKey(sourceUrl);
@@ -227,9 +234,11 @@ function websiteRevocationIndex(claims: readonly KnownClaim[]) {
     const source = revokedWebsiteSourceKey(url);
     const statements = source ? statementsBySource.get(source) : undefined;
     const quotes = source ? rejectedHomepageQuotes.get(`${source}:${pageKey}`) : undefined;
-    return (fact: ExtractedWebsiteClaim, snippet: string) =>
-      statements?.has(`${fact.type}:${revokedClaimStatementKey(fact.statement)}`) ||
-      quotes?.has(revokedClaimSourceTextKey(snippet));
+    return (fact: ExtractedWebsiteClaim, snippet: string) => {
+      const key = revokedClaimStatementKey(fact.statement);
+      return statements?.has(`${fact.type}:${key}`) || statements?.has(`*:${key}`) ||
+        quotes?.has(revokedClaimSourceTextKey(snippet));
+    };
   };
 }
 
