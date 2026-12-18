@@ -1108,17 +1108,16 @@ export function createStreamingDiscoveryActivities(deps: {
             select: { lastErrorCode: true, streamingL2ContactsCreated: true, run: { select: { status: true, phases: true } } },
           });
           if (job?.streamingL2ContactsCreated != null) return job.streamingL2ContactsCreated;
-          if (!job || job.lastErrorCode === 'L1_DUPLICATE_BUYER') {
-            assertActiveDiscoveryContext(context, args.workspaceId);
-            return 0;
-          }
-          if (!streamingWorkAllowed(job.run) || context.expiresAtMs <= Date.now()) {
+          const run = job?.run ?? await tx.discoveryRun.findUnique({
+            where: { id: args.runId, workspaceId: args.workspaceId }, select: { status: true, phases: true },
+          });
+          if (!streamingWorkAllowed(run) || context.expiresAtMs <= Date.now()) {
             const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
             if (delta) return { recovered: delta.created };
             assertActiveDiscoveryContext(context, args.workspaceId);
-            if (job.run.status !== 'RUNNING' && job.run.status !== 'DONE' && job.run.status !== 'PARTIAL') return 0;
             throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
           }
+          if (!job || job.lastErrorCode === 'L1_DUPLICATE_BUYER') return 0;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           return allowed ? null : 0;
         });
@@ -1213,10 +1212,13 @@ export function createStreamingDiscoveryActivities(deps: {
           if (job.contactsCreated !== null) return job.contactsCreated;
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
           if (!run) return contactsCreated;
-          if (run.status !== 'RUNNING' && run.status !== 'DONE' && run.status !== 'PARTIAL') {
-            // A parent can close while the contact transaction is committing.
+          if (!streamingWorkAllowed(run) || context.expiresAtMs <= Date.now()) {
+            // A stop can win the run lock after the contact transaction commits.
             const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
-            if (!delta) return contactsCreated;
+            if (!delta) {
+              assertActiveDiscoveryContext(context, args.workspaceId);
+              throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
+            }
             contactsCreated = delta.created;
           }
           const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => ({
