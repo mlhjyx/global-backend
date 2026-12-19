@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -80,12 +81,15 @@ export class FeedbackLearningService {
       const { profileFields } = await lockLearningProfile(tx, ctx.workspaceId, icpId);
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
-        select: { id: true, name: true, version: true, exclusions: true, companyAttributes: true },
+        select: { status: true, id: true, name: true, version: true, exclusions: true, companyAttributes: true },
       });
       if (!icp) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       }
 
+      if (['SUPERSEDED', 'ARCHIVED'].includes(icp.status)) throw new ConflictException({
+        error: { code: 'INVALID_STATE', message: '终态画像不可更新反馈' },
+      });
       const resolved = await this.resolveCompanyContext(tx, input);
       const evolution = applyFeedbackEvolutionToAttributes({
         existingAttributes: icp.companyAttributes,

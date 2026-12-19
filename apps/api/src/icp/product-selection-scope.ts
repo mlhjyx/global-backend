@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { extractModelCodes } from '../company/claim-evidence-grounding';
 import { readSelectionMarker } from '../company/offering-selection';
 import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
 import type { BuyerProcurementScenario } from '../discovery/buyer-procurement-scenarios';
@@ -171,6 +172,7 @@ export interface ScopedOutreachMaterialsResult {
   readonly claims: readonly { readonly id: string; readonly type: string; readonly statement: string }[];
   readonly selectedProductTerms: readonly string[];
   readonly excludedProductTerms: readonly string[];
+  readonly invalidatedFrozenProductNames?: readonly string[];
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -276,7 +278,7 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function buildProductPhraseRegex(term: string): RegExp | null {
+function buildProductPhraseRegex(term: string, completeIdentifiers = false): RegExp | null {
   const normalized = normalizeCaseFoldOfferingName(term);
   if (!normalized) return null;
   if (CJK_SCRIPT_RE.test(normalized)) {
@@ -284,8 +286,11 @@ function buildProductPhraseRegex(term: string): RegExp | null {
     return new RegExp(pattern, 'giu');
   }
   const pattern = escapeRegExp(normalized).replace(/\s+/gu, '[\\s\\-_/]+');
+  // Like identifierTokens, treat a slash as a separator at the ends of a phrase.
+  const before = completeIdentifiers ? '(?<![\\p{Script=Latin}\\p{N}_-])(?<![a-z0-9]\\.)' : '(?<![\\p{Script=Latin}\\p{N}])';
+  const after = completeIdentifiers ? '(?![\\p{Script=Latin}\\p{N}]|[-_.][a-z0-9])' : '(?![\\p{Script=Latin}\\p{N}])';
   return new RegExp(
-    `(?<![\\p{Script=Latin}\\p{N}])${pattern}(?:e?s)?(?![\\p{Script=Latin}\\p{N}])`,
+    `${before}${pattern}(?:e?s)?${after}`,
     'giu',
   );
 }
@@ -702,6 +707,7 @@ function uniqueNames(names: readonly string[], cap = 30): string[] {
 function extractDistinctExcludedModelTokens(
   selectedOfferings: readonly { readonly name: string; readonly description?: string | null }[],
   excludedNames: readonly string[],
+  maxTokens = 40,
 ): string[] {
   const selectedCorpus = selectedOfferings
     .map((o) => `${o.name} ${o.description ?? ''}`)
@@ -717,7 +723,155 @@ function extractDistinctExcludedModelTokens(
       }
     }
   }
-  return uniqueNames(tokens, 40);
+  return uniqueNames(tokens, maxTokens);
+}
+
+function normalizeIdentifierText(text: string): string {
+  return text.normalize('NFKC').replace(/(?<=[a-z0-9])[‐‑‒–—−](?=[a-z0-9])/giu, '-');
+}
+
+function identifierKey(token: string): string {
+  return token.toUpperCase().replace(/[-_]/gu, '');
+}
+
+const DRAFT_CALENDAR_PATTERN = String.raw`(?:Q[1-4]|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:[-_/]|\s+)(?:19|20)\d{2}`;
+const DRAFT_CALENDAR_RE = new RegExp('^' + DRAFT_CALENDAR_PATTERN + '$', 'iu');
+const DRAFT_IDENTIFIER_RE = new RegExp(String.raw`(?<![\p{Script=Latin}\p{N}])(?:(?:${DRAFT_CALENDAR_PATTERN}|GB\/T\d+(?:[.-]\d+)*)(?![-_][a-z0-9]|\.\d)|[a-z0-9]+(?:[-_][a-z0-9]+|\.\d+[a-z0-9]*)*)(?![\p{Script=Latin}\p{N}])`, 'giu');
+
+function identifierTokens(text: string) {
+  // Read the full lexical span first. An extractor must not infer A351 from ASTM-A351,
+  // or infer XR-610 from XR-610-US. A slash separates spans outside standards and dates.
+  return [...text.matchAll(DRAFT_IDENTIFIER_RE)]
+    .filter(match => /[a-z]/iu.test(match[0]) && /\d/u.test(match[0]))
+    .map(match => ({ token: match[0], key: identifierKey(match[0]), offset: match.index }));
+}
+
+const TECHNICAL_STANDARD_RE =
+  /^(?:ISO|IEC|UL|EN|GB(?:\/T)?|DIN|ASTM|ASME|ANSI|IEEE|IATF|JIS|BS|SAE|API|NFPA|VDE|NSF)[-_]?[A-Z]?\d+[A-Z]*(?:[.-]\d+)*$/iu;
+const TECHNICAL_RATING_RE =
+  /^(?:(?:DN|PN|IP|IK|NEMA|RJ|HEPA)[-_]?\d{1,4}[A-Z]?|RS[-_]?(?:232|422|485)|(?:AC|DC)[-_]?\d+(?:[-_]\d+)?[VA]|M\d{1,2}-\d{1,2}P)$/iu;
+const MATERIAL_GRADE_RE =
+  /^(?:(?:SS|SUS|AISI|AL)[-_]?\d{3,4}[A-Z]?|Q(?:195|215|235|275|345|355|390|420|460)[A-F]?|S(?:235|275|355|420|460)(?:J[02R]|K2|N[L]?|M[L]?)?|S\d{5}|A356|C276)$/iu;
+const REFRIGERANT_RE = /^R(?:32|134A|290|[45]\d{2}[A-Z]|1234Y[EF])$/iu;
+
+function isDraftSpecification(text: string, token: string, offset: number): boolean {
+  return DRAFT_CALENDAR_RE.test(token) || TECHNICAL_STANDARD_RE.test(token) ||
+    TECHNICAL_RATING_RE.test(token) || MATERIAL_GRADE_RE.test(token) || REFRIGERANT_RE.test(token) ||
+    (/^V-[012]$/iu.test(token) && /\bUL\s*94\s*$/iu.test(text.slice(Math.max(0, offset - 12), offset)));
+}
+
+function catalogIdentifiers(names: readonly string[]): Map<string, string> {
+  const codes = new Map<string, string>();
+  for (const name of names) {
+    const normalized = normalizeIdentifierText(name).trim();
+    const hints = extractModelCodes(normalized.replace(/_/gu, '-').toUpperCase());
+    for (const { token, key, offset } of identifierTokens(normalized)) {
+      // A complete catalog label or an explicitly delimited serial in one is stronger
+      // evidence than the generic extractor. Descriptive standards cannot seed model families.
+      if (token === normalized || labelsModel(normalized, offset, token.length) ||
+        (!isDraftSpecification(normalized, token, offset) &&
+        (/^[a-z]+[-_]\d{2,}/iu.test(token) || hints.has(key)))) {
+        codes.set(key, token);
+      }
+    }
+  }
+  return codes;
+}
+
+function identifierFamily(key: string): string | undefined {
+  return /^([A-Z]+)\d/u.exec(key)?.[1];
+}
+
+function draftModelScope(selectedTerms: readonly string[], excludedTerms: readonly string[]) {
+  const selected = new Set(catalogIdentifiers(selectedTerms).keys());
+  const excluded = new Set(catalogIdentifiers(excludedTerms).keys());
+  const families = new Set([...selected, ...excluded].map(identifierFamily));
+  families.delete(undefined);
+  return { selected, excluded, families, excludedNames: new Set(excludedTerms.map(normalizeCaseFoldOfferingName)) };
+}
+
+function emailExcludedTerms(selectedNames: readonly string[], excludedNames: readonly string[]): string[] {
+  const selected = catalogIdentifiers(selectedNames);
+  const codes = [...catalogIdentifiers(excludedNames)].filter(([key]) => !selected.has(key));
+  return uniqueNames([...excludedNames, ...codes.map(([, token]) => token)], Infinity);
+}
+
+function isStandaloneIdentifier(text: string): boolean {
+  const normalized = normalizeIdentifierText(text).trim();
+  return identifierTokens(normalized)[0]?.token === normalized;
+}
+
+function identifiesProduct(text: string, offset: number): boolean {
+  const before = text.slice(Math.max(0, offset - 48), offset);
+  return /(?:\b(?:model|sku|part\s+(?:number|no\.?)|quote|offer|sell|supply|provide|purchase|order)|型号|款式|报价|提供|供应)\s*(?:[:#：]\s*)?$/iu.test(before);
+}
+
+function labelsModel(text: string, offset: number, length: number): boolean {
+  return /(?:\b(?:model|sku|part\s+(?:number|no\.?))|型号|款式)\s*(?:[:#：]\s*)?$/iu.test(text.slice(Math.max(0, offset - 48), offset)) ||
+    /^\s+(?:model|sku)\b|^\s*(?:型号|款式)/iu.test(text.slice(offset + length));
+}
+
+function labelsQuotation(text: string, offset: number, length: number): boolean {
+  return /(?:\bquote|报价)\s*(?:[:#：]\s*)?$/iu.test(text.slice(Math.max(0, offset - 48), offset)) ||
+    /^\s+(?:quote|quotation)\b|^\s*报价/iu.test(text.slice(offset + length));
+}
+
+function inspectDraftIdentifiers(
+  text: string,
+  scope: ReturnType<typeof draftModelScope>,
+  explicit: boolean,
+  approved: ReadonlySet<string> | undefined,
+  attributed: boolean,
+) {
+  let mentionsSelected = false;
+  const excluded: string[] = [];
+  const tokens = identifierTokens(text);
+  for (const [index, { token, key, offset }] of tokens.entries()) {
+    // Check literal identities before interpreting a lowercase English plural.
+    const singular = token.endsWith('s') && !scope.selected.has(key) && !scope.excluded.has(key) ? key.slice(0, -1) : key;
+    if (scope.selected.has(singular)) {
+      mentionsSelected = true;
+      continue;
+    }
+    if (scope.excluded.has(singular) || [...token.matchAll(/[-_A-Z.]/giu)].some(part =>
+      scope.excluded.has(identifierKey(token.slice(0, part.index))))) {
+      excluded.push(token);
+      continue;
+    }
+    if (!explicit || scope.selected.size === 0) continue;
+    const modelLabel = labelsModel(text, offset, token.length);
+    if (!modelLabel && isDraftSpecification(text, token, offset)) continue;
+    const family = identifierFamily(key);
+    if (family && scope.families.has(family)) {
+      excluded.push(token);
+      continue;
+    }
+    // Unrelated identifiers are ambiguous. Scope-owned claims can describe a standard,
+    // material or interface, but cannot rely on that attribution to introduce another SKU.
+    const adjacent = [tokens[index - 1], tokens[index + 1]];
+    const coordinated = adjacent.some(other => other && scope.selected.has(other.key) &&
+      /^\s*(?:,|&|and|or|与|和|或|、)\s*$/iu.test(other.offset < offset
+        ? text.slice(other.offset + other.token.length, offset)
+        : text.slice(offset + token.length, other.offset)));
+    const after = text.slice(offset + token.length);
+    const quotation = labelsQuotation(text, offset, token.length);
+    const delimitedPrefix = /^[A-Z]{1,10}[-_]\d{2,}/u;
+    const delimited = delimitedPrefix.test(token);
+    const salesVerb = identifiesProduct(text, offset);
+    const bareModelOffer = salesVerb && /^[ \t]*(?:[\n.!?。！？,，;；]|$)/u.test(after) &&
+      delimitedPrefix.test(token.toUpperCase());
+    // Scope-approved attributes remain usable after ordinary sales verbs. Explicit
+    // model labels, quotations and bare model offers still get checked.
+    if (approved?.has(key) && !modelLabel && !coordinated && !quotation && !bareModelOffer) continue;
+    const productUse = salesVerb || modelLabel || coordinated || quotation;
+    if (delimited && productUse) {
+      excluded.push(token);
+    } else if ((productUse || (delimited && !attributed)) &&
+        extractModelCodes(token.replace(/_/gu, '-').toUpperCase()).has(key)) {
+      excluded.push(token);
+    }
+  }
+  return { mentionsSelected, excluded };
 }
 
 /**
@@ -729,6 +883,8 @@ export function analyzeProductMentions(
   rawText: string,
   selectedTerms: readonly string[],
   excludedTerms: readonly string[],
+  maxExcludedTerms = 100,
+  completeIdentifiers = false,
 ): { readonly mentionsSelected: boolean; readonly mentionsExcluded: boolean } {
   const trimmed = rawText.trim();
   if (!trimmed) return { mentionsSelected: false, mentionsExcluded: false };
@@ -740,7 +896,7 @@ export function analyzeProductMentions(
     const norm = normalizeCaseFoldOfferingName(term);
     if (norm) entries.push({ term, normLen: norm.length, kind: 'selected' });
   }
-  for (const term of uniqueNames(excludedTerms, 100)) {
+  for (const term of uniqueNames(excludedTerms, maxExcludedTerms)) {
     const norm = normalizeCaseFoldOfferingName(term);
     if (norm && !selectedNormSet.has(norm)) {
       entries.push({ term, normLen: norm.length, kind: 'excluded' });
@@ -754,7 +910,7 @@ export function analyzeProductMentions(
   let mentionsExcluded = false;
 
   for (const entry of entries) {
-    const regex = buildProductPhraseRegex(entry.term);
+    const regex = buildProductPhraseRegex(entry.term, completeIdentifiers);
     if (!regex) continue;
     let hit = false;
     working = working.replace(regex, () => {
@@ -780,6 +936,9 @@ export function filterClaimsForProductScope<T extends { readonly id: string; rea
     readonly selectedOfferings: readonly { readonly name: string; readonly description?: string | null }[];
     readonly excludedOfferingNames: readonly string[];
     readonly strictProductAttribution: boolean;
+    readonly allowUnattributedClaim?: (claim: T) => boolean;
+    readonly emailFirstDraft?: boolean;
+    readonly hasVerifiedOfferingAttribution?: (claim: T) => boolean;
   },
 ): { readonly claims: T[]; readonly hasScopedProductClaim: boolean } {
   const selectedNames = uniqueNames(input.selectedOfferings.map((o) => o.name), 50);
@@ -796,16 +955,27 @@ export function filterClaimsForProductScope<T extends { readonly id: string; rea
     }
   }
 
-  const baseExcluded = uniqueNames([...input.excludedOfferingNames, ...extraExcludedFromProfileClaims], 100)
+  const baseExcluded = uniqueNames([...input.excludedOfferingNames, ...extraExcludedFromProfileClaims],
+    input.emailFirstDraft ? Infinity : 100)
     .filter((name) => !selectedSet.has(normalizeCaseFoldOfferingName(name)));
-  const excludedModelTokens = extractDistinctExcludedModelTokens(input.selectedOfferings, baseExcluded);
-  const allExcludedTerms = uniqueNames([...baseExcluded, ...excludedModelTokens], 120);
+  const modelScope = input.emailFirstDraft ? draftModelScope(input.selectedOfferings.map(o => o.name), baseExcluded) : undefined;
+  const allExcludedTerms = modelScope ? baseExcluded : uniqueNames([
+    ...baseExcluded, ...extractDistinctExcludedModelTokens(input.selectedOfferings, baseExcluded),
+  ], 120);
+  const phraseExclusions = modelScope ? allExcludedTerms.filter(term => !isStandaloneIdentifier(term)) : allExcludedTerms;
 
   const kept: T[] = [];
   let hasScopedProductClaim = false;
 
   for (const claim of claims) {
     const statement = claim.statement.trim();
+    const modelMentions = modelScope && inspectDraftIdentifiers(
+      normalizeIdentifierText(statement), modelScope, input.strictProductAttribution, undefined,
+      input.hasVerifiedOfferingAttribution?.(claim) === true,
+    );
+    if (modelMentions?.excluded.length) {
+      continue;
+    }
     const profileMatch = PROFILE_PRODUCT_CLAIM_RE.exec(statement);
     if (profileMatch?.[1]) {
       const declaredNorm = normalizeCaseFoldOfferingName(profileMatch[1]);
@@ -819,21 +989,23 @@ export function filterClaimsForProductScope<T extends { readonly id: string; rea
     const { mentionsSelected, mentionsExcluded } = analyzeProductMentions(
       statement,
       selectedNames,
-      allExcludedTerms,
+      phraseExclusions,
+      input.emailFirstDraft ? Infinity : 100,
+      input.emailFirstDraft,
     );
 
     if (mentionsExcluded) {
       continue;
     }
 
-    if (mentionsSelected) {
+    if (mentionsSelected || (input.strictProductAttribution && modelMentions?.mentionsSelected)) {
       kept.push(claim);
       hasScopedProductClaim = true;
       continue;
     }
 
     const claimType = claim.type.trim().toLowerCase();
-    if (!input.strictProductAttribution || allExcludedTerms.length === 0) {
+    if (!input.strictProductAttribution || allExcludedTerms.length === 0 || input.allowUnattributedClaim?.(claim)) {
       kept.push(claim);
       if (!COMPANY_WIDE_CLAIM_TYPES.has(claimType)) {
         hasScopedProductClaim = selectedNames.length > 0;
@@ -1066,6 +1238,7 @@ export function readFrozenProductScope(
  * - Checks live offering withdrawal (`selectedByUser: false`), deletion, rename, and core content digest changes (`换型号`);
  * - Filters out unrelated offerings, claims, and multi-product summary leaks;
  * - Preserves full compatibility for legacy unscoped customers.
+ * The first-draft service alone supplies document claim IDs and their product bindings from R11 in the same transaction.
  */
 export function scopeSellerMaterialsForOutreach(input: {
   readonly seller: {
@@ -1083,7 +1256,9 @@ export function scopeSellerMaterialsForOutreach(input: {
   readonly offerings: readonly OutreachOfferingCandidate[];
   readonly claims: readonly OutreachClaimCandidate[];
   readonly now?: Date;
-}): ScopedOutreachMaterialsResult {
+}, verifiedEmailDocumentClaims?: ReadonlyMap<string, string | null>,
+): ScopedOutreachMaterialsResult {
+  const emailFirstDraft = verifiedEmailDocumentClaims !== undefined;
   const nowMs = (input.now ?? new Date()).getTime();
   const sellerOfferings = input.offerings.filter(
     (o) =>
@@ -1093,7 +1268,7 @@ export function scopeSellerMaterialsForOutreach(input: {
   const validClaims = input.claims.filter((c) => {
     if (c.companyId !== undefined && c.companyId !== input.seller.id) return false;
     if (c.status !== undefined && c.status !== 'APPROVED') return false;
-    if (c.hasDocumentEvidence) return false;
+    if (c.hasDocumentEvidence && !verifiedEmailDocumentClaims?.has(c.id)) return false;
     if (c.validUntil !== undefined && c.validUntil !== null) {
       const exp = c.validUntil instanceof Date ? c.validUntil.getTime() : new Date(c.validUntil).getTime();
       if (!Number.isFinite(exp) || exp <= nowMs) return false;
@@ -1169,13 +1344,17 @@ export function scopeSellerMaterialsForOutreach(input: {
       (o) => readSelectionMarker(o.attributes)?.selectedByUser !== false,
     );
     const withdrawnNames = sellerOfferings
-      .filter((o) => readSelectionMarker(o.attributes)?.selectedByUser === true ? false : readSelectionMarker(o.attributes)?.selectedByUser === false)
+      .filter((o) => readSelectionMarker(o.attributes)?.selectedByUser === false)
       .map((o) => o.name);
+    const activeForClaimCheck = emailFirstDraft ? activeOfferings.map(({ name }) => ({ name })) : activeOfferings;
+    const excludedTerms = emailFirstDraft ? emailExcludedTerms(activeForClaimCheck.map(o => o.name), withdrawnNames)
+      : uniqueNames(withdrawnNames);
     const filteredClaims = withdrawnNames.length > 0
       ? filterClaimsForProductScope(validClaims, {
-          selectedOfferings: activeOfferings,
+          selectedOfferings: activeForClaimCheck,
           excludedOfferingNames: withdrawnNames,
           strictProductAttribution: false,
+          emailFirstDraft,
         }).claims
       : [...validClaims];
 
@@ -1186,9 +1365,10 @@ export function scopeSellerMaterialsForOutreach(input: {
       isExplicitScope: false,
       summary: input.seller.summary,
       offerings: activeOfferings.slice(0, 10).map((o) => ({ id: o.id, name: o.name, description: o.description })),
-      claims: filteredClaims.slice(0, 20).map((c) => ({ id: c.id, type: c.type, statement: c.statement })),
-      selectedProductTerms: uniqueNames(activeOfferings.map((o) => o.name)),
-      excludedProductTerms: uniqueNames(withdrawnNames),
+      claims: (verifiedEmailDocumentClaims ? filteredClaims : filteredClaims.slice(0, 20))
+        .map((c) => ({ id: c.id, type: c.type, statement: c.statement })),
+      selectedProductTerms: uniqueNames(activeOfferings.map((o) => o.name), emailFirstDraft ? Infinity : 30),
+      excludedProductTerms: excludedTerms,
     };
   }
 
@@ -1254,33 +1434,28 @@ export function scopeSellerMaterialsForOutreach(input: {
   }
 
   // Only verified live offerings (or frozen confirmed names that were not withdrawn/renamed/mutated) may anchor claims.
-  const invalidatedFrozenNames = new Set(
-    scope.confirmedItems
-      .filter((frozen) => {
-        if (!frozen.offeringId) {
-          const matches = sellerOfferings.filter(
-            (o) => normalizeCaseFoldOfferingName(o.name) === normalizeCaseFoldOfferingName(frozen.name),
-          );
-          return matches.length === 1 && readSelectionMarker(matches[0]!.attributes)?.selectedByUser === false;
-        }
-        const live = sellerOfferings.find((o) => o.id.toLowerCase() === frozen.offeringId!.toLowerCase());
-        if (!live) return true;
-        if (readSelectionMarker(live.attributes)?.selectedByUser === false) return true;
-        if (normalizeCaseFoldOfferingName(live.name) !== normalizeCaseFoldOfferingName(frozen.name)) return true;
-        if (
-          frozen.coreDigest &&
-          offeringCoreDigest({ companyId: input.seller.id, name: live.name, description: live.description }) !== frozen.coreDigest
-        ) {
-          return true;
-        }
-        return false;
-      })
-      .map((frozen) => normalizeCaseFoldOfferingName(frozen.name)),
-  );
+  const invalidatedFrozenItems = scope.confirmedItems.filter((frozen) => {
+    if (!frozen.offeringId) {
+      const matches = sellerOfferings.filter(
+        (o) => normalizeCaseFoldOfferingName(o.name) === normalizeCaseFoldOfferingName(frozen.name),
+      );
+      return (matches.length > 1 && emailFirstDraft) ||
+        (matches.length === 1 && readSelectionMarker(matches[0]!.attributes)?.selectedByUser === false);
+    }
+    const live = sellerOfferings.find((o) => o.id.toLowerCase() === frozen.offeringId!.toLowerCase());
+    if (!live) return true;
+    if (readSelectionMarker(live.attributes)?.selectedByUser === false) return true;
+    if (normalizeCaseFoldOfferingName(live.name) !== normalizeCaseFoldOfferingName(frozen.name)) return true;
+    return Boolean(
+      frozen.coreDigest &&
+      offeringCoreDigest({ companyId: input.seller.id, name: live.name, description: live.description }) !== frozen.coreDigest
+    );
+  });
+  const invalidatedFrozenNames = new Set(invalidatedFrozenItems.map(item => normalizeCaseFoldOfferingName(item.name)));
 
   const selectedOfferingsForClaimCheck: readonly { readonly name: string; readonly description?: string | null }[] =
     scopedOfferings.length > 0
-      ? scopedOfferings
+      ? (emailFirstDraft ? scopedOfferings.map(({ name }) => ({ name })) : scopedOfferings)
       : scope.confirmedItems
           .filter((item) => !item.offeringId && !invalidatedFrozenNames.has(normalizeCaseFoldOfferingName(item.name)))
           .map((item) => ({ name: item.name, description: null }));
@@ -1288,6 +1463,7 @@ export function scopeSellerMaterialsForOutreach(input: {
   const selectedNameSet = new Set(
     selectedOfferingsForClaimCheck.map((o) => normalizeCaseFoldOfferingName(o.name)),
   );
+  const invalidatedFrozenProductNames = emailFirstDraft ? invalidatedFrozenItems.map(item => item.name) : [];
   const excludedOfferingNames = uniqueNames([
     ...sellerOfferings
       .filter((o) => !seenScopedIds.has(o.id) && !selectedNameSet.has(normalizeCaseFoldOfferingName(o.name)))
@@ -1296,14 +1472,31 @@ export function scopeSellerMaterialsForOutreach(input: {
       .filter((o) => invalidatedFrozenNames.has(normalizeCaseFoldOfferingName(o.name)) || !seenScopedIds.has(o.id))
       .filter((o) => !seenScopedIds.has(o.id))
       .map((o) => o.name),
-  ]);
+    ...invalidatedFrozenProductNames,
+  ], emailFirstDraft ? Infinity : 30);
+  const selectedTerms = uniqueNames(selectedOfferingsForClaimCheck.map((o) => o.name), emailFirstDraft ? Infinity : 30);
+  const modelScope = emailFirstDraft ? draftModelScope(selectedTerms, excludedOfferingNames) : undefined;
+  const hasVerifiedOfferingAttribution = (claim: OutreachClaimCandidate) => {
+    const offeringId = verifiedEmailDocumentClaims?.get(claim.id);
+    return Boolean(offeringId && seenScopedIds.has(offeringId));
+  };
 
+  const claimCandidates = modelScope && scopedOfferings.length === 0
+    ? validClaims.filter(claim => !claim.hasDocumentEvidence ||
+        analyzeProductMentions(claim.statement, selectedTerms, [], Infinity, true).mentionsSelected ||
+        inspectDraftIdentifiers(normalizeIdentifierText(claim.statement), modelScope, true, undefined, false).mentionsSelected)
+    : validClaims;
   const { claims: scopedClaims, hasScopedProductClaim } =
     selectedOfferingsForClaimCheck.length > 0
-      ? filterClaimsForProductScope(validClaims, {
+      ? filterClaimsForProductScope(claimCandidates, {
           selectedOfferings: selectedOfferingsForClaimCheck,
           excludedOfferingNames,
           strictProductAttribution: true,
+          emailFirstDraft,
+          hasVerifiedOfferingAttribution,
+          allowUnattributedClaim: verifiedEmailDocumentClaims && scopedOfferings.length > 0
+            ? claim => !claim.hasDocumentEvidence || hasVerifiedOfferingAttribution(claim)
+            : undefined,
         })
       : { claims: [], hasScopedProductClaim: false };
 
@@ -1321,13 +1514,9 @@ export function scopeSellerMaterialsForOutreach(input: {
     };
   }
 
-  const excludedModelTokens = extractDistinctExcludedModelTokens(
-    selectedOfferingsForClaimCheck,
-    excludedOfferingNames,
-  );
-  const allExcludedTerms = uniqueNames([...excludedOfferingNames, ...excludedModelTokens], 120);
-  const selectedTerms = uniqueNames(selectedOfferingsForClaimCheck.map((o) => o.name));
-
+  const allExcludedTerms = emailFirstDraft ? emailExcludedTerms(selectedTerms, excludedOfferingNames) : uniqueNames([
+    ...excludedOfferingNames, ...extractDistinctExcludedModelTokens(selectedOfferingsForClaimCheck, excludedOfferingNames),
+  ], 120);
   let scopedSummary = input.seller.summary;
   if (scopedSummary && allExcludedTerms.length > 0) {
     const summaryMentions = analyzeProductMentions(scopedSummary, selectedTerms, allExcludedTerms);
@@ -1343,35 +1532,120 @@ export function scopeSellerMaterialsForOutreach(input: {
     isExplicitScope: true,
     summary: scopedSummary,
     offerings: scopedOfferings.slice(0, 10).map((o) => ({ id: o.id, name: o.name, description: o.description })),
-    claims: scopedClaims.slice(0, 20).map((c) => ({ id: c.id, type: c.type, statement: c.statement })),
+    claims: (verifiedEmailDocumentClaims ? scopedClaims : scopedClaims.slice(0, 20))
+      .map((c) => ({ id: c.id, type: c.type, statement: c.statement })),
     selectedProductTerms: selectedTerms,
     excludedProductTerms: allExcludedTerms,
+    ...(invalidatedFrozenProductNames.length > 0 && { invalidatedFrozenProductNames }),
   };
 }
 
-/**
- * Output guard: checks whether model-generated outreach text leaked any excluded seller product
- * that does not legitimately appear in buyer context (such as buyer company name or carried brands).
- */
+function isTranslatedCompanyAddress(text: string, offset: number, company: string): boolean {
+  const before = text.slice(text.lastIndexOf('\n', offset - 1) + 1, offset).trim();
+  const after = text.slice(offset + company.length);
+  if (/^(?:尊敬的|致)$/u.test(before)) return /^[ \t]*[:：]/u.test(after);
+  const addressEnd = /^[ \t]*(?:[,，:：。.!！?？\n]|$)/u;
+  if (!before) {
+    const greeting = /^[ \t]*(?:团队[ \t]*)?(?:您|你)好/u.exec(after);
+    return Boolean(greeting && addressEnd.test(after.slice(greeting[0].length)));
+  }
+  // After a greeting and comma, a generic 公司 or 集团 ending can also be a sentence.
+  return /^(?:您|你)好[ \t]*[,，:：]$/u.test(before) &&
+    /(?:有限责任公司|有限公司)$/u.test(company) && addressEnd.test(after);
+}
+
+function maskDraftEntities(
+  text: string,
+  scope: ReturnType<typeof draftModelScope>,
+  entityTexts: readonly string[],
+  companyNames: readonly string[],
+): string {
+  const literalPhrase = (name: string, kind: 'context' | 'company') => ({
+    pattern: escapeRegExp(normalizeIdentifierText(name).trim()).replace(/\s+/gu, '\\s+'),
+    length: name.length,
+    kind,
+  });
+  const phrases: { pattern: string; length: number; kind: 'context' | 'company' | 'translated' }[] = [
+    ...entityTexts.map(name => literalPhrase(name, 'context')),
+    ...companyNames.map(name => literalPhrase(name, 'company')),
+  ];
+  for (const name of companyNames) {
+    const normalized = normalizeIdentifierText(name);
+    const first = identifierTokens(normalized)[0];
+    if (!first) continue;
+    const followingWord = /^\s+([a-z][a-z'-]+)/iu.exec(normalized.slice(first.offset + first.token.length));
+    const shortName = normalized.slice(0, first.offset + first.token.length + (followingWord?.[0].length ?? 0)).trim();
+    if (shortName.length > first.token.length) {
+      phrases.push(literalPhrase(shortName, 'context'));
+    }
+    const companyStem = String.raw`(?:(?![的给]|(?:贵|我|本|该)(?:公司|司|集团|方)|供(?!应链)|转交|发送|面向|用于|适[合用])\p{Script=Han}){1,16}?`;
+    phrases.push({
+      pattern: String.raw`${escapeRegExp(first.token)}[ \t]*${companyStem}(?:有限责任公司|有限公司|集团|公司)`,
+      length: first.token.length + 2,
+      kind: 'translated',
+    });
+  }
+  let masked = text;
+  for (const { pattern, kind } of phrases.sort((a, b) => b.length - a.length)) {
+    if (!pattern) continue;
+    const regex = new RegExp(`(?<![\\p{Script=Latin}\\p{N}_/-])(?<![a-z0-9]\\.)${pattern}(?![\\p{Script=Latin}\\p{N}]|[-_/.][a-z0-9])`, 'giu');
+    masked = masked.replace(regex, (match, offset: number) => {
+      if (scope.excluded.has(identifierKey(match)) || scope.excludedNames.has(normalizeCaseFoldOfferingName(match))) return match;
+      const [firstIdentifier] = identifierTokens(match);
+      if (kind === 'translated') {
+        if (!firstIdentifier || !isTranslatedCompanyAddress(text, offset, match)) return match;
+        const modelOffset = offset + firstIdentifier.offset;
+        if (labelsModel(text, modelOffset, firstIdentifier.token.length) ||
+            labelsQuotation(text, modelOffset, firstIdentifier.token.length)) return match;
+        // The leading code can belong to a company address. A matching product
+        // phrase within that address still has to reach the product check.
+        if ([...scope.excludedNames].some(name =>
+          !isStandaloneIdentifier(name) && buildProductPhraseRegex(name, true)?.test(match))) return match;
+      }
+      if (firstIdentifier) {
+        const fullCompany = kind === 'company' && firstIdentifier.token !== match;
+        if (labelsModel(text, offset, match.length) || (!fullCompany && identifiesProduct(text, offset))) return match;
+      }
+      return ' '.repeat(match.length);
+    });
+  }
+  return masked;
+}
+
+/** Checks generated and stored drafts against the current seller product scope. */
 export function findLeakedExcludedProductsInDraft(input: {
   readonly draftTexts: readonly string[];
   readonly buyerContextTexts: readonly string[];
   readonly selectedProductTerms: readonly string[];
   readonly excludedProductTerms: readonly string[];
+  readonly modelScope?: 'selected' | 'excluded';
+  readonly companyNames?: readonly string[];
+  readonly approvedFactTexts?: readonly string[];
 }): string[] {
-  if (input.excludedProductTerms.length === 0) return [];
-  const safeTerms = uniqueNames([
-    ...input.selectedProductTerms,
-    ...input.buyerContextTexts.filter(Boolean),
+  if (input.excludedProductTerms.length === 0 && input.modelScope !== 'selected') return [];
+  const scope = input.modelScope && draftModelScope(input.selectedProductTerms, input.excludedProductTerms);
+  const safeTerms = scope ? input.selectedProductTerms : uniqueNames([
+    ...input.selectedProductTerms, ...input.buyerContextTexts.filter(Boolean),
   ], 80);
+  const draftTexts = scope ? input.draftTexts.map(text => maskDraftEntities(
+    normalizeIdentifierText(text), scope, input.buyerContextTexts, input.companyNames ?? [],
+  )) : input.draftTexts;
   const leaked: string[] = [];
   for (const excluded of input.excludedProductTerms) {
-    const mentionedInDraft = input.draftTexts.some((draftText) => {
-      const res = analyzeProductMentions(draftText, safeTerms, [excluded]);
+    if (scope && isStandaloneIdentifier(excluded)) continue;
+    const mentionedInDraft = draftTexts.some((draftText) => {
+      const res = analyzeProductMentions(draftText, safeTerms, [excluded], 100, Boolean(scope));
       return res.mentionsExcluded;
     });
     if (mentionedInDraft) {
       leaked.push(excluded);
+    }
+  }
+  if (scope) {
+    const approved = new Set((input.approvedFactTexts ?? []).flatMap(text =>
+      identifierTokens(normalizeIdentifierText(text)).map(item => item.key)));
+    for (const draftText of draftTexts) {
+      leaked.push(...inspectDraftIdentifiers(draftText, scope, input.modelScope === 'selected', approved, false).excluded);
     }
   }
   return uniqueNames(leaked, 20);

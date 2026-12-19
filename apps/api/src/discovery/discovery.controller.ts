@@ -1,7 +1,7 @@
 import { AllowImageContactReview, REVIEW_KINDS, REVIEW_BASES } from '../auth/image-contact-review';
 import { parsePublishedNumberTarget } from './published-number-claim';
 import {
-  Body,
+  BadRequestException, Body,
   Controller,
   Get,
   HttpCode,
@@ -18,6 +18,7 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Is
   Max, MaxLength, Min, ValidateNested, ValidateIf,
 } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
+import { AllowDiscoveryTaskClaim } from '../auth/discovery-task-claim.decorator';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
 import { RequestContext } from '../auth/request-context';
@@ -403,6 +404,11 @@ class ExecuteTaskRefDto {
 }
 
 class ExecuteQueryPlanDto {
+  @ApiPropertyOptional({ format: 'uuid', description: '受管执行的确认引用，必须同时提供 attemptId 与 taskRef' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsUUID()
+  confirmationId?: string;
+
   @ApiPropertyOptional({ enum: ['manufacturer-network/v1', 'manufacturer-network/v2'], description: 'Explicit frozen manufacturer evidence execution revision.' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(['manufacturer-network/v1', 'manufacturer-network/v2'])
@@ -450,7 +456,31 @@ export class DiscoveryController {
     return envelope(await this.discovery.getV3PlanContext(ctx, planId));
   }
 
+  @Post('query-plans/:planId/execution-preview')
+  @AllowDiscoveryTaskClaim()
+  @RequireScopes('acquisition:write')
+  @HttpCode(200)
+  @ApiOperation({ summary: '核对受管执行范围，不创建运行或消耗操作键' })
+  @ApiResponse({ status: 400, description: '缺少任务或操作编号' })
+  @ApiResponse({ status: 401, description: '身份无效' })
+  @ApiResponse({ status: 403, description: '无执行权限' })
+  @ApiResponse({ status: 404, description: '计划不存在' })
+  @ApiResponse({ status: 409, description: '操作绑定冲突或计划不可执行' })
+  @ApiResponse({ status: 503, description: '授权或来源暂不可核实' })
+  @ApiEnvelope({ type: 'object', required: ['confirmationId'], properties: {
+    runId: { type: 'string', format: 'uuid' }, status: { type: 'string' },
+    confirmationId: { type: 'string', format: 'uuid' }, sourceDegradations: { type: 'array', items: { type: 'string' } },
+    queryCount: { type: 'integer' },
+  } })
+  async previewExecution(@Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string,
+    @Body() dto: ExecuteQueryPlanDto) {
+    if (!dto?.confirmationId || !dto.attemptId || !dto.taskRef) throw new BadRequestException({ error: { code: 'MANAGED_ATTEMPT_REQUIRED', message: '确认执行需提供任务和显式操作编号' } });
+    return envelope(await this.discovery.previewExecution(ctx, planId, dto.confirmationId, dto.attemptId,
+      dto.taskRef, dto.manufacturerNetworkRevision));
+  }
+
   @Post('query-plans/:planId/execute')
+  @AllowDiscoveryTaskClaim()
   @RequireScopes('acquisition:write')
   @HttpCode(202)
   @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须提供新有效键）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
@@ -479,6 +509,7 @@ export class DiscoveryController {
       type: 'object',
       required: ['runId', 'status'],
       properties: {
+        confirmationId: { type: 'string', format: 'uuid' },
         runId: { type: 'string', format: 'uuid' },
         status: { type: 'string' },
       },
@@ -490,8 +521,8 @@ export class DiscoveryController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Body() dto?: ExecuteQueryPlanDto,
   ) {
-    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision);
-    return envelope({ runId: run.id, status: run.status });
+    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision, dto?.confirmationId);
+    return envelope({ runId: run.id, status: run.status, ...(run.confirmationId ? { confirmationId: run.confirmationId } : {}) });
   }
 
   @Post('discovery-runs/:runId/cancel')

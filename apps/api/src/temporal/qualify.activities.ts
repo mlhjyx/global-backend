@@ -1,3 +1,4 @@
+import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { buyerRoleStatus } from '../discovery/buyer-role-scope';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
@@ -301,12 +302,14 @@ export function createQualifyActivities(deps: {
       const { icpForScoring, discoveryRunId, fromJobs, icpAttributes } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
-          const icp = await tx.icpDefinition.findUnique({
-            where: { id: args.icpId },
-            include: { rules: true, roles: true },
-          });
+          const icp = args.discoveryRunId
+            ? await loadRunIcp(tx, { workspaceId: args.workspaceId, icpId: args.icpId, runId: args.discoveryRunId })
+            : await tx.icpDefinition.findUnique({
+              where: { id: args.icpId },
+              include: { rules: true, roles: true },
+            });
           if (!icp) throw new Error(`icp ${args.icpId} not found`);
-          if (icp.status !== 'ACTIVE') throw new Error(`icp is ${icp.status}; qualify requires ACTIVE`);
+          if (!args.discoveryRunId && icp.status !== 'ACTIVE') throw new Error(`icp is ${icp.status}; qualify requires ACTIVE`);
           const icpAttrs =
             icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
               ? (icp.companyAttributes as Record<string, unknown>)
@@ -747,7 +750,7 @@ export function createQualifyActivities(deps: {
       .map((id) => id.trim())
       .filter((id) => id.length > 0)
       .slice(0, MAX_CONTACT_LOOKUP_BATCH_SIZE);
-    if (uniqueIds.length === 0) {
+    if (!args.discoveryRunId || uniqueIds.length === 0) {
       return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 0, stoppedByControlLimit: false };
     }
 
@@ -763,10 +766,8 @@ export function createQualifyActivities(deps: {
             select: { status: true },
           });
       if (contactSource?.status !== 'ENABLED') return null;
-      const icp = await tx.icpDefinition.findUnique({
-        where: { id: args.icpId },
-        select: { companyAttributes: true, targetMarkets: true },
-      });
+      if (!args.discoveryRunId) return null;
+      const icp = await loadRunIcp(tx, { workspaceId: args.workspaceId, icpId: args.icpId, runId: args.discoveryRunId });
       return {
         icpContext: icpProductContext(icp?.companyAttributes),
         icpHomeCountry: targetCountryCodes({ filters: { country: icp?.targetMarkets } })[0] ?? '',
@@ -784,9 +785,12 @@ export function createQualifyActivities(deps: {
     let skippedControlOrPolicy = 0;
     let stoppedByControlLimit = false;
     const authorizeCompany = (companyId: string) => () =>
-      deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-        companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
-      );
+      deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        if (!args.discoveryRunId) return false;
+        if (!await runAllowsExternal(tx, args.workspaceId, args.discoveryRunId)) return false;
+        const source = await tx.dataProvider.findUnique({ where: { key: COMPANY_CONTACT_PROVIDER_KEY }, select: { status: true } });
+        return source?.status === 'ENABLED' && companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
+      });
 
     for (let index = 0; index < uniqueIds.length; index += 1) {
       const targetCompanyId = uniqueIds[index]!;

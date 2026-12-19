@@ -1,3 +1,4 @@
+import { assertWorkspaceAvailable, loadRunIcp, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { buyerRoleStatus } from '../discovery/buyer-role-scope';
 import { fallbackSourcePolicyDomain } from '../discovery/source-policy-scope';
 import { publicSourceActive } from '../discovery/public-source-policy';
@@ -92,9 +93,16 @@ async function retainedRoleEvidence(
   const proof = fields.buyerRoleEvidence;
   if (!proof || typeof proof !== 'object' || Array.isArray(proof) ||
       typeof proof.sourceUrl !== 'string' || typeof proof.observedAt !== 'string') return;
-  const icp = await tx.icpDefinition.findFirst({ where: { workspaceId, id: icpId }, select: { companyAttributes: true } });
+  const icp = typeof fields.buyerRunId === 'string'
+    ? await loadRunIcp(tx, { workspaceId, icpId, runId: fields.buyerRunId }).catch(error => {
+      // A manual rejudge can proceed without carrying stale evidence into the new judgment.
+      if (error instanceof RunIcpUnavailable && error.message !== 'RUN_ICP_WORKSPACE_PURGING') return null;
+      throw error;
+    })
+    : await tx.icpDefinition.findFirst({ where: { workspaceId, id: icpId, status: 'ACTIVE', company: { deletedAt: null } }, select: { companyAttributes: true } });
+  if (!icp) return;
   const company = await tx.canonicalCompany.findFirst({ where: { workspaceId, id: companyId }, select: { domain: true } });
-  if (!icp || !company?.domain) return;
+  if (!company?.domain) return;
   const status = buyerRoleStatus(icp.companyAttributes, { workspaceId, icpId, companyId, domain: company.domain }, fields);
   if (status !== 'matched' && status !== 'other') return;
 
@@ -127,6 +135,7 @@ async function retainedRoleEvidence(
 export async function lockBuyerProjection(
   tx: Prisma.TransactionClient, workspaceId: string, icpId: string, companyId: string,
 ) {
+  await assertWorkspaceAvailable(tx, workspaceId);
   const [lead] = await tx.$queryRaw<Array<{ status: string; reasons: Prisma.JsonValue }>>`
     SELECT status::text, fit_reasons AS reasons FROM public.lead
     WHERE workspace_id = ${workspaceId}::uuid AND icp_id = ${icpId}::uuid

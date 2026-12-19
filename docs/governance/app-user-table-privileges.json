@@ -238,6 +238,10 @@
     "discovered_directory_source": [
       "SELECT"
     ],
+    "discovery_admission_rejection": [
+      "INSERT",
+      "SELECT"
+    ],
     "discovery_company_job": [
       "DELETE",
       "INSERT",
@@ -276,6 +280,10 @@
       "SELECT"
     ],
     "discovery_query_operation_attempt": [
+      "SELECT"
+    ],
+    "discovery_plan_confirmation": [
+      "INSERT",
       "SELECT"
     ],
     "discovery_query_plan": [
@@ -336,6 +344,10 @@
       "SELECT"
     ],
     "evidence": [
+      "INSERT",
+      "SELECT"
+    ],
+    "email_personal_suppression_signal": [
       "INSERT",
       "SELECT"
     ],
@@ -957,6 +969,17 @@
         "UPDATE"
       ],
       "updated_at": [
+        "UPDATE"
+      ]
+    },
+    "email_personal_suppression_signal": {
+      "revoke_command_id": [
+        "UPDATE"
+      ],
+      "revoked_at": [
+        "UPDATE"
+      ],
+      "revoked_by": [
         "UPDATE"
       ]
     },

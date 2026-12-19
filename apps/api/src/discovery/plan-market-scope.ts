@@ -1,5 +1,5 @@
 import { ConflictException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import {
   documentClaimDependenciesStillCurrent,
   lockDocumentClaimDependencies,
@@ -130,9 +130,11 @@ function normalizeMarketTerms(value: unknown): string[] {
 
 // Extract explicit exclusions before splitting lists: the parentheses may
 // contain their own list. Never strip an unresolved restriction as a preference.
-function currentMarketScope(targets: unknown) {
+export function currentMarketScope(targets: unknown, strict = false) {
   const excluded = new Set<string>();
-  let unresolved = false;
+  let unresolved = strict && (!Array.isArray(targets) || targets.some(
+    value => typeof value !== 'string' || !value.trim() || value.includes('｜'),
+  ));
   const stripExclusions = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(stripExclusions);
     if (typeof value !== 'string') return value;
@@ -140,7 +142,10 @@ function currentMarketScope(targets: unknown) {
       const clause = body.trim();
       const prefix = /^(?:不包括|不包含|不含|排除|除去|除|except(?:\s+for)?\b|excluding\b|excl\b\.?|without\b)\s*[:：]?\s*/iu;
       const suffix = /\s*(?:除外|以外|之外|excluded)$/iu;
-      if (!prefix.test(clause) && !suffix.test(clause)) return group;
+      if (!prefix.test(clause) && !suffix.test(clause)) {
+        if (strict) unresolved = true;
+        return group;
+      }
       const terms = splitMarketTerms(clause.replace(prefix, '').replace(suffix, '').replace(/\s+(?:or|and)\s+/giu, ','));
       if (!terms.length) unresolved = true;
       for (const term of terms) {
@@ -151,9 +156,12 @@ function currentMarketScope(targets: unknown) {
       return '';
     });
   };
-  const allowed = new Set(channelCatalogTargetCountries({ country: normalizeMarketTerms(stripExclusions(targets)) }));
+  const positive = stripExclusions(targets);
+  if (strict && splitMarketTerms(positive).some(term => /[（()）]/u.test(term) ||
+    !channelCatalogTargetCountries({ country: expandMarketTerm(term) }).length)) unresolved = true;
+  const allowed = new Set(channelCatalogTargetCountries({ country: normalizeMarketTerms(positive) }));
   for (const code of excluded) allowed.delete(code);
-  return { allowed, restricted: excluded.size > 0, unresolved };
+  return { allowed, excluded, restricted: excluded.size > 0, unresolved };
 }
 
 function jurisdictionCountries(value: unknown): string[] {
@@ -240,7 +248,7 @@ function isDocumentClaimDependency(value: unknown): value is DocumentClaimDepend
 export async function assertCurrentIcpDocumentClaims(
   tx: Prisma.TransactionClient,
   workspaceId: string,
-  icp: { companyId: string; companyAttributes: unknown },
+  icp: { companyId: string; companyAttributes: unknown }, preview = false,
 ): Promise<void> {
   const attrs = icp.companyAttributes;
   if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) return;
@@ -260,7 +268,7 @@ export async function assertCurrentIcpDocumentClaims(
   if (raw.length === 0) return;
   const deps: readonly DocumentClaimDependency[] = raw;
   const context = { workspaceId, companyId: icp.companyId };
-  await lockDocumentClaimDependencies(tx, context, deps);
+  if (!preview) await lockDocumentClaimDependencies(tx, context, deps);
   if (!(await documentClaimDependenciesStillCurrent(tx, context, deps))) {
     throw new ConflictException({
       error: {
@@ -274,13 +282,13 @@ export async function assertCurrentIcpDocumentClaims(
 /** 调用方已依次锁计划、企业。与画像激活保持企业在前，等待编辑结束后读取市场并持锁至提交。 */
 export async function assertCurrentPlanMarkets(
   tx: Prisma.TransactionClient, workspaceId: string, companyId: string,
-  plan: { icpId: string; queries: Prisma.JsonValue },
+  plan: { icpId: string; queries: Prisma.JsonValue }, preview = false,
 ): Promise<void> {
   const [current] = await tx.$queryRaw<Array<{ targetMarkets: Prisma.JsonValue }>>`
     SELECT target_markets AS "targetMarkets" FROM public.icp_definition
     WHERE id = ${plan.icpId}::uuid AND workspace_id = ${workspaceId}::uuid
       AND company_id = ${companyId}::uuid AND status = 'ACTIVE'
-    FOR SHARE
+    ${preview ? Prisma.empty : Prisma.sql`FOR SHARE`}
   `;
   if (!current) {
     throw new ConflictException({ error: { code: 'INVALID_STATE', message: '画像已失效，请重新核对' } });

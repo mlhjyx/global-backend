@@ -2,6 +2,7 @@ import { asExecutionBudgetHttpBoundary as mapExecutionErrors } from '../executio
 import {
   Body,
   Controller,
+  ConflictException,
   Delete,
   Get,
   Headers,
@@ -13,7 +14,8 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiHeader, ApiOperation, ApiProperty, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray, IsUUID } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
@@ -40,6 +42,12 @@ import {
   ContentEvidenceResponseDto,
 } from './dto/content-evidence.dto';
 import { CompanyDto, OfferingDto } from './dto/company.dto';
+
+class DocumentManifestRequest {
+  @ApiProperty({ type: 'array', minItems: 1, maxItems: 3, uniqueItems: true, items: { type: 'string', format: 'uuid' } })
+  @IsArray() @ArrayNotEmpty() @ArrayMaxSize(3) @ArrayUnique() @IsUUID('all', { each: true })
+  documentIds!: string[];
+}
 
 @ApiTags('Companies')
 @ApiBearerAuth()
@@ -136,6 +144,33 @@ export class CompanyController {
     return envelope(
       await this.understandingRecompute.recompute(ctx, companyId, dto ?? {}),
     );
+  }
+
+  @Post(':companyId/content-evidence/document-manifests')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: '取得所选邮件参考资料的权威版本与元数据',
+    description: '仅按所选文档 ID 返回当前卖家的 PDF 元数据、原件摘要和完整解析版本。任一文档不可用时整组拒绝。',
+  })
+  @ApiEnvelope({ type: 'array', minItems: 1, maxItems: 3, items: {
+    type: 'object', additionalProperties: false,
+    required: ['schemaVersion', 'documentId', 'contentHash', 'parseRevision', 'filename', 'mimeType', 'sizeBytes', 'status'],
+    properties: {
+      schemaVersion: { type: 'integer', enum: [1] },
+      documentId: { type: 'string', format: 'uuid' },
+      contentHash: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      parseRevision: { type: 'integer', minimum: 1 },
+      filename: { type: 'string' },
+      mimeType: { type: 'string', enum: ['application/pdf'] },
+      sizeBytes: { type: 'integer', minimum: 1, maximum: 10485760 },
+      status: { type: 'string', enum: ['ready'] },
+    },
+  } })
+  async documentManifests(@Ctx() ctx: RequestContext,
+    @Param('companyId', ParseUUIDPipe) companyId: string, @Body() request: DocumentManifestRequest) {
+    const documents = await this.contentEvidence.documentManifests(ctx.workspaceId, companyId, request.documentIds);
+    if (documents.length !== request.documentIds.length) throw new ConflictException('CONTENT_EVIDENCE_STALE');
+    return envelope(documents);
   }
 
   @Get(':companyId')

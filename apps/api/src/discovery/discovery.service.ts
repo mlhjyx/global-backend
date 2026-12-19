@@ -1,3 +1,7 @@
+import { ManagedAdmissionAuthority, verifyManagedTask, checkAdmission, recordRejection, rejectionDetails,
+  assertDispatchWindow, managedTaskForbidden } from './plan-admission';
+import { requireManagedAttempt } from './discovery-execution-metadata';
+import { scopeConflict } from './plan-scope';
 import { isScopeUuid } from '../execution-limits/task-call-scope';
 import { reviewImageContact } from './image-contact-review';
 import { assertCurrentIcpProducts } from '../icp/live-product-scope';
@@ -12,7 +16,7 @@ import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
 import { discoveryExecutionDigest, prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
-import { resolveDiscoveryCrawlProfile } from './discovery-crawl-subject';
+import { requireRunSeller } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
@@ -109,16 +113,60 @@ function assertContactWorkspace(workspaceId: string) {
   });
 }
 
+async function priorAttempt(tx: Prisma.TransactionClient, ctx: RequestContext, planId: string,
+  attemptKey: string, requestSha256: string, confirmationId?: string) {
+  const rejected = await tx.discoveryAdmissionRejection.findFirst({
+    where: { workspaceId: ctx.workspaceId, planId, attemptId: attemptKey },
+  });
+  const existing = await tx.discoveryRun.findFirst({
+    where: { workspaceId: ctx.workspaceId, planId, executionAttemptId: attemptKey },
+  });
+  if (rejected) {
+    if (existing || !confirmationId || rejected.confirmationId !== confirmationId ||
+        rejected.requestSha256 !== requestSha256 || rejected.requestedBy !== ctx.userId)
+      scopeConflict('DISCOVERY_ATTEMPT_REQUEST_CONFLICT');
+    return { rejectedCode: rejected.code, details: rejectionDetails(rejected.code, rejected.details) };
+  }
+  if (existing) {
+    if (existing.executionRequestSha256 !== requestSha256 || (existing.confirmationId ?? null) !== (confirmationId ?? null)) {
+      throw new ConflictException({ error: { code: 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', message: 'attempt already binds a different request' } });
+    }
+    return existing;
+  }
+}
+
 @Injectable()
 export class DiscoveryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly providers: DiscoveryProviderRegistry,
     @Optional() private readonly temporal?: TemporalClient,
+    @Optional() private readonly admission?: ManagedAdmissionAuthority,
   ) {}
 
   getV3PlanContext(ctx: RequestContext, planId: string) {
     return getDiscoveryV3PlanContext(this.prisma, ctx.workspaceId, planId);
+  }
+
+  async previewExecution(ctx: RequestContext, planId: string, confirmationId: string, attemptId: string,
+    taskRef: { taskId: string; taskRunId: string }, revision?: 'manufacturer-network/v1' | 'manufacturer-network/v2') {
+    requireManagedAttempt(confirmationId, attemptId, taskRef);
+    prepareDiscoveryExecutionMetadata(planId, attemptId, revision, taskRef);
+    const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision);
+    const binding = { workspaceId: ctx.workspaceId, planId: planId.toLowerCase(), requestedBy: ctx.userId, confirmationId: confirmationId.toLowerCase(),
+      attemptId: attemptId.toLowerCase(), taskRef, requestSha256 };
+    return this.prisma.withWorkspace(ctx.workspaceId, async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
+      if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      const authority = await verifyManagedTask(tx, this.admission, ctx, binding, 'preview', plan.icpId);
+      if (await tx.workspacePurgeReceipt.findUnique({ where: { workspaceId: ctx.workspaceId } })) scopeConflict('WORKSPACE_PURGING');
+      const prior = await priorAttempt(tx, ctx, plan.id, binding.attemptId, requestSha256, binding.confirmationId);
+      if (prior && 'rejectedCode' in prior) scopeConflict(prior.rejectedCode, undefined, prior.details);
+      if (prior) return { confirmationId: binding.confirmationId, runId: prior.id, status: prior.status };
+      const checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, true);
+      return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations, queryCount: checked.queries.length };
+    }, { isolationLevel: 'RepeatableRead' });
   }
 
   /** Record the attempt and its command in the same tenant transaction. */
@@ -128,49 +176,67 @@ export class DiscoveryService {
     taskRef?: { taskId: string; taskRunId: string },
     attemptId?: string,
     manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
+    confirmationId?: string,
   ) {
+    requireManagedAttempt(confirmationId, attemptId, taskRef);
+    if (ctx.discoveryV3Task && !confirmationId) throw managedTaskForbidden();
     const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId.toLowerCase(), attemptId, manufacturerNetworkRevision, taskRef);
     const { attemptKey, requestSha256 } = discoveryExecutionDigest(
       ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, executeBody?.manufacturerNetworkRevision,
     );
 
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const binding = confirmationId && attemptKey && taskRef ? {
+      workspaceId: ctx.workspaceId, planId: planId.toLowerCase(), confirmationId: confirmationId.toLowerCase(), attemptId: attemptKey,
+      taskRef, requestedBy: ctx.userId, requestSha256,
+    } : undefined;
+    const result = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await tx.$queryRaw`
         SELECT id FROM public.discovery_query_plan
         WHERE id = ${planId}::uuid AND workspace_id = ${ctx.workspaceId}::uuid FOR UPDATE
       `;
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      if (await tx.workspacePurgeReceipt.findUnique({ where: { workspaceId: ctx.workspaceId }, select: { id: true } }))
+        scopeConflict('WORKSPACE_PURGING');
+      const authority = binding ? await verifyManagedTask(tx, this.admission, ctx, binding, 'dispatch', plan.icpId) : undefined;
       if (attemptKey) {
-        const existing = await tx.discoveryRun.findFirst({
-          where: { workspaceId: ctx.workspaceId, planId, executionAttemptId: attemptKey },
-        });
-        if (existing) {
-          if (existing.executionRequestSha256 !== requestSha256) {
-            throw new ConflictException({ error: { code: 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', message: 'attempt already binds a different request' } });
-          }
-          return existing;
+        const prior = await priorAttempt(tx, ctx, planId, attemptKey, requestSha256, binding?.confirmationId);
+        if (prior) return prior;
+      }
+      let checked: Awaited<ReturnType<typeof checkAdmission>> | undefined;
+      let activeIcp: { companyId: string; companyAttributes: Prisma.JsonValue };
+      if (binding && authority) {
+        try {
+          checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority);
+        } catch (error) {
+          return recordRejection(tx, binding, plan.icpId, error, ctx.discoveryV3Task?.dispatchNotAfter);
         }
-      }
-      const activeIcp = await tx.icpDefinition.findFirst({
-        where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
-        select: { companyId: true, companyAttributes: true },
-      });
-      if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
-        throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
-      }
-      await assertCurrentIcpProducts(tx, ctx.workspaceId, activeIcp);
-      await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, activeIcp);
-      await assertCurrentPlanMarkets(tx, ctx.workspaceId, activeIcp.companyId, plan);
-      // E-179 / E-260：预览与假设阶段放开后，真正执行寻源前仍强制校验至少有 1 条有效已核准事实。
-      const approvedClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, activeIcp.companyId, {}, 'icp');
-      if (approvedClaims.claims.length === 0) {
-        throw new ConflictException({
-          error: {
-            code: 'NO_APPROVED_CLAIMS',
-            message: '执行寻源计划前需至少核准 1 条企业事实',
-          },
+        activeIcp = checked.icp;
+      } else {
+        if (this.admission?.isStrictWorkspace?.(ctx.workspaceId) ||
+          await tx.discoveryPlanConfirmation.findFirst({ where: { workspaceId: ctx.workspaceId, planId }, select: { id: true } }))
+          scopeConflict('CONFIRMATION_REQUIRED');
+        const legacyIcp = await tx.icpDefinition.findFirst({
+          where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
+          select: { companyId: true, companyAttributes: true },
         });
+        if (!legacyIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
+          throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
+        }
+        await assertCurrentIcpProducts(tx, ctx.workspaceId, legacyIcp);
+        await assertCurrentIcpDocumentClaims(tx, ctx.workspaceId, legacyIcp);
+        await assertCurrentPlanMarkets(tx, ctx.workspaceId, legacyIcp.companyId, plan);
+        // E-179 / E-260：预览与假设阶段放开后，真正执行寻源前仍强制校验至少有 1 条有效已核准事实。
+        const approvedClaims = await effectiveApprovedClaimsInTransaction(tx, ctx, legacyIcp.companyId, {}, 'icp');
+        if (approvedClaims.claims.length === 0) {
+          throw new ConflictException({
+            error: {
+              code: 'NO_APPROVED_CLAIMS',
+              message: '执行寻源计划前需至少核准 1 条企业事实',
+            },
+          });
+        }
+        activeIcp = legacyIcp;
       }
       const active = await tx.discoveryRun.findFirst({
         where: { workspaceId: ctx.workspaceId, planId, status: { notIn: ['DONE', 'PARTIAL', 'FAILED', 'CANCELLED'] } },
@@ -182,22 +248,24 @@ export class DiscoveryService {
       if (plan.status === 'EXECUTED' && !attemptKey) {
         throw new ConflictException({ error: { code: 'RERUN_REQUIRES_ATTEMPT', message: 'rerun requires a new attemptId' } });
       }
-      const crawlCompanyProfileId = await resolveDiscoveryCrawlProfile(tx, ctx.workspaceId, activeIcp.companyId);
-      if (!crawlCompanyProfileId) {
-        throw new ConflictException({ error: {
-          code: 'DISCOVERY_CRAWL_SUBJECT_MISSING',
-          message: 'A seller company profile is required before starting discovery',
-        } });
-      }
+      const crawlCompanyProfileId = await requireRunSeller(tx, ctx.workspaceId, activeIcp.companyId).catch(error => {
+        if (error instanceof Error && error.message === 'RUN_ICP_SELLER_INVALIDATED') scopeConflict('DISCOVERY_CRAWL_SUBJECT_MISSING');
+        throw error;
+      });
       const workflowType = DISCOVERY_STREAMING_WORKFLOW;
       const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT statement_timestamp() AS now`;
       const expiresAt = new Date(clock.now.getTime() + 3 * 60 * 60_000);
       const icpIntent = readProductIntent(activeIcp.companyAttributes);
-      const executionQueries = (plan.queries as unknown as PlanQueryShape[]).map((query) => {
+      const executionQueries = (checked?.queries ?? plan.queries as unknown as PlanQueryShape[]).map((query) => {
         const intent = readProductIntent(query.filters);
         return withProductIntent(query, intent.confirmed_products.length ? intent : icpIntent);
       });
+      const runId = randomUUID();
+      if (binding && ctx.discoveryV3Task?.dispatchNotAfter) await assertDispatchWindow(tx, ctx.discoveryV3Task.dispatchNotAfter);
       const run = await tx.discoveryRun.create({ data: {
+        id: runId,
+        ...(checked && binding ? { confirmationId: binding.confirmationId, icpSnapshotVersion: 1,
+          icpSnapshot: checked.snapshot(runId) as Prisma.InputJsonObject } : {}),
         workspaceId: ctx.workspaceId,
         planId,
         icpId: plan.icpId,
@@ -234,6 +302,9 @@ export class DiscoveryService {
       } });
       return run;
     });
+    // The rejection must commit before converting it to an HTTP conflict.
+    if ('rejectedCode' in result) scopeConflict(result.rejectedCode, undefined, result.details);
+    return result;
   }
 
   /**

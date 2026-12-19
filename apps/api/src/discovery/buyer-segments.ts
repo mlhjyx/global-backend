@@ -308,26 +308,20 @@ function stripRoleFilters(query: PlanQueryShape): PlanQueryShape {
   return changed ? { ...query, filters } : query;
 }
 
+/** Only an unambiguous selection may contribute a role to localized fill keywords. */
+export function coverageBuyerRole(attributes: unknown): string | null {
+  const { roles } = profileRoles(attributes);
+  return roles.length === 1 ? roles[0]! : null;
+}
+
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
-export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
+export function allocateBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
   const { segments, roles, unresolved, strict, explicitSelection } = profileRoles(attributes);
   const intent = readProductIntent(attributes);
-  if (unresolved && queries.length) {
-    // Put the explanation on a separate line. The UI folds machine codes into technical details.
-    const [first, ...rest] = queries;
-    const note = `有 ${unresolved} 个买家角色无法分配检索方向，请核对原画像。`;
-    queries = [{ ...first!, rationale: `${first!.rationale}\n${note}` }, ...rest];
-  }
-  // prepareBuyerScenarioQueries has already scoped these searches and removed conflicting roles.
   const scenario = readBuyerScenarioFromPlan(queries);
   if (scenario || !segments.length || !intent.confirmed_products.length) {
     const clearStale = !scenario && (unresolved > 0 || strict || explicitSelection || roles.length > 0);
-    return queries.map((query, index) => {
-      const routed = withProductIntent(clearStale ? stripRoleFilters(query) : query, intent);
-      if (index || !roles.length) return routed;
-      const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
-      return { ...routed, rationale: `${query.rationale}\n${reason}。\n[buyer_roles] ${roles.join(', ')}` };
-    });
+    return queries.map(query => withProductIntent(clearStale ? stripRoleFilters(query) : query, intent));
   }
   const bySource = new Map<string, number>();
   const slots = queries.map(query => {
@@ -362,7 +356,6 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
     }
     // Keep separate text slots for choices sharing a segment, e.g. project developers and factories.
     const text = local.filter(slot => slot.textSource);
-    const missing: string[] = [];
     for (const role of roles) {
       const eligible: readonly BuyerSegment[] = ROLE_ROUTES[role];
       const free = text.filter(slot => !slot.role);
@@ -370,31 +363,21 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
         ?? free.find(item => eligible.includes(item.segment))
         ?? free.find(item => local.some(other => other !== item && other.segment === item.segment))
         ?? free.find(item => item.segment === 'application_channel');
-      if (!slot) {
-        missing.push(role);
-        continue;
-      }
+      if (!slot) continue;
       if (!eligible.includes(slot.segment)) slot.segment = eligible[0]!;
       slot.role = role;
     }
     for (const slot of text) {
       slot.role ??= roles.find(role => ROLE_ROUTES[role].some(segment => segment === slot.segment));
     }
-    if (missing.length) {
-      const first = local[0]!;
-      first.query = { ...first.query, rationale: `${first.query.rationale}\n本市场可用文本查询位不足，部分角色未单独检索。\n[buyer_roles] ${missing.join(', ')}` };
-    }
   }
-  const totals = Object.fromEntries(segments.map(segment =>
-    [segment, slots.filter(slot => slot.segment === segment).length]));
   const installation = installationChannelEnabled(attributes);
   const installerSearchMarkets = new Set<string>();
-  return slots.map(({ query, segment, applications, textSource, market, role }, index) => {
+  return slots.map(({ query, segment, applications, textSource, market, role }) => {
     const channel = installation && (segment === 'product_channel' || segment === 'application_channel');
     const filters: Record<string, unknown> = {
       ...query.filters,
       buyer_segment: segment,
-      ...(index === 0 ? { buyer_segment_counts: totals } : {}),
       ...(textSource || (!roles.length && query.filters.trade_side) ? { trade_side: SEGMENT_TRADE_SIDE[segment] } : {}),
       ...(channel ? { installation_channel: true } : {}),
     };
@@ -434,4 +417,41 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
     installerSearchMarkets.add(market);
     return { ...keyworded, filters: { ...keyworded.filters, installation_search: installerSearch } };
   });
+}
+
+/** Restored slots, feedback and language filtering can all change the final denominator. */
+export function summarizeBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
+  if (!queries.length) return queries;
+  const { roles, segments, unresolved } = profileRoles(attributes);
+  const scenario = readBuyerScenarioFromPlan(queries);
+  const segmented = !scenario && segments.length > 0 && readProductIntent(attributes).confirmed_products.length > 0;
+  const counts = segmented ? Object.fromEntries(segments.map(segment =>
+    [segment, queries.filter(query => query.filters.buyer_segment === segment).length])) : undefined;
+  const markets = new Set<string>();
+  return queries.map((query, index) => {
+    const filters = { ...query.filters };
+    delete filters.buyer_segment_counts;
+    const notes: string[] = [];
+    if (!index) {
+      if (counts) filters.buyer_segment_counts = counts;
+      if (unresolved) notes.push(`有 ${unresolved} 个买家角色无法分配检索方向，请核对原画像。`);
+      if (!segmented && roles.length) {
+        const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
+        notes.push(`${reason}。\n[buyer_roles] ${roles.join(', ')}`);
+      }
+    }
+    const market = JSON.stringify(filters.country ?? '');
+    if (segmented && !markets.has(market)) {
+      markets.add(market);
+      const local = queries.filter(q => JSON.stringify(q.filters.country ?? '') === market &&
+        TEXT_SOURCES.has(String(q.filters.source_hint)));
+      const missing = roles.filter(role => !local.some(q => q.filters.trade_side === (role === 'oem' ? 'OEM' : role)));
+      if (missing.length) notes.push(`本市场可用文本查询位不足，部分角色未单独检索。\n[buyer_roles] ${missing.join(', ')}`);
+    }
+    return { ...query, filters, rationale: [query.rationale, ...notes].join('\n') };
+  });
+}
+
+export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
+  return summarizeBuyerSegments(allocateBuyerSegments(queries, attributes), attributes);
 }

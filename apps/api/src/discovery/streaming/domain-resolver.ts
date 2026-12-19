@@ -37,10 +37,12 @@ import {
   type ObserveDomainLookupPhase,
   type SearchSummaryUnavailableDiagnostic,
 } from '../../runtime/domain-lookup-timing';
+import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
+import { runAllowsExternal } from '../run-icp-snapshot';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing } from '../company-suppression-gate';
 import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
 import { assessSharedPoolEvidence, type SharedPoolEvidenceScope } from '../shared-pool-evidence';
@@ -95,7 +97,20 @@ const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
 const HOMEPAGE_PATH_RE =
   /^\/(?:(?:en|de|fr|it|es|nl|pt|tr|zh|ja|ko|pl|cs|sv|da|no|ar|vi|th|ms)(?:-[a-z]{2})?\/?)?$/iu;
 
-export type MissingDomainResolutionSource = 'existing' | 'verified_resolution' | 'attributes' | 'searxng' | 'conflict' | 'none';
+export type MissingDomainResolutionSource = 'existing' | 'verified_resolution' | 'attributes' | 'searxng' | 'conflict' | 'blocked' | 'none';
+
+// A queued write may outlive both the run and the original domain binding.
+export async function canShareDomainEvidence(
+  tx: Prisma.TransactionClient, workspaceId: string, runId: string, companyId: string, domain: string,
+  detectImportedBuyer: (tx: Prisma.TransactionClient, id: string, attributes: unknown) => Promise<boolean>,
+): Promise<boolean> {
+  if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
+  const company = await tx.canonicalCompany.findUnique({
+    where: { id: companyId, workspaceId }, select: { attributes: true, domain: true },
+  });
+  if (!company || company.domain !== domain || await detectImportedBuyer(tx, companyId, company.attributes)) return false;
+  return runAllowsExternal(tx, workspaceId, runId);
+}
 
 export interface SearchResultCandidate {
   readonly url: string;
@@ -411,25 +426,41 @@ async function persistResolvedDomainSafely(
   workspaceId: string,
   companyId: string,
   domain: string,
+  runId: string,
+  signal?: AbortSignal,
 ): Promise<'saved' | 'conflict' | 'skipped'> {
-  try {
-    return await prisma.withWorkspace(workspaceId, async (tx) => {
-      const updated = await tx.canonicalCompany.updateMany({
-        where: { id: companyId, domain: null, status: { not: 'SUPPRESSED' } },
-        data: { domain, version: { increment: 1 } },
+  const bind = async (tx: Prisma.TransactionClient): Promise<'saved' | 'skipped'> => {
+    // The company may still have no domain. Check the new identity under
+    // the same suppression lock as the write, including immediate bindings.
+    if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return 'skipped';
+    const owner = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { name: true } });
+    if (!owner || !await companyMayBeMaterialized(tx, workspaceId, { name: owner.name, domain })) return 'skipped';
+    if (!await runAllowsExternal(tx, workspaceId, runId)) return 'skipped';
+    signal?.throwIfAborted();
+    const updated = await tx.canonicalCompany.updateMany({
+      where: { id: companyId, domain: null, status: { not: 'SUPPRESSED' } },
+      data: { domain, version: { increment: 1 } },
+    });
+    if (updated.count) {
+      await touchCanonicalCompanyLastCheckedAt(tx, {
+        workspaceId,
+        companyId,
+        checkedAt: new Date(),
       });
-      if (updated.count) {
-        await touchCanonicalCompanyLastCheckedAt(tx, {
-          workspaceId,
-          companyId,
-          checkedAt: new Date(),
-        });
-        return 'saved';
-      }
-      const current = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { domain: true, status: true } });
-      return current?.status !== 'SUPPRESSED' && current?.domain === domain ? 'saved' : 'skipped';
+      return 'saved';
+    }
+    const current = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { domain: true, status: true } });
+    return current?.status !== 'SUPPRESSED' && current?.domain === domain ? 'saved' : 'skipped';
+  };
+  try {
+    return await prisma.withWorkspace(workspaceId, async tx => {
+      signal?.throwIfAborted();
+      const result = await bind(tx);
+      signal?.throwIfAborted();
+      return result;
     });
   } catch (error) {
+    signal?.throwIfAborted();
     if (isUniqueConstraintError(error)) return 'conflict';
     throw error;
   }
@@ -473,17 +504,25 @@ export async function resolveMissingCompanyDomain(input: {
       select: { candidateDomain: true }, take: 2,
     }));
     const cached = verified.length === 1 ? normalizeCompanyDomain(verified[0]!.candidateDomain) : null;
-    if (cached && !isExcludedOfficialHost(cached, packContext)) return { domain: cached, source: 'verified_resolution' };
+    if (cached && !isExcludedOfficialHost(cached, packContext)) {
+      const allowed = (!input.authorizeExternalAction || await input.authorizeExternalAction()) &&
+        await input.prisma.withWorkspace(input.workspaceId, async tx =>
+          await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+          await companyMayBeMaterialized(tx, input.workspaceId, { name: input.company.name, domain: cached }) &&
+          await runAllowsExternal(tx, input.workspaceId, input.runId));
+      return allowed ? { domain: cached, source: 'verified_resolution' } : { domain: null, source: 'blocked' };
+    }
   }
 
   const fromAttrs = extractDomainFromAttributes(input.company.attributes, packContext);
   if (fromAttrs) {
     if (input.deferBinding) return { domain: fromAttrs, source: 'attributes' };
+    if (input.authorizeExternalAction && !await input.authorizeExternalAction()) return { domain: null, source: 'blocked' };
     const outcome = await persistResolvedDomainSafely(
       input.prisma,
       input.workspaceId,
       input.companyId,
-      fromAttrs,
+      fromAttrs, input.runId, input.signal,
     );
     return outcome === 'saved'
       ? { domain: fromAttrs, source: 'attributes' }
@@ -502,7 +541,7 @@ export async function resolveMissingCompanyDomain(input: {
   const query = input.verifyProposedDomain ? standardQuery.replace(/\s+official website$/u, '') : standardQuery;
   if (!query) return { domain: null, source: 'none' };
   if (input.authorizeExternalAction && !(await input.authorizeExternalAction())) {
-    return { domain: null, source: 'none' };
+    return { domain: null, source: 'blocked' };
   }
 
   const market = searchMarketForCountry(input.company.country, region);
@@ -578,11 +617,12 @@ export async function resolveMissingCompanyDomain(input: {
   if (!picked) return { domain: null, source: 'none' };
   if (input.deferBinding) return { domain: picked, source: 'searxng' };
 
+  if (input.authorizeExternalAction && !await input.authorizeExternalAction()) return { domain: null, source: 'blocked' };
   const outcome = await persistResolvedDomainSafely(
     input.prisma,
     input.workspaceId,
     input.companyId,
-    picked,
+    picked, input.runId, input.signal,
   );
   return outcome === 'saved'
     ? { domain: picked, source: 'searxng' }
@@ -780,6 +820,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   domainLookupTimedOut?: true;
   registryReason?: RegistryUnverifiedReason;
   fallbackText?: string;
+  /** Only for rechecking suppression at model dispatch. Never use as a verified website. */
+  candidateDomain?: string;
   extraction: StreamingCompanyExtraction | null;
   sharedFactHit: boolean;
   sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
@@ -804,10 +846,17 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   if (verifyProposedDomain && inactiveDomainLookupCompany(input.company.attributes)) {
     return { ...empty, domain: null, domainResolutionSource: 'none', evidenceLimit: 'REGISTRY_INACTIVE' };
   }
-  const authorizeExternalAction = () =>
-    input.prisma.withWorkspace(input.workspaceId, (tx) =>
-      companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
+  // Cached origins and passive DNS bypass the broker. Recheck on every use,
+  // including after waiting for the workspace suppression lock.
+  const authorize = (proposedDomain?: string) =>
+    input.prisma.withWorkspace(input.workspaceId, async (tx) =>
+      await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+      (proposedDomain === undefined || await companyMayBeMaterialized(tx, input.workspaceId, {
+        name: input.company.name, domain: proposedDomain,
+      })) &&
+      await runAllowsExternal(tx, input.workspaceId, input.runId),
     );
+  const authorizeExternalAction = () => authorize();
   const needsDomainLookup = !normalizeCompanyDomain(input.company.domain);
   const lookupBudgetMs = verifyProposedDomain ? STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS : 7_000;
   const lookupTimer = verifyProposedDomain || needsDomainLookup ? new DomainLookupTimer() : undefined;
@@ -873,7 +922,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   const effectiveDomain = resolved.domain;
   if (!effectiveDomain) {
     if (
-      resolved.source !== 'conflict' &&
+      resolved.source === 'none' &&
       !inactiveRegisteredCompany(input.company.attributes) &&
       (await authorizeExternalAction())
     ) {
@@ -893,17 +942,38 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     }
     return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'DOMAIN_UNRESOLVED' };
   }
+  // Deferred candidates are absent from canonical_company until extraction succeeds.
+  // This applies to imported and attribute-derived domains as well as registry probes.
+  const candidate = resolved.source !== 'existing';
+  const candidateScope = candidate ? { candidateDomain: effectiveDomain } : {};
+  const authorizeWebsite = candidate ? () => authorize(effectiveDomain) : authorizeExternalAction;
+  const unavailable = () => ({ ...empty, domain: null, domainResolutionSource: resolved.source,
+    evidenceLimit: 'WEBSITE_UNAVAILABLE' as const });
+  if (candidate && !await authorizeWebsite()) return unavailable();
+
   const discard = async () => {
+    const cancellation = input.stages?.cancellation;
+    cancellation?.throwIfAborted();
     if (effectiveDomain && resolved.source === 'existing') {
-      await input.prisma.withWorkspace(input.workspaceId, (tx) => tx.canonicalCompany.updateMany({
-        where: { id: input.companyId, domain: input.company.domain, status: { not: 'SUPPRESSED' },
-          ...(companyRegistration(input.company.attributes) ? { OR: [
-            { attributes: { path: ['ch_registry', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
-            { attributes: { path: ['opencorporates', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
-          ] } : {}) },
-        data: { domain: null, version: { increment: 1 } },
-      }));
+      await input.prisma.withWorkspace(input.workspaceId, async tx => {
+        // Keep the domain available for suppression matching until the policy lock is held.
+        cancellation?.throwIfAborted();
+        const allowed = await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+          await runAllowsExternal(tx, input.workspaceId, input.runId);
+        cancellation?.throwIfAborted();
+        if (!allowed) return;
+        await tx.canonicalCompany.updateMany({
+          where: { id: input.companyId, domain: input.company.domain, status: { not: 'SUPPRESSED' },
+            ...(companyRegistration(input.company.attributes) ? { OR: [
+              { attributes: { path: ['ch_registry', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
+              { attributes: { path: ['opencorporates', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
+            ] } : {}) },
+          data: { domain: null, version: { increment: 1 } },
+        });
+        cancellation?.throwIfAborted();
+      });
     }
+    cancellation?.throwIfAborted();
     return { domain: null, domainResolutionSource: 'conflict' as const, evidenceLimit: 'IDENTITY_CONFLICT' as const, extraction: null,
       sharedFactHit: false, cooldownFlagged: false, cooldownRetryAfterDays: null };
   };
@@ -953,11 +1023,6 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   let extraction: StreamingCompanyExtraction | null = null;
   let boundCompany: BoundCompany | undefined;
   if (effectiveDomain) {
-    const authorizeWebsite = verifyProposedDomain
-      ? () => input.prisma.withWorkspace(input.workspaceId, async (tx) =>
-        await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
-        await companyMayBeMaterialized(tx, input.workspaceId, { name: input.company.name, domain: effectiveDomain }))
-      : authorizeExternalAction;
     const existingWebOrigins = readCompanyWebOrigins(input.company.attributes);
     const seedWebsiteUrl =
       isPlainRecord(input.company.attributes) &&
@@ -982,12 +1047,14 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         country: input.company.country,
         companyAttributes: input.company.attributes,
       },
-      webOriginPrisma: input.prisma,
+      // Until identity is verified, origin history, blocked-site retries and
+      // URL payloads must not escape this extraction.
+      ...(candidate ? { webOriginSharedCache: null, scheduleBlockedRetry: false } : { webOriginPrisma: input.prisma }),
       isImportedBuyer: input.isImportedBuyer,
       preferredFetchStrategy: preFetch.entityFact?.preferredFetchStrategy,
       authorizeExternalAction: authorizeWebsite,
-      ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
-      ...(input.singleflight
+      ...(!candidate && input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
+      ...(!candidate && input.singleflight
         ? { singleflight: input.singleflight, skipSingleflight: input.isImportedBuyer }
         : {}),
     });
@@ -996,6 +1063,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (err instanceof WebsiteDeadline) return null;
       throw err;
     });
+    if (candidate && !await authorizeWebsite()) return unavailable();
     const verifiedOrigins = collectVerifiedWebOrigins(extraction?.webOrigins ?? existingWebOrigins);
     if (
       (extraction?.webOrigin?.statusDetail === 'tier2_rescued_403' ||
@@ -1022,7 +1090,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         verifyProposedDomain &&
         !needsFreshEvidence &&
         !inactiveRegisteredCompany(input.company.attributes) &&
-        (await authorizeExternalAction())
+        (await authorizeWebsite())
       ) {
         // Never bind an unverified proposed domain or read shared/cached data for it;
         // only fall back to the company's own already-bound non-website T1/T2 attributes.
@@ -1032,7 +1100,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         });
         if (storedFallbackText) {
           return {
-            ...empty,
+            ...empty, ...candidateScope,
             domain: null,
             domainResolutionSource: resolved.source,
             evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
@@ -1057,14 +1125,15 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     if (registration.outcome === 'duplicate') return { ...empty, duplicate: true, domain: null, domainResolutionSource: 'conflict' };
     if (registration.outcome === 'conflict') return discard();
     if (registration.outcome === 'unverified') {
-      if (companyRegistration(input.company.attributes) && extraction?.websiteIdentity?.registrationNumbers.length &&
+      if (registration.reason !== 'company_changed' && companyRegistration(input.company.attributes) &&
+        extraction?.websiteIdentity?.registrationNumbers.length &&
         !extraction.websiteIdentity.registrationNumbers.includes(companyRegistration(input.company.attributes)!)) return discard();
       return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'REGISTRY_UNVERIFIED', registryReason: registration.reason };
     }
     boundCompany = registration.company;
     if (!extraction || !usable) {
       const canRetainDomain = resolved.source === 'existing' || resolved.source === 'verified_resolution';
-      if (!(await authorizeExternalAction())) {
+      if (!(await authorizeWebsite())) {
         return {
           ...empty,
           domain: canRetainDomain ? effectiveDomain : null,
@@ -1089,7 +1158,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         !sharedFactCountryConflicts(input.company.country, cachedFact?.country)
       ) {
         return {
-          ...empty,
+          ...empty, ...candidateScope,
           domain: effectiveDomain,
           domainResolutionSource: resolved.source,
           evidenceLimit: 'SHARED_FACTS_FALLBACK',
@@ -1120,7 +1189,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
             domainResolutionSource: resolved.source,
             boundCompany,
             evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
-            fallbackText: cachedMarkdown,
+            ...candidateScope, fallbackText: cachedMarkdown,
           };
         }
       }
@@ -1137,7 +1206,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
           ...empty,
           domain: canRetainDomain ? effectiveDomain : null,
           domainResolutionSource: resolved.source,
-          boundCompany,
+          boundCompany, ...candidateScope,
           evidenceLimit: 'STORED_EVIDENCE_FALLBACK',
           fallbackText: storedFallbackText,
         };
@@ -1152,7 +1221,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
           'searxng.search',
           { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160), timeoutLimitSec, ...(market && { market }) },
           { workspaceId: input.workspaceId, runId: input.runId, correlationId: input.companyId + ':l1-summary',
-            taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction, signal }));
+            taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction: authorizeWebsite, signal }));
         text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain, verifiedOriginsOpt)).slice(0, 3)
           .map(r => [r.title?.slice(0, 200), ...(r.businessTerms ?? [])].filter(Boolean).join(' · '))
           .filter(t => t && !isWafOrStubWebsiteSummary(t)).join(' | ');
@@ -1180,15 +1249,22 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
           reason: diagnostic.reason,
         });
       }
+      if (candidate && !await authorizeWebsite()) return unavailable();
       return { ...empty, domain: resolved.source === 'existing' ? effectiveDomain : null, domainResolutionSource: resolved.source,
+        ...candidateScope,
         boundCompany, evidenceLimit: text ? 'SEARCH_SUMMARY' : 'WEBSITE_UNAVAILABLE', fallbackText: text };
     }
     if (!verifyProposedDomain && resolved.source !== 'existing' && (!boundCompany || boundCompany.id === input.companyId)) {
-      const outcome = await persistResolvedDomainSafely(input.prisma, input.workspaceId, input.companyId, effectiveDomain);
+      const outcome = await persistResolvedDomainSafely(input.prisma, input.workspaceId, input.companyId, effectiveDomain, input.runId, input.stages?.cancellation);
       if (outcome !== 'saved') return { domain: null, domainResolutionSource: 'conflict', evidenceLimit: 'IDENTITY_CONFLICT', extraction: null,
         sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
     }
     if (!input.deferSharedFactsWriteback && !marketConflict && (!boundCompany || boundCompany.id === input.companyId)) {
+      const cancellation = input.stages?.cancellation;
+      cancellation?.throwIfAborted();
+      const authorized = await authorizeWebsite();
+      cancellation?.throwIfAborted();
+      if (!authorized) return unavailable();
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,
         legalName: input.company.name,
@@ -1205,6 +1281,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   return {
     domain: effectiveDomain,
     domainResolutionSource: resolved.source,
+    ...candidateScope,
     extraction,
     boundCompany,
     entityFact: preFetch.entityFact,

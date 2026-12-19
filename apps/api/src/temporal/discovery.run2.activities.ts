@@ -1,3 +1,4 @@
+import { runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
@@ -346,7 +347,9 @@ export function createRun2Activities(deps: {
         const judgment = await judgeFitCompany(deps.gateway, args.workspaceId, icpBrief, company as FitJudgeCompany, {
           runId: context.runId,
           runtimeTelemetry: deps.runtimeTelemetry,
-          authorizeExternalAction: () => mayUseExternalProcessing(args.workspaceId, company.id),
+          authorizeExternalAction: () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+            await runAllowsExternal(tx, args.workspaceId, args.runId) &&
+            companyMayUseExternalProcessing(tx, args.workspaceId, company.id)),
           skills: deps.skills,
           judgeContractMode: judgeMode,
         });
@@ -483,6 +486,7 @@ export function createRun2Activities(deps: {
             : null;
           const gateSummary = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
             evaluateL0Gates(tx, {
+              runId: args.runId,
               workspaceId: args.workspaceId,
               icpId: args.icpId,
               companyId: entry.company.id,
@@ -534,6 +538,8 @@ export function createRun2Activities(deps: {
                   // ch08 §3.1.5：wire-time 逐家重校验（预检与 wire 之间新增的禁联/DSR 撤权不得送模型）。
                   // 任一家不再 allowed → 整批返回 false → 网关拒绝 → 下方 catch 整批降级逐家判。
                   authorizeExternalAction: async () => {
+                    if (!await deps.prisma.withWorkspace(args.workspaceId, tx =>
+                      runAllowsExternal(tx, args.workspaceId, args.runId))) return false;
                     const allowed = await mayUseExternalProcessingMany(
                       args.workspaceId,
                       eligibleIds,

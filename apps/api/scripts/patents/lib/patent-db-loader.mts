@@ -1069,7 +1069,15 @@ async function probePatentImportFence(tx: PrismaTx): Promise<boolean> {
   await tx.$executeRaw(Prisma.sql`
     SELECT pg_advisory_xact_lock_shared(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_FENCE_LOCK_ID}::int4)
   `);
-  const rows = await tx.$queryRaw<Array<{ owned: boolean }>>(Prisma.sql`
+  if (!(await ownsPatentImportLock(tx, fence))) fence.lost = true;
+  return !fence.lost;
+}
+
+async function ownsPatentImportLock(
+  db: Pick<PrismaTx, '$queryRaw'>,
+  fence: PatentImportFence,
+): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ owned: boolean }>>(Prisma.sql`
     SELECT EXISTS (
       SELECT 1
       FROM pg_locks o
@@ -1084,15 +1092,18 @@ async function probePatentImportFence(tx: PrismaTx): Promise<boolean> {
         AND g.objid = ${fence.generation}::int8::oid
     ) AS owned
   `);
-  if (rows[0]?.owned !== true) fence.lost = true;
-  return !fence.lost;
+  return rows[0]?.owned === true;
+}
+
+function patentImportLockLost(fence: PatentImportFence | undefined): Error {
+  return new Error(
+    `PATENT_IMPORT_LOCK_LOST: lock session pid=${fence?.backendPid ?? 'unknown'} no longer holds the import advisory lock; refusing further writes from this run`,
+  );
 }
 
 async function assertPatentImportFence(tx: PrismaTx): Promise<void> {
   if (await probePatentImportFence(tx)) return;
-  throw new Error(
-    `PATENT_IMPORT_LOCK_LOST: lock session pid=${patentImportFenceStorage.getStore()?.backendPid ?? 'unknown'} no longer holds the import advisory lock; refusing further writes from this run`,
-  );
+  throw patentImportLockLost(patentImportFenceStorage.getStore());
 }
 
 async function applyImportWriterSessionSettings(
@@ -1757,8 +1768,8 @@ async function acquirePatentImportAdvisoryLock(
   const lockClient = new ClientCtor({
     datasourceUrl: lockUrl.toString(),
   });
-  await lockClient.$connect();
   try {
+    await lockClient.$connect();
     // 先阻止新旧写事务交错，再在同一条语句内锁定本次会话和代次。
     const generation = randomInt(1, 0x7fffffff);
     const [guard] = await lockClient.$queryRaw<
@@ -1840,6 +1851,69 @@ async function acquirePatentImportAdvisoryLock(
     await lockClient.$disconnect().catch(() => undefined);
     throw err;
   }
+}
+
+async function withPatentImportAdvisoryLock<T>(
+  db: PrismaClient,
+  lockDatabaseUrl: string | null | undefined,
+  run: (lock: PatentImportAdvisoryLockHandle) => Promise<T>,
+): Promise<T> {
+  const lock = await acquirePatentImportAdvisoryLock(db, lockDatabaseUrl);
+  try {
+    return await patentImportFenceStorage.run(lock.fence, () => run(lock));
+  } finally {
+    lock.fence.lost = true;
+    await lock.release();
+  }
+}
+
+export interface PatentImportRun {
+  /** 可在持有事务共享栅栏时发布同步文件，外部调用只在发起前做检查。 */
+  readonly runFenced: (write?: () => void) => Promise<void>;
+  readonly loadSnapshots: (
+    opts: Omit<LoadSnapshotsOptions, 'db' | 'lockDatabaseUrl'>,
+  ) => Promise<LoadSnapshotsSummary>;
+}
+
+/** 抽取和落库共用同一持锁会话，落库阶段直接沿用该会话及其失锁围栏。 */
+export function withPatentImportLock<T>(
+  db: PrismaClient,
+  lockDatabaseUrl: string | null,
+  run: (importRun: PatentImportRun) => Promise<T>,
+): Promise<T> {
+  return withPatentImportAdvisoryLock(db, lockDatabaseUrl, (lock) => run({
+    runFenced: async (write) => {
+      const fence = lock.fence;
+      if (patentImportFenceStorage.getStore() !== fence || fence.lost) {
+        throw patentImportLockLost(fence);
+      }
+      let waitingForFence = false;
+      try {
+        await db.$transaction(async (tx) => {
+          await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '2s'`);
+          waitingForFence = true;
+          await assertPatentImportFence(tx);
+          waitingForFence = false;
+          write?.();
+        }, { maxWait: 15_000, timeout: 10_000 });
+      } catch (err) {
+        // 排他研究事务可以在旧会话失锁后接管。等待超时后用新事务视图核实归属；
+        // 仍持锁时保留原数据库错误，避免把短暂的锁竞争误报为失锁。
+        if (waitingForFence && extractPgSqlState(err) === '55P03' &&
+            (fence.lost || !(await ownsPatentImportLock(db, fence)))) {
+          fence.lost = true;
+          throw patentImportLockLost(fence);
+        }
+        throw err;
+      }
+    },
+    loadSnapshots: async (opts) => {
+      if (patentImportFenceStorage.getStore() !== lock.fence || lock.fence.lost) {
+        throw patentImportLockLost(lock.fence);
+      }
+      return loadSnapshots({ ...opts, db, lockDatabaseUrl }, lock);
+    },
+  }));
 }
 
 async function pauseAutovacuumOnManagedTables(
@@ -5726,8 +5800,15 @@ export async function runStep8AssigneeDictAggregation(
   }
 }
 
-export async function loadSnapshotsIntoDatabase(
+export function loadSnapshotsIntoDatabase(
   opts: LoadSnapshotsOptions,
+): Promise<LoadSnapshotsSummary> {
+  return loadSnapshots(opts);
+}
+
+async function loadSnapshots(
+  opts: LoadSnapshotsOptions,
+  heldLock?: PatentImportAdvisoryLockHandle,
 ): Promise<LoadSnapshotsSummary> {
   const { db, mainSnapshotDir } = opts;
   const batchSize = Math.min(
@@ -5825,10 +5906,10 @@ export async function loadSnapshotsIntoDatabase(
   // 2.2 R09 P0-02 工商登记标识宽度与旧库兼容预检（必须在清表前拒绝不兼容的超宽 scheme，绝不静默截短）
   await preflightRegistryJurisdictionWidth(db);
 
-  // 2.5 S1 互斥锁：在专用非事务单连接上持有会话级 pg_try_advisory_lock 直到整次运行（含 catch 恢复）结束
-  const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
-  return patentImportFenceStorage.run(advisoryLock.fence, async (): Promise<LoadSnapshotsSummary> => {
-  try {
+  // 独立重建在预检后获取锁。抽取后落库沿用导入入口持有的锁。
+  const loadWithLock = async (
+    advisoryLock: PatentImportAdvisoryLockHandle,
+  ): Promise<LoadSnapshotsSummary> => {
   // 3. 先收口历史超时孤儿行，抓取/恢复目标二级索引清单与 autovacuum 设置清单并持久化进 sync_run.notes
   const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
   const pctNumberPresent = await hasPublicationPctNumberColumn(db);
@@ -9216,10 +9297,10 @@ export async function loadSnapshotsIntoDatabase(
     });
     throw err;
   }
-  } finally {
-    await advisoryLock.release();
-  }
-  });
+  };
+  return heldLock
+    ? loadWithLock(heldLock)
+    : withPatentImportAdvisoryLock(db, opts.lockDatabaseUrl, loadWithLock);
 }
 
 /**

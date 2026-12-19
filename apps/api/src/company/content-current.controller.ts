@@ -4,7 +4,11 @@ import {
   Param, ParseUUIDPipe, Post, ServiceUnavailableException,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiProperty, ApiTags } from '@nestjs/swagger';
-import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray, IsIn, IsObject, IsUUID } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize, ArrayNotEmpty, ArrayUnique, Equals, IsArray, IsIn, IsInt, IsObject,
+  IsString, IsUUID, Matches, Min, ValidateNested,
+} from 'class-validator';
 import { ApiEnvelope } from '../common/api-envelope.decorator';
 import { envelope } from '../common/envelope';
 import { candidateWorkspaceAllowed } from '../runtime/development-candidate';
@@ -36,6 +40,43 @@ class VersionCheck {
   @ApiProperty({ type: 'object', additionalProperties: { type: 'string' } })
   @IsObject()
   fingerprints!: Record<string, string>;
+}
+
+class DocumentVersion {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  documentId!: string;
+
+  @ApiProperty({ pattern: '^[0-9a-f]{64}$' })
+  @IsString() @Matches(/^[0-9a-f]{64}$/)
+  contentHash!: string;
+
+  @ApiProperty({ type: 'integer', minimum: 1 })
+  @IsInt() @Min(1)
+  parseRevision!: number;
+}
+
+class DocumentVersionCheck {
+  @ApiProperty({ type: 'integer', enum: [1] })
+  @Equals(1)
+  schemaVersion!: 1;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  workspaceId!: string;
+
+  @ApiProperty({ enum: ['email'] })
+  @Equals('email')
+  purpose!: 'email';
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  requestId!: string;
+
+  @ApiProperty({ type: [DocumentVersion], minItems: 1, maxItems: 3 })
+  @IsArray() @ArrayNotEmpty() @ArrayMaxSize(3) @ArrayUnique((item?: DocumentVersion) => item?.documentId)
+  @ValidateNested({ each: true }) @Type(() => DocumentVersion)
+  attachments!: DocumentVersion[];
 }
 
 function authenticate(value: unknown) {
@@ -85,5 +126,43 @@ export class ContentCurrentController {
       if (error instanceof NotFoundException) return no;
       throw new ServiceUnavailableException('CONTENT_REVIEW_UNAVAILABLE');
     }
+  }
+
+  @Post(':companyId/seller-documents/current')
+  @HttpCode(200)
+  @ApiHeader({ name: 'x-service-token', required: true })
+  @ApiOperation({
+    summary: '交接前仅复核所选参考资料的原件与解析版本',
+    description: '以服务令牌访问，返回与工作空间、卖家、用途、本次请求和所选文档版本绑定的资格回执。',
+  })
+  @ApiEnvelope({ type: 'object', additionalProperties: false,
+    required: ['schemaVersion', 'current', 'checkedCount', 'requestId', 'bindingDigest'],
+    properties: {
+      schemaVersion: { type: 'integer', enum: [1] },
+      current: { type: 'boolean' },
+      checkedCount: { type: 'integer', minimum: 1, maximum: 3 },
+      requestId: { type: 'string', format: 'uuid' },
+      bindingDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+    },
+  })
+  async documentsCurrent(@Headers('x-service-token') token: string | undefined,
+    @Param('companyId', ParseUUIDPipe) companyId: string, @Body() request: DocumentVersionCheck) {
+    authenticate(token);
+    const { schemaVersion, workspaceId, requestId, purpose, attachments } = request;
+    const versions = attachments.map(({ documentId, contentHash, parseRevision }) =>
+      ({ documentId, contentHash, parseRevision }));
+    const receipt = { schemaVersion, requestId, checkedCount: versions.length,
+      bindingDigest: canonicalJsonHash([schemaVersion, workspaceId, companyId, purpose, requestId, versions]) };
+    if (!candidateWorkspaceAllowed(workspaceId)) return envelope({ ...receipt, current: false });
+    const documents = await this.evidence.documentManifests(workspaceId, companyId,
+      versions.map(d => d.documentId)).catch(() => {
+      throw new ServiceUnavailableException('CONTENT_REVIEW_UNAVAILABLE');
+    });
+    const current = documents.length === versions.length && versions.every((input, index) => {
+      const doc = documents[index]!;
+      return doc.documentId === input.documentId && doc.contentHash === input.contentHash &&
+        doc.parseRevision === input.parseRevision;
+    });
+    return envelope({ ...receipt, current });
   }
 }

@@ -227,11 +227,16 @@ export class JwksTokenVerifier extends TokenVerifier {
       }
       if (claim === undefined) return { userId, workspaceId, roles, tokenId };
       const binding = parseDiscoveryV3TaskClaim(claim);
+      const now = Math.floor(Date.now() / 1000);
       if (signingAlgorithm !== 'RS256' || roles.length !== 1 ||
           !binding.admissionMode ||
           (roles[0] !== 'saas-admin' && roles[0] !== 'saas-member') ||
           typeof payload.iat !== 'number' || typeof payload.exp !== 'number' ||
+          !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) ||
+          payload.iat > now + this.clockSkewS || payload.exp <= now ||
           payload.exp <= payload.iat || payload.exp - payload.iat > 60 ||
+          (binding.confirmationId && binding.dispatchNotAfter &&
+            payload.exp * 1000 > Date.parse(binding.dispatchNotAfter)) ||
           binding.workspaceId !== workspaceId) {
         throw new Error('invalid discovery task claim');
       }

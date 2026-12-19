@@ -1,3 +1,4 @@
+import { lockCompanyProfile } from '../company/understanding-state';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -107,9 +108,11 @@ export class SellerDocumentCleanupService {
     );
     if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "seller_document"
          WHERE "id" = ${documentId}::uuid AND "workspace_id" = ${ctx.workspaceId}::uuid AND "company_id" = ${companyId}::uuid
+           AND "deleted_at" IS NULL
          FOR UPDATE`);
       if (locked.length !== 1) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
       await tx.sellerDocument.update({

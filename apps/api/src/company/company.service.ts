@@ -491,6 +491,7 @@ export class CompanyService {
   /** 软删除 DRAFT 档案（2026-11-03）：行保留、列表/详情不再可见；物理删除归 owner/DSR。 */
   async remove(ctx: RequestContext, id: string): Promise<{ id: string }> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, id);
       const company = await tx.companyProfile.findUnique({ where: { id } });
       if (!company || company.deletedAt) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
@@ -531,8 +532,9 @@ export class CompanyService {
   /** 人工确认（5.2.4 Gate 的显式出口）：REVIEW → ACTIVE，不等审批阈值。 */
   async confirm(ctx: RequestContext, id: string) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, id);
       const company = await tx.companyProfile.findUnique({ where: { id } });
-      if (!company) {
+      if (!company || company.deletedAt) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
       if (company.status !== 'REVIEW') {

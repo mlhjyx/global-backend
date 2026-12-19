@@ -5,6 +5,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsDefined,
+  IsInt, IsUUID, Matches, Max,
   IsIn,
   IsNumber,
   IsObject,
@@ -263,10 +264,72 @@ export class UpdateIcpDto {
   @ApiPropertyOptional({ type: [String] })
   @IsOptional()
   @IsArray()
+  @IsString({ each: true })
+  @Matches(/\S/u, { each: true })
   targetMarkets?: string[];
 
   @ApiPropertyOptional({ description: '乐观锁：当前版本号' })
   @IsOptional()
   @IsNumber()
   expectedVersion?: number;
+}
+
+export class ConfirmScopeDto {
+  @ApiProperty({ enum: ['confirm', 'reconfirm'] })
+  @IsIn(['confirm', 'reconfirm']) action!: 'confirm' | 'reconfirm';
+  @ApiProperty({ minimum: 1, maximum: 2147483646 })
+  @IsInt() @Min(1) @Max(2147483646) expectedVersion!: number;
+  @ApiProperty({ pattern: '^[0-9a-f]{64}$' })
+  @Matches(/^[0-9a-f]{64}$/) seenScopeDigest!: string;
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID() confirmationAttemptId!: string;
+}
+
+export class ConfirmationSummaryDto {
+  @ApiProperty({ format: 'uuid' }) sellerCompanyId!: string;
+  @ApiProperty({ type: [String] }) confirmedProducts!: string[];
+  @ApiProperty({ type: [String] }) markets!: string[];
+  @ApiProperty({ type: [String] }) sources!: string[];
+  @ApiProperty({ type: [String], nullable: true }) buyerRoleLimit!: string[] | null;
+  @ApiProperty() queryCount!: number;
+  @ApiProperty() ruleCount!: number;
+  @ApiProperty() exclusionCount!: number;
+  @ApiProperty({ type: Number, nullable: true }) estimatedVolume!: number | null;
+  @ApiProperty({ type: Number, nullable: true, description: '估价不授予支出权限' }) estimatedCostCents!: number | null;
+}
+
+export class CurrentConfirmationDto {
+  @ApiProperty({ enum: ['NONE', 'REDACTED', 'LEGACY_V1', 'STALE', 'VALID'] }) state!: string;
+  @ApiPropertyOptional({ format: 'uuid' }) confirmationId?: string;
+  @ApiPropertyOptional() confirmedVersion?: number;
+  @ApiPropertyOptional({ format: 'date-time' }) confirmedAt?: string;
+  @ApiPropertyOptional({ type: ConfirmationSummaryDto }) summary?: ConfirmationSummaryDto;
+  @ApiPropertyOptional() invalidationReason?: string;
+  @ApiPropertyOptional({ enum: ['READY', 'DEGRADED', 'UNAVAILABLE', 'INVENTORY_UNKNOWN'] }) availability?: string;
+  @ApiPropertyOptional({ type: [String] }) sourceDegradations?: string[];
+  @ApiPropertyOptional({ type: [String] }) missingMarkets?: string[];
+  @ApiPropertyOptional({ type: [String] }) missingSources?: string[];
+}
+
+export class ConfirmationPreviewDto {
+  @ApiPropertyOptional({ type: CurrentConfirmationDto }) currentConfirmation?: CurrentConfirmationDto;
+  @ApiProperty({ format: 'uuid' }) planId!: string;
+  @ApiProperty() status!: string;
+  @ApiProperty() planVersion!: number;
+  @ApiProperty() seenScopeDigest!: string;
+  @ApiProperty() canConfirm!: boolean;
+  @ApiProperty() canExecute!: boolean;
+  @ApiProperty({ type: ConfirmationSummaryDto }) summary!: ConfirmationSummaryDto;
+}
+
+export class ConfirmationReceiptDto {
+  @ApiProperty({ format: 'uuid' }) confirmationId!: string;
+  @ApiProperty({ format: 'uuid' }) planId!: string;
+  @ApiProperty({ format: 'uuid' }) confirmationAttemptId!: string;
+  @ApiProperty() expectedVersion!: number;
+  @ApiProperty() confirmedVersion!: number;
+  @ApiProperty() status!: string;
+  @ApiProperty({ format: 'date-time' }) confirmedAt!: string;
+  @ApiProperty() seenScopeDigest!: string;
+  @ApiProperty({ type: ConfirmationSummaryDto }) summary!: ConfirmationSummaryDto;
 }

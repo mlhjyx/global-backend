@@ -16,12 +16,12 @@ interface ProjectPageScope {
 /** Only an active source already accepted and linked to this company in the same run. */
 export async function loadRunProjectPage(tx: Prisma.TransactionClient, scope: ProjectPageScope): Promise<string | undefined> {
   const { workspaceId, runId, icpId, companyId, domain, now } = scope;
-  const run = await tx.discoveryRun.findFirst({ where: { id: runId, workspaceId, icpId }, select: { planId: true } });
-  if (!run) return undefined;
-  const plan = await tx.discoveryQueryPlan.findFirst({
-    where: { id: run.planId, workspaceId, icpId }, select: { queries: true },
+  // A later plan revision cannot grant or remove project evidence for an admitted run.
+  const run = await tx.discoveryRun.findFirst({
+    where: { id: runId, workspaceId, icpId },
+    select: { executionPlanQueries: true },
   });
-  const scene = readBuyerScenarioFromPlan(plan?.queries);
+  const scene = readBuyerScenarioFromPlan(run?.executionPlanQueries);
   if (scene !== 'factory_direct' && scene !== 'equipment_integration') return undefined;
   const candidates = await tx.discoveryCompanyMaterializationOutcome.findMany({
     where: { workspaceId, runId, canonicalCompanyId: companyId, providerKey: 'public_web', outcome: 'CANONICALIZED',

@@ -115,6 +115,61 @@ function admissionError(status: number, description: string, code: string, messa
 export class DiscoveryAdmissionController {
   constructor(private readonly prisma: PrismaService) {}
 
+  @Get(':attemptId/outcome')
+  @RequireScopes(DISCOVERY_ADMISSION_READ_SCOPE)
+  @ApiOperation({ summary: '按原请求摘要核对已提交的受管受理或拒绝结果' })
+  @ApiHeader({ name: REQUEST_SHA256_HEADER, required: true, schema: { type: 'string', pattern: REQUEST_SHA256_PATTERN.source } })
+  @ApiEnvelope({ type: 'object', required: ['outcomeVersion', 'outcome', 'executionContractVersion', 'confirmationId',
+    'planId', 'attemptId', 'taskRef', 'requestSha256'], properties: {
+    outcomeVersion: { type: 'integer', enum: [1] }, outcome: { type: 'string', enum: ['ADMITTED', 'REJECTED'] },
+    executionContractVersion: { type: 'integer', enum: [4] }, confirmationId: { type: 'string', format: 'uuid' },
+    planId: { type: 'string', format: 'uuid' }, attemptId: { type: 'string', format: 'uuid' },
+    taskRef: { type: 'object', required: ['taskId','taskRunId'], properties: {
+      taskId: { type: 'string', format: 'uuid' }, taskRunId: { type: 'string', format: 'uuid' } } },
+    requestSha256: { type: 'string' }, runId: { type: 'string', format: 'uuid' }, icpId: { type: 'string', format: 'uuid' },
+    status: { type: 'string' }, completedAt: { type: 'string', format: 'date-time', nullable: true },
+    code: { type: 'string' }, details: { type: 'object' }, decidedAt: { type: 'string', format: 'date-time' },
+  } }, { headers: RESPONSE_HEADERS })
+  @admissionError(400, '计划、有效键或请求摘要不合法', 'VALIDATION_ERROR', 'X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters')
+  @admissionError(401, '缺少令牌或机器身份无效', 'TOKEN_MISSING', 'missing bearer token')
+  @admissionError(403, '没有受理查询权限', 'SCOPE_REQUIRED', 'required authorization scope is missing')
+  @admissionError(404, '当前空间未见可绑定记录。外空间和不可见记录返回相同结果', 'NOT_FOUND', 'execution attempt not found')
+  @admissionError(409, '当前空间已占用该键，原请求摘要不匹配', 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', 'attempt already binds a different request')
+  @admissionError(503, '受理查询暂不可用', 'DISCOVERY_ADMISSION_UNAVAILABLE', 'admission lookup unavailable')
+  async outcome(@Ctx() { workspaceId }: RequestContext,
+    @Param('planId', ParseUUIDPipe) planId: string, @Param('attemptId', ParseUUIDPipe) attemptId: string,
+    @Headers(REQUEST_SHA256_HEADER.toLowerCase()) sha: unknown) {
+    if (typeof sha !== 'string' || !REQUEST_SHA256_PATTERN.test(sha)) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'invalid request digest' } });
+    const [run, rejection] = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      await tx.$executeRaw`SET LOCAL statement_timeout = '2500ms'`;
+      const accepted = await tx.discoveryRun.findFirst({
+        where: { workspaceId, planId, executionAttemptId: attemptId, executionContractVersion: 4 },
+        select: { id: true, icpId: true, confirmationId: true, executionRequestSha256: true,
+          status: true, completedAt: true, taskRef: true },
+      });
+      const rejected = await tx.discoveryAdmissionRejection.findFirst({ where: { workspaceId, planId, attemptId } });
+      return [accepted, rejected] as const;
+    }, { isolationLevel: 'RepeatableRead', maxWait: 1000, timeout: 3000 }).catch(() => {
+      throw new ServiceUnavailableException({ error: { code: 'DISCOVERY_ADMISSION_UNAVAILABLE', message: 'admission lookup unavailable' } });
+    });
+    if (run && rejection) throw new ConflictException({ error: { code: 'BINDING_CONFLICT', message: 'incompatible attempt binding' } });
+    const row = run ?? rejection;
+    const ref = row?.taskRef;
+    if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'execution attempt not found' } });
+    if (!row.confirmationId || !ref || typeof ref !== 'object' || Array.isArray(ref) ||
+        !isUUID(ref.taskId) || !isUUID(ref.taskRunId)) throw new ConflictException({ error: { code: 'BINDING_CONFLICT', message: 'incompatible attempt binding' } });
+    const digest = run?.executionRequestSha256 ?? rejection?.requestSha256;
+    if (!digest || !REQUEST_SHA256_PATTERN.test(digest) || !timingSafeEqual(Buffer.from(digest), Buffer.from(sha)))
+      throw new ConflictException({ error: { code: 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', message: 'attempt already binds a different request' } });
+    const common = { outcomeVersion: 1, executionContractVersion: 4, planId: planId.toLowerCase(), attemptId: attemptId.toLowerCase(), confirmationId: row.confirmationId,
+      taskRef: { taskId: ref.taskId, taskRunId: ref.taskRunId }, requestSha256: sha };
+    return envelope(run ? { ...common, outcome: 'ADMITTED', runId: run.id, icpId: run.icpId,
+      status: run.status, completedAt: run.completedAt?.toISOString() ?? null }
+      : { ...common, outcome: 'REJECTED', code: rejection!.code, details: rejection!.details,
+        decidedAt: rejection!.decidedAt.toISOString() });
+  }
+
   @Get(':attemptId')
   @RequireScopes(DISCOVERY_ADMISSION_READ_SCOPE)
   @ApiOperation({ summary: '按原有效键和摘要读取 v4 寻源受理结果' })

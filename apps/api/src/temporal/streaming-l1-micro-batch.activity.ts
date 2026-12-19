@@ -1,3 +1,4 @@
+import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { checkL1Policy } from './l1-policy-read';
 import { observationDomain, observeAcquisitionCall, recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { StreamingQuickJudgeQueue } from '../discovery/streaming/streaming-quick-judge-queue';
@@ -46,7 +47,7 @@ import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-li
 import type { CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import {
   emitObjectiveProfileToSharedFacts,
-  resolveL1ExtractionWithSharedFacts, l1UnjudgedReason,
+  canShareDomainEvidence, resolveL1ExtractionWithSharedFacts, l1UnjudgedReason,
 } from '../discovery/streaming/domain-resolver';
 import { extractIndustriesFromIcpAttributes } from '../discovery/pack-runtime-bridge';
 import type { FitIcpCache } from '../discovery/streaming/fit-icp-cache';
@@ -200,6 +201,7 @@ export async function reserveL1Verification(tx: Prisma.TransactionClient, worksp
   });
   if (!run || !streamingWorkAllowed(run) || (!allowFinalizedRetry && run.status !== 'RUNNING') ||
       (run.executionExpiresAt && run.executionExpiresAt.getTime() <= Date.now())) return false;
+  if (!await runAllowsExternal(tx, workspaceId, runId)) return false;
   const limit = stage === 'l1_sales_search' ? L1_SALES_SEARCHES_PER_RUN : BUYER_SOURCE_CHECKS_PER_RUN;
   const reservations = await tx.runEvent.findMany({
     where: { workspaceId, runId, type: 'company_entered_stage', payload: { path: ['stage'], equals: stage } },
@@ -246,6 +248,7 @@ function getDefaultL1FetchGate(env: NodeJS.ProcessEnv = process.env): AsyncConcu
 type ObjectiveWritebackInput = Parameters<typeof emitObjectiveProfileToSharedFacts>[1];
 
 interface SharedFactsObjectiveWritebackTask extends ObjectiveWritebackInput {
+  readonly authorize: () => Promise<boolean>;
   readonly companyId: string;
 }
 
@@ -268,6 +271,7 @@ function scheduleNonBlockingSharedFactsWriteback(
   return (async () => {
     const release = await writebackGate.acquire();
     try {
+      if (!await task.authorize()) return;
       await emitObjectiveProfileToSharedFacts(sharedFacts, {
         profile: task.profile,
         extraction: task.extraction,
@@ -359,6 +363,7 @@ export interface MicroBatchActivityDeps {
 }
 
 interface PreparedCompanyForFit {
+  readonly candidateDomain?: string;
   readonly objectiveModel?: ObjectiveExtractionOutcome['modelSource'];
   readonly stages: L1Stages;
   readonly readyAt: number;
@@ -413,9 +418,12 @@ async function extractSingleCompanyForMicroBatch(params: {
   } = params;
   let { company, isImportedBuyer } = params;
   deps.throwIfCancelled();
+  let candidateDomain: string | undefined;
   const authorizeExternalAction = () => checkL1Policy(
     deps.prisma, workspaceId, params.admissionSignal,
-    tx => companyMayUseExternalProcessing(tx, workspaceId, company.id),
+    async tx => await companyMayUseExternalProcessing(tx, workspaceId, company.id) &&
+      (!candidateDomain || await companyMayBeMaterialized(tx, workspaceId, { name: company.name, domain: candidateDomain })) &&
+      await runAllowsExternal(tx, workspaceId, runId),
   );
 
   const stages = new L1Stages(timeoutMs, deps.cancellation);
@@ -464,6 +472,7 @@ async function extractSingleCompanyForMicroBatch(params: {
     }
 
     if (resolved.duplicate) return null;
+    candidateDomain = resolved.candidateDomain;
     if (resolved.boundCompany) {
       company = resolved.boundCompany;
       if (company.id !== params.company.id) {
@@ -568,6 +577,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       },
     };
     const prepared: PreparedCompanyForFit = {
+      candidateDomain,
       company, isImportedBuyer, effectiveDomain, extraction, overviewPage, stages,
       sharedFactHit: resolved.sharedFactHit, sharedWebsiteFact: resolved.sharedWebsiteFact,
       cooldownFlagged: resolved.cooldownFlagged,
@@ -576,6 +586,7 @@ async function extractSingleCompanyForMicroBatch(params: {
     const observedCountry = candidate.verifiedRegistryCountry ?? preferredCompanyCountry(candidate.locationEvidence ?? [])?.country;
     if (shouldEmitObjectiveWriteback(prepared) && (!candidate.marketNeedsVerification || observedCountry)) {
       onWritebackReady({
+        authorize: authorizeExternalAction,
         companyId: prepared.company.id,
         profile: observedCountry ? { ...objectiveProfile, country: observedCountry } : objectiveProfile,
         extraction: prepared.extraction,
@@ -620,7 +631,7 @@ export async function processStreamingL1MicroBatchHelper(
     const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, icpId: true } });
     if (!run || run.icpId !== args.icpId || !allowedRunStatuses.some(status => status === run.status)) return null;
     const companyIds = await registryJobTargets(tx, args.runId, args.companyIds);
-    const icp = await tx.icpDefinition.findUnique({ where: { id: args.icpId } });
+    const icp = await loadRunIcp(tx, args);
     const companies = await tx.canonicalCompany.findMany({
       where: { id: { in: companyIds } },
     });
@@ -979,9 +990,13 @@ export async function processStreamingL1MicroBatchHelper(
       return true;
     }));
     if (!committed) return;
-    if (prep.effectiveDomain && (fit.verdict === 'match' || fit.verdict === 'weak')) {
+    const touchDomain = prep.effectiveDomain;
+    if (touchDomain && !prep.isImportedBuyer && (fit.verdict === 'match' || fit.verdict === 'weak') &&
+      await deps.prisma.withWorkspace(args.workspaceId, tx => canShareDomainEvidence(
+        tx, args.workspaceId, args.runId, prep.company.id, touchDomain, deps.detectImportedBuyer,
+      )) && !deps.cancellation?.aborted) {
       await deps.sharedFacts.recordQualifiedTouch({
-        domain: prep.effectiveDomain,
+        domain: touchDomain,
         workspaceId: args.workspaceId,
         isImportedBuyer: prep.isImportedBuyer,
       });
@@ -1017,11 +1032,11 @@ export async function processStreamingL1MicroBatchHelper(
     invoke: (tool, input, ctx) => {
       admission.throwIfAborted();
       const authorize = ctx.authorizeExternalAction;
-      return deps.broker.invoke(tool, input, authorize ? { ...ctx, authorizeExternalAction: async () => {
-        const allowed = await authorize();
-        admission.throwIfAborted();
-        return allowed;
-      } } : ctx);
+      return deps.broker.invoke(tool, input, { ...ctx, authorizeExternalAction: async () => {
+        if (authorize && !await authorize()) return false;
+        return checkL1Policy(deps.prisma, args.workspaceId, admission,
+          tx => runAllowsExternal(tx, args.workspaceId, args.runId));
+      } });
     },
   };
   const preparationDeps = { ...deps, broker, throwIfCancelled: () => {
@@ -1052,11 +1067,15 @@ export async function processStreamingL1MicroBatchHelper(
   const distributorIcp = targetsDistributors(icp);
   const qualificationTerms = distributorIcp ? qualificationProductTerms(icp) : undefined;
   const quickQueue = new StreamingQuickJudgeQueue(args.workspaceId, deps.cancellation, undefined, admission);
+  // The first queued item supplies the callback for the entire model request.
+  // Keep candidate domains local to this activity and check every member.
+  const summaryDomains = new Map<string, { name: string; domain: string }>();
   const fitCompany = async (prep: PreparedCompanyForFit) => {
     deps.throwIfCancelled();
     admission.throwIfAborted();
     const { candidate, company, extraction, isImportedBuyer, effectiveDomain, stages } = prep;
     stages.ms.ready += Math.round(performance.now() - prep.readyAt);
+    if (prep.candidateDomain) summaryDomains.set(candidate.companyId, { name: company.name, domain: prep.candidateDomain });
     let fitCandidate = candidate;
     let buyerSourceReview: ReturnType<typeof createBuyerSourceReview> | undefined;
     let prefetch: Promise<void> | undefined;
@@ -1084,6 +1103,7 @@ export async function processStreamingL1MicroBatchHelper(
       const priority = hints.priority || sameDomainBranch;
       const authorizeBuyerRead = () => checkL1Policy(deps.prisma, args.workspaceId, admission, async tx =>
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: { in: allowedRunStatuses } } })) &&
+        await runAllowsExternal(tx, args.workspaceId, args.runId) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       const targets = targetCountryCodes(icp.targetMarkets);
       const domicile = candidate.verifiedRegistryCountry ?? marketCountry(candidate.profile.country) ??
@@ -1148,8 +1168,14 @@ export async function processStreamingL1MicroBatchHelper(
         runId: args.runId,
         icp,
         signal: deps.cancellation,
-        authorizeCompanies: ids => checkL1Policy(deps.prisma, args.workspaceId, admission, async tx =>
-          (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
+        authorizeCompanies: ids => checkL1Policy(deps.prisma, args.workspaceId, admission, async tx => {
+          if ((await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size !== ids.length) return false;
+          for (const id of ids) {
+            const proposed = summaryDomains.get(id);
+            if (proposed && !await companyMayBeMaterialized(tx, args.workspaceId, proposed)) return false;
+          }
+          return runAllowsExternal(tx, args.workspaceId, args.runId);
+        }),
         candidates: [fitCandidate],
         cache: deps.fitCache,
         streaming: {
@@ -1270,11 +1296,10 @@ export async function processStreamingL1MicroBatchHelper(
   for (const prep of prepared) {
     const home = prep.extraction?.salesPage;
     if (!home || !prep.candidate.page || !prep.effectiveDomain || prep.isImportedBuyer || !deps.sharedFacts.canWrite()) continue;
-    const canShare = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
-      if (!await companyMayUseExternalProcessing(tx, args.workspaceId, prep.company.id)) return false;
-      const company = await tx.canonicalCompany.findUnique({ where: { id: prep.company.id }, select: { attributes: true, domain: true } });
-      return Boolean(company && company.domain === prep.effectiveDomain && !await deps.detectImportedBuyer(tx, prep.company.id, company.attributes));
-    });
+    const domain = prep.effectiveDomain;
+    const canShare = await deps.prisma.withWorkspace(args.workspaceId, tx => canShareDomainEvidence(
+      tx, args.workspaceId, args.runId, prep.company.id, domain, deps.detectImportedBuyer,
+    )) && !deps.cancellation?.aborted;
     if (!canShare) continue;
     await deps.sharedFacts.saveHomepageSalesEvidence(prep.effectiveDomain, prep.isImportedBuyer, home);
   }

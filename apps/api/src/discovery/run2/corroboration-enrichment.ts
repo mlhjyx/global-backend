@@ -1,3 +1,4 @@
+import { runAllowsExternal } from '../run-icp-snapshot';
 import type { Prisma } from "@prisma/client";
 import type { DiscoveryExecutionContext } from "../../execution-limits/discovery-execution-context";
 import type { ManufacturerNetworkExecutionSnapshot } from "../manufacturer-network-execution";
@@ -97,10 +98,13 @@ async function permitted(
   deps: CorroborationDependencies,
   workspaceId: string,
   companyId: string,
+  runId: string | undefined,
+  providerKey: string,
 ): Promise<boolean> {
-  return deps.prisma.withWorkspace(workspaceId, (tx) =>
-    companyMayUseExternalProcessing(tx, workspaceId, companyId),
-  );
+  return deps.prisma.withWorkspace(workspaceId, async tx => {
+    if (runId && !await runAllowsExternal(tx, workspaceId, runId, providerKey)) return false;
+    return companyMayUseExternalProcessing(tx, workspaceId, companyId);
+  });
 }
 
 function readWebsiteProfileIdentity(attributes: unknown): {
@@ -189,7 +193,7 @@ async function probe(
         correlationId: args.correlationId ?? operationId,
         artifactSubject: { subjectType: "company", subjectId: args.companyId },
         authorizeExternalAction: () =>
-          permitted(deps, args.workspaceId, args.companyId),
+          permitted(deps, args.workspaceId, args.companyId, args.runId, provider.key),
       },
     );
   } catch (error) {
@@ -243,8 +247,8 @@ export async function corroborateCompanyWithProviders(
     if (args.skipProvider && (await args.skipProvider(provider.key))) {
       continue;
     }
-    if (!(await permitted(deps, args.workspaceId, args.companyId))) {
-      return outcomes;
+    if (!(await permitted(deps, args.workspaceId, args.companyId, args.runId, provider.key))) {
+      continue;
     }
     outcomes.push(await probe(deps, args, operationId, company, provider));
   }
@@ -298,6 +302,7 @@ export async function corroborateCompanyBeforeFit(
         },
       });
       if (!company) return null;
+      if (!await runAllowsExternal(tx, args.workspaceId, args.runId)) return null;
       const providers = await deps.providers.routeEnrichment(tx as never);
       return { company, providers };
     },

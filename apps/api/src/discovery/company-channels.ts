@@ -20,7 +20,11 @@ import {
 } from './contact-channel-types';
 import { hasDepartureSignal, safeNonSocialSourceUrl } from './contact-provenance';
 import {
+  ACTIVE_EMAIL_SIGNAL_KINDS,
   buildChannelSuppressionLookup,
+  buildPersonalEmailSuppressionLookup,
+  resolveEmailSuppression,
+  completeEmailSignalFacts,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
@@ -29,7 +33,10 @@ import {
   type GlobalHardBounceFact,
   type WorkspaceSuppressionFact,
 } from './suppression-value';
-import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
+import {
+  findSuppressedDomain,
+  globalSuppressedEmailFacts,
+} from '../outreach/outreach-dnc.service';
 import { isPrivacyNoticeMailbox, isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
@@ -936,6 +943,7 @@ export function filterReachableCompanyChannels(
 ): LeadPackageCompanyChannel[] {
   const companySuppressed = companyMatchesSuppression(suppressions, company);
   if (companySuppressed && !detailBlock) return [];
+  const companyEmailDomainBlocked = !!findSuppressedDomain(suppressions, company.domain);
   const onlyBlockedNumbers = detailBlock && (companySuppressed || company.status === 'SUPPRESSED');
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
@@ -957,9 +965,8 @@ export function filterReachableCompanyChannels(
     if (!isSafePlaintextCompanyChannel(row, { countryHint: company.country })) continue;
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
-      const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
       if (!email || isRecruitmentMailbox(email) || isPrivacyNoticeMailbox(email) ||
-          (host && suppressedDomains.has(host))) continue;
+          companyEmailDomainBlocked || findSuppressedDomain(suppressions, email.split('@')[1])) continue;
     } else if (row.channel === 'form_url') {
       if (
         !isHttpsUrl(value) ||
@@ -1374,22 +1381,19 @@ function findMatchingCompanySuppressionReason(
   suppressions: readonly SuppressionRow[],
   company: { name: string; domain?: string | null },
 ): { scope: 'company' | 'domain'; row: SuppressionRow } | null {
-  const active = suppressions.filter((row) => !row.revokedAt);
-  const companyDomain = company.domain ? canonicalizeSuppressionValue('domain', company.domain) : null;
   const companyName = canonicalizeSuppressionValue('company_name', company.name);
   if (companyName) {
-    const nameRow = active.find(
-      (row) => row.type === 'company_name' && canonicalizeSuppressionValue('company_name', row.value) === companyName,
+    const nameRow = suppressions.find(
+      (row) => !row.revokedAt && row.type === 'company_name' &&
+        canonicalizeSuppressionValue('company_name', row.value) === companyName,
     );
     if (nameRow) return { scope: 'company', row: nameRow };
   }
-  if (companyDomain) {
-    const domainRow = active.find(
-      (row) => row.type === 'domain' && canonicalizeSuppressionValue('domain', row.value) === companyDomain,
-    );
-    if (domainRow) return { scope: 'domain', row: domainRow };
-  }
-  return null;
+  const companyDomain = company.domain ? canonicalizeSuppressionValue('domain', company.domain) : null;
+  const domainRow = companyDomain && suppressions.find(
+    (row) => !row.revokedAt && row.type === 'domain' && canonicalizeSuppressionValue('domain', row.value) === companyDomain,
+  );
+  return domainRow ? { scope: 'domain', row: domainRow } : null;
 }
 
 function findMatchingEmailDomainSuppression(
@@ -1397,17 +1401,18 @@ function findMatchingEmailDomainSuppression(
   emailValue: string,
 ): SuppressionRow | null {
   const email = canonicalizeSuppressionValue('email', emailValue);
-  if (!email) return null;
-  const host = canonicalizeSuppressionValue('domain', email.split('@')[1]);
-  if (!host) return null;
-  for (const row of suppressions) {
-    if (row.revokedAt || row.type !== 'domain') continue;
-    const suppressedDomain = canonicalizeSuppressionValue('domain', row.value);
-    if (suppressedDomain && (host === suppressedDomain || host.endsWith(`.${suppressedDomain}`))) {
-      return row;
-    }
-  }
-  return null;
+  return findSuppressedDomain(suppressions, email?.split('@')[1]) ?? null;
+}
+
+function emailDomainSuppression(row: SuppressionRow | null | undefined): ChannelSuppressionStatus | null {
+  return row ? Object.freeze({
+    ...NOT_SUPPRESSED_CHANNEL_STATUS,
+    suppressed: true,
+    reason: row.reason ?? 'domain_suppressed',
+    actorId: row.actorId ?? null,
+    suppressedAt: isoTimestampOrNull(row.updatedAt ?? row.createdAt),
+    scope: 'workspace' as const,
+  }) : null;
 }
 
 export function toUnifiedChannelSuppression(
@@ -1439,8 +1444,24 @@ export function buildUnifiedCompanyContactMethods(input: {
 }): UnifiedContactMethod[] {
   const suppressions = input.suppressions ?? [];
   const lookup = buildChannelSuppressionLookup(suppressions, input.globalHardBounces);
+  const personalEmailSuppression = buildPersonalEmailSuppressionLookup(suppressions);
   const companySuppressedByStatus = input.company.status === 'SUPPRESSED';
   const companyMatch = findMatchingCompanySuppressionReason(suppressions, input.company);
+  const companyEmailDomain = findSuppressedDomain(suppressions, input.company.domain);
+  function higherEmailSuppression(value: string): UnifiedContactSuppression | null {
+    const domain = companyEmailDomain ?? findMatchingEmailDomainSuppression(suppressions, value);
+    if (!companySuppressedByStatus && !companyMatch && !domain) return null;
+    const companyBlocked = companySuppressedByStatus || !!companyMatch;
+    const row = companyBlocked ? companyMatch?.row : domain;
+    return {
+      suppressed: true,
+      scope: companyMatch?.scope ?? (companyBlocked ? 'company' : 'domain'),
+      reason: row?.reason ?? (companyBlocked ? 'company_suppressed' : 'domain_suppressed'),
+      actorId: row?.actorId ?? null,
+      suppressedAt: isoTimestampOrNull(row?.updatedAt ?? row?.createdAt),
+      revocable: false,
+    };
+  }
   const companyCountry = input.company.country ?? null;
   const out: UnifiedContactMethod[] = [];
 
@@ -1456,12 +1477,14 @@ export function buildUnifiedCompanyContactMethods(input: {
 
     const verificationState = normalizeUnifiedVerificationState(ch.status);
     const subjectVerified = ch.subject_verified !== false;
-    const channelSup =
-      ch.suppression ??
-      (ch.channel === 'email' || ch.channel === 'phone' || ch.channel === 'whatsapp'
+    const currentEmailSuppression = ch.channel === 'email' ? lookup('email', value) : null;
+    const channelSup = currentEmailSuppression
+      ? (currentEmailSuppression.suppressed ? currentEmailSuppression : ch.suppression ?? currentEmailSuppression)
+      : ch.suppression ?? (ch.channel === 'phone' || ch.channel === 'whatsapp'
         ? lookup(ch.channel, value)
         : NOT_SUPPRESSED_CHANNEL_STATUS);
-    const suppression = toUnifiedChannelSuppression(channelSup);
+    const suppression = (ch.channel === 'email' ? higherEmailSuppression(value) : null) ??
+      toUnifiedChannelSuppression(channelSup);
     const outreachMode = resolveCompanyChannelOutreachMode({
       channel: ch.channel,
       review: ch.review,
@@ -1528,7 +1551,13 @@ export function buildUnifiedCompanyContactMethods(input: {
 
       const verificationState = normalizeUnifiedVerificationState(point.status, point.verificationState);
       let suppression: UnifiedContactSuppression;
-      if (companySuppressedByStatus || companyMatch) {
+      if (point.type === 'email') {
+        const current = lookup('email', value);
+        const exact = current.suppressed ? current : point.suppression ?? current;
+        suppression = higherEmailSuppression(value) ?? toUnifiedChannelSuppression(
+          resolveEmailSuppression(exact, personalEmailSuppression(contact.contactPoints, value)),
+        );
+      } else if (companySuppressedByStatus || companyMatch) {
         suppression = Object.freeze({
           suppressed: true,
           scope: companyMatch?.scope ?? 'company',
@@ -1538,25 +1567,11 @@ export function buildUnifiedCompanyContactMethods(input: {
           revocable: false,
         });
       } else {
-        const emailDomainRow =
-          point.type === 'email' ? findMatchingEmailDomainSuppression(suppressions, value) : null;
-        if (emailDomainRow) {
-          suppression = Object.freeze({
-            suppressed: true,
-            scope: 'domain' as const,
-            reason: emailDomainRow.reason ?? 'domain_suppressed',
-            actorId: emailDomainRow.actorId ?? null,
-            suppressedAt: isoTimestampOrNull(emailDomainRow.updatedAt ?? emailDomainRow.createdAt),
-            revocable: false,
-          });
-        } else {
-          const channelSup =
-            point.suppression ??
-            (point.type === 'email' || point.type === 'phone' || point.type === 'whatsapp'
-              ? lookup(point.type, value)
-              : NOT_SUPPRESSED_CHANNEL_STATUS);
-          suppression = toUnifiedChannelSuppression(channelSup);
-        }
+        const channelSup = (point.suppression?.suppressed ? point.suppression : null) ??
+          (point.type === 'phone' || point.type === 'whatsapp'
+            ? lookup(point.type, value)
+            : NOT_SUPPRESSED_CHANNEL_STATUS);
+        suppression = toUnifiedChannelSuppression(channelSup);
       }
 
       const outreachMode = resolvePersonalPointOutreachMode({
@@ -1681,7 +1696,7 @@ export async function annotateContactsWithSuppression<
     suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
   }).suppressionRecord;
   const suppressions =
-    preloadedSuppressions ??
+    (preloadedSuppressions ? await completeEmailSignalFacts(tx, preloadedSuppressions) : undefined) ??
     (typeof supDelegate?.findMany === 'function'
       ? await supDelegate.findMany({
           where: { type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] }, revokedAt: null },
@@ -1694,6 +1709,7 @@ export async function annotateContactsWithSuppression<
             createdAt: true,
             updatedAt: true,
             revokedAt: true,
+            emailSignals: ACTIVE_EMAIL_SIGNAL_KINDS,
           },
         })
       : []);
@@ -1712,40 +1728,35 @@ export async function annotateContactsWithSuppression<
   const lookup = buildChannelSuppressionLookup(suppressions, globalHardBounces);
   const companySuppressedByStatus = company?.status === 'SUPPRESSED';
   const companyMatch = company ? findMatchingCompanySuppressionReason(suppressions, company) : null;
-
+  const companyEmailRestriction = emailDomainSuppression(findSuppressedDomain(suppressions, company?.domain));
+  const personalEmailSuppression = buildPersonalEmailSuppressionLookup(suppressions);
+  const companyRestriction: ChannelSuppressionStatus | null = companySuppressedByStatus || companyMatch
+    ? Object.freeze({
+        suppressed: true,
+        reason: companyMatch?.row.reason ?? 'company_suppressed',
+        actorId: companyMatch?.row.actorId ?? null,
+        suppressedAt: isoTimestampOrNull(companyMatch?.row.updatedAt ?? companyMatch?.row.createdAt),
+        revocable: false,
+        scope: 'workspace' as const,
+      })
+    : null;
   return contacts.map((contact) => {
-    let contactSuppression: ChannelSuppressionStatus = NOT_SUPPRESSED_CHANNEL_STATUS;
     const annotatedPoints = contact.contactPoints.map((point) => {
       let suppression: ChannelSuppressionStatus = NOT_SUPPRESSED_CHANNEL_STATUS;
-      if (companySuppressedByStatus || companyMatch) {
-        suppression = Object.freeze({
-          suppressed: true,
-          reason: companyMatch?.row.reason ?? 'company_suppressed',
-          actorId: companyMatch?.row.actorId ?? null,
-          suppressedAt: isoTimestampOrNull(companyMatch?.row.updatedAt ?? companyMatch?.row.createdAt),
-          revocable: false,
-          scope: 'workspace' as const,
-        });
+      if (companyRestriction) {
+        suppression = companyRestriction;
       } else if (sanctionsHold && isNumberChannelKind(point.type)) {
         suppression = { ...NOT_SUPPRESSED_CHANNEL_STATUS, suppressed: true, scope: 'workspace', reason: 'sanctions_hold' };
       } else if (point.type === 'email') {
-        const domainRow = findMatchingEmailDomainSuppression(suppressions, point.value);
-        suppression = domainRow
-          ? Object.freeze({
-              suppressed: true,
-              reason: domainRow.reason ?? 'domain_suppressed',
-              actorId: domainRow.actorId ?? null,
-              suppressedAt: isoTimestampOrNull(domainRow.updatedAt ?? domainRow.createdAt),
-              revocable: false,
-              scope: 'workspace' as const,
-            })
-          : lookup('email', point.value);
+        suppression = companyEmailRestriction ??
+          emailDomainSuppression(findMatchingEmailDomainSuppression(suppressions, point.value)) ??
+          resolveEmailSuppression(
+            lookup('email', point.value),
+            personalEmailSuppression(contact.contactPoints, point.value),
+          );
       } else if (isNumberChannelKind(point.type)) {
         const number = extractCanonicalE164FromNumberChannel(point.type, point.value, company?.country);
         if (number) suppression = lookup(point.type === 'whatsapp' ? 'whatsapp' : 'phone', number);
-      }
-      if (suppression.suppressed && !contactSuppression.suppressed) {
-        contactSuppression = suppression;
       }
       const verificationState = normalizeUnifiedVerificationState(point.status, point.verificationState);
       const outreachMode = resolvePersonalPointOutreachMode({
@@ -1785,7 +1796,8 @@ export async function annotateContactsWithSuppression<
     });
     return {
       ...contact,
-      suppression: contactSuppression,
+      suppression: companyRestriction ?? companyEmailRestriction ??
+        personalEmailSuppression(contact.contactPoints) ?? NOT_SUPPRESSED_CHANNEL_STATUS,
       // 历史误挂的隐私告知入口不作为个人收件人，先保留上面的联系人禁联汇总。
       contactPoints: annotatedPoints.filter((point) =>
         point.type !== 'email' || !isPrivacyNoticeMailbox(point.value)),
@@ -1822,6 +1834,7 @@ export async function loadCanonicalCompanyChannels(
             createdAt: true,
             updatedAt: true,
             revokedAt: true,
+            emailSignals: ACTIVE_EMAIL_SIGNAL_KINDS,
           },
         })
       : [];

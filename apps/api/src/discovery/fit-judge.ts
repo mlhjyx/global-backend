@@ -1,3 +1,4 @@
+import { loadRunIcp } from './run-icp-snapshot';
 import { lockBuyerProjection } from '../lead/lead-query-hygiene';
 import { Prisma } from '@prisma/client';
 import { ModelGateway } from '../model-gateway/model-gateway';
@@ -338,17 +339,11 @@ function applyCorroborationToV1(
 /** 事务内加载 ICP 摘要（供判定 prompt）。ICP 不存在时返回空对象（与既有行为一致）。 */
 export async function loadIcpBrief(tx: Prisma.TransactionClient, icpId: string, runId?: string,
 ): Promise<IcpBrief | Record<string, never>> {
-  const icp = await tx.icpDefinition.findUnique({ where: { id: icpId }, include: { company: true },
-  });
+  const frozen = runId ? await loadRunIcp(tx, { icpId, runId }) : null;
+  const icp = frozen ?? await tx.icpDefinition.findUnique({ where: { id: icpId }, include: { company: true } });
   if (!icp) return {};
-  const run = runId ? await tx.discoveryRun.findFirst({
-    where: { id: runId, icpId }, select: { planId: true },
-  }) : null;
-  const plan = run ? await tx.discoveryQueryPlan.findFirst({
-    where: { id: run.planId, icpId }, select: { queries: true },
-  }) : null;
-  const scenario = runId
-    ? readBuyerScenarioFromPlan(plan?.queries)
+  const scenario = frozen
+    ? readBuyerScenarioFromPlan(frozen.queries)
     : readBuyerProcurementScenario(icp.companyAttributes);
   const companyAttributes = runId && readBuyerProcurementScenario(icp.companyAttributes)
     ? Object.fromEntries(Object.entries(icp.companyAttributes as object).filter(([key]) => key !== 'procurement_scenario'))

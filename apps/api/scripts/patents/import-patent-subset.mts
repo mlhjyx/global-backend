@@ -23,8 +23,11 @@
  *  6. 增量护栏（修复必修 1/2）：本 PR 中 `--mode incremental` 直接以 `PATENT_INCREMENTAL_DISABLED` 拒绝执行。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync,
+  unlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { BigQuery, type Table } from '@google-cloud/bigquery';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
@@ -32,10 +35,12 @@ import {
   DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
   closeStaleRunningSyncRuns,
   exportStratifiedAssigneeSample,
-  loadSnapshotsIntoDatabase,
   resolvePatentImportDatabaseUrl,
   runAsPatentImportWriter,
   sanitizeExecutedBy,
+  withPatentImportLock,
+  type LoadSnapshotsSummary,
+  type PatentImportRun,
 } from './lib/patent-db-loader.mts';
 import {
   ParquetFileWriter,
@@ -765,6 +770,26 @@ function removeTargetInflight(targetDir: string, target: PatentExtractionTarget)
   }
 }
 
+async function finalizeTargetParquet(
+  importRun: PatentImportRun,
+  writer: ParquetFileWriter,
+  target: PatentExtractionTarget,
+  targetDir: string,
+): Promise<{ fileSha: string; benchmarkManifest: string | null }> {
+  writer.close();
+  const fileSha = sha256File(writer.filePath);
+  const fileName = basename(writer.filePath);
+  const benchmarkManifest = target === 'benchmark_anchor'
+    ? writeSnapshotManifest(dirname(writer.filePath), [fileName], {
+        kind: 'benchmark_anchor',
+        watermarkFromDate: 20170101,
+        watermarkToDate: 20211231,
+      })
+    : null;
+  await importRun.runFenced(() => renameSync(writer.filePath, join(targetDir, fileName)));
+  return { fileSha, benchmarkManifest };
+}
+
 export async function executeControlledPatentImport(
   args: ImportCliArgs,
   deps?: { bqAdapter?: BigQueryAdapterLike; db?: PrismaClient },
@@ -775,7 +800,7 @@ export async function executeControlledPatentImport(
   readonly resumedJobTargets: PatentExtractionTarget[];
   readonly dryRunBytesByTarget: Record<string, string>;
   readonly billedBytesByTarget: Record<string, string>;
-  readonly loadSummary: Awaited<ReturnType<typeof loadSnapshotsIntoDatabase>> | null;
+  readonly loadSummary: LoadSnapshotsSummary | null;
 }> {
   if (args.mode === 'incremental') {
     throw new Error(
@@ -795,19 +820,50 @@ export async function executeControlledPatentImport(
     new PrismaClient({
       datasourceUrl: resolvedDbUrl!,
     });
-
-  const bq =
-    deps?.bqAdapter ??
-    (() => {
-      if (!args.credentialsFile) {
-        throw new Error(
-          'PATENT_BQ_CREDENTIALS_REQUIRED: set GOOGLE_APPLICATION_CREDENTIALS or pass --credentials-file <path>',
-        );
-      }
-      return createGoogleBigQueryAdapter(args.credentialsFile, args.projectId);
-    })();
+  const stagingDirs = new Map<string, string>();
 
   try {
+    return await withPatentImportLock(db, resolvedDbUrl, runImport);
+  } finally {
+    for (const stagingDir of stagingDirs.values()) {
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch (err) {
+        console.warn(JSON.stringify({
+          event: 'PATENT_IMPORT_STAGING_CLEANUP_FAILED',
+          stagingDir,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
+    }
+    if (ownDb) {
+      await db.$disconnect();
+    }
+  }
+
+  async function getStagingDir(importRun: PatentImportRun, targetDir: string): Promise<string> {
+    const existing = stagingDirs.get(targetDir);
+    if (existing) return existing;
+    await importRun.runFenced(() => mkdirSync(targetDir, { recursive: true }));
+    // 文件放在对应快照目录内以保证重命名前后在同一文件系统。校验器只检查
+    // 快照顶层的 Parquet，失锁或异常退出留下的私有子目录不会阻挡接管。
+    const stagingDir = mkdtempSync(join(targetDir, '.patent-import-'));
+    stagingDirs.set(targetDir, stagingDir);
+    return stagingDir;
+  }
+
+  async function runImport(importRun: PatentImportRun) {
+    const bq =
+      deps?.bqAdapter ??
+      (() => {
+        if (!args.credentialsFile) {
+          throw new Error(
+            'PATENT_BQ_CREDENTIALS_REQUIRED: set GOOGLE_APPLICATION_CREDENTIALS or pass --credentials-file <path>',
+          );
+        }
+        return createGoogleBigQueryAdapter(args.credentialsFile, args.projectId);
+      })();
+
     const billingMonth = currentBillingMonth();
     const fromDate = args.fromDate ?? 20220101;
     if (fromDate > args.toDate) {
@@ -821,6 +877,7 @@ export async function executeControlledPatentImport(
 
     // 2. 若指定 --destination-dataset，执行前先校验其默认表过期时间 <= 7200000 ms（2h）
     if (args.destinationDataset && bq.validateDestinationDataset) {
+      await importRun.runFenced();
       await bq.validateDestinationDataset(args.destinationDataset);
     }
 
@@ -907,6 +964,7 @@ export async function executeControlledPatentImport(
     let totalPlannedDryRun = 0n;
 
     for (const job of jobsNeedingNewQuery) {
+      await importRun.runFenced();
       const { totalBytesProcessed } = await bq.dryRunQuery(job.sql, job.params);
       dryRunMap.set(job.target, totalBytesProcessed);
       totalPlannedDryRun += totalBytesProcessed;
@@ -1016,7 +1074,6 @@ export async function executeControlledPatentImport(
       };
     }
 
-    mkdirSync(mainDir, { recursive: true });
     const resumedJobTargets: PatentExtractionTarget[] = [];
 
     // 6a. 先免费续读已有 jobId 但上次流式拉取中断的目标（不发起新查询，零新增扫描计费）
@@ -1024,9 +1081,10 @@ export async function executeControlledPatentImport(
       const inflight = resumableInflightByTarget.get(job.target);
       if (!inflight || !bq.resumeJobRead) continue;
 
-      mkdirSync(job.targetDir, { recursive: true });
+      const stagingDir = await getStagingDir(importRun, job.targetDir);
+      await importRun.runFenced();
       const writer = new ParquetFileWriter(
-        join(job.targetDir, job.fileName),
+        join(stagingDir, job.fileName),
         parquetSchemaForTarget(job.target),
         rowGroupSizeForTarget(job.target),
       );
@@ -1038,12 +1096,13 @@ export async function executeControlledPatentImport(
           tempTableId: inflight.tempTableId,
           onRow: (r) => writer.appendRow(mapBqTargetRowToParquet(job.target, r)),
         });
-        writer.close();
+        const { fileSha, benchmarkManifest } = await finalizeTargetParquet(
+          importRun, writer, job.target, job.targetDir,
+        );
 
         const maxCap = BigInt(inflight.maxCap);
         const cappedBilled =
           res.totalBytesBilled > maxCap ? maxCap : res.totalBytesBilled;
-        const fileSha = sha256File(join(job.targetDir, job.fileName));
 
         await runAsPatentImportWriter(db, async (tx) => {
           await tx.$executeRaw(Prisma.sql`
@@ -1061,27 +1120,25 @@ export async function executeControlledPatentImport(
           `);
         });
 
-        writeTargetCheckpoint(job.targetDir, {
-          version: 1,
-          target: job.target,
-          fileName: job.fileName,
-          sha256: fileSha,
-          rowCount: res.rowCount,
-          bytesBilled: cappedBilled.toString(),
-          jobId: res.jobId,
-          syncRunId: inflight.syncRunId,
-          fromDate: job.params.fromDate!,
-          toDate: job.params.toDate!,
-        });
-        removeTargetInflight(job.targetDir, job.target);
-
-        if (job.target === 'benchmark_anchor') {
-          writeSnapshotManifest(benchPermanentDir, [job.fileName], {
-            kind: 'benchmark_anchor',
-            watermarkFromDate: 20170101,
-            watermarkToDate: 20211231,
+        await importRun.runFenced(() => {
+          if (benchmarkManifest) {
+            renameSync(benchmarkManifest, join(benchPermanentDir, 'SHA256SUMS'));
+          }
+          writeTargetCheckpoint(job.targetDir, {
+            version: 1,
+            target: job.target,
+            fileName: job.fileName,
+            sha256: fileSha,
+            rowCount: res.rowCount,
+            bytesBilled: cappedBilled.toString(),
+            jobId: res.jobId,
+            syncRunId: inflight.syncRunId,
+            fromDate: job.params.fromDate!,
+            toDate: job.params.toDate!,
           });
-        } else {
+          removeTargetInflight(job.targetDir, job.target);
+        });
+        if (job.target !== 'benchmark_anchor') {
           mainManifestFiles.push(job.fileName);
         }
 
@@ -1097,7 +1154,7 @@ export async function executeControlledPatentImport(
     // 6b. 逐目标先预占 sync_run 额度 -> createQueryJob 立即写回 jobId/临时表 -> 落盘原子重命名 -> 立即提交实际 bytes_billed
     let runningMonthUsed = monthUsedBefore;
     for (const job of jobsNeedingNewQuery) {
-      mkdirSync(job.targetDir, { recursive: true });
+      const stagingDir = await getStagingDir(importRun, job.targetDir);
       const dryBytes = dryRunMap.get(job.target)!;
       const maxCap = computeJobMaxBytesBilled(job.target, dryBytes);
 
@@ -1140,13 +1197,17 @@ export async function executeControlledPatentImport(
         return rows[0]!.id;
       });
 
-      const writer = new ParquetFileWriter(
-        join(job.targetDir, job.fileName),
-        parquetSchemaForTarget(job.target),
-        rowGroupSizeForTarget(job.target),
-      );
-
+      let knownJobId: string | null = null;
+      let settled = false;
+      let writer: ParquetFileWriter | undefined;
       try {
+        await importRun.runFenced();
+        const stagedWriter = new ParquetFileWriter(
+          join(stagingDir, job.fileName),
+          parquetSchemaForTarget(job.target),
+          rowGroupSizeForTarget(job.target),
+        );
+        writer = stagedWriter;
         const res = await bq.streamQueryRows({
           target: job.target,
           sql: job.sql,
@@ -1165,19 +1226,20 @@ export async function executeControlledPatentImport(
             });
           },
           onJobCreated: async (jobId, tempInfo) => {
-            writeTargetInflight(job.targetDir, {
-              version: 1,
-              target: job.target,
-              syncRunId: prebooked,
-              jobId,
-              maxCap: maxCap.toString(),
-              fromDate: job.params.fromDate!,
-              toDate: job.params.toDate!,
-              destinationDataset: tempInfo?.datasetId ?? null,
-              tempTableId: tempInfo?.tableId ?? null,
-              fullTableSpec: tempInfo?.fullTableSpec ?? null,
-            });
+            knownJobId = jobId;
             await runAsPatentImportWriter(db, async (tx) => {
+              writeTargetInflight(job.targetDir, {
+                version: 1,
+                target: job.target,
+                syncRunId: prebooked,
+                jobId,
+                maxCap: maxCap.toString(),
+                fromDate: job.params.fromDate!,
+                toDate: job.params.toDate!,
+                destinationDataset: tempInfo?.datasetId ?? null,
+                tempTableId: tempInfo?.tableId ?? null,
+                fullTableSpec: tempInfo?.fullTableSpec ?? null,
+              });
               await tx.$executeRaw(Prisma.sql`
                 UPDATE patent.sync_run
                 SET
@@ -1187,13 +1249,14 @@ export async function executeControlledPatentImport(
               `);
             });
           },
-          onRow: (r) => writer.appendRow(mapBqTargetRowToParquet(job.target, r)),
+          onRow: (r) => stagedWriter.appendRow(mapBqTargetRowToParquet(job.target, r)),
         });
 
-        writer.close();
+        const { fileSha, benchmarkManifest } = await finalizeTargetParquet(
+          importRun, stagedWriter, job.target, job.targetDir,
+        );
         const cappedBilled =
           res.totalBytesBilled > maxCap ? maxCap : res.totalBytesBilled;
-        const fileSha = sha256File(join(job.targetDir, job.fileName));
 
         // 抽取单目标一完成即独立提交 bytes_billed，绝不依赖后续目标或 PG 入库成败
         await runAsPatentImportWriter(db, async (tx) => {
@@ -1209,61 +1272,67 @@ export async function executeControlledPatentImport(
             WHERE id = ${prebooked}::uuid
           `);
         });
+        settled = true;
 
-        writeTargetCheckpoint(job.targetDir, {
-          version: 1,
-          target: job.target,
-          fileName: job.fileName,
-          sha256: fileSha,
-          rowCount: res.rowCount,
-          bytesBilled: cappedBilled.toString(),
-          jobId: res.jobId,
-          syncRunId: prebooked,
-          fromDate: job.params.fromDate!,
-          toDate: job.params.toDate!,
+        await importRun.runFenced(() => {
+          if (benchmarkManifest) {
+            renameSync(benchmarkManifest, join(benchPermanentDir, 'SHA256SUMS'));
+          }
+          writeTargetCheckpoint(job.targetDir, {
+            version: 1,
+            target: job.target,
+            fileName: job.fileName,
+            sha256: fileSha,
+            rowCount: res.rowCount,
+            bytesBilled: cappedBilled.toString(),
+            jobId: res.jobId,
+            syncRunId: prebooked,
+            fromDate: job.params.fromDate!,
+            toDate: job.params.toDate!,
+          });
+          removeTargetInflight(job.targetDir, job.target);
         });
-        removeTargetInflight(job.targetDir, job.target);
 
         runningMonthUsed += cappedBilled;
         billedMap.set(job.target, cappedBilled);
         bqJobIds.push(res.jobId);
 
-        if (job.target === 'benchmark_anchor') {
-          writeSnapshotManifest(benchPermanentDir, [job.fileName], {
-            kind: 'benchmark_anchor',
-            watermarkFromDate: 20170101,
-            watermarkToDate: 20211231,
-          });
-        } else {
+        if (job.target !== 'benchmark_anchor') {
           mainManifestFiles.push(job.fileName);
         }
       } catch (execErr) {
-        writer.abort();
+        writer?.abort();
         const errMsg = (
           execErr instanceof Error ? execErr.message : String(execErr)
         ).slice(0, 1_500);
-        // 失败保留 maximum_bytes_billed 预占值（bytes_billed 置 NULL，下次按最坏情况计入已用额度）
+        // 未结算时保留预占及已知 jobId。失锁只允许结束仍在运行的本次记录。
         await runAsPatentImportWriter(db, async (tx) => {
           await tx.$executeRaw(Prisma.sql`
             UPDATE patent.sync_run
             SET
               status = 'FAILED',
+              bq_job_id = COALESCE(bq_job_id, ${knownJobId}),
               error_detail = ${errMsg},
               heartbeat_at = clock_timestamp(),
               finished_at = clock_timestamp()
-            WHERE id = ${prebooked}::uuid
+            WHERE id = ${prebooked}::uuid AND (${settled} OR status = 'RUNNING')
           `);
-        }).catch(() => {});
+        }, { ownRowOnly: !settled }).catch(() => {});
         throw execErr;
       }
     }
 
     // 7. 抽取阶段全部落盘后原子生成带 kind=full 与水位线的 SHA256SUMS
-    writeSnapshotManifest(mainDir, mainManifestFiles, {
+    const mainStagingDir = await getStagingDir(importRun, mainDir);
+    for (const fileName of new Set(mainManifestFiles.map((file) => basename(file)))) {
+      symlinkSync(resolve(mainDir, fileName), join(mainStagingDir, fileName));
+    }
+    const mainManifest = writeSnapshotManifest(mainStagingDir, mainManifestFiles, {
       kind: 'full',
       watermarkFromDate: fromDate,
       watermarkToDate: args.toDate,
     });
+    await importRun.runFenced(() => renameSync(mainManifest, join(mainDir, 'SHA256SUMS')));
 
     if (args.extractOnly) {
       return {
@@ -1282,9 +1351,7 @@ export async function executeControlledPatentImport(
     }
 
     // 8. 本地 Parquet 快照分批入库（计费字节已在上方单目标 sync_run 行全部独立入账，此处设 0 防重复累计）
-    const loadSummary = await loadSnapshotsIntoDatabase({
-      db,
-      lockDatabaseUrl: resolvedDbUrl,
+    const loadSummary = await importRun.loadSnapshots({
       mainSnapshotDir: mainDir,
       benchmarkSnapshotDir: existsSync(join(benchPermanentDir, 'SHA256SUMS'))
         ? benchPermanentDir
@@ -1324,10 +1391,6 @@ export async function executeControlledPatentImport(
       ),
       loadSummary,
     };
-  } finally {
-    if (ownDb) {
-      await db.$disconnect();
-    }
   }
 }
 

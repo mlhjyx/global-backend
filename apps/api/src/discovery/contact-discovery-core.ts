@@ -1,3 +1,4 @@
+import { loadRunIcp } from './run-icp-snapshot';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
@@ -636,7 +637,7 @@ export async function resolveContactSellerContext(
     icpId = lead.icpId;
   }
   if (!icpId) return { targetRoles: [...DEFAULT_TARGET_BUYING_ROLES] };
-  const icp = await tx.icpDefinition.findFirst({
+  const icp = runId ? await loadRunIcp(tx, { workspaceId, icpId, runId }) : await tx.icpDefinition.findFirst({
     where: { workspaceId, id: icpId, company: { deletedAt: null } },
     select: {
       companyId: true, companyAttributes: true,

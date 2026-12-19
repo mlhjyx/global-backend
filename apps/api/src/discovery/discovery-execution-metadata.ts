@@ -57,3 +57,12 @@ export function discoveryExecutionDigest(
   ])).digest('hex');
   return { attemptKey, requestSha256 };
 }
+
+/** Keep confirmation binding separate from the original v4 wire digest. */
+export function requireManagedAttempt(
+  confirmationId: string | undefined, attemptId: string | undefined, taskRef: unknown,
+) {
+  if (confirmationId !== undefined && (!attemptId || !taskRef || !confirmationId)) {
+    throw new BadRequestException({ error: { code: 'MANAGED_ATTEMPT_REQUIRED', message: '确认执行需提供任务和显式操作编号' } });
+  }
+}

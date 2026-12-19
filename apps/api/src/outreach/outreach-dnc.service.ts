@@ -18,14 +18,27 @@ import {
 } from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  ACTIVE_EMAIL_SIGNAL_KINDS,
+  activeWorkspaceEmailReasons,
   companyMatchesSuppression,
+  EMAIL_SUPPRESSION_REVIEW_REASON,
+  emailSuppressionNeedsReview,
+  personalEmailSuppressionReasons,
+  primaryExplicitEmailRestriction,
   canonicalizeSuppressionValue,
   isWorkspaceSuppressionRevocable,
   WORKSPACE_CHANNEL_SUPPRESSION_TYPES,
   type GlobalHardBounceFact,
   type WorkspaceChannelSuppressionType,
+  type WorkspaceSuppressionFact,
 } from '../discovery/suppression-value';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
+import {
+  EMAIL_SIGNAL_MANAGEMENT_SELECT,
+  optionalEmailSignalId,
+  recordWorkspaceEmailSignal,
+  revokeWorkspaceEmailPreference,
+} from './workspace-email-personal-signal';
 import { encryptPiiCandidates, parseOutreachDncPeppers, PII_PURPOSE } from '../compliance/pii-crypto';
 
 /** 平台级全局表实际写入和读取只认硬退信（跨空间共享），不再接退订或投诉。 */
@@ -72,11 +85,22 @@ export const OUTREACH_DNC_MAX_EMAILS = 50;
 const DNC_HMAC_DOMAIN_TAG = 'outreach-dnc:v1:';
 const MAX_ACTOR_ID_LENGTH = 256;
 const MAX_LIST_LIMIT = 500;
+const EMAIL_TRIM_CHARACTERS = ' \t\n\r\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006' +
+  '\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
 
 export interface OutreachDncCheckResult {
   emailHash: string;
   suppressed: boolean;
   reasons: string[];
+  bindingVerified?: true;
+}
+
+interface BoundRecipient {
+  companyId: string;
+  contactId: string;
+  contactPointId: string;
+  title?: string;
+  department?: string;
 }
 
 export interface WorkspaceChannelCheckInput {
@@ -89,6 +113,9 @@ export interface WorkspaceChannelCheckResult {
   valueHash: string;
   suppressed: boolean;
   reasons: string[];
+  exactWorkspaceReasons: string[];
+  hasUnprovenWorkspaceParent: boolean;
+  targetSignalId?: string | null;
   reason: string | null;
   actorId: string | null;
   suppressedAt: string | null;
@@ -110,6 +137,10 @@ export interface WorkspaceSuppressionView {
   revokedBy: string | null;
   active: boolean;
   revocable: boolean;
+  /** Stable target for independently withdrawing an email preference. */
+  targetSignalId?: string | null;
+  activeReasons?: string[];
+  sourcePreferenceWithdrawn?: boolean;
 }
 
 export interface WorkspaceSuppressionRevokeResult {
@@ -181,6 +212,70 @@ function toWorkspaceSuppressionView(row: {
   };
 }
 
+function toEmailManagementView(
+  row: Parameters<typeof toWorkspaceSuppressionView>[0],
+  activeSignals: readonly { id: string; signalType: string; actorId: string | null; occurredAt: Date }[],
+  decision: WorkspaceChannelCheckResult,
+): WorkspaceSuppressionView {
+  const view = toWorkspaceSuppressionView(row);
+  const activeReasons = activeWorkspaceEmailReasons({ ...row, emailSignals: activeSignals });
+  const reason = activeReasons[0] ?? view.reason;
+  const signal = activeSignals.find(candidate => candidate.signalType === reason);
+  const targetSignalId = activeSignals.find(signal => signal.signalType === 'recipient_request')?.id ??
+    (view.active && view.revocable ? view.id : null);
+  return {
+    ...view,
+    reason,
+    actorId: signal ? signal.actorId : view.actorId,
+    suppressedAt: signal?.occurredAt.toISOString() ?? view.suppressedAt,
+    protectionClass: activeReasons.some(item =>
+      item === 'complaint' || item === 'unsubscribe_link' || item === 'unsubscribe') ? 'LEGAL' : view.protectionClass,
+    revocable: view.active && targetSignalId !== null && decision.revocable,
+    targetSignalId,
+    activeReasons: decision.reasons.map(item => item.replace(/^tenant:/, '')),
+  };
+}
+
+const EXACT_EMAIL_SIGNAL_TYPES = new Set<string>([
+  'complaint', 'unsubscribe_link', 'unsubscribe', 'hard_bounce', 'recipient_request',
+]);
+
+function exactWorkspaceParentReason(row: WorkspaceSuppressionFact): string | null {
+  const reason = row.reason;
+  if (row.protectionClass === 'LEGAL' &&
+      (reason === 'complaint' || reason === 'unsubscribe_link' || reason === 'unsubscribe')) {
+    return reason;
+  }
+  if (row.protectionClass === 'PREFERENCE' && (reason === 'recipient_request' ||
+      (row.type === 'email' && (reason === 'hard_bounce' || reason === 'bounce')))) {
+    return reason;
+  }
+  return null;
+}
+
+/** Select stored variants in this workspace and confirm equivalence with the application canonicalizer. */
+async function matchingStoredEmails(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  emails: ReadonlySet<string>,
+  includeRevoked = false,
+): Promise<string[]> {
+  if (!emails.size) return [];
+  const rows = await tx.$queryRaw<{ value: string }[]>`
+    SELECT value FROM suppression_record
+    WHERE workspace_id = ${workspaceId}::uuid AND type = 'email'
+      AND (${includeRevoked} OR revoked_at IS NULL)
+      AND regexp_replace(
+        translate(btrim(value, ${EMAIL_TRIM_CHARACTERS}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZK', 'abcdefghijklmnopqrstuvwxyzk'),
+        '@(www[.])+', '@'
+      ) IN (${Prisma.join([...emails])})
+  `;
+  return rows.flatMap(({ value }) => {
+    const canonical = canonicalizeSuppressionValue('email', value);
+    return canonical && emails.has(canonical) ? [value] : [];
+  });
+}
+
 /** Batch global hard-bounce lookup inside the caller's transaction. Only hard_bounce/bounce rows apply. */
 export async function globalSuppressedEmailFacts(
   tx: Prisma.TransactionClient,
@@ -245,6 +340,19 @@ export async function globalSuppressedEmails(
   return new Set(rows.map((row) => byHash.get(row.emailHash)!));
 }
 
+export function findSuppressedDomain<Row extends WorkspaceSuppressionFact>(
+  rows: readonly Row[],
+  rawHost?: string | null,
+): Row | undefined {
+  const host = rawHost && canonicalizeSuppressionValue('domain', rawHost);
+  if (!host) return undefined;
+  return rows.find((row) => {
+    if (row.revokedAt || row.type !== 'domain') return false;
+    const domain = canonicalizeSuppressionValue('domain', row.value);
+    return !!domain && (host === domain || host.endsWith(`.${domain}`));
+  });
+}
+
 /** Match only tenant-owned contact points and company channels. Review holds are reversible. */
 async function sanctionsHeldEmails(tx: Prisma.TransactionClient, workspaceId: string, emails: readonly string[]) {
   const ciphertextToEmail = new Map<string, string>();
@@ -291,35 +399,6 @@ export class OutreachDncService {
     @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE)
     private readonly platformWriter?: PrismaClient | null,
   ) {}
-
-  // Do not expose a company directory to the sender. Verify one approved
-  // identity and address, returning the same result for absent and changed rows.
-  async matchesBoundRecipient(workspaceId: string, email: string, binding: {
-    companyId: string; contactId: string; contactPointId: string; title?: string; department?: string;
-  }): Promise<boolean> {
-    const canonical = this.canonicalEmail(email);
-    const normalize = (value?: string | null) => (value ?? '').normalize('NFKC').trim().toLowerCase();
-    return this.prisma.withWorkspace(workspaceId, async tx => {
-      const point = await tx.contactPoint.findFirst({
-        where: {
-          workspaceId, id: binding.contactPointId, type: 'email', status: 'VALID',
-          contactId: binding.contactId, contact: { workspaceId, companyId: binding.companyId,
-            company: { workspaceId, status: { not: 'SUPPRESSED' } } },
-        },
-        select: { value: true, contact: { select: { affiliationStatus: true, title: true, department: true,
-          company: { select: { name: true, domain: true } } } } },
-      });
-      if (!point || hasDepartureSignal(point.contact.affiliationStatus) || canonicalizeSuppressionValue('email', point.value) !== canonical ||
-          (binding.title && normalize(binding.title) !== normalize(point.contact.title)) ||
-          (binding.department && normalize(binding.department) !== normalize(point.contact.department))) return false;
-      const rules = await tx.suppressionRecord.findMany({
-        where: { workspaceId, revokedAt: null, type: { in: ['domain', 'company_name'] } },
-        select: { type: true, value: true },
-      });
-      return !companyMatchesSuppression(rules, point.contact.company) &&
-        !rules.some(row => row.type === 'domain' && normalize(row.value) === canonical.split('@')[1]);
-    });
-  }
 
   canonicalEmail(raw: unknown): string {
     if (typeof raw !== 'string') {
@@ -382,6 +461,7 @@ export class OutreachDncService {
   async check(
     workspaceId: string,
     emails: readonly unknown[],
+    binding?: BoundRecipient,
   ): Promise<OutreachDncCheckResult[]> {
     if (!Array.isArray(emails)) {
       invalid('OUTREACH_DNC_INVALID_BATCH', 'emails must be an array');
@@ -394,62 +474,12 @@ export class OutreachDncService {
     }
     const canonical = [...new Set(emails.map((email) => this.canonicalEmail(email)))];
     if (canonical.length === 0) return [];
-    const { activePepper, retiredPeppers } = requirePeppers();
-    const allPeppers = [activePepper, ...retiredPeppers];
-    const storageHashesByEmail = new Map<string, string[]>();
-    const allStorageHashes: string[] = [];
-    const seenStorageHashes = new Set<string>();
-    for (const email of canonical) {
-      const hashesForEmail: string[] = [];
-      for (const pepper of allPeppers) {
-        const digest = this.storageEmailHash(email, pepper);
-        if (!hashesForEmail.includes(digest)) hashesForEmail.push(digest);
-        if (!seenStorageHashes.has(digest)) {
-          seenStorageHashes.add(digest);
-          allStorageHashes.push(digest);
-        }
-      }
-      storageHashesByEmail.set(email, hashesForEmail);
-    }
-
-    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
-      this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
-        tx.suppressionRecord.findMany({
-          where: { type: 'email', value: { in: canonical }, revokedAt: null },
-          select: { value: true, reason: true },
-        }),
-        sanctionsHeldEmails(tx, workspaceId, canonical),
-      ])),
-      this.prisma.outreachGlobalSuppression.findMany({
-        where: {
-          emailHash: { in: allStorageHashes },
-          reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
-        },
-        select: { emailHash: true, reason: true },
-      }),
-    ]);
-    const tenant = new Map(
-      tenantRows.map((row) => [row.value, row.reason ?? 'manual']),
-    );
-    const global = new Map(globalRows.map((row) => [row.emailHash, row.reason]));
-
-    return canonical.map((email) => {
-      const emailHash = this.emailHash(email);
-      const storageHashes = storageHashesByEmail.get(email) ?? [];
-      const globalReasons: string[] = [];
-      for (const storageHash of storageHashes) {
-        const reason = global.get(storageHash);
-        if (reason && !globalReasons.includes(`global:${reason}`)) {
-          globalReasons.push(`global:${reason}`);
-        }
-      }
-      const reasons = [
-        ...(tenant.has(email) ? [`tenant:${tenant.get(email)}`] : []),
-        ...(sanctionsHeld.has(email) ? ['tenant:sanctions_hold'] : []),
-        ...globalReasons,
-      ];
-      return { emailHash, suppressed: reasons.length > 0, reasons };
-    });
+    const { results, bindingVerified } = await this.prisma.withWorkspace(workspaceId, tx =>
+      this.readChannelDecisions(tx, workspaceId, canonical.map(value => ({ type: 'email', value })), binding),
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    return results.map(({ valueHash: emailHash, suppressed, reasons }) => ({
+      emailHash, suppressed, reasons, ...(bindingVerified ? { bindingVerified } : {}),
+    }));
   }
 
   /** The internal messaging path only needs a stop bit. It must not
@@ -479,6 +509,7 @@ export class OutreachDncService {
   async checkChannels(
     workspaceId: string,
     channels: readonly WorkspaceChannelCheckInput[],
+    includePreferenceTarget = false,
   ): Promise<WorkspaceChannelCheckResult[]> {
     if (!Array.isArray(channels)) {
       invalid('OUTREACH_DNC_INVALID_BATCH', 'channels must be an array');
@@ -500,126 +531,230 @@ export class OutreachDncService {
     }
     if (normalized.length === 0) return [];
 
-    const emailValues = normalized.filter((c) => c.type === 'email').map((c) => c.value);
-    const phoneValues = normalized.filter((c) => c.type === 'phone').map((c) => c.value);
-    const whatsappValues = normalized.filter((c) => c.type === 'whatsapp').map((c) => c.value);
+    const { results } = await this.prisma.withWorkspace(workspaceId, tx =>
+      this.readChannelDecisions(tx, workspaceId, normalized, undefined, includePreferenceTarget),
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    return results;
+  }
 
-    const storageHashesByEmail = new Map<string, string[]>();
-    const allStorageHashes: string[] = [];
-    if (emailValues.length > 0) {
-      const { activePepper, retiredPeppers } = requirePeppers();
-      const allPeppers = [activePepper, ...retiredPeppers];
-      const seenHashes = new Set<string>();
-      for (const email of emailValues) {
-        const hashes: string[] = [];
-        for (const pepper of allPeppers) {
-          const digest = this.storageEmailHash(email, pepper);
-          if (!hashes.includes(digest)) hashes.push(digest);
-          if (!seenHashes.has(digest)) {
-            seenHashes.add(digest);
-            allStorageHashes.push(digest);
-          }
-        }
-        storageHashesByEmail.set(email, hashes);
-      }
+  private async readChannelDecisions(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    channels: readonly WorkspaceChannelCheckInput[],
+    binding?: BoundRecipient,
+    includePreferenceTarget = false,
+  ): Promise<{ results: WorkspaceChannelCheckResult[]; bindingVerified: boolean }> {
+    const emails = channels.filter(channel => channel.type === 'email').map(channel => channel.value);
+    const hashesByEmail = new Map(emails.map(email => [email, this.storageEmailHashCandidates(email)]));
+
+    const { owners, unverified, bindingVerified } = await this.resolveEmailOwners(tx, workspaceId, emails, binding);
+    const relatedEmails = new Set(emails);
+    for (const owner of owners.values()) {
+      for (const email of owner.emails) relatedEmails.add(email);
+    }
+    const storedEmails = await matchingStoredEmails(tx, workspaceId, relatedEmails);
+    const orClauses: Prisma.SuppressionRecordWhereInput[] = relatedEmails.size
+      ? [{ type: 'email', value: { in: storedEmails } }, { type: 'domain' }, { type: 'company_name' }]
+      : [];
+    for (const type of ['phone', 'whatsapp'] as const) {
+      const values = channels.filter(channel => channel.type === type).map(channel => channel.value);
+      if (values.length) orClauses.push({ type, value: { in: values } });
     }
 
-    const orClauses: Prisma.SuppressionRecordWhereInput[] = [];
-    if (emailValues.length) orClauses.push({ type: 'email', value: { in: emailValues } });
-    if (phoneValues.length) orClauses.push({ type: 'phone', value: { in: phoneValues } });
-    if (whatsappValues.length) orClauses.push({ type: 'whatsapp', value: { in: whatsappValues } });
-
-    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
-      this.prisma.withWorkspace(workspaceId, (tx) =>
-        Promise.all([
-          tx.suppressionRecord.findMany({
-            where: { revokedAt: null, OR: orClauses },
-            select: {
-              type: true,
-              value: true,
-              reason: true,
-              protectionClass: true,
-              actorId: true,
-              createdAt: true,
-              updatedAt: true,
-            },
-          }),
-          emailValues.length ? sanctionsHeldEmails(tx, workspaceId, emailValues) : Promise.resolve(new Set<string>()),
-        ]),
-      ),
-      allStorageHashes.length
-        ? this.prisma.outreachGlobalSuppression.findMany({
-            where: {
-              emailHash: { in: allStorageHashes },
-              reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
-            },
-            select: { emailHash: true, reason: true, createdAt: true },
-          })
-        : Promise.resolve([]),
+    const [tenantRows, sanctionsHeld, globalRows] = await Promise.all([
+      tx.suppressionRecord.findMany({
+        where: { workspaceId, revokedAt: null, OR: orClauses },
+        select: {
+          type: true, value: true, reason: true, protectionClass: true,
+          actorId: true, createdAt: true, updatedAt: true, id: includePreferenceTarget,
+          emailSignals: {
+            ...ACTIVE_EMAIL_SIGNAL_KINDS,
+            select: { signalType: true, id: includePreferenceTarget },
+          },
+        },
+      }),
+      emails.length ? sanctionsHeldEmails(tx, workspaceId, emails) : new Set<string>(),
+      emails.length ? tx.outreachGlobalSuppression.findMany({
+        where: {
+          emailHash: { in: [...new Set([...hashesByEmail.values()].flat())] },
+          reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
+        },
+        select: { emailHash: true, reason: true, createdAt: true },
+      }) : [],
     ]);
+    const tenantByKey = new Map(tenantRows.map(row => [`${row.type}\n${row.value}`, row]));
+    const emailRows = new Map<string, typeof tenantRows>();
+    for (const row of tenantRows) {
+      if (row.type !== 'email') continue;
+      const email = canonicalizeSuppressionValue('email', row.value);
+      if (!email) continue;
+      const matches = emailRows.get(email) ?? [];
+      matches.push(row);
+      emailRows.set(email, matches);
+    }
+    const globalByHash = new Map(globalRows.map(row => [row.emailHash, row]));
+    const domainRules = tenantRows.filter(row => row.type === 'domain');
+    const companyRules = tenantRows.filter(row => row.type === 'company_name');
 
-    const tenantByKey = new Map(tenantRows.map((row) => [`${row.type}\n${row.value}`, row]));
-    const globalByHash = new Map(globalRows.map((row) => [row.emailHash, row]));
-
-    return normalized.map(({ type, value }) => {
-      const tenantHit = tenantByKey.get(`${type}\n${value}`);
-      let globalHit: { reason: string; createdAt: Date } | null = null;
-      const globalReasons: string[] = [];
-      if (type === 'email') {
-        for (const h of storageHashesByEmail.get(value) ?? []) {
-          const hit = globalByHash.get(h);
-          if (hit) {
-            if (!globalHit) globalHit = hit;
-            if (!globalReasons.includes(`global:${hit.reason}`)) {
-              globalReasons.push(`global:${hit.reason}`);
-            }
+    const results = channels.map(({ type, value }): WorkspaceChannelCheckResult => {
+      const valueHash = this.valueHash(value);
+      const matches = type === 'email' ? emailRows.get(value) ?? [] : [];
+      const exact = type === 'email'
+        ? matches.length === 1 ? matches[0] : undefined
+        : tenantByKey.get(`${type}\n${value}`);
+      const exactRows = type === 'email' ? matches : exact ? [exact] : [];
+      const exactReasons = new Set<string>();
+      const preferenceTargets: string[] = [];
+      let hasUnprovenWorkspaceParent = false;
+      for (const row of exactRows) {
+        // Evaluate each stored parent independently of any active signals on it.
+        const parentReason = exactWorkspaceParentReason(row);
+        if (parentReason === null) hasUnprovenWorkspaceParent = true;
+        else exactReasons.add(parentReason);
+        if (row.type === 'email') {
+          if (includePreferenceTarget) {
+            // One active preference per parent. Legacy rows use the parent ID until
+            // first withdrawal. Equivalent spellings may still have independent parents.
+            const preference = row.emailSignals.find(signal => signal.signalType === 'recipient_request');
+            if (preference) preferenceTargets.push(preference.id);
+            else if (isWorkspaceSuppressionRevocable(row)) preferenceTargets.push(row.id);
+          }
+          for (const signal of row.emailSignals ?? []) {
+            if (EXACT_EMAIL_SIGNAL_TYPES.has(signal.signalType)) exactReasons.add(signal.signalType);
           }
         }
       }
-      const sanctionsHit = type === 'email' && sanctionsHeld.has(value);
+      const exactWorkspaceReasons = [...exactReasons].sort();
+      const globalHits = (hashesByEmail.get(value) ?? []).flatMap(hash => globalByHash.get(hash) ?? []);
+      const exactEmailReasons = [...new Set(matches.flatMap(activeWorkspaceEmailReasons))];
+      const exactReason = exactEmailReasons[0] ?? (exact ? exact.reason ?? 'manual' : null);
+      const policyReasons = new Set(type === 'email' ? exactEmailReasons : exactReason ? [exactReason] : []);
+      let companyPolicyReason: string | undefined;
+      let independentRecipientRestriction = false;
+      if (type === 'email') {
+        const owner = owners.get(value);
+        if (findSuppressedDomain(domainRules, value.split('@')[1]) || findSuppressedDomain(domainRules, owner?.company.domain)) {
+          policyReasons.add('domain_suppressed');
+        }
+        if (owner && (owner.company.status === 'SUPPRESSED' || companyMatchesSuppression(companyRules, owner.company))) {
+          policyReasons.add('company_suppressed');
+        }
+        if (sanctionsHeld.has(value)) policyReasons.add('sanctions_hold');
+        companyPolicyReason = ['domain_suppressed', 'company_suppressed', 'sanctions_hold']
+          .find(reason => policyReasons.has(reason));
+        let needsReview = false;
+        for (const sibling of owner?.emails ?? []) {
+          if (sibling === value) continue;
+          for (const row of emailRows.get(sibling) ?? []) {
+            const siblingReasons = personalEmailSuppressionReasons(row);
+            for (const reason of siblingReasons) policyReasons.add(reason);
+            if (siblingReasons.length) independentRecipientRestriction = true;
+            if (emailSuppressionNeedsReview(row)) needsReview = true;
+          }
+        }
+        if (needsReview) policyReasons.add(EMAIL_SUPPRESSION_REVIEW_REASON);
+        if (unverified.has(value) || (binding && !bindingVerified)) policyReasons.add('contact_changed');
+      }
+      const global = globalHits[0];
       const reasons = [
-        ...(tenantHit ? [`tenant:${tenantHit.reason ?? 'manual'}`] : []),
-        ...(sanctionsHit ? ['tenant:sanctions_hold'] : []),
-        ...globalReasons,
+        ...[...policyReasons].map(reason => `tenant:${reason}`),
+        ...new Set(globalHits.map(row => `global:${row.reason}`)),
       ];
-      if (tenantHit) {
-        return {
-          type,
-          valueHash: this.valueHash(value),
-          suppressed: true,
-          reasons,
-          reason: tenantHit.reason ?? 'manual',
-          actorId: tenantHit.actorId,
-          suppressedAt: tenantHit.updatedAt.toISOString(),
-          revocable: isWorkspaceSuppressionRevocable(tenantHit),
-          scope: 'workspace' as const,
-        };
-      }
-      if (globalHit) {
-        return {
-          type,
-          valueHash: this.valueHash(value),
-          suppressed: true,
-          reasons,
-          reason: globalHit.reason,
-          actorId: null,
-          suppressedAt: globalHit.createdAt.toISOString(),
-          revocable: false,
-          scope: 'global' as const,
-        };
-      }
+      const primaryAddressReason = matches.length > 1
+        ? exactEmailReasons.filter(reason => reason !== 'recipient_request').sort()[0]
+        : exactReason;
+      const tenantReason = (type === 'email' ? primaryExplicitEmailRestriction(policyReasons) : undefined) ??
+        primaryAddressReason ??
+        companyPolicyReason ??
+        (policyReasons.has('recipient_request') ? 'recipient_request' : policyReasons.values().next().value ?? null);
+      const primaryExact = exact && tenantReason === exactReason &&
+        (!exactEmailReasons.length || exactReason === exact.reason) ? exact : null;
       return {
-        type,
-        valueHash: this.valueHash(value),
-        suppressed: reasons.length > 0,
-        reasons,
-        reason: sanctionsHit ? 'sanctions_hold' : null,
-        actorId: null,
-        suppressedAt: null,
-        revocable: false,
-        scope: sanctionsHit ? ('workspace' as const) : null,
+        type, valueHash, suppressed: reasons.length > 0, reasons, exactWorkspaceReasons, hasUnprovenWorkspaceParent,
+        ...(includePreferenceTarget && type === 'email'
+          ? { targetSignalId: preferenceTargets.length === 1 ? preferenceTargets[0] : null }
+          : {}),
+        reason: tenantReason ?? global?.reason ?? null,
+        actorId: primaryExact?.actorId ?? null,
+        suppressedAt: primaryExact?.updatedAt.toISOString() ??
+          (tenantReason === null ? global?.createdAt.toISOString() ?? null : null),
+        revocable: !!exact && isWorkspaceSuppressionRevocable(exact) &&
+          (type !== 'email' || (!independentRecipientRestriction && !globalHits.length &&
+            policyReasons.size === 1 && policyReasons.has('recipient_request'))),
+        scope: tenantReason !== null ? 'workspace' : global ? 'global' : null,
       };
     });
+    return { results, bindingVerified };
+  }
+
+  private async resolveEmailOwners(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    emails: readonly string[],
+    binding?: BoundRecipient,
+  ) {
+    const select = {
+      id: true, contactId: true, value: true, status: true, verificationState: true,
+      contact: { select: {
+        companyId: true, affiliationStatus: true, title: !!binding, department: !!binding,
+        company: { select: { name: true, domain: true, status: true } },
+        contactPoints: {
+          where: { workspaceId, type: 'email' }, select: { value: true },
+        },
+      } },
+    } satisfies Prisma.ContactPointSelect;
+    type Owner = { company: { name: string; domain: string | null; status: string }; emails: string[] };
+    const owners = new Map<string, Owner>();
+    const unverified = new Set<string>();
+    if (!emails.length) return { owners, unverified, bindingVerified: false };
+
+    const storedValues = emails.flatMap(email => encryptPiiCandidates(email, {
+      workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
+    }));
+    const points = await tx.contactPoint.findMany({
+      where: {
+        workspaceId, type: 'email',
+        contact: { workspaceId, company: { workspaceId } },
+        OR: [{ value: { in: storedValues } }, ...(binding ? [{ id: binding.contactPointId }] : [])],
+      },
+      select,
+    });
+    const byEmail = new Map<string, typeof points>();
+    for (const point of points) {
+      const email = canonicalizeSuppressionValue('email', point.value);
+      if (!email) continue;
+      const sameAddress = byEmail.get(email) ?? [];
+      sameAddress.push(point);
+      byEmail.set(email, sameAddress);
+    }
+    const normalize = (value?: string | null) => (value ?? '').normalize('NFKC').trim().toLowerCase();
+    let bindingVerified = false;
+    for (const email of emails) {
+      const matches = byEmail.get(email);
+      if (!matches?.length) continue;
+      const first = matches[0];
+      // Affiliation and mailbox quality can invalidate a sending binding.
+      // Check competing owners before using either to narrow the matches.
+      const departed = hasDepartureSignal(first.contact.affiliationStatus);
+      if (matches.some(point => point.contactId !== first.contactId) ||
+          (departed && matches.some(point => point.status !== 'INVALID' && point.verificationState !== 'INVALID'))) {
+        unverified.add(email);
+        continue;
+      }
+      if (binding && email === emails[0]) {
+        bindingVerified = !departed && matches.some(point =>
+          point.status === 'VALID' && point.verificationState === 'VALID' &&
+          point.id === binding.contactPointId && point.contactId === binding.contactId &&
+          point.contact.companyId === binding.companyId &&
+          (!binding.title || normalize(binding.title) === normalize(point.contact.title)) &&
+          (!binding.department || normalize(binding.department) === normalize(point.contact.department)));
+      }
+      owners.set(email, {
+        company: first.contact.company,
+        emails: first.contact.contactPoints.flatMap(point => canonicalizeSuppressionValue('email', point.value) ?? []),
+      });
+    }
+    return { owners, unverified, bindingVerified };
   }
 
   /**
@@ -632,6 +767,7 @@ export class OutreachDncService {
       type: WorkspaceChannelSuppressionType;
       value: unknown;
       reason?: WorkspaceUserSuppressionReason;
+      sourceEventId?: string;
       actorId: string;
     },
   ): Promise<WorkspaceSuppressionView> {
@@ -647,6 +783,7 @@ export class OutreachDncService {
       value: input.value,
       reason,
       actorId: input.actorId,
+      sourceEventId: input.sourceEventId,
       verifyWorkspaceExists: false,
     });
   }
@@ -663,6 +800,7 @@ export class OutreachDncService {
       type: WorkspaceChannelSuppressionType;
       value: unknown;
       reason: WorkspaceServiceSuppressionReason;
+      sourceEventId?: string;
       actorId?: string;
     },
   ): Promise<WorkspaceSuppressionView> {
@@ -695,6 +833,7 @@ export class OutreachDncService {
       value: input.value,
       reason: input.reason,
       actorId: normalizedActor,
+      sourceEventId: input.sourceEventId,
       verifyWorkspaceExists: true,
     });
   }
@@ -704,7 +843,7 @@ export class OutreachDncService {
    * - `recipient_request`：写入 PREFERENCE，支持误点后软撤回与重新启用；
    * - `unsubscribe_link` / `unsubscribe` / `complaint`：写入 LEGAL，不可撤回；
    *   若同一地址此前为 `recipient_request`（无论有效或已撤回），单向升级为 LEGAL 不可撤回；
-   *   若同一地址已有更严的不可撤回记录，收到 `recipient_request` 时幂等保留原更严记录不降级。
+   *   同一邮箱只有地址级禁联时，原记录保持有效，独立个人信号须另行保存。
    */
   private async suppressWorkspaceRecord(
     workspaceId: string,
@@ -713,6 +852,7 @@ export class OutreachDncService {
       value: unknown;
       reason: WorkspaceSuppressionWriteReason;
       actorId: string;
+      sourceEventId?: string;
       verifyWorkspaceExists: boolean;
     },
   ): Promise<WorkspaceSuppressionView> {
@@ -728,8 +868,8 @@ export class OutreachDncService {
       invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters');
     }
     const targetProtectionClass = input.reason === 'recipient_request' ? 'PREFERENCE' : 'LEGAL';
-    const now = new Date();
-
+    workspaceId = workspaceId.toLowerCase();
+    const sourceEventId = input.type === 'email' ? optionalEmailSignalId(input.sourceEventId) : undefined;
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       if (input.verifyWorkspaceExists) {
         const workspace = await tx.workspace.findUnique({
@@ -745,12 +885,75 @@ export class OutreachDncService {
           });
         }
       }
-      await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      const lock = await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      if (input.type === 'email') {
+        const source = input.reason === 'recipient_request'
+          ? { sourceKind: 'user' as const, reason: input.reason }
+          : { sourceKind: 'service' as const, reason: input.reason };
+        const stored = await matchingStoredEmails(tx, workspaceId, new Set([canonical]), true);
+        // An existing source event identifies its own parent even if a second spelling was added later.
+        const replayParent = sourceEventId ? await tx.suppressionRecord.findFirst({
+          where: { workspaceId, type: 'email', value: { in: stored }, emailSignals: {
+            some: { workspaceId, sourceKind: source.sourceKind, sourceEventId },
+          } },
+          select: { value: true },
+        }) : null;
+        let storedEmail = replayParent?.value ?? (stored.length === 1 ? stored[0] : canonical);
+        if (!replayParent && source.sourceKind === 'user' && stored.length > 1) {
+          const parents = await tx.suppressionRecord.findMany({
+            where: { workspaceId, type: 'email', value: { in: stored } },
+            select: {
+              type: true, value: true, reason: true, protectionClass: true, revokedAt: true,
+              emailSignals: {
+                where: { signalType: 'recipient_request' },
+                orderBy: { revokedAt: { sort: 'desc', nulls: 'first' } },
+                take: 1,
+                select: { revokedAt: true },
+              },
+            },
+          });
+          const active = parents.filter(row =>
+            (!row.revokedAt && isWorkspaceSuppressionRevocable(row)) || row.emailSignals[0]?.revokedAt === null);
+          if (active.length > 1) {
+            throw new ConflictException({ error: {
+              code: 'WORKSPACE_SUPPRESSION_PREFERENCE_ALREADY_ACTIVE',
+              message: 'Independent preferences are already active at this email address',
+            } });
+          }
+          if (active.length === 1) {
+            storedEmail = active[0].value;
+          } else if (!sourceEventId && parents.some(row =>
+            isWorkspaceSuppressionRevocable(row) || row.emailSignals.length > 0)) {
+            throw new ConflictException({ error: {
+              code: 'WORKSPACE_SUPPRESSION_SOURCE_REQUIRED',
+              message: 'A new email preference after withdrawal requires a fresh source event ID',
+            } });
+          }
+        }
+        const { parent, signal } = await recordWorkspaceEmailSignal(tx, lock, {
+          ...source, workspaceId, email: storedEmail, actorId, occurredAt: new Date(), sourceEventId,
+        });
+        const activeSignals = await tx.emailPersonalSuppressionSignal.findMany({
+          ...EMAIL_SIGNAL_MANAGEMENT_SELECT,
+          where: { workspaceId, suppressionId: parent.id, revokedAt: null },
+        });
+        const { results: [decision] } = await this.readChannelDecisions(tx, workspaceId, [
+          { type: 'email', value: canonical },
+        ]);
+        const view = { ...toEmailManagementView(parent, activeSignals, decision), value: canonical };
+        if (source.sourceKind === 'service') {
+          const { targetSignalId: _targetSignalId, ...serviceView } = view;
+          return serviceView;
+        }
+        // A replay describes the current address state without handing out a later preference's ID.
+        return signal.revokedAt ? { ...view, sourcePreferenceWithdrawn: true, targetSignalId: null } : view;
+      }
       const existing = await tx.suppressionRecord.findUnique({
         where: {
           workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
         },
       });
+      const now = new Date();
       if (!existing) {
         const created = await tx.suppressionRecord.create({
           data: {
@@ -768,11 +971,7 @@ export class OutreachDncService {
         return toWorkspaceSuppressionView(created);
       }
 
-      if (existing.protectionClass === 'LEGAL') {
-        return toWorkspaceSuppressionView(existing);
-      }
-
-      if (isWorkspaceSuppressionRevocable(existing)) {
+      if (existing.protectionClass !== 'LEGAL' && isWorkspaceSuppressionRevocable(existing)) {
         if (input.reason === 'recipient_request') {
           const updated = await tx.suppressionRecord.update({
             where: { id: existing.id },
@@ -799,9 +998,8 @@ export class OutreachDncService {
         return toWorkspaceSuppressionView(escalated);
       }
 
-      // Existing is non-revocable PREFERENCE (e.g. hard_bounce / bounce / manual):
-      // never downgrade to recipient_request; allow one-way promotion to LEGAL.
-      if (targetProtectionClass === 'LEGAL') {
+      // Non-email restrictions are scoped to the channel value.
+      if (existing.protectionClass !== 'LEGAL' && targetProtectionClass === 'LEGAL') {
         const promoted = await tx.suppressionRecord.update({
           where: { id: existing.id },
           data: {
@@ -826,6 +1024,8 @@ export class OutreachDncService {
       type: WorkspaceChannelSuppressionType;
       value: unknown;
       actorId: string;
+      targetSignalId?: string;
+      revokeCommandId?: string;
     },
   ): Promise<WorkspaceSuppressionRevokeResult> {
     const canonical = this.canonicalChannelValue(input.type, input.value);
@@ -833,10 +1033,40 @@ export class OutreachDncService {
     if (!actorId || actorId.length > MAX_ACTOR_ID_LENGTH) {
       invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters');
     }
+    workspaceId = workspaceId.toLowerCase();
+    const targetSignalId = input.type === 'email' ? optionalEmailSignalId(input.targetSignalId) : undefined;
+    const revokeCommandId = input.type === 'email' ? optionalEmailSignalId(input.revokeCommandId) : undefined;
+    if (input.type === 'email' && (!targetSignalId || !revokeCommandId)) {
+      invalid('WORKSPACE_SUPPRESSION_WITHDRAWAL_IDS_REQUIRED', 'Email preference withdrawal requires a target and command ID');
+    }
     const now = new Date();
 
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
-      await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      const lock = await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      if (targetSignalId && revokeCommandId) {
+        const parents = await tx.suppressionRecord.findMany({
+          where: { workspaceId, type: 'email', OR: [
+            { id: targetSignalId }, { emailSignals: { some: { workspaceId, id: targetSignalId } } },
+          ] },
+          select: { value: true },
+        });
+        const matching = parents.filter(row => canonicalizeSuppressionValue('email', row.value) === canonical);
+        if (matching.length > 1) {
+          throw new ConflictException({
+            error: {
+              code: 'WORKSPACE_SUPPRESSION_NOT_REVOCABLE',
+              message: 'Withdrawal target does not identify a single preference at this email address',
+            },
+          });
+        }
+        const { parent, activeSignals, alreadyRevoked } = await revokeWorkspaceEmailPreference(tx, lock, {
+          workspaceId, email: matching[0]?.value ?? canonical, actorId, targetSignalId, revokeCommandId, now,
+        });
+        const { results: [decision] } = await this.readChannelDecisions(tx, workspaceId, [
+          { type: 'email', value: canonical },
+        ]);
+        return { revoked: true, alreadyRevoked, suppression: toEmailManagementView(parent, activeSignals, decision) };
+      }
       const existing = await tx.suppressionRecord.findUnique({
         where: {
           workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
@@ -900,14 +1130,29 @@ export class OutreachDncService {
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const rows = await tx.suppressionRecord.findMany({
         where: {
+          workspaceId,
           type: opts?.type ? opts.type : { in: [...WORKSPACE_CHANNEL_SUPPRESSION_TYPES] },
           ...(opts?.includeRevoked ? {} : { revokedAt: null }),
         },
         orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
         take: limit,
+        include: { emailSignals: EMAIL_SIGNAL_MANAGEMENT_SELECT },
       });
-      return rows.map(toWorkspaceSuppressionView);
-    });
+      const canonicalByValue = new Map(rows.filter(row => row.type === 'email')
+        .map(row => [row.value, canonicalizeSuppressionValue('email', row.value)]));
+      const emails = [...new Set(canonicalByValue.values())].flatMap(value =>
+        value ? [{ type: 'email' as const, value }] : []);
+      const { results } = emails.length ? await this.readChannelDecisions(tx, workspaceId, emails) : { results: [] };
+      const decisions = new Map(emails.map(({ value }, index) => [value, results[index]]));
+      return rows.map(row => {
+        if (row.type !== 'email') return toWorkspaceSuppressionView(row);
+        const canonical = canonicalByValue.get(row.value);
+        const decision = canonical ? decisions.get(canonical) : undefined;
+        return decision
+          ? toEmailManagementView(row, row.emailSignals, decision)
+          : { ...toWorkspaceSuppressionView(row), revocable: false, targetSignalId: null };
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   /**

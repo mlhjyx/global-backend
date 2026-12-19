@@ -1,5 +1,4 @@
 import { eligibleWebsiteType } from '../claim/website-claim-types';
-import { PROFILE_PRODUCT_CLAIM_RE } from '../icp/product-selection-scope';
 import { randomUUID } from 'node:crypto';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
@@ -312,13 +311,11 @@ export class OutreachDraftService {
   private async sellerMaterials(tx: Prisma.TransactionClient, companyId: string | undefined, now: Date) {
     const claims = companyId
       ? await tx.claim.findMany({
-          // S1a：文档来源 Claim 暂不进入外联草稿（显式排除，未验证来源不得裸用）；同时校验有效期。
           where: {
             companyId,
             status: 'APPROVED',
             AND: eligibleWebsiteType(),
             OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-            documentClaimEvidence: { none: {} },
           },
           select: {
             id: true,
@@ -331,9 +328,9 @@ export class OutreachDraftService {
             createdAt: true,
             updatedAt: true,
             verifiedAt: true,
+            documentClaimEvidence: { select: { id: true } },
           },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          take: 100,
         })
       : [];
     const offerings = companyId
@@ -349,10 +346,22 @@ export class OutreachDraftService {
             updatedAt: true,
           },
           orderBy: [{ confidence: 'desc' }, { id: 'asc' }],
-          take: 200,
         })
       : [];
-    return { claims, offerings };
+    return {
+      claims: claims.map(({ documentClaimEvidence, ...claim }) => ({
+        ...claim, hasDocumentEvidence: documentClaimEvidence.length > 0,
+      })),
+      offerings,
+    };
+  }
+
+  private sellerSite(tx: Prisma.TransactionClient, companyId: string) {
+    return tx.site.findFirst({
+      where: { companyProfileId: companyId, profile: { not: Prisma.DbNull } },
+      select: { profile: true },
+      orderBy: { updatedAt: 'desc' },
+    });
   }
 
   // Resolve frozen product selection first. The same evaluator used by the
@@ -361,34 +370,45 @@ export class OutreachDraftService {
     tx: Prisma.TransactionClient, ctx: RequestContext,
     input: Parameters<typeof scopeSellerMaterialsForOutreach>[0],
   ) {
-    const scoped = scopeSellerMaterialsForOutreach(input);
-    if (!scoped.ok) return { scoped, facts: [] };
+    const selection = scopeSellerMaterialsForOutreach({ ...input, claims: [] });
+    if (!selection.ok && selection.reasonCode !== 'PRODUCT_EVIDENCE_MISSING') {
+      return { scoped: selection, facts: [], withdrawnNames: [] };
+    }
     const { result: eligible, withdrawnNames } = await this.evidence.evaluateWithScope(ctx, input.seller.id, {
-      offeringIds: scoped.offerings.map(item => item.id), purpose: 'email',
+      offeringIds: selection.offerings.map(item => item.id), purpose: 'email',
     }, true, tx);
     const byId = new Map(eligible.facts.map(fact => [fact.id, fact]));
-    // The profile creates one capability per catalog product without an offering ID.
-    // Preserve the frozen selection for those declarations and keep general company facts.
-    const scopedIds = new Set(scoped.claims.map(claim => claim.id));
+    const verifiedEmailDocumentClaims = new Map<string, string | null>();
     const claims = input.claims.filter(claim => {
-      if (scoped.isExplicitScope && PROFILE_PRODUCT_CLAIM_RE.test(claim.statement.trim()) && !scopedIds.has(claim.id)) {
+      const fact = byId.get(claim.id);
+      if (!fact || fact.statement !== claim.statement || fact.version !== claim.version || fact.type !== claim.type) {
         return false;
       }
-      const fact = byId.get(claim.id);
-      return fact && fact.statement === claim.statement && fact.version === claim.version;
-    }).map(({ id, type, statement }) => ({ id, type, statement }));
-    if (!claims.length) {
+      if (claim.hasDocumentEvidence && fact.evidence.some(item => item.sourceType === 'seller_document' && item.bindingHash)) {
+        verifiedEmailDocumentClaims.set(claim.id, fact.offeringId);
+      }
+      return true;
+    });
+    // A legacy name-only selection can use an approved product claim as its anchor.
+    const scoped = scopeSellerMaterialsForOutreach({ ...input, claims }, verifiedEmailDocumentClaims);
+    if (!scoped.ok) return { scoped, facts: [], withdrawnNames };
+    if (!scoped.claims.length) {
       return {
         scoped: { ...scoped, ok: false, reasonCode: 'PRODUCT_EVIDENCE_MISSING' as const,
           missingReasons: ['no_approved_email_claims'], claims: [] },
         facts: [],
+        withdrawnNames,
       };
     }
     // Unreviewed descriptions and summaries must not reintroduce excluded claims.
-    return formatScopedSellerFacts(input.seller, {
-      ...scoped, claims, summary: null, excludedProductTerms: withdrawnNames,
-      offerings: scoped.offerings.map(item => ({ ...item, description: null })),
-    });
+    return {
+      ...formatScopedSellerFacts(input.seller, {
+        ...scoped, summary: null,
+        excludedProductTerms: [...new Set([...scoped.excludedProductTerms, ...withdrawnNames])],
+        offerings: scoped.offerings.map(item => ({ ...item, description: null })),
+      }),
+      withdrawnNames,
+    };
   }
 
   private async loadDraftContext(ctx: RequestContext, leadId: string) {
@@ -466,13 +486,7 @@ export class OutreachDraftService {
           })
         : null;
       const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
-      const site = seller
-        ? await tx.site.findFirst({
-            where: { companyProfileId: seller.id, profile: { not: Prisma.DbNull } },
-            select: { profile: true },
-            orderBy: { updatedAt: 'desc' },
-          })
-        : null;
+      const site = seller ? await this.sellerSite(tx, seller.id) : null;
       const latestDraft = await tx.leadOutreachDraft.findFirst({
         where: { leadId },
         orderBy: { version: 'desc' },
@@ -488,7 +502,7 @@ export class OutreachDraftService {
     ctx: RequestContext,
     draftScope: ReturnType<ExecutionBudgetAuthorityService['prepareDraft']>,
     loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
-    preparedSeller: ReturnType<typeof formatScopedSellerFacts>,
+    preparedSeller: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>>,
   ) {
     const binding = this.authority.bindDraft(draftScope);
     const { lead, seller, buyer } = loaded;
@@ -546,12 +560,9 @@ export class OutreachDraftService {
         },
       });
     }
-    const leakedCore = findLeakedExcludedProductsInDraft({
-      draftTexts: [subject, draftBody],
-      buyerContextTexts: buyerFacts.map((fact) => fact.text),
-      selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
-      excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
-    });
+    const findLeakedProducts = (draftTexts: readonly string[]) =>
+      this.findDraftProductLeaks(draftTexts, preparedSeller, buyer!, buyerFacts);
+    const leakedCore = findLeakedProducts([subject, draftBody]);
     if (leakedCore.length > 0) {
       throw new UnprocessableEntityException({
         error: {
@@ -566,12 +577,7 @@ export class OutreachDraftService {
     if (!bodyZh) {
       const retried = await this.retryTranslationOnce(ctx, contract, subject, draftBody, language);
       if (retried) {
-        const leakedTranslation = findLeakedExcludedProductsInDraft({
-          draftTexts: [retried],
-          buyerContextTexts: buyerFacts.map((fact) => fact.text),
-          selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
-          excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
-        });
+        const leakedTranslation = findLeakedProducts([retried]);
         if (leakedTranslation.length === 0) {
           bodyZh = retried;
         }
@@ -581,12 +587,7 @@ export class OutreachDraftService {
         translationStatus = 'pending_review';
       }
     } else {
-      const leakedZh = findLeakedExcludedProductsInDraft({
-        draftTexts: [bodyZh],
-        buyerContextTexts: buyerFacts.map((fact) => fact.text),
-        selectedProductTerms: preparedSeller.scoped.selectedProductTerms,
-        excludedProductTerms: preparedSeller.scoped.excludedProductTerms,
-      });
+      const leakedZh = findLeakedProducts([bodyZh]);
       if (leakedZh.length > 0) {
         throw new UnprocessableEntityException({
           error: {
@@ -712,21 +713,59 @@ export class OutreachDraftService {
     const seller = icp
       ? await tx.companyProfile.findUnique({
           where: { id: icp.companyId },
-          select: { id: true, name: true, website: true, summary: true },
+          select: { id: true, name: true, website: true, summary: true, publicContacts: true },
         })
       : null;
+    const buyer = await tx.canonicalCompany.findUnique({
+      where: { id: lead.canonicalCompanyId },
+      select: { name: true, domain: true, country: true, attributes: true },
+    });
+    const site = seller ? await this.sellerSite(tx, seller.id) : null;
     const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
     const prepared =
       seller && icp
         ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
         : null;
-    return this.draftStaleness(draft, prepared, { claims, offerings });
+    return this.draftStaleness(draft, prepared, { claims, offerings, buyer, seller, site });
+  }
+
+  private findDraftProductLeaks(
+    draftTexts: readonly string[],
+    prepared: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>>,
+    buyer: Parameters<typeof buyerOutreachFacts>[0] | null,
+    buyerFacts: readonly OutreachFact[],
+    storedDraft = false,
+  ) {
+    const { scoped } = prepared;
+    const facts = [...prepared.facts, ...buyerFacts];
+    const companyNames = facts
+      .filter(fact => fact.key === 'seller.name' || fact.key === 'buyer.name').map(fact => fact.text);
+    const domains = facts
+      .filter(fact => fact.key === 'seller.website' || fact.key === 'buyer.domain').map(fact => fact.text);
+    const approvedFactTexts = prepared.facts.filter(fact => fact.key.startsWith('seller.claim:')).map(fact => fact.text);
+    const brands = visibleBuyerBrands(buyer?.attributes, buyerFacts.find(fact => fact.key === 'buyer.carried_brands')?.text);
+    return findLeakedExcludedProductsInDraft({
+      draftTexts,
+      buyerContextTexts: [...domains, ...brands],
+      companyNames,
+      approvedFactTexts,
+      selectedProductTerms: scoped.selectedProductTerms,
+      // Historical drafts become stale on product withdrawal or invalidation. The
+      // existing used-fact checks handle active product/claim references outside the scope.
+      excludedProductTerms: storedDraft ? [...prepared.withdrawnNames, ...(scoped.invalidatedFrozenProductNames ?? [])]
+        : scoped.excludedProductTerms,
+      modelScope: !storedDraft && scoped.isExplicitScope ? 'selected' : 'excluded',
+    });
   }
 
   private draftStaleness(
     draft: Pick<LeadOutreachDraft, 'createdAt' | 'usedFacts' | 'subject' | 'body' | 'bodyZh'>,
-    prepared: ReturnType<typeof formatScopedSellerFacts> | null,
-    { claims, offerings }: Awaited<ReturnType<OutreachDraftService['sellerMaterials']>>,
+    prepared: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>> | null,
+    { claims, offerings, buyer, seller, site }: Awaited<ReturnType<OutreachDraftService['sellerMaterials']>> & {
+      buyer: Parameters<typeof buyerOutreachFacts>[0] | null;
+      seller: Parameters<typeof sellerReplyContact>[0] | null;
+      site: { profile: unknown } | null;
+    },
   ) {
     if (Array.isArray(draft.usedFacts) && draft.usedFacts.includes('seller.summary')) {
       return { stale: true, reasons: ['draft_rules_updated'] };
@@ -734,13 +773,15 @@ export class OutreachDraftService {
     if (prepared?.scoped.missingReasons.includes('no_approved_email_claims')) {
       return { stale: true, reasons: ['referenced_claim_changed_or_revoked'] };
     }
-    if (prepared && (!prepared.scoped.ok || findLeakedExcludedProductsInDraft({
-      draftTexts: [draft.subject, draft.body, draft.bodyZh],
-      buyerContextTexts: [],
-      selectedProductTerms: prepared.scoped.selectedProductTerms,
-      excludedProductTerms: prepared.scoped.excludedProductTerms,
-    }).length > 0)) {
-      return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
+    if (prepared) {
+      const footer = seller ? replyEntryFooter(sellerReplyContact(seller, site?.profile)) : '';
+      const body = footer && draft.body.endsWith(`\n\n${footer}`) ? draft.body.slice(0, -footer.length - 2) : draft.body;
+      const buyerFacts = buyer ? buyerOutreachFacts(buyer) : [];
+      if (!prepared.scoped.ok || this.findDraftProductLeaks(
+        [draft.subject, body, draft.bodyZh], prepared, buyer, buyerFacts, true,
+      ).length > 0) {
+        return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
+      }
     }
     const scopedClaimIds = prepared?.scoped.ok
       ? new Set(prepared.scoped.claims.map((c) => c.id))
@@ -753,6 +794,25 @@ export class OutreachDraftService {
       offerings: offerings.filter((o) => scopedOfferingIds.has(o.id)),
     });
   }
+}
+
+function visibleBuyerBrands(attributes: unknown, rendered: string | undefined): string[] {
+  const entries = record(record(attributes).website_profile).carried_brands;
+  if (!rendered || !Array.isArray(entries)) return [];
+  const brands: string[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const brand = record(entry);
+    const name = text(brand.name);
+    if (!name) continue;
+    const country = text(brand.country).toUpperCase();
+    const label = country ? `${name} (${country})` : name;
+    const end = offset + label.length;
+    if (!rendered.startsWith(label, offset) || (end < rendered.length && !rendered.startsWith('; ', end))) break;
+    brands.push(name);
+    offset = end + 2;
+  }
+  return brands;
 }
 
 function sellerReplyContact(

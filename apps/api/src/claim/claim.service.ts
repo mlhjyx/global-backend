@@ -1,3 +1,4 @@
+import { lockCompanyProfile } from '../company/understanding-state';
 import { isWebsiteClaimType, requiresTypeReview } from './website-claim-types';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -432,6 +433,7 @@ export class ClaimService {
       if (!existing) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'claim not found' } });
       }
+      await lockCompanyProfile(tx, ctx.workspaceId, existing.companyId);
       const [reference] = await tx.$queryRaw<
         Array<{ id: string; document_id: string | null; parse_revision: number }>
       >(Prisma.sql`
@@ -772,6 +774,7 @@ export class ClaimService {
       if (!existing) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'claim not found' } });
       }
+      await lockCompanyProfile(tx, ctx.workspaceId, existing.companyId);
       const [reference] = await tx.$queryRaw<
         Array<{ id: string; document_id: string | null; parse_revision: number }>
       >(Prisma.sql`
@@ -913,6 +916,7 @@ export class ClaimService {
       if (conflict.status !== 'OPEN') {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'conflict already resolved' } });
       }
+      await lockCompanyProfile(tx, ctx.workspaceId, conflict.companyId);
       const winnerId = keep === 'a' ? conflict.claimAId : conflict.claimBId;
       const loserId = keep === 'a' ? conflict.claimBId : conflict.claimAId;
       // Lock both alternatives in database UUID order before validating or

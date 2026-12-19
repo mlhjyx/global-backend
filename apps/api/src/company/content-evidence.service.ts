@@ -177,6 +177,33 @@ export class ContentEvidenceService {
     }
   }
 
+  async documentManifests(
+    workspaceId: string, companyId: string, documentIds: readonly string[],
+  ) {
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const documents = await tx.sellerDocument.findMany({
+        where: {
+          id: { in: [...documentIds] }, workspaceId, companyId, company: { workspaceId, deletedAt: null },
+          status: 'ready', deletedAt: null, cleanupEventId: null, cleanupCompletedAt: null,
+        },
+        select: { id: true, filename: true, mime: true, sizeBytes: true,
+          contentHash: true, parseRevision: true, parsedMeta: true },
+      });
+      const manifests = documents.flatMap(doc => {
+        if (doc.mime !== 'application/pdf' || doc.sizeBytes <= 0n || doc.sizeBytes > 10485760n ||
+            !doc.contentHash || !/^[0-9a-f]{64}$/.test(doc.contentHash) ||
+            !doc.parseRevision || doc.parseRevision < 1 ||
+            (isPlainObject(doc.parsedMeta) && doc.parsedMeta.fullParsePending === true)) return [];
+        return [{
+          schemaVersion: 1 as const, documentId: doc.id, contentHash: doc.contentHash,
+          parseRevision: doc.parseRevision, filename: doc.filename, mimeType: 'application/pdf' as const,
+          sizeBytes: Number(doc.sizeBytes), status: 'ready' as const,
+        }];
+      });
+      return documentIds.flatMap(id => manifests.filter(doc => doc.documentId === id));
+    });
+  }
+
   async evaluate(
     ctx: RequestContext,
     companyId: string,
