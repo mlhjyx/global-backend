@@ -26,6 +26,7 @@ import { ScopesGuard } from '../auth/scopes.guard';
 import { envelope, pageEnvelope } from '../common/envelope';
 import { ApiEnvelope, ApiListEnvelope, ApiPageEnvelope } from '../common/api-envelope.decorator';
 import { DiscoveryService } from './discovery.service';
+import { DISCOVERY_DELIVERY_TARGETS, type DiscoveryDeliveryTarget } from './delivery-target';
 import { ContactEnrichmentService } from './enrich-contacts.service';
 import { LAWFUL_BASIS_KINDS } from './compliance/email-verification-gate';
 import { DEFAULT_MAX_GUESS_CONTACTS, MAX_EMAIL_PROBE_CANDIDATES } from './email-guess-targets';
@@ -404,6 +405,16 @@ class ExecuteTaskRefDto {
 }
 
 class ExecuteQueryPlanDto {
+  @ApiPropertyOptional({ enum: DISCOVERY_DELIVERY_TARGETS, description: '波次2交付目标数量；all 表示按候选耗尽继续。' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(DISCOVERY_DELIVERY_TARGETS)
+  deliveryTarget?: DiscoveryDeliveryTarget;
+
+  @ApiPropertyOptional({ format: 'uuid', description: '仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsUUID()
+  resumeRunId?: string;
+
   @ApiPropertyOptional({ format: 'uuid', description: '受管执行的确认引用，必须同时提供 attemptId 与 taskRef' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsUUID()
@@ -476,7 +487,7 @@ export class DiscoveryController {
     @Body() dto: ExecuteQueryPlanDto) {
     if (!dto?.confirmationId || !dto.attemptId || !dto.taskRef) throw new BadRequestException({ error: { code: 'MANAGED_ATTEMPT_REQUIRED', message: '确认执行需提供任务和显式操作编号' } });
     return envelope(await this.discovery.previewExecution(ctx, planId, dto.confirmationId, dto.attemptId,
-      dto.taskRef, dto.manufacturerNetworkRevision));
+      dto.taskRef, dto.manufacturerNetworkRevision, dto.deliveryTarget, dto.resumeRunId));
   }
 
   @Post('query-plans/:planId/execute')
@@ -521,7 +532,7 @@ export class DiscoveryController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Body() dto?: ExecuteQueryPlanDto,
   ) {
-    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision, dto?.confirmationId);
+    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision, dto?.confirmationId, dto?.deliveryTarget, dto?.resumeRunId);
     return envelope({ runId: run.id, status: run.status, ...(run.confirmationId ? { confirmationId: run.confirmationId } : {}) });
   }
 

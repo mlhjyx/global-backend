@@ -16,6 +16,7 @@ import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
 import { discoveryExecutionDigest, prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
+import type { DiscoveryDeliveryTarget } from './delivery-target';
 import { requireRunSeller } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
@@ -149,10 +150,11 @@ export class DiscoveryService {
   }
 
   async previewExecution(ctx: RequestContext, planId: string, confirmationId: string, attemptId: string,
-    taskRef: { taskId: string; taskRunId: string }, revision?: 'manufacturer-network/v1' | 'manufacturer-network/v2') {
+    taskRef: { taskId: string; taskRunId: string }, revision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
+    deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     prepareDiscoveryExecutionMetadata(planId, attemptId, revision, taskRef);
-    const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision);
+    const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision, deliveryTarget, resumeRunId);
     const binding = { workspaceId: ctx.workspaceId, planId: planId.toLowerCase(), requestedBy: ctx.userId, confirmationId: confirmationId.toLowerCase(),
       attemptId: attemptId.toLowerCase(), taskRef, requestSha256 };
     return this.prisma.withWorkspace(ctx.workspaceId, async tx => {
@@ -177,12 +179,15 @@ export class DiscoveryService {
     attemptId?: string,
     manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
     confirmationId?: string,
+    deliveryTarget?: DiscoveryDeliveryTarget,
+    resumeRunId?: string,
   ) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     if (ctx.discoveryV3Task && !confirmationId) throw managedTaskForbidden();
     const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId.toLowerCase(), attemptId, manufacturerNetworkRevision, taskRef);
     const { attemptKey, requestSha256 } = discoveryExecutionDigest(
       ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, executeBody?.manufacturerNetworkRevision,
+      deliveryTarget, resumeRunId,
     );
 
     const binding = confirmationId && attemptKey && taskRef ? {
@@ -196,6 +201,26 @@ export class DiscoveryService {
       `;
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      if (resumeRunId) {
+        // Reject an invalid continuation before admission or provider work. The
+        // activity repeats the candidate-hash check after the new run is bound.
+        const source = await tx.discoveryRun.findFirst({
+          where: { id: resumeRunId, workspaceId: ctx.workspaceId },
+          select: { status: true, planId: true, icpId: true, stats: true },
+        });
+        const continuation = source?.stats && typeof source.stats === 'object' && !Array.isArray(source.stats)
+          ? (source.stats as Record<string, unknown>).wave2ContactContinuation : undefined;
+        const validContinuation = continuation && typeof continuation === 'object' && !Array.isArray(continuation)
+          && typeof (continuation as Record<string, unknown>).cursor === 'string'
+          && /^\d+$/u.test((continuation as Record<string, unknown>).cursor as string)
+          && typeof (continuation as Record<string, unknown>).snapshotAt === 'string'
+          && Number.isFinite(Date.parse((continuation as Record<string, unknown>).snapshotAt as string))
+          && typeof (continuation as Record<string, unknown>).candidateHash === 'string'
+          && /^[0-9a-f]{64}$/iu.test((continuation as Record<string, unknown>).candidateHash as string);
+        if (!source || source.status !== 'PARTIAL' || source.planId !== plan.id || source.icpId !== plan.icpId || !validContinuation) {
+          throw new ConflictException({ error: { code: 'CONTACT_RESUME_SCOPE_INVALID' } });
+        }
+      }
       if (await tx.workspacePurgeReceipt.findUnique({ where: { workspaceId: ctx.workspaceId }, select: { id: true } }))
         scopeConflict('WORKSPACE_PURGING');
       const authority = binding ? await verifyManagedTask(tx, this.admission, ctx, binding, 'dispatch', plan.icpId) : undefined;
@@ -297,6 +322,8 @@ export class DiscoveryService {
           knobs: resolveDiscoveryStartKnobs(workflowType, (message) => console.warn(message)),
           run2QuickScan: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_QUICK_SCAN ?? ''),
           run2Shadow: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_SHADOW ?? ''),
+          ...(deliveryTarget ? { deliveryTarget } : {}),
+          ...(resumeRunId ? { resumeRunId } : {}),
           ...(executionSnapshot ? { manufacturerNetworkExecution: { ...executionSnapshot, body: { ...executionSnapshot.body } } } : {}),
         },
       } });

@@ -74,8 +74,12 @@ export const MAX_DISCOVERY_PROVIDER_RECORDS: number =
   resolveMaxDiscoveryProviderRecords();
 /** Capped-mode deep fit ceiling: matches Run 2 QUICK_SCAN_POOL_LIMIT_CAPPED (500) so quotes do not multiply 66×11×25 into an $8k+ wall. */
 export const CAPPED_DISCOVERY_FIT_COMPANIES = 500 as const;
-/** 流式 L1 每轮最多提取判分的公司数：与去帽前的深判上界 CAPPED_DISCOVERY_FIT_COMPANIES 对齐。 */
-export const MAX_STREAMING_L1_COMPANIES = 500;
+/**
+ * 流式 L1 每轮最多提取判分的公司数。 受控去帽模式与完整 fit 集合共用
+ * 同一个有限安全界，避免 L0 先把第 501 家静默丢掉。
+ */
+export const MAX_STREAMING_L1_COMPANIES: number =
+  resolveMaxDiscoveryFitCompanies();
 export function resolveMaxDiscoveryFitCompanies(
   env: NodeJS.ProcessEnv = ambientProcessEnv(),
 ): number {
@@ -89,6 +93,28 @@ export function resolveMaxDiscoveryFitCompanies(
 }
 export const MAX_DISCOVERY_FIT_COMPANIES: number =
   resolveMaxDiscoveryFitCompanies();
+
+/**
+ * Post-discovery stages use bounded continuation activities.  The old 50/25
+ * values are activity batch defaults, not a business delivery ceiling.  When
+ * the controlled uncapped mode is enabled, allow the workflow to continue
+ * through the persisted candidate set while retaining a finite safety bound.
+ * An explicit environment value can lower the bound for an isolated run.
+ */
+export const UNCAPPED_DISCOVERY_POST_STAGE_COMPANIES = 1_000 as const;
+export const DISCOVERY_POST_STAGE_COMPANIES_MAX = 10_000 as const;
+export function resolveDiscoveryPostStageCompanies(
+  env: NodeJS.ProcessEnv = ambientProcessEnv(),
+  capped: number,
+): number {
+  return discoveryUncappedEnabled(env)
+    ? safetyBound(
+        env.DISCOVERY_MAX_POST_STAGE_COMPANIES,
+        UNCAPPED_DISCOVERY_POST_STAGE_COMPANIES,
+        DISCOVERY_POST_STAGE_COMPANIES_MAX,
+      )
+    : capped;
+}
 
 // Per plan query, before the provider fan-out: taxonomy terms sent to the
 // `taxonomy.normalize` cold path (one model call per unresolved term).
@@ -120,11 +146,13 @@ export const MAX_SINGLE_SEARCH_WIRES_PER_QUERY = 1 as const;
 
 // Post-discovery stages of one run, and their per-company wires.
 /** Website profile (G3 5.4b): before fit, homepage + Impressum + at most one first-party project page, one model call. */
-export const MAX_DISCOVERY_PROFILE_COMPANIES = 50 as const;
+export const MAX_DISCOVERY_PROFILE_COMPANIES: number =
+  resolveDiscoveryPostStageCompanies(ambientProcessEnv(), 50);
 export const MAX_WEBSITE_PROFILE_FETCHES_PER_COMPANY = 3 as const;
 /** BI-14 contact paths (switch company_contact): the linked contact page, rendered to look for a form. */
 export const MAX_WEBSITE_PROFILE_RENDERS_PER_COMPANY = 1 as const;
-export const MAX_DISCOVERY_ENRICH_COMPANIES = 50 as const;
+export const MAX_DISCOVERY_ENRICH_COMPANIES: number =
+  resolveDiscoveryPostStageCompanies(ambientProcessEnv(), 50);
 /** GLEIF: country search, name-only retry, direct and ultimate parent. */
 export const MAX_GLEIF_FETCHES_PER_COMPANY = 4 as const;
 /** EU VIES: one VAT verification call per company with a validated EU VAT ID. */
@@ -139,7 +167,8 @@ export const MAX_DISCOVERY_WATCH_COMPANIES = 12 as const;
 // flight at a time and the soft deadline stops claiming new ones so the pair
 // in flight can finish inside the window. The company count is a separate bound.
 export const CONTACT_DISCOVERY_COMPANY_CONCURRENCY = 2 as const;
-export const MAX_CONTACT_DISCOVERY_COMPANIES = 25 as const;
+export const MAX_CONTACT_DISCOVERY_COMPANIES: number =
+  resolveDiscoveryPostStageCompanies(ambientProcessEnv(), 25);
 /**
  * 18 minutes: the two companies still in flight at the deadline finish inside the
  * 30-minute window even at the 10-minute worst-case unit (18 + 10 < 30).

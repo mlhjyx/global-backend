@@ -54,6 +54,8 @@ export const DISCOVERY_QUERY_FAILURE_STOP_PATCH = 'discovery-query-failure-stop-
 export const DISCOVERY_QUERY_BATCH_PATCH = 'discovery-query-batch-v1';
 /** Named-contact discovery after the signals stage (fit=match companies, bounded, best-effort). */
 export const DISCOVERY_RUN_CONTACTS_PATCH = 'discovery-run-contacts-v1';
+/** Contact enrichment resumes from a lead cursor across bounded activities. */
+export const DISCOVERY_CONTACT_PAGINATION_PATCH = 'discovery-contact-pagination-v1';
 /**
  * M0③（Run 2.0）：快扫编排——池优先（候选不足阈值才跑整轮搜索）+ 规则预筛 +
  * 批量粗判（8 家/次，逐家降级）+ 临时候选物化。默认关闭（启动参数 run2QuickScan），
@@ -65,6 +67,8 @@ export const DISCOVERY_PROCUREMENT_SEARCH_PATCH = 'discovery-procurement-search-
 export const DISCOVERY_RUN2_SHADOW_PATCH = 'discovery-run2-shadow-v1';
 /** 巡检（2026-11-04）：深挖段失败/取消时 stats.failure.stage 记 'deep'，不再沿用 quickScan。 */
 export const DISCOVERY_DEEP_STAGE_LABEL_PATCH = 'discovery-deep-stage-label-v1';
+/** Run 2 deep targets are read in deterministic activity pages instead of a 500-row cap. */
+export const DISCOVERY_DEEP_TARGET_PAGINATION_PATCH = 'discovery-deep-target-pagination-v1';
 /** Phase 1（2026-11-25）：Run 2.0 深挖收尾补回网站监控注册（registerWatchesForRun），旧历史重放不调度。 */
 export const DISCOVERY_RUN2_WATCHES_PATCH = 'discovery-run2-watches-v1';
 export const DISCOVERY_QUERY_RECEIPT_MODE = QUERY_RECEIPT_MODE;
@@ -561,10 +565,37 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         ...command,
       });
 
-      // M0④：深挖——每家公司一个子工作流（父并发 16、上限 500）。被 RequestCancel 时停止推进新公司、
+      // M0④：深挖——每家公司一个子工作流（父并发 16，500 仅为活动读批次）。被 RequestCancel 时停止推进新公司、
       // 取消在飞子工作流，未完成公司标 skipped(DEEP_STOPPED)，run 以 CANCELLED 收尾（可续：下一次 run 重新排队）。
       await acts.markRunPhase({ workspaceId, runId, phase: 'quick_done' });
-      const deepTargets = await acts.listDeepTargets({ workspaceId, runId });
+      let deepTargets: { companyIds: string[] };
+      if (patched(DISCOVERY_DEEP_TARGET_PAGINATION_PATCH)) {
+        const companyIds: string[] = [];
+        let cursor: string | undefined;
+        const requestedTarget = input.deliveryTarget === 'all' ? undefined : (input.deliveryTarget ?? 500);
+        let previousCursor: string | undefined;
+        let pageCount = 0;
+        do {
+          if (++pageCount > 1_000) {
+            throw ApplicationFailure.nonRetryable('DISCOVERY_DEEP_PAGE_LIMIT', 'DISCOVERY_DEEP_PAGE_LIMIT');
+          }
+          const remaining = requestedTarget === undefined ? 500 : Math.min(500, requestedTarget - companyIds.length);
+          if (remaining <= 0) break;
+          const page = await acts.listDeepTargets({ workspaceId, runId, cursor, limit: remaining });
+          companyIds.push(...page.companyIds);
+          if (page.nextCursor !== undefined && page.nextCursor === previousCursor) {
+            throw ApplicationFailure.nonRetryable('DISCOVERY_DEEP_CURSOR_STALLED', 'DISCOVERY_DEEP_CURSOR_STALLED');
+          }
+          previousCursor = page.nextCursor;
+          cursor = page.nextCursor;
+        } while (cursor && (requestedTarget === undefined || companyIds.length < requestedTarget));
+        deepTargets = { companyIds: [...new Set(companyIds)].slice(0, requestedTarget) };
+      } else {
+        // Preserve the old single-activity command for histories created before
+        // pagination was introduced.  The patch marker keeps those histories
+        // replayable without issuing new activity calls.
+        deepTargets = await acts.listDeepTargets({ workspaceId, runId });
+      }
       await acts.markRunPhase({ workspaceId, runId, phase: 'deep_started' });
       // 巡检（2026-11-04）：进入深挖后失败记录应写 'deep'；patch 前记录的旧历史重放保持原值。
       if (patched(DISCOVERY_DEEP_STAGE_LABEL_PATCH)) stage = 'deep';
@@ -797,6 +828,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           failed?: number;
           budgetTruncated: boolean;
           stopReason?: DiscoveryStageStop;
+          nextCursor?: string;
           skippedForDeadline?: number;
           /** Companies left because the admission lease had no room for them. */
           skippedForLease?: number;
@@ -825,16 +857,96 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     if (patched(DISCOVERY_RUN_CONTACTS_PATCH)) {
       stage = 'contacts';
       try {
-        contacts = await signalActs.discoverRunContacts({
-          workspaceId,
-          runId,
-          icpId: input.icpId,
-          ...command,
-        });
-        countLeaseSkips('contacts', contacts.skippedForLease);
+        if (!patched(DISCOVERY_CONTACT_PAGINATION_PATCH)) {
+          contacts = await signalActs.discoverRunContacts({
+            workspaceId,
+            runId,
+            icpId: input.icpId,
+            ...command,
+          });
+          countLeaseSkips('contacts', contacts.skippedForLease);
+        } else {
+          const storedContinuation = await acts.readContactContinuation({ workspaceId, runId, ...(input.resumeRunId ? { resumeRunId: input.resumeRunId } : {}) });
+          let cursor: string | undefined = storedContinuation.cursor;
+          const snapshotAt = storedContinuation.snapshotAt;
+          const expectedCandidateHash = storedContinuation.candidateHash;
+          let previousCursor: string | undefined;
+          let pageCount = 0;
+          let merged: NonNullable<typeof contacts> | undefined;
+          do {
+            if (++pageCount > 1_000) {
+              throw ApplicationFailure.nonRetryable('DISCOVERY_CONTACT_PAGE_LIMIT', 'DISCOVERY_CONTACT_PAGE_LIMIT');
+            }
+            const page = await signalActs.discoverRunContacts({
+              workspaceId,
+              runId,
+              icpId: input.icpId,
+              limit: input.deliveryTarget === 'all'
+                ? 1_000 : (input.deliveryTarget ?? 500),
+              ...(cursor ? { cursor } : {}),
+              snapshotAt,
+              ...(input.resumeRunId && expectedCandidateHash ? { resumeRunId: input.resumeRunId, expectedCandidateHash } : {}),
+              ...command,
+            });
+            countLeaseSkips('contacts', page.skippedForLease);
+            const diagnostics = {
+              ...(merged?.diagnostics ?? {}),
+              ...(page.diagnostics ?? {}),
+            };
+            for (const [key, value] of Object.entries(page.diagnostics ?? {})) {
+              diagnostics[key] = (merged?.diagnostics?.[key] ?? 0) + value;
+            }
+            if (page.nextCursor !== undefined && page.nextCursor === previousCursor) {
+              throw ApplicationFailure.nonRetryable('DISCOVERY_CONTACT_CURSOR_STALLED', 'DISCOVERY_CONTACT_CURSOR_STALLED');
+            }
+            previousCursor = page.nextCursor;
+            const emailGuess = merged?.emailGuess || page.emailGuess
+              ? {
+                  enabled: true as const,
+                  emaillessContacts: (merged?.emailGuess?.emaillessContacts ?? 0) + (page.emailGuess?.emaillessContacts ?? 0),
+                  attempted: (merged?.emailGuess?.attempted ?? 0) + (page.emailGuess?.attempted ?? 0),
+                  probes: (merged?.emailGuess?.probes ?? 0) + (page.emailGuess?.probes ?? 0),
+                  persisted: (merged?.emailGuess?.persisted ?? 0) + (page.emailGuess?.persisted ?? 0),
+                  verified: (merged?.emailGuess?.verified ?? 0) + (page.emailGuess?.verified ?? 0),
+                  risky: (merged?.emailGuess?.risky ?? 0) + (page.emailGuess?.risky ?? 0),
+                  blocked: (merged?.emailGuess?.blocked ?? 0) + (page.emailGuess?.blocked ?? 0),
+                  failed: (merged?.emailGuess?.failed ?? 0) + (page.emailGuess?.failed ?? 0),
+                }
+              : undefined;
+            merged = {
+              companies: (merged?.companies ?? 0) + page.companies,
+              people: (merged?.people ?? 0) + page.people,
+              emails: (merged?.emails ?? 0) + page.emails,
+              phones: (merged?.phones ?? 0) + page.phones,
+              skipped: (merged?.skipped ?? true) && page.skipped,
+              failed: (merged?.failed ?? 0) + (page.failed ?? 0) || undefined,
+              budgetTruncated: Boolean(merged?.budgetTruncated || page.budgetTruncated),
+              stopReason: page.stopReason,
+              skippedForDeadline: (merged?.skippedForDeadline ?? 0) + (page.skippedForDeadline ?? 0) || undefined,
+              skippedForLease: (merged?.skippedForLease ?? 0) + (page.skippedForLease ?? 0) || undefined,
+              ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
+              ...(emailGuess ? { emailGuess } : {}),
+              nextCursor: page.nextCursor,
+            };
+            await acts.persistContactContinuation({
+              workspaceId,
+              runId,
+              cursor: page.nextCursor ?? null,
+              snapshotAt,
+              candidateHash: page.candidateHash ?? expectedCandidateHash ?? '',
+            });
+            cursor = page.skippedForLease ? undefined : page.nextCursor;
+          } while (cursor);
+          contacts = merged;
+        }
       } catch (error) {
-        if (isExecutionControlError(error)) throw error;
-        /* 联系人发现是尽力而为的补全，失败不影响 run 状态 */
+        // Resume binding and frozen-result validation are admission failures.
+        // Do not downgrade them to best-effort contact enrichment, otherwise a
+        // changed candidate set could silently continue under the old cursor.
+        if (isExecutionControlError(error)
+          || (error instanceof Error && (error.message.startsWith('CONTACT_RESUME_')
+            || error.message === 'CONTACT_RESULT_SET_SNAPSHOT_INVALID'))) throw error;
+        /* 联系人发现是尽力而为的补全，普通 provider 失败不影响 run 状态 */
       }
     }
 

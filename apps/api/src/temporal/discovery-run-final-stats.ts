@@ -67,6 +67,12 @@ export function finalizeDiscoveryRunStats(
       finalStats = rest;
     }
   }
+  // Wave2 contact pagination persists its continuation cursor in the locked run
+  // stats. Finalization must retain it when a lease stop leaves the run PARTIAL,
+  // while a completed final page clears the stored key before this function runs.
+  if (Object.hasOwn(stored, 'wave2ContactContinuation')) {
+    finalStats = { ...finalStats, wave2ContactContinuation: stored.wave2ContactContinuation };
+  }
   return finalStats;
 }
 

@@ -4,6 +4,7 @@ import {
   manufacturerNetworkExecutionSnapshot,
   readManufacturerNetworkExecutionBody,
 } from "./manufacturer-network-execution";
+import type { DiscoveryDeliveryTarget } from './delivery-target';
 
 /** Attribution validation still precedes Grant verification/consumption; this helper performs no I/O. */
 export function prepareDiscoveryExecutionMetadata(
@@ -49,12 +50,19 @@ export function prepareDiscoveryExecutionMetadata(
 export function discoveryExecutionDigest(
   workspaceId: string, requestedBy: string, planId: string, attemptId: string | undefined,
   taskRef?: { taskId: string; taskRunId: string }, revision?: string,
+  deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string,
 ) {
   const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
-  const requestSha256 = createHash('sha256').update(JSON.stringify([
+  const values: unknown[] = [
     workspaceId, requestedBy, planId, attemptKey ?? null,
     taskRef?.taskId ?? null, taskRef?.taskRunId ?? null, revision ?? null,
-  ])).digest('hex');
+  ];
+  // Keep v4 hashes stable for legacy rows and extend the binding for Wave2
+  // requests that carry a target or an explicit continuation source.
+  if (deliveryTarget !== undefined || resumeRunId !== undefined) {
+    values.push(deliveryTarget ?? null, resumeRunId?.toLowerCase() ?? null);
+  }
+  const requestSha256 = createHash('sha256').update(JSON.stringify(values)).digest('hex');
   return { attemptKey, requestSha256 };
 }
 
