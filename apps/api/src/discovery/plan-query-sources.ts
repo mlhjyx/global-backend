@@ -19,7 +19,8 @@ import {
   stripMarketQualifier,
   targetCountryCodes,
 } from './search-localization';
-import { icpTradeRole } from './icp-trade-role';
+import { allocateBuyerSegments, coverageBuyerRole } from './buyer-segments';
+import { prepareBuyerScenarioQueries, readBuyerProcurementScenario } from './buyer-procurement-scenarios';
 import { resolveGooglePlacesCoverageFill } from './providers/google-places-grid';
 import {
   formatBanditAllocationNote,
@@ -1004,9 +1005,10 @@ export function withSourceCoverage(
   if (markets.length > 1) deps.beforeFeedback?.forEach(query => keep(query, true));
   const covered = coveredSourceKeys(next, lineage);
   const attributes = (icp.companyAttributes ?? {}) as Record<string, unknown>;
+  const scenario = readBuyerProcurementScenario(attributes);
   const context = {
     industry: firstTermText(attributes.industry) ?? firstTermText(attributes.sub_industry),
-    tradeSide: icpTradeRole(attributes),
+    tradeSide: scenario ? (scenario === 'distribution' ? 'distributor' : null) : coverageBuyerRole(attributes),
     productIntent: readProductIntent(attributes),
     priority: next.reduce((max, query) => Math.max(max, planPriority(query.priority)), 0) + 1,
     attributes,
@@ -1019,9 +1021,12 @@ export function withSourceCoverage(
     if (decision.status !== 'supported') return false;
     const firstTargetIso2 = decision.countries[0];
     const firstTarget = firstTargetIso2 ?? country;
-    next.push(coverageFillQuery(source, {
+    const query = coverageFillQuery(source, {
       ...context, firstTarget, firstTargetIso2, keywords: borrowedMarketKeywords(queries, firstTarget),
-    }));
+    });
+    // On the second pass, newly filled sources will not go through the main allocation again.
+    const scoped = prepareBuyerScenarioQueries([query], scenario, icp.targetMarkets);
+    next.push(...(deps.beforeFeedback ? allocateBuyerSegments(scoped, attributes) : scoped));
     return true;
   };
   for (const source of eligible) {

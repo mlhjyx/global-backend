@@ -1,3 +1,4 @@
+import { loadRunIcp } from '../run-icp-snapshot';
 import { representativeLeadWhere } from '../../lead/lead-query-hygiene';
 import type { Prisma } from '@prisma/client';
 import { readBuyerScenarioFromPlan } from '../buyer-procurement-scenarios';
@@ -93,33 +94,18 @@ export async function loadQuickScanPool(
   args: { planId?: string; icpId: string; runId: string; afterProcurementSearch?: true },
   limit: number,
 ) {
-  const plan = args.planId
-    ? await tx.discoveryQueryPlan.findFirst({
-        where: { id: args.planId, icpId: args.icpId },
-        select: { queries: true },
-      })
-    : null;
-  const scenario = readBuyerScenarioFromPlan(plan?.queries);
+  const icp = await loadRunIcp(tx, args);
+  const scenario = readBuyerScenarioFromPlan(icp.queries);
   const requiresProcurementSearch = scenario === 'factory_direct' || scenario === 'equipment_integration';
   if (requiresProcurementSearch && !args.afterProcurementSearch) {
     return { rules: [], poolSize: 0, companies: [], requiresProcurementSearch, strictSizeGate: false };
   }
-  const icp =
-    typeof tx.icpDefinition?.findUnique === 'function'
-      ? await tx.icpDefinition.findUnique({
-          where: { id: args.icpId },
-          select: { companyAttributes: true },
-        })
-      : null;
   const icpAttrs =
     icp?.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
       ? (icp.companyAttributes as Record<string, unknown>)
       : {};
   const strictSizeGate = icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true;
-  const rules = await tx.qualificationRule.findMany({
-    where: { icpId: args.icpId },
-    select: { id: true, kind: true, field: true, operator: true, value: true, weight: true },
-  });
+  const rules = icp.rules;
   const priorRejectedIds = await loadPriorRejectedPoolCompanyIds(tx, args.icpId);
   const where: Prisma.CanonicalCompanyWhereInput = {
     status: { not: 'SUPPRESSED' as const },

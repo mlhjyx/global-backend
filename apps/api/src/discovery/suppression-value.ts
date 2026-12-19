@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { cleanEmail, cleanName } from '../acquisition/clean';
 import { canonicalDomain } from './canonical-domain';
 
@@ -37,6 +38,98 @@ export interface WorkspaceSuppressionFact {
   readonly createdAt?: Date | string | null;
   readonly updatedAt?: Date | string | null;
   readonly revokedAt?: Date | string | null;
+  readonly emailSignals?: readonly { readonly signalType: string }[];
+}
+
+/** Only select kinds for ordinary projections. Source and withdrawal identifiers stay in management. */
+export const ACTIVE_EMAIL_SIGNAL_KINDS = {
+  where: { revokedAt: null },
+  distinct: ['signalType'] as ['signalType'],
+  select: { signalType: true },
+} as const;
+
+/** Older callers can supply exact-address rows without the personal-signal projection. */
+export async function completeEmailSignalFacts(tx: Prisma.TransactionClient, rows: readonly WorkspaceSuppressionFact[]) {
+  const values = [...new Set(rows.flatMap(row => row.type === 'email' && !row.revokedAt &&
+    row.emailSignals === undefined ? [row.value] : []))];
+  if (!values.length || !tx.suppressionRecord?.findMany) return rows;
+  const hydrated = await tx.suppressionRecord.findMany({
+    where: { type: 'email', value: { in: values }, revokedAt: null },
+    select: { value: true, emailSignals: ACTIVE_EMAIL_SIGNAL_KINDS },
+  });
+  const byValue = new Map(hydrated.map(row => [row.value, row.emailSignals]));
+  return rows.map(row => row.type === 'email' && row.emailSignals === undefined
+    ? { ...row, emailSignals: byValue.get(row.value) }
+    : row);
+}
+
+export const EMAIL_SUPPRESSION_REVIEW_REASON = 'recipient_review';
+const EXPLICIT_EMAIL_RESTRICTIONS = ['complaint', 'unsubscribe_link', 'unsubscribe'] as const;
+const PERSONAL_EMAIL_REASONS = [...EXPLICIT_EMAIL_RESTRICTIONS, 'recipient_request'] as const;
+
+export function primaryExplicitEmailRestriction(reasons: ReadonlySet<string | null>) {
+  return EXPLICIT_EMAIL_RESTRICTIONS.find(reason => reasons.has(reason));
+}
+
+export function activeWorkspaceEmailReasons(row: WorkspaceSuppressionFact): string[] {
+  if (row.type !== 'email' || row.revokedAt) return [];
+  const parentReason = row.reason?.trim().toLowerCase() || 'manual';
+  const reasons = new Set([parentReason, ...(row.emailSignals ?? []).map(signal => signal.signalType)]);
+  return [...EXPLICIT_EMAIL_RESTRICTIONS.filter(reason => reasons.delete(reason)), ...reasons];
+}
+
+export function personalEmailSuppressionReasons(row: WorkspaceSuppressionFact): string[] {
+  return activeWorkspaceEmailReasons(row).filter(reason => PERSONAL_EMAIL_REASONS.some(known => known === reason));
+}
+
+export function emailSuppressionNeedsReview(row: WorkspaceSuppressionFact): boolean {
+  return row.type === 'email' && !row.revokedAt && row.protectionClass === 'LEGAL' &&
+    !primaryExplicitEmailRestriction(new Set(activeWorkspaceEmailReasons(row)));
+}
+
+export function buildPersonalEmailSuppressionLookup(rows: readonly WorkspaceSuppressionFact[]) {
+  const byEmail = new Map<string, string>();
+  for (const row of rows) {
+    const reason = personalEmailSuppressionReasons(row)[0] ??
+      (emailSuppressionNeedsReview(row) ? EMAIL_SUPPRESSION_REVIEW_REASON : null);
+    const email = reason && canonicalizeSuppressionValue('email', row.value);
+    if (email) byEmail.set(email, reason);
+  }
+  return (
+    points: readonly { type: string; value: string }[],
+    exactEmail?: string,
+  ): ChannelSuppressionStatus | null => {
+    const exclude = exactEmail && canonicalizeSuppressionValue('email', exactEmail);
+    const reasons = new Set<string>();
+    for (const point of points) {
+      if (point.type !== 'email') continue;
+      const email = canonicalizeSuppressionValue('email', point.value);
+      const reason = email && email !== exclude && byEmail.get(email);
+      if (reason) reasons.add(reason);
+    }
+    const reason = [...PERSONAL_EMAIL_REASONS, EMAIL_SUPPRESSION_REVIEW_REASON].find(candidate => reasons.has(candidate));
+    return reason ? { ...NOT_SUPPRESSED_CHANNEL_STATUS, suppressed: true, reason, scope: 'workspace' } : null;
+  };
+}
+
+/** Show workspace restrictions first while retaining exact workspace protection. */
+export function resolveEmailSuppression(
+  exact: ChannelSuppressionStatus,
+  sibling: ChannelSuppressionStatus | null,
+): ChannelSuppressionStatus {
+  if (!sibling) return exact;
+  if (!exact.suppressed || exact.scope === 'global') return sibling;
+  const explicit = primaryExplicitEmailRestriction(new Set([exact.reason, sibling.reason]));
+  if (explicit && explicit !== exact.reason) return sibling;
+  return exact.revocable ? { ...exact, revocable: false } : exact;
+}
+
+/** The battle export displays the first restricted usable mailbox's reason. */
+export function emailSuppressionReasonPriority(reason: string | null | undefined): number {
+  const personal = PERSONAL_EMAIL_REASONS.findIndex(candidate => candidate === reason);
+  if (personal >= 0) return personal;
+  if (reason === EMAIL_SUPPRESSION_REVIEW_REASON) return PERSONAL_EMAIL_REASONS.length;
+  return PERSONAL_EMAIL_REASONS.length + (reason ? 1 : 2);
 }
 
 export interface GlobalHardBounceFact {
@@ -59,6 +152,7 @@ export function isWorkspaceSuppressionRevocable(row: {
 
 const SUPPRESSION_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze({
   recipient_request: '对方要求不再联系',
+  recipient_review: '收件人禁联待核',
   unsubscribe_link: '已退订',
   unsubscribe: '已退订',
   complaint: '投诉',
@@ -107,12 +201,17 @@ export function buildChannelSuppressionLookup(
     if (!canonical) return NOT_SUPPRESSED_CHANNEL_STATUS;
     const tenantHit = byKey.get(`${type}\n${canonical}`);
     if (tenantHit) {
+      const parentReason = tenantHit.reason ?? 'manual';
+      const emailReasons = activeWorkspaceEmailReasons(tenantHit);
+      const reason = emailReasons[0] ?? parentReason;
       return Object.freeze({
         suppressed: true,
-        reason: tenantHit.reason ?? 'manual',
-        actorId: tenantHit.actorId ?? null,
-        suppressedAt: isoTimestamp(tenantHit.updatedAt ?? tenantHit.createdAt),
-        revocable: isWorkspaceSuppressionRevocable(tenantHit),
+        reason,
+        actorId: reason === parentReason ? tenantHit.actorId ?? null : null,
+        suppressedAt: reason === parentReason ? isoTimestamp(tenantHit.updatedAt ?? tenantHit.createdAt) : null,
+        revocable: isWorkspaceSuppressionRevocable(tenantHit) &&
+          (type !== 'email' || (!globalHardBounces?.has(canonical) &&
+            emailReasons.every(reason => reason === 'recipient_request'))),
         scope: 'workspace' as const,
       });
     }

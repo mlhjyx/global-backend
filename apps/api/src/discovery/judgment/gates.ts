@@ -1,3 +1,4 @@
+import { loadRunIcp } from '../run-icp-snapshot';
 /**
  * L0 硬门引擎（P3 J05；设计 §4.3.2）。
  *
@@ -152,6 +153,7 @@ export interface GateDecision {
 }
 
 export interface GateEvaluationContext {
+  readonly runId?: string;
   readonly workspaceId: string;
   readonly canonicalCompanyId: string;
   /** 本次评估的 ICP（公司 × ICP 视角）；G1/G2 的行以 icp_id=NULL 写入。 */
@@ -897,13 +899,14 @@ export async function evaluateGates(
   });
   if (!company) throw new Error('GATE_COMPANY_NOT_FOUND');
 
-  const icp = await tx.icpDefinition.findFirst({
+  const frozen = ctx.runId ? await loadRunIcp(tx, { workspaceId: ctx.workspaceId, runId: ctx.runId, icpId: ctx.icpId }) : null;
+  const icp = frozen ?? await tx.icpDefinition.findFirst({
     where: { id: ctx.icpId, workspaceId: ctx.workspaceId },
     select: { companyAttributes: true, targetMarkets: true },
   });
   if (!icp) throw new Error('GATE_ICP_NOT_FOUND');
 
-  const rules = await tx.qualificationRule.findMany({
+  const rules = frozen?.rules ?? await tx.qualificationRule.findMany({
     where: { workspaceId: ctx.workspaceId, icpId: ctx.icpId },
     select: {
       id: true,

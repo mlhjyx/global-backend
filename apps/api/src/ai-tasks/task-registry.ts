@@ -393,7 +393,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'icp.design': {
     id: 'icp.design',
-    promptVersion: 'prompt-v5',
+    promptVersion: 'prompt-v6',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -918,7 +918,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
-    promptVersion: 'prompt-v7',
+    promptVersion: 'prompt-v8',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,

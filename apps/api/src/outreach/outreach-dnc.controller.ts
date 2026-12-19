@@ -87,7 +87,10 @@ const WORKSPACE_SUPPRESSION_ITEM_SCHEMA = {
     revokedAt: { type: 'string', format: 'date-time', nullable: true },
     revokedBy: { type: 'string', nullable: true },
     active: { type: 'boolean' },
-    revocable: { type: 'boolean' },
+    revocable: { type: 'boolean', description: '是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。' },
+    targetSignalId: { type: 'string', format: 'uuid', nullable: true, description: '当前可撤回的邮件个人偏好 ID' },
+    activeReasons: { type: 'array', items: { type: 'string' }, description: '邮件地址仍生效的全部限制原因' },
+    sourcePreferenceWithdrawn: { type: 'boolean', description: '此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。' },
   },
 };
 
@@ -207,6 +210,10 @@ class SuppressWorkspaceChannelDto {
   @IsOptional()
   @IsIn(WORKSPACE_USER_SUPPRESSION_REASONS)
   reason?: WorkspaceUserSuppressionReason;
+  @ApiPropertyOptional({ format: 'uuid', description: '邮件登记的稳定来源 ID。撤回后重新登记必须提供新的来源 ID。' })
+  @IsOptional()
+  @IsUUID()
+  sourceEventId?: string;
 }
 
 class CheckWhatsAppServiceDto {
@@ -249,6 +256,10 @@ class SuppressWorkspaceChannelServiceDto {
   @IsString()
   @MaxLength(248)
   actorId?: string;
+  @ApiPropertyOptional({ format: 'uuid', description: '实际存在的邮件来源事件 ID。旧调用可省略。' })
+  @IsOptional()
+  @IsUUID()
+  sourceEventId?: string;
 }
 
 class RevokeWorkspaceChannelDto {
@@ -260,6 +271,15 @@ class RevokeWorkspaceChannelDto {
   @IsString()
   @MaxLength(320)
   value!: string;
+  @ApiPropertyOptional({ format: 'uuid', description: '邮件必传。管理读回给出的可撤个人偏好 ID。' })
+  @IsOptional()
+  @IsUUID()
+  targetSignalId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: '邮件必传。同一次撤回重试使用原命令 ID。' })
+  @IsOptional()
+  @IsUUID()
+  revokeCommandId?: string;
 }
 
 /**
@@ -297,13 +317,8 @@ export class OutreachDncController {
         (dto.binding && (!ctx.roles.includes(DNC_READER_ROLE) || dto.emails.length !== 1))) {
       throw new ForbiddenException('DNC read scope mismatch');
     }
-    const results = await this.dnc.check(ctx.workspaceId, dto.emails);
-    if (dto.binding && !await this.dnc.matchesBoundRecipient(ctx.workspaceId, dto.emails[0], dto.binding)) {
-      return envelope({ results: results.map(({ emailHash }) => ({
-        emailHash, suppressed: true, reasons: ['tenant:contact_changed'],
-      })) });
-    }
-    return envelope({ results: dto.binding ? results.map(row => ({ ...row, bindingVerified: true })) : results });
+    const results = await this.dnc.check(ctx.workspaceId, dto.emails, dto.binding);
+    return envelope({ results });
   }
 
   @Post('suppress')
@@ -361,6 +376,7 @@ export class OutreachDncController {
       value: dto.value,
       reason: dto.reason ?? 'recipient_request',
       actorId: ctx.userId,
+      sourceEventId: dto.sourceEventId,
     });
     return envelope({ suppression });
   }
@@ -403,6 +419,7 @@ export class OutreachDncController {
       value: dto.value,
       reason: dto.reason,
       actorId: dto.actorId,
+      sourceEventId: dto.sourceEventId,
     });
     this.logger.log('Workspace outreach suppression accepted via service token');
     return envelope({ suppression });
@@ -416,7 +433,7 @@ export class OutreachDncController {
   @ApiOperation({
     summary: '软撤回本空间渠道禁联（仅允许撤回 recipient_request）',
     description:
-      '记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。',
+      '邮件需同时提供 targetSignalId 与 revokeCommandId。只撤回指定个人偏好，返回该地址的剩余限制，硬退信、退订和投诉继续生效。电话与 WhatsApp 沿用原渠道撤回。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -435,6 +452,8 @@ export class OutreachDncController {
       type: dto.type,
       value: dto.value,
       actorId: ctx.userId,
+      targetSignalId: dto.targetSignalId,
+      revokeCommandId: dto.revokeCommandId,
     });
     return envelope(result);
   }
@@ -497,6 +516,19 @@ export class OutreachDncController {
             valueHash: { type: 'string' },
             suppressed: { type: 'boolean' },
             reasons: { type: 'array', items: { type: 'string' } },
+            targetSignalId: {
+              type: 'string', format: 'uuid', nullable: true,
+              description: '仅 compliance:manage 查询邮件时返回。本空间、本规范地址唯一有效的可撤回个人偏好 ID；没有或目标不唯一时为 null。其他限制同时生效时，地址仍可能不可解禁。',
+            },
+            exactWorkspaceReasons: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'For compliance:manage only. Active, proven reasons for the same workspace, channel and canonical address (complaint, unsubscribe_link, unsubscribe, recipient_request, and for email hard_bounce or legacy bounce). Empty when none. Does not attest to any source event.',
+            },
+            hasUnprovenWorkspaceParent: {
+              type: 'boolean',
+              description: 'For compliance:manage only. True if any active parent record for the same workspace, channel and canonical address has an unproven reason and protection class pairing, regardless of its child signals.',
+            },
             reason: { type: 'string', nullable: true },
             actorId: { type: 'string', nullable: true },
             suppressedAt: { type: 'string', format: 'date-time', nullable: true },
@@ -514,8 +546,10 @@ export class OutreachDncController {
     if (dto.workspaceId && dto.workspaceId.toLowerCase() !== ctx.workspaceId) {
       throw new ForbiddenException('DNC read scope mismatch');
     }
-    const results = await this.dnc.checkChannels(ctx.workspaceId, dto.channels);
-    if (ctx.scopes?.includes('compliance:manage')) return envelope({ results });
+    const manage = ctx.scopes?.includes('compliance:manage') === true;
+    const results = await this.dnc.checkChannels(ctx.workspaceId, dto.channels, manage);
+    if (manage) return envelope({ results });
+    // Keep exact-address evidence within the compliance scope.
     return envelope({ results: results.map(({ type, valueHash, suppressed, reasons, reason }) => ({
       type, valueHash, suppressed, reasons, reason, actorId: null, suppressedAt: null, revocable: false, scope: null,
     })) });

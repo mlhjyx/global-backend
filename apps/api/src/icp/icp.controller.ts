@@ -1,3 +1,5 @@
+import { applyDecorators, Header } from '@nestjs/common';
+import { CurrentConfirmationDto, ConfirmScopeDto, ConfirmationPreviewDto, ConfirmationReceiptDto } from './dto/qualification.dto';
 import {
   Body,
   Controller,
@@ -13,7 +15,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { getSchemaPath, ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
@@ -162,6 +164,23 @@ class ActivateIcpDto {
   @IsOptional()
   @IsIn(ICP_ACTIVATE_REPLACE_SCOPES)
   replaceScope?: IcpActivateReplaceScope;
+}
+
+const confirmationHeaders = { 'Cache-Control': { required: true, schema: { type: 'string', enum: ['no-store'] } } };
+function confirmationErrors(preview = false) {
+  return applyDecorators(...[400, 401, 403, 404, 409, 503].map(status => ApiResponse({
+    status, headers: confirmationHeaders, description: '请求无效、权限不足、计划冲突或暂不可用',
+    schema: { type: 'object', required: ['error'], properties: {
+      error: { type: 'object', required: ['code', 'message'], properties: {
+        code: { type: 'string' }, message: { type: 'string' },
+        ...(preview && (status === 409 || status === 503) ? { details: { type: 'object', properties: {
+          planId: { type: 'string', format: 'uuid' }, status: { type: 'string' }, planVersion: { type: 'integer' },
+          canConfirm: { type: 'boolean' }, canExecute: { type: 'boolean' },
+          currentConfirmation: { $ref: getSchemaPath(CurrentConfirmationDto) },
+        } } } : {}),
+      } },
+    } },
+  })));
 }
 
 @ApiTags('ICP')
@@ -489,6 +508,37 @@ export class IcpController {
     @Param('icpId', ParseUUIDPipe) icpId: string,
   ): Promise<Enveloped<QueryPlanDto[]>> {
     return envelope((await this.icps.listQueryPlans(ctx, icpId)).map(QueryPlanDto.from));
+  }
+
+  @Get('query-plans/:planId/confirmation-preview')
+  @Header('Cache-Control', 'no-store')
+  @confirmationErrors(true)
+  @ApiEnvelope(ConfirmationPreviewDto, { headers: confirmationHeaders })
+  async previewConfirmation(@Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string) {
+    return envelope(await this.icps.previewConfirmation(ctx, planId));
+  }
+
+  @Post('query-plans/:planId/confirmations')
+  @HttpCode(200)
+  @RequireScopes('acquisition:read', 'acquisition:review')
+  @Header('Cache-Control', 'no-store')
+  @confirmationErrors()
+  @ApiEnvelope(ConfirmationReceiptDto, { headers: confirmationHeaders })
+  async recordConfirmation(
+    @Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string, @Body() input: ConfirmScopeDto,
+  ) {
+    return envelope(await this.icps.recordConfirmation(ctx, planId, input));
+  }
+
+  @Get('query-plans/:planId/confirmation-attempts/:attemptId')
+  @Header('Cache-Control', 'no-store')
+  @confirmationErrors()
+  @ApiEnvelope(ConfirmationReceiptDto, { headers: confirmationHeaders })
+  async readConfirmation(
+    @Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('attemptId', ParseUUIDPipe) attemptId: string,
+  ) {
+    return envelope(await this.icps.readConfirmation(ctx, planId, attemptId));
   }
 
   @Post('query-plans/:planId/confirm')

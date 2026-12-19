@@ -398,6 +398,8 @@ export function splitSentencesWithOffsets(text: string): SentenceSpan[] {
   return spans;
 }
 
+const EMAIL_LEAD_TIME_QUESTION = '具体交期需按采购批次与生产确认，请问您期望的交货时间是什么时候？';
+
 export function buildDeterministicDraft(input: {
   readonly companyName: string;
   readonly companyWebsite: string | null;
@@ -430,7 +432,7 @@ export function buildDeterministicDraft(input: {
     const parts = [
       `您好，感谢关注${input.companyName}的${productLabel}。`,
       ...statements,
-      ...(missingLeadTime ? ['具体交期需按采购批次与生产确认，请问您期望的交货时间是什么时候？'] : []),
+      ...(missingLeadTime ? [EMAIL_LEAD_TIME_QUESTION] : []),
       ...(input.companyWebsite ? [`官网资料：${input.companyWebsite}`] : []),
     ];
     return parts.join('\n');
@@ -491,6 +493,77 @@ export function extractDistinctivePhrases(statement: string): string[] {
     .map((s) => s.trim())
     .filter((s) => s.length >= 6);
   return clauses.slice(0, 6);
+}
+
+// Email may use a current generated translation only in the follow-up service.
+// Unrecognized prose needs attribution. Recognize complete correspondence acts
+// rather than treating everything outside a list of product verbs as a greeting.
+const EMAIL_POLITENESS = [
+  /^(?:hello|hi|dear (?:sir or madam|team)|guten tag|hallo|sehr geehrte damen und herren|madame, monsieur|bonjour|estimados señores|hola|您好|你好|各位好|best regards|kind regards|mit freundlichen grüßen)$/iu,
+  /^(?:many thanks|thank you)(?: for (?:your (?:time|interest|reply|message)|reaching out))?$/iu,
+  /^(?:vielen dank|danke)(?: für ihr(?:e|en)? (?:antwort|nachricht|interesse|zeit|rückmeldung))?$/iu,
+  /^(?:merci(?: pour votre (?:temps|réponse|message|intérêt))?|gracias(?: por su (?:tiempo|respuesta|mensaje|interés))?)$/iu,
+  /^(?:please )?let us know (?:your|the) (?:requirements|preferences|availability|quantities)$/iu,
+  /^(?:gerne? )?(?:wir können|können wir) (?:gerne? )?(?:einen termin|ein gespräch) vereinbaren$/iu,
+  /^wir (?:senden|schicken) (?:ihnen )?(?:die |das )?(?:fertige[ns]? )?(?:datei|unterlagen|dokumentation)$/iu,
+  /^wir bieten (?:ihnen )?(?:gerne? )?ein (?:kurzes |persönliches )?gespräch an$/iu,
+  /^wir stellen (?:gerne? )?(?:den )?kontakt zu (?:unserem team|uns) her$/iu,
+  /^wir (?:liefern|bestätigen|klären) (?:ihnen )?(?:die )?(?:genaue |voraussichtliche )?(?:lieferzeit|liefertermin) nach (?:rücksprache|abstimmung)(?: mit der produktion)?$/iu,
+];
+
+function emailCourtesy(sentence: string, selectedNames: readonly string[]): boolean {
+  const text = sentence.normalize('NFKC').trim().replace(/\s+/gu, ' ');
+  const bare = text.replace(/[!,.，。！]$/u, '');
+  if (EMAIL_POLITENESS.some(pattern => pattern.test(bare))) return true;
+
+  // The built-in draft's introduction, site link and lead-time question
+  // contain no commercial assertion. Do not exempt arbitrary appended text.
+  if (text === EMAIL_LEAD_TIME_QUESTION.normalize('NFKC') || /^官网资料:https?:\/\/[^\s，。]+$/u.test(text)) return true;
+  if (/^您好,感谢关注[^,。！？!?:;]{1,160}的/u.test(text) &&
+      selectedNames.length && bare.endsWith('的' + selectedNames.join('、').normalize('NFKC'))) return true;
+
+  if (!/[?？]$/u.test(text)) return false;
+  const question = text.slice(0, -1);
+  if (/\b(?:denn|aber|und|dazu|außerdem|zusätzlich|and|because|that we|et nous|car nous|porque|que ofrecemos)\b/iu.test(question)) return false;
+  if (/^(?:wünschen sie,? dass wir|können sie (?:uns|mir) mitteilen,? (?:welche|was|wie|wann)) [^,;:?!]{1,150}$/iu.test(question)) return true;
+  if (/[,;:!?，；：！？]/u.test(question)) return false;
+  return /^(?:welch\p{L}*|was|wie|wann|wer|wo|könn(?:en|ten)|dürfen|soll(?:en|ten)|wünschen|möchten|what|which|where|when|how|can|could|would|do|does|are|is|may|quel\p{L}*|pouvez|pourriez|¿?qu[eé]|¿?puede\p{L}*)\s/iu.test(question)
+    ? !/\bdass\b/iu.test(question)
+    : /^(?:请问|您是否|贵司是否|能否|需要|什么时候)/u.test(question);
+}
+type MailStatement = {
+  readonly wording: string;
+  readonly quantities: readonly NormalizedQuantity[];
+};
+
+// Quantities are compared as one ordered tuple from one fact. The extractor
+// returns a shared raw span for both ends of a range. Mask the text only,
+// retaining the full tuple (including sign, dimension and the upper endpoint).
+function mailStatement(raw: string): MailStatement {
+  let text = normalizeQuantityText(raw.normalize('NFKC').trim().replace(/[。.!;；]+$/u, ''));
+  const quantities = extractMultilingualQuantities(text);
+  for (const quantity of quantities) text = text.replace(quantity.raw, '\uFFFC');
+  const clean = text.trim().replace(/\s+/gu, ' ');
+  // Compare the entire nominal object of a supply statement, retaining scope,
+  // conditions and conjunctions. A bare offer of advice is not a delivery.
+  const supply = /^Wir bieten (?:Ihnen )?(?!Ihnen\b)(\p{Lu}.+?)(?: an)?$/u.exec(clean) ??
+    /^Wir liefern (?:Ihnen )?(?!Ihnen\b)(\p{Lu}.+)$/u.exec(clean);
+  const available = /^(\p{Lu}.+?) (?:sind|ist) verfügbar$/u.exec(clean);
+  const object = supply?.[1] ?? available?.[1];
+  return { wording: object ? 'supply:' + object : 'literal:' + clean, quantities };
+}
+
+function sameQuantities(a: MailStatement, b: MailStatement): boolean {
+  return a.quantities.length === b.quantities.length &&
+    a.quantities.every((value, index) => quantityMatchesAny(value, [b.quantities[index]!]));
+}
+
+// A certification is evidence for that certification, never for additional
+// products, shipping terms or other promises sharing a sentence with it.
+function certificationStatement(text: string): string | null {
+  const statement = text.normalize('NFKC').trim().replace(/[.。!]$/u, '').replace(/\s+/gu, ' ');
+  const match = /^(?:our quality management system is certified to |unser qualitätsmanagementsystem ist nach |notre système(?: de gestion de la qualité)? est certifié |nuestro sistema(?: de gestión de calidad)? cuenta con certificación )(ISO\s*\d+(?::\d{4})?)(?: zertifiziert)?$/iu.exec(statement);
+  return match ? match[1]!.replace(/\s/gu, '').toUpperCase() : null;
 }
 
 function sentenceMatchesFact(
@@ -567,7 +640,10 @@ export function reviewContentText(input: {
   const attributions: ContentEvidenceSentenceAttributionDto[] = [];
   const matchedFactIdSet = new Set<string>();
   const matchedEvidenceIdSet = new Set<string>();
-
+  const email = input.purpose === 'email';
+  const emailFacts = email ? input.activeFacts.map(fact => ({
+    fact, statement: mailStatement(fact.statement), certification: certificationStatement(fact.statement),
+  })) : [];
   const offeringNameById = new Map(input.selectedOfferings.map((o) => [o.id, o.name]));
   const selectedNames = input.selectedOfferings.map((o) => o.name);
 
@@ -823,14 +899,26 @@ export function reviewContentText(input: {
       pushIssue('UNVERIFIED_COMMERCIAL_COMMITMENT', '句子包含未经已核实资料支撑的绝对化质保或赔付承诺');
     }
 
-    issues.push(...sentenceIssues);
-
     // 9. 逐句反查归因（定位支撑该句的事实 ID、版本、产品 ID 与文档修订）
-    const backingFacts =
-      sentenceIssues.length === 0
-        ? input.activeFacts.filter((fact) => sentenceMatchesFact(span.sentence, fact, offeringNameById))
-        : [];
-
+    let backingFacts: ContentEvidenceFactDto[] = [];
+    let needsAttribution = false;
+    if (!sentenceIssues.length && email) {
+      const statement = mailStatement(span.sentence);
+      const certification = certificationStatement(span.sentence);
+      backingFacts = emailFacts
+        .filter(row => (statement.wording === row.statement.wording && sameQuantities(statement, row.statement)) ||
+          (certification !== null && row.certification === certification))
+        .map(row => row.fact);
+      if (sentQuantities.length && !backingFacts.length &&
+          !emailFacts.some(row => sameQuantities(statement, row.statement) &&
+            !(statement.wording.startsWith('supply:') && row.statement.wording.startsWith('supply:')))) {
+        pushIssue('UNGROUNDED_QUANTITY', '请使用同一条已核准事实中对应产品的完整参数或量程');
+      }
+      needsAttribution = !backingFacts.length && !emailCourtesy(span.sentence, selectedNames);
+    } else if (!sentenceIssues.length) {
+      backingFacts = input.activeFacts.filter(fact => sentenceMatchesFact(span.sentence, fact, offeringNameById));
+    }
+    issues.push(...sentenceIssues);
     for (const bf of backingFacts) {
       matchedFactIdSet.add(bf.id);
       if (bf.primaryEvidenceId) matchedEvidenceIdSet.add(bf.primaryEvidenceId);
@@ -860,7 +948,7 @@ export function reviewContentText(input: {
       startChar: span.startChar,
       endChar: span.endChar,
       kind:
-        sentenceIssues.length > 0
+        sentenceIssues.length > 0 || needsAttribution
           ? 'unverified'
           : backingFacts.length > 0
             ? 'fact_backed'

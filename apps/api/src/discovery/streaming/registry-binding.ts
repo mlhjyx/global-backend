@@ -1,3 +1,4 @@
+import { runAllowsExternal } from '../run-icp-snapshot';
 import { createHash } from 'node:crypto';
 import { STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import type { Prisma } from '@prisma/client';
@@ -427,11 +428,13 @@ export type RegistryUnverifiedReason =
   | 'profile_circuit_open' | 'profile_rate_limited' | 'profile_access_denied' | 'profile_request_failed'
   | 'company_changed';
 
+type RegistryBindingResult = { outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate' | 'inactive'; company?: BoundCompany; reason?: RegistryUnverifiedReason };
+
 export async function reconcileWebsiteRegistry(input: {
   company: Company; companyId: string; domain: string | null; facts?: WebsiteIdentity;
   workspaceId: string; runId: string; prisma: PrismaService; broker: ExecutionBroker;
   authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number; verifyProposedDomain?: boolean;
-}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate' | 'inactive'; company?: BoundCompany; reason?: RegistryUnverifiedReason }> {
+}): Promise<RegistryBindingResult> {
   const original = companyRegistration(input.company.attributes);
   const numbers = input.facts?.registrationNumbers ?? [];
   const otherConflict = input.facts && websiteIdentityConflicts(input.company, { ...input.facts, registrationNumbers: [] });
@@ -485,8 +488,9 @@ export async function reconcileWebsiteRegistry(input: {
     normalizeCompanyName(n) === normalizeCompanyName(input.company.name))) return { outcome: 'conflict' };
 
   const oldProfile = !inactive && rebinding && original ? await lookup(original) : undefined;
-  return input.prisma.withWorkspace(input.workspaceId, async tx => {
+  const applyBinding = async (tx: Prisma.TransactionClient): Promise<RegistryBindingResult> => {
     if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return { outcome: 'conflict' };
+    if (!await runAllowsExternal(tx, input.workspaceId, input.runId)) return { outcome: 'unverified', reason: 'company_changed' };
     const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
     if ((previous.domain !== input.company.domain && previous.domain !== input.domain) ||
       companyRegistration(previous.attributes) !== original) return { outcome: 'unverified', reason: 'company_changed' };
@@ -507,6 +511,7 @@ export async function reconcileWebsiteRegistry(input: {
       },
       { sourceKey: chPatch.sourceKey },
     ) as Prisma.InputJsonObject;
+    input.signal?.throwIfAborted();
     const checkedAt = new Date();
     if (inactive) {
       await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });
@@ -559,5 +564,12 @@ export async function reconcileWebsiteRegistry(input: {
     await tx.discoveryCompanyJob.updateMany({ where: { runId: input.runId, canonicalCompanyId: previous.id, verdictDeep: null },
       data: { stage: 'skipped', lastErrorCode: claimed.count ? REBOUND + target.id : 'L1_DUPLICATE_BUYER', finishedAt: new Date() } });
     return claimed.count ? { outcome: 'allow', company: target } : { outcome: 'duplicate' };
+  };
+  return input.prisma.withWorkspace(input.workspaceId, async tx => {
+    input.signal?.throwIfAborted();
+    const result = await applyBinding(tx);
+    // An abort during any awaited write must roll back the entire rebind, including both jobs.
+    input.signal?.throwIfAborted();
+    return result;
   });
 }

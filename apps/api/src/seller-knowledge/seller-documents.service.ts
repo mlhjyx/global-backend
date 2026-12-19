@@ -1,3 +1,4 @@
+import { lockCompanyProfile } from '../company/understanding-state';
 import {
   BadRequestException,
   ConflictException,
@@ -1151,9 +1152,11 @@ export class SellerDocumentsService {
     const row = await this.get(ctx, documentId);
     if (row.status === 'deleted') return row;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, row.companyId);
       const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "seller_document"
          WHERE "id" = ${documentId}::uuid AND "workspace_id" = ${ctx.workspaceId}::uuid AND "company_id" = ${row.companyId}::uuid
+           AND "deleted_at" IS NULL
          FOR UPDATE`);
       if (locked.length !== 1) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
       const updated = await tx.sellerDocument.update({

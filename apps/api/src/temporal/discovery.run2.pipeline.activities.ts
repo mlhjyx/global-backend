@@ -1,3 +1,5 @@
+import { discoveryControlFailure } from './discovery-control-failure';
+import { loadRunIcp, runAllowsExternal, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
@@ -181,8 +183,9 @@ export function createRun2PipelineActivities(deps: {
       companyMayUseExternalProcessing(tx, workspaceId, companyId),
     );
 
-  const authorizeCompany = (workspaceId: string, companyId: string) => () =>
-    mayUse(workspaceId, companyId);
+  const authorizeCompany = (workspaceId: string, companyId: string, runId: string) => () =>
+    deps.prisma.withWorkspace(workspaceId, async tx =>
+      await runAllowsExternal(tx, workspaceId, runId) && companyMayUseExternalProcessing(tx, workspaceId, companyId));
 
   const activities = {
     /** 深挖目标：match 先于 weak 分配已有补证名额，同级稳定排序；上限仍为 500（Q8）。 */
@@ -329,6 +332,10 @@ export function createRun2PipelineActivities(deps: {
       };
       checkpoint('setup');
       const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const icp = await loadRunIcp(tx, args).catch(error => {
+          if (error instanceof RunIcpUnavailable) throw discoveryControlFailure('DISCOVERY_EXECUTION_CONTEXT_INVALID');
+          throw error;
+        });
         const source = await tx.dataProvider.findUnique({
           where: { key: WEBSITE_PROFILE_PROVIDER_KEY },
           select: { status: true },
@@ -337,10 +344,6 @@ export function createRun2PipelineActivities(deps: {
         const contactSource = await tx.dataProvider.findUnique({
           where: { key: COMPANY_CONTACT_PROVIDER_KEY },
           select: { status: true },
-        });
-        const icp = await tx.icpDefinition.findUnique({
-          where: { id: args.icpId },
-          select: { companyAttributes: true, targetMarkets: true },
         });
         const company = await tx.canonicalCompany.findUnique({
           where: { id: args.companyId },
@@ -405,7 +408,7 @@ export function createRun2PipelineActivities(deps: {
             workspaceId: args.workspaceId,
             runId: context.runId,
             correlationId: context.runId,
-            authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
+            authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId, args.runId),
             onDurableReceipt: (producerId, receipt) => durableReceipts.push({ producerId, receipt }),
             artifactSubject: { subjectType: 'company', subjectId: args.companyId },
           },
@@ -614,6 +617,7 @@ export function createRun2PipelineActivities(deps: {
       const gate = deepJudgeRunsL0(mode)
         ? await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
             evaluateL0Gates(tx, {
+              runId: args.runId,
               workspaceId: args.workspaceId,
               icpId: args.icpId,
               companyId: args.companyId,
@@ -655,7 +659,7 @@ export function createRun2PipelineActivities(deps: {
         {
           runId: context.runId,
           runtimeTelemetry: deps.runtimeTelemetry,
-          authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
+          authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId, args.runId),
           skills: deps.skills,
           judgeContractMode: mode,
         },
@@ -725,7 +729,7 @@ export function createRun2PipelineActivities(deps: {
         workspaceId: args.workspaceId,
         runId: context.runId,
         correlationId: context.runId,
-        authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
+        authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId, args.runId),
         artifactSubject: { subjectType: 'company', subjectId: args.companyId },
       };
       const hits: Array<{ key: string; result: EnrichmentResult }> = [];

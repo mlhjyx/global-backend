@@ -1,3 +1,4 @@
+import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
@@ -15,7 +16,7 @@ import {
   throwIfActivityCancelled,
   withActivityHeartbeat,
 } from './activity-heartbeat';
-import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subject';
+import { requireRunSeller } from '../discovery/discovery-crawl-subject';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
@@ -196,6 +197,7 @@ import {
 } from '../discovery/providers/public-web.provider';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import { isDiscoveryQuerySkipReason, type DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
+import { executionSources } from '../discovery/plan-source-coverage';
 import { routeExecutionMarkets, type MarketRejection } from '../discovery/source-market-coverage';
 import {
   sumModelExtractions,
@@ -204,7 +206,6 @@ import {
 } from '../discovery/discovery-model-extractions';
 import { settledModelFailureReason } from '../discovery/settled-model-failure';
 import {
-  narrowBySourceHints,
   planQuerySkipReason,
   planQuerySourceHints,
   type CompanyDiscoverySource,
@@ -346,6 +347,17 @@ function readQueryCompletion(resultJson: Prisma.JsonValue): QueryCompletion | un
     completion.modelExtractions = counts;
   }
   return completion;
+}
+
+class SourceDisabledBeforeDispatch extends Error {}
+
+export async function assertProviderDispatch(
+  tx: Prisma.TransactionClient, workspaceId: string, runId: string, key: string,
+): Promise<void> {
+  if (!await runAllowsExternal(tx, workspaceId, runId))
+    throw discoveryControlFailure('DISCOVERY_EXECUTION_CONTEXT_INVALID');
+  const provider = await tx.dataProvider.findUnique({ where: { key }, select: { status: true } });
+  if (provider?.status !== 'ENABLED') throw new SourceDisabledBeforeDispatch('SOURCE_DISABLED');
 }
 
 type ProviderExecution = {
@@ -929,9 +941,9 @@ export function createDiscoveryActivities(deps: {
   const requireRun = async (input: DiscoveryActivityInput) =>
     (await loadDiscoveryOperationContext(deps.prisma, input)).context;
   const authorizeCompanyExternalAction =
-    (workspaceId: string, companyId: string): (() => Promise<boolean>) =>
-    () =>
-      deps.prisma.withWorkspace(workspaceId, (tx) => companyMayUseExternalProcessing(tx, workspaceId, companyId));
+    (workspaceId: string, companyId: string, runId: string): (() => Promise<boolean>) =>
+    () => deps.prisma.withWorkspace(workspaceId, async tx =>
+      await runAllowsExternal(tx, workspaceId, runId) && companyMayUseExternalProcessing(tx, workspaceId, companyId));
 
   const activities = {
     async loadPlanQueries(args: DiscoveryActivityInput & { planId: string }): Promise<{ queries: PlanQuery[] }> {
@@ -968,6 +980,11 @@ export function createDiscoveryActivities(deps: {
         await resolveAgentRound(deps.agentRuntime.agents, AGENT_KEYS.sourceScout, args.workspaceId);
       }
       const { context, queries, icpId, crawlCompanyProfileId } = await loadDiscoveryOperationContext(deps.prisma, args);
+      const { subjectId, sourceVersion } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const frozen = await loadRunIcp(tx, { workspaceId: args.workspaceId, icpId, runId: args.runId });
+        return { subjectId: await requireRunSeller(tx, args.workspaceId, frozen.companyId, crawlCompanyProfileId),
+          sourceVersion: frozen.sourceBindingVersion ?? 0 };
+      });
       const receiptIdentity = parseDiscoveryQueryReceiptIdentity(args);
       if (!receiptIdentity) invalidDiscoveryQueryReceiptIdentity();
       const frozen = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
@@ -1034,7 +1051,7 @@ export function createDiscoveryActivities(deps: {
       const segment = buyerSegment(args.query.filters?.buyer_segment);
       const marketRouting = await routeExecutionMarkets(
         deps.prisma, args.query.filters ?? {},
-        narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key),
+        executionSources(sourceVersion, args.query.filters, classAdapters),
       );
       const { adapters, rejected } = marketRouting;
       if (!adapters.length && rejected.size) {
@@ -1188,14 +1205,6 @@ export function createDiscoveryActivities(deps: {
       });
       // ── 事务外：各源真实发现（可能耗时数十秒），单源失败不影响其余 ──
       // 收口②：ExecutionContext 贯穿到 provider——LLM/工具出网按真租户/run 归属（灭伪 workspace）。
-      // 新 run 使用受理时选定的主体。旧命令无该字段时按同一规则回读。
-      const subjectId = crawlCompanyProfileId ?? await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-        const icp = await tx.icpDefinition.findUnique({
-          where: { id: icpId, workspaceId: args.workspaceId },
-          select: { companyId: true },
-        });
-        return resolveDiscoveryCrawlProfile(tx, args.workspaceId, icp?.companyId);
-      });
       const ctx: ExecutionContext = {
         workspaceId: args.workspaceId,
         runId: context.runId,
@@ -1266,11 +1275,7 @@ export function createDiscoveryActivities(deps: {
               frozenQueries: frozen,
               queryOrdinal: receiptIdentity.queryOrdinal,
               routedProvidersFor: (sc, filters) =>
-                narrowBySourceHints(
-                  filters,
-                  byClass.get(sc as SourceClass) ?? [],
-                  (adapter) => adapter.key,
-                ).map((adapter) => adapter.key),
+                executionSources(sourceVersion, filters, byClass.get(sc as SourceClass) ?? []).map((adapter) => adapter.key),
               supplementaryPlacesCount: (ordinal) => {
                 const planned = frozen[ordinal]!;
                 const webQuery = withProductIntent({
@@ -1322,8 +1327,12 @@ export function createDiscoveryActivities(deps: {
             producerId: string;
             receipt: DurableExecutionReceipt;
           }> = [];
+          const authorizeExternalAction = () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+            runAllowsExternal(tx, args.workspaceId, args.runId, a.key));
+          await deps.prisma.withWorkspace(args.workspaceId, tx =>
+            assertProviderDispatch(tx, args.workspaceId, args.runId, a.key));
           const r = await a.discoverCompanies(marketRouting.queryFor(a.key, q), {
-            ...ctx,
+            ...ctx, authorizeExternalAction,
             ...((a.key === 'directory' || a.key === 'model_web_search' || companiesHouse) && activity
               ? { signal: activity.cancellationSignal } : {}),
             onDurableReceipt: (producerId, receipt) => {
@@ -1338,7 +1347,7 @@ export function createDiscoveryActivities(deps: {
             knownExternalIds,
             knownDomains,
             ...(placesBudget && a.key === 'public_web'
-              ? { skipSupplementaryGooglePlaces: placesBudget.skipSupplementaryGooglePlaces }
+              ? { skipSupplementaryGooglePlaces: placesBudget.skipSupplementaryGooglePlaces || (sourceVersion !== 1 && !planQuerySourceHints(args.query.filters)?.includes('google_places')) }
               : {}),
             ...(placesBudget && a.key === 'google_places'
               ? { maxGooglePlacesDiscoverQueries: placesBudget.maxDiscoverQueries }
@@ -1445,6 +1454,10 @@ export function createDiscoveryActivities(deps: {
         for (const [index, item] of settled.entries()) {
           const row = sourceLoss(loss, sourceClass, adapters[index]!.key);
           if (item.status === 'rejected') {
+            if (item.reason instanceof SourceDisabledBeforeDispatch) {
+              countLoss(row, 'skipped', 'SOURCE_DISABLED');
+              continue;
+            }
             countLoss(row, 'skipped', item.reason instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED' : 'PROVIDER_FAILED');
             // Control failures have already been rethrown. This source was routed but denied before dispatch.
             if (item.reason instanceof ToolPolicyDenied) {
@@ -1871,7 +1884,7 @@ export function createDiscoveryActivities(deps: {
           ) {
             return { kind: 'not-allowed' };
           }
-          const authorizeExternalAction = authorizeCompanyExternalAction(args.workspaceId, c.id);
+          const authorizeExternalAction = authorizeCompanyExternalAction(args.workspaceId, c.id, args.runId);
           const judgment = await judgeFitCompany(deps.gateway, args.workspaceId, icpBrief, c, {
             runId: context.runId,
             runtimeTelemetry: deps.runtimeTelemetry,
@@ -2165,7 +2178,7 @@ export function createDiscoveryActivities(deps: {
           workspaceId: args.workspaceId,
           runId: context.runId,
           correlationId: context.runId,
-          authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
+          authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id, args.runId),
           onDurableReceipt: captureEnrichmentReceipt,
         };
         const existing = ((c.attributes as Record<string, unknown> | null) ?? {}) as Record<string, unknown>;
@@ -2321,10 +2334,7 @@ export function createDiscoveryActivities(deps: {
           where: { key: COMPANY_CONTACT_PROVIDER_KEY },
           select: { status: true },
         });
-        const icp = await tx.icpDefinition.findUnique({
-          where: { id: args.icpId },
-          select: { companyAttributes: true, targetMarkets: true },
-        });
+        const icp = await loadRunIcp(tx, args);
         const rawIds = (
           await tx.rawSourceRecord.findMany({
             where: { runId: args.runId, ingestStatus: 'ACCEPTED', ingestVersion: 'raw-source/v2' },
@@ -2478,7 +2488,7 @@ export function createDiscoveryActivities(deps: {
                   workspaceId: args.workspaceId,
                   runId: context.runId,
                   correlationId: context.runId,
-                  authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, entry.company.id),
+                  authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, entry.company.id, args.runId),
                   onDurableReceipt: (producerId, receipt) => {
                     entry.durableReceipts.push({ producerId, receipt });
                   },
@@ -2784,7 +2794,7 @@ export function createDiscoveryActivities(deps: {
           workspaceId: args.workspaceId,
           runId: context.runId,
           correlationId: context.runId,
-          authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
+          authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id, args.runId),
           // G3 5.5：官网抓取（crawl4ai.render / http.get）的产物挂在这家已建档公司名下。
           artifactSubject: { subjectType: 'company', subjectId: c.id },
         };
@@ -3273,7 +3283,7 @@ export function createDiscoveryActivities(deps: {
           )
             continue;
           await intentSvc.registerWatch(args.workspaceId, c.id, {
-            authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
+            authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id, args.runId),
             context,
           });
           registered += 1;

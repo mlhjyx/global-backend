@@ -18,7 +18,11 @@ import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { isMergedContactPlaceholder } from '../discovery/providers/contact-quality-filter';
 import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import {
+  ACTIVE_EMAIL_SIGNAL_KINDS,
   buildChannelSuppressionLookup,
+  buildPersonalEmailSuppressionLookup,
+  resolveEmailSuppression,
+  emailSuppressionReasonPriority,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
 } from '../discovery/suppression-value';
@@ -582,10 +586,19 @@ export class WeeklyReportService {
         })
         .map((p) => {
           if (p.type === 'email' || p.type === 'phone' || p.type === 'whatsapp') {
-            const st = facts.lookupChannelSuppression(p.type, p.value);
-            return st.suppressed ? { ...p, suppressed: true, suppressionReason: st.reason } : p;
+            const exact = facts.lookupChannelSuppression(p.type, p.value);
+            const restriction = p.type === 'email'
+              ? resolveEmailSuppression(exact, facts.personalEmailSuppression(c.contactPoints, p.value))
+              : exact;
+            return restriction.suppressed ? { ...p, suppressed: true, suppressionReason: restriction.reason } : p;
           }
           return p;
+        })
+        .sort((a, b) => {
+          const left = a.type === 'email' && 'suppressionReason' in a ? a.suppressionReason : null;
+          const right = b.type === 'email' && 'suppressionReason' in b ? b.suppressionReason : null;
+          return emailSuppressionReasonPriority(left) - emailSuppressionReasonPriority(right) ||
+            (left ?? '').localeCompare(right ?? '');
         });
       const list = battleDecisionMakers.get(c.companyId) ?? [];
       list.push({
@@ -811,6 +824,7 @@ export class WeeklyReportService {
         createdAt: true,
         updatedAt: true,
         revokedAt: true,
+        emailSignals: ACTIVE_EMAIL_SIGNAL_KINDS,
       },
     });
     const suppressedDomains = canonicalizeSuppressionValues(
@@ -852,6 +866,7 @@ export class WeeklyReportService {
       [...canonicalizeSuppressionValues('email', allEmails)],
     );
     const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
+    const personalEmailSuppression = buildPersonalEmailSuppressionLookup(suppressions);
     // BI-15/L5: the newest stored first-contact draft per lead (the platform never sends it).
     const drafts = await tx.leadOutreachDraft.findMany({
       where: { leadId: { in: leads.map((lead) => lead.id) } },
@@ -889,8 +904,9 @@ export class WeeklyReportService {
             if (!email || (!!domain && suppressedDomains.has(domain))) {
               return null;
             }
-            const st = lookupChannelSuppression('email', email);
-            return st.suppressed ? { ...point, suppressed: true, suppressionReason: st.reason } : point;
+            const exact = lookupChannelSuppression('email', email);
+            const restriction = resolveEmailSuppression(exact, personalEmailSuppression(contact.contactPoints, email));
+            return restriction.suppressed ? { ...point, suppressed: true, suppressionReason: restriction.reason } : point;
           }
           if (point.type === 'phone' || point.type === 'whatsapp') {
             const st = lookupChannelSuppression(point.type, point.value);
@@ -927,6 +943,7 @@ export class WeeklyReportService {
       suppressedDomains,
       suppressedPhones,
       lookupChannelSuppression,
+      personalEmailSuppression,
       /** Latest draft version per lead, when one was generated. */
       draftsByLead,
       /**

@@ -1,3 +1,4 @@
+import { loadRunIcp } from './run-icp-snapshot';
 import { publicSourceActive } from './public-source-policy';
 import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDigest } from '../model-runtime/context-engine';
@@ -68,10 +69,7 @@ export function createDirectoryScanActivity(args: {
     if (root.protocol !== 'https:' || root.search || root.hash || root.username || root.password || root.port) return;
 
     const result = await args.prisma.withWorkspace(args.workspaceId, async (tx) => {
-      const icp = await tx.icpDefinition.findUnique({
-        where: { id: args.icpId, workspaceId: args.workspaceId },
-        select: { companyId: true, version: true },
-      });
+      const icp = await loadRunIcp(tx, args);
       if (icp?.companyId !== args.sellerProfileId) return;
       const seller = await tx.companyProfile.findFirst({
         where: { id: args.sellerProfileId, workspaceId: args.workspaceId, deletedAt: null },

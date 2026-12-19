@@ -16,6 +16,7 @@ import { createFailClosedSafetyExecutor, createManagedContactEnrichmentSafety } 
 import { ContactEnrichmentResultsController, CONTACT_ENRICHMENT_RESULTS_PORT } from '../enrichment/safety/contact-enrichment-results.controller';
 import { ContactEnrichmentQualityFactsController } from '../enrichment/safety/contact-enrichment-quality-facts.controller';
 import { createSharedFactsHookFromEnv, SharedFactsStreamingHook } from './streaming/shared-facts-hook';
+import { ManagedAdmissionAuthority, SignedDiscoveryAdmissionAuthority } from './plan-admission';
 
 const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_COMPOSITION');
 export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
@@ -35,6 +36,10 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
       inject: [CONTACT_ENRICHMENT_SAFETY_COMPOSITION],
     },
     DiscoveryService,
+    {
+      provide: ManagedAdmissionAuthority,
+      useFactory: () => new SignedDiscoveryAdmissionAuthority(process.env.DISCOVERY_STRICT_WORKSPACES ?? ''),
+    },
     ContactEnrichmentService,
     {
       provide: CONTACT_ENRICHMENT_SAFETY_EXECUTOR,

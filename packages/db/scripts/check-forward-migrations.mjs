@@ -106,16 +106,21 @@ const countNewlines = (text) => (text.match(/\n/g) ?? []).length;
 const isIdentChar = (ch) => ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
 
 /** 切分顶层语句：去注释，保留字符串/引号标识符/美元引用原文；记录起始行与紧邻的前导注释。 */
-export function splitStatements(sql) {
+export function splitStatements(sql, { preserveEmpty = false } = {}) {
   const statements = [];
   let buffer = '';
   let start = null;
   let comments = [];
+  let incomplete = false;
   let line = 1;
   let i = 0;
   const n = sql.length;
-  const flush = () => {
-    if (buffer.trim()) statements.push({ text: buffer.trim(), line: start, comments });
+  const flush = (atSemicolon = false) => {
+    if (buffer.trim() || incomplete || (preserveEmpty && atSemicolon)) {
+      const stmt = { text: buffer.trim(), line: start ?? line, comments };
+      if (incomplete) stmt.incomplete = true;
+      statements.push(stmt);
+    }
     buffer = '';
     start = null;
     comments = [];
@@ -127,8 +132,8 @@ export function splitStatements(sql) {
     const ch = sql[i];
     const next = sql[i + 1];
     if (ch === '-' && next === '-') {
-      let end = sql.indexOf('\n', i);
-      if (end === -1) end = n;
+      let end = i + 2;
+      while (end < n && sql[end] !== '\n' && sql[end] !== '\r') end += 1;
       if (start === null) comments.push(sql.slice(i + 2, end));
       buffer += ' ';
       i = end;
@@ -150,6 +155,7 @@ export function splitStatements(sql) {
         }
       }
       if (start === null) comments.push(sql.slice(i + 2, j - 2));
+      incomplete = depth > 0;
       buffer += ' ';
       i = j;
       continue;
@@ -173,6 +179,7 @@ export function splitStatements(sql) {
         j += 1;
       }
       const raw = sql.slice(i, j + 1);
+      incomplete = j >= n;
       line += countNewlines(raw);
       buffer += raw;
       i = j + 1;
@@ -183,6 +190,7 @@ export function splitStatements(sql) {
       if (tag) {
         const close = sql.indexOf(tag, i + tag.length);
         const end = close === -1 ? n : close + tag.length;
+        incomplete = close === -1;
         mark();
         const raw = sql.slice(i, end);
         line += countNewlines(raw);
@@ -192,7 +200,7 @@ export function splitStatements(sql) {
       }
     }
     if (ch === ';') {
-      flush();
+      flush(true);
       i += 1;
       continue;
     }
@@ -387,7 +395,8 @@ function coverage(state, key, seen = new Set()) {
   seen.add(key);
   if (!rel) return 'unknown';
   let unknown = state.purgeDynamic;
-  const parents = [...rel.fks.values()].filter((fk) => fk.cascade).map((fk) => fk.parent);
+  // A same-named constraint can make the conditional ADD a no-op.
+  const parents = [...rel.fks.values()].filter((fk) => fk.cascade && !fk.conditional).map((fk) => fk.parent);
   if (rel.partitionOf) parents.push(rel.partitionOf);
   for (const parentKey of parents) {
     const parent = coverage(state, parentKey, seen);
@@ -547,7 +556,7 @@ function renameRelation(state, ctx, rel, newKey) {
   touch(ctx, rel);
 }
 
-function handleAlterTable(state, ctx, stmt, m, host) {
+function handleAlterTable(state, ctx, stmt, m, host, conditionalConstraint = null) {
   const head = new RegExp(String.raw`^ALTER (TABLE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE) (?:IF EXISTS )?(?:ONLY )?(${QID})\s+`, 'i').exec(m);
   if (!head) return false;
   const key = relKey(head[2]);
@@ -561,6 +570,11 @@ function handleAlterTable(state, ctx, stmt, m, host) {
   }
   touch(ctx, rel);
   if (isTable && ctx.rules) requireLock(ctx, stmt, `ALTER TABLE ${key}`, key);
+  if (conditionalConstraint) {
+    const { name, fk } = conditionalConstraint;
+    if (fk) rel.fks.set(name, { ...fk, conditional: true });
+    return true;
+  }
   const existing = preExisting(ctx, key);
   let anon = 0;
   for (const action of splitTop(m.slice(head[0].length))) {
@@ -598,6 +612,7 @@ function handleAlterTable(state, ctx, stmt, m, host) {
         rel.fks.set(name ? normIdent(name) : `#addfk${ctx.name}${stmt.line}${(anon += 1)}`, {
           parent: relKey(ref[1]),
           cascade: /\bON DELETE CASCADE\b/i.test(action),
+          ...(ctx.taintReason ? { conditional: true } : {}),
         });
       }
     } else if ((match = new RegExp(`^DROP CONSTRAINT (?:IF EXISTS )?(${ID})`, 'i').exec(action))) {
@@ -852,17 +867,91 @@ function checkedPurgeSteps(body) {
   return tables.length && /^\s*\$steps\$ \|\| anchor\);\s+END\s*$/u.test(input.slice(consumed)) ? tables : null;
 }
 
+// Only this grammar can establish that a DO block does not change effective ACLs.
+const DO_BODY = /^DO (?:(?:LANGUAGE plpgsql )?(?:\$\$ \$\$|'')|(?:\$\$ \$\$|'') LANGUAGE plpgsql)$/i;
+const CATALOG_ID = String.raw`(?:"[A-Za-z_][A-Za-z0-9_]{0,62}"|[A-Za-z_][A-Za-z0-9_]{0,62})`;
+const CATALOG_QID = String.raw`${CATALOG_ID}(?:\s*\.\s*${CATALOG_ID})?`;
+const CATALOG_TEST = new RegExp(String.raw`^SELECT\s+(?:(?:1|\*)\s+)?FROM\s+(?:pg_catalog\s*\.\s*)?pg_constraint(?:\s+(?:AS\s+)?(${CATALOG_ID}))?\s+WHERE\s+([\s\S]+)$`, 'i');
+const GUARD_TERM = new RegExp(String.raw`^(?:(${CATALOG_ID})\s*\.\s*)?(conrelid|conname|contype)\s*=\s*'([^']+)'\s*(::\s*(?:pg_catalog\s*\.\s*)?regclass)?$`, 'i');
+const GUARDED_ADD = new RegExp(String.raw`^ALTER\s+TABLE\s+(${CATALOG_QID})\s+ADD\s+CONSTRAINT\s+(${CATALOG_ID})\s+([\s\S]+)$`, 'i');
+const COLUMN_LIST = String.raw`\(\s*${CATALOG_ID}(?:\s*,\s*${CATALOG_ID})*\s*\)`;
+const FK_ACTION = String.raw`(?:NO\s+ACTION|RESTRICT|CASCADE|SET\s+NULL|SET\s+DEFAULT)`;
+const GUARDED_FK = new RegExp(
+  String.raw`^FOREIGN\s+KEY\s*${COLUMN_LIST}\s+REFERENCES\s+(${CATALOG_QID})(?:\s*${COLUMN_LIST})?` +
+  String.raw`(?:\s+MATCH\s+(?:FULL|SIMPLE))?(?:\s+ON\s+(DELETE|UPDATE)\s+(${FK_ACTION}))?(?:\s+ON\s+(DELETE|UPDATE)\s+(${FK_ACTION}))?` +
+  String.raw`(?:\s+(?:DEFERRABLE|NOT\s+DEFERRABLE))?(?:\s+INITIALLY\s+(?:DEFERRED|IMMEDIATE))?\s+NOT\s+VALID$`, 'i',
+);
+const VALID_REGCLASS = new RegExp(String.raw`^${CATALOG_QID}$`);
+
+function checkedConstraintBlock(pieces) {
+  if (pieces.length !== 3 || !/^END\s+IF$/i.test(pieces[1].text) || !/^END$/i.test(pieces[2].text)) return null;
+  const first = pieces[0].text;
+  const start = /^BEGIN\s+IF\s+NOT\s+EXISTS\s*\(/i.exec(first);
+  if (!start) return null;
+  const end = matchParen(first, start[0].length - 1);
+  const catalog = CATALOG_TEST.exec(first.slice(start[0].length, end).trim());
+  const then = /^\s+THEN\s+/i.exec(first.slice(end + 1));
+  if (!catalog || !then) return null;
+
+  const values = new Map();
+  const alias = catalog[1] ? normIdent(catalog[1]) : 'pg_constraint';
+  for (const term of catalog[2].split(/\s+AND\s+/i)) {
+    const test = GUARD_TERM.exec(term);
+    if (!test || (test[1] && normIdent(test[1]) !== alias)) return null;
+    const field = test[2].toLowerCase();
+    if (values.has(field) || Boolean(test[4]) !== (field === 'conrelid')) return null;
+    values.set(field, test[3]);
+  }
+  const relation = values.get('conrelid');
+  const raw = first.slice(end + 1 + then[0].length);
+  const { masked: m, dollars } = mask(raw);
+  if (dollars.length > 0) return null;
+  const add = GUARDED_ADD.exec(m);
+  if (!relation || !VALID_REGCLASS.test(relation) || !add || relKey(relation) !== relKey(add[1])) return null;
+  const name = normIdent(add[2]);
+  if (values.get('conname') !== name || splitTop(add[3]).length !== 1) return null;
+
+  const action = add[3];
+  const kind = values.get('contype');
+  const check = /^CHECK\s*\(/i.exec(action);
+  if (check) {
+    const close = matchParen(action, check[0].length - 1);
+    if ((kind !== undefined && kind !== 'c') || !action.slice(check[0].length, close).trim() ||
+        !/^(?: NO INHERIT)? NOT VALID$/i.test(action.slice(close + 1))) return null;
+    return { name, m };
+  }
+  const fk = GUARDED_FK.exec(action);
+  if (!fk || (kind !== undefined && kind !== 'f') || (fk[4] && fk[2].toUpperCase() === fk[4].toUpperCase())) return null;
+  const cascade = [[fk[2], fk[3]], [fk[4], fk[5]]].some(([event, on]) =>
+    event?.toUpperCase() === 'DELETE' && on.toUpperCase() === 'CASCADE');
+  return { name, m, fk: { parent: relKey(fk[1]), cascade } };
+}
+
 function handleDo(state, ctx, stmt, parts) {
   const body = parts.dollars[0] ?? parts.strings[0] ?? '';
-  const pieces = splitStatements(body);
+  const pieces = splitStatements(body, { preserveEmpty: true });
+  const complete = !stmt.incomplete && parts.dollars.length + parts.strings.length === 1 &&
+    DO_BODY.test(parts.masked) && !pieces.some((piece) => piece.incomplete);
+  // Standard strings containing backslashes depend on session string settings.
+  const constraint = complete && !body.includes('\\') && checkedConstraintBlock(pieces);
+  if (constraint) {
+    const innerStmt = { ...stmt, line: stmt.line + pieces[0].line - 1 };
+    return handleAlterTable(state, ctx, innerStmt, constraint.m, stmt, constraint);
+  }
+  if (!complete && ctx.rules) {
+    ctx.inconclusive.push({
+      rule: 'FM-PRIV', migration: ctx.name, line: stmt.line,
+      message: 'DO 块主体无法完整识别，需人工核对有效权限。',
+    });
+  }
   const code = pieces.map((piece) => piece.text).join(';');
   const inner = mask(code);
   // 只有完整匹配的固定插入语句可免去动态权限复核。
   const purgePatch = /^\s*DECLARE\s+(\w+)\s+text\s*:=\s*pg_get_functiondef\(\s*'public\.purge_workspace_tenant_data_v1\(uuid\)'::regprocedure\s*\)\s*;\s*BEGIN\s+EXECUTE\s+replace\(\s*\1\s*,\s*'BEGIN'\s*,\s*(\$\w*\$)BEGIN\s+DELETE\s+FROM\s+public\.(\w+)\s+WHERE\s+workspace_id\s*=\s*p_workspace_id\s*;\s*\2\s*\)\s*;\s*END\s*$/i.exec(code);
-  const checkedSteps = checkedPurgeSteps(body);
+  const checkedSteps = complete && checkedPurgeSteps(body);
   if (checkedSteps) {
     for (const table of checkedSteps) state.purge.add(table);
-  } else if (purgePatch) state.purge.add(normIdent(purgePatch[3]));
+  } else if (complete && purgePatch) state.purge.add(normIdent(purgePatch[3]));
   else {
     const dynamic = pieces.filter((piece) => hasDynamicExecute(mask(piece.text).masked));
     if (dynamic.length > 0) {
@@ -883,7 +972,7 @@ function handleDo(state, ctx, stmt, parts) {
     }
   }
   const previous = ctx.taintReason;
-  ctx.taintReason = CONTROL_FLOW.test(inner.masked) ? 'do-block' : previous;
+  ctx.taintReason = !complete || CONTROL_FLOW.test(inner.masked) ? 'do-block' : previous;
   for (const piece of pieces) {
     let text = piece.text;
     for (let guard = 0; guard < 8; guard += 1) {
@@ -907,6 +996,7 @@ function execute(state, ctx, stmt, inDo = false) {
     ctx.lock.local = null;
     return;
   }
+  if (/^DO\b/i.test(m)) return handleDo(state, ctx, stmt, parts);
   if ((match = /^SET (LOCAL |SESSION )?lock_timeout\s*(?:=|\bTO\b)\s*(.+)$/i.exec(raw))) {
     const value = parseLockTimeout(match[2]);
     if (match[1] && /LOCAL/i.test(match[1])) ctx.lock.local = value;
@@ -923,7 +1013,6 @@ function execute(state, ctx, stmt, inDo = false) {
     if (setConfig[2].toLowerCase() === 'true') ctx.lock.local = parseLockTimeout(setConfig[1]);
     else ctx.lock.session = parseLockTimeout(setConfig[1]);
   }
-  if (/^DO\b/i.test(m)) return handleDo(state, ctx, stmt, parts);
   if ((match = new RegExp(String.raw`^CREATE (?:OR REPLACE )?(?:FUNCTION|PROCEDURE) (${QID})`, 'i').exec(m))) {
     if (relKey(match[1]) === PURGE_FUNCTION && /^CREATE (?:OR REPLACE )?FUNCTION /i.test(m)) {
       state.purge.clear();

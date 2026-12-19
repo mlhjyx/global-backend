@@ -41,7 +41,11 @@ import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name
 import { isBuyerContact, loadExcludedBuyerRoles, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
+  ACTIVE_EMAIL_SIGNAL_KINDS,
   buildChannelSuppressionLookup,
+  buildPersonalEmailSuppressionLookup,
+  resolveEmailSuppression,
+  completeEmailSignalFacts,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
@@ -212,9 +216,11 @@ export async function loadLeadChannelViews(
         createdAt: true,
         updatedAt: true,
         revokedAt: true,
+        emailSignals: ACTIVE_EMAIL_SIGNAL_KINDS,
       },
     }));
-  const activeSuppressions = suppressions.filter((s) => !s.revokedAt);
+  const activeSuppressions = (await completeEmailSignalFacts(tx, suppressions)).filter(s => !s.revokedAt);
+  const personalEmailSuppression = buildPersonalEmailSuppressionLookup(activeSuppressions);
   const publishedNumberSummaries = options?.includePublishedNumberSummary
     ? await loadPublishedNumberSummaries(tx, workspaceId, companies, activeSuppressions, held)
     : undefined;
@@ -449,16 +455,18 @@ export async function loadLeadChannelViews(
           );
       const personPoints = canReadPersonal
         ? permittedPersons
-            .flatMap((c) => c.contactPoints)
-            .filter(
+            .flatMap(contact => contact.contactPoints.filter(
               (p) =>
                 isUsableOutreachEmailPoint(p) &&
                 !isPrivacyNoticeMailbox(p.value) &&
                 p.status !== 'INVALID' &&
                 p.verificationState !== 'INVALID' &&
                 permitsEmail(p.value) &&
-                !lookupChannelSuppression('email', p.value).suppressed,
-            )
+                !resolveEmailSuppression(
+                  lookupChannelSuppression('email', p.value),
+                  personalEmailSuppression(contact.contactPoints, p.value),
+                ).suppressed,
+            ))
         : [];
       // channelSummary 在线索列表卡片上直接用于 mailto:/tel:/外链跳转，无禁联或待核标签位：
       // 必须同时剔除已禁联渠道与第三方来源·待核渠道（subject_verified === false，D3=A）。

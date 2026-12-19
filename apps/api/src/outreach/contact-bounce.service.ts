@@ -1,10 +1,8 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  canonicalizeSuppressionValue,
-  isWorkspaceSuppressionRevocable,
-} from '../discovery/suppression-value';
+import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+import { recordWorkspaceEmailSignal } from './workspace-email-personal-signal';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { OutreachDncService } from './outreach-dnc.service';
 import {
@@ -32,8 +30,8 @@ import {
  *  - `complaint` → 状态不变、confidence 归 0、新证据行 allowedActions 去 outreach +
  *    suppression(email, complaint, LEGAL)。
  *
- * 幂等：`messageId` 进事件账唯一键（provider=smtp_transport），重复回写返回 duplicate、
- * 不产生任何副作用。原始邮件地址不进证据 JSON（只有 messageId/事件/响应码）。
+ * 幂等：`messageId` 进事件账唯一键（provider=smtp_transport）。已绑定原邮箱的重放可补全全局硬退信；
+ * 原始邮件地址不进证据 JSON（只有 messageId/事件/响应码）。
  */
 
 /**
@@ -129,13 +127,16 @@ export class ContactBounceService {
       invalid('OUTREACH_BOUNCE_INVALID_RECEIVED_AT', 'receivedAt must be an ISO timestamp');
     }
     const attemptedAt = this.clock();
+    const occurredAt = input.receivedAt ? new Date(input.receivedAt) : attemptedAt;
+    workspaceId = workspaceId.toLowerCase();
 
     let hardBounceEmailToGlobalize: string | null = null;
     const shouldGlobalizeHardBounce =
       input.event === 'hard_bounce' && isGlobalHardBounceSmtpCode(input.smtpCode);
     const outcome = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<ContactBounceOutcome> => {
+      const suppressionLock = input.event === 'soft_bounce' ? null : await lockWorkspaceSuppressionPolicy(tx, workspaceId);
       const point = await tx.contactPoint.findUnique({
-        where: { id: pointId },
+        where: { id: pointId, workspaceId },
         select: {
           id: true,
           type: true,
@@ -158,21 +159,67 @@ export class ContactBounceService {
       }
 
       const requestHash = buildVerificationRequestHash(pointId, PROVIDER_KEY, messageId);
+      const detail = `bounce_event:${input.event}${input.smtpCode ? `:${input.smtpCode}` : ''}`;
       const event = await recordContactPointVerificationEvent(tx, {
         workspaceId,
         contactPointId: pointId,
         providerKey: PROVIDER_KEY,
         method: 'import',
         verdict: EVENT_VERDICT[input.event],
-        detail: `bounce_event:${input.event}${input.smtpCode ? `:${input.smtpCode}` : ''}`,
+        detail,
         costMicrousd: 0,
         actorId: 'gain-saas:smtp_transport',
         requestHash,
       });
       const canonicalEmail = canonicalizeSuppressionValue('email', point.value);
       if (event.duplicate) {
-        if (shouldGlobalizeHardBounce && canonicalEmail) {
-          hardBounceEmailToGlobalize = canonicalEmail;
+        const original = event.id && await tx.contactPointVerificationEvent.findFirst({
+          where: { id: event.id, workspaceId, contactPointId: pointId, providerKey: PROVIDER_KEY, requestHash },
+          select: { detail: true, verdict: true },
+        });
+        if (!original || original.detail !== detail || original.verdict !== EVENT_VERDICT[input.event]) {
+          throw new ConflictException({ error: {
+            code: 'OUTREACH_BOUNCE_REPLAY_CONFLICT', message: 'Delivery event could not be matched to the recorded payload',
+          } });
+        }
+        if (suppressionLock) {
+          const originalSignal = await tx.emailPersonalSuppressionSignal.findFirst({
+            where: { workspaceId, sourceKind: PROVIDER_KEY, sourceEventId: event.id! },
+            select: {
+              signalType: true, occurredAt: true, revokedAt: true,
+              suppression: { select: { value: true, revokedAt: true } },
+            },
+          });
+          // The legacy event ledger authenticates receipt but has no address binding.
+          // A hold on the current mutable point's address cannot establish original protection.
+          if (!canonicalEmail || !originalSignal || originalSignal.signalType !== input.event ||
+              originalSignal.revokedAt || originalSignal.suppression.revokedAt ||
+              originalSignal.suppression.value !== canonicalEmail) {
+            throw new ConflictException({ error: {
+              code: 'OUTREACH_BOUNCE_REPLAY_TARGET_UNVERIFIED', message: 'Original delivery address and active protection could not be confirmed',
+            } });
+          }
+          let timeMatches = originalSignal.occurredAt.getTime() === occurredAt.getTime();
+          if (input.receivedAt === undefined) {
+            // The stored occurrence time alone cannot tell whether the sender originally supplied it.
+            const receipts = await tx.fieldEvidence.findMany({
+              where: {
+                workspaceId, entityType: 'contact', entityId: point.contactId,
+                field: 'email.delivery', providerKey: PROVIDER_KEY,
+                value: { path: ['message_id'], equals: messageId },
+              },
+              select: { value: true }, take: 2,
+            });
+            const payload = receipts[0]?.value as Prisma.JsonObject | undefined;
+            timeMatches = receipts.length === 1 && payload?.event === input.event &&
+              payload.smtp_code === (input.smtpCode ?? null) && payload.received_at === null;
+          }
+          if (!timeMatches) {
+            throw new ConflictException({ error: {
+              code: 'OUTREACH_BOUNCE_REPLAY_CONFLICT', message: 'Delivery event occurrence time does not match the original',
+            } });
+          }
+          if (shouldGlobalizeHardBounce) hardBounceEmailToGlobalize = canonicalEmail;
         }
         return { action: 'duplicate', duplicate: true };
       }
@@ -247,63 +294,13 @@ export class ContactBounceService {
         action = 'suppressed';
       }
 
-      // 抑制（只拦发信，不拦收录/显示）：
-      //  - hard_bounce：写本空间（hard_bounce, PREFERENCE, 不可撤回）；仅当增强状态码表明收件邮箱不存在
-      //    （5.1.1/5.1.2/5.1.3/5.1.6/5.1.10）时在事务提交后同步写平台全局硬退信表，5.7.x/邮箱满/裸 550 只写本空间；
-      //  - complaint：只写本空间（complaint, LEGAL, 不可撤回），绝不写平台全局表。
-      // 同一事务内先锁租户抑制策略（与人工抑制同一线性化点），再处理已存在记录（含 recipient_request 单向升级）。
-      if (input.event === 'hard_bounce' || input.event === 'complaint') {
-        if (canonicalEmail) {
-          await lockWorkspaceSuppressionPolicy(tx, workspaceId);
-          const reason = input.event === 'hard_bounce' ? 'hard_bounce' : 'complaint';
-          const protectionClass = input.event === 'hard_bounce' ? 'PREFERENCE' : 'LEGAL';
-          const actorId = 'service:gain-saas:smtp_transport';
-          const existingSuppression = await tx.suppressionRecord.findUnique({
-            where: { workspaceId_type_value: { workspaceId, type: 'email', value: canonicalEmail } },
-            select: { id: true, type: true, reason: true, protectionClass: true },
-          });
-          if (!existingSuppression) {
-            await tx.suppressionRecord.create({
-              data: {
-                workspaceId,
-                type: 'email',
-                value: canonicalEmail,
-                reason,
-                protectionClass,
-                actorId,
-                updatedAt: attemptedAt,
-                revokedAt: null,
-                revokedBy: null,
-              },
-            });
-          } else if (existingSuppression.protectionClass !== 'LEGAL') {
-            if (isWorkspaceSuppressionRevocable(existingSuppression)) {
-              await tx.suppressionRecord.update({
-                where: { id: existingSuppression.id },
-                data: {
-                  reason,
-                  protectionClass,
-                  actorId,
-                  updatedAt: attemptedAt,
-                  revokedAt: null,
-                  revokedBy: null,
-                },
-              });
-            } else if (protectionClass === 'LEGAL') {
-              await tx.suppressionRecord.update({
-                where: { id: existingSuppression.id },
-                data: {
-                  protectionClass: 'LEGAL',
-                  actorId,
-                  updatedAt: attemptedAt,
-                },
-              });
-            }
-          }
-          if (shouldGlobalizeHardBounce) {
-            hardBounceEmailToGlobalize = canonicalEmail;
-          }
-        }
+      // Appending the SMTP fact also updates the exact-address projection in this transaction.
+      if (canonicalEmail && suppressionLock && event.id && input.event !== 'soft_bounce') {
+        await recordWorkspaceEmailSignal(tx, suppressionLock, {
+          workspaceId, email: canonicalEmail, reason: input.event, sourceKind: PROVIDER_KEY,
+          sourceEventId: event.id, actorId: 'service:gain-saas:smtp_transport', occurredAt,
+        });
+        if (shouldGlobalizeHardBounce) hardBounceEmailToGlobalize = canonicalEmail;
       }
 
       // 投递证据（无 PII：只有事件/响应码/messageId/时间）。

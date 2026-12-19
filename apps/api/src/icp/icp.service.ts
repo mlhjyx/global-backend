@@ -1,5 +1,8 @@
+import { assertSameMarkets, planBuyerRoleLimit } from '../discovery/plan-scope';
+import { previewConfirmation, readConfirmation, recordConfirmation } from '../discovery/plan-confirmation';
+import type { ConfirmScopeDto } from './dto/qualification.dto';
 import { validateStrictBuyerRoles } from '../discovery/buyer-role-scope';
-import { addNeutralScenarioDrafts, installationDeliveryLineage, planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
+import { addNeutralScenarioDrafts, installationDeliveryLineage, allocateBuyerSegments, summarizeBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
@@ -506,6 +509,9 @@ export class IcpService {
         });
       }
       await assertCurrentIcpProducts(tx, ctx.workspaceId, initialIcp);
+      const lockedProfiles = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM public.icp_definition
+        WHERE workspace_id=${ctx.workspaceId}::uuid AND company_id=${initialIcp.companyId}::uuid
+        AND (id=${icpId}::uuid OR status='ACTIVE') ORDER BY id FOR UPDATE`;
       // 持有企业行锁后复读画像，防止并发激活或并发修订导致的重复激活与状态漂移。
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
@@ -579,13 +585,13 @@ export class IcpService {
         opts?.replaceScope ?? (opts?.keepExistingActive === true ? 'none' : 'all');
       if (replaceScope === 'all') {
         await tx.icpDefinition.updateMany({
-          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
+          where: { companyId: icp.companyId, status: 'ACTIVE', id: { in: lockedProfiles.map(row => row.id), not: icpId } },
           data: { status: 'SUPERSEDED' },
         });
       } else if (replaceScope === 'same_product') {
         // E-259：显式按同产品范围替换旧 ACTIVE 画像；同企业不同产品的画像并行保留。
         const activeSiblings = await tx.icpDefinition.findMany({
-          where: { companyId: icp.companyId, status: 'ACTIVE', id: { not: icpId } },
+          where: { companyId: icp.companyId, status: 'ACTIVE', id: { in: lockedProfiles.map(row => row.id), not: icpId } },
           select: { id: true, companyAttributes: true },
         });
         const sameProductIds = activeSiblings
@@ -627,9 +633,7 @@ export class IcpService {
     expectedVersion?: number,
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const isolation = patch.companyAttributes !== undefined || patch.exclusions !== undefined
-        ? await lockLearningProfile(tx, ctx.workspaceId, icpId)
-        : undefined;
+      const isolation = await lockLearningProfile(tx, ctx.workspaceId, icpId);
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       if (['SUPERSEDED', 'ARCHIVED'].includes(icp.status)) {
@@ -637,6 +641,8 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${icp.status}; not editable` },
         });
       }
+      if (icp.status === 'ACTIVE' && patch.targetMarkets !== undefined)
+        assertSameMarkets(icp.targetMarkets, patch.targetMarkets);
       if (expectedVersion != null && icp.version !== expectedVersion) {
         throw new ConflictException({
           error: { code: 'VERSION_CONFLICT', message: 'stale version', details: { current: icp.version } },
@@ -692,6 +698,14 @@ export class IcpService {
 
   // ── QualificationRule CRUD（LED-003）──────────────────────────────────────
 
+  private async lockRuleParent(tx: Prisma.TransactionClient, workspaceId: string, icpId: string) {
+    const [parent] = await tx.$queryRaw<Array<{status: string}>>`
+      SELECT status FROM public.icp_definition WHERE workspace_id=${workspaceId}::uuid AND id=${icpId}::uuid FOR UPDATE`;
+    if (!parent) throw new NotFoundException();
+    if (['ARCHIVED', 'SUPERSEDED'].includes(parent.status))
+      throw new ConflictException({ error: { code: 'INVALID_STATE', message: '已归档或替换的画像不可修改' } });
+  }
+
   async addRule(
     ctx: RequestContext,
     icpId: string,
@@ -699,6 +713,7 @@ export class IcpService {
   ) {
     this.assertRuleShape(rule);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await this.lockRuleParent(tx, ctx.workspaceId, icpId);
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId }, select: { id: true } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       return tx.qualificationRule.create({
@@ -730,7 +745,10 @@ export class IcpService {
       });
     }
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const rule = await tx.qualificationRule.findUnique({ where: { id: ruleId } });
+      const owner = await tx.qualificationRule.findUnique({ where: { id: ruleId }, select: { icpId: true } });
+      if (!owner) throw new NotFoundException();
+      await this.lockRuleParent(tx, ctx.workspaceId, owner.icpId);
+      const rule = await tx.qualificationRule.findUnique({ where: { id: ruleId, icpId: owner.icpId } });
       if (!rule) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'rule not found' } });
       return tx.qualificationRule.update({
         where: { id: ruleId },
@@ -749,7 +767,10 @@ export class IcpService {
 
   async deleteRule(ctx: RequestContext, ruleId: string) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const rule = await tx.qualificationRule.findUnique({ where: { id: ruleId } });
+      const owner = await tx.qualificationRule.findUnique({ where: { id: ruleId }, select: { icpId: true } });
+      if (!owner) throw new NotFoundException();
+      await this.lockRuleParent(tx, ctx.workspaceId, owner.icpId);
+      const rule = await tx.qualificationRule.findUnique({ where: { id: ruleId, icpId: owner.icpId } });
       if (!rule) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'rule not found' } });
       await tx.qualificationRule.delete({ where: { id: ruleId } });
       return { deleted: true };
@@ -782,6 +803,7 @@ export class IcpService {
     samples: { name: string; domain?: string; attributes: Record<string, unknown>; expected: 'match' | 'exclude' }[],
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await this.lockRuleParent(tx, ctx.workspaceId, icpId);
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId }, include: { rules: true } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       if (!icp.rules.length) {
@@ -847,6 +869,13 @@ export class IcpService {
   // ── 查询计划（LED-005）────────────────────────────────────────────────────
 
   /** AI translates an ACTIVE ICP into an ordered multi-source query plan (Discover input). */
+  private async lockPlanningProfile(tx: Prisma.TransactionClient, workspaceId: string, icpId: string) {
+    const profile = await tx.icpDefinition.findUniqueOrThrow({ where: { id: icpId, workspaceId }, select: { companyId: true } });
+    await lockCompanyProfile(tx, workspaceId, profile.companyId);
+    await tx.$queryRaw`SELECT id FROM public.icp_definition
+      WHERE workspace_id=${workspaceId}::uuid AND id=${icpId}::uuid FOR SHARE`;
+  }
+
   async generateQueryPlan(
     ctx: RequestContext,
     icpId: string,
@@ -1063,9 +1092,14 @@ export class IcpService {
     queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
     const beforeFeedback = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets)
       .map(query => withProductIntent(attachSearchCategories(query), intent));
-    queries = planBuyerSegments(applyAdaptivePostPlanning(beforeFeedback, adaptiveSignals, banditPlan), icp.companyAttributes);
+    queries = allocateBuyerSegments(applyAdaptivePostPlanning(beforeFeedback, adaptiveSignals, banditPlan), icp.companyAttributes);
     queries = applyQueryFamilyFeedback(queries, verdictFeedback.families, sourceBudgets);
-    queries = withSourceCoverage(queries, icp, plannerSources, { ...coverage, beforeFeedback });
+    // A depleted market can be restored from the pre-feedback queries. Apply the
+    // same role constraints to those slots before they can re-enter the plan.
+    queries = withSourceCoverage(queries, icp, plannerSources, {
+      ...coverage,
+      beforeFeedback: allocateBuyerSegments(beforeFeedback, icp.companyAttributes),
+    });
     // Deterministic gap fills may introduce a different market. Recheck
     // after the last rewrite, retaining viable sources and surfacing omissions.
     const unusable = queries.filter(untranslated);
@@ -1079,6 +1113,7 @@ export class IcpService {
       }
       unavailable.push(`[product_language] 缺少能对应本单产品的当地检索词，已移出 ${unusable.length} 条查询`);
     }
+    queries = summarizeBuyerSegments(queries, icp.companyAttributes);
     const first = queries[0];
     if (!first) {
       throw new ConflictException({ error: {
@@ -1216,6 +1251,21 @@ export class IcpService {
    * Human gate: confirm a DRAFT plan → READY (Discover may execute it).
    * E-260 / E-179：假设预览计划不能直接确认执行——确认前必须保证对应 ICP 已激活（ACTIVE）且企业至少有 1 条已核准事实。
    */
+  previewConfirmation(ctx: RequestContext, planId: string) {
+    return this.prisma.withWorkspace(ctx.workspaceId, async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      return previewConfirmation(tx, ctx, planId, this.providers);
+    }, { isolationLevel: 'RepeatableRead' });
+  }
+
+  recordConfirmation(ctx: RequestContext, planId: string, input: ConfirmScopeDto) {
+    return this.prisma.withWorkspace(ctx.workspaceId, tx => recordConfirmation(tx, ctx, planId, input, this.providers));
+  }
+
+  readConfirmation(ctx: RequestContext, planId: string, attemptId: string) {
+    return this.prisma.withWorkspace(ctx.workspaceId, tx => readConfirmation(tx, ctx, planId, attemptId));
+  }
+
   async confirmQueryPlan(ctx: RequestContext, planId: string, expectedVersion?: number) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await tx.$queryRaw`
@@ -1363,6 +1413,9 @@ export class IcpService {
       : planQueries;
     const queries = withNaicsPlanRefinement(noted, refinement);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM public.discovery_query_plan
+        WHERE id=${planId}::uuid AND workspace_id=${ctx.workspaceId}::uuid FOR UPDATE`;
+      await this.lockPlanningProfile(tx, ctx.workspaceId, icp.id);
       const current = await tx.icpDefinition.findFirst({
         where: { id: icp.id, workspaceId: ctx.workspaceId },
         select: { version: true, status: true },
@@ -1371,9 +1424,9 @@ export class IcpService {
         await tx.discoveryQueryPlan.updateMany({
           where: {
             id: planId, workspaceId: ctx.workspaceId, status: 'DRAFT',
-            version: plan.version, updatedAt: plan.updatedAt,
+            version: plan.version, updatedAt: plan.updatedAt, queries: { equals: planQueries as unknown as Prisma.InputJsonValue },
           },
-          data: { queries: queries as unknown as Prisma.InputJsonValue },
+          data: { queries: queries as unknown as Prisma.InputJsonValue, version: { increment: 1 } },
         });
       }
       return tx.discoveryQueryPlan.findUniqueOrThrow({ where: { id: planId } });
@@ -1394,21 +1447,6 @@ export class IcpService {
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
     return icp;
   }
-}
-
-function planBuyerRoleLimit(attributes: Prisma.JsonValue): string[] | null {
-  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return null;
-  const scope = attributes.product_scope;
-  if (!scope || typeof scope !== 'object' || Array.isArray(scope) || scope.strictBuyerRoles !== true) return null;
-  const roles = scope.selectedBuyerRoles;
-  if (!Array.isArray(roles) || !roles.every((role): role is string => typeof role === 'string')) return [];
-  try {
-    validateStrictBuyerRoles({ strictBuyerRoles: true, buyerRoles: roles });
-  } catch (error) {
-    if (error instanceof BadRequestException) return [];
-    throw error;
-  }
-  return [...new Set(roles)];
 }
 
 function preserveServerDocumentClaimDependencies(

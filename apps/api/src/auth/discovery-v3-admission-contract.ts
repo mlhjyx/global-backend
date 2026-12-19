@@ -16,6 +16,7 @@ export type DiscoveryV3TaskClaim = DiscoveryV3TaskIdentity & {
   readonly planId: string;
   readonly attemptId: string;
   readonly requestSha256: string;
+  readonly confirmationId?: string;
   readonly expectedIcpId?: string;
   readonly dispatchNotAfter?: string;
   readonly admissionMode?: 'read-only' | 'dispatch';
@@ -64,9 +65,11 @@ export function parseDiscoveryV3TaskClaim(value: unknown): DiscoveryV3TaskClaim 
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('DISCOVERY_V3_INVALID_TASK_CLAIM');
   const row = value as Record<string, unknown>;
   const expectedIcpId = Object.hasOwn(row, 'expectedIcpId') ? discoveryV3Uuid(row.expectedIcpId) : undefined;
+  const confirmationId = Object.hasOwn(row, 'confirmationId') ? discoveryV3Uuid(row.confirmationId) : undefined;
   const dispatchNotAfter = row.dispatchNotAfter;
   const admissionMode = row.admissionMode;
-  if (Object.keys(row).length !== TASK_FIELDS.length + Number(expectedIcpId !== undefined) + Number(dispatchNotAfter !== undefined) + Number(admissionMode !== undefined) ||
+  if (Object.keys(row).length !== TASK_FIELDS.length + Number(expectedIcpId !== undefined) +
+        Number(confirmationId !== undefined) + Number(dispatchNotAfter !== undefined) + Number(admissionMode !== undefined) ||
       (admissionMode !== undefined && admissionMode !== 'read-only' && admissionMode !== 'dispatch') ||
       (dispatchNotAfter !== undefined && (typeof dispatchNotAfter !== 'string' || !Number.isFinite(Date.parse(dispatchNotAfter)) ||
         new Date(dispatchNotAfter).toISOString() !== dispatchNotAfter)) ||
@@ -81,6 +84,7 @@ export function parseDiscoveryV3TaskClaim(value: unknown): DiscoveryV3TaskClaim 
     taskRunId: discoveryV3Uuid(row.taskRunId),
     attemptId: discoveryV3Uuid(row.attemptId),
     requestSha256: row.requestSha256,
+    ...(confirmationId ? { confirmationId } : {}),
     ...(expectedIcpId ? { expectedIcpId } : {}),
     ...(dispatchNotAfter ? { dispatchNotAfter } : {}),
     ...(admissionMode ? { admissionMode } : {}),

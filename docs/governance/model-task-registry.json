@@ -167,8 +167,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v5",
-      "promptTemplateHash": "c7c584af9cd2da38a362d78992c3c6bb155c52194b6d8a643a0f73f29e4bfa39",
+      "promptVersion": "prompt-v6",
+      "promptTemplateHash": "f9f37c92a231ea254b7a709f2eaab1052c408a4873d3de86b94b8de204bfce2f",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -506,8 +506,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v7",
-      "promptTemplateHash": "b4fa9b90f4a476b49531fa1a621047d88366c643e44c44e58e467d2b67d951b1",
+      "promptVersion": "prompt-v8",
+      "promptTemplateHash": "37bef2b2ec607373c2b0c4e2200122dd778716ace532a94ea2346c182fa2e754",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -834,7 +834,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v6",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -884,7 +884,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v7",
+      "promptVersion": "prompt-v8",
       "inputDataCategories": [
         "公司资料"
       ],

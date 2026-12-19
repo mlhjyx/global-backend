@@ -1,3 +1,4 @@
+import { assertWorkspaceAvailable, loadRunIcp, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { ensureBuyerRoleForDelivery } from '../discovery/buyer-role-scope';
 import { hasDepartureSignal } from '../discovery/contact-provenance';
 import { lookupDiscoverySource } from './discovery-source-ref';
@@ -548,7 +549,13 @@ export class LeadService {
       await this.sanctions.ensureCurrentIndex();
     }
     const result = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      if (action === 'accept') await lockWorkspaceSuppressionPolicy(tx, ctx.workspaceId);
+      if (action === 'accept') {
+        await lockWorkspaceSuppressionPolicy(tx, ctx.workspaceId);
+        await assertWorkspaceAvailable(tx, ctx.workspaceId).catch(error => {
+          if (!(error instanceof RunIcpUnavailable)) throw error;
+          throw new ConflictException({ error: { code: 'WORKSPACE_PURGING', message: '工作空间正在清理，无法采纳线索' } });
+        });
+      }
       const observed = await tx.lead.findUnique({ where: { id: leadId } });
       let current = observed;
       if (observed && action === 'accept') {
@@ -833,10 +840,17 @@ export class LeadService {
         }
         // accept 重试已完成所有当前安全复核；保持原 event/decision 幂等，不产生第二份交棒事实。
         if (alreadyAtTarget) return withQueueBasis(lead, false);
-        const icp = await tx.icpDefinition.findUnique({
-          where: { id: lead.icpId, workspaceId: ctx.workspaceId },
-          select: { version: true, companyAttributes: true },
-        });
+        const reasons = lead.fitReasons;
+        const runId = reasons && typeof reasons === 'object' && !Array.isArray(reasons) ? reasons.buyerRunId : null;
+        const icp = typeof runId === 'string'
+          ? await loadRunIcp(tx, { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId }).catch(error => {
+            if (!(error instanceof RunIcpUnavailable)) throw error;
+            throw new ConflictException({ error: { code: error.message, message: '原任务依据缺失或已失效，请重新核对后再采纳' } });
+          })
+          : await tx.icpDefinition.findUnique({
+            where: { id: lead.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE', company: { deletedAt: null } },
+            select: { version: true, companyAttributes: true },
+          });
         if (!icp) throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'lead profile unavailable' } });
         await ensureBuyerRoleForDelivery(tx, icp.companyAttributes, {
           workspaceId: ctx.workspaceId, icpId: lead.icpId, companyId: lead.canonicalCompanyId, domain: company.domain,

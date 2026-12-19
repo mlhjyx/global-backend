@@ -1,3 +1,4 @@
+import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { discoveryStopRequested, mergeDiscoveryPhases, streamingWorkAllowed } from '../discovery/discovery-stop';
 import { streamingCallPorts } from './discovery-streaming-authorization';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
@@ -51,7 +52,7 @@ import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
 import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
-import { resolveL1ExtractionWithSharedFacts, l1UnjudgedReason } from '../discovery/streaming/domain-resolver';
+import { canShareDomainEvidence, resolveL1ExtractionWithSharedFacts, l1UnjudgedReason } from '../discovery/streaming/domain-resolver';
 import {
   materializeSharedPoolCandidatesInTx,
   recallSharedPoolCandidatesForL0,
@@ -230,6 +231,7 @@ export function createStreamingDiscoveryActivities(deps: {
     const { workspaceId, runId } = context;
     if (isCurrentActivityCancelled() || context.expiresAtMs <= Date.now()) return false;
     const allowed = await deps.prisma.withWorkspace(workspaceId, async tx => {
+      if (!await runAllowsExternal(tx, workspaceId, runId)) return false;
       if (companyId && !await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
       return streamingWorkAllowed(await tx.discoveryRun.findUnique({
         where: { id: runId, workspaceId }, select: { status: true, phases: true },
@@ -336,10 +338,7 @@ export function createStreamingDiscoveryActivities(deps: {
               orderBy: { id: 'asc' },
             })
           : [];
-        const icp = await tx.icpDefinition.findUnique({
-          where: { id: args.icpId },
-          select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
-        });
+        const icp = await loadRunIcp(tx, args);
         const screenRetail = industrialRetailFilter(icp?.companyAttributes);
         let retailNamesExcluded = 0;
         const searchCompanies: typeof foundCompanies = [];
@@ -494,7 +493,7 @@ export function createStreamingDiscoveryActivities(deps: {
           companyId = target;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
           const company = await tx.canonicalCompany.findUnique({ where: { id: companyId } });
-          const icp = await tx.icpDefinition.findUnique({ where: { id: args.icpId } });
+          const icp = await loadRunIcp(tx, args);
           const isImportedBuyer = company
             ? await detectImportedBuyerInTx(tx, companyId, company.attributes)
             : false;
@@ -577,8 +576,11 @@ export function createStreamingDiscoveryActivities(deps: {
             workspaceId: args.workspaceId,
             runId: context.runId,
             authorizeExternalAction: () =>
-              deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-                companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
+              deps.prisma.withWorkspace(args.workspaceId, async tx =>
+                await companyMayUseExternalProcessing(tx, args.workspaceId, companyId) &&
+                (!resolvedExtraction.candidateDomain || await companyMayBeMaterialized(tx, args.workspaceId,
+                  { name: buyer.name, domain: resolvedExtraction.candidateDomain })) &&
+                await runAllowsExternal(tx, args.workspaceId, context.runId),
               ),
             icp,
             company: {
@@ -721,14 +723,6 @@ export function createStreamingDiscoveryActivities(deps: {
         } : undefined);
 
         throwIfActivityCancelled();
-        if (effectiveDomain && (fit.verdict === 'match' || fit.verdict === 'weak')) {
-          await sharedFacts.recordQualifiedTouch({
-            domain: effectiveDomain,
-            workspaceId: args.workspaceId,
-            isImportedBuyer: loaded.isImportedBuyer,
-          });
-        }
-
         const channelsFound = {
           emails: extraction ? extraction.channels.roleEmails.length + extraction.channels.otherEmails.length : 0,
           phones: extraction ? extraction.channels.phones.length : 0,
@@ -860,6 +854,17 @@ export function createStreamingDiscoveryActivities(deps: {
           return true;
         });
         if (!committed) return skipped();
+
+        if (effectiveDomain && !loaded.isImportedBuyer && (fit.verdict === 'match' || fit.verdict === 'weak') &&
+          await deps.prisma.withWorkspace(args.workspaceId, tx => canShareDomainEvidence(
+            tx, args.workspaceId, context.runId, companyId, effectiveDomain, detectImportedBuyerInTx,
+          )) && !isCurrentActivityCancelled()) {
+          await sharedFacts.recordQualifiedTouch({
+            domain: effectiveDomain,
+            workspaceId: args.workspaceId,
+            isImportedBuyer: loaded.isImportedBuyer,
+          });
+        }
 
         return {
           companyId,

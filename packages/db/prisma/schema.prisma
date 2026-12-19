@@ -1434,6 +1434,7 @@ model SignalIngest {
 
 /// 一次发现执行（对应一个 READY 的查询计划）。
 model DiscoveryRun {
+  confirmation DiscoveryPlanConfirmation? @relation(fields: [workspaceId, planId, icpId, confirmationId], references: [workspaceId, planId, icpId, id], onDelete: Restrict, onUpdate: Restrict, map: "run_confirmation_fk")
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
 
   manufacturerNetworkEvidence ManufacturerNetworkEvidence[]
@@ -1454,6 +1455,9 @@ model DiscoveryRun {
   executionRequestedBy            String?   @map("execution_requested_by") @db.VarChar(256)
   executionExpiresAt              DateTime? @map("execution_expires_at") @db.Timestamptz(3)
   executionPlanQueries            Json?     @map("execution_plan_queries")
+  icpSnapshot                    Json?     @map("icp_snapshot")
+  icpSnapshotVersion             Int?      @map("icp_snapshot_version")
+  confirmationId                 String?   @map("confirmation_id") @db.Uuid
   v3AttemptId                    String?   @map("v3_attempt_id") @db.Uuid
   v3RequestSha256                String?   @map("v3_request_sha256") @db.VarChar(64)
   v3RequestedBy                  String?   @map("v3_requested_by") @db.VarChar(256)
@@ -2842,11 +2846,32 @@ model SuppressionRecord {
   revokedBy       String?   @map("revoked_by") @db.VarChar(256)
 
   decisions SuppressionDecision[]
+  emailSignals EmailPersonalSuppressionSignal[]
 
   @@unique([workspaceId, type, value])
   @@unique([workspaceId, id], map: "suppression_record_workspace_id_id_key")
   @@index([workspaceId])
   @@map("suppression_record")
+}
+
+/// Email intent and SMTP facts with independent lifecycles. The parent owns the address.
+model EmailPersonalSuppressionSignal {
+  id              String    @id @default(uuid()) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  suppressionId   String    @map("suppression_id") @db.Uuid
+  signalType      String    @map("signal_type") @db.VarChar(32)
+  sourceKind      String    @map("source_kind") @db.VarChar(32)
+  sourceEventId   String?   @map("source_event_id") @db.Uuid
+  actorId         String?   @map("actor_id") @db.VarChar(256)
+  occurredAt      DateTime  @map("occurred_at") @db.Timestamp(3)
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamp(3)
+  revokedBy       String?   @map("revoked_by") @db.VarChar(256)
+  revokeCommandId String?   @map("revoke_command_id") @db.Uuid
+
+  suppression SuppressionRecord @relation(fields: [workspaceId, suppressionId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "email_signal_suppression_fk")
+
+  @@index([workspaceId, suppressionId], map: "email_signal_parent_idx")
+  @@map("email_personal_suppression_signal")
 }
 
 /// 平台级外联全局抑制（M2 步 11-1；2026-12-07 精简为仅硬退信跨空间共享）：
@@ -3319,7 +3344,53 @@ model IcpBacktest {
 }
 
 /// 多源查询计划（LED-005）：把 ICP 翻译成各数据源的可执行查询（Discover 的输入）。
+model DiscoveryAdmissionRejection {
+  workspaceId String @map("workspace_id") @db.Uuid
+  planId String @map("plan_id") @db.Uuid
+  icpId String @map("icp_id") @db.Uuid
+  confirmationId String @map("confirmation_id") @db.Uuid
+  attemptId String @map("attempt_id") @db.Uuid
+  requestedBy String @map("requested_by")
+  taskRef Json @map("task_ref")
+  requestSha256 String @map("request_sha256")
+  code String
+  details Json @default("{}")
+  decidedAt DateTime @default(now()) @map("decided_at") @db.Timestamptz(3)
+  confirmation DiscoveryPlanConfirmation @relation(fields: [workspaceId, planId, icpId, confirmationId], references: [workspaceId, planId, icpId, id], onDelete: Restrict, onUpdate: Restrict, map: "rejection_confirmation_fk")
+  @@id([workspaceId, planId, attemptId])
+  @@map("discovery_admission_rejection")
+}
+
+model DiscoveryPlanConfirmation {
+  rejections DiscoveryAdmissionRejection[]
+  id                    String   @id @default(uuid()) @db.Uuid
+  workspaceId           String   @map("workspace_id") @db.Uuid
+  planId                String   @map("plan_id") @db.Uuid
+  icpId                 String   @map("icp_id") @db.Uuid
+  sellerCompanyId       String   @map("seller_company_id") @db.Uuid
+  confirmedBy           String   @map("confirmed_by")
+  confirmationAttemptId String   @map("confirmation_attempt_id") @db.Uuid
+  action                String
+  expectedVersion       Int      @map("expected_version")
+  confirmedVersion      Int      @map("confirmed_version")
+  confirmedStatus       String   @map("confirmed_status")
+  digestVersion         Int      @map("digest_version")
+  seenScopeDigest       String   @map("seen_scope_digest")
+  executionScopeDigest  String   @map("execution_scope_digest")
+  summary               Json
+  confirmedAt           DateTime @default(now()) @map("confirmed_at") @db.Timestamptz(3)
+  plan DiscoveryQueryPlan @relation(fields: [workspaceId, planId, icpId], references: [workspaceId, id, icpId], onDelete: Restrict, onUpdate: Restrict, map: "confirmation_plan_fk")
+  runs DiscoveryRun[]
+
+  @@unique([workspaceId, planId, icpId, id], map: "confirmation_binding_key")
+  @@unique([workspaceId, planId, confirmationAttemptId], map: "confirmation_attempt_key")
+  @@unique([workspaceId, planId, confirmedVersion], map: "confirmation_version_key")
+  @@map("discovery_plan_confirmation")
+}
+
 model DiscoveryQueryPlan {
+  confirmations DiscoveryPlanConfirmation[]
+  @@unique([workspaceId, id, icpId], map: "plan_workspace_icp_key")
   id                 String   @id @default(uuid()) @db.Uuid
   workspaceId        String   @map("workspace_id") @db.Uuid
   icpId              String   @map("icp_id") @db.Uuid

@@ -73,6 +73,7 @@ export interface GateChainSummary {
 }
 
 export interface GateChainEvaluationContext {
+  readonly runId?: string;
   readonly workspaceId: string;
   readonly icpId: string;
   readonly companyId: string;
@@ -106,6 +107,7 @@ export async function evaluateL0Gates(
 ): Promise<GateChainSummary> {
   const now = ctx.now ?? new Date();
   const evaluation = await evaluateGates(tx, {
+    runId: ctx.runId,
     workspaceId: ctx.workspaceId,
     icpId: ctx.icpId,
     canonicalCompanyId: ctx.companyId,
