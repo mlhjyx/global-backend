@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import { readManufacturerNetworkExecutionSnapshot } from "../discovery/manufacturer-network-execution";
+import { isDiscoveryDeliveryTarget } from "../discovery/delivery-target";
 import { CUSTOMER_COMMAND_VERSION, isCommandUuid } from "../temporal/customer-command";
 import {
   DISCOVERY_DEEP_COMPANY_CONCURRENCY_BOUNDS,
@@ -120,6 +121,8 @@ export async function attestDiscoveryOutboxCommand(
   try {
     const manufacturerNetworkExecution = readManufacturerNetworkExecutionSnapshot(payload.manufacturerNetworkExecution);
     if (manufacturerNetworkExecution && manufacturerNetworkExecution.planId !== planId) throw new Error("plan mismatch");
+    if (payload.deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(payload.deliveryTarget)) throw new Error("invalid delivery target");
+    if (payload.resumeRunId !== undefined && !isCommandUuid(payload.resumeRunId)) throw new Error("invalid resume run");
     const knobs = payload.knobs as Record<string, unknown> | null;
     const acceptedKnobs = resolveDiscoveryStartKnobs(workflowType, () => undefined, {});
     for (const key of Object.keys(acceptedKnobs)) {
@@ -139,6 +142,8 @@ export async function attestDiscoveryOutboxCommand(
         commandId: event.eventId,
         run2QuickScan: payload.run2QuickScan === true,
         run2Shadow: payload.run2Shadow === true,
+        ...(payload.deliveryTarget !== undefined ? { deliveryTarget: payload.deliveryTarget } : {}),
+        ...(payload.resumeRunId !== undefined ? { resumeRunId: payload.resumeRunId } : {}),
         ...(manufacturerNetworkExecution ? { manufacturerNetworkExecution } : {}),
       },
     };

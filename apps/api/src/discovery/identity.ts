@@ -3,6 +3,7 @@
  * 纯函数，可测试；匹配规则名记入 identity_link.match_rule 供审计。
  */
 import { createHash } from 'node:crypto';
+import { evaluationRegion } from '../evaluation/keys';
 
 const LEGAL_SUFFIXES =
   /(?<!\p{L})(?:gmbh|ag|kg|kgaa|ohg|mbh|e\.?v\.?|co\.?|ltd\.?\s*şti\.?|ltd\.?|llc|llp|inc\.?|corp\.?|s\.?a\.?|s\.?r\.?l\.?|b\.?v\.?|n\.?v\.?|v\.?o\.?f\.?|oy|ab|as|plc|pty|limited|company|holdings?|sdn\.?\s*bhd\.?|bhd\.?|berhad|ltda\.?|eireli|a\.?ş\.?|şti\.?|ltée|ltee)(?!\p{L})|有限公司|株式会社|주식회사/giu;
@@ -72,8 +73,14 @@ export function companyIdentity(rec: {
   // 无域名的 TED 中标方常见。scheme 命名空间隔离，绝不跨 id 体系（ted-natid ≠ lei）串号。
   const id = normalizeIdentifier(rec.identifier);
   if (id) return { dedupeKey: `id:${id}`, matchRule: 'identifier_exact' };
+  // Identity keys must use the same country vocabulary as ingestion and
+  // evaluation.  Directory providers legitimately mix ISO-2, ISO-3 and local
+  // names (for example DE, DEU, Germany, Deutschland and 德国).  Keeping the
+  // raw spelling here silently creates parallel name-country companies and
+  // prevents later evidence from joining the original row.
+  const country = evaluationRegion(rec.country ?? '').toLowerCase();
   return {
-    dedupeKey: nameCountryDedupeKey(normalizeCompanyName(rec.name), (rec.country ?? '').toLowerCase()),
+    dedupeKey: nameCountryDedupeKey(normalizeCompanyName(rec.name), country),
     matchRule: 'name_country',
   };
 }

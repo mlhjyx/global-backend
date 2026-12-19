@@ -1,6 +1,7 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { enforceSourceSuspensions } from '../discovery/public-source-policy';
-import { representativeLeadWhere } from '../lead/lead-query-hygiene';
+import { representativeLeadWhere, REPRESENTATIVE_LEAD_SQL } from '../lead/lead-query-hygiene';
+import type { DiscoveryDeliveryTarget } from '../discovery/delivery-target';
 import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { observeDiscoveryActivity } from './discovery-call-observations';
 import { buyerSegment } from '../discovery/buyer-segments';
@@ -233,6 +234,8 @@ export interface StaleDiscoveryRunRow {
 }
 
 export interface DiscoveryRunInput extends CustomerCommand {
+  deliveryTarget?: DiscoveryDeliveryTarget;
+  resumeRunId?: string;
   manufacturerNetworkExecution?: ManufacturerNetworkExecutionSnapshot;
   workspaceId: string;
   runId: string;
@@ -2911,7 +2914,19 @@ export function createDiscoveryActivities(deps: {
      * must carry one, exactly like the parked email-guess path. Best-effort per company.
      */
     async discoverRunContacts(
-      args: DiscoveryActivityInput & { runId: string; icpId: string; limit?: number },
+      args: DiscoveryActivityInput & {
+        runId: string;
+        icpId: string;
+        limit?: number;
+        /** Lead.id cursor for a subsequent bounded contact activity. */
+        cursor?: string;
+        /** Frozen result-set timestamp shared by all contact pages. */
+        snapshotAt?: string;
+        /** Explicit cross-run continuation source. */
+        resumeRunId?: string;
+        /** Hash of the admitted canonical company set from the source run. */
+        expectedCandidateHash?: string;
+      },
     ): Promise<{
       companies: number;
       people: number;
@@ -2922,6 +2937,12 @@ export function createDiscoveryActivities(deps: {
       failed?: number;
       budgetTruncated: boolean;
       stopReason?: DiscoveryStageStop;
+      /** Companies left because the activity soft deadline stopped new work. */
+      skippedForDeadline?: number;
+      /** Cursor for the next bounded activity page, when more fit companies remain. */
+      nextCursor?: string;
+      /** Stable hash of the run's canonical company result set. */
+      candidateHash?: string;
       /** Companies left because the run's admission lease had no room for them (PARTIAL, not FAILED). */
       skippedForLease?: number;
       /** Adapter diagnostics summed over companies (e.g. social fetch/blocked counters). */
@@ -2967,9 +2988,10 @@ export function createDiscoveryActivities(deps: {
         `discovery-run:${args.runId}`,
         new Date().toISOString(),
       );
-      const targets = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const targetLoad = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const candidateRunId = args.resumeRunId ?? args.runId;
         const outcomes = await tx.discoveryCompanyMaterializationOutcome.findMany({
-          where: { runId: args.runId, outcome: 'CANONICALIZED' },
+          where: { runId: candidateRunId, outcome: 'CANONICALIZED' },
           select: { canonicalCompanyId: true },
         });
         const ids = [
@@ -2979,25 +3001,51 @@ export function createDiscoveryActivities(deps: {
               .filter((id): id is string => Boolean(id)),
           ),
         ];
-        if (!ids.length) return [];
-        const leads = await tx.lead.findMany({
-          where: { AND: representativeLeadWhere(), icpId: args.icpId, canonicalCompanyId: { in: ids }, fitVerdict: 'match' },
-          orderBy: [{ totalScore: 'desc' }, { id: 'asc' }],
-          take: limit,
-          select: { canonicalCompanyId: true },
-        });
+        const candidateHash = createHash('sha256').update([...ids].sort().join('\n')).digest('hex');
+        if (args.expectedCandidateHash && args.expectedCandidateHash !== candidateHash) {
+          throw new Error('CONTACT_RESUME_CANDIDATE_SET_MISMATCH');
+        }
+        if (!ids.length) return { targets: [], candidateHash };
+        const snapshotAt = args.snapshotAt ? new Date(args.snapshotAt) : undefined;
+        if (snapshotAt && !Number.isFinite(snapshotAt.getTime())) throw new Error('CONTACT_RESULT_SET_SNAPSHOT_INVALID');
+        const pageOffset = args.cursor ? Number.parseInt(args.cursor, 10) : 0;
+        const snapshotPredicate = snapshotAt ? Prisma.sql`AND l.updated_at <= ${snapshotAt}` : Prisma.empty;
+        // Use DISTINCT ON in the database, before OFFSET/LIMIT. Prisma's
+        // findMany(distinct) can post-process after pagination, which would let
+        // interleaved Leads for one company reappear on the next page.
+        const leads = await tx.$queryRaw<Array<{ id: string; canonicalCompanyId: string }>>`
+          SELECT representatives.id, representatives.canonical_company_id AS "canonicalCompanyId"
+          FROM (
+            SELECT DISTINCT ON (l.canonical_company_id)
+              l.id, l.canonical_company_id, l.total_score
+            FROM public.lead AS l
+            WHERE l.workspace_id = ${args.workspaceId}::uuid
+              AND l.icp_id = ${args.icpId}::uuid
+              AND l.canonical_company_id IN (${Prisma.join(ids)})
+              AND l.fit_verdict = 'match'
+              AND ${REPRESENTATIVE_LEAD_SQL}
+              ${snapshotPredicate}
+            ORDER BY l.canonical_company_id, l.total_score DESC NULLS LAST, l.id ASC
+          ) AS representatives
+          ORDER BY representatives.total_score DESC NULLS LAST, representatives.id ASC
+          OFFSET ${pageOffset}
+          LIMIT ${limit}
+        `;
         const leadIds = [...new Set(leads.map((lead) => lead.canonicalCompanyId))];
-        if (!leadIds.length) return [];
+        if (!leadIds.length) return { targets: [], candidateHash };
         const rows = await tx.canonicalCompany.findMany({
           where: { id: { in: leadIds } },
           select: { id: true, domain: true },
         });
         const domainById = new Map(rows.map((row) => [row.id, row.domain]));
-        return leads.map((lead) => ({
+        return { candidateHash, targets: leads.map((lead) => ({
+          leadId: lead.id,
           canonicalCompanyId: lead.canonicalCompanyId,
           domain: domainById.get(lead.canonicalCompanyId) ?? null,
-        }));
+        })) };
       });
+      const targets = targetLoad.targets;
+      const candidateHash = targetLoad.candidateHash;
       // M3 email_guess dual gate: the `email_guess` kill switch AND the deployment-level lawful
       // basis read above. No routed verifier means no probe (never a raw SMTP fallback).
       let emailVerifier: EmailVerificationAdapter | undefined;
@@ -3047,9 +3095,12 @@ export function createDiscoveryActivities(deps: {
       let skippedForLease = 0;
       let stop = false;
       let nextIndex = 0;
+      let resumeIndex = Number.POSITIVE_INFINITY;
+      const pageOffset = args.cursor ? Number.parseInt(args.cursor, 10) : 0;
       const processCompany = async (index: number, target: (typeof targets)[number]): Promise<void> => {
         if (clock() - stageStartedAt >= CONTACT_DISCOVERY_SOFT_DEADLINE_MS) {
           skippedForDeadline = targets.length - index;
+          resumeIndex = Math.min(resumeIndex, index);
           stop = true;
           return;
         }
@@ -3057,6 +3108,7 @@ export function createDiscoveryActivities(deps: {
           // 准入租约（3 小时）没有余量了：预算 attest 会在租约后一律被拒，而那是 control error，
           // 会把整个 run 打成 FAILED（丢失 fit/signals 结果）。此处按其它阶段的同一口径停手。
           skippedForLease = Math.max(skippedForLease, targets.length - index);
+          resumeIndex = Math.min(resumeIndex, index);
           stop = true;
           return;
         }
@@ -3168,6 +3220,13 @@ export function createDiscoveryActivities(deps: {
           () => companyWorker(),
         ),
       );
+      const continuationIndex = Math.min(resumeIndex, nextIndex);
+      const nextTarget = targets[continuationIndex];
+      // A full page may have another row even when no soft-stop occurred. The
+      // next activity reuses the same deterministic lead ordering and cursor.
+      const nextCursor = nextTarget
+        ? String(pageOffset + continuationIndex)
+        : (!stop && targets.length === limit ? String(pageOffset + targets.length) : undefined);
       return {
         companies,
         people,
@@ -3178,9 +3237,69 @@ export function createDiscoveryActivities(deps: {
         ...encodeDiscoveryStageStop(skippedForDeadline ? 'deadline' : undefined),
         ...(skippedForDeadline ? { skippedForDeadline } : {}),
         skippedForLease: skippedForLease || undefined,
+        ...(nextCursor ? { nextCursor } : {}),
+        candidateHash,
         ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
         ...(emailVerifier ? { emailGuess: { enabled: true as const, ...emailGuess } } : {}),
       };
+    },
+
+    /** Durable Wave2 contact continuation. Kept in run.stats to avoid a schema migration. */
+    async readContactContinuation(args: { workspaceId: string; runId: string; resumeRunId?: string }): Promise<{ cursor?: string; snapshotAt: string; candidateHash?: string; sourceRunId?: string }> {
+      const row = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const current = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { planId: true, icpId: true } });
+        const sourceId = args.resumeRunId ?? args.runId;
+        const source = await tx.discoveryRun.findUnique({ where: { id: sourceId }, select: { stats: true, status: true, planId: true, icpId: true } });
+        if (!current || !source) throw new Error('CONTACT_RESUME_RUN_NOT_FOUND');
+        if (args.resumeRunId && (source.status !== 'PARTIAL' || source.planId !== current.planId || source.icpId !== current.icpId)) {
+          throw new Error('CONTACT_RESUME_RUN_SCOPE_MISMATCH');
+        }
+        return { sourceId, source };
+      });
+      const stats = row.source.stats;
+      if (!stats || typeof stats !== 'object' || Array.isArray(stats)) {
+        if (args.resumeRunId) throw new Error('CONTACT_RESUME_STATE_MISSING');
+        return { snapshotAt: new Date().toISOString() };
+      }
+      const continuation = (stats as Record<string, unknown>).wave2ContactContinuation;
+      if (!continuation || typeof continuation !== 'object' || Array.isArray(continuation)) {
+        if (args.resumeRunId) throw new Error('CONTACT_RESUME_STATE_MISSING');
+        return { snapshotAt: new Date().toISOString() };
+      }
+      const cursor = (continuation as Record<string, unknown>).cursor;
+      const snapshotAt = (continuation as Record<string, unknown>).snapshotAt;
+      const candidateHash = (continuation as Record<string, unknown>).candidateHash;
+      if (typeof cursor !== 'string' || !/^\d+$/u.test(cursor) || typeof snapshotAt !== 'string' || typeof candidateHash !== 'string') {
+        if (args.resumeRunId) throw new Error('CONTACT_RESUME_STATE_INVALID');
+        return { snapshotAt: new Date().toISOString() };
+      }
+      return { cursor, snapshotAt, candidateHash, sourceRunId: row.sourceId };
+    },
+
+    async persistContactContinuation(args: {
+      workspaceId: string;
+      runId: string;
+      cursor: string | null;
+      snapshotAt: string;
+      candidateHash: string;
+    }): Promise<void> {
+      await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const row = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
+        const stats = row?.stats && typeof row.stats === 'object' && !Array.isArray(row.stats)
+          ? { ...(row.stats as Record<string, unknown>) }
+          : {};
+        if (args.cursor === null) delete stats.wave2ContactContinuation;
+        else stats.wave2ContactContinuation = {
+          cursor: args.cursor,
+          snapshotAt: args.snapshotAt,
+          candidateHash: args.candidateHash,
+          updatedAt: new Date().toISOString(),
+        };
+        await tx.discoveryRun.update({
+          where: { id: args.runId },
+          data: { stats: stats as Prisma.InputJsonValue },
+        });
+      });
     },
 
     async registerWatchesForRun(args: DiscoveryActivityInput & {

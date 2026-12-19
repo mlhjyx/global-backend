@@ -127,7 +127,12 @@ function projectPageWithinQuotedSlots(slot: number | undefined): boolean {
   return slot !== undefined && Number.isInteger(slot) && slot >= 0 && slot < MAX_DISCOVERY_PROFILE_COMPANIES;
 }
 
-const DEEP_JOB_CAP = 500;
+/**
+ * Deep jobs are fetched in pages.  This is an activity/query batch size, not a
+ * business delivery ceiling.  The workflow asks for another page until the
+ * persisted candidate set is exhausted when the controlled uncapped mode is on.
+ */
+const DEEP_JOB_PAGE_SIZE = 500;
 
 /**
  * 单公司活动（profile/signals）的失败边界：账本/预算/回执类失败必须上抛——同一 operation
@@ -188,20 +193,40 @@ export function createRun2PipelineActivities(deps: {
       await runAllowsExternal(tx, workspaceId, runId) && companyMayUseExternalProcessing(tx, workspaceId, companyId));
 
   const activities = {
-    /** 深挖目标：match 先于 weak 分配已有补证名额，同级稳定排序；上限仍为 500（Q8）。 */
-    async listDeepTargets(args: { workspaceId: string; runId: string }): Promise<{ companyIds: string[] }> {
+    /**
+     * 深挖目标分页。500 是数据库读取批次大小，不是业务上限。cursor 是
+     * 同一 run 不变结果集上的非负 offset，避免把 UUID 主键误当作排序游标。
+     */
+    async listDeepTargets(args: {
+      workspaceId: string;
+      runId: string;
+      cursor?: string;
+      limit?: number;
+    }): Promise<{ companyIds: string[]; nextCursor?: string }> {
+      const take = Math.max(1, Math.min(Math.trunc(args.limit ?? DEEP_JOB_PAGE_SIZE), DEEP_JOB_PAGE_SIZE));
       const jobs = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         tx.discoveryCompanyJob.findMany({
           where: {
             runId: args.runId,
             verdictQuick: { in: ['match', 'weak'] },
           },
-          orderBy: [{ verdictQuick: 'asc' }, { createdAt: 'asc' }, { canonicalCompanyId: 'asc' }],
-          take: DEEP_JOB_CAP,
-          select: { canonicalCompanyId: true },
+          orderBy: [
+            { verdictQuick: 'asc' },
+            { createdAt: 'asc' },
+            { canonicalCompanyId: 'asc' },
+            { id: 'asc' },
+          ],
+          ...(args.cursor ? { skip: Number.parseInt(args.cursor, 10) } : {}),
+          take,
+          select: { id: true, canonicalCompanyId: true },
         }),
       );
-      return { companyIds: [...new Set(jobs.map((job) => job.canonicalCompanyId))] };
+      return {
+        companyIds: [...new Set(jobs.map((job) => job.canonicalCompanyId))],
+        ...(jobs.length === take
+          ? { nextCursor: String((args.cursor ? Number.parseInt(args.cursor, 10) : 0) + jobs.length) }
+          : {}),
+      };
     },
 
     /** 深挖完成度汇总（finalize 用）：done / failed / skipped / 仍在途。 */
