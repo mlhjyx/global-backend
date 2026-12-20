@@ -5,6 +5,7 @@ import { STATELESS_TASK_HARD_LIMITS } from './task-limits';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_KEY_LENGTH = 200;
+const L1_RUN_GRANT_TOKEN = Symbol('streaming-l1-run-grant');
 
 export function isScopeUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
@@ -16,6 +17,11 @@ export interface TaskCallScope {
   readonly maxToolCalls?: number;
   readonly maxModelCalls?: number;
   readonly maxOperations?: number;
+  /** An explicit run-wide grant used only by bounded streaming L1. */
+  readonly maxGlobalToolCalls?: number;
+  readonly maxGlobalModelCalls?: number;
+  readonly maxGlobalOperations?: number;
+  readonly l1RunGrantToken?: typeof L1_RUN_GRANT_TOKEN;
 }
 
 const taskCallScopeStorage = new AsyncLocalStorage<TaskCallScope>();
@@ -98,6 +104,11 @@ export function withTaskCallScope<T>(
     throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
   }
   assertBoundedPrintable('accountKey', scope.accountKey);
+  const hasRunGrant = scope.maxGlobalToolCalls !== undefined ||
+    scope.maxGlobalModelCalls !== undefined || scope.maxGlobalOperations !== undefined;
+  if (hasRunGrant && scope.l1RunGrantToken !== L1_RUN_GRANT_TOKEN) {
+    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
+  }
   const frozenScope: TaskCallScope = Object.freeze({
     workspaceId: scope.workspaceId,
     accountKey: scope.accountKey,
@@ -125,6 +136,33 @@ export function withTaskCallScope<T>(
             'maxOperations',
             scope.maxOperations,
             STATELESS_TASK_HARD_LIMITS.maxOperationsPerAccount,
+          ),
+        }
+      : {}),
+    ...(scope.maxGlobalToolCalls !== undefined
+      ? {
+          maxGlobalToolCalls: assertBoundedScopeLimit(
+            'maxGlobalToolCalls',
+            scope.maxGlobalToolCalls,
+            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunToolCalls,
+          ),
+        }
+      : {}),
+    ...(scope.maxGlobalModelCalls !== undefined
+      ? {
+          maxGlobalModelCalls: assertBoundedScopeLimit(
+            'maxGlobalModelCalls',
+            scope.maxGlobalModelCalls,
+            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
+          ),
+        }
+      : {}),
+    ...(scope.maxGlobalOperations !== undefined
+      ? {
+          maxGlobalOperations: assertBoundedScopeLimit(
+            'maxGlobalOperations',
+            scope.maxGlobalOperations,
+            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunOperations,
           ),
         }
       : {}),
@@ -193,10 +231,33 @@ export function withStreamingL2CompanyScope<T>(
 }
 
 export function withStreamingL1CompanyScope<T>(
-  scope: { readonly workspaceId: string; readonly runId: string; readonly companyId: string },
+  scope: {
+    readonly workspaceId: string;
+    readonly runId: string;
+    readonly companyId: string;
+    readonly candidateCount: number;
+  },
   fn: () => Promise<T>,
 ): Promise<T> {
   const companyScope = buildStreamingL1CompanyScope(scope);
+  const candidateCount = scope.candidateCount;
+  if (!Number.isSafeInteger(candidateCount) || candidateCount < 1) {
+    throw new RangeError('candidateCount must be a positive safe integer');
+  }
+  const runGrant = {
+    maxGlobalToolCalls: Math.min(
+      STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunToolCalls,
+      candidateCount * STATELESS_TASK_HARD_LIMITS.maxStreamingL1ToolCallsPerCompany,
+    ),
+    maxGlobalModelCalls: Math.min(
+      STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
+      candidateCount * STATELESS_TASK_HARD_LIMITS.maxStreamingL1ModelCallsPerCompany,
+    ),
+    maxGlobalOperations: Math.min(
+      STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunOperations,
+      candidateCount * STATELESS_TASK_HARD_LIMITS.maxStreamingL1OperationsPerCompany,
+    ),
+  } as const;
   const active = getActiveTaskCallScope();
   if (
     active &&
@@ -205,5 +266,5 @@ export function withStreamingL1CompanyScope<T>(
   ) {
     return fn();
   }
-  return withTaskCallScope(companyScope, fn);
+  return withTaskCallScope({ ...companyScope, ...runGrant, l1RunGrantToken: L1_RUN_GRANT_TOKEN }, fn);
 }
