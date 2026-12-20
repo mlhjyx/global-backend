@@ -1292,6 +1292,16 @@ export async function processStreamingL1MicroBatchHelper(
         () => fitCompany(prep),
       );
     } catch (error) {
+      if (error instanceof TechnicalTaskLimitExceededError) {
+        failedCount++;
+        const code = error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED' :
+          error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT';
+        await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+          where: { runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null },
+          data: { stage: 'skipped', lastErrorCode: code, finishedAt: new Date() },
+        }));
+        return;
+      }
       stopOnControlError(error);
       throw error;
     }
