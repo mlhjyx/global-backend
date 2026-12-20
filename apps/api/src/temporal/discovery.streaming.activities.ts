@@ -82,6 +82,8 @@ import {
 } from './streaming-contact-enrichment';
 import { verifyDirectlyScrapedCompanyEmails } from './streaming-scraped-email-verification';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
+import { withStreamingL1CompanyScope } from '../execution-limits/task-call-scope';
+import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import {
   detectImportedBuyerInTx,
   persistStreamingExtractionFacts,
@@ -494,6 +496,7 @@ export function createStreamingDiscoveryActivities(deps: {
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
           const company = await tx.canonicalCompany.findUnique({ where: { id: companyId } });
           const icp = await loadRunIcp(tx, args);
+          const runMeta = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
           const isImportedBuyer = company
             ? await detectImportedBuyerInTx(tx, companyId, company.attributes)
             : false;
@@ -501,7 +504,13 @@ export function createStreamingDiscoveryActivities(deps: {
             where: { runId: args.runId, canonicalCompanyId: companyId },
             data: { stage: 'profiling', startedAt: new Date() },
           });
-          return { allowed, company, icp, isImportedBuyer };
+          return {
+            allowed,
+            company,
+            icp,
+            isImportedBuyer,
+            candidateCount: readL0AdmissionSnapshot(runMeta?.stats)?.companyIds.length ?? 1,
+          };
         });
 
         if (!loaded) return skipped();
@@ -526,7 +535,14 @@ export function createStreamingDiscoveryActivities(deps: {
           Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 5_000 ? rawTimeoutMs : 90_000;
         const cancellation = Context.current().cancellationSignal;
         const stages = new L1Stages(l1CompanyTimeoutMs, cancellation);
-        const evaluate = async () => {
+        const evaluate = () => withStreamingL1CompanyScope(
+          {
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            companyId,
+            candidateCount: loaded.candidateCount,
+          },
+          async () => {
           const { name, targetMarkets, exclusions, companyAttributes } = loaded.icp!;
           const icp = { name, targetMarkets, exclusions, companyAttributes };
           const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
@@ -692,16 +708,25 @@ export function createStreamingDiscoveryActivities(deps: {
             locationEvidence,
             fit: resolvedExtraction.evidenceLimit ? limitWebsiteFit(fit, resolvedExtraction.evidenceLimit) : fit,
           };
-        };
+          },
+        );
         const raced = await evaluate().catch(async (error: unknown) => {
           const unavailable = error instanceof SearxngLookupUnavailable;
-          if (!(error instanceof L1StageTimeout) && !unavailable) throw error;
+          const technicalLimit = error instanceof TechnicalTaskLimitExceededError;
+          if (!(error instanceof L1StageTimeout) && !unavailable && !technicalLimit) throw error;
           throwIfActivityCancelled();
           await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
             await tx.discoveryCompanyJob.updateMany({
               where: { runId: args.runId, canonicalCompanyId: companyId, verdictDeep: null },
-              data: { stage: unavailable ? 'failed' : 'skipped',
-                lastErrorCode: unavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE : 'L1_TIMEOUT', finishedAt: new Date() },
+              data: {
+                stage: unavailable ? 'failed' : 'skipped',
+                lastErrorCode: unavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE
+                  : technicalLimit
+                    ? error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED'
+                      : error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT'
+                    : 'L1_TIMEOUT',
+                finishedAt: new Date(),
+              },
             });
           });
           return null;

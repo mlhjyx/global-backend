@@ -33,6 +33,13 @@ export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
   maxStreamingL2ToolCallsPerCompany: 300,
   maxStreamingL2ModelCallsPerCompany: 100,
   maxStreamingL2OperationsPerCompany: 500,
+  /** Per-company L1 fit safety valves. These prevent a large candidate set
+   * from exhausting the run-wide counter while keeping each company bounded. */
+  maxStreamingL1ToolCallsPerCompany: 40,
+  maxStreamingL1ModelCallsPerCompany: 20,
+  /** Absolute ceilings for the explicit streaming-L1 run grant. */
+  maxStreamingL1RunToolCalls: 100_000,
+  maxStreamingL1RunModelCalls: 50_000,
 } as const);
 
 export class TechnicalTaskLimitExceededError extends Error {
@@ -82,6 +89,7 @@ export function assertTaskCallLimit(
   kind: 'tool' | 'model',
   observedCount: number,
   maximum?: number,
+  limitName = `${kind}.callsPerTask`,
 ): void {
   const limit =
     maximum ??
@@ -90,7 +98,7 @@ export function assertTaskCallLimit(
       : STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask);
   if (observedCount > limit) {
     throw new TechnicalTaskLimitExceededError(
-      `${kind}.callsPerTask`,
+      limitName,
       observedCount,
       limit,
     );

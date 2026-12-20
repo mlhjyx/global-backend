@@ -65,6 +65,9 @@ import {
   type StreamingRunProgressSnapshot,
 } from '../discovery/streaming/streaming-progress';
 import type { StreamingL1CompanyResult } from './discovery.streaming.activities';
+import { readL0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
+import { withStreamingL1CompanyScope } from '../execution-limits/task-call-scope';
+import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 
 export const DEFAULT_L1_EXTRACT_TIMEOUT_MS = 60_000;
 export const DEFAULT_L1_FETCH_CONCURRENCY = 8;
@@ -628,7 +631,7 @@ export async function processStreamingL1MicroBatchHelper(
     : ['RUNNING'];
 
   const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, icpId: true } });
+    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, icpId: true, stats: true } });
     if (!run || run.icpId !== args.icpId || !allowedRunStatuses.some(status => status === run.status)) return null;
     const companyIds = await registryJobTargets(tx, args.runId, args.companyIds);
     const icp = await loadRunIcp(tx, args);
@@ -722,7 +725,14 @@ export async function processStreamingL1MicroBatchHelper(
         runDomains.set(root, hosts);
       }
     }
-    return { icp, allowedEntries, runNames, runDomains, previous: [...previous.values()] };
+    return {
+      icp,
+      allowedEntries,
+      runNames,
+      runDomains,
+      previous: [...previous.values()],
+      candidateCount: readL0AdmissionSnapshot(run.stats)?.companyIds.length ?? companyIds.length,
+    };
   });
 
   if (!loaded) return { results: [], failedCount: 0, cacheHits: 0, escalatedCount: 0 };
@@ -1253,6 +1263,20 @@ export async function processStreamingL1MicroBatchHelper(
         return;
       }
       const timedOut = error instanceof L1StageTimeout;
+      const technicalLimit = error instanceof TechnicalTaskLimitExceededError;
+      if (technicalLimit) {
+        failedCount++;
+        const code = error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED' :
+          error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT';
+        await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+          const targets = await registryJobTargets(tx, args.runId, [company.id]);
+          await tx.discoveryCompanyJob.updateMany({
+            where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
+            data: { stage: 'skipped', lastErrorCode: code, finishedAt: new Date() },
+          });
+        });
+        return;
+      }
       if (!timedOut && isExecutionControlError(error)) {
         stopSending.abort(error);
         throw error;
@@ -1278,13 +1302,33 @@ export async function processStreamingL1MicroBatchHelper(
         () => fitCompany(prep),
       );
     } catch (error) {
+      if (error instanceof TechnicalTaskLimitExceededError) {
+        failedCount++;
+        const code = error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED' :
+          error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT';
+        await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+          where: { runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null },
+          data: { stage: 'skipped', lastErrorCode: code, finishedAt: new Date() },
+        }));
+        return;
+      }
       stopOnControlError(error);
       throw error;
     }
   };
   const settled = await Promise.allSettled(loaded.allowedEntries.map(entry =>
-    withAcquisitionTarget({ companyId: entry.company.id, domain: observationDomain(entry.company.domain) },
-      () => processCompany(entry)),
+    withStreamingL1CompanyScope(
+      {
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        companyId: entry.company.id,
+        candidateCount: loaded.candidateCount,
+      },
+      () => withAcquisitionTarget(
+        { companyId: entry.company.id, domain: observationDomain(entry.company.domain) },
+        () => processCompany(entry),
+      ),
+    ),
   ));
   await writeChain;
   deps.throwIfCancelled();
