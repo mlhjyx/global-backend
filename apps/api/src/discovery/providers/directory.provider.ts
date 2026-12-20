@@ -14,6 +14,7 @@ import {
   bindDirectoryCard,
   DIRECTORY_LISTING_MODEL_VERIFIED_PARSER_VERSION,
   directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardPageGate, directoryCardSegments,
+  DIRECTORY_CARD_SEGMENT_SIZE,
   directoryMemberContactAddressEnabled, directoryMemberModelFallbackEnabled,
   directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardEvidence, type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
@@ -2350,11 +2351,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     finalizeSchemeBCardCountries(verifiedListing.cards);
 
-    receiptCards?.set(receipt, verifiedListing.cards);
     const stablePage = stableSourcePageUrl(admittedPageUrl);
     if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
     receipt.extractionMethod = 'model';
-    receipt.listingProjection = projectDirectoryListing(verifiedListing, 'model');
 
     const allRejections = [
       ...chunkRejections,
@@ -2379,6 +2378,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     receipt.extractedCount = totalCards;
 
     if (totalCards === 0) {
+      receiptCards?.set(receipt, []);
+      receipt.listingProjection = projectDirectoryListing({ ...verifiedListing, cards: [] }, 'model');
       receipt.rejectedCount = 0;
       receipt.selectedCount = 0;
       receipt.outcome = anyChunkIsDirectory ? 'extraction_empty' : 'not_directory';
@@ -2456,6 +2457,48 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
 
+    // Scheme B can inspect more than the database projection cap. Split selected
+    // cards into receipts so every model cardTrace has a bounded projection that
+    // contains its own cardKey/cardDigest/pageDigest for the SQL ACK binding.
+    const selectedSegments: Array<{ members: typeof selectedMembers; receipt: DirectoryPageReceipt }> = [];
+    for (let offset = 0; offset < selectedMembers.length; offset += DIRECTORY_CARD_SEGMENT_SIZE) {
+      const members = selectedMembers.slice(offset, offset + DIRECTORY_CARD_SEGMENT_SIZE);
+      let segmentReceipt = receipt;
+      if (offset > 0) {
+        segmentReceipt = recordAttempt(sourceUrl, reviewedEntry);
+        Object.assign(segmentReceipt, {
+          fetch: receipt.fetch,
+          robots: receipt.robots,
+          canonicalUrl: receipt.canonicalUrl,
+          canonicalPageKey: receipt.canonicalPageKey,
+          textLength: receipt.textLength,
+          cardGate: receipt.cardGate,
+        extractionMethod: receipt.extractionMethod,
+        sourcePageSha256: receipt.sourcePageSha256,
+        modelFallbackReason: receipt.modelFallbackReason,
+        degradedFrom: receipt.degradedFrom,
+        modelVerification: receipt.modelVerification,
+        });
+      }
+      segmentReceipt.memberRange = {
+        sourcePageOrdinal: receipt.ordinal,
+        first: offset + 1,
+        last: offset + members.length,
+      };
+      segmentReceipt.selectedCount = members.length;
+      segmentReceipt.outcome = 'returned';
+      segmentReceipt.listingProjection = projectDirectoryListing({
+        ...verifiedListing,
+        cards: members.map(member => member.card),
+      }, 'model');
+      receiptCards?.set(segmentReceipt, members.map(member => member.card));
+      selectedSegments.push({ members, receipt: segmentReceipt });
+    }
+    const receiptByCardKey = new Map<string, DirectoryPageReceipt>();
+    for (const segment of selectedSegments) {
+      for (const member of segment.members) receiptByCardKey.set(member.card.key, segment.receipt);
+    }
+
     for (const company of selectedMembers) {
       const mapped = mapDirectoryCardToRecord({
         company,
@@ -2471,10 +2514,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         collector: {
           receipt: company.collector,
           directoryPilot: pilotMembers.has(company),
-          pageReceipt: receipt,
+          pageReceipt: receiptByCardKey.get(company.card.key) ?? receipt,
           cardTrace: {
             method: 'model',
-            pageOrdinal: receipt.ordinal,
+            pageOrdinal: receiptByCardKey.get(company.card.key)?.ordinal ?? receipt.ordinal,
             card: company.card,
           },
         },
