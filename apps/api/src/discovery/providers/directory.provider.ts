@@ -2354,7 +2354,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const stablePage = stableSourcePageUrl(admittedPageUrl);
     if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
     receipt.extractionMethod = 'model';
-    receipt.listingProjection = projectDirectoryListing(verifiedListing, 'model');
 
     const allRejections = [
       ...chunkRejections,
@@ -2379,6 +2378,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     receipt.extractedCount = totalCards;
 
     if (totalCards === 0) {
+      receipt.listingProjection = projectDirectoryListing({ ...verifiedListing, cards: [] }, 'model');
       receipt.rejectedCount = 0;
       receipt.selectedCount = 0;
       receipt.outcome = anyChunkIsDirectory ? 'extraction_empty' : 'not_directory';
@@ -2455,6 +2455,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         });
       }
     }
+
+    // Scheme B can inspect more than the database projection cap. Only selected
+    // cards receive card traces and directory evidence, so persist exactly that
+    // bounded set on the receipt while retaining the full verified listing in
+    // memory for selection, coverage, and detail extraction.
+    receipt.listingProjection = projectDirectoryListing({
+      ...verifiedListing,
+      cards: selectedMembers.map(member => member.card),
+    }, 'model');
 
     for (const company of selectedMembers) {
       const mapped = mapDirectoryCardToRecord({

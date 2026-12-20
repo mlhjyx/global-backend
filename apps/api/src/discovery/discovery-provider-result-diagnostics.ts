@@ -4,9 +4,12 @@ import { canonicalDomain } from './canonical-domain';
 import type { DiscoveryProviderResultItem, DiscoveryResult } from './provider-contract';
 import { isProviderCompanyName } from './raw-source-provider-normalizer';
 import { MAX_DIRECTORY_PAGE_ATTEMPTS, type DirectoryPageReceipt } from './directory-page-receipts';
+import { DIRECTORY_CARD_SEGMENT_SIZE } from './directory-card-evidence';
 import type { PreparedRawSourceRow } from './raw-source-ingestion';
 import type { DirectoryCardTrace } from './directory-card-evidence';
 import { CH_COMPANY_SEARCH_URL } from '../adapters/companies-house';
+
+const MAX_DIRECTORY_PAGE_CARD_REJECTIONS = 256;
 
 const DAY_MS = 86_400_000;
 const MAX_CAPTURE_ITEMS = 2000;
@@ -236,13 +239,33 @@ export async function writeDirectoryPageAttempts(
       receipt.url ? Math.max(1, retentionDaysFor(receipt.url) ?? 1) : 1,
       receipt.canonicalUrl ? Math.max(1, retentionDaysFor(receipt.canonicalUrl) ?? 1) : 14,
     ) * DAY_MS);
+    const projectionTruncated = Boolean(listingProjection && listingProjection.cards.length > DIRECTORY_CARD_SEGMENT_SIZE);
+    // The normal card-evidence path segments a response before it reaches this writer.
+    // An oversized projection here is the legacy page-receipt path. Do not persist a
+    // partial card list that could hide a tail card from later diagnostics. Keep a
+    // bounded marker instead and leave the full in-memory listing available to the
+    // provider's result/ACK path.
+    const boundedProjection = listingProjection && !projectionTruncated ? listingProjection : undefined;
+    const rejectionsTruncated = Boolean(cardRejections && cardRejections.length > MAX_DIRECTORY_PAGE_CARD_REJECTIONS);
+    const boundedCardRejections = cardRejections?.slice(0, MAX_DIRECTORY_PAGE_CARD_REJECTIONS);
     return {
       ...scope,
       pageOrdinal: ordinal,
       capturedAt,
       expiresAt,
-      ...(listingProjection || cardRejections?.length ? {
-        evidence: { ...(listingProjection ? { projection: { ...listingProjection } } : {}), ...(cardRejections?.length ? { cardRejections } : {}) },
+      ...(boundedProjection || boundedCardRejections?.length ? {
+        evidence: {
+          ...(boundedProjection ? { projection: boundedProjection as unknown as Prisma.InputJsonObject } : {}),
+          ...(projectionTruncated ? {
+            projectionTruncated: {
+              pageDigest: listingProjection!.pageDigest,
+              cardCount: listingProjection!.cards.length,
+              segmentSize: DIRECTORY_CARD_SEGMENT_SIZE,
+            },
+          } : {}),
+          ...(boundedCardRejections?.length ? { cardRejections: boundedCardRejections } : {}),
+          ...(rejectionsTruncated ? { cardRejectionsTruncated: true } : {}),
+        },
       } : {}),
       receipt: { version: 1, ...receipt, raw: dispositions === undefined ? null : counts },
     };
