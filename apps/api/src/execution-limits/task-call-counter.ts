@@ -2,13 +2,17 @@ import { getActiveTaskCallScope, resolveTaskCounter } from './task-call-scope';
 import { assertTaskCallLimit, STATELESS_TASK_HARD_LIMITS, TechnicalTaskLimitExceededError } from './task-limits';
 
 // Keep enough room for concurrent full discovery runs while retaining both
-// run-wide and per-company keys.
+// run-wide and per-company keys. A full map fails closed instead of evicting an
+// active key and resetting its safety counter.
 const MAX_TRACKED_ACCOUNTS = 131_072;
 
 function saveCount(counts: Map<string, number>, key: string, next: number): void {
   if (!counts.has(key) && counts.size >= MAX_TRACKED_ACCOUNTS) {
-    const oldest = counts.keys().next().value;
-    if (oldest !== undefined) counts.delete(oldest);
+    throw new TechnicalTaskLimitExceededError(
+      'task.counter.trackedAccounts',
+      counts.size + 1,
+      MAX_TRACKED_ACCOUNTS,
+    );
   }
   counts.set(key, next);
 }

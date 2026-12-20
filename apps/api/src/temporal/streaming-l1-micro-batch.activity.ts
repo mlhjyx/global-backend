@@ -1264,6 +1264,19 @@ export async function processStreamingL1MicroBatchHelper(
       }
       const timedOut = error instanceof L1StageTimeout;
       const technicalLimit = error instanceof TechnicalTaskLimitExceededError;
+      if (technicalLimit) {
+        failedCount++;
+        const code = error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED' :
+          error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT';
+        await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+          const targets = await registryJobTargets(tx, args.runId, [company.id]);
+          await tx.discoveryCompanyJob.updateMany({
+            where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
+            data: { stage: 'skipped', lastErrorCode: code, finishedAt: new Date() },
+          });
+        });
+        return;
+      }
       if (!timedOut && isExecutionControlError(error)) {
         stopSending.abort(error);
         throw error;
@@ -1271,15 +1284,12 @@ export async function processStreamingL1MicroBatchHelper(
       deps.throwIfCancelled();
       if (!timedOut) failedCount++;
       const code = timedOut ? 'L1_TIMEOUT'
-        : technicalLimit
-          ? error.limitName.endsWith('.l1RunGrant') ? 'L1_RUN_GRANT_EXHAUSTED' :
-            error.limitName.endsWith('.global') ? 'L1_RUN_GLOBAL_LIMIT' : 'L1_TECHNICAL_LIMIT'
-          : error instanceof SearxngLookupUnavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE : 'L1_EXTRACTION_FAILED';
+        : error instanceof SearxngLookupUnavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE : 'L1_EXTRACTION_FAILED';
       await deps.prisma.withWorkspace(args.workspaceId, async tx => {
         const targets = await registryJobTargets(tx, args.runId, [company.id]);
         await tx.discoveryCompanyJob.updateMany({
           where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
-          data: { stage: timedOut || technicalLimit ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
+          data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
         });
       });
       return;
