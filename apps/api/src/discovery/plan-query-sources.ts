@@ -355,11 +355,13 @@ function hasOpenStreetMapTags(filters: unknown): boolean {
   const record = filtersRecord(filters);
   const explicit = record._osmTags;
   if (Array.isArray(explicit) && explicit.length > 0) return true;
-  if (productSearchAnchors({ filters: record }).length > 0) return true;
-  for (const value of [record.industry, record.sub_industry]) {
-    if (typeof value === 'string' && lookupIndustryOsmTags(value)) return true;
-  }
-  return false;
+  const terms = [
+    ...productSearchAnchors({ filters: record }),
+    ...[record.industry, record.sub_industry].filter(
+      (value): value is string => typeof value === 'string',
+    ),
+  ];
+  return terms.some((term) => Boolean(lookupIndustryOsmTags(term)));
 }
 
 function isInvalidOpenStreetMapQuery(query: PlanQueryRouting): boolean {
