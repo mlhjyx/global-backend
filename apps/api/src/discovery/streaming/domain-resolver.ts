@@ -31,6 +31,10 @@ import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rat
 import type { HttpFirstCachePort } from '../../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import {
+  invokeSearxngWithBrokerFallback,
+  isSearxngFallbackEnabled,
+} from '../../adapters/searxng-fallback';
+import {
   DomainLookupTimer,
   L1_DOMAIN_LOOKUP_TIMEOUT,
   type DomainLookupOutcome,
@@ -97,7 +101,16 @@ const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
 const HOMEPAGE_PATH_RE =
   /^\/(?:(?:en|de|fr|it|es|nl|pt|tr|zh|ja|ko|pl|cs|sv|da|no|ar|vi|th|ms)(?:-[a-z]{2})?\/?)?$/iu;
 
-export type MissingDomainResolutionSource = 'existing' | 'verified_resolution' | 'attributes' | 'searxng' | 'conflict' | 'blocked' | 'none';
+export type MissingDomainResolutionSource =
+  | 'existing'
+  | 'verified_resolution'
+  | 'attributes'
+  | 'searxng'
+  | 'serper'
+  | 'exa'
+  | 'conflict'
+  | 'blocked'
+  | 'none';
 
 // A queued write may outlive both the run and the original domain binding.
 export async function canShareDomainEvidence(
@@ -349,6 +362,64 @@ export function buildDomainLookupQuery(companyName: string, country?: string | n
   return [`"${cleanName}"`, location, hints.countryLookupHint, 'official website'].filter(Boolean).join(' ');
 }
 
+/**
+ * Return a conservative second lookup name with trailing corporate suffixes removed.
+ *
+ * The first query deliberately keeps the source name unchanged. This variant only
+ * exists to recover recall for registries that append a legal suffix to every name
+ * while the public website uses the trading name. Tokens are removed from the end
+ * one at a time and only when the active market pack marks them as legal suffixes.
+ */
+export function stripTrailingLegalSuffixes(
+  companyName: string,
+  country?: string | null,
+): string {
+  const hints = resolvePackHints({ country });
+  let value = companyName.replace(/["<>]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  let previous = '';
+  while (value && value !== previous) {
+    previous = value;
+    const match = /(?:^|\s)([^\s]+)\s*$/u.exec(value);
+    const last = match?.[1] ?? '';
+    const token = tokenizeNormalized(last)[0] ?? '';
+    const compactToken = last
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/gu, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u3400-\u9fff]/gu, '');
+    if (
+      (!token || !hints.legalSuffixTokens.has(token)) &&
+      (!compactToken || !hints.legalSuffixTokens.has(compactToken))
+    ) break;
+    value = value.slice(0, match!.index).replace(/[\s,;:/-]+$/gu, '').trim();
+  }
+  return value;
+}
+
+/** Build the bounded query sequence used by missing-domain resolution. */
+export function buildDomainLookupQueries(
+  companyName: string,
+  country?: string | null,
+  region?: string | null,
+  verifyProposedDomain = false,
+): string[] {
+  const searchName = verifyProposedDomain
+    ? stripTrailingLegalSuffixes(companyName, country)
+    : companyName;
+  const first = buildDomainLookupQuery(
+    searchName,
+    country,
+    verifyProposedDomain ? region : undefined,
+  );
+  const firstQuery = verifyProposedDomain ? first.replace(/\s+official website$/u, '') : first;
+  if (verifyProposedDomain) return firstQuery ? [firstQuery] : [];
+
+  const compactName = stripTrailingLegalSuffixes(companyName, country);
+  if (!compactName || compactName === companyName.trim()) return firstQuery ? [firstQuery] : [];
+  const second = buildDomainLookupQuery(compactName, country, region);
+  return [...new Set([firstQuery, second].filter(Boolean))];
+}
+
 function rankBonusForIndex(index: number): number {
   if (index === 0) return 5;
   if (index === 1) return 4;
@@ -532,101 +603,139 @@ export async function resolveMissingCompanyDomain(input: {
   const attrs = isPlainRecord(input.company.attributes) ? input.company.attributes : {};
   const region = input.company.region ?? (typeof attrs.listing_location === 'string' && isContactFreeText(attrs.listing_location)
     ? attrs.listing_location : undefined);
-  // Registry search is a recall step. Trading sites often omit the legal suffix
-  // and words like "official website"; the fetch/registry check provides proof.
-  const searchName = input.verifyProposedDomain
-    ? input.company.name.replace(/\s+(?:ltd\.?|limited|llp|plc)$/iu, '').trim()
-    : input.company.name;
-  const standardQuery = buildDomainLookupQuery(searchName, input.company.country, input.verifyProposedDomain ? region : undefined);
-  const query = input.verifyProposedDomain ? standardQuery.replace(/\s+official website$/u, '') : standardQuery;
-  if (!query) return { domain: null, source: 'none' };
+  // Registry search is a recall step. Keep the original query as the first vote,
+  // then issue at most one normalized variant for legal-name suffixes. The fetch
+  // and registry checks below remain the proof step for any selected candidate.
+  const queries = buildDomainLookupQueries(
+    input.company.name,
+    input.company.country,
+    region,
+    input.verifyProposedDomain,
+  );
+  if (queries.length === 0) return { domain: null, source: 'none' };
   if (input.authorizeExternalAction && !(await input.authorizeExternalAction())) {
     return { domain: null, source: 'blocked' };
   }
 
   const market = searchMarketForCountry(input.company.country, region);
-  let results: SearchResultCandidate[] = [];
-  let retryTimeoutLimitSec: number | undefined;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const response = await input.broker.invoke<
-        { q: string; categories?: string[]; timeoutLimitSec?: number; market?: SearchMarket },
-        { results?: SearchResultCandidate[] }
-      >(
-        'searxng.search',
-        {
-          q: query,
-          ...(market && { market }),
-          categories: ['general'],
-          ...(attempt > 0 && retryTimeoutLimitSec !== undefined
-            ? { timeoutLimitSec: retryTimeoutLimitSec }
-            : {}),
-        },
-        {
-          workspaceId: input.workspaceId,
-          signal: input.signal,
-          taskContractId: 'discovery.extract_company',
-          correlationId: `${input.runId}:${input.companyId}:l05-domain${attempt > 0 ? ':retry1' : ''}`,
-          purpose: ['discovery'],
-          rateLimitPriority: 'domain_lookup',
-          runId: input.runId,
-          ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
-          ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
-        },
-      );
-      results = Array.isArray(response.data?.results) ? response.data.results : [];
-      break;
-    } catch (error) {
-      if (shouldRethrowBrokerError(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (error instanceof SearxngLookupUnavailable) {
-        if (error.kind === 'unavailable') {
-          if (input.verifyProposedDomain) throw error;
-          return { domain: null, source: 'none' };
+  let paidFallbackAttempted = false;
+  for (let queryIndex = 0; queryIndex < queries.length; queryIndex += 1) {
+    const query = queries[queryIndex]!;
+    let results: SearchResultCandidate[] = [];
+    let resultSource: MissingDomainResolutionSource = 'searxng';
+    let retryTimeoutLimitSec: number | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const response = await input.broker.invoke<
+          { q: string; categories?: string[]; timeoutLimitSec?: number; market?: SearchMarket },
+          { results?: SearchResultCandidate[] }
+        >(
+          'searxng.search',
+          {
+            q: query,
+            ...(market && { market }),
+            categories: ['general'],
+            ...(attempt > 0 && retryTimeoutLimitSec !== undefined
+              ? { timeoutLimitSec: retryTimeoutLimitSec }
+              : {}),
+          },
+          {
+            workspaceId: input.workspaceId,
+            signal: input.signal,
+            taskContractId: 'discovery.extract_company',
+            correlationId: `${input.runId}:${input.companyId}:l05-domain:q${queryIndex}:a${attempt}`,
+            purpose: ['discovery'],
+            rateLimitPriority: 'domain_lookup',
+            runId: input.runId,
+            ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
+            ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
+          },
+        );
+        results = Array.isArray(response.data?.results) ? response.data.results : [];
+        break;
+      } catch (error) {
+        if (shouldRethrowBrokerError(error)) throw error;
+        input.signal?.throwIfAborted();
+        if (error instanceof SearxngLookupUnavailable) {
+          const canUseApprovedFallback =
+            !paidFallbackAttempted &&
+            !input.verifyProposedDomain &&
+            isSearxngFallbackEnabled();
+          if (canUseApprovedFallback && (error.kind === 'unavailable' || error.kind === 'suspended')) {
+            paidFallbackAttempted = true;
+            try {
+              const fallback = await invokeSearxngWithBrokerFallback(
+                input.broker,
+                { q: query, ...(market && { market }), categories: ['general'] },
+                {
+                  workspaceId: input.workspaceId,
+                  signal: input.signal,
+                  taskContractId: 'discovery.extract_company',
+                  correlationId: `${input.runId}:${input.companyId}:l05-domain:q${queryIndex}:fallback`,
+                  purpose: ['discovery'],
+                  rateLimitPriority: 'domain_lookup',
+                  runId: input.runId,
+                  ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
+                  ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
+                },
+              );
+              results = fallback.results.map((item) => ({ url: item.url, title: item.title }));
+              resultSource = fallback.provider;
+              break;
+            } catch (fallbackError) {
+              if (shouldRethrowBrokerError(fallbackError)) throw fallbackError;
+              input.signal?.throwIfAborted();
+            }
+          }
+          if (error.kind === 'unavailable') {
+            if (input.verifyProposedDomain) throw error;
+            return { domain: null, source: 'none' };
+          }
+          const remainingMs = input.remainingLookupMs?.();
+          const canRetry =
+            error.kind === 'transient' &&
+            attempt === 0 &&
+            (remainingMs === undefined || remainingMs >= 4_000);
+          if (canRetry) {
+            retryTimeoutLimitSec =
+              remainingMs !== undefined
+                ? Number(Math.min(3.5, (remainingMs - 500) / 1_000).toFixed(2))
+                : 3.5;
+            input.onTransientRetry?.(error.upstreamReason ?? error.message);
+            input.observeLookup?.('local');
+            await delay(500, undefined, { signal: input.signal });
+            continue;
+          }
+          throw error;
         }
-        const remainingMs = input.remainingLookupMs?.();
-        const canRetry =
-          error.kind === 'transient' &&
-          attempt === 0 &&
-          (remainingMs === undefined || remainingMs >= 4_000);
-        if (canRetry) {
-          retryTimeoutLimitSec =
-            remainingMs !== undefined
-              ? Number(Math.min(3.5, (remainingMs - 500) / 1_000).toFixed(2))
-              : 3.5;
-          input.onTransientRetry?.(error.upstreamReason ?? error.message);
-          input.observeLookup?.('local');
-          await delay(500, undefined, { signal: input.signal });
-          continue;
-        }
-        throw error;
+        if (input.verifyProposedDomain && !(error instanceof ToolPolicyDenied)) throw error;
+        return { domain: null, source: 'none' };
       }
-      if (input.verifyProposedDomain && !(error instanceof ToolPolicyDenied)) throw error;
-      return { domain: null, source: 'none' };
     }
+
+    input.signal?.throwIfAborted();
+    input.observeLookup?.('scoring');
+    const picked = pickOfficialDomainFromSearchResults(
+      results,
+      input.company.name,
+      input.company.country,
+      packContext,
+    );
+    if (!picked) continue;
+    if (input.deferBinding) return { domain: picked, source: resultSource };
+
+    if (input.authorizeExternalAction && !await input.authorizeExternalAction()) return { domain: null, source: 'blocked' };
+    const outcome = await persistResolvedDomainSafely(
+      input.prisma,
+      input.workspaceId,
+      input.companyId,
+      picked, input.runId, input.signal,
+    );
+    return outcome === 'saved'
+      ? { domain: picked, source: resultSource }
+      : { domain: null, source: outcome === 'conflict' ? 'conflict' : 'none' };
   }
-
-  input.signal?.throwIfAborted();
-  input.observeLookup?.('scoring');
-  const picked = pickOfficialDomainFromSearchResults(
-    results,
-    input.company.name,
-    input.company.country,
-    packContext,
-  );
-  if (!picked) return { domain: null, source: 'none' };
-  if (input.deferBinding) return { domain: picked, source: 'searxng' };
-
-  if (input.authorizeExternalAction && !await input.authorizeExternalAction()) return { domain: null, source: 'blocked' };
-  const outcome = await persistResolvedDomainSafely(
-    input.prisma,
-    input.workspaceId,
-    input.companyId,
-    picked, input.runId, input.signal,
-  );
-  return outcome === 'saved'
-    ? { domain: picked, source: 'searxng' }
-    : { domain: null, source: outcome === 'conflict' ? 'conflict' : 'none' };
+  return { domain: null, source: 'none' };
 }
 
 export type EvidenceLimit =
