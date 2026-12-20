@@ -349,7 +349,7 @@ export function createStreamingDiscoveryActivities(deps: {
           searchCompanies.push(company);
         }
         return { searchCompanies, lowerPriority, icp, retailNamesExcluded, screenRetail } as const;
-      });
+      }, { timeout: 30_000 });
 
       let queue: Awaited<ReturnType<typeof loadQueued>>;
       if (setup.completed) {
