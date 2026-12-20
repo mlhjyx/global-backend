@@ -2,7 +2,7 @@ import {
   filtersForCountries, marketRestricted, requestedMarkets, resolveSourceMarkets, type SourceCoverageDeps,
 } from './source-market-coverage';
 export { loadRegistryFrameCountries, resolveSourceMarkets, type SourceCoverageDeps } from './source-market-coverage';
-import { productTopics, readProductIntent, withProductIntent, type ProductIntent } from './product-intent';
+import { productSearchAnchors, productTopics, readProductIntent, withProductIntent, type ProductIntent } from './product-intent';
 import {
   MAX_QUERY_PLANNER_QUERIES,
   MAX_DISCOVERY_PROVIDER_RECORDS,
@@ -27,6 +27,7 @@ import {
   type BanditSourceAllocationPlan,
 } from './source-yield-allocator';
 import { selectFairs } from './trade-fairs';
+import { lookupIndustryOsmTags } from './vocab';
 
 /**
  * Which data source a discovery plan query runs on (BI-30).
@@ -340,11 +341,31 @@ export function planQueryRoutes(
   query: PlanQueryRouting,
   sources: readonly CompanyDiscoverySource[],
 ): CompanyDiscoverySource[] {
-  return narrowBySourceHints(
+  const routed = narrowBySourceHints(
     query.filters,
     sources.filter((source) => source.sourceClass === query.source_class),
     (source) => source.providerKey,
   );
+  return isInvalidOpenStreetMapQuery(query)
+    ? routed.filter((source) => source.providerKey !== 'openstreetmap')
+    : routed;
+}
+
+function hasOpenStreetMapTags(filters: unknown): boolean {
+  const record = filtersRecord(filters);
+  const explicit = record._osmTags;
+  if (Array.isArray(explicit) && explicit.length > 0) return true;
+  if (productSearchAnchors({ filters: record }).length > 0) return true;
+  for (const value of [record.industry, record.sub_industry]) {
+    if (typeof value === 'string' && lookupIndustryOsmTags(value)) return true;
+  }
+  return false;
+}
+
+function isInvalidOpenStreetMapQuery(query: PlanQueryRouting): boolean {
+  if (query.source_class !== 'industry_data' || hasOpenStreetMapTags(query.filters)) return false;
+  const hints = planQuerySourceHints(query.filters);
+  return hints !== null && (hints.length === 0 || hints.some((hint) => sourceHintMatches('openstreetmap', hint)));
 }
 
 /** The sources among `sources` whose provider declares governed company lineage. */
@@ -369,7 +390,9 @@ export function planQuerySkipReason(
   query: PlanQueryRouting,
   registered: readonly CompanyDiscoverySource[],
 ): DiscoveryQuerySkipReason {
-  return unroutedReason(planQueryRoutes(query, registered)) ?? 'SOURCE_UNKNOWN';
+  const routes = planQueryRoutes(query, registered);
+  if (routes.length === 0 && isInvalidOpenStreetMapQuery(query)) return 'FILTERS_INVALID';
+  return unroutedReason(routes) ?? 'SOURCE_UNKNOWN';
 }
 
 /**

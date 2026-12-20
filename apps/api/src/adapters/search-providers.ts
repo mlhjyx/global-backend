@@ -28,6 +28,12 @@ const DEFAULT_GOOGLE_PLACES_URL = 'https://places.googleapis.com';
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RETRIES = 2;
 const MAX_SEARCH_RESPONSE_BYTES = 2_000_000;
+const MAX_SEARCH_ERROR_RESPONSE_BYTES = 64_000;
+
+// Serper returns HTTP 400 with `Not enough credits` when the account has no
+// remaining balance. Keep that state in-process to avoid repeating paid
+// requests that cannot succeed. A process restart after replenishment clears it.
+let serperCreditsUnavailable = false;
 
 const GOOGLE_PLACES_FIELD_MASK =
   'places.id,places.displayName,places.websiteUri,places.addressComponents,places.formattedAddress,places.internationalPhoneNumber,' +
@@ -110,12 +116,42 @@ function retryable(status: number): boolean {
   return status === 429 || status >= 500;
 }
 
-function statusError(prefix: string, status: number): Error {
+function statusError(prefix: string, status: number, responseText = ''): Error {
   if (status === 401 || status === 403) return new Error(`${prefix}_API_KEY_REJECTED`);
   if (status === 402) return new Error(`${prefix}_BALANCE_INSUFFICIENT`);
+  if (status === 400) {
+    let providerMessage = responseText;
+    try {
+      const parsed = JSON.parse(responseText) as { message?: unknown; error?: unknown };
+      providerMessage = [parsed?.message, parsed?.error]
+        .filter((value): value is string => typeof value === 'string')
+        .join(' ');
+    } catch {
+      // Keep the bounded response only for classification, never in the error.
+    }
+    if (/not enough credits|insufficient credits|credit(?:s| balance)? exhausted/iu.test(providerMessage)) {
+      return new Error(`${prefix}_CREDITS_INSUFFICIENT`);
+    }
+    return new Error(`${prefix}_REQUEST_INVALID`);
+  }
   if (status === 429) return new Error(`${prefix}_RATE_LIMITED`);
   if (status >= 500) return new Error(`${prefix}_UPSTREAM_UNAVAILABLE`);
   return new Error(`${prefix}_HTTP_${status}`);
+}
+
+async function throwStatusError(prefix: string, response: Response): Promise<never> {
+  let responseText = '';
+  try {
+    const bytes = await readFetchResponseBodyBounded(
+      response,
+      MAX_SEARCH_ERROR_RESPONSE_BYTES,
+      `${prefix}_ERROR_RESPONSE_TOO_LARGE`,
+    );
+    responseText = bytes.toString('utf8');
+  } catch {
+    await response.body?.cancel().catch(() => undefined);
+  }
+  throw statusError(prefix, response.status, responseText);
 }
 
 const searchProviderName: Readonly<Record<string, string>> = {
@@ -185,8 +221,7 @@ async function postJson(args: {
     }
     if (!response.ok) {
       finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
-      await response.body?.cancel().catch(() => undefined);
-      throw statusError(args.prefix, response.status);
+      await throwStatusError(args.prefix, response);
     }
     return readObservedSearchBody(args.prefix, response, finish);
   }
@@ -216,7 +251,7 @@ async function postJson(args: {
       await sleep(retryDelayMs(response, attempt));
       continue;
     }
-    if (!response.ok) throw statusError(args.prefix, response.status);
+    if (!response.ok) await throwStatusError(args.prefix, response);
     return readObservedSearchBody(args.prefix, response, finish);
   }
   throw new Error(`${args.prefix}_NETWORK_ERROR`, { cause: lastError });
@@ -319,6 +354,7 @@ export async function serperSearch(
   input: SerperSearchInput,
   deps: SearchProviderDeps = {},
 ): Promise<SearchProviderResponse> {
+  if (serperCreditsUnavailable) throw new Error('SERPER_SEARCH_CREDITS_INSUFFICIENT');
   const apiKey = deps.apiKey ?? resolveSerperApiKey();
   if (!apiKey) throw new Error('SERPER_API_KEY_NOT_CONFIGURED');
   const base = (deps.baseUrl ?? process.env.SERPER_API_URL ?? DEFAULT_SERPER_URL).replace(/\/+$/u, '');
@@ -331,13 +367,21 @@ export async function serperSearch(
   if (country && /^[a-z]{2}$/iu.test(country)) body.gl = country.toLowerCase();
   if (language && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(language)) body.hl = language.toLowerCase();
 
-  const bytes = await postJson({
-    url: `${base}/search`,
-    headers: { 'X-API-KEY': apiKey },
-    body,
-    prefix: 'SERPER_SEARCH',
-    deps,
-  });
+  let bytes: Buffer;
+  try {
+    bytes = await postJson({
+      url: `${base}/search`,
+      headers: { 'X-API-KEY': apiKey },
+      body,
+      prefix: 'SERPER_SEARCH',
+      deps,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'SERPER_SEARCH_CREDITS_INSUFFICIENT') {
+      serperCreditsUnavailable = true;
+    }
+    throw error;
+  }
   const payload = decodeJsonBytes<{ organic?: unknown }>(bytes, 'SERPER_SEARCH_RESPONSE_INVALID');
   if (!payload || typeof payload !== 'object') {
     throw new Error('SERPER_SEARCH_RESPONSE_INVALID');
