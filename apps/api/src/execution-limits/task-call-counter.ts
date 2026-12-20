@@ -31,7 +31,9 @@ export function recordModelCall(
     assertTaskCallLimit(
       'model', globalNext, globalMaximum,
       active.maxGlobalModelCalls !== undefined
-        ? `model.callsPerTask.${active.runGrantKind ?? 'runGrant'}`
+        ? active.runGrantKind === 'l2'
+          ? 'model.callsPerTask.l2RunGrant'
+          : 'model.callsPerTask.l1RunGrant'
         : 'model.callsPerTask.global',
     );
     saveCount(counts, globalKey, globalNext);
@@ -44,7 +46,16 @@ export function recordModelCall(
   });
   const key = `${workspaceId}\0${resolved.accountKey}`;
   const next = (counts.get(key) ?? 0) + 1;
-  assertTaskCallLimit('model', next, resolved.maximum);
+  assertTaskCallLimit(
+    'model',
+    next,
+    resolved.maximum,
+    active?.runGrantKind === 'l2'
+      ? 'model.callsPerTask.l2Company'
+      : active?.runGrantKind === 'l1'
+        ? 'model.callsPerTask.l1Company'
+        : 'model.callsPerTask',
+  );
   saveCount(counts, key, next);
 }
 
@@ -64,7 +75,9 @@ export function enforceToolCallLimit(params: {
       assertTaskCallLimit(
         'tool', globalNext, globalMaximum,
         active.maxGlobalToolCalls !== undefined
-          ? `tool.callsPerTask.${active.runGrantKind ?? 'runGrant'}`
+          ? active.runGrantKind === 'l2'
+            ? 'tool.callsPerTask.l2RunGrant'
+            : 'tool.callsPerTask.l1RunGrant'
           : 'tool.callsPerTask.global',
       );
       saveCount(params.counts, globalKey, globalNext);
@@ -79,7 +92,9 @@ export function enforceToolCallLimit(params: {
     const next = (params.counts.get(key) ?? 0) + 1;
     assertTaskCallLimit(
       'tool', next, resolved.maximum,
-      active?.accountKey === resolved.accountKey ? 'tool.callsPerTask.l1Company' : 'tool.callsPerTask',
+      active?.accountKey === resolved.accountKey
+        ? active.runGrantKind === 'l2' ? 'tool.callsPerTask.l2Company' : 'tool.callsPerTask.l1Company'
+        : 'tool.callsPerTask',
     );
     saveCount(params.counts, key, next);
   } catch (err) {

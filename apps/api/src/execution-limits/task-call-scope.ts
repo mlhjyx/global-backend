@@ -17,7 +17,7 @@ export interface TaskCallScope {
   readonly maxToolCalls?: number;
   readonly maxModelCalls?: number;
   readonly maxOperations?: number;
-  /** An explicit run-wide grant used only by bounded streaming L1. */
+  /** An explicit run-wide grant used only by bounded streaming discovery stages. */
   readonly maxGlobalToolCalls?: number;
   readonly maxGlobalModelCalls?: number;
   readonly l1RunGrantToken?: typeof L1_RUN_GRANT_TOKEN;
@@ -111,6 +111,7 @@ export function withTaskCallScope<T>(
   const frozenScope: TaskCallScope = Object.freeze({
     workspaceId: scope.workspaceId,
     accountKey: scope.accountKey,
+    ...(scope.runGrantKind ? { runGrantKind: scope.runGrantKind } : {}),
     ...(scope.maxToolCalls !== undefined
       ? {
           maxToolCalls: assertBoundedScopeLimit(
@@ -144,8 +145,7 @@ export function withTaskCallScope<T>(
             'maxGlobalToolCalls',
             scope.maxGlobalToolCalls,
             Math.max(
-              STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunToolCalls,
-              STATELESS_TASK_HARD_LIMITS.maxStreamingL2RunToolCalls,
+              STATELESS_TASK_HARD_LIMITS.maxStreamingRunToolCalls,
             ),
           ),
         }
@@ -156,8 +156,7 @@ export function withTaskCallScope<T>(
             'maxGlobalModelCalls',
             scope.maxGlobalModelCalls,
             Math.max(
-              STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
-              STATELESS_TASK_HARD_LIMITS.maxStreamingL2RunModelCalls,
+              STATELESS_TASK_HARD_LIMITS.maxStreamingRunModelCalls,
             ),
           ),
         }
@@ -224,8 +223,8 @@ export function withStreamingL2CompanyScope<T>(
     return fn();
   }
   const runGrant = {
-    maxGlobalToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2RunToolCalls,
-    maxGlobalModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2RunModelCalls,
+    maxGlobalToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingRunToolCalls,
+    maxGlobalModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingRunModelCalls,
   } as const;
   return withTaskCallScope({
     ...companyScope,
