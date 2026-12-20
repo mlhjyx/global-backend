@@ -66,6 +66,29 @@ export function buildStreamingL2CompanyScope(input: {
   });
 }
 
+/** Scope L1 fit work to one company so the run-wide counter cannot truncate a
+ * large candidate set after otherwise bounded per-company jobs. */
+export function buildStreamingL1CompanyScope(input: {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly companyId: string;
+}): TaskCallScope {
+  if (!isScopeUuid(input.workspaceId)) {
+    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
+  }
+  assertBoundedPrintable('runId', input.runId);
+  assertBoundedPrintable('companyId', input.companyId);
+  const accountKey = `streaming-l1:${input.runId}:${input.companyId}`;
+  assertBoundedPrintable('accountKey', accountKey);
+  return Object.freeze({
+    workspaceId: input.workspaceId,
+    accountKey,
+    maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL1ToolCallsPerCompany,
+    maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL1ModelCallsPerCompany,
+    maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL1OperationsPerCompany,
+  });
+}
+
 /** Only tenant workspaces can narrow the per-task ceilings for nested calls. */
 export function withTaskCallScope<T>(
   scope: TaskCallScope,
@@ -158,6 +181,22 @@ export function withStreamingL2CompanyScope<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const companyScope = buildStreamingL2CompanyScope(scope);
+  const active = getActiveTaskCallScope();
+  if (
+    active &&
+    active.workspaceId === companyScope.workspaceId &&
+    active.accountKey === companyScope.accountKey
+  ) {
+    return fn();
+  }
+  return withTaskCallScope(companyScope, fn);
+}
+
+export function withStreamingL1CompanyScope<T>(
+  scope: { readonly workspaceId: string; readonly runId: string; readonly companyId: string },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const companyScope = buildStreamingL1CompanyScope(scope);
   const active = getActiveTaskCallScope();
   if (
     active &&

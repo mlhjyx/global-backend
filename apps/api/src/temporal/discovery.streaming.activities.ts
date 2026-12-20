@@ -82,6 +82,7 @@ import {
 } from './streaming-contact-enrichment';
 import { verifyDirectlyScrapedCompanyEmails } from './streaming-scraped-email-verification';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
+import { withStreamingL1CompanyScope } from '../execution-limits/task-call-scope';
 import {
   detectImportedBuyerInTx,
   persistStreamingExtractionFacts,
@@ -526,7 +527,9 @@ export function createStreamingDiscoveryActivities(deps: {
           Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 5_000 ? rawTimeoutMs : 90_000;
         const cancellation = Context.current().cancellationSignal;
         const stages = new L1Stages(l1CompanyTimeoutMs, cancellation);
-        const evaluate = async () => {
+        const evaluate = () => withStreamingL1CompanyScope(
+          { workspaceId: args.workspaceId, runId: args.runId, companyId },
+          async () => {
           const { name, targetMarkets, exclusions, companyAttributes } = loaded.icp!;
           const icp = { name, targetMarkets, exclusions, companyAttributes };
           const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
@@ -692,7 +695,8 @@ export function createStreamingDiscoveryActivities(deps: {
             locationEvidence,
             fit: resolvedExtraction.evidenceLimit ? limitWebsiteFit(fit, resolvedExtraction.evidenceLimit) : fit,
           };
-        };
+          },
+        );
         const raced = await evaluate().catch(async (error: unknown) => {
           const unavailable = error instanceof SearxngLookupUnavailable;
           if (!(error instanceof L1StageTimeout) && !unavailable) throw error;

@@ -33,6 +33,11 @@ export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
   maxStreamingL2ToolCallsPerCompany: 300,
   maxStreamingL2ModelCallsPerCompany: 100,
   maxStreamingL2OperationsPerCompany: 500,
+  /** Per-company L1 fit safety valves. These prevent a large candidate set
+   * from exhausting the run-wide counter while keeping each company bounded. */
+  maxStreamingL1ToolCallsPerCompany: 40,
+  maxStreamingL1ModelCallsPerCompany: 20,
+  maxStreamingL1OperationsPerCompany: 100,
 } as const);
 
 export class TechnicalTaskLimitExceededError extends Error {
