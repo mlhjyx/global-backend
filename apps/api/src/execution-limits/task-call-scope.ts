@@ -17,10 +17,11 @@ export interface TaskCallScope {
   readonly maxToolCalls?: number;
   readonly maxModelCalls?: number;
   readonly maxOperations?: number;
-  /** An explicit run-wide grant used only by bounded streaming L1. */
+  /** An explicit run-wide grant used only by bounded streaming discovery stages. */
   readonly maxGlobalToolCalls?: number;
   readonly maxGlobalModelCalls?: number;
   readonly l1RunGrantToken?: typeof L1_RUN_GRANT_TOKEN;
+  readonly runGrantKind?: 'l1' | 'l2';
 }
 
 const taskCallScopeStorage = new AsyncLocalStorage<TaskCallScope>();
@@ -104,12 +105,13 @@ export function withTaskCallScope<T>(
   assertBoundedPrintable('accountKey', scope.accountKey);
   const hasRunGrant = scope.maxGlobalToolCalls !== undefined ||
     scope.maxGlobalModelCalls !== undefined;
-  if (hasRunGrant && scope.l1RunGrantToken !== L1_RUN_GRANT_TOKEN) {
+  if (hasRunGrant && (scope.l1RunGrantToken !== L1_RUN_GRANT_TOKEN || !scope.runGrantKind)) {
     throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
   }
   const frozenScope: TaskCallScope = Object.freeze({
     workspaceId: scope.workspaceId,
     accountKey: scope.accountKey,
+    ...(scope.runGrantKind ? { runGrantKind: scope.runGrantKind } : {}),
     ...(scope.maxToolCalls !== undefined
       ? {
           maxToolCalls: assertBoundedScopeLimit(
@@ -142,7 +144,9 @@ export function withTaskCallScope<T>(
           maxGlobalToolCalls: assertBoundedScopeLimit(
             'maxGlobalToolCalls',
             scope.maxGlobalToolCalls,
-            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunToolCalls,
+            Math.max(
+              STATELESS_TASK_HARD_LIMITS.maxStreamingRunToolCalls,
+            ),
           ),
         }
       : {}),
@@ -151,7 +155,9 @@ export function withTaskCallScope<T>(
           maxGlobalModelCalls: assertBoundedScopeLimit(
             'maxGlobalModelCalls',
             scope.maxGlobalModelCalls,
-            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
+            Math.max(
+              STATELESS_TASK_HARD_LIMITS.maxStreamingRunModelCalls,
+            ),
           ),
         }
       : {}),
@@ -216,7 +222,16 @@ export function withStreamingL2CompanyScope<T>(
   ) {
     return fn();
   }
-  return withTaskCallScope(companyScope, fn);
+  const runGrant = {
+    maxGlobalToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingRunToolCalls,
+    maxGlobalModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingRunModelCalls,
+  } as const;
+  return withTaskCallScope({
+    ...companyScope,
+    ...runGrant,
+    l1RunGrantToken: L1_RUN_GRANT_TOKEN,
+    runGrantKind: 'l2',
+  }, fn);
 }
 
 export function withStreamingL1CompanyScope<T>(
@@ -251,5 +266,10 @@ export function withStreamingL1CompanyScope<T>(
   ) {
     return fn();
   }
-  return withTaskCallScope({ ...companyScope, ...runGrant, l1RunGrantToken: L1_RUN_GRANT_TOKEN }, fn);
+  return withTaskCallScope({
+    ...companyScope,
+    ...runGrant,
+    l1RunGrantToken: L1_RUN_GRANT_TOKEN,
+    runGrantKind: 'l1',
+  }, fn);
 }
