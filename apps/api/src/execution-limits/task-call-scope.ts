@@ -20,7 +20,6 @@ export interface TaskCallScope {
   /** An explicit run-wide grant used only by bounded streaming L1. */
   readonly maxGlobalToolCalls?: number;
   readonly maxGlobalModelCalls?: number;
-  readonly maxGlobalOperations?: number;
   readonly l1RunGrantToken?: typeof L1_RUN_GRANT_TOKEN;
 }
 
@@ -91,7 +90,6 @@ export function buildStreamingL1CompanyScope(input: {
     accountKey,
     maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL1ToolCallsPerCompany,
     maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL1ModelCallsPerCompany,
-    maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL1OperationsPerCompany,
   });
 }
 
@@ -105,7 +103,7 @@ export function withTaskCallScope<T>(
   }
   assertBoundedPrintable('accountKey', scope.accountKey);
   const hasRunGrant = scope.maxGlobalToolCalls !== undefined ||
-    scope.maxGlobalModelCalls !== undefined || scope.maxGlobalOperations !== undefined;
+    scope.maxGlobalModelCalls !== undefined;
   if (hasRunGrant && scope.l1RunGrantToken !== L1_RUN_GRANT_TOKEN) {
     throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
   }
@@ -154,15 +152,6 @@ export function withTaskCallScope<T>(
             'maxGlobalModelCalls',
             scope.maxGlobalModelCalls,
             STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
-          ),
-        }
-      : {}),
-    ...(scope.maxGlobalOperations !== undefined
-      ? {
-          maxGlobalOperations: assertBoundedScopeLimit(
-            'maxGlobalOperations',
-            scope.maxGlobalOperations,
-            STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunOperations,
           ),
         }
       : {}),
@@ -252,10 +241,6 @@ export function withStreamingL1CompanyScope<T>(
     maxGlobalModelCalls: Math.min(
       STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunModelCalls,
       candidateCount * STATELESS_TASK_HARD_LIMITS.maxStreamingL1ModelCallsPerCompany,
-    ),
-    maxGlobalOperations: Math.min(
-      STATELESS_TASK_HARD_LIMITS.maxStreamingL1RunOperations,
-      candidateCount * STATELESS_TASK_HARD_LIMITS.maxStreamingL1OperationsPerCompany,
     ),
   } as const;
   const active = getActiveTaskCallScope();

@@ -37,11 +37,9 @@ export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
    * from exhausting the run-wide counter while keeping each company bounded. */
   maxStreamingL1ToolCallsPerCompany: 40,
   maxStreamingL1ModelCallsPerCompany: 20,
-  maxStreamingL1OperationsPerCompany: 100,
   /** Absolute ceilings for the explicit streaming-L1 run grant. */
   maxStreamingL1RunToolCalls: 100_000,
   maxStreamingL1RunModelCalls: 50_000,
-  maxStreamingL1RunOperations: 250_000,
 } as const);
 
 export class TechnicalTaskLimitExceededError extends Error {
