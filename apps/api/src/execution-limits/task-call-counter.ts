@@ -30,7 +30,9 @@ export function recordModelCall(
     const globalNext = (counts.get(globalKey) ?? 0) + 1;
     assertTaskCallLimit(
       'model', globalNext, globalMaximum,
-      active.maxGlobalModelCalls !== undefined ? 'model.callsPerTask.l1RunGrant' : 'model.callsPerTask.global',
+      active.maxGlobalModelCalls !== undefined
+        ? `model.callsPerTask.${active.runGrantKind ?? 'runGrant'}`
+        : 'model.callsPerTask.global',
     );
     saveCount(counts, globalKey, globalNext);
   }
@@ -61,7 +63,9 @@ export function enforceToolCallLimit(params: {
       const globalNext = (params.counts.get(globalKey) ?? 0) + 1;
       assertTaskCallLimit(
         'tool', globalNext, globalMaximum,
-        active.maxGlobalToolCalls !== undefined ? 'tool.callsPerTask.l1RunGrant' : 'tool.callsPerTask.global',
+        active.maxGlobalToolCalls !== undefined
+          ? `tool.callsPerTask.${active.runGrantKind ?? 'runGrant'}`
+          : 'tool.callsPerTask.global',
       );
       saveCount(params.counts, globalKey, globalNext);
     }

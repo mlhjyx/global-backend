@@ -33,6 +33,9 @@ export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
   maxStreamingL2ToolCallsPerCompany: 300,
   maxStreamingL2ModelCallsPerCompany: 100,
   maxStreamingL2OperationsPerCompany: 500,
+  /** Absolute ceilings for the bounded streaming-L2 run grant. */
+  maxStreamingL2RunToolCalls: 20_000,
+  maxStreamingL2RunModelCalls: 10_000,
   /** Per-company L1 fit safety valves. These prevent a large candidate set
    * from exhausting the run-wide counter while keeping each company bounded. */
   maxStreamingL1ToolCallsPerCompany: 40,
