@@ -19,6 +19,8 @@ export const DISCOVERY_QUERY_SKIP_REASONS = Object.freeze([
   'SOURCE_LINEAGE_UNAVAILABLE',
   /** No registered provider serves the query's source class and hint. */
   'SOURCE_UNKNOWN',
+  /** The query explicitly targets a source but lacks the source's required filters. */
+  'FILTERS_INVALID',
   'SOURCE_MARKET_UNSUPPORTED',
   'SOURCE_INVENTORY_UNKNOWN',
 ] as const);
