@@ -16,6 +16,7 @@
 | 场景 | 阅读顺序 |
 |---|---|
 | 进入工作树或提变更 | [项目首页与本地起步](../README.md) · [Backend 开发规则](../AGENTS.md) · [Claude Code 入口](../CLAUDE.md) · [贡献指南](../CONTRIBUTING.md) · [PR 模板](../.github/pull_request_template.md) |
+| 使用 AI 开发、研究或反手搓 | [Backend AI 开发工作流](governance/ai-workflow.md) · [模型任务登记](backend/model-governance.md) |
 | 数据库、原始 SQL 或依赖变更 | [数据库与安全静态检查](backend/ci-gates.md) · [生产依赖安全审计与基线更新](security/README.md) |
 | 源码调试与托管进程表现不同 | [开发快速通道](backend/dev-fast-lane.md) · [客户 Temporal 运维](../infra/temporal-platform/runbook.md) |
 | 核实发布、回退与历史结果修复 | [CI 与镜像发布](backend/ci-merge-automation.md) · [运行、数据恢复与换版核对](backend/recovery-checks.md) · [旧外联回执的学习修复](backend/outreach-learning-repair.md) |
