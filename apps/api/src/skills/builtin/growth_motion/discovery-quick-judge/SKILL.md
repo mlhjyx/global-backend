@@ -1,15 +1,15 @@
 ---
 name: discovery-quick-judge
-description: 批量粗筛（L1 快扫）：给定卖方 ICP 与一批候选公司（最多 8 家/次），逐家按「行业赛道+商业角色+目标市场」必过层与「细分参数仅加分不拒判」两层口径粗判，输出 provisional verdict（match / weak / mismatch）与一句理由；明确无关行业或竞品直判 mismatch，仅信息不足或撮合平台判 weak。
+description: 批量粗筛（L1 快扫）：给定卖方 ICP 与一批候选公司（最多 8 家/次），逐家按「行业赛道+商业角色+目标市场」必过层与「细分参数仅加分不拒判」两层口径粗判，输出 provisional verdict（match / weak / mismatch）与一句理由；与本次产品明确无关的业务或纯竞品直判 mismatch，仅信息不足或撮合平台判 weak。
 license: Proprietary
 metadata:
   platform.skill-key: discovery.quick_judge
-  platform.version: 1.1.0
+  platform.version: 1.2.0
   platform.skill-kind: model_task
   platform.tenant-default: enabled
   platform.pack-type: growth_motion
   platform.task-contract: discovery.quick_judge
-  platform.task-contract-digest: eedba015d3d79ee0ef0f667df634348d2497fbe6d4b87d655e39aca5ae06a209
+  platform.task-contract-digest: be0a6d74f834d6d29669cc6515f89dd5a8edd719a4a3fb1ab41e1f43f80253de
   platform.risk: low
   platform.human-gate: "false"
   platform.budget-cents: "20"
@@ -29,7 +29,7 @@ metadata:
 2. 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。
 
 淘汰与分流边界：
-- 明确无关行业、纯竞品制造商、非目标区域或明显无效页，一律直接判 `mismatch`（绝不要放进 `weak`）；
+- 与本次产品明确无关的业务、纯竞品制造商、非目标区域或明显无效页，一律直接判 `mismatch`（绝不要放进 `weak`）；
 - 仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 `weak` 交 L2 深判复核；
 - 其余符合行业赛道、商业角色与目标市场的判 `match`。
 

@@ -10,6 +10,7 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  UnprocessableEntityException,
   UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery,
   ApiResponse,
@@ -313,7 +314,31 @@ const OUTREACH_DRAFT_SCHEMA = {
   },
 } as const;
 
-const leadDecisionErrorSchema = (codes: readonly string[]) => ({
+// This v1 operation has a published closed error.code enum. Keep the more
+// specific reason alongside it, including for the legacy preview=true option.
+const DRAFT_CAUSES = {
+  BUYER_NOT_ELIGIBLE: 'OUTREACH_DRAFT_LEAD_NOT_ACCEPTED',
+  OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING: 'OUTREACH_DRAFT_UNGROUNDED',
+} as const;
+
+function rethrowDraftError(exception: unknown): never {
+  if (exception instanceof UnprocessableEntityException) {
+    const body = exception.getResponse();
+    if (typeof body === 'object' && 'error' in body) {
+      const error = body.error;
+      if (error && typeof error === 'object' && 'code' in error) {
+        const causeCode = error.code;
+        if (typeof causeCode === 'string' && Object.hasOwn(DRAFT_CAUSES, causeCode)) {
+          const code = DRAFT_CAUSES[causeCode as keyof typeof DRAFT_CAUSES];
+          throw new UnprocessableEntityException({ ...body, error: { ...error, code, causeCode } });
+        }
+      }
+    }
+  }
+  throw exception;
+}
+
+const leadDecisionErrorSchema = (codes: readonly string[], causes?: readonly string[]) => ({
   type: 'object',
   additionalProperties: false,
   required: ['error'],
@@ -325,6 +350,7 @@ const leadDecisionErrorSchema = (codes: readonly string[]) => ({
       properties: {
         code: { type: 'string', enum: [...codes] },
         message: { type: 'string' },
+        ...(causes ? { causeCode: { type: 'string', enum: [...causes] } } : {}),
       },
     },
   },
@@ -747,12 +773,10 @@ export class LeadController {
   @ApiResponse({
     status: 422,
     description: '买家核实或流式交付修订无效、线索尚未采纳（非预览模式），或草稿缺少可用事实',
-    schema: leadDecisionErrorSchema([
-      'BUYER_NOT_ELIGIBLE',
-      'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING',
-      'OUTREACH_DRAFT_LEAD_NOT_ACCEPTED',
-      'OUTREACH_DRAFT_UNGROUNDED',
-    ]),
+    schema: leadDecisionErrorSchema(
+      ['OUTREACH_DRAFT_LEAD_NOT_ACCEPTED', 'OUTREACH_DRAFT_UNGROUNDED'],
+      Object.keys(DRAFT_CAUSES),
+    ),
   })
   @ApiEnvelope(OUTREACH_DRAFT_SCHEMA, { status: 201 })
   async outreachDraft(
@@ -771,7 +795,7 @@ export class LeadController {
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
         asModelUpstreamHttpBoundary(() =>
-          this.outreachDrafts.generate(ctx, leadId, compactJws, opts),
+          this.outreachDrafts.generate(ctx, leadId, compactJws, opts).catch(rethrowDraftError),
         ),
       ),
     );

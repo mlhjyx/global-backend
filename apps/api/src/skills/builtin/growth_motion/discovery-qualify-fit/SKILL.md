@@ -4,12 +4,12 @@ description: 给定卖方 ICP 与一家候选公司，按材质/角色/工艺/�
 license: Proprietary
 metadata:
   platform.skill-key: discovery.qualify_fit
-  platform.version: 1.1.0
+  platform.version: 1.2.0
   platform.skill-kind: model_task
   platform.tenant-default: enabled
   platform.pack-type: growth_motion
   platform.task-contract: discovery.qualify_fit
-  platform.task-contract-digest: 2d907019d3457d30af3158bc4ae8a8026b11c436725800fdbd676013d47158c0
+  platform.task-contract-digest: 31bfd463fa729e514e7665aff5495727ebd297f3e0d601d78f747cbfc12db5e2
   platform.risk: low
   platform.human-gate: "false"
   platform.budget-cents: "20"
@@ -27,7 +27,7 @@ process_gate / business_model_gate）与具体理由数组。
 判定顺序：
 
 1. 材质门——候选的加工材质是否与 ICP 目标一致；ICP 未要求材质时视为通过。
-2. 角色门——候选是下游买家还是同类产品制造商（竞品判 mismatch）。
+2. 角色门——依据本次产品区分下游买家与同类产品竞品。未限定贸易角色时，按实际经营、选品、装配或自用事实识别，不默认按制造商处理。
 3. 工艺子集门——候选是否真正从事 ICP 核心工艺，仅相邻工艺判 weak。
 4. 商业模式门——分销商 ICP 下，转售型分销/批发/进口/经销判 pass，撮合平台判 weak。
 

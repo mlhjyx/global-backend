@@ -21383,14 +21383,19 @@
                         "code": {
                           "type": "string",
                           "enum": [
-                            "BUYER_NOT_ELIGIBLE",
-                            "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING",
                             "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED",
                             "OUTREACH_DRAFT_UNGROUNDED"
                           ]
                         },
                         "message": {
                           "type": "string"
+                        },
+                        "causeCode": {
+                          "type": "string",
+                          "enum": [
+                            "BUYER_NOT_ELIGIBLE",
+                            "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING"
+                          ]
                         }
                       }
                     }
