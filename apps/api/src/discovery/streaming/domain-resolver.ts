@@ -328,6 +328,7 @@ export function extractDomainFromAttributes(
 ): string | null {
   if (!isPlainRecord(attributes)) return null;
   const rawNested = isPlainRecord(attributes.raw) ? attributes.raw : null;
+  // Directory normalization persists the official site as snake_case website_url.
   const candidates: unknown[] = [
     attributes.website,
     attributes.websiteUrl,
