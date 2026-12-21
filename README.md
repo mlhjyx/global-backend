@@ -59,7 +59,7 @@
 
 ## 本地起步
 
-先读[工作指南](AGENTS.md)（[Claude 入口](CLAUDE.md)）。在 Global 宿主按 `/global/AGENTS.md` 选择任务工作树。在该工作树根目录，使用 [package.json](package.json) 指定的 Node 与 pnpm 版本构建 API。
+先读[工作指南](AGENTS.md)和[Backend AI 开发工作流](docs/governance/ai-workflow.md)（[Claude 入口](CLAUDE.md)）。在 Global 宿主按 `/global/AGENTS.md` 选择任务工作树。在该工作树根目录，使用 [package.json](package.json) 指定的 Node 与 pnpm 版本构建 API。
 
 ```bash
 pnpm install --frozen-lockfile

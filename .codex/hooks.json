@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$(git rev-parse --show-toplevel)\" || exit 1; runtime=\"$HOME/.fnm/node-versions/v22.23.4/installation/bin/node\"; [ -x \"$runtime\" ] || runtime=node; exec \"$runtime\" scripts/agent-stop-hook.mjs --codex",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
