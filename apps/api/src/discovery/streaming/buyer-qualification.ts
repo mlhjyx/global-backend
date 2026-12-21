@@ -93,7 +93,7 @@ export function registryManufacturingCodes(attributes: unknown): string[] {
 }
 
 const RISKY_CHANNEL_ROLES = new Set(['service_provider', 'manufacturer', 'oem', 'system_integrator']);
-const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:ors?|ion|es?|ing)|dealers?|stockists?|supply|supplies|sell(?:s|ing)?|sales?|(?:authori[sz]ed|approved) (?:partner|supplier))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
+export const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:ors?|ion|es?|ing)|dealers?|stockists?|supply|supplies|sell(?:s|ing)?|sales?|(?:authori[sz]ed|approved) (?:partner|supplier))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
 const SERVICE_OR_COMPONENT = /\b(?:repair(?:s|ing)?|service kits?|maintenance kits?|spares?|replacement parts?|control panels?|including .* capability|integrated .* (?:drives?|inverters?))\b|备件|配件|仅供维修/iu;
 const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|in stock|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute|(?:authori[sz]ed|approved) (?:dealer|distributor))\b|[£€$]\s*\d|单独供货|可单独订购/iu;
 const NEGATED_SALE = /\b(?:do(?:es)? not|no longer|only (?:service|repair)|not (?:for sale|available for purchase))\b|仅维保|不销售/iu;
@@ -135,22 +135,34 @@ export function statesOwnBrandOnly(text: string, terms: readonly string[]): bool
     hasProductTerm(sentence, terms));
 }
 
+// Apply the same decision to the diagnostic and the public buyer status.
+// Removing the old proof also prevents reusing a downgraded match.
+export function reconcileBuyerReview(result: FitV3Result): FitV3Result {
+  const review = result.transactionReview;
+  if (!review || result.verdict === 'match') return result;
+  const decision = result.verdict === 'mismatch' ? 'excluded' : 'pending';
+  if (review.decision === decision && !result.buyerProof) return result;
+  const { buyerProof: _stale, ...rest } = result;
+  return { ...rest, transactionReview: { ...review, decision,
+    reason: decision === 'excluded' ? 'excluded' : 'conflicting_evidence' } };
+}
+
 export function channelWeak(result: FitV3Result, reason: string): FitV3Result {
   if (result.verdict !== 'match') return result;
-  return { ...result, verdict: 'weak', score: Math.min(74, result.score),
-    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+  return reconcileBuyerReview({ ...result, verdict: 'weak', score: Math.min(74, result.score),
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } });
 }
 
 export function channelMismatch(result: FitV3Result, reason: string): FitV3Result {
-  return { ...result, verdict: 'mismatch', score: Math.min(30, result.score),
-    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+  return reconcileBuyerReview({ ...result, verdict: 'mismatch', score: Math.min(30, result.score),
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } });
 }
 
 /** A weak installation buyer: caps a match, and lifts a mismatch whose product gate passed. */
 export function installationWeak(result: FitV3Result, reason: string): FitV3Result {
   if (result.verdict !== 'mismatch') return channelWeak(result, reason);
-  return { ...result, verdict: 'weak', score: 55,
-    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+  return reconcileBuyerReview({ ...result, verdict: 'weak', score: 55,
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } });
 }
 
 /** Objective roles whose target-unit business the installation channel review decides. */

@@ -30,7 +30,7 @@ export const COMTRADE_HS_CATALOG: readonly ComtradeHsCatalogEntry[] = Object.fre
     code: '854143',
     label: 'Photovoltaic cells assembled in modules or panels',
     labelZh: '光伏组件 / 太阳能电池板',
-    keywords: ['solar', 'photovoltaic', 'pv module', 'pv panel', 'hjt', 'topcon', 'perc', '光伏', '太阳能组件', '组件', '电池板'],
+    keywords: ['solar', 'photovoltaic', 'pv module', 'pv panel', 'hjt', 'topcon', 'perc', '光伏', '太阳能组件', '电池板'],
     markets: [
       { code: 'NL', name: '荷兰', labelEn: 'Netherlands', importVolumeUsd: 8_420_000_000, yoyGrowthPct: 6.4, globalImportSharePct: 14.8, rationale: '欧洲光伏集散与分销枢纽，鹿特丹港清关辐射全欧渠道' },
       { code: 'DE', name: '德国', labelEn: 'Germany', importVolumeUsd: 6_180_000_000, yoyGrowthPct: 12.1, globalImportSharePct: 10.9, rationale: '欧洲最大工商业与户用装机市场，EPC 与批发商密度高' },
@@ -46,7 +46,7 @@ export const COMTRADE_HS_CATALOG: readonly ComtradeHsCatalogEntry[] = Object.fre
     code: '850760',
     label: 'Lithium-ion accumulators & battery energy storage',
     labelZh: '锂离子储能电池系统',
-    keywords: ['battery', 'bess', 'energy storage', 'lithium', 'lifepo4', 'ess', '储能', '锂电池', '电池系统'],
+    keywords: ['battery', 'batteries', 'bess', 'energy storage', 'lithium', 'lifepo4', 'ess', '储能', '锂电池', '电池系统'],
     markets: [
       { code: 'US', name: '美国', labelEn: 'United States', importVolumeUsd: 16_900_000_000, yoyGrowthPct: 19.4, globalImportSharePct: 21.5, rationale: '全球最大表前与工商业储能需求市场，系统集成商采购量大' },
       { code: 'DE', name: '德国', labelEn: 'Germany', importVolumeUsd: 9_850_000_000, yoyGrowthPct: 14.8, globalImportSharePct: 12.5, rationale: '欧洲户储与工商业配储第一大市场，光储一体分销成熟' },
@@ -74,7 +74,7 @@ export const COMTRADE_HS_CATALOG: readonly ComtradeHsCatalogEntry[] = Object.fre
     code: '841370',
     label: 'Centrifugal and industrial process pumps',
     labelZh: '工业离心泵 / 化工流程泵',
-    keywords: ['pump', 'centrifugal', 'kreiselpumpe', 'prozesspumpe', 'slurry pump', 'industrial pump', '工业泵', '离心泵', '化工泵', '水泵'],
+    keywords: ['pump', 'centrifugal', 'kreiselpumpe', 'kreiselpumpen', 'prozesspumpe', 'prozesspumpen', 'slurry pump', 'industrial pump', '工业泵', '离心泵', '化工泵', '水泵'],
     markets: [
       { code: 'US', name: '美国', labelEn: 'United States', importVolumeUsd: 4_860_000_000, yoyGrowthPct: 6.1, globalImportSharePct: 16.4, rationale: '化工、水处理与油气基建持续采购工业流程泵及备件' },
       { code: 'DE', name: '德国', labelEn: 'Germany', importVolumeUsd: 2_740_000_000, yoyGrowthPct: 5.2, globalImportSharePct: 9.2, rationale: '欧洲成套设备集成商与化工水处理工程商聚集地' },

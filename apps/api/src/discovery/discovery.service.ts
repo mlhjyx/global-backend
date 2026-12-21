@@ -1,3 +1,5 @@
+import { previousDelivery } from './delivery-binding';
+import { mayRequestRunContacts } from './run-contact-permission';
 import { ManagedAdmissionAuthority, verifyManagedTask, checkAdmission, recordRejection, rejectionDetails,
   assertDispatchWindow, managedTaskForbidden } from './plan-admission';
 import { requireManagedAttempt } from './discovery-execution-metadata';
@@ -201,26 +203,6 @@ export class DiscoveryService {
       `;
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
-      if (resumeRunId) {
-        // Reject an invalid continuation before admission or provider work. The
-        // activity repeats the candidate-hash check after the new run is bound.
-        const source = await tx.discoveryRun.findFirst({
-          where: { id: resumeRunId, workspaceId: ctx.workspaceId },
-          select: { status: true, planId: true, icpId: true, stats: true },
-        });
-        const continuation = source?.stats && typeof source.stats === 'object' && !Array.isArray(source.stats)
-          ? (source.stats as Record<string, unknown>).wave2ContactContinuation : undefined;
-        const validContinuation = continuation && typeof continuation === 'object' && !Array.isArray(continuation)
-          && typeof (continuation as Record<string, unknown>).cursor === 'string'
-          && /^\d+$/u.test((continuation as Record<string, unknown>).cursor as string)
-          && typeof (continuation as Record<string, unknown>).snapshotAt === 'string'
-          && Number.isFinite(Date.parse((continuation as Record<string, unknown>).snapshotAt as string))
-          && typeof (continuation as Record<string, unknown>).candidateHash === 'string'
-          && /^[0-9a-f]{64}$/iu.test((continuation as Record<string, unknown>).candidateHash as string);
-        if (!source || source.status !== 'PARTIAL' || source.planId !== plan.id || source.icpId !== plan.icpId || !validContinuation) {
-          throw new ConflictException({ error: { code: 'CONTACT_RESUME_SCOPE_INVALID' } });
-        }
-      }
       if (await tx.workspacePurgeReceipt.findUnique({ where: { workspaceId: ctx.workspaceId }, select: { id: true } }))
         scopeConflict('WORKSPACE_PURGING');
       const authority = binding ? await verifyManagedTask(tx, this.admission, ctx, binding, 'dispatch', plan.icpId) : undefined;
@@ -264,7 +246,12 @@ export class DiscoveryService {
         activeIcp = legacyIcp;
       }
       const active = await tx.discoveryRun.findFirst({
-        where: { workspaceId: ctx.workspaceId, planId, status: { notIn: ['DONE', 'PARTIAL', 'FAILED', 'CANCELLED'] } },
+        where: { workspaceId: ctx.workspaceId, planId, OR: [
+          { status: { notIn: ['DONE', 'PARTIAL', 'FAILED', 'CANCELLED'] } },
+          // The child can outlive its parent. Never start another investigation over a live assignment.
+          { status: { in: ['DONE', 'PARTIAL'] }, executionExpiresAt: { gt: new Date() },
+            stats: { path: ['streaming', 'stages', 'l2TopKEnrich', 'status'], equals: 'running' } },
+        ] },
         select: { id: true },
       });
       if (active) {
@@ -286,9 +273,16 @@ export class DiscoveryService {
         return withProductIntent(query, intent.confirmed_products.length ? intent : icpIntent);
       });
       const runId = randomUUID();
+      const target = deliveryTarget ?? 100;
+      const prior = resumeRunId ? await previousDelivery(tx, {
+        workspaceId: ctx.workspaceId, planId: plan.id, icpId: plan.icpId, runId: resumeRunId.toLowerCase(),
+        requestedBy: ctx.userId, taskId: taskRef?.taskId, confirmationId: binding?.confirmationId, target,
+        executionQueries: snapshotFields(executionQueries), icpSnapshot: checked?.snapshot(runId) ?? null,
+      }) : {};
       if (binding && ctx.discoveryV3Task?.dispatchNotAfter) await assertDispatchWindow(tx, ctx.discoveryV3Task.dispatchNotAfter);
       const run = await tx.discoveryRun.create({ data: {
         id: runId,
+        stats: { deliveryTarget: target, ...prior },
         ...(checked && binding ? { confirmationId: binding.confirmationId, icpSnapshotVersion: 1,
           icpSnapshot: checked.snapshot(runId) as Prisma.InputJsonObject } : {}),
         workspaceId: ctx.workspaceId,
@@ -315,6 +309,8 @@ export class DiscoveryService {
           planId: plan.id,
           icpId: plan.icpId,
           crawlCompanyProfileId,
+          requestedBy: ctx.userId,
+          contactDiscoveryAllowed: mayRequestRunContacts(ctx),
           attemptId: run.executionAttemptId,
           requestSha256,
           expiresAt: expiresAt.toISOString(),
@@ -323,7 +319,7 @@ export class DiscoveryService {
           run2QuickScan: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_QUICK_SCAN ?? ''),
           run2Shadow: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_SHADOW ?? ''),
           ...(deliveryTarget ? { deliveryTarget } : {}),
-          ...(resumeRunId ? { resumeRunId } : {}),
+          ...(resumeRunId ? { resumeRunId: resumeRunId.toLowerCase() } : {}),
           ...(executionSnapshot ? { manufacturerNetworkExecution: { ...executionSnapshot, body: { ...executionSnapshot.body } } } : {}),
         },
       } });
@@ -441,10 +437,24 @@ export class DiscoveryService {
       const row = await tx.discoveryRun.findUnique({ where: { id: runId } });
       if (!row || !includeFinderDiagnostics) return row;
       const finder = await readFinderStops(tx, runId);
-      if (!finder) return row;
       const stats = row.stats && typeof row.stats === 'object' && !Array.isArray(row.stats) ? row.stats : {};
-      return { ...row, stats: { ...stats, finderAvailability: finder } };
-    });
+      if (!stats.deliveryTarget) return finder ? { ...row, stats: { ...stats, finderAvailability: finder } } : row;
+      // Counts cover the whole run. A paginated client cannot infer them from the visible rows.
+      const groups = await tx.discoveryCompanyJob.groupBy({
+        by: ['verdictQuick', 'verdictDeep', 'lastErrorCode'], where: { workspaceId: ctx.workspaceId, runId },
+        _count: { _all: true },
+      });
+      let assessed = 0, provisional = 0, pending = 0;
+      for (const group of groups) {
+        const n = group._count._all;
+        if (group.verdictDeep || group.verdictQuick) assessed += n;
+        if (group.lastErrorCode || group.verdictDeep === 'mismatch') continue;
+        if (group.verdictDeep === 'weak' || (!group.verdictDeep && group.verdictQuick)) pending += n;
+        if (!stats.streamingDelivery && (group.verdictDeep ?? group.verdictQuick) === 'match') provisional += n;
+      }
+      return { ...row, stats: { ...stats, ...(finder ? { finderAvailability: finder } : {}),
+        streamingQualification: { version: 'streaming-qualification/v1', assessed, provisional, pending } } };
+    }, { isolationLevel: 'RepeatableRead' });
     if (!run)
       throw new NotFoundException({
         error: { code: 'NOT_FOUND', message: 'run not found' },

@@ -19,6 +19,7 @@
  * 不做什么：不改已有非空 industry（自由文本原样保留）；不从域名 TLD 猜国家；不认识的值
  * 只进报告，不落库。
  */
+import { COUNTRY_ALIAS_CODES } from '../evaluation/keys';
 import { isIso3166Alpha2 } from '../common/iso3166';
 import { cpvSubtreePrefix } from './product-taxonomy-scope';
 import { ISIC_SEED, type IsicNode } from './isic-seed';
@@ -45,34 +46,6 @@ const ISO3_TO_ISO2: Readonly<Record<string, string>> = Object.freeze({
   BRA: 'BR',
   TUR: 'TR',
   AUS: 'AU',
-});
-
-const EXPLICIT_COUNTRY_TEXT_MAP: Readonly<Record<string, string>> = Object.freeze({
-  'hong kong': 'HK',
-  'hong kong, china': 'HK',
-  'hong kong sar': 'HK',
-  'hong kong sar, china': 'HK',
-  hongkong: 'HK',
-  '中国香港': 'HK',
-  '香港': 'HK',
-  taiwan: 'TW',
-  'taiwan, province of china': 'TW',
-  'taiwan, china': 'TW',
-  'republic of china': 'TW',
-  '台湾': 'TW',
-  '中国台湾': 'TW',
-  macao: 'MO',
-  macau: 'MO',
-  'macao, china': 'MO',
-  'macau, china': 'MO',
-  '中国澳门': 'MO',
-  '澳门': 'MO',
-  prc: 'CN',
-  'p.r.c.': 'CN',
-  'p.r. china': 'CN',
-  "people's republic of china": 'CN',
-  'mainland china': 'CN',
-  '中国大陆': 'CN',
 });
 
 /**
@@ -130,7 +103,7 @@ export function normalizeCountryValue(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
-  const explicit = EXPLICIT_COUNTRY_TEXT_MAP[lower];
+  const explicit = COUNTRY_ALIAS_CODES[trimmed.toUpperCase()];
   if (explicit) return explicit;
   const mapped = lookupCountryIso(trimmed) ?? lookupCountryIso(lower);
   if (mapped) return mapped;

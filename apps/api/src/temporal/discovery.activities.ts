@@ -72,6 +72,7 @@ import {
   ExecutionContext,
   SourceClass,
 } from '../discovery/provider-contract';
+import { resumeQueryCoverage, resumeRawCompanies, type PendingRawSource } from './streaming-resume';
 import { materializeRawCompanies } from '../discovery/materialize-raw-companies';
 import { materializeRunDirectoryCardDetails } from '../discovery/directory-card-detail-materialize';
 import {
@@ -3685,6 +3686,7 @@ export function createDiscoveryActivities(deps: {
       workspaceId: string;
       runId: string;
       exhaustedQueries?: ExhaustedQuery[];
+      resumeQueries?: true;
     }): Promise<{ companies: number; suppressed: number; poolCap?: { cap: number; skipped: number }; recoveredQueries?: DiscoveryQueryExecutionResult[] }> {
       const { context, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
       const plan = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
@@ -3701,6 +3703,13 @@ export function createDiscoveryActivities(deps: {
         const run = await lockDiscoveryRunReceiptState(tx, { runId: args.runId, planId: context.planId });
         if (run.status !== 'RUNNING') throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
         const stats = isPlainRecord(run.stats) ? run.stats : {};
+        const pendingRaw: PendingRawSource[] = [];
+        const inherited = args.resumeQueries && stats.streamingResumeRunId
+          ? await resumeQueryCoverage(tx, { workspaceId: args.workspaceId, runId: args.runId, planId: context.planId }, pendingRaw)
+          : undefined;
+        const previousAcks = new Set(inherited?.settled);
+        const previousLoss = new Set(inherited?.abandoned);
+        if (exhausted.some(q => previousAcks.has(q.ordinal) || previousLoss.has(q.ordinal))) invalidDiscoveryQueryReceiptIdentity();
         const loss = queryLossFromStats(stats);
         if (exhausted.length) {
           const failedKeys = exhausted.map(q => keys[q.ordinal]!);
@@ -3739,6 +3748,12 @@ export function createDiscoveryActivities(deps: {
         let acked = 0;
         let abandoned = 0;
         for (const row of rows) {
+          if (previousAcks.has(row.ordinal) || previousLoss.has(row.ordinal)) {
+            if (row.outcome !== 'INCOMPLETE') invalidDiscoveryQueryReceiptIdentity();
+            if (previousAcks.has(row.ordinal)) acked++;
+            else abandoned++;
+            continue;
+          }
           if (row.outcome === 'ABANDONED' && failedOrdinals.has(row.ordinal)) abandoned++;
           if (row.outcome !== 'ACKED') continue;
           const receipt = parseDiscoveryQueryReceipt(isPlainRecord(row.result) ? row.result.receipt : null);
@@ -3750,16 +3765,21 @@ export function createDiscoveryActivities(deps: {
         }
         const progressStats = recordStreamingL0QuerySettlement(stats, acked + abandoned, new Date().toISOString());
         // Commit the settled count and observed loss even when the coverage limit rejects this run.
-        if (progressStats !== stats || exhausted.length || !Object.hasOwn(stats, 'queryLoss')) {
+        if (inherited || progressStats !== stats || exhausted.length || !Object.hasOwn(stats, 'queryLoss')) {
           await tx.discoveryRun.update({
             where: { id: args.runId },
-            data: { stats: { ...progressStats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
+            data: { stats: { ...progressStats, queryLoss: loss,
+              ...(inherited ? { streamingQueryResume: inherited } : {}) } as unknown as Prisma.InputJsonValue },
           });
         }
-        return { covered: acked > 0 && acked + abandoned === plan.length && abandoned * 100 <= plan.length * Number(percent), recovered };
+        return { covered: acked > 0 && acked + abandoned === plan.length && abandoned * 100 <= plan.length * Number(percent), recovered, pendingRaw };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
       if (!proof.covered) {
         throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_COVERAGE_INCOMPLETE', 'DISCOVERY_QUERY_COVERAGE_INCOMPLETE');
+      }
+      if (proof.pendingRaw.length) {
+        await deps.prisma.withWorkspace(args.workspaceId, tx => resumeRawCompanies(tx, args, proof.pendingRaw),
+          DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS);
       }
       const result = await canonicalizeLegacyDiscoveryRun(args);
       return proof.recovered.length ? { ...result, recoveredQueries: proof.recovered } : result;

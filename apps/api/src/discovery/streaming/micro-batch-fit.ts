@@ -1,3 +1,5 @@
+import { prefilterCompany, type PrefilterCompany } from '../run2/quick-scan';
+import { RELATIONSHIP_ROLES, verifiedBuyerProof } from '../buyer-verification';
 import { FOUR_GATE_VERIFY_VERSION, toGateVerificationRecord, verifyFourGateConsistency } from '../judgment/gate-consistency';
 import { evidenceBlocksEnabled, formatPageEvidence, PAGE_EVIDENCE_PARSER_VERSION } from '../../adapters/page-evidence-blocks';
 import {
@@ -8,7 +10,7 @@ import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { StreamingQuickJudgeQueue } from './streaming-quick-judge-queue';
 import { enforceFitProductSubtype, fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
   type FitCitation, type SalesSearchOutcome } from './fit-evidence';
-import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
+import { currentSalesObservation, salesPageHash, type WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import type { EvidenceLimit } from './domain-resolver';
 import { scrubModelInputText } from './objective-company-extractor';
 import { createHash } from 'node:crypto';
@@ -17,7 +19,7 @@ import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import { inferredBuyerCountry, marketCountry, targetCountryCodes, type BuyerCountryEvidence,
   type CompanyLocationEvidence } from './qualification-evidence';
-import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
+import { channelMismatch, channelWeak, reconcileBuyerReview, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
   supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
 import { installationChannelEnabled } from '../buyer-segments';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -58,8 +60,7 @@ import { createBuyerSourceReview, type ReadBuyerSource } from './buyer-source-re
  * 3. Cache misses are grouped into compact micro-batches (default batch size 10, bounded concurrency 2-6)
  *    dispatched to fast tier (`discovery.quick_judge` / `deepseek-flash`) with a strictly byte-identical
  *    system prompt + ICP rubric prefix so provider Prompt Caching hits across all batches.
- * 4. ONLY borderline / ambiguous candidates (score in configurable borderline band or `weak`/`uncertain`
- *    verdict, ~15%) escalate to strong tier (`judgeCompanyFitV3` / `discovery.qualify_fit` / `gpt-6.2-sol`).
+ * 4. Escalate prospective matches, borderline candidates and possible mixed-role manufacturers.
  */
 
 const salesConfirmationSlots = new TenantConcurrencySemaphore({
@@ -77,6 +78,8 @@ export const DEFAULT_BORDERLINE_MIN_SCORE = 45;
 export const DEFAULT_BORDERLINE_MAX_SCORE = 74;
 
 export interface MicroBatchFitCandidate {
+  /** Local rule inputs only. Never serialize a canonical company's full attributes into a model request. */
+  readonly ruleCompany?: PrefilterCompany;
   readonly companyId: string;
   readonly profile: ObjectiveCompanyProfile;
   readonly rawEvidence?: FitV3CompanyEvidence;
@@ -86,7 +89,7 @@ export interface MicroBatchFitCandidate {
   readonly currentEvidence?: readonly WebsiteSalesEvidence[];
   readonly historicalEvidence?: readonly WebsiteSalesEvidence[];
   readonly searchSales?: (usedUrls: readonly string[], productGap: boolean) => Promise<SalesSearchOutcome>;
-  readonly confirmSalesPage?: (proof: WebsiteSalesEvidence) => Promise<boolean>;
+  readonly confirmSalesPage?: (proof: Pick<WebsiteSalesEvidence, 'url' | 'pageHash'>) => Promise<boolean>;
   readonly identityConflict?: boolean;
   readonly evidenceLimit?: EvidenceLimit;
   readonly authorizeExternalAction?: () => Promise<boolean>;
@@ -148,7 +151,8 @@ export interface RunMicroBatchFitInput {
     readonly sequence: string;
     readonly quickQueue?: StreamingQuickJudgeQueue;
     readonly onTiming: (companyId: string, stage: 'quickPermit' | 'quick' | 'strong' | 'strongPermit', ms: number) => void;
-    readonly onCompanyResolved: (result: MicroBatchFitCandidateResult) => void;
+    readonly onQuickVerdict?: (companyId: string, verdict: FitV3Result['verdict']) => Promise<void>;
+    readonly onCompanyResolved: (result: MicroBatchFitCandidateResult, proofPage?: SalesSearchOutcome['page']) => void;
     readonly onCompanyFailed: (companyId: string, timedOut: boolean) => void;
   };
   readonly onBatchResolved?: (items: readonly MicroBatchFitCandidateResult[]) => Promise<void> | void;
@@ -162,6 +166,8 @@ export interface RunMicroBatchFitOutput {
 }
 
 export interface FastBatchJudgmentItem {
+  readonly primary_role?: (typeof RELATIONSHIP_ROLES)[number];
+  readonly outsourcing_signal?: boolean;
   readonly index: number;
   readonly verdict: string;
   readonly score: number;
@@ -199,9 +205,10 @@ export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
     '硬边界：',
     '- 绝不因买家档案未提及卖方细分技术参数而降判或判 mismatch；',
     // Same wording with or without the installation channel: installers reach the strong judge by escalation.
-    '- 直接竞争的目标产品制造商标 peer_exclusion_hit；无关行业只标 industry_track_pass=false，纯服务只标 buyer_role_pass=false。兼售目标设备的安装或维修商按转售证据判断；',
+    '- 只有直接竞争且没有外购业务的目标产品制造商可标 peer_exclusion_hit。无关行业标 industry_track_pass=false。集团关系和零售身份按本次需求与实际采购证据判断。',
     '- 明确高质量买家给 match 且 score>=75；信息模糊/边界给 weak 或 uncertain 且 score 落在 45-74 供强模型复核；',
-    '- role_status 与 business_model_status 分别填 pass / fail / unclear。明确反证才填 fail；仅维修或品牌列表无法证实整机转售时填 unclear。明确制造同行、错行业仍按硬门排除。历史引文仅作补充，当前材料有矛盾时不能依靠旧说法通过。材料须证明本画像目标产品与买方关系，品牌并列不是分销证明。',
+    '- role_status 与 business_model_status 分别填 pass / fail / unclear，只有明确反证才填 fail。仅品牌并列、宽泛行业词或缺少产品页不能确认买家；采购、配套和转售分别举证。快判只决定调查优先级。',
+    '- primary_role 按本产品采购关系填写。制造商同时有外采、委托生产、集成或采购线索时 outsourcing_signal=true，交强判复核。未判明的角色填 unknown，不能仅因公司业务多元判负。',
     '- 每条输出必须携带精确对应的 index 与一句简明中文 reason。',
   ].join('\n');
   return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(canonicalIcp)}`);
@@ -222,18 +229,20 @@ function citationsFor(candidate: MicroBatchFitCandidate): FitCitation[] {
   ];
 }
 
-function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
+function fitCacheFactHash(candidate: MicroBatchFitCandidate, escalation: false | { minScore: number; maxScore: number }): string {
   // Cover all fast/strong inputs, including evidence outside the first sales statements.
-  // Exclude collection time and generated run/company IDs, which do not affect the verdict.
+  // A new fetch of identical content can restore eligibility after expiry. Reuse within the same freshness state.
   const raw = candidate.rawEvidence;
+  const now = Date.now();
   const useBlocks = evidenceBlocksEnabled();
   const versioned = useBlocks && (raw?.pageEvidence || raw?.overviewPage?.pageEvidence ||
     raw?.salesPages?.some(page => page.pageEvidence));
   const proofPage = (page: NonNullable<typeof raw>['overviewPage']) => page && ({
-    url: page.url, text: page.text,
+    url: page.url, text: page.text, current: currentSalesObservation(page.fetchedAt, now),
     ...(useBlocks && page.pageEvidence ? { evidenceText: formatSalesProofText(page) } : {}),
   });
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
+    rubric: FIT_V3_RUBRIC_VERSION, relationshipCheck: 'activity-v28', evidenceBlocks: useBlocks, escalation,
     version: versioned ? PAGE_EVIDENCE_PARSER_VERSION : 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined,
@@ -243,6 +252,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
     page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
     registeredCountry: candidate.verifiedRegistryCountry,
+    countries: candidate.buyerCountryEvidence, buyerPage: proofPage(candidate.buyerPage),
     marketNeedsVerification: candidate.marketNeedsVerification,
     productSubtypeNeedsVerification: candidate.productSubtypeNeedsVerification,
     locations: candidate.locationEvidence?.map(({ kind, country, url, quote }) => [kind, country, url, quote]),
@@ -311,7 +321,7 @@ function buildFastBatchSchema(batchSize: number): Record<string, unknown> {
             'score',
             'industry_track_pass',
             'buyer_role_pass', 'role_status', 'business_model_status',
-            'peer_exclusion_hit',
+            'peer_exclusion_hit', 'primary_role', 'outsourcing_signal',
             'reason',
           ],
           properties: {
@@ -323,6 +333,8 @@ function buildFastBatchSchema(batchSize: number): Record<string, unknown> {
             role_status: { type: 'string', enum: ['pass', 'fail', 'unclear'] },
             business_model_status: { type: 'string', enum: ['pass', 'fail', 'unclear'] },
             peer_exclusion_hit: { type: 'boolean' },
+            primary_role: { type: 'string', enum: RELATIONSHIP_ROLES },
+            outsourcing_signal: { type: 'boolean' },
             reason: { type: 'string', maxLength: 600 },
           },
         },
@@ -336,6 +348,7 @@ export function isBorderlineFastJudgment(
   bounds: { readonly minScore: number; readonly maxScore: number },
 ): boolean {
   if (!item) return true;
+  if (item.outsourcing_signal || (item.primary_role === 'unknown' && item.industry_track_pass)) return true;
   if (item.peer_exclusion_hit === true) return false;
   if (item.industry_track_pass === false || item.buyer_role_pass === false) return false;
   const rawVerdict = String(item.verdict ?? '').trim().toLowerCase();
@@ -420,9 +433,9 @@ export function limitWebsiteFit(result: FitV3Result, basis: EvidenceLimit): FitV
     REGISTRY_INACTIVE: '工商主体已休眠、注销或停止经营', REGISTRY_UNVERIFIED: '未能按官网或已有注册号核实经营主体', IDENTITY_CONFLICT: '官网与登记主体冲突或主体未经营',
   };
   const conflict = basis === 'IDENTITY_CONFLICT';
-  return { ...result, verdict: conflict ? 'mismatch' : result.verdict === 'match' ? 'weak' : result.verdict,
+  return reconcileBuyerReview({ ...result, verdict: conflict ? 'mismatch' : result.verdict === 'match' ? 'weak' : result.verdict,
     score: Math.min(conflict ? 0 : 74, result.score),
-    fitReasons: { ...result.fitReasons, reasons: [reasons[basis], ...result.fitReasons.reasons].slice(0, 6) } };
+    fitReasons: { ...result.fitReasons, reasons: [reasons[basis], ...result.fitReasons.reasons].slice(0, 6) } });
 }
 
 type MarketFitCandidate = Pick<MicroBatchFitCandidate, 'basis' | 'evidenceLimit' | 'identityConflict' |
@@ -432,10 +445,10 @@ type MarketFitCandidate = Pick<MicroBatchFitCandidate, 'basis' | 'evidenceLimit'
 };
 
 export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MarketFitCandidate): FitV3Result {
+  result = reconcileBuyerReview(result);
   if (candidate.evidenceLimit) return limitWebsiteFit(result, candidate.evidenceLimit);
   if (result.verdict !== 'match') return result;
-  if (candidate.identityConflict) return { ...result, verdict: 'weak', score: Math.min(74, result.score),
-    fitReasons: { ...result.fitReasons, reasons: ['官网与注册主体冲突，须核实身份', ...result.fitReasons.reasons] } };
+  if (candidate.identityConflict) return channelWeak(result, '官网与注册主体冲突，须核实身份');
   const p = candidate.profile;
   const targets = targetCountryCodes(icp.targetMarkets);
   if (!targets.length) return result;
@@ -553,6 +566,20 @@ export async function verifySingleCompanyMarketFit(input: {
 export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
   workspaceId: string, signal: AbortSignal | undefined, remainingStageMs: number, escalated: boolean,
   freshProductPage?: SalesSearchOutcome['page']): Promise<FitV3Result> {
+  if (result.verdict === 'match' && (!escalated || !verifiedBuyerProof(result.buyerProof))) {
+    return channelWeak(result, '初判仅供查看，等待核实买家与目标产品的关系。');
+  }
+  // Both fresh judgments and cache hits must satisfy the frozen qualification rules.
+  if (icp.rules?.length && result.verdict === 'match') {
+    const company = candidate.ruleCompany;
+    if (!company || company.id !== candidate.companyId) return channelWeak(result, '缺少本轮企业规则依据，须重新核实。');
+    const attrs = icp.companyAttributes as { strict_size_gate?: boolean; hard_size_gate?: boolean } | null;
+    const qualification = prefilterCompany(icp.rules, company, {
+      strictSizeGate: attrs?.strict_size_gate === true || attrs?.hard_size_gate === true,
+    });
+    if (qualification.verdict === 'exclude') return channelMismatch(result, '已命中本轮画像的排除条件。');
+    if (qualification.verdict !== 'match') return channelWeak(result, '画像必要条件尚未核实，保留候选并补查。');
+  }
   if (candidate.productSubtypeNeedsVerification) {
     result = enforceFitProductSubtype(result, icp, candidate.profile.domain, [candidate.buyerPage, freshProductPage]);
   }
@@ -581,7 +608,10 @@ export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, can
     : buyerSource.groupManufacturing ? '候选官网表明其为同品类制造集团的销售主体。'
     : buyerSource.groupBrandForReview ? '候选官网同时采用集团品牌和原经营名称，需核实销售主体归属。'
     : undefined;
-  const fit = groupReason ? channelWeak(revised, groupReason) : revised;
+  const unavailable = ['deadline', 'unavailable', 'limit'].includes(buyerSource.status) ||
+    buyerSource.groupCheckUnavailable || (buyerSource.websiteGroupAffiliation && !buyerSource.independentPurchasing);
+  const fit = groupReason ? channelWeak(revised, groupReason) : unavailable
+    ? channelWeak(revised, '购买主体或独立采购权待核，需补充主体证据。') : revised;
   return { ...fit, evidenceAudit: {
     basis: fit.evidenceAudit?.basis ?? candidate.basis ?? 'current_page',
     citations: fit.evidenceAudit?.citations ?? [],
@@ -669,6 +699,7 @@ export async function runMicroBatchStreamingFit(
           domain: candidate.profile.domain,
           phones: candidate.profile.switchboardPhones,
         });
+    const factHash = fitCacheFactHash(candidate, escalateBorderline && bounds);
     if (isPeerDomain || cnVerdict.excluded) {
       ruleVetoHits += 1;
       const baseVeto = peerExclusionVetoResult();
@@ -689,12 +720,11 @@ export async function runMicroBatchStreamingFit(
         source: 'rule_veto',
         escalated: false,
         icpVersionHash,
-        factVersionHash: fitCacheFactHash(candidate),
+        factVersionHash: factHash,
       };
       input.streaming?.onCompanyResolved(resolvedByIndex[i]!);
       return;
     }
-    const factHash = fitCacheFactHash(candidate);
     if (input.cache) {
       const richness = classifyProfileSummaryRichness(candidate.profile);
       const cached = await input.cache.get({
@@ -705,7 +735,7 @@ export async function runMicroBatchStreamingFit(
         summaryRichnessTier: richness.tier,
       });
       const verificationStartedAt = performance.now();
-      const pending = new Map<string, WebsiteSalesEvidence>();
+      const pending = new Map<string, Pick<WebsiteSalesEvidence, 'url' | 'pageHash'>>();
       let consistent = true;
       const hashes = new Map<string, string>();
       for (const proof of cached?.result.evidenceAudit?.citations ?? []) {
@@ -718,10 +748,39 @@ export async function runMicroBatchStreamingFit(
               item => item.url === proof.url && item.pageHash === proof.pageHash)) continue;
         pending.set(proof.url, proof);
       }
+      const buyer = cached?.result.buyerProof;
+      if (cached?.result.verdict === 'match') {
+        if (!verifiedBuyerProof(buyer) || !companyWebsiteSource(buyer.url, candidate.profile.domain) ||
+            (hashes.has(buyer.url) && hashes.get(buyer.url) !== buyer.pageHash)) {
+          consistent = false;
+        } else {
+          // A strong judgment may be grounded in a separate product lookup with zero sales citations.
+          const current = [candidate.buyerPage, candidate.rawEvidence?.overviewPage,
+            ...candidate.rawEvidence?.salesPages ?? []].filter(page => page?.url === buyer.url);
+          const attrs = input.icp.companyAttributes as { product_scope?: { strictBuyerRoles?: unknown } } | null;
+          const strict = attrs?.product_scope?.strictBuyerRoles === true;
+          if (current.length) consistent &&= current.every(page => !!page && salesPageHash(page.text) === buyer.pageHash &&
+            (!strict || page.fetchedAt === buyer.observedAt));
+          // A boolean confirmation cannot reconstruct the current role's run-bound declaration.
+          else if (strict) consistent = false;
+          else pending.set(buyer.url, buyer);
+        }
+      }
+      if (consistent && cached?.result.verdict === 'match' && buyer?.support) {
+        const support = buyer.support;
+        const current = [candidate.buyerPage, candidate.rawEvidence?.overviewPage,
+          ...candidate.rawEvidence?.salesPages ?? []].filter(page => page?.url === support.url);
+        if (!companyWebsiteSource(support.url, candidate.profile.domain) ||
+            (support.url === buyer.url && support.pageHash !== buyer.pageHash) ||
+            (hashes.has(support.url) && hashes.get(support.url) !== support.pageHash)) consistent = false;
+        else if (current.length) consistent = current.every(page => !!page && salesPageHash(page.text) === support.pageHash);
+        else pending.set(support.url, support);
+      }
       const verified = consistent && (await Promise.all([...pending.values()].map(proof =>
         salesConfirmationSlots.withTenantSlot(input.workspaceId, async () =>
           Boolean(await candidate.confirmSalesPage?.(proof)), input.signal)))).every(Boolean);
-      if (cached && verified &&
+      if (cached && cached.result.rubricVersion === FIT_V3_RUBRIC_VERSION && verified &&
+          (cached.result.verdict !== 'match' || (cached.tier === 'escalated' && verifiedBuyerProof(cached.result.buyerProof))) &&
           (cached.tier !== 'fast' || cached.result.fitReasons.gate_verification?.version === FOUR_GATE_VERIFY_VERSION) &&
           !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
         cacheHits += 1;
@@ -851,6 +910,7 @@ export async function runMicroBatchStreamingFit(
         }
         const quickFit = fastItem && toFitV3ResultFromFast(fastItem);
         const fastVerdict = quickFit?.verdict;
+        if (fastVerdict) await input.streaming?.onQuickVerdict?.(entry.candidate.companyId, fastVerdict);
         const channelIcp = distributionTerms.length > 0 && targetsDistributors(input.icp);
         const manufacturingCodes = entry.candidate.rawEvidence?.registryManufacturingCodes ?? [];
         const ownBrand = channelIcp && hasOwnBrandSignal(p, distributionTerms, overview?.text);
@@ -866,7 +926,7 @@ export async function runMicroBatchStreamingFit(
           (fastItem.buyer_role_pass || fastItem.industry_track_pass || hasProductTerm(described, applicationTerms)) &&
           relevantSalesEvidence(citations, terms).length === 0;
         let needsEscalation = !entry.candidate.evidenceLimit && escalateBorderline &&
-          (unclear || mixedSales || isBorderlineFastJudgment(fastItem, bounds));
+          (fastVerdict === 'match' || unclear || mixedSales || isBorderlineFastJudgment(fastItem, bounds));
         let finalResult: FitV3Result;
         let source: MicroBatchFitResolutionSource;
         let escalated = false;
@@ -909,7 +969,7 @@ export async function runMicroBatchStreamingFit(
           ((p.ownManufacturing === true || manufacturingCodes.length > 0) && hasProductTerm(described, distributionTerms)));
         let resolvedCandidate = entry.candidate;
         const hardQuickReject = Boolean(
-          fastItem && !mixedSales && (
+          fastItem && !mixedSales && !fastItem.outsourcing_signal && !needsEscalation && (
             fastItem.peer_exclusion_hit === true ||
             fastItem.industry_track_pass === false ||
             fastItem.buyer_role_pass === false ||
@@ -1045,7 +1105,9 @@ export async function runMicroBatchStreamingFit(
         const marketCheckIncomplete = Boolean(
           marketEvidence && (marketEvidence.status === 'limit' || marketEvidence.status === 'deadline' || marketEvidence.status === 'unavailable'),
         );
+        // Search supplements arrive after the cache lookup. An expired page cannot seed a negative result.
         if (input.cache && (Boolean(fastItem) || escalated) &&
+            (!search?.page || currentSalesObservation(search.page.fetchedAt)) &&
             (!marketCheckIncomplete || resolvedItem.result.verdict === 'match') &&
             (!search || search.status === 'verified' || (!productGap && search.status === 'no_evidence')) &&
             !resolvedCandidate.evidenceLimit && citations.every(citation => companyWebsiteSource(citation.url, p.domain))) {
@@ -1062,7 +1124,8 @@ export async function runMicroBatchStreamingFit(
           }
         }
         resolvedByIndex[entry.originalIndex] = resolvedItem;
-        input.streaming?.onCompanyResolved(resolvedItem);
+        // Only the in-process writeback sees the corroborating page. It must never enter a cache or event.
+        input.streaming?.onCompanyResolved(resolvedItem, search?.page);
         return resolvedItem;
       };
       const settled = await Promise.allSettled(batchEntries.map((entry, index) =>

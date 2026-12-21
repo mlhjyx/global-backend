@@ -47,6 +47,8 @@ function selection(attributes: unknown) {
   const roles = scope.selectedBuyerRoles;
   return Array.isArray(roles) && roles.every(isRole) ? roles : [];
 }
+// Evidence for a contractor review does not turn a preference into a delivery restriction.
+const PROJECT_ROLES: BuyerRole[] = ['epc', 'installer', 'developer'];
 interface RoleFact { role: BuyerRole; quoteHash: string }
 interface RoleProof { sourceUrl: string; observedAt: string; pageHash: string; facts: RoleFact[] }
 function bindingHash(
@@ -64,43 +66,59 @@ export function collectBuyerRoleEvidence(
   attributes: unknown, binding: Binding & { runId: string },
   candidate: { buyerPage?: CompanyOverviewPage; identityConflict?: boolean; evidenceLimit?: unknown },
 ) {
-  const roles = selection(attributes);
+  const selected = selection(attributes);
+  const roles = selected ?? PROJECT_ROLES;
   const page = candidate.buyerPage;
   if (!roles?.length || !page || candidate.identityConflict || candidate.evidenceLimit ||
       !companyWebsiteSource(page.url, binding.domain) || !Number.isFinite(Date.parse(page.fetchedAt))) return undefined;
   const terms = directProductTerms(readProductIntent(attributes));
   if (!terms.length) return undefined;
+  const facts = declaredBuyerRoles(page.text, terms).filter(fact => selected || PROJECT_ROLES.includes(fact.role));
+  if (!facts.length) return undefined;
+  const proof = {
+    sourceUrl: page.url, pageHash: salesPageHash(page.text), observedAt: page.fetchedAt, facts,
+  };
+  return { ...proof, binding: bindingHash(binding, binding.runId, roles, attributes, proof) };
+}
+
+/** Use the same evidence standard at judgment time and when claiming the restricted role. */
+export function declaredBuyerRoles(text: string, terms: readonly string[]): RoleFact[] {
   const proofs = new Map<BuyerRole, string>();
-  for (const sentence of page.text.normalize('NFKC').split(/[.?!。？！;；\n]+/u)) {
+  for (const sentence of text.normalize('NFKC').split(/[.?!。？！;；\n]+/u)) {
     const line = sentence.trim().replace(/\s+/gu, ' ');
     if (!line || line.length > 360 || !hasProductTerm(line, terms)) continue;
     if (/^(?:we|wir|本公司|我司|我们|我厂).{0,50}(?:\b(?:no longer|not|never|formerly|nicht|kein)\b|不再|不是|并非)/iu.test(line)) {
-      return undefined;
+      return [];
     }
-    if (/\b(?:not|never|formerly|without|except|no longer|looking for|seeking|customers?|clients?|but)\b|不|并非|曾经|除外|寻找|客户/iu.test(line)) continue;
+    if (/\b(?:not|never|formerly|without|except|no longer|looking for|seeking|but)\b|不|并非|曾经|除外|寻找|客户/iu.test(line)) continue;
     for (const role of Object.keys(ROLE_DECLARATIONS) as BuyerRole[]) {
       const match = ROLE_DECLARATIONS[role].exec(line);
       const object = match?.[1] ?? match?.[2];
       if (!object || (/^\p{Script=Han}/u.test(line) && !CHINESE_BUSINESS[role].test(object))) continue;
+      if (/\b(?:only|solely|exclusively)\b.{0,50}\b(?:parts?|spares?|repairs?|components?|accessories)\b|仅(?:供应|提供|维修).{0,30}(?:配件|备件)/iu.test(object)) continue;
       // Keep the product tied to the declared activity, not a later clause or an accessory.
       const subject = object.split(/\b(?:and|but|for|to|who|that|using|with)\b|[,，、]|以及|并且|用于/iu)[0]!;
       if (!hasProductTerm(subject, terms) || /\b(?:spares?|parts?|components?|accessories|repairs?)\b|零配件|配件|备件/iu.test(subject)) continue;
       proofs.set(role, salesPageHash(line));
     }
   }
-  if (!proofs.size) return undefined;
-  const proof = {
-    sourceUrl: page.url, pageHash: salesPageHash(page.text), observedAt: page.fetchedAt,
-    facts: [...proofs].map(([role, quoteHash]) => ({ role, quoteHash })),
-  };
-  return { ...proof, binding: bindingHash(binding, binding.runId, roles, attributes, proof) };
+  return [...proofs].map(([role, quoteHash]) => ({ role, quoteHash }));
 }
 
 export function buyerRoleStatus(
   attributes: unknown, binding: Binding, fitReasons: unknown,
 ): BuyerRoleStatus | undefined {
   const roles = selection(attributes);
-  if (!roles) return undefined;
+  return roles ? boundRoleStatus(attributes, binding, fitReasons, roles) : undefined;
+}
+
+export function scoringBuyerRoleStatus(attributes: unknown, binding: Binding, fitReasons: unknown) {
+  const strict = buyerRoleStatus(attributes, binding, fitReasons);
+  if (strict || record(record(fitReasons).buyerVerification).primaryRole !== 'project_contractor') return strict;
+  return boundRoleStatus(attributes, binding, fitReasons, PROJECT_ROLES) === 'matched' ? 'matched' : undefined;
+}
+
+function boundRoleStatus(attributes: unknown, binding: Binding, fitReasons: unknown, roles: readonly BuyerRole[]): BuyerRoleStatus {
   const { buyerRunId, buyerRoleEvidence } = record(fitReasons);
   const proof = record(buyerRoleEvidence);
   const validHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);

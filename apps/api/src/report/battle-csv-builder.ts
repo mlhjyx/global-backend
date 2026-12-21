@@ -11,8 +11,6 @@ import { formatDisplayContactName } from '../discovery/contact-name-review';
 import { IMAGE_OCR_PENDING_DISPLAY_TAG, isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
-  buildForwardableBlurb,
-  buildLinkedInCoPilotPlaybook,
   buildReferralFirstInfoDraft,
   classifyBuyingCommitteeTrack,
   classifyContactChannelTier,
@@ -149,15 +147,6 @@ function isCompanyLinkedinUrl(url: string): boolean {
   const path = parseLinkedinPathname(url);
   return path !== null && (path.startsWith('/company/') || path.startsWith('/showcase/'));
 }
-
-const DEFAULT_PRODUCT_BY_LANGUAGE: Readonly<Record<string, string>> = Object.freeze({
-  it: 'componenti e prodotti industriali OEM/ODM',
-  de: 'Industrieprodukte (OEM/ODM)',
-  es: 'productos industriales OEM/ODM',
-  fr: 'produits industriels OEM/ODM',
-  pt: 'produtos industriais OEM/ODM',
-  en: 'industrial OEM/ODM products',
-});
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -628,33 +617,18 @@ function cleanLinkedInFragment(raw: string): string {
 function buildValidatedLinkedInNote(args: {
   firstName: string;
   nameDerivedPendingReview?: boolean;
-  companyName: string;
   sellerValueProp: string;
   commonGroundHook: string | null;
 }): string | null {
-  const playbook = buildLinkedInCoPilotPlaybook({
-    firstName: args.nameDerivedPendingReview ? '' : args.firstName,
-    nameDerivedPendingReview: args.nameDerivedPendingReview,
-    language: 'en',
-    companyName: args.companyName,
-    sellerValueProp: args.sellerValueProp,
-    commonGroundHook: args.commonGroundHook,
-  });
-  const primary = args.commonGroundHook
-    ? playbook.templates.common_ground
-    : playbook.templates.differentiated_cold;
+  const name = args.nameDerivedPendingReview ? '' : cleanLinkedInFragment(args.firstName);
+  const greeting = name ? `Hi ${name},` : 'Hello,';
+  const hook = args.commonGroundHook ? ` I noticed ${cleanLinkedInFragment(args.commonGroundHook)}.` : '';
+  const product = cleanLinkedInFragment(args.sellerValueProp);
+  if (!product) return null;
+  const question = ` Would you be open to discussing ${product}?`;
+  const primary = greeting + hook + question;
   if (validateLinkedInConnectionNote(primary).ok) return primary;
-
-  const safeProp = cleanLinkedInFragment(args.sellerValueProp) || DEFAULT_PRODUCT_BY_LANGUAGE.en;
-  const fallback = cleanLinkedInFragment(
-    buildLinkedInCoPilotPlaybook({
-      firstName: args.nameDerivedPendingReview ? '' : cleanLinkedInFragment(args.firstName),
-      nameDerivedPendingReview: args.nameDerivedPendingReview,
-      language: 'en',
-      companyName: cleanLinkedInFragment(args.companyName) || 'your company',
-      sellerValueProp: safeProp,
-    }).templates.differentiated_cold,
-  );
+  const fallback = greeting + question;
   return validateLinkedInConnectionNote(fallback).ok ? fallback : null;
 }
 
@@ -669,7 +643,7 @@ function buildBattleOutreachCopy(args: {
   isPersonalEmail: boolean;
   contactLinkedin: string | null;
   commonGroundHook: string | null;
-}): { linkedinNote: string | null; referralInfoDraft: string | null; forwardableBlurb: string } {
+}): { linkedinNote: string | null; referralInfoDraft: string | null; forwardableBlurb: string | null } {
   const {
     input,
     effectiveCountry,
@@ -683,14 +657,9 @@ function buildBattleOutreachCopy(args: {
     commonGroundHook,
   } = args;
   const language = languageForCountry(effectiveCountry);
-  const productFallback = DEFAULT_PRODUCT_BY_LANGUAGE[language] ?? DEFAULT_PRODUCT_BY_LANGUAGE.en;
-  const sellerName = sanitizeOutreachTextForLanguage(input.sellerName, language, 'Our Manufacturing Team');
-  const sellerProduct = sanitizeOutreachTextForLanguage(input.sellerProductSummary, language, productFallback);
-  const linkedinValueProp = sanitizeOutreachTextForLanguage(
-    input.sellerProductSummary,
-    'en',
-    DEFAULT_PRODUCT_BY_LANGUAGE.en,
-  );
+  const sellerName = sanitizeOutreachTextForLanguage(input.sellerName, language, '');
+  const sellerProduct = sanitizeOutreachTextForLanguage(input.sellerProductSummary, language, '');
+  if (!sellerProduct || !sellerName) return { linkedinNote: null, referralInfoDraft: null, forwardableBlurb: null };
   // #96-1：按语种映射部门称呼（零汉字），绝不把中文 track.label 写进外语信。
   const targetDepartmentLabel = localizedDepartmentLabel(track.track, language);
   const nameDerivedPendingReview = leadContact?.nameDerivedPendingReview === true;
@@ -702,8 +671,7 @@ function buildBattleOutreachCopy(args: {
       ? buildValidatedLinkedInNote({
           firstName,
           nameDerivedPendingReview,
-          companyName: input.company.name,
-          sellerValueProp: linkedinValueProp,
+          sellerValueProp: sellerProduct,
           commonGroundHook,
         })
       : null;
@@ -718,19 +686,21 @@ function buildBattleOutreachCopy(args: {
           sellerLegalName: sellerName,
         })
       : null;
-  const forwardableBlurb = buildForwardableBlurb({
-    language,
-    buyerCompanyName: input.company.name,
-    targetDept: targetDepartmentLabel,
-    sellerProductSummary: sellerProduct,
-    sellerLegalName: sellerName,
-  });
+  // A verified product does not establish factory ownership, certifications or lead times.
+  const introductions: Record<string, string> = {
+    de: `${sellerName} möchte mit Ihrem Team über ${sellerProduct} sprechen. Wer wäre dafür zuständig?`,
+    it: `${sellerName} vorrebbe parlare con il vostro team di ${sellerProduct}. A chi possiamo rivolgerci?`,
+    es: `${sellerName} quisiera hablar con su equipo sobre ${sellerProduct}. ¿Con quién podemos contactar?`,
+    pt: `${sellerName} gostaria de falar com sua equipe sobre ${sellerProduct}. Com quem podemos falar?`,
+    fr: `${sellerName} souhaite échanger avec votre équipe au sujet de ${sellerProduct}. Qui pouvons-nous contacter ?`,
+    en: `${sellerName} would like to discuss ${sellerProduct} with your team. Who would be the right person to contact?`,
+  };
+  const introduction = introductions[language] ?? introductions.en;
+  const forwardableBlurb = `${targetDepartmentLabel} — ${introduction}`;
   return {
     linkedinNote,
-    referralInfoDraft: referralDraft
-      ? `${referralDraft.subject} — ${referralDraft.body.replace(/\n+/gu, ' ')}`
-      : null,
-    forwardableBlurb,
+    referralInfoDraft: referralDraft ? `${referralDraft.subject} — ${introduction}` : null,
+    forwardableBlurb: forwardableBlurb.split(/\s+/u).length <= 60 ? forwardableBlurb : null,
   };
 }
 

@@ -49,13 +49,14 @@ export interface VerificationWaterfallInput {
   authorizeExternalAction?: () => Promise<boolean>;
   /** 每个地址最多供应商调用次数（默认 6）。 */
   maxCalls?: number;
-  /** 每步调用前的钩子（限流/计数）；抛错 = fail-fast 中止本次瀑布（限流器故障不静默续跑）。 */
-  beforeCall?: (provider: EmailVerificationProvider) => Promise<void> | void;
+  /** A false decision stops before dispatch and returns already completed votes. Thrown errors still propagate. */
+  beforeCall?: (provider: EmailVerificationProvider) => Promise<void | boolean> | void | boolean;
   /** 可选外部取消信号，透传给供应商 HTTP 请求。 */
   signal?: AbortSignal;
 }
 
 export type WaterfallStopReason =
+  | 'authorization_denied'
   /** 主验 invalid（5xx 强否定）——不需要第二票。 */
   | 'invalid'
   /** 主验/二次确认后状态已收敛（VALID / CATCH_ALL_RISKY / UNKNOWN 且无更多可做）。 */
@@ -124,7 +125,10 @@ export async function runVerificationWaterfall(
       stopReason = 'budget';
       return { resolved: resolveVerificationVotes(votesFrom(steps, input.priorVotes)), steps, providerCalls: steps.length, costMicrousd, stopReason };
     }
-    await input.beforeCall?.(provider);
+    if (await input.beforeCall?.(provider) === false) {
+      return { resolved: resolveVerificationVotes(votesFrom(steps, input.priorVotes)), steps,
+        providerCalls: steps.length, costMicrousd, stopReason: 'authorization_denied' };
+    }
     const result = await provider.verify({
       email: input.email,
       ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),

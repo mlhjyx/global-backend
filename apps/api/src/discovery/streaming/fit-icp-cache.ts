@@ -114,6 +114,7 @@ export function computeIcpVersionHash(icp: FitV3IcpContext): string {
   const canonical = canonicalizeForHash({
     ...(segments.length ? { segmentEvidence: segments.map(segment => SEGMENT_EVIDENCE[segment]) } : {}),
     ...(installationChannelEnabled(icp.companyAttributes) ? { installationEvidence: INSTALLATION_CHANNEL_EVIDENCE } : {}),
+    ...(icp.rules?.length ? { rules: icp.rules } : {}),
     name: icp.name,
     targetMarkets: icp.targetMarkets ?? [],
     exclusions: icp.exclusions ?? [],

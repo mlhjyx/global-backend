@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { RequestContext } from '../auth/request-context';
 import { isIso3166Alpha2 } from '../common/iso3166';
+import { hasProductTerm } from '../discovery/product-intent';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   COMTRADE_HS_CATALOG,
@@ -74,10 +75,11 @@ function inferEntriesFromSellerContext(texts: readonly { text: string; source: s
     for (const item of texts) {
       const lower = item.text.toLowerCase();
       if (!lower) continue;
-      let hits = 0;
-      for (const kw of entry.keywords) {
-        if (lower.includes(kw.toLowerCase())) hits += 1;
-      }
+      // Use complete words for Latin product names and acronyms. A script
+      // boundary in a mixed label such as LED灯 separates the model from its noun.
+      const latinText = lower.replace(/\p{Script=Han}+/gu, ' ');
+      const hits = entry.keywords.filter(kw =>
+        hasProductTerm(/\p{Script=Han}/u.test(kw) ? lower : latinText, [kw])).length;
       if (hits > bestScore) {
         bestScore = hits;
         bestSource = item.source;
@@ -121,16 +123,8 @@ function resolveMatchedEntries(
     }
   }
 
-  const inferred = inferEntriesFromSellerContext(sellerTexts);
-  if (inferred.length > 0) {
-    return { entries: inferred, inferredFrom: 'offerings_and_industry' };
-  }
-
-  const fallback = COMTRADE_HS_CATALOG.find((e) => e.code === DEFAULT_FALLBACK_HS_CODE)!;
-  return {
-    entries: [{ entry: fallback, matchedFrom: 'default_general_b2b', score: 0 }],
-    inferredFrom: 'fallback_general',
-  };
+  // Unmapped products have no basis for a ranking. An explicit HS 847989 remains valid above.
+  return { entries: inferEntriesFromSellerContext(sellerTexts), inferredFrom: 'offerings_and_industry' };
 }
 
 function aggregateRecommendations(
@@ -250,7 +244,7 @@ export class ComtradeMarketRecommendationService {
           matchedFrom,
         })),
         inferredFrom,
-        dataSource: 'un_comtrade_live',
+        dataSource: 'un_comtrade_baseline_v1',
         referenceYear: Number(COMTRADE_MONTHLY_PERIOD.slice(0, 4)),
         referencePeriod: COMTRADE_MONTHLY_PERIOD,
         coverage,

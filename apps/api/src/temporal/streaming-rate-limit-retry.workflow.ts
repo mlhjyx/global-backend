@@ -8,6 +8,7 @@ import {
 } from '@temporalio/workflow';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { decodeCustomerCommand, type CustomerCommand } from './customer-command';
+import { STREAMING_DELIVERY_PATCH } from './discovery.streaming-knobs';
 import type { StreamingDiscoveryActivities } from './discovery.streaming.activities';
 import type { StreamingRateLimitDeferredCompany } from './streaming-l1-micro-batch.activity';
 
@@ -59,7 +60,7 @@ function isLeaseExpiredError(error: unknown): boolean {
  * - 承接退避等待 `> 5m`（如 30 分钟阶梯或长 `Retry-After <= 1h`）的公司，
  *   以 `ParentClosePolicy.ABANDON` 异步运行于原 `DiscoveryRunRequested` 3h 租约内；
  * - 睡眠期间用 Temporal 持久定时器 `sleep()`，占 0 Worker 槽位；
- * - 到期后带独立 `attemptNonce` 重跑 L1 微批，对恢复为 `match` 的公司补跑 L2 联系人。
+ * - 到期后带独立 `attemptNonce` 重跑 L1 微批。迟到判定只补证据，不能扩充已锁定的交付名单。
  */
 export async function streamingRateLimitRetryWorkflow(
   input: StreamingRateLimitRetryWorkflowInput,
@@ -79,6 +80,7 @@ export async function streamingRateLimitRetryWorkflow(
       : {}),
   };
 
+  const evidenceOnly = patched(STREAMING_DELIVERY_PATCH);
   let pending = [...input.items].sort((a, b) => a.nextRetryAtMs - b.nextRetryAtMs);
   const maxRounds = Math.min(MAX_RETRY_ROUNDS, Math.max(1, input.maxRounds ?? MAX_RETRY_ROUNDS));
   let recovered = 0;
@@ -128,7 +130,8 @@ export async function streamingRateLimitRetryWorkflow(
         }
       }
 
-      for (const item of batchRes.results) {
+      // Replay the old commands only. Current activities require an admitted delivery position.
+      for (const item of evidenceOnly ? [] : batchRes.results) {
         if (item.verdict !== 'match') continue;
         try {
           await retryActivities.enrichStreamingTopKCompany({

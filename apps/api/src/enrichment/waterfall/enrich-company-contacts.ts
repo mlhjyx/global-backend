@@ -80,6 +80,7 @@ export interface EnrichCompanyContactsDeps {
   catchAllResolver?: EmailVerificationProvider | null;
   circuits?: CircuitBreakerStore;
   dispatchFinder?: FinderDispatch;
+  authorizeExternalAction?: () => Promise<boolean>;
   clock?: () => Date;
   actorId?: string;
 }
@@ -90,6 +91,7 @@ export type EnrichCompanyContactsStatus =
   | 'skipped_company_cap';
 
 export interface EnrichCompanyContactsResult {
+  authorizationDenied?: boolean;
   companyId: string;
   tier: 'A' | 'B';
   /** company 无域（无法富集）时非空。 */
@@ -208,6 +210,7 @@ export async function enrichCompanyContacts(
   let remainingFinderCalls = finderCallCap;
   let costMicrousd = 0;
   let attempted = 0;
+  let authorizationDenied = false;
   let deadlineHit = false;
   let rateLimited = false;
   const blockedFinders = new Set<EmailEnrichmentAdapter['key']>();
@@ -241,6 +244,8 @@ export async function enrichCompanyContacts(
         maxVerificationCalls: input.maxVerificationCalls,
         onRateLimited: () => { rateLimited = true; },
         dispatchFinder: deps.dispatchFinder,
+        authorizeExternalAction: deps.authorizeExternalAction,
+        onAuthorizationDenied: () => { authorizationDenied = true; },
         onFinderBlocked: (provider, reason, stop) => {
           blockedFinders.add(provider);
           if (reason === 'provider_unavailable') unavailable.set(provider, stop ?? { reason: 'unknown', until: null });
@@ -276,6 +281,7 @@ export async function enrichCompanyContacts(
       remainingFinderCalls -= 'finderAttempts' in result ? result.finderAttempts : 0;
     }
     results.push({ contactId: contact.id, status: result.status });
+    if (authorizationDenied) break;
   }
 
   return {
@@ -284,6 +290,7 @@ export async function enrichCompanyContacts(
     attempted,
     costMicrousd,
     deadlineHit,
+    ...(authorizationDenied ? { authorizationDenied } : {}),
     ...(rateLimited ? { rateLimited } : {}),
     ...(unavailable.size ? {
       finderStops: [...unavailable].map(([provider, stop]) => ({ provider, ...stop })),

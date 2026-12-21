@@ -1,4 +1,3 @@
-import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { enqueueRecoveryRejudge } from './website-recovery-rejudge';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
@@ -8,9 +7,6 @@ import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
-import { discoverContactsCore } from '../discovery/contact-discovery-core';
-import { createRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
-import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { detectImportedBuyerInTx } from '../discovery/imported-buyer';
 import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
 import { extractCompanyWebsiteStreaming } from '../discovery/streaming/raw-http-extractor';
@@ -25,7 +21,6 @@ import {
 import type { WebsiteBlockedRetryWorkflowInput } from '../relay/website-blocked-retry-command';
 import { startActivityHeartbeat } from './activity-heartbeat';
 import { withCustomerCommand } from './customer-command.repository';
-import { resolveStreamingContactDiscoveryLawfulBasis } from './streaming-contact-enrichment';
 import { freshDeliveryProfile } from './streaming-delivery-facts';
 import { persistStreamingExtractionFacts } from './streaming-extraction-persist';
 
@@ -125,18 +120,10 @@ export function createWebsiteBlockedRetryActivities(
             company.id,
             company.attributes,
           );
-          const dmProvider =
-            typeof tx.dataProvider?.findUnique === 'function'
-              ? await tx.dataProvider.findUnique({
-                  where: { key: 'decision_maker' },
-                  select: { config: true },
-                })
-              : null;
           return {
             kind: 'ready' as const,
             company,
             isImportedBuyer,
-            dmConfig: dmProvider?.config,
           };
         },
       );
@@ -147,7 +134,7 @@ export function createWebsiteBlockedRetryActivities(
       if (loaded.kind === 'not_found') {
         return { outcome: 'skipped_not_found' };
       }
-      const { company, isImportedBuyer, dmConfig } = loaded;
+      const { company, isImportedBuyer } = loaded;
       if (!company.domain || !company.domain.trim()) {
         return { outcome: 'skipped_no_domain' };
       }
@@ -231,7 +218,7 @@ export function createWebsiteBlockedRetryActivities(
       let pagesFetched = 0;
       let revision: Pick<WebsiteBlockedRetryOutcome, 'evidenceChanged' | 'rejudgeQueued' | 'rejudgeReason' | 'rejudgeId'> =
         { rejudgeQueued: false, rejudgeReason: 'no_usable_content' };
-      let contactsCreated = 0;
+      const contactsCreated = 0;
       let contactsSkippedNoMatchingLead = false;
 
       try {
@@ -317,82 +304,9 @@ export function createWebsiteBlockedRetryActivities(
           if (revision.rejudgeReason === 'identity_changed') return { outcome: 'skipped_not_found', pagesFetched, ...revision };
         }
 
-        if (deps.providers) {
-          // M6 主控裁定：沿用「L2 只对 match 公司跑」现行规则，仅本空间已有匹配线索的公司补联系人；其余只补 L1 画像，等下一次判定。
-          const matchingLeads = await deps.prisma.withWorkspace(
-            input.workspaceId,
-            async (tx) =>
-              tx.lead.findMany({
-                where: {
-                  workspaceId: input.workspaceId,
-                  canonicalCompanyId: input.companyId,
-                  ...(input.icpId ? { icpId: input.icpId } : {}),
-                  AND: representativeLeadWhere(),
-                  status: { notIn: ['REJECTED', 'SUPPRESSED'] },
-                  queue: { not: 'suppressed' },
-                  OR: [
-                    { fitVerdict: 'match' },
-                    { status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] } },
-                  ],
-                },
-                take: 2, select: { id: true },
-              }),
-          );
-          if (!matchingLeads.length) {
-            contactsSkippedNoMatchingLead = true;
-          } else {
-          heartbeat.checkpoint('contact_discovery');
-          const configuredBasis = resolveStreamingContactDiscoveryLawfulBasis(
-            process.env.STREAMING_CONTACT_LAWFUL_BASIS,
-            dmConfig,
-          );
-          if (configuredBasis) {
-            const lawfulBasis = stampLawfulBasis(
-              configuredBasis,
-              `website-blocked-retry:${input.commandId}`,
-              new Date(nowFn()).toISOString(),
-            );
-            try {
-              const beforeIds = await deps.prisma.withWorkspace(
-                input.workspaceId,
-                async (tx) => {
-                  const rows = await tx.canonicalContact.findMany({
-                    where: { workspaceId: input.workspaceId, companyId: input.companyId },
-                    select: { id: true },
-                  });
-                  return new Set(rows.map((r) => r.id));
-                },
-              );
-              const contactRes = await discoverContactsCore(
-                {
-                  prisma: deps.prisma,
-                  providers: deps.providers,
-                },
-                {
-                  workspaceId: input.workspaceId,
-                  companyId: input.companyId,
-                  ...(matchingLeads.length === 1 ? { icpId: input.icpId, leadId: matchingLeads[0]!.id } : {}),
-                  lawfulBasis,
-                  operationId: runId,
-                  runPersonModelBudget: createRunPersonContactModelBudget(),
-                  ...(ensured.prefetchedHomepage
-                    ? { prefetchedHomepage: ensured.prefetchedHomepage }
-                    : {}),
-                  audit: {
-                    actorId: 'website-blocked-retry',
-                    actorKind: 'system',
-                    purpose: 'contact_discovery',
-                    correlationId: runId,
-                  },
-                },
-              );
-              contactsCreated = contactRes.contacts.filter((c) => !beforeIds.has(c.id)).length;
-            } catch (contactErr) {
-              if (isExecutionControlError(contactErr)) throw contactErr;
-            }
-          }
-          }
-        }
+        // Recovery can queue fresh evidence for review, but carries neither a delivery seat
+        // nor a contact permission. Only the original authorised delivery worker may start L2.
+        contactsSkippedNoMatchingLead = Boolean(deps.providers);
       } catch (enrichErr) {
         if (isExecutionControlError(enrichErr)) throw enrichErr;
         if (revision.rejudgeReason === 'no_usable_content') {

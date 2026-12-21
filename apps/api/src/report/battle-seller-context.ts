@@ -1,16 +1,5 @@
-import { eligibleWebsiteType } from '../claim/website-claim-types';
-/**
- * Battle CSV 卖方外语上下文与入站回复页脚解析器（Batch 1.8A，修 #96-4）。
- *
- * 解决中文工厂名/中文产品名经语言净空后退化成假大空 `"Our Manufacturing Team"` /
- * `"industrial OEM/ODM products"` 及 `sellerInboundFooter` 全空的问题：
- *  1) 外语卖方名优先级：site.name → site.profile.companyProfile.brandName/legalName
- *     → companyProfile.name 中英文片段 → companyProfile.website 域名品牌化 → 原文回退；
- *  2) 外语产品摘要优先级：过滤后的非 CJK offering.name → offering.description/attributes 拉丁文规格
- *     → claim.statement（APPROVED 优先于 EXTRACTED，capability/certification/value_prop/param）
- *     → icp.valueProps → companyProfile.summary/industry → 原文回退；
- *  3) 卖方入站页脚：复用 outreach-draft 口径汇总 `[sellerDisplayName, website, email, wa.me]`。
- */
+import type { DraftSeller } from '../lead/outreach-draft-evidence';
+// Identity and contact details are shared across a report. Product evidence is per run.
 import type { Prisma } from '@prisma/client';
 import { isFreeWebmailDomain } from '../discovery/corporate-group-domains';
 import { filterOfferingNames } from '../discovery/offering-noise-filter';
@@ -346,7 +335,7 @@ export function resolveBattleSellerContext(input: {
 /** 从事务内一次批量读取卖方外语上下文（带 delegate 守卫兼容旧单测 stub）。 */
 export async function loadBattleSellerContext(
   tx: Prisma.TransactionClient,
-  args: { readonly companyId?: string | null; readonly icpValueProps?: unknown },
+  args: { readonly companyId?: string | null },
 ): Promise<BattleSellerContext> {
   if (!args.companyId) {
     return { sellerName: null, sellerProductSummary: null, sellerInboundFooter: null };
@@ -354,8 +343,6 @@ export async function loadBattleSellerContext(
   const rawTx = tx as unknown as {
     companyProfile?: { findUnique?: (q: unknown) => Promise<BattleSellerProfileLike | null> };
     site?: { findFirst?: (q: unknown) => Promise<BattleSellerSiteLike | null> };
-    offering?: { findMany?: (q: unknown) => Promise<BattleSellerOfferingLike[]> };
-    claim?: { findMany?: (q: unknown) => Promise<BattleSellerClaimLike[]> };
   };
 
   const seller =
@@ -365,8 +352,6 @@ export async function loadBattleSellerContext(
           select: {
             name: true,
             website: true,
-            summary: true,
-            industry: true,
             businessEmail: true,
             publicContacts: true,
           },
@@ -382,31 +367,17 @@ export async function loadBattleSellerContext(
         })
       : null;
 
-  const offerings =
-    typeof rawTx.offering?.findMany === 'function'
-      ? await rawTx.offering.findMany({
-          where: { companyId: args.companyId },
-          select: { name: true, description: true, attributes: true },
-          orderBy: { createdAt: 'asc' },
-          take: 8,
-        })
-      : [];
+  // A bare profile, ICP marketing text, or raw catalogue is not approval to use a fact.
+  const sellerName = pickForeignSellerName(seller, site);
+  return { sellerName, sellerProductSummary: null, sellerInboundFooter: buildSellerInboundFooter(sellerName, seller, site) };
+}
 
-  const claims =
-    typeof rawTx.claim?.findMany === 'function'
-      ? await rawTx.claim.findMany({
-          where: { companyId: args.companyId, AND: eligibleWebsiteType(), status: { in: ['APPROVED', 'EXTRACTED'] } },
-          select: { type: true, statement: true, status: true },
-          orderBy: { createdAt: 'asc' },
-          take: 20,
-        })
-      : [];
-
-  return resolveBattleSellerContext({
-    seller,
-    site,
-    offerings,
-    claims,
-    icpValueProps: args.icpValueProps,
+export function battleProductSummary(context: DraftSeller | null): string | null {
+  const scoped = context?.preparedSeller.scoped;
+  if (!scoped?.ok) return null;
+  return pickForeignProductSummary({
+    seller: null,
+    offerings: scoped.offerings.map(({ name }) => ({ name })),
+    claims: scoped.claims,
   });
 }

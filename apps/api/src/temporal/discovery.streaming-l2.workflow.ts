@@ -2,6 +2,7 @@ import { isStreamingCancellation } from './streaming-cancellation';
 import {
   ApplicationFailure,
   CancellationScope,
+  continueAsNew,
   patched,
   proxyActivities,
 } from '@temporalio/workflow';
@@ -9,6 +10,7 @@ import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import {
+  STREAMING_DELIVERY_PATCH,
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
   STREAMING_L2_PRIORITY_PATCH,
@@ -20,6 +22,7 @@ import type { StreamingDiscoveryActivities } from './discovery.streaming.activit
 export interface StreamingL2CandidateInput {
   readonly companyId: string;
   readonly verdict: 'match' | 'weak' | 'mismatch';
+  readonly position?: number;
 }
 
 export interface StreamingL2EnrichmentInput {
@@ -29,6 +32,13 @@ export interface StreamingL2EnrichmentInput {
   readonly executionContractVersion: CustomerCommand['executionContractVersion'];
   readonly commandId: string;
   readonly topK: readonly StreamingL2CandidateInput[];
+  readonly delivery?: {
+    readonly selectedCount: number;
+    readonly offset: number;
+    readonly enriched: number;
+    readonly contactsFound: number;
+    readonly failed: number;
+  };
   readonly topKCap: number;
   readonly l2Concurrency: number;
   readonly workflowId?: string;
@@ -38,7 +48,7 @@ const l2Activities = proxyActivities<
   Pick<DiscoveryActivities, 'registerWatchesForRun'> & Pick<QualifyActivities, 'refreshStreamingL2Lead'> &
     Pick<
       StreamingDiscoveryActivities,
-      'readAcceptedL2Companies' | 'startStreamingL2Stage' | 'enrichStreamingTopKCompany' | 'completeStreamingL2Stage'
+      'readStreamingDeliveryPage' | 'readAcceptedL2Companies' | 'startStreamingL2Stage' | 'enrichStreamingTopKCompany' | 'completeStreamingL2Stage'
     >
 >({
   startToCloseTimeout: '15 minutes',
@@ -65,38 +75,54 @@ export async function streamingL2EnrichmentWorkflow(
     executionContractVersion: input.executionContractVersion,
     commandId: input.commandId,
   };
+  const verifiedDelivery = patched(STREAMING_DELIVERY_PATCH);
+  const delivery = verifiedDelivery ? input.delivery : undefined;
   const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
   const refreshLead = patched('streaming-l2-refresh-qualified-lead-v1');
-  const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
+  const priorityPool = !verifiedDelivery && patched(STREAMING_L2_PRIORITY_PATCH);
   const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;
   const concurrency = Math.max(
     1,
     Math.min(STREAMING_L2_PARALLEL_CONCURRENCY, Math.trunc(input.l2Concurrency || defaultConcurrency)),
   );
-  const topK = input.topK ?? [];
+  let topK: readonly StreamingL2CandidateInput[] = verifiedDelivery ? [] : input.topK ?? [];
+  const selected = delivery?.selectedCount ?? topK.length;
 
   async function enrich(candidate: StreamingL2CandidateInput, index: number) {
     const company = { ...authority, runId: input.runId, icpId: input.icpId, companyId: candidate.companyId };
+    const position = delivery ? candidate.position! : index;
     const result = await l2Activities.enrichStreamingTopKCompany({
       ...company,
-      ...(candidate.verdict === 'match' && index < MAX_RUN_ENRICH_COMPANIES ? { enrichmentSlot: index } : {}),
+      ...(delivery ? { deliveryPosition: position } : {}),
+      ...(candidate.verdict === 'match' && position < MAX_RUN_ENRICH_COMPANIES ? { enrichmentSlot: position } : {}),
     });
-    if (refreshLead) await l2Activities.refreshStreamingL2Lead(company);
+    // Recovery proves the contact write, not delivery of the separate lead refresh.
+    if (refreshLead && (!verifiedDelivery || !result.skipped)) {
+      const refresh = await l2Activities.refreshStreamingL2Lead({
+        ...company, ...(delivery ? { deliveryPosition: position } : {}),
+      });
+      if (delivery && refresh?.skipped) return { ...result, skipped: refresh.skipped };
+    }
     return result;
   }
 
-  let enriched = 0;
-  let contactsFound = 0;
-  let failed = 0;
+  let enriched = delivery?.enriched ?? 0;
+  let contactsFound = delivery?.contactsFound ?? 0;
+  let failed = delivery?.failed ?? 0;
   let watchesRegistered = 0;
 
   try {
-    await l2Activities.startStreamingL2Stage({
+    if (delivery) {
+      topK = await l2Activities.readStreamingDeliveryPage({
+        ...authority, runId: input.runId, icpId: input.icpId, offset: delivery.offset, selectedCount: selected,
+      });
+    }
+    if (!delivery?.offset) await l2Activities.startStreamingL2Stage({
       ...authority,
       runId: input.runId,
       icpId: input.icpId,
       topKCap: input.topKCap,
-      selectedCount: topK.length,
+      selectedCount: selected,
     });
 
     if (priorityPool) {
@@ -129,7 +155,7 @@ export async function streamingL2EnrichmentWorkflow(
         await Promise.all(running);
       }
       if (fatal) throw fatal.error;
-    } else if (usesParallelPool) {
+    } else if (delivery || usesParallelPool) {
       let nextIndex = 0;
       let fatalError: unknown = null;
       const workerCount = Math.min(concurrency, topK.length);
@@ -140,6 +166,10 @@ export async function streamingL2EnrichmentWorkflow(
           const candidate = topK[idx]!;
           try {
             const res = await enrich(candidate, idx);
+            if (delivery && res.skipped) {
+              failed++;
+              continue;
+            }
             enriched += 1;
             contactsFound += res.contactsCreated;
           } catch (err) {
@@ -173,7 +203,7 @@ export async function streamingL2EnrichmentWorkflow(
       }
     }
 
-    if (topK.length > 0) {
+    if (!verifiedDelivery && topK.length > 0) {
       try {
         const watched = await l2Activities.registerWatchesForRun({
           ...authority,
@@ -188,12 +218,12 @@ export async function streamingL2EnrichmentWorkflow(
       }
     }
 
-    await CancellationScope.nonCancellable(async () => {
+    if (!delivery || delivery.offset + topK.length >= selected) await CancellationScope.nonCancellable(async () => {
       await l2Activities.completeStreamingL2Stage({
         ...authority,
         runId: input.runId,
         status: 'done',
-        selected: topK.length,
+        selected,
         enriched,
         contactsFound,
         watchesRegistered,
@@ -208,7 +238,7 @@ export async function streamingL2EnrichmentWorkflow(
         ...authority,
         runId: input.runId,
         status: cancelled ? 'cancelled' : 'failed',
-        selected: topK.length,
+        selected,
         enriched,
         contactsFound,
         watchesRegistered,
@@ -217,5 +247,13 @@ export async function streamingL2EnrichmentWorkflow(
       });
     });
     if (!cancelled) throw error;
+    return;
+  }
+  // Continue outside the failure handler. Temporal implements this command by throwing.
+  if (delivery && delivery.offset + topK.length < selected) {
+    return continueAsNew<typeof streamingL2EnrichmentWorkflow>({
+      ...input, topK: [],
+      delivery: { offset: delivery.offset + topK.length, selectedCount: selected, enriched, contactsFound, failed },
+    });
   }
 }

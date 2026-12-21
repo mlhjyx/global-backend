@@ -25,6 +25,8 @@ import { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
 import { envelope, pageEnvelope } from '../common/envelope';
 import { ApiEnvelope, ApiListEnvelope, ApiPageEnvelope } from '../common/api-envelope.decorator';
+import { PrismaService } from '../prisma/prisma.service';
+import { assertManualContactScope } from '../lead/manual-buyer-access';
 import { DiscoveryService } from './discovery.service';
 import { DISCOVERY_DELIVERY_TARGETS, type DiscoveryDeliveryTarget } from './delivery-target';
 import { ContactEnrichmentService } from './enrich-contacts.service';
@@ -101,7 +103,7 @@ class VerifyContactPointDto {
  * development or policy-override bypass on this endpoint.
  */
 export class DiscoverContactsDto {
-  @ApiPropertyOptional({ format: 'uuid', description: '从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。' })
+  @ApiPropertyOptional({ format: 'uuid', description: '线索找人时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。' })
   @IsOptional()
   @IsUUID()
   leadId?: string;
@@ -153,6 +155,11 @@ export class DiscoverContactsDto {
  * CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED 拒绝）。
  */
 export class EnrichContactsDto {
+  @ApiPropertyOptional({ format: 'uuid', description: '线索富集时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。' })
+  @IsOptional()
+  @IsUUID()
+  leadId?: string;
+
   @ApiProperty({
     enum: LAWFUL_BASIS_KINDS,
     description:
@@ -410,7 +417,7 @@ class ExecuteQueryPlanDto {
   @IsIn(DISCOVERY_DELIVERY_TARGETS)
   deliveryTarget?: DiscoveryDeliveryTarget;
 
-  @ApiPropertyOptional({ format: 'uuid', description: '仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。' })
+  @ApiPropertyOptional({ format: 'uuid', description: '同一 workspace/plan/icp 下，PARTIAL 可续取或增加交付目标，DONE 仅可增加交付目标。' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsUUID()
   resumeRunId?: string;
@@ -454,6 +461,7 @@ export class DiscoveryController {
   constructor(
     private readonly discovery: DiscoveryService,
     private readonly contactEnrichment: ContactEnrichmentService,
+    private readonly prisma: PrismaService,
   ) {}
 
   @Get('query-plans/:planId/execution-context')
@@ -625,6 +633,22 @@ export class DiscoveryController {
       status: { type: 'string' },
       stats: {
         type: 'object', additionalProperties: true, properties: {
+          deliveryTarget: { oneOf: [{ type: 'integer', enum: [100, 200, 500, 1000] }, { type: 'string', enum: ['all'] }] },
+          streamingQualification: {
+            type: 'object', description: '全轮已判、锁定前暂列及仍待核实数量。暂列和待核可以重叠。',
+            properties: { version: { type: 'string' }, assessed: LOSS_COUNT, provisional: LOSS_COUNT, pending: LOSS_COUNT },
+          },
+          streamingDelivery: {
+            type: 'object', description: '锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。',
+            properties: {
+              version: { type: 'string' },
+              deliveryTarget: { oneOf: [{ type: 'integer' }, { type: 'string', enum: ['all'] }] },
+              lockedAt: { type: 'string', format: 'date-time' },
+              lockedCount: LOSS_COUNT, resumedCount: LOSS_COUNT, verifiedCount: LOSS_COUNT,
+              additionalCount: LOSS_COUNT, unavailableCount: LOSS_COUNT, overTechnicalLimit: LOSS_COUNT,
+              contactRestricted: { type: 'boolean' },
+            },
+          },
           finderAvailability: {
             type: 'object',
             properties: {
@@ -769,6 +793,7 @@ export class DiscoveryController {
   @ApiOperation({ summary: '按需发现联系人（Waterfall 第5步：仅高价值企业；Suppression 先行过滤）',
   })
   @ApiResponse({ status: 403, description: 'CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED', schema: EXECUTION_ERROR_SCHEMA })
+  @ApiResponse({ status: 422, description: 'BUYER_NOT_ELIGIBLE' })
   @ApiBody({
     type: DiscoverContactsDto,
     required: false,
@@ -807,6 +832,10 @@ export class DiscoveryController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: DiscoverContactsDto,
   ) {
+    if (dto?.lawfulBasis) {
+      await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+        assertManualContactScope(tx, ctx.workspaceId, id, dto.leadId));
+    }
     return envelope(
       await mapExecutionErrors(() =>
         this.discovery.discoverContacts(
@@ -850,6 +879,7 @@ export class DiscoveryController {
     schema: EXECUTION_ERROR_SCHEMA,
   })
   @ApiResponse({ status: 400, description: 'VALIDATION_ERROR or ENRICHMENT_INVALID_PLAN' })
+  @ApiResponse({ status: 422, description: 'BUYER_NOT_ELIGIBLE' })
   @ApiBody({
     type: EnrichContactsDto,
     required: true,
@@ -865,6 +895,10 @@ export class DiscoveryController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: EnrichContactsDto,
   ) {
+    if (dto?.lawfulBasis) {
+      await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+        assertManualContactScope(tx, ctx.workspaceId, id, dto.leadId));
+    }
     return envelope(
       await asContactEnrichmentHttpBoundary(() =>
         this.contactEnrichment.enrichContacts(

@@ -1,3 +1,6 @@
+import { pendingBuyerGap, type BuyerGap, type VerifiedBuyerActivity } from '../discovery/buyer-verification';
+import { buyerDecisionRevision } from '../discovery/delivery-binding';
+import { isLeadAcceptBlockedByFit } from './lead-fit-score';
 /**
  * BI-19/BI-21/BI-15（交付闭环设计 §2/§3）：按线索组装的交付读模型 `LeadPackage`。
  *
@@ -113,6 +116,9 @@ export interface LeadPackageSanctions {
 }
 
 export interface LeadPackageInput {
+  readonly buyerEvidenceUnavailable?: boolean;
+  readonly buyerSource?: { activity?: VerifiedBuyerActivity; primaryRole: string; observedAt: string; url: string };
+  readonly buyerContactEligible?: boolean;
   readonly lead: LeadPackageLead;
   readonly company: LeadPackageCompany;
   readonly contactPoints: readonly LeadPackageContactPoint[];
@@ -193,6 +199,10 @@ export interface LeadPackage {
   };
   readonly fit: {
     readonly verdict: string | null;
+    readonly buyerSource?: LeadPackageInput['buyerSource'];
+    readonly buyerRevision?: string;
+    readonly buyerContactEligible?: boolean;
+    readonly buyerVerification?: { readonly status: 'pending' | 'verified' | 'excluded'; readonly gap?: BuyerGap };
     readonly reason_codes: readonly string[];
     readonly reasons: readonly string[];
   };
@@ -411,7 +421,16 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const profile = record(attributes.website_profile);
   const scores = record(observedLeadScores(input.lead.scores, input.lead.scoreDetail));
   const fitReasons = record(input.lead.fitReasons);
-  const reasons = (Array.isArray(fitReasons.reasons) ? fitReasons.reasons : [])
+  const buyerGap = input.lead.fitVerdict === 'weak' ? pendingBuyerGap(fitReasons.buyerVerification) : undefined;
+  const unavailable = input.buyerEvidenceUnavailable === true ||
+    (Object.hasOwn(fitReasons, 'buyerRunId') && input.lead.fitVerdict === 'match' && isLeadAcceptBlockedByFit(input.lead));
+  // Streaming reasons are model explanations, not evidence of an order or
+  // intent. Keep them in the audit record. The read model supplies the
+  // verified activity, reason codes and a typed gap instead.
+  const streaming = Object.hasOwn(fitReasons, 'buyerRunId') || Object.hasOwn(fitReasons, 'buyerVerification');
+  const proof = record(fitReasons.buyerVerification);
+  const privateSources = new Set([text(proof.url), text(record(proof.support).url)].filter(Boolean));
+  const reasons = (!streaming && Array.isArray(fitReasons.reasons) ? fitReasons.reasons : [])
     .filter((reason): reason is string => typeof reason === 'string' && reason.length > 0)
     .map((reason) => reason);
 
@@ -538,6 +557,13 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
     }),
     fit: Object.freeze({
       verdict: text(input.lead.fitVerdict),
+      ...(!unavailable && input.buyerSource && input.lead.fitVerdict === 'match' ? { buyerSource: Object.freeze(input.buyerSource) } : {}),
+      ...(streaming
+        ? { buyerRevision: !unavailable && input.lead.fitVerdict === 'match' ? buyerDecisionRevision(fitReasons) : undefined,
+          buyerContactEligible: !unavailable && input.lead.fitVerdict === 'match' && input.buyerContactEligible === true,
+          buyerVerification: Object.freeze({ ...(unavailable ? { gap: 'source' as const } : buyerGap ? { gap: buyerGap } : {}),
+          status: unavailable ? 'pending' as const : input.lead.fitVerdict === 'mismatch' ? 'excluded' as const
+          : isLeadAcceptBlockedByFit(input.lead) ? 'pending' as const : 'verified' as const }) } : {}),
       reason_codes: deriveFitReasonCodes({
         fitVerdict: input.lead.fitVerdict,
         queue: input.lead.queue,
@@ -547,8 +573,10 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
       reasons: Object.freeze(reasons),
     }),
     evidence: Object.freeze(evidenceList(
-      input.evidence.filter((row) => row.field !== COMPANY_OVERVIEW_EVIDENCE_FIELD),
-      profileSourceUrl,
+      input.evidence.filter((row) => row.field !== COMPANY_OVERVIEW_EVIDENCE_FIELD &&
+        (!streaming || !privateSources.has(row.sourceUrl ?? profileSourceUrl) ||
+          (!unavailable && !!input.buyerSource && Array.isArray(row.allowedActions) && row.allowedActions.includes('display')))),
+      streaming && privateSources.has(profileSourceUrl) && !input.buyerSource ? null : profileSourceUrl,
     )),
     sanctions: Object.freeze({
       ...input.sanctions,

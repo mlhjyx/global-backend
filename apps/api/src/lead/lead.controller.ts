@@ -1,3 +1,4 @@
+import { BUYER_ACTIVITIES, BUYER_GAPS } from '../discovery/buyer-verification';
 import {
   Optional,
   BadRequestException,
@@ -14,7 +15,7 @@ import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
@@ -69,6 +70,7 @@ const LEAD_SCHEMA = {
   required: ['scored', 'queueBasis'],
   properties: {
     scored: { type: 'boolean', description: 'total_score 非空：队列已由评分决定；false = 仍是 fit 门预置' },
+    buyerRevision: { type: 'string', description: '当前核实修订标识，采纳本轮买家时原样提交' },
     queueBasis: LEAD_QUEUE_BASIS_SCHEMA,
   },
 };
@@ -226,7 +228,20 @@ const LEAD_PACKAGE_SCHEMA = {
       },
     },
     scores: { type: 'object', additionalProperties: true },
-    fit: { type: 'object', additionalProperties: true },
+    fit: { type: 'object', additionalProperties: true, properties: {
+      verdict: { type: 'string', nullable: true },
+      buyerRevision: { type: 'string' },
+      buyerSource: { type: 'object', description: '具备展示许可的企业官网核实依据', properties: {
+        activity: { type: 'string', enum: [...BUYER_ACTIVITIES], description: '官网支持的经营活动，不证明已向本企业采购或当前采购意愿。历史记录可缺省。' },
+        primaryRole: { type: 'string' }, observedAt: { type: 'string', format: 'date-time' },
+        url: { type: 'string', format: 'uri' },
+      } },
+      buyerContactEligible: { type: 'boolean', description: '本轮交付与证据有效，找人仍须检查当前权限和许可' },
+      buyerVerification: { type: 'object', properties: {
+        status: { type: 'string', enum: ['pending', 'verified', 'excluded'] },
+        gap: { type: 'string', enum: [...BUYER_GAPS], description: '待核时首项需补证的关系，不代表可采纳或可找人' },
+      } },
+    } },
     evidence: { type: 'array', items: { type: 'object' } },
     sanctions: {
       type: 'object',
@@ -335,6 +350,11 @@ class RejectLeadDto {
 }
 
 class AcceptLeadDto {
+  @ApiPropertyOptional({ description: '页面展示的核实修订标识，流式买家必传。' })
+  @IsOptional()
+  @Matches(/^[a-f0-9]{64}$/u)
+  buyerRevision?: string;
+
   @ApiPropertyOptional({ enum: [...OUTCOME_REASON_CODES], description: '接受原因码（可选，如 GOOD_FIT）' })
   @IsOptional()
   @IsString()
@@ -681,10 +701,15 @@ export class LeadController {
   @ApiOperation({
     summary: '单条手动预览开发信（E-183）：无需先采纳线索，不落库、不交付、不发送',
     description:
-      '对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
+      '对未禁联、未制裁隔离且具备核准产品事实的匹配买家生成单条开发信预览。流式买家须在交付名单内且核实修订仍有效。不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
   })
   @ApiExecutionBudgetGrant()
   @ApiModelUpstreamUnusable()
+  @ApiResponse({
+    status: 422,
+    description: '买家核实依据或流式交付修订无效，或草稿缺少可用事实',
+    schema: leadDecisionErrorSchema(['BUYER_NOT_ELIGIBLE', 'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING', 'OUTREACH_DRAFT_UNGROUNDED']),
+  })
   @ApiEnvelope(OUTREACH_DRAFT_SCHEMA)
   async previewOutreachDraft(
     @Ctx() ctx: RequestContext,
@@ -721,8 +746,10 @@ export class LeadController {
   })
   @ApiResponse({
     status: 422,
-    description: '线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃',
+    description: '买家核实或流式交付修订无效、线索尚未采纳（非预览模式），或草稿缺少可用事实',
     schema: leadDecisionErrorSchema([
+      'BUYER_NOT_ELIGIBLE',
+      'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING',
       'OUTREACH_DRAFT_LEAD_NOT_ACCEPTED',
       'OUTREACH_DRAFT_UNGROUNDED',
     ]),
@@ -788,7 +815,7 @@ export class LeadController {
     @Ctx() ctx: RequestContext,
     @Param('leadId', ParseUUIDPipe) leadId: string,
     @Body() dto: AcceptLeadDto) {
-    const result = await this.leads.decide(ctx, leadId, 'accept', dto.reason, dto.reasonCode);
+    const result = await this.leads.decide(ctx, leadId, 'accept', dto.reason, dto.reasonCode, dto.buyerRevision);
     // M2：人工判断回流（best-effort；失败不影响决定本身）。
     if ('icpId' in result) {
       void this.feedback?.recompute(ctx, result.icpId).catch(() => undefined);

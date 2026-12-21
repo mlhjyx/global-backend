@@ -20,6 +20,10 @@ export function inactiveRegistryStatus(value: unknown): boolean {
 
 export function inactiveRegisteredCompany(attributes: unknown): boolean {
   const ch = registry(attributes);
+  const gleif = record(record(attributes).gleif);
+  // A lapsed LEI registration is not proof that the entity has stopped trading.
+  if (String(gleif.entity_status).trim().toUpperCase() === 'INACTIVE' ||
+      ['MERGED', 'RETIRED'].includes(String(gleif.registration_status).trim().toUpperCase())) return true;
   return inactiveRegistryStatus(ch.company_status) || ch.last_accounts_type === 'dormant' || ch.long_overdue_accounts === true;
 }
 
@@ -151,17 +155,28 @@ interface BuyerIdentity {
   independentPurchasing?: boolean;
 }
 
+export function companyLei(attributes: unknown): string | null {
+  const value = record(record(attributes).gleif).lei;
+  return typeof value === 'string' && /^[A-Z0-9]{20}$/u.test(value) ? value : null;
+}
+
 export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity): boolean {
   const a = companyRegistration(left.attributes);
   const b = companyRegistration(right.attributes);
   if (a && b && a === b) return true;
+  const leftLei = companyLei(left.attributes);
+  const rightLei = companyLei(right.attributes);
+  if (leftLei && leftLei === rightLei && (!a || !b)) return true;
+  // Distinct legal entities can share a website. Only explicit group evidence
+  // below can then connect their purchasing decisions.
+  const country = normalizeCountryValue(left.country);
   const domain = normalizeDomain(left.domain);
   const name = normalizeCompanyName(left.name);
-  if ((!a || !b) && domain && name && domain === normalizeDomain(right.domain) &&
-      name === normalizeCompanyName(right.name) && (!left.country || !right.country || left.country === right.country)) return true;
+  if ((!a || !b) && (!leftLei || !rightLei) && domain && name && domain === normalizeDomain(right.domain) &&
+      name === normalizeCompanyName(right.name) && (!left.country || !right.country || left.country === right.country ||
+        (country && country === normalizeCountryValue(right.country)))) return true;
   if (left.independentPurchasing || right.independentPurchasing) return false;
 
-  const country = normalizeCountryValue(left.country);
   if (!country || country !== normalizeCountryValue(right.country)) return false;
   if (country === 'GB' && (left.controlChain?.length || right.controlChain?.length)) {
     const numbers = (buyer: BuyerIdentity, own: string | null) => [
@@ -171,8 +186,8 @@ export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity)
     if (numbers(right, b).some(number => registered.has(number))) return true;
   }
   const rightName = normalizeCompanyName(right.name);
-  const leftGroup = left.purchasingGroup?.country === country ? left.purchasingGroup : undefined;
-  const rightGroup = right.purchasingGroup?.country === country ? right.purchasingGroup : undefined;
+  const leftGroup = normalizeCountryValue(left.purchasingGroup?.country) === country ? left.purchasingGroup : undefined;
+  const rightGroup = normalizeCountryValue(right.purchasingGroup?.country) === country ? right.purchasingGroup : undefined;
   const parentMatches = (group: PurchasingGroupEvidence | undefined, otherName: string, otherNumber: string | null) => {
     if (!group) return false;
     if (group.registrationNumber && otherNumber) return group.registrationNumber === otherNumber;

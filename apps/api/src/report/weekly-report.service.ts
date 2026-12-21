@@ -1,3 +1,5 @@
+import { ContentEvidenceService } from '../company/content-evidence.service';
+import { draftRunId, OutreachDraftEvidence, type DraftSeller } from '../lead/outreach-draft-evidence';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { loadManufacturerProofExpiries } from '../lead/manufacturer-proof-validity';
@@ -51,7 +53,7 @@ import {
   type BattleDecisionMaker,
   type BattleJudgmentRecord,
 } from './battle-csv-builder';
-import { loadBattleSellerContext } from './battle-seller-context';
+import { battleProductSummary, loadBattleSellerContext } from './battle-seller-context';
 import { filterReachableCompanyChannels, loadCompanyContactChannels } from '../discovery/company-channels';
 import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import type { LeadPackageCompanySignal } from '../signals/enrichment-signal-projection';
@@ -116,6 +118,7 @@ export interface WeeklyFeedbackResult {
 
 type Tx = Prisma.TransactionClient;
 interface ReportLead {
+  fitReasons: Prisma.JsonValue;
   id: string;
   canonicalCompanyId: string;
   fitVerdict: string | null;
@@ -238,7 +241,7 @@ export class WeeklyReportService {
 
     const snapshot = await this.prisma.withWorkspace(
       ctx.workspaceId,
-      (tx) => this.read(tx, ctx.workspaceId, icpId, range),
+      (tx) => this.read(tx, ctx, icpId, range),
       TRANSACTION,
     );
     const built = snapshot ? this.buildRows(ctx, reportId, snapshot.leads, snapshot.facts) : null;
@@ -280,7 +283,7 @@ export class WeeklyReportService {
 
     const snapshot = await this.prisma.withWorkspace(
       ctx.workspaceId,
-      (tx) => this.readForBattleCsv(tx, ctx.workspaceId, icpId, range, rawScope),
+      (tx) => this.readForBattleCsv(tx, ctx, icpId, range, rawScope),
       TRANSACTION,
     );
     const built = snapshot ? this.buildBattleRows(ctx, reportId, snapshot) : null;
@@ -375,7 +378,7 @@ export class WeeklyReportService {
   }
 
   /** The week's delivered leads and their facts; null when the week has none. */
-  private async read(tx: Tx, workspaceId: string, icpId: string, range: IsoWeekRange) {
+  private async read(tx: Tx, ctx: RequestContext, icpId: string, range: IsoWeekRange) {
     const icp = await tx.icpDefinition.findUnique({ where: { id: icpId }, select: { id: true } });
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
 
@@ -392,6 +395,7 @@ export class WeeklyReportService {
         id: true,
         canonicalCompanyId: true,
         fitVerdict: true,
+        fitReasons: true,
         scoreDetail: true,
         queue: true,
         totalScore: true,
@@ -415,19 +419,19 @@ export class WeeklyReportService {
     }
     const leads = candidates.flatMap((lead) => deliveredInWeek(lead, range) ?? []);
     if (leads.length === 0) return null;
-    return { leads, facts: await this.loadFacts(tx, workspaceId, icpId, leads) };
+    return { leads, facts: await this.loadFacts(tx, ctx, icpId, leads) };
   }
 
   private async readForBattleCsv(
     tx: Tx,
-    workspaceId: string,
+    ctx: RequestContext,
     icpId: string,
     range: IsoWeekRange | null,
     scope: 'delivered' | 'reviewable' = 'delivered',
   ) {
     const icp = await tx.icpDefinition.findUnique({
       where: { id: icpId },
-      select: { id: true, companyId: true, name: true, valueProps: true },
+      select: { id: true, companyId: true },
     });
     if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
 
@@ -458,6 +462,7 @@ export class WeeklyReportService {
         id: true,
         canonicalCompanyId: true,
         fitVerdict: true,
+        fitReasons: true,
         scoreDetail: true,
         queue: true,
         totalScore: true,
@@ -484,7 +489,8 @@ export class WeeklyReportService {
       : candidates.map((lead) => ({ ...lead, acceptedAt: lead.decisions[0]?.createdAt ?? new Date() }));
     if (leads.length === 0) return null;
 
-    const facts = await this.loadFacts(tx, workspaceId, icpId, leads);
+    const productsByLead = new Map<string, string>();
+    const facts = await this.loadFacts(tx, ctx, icpId, leads, productsByLead);
     const companyIds = [...new Set(leads.map((lead) => lead.canonicalCompanyId))];
     const battleContacts = await tx.canonicalContact.findMany({
       where: { companyId: { in: companyIds } },
@@ -572,7 +578,6 @@ export class WeeklyReportService {
     }
     const sellerContext = await loadBattleSellerContext(tx, {
       companyId: icp.companyId,
-      icpValueProps: icp.valueProps,
     });
 
     const battleDecisionMakers = new Map<string, BattleDecisionMaker[]>();
@@ -619,7 +624,7 @@ export class WeeklyReportService {
       latestJudgmentByCompany,
       signalsByCompany,
       sellerName: sellerContext.sellerName,
-      sellerProductSummary: sellerContext.sellerProductSummary,
+      productsByLead,
       sellerInboundFooter: sellerContext.sellerInboundFooter,
     };
   }
@@ -674,7 +679,7 @@ export class WeeklyReportService {
           judgmentRecord: snapshot.latestJudgmentByCompany.get(company.id) ?? null,
           companySignals: snapshot.signalsByCompany.get(company.id) ?? [],
           sellerName: snapshot.sellerName,
-          sellerProductSummary: snapshot.sellerProductSummary,
+          sellerProductSummary: snapshot.productsByLead.get(lead.id) ?? null,
           sellerInboundFooter: snapshot.sellerInboundFooter,
           suppressedPhones: facts.suppressedPhones,
           lookupChannelSuppression: facts.lookupChannelSuppression,
@@ -758,7 +763,47 @@ export class WeeklyReportService {
   }
 
   /** Everything the rows need, read in a few bounded queries keyed by company id. */
-  private async loadFacts(tx: Tx, workspaceId: string, icpId: string, leads: readonly DeliveredLead[]) {
+  // Both CSV formats use the newest version only. Never fall back to an older
+  // draft when the latest lost its seller evidence. Evaluate once per run.
+  private async currentDrafts(
+    tx: Tx, ctx: RequestContext, icpId: string, leads: readonly DeliveredLead[], companies: readonly ReportCompany[],
+    productsByLead?: Map<string, string>,
+  ) {
+    const drafts = await tx.leadOutreachDraft.findMany({
+      where: { workspaceId: ctx.workspaceId, leadId: { in: leads.map(lead => lead.id) } },
+      select: { leadId: true, createdAt: true, usedFacts: true, subject: true, body: true, bodyZh: true },
+      orderBy: [{ leadId: 'asc' }, { version: 'desc' }],
+      distinct: ['leadId'],
+    });
+    const draftsByLead = new Map<string, { subject: string; body: string; bodyZh: string }>();
+    const latest = new Map(drafts.map(draft => [draft.leadId, draft]));
+    const buyers = new Map(companies.map(company => [company.id, company]));
+    const evidence = new OutreachDraftEvidence(new ContentEvidenceService(this.prisma));
+    const sellers = new Map<string | null, DraftSeller | null>();
+    for (const lead of leads) {
+      const draft = latest.get(lead.id);
+      if (!draft && !productsByLead) continue;
+      const buyer = buyers.get(lead.canonicalCompanyId);
+      const runId = draftRunId(lead.fitReasons);
+      if (!buyer || runId === undefined) continue;
+      if (!sellers.has(runId)) sellers.set(runId, await evidence.load(tx, ctx, icpId, runId));
+      const seller = sellers.get(runId) ?? null;
+      // Battle copy can exist without a stored draft. Bind both to this lead's original run.
+      if (productsByLead) {
+        const summary = battleProductSummary(seller);
+        if (summary) productsByLead.set(lead.id, summary);
+      }
+      if (!draft || evidence.staleness(draft, seller, buyer).stale) continue;
+      const { subject, body, bodyZh } = draft;
+      draftsByLead.set(draft.leadId, { subject, body, bodyZh });
+    }
+    return draftsByLead;
+  }
+
+  private async loadFacts(
+    tx: Tx, ctx: RequestContext, icpId: string, leads: readonly DeliveredLead[], productsByLead?: Map<string, string>,
+  ) {
+    const { workspaceId } = ctx;
     const companyIds = [...new Set(leads.map((lead) => lead.canonicalCompanyId))];
     // Sequential on purpose: an interactive transaction runs on one connection anyway.
     const companies: ReportCompany[] = await tx.canonicalCompany.findMany({
@@ -867,22 +912,7 @@ export class WeeklyReportService {
     );
     const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
     const personalEmailSuppression = buildPersonalEmailSuppressionLookup(suppressions);
-    // BI-15/L5: the newest stored first-contact draft per lead (the platform never sends it).
-    const drafts = await tx.leadOutreachDraft.findMany({
-      where: { leadId: { in: leads.map((lead) => lead.id) } },
-      select: { leadId: true, version: true, subject: true, body: true, bodyZh: true },
-      orderBy: [{ leadId: 'asc' }, { version: 'desc' }],
-    });
-    const draftsByLead = new Map<string, { subject: string; body: string; bodyZh: string }>();
-    for (const draft of drafts) {
-      if (!draftsByLead.has(draft.leadId)) {
-        draftsByLead.set(draft.leadId, {
-          subject: draft.subject,
-          body: draft.body,
-          bodyZh: draft.bodyZh,
-        });
-      }
-    }
+    const draftsByLead = await this.currentDrafts(tx, ctx, icpId, leads, companies, productsByLead);
     const pointsByCompany = groupBy(contactPoints, (row) => row.companyId);
     const channelsByCompany = groupBy(
       companyChannels.filter((row): row is typeof row & { companyId: string } => Boolean(row.companyId)),

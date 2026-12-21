@@ -20,3 +20,5 @@ export * from "./channels/channel-manifest";
 export * from "./manufacturer-network-evidence";
 
 export * from './communication';
+
+export * from './discovery-followup';

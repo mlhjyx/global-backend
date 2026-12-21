@@ -1,3 +1,4 @@
+import { createLegacyBuyerRoleMapper, type SearchRole } from './legacy-buyer-roles';
 import { readBuyerScenarioFromPlan } from './buyer-procurement-scenarios';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
@@ -27,8 +28,7 @@ const ROLE_ROUTES = {
   oem: ['oem_integrator'],
   developer: ['end_user'],
   factory_direct: ['end_user'],
-} as const satisfies Record<string, readonly BuyerSegment[]>;
-type SearchRole = keyof typeof ROLE_ROUTES;
+} as const satisfies Record<SearchRole, readonly BuyerSegment[]>;
 
 const ROLE_ALIASES = new Map<string, SearchRole>();
 function registerRole(role: SearchRole, ...aliases: string[]) {
@@ -44,6 +44,8 @@ registerRole('oem', 'oems', 'oem_buyer', 'oem_integrator', 'system_integrator', 
 registerRole('developer', '项目开发商');
 registerRole('factory_direct', 'end_buyer', 'end_user_factory', 'end_user', 'end_users',
   'end_customer', 'end_customers', '终端客户', '终端用户', '终端工厂', '工厂直采');
+
+export const resolveLegacyBuyerRoles = createLegacyBuyerRoleMapper(ROLE_ALIASES);
 
 function roleValues(value: unknown): string[] {
   const list = Array.isArray(value) ? value : [value];
@@ -77,26 +79,36 @@ function strictSelectedRoles(attributes: unknown): string[] | undefined {
   return Array.isArray(selected) ? roleValues(selected) : [];
 }
 
-function profileRoles(attributes: unknown) {
+function selectedProfileRoles(attributes: unknown) {
   const strictRoles = strictSelectedRoles(attributes);
-  if (strictRoles !== undefined) return { ...resolveRoles(strictRoles), strict: true, explicitSelection: true };
-  const attrs = attributes as {
-    trade_side?: unknown;
-    business_model?: unknown;
-    buyer_spec?: Record<string, unknown>;
-  } | null;
-  const buyer = attrs?.buyer_spec;
+  if (strictRoles !== undefined) return { ...resolveRoles(strictRoles), strict: true };
+  const buyer = (attributes as { buyer_spec?: Record<string, unknown> } | null)?.buyer_spec;
   // A new explicit empty selection means exploration, even if a model inferred a trade side.
   if (Array.isArray(buyer?.selected_roles)) {
-    return { ...resolveRoles(roleValues(buyer.selected_roles)), strict: false, explicitSelection: true };
+    return { ...resolveRoles(roleValues(buyer.selected_roles)), strict: false };
   }
+}
+
+function profileRoles(attributes: unknown) {
+  const selected = selectedProfileRoles(attributes);
+  if (selected) return selected;
+  const attrs = attributes as { trade_side?: unknown; business_model?: unknown; buyer_spec?: Record<string, unknown> } | null;
+  const buyer = attrs?.buyer_spec;
   // Historical target_roles mixed in guesses. Use the original trade-side expression instead,
   // falling back to business_model when trade_side is absent so legacy negated/unknown values
   // cannot inherit a regex-stamped distributor role silently.
   const inner = roleValues(buyer?.trade_side);
   const top = inner.length ? inner : roleValues(attrs?.trade_side);
   const legacy = top.length ? top : roleValues(attrs?.business_model);
-  return { ...resolveRoles(legacy), strict: false, explicitSelection: false };
+  return { ...resolveRoles(legacy), strict: false };
+}
+
+// Search planning can report unresolved legacy fields without changing model evidence or strict scope.
+function plannedRoles(attributes: unknown) {
+  const selected = selectedProfileRoles(attributes);
+  if (selected) return { ...selected, legacy: undefined };
+  const legacy = resolveLegacyBuyerRoles(attributes);
+  return { ...resolveRoles(legacy.routes), unresolved: legacy.review.length, legacy };
 }
 
 export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
@@ -310,18 +322,18 @@ function stripRoleFilters(query: PlanQueryShape): PlanQueryShape {
 
 /** Only an unambiguous selection may contribute a role to localized fill keywords. */
 export function coverageBuyerRole(attributes: unknown): string | null {
-  const { roles } = profileRoles(attributes);
-  return roles.length === 1 ? roles[0]! : null;
+  const { roles, unresolved, legacy } = plannedRoles(attributes);
+  return !unresolved && !legacy?.unrouted.length && roles.length === 1 ? roles[0]! : null;
 }
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
 export function allocateBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
-  const { segments, roles, unresolved, strict, explicitSelection } = profileRoles(attributes);
+  const { segments, roles } = plannedRoles(attributes);
   const intent = readProductIntent(attributes);
   const scenario = readBuyerScenarioFromPlan(queries);
   if (scenario || !segments.length || !intent.confirmed_products.length) {
-    const clearStale = !scenario && (unresolved > 0 || strict || explicitSelection || roles.length > 0);
-    return queries.map(query => withProductIntent(clearStale ? stripRoleFilters(query) : query, intent));
+    // Only a confirmed scenario owns its role filters when no segments can be allocated.
+    return queries.map(query => withProductIntent(scenario ? query : stripRoleFilters(query), intent));
   }
   const bySource = new Map<string, number>();
   const slots = queries.map(query => {
@@ -422,7 +434,7 @@ export function allocateBuyerSegments(queries: PlanQueryShape[], attributes: unk
 /** Restored slots, feedback and language filtering can all change the final denominator. */
 export function summarizeBuyerSegments(queries: PlanQueryShape[], attributes: unknown): PlanQueryShape[] {
   if (!queries.length) return queries;
-  const { roles, segments, unresolved } = profileRoles(attributes);
+  const { roles, segments, unresolved, legacy } = plannedRoles(attributes);
   const scenario = readBuyerScenarioFromPlan(queries);
   const segmented = !scenario && segments.length > 0 && readProductIntent(attributes).confirmed_products.length > 0;
   const counts = segmented ? Object.fromEntries(segments.map(segment =>
@@ -435,6 +447,9 @@ export function summarizeBuyerSegments(queries: PlanQueryShape[], attributes: un
     if (!index) {
       if (counts) filters.buyer_segment_counts = counts;
       if (unresolved) notes.push(`有 ${unresolved} 个买家角色无法分配检索方向，请核对原画像。`);
+      if (legacy?.unrouted.length) {
+        notes.push(`已识别的买家角色暂缺专属检索方向：${legacy.unrouted.join(', ')}。`);
+      }
       if (!segmented && roles.length) {
         const reason = scenario ? '使用已确认采购场景，未单独分配角色查询位' : '缺少已确认产品，未分配角色查询位';
         notes.push(`${reason}。\n[buyer_roles] ${roles.join(', ')}`);
