@@ -333,10 +333,15 @@ export function extractDomainFromAttributes(
     attributes.websiteUrl,
     attributes.homepage,
     attributes.homepageUrl,
+    attributes.homepage_url,
+    attributes.website_url,
     attributes.domain,
     rawNested?.website,
     rawNested?.websiteUrl,
+    rawNested?.website_url,
     rawNested?.homepage,
+    rawNested?.homepageUrl,
+    rawNested?.homepage_url,
   ];
   for (const value of candidates) {
     if (typeof value !== 'string') continue;
