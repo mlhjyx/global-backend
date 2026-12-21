@@ -21392,7 +21392,8 @@
                         },
                         "causeCode": {
                           "type": "string",
-                          "enum": [
+                          "description": "具体拒绝原因。未知原因按外层 code 处理。",
+                          "x-extensible-enum": [
                             "BUYER_NOT_ELIGIBLE",
                             "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING"
                           ]
@@ -21898,7 +21899,7 @@
                       "properties": {
                         "code": {
                           "type": "string",
-                          "enum": [
+                          "x-extensible-enum": [
                             "BUYER_NOT_ELIGIBLE",
                             "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING",
                             "OUTREACH_DRAFT_UNGROUNDED"

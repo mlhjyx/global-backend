@@ -338,7 +338,10 @@ function rethrowDraftError(exception: unknown): never {
   throw exception;
 }
 
-const leadDecisionErrorSchema = (codes: readonly string[], causes?: readonly string[]) => ({
+const leadDecisionErrorSchema = (
+  codes: readonly string[],
+  options?: { extensible?: boolean; causes?: readonly string[] },
+) => ({
   type: 'object',
   additionalProperties: false,
   required: ['error'],
@@ -348,9 +351,15 @@ const leadDecisionErrorSchema = (codes: readonly string[], causes?: readonly str
       additionalProperties: true,
       required: ['code', 'message'],
       properties: {
-        code: { type: 'string', enum: [...codes] },
+        code: { type: 'string', [options?.extensible ? 'x-extensible-enum' : 'enum']: [...codes] },
         message: { type: 'string' },
-        ...(causes ? { causeCode: { type: 'string', enum: [...causes] } } : {}),
+        ...(options?.causes ? {
+          causeCode: {
+            type: 'string',
+            description: '具体拒绝原因。未知原因按外层 code 处理。',
+            'x-extensible-enum': [...options.causes],
+          },
+        } : {}),
       },
     },
   },
@@ -734,7 +743,10 @@ export class LeadController {
   @ApiResponse({
     status: 422,
     description: '买家核实依据或流式交付修订无效，或草稿缺少可用事实',
-    schema: leadDecisionErrorSchema(['BUYER_NOT_ELIGIBLE', 'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING', 'OUTREACH_DRAFT_UNGROUNDED']),
+    schema: leadDecisionErrorSchema(
+      [...Object.keys(DRAFT_CAUSES), 'OUTREACH_DRAFT_UNGROUNDED'],
+      { extensible: true },
+    ),
   })
   @ApiEnvelope(OUTREACH_DRAFT_SCHEMA)
   async previewOutreachDraft(
@@ -775,7 +787,7 @@ export class LeadController {
     description: '买家核实或流式交付修订无效、线索尚未采纳（非预览模式），或草稿缺少可用事实',
     schema: leadDecisionErrorSchema(
       ['OUTREACH_DRAFT_LEAD_NOT_ACCEPTED', 'OUTREACH_DRAFT_UNGROUNDED'],
-      Object.keys(DRAFT_CAUSES),
+      { causes: Object.keys(DRAFT_CAUSES) },
     ),
   })
   @ApiEnvelope(OUTREACH_DRAFT_SCHEMA, { status: 201 })
