@@ -1,4 +1,5 @@
-import { lockCompanyProfile } from '../company/understanding-state';
+import { lockDocumentQuota } from './document-limits.service';
+import { claimUpload, finishPendingStep, finishSigning, lockUploadCompany, reserveUpload } from './seller-document-reservation';
 import {
   BadRequestException,
   ConflictException,
@@ -14,7 +15,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { evidenceWindow, selectAnswerEvidence } from '../ai-tasks/retrieval-answerability';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { PrismaService } from '../prisma/prisma.service';
 import type { RequestContext } from '../auth/request-context';
@@ -62,20 +63,7 @@ const EXT_FOR_MIME: Record<string, string> = {
   'text/markdown': 'md',
 };
 
-/** 配额（env 可调）：每空间 500 份 / 2 GiB、每公司 200 份（PRD §7 默认值）。 */
-const QUOTA = Object.freeze({
-  perWorkspace: envInt('SELLER_DOCUMENTS_MAX_PER_WORKSPACE', 500),
-  perCompany: envInt('SELLER_DOCUMENTS_MAX_PER_COMPANY', 200),
-  bytesPerWorkspace: envInt('SELLER_DOCUMENTS_MAX_BYTES_PER_WORKSPACE', 2 * 1024 * 1024 * 1024),
-});
-
-export const SELLER_DOCUMENT_QUOTA = QUOTA;
-
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  const parsed = raw === undefined ? Number.NaN : Number(raw);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
+export { SELLER_DOCUMENT_QUOTA } from './document-limits.service';
 
 const SIZE_TOLERANCE = 1.05;
 const SIZE_SLACK_BYTES = 1024;
@@ -216,6 +204,8 @@ export class SellerDocumentsService {
     ctx: RequestContext,
     companyId: string,
     input: { filename: string; mime: string; size: number },
+    operationId?: string,
+    requestId: string = randomUUID(),
   ): Promise<{
     documentId: string;
     uploadUrl: string;
@@ -235,53 +225,19 @@ export class SellerDocumentsService {
         error: { code: 'DOCUMENT_TOO_LARGE', message: `该类型单文件上限 ${Math.floor(spec.maxBytes / 1024 / 1024)}MB` },
       });
     }
-    const documentId = randomUUID();
-    const stagingKey = sellerDocumentStagingKey(ctx.workspaceId, documentId);
-
-    await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const company = await tx.companyProfile.findUnique({
-        where: { id: companyId },
-        select: { id: true },
-      });
-      if (!company) throw new NotFoundException('company not found');
-      const [workspaceCount, workspaceBytes, companyCount] = await Promise.all([
-        tx.sellerDocument.count({ where: { deletedAt: null } }),
-        tx.sellerDocument.aggregate({ where: { deletedAt: null }, _sum: { sizeBytes: true } }),
-        tx.sellerDocument.count({ where: { companyId, deletedAt: null } }),
-      ]);
-      if (workspaceCount >= QUOTA.perWorkspace || companyCount >= QUOTA.perCompany) {
-        throw new ConflictException({
-          error: { code: 'SELLER_DOCUMENT_QUOTA_EXCEEDED', message: '资料数量已达上限，请删除旧资料后重试' },
-        });
-      }
-      const usedBytes = Number(workspaceBytes._sum.sizeBytes ?? 0n);
-      if (usedBytes + input.size > QUOTA.bytesPerWorkspace) {
-        throw new ConflictException({
-          error: { code: 'SELLER_DOCUMENT_QUOTA_EXCEEDED', message: '资料存储空间已达上限，请删除旧资料后重试' },
-        });
-      }
-      await tx.sellerDocument.create({
-        data: {
-          id: documentId,
-          workspaceId: ctx.workspaceId,
-          companyId,
-          uploadedBy: ctx.userId,
-          filename: input.filename,
-          mime: input.mime,
-          sizeBytes: BigInt(input.size),
-          kind: spec.kind,
-          objectKey: stagingKey,
-          status: 'pending_upload',
-        },
-      });
-    });
-
+    const id = randomUUID();
+    const document = await reserveUpload(this.prisma, ctx, companyId, input, {
+      id, kind: spec.kind, objectKey: sellerDocumentStagingKey(ctx.workspaceId.toLowerCase(), id),
+    }, requestId, operationId);
+    const documentId = document.id;
     let signed: { url: string; expiresAt: Date };
     try {
-      signed = await this.storage.presignPut(stagingKey, input.mime);
+      signed = await this.storage.presignPut(document.objectKey, input.mime);
     } catch {
+      await finishSigning(this.prisma, document, false);
       throw storageUnavailable();
     }
+    await finishSigning(this.prisma, document, true);
     const directUploadSupported =
       typeof this.storage.isDirectUploadSupported === 'function'
         ? this.storage.isDirectUploadSupported()
@@ -302,21 +258,28 @@ export class SellerDocumentsService {
     companyId: string,
     documentId: string,
   ): Promise<{ documentId: string; uploadId: string; partSizeBytes: number }> {
-    const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
-    );
-    if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
-    if (row.status !== 'pending_upload') {
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_NOT_PENDING_UPLOAD', message: '资料已上传或正在处理，不能初始化分片上传' },
-      });
+    const { row, replay } = await claimUpload(this.prisma, ctx, companyId, documentId, { mode: 'init' }, randomUUID());
+    if (replay && row.multipartUploadId) {
+      return { documentId, uploadId: row.multipartUploadId, partSizeBytes: SELLER_DOCUMENT_MULTIPART_PART_SIZE };
     }
+    let uploadId: string;
     try {
-      const { uploadId } = await this.storage.createMultipartUpload(row.objectKey, row.mime);
-      return { documentId, uploadId, partSizeBytes: SELLER_DOCUMENT_MULTIPART_PART_SIZE };
+      ({ uploadId } = await this.storage.createMultipartUpload(row.objectKey, row.mime));
     } catch {
+      await finishPendingStep(this.prisma, row);
       throw storageUnavailable();
     }
+    try {
+      await finishPendingStep(this.prisma, row, { multipartUploadId: uploadId });
+    } catch (error) {
+      // Only abort when the transaction positively reported a lost lease.
+      // A transport failure can also mean the binding committed.
+      if (error instanceof ConflictException) {
+        await this.storage.abortMultipartUpload(row.objectKey, uploadId).catch(() => undefined);
+      }
+      throw error;
+    }
+    return { documentId, uploadId, partSizeBytes: SELLER_DOCUMENT_MULTIPART_PART_SIZE };
   }
 
   /** 上传单个分片（≤6 MiB，失败仅重传该分片，不影响已传完分片）。 */
@@ -340,15 +303,9 @@ export class SellerDocumentsService {
         error: { code: 'SELLER_DOCUMENT_PART_SIZE_INVALID', message: '单个分片字节数须在 1 字节至 6 MiB 之间' },
       });
     }
-    const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
+    const { row } = await claimUpload(
+      this.prisma, ctx, companyId, documentId, { mode: 'part', uploadId: safeUploadId }, randomUUID(),
     );
-    if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
-    if (row.status !== 'pending_upload') {
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_NOT_PENDING_UPLOAD', message: '资料已上传或正在处理，不能继续上传分片' },
-      });
-    }
     try {
       return await this.storage.uploadPart(row.objectKey, safeUploadId, partNumber, Buffer.from(bytes));
     } catch {
@@ -388,20 +345,25 @@ export class SellerDocumentsService {
       seen.add(part.partNumber);
       normalizedParts.push({ partNumber: part.partNumber, etag });
     }
-    const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
+    normalizedParts.sort((a, b) => a.partNumber - b.partNumber);
+    const partsHash = createHash('sha256').update(JSON.stringify(normalizedParts)).digest('hex');
+    const { row, replay } = await claimUpload(
+      this.prisma, ctx, companyId, documentId, { mode: 'complete', uploadId: safeUploadId, partsHash }, randomUUID(),
     );
-    if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
-    if (row.status !== 'pending_upload') {
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_NOT_PENDING_UPLOAD', message: '资料不处于待上传状态，无法合并分片' },
-      });
-    }
+    if (replay) return row;
     try {
       await this.storage.completeMultipartUpload(row.objectKey, safeUploadId, normalizedParts);
-    } catch {
-      throw storageUnavailable();
+    } catch (error) {
+      // A previously completed session may no longer exist after a lost
+      // response. Commit still hashes and validates the entire staging object.
+      const head = isS3NotFoundError(error) || (error as { name?: string })?.name === 'NoSuchUpload'
+        ? await this.storage.head(row.objectKey).catch(() => null) : null;
+      if (!head || BigInt(head.size) !== row.sizeBytes) {
+        await finishPendingStep(this.prisma, row);
+        throw storageUnavailable();
+      }
     }
+    await finishPendingStep(this.prisma, row, { multipartCompleteHash: partsHash });
     return row;
   }
 
@@ -417,15 +379,20 @@ export class SellerDocumentsService {
     contentType: string,
     contentLengthHeader?: string,
   ): Promise<SellerDocumentRow> {
-    const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.findFirst({ where: { id: documentId, companyId, deletedAt: null } }),
-    );
-    if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'document not found' } });
-    if (row.status !== 'pending_upload') {
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_NOT_PENDING_UPLOAD', message: '资料已上传或正在处理，不能重复上传' },
-      });
+    const { row } = await claimUpload(this.prisma, ctx, companyId, documentId, { mode: 'direct' }, randomUUID());
+    try {
+      return await this.writeContent(row, bodyOrStream, contentType, contentLengthHeader);
+    } finally {
+      await finishPendingStep(this.prisma, row);
     }
+  }
+
+  private async writeContent(
+    row: SellerDocumentRow,
+    bodyOrStream: Buffer | Readable,
+    contentType: string,
+    contentLengthHeader?: string,
+  ): Promise<SellerDocumentRow> {
     if (contentType !== row.mime) {
       throw new BadRequestException({
         error: { code: 'SELLER_DOCUMENT_TYPE_MISMATCH', message: '上传内容类型与申报不一致' },
@@ -489,43 +456,17 @@ export class SellerDocumentsService {
   }
 
   async commit(ctx: RequestContext, companyId: string, documentId: string): Promise<SellerDocumentRow> {
-    const claimed = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.$queryRaw<Array<{ object_key: string; mime: string; size_bytes: bigint }>>(Prisma.sql`
-        UPDATE "seller_document"
-        SET "status" = 'committing',
-            "processing_attempt" = "processing_attempt" + 1,
-            "lease_token" = ${randomUUID()}::uuid,
-            "lease_until" = now() + interval '10 minutes',
-            "updated_at" = now()
-        WHERE "id" = ${documentId}::uuid
-          AND "workspace_id" = ${ctx.workspaceId}::uuid
-          AND "company_id" = ${companyId}::uuid
-          AND (
-            "status" = 'pending_upload'
-            OR ("status" = 'committing' AND ("lease_until" IS NULL OR "lease_until" <= now()))
-          )
-          AND "deleted_at" IS NULL
-        RETURNING "object_key", "mime", "size_bytes"
-      `),
-    );
-    if (claimed.length === 0) {
-      const existing = await this.findActive(ctx, documentId);
-      if (!existing || existing.companyId !== companyId) throw new NotFoundException('document not found');
-      if (existing.status === 'queued' || existing.status === 'processing' || existing.status === 'ready') {
-        return existing;
-      }
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_NOT_UPLOADABLE', message: '该资料不处于待上传状态' },
-      });
-    }
-    const { object_key: stagingKey, mime, size_bytes: declaredSize } = claimed[0];
+    const token = randomUUID();
+    const { row, replay } = await claimUpload(this.prisma, ctx, companyId, documentId, { mode: 'commit' }, token);
+    if (replay) return row;
+    const { objectKey: stagingKey, mime, sizeBytes: declaredSize } = row;
 
     let head: { size: number } | null;
     let hashed: { sha256: string; head: Buffer; size: number };
     try {
       head = await this.storage.head(stagingKey);
       if (!head) {
-        await this.resetToPendingUpload(ctx, documentId);
+        await this.resetToPendingUpload(ctx, documentId, token);
         throw new ConflictException({
           error: { code: 'SELLER_DOCUMENT_UPLOAD_INCOMPLETE', message: '尚未检测到上传完成，请重试' },
         });
@@ -533,40 +474,42 @@ export class SellerDocumentsService {
       hashed = await this.storage.hashObject(stagingKey);
     } catch (error) {
       if (error instanceof HttpException) throw error;
-      await this.resetToPendingUpload(ctx, documentId);
+      await this.resetToPendingUpload(ctx, documentId, token);
       throw storageUnavailable();
     }
 
     const spec = MIME_KIND[mime];
     const declaredCap = Number(declaredSize) * SIZE_TOLERANCE + SIZE_SLACK_BYTES;
-    if (!spec || hashed.size > spec.maxBytes || hashed.size > declaredCap) {
-      await this.markTerminal(ctx, documentId, 'rejected', 'SIZE_OR_TYPE_MISMATCH');
+    const reservedSizeChanged = row.admissionKey !== null && hashed.size !== Number(declaredSize);
+    if (!spec || reservedSizeChanged || hashed.size > spec.maxBytes || hashed.size > declaredCap) {
+      await this.markTerminal(ctx, documentId, token, 'SIZE_OR_TYPE_MISMATCH');
       throw new BadRequestException({
         error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件大小或内容与声明不符' },
       });
     }
     const sniffed = sniffMime(hashed.head);
     if (!mimeMatchesSniffed(mime, sniffed)) {
-      await this.markTerminal(ctx, documentId, 'rejected', 'CONTENT_TYPE_MISMATCH');
+      await this.markTerminal(ctx, documentId, token, 'CONTENT_TYPE_MISMATCH');
       throw new BadRequestException({
         error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件内容与声明的类型不符' },
       });
     }
 
     const ext = EXT_FOR_MIME[mime] ?? 'bin';
-    const canonicalKey = sellerDocumentCanonicalKey(ctx.workspaceId, companyId, documentId, hashed.sha256, ext);
+    const canonicalKey = sellerDocumentCanonicalKey(row.workspaceId, row.companyId, row.id, hashed.sha256, ext);
     try {
       await this.storage.copy(stagingKey, canonicalKey);
     } catch {
-      await this.resetToPendingUpload(ctx, documentId);
+      await this.resetToPendingUpload(ctx, documentId, token);
       throw storageUnavailable();
     }
 
     let committed: SellerDocumentRow;
     try {
-      committed = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-        tx.sellerDocument.update({
-          where: { id: documentId },
+      committed = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+        await lockUploadCompany(tx, ctx.workspaceId, companyId);
+        return tx.sellerDocument.update({
+          where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
           data: {
             objectKey: canonicalKey,
             contentHash: hashed.sha256,
@@ -577,21 +520,24 @@ export class SellerDocumentsService {
             processingErrorCode: null,
             processingStage: null,
           },
-        }),
-      );
+        });
+      });
     } catch (error) {
       // 部分唯一索引（活跃内容）冲突：同一公司下已存在同一份文件（按稳定错误码判定，
       // 不依赖 Prisma 错误类在运行时入口间的 instanceof 一致性）。
       if ((error as { code?: string }).code === 'P2002') {
-        await this.markTerminal(ctx, documentId, 'rejected', 'DUPLICATE_CONTENT');
+        await this.markTerminal(ctx, documentId, token, 'DUPLICATE_CONTENT');
         await this.storage.delete(canonicalKey).catch(() => undefined);
         throw new ConflictException({
           error: { code: 'SELLER_DOCUMENT_DUPLICATE', message: '公司已存在相同内容的资料' },
         });
       }
-      // 非 P2002 异常：回滚状态至 pending_upload 并清理孤立 canonical 副本，避免行永久滞留 committing。
-      await this.resetToPendingUpload(ctx, documentId).catch(() => undefined);
-      await this.storage.delete(canonicalKey).catch(() => undefined);
+      // An unknown commit outcome or a newer lease can own the same object.
+      // Never delete a copy that might already be the live canonical object.
+      await this.resetToPendingUpload(ctx, documentId, token).catch(() => undefined);
+      if ((error as { code?: string }).code === 'P2025') {
+        throw new ConflictException({ error: { code: 'SELLER_DOCUMENT_NOT_UPLOADABLE', message: '上传占位已失效' } });
+      }
       throw error;
     }
     await this.storage.delete(stagingKey).catch(() => undefined);
@@ -1152,7 +1098,7 @@ export class SellerDocumentsService {
     const row = await this.get(ctx, documentId);
     if (row.status === 'deleted') return row;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      await lockCompanyProfile(tx, ctx.workspaceId, row.companyId);
+      await lockDocumentQuota(tx, ctx.workspaceId, row.companyId);
       const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "seller_document"
          WHERE "id" = ${documentId}::uuid AND "workspace_id" = ${ctx.workspaceId}::uuid AND "company_id" = ${row.companyId}::uuid
@@ -1178,27 +1124,23 @@ export class SellerDocumentsService {
     );
   }
 
-  private async resetToPendingUpload(ctx: RequestContext, documentId: string): Promise<void> {
+  private async resetToPendingUpload(ctx: RequestContext, documentId: string, token: string): Promise<void> {
     await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.update({
-        where: { id: documentId },
+      tx.sellerDocument.updateMany({
+        where: { id: documentId, status: 'committing', leaseToken: token, deletedAt: null },
         data: { status: 'pending_upload', leaseToken: null, leaseUntil: null },
       }),
     );
   }
 
-  private async markTerminal(
-    ctx: RequestContext,
-    documentId: string,
-    status: 'rejected',
-    code: string,
-  ): Promise<void> {
-    await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.update({
-        where: { id: documentId },
-        data: { status, processingErrorCode: code, leaseToken: null, leaseUntil: null },
-      }),
-    );
+  private async markTerminal(ctx: RequestContext, documentId: string, token: string, code: string): Promise<void> {
+    await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockDocumentQuota(tx, ctx.workspaceId);
+      await tx.sellerDocument.updateMany({
+        where: { id: documentId, status: 'committing', leaseToken: token, deletedAt: null },
+        data: { status: 'rejected', processingErrorCode: code, leaseToken: null, leaseUntil: null },
+      });
+    });
   }
 
   private async launchIngest(ctx: RequestContext, companyId: string, documentId: string): Promise<void> {

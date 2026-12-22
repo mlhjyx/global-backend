@@ -32,6 +32,8 @@ export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
 
 export const AUTHORIZATION_SCOPES = Object.freeze([
   ...GENERAL_AUTHORIZATION_SCOPES,
+  'document-limits:read',
+  'document-limits:apply',
   COMMUNICATION_SCOPE,
   OUTREACH_OUTCOME_SCOPE,
   DISCOVERY_ADMISSION_READ_SCOPE,
@@ -104,7 +106,7 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
 
     const unique = new Set<AuthorizationScope>();
     for (const scope of value) {
-      if (typeof scope !== 'string' || !KNOWN_SCOPES.has(scope)) {
+      if (typeof scope !== 'string' || scope.startsWith('document-limits:') || !KNOWN_SCOPES.has(scope)) {
         throw new Error(
           `AUTH_ROLE_SCOPE_MAP_JSON contains unknown authorization scope for role: ${role}`,
         );
