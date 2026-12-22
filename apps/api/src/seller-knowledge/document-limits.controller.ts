@@ -32,6 +32,9 @@ class DocumentDecisionDto {
   @ApiProperty() maxPerCompany!: number;
   @ApiProperty() workspaceCount!: number;
   @ApiProperty() companyCount!: number;
+  @ApiProperty() workspaceBytes!: string;
+  @ApiProperty() requestedBytes!: string;
+  @ApiProperty() maxBytesPerWorkspace!: string;
   @ApiProperty({ enum: ['workspace', 'company', 'both', 'bytes'] }) dimension!: string;
   @ApiProperty() decidedAt!: string;
 }

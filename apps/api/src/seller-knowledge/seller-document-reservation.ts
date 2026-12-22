@@ -117,6 +117,8 @@ export async function reserveUpload(
       await tx.sellerDocumentRejection.create({ data: {
         workspaceId, companyId, requestId, requestHash, operationId,
         version: limits.version, maxPerWorkspace: limits.maxPerWorkspace, maxPerCompany: limits.maxPerCompany,
+        workspaceBytes: totals._sum.sizeBytes ?? 0n, requestedBytes: BigInt(input.size),
+        maxBytesPerWorkspace: BigInt(SELLER_DOCUMENT_QUOTA.bytesPerWorkspace),
         workspaceCount, companyCount, dimension, decidedAt: new Date(),
       } });
       return { dimension };

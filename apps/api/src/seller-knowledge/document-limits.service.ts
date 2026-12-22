@@ -69,7 +69,8 @@ function publicDecision(row: SellerDocumentRejection) {
     requestId: row.requestId, operationId: row.operationId, companyId: row.companyId,
     version: row.version, maxPerWorkspace: row.maxPerWorkspace, maxPerCompany: row.maxPerCompany,
     workspaceCount: row.workspaceCount, companyCount: row.companyCount,
-    dimension: row.dimension, decidedAt: row.decidedAt.toISOString(),
+    workspaceBytes: row.workspaceBytes.toString(), maxBytesPerWorkspace: row.maxBytesPerWorkspace.toString(),
+    requestedBytes: row.requestedBytes.toString(), dimension: row.dimension, decidedAt: row.decidedAt.toISOString(),
   };
 }
 
@@ -160,6 +161,9 @@ export class DocumentLimitsService {
         }
         // A late retry after a newer revision must report the actual current limits.
         return snapshot(tx, workspaceId);
+      }
+      if (maxPerCompany > maxPerWorkspace) {
+        throw new BadRequestException({ error: { code: 'DOCUMENT_LIMIT_RANGE_INVALID', message: '公司份数不能超过空间总份数' } });
       }
       const active = await snapshot(tx, workspaceId);
       if (active.usageDigest !== expectedUsage) {

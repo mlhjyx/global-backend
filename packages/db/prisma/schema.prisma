@@ -734,6 +734,9 @@ model SellerDocumentRejection {
   maxPerCompany   Int      @map("max_per_company")
   workspaceCount  Int      @map("workspace_count")
   companyCount    Int      @map("company_count")
+  workspaceBytes  BigInt   @map("workspace_bytes")
+  requestedBytes  BigInt   @map("requested_bytes")
+  maxBytesPerWorkspace BigInt @map("max_bytes_per_workspace")
   dimension       String
   decidedAt       DateTime @default(now()) @map("decided_at") @db.Timestamptz(3)
 
