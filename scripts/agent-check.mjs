@@ -117,6 +117,7 @@ function runChecks({ changed, base, head }) {
         ['api-build', ['--fail-if-no-match', '--filter', '@global/api', 'build']],
         ['api-lint', ['--fail-if-no-match', '--filter', '@global/api', 'lint']],
       ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+      add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
     } else if (repository === 'gain-saas') {
       for (const [id, args] of [
         ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],
