@@ -1,3 +1,6 @@
+import { needsRelationshipReview, verifiedBuyerProof, verifiedBuyerProofFor } from '../discovery/buyer-verification';
+import { channelWeak } from '../discovery/streaming/buyer-qualification';
+import type { FitV3Result } from '../discovery/streaming/fit-v3';
 import { isReboundCode } from '../discovery/streaming/registry-binding';
 import { appendRunEvent, COMPANY_DOMAIN_LOOKUP_EVENT } from '../discovery/run2/run-events';
 import type { StreamingL1EvidenceInsufficient } from '../discovery/streaming/streaming-progress';
@@ -9,6 +12,17 @@ import {
   type SearchSummaryUnavailableDiagnostic,
 } from '../runtime/domain-lookup-timing';
 import type { Prisma } from '@prisma/client';
+
+// Both L1 writers must downgrade the verdict before counting or persisting a
+// match. A buyer proof from a different product scope cannot carry a seat.
+export function fitForBuyerDelivery(fit: FitV3Result, attributes: unknown): FitV3Result {
+  if (fit.verdict !== 'match' || (!fit.buyerGap && !fit.specificationGap && verifiedBuyerProofFor(fit.buyerProof, attributes))) return fit;
+  const gap = fit.buyerGap ?? (needsRelationshipReview(fit.buyerProof) ? 'relationship'
+    : verifiedBuyerProof(fit.buyerProof) ? 'specification' : undefined);
+  const { buyerProof: _proof, ...pending } = channelWeak(fit, gap === 'specification'
+    ? '请核实同一产品是否符合本次确认的必要条件。' : '初判仅供查看，等待核实买家与目标产品的关系。');
+  return gap ? { ...pending, buyerGap: gap } : pending;
+}
 
 export async function recordL1DomainLookup(
   prisma: PrismaService,
@@ -87,6 +101,7 @@ export async function reconcileStreamingL1Jobs(
   reportedStatus: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED',
   reportedFailed: number,
   nowDate: Date,
+  companyAttributes: unknown,
 ) {
   const interrupted = reportedStatus === 'CANCELLED';
   if (reportedStatus === 'DONE' || reportedStatus === 'PARTIAL') {
@@ -166,6 +181,30 @@ export async function reconcileStreamingL1Jobs(
           otherUnjudged += count;
       }
     }
+  }
+  // Raw jobs can predate a relationship or specification revision.
+  // Count current matches from the last completion for each nonduplicate
+  // job without changing history, delivery locks or the evaluated total.
+  if (match > 0) {
+    const candidates = await tx.discoveryCompanyJob.findMany({
+      where: { ...jobs, verdictDeep: 'match',
+        OR: [{ lastErrorCode: null }, { lastErrorCode: { not: 'L1_DUPLICATE_BUYER' } }] },
+      select: { canonicalCompanyId: true },
+    });
+    const latest = new Map<string, unknown>();
+    const events = await tx.runEvent.findMany({
+      where: { ...jobs, type: 'company_done', payload: { path: ['stage'], equals: 'l1_extract_fit' } },
+      orderBy: { seq: 'asc' }, select: { payload: true },
+    });
+    for (const { payload } of events) {
+      if (payload && typeof payload === 'object' && !Array.isArray(payload) && typeof payload.companyId === 'string') {
+        latest.set(payload.companyId, payload.verdict === 'match' ? payload.buyerVerification : undefined);
+      }
+    }
+    const verified = companyAttributes === undefined ? 0 : candidates.filter(job =>
+      verifiedBuyerProofFor(latest.get(job.canonicalCompanyId), companyAttributes)).length;
+    weak += match - verified;
+    match = verified;
   }
   const evaluated = match + weak + mismatch;
   const evidenceInsufficient = { total: Object.values(reasons).reduce((sum, count) => sum + count, 0), reasons };

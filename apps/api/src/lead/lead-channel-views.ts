@@ -12,6 +12,7 @@ import {
   buildUnifiedCompanyContactMethods,
   extractCompanySocialProfiles,
   filterReachableCompanyChannels,
+  WHATSAPP_MESSAGE_SHORTLINK_RE,
   isProvenCorporateSwitchboardChannel,
   loadCompanyContactChannels,
   mergeLegacyCompanyChannelFallbacks,
@@ -101,7 +102,6 @@ interface LeadChannelView {
 
 type Suppression = WorkspaceSuppressionFact;
 
-const WHATSAPP_MESSAGE_SHORTLINK_RE = /^https:\/\/wa\.me\/message\/[A-Za-z0-9_-]{4,128}$/u;
 
 function groupByCompany<T extends { companyId?: string }>(rows: readonly T[]) {
   const groups = new Map<string, T[]>();
@@ -471,10 +471,12 @@ export async function loadLeadChannelViews(
       // channelSummary 在线索列表卡片上直接用于 mailto:/tel:/外链跳转，无禁联或待核标签位：
       // 必须同时剔除已禁联渠道与第三方来源·待核渠道（subject_verified === false，D3=A）。
       const reachableCompanyChannels = companyChannels.filter(
-        (c) => !isPendingImageContact(c) && !c.suppression?.suppressed && c.subject_verified !== false,
+        (c) => !isPendingImageContact(c) && !c.suppression?.suppressed && c.subject_verified !== false &&
+          (c.channel !== 'whatsapp' || c.outreach_mode === 'MANUAL_DIRECT'),
       );
       const reachableSocialProfiles = socialProfiles.filter(
-        (s) => !s.suppression?.suppressed && s.subject_verified !== false,
+        (s) => !s.suppression?.suppressed && s.subject_verified !== false &&
+          (s.platform !== 'whatsapp' || reachableCompanyChannels.some(c => c.channel === 'whatsapp' && c.value === s.url)),
       );
       const observed = company.contactDiscoveryAttemptedAt !== null;
       const hasCompanyWrittenChannel =

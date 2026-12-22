@@ -1,3 +1,8 @@
+import { BadRequestException } from '@nestjs/common';
+import {
+  assertNoProductRequirements, assertRequirementsUnchanged, readProductRequirements,
+  requestedProductRequirements, type ProductRequirement,
+} from './product-requirements';
 import { segmentsForSelectedRoles, type BuyerSegment } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, type ProductIntent } from '../discovery/product-intent';
 import { icpTradeRole } from '../discovery/icp-trade-role';
@@ -120,6 +125,7 @@ export interface IcpFeedbackLearningSummary {
 export interface GenerateIcpOverrides {
   readonly name?: string;
   readonly productLines?: readonly string[];
+  readonly productRequirements?: readonly ProductRequirement[];
   readonly buyerRoles?: readonly string[];
   readonly strictBuyerRoles?: boolean;
   readonly procurementScenario?: BuyerProcurementScenario;
@@ -217,6 +223,20 @@ export function resolveOfferingsForOverrides<
   return [...resolved.effectiveOfferings];
 }
 
+export function selectedProductRequirements(overrides: GenerateIcpOverrides | undefined, selection: ProductSelectionResult) {
+  const rows = requestedProductRequirements(overrides?.productRequirements, overrides?.productLines);
+  if (!rows.length) return [];
+  const confirmed = new Map(selection.confirmedOfferings.map(item => [item.id?.toLowerCase(), item]));
+  if (selection.mode !== 'explicit_selection' || confirmed.size !== overrides?.productLines?.length ||
+      overrides.productLines.some(line => {
+        const item = confirmed.get(line.toLowerCase());
+        return !item?.name.trim() || isExploratoryOfferingRecord(item);
+      })) {
+    throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '产品需求只能绑定本次明确选择且仍有效的卖方产品' } });
+  }
+  return rows;
+}
+
 export function buildMultiIcpPromptFocus(overrides?: GenerateIcpOverrides): string {
   if (!overrides) return '';
   const lines: string[] = [];
@@ -279,6 +299,7 @@ export function buildThreeLayerIcpAttributes(input: {
     readonly statement: string;
   }[];
 }): Record<string, unknown> {
+  assertNoProductRequirements(input.companyAttributes);
   const attrs = { ...input.companyAttributes };
   const normalizedOfferings: SelectableOffering[] = input.offerings.map((o) => ({
     ...o,
@@ -468,6 +489,7 @@ export function buildThreeLayerIcpAttributes(input: {
         ? 'selection_canceled_all'
         : 'legacy_all_offerings';
 
+  const productRequirements = selectedProductRequirements(input.overrides, selection);
   const productScope = buildFrozenProductScope({
     sellerCompanyId: input.company.id ?? null,
     sellerCompanyVersion: typeof input.company.version === 'number' ? input.company.version : null,
@@ -489,14 +511,18 @@ export function buildThreeLayerIcpAttributes(input: {
     approvedClaims: input.approvedClaims,
   });
 
+  const frozen = {
+    ...productScope,
+    ...(input.overrides?.strictBuyerRoles === true ? { strictBuyerRoles: true } : {}),
+    ...(productRequirements.length ? { productRequirements } : {}),
+  };
+  if (productRequirements.length) readProductRequirements({ product_scope: frozen });
   return {
     ...attrs,
     ...(intent.confirmed_products.length ? { product: directProductTerms(intent) } : {}),
     process_required: buyerSpec.process_required,
     ...(scenario ? { procurement_scenario: scenario } : {}),
-    product_scope: input.overrides?.strictBuyerRoles === true
-      ? { ...productScope, strictBuyerRoles: true }
-      : productScope,
+    product_scope: frozen,
     seller_profile: sellerProfile,
     buyer_spec: buyerSpec,
     peer_exclusions: peerExclusions,
@@ -527,6 +553,7 @@ export function syncThreeLayerOnIcpPatch(
     return {};
   }
   const base = isPlainRecord(existingAttributes) ? existingAttributes : {};
+  assertRequirementsUnchanged(base, patchAttributes);
   const merged = patchAttributes ? { ...base, ...patchAttributes } : { ...base };
   // A general attribute edit must not create, clear or replace the server's
   // selection snapshot. Only the seller/product selection flow can mint one.

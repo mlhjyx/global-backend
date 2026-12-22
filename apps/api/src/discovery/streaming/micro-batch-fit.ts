@@ -1,5 +1,7 @@
+import { readingPairs } from './sales-reading-context';
+import { offerGuidance, offerHints } from './offer-context';
 import { prefilterCompany, type PrefilterCompany } from '../run2/quick-scan';
-import { RELATIONSHIP_ROLES, verifiedBuyerProof } from '../buyer-verification';
+import { RELATIONSHIP_ROLES, needsRelationshipReview, verifiedBuyerProof, verifiedBuyerProofFor } from '../buyer-verification';
 import { FOUR_GATE_VERIFY_VERSION, toGateVerificationRecord, verifyFourGateConsistency } from '../judgment/gate-consistency';
 import { evidenceBlocksEnabled, formatPageEvidence, PAGE_EVIDENCE_PARSER_VERSION } from '../../adapters/page-evidence-blocks';
 import {
@@ -8,7 +10,7 @@ import {
 } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { StreamingQuickJudgeQueue } from './streaming-quick-judge-queue';
-import { enforceFitProductSubtype, fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
+import { admittedCitations, citationOnPage, salesExcerpt, enforceFitProductSubtype, fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
   type FitCitation, type SalesSearchOutcome } from './fit-evidence';
 import { currentSalesObservation, salesPageHash, type WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import type { EvidenceLimit } from './domain-resolver';
@@ -40,7 +42,7 @@ import {
   type FitV3CompanyEvidence,
   type FitV3IcpContext,
   type FitV3Result,
-  formatSalesProofText,
+  formatSalesProofText, salesInputForCache,
 } from './fit-v3';
 import {
   canonicalizeForHash,
@@ -223,10 +225,12 @@ function resaleEvidence(candidate: MicroBatchFitCandidate): string[] {
 }
 
 function citationsFor(candidate: MicroBatchFitCandidate): FitCitation[] {
-  return [
+  const pages = candidate.rawEvidence?.salesPages ?? [];
+  const citations: FitCitation[] = [
     ...(candidate.currentEvidence ?? []).map(e => ({ ...e, source: 'current_page' as const })),
     ...(candidate.historicalEvidence ?? []).map(e => ({ ...e, source: 'historical_verified' as const })),
   ];
+  return admittedCitations(citations, pages);
 }
 
 function fitCacheFactHash(candidate: MicroBatchFitCandidate, escalation: false | { minScore: number; maxScore: number }): string {
@@ -239,10 +243,10 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate, escalation: false |
     raw?.salesPages?.some(page => page.pageEvidence));
   const proofPage = (page: NonNullable<typeof raw>['overviewPage']) => page && ({
     url: page.url, text: page.text, current: currentSalesObservation(page.fetchedAt, now),
-    ...(useBlocks && page.pageEvidence ? { evidenceText: formatSalesProofText(page) } : {}),
+    ...(useBlocks && page.pageEvidence ? { evidenceText: formatSalesProofText(page), context: readingPairs(page) } : {}),
   });
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    rubric: FIT_V3_RUBRIC_VERSION, relationshipCheck: 'activity-v28', evidenceBlocks: useBlocks, escalation,
+    rubric: FIT_V3_RUBRIC_VERSION, relationshipCheck: 'activity-v62', evidenceBlocks: useBlocks, escalation,
     version: versioned ? PAGE_EVIDENCE_PARSER_VERSION : 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined,
@@ -274,6 +278,8 @@ export function buildMicroBatchFitUserPrompt(
       country: p.country,
       industry: p.industry ?? null,
       extracted_trade_role: p.tradeRole,
+      offer_hints: candidate.evidenceLimit || candidate.identityConflict
+        ? undefined : offerHints(p.domain, candidate.rawEvidence?.salesPages),
       verified_sales_citations: citationsFor(candidate).map(({source, url, quote, products}) => ({ source, url, quote, products })),
       website_sales_excerpts: candidate.evidenceLimit || (evidenceBlocksEnabled() && candidate.rawEvidence?.pageEvidence)
         ? [] : resaleEvidence(candidate),
@@ -296,6 +302,7 @@ export function buildMicroBatchFitUserPrompt(
   });
   return [
     `## 本批候选企业客观档案（共 ${batch.length} 家，不可信外部事实）`,
+    ...(compactItems.some(item => item.offer_hints) ? [offerGuidance] : []),
     wrapUntrustedWebContent(`micro-batch:${batch.length}`, JSON.stringify(compactItems, null, 2)),
     '',
     `请严格输出 JSON 对象 {"judgments": [...]}，覆盖全部 index 0..${batch.length - 1}。`,
@@ -444,6 +451,10 @@ type MarketFitCandidate = Pick<MicroBatchFitCandidate, 'basis' | 'evidenceLimit'
   readonly rawEvidence?: Pick<FitV3CompanyEvidence, 'country'>;
 };
 
+function marketWeak(result: FitV3Result, reason: string): FitV3Result {
+  return { ...channelWeak(result, reason), buyerGap: 'market' };
+}
+
 export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MarketFitCandidate): FitV3Result {
   result = reconcileBuyerReview(result);
   if (candidate.evidenceLimit) return limitWebsiteFit(result, candidate.evidenceLimit);
@@ -474,7 +485,7 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
   const registration = filing.length ? filing : candidate.verifiedRegistryCountry ? [candidate.verifiedRegistryCountry] : website;
   if (new Set(registration).size > 1 ||
       (registration.length > 0 && website.some(country => !registration.includes(country)))) {
-    return channelWeak(audited, '同一买家有冲突的法人登记地，须复核主体及本地分支。');
+    return marketWeak(audited, '同一买家有冲突的法人登记地，须复核主体及本地分支。');
   }
   if (localBuying || registration.some(country => targets.includes(country))) return audited;
   const known = [p.country, candidate.rawEvidence?.country].map(marketCountry);
@@ -483,12 +494,12 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
     : null;
   const effectiveCountries = inferred ? [inferred] : known;
   if (registration.length || effectiveCountries.some(country => country && !targets.includes(country))) {
-    return channelWeak(audited, '公司所在国与目标市场不符，未核实当地采购或生产主体。仅销售、代表处或仓储不算。');
+    return marketWeak(audited, '公司所在国与目标市场不符，未核实当地采购或生产主体。仅销售、代表处或仓储不算。');
   }
   // A phone prefix or a bare country in locations[] can be a sales office or
   // export destination. Keep such leads reviewable until the buyer is bound.
   if (!candidate.marketNeedsVerification && effectiveCountries.some(country => country && targets.includes(country))) return audited;
-  return channelWeak(audited, '缺少目标国家的注册或经营证据。');
+  return marketWeak(audited, '缺少目标国家的注册或经营证据。');
 }
 
 export async function verifySingleCompanyMarketFit(input: {
@@ -566,8 +577,12 @@ export async function verifySingleCompanyMarketFit(input: {
 export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
   workspaceId: string, signal: AbortSignal | undefined, remainingStageMs: number, escalated: boolean,
   freshProductPage?: SalesSearchOutcome['page']): Promise<FitV3Result> {
-  if (result.verdict === 'match' && (!escalated || !verifiedBuyerProof(result.buyerProof))) {
-    return channelWeak(result, '初判仅供查看，等待核实买家与目标产品的关系。');
+  if (result.verdict === 'match' && (!escalated || !verifiedBuyerProofFor(result.buyerProof, icp.companyAttributes))) {
+    const gap = needsRelationshipReview(result.buyerProof) ? 'relationship'
+      : escalated && verifiedBuyerProof(result.buyerProof) ? 'specification' : result.buyerGap;
+    const pending = channelWeak(result, gap === 'specification'
+      ? '请核实同一产品是否符合本次确认的必要条件。' : '初判仅供查看，等待核实买家与目标产品的关系。');
+    return gap ? { ...pending, buyerGap: gap } : pending;
   }
   // Both fresh judgments and cache hits must satisfy the frozen qualification rules.
   if (icp.rules?.length && result.verdict === 'match') {
@@ -581,7 +596,12 @@ export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, can
     if (qualification.verdict !== 'match') return channelWeak(result, '画像必要条件尚未核实，保留候选并补查。');
   }
   if (candidate.productSubtypeNeedsVerification) {
-    result = enforceFitProductSubtype(result, icp, candidate.profile.domain, [candidate.buyerPage, freshProductPage]);
+    const previous = [candidate.buyerPage,
+      ...(result.buyerProof?.specification ? [candidate.rawEvidence?.overviewPage, ...candidate.rawEvidence?.salesPages ?? []] : []),
+    ];
+    result = enforceFitProductSubtype(result, icp, candidate.profile.domain, freshProductPage
+      ? [freshProductPage, ...previous.filter(page => page?.url !== freshProductPage.url)]
+      : previous);
   }
   if (result.verdict === 'match' && targetsDistributors(icp) && !result.evidenceAudit?.independentSupplyCheck) {
     result = { ...result, evidenceAudit: {
@@ -750,7 +770,7 @@ export async function runMicroBatchStreamingFit(
       }
       const buyer = cached?.result.buyerProof;
       if (cached?.result.verdict === 'match') {
-        if (!verifiedBuyerProof(buyer) || !companyWebsiteSource(buyer.url, candidate.profile.domain) ||
+        if (!verifiedBuyerProofFor(buyer, input.icp.companyAttributes) || !companyWebsiteSource(buyer.url, candidate.profile.domain) ||
             (hashes.has(buyer.url) && hashes.get(buyer.url) !== buyer.pageHash)) {
           consistent = false;
         } else {
@@ -758,7 +778,7 @@ export async function runMicroBatchStreamingFit(
           const current = [candidate.buyerPage, candidate.rawEvidence?.overviewPage,
             ...candidate.rawEvidence?.salesPages ?? []].filter(page => page?.url === buyer.url);
           const attrs = input.icp.companyAttributes as { product_scope?: { strictBuyerRoles?: unknown } } | null;
-          const strict = attrs?.product_scope?.strictBuyerRoles === true;
+          const strict = attrs?.product_scope?.strictBuyerRoles === true || !!buyer.specification;
           if (current.length) consistent &&= current.every(page => !!page && salesPageHash(page.text) === buyer.pageHash &&
             (!strict || page.fetchedAt === buyer.observedAt));
           // A boolean confirmation cannot reconstruct the current role's run-bound declaration.
@@ -780,7 +800,7 @@ export async function runMicroBatchStreamingFit(
         salesConfirmationSlots.withTenantSlot(input.workspaceId, async () =>
           Boolean(await candidate.confirmSalesPage?.(proof)), input.signal)))).every(Boolean);
       if (cached && cached.result.rubricVersion === FIT_V3_RUBRIC_VERSION && verified &&
-          (cached.result.verdict !== 'match' || (cached.tier === 'escalated' && verifiedBuyerProof(cached.result.buyerProof))) &&
+          (cached.result.verdict !== 'match' || (cached.tier === 'escalated' && verifiedBuyerProofFor(cached.result.buyerProof, input.icp.companyAttributes))) &&
           (cached.tier !== 'fast' || cached.result.fitReasons.gate_verification?.version === FOUR_GATE_VERIFY_VERSION) &&
           !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
         cacheHits += 1;
@@ -898,10 +918,11 @@ export async function runMicroBatchStreamingFit(
           (fastItem.role_status === 'unclear' || fastItem.business_model_status === 'unclear');
         const evidenceEligible = !entry.candidate.evidenceLimit && !entry.candidate.identityConflict && escalateBorderline;
         const described = [p.summary, ...p.productTags, entry.candidate.rawEvidence?.visibleText].filter(Boolean).join(' ');
-        const citations = citationsFor(entry.candidate);
+        let citations = citationsFor(entry.candidate);
         const overview = entry.candidate.rawEvidence?.overviewPage;
-        const salesPages = [...(overview ? [overview] : []), ...(entry.candidate.rawEvidence?.salesPages ?? [])];
-        for (const page of salesPages) {
+        const originalPages = entry.candidate.rawEvidence?.salesPages ?? [];
+        const initialPages = [...(overview ? [overview] : []), ...originalPages];
+        for (const page of initialPages) {
           for (const citation of tenantSalesStatements(page, p.domain, distributionTerms)) {
             if (!citations.some(item => item.url === citation.url && item.quote === citation.quote)) {
               citations.push({ ...citation, source: 'current_page', tenantOnly: true });
@@ -930,6 +951,7 @@ export async function runMicroBatchStreamingFit(
         let finalResult: FitV3Result;
         let source: MicroBatchFitResolutionSource;
         let escalated = false;
+        let supplementChangedInput = false;
 
         let search: SalesSearchOutcome | undefined;
         const early = await earlyProductSearches.get(entry.candidate.companyId);
@@ -940,13 +962,28 @@ export async function runMicroBatchStreamingFit(
             search = await entry.candidate.searchSales(searchTargets(entry.candidate, citations), Boolean(productGap || ungroundedMatch));
           }
         }
+        // Once a page has been replaced, use that observation for the
+        // entire decision, including quotations already collected above.
+        const supplement = search?.page;
+        const strongPages = supplement
+          ? [supplement, ...originalPages.filter(page => page.url !== supplement.url)]
+          : originalPages;
+        const currentOverview = overview && overview.url !== supplement?.url ? overview : undefined;
+        const salesPages = currentOverview ? [...strongPages, currentOverview] : strongPages;
         if (search) {
           needsEscalation ||= search.status === 'verified' && fastVerdict !== 'match';
           const source = search.verifiedShop ? 'verified_shop' : 'targeted_search';
-          citations.push(...search.evidence.map((e): FitCitation => ({ ...e, source, tenantOnly: true })));
+          if (supplement) citations = citations.filter(item => item.url !== supplement.url);
+          const supplied = supplement ? search.evidence.filter(citationOnPage(supplement)) : search.evidence;
+          const statements = supplement ? tenantSalesStatements(supplement, p.domain, distributionTerms) : [];
+          for (const item of [...supplied, ...statements]) {
+            if (!citations.some(c => c.url === item.url && c.quote === item.quote)) {
+              citations.push({ ...item, source, tenantOnly: true });
+            }
+          }
         }
         const evidenceRequired = roleConflict || ungroundedMatch;
-        const catalogue = hasDistributorCatalogue([...salesPages, ...(search?.page ? [search.page] : [])], p.domain, distributionTerms);
+        const catalogue = hasDistributorCatalogue(salesPages, p.domain, distributionTerms);
         const confirmedSupply = catalogue || citations.some(citation => supportsTargetSale(citation, distributionTerms, roleConflict));
         // Installation-channel ICPs also let the strong judge decide how an installer or service company that names the
         // unit deals in it, unless resale is already proven. The service-provider supply check still applies.
@@ -965,7 +1002,7 @@ export async function runMicroBatchStreamingFit(
           needsEscalation = true;
         }
         const ownBrandEvidence = installationReview && (ownBrand ||
-          salesPages.some(page => statesOwnBrandOnly(page.text, distributionTerms)) ||
+          salesPages.some(page => statesOwnBrandOnly(salesExcerpt(page), distributionTerms)) ||
           ((p.ownManufacturing === true || manufacturingCodes.length > 0) && hasProductTerm(described, distributionTerms)));
         let resolvedCandidate = entry.candidate;
         const hardQuickReject = Boolean(
@@ -1009,6 +1046,13 @@ export async function runMicroBatchStreamingFit(
           escalated = true;
           source = 'strong_escalated';
           const started = performance.now();
+          const company = buildStrongFitEvidence(resolvedCandidate);
+          if (input.cache && search && evidenceEligible) {
+            const materials = (pages: typeof originalPages) =>
+              salesInputForCache({ ...company, salesPages: pages, admittedOfferPages: pages });
+            supplementChangedInput = search.evidence.length > 0 ||
+              (!!search.page && materials(originalPages) !== materials(strongPages));
+          }
           const strong = (signal?: AbortSignal, strongDeadlineAt?: number) => judgeCompanyFitV3({
             signal, strongDeadlineAt,
             primaryAttemptTimeoutMs: input.streaming ? STREAMING_L1_STRONG_PRIMARY_MS : undefined,
@@ -1019,8 +1063,11 @@ export async function runMicroBatchStreamingFit(
             authorizeExternalAction: resolvedCandidate.authorizeExternalAction,
             icp: input.icp,
             company: {
-              ...buildStrongFitEvidence(resolvedCandidate), salesCitations: citations,
-              salesPages: [...(search?.page ? [search.page] : []), ...(resolvedCandidate.rawEvidence?.salesPages ?? [])],
+              ...company, salesCitations: citations,
+              overviewPage: currentOverview,
+              websiteProductFacts: company.websiteProductFacts?.filter(fact => fact.url !== supplement?.url),
+              salesPages: strongPages,
+              admittedOfferPages: resolvedCandidate.evidenceLimit || resolvedCandidate.identityConflict ? undefined : strongPages,
               partnerBrands: p.partnerBrands,
             },
             ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict, verifyIndependentSupply,
@@ -1063,7 +1110,7 @@ export async function runMicroBatchStreamingFit(
             fitReasons: { ...finalResult.fitReasons, reasons: [reason, ...finalResult.fitReasons.reasons] } };
         }
         const targetManufacturing = manufacturingCodes.length > 0 && hasProductTerm(described, distributionTerms);
-        const sellsOwnBrandOnly = salesPages.some(page => statesOwnBrandOnly(page.text, distributionTerms));
+        const sellsOwnBrandOnly = salesPages.some(page => statesOwnBrandOnly(salesExcerpt(page), distributionTerms));
         if (channelIcp && (targetManufacturing || sellsOwnBrandOnly)) {
           const commercialProof = [...citations, ...finalResult.supportedSales?.citations ?? []];
           const independentlySupplies = p.partnerBrands.some(brand => !isCompanyBrand(brand, p) &&
@@ -1107,6 +1154,9 @@ export async function runMicroBatchStreamingFit(
         );
         // Search supplements arrive after the cache lookup. An expired page cannot seed a negative result.
         if (input.cache && (Boolean(fastItem) || escalated) &&
+            (finalResult.verdict !== 'match' || verifiedBuyerProofFor(finalResult.buyerProof, input.icp.companyAttributes)) &&
+            // A supplementary page arrives after the fact hash was calculated.
+            !supplementChangedInput &&
             (!search?.page || currentSalesObservation(search.page.fetchedAt)) &&
             (!marketCheckIncomplete || resolvedItem.result.verdict === 'match') &&
             (!search || search.status === 'verified' || (!productGap && search.status === 'no_evidence')) &&

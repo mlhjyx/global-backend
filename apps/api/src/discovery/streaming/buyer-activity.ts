@@ -8,15 +8,16 @@ export type BuyerActivity = 'sale' | 'sourcing' | 'integration' | 'use' | 'contr
 // Determine who is acting separately from what they do. The same agency
 // language can support a buying mandate or describe a sale for a supplier.
 const MANDATE = /\b(?:on behalf of|on (?:their|his|her|its) behalf|on (?:our |the )?(?:clients?|customers?)['’]s? behalf|na zlecenie|w imieniu|im auftrag|im namen (?:unserer|der)|pour le compte de|por cuenta de|per conto di)\b|受[^，。；]{0,20}委托|受托|采购代理|代采|(?:替|代表|代)(?:客户|买家|供应商|厂家)|に代わって|の代わりに|代理購入|調達代行|(?<!見積)依頼を受け/iu;
-const THIRD_PARTY_SALE = /\b(?:on (?:consignment|commission)|sales agents?|consignment sales?|auf kommissionsbasis|en consignation|sold by (?!the (?:box|case|pack|unit|metre|meter|pair|roll|pallet)\b)|third.party (?:vendors?|sellers?)|independent sellers?)\b|寄售|代销|代售|第三方卖家|委託販売|(?<![零无免])佣金/iu;
+const THIRD_PARTY_SALE = /\b(?:on (?:consignment|commission)|sales agents?|as (?:an? |the )?agents? for|consignment sales?|auf kommissionsbasis|en consignation|sold by (?!the (?:box|case|pack|unit|metre|meter|pair|roll|pallet)\b)|third.party (?:vendors?|sellers?)|independent sellers?)\b|寄售|代销|代售|第三方卖家|委託販売|(?<![零无免])佣金/iu;
 // A platform acting as a seller of record is different from a link to
 // another sales channel. A pricing unit is not the name of a seller.
 const MARKETPLACE_OWNER = /\b(?:third.party|independent|multiple) (?:vendors?|sellers?)\b|\b(?:(?:members?|vendors?|sellers?|multi[- ]vendor) marketplace|marketplace for|marktplatz für|place de marché pour)\b|入驻(?:商家|商户|卖家)|第三方卖家|出店者一覧/iu;
 const CONDITION = /\b(?:used(?! (?:to|in|for|by|with|as)\b)|second[- ]hand|pre[- ]owned|refurbished|reconditioned|surplus|gebraucht\w*|segunda mano|seconda mano|occasion|usat[oaie]|usad[oa]s?)\b|二手|翻新|中古/iu;
-const ENABLES_OTHERS = /\b(?:help|assist|enable|support|allow|teach|train|encourage|advise|invite)(?:s|ing)? (?:[\p{L}-]+ ){0,3}(?:dealers?|vendors?|retailers?|others|distributors?|resellers?|partners?|customers?|clients?) (?:to )?(?:sell|buy|distribute|resell|use|source|purchase|procure|market)\b|(?:帮助|支持|协助|教会|允许)(?:其|我们的?)?(?:合作伙伴|客户|经销商|买家)(?:采购|购买|销售|经销|使用)/iu;
+const ENABLES_OTHERS = /\b(?:help|assist|enable|support|allow|teach|train|encourage|advise|invite|let)(?:s|ing)? (?:[\p{L}-]+ ){0,3}(?:dealers?|vendors?|retailers?|others|distributors?|resellers?|partners?|customers?|clients?) (?:to )?(?:sell|buy|distribute|resell|use|source|purchase|procure|market)\b|(?:帮助|支持|协助|教会|允许)(?:其|我们的?)?(?:合作伙伴|客户|经销商|买家)(?:采购|购买|销售|经销|使用)/iu;
 // A first-person main clause cannot supply the subject of a relative
-// clause. Test the context before the object, including clipped titles.
-const RELATIVE_ACTION = /\b(?:who|which|that)\s+(?:(?:[\p{L}]+ly|also|now|can|will|has|have|is|are)\s+){0,3}(?:(?:sell|buy|stock|resell|install)(?:s|ing)?|(?:purchas|procur|sourc|distribut|us|integrat|consum|operat|incorporat|provid|assembl)(?:e|es|ing)|suppl(?:y|ies|ying)|offer(?:s|ing)?)\b/iu;
+// clause. Allow modifiers up to the action without crossing another
+// relative, an explicit first-person subject or a conjunction.
+const RELATIVE_ACTION = /\b(?:who|which|that)\s+(?:(?!(?:who|which|that|we|our|and|but|or)\b)[\p{L}-]+\s+){0,5}?(?:(?:sell|buy|stock|resell|install)(?:s|ing)?|(?:purchas|procur|sourc|distribut|us|integrat|consum|operat|incorporat|provid|assembl)(?:e|es|ing)|suppl(?:y|ies|ying)|offer(?:s|ing)?)\b/iu;
 const COMMISSIONED = /\b(?:appointed|engaged|retained|hired) us as (?:its |their |the )?(?:buying|purchasing|procurement|sourcing) agent for\b|\b(?:hire[ds]?|appoint(?:s|ed)?|engage[ds]?|instruct(?:s|ed)?|commission(?:s|ed)?) us to (?:source|purchase|buy|procure)\b|委托(?:本公司|我司|我们|我方)(?:为[^，。；、]{1,16}?)?(?:直接|统一|集中|批量)?(?:采购|代购|代采|购入)/iu;
 
 // Relative predicates inherit the owner of their antecedent. A
@@ -304,7 +305,7 @@ export function catalogOffer(original: string, quote: string, terms: readonly st
   // A reference to a different business, a how-to or a repair kit cannot
   // become the site's own offer just because there is a price nearby.
   if (/\b(?:customers?|clients?|partners?|guides?|reviews?|manuals?|repair|training|spare parts?|case study|tutorial|accessories|used|rentals?|lease|rental|retired|archived|withdrawn|fulfilled by|third.party seller)\b|客户|维修|教程|配件/iu.test(cardContext)) return false;
-  const action = /^(?:sofort lieferbar|auf lager|en stock|disponibile|add to (?:cart|basket)|buy now|shop now|in stock|order online|available to order|in den warenkorb|jetzt kaufen|ajouter au panier|aggiungi al carrello|añadir al carrito|加入购物车|立即购买)[.!]?$/iu;
+  const action = /^(?:add to (?:cart|basket)|buy now|shop now|order online|available to order|in den warenkorb|jetzt kaufen|ajouter au panier|aggiungi al carrello|añadir al carrito|加入购物车|立即购买)[.!]?$/iu;
   const price = /^(?:(?:price|precio|from|unit price|prix(?: ttc)?)\s*:?\s*)?(?:(?:[£€$¥]|&(?:pound|euro);|USD|GBP|EUR)\s*\d[\d,.]*|\d[\d,.]*\s*(?:[£€$¥]|USD|GBP|EUR))(?:\s*(?:(?:ex|inkl?\.?|incl?\.?|zzgl\.?)\s*(?:VAT|tax|MwSt\.?)|each|iva inclus[ao]|iva incluido))?$/iu;
   const code = /^(?:sku|model|modelo|codice|artikel-nr\.?|part no\.?|item no\.?|r[eé]f\.?)\s*[:#-]?\s*[\p{L}\d._/-]+$/iu;
   const identity = /\b(?:sku|model)\s*[:#-]?\s*[\p{L}\d._/-]+|\b[a-z]{1,10}[- ]?\d{2,}[a-z]{0,8}\b/iu;
@@ -313,13 +314,16 @@ export function catalogOffer(original: string, quote: string, terms: readonly st
     if (/,\s+\p{L}/u.test(line)) return false;
     return terms.some(term => hasProductTerm(line, [term])) &&
       (identity.test(line) || /[£€$¥]\s*\d/u.test(line)) &&
-      /\b(?:add to (?:cart|basket)|buy now|in stock|order online|unit price|available to order)\b/iu.test(line);
+      /\b(?:add to (?:cart|basket)|buy now|order online|unit price|available to order)\b/iu.test(line);
   }
   let identified = identity.test(title);
   const amount = /^(?:[£€$¥]|&(?:pound|euro);|USD|GBP|EUR)\s*\d[\d.,]*/iu;
   let offered = false;
   for (const row of rows.slice(1)) {
     if (identified && (price.test(row) || (amount.test(row) && /\bcurrent price is\b/iu.test(row)))) return true;
+    // Availability may be part of a card but cannot serve as its
+    // purchase action. Keep scanning this card for a price or checkout.
+    if (/^(?:sofort lieferbar|auf lager|en stock|disponibile|in stock)[.!]?$/iu.test(row)) continue;
     if (action.test(row)) offered = true;
     else if (price.test(row)) { identified = true; offered = true; }
     else if (code.test(row) || /^[a-z]{1,10}-\d{2,}[a-z\d]*$/iu.test(row)) identified = true;
@@ -355,8 +359,8 @@ function ownedRange(statement: string, terms: readonly string[], companyName?: s
     if (!currentBusinessClause(line) || excludedOffer(line)) continue;
     const subject = actorText(line, companyName);
     if (/\bSKU\b/iu.test(line)) continue; // The SKU path requires a corresponding offer.
-    const offer = /^(?:our (?:wholesale |retail |online )?(?:catalogue|catalog|shop|store|product range) (?:includes|lists|offers|features|stocks)|(?:we are|本公司 (?:is|are)) (?:(?:an?|the) )?(?:(?:established|authori[sz]ed|leading|certified|wholesale) )?(?:suppliers?|distributors?|dealers?) (?:of|for)|da noi (?:puoi|potete) trovare (?:tutta )?la gamma di)\s+(.+)$/iu.exec(subject);
-    const collection = /^our (?:[\p{L}-]+ ){0,2}(?:range|collection|selection) of (.+?) (?:is|are) (?:available to order|in stock|on sale)\b/iu.exec(subject);
+    const offer = /^(?:our (?:wholesale |retail |online )?(?:catalogue|catalog|shop|store|product range) (?:includes|lists|offers|features)|(?:we are|本公司 (?:is|are)) (?:(?:an?|the) )?(?:(?:established|authori[sz]ed|leading|certified|wholesale) )?(?:suppliers?|distributors?|dealers?) (?:of|for)|da noi (?:puoi|potete) trovare (?:tutta )?la gamma di)\s+(.+)$/iu.exec(subject);
+    const collection = /^our (?:[\p{L}-]+ ){0,2}(?:range|collection|selection) of (.+?) (?:is|are) (?:available to order|on sale)\b/iu.exec(subject);
     const items = offer?.[1] ?? collection?.[1];
     // A directory sells listings, not the products of its members.
     if (!items || indirectOffer(items, terms) || /\b(?:manufacturers?|suppliers?|dealers?|vendors?|providers?|distributors?|directories|consulting|consultancy|advice|support|courses?|training|guides?)\b/iu.test(items) || /\b(?:for|about|without|compatible with|replacement|except|excluding|but|by|who|that|which|they|only our own|manufactured in.house|parts?|repairs?|accessories|manuals?|services?)\b/iu.test(items)) continue;
@@ -375,6 +379,53 @@ export function eligibleActivityContext(statement: string, basis: BuyerActivity)
   return true;
 }
 
+// Keep the subject of a new sales predicate separate from the preceding
+// offer. Bare coordinated verbs share a subject and stay together.
+function saleClauses(statement: string, terms: readonly string[]) {
+  // A relative pronoun ends the subject search: in "A and B which
+  // offer ...", B is still an object of the earlier verb. An ampersand
+  // can instead join words in a single subject, as in "A & B sells ...".
+  // A direct object can open with a quote or bracket. List punctuation
+  // and examples such as "(including ...)" continue the existing offer.
+  const newSubject = /\band\s+(?!(?:also\s+)?(?:sells?|resells?|offers?|suppl(?:y|ies)|stocks?|distributes?|provides?)\b)(?=((?:(?!(?:and|but|that|which|who)\b)[\p{L}\d'’&-]+\s+){1,6}(?:sells?|resells?|offers?|suppl(?:y|ies)|stocks?|distributes?|provides?))\s+(?:[\p{Ps}\p{Pi}"']+\s*)?(?!(?:and|or|including|such\s+as)\b)[\p{L}\p{N}])/giu;
+  // A destination can follow a modified product name. Otherwise require
+  // the full noun, not a suffix of "UK Medical supplies". A second named
+  // object belongs to the new seller even if the whole head coincides.
+  const supplies = terms.filter(term => /\S\s+supplies$/iu.test(term));
+  return statement.replace(newSubject, (and: string, head: string, offset: number) => {
+    const nouns = supplies.filter(term => hasProductTerm(head, [term]));
+    if (!/\bsupplies$/iu.test(head) || !nouns.length) return '; ';
+    const tail = statement.slice(offset + and.length + head.length).split(/[,.;!?。！？；\n]|\b(?:and|or)\b/iu, 1)[0]!;
+    if (hasProductTerm(tail, terms)) return '; ';
+    return /^\s+(?:across|throughout|in|at|to|for|from|on|with|by|through)\s+/iu.test(tail) ||
+      nouns.some(term => hasProductTerm(term, [head])) ? and : '; ';
+  })
+    .split(/[。！？!?;；\n]|\.(?:\s|$)/u)
+    .map(part => coordinatedSale(part.trim(), terms)).join('; ');
+}
+
+// Project only an adjacent pair of verbs onto the sale. The confirmed item
+// must start their shared object. A service on a different item, a third
+// party or a later predicate cannot supply that object. Keep the source
+// quote intact for attribution, negation and offer restrictions.
+function coordinatedSale(statement: string, terms: readonly string[]) {
+  const pair = /^(we|our (?:company|shop|store)) (?:also )?(sells?|suppl(?:y|ies)|distributes?|services?|repairs?|maintains?) and (?:also )?(sells?|suppl(?:y|ies)|distributes?|services?|repairs?|maintains?) /iu.exec(statement);
+  if (!pair) return statement;
+  const service = /^(?:service|repair|maintain)/iu;
+  const reversed = service.test(pair[2]!);
+  if (reversed === service.test(pair[3]!)) return statement;
+  const object = statement.slice(pair[0].length);
+  if (/\bonly (?:rent|lease) (?:them|it|these|those)\b/iu.test(object)) return '';
+  if (reversed) {
+    // Keep existing sale-last coverage, except for a component of another item.
+    const [head, rest] = object.split(/\s+with\s+/iu);
+    return rest && !hasProductTerm(head!, terms) && hasProductTerm(rest, terms) ? '' : statement;
+  }
+  const item = object.replace(/^(?:the |our |new ){1,2}/iu, '').toLowerCase();
+  return terms.some(term => item.startsWith(term.toLowerCase()) && hasProductTerm(item, [term]))
+    ? pair[1] + ' ' + pair[2] + ' ' + object : statement;
+}
+
 export function buyerActivitySupported(statement: string, terms: readonly string[],
   basis: BuyerActivity | undefined, companyName?: string,
   source?: { original: string; quote: string; role: typeof BUYER_ROLES[number] }): boolean {
@@ -384,7 +435,8 @@ export function buyerActivitySupported(statement: string, terms: readonly string
     const local = namedProductActivity(source.original, source.quote, terms[0]!, companyName, source.role, basis);
     if (local !== undefined) return local;
   }
-  if (basis === 'sale' && ownedRange(statement, terms, companyName)) return true;
+  const predicates = basis === 'sale' ? saleClauses(statement, terms) : statement;
+  if (basis === 'sale' && ownedRange(predicates, terms, companyName)) return true;
   // In an ordered purchase and resale, the second clause may omit the
   // purchased item. Bind the target to the first verb, never to a recipient
   // or to a second object introduced after the comma.
@@ -420,7 +472,7 @@ export function buyerActivitySupported(statement: string, terms: readonly string
         if (order && use && order[1]!.endsWith(use[1]!) && terms.includes(order[1]!)) return true;
       }
       const owned = /^(?:our (?:new |wholesale |retail )?(?:range|catalogue|catalog|line|selection)(?:\s*:| (?:includes|features|contains)\b)|notre (?:gamme|collection) comprend\b|nossa (?:linha|gama) inclui\b|la nostra gamma comprende\b)/iu;
-      const resale = /^(?:we (?:(?:buy|source) (?:them|these) (?:directly )?from [^.;!?]{1,50} and )?(?:resell|sell|supply|stock|distribute|offer) (?:them|these (?:products|items|models))\b|nous les (?:vendons|revendons|distribuons)\b|nós (?:as|os) compramos e revendemos\b|(?:li|le) acquistiamo e (?:li|le) rivendiamo\b)/iu;
+      const resale = /^(?:we (?:(?:buy|source) (?:them|these) (?:directly )?from [^.;!?]{1,50} and )?(?:resell|sell|supply|distribute|offer) (?:them|these (?:products|items|models))\b|nous les (?:vendons|revendons|distribuons)\b|nós (?:as|os) compramos e revendemos\b|(?:li|le) acquistiamo e (?:li|le) rivendiamo\b)/iu;
       const bought = /^(?:we (?:buy|purchase|source)|nous achetons|wir kaufen)\b/iu;
       const used = /^(?:we (?:use|process|consume) (?:them|these products)\b|nous les (?:utilisons|transformons)\b|wir (?:verwenden|nutzen) sie\b|diese (?:verwenden|nutzen) wir\b)/iu;
       const integrated = /^(?:wir integrieren sie in|we (?:integrate|incorporate|assemble|fit) (?:them|these (?:items|parts|components)) (?:into|in|to))\b/iu;
@@ -451,7 +503,7 @@ export function buyerActivitySupported(statement: string, terms: readonly string
         hasProductTerm(purchase, [term]) && directObject(purchase, term))) return true;
     }
   }
-  const clauses = statement.replace(/\bnot only\b(.+?)\bbut also\b/giu, '$1 and ').split(/[。！？!?;\n]|\.(?:\s|$)|,\s*(?:and|or)\s+|\b(?:whereas|while|but|however|although|and (?=we |they |our |publish|repair|service|rent|provide|maintain)|und (?=wir |sie |unsere |beraten|berichten|reparieren|vermieten|veröffentlichen)|et (?=nous |ils |elles |nos |publions|réparons|louons)|y (?=publicamos)|e (?=pubbli|publica)|en (?=wij |schrijven))\b|，|,(?=\p{Script=Han})|但(?:是)?|而(?=我们|客户)|并(?:发布|介绍)|、/iu);
+  const clauses = predicates.replace(/\bnot only\b(.+?)\bbut also\b/giu, '$1 and ').split(/[。！？!?;；\n]|\.(?:\s|$)|,\s*(?:and|or)\s+|\b(?:whereas|while|but|however|although|and (?=we |they |our |publish|provide|(?:(?:\p{L}+ly|also) ){0,3}(?:repair|service|rent|maintain)\b)|und (?=wir |sie |unsere |beraten|berichten|reparieren|vermieten|veröffentlichen)|et (?=nous |ils |elles |nos |publions|réparons|louons)|y (?=publicamos)|e (?=pubbli|publica)|en (?=wij |schrijven))\b|，|,(?=\p{Script=Han})|但(?:是)?|而(?=我们|客户)|并(?:发布|介绍)|、/iu);
   return clauses.some(raw => {
     const clause = raw.trim();
     if (!clause || !currentBusinessClause(clause)) return false;
@@ -475,12 +527,24 @@ export function buyerActivitySupported(statement: string, terms: readonly string
     if (/\b(?:recommend|advise|invite|encourage|teach|ask)\b.{0,60}\b(?:to|that|who)\b/iu.test(clause)) return false;
     let objectClause = clause;
     if (basis === 'sale') {
+      if (/^our (?:sister|parent|partner) company\b/iu.test(clause)) return false;
       // Each sales predicate governs its own items. A related service
       // elsewhere on the page cannot veto or establish the offer.
-      const offers = clause.split(/\band\s+(?=(?:also )?(?:retail|wholesale|offers?|sells?|supply|supplies|stocks?|provides?|distributes?|lists?|features?|includes?|carry|carries|retails|wholesales)\b)/iu);
+      // Do not borrow an earlier sale or a company role when an
+      // intervening service predicate governs the named object.
+      const actions = Array.from(clause.matchAll(/(?<service>维修|维保|修理|保养|出租|\b(?:repairs?|services?|maintains?|rents?)\b)|经销|批发|分销|转售|销售|供应|零售|\b(?:sells?|suppl(?:y|ies)|stocks?|distributes?|resells?|offers?)\b/giu));
+      if (actions.some((action, index) => action.groups?.service &&
+          hasProductTerm(clause.slice(action.index + action[0].length, actions[index + 1]?.index), bound))) return false;
+      const offers = clause.split(/\band\s+(?=(?:also )?(?:retail|wholesale|offers?|sells?|supply|supplies|stocks?|keeps?|provides?|distributes?|lists?|features?|includes?|carry|carries|retails|wholesales)\b)/iu);
       const head = offers[0]!.trim();
       const firstParty = /\bwe\s+(?:also\s+)?(?:offer|sell|supply|stock|provide|distribute|list|feature|include|carry|retail|wholesale)\s+(.+)/iu.exec(head);
       const primary = firstParty || /\b(?:lists?|includes?|features?|offers?|stocks?|provides?|sells?|supply|supplies|distributes?|carry|carries|retails|wholesales)\s+(.+)/iu.exec(head);
+      // A conjunction still inside a service-led head has no verified
+      // subject for the later sale. Shared verbs were separated above.
+      if (primary && /\b(?:services?|repairs?|maintains?)\b.+\band\b/iu.test(head.slice(0, primary.index))) return false;
+      // A merchant declaration governs its own product list even when
+      // a second sales verb takes a different object.
+      const declaration = /^(we) are (?:(?:an?|the) )?(?:(?!(?:of|for|with|at|to|by|and|the|a|an)\b)[\p{L}-]+ ){0,3}(?:distributors?|dealers?|suppliers?) (?:of|for) (.+)$/iu.exec(head);
       const merchantObject = (value: string) => {
         const object = value.replace(/^(?:direct(?:ly)? |wholesale )?to [^:]+:\s*/iu, '');
         return !indirectOffer(object, bound) && bound.some(term =>
@@ -489,12 +553,13 @@ export function buyerActivitySupported(statement: string, terms: readonly string
       // A second predicate can share an explicit first-party subject,
       // but cannot inherit it through a relative clause or change of actor.
       // Listing a product is not the same action as trading it.
+      if (offers.length > 1 && declaration && merchantObject(declaration[2]!)) return true;
       if (primary && merchantObject(primary[1]!)) {
         objectClause = head;
       } else if (offers.length > 1) {
-        const subject = /^(we|our (?:company|store|shop))\s+(?:also\s+)?(?:offers?|sells?|supply|supplies|provides?|services?|repairs?|maintains?|stocks?|distributes?)\b/iu.exec(head);
+        const subject = declaration ?? /^(we|our (?:company|store|shop))\s+(?:also\s+)?(?:offers?|sells?|supply|supplies|provides?|services?|repairs?|maintains?|stocks?|distributes?)\b/iu.exec(head);
         if (!subject || offers.length !== 2 || outsideRelative(head) ||
-            /\b(?:who|that|which|they|them|whose|customers?|partners?|clients?|dealers?|vendors?)\b/iu.test(head)) return false;
+            /\b(?:who|that|which|they|them|whose|customers?|partners?|clients?|dealers?|vendors?)\b/iu.test(declaration?.[2] ?? head)) return false;
         const next = offers[1]!.trim().replace(/^also\s+/iu, '');
         const predicate = /^(retail|wholesale|offers?|sells?|supply|supplies|stocks?|distributes?|carry|carries|retails|wholesales)\s+(.+)$/iu.exec(next);
         if (!predicate || !merchantObject(predicate[2]!)) return false;
@@ -508,10 +573,20 @@ export function buyerActivitySupported(statement: string, terms: readonly string
       // transferring a third party's sale or a request for guidance.
       if (/^(?:[\p{L}\d-]+ ){1,10}for sale[.!]?$/iu.test(clause) &&
           !/\b(?:customers?|clients?|partners?|how|where|find|looking|posted|other|advertis\w*|listings?|auctions?|review|guide)\b/iu.test(clause)) return true;
-      const trade = /\b(?:certified agents?|suppliers?|wholesal(?:e|ers?)|retailers?|resellers?|distributors?|stockists?|authori[sz]ed dealers?|distributeurs?|distribuidor(?:es)?|(?:fach)?händler|grossisti|distributori|fornitore|dystrybutorem)\b|经销商|分销商|販売店/iu.test(clause);
-      if (!actor && !(trade && /^(?:as (?:an? |the )?|authori[sz]ed |official |exclusive |leading |the (?:premier|leading|exclusive) )/iu.test(clause))) return false;
-      return trade || SALE_SIGNAL.test(clause) ||
-        /\b(?:stocks?|offers?|provides?|carry|carries|retails|wholesales|launched (?:a |our )?(?:whole )?new (?:range|line) of|revendemos|revendons|führen|vendons|vente|distribuímos|disponemos de|commercializziamo|distribuiamo|forniamo|offriamo|proponiamo|proposons|suministramos|vendemos|distribuimos|vertrieb|vertreiben|verkaufen|bieten|liefern|verkopen|vendita|vendiamo|fornecemos)\b|sprzedaż|经销|分销|批发|销售|供应|零售|販売|卸売|卸して/iu.test(clause);
+      // A recipient's trade designation is not a sales predicate. Use
+      // the same subject text for trade titles and generic sale signals.
+      // A product can itself "offer" a feature. When the product
+      // precedes the relative predicate, require the sale in the main
+      // clause. A shop "which sells" the product keeps its predicate.
+      const relative = RELATIVE_ACTION.exec(objectClause);
+      const main = relative && objectClause.slice(0, relative.index);
+      const seller = (main && hasProductTerm(main, bound) ? main : objectClause)
+        .replace(/(?:给|为|向|替)[^，,。；;]{0,12}?(?:经销商|分销商|代理商|批发商|零售商)/gu, '')
+        .replace(/\b(?:for|to|from|by)\s+(?:[\p{L}-]+\s+){0,4}(?:distributors?|wholesalers?|dealers?|retailers?|resellers?|stockists?|suppliers?|agents?)\b/giu, '');
+      const trade = /\b(?:certified agents?|suppliers?|wholesal(?:e|ers?)|retailers?|resellers?|distributors?|stockists?|authori[sz]ed dealers?|distributeurs?|distribuidor(?:es)?|(?:fach)?händler|grossisti|distributori|fornitore|dystrybutorem)\b|经销商|分销商|販売店/iu.test(seller);
+      if (!actor && !(trade && /^(?:as (?:an? |the )?|authori[sz]ed |official |exclusive |leading |the (?:premier|leading|exclusive) )/iu.test(seller))) return false;
+      return trade || SALE_SIGNAL.test(seller) ||
+        /\b(?:offers?|provides?|retails|wholesales|launched (?:a |our )?(?:whole )?new (?:range|line) of|revendemos|revendons|führen|vendons|vente|distribuímos|disponemos de|commercializziamo|distribuiamo|forniamo|offriamo|proponiamo|proposons|suministramos|vendemos|distribuimos|vertrieb|vertreiben|verkaufen|bieten|liefern|verkopen|vendita|vendiamo|fornecemos)\b|sprzedaż|经销|分销|批发|销售|供应|零售|販売|卸売|卸して/iu.test(seller);
     }
     if (!actor) return false;
     if (basis === 'sourcing') return BUYING_ACTION.test(clause);

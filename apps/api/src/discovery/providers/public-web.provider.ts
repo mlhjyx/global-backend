@@ -10,12 +10,12 @@ import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, categorySearchForms, hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, supplementarySearchAnchors, withProductIntent } from '../product-intent';
 import { isGooglePlacesNonCompanyDomain } from './google-places-grid';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
-import { buyerProcurementRelationTerm, hasBuyerProcurementEvidence } from '../buyer-segments';
+import { buyerProcurementRelationTerm, buyerRoleSearchTerm, hasBuyerProcurementEvidence } from '../buyer-segments';
 import { bindWebsitePeople, retainUnassignedNumbers } from './website-page-binding';
 import { prepareWebsitePage } from './website-page-snapshot';
 import { createHash } from 'node:crypto';
@@ -1592,6 +1592,7 @@ export class PublicWebDiscoveryProvider
       // M1：仅在非单源超时的真正取消信号时中止循环；单源时钟到点后仍对已抓页面零模型调用执行白名单回退，保住已拿到的邮箱和公司渠道。
       if (ctx.signal?.aborted && !isSourceClockDeadlineAbort(ctx.signal)) break;
       const outcome = await extractPageContactsWithModelGate({
+        verifiedOrigins: verifiedOriginsOpt,
         html: entry.html,
         pageUrl: entry.url,
         companyName: company.name,
@@ -1878,6 +1879,7 @@ export function buildPublicContacts(
   // 合并全部可用页面上下文（同页 + 跨页），同一 URL 优先保留含 HTML 与更长文本的版本。
   const pageByUrl = new Map<string, WebsitePageInput>();
   const registerPage = (page: WebsitePageInput): void => {
+    if (!isCompanyWebsitePageUrl(page.url, companyDomain, options?.verifiedOrigins)) return;
     const existing = pageByUrl.get(page.url);
     if (!existing) {
       pageByUrl.set(page.url, page);
@@ -1910,6 +1912,8 @@ export function buildPublicContacts(
   }> = [];
   const seenEmails = new Set<string>();
   for (const entry of emails) {
+    // Reject foreign evidence before it can consume the same email on an admitted page.
+    if (!pageByUrl.has(entry.sourceUrl)) continue;
     const cleaned = cleanEmail(entry.value);
     const sourcePage = provenanceUrl(entry.sourceUrl);
     if (!cleaned || !sourcePage || !onCompanyDomain(cleaned.value, companyDomain)) continue;
@@ -1933,11 +1937,13 @@ export function buildPublicContacts(
     country: options?.country,
   };
   const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo, {
+    verifiedOrigins: options?.verifiedOrigins,
     precomputedPageExtractions: options?.precomputedPageExtractions,
   });
   const sectionInferredTitleKeys = new Set<string>();
   if (options?.precomputedPageExtractions) {
     for (const [pageUrl, outcome] of options.precomputedPageExtractions.entries()) {
+      if (!pageByUrl.has(pageUrl)) continue;
       for (const card of outcome.people) {
         if (card.titleFromSectionContext && card.title) {
           const tKey = normEvalName(card.fullName);
@@ -2602,7 +2608,8 @@ function buildFactoryDirectQueries(input: {
   if (buyerKeywords.length === 1) {
     const firstBuyer = buyerKeywords[0]!;
     if (dedupedKeywords.length >= 2) {
-      const secondProduct = localProducts.find((product) => !hasProductTerm(firstBuyer.term, [product]));
+      const secondProduct = localProducts.find(product =>
+        !hasProductTerm(firstBuyer.term, [product, ...categorySearchForms([product], language)]));
       if (secondProduct) return [firstBuyer.term, makeBuyerQuery(secondProduct)];
     }
     return [firstBuyer.term];
@@ -2619,12 +2626,17 @@ function buildFactoryDirectQueries(input: {
  * 'manufacturer company'。当配置了竞品替换/生态互补狙击品牌时，为狙击串保留固定配额，
  * 避免被前置通用查询截断。
  */
-export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
+export function buildSearchQueries(input: CompanyDiscoveryQuery): string[] {
+  // A multi-market plan can change country after the initial binding.
+  const query = input.filters?.search_product_bindings !== undefined &&
+    input.filters.search_product_language !== searchLanguageFor(input)
+    ? withProductIntent(input, readProductIntent(input.filters)) : input;
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const language = searchLanguageFor(query);
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
   const anchors = productSearchAnchors(query);
+  if (!anchors.length && readProductIntent(f).confirmed_products.length) return [];
   const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
   const categories = f.search_product_language === language || language === 'en' || language === 'zh'
     ? productCategorySearchTerms(query)
@@ -2645,7 +2657,14 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     ))
     .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()));
   const keywords = allKeywords.slice(0, 3);
-  const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
+  // Local role wording replaces a search, never the original rotation's denominator.
+  const multiple = categories.length >= 2;
+  const channelRole = f.trade_side === 'wholesaler' || (multiple && f.trade_side === 'installer');
+  const planned = channelRole && f.buyer_segment === 'product_channel' && category &&
+    keywords[0] === buyerRoleSearchTerm(query) ? keywords[0] : undefined;
+  const original = planned && buyerRoleSearchTerm({ filters: f }, multiple ? 'rotation' : 'search');
+  const rotation = original ? [original, ...keywords.slice(1)] : keywords;
+  const terms = [category ?? '', ...rotation, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const sniperAnchors = supplementarySearchAnchors(query);
@@ -2672,10 +2691,10 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     (f.buyer_segment === 'end_user' && String(f.trade_side ?? '').trim().toLowerCase() !== 'developer');
   const categoryKey = (term: string) => term.normalize('NFKC').toLowerCase().replace(/s$/u, '');
   const categorySet = new Set(categories.map(categoryKey));
-  const confirmedNames = searchableTerms(readProductIntent(f).confirmed_products, language);
+  const confirmedNames = searchableTerms(productTerms(readProductIntent(f).confirmed_products), language);
   const detailTerms = applicationSearch
     ? [...keywords, ...anchors, ...confirmedNames]
-    : [...confirmedNames, ...keywords, ...anchors];
+    : [...confirmedNames, ...rotation, ...anchors];
   const specific = detailTerms.find(term =>
     term.split(/\s+/u).length <= 6 && !categorySet.has(categoryKey(term)));
   const variedTerms = !scopedScenario && categories.length >= 2
@@ -2709,6 +2728,9 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     ...confirmedNames,
     ...searchableTerms(arr(f.product), language),
   ];
+  const localize = (term: string) => country && countryTerm && !hasProductTerm(term, [countryTerm, country])
+    ? `${term} ${countryTerm}` : term;
+  const matching = [...anchors, ...categorySearchForms(categories, language)];
   const baseQueries = (
     variedTerms.length
       ? variedTerms.map((term, index) => {
@@ -2737,9 +2759,19 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   )
     .map((q) => q.trim())
     .filter(Boolean)
-    .map((q) => anchorProductSearch(q, anchors))
-    .map((q) => country && countryTerm && !hasProductTerm(q, [countryTerm, country]) ? `${q} ${countryTerm}` : q)
+    .map((q) => anchorProductSearch(q, matching))
+    .map(localize)
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
+  if (planned && original && !scopedScenario && baseQueries.length) {
+    const replacement = localize(planned);
+    // Reuse an existing role-only detail, otherwise replace the matching broad
+    // category. Never displace a separate confirmed product or its identifier.
+    const detail = multiple && specific === original && baseQueries.length === 3;
+    const categoryIndex = variedTerms.slice(0, 2).findIndex(item =>
+      hasProductTerm(planned, [item, ...categorySearchForms([item], language)]));
+    const index = detail ? 2 : Math.max(0, categoryIndex);
+    if (index < baseQueries.length && !baseQueries.includes(replacement)) baseQueries[index] = replacement;
+  }
 
   if (sniperQueries.length === 0) return baseQueries.slice(0, MAX_SEARCHES_PER_QUERY);
   if (baseQueries.length === 0) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);

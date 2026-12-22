@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import type { RequestContext } from '../auth/request-context';
 import { effectiveApprovedClaimsInTransaction } from '../claim/document-claim-basis';
 import { lockCompanyProfile } from '../company/understanding-state';
+import { readProductRequirements } from '../icp/product-requirements';
 import { loadConfirmedIcpProducts } from '../icp/live-product-scope';
 import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets, currentMarketScope, queryTargetCountries } from './plan-market-scope';
 import { claimDigests, projectPlanProfile, RunIcpUnavailable } from './run-icp-snapshot';
@@ -96,7 +97,9 @@ export async function readPlanScope(tx: Prisma.TransactionClient, ctx: RequestCo
   const marketsNow = currentMarketScope(icp.targetMarkets, true);
   if (marketsNow.unresolved) scopeConflict('ICP_MARKET_SCOPE_CHANGED');
   const normalizedMarkets = { allowed: [...marketsNow.allowed].sort(), excluded: [...marketsNow.excluded].sort() };
+  const productRequirements = readProductRequirements(profile.companyAttributes);
   const summary = {
+    ...(productRequirements.length ? { productRequirements } : {}),
     sourceKeysByQuery, sellerCompanyId: icp.companyId, confirmedProducts: [...products.values()].sort(),
     markets: [...markets].sort(), sources: [...sources].sort(), queryCount: plan.queries.length,
     estimatedCostCents: plan.estimatedCostCents, estimatedVolume: plan.estimatedVolume,

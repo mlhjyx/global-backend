@@ -550,7 +550,9 @@ function cleanProductsWithStats(
   for (const item of rawProducts) {
     if (!item || typeof item.name !== 'string') continue;
     const name = item.name.trim().replace(/\s+/g, ' ');
-    if (name.length < 2 || name.length > 120 || isBrochureNoiseProductName(name)) continue;
+    // The batch schema already bounds names. Preserve the distinguishing
+    // suffix, including a model identifier added from this batch's evidence.
+    if (name.length < 2 || isBrochureNoiseProductName(name)) continue;
     const key = name.toLowerCase();
     const confidence =
       typeof item.confidence === 'number' && Number.isFinite(item.confidence)

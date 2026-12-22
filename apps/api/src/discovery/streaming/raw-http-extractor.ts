@@ -1,3 +1,5 @@
+import { captureOfferContext } from './offer-context';
+import { captureReadingContext } from './sales-reading-context';
 import { evidenceBlocksEnabled, evidenceFromAdmittedHtml, type PageEvidence, type PageEvidenceBlock } from '../../adapters/page-evidence-blocks';
 import { EgressBlockedError } from '../../adapters/url-guard';
 import { remainingFetchBudget, withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
@@ -123,6 +125,7 @@ export interface StreamingExtractionChannels {
   readonly phoneLabels?: Readonly<Record<string, string>>;
   readonly faxes?: readonly string[];
   readonly socialLinks: readonly string[];
+  readonly profileCoverage?: { readonly examined: number; readonly limitReached: boolean };
   readonly whatsappNumbers?: readonly string[];
   readonly whatsappContexts?: Readonly<Record<string, CompanyChannelMessagingSourceContext>>;
   readonly imHandles?: ReadonlyArray<{
@@ -670,15 +673,17 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
   const excerpt = companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text);
-  return {
+  const page = {
     url: finalUrl, text: excerpt, fetchedAt,
-    ...(evidenceBlocksEnabled() ? { pageEvidence: evidenceFromAdmittedHtml(text, finalUrl, fetchedAt) } : {}),
+    ...(evidenceBlocksEnabled() && (companyPage || buyerWebsite) ? { pageEvidence: evidenceFromAdmittedHtml(text, finalUrl, fetchedAt) } : {}),
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
     legalText: boundBuyerLegalText(websiteLegalText(text)),
     title: extractTitle(text) ?? undefined,
     ...(buyerWebsite && companyPage === 'about' && excerpt.length >= MAX_VISIBLE_TEXT_CHARS
       ? { readGroupNarrative: lazyGroupNarrative(text) } : {}),
   };
+  if (companyPage || buyerWebsite) return page;
+  return captureOfferContext(evidenceBlocksEnabled() ? captureReadingContext(page, text) : page, text);
 }
 
 function emptyPage(url: string, reason: string): PageFetchOutcome {
@@ -926,7 +931,8 @@ function mergeJsonLdFacts(left: JsonLdFacts, right: JsonLdFacts): JsonLdFacts {
     ...((left.faxes?.length || right.faxes?.length)
       ? { faxes: mergeUnique(left.faxes ?? [], right.faxes ?? [], 5) }
       : {}),
-    socialLinks: mergeUnique(left.socialLinks, right.socialLinks, 10),
+    // Keep a single overflow item until the final coverage flag is computed.
+    socialLinks: mergeUnique(left.socialLinks, right.socialLinks, 11),
     products: mergeUnique(left.products, right.products, 20),
     jobPostings: [...left.jobPostings, ...right.jobPostings].slice(0, 10),
     ...(foundingYear !== null ? { foundingYear } : {}),
@@ -1623,13 +1629,14 @@ async function extractCompanyWebsiteStreamingDirect(
     });
   };
   if (identityPages[0]) keepBuyerPage(home, identityPages[0], true);
-  const homeJsonLd = extractJsonLdFacts(home.html, input.country);
   const homeChannels = extractHtmlChannelsAndLinks(
     home.html,
     home.finalUrl,
     input.domain,
     input.country,
+    verifiedOriginsOpt,
   );
+  const homeJsonLd = { ...extractJsonLdFacts(home.html, input.country), socialLinks: homeChannels.jsonLdSocialLinks };
   const pagesFetched = [home.finalUrl];
 
   let combinedText = homeText;
@@ -1641,6 +1648,8 @@ async function extractCompanyWebsiteStreamingDirect(
   const phoneLabels: Record<string, string> = { ...(homeChannels.phoneLabels ?? {}) };
   let faxes = [...(homeChannels.faxes ?? [])];
   let socialLinks = [...homeChannels.socialLinks];
+  let examinedProfiles = homeChannels.profileCoverage?.examined ?? 0;
+  let profileLimitReached = homeChannels.profileCoverage?.limitReached ?? false;
   let whatsappNumbers = [...(homeChannels.whatsappNumbers ?? [])];
   const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
   const imHandleContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
@@ -1669,9 +1678,9 @@ async function extractCompanyWebsiteStreamingDirect(
   ) => {
     for (const item of items ?? []) {
       const key = `${item.channel}:${item.value.toLowerCase()}`;
-      if (!imHandlesMap.has(key) && imHandlesMap.size < 16) {
-        imHandlesMap.set(key, { channel: item.channel, value: item.value });
-      }
+      if (imHandlesMap.has(key)) continue;
+      if (imHandlesMap.size >= 16) profileLimitReached = true;
+      else imHandlesMap.set(key, { channel: item.channel, value: item.value });
     }
   };
   mergeImHandles(homeChannels.imHandles);
@@ -1754,8 +1763,13 @@ async function extractCompanyWebsiteStreamingDirect(
       if (!phoneLabels[ph] && lbl) phoneLabels[ph] = lbl;
     }
     faxes = mergeUnique(faxes, parsed.faxes ?? [], 5);
-    socialLinks = mergeUnique(socialLinks, parsed.socialLinks, 20);
-    whatsappNumbers = mergeUnique(whatsappNumbers, parsed.whatsappNumbers ?? [], 8);
+    const combinedProfiles = mergeUnique(socialLinks, parsed.socialLinks, 21);
+    examinedProfiles += parsed.profileCoverage?.examined ?? 0;
+    profileLimitReached ||= combinedProfiles.length > 20 || !!parsed.profileCoverage?.limitReached;
+    socialLinks = combinedProfiles.slice(0, 20);
+    const combinedWhatsapp = mergeUnique(whatsappNumbers, parsed.whatsappNumbers ?? [], 9);
+    profileLimitReached ||= combinedWhatsapp.length > 8;
+    whatsappNumbers = combinedWhatsapp.slice(0, 8);
     mergeMessagingContexts(whatsappContexts, parsed.whatsappContexts);
     mergeImHandles(parsed.imHandles);
     mergeMessagingContexts(imHandleContexts, parsed.imHandleContexts);
@@ -1806,13 +1820,14 @@ async function extractCompanyWebsiteStreamingDirect(
     if (contactText) {
       combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
     }
-    const contactJsonLd = extractJsonLdFacts(contact.html, input.country);
     const contactParsed = extractHtmlChannelsAndLinks(
       contact.html,
       contact.finalUrl,
       input.domain,
       input.country,
+      verifiedOriginsOpt,
     );
+    const contactJsonLd = { ...extractJsonLdFacts(contact.html, input.country), socialLinks: contactParsed.jsonLdSocialLinks };
     mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, contactJsonLd);
     mergeExtractedPageChannels(contact, contactParsed, { updateInquiryForm: true });
   };
@@ -1860,10 +1875,6 @@ async function extractCompanyWebsiteStreamingDirect(
       impressumCandidates.unshift({ url: statutory.finalUrl, html: statutory.html });
       keepBuyerPage(statutory, legalText);
       collectEvidence(statutory);
-      mergedJsonLd = mergeJsonLdFacts(
-        mergedJsonLd,
-        extractJsonLdFacts(statutory.html, input.country),
-      );
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -1873,7 +1884,10 @@ async function extractCompanyWebsiteStreamingDirect(
         statutory.finalUrl,
         input.domain,
         input.country,
+        verifiedOriginsOpt,
       );
+      const statutoryJsonLd = { ...extractJsonLdFacts(statutory.html, input.country), socialLinks: statutoryParsed.jsonLdSocialLinks };
+      mergedJsonLd = mergeJsonLdFacts(mergedJsonLd, statutoryJsonLd);
       mergeExtractedPageChannels(statutory, statutoryParsed, { updateInquiryForm: false });
     }
   }
@@ -1930,7 +1944,7 @@ async function extractCompanyWebsiteStreamingDirect(
     ...(buyerPages.length ? { buyerPages } : {}),
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain, verifiedOriginsOpt)
       ? {
-        salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) },
+        salesPage: captureOfferContext({ url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) }, home.html),
         salesLinks: readSalesPageLinks(home.html, home.finalUrl),
       } : {}),
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain, verifiedOriginsOpt)
@@ -1944,7 +1958,7 @@ async function extractCompanyWebsiteStreamingDirect(
         },
       }
       : {}),
-    jsonLd: mergedJsonLd,
+    jsonLd: { ...mergedJsonLd, socialLinks: mergedJsonLd.socialLinks.slice(0, 10) },
     channels: {
       roleEmails,
       otherEmails,
@@ -1953,6 +1967,7 @@ async function extractCompanyWebsiteStreamingDirect(
       ...(Object.keys(phoneLabels).length > 0 ? { phoneLabels } : {}),
       ...(faxes.length > 0 ? { faxes } : {}),
       socialLinks,
+      profileCoverage: { examined: examinedProfiles, limitReached: profileLimitReached || mergedJsonLd.socialLinks.length > 10 },
       ...(whatsappNumbers.length > 0 ? { whatsappNumbers } : {}),
       ...(Object.keys(whatsappContexts).length > 0 ? { whatsappContexts } : {}),
       ...(imHandlesMap.size > 0 ? { imHandles: [...imHandlesMap.values()] } : {}),

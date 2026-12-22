@@ -11,6 +11,7 @@ import {
 } from '../contact-classifier';
 import { decodeObfuscatedEmails } from '../email-deobfuscation';
 import { normalizeCompanyName } from '../identity';
+import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { normalizePhone, stripHtml } from '../impressum/impressum-extract';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { canonicalizeSuppressionValue } from '../suppression-value';
@@ -1407,6 +1408,7 @@ export function extractWebsitePagePeople(
   companyEmails: ReadonlySet<string>,
   company: { name?: string; domain: string; country?: string },
   options?: {
+    readonly verifiedOrigins?: readonly string[];
     readonly precomputedPageExtractions?: ReadonlyMap<string, PageContactExtractionOutcome>;
   },
 ): WebsitePersonCandidate[] {
@@ -1562,6 +1564,8 @@ export function extractWebsitePagePeople(
   const emailIndex = buildEmailCorroborationSets(companyEmails);
 
   for (const page of pages) {
+    // All evidence on this page, including text-only and precomputed people, shares its origin.
+    if (!isCompanyWebsitePageUrl(page.url, company.domain, options?.verifiedOrigins)) continue;
     if (page.html) {
       for (const person of extractJsonLdPeopleFromHtml(
         page.html,
@@ -1583,6 +1587,7 @@ export function extractWebsitePagePeople(
               pageUrl: page.url,
               companyName: company.name,
               companyDomain: company.domain,
+              verifiedOrigins: options?.verifiedOrigins,
               countryHint: company.country,
               sourceOrigin: 'own_website',
             }),

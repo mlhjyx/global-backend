@@ -171,6 +171,9 @@ export interface GenerateStructuredInput {
   task: string;
   /** Public-web site judgement only. Read at a fresh physical send and never part of replay material. */
   readSearchJudgeClues?: () => string;
+  /** Local FIT-only projection before caching or retaining a repair draft.
+   * Does not grant validity or replace the normal output schema check. */
+  filterFitAnnotations?: (data: unknown) => unknown;
   prompt: string;
   system?: string;
   model?: string;

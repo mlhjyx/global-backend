@@ -502,7 +502,9 @@ export class DecisionMakerProvider {
         }
       } else if (ctx.artifactSubject) {
         try {
-          const cached = await this.cachedContactText(fallbackHomeUrl, { ...peopleToolCtx, beforePhysicalWire: undefined });
+          const cached = await this.cachedContactText(
+            fallbackHomeUrl, { ...peopleToolCtx, beforePhysicalWire: undefined }, company.domain, verifiedOriginsOpt,
+          );
           if (hasPeopleText(cached)) {
             homeText = cached;
           }
@@ -523,6 +525,7 @@ export class DecisionMakerProvider {
     ): Promise<PageContactExtractionOutcome | undefined> => {
       if (!html) return undefined;
       const outcome = await extractPageContactsWithModelGate({
+        verifiedOrigins: verifiedOriginsOpt,
         html,
         pageUrl,
         companyName: company.name,
@@ -1204,10 +1207,17 @@ export class DecisionMakerProvider {
     }
   }
 
-  private async cachedContactText(url: string, toolCtx: ToolContext): Promise<string> {
+  private async cachedContactText(
+    url: string,
+    toolCtx: ToolContext,
+    companyDomain: string,
+    verifiedOrigins?: readonly string[],
+  ): Promise<string> {
     const { data } = await this.deps.broker!.invoke<{ url: string; contactCacheOnly: 'fresh' }, CrawlResult>(
       'crawl4ai.fetch', { url, contactCacheOnly: 'fresh' }, toolCtx,
     );
+    // Legacy cache entries may omit the final URL. Never relabel a known foreign response.
+    if (!isCompanyWebsitePageUrl(data.url || url, companyDomain, verifiedOrigins)) return '';
     return data.text.slice(0, 30_000);
   }
 
@@ -1281,7 +1291,7 @@ export class DecisionMakerProvider {
   ): Promise<{ text: string; html?: string; blocked?: true; finalUrl?: string; truncatedChars?: number; nextOffset?: number } | null> {
     if (domainHealth?.isDomainBlocked(companyDomain)) return { text: '', blocked: true };
     if (ctx.signal && ctx.artifactSubject) {
-      const cached = await this.cachedContactText(page.url, toolCtx);
+      const cached = await this.cachedContactText(page.url, toolCtx, companyDomain, verifiedOrigins);
       if (hasPeopleText(cached)) {
         const html = await this.fetchOptionalPageHtml(page.url, companyDomain, ctx, toolCtx, verifiedOrigins, domainHealth, notifyBlocked);
         return html ? { ...peoplePageText(html, page.url, cached), html } : { text: cached };
@@ -1436,6 +1446,7 @@ export class DecisionMakerProvider {
     companyDomain: string,
     ctx: ExecutionContext,
     toolCtx: ToolContext,
+    verifiedOrigins?: readonly string[],
     domainHealth?: SourceDomainHealthTracker,
     notifyBlocked?: (signal: BreakerDomainBlockReason, scope: 'homepage' | 'subpage') => void,
   ): Promise<{ text: string | null; url: string; denied?: boolean }> {
@@ -1462,7 +1473,9 @@ export class DecisionMakerProvider {
           return { text: null, url: entryUrl, denied: true };
         }
       }
-      return { text: home.data.text ?? null, url: entryUrl };
+      const url = home.data.url || entryUrl;
+      if (!isCompanyWebsitePageUrl(url, companyDomain, verifiedOrigins)) return { text: null, url: entryUrl };
+      return { text: home.data.text ?? null, url };
     } catch (err) {
       if (isCrawlRateLimitDeferredError(err)) {
         domainHealth?.recordRateLimit(companyDomain, err.nextRetryAtMs, err.httpStatus, err.attempt);
@@ -1525,10 +1538,8 @@ export class DecisionMakerProvider {
         };
       }
       if (
-        ctx.signal &&
-        (!raw.data.ok ||
-          !raw.data.finalUrl ||
-          !isCompanyWebsitePageUrl(raw.data.finalUrl, companyDomain, verifiedOrigins))
+        (ctx.signal && (!raw.data.ok || !raw.data.finalUrl)) ||
+        !isCompanyWebsitePageUrl(raw.data.finalUrl || entryUrl, companyDomain, verifiedOrigins)
       ) {
         return null;
       }
@@ -1591,7 +1602,7 @@ export class DecisionMakerProvider {
     let rawHome: Awaited<ReturnType<DecisionMakerProvider['fetchHomeRawHtml']>> | undefined;
     let homeFetched: { text: string | null; url: string; denied?: boolean } | undefined;
 
-    if (prefetchedHomepage?.html) {
+    if (prefetchedHomepage?.html && isCompanyWebsitePageUrl(prefetchedHomepage.finalUrl, domain, verifiedOrigins)) {
       rawHome = {
         raw: {
           status: prefetchedHomepage.status,
@@ -1609,7 +1620,7 @@ export class DecisionMakerProvider {
         homeFetched = { text: prefetchedText, url: rawHome.usedBase };
       }
     } else if (ctx.signal && ctx.artifactSubject) {
-      const cachedText = await this.cachedContactText(entryUrl, toolCtx);
+      const cachedText = await this.cachedContactText(entryUrl, toolCtx, domain, verifiedOrigins);
       if (cachedText) {
         homeFetched = { text: cachedText, url: entryUrl };
       }
@@ -1642,7 +1653,7 @@ export class DecisionMakerProvider {
       }
     }
 
-    homeFetched ??= await this.fetchHomeMarkdown(entryUrl, domain, ctx, toolCtx, domainHealth, notifyBlocked);
+    homeFetched ??= await this.fetchHomeMarkdown(entryUrl, domain, ctx, toolCtx, verifiedOrigins, domainHealth, notifyBlocked);
     if (homeFetched.denied || domainHealth?.isDomainBlocked(domain)) {
       return {
         pages: [],

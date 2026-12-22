@@ -129,7 +129,13 @@ export function buildSharedPoolRecallQueryFromIcp(
   const tradeRoles = extractTradeRoles(asStringList(selected));
 
   const productIntent = readProductIntent(attrs);
-  const productTags = productIntent.confirmed_products.length ? directProductTerms(productIntent).slice(0, 16) : [
+  // These tags rank candidates and feed the embedding. The shared pool's
+  // separate family pass still requires fresh verification for a category-only hit.
+  const requested = productIntent.requirementSearch?.map(pair => pair.term) ?? [];
+  const direct = directProductTerms(productIntent);
+  const productTags = productIntent.confirmed_products.length
+    ? (requested.length ? [...new Set([...requested, ...direct])] : direct).slice(0, 16)
+    : [
     ...asStringList(buyerSpec.products, 16),
     ...asStringList(buyerSpec.product_categories, 16),
     ...asStringList(buyerSpec.product_tags, 16),

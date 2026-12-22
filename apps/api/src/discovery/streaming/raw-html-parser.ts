@@ -1,4 +1,5 @@
 import { parseHTML } from 'linkedom';
+import { isCompanyWebsiteEvidenceUrl } from '../../adapters/same-site-redirect';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { decodeHtmlEntities } from '../../adapters/html-visible-text';
@@ -54,7 +55,6 @@ import {
 import { normalizeCountryValue } from '../company-normalization';
 import { hasContactForm } from '../website-profile/contact-paths';
 import {
-  classifyCompanyChannelUrl,
   extractStructuredChannelsAndPeopleFromHtml,
   hasExplicitCorporateOrDepartmentPhoneLabel,
   hasExplicitHonorificNamedPersonNearEnd,
@@ -131,6 +131,8 @@ export interface JsonLdFacts {
 }
 
 export interface HtmlChannelsAndLinks {
+  readonly jsonLdSocialLinks: readonly string[];
+  readonly profileCoverage?: { readonly examined: number; readonly limitReached: boolean };
   readonly title: string | null;
   readonly metaDescription: string | null;
   readonly roleEmails: readonly string[];
@@ -1460,12 +1462,6 @@ function extractMetaDescription(html: string): string | null {
   return text ? text.slice(0, 600) : null;
 }
 
-function isSameCompanyHost(candidateHost: string, baseDomain: string): boolean {
-  const normalizedCandidate = candidateHost.replace(/^www\./iu, '').toLowerCase();
-  const normalizedBase = baseDomain.replace(/^www\./iu, '').toLowerCase();
-  return normalizedCandidate === normalizedBase;
-}
-
 function isRoleEmail(email: string): boolean {
   const local = email.split('@', 1)[0] ?? '';
   return ROLE_EMAIL_LOCAL_RE.test(local);
@@ -1490,7 +1486,17 @@ export function extractHtmlChannelsAndLinks(
   pageUrl: string,
   domain: string,
   countryHint?: string | null,
+  verifiedOrigins?: readonly string[],
 ): HtmlChannelsAndLinks {
+  // Check the final origin before either the legacy or the structured path
+  // can attribute a channel, including encrypted number candidates.
+  if (!isCompanyWebsiteEvidenceUrl(pageUrl, domain, { verifiedOrigins })) {
+    return {
+      title: null, metaDescription: null, roleEmails: [], otherEmails: [], phones: [],
+      socialLinks: [], jsonLdSocialLinks: [], hasInquiryForm: false, contactPageUrl: null,
+      impressumUrl: null, careersPageUrl: null,
+    };
+  }
   const rejectedPhoneReasons: CompanyChannelPhoneRejectionCounts = {};
   const initialCountryHint = resolveCompanyPhoneCountryHint({
     country: countryHint,
@@ -1535,6 +1541,7 @@ export function extractHtmlChannelsAndLinks(
     html,
     pageUrl,
     companyDomain: domain,
+    verifiedOrigins,
     countryHint: effectiveCountryHint,
     sourceOrigin: 'own_website',
     pageKind,
@@ -1640,19 +1647,6 @@ export function extractHtmlChannelsAndLinks(
     }
   }
 
-  const allSocials: string[] = [...jsonLd.socialLinks, ...structured.companySocialLinks].filter(
-    (link) => {
-      const classified = classifyCompanyChannelUrl(link, { countryHint: effectiveCountryHint });
-      if (
-        classified &&
-        isNumberChannelKind(classified.channel) &&
-        isPhoneNumberBearingChannelValue(classified.channel, classified.value)
-      ) {
-        return false;
-      }
-      return true;
-    },
-  );
   const whatsappNumbers: string[] = [];
   const whatsappContexts: Record<string, CompanyChannelMessagingSourceContext> = {};
   const seenWa = new Set<string>();
@@ -1860,44 +1854,10 @@ export function extractHtmlChannelsAndLinks(
       }
     }
   }
-  // 收集已归属/模糊人员区及由个人号码派生的个人社媒/IM URL，防止裸 href 扫回个人号
-  const personalSocialUrls = new Set<string>(
-    (structured.personalOrAmbiguousImValues ?? []).map((u) => u.toLowerCase()),
-  );
-  for (const p of structured.people) {
-    if (p.linkedin) personalSocialUrls.add(p.linkedin.toLowerCase());
-    if (p.xing) personalSocialUrls.add(p.xing.toLowerCase());
-    for (const pt of p.additionalPoints ?? []) {
-      personalSocialUrls.add(pt.value.toLowerCase());
-    }
-  }
-  const IM_CHANNEL_SET: ReadonlySet<string> = new Set([
-    'whatsapp',
-    'wechat',
-    'telegram',
-    'line',
-    'zalo',
-    'viber',
-    'kakao',
-  ]);
+  // Only the shared extractor retains the owner of a profile occurrence. Flattened
+  // public text, raw JSON-LD and hrefs cannot independently establish ownership.
   for (const contact of publicContacts) {
     if (contact.type === 'email') allEmails.push(contact.value);
-    else if (contact.type === 'social') {
-      const classified = classifyCompanyChannelUrl(contact.value, { countryHint: effectiveCountryHint });
-      // L1 5 类白名单铁律：所有公司级 WhatsApp / 区域 IM 只从 structured 的白名单上下文进入，
-      // 严禁再从正文可见文本 publicContacts 以 generic_page_text 旁路补回公司表。
-      if (classified && IM_CHANNEL_SET.has(classified.channel)) {
-        continue;
-      }
-      if (classified && classified.value.startsWith('https://')) {
-        if (personalSocialUrls.has(classified.value.toLowerCase())) continue;
-        allSocials.push(classified.value);
-      } else if (OFFICIAL_SOCIAL_RE.test(contact.value)) {
-        if (!personalSocialUrls.has(contact.value.toLowerCase())) {
-          allSocials.push(contact.value);
-        }
-      }
-    }
   }
 
   let contactPageUrl: string | null = null;
@@ -1943,22 +1903,6 @@ export function extractHtmlChannelsAndLinks(
     }
     // Strict scheme allowlist (automatically blocks javascript:, data:, vbscript:, etc.).
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
-    const cleanUrl = `${resolved.origin}${resolved.pathname}`.replace(/\/+$/u, '') || `${resolved.origin}/`;
-    if (OFFICIAL_SOCIAL_RE.test(resolved.href) && !SHARE_SOCIAL_RE.test(resolved.href)) {
-      const classifiedHref = classifyCompanyChannelUrl(resolved.href.replace(/[).,]+$/u, ''), {
-        countryHint: effectiveCountryHint,
-      });
-      if (
-        classifiedHref &&
-        !IM_CHANNEL_SET.has(classifiedHref.channel) &&
-        classifiedHref.value.startsWith('https://') &&
-        !personalSocialUrls.has(classifiedHref.value.toLowerCase())
-      ) {
-        allSocials.push(classifiedHref.value);
-      }
-      continue;
-    }
-    if (!isSameCompanyHost(resolved.hostname, domain)) continue;
     if (isPdfDocumentUrl(resolved.href)) continue;
     let pathname = resolved.pathname;
     try {
@@ -1967,18 +1911,19 @@ export function extractHtmlChannelsAndLinks(
       /* keep raw pathname */
     }
     if (/\.(?:css|m?js|cjs|map|json|xml|woff2?|ttf|eot|otf|jpe?g|png|svgz?|ico|avif|gif|webp|mp[34]|webm|mov|zip|rar|gz|pdf|docx?|xlsx?|pptx?)(?:$|\/)/iu.test(pathname)) continue;
-    if (!impressumUrl && IMPRESSUM_PATH_RE.test(pathname)) {
-      impressumUrl = cleanUrl;
-    }
-    if (!statutoryDisclosureUrl && STATUTORY_DISCLOSURE_PATH_RE.test(pathname)) {
-      statutoryDisclosureUrl = cleanUrl;
-    }
-    if (!contactPageUrl && CONTACT_PATH_RE.test(pathname) && cleanUrl !== pageUrl.replace(/\/+$/u, '')) {
-      contactPageUrl = cleanUrl;
-    }
-    if (!careersPageUrl && CAREERS_PATH_RE.test(pathname)) {
-      careersPageUrl = cleanUrl;
-    }
+    const isImpressum = IMPRESSUM_PATH_RE.test(pathname);
+    const isDisclosure = !statutoryDisclosureUrl && STATUTORY_DISCLOSURE_PATH_RE.test(pathname);
+    // An imprint is the fallback only when no dedicated contact page was linked.
+    const isContact = !contactPageUrl && !isImpressum && CONTACT_PATH_RE.test(pathname);
+    const isCareers = !careersPageUrl && CAREERS_PATH_RE.test(pathname);
+    if (!isImpressum && !isDisclosure && !isContact && !isCareers) continue;
+    // Apply the same origin rule as the final page, before stripping URL components.
+    if (!isCompanyWebsiteEvidenceUrl(resolved.href, domain, { verifiedOrigins })) continue;
+    const cleanUrl = `${resolved.origin}${resolved.pathname}`.replace(/\/+$/u, '');
+    if (isImpressum) impressumUrl ??= cleanUrl;
+    if (isDisclosure) statutoryDisclosureUrl = cleanUrl;
+    if (isContact && cleanUrl !== pageUrl.replace(/\/+$/u, '')) contactPageUrl = cleanUrl;
+    if (isCareers) careersPageUrl = cleanUrl;
   }
 
   for (const email of extractDeobfuscatedEmailsFromHtml(html, { cap: 30, domain })) {
@@ -2003,7 +1948,14 @@ export function extractHtmlChannelsAndLinks(
       : {}),
     ...(phoneExtract.faxes.length > 0 ? { faxes: [...phoneExtract.faxes] } : {}),
     ...(Object.keys(rejectedPhoneReasons).length > 0 ? { rejectedPhoneReasons } : {}),
-    socialLinks: uniqueCapped(allSocials, 20),
+    socialLinks: uniqueCapped(structured.companySocialLinks, 20),
+    ...(structured.profileCoverage ? { profileCoverage: {
+      examined: structured.profileCoverage.examined,
+      limitReached: structured.profileCoverage.limitReached || structured.companySocialLinks.length > 20 ||
+        imHandles.length > 12 || whatsappNumbers.length > 8 ||
+        (structured.companyJsonLdSocialLinks?.length ?? 0) > 10,
+    } } : {}),
+    jsonLdSocialLinks: uniqueCapped(structured.companyJsonLdSocialLinks ?? [], 10),
     ...(whatsappNumbers.length > 0 ? { whatsappNumbers: whatsappNumbers.slice(0, 8) } : {}),
     ...(Object.keys(whatsappContexts).length > 0 ? { whatsappContexts } : {}),
     ...(imHandles.length > 0 ? { imHandles: imHandles.slice(0, 12) } : {}),

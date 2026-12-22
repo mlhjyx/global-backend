@@ -1,6 +1,8 @@
 import Ajv, { ErrorObject } from 'ajv';
 
 // 宽松模式：AI Task 的 outputSchema 允许携带说明性字段；只校验结构本身。
+// AJV also caches by object identity. Compile the same JSON snapshot as
+// the content key, even when a caller later reuses its schema object.
 const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
 const MAX_SCHEMA_CACHE_ENTRIES = 256;
 const cache = new Map<string, ReturnType<typeof ajv.compile>>();
@@ -32,7 +34,7 @@ export function assertModelOutputSchemaCompiles(
   }
   if (cache.has(key)) return;
   try {
-    cacheSet(key, ajv.compile(schema));
+    cacheSet(key, ajv.compile(JSON.parse(key)));
   } catch (error) {
     throw new Error('MODEL_OUTPUT_SCHEMA_INVALID', { cause: error });
   }
@@ -52,7 +54,7 @@ export function checkAgainstSchema(schema: Record<string, unknown>, data: unknow
   let validate = cache.get(key);
   if (!validate) {
     try {
-      validate = ajv.compile(schema);
+      validate = ajv.compile(JSON.parse(key));
     } catch (error) {
       return {
         valid: false,

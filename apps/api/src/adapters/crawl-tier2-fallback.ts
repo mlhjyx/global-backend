@@ -18,6 +18,7 @@ import { cachedRobotsRule, evaluateRobotsAccess, type RobotsAccessDecision } fro
 import { matchedRobotsExceptionDomain } from './robots-allowlist';
 import {
   isAdmissibleSameSiteRedirect,
+  isCompanyWebsiteEvidenceUrl,
   isLocalOrNonPublicHostName,
   registrableSiteDomain,
   rewriteSameSiteHttpRedirectToHttps,
@@ -594,12 +595,14 @@ export function selectTier2ContactLegalUrl(
   homepageFinalUrl: string,
   registrableDomain: string,
   country?: string | null,
+  verifiedOrigins?: readonly string[],
 ): string | null {
   const channels = extractHtmlChannelsAndLinks(
     homepageHtml,
     homepageFinalUrl,
     registrableDomain,
     country,
+    verifiedOrigins,
   );
   const homeNorm = normalizeUrlCompare(homepageFinalUrl);
   const candidates = [
@@ -622,6 +625,7 @@ export function selectTier2ContactLegalUrl(
 function countYieldedFromPages(
   pages: readonly Tier2FetchedPage[],
   registrableDomain: string,
+  verifiedOrigins: readonly string[],
   country?: string | null,
 ): { readonly companyChannelCount: number; readonly namedContactCount: number } {
   const channels = new Set<string>();
@@ -632,6 +636,7 @@ function countYieldedFromPages(
       page.finalUrl,
       registrableDomain,
       country,
+      verifiedOrigins,
     );
     for (const email of extracted.roleEmails) channels.add(`email:${email.trim().toLowerCase()}`);
     for (const phone of extracted.phones) channels.add(`phone:${phone.replace(/\s+/gu, '')}`);
@@ -775,6 +780,9 @@ export async function executeTier2BrowserIdentityFallback(
   // 1b. 必修 1 纵深兜底：只有首页 `/` 或短语种根路径且无查询串的入口才能进入第二档
   if (!isTier2EligibleHomepageSeedUrl(input.targetUrl)) {
     return skip('non_homepage_seed');
+  }
+  if (!isAdmissibleSameSiteRedirect(`https://${input.registrableDomain}/`, input.targetUrl)) {
+    return skip('invalid_homepage_origin');
   }
 
   // 2. 本空间禁联门与排除名单（0 出网）
@@ -980,12 +988,14 @@ export async function executeTier2BrowserIdentityFallback(
   };
 
   let page1Fetched: Tier2FetchedPage | undefined;
+  let verifiedOrigins: readonly string[];
   let page1FinishedAtMs: number;
 
   const fetchTier2Page = async (
     url: string,
     secFetchSite: 'none' | 'same-origin' | 'same-site',
     initialPermit: Tier2WirePermit,
+    page2Origins?: readonly string[],
   ): Promise<PublicHttpResponse> => {
     const startParsed = new URL(url);
     let prevUrl = startParsed;
@@ -1002,7 +1012,7 @@ export async function executeTier2BrowserIdentityFallback(
     };
 
     try {
-      return await requestHttp(
+      const response = await requestHttp(
         url,
         {
           method: 'GET',
@@ -1065,6 +1075,12 @@ export async function executeTier2BrowserIdentityFallback(
               }
             }
 
+            // A contact-page redirect cannot establish another company origin.
+            if (page2Origins && !isCompanyWebsiteEvidenceUrl(target.href, input.registrableDomain, {
+              requireHttps: true, verifiedOrigins: page2Origins,
+            })) {
+              throw new Tier2RedirectStopError('unverified_contact_redirect');
+            }
             await resolveUrl(target.href);
             await input.admitUrl(target.href);
 
@@ -1114,6 +1130,13 @@ export async function executeTier2BrowserIdentityFallback(
           },
         },
       );
+      // Only the requested URL or the last fully admitted redirect can vouch for
+      // the response. A different finalUrl cannot nominate itself as verified.
+      const finalUrl = URL.parse(response.finalUrl);
+      if (!finalUrl || stripHashHref(finalUrl) !== stripHashHref(prevUrl)) {
+        throw new Tier2RedirectStopError('unverified_final_url');
+      }
+      return response;
     } finally {
       if (pendingPermit) {
         const leftover = pendingPermit;
@@ -1315,9 +1338,12 @@ export async function executeTier2BrowserIdentityFallback(
       fetchedAt: new Date(nowFn()).toISOString(),
       headers: page1Resp.headers,
     };
+    // This origin is local to this recovery, never a persisted LIVE assertion.
+    verifiedOrigins = [new URL(page1Fetched.finalUrl).origin];
     const p1Yield = countYieldedFromPages(
       [page1Fetched],
       input.registrableDomain,
+      verifiedOrigins,
       input.companyContext?.country,
     );
     emitAudit({
@@ -1346,6 +1372,7 @@ export async function executeTier2BrowserIdentityFallback(
           page1Fetched.finalUrl,
           input.registrableDomain,
           input.companyContext?.country,
+          verifiedOrigins,
         )
       : null;
 
@@ -1511,7 +1538,9 @@ export async function executeTier2BrowserIdentityFallback(
             page1Origin && page2Origin && page1Origin === page2Origin
               ? 'same-origin'
               : 'same-site';
-          const page2Resp = await fetchTier2Page(page2CandidateUrl, secFetchSite, page2Permit);
+          const page2Resp = await fetchTier2Page(
+            page2CandidateUrl, secFetchSite, page2Permit, verifiedOrigins,
+          );
           const page2Check = classifyTier2PageResponse(
             page2Resp,
             input.registrableDomain,
@@ -1596,6 +1625,7 @@ export async function executeTier2BrowserIdentityFallback(
   const finalYield = countYieldedFromPages(
     allPages,
     input.registrableDomain,
+    verifiedOrigins,
     input.companyContext?.country,
   );
   if (page2Fetched) {

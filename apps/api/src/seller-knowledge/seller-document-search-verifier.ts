@@ -3,15 +3,18 @@
  * 核验结构化标识符、文档生命周期，以及已识别的属性问题是否有正文证据。
  */
 
+import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
 import {
   documentEvidenceClauses,
   hasDocumentAttributeValue,
+  mentionsDocumentField,
   requestedDocumentAttributes,
+  SHORT_FIELD_MODIFIER,
   type SellerDocumentAttribute,
 } from './seller-document-attribute-evidence';
 
 export interface ModelMention {
-  raw: string; compact: string; baseCompact: string; tier: string | null; isSeries: boolean;
+  raw: string; compact: string; baseCompact: string; tier: string | null; isSeries: boolean; sharedList?: string;
 }
 export interface StandardMention {
   raw: string; compact: string; org: string; baseNum: string; letterSuffix: string; subPart: string | null; yearEdition: string | null;
@@ -76,9 +79,7 @@ const stripExtension = (filename: string): string => filename.replace(/\.[A-Za-z
 const matchesAny = (text: string, patterns: RegExp[]): boolean => patterns.some((re) => re.test(text));
 
 function extractHeadingText(meta: unknown): string {
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return '';
-  const hp = (meta as Record<string, unknown>).headingPath;
-  return Array.isArray(hp) ? hp.filter((x): x is string => typeof x === 'string').join(' ') : '';
+  return readChunkHeadingPath(meta)?.join(' ') ?? '';
 }
 
 function extractStandards(text: string): { standards: StandardMention[]; spans: Span[] } {
@@ -120,17 +121,16 @@ function extractStandards(text: string): { standards: StandardMention[]; spans: 
 }
 
 function extractVersions(text: string, stripSupersedes = false): { versions: VersionMention[]; spans: Span[] } {
-  const source = stripSupersedes ? text.replace(SUPERSEDES_CLAUSE_RE, ' ') : text;
+  const source = stripSupersedes ? text.replace(SUPERSEDES_CLAUSE_RE, (match) => ' '.repeat(match.length)) : text;
   const versions: VersionMention[] = [];
   const spans: Span[] = [];
   const seen = new Set<string>();
   const push = (raw: string, major: string, minor: string | null, start: number, end: number) => {
     spans.push({ start, end });
-    const normMinor = minor && minor !== '0' ? minor : null;
-    const key = `${major}.${normMinor ?? '0'}`;
+    const key = JSON.stringify([major, minor]);
     if (!seen.has(key)) {
       seen.add(key);
-      versions.push({ raw, major, minor: normMinor });
+      versions.push({ raw, major, minor });
     }
   };
   for (const m of source.matchAll(/(?<![A-Za-z0-9])(?:v|ver\.?|version)\s*(\d{1,3})(?:\.(\d{1,3}))?(?![A-Za-z0-9.])/giu)) {
@@ -146,13 +146,17 @@ function extractVersions(text: string, stripSupersedes = false): { versions: Ver
 function extractModels(text: string, blockedSpans: Span[] = []): ModelMention[] {
   const models: ModelMention[] = [];
   const consumed: Span[] = [...blockedSpans];
-  const seen = new Set<string>();
+  const seen = new Map<string, ModelMention>();
   const add = (item: ModelMention) => {
     const key = `${item.compact}:${item.isSeries ? 'S' : 'M'}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      models.push(item);
+    const prior = seen.get(key);
+    if (prior) {
+      // A separate mention cannot gain shared attribution from a list elsewhere.
+      if (prior.sharedList !== item.sharedList) delete prior.sharedList;
+      return;
     }
+    seen.set(key, item);
+    models.push(item);
   };
   const slashRe =
     /(?<![A-Za-z0-9])([A-Za-z]{1,16})[- ]?(\d{2,6})([A-Za-z]{0,3})((?:\s*\/\s*(?:\d{2,6}[A-Za-z]{0,3}|[A-Za-z]{1,3}))+)(?![A-Za-z0-9])/gu;
@@ -161,11 +165,11 @@ function extractModels(text: string, blockedSpans: Span[] = []): ModelMention[] 
     if (overlaps(consumed, start, end) || STANDARD_PREFIXES.has(prefix) || NON_MODEL_PREFIX.has(prefix)) continue;
     consumed.push({ start, end });
     const firstCompact = `${prefix}${m[2]}${(m[3] ?? '').toUpperCase()}`;
-    add({ raw: `${prefix}-${m[2]}${m[3] ?? ''}`, compact: firstCompact, baseCompact: firstCompact, tier: null, isSeries: false });
+    add({ raw: `${prefix}-${m[2]}${m[3] ?? ''}`, compact: firstCompact, baseCompact: firstCompact, tier: null, isSeries: false, sharedList: m[0] });
     for (const part of m[4].split('/').map((s) => s.trim()).filter(Boolean)) {
       const up = part.toUpperCase();
       const compact = /^\d/u.test(up) ? `${prefix}${up}` : `${prefix}${m[2]}${up}`;
-      add({ raw: `${prefix}-${up}`, compact, baseCompact: compact, tier: null, isSeries: false });
+      add({ raw: `${prefix}-${up}`, compact, baseCompact: compact, tier: null, isSeries: false, sharedList: m[0] });
     }
   }
   const singleRe =
@@ -326,12 +330,208 @@ const normalizeDocStem = (filename: string): string =>
 const equalNonEmptySets = (a: Set<string>, b: Set<string>): boolean =>
   a.size > 0 && a.size === b.size && [...a].every((x) => b.has(x));
 
+type Edition = { major?: string; minor?: string; revision?: string };
+type Evidence = { subject: string; edition: Edition; attributes: SellerDocumentAttribute[] };
+type RankedPassage = VerifiedSearchResult & {
+  verifiedSubject?: string;
+  tentative: boolean;
+  coverage: Map<string, SellerDocumentAttribute[]>;
+};
+
+// A revision can qualify a numeric version. Two different revisions cannot
+// describe a single edition. A bare major can be refined, explicit .0 cannot.
+function editionOf(mentions: VersionMention[]): Edition | null {
+  const edition: Edition = {};
+  for (const v of mentions) {
+    if (v.major.startsWith('REV:')) {
+      if (edition.revision && edition.revision !== v.major) return null;
+      edition.revision = v.major;
+    } else {
+      if (edition.major && edition.major !== v.major) return null;
+      edition.major = v.major;
+      if (v.minor !== null) {
+        if (edition.minor !== undefined && edition.minor !== v.minor) return null;
+        edition.minor = v.minor;
+      }
+    }
+  }
+  return edition;
+}
+
+function refineEdition(base: Edition, observed: Edition[]): Edition {
+  const result = { ...base };
+  const fields = ['major', 'minor', 'revision'] as const;
+  const compatible = observed.filter((e) =>
+    fields.every((k) => !base[k] || !e[k] || base[k] === e[k]));
+  for (const field of fields) {
+    const values = new Set(compatible.map((e) => e[field]).filter(Boolean));
+    if (values.size > 1) return base;
+    if (values.size === 1) result[field] = [...values][0];
+  }
+  return result;
+}
+
+function matchesMinor(required: string | null | undefined, actual: string | null | undefined, allowBare: boolean) {
+  return required == null || required === actual || (required === '0' && actual == null && allowBare);
+}
+
+// Compare whole phrases after applying identical punctuation and case folding.
+function productWords(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+// Retain parenthetical qualifications. Only explicit references point
+// outside the current fact. Preserve the original text for model review.
+function subjectText(text: string): string {
+  return text.replace(/[(（]\s*(?:(?:also\s+)?see\b|refer\s+to\b|replaces\b|supersedes\b|参?见|替代|取代)(?:[^()（）]|[(（][^()（）]*[)）])*[)）]/giu, ' ');
+}
+
+// A generic product heading or self-reference does not change the named
+// product. Only a distinct proper name in the same position is conflicting.
+function namedScope(text: string, name: string): true | { prefix: string; offset: number } | undefined {
+  const [brand, ...kind] = name.split(' ');
+  // Keep punctuation as a boundary. Split only a hyphen within a word
+  // the same way as productWords does for a hyphenated query.
+  const tokens = [...text.replace(/(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, ' ')
+    .matchAll(/[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu)];
+  let matched: true | undefined;
+  for (let i = 0; i + kind.length < tokens.length; i++) {
+    if (!kind.every((word, offset) => tokens[i + 1 + offset][0].toLowerCase() === word)) continue;
+    const prefix = tokens[i][0].toLowerCase();
+    if (prefix === brand) matched = true;
+    else if (/^[A-Z]/u.test(tokens[i][0]) && !EN_GRAMMAR_STOPWORDS.has(prefix) &&
+        !SHORT_FIELD_MODIFIER.test(prefix + ' ')) return { prefix, offset: tokens[i].index };
+  }
+  return matched;
+}
+
+function passageEvidence(
+  plan: SearchQueryPlan, row: SearchCandidateRow, models: ModelMention[],
+  metadata: VersionMention[], head: VersionMention[], known: Set<string>, members: readonly ModelMention[],
+  productName: string, inheritedName: boolean,
+) {
+  const result: Evidence[] = [];
+  let tentative = false;
+  if (!plan.attributes.length) return { evidence: result, tentative };
+  // The first active chunk can be a change log or an older product row.
+  // It may supply defaults, but never veto an explicitly labelled clause.
+  const resolve = (local: VersionMention[]) => {
+    const stated = [...metadata, ...local];
+    return editionOf([...stated, ...head]) ?? editionOf(stated);
+  };
+  const documentEdition = resolve([]);
+  let edition = documentEdition;
+  let subjects = models.filter((m) => !m.isSeries);
+  if (!subjects.length) subjects = models;
+  const matches = (m: ModelMention) => plan.models.filter((q) => modelMatches(q, m, known));
+  const local = 'document:' + row.documentId;
+  const fullName = inheritedName || (productName && [row.text, extractHeadingText(row.meta), row.filename]
+    .some((text) => (' ' + productWords(text) + ' ').includes(' ' + productName + ' ')));
+  // An explicit product on a row overrides a broader document title.
+  const headings = readChunkHeadingPath(row.meta) ?? [];
+  let relevant = true;
+  if (productName) {
+    for (const heading of headings) {
+      const title = subjectText(heading);
+      const owner = namedScope(title, productName);
+      // A field subheading can start with a capitalized modifier. Defer
+      // uncertain language to review, retaining the explicit parent.
+      if (typeof owner === 'object' && relevant && fullName && mentionsDocumentField(title, plan.attributes)) {
+        tentative = true;
+        continue;
+      }
+      if (owner) relevant = owner === true;
+    }
+  }
+  let text = subjectText(row.text);
+  if (productName) {
+    // Resolve a complete annotation before splitting on its punctuation.
+    // Keep the source intact for review. Only a separately attributed fact
+    // or a comparison with the same dimension survives a competing name.
+    text = text.replace(/[(（](?:[^()（）]|[(（][^()（）]*[)）])*[)）]/gu, (note, index: number) => {
+      if (typeof namedScope(note, productName) !== 'object') return note;
+      const prefix = documentEvidenceClauses(text.slice(0, index)).at(-1) ?? '';
+      const stated = namedScope(prefix, productName) === true;
+      const comparison = plan.attributes.some((attr) => hasDocumentAttributeValue(prefix, attr) &&
+        (stated || (fullName && hasDocumentAttributeValue(note, attr))));
+      return comparison ? ' ' : note;
+    });
+  }
+  let alternative: string | undefined;
+  for (let clause of documentEvidenceClauses(text)) {
+    if (productName) {
+      const owner = namedScope(clause, productName);
+      if (typeof owner === 'object') {
+        const before = clause.slice(0, owner.offset);
+        const priorFact = plan.attributes.some((attr) => hasDocumentAttributeValue(before, attr));
+        const sameSubject = alternative === owner.prefix;
+        const prose = fullName && (sameSubject || (relevant && !result.some(e => e.attributes.length))) &&
+          !/[:：=|()（）]/u.test(clause) && mentionsDocumentField(clause, plan.attributes);
+        relevant = false;
+        if (priorFact && !/[(（][^()（）]*$/u.test(before) && namedScope(before, productName) === true) {
+          clause = before;
+        } else if (prose && !priorFact) {
+          // Multiple sentences from the same uncertain subject may be
+          // reviewed together, but never lend their scope to a bare field.
+          alternative = owner.prefix;
+          tentative = true;
+        } else continue;
+      } else if (owner) {
+        if (alternative && result.some(e => e.attributes.length)) continue;
+        alternative = undefined;
+        relevant = true;
+        if (!result.some(e => e.attributes.length)) tentative = false;
+      } else if (!relevant) continue;
+    }
+    const version = extractVersions(clause, true);
+    const explicit = extractModels(clause, [...extractStandards(clause).spans, ...version.spans]);
+    if (explicit.length) {
+      const concrete = explicit.filter((m) => !m.isSeries);
+      const next = concrete.length ? concrete : explicit;
+      if (subjects.length !== next.length || next.some((m, i) =>
+        m.compact !== subjects[i].compact || m.isSeries !== subjects[i].isSeries)) edition = documentEdition;
+      subjects = next;
+    }
+    if (version.versions.length) edition = resolve(version.versions);
+    if (!edition) continue;
+    if (subjects.length > 1 && !subjects.every((m) => m.sharedList && m.sharedList === subjects[0].sharedList)) continue;
+    const attributes = plan.attributes.filter((attr) => hasDocumentAttributeValue(clause, attr));
+    if (!subjects.length && !plan.models.length) {
+      // Short mentions can share context within this document. Only full
+      // product names can connect two documents without a model code.
+      result.push({ subject: local, edition, attributes });
+      if (fullName) result.push({ subject: 'name:' + productName, edition, attributes });
+    }
+    for (const m of subjects) {
+      const requested = matches(m);
+      if (plan.models.length && !requested.length) continue;
+      if (m.isSeries) {
+        const exact = requested.filter((q) => !q.isSeries);
+        if (exact.length) {
+          for (const q of exact) result.push({ subject: q.compact, edition, attributes });
+          continue;
+        }
+      }
+      if (m.isSeries && (!plan.models.length || requested.some((q) => q.isSeries))) {
+        // A common series clause supports each member, never the reverse.
+        for (const member of members) {
+          if (modelMatches(m, member, known)) result.push({ subject: member.compact, edition, attributes });
+        }
+      }
+      const subject = m.isSeries ? 'series:' + m.compact : m.compact;
+      result.push({ subject, edition, attributes });
+    }
+  }
+  return { evidence: result, tentative };
+}
+
 export function verifyAndRankSearchCandidates(
   plan: SearchQueryPlan,
   rows: SearchCandidateRow[],
   limit: number,
   now: Date = new Date(),
-): Array<VerifiedSearchResult & { verifiedSubject?: string; attributes: SellerDocumentAttribute[] }> {
+  answerLimit: number = limit,
+): RankedPassage[] {
   const nowMs = now.getTime();
   const analyzed = rows
     .filter((row) => {
@@ -348,18 +548,28 @@ export function verifyAndRankSearchCandidates(
         !matchesAny(row.docHeadText!, ITEM_SCOPED_INVALID_PATTERNS) &&
         !hasExpiredValidityDate(row.docHeadText!, nowMs);
 
-      const { standards: bodyStds, spans: bodyStdSpans } = extractStandards(row.text);
+      const body = subjectText(row.text);
+      const { standards: bodyStds, spans: rawStdSpans } = extractStandards(row.text);
+      const bodyStdSpans = body === row.text ? rawStdSpans : extractStandards(body).spans;
       const { standards: metaStds } = extractStandards(`${headingText}\n${filenameStem}`);
       const allStandards = [...bodyStds, ...metaStds.filter((s) => !bodyStds.some((b) => b.compact === s.compact))];
 
-      const { versions: bodyVers, spans: bodyVerSpans } = extractVersions(row.text, true);
-      const { versions: metaVers } = extractVersions(`${headingText}\n${filenameStem}\n${headUsable ? row.docHeadText! : ''}`, true);
-      const allVersions = [...bodyVers, ...metaVers.filter((v) => !bodyVers.some((b) => b.major === v.major && b.minor === v.minor))];
+      const { versions: bodyVers, spans: bodyVerSpans } = extractVersions(body, true);
+      const sections = [...(readChunkHeadingPath(row.meta) ?? [])].reverse().map(subjectText);
+      const sectionVersions = sections.map((title) => extractVersions(title, true).versions)
+        .find((versions) => versions.length) ?? [];
+      const fileVersions = extractVersions(filenameStem, true).versions;
+      const combined = [...sectionVersions, ...fileVersions];
+      const metaVers = editionOf(combined) ? combined : sectionVersions.length ? sectionVersions : fileVersions;
+      const first = headUsable && row.docHeadText !== row.text ? extractVersions(subjectText(row.docHeadText!), true).versions : [];
 
-      const bodyModels = extractModels(row.text, [...bodyStdSpans, ...bodyVerSpans]);
-      const headingModels = headingText ? extractModels(headingText) : [];
+      const bodyModels = extractModels(body, [...bodyStdSpans, ...bodyVerSpans]);
+      // Section headings are ordered outermost first. A child SKU replaces
+      // the parent SKU, while a generic subheading inherits its parent.
+      const headingModels = sections
+        .map((title) => extractModels(title)).find((models) => models.length) ?? [];
       const filenameModels = extractModels(filenameStem);
-      const rawHeadModels = row.seq > 0 && headUsable ? extractModels(row.docHeadText!) : [];
+      const rawHeadModels = row.seq > 0 && headUsable ? extractModels(subjectText(row.docHeadText!)) : [];
       const inheritedHeadModels = rawHeadModels.filter((m) => !m.isSeries).length <= 1 ? rawHeadModels : [];
 
       const effectiveModels = bodyModels.some((m) => !m.isSeries)
@@ -371,6 +581,16 @@ export function verifyAndRankSearchCandidates(
             : inheritedHeadModels.length > 0
               ? inheritedHeadModels
               : bodyModels;
+
+      // A first paragraph about a different SKU cannot determine this row's edition.
+      const headSubjects = rawHeadModels.filter((m) => !m.isSeries);
+      const headKeys = headSubjects.length ? headSubjects : rawHeadModels;
+      const sameSubject = !headKeys.length || (headKeys.length === 1 &&
+        effectiveModels.every((m) => m.compact === headKeys[0].compact ||
+          (headKeys[0].isSeries && modelMatches(headKeys[0], m, new Set()) !== null)));
+      const headVers = sameSubject && editionOf(first) ? first : [];
+      const localVersions = [...bodyVers, ...metaVers];
+      const allVersions = editionOf([...localVersions, ...headVers]) ? [...localVersions, ...headVers] : localVersions;
 
       const docSubjectModels = new Set<string>(
         [...filenameModels, ...(row.seq === 0 ? bodyModels : inheritedHeadModels)].filter((m) => !m.isSeries).map((m) => m.compact),
@@ -384,7 +604,9 @@ export function verifyAndRankSearchCandidates(
         }
       }
       return {
-        row, headingText, effectiveModels, allStandards, allVersions, docSubjectModels, supersededMajors,
+        row, headingText, headUsable, effectiveModels, allStandards, allVersions, metaVers, headVers, docSubjectModels, supersededMajors,
+        // A mixed history cannot supply defaults, but it can disprove a bare-version inference.
+        versionHistory: first, headKeys,
         combinedText: `${row.text}\n${headingText}\n${filenameStem}\n${headUsable ? row.docHeadText! : ''}`,
       };
     });
@@ -406,12 +628,88 @@ export function verifyAndRankSearchCandidates(
         });
 
   const knownExactModels = new Set<string>();
-  for (const c of surviving) for (const m of c.effectiveModels) if (!m.isSeries) knownExactModels.add(m.compact);
+  const members = new Map<string, Map<string, ModelMention>>();
+  const selectedSeries = plan.models.filter((m) => m.isSeries);
+  const seriesMembers = new Map<string, ModelMention>();
+  for (const { row, effectiveModels } of surviving) {
+    const local = members.get(row.documentId) ?? new Map<string, ModelMention>();
+    for (const m of effectiveModels) {
+      if (m.isSeries) continue;
+      knownExactModels.add(m.compact);
+      local.set(m.compact, m);
+      if (selectedSeries.some((series) => modelMatches(series, m, knownExactModels))) {
+        seriesMembers.set(m.compact, m);
+      }
+    }
+    members.set(row.documentId, local);
+  }
 
+  // Series declarations and their revision histories must cover the same
+  // set of members, including members retrieved from another document.
+  const selectedMembers = [...seriesMembers.values()];
+  const membersFor = (doc: string) => selectedSeries.length
+    ? selectedMembers : [...(members.get(doc)?.values() ?? [])];
+
+  // Track the observed editions once per document and subject. Apply
+  // series history to its known members, never to unrelated SKUs.
+  const history = new Map<string, Set<string>>();
+  function recordVersions(doc: string, models: ModelMention[], versions: VersionMention[]) {
+    if (!versions.length) return;
+    const keys = new Set<string>();
+    if (!models.length) keys.add('');
+    for (const m of models) {
+      keys.add(m.compact);
+      if (!m.isSeries) continue;
+      for (const member of [...membersFor(doc), ...plan.models]) {
+        if (modelMatches(m, member, knownExactModels)) keys.add(member.compact);
+      }
+    }
+    const majors = new Set(versions.filter((v) => !v.major.startsWith('REV:')).map((v) => v.major));
+    const revisionKey = majors.size === 1 ? 'REV:' + [...majors][0] : 'REV:';
+    for (const v of versions) {
+      if (!v.major.startsWith('REV:') && v.minor === null) continue;
+      for (const subject of keys) {
+        const key = JSON.stringify([doc, subject, v.minor === null ? revisionKey : v.major]);
+        const values = history.get(key) ?? new Set<string>();
+        values.add(v.minor ?? v.major);
+        history.set(key, values);
+      }
+    }
+  }
+  function recordHistory(doc: string, text: string, scope: ModelMention[], versions: VersionMention[]) {
+    if (!versions.length) return;
+    if (scope.length < 2 || scope.every((m) => m.sharedList && m.sharedList === scope[0].sharedList)) {
+      recordVersions(doc, scope, versions);
+      return;
+    }
+    // Multi-product rows bind versions to the last explicit subject, not
+    // every product in the row.
+    let subjects = scope;
+    for (const clause of documentEvidenceClauses(subjectText(text))) {
+      const local = extractVersions(clause, true);
+      const owners = extractModels(clause, [...local.spans, ...extractStandards(clause).spans]);
+      if (owners.length) subjects = owners;
+      recordVersions(doc, subjects, local.versions);
+    }
+  }
+  for (const { row, effectiveModels, allVersions, versionHistory, headKeys } of surviving) {
+    recordHistory(row.documentId, row.text, effectiveModels, allVersions);
+    recordHistory(row.documentId, row.docHeadText ?? '', headKeys, versionHistory);
+  }
+  function conflicting(doc: string, subject: string, major: string | undefined, value = '0') {
+    if (!major) return false;
+    return ['', subject.replace(/^series:/u, '')].some((key) => {
+      const values = history.get(JSON.stringify([doc, key, major]));
+      const unscoped = major.startsWith('REV:') ? history.get(JSON.stringify([doc, key, 'REV:'])) : undefined;
+      return (unscoped && unscoped.size > 1) || (values && (values.size > 1 || !values.has(value)));
+    });
+  }
+  const nameStart = plan.namedProduct ? plan.rawQuery.lastIndexOf(plan.namedProduct) : -1;
+  const productName = nameStart < 0 ? '' : productWords(plan.rawQuery.slice(nameStart));
   const namedProductPattern = plan.namedProduct
     ? new RegExp(`(?<![A-Za-z0-9-])${plan.namedProduct.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![A-Za-z0-9-])`, 'iu')
     : null;
-  const verified: Array<VerifiedSearchResult & { id: string; verifiedSubject?: string; attributes: SellerDocumentAttribute[] }> = [];
+  const verified: Array<Omit<RankedPassage, 'coverage'> & { id: string; evidence: Evidence[] }> = [];
   for (const cand of surviving) {
     let modelBonus = 0;
     const matchedSubjects: string[] = [];
@@ -437,39 +735,39 @@ export function verifyAndRankSearchCandidates(
     }
     let verBonus = 0;
     if (plan.versions.length > 0) {
-      const verOk = plan.versions.every((rv) => cand.allVersions.some((cv) => rv.major === cv.major && (rv.minor === null || rv.minor === cv.minor)));
-      if (!verOk) continue;
-      verBonus = 0.08;
+      const verOk = plan.versions.every((rv) => cand.allVersions.some((cv) => rv.major === cv.major &&
+        matchesMinor(rv.minor, cv.minor, !conflicting(cand.row.documentId, '', rv.major) &&
+          !cand.effectiveModels.some((m) => conflicting(cand.row.documentId, m.compact, rv.major)))));
+      if (!verOk && !plan.attributes.length) continue;
+      if (verOk) verBonus = 0.08;
     }
     if (plan.years.length > 0) {
       if (!plan.years.every((yr) => coversYear(cand.combinedText, yr))) continue;
       verBonus += 0.06;
     }
-    if (namedProductPattern &&
-        !namedProductPattern.test(`${cand.row.text}\n${cand.headingText}\n${cand.row.filename}`)) continue;
-
-    let attributes: SellerDocumentAttribute[] = [];
-    if (plan.attributes.length > 0) {
-      let clauses = documentEvidenceClauses(cand.row.text);
-      if (plan.models.length > 0 && cand.effectiveModels.filter((model) => !model.isSeries).length > 1) {
-        let modelInScope = false;
-        clauses = clauses.filter((clause) => {
-          const { spans: standards } = extractStandards(clause);
-          const { spans: versions } = extractVersions(clause, true);
-          const explicit = extractModels(clause, [...standards, ...versions]).filter((model) => !model.isSeries);
-          if (explicit.length > 0) {
-            modelInScope = explicit.length === 1 &&
-              plan.models.some((requested) => modelMatches(requested, explicit[0], knownExactModels) !== null);
-          }
-          return modelInScope;
-        });
+    // A version annotation is already checked as an edition. It is not
+    // part of the product name and must not hide an otherwise exact title.
+    let title = productName && cand.headUsable ? cand.row.docHeadText ?? '' : '';
+    if (title) {
+      const { spans, versions } = extractVersions(title);
+      if (editionOf(versions)) {
+        for (const { start, end } of spans.sort((a, b) => b.start - a.start)) {
+          title = title.slice(0, start) + ' ' + title.slice(end);
+        }
       }
-      attributes = plan.attributes.filter((attribute) =>
-        clauses.some((clause) => hasDocumentAttributeValue(clause, attribute)),
-      );
-      // A different chunk can supply the rest of a multipart answer (e.g. packaging).
-      // Require the recognized values across the set, not in every individual chunk.
+      title = productWords(title);
     }
+    const inheritedName = !!productName && (title === productName || (title.startsWith(productName + ' ') &&
+      /^(?:(?:user|service|product|technical|warranty) )?(?:manual|terms|datasheet|data sheet|specifications?|guide|overview)$/u
+        .test(title.slice(productName.length + 1))));
+    if (namedProductPattern && !inheritedName &&
+        ![cand.row.text, cand.headingText, cand.row.filename].some((value) => namedProductPattern.test(value))) continue;
+
+    const { evidence, tentative } = passageEvidence(
+      plan, cand.row, cand.effectiveModels, cand.metaVers, cand.headVers, knownExactModels,
+      membersFor(cand.row.documentId),
+      productName, inheritedName,
+    );
 
     const bodyForTerms = `${cand.row.text} ${cand.headingText}`;
     const termHits = plan.queryTerms.reduce(
@@ -481,30 +779,149 @@ export function verifyAndRankSearchCandidates(
     const cosine = Math.max(0, Math.min(1, 1 - cand.row.dist));
     const lexScore = Math.min(Math.max(cand.row.lexRank, 0), 1.5) * 0.3;
     const score = 0.7 * cosine + lexScore + modelBonus + stdBonus + verBonus + softTermBonus;
-    verified.push({ verifiedSubject: matchedSubjects.join(', ') || undefined, id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename, seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)), attributes });
-  }
-  verified.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  let hits = verified.slice(0, limit);
-  const missing = new Set(plan.attributes);
-  for (const hit of hits) for (const attribute of hit.attributes) missing.delete(attribute);
-
-  if (missing.size > 0) {
-    // A lower-ranked chunk may be the only evidence for one part of the question.
-    const required = new Set(plan.attributes);
-    const selected = new Set<(typeof verified)[number]>();
-    for (const hit of verified) {
-      if (!hit.attributes.some((attribute) => required.has(attribute))) continue;
-      selected.add(hit);
-      for (const attribute of hit.attributes) required.delete(attribute);
-      if (required.size === 0 || selected.size === limit) break;
-    }
-    if (required.size > 0) return [];
-    hits = verified.filter((hit) => {
-      if (selected.has(hit)) return true;
-      if (selected.size === limit) return false;
-      selected.add(hit);
-      return true;
+    verified.push({
+      evidence, tentative, verifiedSubject: matchedSubjects.join(', ') || undefined,
+      id: cand.row.id, documentId: cand.row.documentId, filename: cand.row.filename,
+      seq: cand.row.seq, text: cand.row.text, score: Number(score.toFixed(6)),
     });
   }
-  return hits.map(({ id: _id, ...result }) => result);
+  // Reserve direct evidence before ambiguous alternatives in both windows.
+  verified.sort((a, b) => Number(a.tentative) - Number(b.tentative) ||
+    b.score - a.score || a.id.localeCompare(b.id));
+  const editions = new Map<string, Edition[]>();
+  for (const hit of verified) {
+    for (const { subject, edition } of hit.evidence) {
+      const key = JSON.stringify([hit.documentId, subject]);
+      const seen = editions.get(key) ?? [];
+      if (!seen.includes(edition)) seen.push(edition);
+      editions.set(key, seen);
+    }
+  }
+  const required = plan.attributes.length ? editionOf(plan.versions) : {};
+  if (!required) return [];
+  const ranked = verified.map(({ id: _id, evidence, ...hit }) => {
+    const coverage = new Map<string, SellerDocumentAttribute[]>();
+    for (const { subject, edition, attributes } of evidence) {
+      const local = editions.get(JSON.stringify([hit.documentId, subject])) ?? [];
+      const resolved = refineEdition(edition, local);
+      const allowBare = !conflicting(hit.documentId, subject, resolved.major);
+      if (!edition.minor && resolved.minor &&
+          conflicting(hit.documentId, subject, resolved.major, resolved.minor)) continue;
+      if (!edition.revision && resolved.revision &&
+          conflicting(hit.documentId, subject, 'REV:' + (resolved.major ?? ''), resolved.revision)) continue;
+      if (required.minor === '0' && !edition.minor && !allowBare) continue;
+      if ((required.revision && required.revision !== resolved.revision) ||
+          (required.major && required.major !== resolved.major) ||
+          !matchesMinor(required.minor, resolved.minor, allowBare)) continue;
+      const key = subject + '\\0' + JSON.stringify([resolved.major, resolved.minor ?? (resolved.major && allowBare ? '0' : required.minor), resolved.revision]);
+      const fields = coverage.get(key) ?? [];
+      for (const attr of attributes) if (!fields.includes(attr)) fields.push(attr);
+      coverage.set(key, fields);
+    }
+    return { ...hit, coverage };
+  }).filter((hit) => !plan.versions.length || !plan.attributes.length || hit.coverage.size > 0);
+  return selectVerifiedPassages(ranked, plan.attributes, limit, true, answerLimit, plan.models.length > 1);
+}
+
+// Keep the shortest path for each subset within the current ranked prefix.
+// Nine supported attributes give at most 512 states.
+function coveringPassages<T extends RankedPassage>(
+  group: T[], scope: string | null, attributes: SellerDocumentAttribute[], limit: number,
+): T[] {
+  const best = new Map<number, T[]>([[0, []]]);
+  const full = (1 << attributes.length) - 1;
+  for (const hit of group) {
+    const fields = scope === null ? [...hit.coverage.values()].flat() : hit.coverage.get(scope) ?? [];
+    const mask = attributes.reduce((bits, attr, i) => fields.includes(attr) ? bits | (1 << i) : bits, 0);
+    if (!mask) continue;
+    for (const [state, path] of best) {
+      const next = state | mask;
+      if (next === state || path.length >= limit || (best.get(next)?.length ?? Infinity) <= path.length + 1) continue;
+      best.set(next, [...path, hit]);
+    }
+    // The earliest complete prefix keeps a lower-ranked duplicate from
+    // displacing a better set of complementary passages that fits the limit.
+    const complete = best.get(full);
+    if (complete) return complete;
+  }
+  return [];
+}
+
+/** Reserve complete answers in relevance order before filling the remaining window. */
+export function selectVerifiedPassages<T extends RankedPassage>(
+  hits: T[], attributes: SellerDocumentAttribute[], limit: number, beforeReview = false, answerLimit = limit,
+  compareModels = false,
+): T[] {
+  if (!attributes.length) return hits.slice(0, limit);
+  const groups = new Map<string, T[]>();
+  for (const hit of hits) {
+    for (const [key, fields] of hit.coverage) {
+      if (!fields.length) continue;
+      const group = groups.get(key) ?? [];
+      group.push(hit);
+      groups.set(key, group);
+    }
+  }
+  const selected = new Set<T>();
+  const supported = new Set<string>();
+  for (const [scope, group] of groups) {
+    const missing = attributes.filter((attr) =>
+      !group.some((hit) => selected.has(hit) && hit.coverage.get(scope)?.includes(attr)));
+    if (!missing.length) {
+      supported.add(scope);
+      continue;
+    }
+    if (attributes.length === 1 && selected.size && !compareModels) continue;
+    const cover = coveringPassages(group, scope, missing, Math.min(answerLimit, limit - selected.size));
+    if (!cover.length) continue;
+    for (const hit of cover) selected.add(hit);
+    supported.add(scope);
+    if (selected.size === limit) break;
+  }
+  // A named product can be supported across documents. Keep same-document
+  // context for those very fragments, without using it to certify new answers.
+  for (const hit of selected) {
+    for (const [key, fields] of hit.coverage) {
+      if (fields.length && key.startsWith('document:')) supported.add(key);
+    }
+  }
+  // Keep unverified context available for review, never use a mixed-subject
+  // cover to certify an answer after the model has selected its evidence.
+  if (!selected.size && beforeReview) {
+    for (const hit of coveringPassages(hits, null, attributes, limit)) selected.add(hit);
+  }
+  if (!selected.size) return [];
+  // A single tentative passage can cover every field on paper. Preserve
+  // the highest ranked direct evidence for each field before adding context.
+  if ([...selected].some(hit => hit.tentative)) {
+    for (const scope of supported) {
+      const remaining = new Set(attributes);
+      for (const hit of groups.get(scope) ?? []) {
+        if (selected.size === limit || !remaining.size) break;
+        if (hit.tentative) continue;
+        const fields = hit.coverage.get(scope) ?? [];
+        if (!fields.some(field => remaining.has(field))) continue;
+        selected.add(hit);
+        for (const field of fields) remaining.delete(field);
+      }
+    }
+  }
+  // Preserve the selected subjects' own context first. A second subject
+  // cannot use the remaining slots at the expense of the first one's terms.
+  for (const hit of hits) {
+    if (selected.size === limit) break;
+    if (beforeReview || [...hit.coverage.keys()].some((key) => supported.has(key))) selected.add(hit);
+  }
+  if (attributes.length === 1 && selected.size < limit) {
+    for (const [key, facts] of groups) {
+      if (selected.size === limit) break;
+      if (supported.has(key)) continue;
+      selected.add(facts[0]);
+      for (const hit of hits) {
+        if (selected.size === limit) break;
+        if (hit.coverage.has(key)) selected.add(hit);
+      }
+    }
+  }
+  return hits.filter((hit) => selected.has(hit));
 }

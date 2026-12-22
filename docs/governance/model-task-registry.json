@@ -167,8 +167,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v6",
-      "promptTemplateHash": "f9f37c92a231ea254b7a709f2eaab1052c408a4873d3de86b94b8de204bfce2f",
+      "promptVersion": "prompt-v7",
+      "promptTemplateHash": "9fb7c077224a49f61d5dfc9529ffb5d0ad5e652f8d3541f9e5d5df06fc0cb197",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -178,7 +178,8 @@
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_SCALAR",
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_VALUE",
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_SCALAR",
-        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE"
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE",
+        "apps/api/src/icp/product-requirements.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -218,8 +219,8 @@
       "registeredOnly": false
     },
     "discovery.classify_trade_role": {
-      "promptVersion": "prompt-v5",
-      "promptTemplateHash": "a7240e0a33cee95cb5913147e0316ca302cd6f2c5d0b7a3ea83a26b5b84075e8",
+      "promptVersion": "prompt-v11",
+      "promptTemplateHash": "856d8ce697a1ba0047cde1aaf9006e5a170f964881e03a3690002701587a9cc4",
       "promptSources": [
         "apps/api/src/discovery/providers/website-profile.provider.ts#profile",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionSystemPrompt",
@@ -227,7 +228,9 @@
         "apps/api/src/model-gateway/untrusted-content.ts",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#OBJECTIVE_EXTRACTION_OUTPUT_SCHEMA",
         "apps/api/src/discovery/streaming/shared-pool-recall.port.ts#OBJECTIVE_COMPANY_TRADE_ROLES",
-        "apps/api/src/adapters/page-evidence-blocks.ts"
+        "apps/api/src/adapters/page-evidence-blocks.ts",
+        "apps/api/src/discovery/streaming/offer-context.ts",
+        "apps/api/src/discovery/streaming/offer-evidence.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -439,8 +442,8 @@
       ]
     },
     "discovery.quick_judge": {
-      "promptVersion": "prompt-v29",
-      "promptTemplateHash": "e6846dfa6cacf62632fee6ca3a4f8c318b57929d898954b0b61cea9c55851997",
+      "promptVersion": "prompt-v62",
+      "promptTemplateHash": "6cddb1acfce9b373aa90be18879650d91de02001f0bbeaf18c8dc6cebd7076cb",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -457,9 +460,30 @@
         "apps/api/src/discovery/streaming/buyer-activity.ts",
         "apps/api/src/discovery/streaming/buyer-transaction.ts",
         "apps/api/src/discovery/streaming/buyer-qualification.ts#SALE_SIGNAL",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#dependentSupply",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#restrictedSaleQuote",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#limitedOffer",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_SENTENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_CLAUSE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#ACTIVE_REFERENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_CONTINUATION",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#CHINESE_CONTINUATION",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#NEGATED_REFERENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#continuesSupply",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#PACKAGE_LINK",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#hasDistributorCatalogue",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#salesExcerpt",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#citationOnPage",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#admittedCitations",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#tenantSalesStatements",
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#citationsFor",
         "apps/api/src/discovery/streaming/fit-v3.ts#qualificationNames",
         "apps/api/src/discovery/buyer-role-scope.ts#declaredBuyerRoles",
-        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation"
+        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation",
+        "apps/api/src/icp/product-requirements.ts",
+        "apps/api/src/discovery/streaming/fit-product-requirements.ts",
+        "apps/api/src/discovery/streaming/offer-context.ts",
+        "apps/api/src/discovery/streaming/offer-evidence.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -478,8 +502,8 @@
       "registeredOnly": false
     },
     "discovery.qualify_fit": {
-      "promptVersion": "prompt-v29",
-      "promptTemplateHash": "41d76501c3fe81d2570eebe65da6f00b3b7862a4731dc9a7cff56e14cee60742",
+      "promptVersion": "prompt-v62",
+      "promptTemplateHash": "cc591d5f2b12b598c8a6df5656e4a3efc07a86e9438fe19c8846791ec7295e35",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -491,6 +515,10 @@
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3SystemPrompt",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3UserPrompt",
+        "apps/api/src/discovery/streaming/fit-v3.ts#neighboringPassages",
+        "apps/api/src/discovery/streaming/sales-reading-context.ts",
+        "apps/api/src/discovery/judgment/evidence-validate.ts#INJECTION_PATTERNS",
+        "apps/api/src/discovery/streaming/raw-http-extractor.ts#fetchSalesEvidencePage",
         "apps/api/src/discovery/streaming/fit-v3.ts#formatSalesProofText",
         "apps/api/src/discovery/streaming/fit-v3.ts#judgeCompanyFitV3",
         "apps/api/src/model-gateway/untrusted-content.ts",
@@ -502,9 +530,30 @@
         "apps/api/src/discovery/streaming/buyer-activity.ts",
         "apps/api/src/discovery/streaming/buyer-transaction.ts",
         "apps/api/src/discovery/streaming/buyer-qualification.ts#SALE_SIGNAL",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#dependentSupply",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#restrictedSaleQuote",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#limitedOffer",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_SENTENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_CLAUSE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#ACTIVE_REFERENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SUPPLY_CONTINUATION",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#CHINESE_CONTINUATION",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#NEGATED_REFERENCE",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#continuesSupply",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#PACKAGE_LINK",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#hasDistributorCatalogue",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#salesExcerpt",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#citationOnPage",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#admittedCitations",
+        "apps/api/src/discovery/streaming/fit-evidence.ts#tenantSalesStatements",
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#citationsFor",
         "apps/api/src/discovery/streaming/fit-v3.ts#qualificationNames",
         "apps/api/src/discovery/buyer-role-scope.ts#declaredBuyerRoles",
-        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation"
+        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation",
+        "apps/api/src/icp/product-requirements.ts",
+        "apps/api/src/discovery/streaming/fit-product-requirements.ts",
+        "apps/api/src/discovery/streaming/offer-context.ts",
+        "apps/api/src/discovery/streaming/offer-evidence.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -524,15 +573,17 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v8",
-      "promptTemplateHash": "37bef2b2ec607373c2b0c4e2200122dd778716ace532a94ea2346c182fa2e754",
+      "promptVersion": "prompt-v10",
+      "promptTemplateHash": "2ba19483c461332fe77bb0f6c50b1e9098bfddd86317a2230b945ea575539333",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
         "apps/api/src/ai-tasks/query-plan-search-categories.schema.ts",
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_SCALAR",
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE",
-        "apps/api/src/discovery/source-yield-allocator.ts#formatBanditAllocationNote"
+        "apps/api/src/discovery/source-yield-allocator.ts#formatBanditAllocationNote",
+        "apps/api/src/discovery/product-intent.ts#planProductReference",
+        "apps/api/src/icp/product-requirements.ts"
       ],
       "schemaDependencies": [
         "apps/api/src/execution-limits/execution-envelope.ts#MAX_QUERY_PLANNER_QUERIES"
@@ -598,8 +649,8 @@
       "registeredOnly": true
     },
     "campaign.plan": {
-      "promptVersion": "prompt-v2",
-      "promptTemplateHash": "fd454660e5e4bef67240e4d131336aa595af6e9e3afb45788c0131af8cb6530e",
+      "promptVersion": "prompt-v3",
+      "promptTemplateHash": "3b576db4bfa7e0ea0421670643fc0ca6f79e886c3b589b7d80ebe42afacbee12",
       "promptSources": [
         "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
         "apps/api/src/temporal/campaign-planning.activities.ts#campaignPlanReplanPrompt"
@@ -620,7 +671,7 @@
       "registeredOnly": false
     },
     "retrieval.answerability": {
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
@@ -641,7 +692,7 @@
       ],
       "routeTier": "dedicated",
       "registeredOnly": false,
-      "promptTemplateHash": "cccd443902ddadf964ab2a88ffdf6027247a21367d019e22c70fbd63a2affc71",
+      "promptTemplateHash": "019fd27e32440ac638d4fce5d317398b84875993bd964eb3854ff5fed00879d5",
       "sourceFallbackModelsWhenEnabled": [
         "deepseek-flash"
       ]
@@ -852,7 +903,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v7",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -877,7 +928,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v2",
+      "promptVersion": "prompt-v3",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -902,7 +953,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v8",
+      "promptVersion": "prompt-v10",
       "inputDataCategories": [
         "公司资料"
       ],
@@ -1143,7 +1194,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v11",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1170,7 +1221,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v11",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1197,7 +1248,7 @@
       "reasoningEffort": null,
       "timeoutMs": 120000,
       "primaryAttemptTimeoutMs": 30000,
-      "promptVersion": "prompt-v5",
+      "promptVersion": "prompt-v11",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -1226,7 +1277,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1252,7 +1303,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1281,7 +1332,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1309,7 +1360,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1338,7 +1389,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1367,7 +1418,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v29",
+      "promptVersion": "prompt-v62",
       "inputDataCategories": [
         "公司资料",
         "整页",
@@ -2058,7 +2109,7 @@
         "文件",
         "个人数据"
       ],
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,
@@ -2086,7 +2137,7 @@
         "公司资料",
         "用户问题"
       ],
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "sourceDefaultModel": "gpt-6.2-sol",
       "sourceDefaultFallbackModels": [],
       "reasoningEffort": null,

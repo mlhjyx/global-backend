@@ -1,3 +1,4 @@
+import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
 import { lockDocumentQuota } from './document-limits.service';
 import { claimUpload, finishPendingStep, finishSigning, lockUploadCompany, reserveUpload } from './seller-document-reservation';
 import {
@@ -31,6 +32,7 @@ import {
 import { SellerDocumentCleanupService } from './seller-document-cleanup.service';
 import {
   buildSearchQueryPlan,
+  selectVerifiedPassages,
   verifyAndRankSearchCandidates,
   type SearchCandidateRow,
 } from './seller-document-search-verifier';
@@ -882,20 +884,40 @@ export class SellerDocumentsService {
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 1_000, timeout: 4_000 });
 
-    const ranked = verifyAndRankSearchCandidates(plan, candidateRows, window);
+    const ranked = verifyAndRankSearchCandidates(plan, candidateRows, window, new Date(), n);
+    // Keep the same title budget and passage indices. The model can now
+    // distinguish two files with the same name without seeing database IDs.
+    const documents = new Map<string, number>();
+    const titles = new Map<string, string>();
+    for (const row of candidateRows) {
+      if (!documents.has(row.documentId)) documents.set(row.documentId, documents.size + 1);
+      const meta = row.meta as { pageNumber?: number } | null;
+      const page = Number.isSafeInteger(meta?.pageNumber) ? ' page ' + meta?.pageNumber : '';
+      const position = 'doc ' + documents.get(row.documentId) + ' part ' + row.seq + page;
+      const path = readChunkHeadingPath(row.meta)?.join(' > ') ?? '';
+      // Keep both the product at the root and the local section at the leaf.
+      const section = path.length > 90 ? path.slice(0, 44) + '…' + path.slice(-45) : path;
+      const prefix = [position, section].filter(Boolean).join(' · ') + ' · ';
+      const room = 200 - prefix.length;
+      const filename = row.filename.length > room
+        ? row.filename.slice(0, 12) + '…' + row.filename.slice(13 - room) : row.filename;
+      titles.set(row.documentId + '/' + row.seq, prefix + filename);
+    }
     const hits = await selectAnswerEvidence(
       { text: trimmed, workspaceId: ctx.workspaceId, gateway: this.gateway },
       'seller', ranked, (hit) => ({
-        title: hit.filename,
+        title: titles.get(hit.documentId + '/' + hit.seq) ?? hit.filename,
         verifiedSubject: hit.verifiedSubject,
         text: hit.text,
       }),
     );
     // Manual library search may show eligible originals on a failed check. A verified
     // empty result stays empty, including when the user requested very few results.
-    const selected = (hits ?? ranked).slice(0, n);
-    if (hits && !plan.attributes.every((attr) => selected.some((hit) => hit.attributes.includes(attr)))) return [];
-    return selected.map(({ verifiedSubject: _subject, attributes: _attributes, ...hit }) => ({
+    const covered = selectVerifiedPassages(hits ?? ranked, plan.attributes, n, false, n, plan.models.length > 1);
+    // On a gateway failure prefer complementary originals. If none form a
+    // complete answer, manual search can still expose unverified context.
+    const selected = hits === null && !covered.length ? ranked.slice(0, n) : covered;
+    return selected.map(({ verifiedSubject: _subject, tentative: _tentative, coverage: _coverage, ...hit }) => ({
       ...hit,
       answerabilityVerified: hits !== null,
     }));

@@ -1,6 +1,7 @@
 import { ConflictException, UnprocessableEntityException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { buyerRunId, lockedBuyerRevision } from '../discovery/delivery-binding';
+import { allowsUnboundBuyer } from '../discovery/buyer-verification';
 import { loadSanctionsReview } from '../sanctions/sanctions-review-store';
 import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
@@ -29,7 +30,14 @@ export async function assertManualBuyer(
       ['SUPPRESSED', 'REJECTED'].includes(lead.status) ||
       ['suppressed', 'sanctions_hold', 'rejected'].includes(lead.queue)) unavailable();
   const runId = buyerRunId(lead.fitReasons);
-  if (runId && !await lockedBuyerRevision(tx, { workspaceId, icpId: lead.icpId, runId },
+  if (!runId) {
+    // A legacy rejudge has no frozen proof. It cannot satisfy newly scoped requirements.
+    const icp = await tx.icpDefinition.findUnique({ where: { workspaceId, id: lead.icpId },
+      select: { companyAttributes: true } });
+    if (!icp || !allowsUnboundBuyer(icp.companyAttributes)) unavailable();
+    return;
+  }
+  if (!await lockedBuyerRevision(tx, { workspaceId, icpId: lead.icpId, runId },
     lead.canonicalCompanyId, domain, lead.fitReasons)) unavailable();
 }
 

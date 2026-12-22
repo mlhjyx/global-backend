@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
@@ -48,6 +49,7 @@ const UUID =
 const MAX_ICP_CANDIDATES = 20;
 const MAX_APPROVED_CLAIMS = 40;
 const MAX_OFFERINGS = 10;
+const MAX_SELLER_TEXT_UNITS = (MAX_APPROVED_CLAIMS + MAX_OFFERINGS) * 500;
 const MAX_POOL_GROUPS = 10;
 
 export interface CampaignPlanAvailableIcp {
@@ -62,13 +64,32 @@ export interface CampaignPlanInputBundle {
   readonly objective: string;
   readonly availableIcps: readonly CampaignPlanAvailableIcp[];
   readonly seller: {
+    readonly companyId: string;
     readonly name: string | null;
     readonly website: string | null;
     readonly industry: string | null;
     readonly summary: string | null;
     readonly targetMarkets: readonly string[];
-    readonly approvedClaims: readonly { type: string; statement: string }[];
-    readonly offerings: readonly { name: string; description: string | null }[];
+    readonly approvedClaims: readonly {
+      id: string;
+      version: number;
+      validUntil: string | null;
+      type: string;
+      statement: string;
+    }[];
+    readonly offerings: readonly {
+      id: string;
+      updatedAt: string;
+      name: string;
+      description: string | null;
+    }[];
+    readonly materialCoverage: {
+      complete: boolean;
+      moreClaims: boolean;
+      moreOfferings: boolean;
+      omittedClaimIds: string[];
+      omittedOfferingIds: string[];
+    };
   } | null;
   readonly poolStats: {
     readonly totalCompanies: number;
@@ -322,6 +343,96 @@ export function createCampaignPlanningActivities(deps: {
     return binding;
   };
 
+  async function readSeller(
+    workspaceId: string, sellerCompanyId: string | null,
+  ): Promise<CampaignPlanInputBundle['seller']> {
+    return deps.prisma.withWorkspace(
+      workspaceId,
+      async (tx) => {
+        const company =
+          sellerCompanyId !== null
+            ? await tx.companyProfile.findFirst({
+                where: { id: sellerCompanyId },
+              })
+            : await tx.companyProfile.findFirst({
+                orderBy: { createdAt: 'asc' },
+              });
+        if (!company) return null;
+        const [claims, offerings] = await Promise.all([
+          tx.claim.findMany({
+            // S1a：文档来源 Claim 暂不进入 campaign 规划（显式排除，未验证来源不得裸用）。
+            where: {
+              companyId: company.id,
+              status: 'APPROVED',
+              AND: eligibleWebsiteType(),
+              documentClaimEvidence: { none: {} },
+              OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }],
+            },
+            orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+            take: MAX_APPROVED_CLAIMS + 1,
+            select: { id: true, version: true, validUntil: true, type: true, statement: true },
+          }),
+          tx.offering.findMany({
+            where: { companyId: company.id },
+            orderBy: [{ confidence: 'desc' }, { name: 'asc' }],
+            take: MAX_OFFERINGS + 1,
+            select: { id: true, updatedAt: true, name: true, description: true },
+          }),
+        ]);
+        // 多读的一条只标明还有材料。沿原顺序共用文本预算，整项取舍，避免截掉尾部限制。
+        const moreClaims = claims.length > MAX_APPROVED_CLAIMS;
+        const moreOfferings = offerings.length > MAX_OFFERINGS;
+        const omittedClaimIds: string[] = [];
+        const omittedOfferingIds: string[] = [];
+        let remaining = MAX_SELLER_TEXT_UNITS;
+        const include = (id: string, text: string | null, omitted: string[]) => {
+          const size = text?.length ?? 0;
+          if (size > remaining) {
+            omitted.push(id);
+            return false;
+          }
+          remaining -= size;
+          return true;
+        };
+        const approvedClaims = claims.slice(0, MAX_APPROVED_CLAIMS)
+          .filter((claim) => include(claim.id, claim.statement, omittedClaimIds))
+          .map((claim) => ({
+            id: claim.id,
+            version: claim.version,
+            validUntil: claim.validUntil?.toISOString() ?? null,
+            type: claim.type,
+            statement: claim.statement,
+          }));
+        const products = offerings.slice(0, MAX_OFFERINGS)
+          .filter((item) => include(item.id, item.description, omittedOfferingIds))
+          .map((item) => ({
+            id: item.id,
+            updatedAt: item.updatedAt?.toISOString(),
+            name: item.name,
+            description: item.description ?? null,
+          }));
+        return {
+          companyId: company.id,
+          name: company.name,
+          website: company.website ?? null,
+          industry: company.industry ?? null,
+          summary: company.summary ?? null,
+          targetMarkets: company.targetMarkets,
+          approvedClaims,
+          offerings: products,
+          materialCoverage: {
+            complete: !moreClaims && !moreOfferings &&
+              omittedClaimIds.length === 0 && omittedOfferingIds.length === 0,
+            moreClaims,
+            moreOfferings,
+            omittedClaimIds,
+            omittedOfferingIds,
+          },
+        };
+      },
+    );
+  }
+
   async function reportFailure(
     args: ReportCampaignPlanJobFailureArgs,
   ): Promise<void> {
@@ -382,50 +493,7 @@ export function createCampaignPlanningActivities(deps: {
         },
       );
 
-      const seller = await deps.prisma.withWorkspace(
-        args.workspaceId,
-        async (tx) => {
-          const company =
-            sellerCompanyId !== null
-              ? await tx.companyProfile.findFirst({
-                  where: { id: sellerCompanyId },
-                })
-              : await tx.companyProfile.findFirst({
-                  orderBy: { createdAt: 'asc' },
-                });
-          if (!company) return null;
-          const [claims, offerings] = await Promise.all([
-            tx.claim.findMany({
-              // S1a：文档来源 Claim 暂不进入 campaign 规划（显式排除，未验证来源不得裸用）。
-              where: { companyId: company.id, status: 'APPROVED', AND: eligibleWebsiteType(), documentClaimEvidence: { none: {} } },
-              orderBy: { updatedAt: 'desc' },
-              take: MAX_APPROVED_CLAIMS,
-              select: { type: true, statement: true },
-            }),
-            tx.offering.findMany({
-              where: { companyId: company.id },
-              orderBy: [{ confidence: 'desc' }, { name: 'asc' }],
-              take: MAX_OFFERINGS,
-              select: { name: true, description: true },
-            }),
-          ]);
-          return {
-            name: company.name,
-            website: company.website ?? null,
-            industry: company.industry ?? null,
-            summary: company.summary ?? null,
-            targetMarkets: company.targetMarkets,
-            approvedClaims: claims.map((claim) => ({
-              type: claim.type,
-              statement: claim.statement.slice(0, 500),
-            })),
-            offerings: offerings.map((offering) => ({
-              name: offering.name,
-              description: offering.description?.slice(0, 500) ?? null,
-            })),
-          };
-        },
-      );
+      const seller = await readSeller(args.workspaceId, sellerCompanyId);
 
       const poolStats = await deps.prisma.withWorkspace(
         args.workspaceId,
@@ -497,6 +565,31 @@ export function createCampaignPlanningActivities(deps: {
       const round = campaignPlanRound(args.round);
       const replanPrompt = campaignPlanReplanPrompt(args.replan, round);
 
+      // Temporal reuses the assembled bundle across rounds. Never present
+      // withdrawn or revised facts from an earlier snapshot as current.
+      const seller = args.bundle.seller;
+      if (seller && (!seller.companyId || !isDeepStrictEqual(
+        seller, await readSeller(args.workspaceId, seller.companyId),
+      ))) throw nonRetryable('CAMPAIGN_PLAN_MATERIALS_CHANGED');
+
+      // Revision identities belong to the activity history, not the prompt.
+      const promptBundle = { ...args.bundle, seller: seller && {
+        name: seller.name,
+        website: seller.website,
+        industry: seller.industry,
+        summary: seller.summary,
+        targetMarkets: seller.targetMarkets,
+        approvedClaims: seller.approvedClaims.map(({ type, statement, validUntil }) => ({ type, statement, validUntil })),
+        offerings: seller.offerings.map(({ name, description }) => ({ name, description })),
+        materialCoverage: {
+          complete: seller.materialCoverage.complete,
+          moreClaims: seller.materialCoverage.moreClaims,
+          moreOfferings: seller.materialCoverage.moreOfferings,
+          omittedClaims: seller.materialCoverage.omittedClaimIds.length,
+          omittedOfferings: seller.materialCoverage.omittedOfferingIds.length,
+        },
+      } };
+
       // 语义后检作为任务确定性硬门：schema 通过后执行；本轮内仍有一次修复重试
       // （repairTaskOutput）。仍不合法时**不在这里终结 job**——返回 issues 交给工作流
       // 决定重规划（≤ maxReplans 轮）或转 NEEDS_HUMAN（M2.2，设计 §3）。
@@ -511,8 +604,8 @@ export function createCampaignPlanningActivities(deps: {
             task: 'campaign.plan',
             prompt: JSON.stringify(
               replanPrompt === undefined
-                ? { ...args.bundle, round }
-                : { ...args.bundle, round, replan: replanPrompt },
+                ? { ...promptBundle, round }
+                : { ...promptBundle, round, replan: replanPrompt },
             ),
             system: contract.description,
             model: contract.model,

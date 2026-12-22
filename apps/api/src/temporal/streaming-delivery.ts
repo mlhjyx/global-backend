@@ -5,7 +5,7 @@ import { inactiveRegisteredCompany } from '../discovery/streaming/qualification-
 import { buyerRoleStatus } from '../discovery/buyer-role-scope';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
-import { verifiedBuyerProof } from '../discovery/buyer-verification';
+import { verifiedBuyerProof, verifiedBuyerProofFor } from '../discovery/buyer-verification';
 import { isDiscoveryDeliveryTarget, type DiscoveryDeliveryTarget } from '../discovery/delivery-target';
 import { streamingWorkAllowed } from '../discovery/discovery-stop';
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
@@ -139,7 +139,7 @@ async function eligibleBuyers(tx: Tx, scope: Scope, companyIds: string[], runCre
           (decision && decision.action !== 'accept') || reasons.buyerRunId !== runId ||
           (reasons.buyerRepresentative !== undefined && (representative.runId !== runId ||
             representative.companyId !== id || representative.duplicate !== false)) ||
-          !verifiedBuyerProof(proof) || !await buyerSourcesAllowed(tx, proof, company.domain)) continue;
+          !verifiedBuyerProofFor(proof, icp.companyAttributes) || !await buyerSourcesAllowed(tx, proof, company.domain)) continue;
       // A new verification of the same buyer is not a continuation of the frozen evidence.
       const role = buyerRoleStatus(icp.companyAttributes, { workspaceId, icpId, companyId: id, domain: company.domain }, reasons);
       if (role && (role !== 'matched' || record(reasons.buyerRoleEvidence).sourceUrl !== proof.url ||

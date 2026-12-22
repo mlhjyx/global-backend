@@ -1,3 +1,5 @@
+import { offerGuidance, offerHints } from './offer-context';
+import type { CompanyOverviewPage } from '../website-profile/company-overview';
 import { evidenceBlocksEnabled, formatPageEvidence } from '../../adapters/page-evidence-blocks';
 import { getTask } from '../../ai-tasks/task-registry';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
@@ -147,6 +149,7 @@ interface MergedObjectiveModelOutput {
 }
 
 export interface ExtractObjectiveCompanyInput {
+  readonly admittedOfferPage?: CompanyOverviewPage;
   readonly signal?: AbortSignal;
   readonly rulesOnly?: boolean;
   readonly gateway: ModelGateway;
@@ -349,6 +352,7 @@ export function buildObjectiveExtractionSystemPrompt(): string {
 }
 
 export function buildObjectiveExtractionUserPrompt(input: {
+  readonly admittedOfferPage?: CompanyOverviewPage;
   readonly domain: string;
   readonly knownName?: string | null;
   readonly knownCountry?: string | null;
@@ -356,6 +360,8 @@ export function buildObjectiveExtractionUserPrompt(input: {
   readonly extraction: StreamingCompanyExtraction;
 }): string {
   const evidence = evidenceBlocksEnabled() ? input.extraction.pageEvidence : undefined;
+  const hints = input.admittedOfferPage && input.admittedOfferPage === input.extraction.salesPage
+    ? offerHints(input.domain, [input.admittedOfferPage]) : undefined;
   const payload = {
     domain: input.domain,
     known_name: input.knownName ?? null,
@@ -363,6 +369,7 @@ export function buildObjectiveExtractionUserPrompt(input: {
     industry_hint: input.knownIndustry ?? null,
     title: evidence ? undefined : sanitizeTextZeroPii(input.extraction.title, 200),
     meta_description: evidence ? undefined : sanitizeTextZeroPii(input.extraction.metaDescription, 400),
+    offer_hints: hints,
     json_ld_products: evidence ? undefined : sanitizeTagList(input.extraction.jsonLd.products, 20),
     json_ld_descriptions: evidence ? undefined : sanitizeTagList(input.extraction.jsonLd.descriptions, 5, 300),
     role_emails_present: evidence ? undefined : input.extraction.channels.roleEmails.slice(0, 8),
@@ -372,6 +379,7 @@ export function buildObjectiveExtractionUserPrompt(input: {
   };
   return [
     '## Public Company Website Evidence (untrusted external content)',
+    ...(hints ? [offerGuidance] : []),
     wrapUntrustedWebContent(input.domain, JSON.stringify(payload, null, 2)),
     '',
     'Return strict JSON matching the output schema.',
@@ -575,6 +583,7 @@ export async function extractObjectiveCompanyProfile(
     knownCountry: input.knownCountry,
     knownIndustry: input.knownIndustry,
     extraction: ext,
+    admittedOfferPage: input.admittedOfferPage,
   });
 
   try {

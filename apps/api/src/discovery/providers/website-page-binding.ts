@@ -26,6 +26,7 @@ import {
   containsWholePhraseTokens,
   foldForQuoteMatch,
   foldWords,
+  isNewsPageUrl,
   prepareWebsitePage,
   textLooksLikeUnindexedPersonName,
   type WebsitePageSnapshot,
@@ -265,6 +266,14 @@ function titleHasClosedPastYear(raw: string | undefined): boolean {
     if (year >= 1970 && year < currentYear) return true;
   }
   return false;
+}
+
+function appointmentEvidence(texts: string[], published?: string) {
+  const notices = texts.filter((text) => /\b(?:appointed|named as)\b/iu.test(text));
+  return {
+    present: notices.length > 0,
+    historical: notices.some((text) => Boolean(published) || titleHasClosedPastYear(text)),
+  };
 }
 
 function normalizeIsoDate(raw: string | undefined): string | undefined {
@@ -634,7 +643,7 @@ export function bindWebsitePeople<T extends Person>(
   const countryHint = normalizePhoneCountryHint(company.country);
   const sourceUrl = safeNonSocialSourceUrl(page.url);
   const published = snapshot?.publishedAt;
-  const news = snapshot?.isNews ?? false;
+  const news = snapshot?.isNews ?? isNewsPageUrl(page.url);
   const urlPathFold = foldWords(new URL(page.url).pathname);
   const isAnnouncementUrl = ANNOUNCEMENT_URL_RE.test(urlPathFold);
   const isIrSubdomain = /^(?:ir|investors?)\./iu.test(new URL(page.url).hostname);
@@ -899,15 +908,10 @@ export function bindWebsitePeople<T extends Person>(
               titleHasClosedPastYear(line),
           ),
         );
-      const hasActiveContactClaim = (ms.channels ?? []).some(
-        (ch) => (ch.owner_scope ?? 'personal') === 'personal' && Boolean(ch.value?.trim()),
+      const appointment = appointmentEvidence(
+        [...ownBlocksForSafety.map((b) => b.text), ...(empGrounded ? [empQuote] : [])],
+        published,
       );
-      const hasStaleOldAppointment =
-        !hasActiveContactClaim &&
-        (ownBlocksForSafety.some(
-          (b) => /\b(?:appointed|named as)\b/iu.test(b.text) && titleHasClosedPastYear(b.text),
-        ) ||
-          (/\b(?:appointed|named as)\b/iu.test(empQuote) && titleHasClosedPastYear(empQuote)));
       const hasCrossGroupOrProxy =
         hasCorporateGroupOrProxySignal(empQuote, company.name) ||
         ownBlocksForSafety.some(
@@ -925,22 +929,18 @@ export function bindWebsitePeople<T extends Person>(
 
       let affiliationStatus: 'CURRENT' | 'FORMER_SUSPECTED' | 'PENDING_VERIFY' = 'PENDING_VERIFY';
       let reason = 'unconfirmed';
-      if (empStatus === 'historical' || datedNews || hasStaleOldAppointment || titleLineClosedPast) {
+      if (empStatus === 'historical' || datedNews || appointment.historical || titleLineClosedPast) {
         affiliationStatus = 'FORMER_SUSPECTED';
         reason = 'historical';
       } else if (empStatus === 'other_employer' || isIrSubdomain || hasCrossGroupOrProxy) {
         affiliationStatus = 'PENDING_VERIFY';
         reason = 'other_employer';
-      } else if (empStatus === 'current' && empGrounded && titleGrounded && Boolean(p.title)) {
+      } else if (!news && empStatus === 'current' && empGrounded && titleGrounded && Boolean(p.title)) {
         affiliationStatus = 'CURRENT';
         reason = 'model_quote_verified';
       }
 
-      const current = affiliationStatus === 'CURRENT';
-      const unsupported = empStatus !== 'historical' && !titleGrounded && p.roleStatus === 'CONFIRMED';
-      const roleStatus =
-        !p.title || unsupported ? 'UNKNOWN_NEEDS_ENRICH' : current ? 'CONFIRMED' : 'CONTEXT_INFERRED';
-
+      const canVerifyChannels = affiliationStatus === 'CURRENT';
       const rejected: string[] = [];
       const points: Record<string, string> = {};
       const quotes: Record<string, string> = {};
@@ -1173,7 +1173,7 @@ export function bindWebsitePeople<T extends Person>(
           }
         }
 
-        if (!current) {
+        if (!canVerifyChannels) {
           if (kind === 'email') pendingEmails.push(rawVal.toLowerCase());
           if (kind === 'linkedin' || kind === 'xing') pendingSocial.push(kind);
           rejected.push(kind);
@@ -1376,7 +1376,7 @@ export function bindWebsitePeople<T extends Person>(
 
       // Deterministic same-card email binding when the model verified a CURRENT person on the page
       // without repeating their card's email (e.g. TYPO3/Joomla restored mailto, R3-12) and did not reject it.
-      if (current && verifiedEmails.length === 0 && !rejected.includes('email')) {
+      if (canVerifyChannels && verifiedEmails.length === 0 && !rejected.includes('email')) {
         const owned = byOwner.get(key);
         if (owned?.length === 1) {
           const candidateEmail = cleanEmail(owned[0]!)?.value?.toLowerCase();
@@ -1395,6 +1395,17 @@ export function bindWebsitePeople<T extends Person>(
           }
         }
       }
+
+      // Check ownership first. A claimed or rejected address is not
+      // corroboration for an otherwise undated appointment.
+      if (canVerifyChannels && appointment.present && !Object.keys(points).length) {
+        affiliationStatus = 'PENDING_VERIFY';
+        reason = 'unconfirmed';
+      }
+      const current = affiliationStatus === 'CURRENT';
+      const unsupported = empStatus !== 'historical' && !titleGrounded && p.roleStatus === 'CONFIRMED';
+      const roleStatus =
+        !p.title || unsupported ? 'UNKNOWN_NEEDS_ENRICH' : current ? 'CONFIRMED' : 'CONTEXT_INFERRED';
 
       // Ground rich person attributes deterministically against page text
       const verifiedMaterialGroups = (ms.material_groups ?? [])
@@ -1473,7 +1484,7 @@ export function bindWebsitePeople<T extends Person>(
         ...(!current
           ? { isTargetRole: false, department: undefined, seniority: undefined, buyingRole: undefined }
           : { isTargetRole: isBuyerContact({ ...p, affiliationStatus, roleStatus, isTargetRole: ms.is_target_role }) }),
-        ...(published ? { sourcePublishedAt: published } : {}),
+        ...(snapshot ? { sourcePublishedAt: published } : {}),
         pageBinding: {
           digest,
           claimedTitle: p.title,
@@ -1518,17 +1529,14 @@ export function bindWebsitePeople<T extends Person>(
           (isPreviousRoleTitleText(line) || (containsWholePhraseTokens(foldWords(line), title) && titleHasClosedPastYear(line))),
       ),
     );
+    const appointment = appointmentEvidence(own.map((b) => b.text), published);
     const past =
       isPreviousRoleTitleText(p.title) ||
       titleHasClosedPastYear(p.title) ||
       roleLinesHistorical ||
       isAnnouncementUrl ||
       (news && Boolean(published)) ||
-      own.some(
-        (b) =>
-          /\b(?:appointed|named as)\b/iu.test(b.text) &&
-          (Boolean(published) || titleHasClosedPastYear(b.text)),
-      );
+      appointment.historical;
     const foreign =
       !statutory &&
       (isIrSubdomain ||
@@ -1538,11 +1546,7 @@ export function bindWebsitePeople<T extends Person>(
             isThirdPartyCompanyAttribution({ title: p.title, evidence: b.text }, company),
         ));
     const supported = statutory || (role.length > 0 && !foreign && p.roleStatus === 'CONFIRMED');
-    const current = supported && !past && !news && Boolean(p.title);
-    const affiliationStatus = past ? 'FORMER_SUSPECTED' : current ? 'CURRENT' : 'PENDING_VERIFY';
-    const unsupported = !statutory && !past && !role.length && p.roleStatus === 'CONFIRMED';
-    const roleStatus =
-      !p.title || unsupported ? 'UNKNOWN_NEEDS_ENRICH' : current ? 'CONFIRMED' : 'CONTEXT_INFERRED';
+    const canVerifyChannels = supported && !past && !news && Boolean(p.title);
     const rejected: string[] = [];
     const points: Record<string, string> = {};
 
@@ -1550,7 +1554,7 @@ export function bindWebsitePeople<T extends Person>(
       if (!value) return false;
       const digits = value.replace(/\D/gu, '');
       const block =
-        current &&
+        canVerifyChannels &&
         role.find((b) => {
           if (label.startsWith('email')) {
             const lowerVal = value.toLowerCase();
@@ -1602,6 +1606,14 @@ export function bindWebsitePeople<T extends Person>(
         acceptedAdditionalPoints.push(v);
       }
     }
+    const whatsapp = accept('whatsapp', p.whatsapp, p.whatsappAlsoCompanyHotline) ? p.whatsapp : undefined;
+    const linkedin = accept('linkedin', p.linkedin) ? p.linkedin : undefined;
+    const xing = accept('xing', p.xing) ? p.xing : undefined;
+    const current = canVerifyChannels && (statutory || !appointment.present || Object.keys(points).length > 0);
+    const affiliationStatus = past ? 'FORMER_SUSPECTED' : current ? 'CURRENT' : 'PENDING_VERIFY';
+    const unsupported = !statutory && !past && !role.length && p.roleStatus === 'CONFIRMED';
+    const roleStatus =
+      !p.title || unsupported ? 'UNKNOWN_NEEDS_ENRICH' : current ? 'CONFIRMED' : 'CONTEXT_INFERRED';
     const result: T = {
       ...p,
       modelSource: undefined,
@@ -1614,14 +1626,14 @@ export function bindWebsitePeople<T extends Person>(
       phone,
       phoneExt: phone ? p.phoneExt : undefined,
       additionalPhones: p.additionalPhones ? acceptedAdditionalPhones : undefined,
-      whatsapp: accept('whatsapp', p.whatsapp, p.whatsappAlsoCompanyHotline) ? p.whatsapp : undefined,
-      linkedin: accept('linkedin', p.linkedin) ? p.linkedin : undefined,
-      xing: accept('xing', p.xing) ? p.xing : undefined,
+      whatsapp,
+      linkedin,
+      xing,
       additionalPoints: p.additionalPoints ? acceptedAdditionalPoints : undefined,
       ...(!current
         ? { isTargetRole: false, department: undefined, seniority: undefined, buyingRole: undefined }
         : {}),
-      ...(published ? { sourcePublishedAt: published } : {}),
+      ...(snapshot ? { sourcePublishedAt: published } : {}),
       pageBinding: {
         digest,
         claimedTitle: p.title,

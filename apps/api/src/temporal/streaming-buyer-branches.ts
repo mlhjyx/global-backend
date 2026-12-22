@@ -1,3 +1,4 @@
+import { verifiedBuyerProofFor } from '../discovery/buyer-verification';
 import { normalizeCountryValue } from '../discovery/company-normalization';
 import { normalizeCompanyName } from '../discovery/identity';
 import type { Prisma } from '@prisma/client';
@@ -148,7 +149,7 @@ interface BuyerSelection {
 type CurrentEvidence = Record<string, unknown> & { companyId: string; verdict: string };
 
 async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  pending: CurrentEvidence, includeWeak: boolean, recheck: boolean) {
+  pending: CurrentEvidence, includeWeak: boolean, recheck: boolean, companyAttributes: unknown) {
   if (pending.verdict !== 'match' && !(includeWeak && pending.verdict === 'weak')) return;
   const jobs = await tx.discoveryCompanyJob.findMany({
     where: { workspaceId, runId, verdictDeep: { in: includeWeak ? ['match', 'weak'] : ['match'] },
@@ -163,6 +164,13 @@ async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string,
     payload: { path: ['stage'], equals: 'l1_extract_fit' } }, orderBy: { seq: 'asc' }, select: { payload: true } });
   const evidence = new Map(events.map(({ payload }) => [record(payload).companyId, record(payload)]));
   if (!recheck) evidence.set(pending.companyId, pending);
+  // A historical job can outlive the evidence that justified its verdict.
+  // Adjust only this selection view, never the original event or a frozen seat.
+  for (const job of jobs) {
+    const prior = evidence.get(job.canonicalCompanyId);
+    if (job.verdictDeep === 'match' && (prior?.verdict !== 'match' ||
+        !verifiedBuyerProofFor(prior.buyerVerification, companyAttributes))) job.verdictDeep = 'weak';
+  }
   const buyers: Buyer[] = companies.flatMap(company => {
     const e = evidence.get(company.id);
     if (!e) return [];
@@ -193,8 +201,9 @@ async function loadBuyerGroup(tx: Prisma.TransactionClient, workspaceId: string,
 /** Caller owns the run and current job. No event may be appended until all group writes finish. */
 export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
   icpId: string, pending: CurrentEvidence, includeWeak: boolean, writeFit: (() => Promise<void>) | undefined,
+  companyAttributes: unknown,
 ): Promise<BuyerSelection | undefined> {
-  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak, !writeFit);
+  const group = await loadBuyerGroup(tx, workspaceId, runId, pending, includeWeak, !writeFit, companyAttributes);
   if (!group) {
     await writeFit?.();
     return;

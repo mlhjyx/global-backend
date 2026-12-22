@@ -1,3 +1,7 @@
+import { evidenceBlocksEnabled } from '../../adapters/page-evidence-blocks';
+import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
+import { verifiedBuyerProofFor } from '../buyer-verification';
+import { fitRequirements } from './fit-product-requirements';
 import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
@@ -7,10 +11,10 @@ import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { companyWebsiteSource, extractCompanyWebsiteOverview, type CompanyOverviewPage } from '../website-profile/company-overview';
-import { salesPageHash } from '../../shared-facts/website-sales-evidence';
+import { currentSalesObservation, salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { scrubModelInputText } from './objective-company-extractor';
-import { directProductTerms, hasProductTerm, productTerms, readProductIntent } from '../product-intent';
-import { channelWeak, supportsTargetSale } from './buyer-qualification';
+import { directProductTerms, hasProductTerm, normalizeProductSearchText, productTerms, readProductIntent } from '../product-intent';
+import { channelWeak, dependentSupply, supportsTargetSale } from './buyer-qualification';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import {
@@ -42,12 +46,55 @@ export interface SalesSearchOutcome {
   verifiedShop?: true;
 }
 
+const canonicalExcerpt = (text: string) => text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+
+// A page's full text remains the original for locating and hashing. The
+// reader and every citation path share the same permitted sales excerpt.
+export function salesExcerpt(page: CompanyOverviewPage): string {
+  const blocks = evidenceBlocksEnabled() ? page.pageEvidence?.blocks : undefined;
+  const source = blocks ? [...new Set(blocks.filter(({ kind }) => kind === 'product' || kind === 'distribution')
+    .map(({ text }) => text))].join('\n') : page.text;
+  return scrubPiiKeepingTaxIds(source).normalize('NFKC').split(/[\r\n]+/u)
+    .map(canonicalExcerpt).filter(Boolean).join('\n').slice(0, 8_000);
+}
+
+export function citationOnPage(page: CompanyOverviewPage) {
+  if (!currentSalesObservation(page.fetchedAt)) return () => false;
+  const original = canonicalExcerpt(page.text);
+  const admitted = canonicalExcerpt(salesExcerpt(page));
+  const hash = salesPageHash(page.text);
+  return (item: TenantSalesEvidence) => {
+    if (item.url !== page.url || item.observedAt !== page.fetchedAt || item.pageHash !== hash) return false;
+    const present = (value: string) => {
+      const text = canonicalExcerpt(value);
+      return !!text && original.includes(text) && admitted.includes(text);
+    };
+    return present(item.quote) && (!item.catalogueCategory || present(item.catalogueCategory.definition));
+  };
+}
+
+// Keep provenance from a separate approved source, but never let an
+// earlier quotation override a capture of the same URL. Prepare each
+// current page at most once regardless of how many quotes refer to it.
+export function admittedCitations(citations: readonly FitCitation[], pages: readonly CompanyOverviewPage[] = []) {
+  const checks = new Map<string, ReturnType<typeof citationOnPage>>();
+  return citations.filter(citation => {
+    const page = pages.find(item => item.url === citation.url);
+    if (!page) return true;
+    const check = checks.get(page.url) ?? citationOnPage(page);
+    checks.set(page.url, check);
+    return check(citation);
+  });
+}
+
 export function salesVocabulary(p: ObjectiveCompanyProfile): string[] {
   return [...p.partnerBrands, ...p.productTags, ...(p.legalName ? [p.legalName] : [])];
 }
 
 export function fitProductTerms(icp: FitV3IcpContext): readonly string[] {
-  return buildSharedPoolRecallQueryFromIcp(icp, 1).productTags ?? [];
+  const tags = buildSharedPoolRecallQueryFromIcp(icp, 1).productTags ?? [];
+  const targets = fitRequirements(icp.companyAttributes).flatMap(row => [row.targetCategory, ...row.acceptableAlternatives]);
+  return targets.length ? [...new Set([...targets, ...tags])] : tags;
 }
 
 /** An approved product phrase can include a specification absent from a genuine reseller's catalogue. */
@@ -88,10 +135,30 @@ export function hasDistributorCatalogue(
   terms: readonly string[],
   verifiedOrigins?: readonly string[],
 ): boolean {
-  const official = pages.filter(page => companyWebsiteSource(page.url, domain, verifiedOrigins));
-  return official.some(page => DEALER_DECLARATION.test(page.text)) &&
-    official.some(page => CATALOGUE_PATH.test(new URL(page.url).pathname) &&
-      hasProductTerm(page.text, terms) && CATALOGUE_ACTION.test(page.text));
+  const originals = pages.filter(page => companyWebsiteSource(page.url, domain, verifiedOrigins));
+  const official = originals.map(page => ({ ...page, text: salesExcerpt(page) }));
+  if (!official.some(page => DEALER_DECLARATION.test(page.text))) return false;
+  const catalogues = official.filter(page => CATALOGUE_PATH.test(new URL(page.url).pathname) &&
+    CATALOGUE_ACTION.test(page.text));
+  // A listing and its supply conditions may use different inflections
+  // or a shorter family phrase. A generic listing cannot disambiguate a
+  // restricted subtype. Do not infer a relationship from a shared noun.
+  const normalized = new Set(terms.map(normalizeProductSearchText).filter(Boolean));
+  // hasProductTerm already matches plural text from the singular, but not vice versa.
+  const phrases = [...normalized].filter(term => !term.endsWith('s') || !normalized.has(term.slice(0, -1)));
+  return phrases.some(term => {
+    if (!catalogues.some(page => hasProductTerm(page.text, [term]))) return false;
+    const related = phrases.filter(other => hasProductTerm(term, [other]) || hasProductTerm(other, [term]));
+    // Resolve overlapping names inside a clause. Never alter the page
+    // before locating its subjects, predicates and supply conditions.
+    const siblings = phrases.filter(other => !related.includes(other) && hasProductTerm(other, related));
+    const patterns = siblings.map(other => new RegExp(
+      String.raw`(?<![\p{L}\p{N}\p{M}])` + other.replaceAll(' ', String.raw`[^\p{L}\p{N}\p{M}.!?;]+`) +
+      String.raw`s?(?![\p{L}\p{N}\p{M}])`, 'giu'));
+    return !originals.some(page => dependentSupply(page.text, related, clause =>
+      patterns.reduce((parts, pattern) => parts.flatMap(part => part.split(pattern)), [clause])
+        .some(part => hasProductTerm(part, related))));
+  });
 }
 
 /** Same-tenant model input only. Retain the whole sourced statement, including qualifiers and negation. */
@@ -162,7 +229,8 @@ export function tenantSalesStatements(
     const verified = extractCompanyWebsiteOverview({ description: quote }, verificationPage);
     return verified?.description ? [{ url: page.url, quote: verified.description, pageHash, observedAt: page.fetchedAt }] : [];
   });
-  return [...new Map([...cards, ...prose].map(item => [item.quote, item])).values()].slice(0, 3);
+  return [...new Map([...cards, ...prose].map(item => [item.quote, item])).values()]
+    .filter(citationOnPage(page)).slice(0, 3);
 }
 
 export function enforceFitProductSubtype(
@@ -172,6 +240,16 @@ export function enforceFitProductSubtype(
   pages: readonly (CompanyOverviewPage | undefined)[],
 ): FitV3Result {
   if (result.verdict !== 'match') return result;
+  if (fitRequirements(icp.companyAttributes).length) {
+    // L0 only supplies a lead. A current, product-bound website proof may
+    // confirm a user-approved alternative without matching the seller SKU.
+    const proof = result.buyerProof;
+    const current = domain && verifiedBuyerProofFor(proof, icp.companyAttributes) &&
+      [proof, ...(proof.support ? [proof.support] : [])].every(ref =>
+        companyWebsiteSource(ref.url, domain) && pages.some(page => page?.url === ref.url &&
+          page.fetchedAt === ref.observedAt && salesPageHash(page.text) === ref.pageHash));
+    return current ? result : channelWeak(result, '需用本轮官网原件核对已选商品及其必要条件。');
+  }
   const terms = directProductTerms(readProductIntent(icp.companyAttributes));
   const confirmed = domain && terms.length > 0 && pages.some(page => page &&
     tenantSalesStatements(page, domain, terms).some(statement =>
@@ -272,7 +350,7 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
   const confirm = (page: CompanyOverviewPage, domain: string, verifiedShop?: true) => {
     const originsForDomain = domain === p.domain ? verifiedOriginsOpt : undefined;
     const evidence = relevantSalesEvidence(
-      captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags, originsForDomain),
+      captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags, originsForDomain).filter(citationOnPage(page)),
       terms,
     );
     const tenantEvidence = tenantSalesStatements(page, domain, terms, originsForDomain)

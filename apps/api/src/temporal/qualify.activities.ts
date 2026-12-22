@@ -1,5 +1,8 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { scoringBuyerRoleStatus } from '../discovery/buyer-role-scope';
+import { verifiedBuyerProofFor } from '../discovery/buyer-verification';
+import { buyerRunId } from '../discovery/delivery-binding';
+import { readProductRequirements } from '../icp/product-requirements';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
@@ -300,7 +303,7 @@ export function createQualifyActivities(deps: {
       const attempt = companyId ? undefined : scoringAttempt(args);
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
-      const { icpForScoring, discoveryRunId, fromJobs, icpAttributes } = await deps.prisma.withWorkspace(
+      const { icpForScoring, discoveryRunId, fromJobs, icpAttributes, requiresSpecification } = await deps.prisma.withWorkspace(
         args.workspaceId,
         async (tx) => {
           const icp = args.discoveryRunId
@@ -324,6 +327,7 @@ export function createQualifyActivities(deps: {
           const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
           return {
             icpAttributes: icpAttrs,
+            requiresSpecification: readProductRequirements(icpAttrs).length > 0,
             icpForScoring: {
               rules: icp.rules.map(
                 (r): RuleLike => ({
@@ -503,7 +507,15 @@ export function createQualifyActivities(deps: {
             if (existing === null && (companyId || eliminatedCompanyIds.has(c.id))) continue;
             if (target?.marker && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
                 !Array.isArray(existing.scoreDetail) && existing.scoreDetail[target.marker] === args.discoveryRunId) continue;
-            const authoritativeFit = (existing?.fitVerdict ?? null) as 'match' | 'weak' | 'mismatch' | null;
+            // A non-streaming rejudge has no new product evidence. Its match
+            // cannot promote the lead or enqueue an independent contact lookup.
+            const reasons = existing?.fitReasons;
+            const boundToRun = reasons && typeof reasons === 'object' && !Array.isArray(reasons) &&
+              (Object.hasOwn(reasons, 'buyerRunId') || Object.hasOwn(reasons, 'buyerVerification'));
+            const unverified = (requiresSpecification || boundToRun) && existing?.fitVerdict === 'match' &&
+              (!buyerRunId(reasons) || !reasons || typeof reasons !== 'object' || Array.isArray(reasons) ||
+                !verifiedBuyerProofFor(reasons.buyerVerification, icpAttributes));
+            const authoritativeFit = (unverified ? 'weak' : existing?.fitVerdict ?? null) as 'match' | 'weak' | 'mismatch' | null;
 
             // 第五门：这次命中且未被人工清 → sanctionsHold（queue 强制 sanctions_hold）。这次没有命中时，
             // 与 accept 同一条规则：库里的命中未被清白就 hold（storedScreeningBlocks），否则不 hold。

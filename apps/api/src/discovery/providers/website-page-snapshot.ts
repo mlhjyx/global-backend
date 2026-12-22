@@ -1,3 +1,4 @@
+import { isISO8601 } from 'class-validator';
 import { createHash } from 'node:crypto';
 import { parseHTML } from 'linkedom';
 import { cleanEmail } from '../../acquisition/clean';
@@ -575,6 +576,61 @@ function snapshotCacheKey(url: string, effectiveDomain: string | undefined, boun
   return `${url}|${effectiveDomain ?? ''}|${bounded.length}|${fullHash}`;
 }
 
+export function isNewsPageUrl(url: string): boolean {
+  const path = URL.parse(url, 'https://example.invalid')?.pathname;
+  return Boolean(path && /\/(news|press|blog|aktuelles|presse)(?:\/|$)/iu.test(path));
+}
+
+// A calendar day refers to the publisher's local date. Compare two full
+// timestamps as instants, but never shift a date-only claim through UTC.
+function consistentPageDate(nodes: Element[]): string | undefined {
+  let day: string | undefined;
+  let instant: string | undefined;
+  const localDays = new Set<string>();
+  for (const node of nodes) {
+    const raw = node.getAttribute(node.tagName === 'TIME' ? 'datetime' : 'content')?.trim();
+    if (!raw) continue;
+    if (raw.length > 40 || !isISO8601(raw, { strict: true, strictSeparator: true })) return undefined;
+    const parsed = parseSourcePublishedAt(raw)?.toISOString();
+    if (!parsed) return undefined;
+    if (raw.includes('T')) {
+      if (!/(?:Z|[+-]\d\d:?\d\d)$/u.test(raw) || (instant && instant !== parsed)) return undefined;
+      instant = parsed;
+      localDays.add(raw.slice(0, 10));
+    } else {
+      if (day && day !== raw) return undefined;
+      day = raw;
+    }
+  }
+  if (!instant) return parseSourcePublishedAt(day)?.toISOString();
+  return !day || localDays.has(day) ? instant : undefined;
+}
+
+const SECONDARY_CONTENT = 'template,noscript,aside,nav,footer';
+
+function pageDates(doc: Document) {
+  // A generic <time> can be a tender deadline. Accept explicitly named
+  // page metadata or a unique article, never a nested product or event.
+  const articles = Array.from(doc.querySelectorAll('article')).filter((el) => !el.closest(SECONDARY_CONTENT));
+  const article = articles.length === 1 ? articles[0] : undefined;
+  const scope = article?.closest('[itemscope],[itemtype]');
+  const type = scope?.getAttribute('itemtype')?.trim();
+  const articleScope = !type || /^https?:\/\/schema\.org\/(?:\w*Article|BlogPosting|WebPage|PressRelease|Report)$/u.test(type);
+  function read(property: 'datePublished' | 'dateModified', headers: string) {
+    const nodes = Array.from(doc.querySelectorAll(headers));
+    if (article && articleScope) {
+      for (const el of article.querySelectorAll(`time[itemprop~="${property}"][datetime],meta[itemprop~="${property}"][content]`)) {
+        if (!el.closest(SECONDARY_CONTENT) && el.closest('[itemscope],[itemtype]') === scope) nodes.push(el);
+      }
+    }
+    return consistentPageDate(nodes);
+  }
+  return {
+    publishedAt: read('datePublished', 'head meta[property="article:published_time"][content],head meta[itemprop~="datePublished"][content]'),
+    updatedAt: read('dateModified', 'head meta[property="article:modified_time"][content],head meta[property="og:updated_time"][content],head meta[itemprop~="dateModified"][content]'),
+  };
+}
+
 export function prepareWebsitePage(html: string, url: string, companyDomain?: string): WebsitePageSnapshot {
   const bounded = (html ?? '').slice(0, SNAPSHOT_MAX_HTML_CHARS).replace(/[ \t]{128,}/gu, ' ');
   const effectiveDomain = resolveSnapshotDomain(url, companyDomain);
@@ -590,18 +646,9 @@ export function prepareWebsitePage(html: string, url: string, companyDomain?: st
   const { document: rawDoc } = parseHTML(bounded.trim() ? bounded : '<html><body></body></html>');
   const doc = rawDoc as unknown as Document;
 
-  const pubMeta =
-    doc.querySelector('meta[property="article:published_time"],meta[itemprop="datePublished"]')?.getAttribute('content') ??
-    doc.querySelector('article time[datetime]')?.getAttribute('datetime') ??
-    undefined;
-  const modMeta =
-    doc.querySelector('meta[property="article:modified_time"],meta[itemprop="dateModified"],meta[property="og:updated_time"]')?.getAttribute('content') ??
-    undefined;
-  const publishedAt = parseSourcePublishedAt(pubMeta)?.toISOString();
-  const updatedAt = parseSourcePublishedAt(modMeta)?.toISOString() ?? (modMeta?.trim() || undefined);
-  const isNews =
-    Boolean(doc.querySelector('[itemtype$="NewsArticle"]')) ||
-    /\/(news|press|blog|aktuelles|presse)\//iu.test(url);
+  const { publishedAt, updatedAt } = pageDates(doc);
+  const isNews = isNewsPageUrl(url) || Array.from(doc.querySelectorAll('[itemtype$="NewsArticle"]'))
+    .some((node) => !node.closest(SECONDARY_CONTENT));
 
   const jsonLdPeople = extractJsonLdPeople(doc);
 

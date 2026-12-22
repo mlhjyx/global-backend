@@ -1,3 +1,5 @@
+import { checkAgainstSchema } from '../../model-gateway/schema-validate';
+import { restrictedSaleQuote } from './buyer-qualification';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { hasProductTerm } from '../product-intent';
 import type { BUYER_ROLES } from '../buyer-verification';
@@ -24,6 +26,7 @@ export type TransactionReview = {
   reason: 'verified' | 'missing_source' | 'model_uncertain' | 'evidence_unbound' |
     'unsupported_exclusion' | 'conflicting_evidence' | 'excluded' | 'missing_support';
   claims: Claim[];
+  saleContext?: SaleContext;
 };
 
 // Role extraction is advisory. Its only input to the audit trail is the
@@ -34,7 +37,7 @@ const ROLE_ACTION: Record<TransactionRole, RegExp> = {
   principal: /\b(?:hire[ds]?|instruct(?:ed|s)?|commission(?:ed|s)?|appoint(?:ed|s)?)\b|委托|委託|依頼/iu,
   purchaser: /\b(?:buy|buys|bought|purchas\w+|procur\w+|sourc\w+|order(?:s|ed)?)\b|采购|代购|购入|発注|仕入|調達/iu,
   user: /\b(?:use[ds]?|using|integrat\w+|install\w*|process\w*|consum\w+|incorporat\w+)\b|使用|加工|装配|采用|組み込/iu,
-  seller: /\b(?:sell\w*|sold|supply|supplies|distribut\w+|stock\w*|offer\w*|vend\w+|forni\w+|verkauf\w*)\b|经销|批发|销售|供货|販売|卸し/iu,
+  seller: /\b(?:(?:re)?sell(?:s|ing)?|(?:re)?sold|supply|supplies|distribut\w+|offer\w*|vend\w+|forni\w+|verkauf\w*)\b|经销|批发|销售|供货|販売|卸し/iu,
 };
 
 function wholeSpan(text: string, value: string): boolean {
@@ -52,11 +55,97 @@ function canonical(value: unknown) {
   return typeof value === 'string' ? value.normalize('NFKC').replace(/\s+/gu, ' ').trim() : '';
 }
 
+const SALE_DISPOSITIONS = ['independent_resale', 'internal_use', 'agency_only', 'bundled_only', 'other_party', 'unknown'] as const;
+type SaleContext = { state: 'unlocated' } | {
+  state: 'located'; disposition: typeof SALE_DISPOSITIONS[number];
+  sourceHash: string; pageHash: string; quoteHash: string;
+};
+
+// A disposition can challenge the selected sale, never establish one. Keep
+// only a reference to the exact transaction already located on this page.
+export function locateSaleContext(raw: unknown, source: Source | undefined,
+  relationship: string, phrase: string): SaleContext {
+  const missing = { state: 'unlocated' } as const;
+  if (!source || !raw || typeof raw !== 'object' || !checkAgainstSchema(transactionFields.sale_context, raw).valid) return missing;
+  const row = raw as Record<string, unknown>;
+  const disposition = SALE_DISPOSITIONS.find(d => d === row.disposition);
+  const quote = canonical(row.quote);
+  const antecedent = canonical(row.antecedent);
+  // Recover the actual separator from the already canonicalized source.
+  // A sentence boundary need not insert whitespace, notably in CJK.
+  const start = relationship.indexOf(antecedent);
+  const after = start + antecedent.length;
+  const join = antecedent && relationship[after] === ' ' ? ' ' : '';
+  const span = antecedent + join + quote;
+  if (!disposition || typeof row.antecedent !== 'string' || !quote || span.length > 360 ||
+      !usableEvidenceLength(quote) || !wholeSpan(antecedent || quote, phrase) || span === phrase ||
+      !relationship.includes(span) || relationship.indexOf(phrase) !== relationship.lastIndexOf(phrase) ||
+      relationship.indexOf(span) !== relationship.lastIndexOf(span)) return missing;
+  return { state: 'located', disposition, pageHash: source.originalHash, quoteHash: salesPageHash(span),
+    sourceHash: salesPageHash(JSON.stringify([source.url, source.fetchedAt])) };
+}
+
+// These fields are optional for older answers. When supplied, constrain
+// their shape before interpreting them or retaining any evidence digests.
+export const transactionFields = {
+  transaction_claims: { type: 'array', maxItems: 5, items: {
+    type: 'object', additionalProperties: false, required: ['role', 'party', 'action', 'item', 'quote'],
+    properties: {
+      role: { type: 'string', enum: TRANSACTION_ROLES },
+      party: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 100 },
+      action: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 80 },
+      item: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 160 },
+      quote: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 360 },
+    },
+  } },
+  sale_context: { anyOf: [{ type: 'null' }, {
+    type: 'object', additionalProperties: false, required: ['antecedent', 'quote', 'disposition'],
+    properties: {
+      antecedent: { type: 'string', pattern: '^$|\\S', maxLength: 360 },
+      quote: { type: 'string', minLength: 1, pattern: '\\S', maxLength: 360 },
+      disposition: { type: 'string', enum: SALE_DISPOSITIONS },
+    },
+  }] },
+};
+
+// Preserve the output instructions without turning a malformed optional
+// observation into a second model call. Validate before any local use.
+// A supplied invalid context remains unlocated and blocks verification.
+export const transactionHints = {
+  transaction_claims: { description: JSON.stringify(transactionFields.transaction_claims) },
+  sale_context: { description: JSON.stringify(transactionFields.sale_context) },
+};
+
+// Optional FIT annotations are not part of the six core decision fields.
+// Keep only bounded excerpts from the admitted evidence. Retain a non-null
+// invalid marker for an unusable context: deleting it would clear the veto.
+export function filterFitAnnotations(data: unknown, pages: readonly Source[]): unknown {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  const out = { ...data } as Record<string, unknown>;
+  const onPage = (span: string) => !!span && pages.some(page => canonical(page.text).includes(span));
+  if (out.sale_context != null) {
+    const context = out.sale_context;
+    const relationship = canonical(out.relationship_quote);
+    const source = pages.find(page => relationship && canonical(page.text).includes(relationship));
+    const located = locateSaleContext(context, source, relationship, canonical(out.product_phrase));
+    if (located.state === 'unlocated') out.sale_context = false;
+  }
+  if (out.transaction_claims !== undefined) {
+    const claims = out.transaction_claims;
+    out.transaction_claims = !Array.isArray(claims) || claims.length > 5 ? [] : claims.filter(row => {
+      if (!checkAgainstSchema(transactionFields.transaction_claims.items, row).valid) return false;
+      const quote = canonical(row.quote);
+      return onPage(quote) && [row.party, row.action, row.item].every(value => wholeSpan(quote, canonical(value)));
+    });
+  }
+  return out;
+}
+
 export function locateTransactionClaims(raw: unknown, pages: readonly Source[],
   originals: readonly { url: string; text: string; fetchedAt?: string | null }[], terms: readonly string[]): Claim[] {
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw) || raw.length > 5 || !checkAgainstSchema(transactionFields.transaction_claims, raw).valid) return [];
   const result: Claim[] = [];
-  for (const row of raw.slice(0, 5)) {
+  for (const row of raw) {
     if (!row || typeof row !== 'object') continue;
     const role = TRANSACTION_ROLES.find(value => value === row.role);
     if (!role) continue;
@@ -96,6 +185,8 @@ export function sameStockOffer(input: {
   const offerSku = stockCode(tradeQuote);
   if (!entrySku || entrySku.id !== offerSku?.id || !productQuote.includes(phrase)) return false;
   const code = entrySku.label;
+  if (restrictedSaleQuote(tradePage, tradeQuote, [offerSku.label]) ||
+      restrictedSaleQuote(productPage, productQuote, [code, ...terms])) return false;
   const product = buyerStatement(productPage, productQuote, phrase, basis, companyName);
   const trade = buyerStatement(tradePage, tradeQuote, offerSku.label, basis, companyName);
   if (!product || !trade || !currentBusinessClause(product) || !currentBusinessClause(trade)) return false;

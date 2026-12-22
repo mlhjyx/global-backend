@@ -1,4 +1,5 @@
-import { buyerVerificationFor } from '../discovery/buyer-verification';
+import { hasOfferContext, offerHints } from '../discovery/streaming/offer-context';
+import { buyerVerificationFor, verifiedBuyerProofFor } from '../discovery/buyer-verification';
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { checkL1Policy } from './l1-policy-read';
 import { observationDomain, observeAcquisitionCall, recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
@@ -32,7 +33,7 @@ import type { ExecutionBroker } from '../tools/tool-contract';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../adapters/searxng';
 import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
-import { recordL1DomainLookup } from './streaming-l1-outcome';
+import { fitForBuyerDelivery, recordL1DomainLookup } from './streaming-l1-outcome';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { streamingWorkAllowed } from '../discovery/discovery-stop';
@@ -367,6 +368,7 @@ export interface MicroBatchActivityDeps {
 }
 
 interface PreparedCompanyForFit {
+  readonly profileForWriteback: ObjectiveCompanyProfile;
   readonly candidateDomain?: string;
   readonly objectiveModel?: ObjectiveExtractionOutcome['modelSource'];
   readonly stages: L1Stages;
@@ -504,7 +506,14 @@ async function extractSingleCompanyForMicroBatch(params: {
         ? candidatePage
         : undefined;
 
+    const possibleOffer = extraction?.salesPage;
+    const admittedOfferPage = !resolved.sharedObjectiveProfile && possibleOffer && !resolved.evidenceLimit &&
+      resolved.domainResolutionSource !== 'conflict' && hasOfferContext(possibleOffer) &&
+      await deps.prisma.withWorkspace(workspaceId, tx => companyWebsiteMatchAllowed(tx, possibleOffer.url)) &&
+      offerHints(effectiveDomain ?? null, [possibleOffer])
+      ? possibleOffer : undefined;
     const objectiveInput = {
+      admittedOfferPage,
       gateway: deps.gateway, runtimeTelemetry: deps.runtimeTelemetry, workspaceId, runId,
       companyId: company.id, domain: effectiveDomain ?? `${company.id}.unknown`,
       knownName: company.name, knownCountry: company.country, knownIndustry: company.industry,
@@ -512,6 +521,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       cooldownFlagged: resolved.cooldownFlagged, retryAfterDays: resolved.cooldownRetryAfterDays,
     };
     let objectiveProfile = resolved.sharedObjectiveProfile;
+    let usedOfferContext = false;
     let objectiveModel: ObjectiveExtractionOutcome['modelSource'];
     if (!objectiveProfile) {
       const outcome = await stages.run('extract', (signal) =>
@@ -521,6 +531,7 @@ async function extractSingleCompanyForMicroBatch(params: {
           stages.retries.extract++;
           return extractObjectiveCompanyProfile({ ...objectiveInput, rulesOnly: true });
         });
+      usedOfferContext = !!admittedOfferPage && outcome.source === 'merged_llm';
       objectiveProfile = outcome.profile;
       objectiveModel = outcome.modelSource;
     }
@@ -582,7 +593,13 @@ async function extractSingleCompanyForMicroBatch(params: {
         overviewPage,
       },
     };
+    // Keep offer-assisted classification for this investigation only. Do not
+    // promote potentially echoed claims to tenant or shared company facts.
+    const profileForWriteback = usedOfferContext
+      ? (await extractObjectiveCompanyProfile({ ...objectiveInput, admittedOfferPage: undefined, rulesOnly: true })).profile
+      : objectiveProfile;
     const prepared: PreparedCompanyForFit = {
+      profileForWriteback,
       candidateDomain,
       company, isImportedBuyer, effectiveDomain, extraction, overviewPage, stages,
       sharedFactHit: resolved.sharedFactHit, sharedWebsiteFact: resolved.sharedWebsiteFact,
@@ -594,7 +611,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       onWritebackReady({
         authorize: authorizeExternalAction,
         companyId: prepared.company.id,
-        profile: observedCountry ? { ...objectiveProfile, country: observedCountry } : objectiveProfile,
+        profile: observedCountry ? { ...profileForWriteback, country: observedCountry } : profileForWriteback,
         extraction: prepared.extraction,
         isImportedBuyer: prepared.isImportedBuyer,
         companyAttributes: isPlainRecord(prepared.company.attributes)
@@ -673,8 +690,13 @@ export async function processStreamingL1MicroBatchHelper(
     for (const { payload } of completed) {
       if (!isPlainRecord(payload) || payload.stage !== 'l1_extract_fit' || typeof payload.companyId !== 'string' ||
         typeof payload.score !== 'number' || !['match', 'weak', 'mismatch'].includes(String(payload.verdict))) continue;
+      // Reuse completion to avoid a second external request, but never
+      // revive a sale under outdated relationship or product rules.
+      const staleMatch = payload.verdict === 'match' &&
+        (!icp || !verifiedBuyerProofFor(payload.buyerVerification, icp.companyAttributes));
       previous.set(payload.companyId, {
-        companyId: payload.companyId, verdict: payload.verdict as StreamingL1CompanyResult['verdict'], score: payload.score,
+        companyId: payload.companyId, verdict: staleMatch ? 'weak' : payload.verdict as StreamingL1CompanyResult['verdict'],
+        score: staleMatch ? Math.min(74, payload.score) : payload.score,
         fetchMethod: payload.fetchMethod === 'raw_http' || payload.fetchMethod === 'crawl4ai' ? payload.fetchMethod : 'skipped',
         sharedFactHit: payload.sharedFactHit === true, cooldownFlagged: payload.cooldownFlagged === true,
         pdfSkipped: payload.pdfSkipped === true, usedWwwRetry: payload.usedWwwRetry === true,
@@ -702,7 +724,7 @@ export async function processStreamingL1MicroBatchHelper(
         });
         if (!reset.count) continue;
         const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
-          { companyId: canonicalCompanyId, verdict: prior.verdict }, !!icp && targetsDistributors(icp), undefined);
+          { companyId: canonicalCompanyId, verdict: prior.verdict }, !!icp && targetsDistributors(icp), undefined, icp.companyAttributes);
         if (selection) changes.push(...selection.events);
       }
       // Keep lead locks ahead of the event sequence lock, as in normal writeback.
@@ -809,7 +831,7 @@ export async function processStreamingL1MicroBatchHelper(
       companyId: prep.company.id, domain: prep.effectiveDomain ?? null };
     const buyerRoleEvidence = collectBuyerRoleEvidence(icpAttrs, binding, prep.candidate);
     const role = buyerRoleStatus(icpAttrs, binding, { buyerRunId: args.runId, buyerRoleEvidence });
-    const judged = item.result;
+    const judged = fitForBuyerDelivery(item.result, icpAttrs);
     const fit = reconcileBuyerReview(judged.verdict === 'match' && role && (role !== 'matched' || !buyerRoleEvidence ||
         buyerRoleEvidence.sourceUrl !== judged.buyerProof?.url || buyerRoleEvidence.pageHash !== judged.buyerProof?.pageHash)
       ? { ...judged, verdict: 'weak' as const, score: Math.min(74, judged.score),
@@ -872,8 +894,8 @@ export async function processStreamingL1MicroBatchHelper(
       if (extraction && extraction.pagesFetched.length > 0) {
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
           shared: prep.sharedWebsiteFact,
-          fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
-          objectiveProfile: !prep.sharedFactHit ? prep.candidate.profile : undefined,
+          fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.profileForWriteback, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
+          objectiveProfile: !prep.sharedFactHit ? prep.profileForWriteback : undefined,
         });
       }
       const buyerSource = fit.evidenceAudit?.buyerSource;
@@ -920,7 +942,7 @@ export async function processStreamingL1MicroBatchHelper(
         usedCrawl4aiFallback: extraction?.usedCrawl4aiFallback ?? false,
         evidenceBasis: prep.candidate.evidenceLimit ?? (prep.sharedFactHit ? 'shared_facts' : 'website'),
         buyerDomain: prep.effectiveDomain,
-        tradeRole: prep.candidate.profile.tradeRole,
+        tradeRole: prep.profileForWriteback.tradeRole,
         distributorIcp,
         fitSource: item.source,
         icpVersionHash: item.icpVersionHash, factVersionHash: item.factVersionHash,
@@ -963,7 +985,7 @@ export async function processStreamingL1MicroBatchHelper(
         ...fit.fitReasons, buyerRunId: args.runId, buyerVerification: buyerVerificationFor(fit), ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
       };
       const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
-        companyDone, distributorIcp, () => upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons }));
+        companyDone, distributorIcp, () => upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, { ...fit, fitReasons }), icpAttrs);
       // The scoring transaction locks leads before taking the event sequence lock.
       // Keep the original event order, including when a better representative arrives.
       await appendRunEvent(tx as never, {

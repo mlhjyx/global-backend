@@ -4,7 +4,7 @@ import { isCommandUuid } from '../temporal/customer-command';
 import { createHash } from 'node:crypto';
 import { loadRunIcp, RunIcpUnavailable, runAllowsExternal } from './run-icp-snapshot';
 import { buyerRoleStatus } from './buyer-role-scope';
-import { type BuyerProof, verifiedBuyerProof } from './buyer-verification';
+import { type BuyerProof, verifiedBuyerProof, verifiedBuyerProofFor } from './buyer-verification';
 import { isDiscoveryDeliveryTarget, type DiscoveryDeliveryTarget } from './delivery-target';
 import { isDeepStrictEqual } from 'node:util';
 import { inactiveRegisteredCompany } from './streaming/qualification-evidence';
@@ -121,7 +121,10 @@ export function buyerRevision(proof: BuyerProof): string {
     // Preserve old locks byte for byte. New observations include the
     // activity, so an old form cannot accept a reclassified relationship.
     ...(proof.activity ? [proof.activity] : []),
+    ...(proof.relationshipVersion ? [proof.relationshipVersion] : []),
     ...(proof.support ? [proof.support.url, proof.support.pageHash, proof.support.quoteHash, proof.support.observedAt] : []),
+    ...(proof.specification ? [proof.specification.offeringId, proof.specification.requirementsHash,
+      proof.specification.attributeHashes] : []),
   ])).digest('hex');
 }
 
@@ -173,7 +176,7 @@ export async function lockedBuyerRevision(tx: Tx, scope: Scope, companyId: strin
     if (error instanceof RunIcpUnavailable) return null;
     throw error;
   });
-  if (!icp) return false;
+  if (!icp || !verifiedBuyerProofFor(proof, icp.companyAttributes)) return false;
   const role = buyerRoleStatus(icp.companyAttributes, { workspaceId, icpId, companyId, domain }, reasons);
   if (role && role !== 'matched') return false;
   return !!await tx.discoveryCompanyJob.findFirst({ where: { workspaceId, runId, canonicalCompanyId: companyId,
@@ -181,10 +184,11 @@ export async function lockedBuyerRevision(tx: Tx, scope: Scope, companyId: strin
 }
 
 // Commit the seat and the human decision together. A later higher score cannot displace it.
-export async function reserveBuyerSeat(tx: Tx, scope: Scope, companyId: string, domain: string | null, reasons: unknown) {
+export async function reserveBuyerSeat(tx: Tx, scope: Scope, companyId: string, domain: string | null, reasons: unknown,
+  companyAttributes: unknown) {
   const { workspaceId, icpId, runId } = scope;
   const proof = fields(reasons).buyerVerification;
-  if (buyerRunId(reasons) !== runId || !verifiedBuyerProof(proof) || !companyWebsiteSource(proof.url, domain) ||
+  if (buyerRunId(reasons) !== runId || !verifiedBuyerProofFor(proof, companyAttributes) || !companyWebsiteSource(proof.url, domain) ||
       !await currentBuyerAllowed(tx, workspaceId, companyId, domain, proof)) notEligible();
   const run = await tx.discoveryRun.findFirst({ where: { workspaceId, id: runId, icpId },
     select: { status: true, stats: true, phases: true } });

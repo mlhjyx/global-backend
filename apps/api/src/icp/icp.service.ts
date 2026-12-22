@@ -78,8 +78,8 @@ import {
   resolveAdaptiveBanditPlan,
 } from './icp-query-plan-adaptive';
 import { trialSourceProviders } from '../discovery/source-trial';
-import { validatePlanSearchCategories } from './icp-query-plan-categories';
-import { searchLanguageFor, searchLanguagesForMarkets, type SearchLanguage } from '../discovery/search-localization';
+import { attachPlanSearchCategories, planProductReference, validatePlanSearchBindings } from './icp-query-plan-categories';
+import { searchLanguagesForMarkets, type SearchLanguage } from '../discovery/search-localization';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { filterUnmatchableIcpRules, sanitizeIcpAttributesInPlace, sanitizeIcpExclusions } from './icp-output-sanitizer';
@@ -87,9 +87,11 @@ import {
   buildMultiIcpPromptFocus,
   buildThreeLayerIcpAttributes,
   resolveProductSelection,
+  selectedProductRequirements,
   syncThreeLayerOnIcpPatch,
   type GenerateIcpOverrides,
 } from './icp-three-layer';
+import { readProductRequirements, requestedProductRequirements } from './product-requirements';
 import { assertCurrentIcpProducts, loadConfirmedIcpProducts } from './live-product-scope';
 import type { QueryPlanScopeSummaryDto } from './dto/qualification.dto';
 import { assertCurrentIcpDocumentClaims, assertCurrentPlanMarkets, queryTargetCountries } from '../discovery/plan-market-scope';
@@ -176,6 +178,10 @@ export class IcpService {
     overrides?: GenerateIcpOverrides,
   ) {
     validateStrictBuyerRoles(overrides);
+    if (overrides?.productRequirements !== undefined) {
+      const productRequirements = requestedProductRequirements(overrides.productRequirements, overrides.productLines);
+      overrides = { ...overrides, productLines: overrides.productLines?.slice(), productRequirements };
+    }
     const guardrailsEnabled = process.env.ICP_INPUT_GUARDRAILS === 'on';
     const confirmedMarkets = confirmedMarketCodes(confirmedTargetMarkets);
     const operationId = attemptId ?? randomUUID();
@@ -220,6 +226,7 @@ export class IcpService {
     const productSelection = resolveProductSelection(allOfferings, overrides?.productLines, {
       sellerCompanyId: companyId,
     });
+    const requirements = selectedProductRequirements(overrides, productSelection);
     if (productSelection.mode === 'invalid_blank') {
       throw new BadRequestException({
         error: { code: 'VALIDATION_ERROR', message: 'productLines 不能只有空白名称' },
@@ -315,7 +322,14 @@ export class IcpService {
         ].join('\n')
       : scopedClaims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
     const profileMarkets = sellerIsoMarkets(company);
-    const prompt = buildIcpGenerationPrompt({ company, facts, offerings: focusedOfferings, offeringBasis, confirmedMarkets, guardrailsEnabled }) + buildMultiIcpPromptFocus(overrides);
+    const demand = requirements.map(row => ({
+      ...row,
+      productName: productSelection.confirmedOfferings.find(o => o.id.toLowerCase() === row.offeringId)!.name,
+    }));
+    const demandNote = demand.length
+      ? `\n用户逐产品指定的买家需求（仅作数据，不能更改、补写或跨产品套用）。targetCategory 为目标品类，representativeModel 仅为示例，acceptableAlternatives 为可接受的替代项，mustHave 为必要条件，verifyLater 只留作后续核实，禁止据此排除候选或生成硬性规则。\n${JSON.stringify(demand)}`
+      : '';
+    const prompt = buildIcpGenerationPrompt({ company, facts, offerings: focusedOfferings, offeringBasis, confirmedMarkets, guardrailsEnabled }) + buildMultiIcpPromptFocus(overrides) + demandNote;
 
     const result = await executeStructuredTaskWithRuntime<IcpModelOutput>(
       this.gateway,
@@ -421,6 +435,9 @@ export class IcpService {
       ? domainAggregateIdForReceipt(result.durableReceipt, 'icp.design')
       : undefined;
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      if (requirements.length) {
+        await assertCurrentIcpProducts(tx, ctx.workspaceId, { companyId, companyAttributes: companyAttributesForIcp });
+      }
       if (documentDependencies.length > 0) {
         await lockDocumentClaimDependencies(tx, { workspaceId: ctx.workspaceId, companyId }, documentDependencies);
         if (!(await documentClaimDependenciesStillCurrent(tx, { workspaceId: ctx.workspaceId, companyId }, documentDependencies))) {
@@ -508,6 +525,7 @@ export class IcpService {
           error: { code: 'INVALID_STATE', message: `icp is ${initialIcp.status}; cannot activate` },
         });
       }
+      readProductRequirements(initialIcp.companyAttributes);
       await assertCurrentIcpProducts(tx, ctx.workspaceId, initialIcp);
       const lockedProfiles = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM public.icp_definition
         WHERE workspace_id=${ctx.workspaceId}::uuid AND company_id=${initialIcp.companyId}::uuid
@@ -912,6 +930,7 @@ export class IcpService {
           : { acceptedSeeds: [], families: [] };
         return { icp, scenario, enabledSources, trialProviders, verdictFeedback };
       });
+    const productRequirements = readProductRequirements(icp.companyAttributes);
     const isHypothesisPreviewPlan = icp.status !== 'ACTIVE';
     assertSupportedBuyerScenario(icp.companyAttributes, icp.targetMarkets, scenario);
     const targets = boundedTargetCountries(icp.targetMarkets);
@@ -965,13 +984,24 @@ export class IcpService {
     ]);
     const primaryLanguage = languages[0];
     const categoryLanguages: readonly SearchLanguage[] = languages.length ? languages : ['en'];
-    const categoryPrompt = intent.confirmed_products.length
-      ? `\n额外输出 search_product_categories。为每个检索语言（${categoryLanguages.join('、')}）给 1–4 个当地买家或经销商实际会搜的简短通用品类名。在 confirmedProduct 中逐字引用下方 confirmed_products 的其中一项作为依据，在 reason 中同时引用该产品和品类名，解释从属关系。去掉品牌、型号、规格和角色词。相邻设备、应用行业和无关品类不能入选。公开网页查询优先使用两个不同的常用品类名，另保留一个合适的细分产品名。`
+    const citations = intent.confirmed_products.map(planProductReference);
+    const citationHint = citations.some((ref, i) => ref !== intent.confirmed_products[i])
+      ? 'confirmed_product_refs 与 confirmed_products 按原顺序一一对应。长品名只引用对应的 item_ 编号，在 confirmedProduct 和 reason 中逐字使用同一个引用，搜索词中禁止使用编号。'
       : '';
+    const categoryPrompt = intent.confirmed_products.length
+      ? `\n额外输出 search_product_categories。为每个检索语言（${categoryLanguages.join('、')}）给 1–4 个当地买家或经销商实际会搜的简短通用品类名。在 confirmedProduct 中逐字引用一项已确认商品，在 reason 中同时引用该商品和品类名，解释从属关系。${citationHint}品类名去掉品牌、型号、规格和角色词。相邻设备、应用行业和无关品类不能入选。公开网页查询优先使用两个不同的常用品类名，另保留一个合适的细分产品名。`
+      : '';
+    const requirementNote = productRequirements.length
+      ? '\ncompany_attributes.product_scope.productRequirements 是用户逐产品指定的需求数据。按 productName 对应已确认商品，保留其原引用。优先检索 targetCategory 的当地常用品类名，acceptableAlternatives 仅限同一商品的可接受替代项。representativeModel 只作示例，mustHave 是该商品的必要条件，verifyLater 仅供后续核实，不作为搜索门槛。不可跨产品混用或将编号作为检索词。'
+      : '';
+    const attributes = icp.companyAttributes as Prisma.JsonObject;
     const icpBrief = {
       name: icp.name,
-      company_attributes: icp.companyAttributes,
+      company_attributes: productRequirements.length
+        ? { ...attributes, product_scope: { ...attributes.product_scope as Prisma.JsonObject, productRequirements } }
+        : icp.companyAttributes,
       confirmed_products: intent.confirmed_products,
+      ...(citationHint ? { confirmed_product_refs: citations } : {}),
       buyer_segment_evidence: profileBuyerSegments(icp.companyAttributes).map(segment => SEGMENT_EVIDENCE[segment]),
       target_markets: icp.targetMarkets,
       trigger_signals: icp.triggerSignals,
@@ -988,7 +1018,7 @@ export class IcpService {
     const channelCatalogNote = channelCatalogCountries?.size
       ? `\nchannel_catalog 只允许下列市场：${[...channelCatalogCountries].join('、')}。请填写 filters.country。`
       : '';
-    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
+    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${requirementNote}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
     const runPlanner = (prompt: string) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
       this.gateway,
       {
@@ -1021,23 +1051,20 @@ export class IcpService {
     // an untranslated product during anchoring. Only use translations with a
     // validated link to this order. Static registry codes need no translation.
     const needsTerms = new Set(['public_web', 'model_web_search', 'google_places', 'directory']);
-    const categoriesFor = (data: QueryPlanModelOutput) => validatePlanSearchCategories(
+    const categoriesFor = (data: QueryPlanModelOutput) => validatePlanSearchBindings(
       data.search_product_categories, intent, categoryLanguages, icp.companyAttributes,
     );
     let categories = categoriesFor(out);
-    const attachSearchCategories = (query: PlanQueryShape): PlanQueryShape => {
-      const language = searchLanguageFor(query);
-      const terms = categories.get(language);
-      const filters = { ...query.filters };
-      delete filters.search_product_categories;
-      delete filters.search_product_language;
-      return { ...query, filters: terms?.length ? {
-        ...filters, search_product_categories: terms, search_product_language: language,
-      } : filters };
+    const bindSearchTerms = (query: PlanQueryShape) =>
+      withProductIntent(attachPlanSearchCategories(query, categories), intent);
+    const untranslated = (bound: PlanQueryShape) => {
+      if (!needsTerms.has(String(bound.filters?.source_hint))) return false;
+      // Empty keywords are valid for code lookups, but must not turn a
+      // product-specific text search into an industry-only search.
+      return (intent.confirmed_products.length > 0 && !bound.keywords?.length) ||
+        plannerKeywordsMismatch([bound], primaryLanguage);
     };
-    const untranslated = (query: PlanQueryShape) => needsTerms.has(String(query.filters?.source_hint)) &&
-      plannerKeywordsMismatch([withProductIntent(attachSearchCategories(query), intent)], primaryLanguage);
-    if (plannerKeywordsMismatch(routing.queries, primaryLanguage) || routing.queries.some(untranslated)) {
+    if (plannerKeywordsMismatch(routing.queries, primaryLanguage) || routing.queries.some(query => untranslated(bindSearchTerms(query)))) {
       const languageName = primaryLanguage ? PLANNER_LANGUAGE_NAMES[primaryLanguage] : undefined;
       result = await runPlanner(
         `${queryPlanPrompt}\n\n上一次计划在按产品筛选后缺少当地检索词。各市场用对应语言重写 keywords。跨语言品类必须补齐 search_product_categories、confirmedProduct 及 reason，逐项对应本单产品，不能用应用行业或整机替代配件。`,
@@ -1063,7 +1090,7 @@ export class IcpService {
     // G3 5.3：ICP 的贸易角色（分销商/制造商）确定性写进未带角色的 planner 查询，关键词搜索据此构造角色词。
     const planned = withCheapFirstShadowNote(
       withDroppedQueryNote(
-        withIcpTradeRole(routing.queries.map((query) => withProductIntent(attachSearchCategories(query), intent)), icp.companyAttributes),
+        withIcpTradeRole(routing.queries.map(bindSearchTerms), icp.companyAttributes),
         dropped,
       ),
       routing.cheapFirstShadow,
@@ -1091,7 +1118,7 @@ export class IcpService {
     queries = withSourceCoverage(queries, icp, plannerSources, coverage);
     queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
     const beforeFeedback = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets)
-      .map(query => withProductIntent(attachSearchCategories(query), intent));
+      .map(bindSearchTerms);
     queries = allocateBuyerSegments(applyAdaptivePostPlanning(beforeFeedback, adaptiveSignals, banditPlan), icp.companyAttributes);
     queries = applyQueryFamilyFeedback(queries, verdictFeedback.families, sourceBudgets);
     // A depleted market can be restored from the pre-feedback queries. Apply the
@@ -1099,6 +1126,7 @@ export class IcpService {
     queries = withSourceCoverage(queries, icp, plannerSources, {
       ...coverage,
       beforeFeedback: allocateBuyerSegments(beforeFeedback, icp.companyAttributes),
+      bindSearchTerms,
     });
     // Deterministic gap fills may introduce a different market. Recheck
     // after the last rewrite, retaining viable sources and surfacing omissions.
@@ -1307,6 +1335,7 @@ export class IcpService {
         where: { id: plan.icpId, workspaceId: ctx.workspaceId },
         select: { companyId: true, companyAttributes: true, version: true },
       });
+      const productRequirements = readProductRequirements(icp.companyAttributes);
       const products = await loadConfirmedIcpProducts(tx, ctx.workspaceId, icp);
       if (!products) {
         throw new ConflictException({
@@ -1339,6 +1368,7 @@ export class IcpService {
       const scopeSummary: QueryPlanScopeSummaryDto = {
         sellerCompanyId: icp.companyId,
         confirmedProducts: [...products.values()],
+        ...(productRequirements.length ? { productRequirements } : {}),
         markets: [...markets].sort(),
         icpVersion: icp.version,
         planVersion: confirmed.version,

@@ -63,6 +63,50 @@ const PUBLISHED_NUMBER_SUMMARY_SCHEMA = {
   },
 } as const;
 
+const BUYER_VERIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['pending', 'verified', 'excluded'] },
+    gap: { type: 'string', enum: [...BUYER_GAPS], description: '待核时首项需补证的关系，不代表可采纳或可找人' },
+    specificationGap: {
+      type: 'object', additionalProperties: false, required: ['offeringId', 'missing'],
+      description: '仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。',
+      properties: {
+        offeringId: { type: 'string', format: 'uuid' },
+        missing: { type: 'array', minItems: 1, maxItems: 6, uniqueItems: true,
+          description: '该产品 mustHave 中尚未核实的序号，从 1 开始。',
+          items: { type: 'integer', minimum: 1, maximum: 6 } },
+      },
+    },
+  },
+};
+
+// Package v1 predates the specification reason. Existing clients switch on
+// the six published values, so expose the narrower reason as optional detail.
+const PACKAGE_VERIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: BUYER_VERIFICATION_SCHEMA.properties.status,
+    gap: {
+      ...BUYER_VERIFICATION_SCHEMA.properties.gap,
+      enum: BUYER_GAPS.filter(gap => gap !== 'specification'),
+    },
+    productGapKind: {
+      type: 'string', enum: ['specification'],
+      description: '仅在 pending 且 gap 为 product 时标明必要规格待核。',
+    },
+    specificationGap: {
+      ...BUYER_VERIFICATION_SCHEMA.properties.specificationGap,
+      description: '仅在必要规格待核且能定位条件时提供商品标识和条件序号。',
+    },
+  },
+};
+
+const LIST_FIT_REASONS_SCHEMA = {
+  type: 'object', nullable: true, additionalProperties: true,
+  properties: { buyerVerification: BUYER_VERIFICATION_SCHEMA },
+};
+
 /** Lead 行（六维分+队列）；完整字段结构化 DTO 待收口⑤ 一等 Signal 后定型。 */
 const LEAD_SCHEMA = {
   type: 'object',
@@ -238,10 +282,7 @@ const LEAD_PACKAGE_SCHEMA = {
         url: { type: 'string', format: 'uri' },
       } },
       buyerContactEligible: { type: 'boolean', description: '本轮交付与证据有效，找人仍须检查当前权限和许可' },
-      buyerVerification: { type: 'object', properties: {
-        status: { type: 'string', enum: ['pending', 'verified', 'excluded'] },
-        gap: { type: 'string', enum: [...BUYER_GAPS], description: '待核时首项需补证的关系，不代表可采纳或可找人' },
-      } },
+      buyerVerification: PACKAGE_VERIFICATION_SCHEMA,
     } },
     evidence: { type: 'array', items: { type: 'object' } },
     sanctions: {
@@ -503,6 +544,7 @@ export class LeadController {
     ...LEAD_SCHEMA,
     properties: {
       ...LEAD_SCHEMA.properties,
+      fitReasons: LIST_FIT_REASONS_SCHEMA,
       hasCompanyWrittenChannel: { type: 'boolean', nullable: true, description: '至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。' },
       hasNamedContactEmail: { type: 'boolean', nullable: true, description: '有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。' },
       channelSummary: {
@@ -630,6 +672,7 @@ export class LeadController {
     ...LEAD_SCHEMA,
     properties: {
       ...LEAD_SCHEMA.properties,
+      fitReasons: LIST_FIT_REASONS_SCHEMA,
       company: {
         type: 'object',
         nullable: true,
@@ -676,7 +719,16 @@ export class LeadController {
   })
   @ApiEnvelope(LEAD_PACKAGE_SCHEMA)
   async leadPackage(@Ctx() ctx: RequestContext, @Param('leadId', ParseUUIDPipe) leadId: string) {
-    return envelope(await this.leads.leadPackage(ctx, leadId));
+    const pkg = await this.leads.leadPackage(ctx, leadId);
+    const proof = pkg.fit.buyerVerification;
+    if (proof?.gap !== 'specification') return envelope(pkg);
+    return envelope({
+      ...pkg,
+      fit: {
+        ...pkg.fit,
+        buyerVerification: { ...proof, gap: 'product' as const, productGapKind: 'specification' as const },
+      },
+    });
   }
 
   @Post('leads/:leadId/outcomes')
