@@ -1,4 +1,4 @@
-import { pendingBuyerGap, type BuyerGap, type VerifiedBuyerActivity } from '../discovery/buyer-verification';
+import { needsRelationshipReview, pendingBuyerGapFields, type BuyerGap, type VerifiedBuyerActivity } from '../discovery/buyer-verification';
 import { buyerDecisionRevision } from '../discovery/delivery-binding';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
 /**
@@ -202,7 +202,11 @@ export interface LeadPackage {
     readonly buyerSource?: LeadPackageInput['buyerSource'];
     readonly buyerRevision?: string;
     readonly buyerContactEligible?: boolean;
-    readonly buyerVerification?: { readonly status: 'pending' | 'verified' | 'excluded'; readonly gap?: BuyerGap };
+    readonly buyerVerification?: {
+      readonly status: 'pending' | 'verified' | 'excluded';
+      readonly gap?: BuyerGap;
+      readonly specificationGap?: { readonly offeringId: string; readonly missing: readonly number[] };
+    };
     readonly reason_codes: readonly string[];
     readonly reasons: readonly string[];
   };
@@ -421,8 +425,10 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const profile = record(attributes.website_profile);
   const scores = record(observedLeadScores(input.lead.scores, input.lead.scoreDetail));
   const fitReasons = record(input.lead.fitReasons);
-  const buyerGap = input.lead.fitVerdict === 'weak' ? pendingBuyerGap(fitReasons.buyerVerification) : undefined;
-  const unavailable = input.buyerEvidenceUnavailable === true ||
+  const gaps = pendingBuyerGapFields(input.lead.fitVerdict === 'weak' ? fitReasons.buyerVerification : undefined);
+  const staleRelationship = input.lead.fitVerdict === 'match' && needsRelationshipReview(fitReasons.buyerVerification);
+  const needsReview = staleRelationship || gaps.gap === 'relationship' || gaps.gap === 'specification';
+  const unavailable = staleRelationship || input.buyerEvidenceUnavailable === true ||
     (Object.hasOwn(fitReasons, 'buyerRunId') && input.lead.fitVerdict === 'match' && isLeadAcceptBlockedByFit(input.lead));
   // Streaming reasons are model explanations, not evidence of an order or
   // intent. Keep them in the audit record. The read model supplies the
@@ -504,7 +510,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
           .map((item) => Object.freeze({ ...item })),
       );
   const signals = collectLeadSignals(attributes, input.companySignals, input.company.name);
-  const icebreakerSuggestions = input.omitSocials
+  const icebreakerSuggestions = input.omitSocials || needsReview
     ? Object.freeze([])
     : buildSignalIcebreakers({
         companyName: input.company.name,
@@ -542,7 +548,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
             unverified_count: input.publishedNumberSummary.unverified_count,
           }),
     }),
-    suggested_contact_path: suggestedContactPath(input.contactPoints),
+    suggested_contact_path: needsReview ? null : suggestedContactPath(input.contactPoints),
     signals: Object.freeze(selectLeadSignals(signals)),
     icebreakerSuggestions,
     scores: Object.freeze({
@@ -556,16 +562,16 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
       total: finite(input.lead.totalScore),
     }),
     fit: Object.freeze({
-      verdict: text(input.lead.fitVerdict),
+      verdict: staleRelationship ? 'weak' : text(input.lead.fitVerdict),
       ...(!unavailable && input.buyerSource && input.lead.fitVerdict === 'match' ? { buyerSource: Object.freeze(input.buyerSource) } : {}),
       ...(streaming
         ? { buyerRevision: !unavailable && input.lead.fitVerdict === 'match' ? buyerDecisionRevision(fitReasons) : undefined,
           buyerContactEligible: !unavailable && input.lead.fitVerdict === 'match' && input.buyerContactEligible === true,
-          buyerVerification: Object.freeze({ ...(unavailable ? { gap: 'source' as const } : buyerGap ? { gap: buyerGap } : {}),
+          buyerVerification: Object.freeze({ ...(staleRelationship ? { gap: 'relationship' as const } : unavailable ? { gap: 'source' as const } : gaps),
           status: unavailable ? 'pending' as const : input.lead.fitVerdict === 'mismatch' ? 'excluded' as const
           : isLeadAcceptBlockedByFit(input.lead) ? 'pending' as const : 'verified' as const }) } : {}),
       reason_codes: deriveFitReasonCodes({
-        fitVerdict: input.lead.fitVerdict,
+        fitVerdict: staleRelationship ? 'weak' : input.lead.fitVerdict,
         queue: input.lead.queue,
         scores: input.lead.scores,
         scoreDetail: input.lead.scoreDetail,

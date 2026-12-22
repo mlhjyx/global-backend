@@ -508,7 +508,9 @@ export function resolveCompanyChannelOutreachMode(input: {
 }): ContactOutreachMode {
   const verification = normalizeUnifiedVerificationState(input.status);
   if (input.suppressed === true || verification === 'INVALID' || isPendingImageContact(input)) return 'BLOCKED';
-  if (input.subjectVerified === false) return 'PROFILE_VIEW_ONLY';
+  if (input.subjectVerified === false || (input.channel === 'whatsapp' && verification !== 'VALID')) {
+    return 'PROFILE_VIEW_ONLY';
+  }
   if (!isReachableCompanyChannelKind(input.channel)) return 'PROFILE_VIEW_ONLY';
   if (input.channel === 'email') {
     return verification === 'VALID' ? 'AUTO_EMAIL_ELIGIBLE' : 'MANUAL_DIRECT';
@@ -547,10 +549,12 @@ export function resolvePersonalPointOutreachMode(input: {
   return 'MANUAL_DIRECT';
 }
 
+export const WHATSAPP_MESSAGE_SHORTLINK_RE = /^https:\/\/wa\.me\/message\/[A-Za-z0-9_-]{4,128}$/u;
+
 function whatsappActionUrl(rawValue: string): string | null {
   const trimmed = rawValue.trim();
   if (!trimmed) return null;
-  if (/^https:\/\/wa\.me\/message\/[A-Za-z0-9_-]{4,128}$/u.test(trimmed)) {
+  if (WHATSAPP_MESSAGE_SHORTLINK_RE.test(trimmed)) {
     return trimmed;
   }
   const canonical = canonicalizeSuppressionValue('whatsapp', trimmed);
@@ -585,7 +589,7 @@ export function buildChannelActionHref(
     readonly outreachMode: ContactOutreachMode;
   },
 ): string | null {
-  if (opts.outreachMode === 'BLOCKED') return null;
+  if (opts.outreachMode === 'BLOCKED' || (channel === 'whatsapp' && opts.outreachMode === 'PROFILE_VIEW_ONLY')) return null;
   const value = rawValue.trim();
   if (!value) return null;
   switch (channel) {
@@ -639,7 +643,7 @@ export function buildChannelCopyValue(
     readonly outreachMode: ContactOutreachMode;
   },
 ): string | null {
-  if (opts.outreachMode === 'BLOCKED') return null;
+  if (opts.outreachMode === 'BLOCKED' || (channel === 'whatsapp' && opts.outreachMode === 'PROFILE_VIEW_ONLY')) return null;
   const value = rawValue.trim();
   if (!value) return null;
   switch (channel) {
@@ -926,6 +930,39 @@ export function mergeLegacyCompanyChannelFallbacks(
   return [...primaryChannels, ...fallbackByKey.values()];
 }
 
+// Only use legacy spellings to match restrictions. Never turn an alias
+// into a new action URL, or case-fold the case-sensitive business code.
+function whatsappReadKey(value: string): string {
+  const url = URL.parse(value.trim());
+  if (url && !url.username && !url.password && !url.port && /^https?:$/u.test(url.protocol) &&
+      /^(?:www\.)?(?:wa\.me|(?:(?:web|api)\.)?whatsapp\.com)$/u.test(url.hostname)) {
+    try {
+      const code = /^\/message\/([a-z0-9_-]{4,128})\/?$/iu.exec(decodeURIComponent(url.pathname))?.[1];
+      if (code) return companyChannelDedupeKey('whatsapp', 'https://wa.me/message/' + code);
+    } catch {
+      // A malformed path can only match its original stored value.
+    }
+  }
+  return companyChannelDedupeKey('whatsapp', value);
+}
+
+// Use one decision for channels and derived profiles. INVALID is a tombstone,
+// otherwise a verified primary record wins regardless of database row order.
+function selectWhatsAppRows(rows: readonly StoredCompanyContactChannel[]) {
+  const selected = new Map<string, StoredCompanyContactChannel>();
+  for (const row of rows) {
+    if (row.channel !== 'whatsapp') continue;
+    const key = whatsappReadKey(row.value);
+    const prior = selected.get(key);
+    if (row.status === 'VALID' && !WHATSAPP_MESSAGE_SHORTLINK_RE.test(row.value.trim())) continue;
+    if (!prior || row.status === 'INVALID' ||
+        (prior.status !== 'INVALID' && row.status === 'VALID' && row.subjectVerified !== false)) {
+      selected.set(key, row);
+    }
+  }
+  return new Set(selected.values());
+}
+
 /** 读时应用公司/域名级禁联过滤，并附加本空间 email/phone/whatsapp（含同号联动）禁联状态与交互字段。 */
 export function filterReachableCompanyChannels(
   channels: readonly StoredCompanyContactChannel[],
@@ -955,9 +992,11 @@ export function filterReachableCompanyChannels(
     company.webOrigins ?? readCompanyWebOrigins(company.attributes),
   );
   const verifiedOriginsOpt = verifiedOrigins.length ? verifiedOrigins : undefined;
+  const selectedWhatsApp = selectWhatsAppRows(channels);
   const seen = new Set<string>();
   const out: LeadPackageCompanyChannel[] = [];
   for (const row of channels) {
+    if (row.channel === 'whatsapp' && !selectedWhatsApp.has(row)) continue;
     if (!isCompanyContactChannelKind(row.channel) || row.status === 'INVALID') continue;
     if (onlyBlockedNumbers && !isNumberChannelKind(row.channel)) continue;
     const value = row.value.trim();
@@ -1083,9 +1122,11 @@ export function extractCompanySocialProfiles(
   const lookupSuppression = buildChannelSuppressionLookup(suppressions);
 
   const invalidKeys = new Set<string>();
+  const selectedWhatsApp = selectWhatsAppRows(companyChannels ?? []);
   for (const row of companyChannels ?? []) {
-    if (row.status !== 'INVALID' || !SOCIAL_PROFILE_CHANNELS.has(row.channel)) continue;
-    invalidKeys.add(companyChannelDedupeKey(row.channel, row.value));
+    if (row.status === 'INVALID' && SOCIAL_PROFILE_CHANNELS.has(row.channel)) {
+      invalidKeys.add(companyChannelDedupeKey(row.channel, row.value));
+    }
   }
   for (const pt of contactPoints) {
     if (pt.status !== 'INVALID') continue;
@@ -1138,9 +1179,10 @@ export function extractCompanySocialProfiles(
     if (!trimmed) continue;
     if (isPhoneNumberBearingChannelValue(row.channel, trimmed)) continue;
     if (row.channel === 'whatsapp') {
+      if (!selectedWhatsApp.has(row) || row.status !== 'VALID' || row.subjectVerified === false) continue;
       const url = whatsappActionUrl(trimmed);
       if (url && !isPhoneNumberBearingChannelValue('whatsapp', url)) {
-        pushProfile('whatsapp', url, 'company_channel', row.subjectVerified !== false, true);
+        pushProfile('whatsapp', url, 'company_channel', true, true);
       }
       continue;
     }
@@ -1158,8 +1200,10 @@ export function extractCompanySocialProfiles(
     const classified = classifyCompanyChannelUrlForBackfill(rawUrl, hint);
     if (!classified || !SOCIAL_PROFILE_CHANNELS.has(classified.channel)) return;
     if (isPhoneNumberBearingChannelValue(classified.channel, classified.value)) return;
-    const url =
-      classified.channel === 'whatsapp' ? whatsappActionUrl(classified.value) : classified.value;
+    // Legacy attributes have no verification state. Keep the pending
+    // company channel for review, never use its profile as corroboration.
+    if (classified.channel === 'whatsapp') return;
+    const url = classified.value;
     if (!url || !isHttpsUrl(url)) return;
     const platform = classifySocialPlatform(url);
     if (platform === 'other') return;
@@ -1180,13 +1224,6 @@ export function extractCompanySocialProfiles(
     if (streaming) {
       for (const url of stringList(streaming.socialLinks)) {
         pushLegacyUrl(url, 'attributes_social', true);
-      }
-      const streamingWa = normalizeLegacyWhatsappValue(streaming.publicWhatsapp);
-      if (streamingWa && !isPhoneNumberBearingChannelValue('whatsapp', streamingWa)) {
-        const waUrl = whatsappActionUrl(streamingWa);
-        if (waUrl && !isPhoneNumberBearingChannelValue('whatsapp', waUrl)) {
-          pushProfile('whatsapp', waUrl, 'attributes_social', true, false);
-        }
       }
     }
     const df = asObject(attrs.digital_footprint);

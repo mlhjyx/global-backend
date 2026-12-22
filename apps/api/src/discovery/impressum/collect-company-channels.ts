@@ -53,7 +53,6 @@ import {
   extractExplicitWhatsAppFromText,
   extractStructuredChannelsAndPeopleFromHtml,
   extractTextImHandles,
-  extractWhatsappFromUrl,
   hasExplicitCorporateMessagingLabel,
   hasPersonContextInLines,
   parsePhoneWithMetadata,
@@ -201,6 +200,7 @@ function isCompanyDomain(email: string, domain: string): boolean {
 function collectHtmlPageChannels(
   page: ImpressumPage,
   domain: string,
+  verifiedOrigins: readonly string[] | undefined,
   companyName: string | undefined,
   countryHint: string | undefined,
   precomputed: PageContactExtractionOutcome | undefined,
@@ -303,22 +303,8 @@ function collectHtmlPageChannels(
     return d.length >= 8 && pageExcludedE164s.has(`+${d}`);
   };
 
-  for (const waUrl of footer.whatsappUrls) {
-    const wa = extractWhatsappFromUrl(waUrl, countryHint);
-    if (
-      wa &&
-      !pageExcludedKeys.has(`whatsapp:${wa.toLowerCase()}`) &&
-      !pageExcludedKeys.has(wa.toLowerCase()) &&
-      !isExcludedDigits(wa)
-    ) {
-      pushExtendedChannel(page, 'whatsapp', wa, true, {
-        messagingSourceContext: 'document_footer',
-        labelStatus: 'icon_only',
-        pageLocation: 'document_footer',
-        attributionMethod: 'dom_explicit_label',
-      });
-    }
-  }
+  // WhatsApp is already collected below from the page extraction. A flat
+  // footer URL cannot establish who owns a link inside a partner card.
   for (const portalUrl of footer.vendorPortalUrls) {
     const sp = classifyCompanyChannelUrl(portalUrl, { hint: 'supplier_portal' });
     if (sp) pushExtendedChannel(page, 'supplier_portal', sp.value, true);
@@ -352,6 +338,7 @@ function collectHtmlPageChannels(
           pageUrl: page.url,
           companyName,
           companyDomain: domain,
+          verifiedOrigins,
           countryHint,
           sourceOrigin: 'own_website',
           pageKind:
@@ -929,6 +916,7 @@ export function collectCompanyChannelsAndPublishedNumbers(
     collectHtmlPageChannels(
       page,
       domain,
+      args.verifiedOrigins,
       args.companyName,
       phoneCountryHint,
       args.precomputedPageExtractions?.get(page.url),

@@ -68,6 +68,9 @@ import {
   decodeObfuscatedEmails,
 } from './email-deobfuscation';
 import { normalizeCompanyName } from './identity';
+import { isCompanyWebsiteEvidenceUrl } from '../adapters/same-site-redirect';
+import { isHomepageOrLocaleRootPath } from './web-origin/web-origin-contract';
+import { isStrictContactPageUrl, isStatutoryDisclosurePageUrl } from './impressum/find-legal-pages';
 import { cleanPersonName, looksLikeOrganizationName } from './providers/contact-extraction';
 import { isJunkContactCandidate, isPlaceholderContact } from './providers/contact-quality-filter';
 import { hasRoleEvidence } from './providers/social-role-lexicon';
@@ -255,6 +258,7 @@ export interface StructuredHtmlContactExtractionInput {
   readonly companyDomain?: string | null;
   readonly countryHint?: string | null;
   readonly sourceOrigin: ExtractorSourceOrigin;
+  readonly verifiedOrigins?: readonly string[];
   readonly pageKind?: 'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'directory' | 'other';
   /** 可选单页抽取耗时预算上限（毫秒，默认 3_000 ms）；超出即安全中止并返回空结果。 */
   readonly maxElapsedMs?: number;
@@ -279,6 +283,8 @@ export interface StructuredHtmlExtractionResult {
   /** 本页具备正面公司证据的全部官方 WhatsApp（含已加密分流至 `publishedNumbers` 的号码型热线，供模型核对器做 `alsoCompanyHotline` 与 R1 核验）。 */
   readonly companyWhitelistedWhatsapps?: readonly string[];
   readonly companySocialLinks: string[];
+  readonly companyJsonLdSocialLinks?: readonly string[];
+  readonly profileCoverage?: { readonly examined: number; readonly limitReached: boolean };
   readonly unverifiedCompanySocialLinks: string[];
   readonly supplierPortalUrls: string[];
   readonly formUrls: string[];
@@ -654,6 +660,27 @@ function hasDisallowedLowercaseOrAllCapsShape(text: string): boolean {
     }
   }
   return false;
+}
+
+const SOCIAL_LINK_CHANNELS: ReadonlySet<CompanyContactChannelKind> = new Set([
+  'linkedin',
+  'xing',
+  'telegram',
+  'line',
+  'zalo',
+  'kakao',
+  'instagram',
+  'facebook',
+  'x',
+  'tiktok',
+  'youtube',
+  'vk',
+]);
+
+function isPublicProfile(ch: Pick<StructuredCompanyChannel, 'channel' | 'value'>): boolean {
+  return (SOCIAL_LINK_CHANNELS.has(ch.channel) ||
+    (ch.channel === 'whatsapp' && ch.value.startsWith('https://wa.me/message/'))) &&
+    ch.value.startsWith('https://') && !isPhoneNumberBearingChannelValue(ch.channel, ch.value);
 }
 
 const AMBIGUOUS_COMPANY_SOCIAL_CHANNELS: ReadonlySet<CompanyContactChannelKind> = new Set([
@@ -2195,6 +2222,49 @@ const CARD_INTERNAL_FOOTER_CLASS_RE =
 const PERSON_OR_CARD_ANCESTOR_CLASS_RE =
   /(?:^|[\s_-])(?:team(?:[-_]?member|[-_]?card|[-_]?item|[-_]?grid)?|staff(?:[-_]?member|[-_]?card)?|member(?:[-_]?card|[-_]?item)?|person(?:[-_]?card)?|contact[-_]?person|ansprechpartner|employee|leader(?:ship)?|executive|director|vcard|h-card|bio[-_]?card|profile[-_]?card|sales[-_]?rep|account[-_]?manager|author|exhibitor[-_]?contact)(?:$|[\s_-])/iu;
 
+const FOREIGN_PROFILE_CONTAINER_RE = /(?:^|[\s_-])(?:partners?|suppliers?|sponsors?|vendors?|clients?|brands|brand[-_ ]?logos?|share|sharing|author|staff|team|person|credits?)(?:$|[\s_:-])/iu;
+const LOCAL_FOOTER_CONTAINERS = new Set([
+  'article', 'section', 'aside', 'nav', 'blockquote', 'figure', 'li', 'tr', 'td', 'dd', 'dl',
+]);
+
+const otherGroup = /^(?:our\s+)?(?:partners?|suppliers?|sponsors?|vendors?|clients?|brands?|credits?)\s*[:：]?$/iu;
+function hasThirdPartyLabel(el: Element): boolean {
+  if (otherGroup.test(el.getAttribute('aria-label')?.trim() ?? '')) return true;
+  const heading = el.previousElementSibling;
+  return !!heading && isHeadingTagName(heading.localName) &&
+    otherGroup.test(getNormTextBounded(heading, 100) ?? '');
+}
+
+function isLocalFooter(el: Element, cls: string, id: string): boolean {
+  return CARD_INTERNAL_FOOTER_CLASS_RE.test(cls) || FOREIGN_PROFILE_CONTAINER_RE.test(cls + ' ' + id) ||
+    hasThirdPartyLabel(el);
+}
+
+// A section footer describes that section. Apply the same scope to both
+// the indexed extractor and the standalone footer capture.
+function blocksDocumentFooter(el: Element, cls: string, id: string, itemTypeLower: string): boolean {
+  if (LOCAL_FOOTER_CONTAINERS.has(el.localName) || itemTypeLower.endsWith('/person') ||
+      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(cls) || PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(id) ||
+      hasThirdPartyLabel(el)) return true;
+  if (!cls && !id) return false;
+  const labels = (cls + ' ' + id).replace(/([a-z])([A-Z])/gu, '$1 $2');
+  if (!FOREIGN_PROFILE_CONTAINER_RE.test(labels)) return false;
+  // A layout can wrap the main landmark at arbitrary depth. Resolve the
+  // document's main ancestry once, even if it contains many nested wrappers.
+  const cache = getStandaloneDocCache(el);
+  if (!cache) return true;
+  if (!cache.mainAncestors) {
+    cache.mainAncestors = new Set<Element>();
+    const main = el.ownerDocument.querySelector('main:not([hidden]), [role="main" i]:not([hidden])');
+    if (main && !main.closest('[hidden], [aria-hidden="true" i], template')) {
+      for (let parent = main.parentElement; parent; parent = parent.parentElement) {
+        cache.mainAncestors.add(parent);
+      }
+    }
+  }
+  return !cache.mainAncestors.has(el);
+}
+
 /** 扩展人员职务/联系人称谓词表（供阶段二与人员卡「姓名+职位或角色」通用多语种判定，避免漏拦个人行与个人社媒卡）。 */
 const EXTENDED_PERSON_ROLE_RE =
   /(?<![\p{L}\p{N}_])(?:asesor(?:a)?|consultor(?:a)?|consultant|ejecutiv[oa](?:\s+de\s+[\p{L}]+)?|representante|vendedor(?:a)?|comercial\s+de\s+cuenta|encargad[oa]|jefe(?:\s+de)?|contador(?:\s+p[úu]blico)?|coordinador(?:a)?|coordinat(?:eur|rice)|direct(?:eur|rice)|diretor(?:a)?|secr[ée]taire|cadre\s+de\s+sant[ée]|psychomotricien(?:ne)?|ergoth[ée]rapeute|kin[ée]sith[ée]rapeute|psychologue|di[ée]t[ée]ticien(?:ne)?|infirmier(?:e)?|m[ée]decin|animateur|animatrice|supervisor(?:a)?|especialista|asistente|assistenz|teamleitung|ansprechpartnerin|sachbearbeiter(?:in)?|kaufmann|kauffrau|projektleiter(?:in)?|vertreter(?:in)?|mentor(?:a)?|coach|palestrante|professor(?:a)?|estrategista|engenheir[oa]|arquitet[oa]|advogad[oa]|m[ée]dic[oa]|psic[óo]log[oa]|fundador(?:a)?|s[óo]ci[oa]|gestor(?:a)?|l[íi]der|analista|treinador(?:a)?|instrutor(?:a)?|gerente|coordenador(?:a)?|speaker|trainer|founder|co-?founder|partner|counsel|associate|architect|designer|developer|scientist|researcher|doctor|physician|dentist|orthodontist|therapist|pharmacist|broker|realtor|agent|auditor|account\s*rep|sales\s*(?:advisor|specialist)|purchasing\s*(?:agent|specialist)|export\s*(?:director|specialist)|import\s*manager|business\s*development|country\s*manager|area\s*manager|procurement\s*specialist|principal|vice\s*principal|assistant\s*principal|superintendent|registrar|librarian|counselor|counsellor|teacher|instructor|lecturer|receptionist|secretary|nurse|engineer|technician|analyst|attorney|lawyer|accountant|head\s+of\s+[\p{L}]+|chief\s+[\p{L}]+\s+officer|dyrektor|prezes|kierownik|specjalista|handlowiec|w[łl]a[śs]ciciel|sorumlu(?:su)?|m[üu]d[üu]r(?:[üu])?|yetkili(?:si)?|консультант|директор|менеджер|руководитель|специалист|начальник|основатель|управляющий|gi[áa]m\s*đ[ốo]c|ph[óo]\s*gi[áa]m\s*đ[ốo]c|tr[ươ]ng\s*ph[òo]ng|nh[âa]n\s*vi[êe]n|chuy[êe]n\s*vi[êe]n|t[ư]?\s*v[ấa]n\s*vi[êe]n|ph[ụu]\s*tr[áa]ch)(?![\p{L}\p{N}_])|(?:联系人|负责人|采购经理|采购总监|采购主管|采购专员|销售经理|销售总监|销售主管|销售代表|业务经理|业务代表|外贸经理|总经理|副总经理|董事长|営業部長|営業担当|購買担当|代表取締役|取締役|部長|課長|係長|担当者?|매니저|팀장|실장|부장|과장|대표이사|담당자?|ผู้จัดการ|ผู้อำนวยการ|เจ้าหน้าที่|พนักงานขาย|หัวหน้าฝ่าย)/iu;
@@ -2940,6 +3010,8 @@ interface DomPerfIndex {
   readonly allAnchorsWithHref: Element[];
   readonly parsedAnchorUrls: Map<Element, URL>;
   readonly stage2LinkElements: Element[];
+  readonly personProfileElements: Element[];
+  readonly microdataUrls: Map<Element, Element[]>;
   readonly jsonLdScripts: Element[];
   readonly titleEl: Element | null;
   readonly bodyEl: Element | null;
@@ -2956,6 +3028,7 @@ interface DomPerfIndex {
 }
 
 interface StandaloneDocCache {
+  mainAncestors?: Set<Element>;
   readonly tableHeaderCache: Map<Element, TableHeaderInfo>;
   readonly faxSubtreeCache: Map<Element, boolean>;
   readonly docFooterCache: Map<Element, boolean>;
@@ -3409,6 +3482,8 @@ function buildDomPerfIndex(
   const allAnchorsWithHref: Element[] = [];
   const parsedAnchorUrls = new Map<Element, URL>();
   const stage2LinkElements: Element[] = [];
+  const personProfileElements: Element[] = [];
+  const microdataUrls = new Map<Element, Element[]>();
   const jsonLdScripts: Element[] = [];
   let titleEl: Element | null = null;
   let bodyEl: Element | null = null;
@@ -3421,6 +3496,8 @@ function buildDomPerfIndex(
     hasFooterBlocker: boolean;
     inDocFooter: boolean;
     inMicrodataOrg: boolean;
+    inPersonScope: boolean;
+    scope: Element | null;
     nearestTable: Element | null;
     colStart: number;
     insideSkipDomTag: boolean;
@@ -3438,6 +3515,8 @@ function buildDomPerfIndex(
       hasFooterBlocker: false,
       inDocFooter: false,
       inMicrodataOrg: false,
+      inPersonScope: false,
+      scope: null,
       nearestTable: null,
       colStart: 0,
       insideSkipDomTag: false,
@@ -3522,9 +3601,20 @@ function buildDomPerfIndex(
     const isDocFooter =
       !frame.hasFooterBlocker &&
       isFooterLike &&
-      !(cls !== '' && CARD_INTERNAL_FOOTER_CLASS_RE.test(cls));
+      !isLocalFooter(el, cls, id);
     const inDocFooter = frame.inDocFooter || isDocFooter;
 
+    const scope = el.hasAttribute('itemscope') ? el : frame.scope;
+    // A nested item owns its properties (e.g. a Person's worksFor Organization).
+    const inPersonScope = scope === el
+      ? /(?:^|[\s/])person(?:$|\s)/iu.test(itemTypeRaw)
+      : frame.inPersonScope;
+    if (inPersonScope && isStage2Link) personProfileElements.push(el);
+    if (scope && scope !== el && el.getAttribute('itemprop')?.split(/\s+/u).includes('url')) {
+      const properties = microdataUrls.get(scope) ?? [];
+      properties.push(el);
+      microdataUrls.set(scope, properties);
+    }
     let inMicrodataOrg = frame.inMicrodataOrg;
     const trimmedItemType = itemTypeRaw.trim();
     if (trimmedItemType) {
@@ -3541,18 +3631,7 @@ function buildDomPerfIndex(
       }
     }
 
-    const selfBlocksFooter =
-      tag === 'article' ||
-      tag === 'blockquote' ||
-      tag === 'figure' ||
-      tag === 'li' ||
-      tag === 'tr' ||
-      tag === 'td' ||
-      tag === 'dd' ||
-      tag === 'dl' ||
-      (cls !== '' && PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(cls)) ||
-      (id !== '' && PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(id)) ||
-      (itemTypeLower !== '' && itemTypeLower.endsWith('/person'));
+    const selfBlocksFooter = blocksDocumentFooter(el, cls, id, itemTypeLower);
     const childHasFooterBlocker =
       tag === 'body' || tag === 'html' ? false : frame.hasFooterBlocker || selfBlocksFooter;
 
@@ -3647,6 +3726,8 @@ function buildDomPerfIndex(
           hasFooterBlocker: childHasFooterBlocker,
           inDocFooter,
           inMicrodataOrg,
+          inPersonScope,
+          scope,
           nearestTable: childNearestTable,
           colStart: entry.colStart,
           insideSkipDomTag: nextInsideSkip,
@@ -3660,6 +3741,8 @@ function buildDomPerfIndex(
           hasFooterBlocker: childHasFooterBlocker,
           inDocFooter,
           inMicrodataOrg,
+          inPersonScope,
+          scope,
           nearestTable: childNearestTable,
           colStart: 0,
           insideSkipDomTag: nextInsideSkip,
@@ -3819,6 +3902,8 @@ function buildDomPerfIndex(
     allAnchorsWithHref,
     parsedAnchorUrls,
     stage2LinkElements,
+    personProfileElements,
+    microdataUrls,
     jsonLdScripts,
     titleEl,
     bodyEl,
@@ -3870,7 +3955,7 @@ export function isDocumentLevelFooterElement(el: Element): boolean {
     role === 'contentinfo' ||
     /(?:^|[\s_-])(?:site|page|main|global)[-_]?footer(?:$|[\s_-])/iu.test(cls) ||
     /^footer$/iu.test(id);
-  if (!isFooterLike || CARD_INTERNAL_FOOTER_CLASS_RE.test(cls)) {
+  if (!isFooterLike || isLocalFooter(el, cls, id)) {
     standalone?.docFooterCache.set(el, false);
     return false;
   }
@@ -3879,27 +3964,8 @@ export function isDocumentLevelFooterElement(el: Element): boolean {
   for (let anc = el.parentElement; anc; anc = anc.parentElement) {
     const aTag = anc.localName;
     if (aTag === 'body' || aTag === 'html') break;
-    if (
-      aTag === 'article' ||
-      aTag === 'blockquote' ||
-      aTag === 'figure' ||
-      aTag === 'li' ||
-      aTag === 'tr' ||
-      aTag === 'td' ||
-      aTag === 'dd' ||
-      aTag === 'dl'
-    ) {
-      result = false;
-      break;
-    }
-    const aCls = anc.getAttribute('class') ?? '';
-    const aId = anc.getAttribute('id') ?? '';
-    const aItemType = (anc.getAttribute('itemtype') ?? '').toLowerCase();
-    if (
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aCls) ||
-      PERSON_OR_CARD_ANCESTOR_CLASS_RE.test(aId) ||
-      aItemType.endsWith('/person')
-    ) {
+    if (blocksDocumentFooter(anc, anc.getAttribute('class') ?? '', anc.getAttribute('id') ?? '',
+        (anc.getAttribute('itemtype') ?? '').toLowerCase())) {
       result = false;
       break;
     }
@@ -5000,6 +5066,12 @@ function isTeamOrContactPageUrl(
   }
 }
 
+function asJsonLdRecords(value: unknown): Record<string, unknown>[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object' && !Array.isArray(entry),
+  );
+}
+
 function jsonLdTypes(node: Record<string, unknown>): string[] {
   const raw = node['@type'];
   if (typeof raw === 'string') return [raw.toLowerCase()];
@@ -5010,6 +5082,7 @@ function jsonLdTypes(node: Record<string, unknown>): string[] {
 }
 
 interface CollectedJsonLdGraph {
+  readonly rootEntities: ReadonlySet<Record<string, unknown>>;
   readonly allNodes: Record<string, unknown>[];
   readonly eligiblePersonNodes: Record<string, unknown>[];
   readonly orgAffiliatedPersonNodes: ReadonlySet<Record<string, unknown>>;
@@ -5024,6 +5097,7 @@ function collectJsonLdGraphFromDocument(
   precomputedScripts?: readonly Element[],
 ): CollectedJsonLdGraph {
   const allNodes: Record<string, unknown>[] = [];
+  const rootEntities = new Set<Record<string, unknown>>();
   const orgAffiliatedNodes = new Set<Record<string, unknown>>();
   const orgAffiliatedIds = new Set<string>();
   const authorReferencedNodes = new Set<Record<string, unknown>>();
@@ -5054,10 +5128,10 @@ function collectJsonLdGraphFromDocument(
     }
   };
 
-  const pushNode = (node: unknown, depth = 0) => {
+  const pushNode = (node: unknown, depth = 0, root = false) => {
     if (depth > 8 || !node || allNodes.length >= 250) return;
     if (Array.isArray(node)) {
-      for (const item of node) pushNode(item, depth + 1);
+      for (const item of node) pushNode(item, depth + 1, root);
       return;
     }
     if (typeof node !== 'object') return;
@@ -5065,12 +5139,13 @@ function collectJsonLdGraphFromDocument(
     visited.add(node);
     const rec = node as Record<string, unknown>;
     allNodes.push(rec);
+    if (root) rootEntities.add(rec);
 
     const types = jsonLdTypes(rec);
     const isOrgNode = types.some((t) => isJsonLdOrganizationType(t));
     const isContactPointNode = types.includes('contactpoint');
 
-    if (Array.isArray(rec['@graph'])) pushNode(rec['@graph'], depth + 1);
+    if (Array.isArray(rec['@graph'])) pushNode(rec['@graph'], depth + 1, root);
     for (const [k, v] of Object.entries(rec)) {
       if (!v || typeof v !== 'object') continue;
       const lowerKey = k.toLowerCase();
@@ -5104,7 +5179,7 @@ function collectJsonLdGraphFromDocument(
     const raw = script.textContent?.trim();
     if (!raw || raw.length > 250_000) continue;
     try {
-      pushNode(JSON.parse(raw));
+      pushNode(JSON.parse(raw), 0, true);
     } catch {
       // 忽略非法 JSON-LD
     }
@@ -5151,6 +5226,7 @@ function collectJsonLdGraphFromDocument(
 
   return {
     allNodes,
+    rootEntities,
     eligiblePersonNodes,
     orgAffiliatedPersonNodes,
     orgAndContactPointNodes,
@@ -7005,8 +7081,33 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     });
   };
 
-  const pushCompanyChannel = (ch: StructuredCompanyChannel) => {
-    if (companyChannels.length >= MAX_COMPANY_CHANNELS_PER_PAGE) return;
+  // The URL shape identifies the kind of profile. Check ownership before deduplication
+  // and the page cap, including callbacks from person cards.
+  const belongsToSite = (url: string) => isCompanyWebsiteEvidenceUrl(
+    url, input.companyDomain ?? input.pageUrl, { verifiedOrigins: input.verifiedOrigins },
+  );
+  const isSiteSource = belongsToSite(input.pageUrl);
+  if (input.sourceOrigin === 'own_website' && input.companyDomain && !isSiteSource) {
+    return emptyStructuredExtractionResult();
+  }
+  const declaredProfiles = new Set<string>();
+  const personalProfiles = new Set<string>();
+  let profileCount = 0;
+  let unverifiedImCount = 0;
+  const enforceMessagingWhitelist = input.enforceMessagingWhitelist !== false;
+  let profilesExamined = 0;
+  let profileLimitReached = false;
+  const pushCompanyChannel = (ch: StructuredCompanyChannel, evidence?: 'site' | 'json_ld') => {
+    // Text handles and URLs require the same owner. Numeric IM stays on
+    // the separate published-number path and never becomes a public profile.
+    const profile = isPublicProfile(ch) || (COMPANY_MESSAGING_CHANNEL_KINDS.has(ch.channel) &&
+      !isPhoneNumberBearingChannelValue(ch.channel, ch.value));
+    if (profile) {
+      profilesExamined++;
+      if (input.sourceOrigin === 'own_website' &&
+          (!isSiteSource || !evidence || personalProfiles.has(ch.value.toLowerCase()))) return;
+      if (evidence === 'json_ld') declaredProfiles.add(ch.value.toLowerCase());
+    }
     const key =
       ch.channel === 'phone'
         ? `phone:${ch.value}|${ch.phoneExt ?? ''}`
@@ -7052,6 +7153,19 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       }
       return;
     }
+    // Budget unique profiles independently from email, phone and form rows.
+    if (profile && enforceMessagingWhitelist && COMPANY_MESSAGING_CHANNEL_KINDS.has(ch.channel) &&
+        !isVerifiedCorporateMessagingContext(ch.messagingSourceContext)) {
+      // This limit protects the pending review pool. It does not truncate a public profile.
+      if (unverifiedImCount >= MAX_COMPANY_CHANNELS_PER_PAGE) return;
+      unverifiedImCount++;
+    } else if (profile) {
+      if (profileCount >= MAX_COMPANY_CHANNELS_PER_PAGE) {
+        profileLimitReached = true;
+        return;
+      }
+      profileCount++;
+    } else if (companyChannels.length - profileCount - unverifiedImCount >= MAX_COMPANY_CHANNELS_PER_PAGE) return;
     companyChannelMap.set(key, companyChannels.length);
     companyChannels.push(ch);
     if (ch.channel === 'supplier_portal' && !seenSupplierPortals.has(ch.value)) {
@@ -7152,6 +7266,71 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const personalOrDroppedPhoneE164s = new Set<string>();
   const personalOrAmbiguousImValues = new Set<string>();
   const footerSocialUrls = new Set<string>();
+  // A heading describes its group. Account names (e.g. 'Apex Partners')
+  // and generic site-wide branding do not describe a third-party relationship.
+  const COMPANY_SOCIAL_BAR_LABEL_RE =
+    /^(?:follow\s*us(?:\s*on)?|segui(?:ci)?\s*su|suivez[- ]nous|s[íi]guenos|siga[- ]nos|folge(?:n\s*sie)?\s*uns|redes\s*sociais|redes\s*sociales|r[ée]seaux\s*sociaux|soziale\s*medien|sosyal\s*medya|social\s*(?:media|links|channels)?|sns(?:\s*모음)?)\s*[:：]?$/iu;
+  const precedingLabels = new Map<Element, string>();
+  const precedingLabel = (el: Element): string => {
+    const cached = precedingLabels.get(el);
+    if (cached !== undefined) return cached;
+    let node = el.previousSibling;
+    let caption = '';
+    while (node) {
+      budget.tick('profile_label');
+      if (node.nodeType === 3) {
+        caption = readTrailingTrimmedText(node, 100);
+        if (caption && !/^(?:&|and|,|\|)$/iu.test(caption)) break;
+        caption = '';
+      } else if (node.nodeType === 1) {
+        const sibling = node as Element;
+        if (sibling.localName === 'a') {
+          const name = getNormTextBounded(sibling, 100) ?? '';
+          if (otherGroup.test(name) || isThirdPartyCreditContext(name)) { caption = name; break; }
+          const previous = precedingLabels.get(sibling);
+          if (previous !== undefined) { caption = previous; break; }
+        } else {
+          if (/^(?:span|strong|b|em|small|label|h[1-6]|dt|p|div)$/u.test(sibling.localName) &&
+              !domIndex.nodes.get(sibling)?.descAnchorCount) {
+            const text = getNormTextBounded(sibling, 100) ?? '';
+            // A completed contact row is not a heading for the following row.
+            if (!blockMayContainStage2Contact(text) || otherGroup.test(text) || COMPANY_SOCIAL_BAR_LABEL_RE.test(text)) caption = text;
+          }
+          break;
+        }
+      }
+      node = node.previousSibling;
+    }
+    precedingLabels.set(el, caption);
+    return caption;
+  };
+  const foreignCaption = (text: string): boolean =>
+    isThirdPartyCreditContext(text) || otherGroup.test(text.split(/[:：]/u, 1)[0]!.trim());
+  const profileClasses = (el: Element): string =>
+    [el.getAttribute('class'), el.getAttribute('id')].join(' ').replace(/([a-z])([A-Z])/gu, '$1 $2');
+  const placementCache = new Map<Element, boolean>();
+  const foreignPlacement = (el: Element): boolean => {
+    const cached = placementCache.get(el);
+    if (cached !== undefined) return cached;
+    const path: Element[] = [];
+    let blocked = false;
+    for (let cur: Element | null = el; cur && cur.localName !== 'body'; cur = cur.parentElement) {
+      const prior = placementCache.get(cur);
+      if (prior !== undefined) { blocked = prior; break; }
+      path.push(cur);
+      if (FOREIGN_PROFILE_CONTAINER_RE.test(profileClasses(cur)) || foreignCaption(precedingLabel(cur)) ||
+          foreignCaption(cur.getAttribute('aria-label') ?? '') ||
+          ((cur.localName === 'a' || cur.localName === 'button') &&
+           isThirdPartyCreditContext(getNormTextBounded(cur, 180) ?? ''))) {
+        blocked = true;
+        break;
+      }
+      if (domIndex.nodes.get(cur)?.isDocFooter) break;
+    }
+    for (const item of path) placementCache.set(item, blocked);
+    return blocked;
+  };
+
   const footerCandidates = domIndex.footerCandidates;
   const isAnchorInFooterPersonBlock = (a: Element, footerRoot: Element, labelCtx: string): boolean => {
     const anchorBlock = closestByTags(a, CLOSEST_FOOTER_UNIT_TAGS) ?? a.parentElement ?? footerRoot;
@@ -7213,6 +7392,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
 
     for (const a of collectDescendantsFast(el, isAnchorWithHref)) {
       budget.tick('stage0_footer_anchor');
+      if (foreignPlacement(a)) continue;
       const href = a.getAttribute('href')?.trim() ?? '';
       if (/^(?:tel|callto):/iu.test(href) && !elementIsInFaxContext(a, el)) {
         const labelCtx = extractLocalLabelForAnchor(a, el);
@@ -7268,7 +7448,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     const footerUnits = collectDescendantsFast(el, (n) => CLOSEST_FOOTER_UNIT_TAGS.has(n.localName));
     const scanFooterUnit = (unit: Element, directOnly: boolean) => {
       budget.tick('stage0_footer_unit');
+      if (foreignPlacement(unit)) return;
       const unitLines = readElementLines(unit, {
+        skipElement: foreignPlacement,
         includeWhatsappIconHints: true,
         includeFaxAndRowHints: true,
         directInlineOnly: directOnly,
@@ -7281,6 +7463,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
         .filter(Boolean);
       for (let li = 0; li < cleanedLines.length; li += 1) {
         const line = cleanedLines[li]!;
+        if (foreignCaption(line)) continue;
         const waHits = extractExplicitWhatsAppFromText(line, countryHint);
         TEXT_PHONE_CANDIDATE_RE.lastIndex = 0;
         const phoneMatches = hasAtLeastNDigits(line, 7) ? Array.from(line.matchAll(TEXT_PHONE_CANDIDATE_RE)) : [];
@@ -7336,7 +7519,111 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     domIndex.jsonLdScripts,
   );
 
+  // Node identifiers join declarations. Only a URL property or an explicit
+  // publisher edge anchors an organization to the operator of the site.
+  const documentUrl = URL.parse(input.pageUrl);
+  const siteIdentity = (urls: string[], ids: string[], standalone: boolean, publisher = false): boolean => {
+    for (const id of ids) {
+      if (!/^(?:https?:)?\/\//iu.test(id)) continue;
+      const ref = URL.parse(id, input.pageUrl);
+      if (!ref || !belongsToSite(ref.href)) return false;
+    }
+    if (!urls.length) return publisher || (standalone && !ids.length);
+    let matched = publisher;
+    for (const raw of urls) {
+      if (!raw || raw.startsWith('#') || raw.startsWith('_:')) return false;
+      const url = URL.parse(raw, input.pageUrl);
+      if (!url || !belongsToSite(url.href)) return false;
+      const rootPath = url.pathname.replace(/\/(?:index\.(?:html?|php)|default\.aspx|home)\/?$/iu, '/')
+        .replace(/_([a-z]{2})(?=\/|$)/giu, '-$1');
+      const corporatePage = url.origin === documentUrl?.origin && url.pathname === documentUrl.pathname &&
+        url.search === documentUrl.search && (isStrictContactPageUrl(url.href) || isStatutoryDisclosurePageUrl(url.href));
+      if (corporatePage || isHomepageOrLocaleRootPath(rootPath)) matched = true;
+    }
+    return matched;
+  };
+  // A WebSite node can identify the document itself by a fragment. Do not
+  // apply that shortcut to organizations, products, sellers or contact points.
+  const identityUrls = (node: Record<string, unknown>): string[] => {
+    const urls = stringListFromUnknown(node.url);
+    if (urls.length || !jsonLdGraph.rootEntities.has(node) || !jsonLdTypes(node).includes('website')) return urls;
+    return stringListFromUnknown(node['@id']).filter(id => /^https?:\/\//iu.test(id));
+  };
+  const rootOwners = [...jsonLdGraph.rootEntities].filter(node =>
+    jsonLdTypes(node).some(t => t === 'website' || isJsonLdOrganizationType(t)));
+  const publishers = new Set<Record<string, unknown>>();
+  const publisherIds = new Set<string>();
+  for (const site of rootOwners) {
+    if (!jsonLdTypes(site).includes('website') ||
+        !siteIdentity(identityUrls(site), stringListFromUnknown(site['@id']), false)) continue;
+    for (const publisher of asJsonLdRecords(site.publisher)) {
+      publishers.add(publisher);
+      for (const id of stringListFromUnknown(publisher['@id'])) {
+        const resolved = URL.parse(id, input.pageUrl);
+        if (resolved && belongsToSite(resolved.href) && !id.startsWith('_:')) publisherIds.add(resolved.href);
+      }
+    }
+  }
+  const declaresSiteIdentity = (node: Record<string, unknown>): boolean => {
+    const types = jsonLdTypes(node);
+    if (types.includes('person') || !types.some(t => t === 'website' || isJsonLdOrganizationType(t))) return false;
+    const ids = stringListFromUnknown(node['@id']);
+    const publisher = publishers.has(node) || ids.some(id => publisherIds.has(URL.parse(id, input.pageUrl)?.href ?? ''));
+    return siteIdentity(identityUrls(node), ids,
+      jsonLdGraph.rootEntities.size === 1 && rootOwners[0] === node, publisher);
+  };
+  const markPersonalProfile = (raw: string | null) => {
+    const profile = classifyCompanyChannelUrl(resolveHrefSafe(raw, input.pageUrl), { countryHint });
+    if (profile) personalProfiles.add(profile.value.toLowerCase());
+  };
+  for (const node of jsonLdGraph.allNodes) {
+    if (!jsonLdTypes(node).includes('person')) continue;
+    for (const value of [node.sameAs, node.url, node['@id']]) {
+      for (const raw of stringListFromUnknown(value)) markPersonalProfile(raw);
+    }
+  }
+  // Index people before admitting organization declarations, in either DOM order.
+  for (const el of domIndex.personProfileElements) {
+    for (const attr of ['href', 'data-href', 'data-url', 'data-link', 'data-social']) {
+      const raw = el.getAttribute(attr);
+      if (raw) markPersonalProfile(raw);
+    }
+  }
+
+  const addDeclaredProfile = (raw: string, siteOwner: boolean, profileOnly: boolean) => {
+    const resolved = resolveHrefSafe(raw, input.pageUrl);
+    if (!resolved || isShareOrActionSocialUrl(resolved)) return;
+    const social = classifyCompanyChannelUrl(resolved, { countryHint });
+    if (!social || (profileOnly && !isPublicProfile(social))) return;
+    if (input.sourceOrigin === 'own_website' && (!isSiteSource || !siteOwner ||
+        personalProfiles.has(social.value.toLowerCase()))) return;
+    if (social.channel === 'whatsapp') {
+      companyWhatsappValues.add(social.value.toLowerCase());
+      if (social.value.startsWith('+')) companyOwnedExplicitWaE164s.add(social.value);
+    }
+    pushCompanyChannel({
+      channel: social.channel,
+      value: social.value,
+      subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
+      ...(COMPANY_MESSAGING_CHANNEL_KINDS.has(social.channel)
+        ? { messagingSourceContext: 'json_ld_org' as const }
+        : {}),
+      sourceUrl: input.pageUrl,
+    }, siteOwner ? 'json_ld' : undefined);
+  };
+
+  const companyContactPoints = new Set<Record<string, unknown>>();
+  for (const owner of jsonLdGraph.orgAndContactPointNodes) {
+    if (!declaresSiteIdentity(owner)) continue;
+    for (const point of asJsonLdRecords(owner.contactPoint)) {
+      if (jsonLdTypes(point).includes('contactpoint') &&
+          siteIdentity(stringListFromUnknown(point.url), stringListFromUnknown(point['@id']), false, true)) {
+        companyContactPoints.add(point);
+      }
+    }
+  }
   for (const node of jsonLdGraph.orgAndContactPointNodes) {
+    const siteOwner = companyContactPoints.has(node) || declaresSiteIdentity(node);
     const jsonLdLabel =
       typeof node.contactType === 'string' && node.contactType.trim()
         ? node.contactType.trim()
@@ -7376,58 +7663,32 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       ...stringListFromUnknown(node.sameAs),
       ...stringListFromUnknown(node.url),
     ]) {
-      const resolved = resolveHrefSafe(rawSameAs, input.pageUrl);
-      if (!resolved || isShareOrActionSocialUrl(resolved)) continue;
-      const social = classifyCompanyChannelUrl(resolved, { countryHint });
-      if (!social) continue;
-      if (social.channel === 'whatsapp') {
-        companyWhatsappValues.add(social.value.toLowerCase());
-        if (social.value.startsWith('+')) companyOwnedExplicitWaE164s.add(social.value);
-      }
-      pushCompanyChannel({
-        channel: social.channel,
-        value: social.value,
-        subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
-        ...(social.channel === 'whatsapp' ||
-        social.channel === 'telegram' ||
-        social.channel === 'line' ||
-        social.channel === 'zalo' ||
-        social.channel === 'viber' ||
-        social.channel === 'kakao' ||
-        social.channel === 'wechat'
-          ? { messagingSourceContext: 'json_ld_org' as const }
-          : {}),
-        sourceUrl: input.pageUrl,
-      });
+      addDeclaredProfile(rawSameAs, siteOwner, false);
     }
   }
 
-  // 官网 WebSite 节点里的 sameAs 官方社媒/IM 链接（仅收 sameAs，不取 telephone 防止误收）
+  // Only inspect the identity links of sellers. Never import a marketplace
+  // seller's email, phone or personnel into the site's contact records.
   if (input.sourceOrigin === 'own_website') {
-    for (const wsNode of jsonLdGraph.websiteSameAsNodes) {
-      for (const rawSameAs of stringListFromUnknown(wsNode.sameAs)) {
-        const resolved = resolveHrefSafe(rawSameAs, input.pageUrl);
-        if (!resolved || isShareOrActionSocialUrl(resolved)) continue;
-        const social = classifyCompanyChannelUrl(resolved, { countryHint });
-        if (!social) continue;
-        if (social.channel === 'whatsapp') {
-          companyWhatsappValues.add(social.value.toLowerCase());
+    for (const site of jsonLdGraph.websiteSameAsNodes) {
+      if (!declaresSiteIdentity(site)) continue;
+      for (const raw of stringListFromUnknown(site.sameAs)) addDeclaredProfile(raw, true, false);
+    }
+    for (const node of jsonLdGraph.allNodes) {
+      if (jsonLdTypes(node).includes('person')) {
+        for (const employer of asJsonLdRecords(node.worksFor)) {
+          if (!declaresSiteIdentity(employer)) continue;
+          for (const raw of stringListFromUnknown(employer.sameAs)) addDeclaredProfile(raw, true, true);
         }
-        pushCompanyChannel({
-          channel: social.channel,
-          value: social.value,
-          subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
-          ...(social.channel === 'whatsapp' ||
-          social.channel === 'telegram' ||
-          social.channel === 'line' ||
-          social.channel === 'zalo' ||
-          social.channel === 'viber' ||
-          social.channel === 'kakao' ||
-          social.channel === 'wechat'
-            ? { messagingSourceContext: 'json_ld_org' as const }
-            : {}),
-          sourceUrl: input.pageUrl,
-        });
+      }
+      const offers = jsonLdTypes(node).includes('offer') ? [node] : asJsonLdRecords(node.offers);
+      for (const offer of offers) {
+        budget.tick('social_offer');
+        for (const seller of asJsonLdRecords(offer.seller)) {
+          budget.tick('social_seller');
+          if (!declaresSiteIdentity(seller)) continue;
+          for (const raw of stringListFromUnknown(seller.sameAs)) addDeclaredProfile(raw, true, true);
+        }
       }
     }
   }
@@ -8324,8 +8585,6 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     }
     return false;
   };
-  const COMPANY_SOCIAL_BAR_LABEL_RE =
-    /^(?:follow\s*us(?:\s*on)?|segui(?:ci)?\s*su|suivez[- ]nous|s[íi]guenos|siga[- ]nos|folge(?:n\s*sie)?\s*uns|redes\s*sociais|redes\s*sociales|r[ée]seaux\s*sociaux|soziale\s*medien|sosyal\s*medya|social\s*(?:media|links|channels)?|sns(?:\s*모음)?)\s*[:：]?$/iu;
   const FLOATING_WIDGET_CLASS_ID_RE =
     /(?:^|[\s_-])(?:float(?:ing)?[-_]?(?:whatsapp|wa|chat|contact|call|phone|btn|button|widget|bar|social|zalo|line|kakao|messenger)|sticky[-_]?(?:whatsapp|wa|chat|contact|call|phone|bar|btn|button|widget)|fixed[-_]?(?:whatsapp|wa|chat|contact|call|phone|bar|btn|button|widget)|wa[-_]?(?:float|widget|btn|button|bubble|chat|popup|fab)|whatsapp[-_]?(?:float|widget|btn|button|bubble|chat|popup|fab)|twwr[-_]?whatsapp|chaty|joinchat|ht[-_]?ctc|click[-_]?to[-_]?chat|qlwapp|wp[-_]?social[-_]?chat|whChatCont|floating[-_]?wpp|ccw[-_]?plugin|call[-_]?now[-_]?button|callnowbutton|cnb[-_][a-z0-9_-]*|mmt[-_]?app|hotline[-_]?phone[-_]?ring|phonering[-_]?alo|alo[-_]?phone|quick[-_]?alo|button[-_]?contact[-_]?vr|fab[-_]?(?:whatsapp|wa|chat|contact|call|phone)|contact[-_]?buttons[-_]?list|btn[-_]?zalo|zalo[-_]?(?:float|widget|btn|button|chat)|line[-_]?(?:float|widget|btn|button|chat)|kakao[-_]?(?:float|widget|btn|button|chat)|chat[-_]?widget|wa__btn_popup|wa__popup)(?:$|[\s_-])/iu;
 
@@ -8854,7 +9113,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
               subjectVerified: isSubjectVerifiedByOrigin(social.channel, input.sourceOrigin),
               messagingSourceContext: 'floating_widget',
               sourceUrl: input.pageUrl,
-            });
+            }, 'site');
           }
         }
       }
@@ -8864,6 +9123,28 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   // 2A) 全文档非人员块交互元素与链接（来自单趟 DOM 索引，不受 MAX_DOM_ELEMENTS 截断；覆盖 a/area/link[rel=me]/SVG xlink:href/button onclick/data-href/data-url/data-whatsapp/悬浮客服插件 data-number/data-settings/data-ctc/data-chaty/FB Page Plugin iframe）
   const ONCLICK_URL_LITERAL_RE = /(?:https?:\/\/|www\.)[^\s'"`<>()\\]{6,300}/giu;
   const stage2LinkElements = domIndex.stage2LinkElements;
+  for (const el of stage2LinkElements) {
+    if (!isInsideConsumedZone(el) || isInsideMicrodataOrgOrContactPoint(el)) continue;
+    for (const attr of ['href', 'xlink:href', 'data-href', 'data-url', 'data-link', 'data-social']) {
+      const raw = el.getAttribute(attr);
+      if (!raw) continue;
+      const profile = classifyCompanyChannelUrl(resolveHrefSafe(raw, input.pageUrl), { countryHint });
+      if (!profile || isUnambiguousOfficialAccount(profile)) continue;
+      const key = profile.value.toLowerCase();
+      const slug = key.split('/').filter(Boolean).pop() ?? '';
+      if (declaredProfiles.has(key)) {
+        if (!personalLinkedinHandles.has(slug) && !people.some(p => nameMatchesHandleToken(p.fullName, slug))) continue;
+      }
+      personalProfiles.add(key);
+    }
+  }
+  for (const person of people) {
+    for (const point of person.additionalPoints ?? []) {
+      if (!point.value.startsWith('https://') && !isPhoneNumberBearingChannelValue(point.type, point.value)) {
+        personalProfiles.add(point.value.toLowerCase());
+      }
+    }
+  }
   const pageTitleForProcurement = domIndex.titleEl ? getNormTextFullOrCached(domIndex.titleEl) : '';
   const isProcurementOrTenderPage =
     PROCUREMENT_OR_TENDER_PAGE_HINT_RE.test(input.pageUrl) ||
@@ -8885,13 +9166,69 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     return false;
   };
 
+  // Only read URL properties owned by this scope. An employee or product nested
+  // under an organization can declare its own URL without changing the owner.
+  const microdataOwners = new Map<Element, boolean>();
+  const ownsMicrodata = (scope: Element): boolean => {
+    const cached = microdataOwners.get(scope);
+    if (cached !== undefined) return cached;
+    const urls: string[] = [];
+    for (const node of domIndex.microdataUrls.get(scope) ?? []) {
+      const raw = node.getAttribute('href') ?? node.getAttribute('content') ??
+        node.getAttribute('src') ?? getNormTextBounded(node, 512);
+      if (raw) urls.push(raw.trim());
+    }
+    const parent = scope.parentElement?.closest('[itemscope]');
+    const pageParent = /(?:^|[\s/])Web(?:Page|Site)(?:$|\s)/iu.test(parent?.getAttribute('itemtype') ?? '');
+    const relation = scope.getAttribute('itemprop')?.trim();
+    const contact = /(?:^|[\s/])ContactPoint(?:$|\s)/iu.test(scope.getAttribute('itemtype') ?? '');
+    const parentAllowed = !pageParent || !parent || ownsMicrodata(parent);
+    const publisher = relation === 'publisher' && pageParent && parentAllowed;
+    // An unnamed department can inherit an explicit parent site only for a
+    // public contact listing. Separate organization identities remain distinct.
+    const department = relation === 'department' && !scope.querySelector('[itemprop="name"]') && !urls.length && !scope.hasAttribute('itemid') &&
+      !!parent && !!domIndex.microdataUrls.get(parent)?.length;
+    const companyContact = ((contact && relation === 'contactPoint') || department) && parent &&
+      isInsideMicrodataOrgOrContactPoint(parent) && ownsMicrodata(parent);
+    const owns = parentAllowed && (!relation || publisher || companyContact === true) &&
+      siteIdentity(urls, stringListFromUnknown(scope.getAttribute('itemid')),
+        !contact && (!parent || pageParent), publisher || companyContact === true);
+    microdataOwners.set(scope, owns);
+    return owns;
+  };
+
+  const isSiteProfile = (el: Element, widget: boolean): boolean => {
+    if (foreignPlacement(el) || isInsidePersonSocialBlockZone(el) || isInsideStaffTable(el)) return false;
+    const declared = /(?:^|\s)me(?:$|\s)/iu.test(el.getAttribute('rel') ?? '') ||
+      (el.getAttribute('itemprop') === 'sameAs' && isInsideMicrodataOrgOrContactPoint(el));
+    let siteGroup = widget || declared || isInsideDocumentFooter(el);
+    let insideGroup = true;
+    for (let cur: Element | null = el; cur && cur.localName !== 'body'; cur = cur.parentElement) {
+      const types = (cur.getAttribute('itemtype') ?? '').split(/\s+/u);
+      if (['article', 'blockquote', 'template', 'noscript'].includes(cur.localName) ||
+          cur.hasAttribute('hidden') || cur.hasAttribute('download') ||
+          types.some(t => /(?:^|\/)(?:Person|Product|Article)$/iu.test(t))) return false;
+      if (types.some(t => isJsonLdOrganizationType(t) || /(?:^|\/)ContactPoint$/iu.test(t)) &&
+          !ownsMicrodata(cur)) return false;
+      if (!insideGroup) continue;
+      const classes = profileClasses(cur);
+      const label = precedingLabel(cur);
+      const aria = cur.getAttribute('aria-label') ?? '';
+      if (COMPANY_SOCIAL_BAR_LABEL_RE.test(label) || COMPANY_SOCIAL_BAR_LABEL_RE.test(aria) ||
+          (input.pageKind === 'contact_page' && COMPANY_GENERAL_CONTACT_CLASS_RE.test(classes)) ||
+          (cur.localName === 'nav' && cur.closest('header'))) siteGroup = true;
+      if (domIndex.nodes.get(cur)?.isDocFooter || cur.localName === 'header') insideGroup = false;
+    }
+    return siteGroup;
+  };
+
   const pushStage2SocialOrIm = (
     el: Element,
     social: ClassifiedCompanySocialOrIm,
     inAmbiguousZone: boolean,
     resolvedSourceUrl?: string,
   ) => {
-    if (personalHandlesToBlockFromCompany.has(social.value.toLowerCase())) return;
+    if (foreignPlacement(el) || personalHandlesToBlockFromCompany.has(social.value.toLowerCase())) return;
     const isOfficial = isUnambiguousOfficialAccount(social);
     const inSocialWidget = isDedicatedSocialOrChatWidget(el);
     const inPersonSocialCard = isInsidePersonSocialBlockZone(el);
@@ -9017,7 +9354,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       labelStatus: socialLabelMeta.labelStatus,
       ...(socialLabelMeta.rawLabel ? { rawLabel: socialLabelMeta.rawLabel } : {}),
       sourceUrl: input.pageUrl,
-    });
+    }, !inAmbiguousZone && isSiteProfile(el, inSocialWidget ||
+      (isMessaging && isVerifiedCorporateMessagingContext(msgCtxForSocial))) ? 'site' : undefined);
   };
 
   for (const el of stage2LinkElements) {
@@ -9042,6 +9380,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       continue;
     }
 
+    if (foreignPlacement(el)) continue;
     const inConsumedZone = isInsideConsumedZone(el);
     const inAmbiguousZone = isInsidePersonZone(el);
 
@@ -9095,14 +9434,14 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       }
     }
     const dataOaid = el.getAttribute('data-oaid')?.trim();
-    if (dataOaid && /^[0-9]{8,24}$/u.test(dataOaid) && !inConsumedZone) {
+    if (dataOaid && /^[0-9]{8,24}$/u.test(dataOaid) && !inAmbiguousZone && isSiteProfile(el, true)) {
       pushCompanyChannel({
         channel: 'zalo',
         value: `https://zalo.me/${dataOaid}`,
         subjectVerified: isSubjectVerifiedByOrigin('zalo', input.sourceOrigin),
         messagingSourceContext: 'floating_widget',
         sourceUrl: input.pageUrl,
-      });
+      }, 'site');
     }
     // 插件 JSON data-* 配置（Joinchat `data-settings`、Click-to-Chat `data-ctc`、Chaty `data-chaty`、QuickConnect 等）
     if (!inConsumedZone && !inAmbiguousZone) {
@@ -9131,7 +9470,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
                   subjectVerified: isSubjectVerifiedByOrigin('telegram', input.sourceOrigin),
                   messagingSourceContext: 'floating_widget',
                   sourceUrl: input.pageUrl,
-                });
+                }, isSiteProfile(el, true) ? 'site' : undefined);
               }
             }
           }
@@ -9507,7 +9846,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const visitedStage2Text = new Set<string>();
   for (const el of stage2Elements) {
     budget.tick('stage2b_blocks');
-    if (!stage2BlockTags.has(el.localName)) continue;
+    if (!stage2BlockTags.has(el.localName) || foreignPlacement(el)) continue;
     if (isInsidePersonZone(el)) continue;
     if (isInsideFaxSubtreeContext(el)) continue;
     // 若容器包含嵌套块级子元素，仅抽取本容器自身的直接文本/行内子元素（既不丢失 footer/div 直接文本，又不重复扫描子块）
@@ -9531,10 +9870,11 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       includeWhatsappIconHints: true,
       includeFaxAndRowHints: true,
       directInlineOnly: hasNestedBlock,
-      skipElement: isInsidePersonZone,
+      skipElement: child => isInsidePersonZone(child) || foreignPlacement(child),
       maxOutputChars: 1500,
     });
     let rawBlock = rawLines.join('\n').trim();
+    let syntheticPrefix = '';
     if (!rawBlock || rawBlock.length < 5 || rawBlock.length > 1500) continue;
     // 若当前元素为紧凑字段值（如 `<span class="field-label">Teléfono</span><div class="value">561-965-6550</div>`），
     // 将紧邻前兄弟短标签拼到段首，保留座机/传真/手机/WhatsApp 字段语义。
@@ -9544,12 +9884,14 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
         const prevTxt = getNormTextBounded(prevEl, 32);
         if (
           prevTxt &&
-          prevTxt.length >= 2 &&
+          prevTxt.length >= 2 && !foreignCaption(prevTxt) &&
+          !extractTextImHandles(prevTxt, { countryHint }).length &&
           !/\d{6,}/u.test(prevTxt.replace(/\D/gu, '')) &&
           !/[@]|https?:\/\//iu.test(prevTxt) &&
           !rawBlock.toLowerCase().startsWith(prevTxt.toLowerCase())
         ) {
-          rawBlock = `${prevTxt.replace(/[:：]+$/u, '')}: ${rawBlock}`;
+          syntheticPrefix = prevTxt.replace(/[:：]+$/u, '') + ': ';
+          rawBlock = syntheticPrefix + rawBlock;
         }
       }
     }
@@ -9572,6 +9914,29 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       .map((l) => l.trim())
       .filter(Boolean);
     const elInDocFooter = isInsideDocumentFooter(el);
+    // A flattened line can also be the caption of a rejected link or a
+    // person's inline card. Only accept text that survives the same owner
+    // checks without reusing link captions. Do not change phone/IM parsing.
+    const hasProfileLabel = (line: string, value: string, platform: string): boolean => {
+      const prefix = line.slice(0, line.indexOf(value)).trim();
+      if (!prefix || COMPANY_SOCIAL_BAR_LABEL_RE.test(prefix)) return true;
+      const label = prefix.replace(/[:：]\s*$/u, '').trim().toLowerCase();
+      return label === platform || (platform === 'x' && label === 'twitter');
+    };
+    let siteTextLines: Set<string> | undefined;
+    const isSiteProfileText = (line: string, corporateLabel = false): boolean => {
+      if (foreignCaption(line) || !isSiteProfile(el, corporateLabel) || el.closest('a, button')) return false;
+      siteTextLines ??= new Set(stripFaxSegments(stripNonPhoneNumericNoise(readElementLines(el, {
+        directInlineOnly: hasNestedBlock,
+        maxOutputChars: 1500,
+        skipElement: child => child.localName === 'a' || child.localName === 'button' ||
+          isInsidePersonZone(child) || !isSiteProfile(child, true),
+      }).join('\n'))).split(/\r?\n/u).map(text => text.trim()));
+      // Phone labels may be prefixed from a sibling. Check the actual text
+      // in this element without treating that synthetic prefix as evidence.
+      return siteTextLines.has(line) || (syntheticPrefix !== '' && line.startsWith(syntheticPrefix) &&
+        siteTextLines.has(line.slice(syntheticPrefix.length)));
+    };
     let cachedNeighborHasPerson: boolean | undefined;
     const getNeighborHasPerson = (): boolean => {
       if (cachedNeighborHasPerson === undefined) {
@@ -9583,6 +9948,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     // 逐行处理：公司显式 WhatsApp 文本、文本 IM 句柄与裸官方 URL、以及受三分法约束的公司文本电话
     for (let li = 0; li < cleanedLines.length; li += 1) {
       const lineText = cleanedLines[li]!;
+      if (foreignCaption(lineText)) continue;
       let cachedLineNearPerson: boolean | undefined;
       const getLineNearPerson = (): boolean => {
         if (cachedLineNearPerson === undefined) {
@@ -9647,7 +10013,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
           ...(waLabelMeta.rawLabel ? { rawLabel: waLabelMeta.rawLabel } : {}),
           pageLocation: mapMessagingSourceContextToPageLocation(waMsgCtx, input.pageKind),
           sourceUrl: input.pageUrl,
-        });
+        }, isSiteProfileText(lineText, isVerifiedCorporateMessagingContext(waMsgCtx)) ? 'site' : undefined);
         if (waHit.dualPhone && waHit.phone && !lineNearPerson) {
           const phoneCtx = resolvePositiveCompanyPhoneContext(el, lineText, blockHeadingCtx);
           if (phoneCtx) {
@@ -9701,7 +10067,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
             subjectVerified: isSubjectVerifiedByOrigin(im.channel, input.sourceOrigin),
             messagingSourceContext: resolvedMsgCtx,
             sourceUrl: input.pageUrl,
-          });
+          }, isSiteProfileText(lineText, isVerifiedCorporateMessagingContext(resolvedMsgCtx)) ? 'site' : undefined);
         }
       }
       // 文档级页脚内显式 `Twitter: @handle` / `X: @handle`（绝不触碰正文作者简介）
@@ -9717,7 +10083,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
               value: xVal,
               subjectVerified: isSubjectVerifiedByOrigin('x', input.sourceOrigin),
               sourceUrl: input.pageUrl,
-            });
+            }, hasProfileLabel(lineText, footerXMatch[0], 'x') && isSiteProfileText(lineText) ? 'site' : undefined);
           }
         }
       }
@@ -9766,7 +10132,7 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
               }
             : {}),
           sourceUrl: input.pageUrl,
-        });
+        }, hasProfileLabel(lineText, rawUrl, social.channel) && isSiteProfileText(lineText) ? 'site' : undefined);
       }
 
       if (hasAtLeastNDigits(lineText, 7)) {
@@ -10764,7 +11130,6 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
     return null;
   };
 
-  const enforceMessagingWhitelist = input.enforceMessagingWhitelist !== false;
   const companyWhitelistedWhatsapps = new Set<string>();
   const moveCompanyChannelToPublished = (
     ch: StructuredCompanyChannel,
@@ -10822,6 +11187,9 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   };
 
   const filteredCompanyChannels = companyChannels.filter((ch) => {
+    // Person cards may be recognized after an earlier JSON-LD declaration.
+    if ((isPublicProfile(ch) || COMPANY_MESSAGING_CHANNEL_KINDS.has(ch.channel)) &&
+        personalProfiles.has(ch.value.toLowerCase())) return false;
     if (
       ch.channel === 'phone' &&
       ch.phoneType === 'unknown' &&
@@ -10989,27 +11357,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
   const companyWhatsapp = companyChannels.find((c) => c.channel === 'whatsapp')?.value;
   const companySocialLinks: string[] = [];
   const unverifiedCompanySocialLinks: string[] = [];
-  const SOCIAL_LINK_CHANNELS: ReadonlySet<CompanyContactChannelKind> = new Set([
-    'linkedin',
-    'xing',
-    'telegram',
-    'line',
-    'zalo',
-    'kakao',
-    'instagram',
-    'facebook',
-    'x',
-    'tiktok',
-    'youtube',
-    'vk',
-  ]);
   for (const ch of companyChannels) {
-    if (
-      (SOCIAL_LINK_CHANNELS.has(ch.channel) ||
-        (ch.channel === 'whatsapp' && ch.value.startsWith('https://wa.me/message/'))) &&
-      ch.value.startsWith('https://') &&
-      !isPhoneNumberBearingChannelValue(ch.channel, ch.value)
-    ) {
+    if (isPublicProfile(ch)) {
       if (ch.subjectVerified) {
         companySocialLinks.push(ch.value);
       } else {
@@ -11027,6 +11376,8 @@ function extractStructuredChannelsAndPeopleFromIndexedDocument(
       ? { companyWhitelistedWhatsapps: [...companyWhitelistedWhatsapps] }
       : {}),
     companySocialLinks,
+    companyJsonLdSocialLinks: companySocialLinks.filter(url => declaredProfiles.has(url.toLowerCase())),
+    profileCoverage: { examined: profilesExamined, limitReached: profileLimitReached },
     unverifiedCompanySocialLinks,
     supplierPortalUrls,
     formUrls,
@@ -11325,6 +11676,7 @@ export function extractStructuredChannelsAndPeopleFromHtml(
         companyDomain: input.companyDomain,
         countryHint: input.countryHint,
         sourceOrigin: input.sourceOrigin,
+        verifiedOrigins: input.verifiedOrigins,
         pageKind: input.pageKind,
         maxElapsedMs,
         maxWorkUnits,

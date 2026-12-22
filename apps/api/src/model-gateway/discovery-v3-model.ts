@@ -474,10 +474,14 @@ export function discoveryV3ModelProvider(input: {
       wire('generateStructured', request, ctx, async (bounded, boundContext, observeLivePrompt) => {
         const firstInput = applyLiveSearchJudgeClues(bounded);
         if (firstInput.prompt !== bounded.prompt) observeLivePrompt(firstInput);
-        return omitEchoedSearchJudgeEvidence(
+        const answer = omitEchoedSearchJudgeEvidence(
           await provider.generateStructured<T>(firstInput, boundContext),
           Boolean(bounded.readSearchJudgeClues),
         );
+        // A repair draft may be written before the router sees this answer.
+        return bounded.task === 'discovery.qualify_fit' && bounded.filterFitAnnotations
+          ? { ...answer, data: bounded.filterFitAnnotations(answer.data) as T }
+          : answer;
       }),
     generateChatWithTools: provider.generateChatWithTools
       ? (request, ctx) => wire('generateChatWithTools', request, ctx, (bounded, boundContext) => provider.generateChatWithTools!(bounded, boundContext))

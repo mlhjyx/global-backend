@@ -967,6 +967,7 @@ function coverageFillQuery(
 interface PlanningCoverage extends SourceCoverageDeps {
   readonly budgets?: Readonly<Record<string, number | undefined>>;
   readonly beforeFeedback?: readonly PlanQueryShape[];
+  readonly bindSearchTerms?: (query: PlanQueryShape) => PlanQueryShape;
 }
 
 /** Use the same per-source selection before and after adaptive rewrites. */
@@ -1051,7 +1052,10 @@ export function withSourceCoverage(
     });
     // On the second pass, newly filled sources will not go through the main allocation again.
     const scoped = prepareBuyerScenarioQueries([query], scenario, icp.targetMarkets);
-    next.push(...(deps.beforeFeedback ? allocateBuyerSegments(scoped, attributes) : scoped));
+    // Bind the final market before assigning roles, just as in the first
+    // pass. Only newly created slots need to go through this step.
+    const bound = deps.bindSearchTerms ? scoped.map(deps.bindSearchTerms) : scoped;
+    next.push(...(deps.beforeFeedback ? allocateBuyerSegments(bound, attributes) : bound));
     return true;
   };
   for (const source of eligible) {

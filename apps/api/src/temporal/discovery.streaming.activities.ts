@@ -1,3 +1,4 @@
+import { hasOfferContext } from '../discovery/streaming/offer-context';
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
 import { hasDeliveryCheckpoint } from '../discovery/delivery-binding';
 import { discoveryStopRequested, mergeDiscoveryPhases, streamingWorkAllowed } from '../discovery/discovery-stop';
@@ -14,7 +15,7 @@ import { limitWebsiteFit, verifySingleCompanyMarketFit } from '../discovery/stre
 import { enforceFitProductSubtype } from '../discovery/streaming/fit-evidence';
 import { sharedPoolEvidenceScopeForIcp } from '../discovery/shared-pool-evidence';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
-import { reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
+import { fitForBuyerDelivery, reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import {
   companyCountryEvidence,
@@ -25,8 +26,8 @@ import {
   targetCountryCodes,
   type CompanyLocationEvidence,
 } from '../discovery/streaming/qualification-evidence';
-import { channelWeak, marketPageEvidence, preferredCompanyCountry } from '../discovery/streaming/buyer-qualification';
-import { buyerVerificationFor, verifiedBuyerProof } from '../discovery/buyer-verification';
+import { marketPageEvidence, preferredCompanyCountry } from '../discovery/streaming/buyer-qualification';
+import { buyerVerificationFor } from '../discovery/buyer-verification';
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { recordBuyerBranches } from './streaming-buyer-branches';
@@ -601,6 +602,10 @@ export function createStreamingDiscoveryActivities(deps: {
           ) ? candidatePage : undefined;
 
           throwIfActivityCancelled();
+          const possibleOffer = extraction?.salesPage;
+          const admittedOfferPage = possibleOffer && !resolvedExtraction.evidenceLimit && resolvedExtraction.domainResolutionSource !== 'conflict' &&
+            hasOfferContext(possibleOffer) && await deps.prisma.withWorkspace(args.workspaceId, tx =>
+              companyWebsiteMatchAllowed(tx, possibleOffer.url)) ? possibleOffer : undefined;
           let fit = await stages.run('extract', (signal) => judgeCompanyFitV3({
             signal,
             gateway,
@@ -627,6 +632,7 @@ export function createStreamingDiscoveryActivities(deps: {
               ...(extraction?.pageEvidence ? { pageEvidence: extraction.pageEvidence } : {}),
               channelsSummary: buildChannelsSummary(extraction),
               jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
+              ...(admittedOfferPage ? { admittedOfferPages: [admittedOfferPage] } : {}),
               overviewPage,
             },
           }), false);
@@ -757,9 +763,7 @@ export function createStreamingDiscoveryActivities(deps: {
           overviewPage,
           fit: verdict,
         } = raced;
-        const fit = verdict.verdict === 'match' && !verifiedBuyerProof(verdict.buyerProof)
-          ? channelWeak(verdict, '初判仅供查看，等待核实买家与目标产品的关系。')
-          : verdict;
+        const fit = fitForBuyerDelivery(verdict, loaded.icp.companyAttributes);
 
         const overview = fit.companyOverview ?? (overviewPage ? {
           description: null, main_business: [],
@@ -821,6 +825,7 @@ export function createStreamingDiscoveryActivities(deps: {
           const companyDone = {
             companyId,
             stage: 'l1_extract_fit', evidenceBasis: raced.evidenceBasis ?? (sharedFactHit ? 'shared_facts' : 'website'),
+            buyerVerification: buyerVerificationFor(fit),
             buyerDomain: effectiveDomain,
             verdict: fit.verdict,
             score: fit.score,
@@ -842,7 +847,7 @@ export function createStreamingDiscoveryActivities(deps: {
             ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
           };
           const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
-            companyDone, false, () => upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, { ...fit, fitReasons }));
+            companyDone, false, () => upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, { ...fit, fitReasons }), loaded.icp.companyAttributes);
           await appendRunEvent(tx as never, {
             workspaceId: args.workspaceId,
             runId: args.runId,
@@ -1396,10 +1401,15 @@ export function createStreamingDiscoveryActivities(deps: {
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         // A completed write and its outbox event commit together. A retry keeps that event's ID.
         if (!run || run.status !== 'RUNNING') return;
+        const snapshot = run.icpSnapshot;
+        const frozenAttributes = run.icpSnapshotVersion === 1 && isPlainRecord(snapshot) &&
+          snapshot.workspaceId === args.workspaceId && snapshot.runId === args.runId &&
+          snapshot.icpId === run.icpId && run.icpId === args.icpId && isPlainRecord(snapshot.companyAttributes)
+          ? snapshot.companyAttributes : undefined;
         const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status: reconciledStatus,
           domainLookup, domainLookupDegraded } =
           await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
-            args.status, args.summary.l1Failed, nowDate);
+            args.status, args.summary.l1Failed, nowDate, frozenAttributes);
         // 'all' can never mean that an undisclosed technical cut was a complete search.
         const stoppedWithWork = discoveryStopRequested(run.phases) && hasDeliveryCheckpoint(run.stats) &&
           (reconciledStatus === 'CANCELLED' || reconciledStatus === 'PARTIAL');

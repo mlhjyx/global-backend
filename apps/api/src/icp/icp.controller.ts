@@ -16,7 +16,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { getSchemaPath, ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateBy, ValidateIf } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { OUTREACH_OUTCOME_SCOPE } from '../auth/outreach-outcome-identity';
@@ -25,6 +25,7 @@ import { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
 import { Enveloped, envelope } from '../common/envelope';
 import { ApiEnvelope, ApiListEnvelope } from '../common/api-envelope.decorator';
+import { productRequirementsSchema, requestedProductRequirements, type ProductRequirement } from './product-requirements';
 import { IcpService } from './icp.service';
 import { IcpFeedbackService } from './icp-feedback.service';
 import { FeedbackLearningService } from './feedback-learning.service';
@@ -106,6 +107,24 @@ class GenerateIcpDto extends GenerateWithAttemptDto {
   @IsString({ each: true })
   @Length(1, 120, { each: true })
   productLines?: string[];
+
+  @ApiPropertyOptional({ ...productRequirementsSchema, description: '本次用户指定的逐产品买家需求。非空时 productLines 必须为已确认产品的 UUID 列表。' })
+  @ValidateIf((_, value) => value !== undefined)
+  @ValidateBy({
+    name: 'productRequirements',
+    validator: {
+      validate(value, args) {
+        try {
+          requestedProductRequirements(value, (args?.object as GenerateIcpDto)?.productLines);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      defaultMessage: () => '请按已选产品 UUID 填写品类、可接受的替代项、必备条件和待核实条件，不可重复或冲突',
+    },
+  })
+  productRequirements?: ProductRequirement[];
 
   @ApiPropertyOptional({ type: [String], description: '可选：本 ICP 聚焦的下游买家角色（如 distributor / epc_integrator）' })
   @IsOptional()
@@ -217,6 +236,7 @@ export class IcpController {
       dto &&
         (dto.name !== undefined ||
           dto.productLines !== undefined ||
+          dto.productRequirements !== undefined ||
           dto.buyerRoles !== undefined ||
           dto.strictBuyerRoles !== undefined ||
           dto.procurementScenario !== undefined ||
@@ -234,6 +254,7 @@ export class IcpController {
                   {
                     name: dto?.name,
                     productLines: dto?.productLines,
+                    ...(dto?.productRequirements !== undefined ? { productRequirements: dto.productRequirements } : {}),
                     buyerRoles: dto?.buyerRoles,
                     strictBuyerRoles: dto?.strictBuyerRoles,
                     procurementScenario: dto?.procurementScenario,

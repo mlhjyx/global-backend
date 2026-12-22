@@ -1,8 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { confirmedRequirementsSchema, type ConfirmedProductRequirement } from '../product-requirements';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
+  Equals,
   IsArray,
   IsDefined,
   IsInt, IsUUID, Matches, Max,
@@ -179,6 +181,7 @@ export class QueryPlanScopeSummaryDto {
   @ApiProperty({ format: 'uuid' }) sellerCompanyId!: string;
   @ApiProperty({ type: [String], description: '确认时仍有效的画像产品。旧画像未限定产品时为空。' })
   confirmedProducts!: string[];
+  @ApiPropertyOptional(confirmedRequirementsSchema) productRequirements?: ConfirmedProductRequirement[];
   @ApiProperty({ type: [String], description: '从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。' })
   markets!: string[];
   @ApiProperty() icpVersion!: number;
@@ -231,6 +234,10 @@ export class QueryPlanDto {
 // ── ICP 编辑 ────────────────────────────────────────────────────────────────
 
 export class UpdateIcpDto {
+  // Keep the global whitelist from silently accepting an attempted reassignment.
+  @Equals(undefined, { message: 'productRequirements 只能在生成画像时指定' })
+  productRequirements?: never;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
@@ -288,6 +295,7 @@ export class ConfirmScopeDto {
 export class ConfirmationSummaryDto {
   @ApiProperty({ format: 'uuid' }) sellerCompanyId!: string;
   @ApiProperty({ type: [String] }) confirmedProducts!: string[];
+  @ApiPropertyOptional(confirmedRequirementsSchema) productRequirements?: ConfirmedProductRequirement[];
   @ApiProperty({ type: [String] }) markets!: string[];
   @ApiProperty({ type: [String] }) sources!: string[];
   @ApiProperty({ type: [String], nullable: true }) buyerRoleLimit!: string[] | null;

@@ -676,7 +676,8 @@ function findFirstSpaceSeparatorIndex(core: string): number {
   return -1;
 }
 
-function extractQuantitiesWithSpans(text: string, contextText?: string): QuantityMatch[] {
+// List values can share or overlap spans. Only the offsets refer to source text.
+export function extractQuantitiesWithSpans(text: string, contextText?: string): QuantityMatch[] {
   const out: QuantityMatch[] = [];
   const euroComma = isEuropeanDecimalCommaContext(contextText ?? text);
   RANGE_CHAIN_RE.lastIndex = 0;

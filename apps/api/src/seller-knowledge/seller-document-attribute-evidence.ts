@@ -61,8 +61,8 @@ const VALUE_QUESTION = /^\s*(?:what\s+(?:is|are)\b|what['’]s\b|how\s+(?:much|h
 const NON_VALUE_QUESTION = /^\s*(?:how\s+(?:do|does|can|should|to)\b|why\b|what\s+affects\b|explain\b|describe\b)|如何|怎样|为什么/iu;
 const VALUE_PREFIX = /^\s*(?:[:=|–—]\s*)*(?:(?:is|are|of|at|up to|at most|at least|less than|about|from)\b\s*|为\s*|是\s*|约\s*|不超过\s*|低于\s*)?(?:[<>=~≤≥≈]\s*)*/iu;
 const LABEL_UNIT = /^\s*(?:\(([^|()]{1,16})\)|\|\s*([^|]{1,16})\s*\|)/u;
-const BARE_CELL = /^\s*[:=|]?\s*([+−-]?\d[\d,.]*(?:\s*[~–至]\s*[+−-]?\d[\d,.]*)?)\s*(?:\||$)/u;
-const SHORT_FIELD_MODIFIER = /^(?:(?:max(?:imum)?|min(?:imum)?|standard|unit|acoustic|operating|net|gross)\s+)*(?:的\s*)?$/iu;
+const BARE_CELL = /^\s*[:=|]?\s*([+−-]?\d[\d,.]*(?:\s*[~–至]\s*[+−-]?\d[\d,.]*)?)\s*(?:\([^()]*\)\s*)*(?:\||$)/u;
+export const SHORT_FIELD_MODIFIER = /^(?:(?:max(?:imum)?|min(?:imum)?|standard|unit|acoustic|operating|net|gross)\s+)*(?:的\s*)?$/iu;
 const PRECEDING_DURATION = /([\d,.]+[\s-]*(?:years?|yrs?|months?|weeks?|days?|年|个月|月|周|天))(?:\s+(?:standard|limited|product))?\s*$/iu;
 
 export function requestedDocumentAttributes(query: string, modelNames: readonly string[]): SellerDocumentAttribute[] {
@@ -88,15 +88,24 @@ export function documentEvidenceClauses(text: string): string[] {
   return text.split(/[。；;!?！？\n]+|\.(?=\s|$)|,(?=\s)/u);
 }
 
+function normalizeNoiseUnit(value: string): string {
+  return value.replace(/(?<![A-Za-z])db(\(a\)|a)?(?![A-Za-z0-9])/giu, (_unit, weighting: string | undefined) =>
+    weighting ? 'dBA' : 'dB',
+  );
+}
+
 function matchesValue(rule: AttributeRule, value: string): boolean {
   if (rule.value?.test(value)) return true;
   if (!rule.dimensions || !/^[+−-]?\d/u.test(value)) return false;
-  const normalized = value.replace(/(?<![A-Za-z])db(\(a\)|a)?(?![A-Za-z0-9])/giu, (_unit, weighting: string | undefined) =>
-    weighting ? 'dBA' : 'dB',
-  );
+  const normalized = normalizeNoiseUnit(value);
   return extractQuantities(normalized).some((quantity) =>
     normalized.startsWith(quantity.raw) && rule.dimensions?.includes(quantity.dimension),
   );
+}
+
+/** A section title can name the field without asserting a value. */
+export function mentionsDocumentField(text: string, fields: readonly SellerDocumentAttribute[]): boolean {
+  return fields.some((field) => text.search(ATTRIBUTES[field].label) !== -1);
 }
 
 export function hasDocumentAttributeValue(
@@ -118,6 +127,13 @@ export function hasDocumentAttributeValue(
 
     const preceding = rule.valueBeforeLabel ? before.match(PRECEDING_DURATION) : null;
     if (preceding && matchesValue(rule, preceding[1])) return true;
+  }
+  // A physical dimension can nominate a passage in an unknown language.
+  // The model still decides its meaning. Do not infer a warranty or lead
+  // time from a duration, or efficiency from an arbitrary percentage.
+  if (attribute === 'weight' || attribute === 'temperature' || attribute === 'noise') {
+    if (text.search(rule.label) !== -1) return false;
+    return extractQuantities(normalizeNoiseUnit(text)).some((q) => rule.dimensions?.includes(q.dimension));
   }
   return false;
 }

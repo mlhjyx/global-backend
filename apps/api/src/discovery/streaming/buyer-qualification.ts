@@ -93,9 +93,9 @@ export function registryManufacturingCodes(attributes: unknown): string[] {
 }
 
 const RISKY_CHANNEL_ROLES = new Set(['service_provider', 'manufacturer', 'oem', 'system_integrator']);
-export const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:ors?|ion|es?|ing)|dealers?|stockists?|supply|supplies|sell(?:s|ing)?|sales?|(?:authori[sz]ed|approved) (?:partner|supplier))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
+export const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|price|order(?:able)?|resell(?:s|ing)?|distribut(?:ors?|ion|es?|ing)|dealers?|stockists?|supply|supplies|sell(?:s|ing)?|sales?|(?:authori[sz]ed|approved) (?:partner|supplier))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
 const SERVICE_OR_COMPONENT = /\b(?:repair(?:s|ing)?|service kits?|maintenance kits?|spares?|replacement parts?|control panels?|including .* capability|integrated .* (?:drives?|inverters?))\b|备件|配件|仅供维修/iu;
-const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|in stock|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute|(?:authori[sz]ed|approved) (?:dealer|distributor))\b|[£€$]\s*\d|单独供货|可单独订购/iu;
+const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute|(?:authori[sz]ed|approved) (?:dealer|distributor))\b|[£€$]\s*\d|单独供货|可单独订购/iu;
 const NEGATED_SALE = /\b(?:do(?:es)? not|no longer|only (?:service|repair)|not (?:for sale|available for purchase))\b|仅维保|不销售/iu;
 
 export function riskyChannelRole(profile: ObjectiveCompanyProfile, manufacturingCodes: readonly string[] = []): boolean {
@@ -116,11 +116,96 @@ export function hasOwnBrandSignal(profile: ObjectiveCompanyProfile, terms: reado
     /\b(?:our (?:own )?brand|(?:own|house) brand(?:ed)?)\b|自有品牌/iu.test(sentence) && hasProductTerm(sentence, terms));
 }
 
+// A restriction must modify the supply of this item. A channel, market
+// or use restriction does not by itself make the product a bundled item.
+const SUPPLY_SENTENCE = /(?<=\.)\s+|[。！？；!?;\n]\s*/u;
+// Catalogue text may retain full-width punctuation while quotes use NFKC.
+// Split at Chinese clause boundaries without breaking English product lists.
+const SUPPLY_CLAUSE = /(?<=\p{Script=Han})[,，:：]|[,，:：](?=\s*\p{Script=Han})|[,，]?\s+\b(?:whereas|while|but)\b|[,，]?\s+and\s+(?=(?:we\s+)?(?:(?:only|solely|exclusively|never|do not)\s+)?(?:sell|offer|stock|supply|distribute|provide)\b|(?:[\p{L}-]+ ){1,5}(?:is|are|can|must)\b)/iu;
+const ACTIVE_REFERENCE = /^(?:we )?(?:(?:only|solely|exclusively) )?(?:sell|offer|stock|supply|distribute|provide) (?:them|it)\b/iu;
+const SUPPLY_CONTINUATION = /^(?:(?:these|those|they|it|this)(?: (?:items?|products?|units?))? (?:are|is|can|come|comes|must)\b|(?:available|supplied|sold) (?:only|solely|exclusively)\b|(?:only|solely|exclusively) (?:available|supplied|sold|offered|provided|distributed|as|with|when|in|for|alongside|integrated|included|bundled)\b|(?:not|never) (?:sold|offered|supplied|available)\b|individual units? (?:is|are)\b)/iu;
+const CHINESE_CONTINUATION = /^(?:但是?|且|并且)?(?:[该本](?:产品|设备|机型))?(?:目前|均)?(?:仅|只|不单独)/u;
+const NEGATED_REFERENCE = /^(?:we )?(?:never|do not) (?:sell|offer|stock|supply|distribute|provide) (?:them|it) (?:separately|individually|on (?:its|their) own)\b/iu;
+const PACKAGE_LINK = /\b(?:as (?:a |an )?(?:part|component) of|for (?:use (?:in|inside) our own|our own|maintenance|repair|servicing)|(?:when )?(?:purchased|sold|bundled) with|in combination with|integrated into|included in(?! (?:our |the |a )?(?:\w+ ){0,2}(?:catalogue|catalog|list|range)\b))\b/iu;
+
+function continuesSupply(clause: string): boolean {
+  const text = clause.trimStart();
+  return SUPPLY_CONTINUATION.test(text) || ACTIVE_REFERENCE.test(text) || NEGATED_REFERENCE.test(text) || CHINESE_CONTINUATION.test(text);
+}
+
+function limitedOffer(clause: string): boolean {
+  const text = clause.trimStart().replace(/\bnot only\b/giu, '');
+  if (NEGATED_REFERENCE.test(text)) return true;
+  if (/\b(?:not|never) (?:sold|offered|supplied|available) (?:separately|individually|on (?:its|their) own)\b|\bindividual units? (?:is|are) not available\b/iu.test(text)) return true;
+  if (/(?:仅|只)(?:随[^。！？；，,!?;]{1,30}(?:销售|供应|提供|出售)|作为[^。！？；，,!?;]{1,30}(?:配套|组成部分)|配套(?:销售|供应|提供|出售)|(?:供|限于?|用于)(?:内部)?(?:维修|维护)(?:保养)?(?:使用|(?=[,!?;，。！？；\s]|$)))|不单独(?:销售|供应|提供|出售)/u.test(text)) return true;
+  // Inspect the complement of the limiter, not two unrelated words in
+  // the sentence. "Included in a catalogue" is not a supply condition.
+  for (const hit of text.matchAll(/\b(?:only|solely|exclusively)\b/giu)) {
+    const right = text.slice(hit.index + hit[0].length).trim();
+    // Passive offers already name their subject. Only their immediate
+    // complement can constrain it. Active offers still have an object.
+    const complement = right.replace(/^(?:sold|supplied|offered|distributed|provided|available|stocked)\s+/iu, '');
+    if (PACKAGE_LINK.exec(complement)?.index === 0 || /^(?:alongside\b|with (?:our |the |a |an |complete ))/iu.test(complement)) return true;
+    if (/^(?:sell|supply|offer|distribute|provide|stock)\b/iu.test(right)) {
+      const object = right.split(/[,;]|\b(?:and|to)\b/iu)[0]!;
+      if (PACKAGE_LINK.test(object) || /\balongside\b/iu.test(object)) return true;
+    }
+    // "Only alongside" binds the sale. "Alongside B only to trade buyers"
+    // limits the audience, so only a stronger package link can reach back.
+    if (/^(?:[.!?;]?$|(?:to|for)\b)/iu.test(right)) {
+      const before = text.slice(0, hit.index).split(/[,;]|\band\b/iu).at(-1)!;
+      if (PACKAGE_LINK.test(before) || (/^[.!?;]?$/u.test(right) && /\balongside\b/iu.test(before))) return true;
+    }
+  }
+  return false;
+}
+
+export function dependentSupply(text: string, terms: readonly string[],
+  mentionsTarget = (clause: string) => hasProductTerm(clause, terms)): boolean {
+  const sentences = text.split(SUPPLY_SENTENCE);
+  return sentences.some((sentence, i) => {
+    const next = sentences[i + 1]?.trim();
+    const clauses = sentence.split(SUPPLY_CLAUSE);
+    if (next && continuesSupply(next)) clauses.push(...next.split(SUPPLY_CLAUSE));
+    // A new named subject resets the antecedent. A pronoun may only
+    // refer back to the immediately preceding offer in this scope.
+    let target = false;
+    for (const clause of clauses) {
+      target = mentionsTarget(clause) || (target && continuesSupply(clause));
+      if (target && limitedOffer(clause)) return true;
+    }
+    return false;
+  });
+}
+
+// Repeated short excerpts can be ambiguous. An explicit separate offer
+// for this same item can disambiguate a restricted occurrence, a generic
+// sale or a different seller cannot.
+export function restrictedSaleQuote(text: string, quote: string, terms: readonly string[]): boolean {
+  if (!quote || !text.includes(quote)) return false;
+  let restricted = false;
+  for (let at = text.indexOf(quote); at >= 0; at = text.indexOf(quote, at + quote.length)) {
+    const prefix = text.slice(0, at).split(SUPPLY_SENTENCE).at(-1) ?? '';
+    const suffix = text.slice(at + quote.length);
+    const [rest, following] = suffix.trimStart().split(SUPPLY_SENTENCE, 2);
+    const ended = /[.!?;。！？；]$/u.test(quote);
+    const sentence = prefix + quote + (ended ? '' : (/^\s/u.test(suffix) ? ' ' : '') + (rest ?? ''));
+    const next = ended ? rest : following;
+    const scope = next && continuesSupply(next) ? sentence + '\n' + next : sentence;
+    if (dependentSupply(scope, terms)) restricted = true;
+    else if (!prefix.trim() && /^we (?:sell|offer|supply|distribute)\b/iu.test(quote) &&
+        hasProductTerm(quote, terms) && /\b(?:separately|individually|as standalone units?)\b/iu.test(sentence) &&
+        !/\b(?:not|no|never|previously|formerly|only|withdrawn|discontinued|but|whereas|while)\b/iu.test(sentence)) return false;
+  }
+  return restricted;
+}
+
 export function supportsTargetSale(citation: FitCitation, terms: readonly string[], directOfferRequired: boolean): boolean {
   const category = citation.catalogueCategory;
   const hasProduct = hasProductTerm(citation.quote, terms) || Boolean(category &&
     hasProductTerm(category.definition, terms) && hasProductTerm(citation.quote, [category.noun]));
   if (!terms.length || NEGATED_SALE.test(citation.quote) || !hasProduct ||
+      dependentSupply(citation.quote, category ? [...terms, category.noun] : terms) ||
       !SALE_SIGNAL.test(citation.quote)) return false;
   return !directOfferRequired || !SERVICE_OR_COMPONENT.test(citation.quote) || DIRECT_OFFER.test(citation.quote);
 }
@@ -139,10 +224,11 @@ export function statesOwnBrandOnly(text: string, terms: readonly string[]): bool
 // Removing the old proof also prevents reusing a downgraded match.
 export function reconcileBuyerReview(result: FitV3Result): FitV3Result {
   const review = result.transactionReview;
-  if (!review || result.verdict === 'match') return result;
+  if (result.verdict === 'match') return result;
   const decision = result.verdict === 'mismatch' ? 'excluded' : 'pending';
-  if (review.decision === decision && !result.buyerProof) return result;
+  if ((!review || review.decision === decision) && !result.buyerProof) return result;
   const { buyerProof: _stale, ...rest } = result;
+  if (!review) return rest;
   return { ...rest, transactionReview: { ...review, decision,
     reason: decision === 'excluded' ? 'excluded' : 'conflicting_evidence' } };
 }

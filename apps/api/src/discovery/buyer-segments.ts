@@ -1,7 +1,9 @@
+import { productCode } from './product-taxonomy-scope';
+import { isSafeBusinessText } from './raw-source-field-contract';
 import { createLegacyBuyerRoleMapper, type SearchRole } from './legacy-buyer-roles';
 import { readBuyerScenarioFromPlan } from './buyer-procurement-scenarios';
 import type { PlanQueryShape } from './icp-to-cpv';
-import { hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { categorySearchForms, hasProductTerm, hasSolarProduct, normalizeProductSearchText, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, tradeRoleTerms, type SearchLanguage } from './search-localization';
 
 export { addConfirmedBuyerScenarioDrafts as addNeutralScenarioDrafts } from './buyer-procurement-scenarios';
@@ -221,7 +223,7 @@ const BUYER_PROCUREMENT_EVIDENCE: Readonly<Record<SearchLanguage, RegExp>> = Obj
   en: EN_PROCUREMENT_EVIDENCE,
   de: /einkauf|beschaffung|ausschreibung|vergabe|eigenbedarf|betreiber/iu,
   es: /\b(?:compras?|adquisici[oó]n(?:es)?|licitaci[oó]n(?:es)?|comprador(?:es)?)\b/iu,
-  fr: /\b(?:achats?|approvisionnements?|appels?\s+d['’]offres?|acheteurs?|exploitants?)\b/iu,
+  fr: /\b(?:achats?|approvisionnements?|appels?\s+d['’ ]offres?|acheteurs?|exploitants?)\b/iu,
   it: /\b(?:acquist[oi]|approvvigionament[oi]|gar[ae]\s+d['’]appalto|appalt[oi]|acquirent[ei])\b/iu,
   nl: /inkoop|\b(?:inkopers?|aanbesteding(?:en)?)\b/iu,
   pl: /\b(?:zakup(?:y|[oó]w)?|zam[oó]wieni[ae]|przetarg(?:i|[oó]w)?|nabywc[ay])\b/iu,
@@ -272,14 +274,94 @@ const WHOLESALE_TERMS: Record<SearchLanguage, string> = {
   ko: '도매업체', pt: 'atacadista', tr: 'toptancı', ar: 'تاجر جملة',
 };
 
+// Search vocabulary only. These terms never determine buyer eligibility.
+const DEVELOPER_TERMS: Record<SearchLanguage, string> = {
+  en: 'project developer', de: 'Projektentwickler', fr: 'développeur de projets',
+  it: 'sviluppatore di progetti', es: 'promotor de proyectos', nl: 'projectontwikkelaar',
+  pl: 'deweloper projektów', zh: '项目开发商', ms: 'pemaju projek', id: 'pengembang proyek',
+  vi: 'nhà phát triển dự án', th: 'ผู้พัฒนาโครงการ', ja: 'プロジェクト開発会社',
+  ko: '프로젝트 개발사', pt: 'desenvolvedor de projetos', tr: 'proje geliştiricisi', ar: 'مطور مشاريع',
+};
+
+// Aliases route the planner's wording to an existing search slot only.
+// They do not establish a company's role or change buyer eligibility.
+const DEVELOPER_ALIASES: Partial<Record<SearchLanguage, readonly string[]>> = {
+  en: ['developer'], de: ['Projektentwicklung'],
+  fr: ['développeur de projet', 'développeurs de projets', 'maître d’ouvrage'],
+  es: ['promotores de proyectos', 'desarrollador de proyectos', 'desarrolladores de proyectos'],
+  it: ['sviluppatori di progetti'], pt: ['desenvolvedores de projetos'],
+  tr: ['proje geliştirici'], ko: ['프로젝트개발사'], ja: ['デベロッパー'],
+  ar: ['مطور المشاريع'], vi: ['chủ đầu tư'],
+};
+
+const INSTALLER_ALIASES: Partial<Record<SearchLanguage, readonly string[]>> = {
+  en: ['installer'], de: ['Installateur'], ja: ['設置業者', '施工会社'], pt: ['instalador'], ko: ['설치업체'],
+};
+
+export function safePlannedTerm(term: string, confirmed: string | undefined, maxChars: number): boolean {
+  const text = term.normalize('NFKC');
+  if (text.length > maxChars) return false;
+  const code = confirmed && productCode(confirmed);
+  // Check a normalized copy, keeping the original language and units for search.
+  const checked = code ? text.replace(/\S+/gu, (token) => {
+    const raw = token.replace(/^\(|\)$/gu, '');
+    return raw.toLowerCase() === code.toLowerCase() ? 'SKU' : token;
+  }) : text;
+  return isSafeBusinessText(checked, maxChars, maxChars * 4);
+}
+
+function plannedRoleTerm(
+  keywords: readonly string[], language: SearchLanguage, anchors: readonly string[], role: string,
+  confirmed: string | undefined, maxWords: number,
+): string | undefined {
+  const languages: SearchLanguage[] = language === 'en' ? ['en'] : [language, 'en'];
+  const labels = (lang: SearchLanguage): Record<string, string[]> => ({
+    developer: [DEVELOPER_TERMS[lang], ...(DEVELOPER_ALIASES[lang] ?? [])],
+    installer: [INSTALLER_SEARCH_TERMS[lang] ?? '', ...(INSTALLER_ALIASES[lang] ?? [])],
+    wholesaler: [WHOLESALE_TERMS[lang], ...(lang === 'zh' ? ['批发'] : [])],
+    factory_direct: [RELATION_TERMS[lang][1]],
+    epc: ['EPC', '工程总包'],
+    OEM: ['OEM', 'system integrator', '系统集成商'],
+  });
+  const local = labels(language);
+  const expected = local[role];
+  if (!Array.isArray(expected)) return undefined;
+  // English vocabulary can identify a conflict, but cannot validate a local role.
+  const otherRoles = ['supplier', '终端客户', ...languages.flatMap((lang) => [
+    ...tradeRoleTerms('distributor', lang), ...tradeRoleTerms('manufacturer', lang),
+    ...Object.values(lang === language ? local : labels(lang)).flat(),
+  ])].filter((word) => word && !expected.includes(word));
+  const products = anchors.map(normalizeProductSearchText).sort((a, b) => b.length - a.length);
+  // Preserve the first valid expression even if a later SKU variant uses
+  // the preferred dictionary spelling. Replaying the plan must be stable.
+  return searchableTerms(productTerms(keywords), language).find((raw) => {
+    const words = raw.split(/\s+/u);
+    // A single-slot query may have appended its own confirmed SKU on the first pass.
+    const appended = words.length === maxWords + 1 && (role === 'factory_direct' || role === 'developer') &&
+      confirmed && words.at(-1) === productCode(confirmed);
+    if (words.length > maxWords + (appended ? 1 : 0) || !safePlannedTerm(raw, confirmed, 200)) return false;
+    const lower = normalizeProductSearchText(raw);
+    const anchor = products.find((word) => hasProductTerm(lower, [word]));
+    if (!anchor || products.includes(lower)) return false;
+    const qualifier = lower.replace(anchor, ' ').trim();
+    const procurement = hasBuyerProcurementEvidence(qualifier, language);
+    if (!qualifier || hasProductTerm(qualifier, otherRoles)) return false;
+    if (role === 'factory_direct') return hasProductTerm(qualifier, expected) || BUYER_PROCUREMENT_EVIDENCE[language].test(qualifier);
+    return !procurement && hasProductTerm(qualifier, expected);
+  });
+}
+
 // Rebuild from confirmed names at dispatch too. Generic category terms can precede the SKU in search anchors.
-export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): string | undefined {
+export function buyerRoleSearchTerm(
+  query: Pick<PlanQueryShape, 'filters'> & { keywords?: readonly string[] },
+  mode: 'search' | 'rotation' = 'search',
+): string | undefined {
   const language = searchLanguageFor(query);
   const intent = readProductIntent(query.filters);
   const categories = query.filters.search_product_language === language
     ? productCategorySearchTerms(query)
     : [];
-  const confirmed = searchableTerms(intent.confirmed_products, language)[0];
+  const confirmed = searchableTerms(productTerms(intent.confirmed_products), language)[0];
   const product =
     language !== 'en' && language !== 'zh' && categories.length > 0 &&
     (!confirmed || (!/\d/u.test(confirmed) && !hasProductTerm(confirmed, categories)))
@@ -287,14 +369,30 @@ export function buyerRoleSearchTerm(query: Pick<PlanQueryShape, 'filters'>): str
       : confirmed ?? productSearchAnchors(query)[0];
   if (!product) return undefined;
   const role = query.filters.trade_side;
+  if (role === 'OEM' && searchableTerms(intent.adjacent_applications, language).length) return undefined;
+  if (mode === 'search' && typeof role === 'string' && role !== 'distributor') {
+    const channel = query.filters.buyer_segment === 'product_channel' && query.filters.source_hint === 'public_web';
+    const original = plannedRoleTerm(query.keywords ?? [], language,
+      [...categories, ...categorySearchForms(categories, language), ...productSearchAnchors(query)], role, intent.confirmed_products[0], channel ? 6 : 10);
+    if (original) return original;
+  }
+  if (role === 'developer') {
+    const local = language === 'en' ? product : categories[0] ?? product;
+    return productTerms([local + ' ' + DEVELOPER_TERMS[language], local])[0];
+  }
   const term = role === 'installer' ? INSTALLER_SEARCH_TERMS[language] ?? 'installer'
     : role === 'epc' ? 'EPC'
-    : role === 'developer' ? 'project developer'
     : role === 'factory_direct' ? RELATION_TERMS[language][1]
     : role === 'wholesaler' ? WHOLESALE_TERMS[language]
     : role === 'distributor' ? tradeRoleTerms('distributor', language)[0]
     : undefined;
-  return term ? `${product} ${term}` : undefined;
+  if (!term) return undefined;
+  const primary = product + ' ' + term;
+  // Count the original product/role combination before compacting it for display in a slot.
+  if (mode === 'rotation') return primary;
+  const compact = categories[0] && categories[0] + ' ' + term;
+  const channel = query.filters.source_hint === 'public_web' && query.filters.buyer_segment === 'product_channel';
+  return productTerms([primary, compact]).find((word) => !channel || word.split(/\s+/u).length <= 6) ?? compact ?? primary;
 }
 
 const STALE_ROLE_FILTER_KEYS = [
@@ -418,9 +516,33 @@ export function allocateBuyerSegments(queries: PlanQueryShape[], attributes: unk
     }
     const routed = withProductIntent({ ...query, filters }, intent);
     if (!textSource) return routed;
-    const phrase = role && role !== 'distributor' && segment !== 'application_channel' ? buyerRoleSearchTerm(routed) : undefined;
+    let phrase = role && role !== 'distributor' && segment !== 'application_channel' ? buyerRoleSearchTerm(routed) : undefined;
+    // Public web consumes the first two end-user terms. Keep the specific
+    // product alongside the local role query instead of losing the SKU.
+    const language = searchLanguageFor(routed);
+    const confirmed = role === 'developer' || role === 'factory_direct' ? intent.confirmed_products[0] : undefined;
+    const code = confirmed && productCode(confirmed);
+    const categories = productCategorySearchTerms(routed);
+    const localized = confirmed && searchableTerms(productTerms([confirmed]), language)[0];
+    const label = role === 'factory_direct' ? buyerProcurementRelationTerm(language) : DEVELOPER_TERMS[language];
+    const detail = localized || (code && categories[0] ? categories[0] + ' ' + code : undefined);
+    // A factory-direct slot originally covering its only category already
+    // has one complete search. Keep a missing code in that same query.
+    const baseline = role === 'factory_direct' && query.filters.source_hint === 'public_web'
+      ? buyerRoleSearchTerm({ filters: routed.filters }) : undefined;
+    const singleSearch = !!baseline && categories.length > 0 && categories.every((item) => hasProductTerm(baseline, [item]));
+    const needsDetail = detail && phrase && (code || role === 'factory_direct') && !hasProductTerm(phrase, [code || detail]);
+    // A non-local product name has no grid slot of its own. Keep its SKU in
+    // the selected local query instead of adding a third Places category.
+    const mergeCode = singleSearch || (query.filters.source_hint === 'google_places' && !localized);
+    if (mergeCode && needsDetail && code) {
+      phrase = productTerms([phrase + ' ' + code, baseline, phrase])[0];
+    }
+    const specific = !mergeCode && needsDetail && detail
+      ? productTerms([detail + ' ' + label, detail])[0] : undefined;
     const keyworded = { ...routed, keywords: phrase
-      ? productTerms([phrase, ...productCategorySearchTerms(routed)]).slice(0, 8)
+      ? productTerms([phrase, specific, ...categories.filter(item =>
+        !hasProductTerm(phrase, [item, ...categorySearchForms([item], language)])), ...categories]).slice(0, 8)
       : segmentKeywords(routed, segment, applications) };
     // One Places search per market names installers. It takes a search inside the slot, not a slot.
     if (!channel || query.filters.source_hint !== 'google_places' || installerSearchMarkets.has(market)) return keyworded;

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isCompanyWebsiteEvidenceUrl } from '../adapters/same-site-redirect';
 import {
   buildPagePersonContactsChunkPrompt,
   PAGE_PERSON_CONTACTS_EXTRACT_OUTPUT_SCHEMA,
@@ -151,6 +152,7 @@ const PERSONAL_CAREER_PROFILE_URL_RE =
 
 export type PersonContactModelTriggerReason =
   | 'flag_off'
+  | 'unverified_website'
   | 'missing_tenant_context'
   | 'no_phone_or_im_signal'
   | 'all_signals_whitelisted_company'
@@ -224,6 +226,7 @@ export interface ExtractPageContactsWithModelGateInput {
   readonly pageId?: string;
   readonly companyName?: string | null;
   readonly companyDomain?: string | null;
+  readonly verifiedOrigins?: readonly string[];
   readonly countryHint?: string | null;
   readonly sourceOrigin: ExtractorSourceOrigin;
   readonly pageKind?: 'impressum' | 'contact_page' | 'homepage' | 'team_page' | 'directory' | 'other';
@@ -1253,6 +1256,35 @@ function classifyChunkFailure(error: unknown): ChunkFailureClassification {
   };
 }
 
+function noChunkFallback(
+  triggerReason: 'flag_off' | 'unverified_website',
+  startedAt: number,
+  ruleResult?: StructuredHtmlExtractionResult,
+): PageContactExtractionOutcome {
+  const fb = ruleResult ? enforceWhitelistFallbackContacts({ ruleResult }) : undefined;
+  return {
+    mode: 'whitelist_fallback',
+    triggerReason,
+    people: fb?.people ?? [],
+    companyChannels: fb?.companyChannels ?? [],
+    publishedNumbers: fb?.publishedNumbers ?? [],
+    claimedPersonalPhoneE164s: fb?.claimedPersonalPhoneE164s ?? new Set<string>(),
+    claimedPersonalChannelKeys: fb?.claimedPersonalChannelKeys ?? new Set<string>(),
+    telemetry: {
+      atomicBlocks: 0,
+      totalChunks: 0,
+      dispatchedChunks: 0,
+      succeededChunks: 0,
+      truncatedByCap: false,
+      truncatedByFailure: false,
+      costCents: 0,
+      latencyMs: Date.now() - startedAt,
+      dropReasons: {},
+      programmingErrorCount: 0,
+    },
+  };
+}
+
 async function runPageContactsWithModelGateUncached(
   input: ExtractPageContactsWithModelGateInput,
   precomputedChunked?: PageChunkingResult,
@@ -1264,6 +1296,7 @@ async function runPageContactsWithModelGateUncached(
     pageUrl: input.pageUrl,
     companyName: input.companyName,
     companyDomain: input.companyDomain,
+    verifiedOrigins: input.verifiedOrigins,
     countryHint: input.countryHint,
     sourceOrigin: input.sourceOrigin,
     pageKind: input.pageKind,
@@ -1271,30 +1304,7 @@ async function runPageContactsWithModelGateUncached(
   });
 
   // S6：开关关闭时直接走 5 类 + 悬浮客服组件白名单安全回退，不再白跑切块器。
-  if (!flagEnabled) {
-    const fb = enforceWhitelistFallbackContacts({ ruleResult });
-    return {
-      mode: 'whitelist_fallback',
-      triggerReason: 'flag_off',
-      people: fb.people,
-      companyChannels: fb.companyChannels,
-      publishedNumbers: fb.publishedNumbers,
-      claimedPersonalPhoneE164s: fb.claimedPersonalPhoneE164s,
-      claimedPersonalChannelKeys: fb.claimedPersonalChannelKeys,
-      telemetry: {
-        atomicBlocks: 0,
-        totalChunks: 0,
-        dispatchedChunks: 0,
-        succeededChunks: 0,
-        truncatedByCap: false,
-        truncatedByFailure: false,
-        costCents: 0,
-        latencyMs: Date.now() - startedAt,
-        dropReasons: {},
-        programmingErrorCount: 0,
-      },
-    };
-  }
+  if (!flagEnabled) return noChunkFallback('flag_off', startedAt, ruleResult);
 
   const pageId =
     input.pageId ??
@@ -1755,6 +1765,11 @@ async function runPageContactsWithModelGateUncached(
 export function extractPageContactsWithModelGate(
   input: ExtractPageContactsWithModelGateInput,
 ): Promise<PageContactExtractionOutcome> {
+  // Check the source before chunking or looking up a result from a different admission context.
+  if (input.sourceOrigin === 'own_website' && input.companyDomain &&
+      !isCompanyWebsiteEvidenceUrl(input.pageUrl, input.companyDomain, { verifiedOrigins: input.verifiedOrigins })) {
+    return Promise.resolve(noChunkFallback('unverified_website', Date.now()));
+  }
   if (!input.pageMemo || !personContactModelExtractEnabled(input.env)) {
     return runPageContactsWithModelGateUncached(input);
   }
@@ -1773,7 +1788,11 @@ export function extractPageContactsWithModelGate(
     maxChunkChars: PERSON_CONTACT_MODEL_MAX_CHUNK_CHARS,
     maxBlocksPerChunk: PERSON_CONTACT_MODEL_MAX_BLOCKS_PER_CHUNK,
   });
-  const key = buildPageContactMemoKey(input.pageUrl, chunked);
+  // The same page may be evaluated before and after origin verification.
+  const pageKey = buildPageContactMemoKey(input.pageUrl, chunked);
+  const key = input.verifiedOrigins?.length
+    ? JSON.stringify([pageKey, [...new Set(input.verifiedOrigins)].sort()])
+    : pageKey;
   const existing = input.pageMemo.get(key);
   if (existing) {
     return existing;

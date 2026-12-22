@@ -1,4 +1,4 @@
-import { buyerRoleSearchTerm } from '../buyer-segments';
+import { buyerRoleSearchTerm, safePlannedTerm } from '../buyer-segments';
 import { anchorProductSearch, hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
 /**
  * Google Maps Places API「目标国重点城市 × 行业类目」多语种网格规划器（纯函数，无 I/O）。
@@ -331,6 +331,9 @@ function localizedBaseCategoryTerms(
     ? buyerRoleSearchTerm(query) : undefined;
   const deduped: string[] = selected ? [selected] : [];
   for (const raw of usable) {
+    // The selected phrase already occupies a role slot. Do not append a
+    // second trade role to the very same phrase on the next pass.
+    if (raw === selected) continue;
     const candidate = englishDistribution
       ? `${raw.replace(/(?:\s+(?:supplier|distributor|wholesaler|dealer|importer|reseller|stockist)s?)+$/iu, '')} supplier distributor`
       : roleTerm && !hasProductTerm(raw, buyerRoles)
@@ -340,6 +343,19 @@ function localizedBaseCategoryTerms(
       deduped.push(candidate);
     }
     if (deduped.length >= 3) break;
+  }
+  // Replace a generic slot instead of adding a category. This preserves the
+  // original grid size and the transferred search budget in single-city markets.
+  if (deduped.length && !filters.trade_side && !filters.buyer_segment && filters.search_product_language === language) {
+    const categories = productCategorySearchTerms(query);
+    const intent = readProductIntent(filters);
+    const reserved = new Set([...anchors, ...intent.confirmed_products, ...deduped].map((x) => x.toLowerCase()));
+    const longer = query.keywords?.find((term) => {
+      const count = term.split(/\s+/u).length;
+      return count > 6 && count <= 10 && !reserved.has(term.toLowerCase()) &&
+        safePlannedTerm(term, intent.confirmed_products[0], 100) && hasProductTerm(term, categories);
+    });
+    if (longer && categories.includes(deduped[0])) deduped[0] = longer;
   }
   return deduped;
 }
@@ -422,7 +438,9 @@ export function buildGooglePlacesDiscoveryQueries(
   const filters = query.filters ?? {};
   const language = searchLanguageFor(query);
   const countryIso = targetCountryCodes(query)[0]?.toUpperCase();
-  const intentQuery = withProductIntent(query, readProductIntent(filters), 'google_places');
+  const intent = readProductIntent(filters);
+  const intentQuery = withProductIntent(query, intent, 'google_places');
+  if (intent.confirmed_products.length && !productSearchAnchors(intentQuery).length) return [];
   const solarChannelGrid = !filters.buyer_segment && detectSolarChannelCategories(intentQuery).length > 0;
   const categories = localizedBaseCategoryTerms(intentQuery, language);
   if (categories.length === 0) return [];

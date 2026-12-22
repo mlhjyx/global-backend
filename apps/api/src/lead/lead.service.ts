@@ -24,7 +24,7 @@ import {
   leadCandidateBatchRef,
 } from './lead-qualified-snapshot';
 import { buildLeadPackage, type LeadPackage } from './lead-package';
-import { pendingBuyerGap, verifiedBuyerProof } from '../discovery/buyer-verification';
+import { allowsUnboundBuyer, pendingBuyerGapFields, verifiedBuyerProof } from '../discovery/buyer-verification';
 import { companyWebsiteDisplayAllowed, loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
 import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { observedLeadScores } from './scoring';
@@ -52,7 +52,7 @@ import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
-import { isDuplicateBuyer, representativeLeadWhere, buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter } from './lead-query-hygiene';
+import { isDuplicateBuyer, representativeLeadWhere, buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter, projectBuyerMatches } from './lead-query-hygiene';
 
 /** 列表/详情行的队列依据探针：只取一条 reject 裁决（有界），不把裁决历史拉进行。 */
 const REJECT_DECISION_PROBE = { where: { action: 'reject' }, select: { id: true }, take: 1 } as const;
@@ -76,10 +76,10 @@ export function buyerListFields(lead: { fitVerdict: string | null; fitReasons: u
       (!Object.hasOwn(raw, 'buyerRunId') && !Object.hasOwn(raw, 'buyerVerification'))) return {};
   const runId = buyerRunId(raw);
   const revision = !isLeadAcceptBlockedByFit(lead) ? buyerDecisionRevision(raw) : undefined;
-  const gap = lead.fitVerdict === 'weak' ? pendingBuyerGap((raw as Record<string, unknown>).buyerVerification) : undefined;
+  const gaps = lead.fitVerdict === 'weak' ? pendingBuyerGapFields((raw as Record<string, unknown>).buyerVerification) : {};
   const status = lead.fitVerdict === 'mismatch' ? 'excluded' : revision ? 'verified' : 'pending';
   return { buyerRevision: revision, fitReasons: { buyerRunId: runId ?? null,
-    buyerVerification: { version: 'buyer-list/v1', status, ...(gap ? { gap } : {}) } } };
+    buyerVerification: { version: 'buyer-list/v1', status, ...gaps } } };
 }
 
 @Injectable()
@@ -148,7 +148,7 @@ export class LeadService {
             orderBy: [{ scoredAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
           }),
         projectProductRows: async (rows) => {
-          const visible = filterVisibleLeadRows(rows, opts.includeUnjudged);
+          const visible = await projectBuyerMatches(tx, ctx.workspaceId, filterVisibleLeadRows(rows, opts.includeUnjudged));
           const companies = await tx.canonicalCompany.findMany({
             where: { id: { in: visible.map((row) => row.canonicalCompanyId) } },
             select: {
@@ -209,7 +209,7 @@ export class LeadService {
             include: { decisions: REJECT_DECISION_PROBE },
           }),
         projectProductRows: async (rows) => {
-          const visible = filterVisibleLeadRows(rows, includeUnjudged);
+          const visible = await projectBuyerMatches(tx, ctx.workspaceId, filterVisibleLeadRows(rows, includeUnjudged));
           // 附公司摘要（跨表查询而非 include：lead 与 canonical 无 Prisma relation）
           const companies = await tx.canonicalCompany.findMany({
             where: { id: { in: visible.map((lead) => lead.canonicalCompanyId) } },
@@ -265,10 +265,10 @@ export class LeadService {
         throw new NotFoundException({
           error: { code: 'NOT_FOUND', message: 'lead not found' },
         });
-      const lead = withQueueBasis(
+      const [lead] = await projectBuyerMatches(tx, ctx.workspaceId, [withQueueBasis(
         found,
         found.decisions.some((decision) => decision.action === 'reject'),
-      );
+      )]);
       const company = await tx.canonicalCompany.findUnique({
         where: { id: lead.canonicalCompanyId },
         include: { contacts: { include: { contactPoints: true } } },
@@ -390,15 +390,16 @@ export class LeadService {
   async leadPackage(ctx: RequestContext, leadId: string): Promise<LeadPackage> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       // 鲜度按联系人 ID 查证据；公司渠道与人员联系点重合时，交付前另作排除。
-      const lead = await tx.lead.findUnique({
+      const found = await tx.lead.findUnique({
         where: { id: leadId, AND: representativeLeadWhere() },
         include: { canonicalCompany: { include: { contacts: { select: { id: true } } } } },
       });
-      if (!lead) {
+      if (!found) {
         throw new NotFoundException({
           error: { code: 'NOT_FOUND', message: 'lead not found' },
         });
       }
+      const [lead] = await projectBuyerMatches(tx, ctx.workspaceId, [found]);
       const { canonicalCompany: { contacts, ...company }, ...leadFields } = lead;
       // 与 get()/decide() 同一条规则：联系人的证据行也算在内（valid_until 同样用它们）。
       const contactIds = contacts.map((contact) => contact.id);
@@ -904,6 +905,9 @@ export class LeadService {
             select: { version: true, companyAttributes: true },
           });
         if (!icp) throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'lead profile unavailable' } });
+        if (!runId && !allowsUnboundBuyer(icp.companyAttributes)) {
+          throw new ConflictException({ error: { code: 'INVALID_STATE', message: '缺少原任务中的产品核实依据，请重新核实。' } });
+        }
         await ensureBuyerRoleForDelivery(tx, icp.companyAttributes, {
           workspaceId: ctx.workspaceId, icpId: lead.icpId, companyId: lead.canonicalCompanyId, domain: company.domain,
         }, lead.fitReasons);
@@ -927,7 +931,7 @@ export class LeadService {
           }));
         if (typeof runId === 'string') {
           await reserveBuyerSeat(tx, { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId },
-            lead.canonicalCompanyId, company.domain, lead.fitReasons);
+            lead.canonicalCompanyId, company.domain, lead.fitReasons, icp.companyAttributes);
         }
         const manufacturerProofExpiresAt = (await loadManufacturerProofExpiries(
           tx, ctx.workspaceId, [effectiveCompany], evidenceByField,

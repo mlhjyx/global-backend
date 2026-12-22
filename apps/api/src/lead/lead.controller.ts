@@ -63,6 +63,29 @@ const PUBLISHED_NUMBER_SUMMARY_SCHEMA = {
   },
 } as const;
 
+const BUYER_VERIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['pending', 'verified', 'excluded'] },
+    gap: { type: 'string', enum: [...BUYER_GAPS], description: '待核时首项需补证的关系，不代表可采纳或可找人' },
+    specificationGap: {
+      type: 'object', additionalProperties: false, required: ['offeringId', 'missing'],
+      description: '仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。',
+      properties: {
+        offeringId: { type: 'string', format: 'uuid' },
+        missing: { type: 'array', minItems: 1, maxItems: 6, uniqueItems: true,
+          description: '该产品 mustHave 中尚未核实的序号，从 1 开始。',
+          items: { type: 'integer', minimum: 1, maximum: 6 } },
+      },
+    },
+  },
+};
+
+const LIST_FIT_REASONS_SCHEMA = {
+  type: 'object', nullable: true, additionalProperties: true,
+  properties: { buyerVerification: BUYER_VERIFICATION_SCHEMA },
+};
+
 /** Lead 行（六维分+队列）；完整字段结构化 DTO 待收口⑤ 一等 Signal 后定型。 */
 const LEAD_SCHEMA = {
   type: 'object',
@@ -238,10 +261,7 @@ const LEAD_PACKAGE_SCHEMA = {
         url: { type: 'string', format: 'uri' },
       } },
       buyerContactEligible: { type: 'boolean', description: '本轮交付与证据有效，找人仍须检查当前权限和许可' },
-      buyerVerification: { type: 'object', properties: {
-        status: { type: 'string', enum: ['pending', 'verified', 'excluded'] },
-        gap: { type: 'string', enum: [...BUYER_GAPS], description: '待核时首项需补证的关系，不代表可采纳或可找人' },
-      } },
+      buyerVerification: BUYER_VERIFICATION_SCHEMA,
     } },
     evidence: { type: 'array', items: { type: 'object' } },
     sanctions: {
@@ -503,6 +523,7 @@ export class LeadController {
     ...LEAD_SCHEMA,
     properties: {
       ...LEAD_SCHEMA.properties,
+      fitReasons: LIST_FIT_REASONS_SCHEMA,
       hasCompanyWrittenChannel: { type: 'boolean', nullable: true, description: '至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。' },
       hasNamedContactEmail: { type: 'boolean', nullable: true, description: '有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。' },
       channelSummary: {
@@ -630,6 +651,7 @@ export class LeadController {
     ...LEAD_SCHEMA,
     properties: {
       ...LEAD_SCHEMA.properties,
+      fitReasons: LIST_FIT_REASONS_SCHEMA,
       company: {
         type: 'object',
         nullable: true,

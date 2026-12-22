@@ -591,6 +591,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
               },
             },
           );
+          if (input.task === "discovery.qualify_fit" && input.filterFitAnnotations) {
+            gatewayResult = { ...gatewayResult, data: input.filterFitAnnotations(gatewayResult.data) as Output };
+          }
           if (vendorWebSearchActive) {
             const reqs =
               gatewayResult.webSearch?.webSearchRequests ??

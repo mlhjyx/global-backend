@@ -4,6 +4,8 @@ import Ajv from 'ajv';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { effectiveApprovedClaimsInTransaction, type EffectiveApprovedClaims } from '../claim/document-claim-basis';
+import { BadRequestException } from '@nestjs/common';
+import { productRequirementsSchema, readProductRequirements } from '../icp/product-requirements';
 import { loadConfirmedIcpProducts } from '../icp/live-product-scope';
 
 type Binding = { workspaceId: string; runId: string; planId: string; confirmationId: string; executionScopeDigest: string };
@@ -46,6 +48,7 @@ const allowed = {
   peer_exclusions: record(attributes('include_chinese_peers excluded_domains excluded_keywords excluded_business_models'), []),
   product_scope: record({
     schemaVersion: { const: 'icp-product-scope/v1' }, sellerCompanyId: uuid, selectionMode: { enum: ['profile_selected', 'explicit_override', 'legacy_unscoped'] }, strictBuyerRoles: nullable({ type: 'boolean' }),
+    productRequirements: { ...productRequirementsSchema, minItems: 1 },
     selectedBuyerRoles: strings, confirmedOfferingIds: strings, confirmedProducts: strings, targetMarkets: strings,
     items: { type: 'array', items: { ...record({
       name: text, status: text, offeringId: nullable(uuid), coreDigest: nullable(digest),
@@ -94,11 +97,22 @@ function project(value: unknown, schema: { properties?: Record<string, object>; 
   return result;
 }
 
+function validRequirements(attributes: unknown): boolean {
+  try {
+    readProductRequirements(attributes);
+    return true;
+  } catch (error) {
+    if (error instanceof BadRequestException) return false;
+    throw error;
+  }
+}
+
 function validProductBinding(snapshot: Pick<Snapshot, 'companyAttributes' | 'sellerCompanyId'>): boolean {
   const scope = snapshot.companyAttributes.product_scope;
   if (scope === undefined) return true;
   if (!scope || typeof scope !== 'object' || Array.isArray(scope) ||
       scope.sellerCompanyId !== snapshot.sellerCompanyId || !Array.isArray(scope.items)) return false;
+  if (!validRequirements(snapshot.companyAttributes)) return false;
   return scope.selectionMode === 'legacy_unscoped' ||
     scope.items.some(item => item && typeof item === 'object' && !Array.isArray(item) && item.status === 'confirmed');
 }
@@ -115,6 +129,8 @@ export function projectPlanProfile(icp: Profile, workspaceId: string) {
       icp.company.workspaceId !== workspaceId || icp.company.deletedAt ||
       [...icp.roles, ...icp.rules].some(row => row.icpId !== icp.id || row.workspaceId !== workspaceId))
     throw new Error('RUN_ICP_SCOPE_MISMATCH');
+  // Validate before projection, which would otherwise discard unrecognized requirement fields.
+  if (!validRequirements(icp.companyAttributes)) throw new RunIcpUnavailable('RUN_ICP_SNAPSHOT_INVALID');
   const { name, summary, industry, version } = icp.company;
   const profile = {
     schemaVersion: 1 as const, icpId: icp.id, icpVersion: icp.version, name: icp.name,

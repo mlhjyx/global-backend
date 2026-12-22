@@ -1,5 +1,9 @@
 import { assertWorkspaceAvailable, loadRunIcp, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { buyerRoleStatus } from '../discovery/buyer-role-scope';
+import {
+  allowsUnboundBuyer, buyerVerificationFor, needsRelationshipReview, pendingBuyerGapFields, verifiedBuyerProof, verifiedBuyerProofFor,
+} from '../discovery/buyer-verification';
+import { buyerRunId } from '../discovery/delivery-binding';
 import { fallbackSourcePolicyDomain } from '../discovery/source-policy-scope';
 import { publicSourceActive } from '../discovery/public-source-policy';
 import { Prisma } from '@prisma/client';
@@ -144,14 +148,67 @@ export async function lockBuyerProjection(
   const reasons = lead?.reasons;
   const fields = reasons && typeof reasons === 'object' && !Array.isArray(reasons) ? reasons : {};
   const buyerRoleEvidence = await retainedRoleEvidence(tx, workspaceId, icpId, companyId, fields);
+  const gaps = needsRelationshipReview(fields.buyerVerification)
+    ? { gap: 'relationship' as const, specificationGap: undefined } : pendingBuyerGapFields(fields.buyerVerification);
+  const keepGap = gaps.gap === 'specification' ||
+    ((gaps.gap === 'market' || gaps.gap === 'relationship') && !!buyerRunId(fields));
   return {
     duplicate: isDuplicateBuyer(reasons, lead?.status),
     metadata: {
       ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
+      ...(keepGap ? { buyerVerification: buyerVerificationFor({
+        verdict: 'weak', buyerGap: gaps.gap, specificationGap: gaps.specificationGap,
+      }) } : {}),
       ...(typeof fields.buyerRunId === 'string' ? { buyerRunId: fields.buyerRunId } : {}),
       ...(fields.buyerRepresentative ? { buyerRepresentative: fields.buyerRepresentative } : {}),
     },
   };
+}
+
+// One batch of frozen profiles per page. Live checks still run at acceptance and L2.
+export async function projectBuyerMatches<T extends { fitVerdict: string | null; fitReasons: Prisma.JsonValue; icpId: string }>(
+  tx: Prisma.TransactionClient, workspaceId: string, leads: T[],
+): Promise<T[]> {
+  const ids = new Set<string>();
+  const legacyIds = new Set<string>();
+  for (const lead of leads) {
+    if (lead.fitVerdict !== 'match') continue;
+    const runId = buyerRunId(lead.fitReasons);
+    if (runId) ids.add(runId);
+    else legacyIds.add(lead.icpId);
+  }
+  if (!ids.size && !legacyIds.size) return leads;
+  const runs = ids.size ? await tx.discoveryRun.findMany({ where: { workspaceId, id: { in: [...ids] } },
+    select: { id: true, icpId: true, icpSnapshot: true } }) : [];
+  const byId = new Map(runs.map(run => [run.id, run]));
+  const profiles = legacyIds.size ? await tx.icpDefinition.findMany({
+    where: { workspaceId, id: { in: [...legacyIds] } }, select: { id: true, companyAttributes: true },
+  }) : [];
+  const unbound = new Set(profiles.filter(row => allowsUnboundBuyer(row.companyAttributes)).map(row => row.id));
+  return leads.map(lead => {
+    if (lead.fitVerdict !== 'match') return lead;
+    const runId = buyerRunId(lead.fitReasons);
+    const reasons = lead.fitReasons && typeof lead.fitReasons === 'object' && !Array.isArray(lead.fitReasons)
+      ? lead.fitReasons : {};
+    if (!runId && unbound.has(lead.icpId) && !Object.hasOwn(reasons, 'buyerRunId') &&
+        !Object.hasOwn(reasons, 'buyerVerification')) return lead;
+    const run = runId ? byId.get(runId) : undefined;
+    const snap = run?.icpSnapshot;
+    const proof = reasons.buyerVerification;
+    const bound = run?.icpId === lead.icpId && snap && typeof snap === 'object' && !Array.isArray(snap) &&
+      snap.workspaceId === workspaceId && snap.runId === runId && snap.icpId === lead.icpId &&
+      snap.companyAttributes && typeof snap.companyAttributes === 'object' && !Array.isArray(snap.companyAttributes);
+    if (bound && verifiedBuyerProofFor(proof, snap.companyAttributes)) return lead;
+    const gaps = pendingBuyerGapFields(proof);
+    const gap = gaps.gap ?? (bound && needsRelationshipReview(proof) ? 'relationship'
+      : (bound && verifiedBuyerProof(proof)) || (!runId && !unbound.has(lead.icpId))
+      ? 'specification' : 'source');
+    // Keep the original source identities internal so the package redacts private URLs.
+    return { ...lead, fitVerdict: 'weak', fitReasons: { ...reasons, buyerVerification: {
+      ...(proof && typeof proof === 'object' && !Array.isArray(proof) ? { url: proof.url, support: proof.support } : {}),
+      ...buyerVerificationFor({ verdict: 'weak', buyerGap: gap, specificationGap: gaps.specificationGap }),
+    } } };
+  });
 }
 
 export function isDuplicateBuyer(reasons: unknown, status: unknown): boolean {

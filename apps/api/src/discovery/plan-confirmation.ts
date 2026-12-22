@@ -5,6 +5,8 @@ import type { PlanQueryShape } from './icp-to-cpv';
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { DiscoveryPlanConfirmation, DiscoveryQueryPlan, Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
+import Ajv from 'ajv';
+import { confirmedRequirementsSchema } from '../icp/product-requirements';
 import type { ConfirmScopeDto } from '../icp/dto/qualification.dto';
 import { readPlanScope, scopeConflict } from './plan-scope';
 
@@ -31,11 +33,15 @@ function receipt(row: DiscoveryPlanConfirmation) {
     confirmedAt: row.confirmedAt.toISOString(), seenScopeDigest: row.seenScopeDigest, summary: displaySummary(row.summary) };
 }
 
+const validRequirements = new Ajv().compile(confirmedRequirementsSchema);
+
 function displaySummary(value: Prisma.JsonValue) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) scopeConflict('INVALID_PLAN');
-  const { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount,
+  const { sellerCompanyId, confirmedProducts, productRequirements, markets, sources, buyerRoleLimit, queryCount,
     ruleCount, exclusionCount, estimatedVolume, estimatedCostCents } = value;
+  if (productRequirements !== undefined && !validRequirements(productRequirements)) scopeConflict('INVALID_PLAN');
   return { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount,
+    ...(productRequirements !== undefined ? { productRequirements } : {}),
     ruleCount, exclusionCount, estimatedVolume, estimatedCostCents };
 }
 
