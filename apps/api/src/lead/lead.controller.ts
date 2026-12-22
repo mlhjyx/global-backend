@@ -81,6 +81,27 @@ const BUYER_VERIFICATION_SCHEMA = {
   },
 };
 
+// Package v1 predates the specification reason. Existing clients switch on
+// the six published values, so expose the narrower reason as optional detail.
+const PACKAGE_VERIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: BUYER_VERIFICATION_SCHEMA.properties.status,
+    gap: {
+      ...BUYER_VERIFICATION_SCHEMA.properties.gap,
+      enum: BUYER_GAPS.filter(gap => gap !== 'specification'),
+    },
+    productGapKind: {
+      type: 'string', enum: ['specification'],
+      description: '仅在 pending 且 gap 为 product 时标明必要规格待核。',
+    },
+    specificationGap: {
+      ...BUYER_VERIFICATION_SCHEMA.properties.specificationGap,
+      description: '仅在必要规格待核且能定位条件时提供商品标识和条件序号。',
+    },
+  },
+};
+
 const LIST_FIT_REASONS_SCHEMA = {
   type: 'object', nullable: true, additionalProperties: true,
   properties: { buyerVerification: BUYER_VERIFICATION_SCHEMA },
@@ -261,7 +282,7 @@ const LEAD_PACKAGE_SCHEMA = {
         url: { type: 'string', format: 'uri' },
       } },
       buyerContactEligible: { type: 'boolean', description: '本轮交付与证据有效，找人仍须检查当前权限和许可' },
-      buyerVerification: BUYER_VERIFICATION_SCHEMA,
+      buyerVerification: PACKAGE_VERIFICATION_SCHEMA,
     } },
     evidence: { type: 'array', items: { type: 'object' } },
     sanctions: {
@@ -698,7 +719,16 @@ export class LeadController {
   })
   @ApiEnvelope(LEAD_PACKAGE_SCHEMA)
   async leadPackage(@Ctx() ctx: RequestContext, @Param('leadId', ParseUUIDPipe) leadId: string) {
-    return envelope(await this.leads.leadPackage(ctx, leadId));
+    const pkg = await this.leads.leadPackage(ctx, leadId);
+    const proof = pkg.fit.buyerVerification;
+    if (proof?.gap !== 'specification') return envelope(pkg);
+    return envelope({
+      ...pkg,
+      fit: {
+        ...pkg.fit,
+        buyerVerification: { ...proof, gap: 'product' as const, productGapKind: 'specification' as const },
+      },
+    });
   }
 
   @Post('leads/:leadId/outcomes')
