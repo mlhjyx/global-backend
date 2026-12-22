@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { DocumentLimitsService } from './document-limits.service';
+import { DocumentLimitsController } from './document-limits.controller';
 import {
   SellerCompanyDocumentsController,
   SellerDocumentsController,
@@ -14,8 +16,9 @@ import { SellerDocumentClaimsService } from './seller-document-claims.service';
 import { EmbeddingsClient } from '../infra-clients/embeddings.client';
 
 @Module({
-  controllers: [SellerCompanyDocumentsController, SellerDocumentsController, SellerDocumentClaimsController],
+  controllers: [SellerCompanyDocumentsController, SellerDocumentsController, SellerDocumentClaimsController, DocumentLimitsController],
   providers: [
+    DocumentLimitsService,
     SellerDocumentsService,
     SellerDocumentClaimsService,
     EmbeddingsClient,

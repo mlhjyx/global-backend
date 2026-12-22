@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { PrismaService } from '../prisma/prisma.service';
-import { SELLER_DOCUMENT_QUOTA } from '../seller-knowledge/seller-documents.service';
+import { readDocumentLimits, SELLER_DOCUMENT_QUOTA } from '../seller-knowledge/document-limits.service';
 import type {
   UpdateWorkspaceDto,
   WorkspaceUsageSummaryDto,
@@ -43,9 +43,10 @@ function summarizeCompanies(
 }
 
 function summarizeSellerDocuments(
+  limits: Awaited<ReturnType<typeof readDocumentLimits>>,
   rows: ReadonlyArray<{
     status: string;
-    _count: { _all: number };
+    _count: { _all: number; contentHash: number };
     _sum: { sizeBytes: bigint | null };
   }>,
 ) {
@@ -59,13 +60,13 @@ function summarizeSellerDocuments(
     readyBytes: 0,
     pendingUploadBytes: 0,
     quota: {
-      maxPerWorkspace: SELLER_DOCUMENT_QUOTA.perWorkspace,
-      maxPerCompany: SELLER_DOCUMENT_QUOTA.perCompany,
+      maxPerWorkspace: limits.maxPerWorkspace,
+      maxPerCompany: limits.maxPerCompany,
       maxBytesPerWorkspace: SELLER_DOCUMENT_QUOTA.bytesPerWorkspace,
     },
   };
   for (const row of rows) {
-    const count = row._count._all;
+    const count = row.status === 'rejected' ? row._count.contentHash : row._count._all;
     const bytes = Number(row._sum.sizeBytes ?? 0n);
     result.total += count;
     result.totalBytes += bytes;
@@ -139,6 +140,7 @@ export class WorkspaceService {
       const [
         companyGroups,
         sellerDocGroups,
+        documentLimits,
         icpsTotal,
         discoveryGroups,
         canonicalCompanyGroups,
@@ -156,9 +158,10 @@ export class WorkspaceService {
         tx.sellerDocument.groupBy({
           by: ['status'],
           where: { deletedAt: null },
-          _count: { _all: true },
+          _count: { _all: true, contentHash: true },
           _sum: { sizeBytes: true },
         }),
+        readDocumentLimits(tx, ctx.workspaceId),
         tx.icpDefinition.count(),
         tx.discoveryRun.groupBy({
           by: ['status'],
@@ -193,7 +196,7 @@ export class WorkspaceService {
       return {
         workspaceId: ctx.workspaceId,
         companies: summarizeCompanies(companyGroups),
-        sellerDocuments: summarizeSellerDocuments(sellerDocGroups),
+        sellerDocuments: summarizeSellerDocuments(documentLimits, sellerDocGroups),
         icps: { total: icpsTotal },
         discoveryRuns: summarizeDiscoveryRuns(discoveryGroups),
         canonicalCompanies: summarizeCanonicalCompanies(canonicalCompanyGroups),

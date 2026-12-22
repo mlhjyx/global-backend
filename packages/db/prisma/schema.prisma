@@ -34,6 +34,7 @@ enum RuntimeProcessState {
 // ── Tenancy & infrastructure ──────────────────────────────────────────────
 
 model Workspace {
+  sellerDocumentLimits SellerDocumentLimit[]
   communicationReceipts CommunicationReceipt[]
   communicationDailyQuotas CommunicationDailyQuota[]
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
@@ -619,6 +620,7 @@ model CompanyProfile {
   offerings                 Offering[]
   sources                   KnowledgeSource[]
   sellerDocuments           SellerDocument[]
+  sellerDocumentRejections  SellerDocumentRejection[]
   claims                    Claim[]
   icps                      IcpDefinition[]
   sites                     Site[]
@@ -703,6 +705,49 @@ model UnderstandingStageRun {
   @@map("understanding_stage_run")
 }
 
+/// Immutable quota revisions. No row means the existing environment defaults (version zero).
+model SellerDocumentLimit {
+  workspaceId     String   @map("workspace_id") @db.Uuid
+  version         Int
+  operationId     String   @map("operation_id") @db.Uuid
+  maxPerWorkspace Int      @map("max_per_workspace")
+  maxPerCompany   Int      @map("max_per_company")
+  expectedUsage   String   @map("expected_usage") @db.VarChar(64)
+  appliedAt       DateTime @default(now()) @map("applied_at") @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([workspaceId, version])
+  @@unique([workspaceId, operationId])
+  @@map("seller_document_limit")
+}
+
+/// One authorized quota refusal, even if no document was created. No filenames or upload URLs.
+model SellerDocumentRejection {
+  workspaceId     String   @map("workspace_id") @db.Uuid
+  requestId       String   @map("request_id") @db.Uuid
+  companyId       String   @map("company_id") @db.Uuid
+  operationId     String?  @map("operation_id") @db.Uuid
+  requestHash     String   @map("request_hash") @db.VarChar(64)
+  version         Int
+  maxPerWorkspace Int      @map("max_per_workspace")
+  maxPerCompany   Int      @map("max_per_company")
+  workspaceCount  Int      @map("workspace_count")
+  companyCount    Int      @map("company_count")
+  workspaceBytes  BigInt   @map("workspace_bytes")
+  requestedBytes  BigInt   @map("requested_bytes")
+  maxBytesPerWorkspace BigInt @map("max_bytes_per_workspace")
+  dimension       String
+  decidedAt       DateTime @default(now()) @map("decided_at") @db.Timestamptz(3)
+
+  company CompanyProfile @relation(fields: [companyId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([workspaceId, requestId])
+  @@index([workspaceId, operationId])
+  @@index([workspaceId, decidedAt])
+  @@map("seller_document_rejection")
+}
+
 /// 卖家资料库文档（模块 02，Phase 2）：挂公司档案的原始资料。
 /// 原始文档严格按空间隔离（RLS + bucket 前缀，CONFIDENTIAL_TENANT）；软删 + DSR 物理删。
 /// 活跃内容唯一性由迁移里的部分唯一索引持有（WHERE deleted_at IS NULL）——Prisma 不表达。
@@ -711,6 +756,13 @@ model SellerDocument {
   workspaceId         String    @map("workspace_id") @db.Uuid
   companyId           String    @map("company_id") @db.Uuid
   uploadedBy          String    @map("uploaded_by") @db.Uuid
+  /// Positive while the initial URL is being signed. NULL once any attempt succeeds or for legacy uploads.
+  unissuedSigners     Int?      @map("unissued_signers")
+  admissionKey        String?   @map("admission_key") @db.Uuid
+  admissionVersion    Int       @default(0) @map("admission_version")
+  uploadActivityAt    DateTime? @map("upload_activity_at") @db.Timestamptz(3)
+  multipartUploadId   String?   @map("multipart_upload_id") @db.VarChar(512)
+  multipartCompleteHash String? @map("multipart_complete_hash") @db.VarChar(64)
   filename            String
   mime                String
   sizeBytes           BigInt    @map("size_bytes")
@@ -739,6 +791,7 @@ model SellerDocument {
   company CompanyProfile        @relation(fields: [companyId], references: [id], onDelete: Cascade)
   chunks  SellerDocumentChunk[]
 
+  @@unique([workspaceId, admissionKey])
   @@unique([id, workspaceId])
   @@index([workspaceId, companyId, status, createdAt])
   @@map("seller_document")

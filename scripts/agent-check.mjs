@@ -105,6 +105,9 @@ function runChecks({ changed, base, head }) {
     add(`syntax:${path}`, run(process.execPath, ['--check', resolve(root, path)]));
   }
   if (mode === 'full') {
+    add('durable-regression', run(process.execPath, [
+      '--experimental-strip-types', '--test', 'scripts/regression/discovery-stop.test.mjs',
+    ]));
     if (!existsSync(resolve(root, 'node_modules'))) {
       checks.push({ id: 'dependencies', required: true, status: 'skipped', reason: 'node_modules is absent; no install is performed by agent-check' });
     } else if (repository === 'backend') {
@@ -114,6 +117,7 @@ function runChecks({ changed, base, head }) {
         ['api-build', ['--fail-if-no-match', '--filter', '@global/api', 'build']],
         ['api-lint', ['--fail-if-no-match', '--filter', '@global/api', 'lint']],
       ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+      add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
     } else if (repository === 'gain-saas') {
       for (const [id, args] of [
         ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],

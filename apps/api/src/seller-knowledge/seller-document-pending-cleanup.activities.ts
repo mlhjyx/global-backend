@@ -1,4 +1,7 @@
 import { Logger } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { lockDocumentQuota } from './document-limits.service';
+import { PENDING_UPLOAD_EXPIRED_CODE, resolveSellerDocumentPendingUploadTtlHours } from './seller-document-reservation';
 import { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import { sellerDocumentStagingKey } from './seller-documents.service';
@@ -7,23 +10,14 @@ import {
   type SellerDocumentsStorage,
 } from './seller-documents.storage';
 
-export const PENDING_UPLOAD_EXPIRED_CODE = 'PENDING_UPLOAD_EXPIRED' as const;
-export const DEFAULT_SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS = 24;
+export {
+  PENDING_UPLOAD_EXPIRED_CODE,
+  DEFAULT_SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS,
+  resolveSellerDocumentPendingUploadTtlHours,
+} from './seller-document-reservation';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-export function resolveSellerDocumentPendingUploadTtlHours(
-  env: NodeJS.ProcessEnv = process.env,
-): number {
-  const raw = env.SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS?.trim();
-  if (!raw) return DEFAULT_SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 720) {
-    return DEFAULT_SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS;
-  }
-  return parsed;
-}
 
 function clampInt(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -32,7 +26,7 @@ function clampInt(value: number, min: number, max: number): number {
 
 export interface SellerDocumentPendingCleanupActivityDeps {
   readonly prisma: PrismaService;
-  readonly storage: Pick<SellerDocumentsStorage, 'delete'>;
+  readonly storage: Pick<SellerDocumentsStorage, 'delete' | 'head' | 'abortMultipartUpload'>;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -121,15 +115,20 @@ export function createSellerDocumentPendingCleanupActivities(
       let failedRows = 0;
       let hasMore = false;
 
+      const workspaceId = input.workspaceId.toLowerCase();
+      const stale = Prisma.sql`
+        "workspace_id" = ${workspaceId}::uuid
+        AND "status" IN ('pending_upload', 'committing')
+        AND "deleted_at" IS NULL
+        AND ("lease_until" IS NULL OR "lease_until" <= statement_timestamp())
+        AND COALESCE("upload_activity_at", "created_at" AT TIME ZONE 'UTC')
+          <= statement_timestamp() - make_interval(hours => ${olderThanHours}::integer)
+      `;
       for (let batch = 0; batch < maxBatches; batch += 1) {
-        const candidates = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-          tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-            SELECT "id"::text AS id
-            FROM "seller_document"
-            WHERE "workspace_id" = ${input.workspaceId}::uuid
-              AND "status" = 'pending_upload'
-              AND "deleted_at" IS NULL
-              AND "created_at" <= statement_timestamp() - make_interval(hours => ${olderThanHours}::integer)
+        const candidates = await deps.prisma.withWorkspace(workspaceId, (tx) =>
+          tx.$queryRaw<Array<{ id: string; companyId: string }>>(Prisma.sql`
+            SELECT "id", "company_id" AS "companyId"
+            FROM "seller_document" WHERE ${stale}
             ORDER BY "created_at" ASC, "id" ASC
             LIMIT ${batchLimit}::integer
           `),
@@ -141,71 +140,75 @@ export function createSellerDocumentPendingCleanupActivities(
 
         let progressedInBatch = false;
         for (const candidate of candidates) {
+          const token = randomUUID();
           try {
-            const outcome = await deps.prisma.withWorkspace(
-              input.workspaceId,
-              async (tx): Promise<'deleted' | 'skipped' | 'mismatch'> => {
-                const locked = await tx.$queryRaw<
-                  Array<{ id: string; object_key: string }>
-                >(Prisma.sql`
-                  SELECT "id"::text AS id, "object_key" AS object_key
-                  FROM "seller_document"
-                  WHERE "id" = ${candidate.id}::uuid
-                    AND "workspace_id" = ${input.workspaceId}::uuid
-                    AND "status" = 'pending_upload'
-                    AND "deleted_at" IS NULL
-                    AND "created_at" <= statement_timestamp() - make_interval(hours => ${olderThanHours}::integer)
-                  FOR UPDATE SKIP LOCKED
-                `);
-                const row = locked[0];
-                if (!row) return 'skipped';
-
-                const expectedKey = sellerDocumentStagingKey(
-                  input.workspaceId,
-                  row.id,
-                );
-                if (row.object_key !== expectedKey) {
-                  logger.warn(
-                    `skipping stale pending_upload ${row.id} due to unexpected staging key`,
-                  );
-                  return 'mismatch';
-                }
-
-                try {
-                  await deps.storage.delete(row.object_key);
-                } catch (error) {
-                  if (!isS3NotFoundError(error)) throw error;
-                  s3NotFoundCount += 1;
-                }
-
-                await tx.$executeRaw(Prisma.sql`
-                  UPDATE "seller_document"
-                  SET "status" = 'deleted',
-                      "deleted_at" = statement_timestamp(),
-                      "processing_error_code" = ${PENDING_UPLOAD_EXPIRED_CODE},
-                      "lease_token" = NULL,
-                      "lease_until" = NULL,
-                      "updated_at" = statement_timestamp()
-                  WHERE "id" = ${row.id}::uuid
-                    AND "workspace_id" = ${input.workspaceId}::uuid
-                    AND "status" = 'pending_upload'
-                    AND "deleted_at" IS NULL
-                `);
-                return 'deleted';
-              },
-            );
-            if (outcome === 'deleted') {
+            const row = await deps.prisma.withWorkspace(workspaceId, async (tx) => {
+              await lockDocumentQuota(tx, workspaceId, candidate.companyId);
+              const [locked] = await tx.$queryRaw<Array<{
+                id: string; objectKey: string; uploadId: string | null; completed: string | null;
+              }>>(Prisma.sql`
+                SELECT id, object_key AS "objectKey", multipart_upload_id AS "uploadId",
+                       multipart_complete_hash AS "completed"
+                FROM seller_document
+                WHERE id = ${candidate.id}::uuid AND company_id = ${candidate.companyId}::uuid AND ${stale}
+                FOR UPDATE SKIP LOCKED
+              `);
+              if (!locked) return null;
+              if (locked.objectKey !== sellerDocumentStagingKey(workspaceId, locked.id)) {
+                skippedMismatchCount += 1;
+                return null;
+              }
+              await tx.sellerDocument.update({
+                where: { id: locked.id },
+                data: {
+                  processingErrorCode: PENDING_UPLOAD_EXPIRED_CODE,
+                  leaseToken: token, leaseUntil: new Date(Date.now() + 600_000),
+                },
+              });
+              return locked;
+            });
+            if (!row) continue;
+            // Storage calls happen after the claim commits. A failed or unknown
+            // cleanup remains counted, closed to uploads and eligible for retry.
+            if (row.uploadId && !row.completed) {
+              try {
+                await deps.storage.abortMultipartUpload(row.objectKey, row.uploadId);
+              } catch (error) {
+                if ((error as { name?: string })?.name !== 'NoSuchUpload') throw error;
+              }
+            }
+            if (await deps.storage.head(row.objectKey)) {
+              try {
+                await deps.storage.delete(row.objectKey);
+              } catch (error) {
+                if (!isS3NotFoundError(error)) throw error;
+                s3NotFoundCount += 1;
+              }
+            } else {
+              s3NotFoundCount += 1;
+            }
+            const released = await deps.prisma.withWorkspace(workspaceId, async (tx) => {
+              await lockDocumentQuota(tx, workspaceId, candidate.companyId);
+              return tx.sellerDocument.updateMany({
+                where: { id: row.id, deletedAt: null, leaseToken: token, processingErrorCode: PENDING_UPLOAD_EXPIRED_CODE },
+                data: {
+                  status: 'deleted', deletedAt: new Date(), leaseToken: null, leaseUntil: null,
+                  multipartUploadId: null, multipartCompleteHash: null, unissuedSigners: null,
+                },
+              });
+            });
+            if (released.count === 1) {
               deletedCount += 1;
               progressedInBatch = true;
-            } else if (outcome === 'mismatch') {
-              skippedMismatchCount += 1;
             }
-          } catch (error) {
+          } catch {
             failedRows += 1;
-            logger.warn(
-              `stale pending_upload cleanup failed for ${candidate.id}: ${
-                error instanceof Error ? error.message.slice(0, 120) : 'unknown'
-              }`,
+            logger.warn(`stale pending_upload cleanup failed for ${candidate.id}`);
+            await deps.prisma.withWorkspace(workspaceId, (tx) =>
+              tx.sellerDocument.updateMany({
+                where: { id: candidate.id, deletedAt: null, leaseToken: token, processingErrorCode: PENDING_UPLOAD_EXPIRED_CODE },
+                data: { leaseToken: null, leaseUntil: null },
+              }),
             );
           }
         }

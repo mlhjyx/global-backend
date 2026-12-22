@@ -99,6 +99,8 @@ jobs:
           set -euo pipefail
           BASE=$(git rev-parse HEAD^1)
           node scripts/check-repository.mjs "$BASE"
+          node --experimental-strip-types --test scripts/regression/discovery-stop.test.mjs
+          node --test scripts/regression/document-signing.test.mjs
           node scripts/supply-chain-source-policy.mjs validate-sources --repository-root "$PWD"
           node scripts/check-engine-contracts.mjs "$BASE"
           node scripts/check-observability.mjs
