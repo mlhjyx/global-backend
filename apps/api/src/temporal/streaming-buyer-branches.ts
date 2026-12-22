@@ -2,7 +2,7 @@ import { normalizeCountryValue } from '../discovery/company-normalization';
 import { normalizeCompanyName } from '../discovery/identity';
 import type { Prisma } from '@prisma/client';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
-import { companyRegistration, samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
+import { companyLei, companyRegistration, samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
 import { boundRegistration, readBuyerOperator, registrableBuyerRelation } from '../discovery/streaming/buyer-operator';
 import type { RunEventInput } from '../discovery/run2/run-events';
 import { STREAMING_L1_BUYER_PSC_MAX_HOPS } from '../execution-limits/streaming-l1-limits';
@@ -81,6 +81,9 @@ function related(a: Buyer, b: Buyer): boolean {
   const left = boundRegistration(a.attributes) ?? a.operator;
   const right = boundRegistration(b.attributes) ?? b.operator;
   if (left && right && left.scheme === right.scheme && left.number === right.number) return true;
+  const leiA = companyLei(a.attributes);
+  const leiB = companyLei(b.attributes);
+  if (leiA && leiA === leiB && (!left || !right || left.scheme !== right.scheme)) return true;
   if (a.independentPurchasing || b.independentPurchasing) return false;
   const countryA = normalizeCountryValue(a.country);
   const countryB = normalizeCountryValue(b.country);
@@ -90,6 +93,7 @@ function related(a: Buyer, b: Buyer): boolean {
       hasCrossBorderTargetOps(a, countryB) || hasCrossBorderTargetOps(b, countryA);
     return crossBorderTargetMatch && sameCrossBorderGroupProof(a, b);
   }
+  if (leiA && leiB && leiA !== leiB) return samePurchasingCompany(a, b);
   const domain = registrableBuyerRelation(a, b);
   if (domain) return 'match' in domain;
   if (left && right && left.scheme === right.scheme && a.domain && a.domain === b.domain) return false;
@@ -216,10 +220,14 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
     select: { id: true, canonicalCompanyId: true, status: true, fitReasons: true,
       decisions: { where: { workspaceId, action: 'accept' }, take: 1, select: { id: true } } },
   });
+  // A delayed retry may propose a better representative, but cannot displace a frozen delivery.
+  const run = await tx.discoveryRun.findFirst({ where: { workspaceId, id: runId, icpId }, select: { stats: true } });
+  const frozen = record(record(run?.stats).streamingDelivery).companyIds;
+  const locked = new Set(Array.isArray(frozen) ? frozen : []);
   const byCompany = new Map(leads.map(l => [l.canonicalCompanyId, l]));
   for (const buyer of members) {
     const lead = byCompany.get(buyer.id);
-    buyer.accepted = Boolean(lead?.decisions.length && ['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(lead.status));
+    buyer.accepted = locked.has(buyer.id) || Boolean(lead?.decisions.length && ['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(lead.status));
   }
   members.sort((a, b) => Number(b.accepted) - Number(a.accepted) || compareEvidence(a, b));
   const groups: Buyer[][] = [];

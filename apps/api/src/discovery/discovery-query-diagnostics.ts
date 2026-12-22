@@ -264,14 +264,39 @@ export function mergeDiscoveryQueryDiagnostics(
 
 /** Join the HTTP view by frozen ordinal. The strict v1 storage and receipt identity stay replayable. */
 export function queryDiagnosticsForRead(stats: unknown): unknown {
-  const root = record(stats);
+  const stored = record(stats);
+  if (!stored) return stats;
+  const root = projectDeliveryStats(stored);
   const segments = record(record(root?.queryLoss)?.querySegments);
   const diagnostics = record(root?.queryDiagnostics);
-  if (!segments || !diagnostics || !Array.isArray(diagnostics.entries)) return stats;
+  if (!segments || !diagnostics || !Array.isArray(diagnostics.entries)) return root;
   const entries = diagnostics.entries.map(entry => {
     const row = record(entry);
     const segment = row ? buyerSegment(segments[String(row.queryOrdinal)]) : undefined;
     return segment ? { ...row, buyerSegment: segment } : entry;
   });
   return { ...root, queryDiagnostics: { ...diagnostics, entries } };
+}
+
+export function projectDeliveryStats(stored: Record<string, unknown>): Record<string, unknown> {
+  // Do not project the internal grant, revision hashes or the complete company id arrays.
+  const { streamingEarlyAcceptedCompanyIds: _early, streamingResumedCompanyIds: _prior,
+    streamingResumeRunId: _origin, streamingDelivery: raw, streamingEarlyAcceptedRevisions: _revisions,
+    streamingAdditionalCompanyIds: additional, streamingUnavailableCompanyIds: _unavailable,
+    streamingCarriedCompanyIds: _carried, streamingRecallSatisfied: _satisfied,
+    l0_admission_snapshot: _admission, ...rest } = stored;
+  const lock = record(raw);
+  const root = {
+    ...rest,
+    ...(lock?.version === 'streaming-delivery/v1' && Array.isArray(lock.companyIds) &&
+        Array.isArray(lock.resumedCompanyIds) ? { streamingDelivery: {
+          version: lock.version, deliveryTarget: lock.deliveryTarget, lockedAt: lock.lockedAt,
+          lockedCount: lock.companyIds.length, resumedCount: lock.resumedCompanyIds.length,
+          verifiedCount: lock.verifiedCount, additionalCount: Array.isArray(additional) ? additional.length : 0,
+          unavailableCount: Array.isArray(lock.unavailableAcceptedCompanyIds) ? lock.unavailableAcceptedCompanyIds.length : 0,
+          overTechnicalLimit: stored.streamingL1OverTechnicalLimit ?? 0,
+          contactRestricted: lock.contactAllowed !== true,
+        } } : {}),
+  } as Record<string, unknown>;
+  return root;
 }

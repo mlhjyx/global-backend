@@ -1,3 +1,4 @@
+import { isISO8601 } from 'class-validator';
 import { createHash } from 'node:crypto';
 import { isContactFreeText, isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
@@ -92,6 +93,15 @@ export function captureSalesEvidence(
     }));
 }
 
+export function currentSalesObservation(value: unknown, now = Date.now()): value is string {
+  // Provider timestamps can carry an explicit UTC offset. Reject zone-less dates and
+  // calendar overflows, then compare instants rather than a particular serialization.
+  if (typeof value !== 'string' || value.length > 40 || !isISO8601(value, { strict: true, strictSeparator: true }) ||
+      !/T.*(?:Z|[+-]\d\d:?\d\d)$/u.test(value)) return false;
+  const age = now - Date.parse(value);
+  return age >= -5 * 60_000 && age < MAX_AGE_MS;
+}
+
 export function validSalesEvidence(
   items: unknown,
   domain: string,
@@ -106,15 +116,14 @@ export function validSalesEvidence(
     if (!item || !salesEvidenceUrl(item.url, domain, vocabulary, verifiedOrigins) || typeof item.quote !== 'string' ||
       !businessStatement(item.quote, vocabulary, productTags) || typeof item.pageHash !== 'string' || !/^[0-9a-f]{64}$/u.test(item.pageHash) ||
       typeof item.observedAt !== 'string') return false;
-    const age = now - Date.parse(item.observedAt);
-    return age >= -5 * 60_000 && age < MAX_AGE_MS && new Date(item.observedAt).toISOString() === item.observedAt;
-  }).sort((a, b) => b.observedAt.localeCompare(a.observedAt)).filter(item => {
+    return currentSalesObservation(item.observedAt, now);
+  }).sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt)).filter(item => {
     const key = item.url + '\n' + item.quote;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   }).slice(0, 6).map(({url, quote, products, observedAt, pageHash}) => ({
-    url, quote, observedAt, pageHash,
+    url, quote, observedAt: new Date(observedAt).toISOString(), pageHash,
     products: Array.isArray(products) ? products.filter(tag => typeof tag === 'string' && vocabulary.includes(tag) && quote.toLowerCase().includes(tag.toLowerCase()) && isContactFreeText(tag)).slice(0, 4) : [],
   }));
 }

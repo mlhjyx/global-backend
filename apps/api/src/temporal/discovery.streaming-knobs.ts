@@ -12,6 +12,9 @@ export const STREAMING_L2_CONCURRENCY_DEFAULT = 2;
 export const STREAMING_L2_PARALLEL_PATCH_ID = 'streaming-l2-parallel-and-watch-v1';
 export const STREAMING_L2_PARALLEL_CONCURRENCY = 4;
 export const STREAMING_L2_PRIORITY_PATCH = 'streaming-l2-priority-pool-v2';
+export const STREAMING_DELIVERY_PATCH = 'streaming-verified-delivery-v1';
+/** Bounded history per L2 execution. The delivery target lives on the admitted command. */
+export const STREAMING_DELIVERY_PAGE_SIZE = 50;
 export const STREAMING_L1_MICRO_BATCH_SIZE_DEFAULT = 10;
 export const STREAMING_L1_MICRO_BATCH_CONCURRENCY_DEFAULT = 4;
 

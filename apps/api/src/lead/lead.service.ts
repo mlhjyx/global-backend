@@ -1,3 +1,4 @@
+import { buyerDecisionRevision, buyerRunId, buyerSourcesAllowed, lockedBuyerRevision, lockBuyerRun, reserveBuyerSeat } from '../discovery/delivery-binding';
 import { assertWorkspaceAvailable, loadRunIcp, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { ensureBuyerRoleForDelivery } from '../discovery/buyer-role-scope';
 import { hasDepartureSignal } from '../discovery/contact-provenance';
@@ -23,7 +24,8 @@ import {
   leadCandidateBatchRef,
 } from './lead-qualified-snapshot';
 import { buildLeadPackage, type LeadPackage } from './lead-package';
-import { loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
+import { pendingBuyerGap, verifiedBuyerProof } from '../discovery/buyer-verification';
+import { companyWebsiteDisplayAllowed, loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
 import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { observedLeadScores } from './scoring';
 import { loadLeadChannelViews } from './lead-channel-views';
@@ -65,6 +67,21 @@ export interface LeadOutcomeInput {
   readonly source?: 'customer' | 'operator';
 }
 
+// List rows and the unexpanded lead view do not need source URLs,
+// evidence hashes, or model prose. Only the package resolves display
+// permission. A revision here is a stale-form check, not a contact permit.
+export function buyerListFields(lead: { fitVerdict: string | null; fitReasons: unknown }) {
+  const raw = lead.fitReasons;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      (!Object.hasOwn(raw, 'buyerRunId') && !Object.hasOwn(raw, 'buyerVerification'))) return {};
+  const runId = buyerRunId(raw);
+  const revision = !isLeadAcceptBlockedByFit(lead) ? buyerDecisionRevision(raw) : undefined;
+  const gap = lead.fitVerdict === 'weak' ? pendingBuyerGap((raw as Record<string, unknown>).buyerVerification) : undefined;
+  const status = lead.fitVerdict === 'mismatch' ? 'excluded' : revision ? 'verified' : 'pending';
+  return { buyerRevision: revision, fitReasons: { buyerRunId: runId ?? null,
+    buyerVerification: { version: 'buyer-list/v1', status, ...(gap ? { gap } : {}) } } };
+}
+
 @Injectable()
 export class LeadService {
   constructor(
@@ -75,7 +92,7 @@ export class LeadService {
   ) {}
   private assertLeadAcceptFitEligible(action: 'accept' | 'reject', lead: { fitVerdict?: string | null; fitReasons?: unknown }): void {
     if (action !== 'accept' || !isLeadAcceptBlockedByFit(lead)) return;
-    const message = 'lead failed fit evaluation (mismatch or core criterion failure) and cannot be accepted';
+    const message = '请先核实企业与目标产品的经营或采购依据，确认匹配后才能采纳。';
     throw new ConflictException({ error: { code: 'INVALID_STATE', message } });
   }
 
@@ -218,6 +235,7 @@ export class LeadService {
                 cursor: lead.id,
                 value: {
                   ...lead,
+                  ...buyerListFields(lead),
                   scores: observedLeadScores(lead.scores, lead.scoreDetail),
                   scored: isLeadScored(lead),
                   queueBasis: leadQueueBasis(lead, Array.isArray(decisions) && decisions.length > 0),
@@ -272,7 +290,8 @@ export class LeadService {
             })),
           }
         : null;
-      return { ...lead, scores: observedLeadScores(lead.scores, lead.scoreDetail), company: companyWithReviewFlags };
+      return { ...lead, ...buyerListFields(lead),
+        scores: observedLeadScores(lead.scores, lead.scoreDetail), company: companyWithReviewFlags };
     });
   }
 
@@ -403,8 +422,25 @@ export class LeadService {
         company.status === 'SUPPRESSED' ||
         sanctions.status === 'potential_match' ||
         sanctions.status === 'confirmed_true_hit';
+      const runId = buyerRunId(lead.fitReasons);
+      const proof = lead.fitReasons && typeof lead.fitReasons === 'object' && !Array.isArray(lead.fitReasons)
+        ? lead.fitReasons.buyerVerification : null;
+      // Matching and displaying a source are separate permissions. A
+      // secondary page is part of the proof even if only the main URL is shown.
+      const currentProof = runId && !undeliverable && !isLeadAcceptBlockedByFit(lead) &&
+        verifiedBuyerProof(proof) && await buyerSourcesAllowed(tx, proof, company.domain) ? proof : undefined;
+      const buyerEvidenceUnavailable = !!runId && lead.fitVerdict === 'match' && !currentProof;
+      const buyerSource = currentProof && await companyWebsiteDisplayAllowed(tx, currentProof.url) &&
+          (!currentProof.support || await companyWebsiteDisplayAllowed(tx, currentProof.support.url))
+        ? { primaryRole: currentProof.primaryRole, observedAt: currentProof.observedAt, url: currentProof.url,
+            ...(currentProof.activity ? { activity: currentProof.activity } : {}) } : undefined;
+      const buyerContactEligible = !!runId && !!currentProof &&
+        !['REJECTED', 'SUPPRESSED'].includes(lead.status) &&
+        await lockedBuyerRevision(tx, { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId },
+          company.id, company.domain, lead.fitReasons);
       return buildLeadPackage({
         lead: leadFields,
+        buyerContactEligible, buyerSource, buyerEvidenceUnavailable,
         company,
         contactPoints: undeliverable ? [] : channels.contactPoints,
         companyChannels: undeliverable ? [] : channels.companyChannels,
@@ -503,8 +539,9 @@ export class LeadService {
     action: 'accept' | 'reject',
     reason?: string,
     reasonCodeInput?: string | null,
+    expectedBuyerRevision?: string,
   ) {
-    const lead = await this.applyDecision(ctx, leadId, action, reason, reasonCodeInput);
+    const lead = await this.applyDecision(ctx, leadId, action, reason, reasonCodeInput, undefined, expectedBuyerRevision);
     return { ...lead, scores: observedLeadScores(lead.scores, lead.scoreDetail) };
   }
 
@@ -516,7 +553,7 @@ export class LeadService {
   private async applyDecision(
     ctx: { workspaceId: string; userId: string | null },
     leadId: string, action: 'accept' | 'reject', reason?: string,
-    reasonCodeInput?: string | null, refreshRunId?: string,
+    reasonCodeInput?: string | null, refreshRunId?: string, expectedBuyerRevision?: string,
   ) {
     // A JSON null from an unset optional field means "absent", not an invalid value.
     const reasonCode = reasonCodeInput ?? undefined;
@@ -559,9 +596,16 @@ export class LeadService {
       const observed = await tx.lead.findUnique({ where: { id: leadId } });
       let current = observed;
       if (observed && action === 'accept') {
+        const observedRun = buyerRunId(observed.fitReasons);
+        if (observedRun) await lockBuyerRun(tx, ctx.workspaceId, observedRun);
         await lockSanctionsReview(tx, ctx.workspaceId, observed.canonicalCompanyId);
-        if (refreshRunId) await tx.$queryRaw`SELECT id FROM lead WHERE id = ${leadId}::uuid FOR UPDATE`;
+        if (refreshRunId || observedRun) await tx.$queryRaw`SELECT id FROM lead WHERE id = ${leadId}::uuid FOR UPDATE`;
         current = await tx.lead.findUnique({ where: { id: leadId } });
+        if (current && (buyerRunId(current.fitReasons) !== observedRun ||
+            (!refreshRunId && (observedRun || expectedBuyerRevision !== undefined) &&
+              (!expectedBuyerRevision || buyerDecisionRevision(current.fitReasons) !== expectedBuyerRevision)))) {
+          throw new ConflictException({ error: { code: 'CONFLICT', message: '买家依据已更新，请刷新后再试。' } });
+        }
         if (current && current.canonicalCompanyId !== observed.canonicalCompanyId) {
           throw new ConflictException({ error: { code: 'LEAD_COMPANY_CHANGED', message: 'lead company changed during decision' } });
         }
@@ -590,6 +634,9 @@ export class LeadService {
       }
       if (isDuplicateBuyer(lead.fitReasons, lead.status)) {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: '该分支已归并，请刷新后复核当前采购代表。' } });
+      }
+      if (refreshRunId && (buyerRunId(lead.fitReasons) !== refreshRunId || isLeadAcceptBlockedByFit(lead))) {
+        return withQueueBasis(lead, false);
       }
       this.assertLeadAcceptFitEligible(action, lead);
       const status = action === 'accept' ? 'QUALIFIED' : 'REJECTED';
@@ -811,6 +858,11 @@ export class LeadService {
           });
         }
         if (refreshRunId) {
+          if (buyerRunId(lead.fitReasons) && !await lockedBuyerRevision(tx,
+            { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId: refreshRunId },
+            lead.canonicalCompanyId, company.domain, lead.fitReasons, 'worker')) {
+            throw new ConflictException({ error: { code: 'INVALID_STATE', message: '交付依据已变化，停止刷新联系人。' } });
+          }
           const scope = { workspaceId: ctx.workspaceId, aggregateType: 'Lead', aggregateId: leadId };
           const accepted = await tx.outboxEvent.findFirst({
             where: { ...scope, eventType: 'LeadQualified' }, orderBy: { id: 'desc' }, select: { eventId: true },
@@ -873,6 +925,10 @@ export class LeadService {
             dataClass: g.dataClass,
             fetchedAt: g._max.fetchedAt as Date,
           }));
+        if (typeof runId === 'string') {
+          await reserveBuyerSeat(tx, { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId },
+            lead.canonicalCompanyId, company.domain, lead.fitReasons);
+        }
         const manufacturerProofExpiresAt = (await loadManufacturerProofExpiries(
           tx, ctx.workspaceId, [effectiveCompany], evidenceByField,
         )).get(effectiveCompany.id);

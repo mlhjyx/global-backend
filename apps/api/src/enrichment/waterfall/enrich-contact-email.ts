@@ -113,11 +113,14 @@ export interface EnrichContactDeps {
   onRateLimited?: () => void;
   onFinderBlocked?: (provider: EmailEnrichmentAdapter['key'], reason: FinderDispatchBlock, stop?: import('../finders/finder-dispatch').FinderStop) => void;
   dispatchFinder?: FinderDispatch;
+  authorizeExternalAction?: () => Promise<boolean>;
+  onAuthorizationDenied?: () => void;
   /** 进程内回调：本联系人拿到 VALID 个人邮箱时通知同公司后续联系人复用格式学习（绝不出进程）。 */
   onValidEmail?: (email: string) => void;
 }
 
 export type EnrichContactResult =
+  | { status: 'authorization_denied'; costMicrousd: number; finderAttempts: number }
   | {
       status: 'stored';
       pointId: string;
@@ -133,7 +136,7 @@ export type EnrichContactResult =
       status: 'reused';
       state: EmailVerificationState | null;
       provider: string;
-      costMicrousd: 0;
+      costMicrousd: number;
       finderAttempts: number;
     }
   | { status: 'invalid_all'; costMicrousd: number; finderAttempts: number }
@@ -262,9 +265,25 @@ export async function enrichContactEmail(
   let costMicrousd = 0;
   let sawInvalidHit = false;
 
+  let denied = false;
+  const check = deps.authorizeExternalAction;
+  const authorize = check && (async () => {
+    if (denied) return false;
+    try {
+      if (await check() === true) return true;
+    } catch {
+      // A failed permission read cannot authorize another request.
+    }
+    denied = true;
+    deps.onAuthorizationDenied?.();
+    return false;
+  });
+  const stopped = () => ({ status: 'authorization_denied' as const, costMicrousd, finderAttempts: attempts });
+
   // Step 0（P0 Fix #3）：付费 finder 前先用同公司已有 VALID 邮箱样本反推命名法，零 finder 成本直验 VALID。
   const step0 = await runStep0IfEligible(
     {
+      authorizeExternalAction: authorize,
       prisma: deps.prisma,
       verifiers: deps.verifiers,
       catchAllResolver: deps.catchAllResolver,
@@ -288,6 +307,7 @@ export async function enrichContactEmail(
     deps.finders.length > 0,
   );
   costMicrousd += step0.costMicrousd;
+  if (denied) return stopped();
   if (step0.outcome) return step0.outcome;
 
   for (const finder of deps.finders) {
@@ -334,7 +354,7 @@ export async function enrichContactEmail(
           status: 'reused',
           state: (reusable.emailState as EmailVerificationState | null) ?? null,
           provider: finder.key,
-          costMicrousd: 0,
+          costMicrousd,
           finderAttempts: attempts,
         };
       }
@@ -342,9 +362,30 @@ export async function enrichContactEmail(
       continue;
     }
 
-    const dispatched = deps.dispatchFinder
-      ? await deps.dispatchFinder(finder, findInput)
-      : { outcome: await finder.findEmail(findInput) };
+    // Dispatch can wait for a lease and pacing. Check inside the adapter call,
+    // after that wait, without mutating the shared provider instance.
+    let started = false;
+    const guarded: EmailEnrichmentAdapter = authorize ? {
+      key: finder.key, domain: finder.domain, class: finder.class, costMicrousd: finder.costMicrousd,
+      isConfigured: () => finder.isConfigured(),
+      requestHash: value => finder.requestHash(value),
+      findEmail: async value => {
+        if (!await authorize()) throw new Error('AUTHORIZATION_DENIED');
+        started = true;
+        return finder.findEmail(value);
+      },
+    } : finder;
+    const dispatch = async (): ReturnType<FinderDispatch> => deps.dispatchFinder
+      ? deps.dispatchFinder(guarded, findInput)
+      : { outcome: await guarded.findEmail(findInput) };
+    const dispatched = await dispatch().catch((error: unknown) => {
+      if (denied) return null;
+      throw error;
+    });
+    if (!dispatched || denied) return stopped();
+    // The lease dispatcher also catches provider exceptions. Once sent, a
+    // missing receipt must leave the streaming claim pending, never cost zero.
+    if (started && 'blocked' in dispatched) throw new Error('FINDER_RECEIPT_UNKNOWN');
     if ('blocked' in dispatched) {
       deps.onFinderBlocked?.(finder.key, dispatched.blocked, dispatched.stop);
       continue;
@@ -416,6 +457,8 @@ export async function enrichContactEmail(
 
     const verification = verificationGate.allowed
       ? await runVerificationWaterfall({
+          beforeCall: authorize,
+          authorizeExternalAction: authorize,
           email,
           priorVotes: verifiedFinderPriorVotes(finder.key, outcome.hit),
           providers: deps.verifiers,
@@ -429,12 +472,14 @@ export async function enrichContactEmail(
     if (verification) {
       if (verification.steps.some((step) => step.result.error === 'rate_limited')) deps.onRateLimited?.();
       costMicrousd += verification.costMicrousd;
+      if (denied && verification.steps.length === 0) return stopped();
     }
 
     const resolved = verification?.resolved ?? null;
     if (resolved?.state === 'INVALID') {
       // 买到假邮箱：计 scorecard、继续下一家 finder（总尝试上限不放宽）。
       sawInvalidHit = true;
+      if (denied) return stopped();
       if (attemptId) {
         await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
           updateAttemptEmailState(tx, attemptId, 'INVALID'),

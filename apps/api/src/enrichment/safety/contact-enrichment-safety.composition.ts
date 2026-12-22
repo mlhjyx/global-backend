@@ -138,6 +138,7 @@ export interface ManagedContactEnrichmentSafety {
 export type SafetyResultsPort = ContactEnrichmentResultsPort & {
   executeHttp(context: RequestContext, companyId: string, options: ContactEnrichmentSafetyOptions): Promise<ContactEnrichmentSafetyResult>;
   executeRun(input: {
+    authorizeExternalAction?: () => Promise<boolean>;
     workspaceId: string;
     companyId: string;
     businessRunId: string;

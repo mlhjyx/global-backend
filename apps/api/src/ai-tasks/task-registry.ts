@@ -859,14 +859,14 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
    */
   'discovery.quick_judge': {
     id: 'discovery.quick_judge',
-    promptVersion: 'prompt-v4',
+    promptVersion: 'prompt-v29',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
     primaryAttemptTimeoutMs: 45_000,
     description:
-      '批量粗筛（L1 快扫，provisional）：给定卖方 ICP 与一批候选公司（每家含名称、域名、国家、行业、贸易角色、产品/关键词与简要证据），逐家按两层口径判断是否为该卖方的真实目标买家：\n1) 必过层（决定 match / weak / mismatch）：重点核对① 行业赛道是否一致 ② 商业角色是否匹配目标买家（如分销商、批发商、进口商、EPC、电站/工程开发商、系统集成商、终端采购方；竞品同行代工厂判 mismatch）③ 目标市场是否吻合。\n2) 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。\n明确无关行业（软件/IT咨询、消费零售、公用垄断/政府监管等）、纯竞品制造商、非目标区域或明显无效页一律直接判 mismatch（不得放进 weak）；仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 weak 交深判复核；其余符合行业与买家角色的判 match。对每个 index 输出 verdict（match | weak | mismatch）与一句中文理由。',
+      '批量粗筛（L1 快扫，provisional）：给定卖方 ICP 与一批候选公司（每家含名称、域名、国家、行业、贸易角色、产品/关键词与简要证据），逐家按两层口径判断是否为该卖方的真实目标买家：\n1) 必过层（决定 match / weak / mismatch）：重点核对① 行业赛道是否一致 ② 商业角色是否匹配目标买家（如分销商、批发商、进口商、EPC、电站/工程开发商、系统集成商、终端采购方；竞品同行代工厂判 mismatch）③ 目标市场是否吻合。\n2) 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。\n明确与本次产品无关的业务、纯竞品制造商、非目标区域或明显无效页一律直接判 mismatch（不得放进 weak）；仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 weak 交深判复核；其余符合行业与买家角色的判 match。对每个 index 输出 verdict（match | weak | mismatch）与一句中文理由。',
     outputSchema: closedObject({
       judgments: boundedArray(8, closedObject({
         index: boundedNumber(0, 7, true),
@@ -886,14 +886,14 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
-    promptVersion: 'prompt-v6',
+    promptVersion: 'prompt-v29',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
     primaryAttemptTimeoutMs: 100_000,
     description:
-      '给定卖方 ICP 与一家候选公司，判断它是否为该卖方的真实目标客户。ICP 摘要中的 icp_trade_role 是目标客户的贸易角色：distributor = 分销/批发/进口/经销商，manufacturer = 生产型企业，null = 未指定（按 manufacturer 处理）。必须通过四个门：\n1) 材质门：候选的加工材质是否与 ICP 目标一致（如金属 vs 塑料/织物/粉体）——注意 "RF welding"（射频热合塑料）≠ 金属焊接，"toll processing/筛分" 处理粉末≠金属工件加工。ICP 未对材质提出要求时视为不适用，判 pass。\n2) 角色门：候选是卖方产品的下游买家，还是与卖方同类产品的制造商（竞品）？竞品判 mismatch。icp_trade_role 为 distributor 时，采购卖方同类产品用于转售的分销商/批发商/进口商/经销商就是下游买家。\n3) 工艺子集门：候选是否真正从事 ICP 核心工艺，还是仅相邻工艺（如纯机加/磨削而无激光/钣金/折弯/焊接）。ICP 未对工艺提出要求（如分销商 ICP）时视为不适用，判 pass。\n4) 商业模式门：icp_trade_role 为 distributor 时，采购并转售实物产品的分销商/批发商/进口商/经销商判 pass，只做信息撮合的平台、目录或门户判 weak；否则，自有产线的制造商判 pass，聚合第三方供应商的采购中介平台判 weak。\n候选的 website_profile 来自其官网首页与 Impressum（贸易角色、是否自有制造、在售品牌、证据片段），是角色门与商业模式门的直接证据，优先于从名称或行业词推断；在售外国品牌、尤其中国品牌是进口分销的强信号。\n任一硬门失败判 mismatch；边缘/相邻判 weak；全部通过判 match。只依据给定信息，理由需具体。',
+      '给定卖方 ICP 与一家候选公司，判断它是否为该卖方的真实目标客户。ICP 摘要中的 icp_trade_role 是目标客户的贸易角色：distributor = 分销/批发/进口/经销商，manufacturer = 生产型企业，null = 未限定，依据实际经营、选品、装配或自用事实识别角色。必须通过四个门：\n1) 材质门：候选的加工材质是否与 ICP 目标一致（如金属 vs 塑料/织物/粉体）——注意 "RF welding"（射频热合塑料）≠ 金属焊接，"toll processing/筛分" 处理粉末≠金属工件加工。ICP 未对材质提出要求时视为不适用，判 pass。\n2) 角色门：候选是卖方产品的下游买家，还是与卖方同类产品的制造商（竞品）？竞品判 mismatch。icp_trade_role 为 distributor 时，采购卖方同类产品用于转售的分销商/批发商/进口商/经销商就是下游买家。\n3) 工艺子集门：候选是否真正从事 ICP 核心工艺，还是仅相邻工艺（如纯机加/磨削而无激光/钣金/折弯/焊接）。ICP 未对工艺提出要求（如分销商 ICP）时视为不适用，判 pass。\n4) 商业模式门：icp_trade_role 为 distributor 时，采购并转售实物产品的分销商/批发商/进口商/经销商判 pass，只做信息撮合的平台、目录或门户判 weak；否则，自有产线的制造商判 pass，聚合第三方供应商的采购中介平台判 weak。\n候选的 website_profile 来自其官网首页与 Impressum（贸易角色、是否自有制造、在售品牌、证据片段），是角色门与商业模式门的直接证据，优先于从名称或行业词推断；在售外国品牌、尤其中国品牌是进口分销的强信号。\n任一硬门失败判 mismatch；边缘/相邻判 weak；全部通过判 match。只依据给定信息，理由需具体。',
     outputSchema: closedObject({
       verdict: boundedString(8, {
         enum: ['match', 'weak', 'mismatch'], description: 'match | weak | mismatch',
@@ -1124,7 +1124,8 @@ export function getTask(id: string, websiteEvidenceVersion?: 1): AiTaskContract 
   const task = AI_TASKS[id];
   if (task && PAGE_EVIDENCE_TASKS.has(id) && process.env.EVIDENCE_BLOCKS_VERSION !== '1' &&
       !(websiteEvidenceVersion === 1 && id.startsWith('company_understanding.'))) {
-    // Keep both the model-result cache key and the prompt trace on the baseline.
+    // Both representations have a new rubric. Keep text and structured blocks in distinct cache namespaces.
+    if (id === 'discovery.quick_judge' || id === 'discovery.qualify_fit') return { ...task, promptVersion: 'prompt-v28' };
     return { ...task, promptVersion: 'prompt-v1' };
   }
   return task;

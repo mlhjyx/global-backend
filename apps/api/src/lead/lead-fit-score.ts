@@ -1,3 +1,5 @@
+import { isCommandUuid } from '../temporal/customer-command';
+import { verifiedBuyerProof } from '../discovery/buyer-verification';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 /**
  * 权威 Fit 细粒度打分与可达性/完整度辅助函数（从 `scoring.ts` 抽出，保持 `scoreLead` 圈复杂度在 G9 预算内）。
@@ -190,20 +192,20 @@ export function hasReachableCompanyChannel(
   return channels.some(isReachableCompanyChannelItem);
 }
 
-/**
- * 人工 accept 资格闸（F8）：禁止对 `fitVerdict === 'mismatch'` 或 `C1_MATERIAL` / `C2_ROLE`
- * 明确 `fail` 的线索做推荐晋升（仍允许对 `unclear` `weak` 真买家做人工复核接受）。
- */
+/** A legacy match without a streaming run retains its original acceptance contract. */
 export function isLeadAcceptBlockedByFit(lead: {
   fitVerdict?: string | null;
   fitReasons?: unknown;
 }): boolean {
-  if (lead.fitVerdict === 'mismatch') return true;
+  if (lead.fitVerdict !== 'match') return true;
   if (!lead.fitReasons || typeof lead.fitReasons !== 'object' || Array.isArray(lead.fitReasons)) {
     return false;
   }
   const reasons = lead.fitReasons as Record<string, unknown>;
-  return ['material', 'role'].some((key) => {
+  if (Object.hasOwn(reasons, 'buyerRunId') || Object.hasOwn(reasons, 'buyerVerification')) {
+    if (!isCommandUuid(reasons.buyerRunId) || !verifiedBuyerProof(reasons.buyerVerification)) return true;
+  }
+  return ['material', 'role', 'process', 'business_model'].some((key) => {
     const value = reasons[key];
     return typeof value === 'string' && /^fail\b/iu.test(value.trim());
   });

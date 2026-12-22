@@ -431,13 +431,15 @@ function localizedSynonymsForMarket(
   const market = resolveMarketPack(countryCode);
   const lang = searchLanguageFor({ filters: { country: countryCode } });
   const role = tradeRoleFor({ filters: tradeSide ? { trade_side: tradeSide } : {} });
-  const roleKey: 'distributor' | 'manufacturer' = role ?? 'distributor';
+  // The general market pack itself includes wholesale terms. With no mapped
+  // role, keep the original keywords and geographic drill-down only.
+  if (!role) return [];
   const packResolved = resolveRuntimePacks({
     markets: [countryCode],
     industries: industry ? [industry] : [],
   });
   const baseRoleTerms = tradeRoleTerms(role, lang);
-  const extraSynonyms = LOCALIZED_BUYER_SYNONYMS[lang]?.[roleKey] ?? LOCALIZED_BUYER_SYNONYMS.en[roleKey];
+  const extraSynonyms = LOCALIZED_BUYER_SYNONYMS[lang]?.[role] ?? LOCALIZED_BUYER_SYNONYMS.en[role];
   const legalSuffixes = market?.rule.legalSuffixes.slice(0, 2) ?? [];
   const packKeywords = packResolved.queryPlanHints.industryQueryKeywords.slice(0, 4);
 

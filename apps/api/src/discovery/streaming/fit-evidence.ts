@@ -179,7 +179,7 @@ export function enforceFitProductSubtype(
   return confirmed ? result : channelWeak(result, '仅发现上位产品品类，尚未在本轮官网资料中核实目标子型在售。');
 }
 
-export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInput, proof: WebsiteSalesEvidence,
+export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInput, proof: Pick<WebsiteSalesEvidence, 'url' | 'pageHash'>,
   mayMatchUrl: (url: string) => Promise<boolean>): Promise<boolean> {
   if (!await mayMatchUrl(proof.url)) return false;
   try {

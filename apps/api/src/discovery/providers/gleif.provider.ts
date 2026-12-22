@@ -1,3 +1,4 @@
+import { normalizeCountryValue } from '../company-normalization';
 import { createHash } from 'node:crypto';
 import {
   CompanyEnrichmentAdapter,
@@ -12,7 +13,7 @@ import { normForMatch, pickBestByName } from '../name-match';
 import { ELF_LABELS } from '../elf';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 
-const PARSER_VERSION = 'gleif/v1';
+const PARSER_VERSION = 'gleif/v2';
 const ACCEPT_THRESHOLD = 0.72; // 低于此不贴 LEI（宁缺毋滥，绝不贴错身份）
 const AMBIGUITY_MARGIN = 0.1; // 最佳须比次佳高出此边距，否则视为歧义（多个同名实体）→ 不贴
 
@@ -37,17 +38,21 @@ export class GleifEnrichmentProvider implements CompanyEnrichmentAdapter {
       return miss();
     }
     const toolCtx: ToolContext = { ...ctx };
-    const country = input.country?.trim();
+    const country = normalizeCountryValue(input.country);
+    if (input.country?.trim() && !country) return miss();
     // 搜索用**核心名**（剥法人后缀）放宽召回：GLEIF 存全称（"Siemens Aktiengesellschaft"），
     // 直接拿 "Siemens AG" 做 contains 过滤会漏掉真身。核心名 "siemens" 召回全部同名实体，
     // 再交给 pickBest + 歧义护栏挑突出者。
     const searchName = normForMatch(input.name) || input.name;
     let candidates: GleifRecord[];
-    candidates = await searchLeiViaBroker(broker, { name: searchName, country, limit: 15 }, toolCtx);
+    candidates = await searchLeiViaBroker(broker, { name: searchName, country: country ?? undefined, limit: 15 }, toolCtx);
     if (!candidates.length && country) {
       // 国家过滤可能过严（登记地 ≠ 运营地）；放宽一次仅按名检索
       candidates = await searchLeiViaBroker(broker, { name: searchName, limit: 15 }, toolCtx);
     }
+    // A wider search may recover a missing country filter. A name alone cannot bind a foreign
+    // legal entity. HQ and the market served are not evidence of its registered jurisdiction.
+    if (country) candidates = candidates.filter(candidate => normalizeCountryValue(candidate.country) === country);
     if (!candidates.length) return miss();
 
     const best = pickBest(input.name, candidates);

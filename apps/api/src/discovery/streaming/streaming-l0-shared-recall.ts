@@ -94,22 +94,21 @@ function isExcludedPeerDomain(domain: string | null | undefined, excludedDomains
   return excludedDomains.some((d) => normalized === d || normalized.endsWith(`.${d}`));
 }
 
+// Map only complete known choices. In particular, free text such as "not a
+// distributor" must not restrict a product search to distributors.
 function extractTradeRoles(raw: readonly string[]): ObjectiveTradeRole[] {
+  const labels = new Map<string, ObjectiveTradeRole>([
+    ['epc', 'installer_epc'], ['installer', 'installer_epc'], ['epc_integrator', 'installer_epc'],
+    ['project_contractor', 'installer_epc'], ['developer', 'installer_epc'],
+    ['factory_direct', 'manufacturer'], ['end_user_factory', 'manufacturer'],
+    ['oem_integrator', 'oem'], ['oem_buyer', 'oem'], ['retail_private_label', 'retailer'],
+    ['aftermarket_service', 'service_provider'],
+  ]);
   const out = new Set<ObjectiveTradeRole>();
   for (const item of raw) {
-    const normalized = item.trim().toLowerCase().replace(/[\s/-]+/gu, '_');
-    if (VALID_TRADE_ROLES.has(normalized)) {
-      out.add(normalized as ObjectiveTradeRole);
-      continue;
-    }
-    if (normalized.includes('distribut')) out.add('distributor');
-    else if (normalized.includes('wholesal')) out.add('wholesaler');
-    else if (normalized.includes('import')) out.add('importer');
-    else if (normalized.includes('epc') || normalized.includes('install')) out.add('installer_epc');
-    else if (normalized.includes('integrat')) out.add('system_integrator');
-    else if (normalized.includes('retail')) out.add('retailer');
-    else if (normalized.includes('manufactur')) out.add('manufacturer');
-    else if (normalized.includes('oem')) out.add('oem');
+    const name = item.trim().toLowerCase().replace(/[\s-]+/gu, '_');
+    const mapped = labels.get(name) ?? name as ObjectiveTradeRole;
+    if (mapped !== 'unknown' && VALID_TRADE_ROLES.has(mapped)) out.add(mapped);
   }
   return [...out];
 }
@@ -122,14 +121,12 @@ export function buildSharedPoolRecallQueryFromIcp(
   const attrs = isPlainRecord(icp.companyAttributes) ? icp.companyAttributes : {};
   const buyerSpec = isPlainRecord(attrs.buyer_spec) ? attrs.buyer_spec : {};
 
-  const rawRoles = [
-    ...asStringList(buyerSpec.roles, 10),
-    ...asStringList(buyerSpec.target_roles, 10),
-    ...asStringList(buyerSpec.buyer_roles, 10),
-    ...asStringList(buyerSpec.trade_roles, 10),
-    ...asStringList(attrs.target_roles, 10),
-  ];
-  const tradeRoles = extractTradeRoles(rawRoles);
+  const scope = isPlainRecord(attrs.product_scope) ? attrs.product_scope : {};
+  const strict = scope.strictBuyerRoles === true;
+  const selected = scope.selectedBuyerRoles ?? buyerSpec.selected_roles;
+  // target_roles and top-level trade_side may be model guesses. Never restore
+  // them from an unconfirmed legacy profile or after an explicit empty choice.
+  const tradeRoles = extractTradeRoles(asStringList(selected));
 
   const productIntent = readProductIntent(attrs);
   const productTags = productIntent.confirmed_products.length ? directProductTerms(productIntent).slice(0, 16) : [
@@ -153,7 +150,7 @@ export function buildSharedPoolRecallQueryFromIcp(
 
   return {
     ...(countries.length > 0 ? { countries } : {}),
-    ...(tradeRoles.length > 0 ? { tradeRoles } : {}),
+    ...(tradeRoles.length ? (strict ? { tradeRoles } : { preferredTradeRoles: tradeRoles }) : {}),
     ...(productTags.length > 0 ? { productTags } : {}),
     ...(productIntent.confirmed_products.length ? { productIntent } : {}),
     ...(certifications.length > 0 ? { certifications } : {}),
@@ -172,8 +169,9 @@ export function buildSharedPoolRecallEmbeddingText(
   query: SharedPoolRecallQuery,
 ): string | null {
   const parts: string[] = [];
-  if (icp.name?.trim()) parts.push(`ICP: ${icp.name.trim()}`);
+  if (!query.productTags?.length && icp.name?.trim()) parts.push(`ICP: ${icp.name.trim()}`);
   if (query.tradeRoles?.length) parts.push(`Target roles: ${query.tradeRoles.join(', ')}`);
+  if (query.preferredTradeRoles?.length) parts.push('Preferred roles: ' + query.preferredTradeRoles.join(', '));
   if (query.productTags?.length) parts.push(`Products: ${query.productTags.join(', ')}`);
   if (query.partnerBrands?.length) parts.push(`Brands: ${query.partnerBrands.join(', ')}`);
   if (query.certifications?.length) parts.push(`Certifications: ${query.certifications.join(', ')}`);

@@ -1,5 +1,5 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
-import { buyerRoleStatus } from '../discovery/buyer-role-scope';
+import { scoringBuyerRoleStatus } from '../discovery/buyer-role-scope';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadExcludedBuyerRoles } from '../enrichment/buyer-contact';
 import { Context } from '@temporalio/activity';
@@ -8,6 +8,7 @@ import { CONTACT_PATH_LOOKUP_EVENT } from './understanding.constants';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
 import { Prisma } from '@prisma/client';
+import { currentStreamingGrant, recordStreamingL2Restriction, streamingL2Allowed } from './streaming-delivery';
 import { PrismaService } from '../prisma/prisma.service';
 import { isDuplicateBuyer, representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { scoreLead } from '../lead/scoring';
@@ -169,7 +170,7 @@ function createFetchObservingBroker(
   };
 }
 
-type CompanyRefreshInput = CustomerCommand & { workspaceId: string; runId: string; icpId: string; companyId: string };
+type CompanyRefreshInput = CustomerCommand & { deliveryPosition?: number; workspaceId: string; runId: string; icpId: string; companyId: string };
 type CompanyRefreshMarker = 'streamingL2RunId' | 'companyPipelineRunId';
 
 /** 只有本 workspace 可见的 DiscoveryRun 才接受 run 级评分留痕（外键不能拖垮整批评分）。 */
@@ -539,8 +540,8 @@ export function createQualifyActivities(deps: {
               // ICP 资格门（LLM 四门）作为权威 Fit 传入：只覆盖 Fit 维，队列归属由六维总分 +
               // Reachability 硬底决定（此前 match 直接盖整个队列 → 推荐里大半联系不上）。
               {
-                authoritativeFit, fitReasons: existing?.fitReasons, sanctionsHold,
-                buyerRoleStatus: buyerRoleStatus(icpAttributes, {
+                discoveryRunId, authoritativeFit, fitReasons: existing?.fitReasons, sanctionsHold,
+                buyerRoleStatus: scoringBuyerRoleStatus(icpAttributes, {
                   workspaceId: args.workspaceId, icpId: args.icpId, companyId: c.id, domain: c.domain,
                 }, existing?.fitReasons),
               },
@@ -610,7 +611,11 @@ export function createQualifyActivities(deps: {
               }
             }
             batchQueues[queue] = (batchQueues[queue] ?? 0) + 1;
-            if (!humanFinal && result.needsContactLookup === true && c.domain) {
+            // Streaming delivery already owns enrichment, including retries. Do not dispatch a
+            // second, independently budgeted contact workflow during the later scoring pass.
+            const streamingBuyer = existing?.fitReasons && typeof existing.fitReasons === 'object' &&
+              !Array.isArray(existing.fitReasons) && Object.hasOwn(existing.fitReasons, 'buyerRunId');
+            if (!humanFinal && !streamingBuyer && authoritativeFit === 'match' && result.needsContactLookup === true && c.domain) {
               batchNeedsContact.push(c.id);
             }
             batchCandidates.push({
@@ -946,7 +951,15 @@ export function createQualifyActivities(deps: {
   async function refreshCompanyLead(args: CompanyRefreshInput, marker: CompanyRefreshMarker) {
     const streaming = marker === 'streamingL2RunId';
     await loadDiscoveryOperationContext(deps.prisma, args, { requireSnapshotMatch: !streaming });
+    const verified = streaming && args.deliveryPosition !== undefined;
+    const restricted = async () => {
+      const skipped = 'REFRESH_NOT_AUTHORIZED';
+      await deps.prisma.withWorkspace(args.workspaceId, tx => recordStreamingL2Restriction(tx, args, skipped));
+      return { skipped };
+    };
+    if (verified && !await currentStreamingGrant(deps.prisma, args)) return restricted();
     const lead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      if (verified && !await streamingL2Allowed(tx, args, 'refresh')) return null;
       const job = await tx.discoveryCompanyJob.findFirst({
         where: {
           runId: args.runId, canonicalCompanyId: args.companyId,
@@ -958,9 +971,10 @@ export function createQualifyActivities(deps: {
         where: { AND: representativeLeadWhere(), icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
       }) : null;
     });
-    if (!lead) return;
+    if (!lead) return verified ? restricted() : undefined;
     await scoring.scoreCandidates({ ...args, discoveryRunId: args.runId }, { companyId: args.companyId, marker });
     if (!deps.leadService) throw new Error('L2_LEAD_SERVICE_REQUIRED');
+    if (verified && !await currentStreamingGrant(deps.prisma, args)) return restricted();
     await deps.leadService.refreshAcceptedContacts(args.workspaceId, lead.id, args.runId);
   }
   return {

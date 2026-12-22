@@ -217,10 +217,20 @@ export async function verifyDirectlyScrapedCompanyEmails(
     readonly runId: string;
     readonly companyId: string;
     readonly lawfulBasis?: LawfulBasis;
+    readonly authorizeExternalAction?: () => Promise<boolean>;
     readonly maxEmails?: number;
   },
 ): Promise<ScrapedEmailVerificationSummary> {
   const now = deps.now ?? (() => new Date());
+  // Losing the ability to check permission must not drop an earlier provider's actual receipt.
+  const voteAllowed = async () => {
+    if (!input.authorizeExternalAction) return true;
+    try {
+      return await input.authorizeExternalAction() === true;
+    } catch {
+      return false;
+    }
+  };
   const actorId = deps.actorId ?? 'streaming-l2-verify';
   const circuits =
     deps.circuits ?? new PrismaCircuitBreakerStore(deps.prisma as unknown as PrismaClient);
@@ -509,7 +519,10 @@ export async function verifyDirectlyScrapedCompanyEmails(
       runId: input.runId,
       priorVotes,
       maxCalls: 2,
+      ...(input.authorizeExternalAction ? { beforeCall: voteAllowed, authorizeExternalAction: voteAllowed } : {}),
     });
+    const restricted = outcome.stopReason === 'authorization_denied' || !await voteAllowed();
+    if (restricted && !outcome.steps.length) break;
 
     const circuitNow = now();
     for (const step of outcome.steps) {
@@ -553,7 +566,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           verdict: eventVerdictFromProviderResult(step.result),
           detail:
             `${step.result.detail}${step.result.error ? `;error=${step.result.error}` : ''}` +
-            (isLast ? `;resolved=${resolved.state}/${resolved.reason}` : ''),
+            (isLast ? restricted ? ';stopped=authorization_denied' : `;resolved=${resolved.state}/${resolved.reason}` : ''),
           catchAll: step.result.catchAll,
           catchAllClass: step.result.catchAllClass,
           score: scoreEmailPoint({
@@ -568,7 +581,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
         });
         if (event.id) lastEventId = event.id;
       }
-      if (!lastEventId) return false;
+      if (!lastEventId || restricted) return false;
 
       await lockWorkspaceSuppressionPolicy(tx, input.workspaceId);
       const freshRows = await tx.suppressionRecord.findMany({
@@ -615,6 +628,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
       return true;
     });
 
+    if (restricted) break;
     if (committed) {
       summary.verified += 1;
       summary.byState[transition.state] += 1;

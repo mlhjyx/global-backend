@@ -174,6 +174,7 @@ export function createContactEnrichmentSafetyExecutor(deps: {
   });
 
   const executeDirect = async (params: {
+    authorizeExternalAction?: () => Promise<boolean>;
     workspaceId: string;
     companyId: string;
     accountKey: string;
@@ -226,6 +227,7 @@ export function createContactEnrichmentSafetyExecutor(deps: {
         ownerPrisma: deps.prisma,
         finders: enabled,
         dispatchFinder,
+        authorizeExternalAction: params.authorizeExternalAction,
         verifiers,
         catchAllResolver,
         circuits: sharedCircuits,
@@ -288,6 +290,7 @@ export function createContactEnrichmentSafetyExecutor(deps: {
       ...result,
       tier,
       admission: "ADMITTED",
+      ...(result.authorizationDenied ? { reasonCode: "AUTHORIZATION_DENIED" } : {}),
       qualityCoverage: "PREREQUISITE_ONLY",
     };
   };
@@ -333,6 +336,7 @@ export function createContactEnrichmentSafetyExecutor(deps: {
         actorId: input.actorId,
         lawfulBasis: normalized.lawfulBasis!,
         runId: input.businessRunId,
+        authorizeExternalAction: input.authorizeExternalAction,
       });
     },
     listEnrichmentExecutions: async (context, companyId, parsed) => {

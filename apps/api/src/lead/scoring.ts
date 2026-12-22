@@ -1,3 +1,5 @@
+import { verifiedBuyerProof } from '../discovery/buyer-verification';
+import { companyWebsiteSource } from '../discovery/website-profile/company-overview';
 import type { BuyerRoleStatus } from '../discovery/buyer-role-scope';
 import { isBuyerContact, type BuyerRoleEvidence } from '../enrichment/buyer-contact';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
@@ -160,6 +162,8 @@ function companyAttributes(c: CompanyForScoring): Record<string, unknown> {
 }
 
 export interface ScoreLeadOpts {
+  /** 工程中标方例外须与当前寻源轮次一致。 */
+  discoveryRunId?: string | null;
   buyerRoleStatus?: BuyerRoleStatus;
   nowMs?: number;
   /**
@@ -182,6 +186,23 @@ export interface ScoreLeadOpts {
   sanctionsHold?: boolean;
 }
 
+// buyerRoleStatus 在调用方校验限定画像、公司和轮次绑定。工程关系还须来自同一份官网快照。
+function verifiedTedContractor(company: CompanyForScoring, opts?: ScoreLeadOpts): boolean {
+  if (opts?.authoritativeFit !== 'match' || opts.buyerRoleStatus !== 'matched') return false;
+  const reasons = opts.fitReasons;
+  if (!reasons || typeof reasons !== 'object' || Array.isArray(reasons)) return false;
+  const { buyerRunId, buyerVerification, buyerRoleEvidence } = reasons as Record<string, unknown>;
+  if (typeof buyerRunId !== 'string' || !buyerRunId.trim() ||
+      opts.discoveryRunId !== buyerRunId ||
+      !verifiedBuyerProof(buyerVerification) || buyerVerification.primaryRole !== 'project_contractor' ||
+      !companyWebsiteSource(buyerVerification.url, company.domain) ||
+      !buyerRoleEvidence || typeof buyerRoleEvidence !== 'object' || Array.isArray(buyerRoleEvidence)) return false;
+  const evidence = buyerRoleEvidence as Record<string, unknown>;
+  return evidence.sourceUrl === buyerVerification.url && evidence.pageHash === buyerVerification.pageHash &&
+    evidence.observedAt === buyerVerification.observedAt && Array.isArray(evidence.facts) &&
+    evidence.facts.some(fact => ['epc', 'installer', 'developer'].includes(fact?.role));
+}
+
 function isTedBuyerRoleGateEnabled(): boolean {
   return (process.env.TED_BUYER_ROLE_GATE ?? '').trim().toLowerCase() !== 'off';
 }
@@ -192,10 +213,10 @@ export function scoreLead(company: CompanyForScoring, icp: IcpForScoring, opts?:
   const attrs = companyAttributes(company);
   // PR-03b / E-131：TED 记录主体是中标方（供给侧）。
   //  - 默认开启门控，纯 winner-only 记录不进买家队列（合规优先级：sanctions_hold / suppressed 仍压过一切）；
-  //  - 若同一主体另有明确采购方证据（hasDualRoleBuyerEvidence），不直接拒绝，跑完六维评分后转 needs_review 复核。
+  //  - 若同一主体另有明确采购方证据或核实为目标工程方，不直接拒绝，跑完六维评分后转 needs_review 复核。
   const tedRoleGate = isTedBuyerRoleGateEnabled();
   const isTedWinner = tedRoleGate && tedSelfRole(attrs) === 'winner';
-  const tedDualRoleReview = isTedWinner && hasDualRoleBuyerEvidence(attrs);
+  const tedDualRoleReview = isTedWinner && (hasDualRoleBuyerEvidence(attrs) || verifiedTedContractor(company, opts));
   if (isTedWinner && !tedDualRoleReview) {
     if (opts?.sanctionsHold) {
       return {

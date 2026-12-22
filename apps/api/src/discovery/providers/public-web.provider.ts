@@ -45,6 +45,7 @@ import {
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { SearxngSearchOutput, SearxngSearchResult } from '../../tools/builtin-tools';
+import { currentDiscoveryV3OperationScope } from '../discovery-v3-operation-scope';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type {
   GooglePlacesToolOutput,
@@ -185,6 +186,18 @@ import {
   type DiscoveryCompanyReceiptCollector,
   type DiscoveryCompanyReceiptObservation,
 } from '../company-discovery-lineage';
+
+// Only adapter-declared source failures can degrade. Unknown broker/ledger errors must escape.
+function optionalSearchUnavailable(error: unknown, ctx: ExecutionContext): boolean {
+  if (ctx.signal?.aborted || isExecutionControlError(error)) return false;
+  if (error instanceof ToolPolicyDenied) return true;
+  if (currentDiscoveryV3OperationScope(ctx) || !(error instanceof Error) ||
+      Object.getPrototypeOf(error) !== Error.prototype || error.name !== 'Error') return false;
+  if (error.cause !== undefined && !(error.message.endsWith('_NETWORK_ERROR') &&
+      (error.cause instanceof DOMException && error.cause.name === 'TimeoutError' ||
+       error.cause instanceof TypeError && error.cause.message === 'fetch failed'))) return false;
+  return /^(?:SERPER_SEARCH|BRAVE_SEARCH|EXA_SEARCH|GOOGLE_PLACES)_(?:API_KEY_REJECTED|BALANCE_INSUFFICIENT|CREDITS_INSUFFICIENT|RATE_LIMITED|UPSTREAM_UNAVAILABLE|HTTP_[45]\d{2}|NETWORK_ERROR|RESPONSE_INVALID|RESPONSE_TOO_LARGE)$/u.test(error.message);
+}
 
 const PARSER_VERSION = 'public_web/v2-search';
 
@@ -342,13 +355,36 @@ export class PublicWebDiscoveryProvider
       ? productTerms([...productSearchAnchors(query), ...productTerms(query.filters?.product)]) : undefined;
     const perQuery: SearxngSearchResult[][] = [];
     const engineResults: SearchSourceBucket[][] = [];
+    // Count broker-reported costs even for empty paid responses. The broker owns settlement and replay.
+    let costCents = 0;
+    const broker = this.deps.broker;
+    const invoke: ExecutionBroker['invoke'] = async <I, O>(tool: string, input: I, context: ToolContext) => {
+      context.signal?.throwIfAborted();
+      const result = await broker.invoke<I, O>(tool, input, context);
+      if (Number.isSafeInteger(result.costCents) && result.costCents > 0) costCents += result.costCents;
+      context.signal?.throwIfAborted();
+      return result;
+    };
+    const failedMarkets = new Set<SearchMarket | undefined>();
+    let firstFailure: SearxngLookupUnavailable | undefined;
     for (const { q, market } of searches) {
-      const buckets = await this.search(q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market, anchors);
-      engineResults.push(buckets);
-      perQuery.push(fuseSearchEngineHits(buckets));
+      // Keep an empty slot for failed/skipped requests so captures retain their planned ordinal.
+      const result = failedMarkets.has(market) ? { buckets: [] } :
+        await this.search(invoke, q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market, anchors);
+      if (result.failure) {
+        firstFailure ??= result.failure;
+        failedMarkets.add(market);
+        this.log(`market=${market?.countryISO2 ?? countryIso ?? 'default'} request=${perQuery.length + 1} failed: ${result.failure.code}`);
+      }
+      engineResults.push(result.buckets);
+      perQuery.push(fuseSearchEngineHits(result.buckets));
     }
+    // A successful empty primary still has a bucket. Total upstream failure must remain retryable.
+    if (firstFailure && !engineResults.some(buckets => buckets.length)) throw firstFailure;
     const similarHits = new Set<SearxngSearchResult>();
-    const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx, opts, similarHits);
+    const extraHits = await this.supplementaryDiscoveryHits(
+      invoke, query, searches, failedMarkets, language, countryIso, ctx, opts, similarHits,
+    );
     if (extraHits.length > 0) perQuery.push(extraHits);
     const observed: DiscoveryProviderResultItem[] | undefined =
       opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
@@ -423,7 +459,8 @@ export class PublicWebDiscoveryProvider
     });
     return {
       records,
-      costCents: 0,
+      costCents,
+      ...(firstFailure && { diagnostics: { partial: true } }),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
       ...(observed ? { resultCapture: {
@@ -436,13 +473,14 @@ export class PublicWebDiscoveryProvider
 
   /** 多引擎 L0 搜索（SearXNG 基线 + 已配置 key 时的 Serper / Brave / Exa，按 RRF 共识加权融合），语言随目标国。 */
   private async search(
+    invoke: ExecutionBroker['invoke'],
     q: string,
     language: string,
     ctx: ExecutionContext,
     countryIso?: string,
     market?: SearchMarket,
     judgeProductAnchors?: readonly string[],
-  ): Promise<SearchSourceBucket[]> {
+  ): Promise<{ buckets: SearchSourceBucket[]; failure?: SearxngLookupUnavailable }> {
     const toolCtx: ToolContext = {
       ...this.toolCtx(ctx, 'discovery.extract_company'),
       ...(searchJudgeEvidenceEnabled() && { searchJudgeEvidence: true, searchJudgeProductAnchors: judgeProductAnchors }),
@@ -450,20 +488,23 @@ export class PublicWebDiscoveryProvider
     const buckets: SearchSourceBucket[] = [];
     let searxngUnavailable: SearxngLookupUnavailable | undefined;
     try {
-      const res = await this.deps.broker!.invoke<{ q: string; language?: string; market?: SearchMarket }, SearxngSearchOutput>(
+      const res = await invoke<{ q: string; language?: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
         { q, language, ...(market && { market }) },
         toolCtx,
       );
       buckets.push({ source: 'searxng', hits: res.data.results.slice(0, 20) });
     } catch (error) {
-      if (!(error instanceof SearxngLookupUnavailable)) throw error;
+      // Native v3 records a failed wire as UNKNOWN. Never turn it into another dispatch.
+      if (!(error instanceof SearxngLookupUnavailable) || ctx.signal?.aborted || isExecutionControlError(error) ||
+          currentDiscoveryV3OperationScope(ctx)) throw error;
       searxngUnavailable = error;
     }
     if (resolveSerperApiKey()) {
       const serperHits = await this.invokeOptionalSearch(
+        ctx,
         () =>
-          this.deps.broker!.invoke<
+          invoke<
             SerperSearchToolInput,
             SearchProviderOutput
           >(
@@ -477,8 +518,9 @@ export class PublicWebDiscoveryProvider
     }
     if (resolveBraveSearchApiKey()) {
       const braveHits = await this.invokeOptionalSearch(
+        ctx,
         () =>
-          this.deps.broker!.invoke<
+          invoke<
             BraveSearchToolInput,
             SearchProviderOutput
           >(
@@ -498,8 +540,9 @@ export class PublicWebDiscoveryProvider
     }
     if (resolveExaApiKey()) {
       const exaHits = await this.invokeOptionalSearch(
+        ctx,
         () =>
-          this.deps.broker!.invoke<
+          invoke<
             ExaSearchToolInput,
             SearchProviderOutput
           >(
@@ -512,15 +555,16 @@ export class PublicWebDiscoveryProvider
       if (exaHits.length > 0) buckets.push({ source: 'exa', hits: exaHits });
     }
     if (searxngUnavailable) {
-      if (buckets.length === 0) throw searxngUnavailable;
+      if (buckets.length === 0) return { buckets, failure: searxngUnavailable };
       this.log(
         `searxng.search upstream unavailable (kind=${searxngUnavailable.kind}, reason=${(searxngUnavailable.upstreamReason ?? searxngUnavailable.message).slice(0, 120)}); continuing with ${buckets.length} fallback bucket(s)`,
       );
     }
-    return buckets;
+    return { buckets };
   }
 
   private async invokeOptionalSearch(
+    ctx: ExecutionContext,
     call: () => Promise<{ data?: { results?: SearxngSearchResult[] } }>,
     label: string,
   ): Promise<SearxngSearchResult[]> {
@@ -533,7 +577,7 @@ export class PublicWebDiscoveryProvider
       sharedSearchEngineHealth.recordSuccess(label);
       return Array.isArray(res.data?.results) ? res.data.results.slice(0, 20) : [];
     } catch (error) {
-      if (isExecutionControlError(error)) throw error;
+      if (!optionalSearchUnavailable(error, ctx)) throw error;
       if (error instanceof ToolPolicyDenied) return [];
       const status = sharedSearchEngineHealth.recordFailure(label);
       this.log(`optional ${label} degraded${status.opened ? ' (cooldown opened)' : ''}: ${String(error).slice(0, 100)}`);
@@ -543,8 +587,10 @@ export class PublicWebDiscoveryProvider
 
   /** L0 补充召回：已配置 key 时执行 Exa Lookalike（客户种子域）与 Google Places 企业地点召回。 */
   private async supplementaryDiscoveryHits(
+    invoke: ExecutionBroker['invoke'],
     query: CompanyDiscoveryQuery,
     searches: readonly { q: string; market?: SearchMarket }[],
+    failedMarkets: ReadonlySet<SearchMarket | undefined>,
     language: string,
     countryIso: string | undefined,
     ctx: ExecutionContext,
@@ -567,7 +613,8 @@ export class PublicWebDiscoveryProvider
       const seedUrls = markets.length ? [...new Set(urls.map(url => URL.parse(url)?.href ?? url))] : urls;
       for (const similarUrl of seedUrls) {
         const hits = await this.invokeOptionalSearch(
-          () => this.deps.broker!.invoke<ExaSearchToolInput, SearchProviderOutput>(
+          ctx,
+          () => invoke<ExaSearchToolInput, SearchProviderOutput>(
             'exa.search',
             { mode: 'find_similar', similarUrl, numResults: 10 },
             toolCtx,
@@ -594,9 +641,11 @@ export class PublicWebDiscoveryProvider
           market?.countryISO2 ?? countryIso, slots).map(textQuery => ({ textQuery, market })) : [];
       });
       for (const { textQuery, market } of placeQueries) {
+        // Do not reassign a failed market's paid grid slots to another market.
+        if (failedMarkets.has(market)) continue;
         const regionCode = market?.countryISO2 ?? countryIso;
         try {
-          const placesRes = await this.deps.broker!.invoke<
+          const placesRes = await invoke<
             { textQuery: string; maxResultCount?: number; regionCode?: string; languageCode?: string },
             GooglePlacesToolOutput
           >(
@@ -615,7 +664,7 @@ export class PublicWebDiscoveryProvider
             }
           }
         } catch (error) {
-          if (isExecutionControlError(error)) throw error;
+          if (!optionalSearchUnavailable(error, ctx)) throw error;
           this.log(`optional google_places.search degraded: ${String(error).slice(0, 100)}`);
         }
       }

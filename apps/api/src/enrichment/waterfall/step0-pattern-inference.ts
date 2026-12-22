@@ -45,6 +45,7 @@ import {
 const MAX_STEP0_CANDIDATES = 2;
 
 export interface Step0InferenceDeps {
+  readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly prisma: {
     withWorkspace<T>(workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T>;
   };
@@ -282,6 +283,8 @@ export async function tryStep0PatternInference(
     if (!gateAllowed) continue;
 
     const verification = await runVerificationWaterfall({
+      beforeCall: deps.authorizeExternalAction,
+      authorizeExternalAction: deps.authorizeExternalAction,
       email,
       providers: deps.verifiers,
       catchAllResolver: deps.catchAllResolver,
@@ -291,6 +294,7 @@ export async function tryStep0PatternInference(
     });
     if (verification.steps.some((step) => step.result.error === 'rate_limited')) deps.onRateLimited?.();
     totalCostMicrousd += verification.costMicrousd;
+    if (verification.stopReason === 'authorization_denied') break;
 
     if (verification.resolved?.state !== 'VALID' || verification.steps.length === 0) {
       continue;

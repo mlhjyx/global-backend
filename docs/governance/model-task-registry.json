@@ -439,8 +439,8 @@
       ]
     },
     "discovery.quick_judge": {
-      "promptVersion": "prompt-v4",
-      "promptTemplateHash": "168ff6750c1ba98af355730d9293546a0821e82d3ccc3dcf6c70d12430a9e2de",
+      "promptVersion": "prompt-v29",
+      "promptTemplateHash": "e6846dfa6cacf62632fee6ca3a4f8c318b57929d898954b0b61cea9c55851997",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -450,7 +450,16 @@
         "apps/api/src/model-gateway/untrusted-content.ts",
         "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildFastBatchSchema",
         "apps/api/src/discovery/streaming/fit-v3.ts#FIT_V3_RUBRIC_VERSION",
-        "apps/api/src/adapters/page-evidence-blocks.ts"
+        "apps/api/src/adapters/page-evidence-blocks.ts",
+        "apps/api/src/discovery/buyer-verification.ts",
+        "apps/api/src/discovery/streaming/fit-v3.ts#prepareSalesProofPages",
+        "apps/api/src/discovery/streaming/fit-v3.ts#supportsBuyerRelationship",
+        "apps/api/src/discovery/streaming/buyer-activity.ts",
+        "apps/api/src/discovery/streaming/buyer-transaction.ts",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SALE_SIGNAL",
+        "apps/api/src/discovery/streaming/fit-v3.ts#qualificationNames",
+        "apps/api/src/discovery/buyer-role-scope.ts#declaredBuyerRoles",
+        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -469,8 +478,8 @@
       "registeredOnly": false
     },
     "discovery.qualify_fit": {
-      "promptVersion": "prompt-v6",
-      "promptTemplateHash": "2221dff16e9a9442d7e4e320cb04aaf61e8f37eac93a4356a46f0132e2793a44",
+      "promptVersion": "prompt-v29",
+      "promptTemplateHash": "41d76501c3fe81d2570eebe65da6f00b3b7862a4731dc9a7cff56e14cee60742",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -486,7 +495,16 @@
         "apps/api/src/discovery/streaming/fit-v3.ts#judgeCompanyFitV3",
         "apps/api/src/model-gateway/untrusted-content.ts",
         "apps/api/src/discovery/judgment/icp-judge-guidance.ts",
-        "apps/api/src/adapters/page-evidence-blocks.ts"
+        "apps/api/src/adapters/page-evidence-blocks.ts",
+        "apps/api/src/discovery/buyer-verification.ts",
+        "apps/api/src/discovery/streaming/fit-v3.ts#prepareSalesProofPages",
+        "apps/api/src/discovery/streaming/fit-v3.ts#supportsBuyerRelationship",
+        "apps/api/src/discovery/streaming/buyer-activity.ts",
+        "apps/api/src/discovery/streaming/buyer-transaction.ts",
+        "apps/api/src/discovery/streaming/buyer-qualification.ts#SALE_SIGNAL",
+        "apps/api/src/discovery/streaming/fit-v3.ts#qualificationNames",
+        "apps/api/src/discovery/buyer-role-scope.ts#declaredBuyerRoles",
+        "apps/api/src/shared-facts/website-sales-evidence.ts#currentSalesObservation"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -1208,7 +1226,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1234,7 +1252,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 45000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1263,7 +1281,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1291,7 +1309,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1320,7 +1338,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1349,7 +1367,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v6",
+      "promptVersion": "prompt-v29",
       "inputDataCategories": [
         "公司资料",
         "整页",

@@ -19,7 +19,13 @@
   "CN": [
     "中国",
     "CHINA",
-    "CHN"
+    "CHN",
+    "PRC",
+    "P.R.C.",
+    "P.R. CHINA",
+    "PEOPLE'S REPUBLIC OF CHINA",
+    "MAINLAND CHINA",
+    "中国大陆"
   ],
   "GB": [
     "英国",
@@ -203,5 +209,30 @@
     "希腊",
     "GREECE",
     "GRC"
+  ],
+  "HK": [
+    "HONG KONG",
+    "HONG KONG, CHINA",
+    "HONG KONG SAR",
+    "HONG KONG SAR, CHINA",
+    "HONGKONG",
+    "中国香港",
+    "香港"
+  ],
+  "TW": [
+    "TAIWAN",
+    "TAIWAN, PROVINCE OF CHINA",
+    "TAIWAN, CHINA",
+    "REPUBLIC OF CHINA",
+    "台湾",
+    "中国台湾"
+  ],
+  "MO": [
+    "MACAO",
+    "MACAU",
+    "MACAO, CHINA",
+    "MACAU, CHINA",
+    "中国澳门",
+    "澳门"
   ]
 }

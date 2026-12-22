@@ -36,7 +36,9 @@ export interface SharedPoolRecallQuery {
   /** Explicit knowledge question only. ICP discovery ranks leads that can still need verification. */
   readonly question?: RetrievalQuestion;
   readonly countries?: readonly string[];
+  /** Explicit restrictions are sent to the repository. Preferences affect ranking only. */
   readonly tradeRoles?: readonly ObjectiveTradeRole[];
+  readonly preferredTradeRoles?: readonly ObjectiveTradeRole[];
   readonly excludedTradeRoles?: readonly ObjectiveTradeRole[];
   readonly partnerBrands?: readonly string[];
   readonly certifications?: readonly string[];
@@ -137,11 +139,8 @@ function computeStructuredRelevance(fact: EntityGraphFact, query: SharedPoolReca
   bonus += overlapRatio(fact.certifications, query.certifications) * 0.12;
   bonus += productTagOverlapRatio([...fact.productCategories, ...fact.techSpecTags], query.productTags) * 0.12;
   bonus += overlapRatio(fact.applicationSegments, query.applicationSegments) * 0.08;
-  if (
-    query.tradeRoles &&
-    query.tradeRoles.length > 0 &&
-    query.tradeRoles.some((r) => foldRecallText(r) === foldRecallText(fact.tradeRole))
-  ) {
+  const roleHints = query.preferredTradeRoles ?? query.tradeRoles;
+  if (roleHints?.some((r) => foldRecallText(r) === foldRecallText(fact.tradeRole))) {
     bonus += 0.08;
   }
   if (fact.roleEmailBuckets.procurement.length > 0 || fact.supplierPortalUrl) {

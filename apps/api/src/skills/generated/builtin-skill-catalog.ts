@@ -134,12 +134,12 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRecord[] =
       "allowedTools": [],
       "metadata": {
         "platform.skill-key": "discovery.qualify_fit",
-        "platform.version": "1.1.0",
+        "platform.version": "1.2.0",
         "platform.skill-kind": "model_task",
         "platform.tenant-default": "enabled",
         "platform.pack-type": "growth_motion",
         "platform.task-contract": "discovery.qualify_fit",
-        "platform.task-contract-digest": "2d907019d3457d30af3158bc4ae8a8026b11c436725800fdbd676013d47158c0",
+        "platform.task-contract-digest": "31bfd463fa729e514e7665aff5495727ebd297f3e0d601d78f747cbfc12db5e2",
         "platform.risk": "low",
         "platform.human-gate": "false",
         "platform.budget-cents": "20",
@@ -147,20 +147,20 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRecord[] =
       },
       "platform": {
         "skillKey": "discovery.qualify_fit",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "packType": "growth_motion",
         "skillKind": "model_task",
         "tenantDefault": "enabled",
         "taskContractId": "discovery.qualify_fit",
-        "taskContractDigest": "2d907019d3457d30af3158bc4ae8a8026b11c436725800fdbd676013d47158c0",
+        "taskContractDigest": "31bfd463fa729e514e7665aff5495727ebd297f3e0d601d78f747cbfc12db5e2",
         "risk": "low",
         "humanGate": false,
         "budgetCents": 20,
         "owner": "OWN-BUYER-BE"
       }
     },
-    "body": "# 候选公司资格判定\n\n输入：卖方 ICP 摘要（含目标贸易角色 `icp_trade_role`）与一家候选公司（名称、域名、\n国家、行业、产品/关键词、官网画像 website_profile）。\n\n输出：verdict（match / weak / mismatch）、四门结论（material_gate / role_gate /\nprocess_gate / business_model_gate）与具体理由数组。\n\n判定顺序：\n\n1. 材质门——候选的加工材质是否与 ICP 目标一致；ICP 未要求材质时视为通过。\n2. 角色门——候选是下游买家还是同类产品制造商（竞品判 mismatch）。\n3. 工艺子集门——候选是否真正从事 ICP 核心工艺，仅相邻工艺判 weak。\n4. 商业模式门——分销商 ICP 下，转售型分销/批发/进口/经销判 pass，撮合平台判 weak。\n\n任一硬门失败判 mismatch；边缘/相邻判 weak；全部通过判 match。只依据给定信息，\n理由必须具体。模型拒答不是证据不足，按 fail-safe 转人工复核（weak），绝不自动拒绝。",
-    "sourceDigest": "ff79972c6220c9e07aa55bce614ed645f4aa23d5706cef9343e348637c14dbae"
+    "body": "# 候选公司资格判定\n\n输入：卖方 ICP 摘要（含目标贸易角色 `icp_trade_role`）与一家候选公司（名称、域名、\n国家、行业、产品/关键词、官网画像 website_profile）。\n\n输出：verdict（match / weak / mismatch）、四门结论（material_gate / role_gate /\nprocess_gate / business_model_gate）与具体理由数组。\n\n判定顺序：\n\n1. 材质门——候选的加工材质是否与 ICP 目标一致；ICP 未要求材质时视为通过。\n2. 角色门——依据本次产品区分下游买家与同类产品竞品。未限定贸易角色时，按实际经营、选品、装配或自用事实识别，不默认按制造商处理。\n3. 工艺子集门——候选是否真正从事 ICP 核心工艺，仅相邻工艺判 weak。\n4. 商业模式门——分销商 ICP 下，转售型分销/批发/进口/经销判 pass，撮合平台判 weak。\n\n任一硬门失败判 mismatch；边缘/相邻判 weak；全部通过判 match。只依据给定信息，\n理由必须具体。模型拒答不是证据不足，按 fail-safe 转人工复核（weak），绝不自动拒绝。",
+    "sourceDigest": "8662338630ab3fe2515a68f7d06d6238c0f95f2052b87d95a11c3e6584813ac9"
   },
   {
     "skillKey": "discovery.quick_judge",
@@ -168,17 +168,17 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRecord[] =
     "packTypeDirectory": "growth_motion",
     "manifest": {
       "name": "discovery-quick-judge",
-      "description": "批量粗筛（L1 快扫）：给定卖方 ICP 与一批候选公司（最多 8 家/次），逐家按「行业赛道+商业角色+目标市场」必过层与「细分参数仅加分不拒判」两层口径粗判，输出 provisional verdict（match / weak / mismatch）与一句理由；明确无关行业或竞品直判 mismatch，仅信息不足或撮合平台判 weak。",
+      "description": "批量粗筛（L1 快扫）：给定卖方 ICP 与一批候选公司（最多 8 家/次），逐家按「行业赛道+商业角色+目标市场」必过层与「细分参数仅加分不拒判」两层口径粗判，输出 provisional verdict（match / weak / mismatch）与一句理由；与本次产品明确无关的业务或纯竞品直判 mismatch，仅信息不足或撮合平台判 weak。",
       "license": "Proprietary",
       "allowedTools": [],
       "metadata": {
         "platform.skill-key": "discovery.quick_judge",
-        "platform.version": "1.1.0",
+        "platform.version": "1.2.0",
         "platform.skill-kind": "model_task",
         "platform.tenant-default": "enabled",
         "platform.pack-type": "growth_motion",
         "platform.task-contract": "discovery.quick_judge",
-        "platform.task-contract-digest": "eedba015d3d79ee0ef0f667df634348d2497fbe6d4b87d655e39aca5ae06a209",
+        "platform.task-contract-digest": "be0a6d74f834d6d29669cc6515f89dd5a8edd719a4a3fb1ab41e1f43f80253de",
         "platform.risk": "low",
         "platform.human-gate": "false",
         "platform.budget-cents": "20",
@@ -186,20 +186,20 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRecord[] =
       },
       "platform": {
         "skillKey": "discovery.quick_judge",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "packType": "growth_motion",
         "skillKind": "model_task",
         "tenantDefault": "enabled",
         "taskContractId": "discovery.quick_judge",
-        "taskContractDigest": "eedba015d3d79ee0ef0f667df634348d2497fbe6d4b87d655e39aca5ae06a209",
+        "taskContractDigest": "be0a6d74f834d6d29669cc6515f89dd5a8edd719a4a3fb1ab41e1f43f80253de",
         "risk": "low",
         "humanGate": false,
         "budgetCents": 20,
         "owner": "OWN-BUYER-BE"
       }
     },
-    "body": "# 批量候选粗筛（L1 快扫）\n\n输入：卖方 ICP 摘要（含目标贸易角色 `icp_trade_role`）与一批候选公司（每家含名称、域名、\n国家、行业、贸易角色、产品/关键词与简要证据；batch 协议中每家有 `index`）。\n\n输出：`judgments` 数组——对每个 `index` 给出 verdict（match / weak / mismatch）与一句中文理由。\n\n判定两层口径（provisional 粗筛，与 `buildQuickJudgePrompt` 保持同一口径）：\n\n1. 必过层（决定 match / weak / mismatch）：重点核对① 行业赛道是否一致 ② 商业角色是否匹配目标买家（如分销商、批发商、进口商、EPC、电站/工程开发商、系统集成商、终端采购方；纯竞品制造商判 mismatch）③ 目标市场是否吻合。\n2. 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。\n\n淘汰与分流边界：\n- 明确无关行业、纯竞品制造商、非目标区域或明显无效页，一律直接判 `mismatch`（绝不要放进 `weak`）；\n- 仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 `weak` 交 L2 深判复核；\n- 其余符合行业赛道、商业角色与目标市场的判 `match`。\n\n本技能不产出最终 verdict，最终判定由 `discovery.qualify_fit` 深判与确定性聚合器决定。",
-    "sourceDigest": "8c2b0498992a3d53b288925a55b0fcec86c2b0b913b9bdc29f946509730bdda4"
+    "body": "# 批量候选粗筛（L1 快扫）\n\n输入：卖方 ICP 摘要（含目标贸易角色 `icp_trade_role`）与一批候选公司（每家含名称、域名、\n国家、行业、贸易角色、产品/关键词与简要证据；batch 协议中每家有 `index`）。\n\n输出：`judgments` 数组——对每个 `index` 给出 verdict（match / weak / mismatch）与一句中文理由。\n\n判定两层口径（provisional 粗筛，与 `buildQuickJudgePrompt` 保持同一口径）：\n\n1. 必过层（决定 match / weak / mismatch）：重点核对① 行业赛道是否一致 ② 商业角色是否匹配目标买家（如分销商、批发商、进口商、EPC、电站/工程开发商、系统集成商、终端采购方；纯竞品制造商判 mismatch）③ 目标市场是否吻合。\n2. 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。\n\n淘汰与分流边界：\n- 与本次产品明确无关的业务、纯竞品制造商、非目标区域或明显无效页，一律直接判 `mismatch`（绝不要放进 `weak`）；\n- 仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 `weak` 交 L2 深判复核；\n- 其余符合行业赛道、商业角色与目标市场的判 `match`。\n\n本技能不产出最终 verdict，最终判定由 `discovery.qualify_fit` 深判与确定性聚合器决定。",
+    "sourceDigest": "09205f879343bb6b7fbccb1e2a665b19c3831b65bec8fc311c78eeac5e7343c3"
   },
   {
     "skillKey": "engage.reply_classify",

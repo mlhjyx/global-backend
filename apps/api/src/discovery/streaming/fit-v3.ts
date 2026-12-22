@@ -1,8 +1,12 @@
+import { locateTransactionClaims, sameStockOffer, exclusionSupported, type TransactionReview } from './buyer-transaction';
+import { attributedPurchase, eligibleActivityContext, hostedPurchase, buyerActivitySupported, buyerStatement, catalogOffer, merchantAttribution, consistentProductUse, currentBusinessClause, roleSupported, sourceNamesEquivalent, usableEvidenceLength, type BuyerActivity } from './buyer-activity';
+import { declaredBuyerRoles } from '../buyer-role-scope';
+import { BUYER_ROLES, RELATIONSHIP_ROLES, roleAllowsActivity, type BuyerGap, type BuyerProof } from '../buyer-verification';
 import { evidenceBlocksEnabled, formatPageEvidence, type PageEvidence } from '../../adapters/page-evidence-blocks';
 import { STREAMING_L1_STRONG_MIN_FALLBACK_MS } from '../../execution-limits/streaming-l1-limits';
 import { WebsiteDeadline } from './fetch-deadline';
 import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
-import { directProductTerms, hasProductTerm, readProductIntent } from '../product-intent';
+import { directProductTerms, hasProductTerm, productTerms, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
@@ -30,12 +34,12 @@ import {
   channelMismatch, channelWeak, installationSupplyStatements, installationWeak, INSTALLER_BUSINESSES, isCompanyBrand,
   mentionsTargetUnit, rentalStatements, supportsTargetSale, type BuyerSourceEvidence, type InstallerBusiness, type WebsiteProductFact,
 } from './buyer-qualification';
-import { salesPageHash } from '../../shared-facts/website-sales-evidence';
+import { currentSalesObservation, salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { tenantSalesStatements, type FitCitation } from './fit-evidence';
 import { isChinesePeerCompanyCandidate } from '../company-normalization';
 import { targetCountryCodes } from './qualification-evidence';
 
-export const FIT_V3_RUBRIC_VERSION = 'fit-v3' as const;
+export const FIT_V3_RUBRIC_VERSION = 'fit-v11' as const;
 
 /**
  * Benign commercial CTA / e-commerce phrases that MUST NOT trigger R0 prompt-injection false positives
@@ -54,6 +58,7 @@ export function isBenignCommercialCtaSpan(span: string): boolean {
 }
 
 export interface FitV3IcpContext {
+  readonly rules?: readonly import('../../icp/rule-engine').RuleLike[];
   readonly name: string;
   readonly targetMarkets: unknown;
   readonly exclusions: unknown;
@@ -97,6 +102,15 @@ interface LegacyQualifyFitOutput {
   process_gate: string;
   business_model_gate: string;
   reasons: string[];
+  primary_role?: (typeof RELATIONSHIP_ROLES)[number];
+  secondary_roles?: (typeof RELATIONSHIP_ROLES)[number][];
+  transaction_claims?: unknown;
+  relationship_quote?: string;
+  product_phrase?: string;
+  purchase_basis?: BuyerActivity;
+  market_basis?: 'local' | 'foreign_only' | 'unknown';
+  supporting_quote?: string;
+  product_link?: 'direct' | 'equivalent' | 'assembly' | 'unknown';
   company_overview?: unknown;
   independent_target_supply?: unknown;
   installer_business?: unknown;
@@ -113,6 +127,7 @@ type IndependentSupplyCheck = 'proved' | 'not_proved' | 'language_not_covered';
 type InstallationCheck = IndependentSupplyCheck | 'rental_proved' | 'own_brand_proved';
 
 export interface FitV3Result extends FitJudgment {
+  readonly transactionReview?: TransactionReview;
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
   readonly evidenceAudit?: {
     readonly basis: import('./fit-evidence').FitEvidenceSource;
@@ -140,6 +155,10 @@ export interface FitV3Result extends FitJudgment {
   readonly installerBusiness?: InstallerBusiness;
   readonly installationCheck?: InstallationCheck;
   readonly installationEvidence?: FitCitation;
+  readonly buyerProof?: BuyerProof;
+  readonly buyerGap?: BuyerGap;
+  readonly primaryRole?: string;
+  readonly secondaryRoles?: readonly string[];
   readonly supportedSales?: {
     readonly citations: readonly import('./fit-evidence').FitCitation[];
     readonly productFacts: readonly WebsiteProductFact[];
@@ -170,7 +189,17 @@ function asStrings(value: unknown): string[] {
  */
 export function buildFitV3RubricBlock(icp: FitV3IcpContext, installation = false): string {
   const attrs = asRecord(icp.companyAttributes);
-  const buyerSpec = asRecord(attrs.buyer_spec);
+  const buyerSpec = { ...asRecord(attrs.buyer_spec) };
+  // Explicit exploration must not inherit a model-generated hard trade side.
+  const scope = asRecord(attrs.product_scope);
+  const selected = scope.selectedBuyerRoles ?? buyerSpec.selected_roles;
+  const openRoles = Array.isArray(selected) && selected.length === 0 && scope.strictBuyerRoles !== true;
+  if (openRoles) {
+    buyerSpec.selected_roles = [];
+    delete buyerSpec.buyer_segments;
+    delete buyerSpec.trade_side;
+    delete buyerSpec.target_roles;
+  }
   const peerExclusions = asRecord(attrs.peer_exclusions);
   const sellerProfile = asRecord(attrs.seller_profile);
   const counterExamples = Array.isArray(attrs.fit_counter_examples)
@@ -217,7 +246,7 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext, installation = false
     ...asStrings(icp.targetMarkets),
     ...asStrings(buyerSpec.target_markets),
   ];
-  const packMotions = [
+  const packMotions = openRoles ? [] : [
     ...asStrings(buyerSpec.trade_side),
     ...asStrings(attrs.trade_side),
   ].map((role) => (role.toLowerCase().includes('distribut') ? 'distributor_discovery' : role));
@@ -229,21 +258,24 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext, installation = false
 
   const productIntent = readProductIntent(attrs);
   const buyerPayload = {
-    icp_name: icp.name,
+    // Legacy display names often embed a generated role unrelated to the approved scope.
+    ...(openRoles && productIntent.confirmed_products.length ? {} : { icp_name: icp.name }),
     target_markets: icp.targetMarkets ?? [],
     buyer_spec: {
       ...(Object.keys(buyerSpec).length > 0
         ? buyerSpec
         : {
-            trade_side: attrs.trade_side ?? null,
+            trade_side: openRoles ? null : attrs.trade_side ?? null,
             product_categories: asStrings(attrs.product ?? attrs.keywords),
             industries: asStrings(attrs.industry ?? attrs.sub_industry),
             process_required: attrs.process_required ?? false,
             procurement_scenario: attrs.procurement_scenario ?? null,
           }),
-      segment_evidence: profileBuyerSegments(attrs).map(segment => SEGMENT_EVIDENCE[segment]),
+      strictBuyerRoles: asRecord(attrs.product_scope).strictBuyerRoles === true,
+      selectedBuyerRoles: asStrings(selected),
+      segment_evidence: (openRoles ? [] : profileBuyerSegments(attrs)).map(segment => SEGMENT_EVIDENCE[segment]),
       ...(productIntent.confirmed_products.length
-        ? { ...productIntent, product_categories: directProductTerms(productIntent) }
+        ? { ...productIntent, product_categories: directProductTerms(productIntent), qualification_terms: qualificationNames(icp) }
         : {}),
     },
     peer_exclusions: Object.keys(peerExclusions).length > 0
@@ -284,10 +316,13 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext, installation = false
 
   return [
     `## 评估口径（${FIT_V3_RUBRIC_VERSION} · 两层买家准入模型）`,
+    '按候选本身与本次产品的关系选择角色。有明确采购关系的次角色也须保留。偏好与硬限制分开，未选角色表示开放探索。',
+    '角色证据：distributor 代理、供货、批发、备货或多品牌在售；retail_private_label 连锁选品或自有品牌商品；brand_sourcing 商品设计和委外生产；ecommerce_seller 自营商城有实际在售品；oem_integrator 产品进入候选的整机；end_user_factory 自身工厂使用；converter_processor 采购原料后加工；project_contractor 承担选型、采购、供货或安装；aftermarket_service 采购备件或维保用品；institution_public 机构招采；commercial_bulk 商业场所批采自用；trading_agent 采购代理或贸易委托。',
+    '仅行业相邻、信息撮合、媒体协会或只有自产同类商品而无外购证据的竞争厂商不能判匹配。同行有具体外包线索但尚未证实采购时留待核。',
     'Layer 1（硬门槛，一票否决）：',
-    '  1. 本次确认产品或直接同义品必须有经营证据；名称相近但用途不同的产品（如光伏并网逆变器与电机调速驱动）分开判断。行业赛道与核心品类大类一致（大类对齐即通过，不得因买家官网未提及卖方细分技术参数如 HJT/0BB/G12/特定功率或公差而降级或判 mismatch）。',
-    '  2. 买家商业角色匹配 buyer_spec（如分销商/批发商/EPC/系统集成商/终端工业采购；纯渠道/EPC 不要求自有制造工艺，process_gate 填 not_applicable）。',
-    '  3. 只在有证据制造目标产品且与卖方直接竞争时标同行。行业无关、主营相邻应用而缺少目标品类、仅维修/租赁的原因分别列明。无关行业不能标同行。',
+    '  1. 优先核对本次确认的品类、实际用途与市场。买家缺少卖方具体型号、工艺参数或品牌不降级。区分不同用途的同名产品。采购原料、部件的下游厂商可凭具体成品装配、生产工艺或项目交付原文证明采购关系，不要求其转售零部件。仅行业相邻、品牌并列、工商经营范围或应用假设不足以核实。',
+    '  2. 按候选的真实业务判定采购关系。仅 strictBuyerRoles=true 时强制限定所选角色。历史画像名、分组、渠道建议和行业包是线索，不能排除其他有效买家。保留明确的排除条件。纯渠道无需自有制造工艺，process_gate 填 not_applicable。',
+    '  3. 按实际采购主体分别判断。集团成员、品牌合作、制造或零售标签不能单独证明竞品或统一采购。有集团控制线索且本地选品权不明时待核。只销售自产同类产品且无外购依据的直接竞品排除，有具体外包线索时补查。自营电商、零售自有品牌和委外生产须按本次需求判断。只有撮合、名录或媒体报道不能证明自营采购。',
     '  4. 同时安装、集成或维修且有目标整机在售、第三方品牌分销、设备库存或供货报价的，按兼营转售评估。检查具体产品与经营市场；官网同时明确向制造商采购并出售同类整机，即为转售证据；品牌授权不是转售的必要条件。维修品牌、通用询价按钮与零件销售本身不证明整机转售。证据不足给 weak。明确反例与排除域名仍拦截。',
     ...(installation && installationChannelEnabled(attrs) ? [`  5. ${INSTALLATION_CHANNEL_EVIDENCE}`] : []),
     'Layer 2（加分项，不否决）：采购信号、多语种渠道、询盘表单、招聘与库存能力仅提升匹配度。',
@@ -377,14 +412,177 @@ function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[]
   const distinct = new Map<string, SalesProofPage>();
   for (const page of pages) {
     if (distinct.has(page.url) || !companyWebsiteSource(page.url, company.domain) ||
-        !Number.isFinite(Date.parse(page.fetchedAt))) continue;
+        !currentSalesObservation(page.fetchedAt)) continue;
     const text = formatSalesProofText(page);
-    if (text.length < 20) continue;
+    if (!usableEvidenceLength(text)) continue;
     distinct.set(page.url, { url: page.url, text, fetchedAt: page.fetchedAt,
       originalHash: salesPageHash(page.text) });
-    if (distinct.size >= 2) break;
+    if (distinct.size >= 3) break;
   }
   return [...distinct.values()];
+}
+
+// Local names for the same article. Keep these out of search expansion and scope:
+// a regional name can corroborate a quote, never replace a confirmed product.
+function qualificationNames(icp: FitV3IcpContext): string[] {
+  const attrs = asRecord(icp.companyAttributes);
+  const intent = readProductIntent(attrs);
+  // Search may use suffixes and associated keywords to find more candidates.
+  // Only scoped names (or legacy product fields when no scope exists) can
+  // support a verified relationship. Never re-interpret search hints as aliases.
+  const scoped = directProductTerms(intent);
+  const terms = intent.confirmed_products.length ? scoped : [
+    ...productTerms(attrs.product), ...productTerms(asRecord(attrs.buyer_spec).product_categories),
+    ...productTerms(attrs.product_categories),
+  ];
+  const equivalents = [
+    ['industrial pump', 'industrial pumps', '工业泵', 'Industriepumpe', 'Industriepumpen', 'pompes industrielles',
+      'pompe industriali', 'bombas industriales', 'bombas industriais', 'industriële pompen', 'pompy przemysłowe', 'pomp przemysłowych'],
+    ['variable frequency drive', 'variable speed drive', 'frequency inverter', 'inverter drive', 'VFD', '变频器', 'Frequenzumrichter'],
+    ['rotary vane vacuum pump', 'Drehschieber-Vakuumpumpe', 'Drehschieber-Vakuumpumpen', '旋片真空泵', 'pompe per vuoto a palette'],
+    ['air spring', 'air springs', 'molla pneumatica', 'molle pneumatiche', 'molla ad aria', 'molle ad aria', 'Luftfeder', 'Luftfedern', '空气弹簧'],
+    ['air suspension strut', 'air suspension struts', 'montanti pneumatici', 'Luftfederbein', '空气悬架支柱'],
+    ['duvet cover', 'duvet covers', 'housse de couette', 'Bettbezug', 'Bettbezüge', '被套'],
+    ['bed sheet', 'bed sheets', 'Bettlaken', 'lenzuola', '床单'],
+    ['photovoltaic cell', 'photovoltaic cells', 'celle fotovoltaiche', 'solar cell', 'solar cells', '光伏电池片', '太阳能电池片'],
+    ['industrial chiller', 'industrial chillers', 'Industriekühler', '工业冷水机'],
+  ];
+  const localized = equivalents.filter(group => terms.some(t => hasProductTerm(t, group) &&
+    (!/\b(?:parts?|accessories|manuals?|training|repair|service|software|compatible with|replacement)\b|配件|专用|维修|零件/iu.test(t)))).flat();
+  // Orthographic variants must preserve all other words, including
+  // intended use. Never replace a finished product by its raw material.
+  const spellings = terms.flatMap(term => /\balumini?um\b/iu.test(term)
+    ? [term.replace(/\balumini?um\b/iu, 'aluminum'), term.replace(/\balumini?um\b/iu, 'aluminium')] : []);
+  return [...new Set([...terms, ...localized, ...spellings])];
+}
+
+// A statement about procuring an assembly must not be copied onto
+// the component. Determine its activity from the component evidence.
+// Prefer the narrower operational fact over an inferred purchase.
+function componentActivity(statement: string, quote: string, terms: readonly string[], companyName: string,
+  role: typeof BUYER_ROLES[number]) {
+  // A cropped coordinated verb can inherit a first-party subject, never
+  // a verb governing an earlier item. Keep the source context for vetoes.
+  if (!statement || !currentBusinessClause(statement)) return;
+  const prefix = statement.slice(0, statement.indexOf(quote)).trim();
+  const subject = /^(we) (?:build|make|manufacture|assemble|produce|buy|source|purchase|procure) [\p{L}\p{N} -]+,?$/iu.exec(prefix);
+  const shared = subject && /^(?:and|then)\s+/iu.test(quote) &&
+    !/\b(?:who|that|which|they|their|and|to|for|from|with|by|but)\b/iu.test(prefix);
+  const clause = shared ? quote.replace(/^(?:and|then)\s+/iu, subject[1] + ' ') : quote;
+  return (['integration', 'use', 'sourcing', 'contract'] as const).find(activity =>
+    roleAllowsActivity(role, activity) && buyerActivitySupported(clause, terms, activity, companyName));
+}
+
+function supportsBuyerRelationship(icp: FitV3IcpContext, role: typeof BUYER_ROLES[number], text: string,
+  quote: string, phrase: string, link: LegacyQualifyFitOutput['product_link'],
+  basis: LegacyQualifyFitOutput['purchase_basis'], companyName: string, supporting = false, original = text, admitted = text) {
+  const statement = buyerStatement(text, quote, phrase, basis, companyName);
+  if (!statement || !phrase || (!supporting && !quote.includes(phrase)) || !/\p{L}/u.test(phrase)) return false;
+  if (!basis || basis === 'unknown' || !roleAllowsActivity(role, basis)) return false;
+  if (!supporting && link !== 'assembly' && !eligibleActivityContext(statement, basis)) return false;
+  if (basis === 'sale' && merchantAttribution(original, quote)) return false;
+  if ((basis === 'sourcing' || basis === 'contract') &&
+      (hostedPurchase(text, quote) || merchantAttribution(original, quote))) return false;
+  const attrs = asRecord(icp.companyAttributes);
+  const scope = asRecord(attrs.product_scope);
+  const selected = asStrings(scope.selectedBuyerRoles);
+  const equivalent: Record<string, readonly string[]> = {
+    distributor: ['distributor', 'wholesaler'], project_contractor: ['epc', 'installer', 'developer'],
+    end_user_factory: ['factory_direct'],
+  };
+  if (scope.strictBuyerRoles === true && !selected.some(item => (equivalent[role] ?? [role]).includes(item))) return false;
+  const terms = qualificationNames(icp);
+  // An application is not itself the target component. The supporting quote must
+  // still show the component in use, even if the main quote describes the assembly.
+  if (scope.strictBuyerRoles === true && !supporting && !declaredBuyerRoles(statement, terms)
+    .some(fact => selected.includes(fact.role) && equivalent[role]?.includes(fact.role))) return false;
+  if (!terms.length || !link || link === 'unknown') return false;
+  const offers = /\b(?:sell|sells|selling|sale|supply|stock|distribut(?:e|es|ors?|ion)|wholesale|retail|resell|dealer|available|add to (?:cart|basket)|buy now)\b|销售|经销|分销|批发|零售/iu;
+  // Selling exclusively one's own output cannot by itself establish
+  // demand for a third party's finished goods. Separate outsourcing and
+  // component purchases can still qualify under their own activities.
+  if (basis === 'sale' && /\b(?:manufacture|produce|make) (?:only |exclusively )?our own\b|\bwe (?:only|exclusively) (?:(?:manufacture|produce|make) and )?sell our own\b|仅(?:自产|生产自有|销售自产)/iu.test(statement)) return false;
+  if (basis === 'sale' && !offers.test(statement) &&
+      /\b(?:we |only )(?:repair|rent|use|service|maintain)\b/iu.test(statement)) return false;
+  if (/\b(?:spare parts?|accessories) for\b/iu.test(statement) &&
+      !terms.some(term => /\b(?:parts?|accessories)\b/iu.test(term)) &&
+      !hasProductTerm(statement.split(/\b(?:spare parts?|accessories) for\b/iu)[0]!, terms)) return false;
+  const article = terms.filter(term => hasProductTerm(phrase, [term]));
+  if (!article.length && terms.some(term => hasProductTerm(term, [phrase]) &&
+      term.toLowerCase() === phrase.toLowerCase() + 's')) article.push(phrase);
+  const products = readProductIntent(attrs).confirmed_products;
+  // Bind purchasing role and verb to the same transaction. In a
+  // mixed business an unrelated mandate cannot qualify or veto this item.
+  const purchaseTerms = link === 'equivalent' && !article.length ? [phrase] : article;
+  const attributed = !supporting && (link === 'direct' || link === 'equivalent') &&
+    attributedPurchase(admitted, quote, purchaseTerms, role, basis, companyName) &&
+    attributedPurchase(text, quote, purchaseTerms, role, basis, companyName);
+  const sourceContext = !supporting && link === 'equivalent' && !article.length
+    ? { original, quote, role } : undefined;
+  const sourcing = !supporting && basis === 'sourcing';
+  if (sourcing && !attributed) {
+    const sentences = statement.split(/[。！？.!?;\n]/u);
+    const termsForItem = article.length ? article : [phrase];
+    const supported = sentences.some(line => {
+      if (!line.includes(phrase)) return false;
+      const acts = (clause: string) => buyerActivitySupported(clause, termsForItem, basis, companyName, sourceContext);
+      // Keep a passive mandate with its recipient across a comma. An
+      // independent first-person purchase can start a new transaction.
+      const parts = line.split(/[,，](?=我司|本公司|我们|我厂)|,?\s+and\s+(?=we\b)/iu);
+      if (roleSupported(role, line, basis) && acts(line)) return true;
+      if (role === 'trading_agent') return parts.some(part => part.includes(phrase) &&
+        roleSupported(role, part, basis) && acts(part));
+      return false;
+    });
+    if (!supported) return false;
+  } else if (!attributed && !supporting && !roleSupported(role, statement, basis)) return false;
+  if (!supporting && link !== 'assembly') {
+    // Evaluate the confirmed name, not a possibly broader model-selected
+    // phrase that happens to include the name.
+    const bound = article.filter(name => !article.some(longer => longer.length > name.length && hasProductTerm(longer, [name])));
+    if (!(bound.length ? bound : [phrase]).some(name => consistentProductUse(name, statement, products))) return false;
+  }
+  if (link === 'direct') return attributed || (sourcing && article.length > 0) || buyerActivitySupported(statement, article, basis, companyName) ||
+    (basis === 'sale' && article.length > 0 && catalogOffer(original, quote, article, statement));
+  if (!supporting) {
+    if (phrase.length < 3 || phrase === quote || !hasProductTerm(quote, [phrase])) return false;
+    if (link === 'equivalent') {
+      // An unmapped term is provisional: the supporting page must explicitly
+      // equate it with the confirmed article below before a proof can be issued.
+      return attributed || buyerActivitySupported(statement, purchaseTerms, basis, companyName, sourceContext);
+    }
+    if (link === 'assembly' && offers.test(statement) &&
+        !/\b(?:manufacture|assemble|integrate|install|process|use)\b/iu.test(statement)) return false;
+    return link === 'assembly' && currentBusinessClause(statement) &&
+      ['oem_integrator', 'converter_processor', 'end_user_factory', 'project_contractor'].includes(role);
+  }
+  // The second excerpt must independently tie the product to a business activity. A
+  // shared website, office hours or an unrelated catalogue entry do not suffice.
+  if (link === 'assembly') {
+    if (!hasProductTerm(quote, terms)) return false;
+    const activity = componentActivity(statement, quote, terms, companyName, role);
+    if (!activity) return false;
+    if (role !== 'oem_integrator') return true;
+    // Do not join a named model to a different named assembly.
+    // Compare identifiers in the assembly slot only. An acronym in a
+    // component or a production process is not an assembly identifier.
+    const assembly = /\b(?:into|inside|in|to) (?:each |every |our |the |an? )?(?![A-Z0-9-]+ (?:facility|production|workshop|factory|plant)\b)([A-Z][A-Z0-9-]{2,})\s+([\p{L}-]+)/u.exec(quote);
+    const name = /^([A-Z][A-Z0-9-]{2,})\s+([\p{L}-]+)/u.exec(phrase);
+    if (name && assembly && name[1] !== assembly[1] &&
+        !hasProductTerm(assembly[1]!, terms)) return false;
+    // Tie a component to actual production rather than unrelated use on the premises.
+    const productContext = /\b(?:into|inside|each|every|as part of|production|assembly|assembl(?:e|es|ed|ing)|manufacture|manufactured|build)\b|装入|内置|每台|每套|生产线/iu;
+    return (productContext.test(quote) ||
+      /\b(?:integrate|incorporate)\b/iu.test(quote));
+  }
+  // A model-supplied translation and two unrelated sales claims are not
+  // independent evidence. Verify the article on both sides of the relationship.
+  // The second page may use the confirmed name instead of its translation.
+  // With multiple selected products the two excerpts must identify the same one.
+  if (!article.length) return link === 'equivalent' && currentBusinessClause(statement) && sourceNamesEquivalent(quote, phrase, terms, statement, original);
+  const linked = products.length === 1 ? terms : article;
+  return link === 'equivalent' && hasProductTerm(quote, linked) &&
+    buyerActivitySupported(statement, linked, basis, companyName);
 }
 
 const COMPANY_OFFER = /\b(?:we|our company) (?:(?:also|currently|directly|can|only) )?(?:sell|supply|stock|distribute|offer|provide) ([^\n!?;.]{6,200})/giu;
@@ -769,7 +967,7 @@ export async function judgeCompanyFitV3(args: {
 
   const contract = getTask('discovery.qualify_fit')!;
   const page = prepareCompanyOverviewPage(args.company.overviewPage, args.company.domain);
-  const salesPages = args.distributionReview ? prepareSalesProofPages(args.company) : [];
+  const salesPages = prepareSalesProofPages(args.company);
   const verifyIndependentSupply = args.distributionReview?.verifyIndependentSupply === true;
   const evidenceInstructions = args.distributionReview?.roleConflict
     ? '这家公司有服务、制造或自有品牌的业务线索，核实目标品类是否作为独立商品供货。型号、在售目录、库存、报价或明确代理目标品类均可。应用案例、配件、仅维修和只嵌入其他产品的功能本身不证明独立供货。已有的销售和服务两种业务可以并存。请在理由中指出实际存在的产品、品牌与供货事实。'
@@ -790,7 +988,25 @@ export async function judgeCompanyFitV3(args: {
     ].join('\n')
     : '';
   const system = buildFitV3SystemPrompt(args.icp, [
-    contract.description, evidenceInstructions, independentSupplyInstructions, installationInstructions,
+    '你替供货企业找潜在采购客户。先从目标产品出发，核对候选自己怎样使用、装配、采购、承担项目或选品转售。经销和商店的销售是潜在进货机会，不能据此声称它已外购、已成交、正在采购或愿意向本企业下单。建站、平台、仓库和物流服务商不继承客户的采购角色。理由只说明来源支持的经营动作和还缺什么。',
+    '评估的是有事实支撑的商业适配，不要求已经发生交易。先找自营商品、项目或工厂的原文，再选角色。区分证据缺失和真实反证。若网页清楚说明主营产品与目标无关、技术用途明确冲突、只有其他产业链环节或明确命中排除项，相关门写 fail 并判 mismatch，不能只因某个词相近保留 weak。只有缺少信息或确有未解冲突才判 weak。',
+    '面向消费者销售与向供应商采购是不同环节。自营零售商直接选品上架、提供商品规格和购买入口，可证明渠道经营；工厂明确使用或在具体成品中采用目标件，可证明下游关系。兼营不是排除理由。缺少品牌授权、采购订单或卖方细分参数本身不影响已核实关系。若是明确的用途或型号冲突必须保留反证。',
+    '先判候选与本次产品的实际主次关系，再按受信任的市场、角色和排除条件评估。区分角色偏好与明确限定，不把没有偏好解释为仅限分销。已确认采购品类至少一种成立即可，除非明确要求全部。自有工厂不是通用门槛。',
+    '分别填写 material_gate、role_gate、process_gate、business_model_gate，均以 pass / fail / unclear / not_applicable 开头。材料和工艺没有硬要求时不适用。确认无关或违反硬条件为 mismatch，事实冲突或证据不足为 weak。match 要求买家角色及商业模式均 pass。理由用简短中文，指出缺口或原文所证明的关系。',
+    'primary_role 选与目标产品最直接的角色，其他已证角色列入 secondary_roles。分销是向第三方采购并转售，成套配套是整机采用目标件，终端工厂为自用，工程承包须承担选型、采购或交付，品牌委外须有外包依据。只有自营零售和自营电商能作为渠道。注册国、运营地和服务市场分开核实。不要推断未披露的交易。',
+    '从候选的产品页、目录和具体商品入手，先找最强的一段证据，再对照确认的产品与硬性要求。实际经营同品类与已采购特定规格是两件事，不以未披露具体工艺、型号或买入记录否定渠道关系，不把明确不同品种和仅提供配件当成整机。可核实的在售目录中有第三方商品、具体品牌及型号，或明确负责该品类的选型供货、成品装配或加工，即可建立相应采购关系；无需供应商名单、采购订单、成交或进口记录。区分兼营业务与只生产自有同类商品。只有 strictBuyerRoles=true 才把角色选择视作硬限制。仅网站残缺时保留 weak；如主营内容明确属于其他行业、同名不同用途、纯媒体名录且不自营，给 mismatch。不得凭网页标题和域名猜测事实。',
+    'product_link 表达产品原词与目标的关系。direct 为直接出现目标品类、给定同义词或 qualification_terms 中的完整品名（普通单复数、连字符可不同）；equivalent 为准确翻译或业内同类品名，material_gate 用 pass 开头并逐字给出原词、画像中对应的完整产品词和对应理由；assembly 仅用于明确加工、使用、集成目标产品的实际下游工序或成品，并在 process_gate 说明具体依据。无此对应关系用 unknown。行业相近和潜在用途不够。',
+    'product_phrase 逐字摘自 relationship_quote，填写产品、同义品类或明确的下游应用原词。优先摘取包含该词和候选自己经营行为的原句或整张在售商品卡，保留否定和时态，允许同一句中的品牌及产品型号，不得以通用导航或联系方式代替。没有证据时两个摘录均留空。',
+    'purchase_basis 说明原文证明的动作。sale 自营备货、批发或实际在售，sourcing 采购或委外，integration 制造装配或加工，use 自用，contract 项目承包，unknown 无依据。具有明确商品、型号和成交入口的同一商品卡也算在售原文。只有使用说明、案例客户、维修、租赁、二手交易或工艺推断时，不能当成新产品的采购关系。',
+    'market_basis 只标本地法人、当地采购或生产活动。文字明确主体在境外且目标市场只有销售配送时填 foreign_only。缺少地理信息填 unknown。语言和跨国服务范围都不能证明本地采购。',
+    '对于 equivalent 和 assembly，另在 supporting_quote 给出同一候选官网的独立原文，佐证品类与主营业务、组件与装配或选品的关系。不能重复 relationship_quote 或截取其一部分，主句须有企业自己的经营动作和产品原词，优先使用能核对主体和动作的完整短句。等价品名需要画像内同义词与独立经营原文，或同一企业说明书中明确将两个品名等同的原文。两词各自出现、型号类似或模型自己的翻译不算同义证明。装配须证明目标件进入产品而非仅用于厂区。二者有一条无法定位时保留待核。direct 可留空。不得把适用行业当作实际采购。',
+    'match 必须从 sales_source_pages 中同一页逐字连续摘录支持该产品与买方角色的原文到 relationship_quote，保留原文语言，禁止拼接、网址、联系信息和菜单套话。找不到相关原句时留空并给 weak。禁止将企业名、模型总结或卖家画像用作原文。',
+    '原文选择规则：先逐页查找 qualification_terms 中的名称，结合整页判断主体。可用企业自述、直接供货标题、授权经销声明。说明主体和产品的句子与明确回指同一产品的经营句可连续摘录。商品卡可跨行，连同商品名、型号或价格和下单入口逐字摘录，不要求出现“我们”。不得跨商品、跨主体拼接。客户引述、历史已退出业务、科普、意向、仅有配件或提供服务不能当成目标商品在售。产品简称需保留足以识别用途的上下文。明确存在其他用途或明确无关，相关门给 fail，判 mismatch。',
+    '先按同一笔业务梳理委托方 principal、采购执行方 purchaser、使用方 user、付款方 payer、销售方 seller。不要把服务对象、客户、集团或平台商家的行为归给候选。付款人可未知，销售、采购、使用可由不同主体承担。区分真实采购代理 trading_agent/sourcing、自营买断经销 distributor/sale 和只代销。禁止以不对外销售否认自用或装配。',
+    '先找带经营主体的句子或完整商品卡，整段多品类目录应连同开头的供货动作一起摘录。不要截成孤立的商品词，不得只引用制造商品牌的介绍。对明显无关主营业务或画像明确排除的同业制造商，给出包含实际业务动作和对象的原文及 product_phrase。对兼营或存在实际外购线索者不要按自产一律排除。',
+    'transaction_claims 为可选数组，最多 5 项，记录有网页原文的参与方。每项 role 取上述五类之一；party、action、item 分别逐字摘录主体、动作和商品，quote 为同页包含三者的连续原文。未知省略，不猜付款方，不用自己的解释代替原文。仅选最有力的相关事实。',
+    '直接品类如分属两段，可在 relationship_quote 引用候选自己的目录中品名与唯一 SKU 的对应原文，supporting_quote 引用同一候选、同一 SKU 的明确自营供货原文。其他情况下直接关系用最有力的一段。不同编号不能互证。多句描述须保证主体和对象连续，分清下单、加工与展示。若判 mismatch，在 relationship_quote 摘录证明排除的原句，缺乏肯定证据不等于存在反证。',
+    evidenceInstructions, independentSupplyInstructions, installationInstructions,
   ].filter(Boolean).join('\n'), Boolean(installationReview));
   const userPrompt = buildFitV3UserPrompt(args.company, salesPages);
   const prompt = page
@@ -801,13 +1017,26 @@ export async function judgeCompanyFitV3(args: {
     ].join('\n\n')
     : userPrompt;
   const requiredExtra = [
+    'relationship_quote', 'product_phrase', 'product_link', 'purchase_basis', 'market_basis', 'supporting_quote', 'primary_role', 'secondary_roles',
     ...(verifyIndependentSupply ? ['independent_target_supply'] : []),
     ...(installationReview ? ['installer_business'] : []),
   ];
-  const schema = page || requiredExtra.length ? {
+  const schema = {
     ...contract.outputSchema,
     properties: {
       ...asRecord(contract.outputSchema.properties),
+      product_link: { type: 'string', enum: ['direct', 'equivalent', 'assembly', 'unknown'] },
+      product_phrase: { type: 'string', maxLength: 160 },
+      purchase_basis: { type: 'string', enum: ['sale', 'sourcing', 'integration', 'use', 'contract', 'unknown'] },
+      market_basis: { type: 'string', enum: ['local', 'foreign_only', 'unknown'] },
+      supporting_quote: { type: 'string', maxLength: 360 },
+      business_model_gate: { type: 'string', maxLength: 1000, description: 'pass / fail / unclear，依据当前角色核实经营、选品采购或生产交付方式，渠道商无需自有产线' },
+      relationship_quote: { type: 'string', maxLength: 360 },
+      // Bound and validate advisory claims after structural validation.
+      // Invalid diagnostics must never invalidate the core decision.
+      transaction_claims: {},
+      primary_role: { type: 'string', enum: RELATIONSHIP_ROLES },
+      secondary_roles: { type: 'array', maxItems: 4, items: { type: 'string', enum: RELATIONSHIP_ROLES } },
       // Overview extraction is advisory. A malformed optional value must not enter the FIT
       // repair loop or consume an additional model request for an otherwise valid judgment.
       ...(page ? { company_overview: {} } : {}),
@@ -819,7 +1048,7 @@ export async function judgeCompanyFitV3(args: {
     ...(requiredExtra.length ? {
       required: [...asStrings(contract.outputSchema.required), ...requiredExtra],
     } : {}),
-  } : contract.outputSchema;
+  };
   const { strongDeadlineAt } = args;
   const result = await executeStructuredTaskWithRuntime<LegacyQualifyFitOutput>(
     args.gateway,
@@ -878,14 +1107,118 @@ export async function judgeCompanyFitV3(args: {
     },
     out.verdict,
   );
-  const verdict = gateCheck.effectiveVerdict;
+  const primaryRole = BUYER_ROLES.find(role => role === out.primary_role);
+  const quote = typeof out.relationship_quote === 'string' ? canonicalSalesText(out.relationship_quote) : '';
+  const phrase = typeof out.product_phrase === 'string' ? canonicalSalesText(out.product_phrase) : '';
+  // Bind the extract to one current, admitted source. Never promote an excerpt from a profile summary,
+  // a combined prompt, an old citation or another company. Store digests, not unlicensed page text.
+  const originals = [...(args.company.salesPages ?? []), ...(args.company.overviewPage ? [args.company.overviewPage] : [])];
+  const locate = (excerpt: string, accept?: (text: string, raw: string, admitted: string) => boolean) => {
+    if (!usableEvidenceLength(excerpt) || excerpt.length > 360 || PROMPT_INJECTION_SIGNAL_RE.test(excerpt) ||
+        isBenignCommercialCtaSpan(excerpt) || !/\p{L}/u.test(excerpt)) return;
+    for (const item of salesPages) {
+      if (!canonicalSalesText(item.text).includes(excerpt)) continue;
+      const original = originals.find(raw => raw.url === item.url && raw.fetchedAt === item.fetchedAt &&
+        salesPageHash(raw.text) === item.originalHash && canonicalSalesText(raw.text).includes(excerpt));
+      if (original && (!accept || accept(canonicalSalesText(original.text), original.text, canonicalSalesText(item.text)))) return { item, text: canonicalSalesText(original.text), original: original.text };
+    }
+    return;
+  };
+  const passes = (gate: string) => parseStructuredGateStatus(gate).status === 'pass';
+  const indirect = out.product_link === 'assembly' || out.product_link === 'equivalent';
+  const supporting = typeof out.supporting_quote === 'string' ? canonicalSalesText(out.supporting_quote) : '';
+  const check = (excerpt: string, secondary: boolean) => (text: string, original: string, admitted: string) =>
+    !!primaryRole && supportsBuyerRelationship(args.icp, primaryRole, text, excerpt, phrase, out.product_link,
+      out.purchase_basis, args.company.name, secondary, original, admitted);
+  let source = locate(quote, check(quote, false))?.item;
+  const secondarySource = indirect && !quote.includes(supporting) && !supporting.includes(quote)
+    ? locate(supporting, check(supporting, true)) : undefined;
+  let support = secondarySource?.item;
+  const terms = qualificationNames(args.icp);
+  const attrs = asRecord(args.icp.companyAttributes);
+  const main = locate(quote);
+  if (!source && main && primaryRole && out.product_link === 'direct' && phrase &&
+      !quote.includes(supporting) && !supporting.includes(quote) && out.market_basis === 'local' &&
+      asRecord(attrs.product_scope).strictBuyerRoles !== true) {
+    const trade = locate(supporting);
+    if (trade && sameStockOffer({
+      productPage: main.text, tradePage: trade.text, productLayout: main.original, tradeLayout: trade.original, productQuote: quote, tradeQuote: supporting,
+      phrase, terms, products: readProductIntent(attrs).confirmed_products,
+      companyName: args.company.name, role: primaryRole, basis: out.purchase_basis,
+    })) {
+      source = main.item;
+      support = trade.item;
+    }
+  }
+  const verifiedActivity = out.product_link === 'assembly'
+    ? secondarySource && primaryRole && componentActivity(
+      buyerStatement(secondarySource.text, supporting, phrase, out.purchase_basis, args.company.name),
+      supporting, terms, args.company.name, primaryRole)
+    : out.purchase_basis;
+  const verified = gateCheck.effectiveVerdict === 'match' && primaryRole && source && verifiedActivity &&
+    (!indirect || (support && out.purchase_basis && out.market_basis === 'local')) &&
+    verifiedActivity !== 'unknown' && out.market_basis !== 'foreign_only' &&
+    passes(out.role_gate) && passes(out.business_model_gate);
+  const pending = gateCheck.effectiveVerdict === 'match' && !verified;
+  // Unexplained model exclusions are provisional. A policy or identity
+  // exclusion made before the model is unaffected by this check.
+  const unsupportedExclusion = gateCheck.effectiveVerdict === 'mismatch' &&
+    (!main || !!source || !exclusionSupported(quote, main.text, salesPages, terms, args.company.name, {
+      phrase,
+      excludeManufacturers: out.primary_role === 'competitor_manufacturer' &&
+        [...asStrings(args.icp.exclusions), ...asStrings(asRecord(attrs.peer_exclusions).excluded_business_models)]
+          .some(rule => /(?:竞争|竞品|同行).{0,24}(?:制造|工厂)|(?:制造|工厂).{0,24}(?:竞争|竞品|同行)|competing manufacturers?/iu.test(rule)),
+      otherBusiness: out.product_link === 'unknown' && out.primary_role === 'unrelated' &&
+        [out.material_gate, out.role_gate, out.business_model_gate].every(g => parseStructuredGateStatus(g).status === 'fail'),
+    }));
+  const verdict = pending || unsupportedExclusion ? 'weak' : gateCheck.effectiveVerdict;
   const score = computeFitV3Score(verdict, out);
   const companyOverview = extractCompanyWebsiteOverview(out.company_overview, page);
   const baseReasons = Array.isArray(out.reasons)
-    ? out.reasons.filter((r): r is string => typeof r === 'string')
+    ? out.reasons.filter((r): r is string => typeof r === 'string').slice(0, pending ? 15 : 16)
     : [];
 
+  if (unsupportedExclusion) {
+    baseReasons.unshift('排除依据不足或与经营原文冲突，保留待核。');
+  } else if (pending) {
+    const missing = !primaryRole ? '买家角色' :
+      !source ? '产品与经营行为的同一段原文' :
+      indirect && !support ? '证明品类对应或下游使用的第二段独立原文' :
+      out.market_basis === 'foreign_only' || (indirect && out.market_basis !== 'local') ? '当地采购或生产活动' :
+      '实际经营或采购方式';
+    baseReasons.unshift('尚未核实' + missing + '，请补充可回查的依据。');
+  }
+  // Surface only the first actionable gap. Do not expose model output as a
+  // trusted instruction. A later exclusion or an expired proof gets no hint.
+  const buyerGap: BuyerGap | undefined = verdict !== 'weak' ? undefined :
+    !salesPages.length ? 'source' :
+    !phrase || !out.product_link || out.product_link === 'unknown' ? 'product' :
+    !primaryRole || !passes(out.role_gate) ? 'role' :
+    !source ? 'relationship' :
+    indirect && !support ? 'support' :
+    out.market_basis === 'foreign_only' || (indirect && out.market_basis !== 'local') ? 'market' :
+    !passes(out.business_model_gate) ? 'relationship' : undefined;
+  const transactionReview: TransactionReview = {
+    decision: verdict === 'match' ? 'verified' : verdict === 'mismatch' ? 'excluded' : 'pending',
+    reason: !salesPages.length ? 'missing_source' : unsupportedExclusion ? 'unsupported_exclusion' :
+      verdict === 'match' ? 'verified' : verdict === 'mismatch' ? 'excluded' :
+      gateCheck.reasonLine ? 'conflicting_evidence' :
+      !pending ? 'model_uncertain' : !source ? 'evidence_unbound' :
+      indirect && !support ? 'missing_support' : 'conflicting_evidence',
+    claims: locateTransactionClaims(out.transaction_claims, salesPages, originals, terms),
+  };
   const fit: FitV3Result = {
+    transactionReview,
+    ...(buyerGap ? { buyerGap } : {}),
+    primaryRole: out.primary_role,
+    secondaryRoles: out.secondary_roles,
+    ...(verified && primaryRole && source ? { buyerProof: {
+      version: 'buyer-verification/v1' as const, status: 'verified' as const, primaryRole,
+      activity: verifiedActivity,
+      url: source.url, pageHash: source.originalHash, quoteHash: salesPageHash(quote), observedAt: source.fetchedAt,
+      ...(support ? { support: { url: support.url, pageHash: support.originalHash,
+        quoteHash: salesPageHash(supporting), observedAt: support.fetchedAt } } : {}),
+    } } : {}),
     rubricVersion: FIT_V3_RUBRIC_VERSION,
     verdict,
     score,

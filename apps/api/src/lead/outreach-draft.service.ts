@@ -1,5 +1,8 @@
-import { eligibleWebsiteType } from '../claim/website-claim-types';
+import { isDeepStrictEqual } from 'node:util';
+import { lockCompanyProfile } from '../company/understanding-state';
+import { draftRunId, OutreachDraftEvidence } from './outreach-draft-evidence';
 import { randomUUID } from 'node:crypto';
+import { assertManualBuyer } from './manual-buyer-access';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import {
@@ -31,19 +34,11 @@ import {
   OUTREACH_DRAFT_TRANSLATION_PENDING_TEXT,
   OUTREACH_TRANSLATION_RETRY_SCHEMA,
   buyerOutreachFacts,
-  evaluateOutreachDraftStaleness,
-  findLeakedExcludedProductsInDraft,
   fitOutreachFacts,
-  isE164,
   outreachDraftLanguage,
   outreachDraftPrompt,
   outreachTranslationRetryPrompt,
-  formatScopedSellerFacts,
-  scopeSellerMaterialsForOutreach,
-  record,
-  replyEntryFooter,
   signalOutreachFacts,
-  text,
   ungroundedFacts,
   type OutreachFact,
 } from './outreach-draft';
@@ -93,17 +88,25 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
+function draftChanged() {
+  return new ConflictException({
+    error: { code: 'OUTREACH_DRAFT_VERSION_CONFLICT', message: 'draft evidence changed; refresh before retrying' },
+  });
+}
 
 @Injectable()
 export class OutreachDraftService {
+  private readonly draftEvidence: OutreachDraftEvidence;
+
   constructor(
     private readonly prisma: PrismaService,
-    private readonly evidence: ContentEvidenceService,
+    evidence: ContentEvidenceService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
     private readonly authority: ExecutionBudgetAuthorityService,
-  ) {}
+  ) {
+    this.draftEvidence = new OutreachDraftEvidence(evidence);
+  }
 
   /**
    * BI-15 / E-183 / E-184 / E-186:
@@ -137,7 +140,7 @@ export class OutreachDraftService {
     });
 
     const loaded = await this.loadDraftContext(ctx, leadId);
-    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer || !loaded.preparedSeller) {
+    if (!loaded) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
     if (loaded.lead.decisions[0]?.action !== 'accept') {
@@ -150,7 +153,7 @@ export class OutreachDraftService {
     }
 
     const preparedSeller = loaded.preparedSeller;
-    if (loaded.latestDraft && !this.draftStaleness(loaded.latestDraft, preparedSeller, loaded).stale) {
+    if (loaded.latestDraft && !this.draftEvidence.staleness(loaded.latestDraft, loaded, loaded.buyer).stale) {
       return toRow(loaded.latestDraft, { stale: false, superseded: false });
     }
 
@@ -167,7 +170,7 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, draftScope, loaded, preparedSeller);
+    const generated = await this.runDraftModel(ctx, draftScope, loaded, 'generate');
     const { language, subject, body, bodyZh, usedFacts, model, durableReceipt, translationStatus } = generated;
     const draftId = durableReceipt
       ? domainAggregateIdForReceipt(durableReceipt, PRODUCER_ID)
@@ -175,25 +178,22 @@ export class OutreachDraftService {
 
     for (let attempt = 1; ; attempt += 1) {
       try {
-        const applied = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-          return applyDomainAckConsumerTransaction({
+        return await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+          await lockCompanyProfile(tx, ctx.workspaceId, loaded.seller.id);
+          const current = await this.recheckDraft(tx, ctx, loaded, 'generate');
+          const applied = await applyDomainAckConsumerTransaction({
             transaction: tx,
             producerId: PRODUCER_ID,
             receipt: durableReceipt,
             domainAckKey: draftId ?? leadId,
             domainRevision: durableReceipt?.resultDigest ?? '1',
             apply: async (transaction) => {
-              const last = await transaction.leadOutreachDraft.findFirst({
-                where: { leadId },
-                orderBy: { version: 'desc' },
-                select: { version: true },
-              });
               return transaction.leadOutreachDraft.create({
                 data: {
                   ...(draftId ? { id: draftId } : {}),
                   workspaceId: ctx.workspaceId,
                   leadId,
-                  version: (last?.version ?? 0) + 1,
+                  version: (current.latestDraft?.version ?? 0) + 1,
                   language,
                   subject,
                   body,
@@ -204,23 +204,19 @@ export class OutreachDraftService {
               });
             },
           });
-        });
-        if (applied.status === 'REPLAYED') {
-          // The original attempt already wrote this exact receipt's draft; return it.
-          const existing = draftId
-            ? await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-                tx.leadOutreachDraft.findUnique({ where: { id: draftId } }),
-              )
-            : null;
-          if (!existing) {
-            throw new Error('replayed outreach draft ack without its draft row');
+          if (applied.status === 'REPLAYED') {
+            const existing = current.latestDraft;
+            if (!existing || existing.id !== draftId ||
+                this.draftEvidence.staleness(existing, current, current.buyer).stale) {
+              throw draftChanged();
+            }
+            return toRow(existing, { stale: false, superseded: false });
           }
-          return toRow(existing, { stale: false, superseded: false });
-        }
-        if (!applied.value) {
-          throw new Error('outreach draft ack applied without a draft row');
-        }
-        return toRow(applied.value, { stale: false, superseded: false, translationStatus });
+          if (!applied.value) {
+            throw new Error('outreach draft ack applied without a draft row');
+          }
+          return toRow(applied.value, { stale: false, superseded: false, translationStatus });
+        });
       } catch (error) {
         // Two operators drafting the same lead concurrently: recompute the next version.
         if (isUniqueViolation(error)) {
@@ -270,7 +266,7 @@ export class OutreachDraftService {
     });
 
     const loaded = await this.loadDraftContext(ctx, leadId);
-    if (!loaded || !loaded.icp || !loaded.seller || !loaded.buyer || !loaded.preparedSeller) {
+    if (!loaded) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
     }
     const preparedSeller = loaded.preparedSeller;
@@ -287,7 +283,8 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, draftScope, loaded, preparedSeller);
+    const generated = await this.runDraftModel(ctx, draftScope, loaded, 'preview');
+    await this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.recheckDraft(tx, ctx, loaded, 'preview'));
     return Object.freeze({
       id: randomUUID(),
       leadId,
@@ -308,212 +305,112 @@ export class OutreachDraftService {
     });
   }
 
-  private async sellerMaterials(tx: Prisma.TransactionClient, companyId: string | undefined, now: Date) {
-    const claims = companyId
-      ? await tx.claim.findMany({
-          where: {
-            companyId,
-            status: 'APPROVED',
-            AND: eligibleWebsiteType(),
-            OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-          },
-          select: {
-            id: true,
-            companyId: true,
-            type: true,
-            statement: true,
-            version: true,
-            status: true,
-            validUntil: true,
-            createdAt: true,
-            updatedAt: true,
-            verifiedAt: true,
-            documentClaimEvidence: { select: { id: true } },
-          },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        })
-      : [];
-    const offerings = companyId
-      ? await tx.offering.findMany({
-          where: { companyId },
-          select: {
-            id: true,
-            companyId: true,
-            name: true,
-            description: true,
-            attributes: true,
-            createdAt: true,
-            updatedAt: true,
-          },
-          orderBy: [{ confidence: 'desc' }, { id: 'asc' }],
-        })
-      : [];
-    return {
-      claims: claims.map(({ documentClaimEvidence, ...claim }) => ({
-        ...claim, hasDocumentEvidence: documentClaimEvidence.length > 0,
-      })),
-      offerings,
-    };
-  }
-
-  private sellerSite(tx: Prisma.TransactionClient, companyId: string) {
-    return tx.site.findFirst({
-      where: { companyProfileId: companyId, profile: { not: Prisma.DbNull } },
-      select: { profile: true },
-      orderBy: { updatedAt: 'desc' },
-    });
-  }
-
-  // Resolve frozen product selection first. The same evaluator used by the
-  // send gate determines claim eligibility before the model input is capped.
-  private async prepareEmailSeller(
-    tx: Prisma.TransactionClient, ctx: RequestContext,
-    input: Parameters<typeof scopeSellerMaterialsForOutreach>[0],
-  ) {
-    const selection = scopeSellerMaterialsForOutreach({ ...input, claims: [] });
-    if (!selection.ok && selection.reasonCode !== 'PRODUCT_EVIDENCE_MISSING') {
-      return { scoped: selection, facts: [], withdrawnNames: [] };
-    }
-    const { result: eligible, withdrawnNames } = await this.evidence.evaluateWithScope(ctx, input.seller.id, {
-      offeringIds: selection.offerings.map(item => item.id), purpose: 'email',
-    }, true, tx);
-    const byId = new Map(eligible.facts.map(fact => [fact.id, fact]));
-    const verifiedEmailDocumentClaims = new Map<string, string | null>();
-    const claims = input.claims.filter(claim => {
-      const fact = byId.get(claim.id);
-      if (!fact || fact.statement !== claim.statement || fact.version !== claim.version || fact.type !== claim.type) {
-        return false;
-      }
-      if (claim.hasDocumentEvidence && fact.evidence.some(item => item.sourceType === 'seller_document' && item.bindingHash)) {
-        verifiedEmailDocumentClaims.set(claim.id, fact.offeringId);
-      }
-      return true;
-    });
-    // A legacy name-only selection can use an approved product claim as its anchor.
-    const scoped = scopeSellerMaterialsForOutreach({ ...input, claims }, verifiedEmailDocumentClaims);
-    if (!scoped.ok) return { scoped, facts: [], withdrawnNames };
-    if (!scoped.claims.length) {
-      return {
-        scoped: { ...scoped, ok: false, reasonCode: 'PRODUCT_EVIDENCE_MISSING' as const,
-          missingReasons: ['no_approved_email_claims'], claims: [] },
-        facts: [],
-        withdrawnNames,
-      };
-    }
-    // Unreviewed descriptions and summaries must not reintroduce excluded claims.
-    return {
-      ...formatScopedSellerFacts(input.seller, {
-        ...scoped, summary: null,
-        excludedProductTerms: [...new Set([...scoped.excludedProductTerms, ...withdrawnNames])],
-        offerings: scoped.offerings.map(item => ({ ...item, description: null })),
-      }),
-      withdrawnNames,
-    };
-  }
-
   private async loadDraftContext(ctx: RequestContext, leadId: string) {
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const lead = await tx.lead.findUnique({
-        where: { id: leadId, AND: representativeLeadWhere() },
-        select: {
-          id: true,
-          icpId: true,
-          canonicalCompanyId: true,
-          fitVerdict: true,
-          totalScore: true,
-          queue: true,
-          scores: true,
-          scoreDetail: true,
-          decisions: {
-            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take: 1,
-            select: { action: true },
-          },
+    return this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.loadInTx(tx, ctx, leadId));
+  }
+
+  // Model and translation calls can outlive a revocation. Recheck in the write
+  // transaction (also on a version retry), never holding a lock over model I/O.
+  private async recheckDraft(
+    tx: Prisma.TransactionClient, ctx: RequestContext,
+    previous: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
+    mode: 'generate' | 'preview',
+  ) {
+    const current = await this.loadInTx(tx, ctx, previous.lead.id);
+    if (!current || (mode === 'generate' && current.lead.decisions[0]?.action !== 'accept') ||
+        current.lead.canonicalCompanyId !== previous.lead.canonicalCompanyId ||
+        current.runId !== previous.runId || current.icp.id !== previous.icp.id ||
+        current.seller.id !== previous.seller.id || current.footer !== previous.footer ||
+        !current.preparedSeller.scoped.ok ||
+        current.preparedSeller.evidenceRevision !== previous.preparedSeller.evidenceRevision ||
+        !isDeepStrictEqual(current.preparedSeller.facts, previous.preparedSeller.facts) ||
+        !isDeepStrictEqual(current.preparedSeller.scoped.excludedProductTerms, previous.preparedSeller.scoped.excludedProductTerms)) {
+      throw draftChanged();
+    }
+    return current;
+  }
+
+  private async loadInTx(tx: Prisma.TransactionClient, ctx: RequestContext, leadId: string) {
+    const lead = await tx.lead.findUnique({
+      where: { id: leadId, workspaceId: ctx.workspaceId, AND: representativeLeadWhere() },
+      select: {
+        id: true,
+        icpId: true,
+        canonicalCompanyId: true,
+        fitVerdict: true,
+        fitReasons: true,
+        status: true,
+        totalScore: true,
+        queue: true,
+        scores: true,
+        scoreDetail: true,
+        decisions: {
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { action: true },
+        },
+      },
+    });
+    if (!lead) return null;
+    if (
+      lead.queue === 'sanctions_hold' ||
+      storedScreeningBlocks(await loadSanctionsReview(tx, ctx.workspaceId, lead.canonicalCompanyId))
+    ) {
+      throw new ConflictException({
+        error: {
+          code: 'SANCTIONS_HOLD_UNRESOLVED',
+          message: 'sanctions screening hit — outreach blocked pending human review',
         },
       });
-      if (!lead) return null;
+    }
+    const buyer = await tx.canonicalCompany.findUnique({
+      where: { id: lead.canonicalCompanyId },
+      select: { name: true, domain: true, country: true, status: true, attributes: true, updatedAt: true },
+    });
+    if (buyer) {
+      const suppressions = await tx.suppressionRecord.findMany({
+        where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
+        select: { type: true, value: true },
+      });
       if (
-        lead.queue === 'sanctions_hold' ||
-        storedScreeningBlocks(await loadSanctionsReview(tx, ctx.workspaceId, lead.canonicalCompanyId))
+        lead.queue === 'suppressed' ||
+        buyer.status === 'SUPPRESSED' ||
+        companyMatchesSuppression(suppressions, buyer)
       ) {
         throw new ConflictException({
           error: {
-            code: 'SANCTIONS_HOLD_UNRESOLVED',
-            message: 'sanctions screening hit — outreach blocked pending human review',
+            code: 'SUPPRESSED',
+            message: 'company is suppressed — outreach draft blocked',
           },
         });
       }
-      const buyer = await tx.canonicalCompany.findUnique({
-        where: { id: lead.canonicalCompanyId },
-        select: { name: true, domain: true, country: true, status: true, attributes: true, updatedAt: true },
-      });
-      if (buyer) {
-        const suppressions = await tx.suppressionRecord.findMany({
-          where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
-          select: { type: true, value: true },
-        });
-        if (
-          lead.queue === 'suppressed' ||
-          buyer.status === 'SUPPRESSED' ||
-          companyMatchesSuppression(suppressions, buyer)
-        ) {
-          throw new ConflictException({
-            error: {
-              code: 'SUPPRESSED',
-              message: 'company is suppressed — outreach draft blocked',
-            },
-          });
-        }
-      }
-      const now = new Date();
-      const icp = await tx.icpDefinition.findUnique({
-        where: { id: lead.icpId },
-        select: {
-          id: true,
-          companyId: true,
-          name: true,
-          version: true,
-          status: true,
-          targetMarkets: true,
-          companyAttributes: true,
-          updatedAt: true,
-        },
-      });
-      const seller = icp
-        ? await tx.companyProfile.findUnique({
-            where: { id: icp.companyId },
-            select: { id: true, name: true, website: true, summary: true, publicContacts: true, updatedAt: true },
-          })
-        : null;
-      const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
-      const site = seller ? await this.sellerSite(tx, seller.id) : null;
-      const latestDraft = await tx.leadOutreachDraft.findFirst({
-        where: { leadId },
-        orderBy: { version: 'desc' },
-      });
-      const preparedSeller = seller && icp
-        ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
-        : null;
-      return { lead, icp, seller, buyer, claims, offerings, site, latestDraft, preparedSeller };
+    }
+    await assertManualBuyer(tx, ctx.workspaceId, lead, buyer?.domain ?? null);
+    const context = await this.draftEvidence.load(tx, ctx, lead.icpId, draftRunId(lead.fitReasons));
+    if (!context || !buyer) return null;
+    const latestDraft = await tx.leadOutreachDraft.findFirst({
+      where: { leadId, workspaceId: ctx.workspaceId },
+      orderBy: { version: 'desc' },
     });
+    return { lead, buyer, latestDraft, ...context };
   }
 
   private async runDraftModel(
     ctx: RequestContext,
     draftScope: ReturnType<ExecutionBudgetAuthorityService['prepareDraft']>,
     loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
-    preparedSeller: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>>,
+    mode: 'generate' | 'preview',
   ) {
     const binding = this.authority.bindDraft(draftScope);
-    const { lead, seller, buyer } = loaded;
-    const buyerFacts = buyerOutreachFacts(buyer!);
+    const { lead, buyer, footer, preparedSeller } = loaded;
+    const buyerFacts = buyerOutreachFacts(buyer);
     const facts: OutreachFact[] = [
       ...preparedSeller.facts,
       ...buyerFacts,
       ...fitOutreachFacts(lead),
-      ...signalOutreachFacts(buyer!.attributes),
+      ...signalOutreachFacts(buyer.attributes),
     ];
-    const language = outreachDraftLanguage(buyer!.country);
+    const language = outreachDraftLanguage(buyer.country);
     const contract = getTask(PRODUCER_ID);
     if (!contract) {
       throw new Error('outreach.first_contact_draft task contract is missing');
@@ -561,7 +458,7 @@ export class OutreachDraftService {
       });
     }
     const findLeakedProducts = (draftTexts: readonly string[]) =>
-      this.findDraftProductLeaks(draftTexts, preparedSeller, buyer!, buyerFacts);
+      this.draftEvidence.findDraftProductLeaks(draftTexts, preparedSeller, buyer, buyerFacts);
     const leakedCore = findLeakedProducts([subject, draftBody]);
     if (leakedCore.length > 0) {
       throw new UnprocessableEntityException({
@@ -575,6 +472,8 @@ export class OutreachDraftService {
     // E-186：正文已通过事实验证但译文缺失时，仅重试翻译一次；重试仍失败则保留正文待人工审阅，不丢弃草稿。
     let translationStatus: 'ready' | 'pending_review' = 'ready';
     if (!bodyZh) {
+      // Do not pass a revoked draft to the separate translation call.
+      await this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.recheckDraft(tx, ctx, loaded, mode));
       const retried = await this.retryTranslationOnce(ctx, contract, subject, draftBody, language);
       if (retried) {
         const leakedTranslation = findLeakedProducts([retried]);
@@ -599,7 +498,6 @@ export class OutreachDraftService {
     }
 
     const usedFacts = [...new Set(out.used_facts.map((key) => key.trim()))];
-    const footer = replyEntryFooter(sellerReplyContact(seller!, loaded.site?.profile));
     const body = footer ? `${draftBody}\n\n${footer}` : draftBody;
     const model = result.reportedModel ?? result.model;
     return {
@@ -646,14 +544,14 @@ export class OutreachDraftService {
   async latest(ctx: RequestContext, leadId: string): Promise<OutreachDraftRow | null> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const lead = await tx.lead.findUnique({
-        where: { id: leadId },
-        select: { id: true, icpId: true, canonicalCompanyId: true },
+        where: { id: leadId, workspaceId: ctx.workspaceId },
+        select: { id: true, icpId: true, canonicalCompanyId: true, fitReasons: true },
       });
       if (!lead) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
       }
       const draft = await tx.leadOutreachDraft.findFirst({
-        where: { leadId },
+        where: { leadId, workspaceId: ctx.workspaceId },
         orderBy: { version: 'desc' },
       });
       if (!draft) return null;
@@ -670,14 +568,14 @@ export class OutreachDraftService {
   async list(ctx: RequestContext, leadId: string): Promise<OutreachDraftRow[]> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const lead = await tx.lead.findUnique({
-        where: { id: leadId },
-        select: { id: true, icpId: true, canonicalCompanyId: true },
+        where: { id: leadId, workspaceId: ctx.workspaceId },
+        select: { id: true, icpId: true, canonicalCompanyId: true, fitReasons: true },
       });
       if (!lead) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'lead not found' } });
       }
       const drafts = await tx.leadOutreachDraft.findMany({
-        where: { leadId },
+        where: { leadId, workspaceId: ctx.workspaceId },
         orderBy: { version: 'desc' },
         take: 50,
       });
@@ -702,139 +600,16 @@ export class OutreachDraftService {
   private async computeStalenessInTx(
     tx: Prisma.TransactionClient,
     ctx: RequestContext,
-    lead: { icpId: string; canonicalCompanyId: string },
+    lead: { icpId: string; canonicalCompanyId: string; fitReasons: unknown },
     draft: Pick<LeadOutreachDraft, 'createdAt' | 'usedFacts' | 'subject' | 'body' | 'bodyZh'>,
   ) {
-    const now = new Date();
-    const icp = await tx.icpDefinition.findUnique({
-      where: { id: lead.icpId },
-      select: { id: true, companyId: true, version: true, companyAttributes: true },
-    });
-    const seller = icp
-      ? await tx.companyProfile.findUnique({
-          where: { id: icp.companyId },
-          select: { id: true, name: true, website: true, summary: true, publicContacts: true },
-        })
-      : null;
+    const seller = await this.draftEvidence.load(tx, ctx, lead.icpId, draftRunId(lead.fitReasons));
     const buyer = await tx.canonicalCompany.findUnique({
-      where: { id: lead.canonicalCompanyId },
+      where: { id: lead.canonicalCompanyId, workspaceId: ctx.workspaceId },
       select: { name: true, domain: true, country: true, attributes: true },
     });
-    const site = seller ? await this.sellerSite(tx, seller.id) : null;
-    const { claims, offerings } = await this.sellerMaterials(tx, seller?.id, now);
-    const prepared =
-      seller && icp
-        ? await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings })
-        : null;
-    return this.draftStaleness(draft, prepared, { claims, offerings, buyer, seller, site });
+    return this.draftEvidence.staleness(draft, seller, buyer);
   }
-
-  private findDraftProductLeaks(
-    draftTexts: readonly string[],
-    prepared: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>>,
-    buyer: Parameters<typeof buyerOutreachFacts>[0] | null,
-    buyerFacts: readonly OutreachFact[],
-    storedDraft = false,
-  ) {
-    const { scoped } = prepared;
-    const facts = [...prepared.facts, ...buyerFacts];
-    const companyNames = facts
-      .filter(fact => fact.key === 'seller.name' || fact.key === 'buyer.name').map(fact => fact.text);
-    const domains = facts
-      .filter(fact => fact.key === 'seller.website' || fact.key === 'buyer.domain').map(fact => fact.text);
-    const approvedFactTexts = prepared.facts.filter(fact => fact.key.startsWith('seller.claim:')).map(fact => fact.text);
-    const brands = visibleBuyerBrands(buyer?.attributes, buyerFacts.find(fact => fact.key === 'buyer.carried_brands')?.text);
-    return findLeakedExcludedProductsInDraft({
-      draftTexts,
-      buyerContextTexts: [...domains, ...brands],
-      companyNames,
-      approvedFactTexts,
-      selectedProductTerms: scoped.selectedProductTerms,
-      // Historical drafts become stale on product withdrawal or invalidation. The
-      // existing used-fact checks handle active product/claim references outside the scope.
-      excludedProductTerms: storedDraft ? [...prepared.withdrawnNames, ...(scoped.invalidatedFrozenProductNames ?? [])]
-        : scoped.excludedProductTerms,
-      modelScope: !storedDraft && scoped.isExplicitScope ? 'selected' : 'excluded',
-    });
-  }
-
-  private draftStaleness(
-    draft: Pick<LeadOutreachDraft, 'createdAt' | 'usedFacts' | 'subject' | 'body' | 'bodyZh'>,
-    prepared: Awaited<ReturnType<OutreachDraftService['prepareEmailSeller']>> | null,
-    { claims, offerings, buyer, seller, site }: Awaited<ReturnType<OutreachDraftService['sellerMaterials']>> & {
-      buyer: Parameters<typeof buyerOutreachFacts>[0] | null;
-      seller: Parameters<typeof sellerReplyContact>[0] | null;
-      site: { profile: unknown } | null;
-    },
-  ) {
-    if (Array.isArray(draft.usedFacts) && draft.usedFacts.includes('seller.summary')) {
-      return { stale: true, reasons: ['draft_rules_updated'] };
-    }
-    if (prepared?.scoped.missingReasons.includes('no_approved_email_claims')) {
-      return { stale: true, reasons: ['referenced_claim_changed_or_revoked'] };
-    }
-    if (prepared) {
-      const footer = seller ? replyEntryFooter(sellerReplyContact(seller, site?.profile)) : '';
-      const body = footer && draft.body.endsWith(`\n\n${footer}`) ? draft.body.slice(0, -footer.length - 2) : draft.body;
-      const buyerFacts = buyer ? buyerOutreachFacts(buyer) : [];
-      if (!prepared.scoped.ok || this.findDraftProductLeaks(
-        [draft.subject, body, draft.bodyZh], prepared, buyer, buyerFacts, true,
-      ).length > 0) {
-        return { stale: true, reasons: ['referenced_offering_changed_or_removed'] };
-      }
-    }
-    const scopedClaimIds = prepared?.scoped.ok
-      ? new Set(prepared.scoped.claims.map((c) => c.id))
-      : new Set<string>();
-    const scopedOfferingIds = prepared?.scoped.ok
-      ? new Set(prepared.scoped.offerings.map((o) => o.id))
-      : new Set<string>();
-    return evaluateOutreachDraftStaleness(draft, {
-      claims: claims.filter((c) => scopedClaimIds.has(c.id)),
-      offerings: offerings.filter((o) => scopedOfferingIds.has(o.id)),
-    });
-  }
-}
-
-function visibleBuyerBrands(attributes: unknown, rendered: string | undefined): string[] {
-  const entries = record(record(attributes).website_profile).carried_brands;
-  if (!rendered || !Array.isArray(entries)) return [];
-  const brands: string[] = [];
-  let offset = 0;
-  for (const entry of entries) {
-    const brand = record(entry);
-    const name = text(brand.name);
-    if (!name) continue;
-    const country = text(brand.country).toUpperCase();
-    const label = country ? `${name} (${country})` : name;
-    const end = offset + label.length;
-    if (!rendered.startsWith(label, offset) || (end < rendered.length && !rendered.startsWith('; ', end))) break;
-    brands.push(name);
-    offset = end + 2;
-  }
-  return brands;
-}
-
-function sellerReplyContact(
-  seller: { name: string; website: string | null; publicContacts: unknown },
-  siteProfile: unknown,
-): { sellerName: string; website: string | null; email: string | null; whatsapp: string | null } {
-  const site = record(siteProfile);
-  const contact = record(site.contact);
-  // The seller website lives on CompanyProfile only; the site profile contract has no website.
-  const website = text(seller.website) || null;
-  const publicContacts = Array.isArray(seller.publicContacts) ? seller.publicContacts : [];
-  const publicEmail = publicContacts
-    .map((entry) => record(entry))
-    .find((entry) => text(entry.type) === 'email' && EMAIL.test(text(entry.value)));
-  const siteEmail = (Array.isArray(contact.publicEmails) ? contact.publicEmails : [])
-    .map((value) => text(value))
-    .find((value) => EMAIL.test(value));
-  const email = publicEmail ? text(publicEmail.value) : (siteEmail ?? null);
-  const whatsapp = (Array.isArray(contact.whatsappNumbers) ? contact.whatsappNumbers : [])
-    .map((value) => text(value))
-    .find((value) => isE164(value));
-  return { sellerName: seller.name, website, email, whatsapp: whatsapp ?? null };
 }
 
 function toRow(

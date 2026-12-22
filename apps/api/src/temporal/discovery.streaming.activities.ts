@@ -1,6 +1,9 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
+import { hasDeliveryCheckpoint } from '../discovery/delivery-binding';
 import { discoveryStopRequested, mergeDiscoveryPhases, streamingWorkAllowed } from '../discovery/discovery-stop';
 import { streamingCallPorts } from './discovery-streaming-authorization';
+import { currentStreamingGrant, reuseStreamingCandidates, lockStreamingDelivery, readStreamingDeliveryPage, recordLateStreamingMatches, recordStreamingL2Restriction,
+  carriedCandidateIds, excludedDeliveryIds, streamingL2Allowed } from './streaming-delivery';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { observeDiscoveryActivity } from './discovery-call-observations';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
@@ -22,7 +25,8 @@ import {
   targetCountryCodes,
   type CompanyLocationEvidence,
 } from '../discovery/streaming/qualification-evidence';
-import { marketPageEvidence, preferredCompanyCountry } from '../discovery/streaming/buyer-qualification';
+import { channelWeak, marketPageEvidence, preferredCompanyCountry } from '../discovery/streaming/buyer-qualification';
+import { buyerVerificationFor, verifiedBuyerProof } from '../discovery/buyer-verification';
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { recordBuyerBranches } from './streaming-buyer-branches';
@@ -298,19 +302,22 @@ export function createStreamingDiscoveryActivities(deps: {
       await requireRun(args);
 
       const companySelect = { id: true, name: true, domain: true, country: true } as const;
-      const loadQueued = async (tx: Prisma.TransactionClient, snapshot: L0AdmissionSnapshot) => {
+      const loadQueued = async (tx: Prisma.TransactionClient, snapshot: L0AdmissionSnapshot, stats: unknown) => {
+        const resumed = new Set(excludedDeliveryIds(stats));
+        const companyIds = snapshot.companyIds.filter(id => !resumed.has(id));
         const companies = await tx.canonicalCompany.findMany({
-          where: { id: { in: snapshot.companyIds } }, select: companySelect,
+          where: { id: { in: companyIds } }, select: companySelect,
         });
         const byId = new Map(companies.map(company => [company.id, company]));
-        return { ...snapshot, companies: snapshot.companyIds.flatMap(id => byId.get(id) ?? []) };
+        return { ...snapshot, companyIds, companies: companyIds.flatMap(id => byId.get(id) ?? []) };
       };
 
       // Keep source identity across merges, so a company also found by another source keeps normal admission.
       const setup = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
         const snapshot = readL0AdmissionSnapshot(run?.stats);
-        if (snapshot) return { completed: await loadQueued(tx, snapshot) } as const;
+        if (snapshot) return { completed: await loadQueued(tx, snapshot, run?.stats) } as const;
+        const resumed = new Set(excludedDeliveryIds(run?.stats));
 
         const rawRecords = await tx.rawSourceRecord.findMany({
           where: { runId: args.runId, ingestStatus: 'ACCEPTED', ingestVersion: 'raw-source/v2' },
@@ -324,22 +331,29 @@ export function createStreamingDiscoveryActivities(deps: {
           : [];
         const providerByRecord = new Map(rawRecords.map(record => [record.id, record.providerKey]));
         const sources = new Map<string, Set<string>>();
+        // Retain unfinished jobs alongside verified surplus even when there are no new records.
+        // Only the latter have company_done events that let the L1 activity skip investigation.
+        for (const id of carriedCandidateIds(run?.stats)) {
+          if (!resumed.has(id)) sources.set(id, new Set());
+        }
         for (const link of links) {
+          if (resumed.has(link.canonicalId)) continue;
           const companySources = sources.get(link.canonicalId) ?? new Set<string>();
           const source = providerByRecord.get(link.rawRecordId);
           if (source) companySources.add(source);
           sources.set(link.canonicalId, companySources);
         }
         const lowerPriority = (id: string) => Number(hasOnlyLowYieldSources(sources.get(id)));
-        const uniqueIds = [...sources.keys()].sort((a, b) => lowerPriority(a) - lowerPriority(b))
-          .slice(0, MAX_STREAMING_L1_COMPANIES);
-        const foundCompanies = uniqueIds.length
-          ? await tx.canonicalCompany.findMany({
-              where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
-              select: { ...companySelect, attributes: true },
-              orderBy: { id: 'asc' },
-            })
-          : [];
+        // Bound each read, not the set of buyers already paid for and admitted by the source.
+        // Provider budgets, run leases, and shared-pool recall limits remain independent.
+        const uniqueIds = [...sources.keys()].sort((a, b) => lowerPriority(a) - lowerPriority(b) || (a < b ? -1 : a > b ? 1 : 0));
+        const foundCompanies = [];
+        for (let start = 0; start < uniqueIds.length; start += 500) {
+          foundCompanies.push(...await tx.canonicalCompany.findMany({
+            where: { workspaceId: args.workspaceId, id: { in: uniqueIds.slice(start, start + 500) }, status: { not: 'SUPPRESSED' } },
+            select: { ...companySelect, attributes: true }, orderBy: { id: 'asc' },
+          }));
+        }
         const icp = await loadRunIcp(tx, args);
         const screenRetail = industrialRetailFilter(icp?.companyAttributes);
         let retailNamesExcluded = 0;
@@ -372,7 +386,8 @@ export function createStreamingDiscoveryActivities(deps: {
           await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
           const cached = readL0AdmissionSnapshot(run?.stats);
-          if (cached) return loadQueued(tx, cached);
+          if (cached) return loadQueued(tx, cached, run?.stats);
+          const resumed = new Set(excludedDeliveryIds(run?.stats));
           const materialized = await materializeSharedPoolCandidatesInTx({
             tx,
             workspaceId: args.workspaceId,
@@ -380,11 +395,11 @@ export function createStreamingDiscoveryActivities(deps: {
             recalledCandidates: eligibleRecall,
             maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           });
-          const companies = [...materialized.companies].sort((a, b) =>
+          const companies = materialized.companies.filter(company => !resumed.has(company.id)).sort((a, b) =>
             setup.lowerPriority(a.id) - setup.lowerPriority(b.id));
           const snapshot: L0AdmissionSnapshot = {
             companyIds: companies.map(company => company.id),
-            sharedPoolRecalledCount: materialized.sharedPoolRecalledCount,
+            sharedPoolRecalledCount: Math.max(0, companies.length - setup.searchCompanies.length),
             retailNamesExcluded: setup.retailNamesExcluded + recalled.length - eligibleRecall.length,
           };
           if (snapshot.companyIds.length) {
@@ -418,7 +433,7 @@ export function createStreamingDiscoveryActivities(deps: {
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-        if (run) {
+        if (run && !(isPlainRecord(run.phases) && run.phases.l0DoneAt)) {
           const now = new Date().toISOString();
           const { nextStats } = mergeStreamingProgress(run.stats, run, (current) => ({
             ...current,
@@ -492,11 +507,12 @@ export function createStreamingDiscoveryActivities(deps: {
         const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const [target] = await registryJobTargets(tx, args.runId, [companyId]);
           if (!target) return null;
+          const runMeta = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
+          if (excludedDeliveryIds(runMeta?.stats).includes(target)) return null;
           companyId = target;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
           const company = await tx.canonicalCompany.findUnique({ where: { id: companyId } });
           const icp = await loadRunIcp(tx, args);
-          const runMeta = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
           const isImportedBuyer = company
             ? await detectImportedBuyerInTx(tx, companyId, company.attributes)
             : false;
@@ -739,8 +755,11 @@ export function createStreamingDiscoveryActivities(deps: {
           cooldownFlagged,
           cooldownRetryAfterDays,
           overviewPage,
-          fit,
+          fit: verdict,
         } = raced;
+        const fit = verdict.verdict === 'match' && !verifiedBuyerProof(verdict.buyerProof)
+          ? channelWeak(verdict, '初判仅供查看，等待核实买家与目标产品的关系。')
+          : verdict;
 
         const overview = fit.companyOverview ?? (overviewPage ? {
           description: null, main_business: [],
@@ -761,7 +780,8 @@ export function createStreamingDiscoveryActivities(deps: {
         const committed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           await lockStreamingL1Write(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-          if (!run || run.icpId !== args.icpId || run.status !== 'RUNNING') return false;
+          if (!run || run.icpId !== args.icpId || run.status !== 'RUNNING' ||
+              excludedDeliveryIds(run.stats).includes(companyId)) return false;
           const buyerSource = fit.evidenceAudit?.buyerSource;
           const country = preferredCompanyCountry(raced.locationEvidence);
           let displayCountry = raced.buyer.country;
@@ -818,7 +838,8 @@ export function createStreamingDiscoveryActivities(deps: {
             companyId, domain: effectiveDomain ?? null,
           }, { buyerPage });
           const fitReasons = {
-            ...fit.fitReasons, buyerRunId: args.runId, ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
+            ...fit.fitReasons, buyerRunId: args.runId, buyerVerification: buyerVerificationFor(fit),
+            ...(buyerRoleEvidence ? { buyerRoleEvidence } : {}),
           };
           const selection = await recordBuyerBranches(tx, args.workspaceId, args.runId, args.icpId,
             companyDone, false, () => upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, { ...fit, fitReasons }));
@@ -922,7 +943,7 @@ export function createStreamingDiscoveryActivities(deps: {
         const context = await requireRun(args);
         await requireActive(context);
         const { gateway, broker } = streamingCallPorts(deps.gateway, deps.broker, () => mayContinue(context));
-        return await processStreamingL1MicroBatchHelper(
+        const result = await processStreamingL1MicroBatchHelper(
           {
             prisma: deps.prisma,
             gateway,
@@ -945,9 +966,36 @@ export function createStreamingDiscoveryActivities(deps: {
             ...(args.attemptNonce ? { attemptNonce: args.attemptNonce } : {}),
           },
         );
+        if (args.attemptNonce?.startsWith('async-')) {
+          const matches = result.results.filter(item => item.verdict === 'match').map(item => item.companyId);
+          if (matches.length) await deps.prisma.withWorkspace(args.workspaceId,
+            tx => recordLateStreamingMatches(tx, args, matches), { timeout: 30_000 });
+        }
+        return result;
       } finally {
         heartbeat.stop();
       }
+    },
+
+    async reuseStreamingCandidates(args: StreamingAuthorityInput & { runId: string; icpId: string; resumeRunId: string; resumeQueries?: true }) {
+      throwIfActivityCancelled();
+      return reuseStreamingCandidates(deps.prisma, args);
+    },
+
+    async lockStreamingDelivery(args: StreamingAuthorityInput & { runId: string; icpId: string }) {
+      throwIfActivityCancelled();
+      return lockStreamingDelivery(deps.prisma, args);
+    },
+
+    async readStreamingDeliveryPage(args: StreamingAuthorityInput & {
+      runId: string; icpId: string; offset: number; selectedCount: number;
+    }) {
+      throwIfActivityCancelled();
+      await requireRun(args);
+      if (!await currentStreamingGrant(deps.prisma, args)) {
+        throw ApplicationFailure.nonRetryable('DELIVERY_NOT_AUTHORIZED', 'DiscoveryStreamingStopped');
+      }
+      return deps.prisma.withWorkspace(args.workspaceId, tx => readStreamingDeliveryPage(tx, args));
     },
 
     async completeStreamingL2Stage(
@@ -1125,33 +1173,46 @@ export function createStreamingDiscoveryActivities(deps: {
         icpId: string;
         companyId: string;
         enrichmentSlot?: number;
+        deliveryPosition?: number;
       },
-    ): Promise<{ companyId: string; contactsCreated: number }> {
+    ): Promise<{ companyId: string; contactsCreated: number; skipped?: string; recovered?: boolean }> {
       const heartbeat = startActivityHeartbeat({ stage: 'l2', companyId: args.companyId }, 15_000);
       try {
-        throwIfActivityCancelled();
         const { context } = await loadDiscoveryOperationContext(deps.prisma, args, { allowExpired: true });
         const jobScope = { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: args.companyId };
+        const skipped = async (reason: string) => {
+          if (args.deliveryPosition !== undefined) await deps.prisma.withWorkspace(args.workspaceId,
+            tx => recordStreamingL2Restriction(tx, args, reason));
+          return { companyId: args.companyId, contactsCreated: 0, skipped: reason };
+        };
+        const allowed = async (purpose: 'dispatch' | 'refresh' = 'dispatch') => {
+          if (isCurrentActivityCancelled() || context.expiresAtMs <= Date.now()) return false;
+          if (!await currentStreamingGrant(deps.prisma, args)) return false;
+          const ok = await deps.prisma.withWorkspace(args.workspaceId, tx => streamingL2Allowed(tx, args, purpose));
+          return ok && !isCurrentActivityCancelled() && context.expiresAtMs > Date.now();
+        };
         const completedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const job = await tx.discoveryCompanyJob.findUnique({
             where: { workspaceId_runId_canonicalCompanyId: jobScope },
-            select: { lastErrorCode: true, streamingL2ContactsCreated: true, run: { select: { status: true, phases: true } } },
+            select: { streamingL2ContactsCreated: true, run: { select: { status: true, phases: true } } },
           });
           if (job?.streamingL2ContactsCreated != null) return job.streamingL2ContactsCreated;
-          const run = job?.run ?? await tx.discoveryRun.findUnique({
-            where: { id: args.runId, workspaceId: args.workspaceId }, select: { status: true, phases: true },
-          });
-          if (!streamingWorkAllowed(run) || context.expiresAtMs <= Date.now()) {
-            const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
-            if (delta) return { recovered: delta.created };
+          if (!job) return 'missing' as const;
+          // Settle a committed delta even after a stop, evidence change, or loss of permission.
+          const delta = await readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId);
+          if (delta) return { recovered: delta.created };
+          throwIfActivityCancelled();
+          if (!streamingWorkAllowed(job.run) || context.expiresAtMs <= Date.now()) {
             assertActiveDiscoveryContext(context, args.workspaceId);
             throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
           }
-          if (!job || job.lastErrorCode === 'L1_DUPLICATE_BUYER') return 0;
-          const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
-          return allowed ? null : 0;
+          return null;
         });
-        if (typeof completedContacts === 'number') return { companyId: args.companyId, contactsCreated: completedContacts };
+        if (completedContacts === 'missing') return skipped('MISSING_JOB');
+        if (typeof completedContacts === 'number') {
+          return { companyId: args.companyId, contactsCreated: completedContacts, recovered: true };
+        }
+        if (!completedContacts && !await allowed()) return skipped('DELIVERY_NOT_AUTHORIZED');
 
         let contactsCreated = completedContacts?.recovered ?? 0;
         const policy = completedContacts ? null : await deps.prisma.dataProvider.findUnique({
@@ -1160,6 +1221,7 @@ export function createStreamingDiscoveryActivities(deps: {
         const lawfulBasis = resolveStreamingContactDiscoveryLawfulBasis(
           process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS, policy?.config,
         );
+        if (!completedContacts && !lawfulBasis) return skipped('MISSING_LAWFUL_BASIS');
         if (!completedContacts && lawfulBasis) {
           const result = await withStreamingL2CompanyScope(
             { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId },
@@ -1170,15 +1232,25 @@ export function createStreamingDiscoveryActivities(deps: {
                 workspaceId: args.workspaceId,
                 runId: args.runId,
               });
-              const previous = await deps.prisma.withWorkspace(args.workspaceId, tx =>
-                readL2ContactDelta(tx, args.workspaceId, args.runId, args.companyId));
-              if (!previous && !await mayContinue(context, args.companyId)) {
-                // A single company may have been suppressed since the initial check.
-                // Only a run-wide stop should cancel the other L2 companies.
-                await requireActive(context);
-                return 'suppressed' as const;
-              }
-              const discovered = previous ? { writeDelta: previous } : await discoverRunContactsCore(
+              // Serialize the claim with the delivery lock, never across provider I/O. An
+              // interrupted attempt with unknown cost must not buy another investigation.
+              const claim = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+                if (!await streamingL2Allowed(tx, args)) return 'DELIVERY_NOT_AUTHORIZED' as const;
+                const claimed = await tx.runEvent.findFirst({
+                  where: { workspaceId: args.workspaceId, runId: args.runId, type: 'company_entered_stage', AND: [
+                    { payload: { path: ['stage'], equals: 'streaming_l2_claimed' } },
+                    { payload: { path: ['companyId'], equals: args.companyId } },
+                  ] }, select: { id: true },
+                });
+                if (claimed) return 'CONTACT_RECEIPT_PENDING' as const;
+                throwIfActivityCancelled();
+                assertActiveDiscoveryContext(context, args.workspaceId);
+                await appendRunEvent(tx as never, { workspaceId: args.workspaceId, runId: args.runId,
+                  type: 'company_entered_stage', payload: { stage: 'streaming_l2_claimed', companyId: args.companyId } });
+                return null;
+              });
+              if (claim) return claim;
+              const discovered = await discoverRunContactsCore(
                 { prisma: deps.prisma, providers: deps.providers },
                 {
                   workspaceId: args.workspaceId,
@@ -1189,7 +1261,7 @@ export function createStreamingDiscoveryActivities(deps: {
                   l2: {
                     attempt: heartbeat.context?.info.attempt ?? 1,
                     cancellation: heartbeat.context?.cancellationSignal,
-                    runWorkAllowed: () => mayContinue(context),
+                    runWorkAllowed: allowed,
                   },
                   audit: {
                     actorId: 'streaming-worker',
@@ -1198,25 +1270,40 @@ export function createStreamingDiscoveryActivities(deps: {
                     correlationId: args.runId,
                   },
                 },
-              );
+              ).catch(async (error: unknown) => {
+                // The core also reports a stopped attempt if only this buyer lost permission.
+                if (!(error instanceof ApplicationFailure) || error.type !== 'DiscoveryStreamingStopped') throw error;
+                await requireActive(context);
+                return null;
+              });
+              if (!discovered) return 'DELIVERY_NOT_AUTHORIZED' as const;
               // Keep a late receipt. Only gate the next external action, never its writeback.
               contactsCreated = discovered.writeDelta.created;
-              const allowed = () => mayContinue(context, args.companyId);
               const { broker } = streamingCallPorts(deps.gateway, deps.broker, allowed);
               try {
                 if (!await allowed()) return;
                 await verifyDirectlyScrapedCompanyEmails(
                   { prisma: deps.prisma, broker },
-                  { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId, lawfulBasis: stamped },
+                  { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId, lawfulBasis: stamped,
+                    authorizeExternalAction: allowed },
                 );
               } catch (error) {
                 if (isCurrentActivityCancelled()) return;
                 console.warn('[streaming-l2] scraped-email verify skipped', error instanceof Error ? error.name : 'unknown');
               }
               try {
-                if (!await allowed()) return;
+                if (!deps.contactEnrichmentSafety || args.enrichmentSlot === undefined ||
+                    args.enrichmentSlot !== args.deliveryPosition || !await allowed()) return;
+                const safety = deps.contactEnrichmentSafety;
                 await enrichMatchedStreamingCompany(
-                  { prisma: deps.prisma, safety: deps.contactEnrichmentSafety },
+                  { prisma: deps.prisma, safety: { executeRun: async input => {
+                    if (!await allowed()) throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
+                    const result = await safety.executeRun({ ...input, authorizeExternalAction: () => allowed() });
+                    if (result.reasonCode === 'AUTHORIZATION_DENIED') {
+                      throw ApplicationFailure.nonRetryable('DELIVERY_NOT_AUTHORIZED', 'DiscoveryStreamingStopped');
+                    }
+                    return result;
+                  } } },
                   { ...args, providerConfig: policy?.config },
                 );
               } catch (error) {
@@ -1225,7 +1312,7 @@ export function createStreamingDiscoveryActivities(deps: {
               }
             },
           );
-          if (result === 'suppressed') return { companyId: args.companyId, contactsCreated: 0 };
+          if (result) return skipped(result);
         }
 
         const committedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
@@ -1251,7 +1338,7 @@ export function createStreamingDiscoveryActivities(deps: {
             }
             contactsCreated = delta.created;
           }
-          const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => ({
+          const { nextStats, nextProgress } = mergeStreamingProgress(run.stats, run, (current, now) => ({
             ...current,
             updatedAt: now,
             stages: {
@@ -1270,6 +1357,11 @@ export function createStreamingDiscoveryActivities(deps: {
             where: { id: job.id, workspaceId: args.workspaceId },
             data: { streamingL2ContactsCreated: contactsCreated },
           });
+          if (run.status !== 'RUNNING' || (isPlainRecord(run.phases) && run.phases.l2DoneAt)) {
+            const l2 = nextProgress.stages.l2TopKEnrich;
+            nextStats.contactsEnriched = Math.max(l2.enriched, Number(nextStats.contactsEnriched ?? 0));
+            nextStats.contactsCreated = Math.max(l2.contactsFound, Number(nextStats.contactsCreated ?? 0));
+          }
           await tx.discoveryRun.update({
             where: { id: args.runId },
             data: { stats: nextStats as unknown as Prisma.InputJsonValue },
@@ -1277,7 +1369,8 @@ export function createStreamingDiscoveryActivities(deps: {
           return contactsCreated;
         });
 
-        return { companyId: args.companyId, contactsCreated: committedContacts };
+        return { companyId: args.companyId, contactsCreated: committedContacts,
+          ...(completedContacts ? { recovered: true } : {}) };
       } finally {
         heartbeat.stop();
       }
@@ -1303,12 +1396,17 @@ export function createStreamingDiscoveryActivities(deps: {
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         // A completed write and its outbox event commit together. A retry keeps that event's ID.
         if (!run || run.status !== 'RUNNING') return;
-        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
+        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status: reconciledStatus,
           domainLookup, domainLookupDegraded } =
           await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
             args.status, args.summary.l1Failed, nowDate);
+        // 'all' can never mean that an undisclosed technical cut was a complete search.
+        const stoppedWithWork = discoveryStopRequested(run.phases) && hasDeliveryCheckpoint(run.stats) &&
+          (reconciledStatus === 'CANCELLED' || reconciledStatus === 'PARTIAL');
+        const status = stoppedWithWork || (reconciledStatus === 'DONE' && isPlainRecord(run.stats) &&
+          Number(run.stats.streamingL1OverTechnicalLimit) > 0) ? 'PARTIAL' : reconciledStatus;
         const stageOutcome =
-          status === 'CANCELLED' ? 'cancelled' : status === 'FAILED' ? 'failed' : 'done';
+          status === 'CANCELLED' || stoppedWithWork ? 'cancelled' : status === 'FAILED' ? 'failed' : 'done';
         // When every activity finished, the workflow summary also corrects overcounts from workers
         // without per-company results. Interrupted runs can have committed work without an acknowledgement.
         const completed = status === 'DONE';
@@ -1319,7 +1417,8 @@ export function createStreamingDiscoveryActivities(deps: {
         const childCompleted = hasCompletedAsyncL2(previousL2, phases);
         const asyncL2 = args.l2AsyncDispatched || previousL2.dispatchMode === 'async';
         const childPending = asyncL2 && args.summary.l2Selected > 0 && !childCompleted;
-        const useInlineTotals = completed && !asyncL2;
+        const lockedDelivery = isPlainRecord(run.stats) && isPlainRecord(run.stats.streamingDelivery);
+        const useInlineTotals = completed && !asyncL2 && !lockedDelivery;
         const { nextStats, nextProgress } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
           runStatus: status,
@@ -1347,6 +1446,8 @@ export function createStreamingDiscoveryActivities(deps: {
               ...current.stages.l2TopKEnrich,
               status: childCompleted
                 ? current.stages.l2TopKEnrich.status
+                : lockedDelivery && args.summary.l2Selected === 0
+                ? 'skipped'
                 : asyncL2
                 ? args.summary.l2Selected > 0
                   ? 'running'

@@ -18,6 +18,7 @@ import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import { describeDiscoveryRunFailure, describeRunFailure, type DiscoveryRunStage } from './discovery.run-failure';
 import {
   resolveStreamingWorkflowKnobs,
+  STREAMING_DELIVERY_PATCH,
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
   STREAMING_L2_PRIORITY_PATCH,
@@ -49,7 +50,7 @@ const streamingActivities = proxyActivities<
 });
 
 
-/** Deterministic Top-K selector: match + human-accepted weak (E-110; optional all-weak for legacy replay), higher fitScore first, stable by companyId; mismatch excluded. */
+/** Legacy replay only. Current runs lock verified buyers in the selection activity. */
 export function selectTopKStreamingCompanies(
   results: readonly StreamingL1CompanyResult[],
   cap: number,
@@ -277,6 +278,7 @@ async function runStreamingL2Stage(params: {
   readonly runId: string;
   readonly icpId: string;
   readonly topK: readonly StreamingL1CompanyResult[];
+  readonly deliveryCount?: number;
   readonly topKCap: number;
   readonly l2Concurrency: number;
   readonly explicitL2Concurrency?: number;
@@ -293,7 +295,7 @@ async function runStreamingL2Stage(params: {
   let l2ContactsFound = 0;
   let l2Failed = 0;
   let watchesRegistered = 0;
-  const usesAsyncL2 = patched('streaming-l1-l2-async-decouple-v1');
+  const usesAsyncL2 = params.deliveryCount !== undefined || patched('streaming-l1-l2-async-decouple-v1');
   let l2WorkflowId: string | null = null;
 
   if (usesAsyncL2) {
@@ -302,7 +304,7 @@ async function runStreamingL2Stage(params: {
       usesParallelL2 && params.explicitL2Concurrency === undefined
         ? STREAMING_L2_PARALLEL_CONCURRENCY
         : params.l2Concurrency;
-    if (params.topK.length > 0) {
+    if ((params.deliveryCount ?? params.topK.length) > 0) {
       params.setStage('contacts');
       l2WorkflowId = `streaming-l2-${params.runId}`;
       try {
@@ -316,6 +318,9 @@ async function runStreamingL2Stage(params: {
               runId: params.runId,
               icpId: params.icpId,
               topK: params.topK.map((item) => ({ companyId: item.companyId, verdict: item.verdict })),
+              ...(params.deliveryCount !== undefined ? { delivery: {
+                selectedCount: params.deliveryCount, offset: 0, enriched: 0, contactsFound: 0, failed: 0,
+              } } : {}),
               topKCap: params.topKCap,
               l2Concurrency: childL2Concurrency,
               workflowId: l2WorkflowId,
@@ -399,7 +404,7 @@ async function runStreamingL2Stage(params: {
  * Plan B streaming three-stage discovery workflow:
  * - L0 micro-batch: search queries -> canonical_company upsert FIRST (satisfies SUBJECT_BINDING_HOLD).
  * - L1 micro-batch: per-company single activity (Raw HTTP-first -> thin Crawl4AI fallback -> unified fit-v3 -> Lead upsert).
- * - L2 Top-K: bounded contact enrichment + website watch registration for highest-scoring match/weak candidates.
+ * - L2: bounded contact discovery on the frozen verified delivery, subject to current permission.
  * - CancellationScope.nonCancellable finalization: preserves partial counts, marks CANCELLED, always triggers QualifyRequested.
  */
 export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput): Promise<void> {
@@ -415,6 +420,8 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       : {}),
   };
 
+  // Decide before the first command so old runs cannot acquire a larger grant mid-flight.
+  const verifiedDelivery = patched(STREAMING_DELIVERY_PATCH);
   const {
     queryBatchSize,
     l1Concurrency,
@@ -448,38 +455,54 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
   let watchesRegistered = 0;
 
   try {
-    const { queries } = await streamingActivities.loadPlanQueries({
+    const resumeQueries = verifiedDelivery && !!input.resumeRunId && patched('streaming-resume-query-coverage-v1');
+    const reuse = verifiedDelivery && input.resumeRunId ? await streamingActivities.reuseStreamingCandidates({
+      ...authority, runId: input.runId, icpId: input.icpId, resumeRunId: input.resumeRunId,
+      ...(resumeQueries ? { resumeQueries: true } : {}),
+    }) : 0;
+    if (resumeQueries && typeof reuse === 'number') {
+      throw ApplicationFailure.nonRetryable('STREAMING_RESUME_COVERAGE_MISSING');
+    }
+    const carried = typeof reuse === 'number' ? reuse : reuse.carried;
+    const coverage = typeof reuse === 'number' || carried ? undefined : reuse;
+    const { queries } = carried ? { queries: [] } : await streamingActivities.loadPlanQueries({
       ...authority,
       planId: input.planId,
     });
     queriesTotal = queries.length;
+    const inherited = new Set([...(coverage?.settled ?? []), ...(coverage?.abandoned ?? [])]);
+    queriesCompleted = coverage?.settled.length ?? 0;
+    queriesFailed = coverage?.abandoned.length ?? 0;
+    queriesUnreplayable = coverage?.unreplayable.length ?? 0;
+    // Keep the ordinal in the original frozen plan, including in timeout/abandonment handling.
+    const pending = queries.map((query, ordinal) => ({ query, ordinal })).filter(item => !inherited.has(item.ordinal));
 
     await streamingActivities.initStreamingRun({
       ...authority,
       runId: input.runId,
       icpId: input.icpId,
       queriesTotal,
-      topKCap,
+      topKCap: verifiedDelivery ? (input.deliveryTarget === 'all' ? 0 : input.deliveryTarget ?? 100) : topKCap,
     });
 
     // ── Stage L0: micro-batch recall -> immediate canonical_company upsert (SUBJECT_BINDING_HOLD safe) ──
     currentStage = 'query';
     const queryPool = patched('streaming-windowed-query-pool-v1');
-    const width = queryPool ? Math.max(1, queries.length) : queryBatchSize;
-    for (let i = 0; i < queries.length; i += width) {
-      const batch = queries.slice(i, i + width);
-      const execute = (query: (typeof queries)[number], offset: number) =>
+    const width = queryPool ? Math.max(1, pending.length) : queryBatchSize;
+    for (let i = 0; i < pending.length; i += width) {
+      const batch = pending.slice(i, i + width);
+      const execute = ({ query, ordinal }: (typeof pending)[number]) =>
         streamingActivities.executeQuery({
           ...authority,
           runId: input.runId,
           planId: input.planId,
           queryReceiptMode: DISCOVERY_QUERY_RECEIPT_MODE,
-          queryOrdinal: i + offset,
+          queryOrdinal: ordinal,
           query,
         });
       const settled = queryPool
         ? await settleInSlots(batch, queryBatchSize, execute, (error, offset) =>
-          isStreamingCancellation(error) || (isExecutionControlError(error) && !exhaustedQuery(error, i + offset)))
+          isStreamingCancellation(error) || (isExecutionControlError(error) && !exhaustedQuery(error, batch[offset]!.ordinal)))
         : await Promise.allSettled(batch.map(execute));
       for (const [offset, item] of settled.entries()) {
         if (item.status === 'fulfilled') {
@@ -488,7 +511,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
           if (item.value.skippedForLease) queriesSkippedForLease += 1;
           if (item.value.unreplayable) queriesUnreplayable += 1;
         } else {
-          const exhausted = exhaustedQuery(item.reason, i + offset);
+          const exhausted = exhaustedQuery(item.reason, batch[offset]!.ordinal);
           if (exhausted && patched(QUERY_ABANDONMENT_PATCH)) {
             exhaustedQueries.push(exhausted);
             queriesFailed++;
@@ -509,10 +532,11 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     }
 
     currentStage = 'canonicalize';
-    const canonicalized = await streamingActivities.canonicalizeRun({
+    const canonicalized = carried ? { companies: 0, recoveredQueries: [] } : await streamingActivities.canonicalizeRun({
       ...authority,
       runId: input.runId,
       ...(exhaustedQueries.length ? { exhaustedQueries } : {}),
+      ...(coverage ? { resumeQueries: true } : {}),
     });
     for (const result of canonicalized.recoveredQueries ?? []) {
       queriesFailed--;
@@ -548,70 +572,81 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     l1Failed = l1Outcome.failed;
 
     // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
-    const l2MatchOnly = patched('streaming-l2-match-only-v1');
-    const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
-    const allowAcceptedWeak = patched('streaming-l2-accepted-weak-v1');
-    // Earlier micro-batches may have returned a representative that later evidence replaced.
-    const duplicates = patched('streaming-buyer-representatives-v1') && l1Results.length
-      ? new Set(await streamingActivities.readDuplicateBuyerIds({ ...authority, runId: input.runId, icpId: input.icpId }))
-      : new Set<string>();
-    const representatives = l1Results.filter(item => !duplicates.has(item.companyId));
-    let topK: StreamingL1CompanyResult[];
-    if (allowAcceptedWeak) {
-      // E-110：人工明确采纳（且未禁联/未制裁隔离）的弱匹配公司同样可进入找人候选；未采纳弱匹配与不匹配仍不进入。
-      const l2CandidatePool = representatives.filter(
-        (item) => item.verdict === 'match' || item.verdict === 'weak',
-      );
-      const hasWeakCandidate = l2CandidatePool.some((item) => item.verdict === 'weak');
-      const matchCount = l2CandidatePool.filter((item) => item.verdict === 'match').length;
-      const shouldQueryAccepted =
-        l2CandidatePool.length > 0 && (hasWeakCandidate || (priorityPool && matchCount > topKCap));
-      const accepted = shouldQueryAccepted
-        ? new Set(
-            await streamingActivities.readAcceptedL2Companies({
-              ...authority,
-              runId: input.runId,
-              icpId: input.icpId,
-              companyIds: l2CandidatePool.map((item) => item.companyId),
-            }),
-          )
-        : new Set<string>();
-      const eligible = selectTopKStreamingCompanies(
-        representatives,
-        priorityPool ? representatives.length : topKCap,
-        { includeWeak: !l2MatchOnly, acceptedCompanyIds: accepted },
-      );
-      const acceptedItems = eligible.filter((item) => accepted.has(item.companyId));
-      const ordinary = eligible
-        .filter((item) => !accepted.has(item.companyId))
-        .slice(0, Math.max(0, topKCap - acceptedItems.length));
-      const selected = new Set([
-        ...acceptedItems.slice(0, topKCap).map((item) => item.companyId),
-        ...ordinary.map((item) => item.companyId),
-      ]);
-      topK = eligible.filter((item) => selected.has(item.companyId)).slice(0, topKCap);
-    } else {
-      const eligible = selectTopKStreamingCompanies(representatives, priorityPool ? representatives.length : topKCap, {
-        includeWeak: !l2MatchOnly,
+    let topK: StreamingL1CompanyResult[] = [];
+    let deliveryCount: number | undefined;
+    let deliveryCap = topKCap;
+    if (verifiedDelivery) {
+      const delivery = await streamingActivities.lockStreamingDelivery({
+        ...authority, runId: input.runId, icpId: input.icpId,
       });
-      // An accepted company below the ordinary score cut must also reach the child.
-      const accepted = priorityPool && eligible.length > topKCap
-        ? new Set(await streamingActivities.readAcceptedL2Companies({
-            ...authority, runId: input.runId, icpId: input.icpId, companyIds: eligible.map(item => item.companyId),
-          }))
+      deliveryCount = delivery.contactAllowed ? delivery.selectedCount : 0;
+      deliveryCap = delivery.deliveryTarget === 'all' ? delivery.selectedCount : delivery.deliveryTarget;
+    } else {
+      const l2MatchOnly = patched('streaming-l2-match-only-v1');
+      const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
+      const allowAcceptedWeak = patched('streaming-l2-accepted-weak-v1');
+      // Earlier micro-batches may have returned a representative that later evidence replaced.
+      const duplicates = patched('streaming-buyer-representatives-v1') && l1Results.length
+        ? new Set(await streamingActivities.readDuplicateBuyerIds({ ...authority, runId: input.runId, icpId: input.icpId }))
         : new Set<string>();
-      const acceptedCount = eligible.filter(item => accepted.has(item.companyId)).length;
-      const ordinary = eligible.filter(item => !accepted.has(item.companyId)).slice(0, Math.max(0, topKCap - acceptedCount));
-      const selected = new Set([...accepted, ...ordinary.map(item => item.companyId)]);
-      topK = eligible.filter(item => selected.has(item.companyId)).slice(0, topKCap);
+      const representatives = l1Results.filter(item => !duplicates.has(item.companyId));
+      if (allowAcceptedWeak) {
+        // E-110：人工明确采纳（且未禁联/未制裁隔离）的弱匹配公司同样可进入找人候选；未采纳弱匹配与不匹配仍不进入。
+        const l2CandidatePool = representatives.filter(
+          (item) => item.verdict === 'match' || item.verdict === 'weak',
+        );
+        const hasWeakCandidate = l2CandidatePool.some((item) => item.verdict === 'weak');
+        const matchCount = l2CandidatePool.filter((item) => item.verdict === 'match').length;
+        const shouldQueryAccepted =
+          l2CandidatePool.length > 0 && (hasWeakCandidate || (priorityPool && matchCount > topKCap));
+        const accepted = shouldQueryAccepted
+          ? new Set(
+              await streamingActivities.readAcceptedL2Companies({
+                ...authority,
+                runId: input.runId,
+                icpId: input.icpId,
+                companyIds: l2CandidatePool.map((item) => item.companyId),
+              }),
+            )
+          : new Set<string>();
+        const eligible = selectTopKStreamingCompanies(
+          representatives,
+          priorityPool ? representatives.length : topKCap,
+          { includeWeak: !l2MatchOnly, acceptedCompanyIds: accepted },
+        );
+        const acceptedItems = eligible.filter((item) => accepted.has(item.companyId));
+        const ordinary = eligible
+          .filter((item) => !accepted.has(item.companyId))
+          .slice(0, Math.max(0, topKCap - acceptedItems.length));
+        const selected = new Set([
+          ...acceptedItems.slice(0, topKCap).map((item) => item.companyId),
+          ...ordinary.map((item) => item.companyId),
+        ]);
+        topK = eligible.filter((item) => selected.has(item.companyId)).slice(0, topKCap);
+      } else {
+        const eligible = selectTopKStreamingCompanies(representatives, priorityPool ? representatives.length : topKCap, {
+          includeWeak: !l2MatchOnly,
+        });
+        // An accepted company below the ordinary score cut must also reach the child.
+        const accepted = priorityPool && eligible.length > topKCap
+          ? new Set(await streamingActivities.readAcceptedL2Companies({
+              ...authority, runId: input.runId, icpId: input.icpId, companyIds: eligible.map(item => item.companyId),
+            }))
+          : new Set<string>();
+        const acceptedCount = eligible.filter(item => accepted.has(item.companyId)).length;
+        const ordinary = eligible.filter(item => !accepted.has(item.companyId)).slice(0, Math.max(0, topKCap - acceptedCount));
+        const selected = new Set([...accepted, ...ordinary.map(item => item.companyId)]);
+        topK = eligible.filter(item => selected.has(item.companyId)).slice(0, topKCap);
+      }
     }
-    l2Selected = topK.length;
+    l2Selected = deliveryCount ?? topK.length;
     const l2Outcome = await runStreamingL2Stage({
       authority,
       runId: input.runId,
       icpId: input.icpId,
       topK,
-      topKCap,
+      deliveryCount,
+      topKCap: deliveryCap,
       l2Concurrency,
       explicitL2Concurrency: input.streamingL2Concurrency,
       setStage: (stage) => {
@@ -652,7 +687,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
           canonicalCount,
           l1Processed: l1Results.length,
           l1Failed,
-          l2Selected: topK.length,
+          l2Selected,
           l2Enriched,
           l2ContactsFound,
           l2Failed,
