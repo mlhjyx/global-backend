@@ -693,6 +693,14 @@
       "SELECT",
       "UPDATE"
     ],
+    "seller_document_limit": [
+      "INSERT",
+      "SELECT"
+    ],
+    "seller_document_rejection": [
+      "INSERT",
+      "SELECT"
+    ],
     "signal_ingest": [
       "SELECT"
     ],

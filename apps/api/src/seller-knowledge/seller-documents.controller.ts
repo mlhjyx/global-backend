@@ -16,7 +16,8 @@ import {
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiHeader, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Response } from 'express';
 import { AuthGuard } from '../auth/auth.guard';
@@ -48,13 +49,21 @@ export class SellerCompanyDocumentsController {
   @RequireScopes('acquisition:write')
   @HttpCode(201)
   @ApiOperation({ summary: '为卖家资料上传签发短时 presigned PUT（校验类型与配额）' })
+  @ApiHeader({
+    name: 'idempotency-key', required: false, schema: { type: 'string', format: 'uuid' },
+    description: '同一上传申请重试沿用原 UUID。已接管资料份数的空间必须提供该键。',
+  })
   @ApiEnvelope(PresignSellerDocumentResponseDto, { status: 201 })
   async presign(
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Body() dto: PresignSellerDocumentDto,
+    @Headers('idempotency-key') operationId?: string,
+    @Res({ passthrough: true }) response?: Response,
   ): Promise<Enveloped<PresignSellerDocumentResponseDto>> {
-    const result = await this.documents.presign(ctx, companyId, dto);
+    const requestId = randomUUID();
+    response?.setHeader('X-Request-Id', requestId);
+    const result = await this.documents.presign(ctx, companyId, dto, operationId, requestId);
     return envelope(result);
   }
 

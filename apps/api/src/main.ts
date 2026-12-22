@@ -167,6 +167,7 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .setVersion('0.1.0')
     .addServer('/', '同源部署（相对路径；具体 host 由部署环境决定）')
     .addTag('Companies', '企业画像：提交官网、看完整度、审批后人工确认')
+    .addTag('Document administration', '管理身份限定空间的资料判定与份数变更')
     .addTag('Seller Documents', '卖家资料库：上传签票、提交校验、列表 / 下载 / 重试 / 软删')
     .addTag('Market Candidates', '市场候选：不可变文档、版本化人工反馈与依据可用性；不生成或执行')
     .addTag('Market Candidate Generations', '明确意图、受控市场候选生成、持久结果与零重发恢复；不证明市场或买家有效性')
@@ -205,7 +206,7 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
   Object.assign(document, {
     'x-tagGroups': [
       { name: '获客主链路', tags: ['Companies', 'Claims', 'Market Candidates', 'ICP', 'Discovery', 'Leads'] },
-      { name: '运营与合规', tags: ['Reports', 'Metrics', 'Events', 'Skills', 'Packs', 'Agents'] },
+      { name: '运营与合规', tags: ['Document administration', 'Reports', 'Metrics', 'Events', 'Skills', 'Packs', 'Agents'] },
       { name: '平台间通道', tags: ['PlatformAuthority', 'Campaign'] },
       { name: '系统', tags: ['Workspace', 'System'] },
     ],
