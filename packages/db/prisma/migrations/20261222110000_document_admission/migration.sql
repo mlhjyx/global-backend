@@ -18,7 +18,6 @@ CREATE TABLE public.seller_document_limit (
   operation_id uuid NOT NULL,
   max_per_workspace integer NOT NULL CHECK (max_per_workspace > 0),
   max_per_company integer NOT NULL CHECK (max_per_company > 0),
-  CHECK (max_per_company <= max_per_workspace),
   expected_usage varchar(64) NOT NULL CHECK (expected_usage ~ '^[0-9a-f]{64}$'),
   applied_at timestamptz(3) NOT NULL DEFAULT now(),
   PRIMARY KEY (workspace_id, version)
@@ -37,9 +36,6 @@ CREATE TABLE public.seller_document_rejection (
   max_per_company integer NOT NULL CHECK (max_per_company > 0),
   workspace_count integer NOT NULL CHECK (workspace_count >= 0),
   company_count integer NOT NULL CHECK (company_count >= 0),
-  workspace_bytes bigint NOT NULL CHECK (workspace_bytes >= 0),
-  requested_bytes bigint NOT NULL CHECK (requested_bytes >= 0),
-  max_bytes_per_workspace bigint NOT NULL CHECK (max_bytes_per_workspace > 0),
   dimension text NOT NULL CHECK (dimension IN ('workspace','company','both','bytes')),
   decided_at timestamptz(3) NOT NULL DEFAULT now(),
   PRIMARY KEY (workspace_id, request_id),
