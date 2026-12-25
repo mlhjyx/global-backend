@@ -1,6 +1,6 @@
 # CI、合并与镜像发布
 
-本页说明本仓的 CI 检查规则、镜像发布流程、宿主切换核验标准，以及主分支保护的应急恢复步骤。PR 格式、审查级别和 squash 合并规范见 `/global/AGENTS.md` §1 与 [贡献指南](../../CONTRIBUTING.md)。
+本页说明本仓的 CI 检查规则、镜像发布流程、宿主切换核验标准，以及主分支保护的应急恢复步骤。PR 格式、审查级别和 squash 合并规范见 [Backend 工作规则](../../AGENTS.md)、[Backend AI 开发工作流](../governance/ai-workflow.md) 与 [贡献指南](../../CONTRIBUTING.md)。
 
 ## PR 必过检查与触发范围
 
