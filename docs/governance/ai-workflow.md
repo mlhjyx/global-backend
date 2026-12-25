@@ -26,6 +26,12 @@
 - 常规测试探针遵守仓库检查规则，临时证据放在批准的任务证据目录。
 - 生产、真实数据、外发、付费、权限、迁移、删除和不可逆动作按账号和 RUNBOOK 规则处理。
 
+## 代码与文档索引（gainos-index + QMD）
+
+- 代码定位、调用链、字段追踪或跨仓影响面优先用 `gainos-index` MCP（`gainos_need`、`gainos_batch`、`gainos_field`、`detect_changes`、`trace_path`）或 CLI `/global/gainos-index` 完成首轮检索，再精确读源码核实。
+- 在独立 worktree 中可用 `/global/gainos-index` 查主线基线并结合本树 `git diff` 核对未提交改动；QMD 命中仅作 `reference_only` 静态参考。
+- 跨仓已拍板定稿以 `/global/docs/README.md` 为准，未拍板草案位于 `/global/proposals/`，一次性执行留证按月落入 `/global/deliverables/runs/YYYY-MM/`。
+
 ## 本地检查与回执
 
 在本仓库里用当前工作树的 [检查脚本](../../scripts/agent-check.mjs)。先按根 package.json 选择 Node 与 pnpm，目录名可以与项目名不同。

@@ -7,4 +7,4 @@
 - 单一来源失败时保留其他来源证据，区分未调用、空结果和反证。个人数据不跨租户复用，核对采纳、禁联和退订对下游的影响。
 - 工作流变更要考虑历史重放。接口下线先确认 [SaaS 已停用并上线](packages/contracts/README.md#saas-消费兼容顺序)。
 - 改动运行时或 API 合同前使用适用的策略和合同检查。改动代码、测试或构建行为后运行仓库验证入口。
-- 进入兼容入口可读取 [Claude 入口](CLAUDE.md)。
+- 涉及代码定位、跨仓影响面、合同链路或业务/流程文档查询，先用 `gainos-index` MCP 或 `/global/gainos-index need|docs|catalog`（独立 worktree 结合 `git diff` 核对未提交改动）；跨仓已拍板总纲见 `/global/docs/README.md`，执行留证按月落入 `/global/deliverables/runs/YYYY-MM/`。
