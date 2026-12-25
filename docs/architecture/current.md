@@ -24,7 +24,7 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 ## 核心模块与业务流
 
-[公司档案](../../apps/api/src/company/)和[卖方知识](../../apps/api/src/seller-knowledge/)支持[目标画像](../../apps/api/src/icp/)。[寻源](../../apps/api/src/discovery/)保留证据，经[资格判定](../../apps/api/src/discovery/judgment/)形成[线索](../../apps/api/src/lead/)。人工采纳后才交付 SaaS。[联系人核验](../../apps/api/src/enrichment/)与[发送前资格检查](../../apps/api/src/outreach/)分开执行。
+[公司档案](../../apps/api/src/company/)和[卖方知识](../../apps/api/src/seller-knowledge/)（含受限管理端资料份数接口 [document-limits.controller.ts](../../apps/api/src/seller-knowledge/document-limits.controller.ts)）支持[目标画像](../../apps/api/src/icp/)。[寻源](../../apps/api/src/discovery/)保留证据（流式准入与进度见 [discovery-admission.controller.ts](../../apps/api/src/discovery/discovery-admission.controller.ts) 与 [streaming-progress.controller.ts](../../apps/api/src/discovery/streaming/streaming-progress.controller.ts)），经[资格判定](../../apps/api/src/discovery/judgment/)形成[线索](../../apps/api/src/lead/)。人工采纳后才交付 SaaS。[联系人核验](../../apps/api/src/enrichment/)与[发送前资格检查](../../apps/api/src/outreach/)分开执行。
 
 公开[意向信号](../../apps/api/src/intent/)可按租户投影。跨流程核对[制裁筛查](../../apps/api/src/sanctions/)、[执行限额](../../apps/api/src/execution-limits/)和[度量](../../apps/api/src/measurement/)。
 
@@ -117,7 +117,7 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 联系人与公司级个人擦除流程（`DeletionRequested` / `DeletionCompleted` / `deletion_binding_review`）、GDPR Art.14 通知排期与 LIA 记录、`suppression_record.type = 'contact_key'` 按人屏蔽以及平台级个人墓碑写入（`erasePlatformContacts`）已移除。`trade_fair` 的 `source_entity_contact` 收录与 `CONTACT_CHANGED` 变更检测保持原样，彻底解耦 `put_source_entity_contact_v1` 对 `platform_contact_tombstone` / `platform_contact_erasure_key` 的数据库依赖留待后续前向迁移评估。`deletionWorkflow` 仅继续处理内部卖家文档清理（`SellerDocumentCleanupRequested` / `subjectType = 'seller_document'`）。
 
-本空间 `email` / `phone` / `whatsapp` 禁联改为只拦发信和联系（下游事件 `LeadQualified` / `LeadQualifiedContactsRefreshed`、线索卡片 `channelSummary` 和作战 CSV 可触达列均排除已禁联渠道），不再阻止收录、物化、验证与详情展示，详情读接口返回当前空间的禁联状态（原因、操作人、时间、是否允许撤回），周报与作战 CSV 状态列按原因区分中文标签；其中客户 JWT 端点仅可写入 `recipient_request`（「对方要求不再联系」，支持软撤回 `revoked_at` / `revoked_by`），`unsubscribe_link` / `unsubscribe` / `complaint` 仅经服务令牌端点或系统回调写入（`LEGAL`，不可撤回且元数据不可改）。平台表 `outreach_global_suppression` 读侧仅过滤硬退信（`hard_bounce` / `bounce`），历史非硬退信行保留原状且不再跨空间拦截；SMTP 硬退信仅在增强状态码属于永久邮箱不存在类（`5.1.1` / `5.1.2` / `5.1.3` / `5.1.6` / `5.1.10`）时写平台表，策略拒收（`5.7.x`）与邮箱满等只写本空间；旧全局接口 `/outreach/dnc/suppress` 在兼容过渡期内对非硬退信确认收到但不写平台表，待 `gain-saas` 切换至 `/outreach/dnc/workspace/suppress-service` 后再单独收窄。公司级 `domain` / `company_name` 禁联保持原行为不变；历史旧表暂保留结构，待后续单独迁移清理。
+本空间 `email` / `phone` / `whatsapp` 禁联改为只拦发信和联系（下游事件 `LeadQualified` / `LeadQualifiedContactsRefreshed`、线索卡片 `channelSummary` 和作战 CSV 可触达列均排除已禁联渠道），不再阻止收录、物化、验证与详情展示，详情读接口返回当前空间的禁联状态（原因、操作人、时间、是否允许撤回），周报与作战 CSV 状态列按原因区分中文标签；其中客户 JWT 端点仅可写入 `recipient_request`（「对方要求不再联系」，支持软撤回 `revoked_at` / `revoked_by`），`unsubscribe_link` / `unsubscribe` / `complaint` 仅经服务令牌端点或系统回调写入（`LEGAL`，不可撤回且元数据不可改）。平台表 `outreach_global_suppression` 读侧仅过滤硬退信（`hard_bounce` / `bounce`），历史非硬退信行保留原状且不再跨空间拦截；SMTP 硬退信仅在增强状态码属于永久邮箱不存在类（`5.1.1` / `5.1.2` / `5.1.3` / `5.1.6` / `5.1.10`）时写平台表，策略拒收（`5.7.x`）与邮箱满等只写本空间；旧全局接口 `/outreach/dnc/suppress` 在兼容过渡期内对非硬退信确认收到但不写平台表；`gain-saas` 现行代码已切换至 `/outreach/dnc/workspace/suppress-service`，待确认全部历史调用方下线后再单独收窄。公司级 `domain` / `company_name` 禁联保持原行为不变；历史旧表暂保留结构，待后续单独迁移清理。
 
 ### 邮件资格与送达风险（2026-12-15）
 
